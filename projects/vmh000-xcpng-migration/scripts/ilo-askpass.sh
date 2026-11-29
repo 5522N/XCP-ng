@@ -1,5 +1,7 @@
 #!/bin/zsh
 # ilo-askpass.sh: SSH_ASKPASS helper. Prints the iLO Administrator password from the Mac
-# Keychain to ssh (never to the terminal or the conversation). Used as:
+# Keychain (secrets.sh item ILO_ADMIN_PASSWORD, or the item named by ILO_PW_ITEM) to ssh, never
+# to the terminal or the conversation. Used as:
 #   SSH_ASKPASS=.../ilo-askpass.sh SSH_ASKPASS_REQUIRE=force ssh Administrator@192.0.2.3 ...
-security find-generic-password -s 'HPE iLO 4 vmh000 (192.0.2.3)' -a Administrator -w
+source ${0:A:h}/secrets.sh
+secret_get "${ILO_PW_ITEM:-ILO_ADMIN_PASSWORD}"; print

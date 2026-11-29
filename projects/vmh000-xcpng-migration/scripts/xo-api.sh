@@ -1,6 +1,6 @@
 #!/bin/zsh
 # xo-api.sh: call the Xen Orchestra REST API on the VM "xo" (https://192.0.2.8/rest/v0) as the agent
-# account, using XO_AGENT_TOKEN from the project's .env.
+# account, using XO_AGENT_TOKEN from the macOS Keychain (scripts/secrets.sh).
 # Usage: xo-api.sh <path-under-/rest/v0> [extra curl arguments…]
 #   e.g. xo-api.sh 'vms?fields=name_label,power_state'
 #        xo-api.sh vms/<uuid>/actions/clean_shutdown -X POST
@@ -8,6 +8,6 @@
 # line or in output. -k accepts XO's self-signed certificate (replace it with a real one later).
 set -u   # note: never name a variable "path" in zsh, it is tied to $PATH
 rel=${1:?usage: xo-api.sh <path> [curl args]}; shift
-set -a; source ${0:A:h}/../.env; set +a
+source ${0:A:h}/secrets.sh; secret_load XO_AGENT_TOKEN || exit 1
 { print -r -- "cookie = \"authenticationToken=${XO_AGENT_TOKEN}\""; } |
   curl -sk --fail-with-body -K - "$@" "https://192.0.2.8/rest/v0/${rel}"

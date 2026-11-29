@@ -11,7 +11,7 @@
 //   4. register the XCP-ng host 192.0.2.7 (root, self-signed certificate allowed) if not registered;
 //   5. sign in as the agent and create an API token (described "claude-agent hand-over").
 // Output: progress on stderr (no secrets); stdout carries exactly one line, "TOKEN <value>", which
-// the Mac-side wrapper (scripts/xo-setup.sh) captures straight into .env without displaying it.
+// the Mac-side wrapper (scripts/xo-setup.sh) captures straight into the macOS Keychain without displaying it.
 //
 // TLS: xo-server's certificate is the self-signed autoCert one, so certificate checks are turned
 // off for this process only (NODE_TLS_REJECT_UNAUTHORIZED, set by the caller); it only ever

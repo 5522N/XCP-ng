@@ -1,4 +1,5 @@
 #!/bin/zsh
+# OBSOLETE since 2026-11-29: ESXi was removed from vmh000 and the .env it read no longer exists. Kept as a record.
 # gv.sh: run govc against the ESXi host vmh000 with credentials loaded from the project's .env,
 # so no password ever appears on a command line, in a log or in tool output.
 #

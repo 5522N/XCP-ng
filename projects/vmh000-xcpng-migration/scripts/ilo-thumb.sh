@@ -1,4 +1,5 @@
 #!/bin/zsh
+# OBSOLETE: the iLO thumbnail endpoint returns 404 on this iLO, and the Keychain item below was replaced by secrets.sh ILO_ADMIN_PASSWORD (2026-11-29).
 # ilo-thumb.sh: save the iLO 4 web UI's server-screen thumbnail (what the server's display shows)
 # as a PNG, so the console can be seen without the full remote console.
 # Usage: ilo-thumb.sh <out.png>
