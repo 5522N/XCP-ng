@@ -1,0 +1,116 @@
+#!/bin/zsh
+# patch-linux.sh: the routine patch run for ONE Linux VM on vmh000 (Rocky/RHEL with dnf, Arch with
+# pacman). Pre-authorised by the owner on 2026-11-29 for inventoried guests: OS packages and the
+# Azure Arc agent. Not for dom0, XO itself or firmware (those still need a go-ahead).
+#
+# Usage: patch-linux.sh <vm-name> [--news-read] [--keep-snapshot]
+#   --news-read      Arch only: confirms the Arch news items printed by a previous run were read and
+#                    any manual step they ask for was done. Without it the run stops when there is
+#                    news newer than the VM's last upgrade (Arch's own rule for rolling upgrades).
+#   --keep-snapshot  keep the pre-patch snapshot even when every check passes.
+#
+# Steps:
+#   1. find the VM in XO (uuid, IP, tags); login user is `ops` for VMs tagged agent-built, else root;
+#   2. record the before state (OS, kernel, Arc agent status if installed);
+#   3. snapshot through the XO API ("pre-patch <date>");
+#   4. update: Rocky/RHEL `dnf -y upgrade --refresh` (azcmagent comes from the Microsoft repo and is
+#      included); Arch: news check, then `pacman -Sy --needed archlinux-keyring` FIRST (stale keys
+#      are the classic failure of a long-unpatched Arch), then `pacman -Su` (a full upgrade: never a
+#      partial one), and list any new .pacnew files to merge;
+#   5. reboot via XO clean_reboot when needed (dnf needs-restarting -r, or on Arch when the installed
+#      kernel differs from the running one), wait for SSH and a new boot id;
+#   6. checks: no failed units, guest agent active, a second update pass finds nothing, the running
+#      kernel is the newest installed, Arc agent "Connected" if installed;
+#   7. delete the snapshot when everything passed (unless --keep-snapshot); keep it on any failure.
+# Output: a log of what happened, last line PATCH_OK <vm> … or PATCH_FAILED <vm>: <reason>.
+set -u
+here=${0:A:h}
+vmname=${1:?usage: patch-linux.sh <vm-name> [--news-read] [--keep-snapshot]}; shift
+newsread=0 keep=0
+for a in "$@"; do case $a in --news-read) newsread=1 ;; --keep-snapshot) keep=1 ;; *) echo "unknown option $a"; exit 2 ;; esac; done
+K=~/.ssh/vmh000_xcpng_ed25519
+log() { echo "$(date +%T) $vmname: $*"; }
+die() { echo "PATCH_FAILED $vmname: $*"; exit 1; }
+xo() { zsh $here/xo-api.sh "$@"; }
+
+vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,tags,power_state&filter=name_label:$vmname" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
+[[ $(jq length <<< $vm) == 1 ]] || die "expected exactly one VM called $vmname in XO"
+uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< $vm)
+[[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
+user=root; jq -e '.[0].tags | index("agent-built")' <<< $vm >/dev/null && user=ops
+G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $user@$ip)
+# Legacy VMs (rhel-01) have their host key in the normal known_hosts file.
+[[ $user == root ]] && G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -i $K $user@$ip)
+S() { $G "sudo -n sh -c $(printf %q "$1")"; }   # run as root on the guest (sudo is a no-op for root)
+
+id=$(S '. /etc/os-release; echo $ID') || die "SSH to $user@$ip failed"
+case $id in rocky|rhel|almalinux) fam=dnf ;; arch) fam=pacman ;; *) die "unsupported distribution '$id'" ;; esac
+arc=0; S 'command -v azcmagent' >/dev/null 2>&1 && arc=1
+log "before: $(S '. /etc/os-release; echo $PRETTY_NAME') kernel $(S 'uname -r')$( ((arc)) && echo ", Arc $(S 'azcmagent show 2>/dev/null' | awk -F': *' '/Agent Status/{print $2}')")"
+
+# Arch news gate: items published since the last full upgrade may need a manual step first.
+if [[ $fam == pacman ]]; then
+  last=$(S "grep -E 'starting full system upgrade' /var/log/pacman.log | tail -1 | sed -E 's/^\[([^]]+)\].*/\1/'")
+  [[ -n $last ]] || last=$(S "stat -c %w / 2>/dev/null | cut -c1-19")   # never upgraded: since install
+  news=$(curl -fsSL --max-time 20 https://archlinux.org/feeds/news/ | python3 -I -c '
+import sys, email.utils, datetime, xml.etree.ElementTree as ET
+since = datetime.datetime.fromisoformat(sys.argv[1].replace("T", " ")[:19]).replace(tzinfo=datetime.timezone.utc)
+for it in ET.parse(sys.stdin).getroot().iter("item"):
+    d = email.utils.parsedate_to_datetime(it.findtext("pubDate"))
+    if d > since: print(d.date(), it.findtext("title"), it.findtext("link"))' "$last") || die "could not read the Arch news feed"
+  if [[ -n $news ]]; then
+    log "Arch news since the last upgrade ($last):"; print -r -- "$news" | sed 's/^/    /'
+    (( newsread )) || die "read the news above (and do any manual step) then re-run with --news-read"
+  else log "no Arch news since the last upgrade ($last)"; fi
+fi
+
+snapname="pre-patch $(date +%F)"
+# With sync=true XO answers {"id": "<snapshot uuid>"} (an href string in some versions: handle both).
+snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "{\"name_label\":\"$snapname\"}" |
+         jq -r 'if type == "object" then .id else . end' | sed 's#.*/##')
+[[ $snapid =~ '^[0-9a-f-]{36}$' ]] || snapid=
+[[ -n $snapid ]] || die "snapshot failed"
+log "snapshot '$snapname' $snapid"
+
+boot0=$(S 'cat /proc/sys/kernel/random/boot_id')
+if [[ $fam == dnf ]]; then
+  S 'dnf -y -q upgrade --refresh' > /dev/null 2>&1 || die "dnf upgrade failed (snapshot $snapid kept)"
+  S 'dnf -q needs-restarting -r >/dev/null 2>&1'; need=$?
+else
+  S 'pacman -Sy --needed --noconfirm archlinux-keyring >/dev/null && pacman -Su --noconfirm >/dev/null' || die "pacman upgrade failed (snapshot $snapid kept)"
+  # Reboot when the installed kernel's modules directory is not the running kernel's.
+  S '[ -d /usr/lib/modules/$(uname -r) ]'; need=$?
+  pacnew=$(S 'find /etc -name "*.pacnew" 2>/dev/null')
+  [[ -n $pacnew ]] && log "configuration files to merge by hand (.pacnew): ${pacnew//$'\n'/ }"
+fi
+log "packages updated; reboot needed: $( ((need)) && echo yes || echo no)"
+
+if (( need )); then
+  xo "vms/$uuid/actions/clean_reboot?sync=true" -X POST -o /dev/null || die "clean_reboot failed (snapshot $snapid kept)"
+  for i in {1..60}; do sleep 5; b=$(S 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [[ -n $b && $b != $boot0 ]] && break; b=; done
+  [[ -n $b ]] || die "VM did not come back over SSH within 5 min (snapshot $snapid kept)"
+  log "rebooted (new boot id) after ~$((i*5)) s"
+  sleep 10   # let services settle before judging failed units
+fi
+
+# Checks: each is the effect itself, not a command's exit code alone.
+fails=()
+[[ $(S 'systemctl --failed --no-legend | wc -l') == 0 ]] || fails+="failed units: $(S 'systemctl --failed --no-legend' | awk '{print $2}' | tr '\n' ' ')"
+[[ $(S 'systemctl is-active xe-linux-distribution') == active ]] || fails+="guest agent not active"
+if [[ $fam == dnf ]]; then
+  S 'dnf -q check-update >/dev/null 2>&1' || fails+="updates still pending after the run"
+  S 'dnf -q needs-restarting -r >/dev/null 2>&1' || fails+="still needs a restart"
+else
+  [[ -z $(S 'pacman -Qu 2>/dev/null') ]] || fails+="updates still pending after the run"
+  S '[ -d /usr/lib/modules/$(uname -r) ]' || fails+="running kernel is not the installed one"
+fi
+if (( arc )); then
+  st=$(S 'azcmagent show 2>/dev/null' | awk -F': *' '/Agent Status/{print $2}')
+  [[ $st == Connected ]] || fails+="Azure Arc agent status '$st'"
+fi
+log "after: kernel $(S 'uname -r')$( ((arc)) && echo ", Arc $st")"
+(( ${#fails} == 0 )) || die "${(j:; :)fails} (snapshot $snapid kept)"
+
+if (( keep )); then log "snapshot kept on request: $snapid"
+else xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && log "snapshot deleted" || log "WARNING: could not delete snapshot $snapid"; fi
+echo "PATCH_OK $vmname $uuid kernel $(S 'uname -r')"

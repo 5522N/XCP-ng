@@ -8,6 +8,8 @@
 #   5. bonds/PIFs: management PIF and its IP
 #   6. VM xo running (auto_poweron) and XO's REST API shows the host "connected" with the agent token
 #   7. power state of the two guests (informational: they do not auto-start)
+#   8. Local storage SR below 85% used, and the XO backup disk (/mnt/xo-backups on the xo VM, on the same
+#      array since 2026-11-29) mounted and below 85% used
 # Exit code = number of FAILs.
 set -u
 here=${0:A:h}
@@ -15,7 +17,7 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/vmh000_xcpng_ed25519 ro
 fails=0
 check() { if [[ $2 == PASS ]]; then echo "PASS  $1: $3"; else echo "FAIL  $1: $3"; fails=$((fails+1)); fi; }
 
-out=$("${SSH[@]}" 'h=$(xe host-list --minimal); echo "$(xe host-param-get uuid=$h param-name=name-label) enabled=$(xe host-param-get uuid=$h param-name=enabled)"; echo "--sr"; xe pbd-list sr-uuid=$(xe sr-list name-label="Local storage" --minimal) params=currently-attached --minimal; echo "--mnt"; mountpoint -q /mnt/sdbackup && echo mounted || echo NOT; echo "--wc"; ssacli ctrl slot=4 show detail | grep "Drive Write Cache"; echo "--mgmt"; p=$(xe pif-list management=true --minimal); echo "$(xe pif-param-get uuid=$p param-name=device) $(xe pif-param-get uuid=$p param-name=IP)"; echo "--vms"; for v in xo win-01 rhel-01; do echo "$v=$(xe vm-list name-label=$v params=power-state --minimal)"; done; echo "--uptime"; uptime -s' 2>&1 | grep -v '^\*\*')
+out=$("${SSH[@]}" 'h=$(xe host-list --minimal); echo "$(xe host-param-get uuid=$h param-name=name-label) enabled=$(xe host-param-get uuid=$h param-name=enabled)"; echo "--sr"; xe pbd-list sr-uuid=$(xe sr-list name-label="Local storage" --minimal) params=currently-attached --minimal; echo "--mnt"; mountpoint -q /mnt/sdbackup && echo mounted || echo NOT; echo "--wc"; ssacli ctrl slot=4 show detail | grep "Drive Write Cache"; echo "--mgmt"; p=$(xe pif-list management=true --minimal); echo "$(xe pif-param-get uuid=$p param-name=device) $(xe pif-param-get uuid=$p param-name=IP)"; echo "--vms"; for v in xo win-01 rhel-01; do echo "$v=$(xe vm-list name-label=$v params=power-state --minimal)"; done; echo "--srpct"; S=$(xe sr-list name-label="Local storage" --minimal); echo $(( $(xe sr-param-get uuid=$S param-name=physical-utilisation) * 100 / $(xe sr-param-get uuid=$S param-name=physical-size) )); echo "--uptime"; uptime -s' 2>&1 | grep -v '^\*\*')
 [[ -n $out ]] && check "dom0 SSH" PASS "reachable, up since $(print -r -- "$out" | sed -n '/--uptime/{n;p;}')" || check "dom0 SSH" FAIL "no answer"
 sect() { print -r -- "$out" | sed -n "/^--$1\$/,/^--/p" | sed '1d;$d'; }
 en=$(print -r -- "$out" | sed -n '1p'); [[ $en == *enabled=true* ]] && check "XAPI / host enabled" PASS "$en" || check "XAPI / host enabled" FAIL "$en"
@@ -27,5 +29,8 @@ vms=$(sect vms)
 [[ $vms == *"xo=running"* ]] && check "VM xo auto-start" PASS "running" || check "VM xo auto-start" FAIL "$(print -r -- "$vms" | grep '^xo=')"
 st=$(zsh $here/xo-api.sh 'servers?fields=status' 2>/dev/null | jq -r '.[0].status' 2>/dev/null)
 [[ $st == connected ]] && check "XO API + agent token" PASS "host connected" || check "XO API + agent token" FAIL "status '${st:-no answer}'"
+srp=$(sect srpct); [[ $srp == <-> ]] && (( srp < 85 )) && check "Local storage space" PASS "${srp}% used" || check "Local storage space" FAIL "${srp:-?}% used"
+bk=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -i ~/.ssh/vmh000_xcpng_ed25519 xoadmin@192.0.2.8 'findmnt -n /mnt/xo-backups >/dev/null && df --output=pcent /mnt/xo-backups | tail -1 | tr -dc 0-9' 2>/dev/null)
+[[ $bk == <-> ]] && (( bk < 85 )) && check "XO backup disk" PASS "/mnt/xo-backups ${bk}% used" || check "XO backup disk" FAIL "${bk:-not mounted} (want mounted, below 85%)"
 echo "INFO  guests: $(print -r -- "$vms" | grep -v '^xo=' | tr '\n' ' ')"
 exit $fails

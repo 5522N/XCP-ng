@@ -1,0 +1,203 @@
+#!/bin/zsh
+# new-vm.sh: build a new Rocky Linux 9 or 10, or Arch Linux, VM on vmh000 from the distribution's official
+# cloud image, configured by cloud-init, and prove it came up. Run on the Mac.
+#
+# Usage:
+#   new-vm.sh <rocky9|rocky10|arch> <name> <vcpus> <memGiB> <diskGiB> <dhcp|ip/prefix> [gateway]
+#   e.g.  new-vm.sh rocky9 rhel-02 2 4 40 192.0.2.20/24 192.0.2.1   (Rocky 9 if it must be in Azure Arc/Sentinel)
+#         new-vm.sh arch test-arch 1 2 20 dhcp
+#
+# What the new VM gets:
+#   - user `ops` with the agent's SSH key (~/.ssh/vmh000_xcpng_ed25519.pub) and passwordless sudo;
+#     SSH password logins off, root SSH login off;
+#   - a root password for the CONSOLE only, 40 random alphanumerics, stored in the Keychain as
+#     VMCONSOLE_<NAME> (upper case, '-' → '_'); only its SHA-512 crypt hash goes into the seed;
+#   - hostname <name>, fqdn <name>.lab.example, time zone Europe/London, root grown to <diskGiB>;
+#   - the XCP-ng guest agent 7.30 from the host's own guest-tools ISO (rpm on Rocky; the generic
+#     tarball plus its systemd unit on Arch, as Arch has no package for it), so XAPI/XO see the IP,
+#     the OS and can shut the VM down cleanly;
+#   - XO tags `agent-built` and `os:<distro>`; the description records the image and its SHA-256.
+# Firmware: UEFI. Secure Boot follows the template ("auto") for Rocky, whose shim is signed; it is
+# OFF for Arch, whose cloud image boots an unsigned GRUB.
+#
+# Steps: verify the image (scripts/vm-image.sh) → copy it to dom0 /root/images (skipped if the hash
+# there already matches) → render the NoCloud seed (meta-data, network-config v2 matched by MAC,
+# user-data) with the agent package inside → ISO via hdiutil (dom0 has no ISO tools) → upload to the
+# "Local ISOs" SR → host/new-vm-dom0.sh (VM, disk, seed CD) → start → wait for the guest agent to
+# report an IPv4 → SSH as ops: `cloud-init status --wait` → eject and DELETE the seed ISO (it holds
+# the password hash) → print NEWVM_OK.
+# The local seed directory is always removed on exit. On failure the VM is left as it is for a look
+# and the dom0 seed ISO is left in place: say so, and delete it once done (`rm /var/opt/iso/<seed>`).
+#
+# Assumptions: Local storage SR, Local ISOs SR (/var/opt/iso), bond network named "bond0 (eth0+eth1)";
+# DNS 192.0.2.1 then 198.51.100.254 and search domain lab.example for static addresses (as the xo VM).
+set -u
+here=${0:A:h}
+source $here/secrets.sh
+distro=${1:?usage} name=${2:?usage} vcpus=${3:?usage} memg=${4:?usage} diskg=${5:?usage} ipnet=${6:?usage} gw=${7:-192.0.2.1}
+K=~/.ssh/vmh000_xcpng_ed25519
+SSH=(ssh -o BatchMode=yes -i $K root@192.0.2.7)
+OPENSSL=/opt/homebrew/bin/openssl
+log() { echo "$(date +%T) $name: $*"; }
+die() { echo "NEWVM_FAILED $name: $*"; exit 1; }
+
+[[ $name =~ '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' ]] || die "name must be lower-case letters, digits and '-'"
+case $distro in
+  rocky9)  tmpl="Rocky Linux 9";  sb=auto ;;   # Azure Arc supports Rocky 9, not 10 (2026-11-29)
+  rocky10) tmpl="Rocky Linux 10"; sb=auto ;;
+  arch)    tmpl="Generic Linux UEFI"; sb=false ;;
+  *) die "distro must be rocky9, rocky10 or arch" ;;
+esac
+if [[ $ipnet != dhcp ]]; then
+  [[ $ipnet =~ '^10\.0\.1\.[0-9]{1,3}/[0-9]{1,2}$' ]] || die "static address must be 192.0.2.x/prefix"
+  # An address that answers is in use. Wi-Fi clients can be slow to answer, so wait 3 s, twice.
+  ping -c 2 -t 3 ${ipnet%/*} >/dev/null 2>&1 && die "${ipnet%/*} answers ping: already in use"
+fi
+
+# 1. Image, verified (checksum; and for Arch the pinned arch-boxes signature).
+out=$(zsh $here/vm-image.sh $distro) || { print -r -- "$out"; die "image verification failed"; }
+print -r -- "$out" | sed 's/^/  /'
+read -r _ img sha ver <<< "${out##*$'\n'}"
+dimg=/root/images/${img:t:r}-${sha[1,12]}.qcow2
+
+# 2. Image on dom0 (kept as a cache; re-hashed each time, re-sent only when it does not match).
+if [[ "$($SSH "sha256sum $dimg 2>/dev/null" | awk '{print $1}')" != $sha ]]; then
+  log "copying image to dom0 $dimg"
+  $SSH "mkdir -p /root/images" && scp -q -o BatchMode=yes -i $K $img root@192.0.2.7:$dimg.part &&
+    $SSH "mv -f $dimg.part $dimg" || die "copy to dom0"
+  [[ "$($SSH "sha256sum $dimg" | awk '{print $1}')" == $sha ]] || die "image hash on dom0 does not match"
+fi
+vsize=$($SSH "qemu-img info --output=json $dimg" | jq -r '."virtual-size"')
+(( diskg * 1073741824 >= vsize )) || die "disk ${diskg} GiB is smaller than the image ($vsize bytes)"
+
+# 3. Guest agent files from the host's guest-tools ISO (cached per ISO name).
+tiso=$($SSH 'ls /opt/xensource/packages/iso/guest-tools-*.iso | tail -1') || die "no guest-tools ISO"
+tcache=~/VMs/images/guest-tools/${tiso:t:r}; mkdir -p $tcache
+if [[ ! -s $tcache/xe-gu.rpm || ! -s $tcache/xe-gu.tgz || ! -s $tcache/xe-ld.service ]]; then
+  log "fetching guest agent files from ${tiso:t}"
+  # The globs must expand INSIDE the mounted Linux/ folder (cd first; tar -C does not affect them),
+  # and the remote side renames to fixed names so no glob is needed on the Mac.
+  $SSH "m=\$(mktemp -d) && mount -o loop,ro $tiso \$m && t=\$(mktemp -d) && cd \$m/Linux &&
+        cp xe-guest-utilities-*[0-9].x86_64.rpm \$t/xe-gu.rpm && cp xe-guest-utilities_*_x86_64.tgz \$t/xe-gu.tgz &&
+        cp xe-linux-distribution.service \$t/xe-ld.service && tar -C \$t -cf - .; r=\$?; cd /; umount \$m; rmdir \$m; rm -rf \$t; exit \$r" |
+    tar -C $tcache -xf -
+  [[ -s $tcache/xe-gu.rpm && -s $tcache/xe-gu.tgz && -s $tcache/xe-ld.service ]] || die "guest agent files not fetched"
+fi
+
+# 4. Console root password: a Keychain item per VM, created once; only the hash leaves the Keychain.
+item=VMCONSOLE_${${name:u}//-/_}
+secret_get $item >/dev/null 2>&1 || { secret_new | secret_put $item || die "could not store $item"; log "stored console password as Keychain item $item"; }
+hash=$(secret_get $item | $OPENSSL passwd -6 -stdin) && [[ $hash == '$6$'* ]] || die "password hash"
+
+# 5. Seed. Locally administered unicast MAC (02:…), so it can never clash with a vendor address.
+mac=02$(od -An -N5 -tx1 /dev/urandom | tr -s ' ' ':' | sed 's/:$//')
+seed=$(mktemp -d); chmod 700 $seed; trap '\rm -rf $seed' EXIT
+mkdir $seed/root
+cat > $seed/root/meta-data <<EOF
+instance-id: $name-$(date +%Y%m%d%H%M%S)
+local-hostname: $name
+EOF
+# Default route as 0.0.0.0/0, never "default": Rocky 10's cloud-init 24.4 rejects "default" (not a
+# valid ip network) and falls back to DHCP. Keep comments OUT of this string: a quote in it ends it.
+if [[ $ipnet == dhcp ]]; then netblock="    dhcp4: true"
+else netblock="    addresses: [$ipnet]
+    routes:
+      - to: 0.0.0.0/0
+        via: $gw
+    nameservers:
+      addresses: [192.0.2.1, 198.51.100.254]
+      search: [lab.example]"
+fi
+cat > $seed/root/network-config <<EOF
+version: 2
+ethernets:
+  lan:
+    match:
+      macaddress: "$mac"
+$netblock
+EOF
+if [[ $distro == rocky* ]]; then
+  \cp -f $tcache/xe-gu.rpm $seed/root/ || die "copy agent rpm into seed"
+  agent="rpm -Uvh --replacepkgs /run/seed/xe-gu.rpm"
+else
+  \cp -f $tcache/xe-gu.tgz $tcache/xe-ld.service $seed/root/ || die "copy agent files into seed"
+  # Arch's /usr/sbin is a symlink to bin: --keep-directory-symlink stops tar replacing it with a
+  # real directory (which would break the system). The SysV init script is not wanted under systemd.
+  agent="tar --keep-directory-symlink -xzf /run/seed/xe-gu.tgz -C / usr etc/udev && install -m 0644 /run/seed/xe-ld.service /etc/systemd/system/xe-linux-distribution.service && systemctl daemon-reload"
+fi
+pub=$(<$K.pub)
+cat > $seed/root/user-data <<EOF
+#cloud-config
+# Built by new-vm.sh ($distro) on $(date +%F) for vmh000. Seed is deleted after first boot.
+hostname: $name
+fqdn: $name.lab.example
+timezone: Europe/London
+ssh_pwauth: false
+disable_root: true
+users:
+  - name: ops
+    gecos: Agent operations account
+    groups: [wheel]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - $pub
+chpasswd:
+  expire: false
+  users:
+    - name: root
+      type: hash   # lower case: cloud-init's schema rejects HASH and then skips the whole entry
+      password: '$hash'
+growpart:
+  mode: auto
+  devices: ["/"]
+resize_rootfs: true
+runcmd:
+  - [sh, -c, "mkdir -p /run/seed && mount -o ro /dev/sr0 /run/seed && $agent && systemctl enable --now xe-linux-distribution.service; umount /run/seed"]
+EOF
+siso=seed-$name.iso
+hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o $seed/$siso $seed/root || die "hdiutil"
+scp -q -o BatchMode=yes -i $K $seed/$siso root@192.0.2.7:/var/opt/iso/$siso || die "upload seed"
+log "seed ISO uploaded (MAC $mac, network $ipnet)"
+
+# 6. VM and disk on the host.
+net=$($SSH "xe network-list name-label='bond0 (eth0+eth1)' --minimal")
+[[ -n $net && $net != *,* ]] || die "bond network not found"
+desc="$distro, built by new-vm.sh $(date +%F) from ${ver:-${img:t}} sha256 ${sha[1,16]}"
+out=$($SSH bash -s -- "$name" "'$tmpl'" uefi $sb $vcpus $memg $diskg $mac $dimg $siso $net "os:$distro" "'$desc'" < $here/../host/new-vm-dom0.sh)
+print -r -- "$out" | sed 's/^/  /'
+[[ ${out##*$'\n'} == DOM0_OK* ]] || die "host step failed (seed ISO /var/opt/iso/$siso left in place)"
+read -r _ vm vdi <<< "${out##*$'\n'}"
+
+# 7. Boot and wait for the guest agent to report an address (first boot: cloud-init, growpart, agent).
+$SSH "xe vm-start uuid=$vm" || die "vm-start"
+log "started $vm; waiting for the guest agent to report an IPv4 (up to 10 min)"
+ip=
+for i in {1..60}; do
+  sleep 10
+  ip=$($SSH "xe vm-param-get uuid=$vm param-name=networks 2>/dev/null" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
+  [[ -n $ip ]] && break
+done
+[[ -n $ip ]] || die "no IPv4 from the guest agent after 10 min (VM $vm running; check its console; seed ISO left)"
+log "guest agent reports $ip after ~$((i*10)) s"
+# A static VM that reports any other address fell back to DHCP: its network-config was ignored.
+[[ $ipnet == dhcp || $ip == ${ipnet%/*} ]] || die "asked for ${ipnet%/*} but the guest has $ip (network-config not applied; VM $vm running; seed ISO left)"
+
+# 8. Prove cloud-init finished cleanly over SSH as ops. The host key is new, so accept it once
+# (LAN only) and keep it in the agent's own known_hosts file.
+SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$ip)
+$SSHG 'sudo cloud-init status --wait --long; echo "---"; . /etc/os-release; echo "$PRETTY_NAME"; uname -r; df -h / | tail -1; systemctl is-active xe-linux-distribution; sudo -n true && echo sudo-ok' | sed 's/^/  guest: /'
+st=$($SSHG 'cloud-init status --format json' 2>/dev/null | jq -r '.extended_status // .status')
+# "done" alone is not enough: a schema error leaves status "done" but "degraded done", and the
+# offending section (e.g. the root password) was silently skipped. Gate on each effect itself.
+[[ $st == done ]] || die "cloud-init extended status '$st' (run 'sudo cloud-init schema --system --annotate'; seed ISO left)"
+$SSHG 'sudo cloud-init schema --system >/dev/null 2>&1' || die "cloud-init schema invalid (seed ISO left)"
+[[ "$($SSHG "sudo awk -F: '\$1==\"root\"{print substr(\$2,1,3)}' /etc/shadow")" == '$6$' ]] || die "root console password not set (seed ISO left)"
+[[ "$($SSHG 'systemctl is-active xe-linux-distribution')" == active ]] || die "guest agent not running (seed ISO left)"
+log "checks passed: cloud-init clean, schema valid, console password set, guest agent active"
+
+# 9. Remove the seed: eject, delete on dom0, rescan.
+$SSH "xe vm-cd-eject uuid=$vm; rm -f /var/opt/iso/$siso; xe sr-scan uuid=\$(xe sr-list name-label='Local ISOs' --minimal)"
+log "seed ISO ejected and deleted"
+echo "NEWVM_OK $name $vm $ip $mac $item"

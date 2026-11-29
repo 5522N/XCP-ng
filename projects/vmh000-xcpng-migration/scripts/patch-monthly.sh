@@ -1,0 +1,110 @@
+#!/bin/zsh
+# patch-monthly.sh: the AUTOMATIC monthly patch run for vmh000's guests (owner, 2026-11-29: "monthly
+# and handle it automatically, keeping a log"). Started every day at 03:30 by the LaunchAgent
+# ~/Library/LaunchAgents/local.vmh000.patch-monthly.plist; it does real work at most once a month.
+#
+# Usage: patch-monthly.sh [--dry-run] [--force]
+#   --dry-run  preflight and the list of targets only; changes nothing, records nothing as done
+#   --force    ignore the date rule (still once per month unless the state file is edited)
+#
+# When it is due: on or after the WEDNESDAY AFTER PATCH TUESDAY (the second Tuesday of the month + 1
+# day), once per calendar month. State: ~/.local/share/vmh000-xcpng/patch-last-month (YYYY-MM).
+# A missed day (Mac off) simply runs on the next daily firing.
+#
+# What it does:
+#   1. preflight: host-health.sh must be all PASS (dom0, storage, XO and the agent token); if not, it
+#      logs why and stops WITHOUT marking the month done, so the next daily firing retries;
+#   2. targets from XO: running VMs whose guest agent reports Rocky / RHEL / Alma / Arch, except `xo`
+#      (its Debian and the XO software are updated only with the owner's go-ahead) and any VM tagged
+#      `no-auto-patch`; each goes through scripts/patch-linux.sh, one at a time, and a failure on one
+#      does not stop the others (patch-linux keeps that VM's snapshot);
+#   3. Windows: running VMs tagged `os:windows` (win-01) go through scripts/patch-windows.sh over
+#      OpenSSH (key only; set up 2026-11-29), after the Linux VMs;
+#   4. writes the full output to logs/patch-YYYY-MM.log, appends a summary entry to LOG.md, shows a
+#      macOS notification, and marks the month done (even with VM failures: those need a person, and
+#      retrying every night would only repeat them; the summary says what to look at).
+# Arch VMs stop with "read the news" when archlinux.org has news since their last upgrade: that is
+# deliberate (Arch's rule); the summary flags it for an agent session to read and re-run.
+set -u
+here=${0:A:h}
+P=${here:h}
+export PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin   # launchd starts with a bare PATH
+dry=0 force=0
+for a in "$@"; do case $a in --dry-run) dry=1 ;; --force) force=1 ;; *) echo "unknown option $a"; exit 2 ;; esac; done
+state_dir=~/.local/share/vmh000-xcpng; mkdir -p $state_dir
+state=$state_dir/patch-last-month
+month=$(date +%Y-%m)
+
+# Due? Second Tuesday = first Tuesday + 7; the run day is the day after it.
+first_dow=$(date -j -f %Y-%m-%d "$month-01" +%u)          # 1 = Monday … 7 = Sunday
+first_tue=$(( (2 - first_dow + 7) % 7 + 1 ))
+run_day=$(( first_tue + 7 + 1 ))
+today=$(( 10#$(date +%d) ))
+if (( ! dry )); then
+  [[ $(cat $state 2>/dev/null) == $month ]] && exit 0                    # already done this month
+  (( force || today >= run_day )) || exit 0                              # not yet due: silent
+fi
+
+# One run at a time (mkdir is atomic). A lock older than 6 h is a dead run: take it over.
+lock=$state_dir/patch.lock
+if ! mkdir $lock 2>/dev/null; then
+  if [[ -n $(find $lock -maxdepth 0 -mmin +360 2>/dev/null) ]]; then rmdir $lock; mkdir $lock || exit 1
+  else exit 0; fi
+fi
+trap 'rmdir $lock 2>/dev/null' EXIT
+
+log=$P/logs/patch-$month.log; mkdir -p $P/logs
+exec > >(tee -a $log) 2>&1
+echo "=== $(date '+%F %T') patch-monthly start (dry-run=$dry force=$force, run day $run_day)"
+
+notify() { osascript -e "display notification \"$1\" with title \"vmh000 patching\"" >/dev/null 2>&1; }
+logmd() {   # add a summary entry to LOG.md at the end of today's entries (log-append.py knows the layout)
+  print -r -- "$1" | /usr/bin/python3 -I $here/log-append.py $P/LOG.md $(date +%F)
+}
+
+hh=$(zsh $here/host-health.sh 2>&1); hrc=$?
+print -r -- "$hh" | sed 's/^/  /'
+if (( hrc != 0 )); then
+  echo "PREFLIGHT FAILED ($hrc checks): not patching; will retry at the next daily run"
+  (( dry )) || { logmd "**$(date +%H:%M) Automatic patch run: preflight FAILED** ($hrc host checks failed; nothing changed; retries daily). Details: \`logs/patch-$month.log\`."; notify "Preflight failed: nothing patched, retrying tomorrow"; }
+  exit 1
+fi
+
+vms=$(zsh $here/xo-api.sh 'vms?fields=name_label,power_state,tags,os_version' 2>/dev/null) || { echo "XO API unreadable"; exit 1; }
+targets=(${(f)"$(jq -r '.[] | select(.power_state == "Running") | select(.name_label != "xo")
+  | select((.tags // []) | index("no-auto-patch") | not)
+  | select((.os_version.distro // "") | test("^(rocky|rhel|almalinux|centos|arch)$"))
+  | .name_label' <<< $vms)"})
+wintargets=(${(f)"$(jq -r '.[] | select(.power_state == "Running") | select((.tags // []) | index("os:windows"))
+  | select((.tags // []) | index("no-auto-patch") | not) | .name_label' <<< $vms)"})
+skipped=$(jq -r '[.[] | select(.name_label != "xo") | select((.tags // []) | index("os:windows") | not) | select((.os_version.distro // "") | test("^(rocky|rhel|almalinux|centos|arch)$") | not)
+  | "\(.name_label) (\(.power_state), \(.os_version.distro // "no agent data"))"] | join(", ")' <<< $vms)
+echo "targets: ${targets[*]:-none}; windows: ${wintargets[*]:-none}"
+echo "not handled automatically: ${skipped:-none}"
+if (( dry )); then echo "=== dry run: nothing changed"; exit 0; fi
+
+ok=() bad=() news=()
+for vm in $targets; do
+  echo "--- $(date +%T) $vm"
+  out=$(zsh $here/patch-linux.sh $vm 2>&1); print -r -- "$out" | sed 's/^/  /'
+  last=${out##*$'\n'}
+  case $last in
+    PATCH_OK*) ok+="$vm (${last##* })" ;;
+    *--news-read*) news+=$vm ;;
+    *) bad+="$vm: ${last#PATCH_FAILED $vm: }" ;;
+  esac
+done
+
+for vm in $wintargets; do
+  echo "--- $(date +%T) $vm (windows)"
+  out=$(zsh $here/patch-windows.sh $vm 2>&1); print -r -- "$out" | sed 's/^/  /'
+  last=${out##*$'\n'}
+  case $last in PATCH_OK*) ok+="$vm (${last##* })" ;; *) bad+="$vm: ${last#PATCH_FAILED $vm: }" ;; esac
+done
+
+summary="ok: ${(j:, :)ok:-none}; failed: ${(j:; :)bad:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}"
+echo "=== $(date '+%F %T') done. $summary"
+logmd "**$(date +%H:%M) Automatic monthly patch run** (\`scripts/patch-monthly.sh\`, log \`logs/patch-$month.log\`): $summary."
+print -r -- $month > $state
+if (( ${#bad} || ${#news} )); then notify "Done with problems: ${#bad} failed, ${#news} need Arch news review. See LOG.md."
+else notify "Done: ${#ok} VM(s) patched."; fi

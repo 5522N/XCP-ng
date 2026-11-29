@@ -1,0 +1,69 @@
+#!/bin/zsh
+# vm-image.sh: fetch and verify the official cloud image for a new VM, on the Mac.
+# Usage: vm-image.sh <rocky9|rocky10|arch>
+# Prints, as its LAST line: "IMAGE <path> <sha256> <version-note>"; earlier lines are the evidence.
+#
+# Sources (official, HTTPS):
+#   rocky10: https://dl.rockylinux.org/pub/rocky/10/images/x86_64/Rocky-10-GenericCloud-Base.latest.x86_64.qcow2
+#            checked against the .CHECKSUM file next to it (SHA-256). The "latest" name is resolved to the
+#            dated file the server redirects to / reports, recorded as the version note.
+#   arch:    https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2 (arch-boxes)
+#            checked against .SHA256 AND its detached GPG signature (.sig). The signing key is fetched
+#            by WKD from the signer's own domain into a throwaway keyring; the signer must be
+#            @archlinux.org. A checksum from the same server only proves the transfer; the signature
+#            proves who built it.
+# Images are cached in ~/VMs/images/<distro>/ and reused while the checksum still matches upstream.
+set -u
+distro=${1:?usage: vm-image.sh <rocky9|rocky10|arch>}
+dir=~/VMs/images/$distro; mkdir -p $dir; cd $dir || exit 1
+case $distro in
+  rocky9|rocky10)
+           rv=${distro#rocky}
+           base=https://dl.rockylinux.org/pub/rocky/$rv/images/x86_64; f=Rocky-$rv-GenericCloud-Base.latest.x86_64.qcow2
+           curl -fsSL -o $f.CHECKSUM $base/$f.CHECKSUM && curl -fsSL -o $f.CHECKSUM.asc $base/$f.CHECKSUM.asc || exit 1
+           # The CHECKSUM file is signed by Rocky's release key for that major version. Fingerprints
+           # PINNED from https://rockylinux.org/resources/gpg-key-info (checked 2026-11-29); the key
+           # itself is fetched from dl.rockylinux.org and must carry the pinned fingerprint.
+           case $rv in 9) rfpr=21CB256AE16FC54C6E652949702D426D350D275D ;; 10) rfpr=FC226859C0860BF0DDB95B085B106C736FEDFC85 ;; esac
+           g=$(mktemp -d); chmod 700 $g
+           curl -fsSL -o $g/k.asc https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-$rv &&
+             GNUPGHOME=$g gpg --batch --quiet --import $g/k.asc 2>/dev/null
+           st=$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify $f.CHECKSUM.asc $f.CHECKSUM 2>/dev/null); rm -rf $g
+           print -r -- "$st" | grep -q "^\[GNUPG:\] VALIDSIG .* $rfpr\$" && echo "gpg OK: CHECKSUM signed by Rocky $rv release key $rfpr" ||
+             { echo "GPG VERIFY FAILED for $f.CHECKSUM"; exit 1; }
+           want=$(sed -n 's/^SHA256 (.*) = \([0-9a-f]\{64\}\)$/\1/p' $f.CHECKSUM)
+           ver=$(curl -fsSL $base/ | grep -o "Rocky-$rv-GenericCloud-Base-$rv\.[0-9]*-[0-9.]*\.x86_64\.qcow2" | sort -uV | tail -1) ;;
+  arch)    base=https://geo.mirror.pkgbuild.com/images/latest; f=Arch-Linux-x86_64-cloudimg.qcow2
+           curl -fsSL -o $f.SHA256 $base/$f.SHA256 && curl -fsSL -o $f.sig $base/$f.sig || exit 1
+           want=$(awk '{print $1}' $f.SHA256)
+           ver=$(curl -fsSL $base/ | grep -o 'Arch-Linux-x86_64-cloudimg-[0-9.]*\.qcow2' | sort -uV | tail -1) ;;
+  *) echo "unknown distro $distro"; exit 2 ;;
+esac
+[[ $want =~ '^[0-9a-f]{64}$' ]] || { echo "no checksum found"; exit 1; }
+have=$( [[ -f $f ]] && shasum -a 256 $f | awk '{print $1}' )
+if [[ $have != $want ]]; then
+  echo "downloading $f"
+  curl -fsSL -o $f.part $base/$f || exit 1
+  \mv -f $f.part $f
+  have=$(shasum -a 256 $f | awk '{print $1}')
+fi
+[[ $have == $want ]] && echo "sha256 OK $have" || { echo "SHA256 MISMATCH have=$have want=$want"; exit 1; }
+if [[ $distro == arch ]]; then
+  # arch-boxes signs every release with its CI key, published in the project README on Arch's own
+  # GitLab (not by WKD, not on keys.openpgp.org; checked 2026-11-29). The primary key is PINNED here:
+  # if the README ever carries a different key, stop and have a human look rather than trust it.
+  ARCH_BOXES_FPR=1B9A16984A4E8CB448712D2AE0B78BF4326C6F8F
+  g=$(mktemp -d); chmod 700 $g
+  curl -fsSL --max-time 30 https://gitlab.archlinux.org/archlinux/arch-boxes/-/raw/master/README.md |
+    sed -n '/BEGIN PGP PUBLIC KEY BLOCK/,/END PGP PUBLIC KEY BLOCK/p' > $g/k.asc
+  GNUPGHOME=$g gpg --batch --quiet --import $g/k.asc 2>/dev/null
+  pfpr=$(GNUPGHOME=$g gpg --batch --with-colons --list-keys 2>/dev/null | awk -F: '$1=="fpr"{print $10; exit}')
+  [[ $pfpr == $ARCH_BOXES_FPR ]] || { rm -rf $g; echo "GPG: README key $pfpr is not the pinned $ARCH_BOXES_FPR"; exit 1; }
+  # VALIDSIG's last field is the primary key fingerprint of whichever (sub)key made the signature.
+  st=$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify $f.sig $f 2>/dev/null)
+  rm -rf $g
+  if print -r -- "$st" | grep -q "^\[GNUPG:\] VALIDSIG .* $ARCH_BOXES_FPR\$"; then
+    echo "gpg OK: valid arch-boxes signature (primary $ARCH_BOXES_FPR)"
+  else echo "GPG VERIFY FAILED:"; print -r -- "$st" | head -5; exit 1; fi
+fi
+echo "IMAGE $dir/$f $have ${ver:-unknown}"

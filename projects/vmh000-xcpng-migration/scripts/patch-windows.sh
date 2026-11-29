@@ -1,0 +1,99 @@
+#!/bin/zsh
+# patch-windows.sh: the routine patch run for ONE Windows VM on vmh000, over OpenSSH (key only, as
+# Administrator; set up on win-01 2026-11-29). Pre-authorised like patch-linux.sh: guest OS updates,
+# Defender definitions and the Azure Arc agent, with snapshot, clean reboot and checks.
+#
+# Usage: patch-windows.sh <vm-name> [--keep-snapshot]
+# Steps:
+#   1. find the VM in XO (uuid, IP); record build (CurrentBuild.UBR), last boot, Arc agent status;
+#   2. snapshot through XO ("pre-patch <date>");
+#   3. copy win/wu-run.ps1 to C:\ProgramData\vmh000\, register the one-off scheduled task "vmh000-wu"
+#      as SYSTEM (Windows Update will not install from a remote logon) and wait for wu-result.json;
+#   4. if a reboot is needed: XO clean_reboot, wait for SSH and a new boot time, then give Windows time
+#      for its own second restart (it did one by itself on 2026-11-29) before judging anything;
+#   5. a second install pass if the first left updates (cumulative updates often bring follow-ons),
+#      then a search-only pass that must find 0;
+#   6. checks: search finds 0, no reboot pending, sshd running, Arc "Connected" if installed; then the
+#      snapshot is deleted (kept on any failure).
+# Output: last line PATCH_OK <vm> … or PATCH_FAILED <vm>: <reason> (same contract as patch-linux.sh).
+set -u
+here=${0:A:h}
+vmname=${1:?usage: patch-windows.sh <vm-name> [--keep-snapshot]}
+keep=0; [[ ${2:-} == --keep-snapshot ]] && keep=1
+K=~/.ssh/vmh000_xcpng_ed25519
+log() { echo "$(date +%T) $vmname: $*"; }
+die() { echo "PATCH_FAILED $vmname: $*"; exit 1; }
+xo() { zsh $here/xo-api.sh "$@"; }
+
+vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,power_state&filter=name_label:$vmname" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
+[[ $(jq length <<< $vm) == 1 ]] || die "expected exactly one VM called $vmname in XO"
+uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< $vm)
+[[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
+W=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=10 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K Administrator@$ip)
+PS() { $W 'powershell -NoProfile -NonInteractive -Command -' <<< "$1" | tr -d '\r'; }   # script on stdin
+
+build()  { PS '$k = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"; "$($k.CurrentBuild).$($k.UBR)"'; }
+booted() { PS '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("s")'; }
+arc()    { PS '$a = "$env:ProgramFiles\AzureConnectedMachineAgent\azcmagent.exe"; if (Test-Path $a) { (& $a show | Select-String "Agent Status") -replace ".*:\s*", "" } else { "none" }'; }
+# Run wu-run.ps1 through the SYSTEM task and wait (up to 3 h) for its result file.
+wu() {   # $1 = "" or "-SearchOnly"
+  PS "Unregister-ScheduledTask -TaskName vmh000-wu -Confirm:\$false -ErrorAction SilentlyContinue
+      Remove-Item C:\\ProgramData\\vmh000\\wu-result.json -ErrorAction SilentlyContinue
+      \$a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\vmh000\\wu-run.ps1 $1'
+      Register-ScheduledTask -TaskName vmh000-wu -Action \$a -User SYSTEM -RunLevel Highest -Force | Out-Null
+      Start-ScheduledTask -TaskName vmh000-wu" >/dev/null || return 1
+  local i r
+  for i in {1..360}; do
+    sleep 30
+    r=$(PS 'Get-Content C:\ProgramData\vmh000\wu-result.json -ErrorAction SilentlyContinue') 2>/dev/null
+    [[ -n $r ]] && { print -r -- $r; return 0; }
+  done
+  return 1
+}
+
+b0=$(build) || die "SSH to Administrator@$ip failed"
+boot0=$(booted); arc0=$(arc)
+log "before: build $b0, booted $boot0, Arc $arc0"
+
+snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "{\"name_label\":\"pre-patch $(date +%F)\"}" |
+         jq -r 'if type == "object" then .id else . end' | sed 's#.*/##')
+[[ $snapid =~ '^[0-9a-f-]{36}$' ]] || die "snapshot failed"
+log "snapshot $snapid"
+
+PS 'New-Item -ItemType Directory -Force C:\ProgramData\vmh000 | Out-Null' >/dev/null
+scp -q -o BatchMode=yes -o LogLevel=ERROR -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/ProgramData/vmh000/wu-run.ps1" || die "copy wu-run.ps1 failed (snapshot $snapid kept)"
+
+reboots=0
+for pass in 1 2; do
+  res=$(wu "") || die "install pass $pass gave no result within 3 h (snapshot $snapid kept)"
+  log "pass $pass: $(jq -r '"found \(.found), download \(.download // "-"), install \(.install // "-"), reboot \(.rebootRequired), pending \(.pendingReboot)"' <<< $res)"
+  jq -r '.titles[]? // empty' <<< $res | sed 's/^/    /'
+  [[ $(jq -r .ok <<< $res) == true ]] || die "Windows Update error: $(jq -r .error <<< $res) (snapshot $snapid kept)"
+  [[ $(jq -r '.install // 2' <<< $res) == [23] ]] || die "install result code $(jq -r .install <<< $res) (snapshot $snapid kept)"
+  if [[ $(jq -r '.rebootRequired or .pendingReboot' <<< $res) == true ]]; then
+    xo "vms/$uuid/actions/clean_reboot?sync=true" -X POST -o /dev/null || die "clean_reboot failed (snapshot $snapid kept)"
+    reboots=$((reboots+1))
+    for i in {1..60}; do sleep 10; nb=$(booted 2>/dev/null) && [[ -n $nb && $nb != $boot0 ]] && break; nb=; done
+    [[ -n $nb ]] || die "no SSH after reboot within 10 min (snapshot $snapid kept)"
+    log "rebooted (boot $nb); waiting 5 min for any restart Windows does by itself"
+    sleep 300
+    for i in {1..60}; do nb2=$(booted 2>/dev/null) && [[ -n $nb2 ]] && break; sleep 10; done
+    [[ $nb2 != $nb ]] && log "Windows restarted again by itself (boot $nb2)"
+    boot0=$nb2
+  fi
+  [[ $(jq -r .found <<< $res) == 0 ]] && break
+done
+
+res=$(wu "-SearchOnly") || die "search pass gave no result (snapshot $snapid kept)"
+fails=()
+[[ $(jq -r .found <<< $res) == 0 ]] || fails+="still missing: $(jq -r '.titles | join("; ")' <<< $res)"
+[[ $(jq -r .pendingReboot <<< $res) == false ]] || fails+="a reboot is still pending"
+[[ $(PS '(Get-Service sshd).Status') == Running ]] || fails+="sshd not running"
+arc1=$(arc); [[ $arc0 == none || $arc1 == Connected ]] || fails+="Azure Arc agent status '$arc1'"
+PS 'Unregister-ScheduledTask -TaskName vmh000-wu -Confirm:$false -ErrorAction SilentlyContinue' >/dev/null
+b1=$(build)
+log "after: build $b1, reboots $reboots, Arc $arc1"
+(( ${#fails} == 0 )) || die "${(j:; :)fails} (snapshot $snapid kept)"
+if (( keep )); then log "snapshot kept on request: $snapid"
+else xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && log "snapshot deleted" || log "WARNING: could not delete snapshot $snapid"; fi
+echo "PATCH_OK $vmname $uuid build $b1"
