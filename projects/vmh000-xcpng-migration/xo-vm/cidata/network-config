@@ -1,0 +1,13 @@
+# cloud-init network config v2 for the Xen Orchestra VM on vmh000 (static, matched by driver name).
+version: 2
+ethernets:
+  lan:
+    match:
+      name: "e*"
+    addresses: [192.0.2.8/24]
+    routes:
+      - to: default
+        via: 192.0.2.1
+    nameservers:
+      addresses: [192.0.2.1, 198.51.100.254]
+      search: [lab.example]

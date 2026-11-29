@@ -1,0 +1,28 @@
+#cloud-config
+# First boot of the Xen Orchestra VM (Debian 12 generic cloud image) on vmh000.
+# - admin user "xoadmin" with the agent's SSH key (no password logins at all)
+# - time zone, NTP, grow the root filesystem to the 20 GiB disk
+# - Xen guest agent package for XCP-ng (IP reporting, clean shutdown)
+hostname: xo
+fqdn: xo.lab.example
+timezone: Europe/London
+ssh_pwauth: false
+disable_root: true
+users:
+  - name: xoadmin
+    gecos: XO admin (agent)
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK+hEr0C7XihXve9qtzynu9tq6PKYN2Rz6j7ZPrVHtL8 mac-claude-agent-to-vmh000-xcpng
+growpart:
+  mode: auto
+  devices: ["/"]
+package_update: true
+packages:
+  - xe-guest-utilities
+  - chrony
+  - curl
+  - ca-certificates
