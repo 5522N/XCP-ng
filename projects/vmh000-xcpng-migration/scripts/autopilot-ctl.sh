@@ -21,10 +21,12 @@ case $cmd in
 import json,sys,time
 d=json.load(sys.stdin)
 if d.get("running") is False: print("autopilot not running in the broker"); sys.exit()
-print("autopilot", "ON" if d["enabled"] else "OFF", "| keep-running:", ", ".join(f"{k}:{v['probe']}" for k,v in d["config"]["keep_running"].items()))
+# (No single quotes in this Python: the whole program is one single-quoted shell word.)
+hm=lambda ms: time.strftime("%H:%M", time.localtime(ms/1000))
+print("autopilot", "ON" if d["enabled"] else "OFF", "| keep-running:", ", ".join("%s:%s" % (k, v["probe"]) for k,v in d["config"]["keep_running"].items()))
 for vm,l in d["liveness"].items():
   ok=l.get("lastOk"); f=l.get("failingSince")
-  print(f"  {vm}: last ok {time.strftime('%H:%M', time.localtime(ok/1000)) if ok else 'never'}{'; FAILING since '+time.strftime('%H:%M', time.localtime(f/1000)) if f else ''}")
+  print("  %s: last ok %s%s" % (vm, hm(ok) if ok else "never", "; FAILING since " + hm(f) if f else ""))
 print("running:", d["running"] or "nothing", "| breakers open:", d["breaker"] or "none", "| halted, waiting to start:", d["halted_waiting"] or "none")
 for r in d["recent"][:12]: print(" ", r["at"][:16], r["rb"], r["target"], "-", r.get("outcome","running"), "-", r["why"][:90])'
     ;;
