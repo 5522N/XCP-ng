@@ -38,7 +38,11 @@ const POLL_PENDING_MS = 60_000; // only after an early wake with the plan still 
 const LOCK_RETRY_MS = 60_000;   // an approved plan waiting for the operation lock retries this often…
 const LOCK_RETRIES = 30;        // …for about half an hour, then gives up (the plan stays approved, unrun)
 
-export function createWrites(cfg: BrokerConfig, opts: { ttlS: number }) {
+/** Resolves the owner a conversation acts for (its name; "ops" for the root), or undefined when it has no usable name.
+ *  Per-owner isolation (PHASE7.md): sandbox tools act only for this owner, whatever the model asks. */
+export type OwnerOf = (conversationId: unknown) => Promise<string | undefined>;
+
+export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: OwnerOf }) {
 	const exec: BrokerConfig = { ...cfg, timeoutMs: 660_000 }; // inline XO actions may take minutes (sync=true)
 	const text = (t: string, isError = false) => ({ output: [{ type: "text" as const, text: scrubShapes(t) }], ...(isError ? { isError: true } : {}) });
 	const tail = (s: string, n = 15) => String(s ?? "").trimEnd().split("\n").slice(-n).join("\n");
@@ -84,7 +88,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number }) {
 		owner: "NEEDS THE OWNER'S APPROVAL: the call waits until the owner approves (Touch ID) or denies it in the console, or the request expires; then it runs and reports. Only call this when the owner asked for exactly this change.",
 		policy: "Runs at once when inside the sandbox quota (no approval needed); over the quota it waits for the owner's Touch ID like other changes.",
 	};
-	const change = (name: string, description: string, parameters: any, toBroker: (a: any) => Record<string, unknown> = (a) => a, gate: keyof typeof GATE_TEXT = "owner") =>
+	const change = (name: string, description: string, parameters: any, toBroker: (a: any) => Record<string, unknown> = (a) => a, gate: keyof typeof GATE_TEXT = "owner", sandbox = false) =>
 		defineTool({
 			name, parameters, replay: "safe",
 			description: `${description} ${GATE_TEXT[gate]}`,
@@ -92,7 +96,10 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number }) {
 				const cp = api.checkpoint as Checkpoint | undefined;
 				if (!cp) {
 					let plan: any;
-					try { plan = await brokerPost(cfg, "plans", { verb: name, args: toBroker(args), key: planKey(Number(api.taskId)), ttl_s: opts.ttlS }, api.signal); }
+					// Sandbox verbs carry the conversation's owner; the broker refuses another owner's sandboxes.
+					const asOwner = sandbox ? await opts.ownerOf(api.conversationId) : undefined;
+					if (sandbox && !asOwner) return text("Refused: this conversation has no owner name usable for sandboxes (lower-case letters, digits, dashes, starting with a letter). Nothing was changed.", true);
+					try { plan = await brokerPost(cfg, "plans", { verb: name, args: toBroker(args), ...(asOwner ? { as_owner: asOwner } : {}), key: planKey(Number(api.taskId)), ttl_s: opts.ttlS }, api.signal); }
 					catch (e: any) { return text(`Refused before asking the owner: ${e.message}. Nothing was changed.`, true); }
 					return react(plan, plan.status === "pending", undefined, api, context);
 				}
@@ -123,16 +130,16 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number }) {
 				disk_gib: int({ minimum: 10, maximum: 200 }),
 				network: opt(str({ description: "'dhcp' (default) or a free static address 192.0.2.x/24" })),
 			})),
-		// Sandboxes (phase 7): VMs on the private network agents-lan for AI agents and AI development.
-		change("sandbox_create", "Create a sandbox VM on the private network agents-lan (internet only to the allow-list, no LAN), for an owner (the agent or project it is for), with a 'clean' snapshot to reset to. Takes 2-5 minutes.",
+		// Sandboxes (phase 7): VMs for AI agents and AI development, each owner on its own private network agents-<owner>.
+		// The owner is ALWAYS this conversation's name (set in code, not by the model): per-owner isolation, PHASE7.md.
+		change("sandbox_create", "Create a sandbox VM for THIS conversation's owner (the conversation's name), on that owner's own private network (internet only to the allow-list; no LAN, no other owner's sandboxes), with a 'clean' snapshot to reset to. Takes 2-5 minutes.",
 			obj({
 				distro: oneOf(["rocky9", "rocky10", "arch"]),
 				name: str({ description: "new VM name: 2-31 lower-case letters, digits or dashes; start sandboxes with sbx-" }),
-				owner: str({ description: "who the sandbox is for: lower-case letters, digits, dashes" }),
 				vcpus: int({ minimum: 1, maximum: 8 }), memory_gib: int({ minimum: 1, maximum: 32 }), disk_gib: int({ minimum: 10, maximum: 200 }),
-			}), (a) => a, "policy"),
-		change("sandbox_reset", "Reset a sandbox VM to its 'clean' snapshot: everything changed inside it since it was built is lost. Only VMs tagged sandbox.", obj({ name: vmName }), (a) => a, "policy"),
-		change("sandbox_destroy", "Destroy a sandbox VM: delete it with its disks and snapshots. Only VMs tagged sandbox.", obj({ name: vmName })),
+			}), ({ distro, name, vcpus, memory_gib, disk_gib }) => ({ distro, name, vcpus, memory_gib, disk_gib }), "policy", true),
+		change("sandbox_reset", "Reset one of THIS conversation's owner's sandboxes to its 'clean' snapshot: everything changed inside it since it was built is lost. Other owners' sandboxes are refused.", obj({ name: vmName }), (a) => a, "policy", true),
+		change("sandbox_destroy", "Destroy one of THIS conversation's owner's sandboxes: delete it with its disks and snapshots. Other owners' sandboxes are refused.", obj({ name: vmName }), (a) => a, "owner", true),
 	];
 	return defineExtension({ name: "vmh000-write", tools });
 }

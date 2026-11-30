@@ -1,23 +1,36 @@
 #!/bin/zsh
-# agent-gw-setup.sh: make the VM `agent-gw` the gateway of the private network `agents-lan` (projects/vmh000-agent,
-# PHASE7.md). Run on the Mac, after `new-vm.sh rocky10 agent-gw 1 1 10 192.0.2.9/24 192.0.2.1`. Idempotent: run it
-# again after changing the allow-list below.
+# agent-gw-setup.sh: make the VM `agent-gw` the gateway of every sandbox owner network `agents-<owner>`
+# (projects/vmh000-agent, PHASE7.md, "Per-owner isolation"). Run on the Mac, after
+# `new-vm.sh rocky10 agent-gw 1 1 10 192.0.2.9/24 192.0.2.1`. Idempotent: agents-net.sh runs it after adding an owner
+# network, and you run it again after changing the allow-list below.
+#
+# Owner networks and their NICs are made by agents-net.sh (one XCP-ng network per owner, one agent-gw NIC on each).
+# NIC device d serves the subnet 10.66.(d-1).0/24: gateway .1, DHCP .100-.199.
 #
 # It does, in order:
-#   1. dom0: give agent-gw a second NIC (device 1) on agents-lan, hot-plugged;
-#   2. in the guest (ssh ops@192.0.2.9, sudo): 10.66.0.1/24 on that NIC; IPv4 forwarding;
-#      dnsmasq on agents-lan ONLY: DHCP 10.66.0.100-199 (router, DNS and NTP = 10.66.0.1), and DNS that answers
-#      ONLY allow-listed names (everything else gets 0.0.0.0); the service agw-dnsset reads dnsmasq's query log and
-#      adds (and refreshes) each IPv4 answer, forwarded or cached, in the nftables set agw/allow4 (Rocky's dnsmasq is built without nftset), so a sandbox
+#   1. dom0: list agent-gw's NICs on networks called agents-* (owner, device, MAC);
+#   2. in the guest (ssh ops@192.0.2.9, sudo), for each owner network: 10.66.N.1/24 on its NIC (NetworkManager
+#      connection agents-<owner>); IPv4 forwarding;
+#      dnsmasq on those NICs ONLY: DHCP .100-.199 per subnet (router, DNS and NTP = the gateway's own address on
+#      that subnet), no client hostnames in DNS, and DNS that answers ONLY allow-listed names (everything else gets
+#      0.0.0.0); the service agw-dnsset reads dnsmasq's query log and adds (and refreshes) each IPv4 answer,
+#      forwarded or cached, in the nftables set agw/allow4 (Rocky's dnsmasq is built without nftset), so a sandbox
 #      can connect only to what an allowed name resolved to. The first SYN may race the set update by a few ms;
 #      TCP's retransmit (1 s) then gets through;
-#      nftables: sandboxes may reach the gateway for DNS, DHCP, NTP and ping only; forwarding to private and
-#      link-local ranges (the LAN, the host, XO, the Mac) is dropped and logged; forwarding to the internet is
-#      allowed only to @allow4 on TCP 80/443, logged per new connection; NAT out of NIC 0;
-#      chrony serves time to agents-lan;
+#      nftables, FAIL-CLOSED: every interface except the WAN NIC and lo is treated as a sandbox interface, so a NIC
+#      hot-plugged before this script runs is already restricted. From a sandbox interface the gateway answers
+#      only DNS, DHCP, NTP and ping on its OWN address in that subnet; forwarding accepts only packets whose source
+#      is that interface's own subnet (no spoofing), drops every private and link-local range (the LAN, the host,
+#      XO, the Mac AND every other owner's subnet), and allows the internet only to @allow4 on TCP 80/443, logged
+#      per new connection; NAT out of the WAN NIC. The allow4 set is kept across re-runs (only the chains are
+#      rewritten, in one transaction), so adding an owner does not cut other owners' allowed connections;
+#      strict reverse-path filtering with martian logging (a spoofed source is dropped and logged by the kernel);
+#      chrony serves time to 10.66.0.0/16;
 #      user `jump` (no shell, no password) whose only key is the SANDBOX key, restricted to opening TCP 22 on
-#      10.66.0.100-199, so `ssh -J jump@192.0.2.9 ops@10.66.0.x` works and the key opens nothing else.
-# Logs: `journalctl -k | grep agw-` on the gateway (prefixes agw-allow, agw-lan-drop, agw-drop, agw-in-drop).
+#      .100-.199 of the subnets in use, so `ssh -J jump@192.0.2.9 ops@10.66.N.x` works and the key opens nothing else.
+#   Services are restarted only when their configuration changed.
+# Logs: `journalctl -k | grep agw-` on the gateway (prefixes agw-allow, agw-lan-drop, agw-spoof-drop, agw-drop,
+# agw-in-drop).
 set -u
 here=${0:A:h}
 K=~/.ssh/vmh000_xcpng_ed25519
@@ -31,88 +44,142 @@ ALLOW=(dl.rockylinux.org mirrors.rockylinux.org geo.mirror.pkgbuild.com archlinu
 log() { echo "$(date +%T) agent-gw: $*"; }
 die() { echo "AGW_FAILED: $*"; exit 1; }
 
-# 1. Second NIC on agents-lan (dom0).
-out=$("${DOM0[@]}" 'vm=$(xe vm-list name-label=agent-gw --minimal); net=$(xe network-list name-label=agents-lan --minimal)
-  [ -n "$vm" ] && [ -n "$net" ] || { echo "missing vm or network"; exit 1; }
-  v=$(xe vif-list vm-uuid=$vm network-uuid=$net --minimal)
-  # An explicit, locally administered unicast MAC: `mac=random` gave c6:c6:c6:c6:c6:c6 here (2026-11-30).
-  if [ -z "$v" ]; then m=$(printf "02:%02x:%02x:%02x:%02x:%02x" $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))
-    v=$(xe vif-create vm-uuid=$vm network-uuid=$net device=1 mac=$m) && xe vif-plug uuid=$v && echo "added $v"; else echo "present $v"; fi
-  echo "mac $(xe vif-param-get uuid=$v param-name=MAC)"' 2>&1 | grep -v '^\*\*') || die "dom0: $out"
-log "NIC on agents-lan: ${out//$'\n'/; }"
-mac=${out##*mac }
-[[ $mac == ??:??:??:??:??:?? ]] || die "could not read the new NIC's MAC"
+# 1. agent-gw's NICs on owner networks (dom0). One line per NIC: NET <owner>/<device>/<mac>.
+out=$("${DOM0[@]}" 'gw=$(xe vm-list name-label=agent-gw --minimal); [ -n "$gw" ] || { echo "FAIL no agent-gw VM"; exit 1; }
+  for v in $(xe vif-list vm-uuid=$gw --minimal | tr , " "); do
+    n=$(xe vif-param-get uuid=$v param-name=network-uuid); name=$(xe network-param-get uuid=$n param-name=name-label)
+    case $name in agents-*) echo "NET ${name#agents-}/$(xe vif-param-get uuid=$v param-name=device)/$(xe vif-param-get uuid=$v param-name=MAC)" ;; esac
+  done; echo DONE' 2>&1 | grep -v '^\*\*')
+[[ ${out##*$'\n'} == DONE ]] || die "dom0: $out"
+nets=()
+for l in ${(f)out}; do
+  [[ $l == NET\ * ]] || continue
+  e=${l#NET }; o=${e%%/*}; rest=${e#*/}; d=${rest%%/*}; m=${rest#*/}
+  [[ $o =~ '^[a-z][a-z0-9-]{0,30}$' && $d =~ '^[0-9]+$' && $m =~ '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' ]] || die "unexpected NIC line '$l'"
+  (( d >= 1 && d <= 15 )) || die "agents-$o is on agent-gw NIC device $d (only 1-15 map to a subnet)"
+  nets+=("$o/$d/$m")
+done
+(( ${#nets} )) || die "agent-gw has no NIC on any agents-* network (run agents-net.sh ensure <owner>)"
+log "owner networks: ${nets[*]}"
 
 # 2. Guest configuration (one root script on stdin; values passed as arguments, never spliced into code).
 # ssh joins its arguments into one remote command line, so each argument is quoted for the remote shell.
-"${G[@]}" "sudo bash -s -- ${(qq)mac} ${(qq)SANDBOX_PUB} ${(qq)ALLOW[@]}" <<'EOS' || die "guest configuration (see above)"
+"${G[@]}" "sudo bash -s -- ${(qq)SANDBOX_PUB} ${(qq)${(j:,:)nets}} ${(qq)ALLOW[@]}" <<'EOS' || die "guest configuration (see above)"
 set -euo pipefail
-mac=$1; pub=$2; shift 2; allow=("$@")
-lan=$(ip -o link | awk -v m="$mac" 'tolower($0) ~ tolower(m) {sub(":","",$2); print $2}')
+pub=$1; netlist=$2; shift 2; allow=("$@")
 wan=$(ip -o -4 route show default | awk '{print $5; exit}')
-[[ -n $lan && -n $wan && $lan != "$wan" ]] || { echo "interfaces not found (lan '$lan', wan '$wan')"; exit 1; }
-echo "wan=$wan lan=$lan"
+[[ -n $wan ]] || { echo "no default route (WAN interface not found)"; exit 1; }
 dnf -y -q install dnsmasq nftables chrony >/dev/null
 systemctl disable --now firewalld 2>/dev/null || true
+# Write $2 to file $1 only when different; returns 0 when it changed (so the caller restarts only then).
+put() { if [[ -f $1 ]] && cmp -s "$1" <(printf '%s' "$2"); then return 1; fi; printf '%s' "$2" > "$1"; return 0; }
 
-# Address on agents-lan (NetworkManager, persistent).
-nmcli -t -f NAME con show | grep -qx agents-lan || nmcli con add type ethernet con-name agents-lan ifname "$lan" >/dev/null
-nmcli con mod agents-lan ipv4.method manual ipv4.addresses 10.66.0.1/24 ipv4.gateway "" ipv4.never-default yes ipv6.method disabled connection.autoconnect yes
-nmcli con up agents-lan >/dev/null
-echo 'net.ipv4.ip_forward = 1' > /etc/sysctl.d/90-agent-gw.conf; sysctl -q -p /etc/sysctl.d/90-agent-gw.conf
+# Per owner network: interface (by MAC), subnet index, NetworkManager connection agents-<owner>.
+ifs=(); subs=(); cons=()
+IFS=, read -r -a entries <<< "$netlist"
+for e in "${entries[@]}"; do
+  IFS=/ read -r owner dev mac <<< "$e"
+  ifc=$(ip -o link | awk -v m="$mac" 'tolower($0) ~ tolower(m) {sub(":","",$2); sub("@.*","",$2); print $2}')
+  [[ -n $ifc && $ifc != "$wan" ]] || { echo "no interface with MAC $mac for agents-$owner"; exit 1; }
+  n=$((dev - 1)); con="agents-$owner"
+  # A connection for this interface under an older name (agents-lan, before per-owner networks) is replaced.
+  # (Names may contain spaces, e.g. NetworkManager's automatic "Wired connection 2": read them line by line.)
+  while IFS= read -r c; do
+    [[ -z $c || $c == "$con" ]] && continue
+    if [[ $(nmcli -g connection.interface-name con show "$c" 2>/dev/null) == "$ifc" ]]; then nmcli con delete "$c" >/dev/null; echo "removed old connection '$c' on $ifc"; fi
+  done < <(nmcli -t -f NAME,TYPE con show | awk -F: '$2=="802-3-ethernet"{print $1}')
+  nmcli -t -f NAME con show | grep -qx "$con" || nmcli con add type ethernet con-name "$con" ifname "$ifc" >/dev/null
+  nmcli con mod "$con" connection.interface-name "$ifc" ipv4.method manual ipv4.addresses "10.66.$n.1/24" ipv4.gateway "" ipv4.never-default yes ipv6.method disabled connection.autoconnect yes
+  ip -4 -o addr show dev "$ifc" | grep -q " 10.66.$n.1/24 " || nmcli con up "$con" >/dev/null
+  ifs+=("$ifc"); subs+=("$n"); cons+=("$con")
+  echo "agents-$owner: $ifc 10.66.$n.1/24"
+done
+# Connections of owner networks that no longer exist (agents-net.sh remove) are deleted.
+for c in $(nmcli -t -f NAME con show | grep '^agents-' || true); do
+  [[ " ${cons[*]} " == *" $c "* ]] || { nmcli con delete "$c" >/dev/null; echo "removed connection $c (network gone)"; }
+done
+# Forwarding on; strict reverse-path filtering on every interface (a sandbox sending from another subnet's address
+# is dropped by the kernel before the forward chain, which checks it again), and such packets logged as martians.
+printf '%s\n' 'net.ipv4.ip_forward = 1' 'net.ipv4.conf.all.rp_filter = 1' 'net.ipv4.conf.default.rp_filter = 1' \
+  'net.ipv4.conf.all.log_martians = 1' 'net.ipv4.conf.default.log_martians = 1' > /etc/sysctl.d/90-agent-gw.conf
+sysctl -q -p /etc/sysctl.d/90-agent-gw.conf
 
-# nftables: written first, so dnsmasq's nftset target exists when it starts.
-cat > /etc/nftables/agent-gw.nft <<NFT
-# agent-gw: egress control for agents-lan (written by scripts/agent-gw-setup.sh; PHASE7.md)
-table inet agw
-delete table inet agw
-table inet agw {
-  # Addresses that dnsmasq resolved for allow-listed names; entries expire an hour after the last lookup.
-  set allow4 { type ipv4_addr; flags timeout; timeout 1h; }
-  chain input {
-    type filter hook input priority 0; policy accept;
-    iifname "$lan" ct state established,related accept
-    iifname "$lan" udp dport { 53, 67, 123 } accept
-    iifname "$lan" tcp dport 53 accept
-    iifname "$lan" icmp type echo-request accept
-    iifname "$lan" log prefix "agw-in-drop " drop
-  }
-  chain forward {
-    type filter hook forward priority 0; policy drop;
-    ct state established,related accept
-    iifname "$lan" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } log prefix "agw-lan-drop " drop
-    iifname "$lan" oifname "$wan" ip daddr @allow4 tcp dport { 80, 443 } ct state new log prefix "agw-allow " accept
-    iifname "$lan" log prefix "agw-drop " drop
-  }
-  chain postrouting {
-    type nat hook postrouting priority 100;
-    oifname "$wan" ip saddr 10.66.0.0/24 masquerade
-  }
-}
-NFT
+# nftables. The table and the allow4 set are declared (kept if present), the chains flushed and refilled in ONE
+# transaction: allowed addresses survive, and there is no moment without rules.
+{
+  echo "# agent-gw: egress control for the agents-<owner> networks (written by scripts/agent-gw-setup.sh; PHASE7.md)"
+  echo "table inet agw {"
+  echo "  set allow4 { type ipv4_addr; flags timeout; timeout 1h; }"
+  echo "  chain input { type filter hook input priority 0; policy accept; }"
+  echo "  chain forward { type filter hook forward priority 0; policy drop; }"
+  echo "  chain postrouting { type nat hook postrouting priority 100; }"
+  echo "}"
+  echo "flush chain inet agw input"; echo "flush chain inet agw forward"; echo "flush chain inet agw postrouting"
+  echo "table inet agw {"
+  echo "  chain input {"
+  echo "    iifname { \"lo\", \"$wan\" } accept"
+  echo "    # No IPv6 from sandbox networks at all (they are IPv4-only)."
+  echo "    meta nfproto ipv6 log prefix \"agw-in-drop \" drop"
+  echo "    ct state established,related accept"
+  echo "    # From a sandbox network: only the gateway's own address there (and DHCP broadcasts)."
+  for i in "${!ifs[@]}"; do echo "    iifname \"${ifs[$i]}\" ip daddr != { 10.66.${subs[$i]}.1, 255.255.255.255 } log prefix \"agw-in-drop \" drop"; done
+  echo "    udp dport { 53, 67, 123 } accept"
+  echo "    tcp dport 53 accept"
+  echo "    icmp type echo-request accept"
+  echo "    # Everything else from any non-WAN interface, including a NIC this script has not configured yet."
+  echo "    log prefix \"agw-in-drop \" drop"
+  echo "  }"
+  echo "  chain forward {"
+  echo "    ct state established,related accept"
+  echo "    # A sandbox network may only send from its own subnet."
+  for i in "${!ifs[@]}"; do echo "    iifname \"${ifs[$i]}\" ip saddr != 10.66.${subs[$i]}.0/24 log prefix \"agw-spoof-drop \" drop"; done
+  echo "    # Never to private or link-local ranges: the LAN, the host, XO, the Mac and every other owner's subnet."
+  echo "    iifname != \"$wan\" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } log prefix \"agw-lan-drop \" drop"
+  echo "    iifname != \"$wan\" oifname \"$wan\" ip daddr @allow4 tcp dport { 80, 443 } ct state new log prefix \"agw-allow \" accept"
+  echo "    log prefix \"agw-drop \" drop"
+  echo "  }"
+  echo "  chain postrouting {"
+  echo "    oifname \"$wan\" ip saddr 10.66.0.0/16 masquerade"
+  echo "  }"
+  echo "}"
+} > /etc/nftables/agent-gw.nft.new
+nft -c -f /etc/nftables/agent-gw.nft.new
+mv -f /etc/nftables/agent-gw.nft.new /etc/nftables/agent-gw.nft; restorecon /etc/nftables/agent-gw.nft 2>/dev/null || true
 grep -q 'agent-gw.nft' /etc/sysconfig/nftables.conf || echo 'include "/etc/nftables/agent-gw.nft"' >> /etc/sysconfig/nftables.conf
 systemctl enable -q nftables; nft -f /etc/nftables/agent-gw.nft
 
-# dnsmasq: agents-lan only; everything not allow-listed resolves to 0.0.0.0.
-{
-  echo "# agents-lan DNS and DHCP (written by scripts/agent-gw-setup.sh; PHASE7.md)"
-  # bind-dynamic: dnsmasq may start before NetworkManager has brought the interface up at boot.
-  echo "interface=$lan"; echo "bind-dynamic"; echo "except-interface=lo"
-  # Queries go to the journal (journalctl -u dnsmasq): which names each sandbox asked for, allowed or not.
-  echo "no-resolv"; echo "domain-needed"; echo "bogus-priv"; echo "log-queries=extra"
-  echo "dhcp-range=10.66.0.100,10.66.0.199,255.255.255.0,12h"
-  echo "dhcp-option=option:router,10.66.0.1"; echo "dhcp-option=option:dns-server,10.66.0.1"; echo "dhcp-option=option:ntp-server,10.66.0.1"
-  echo "domain=agents.lan"
-  echo "address=/#/0.0.0.0"; echo "address=/#/::"
-  for d in "${allow[@]}"; do echo "server=/$d/192.0.2.1"; done
-} > /etc/dnsmasq.d/agents-lan.conf
-# Only our file: the package's default dnsmasq.conf includes /etc/dnsmasq.d.
+# dnsmasq: the owner networks only; everything not allow-listed resolves to 0.0.0.0.
+conf="# agents-<owner> DNS and DHCP (written by scripts/agent-gw-setup.sh; PHASE7.md)
+"
+for i in "${!ifs[@]}"; do conf+="interface=${ifs[$i]}
+"; done
+# bind-dynamic: dnsmasq may start before NetworkManager has brought the interfaces up at boot.
+conf+="bind-dynamic
+except-interface=lo
+no-resolv
+domain-needed
+bogus-priv
+log-queries=extra
+dhcp-ignore-names
+dhcp-option=option:ntp-server,0.0.0.0
+"
+# Router and DNS server default to the gateway's own address on each subnet; 0.0.0.0 above means the same for NTP.
+for i in "${!ifs[@]}"; do conf+="dhcp-range=10.66.${subs[$i]}.100,10.66.${subs[$i]}.199,255.255.255.0,12h
+"; done
+conf+="address=/#/0.0.0.0
+address=/#/::
+"
+for d in "${allow[@]}"; do conf+="server=/$d/192.0.2.1
+"; done
+rm -f /etc/dnsmasq.d/agents-lan.conf   # the single-network file before per-owner networks
 grep -q '^conf-dir=/etc/dnsmasq.d' /etc/dnsmasq.conf || echo 'conf-dir=/etc/dnsmasq.d,.rpmnew,.rpmsave,.rpmorig' >> /etc/dnsmasq.conf
+dns_changed=0; put /etc/dnsmasq.d/agents.conf "$conf" && dns_changed=1
 dnsmasq --test
-systemctl enable -q dnsmasq; systemctl restart dnsmasq
+systemctl enable -q dnsmasq
+if (( dns_changed )) || ! systemctl is-active -q dnsmasq; then systemctl restart dnsmasq; echo "dnsmasq restarted"; fi
 
 # agw-dnsset: answers to allowed names -> nft set allow4 (an hour after the last lookup they expire).
-cat > /usr/local/sbin/agw-dnsset <<'PY'
+read -r -d '' py <<'PY' || true
 #!/usr/bin/python3
 # agw-dnsset: follow dnsmasq's query log; put each IPv4 answer for an allow-listed name (forwarded "reply" or a
 # "cached" answer; names not on the list are answered "config ... is 0.0.0.0" and never appear here) into the nft
@@ -135,8 +202,7 @@ for line in log.stdout:
     e = f"inet agw allow4 {{ {ip} timeout 1h }}"
     subprocess.run(["nft", "-f", "-"], input=f"add element {e}\ndelete element inet agw allow4 {{ {ip} }}\nadd element {e}\n", text=True, check=False)
 PY
-chmod 755 /usr/local/sbin/agw-dnsset
-cat > /etc/systemd/system/agw-dnsset.service <<'UNIT'
+read -r -d '' unit <<'UNIT' || true
 [Unit]
 Description=agent-gw: add allow-listed DNS answers to the nftables set agw/allow4
 After=dnsmasq.service nftables.service
@@ -148,22 +214,30 @@ RestartSec=2
 [Install]
 WantedBy=multi-user.target
 UNIT
-systemctl daemon-reload; systemctl enable -q agw-dnsset; systemctl restart agw-dnsset
+set_changed=0
+put /usr/local/sbin/agw-dnsset "$py"$'\n' && set_changed=1
+chmod 755 /usr/local/sbin/agw-dnsset
+put /etc/systemd/system/agw-dnsset.service "$unit"$'\n' && set_changed=1
+systemctl daemon-reload; systemctl enable -q agw-dnsset
+# dnsmasq's restart also restarts agw-dnsset (Requires=); otherwise only when its own files changed.
+if (( set_changed )) || ! systemctl is-active -q agw-dnsset; then systemctl restart agw-dnsset; echo "agw-dnsset restarted"; fi
 
-# Time for the sandboxes.
-grep -q '^allow 10.66.0.0/24' /etc/chrony.conf || echo 'allow 10.66.0.0/24' >> /etc/chrony.conf
-systemctl restart chronyd
+# Time for the sandboxes (all owner subnets).
+chrony_changed=0
+grep -q '^allow 10.66.0.0/24$' /etc/chrony.conf && { sed -i '/^allow 10.66.0.0\/24$/d' /etc/chrony.conf; chrony_changed=1; }
+grep -q '^allow 10.66.0.0/16$' /etc/chrony.conf || { echo 'allow 10.66.0.0/16' >> /etc/chrony.conf; chrony_changed=1; }
+if (( chrony_changed )); then systemctl restart chronyd; echo "chronyd restarted"; fi
 
-# The jump user: the sandbox key, and nothing but TCP 22 on the DHCP range.
-id jump >/dev/null 2>&1 || useradd -m -s /sbin/nologin -c "ProxyJump into agents-lan (sandbox key only)" jump
-po=$(for i in $(seq 100 199); do printf 'permitopen="10.66.0.%s:22",' "$i"; done)
+# The jump user: the sandbox key, and nothing but TCP 22 on the DHCP ranges of the subnets in use.
+id jump >/dev/null 2>&1 || useradd -m -s /sbin/nologin -c "ProxyJump into the agents networks (sandbox key only)" jump
+po=$(for n in "${subs[@]}"; do for i in $(seq 100 199); do printf 'permitopen="10.66.%s.%s:22",' "$n" "$i"; done; done)
 install -d -m 700 -o jump -g jump /home/jump/.ssh
-printf 'restrict,port-forwarding,%s %s\n' "${po%,}" "$pub" > /home/jump/.ssh/authorized_keys
+put /home/jump/.ssh/authorized_keys "$(printf 'restrict,port-forwarding,%s %s\n' "${po%,}" "$pub")"$'\n' && echo "jump user: authorized_keys updated"
 chown jump:jump /home/jump/.ssh/authorized_keys; chmod 600 /home/jump/.ssh/authorized_keys
 restorecon -R /home/jump/.ssh 2>/dev/null || true
 
 systemctl is-active -q nftables dnsmasq chronyd agw-dnsset && echo "services active: nftables dnsmasq chronyd agw-dnsset"
-nft list set inet agw allow4 >/dev/null && echo "nft set agw/allow4 present"
+nft list set inet agw allow4 >/dev/null && echo "nft set agw/allow4 present ($(nft list set inet agw allow4 | grep -o 'expires' | wc -l) addresses)"
 echo AGW_OK
 EOS
 log "done"

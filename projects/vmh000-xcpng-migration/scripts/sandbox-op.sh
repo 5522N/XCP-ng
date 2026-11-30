@@ -2,32 +2,38 @@
 # sandbox-op.sh: reset or destroy ONE sandbox VM on vmh000 (projects/vmh000-agent/PHASE7.md). Run on the Mac; the
 # agent's broker runs it as a job for an approved (or, for reset, policy-approved) plan.
 #
-# Usage: sandbox-op.sh reset   <vm-name>   revert to its snapshot "clean" (taken by new-vm.sh) and start it again
-#        sandbox-op.sh destroy <vm-name>   shut down, delete its snapshots, then the VM with its disks; delete its
-#                                          console-password Keychain item
-# Safety: refuses any VM that is not tagged `sandbox` or whose NICs are not all on agents-lan (checked on dom0
-# right before acting, not only by the caller). Output: last line SANDBOX_OK <op> <vm> … or SANDBOX_FAILED <vm>: <why>.
+# Usage: sandbox-op.sh reset   <vm-name> <owner>   revert to its snapshot "clean" (taken by new-vm.sh), start it again
+#        sandbox-op.sh destroy <vm-name> <owner>   shut down, delete its snapshots, then the VM with its disks; delete
+#                                                  its console-password Keychain item
+# <owner> is the owner the caller acts for (the broker passes the plan's owner; per-owner isolation, PHASE7.md).
+# Safety: refuses any VM that is not tagged `sandbox` AND `owner:<owner>`, or whose NICs are not all on that owner's
+# network agents-<owner> (checked on dom0 right before acting, not only by the caller).
+# Output: last line SANDBOX_OK <op> <vm> … or SANDBOX_FAILED <vm>: <why>.
 set -u
 here=${0:A:h}
-op=${1:?usage: sandbox-op.sh reset|destroy <vm-name>} vm=${2:?usage: sandbox-op.sh reset|destroy <vm-name>}
+op=${1:?usage: sandbox-op.sh reset|destroy <vm-name> <owner>} vm=${2:?usage: sandbox-op.sh reset|destroy <vm-name> <owner>}
+owner=${3:-}
 SSH=(ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@192.0.2.7)
 log() { echo "$(date +%T) $vm: $*"; }
 die() { echo "SANDBOX_FAILED $vm: $*"; exit 1; }
 [[ $op == reset || $op == destroy ]] || die "unknown operation $op"
 [[ $vm =~ '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' ]] || die "bad VM name"
+[[ $owner =~ '^[a-z][a-z0-9-]{0,30}$' ]] || die "an owner is required (sandbox-op.sh $op $vm <owner>)"
 
 # One dom0 script; the name and operation are passed as arguments, never spliced into its code.
-out=$("${SSH[@]}" bash -s -- "$op" "$vm" <<'DOM0' 2>&1 | grep -v '^\*\*'
+out=$("${SSH[@]}" bash -s -- "$op" "$vm" "$owner" <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
-op=$1 name=$2
+op=$1 name=$2 owner=$3
 uuids=$(xe vm-list name-label="$name" is-a-snapshot=false is-control-domain=false --minimal)
 [ -n "$uuids" ] || { echo "FAIL no VM called $name"; exit 1; }
 case $uuids in *,*) echo "FAIL more than one VM is called $name"; exit 1 ;; esac
 vm=$uuids
 case ",$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ')," in *,sandbox,*) ;; *) echo "FAIL $name is not tagged sandbox"; exit 1 ;; esac
-lan=$(xe network-list name-label=agents-lan --minimal)
+case ",$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ')," in *,owner:$owner,*) ;; *) echo "FAIL $name is not tagged owner:$owner"; exit 1 ;; esac
+lan=$(xe network-list name-label="agents-$owner" --minimal)
+[ -n "$lan" ] || { echo "FAIL no network agents-$owner"; exit 1; }
 for n in $(xe vif-list vm-uuid=$vm params=network-uuid --minimal | tr , ' '); do
-  [ "$n" = "$lan" ] || { echo "FAIL $name has a NIC outside agents-lan"; exit 1; }
+  [ "$n" = "$lan" ] || { echo "FAIL $name has a NIC outside agents-$owner"; exit 1; }
 done
 if [ "$op" = reset ]; then
   snap=$(xe snapshot-list snapshot-of=$vm name-label=clean --minimal)

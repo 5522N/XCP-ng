@@ -3,7 +3,10 @@
 //   sandbox_list   sandboxes, owners, sizes and quota use (broker GET /v1/sandboxes)
 //   sandbox_exec   run one shell command in a sandbox as user ops, through pi-env's daemon over SSH
 //
-// Route: the container reaches a sandbox (10.66.0.x on the private network agents-lan) only through the jump user
+// Per-owner isolation (PHASE7.md): each owner's sandboxes live on their own network agents-<owner> (subnet
+// 10.66.N.0/24), and a conversation lists and runs commands only in the sandboxes of the owner it is named after
+// (resolved in code from the calling conversation, never chosen by the model).
+// Route: the container reaches a sandbox (10.66.N.x on its owner's network) only through the jump user
 // on agent-gw (192.0.2.9), with the SANDBOX key on both hops. That key opens nothing but TCP 22 on the sandboxes
 // (the jump user's authorized_keys), and the sandboxes trust only it. The key arrives as a Compose secret (base64,
 // from the Keychain item SANDBOX_SSH_KEY at up.sh time) and is written to /tmp (a tmpfs) at start, mode 600.
@@ -17,6 +20,7 @@ import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { acceptHostKey, RemoteExecutionEnv, scanHostKey, sshConnection, type SshTarget } from "@earendil-works/pi-env";
 import { brokerGet, type BrokerConfig } from "./skills.ts";
+import type { OwnerOf } from "./writes.ts";
 import { registerOwnSecret, scrubShapes } from "./scrub.ts";
 
 const GW = "192.0.2.9";
@@ -41,24 +45,30 @@ function setup(log: (m: string) => void): { key: string; config: string } | unde
 	writeFileSync(gwKnown, gwLines.join("\n") + "\n", { mode: 0o600 });
 	// The jump hop is explicit (ProxyCommand with -F none), so nothing else in any ssh config can change it.
 	writeFileSync(config, [
-		"# written by the agent at start (sandbox.ts): sandboxes on agents-lan, through agent-gw's jump user",
-		"Host 10.66.0.*",
+		"# written by the agent at start (sandbox.ts): sandboxes on the agents-<owner> networks, through agent-gw's jump user",
+		"Host 10.66.*.*",
 		`  ProxyCommand ssh -F none -T -o BatchMode=yes -o IdentitiesOnly=yes -i ${key} -o UserKnownHostsFile=${gwKnown} -o GlobalKnownHostsFile=none -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -W %h:%p jump@${GW}`,
 		"",
 	].join("\n"), { mode: 0o600 });
 	return { key, config };
 }
 
-export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void) {
+export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, ownerOf: OwnerOf) {
 	const ssh = setup(log);
 	log(ssh ? "sandbox: key and jump route ready" : "sandbox: no sandbox key mounted; sandbox_exec is unavailable");
 	const envs = new Map<string, RemoteExecutionEnv>(); // one environment per sandbox VM (by uuid)
 
-	async function envFor(name: string, signal?: AbortSignal): Promise<{ env: RemoteExecutionEnv; sb: any }> {
+	async function envFor(name: string, owner: string, signal?: AbortSignal): Promise<{ env: RemoteExecutionEnv; sb: any }> {
 		if (!ssh) throw new Error("no sandbox key is configured in the agent (Keychain item SANDBOX_SSH_KEY; run up.sh)");
 		const sb: any = await brokerGet(cfg, `sandboxes/${encodeURIComponent(name)}`, signal);
+		// Per-owner isolation: only this conversation's owner's sandboxes (the same answer whether it exists or not
+		// would hide names better, but the list is the owner's own anyway; the refusal says why).
+		if (sb.owner !== owner) throw new Error(`sandbox ${name} belongs to ${sb.owner ?? "no owner"}, not ${owner}: a conversation works only in its own owner's sandboxes`);
 		if (sb.power_state !== "Running") throw new Error(`sandbox ${name} is ${sb.power_state}`);
-		if (!/^10\.77\.0\.\d{1,3}$/.test(String(sb.ip ?? ""))) throw new Error(`sandbox ${name} has no agents-lan address yet (${sb.ip ?? "none"})`);
+		if (!/^10\.77\.\d{1,3}\.\d{1,3}$/.test(String(sb.ip ?? ""))) throw new Error(`sandbox ${name} has no sandbox-network address yet (${sb.ip ?? "none"})`);
+		// The address is the guest's own report: connect only when the broker confirmed (from XAPI) that the VM is on
+		// its owner's network and the address is inside that network's subnet.
+		if (sb.ip_ok !== true) throw new Error(`sandbox ${name} reports ${sb.ip}, which is not inside its owner's subnet ${sb.subnet ?? "(unknown)"}; not connecting`);
 		const target: SshTarget = { host: sb.ip, user: "ops", identityFile: ssh.key, configFile: ssh.config, knownHostsFile: KNOWN, hostKeyAlias: `sbx-${sb.uuid}` };
 		// First use of this VM: trust its host key now (logged). Known already: ssh checks it strictly, so a CHANGED
 		// key fails the connection and is never accepted here.
@@ -80,9 +90,16 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void) 
 
 	const sandboxList = defineTool({
 		name: "sandbox_list", replay: "safe",
-		description: "List the sandbox VMs (private network agents-lan): name, owner, state, address, size, and quota use against the limits.",
+		description: "List THIS conversation's owner's sandbox VMs (name, state, address, size) and the quota use against the limits (all owners' totals included, other owners' sandboxes not listed).",
 		parameters: obj({}),
-		execute: async (_a: any, api: any) => ({ output: [{ type: "text" as const, text: scrubShapes(JSON.stringify(await brokerGet(cfg, "sandboxes", api?.signal), null, 1)) }] }),
+		execute: async (_a: any, api: any) => {
+			const owner = await ownerOf(api?.conversationId);
+			const all: any = await brokerGet(cfg, "sandboxes", api?.signal);
+			const view = { owner: owner ?? "(this conversation has no usable owner name)", quota: all.quota,
+				use: { total: all.use?.total, mine: owner ? all.use?.by_owner?.[owner] ?? { vcpus: 0, memory_gib: 0, disk_gib: 0 } : undefined },
+				sandboxes: (all.sandboxes ?? []).filter((s: any) => owner && s.owner === owner) };
+			return { output: [{ type: "text" as const, text: scrubShapes(JSON.stringify(view, null, 1)) }] };
+		},
 	} as any);
 
 	const sandboxExec = defineTool({
@@ -95,7 +112,12 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void) 
 			timeout_s: opt(int({ minimum: 1, maximum: 1800, description: "default 120" })),
 		}),
 		execute: async (a: any, api: any, context: any) => {
-			const { env, sb } = await envFor(a.sandbox, api?.signal);
+			const owner = await ownerOf(api?.conversationId);
+			if (!owner) return { output: [{ type: "text" as const, text: "Refused: this conversation has no owner name usable for sandboxes." }], isError: true };
+			let got: { env: RemoteExecutionEnv; sb: any };
+			try { got = await envFor(a.sandbox, owner, api?.signal); }
+			catch (e: any) { return { output: [{ type: "text" as const, text: scrubShapes(`Refused or unavailable: ${String(e?.message ?? e).slice(0, 400)}`) }], isError: true }; }
+			const { env, sb } = got;
 			let out = "";
 			const run = () => env.exec(a.command, { cwd: a.cwd ?? "/home/ops", timeout: (a.timeout_s ?? 120) * 1000,
 				onOutput: (t: string) => { out = (out + t).slice(-OUT_MAX * 2); } }, context);

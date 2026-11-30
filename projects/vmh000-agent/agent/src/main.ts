@@ -82,13 +82,13 @@ registry.install(Skills);
 // Phase 5: tools that change vmh000, each gated by the owner's passkey approval at the broker (writes.ts).
 // APPROVAL_TTL_S: how long a proposal waits for the owner (default 24 h; the gate's expiry test sets it short).
 const APPROVAL_TTL_S = Math.min(Math.max(Number(env("APPROVAL_TTL_S", "86400")) || 86400, 60), 86400);
-registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: APPROVAL_TTL_S }));
+registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: APPROVAL_TTL_S, ownerOf: ownerOfConversation }));
 // Phase 4b: standing duties (read-only checks on a schedule, reported to the watch feed; duties.ts).
 const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, dbFile: DB,
 	statSize: (f) => { try { return statSync(f).size; } catch { return undefined; } } }, (m) => log(m));
 registry.install(Duties.extension);
 // Phase 7: sandbox_list and sandbox_exec (pi-env over SSH through agent-gw; sandbox.ts).
-registry.install(createSandboxTools({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(m)));
+registry.install(createSandboxTools({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(m), ownerOfConversation));
 const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: INSTRUCTIONS, maxTurns: 12 } as const;
 
 const harness = await Harness.open(await openNodeSqliteStorage(DB), {
@@ -133,6 +133,18 @@ async function namesMap(): Promise<Record<string, number>> {
 async function idForName(name: string): Promise<number | undefined> {
 	const map = await namesMap();
 	return Object.hasOwn(map, name) ? posInt(map[name], "stored conversation id") : undefined;
+}
+/** Per-owner isolation (PHASE7.md): the owner a conversation acts for in the sandbox tools is its NAME ("ops" for the
+ *  root conversation), looked up from the calling conversation's id, so the model cannot pick another owner. A name
+ *  that is not a valid owner (it must start with a letter) gets no sandbox access. Called only from tool calls,
+ *  after `root` exists. */
+async function ownerOfConversation(id: unknown): Promise<string | undefined> {
+	const n = Number(id);
+	if (!Number.isSafeInteger(n) || n < 1) return undefined;
+	if (n === Number(root.id)) return "ops";
+	const map = await namesMap();
+	const name = Object.keys(map).find((k) => Number(map[k]) === n);
+	return name && /^[a-z][a-z0-9-]{0,30}$/.test(name) ? name : undefined;
 }
 // Creating a named conversation is lookup-then-create; one in-process lock stops two first messages to
 // the same new name from making two conversations (this process is the store's only writer).

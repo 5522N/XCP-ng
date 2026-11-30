@@ -1,0 +1,53 @@
+#!/bin/zsh
+# Kept in agent/tests (2026-11-30): rerun it after changing agent-gw-setup.sh (needs sbx-gate-01 and sbx-iso-b-01).
+# iso_gate.sh: per-owner isolation gate between owner gate (sbx-gate-01, 10.66.0.122) and owner iso-b
+# (sbx-iso-b-01, 10.66.1.100). Read-only except a temporary extra address on sbx-iso-b-01 for the spoof test
+# (removed again at once). Prints one line per check: PASS/FAIL <what> (<evidence>).
+set -u
+SK=~/.ssh/vmh000_sandbox_ed25519
+KH=~/.ssh/known_hosts_vmh000
+PX="ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK jump@192.0.2.9"
+A=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=$KH -i $SK -o "$PX" ops@10.66.0.122)
+B=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=$KH -i $SK -o "$PX" ops@10.66.1.100)
+GW=(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i ~/.ssh/vmh000_xcpng_ed25519 ops@192.0.2.9)
+ok() { echo "PASS $1 ($2)"; }
+no() { echo "FAIL $1 ($2)"; }
+# probe <ssh array name> <cmd>: run a probe in a sandbox, print its output on one line
+probe() { local -a s; s=("${(@P)1}"); "${s[@]}" "$2" 2>&1 | tr '\n' ' '; }
+# Expect an attempt to FAIL (blocked): curl exit 28 (timeout) or 7 (refused) count as blocked; ping 100% loss.
+tcp() { probe $1 "curl -s -m 6 -o /dev/null telnet://$2:$3; echo exit=\$?"; }
+pg()  { probe $1 "ping -c 2 -W 2 $2 >/dev/null 2>&1; echo exit=\$?"; }
+blocked() { [[ $2 == *exit=28* || $2 == *exit=7* || $2 == *exit=1* || $2 == *exit=2* ]] && ok "$1 blocked" "$2" || no "$1 blocked" "$2"; }
+allowed() { [[ $2 == *exit=0* ]] && ok "$1 works" "$2" || no "$1 works" "$2"; }
+
+echo "$(date +%T) isolation gate"
+for dir in "A B 10.66.1.100" "B A 10.66.0.122"; do
+  set -- ${=dir}
+  blocked "$1 -> $2 sandbox TCP 22" "$(tcp $1 $3 22)"
+  blocked "$1 -> $2 sandbox ping" "$(pg $1 $3)"
+done
+blocked "A -> B's gateway address 10.66.1.1 ping" "$(pg A 10.66.1.1)"
+blocked "B -> A's gateway address 10.66.0.1 ping" "$(pg B 10.66.0.1)"
+# A raw DNS query for github.com A (python3 ships in the cloud image; dig may not), 3 s to answer.
+DNSQ='python3 -c "import socket,sys; s=socket.socket(2,2); s.settimeout(3); s.sendto(bytes.fromhex(\"abcd010000010000000000000667697468756203636f6d0000010001\"),(sys.argv[1],53)); s.recv(512)" '
+blocked "B -> A's gateway address 10.66.0.1 DNS" "$(probe B "$DNSQ 10.66.0.1 2>/dev/null; echo exit=\$?")"
+allowed "B -> own gateway 10.66.1.1 DNS" "$(probe B "$DNSQ 10.66.1.1 2>/dev/null; echo exit=\$?")"
+allowed "A -> own gateway 10.66.0.1 ping" "$(pg A 10.66.0.1)"
+allowed "B -> own gateway 10.66.1.1 ping" "$(pg B 10.66.1.1)"
+for s in A B; do
+  r=$(probe $s 'for u in https://github.com https://pypi.org https://example.com https://1.1.1.1; do printf "%s=%s " ${u#https://} $(curl -s -m 8 -o /dev/null -w %{http_code} $u); done')
+  [[ $r == *github.com=200* && $r == *pypi.org=200* && $r == *example.com=000* && $r == *1.1.1.1=000* ]] && ok "$s allow-list (allowed sites only)" "$r" || no "$s allow-list" "$r"
+  blocked "$s -> dom0 192.0.2.7:22" "$(tcp $s 192.0.2.7 22)"
+  blocked "$s -> XO 192.0.2.8:443" "$(tcp $s 192.0.2.8 443)"
+done
+# Spoofing: B sends from an address in A's subnet; agent-gw must drop it (agw-spoof-drop).
+r=$(probe B 'sudo ip addr add 10.66.0.250/32 dev enX0; curl -s -m 6 --interface 10.66.0.250 -o /dev/null https://github.com; e=$?; sudo ip addr del 10.66.0.250/32 dev enX0; echo exit=$e')
+blocked "B spoofing a source in A's subnet" "$r"
+sleep 1
+n=$("${GW[@]}" "sudo journalctl -k --since '-2 min' | grep -cE 'agw-spoof-drop.*SRC=10.66.0.250|martian source .* from 10.66.0.250'")
+(( n > 0 )) && ok "agent-gw logged the spoofed packets" "$n lines" || no "agent-gw logged the spoofed packets" "$n lines"
+# The jump user opens TCP 22 on the sandbox ranges only.
+r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W 192.0.2.7:22 jump@192.0.2.9 </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r != *SSH-2.0* ]] && ok "jump refuses 192.0.2.7:22" "$r" || no "jump refuses 192.0.2.7:22" "$r"
+r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W 10.66.1.1:53 jump@192.0.2.9 </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r == *prohibited* || $r == *denied* || $r == *refused* || $r == *failed* ]] && ok "jump refuses 10.66.1.1:53" "$r" || no "jump refuses 10.66.1.1:53" "$r"
+r=$(probe B 'hostname; ip -4 -o addr show enX0 | awk "{print \$4}"'); [[ $r == *sbx-iso-b-01*10.66.1.100/24* ]] && ok "jump into the newest subnet (10.66.1.x)" "$r" || no "jump into the newest subnet" "$r"
+echo "$(date +%T) ISO_GATE_DONE"

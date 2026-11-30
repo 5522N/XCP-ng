@@ -4,12 +4,14 @@
 #
 # Usage:
 #   new-vm.sh <rocky9|rocky10|arch> <name> <vcpus> <memGiB> <diskGiB> <dhcp|ip/prefix> [gateway]
-#   new-vm.sh <rocky9|rocky10|arch> <name> <vcpus> <memGiB> <diskGiB> agents-lan <owner>     (a SANDBOX)
-#     A sandbox (projects/vmh000-agent/PHASE7.md) gets its only NIC on the private network agents-lan (DHCP from
-#     agent-gw, egress only to the allow-list), ONLY the sandbox SSH key (~/.ssh/vmh000_sandbox_ed25519.pub) for
-#     user ops, package repositories pointed at allow-listed hosts, tags sandbox / owner:<owner> / no-auto-patch,
-#     and a snapshot "clean" at the end (sandbox_reset reverts to it). It is reached through the jump host:
-#     ssh -i ~/.ssh/vmh000_sandbox_ed25519 -J jump@192.0.2.9 ops@10.66.0.x
+#   new-vm.sh <rocky9|rocky10|arch> <name> <vcpus> <memGiB> <diskGiB> sandbox <owner>     (a SANDBOX)
+#     A sandbox (projects/vmh000-agent/PHASE7.md) gets its only NIC on its OWNER's private network agents-<owner>
+#     (created first by agents-net.sh if missing; DHCP from agent-gw, egress only to the allow-list, no LAN and no
+#     other owner's network), ONLY the sandbox SSH key (~/.ssh/vmh000_sandbox_ed25519.pub) for user ops, package
+#     repositories pointed at allow-listed hosts, tags sandbox / owner:<owner> / no-auto-patch, and a snapshot
+#     "clean" at the end (sandbox_reset reverts to it). It is reached through the jump host:
+#     ssh -i ~/.ssh/vmh000_sandbox_ed25519 -J jump@192.0.2.9 ops@10.66.N.x   (N: the owner's subnet)
+#     The older form `agents-lan <owner>` is still accepted and means the same.
 #   e.g.  new-vm.sh rocky9 rhel-02 2 4 40 192.0.2.20/24 192.0.2.1   (Rocky 9 if it must be in Azure Arc/Sentinel)
 #         new-vm.sh arch test-arch 1 2 20 dhcp
 #
@@ -43,8 +45,9 @@ source $here/secrets.sh
 distro=${1:?usage} name=${2:?usage} vcpus=${3:?usage} memg=${4:?usage} diskg=${5:?usage} ipnet=${6:?usage} gw=${7:-192.0.2.1}
 K=~/.ssh/vmh000_xcpng_ed25519
 sandbox=0 owner=
-if [[ $ipnet == agents-lan ]]; then
-  sandbox=1 owner=${7:?a sandbox needs an owner: new-vm.sh ... agents-lan <owner>}
+if [[ $ipnet == sandbox || $ipnet == agents-lan ]]; then
+  ipnet=sandbox
+  sandbox=1 owner=${7:?a sandbox needs an owner: new-vm.sh ... sandbox <owner>}
   [[ $owner =~ '^[a-z][a-z0-9-]{0,30}$' ]] || { echo "NEWVM_FAILED $name: owner must be lower-case letters, digits and '-'"; exit 1; }
   SK=~/.ssh/vmh000_sandbox_ed25519
   [[ -r $SK && -r $SK.pub ]] || { echo "NEWVM_FAILED $name: no sandbox key $SK"; exit 1; }
@@ -61,10 +64,21 @@ case $distro in
   arch)    tmpl="Generic Linux UEFI"; sb=false ;;
   *) die "distro must be rocky9, rocky10 or arch" ;;
 esac
-if [[ $ipnet != dhcp && $ipnet != agents-lan ]]; then
+if [[ $ipnet != dhcp && $ipnet != sandbox ]]; then
   [[ $ipnet =~ '^10\.0\.1\.[0-9]{1,3}/[0-9]{1,2}$' ]] || die "static address must be 192.0.2.x/prefix"
   # An address that answers is in use. Wi-Fi clients can be slow to answer, so wait 3 s, twice.
   ping -c 2 -t 3 ${ipnet%/*} >/dev/null 2>&1 && die "${ipnet%/*} answers ping: already in use"
+fi
+
+# 0. A sandbox's owner network first (agents-net.sh: the network, agent-gw's NIC on it, the gateway serving it),
+# so running out of gateway NICs fails here, before anything is built.
+subnet=
+if (( sandbox )); then
+  nout=$(zsh $here/agents-net.sh ensure $owner 2>&1); print -r -- "$nout" | sed 's/^/  net: /'
+  [[ ${nout##*$'\n'} == AGENTS_NET_OK* ]] || die "owner network agents-$owner not ready"
+  subnet=${${nout##*$'\n'}##* }   # e.g. 10.66.1.0/24
+  [[ $subnet == 10.66.<0-254>.0/24 ]] || die "unexpected owner subnet '$subnet'"
+  log "owner network agents-$owner ($subnet) ready"
 fi
 
 # 1. Image, verified (checksum; and for Arch the pinned arch-boxes signature).
@@ -112,7 +126,7 @@ local-hostname: $name
 EOF
 # Default route as 0.0.0.0/0, never "default": Rocky 10's cloud-init 24.4 rejects "default" (not a
 # valid ip network) and falls back to DHCP. Keep comments OUT of this string: a quote in it ends it.
-if [[ $ipnet == dhcp || $ipnet == agents-lan ]]; then netblock="    dhcp4: true"
+if [[ $ipnet == dhcp || $ipnet == sandbox ]]; then netblock="    dhcp4: true"
 else netblock="    addresses: [$ipnet]
     routes:
       - to: 0.0.0.0/0
@@ -184,7 +198,7 @@ scp -q -o BatchMode=yes -i $K $seed/$siso root@192.0.2.7:/var/opt/iso/$siso || d
 log "seed ISO uploaded (MAC $mac, network $ipnet)"
 
 # 6. VM and disk on the host.
-if (( sandbox )); then net=$($SSH "xe network-list name-label=agents-lan --minimal")
+if (( sandbox )); then net=$($SSH "xe network-list name-label=agents-$owner --minimal")
 else net=$($SSH "xe network-list name-label='bond0 (eth0+eth1)' --minimal"); fi
 [[ -n $net && $net != *,* ]] || die "network not found"
 desc="$distro, built by new-vm.sh $(date +%F) from ${ver:-${img:t}} sha256 ${sha[1,16]}"
@@ -210,7 +224,9 @@ done
 [[ -n $ip ]] || die "no IPv4 from the guest agent after 10 min (VM $vm running; check its console; seed ISO left)"
 log "guest agent reports $ip after ~$((i*10)) s"
 # A static VM that reports any other address fell back to DHCP: its network-config was ignored.
-[[ $ipnet == dhcp || $ipnet == agents-lan || $ip == ${ipnet%/*} ]] || die "asked for ${ipnet%/*} but the guest has $ip (network-config not applied; VM $vm running; seed ISO left)"
+# A sandbox must have an address in its owner's subnet (it is on that network, and agent-gw's DHCP serves it).
+(( sandbox )) && [[ $ip != ${subnet%0/24}* ]] && die "sandbox reports $ip, outside its owner's subnet $subnet"
+[[ $ipnet == dhcp || $ipnet == sandbox || $ip == ${ipnet%/*} ]] || die "asked for ${ipnet%/*} but the guest has $ip (network-config not applied; VM $vm running; seed ISO left)"
 
 # 8. Prove cloud-init finished cleanly over SSH as ops. The host key is new, so accept it once
 # (LAN only) and keep it in the agent's own known_hosts file.

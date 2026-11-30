@@ -237,15 +237,32 @@ async function vmByName(name: string) {
 	throw new VerbError(404, `no VM called ${name}; known VMs: ${all.map((v) => v.name).join(", ")}`);
 }
 /** Sandbox VMs (tag "sandbox") with their owner and size, for the quotas and the console (PHASE7.md). Disk is
- *  the sum of the VM's non-CD virtual disks (XO vbds + vdis). */
+ *  the sum of the VM's non-CD virtual disks (XO vbds + vdis).
+ *  Per-owner isolation: `network` is the owner's network agents-<owner>, `subnet` comes from XAPI (agent-gw's NIC
+ *  device d on that network serves 10.66.(d-1).0/24), and `ip_ok` says the VM's NICs are all on that network AND the
+ *  address its guest agent reports is inside that subnet. The address is the guest's own claim: the agent connects
+ *  only when ip_ok is true, so a sandbox cannot point it at another owner's sandbox. */
 async function sandboxes() {
-	const list = (await vms()).filter((v) => v.tags.includes("sandbox"));
+	const everything = await vms();
+	const list = everything.filter((v) => v.tags.includes("sandbox"));
+	const gw = everything.find((v) => v.name === "agent-gw");
+	const prefixOf = (net: string | null) => {
+		const d = net ? gw?.networks.find((n: any) => n.network === net)?.device : undefined;
+		return d !== undefined && d >= 1 && d <= 15 ? `10.66.${d - 1}.` : null;
+	};
 	if (!list.length) return [];
 	const [vbds, vdis] = await Promise.all([cached("vbds", 10_000, () => xo("vbds?fields=VM,VDI,is_cd_drive")), cached("vdis", 10_000, () => xo("vdis?fields=uuid,size"))]);
 	const size = new Map((vdis as any[]).map((x) => [x.uuid, x.size]));
-	return list.map((v) => ({ name: v.name, uuid: v.uuid, owner: v.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null, power_state: v.power_state, ip: v.ip,
+	return list.map((v) => {
+		const owner = v.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
+		const network = owner ? `agents-${owner}` : null, prefix = prefixOf(network);
+		const onHome = v.networks.length > 0 && v.networks.every((n: any) => n.network === network);
+		return { name: v.name, uuid: v.uuid, owner, network, subnet: prefix ? `${prefix}0/24` : null,
+		ip_ok: Boolean(onHome && prefix && typeof v.ip === "string" && v.ip.startsWith(prefix) && /^10\.77\.\d{1,3}\.\d{1,3}$/.test(v.ip)),
+		power_state: v.power_state, ip: v.ip,
 		os: v.distro ?? v.os, vcpus: v.vcpus ?? 0, memory_gib: v.memory_gib ?? 0,
-		disk_gib: GiB((vbds as any[]).filter((b) => b.VM === v.uuid && !b.is_cd_drive).reduce((n, b) => n + (size.get(b.VDI) ?? 0), 0)) }));
+		disk_gib: GiB((vbds as any[]).filter((b) => b.VM === v.uuid && !b.is_cd_drive).reduce((n, b) => n + (size.get(b.VDI) ?? 0), 0)) };
+	});
 }
 async function vmDetail(name: string) {
 	const vm = await vmByName(name);
@@ -723,24 +740,32 @@ async function selftest(): Promise<number> {
 		edit(cut.id, (j) => { j.status = "executing"; });
 		await pp.poll();
 		check("plan: an inline action cut off by a broker restart settles as interrupted", pp.get(cut.id).status === "interrupted");
-		const sc = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-b", owner: "beta", vcpus: 2, memory_gib: 4, disk_gib: 20 }, key: "task-sc" });
+		const sc = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-b", owner: "beta", vcpus: 2, memory_gib: 4, disk_gib: 20 }, as_owner: "beta", key: "task-sc" });
 		check("sandbox: create within quota is approved by policy (no Touch ID)", sc.status === "approved" && String(sc.decision?.by).startsWith("policy"));
-		const so = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-c", owner: "alpha", vcpus: 4, memory_gib: 8, disk_gib: 20 }, key: "task-so" });
+		const so = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-c", owner: "alpha", vcpus: 4, memory_gib: 8, disk_gib: 20 }, as_owner: "alpha", key: "task-so" });
 		check("sandbox: create over the owner's quota waits for the owner", so.status === "pending" && /OVER QUOTA/.test(so.summary));
-		const sr = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, key: "task-sr" });
+		const sr = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "task-sr" });
 		check("sandbox: reset of a sandbox is approved by policy", sr.status === "approved");
-		const sd = await pp.create({ verb: "sandbox_destroy", args: { name: "sbx-a" }, key: "task-sd" });
+		const sd = await pp.create({ verb: "sandbox_destroy", args: { name: "sbx-a" }, as_owner: "alpha", key: "task-sd" });
 		check("sandbox: destroy always waits for the owner", sd.status === "pending");
 		// Two creates that each fit alone but not together: the second is re-checked at execute and goes back to the owner.
-		const q1 = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-q1", owner: "gamma", vcpus: 6, memory_gib: 4, disk_gib: 20 }, key: "task-q1" });
-		const q2 = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-q2", owner: "gamma", vcpus: 3, memory_gib: 4, disk_gib: 20 }, key: "task-q2" });
+		const q1 = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-q1", owner: "gamma", vcpus: 6, memory_gib: 4, disk_gib: 20 }, as_owner: "gamma", key: "task-q1" });
+		const q2 = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-q2", owner: "gamma", vcpus: 3, memory_gib: 4, disk_gib: 20 }, as_owner: "gamma", key: "task-q2" });
 		check("sandbox: an approved create in flight counts against the quota at proposal", q1.status === "approved" && q2.status === "pending");
-		const q3 = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-q3", owner: "delta", vcpus: 2, memory_gib: 4, disk_gib: 20 }, key: "task-q3" });
+		const q3 = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-q3", owner: "delta", vcpus: 2, memory_gib: 4, disk_gib: 20 }, as_owner: "delta", key: "task-q3" });
 		fakeSandboxes.push({ name: "sbx-big", owner: "delta", vcpus: 7, memory_gib: 4, disk_gib: 20 }); // appeared after q3 was approved
 		const q3x = await pp.execute(q3.id);
 		check("sandbox: a policy-approved create re-checked at execute goes back to the owner when it no longer fits", q3.status === "approved" && q3x.status === "pending" && /OVER QUOTA at run time/.test(q3x.summary));
-		check("sandbox: reset or destroy of a non-sandbox VM refused", (await tryP(() => pp.create({ verb: "sandbox_destroy", args: { name: "lab-1" }, key: "task-sx" }))) === "403"
-			&& (await tryP(() => pp.create({ verb: "sandbox_reset", args: { name: "xo" }, key: "task-sy" }))) === "403");
+		check("sandbox: reset or destroy of a non-sandbox VM refused", (await tryP(() => pp.create({ verb: "sandbox_destroy", args: { name: "lab-1" }, as_owner: "alpha", key: "task-sx" }))) === "403"
+			&& (await tryP(() => pp.create({ verb: "sandbox_reset", args: { name: "xo" }, as_owner: "alpha", key: "task-sy" }))) === "403");
+		// Per-owner isolation: as_owner is required, and binds create, reset and destroy to that owner's sandboxes.
+		check("isolation: sandbox work without as_owner refused", (await tryP(() => pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, key: "task-i1" }))) === "403"
+			&& (await tryP(() => pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-i1", owner: "beta", vcpus: 1, memory_gib: 1, disk_gib: 10 }, key: "task-i2" }))) === "403");
+		check("isolation: reset or destroy of another owner's sandbox refused", (await tryP(() => pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "beta", key: "task-i3" }))) === "403"
+			&& (await tryP(() => pp.create({ verb: "sandbox_destroy", args: { name: "sbx-a" }, as_owner: "beta", key: "task-i4" }))) === "403");
+		check("isolation: create for another owner refused", (await tryP(() => pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-i5", owner: "alpha", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "task-i5" }))) === "403");
+		const ic = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-i6", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "task-i6" });
+		check("isolation: create without an owner argument builds for as_owner, on its own network", (ic.resolved as any).owner === "beta" && (ic.resolved as any).network === "agents-beta");
 		mkdirSync(ppl);
 		check("lock: acquire refused when patch.lock appears (set-then-check)", !lockAcquire("x", "y", pld, ppl).ok && !existsSync(pld));
 		rmSync(pd, { recursive: true, force: true });

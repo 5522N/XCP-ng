@@ -81,7 +81,14 @@ export function createPlans(d: Deps) {
 	const all = () => readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => load(f.slice(0, -5)));
 
 	/** Validate and resolve a proposal into an exact, immutable plan. Throws 400/404/409 on anything doubtful. */
-	async function resolve(verb: string, a: any): Promise<{ resolved: Record<string, unknown>; summary: string }> {
+	async function resolve(verb: string, a: any, asOwner?: unknown): Promise<{ resolved: Record<string, unknown>; summary: string }> {
+		// Per-owner isolation (PHASE7.md): sandbox verbs act for ONE owner, named by the caller in `as_owner` (the agent
+		// sets it from the conversation's name in code; the model cannot choose it). A sandbox of another owner is refused.
+		const actingOwner = () => {
+			const o = String(asOwner ?? "");
+			if (!OWNER_RE.test(o)) throw new d.VerbError(403, "sandbox work needs as_owner: the owner (lower-case letters, digits, dashes) the caller acts for");
+			return o;
+		};
 		const vmOf = async (name: unknown, ...allowed: string[]) => {
 			if (typeof name !== "string" || !name) throw bad("a VM name is required");
 			if (name === "xo") throw new d.VerbError(403, "the xo VM runs Xen Orchestra: only the owner changes it, by hand");
@@ -132,20 +139,22 @@ export function createPlans(d: Deps) {
 				if (!DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10 or arch");
 				const name = String(a?.name ?? "");
 				if (!NAME_RE.test(name)) throw bad("name: 2-31 lower-case letters, digits or dashes, starting with a letter or digit");
-				const owner = String(a?.owner ?? "");
-				if (!OWNER_RE.test(owner)) throw bad("owner: lower-case letters, digits or dashes (the agent or project the sandbox is for)");
+				const owner = actingOwner();
+				if (a?.owner !== undefined && a.owner !== owner) throw new d.VerbError(403, `a sandbox can only be created for the caller's own owner (${owner}), not ${String(a.owner).slice(0, 40)}`);
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
 				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
 				// Quota: what all sandboxes (and builds in progress), and this owner's, would use with this one added.
 				const { total, owner: mine, over } = await quotaWith({ name, owner, vcpus, memory_gib, disk_gib });
-				return { resolved: { distro, name, owner, vcpus, memory_gib, disk_gib, network: "agents-lan", quota_after: { total, owner: mine }, over_quota: over },
-					summary: `Create sandbox "${name}" for ${owner}: ${distro}, ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk on agents-lan${over.length ? ` (OVER QUOTA: ${over.join("; ")})` : ""}` };
+				return { resolved: { distro, name, owner, vcpus, memory_gib, disk_gib, network: `agents-${owner}`, quota_after: { total, owner: mine }, over_quota: over },
+					summary: `Create sandbox "${name}" for ${owner}: ${distro}, ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk on agents-${owner}${over.length ? ` (OVER QUOTA: ${over.join("; ")})` : ""}` };
 			}
 			case "sandbox_reset":
 			case "sandbox_destroy": {
 				const vm = await vmOf(a?.name);
 				if (!vm.tags.includes("sandbox")) throw new d.VerbError(403, `${vm.name} is not a sandbox (no tag "sandbox"); only sandboxes can be ${verb === "sandbox_reset" ? "reset" : "destroyed"} this way`);
 				const owner = vm.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
+				const me = actingOwner();
+				if (owner !== me) throw new d.VerbError(403, `${vm.name} belongs to ${owner ?? "no owner"}, not ${me}: a conversation acts only on its own owner's sandboxes`);
 				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, ip: vm.ip },
 					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} to its "clean" snapshot (everything since is lost)` : `DESTROY sandbox ${vm.name}${owner ? ` (owner ${owner})` : ""}: delete the VM, its disks and snapshots` };
 			}
@@ -172,7 +181,7 @@ export function createPlans(d: Deps) {
 		if (!/^[\w:.-]{1,120}$/.test(key)) throw bad("key is required (the caller's idempotency key)");
 		const same = all().find((p) => p.key === key);
 		if (same) return same; // the same tool call asking again (replay, wake) gets the same plan
-		const { resolved, summary } = await resolve(String(body?.verb ?? ""), body?.args ?? {});
+		const { resolved, summary } = await resolve(String(body?.verb ?? ""), body?.args ?? {}, body?.as_owner);
 		const ttl = Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb: String(body.verb), args: body.args ?? {},
 			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
@@ -255,9 +264,9 @@ export function createPlans(d: Deps) {
 					const args = [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), r.network];
 					startJob(p, "new-vm.sh", args); save(p); return p;
 				}
-				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "agents-lan", r.owner]); save(p); return p;
-				case "sandbox_reset": startJob(p, "sandbox-op.sh", ["reset", r.vm]); save(p); return p;
-				case "sandbox_destroy": startJob(p, "sandbox-op.sh", ["destroy", r.vm]); save(p); return p;
+				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "sandbox", r.owner]); save(p); return p;
+				case "sandbox_reset": startJob(p, "sandbox-op.sh", ["reset", r.vm, r.owner]); save(p); return p;
+				case "sandbox_destroy": startJob(p, "sandbox-op.sh", ["destroy", r.vm, r.owner]); save(p); return p;
 			}
 			p.status = "done";
 		} catch (e: any) {
