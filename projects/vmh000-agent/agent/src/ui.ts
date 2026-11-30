@@ -190,7 +190,7 @@ export function createUi(d: Deps) {
 				const taskId = taskIdOfKey(plan.key);
 				const woke = taskId === undefined ? "no task" : await harness.signal(taskId, Approval, DECISION_KEY, { outcome: plan.status === "approved" ? "approved" : "denied" }, context).catch((e: any) => `error: ${e?.message ?? e}`);
 				d.log(`ui: plan ${id} ${plan.status}; wake: ${typeof woke === "string" ? woke : JSON.stringify(woke)}`);
-				json(res, 200, { plan });
+				json(res, 200, { plan, wake: typeof woke === "string" ? woke : (woke as any)?.kind ?? woke });
 			} catch (e: any) {
 				d.log(`ui: plan ${id} ${op} refused: ${String(e?.message ?? e)}`);
 				json(res, [400, 404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) });

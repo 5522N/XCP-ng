@@ -24,6 +24,7 @@ export type Plan = {
 	id: string; key: string; verb: string; args: Record<string, unknown>;
 	resolved: Record<string, unknown>; summary: string; created: string; expires: string; status: PlanStatus;
 	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; reason?: string };
+	lapsed?: string; // set when an approval was not used within RUN_WINDOW_MS (status becomes "expired")
 	result?: unknown; job?: { pid: number; started: string; finished?: string; exit?: number; log: string; exitFile: string };
 };
 
@@ -43,6 +44,10 @@ type Deps = {
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
 const LIMITS = { vcpus: [1, 8], memory_gib: [1, 32], disk_gib: [10, 200] } as const; // per-VM sanity caps; change here
 const NAME_RE = /^[a-z0-9][a-z0-9-]{1,30}$/;
+// An approval is for "now": an approved plan must START within this window, or it lapses (status "expired").
+// It bounds what a lost wake-up signal can do (the agent would otherwise find the approval at the plan's
+// expiry, up to a day later) and covers the agent's 30 min of retries while the operation lock is busy.
+export const RUN_WINDOW_MS = 45 * 60_000;
 
 export function createPlans(d: Deps) {
 	const dir = join(d.stateDir, "plans");
@@ -59,8 +64,13 @@ export function createPlans(d: Deps) {
 			p.status = "expired"; p.decision = { kind: "expired", at: new Date().toISOString() }; save(p);
 			d.logmd(`Agent plan expired** \`${p.id}\`: ${p.summary}. Nobody approved it in time; nothing was changed.`).catch(() => {});
 		}
+		if (p.status === "approved" && Date.parse(p.decision?.at ?? "") + RUN_WINDOW_MS < Date.now()) {
+			p.status = "expired"; p.lapsed = new Date().toISOString(); save(p);
+			d.logmd(`Approval lapsed** \`${p.id}\`: ${p.summary}. Approved but not started within ${RUN_WINDOW_MS / 60_000} min; nothing was changed.`).catch(() => {});
+		}
 		return p;
 	}
+	const inflight = new Set<string>(); // inline XO actions running in THIS process (see poll)
 	const all = () => readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => load(f.slice(0, -5)));
 
 	/** Validate and resolve a proposal into an exact, immutable plan. Throws 400/404/409 on anything doubtful. */
@@ -143,8 +153,11 @@ export function createPlans(d: Deps) {
 	}
 	async function deny(id: string, reason: unknown): Promise<Plan> {
 		const p = load(id);
-		if (p.status !== "pending") return p; // already decided: denying again changes nothing
-		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: String(reason ?? "").slice(0, 200) || undefined }; save(p);
+		// Pending: a plain denial. Approved but not started: the owner withdraws the approval. Anything
+		// else is decided or running already: denying again changes nothing.
+		if (p.status !== "pending" && p.status !== "approved") return p;
+		const withdrawn = p.status === "approved";
+		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: (withdrawn ? "approval withdrawn: " : "") + String(reason ?? "").slice(0, 200) || undefined }; save(p);
 		await d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}${p.decision.reason ? ` (${p.decision.reason})` : ""}. Nothing was changed.`);
 		return p;
 	}
@@ -166,6 +179,7 @@ export function createPlans(d: Deps) {
 		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
 		const lock = d.lockAcquire(holder(p), p.summary);
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
+		inflight.add(p.id); // before the status is saved, so poll() never mistakes it for a cut-off action
 		p.status = "executing"; save(p);
 		await d.logmd(`Executing plan** \`${p.id}\`: ${p.summary}.`);
 		const r = p.resolved as any;
@@ -184,14 +198,21 @@ export function createPlans(d: Deps) {
 			p.status = "done";
 		} catch (e: any) {
 			p.status = "failed"; p.result = { error: d.scrub(String(e?.message ?? e)) };
-		}
+		} finally { inflight.delete(p.id); }
 		d.lockRelease(holder(p)); d.invalidate(); save(p);
 		await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}.`);
 		return p;
 	}
 
-	/** Settle jobs: finished (exit file) → done/failed; process gone without an exit code → interrupted. */
+	/** Settle jobs: finished (exit file) → done/failed; process gone without an exit code → interrupted.
+	 *  Also settles an INLINE action that a broker restart cut off (executing, no job, not running in this
+	 *  process) as interrupted: XO may or may not have done it, so the result says to check the VM. */
 	async function poll() {
+		for (const p of all().filter((x) => x.status === "executing" && !x.job && !inflight.has(x.id))) {
+			p.status = "interrupted"; p.result = { error: "the broker restarted while this XO action ran; whether XO finished it is unknown: check the VM" };
+			d.lockRelease(holder(p)); d.invalidate(); save(p);
+			await d.logmd(`Plan interrupted** \`${p.id}\`: ${p.summary}. The broker restarted during the XO call; outcome unknown, check the VM.`);
+		}
 		for (const p of all().filter((x) => x.status === "executing" && x.job)) {
 			const j = p.job!;
 			let alive = true;

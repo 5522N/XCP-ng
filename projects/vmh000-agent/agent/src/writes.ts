@@ -71,7 +71,9 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number }) {
 				return text(`${plan.status === "failed" ? "FAILED" : "INTERRUPTED (the job's process vanished)"}: ${plan.summary}. ${job?.output ? `Last lines of the job log:\n${tail(job.output, 25)}` : JSON.stringify(plan.result ?? {}).slice(0, 400)}\nPlan ${plan.id}; the operations log has the details. Do not retry without asking the owner.`, true);
 			}
 			case "denied": return text(`The owner DENIED this: ${plan.summary}${plan.decision?.reason ? ` (reason: ${plan.decision.reason})` : ""}. Nothing was changed. Do not propose it again unless asked.`, true);
-			case "expired": return text(`Nobody approved this in time, so it expired: ${plan.summary}. Nothing was changed.`, true);
+			case "expired": return text(plan.lapsed
+				? `The owner approved this, but it did not start within the run window, so the approval lapsed: ${plan.summary}. Nothing was changed; ask the owner before proposing it again.`
+				: `Nobody approved this in time, so it expired: ${plan.summary}. Nothing was changed.`, true);
 			default: return text(`Plan ${plan.id} is in an unknown state (${plan.status}); nothing more was done.`, true);
 		}
 	}
@@ -92,10 +94,11 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number }) {
 				const plan = await brokerGet(cfg, `plans/${cp.plan_id}`, api.signal);
 				return react(plan, false, cp, api, context);
 			},
-			// Stopped while waiting for the owner: deny the plan, so it cannot be approved and run later.
+			// Stopped while waiting for the owner, or approved but not yet started (waiting for the lock): deny
+			// the plan, so it cannot be approved or run later with nobody waiting for it.
 			cancel: async (_args: any, api: any, context: any) => {
 				const cp = api.checkpoint as Checkpoint | undefined;
-				if (cp?.phase === "approval") await brokerPost(cfg, `plans/${cp.plan_id}/deny`, { reason: "the agent's request was stopped" }).catch(() => undefined);
+				if (cp?.phase === "approval" || cp?.phase === "approved") await brokerPost(cfg, `plans/${cp.plan_id}/deny`, { reason: "the agent's request was stopped" }).catch(() => undefined);
 			},
 		} as any);
 

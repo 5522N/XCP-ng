@@ -234,7 +234,9 @@ async function decide(p, kind, card) {
 			const cred = await navigator.credentials.get({ publicKey: { ...pk, challenge: b64uToBuf(pk.challenge), allowCredentials: pk.allowCredentials.map((c) => ({ ...c, id: b64uToBuf(c.id) })) } });
 			const assertion = { id: cred.id, clientDataJSON: bufToB64u(cred.response.clientDataJSON), authenticatorData: bufToB64u(cred.response.authenticatorData), signature: bufToB64u(cred.response.signature) };
 			const r = await api(`/api/approvals/${p.id}/approve`, { method: "POST", body: JSON.stringify({ assertion }) });
-			out.textContent = `Approved (${r.plan.status}). The agent runs it now and reports in the conversation.`;
+			const woke = String(r.wake ?? "").includes("delivered");
+			out.textContent = woke ? `Approved (${r.plan.status}). The agent runs it now and reports in the conversation.`
+				: `Approved (${r.plan.status}), but the agent did not wake (${r.wake}). It runs only if the agent picks it up within 45 min; otherwise the approval lapses. You can withdraw it under "recent decisions".`;
 		} else {
 			const r = await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "denied in the console" }) });
 			out.textContent = `Denied (${r.plan.status}). Nothing was changed.`;
@@ -272,7 +274,9 @@ async function renderApprovals() {
 	const cards = a.pending.map((p) => keep.get(p.id) ?? planCard(p));
 	const statusTag = (s) => h("span", { class: `tag ${s === "done" ? "" : s === "failed" || s === "interrupted" ? "bad" : "muted"}`, text: s });
 	const recent = a.recent.length ? h("details", { class: "recent-plans" }, h("summary", { text: `recent decisions · ${a.recent.length}` }),
-		h("table", { class: "table" }, h("tbody", {}, a.recent.map((p) => h("tr", {}, h("td", {}, statusTag(p.status)), h("td", { text: p.summary }), h("td", { class: "mono", text: fmtDate(p.decision?.at ?? p.created) })))))) : null;
+		h("table", { class: "table" }, h("tbody", {}, a.recent.map((p) => h("tr", {}, h("td", {}, statusTag(p.status)), h("td", { text: p.summary }), h("td", { class: "mono", text: fmtDate(p.decision?.at ?? p.created) }),
+			// An approved plan that has not started yet (waiting for the agent or the lock) can still be withdrawn.
+			h("td", {}, p.status === "approved" ? h("button", { class: "btn ghost", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "withdrawn in the console" }) }).catch(() => {}); renderApprovals(); } }, "withdraw") : null)))))) : null;
 	const open = $(".recent-plans", box)?.open;
 	box.replaceChildren(...cards, ...(recent ? [recent] : []));
 	if (open && recent) recent.open = true;

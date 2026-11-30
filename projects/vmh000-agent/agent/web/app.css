@@ -38,6 +38,10 @@ body.console { height: 100vh; display: grid; overflow: hidden;
 
 /* ---- chat --------------------------------------------------------------------------------------- */
 .chat { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto auto; min-height: 0; min-width: 0; }
+/* Explicit rows: a hidden child (display: none) leaves the grid, and without these the transcript would
+   slide into the "auto" row and the composer into the stretching one. */
+.chat > .chat-head { grid-row: 1; } .chat > .approvals { grid-row: 2; } .chat > .transcript { grid-row: 3; }
+.chat > .live { grid-row: 4; } .chat > .composer { grid-row: 5; }
 .chat-head { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); border-bottom: var(--rule); }
 .transcript { overflow: auto; padding: var(--sp-4) var(--sp-5); display: grid; gap: var(--sp-4); align-content: start; }
 .msg { display: grid; gap: var(--sp-1); max-width: 78ch; }
