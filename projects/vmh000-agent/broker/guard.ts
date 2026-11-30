@@ -47,7 +47,7 @@ export type Inventory = { vms: Record<string, { name: string; tags: string[] }>;
 export type GwEvent = { at: number; kind: "lan-drop" | "in-drop" | "martian" | "drop" | "allow"; iface: string; mac?: string; src?: string; dst?: string; proto?: string; dport?: number };
 export type Finding = {
 	id: string; rule: "G1" | "G2" | "G3" | "G4" | "G5"; vm: string; uuid?: string; first: string; last: string;
-	evidence: string; mode: Mode | "alert"; action?: string; contained_at?: string;
+	evidence: string; mode: Mode | "alert"; action?: string; contained_at?: string; attempts?: number;
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -311,16 +311,35 @@ export function createGuard(d: GuardDeps) {
 				const key = `${h.rule}:${h.uuid ?? h.vm}`;
 				let f = st.findings.find((x) => `${x.rule}:${x.uuid ?? x.vm}` === key && Date.parse(x.last) > t - 10 * MIN);
 				const iso = new Date(t).toISOString();
-				if (f) { f.last = iso; f.evidence = h.evidence; continue; }
+				if (f) {
+					f.last = iso; f.evidence = h.evidence;
+					// A containment that failed is retried every cycle while the finding lasts, up to 5 attempts.
+					if (f.mode === "act" && !f.contained_at && (f.attempts ?? 1) < 5) {
+						f.attempts = (f.attempts ?? 1) + 1;
+						const r = await d.contain(h.vm, `guard ${h.rule}: ${h.evidence}`);
+						f.action = r.ok ? `paused (attempt ${f.attempts})` : `pause FAILED (attempt ${f.attempts}): ${r.line.slice(0, 160)}`;
+						if (r.ok) {
+							f.contained_at = iso;
+							await d.logmd(`GUARD CONTAINED** ${h.vm} (${h.rule}, finding \`${f.id}\`, attempt ${f.attempts}): ${h.evidence}.`);
+							await d.notify("vmh000 GUARD: VM paused", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
+						} else if (f.attempts === 5) {
+							await d.logmd(`GUARD COULD NOT CONTAIN** ${h.vm} (${h.rule}, \`${f.id}\`) after 5 attempts: ${f.action}. The owner must stop it by hand.`);
+							await d.notify("vmh000 GUARD FAILED", `could not pause ${h.vm} (${h.rule}); stop it by hand`);
+						}
+					}
+					continue;
+				}
 				const dec = decide(c, h.uuid, h.rule);
 				f = { id: `g-${t.toString(36)}-${st.findings.length}`, rule: h.rule, vm: h.vm, uuid: h.uuid, first: iso, last: iso, evidence: h.evidence, mode: dec.mode };
 				st.findings.push(f);
 				const scope = h.uuid && inv.vms[h.uuid]?.tags.includes("sandbox") ? "sandboxes" : "others";
 				if (dec.mode === "act") {
 					const r = await d.contain(h.vm, `guard ${h.rule}: ${h.evidence}`);
-					f.action = r.ok ? "paused" : `pause FAILED: ${r.line.slice(0, 160)}`; if (r.ok) f.contained_at = iso;
-					await d.logmd(`GUARD CONTAINED** ${h.vm} (${h.rule}, finding \`${f.id}\`): ${h.evidence}. Action: ${f.action}. Only the owner releases it (Touch ID, or scripts/vm-contain.sh release).`);
-					await d.notify("vmh000 GUARD: VM paused", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
+					f.attempts = 1;
+					f.action = r.ok ? "paused" : `pause FAILED (attempt 1, retried every 30 s): ${r.line.slice(0, 160)}`; if (r.ok) f.contained_at = iso;
+					await d.logmd(r.ok ? `GUARD CONTAINED** ${h.vm} (${h.rule}, finding \`${f.id}\`): ${h.evidence}. Paused. Only the owner releases it (Touch ID, or scripts/vm-contain.sh release).`
+						: `GUARD CONTAINMENT FAILED** ${h.vm} (${h.rule}, finding \`${f.id}\`): ${h.evidence}. ${f.action}`);
+					await d.notify(r.ok ? "vmh000 GUARD: VM paused" : "vmh000 GUARD: pause FAILED, retrying", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
 				} else if (dec.mode === "observe") {
 					st.wouldAct[scope] = (st.wouldAct[scope] ?? 0) + 1;
 					f.action = "would pause (observe mode)";
@@ -345,7 +364,7 @@ export function createGuard(d: GuardDeps) {
 	 *  lets the agent contain a non-sandbox VM by policy (plans.ts vm_contain). */
 	function activeFinding(uuid: string): Finding | undefined {
 		const t = now();
-		return st.findings.find((f) => f.uuid === uuid && Date.parse(f.last) > t - 10 * MIN && (f.mode === "act" || f.action === "paused"));
+		return st.findings.find((f) => f.uuid === uuid && Date.parse(f.last) > t - 10 * MIN && f.mode === "act");
 	}
 	function status() {
 		const c = config();

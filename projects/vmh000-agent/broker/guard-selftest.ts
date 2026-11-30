@@ -103,6 +103,15 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		check("guard loop: act mode pauses the probing sandbox at once", contained.length === 1 && contained[0] === "sbx-a" && g.activeFinding("u-a")?.rule === "G1");
 		await g.tick();
 		check("guard loop: the same finding is not contained twice", contained.length === 1);
+		// A failed containment is retried on the next cycles (the first live test failed once, 2026-11-30).
+		rmSync(join(dir, "guard-state.json")); contained = [];
+		let failures = 2;
+		const realContain = deps.contain;
+		deps.contain = async (vm: string) => { if (failures-- > 0) return { ok: false, line: "CONTAIN_FAILED test" }; return realContain(vm); };
+		g = createGuard(deps); await g.tick(); await g.tick(); await g.tick();
+		const fr2 = g.status().findings[0] as any;
+		check("guard loop: a failed pause is retried until it works", contained.length === 1 && fr2.attempts === 3 && /paused \(attempt 3\)/.test(fr2.action));
+		deps.contain = realContain;
 		// Hold: the isolation gate test exempts named VMs.
 		rmSync(join(dir, "guard-state.json")); contained = [];
 		writeFileSync(join(dir, "guard-hold.json"), JSON.stringify({ vms: { "sbx-a": new Date(now + 600_000).toISOString() } }));

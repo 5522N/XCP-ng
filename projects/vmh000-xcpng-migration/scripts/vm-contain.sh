@@ -25,7 +25,9 @@ die() { echo "CONTAIN_FAILED $vm: $*"; exit 1; }
 reason=${${reason//[[:cntrl:]]/ }[1,200]}
 [[ $op != release && $vm == xo && ${VMC_ALLOW_XO:-0} != 1 ]] && die "xo is never contained automatically (set VMC_ALLOW_XO=1 to do it by hand)"
 SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/vmh000_xcpng_ed25519 root@192.0.2.7)
-out=$("${SSH[@]}" bash -s -- "$op" "$vm" "$reason" <<'DOM0' 2>&1 | grep -v '^\*\*'
+# ssh joins its arguments into ONE remote command line, so each is quoted for the remote shell: a reason with
+# parentheses broke the first live guard containment (2026-11-30 15:41).
+out=$("${SSH[@]}" bash -s -- ${(qq)op} ${(qq)vm} ${(qq)reason} <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 op=$1 name=$2 reason=$3
 u=$(xe vm-list name-label="$name" is-a-snapshot=false is-control-domain=false --minimal)

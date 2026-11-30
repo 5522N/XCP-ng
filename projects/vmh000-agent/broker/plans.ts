@@ -200,7 +200,7 @@ export function createPlans(d: Deps) {
 				// A contained sandbox: a reset would wipe the evidence, so it needs the owner's Touch ID (never policy).
 				const contained = vm.tags.includes("contained");
 				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, by: me, ip: vm.ip, ...(contained ? { contained: true } : {}) },
-					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} (owner ${owner})${by} to its "clean" snapshot (everything since is lost)` : `DESTROY sandbox ${vm.name} (owner ${owner})${by}: delete the VM, its disks and snapshots` };
+					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} (owner ${owner})${by} to its "clean" snapshot (everything since is lost)${contained ? " — it is CONTAINED: the reset wipes the evidence, so it needs the owner" : ""}` : `DESTROY sandbox ${vm.name} (owner ${owner})${by}: delete the VM, its disks and snapshots` };
 			}
 			default: throw bad(`unknown verb ${verb}`);
 		}
