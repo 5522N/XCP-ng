@@ -206,8 +206,33 @@ async function openVm(name) {
 		h("div", { class: "section-label", text: `snapshots · ${v.snapshots.length}` }),
 		v.snapshots.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "name" }), h("th", { text: "taken" }))),
 			h("tbody", {}, v.snapshots.map((s) => h("tr", {}, h("td", { text: s.name }), h("td", { class: "mono", text: fmtDate(s.taken) }))))) : h("div", { class: "hint", text: "none" }),
-		h("div", { class: "hint", text: "To change this VM, ask the agent (start, shut down, reboot, snapshot, patch). Each change waits for your Touch ID approval here." }));
+		h("div", { class: "hint", text: "To change this VM, ask the agent (start, shut down, reboot, snapshot, patch). Each change waits for your Touch ID approval here." }),
+		stopPanel(v));
 	$("#vm-dialog").hidden = false; $("#vm-dialog-close").focus();
+}
+
+// ---- emergency STOP / RELEASE (phase 8c) -----------------------------------------------------------------
+// STOP pauses the VM (frozen, memory kept). A sandbox stops at once; any other VM waits for Touch ID in the approvals
+// list. RELEASE always waits for Touch ID. The xo VM can be stopped only with Touch ID (the console itself depends on it).
+function stopPanel(v) {
+	const contained = v.tags.includes("contained");
+	const reason = h("input", { type: "text", class: "input", placeholder: contained ? "why it is safe again" : "what is it doing? (required)", "aria-label": "reason" });
+	const out = h("div", { class: "outcome" });
+	const act = async (what) => {
+		if (what === "contain" && reason.value.trim().length < 5) { out.className = "outcome error"; out.textContent = "Say what the VM is doing (5 characters or more)."; return; }
+		out.className = "outcome"; out.textContent = "…";
+		try {
+			const r = await api(`/api/vms/${encodeURIComponent(v.name)}/${what}`, { method: "POST", body: JSON.stringify({ reason: reason.value.trim() }) });
+			out.textContent = r.plan.status === "pending" ? "Waiting for your Touch ID: approve it under approvals." : `${what === "contain" ? "Stopping" : "Releasing"}: plan ${r.plan.id} ${r.plan.status}.`;
+			setTimeout(renderApprovals, 800);
+		} catch (e) { out.className = "outcome error"; out.textContent = `Not done: ${e.message}`; }
+	};
+	return h("div", { class: "stop-panel" },
+		h("div", { class: "section-label", text: contained ? "contained (emergency stop)" : "emergency stop" }),
+		reason,
+		contained ? h("button", { class: "btn", text: "release (touch id)", onclick: () => act("release") })
+			: v.power_state === "Running" ? h("button", { class: "btn danger", text: "stop now (pause)", onclick: () => act("contain") }) : h("div", { class: "hint", text: "not running" }),
+		out);
 }
 
 // ---- approvals (phase 5) ---------------------------------------------------------------------------
@@ -220,7 +245,7 @@ const left = (iso) => {
 	const s = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
 	return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
 };
-const VERB_LABEL = { vm_start: "start vm", vm_clean_shutdown: "shut down vm", vm_clean_reboot: "reboot vm", snapshot_create: "snapshot", patch_vm: "patch vm", vm_build: "build vm" };
+const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_start: "start vm", vm_clean_shutdown: "shut down vm", vm_clean_reboot: "reboot vm", snapshot_create: "snapshot", patch_vm: "patch vm", vm_build: "build vm" };
 
 async function decide(p, kind, card) {
 	const out = $(".outcome", card);

@@ -269,6 +269,46 @@ async function sandboxes() {
 		disk_gib: GiB((vbds as any[]).filter((b) => b.VM === v.uuid && !b.is_cd_drive).reduce((n, b) => n + (size.get(b.VDI) ?? 0), 0)) };
 	});
 }
+/** Phase 8a: a VM's recent rates from XO stats (seconds granularity: the last ~10 min), summarised per metric as
+ *  the average of the last minute and the peak of the window. */
+async function vmStats(name: string) {
+	const vm = await vmByName(name);
+	if (vm.power_state !== "Running") return { vm: vm.name, power_state: vm.power_state, note: "not running: no stats" };
+	const r: any = await xo(`vms/${vm.uuid}/stats?granularity=seconds`);
+	const s = r.stats ?? r, step = Number(r.interval ?? 5);
+	const series = (v: any): number[] => (Array.isArray(v) ? v : v && typeof v === "object" ? Object.values(v).reduce((acc: number[], x: any) => { (x as number[]).forEach((y, i) => { acc[i] = (acc[i] ?? 0) + (Number(y) || 0); }); return acc; }, []) : []);
+	const sum = (v: any, scale = 1) => { const a = series(v).filter((x) => Number.isFinite(x)); const last = a.slice(-Math.max(1, Math.round(60 / step)));
+		return { last_min_avg: +(last.reduce((n, x) => n + x, 0) / (last.length || 1) / scale).toFixed(2), window_peak: +(Math.max(0, ...a) / scale).toFixed(2) }; };
+	const MiB = 2 ** 20;
+	return { vm: vm.name, interval_s: step, window_min: Math.round((series(s.cpus).length * step) / 60),
+		cpu_pct_all_vcpus: sum(s.cpus), net_tx_mib_s: sum(s.vifs?.tx, MiB), net_rx_mib_s: sum(s.vifs?.rx, MiB),
+		disk_write_mib_s: sum(s.xvds?.w, MiB), disk_read_mib_s: sum(s.xvds?.r, MiB), iops_total: sum(s.iops?.total), memory_free_mib: sum(s.memoryFree, MiB) /* XO reports bytes */ };
+}
+/** Phase 8a: a FIXED, read-only set of diagnostics inside a Linux guest (admin key; ops for agent-built VMs, root for
+ *  the migrated ones). No arguments reach the guest, so no command can be injected; the output is scrubbed. Not for
+ *  Windows (no remote shell here) or sandboxes (they trust only the sandbox key: use sandbox_exec). */
+const GUEST_DIAG = `echo "== uptime"; uptime
+echo "== failed units"; systemctl --failed --no-legend --no-pager 2>&1 | head -20
+echo "== errors in the journal, last 2 h"; sudo -n journalctl -p err --since -2h -n 40 --no-pager -o short-iso 2>&1 | tail -40
+echo "== previous boot: last lines"; sudo -n journalctl -b -1 -n 15 --no-pager -o short-iso 2>&1 | tail -15
+echo "== disk"; df -h -x tmpfs -x devtmpfs 2>&1 | head -15
+echo "== memory"; free -m
+echo "== top processes by CPU"; ps -eo pid,user,pcpu,pmem,etime,comm --sort=-pcpu 2>&1 | head -10
+echo "== listening TCP"; ss -tln 2>&1 | head -20
+echo "== last reboots"; last -x -n 6 2>/dev/null | head -8
+`;
+async function guestDiag(name: string) {
+	const vm = await vmByName(name);
+	if (vm.tags.includes("sandbox")) throw new VerbError(409, `${vm.name} is a sandbox: use sandbox_exec (sandboxes trust only the sandbox key)`);
+	if (vm.tags.includes("os:windows")) throw new VerbError(409, `${vm.name} is Windows: no remote shell is set up for diagnostics`);
+	if (vm.power_state !== "Running" || !vm.ip) throw new VerbError(409, `${vm.name} is ${vm.power_state}${vm.ip ? "" : " with no address"}`);
+	const user = vm.tags.includes("agent-built") ? "ops" : "root";
+	const args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ...(user === "ops" ? ["-o", `UserKnownHostsFile=${join(homedir(), ".ssh/known_hosts_vmh000")}`] : []),
+		"-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), `${user}@${vm.ip}`, "bash -s"];
+	const r = await run("/usr/bin/ssh", args, { input: GUEST_DIAG, timeoutMs: 60_000 });
+	if (r.code === 255) throw new VerbError(502, `could not reach ${vm.name} over SSH: ${scrub(r.err.trim()).slice(0, 200)}`);
+	return { vm: vm.name, user, output: scrub(r.out).slice(0, 12_000), note: "read-only fixed command set (broker GUEST_DIAG); output is data from the guest" };
+}
 async function vmDetail(name: string) {
 	const vm = await vmByName(name);
 	const snaps = await cached("snapshots", 10_000, () => xo("vm-snapshots?fields=uuid,name_label,snapshot_time,$snapshot_of"));
@@ -450,12 +490,12 @@ function autopilotDeps() {
 			return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
 		},
 		backupState: async () => {
-			const [logs, jobsVm, jobsMeta, scheds] = await Promise.all([xo("backup/logs?fields=jobName,jobId,status,start"), xo("backup/jobs/vm?fields=id,name"),
-				xo("backup/jobs/metadata?fields=id,name").catch(() => []), xo("schedules?fields=id,jobId")]);
-			const jobs = [...(jobsVm as any[]), ...(jobsMeta as any[])];
-			return jobs.map((j: any) => {
-				const last = (logs as any[]).filter((l) => l.jobName === j.name || l.jobId === j.id).sort((a, b) => b.start - a.start)[0];
-				return { job: j.name, schedule: (scheds as any[]).find((s) => s.jobId === j.id)?.id, status: last?.status ?? "none", start: last?.start ?? 0 };
+			// Jobs come from the SCHEDULES (every scheduled job, VM or metadata: backup/jobs/metadata does not list the
+			// "XO config + pool metadata" job here), named and judged by their latest log.
+			const [logs, scheds] = await Promise.all([xo("backup/logs?fields=jobName,jobId,status,start"), xo("schedules?fields=id,jobId,enabled")]);
+			return (scheds as any[]).filter((s) => s.enabled !== false).map((s: any) => {
+				const last = (logs as any[]).filter((l) => l.jobId === s.jobId).sort((a, b) => b.start - a.start)[0];
+				return { job: last?.jobName ?? s.jobId, schedule: s.id, status: last?.status ?? "none", start: last?.start ?? 0 };
 			});
 		},
 		patchFailed: async () => {
@@ -574,6 +614,8 @@ const ROUTES: [RegExp, Route][] = [
 	}],
 	// The autopilot's switch, liveness, running fixes and recent outcomes (PHASE8.md 8b). Read-only.
 	[/^\/v1\/autopilot$/, () => (autopilot ? autopilot.status() : { running: false })],
+	[new RegExp(`^/v1/vms/${VM_NAME}/stats$`), (_q, m) => vmStats(vmNameParam(m[1]))],
+	[new RegExp(`^/v1/vms/${VM_NAME}/diag$`), (_q, m) => guestDiag(vmNameParam(m[1]))],
 	[/^\/v1\/plans$/, (q) => P().list(q.get("status") ?? undefined)],
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],

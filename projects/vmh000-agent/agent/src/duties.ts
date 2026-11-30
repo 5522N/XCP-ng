@@ -153,6 +153,31 @@ export const DUTIES: Record<string, Duty> = {
 				] };
 		},
 	},
+	autopilot: {
+		// PHASE8.md 8b: the broker's autopilot runs the routine fixes and notifies; this duty copies its fixes and their
+		// outcomes, open circuit breakers and VMs waiting to be started into the Watch feed (and so into triage).
+		title: "autopilot", every: 2 * MIN, quiet: true,
+		async check(prev, d) {
+			const a: any = await brokerGet(d.broker, "autopilot");
+			if (a.running === false) return { ok: false, summary: "not running in the broker", state: prev ?? {}, events: prev?.down ? [] : [{ level: "alert" as const, text: "the autopilot is not running in the broker" }] };
+			const key = (r: any) => `${r.at}|${r.rb}|${r.target}|${r.outcome ?? "running"}`;
+			const seen: string[] = prev?.seen ?? [];
+			const fresh = (a.recent ?? []).filter((r: any) => !seen.includes(key(r))).reverse();
+			const breakers = Object.keys(a.breaker ?? {}).filter((k) => (a.breaker[k] ?? 0) >= 2);
+			const waiting = Object.keys(a.halted_waiting ?? {});
+			const failing = Object.entries<any>(a.liveness ?? {}).filter(([, l]) => l.failingSince).map(([vm]) => vm);
+			return { ok: a.enabled && !breakers.length && !failing.length,
+				summary: `autopilot ${a.enabled ? "on" : "OFF"}; ${failing.length ? `NOT ANSWERING: ${failing.join(", ")}` : "keep-running VMs answer"}${breakers.length ? `; breakers open: ${breakers.join(", ")}` : ""}`,
+				state: { seen: [...seen, ...fresh.map(key)].slice(-400), breakers, waiting, failing },
+				events: [
+					...fresh.map((r: any) => ({ level: (r.outcome === "failed" || r.outcome === "interrupted" ? "alert" : "info") as any,
+						text: `autopilot ${r.rb} ${r.target}: ${r.outcome ?? "started"} (${String(r.why).slice(0, 140)})` })),
+					...diff(prev?.breakers, breakers, (n) => `autopilot stopped trying ${n} after 2 failures: needs the owner`, (n) => `autopilot breaker cleared: ${n}`),
+					...diff(prev?.waiting, waiting, (n) => `${n} halted by itself; the autopilot will start it after the grace time`, (n) => `${n} no longer waiting to be started`),
+					...diff(prev?.failing, failing, (n) => `${n} does not answer its liveness probe`, (n) => `${n} answers its liveness probe again`),
+				] };
+		},
+	},
 	self: {
 		title: "the agent itself", every: HOUR,
 		async check(prev, d) {

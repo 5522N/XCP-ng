@@ -201,6 +201,24 @@ export function createUi(d: Deps) {
 			} catch (e: any) { json(res, 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
+		// ---- the owner's emergency STOP and RELEASE (PHASE8.md 8c). The plan acts for the administrator "ops": a
+		// sandbox is paused at once (policy); any other VM, and every release, waits for the owner's Touch ID in the
+		// approvals list, and the console executes it after the approval (no agent tool is waiting for it).
+		if (req.method === "POST" && (m = p.match(/^\/api\/vms\/([^/]{1,200})\/(contain|release)$/))) {
+			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 8_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
+			let name: string;
+			try { name = decodeURIComponent(m[1]); } catch { json(res, 400, { error: "bad VM name" }); return true; }
+			const reason = typeof body.reason === "string" ? body.reason.slice(0, 200) : "";
+			try {
+				const plan: any = await brokerPost(d.broker, "plans", { verb: m[2] === "contain" ? "vm_contain" : "vm_release",
+					args: { name, reason: reason || (m[2] === "release" ? "released by the owner in the console" : ""), ...(m[2] === "contain" && body.mode === "shutdown" ? { mode: "shutdown" } : {}) },
+					as_owner: "ops", key: `console-${m[2]}-${Date.now()}` });
+				const done: any = plan.status === "approved" ? await brokerPost(d.broker, `plans/${plan.id}/execute`, {}) : plan;
+				d.log(`ui: console ${m[2]} ${name}: plan ${plan.id} ${done.status}`);
+				json(res, 200, { plan: done });
+			} catch (e: any) { json(res, [400, 403, 404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
 		if (req.method === "POST" && (m = p.match(/^\/api\/approvals\/(p-[a-z0-9]{10,40})\/(approve-options|approve|deny)$/))) {
 			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 32_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
 			const [, id, op] = m;
@@ -212,6 +230,13 @@ export function createUi(d: Deps) {
 				// Wake the waiting tool call. Its task id comes from the plan's key (digits only, checked), never
 				// from the request. The tool ignores the value and asks the broker, so a lost or extra signal is harmless.
 				const taskId = taskIdOfKey(plan.key);
+				// A plan the console made (STOP / RELEASE) has no waiting tool: the console executes it once approved.
+				if (String(plan.key).startsWith("console-") && plan.status === "approved") {
+					const ran: any = await brokerPost(d.broker, `plans/${id}/execute`, {});
+					d.log(`ui: console plan ${id} approved and started (${ran.status})`);
+					json(res, 200, { plan: ran, wake: "delivered: started by the console" });
+					return true;
+				}
 				const woke = taskId === undefined ? "no task" : await harness.signal(taskId, Approval, DECISION_KEY, { outcome: plan.status === "approved" ? "approved" : "denied" }, context).catch((e: any) => `error: ${e?.message ?? e}`);
 				d.log(`ui: plan ${id} ${plan.status}; wake: ${typeof woke === "string" ? woke : JSON.stringify(woke)}`);
 				json(res, 200, { plan, wake: typeof woke === "string" ? woke : (woke as any)?.kind ?? woke });

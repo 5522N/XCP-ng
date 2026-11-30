@@ -96,6 +96,10 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 			execute: async (args: any, api: any, context: any) => {
 				const cp = api.checkpoint as Checkpoint | undefined;
 				if (!cp) {
+					// The "triage" conversation investigates alerts unattended (PHASE8.md 8a): it reports and recommends, and
+					// asks for no changes, except an emergency stop, which the broker allows only on a guard finding.
+					if (name !== "vm_contain" && (await opts.ownerOf(api.conversationId)) === "triage")
+						return text("Refused: the triage conversation does not request changes. Put the recommended change in your report; the routine fixes run by themselves (autopilot) and the owner decides the rest.", true);
 					let plan: any;
 					// Sandbox verbs carry the conversation's owner; the broker refuses another owner's sandboxes.
 					const asOwner = sandbox ? await opts.ownerOf(api.conversationId) : undefined;

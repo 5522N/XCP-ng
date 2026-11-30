@@ -134,3 +134,10 @@ body.login { min-height: 100vh; display: grid; align-content: center; padding: v
 @media (max-width: 1180px) { body.console { grid-template-columns: 200px minmax(0, 1fr) 340px; } .hide-narrow { display: none; } }
 @media (max-width: 900px) { body.console { grid-template-columns: minmax(0, 1fr); grid-template-rows: var(--nav-h) auto minmax(0, 1fr) auto; overflow: auto; height: auto; }
   .side { border-right: 0; border-bottom: var(--rule); } .panel { border-left: 0; border-top: var(--rule); } }
+
+/* Phase 8c: the emergency stop panel in the VM dialog. The STOP button uses the error colour as a hairline, not a
+   fill (Intersect: one accent, hairlines not boxes); its outcome line reuses the plan card's error colour. */
+.stop-panel { display: grid; gap: 8px; margin-top: 16px; }
+.stop-panel .input { width: 100%; }
+.btn.danger { border-color: var(--error); color: var(--error); }
+.stop-panel .outcome.error { color: var(--error); }
