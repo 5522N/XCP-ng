@@ -21,6 +21,7 @@ import { defineExtension, defineSignal, defineTool } from "@earendil-works/pi-du
 import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
 import { scrubShapes } from "./scrub.ts";
+import { SITE } from "./site.ts";
 
 /** The console's wake-up call to a waiting tool. The value is informational only (see step 3 above). */
 export const Approval = defineSignal({ name: "vmh000.approval", version: 1, schema: obj({ outcome: oneOf(["approved", "denied"]) }) });
@@ -133,7 +134,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				vcpus: int({ minimum: 1, maximum: 8 }),
 				memory_gib: int({ minimum: 1, maximum: 32 }),
 				disk_gib: int({ minimum: 10, maximum: 200 }),
-				network: opt(str({ description: "'dhcp' (default) or a free static address 192.0.2.x/24" })),
+				network: opt(str({ description: `'dhcp' (default) or a free static address ${SITE.lanPrefix}.x/24` })),
 			})),
 		// Sandboxes (phase 7): VMs for AI agents and AI development, each owner on its own private network agents-<owner>.
 		// The owner is ALWAYS this conversation's name (set in code, not by the model): per-owner isolation, PHASE7.md.

@@ -1,0 +1,26 @@
+{
+ "_comment": "TEMPLATE (tracked). Copy to remediation.json in this folder and put in your own VM names; remediation.json is local only (git-ignored since 2026-11-30, because it names this site's VMs). Phase 8b autopilot configuration (PHASE8.md). keep_running: VMs the autopilot keeps up (owner's decision P4), each with the TCP port that proves it is alive (for example: xo 443, a Windows guest WinRM 5985, a Linux guest 22, agent-gw 22). services: the ONLY systemd units the autopilot may restart per Linux VM (owner's decision P5: an explicit list; empty until the owner adds units). A VM tagged 'maintenance' in XO is left alone. The broker re-reads this file every cycle.",
+ "keep_running": {
+  "xo": {
+   "probe": 443
+  },
+  "win-01": {
+   "probe": 5985
+  },
+  "rhel-01": {
+   "probe": 22
+  },
+  "agent-gw": {
+   "probe": 22
+  }
+ },
+ "services": {
+  "rhel-01": [],
+  "xo": [],
+  "agent-gw": []
+ },
+ "start_grace_min": 10,
+ "reboot_after_min": 15,
+ "snapshot_max_age_days": 14,
+ "patch_retry_hours": [10, 20]
+}

@@ -6,14 +6,16 @@
 # Logs in to the iLO JSON API with the Keychain password (sent on stdin to curl, never printed),
 # fetches /images/thumbnail.bmp, converts it with sips, and logs out. Prints only status lines.
 set -u
+source ${0:A:h}/site.sh || exit 1   # addresses and VM names from site.conf
 out=${1:?usage: ilo-thumb.sh <out.png>}
-ILO=https://192.0.2.3
-key=$(python3 - <<'PY'
-import json, subprocess, ssl, urllib.request
-pw = subprocess.run(["security","find-generic-password","-s","HPE iLO 4 vmh000 (192.0.2.3)","-a","Administrator","-w"],
+ILO=https://$SITE_ILO
+key=$(ILO_ADDR=$SITE_ILO python3 - <<'PY'
+import json, os, subprocess, ssl, urllib.request
+addr = os.environ["ILO_ADDR"]
+pw = subprocess.run(["security","find-generic-password","-s",f"HPE iLO 4 vmh000 ({addr})","-a","Administrator","-w"],
                     capture_output=True, text=True).stdout.rstrip("\n")
 ctx = ssl._create_unverified_context()
-req = urllib.request.Request("https://192.0.2.3/json/login_session",
+req = urllib.request.Request(f"https://{addr}/json/login_session",
       data=json.dumps({"method":"login","user_login":"Administrator","password":pw}).encode(),
       headers={"Content-Type":"application/json"})
 print(json.load(urllib.request.urlopen(req, context=ctx, timeout=15)).get("session_key",""))

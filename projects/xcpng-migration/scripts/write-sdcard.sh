@@ -4,8 +4,9 @@
 # node itself), then read the same range back and compare SHA-256. Log: ~/VMs/xcpng-iso/sdwrite.log
 # Usage: write-sdcard.sh <image> <MiB-to-write>
 set -u
+source ${0:A:h}/site.sh || exit 1   # addresses and VM names from site.conf
 img=$1; mib=$2; LOG=~/VMs/xcpng-iso/sdwrite.log
-SSH=(ssh -o BatchMode=yes -c aes128-gcm@openssh.com -i ~/.ssh/esxi_vmh000_rsa root@192.0.2.7)
+SSH=(ssh -o BatchMode=yes -c aes128-gcm@openssh.com -i ~/.ssh/esxi_vmh000_rsa root@$SITE_DOM0)
 DEV=/vmfs/devices/disks/mpx.vmhba32:C0:T0:L0
 echo "$(date +%T) writing $mib MiB of $img" >> $LOG
 l=$(head -c $((mib*1048576)) $img | tee >($SSH "dd of=$DEV bs=1M seek=1 conv=notrunc 2>/dev/null") | shasum -a 256 | awk '{print $1}')

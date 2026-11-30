@@ -10,9 +10,9 @@
 #     other owner's network), ONLY the sandbox SSH key (~/.ssh/vmh000_sandbox_ed25519.pub) for user ops, package
 #     repositories pointed at allow-listed hosts, tags sandbox / owner:<owner> / no-auto-patch, and a snapshot
 #     "clean" at the end (sandbox_reset reverts to it). It is reached through the jump host:
-#     ssh -i ~/.ssh/vmh000_sandbox_ed25519 -J jump@192.0.2.9 ops@10.66.N.x   (N: the owner's subnet)
+#     ssh -i ~/.ssh/vmh000_sandbox_ed25519 -J jump@<SITE_AGW> ops@<SITE_SBX_PREFIX>.N.x   (N: the owner's subnet)
 #     The older form `agents-lan <owner>` is still accepted and means the same.
-#   e.g.  new-vm.sh rocky9 rhel-02 2 4 40 192.0.2.20/24 192.0.2.1   (Rocky 9 if it must be in Azure Arc/Sentinel)
+#   e.g.  new-vm.sh rocky9 lab-rhel-02 2 4 40 <SITE_LAN_PREFIX>.20/24   (gateway defaults to SITE_LAN_GW; Rocky 9 if it must be in Azure Arc/Sentinel)
 #         new-vm.sh arch test-arch 1 2 20 dhcp
 #
 # What the new VM gets:
@@ -20,7 +20,7 @@
 #     SSH password logins off, root SSH login off;
 #   - a root password for the CONSOLE only, 40 random alphanumerics, stored in the Keychain as
 #     VMCONSOLE_<NAME> (upper case, '-' → '_'); only its SHA-512 crypt hash goes into the seed;
-#   - hostname <name>, fqdn <name>.lab.example, time zone Europe/London, root grown to <diskGiB>;
+#   - hostname <name>, fqdn <name>.<SITE_DOMAIN>, time zone Europe/London, root grown to <diskGiB>;
 #   - the XCP-ng guest agent 7.30 from the host's own guest-tools ISO (rpm on Rocky; the generic
 #     tarball plus its systemd unit on Arch, as Arch has no package for it), so XAPI/XO see the IP,
 #     the OS and can shut the VM down cleanly;
@@ -38,11 +38,13 @@
 # and the dom0 seed ISO is left in place: say so, and delete it once done (`rm /var/opt/iso/<seed>`).
 #
 # Assumptions: Local storage SR, Local ISOs SR (/var/opt/iso), bond network named "bond0 (eth0+eth1)";
-# DNS 192.0.2.1 then 198.51.100.254 and search domain lab.example for static addresses (as the xo VM).
+# DNS SITE_DNS1 then SITE_DNS2 and search domain SITE_DOMAIN for static addresses (as the xo VM); all addresses
+# come from site.conf.
 set -u
 here=${0:A:h}
+source $here/site.sh || exit 1
 source $here/secrets.sh
-distro=${1:?usage} name=${2:?usage} vcpus=${3:?usage} memg=${4:?usage} diskg=${5:?usage} ipnet=${6:?usage} gw=${7:-192.0.2.1}
+distro=${1:?usage} name=${2:?usage} vcpus=${3:?usage} memg=${4:?usage} diskg=${5:?usage} ipnet=${6:?usage} gw=${7:-$SITE_LAN_GW}
 K=~/.ssh/vmh000_xcpng_ed25519
 sandbox=0 owner=
 if [[ $ipnet == sandbox || $ipnet == agents-lan ]]; then
@@ -52,7 +54,7 @@ if [[ $ipnet == sandbox || $ipnet == agents-lan ]]; then
   SK=~/.ssh/vmh000_sandbox_ed25519
   [[ -r $SK && -r $SK.pub ]] || { echo "NEWVM_FAILED $name: no sandbox key $SK"; exit 1; }
 fi
-SSH=(ssh -o BatchMode=yes -i $K root@192.0.2.7)
+SSH=(ssh -o BatchMode=yes -i $K root@$SITE_DOM0)
 OPENSSL=/opt/homebrew/bin/openssl
 log() { echo "$(date +%T) $name: $*"; }
 die() { echo "NEWVM_FAILED $name: $*"; exit 1; }
@@ -65,7 +67,8 @@ case $distro in
   *) die "distro must be rocky9, rocky10 or arch" ;;
 esac
 if [[ $ipnet != dhcp && $ipnet != sandbox ]]; then
-  [[ $ipnet =~ '^10\.0\.1\.[0-9]{1,3}/[0-9]{1,2}$' ]] || die "static address must be 192.0.2.x/prefix"
+  lanre=${SITE_LAN_PREFIX//./\\.}   # the LAN prefix with its dots escaped for the regex
+  [[ $ipnet =~ "^$lanre\\.[0-9]{1,3}/[0-9]{1,2}\$" ]] || die "static address must be $SITE_LAN_PREFIX.x/prefix"
   # An address that answers is in use. Wi-Fi clients can be slow to answer, so wait 3 s, twice.
   ping -c 2 -t 3 ${ipnet%/*} >/dev/null 2>&1 && die "${ipnet%/*} answers ping: already in use"
 fi
@@ -76,8 +79,8 @@ subnet=
 if (( sandbox )); then
   nout=$(zsh $here/agents-net.sh ensure $owner 2>&1); print -r -- "$nout" | sed 's/^/  net: /'
   [[ ${nout##*$'\n'} == AGENTS_NET_OK* ]] || die "owner network agents-$owner not ready"
-  subnet=${${nout##*$'\n'}##* }   # e.g. 10.66.1.0/24
-  [[ $subnet == 10.66.<0-254>.0/24 ]] || die "unexpected owner subnet '$subnet'"
+  subnet=${${nout##*$'\n'}##* }   # e.g. <SITE_SBX_PREFIX>.1.0/24
+  [[ $subnet == ${SITE_SBX_PREFIX}.<0-254>.0/24 ]] || die "unexpected owner subnet '$subnet'"
   log "owner network agents-$owner ($subnet) ready"
 fi
 
@@ -90,7 +93,7 @@ dimg=/root/images/${img:t:r}-${sha[1,12]}.qcow2
 # 2. Image on dom0 (kept as a cache; re-hashed each time, re-sent only when it does not match).
 if [[ "$($SSH "sha256sum $dimg 2>/dev/null" | awk '{print $1}')" != $sha ]]; then
   log "copying image to dom0 $dimg"
-  $SSH "mkdir -p /root/images" && scp -q -o BatchMode=yes -i $K $img root@192.0.2.7:$dimg.part &&
+  $SSH "mkdir -p /root/images" && scp -q -o BatchMode=yes -i $K $img root@${SITE_DOM0}:$dimg.part &&
     $SSH "mv -f $dimg.part $dimg" || die "copy to dom0"
   [[ "$($SSH "sha256sum $dimg" | awk '{print $1}')" == $sha ]] || die "image hash on dom0 does not match"
 fi
@@ -132,8 +135,8 @@ else netblock="    addresses: [$ipnet]
       - to: 0.0.0.0/0
         via: $gw
     nameservers:
-      addresses: [192.0.2.1, 198.51.100.254]
-      search: [lab.example]"
+      addresses: [$SITE_DNS1, $SITE_DNS2]
+      search: [$SITE_DOMAIN]"
 fi
 cat > $seed/root/network-config <<EOF
 version: 2
@@ -165,7 +168,7 @@ cat > $seed/root/user-data <<EOF
 #cloud-config
 # Built by new-vm.sh ($distro) on $(date +%F) for vmh000. Seed is deleted after first boot.
 hostname: $name
-fqdn: $name.lab.example
+fqdn: $name.$SITE_DOMAIN
 timezone: Europe/London
 ssh_pwauth: false
 disable_root: true
@@ -194,7 +197,7 @@ EOF
 (( sandbox )) && print -r -- "  - [sh, -c, \"$repos\"]" >> $seed/root/user-data
 siso=seed-$name.iso
 hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o $seed/$siso $seed/root || die "hdiutil"
-scp -q -o BatchMode=yes -i $K $seed/$siso root@192.0.2.7:/var/opt/iso/$siso || die "upload seed"
+scp -q -o BatchMode=yes -i $K $seed/$siso root@${SITE_DOM0}:/var/opt/iso/$siso || die "upload seed"
 log "seed ISO uploaded (MAC $mac, network $ipnet)"
 
 # 6. VM and disk on the host.
@@ -233,7 +236,7 @@ log "guest agent reports $ip after ~$((i*10)) s"
 SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$ip)
 # A sandbox is reached through agent-gw's jump user, with the sandbox key on both hops.
 (( sandbox )) && SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK
-  -o "ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK jump@192.0.2.9" ops@$ip)
+  -o "ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK jump@${SITE_AGW}" ops@$ip)
 $SSHG 'sudo cloud-init status --wait --long; echo "---"; . /etc/os-release; echo "$PRETTY_NAME"; uname -r; df -h / | tail -1; systemctl is-active xe-linux-distribution; sudo -n true && echo sudo-ok' | sed 's/^/  guest: /'
 st=$($SSHG 'cloud-init status --format json' 2>/dev/null | jq -r '.extended_status // .status')
 # "done" alone is not enough: a schema error leaves status "done" but "degraded done", and the

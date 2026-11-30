@@ -25,6 +25,13 @@ services:
       APPROVAL_TTL_S: ${APPROVAL_TTL_S:-86400}
       # agent-gw's SSH host key line(s) from the Mac's known_hosts (public; set by up.sh), for the jump hop (phase 7).
       AGW_HOST_KEY: ${AGW_HOST_KEY:-}
+      # This site's addresses and host name (site.conf on the Mac, loaded by up.sh through scripts/site.sh; agent/src/site.ts).
+      # Required: `docker compose up` fails without them, so run it through up.sh.
+      SITE_HOST_NAME: ${SITE_HOST_NAME:?run up.sh (site.conf)}
+      SITE_DOM0: ${SITE_DOM0:?run up.sh (site.conf)}
+      SITE_XO: ${SITE_XO:?run up.sh (site.conf)}
+      SITE_AGW: ${SITE_AGW:?run up.sh (site.conf)}
+      SITE_LAN_PREFIX: ${SITE_LAN_PREFIX:?run up.sh (site.conf)}
     volumes:
       - agent-data:/data               # named volume, not a bind mount (SQLite WAL)
     secrets:

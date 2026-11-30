@@ -5,9 +5,10 @@
 # is computed on the Mac as it arrives (tee), then the written file is hashed again and
 # compared, and its byte size is compared with the size ESXi reports.
 # The small files (vmx, nvram, descriptors) were already copied and verified by pull-vms.sh;
-# rhel-01's small files are copied here with the same stream check.
+# The Linux guest's small files are copied here with the same stream check.
 set -u
-H=root@192.0.2.7
+source ${0:A:h}/site.sh || exit 1   # addresses and VM names from site.conf
+H=root@$SITE_DOM0
 SSH=(ssh -o BatchMode=yes -c aes128-gcm@openssh.com -i ~/.ssh/esxi_vmh000_rsa $H)
 DS=/vmfs/volumes/datastore1
 OUT=~/VMs/vmh000-export
@@ -26,13 +27,13 @@ pull() {  # pull <vm> <file>: stream one file, verify size and hash
   else echo "$(date +%T) FAIL $vm/$f size $lsize/$rsize stream=$shash file=$lhash" >> $LOG; fail=1; fi
 }
 # Every VM must be off before its disk is read.
-for vm in win-01 rhel-01; do
+for vm in $SITE_WINDOWS_GUEST $SITE_LINUX_GUEST; do
   st=$($SSH "vim-cmd vmsvc/getallvms | awk '\$2==\"$vm\"{print \$1}' | xargs -I{} vim-cmd vmsvc/power.getstate {} | tail -1" 2>/dev/null)
   [[ "$st" == "Powered off" ]] || { echo "$(date +%T) ABORT $vm state '$st'" >> $LOG; exit 1; }
 done
 # Small files were already copied and verified (pull-vms.sh / pull-nc.sh); only the two
 # flat extents remain. The ESXi-to-Mac path measured ~12 MB/s even for /dev/zero over raw
 # TCP, i.e. a 100 Mbit/s link somewhere between them, so SSH costs nothing extra here.
-pull win-01 win-01-flat.vmdk
-pull rhel-01 rhel-01-flat.vmdk
+pull $SITE_WINDOWS_GUEST $SITE_WINDOWS_GUEST-flat.vmdk
+pull $SITE_LINUX_GUEST $SITE_LINUX_GUEST-flat.vmdk
 [[ $fail == 0 ]] && echo "$(date +%T) ALL DONE: verified" >> $LOG || echo "$(date +%T) ALL DONE: WITH FAILURES" >> $LOG

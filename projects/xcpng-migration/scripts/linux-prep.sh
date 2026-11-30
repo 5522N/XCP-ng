@@ -1,5 +1,5 @@
 #!/bin/bash
-# linux-prep.sh: runs INSIDE rhel-01 (as root, via `govc guest.run`). Prepares RHEL 9 to boot
+# linux-prep.sh: runs INSIDE the RHEL guest (as root, via `govc guest.run`). Prepares RHEL 9 to boot
 # and keep its network on XCP-ng. Does NOT remove VMware tools or power off (that is a separate
 # step, because removing open-vm-tools ends the guest-operations channel).
 #  1. Add the Xen paravirtual disk and network drivers to every initramfs, so the root disk is

@@ -1,19 +1,20 @@
 #!/bin/zsh
-# pull-vms.sh: copy two powered-off VMs from ESXi vmh000 (192.0.2.7) to the Mac and
+# pull-vms.sh: copy two powered-off VMs from the ESXi host (SITE_DOM0 in site.conf) to the Mac and
 # verify every file with SHA-256 on both ends. Progress and the final verdict go to
 # ~/VMs/vmh000-export/pull.log so a Monitor can follow it.
 # Only the files needed to rebuild/import each VM are copied: config (.vmx/.vmxf/.vmsd),
 # EFI variable store (.nvram), disk descriptor + flat extent, and the latest vmware.log.
 # Swap files (.vswp), lock files and old logs are skipped.
 set -u
-H=root@192.0.2.7
+source ${0:A:h}/site.sh || exit 1   # addresses and VM names from site.conf
+H=root@$SITE_DOM0
 K=~/.ssh/esxi_vmh000_rsa
 SSH=(ssh -o BatchMode=yes -i $K $H)
 DS=/vmfs/volumes/datastore1
 OUT=~/VMs/vmh000-export
 LOG=$OUT/pull.log
 fail=0
-for vm in win-01 rhel-01; do
+for vm in $SITE_WINDOWS_GUEST $SITE_LINUX_GUEST; do
   mkdir -p $OUT/$vm
   # Refuse to copy a running VM: its disk would be inconsistent.
   st=$($SSH "vim-cmd vmsvc/getallvms | awk '\$2==\"$vm\"{print \$1}' | xargs -I{} vim-cmd vmsvc/power.getstate {} | tail -1" 2>/dev/null)

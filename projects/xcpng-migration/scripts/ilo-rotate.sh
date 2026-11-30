@@ -1,5 +1,5 @@
 #!/bin/zsh
-# ilo-rotate.sh: rotate the iLO 4 Administrator password on vmh000 (192.0.2.3) to a fresh
+# ilo-rotate.sh: rotate the iLO 4 Administrator password on vmh000 ($SITE_ILO from site.conf) to a fresh
 # 39-character alphanumeric value (iLO 4 accepts at most 39 characters; the owner's rule is 40,
 # so this is the nearest the device allows).
 # Steps: generate → ILO_ADMIN_PASSWORD_PENDING in the Keychain → Redfish PATCH of
@@ -10,13 +10,14 @@
 # proof fails after a successful PATCH, the pending item is KEPT (it may be the live value).
 set -u
 here=${0:A:h}
+source $here/site.sh || exit 1
 source $here/secrets.sh
 LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 39 | secret_put ILO_ADMIN_PASSWORD_PENDING || exit 1
 secret_load ILO_ADMIN_PASSWORD ILO_ADMIN_PASSWORD_PENDING || exit 1
 code=$({ print -r -- "user = \"Administrator:$ILO_ADMIN_PASSWORD\""
          print -r -- "data = \"{\\\"Password\\\": \\\"$ILO_ADMIN_PASSWORD_PENDING\\\"}\"" } |
        curl -sk --max-time 30 -K - -X PATCH -H 'Content-Type: application/json' \
-            -o /dev/null -w '%{http_code}' https://192.0.2.3/redfish/v1/AccountService/Accounts/1/)
+            -o /dev/null -w '%{http_code}' https://$SITE_ILO/redfish/v1/AccountService/Accounts/1/)
 if [[ $code != 200 ]]; then
   security delete-generic-password -s $VMH_SERVICE -a ILO_ADMIN_PASSWORD_PENDING $VMH_KEYCHAIN >/dev/null 2>&1
   echo "FAILED: PATCH returned HTTP $code (old password unchanged)"; exit 1

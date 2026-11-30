@@ -18,7 +18,7 @@
 #      (its Debian and the XO software are updated only with the owner's go-ahead) and any VM tagged
 #      `no-auto-patch`; each goes through scripts/patch-linux.sh, one at a time, and a failure on one
 #      does not stop the others (patch-linux keeps that VM's snapshot);
-#   3. Windows: running VMs tagged `os:windows` (win-01) go through scripts/patch-windows.sh over
+#   3. Windows: running VMs tagged `os:windows` go through scripts/patch-windows.sh over
 #      OpenSSH (key only; set up 2026-11-29), after the Linux VMs;
 #   4. writes the full output to logs/patch-YYYY-MM.log, appends a summary entry to LOG.md, shows a
 #      macOS notification, and marks the month done (even with VM failures: those need a person, and

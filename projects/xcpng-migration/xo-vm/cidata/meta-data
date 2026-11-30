@@ -1,2 +1,2 @@
-instance-id: xo-vmh000-001
+instance-id: xo-@SITE_HOST_NAME@-001
 local-hostname: xo

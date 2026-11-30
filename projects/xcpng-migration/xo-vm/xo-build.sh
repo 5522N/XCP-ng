@@ -1,5 +1,5 @@
 #!/bin/bash
-# xo-build.sh: build Xen Orchestra from source on the Debian 12 VM "xo" (192.0.2.8), following the
+# xo-build.sh: build Xen Orchestra from source on the Debian 12 VM "xo" (SITE_XO in site.conf), following the
 # official doc docs/docs/getting-started/installation/install-from-sources.md (vatesfr/xen-orchestra,
 # master, read 2026-11-29). Run as root (via sudo). Phase 1 only: dependencies, Node.js, Yarn, code,
 # build. Configuration and the systemd service are a separate step (xo-configure.sh).

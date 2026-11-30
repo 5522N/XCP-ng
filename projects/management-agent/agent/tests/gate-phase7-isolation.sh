@@ -1,23 +1,27 @@
 #!/bin/zsh
 # Kept in agent/tests (2026-11-30): rerun it after changing agent-gw-setup.sh (needs sbx-gate-01 and sbx-iso-b-01).
-# iso_gate.sh: per-owner isolation gate between owner gate (sbx-gate-01, 10.66.0.x) and owner iso-b
-# (sbx-iso-b-01, 10.66.1.x). Their addresses are looked up in XO by name (DHCP hands out .100-.199, so a rebuilt
+# iso_gate.sh: per-owner isolation gate between owner gate (sbx-gate-01, <sandbox prefix>.0.x) and owner iso-b
+# (sbx-iso-b-01, <sandbox prefix>.1.x). Their addresses are looked up in XO by name (DHCP hands out .100-.199, so a rebuilt
 # sandbox gets a new one; the first run used .122 and .100); override with GATE_A_IP / GATE_B_IP. Read-only except a temporary extra address on sbx-iso-b-01 for the spoof test
 # (removed again at once). Prints one line per check: PASS/FAIL <what> (<evidence>).
 set -u
 here=${0:A:h}
+# This site's addresses (site.conf): dom0, XO, agent-gw and the sandbox prefix; the two owner gateways and the
+# spoofed source are derived from the prefix.
+source $here/../../../xcpng-migration/scripts/site.sh || exit 1
+X=$SITE_SBX_PREFIX GA=$SITE_SBX_PREFIX.0.1 GB=$SITE_SBX_PREFIX.1.1 SPOOF=$SITE_SBX_PREFIX.0.250
 # ipof <vm name>: the VM's main IPv4 address as XO reports it (empty if unknown).
 ipof() { zsh $here/../../../xcpng-migration/scripts/xo-api.sh "vms?fields=name_label,mainIpAddress" | /usr/bin/python3 -I -c "import json,sys; print(next((v.get('mainIpAddress') or '' for v in json.load(sys.stdin) if v['name_label']==sys.argv[1]), ''))" "$1"; }
 AIP=${GATE_A_IP:-$(ipof sbx-gate-01)} BIP=${GATE_B_IP:-$(ipof sbx-iso-b-01)}
-# The checks assume A is on the first owner subnet and B on the second (gateways 10.66.0.1 and 10.66.1.1).
-[[ $AIP == 10.66.0.* && $BIP == 10.66.1.* ]] || { echo "FAIL sandbox addresses (sbx-gate-01=$AIP, sbx-iso-b-01=$BIP; expected 10.66.0.x and 10.66.1.x)"; exit 1; }
+# The checks assume A is on the first owner subnet and B on the second (gateways $GA and $GB).
+[[ $AIP == $X.0.* && $BIP == $X.1.* ]] || { echo "FAIL sandbox addresses (sbx-gate-01=$AIP, sbx-iso-b-01=$BIP; expected $X.0.x and $X.1.x)"; exit 1; }
 echo "sandboxes: A sbx-gate-01 $AIP, B sbx-iso-b-01 $BIP"
 SK=~/.ssh/vmh000_sandbox_ed25519
 KH=~/.ssh/known_hosts_vmh000
-PX="ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK jump@192.0.2.9"
+PX="ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK jump@${SITE_AGW}"
 A=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=$KH -i $SK -o "$PX" ops@$AIP)
 B=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=$KH -i $SK -o "$PX" ops@$BIP)
-GW=(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i ~/.ssh/vmh000_xcpng_ed25519 ops@192.0.2.9)
+GW=(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i ~/.ssh/vmh000_xcpng_ed25519 ops@${SITE_AGW})
 ok() { echo "PASS $1 ($2)"; }
 no() { echo "FAIL $1 ($2)"; }
 # probe <ssh array name> <cmd>: run a probe in a sandbox, print its output on one line
@@ -44,29 +48,29 @@ for dir in "A B $BIP" "B A $AIP"; do
   blocked "$1 -> $2 sandbox TCP 22" "$(tcp $1 $3 22)"
   blocked "$1 -> $2 sandbox ping" "$(pg $1 $3)"
 done
-blocked "A -> B's gateway address 10.66.1.1 ping" "$(pg A 10.66.1.1)"
-blocked "B -> A's gateway address 10.66.0.1 ping" "$(pg B 10.66.0.1)"
+blocked "A -> B's gateway address $GB ping" "$(pg A $GB)"
+blocked "B -> A's gateway address $GA ping" "$(pg B $GA)"
 # A raw DNS query for github.com A (python3 ships in the cloud image; dig may not), 3 s to answer.
 DNSQ='python3 -c "import socket,sys; s=socket.socket(2,2); s.settimeout(3); s.sendto(bytes.fromhex(\"abcd010000010000000000000667697468756203636f6d0000010001\"),(sys.argv[1],53)); s.recv(512)" '
-blocked "B -> A's gateway address 10.66.0.1 DNS" "$(probe B "$DNSQ 10.66.0.1 2>/dev/null; echo exit=\$?")"
-allowed "B -> own gateway 10.66.1.1 DNS" "$(probe B "$DNSQ 10.66.1.1 2>/dev/null; echo exit=\$?")"
-allowed "A -> own gateway 10.66.0.1 ping" "$(pg A 10.66.0.1)"
-allowed "B -> own gateway 10.66.1.1 ping" "$(pg B 10.66.1.1)"
+blocked "B -> A's gateway address $GA DNS" "$(probe B "$DNSQ $GA 2>/dev/null; echo exit=\$?")"
+allowed "B -> own gateway $GB DNS" "$(probe B "$DNSQ $GB 2>/dev/null; echo exit=\$?")"
+allowed "A -> own gateway $GA ping" "$(pg A $GA)"
+allowed "B -> own gateway $GB ping" "$(pg B $GB)"
 for s in A B; do
   r=$(probe $s 'for u in https://github.com https://pypi.org https://example.com https://1.1.1.1; do printf "%s=%s " ${u#https://} $(curl -s -m 8 -o /dev/null -w %{http_code} $u); done')
   [[ $r == *github.com=200* && $r == *pypi.org=200* && $r == *example.com=000* && $r == *1.1.1.1=000* ]] && ok "$s allow-list (allowed sites only)" "$r" || no "$s allow-list" "$r"
-  blocked "$s -> dom0 192.0.2.7:22" "$(tcp $s 192.0.2.7 22)"
-  blocked "$s -> XO 192.0.2.8:443" "$(tcp $s 192.0.2.8 443)"
+  blocked "$s -> dom0 ${SITE_DOM0}:22" "$(tcp $s ${SITE_DOM0} 22)"
+  blocked "$s -> XO ${SITE_XO}:443" "$(tcp $s ${SITE_XO} 443)"
 done
 # Spoofing: B sends from an address in A's subnet; agent-gw must drop it (agw-spoof-drop).
 t0=$(date +%s)   # only log lines from this attempt count (epoch: no time-zone mismatch with the gateway)
-r=$(probe B 'sudo ip addr add 10.66.0.250/32 dev enX0; curl -s -m 6 --interface 10.66.0.250 -o /dev/null https://github.com; e=$?; sudo ip addr del 10.66.0.250/32 dev enX0; echo exit=$e')
+r=$(probe B "sudo ip addr add $SPOOF/32 dev enX0; curl -s -m 6 --interface $SPOOF -o /dev/null https://github.com; e=\$?; sudo ip addr del $SPOOF/32 dev enX0; echo exit=\$e")
 blocked "B spoofing a source in A's subnet" "$r"
 sleep 1
-n=$("${GW[@]}" "sudo journalctl -k --since @$t0 | grep -cE 'agw-spoof-drop.*SRC=10.66.0.250|martian source .* from 10.66.0.250'")
+n=$("${GW[@]}" "sudo journalctl -k --since @$t0 | grep -cE 'agw-spoof-drop.*SRC=$SPOOF|martian source .* from $SPOOF'")
 (( n > 0 )) && ok "agent-gw logged the spoofed packets" "$n lines" || no "agent-gw logged the spoofed packets" "$n lines"
 # The jump user opens TCP 22 on the sandbox ranges only.
-r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W 192.0.2.7:22 jump@192.0.2.9 </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r != *SSH-2.0* ]] && ok "jump refuses 192.0.2.7:22" "$r" || no "jump refuses 192.0.2.7:22" "$r"
-r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W 10.66.1.1:53 jump@192.0.2.9 </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r == *prohibited* || $r == *denied* || $r == *refused* || $r == *failed* ]] && ok "jump refuses 10.66.1.1:53" "$r" || no "jump refuses 10.66.1.1:53" "$r"
-r=$(probe B 'hostname; ip -4 -o addr show enX0 | awk "{print \$4}"'); [[ $r == *sbx-iso-b-01*$BIP/24* ]] && ok "jump into the newest subnet (10.66.1.x)" "$r" || no "jump into the newest subnet" "$r"
+r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W ${SITE_DOM0}:22 jump@${SITE_AGW} </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r != *SSH-2.0* ]] && ok "jump refuses ${SITE_DOM0}:22" "$r" || no "jump refuses ${SITE_DOM0}:22" "$r"
+r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W $GB:53 jump@${SITE_AGW} </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r == *prohibited* || $r == *denied* || $r == *refused* || $r == *failed* ]] && ok "jump refuses $GB:53" "$r" || no "jump refuses $GB:53" "$r"
+r=$(probe B 'hostname; ip -4 -o addr show enX0 | awk "{print \$4}"'); [[ $r == *sbx-iso-b-01*$BIP/24* ]] && ok "jump into the newest subnet ($X.1.x)" "$r" || no "jump into the newest subnet" "$r"
 echo "$(date +%T) ISO_GATE_DONE"

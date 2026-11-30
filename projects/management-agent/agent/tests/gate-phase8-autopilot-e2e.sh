@@ -12,7 +12,8 @@ OUT=${OUT:-${TMPDIR:-/tmp}/gate-phase8-autopilot-e2e.out}   # one line per step;
 ROOT=${0:A:h}/../../../..   # repository root (tests -> agent -> management-agent -> projects -> root)
 CFG=$ROOT/projects/management-agent/remediation.json
 K=~/.ssh/vmh000_xcpng_ed25519
-DOM0=(ssh -o BatchMode=yes -i $K root@192.0.2.7)
+source $ROOT/projects/xcpng-migration/scripts/site.sh || exit 1   # dom0's address (site.conf)
+DOM0=(ssh -o BatchMode=yes -i $K root@$SITE_DOM0)
 say() { echo "$(date +%T) $*" >> $OUT; }
 U=$("${DOM0[@]}" 'xe vm-list name-label=p5-test-arch --minimal' 2>/dev/null)
 pw() { "${DOM0[@]}" "xe vm-param-get uuid=$U param-name=power-state" 2>/dev/null; }

@@ -14,9 +14,10 @@
 #   5. detach from dom0 and attach to the VM as its boot disk.
 # Progress and the verdict are printed; the last line is IMPORT_OK or IMPORT_FAILED.
 set -u
+source ${0:A:h}/site.sh || exit 1   # addresses and VM names from site.conf
 name=$1 tmpl=$2 fw=$3 sb=$4 vcpus=$5 memg=$6 mac=$7 img=$8 want=$9 desc=${10}
 K=~/.ssh/vmh000_xcpng_ed25519
-SSH=(ssh -o BatchMode=yes -c aes128-gcm@openssh.com -i $K root@192.0.2.7)
+SSH=(ssh -o BatchMode=yes -c aes128-gcm@openssh.com -i $K root@$SITE_DOM0)
 size=$(stat -f %z "$img")
 fail() { echo "IMPORT_FAILED: $*"; exit 1; }
 echo "$(date +%T) $name: creating VM from '$tmpl' ($fw, secureboot=$sb, ${vcpus} vCPU, ${memg} GiB, MAC $mac)"

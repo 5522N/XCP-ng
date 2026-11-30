@@ -4,10 +4,10 @@
 //   sandbox_exec   run one shell command in a sandbox as user ops, through pi-env's daemon over SSH
 //
 // Per-owner isolation (PHASE7.md): each owner's sandboxes live on their own network agents-<owner> (subnet
-// 10.66.N.0/24), and a conversation lists and runs commands only in the sandboxes of the owner it is named after
+// <sandbox prefix>.N.0/24, site.conf), and a conversation lists and runs commands only in the sandboxes of the owner it is named after
 // (resolved in code from the calling conversation, never chosen by the model).
-// Route: the container reaches a sandbox (10.66.N.x on its owner's network) only through the jump user
-// on agent-gw (192.0.2.9), with the SANDBOX key on both hops. That key opens nothing but TCP 22 on the sandboxes
+// Route: the container reaches a sandbox (<sandbox prefix>.N.x on its owner's network) only through the jump user
+// on agent-gw (SITE_AGW), with the SANDBOX key on both hops. That key opens nothing but TCP 22 on the sandboxes
 // (the jump user's authorized_keys), and the sandboxes trust only it. The key arrives as a Compose secret (base64,
 // from the Keychain item SANDBOX_SSH_KEY at up.sh time) and is written to /tmp (a tmpfs) at start, mode 600.
 // Host keys: agent-gw's comes from the Mac's known_hosts (env AGW_HOST_KEY, set by up.sh); a sandbox's is
@@ -25,8 +25,9 @@ import type { OwnerOf } from "./writes.ts";
  *  broker's ADMIN_OWNER. Every other conversation sees and works in its own owner's sandboxes only. */
 const ADMIN = "ops";
 import { registerOwnSecret, scrubShapes } from "./scrub.ts";
+import { SITE } from "./site.ts";
 
-const GW = "192.0.2.9";
+const GW = SITE.agw;                         // agent-gw on the LAN (site.conf, through up.sh)
 const DIR = "/tmp/sbx";                       // tmpfs: the private key never reaches the volume
 const KNOWN = "/data/ssh/known_hosts";        // sandbox host keys (by alias), kept across restarts
 const OUT_MAX = 16_000;                       // characters of output kept (the tail)

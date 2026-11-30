@@ -7,7 +7,7 @@ Then:   vncdo -s 127.0.0.1::5901 capture shot.png      (or any VNC viewer on 127
 Why it exists: qemu on dom0 serves each HVM guest's console on a Unix socket,
 /var/run/xen/vnc-<domid>, but dom0's sshd has AllowStreamLocalForwarding=no and dom0 has
 neither socat nor nc. So for every VNC client that connects locally, this script starts
-`ssh root@192.0.2.7 python3 -c <relay>` and copies bytes both ways; the small relay on dom0
+`ssh root@<SITE_DOM0> python3 -c <relay>` (address from ../site.conf) and copies bytes both ways; the small relay on dom0
 joins its stdin/stdout to the Unix socket. The dom-id is looked up once at start, so restart
 this bridge after the VM reboots (the domain id changes).
 
@@ -20,7 +20,32 @@ import subprocess
 import sys
 import threading
 
-HOST = "root@192.0.2.7"
+
+
+def site_value(key):
+    """Read one SITE_* value from ../site.conf (the file scripts/site.sh reads; the environment wins).
+
+    The file is parsed as KEY=value lines, never executed. Exits with a message if it or the key is missing.
+    """
+    if os.environ.get(key):
+        return os.environ[key]
+    conf = os.environ.get("SITE_CONF") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "site.conf")
+    try:
+        with open(conf, encoding="utf-8") as f:
+            for line in f:
+                k, sep, v = line.strip().partition("=")
+                if sep and k == key:
+                    v = v.strip()
+                    if len(v) >= 2 and v[0] == v[-1] == '"':
+                        v = v[1:-1]
+                    if v:
+                        return v
+    except OSError as e:
+        sys.exit(f"vnc-bridge.py: cannot read {conf}: {e.strerror} (copy site.conf.example to site.conf)")
+    sys.exit(f"vnc-bridge.py: {key} missing or empty in {conf}")
+
+
+HOST = "root@" + site_value("SITE_DOM0")
 KEY = os.path.expanduser("~/.ssh/vmh000_xcpng_ed25519")
 SSH = ["ssh", "-o", "BatchMode=yes", "-i", KEY, HOST]
 

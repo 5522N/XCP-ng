@@ -1,15 +1,15 @@
 #!/bin/zsh
 # agent-gw-setup.sh: make the VM `agent-gw` the gateway of every sandbox owner network `agents-<owner>`
 # (projects/management-agent, PHASE7.md, "Per-owner isolation"). Run on the Mac, after
-# `new-vm.sh rocky10 agent-gw 1 1 10 192.0.2.9/24 192.0.2.1`. Idempotent: agents-net.sh runs it after adding an owner
+# `new-vm.sh rocky10 agent-gw 1 1 10 <SITE_AGW>/24 <SITE_LAN_GW>`. Idempotent: agents-net.sh runs it after adding an owner
 # network, and you run it again after changing the allow-list below.
 #
 # Owner networks and their NICs are made by agents-net.sh (one XCP-ng network per owner, one agent-gw NIC on each).
-# NIC device d serves the subnet 10.66.(d-1).0/24: gateway .1, DHCP .100-.199.
+# NIC device d serves the subnet <SITE_SBX_PREFIX>.(d-1).0/24: gateway .1, DHCP .100-.199.
 #
 # It does, in order:
 #   1. dom0: list agent-gw's NICs on networks called agents-* (owner, device, MAC);
-#   2. in the guest (ssh ops@192.0.2.9, sudo), for each owner network: 10.66.N.1/24 on its NIC (NetworkManager
+#   2. in the guest (ssh ops@<SITE_AGW>, sudo), for each owner network: <SITE_SBX_PREFIX>.N.1/24 on its NIC (NetworkManager
 #      connection agents-<owner>); IPv4 forwarding;
 #      dnsmasq on those NICs ONLY: DHCP .100-.199 per subnet (router, DNS and NTP = the gateway's own address on
 #      that subnet), no client hostnames in DNS, and DNS that answers ONLY allow-listed names (everything else gets
@@ -25,17 +25,20 @@
 #      per new connection; NAT out of the WAN NIC. The allow4 set is kept across re-runs (only the chains are
 #      rewritten, in one transaction), so adding an owner does not cut other owners' allowed connections;
 #      strict reverse-path filtering with martian logging (a spoofed source is dropped and logged by the kernel);
-#      chrony serves time to 10.66.0.0/16;
+#      chrony serves time to <SITE_SBX_PREFIX>.0.0/16;
 #      user `jump` (no shell, no password) whose only key is the SANDBOX key, restricted to opening TCP 22 on
-#      .100-.199 of the subnets in use, so `ssh -J jump@192.0.2.9 ops@10.66.N.x` works and the key opens nothing else.
+#      .100-.199 of the subnets in use, so `ssh -J jump@<SITE_AGW> ops@<SITE_SBX_PREFIX>.N.x` works and the key opens nothing else.
 #   Services are restarted only when their configuration changed.
 # Logs: `journalctl -k | grep agw-` on the gateway (prefixes agw-allow, agw-lan-drop, agw-spoof-drop, agw-drop,
 # agw-in-drop).
+# Addresses (agent-gw, dom0, the upstream DNS, the sandbox prefix) come from site.conf; the guest-side script
+# receives the prefix and the DNS server as arguments.
 set -u
 here=${0:A:h}
 K=~/.ssh/vmh000_xcpng_ed25519
-GW=192.0.2.9
-DOM0=(ssh -o BatchMode=yes -i $K root@192.0.2.7)
+source $here/site.sh || exit 1
+GW=$SITE_AGW
+DOM0=(ssh -o BatchMode=yes -i $K root@$SITE_DOM0)
 G=(ssh -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$GW)
 SANDBOX_PUB=$(cat ~/.ssh/vmh000_sandbox_ed25519.pub) || { echo "no sandbox key (~/.ssh/vmh000_sandbox_ed25519.pub)"; exit 1; }
 # The egress allow-list (owner's decision S3, 2026-11-30). A name also allows its subdomains (dnsmasq rule).
@@ -64,9 +67,9 @@ log "owner networks: ${nets[*]}"
 
 # 2. Guest configuration (one root script on stdin; values passed as arguments, never spliced into code).
 # ssh joins its arguments into one remote command line, so each argument is quoted for the remote shell.
-"${G[@]}" "sudo bash -s -- ${(qq)SANDBOX_PUB} ${(qq)${(j:,:)nets}} ${(qq)ALLOW[@]}" <<'EOS' || die "guest configuration (see above)"
+"${G[@]}" "sudo bash -s -- ${(qq)SANDBOX_PUB} ${(qq)${(j:,:)nets}} ${(qq)SITE_SBX_PREFIX} ${(qq)SITE_DNS1} ${(qq)ALLOW[@]}" <<'EOS' || die "guest configuration (see above)"
 set -euo pipefail
-pub=$1; netlist=$2; shift 2; allow=("$@")
+pub=$1; netlist=$2; sbx=$3; dns=$4; shift 4; allow=("$@")   # sbx: SITE_SBX_PREFIX; dns: SITE_DNS1 (upstream)
 wan=$(ip -o -4 route show default | awk '{print $5; exit}')
 [[ -n $wan ]] || { echo "no default route (WAN interface not found)"; exit 1; }
 dnf -y -q install dnsmasq nftables chrony >/dev/null
@@ -89,10 +92,10 @@ for e in "${entries[@]}"; do
     if [[ $(nmcli -g connection.interface-name con show "$c" 2>/dev/null) == "$ifc" ]]; then nmcli con delete "$c" >/dev/null; echo "removed old connection '$c' on $ifc"; fi
   done < <(nmcli -t -f NAME,TYPE con show | awk -F: '$2=="802-3-ethernet"{print $1}')
   nmcli -t -f NAME con show | grep -qx "$con" || nmcli con add type ethernet con-name "$con" ifname "$ifc" >/dev/null
-  nmcli con mod "$con" connection.interface-name "$ifc" ipv4.method manual ipv4.addresses "10.66.$n.1/24" ipv4.gateway "" ipv4.never-default yes ipv6.method disabled connection.autoconnect yes
-  ip -4 -o addr show dev "$ifc" | grep -q " 10.66.$n.1/24 " || nmcli con up "$con" >/dev/null
+  nmcli con mod "$con" connection.interface-name "$ifc" ipv4.method manual ipv4.addresses "$sbx.$n.1/24" ipv4.gateway "" ipv4.never-default yes ipv6.method disabled connection.autoconnect yes
+  ip -4 -o addr show dev "$ifc" | grep -q " $sbx.$n.1/24 " || nmcli con up "$con" >/dev/null
   ifs+=("$ifc"); subs+=("$n"); cons+=("$con")
-  echo "agents-$owner: $ifc 10.66.$n.1/24"
+  echo "agents-$owner: $ifc $sbx.$n.1/24"
 done
 # Connections of owner networks that no longer exist (agents-net.sh remove) are deleted.
 for c in $(nmcli -t -f NAME con show | grep '^agents-' || true); do
@@ -122,7 +125,7 @@ sysctl -q -p /etc/sysctl.d/90-agent-gw.conf
   echo "    meta nfproto ipv6 log prefix \"agw-in-drop \" drop"
   echo "    ct state established,related accept"
   echo "    # From a sandbox network: only the gateway's own address there (and DHCP broadcasts)."
-  for i in "${!ifs[@]}"; do echo "    iifname \"${ifs[$i]}\" ip daddr != { 10.66.${subs[$i]}.1, 255.255.255.255 } log prefix \"agw-in-drop \" drop"; done
+  for i in "${!ifs[@]}"; do echo "    iifname \"${ifs[$i]}\" ip daddr != { $sbx.${subs[$i]}.1, 255.255.255.255 } log prefix \"agw-in-drop \" drop"; done
   echo "    udp dport { 53, 67, 123 } accept"
   echo "    tcp dport 53 accept"
   echo "    icmp type echo-request accept"
@@ -132,14 +135,14 @@ sysctl -q -p /etc/sysctl.d/90-agent-gw.conf
   echo "  chain forward {"
   echo "    ct state established,related accept"
   echo "    # A sandbox network may only send from its own subnet."
-  for i in "${!ifs[@]}"; do echo "    iifname \"${ifs[$i]}\" ip saddr != 10.66.${subs[$i]}.0/24 log prefix \"agw-spoof-drop \" drop"; done
+  for i in "${!ifs[@]}"; do echo "    iifname \"${ifs[$i]}\" ip saddr != $sbx.${subs[$i]}.0/24 log prefix \"agw-spoof-drop \" drop"; done
   echo "    # Never to private or link-local ranges: the LAN, the host, XO, the Mac and every other owner's subnet."
   echo "    iifname != \"$wan\" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } log prefix \"agw-lan-drop \" drop"
   echo "    iifname != \"$wan\" oifname \"$wan\" ip daddr @allow4 tcp dport { 80, 443 } ct state new log prefix \"agw-allow \" accept"
   echo "    log prefix \"agw-drop \" drop"
   echo "  }"
   echo "  chain postrouting {"
-  echo "    oifname \"$wan\" ip saddr 10.66.0.0/16 masquerade"
+  echo "    oifname \"$wan\" ip saddr $sbx.0.0/16 masquerade"
   echo "  }"
   echo "}"
 } > /etc/nftables/agent-gw.nft.new
@@ -168,12 +171,12 @@ dhcp-ignore-names
 dhcp-option=option:ntp-server,0.0.0.0
 "
 # Router and DNS server default to the gateway's own address on each subnet; 0.0.0.0 above means the same for NTP.
-for i in "${!ifs[@]}"; do conf+="dhcp-range=10.66.${subs[$i]}.100,10.66.${subs[$i]}.199,255.255.255.0,12h
+for i in "${!ifs[@]}"; do conf+="dhcp-range=$sbx.${subs[$i]}.100,$sbx.${subs[$i]}.199,255.255.255.0,12h
 "; done
 conf+="address=/#/0.0.0.0
 address=/#/::
 "
-for d in "${allow[@]}"; do conf+="server=/$d/192.0.2.1
+for d in "${allow[@]}"; do conf+="server=/$d/$dns
 "; done
 rm -f /etc/dnsmasq.d/agents-lan.conf   # the single-network file before per-owner networks
 grep -q '^conf-dir=/etc/dnsmasq.d' /etc/dnsmasq.conf || echo 'conf-dir=/etc/dnsmasq.d,.rpmnew,.rpmsave,.rpmorig' >> /etc/dnsmasq.conf
@@ -228,13 +231,13 @@ if (( set_changed )) || ! systemctl is-active -q agw-dnsset; then systemctl rest
 
 # Time for the sandboxes (all owner subnets).
 chrony_changed=0
-grep -q '^allow 10.66.0.0/24$' /etc/chrony.conf && { sed -i '/^allow 10.66.0.0\/24$/d' /etc/chrony.conf; chrony_changed=1; }
-grep -q '^allow 10.66.0.0/16$' /etc/chrony.conf || { echo 'allow 10.66.0.0/16' >> /etc/chrony.conf; chrony_changed=1; }
+grep -qx "allow $sbx.0.0/24" /etc/chrony.conf && { sed -i "\\|^allow $sbx.0.0/24\$|d" /etc/chrony.conf; chrony_changed=1; }
+grep -qx "allow $sbx.0.0/16" /etc/chrony.conf || { echo "allow $sbx.0.0/16" >> /etc/chrony.conf; chrony_changed=1; }
 if (( chrony_changed )); then systemctl restart chronyd; echo "chronyd restarted"; fi
 
 # The jump user: the sandbox key, and nothing but TCP 22 on the DHCP ranges of the subnets in use.
 id jump >/dev/null 2>&1 || useradd -m -s /sbin/nologin -c "ProxyJump into the agents networks (sandbox key only)" jump
-po=$(for n in "${subs[@]}"; do for i in $(seq 100 199); do printf 'permitopen="10.66.%s.%s:22",' "$n" "$i"; done; done)
+po=$(for n in "${subs[@]}"; do for i in $(seq 100 199); do printf 'permitopen="%s.%s.%s:22",' "$sbx" "$n" "$i"; done; done)
 install -d -m 700 -o jump -g jump /home/jump/.ssh
 put /home/jump/.ssh/authorized_keys "$(printf 'restrict,port-forwarding,%s %s\n' "${po%,}" "$pub")"$'\n' && echo "jump user: authorized_keys updated"
 chown jump:jump /home/jump/.ssh/authorized_keys; chmod 600 /home/jump/.ssh/authorized_keys

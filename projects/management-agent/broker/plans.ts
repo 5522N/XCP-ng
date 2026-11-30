@@ -43,6 +43,8 @@ type Deps = {
 	pollMs?: number; // how often to settle jobs (default 5000; 0 = only when poll() is called, for the self-test)
 	/** Phase 8: the guard's active finding for a VM (by uuid) in a scope where it acts, if any (guard.ts). */
 	guardFinding?: (uuid: string) => { id: string; rule: string; evidence: string } | undefined;
+	/** This site's LAN (site.conf): static VM addresses are <lanPrefix>.x/24; `reserved` are always in use (gateway, dom0, XO). */
+	site: { lanPrefix: string; reserved: string[] };
 };
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
@@ -163,11 +165,12 @@ export function createPlans(d: Deps) {
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
 				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
 				const network = String(a?.network ?? "dhcp");
-				const m = network.match(/^10\.0\.1\.(\d{1,3})\/24$/);
-				if (network !== "dhcp" && !(m && Number(m[1]) >= 2 && Number(m[1]) <= 254)) throw bad("network: 'dhcp' or a static 192.0.2.x/24 address (x from 2 to 254)");
+				const lan = d.site.lanPrefix;
+				const m = network.startsWith(`${lan}.`) ? network.slice(lan.length + 1).match(/^(\d{1,3})\/24$/) : null;
+				if (network !== "dhcp" && !(m && Number(m[1]) >= 2 && Number(m[1]) <= 254)) throw bad(`network: 'dhcp' or a static ${lan}.x/24 address (x from 2 to 254)`);
 				// A static address already reported by another VM (or the host, dom0, XO) is refused outright.
-				const ip = m ? `192.0.2.${Number(m[1])}` : null;
-				if (ip && (["192.0.2.1", "192.0.2.7", "192.0.2.8"].includes(ip) || (await d.vms()).some((v) => v.ip === ip))) throw new d.VerbError(409, `${ip} is already in use`);
+				const ip = m ? `${lan}.${Number(m[1])}` : null;
+				if (ip && (d.site.reserved.includes(ip) || (await d.vms()).some((v) => v.ip === ip))) throw new d.VerbError(409, `${ip} is already in use`);
 				return { resolved: { distro, name, vcpus, memory_gib, disk_gib, network },
 					summary: `Build a new ${distro} VM "${name}": ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, network ${network} (scripts/new-vm.sh, tagged agent-built)` };
 			}

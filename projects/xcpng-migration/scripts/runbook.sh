@@ -12,9 +12,10 @@
 # quoted for its shell (${(qq)...}); names never become code.
 set -u
 here=${0:A:h}
+source $here/site.sh || exit 1
 rb=${1:?usage: runbook.sh start|reboot|service|backup|snapshot ...}
 K=~/.ssh/vmh000_xcpng_ed25519
-DOM0=(ssh -o BatchMode=yes -o ConnectTimeout=10 -i $K root@192.0.2.7)
+DOM0=(ssh -o BatchMode=yes -o ConnectTimeout=10 -i $K root@$SITE_DOM0)
 log() { echo "$(date +%T) $rb: $*"; }
 die() { echo "RUNBOOK_FAILED $rb ${2:-}: $1"; exit 1; }
 # One xe command line on dom0 (arguments already quoted by the caller). Returns ssh's exit status, NOT grep's: a silent

@@ -6,10 +6,12 @@
 # Usage: up.sh [extra docker compose up arguments]   e.g. up.sh --force-recreate
 set -eu
 cd ${0:A:h}
+source ../../xcpng-migration/scripts/site.sh || exit 1   # this site's addresses (site.conf), for compose.yaml
+export SITE_HOST_NAME SITE_DOM0 SITE_XO SITE_AGW SITE_LAN_PREFIX
 source ../../xcpng-migration/scripts/secrets.sh
 secret_load BROKER_TOKEN AGENT_API_TOKEN SANDBOX_SSH_KEY
 # agent-gw's host key, as the Mac accepted it when new-vm.sh built the gateway (public, not a secret).
-export AGW_HOST_KEY="$(ssh-keygen -F 192.0.2.9 -f ~/.ssh/known_hosts_vmh000 2>/dev/null | grep -v '^#')"
+export AGW_HOST_KEY="$(ssh-keygen -F $SITE_AGW -f ~/.ssh/known_hosts_vmh000 2>/dev/null | grep -v '^#')"
 docker compose up -d --build "$@"
 unset BROKER_TOKEN AGENT_API_TOKEN SANDBOX_SSH_KEY
 # Wait for the healthcheck rather than assuming it started.

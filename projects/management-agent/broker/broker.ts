@@ -32,11 +32,15 @@ import { guardSelftest } from "./guard-selftest.ts";
 import { createAutopilot, type KrVm } from "./autopilot.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { connect } from "node:net";
+import { loadSite, siteSelftest } from "./site.ts";
 
 // The host project is the sibling folder of management-agent (projects/xcpng-migration), found from this file's own
 // location so the repository can move without edits (moved to ~/Development/AI/xcp-ng-manager on 2026-11-30).
 const PROJECT = process.env.VMH_PROJECT ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "xcpng-migration");
 const SCRIPTS = join(PROJECT, "scripts");
+// This site's addresses and names (site.conf in the host project; site.ts). Read once: restart after a change.
+// A missing or malformed site.conf stops the broker here, loudly, rather than running with empty addresses.
+const SITE = loadSite(PROJECT);
 const STATE_DIR = join(homedir(), ".local/share/vmh000-xcpng");
 const PORT = Number(process.env.BROKER_PORT ?? 8471);
 // launchd starts with a bare PATH; the scripts need jq, curl, ssh and Homebrew tools.
@@ -247,7 +251,7 @@ async function vmByName(name: string) {
 /** Sandbox VMs (tag "sandbox") with their owner and size, for the quotas and the console (PHASE7.md). Disk is
  *  the sum of the VM's non-CD virtual disks (XO vbds + vdis).
  *  Per-owner isolation: `network` is the owner's network agents-<owner>, `subnet` comes from XAPI (agent-gw's NIC
- *  device d on that network serves 10.66.(d-1).0/24), and `ip_ok` says the VM's NICs are all on that network AND the
+ *  device d on that network serves <sbxPrefix>.(d-1).0/24, site.conf), and `ip_ok` says the VM's NICs are all on that network AND the
  *  address its guest agent reports is inside that subnet. The address is the guest's own claim: the agent connects
  *  only when ip_ok is true, so a sandbox cannot point it at another owner's sandbox. */
 async function sandboxes() {
@@ -256,7 +260,7 @@ async function sandboxes() {
 	const gw = everything.find((v) => v.name === "agent-gw");
 	const prefixOf = (net: string | null) => {
 		const d = net ? gw?.networks.find((n: any) => n.network === net)?.device : undefined;
-		return d !== undefined && d >= 1 && d <= 15 ? `10.66.${d - 1}.` : null;
+		return d !== undefined && d >= 1 && d <= 15 ? `${SITE.sbxPrefix}.${d - 1}.` : null;
 	};
 	if (!list.length) return [];
 	const [vbds, vdis] = await Promise.all([cached("vbds", 10_000, () => xo("vbds?fields=VM,VDI,is_cd_drive")), cached("vdis", 10_000, () => xo("vdis?fields=uuid,size"))]);
@@ -474,16 +478,18 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string) => lockAcquire(h, o), lockRelease: (h: string) => lockRelease(h),
 	lockSetPid: (h: string, p: number) => { lockSetPid(h, p); }, verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
 	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
-	guardFinding: (uuid: string) => guard?.activeFinding(uuid) });
+	guardFinding: (uuid: string) => guard?.activeFinding(uuid),
+	// Static addresses for vm_build: the LAN prefix, and the addresses that are always taken (gateway, dom0, XO).
+	site: { lanPrefix: SITE.lanPrefix, reserved: [SITE.lanGw, SITE.dom0, SITE.xo] } });
 let plans: ReturnType<typeof createPlans> | undefined;
 // ---------------------------------------------------------------------------------------------------
 // Guard (PHASE8.md 8c): emergency containment. Samples dom0 and agent-gw directly (not through XO), contains
 // through scripts/vm-contain.sh. Created in main only (never in the self-test, which tests its pure rules).
 // ---------------------------------------------------------------------------------------------------
 let guard: ReturnType<typeof createGuard> | undefined;
-const SSH_DOM0 = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), "root@192.0.2.7", "bash -s"];
+const SSH_DOM0 = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), `root@${SITE.dom0}`, "bash -s"];
 const SSH_GW = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", `UserKnownHostsFile=${join(homedir(), ".ssh/known_hosts_vmh000")}`,
-	"-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), "ops@192.0.2.9", "bash -s"];
+	"-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), `ops@${SITE.agw}`, "bash -s"];
 async function notifyMac(title: string, text: string) {
 	const clip = (v: unknown, n: number) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, n);
 	const r = await run("/usr/bin/osascript", ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", clip(title, 60) || "vmh000", clip(text, 240)], { timeoutMs: 10_000 });
@@ -740,7 +746,7 @@ async function selftest(): Promise<number> {
 		check(`scrub: ${name}`, !out.includes(PLANT) && !/Unregistered-(Value|Token|Env)/.test(out));
 	}
 	check("scrub keeps JSON valid", (() => { try { JSON.parse(scrub(JSON.stringify({ key: pem, password: "x1234567", n: 1 }), fakeKnown)); return true; } catch { return false; } })());
-	const plain = "VM rhel-01 at 192.0.2.17 uuid 00000000-0000-4000-8000-000000000017, 40% used; XO API + agent token: host connected";
+	const plain = "VM lab-rhel at 192.0.2.17 uuid 3f2a9c41-0b7d-4e55-9a6e-1c2d3e4f5a6b, 40% used; XO API + agent token: host connected";
 	check("scrub leaves ordinary text alone", scrub(plain, fakeKnown) === plain);
 
 	// 2. End to end: a server on a random port whose /v1/log reads a test file full of planted secrets,
@@ -774,8 +780,8 @@ async function selftest(): Promise<number> {
 	}
 	const unknown = await get("/v1/vms/before-iis");
 	check("unknown VM name is a 404, not a guess", unknown.status === 404 && unknown.text.includes("no VM called before-iis"));
-	const spaced = await get("/v1/vms/" + encodeURIComponent("[restore test] rhel-01"));
-	check("bracketed, spaced VM names are looked up (404 from the list, not 'no verb')", spaced.status === 404 && spaced.text.includes("no VM called [restore test] rhel-01"));
+	const spaced = await get("/v1/vms/" + encodeURIComponent("[restore test] lab-rhel"));
+	check("bracketed, spaced VM names are looked up (404 from the list, not 'no verb')", spaced.status === 404 && spaced.text.includes("no VM called [restore test] lab-rhel"));
 	check("a VM name with / is refused", (await get("/v1/vms/..%2Fhosts")).status === 400);
 	server.close();
 
@@ -844,14 +850,15 @@ async function selftest(): Promise<number> {
 			{ name: "xo", uuid: "u-xo", power_state: "Running", ip: "192.0.2.8", tags: [], distro: "debian" },
 			{ name: "lab-1", uuid: "u-lab1", power_state: "Running", ip: "192.0.2.20", tags: ["agent-built"], distro: "rocky" },
 			{ name: "lab-off", uuid: "u-off", power_state: "Halted", ip: null, tags: [], distro: null },
-			{ name: "sbx-a", uuid: "u-sa", power_state: "Running", ip: "10.66.0.101", tags: ["sandbox", "owner:alpha"], distro: "rocky" },
-			{ name: "sbx-held", uuid: "u-sh", power_state: "Paused", ip: "10.66.0.102", tags: ["sandbox", "owner:alpha", "contained"], distro: "rocky" },
+			{ name: "sbx-a", uuid: "u-sa", power_state: "Running", ip: "10.99.0.101", tags: ["sandbox", "owner:alpha"], distro: "rocky" },
+			{ name: "sbx-held", uuid: "u-sh", power_state: "Paused", ip: "10.99.0.102", tags: ["sandbox", "owner:alpha", "contained"], distro: "rocky" },
 			{ name: "lab-held", uuid: "u-lh", power_state: "Halted", ip: null, tags: ["contained"], distro: "rocky" },
 		];
 		let fakeFinding: { id: string; rule: string; evidence: string } | undefined;
 		const fakeSandboxes = [{ name: "sbx-a", owner: "alpha", vcpus: 6, memory_gib: 24, disk_gib: 100 }];
 		const xoCalls: string[] = [];
 		const pp = createPlans({ ...planDeps(pd, join(pd, "scripts"), 0),
+			site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1", "192.0.2.7", "192.0.2.8"] }, // a test LAN, not this site's
 			vms: async () => fakeVms as any[],
 			vmByName: async (n: string) => { const v = fakeVms.find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
 			xoPost: async (rel: string) => { xoCalls.push(rel); return "ok"; },
@@ -981,6 +988,7 @@ async function selftest(): Promise<number> {
 		check("contained: start of a contained VM is refused", (await tryP(() => pp.create({ verb: "vm_start", args: { name: "lab-held" }, key: "task-r3" }))) === "409");
 		const r4 = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-held" }, as_owner: "alpha", key: "task-r4" });
 		check("contained: a policy reset of a contained sandbox waits for Touch ID (it would wipe the evidence)", r4.status === "pending");
+		siteSelftest(check);
 		await guardSelftest(check);
 		await autopilotSelftest(check);
 		mkdirSync(ppl);

@@ -1,6 +1,6 @@
 #!/bin/zsh
 # patch-windows.sh: the routine patch run for ONE Windows VM on vmh000, over OpenSSH (key only, as
-# Administrator; set up on win-01 2026-11-29). Pre-authorised like patch-linux.sh: guest OS updates,
+# Administrator; set up on the Windows guest 2026-11-29). Pre-authorised like patch-linux.sh: guest OS updates,
 # Defender definitions and the Azure Arc agent, with snapshot, clean reboot and checks.
 #
 # Usage: patch-windows.sh <vm-name> [--keep-snapshot]

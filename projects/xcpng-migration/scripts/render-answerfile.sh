@@ -15,6 +15,8 @@ tmpl=$proj/installer/vmh000-answerfile.template.xml
 out=~/VMs/xcpng-iso/serve/vmh000-answerfile.xml
 mkdir -p ${out:h}
 source $here/secrets.sh
+# This site's addresses, MAC and host name first (fails, writing nothing, if site.conf lacks one).
+filled=$(zsh $here/render-site-template.sh $tmpl) || exit 1
 if ! secret_load XCPNG_ROOT_PASSWORD 2>/dev/null; then
   # No root password stored yet: generate one (40 letters and digits) straight into the Keychain.
   secret_new | secret_put XCPNG_ROOT_PASSWORD && secret_load XCPNG_ROOT_PASSWORD || exit 1
@@ -22,7 +24,7 @@ if ! secret_load XCPNG_ROOT_PASSWORD 2>/dev/null; then
 fi
 hash=$(print -rn -- "$XCPNG_ROOT_PASSWORD" | openssl passwd -6 -stdin)
 umask 077
-sed -e "s|__PRIMARY_DISK__|$disk|" -e "s|__ROOT_HASH__|$hash|" $tmpl > $out
+print -r -- "$filled" | sed -e "s|__PRIMARY_DISK__|$disk|" -e "s|__ROOT_HASH__|$hash|" > $out
 chmod 600 $out
 # Structural check without showing the hash: well-formed XML, placeholders gone, hash shape right.
 python3 - "$out" <<'PY'

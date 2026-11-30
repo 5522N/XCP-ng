@@ -11,9 +11,10 @@
 # Output: last line SANDBOX_OK <op> <vm> … or SANDBOX_FAILED <vm>: <why>.
 set -u
 here=${0:A:h}
+source $here/site.sh || exit 1
 op=${1:?usage: sandbox-op.sh reset|destroy <vm-name> <owner>} vm=${2:?usage: sandbox-op.sh reset|destroy <vm-name> <owner>}
 owner=${3:-}
-SSH=(ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@192.0.2.7)
+SSH=(ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0)
 log() { echo "$(date +%T) $vm: $*"; }
 die() { echo "SANDBOX_FAILED $vm: $*"; exit 1; }
 [[ $op == reset || $op == destroy ]] || die "unknown operation $op"

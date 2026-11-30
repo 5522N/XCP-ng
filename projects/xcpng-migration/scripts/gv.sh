@@ -5,8 +5,8 @@
 #
 # Usage: gv.sh <host|win|linux> <govc subcommand and args...>
 #   host  : ESXi API login only (power, vm.info, ...)
-#   win   : also sets the guest login for win-01 (guest.run / guest.start / guest.ps)
-#   linux : also sets the guest login for rhel-01
+#   win   : also sets the guest login for the Windows guest (guest.run / guest.start / guest.ps)
+#   linux : also sets the guest login for the RHEL guest
 #
 # govc reads GOVC_URL/GOVC_USERNAME/GOVC_PASSWORD/GOVC_GUEST_LOGIN from the environment; they are
 # exported only into this process. Never add `set -x` here: it would echo the values.

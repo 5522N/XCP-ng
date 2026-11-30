@@ -9,8 +9,9 @@
 # Prints curl's transfer summary; exits non-zero on HTTP errors.
 set -u
 vdi=${1:?usage: xapi-import-raw.sh <vdi-uuid> <raw-file>}; img=${2:?raw file}
+source ${0:A:h}/site.sh || exit 1
 source ${0:A:h}/secrets.sh; secret_load XCPNG_ROOT_PASSWORD || exit 1
 { print -r -- "user = \"root:${XCPNG_ROOT_PASSWORD}\""; } | \
   curl -sk --fail -K - -T "$img" \
        -w 'imported %{size_upload} bytes in %{time_total}s (%{speed_upload} B/s), HTTP %{http_code}\n' \
-       "https://192.0.2.7/import_raw_vdi?vdi=${vdi}&format=raw"
+       "https://$SITE_DOM0/import_raw_vdi?vdi=${vdi}&format=raw"

@@ -1,9 +1,9 @@
-// spike.ts: a throwaway feasibility test for the vmh000 management-agent plan (2026-11-29).
+// spike.ts: a throwaway feasibility test for the lab-host management-agent plan (2026-11-29).
 // Questions it answers:
 //   1. Does pi-durable 1.7.0 drive a LOCAL Ollama model through pi-ai's OpenAI-completions API?
 //   2. Does the model call a custom tool (defineTool) and use its result?
 //   3. Does the conversation survive a process restart on SQLite storage (run phase "b" after "a")?
-// The tool returns CANNED data: no credentials, no contact with vmh000.
+// The tool returns CANNED data: no credentials, no contact with the host.
 // Usage: node spike.ts a|b   (env MODEL overrides the Ollama model id)
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
@@ -34,14 +34,14 @@ models.setProvider(createProvider({
 let toolCalls = 0;
 const vmList = defineTool({
 	name: "vm_list",
-	description: "List the virtual machines on the XCP-ng host vmh000 with power state and IP. Optional filter by power state.",
+	description: "List the virtual machines on the XCP-ng host lab-host with power state and IP. Optional filter by power state.",
 	parameters: obj({ power_state: str({ description: "Running, Halted or any" }) }),
 	replay: "safe",
 	execute: async (args) => {
 		toolCalls++;
 		const vms = [
 			{ name: "xo", power_state: "Running", ip: "192.0.2.8", os: "Debian 12" },
-			{ name: "win-01", power_state: "Running", ip: "192.0.2.101", os: "Windows Server 2019" },
+			{ name: "win-srv-01", power_state: "Running", ip: "192.0.2.101", os: "Windows Server 2019" },
 			{ name: "rhel-01", power_state: "Running", ip: "192.0.2.17", os: "RHEL 9.8" },
 			{ name: "agent-lab-01", power_state: "Halted", ip: null, os: "Rocky Linux 10" },
 		].filter((v) => !args.power_state || args.power_state === "any" || v.power_state === args.power_state);
@@ -56,7 +56,7 @@ const harness = await Harness.open(storage, { models, registry }, context);
 const root = await harness.root(context, { agent: { model: { provider: "ollama", modelId } } });
 
 const prompt = phase === "a"
-	? "Which VMs on vmh000 are running right now, and what are their IPs? Use your tool."
+	? "Which VMs on lab-host are running right now, and what are their IPs? Use your tool."
 	: "Without calling any tool: which VM did you tell me was halted, and which OS does it run?";
 const t0 = Date.now();
 const settled = await (await root.submit({ type: "input", content: prompt, requestId: `spike-${phase}` }, context)).wait(context);

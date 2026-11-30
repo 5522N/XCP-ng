@@ -1,6 +1,6 @@
 #!/bin/zsh
 # pull-one.sh: copy ONE powered-off VM from ESXi vmh000 to the Mac and verify it end to end.
-# Usage: pull-one.sh <vm-name> <output-root>      e.g. pull-one.sh win-01 ~/VMs/vmh000-export/post-tools
+# Usage: pull-one.sh <vm-name> <output-root>      e.g. pull-one.sh <vm-name> ~/VMs/vmh000-export/post-tools
 #
 # Copies the files needed to rebuild or import the VM (.vmx, .nvram, disk descriptor, flat disk,
 # vmware.log). Each file is read once over SSH; its stream is hashed on the Mac (tee | shasum) and
@@ -8,7 +8,8 @@
 # source (sha256sum) for an independent check. Results go to <output-root>/pull.log.
 set -u
 vm=$1; root=$2
-H=root@192.0.2.7
+source ${0:A:h}/site.sh || exit 1   # addresses from site.conf
+H=root@$SITE_DOM0
 SSH=(ssh -o BatchMode=yes -c aes128-gcm@openssh.com -i ~/.ssh/esxi_vmh000_rsa $H)
 DS=/vmfs/volumes/datastore1
 mkdir -p $root/$vm

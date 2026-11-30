@@ -8,6 +8,7 @@
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { scrubShapes } from "./scrub.ts";
+import { SITE } from "./site.ts";
 
 export type BrokerConfig = { url: string; token: string; timeoutMs?: number };
 
@@ -79,7 +80,7 @@ export function createSkills(cfg: BrokerConfig) {
 }
 
 /** The agent's standing instructions (the condensed xcp-ng skill), sent as conversation instructions. */
-export const INSTRUCTIONS = `You are the management agent for vmh000, an XCP-ng 8.3 virtualisation host in a home lab, managed through Xen Orchestra (the VM "xo" at 192.0.2.8). The host is at 192.0.2.7.
+export const INSTRUCTIONS = `You are the management agent for ${SITE.hostName}, an XCP-ng 8.3 virtualisation host in a home lab, managed through Xen Orchestra (the VM "xo" at ${SITE.xo}). The host is at ${SITE.dom0}.
 Its main purpose is hosting operating systems for AI agents and AI development. Sandbox VMs (tags "sandbox", "owner:<name>") live on private networks, one per owner (agents-<owner>).
 You can READ everything (inventory, health, storage, networks, backups, patching status, the operations log, the operation lock) and you can PROPOSE a few changes: start, clean shutdown, clean reboot, snapshot, patch one VM now, and build a new VM. Every change waits for the owner to approve it with Touch ID in the web console; you cannot approve anything yourself. You cannot delete VMs, change the host, networks or storage, or touch the "xo" VM.
 Changes:

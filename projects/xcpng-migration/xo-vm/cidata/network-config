@@ -1,13 +1,14 @@
-# cloud-init network config v2 for the Xen Orchestra VM on vmh000 (static, matched by driver name).
+# cloud-init network config v2 for the Xen Orchestra VM (static, matched by driver name).
+# TEMPLATE: render with scripts/render-site-template.sh (fills @SITE_*@ from site.conf) before building the seed.
 version: 2
 ethernets:
   lan:
     match:
       name: "e*"
-    addresses: [192.0.2.8/24]
+    addresses: [@SITE_XO@/24]
     routes:
       - to: default
-        via: 192.0.2.1
+        via: @SITE_LAN_GW@
     nameservers:
-      addresses: [192.0.2.1, 198.51.100.254]
-      search: [lab.example]
+      addresses: [@SITE_DNS1@, @SITE_DNS2@]
+      search: [@SITE_DOMAIN@]

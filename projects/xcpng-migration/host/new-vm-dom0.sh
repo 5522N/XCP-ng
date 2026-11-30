@@ -1,6 +1,6 @@
 #!/bin/bash
 # new-vm-dom0.sh: the host half of scripts/new-vm.sh. Runs on vmh000's dom0, sent over SSH as
-#   ssh root@192.0.2.7 bash -s -- <args> < host/new-vm-dom0.sh
+#   ssh root@<SITE_DOM0> bash -s -- <args> < host/new-vm-dom0.sh
 # so nothing needs installing on the host. It creates (does not start) a VM from an XCP-ng template,
 # fills a new disk from a cloud image already copied to dom0, and inserts the cloud-init seed ISO.
 #

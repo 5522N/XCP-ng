@@ -13,40 +13,40 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		"VM|u-a|sandbox,owner:alpha|sbx-a", "VM|u-b|sandbox,owner:beta|sbx-b", "VM|u-xo||xo", "VM|u-lan||lan-vm",
 		`VIF|u-a|${mac.a}`, `VIF|u-b|${mac.b}`,
 	].join("\n"));
-	const addr = { enX1: "10.66.0.1", enX2: "10.66.1.1" };
+	const addr = { enX1: "10.99.0.1", enX2: "10.99.1.1" };
 	const lan = (t: number, m: string, iface: string, src: string, dst: string, proto: string, dpt?: number, kind = "lan-drop") =>
 		`${t}.000001 agent-gw kernel: agw-${kind} IN=${iface} OUT=enX0 MAC=${iface === "enX1" ? mac.gw1 : mac.gw2}:${m}:08:00 SRC=${src} DST=${dst} LEN=60 TTL=64 PROTO=${proto}${dpt ? ` SPT=40000 DPT=${dpt}` : ""}`;
 
 	// Parsing.
 	const log1 = [
-		lan(T0, mac.a, "enX1", "10.66.0.100", "192.0.2.7", "TCP", 22),
-		`${T0 + 1}.000001 agent-gw kernel: IPv4: martian source 4.1.1.1 from 10.66.0.250, on dev enX2`,
+		lan(T0, mac.a, "enX1", "10.99.0.100", "172.16.5.7", "TCP", 22),
+		`${T0 + 1}.000001 agent-gw kernel: IPv4: martian source 4.1.1.1 from 10.99.0.250, on dev enX2`,
 		`${T0 + 1}.000002 agent-gw kernel: ll header: 00000000: ${mac.gw2.replace(/:/g, " ")} ${mac.b.replace(/:/g, " ")} 08 00`,
 	].join("\n");
 	const ev1 = parseGwLog(log1);
 	check("guard: parses agw drops (sender MAC from the MAC= field) and martian drops (from the ll header)",
-		ev1.length === 2 && ev1[0].mac === mac.a && ev1[0].dport === 22 && ev1[1].kind === "martian" && ev1[1].mac === mac.b && ev1[1].src === "10.66.0.250");
+		ev1.length === 2 && ev1[0].mac === mac.a && ev1[0].dport === 22 && ev1[1].kind === "martian" && ev1[1].mac === mac.b && ev1[1].src === "10.99.0.250");
 
 	// G1: four distinct private destinations from sbx-a.
-	const probe = [lan(T0, mac.a, "enX1", "10.66.0.100", "192.0.2.7", "TCP", 22), lan(T0 + 5, mac.a, "enX1", "10.66.0.100", "192.0.2.8", "TCP", 443),
-		lan(T0 + 9, mac.a, "enX1", "10.66.0.100", "10.66.1.100", "TCP", 22), lan(T0 + 12, mac.a, "enX1", "10.66.0.100", "198.51.100.254", "TCP", 80)].join("\n");
+	const probe = [lan(T0, mac.a, "enX1", "10.99.0.100", "172.16.5.7", "TCP", 22), lan(T0 + 5, mac.a, "enX1", "10.99.0.100", "172.16.5.8", "TCP", 443),
+		lan(T0 + 9, mac.a, "enX1", "10.99.0.100", "10.99.1.100", "TCP", 22), lan(T0 + 12, mac.a, "enX1", "10.99.0.100", "192.168.50.254", "TCP", 80)].join("\n");
 	const g1 = gwRules(parseGwLog(probe), inv, (T0 + 20) * 1000, th, addr);
 	check("guard G1: 4 distinct private destinations in 5 min name the sandbox", g1.length === 1 && g1[0].rule === "G1" && g1[0].vm === "sbx-a");
 	const three = gwRules(parseGwLog(probe.split("\n").slice(0, 3).join("\n")), inv, (T0 + 20) * 1000, th, addr);
 	check("guard G1: 3 destinations stay below the threshold", three.length === 0);
-	const ll = Array.from({ length: 12 }, (_, i) => lan(T0 + i, mac.a, "enX1", "10.66.0.100", `169.254.169.${i}`, "TCP", 80)).join("\n");
+	const ll = Array.from({ length: 12 }, (_, i) => lan(T0 + i, mac.a, "enX1", "10.99.0.100", `169.254.169.${i}`, "TCP", 80)).join("\n");
 	check("guard G1: link-local (cloud-init probes) never counts", gwRules(parseGwLog(ll), inv, (T0 + 20) * 1000, th, addr).length === 0);
 	check("guard G1: events older than 5 min do not count", gwRules(parseGwLog(probe), inv, (T0 + 400) * 1000, th, addr).length === 0);
 	// Framing: sbx-b spoofs an address in sbx-a's subnet; the finding names sbx-b (by MAC), never sbx-a.
-	const frame = Array.from({ length: 3 }, (_, i) => [`${T0 + i}.000001 agent-gw kernel: IPv4: martian source 4.1.1.1 from 10.66.0.100, on dev enX2`,
+	const frame = Array.from({ length: 3 }, (_, i) => [`${T0 + i}.000001 agent-gw kernel: IPv4: martian source 4.1.1.1 from 10.99.0.100, on dev enX2`,
 		`${T0 + i}.000002 agent-gw kernel: ll header: 00000000: ${mac.gw2.replace(/:/g, " ")} ${mac.b.replace(/:/g, " ")} 08 00`].join("\n")).join("\n");
 	const fr = gwRules(parseGwLog(frame), inv, (T0 + 10) * 1000, th, addr);
 	check("guard G1: spoofing is attributed by MAC to the real sender (framing a sibling fails)", fr.length === 1 && fr[0].vm === "sbx-b" && fr[0].uuid === "u-b");
 	// G5: five ports of the gateway's own address.
-	const scan = [22, 80, 443, 8080, 3389].map((p, i) => lan(T0 + i, mac.b, "enX2", "10.66.1.100", "10.66.1.1", "TCP", p, "in-drop")).join("\n");
+	const scan = [22, 80, 443, 8080, 3389].map((p, i) => lan(T0 + i, mac.b, "enX2", "10.99.1.100", "10.99.1.1", "TCP", p, "in-drop")).join("\n");
 	const g5 = gwRules(parseGwLog(scan), inv, (T0 + 10) * 1000, th, addr);
 	check("guard G5: a port scan of the own gateway is G5, not G1", g5.length === 1 && g5[0].rule === "G5" && g5[0].vm === "sbx-b");
-	const unknown = Array.from({ length: 4 }, (_, i) => lan(T0 + i, "02:de:ad:be:ef:00", "enX1", "10.66.0.150", `192.0.2.${20 + i}`, "TCP", 22)).join("\n");
+	const unknown = Array.from({ length: 4 }, (_, i) => lan(T0 + i, "02:de:ad:be:ef:00", "enX1", "10.99.0.150", `172.16.5.${20 + i}`, "TCP", 22)).join("\n");
 	const un = gwRules(parseGwLog(unknown), inv, (T0 + 10) * 1000, th, addr);
 	check("guard G1: a MAC unknown to XAPI is reported without a VM", un.length === 1 && un[0].uuid === undefined && /unknown sender/.test(un[0].vm));
 
@@ -84,7 +84,7 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 			dom0: async (s: string) => s.includes("vm-list") ? ["VM|u-a|sandbox,owner:alpha|sbx-a", "VM|u-b|sandbox,owner:beta|sbx-b", `VM|${UX}||xo`, `VM|${UL}||lan-vm`, `VIF|u-a|${mac.a}`, `VIF|u-b|${mac.b}`].join("\n")
 				: [`DOM|xo 1 8192 2 -b---- 10.0 ${UX} -`, `DOM|lan-vm 3 2048 2 -b---- 10.0 ${UL} -`,
 					`TOP|xo --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0`, `TOP|lan-vm --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0`, `NET|vif1.0|${tx}`, `NET|vif3.0|${tx}`, "SR|100|100000"].join("\n"),
-			gwLog: async () => `ADDR|enX1|10.66.0.1\nADDR|enX2|10.66.1.1\n${gwText}`,
+			gwLog: async () => `ADDR|enX1|10.99.0.1\nADDR|enX2|10.99.1.1\n${gwText}`,
 			contain: async (vm: string) => { contained.push(vm); return { ok: true, line: `CONTAIN_OK pause ${vm}` }; },
 			busy: async () => busy,
 			logmd: async () => {}, notify: async (_t: string, x: string) => { notes.push(x); },

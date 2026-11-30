@@ -7,7 +7,8 @@
 # whatever happens. Integrity: nc has no checksum of its own, so every file is hashed on
 # ESXi (sha256sum) and on the Mac (shasum -a 256) and the two must match, plus sizes.
 set -u
-H=root@192.0.2.7
+source ${0:A:h}/site.sh || exit 1   # addresses and VM names from site.conf
+H=root@$SITE_DOM0
 SSH=(ssh -o BatchMode=yes -c aes128-gcm@openssh.com -i ~/.ssh/esxi_vmh000_rsa $H)
 DS=/vmfs/volumes/datastore1
 OUT=~/VMs/vmh000-export
@@ -36,21 +37,21 @@ big() {  # big <vm> <file>: copy over a raw TCP stream
   $SSH "nc -l $PORT < '$DS/$vm/$f'" >/dev/null 2>&1 &
   local srv=$!
   sleep 3
-  nc 192.0.2.7 $PORT | head -c $rsize > "$dst"
+  nc $SITE_DOM0 $PORT | head -c $rsize > "$dst"
   kill $srv 2>/dev/null; $SSH "pkill -f 'nc -l $PORT'" >/dev/null 2>&1
   local lsize=$(stat -f %z "$dst")
   [[ "$lsize" == "$rsize" ]] || { log "FAIL $vm/$f size $lsize/$rsize"; fail=1; return; }
   verify $vm $f
 }
 # Every VM must be off before its disk is read.
-for vm in win-01 rhel-01; do
+for vm in $SITE_WINDOWS_GUEST $SITE_LINUX_GUEST; do
   st=$($SSH "vim-cmd vmsvc/getallvms | awk '\$2==\"$vm\"{print \$1}' | xargs -I{} vim-cmd vmsvc/power.getstate {} | tail -1" 2>/dev/null)
   [[ "$st" == "Powered off" ]] || { log "ABORT $vm state '$st'"; exit 1; }
 done
 $SSH "esxcli network firewall set --enabled false" >/dev/null 2>&1; log "firewall disabled for transfer"
-rm -f $OUT/win-01/win-01-flat.vmdk   # partial copy from the slow SSH attempt
-big win-01 win-01-flat.vmdk
-small win-01 vmware.log
-for f in rhel-01.vmx rhel-01.vmsd rhel-01.nvram rhel-01.vmdk vmware.log; do small rhel-01 $f; done
-big rhel-01 rhel-01-flat.vmdk
+rm -f $OUT/$SITE_WINDOWS_GUEST/$SITE_WINDOWS_GUEST-flat.vmdk   # partial copy from the slow SSH attempt
+big $SITE_WINDOWS_GUEST $SITE_WINDOWS_GUEST-flat.vmdk
+small $SITE_WINDOWS_GUEST vmware.log
+for f in $SITE_LINUX_GUEST.vmx $SITE_LINUX_GUEST.vmsd $SITE_LINUX_GUEST.nvram $SITE_LINUX_GUEST.vmdk vmware.log; do small $SITE_LINUX_GUEST $f; done
+big $SITE_LINUX_GUEST $SITE_LINUX_GUEST-flat.vmdk
 [[ $fail == 0 ]] && log "ALL DONE: verified" || log "ALL DONE: WITH FAILURES"

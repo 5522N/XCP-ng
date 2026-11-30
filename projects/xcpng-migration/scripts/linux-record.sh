@@ -1,5 +1,5 @@
 #!/bin/bash
-# linux-record.sh: runs INSIDE the RHEL guest rhel-01 (as root, via `govc guest.run`), read-only.
+# linux-record.sh: runs INSIDE the RHEL guest (as root, via `govc guest.run`), read-only.
 # Records the state needed to make the guest boot and network correctly on XCP-ng:
 # OS/kernel, network config (NetworkManager profiles, addresses, routes, DNS), whether VMware
 # guest tools are present, whether the Xen PV drivers exist as modules and are in the initramfs,

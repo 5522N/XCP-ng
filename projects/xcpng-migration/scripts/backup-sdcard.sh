@@ -5,7 +5,8 @@
 # sha256sum of the device (the card is small, so the second read is cheap).
 # Progress and verdict go to ~/VMs/vmh000-export/sdcard.log.
 set -u
-H=root@192.0.2.7; SSH=(ssh -o BatchMode=yes -i ~/.ssh/esxi_vmh000_rsa $H)
+source ${0:A:h}/site.sh || exit 1   # addresses and VM names from site.conf
+H=root@$SITE_DOM0; SSH=(ssh -o BatchMode=yes -i ~/.ssh/esxi_vmh000_rsa $H)
 DEV=/vmfs/devices/disks/mpx.vmhba32:C0:T0:L0
 OUT=~/VMs/vmh000-export/sdcard-original.img
 LOG=~/VMs/vmh000-export/sdcard.log; PULL=~/VMs/vmh000-export/pull.log

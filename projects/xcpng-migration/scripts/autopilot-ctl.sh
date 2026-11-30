@@ -6,7 +6,7 @@
 #
 # Usage: autopilot-ctl.sh status            switch, liveness of keep-running VMs, running fixes, breakers, recent fixes
 #        autopilot-ctl.sh on | off
-#        autopilot-ctl.sh reset <runbook> <target>   clear a circuit breaker (after 2 failures in a row), e.g. reset start rhel-01
+#        autopilot-ctl.sh reset <runbook> <target>   clear a circuit breaker (after 2 failures in a row), e.g. reset start <vm-name>
 set -u
 here=${0:A:h}
 S=~/.local/share/vmh000-xcpng

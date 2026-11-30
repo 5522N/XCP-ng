@@ -7,7 +7,7 @@ import { createAutopilot, krScript, parseKr } from "./autopilot.ts";
 
 export async function autopilotSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const NOW = Date.parse("2026-12-02T11:00:00Z");
-	const kr = parseKr(["KR|rhel-01|u-z|halted|os:rocky||Dec  2 10:40:01|20261202T09:00:00Z", "KR|xo|u-x|running||192.0.2.8||", "KR|ghost|-|missing||||"].join("\n"), NOW);
+	const kr = parseKr(["KR|lab-rhel|u-z|halted|os:rocky||Dec  2 10:40:01|20261202T09:00:00Z", "KR|xo|u-x|running||192.0.2.8||", "KR|ghost|-|missing||||"].join("\n"), NOW);
 	check("autopilot: parses dom0 state, the XAPI audit time of an API shutdown and the last start", kr.length === 3 && kr[0].apiShutdownAt === Date.parse("Dec 2 10:40:01 2026") && kr[0].startedAt === Date.parse("2026-12-02T09:00:00Z") && kr[1].ip === "192.0.2.8" && kr[2].power === "missing");
 	check("autopilot: the dom0 script refuses names with quotes", !krScript(["ok-vm", "bad'name"]).includes("bad'name"));
 
@@ -111,11 +111,11 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		snaps = [];
 
 		// patch retry: this month's failures, in working hours, never xo.
-		ap = fresh(); now = Date.parse("2026-12-10T08:00:00Z"); patchF = { month: "2026-12", vms: ["rhel-01", "xo"] };
+		ap = fresh(); now = Date.parse("2026-12-10T08:00:00Z"); patchF = { month: "2026-12", vms: ["lab-rhel", "xo"] };
 		await ap.tick();
 		const early = plans.length;
 		now = Date.parse("2026-12-10T12:00:00Z"); await ap.tick();
-		check("autopilot patch: retried in working hours only, never xo", early === 0 && verbs().join() === "rb_patch:rhel-01");
+		check("autopilot patch: retried in working hours only, never xo", early === 0 && verbs().join() === "rb_patch:lab-rhel");
 		now = Date.parse("2026-12-10T13:00:00Z"); statusOf["p-0"] = "failed"; await ap.tick();
 		check("autopilot patch: once a month per VM", plans.length === 1);
 		patchF = { month: "", vms: [] };

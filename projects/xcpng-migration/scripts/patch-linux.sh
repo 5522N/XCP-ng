@@ -39,7 +39,7 @@ uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< 
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
 user=root; jq -e '.[0].tags | index("agent-built")' <<< $vm >/dev/null && user=ops
 G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $user@$ip)
-# Legacy VMs (rhel-01) have their host key in the normal known_hosts file.
+# Legacy VMs (imported from ESXi, not agent-built) have their host key in the normal known_hosts file.
 [[ $user == root ]] && G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -i $K $user@$ip)
 S() { $G "sudo -n sh -c $(printf %q "$1")"; }   # run as root on the guest (sudo is a no-op for root)
 

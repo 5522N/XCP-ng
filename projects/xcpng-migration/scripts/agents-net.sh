@@ -19,7 +19,8 @@
 # created a sandbox keeps its network and gateway NIC until `remove`.
 set -u
 here=${0:A:h}
-DOM0=(ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@192.0.2.7)
+source $here/site.sh || exit 1
+DOM0=(ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0)
 cmd=${1:?usage: agents-net.sh ensure <owner> | list}
 die() { echo "AGENTS_NET_FAILED: $*"; exit 1; }
 
@@ -29,7 +30,7 @@ list() {
       name=$(xe network-param-get uuid=$n param-name=name-label)
       case $name in agents-*) ;; *) continue ;; esac
       d=$(xe vif-list vm-uuid=$gw network-uuid=$n params=device --minimal)
-      echo "${name#agents-} $n ${d:-none} ${d:+10.66.$((d-1)).0/24}"
+      echo "${name#agents-} $n ${d:-none} ${d:+'"$SITE_SBX_PREFIX"'.$((d-1)).0/24}"
     done' 2>&1 | grep -v '^\*\*'
 }
 
@@ -38,9 +39,9 @@ case $cmd in
   ensure)
     owner=${2:?usage: agents-net.sh ensure <owner>}
     [[ $owner =~ '^[a-z][a-z0-9-]{0,30}$' ]] || die "owner must be lower-case letters, digits and '-' (starting with a letter)"
-    out=$("${DOM0[@]}" bash -s -- "$owner" <<'DOM0' 2>&1 | grep -v '^\*\*'
+    out=$("${DOM0[@]}" bash -s -- "$owner" "$SITE_SBX_PREFIX" <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
-owner=$1; name="agents-$owner"
+owner=$1; sbx=$2; name="agents-$owner"
 gw=$(xe vm-list name-label=agent-gw --minimal)
 [ -n "$gw" ] || { echo "FAIL no agent-gw VM"; exit 1; }
 net=$(xe network-list name-label="$name" --minimal)
@@ -62,7 +63,7 @@ if [ -z "$v" ]; then
   echo "agent-gw NIC $dev on $name ($m)"
 fi
 d=$(xe vif-param-get uuid=$v param-name=device)
-echo "OK $owner $net $d 10.66.$((d-1)).0/24"
+echo "OK $owner $net $d $sbx.$((d-1)).0/24"
 DOM0
 )
     print -r -- "$out" | sed 's/^/  dom0: /'
@@ -72,7 +73,7 @@ DOM0
     # Have the gateway serve it: re-run the (idempotent) gateway setup unless the gateway already has its address
     # there. Other owners' networks keep working meanwhile (allow4 is kept; services restart only on change).
     gwaddr=${subnet%0/24}1
-    if ssh -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i ~/.ssh/vmh000_xcpng_ed25519 ops@192.0.2.9 "ip -4 -o addr show | grep -q ' $gwaddr/24 ' && sudo nft list chain inet agw forward | grep -q '${subnet}'"; then
+    if ssh -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i ~/.ssh/vmh000_xcpng_ed25519 ops@$SITE_AGW "ip -4 -o addr show | grep -q ' $gwaddr/24 ' && sudo nft list chain inet agw forward | grep -q '${subnet}'"; then
       echo "  gw: already serves $subnet"
     else
       gwout=$(zsh $here/agent-gw-setup.sh 2>&1); print -r -- "$gwout" | tail -4 | sed 's/^/  gw: /'
@@ -125,7 +126,7 @@ DOM0
       # lines name NICs that no longer exist, so a stray start binds nothing) and nftables stays loaded (its
       # rules are fail-closed for any non-WAN interface). The next `ensure` re-runs agent-gw-setup.sh, which
       # rewrites the config and restarts both services because they are inactive (set, not tested from idle).
-      gwout=$(ssh -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i ~/.ssh/vmh000_xcpng_ed25519 ops@192.0.2.9 'sudo bash -s' <<'IDLE' 2>&1
+      gwout=$(ssh -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i ~/.ssh/vmh000_xcpng_ed25519 ops@$SITE_AGW 'sudo bash -s' <<'IDLE' 2>&1
 set -uo pipefail
 for u in agw-dnsset dnsmasq; do systemctl disable --now -q "$u" 2>/dev/null; echo "$u: $(systemctl is-enabled "$u" 2>/dev/null) $(systemctl is-active "$u" 2>/dev/null)"; done
 if [[ -d /home/jump/.ssh ]]; then : > /home/jump/.ssh/authorized_keys; echo "jump: authorized_keys emptied ($(wc -c < /home/jump/.ssh/authorized_keys) bytes)"; fi

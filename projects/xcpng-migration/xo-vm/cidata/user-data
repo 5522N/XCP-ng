@@ -1,10 +1,11 @@
 #cloud-config
-# First boot of the Xen Orchestra VM (Debian 12 generic cloud image) on vmh000.
+# First boot of the Xen Orchestra VM (Debian 12 generic cloud image).
+# TEMPLATE: render with scripts/render-site-template.sh (fills @SITE_*@ from site.conf) before building the seed.
 # - admin user "xoadmin" with the agent's SSH key (no password logins at all)
 # - time zone, NTP, grow the root filesystem to the 20 GiB disk
 # - Xen guest agent package for XCP-ng (IP reporting, clean shutdown)
 hostname: xo
-fqdn: xo.lab.example
+fqdn: xo.@SITE_DOMAIN@
 timezone: Europe/London
 ssh_pwauth: false
 disable_root: true

@@ -1,11 +1,12 @@
 <?xml version="1.0"?>
 <!--
-  vmh000 XCP-ng 8.3 unattended install: answer-file TEMPLATE (no secrets; safe to keep in git).
+  XCP-ng 8.3 unattended install: answer-file TEMPLATE (no secrets; safe to keep in git).
   Rendered by scripts/render-answerfile.sh into ~/VMs/xcpng-iso/serve/vmh000-answerfile.xml, which
   holds the root password HASH and is served over HTTP to the installer only for the install.
   Placeholders:
     __PRIMARY_DISK__  the RAID 10 logical drive, as /dev/disk/by-id/... (known once the array exists)
-    __ROOT_HASH__     SHA-512 crypt hash of XCPNG_ROOT_PASSWORD from .env
+    __ROOT_HASH__     SHA-512 crypt hash of XCPNG_ROOT_PASSWORD from the Keychain
+    @SITE_*@          this site's addresses, MAC and host name from site.conf (render-site-template.sh)
   Syntax per host-installer doc/answerfile.txt (branch 10.10.38-8.3).
 -->
 <installation mode="fresh" sr-type="ext">
@@ -14,16 +15,16 @@
   <keymap>uk</keymap>
   <root-password type="hash">__ROOT_HASH__</root-password>
   <!-- Packages from the extracted, signature-verified ISO served by the admin Mac. -->
-  <source type="url">http://192.0.2.100:8099/repo/</source>
+  <source type="url">http://@SITE_WORKSTATION@:8099/repo/</source>
   <!-- Management on NIC 1 (LOM port 1, the port the iLO also shares), untagged. -->
-  <admin-interface hwaddr="02:00:00:00:00:01" proto="static">
-    <ipaddr>192.0.2.7</ipaddr>
+  <admin-interface hwaddr="@SITE_HOST_MAC@" proto="static">
+    <ipaddr>@SITE_DOM0@</ipaddr>
     <subnet>255.255.255.0</subnet>
-    <gateway>192.0.2.1</gateway>
+    <gateway>@SITE_LAN_GW@</gateway>
   </admin-interface>
-  <name-server>192.0.2.1</name-server>
-  <name-server>198.51.100.254</name-server>
-  <hostname>vmh000</hostname>
+  <name-server>@SITE_DNS1@</name-server>
+  <name-server>@SITE_DNS2@</name-server>
+  <hostname>@SITE_HOST_NAME@</hostname>
   <timezone>Europe/London</timezone>
   <ntp source="manual"/>
   <ntp-server>0.uk.pool.ntp.org</ntp-server>

@@ -26,11 +26,10 @@ floorplan/
 
 # Notes and documents that contain IP addresses (owner's request, 2026-11-30): they stay on this Mac only and are
 # never committed or pushed. Found by scanning every file for IPv4 addresses; they were also removed from all past
-# commits. Code and config files that contain addresses stay tracked (owner's choice). A NEW document with
-# addresses is not caught by these lines: add it here before its first commit.
+# commits. A NEW document with addresses is not caught by these lines: add it here before its first commit.
+# Since 2026-11-30 the code and config keep no site addresses either: they read them from site.conf (below).
 /CLAUDE.md
 /reference/journal/xcp-ng-manager_project-context-journal_ai.md
-/skills/xcp-ng/SKILL.md
 /projects/management-agent/LOG.md
 /projects/management-agent/PLAN.md
 /projects/management-agent/PHASE5.md
@@ -45,3 +44,9 @@ floorplan/
 /projects/xcpng-migration/README.md
 # blueprints/ (the exported Floorplan map) is tracked since 2026-11-30: the owner masked its addresses
 # (projects/floorplan/mask-ips.mjs), and .githooks/pre-commit refuses an export that still has one.
+
+# This site's addresses and VM names, read by the scripts, the broker and the agent container (2026-11-30).
+# The tracked template is projects/xcpng-migration/site.conf.example.
+/projects/xcpng-migration/site.conf
+# The autopilot's policy names this site's VMs: local only; projects/management-agent/remediation.example.json is the template.
+/projects/management-agent/remediation.json

@@ -10,11 +10,12 @@
 # secret_put; only its length is reported.
 set -u
 here=${0:A:h}
-K=~/.ssh/vmh000_xcpng_ed25519; XO=xoadmin@192.0.2.8
+source $here/site.sh || exit 1
+K=~/.ssh/vmh000_xcpng_ed25519; XO=xoadmin@$SITE_XO
 source $here/secrets.sh
 secret_load XO_ADMIN_EMAIL XO_ADMIN_PASSWORD XO_AGENT_EMAIL XO_AGENT_PASSWORD XCPNG_ROOT_PASSWORD || exit 1
 scp -q -o BatchMode=yes -i $K $here/../xo-vm/xo-setup.mjs $XO:/tmp/xo-setup.mjs || exit 1
-out=$(jq -n '{adminEmail: env.XO_ADMIN_EMAIL, adminPassword: env.XO_ADMIN_PASSWORD,
+out=$(jq -n --arg host "$SITE_DOM0" --arg label "$SITE_HOST_NAME" '{host: $host, label: $label, adminEmail: env.XO_ADMIN_EMAIL, adminPassword: env.XO_ADMIN_PASSWORD,
               agentEmail: env.XO_AGENT_EMAIL, agentPassword: env.XO_AGENT_PASSWORD,
               xcpPassword: env.XCPNG_ROOT_PASSWORD}' |
       ssh -o BatchMode=yes -i $K $XO 'NODE_TLS_REJECT_UNAUTHORIZED=0 NODE_NO_WARNINGS=1 node /tmp/xo-setup.mjs; rc=$?; rm -f /tmp/xo-setup.mjs; exit $rc')

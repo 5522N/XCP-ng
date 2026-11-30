@@ -1,0 +1,55 @@
+# site.conf.example: the template for site.conf, the ONE file that holds this site's addresses and VM names.
+#
+# Copy it to site.conf (same folder) and fill in your own values. site.conf is listed in .gitignore and must
+# never be committed: it is the only place the scripts, the broker and the agent container learn the
+# management addresses from (since 2026-11-30; they were hard-coded before).
+#
+# Readers (all find the file from their own location, not from the current directory):
+#   scripts/site.sh           zsh scripts (`source $here/site.sh || exit 1`)
+#   scripts/vnc-bridge.py     the VNC bridge
+#   ../management-agent/broker/site.ts            the broker (read once at start: restart it after a change)
+#   ../management-agent/agent/up.sh               passes the SITE_* values the container needs (re-run up.sh)
+#
+# Format: one KEY=value per line, no spaces around "=", optional double quotes, comments on their own lines only.
+# A variable already set in the environment wins over this file (for tests and one-off overrides).
+# Every key below is required; an address must be four dotted numbers.
+
+# The XCP-ng host's name (its XAPI name-label and installer hostname).
+SITE_HOST_NAME=host-01
+
+# Management address of the XCP-ng host (dom0), on the bond's management PIF.
+SITE_DOM0=192.0.2.7
+# The Xen Orchestra VM ("xo").
+SITE_XO=192.0.2.8
+# The server's out-of-band controller (HPE iLO).
+SITE_ILO=192.0.2.3
+# agent-gw's address on the LAN: the sandbox egress gateway and the restricted `jump` user.
+SITE_AGW=192.0.2.9
+
+# The LAN is one /24: its first three octets. Static addresses for new VMs must be <prefix>.x/24.
+SITE_LAN_PREFIX=192.0.2
+# The LAN's default gateway, and the DNS servers and search domain given to VMs with static addresses.
+SITE_LAN_GW=192.0.2.1
+SITE_DNS1=192.0.2.1
+SITE_DNS2=198.51.100.254
+SITE_DOMAIN=lab.example
+
+# Sandbox owner networks: the first two octets of the /16 they are cut from. Owner network on agent-gw NIC d is
+# <prefix>.(d-1).0/24 (gateway .1, DHCP .100-.199).
+SITE_SBX_PREFIX=10.66
+
+# The long-lived guests imported from the old hypervisor (space-separated VM names): host-health.sh reports
+# their power state, and the XO nightly backup job covers them.
+SITE_GUESTS="win-01 rhel-01"
+# The Linux guest whose root password is the Keychain item LINUX_GUEST_PASSWORD, and its address
+# (rotate-credential.sh LINUX_GUEST_PASSWORD).
+SITE_LINUX_GUEST=rhel-01
+SITE_LINUX_GUEST_ADDR=192.0.2.17
+# The Windows guest (consoles typed with the UK layout, patched by patch-windows.sh).
+SITE_WINDOWS_GUEST=win-01
+
+# OPTIONAL: needed only to re-render the original installation's templates (render-site-template.sh, used by
+# render-answerfile.sh): the workstation that served the installer over HTTP, and the MAC address of the
+# host's NIC 1 (the installer's static network device). Leave them out if you never reinstall from these files.
+SITE_WORKSTATION=192.0.2.100
+SITE_HOST_MAC=02:00:00:00:00:01

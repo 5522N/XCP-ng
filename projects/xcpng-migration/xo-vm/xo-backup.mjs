@@ -6,7 +6,7 @@
 //   setup    idempotent: remote "vmh000-local (RAID 10)" = file:///mnt/xo-backups (a 500 GiB disk of the
 //            xo VM, on the host's own array: guards against mistakes and bad patches, NOT against losing
 //            the host; interim until the owner's NAS arrives); job "nightly guests (local)": incremental
-//            ("delta") backup of win-01 and rhel-01 at 01:00 Europe/London, 7 kept, a full every 7th
+//            ("delta") backup of the guests named in cfg.guests (SITE_GUESTS in site.conf) at 01:00 Europe/London, 7 kept, a full every 7th
 //            run, report on failure; job "XO config + pool metadata (local)" at 00:30, 14 kept. The xo VM
 //            itself is not in the VM job (it would back up its own backup disk); its configuration is
 //            covered by the metadata job and it can be rebuilt from xo-vm/.
@@ -50,7 +50,8 @@ if (cfg.action === 'setup') {
   let remote = await findRemote()
   if (!remote) remote = await call('remote.create', { name: REMOTE, url: 'file:///mnt/xo-backups' })
   const test = await call('remote.test', { id: remote.id })
-  const vms = ['win-01', 'rhel-01'].map(n => byName('VM', n)?.id)
+  if (!Array.isArray(cfg.guests) || cfg.guests.length === 0) throw new Error('setup needs guests (SITE_GUESTS in site.conf)')
+  const vms = cfg.guests.map(n => byName('VM', n)?.id)
   if (vms.includes(undefined)) throw new Error('guest VM not found')
   const pool = all.find(o => o.type === 'pool')
 

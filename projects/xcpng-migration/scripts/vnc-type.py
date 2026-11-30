@@ -8,7 +8,7 @@ Why: qemu's VNC server on XCP-ng turns each X keysym into a PC scancode for a US
 NOT add Shift for upper-case letters or shifted symbols. `vncdo type 'TestAb12!?'` arrived in
 Windows as `testab121/` (tested 2026-11-29). So for every character that needs Shift on a US layout,
 this sends Shift-down, the unshifted key, Shift-up.
---gb: the guest uses the UK layout (win-01 does). Keys are sent as US-keyboard positions, so the
+--gb: the guest uses the UK layout (the Windows guest here does). Keys are sent as US-keyboard positions, so the
 characters that sit elsewhere on a UK keyboard are remapped (tested 2026-11-29): " is Shift+2,
 @ is Shift+', # is the US backslash key, ~ is Shift+that key, \\ is the extra ISO key next to left
 Shift (qemu sends it for keysym "less"), | is Shift+keysym "brokenbar" (Shift+"less" gives <,

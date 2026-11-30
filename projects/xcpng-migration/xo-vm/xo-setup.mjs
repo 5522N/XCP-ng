@@ -8,7 +8,7 @@
 //   1. sign in as the owner if that account exists, otherwise as the default admin@admin.net/admin;
 //   2. create the owner's admin account and the agent's admin account if missing;
 //   3. sign in as the owner and delete the default admin@admin.net account;
-//   4. register the XCP-ng host 192.0.2.7 (root, self-signed certificate allowed) if not registered;
+//   4. register the XCP-ng host cfg.host (SITE_DOM0 from site.conf; root, self-signed certificate allowed) if not registered;
 //   5. sign in as the agent and create an API token (described "claude-agent hand-over").
 // Output: progress on stderr (no secrets); stdout carries exactly one line, "TOKEN <value>", which
 // the Mac-side wrapper (scripts/xo-setup.sh) captures straight into the macOS Keychain without displaying it.
@@ -22,7 +22,7 @@ const mod = await import('/opt/xo/xen-orchestra/packages/xo-lib/dist/index.js')
 const Xo = mod.default?.default ?? mod.default // dist is CommonJS with an ES default export
 const log = (...a) => console.error('[xo-setup]', ...a)
 const cfg = JSON.parse(readFileSync(0, 'utf8'))
-for (const k of ['adminEmail', 'adminPassword', 'agentEmail', 'agentPassword', 'xcpPassword']) {
+for (const k of ['host', 'label', 'adminEmail', 'adminPassword', 'agentEmail', 'agentPassword', 'xcpPassword']) {
   if (!cfg[k]) throw new Error(`missing ${k} in input`)
 }
 const URL_ = 'https://localhost'
@@ -76,17 +76,17 @@ if (def) {
 
 // 4. Register the XCP-ng host.
 const servers = await xo.call('server.getAll')
-if (servers.some(s => s.host === '192.0.2.7')) log('server 192.0.2.7 already registered')
+if (servers.some(s => s.host === cfg.host)) log(`server ${cfg.host} already registered`)
 else {
   await xo.call('server.add', {
-    label: 'vmh000',
-    host: '192.0.2.7',
+    label: cfg.label,
+    host: cfg.host,
     username: 'root',
     password: cfg.xcpPassword,
     allowUnauthorized: true, // XCP-ng's own self-signed certificate
     autoConnect: true,
   })
-  log('server 192.0.2.7 (vmh000) registered')
+  log(`server ${cfg.host} (${cfg.label}) registered`)
 }
 await xo.close()
 

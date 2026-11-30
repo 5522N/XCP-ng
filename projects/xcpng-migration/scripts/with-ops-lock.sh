@@ -4,7 +4,7 @@
 # Code session and the agent never change the host at the same moment.
 #
 # Usage: with-ops-lock.sh "<what, in a few words>" -- <command> [args...]
-#   e.g. with-ops-lock.sh "patch rhel-01 by hand" -- zsh scripts/patch-linux.sh rhel-01
+#   e.g. with-ops-lock.sh "patch <vm> by hand" -- zsh scripts/patch-linux.sh <vm>
 #
 # The lock is the directory ~/.local/share/vmh000-xcpng/ops.lock with owner.json {holder, op, pid, since}.
 # This script holds it under ITS OWN pid for as long as the command runs, then releases it (also on
