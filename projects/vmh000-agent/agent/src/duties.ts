@@ -53,7 +53,7 @@ export const DUTIES: Record<string, Duty> = {
 			const detail = new Map(fails.map((c: any) => [c.check, c.detail]));
 			const counted = h.checks.filter((c: any) => c.result !== "INFO").length;
 			return { ok: fails.length === 0, summary: `${counted - fails.length}/${counted} checks pass`, state: { failing: fails.map((c: any) => c.check) },
-				events: diff(prev?.failing, fails.map((c: any) => c.check), (n) => `FAIL ${n}: ${detail.get(n)}`, (n) => `recovered: ${n} passes again`) };
+				events: diff(prev?.failing, fails.map((c: any) => c.check), (n) => `FAIL ${n}: ${detail.get(n)}`, (n) => `${n} passes again`) };
 		},
 	},
 	backups: {
