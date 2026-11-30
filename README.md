@@ -1,0 +1,265 @@
+# xcp-ng-manager
+
+A home-lab virtualisation host, and the always-on AI agent that runs it.
+
+> **The object of the exercise.** Move the lab server **vmh000** from VMware ESXi to **XCP-ng 8.3** with Xen Orchestra.
+> Then hand its day-to-day running to a **management agent**: a local LLM that can read everything about the host, and
+> proposes changes that only run once the owner approves them with **Touch ID**. It also fixes routine faults by itself,
+> within fixed rules. One constraint shaped every design decision: **credentials never reach Anthropic or the model**.
+> Claude Code built both halves with the owner in two days (29–30 November 2026), and it remains the operator alongside the agent.
+
+![The agent console: a read-only status question answered with tool calls, and the live map of the host and its VMs](docs/images/console-dark-chat.png)
+
+---
+
+## Contents
+
+- [The two projects](#the-two-projects)
+  - [1. `xcpng-migration`: the host](#1-xcpng-migration-the-host)
+  - [2. `management-agent`: the agent](#2-management-agent-the-agent)
+- [How the two connect](#how-the-two-connect)
+- [Security model](#security-model)
+- [The agent console](#the-agent-console)
+- [Running it](#running-it)
+- [Working on it with Claude Code](#working-on-it-with-claude-code)
+- [Status and known limits](#status-and-known-limits)
+- [Repository layout](#repository-layout)
+
+---
+
+## The two projects
+
+The repository holds two projects that sit side by side under `projects/`. They are separate on purpose: one is the
+host and its proven tooling, the other is the agent that drives that tooling.
+
+| | `projects/xcpng-migration/` | `projects/management-agent/` |
+|---|---|---|
+| **What it is** | The host: how vmh000 was migrated and rebuilt, and every script that operates it | The agent: a credential broker, a containerised LLM agent, a web console and an MCP endpoint |
+| **Runs where** | zsh scripts on the Mac; helpers on dom0, the XO VM and Windows guests | A native macOS service (broker) plus a Docker container (agent) plus a local Ollama model |
+| **Main language** | zsh (around 50 scripts), a little Python, JavaScript and PowerShell | TypeScript on Node 24 (run directly, no build step), plain HTML, CSS and JS for the UI |
+| **Holds credentials?** | Reads them from the macOS Keychain at run time, never stores or prints them | Only the broker can reach them; the container holds two tokens and nothing else |
+| **Built** | 29 November 2026 (phases 0–7) | 30 November 2026 (phases 0–8) |
+
+### 1. `xcpng-migration`: the host
+
+**vmh000** is an HPE ProLiant ML150 Gen9 (32 threads, 200 GiB RAM, an H240 controller with a RAID 10 array of about
+1.8 TB). It ran ESXi 6.7. This project replaced that with **XCP-ng 8.3 LTS** in one day. The project:
+
+1. surveyed the hardware and decided which VMs were worth keeping;
+2. copied those VMs off ESXi and hash-verified them three ways;
+3. regained out-of-band access through the iLO 4 (Redfish, SSH and the virtual serial console);
+4. rebuilt the array and installed XCP-ng unattended from an SD card;
+5. built **Xen Orchestra from source** on its own VM (`xo`) and set up nightly backups;
+6. imported the two surviving guests, a Windows VM (`win-01`) and a RHEL 9 VM (`rhel-01`), and fixed them up;
+7. handed the host over to an agent: a Claude Code skill (`xcp-ng`) and a written guide.
+
+The **server toolkit** that came out of this is what everything else stands on:
+
+| Area | Scripts (in `scripts/` unless noted) |
+|---|---|
+| Credentials and safety | `secrets.sh` (the one Keychain loader), `with-ops-lock.sh` (the operation lock), `rotate-credential.sh`, `log-append.py` |
+| Building VMs | `new-vm.sh` (Rocky Linux 9/10 or Arch from official cloud images), `vm-image.sh`, `vm-set-console-password.sh`, `vnc-type*.{sh,py}`, `host/new-vm-dom0.sh` |
+| Patching | `patch-linux.sh`, `patch-windows.sh` (`win/wu-run.ps1`), `patch-monthly.sh` (a LaunchAgent, daily check, once a month) |
+| Xen Orchestra and health | `xo-api.sh` (XO REST with the agent's token), `xo-backup.sh` and `xo-vm/*.mjs`, `host-health.sh` (PASS/FAIL per check) |
+| Agent support | `vm-contain.sh` (pause or release a VM), `runbook.sh` (the autopilot's fixes), `sandbox-op.sh`, `agents-net.sh`, `agent-gw-setup.sh`, `guard-ctl.sh`, `autopilot-ctl.sh` |
+| Hardware | `ilo-redfish.sh`, `ilo-ssh.sh`, `ilo-rotate.sh`, `vsp-type.sh` |
+| The migration itself (finished, kept as a record) | `pull-*.sh`, `esx*.sh`, `*-sdcard.sh`, `render-answerfile.sh`, `linux-prep.sh` |
+
+Its documents (`README.md`, `GUIDE.md`, `PLAN.md`, `FINDINGS.md`, `LOG.md`, `CHANGES.md`) stay on the Mac and are **not
+in git**, because they contain network addresses (see [Security model](#security-model)). `LOG.md` records every action
+on the host. `CHANGES.md` records every state change, with how to undo it.
+
+### 2. `management-agent`: the agent
+
+The agent turns the toolkit into something you can talk to, and something that keeps watching when nobody is. It has
+three running parts and two ways in:
+
+- **Broker** (`broker/`, a LaunchAgent on the loopback interface, port 8471). This is the only component that can reach vmh000's credentials, and it never
+  hands them out. Every verb maps to one proven toolkit script or one XO REST read; arguments are validated, and every
+  response is scrubbed twice. It also owns the operation lock, the **plans** that changes go through, the
+  **WebAuthn/passkey** check that approves them, the **guard** and the **autopilot**. It has no npm dependencies.
+  `node broker.ts --selftest` runs 159 checks before every restart.
+- **Agent** (`agent/`, a Docker Compose project). This is a pi-durable (`@earendil-works/pi-durable`)
+  harness on SQLite, so a conversation, a tool call or a long wait survives a crash or a `docker kill`. Its tools come in three kinds:
+  - **read skills**, which are safe to replay: health, VMs, storage, backups, the log and so on;
+  - **write skills**, which file a plan with the broker and park until the owner decides;
+  - **sandbox tools** (pi-env over SSH), which run commands inside per-owner sandbox VMs.
+- **Local LLM** (`llm/`). This is a dedicated Ollama instance on the Mac running `qwen3.6:35b-a3b-mlx-bf16`, picked by a
+  20-task bake-off with fake tools (`bakeoff/`). Conversations never leave the house.
+- **Web console** (`agent/web/`, `http://localhost:8470`). Chat, a live map of the host and VMs, host, backups,
+  log and watch panels, the approvals queue and an emergency stop. Sign-in uses a one-time code from the Mac; approval
+  needs Touch ID.
+- **Claude Code** reaches the agent through an **MCP endpoint** (`/mcp`) or `agent/cli.ts`. It can ask, read answers and
+  watch reports, but **there is no approve tool**: only the owner approves.
+
+The agent was built in gated phases (`PLAN.md`). Each phase had to pass a live test before the next one started:
+
+| Phase | What it added |
+|---|---|
+| 1–2 | Model bake-off; the broker with read verbs, scrubbing and the operation lock |
+| 3–4b | Agent container, web console (read-only), **standing duties**: scheduled checks with no LLM in the loop |
+| 5–6 | State-changing skills behind **Touch ID approval**; the MCP endpoint for Claude Code |
+| 7 | **Sandboxes** for other AI agents: per-owner private networks behind a gateway VM (`agent-gw`), proven by a 21-check isolation gate |
+| 8 | Autonomous operation: **guard** (containment), **autopilot** (routine fixes by policy), **triage** (the model investigates each alert, read-only) |
+| 9 (optional) | Move monthly patching from launchd into the agent |
+
+---
+
+## How the two connect
+
+The agent project never talks to vmh000 directly. It calls the broker, and the broker runs the host project's
+scripts. The folders must stay siblings, because the broker finds the toolkit by a relative path.
+
+![Floorplan overview: the web console, the management assistant, the broker and the server toolkit, with the outside services they use](docs/images/floorplan-overview.png)
+
+The connections, concretely:
+
+- **Scripts as the only way in.** The broker's read verbs run `xo-api.sh` and `host-health.sh`. Approved plans run
+  `new-vm.sh`, `patch-linux.sh`, `patch-windows.sh`, `vm-contain.sh` and `sandbox-op.sh` as jobs. The autopilot runs
+  `runbook.sh`. No free-form shell or XO paths ever cross from the agent.
+- **One credential store.** Both projects use the Keychain service `vmh000-xcpng` through `secrets.sh`. The broker
+  loads the values only to redact them from output.
+- **One operation lock.** `with-ops-lock.sh` and the broker take the same lock, so a person, Claude Code and the agent
+  never change the host at the same moment.
+- **Shared records.** The broker appends its own entries to the host project's `LOG.md`, and reads the monthly patch logs
+  in its `logs/` folder.
+- **Owner controls live with the host.** `guard-ctl.sh` and `autopilot-ctl.sh` in the toolkit switch the broker's
+  guard and autopilot. `agents-net.sh` and `agent-gw-setup.sh` build the sandbox networks that phase 7 relies on.
+
+Inside the broker, read questions, change approvals, the guard and the autopilot are separate parts. All of them end in
+the same toolkit:
+
+![Floorplan board for the broker: what uses it, its four parts, and the toolkit, host and Keychain it depends on](docs/images/floorplan-broker.png)
+
+The floorplan also walks through the system's main jobs step by step. Here is a change on its way to the owner's Touch ID:
+
+![Floorplan guided flow, step 2 of 7: a change waits for the owner's Touch ID](docs/images/floorplan-flow.png)
+
+> These diagrams come from a Floorplan map of `projects/` (the Claude Code `floorplan` plugin) (`projects/floorplan/`, kept out of
+> git). In Claude Code, ask to "update the floorplan" after changing code, then open it to explore every part, file
+> and flow.
+
+---
+
+## Security model
+
+The owner's standing constraint, given when the credentials were handed over: they must not be passed to Anthropic.
+Everything below serves that.
+
+- **Secrets live only in the macOS login Keychain.** Scripts load them with `secret_load`/`secret_get` and pass them on
+  by stdin, askpass or `curl -K -`. Nothing prints a value. A repository hook (`.claude/hooks/secret-guard.sh`) refuses
+  commands that would echo one.
+- **The broker is the trust boundary.** The container holds only the broker's bearer token, its own API token and a
+  sandbox-only SSH key. Every broker response is scrubbed, first for exact secret values and then for secret-shaped
+  text (keys, hashes, tokens, auth headers). The agent scrubs again before anything reaches the model or a transcript.
+- **The model is local.** Tool output goes to Ollama on the Mac, never to a hosted LLM.
+- **Changes need a passkey.** A plan runs only after the owner's passkey signs a single-use challenge for *that* plan,
+  with user verification (Touch ID). The broker checks the signature itself. Claude Code can request, deny and watch,
+  but cannot approve.
+- **Autonomy is narrow and deterministic.** The guard and autopilot are rule-based, with no model in the loop. They have
+  daily limits, a circuit breaker after two failures, and an observe-only period before they act. Neither ever touches the `xo` VM.
+- **Sandbox output is data, not instructions.** Another agent may live inside a sandbox, so its output is treated as untrusted.
+- **Addresses stay out of git.** Documents that contain IP addresses are git-ignored and were scrubbed from history.
+  The screenshots in this README have every address masked as `x.x.x.x`.
+
+---
+
+## The agent console
+
+The console uses the [Intersect](https://intersect.codes) design system, in dark and light themes, and loads nothing
+from outside the agent (a strict Content-Security-Policy).
+
+| | |
+|---|---|
+| ![Light theme: the host panel with memory, disk, health checks and patch schedule](docs/images/console-light-host.png) | ![Light theme: the same conversation with the VM map](docs/images/console-light-chat.png) |
+| **Host panel (light).** Live health checks, capacity and the next patch day. | **Chat and VM map (light).** The map is grouped by network, including the private sandbox networks. |
+| ![Dark theme: a VM's detail dialog with its snapshots and the emergency stop](docs/images/console-dark-vm.png) | ![Dark theme: the standing duties, each with its state and next run](docs/images/console-dark-duties.png) |
+| **VM detail (dark).** Power, OS, networks, snapshots, and an emergency STOP that still needs Touch ID to carry out. | **Standing duties (dark).** Autopilot, backups, guard, health, patching, sandboxes, self-check and storage, each with its last and next run. |
+
+The conversation shown was a single read-only question ("give me a short status summary…"). The agent answered it with
+three tool calls (`host_health`, `vm_list`, `backup_status`) and changed nothing.
+
+---
+
+## Running it
+
+Everything runs on the Mac and comes back by itself after a restart (`pmset autorestart 1`, plus LaunchAgents).
+
+| Service | How it runs | Check or restart |
+|---|---|---|
+| Broker (loopback, port 8471) | LaunchAgent `local.vmh000.agent-broker` | Run `node broker.ts --selftest` first, then `launchctl kickstart -k gui/$(id -u)/local.vmh000.agent-broker` |
+| Agent and console (`localhost:8470`) | Docker Compose project `vmh000-agent` | `cd projects/management-agent/agent && zsh up.sh`, which reads its tokens from the Keychain (never bare `docker compose up`) |
+| Local LLM (port 11435) | LaunchAgent `local.vmh000.agent-llm` | `~/Library/Logs/vmh000-agent-llm.log` |
+| Monthly guest patching | LaunchAgent `local.vmh000.patch-monthly` (checks daily at 03:30) | The summary is appended to the host `LOG.md` |
+
+Useful entry points:
+
+```sh
+node projects/management-agent/agent/cli.ts ui         # sign in to the console (one-time code, opens the browser)
+node projects/management-agent/agent/cli.ts watch      # standing duties and the newest reports
+zsh  projects/xcpng-migration/scripts/host-health.sh   # PASS/FAIL health check of the host
+zsh  projects/xcpng-migration/scripts/with-ops-lock.sh "<what>" -- <command…>   # any state-changing command
+zsh  projects/xcpng-migration/scripts/guard-ctl.sh status
+zsh  projects/xcpng-migration/scripts/autopilot-ctl.sh status
+```
+
+---
+
+## Working on it with Claude Code
+
+This repository is meant to be worked on by Claude Code together with the owner.
+
+- **`CLAUDE.md`** (local only) holds the workspace rules. They cover the security constraint, the records duty (every host action in
+  `LOG.md`, every state change in `CHANGES.md`) and the services that are running.
+- **The `xcp-ng` skill** (`~/.claude/skills/xcp-ng/`, with a versioned copy in `skills/`) holds access commands,
+  inventory, safety rules and procedures. Load it before any work on vmh000.
+- **The `vmh000-agent` MCP server** gives Claude Code `agent_ask`, `agent_watch`, `agent_approvals` and related tools.
+- **Guardrails** apply to Claude Code as well as to the agent:
+  - destroying VMs, disks or snapshots, dom0, XO or firmware updates, and host reboots each need the owner's explicit OK;
+  - guest patching is pre-authorised;
+  - tag a VM `maintenance` in XO before working on it by hand, or the autopilot may restart it.
+
+---
+
+## Status and known limits
+
+As of 30 November 2026:
+
+- The host is healthy (10/10 checks), with six VMs: `xo`, `win-01`, `rhel-01`, `agent-gw` and two sandboxes kept as a baseline for the guard.
+- The guard only **observes** for now. It starts acting on sandboxes from 3 December 2026, and on other VMs (floods and
+  storage fill only) from 10 December, each only if its observe period stayed clean.
+- **Backups stay on the host.** Nightly XO backups sit on the host's own RAID, and there is no VM copy off the host until a NAS arrives.
+- The autopilot restarts no services yet: the service lists in `remediation.json` are empty until the owner fills them.
+- Not yet tested for real:
+  - destroying a sandbox through the agent;
+  - the reboot branch of Windows patching;
+  - restarting the broker while a job is running.
+
+---
+
+## Repository layout
+
+```text
+.
+├── README.md                     this file
+├── CLAUDE.md                     workspace rules for Claude Code (local only)
+├── docs/images/                  screenshots used here
+├── projects/
+│   ├── xcpng-migration/          the host
+│   │   ├── scripts/              the server toolkit (zsh; secrets.sh, with-ops-lock.sh, new-vm.sh, patch-*.sh …)
+│   │   ├── host/                 scripts that run on dom0
+│   │   ├── xo-vm/                Xen Orchestra build, set-up and backup scripts (run on the xo VM)
+│   │   ├── win/                  Windows Update runner for Windows guests
+│   │   ├── launchd/              the monthly patching LaunchAgent
+│   │   ├── installer/, sdcard/   the unattended XCP-ng install (finished)
+│   │   └── *.md                  README, GUIDE, PLAN, FINDINGS, LOG, CHANGES (local only)
+│   └── management-agent/         the agent
+│       ├── broker/               broker.ts, plans.ts, webauthn.ts, guard.ts, autopilot.ts (+ self-tests)
+│       ├── agent/                container: src/ (harness, skills, duties, UI and MCP routes), web/, cli.ts, tests/
+│       ├── llm/                  the Ollama LaunchAgent
+│       ├── bakeoff/, spike/      model selection and the first feasibility test
+│       ├── remediation.json      what the autopilot may touch
+│       └── PLAN.md, PHASE*.md    design, phases and gates (local only)
+├── skills/xcp-ng/                versioned copy of the Claude Code skill
+└── reference/journal/            project journal (local only)
+```
