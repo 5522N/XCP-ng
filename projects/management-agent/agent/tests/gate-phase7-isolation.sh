@@ -22,7 +22,7 @@ allowed() { [[ $2 == *exit=0* ]] && ok "$1 works" "$2" || no "$1 works" "$2"; }
 
 # This test probes and spoofs ON PURPOSE: hold both sandboxes from the broker's guard (PHASE8.md 8c) for its
 # duration, or the guard would pause them (in act mode) or report them (in observe mode).
-GC=${0:A:h}/../../../vmh000-xcpng-migration/scripts/guard-ctl.sh
+GC=${0:A:h}/../../../xcpng-migration/scripts/guard-ctl.sh
 if [[ -f ~/.local/share/vmh000-xcpng/guard.json ]]; then
   zsh $GC hold sbx-gate-01 15 >/dev/null && zsh $GC hold sbx-iso-b-01 15 >/dev/null && echo "guard hold set (15 min)"
   trap 'zsh $GC unhold sbx-gate-01 >/dev/null; zsh $GC unhold sbx-iso-b-01 >/dev/null; echo "guard hold removed"' EXIT

@@ -5,7 +5,7 @@
 # Usage:
 #   new-vm.sh <rocky9|rocky10|arch> <name> <vcpus> <memGiB> <diskGiB> <dhcp|ip/prefix> [gateway]
 #   new-vm.sh <rocky9|rocky10|arch> <name> <vcpus> <memGiB> <diskGiB> sandbox <owner>     (a SANDBOX)
-#     A sandbox (projects/vmh000-agent/PHASE7.md) gets its only NIC on its OWNER's private network agents-<owner>
+#     A sandbox (projects/management-agent/PHASE7.md) gets its only NIC on its OWNER's private network agents-<owner>
 #     (created first by agents-net.sh if missing; DHCP from agent-gw, egress only to the allow-list, no LAN and no
 #     other owner's network), ONLY the sandbox SSH key (~/.ssh/vmh000_sandbox_ed25519.pub) for user ops, package
 #     repositories pointed at allow-listed hosts, tags sandbox / owner:<owner> / no-auto-patch, and a snapshot

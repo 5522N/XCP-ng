@@ -1,5 +1,5 @@
 #!/bin/zsh
-# sandbox-op.sh: reset or destroy ONE sandbox VM on vmh000 (projects/vmh000-agent/PHASE7.md). Run on the Mac; the
+# sandbox-op.sh: reset or destroy ONE sandbox VM on vmh000 (projects/management-agent/PHASE7.md). Run on the Mac; the
 # agent's broker runs it as a job for an approved (or, for reset, policy-approved) plan.
 #
 # Usage: sandbox-op.sh reset   <vm-name> <owner>   revert to its snapshot "clean" (taken by new-vm.sh), start it again

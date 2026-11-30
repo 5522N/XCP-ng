@@ -14,7 +14,7 @@
 # Tokens: read from the Keychain into curl's config on stdin, never on a command line or printed.
 set -u
 here=${0:A:h}
-source $here/../../../vmh000-xcpng-migration/scripts/secrets.sh
+source $here/../../../xcpng-migration/scripts/secrets.sh
 api() {   # api METHOD PATH [JSON-BODY]  (the body goes in an array: zsh would keep "${3:+--data $3}" as ONE word)
   local data=(); (( $# >= 3 )) && data=(--data "$3")
   { print -r -- "header = \"Authorization: Bearer $(secret_get AGENT_API_TOKEN)\""; } |

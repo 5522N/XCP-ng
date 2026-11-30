@@ -52,7 +52,7 @@ if ! mkdir $lock 2>/dev/null; then
   else exit 0; fi
 fi
 trap 'rmdir $lock 2>/dev/null' EXIT
-# The agent broker's operation lock (vmh000-agent PHASE5.md): while an approved agent action runs (a VM
+# The agent broker's operation lock (management-agent PHASE5.md): while an approved agent action runs (a VM
 # build, a patch, a reboot), skip today WITHOUT marking the month done; the next daily firing retries.
 # patch.lock was taken first and the broker re-checks patch.lock after taking ops.lock, so the two can
 # never both go ahead. A lock whose holder process is gone, or older than 6 h, is stale and ignored.

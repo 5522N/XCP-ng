@@ -1,5 +1,5 @@
 #!/bin/zsh
-# guard-ctl.sh: the OWNER's controls for the broker's guard (emergency containment, projects/vmh000-agent/PHASE8.md 8c).
+# guard-ctl.sh: the OWNER's controls for the broker's guard (emergency containment, projects/management-agent/PHASE8.md 8c).
 # The guard's settings live only in ~/.local/share/vmh000-xcpng/guard.json on the Mac; the broker re-reads them every
 # 30 s and has no HTTP route to change them, so neither the agent nor its model can turn the guard down or off.
 #

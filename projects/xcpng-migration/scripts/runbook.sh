@@ -1,5 +1,5 @@
 #!/bin/zsh
-# runbook.sh: the routine fixes the broker's autopilot runs WITHOUT the owner (projects/vmh000-agent/PHASE8.md 8b).
+# runbook.sh: the routine fixes the broker's autopilot runs WITHOUT the owner (projects/management-agent/PHASE8.md 8b).
 # The autopilot has already checked the preconditions (keep-running list, maintenance/contained tags, rate limits,
 # circuit breaker); this script does the work AND verifies it, so "done" means it worked.
 #

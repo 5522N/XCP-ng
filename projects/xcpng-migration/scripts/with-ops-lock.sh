@@ -1,6 +1,6 @@
 #!/bin/zsh
 # with-ops-lock.sh: run one state-changing command under vmh000's OPERATION LOCK, the same lock the
-# management agent's broker takes for owner-approved plans (projects/vmh000-agent, PHASE5.md), so a Claude
+# management agent's broker takes for owner-approved plans (projects/management-agent, PHASE5.md), so a Claude
 # Code session and the agent never change the host at the same moment.
 #
 # Usage: with-ops-lock.sh "<what, in a few words>" -- <command> [args...]

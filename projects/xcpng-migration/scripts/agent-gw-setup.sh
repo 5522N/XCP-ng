@@ -1,6 +1,6 @@
 #!/bin/zsh
 # agent-gw-setup.sh: make the VM `agent-gw` the gateway of every sandbox owner network `agents-<owner>`
-# (projects/vmh000-agent, PHASE7.md, "Per-owner isolation"). Run on the Mac, after
+# (projects/management-agent, PHASE7.md, "Per-owner isolation"). Run on the Mac, after
 # `new-vm.sh rocky10 agent-gw 1 1 10 192.0.2.9/24 192.0.2.1`. Idempotent: agents-net.sh runs it after adding an owner
 # network, and you run it again after changing the allow-list below.
 #

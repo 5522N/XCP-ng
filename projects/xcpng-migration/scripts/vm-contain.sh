@@ -1,5 +1,5 @@
 #!/bin/zsh
-# vm-contain.sh: EMERGENCY containment of one VM on vmh000, and its release (projects/vmh000-agent/PHASE8.md, 8c).
+# vm-contain.sh: EMERGENCY containment of one VM on vmh000, and its release (projects/management-agent/PHASE8.md, 8c).
 #
 # Usage: vm-contain.sh pause    <vm-name> <reason>   freeze it NOW (xe vm-pause: CPU, disk and network stop; memory
 #                                                    kept as evidence); if pausing fails, force it off

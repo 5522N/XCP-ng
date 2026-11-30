@@ -1,7 +1,7 @@
 #!/bin/zsh
-# autopilot-ctl.sh: the OWNER's controls for the broker's autopilot (routine fixes, projects/vmh000-agent/PHASE8.md 8b).
+# autopilot-ctl.sh: the OWNER's controls for the broker's autopilot (routine fixes, projects/management-agent/PHASE8.md 8b).
 # The switch lives only in ~/.local/share/vmh000-xcpng/autopilot.json on the Mac (no HTTP route changes it), and
-# what it may do is in projects/vmh000-agent/remediation.json (keep-running VMs and their probe ports, the services
+# what it may do is in projects/management-agent/remediation.json (keep-running VMs and their probe ports, the services
 # it may restart). A VM tagged `maintenance` in XO is left alone.
 #
 # Usage: autopilot-ctl.sh status            switch, liveness of keep-running VMs, running fixes, breakers, recent fixes

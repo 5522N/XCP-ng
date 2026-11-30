@@ -3,7 +3,7 @@
 # Changes real VMs on vmh000 (the test VM p5-test-arch, removed 2026-11-30: rebuild it, or edit the VM name, first).
 # Console STOP/RELEASE test through a real console session (one-time login code). The cookie jar is deleted at the end.
 set -u
-source ${0:A:h}/../../../vmh000-xcpng-migration/scripts/secrets.sh
+source ${0:A:h}/../../../xcpng-migration/scripts/secrets.sh
 secret_load AGENT_API_TOKEN >/dev/null || exit 1
 J=$(mktemp ${TMPDIR:-/tmp}/vmh000-console-jar.XXXXXX)
 trap 'rm -f $J' EXIT

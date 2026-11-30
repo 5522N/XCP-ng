@@ -1,5 +1,5 @@
 #!/bin/zsh
-# agents-net.sh: per-owner sandbox networks on vmh000 (projects/vmh000-agent/PHASE7.md, "Per-owner isolation").
+# agents-net.sh: per-owner sandbox networks on vmh000 (projects/management-agent/PHASE7.md, "Per-owner isolation").
 #
 # Each sandbox owner gets its OWN private XCP-ng network `agents-<owner>` (no physical NIC), so sandboxes of
 # different owners share no network segment at all. agent-gw has one NIC on each; NIC device d serves the subnet
@@ -43,7 +43,7 @@ gw=$(xe vm-list name-label=agent-gw --minimal)
 [ -n "$gw" ] || { echo "FAIL no agent-gw VM"; exit 1; }
 net=$(xe network-list name-label="$name" --minimal)
 if [ -z "$net" ]; then
-  net=$(xe network-create name-label="$name" name-description="Private network for the sandboxes of owner $owner: no physical interface; egress only through agent-gw (projects/vmh000-agent/PHASE7.md)") || { echo "FAIL network-create"; exit 1; }
+  net=$(xe network-create name-label="$name" name-description="Private network for the sandboxes of owner $owner: no physical interface; egress only through agent-gw (projects/management-agent/PHASE7.md)") || { echo "FAIL network-create"; exit 1; }
   echo "created network $name $net"
 fi
 case $net in *,*) echo "FAIL more than one network called $name"; exit 1 ;; esac

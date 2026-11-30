@@ -7,9 +7,9 @@
 # then cleans up (VM out of remediation.json, unit removed, VM shut down through xe). One line per step in $OUT.
 set -u
 OUT=${OUT:-${TMPDIR:-/tmp}/gate-phase8-autopilot-service.out}   # one line per step; follow it with tail -f
-ROOT=${0:A:h}/../../../..   # repository root (tests -> agent -> vmh000-agent -> projects -> root)
-CFG=$ROOT/projects/vmh000-agent/remediation.json
-APC=$ROOT/projects/vmh000-xcpng-migration/scripts/autopilot-ctl.sh
+ROOT=${0:A:h}/../../../..   # repository root (tests -> agent -> management-agent -> projects -> root)
+CFG=$ROOT/projects/management-agent/remediation.json
+APC=$ROOT/projects/xcpng-migration/scripts/autopilot-ctl.sh
 K=~/.ssh/vmh000_xcpng_ed25519
 DOM0=(ssh -o BatchMode=yes -i $K root@192.0.2.7)
 say() { echo "$(date +%T) $*" >> $OUT; }

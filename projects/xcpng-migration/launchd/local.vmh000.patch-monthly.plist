@@ -9,12 +9,12 @@
 <dict>
   <key>Label</key><string>local.vmh000.patch-monthly</string>
   <key>ProgramArguments</key>
-  <array><string>/bin/zsh</string><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/vmh000-xcpng-migration/scripts/patch-monthly.sh</string></array>
+  <array><string>/bin/zsh</string><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/xcpng-migration/scripts/patch-monthly.sh</string></array>
   <key>WorkingDirectory</key><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager</string>
   <key>EnvironmentVariables</key>
   <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
   <key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>30</integer></dict>
-  <key>StandardOutPath</key><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/vmh000-xcpng-migration/logs/launchd-patch-monthly.log</string>
-  <key>StandardErrorPath</key><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/vmh000-xcpng-migration/logs/launchd-patch-monthly.log</string>
+  <key>StandardOutPath</key><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/xcpng-migration/logs/launchd-patch-monthly.log</string>
+  <key>StandardErrorPath</key><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/xcpng-migration/logs/launchd-patch-monthly.log</string>
 </dict>
 </plist>

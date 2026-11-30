@@ -6,7 +6,7 @@
 # Usage: up.sh [extra docker compose up arguments]   e.g. up.sh --force-recreate
 set -eu
 cd ${0:A:h}
-source ../../vmh000-xcpng-migration/scripts/secrets.sh
+source ../../xcpng-migration/scripts/secrets.sh
 secret_load BROKER_TOKEN AGENT_API_TOKEN SANDBOX_SSH_KEY
 # agent-gw's host key, as the Mac accepted it when new-vm.sh built the gateway (public, not a secret).
 export AGW_HOST_KEY="$(ssh-keygen -F 192.0.2.9 -f ~/.ssh/known_hosts_vmh000 2>/dev/null | grep -v '^#')"

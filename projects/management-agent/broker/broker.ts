@@ -3,7 +3,7 @@
 // A small native-macOS HTTP service, bound to 127.0.0.1, that the management agent's container calls
 // for everything about vmh000. It is the only part of the agent system that holds vmh000 credentials,
 // and it never hands them out:
-//   - every verb maps to one existing, proven script (projects/vmh000-xcpng-migration/scripts) or one
+//   - every verb maps to one existing, proven script (projects/xcpng-migration/scripts) or one
 //     XO REST read through scripts/xo-api.sh; those scripts read the macOS Keychain via secrets.sh;
 //   - arguments are validated (VM names must exist in XO; no free-form shell, no free-form XO paths);
 //   - every response is scrubbed before it leaves (see scrub()): exact values of the Keychain secrets,
@@ -14,7 +14,7 @@
 //
 // Run:       node broker.ts                 (LaunchAgent local.vmh000.agent-broker; port 8471)
 // Self-test: node broker.ts --selftest      (the phase 2 gate; prints PASS/FAIL lines only, never values)
-// Env:       BROKER_PORT (8471), VMH_PROJECT (path of projects/vmh000-xcpng-migration),
+// Env:       BROKER_PORT (8471), VMH_PROJECT (path of projects/xcpng-migration),
 //            BROKER_LOG_FILE (override the LOG.md the /v1/log verb reads; used by the self-test)
 //
 // No npm dependencies: node:http, node:child_process, node:crypto only (Node 24+ runs this .ts directly).
@@ -33,9 +33,9 @@ import { createAutopilot, type KrVm } from "./autopilot.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { connect } from "node:net";
 
-// The host project is the sibling folder of vmh000-agent (projects/vmh000-xcpng-migration), found from this file's own
+// The host project is the sibling folder of management-agent (projects/xcpng-migration), found from this file's own
 // location so the repository can move without edits (moved to ~/Development/AI/xcp-ng-manager on 2026-11-30).
-const PROJECT = process.env.VMH_PROJECT ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "vmh000-xcpng-migration");
+const PROJECT = process.env.VMH_PROJECT ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "xcpng-migration");
 const SCRIPTS = join(PROJECT, "scripts");
 const STATE_DIR = join(homedir(), ".local/share/vmh000-xcpng");
 const PORT = Number(process.env.BROKER_PORT ?? 8471);
@@ -434,7 +434,7 @@ export function recentEntries(text: string, n: number): { day: string | null; te
 }
 function logEntries(n: number) {
 	const file = process.env.BROKER_LOG_FILE ?? join(PROJECT, "LOG.md");
-	return { file: process.env.BROKER_LOG_FILE ? "test log" : "projects/vmh000-xcpng-migration/LOG.md",
+	return { file: process.env.BROKER_LOG_FILE ? "test log" : "projects/xcpng-migration/LOG.md",
 		entries: recentEntries(readFileSync(file, "utf8"), n) };
 }
 
@@ -501,7 +501,7 @@ const tcpProbe = (ip: string, port: number) => new Promise<boolean>((resolve) =>
 function autopilotDeps() {
 	const g = guardDeps();
 	return {
-		stateDir: STATE_DIR, configFile: join(PROJECT, "..", "vmh000-agent", "remediation.json"),
+		stateDir: STATE_DIR, configFile: join(PROJECT, "..", "management-agent", "remediation.json"),
 		dom0: g.dom0, probe: tcpProbe, busy: g.busy, logmd, notify: g.notify,
 		failedUnits: async (v: KrVm, units: string[]) => {
 			const user = v.tags.includes("agent-built") ? "ops" : "root";

@@ -9,8 +9,8 @@
 # Cleanup: p5-test-arch removed from remediation.json, the unit removed, the VM shut down through xe (deliberate).
 set -u
 OUT=${OUT:-${TMPDIR:-/tmp}/gate-phase8-autopilot-e2e.out}   # one line per step; follow it with tail -f
-ROOT=${0:A:h}/../../../..   # repository root (tests -> agent -> vmh000-agent -> projects -> root)
-CFG=$ROOT/projects/vmh000-agent/remediation.json
+ROOT=${0:A:h}/../../../..   # repository root (tests -> agent -> management-agent -> projects -> root)
+CFG=$ROOT/projects/management-agent/remediation.json
 K=~/.ssh/vmh000_xcpng_ed25519
 DOM0=(ssh -o BatchMode=yes -i $K root@192.0.2.7)
 say() { echo "$(date +%T) $*" >> $OUT; }

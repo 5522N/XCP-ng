@@ -7,10 +7,10 @@
 #   AGENT_API_TOKEN  the agent API's token: given to the container, and read by agent/cli.ts on the Mac
 # After a rotation restart what uses it:
 #   launchctl kickstart -k gui/$(id -u)/local.vmh000.agent-broker      (BROKER_TOKEN)
-#   zsh projects/vmh000-agent/agent/up.sh                              (both: recreates the container)
+#   zsh projects/management-agent/agent/up.sh                              (both: recreates the container)
 # Usage: make-token.sh [NAME] [--rotate]
 set -u
-source ${0:A:h}/../../vmh000-xcpng-migration/scripts/secrets.sh
+source ${0:A:h}/../../xcpng-migration/scripts/secrets.sh
 name=BROKER_TOKEN rotate=0
 for a in "$@"; do case $a in --rotate) rotate=1 ;; BROKER_TOKEN|AGENT_API_TOKEN) name=$a ;; *) echo "unknown argument $a"; exit 2 ;; esac; done
 if secret_get $name >/dev/null && (( ! rotate )); then
