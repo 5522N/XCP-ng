@@ -288,7 +288,7 @@ function planCard(p) {
 		h("div", { class: "row" },
 			h("button", { class: "btn primary", onclick: () => decide(p, "approve", card) }, "approve with touch id"),
 			h("button", { class: "btn", onclick: () => decide(p, "deny", card) }, "deny"),
-			h("span", { class: "hint" }, "expires in ", h("span", { class: "countdown", "data-expires": p.expires, text: left(p.expires) }), " · the agent's conversation waits until you decide")),
+			h("span", { class: "hint" }, "expires in ", h("span", { class: "countdown", "data-expires": p.expires, text: left(p.expires) }), String(p.key).startsWith("console-") ? " · from the console: it runs when you approve" : " · the agent's conversation waits until you decide")),
 		h("div", { class: "outcome", role: "status" }));
 	return card;
 }

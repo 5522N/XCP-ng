@@ -24,7 +24,7 @@ export type RemediationConfig = {
 	start_grace_min: number; reboot_after_min: number; snapshot_max_age_days: number; patch_retry_hours: [number, number];
 };
 /** What dom0 says about one keep-running VM. */
-export type KrVm = { name: string; uuid: string; power: string; tags: string[]; ip?: string; apiShutdownAt?: number };
+export type KrVm = { name: string; uuid: string; power: string; tags: string[]; ip?: string; apiShutdownAt?: number; startedAt?: number };
 type Ledger = { rb: Rb; target: string; at: string; plan?: string; outcome?: "done" | "failed" | "interrupted"; why: string };
 type State = {
 	ledger: Ledger[]; breaker: Record<string, number>; haltSeen: Record<string, number>; announced: Record<string, string>;
@@ -40,10 +40,10 @@ export function krScript(names: string[]): string {
 	// Names go in as single-quoted literals: they come from remediation.json (the owner's repo), and quotes are refused.
 	const safe = names.filter((n) => /^[^'\\/\u0000-\u001f]{1,200}$/.test(n));
 	return safe.map((n) => `u=$(xe vm-list name-label='${n}' is-a-snapshot=false is-control-domain=false --minimal)
-case "$u" in ""|*,*) echo "KR|${n}|-|missing|||";; *)
+case "$u" in ""|*,*) echo "KR|${n}|-|missing||||";; *)
   ip=$(xe vm-param-get uuid=$u param-name=networks 2>/dev/null | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
   a=$(grep -h -E "audit\\] VM\\.(clean_shutdown|hard_shutdown|shutdown|suspend): VM = '$u" /var/log/xensource.log.1 /var/log/xensource.log 2>/dev/null | tail -1 | cut -c1-15)
-  echo "KR|${n}|$u|$(xe vm-param-get uuid=$u param-name=power-state)|$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')|$ip|$a";;
+  echo "KR|${n}|$u|$(xe vm-param-get uuid=$u param-name=power-state)|$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')|$ip|$a|$(xe vm-param-get uuid=$u param-name=start-time 2>/dev/null)";;
 esac`).join("\n");
 }
 /** Parse krScript output. The audit timestamp ("Nov 30 12:51:07", no year) is taken in the current year, or the
@@ -60,7 +60,10 @@ export function parseKr(text: string, now: number): KrVm[] {
 			if (t > now + MIN) t = Date.parse(`${f[6]} ${y - 1}`);
 			if (Number.isFinite(t)) apiShutdownAt = t;
 		}
-		out.push({ name: f[1], uuid: f[2], power: f[3], tags: f[4] ? f[4].split(",") : [], ip: f[5] || undefined, apiShutdownAt });
+		// XAPI's start-time of the latest boot ("20261130T16:00:44Z"), kept while the VM is halted.
+		const sm = (f[7] ?? "").match(/^(\d{4})(\d{2})(\d{2})T(\d{2}:\d{2}:\d{2})Z$/);
+		const startedAt = sm ? Date.parse(`${sm[1]}-${sm[2]}-${sm[3]}T${sm[4]}Z`) : undefined;
+		out.push({ name: f[1], uuid: f[2], power: f[3], tags: f[4] ? f[4].split(",") : [], ip: f[5] || undefined, apiShutdownAt, startedAt });
 	}
 	return out;
 }
@@ -180,7 +183,9 @@ export function createAutopilot(d: AutopilotDeps) {
 				// start
 				if (v.power === "halted") {
 					if (hold) { delete st.haltSeen[v.name]; continue; }
-					if (v.apiShutdownAt && v.apiShutdownAt > t - 24 * 60 * MIN) {
+					// Deliberate = an API shutdown AFTER the latest boot (an older one, before a later start, does not count:
+					// the first live test, 2026-11-30 16:06, took a 12:51 shutdown for a guest that powered itself off at 16:05).
+					if (v.apiShutdownAt && v.apiShutdownAt > t - 24 * 60 * MIN && (!v.startedAt || v.apiShutdownAt >= v.startedAt - MIN)) {
 						await once(`deliberate:${v.name}`, `${v.name} was shut down through XO/xe at ${new Date(v.apiShutdownAt).toISOString().slice(0, 16)}: treated as deliberate, not restarted (tag it maintenance to silence this)`);
 						continue;
 					}

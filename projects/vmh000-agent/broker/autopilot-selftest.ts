@@ -7,8 +7,8 @@ import { createAutopilot, krScript, parseKr } from "./autopilot.ts";
 
 export async function autopilotSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const NOW = Date.parse("2026-12-02T11:00:00Z");
-	const kr = parseKr(["KR|rhel-01|u-z|halted|os:rocky||Dec  2 10:40:01", "KR|xo|u-x|running||192.0.2.8|", "KR|ghost|-|missing|||"].join("\n"), NOW);
-	check("autopilot: parses dom0 state and the XAPI audit time of an API shutdown", kr.length === 3 && kr[0].apiShutdownAt === Date.parse("Dec 2 10:40:01 2026") && kr[1].ip === "192.0.2.8" && kr[2].power === "missing");
+	const kr = parseKr(["KR|rhel-01|u-z|halted|os:rocky||Dec  2 10:40:01|20261202T09:00:00Z", "KR|xo|u-x|running||192.0.2.8||", "KR|ghost|-|missing||||"].join("\n"), NOW);
+	check("autopilot: parses dom0 state, the XAPI audit time of an API shutdown and the last start", kr.length === 3 && kr[0].apiShutdownAt === Date.parse("Dec 2 10:40:01 2026") && kr[0].startedAt === Date.parse("2026-12-02T09:00:00Z") && kr[1].ip === "192.0.2.8" && kr[2].power === "missing");
 	check("autopilot: the dom0 script refuses names with quotes", !krScript(["ok-vm", "bad'name"]).includes("bad'name"));
 
 	const dir = mkdtempSync(join(tmpdir(), "vmh000-autopilot-selftest-"));
@@ -17,12 +17,12 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		writeFileSync(cfgFile, JSON.stringify({ keep_running: { a: { probe: 22 }, b: { probe: 22 }, c: { probe: 443 } }, services: { a: ["nginx.service"] },
 			start_grace_min: 10, reboot_after_min: 15, snapshot_max_age_days: 14, patch_retry_hours: [10, 20] }));
 		let now = NOW;
-		let host: Record<string, { power: string; tags?: string; ip?: string; audit?: string }> = {};
+		let host: Record<string, { power: string; tags?: string; ip?: string; audit?: string; started?: string }> = {};
 		let up: Record<string, boolean> = {}, failed: string[] = [], backups: any[] = [], snaps: any[] = [], patchF = { month: "", vms: [] as string[] };
 		let plans: { verb: string; args: any; key: string; by: string }[] = [], statusOf: Record<string, string> = {}, lockBusy = false;
 		const deps = {
 			stateDir: dir, configFile: cfgFile, now: () => now,
-			dom0: async () => Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}`).join("\n"),
+			dom0: async () => Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"),
 			probe: async (ip: string) => up[ip] ?? false,
 			failedUnits: async () => failed, backupState: async () => backups, patchFailed: async () => patchF, agentSnapshots: async () => snaps,
 			osOf: async () => "linux" as const,
@@ -37,10 +37,14 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		const verbs = () => plans.map((p) => `${p.verb}:${p.args.vm ?? p.args.job ?? p.args.uuid}`);
 
 		// start: deliberate (API shutdown in the last 24 h) is left alone; halted by itself waits the grace time, then starts.
-		host = { a: { power: "halted", audit: "Dec  2 10:40:01" }, b: { power: "running", ip: "1.1.1.2" }, c: { power: "running", ip: "1.1.1.3" } };
+		host = { a: { power: "halted", audit: "Dec  2 10:40:01", started: "20261202T09:00:00Z" }, b: { power: "running", ip: "1.1.1.2" }, c: { power: "running", ip: "1.1.1.3" } };
 		up = { "1.1.1.2": true, "1.1.1.3": true };
-		let ap = fresh(); await ap.tick();
-		check("autopilot start: a VM shut down through XO/xe is NOT restarted", plans.length === 0);
+		let ap = fresh(); await ap.tick(); now += 11 * 60_000; await ap.tick();
+		check("autopilot start: a VM shut down through XO/xe after its last start is NOT restarted", plans.length === 0);
+		host.a = { power: "halted", audit: "Dec  2 08:00:01", started: "20261202T09:00:00Z" };
+		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
+		check("autopilot start: an API shutdown BEFORE the last start does not count (the guest halted by itself later)", verbs().join() === "rb_start:a");
+		now = NOW;
 		host.a = { power: "halted" };
 		ap = fresh(); await ap.tick();
 		check("autopilot start: a VM that halted by itself is announced, not started at once", plans.length === 0);
