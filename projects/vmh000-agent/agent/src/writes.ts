@@ -1,0 +1,120 @@
+// writes.ts: the management agent's phase 5 skills that CHANGE vmh000 (PHASE5.md), as one pi-durable extension.
+//
+// No tool here changes anything itself. Each one:
+//   1. proposes a plan to the broker (POST /v1/plans), keyed by this call's task id, so a rerun after a
+//      crash finds the same plan instead of making a second one; the broker validates and resolves it
+//      (exact VM uuid, power state, sizes) and refuses the `xo` VM and anything doubtful;
+//   2. parks the call (no process held) on the signal vmh000.approval, key "decision", until the plan's
+//      expiry. The owner decides in the web console: approving needs their passkey with Touch ID, which
+//      the BROKER verifies; denying needs nothing. The console then signals this call to wake it;
+//   3. on every wake asks the broker what the plan's status is. The broker is the only judge: the signal
+//      only wakes the call, and its value is never trusted. approved → POST execute (idempotent; the
+//      broker takes the operation lock); a build or patch becomes a job, and the call parks again and
+//      polls it; denied / expired → an error result saying nothing was changed;
+//   4. returns what happened, with the job's last lines for builds and patches.
+// If the call is stopped while it waits for the owner, `cancel` denies the plan, so it can never be
+// approved and run later with nobody waiting for it.
+//
+// While a call waits, its conversation is busy: new messages queue until the owner decides or the plan
+// expires (the console says so). Tools are `replay: "safe"`: every step is idempotent at the broker.
+import { defineExtension, defineSignal, defineTool } from "@earendil-works/pi-durable";
+import { int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
+import { scrubShapes } from "./scrub.ts";
+
+/** The console's wake-up call to a waiting tool. The value is informational only (see step 3 above). */
+export const Approval = defineSignal({ name: "vmh000.approval", version: 1, schema: obj({ outcome: oneOf(["approved", "denied"]) }) });
+export const DECISION_KEY = "decision";
+/** Plans are keyed by the tool call's task id; the console turns a plan's key back into the task to wake. */
+export const planKey = (taskId: number) => `agent-task-${taskId}`;
+export const taskIdOfKey = (key: unknown): number | undefined => {
+	const m = typeof key === "string" ? key.match(/^agent-task-([0-9]{1,15})$/) : null;
+	return m ? Number(m[1]) : undefined;
+};
+
+type Checkpoint = { phase: "approval" | "approved" | "job"; plan_id: string; tries?: number };
+const POLL_JOB_MS = 15_000;     // how often a parked call looks at a running build or patch job
+const POLL_PENDING_MS = 60_000; // only after an early wake with the plan still pending (should not happen)
+const LOCK_RETRY_MS = 60_000;   // an approved plan waiting for the operation lock retries this often…
+const LOCK_RETRIES = 30;        // …for about half an hour, then gives up (the plan stays approved, unrun)
+
+export function createWrites(cfg: BrokerConfig, opts: { ttlS: number }) {
+	const exec: BrokerConfig = { ...cfg, timeoutMs: 660_000 }; // inline XO actions may take minutes (sync=true)
+	const text = (t: string, isError = false) => ({ output: [{ type: "text" as const, text: scrubShapes(t) }], ...(isError ? { isError: true } : {}) });
+	const tail = (s: string, n = 15) => String(s ?? "").trimEnd().split("\n").slice(-n).join("\n");
+
+	/** Decide what to do from the broker's view of the plan. `fresh` = the call has not parked yet. */
+	async function react(plan: any, fresh: boolean, cp: Checkpoint | undefined, api: any, context: any): Promise<any> {
+		await api.details({ plan_id: plan.id, summary: plan.summary, status: plan.status, expires: plan.expires }, context);
+		const sleep = (ms: number, phase: Checkpoint["phase"], tries = 0) => ({ kind: "sleep" as const, until: api.now() + ms, checkpoint: { phase, plan_id: plan.id, tries } });
+		switch (plan.status) {
+			case "pending":
+				if (fresh) return { kind: "sleep" as const, signals: [Approval.key(DECISION_KEY)], until: Date.parse(plan.expires) + 5_000, checkpoint: { phase: "approval", plan_id: plan.id } };
+				return sleep(POLL_PENDING_MS, "approval");
+			case "approved": {
+				let after: any;
+				try { after = await brokerPost(exec, `plans/${plan.id}/execute`, {}, api.signal); }
+				catch (e: any) {
+					if (e.status === 423 && (cp?.tries ?? 0) < LOCK_RETRIES) return sleep(LOCK_RETRY_MS, "approved", (cp?.tries ?? 0) + 1);
+					return text(`Approved by the owner, but the broker did not run it: ${e.message}. Plan ${plan.id} (${plan.summary}) is still approved and unrun; tell the owner.`, true);
+				}
+				return react(after, false, undefined, api, context);
+			}
+			case "executing": return sleep(POLL_JOB_MS, "job");
+			case "done": {
+				const job = plan.job ? await brokerGet(cfg, `plans/${plan.id}/job?lines=15`, api.signal).catch(() => undefined) as any : undefined;
+				return text(`Done: ${plan.summary}. Approved by ${plan.decision?.by ?? "the owner"}.${job?.output ? `\nLast lines of the job log:\n${tail(job.output)}` : plan.result !== undefined ? `\nXO answered: ${JSON.stringify(plan.result).slice(0, 300)}` : ""}`);
+			}
+			case "failed":
+			case "interrupted": {
+				const job = plan.job ? await brokerGet(cfg, `plans/${plan.id}/job?lines=25`, api.signal).catch(() => undefined) as any : undefined;
+				return text(`${plan.status === "failed" ? "FAILED" : "INTERRUPTED (the job's process vanished)"}: ${plan.summary}. ${job?.output ? `Last lines of the job log:\n${tail(job.output, 25)}` : JSON.stringify(plan.result ?? {}).slice(0, 400)}\nPlan ${plan.id}; the operations log has the details. Do not retry without asking the owner.`, true);
+			}
+			case "denied": return text(`The owner DENIED this: ${plan.summary}${plan.decision?.reason ? ` (reason: ${plan.decision.reason})` : ""}. Nothing was changed. Do not propose it again unless asked.`, true);
+			case "expired": return text(`Nobody approved this in time, so it expired: ${plan.summary}. Nothing was changed.`, true);
+			default: return text(`Plan ${plan.id} is in an unknown state (${plan.status}); nothing more was done.`, true);
+		}
+	}
+
+	/** One change tool. `toBroker` maps the model's arguments onto the broker verb's arguments. */
+	const change = (name: string, description: string, parameters: any, toBroker: (a: any) => Record<string, unknown> = (a) => a) =>
+		defineTool({
+			name, parameters, replay: "safe",
+			description: `${description} NEEDS THE OWNER'S APPROVAL: the call waits until the owner approves (Touch ID) or denies it in the console, or the request expires; then it runs and reports. Only call this when the owner asked for exactly this change.`,
+			execute: async (args: any, api: any, context: any) => {
+				const cp = api.checkpoint as Checkpoint | undefined;
+				if (!cp) {
+					let plan: any;
+					try { plan = await brokerPost(cfg, "plans", { verb: name, args: toBroker(args), key: planKey(Number(api.taskId)), ttl_s: opts.ttlS }, api.signal); }
+					catch (e: any) { return text(`Refused before asking the owner: ${e.message}. Nothing was changed.`, true); }
+					return react(plan, plan.status === "pending", undefined, api, context);
+				}
+				const plan = await brokerGet(cfg, `plans/${cp.plan_id}`, api.signal);
+				return react(plan, false, cp, api, context);
+			},
+			// Stopped while waiting for the owner: deny the plan, so it cannot be approved and run later.
+			cancel: async (_args: any, api: any, context: any) => {
+				const cp = api.checkpoint as Checkpoint | undefined;
+				if (cp?.phase === "approval") await brokerPost(cfg, `plans/${cp.plan_id}/deny`, { reason: "the agent's request was stopped" }).catch(() => undefined);
+			},
+		} as any);
+
+	const vmName = str({ description: "VM name exactly as vm_list shows it" });
+	const tools = [
+		change("vm_start", "Start a halted VM.", obj({ name: vmName })),
+		change("vm_clean_shutdown", "Shut a running VM down cleanly (through its guest agent).", obj({ name: vmName })),
+		change("vm_clean_reboot", "Reboot a running VM cleanly (through its guest agent).", obj({ name: vmName })),
+		change("snapshot_create", "Take a snapshot of a VM.", obj({ vm: vmName, name: str({ description: "snapshot name: 1-60 letters, digits, spaces or . : ( ) -" }) })),
+		change("patch_vm", "Patch one running VM now with the routine patch script (snapshot first, reboot if needed, checks; the snapshot is kept on failure). Takes 5-60 minutes.", obj({ name: vmName })),
+		change("vm_build", "Build a new VM from the distribution's cloud image (Rocky Linux 9 or 10, or Arch Linux), tagged agent-built, with user ops and the agent's SSH key. Takes 5-20 minutes.",
+			obj({
+				distro: oneOf(["rocky9", "rocky10", "arch"]),
+				name: str({ description: "new VM name: 2-31 lower-case letters, digits or dashes" }),
+				vcpus: int({ minimum: 1, maximum: 8 }),
+				memory_gib: int({ minimum: 1, maximum: 32 }),
+				disk_gib: int({ minimum: 10, maximum: 200 }),
+				network: opt(str({ description: "'dhcp' (default) or a free static address 192.0.2.x/24" })),
+			})),
+	];
+	return defineExtension({ name: "vmh000-write", tools });
+}

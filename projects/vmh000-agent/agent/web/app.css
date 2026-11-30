@@ -37,7 +37,7 @@ body.console { height: 100vh; display: grid; overflow: hidden;
 .prog.hot i { background: var(--warning); }
 
 /* ---- chat --------------------------------------------------------------------------------------- */
-.chat { display: grid; grid-template-rows: auto minmax(0, 1fr) auto auto; min-height: 0; min-width: 0; }
+.chat { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto auto; min-height: 0; min-width: 0; }
 .chat-head { display: flex; align-items: center; gap: var(--sp-3); padding: var(--sp-3) var(--sp-4); border-bottom: var(--rule); }
 .transcript { overflow: auto; padding: var(--sp-4) var(--sp-5); display: grid; gap: var(--sp-4); align-content: start; }
 .msg { display: grid; gap: var(--sp-1); max-width: 78ch; }
@@ -75,6 +75,21 @@ details.result pre { margin-top: var(--sp-2); max-height: 280px; font-size: 12px
 .tab-body { overflow: auto; padding: var(--sp-4); display: grid; gap: var(--sp-5); align-content: start; }
 /* failure state: the kit's error colour, never lime (lime is emphasis, not alarm) */
 .tag.bad { border-color: var(--error); color: var(--error); }
+.tag.warn { border-color: var(--warning); color: var(--warning); }
+
+/* ---- approvals (phase 5): plans waiting for the owner, above the transcript ----------------------- */
+.approvals { max-height: 45vh; overflow: auto; padding: var(--sp-3) var(--sp-5); display: grid; gap: var(--sp-3); border-bottom: var(--rule); }
+.plan { display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); border: var(--rule); border-radius: var(--r-md); background: var(--surface); max-width: 78ch; }
+.plan > .label { color: var(--warning); }
+.plan .summary { font-size: var(--title-sm-size); line-height: 1.35; }
+.plan dl { display: grid; gap: 0; margin: 0; }
+.plan .meta-row dd { font-family: var(--font-mono); font-size: var(--mono-sm-size); }
+.plan .countdown { font-variant-numeric: tabular-nums; }
+.plan .row { gap: var(--sp-2); flex-wrap: wrap; align-items: center; }
+.plan .outcome { font-size: var(--body-sm-size); }
+.plan .outcome.error { color: var(--error); }
+.recent-plans summary { cursor: pointer; font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--muted); list-style: none; }
+.recent-plans table { margin-top: var(--sp-2); font-size: 13px; }
 .gap { border-bottom: var(--rule-soft); padding-bottom: var(--sp-2); }
 .updated { font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
 

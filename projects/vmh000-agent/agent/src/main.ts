@@ -28,6 +28,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { AgentDoc, AssistantEntry, createRegistry, defineDoc, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createSkills, INSTRUCTIONS } from "./skills.ts";
+import { createWrites } from "./writes.ts";
 import { registerOwnSecret, scrubAll } from "./scrub.ts";
 import { createUi } from "./ui.ts";
 
@@ -74,6 +75,10 @@ const Names = defineDoc<{ byName: Record<string, number> }>({
 const registry = createRegistry();
 const Skills = createSkills({ url: BROKER_URL, token: BROKER_TOKEN });
 registry.install(Skills);
+// Phase 5: tools that change vmh000, each gated by the owner's passkey approval at the broker (writes.ts).
+// APPROVAL_TTL_S: how long a proposal waits for the owner (default 24 h; the gate's expiry test sets it short).
+const APPROVAL_TTL_S = Math.min(Math.max(Number(env("APPROVAL_TTL_S", "86400")) || 86400, 60), 86400);
+registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: APPROVAL_TTL_S }));
 const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: INSTRUCTIONS, maxTurns: 12 } as const;
 
 const harness = await Harness.open(await openNodeSqliteStorage(DB), {
@@ -201,7 +206,7 @@ createServer(async (req, res) => {
 		if (await ui.handleAuthed(req, res, url)) return;
 		let m: RegExpMatchArray | null;
 		if (req.method === "GET" && url.pathname === "/api/status") {
-			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: 4, read_only: true, conversations: { ops: root.id, ...(await namesMap()) } });
+			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: 5, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...(await namesMap()) } });
 		}
 		if (req.method === "GET" && url.pathname === "/api/conversations") {
 			return send(res, 200, { ops: root.id, ...(await namesMap()) });
@@ -243,6 +248,6 @@ createServer(async (req, res) => {
 	} finally {
 		if (url.pathname !== "/healthz") log(`${req.method} ${url.pathname} ${status} ${Date.now() - t0}ms`);
 	}
-}).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase 4, read-only) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
+}).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase 5: changes need the owner's passkey approval; TTL ${APPROVAL_TTL_S} s) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
 
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, async () => { log(`${sig}: closing`); await harness.close(context); process.exit(0); });

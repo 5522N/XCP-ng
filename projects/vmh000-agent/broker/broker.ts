@@ -19,11 +19,13 @@
 //
 // No npm dependencies: node:http, node:child_process, node:crypto only (Node 24+ runs this .ts directly).
 import { execFile } from "node:child_process";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
+import { createPlans } from "./plans.ts";
 
 const PROJECT = process.env.VMH_PROJECT ?? join(homedir(), "Development/AI/CursorAI/Projects/scratchpad/projects/vmh000-xcpng-migration");
 const SCRIPTS = join(PROJECT, "scripts");
@@ -151,7 +153,20 @@ export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLoc
 		try { mkdirSync(dir); } catch { return { ok: false, reason: "lost a race for a stale lock" }; }
 	}
 	writeFileSync(join(dir, "owner.json"), JSON.stringify({ holder, op, pid: process.pid, since: new Date().toISOString() }));
+	// Set, then check again: patch-monthly.sh takes patch.lock and THEN looks at ops.lock, so with both
+	// sides setting their own flag before looking at the other's, they can never both go ahead.
+	if (existsSync(patchLock)) { rmSync(dir, { recursive: true, force: true }); return { ok: false, reason: "the monthly patch run started at the same moment" }; }
 	return { ok: true };
+}
+/** Hand the lock to a job's process, so it stays held while the job runs (even across a broker
+ *  restart) and goes stale when the job's process is gone. Only the current holder may do this. */
+export function lockSetPid(holder: string, pid: number, dir = LOCK_DIR): boolean {
+	try {
+		const info: LockInfo = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8"));
+		if (info.holder !== holder) return false;
+		writeFileSync(join(dir, "owner.json"), JSON.stringify({ ...info, pid }));
+		return true;
+	} catch { return false; }
 }
 export function lockRelease(holder: string, dir = LOCK_DIR): boolean {
 	try {
@@ -180,6 +195,13 @@ async function xo(rel: string): Promise<any> {
 	const r = await run("/bin/zsh", [join(SCRIPTS, "xo-api.sh"), rel], { timeoutMs: 60_000 });
 	if (r.code !== 0) throw new VerbError(502, `XO API call failed (exit ${r.code})`);
 	try { return JSON.parse(r.out); } catch { throw new VerbError(502, "XO API returned something that is not JSON"); }
+}
+/** An XO REST action (POST). Only plans.ts calls this, with paths it builds from a resolved VM uuid. */
+async function xoPost(rel: string, body?: unknown): Promise<unknown> {
+	const extra = ["-X", "POST", ...(body === undefined ? [] : ["-H", "content-type: application/json", "--data-binary", JSON.stringify(body)])];
+	const r = await run("/bin/zsh", [join(SCRIPTS, "xo-api.sh"), rel, ...extra], { timeoutMs: 600_000 });
+	if (r.code !== 0) throw new VerbError(502, `XO action failed (exit ${r.code}): ${scrub(r.out).slice(0, 300)}`);
+	try { return JSON.parse(r.out); } catch { return r.out.trim().slice(0, 300) || "ok"; }
 }
 const GiB = (b: number) => Math.round((b / 2 ** 30) * 10) / 10;
 
@@ -326,8 +348,51 @@ function vmNameParam(raw: string): string {
 	if (name.includes("/") || /[\u0000-\u001f\u007f]/.test(name)) throw new VerbError(400, "bad VM name");
 	return name;
 }
+// ---------------------------------------------------------------------------------------------------
+// Passkeys (PHASE5.md): the broker is the only judge of an approval, so it holds the passkeys.
+// `wa` is replaced by a scratch instance in the self-test, so a test key never reaches the live store.
+// ---------------------------------------------------------------------------------------------------
+const PASSKEY_FILE = process.env.PASSKEY_FILE ?? join(STATE_DIR, "passkeys.json");
+let wa = createWebAuthn(PASSKEY_FILE);
+let logToLogMd = true; // the self-test turns this off
+async function logmd(text: string) {
+	if (!logToLogMd) return;
+	await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), join(PROJECT, "LOG.md"), new Date().toISOString().slice(0, 10)],
+		{ input: `**${new Date().toTimeString().slice(0, 5)} ${text}` });
+}
+const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) => {
+	let s = ""; req.on("data", (c) => { s += c; if (s.length > 64_000) reject(new VerbError(413, "body too large")); });
+	req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new VerbError(400, "body is not JSON")); } });
+});
+// Plans (the write path, PHASE5.md and plans.ts). Created in main / the self-test, never at import,
+// so a self-test run cannot touch the live plans directory.
+const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stateDir, scripts, env: ENV, vmByName, vms, xoPost,
+	invalidate: () => cache.clear(), lockAcquire: (h: string, o: string) => lockAcquire(h, o), lockRelease: (h: string) => lockRelease(h),
+	lockSetPid: (h: string, p: number) => { lockSetPid(h, p); }, verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
+	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs });
+let plans: ReturnType<typeof createPlans> | undefined;
+const P = () => { if (!plans) throw new VerbError(503, "plans are not available"); return plans; };
+const PLAN = "(p-[a-z0-9]{10,40})";
+type PostRoute = (body: any, m: RegExpMatchArray) => Promise<unknown> | unknown;
+const POST_ROUTES: [RegExp, PostRoute][] = [
+	[/^\/v1\/webauthn\/register-options$/, () => wa.registrationOptions()],
+	[/^\/v1\/webauthn\/register$/, async (b) => {
+		const c = wa.register(b);
+		await logmd(`Passkey registered** (broker, PHASE5.md): label "${c.label}", fingerprint \`${c.fingerprint}\`, ${c.alg === -7 ? "ES256" : "RS256"}, ${wa.count()} registered now. Approvals of agent actions now need this passkey with Touch ID.`);
+		return { ok: true, fingerprint: c.fingerprint, label: c.label, created: c.created, registered: wa.count() };
+	}],
+	[/^\/v1\/webauthn\/test-options$/, () => wa.assertionOptions("assert-test")],
+	[/^\/v1\/webauthn\/test$/, (b) => { const c = wa.verifyAssertion(b, "assert-test"); return { ok: true, fingerprint: c.fingerprint, label: c.label }; }],
+	[/^\/v1\/plans$/, (b) => P().create(b)],
+	[new RegExp(`^/v1/plans/${PLAN}/approve-options$`), (_b, m) => P().approveOptions(m[1])],
+	[new RegExp(`^/v1/plans/${PLAN}/approve$`), (b, m) => P().approve(m[1], b?.assertion)],
+	[new RegExp(`^/v1/plans/${PLAN}/deny$`), (b, m) => P().deny(m[1], b?.reason)],
+	[new RegExp(`^/v1/plans/${PLAN}/execute$`), (_b, m) => P().execute(m[1])],
+];
+
 const ROUTES: [RegExp, Route][] = [
-	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: 2, read_only: true })],
+	[/^\/v1\/passkeys$/, () => ({ rp_id: RP_ID, origin: ORIGIN, credentials: wa.list() })],
+	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: 5, writes: "plans approved by passkey only" })],
 	[/^\/v1\/vms$/, () => vms()],
 	[new RegExp(`^/v1/vms/${VM_NAME}$`), (_q, m) => vmDetail(vmNameParam(m[1]))],
 	[/^\/v1\/host$/, () => host()],
@@ -338,8 +403,11 @@ const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/patch-status$/, () => patchStatus()],
 	[/^\/v1\/log$/, (q) => logEntries(Math.min(Math.max(Number(q.get("entries") ?? 10) || 10, 1), 100))],
 	[/^\/v1\/lock$/, () => lockStatus()],
+	[/^\/v1\/plans$/, (q) => P().list(q.get("status") ?? undefined)],
+	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
+	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/lock"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/lock", "/v1/plans"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -368,16 +436,22 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 		let status = 200;
 		try {
 			if (!tokenOk(req, tok)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
-			if (req.method !== "GET") { status = 405; return send(res, 405, { error: "phase 2 broker is read-only" }); }
+			if (req.method === "POST") {
+				for (const [re, route] of POST_ROUTES) {
+					const m = url.pathname.match(re);
+					if (m) return send(res, 200, await route(await readBody(req), m));
+				}
+			}
+			if (req.method !== "GET") { status = 405; return send(res, 405, { error: "no such write verb" }); }
 			for (const [re, route] of ROUTES) {
 				const m = url.pathname.match(re);
 				if (m) return send(res, 200, await route(url.searchParams, m));
 			}
 			status = 404; send(res, 404, { error: `no verb ${url.pathname}` });
 		} catch (e: any) {
-			status = e instanceof VerbError ? e.status : 500;
-			send(res, status, { error: e instanceof VerbError ? e.message : "internal error" });
-			if (!(e instanceof VerbError)) console.error(scrub(String(e?.stack ?? e)));
+			status = e instanceof VerbError ? e.status : e instanceof WebAuthnError ? 400 : 500;
+			send(res, status, { error: e instanceof VerbError || e instanceof WebAuthnError ? e.message : "internal error" });
+			if (!(e instanceof VerbError || e instanceof WebAuthnError)) console.error(scrub(String(e?.stack ?? e)));
 		} finally {
 			// One line per request; the path is scrubbed too, and query strings are dropped.
 			console.log(`${new Date().toISOString()} ${req.method} ${scrub(url.pathname)} ${status} ${Date.now() - t0}ms`);
@@ -392,6 +466,8 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 async function selftest(): Promise<number> {
 	let fails = 0;
 	const check = (name: string, ok: boolean, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `: ${detail}` : ""}`); if (!ok) fails++; };
+	logToLogMd = false;
+	wa = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`)); // never the live store
 	const k = await loadKnownSecrets();
 	check("real secrets registered for scrubbing (values held in memory only)", k.loaded > 0 && KNOWN.some((x) => x.name === "BROKER_TOKEN"), `${k.loaded} registered incl. BROKER_TOKEN, ${k.skipped} skipped`);
 
@@ -442,6 +518,7 @@ async function selftest(): Promise<number> {
 	process.env.BROKER_LOG_FILE = logFile;
 	KNOWN = fakeKnown;
 	const token = randomBytes(24).toString("hex");
+	plans = createPlans(planDeps(join(dir, "state"), SCRIPTS, 0)); // an empty scratch plans store for the route checks
 	const server = await startServer(token, 0);
 	const port = (server.address() as any).port;
 	const get = async (p: string, tok: string | null = token) => {
@@ -480,6 +557,120 @@ async function selftest(): Promise<number> {
 	const sample = "# Log\n\nintro\n\n## 2026-11-29\n\n**a** one\n\n**b** two\n\n### Hashes\n\n| x | y |\n\n## 2026-11-30\n\n**c** three\nmore\n";
 	const got = recentEntries(sample, 2);
 	check("log entries skip reference sub-sections", got.length === 2 && got[0].text === "**b** two" && got[1].text === "**c** three\nmore" && got[1].day === "2026-11-30");
+	// 4. Passkeys with a SOFTWARE key against a SCRATCH store (never the live passkeys.json).
+	//    (Function scope, not a block: section 5 approves plans with the same software key.)
+		const scratch = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-${process.pid}.json`));
+		const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+		const spki = publicKey.export({ type: "spki", format: "der" });
+		const credId = randomBytes(16);
+		const H = (x: Buffer | string) => createHash("sha256").update(x).digest();
+		const authData = (flags: number, attested: boolean, rp = RP_ID) => Buffer.concat([H(rp), Buffer.from([flags]), Buffer.alloc(4),
+			...(attested ? [Buffer.alloc(16), Buffer.from([0, credId.length]), credId, Buffer.from([0xa0])] : [])]);
+		const cd = (type: string, challenge: string, origin = ORIGIN) => Buffer.from(JSON.stringify({ type, challenge, origin }));
+		const regOpts = scratch.registrationOptions();
+		const reg = (over: any = {}) => ({ id: credId.toString("base64url"), publicKey: spki.toString("base64url"), publicKeyAlgorithm: -7, label: "selftest",
+			clientDataJSON: cd("webauthn.create", over.challenge ?? regOpts.publicKey.challenge).toString("base64url"),
+			authenticatorData: authData(over.flags ?? 0x45, true).toString("base64url") });
+		const tryIt = (f: () => unknown) => { try { f(); return "ok"; } catch (e: any) { return e instanceof WebAuthnError ? `refused: ${e.message}` : `crash: ${e}`; } };
+		check("passkey: registration without UV refused", tryIt(() => scratch.register(reg({ flags: 0x41, challenge: scratch.registrationOptions().publicKey.challenge }))).startsWith("refused"));
+		check("passkey: first registration accepted (trust on first use)", tryIt(() => scratch.register(reg())) === "ok");
+		check("passkey: same registration replayed refused", tryIt(() => scratch.register(reg())).startsWith("refused"));
+		const second = scratch.registrationOptions();
+		check("passkey: a second passkey needs an existing one's assertion", second.existing_assertion_required &&
+			tryIt(() => scratch.register({ ...reg({ challenge: second.publicKey.challenge }), id: randomBytes(16).toString("base64url") })).startsWith("refused"));
+		const assertion = (over: any = {}) => {
+			const ch = over.challenge ?? scratch.assertionOptions(over.purpose ?? "assert-test").publicKey.challenge;
+			const ad = authData(over.flags ?? 0x05, false, over.rp);
+			const c = cd("webauthn.get", ch, over.origin);
+			const sig = sign("sha256", Buffer.concat([ad, H(c)]), privateKey);
+			return { id: credId.toString("base64url"), clientDataJSON: c.toString("base64url"), authenticatorData: ad.toString("base64url"),
+				signature: (over.badSig ? Buffer.concat([sig.subarray(0, sig.length - 1), Buffer.from([sig[sig.length - 1] ^ 1])]) : sig).toString("base64url") };
+		};
+		const good = assertion();
+		check("passkey: valid assertion verifies", tryIt(() => scratch.verifyAssertion(good, "assert-test")) === "ok");
+		check("passkey: the same assertion replayed is refused (single-use challenge)", tryIt(() => scratch.verifyAssertion(good, "assert-test")).startsWith("refused"));
+		check("passkey: wrong origin refused", tryIt(() => scratch.verifyAssertion(assertion({ origin: "http://127.0.0.1:8470" }), "assert-test")).startsWith("refused"));
+		check("passkey: other RP ID refused", tryIt(() => scratch.verifyAssertion(assertion({ rp: "evil.example" }), "assert-test")).startsWith("refused"));
+		check("passkey: no user verification refused", tryIt(() => scratch.verifyAssertion(assertion({ flags: 0x01 }), "assert-test")).startsWith("refused"));
+		check("passkey: bad signature refused", tryIt(() => scratch.verifyAssertion(assertion({ badSig: true }), "assert-test")).startsWith("refused"));
+		check("passkey: challenge for another purpose refused", tryIt(() => scratch.verifyAssertion(assertion({ purpose: "approve:plan-x" }), "assert-test")).startsWith("refused"));
+		check("passkey: unknown challenge refused", tryIt(() => scratch.verifyAssertion(assertion({ challenge: randomBytes(32).toString("base64url") }), "assert-test")).startsWith("refused"));
+
+	// 5. Plans (the write path) with FAKE VMs, a fake XO, stand-in scripts and a scratch lock: nothing
+	//    here can reach vmh000. Approvals are signed by the software passkey from section 4.
+	{
+		const pd = join(tmpdir(), `vmh000-plans-selftest-${process.pid}`);
+		mkdirSync(join(pd, "scripts"), { recursive: true });
+		const pld = join(pd, "ops.lock"), ppl = join(pd, "patch.lock");
+		writeFileSync(join(pd, "scripts", "new-vm.sh"), 'print "building $2 ($1, $3 vCPU)"; sleep 1; print "NEWVM_OK $2 u-new 192.0.2.99 aa:bb VMCONSOLE_X"\n');
+		writeFileSync(join(pd, "scripts", "patch-linux.sh"), 'print "patching $1"; print "PATCH_FAILED $1: planted failure"; exit 1\n');
+		const fakeVms = [
+			{ name: "xo", uuid: "u-xo", power_state: "Running", ip: "192.0.2.8", tags: [], distro: "debian" },
+			{ name: "lab-1", uuid: "u-lab1", power_state: "Running", ip: "192.0.2.20", tags: ["agent-built"], distro: "rocky" },
+			{ name: "lab-off", uuid: "u-off", power_state: "Halted", ip: null, tags: [], distro: null },
+		];
+		const xoCalls: string[] = [];
+		const pp = createPlans({ ...planDeps(pd, join(pd, "scripts"), 0),
+			vms: async () => fakeVms as any[],
+			vmByName: async (n: string) => { const v = fakeVms.find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
+			xoPost: async (rel: string) => { xoCalls.push(rel); return "ok"; },
+			lockAcquire: (h: string, o: string) => lockAcquire(h, o, pld, ppl), lockRelease: (h: string) => lockRelease(h, pld),
+			lockSetPid: (h: string, pid: number) => { lockSetPid(h, pid, pld); },
+			verifyApproval: (a: any, purpose: string) => scratch.verifyAssertion(a, purpose), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose) });
+		const tryP = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e}`; } };
+		const signFor = (id: string) => assertion({ challenge: (pp.approveOptions(id) as any).publicKey.challenge });
+		const waitJob = async (id: string) => { for (let i = 0; i < 100 && !existsSync(join(pd, "plans", `${id}.exit`)); i++) await new Promise((r) => setTimeout(r, 100)); await pp.poll(); return pp.get(id); };
+
+		const a = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "task-a" });
+		check("plan: proposal resolved against XO (uuid, pending)", a.status === "pending" && (a.resolved as any).uuid === "u-lab1");
+		check("plan: same key gives the same plan (replay-safe)", (await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "task-a" })).id === a.id);
+		check("plan: the xo VM is refused", (await tryP(() => pp.create({ verb: "vm_clean_shutdown", args: { name: "xo" }, key: "k-xo" }))) === "403");
+		check("plan: unknown VM refused", (await tryP(() => pp.create({ verb: "vm_clean_reboot", args: { name: "nope" }, key: "k-nope" }))) === "404");
+		check("plan: start of a running VM refused", (await tryP(() => pp.create({ verb: "vm_start", args: { name: "lab-1" }, key: "k-s" }))) === "409");
+		check("plan: unknown verb refused", (await tryP(() => pp.create({ verb: "vm_destroy", args: { name: "lab-1" }, key: "k-d" }))) === "400");
+		check("plan: build over the vCPU cap refused", (await tryP(() => pp.create({ verb: "vm_build", args: { distro: "arch", name: "t1", vcpus: 99, memory_gib: 2, disk_gib: 20 }, key: "k-b1" }))) === "400");
+		check("plan: build with an existing name refused", (await tryP(() => pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-1", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "k-b2" }))) === "409");
+		check("plan: build on an address in use refused", (await tryP(() => pp.create({ verb: "vm_build", args: { distro: "arch", name: "t3", vcpus: 1, memory_gib: 2, disk_gib: 20, network: "192.0.2.20/24" }, key: "k-b3" }))) === "409");
+		check("plan: approve without an assertion refused", (await tryP(() => pp.approve(a.id, undefined))) === "passkey");
+		const b = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "before test" }, key: "task-b" });
+		check("plan: an assertion signed for another plan is refused", (await tryP(() => pp.approve(a.id, signFor(b.id)))) === "passkey" && pp.get(a.id).status === "pending");
+		check("plan: execute before approval refused", (await tryP(() => pp.execute(a.id))) === "409" && xoCalls.length === 0);
+		const ap = await pp.approve(a.id, signFor(a.id));
+		check("plan: approval with the passkey (UV) accepted and recorded", ap.status === "approved" && String(ap.decision?.by).includes(scratch.list()[0].fingerprint));
+		check("plan: approving twice refused", (await tryP(() => pp.approve(a.id, signFor(b.id)))) === "409");
+		const ex = await pp.execute(a.id);
+		check("plan: execute runs the exact resolved action once", ex.status === "done" && xoCalls.join() === "vms/u-lab1/actions/clean_reboot?sync=true" && !lockStatus(pld, ppl).held);
+		check("plan: execute again is a no-op", (await pp.execute(a.id)).status === "done" && xoCalls.length === 1);
+		await pp.deny(b.id, "not now");
+		check("plan: deny needs no passkey and sticks", pp.get(b.id).status === "denied" && (await pp.deny(b.id, "")).status === "denied" && (await tryP(() => pp.approveOptions(b.id))) === "409");
+		const c = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "task-c" });
+		const cf = join(pd, "plans", `${c.id}.json`);
+		writeFileSync(cf, JSON.stringify({ ...JSON.parse(readFileSync(cf, "utf8")), expires: new Date(Date.now() - 1000).toISOString() }));
+		check("plan: a pending plan past its expiry is expired and cannot be approved", pp.get(c.id).status === "expired" && (await tryP(() => pp.approveOptions(c.id))) === "409");
+		const e = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "task-e" });
+		await pp.approve(e.id, signFor(e.id));
+		lockAcquire("someone-else", "manual work", pld, ppl);
+		check("plan: execute waits for the operation lock (423, stays approved)", (await tryP(() => pp.execute(e.id))) === "423" && pp.get(e.id).status === "approved");
+		lockRelease("someone-else", pld);
+		const f = await pp.create({ verb: "vm_build", args: { distro: "arch", name: "t-build", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "task-f" });
+		await pp.approve(f.id, signFor(f.id));
+		const fj = await pp.execute(f.id);
+		const lockPid = lockStatus(pld, ppl).info?.pid;
+		check("plan: a build runs as a job holding the lock under the job's pid", fj.status === "executing" && lockPid !== undefined && lockPid !== process.pid);
+		const fd = await waitJob(f.id);
+		check("plan: the build job settles as done from NEWVM_OK, lock released", fd.status === "done" && /^NEWVM_OK t-build/.test(String((fd.result as any)?.last_line)) && !lockStatus(pld, ppl).held);
+		check("plan: job output is readable", pp.jobView(f.id).output.includes("building t-build (arch, 1 vCPU)"));
+		const g = await pp.create({ verb: "patch_vm", args: { name: "lab-1" }, key: "task-g" });
+		await pp.approve(g.id, signFor(g.id));
+		await pp.execute(g.id);
+		const gd = await waitJob(g.id);
+		check("plan: a failing patch job settles as failed (PATCH_FAILED, exit 1)", gd.status === "failed" && gd.job?.exit === 1 && !lockStatus(pld, ppl).held);
+		mkdirSync(ppl);
+		check("lock: acquire refused when patch.lock appears (set-then-check)", !lockAcquire("x", "y", pld, ppl).ok && !existsSync(pld));
+		rmSync(pd, { recursive: true, force: true });
+	}
+	rmSync(join(tmpdir(), `vmh000-passkeys-selftest-${process.pid}.json`), { force: true });
+
 	check("patch day rule matches patch-monthly.sh (2026-12 -> 2026-12-09)", patchRunDay(2026, 11).toISOString().startsWith("2026-12-09"));
 	console.log(fails === 0 ? "SELFTEST PASS" : `SELFTEST FAIL (${fails})`);
 	return fails;
@@ -491,8 +682,9 @@ if (process.argv.includes("--selftest")) {
 	const k = await loadKnownSecrets();
 	const token = await secretGet("BROKER_TOKEN");
 	if (!token || token.length < 32) { console.error("BROKER_TOKEN missing from the Keychain (service vmh000-xcpng); run broker/make-token.sh"); process.exit(1); }
+	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
 	await startServer(token, PORT);
-	console.log(`${new Date().toISOString()} vmh000 broker (phase 2, read-only) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
+	console.log(`${new Date().toISOString()} vmh000 broker (phase 5: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
 	// Re-read the Keychain hourly so a rotated credential is still scrubbed.
 	setInterval(() => { loadKnownSecrets().catch(() => {}); }, 3600_000).unref();
 }

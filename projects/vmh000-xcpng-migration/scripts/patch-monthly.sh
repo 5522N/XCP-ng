@@ -52,6 +52,18 @@ if ! mkdir $lock 2>/dev/null; then
   else exit 0; fi
 fi
 trap 'rmdir $lock 2>/dev/null' EXIT
+# The agent broker's operation lock (vmh000-agent PHASE5.md): while an approved agent action runs (a VM
+# build, a patch, a reboot), skip today WITHOUT marking the month done; the next daily firing retries.
+# patch.lock was taken first and the broker re-checks patch.lock after taking ops.lock, so the two can
+# never both go ahead. A lock whose holder process is gone, or older than 6 h, is stale and ignored.
+ops=$state_dir/ops.lock
+if [[ -d $ops ]] && [[ -z $(find $ops -maxdepth 0 -mmin +360 2>/dev/null) ]]; then
+  opid=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' $ops/owner.json 2>/dev/null)
+  if [[ -z $opid ]] || kill -0 $opid 2>/dev/null; then
+    echo "$(date '+%F %T') ops.lock held ($(/usr/bin/python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["holder"], "for", d["op"])' $ops/owner.json 2>/dev/null)): skipping today, will retry" >> $state_dir/patch-monthly-skips.log
+    exit 0
+  fi
+fi
 
 log=$P/logs/patch-$month.log; mkdir -p $P/logs
 exec > >(tee -a $log) 2>&1

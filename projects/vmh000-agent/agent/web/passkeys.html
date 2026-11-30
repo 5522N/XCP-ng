@@ -1,0 +1,31 @@
+<!doctype html>
+<!-- passkeys.html: register and test the passkey that approves agent actions (PHASE5.md).
+     The broker on the Mac issues every challenge, verifies every response and keeps the store; this page
+     only runs the browser side (navigator.credentials) and relays through the agent. Behaviour: passkeys.js. -->
+<html lang="en-GB" data-theme="dark" data-density="default">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vmh000 agent · passkeys</title>
+<link rel="stylesheet" href="/intersect/fonts.css"><link rel="stylesheet" href="/intersect/colors.css">
+<link rel="stylesheet" href="/intersect/typography.css"><link rel="stylesheet" href="/intersect/spacing.css">
+<link rel="stylesheet" href="/intersect/base.css"><link rel="stylesheet" href="/intersect/components.css">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/passkeys.js"></script>
+</head>
+<body class="login">
+<main class="login-box stack">
+  <div class="row"><a class="label wordmark" href="/">vmh000<span class="dot">.</span>agent</a><span class="label muted">| passkeys</span></div>
+  <h1 class="display-md">Approve with Touch ID.</h1>
+  <p class="body-md ink-2">From phase 5 the agent can propose changes to vmh000: starting, stopping, snapshotting, building and patching VMs. Nothing runs until you approve it here with a passkey and Touch ID. The broker on the Mac checks every approval itself, so neither the agent nor anything holding its tokens can approve for you.</p>
+  <div class="callout warn" id="tofu" hidden><span class="label">first use</span><div>No passkey is registered yet. The first one registered becomes the trust anchor: after it, a new passkey can only be added by signing with an existing one. Register yours now, on this Mac.</div></div>
+  <div class="section-label">registered</div>
+  <div id="list"><span class="hint">loading…</span></div>
+  <div class="field"><label for="label">label for a new passkey</label><input class="input" id="label" value="owner · mac touch id" maxlength="40"></div>
+  <div class="row">
+    <button class="btn accent" id="register">register a passkey</button>
+    <button class="btn" id="test">test touch id</button>
+  </div>
+  <div id="result" aria-live="polite"></div>
+</main>
+</body>
+</html>

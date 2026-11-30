@@ -14,14 +14,19 @@
 //   Stream      GET /api/conversations/<name>/stream?after=<entryId> is a Server-Sent Events stream fed by
 //               pi-durable's conversation.watch(): new transcript entries and a summary of the live run
 //               (busy, partial answer, running tools, why a run failed).
+//   Approvals   (phase 5) GET /api/approvals lists the broker's plans (pending first). approve-options /
+//               approve relay the passkey ceremony to the broker, which alone judges it; deny needs no
+//               passkey. After the broker records a decision, the waiting tool call is woken with the
+//               signal vmh000.approval (writes.ts); the tool then asks the broker itself what was decided.
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineDoc } from "@earendil-works/pi-durable";
-import { brokerGet, type BrokerConfig } from "./skills.ts";
+import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
 import { scrubAll } from "./scrub.ts";
+import { Approval, DECISION_KEY, taskIdOfKey } from "./writes.ts";
 
 const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
 const SESSION_DAYS = 30;
@@ -38,7 +43,10 @@ const SECURITY_HEADERS = {
 	"content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 	"x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-frame-options": "DENY",
 };
-const STATIC = /^\/(app\.js|app\.css|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
+const STATIC = /^\/(app\.js|app\.css|login\.html|passkeys\.js|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
+// Passkey ceremonies are relayed to the broker unchanged: the broker issues the challenges, verifies the
+// responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
+const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);
 const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock"]);
 
 type Deps = {
@@ -141,6 +149,7 @@ export function createUi(d: Deps) {
 		}
 		// ---- static files
 		if (req.method === "GET" && (p === "/" || p === "/index.html")) { sendFile(res, (await hasSession(req)) ? "index.html" : "login.html"); return true; }
+		if (req.method === "GET" && p === "/passkeys") { sendFile(res, (await hasSession(req)) ? "passkeys.html" : "login.html"); return true; }
 		if (req.method === "GET" && STATIC.test(p)) { sendFile(res, p.slice(1)); return true; }
 		return false;
 	}
@@ -149,6 +158,45 @@ export function createUi(d: Deps) {
 	async function handleAuthed(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
 		const p = url.pathname;
 		let m: RegExpMatchArray | null;
+		if (req.method === "GET" && p === "/api/passkeys") {
+			try { json(res, 200, await brokerGet(d.broker, "passkeys")); } catch (e: any) { json(res, 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
+		if (req.method === "POST" && (m = p.match(/^\/api\/webauthn\/([a-z-]+)$/)) && WEBAUTHN_OPS.has(m[1])) {
+			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 32_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
+			try { const r = await brokerPost(d.broker, `webauthn/${m[1]}`, body); d.log(`ui: passkey ${m[1]} ok`); json(res, 200, r); }
+			catch (e: any) { d.log(`ui: passkey ${m[1]} refused: ${String(e?.message ?? e)}`); json(res, e?.status === 400 ? 400 : 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
+		// ---- approvals (phase 5)
+		if (req.method === "GET" && p === "/api/approvals") {
+			try {
+				const all = (await brokerGet(d.broker, "plans")) as any[];
+				const pending = all.filter((x) => x.status === "pending" && Date.parse(x.expires) > Date.now());
+				json(res, 200, { pending, recent: all.filter((x) => !pending.includes(x)).slice(0, 10) });
+			} catch (e: any) { json(res, 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
+		if (req.method === "POST" && (m = p.match(/^\/api\/approvals\/(p-[a-z0-9]{10,40})\/(approve-options|approve|deny)$/))) {
+			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 32_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
+			const [, id, op] = m;
+			try {
+				if (op === "approve-options") { json(res, 200, await brokerPost(d.broker, `plans/${id}/approve-options`, {})); return true; }
+				const plan: any = op === "approve"
+					? await brokerPost(d.broker, `plans/${id}/approve`, { assertion: body.assertion })
+					: await brokerPost(d.broker, `plans/${id}/deny`, { reason: typeof body.reason === "string" ? body.reason.slice(0, 200) : undefined });
+				// Wake the waiting tool call. Its task id comes from the plan's key (digits only, checked), never
+				// from the request. The tool ignores the value and asks the broker, so a lost or extra signal is harmless.
+				const taskId = taskIdOfKey(plan.key);
+				const woke = taskId === undefined ? "no task" : await harness.signal(taskId, Approval, DECISION_KEY, { outcome: plan.status === "approved" ? "approved" : "denied" }, context).catch((e: any) => `error: ${e?.message ?? e}`);
+				d.log(`ui: plan ${id} ${plan.status}; wake: ${typeof woke === "string" ? woke : JSON.stringify(woke)}`);
+				json(res, 200, { plan });
+			} catch (e: any) {
+				d.log(`ui: plan ${id} ${op} refused: ${String(e?.message ?? e)}`);
+				json(res, [400, 404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) });
+			}
+			return true;
+		}
 		if (req.method === "GET" && (m = p.match(/^\/api\/view\/([a-z-]+)$/))) {
 			if (!VIEW_VERBS.has(m[1])) { json(res, 404, { error: "no such view" }); return true; }
 			let verb = m[1];

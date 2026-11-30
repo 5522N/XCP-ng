@@ -7,12 +7,16 @@
 //        node cli.ts sub SUBMISSION_ID [--wait SECONDS]
 //        node cli.ts entries [--conv NAME] [--after ENTRY_ID] [--limit N]
 //        node cli.ts ui        sign in to the web console (one-time code, opens the browser)
-// Env:   AGENT_URL (default http://127.0.0.1:8470)
+//        node cli.ts approvals             plans waiting for the owner, and recent decisions (phase 5)
+//        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in
+//                                          the web console; nothing on the command line can approve)
+// Env:   AGENT_URL (default http://localhost:8470)
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-const URL_BASE = process.env.AGENT_URL ?? "http://127.0.0.1:8470";
+// localhost, not 127.0.0.1: passkeys (WebAuthn) need a domain RP ID, and the session cookie is per host.
+const URL_BASE = process.env.AGENT_URL ?? "http://localhost:8470";
 const token = execFileSync("/usr/bin/security", ["find-generic-password", "-s", "vmh000-xcpng", "-a", "AGENT_API_TOKEN", "-w",
 	join(homedir(), "Library/Keychains/login.keychain-db")], { encoding: "utf8" }).trim();
 
@@ -51,4 +55,13 @@ else if (cmd === "entries") {
 		else if (e.text) console.log(`${head}: ${e.text}`);
 		else console.log(head);
 	}
-} else { console.error("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID]"); process.exit(2); }
+} else if (cmd === "approvals") {
+	const j = await call("GET", "/api/approvals");
+	const line = (p: any) => `${p.id}  ${p.status.padEnd(11)} ${p.summary}${p.status === "pending" ? `  (expires ${p.expires})` : ""}`;
+	console.log(j.pending.length ? `waiting for the owner:\n${j.pending.map(line).join("\n")}` : "nothing waiting for the owner");
+	if (j.recent.length) console.log(`recent:\n${j.recent.map(line).join("\n")}`);
+} else if (cmd === "deny") {
+	const id = args.shift();
+	const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
+	console.log(`${j.plan.id}: ${j.plan.status} (${j.plan.summary})`);
+} else { console.error("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | approvals | deny PLAN [reason]"); process.exit(2); }

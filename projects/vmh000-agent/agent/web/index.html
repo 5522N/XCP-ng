@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- index.html: the vmh000 management agent console (PLAN.md phase 4, read-only).
+<!-- index.html: the vmh000 management agent console (PLAN.md phases 4-5; changes need the owner's approval).
      Intersect app layout (ui_kits/app): top bar, conversation rail, chat, and a right-hand panel with
      the VM map, host, backups and log. All behaviour is in app.js; all styling in app.css and the
      Intersect tokens (no inline styles or scripts: the Content-Security-Policy forbids them). -->
@@ -16,12 +16,13 @@
 <body class="console">
 <header class="top">
   <span class="label wordmark">vmh000<span class="dot">.</span>agent</span>
-  <span class="label muted hide-narrow">| management agent · read only</span>
+  <span class="label muted hide-narrow">| management agent · changes need your approval</span>
   <div class="grow"></div>
   <div class="row tight" id="status-tags" aria-live="polite"></div>
   <div class="seg hide-narrow" role="group" aria-label="Density">
     <button class="seg-opt active" data-density="compact">compact</button><button class="seg-opt" data-density="default">default</button>
   </div>
+  <a class="btn ghost" href="/passkeys">passkeys</a>
   <button class="btn ghost icon" id="theme" aria-label="Toggle light or dark theme">◐</button>
   <button class="btn ghost" id="logout">sign out</button>
 </header>
@@ -46,12 +47,14 @@
     <span class="title-sm" id="conv-title">ops</span>
     <span id="run-state" class="tag muted">idle</span>
   </div>
+  <!-- phase 5: plans waiting for the owner (app.js renderApprovals); hidden when there are none -->
+  <section class="approvals" id="approvals" aria-live="polite" aria-label="Approvals" hidden></section>
   <div class="transcript" id="transcript" aria-live="polite"></div>
   <div class="live" id="live" hidden></div>
   <form class="composer" id="composer">
     <label class="sr-only" for="prompt">Message to the agent</label>
     <textarea class="input" id="prompt" rows="3" placeholder="Ask about vmh000: VMs, health, storage, backups, patching…"></textarea>
-    <div class="row composer-bar"><span class="hint">enter sends · shift+enter new line · the agent can only read for now</span><div class="grow"></div><button class="btn accent" id="send">send <span class="kbd">[⏎]</span></button></div>
+    <div class="row composer-bar"><span class="hint">enter sends · shift+enter new line · changes wait for your touch id approval</span><div class="grow"></div><button class="btn accent" id="send">send <span class="kbd">[⏎]</span></button></div>
   </form>
 </main>
 

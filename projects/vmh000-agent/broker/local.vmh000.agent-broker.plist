@@ -32,6 +32,10 @@
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
+  <!-- Phase 5: VM builds and patch runs are detached jobs (own process group) that must outlive a broker
+       restart; without this, launchd kills every process the broker started when the broker stops. The
+       broker settles them on its next start from their exit files (plans.ts). -->
+  <key>AbandonProcessGroup</key><true/>
   <key>StandardOutPath</key><string>/Users/zombie.pilot/Library/Logs/vmh000-agent-broker.log</string>
   <key>StandardErrorPath</key><string>/Users/zombie.pilot/Library/Logs/vmh000-agent-broker.log</string>
 </dict>

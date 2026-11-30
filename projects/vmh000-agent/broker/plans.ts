@@ -1,0 +1,223 @@
+// plans.ts: the broker's write path (PHASE5.md). A change to vmh000 happens only through a PLAN:
+//
+//   create   POST /v1/plans {verb, args, key, ttl_s}  validated and resolved against XO now (VM uuid,
+//            power state, exact spec); the `xo` VM and unknown names are refused; same key → same plan
+//   approve  POST /v1/plans/<id>/approve-options, then /approve {assertion}: a registered passkey with
+//            user verification (Touch ID) must sign a challenge issued for exactly this plan
+//   deny     POST /v1/plans/<id>/deny: no passkey needed (denying is always safe)
+//   expire   a pending plan past its expiry is expired, lazily, wherever it is read
+//   execute  POST /v1/plans/<id>/execute: only an approved, unexecuted plan; takes the operation lock;
+//            quick XO actions run inline, builds and patches run as JOBS; executing again returns the
+//            same result or job, never a second run
+//
+// Jobs survive a broker restart: each runs detached (its own process group; the LaunchAgent also sets
+// AbandonProcessGroup) through a tiny zsh wrapper that writes the script's exit code to a file. A poller
+// (every 5 s, and once at start) settles finished jobs, releases the lock, and marks jobs whose process
+// vanished without an exit code as "interrupted". Plans and job logs live in STATE_DIR/plans/.
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
+export type Plan = {
+	id: string; key: string; verb: string; args: Record<string, unknown>;
+	resolved: Record<string, unknown>; summary: string; created: string; expires: string; status: PlanStatus;
+	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; reason?: string };
+	result?: unknown; job?: { pid: number; started: string; finished?: string; exit?: number; log: string; exitFile: string };
+};
+
+type Deps = {
+	stateDir: string; scripts: string; env: NodeJS.ProcessEnv;
+	vmByName: (name: string) => Promise<any>; vms: () => Promise<any[]>;
+	xoPost: (rel: string, body?: unknown) => Promise<any>; invalidate: () => void;
+	lockAcquire: (holder: string, op: string) => { ok: boolean; reason?: string };
+	lockRelease: (holder: string) => boolean; lockSetPid: (holder: string, pid: number) => void;
+	verifyApproval: (assertion: any, purpose: string) => { fingerprint: string; label: string };
+	approvalOptions: (purpose: string) => unknown;
+	logmd: (text: string) => Promise<void>; scrub: (s: string) => string;
+	VerbError: new (status: number, message: string) => Error;
+	pollMs?: number; // how often to settle jobs (default 5000; 0 = only when poll() is called, for the self-test)
+};
+
+const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
+const LIMITS = { vcpus: [1, 8], memory_gib: [1, 32], disk_gib: [10, 200] } as const; // per-VM sanity caps; change here
+const NAME_RE = /^[a-z0-9][a-z0-9-]{1,30}$/;
+
+export function createPlans(d: Deps) {
+	const dir = join(d.stateDir, "plans");
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	const file = (id: string) => join(dir, `${id}.json`);
+	const save = (p: Plan) => writeFileSync(file(p.id), JSON.stringify(p, null, 1), { mode: 0o600 });
+	const bad = (m: string) => new d.VerbError(400, m);
+	const holder = (p: Plan) => `broker-plan:${p.id}`;
+
+	function load(id: string): Plan {
+		if (!/^p-[a-z0-9]{10,40}$/.test(id) || !existsSync(file(id))) throw new d.VerbError(404, `no plan ${id}`);
+		const p: Plan = JSON.parse(readFileSync(file(id), "utf8"));
+		if (p.status === "pending" && Date.parse(p.expires) < Date.now()) {
+			p.status = "expired"; p.decision = { kind: "expired", at: new Date().toISOString() }; save(p);
+			d.logmd(`Agent plan expired** \`${p.id}\`: ${p.summary}. Nobody approved it in time; nothing was changed.`).catch(() => {});
+		}
+		return p;
+	}
+	const all = () => readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => load(f.slice(0, -5)));
+
+	/** Validate and resolve a proposal into an exact, immutable plan. Throws 400/404/409 on anything doubtful. */
+	async function resolve(verb: string, a: any): Promise<{ resolved: Record<string, unknown>; summary: string }> {
+		const vmOf = async (name: unknown, ...allowed: string[]) => {
+			if (typeof name !== "string" || !name) throw bad("a VM name is required");
+			if (name === "xo") throw new d.VerbError(403, "the xo VM runs Xen Orchestra: only the owner changes it, by hand");
+			const vm = await d.vmByName(name);
+			if (allowed.length && !allowed.includes(vm.power_state)) throw new d.VerbError(409, `${name} is ${vm.power_state}; this needs ${allowed.join(" or ")}`);
+			return vm;
+		};
+		const num = (k: keyof typeof LIMITS) => {
+			const v = Number(a?.[k]);
+			if (!Number.isInteger(v) || v < LIMITS[k][0] || v > LIMITS[k][1]) throw bad(`${k} must be a whole number from ${LIMITS[k][0]} to ${LIMITS[k][1]}`);
+			return v;
+		};
+		switch (verb) {
+			case "vm_start": { const vm = await vmOf(a?.name, "Halted"); return { resolved: { vm: vm.name, uuid: vm.uuid, from: vm.power_state }, summary: `Start ${vm.name} (now ${vm.power_state})` }; }
+			case "vm_clean_shutdown": { const vm = await vmOf(a?.name, "Running"); return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip }, summary: `Shut down ${vm.name} cleanly (${vm.ip ?? "no IP"}, now Running)` }; }
+			case "vm_clean_reboot": { const vm = await vmOf(a?.name, "Running"); return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip }, summary: `Reboot ${vm.name} cleanly (${vm.ip ?? "no IP"})` }; }
+			case "snapshot_create": {
+				const vm = await vmOf(a?.vm);
+				const name = String(a?.name ?? "").trim();
+				if (!/^[\w .:()-]{1,60}$/.test(name)) throw bad("snapshot name: 1-60 letters, digits, spaces or . : ( ) -");
+				return { resolved: { vm: vm.name, uuid: vm.uuid, snapshot: name }, summary: `Snapshot ${vm.name} as "${name}"` };
+			}
+			case "patch_vm": {
+				const vm = await vmOf(a?.name, "Running");
+				const windows = vm.tags.includes("os:windows");
+				if (!windows && !/^(rocky|rhel|almalinux|centos|arch)$/.test(String(vm.distro ?? ""))) throw new d.VerbError(409, `${vm.name}: no patch script for ${vm.distro ?? vm.os ?? "this OS"}`);
+				return { resolved: { vm: vm.name, uuid: vm.uuid, script: windows ? "patch-windows.sh" : "patch-linux.sh" },
+					summary: `Patch ${vm.name} now with ${windows ? "patch-windows.sh" : "patch-linux.sh"} (snapshot first, reboot if needed, checks; snapshot kept on failure)` };
+			}
+			case "vm_build": {
+				const distro = String(a?.distro ?? "");
+				if (!DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10 or arch");
+				const name = String(a?.name ?? "");
+				if (!NAME_RE.test(name)) throw bad("name: 2-31 lower-case letters, digits or dashes, starting with a letter or digit");
+				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
+				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
+				const network = String(a?.network ?? "dhcp");
+				const m = network.match(/^10\.0\.1\.(\d{1,3})\/24$/);
+				if (network !== "dhcp" && !(m && Number(m[1]) >= 2 && Number(m[1]) <= 254)) throw bad("network: 'dhcp' or a static 192.0.2.x/24 address (x from 2 to 254)");
+				// A static address already reported by another VM (or the host, dom0, XO) is refused outright.
+				const ip = m ? `192.0.2.${Number(m[1])}` : null;
+				if (ip && (["192.0.2.1", "192.0.2.7", "192.0.2.8"].includes(ip) || (await d.vms()).some((v) => v.ip === ip))) throw new d.VerbError(409, `${ip} is already in use`);
+				return { resolved: { distro, name, vcpus, memory_gib, disk_gib, network },
+					summary: `Build a new ${distro} VM "${name}": ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, network ${network} (scripts/new-vm.sh, tagged agent-built)` };
+			}
+			default: throw bad(`unknown verb ${verb}`);
+		}
+	}
+
+	async function create(body: any): Promise<Plan> {
+		const key = String(body?.key ?? "");
+		if (!/^[\w:.-]{1,120}$/.test(key)) throw bad("key is required (the caller's idempotency key)");
+		const same = all().find((p) => p.key === key);
+		if (same) return same; // the same tool call asking again (replay, wake) gets the same plan
+		const { resolved, summary } = await resolve(String(body?.verb ?? ""), body?.args ?? {});
+		const ttl = Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
+		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb: String(body.verb), args: body.args ?? {},
+			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
+		save(p);
+		await d.logmd(`Agent proposed plan** \`${p.id}\`: ${summary}. Waiting for the owner's approval until ${p.expires.slice(0, 16).replace("T", " ")} UTC.`);
+		return p;
+	}
+
+	function approveOptions(id: string) {
+		const p = load(id);
+		if (p.status !== "pending") throw new d.VerbError(409, `plan ${id} is ${p.status}`);
+		return { plan: p, ...(d.approvalOptions(`approve:${p.id}`) as object) };
+	}
+	async function approve(id: string, assertion: any): Promise<Plan> {
+		const p = load(id);
+		if (p.status !== "pending") throw new d.VerbError(409, `plan ${id} is ${p.status}`);
+		const c = d.verifyApproval(assertion, `approve:${p.id}`); // throws on anything wrong
+		p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: `${c.label} (${c.fingerprint})` }; save(p);
+		await d.logmd(`Owner approved plan** \`${p.id}\` with passkey ${c.fingerprint} (Touch ID): ${p.summary}.`);
+		return p;
+	}
+	async function deny(id: string, reason: unknown): Promise<Plan> {
+		const p = load(id);
+		if (p.status !== "pending") return p; // already decided: denying again changes nothing
+		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: String(reason ?? "").slice(0, 200) || undefined }; save(p);
+		await d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}${p.decision.reason ? ` (${p.decision.reason})` : ""}. Nothing was changed.`);
+		return p;
+	}
+
+	/** Start a detached job: zsh runs the script with its arguments as positional parameters (no shell
+	 *  string is built from the arguments) and writes the exit code to a file when it ends. */
+	function startJob(p: Plan, script: string, args: string[]) {
+		const log = join(dir, `${p.id}.log`), exitFile = join(dir, `${p.id}.exit`);
+		const child = spawn("/bin/zsh", ["-c", 's=$1; shift; zsh "$s" "$@" > "$JOB_LOG" 2>&1; print -r -- $? > "$JOB_EXIT"', "job", join(d.scripts, script), ...args],
+			{ env: { ...d.env, JOB_LOG: log, JOB_EXIT: exitFile }, detached: true, stdio: "ignore" });
+		child.unref();
+		p.job = { pid: child.pid!, started: new Date().toISOString(), log, exitFile };
+		d.lockSetPid(holder(p), child.pid!);
+	}
+
+	async function execute(id: string): Promise<Plan> {
+		const p = load(id);
+		if (["executing", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
+		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
+		const lock = d.lockAcquire(holder(p), p.summary);
+		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
+		p.status = "executing"; save(p);
+		await d.logmd(`Executing plan** \`${p.id}\`: ${p.summary}.`);
+		const r = p.resolved as any;
+		try {
+			switch (p.verb) {
+				case "vm_start": p.result = await d.xoPost(`vms/${r.uuid}/actions/start?sync=true`); break;
+				case "vm_clean_shutdown": p.result = await d.xoPost(`vms/${r.uuid}/actions/clean_shutdown?sync=true`); break;
+				case "vm_clean_reboot": p.result = await d.xoPost(`vms/${r.uuid}/actions/clean_reboot?sync=true`); break;
+				case "snapshot_create": p.result = await d.xoPost(`vms/${r.uuid}/actions/snapshot?sync=true`, { name_label: r.snapshot }); break;
+				case "patch_vm": startJob(p, r.script, [r.vm]); save(p); return p;
+				case "vm_build": {
+					const args = [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), r.network];
+					startJob(p, "new-vm.sh", args); save(p); return p;
+				}
+			}
+			p.status = "done";
+		} catch (e: any) {
+			p.status = "failed"; p.result = { error: d.scrub(String(e?.message ?? e)) };
+		}
+		d.lockRelease(holder(p)); d.invalidate(); save(p);
+		await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}.`);
+		return p;
+	}
+
+	/** Settle jobs: finished (exit file) → done/failed; process gone without an exit code → interrupted. */
+	async function poll() {
+		for (const p of all().filter((x) => x.status === "executing" && x.job)) {
+			const j = p.job!;
+			let alive = true;
+			try { process.kill(j.pid, 0); } catch (e: any) { alive = e.code === "EPERM"; }
+			if (existsSync(j.exitFile)) {
+				j.exit = Number(readFileSync(j.exitFile, "utf8").trim()); j.finished = new Date().toISOString();
+				// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
+				const tail = existsSync(j.log) ? readFileSync(j.log, "utf8").trimEnd().split("\n").slice(-1)[0] ?? "" : "";
+				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK)\b/.test(tail) ? "done" : "failed";
+				p.result = { last_line: d.scrub(tail).slice(0, 300) };
+			} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
+			else continue;
+			d.lockRelease(holder(p)); d.invalidate(); save(p);
+			await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. Exit ${j.exit ?? "none (process gone)"}; job log \`~/.local/share/vmh000-xcpng/plans/${p.id}.log\`.`);
+		}
+	}
+	function jobView(id: string, lines = 40) {
+		const p = load(id);
+		const out = p.job && existsSync(p.job.log) ? readFileSync(p.job.log, "utf8").trimEnd().split("\n").slice(-lines).join("\n") : "";
+		return { id: p.id, status: p.status, summary: p.summary, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : null, result: p.result, output: d.scrub(out) };
+	}
+	const view = (p: Plan) => ({ ...p, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined });
+
+	// Settle at once (jobs that ended or died while the broker was down), then every few seconds.
+	poll().catch(() => {});
+	if (d.pollMs !== 0) setInterval(() => { poll().catch(() => {}); }, d.pollMs ?? 5000).unref();
+	return { create, approveOptions, approve, deny, execute, poll, jobView, get: (id: string) => view(load(id)),
+		list: (status?: string) => all().filter((p) => !status || p.status === status).map(view).sort((a, b) => b.created.localeCompare(a.created)).slice(0, 50) };
+}

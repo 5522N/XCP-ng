@@ -15,7 +15,7 @@
 <main class="login-box stack">
   <div class="label wordmark">vmh000<span class="dot">.</span>agent</div>
   <h1 class="display-md">Sign in from the Mac.</h1>
-  <p class="body-md ink-2">This page has no password box. The agent's token lives in the Mac's Keychain, so sign-in starts there: run the command below in a terminal on this Mac. It opens this page with a one-time code that is valid for two minutes.</p>
+  <p class="body-md ink-2">This page has no password box. The agent's token lives in the Mac's Keychain, so sign-in starts there: run the command below in a terminal on this Mac. It opens this page with a one-time code that is valid for two minutes. Use <code>http://localhost:8470</code>, not 127.0.0.1: passkeys only work on localhost.</p>
   <pre class="code">node projects/vmh000-agent/agent/cli.ts ui</pre>
   <div class="callout note"><span class="label">note</span><div>If you followed a link and still see this page, the code was used already or expired. Run the command again.</div></div>
 </main>

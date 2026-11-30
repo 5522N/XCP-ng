@@ -1,4 +1,4 @@
-// app.js: the vmh000 agent console (PLAN.md phase 4, read-only). No framework, no dependencies.
+// app.js: the vmh000 agent console (PLAN.md phases 4-5). No framework, no dependencies.
 //
 // Data sources (all same-origin; the session cookie authenticates; writes carry X-Requested-With):
 //   /api/conversations                         names → ids (the rail)
@@ -6,6 +6,9 @@
 //                                              and "live" (busy, partial answer, running tools)
 //   POST /api/conversations/<name>/messages    send a message (wait_s 0: the stream shows the answer)
 //   /api/view/<verb>                           broker read verbs for the panels (map, host, backups, log)
+//   /api/approvals, POST …/<plan>/approve-options | approve | deny   (phase 5) plans waiting for the
+//                                              owner; approving runs a WebAuthn ceremony (Touch ID) that the
+//                                              broker verifies; the summary shown is the broker's own text
 // Safety: every string from the server is inserted as text (textContent) or through esc(); the small
 // markdown renderer escapes first and only then adds a fixed set of tags.
 
@@ -99,7 +102,10 @@ function renderLive(live) {
 	const kids = [];
 	if (live.compacting) kids.push(h("div", { class: "tools", text: `↻ compacting the conversation (${live.compacting})` }));
 	if (live.retry) kids.push(h("div", { class: "tools", text: `↻ model request failed, retrying: ${live.retry}` }));
-	if (running.length) kids.push(h("div", { class: "tools", text: running.map((x) => `↻ ${x.name}${x.status ? ` · ${x.status}` : ""}`).join("   ") }));
+	// A parked change tool ("sleeping") is either waiting for the owner (a pending plan is shown above) or polling its job.
+	const what = (x) => x.status === "sleeping" ? (approvals.pending.length ? "waiting for your approval (above)" : "waiting (job running or approval settling)") : x.status;
+	if (running.some((x) => x.status === "sleeping")) renderApprovals();
+	if (running.length) kids.push(h("div", { class: "tools", text: running.map((x) => `↻ ${x.name}${x.status ? ` · ${what(x)}` : ""}`).join("   ") }));
 	kids.push(h("div", { class: "partial" }, live.partial ?? "", h("span", { class: "cursor" })));
 	box.replaceChildren(...kids);
 }
@@ -143,6 +149,7 @@ async function renderStatusTags() {
 	} catch { out.push(h("span", { class: "tag bad", title: "the broker or Xen Orchestra did not answer", text: "broker · unreachable" })); }
 	try { const l = await view("lock"); out.push(h("span", { class: l.held ? "tag live" : "tag muted", text: l.held ? `lock · ${l.patch_run ? "patch run" : l.info?.holder ?? "held"}` : "lock · free" })); } catch {}
 	tags.replaceChildren(...out);
+	renderApprovals();
 }
 
 function kv(k, v) { return h("div", { class: "kv" }, h("span", { text: k }), h("span", { class: "num", text: v })); }
@@ -198,9 +205,86 @@ async function openVm(name) {
 		h("div", { class: "section-label", text: `snapshots · ${v.snapshots.length}` }),
 		v.snapshots.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "name" }), h("th", { text: "taken" }))),
 			h("tbody", {}, v.snapshots.map((s) => h("tr", {}, h("td", { text: s.name }), h("td", { class: "mono", text: fmtDate(s.taken) }))))) : h("div", { class: "hint", text: "none" }),
-		h("div", { class: "hint", text: "Read only for now: start, stop, snapshot and build arrive in phase 5, behind your approval." }));
+		h("div", { class: "hint", text: "To change this VM, ask the agent (start, shut down, reboot, snapshot, patch). Each change waits for your Touch ID approval here." }));
 	$("#vm-dialog").hidden = false; $("#vm-dialog-close").focus();
 }
+
+// ---- approvals (phase 5) ---------------------------------------------------------------------------
+// The broker issues the challenge (bound to this plan), verifies the signature and records the decision;
+// this page only runs navigator.credentials and relays. Deny needs no passkey.
+const approvals = { pending: [], busy: new Set() };
+const b64uToBuf = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0)).buffer;
+const bufToB64u = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const left = (iso) => {
+	const s = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
+	return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
+};
+const VERB_LABEL = { vm_start: "start vm", vm_clean_shutdown: "shut down vm", vm_clean_reboot: "reboot vm", snapshot_create: "snapshot", patch_vm: "patch vm", vm_build: "build vm" };
+
+async function decide(p, kind, card) {
+	const out = $(".outcome", card);
+	approvals.busy.add(p.id);
+	$$("button", card).forEach((b) => { b.disabled = true; });
+	try {
+		if (kind === "approve") {
+			if (!window.PublicKeyCredential) throw new Error("this browser has no WebAuthn; use Chrome or Safari on this Mac at http://localhost:8470");
+			const o = await api(`/api/approvals/${p.id}/approve-options`, { method: "POST", body: "{}" });
+			out.className = "outcome"; out.textContent = "Touch ID…";
+			const pk = o.publicKey;
+			const cred = await navigator.credentials.get({ publicKey: { ...pk, challenge: b64uToBuf(pk.challenge), allowCredentials: pk.allowCredentials.map((c) => ({ ...c, id: b64uToBuf(c.id) })) } });
+			const assertion = { id: cred.id, clientDataJSON: bufToB64u(cred.response.clientDataJSON), authenticatorData: bufToB64u(cred.response.authenticatorData), signature: bufToB64u(cred.response.signature) };
+			const r = await api(`/api/approvals/${p.id}/approve`, { method: "POST", body: JSON.stringify({ assertion }) });
+			out.textContent = `Approved (${r.plan.status}). The agent runs it now and reports in the conversation.`;
+		} else {
+			const r = await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "denied in the console" }) });
+			out.textContent = `Denied (${r.plan.status}). Nothing was changed.`;
+		}
+		setTimeout(renderApprovals, 1500);
+	} catch (e) {
+		out.className = "outcome error";
+		out.textContent = e.name === "NotAllowedError" ? "Touch ID was cancelled or timed out: nothing was approved. Try again, or deny." : `Not done: ${e.message}`;
+		$$("button", card).forEach((b) => { b.disabled = false; });
+	} finally { approvals.busy.delete(p.id); }
+}
+
+function planCard(p) {
+	const rows = [["action", VERB_LABEL[p.verb] ?? p.verb], ...Object.entries(p.resolved ?? {}).map(([k, v]) => [k, String(v)]),
+		["requested", fmtDate(p.created)], ["plan", p.id]];
+	const card = h("article", { class: "plan", "data-plan": p.id },
+		h("span", { class: "label", text: "| approval needed" }),
+		h("div", { class: "summary", text: p.summary }),
+		h("dl", {}, rows.map(([k, v]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: v })))),
+		h("div", { class: "row" },
+			h("button", { class: "btn primary", onclick: () => decide(p, "approve", card) }, "approve with touch id"),
+			h("button", { class: "btn", onclick: () => decide(p, "deny", card) }, "deny"),
+			h("span", { class: "hint" }, "expires in ", h("span", { class: "countdown", "data-expires": p.expires, text: left(p.expires) }), " · the agent's conversation waits until you decide")),
+		h("div", { class: "outcome", role: "status" }));
+	return card;
+}
+
+async function renderApprovals() {
+	let a;
+	try { a = await api("/api/approvals"); } catch { return; }
+	approvals.pending = a.pending;
+	const box = $("#approvals");
+	// Keep cards that are mid-ceremony; rebuild the rest from the broker's list.
+	const keep = new Map($$(".plan", box).filter((c) => approvals.busy.has(c.dataset.plan)).map((c) => [c.dataset.plan, c]));
+	const cards = a.pending.map((p) => keep.get(p.id) ?? planCard(p));
+	const statusTag = (s) => h("span", { class: `tag ${s === "done" ? "" : s === "failed" || s === "interrupted" ? "bad" : "muted"}`, text: s });
+	const recent = a.recent.length ? h("details", { class: "recent-plans" }, h("summary", { text: `recent decisions · ${a.recent.length}` }),
+		h("table", { class: "table" }, h("tbody", {}, a.recent.map((p) => h("tr", {}, h("td", {}, statusTag(p.status)), h("td", { text: p.summary }), h("td", { class: "mono", text: fmtDate(p.decision?.at ?? p.created) })))))) : null;
+	const open = $(".recent-plans", box)?.open;
+	box.replaceChildren(...cards, ...(recent ? [recent] : []));
+	if (open && recent) recent.open = true;
+	box.hidden = !cards.length && !recent;
+	const tag = $("#approval-tag");
+	if (a.pending.length) {
+		const t = tag ?? h("button", { id: "approval-tag", class: "tag warn", onclick: () => $("#approvals").scrollIntoView() });
+		t.textContent = `approvals · ${a.pending.length}`;
+		if (!tag) $("#status-tags").prepend(t);
+	} else tag?.remove();
+}
+setInterval(() => $$("#approvals .countdown").forEach((el) => { el.textContent = left(el.dataset.expires); }), 1000);
 
 async function renderHost() {
 	const [host, srs, health, patch] = await Promise.all([view("host"), view("srs"), panelCache.health ? Promise.resolve(panelCache.health) : view("health"), view("patch-status")]);
@@ -287,6 +371,7 @@ showTab(tab);
 renderStatusTags(); renderHostMini().catch(() => {});
 // Polling pauses while the tab is hidden; health is cached for 5 minutes by the agent anyway.
 setInterval(() => { if (!document.hidden) renderStatusTags(); }, 120_000);
+setInterval(() => { if (!document.hidden) renderApprovals(); }, 5_000); // a local file read at the broker: cheap
 setInterval(() => { if (!document.hidden) renderHostMini().catch(() => {}); }, 60_000);
 setInterval(() => { if (!document.hidden && tab !== "log") refreshTab(); }, 60_000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) { renderStatusTags(); refreshTab(); } });
