@@ -142,8 +142,9 @@ def site_patterns(root: str) -> list[tuple[str, re.Pattern]]:
             v = v[1:-1]
         for word in v.split():
             if re.fullmatch(r"\d{1,3}(\.\d{1,3}){1,2}", word):
-                # A partial prefix (192.0.2 or 10.66): match it followed by a dot, as the start of a dotted run.
-                rx = rf"(?<![\d.]){re.escape(word)}\."
+                # A partial prefix (two or three octets): match it alone or as the start of a dotted run, but not
+                # inside a longer number (so a prefix "a.b" does not match "a.bc").
+                rx = rf"(?<![\d.]){re.escape(word)}(?!\d)"
             elif re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", word):
                 rx = rf"(?<![\d.]){re.escape(word)}(?![\d]|\.\d)"
             else:
