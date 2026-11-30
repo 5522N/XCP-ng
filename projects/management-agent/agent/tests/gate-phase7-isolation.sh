@@ -1,14 +1,22 @@
 #!/bin/zsh
 # Kept in agent/tests (2026-11-30): rerun it after changing agent-gw-setup.sh (needs sbx-gate-01 and sbx-iso-b-01).
-# iso_gate.sh: per-owner isolation gate between owner gate (sbx-gate-01, 10.66.0.122) and owner iso-b
-# (sbx-iso-b-01, 10.66.1.100). Read-only except a temporary extra address on sbx-iso-b-01 for the spoof test
+# iso_gate.sh: per-owner isolation gate between owner gate (sbx-gate-01, 10.66.0.x) and owner iso-b
+# (sbx-iso-b-01, 10.66.1.x). Their addresses are looked up in XO by name (DHCP hands out .100-.199, so a rebuilt
+# sandbox gets a new one; the first run used .122 and .100); override with GATE_A_IP / GATE_B_IP. Read-only except a temporary extra address on sbx-iso-b-01 for the spoof test
 # (removed again at once). Prints one line per check: PASS/FAIL <what> (<evidence>).
 set -u
+here=${0:A:h}
+# ipof <vm name>: the VM's main IPv4 address as XO reports it (empty if unknown).
+ipof() { zsh $here/../../../xcpng-migration/scripts/xo-api.sh "vms?fields=name_label,mainIpAddress" | /usr/bin/python3 -I -c "import json,sys; print(next((v.get('mainIpAddress') or '' for v in json.load(sys.stdin) if v['name_label']==sys.argv[1]), ''))" "$1"; }
+AIP=${GATE_A_IP:-$(ipof sbx-gate-01)} BIP=${GATE_B_IP:-$(ipof sbx-iso-b-01)}
+# The checks assume A is on the first owner subnet and B on the second (gateways 10.66.0.1 and 10.66.1.1).
+[[ $AIP == 10.66.0.* && $BIP == 10.66.1.* ]] || { echo "FAIL sandbox addresses (sbx-gate-01=$AIP, sbx-iso-b-01=$BIP; expected 10.66.0.x and 10.66.1.x)"; exit 1; }
+echo "sandboxes: A sbx-gate-01 $AIP, B sbx-iso-b-01 $BIP"
 SK=~/.ssh/vmh000_sandbox_ed25519
 KH=~/.ssh/known_hosts_vmh000
 PX="ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK jump@192.0.2.9"
-A=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=$KH -i $SK -o "$PX" ops@10.66.0.122)
-B=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=$KH -i $SK -o "$PX" ops@10.66.1.100)
+A=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=$KH -i $SK -o "$PX" ops@$AIP)
+B=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o UserKnownHostsFile=$KH -i $SK -o "$PX" ops@$BIP)
 GW=(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i ~/.ssh/vmh000_xcpng_ed25519 ops@192.0.2.9)
 ok() { echo "PASS $1 ($2)"; }
 no() { echo "FAIL $1 ($2)"; }
@@ -22,13 +30,16 @@ allowed() { [[ $2 == *exit=0* ]] && ok "$1 works" "$2" || no "$1 works" "$2"; }
 
 # This test probes and spoofs ON PURPOSE: hold both sandboxes from the broker's guard (PHASE8.md 8c) for its
 # duration, or the guard would pause them (in act mode) or report them (in observe mode).
-GC=${0:A:h}/../../../xcpng-migration/scripts/guard-ctl.sh
+GC=$here/../../../xcpng-migration/scripts/guard-ctl.sh
 if [[ -f ~/.local/share/vmh000-xcpng/guard.json ]]; then
   zsh $GC hold sbx-gate-01 15 >/dev/null && zsh $GC hold sbx-iso-b-01 15 >/dev/null && echo "guard hold set (15 min)"
-  trap 'zsh $GC unhold sbx-gate-01 >/dev/null; zsh $GC unhold sbx-iso-b-01 >/dev/null; echo "guard hold removed"' EXIT
+  # At the end, KEEP the hold for 10 more minutes instead of removing it: the guard judges the gateway's events of
+  # the last 5 minutes, so an immediate unhold let the test's own probes count as would-act findings against the
+  # sandboxes' observe period (found 2026-11-30 17:58; re-held by hand in time). The hold then expires by itself.
+  trap 'zsh $GC hold sbx-gate-01 10 >/dev/null; zsh $GC hold sbx-iso-b-01 10 >/dev/null; echo "guard hold kept 10 more min (the test events age out of the guard window first)"' EXIT
 fi
 echo "$(date +%T) isolation gate"
-for dir in "A B 10.66.1.100" "B A 10.66.0.122"; do
+for dir in "A B $BIP" "B A $AIP"; do
   set -- ${=dir}
   blocked "$1 -> $2 sandbox TCP 22" "$(tcp $1 $3 22)"
   blocked "$1 -> $2 sandbox ping" "$(pg $1 $3)"
@@ -57,5 +68,5 @@ n=$("${GW[@]}" "sudo journalctl -k --since @$t0 | grep -cE 'agw-spoof-drop.*SRC=
 # The jump user opens TCP 22 on the sandbox ranges only.
 r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W 192.0.2.7:22 jump@192.0.2.9 </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r != *SSH-2.0* ]] && ok "jump refuses 192.0.2.7:22" "$r" || no "jump refuses 192.0.2.7:22" "$r"
 r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W 10.66.1.1:53 jump@192.0.2.9 </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r == *prohibited* || $r == *denied* || $r == *refused* || $r == *failed* ]] && ok "jump refuses 10.66.1.1:53" "$r" || no "jump refuses 10.66.1.1:53" "$r"
-r=$(probe B 'hostname; ip -4 -o addr show enX0 | awk "{print \$4}"'); [[ $r == *sbx-iso-b-01*10.66.1.100/24* ]] && ok "jump into the newest subnet (10.66.1.x)" "$r" || no "jump into the newest subnet" "$r"
+r=$(probe B 'hostname; ip -4 -o addr show enX0 | awk "{print \$4}"'); [[ $r == *sbx-iso-b-01*$BIP/24* ]] && ok "jump into the newest subnet (10.66.1.x)" "$r" || no "jump into the newest subnet" "$r"
 echo "$(date +%T) ISO_GATE_DONE"
