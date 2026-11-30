@@ -22,7 +22,12 @@ modified or renamed file. Files are sorted into three kinds:
        a. an IPv4 address is refused unless it is a generic constant that names no site (GENERIC_NETS below:
           masks, loopback, the RFC 5737 documentation ranges, the range bases used in firewall rules, link-local,
           two public resolvers) or lies in a range reserved for self-test fixtures (TEST_NETS);
-       b. if the local site.conf exists, every value in it is refused too: its addresses, its partial prefixes
+       b. a MAC address (six hex pairs joined by ":" or "-", any case) is refused unless it is a placeholder that
+          names no device (GENERIC_MACS below: the block 02:00:00:00:00:xx kept for this repo's fixtures and
+          examples, the RFC 7042 documentation blocks 00:00:5e:00:53:xx and 01:00:5e:90:10:xx, all-zero and
+          broadcast). Added 2026-11-30 at the owner's request: a guest's real MAC sat in a script unnoticed,
+          because rule c only knows the host's MAC;
+       c. if the local site.conf exists, every value in it is refused too: its addresses, its partial prefixes
           written as text (the first two or three octets of a subnet followed by a dot, which rule a misses), the host's MAC, the domain and
           the guest VM names (SITE_HOST_NAME is exempt: "vmh000" is also the prefix of artefact names such as the
           Keychain service and the SSH key files). These are matched as whole words, case-insensitively.
@@ -71,12 +76,22 @@ GENERIC_NETS = [ipaddress.ip_network(n) for n in (
 )]
 # The bases of the private and special ranges, as written in firewall rules (10.0.0.0/8 and so on): exact matches only.
 RANGE_BASES = {"10.0.0.0", "172.16.0.0", "192.168.0.0", "100.64.0.0", "169.254.0.0", "224.0.0.0", "240.0.0.0"}
+# MAC addresses in code that name no device (rule 2b): matched by their first five bytes (lower case, ":").
+#   02:00:00:00:00   locally administered placeholder block for this repo's fixtures and examples
+#   00:00:5e:00:53   RFC 7042 documentation block (unicast)
+#   01:00:5e:90:10   RFC 7042 documentation block (multicast)
+GENERIC_MAC_PREFIXES = ("02:00:00:00:00", "00:00:5e:00:53", "01:00:5e:90:10")
+GENERIC_MACS = {"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"}  # unset and broadcast
+# Six hex pairs joined by ":" or "-" (one separator throughout), not part of a longer hex run (an IPv6 address,
+# a UUID or a hash).
+MAC = re.compile(r"(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9A-Fa-f]{2}){4}(?![0-9A-Fa-f:-]|\.[0-9A-Fa-f])")
+
 # Private ranges reserved for self-test fixtures that need a PRIVATE address (the guard classifies by range):
-# never use them for a real network. Rule 2b still refuses them if a site's site.conf ever uses them.
+# never use them for a real network. Rule 2c still refuses them if a site's site.conf ever uses them.
 TEST_NETS = [ipaddress.ip_network(n) for n in ("10.99.0.0/16", "172.16.5.0/24", "192.168.50.0/24")]
 
 SITE_CONF = "projects/xcpng-migration/site.conf"
-SITE_ADDR_KEYS_EXEMPT = {"SITE_HOST_NAME"}  # see rule 2b in the docstring
+SITE_ADDR_KEYS_EXEMPT = {"SITE_HOST_NAME"}  # see rule 2c in the docstring
 
 
 def git(*args: str) -> bytes:
@@ -125,8 +140,14 @@ def generic(addr: str) -> bool:
     return any(ip in n for n in GENERIC_NETS) or any(ip in n for n in TEST_NETS)
 
 
+def generic_mac(mac: str) -> bool:
+    """True when a MAC in code names no device (rule 2b)."""
+    m = mac.lower().replace("-", ":")
+    return m in GENERIC_MACS or m.startswith(GENERIC_MAC_PREFIXES)
+
+
 def site_patterns(root: str) -> list[tuple[str, re.Pattern]]:
-    """Rule 2b: (label, regex) for every value in the local site.conf; empty when there is none (a fresh clone)."""
+    """Rule 2c: (label, regex) for every value in the local site.conf; empty when there is none (a fresh clone)."""
     path = os.path.join(root, SITE_CONF)
     try:
         lines = open(path, encoding="utf-8").read().splitlines()
@@ -171,6 +192,9 @@ def check_file(path: str, data: bytes, site: list[tuple[str, re.Pattern]], findi
         for m in IPV4.finditer(line):
             if not generic(m.group(0)):
                 findings.append(f"{path}:{n}: {m.group(0)} (address in code: read it from site.conf, or use 192.0.2.x in examples)")
+        for m in MAC.finditer(line):
+            if not generic_mac(m.group(0)):
+                findings.append(f"{path}:{n}: {m.group(0)} (MAC in code: read it from config, or use 02:00:00:00:00:xx in fixtures and examples)")
         for label, rx in site:
             for m in rx.finditer(line):
                 findings.append(f"{path}:{n}: {m.group(0)} ({label}: read it from site.conf instead)")

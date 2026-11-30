@@ -14,7 +14,7 @@
 set -u
 MAC=${LINUX_PREP_MAC:-}
 # Refuse to run without a well-formed MAC: a wrong one would tie the network profile to no NIC.
-[[ $MAC =~ ^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$ ]] || { echo "set LINUX_PREP_MAC to the guest NIC's MAC (aa:bb:cc:dd:ee:ff)"; exit 2; }
+[[ $MAC =~ ^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$ ]] || { echo "set LINUX_PREP_MAC to the guest NIC's MAC (six hex pairs joined by colons)"; exit 2; }
 echo "### 1. dracut: add Xen drivers"
 cat > /etc/dracut.conf.d/90-xen-migration.conf <<'EOF'
 # Added 2026-11-29 for the ESXi -> XCP-ng migration (vmh000): Xen PV disk and network drivers

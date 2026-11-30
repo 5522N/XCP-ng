@@ -57,7 +57,7 @@ if [ -z "$v" ]; then
     [ "$d" -ge 1 ] && [ "$d" -le 15 ] && case "$used" in *" $d "*) ;; *) dev=$d; break ;; esac
   done
   [ -n "$dev" ] || { echo "FAIL agent-gw has no free NIC device (at most 15 owners)"; exit 1; }
-  # An explicit, locally administered MAC: `mac=random` gave c6:c6:c6:c6:c6:c6 here (2026-11-30).
+  # An explicit, locally administered MAC: `mac=random` gave a MAC whose six bytes were all 0xc6 here (2026-11-30).
   m=$(printf "02:%02x:%02x:%02x:%02x:%02x" $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))
   v=$(xe vif-create vm-uuid=$gw network-uuid=$net device=$dev mac=$m) && xe vif-plug uuid=$v || { echo "FAIL vif"; exit 1; }
   echo "agent-gw NIC $dev on $name ($m)"

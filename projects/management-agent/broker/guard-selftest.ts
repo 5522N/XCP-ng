@@ -46,7 +46,7 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	const scan = [22, 80, 443, 8080, 3389].map((p, i) => lan(T0 + i, mac.b, "enX2", "10.99.1.100", "10.99.1.1", "TCP", p, "in-drop")).join("\n");
 	const g5 = gwRules(parseGwLog(scan), inv, (T0 + 10) * 1000, th, addr);
 	check("guard G5: a port scan of the own gateway is G5, not G1", g5.length === 1 && g5[0].rule === "G5" && g5[0].vm === "sbx-b");
-	const unknown = Array.from({ length: 4 }, (_, i) => lan(T0 + i, "02:de:ad:be:ef:00", "enX1", "10.99.0.150", `172.16.5.${20 + i}`, "TCP", 22)).join("\n");
+	const unknown = Array.from({ length: 4 }, (_, i) => lan(T0 + i, "02:00:00:00:00:de", "enX1", "10.99.0.150", `172.16.5.${20 + i}`, "TCP", 22)).join("\n");
 	const un = gwRules(parseGwLog(unknown), inv, (T0 + 10) * 1000, th, addr);
 	check("guard G1: a MAC unknown to XAPI is reported without a VM", un.length === 1 && un[0].uuid === undefined && /unknown sender/.test(un[0].vm));
 
