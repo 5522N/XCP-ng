@@ -138,7 +138,8 @@ The floorplan also walks through the system's main jobs step by step. Here is a 
 
 > **Explore the full map:** [`blueprints/vmh000-home-lab-and-its-management-agent-map.html`](blueprints/vmh000-home-lab-and-its-management-agent-map.html)
 > is a self-contained copy of the map. Open it in a browser to click through every part, file and flow. It
-> works offline, but it is local only (git-ignored), because it quotes script comments that contain addresses.
+> works offline, and is local only (git-ignored). The map copies each script's header comment, and some of those name
+> addresses, so `projects/floorplan/mask-ips.mjs` masks them before every build or export.
 >
 > These diagrams come from a Floorplan map of `projects/` (the Claude Code `floorplan` plugin; the live version is in
 > `projects/floorplan/`, also kept out of git). In Claude Code, ask to "update the floorplan" after changing code, then
