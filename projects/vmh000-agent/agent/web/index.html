@@ -1,0 +1,78 @@
+<!doctype html>
+<!-- index.html: the vmh000 management agent console (PLAN.md phase 4, read-only).
+     Intersect app layout (ui_kits/app): top bar, conversation rail, chat, and a right-hand panel with
+     the VM map, host, backups and log. All behaviour is in app.js; all styling in app.css and the
+     Intersect tokens (no inline styles or scripts: the Content-Security-Policy forbids them). -->
+<html lang="en-GB" data-theme="dark" data-density="compact">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vmh000 agent</title>
+<link rel="stylesheet" href="/intersect/fonts.css"><link rel="stylesheet" href="/intersect/colors.css">
+<link rel="stylesheet" href="/intersect/typography.css"><link rel="stylesheet" href="/intersect/spacing.css">
+<link rel="stylesheet" href="/intersect/base.css"><link rel="stylesheet" href="/intersect/components.css">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body class="console">
+<header class="top">
+  <span class="label wordmark">vmh000<span class="dot">.</span>agent</span>
+  <span class="label muted hide-narrow">| management agent · read only</span>
+  <div class="grow"></div>
+  <div class="row tight" id="status-tags" aria-live="polite"></div>
+  <div class="seg hide-narrow" role="group" aria-label="Density">
+    <button class="seg-opt active" data-density="compact">compact</button><button class="seg-opt" data-density="default">default</button>
+  </div>
+  <button class="btn ghost icon" id="theme" aria-label="Toggle light or dark theme">◐</button>
+  <button class="btn ghost" id="logout">sign out</button>
+</header>
+
+<aside class="side">
+  <section>
+    <div class="section-label">conversations</div>
+    <nav class="conv-list" id="conv-list" aria-label="Conversations"></nav>
+    <form class="new-conv" id="new-conv">
+      <label class="hint" for="new-conv-name">new conversation</label>
+      <div class="row tight"><input class="input" id="new-conv-name" placeholder="lab-03-setup" pattern="[a-z0-9][a-z0-9-]{0,40}" autocomplete="off"><button class="btn icon" aria-label="Create conversation">+</button></div>
+    </form>
+  </section>
+  <section>
+    <div class="section-label">host</div>
+    <div class="stack mini" id="host-mini"><span class="hint">loading…</span></div>
+  </section>
+</aside>
+
+<main class="chat">
+  <div class="chat-head">
+    <span class="title-sm" id="conv-title">ops</span>
+    <span id="run-state" class="tag muted">idle</span>
+  </div>
+  <div class="transcript" id="transcript" aria-live="polite"></div>
+  <div class="live" id="live" hidden></div>
+  <form class="composer" id="composer">
+    <label class="sr-only" for="prompt">Message to the agent</label>
+    <textarea class="input" id="prompt" rows="3" placeholder="Ask about vmh000: VMs, health, storage, backups, patching…"></textarea>
+    <div class="row composer-bar"><span class="hint">enter sends · shift+enter new line · the agent can only read for now</span><div class="grow"></div><button class="btn accent" id="send">send <span class="kbd">[⏎]</span></button></div>
+  </form>
+</main>
+
+<aside class="panel">
+  <nav class="tabs" aria-label="Panels">
+    <button class="nav-item active" data-tab="map">map <span class="kbd">[M]</span></button>
+    <button class="nav-item" data-tab="host">host <span class="kbd">[H]</span></button>
+    <button class="nav-item" data-tab="backups">backups <span class="kbd">[B]</span></button>
+    <button class="nav-item" data-tab="log">log <span class="kbd">[L]</span></button>
+  </nav>
+  <section class="tab-body" id="tab-map"></section>
+  <section class="tab-body" id="tab-host" hidden></section>
+  <section class="tab-body" id="tab-backups" hidden></section>
+  <section class="tab-body" id="tab-log" hidden></section>
+</aside>
+
+<div class="dialog-backdrop" id="vm-dialog" hidden>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="vm-dialog-title">
+    <div class="dialog-body" id="vm-dialog-body"></div>
+    <div class="dialog-actions"><button class="btn" id="vm-dialog-close">close <span class="kbd">[esc]</span></button></div>
+  </div>
+</div>
+</body>
+</html>

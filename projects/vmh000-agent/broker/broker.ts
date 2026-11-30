@@ -185,8 +185,16 @@ const GiB = (b: number) => Math.round((b / 2 ** 30) * 10) / 10;
 
 async function vms() {
 	return cached("vms", 10_000, async () => {
-		const list = await xo("vms?fields=uuid,name_label,power_state,mainIpAddress,os_version,CPUs,memory,tags");
+		// VIFs say which network each VM is plugged into (for the UI's map); snapshot VIFs are left out
+		// because they belong to snapshot objects, not to VMs in this list.
+		const [list, vifs, nets] = await Promise.all([
+			xo("vms?fields=uuid,name_label,power_state,mainIpAddress,os_version,CPUs,memory,tags"),
+			xo("vifs?fields=$VM,$network,device"), xo("networks?fields=uuid,name_label")]);
+		const netName = new Map((nets as any[]).map((n) => [n.uuid, n.name_label]));
+		const netsOf = (uuid: string) => (vifs as any[]).filter((f) => f.$VM === uuid).sort((a, b) => Number(a.device) - Number(b.device))
+			.map((f) => ({ device: Number(f.device), network: netName.get(f.$network) ?? f.$network, network_uuid: f.$network }));
 		return (list as any[]).map((v) => ({
+			networks: netsOf(v.uuid),
 			name: v.name_label, uuid: v.uuid, power_state: v.power_state, ip: v.mainIpAddress ?? null,
 			// Windows guests without the management agent report an empty os_version: fall back to the
 			// os:<name> tag the builder and the owner set, and say where the value came from.

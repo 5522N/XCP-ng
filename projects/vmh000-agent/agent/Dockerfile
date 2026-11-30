@@ -1,4 +1,4 @@
-# Dockerfile: the vmh000 management agent (PLAN.md phase 3).
+# Dockerfile: the vmh000 management agent (PLAN.md phases 3-4: agent, API and web console).
 # Node 24 runs the TypeScript sources directly (type stripping), so there is no build step.
 # The container holds no vmh000 credentials: it reaches the host only through the broker on the Mac
 # (host.docker.internal:8471) with its bearer token, mounted by Compose as /run/secrets/broker_token.
@@ -13,6 +13,7 @@ COPY package.json package-lock.json ./
 # --ignore-scripts: no install scripts run from the dependency tree (pinned 1.7.0 pi packages).
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY src ./src
+COPY web ./web
 
 # The Harness store lives on the named volume mounted at /data; create it owned by the unprivileged user
 # so a fresh volume inherits that ownership.

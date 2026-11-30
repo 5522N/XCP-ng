@@ -1,0 +1,9 @@
+/* Intersect fonts, served by the agent itself (no Google Fonts request: the page loads nothing from
+   outside, and its Content-Security-Policy allows only 'self'). Variable fonts copied from the
+   intersect-design skill (fonts/, OFL); only the upright styles are used by this UI. */
+@font-face { font-family: "Instrument Sans"; src: url("../fonts/InstrumentSans-var.ttf") format("truetype"); font-weight: 400 700; font-stretch: 75% 100%; font-style: normal; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("../fonts/JetBrainsMono-var.ttf") format("truetype"); font-weight: 300 800; font-style: normal; font-display: swap; }
+:root {
+  --font-sans: "Instrument Sans", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+}

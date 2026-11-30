@@ -1,0 +1,207 @@
+// ui.ts: everything the web interface needs from the agent's HTTP server (PLAN.md phase 4, read-only).
+//
+//   Login       The browser never sees AGENT_API_TOKEN. `node cli.ts ui` (on the Mac, which can read the
+//               Keychain) asks POST /api/ui/login-code for a one-time code (2 min), then opens
+//               /login?code=… ; the agent swaps it for a random session id in an HttpOnly, SameSite=Strict
+//               cookie (30 days). Only a SHA-256 of each session id is stored, in a durable Session
+//               document, so sessions survive restarts and a copy of the store cannot be replayed.
+//               State-changing requests made with the cookie must also carry the header
+//               "X-Requested-With: vmh000-ui" (a page on another origin cannot set it without CORS).
+//   Static      /, /app.js, /app.css, /intersect/*.css, /fonts/*.ttf from web/ (whitelisted names only),
+//               with a strict Content-Security-Policy: the page loads nothing from outside the agent.
+//   Views       GET /api/view/<verb> proxies the broker's read verbs (vms, host, srs, networks, health,
+//               backups, patch-status, log, lock), scrubbed again on the way out.
+//   Stream      GET /api/conversations/<name>/stream?after=<entryId> is a Server-Sent Events stream fed by
+//               pi-durable's conversation.watch(): new transcript entries and a summary of the live run
+//               (busy, partial answer, running tools, why a run failed).
+import { createHash, randomBytes } from "node:crypto";
+import { readFileSync, existsSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { defineDoc } from "@earendil-works/pi-durable";
+import { brokerGet, type BrokerConfig } from "./skills.ts";
+import { scrubAll } from "./scrub.ts";
+
+const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
+const SESSION_DAYS = 30;
+const COOKIE = "vmh_session";
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+
+const Sessions = defineDoc<{ byHash: Record<string, number> }>({
+	kind: "vmh000.ui-sessions", version: 1, scope: "session", history: "latest",
+	initial: () => ({ byHash: {} }), checkpointWhen: () => true,
+} as any);
+
+const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".ttf": "font/ttf", ".svg": "image/svg+xml" };
+const SECURITY_HEADERS = {
+	"content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+	"x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-frame-options": "DENY",
+};
+const STATIC = /^\/(app\.js|app\.css|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
+const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock"]);
+
+type Deps = {
+	harness: any; context: any; broker: BrokerConfig; log: (m: string) => void;
+	conversationByName: (name: string, create: boolean) => Promise<any>;
+	simplify: (e: any) => any; textOf: (c: any) => string;
+};
+
+export function createUi(d: Deps) {
+	const { harness, context } = d;
+	const codes = new Map<string, number>(); // one-time login codes → expiry (memory only, 2 minutes)
+	// View cache: every open console tab polls, and an uncached `health` runs SSH checks on dom0 and xo.
+	// Health is kept 5 minutes (the agent's own host_health tool still runs fresh checks on request);
+	// everything else 10 s.
+	const viewCache = new Map<string, { at: number; body: unknown }>();
+	const VIEW_TTL: Record<string, number> = { health: 300_000 };
+
+	const cookieOf = (req: IncomingMessage) => {
+		const m = String(req.headers.cookie ?? "").match(new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]{20,100})`));
+		return m?.[1];
+	};
+	/** True when the request carries a live session cookie. */
+	async function hasSession(req: IncomingMessage): Promise<boolean> {
+		const id = cookieOf(req);
+		if (!id) return false;
+		const doc = (await harness.snapshot(Sessions as any, context)) as any;
+		const exp = doc?.byHash && Object.hasOwn(doc.byHash, sha(id)) ? doc.byHash[sha(id)] : undefined;
+		return typeof exp === "number" && exp > Date.now();
+	}
+	/** Cookie-authenticated requests that change something must carry the custom header (CSRF guard). */
+	const csrfOk = (req: IncomingMessage) => req.method === "GET" || req.headers["x-requested-with"] === "vmh000-ui";
+
+	function sendFile(res: ServerResponse, rel: string) {
+		const file = join(WEB_DIR, rel);
+		if (!file.startsWith(WEB_DIR) || !existsSync(file)) { res.writeHead(404, SECURITY_HEADERS); return res.end("not found"); }
+		const ext = rel.slice(rel.lastIndexOf("."));
+		res.writeHead(200, { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": ext === ".ttf" ? "max-age=86400" : "no-cache", ...SECURITY_HEADERS });
+		res.end(readFileSync(file));
+	}
+	const json = (res: ServerResponse, status: number, body: unknown) => {
+		res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...SECURITY_HEADERS });
+		res.end(scrubAll(JSON.stringify(body)));
+	};
+
+	/** Summary of pi-durable's live run document ("pi.live", type LiveState in harness/live.d.ts, 1.7.0):
+	 *  run (present while a run works), generation.message (the partial answer), generation.retry,
+	 *  tools[] (slots: name, status pending|running|sleeping|waiting|done), compactions[], runFailure. */
+	function liveSummary(live: any) {
+		if (!live) return { busy: false };
+		const gen = live.generation;
+		const tools = (Array.isArray(live.tools) ? live.tools : []).filter((t: any) => t?.status !== "done")
+			.map((t: any) => ({ name: t.name, status: t.status }));
+		const compaction = Array.isArray(live.compactions) && live.compactions.length ? live.compactions[0] : undefined;
+		return {
+			busy: !!live.run,
+			partial: gen?.message ? d.textOf(gen.message.content) : "",
+			tools,
+			retry: gen?.retry ? String(gen.retry.error ?? "").slice(0, 160) : undefined,
+			compacting: compaction ? `${compaction.trigger}${compaction.blocking ? ", blocking" : ""}` : undefined,
+			failure: live.runFailure ? `${live.runFailure.reason}${live.runFailure.detail ? `: ${String(live.runFailure.detail).slice(0, 160)}` : ""}` : undefined,
+		};
+	}
+
+	/** Handle a UI route; returns true when it did. `apiAuthed` = valid bearer token. */
+	async function handle(req: IncomingMessage, res: ServerResponse, url: URL, apiAuthed: boolean): Promise<boolean> {
+		const p = url.pathname;
+		// ---- one-time login code: bearer token only (the CLI on the Mac), never the cookie
+		if (req.method === "POST" && p === "/api/ui/login-code") {
+			if (!apiAuthed) { json(res, 401, { error: "bearer token required" }); return true; }
+			const code = randomBytes(18).toString("base64url");
+			codes.set(code, Date.now() + 120_000);
+			d.log("ui: login code issued (valid 2 min, one use)");
+			json(res, 200, { code, expires_in_s: 120, url: `/login?code=${code}` });
+			return true;
+		}
+		// ---- swap the code for a session cookie
+		if (req.method === "GET" && p === "/login") {
+			const code = url.searchParams.get("code") ?? "";
+			const exp = codes.get(code);
+			codes.delete(code);
+			if (!exp || exp < Date.now()) { sendFile(res, "login.html"); return true; }
+			const id = randomBytes(32).toString("base64url");
+			const until = Date.now() + SESSION_DAYS * 86400_000;
+			await harness.commit(async (tx: any) => {
+				const doc = await tx.doc(Sessions);
+				for (const [h, e] of Object.entries(doc.byHash)) if ((e as number) < Date.now()) delete doc.byHash[h]; // prune expired
+				doc.byHash[sha(id)] = until;
+			}, context);
+			d.log("ui: session created (30 days)");
+			res.writeHead(303, { location: "/", "set-cookie": `${COOKIE}=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_DAYS * 86400}`, ...SECURITY_HEADERS });
+			res.end();
+			return true;
+		}
+		if (req.method === "POST" && p === "/api/ui/logout") {
+			const id = cookieOf(req);
+			if (id && csrfOk(req)) await harness.commit(async (tx: any) => { delete (await tx.doc(Sessions)).byHash[sha(id)]; }, context);
+			res.writeHead(204, { "set-cookie": `${COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`, ...SECURITY_HEADERS });
+			res.end();
+			return true;
+		}
+		// ---- static files
+		if (req.method === "GET" && (p === "/" || p === "/index.html")) { sendFile(res, (await hasSession(req)) ? "index.html" : "login.html"); return true; }
+		if (req.method === "GET" && STATIC.test(p)) { sendFile(res, p.slice(1)); return true; }
+		return false;
+	}
+
+	/** Routes that need an authenticated caller (bearer or session); returns true when handled. */
+	async function handleAuthed(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+		const p = url.pathname;
+		let m: RegExpMatchArray | null;
+		if (req.method === "GET" && (m = p.match(/^\/api\/view\/([a-z-]+)$/))) {
+			if (!VIEW_VERBS.has(m[1])) { json(res, 404, { error: "no such view" }); return true; }
+			let verb = m[1];
+			if (verb === "log") verb = `log?entries=${Math.min(Math.max(Number(url.searchParams.get("entries") ?? 12) || 12, 1), 50)}`;
+			if (verb === "vm") { // one VM's detail; the broker validates the name against XO's list
+				const name = url.searchParams.get("name") ?? "";
+				if (!name || name.length > 200 || name.includes("/")) { json(res, 400, { error: "bad VM name" }); return true; }
+				verb = `vms/${encodeURIComponent(name)}`;
+			}
+			const ttl = VIEW_TTL[m[1]] ?? 10_000;
+			const hit = viewCache.get(verb);
+			if (hit && Date.now() - hit.at < ttl) { json(res, 200, hit.body); return true; }
+			try { const body = await brokerGet(d.broker, verb); viewCache.set(verb, { at: Date.now(), body }); json(res, 200, body); }
+			catch (e: any) { json(res, 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
+		if (req.method === "GET" && (m = p.match(/^\/api\/conversations\/([a-z0-9][a-z0-9-]{0,40})\/stream$/))) {
+			const conv = await d.conversationByName(m[1], false);
+			if (!conv) { json(res, 404, { error: `no conversation called ${m[1]}` }); return true; }
+			const afterRaw = url.searchParams.get("after") ?? "0";
+			let last = /^[0-9]{1,15}$/.test(afterRaw) ? Number(afterRaw) : 0;
+			// Register the close handler BEFORE any await, so a client that leaves during set-up does not leak a watch.
+			let closed = false, watch: any, ping: any;
+			req.on("close", () => { closed = true; clearInterval(ping); watch?.stop().catch(() => {}); });
+			res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive", ...SECURITY_HEADERS });
+			const event = (type: string, data: unknown) => res.write(`event: ${type}\ndata: ${scrubAll(JSON.stringify(data))}\n\n`);
+			// Backlog: the NEWEST 200 entries after `after`, sent oldest first. If there were more, a "gap" event
+			// tells the page that earlier entries were not loaded (long conversations open on the latest messages).
+			const BACKLOG = 200;
+			const page: any = await conv.entries({ order: "descending", ...(last ? { minEntryId: last + 1 } : {}) }, BACKLOG, undefined, context);
+			const items = [...page.items].reverse();
+			if (items.length === BACKLOG) event("gap", { before: items[0].id });
+			if (items.length) { event("entries", items.map(d.simplify)); last = items.at(-1).id; }
+			if (closed) return true;
+			watch = await conv.watch(context);
+			if (closed) { watch.stop().catch(() => {}); return true; }
+			let lastLive = "";
+			const onValue = (value: any) => {
+				const fresh = (value?.entries ?? []).filter((e: any) => typeof e?.id === "number" && e.id > last);
+				if (fresh.length) { event("entries", fresh.map(d.simplify)); last = fresh.at(-1).id; }
+				const live = JSON.stringify(liveSummary(value?.docs?.["pi.live"]));
+				if (live !== lastLive) { lastLive = live; res.write(`event: live\ndata: ${scrubAll(live)}\n\n`); }
+			};
+			onValue(watch.value);
+			watch.start(async (call: any) => {
+				if (call.kind !== "value") return;
+				onValue(call.value);
+			});
+			ping = setInterval(() => res.write(": ping\n\n"), 20_000);
+			return true;
+		}
+		return false;
+	}
+
+	return { handle, handleAuthed, hasSession, csrfOk };
+}

@@ -1,0 +1,142 @@
+/* Intersect — color tokens.
+   Two layers: primitives (--lime-500, --grey-900 …) never reach components;
+   semantic roles (--canvas, --ink, --hairline …) keep the same NAME in both themes and swap values.
+   Theme switch: [data-theme="dark"] on <html> or any ancestor; falls back to prefers-color-scheme. */
+
+:root {
+  /* —— primitives —— */
+  --grey-0: #FFFFFF;
+  --grey-50: #F4F4F4;
+  --grey-100: #E8E8E8;   /* light canvas — warm paper grey */
+  --grey-150: #DEDEDE;
+  --grey-200: #D2D2D2;
+  --grey-300: #B8B8B8;
+  --grey-400: #8D8D8D;
+  --grey-500: #666666;
+  --grey-600: #4A4A4A;
+  --grey-700: #2E2E2E;
+  --grey-800: #1E1E1E;   /* light ink */
+  --grey-850: #161616;
+  --grey-900: #0F0F0F;
+  --grey-950: #0A0A0A;   /* dark canvas — near black */
+
+  --lime-300: #E2F56B;
+  --lime-400: #D3EE3E;
+  --lime-500: #C4E817;   /* the accent */
+  --lime-600: #A3C40F;
+  --lime-700: #7E980C;
+  --lime-800: #5B6E09;
+
+  /* syntax palette — code blocks only */
+  --syn-teal-light: #0F766E;  --syn-teal-dark: #75D1C4;
+  --syn-blue-light: #2F5FD0;  --syn-blue-dark: #6E9CF1;
+  --syn-purple-light: #6D3FB0; --syn-purple-dark: #9372C9;
+  --syn-amber-light: #A65E00; --syn-amber-dark: #FEC97D;
+  --syn-rose-light: #B3213A;  --syn-rose-dark: #F07178;
+
+  /* —— semantic · light (default) —— */
+  color-scheme: light;
+  --canvas: var(--grey-100);
+  --surface: #EFEFEF;             /* raised: chips, panels */
+  --surface-strong: var(--grey-150);
+  --frame: #DCDCDC;               /* window-frame header */
+  --inset: #DEDEDE;               /* wells, code blocks — one step below canvas; ink stays ≥12:1 */
+  --on-card: var(--grey-0);
+
+  --ink: var(--grey-800);
+  --ink-2: var(--grey-600);       /* secondary prose */
+  --muted: var(--grey-500);       /* labels, metadata — ≥4.5:1 on canvas */
+  --faint: var(--grey-400);       /* decorative marks, disabled */
+  --on-ink: #EAEAEA;              /* text on a filled ink surface */
+
+  --hairline: rgba(30, 30, 30, 0.27);
+  --hairline-soft: rgba(30, 30, 30, 0.12);
+  --chip: rgba(30, 30, 30, 0.067);
+
+  --accent: var(--lime-500);
+  --accent-hover: var(--lime-400);
+  --accent-press: var(--lime-600);
+  --accent-text: var(--lime-800); /* lime as text needs the deep step on light */
+  --on-accent: var(--grey-800);
+  --accent-wash: rgba(196, 232, 23, 0.22);
+
+  --success: #2F7A3E; --warning: #A65E00; --error: #C9203A; --info: #2F5FD0;
+
+  /* syntax (code only) */
+  --syn-teal: var(--syn-teal-light); --syn-blue: var(--syn-blue-light);
+  --syn-purple: var(--syn-purple-light); --syn-amber: var(--syn-amber-light);
+  --syn-rose: var(--syn-rose-light); --syn-comment: var(--grey-500);
+
+  /* data — mono default */
+  --data-primary: var(--grey-800);
+  --data-accent: var(--lime-500);
+  --data-grid: var(--hairline-soft);
+  --data-axis: var(--hairline);
+  --data-muted-1: var(--grey-300);
+  --data-muted-2: var(--grey-400);
+  --data-muted-3: var(--grey-500);
+  /* data — categorical, >2 series */
+  --data-1: var(--grey-800);
+  --data-2: #7E980C;
+  --data-3: #0F766E;
+  --data-4: #2F5FD0;
+  --data-5: #6D3FB0;
+  --data-6: #A65E00;
+
+  --node-fill: #D8DCE0;           /* diagram node fill — cool slate, sits off the warm canvas */
+  --live: #D4711F;                /* warm orange — cursors, live/recording indicators, in-progress only */
+  --overlay: rgba(0, 0, 0, 0.6);
+  --shadow-media: 0 8px 24px rgba(0, 0, 0, 0.10);
+  --focus: var(--lime-600);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: var(--grey-950);
+  --surface: #141414;
+  --surface-strong: #1C1C1C;
+  --frame: #202020;
+  --inset: var(--grey-900);
+  --on-card: var(--grey-850);
+
+  --ink: #E6E6E6;
+  --ink-2: #B4B4B4;
+  --muted: #8E8E8E;
+  --faint: #5C5C5C;
+  --on-ink: var(--grey-950);
+
+  --hairline: rgba(230, 230, 230, 0.22);
+  --hairline-soft: rgba(230, 230, 230, 0.10);
+  --chip: rgba(230, 230, 230, 0.07);
+
+  --accent: var(--lime-500);
+  --accent-hover: var(--lime-300);
+  --accent-press: var(--lime-600);
+  --accent-text: var(--lime-500);
+  --on-accent: var(--grey-950);
+  --accent-wash: rgba(196, 232, 23, 0.14);
+
+  --success: #6ACB7A; --warning: #FEC97D; --error: #EF5350; --info: #6E9CF1;
+
+  --syn-teal: var(--syn-teal-dark); --syn-blue: var(--syn-blue-dark);
+  --syn-purple: var(--syn-purple-dark); --syn-amber: var(--syn-amber-dark);
+  --syn-rose: var(--syn-rose-dark); --syn-comment: #5C5C5C;
+
+  --data-primary: #E6E6E6;
+  --data-accent: var(--lime-500);
+  --data-muted-1: #3A3A3A;
+  --data-muted-2: #5C5C5C;
+  --data-muted-3: #8E8E8E;
+  --data-1: #E6E6E6;
+  --data-2: var(--lime-500);
+  --data-3: #75D1C4;
+  --data-4: #6E9CF1;
+  --data-5: #9372C9;
+  --data-6: #FEC97D;
+
+  --node-fill: #2A3038;
+  --live: #F0862E;
+  --overlay: rgba(0, 0, 0, 0.7);
+  --shadow-media: 0 8px 24px rgba(0, 0, 0, 0.5);
+  --focus: var(--lime-500);
+}

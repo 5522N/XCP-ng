@@ -1,0 +1,26 @@
+/* Intersect — spacing, radius, rules, layout, motion. Base unit 4px. */
+:root {
+  --sp-1: 4px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px; --sp-5: 24px;
+  --sp-6: 32px; --sp-7: 48px; --sp-8: 64px; --sp-9: 96px;
+  --section: var(--sp-9);
+  --nav-h: 56px;
+
+  --r-none: 0; --r-xs: 2px; --r-sm: 3px; --r-md: 4px; --r-lg: 8px; --r-full: 999px;
+
+  --rule: 1px solid var(--hairline);
+  --rule-soft: 1px solid var(--hairline-soft);
+
+  --measure: 68ch;        /* article column */
+  --rail: 300px;          /* metadata rail */
+  --content-max: 1280px;
+  --gutter: clamp(20px, 4vw, 64px);
+
+  /* density — set data-density="compact" on a container */
+  --row-h: 40px; --control-h: 36px; --cell-py: 12px; --cell-px: 12px;
+
+  /* motion — quick, linear-ish, no bounce */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --dur-1: 120ms; --dur-2: 200ms; --dur-3: 320ms;
+}
+[data-density="compact"] { --row-h: 32px; --control-h: 28px; --cell-py: 6px; --cell-px: 8px; }
+[data-density="comfortable"] { --row-h: 48px; --control-h: 40px; --cell-py: 14px; --cell-px: 16px; }

@@ -1,4 +1,4 @@
-// main.ts: the vmh000 management agent (PLAN.md phase 3). Runs in the Docker container "vmh000-agent".
+// main.ts: the vmh000 management agent (PLAN.md phases 3-4; the web UI's routes are in ui.ts). Runs in the Docker container "vmh000-agent".
 //
 // One Node process that:
 //   - opens a pi-durable Harness on SQLite in the named volume (/data/agent.sqlite) and calls resume(),
@@ -29,6 +29,7 @@ import { AgentDoc, AssistantEntry, createRegistry, defineDoc, Harness } from "@e
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createSkills, INSTRUCTIONS } from "./skills.ts";
 import { registerOwnSecret, scrubAll } from "./scrub.ts";
+import { createUi } from "./ui.ts";
 
 const context = BACKGROUND_CONTEXT;
 const env = (k: string, d: string) => process.env[k] ?? d;
@@ -183,6 +184,7 @@ const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) =>
 	req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new Error("body is not JSON")); } });
 });
 const NAME = "([a-z0-9][a-z0-9-]{0,40})";
+const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf });
 
 createServer(async (req, res) => {
 	const url = new URL(req.url ?? "/", "http://agent");
@@ -190,10 +192,16 @@ createServer(async (req, res) => {
 	let status = 200;
 	try {
 		if (url.pathname === "/healthz") return send(res, 200, { ok: true }); // for Docker's healthcheck; no data
-		if (!authed(req)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
+		// Login, static files and the login-code route decide their own access (ui.ts).
+		const bearer = authed(req);
+		if (await ui.handle(req, res, url, bearer)) return;
+		// Everything else needs the bearer token (CLI, MCP later) or a UI session cookie; a cookie-
+		// authenticated request that changes something must also carry the UI's CSRF header.
+		if (!bearer && !(await ui.hasSession(req) && ui.csrfOk(req))) { status = 401; return send(res, 401, { error: "not signed in (bearer token or UI session required)" }); }
+		if (await ui.handleAuthed(req, res, url)) return;
 		let m: RegExpMatchArray | null;
 		if (req.method === "GET" && url.pathname === "/api/status") {
-			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: 3, read_only: true, conversations: { ops: root.id, ...(await namesMap()) } });
+			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: 4, read_only: true, conversations: { ops: root.id, ...(await namesMap()) } });
 		}
 		if (req.method === "GET" && url.pathname === "/api/conversations") {
 			return send(res, 200, { ops: root.id, ...(await namesMap()) });
@@ -235,6 +243,6 @@ createServer(async (req, res) => {
 	} finally {
 		if (url.pathname !== "/healthz") log(`${req.method} ${url.pathname} ${status} ${Date.now() - t0}ms`);
 	}
-}).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase 3, read-only) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
+}).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase 4, read-only) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
 
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, async () => { log(`${sig}: closing`); await harness.close(context); process.exit(0); });

@@ -6,6 +6,7 @@
 //        node cli.ts ask [--conv NAME] [--wait SECONDS] [--id REQUEST_ID] "question"
 //        node cli.ts sub SUBMISSION_ID [--wait SECONDS]
 //        node cli.ts entries [--conv NAME] [--after ENTRY_ID] [--limit N]
+//        node cli.ts ui        sign in to the web console (one-time code, opens the browser)
 // Env:   AGENT_URL (default http://127.0.0.1:8470)
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
@@ -33,6 +34,12 @@ if (cmd === "status") show(await call("GET", "/api/status"));
 else if (cmd === "ask") {
 	const conv = opt("conv", "ops")!, wait = Number(opt("wait", "300")), id = opt("id");
 	show(await call("POST", `/api/conversations/${conv}/messages`, { text: args.join(" "), wait_s: wait, ...(id ? { request_id: id } : {}) }));
+} else if (cmd === "ui") {
+	// Ask for a one-time login code (valid 2 min) and open the console in the default browser. The code
+	// is put on the `open` command line briefly; it is single-use and expires, unlike the API token.
+	const j = await call("POST", "/api/ui/login-code");
+	execFileSync("/usr/bin/open", [`${URL_BASE}${j.url}`]);
+	console.log(`opened ${URL_BASE}/ in the browser (one-time code, valid ${j.expires_in_s} s)`);
 } else if (cmd === "sub") { const id = args.shift(); show(await call("GET", `/api/submissions/${id}?wait_s=${opt("wait", "0")}`)); }
 else if (cmd === "entries") {
 	const conv = opt("conv", "ops")!, after = opt("after", "0"), limit = opt("limit", "50");

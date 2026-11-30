@@ -9,7 +9,7 @@ name: vmh000-agent
 services:
   agent:
     build: .
-    image: vmh000-agent:phase3
+    image: vmh000-agent:phase4
     container_name: vmh000-agent
     restart: unless-stopped            # comes back after a crash or a Docker Desktop restart
     init: false                        # the image runs tini itself

@@ -1,0 +1,292 @@
+// app.js: the vmh000 agent console (PLAN.md phase 4, read-only). No framework, no dependencies.
+//
+// Data sources (all same-origin; the session cookie authenticates; writes carry X-Requested-With):
+//   /api/conversations                         names → ids (the rail)
+//   /api/conversations/<name>/stream?after=ID  Server-Sent Events: "entries" (new transcript entries)
+//                                              and "live" (busy, partial answer, running tools)
+//   POST /api/conversations/<name>/messages    send a message (wait_s 0: the stream shows the answer)
+//   /api/view/<verb>                           broker read verbs for the panels (map, host, backups, log)
+// Safety: every string from the server is inserted as text (textContent) or through esc(); the small
+// markdown renderer escapes first and only then adds a fixed set of tags.
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const h = (tag, attrs = {}, ...kids) => {
+	const el = document.createElement(tag);
+	for (const [k, v] of Object.entries(attrs)) {
+		if (v === undefined || v === null || v === false) continue;
+		if (k === "class") el.className = v; else if (k === "text") el.textContent = v; else if (k === "html") el.innerHTML = v;
+		else if (k.startsWith("on")) el.addEventListener(k.slice(2), v); else el.setAttribute(k, v === true ? "" : v);
+	}
+	for (const kid of kids.flat()) if (kid !== null && kid !== undefined) el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+	return el;
+};
+const fmtDate = (iso) => (iso ? String(iso).slice(0, 16).replace("T", " ").replace(/-/g, ".") : "—"); // Intersect dates: 2026.11.30 11:42
+const gib = (n) => (typeof n === "number" ? `${n.toLocaleString("en-GB", { maximumFractionDigits: 1 })} GiB` : "—");
+
+async function api(path, opts = {}) {
+	const r = await fetch(path, { credentials: "same-origin", ...opts, headers: { "x-requested-with": "vmh000-ui", ...(opts.body ? { "content-type": "application/json" } : {}), ...(opts.headers ?? {}) } });
+	if (r.status === 401) { location.href = "/"; throw new Error("signed out"); }
+	const j = await r.json().catch(() => ({}));
+	if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+	return j;
+}
+
+// ---- minimal, escaping markdown (the model answers in markdown: tables, lists, bold, code) -----------
+function md(src) {
+	const lines = esc(src).split("\n");
+	const out = [];
+	const inline = (t) => t.replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/(^|\W)\*([^*\s][^*]*)\*(?=\W|$)/g, "$1<em>$2</em>");
+	for (let i = 0; i < lines.length; ) {
+		const l = lines[i];
+		if (/^```/.test(l)) { const buf = []; i++; while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]); i++; out.push(`<pre class="code">${buf.join("\n")}</pre>`); continue; }
+		if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+			const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
+			const head = cells(l); i += 2; const rows = [];
+			while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
+			out.push(`<table class="table"><thead><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+			continue;
+		}
+		if (/^\s*[-*] /.test(l)) { const items = []; while (i < lines.length && /^\s*[-*] /.test(lines[i])) items.push(inline(lines[i++].replace(/^\s*[-*] /, ""))); out.push(`<ul>${items.map((x) => `<li>${x}</li>`).join("")}</ul>`); continue; }
+		if (/^\s*\d+[.)] /.test(l)) { const items = []; while (i < lines.length && /^\s*\d+[.)] /.test(lines[i])) items.push(inline(lines[i++].replace(/^\s*\d+[.)] /, ""))); out.push(`<ol>${items.map((x) => `<li>${x}</li>`).join("")}</ol>`); continue; }
+		if (/^#{1,6} /.test(l)) { out.push(`<h4>${inline(l.replace(/^#+ /, ""))}</h4>`); i++; continue; }
+		if (!l.trim()) { i++; continue; }
+		const para = []; while (i < lines.length && lines[i].trim() && !/^(```|\s*[-*] |\s*\d+[.)] |#{1,6} |\s*\|)/.test(lines[i])) para.push(inline(lines[i++]));
+		if (para.length) out.push(`<p>${para.join("<br>")}</p>`); else { out.push(`<p>${inline(l)}</p>`); i++; }
+	}
+	return out.join("");
+}
+
+// ---- conversations and the live stream -----------------------------------------------------------
+const state = { conv: localStorage.getItem("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0 };
+
+async function loadConversations() {
+	const map = await api("/api/conversations");
+	const list = $("#conv-list");
+	list.replaceChildren(...Object.entries(map).sort(([a], [b]) => (a === "ops" ? -1 : b === "ops" ? 1 : a.localeCompare(b))).map(([name, id]) =>
+		h("button", { class: name === state.conv ? "active" : "", onclick: () => openConversation(name), "aria-current": name === state.conv ? "true" : null }, h("span", { text: name }), h("span", { class: "n", text: `#${id}` }))));
+	if (!(state.conv in map)) state.conv = "ops";
+}
+
+function renderEntry(e) {
+	if (state.seen.has(e.id)) return;
+	state.seen.add(e.id);
+	state.lastId = Math.max(state.lastId, e.id);
+	const t = $("#transcript");
+	if (e.role === "user") t.append(h("div", { class: "msg user" }, h("span", { class: "label", text: `you · #${e.id}` }), h("div", { class: "body", text: e.text ?? "" })));
+	else if (e.role === "assistant") {
+		const box = h("div", { class: "msg agent" }, h("span", { class: "label", text: `agent · #${e.id}` }));
+		if (e.text) box.append(h("div", { class: "body", html: md(e.text) }));
+		if (e.tool_calls?.length) box.append(h("div", { class: "calls" }, e.tool_calls.map((c) => h("div", {}, "→ ", h("span", { class: "name", text: c.name }), ` ${JSON.stringify(c.arguments ?? {})}`))));
+		t.append(box);
+	} else if (e.role === "toolResult") {
+		let pretty = e.text ?? "";
+		try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch {}
+		t.append(h("details", { class: `result${e.is_error ? " err" : ""}` }, h("summary", { text: `${e.tool}${e.is_error ? " · error" : ""} · ${(pretty.length / 1024).toFixed(1)} KB` }), h("pre", { class: "code", text: pretty })));
+	} else return; // bookkeeping entries (system sections, compaction markers) are not shown
+	t.scrollTop = t.scrollHeight;
+}
+
+function renderLive(live) {
+	const box = $("#live"), tag = $("#run-state");
+	tag.className = live.busy ? "tag live" : live.failure ? "tag" : "tag muted";
+	tag.textContent = live.busy ? "working" : live.failure ? `stopped: ${live.failure}` : "idle";
+	if (!live.busy) { box.hidden = true; box.replaceChildren(); return; }
+	box.hidden = false;
+	const running = (live.tools ?? []).filter((x) => x.name);
+	// (replaceChildren(null) would insert the text "null": build the list without empty slots)
+	const kids = [];
+	if (live.compacting) kids.push(h("div", { class: "tools", text: `↻ compacting the conversation (${live.compacting})` }));
+	if (live.retry) kids.push(h("div", { class: "tools", text: `↻ model request failed, retrying: ${live.retry}` }));
+	if (running.length) kids.push(h("div", { class: "tools", text: running.map((x) => `↻ ${x.name}${x.status ? ` · ${x.status}` : ""}`).join("   ") }));
+	kids.push(h("div", { class: "partial" }, live.partial ?? "", h("span", { class: "cursor" })));
+	box.replaceChildren(...kids);
+}
+
+function openConversation(name) {
+	state.conv = name; localStorage.setItem("vmh-conv", name);
+	state.seen.clear(); state.lastId = 0;
+	$("#transcript").replaceChildren(); $("#conv-title").textContent = name;
+	state.stream?.close();
+	connect();
+	loadConversations().catch(() => {});
+}
+function connect() {
+	const name = state.conv;
+	const es = new EventSource(`/api/conversations/${encodeURIComponent(name)}/stream?after=${state.lastId}`);
+	state.stream = es;
+	es.addEventListener("entries", (ev) => { if (state.conv === name) JSON.parse(ev.data).forEach(renderEntry); });
+	es.addEventListener("live", (ev) => { if (state.conv === name) renderLive(JSON.parse(ev.data)); });
+	es.addEventListener("gap", (ev) => { if (state.conv === name && !$("#transcript .gap")) $("#transcript").prepend(h("div", { class: "hint gap", text: `Earlier entries (before #${JSON.parse(ev.data).before}) are not shown: this conversation is long. Ask the agent, or use cli.ts entries, to read them.` })); });
+	// EventSource reconnects with its original URL; reopen it ourselves so "after" is current (no duplicates either way: entries are de-duplicated by id).
+	es.onerror = () => { if (es.readyState === EventSource.CLOSED && state.stream === es) setTimeout(connect, 3000); };
+}
+
+async function send(text) {
+	const btn = $("#send"); btn.disabled = true;
+	try { await api(`/api/conversations/${encodeURIComponent(state.conv)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: crypto.randomUUID() }) }); }
+	catch (e) { $("#transcript").append(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Not sent: ${e.message}` }))); }
+	finally { btn.disabled = false; }
+}
+
+// ---- panels ----------------------------------------------------------------------------------------
+const view = (v, q = "") => api(`/api/view/${v}${q}`);
+const panelCache = {};
+
+async function renderStatusTags() {
+	const tags = $("#status-tags");
+	const out = [];
+	try { const s = await api("/api/status"); out.push(h("span", { class: "tag", title: s.llm, text: `llm · ${String(s.model).split(":")[0]}` })); } catch { out.push(h("span", { class: "tag bad", text: "agent · unreachable" })); }
+	try { const hl = await view("health"); const checks = hl.checks.filter((c) => c.result !== "INFO"); const pass = checks.filter((c) => c.result === "PASS").length;
+		out.push(h("span", { class: pass === checks.length ? "tag" : "tag bad", title: `checked ${fmtDate(hl.checked_at)}`, text: `health · ${pass}/${checks.length}` })); panelCache.health = hl;
+	} catch { out.push(h("span", { class: "tag bad", title: "the broker or Xen Orchestra did not answer", text: "broker · unreachable" })); }
+	try { const l = await view("lock"); out.push(h("span", { class: l.held ? "tag live" : "tag muted", text: l.held ? `lock · ${l.patch_run ? "patch run" : l.info?.holder ?? "held"}` : "lock · free" })); } catch {}
+	tags.replaceChildren(...out);
+}
+
+function kv(k, v) { return h("div", { class: "kv" }, h("span", { text: k }), h("span", { class: "num", text: v })); }
+function bar(pct, hot = 85) { const b = h("div", { class: `prog${pct >= hot ? " hot" : ""}` }, h("i")); b.firstChild.style.width = `${Math.min(100, Math.max(0, pct))}%`; return b; }
+
+async function renderHostMini() {
+	const [host, srs] = await Promise.all([view("host"), view("srs")]);
+	panelCache.host = host; panelCache.srs = srs;
+	const sr = srs.find((s) => s.name === "Local storage") ?? srs[0];
+	const memPct = (host.memory_gib.used / host.memory_gib.total) * 100;
+	const up = Math.floor((Date.now() - Date.parse(host.up_since)) / 86400_000);
+	$("#host-mini").replaceChildren(
+		kv("host", host.name), kv("product", host.product), kv("cpu", `${host.cpu.threads} threads`),
+		kv("memory", `${host.memory_gib.used} / ${host.memory_gib.total} GiB`), bar(memPct),
+		kv("disk", `${sr.physical_used_gib} / ${sr.size_gib} GiB`), bar(sr.physical_used_pct),
+		kv("up", up === 0 ? "< 1 day" : `${up} day${up === 1 ? "" : "s"}`));
+}
+
+async function renderMap() {
+	const [vms, nets, host] = await Promise.all([view("vms"), view("networks"), panelCache.host ? Promise.resolve(panelCache.host) : view("host")]);
+	const body = $("#tab-map");
+	const mgmt = nets.find((n) => n.pifs.some((p) => p.management));
+	const groups = nets.filter((n) => n.bridge !== "xenapi").map((n) => ({ net: n, vms: vms.filter((v) => v.networks.some((x) => x.network_uuid === n.uuid)) }))
+		.filter((g) => g.vms.length || g.net.private || g.net === mgmt);
+	const unplugged = vms.filter((v) => !v.networks.length);
+	const vmNode = (v) => h("button", { class: `dg-node vm-node${v.power_state === "Running" ? "" : " halted dashed"}`, onclick: () => openVm(v.name), "aria-label": `VM ${v.name}` },
+		h("span", { class: "dg-kind" }, h("span", { class: `pstate ${String(v.power_state).toLowerCase()}`, text: v.power_state })),
+		h("span", { class: "dg-name", text: v.name }),
+		h("span", { class: "dg-sub", text: [v.ip ?? "no ip", v.distro ?? v.os ?? "?", `${v.vcpus ?? "?"} vcpu`, gib(v.memory_gib)].join(" · ") }),
+		v.tags.length ? h("span", { class: "tags" }, v.tags.map((t) => h("span", { class: "tag muted", text: t }))) : null);
+	body.replaceChildren(
+		h("div", { class: "section-label", text: "fig. 1 · vmh000 and its vms" }),
+		h("div", { class: "map" },
+			h("div", { class: "dg-node accent host-node" }, h("span", { class: "dg-kind", text: "host · xcp-ng" }), h("span", { class: "dg-name", text: host.name }),
+				h("span", { class: "dg-sub", text: `${host.product} · ${mgmt?.pifs.find((p) => p.management)?.ip ?? "?"} · ${host.cpu.threads} threads · ${gib(host.memory_gib.total)}` })),
+			...groups.map((g) => h("div", { class: "dg-group" },
+				h("span", { class: "dg-title", text: `${g.net.name}${g.net === mgmt ? " · management + lan" : g.net.private ? " · private" : ""}` }),
+				h("div", { class: "net-meta", text: `bridge ${g.net.bridge} · ${g.net.pifs.map((p) => `${p.device}${p.ip ? ` ${p.ip}` : ""}`).join(", ") || "no physical interface"} · ${g.vms.length} vm${g.vms.length === 1 ? "" : "s"}` }),
+				g.vms.length ? h("div", { class: "vm-grid" }, g.vms.map(vmNode)) : h("div", { class: "empty-net", text: "No VMs on this network." }))),
+			nets.some((n) => n.private) ? null : h("div", { class: "dg-group" }, h("span", { class: "dg-title", text: "agents-lan · private · not created yet" }),
+				h("div", { class: "empty-net", text: "The private network for AI-agent sandbox VMs arrives in phase 7, with the agent-gw gateway (egress allow-list). Until then every VM sits on the home LAN." })),
+			unplugged.length ? h("div", { class: "dg-group" }, h("span", { class: "dg-title", text: "no network" }), h("div", { class: "vm-grid" }, unplugged.map(vmNode))) : null),
+		h("div", { class: "updated", text: `updated ${new Date().toLocaleTimeString("en-GB")} · from xen orchestra via the broker` }));
+}
+
+async function openVm(name) {
+	const v = await view("vm", `?name=${encodeURIComponent(name)}`);
+	const meta = [["power", v.power_state], ["ip", v.ip ?? "—"], ["os", `${v.os ?? "—"}${v.os_source === "tag" ? " (from tag)" : ""}`], ["vcpus", v.vcpus], ["memory", gib(v.memory_gib)],
+		["networks", v.networks.map((n) => n.network).join(", ") || "—"], ["tags", v.tags.join(", ") || "—"], ["uuid", v.uuid]];
+	$("#vm-dialog-body").replaceChildren(
+		h("div", { class: "label muted", text: "| vm" }), h("div", { class: "title-lg", id: "vm-dialog-title", text: v.name }),
+		h("dl", {}, meta.map(([k, val]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: String(val) })))),
+		h("div", { class: "section-label", text: `snapshots · ${v.snapshots.length}` }),
+		v.snapshots.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "name" }), h("th", { text: "taken" }))),
+			h("tbody", {}, v.snapshots.map((s) => h("tr", {}, h("td", { text: s.name }), h("td", { class: "mono", text: fmtDate(s.taken) }))))) : h("div", { class: "hint", text: "none" }),
+		h("div", { class: "hint", text: "Read only for now: start, stop, snapshot and build arrive in phase 5, behind your approval." }));
+	$("#vm-dialog").hidden = false; $("#vm-dialog-close").focus();
+}
+
+async function renderHost() {
+	const [host, srs, health, patch] = await Promise.all([view("host"), view("srs"), panelCache.health ? Promise.resolve(panelCache.health) : view("health"), view("patch-status")]);
+	const sr = srs.find((s) => s.name === "Local storage") ?? srs[0];
+	const stat = (label, value, delta, accent) => h("div", { class: `stat${accent ? " accent-rule" : ""}` }, h("div", { class: "label muted", text: label }), h("div", { class: "value num", text: value }), h("div", { class: "delta", text: delta }));
+	const checks = health.checks;
+	$("#tab-host").replaceChildren(
+		h("div", { class: "section-label", text: "host" }),
+		h("div", { class: "stats4" },
+			stat("memory used", `${host.memory_gib.used} GiB`, `of ${host.memory_gib.total} GiB`),
+			stat("disk physically used", `${sr.physical_used_pct} %`, `${sr.physical_used_gib} of ${sr.size_gib} GiB · ${sr.allocated_gib} GiB allocated`),
+			stat("health checks", `${checks.filter((c) => c.result === "PASS").length}/${checks.filter((c) => c.result !== "INFO").length}`, `checked ${fmtDate(health.checked_at)}`, true),
+			stat("next patch day", fmtDate(patch.next_run_day).slice(0, 10), patch.overdue ? "overdue" : `last done ${patch.last_month_done ?? "never"}`)),
+		h("div", { class: "section-label", text: "health checks" }),
+		h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "result" }), h("th", { text: "check" }), h("th", { text: "detail" }))),
+			h("tbody", {}, checks.map((c) => h("tr", {}, h("td", {}, h("span", { class: `status ${c.result === "PASS" ? "ok" : c.result === "FAIL" ? "fail" : "info"}`, text: c.result })), h("td", { text: c.check }), h("td", { class: "mono", text: c.detail.trim() }))))),
+		h("div", { class: "section-label", text: "patching" }),
+		h("dl", {}, [["schedule", patch.schedule], ["launch agent", patch.launch_agent_loaded ? "loaded" : "NOT loaded"], ["in progress", patch.patch_run_in_progress ? "yes" : "no"], ["latest log", patch.latest_log ?? "—"]]
+			.map(([k, v]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: v })))),
+		h("pre", { class: "code", text: patch.latest_log_summary.join("\n") || "no runs yet" }));
+}
+
+async function renderBackups() {
+	const b = await view("backups");
+	$("#tab-backups").replaceChildren(
+		h("div", { class: "section-label", text: "jobs" }),
+		h("dl", {}, b.jobs.map((j) => h("div", { class: "meta-row" }, h("dt", { text: j.kind }), h("dd", { text: `${j.name}${j.mode ? ` · ${j.mode}` : ""}` })))),
+		h("div", { class: "section-label", text: "recent runs" }),
+		h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "result" }), h("th", { text: "job" }), h("th", { text: "started" }), h("th", { class: "n", text: "min" }))),
+			h("tbody", {}, b.recent_runs.map((r) => h("tr", {}, h("td", {}, h("span", { class: `status ${r.status === "success" ? "ok" : "fail"}`, text: r.status })), h("td", { text: r.job }), h("td", { class: "mono", text: fmtDate(r.started) }), h("td", { class: "n", text: r.minutes ?? "—" }))))));
+}
+
+async function renderLog() {
+	const l = await view("log", "?entries=15");
+	$("#tab-log").replaceChildren(h("div", { class: "section-label", text: `operations log · ${l.file}` }),
+		...l.entries.slice().reverse().map((e) => h("div", { class: "log-entry" }, h("span", { class: "label", text: e.day ? e.day.replace(/-/g, ".") : "" }), h("div", { html: md(e.text) }))));
+}
+
+const RENDER = { map: renderMap, host: renderHost, backups: renderBackups, log: renderLog };
+let tab = localStorage.getItem("vmh-tab") ?? "map";
+function showTab(name) {
+	tab = name; localStorage.setItem("vmh-tab", name);
+	$$(".tabs .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+	$$(".tab-body").forEach((s) => { s.hidden = s.id !== `tab-${name}`; });
+	refreshTab();
+}
+async function refreshTab() {
+	const body = $(`#tab-${tab}`);
+	if (!body.childElementCount) body.replaceChildren(h("span", { class: "hint", text: "loading…" }));
+	try { await RENDER[tab](); } catch (e) { body.replaceChildren(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: e.message }))); }
+}
+
+// ---- wiring ------------------------------------------------------------------------------------------
+$("#composer").addEventListener("submit", (ev) => { ev.preventDefault(); const t = $("#prompt").value.trim(); if (t) { $("#prompt").value = ""; send(t); } });
+$("#prompt").addEventListener("keydown", (ev) => { if (ev.key === "Enter" && !ev.shiftKey) { ev.preventDefault(); $("#composer").requestSubmit(); } });
+$("#new-conv").addEventListener("submit", async (ev) => {
+	ev.preventDefault();
+	const name = $("#new-conv-name").value.trim().toLowerCase();
+	if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) { $("#new-conv-name").setCustomValidity("lower-case letters, digits and dashes"); $("#new-conv-name").reportValidity(); return; }
+	$("#new-conv-name").value = "";
+	// A conversation is created by its first message; open it empty and let the first send create it.
+	state.conv = name; localStorage.setItem("vmh-conv", name); state.seen.clear(); state.lastId = 0; state.stream?.close();
+	$("#transcript").replaceChildren(h("div", { class: "hint", text: `New conversation "${name}": it is created when you send the first message.` }));
+	$("#conv-title").textContent = name; $("#prompt").focus();
+	const unsub = setInterval(async () => { const map = await api("/api/conversations").catch(() => ({})); if (name in map) { clearInterval(unsub); if (state.conv === name) openConversation(name); } }, 1500);
+});
+$("#new-conv-name").addEventListener("input", (ev) => ev.target.setCustomValidity(""));
+$$(".tabs .nav-item").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
+$$(".seg-opt").forEach((b) => b.addEventListener("click", () => { document.documentElement.dataset.density = b.dataset.density; $$(".seg-opt").forEach((o) => o.classList.toggle("active", o === b)); }));
+$("#theme").addEventListener("click", () => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === "dark" ? "light" : "dark"; localStorage.setItem("vmh-theme", r.dataset.theme); });
+$("#logout").addEventListener("click", async () => { await fetch("/api/ui/logout", { method: "POST", headers: { "x-requested-with": "vmh000-ui" } }); location.href = "/"; });
+$("#vm-dialog-close").addEventListener("click", () => { $("#vm-dialog").hidden = true; });
+document.addEventListener("keydown", (ev) => {
+	if (ev.key === "Escape") { $("#vm-dialog").hidden = true; return; }
+	if (ev.target.closest("input, textarea") || ev.metaKey || ev.ctrlKey || ev.altKey) return;
+	const k = { m: "map", h: "host", b: "backups", l: "log" }[ev.key.toLowerCase()];
+	if (k) showTab(k);
+});
+
+document.documentElement.dataset.theme = localStorage.getItem("vmh-theme") ?? "dark";
+await loadConversations().catch(() => {});
+openConversation(state.conv);
+showTab(tab);
+renderStatusTags(); renderHostMini().catch(() => {});
+// Polling pauses while the tab is hidden; health is cached for 5 minutes by the agent anyway.
+setInterval(() => { if (!document.hidden) renderStatusTags(); }, 120_000);
+setInterval(() => { if (!document.hidden) renderHostMini().catch(() => {}); }, 60_000);
+setInterval(() => { if (!document.hidden && tab !== "log") refreshTab(); }, 60_000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { renderStatusTags(); refreshTab(); } });

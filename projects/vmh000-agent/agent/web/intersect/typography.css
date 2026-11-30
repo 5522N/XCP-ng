@@ -1,0 +1,27 @@
+/* Intersect — type scale. Two voices, never swapped:
+   sans (Instrument Sans) = human prose + display; mono (JetBrains Mono) = every system label, control, tag, path, code. */
+:root {
+  /* display — regular weight, tight negative tracking, ≤1.0 line height */
+  --display-xl-size: clamp(44px, 7vw, 92px); --display-xl-lh: 0.94; --display-xl-tr: -0.045em; --display-xl-wt: 400;
+  --display-lg-size: 56px; --display-lg-lh: 1.0;  --display-lg-tr: -0.04em; --display-lg-wt: 400;
+  --display-md-size: 36px; --display-md-lh: 1.05; --display-md-tr: -0.035em; --display-md-wt: 400;
+  --title-lg-size: 28px;   --title-lg-lh: 1.1;   --title-lg-tr: -0.02em;  --title-lg-wt: 500;
+  --title-md-size: 22px;   --title-md-lh: 1.15;  --title-md-tr: -0.015em; --title-md-wt: 500;
+  --title-sm-size: 17px;   --title-sm-lh: 1.25;  --title-sm-tr: -0.005em; --title-sm-wt: 600;
+
+  /* body */
+  --body-lg-size: 18px; --body-lg-lh: 1.4;  --body-lg-tr: -0.008em;
+  --body-md-size: 16px; --body-md-lh: 1.5;  --body-md-tr: 0;
+  --body-sm-size: 14px; --body-sm-lh: 1.5;  --body-sm-tr: 0;
+
+  /* mono system */
+  --label-size: 12px;   --label-lh: 1.2; --label-tr: 0.06em;   /* UPPERCASE */
+  --mono-sm-size: 12px; --mono-sm-lh: 1.3; --mono-sm-tr: -0.01em;
+  --mono-md-size: 14px; --mono-md-lh: 1.55; --mono-md-tr: 0;    /* code blocks, inline links */
+  --mono-lg-size: 16px; --mono-lg-lh: 1.4; --mono-lg-tr: 0;
+
+  /* print (documents) */
+  --print-body: 11pt; --print-small: 9pt; --print-h1: 28pt; --print-h2: 16pt;
+
+  --numeric: "tnum" 1, "lnum" 1;  /* tabular figures wherever numbers align */
+}
