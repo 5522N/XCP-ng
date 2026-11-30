@@ -28,6 +28,9 @@ import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createPlans, QUOTA } from "./plans.ts";
 import { createGuard } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
+import { createAutopilot, type KrVm } from "./autopilot.ts";
+import { autopilotSelftest } from "./autopilot-selftest.ts";
+import { connect } from "node:net";
 
 const PROJECT = process.env.VMH_PROJECT ?? join(homedir(), "Development/AI/CursorAI/Projects/scratchpad/projects/vmh000-xcpng-migration");
 const SCRIPTS = join(PROJECT, "scripts");
@@ -424,6 +427,60 @@ async function notifyMac(title: string, text: string) {
 	const r = await run("/usr/bin/osascript", ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", clip(title, 60) || "vmh000", clip(text, 240)], { timeoutMs: 10_000 });
 	return r.code === 0;
 }
+// ---------------------------------------------------------------------------------------------------
+// Autopilot (PHASE8.md 8b): routine fixes by policy, decided deterministically from the host's own state.
+// ---------------------------------------------------------------------------------------------------
+let autopilot: ReturnType<typeof createAutopilot> | undefined;
+const tcpProbe = (ip: string, port: number) => new Promise<boolean>((resolve) => {
+	const s = connect({ host: ip, port, timeout: 3000 });
+	const done = (ok: boolean) => { s.destroy(); resolve(ok); };
+	s.once("connect", () => done(true)); s.once("timeout", () => done(false)); s.once("error", () => done(false));
+});
+function autopilotDeps() {
+	const g = guardDeps();
+	return {
+		stateDir: STATE_DIR, configFile: join(PROJECT, "..", "vmh000-agent", "remediation.json"),
+		dom0: g.dom0, probe: tcpProbe, busy: g.busy, logmd, notify: g.notify,
+		failedUnits: async (v: KrVm, units: string[]) => {
+			const user = v.tags.includes("agent-built") ? "ops" : "root";
+			const args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ...(user === "ops" ? ["-o", `UserKnownHostsFile=${join(homedir(), ".ssh/known_hosts_vmh000")}`] : []),
+				"-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), `${user}@${v.ip}`, "bash -s"];
+			// Unit names were checked against a strict pattern; they go in as single-quoted words.
+			const r = await run("/usr/bin/ssh", args, { input: units.map((u) => `[ "$(systemctl is-failed '${u}')" = failed ] && echo '${u}'`).join("\n") + "\ntrue\n", timeoutMs: 30_000 });
+			return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
+		},
+		backupState: async () => {
+			const [logs, jobsVm, jobsMeta, scheds] = await Promise.all([xo("backup/logs?fields=jobName,jobId,status,start"), xo("backup/jobs/vm?fields=id,name"),
+				xo("backup/jobs/metadata?fields=id,name").catch(() => []), xo("schedules?fields=id,jobId")]);
+			const jobs = [...(jobsVm as any[]), ...(jobsMeta as any[])];
+			return jobs.map((j: any) => {
+				const last = (logs as any[]).filter((l) => l.jobName === j.name || l.jobId === j.id).sort((a, b) => b.start - a.start)[0];
+				return { job: j.name, schedule: (scheds as any[]).find((s) => s.jobId === j.id)?.id, status: last?.status ?? "none", start: last?.start ?? 0 };
+			});
+		},
+		patchFailed: async () => {
+			const logs = readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
+			const latest = logs.at(-1);
+			if (!latest) return { month: "", vms: [] };
+			const done = readFileSync(join(PROJECT, "logs", latest), "utf8").split("\n").filter((l) => /^=== .* done\. /.test(l)).at(-1) ?? "";
+			const list = done.match(/failed: ([^;]*)/)?.[1]?.trim() ?? "none";
+			return { month: latest.slice(6, 13), vms: list === "none" ? [] : list.split(",").map((x) => x.trim().replace(/\s*\(.*$/, "")).filter(Boolean) };
+		},
+		agentSnapshots: async () => {
+			// Only snapshots the agent's own approved plans created, by the UUID XO returned (never by name).
+			const dir = join(STATE_DIR, "plans");
+			return readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => { try { return JSON.parse(readFileSync(join(dir, f), "utf8")); } catch { return undefined; } })
+				.filter((p: any) => p && p.verb === "snapshot_create" && p.status === "done" && /^[0-9a-f-]{36}$/.test(String(p.result?.id ?? "")))
+				.map((p: any) => ({ uuid: p.result.id, name: p.resolved.snapshot, vm: p.resolved.vm, created: Date.parse(p.created) }));
+		},
+		osOf: async (vm: string) => ((await vmByName(vm)).tags.includes("os:windows") ? "windows" as const : "linux" as const),
+		runPlan: async (verb: string, args: Record<string, unknown>, summary: string, key: string, by: string) => {
+			const p = await P().createInternal(verb, args, summary, key, by);
+			return P().execute(p.id);
+		},
+		planStatus: (id: string) => { try { return P().get(id).status; } catch { return undefined; } },
+	};
+}
 function guardDeps() {
 	return {
 		stateDir: STATE_DIR,
@@ -515,11 +572,13 @@ const ROUTES: [RegExp, Route][] = [
 		try { contained = (await vms()).filter((v: any) => v.tags.includes("contained")).map((v: any) => ({ name: v.name, power_state: v.power_state, owner: v.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null })); } catch {}
 		return { ...(guard ? guard.status() : { running: false }), contained };
 	}],
+	// The autopilot's switch, liveness, running fixes and recent outcomes (PHASE8.md 8b). Read-only.
+	[/^\/v1\/autopilot$/, () => (autopilot ? autopilot.status() : { running: false })],
 	[/^\/v1\/plans$/, (q) => P().list(q.get("status") ?? undefined)],
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -859,6 +918,7 @@ async function selftest(): Promise<number> {
 		const r4 = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-held" }, as_owner: "alpha", key: "task-r4" });
 		check("contained: a policy reset of a contained sandbox waits for Touch ID (it would wipe the evidence)", r4.status === "pending");
 		await guardSelftest(check);
+		await autopilotSelftest(check);
 		mkdirSync(ppl);
 		check("lock: acquire refused when patch.lock appears (set-then-check)", !lockAcquire("x", "y", pld, ppl).ok && !existsSync(pld));
 		rmSync(pd, { recursive: true, force: true });
@@ -878,6 +938,7 @@ if (process.argv.includes("--selftest")) {
 	if (!token || token.length < 32) { console.error("BROKER_TOKEN missing from the Keychain (service vmh000-xcpng); run broker/make-token.sh"); process.exit(1); }
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
 	if (process.env.GUARD_OFF !== "1") { guard = createGuard(guardDeps()); guard.start(30_000); }
+	if (process.env.AUTOPILOT_OFF !== "1") { autopilot = createAutopilot(autopilotDeps()); autopilot.start(60_000); }
 	await startServer(token, PORT);
 	console.log(`${new Date().toISOString()} vmh000 broker (phase 5: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
 	// Re-read the Keychain hourly so a rotated credential is still scrubbed.

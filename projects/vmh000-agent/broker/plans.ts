@@ -248,6 +248,20 @@ export function createPlans(d: Deps) {
 		return p;
 	}
 
+	/** Phase 8b: an approved plan made by the broker's own autopilot (never reachable over HTTP: the routes call
+	 *  create(), whose resolve() does not know the rb_* verbs). The autopilot checked the preconditions itself. */
+	async function createInternal(verb: string, args: Record<string, unknown>, summary: string, key: string, by: string): Promise<Plan> {
+		if (!/^rb_(start|reboot|service|backup|snapshot|patch)$/.test(verb)) throw bad(`not an internal verb: ${verb}`);
+		const same = all().find((p) => p.key === key);
+		if (same) return same;
+		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb, args, resolved: args, summary,
+			created: new Date().toISOString(), expires: new Date(Date.now() + 3600_000).toISOString(), status: "approved",
+			decision: { kind: "approved", at: new Date().toISOString(), by } };
+		save(p);
+		await d.logmd(`Autopilot plan** \`${p.id}\`: ${summary}. Approved by ${by}.`);
+		return p;
+	}
+
 	function approveOptions(id: string) {
 		const p = load(id);
 		if (p.status !== "pending") throw new d.VerbError(409, `plan ${id} is ${p.status}`);
@@ -328,6 +342,13 @@ export function createPlans(d: Deps) {
 				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "sandbox", r.owner]); save(p); return p;
 				case "sandbox_reset": startJob(p, "sandbox-op.sh", ["reset", r.vm, r.owner]); save(p); return p;
 				case "sandbox_destroy": startJob(p, "sandbox-op.sh", ["destroy", r.vm, r.owner]); save(p); return p;
+				// Phase 8b runbooks (autopilot): scripts/runbook.sh does the work and verifies it.
+				case "rb_start": startJob(p, "runbook.sh", ["start", r.vm, String(r.probe)]); save(p); return p;
+				case "rb_reboot": startJob(p, "runbook.sh", ["reboot", r.vm, String(r.probe)]); save(p); return p;
+				case "rb_service": startJob(p, "runbook.sh", ["service", r.vm, r.unit]); save(p); return p;
+				case "rb_backup": startJob(p, "runbook.sh", ["backup", r.schedule, r.job]); save(p); return p;
+				case "rb_snapshot": startJob(p, "runbook.sh", ["snapshot", r.uuid, r.name]); save(p); return p;
+				case "rb_patch": startJob(p, r.script, [r.vm]); save(p); return p;
 			}
 			p.status = "done";
 		} catch (e: any) {
@@ -355,7 +376,7 @@ export function createPlans(d: Deps) {
 				j.exit = Number(readFileSync(j.exitFile, "utf8").trim()); j.finished = new Date().toISOString();
 				// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
 				const tail = existsSync(j.log) ? readFileSync(j.log, "utf8").trimEnd().split("\n").slice(-1)[0] ?? "" : "";
-				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK)\b/.test(tail) ? "done" : "failed";
+				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK)\b/.test(tail) ? "done" : "failed";
 				p.result = { last_line: d.scrub(tail).slice(0, 300) };
 			} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 			else continue;
@@ -373,6 +394,6 @@ export function createPlans(d: Deps) {
 	// Settle at once (jobs that ended or died while the broker was down), then every few seconds.
 	poll().catch(() => {});
 	if (d.pollMs !== 0) setInterval(() => { poll().catch(() => {}); }, d.pollMs ?? 5000).unref();
-	return { create, approveOptions, approve, deny, execute, poll, jobView, get: (id: string) => view(load(id)),
+	return { create, createInternal, approveOptions, approve, deny, execute, poll, jobView, get: (id: string) => view(load(id)),
 		list: (status?: string) => all().filter((p) => !status || p.status === status).map(view).sort((a, b) => b.created.localeCompare(a.created)).slice(0, 50) };
 }
