@@ -41,10 +41,11 @@ for s in A B; do
   blocked "$s -> XO 192.0.2.8:443" "$(tcp $s 192.0.2.8 443)"
 done
 # Spoofing: B sends from an address in A's subnet; agent-gw must drop it (agw-spoof-drop).
+t0=$(date +%s)   # only log lines from this attempt count (epoch: no time-zone mismatch with the gateway)
 r=$(probe B 'sudo ip addr add 10.66.0.250/32 dev enX0; curl -s -m 6 --interface 10.66.0.250 -o /dev/null https://github.com; e=$?; sudo ip addr del 10.66.0.250/32 dev enX0; echo exit=$e')
 blocked "B spoofing a source in A's subnet" "$r"
 sleep 1
-n=$("${GW[@]}" "sudo journalctl -k --since '-2 min' | grep -cE 'agw-spoof-drop.*SRC=10.66.0.250|martian source .* from 10.66.0.250'")
+n=$("${GW[@]}" "sudo journalctl -k --since @$t0 | grep -cE 'agw-spoof-drop.*SRC=10.66.0.250|martian source .* from 10.66.0.250'")
 (( n > 0 )) && ok "agent-gw logged the spoofed packets" "$n lines" || no "agent-gw logged the spoofed packets" "$n lines"
 # The jump user opens TCP 22 on the sandbox ranges only.
 r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W 192.0.2.7:22 jump@192.0.2.9 </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r != *SSH-2.0* ]] && ok "jump refuses 192.0.2.7:22" "$r" || no "jump refuses 192.0.2.7:22" "$r"
