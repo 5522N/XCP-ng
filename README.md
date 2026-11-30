@@ -255,6 +255,9 @@ As of 30 November 2026:
 .
 ├── README.md                     this file
 ├── CLAUDE.md                     workspace rules for Claude Code (local only)
+├── 4AI/                          instructions for other AI agents repeating this build for their own user
+│   ├── 01-xcp-ng-migration-and-installation.md   migrate or clean-install XCP-ng, make the host agent-manageable
+│   └── 02-management-agent.md                    design and build the management agent on that host
 ├── docs/images/                  screenshots used here
 ├── blueprints/                   exported Floorplan map, a single HTML file (addresses masked)
 ├── projects/
