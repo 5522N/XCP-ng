@@ -1179,6 +1179,23 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
       <div class="callout warn" id="rec-note"><span class="label">note</span><div></div></div>
     </div>
   </div>
+
+  <!-- Fig. 11: the toolkit as the Floorplan code map draws it (projects/floorplan, board "Server toolkit", dark theme,
+       details panel closed, label row trimmed). Captured 2026.11.30; the map masks every address before it is built. -->
+  <div class="two" style="margin-top:var(--sp-8)">
+    <div class="prose">
+      <div class="section-label">what the day left behind</div>
+      <p><b>A toolkit, not a pile of one-offs.</b> The code map of the repository groups the host project's 58 files by job: passwords and safety, building machines, monthly patching, Xen Orchestra and health, scripts that run on dom0, hardware remote control, and the move from VMware, kept as a record now that it is finished. Fifty of those files were written on this day.</p>
+      <p><b>Reading the board.</b> On the right is what the scripts touch: the Mac's Keychain, Xen Orchestra, and the host with its VMs. On the left is what calls them: the management agent's broker, built the next day, which runs four of these groups rather than doing the work itself. The other eight files arrived with it: the guard, autopilot and test-machine group, and the operation lock.</p>
+      <p>The full map can be explored in a browser: <a href="../blueprints/vmh000-home-lab-and-its-management-agent-map.html">blueprints/vmh000-home-lab-and-its-management-agent-map.html</a>.</p>
+    </div>
+    <figure class="fig">
+      <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ fig. 11 · the toolkit, as the code map draws it ]</span><span>⤢</span></div>
+        <div class="window-body flush"><button class="zoom" data-full="images/floorplan-toolkit.png" data-cap="The Server toolkit board from the repository's Floorplan code map: the broker on the left calls four groups of scripts, which reach the Keychain, Xen Orchestra and the host on the right."><img src="images/floorplan-toolkit.png" width="1095" height="1339" loading="lazy" alt="Floorplan board of the server toolkit: eight groups of scripts in a column, the broker on the left connected to Xen Orchestra and health, building machines, monthly patching, and guard, autopilot and test machines; on the right the Mac Keychain, Xen Orchestra and the vmh000 host they connect to."></button></div>
+      </div>
+      <figcaption class="figure-caption"><span>The host project as the Floorplan code map draws it. Click to enlarge.</span></figcaption>
+    </figure>
+  </div>
 </section>
 
 <!-- ================= 9 LESSONS ================= -->
@@ -1221,6 +1238,13 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
   </div>
 </footer>
 </main>
+
+<!-- Lightbox for enlarging figure images (the same component as management-agent.html). -->
+<dialog class="lightbox" id="lightbox" aria-label="Enlarged image">
+  <div class="window-bar"><span>[&gt;_]</span><span id="lb-title">[ image ]</span><button id="lb-close" aria-label="Close">close [esc]</button></div>
+  <img id="lb-img" alt="">
+  <div class="cap-bar" id="lb-cap"></div>
+</dialog>
 
 <script>
 /* xcpng-migration.html behaviour. Plain JS, no dependencies, works from file://.
@@ -1273,6 +1297,7 @@ chapters.forEach((id) => spy.observe(document.getElementById(id)));
 const inView = (e) => { const r = e.getBoundingClientRect(); return r.top < innerHeight * 0.7 && r.bottom > innerHeight * 0.3; };
 document.addEventListener("keydown", (ev) => {
   if (ev.metaKey || ev.ctrlKey || ev.altKey || /INPUT|TEXTAREA/.test(document.activeElement?.tagName ?? "")) return;
+  if ($("#lightbox").open) return;   // an enlarged image owns the keyboard until it is closed (Esc)
   if (/^[1-9]$/.test(ev.key)) document.getElementById(chapters[Number(ev.key) - 1]).scrollIntoView();
   else if (ev.key === "t" || ev.key === "T") setTheme(root.dataset.theme === "dark" ? "light" : "dark");
   else if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
@@ -1687,6 +1712,19 @@ $$("#les-filter button").forEach((b) => b.addEventListener("click", () => {
   $$("#les-filter button").forEach((x) => { x.classList.toggle("active", x === b); x.setAttribute("aria-pressed", x === b); });
   $$("#les tbody tr").forEach((tr) => tr.classList.toggle("hide", b.dataset.c !== "all" && tr.dataset.c !== b.dataset.c));
 }));
+
+/* ---------- lightbox: any .zoom button opens its image full size (Esc or a click outside closes it) ---------- */
+const lb = $("#lightbox");
+document.addEventListener("click", (ev) => {
+  const z = ev.target.closest(".zoom"); if (!z) return;
+  const img = z.querySelector("img");
+  $("#lb-img").src = z.dataset.full || img.src; $("#lb-img").alt = img.alt;
+  $("#lb-cap").textContent = z.dataset.cap || "";
+  $("#lb-title").textContent = "[ " + (z.closest(".window")?.querySelector(".window-bar span:nth-child(2)")?.textContent.replace(/[\[\]]/g, "").trim() || "image") + " ]";
+  lb.showModal();
+});
+$("#lb-close").addEventListener("click", () => lb.close());
+lb.addEventListener("click", (ev) => { if (ev.target === lb) lb.close(); });
 
 /* ---------- copy buttons ---------- */
 $$(".copy").forEach((b) => b.addEventListener("click", async () => {
