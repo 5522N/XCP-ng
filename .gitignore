@@ -23,3 +23,23 @@ floorplan/
 
 # macOS
 .DS_Store
+
+# Notes and documents that contain IP addresses (owner's request, 2026-11-30): they stay on this Mac only and are
+# never committed or pushed. Found by scanning every file for IPv4 addresses; they were also removed from all past
+# commits. Code and config files that contain addresses stay tracked (owner's choice). A NEW document with
+# addresses is not caught by these lines: add it here before its first commit.
+/CLAUDE.md
+/reference/journal/xcp-ng-manager_project-context-journal_ai.md
+/skills/xcp-ng/SKILL.md
+/projects/management-agent/LOG.md
+/projects/management-agent/PLAN.md
+/projects/management-agent/PHASE5.md
+/projects/management-agent/PHASE7.md
+/projects/management-agent/PHASE8.md
+/projects/management-agent/bakeoff/results/qwen3.6_35b-a3b-mlx-bf16.jsonl
+/projects/xcpng-migration/LOG.md
+/projects/xcpng-migration/CHANGES.md
+/projects/xcpng-migration/FINDINGS.md
+/projects/xcpng-migration/GUIDE.md
+/projects/xcpng-migration/PLAN.md
+/projects/xcpng-migration/README.md
