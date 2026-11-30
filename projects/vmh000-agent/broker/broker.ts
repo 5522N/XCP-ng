@@ -362,14 +362,33 @@ async function health() {
 		return { failures, checked_at: new Date().toISOString(), checks };
 	});
 }
+/**
+ * Map XO's `backup-jobs` listing to the broker's job shape: { name, kind, mode? }.
+ * XO marks VM jobs `type: "backup"` (with a `mode`, e.g. "delta") and metadata jobs `type: "metadataBackup"`;
+ * any other type (mirror jobs, should one be added) keeps its own name as the kind rather than being dropped.
+ * Why this listing: the earlier `backup/jobs/metadata` path answers 308 (to `backup/jobs/vm/metadata`), which was
+ * caught as "no jobs", so the agent's backups duty never watched the "XO config + pool metadata" job (found
+ * 2026-11-30). `backup-jobs` returns both jobs.
+ * @param list the parsed JSON array from `backup-jobs?fields=name,type,mode`
+ * @returns one entry per job; an entry without a name is skipped (the duty matches runs to jobs by name)
+ */
+export function backupJobsFrom(list: any[]): { name: string; kind: string; mode?: string }[] {
+	if (!Array.isArray(list)) throw new VerbError(502, "XO backup-jobs did not return a list");
+	return list.filter((j) => j && typeof j.name === "string" && j.name).map((j) => ({
+		name: j.name,
+		kind: j.type === "metadataBackup" ? "metadata" : j.type === "backup" ? "vm" : String(j.type ?? "unknown"),
+		...(typeof j.mode === "string" ? { mode: j.mode } : {}),
+	}));
+}
 async function backups() {
 	return cached("backups", 60_000, async () => {
-		const [jobsVm, jobsMeta, logs] = await Promise.all([
-			xo("backup/jobs/vm?fields=name,mode"), xo("backup/jobs/metadata?fields=name").catch(() => []), xo("backup/logs?fields=jobName,status,start,end")]);
+		// No .catch on the job listing: if XO cannot list jobs, the verb fails and the duty reports "could not check",
+		// instead of silently watching fewer jobs (the defect this replaced).
+		const [jobs, logs] = await Promise.all([xo("backup-jobs?fields=name,type,mode"), xo("backup/logs?fields=jobName,status,start,end")]);
 		const runs = (logs as any[]).sort((a, b) => b.start - a.start).slice(0, 20).map((l) => ({
 			job: l.jobName, status: l.status, started: new Date(l.start).toISOString(),
 			minutes: l.end ? Math.round((l.end - l.start) / 6000) / 10 : null }));
-		return { jobs: [...(jobsVm as any[]).map((j) => ({ name: j.name, kind: "vm", mode: j.mode })), ...(jobsMeta as any[]).map((j) => ({ name: j.name, kind: "metadata" }))], recent_runs: runs };
+		return { jobs: backupJobsFrom(jobs), recent_runs: runs };
 	});
 }
 /** Patch day of a month: the Wednesday after the second Tuesday, as scripts/patch-monthly.sh computes it. */
@@ -971,6 +990,17 @@ async function selftest(): Promise<number> {
 	rmSync(join(tmpdir(), `vmh000-passkeys-selftest-${process.pid}.json`), { force: true });
 
 	check("patch day rule matches patch-monthly.sh (2026-12 -> 2026-12-09)", patchRunDay(2026, 11).toISOString().startsWith("2026-12-09"));
+	{
+		// Shape of XO's real `backup-jobs?fields=name,type,mode` answer on 2026-11-30 (names only, no secrets).
+		const bj = backupJobsFrom([
+			{ name: "nightly guests (local)", type: "backup", mode: "delta", href: "/rest/v0/backup-jobs/a" },
+			{ name: "XO config + pool metadata (local)", type: "metadataBackup", href: "/rest/v0/backup-jobs/b" },
+			{ type: "backup" }]);
+		check("backups: both the VM and the metadata job are listed (the metadata job was missed before)",
+			bj.length === 2 && bj[0].kind === "vm" && bj[0].mode === "delta" && bj[1].kind === "metadata" && bj[1].name === "XO config + pool metadata (local)" && !("mode" in bj[1]));
+		let threw = false; try { backupJobsFrom("Permanent Redirect" as any); } catch { threw = true; }
+		check("backups: a non-list answer from XO is an error, never an empty job list", threw);
+	}
 	console.log(fails === 0 ? "SELFTEST PASS" : `SELFTEST FAIL (${fails})`);
 	return fails;
 }
