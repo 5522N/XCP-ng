@@ -20,9 +20,9 @@
   <key>ProgramArguments</key>
   <array>
     <string>/opt/homebrew/bin/node</string>
-    <string>/Users/zombie.pilot/Development/AI/CursorAI/Projects/scratchpad/projects/vmh000-agent/broker/broker.ts</string>
+    <string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/vmh000-agent/broker/broker.ts</string>
   </array>
-  <key>WorkingDirectory</key><string>/Users/zombie.pilot/Development/AI/CursorAI/Projects/scratchpad/projects/vmh000-agent/broker</string>
+  <key>WorkingDirectory</key><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/vmh000-agent/broker</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>BROKER_PORT</key><string>8471</string>

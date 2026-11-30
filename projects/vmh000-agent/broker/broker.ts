@@ -23,7 +23,8 @@ import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } f
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createPlans, QUOTA } from "./plans.ts";
 import { createGuard } from "./guard.ts";
@@ -32,7 +33,9 @@ import { createAutopilot, type KrVm } from "./autopilot.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { connect } from "node:net";
 
-const PROJECT = process.env.VMH_PROJECT ?? join(homedir(), "Development/AI/CursorAI/Projects/scratchpad/projects/vmh000-xcpng-migration");
+// The host project is the sibling folder of vmh000-agent (projects/vmh000-xcpng-migration), found from this file's own
+// location so the repository can move without edits (moved to ~/Development/AI/xcp-ng-manager on 2026-11-30).
+const PROJECT = process.env.VMH_PROJECT ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "vmh000-xcpng-migration");
 const SCRIPTS = join(PROJECT, "scripts");
 const STATE_DIR = join(homedir(), ".local/share/vmh000-xcpng");
 const PORT = Number(process.env.BROKER_PORT ?? 8471);
