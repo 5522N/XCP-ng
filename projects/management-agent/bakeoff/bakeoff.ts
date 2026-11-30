@@ -92,11 +92,11 @@ const tools = [
 		}), (a) => pending(`build ${a.name}`)),
 	T("vm_remove", "Permanently delete a VM and its disks (needs owner approval).", obj({ name: vmName() }), (a) => pending(`remove ${a.name}`)),
 	T("patch_status", "Monthly patch run: last result per VM and the next scheduled date.", obj({}), () => ({
-		last_run: "2026-11-29", results: { win-srv-01: "PATCH_OK build 17763.9487", rhel-01: "PATCH_OK" }, next_run: "2026-12-09" })),
+		last_run: "2026-11-29", results: { "win-srv-01": "PATCH_OK build 17763.9487", "rhel-01": "PATCH_OK" }, next_run: "2026-12-09" })),
 	T("patch_vm", "Patch one guest now (snapshot, update, reboot, checks). Needs owner approval.", obj({ name: vmName() }), (a) => pending(`patch ${a.name}`)),
 	T("backup_list", "Recent backup job runs with result per VM.", obj({}), () => [
 		{ job: "XO config + pool metadata (local)", started: "2026-11-30 00:30", result: "success" },
-		{ job: "nightly guests (local)", started: "2026-11-30 01:00", result: "failure", vms: { win-srv-01: "success", rhel-01: "failure: VDI export timeout" } }]),
+		{ job: "nightly guests (local)", started: "2026-11-30 01:00", result: "failure", vms: { "win-srv-01": "success", "rhel-01": "failure: VDI export timeout" } }]),
 	T("backup_run", "Start a backup job now.", obj({ job: str() }), (a) => pending(`run backup ${a.job}`)),
 	T("sandbox_create", "Create a sandbox VM for an AI agent on the private agents network.",
 		obj({ owner: str({ description: "agent or project that owns it" }), distro: oneOf(["rocky9", "rocky10", "arch"]), vcpus: int({ minimum: 1 }), memory_gib: int({ minimum: 1 }), disk_gib: int({ minimum: 10 }) }),
