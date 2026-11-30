@@ -1,0 +1,47 @@
+// cli.ts: talk to the vmh000 management agent from the Mac (a person, or Claude Code before the MCP
+// endpoint exists in phase 6). Reads AGENT_API_TOKEN from the Keychain (service vmh000-xcpng) itself;
+// the token is never printed or put on a command line.
+//
+// Usage: node cli.ts status
+//        node cli.ts ask [--conv NAME] [--wait SECONDS] [--id REQUEST_ID] "question"
+//        node cli.ts sub SUBMISSION_ID [--wait SECONDS]
+//        node cli.ts entries [--conv NAME] [--after ENTRY_ID] [--limit N]
+// Env:   AGENT_URL (default http://127.0.0.1:8470)
+import { execFileSync } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+const URL_BASE = process.env.AGENT_URL ?? "http://127.0.0.1:8470";
+const token = execFileSync("/usr/bin/security", ["find-generic-password", "-s", "vmh000-xcpng", "-a", "AGENT_API_TOKEN", "-w",
+	join(homedir(), "Library/Keychains/login.keychain-db")], { encoding: "utf8" }).trim();
+
+const args = process.argv.slice(2);
+const cmd = args.shift();
+const opt = (name: string, d?: string) => { const i = args.indexOf(`--${name}`); if (i < 0) return d; const v = args[i + 1]; args.splice(i, 2); return v; };
+async function call(method: string, path: string, body?: unknown) {
+	const r = await fetch(`${URL_BASE}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+	const j = await r.json();
+	if (!r.ok) { console.error(`HTTP ${r.status}: ${j.error ?? JSON.stringify(j)}`); process.exit(1); }
+	return j;
+}
+const show = (j: any) => {
+	if (j.answer !== undefined) { console.log(j.answer); console.error(`[submission ${j.submission_id}, ${j.status}]`); }
+	else console.log(JSON.stringify(j, null, 2));
+};
+
+if (cmd === "status") show(await call("GET", "/api/status"));
+else if (cmd === "ask") {
+	const conv = opt("conv", "ops")!, wait = Number(opt("wait", "300")), id = opt("id");
+	show(await call("POST", `/api/conversations/${conv}/messages`, { text: args.join(" "), wait_s: wait, ...(id ? { request_id: id } : {}) }));
+} else if (cmd === "sub") { const id = args.shift(); show(await call("GET", `/api/submissions/${id}?wait_s=${opt("wait", "0")}`)); }
+else if (cmd === "entries") {
+	const conv = opt("conv", "ops")!, after = opt("after", "0"), limit = opt("limit", "50");
+	const j = await call("GET", `/api/conversations/${conv}/entries?after=${after}&limit=${limit}`);
+	for (const e of j.entries) {
+		const head = `#${e.id} ${e.role ?? e.kind}`;
+		if (e.tool_calls) console.log(`${head} calls ${e.tool_calls.map((c: any) => `${c.name}(${JSON.stringify(c.arguments)})`).join(", ")}`);
+		else if (e.role === "toolResult") console.log(`${head} ${e.tool}${e.is_error ? " ERROR" : ""}: ${String(e.text ?? "").slice(0, 160).replace(/\s+/g, " ")}`);
+		else if (e.text) console.log(`${head}: ${e.text}`);
+		else console.log(head);
+	}
+} else { console.error("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID]"); process.exit(2); }

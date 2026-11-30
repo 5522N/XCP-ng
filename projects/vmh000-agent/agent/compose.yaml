@@ -1,0 +1,46 @@
+# compose.yaml: the vmh000 management agent container (PLAN.md phase 3).
+# Start it with `zsh up.sh` (not bare `docker compose up`): up.sh reads the two tokens from the Mac's
+# Keychain into its own environment, and Compose copies them into the container as secret files
+# (/run/secrets/*). They are not in any file in the home folder and not container environment variables
+# (`docker inspect` does not show them). They DO persist in the container's writable layer, which lives
+# inside Docker Desktop's disk image on the Mac, until the container is removed or recreated.
+name: vmh000-agent
+
+services:
+  agent:
+    build: .
+    image: vmh000-agent:phase3
+    container_name: vmh000-agent
+    restart: unless-stopped            # comes back after a crash or a Docker Desktop restart
+    init: false                        # the image runs tini itself
+    ports:
+      - "127.0.0.1:8470:8470"          # loopback only (decision D5)
+    environment:
+      OLLAMA_URL: http://host.docker.internal:11435/v1     # the agent's own Ollama (decision D2)
+      MODEL_ID: qwen3.6:35b-a3b-mlx-bf16
+      BROKER_URL: http://host.docker.internal:8471         # the broker (decision D1)
+    volumes:
+      - agent-data:/data               # named volume, not a bind mount (SQLite WAL)
+    secrets:
+      - broker_token
+      - agent_api_token
+    # No `read_only: true`: Compose can only copy `environment:` secrets into a writable container
+    # ("`file` is the sole supported option" otherwise), and a secrets FILE would put the tokens in a
+    # plain file in the home folder. The process still runs as the unprivileged user `node`, with no
+    # capabilities.
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 2g
+    stop_grace_period: 30s
+
+volumes:
+  agent-data:
+    name: vmh000-agent-data
+
+secrets:
+  broker_token:
+    environment: BROKER_TOKEN
+  agent_api_token:
+    environment: AGENT_API_TOKEN

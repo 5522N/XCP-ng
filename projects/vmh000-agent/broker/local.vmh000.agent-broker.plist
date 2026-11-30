@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  local.vmh000.agent-broker: the vmh000 broker (PLAN.md decision D1), phase 2 = read verbs only.
+
+  Native macOS (not in Docker) because it runs the proven vmh000 scripts, which need zsh, the Keychain
+  (security), ssh with the agent key and Homebrew tools. Bound to 127.0.0.1:8471; the agent container
+  reaches it as host.docker.internal:8471 with the bearer token BROKER_TOKEN (Keychain).
+
+  Install:   cp broker/local.vmh000.agent-broker.plist ~/Library/LaunchAgents/
+             launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.vmh000.agent-broker.plist
+  Restart:   launchctl kickstart -k gui/$(id -u)/local.vmh000.agent-broker   (after editing broker.ts
+             or rotating BROKER_TOKEN)
+  Remove:    launchctl bootout gui/$(id -u)/local.vmh000.agent-broker  (then delete the copied plist)
+  Log:       ~/Library/Logs/vmh000-agent-broker.log (one line per request; scrubbed; no query strings)
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.vmh000.agent-broker</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/zombie.pilot/Development/AI/CursorAI/Projects/scratchpad/projects/vmh000-agent/broker/broker.ts</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/zombie.pilot/Development/AI/CursorAI/Projects/scratchpad/projects/vmh000-agent/broker</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>BROKER_PORT</key><string>8471</string>
+    <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <!-- Start at login; restart if it exits, but not faster than every 30 s (a missing token would loop). -->
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>/Users/zombie.pilot/Library/Logs/vmh000-agent-broker.log</string>
+  <key>StandardErrorPath</key><string>/Users/zombie.pilot/Library/Logs/vmh000-agent-broker.log</string>
+</dict>
+</plist>

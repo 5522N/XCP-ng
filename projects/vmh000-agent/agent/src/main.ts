@@ -1,0 +1,240 @@
+// main.ts: the vmh000 management agent (PLAN.md phase 3). Runs in the Docker container "vmh000-agent".
+//
+// One Node process that:
+//   - opens a pi-durable Harness on SQLite in the named volume (/data/agent.sqlite) and calls resume(),
+//     so any run or tool call a crash or `docker kill` cut off continues (replay-safe tools rerun);
+//   - drives the dedicated local LLM (Ollama on the Mac, OLLAMA_URL) through pi-ai's OpenAI-completions API;
+//   - offers the model the read-only skills in skills.ts, which call the broker (BROKER_URL);
+//   - serves a small HTTP API (port 8470) for the CLI, and later the web UI and the MCP endpoint.
+//
+// Secrets: two files mounted by Docker Compose from the Mac's Keychain at `up.sh` time:
+//   /run/secrets/broker_token     the broker's bearer token (the agent's only way to reach vmh000)
+//   /run/secrets/agent_api_token  the token callers of this API must present
+// Neither is ever logged, returned or given to the model; both are registered for scrubbing.
+//
+// API (all need "Authorization: Bearer <agent_api_token>"):
+//   GET  /api/status                                  model, conversations, busy flags
+//   GET  /api/conversations                           names → ids
+//   POST /api/conversations/<name>/messages           {"text", "request_id"?, "wait_s"?} → submission
+//   GET  /api/submissions/<id>?wait_s=N               status, and the answer once done
+//   GET  /api/conversations/<name>/entries?after=ID&limit=N   simplified transcript (oldest first)
+// Conversation names: lower-case letters, digits and dashes. "ops" is the root conversation.
+import { readFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { timingSafeEqual } from "node:crypto";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { AgentDoc, AssistantEntry, createRegistry, defineDoc, Harness } from "@earendil-works/pi-durable";
+import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
+import { createSkills, INSTRUCTIONS } from "./skills.ts";
+import { registerOwnSecret, scrubAll } from "./scrub.ts";
+
+const context = BACKGROUND_CONTEXT;
+const env = (k: string, d: string) => process.env[k] ?? d;
+const OLLAMA_URL = env("OLLAMA_URL", "http://host.docker.internal:11435/v1");
+const MODEL_ID = env("MODEL_ID", "qwen3.6:35b-a3b-mlx-bf16");
+const BROKER_URL = env("BROKER_URL", "http://host.docker.internal:8471");
+const DB = env("AGENT_DB", "/data/agent.sqlite");
+const PORT = Number(env("PORT", "8470"));
+const readSecret = (name: string) => {
+	const file = env(`${name.toUpperCase()}_FILE`, `/run/secrets/${name}`);
+	const v = readFileSync(file, "utf8").trim();
+	if (v.length < 32) throw new Error(`secret ${name} is missing or too short (${file})`);
+	registerOwnSecret(v);
+	return v;
+};
+const BROKER_TOKEN = readSecret("broker_token");
+const API_TOKEN = readSecret("agent_api_token");
+const log = (msg: string) => console.log(`${new Date().toISOString()} ${scrubAll(msg)}`);
+
+// ---- model: the dedicated Ollama instance; contextWindow bounds the agent's own context, because the
+// MLX runner does not enforce OLLAMA_CONTEXT_LENGTH (tested 2026-11-30): pi-durable compacts before it.
+const model: Model<"openai-completions"> = {
+	id: MODEL_ID, name: MODEL_ID, api: "openai-completions", provider: "ollama", baseUrl: OLLAMA_URL,
+	reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	contextWindow: 65536, maxTokens: 8192,
+};
+const models = createModels();
+models.setProvider(createProvider({
+	id: "ollama", name: "Ollama (agent instance)", baseUrl: OLLAMA_URL,
+	// A dummy key: the OpenAI-completions API refuses an empty one, and Ollama ignores it.
+	auth: { apiKey: { name: "Ollama", resolve: async () => ({ auth: { apiKey: "ollama" } }) } },
+	models: [model], api: openAICompletionsApi(),
+}));
+
+// ---- named conversations: a Session-scoped document maps names to conversation ids, so names
+// survive restarts in the same store as the conversations themselves.
+const Names = defineDoc<{ byName: Record<string, number> }>({
+	kind: "vmh000.conversation-names", version: 1, scope: "session", history: "latest",
+	initial: () => ({ byName: {} }), checkpointWhen: () => true,
+} as any);
+
+const registry = createRegistry();
+const Skills = createSkills({ url: BROKER_URL, token: BROKER_TOKEN });
+registry.install(Skills);
+const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: INSTRUCTIONS, maxTurns: 12 } as const;
+
+const harness = await Harness.open(await openNodeSqliteStorage(DB), {
+	models, registry,
+	settings: { stream: { timeoutMs: 300_000 }, retry: { maxRetries: 3 } },
+	onReport: (r: any) => log(`report ${r.kind}${r.reason ? ` (${r.reason})` : ""}${r.task ? ` task ${r.task.kind}` : ""}: ${String(r.error?.message ?? "")}`),
+} as any, context);
+const root = await harness.root(context, { agent: AGENT } as any);
+// Each conversation STORES its agent settings (model, instructions, maxTurns) when it is created, so a
+// change to INSTRUCTIONS or MODEL_ID would otherwise never reach existing conversations (for example "ops"
+// would keep saying "read only" after write tools arrive). Re-apply the current settings to every known
+// conversation at start-up; configure() is one commit each and changes nothing when already current.
+{
+	const doc = (await harness.snapshot(Names as any, context)) as any;
+	const ids = [root.id, ...Object.values(doc?.byName ?? {})];
+	// Evidence for the claim above: is the root's STORED instruction text the current one?
+	const current = async () => { const st = (await harness.snapshot(AgentDoc as any, root.id, context)) as any; return st?.instructions === INSTRUCTIONS; };
+	log(`root instructions current before re-apply: ${await current()}`);
+	for (const id of ids) {
+		const conv: any = id === root.id ? root : await harness.conversation(id as any, context);
+		if (conv) await conv.configure(AGENT, context);
+	}
+	log(`agent settings applied to ${ids.length} conversation(s); root instructions current after: ${await current()}`);
+}
+harness.resume(); // continue whatever the last process left unfinished (the phase 3 gate)
+harness.closed.then((end: any) => { log(`harness closed: ${end.kind}`); process.exit(end.kind === "failed" ? 1 : 0); });
+
+// RULE (phase 3 lesson): never pass an unchecked value into a Harness call. pi-durable treats ANY storage
+// error as fatal, so one bad id from a caller would close the Harness and restart the whole agent.
+// Every id that reaches the Harness goes through posInt(), and name lookups use own properties only
+// (a plain `byName[name]` would return Object.prototype.constructor for the name "constructor").
+class HttpError extends Error { status: number; constructor(status: number, m: string) { super(m); this.status = status; } }
+function posInt(v: unknown, what: string): number {
+	const n = typeof v === "number" ? v : typeof v === "string" && /^[0-9]{1,15}$/.test(v) ? Number(v) : NaN;
+	if (!Number.isSafeInteger(n) || n < 1) throw new HttpError(400, `${what} must be a positive integer`);
+	return n;
+}
+async function namesMap(): Promise<Record<string, number>> {
+	const doc = (await harness.snapshot(Names as any, context)) as any;
+	return doc?.byName ?? {};
+}
+async function idForName(name: string): Promise<number | undefined> {
+	const map = await namesMap();
+	return Object.hasOwn(map, name) ? posInt(map[name], "stored conversation id") : undefined;
+}
+// Creating a named conversation is lookup-then-create; one in-process lock stops two first messages to
+// the same new name from making two conversations (this process is the store's only writer).
+let creating: Promise<unknown> = Promise.resolve();
+async function conversationByName(name: string, create: boolean) {
+	if (name === "ops") return root;
+	const id = await idForName(name);
+	if (id !== undefined) return harness.conversation(id as any, context);
+	if (!create) return undefined;
+	const made = creating.then(async () => {
+		const again = await idForName(name);
+		if (again !== undefined) return harness.conversation(again as any, context);
+		const conv = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: AGENT } as any, context);
+		await harness.commit(async (tx: any) => { (await tx.doc(Names)).byName[name] = conv.id; }, context);
+		return conv;
+	});
+	creating = made.catch(() => undefined);
+	return made;
+}
+
+// ---- turning entries into something a CLI or UI can show ---------------------------------------------
+const textOf = (content: any): string =>
+	typeof content === "string" ? content : Array.isArray(content) ? content.filter((c: any) => c.type === "text").map((c: any) => c.text).join("") : "";
+function simplify(e: any) {
+	const m = e.model?.[0];
+	const out: any = { id: e.id, kind: e.kind };
+	if (m) {
+		out.role = m.role;
+		const text = textOf(m.content);
+		if (text) out.text = text;
+		const calls = Array.isArray(m.content) ? m.content.filter((c: any) => c.type === "toolCall") : [];
+		if (calls.length) out.tool_calls = calls.map((c: any) => ({ name: c.name, arguments: c.arguments }));
+		if (m.role === "toolResult") { out.tool = m.toolName; out.is_error = !!m.isError; }
+	}
+	return out;
+}
+async function answerText(conv: any, answerId: unknown): Promise<string> {
+	const e: any = await conv.commit((tx: any) => tx.entry(AssistantEntry, answerId), context);
+	return textOf(e?.model?.[0]?.content);
+}
+async function settle(conv: any, sub: any, waitS: number) {
+	const result: any = { submission_id: sub.id, conversation_id: conv.id, status: "working" };
+	if (waitS <= 0) return result;
+	const settled: any = await Promise.race([sub.wait(context), new Promise((r) => setTimeout(() => r(undefined), waitS * 1000))]);
+	if (!settled) return result;
+	result.status = settled.status;
+	if (settled.status === "done" && settled.answer !== undefined) result.answer = await answerText(conv, settled.answer);
+	else if (settled.reason) result.reason = `${settled.reason}${settled.detail ? `: ${settled.detail}` : ""}`;
+	return result;
+}
+
+// ---- HTTP API ------------------------------------------------------------------------------------------
+const tok = Buffer.from(API_TOKEN);
+const authed = (req: IncomingMessage) => {
+	const got = Buffer.from(String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
+	return got.length === tok.length && timingSafeEqual(got, tok);
+};
+const send = (res: ServerResponse, status: number, body: unknown) => {
+	res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+	res.end(scrubAll(JSON.stringify(body)));
+};
+const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) => {
+	let s = ""; req.on("data", (c) => { s += c; if (s.length > 64_000) reject(new Error("body too large")); });
+	req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new Error("body is not JSON")); } });
+});
+const NAME = "([a-z0-9][a-z0-9-]{0,40})";
+
+createServer(async (req, res) => {
+	const url = new URL(req.url ?? "/", "http://agent");
+	const t0 = Date.now();
+	let status = 200;
+	try {
+		if (url.pathname === "/healthz") return send(res, 200, { ok: true }); // for Docker's healthcheck; no data
+		if (!authed(req)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
+		let m: RegExpMatchArray | null;
+		if (req.method === "GET" && url.pathname === "/api/status") {
+			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: 3, read_only: true, conversations: { ops: root.id, ...(await namesMap()) } });
+		}
+		if (req.method === "GET" && url.pathname === "/api/conversations") {
+			return send(res, 200, { ops: root.id, ...(await namesMap()) });
+		}
+		if (req.method === "POST" && (m = url.pathname.match(new RegExp(`^/api/conversations/${NAME}/messages$`)))) {
+			const body = await readBody(req);
+			if (typeof body.text !== "string" || !body.text.trim()) throw new HttpError(400, "text is required");
+			const conv = await conversationByName(m[1], true);
+			const draft: any = { type: "input", content: body.text };
+			if (typeof body.request_id === "string") draft.requestId = body.request_id.slice(0, 120);
+			const sub = await conv!.submit(draft, context);
+			log(`submit ${m[1]} submission ${sub.id}`);
+			return send(res, 200, await settle(conv, sub, Math.min(Number(body.wait_s ?? 0) || 0, 600)));
+		}
+		if (req.method === "GET" && (m = url.pathname.match(/^\/api\/submissions\/(\d+)$/))) {
+			const sub: any = await harness.submission(posInt(m[1], "submission id") as any, context);
+			if (!sub) throw new HttpError(404, "no such submission");
+			// The handle has only id/status/wait/abort: the conversation id is in its stored record.
+			// (Passing undefined here once reached SQLite as an unbindable parameter, which pi-durable
+			// treats as a storage failure that closes the Harness: found by the phase 3 gate.)
+			const record: any = await sub.status(context);
+			const conv = await harness.conversation(posInt(record.conversationId, "conversation id") as any, context);
+			if (!conv) throw new HttpError(404, "submission's conversation not found");
+			return send(res, 200, await settle(conv, sub, Math.min(Number(url.searchParams.get("wait_s") ?? 0) || 0, 600)));
+		}
+		if (req.method === "GET" && (m = url.pathname.match(new RegExp(`^/api/conversations/${NAME}/entries$`)))) {
+			const conv: any = await conversationByName(m[1], false);
+			if (!conv) throw new HttpError(404, `no conversation called ${m[1]}`);
+			const afterRaw = url.searchParams.get("after") ?? "0";
+			const after = afterRaw === "0" ? 0 : posInt(afterRaw, "after");
+			const limit = Math.min(posInt(url.searchParams.get("limit") ?? "50", "limit"), 200);
+			const page: any = await conv.entries({ order: "ascending", ...(after ? { minEntryId: after + 1 } : {}) }, limit, undefined, context);
+			return send(res, 200, { conversation: m[1], entries: page.items.map(simplify) });
+		}
+		status = 404; send(res, 404, { error: "not found" });
+	} catch (e: any) {
+		status = e instanceof HttpError ? e.status : 500;
+		send(res, status, { error: e instanceof HttpError ? e.message : String(e?.message ?? e) });
+	} finally {
+		if (url.pathname !== "/healthz") log(`${req.method} ${url.pathname} ${status} ${Date.now() - t0}ms`);
+	}
+}).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase 3, read-only) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
+
+for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, async () => { log(`${sig}: closing`); await harness.close(context); process.exit(0); });

@@ -1,0 +1,6 @@
+{
+  "name": "vmh000-broker",
+  "private": true,
+  "type": "module",
+  "description": "vmh000 broker: read verbs over the proven scripts, scrubbing, operation lock (no dependencies)"
+}

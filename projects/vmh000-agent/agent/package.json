@@ -1,0 +1,12 @@
+{
+  "name": "vmh000-agent",
+  "version": "1.0.0",
+  "description": "vmh000 management agent: pi-durable harness, read-only skills over the broker, HTTP API",
+  "type": "module",
+  "dependencies": {
+    "@earendil-works/chord": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/pi-schema": "1.7.0"
+  }
+}

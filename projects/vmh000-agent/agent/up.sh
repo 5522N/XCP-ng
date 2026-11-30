@@ -1,0 +1,19 @@
+#!/bin/zsh
+# up.sh: build and (re)start the vmh000 agent container with its two tokens from the Keychain.
+# The tokens are in this script's environment only while `docker compose up` runs; Compose copies the
+# `environment:` secrets in compose.yaml into files under /run/secrets in the container (its writable
+# layer, inside Docker Desktop's disk image; never a file in the home folder).
+# Usage: up.sh [extra docker compose up arguments]   e.g. up.sh --force-recreate
+set -eu
+cd ${0:A:h}
+source ../../vmh000-xcpng-migration/scripts/secrets.sh
+secret_load BROKER_TOKEN AGENT_API_TOKEN
+docker compose up -d --build "$@"
+unset BROKER_TOKEN AGENT_API_TOKEN
+# Wait for the healthcheck rather than assuming it started.
+for i in {1..30}; do
+  st=$(docker inspect -f '{{.State.Health.Status}}' vmh000-agent 2>/dev/null || echo missing)
+  [[ $st == healthy ]] && { echo "vmh000-agent healthy"; exit 0; }
+  sleep 2
+done
+echo "vmh000-agent not healthy after 60 s (status: $st)"; docker logs --tail 20 vmh000-agent; exit 1

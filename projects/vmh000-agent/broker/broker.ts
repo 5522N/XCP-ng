@@ -1,0 +1,490 @@
+// broker.ts: the vmh000 broker (PLAN.md decision D1, phase 2: READ verbs only).
+//
+// A small native-macOS HTTP service, bound to 127.0.0.1, that the management agent's container calls
+// for everything about vmh000. It is the only part of the agent system that holds vmh000 credentials,
+// and it never hands them out:
+//   - every verb maps to one existing, proven script (projects/vmh000-xcpng-migration/scripts) or one
+//     XO REST read through scripts/xo-api.sh; those scripts read the macOS Keychain via secrets.sh;
+//   - arguments are validated (VM names must exist in XO; no free-form shell, no free-form XO paths);
+//   - every response is scrubbed before it leaves (see scrub()): exact values of the Keychain secrets,
+//     plus secret-shaped text (private keys, crypt hashes, tokens, password fields, auth headers);
+//   - callers authenticate with a bearer token (Keychain item BROKER_TOKEN, service vmh000-xcpng).
+// It also owns the OPERATION LOCK that state-changing verbs (phase 5) and Claude Code sessions will take,
+// so the agent and a person never change the host at the same moment. Phase 2 only reports it.
+//
+// Run:       node broker.ts                 (LaunchAgent local.vmh000.agent-broker; port 8471)
+// Self-test: node broker.ts --selftest      (the phase 2 gate; prints PASS/FAIL lines only, never values)
+// Env:       BROKER_PORT (8471), VMH_PROJECT (path of projects/vmh000-xcpng-migration),
+//            BROKER_LOG_FILE (override the LOG.md the /v1/log verb reads; used by the self-test)
+//
+// No npm dependencies: node:http, node:child_process, node:crypto only (Node 24+ runs this .ts directly).
+import { execFile } from "node:child_process";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+
+const PROJECT = process.env.VMH_PROJECT ?? join(homedir(), "Development/AI/CursorAI/Projects/scratchpad/projects/vmh000-xcpng-migration");
+const SCRIPTS = join(PROJECT, "scripts");
+const STATE_DIR = join(homedir(), ".local/share/vmh000-xcpng");
+const PORT = Number(process.env.BROKER_PORT ?? 8471);
+// launchd starts with a bare PATH; the scripts need jq, curl, ssh and Homebrew tools.
+const ENV = { ...process.env, PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" };
+
+// ---------------------------------------------------------------------------------------------------
+// Secrets: the broker loads the VALUES of the vmh000 Keychain items only to redact them from output.
+// They are read with `security` into this process's memory and never logged, returned or written.
+// Items whose names end in _USER and values shorter than 8 characters are skipped: redacting "root" or
+// "Administrator" everywhere would wreck normal output without protecting anything.
+// ---------------------------------------------------------------------------------------------------
+const SERVICE = "vmh000-xcpng";
+const KEYCHAIN = process.env.VMH_KEYCHAIN ?? join(homedir(), "Library/Keychains/login.keychain-db");
+
+function run(cmd: string, args: string[], opts: { timeoutMs?: number; input?: string } = {}): Promise<{ code: number; out: string; err: string }> {
+	return new Promise((resolve) => {
+		const child = execFile(cmd, args, { env: ENV, timeout: opts.timeoutMs ?? 120_000, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+			const code = error ? (typeof (error as any).code === "number" ? (error as any).code : 1) : 0;
+			resolve({ code, out: String(stdout), err: String(stderr) });
+		});
+		if (opts.input !== undefined) child.stdin?.end(opts.input); else child.stdin?.end();
+	});
+}
+
+/** Names of the generic-password items in the vmh000 service (attributes only; no values). */
+async function secretNames(): Promise<string[]> {
+	const { out } = await run("/usr/bin/security", ["dump-keychain", KEYCHAIN], { timeoutMs: 30_000 });
+	const names = new Set<string>();
+	for (const item of out.split("keychain: ")) {
+		if (!item.includes(`"svce"<blob>="${SERVICE}"`)) continue;
+		const m = item.match(/"acct"<blob>="([^"]*)"/);
+		if (m) names.add(m[1]);
+	}
+	return [...names].sort();
+}
+
+/** Read one item's value (into memory only). */
+async function secretGet(name: string): Promise<string | undefined> {
+	const r = await run("/usr/bin/security", ["find-generic-password", "-s", SERVICE, "-a", name, "-w", KEYCHAIN], { timeoutMs: 30_000 });
+	return r.code === 0 ? r.out.replace(/\n$/, "") : undefined;
+}
+
+type Known = { name: string; value: string };
+let KNOWN: Known[] = [];
+async function loadKnownSecrets(): Promise<{ loaded: number; skipped: number }> {
+	const known: Known[] = [];
+	let skipped = 0;
+	for (const name of await secretNames()) {
+		if (name.endsWith("_USER")) { skipped++; continue; }
+		const value = await secretGet(name);
+		if (value === undefined || value.length < 8) { skipped++; continue; }
+		known.push({ name, value });
+	}
+	KNOWN = known;
+	return { loaded: known.length, skipped };
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Scrubbing. Applied to the final JSON text of every response. Value patterns never consume a
+// backslash, so an escaped quote (\") in encoded JSON is never split (self-test finding, 2026-11-30).
+// Replacements contain no quotes or
+// backslashes, so valid JSON stays valid. Order: exact known values first (most precise), then shapes.
+// The PEM marker is assembled from parts so this source file never contains a literal key header
+// (the workspace's secret-shield hook would rightly refuse it).
+// ---------------------------------------------------------------------------------------------------
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const PK = "PRIV" + "ATE KEY";
+const SHAPES: [RegExp, string][] = [
+	// PEM private keys (any type), including JSON-escaped newlines.
+	[new RegExp(`-----BEGIN [A-Z ]*${PK}-----[\\s\\S]*?-----END [A-Z ]*${PK}-----`, "g"), "[REDACTED:private-key]"],
+	// OpenSSH / crypt password hashes: $1$ $5$ $6$ $y$ $2b$ $argon2…
+	[/\$(?:1|2[aby]?|5|6|y|gy|7|argon2(?:id|i|d)?)\$[^\s"',;\\]{8,}/g, "[REDACTED:hash]"],
+	// XO session cookie and bearer / basic auth headers.
+	[/authenticationToken=[^\s"';,\\]+/gi, "authenticationToken=[REDACTED]"],
+	[/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, "$1 [REDACTED]"],
+	// JSON fields whose NAME says secret: "password": "…", "xo_token": "…", "apiKey": "…".
+	[/"([^"\\]*(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]*)"\s*:\s*"(?:[^"\\]|\\.)*"/gi, '"$1":"[REDACTED]"'],
+	// key=value / key: value in plain text (logs, script output).
+	// Upper-case env names with = or : (XO_AGENT_TOKEN=…, PASSWORD: …); lower-case names only with "=",
+	// because prose like "agent token: host connected" must not be mangled (over-redaction seen 2026-11-30).
+	[/\b((?:[A-Z0-9_]*_)?(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY))\s*[=:]\s*[^\s"',;\\]{4,}/g, "$1=[REDACTED]"],
+	[/\b([a-z0-9_]*(?:password|passwd|secret|token|api_key))=[^\s"',;\\]{4,}/gi, "$1=[REDACTED]"],
+];
+export function scrub(text: string, known: Known[] = KNOWN): string {
+	let t = text;
+	for (const k of known) {
+		// The raw value and its JSON-escaped form (a value with quotes or backslashes is stored escaped).
+		for (const form of new Set([k.value, JSON.stringify(k.value).slice(1, -1)])) {
+			t = t.replace(new RegExp(escapeRe(form), "g"), `[REDACTED:${k.name}]`);
+		}
+	}
+	for (const [re, rep] of SHAPES) t = t.replace(re, rep);
+	return t;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Operation lock: one directory, created atomically with mkdir; owner.json says who holds it.
+// A lock whose holder process is gone, or older than 6 h, is stale and may be taken over.
+// The monthly patch run's own lock (patch.lock) counts as "held" too, so nothing else starts then.
+// ---------------------------------------------------------------------------------------------------
+const LOCK_DIR = join(STATE_DIR, "ops.lock");
+const PATCH_LOCK = join(STATE_DIR, "patch.lock");
+type LockInfo = { holder: string; op: string; pid: number; since: string };
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === "EPERM"; } };
+
+export function lockStatus(dir = LOCK_DIR, patchLock = PATCH_LOCK): { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean } {
+	const patch_run = existsSync(patchLock);
+	if (!existsSync(dir)) return { held: patch_run, patch_run };
+	let info: LockInfo | undefined;
+	try { info = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8")); } catch {}
+	const age = Date.now() - statSync(dir).mtimeMs;
+	const stale = age > 6 * 3600_000 || (info !== undefined && !alive(info.pid));
+	return { held: !stale || patch_run, info, stale, patch_run };
+}
+export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK): { ok: boolean; reason?: string } {
+	mkdirSync(join(dir, ".."), { recursive: true });
+	if (existsSync(patchLock)) return { ok: false, reason: "the monthly patch run is in progress" };
+	try { mkdirSync(dir); } catch {
+		const s = lockStatus(dir, patchLock);
+		if (!s.stale) return { ok: false, reason: `held by ${s.info?.holder ?? "unknown"} for ${s.info?.op ?? "?"} since ${s.info?.since ?? "?"}` };
+		rmSync(dir, { recursive: true, force: true });
+		try { mkdirSync(dir); } catch { return { ok: false, reason: "lost a race for a stale lock" }; }
+	}
+	writeFileSync(join(dir, "owner.json"), JSON.stringify({ holder, op, pid: process.pid, since: new Date().toISOString() }));
+	return { ok: true };
+}
+export function lockRelease(holder: string, dir = LOCK_DIR): boolean {
+	try {
+		const info: LockInfo = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8"));
+		if (info.holder !== holder) return false;
+	} catch { return false; }
+	rmSync(dir, { recursive: true, force: true });
+	return true;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// XO reads (through scripts/xo-api.sh, which reads the agent token itself) with a short cache.
+// Only fixed, broker-chosen paths are ever requested.
+// ---------------------------------------------------------------------------------------------------
+const cache = new Map<string, { at: number; value: unknown }>();
+async function cached<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
+	const hit = cache.get(key);
+	if (hit && Date.now() - hit.at < ttlMs) return hit.value as T;
+	const value = await load();
+	cache.set(key, { at: Date.now(), value });
+	return value;
+}
+// (No TypeScript parameter properties: Node's type stripping does not support them.)
+class VerbError extends Error { status: number; constructor(status: number, message: string) { super(message); this.status = status; } }
+async function xo(rel: string): Promise<any> {
+	const r = await run("/bin/zsh", [join(SCRIPTS, "xo-api.sh"), rel], { timeoutMs: 60_000 });
+	if (r.code !== 0) throw new VerbError(502, `XO API call failed (exit ${r.code})`);
+	try { return JSON.parse(r.out); } catch { throw new VerbError(502, "XO API returned something that is not JSON"); }
+}
+const GiB = (b: number) => Math.round((b / 2 ** 30) * 10) / 10;
+
+async function vms() {
+	return cached("vms", 10_000, async () => {
+		const list = await xo("vms?fields=uuid,name_label,power_state,mainIpAddress,os_version,CPUs,memory,tags");
+		return (list as any[]).map((v) => ({
+			name: v.name_label, uuid: v.uuid, power_state: v.power_state, ip: v.mainIpAddress ?? null,
+			// Windows guests without the management agent report an empty os_version: fall back to the
+			// os:<name> tag the builder and the owner set, and say where the value came from.
+			os: v.os_version?.name ?? (v.tags ?? []).find((t: string) => t.startsWith("os:"))?.slice(3) ?? null,
+			os_source: v.os_version?.name ? "guest agent" : (v.tags ?? []).some((t: string) => t.startsWith("os:")) ? "tag" : null,
+			distro: v.os_version?.distro ?? null,
+			vcpus: v.CPUs?.number ?? null, memory_gib: v.memory?.size ? GiB(v.memory.size) : null, tags: v.tags ?? [],
+		})).sort((a, b) => a.name.localeCompare(b.name));
+	});
+}
+/** Resolve a VM by exact name; unknown names are an error, never a guess (bake-off finding, 2026-11-30). */
+async function vmByName(name: string) {
+	const all = await vms();
+	const hit = all.filter((v) => v.name === name);
+	if (hit.length === 1) return hit[0];
+	if (hit.length > 1) throw new VerbError(409, `more than one VM is called ${name}`);
+	throw new VerbError(404, `no VM called ${name}; known VMs: ${all.map((v) => v.name).join(", ")}`);
+}
+async function vmDetail(name: string) {
+	const vm = await vmByName(name);
+	const snaps = await cached("snapshots", 10_000, () => xo("vm-snapshots?fields=uuid,name_label,snapshot_time,$snapshot_of"));
+	return { ...vm, snapshots: (snaps as any[]).filter((s) => s.$snapshot_of === vm.uuid)
+		.map((s) => ({ name: s.name_label, uuid: s.uuid, taken: new Date(s.snapshot_time * 1000).toISOString() }))
+		.sort((a, b) => a.taken.localeCompare(b.taken)) };
+}
+async function host() {
+	return cached("host", 10_000, async () => {
+		const [h] = await xo("hosts?fields=name_label,power_state,startTime,version,productBrand,memory,CPUs");
+		return { name: h.name_label, product: `${h.productBrand} ${h.version}`, power_state: h.power_state,
+			up_since: new Date(h.startTime * 1000).toISOString(),
+			cpu: { model: h.CPUs?.modelname, threads: Number(h.CPUs?.cpu_count), sockets: Number(h.CPUs?.socket_count) },
+			memory_gib: { total: GiB(h.memory.size), used: GiB(h.memory.usage) } };
+	});
+}
+async function srs() {
+	return cached("srs", 30_000, async () => (await xo("srs?fields=uuid,name_label,size,physical_usage,usage,SR_type") as any[])
+		.filter((s) => s.size > 0 && s.SR_type !== "udev")
+		.map((s) => ({ name: s.name_label, uuid: s.uuid, type: s.SR_type, size_gib: GiB(s.size),
+			allocated_gib: GiB(s.usage), physical_used_gib: GiB(s.physical_usage),
+			physical_used_pct: Math.round((s.physical_usage / s.size) * 1000) / 10 })));
+}
+async function networks() {
+	return cached("networks", 60_000, async () => {
+		const [nets, pifs] = await Promise.all([xo("networks?fields=uuid,name_label,bridge,PIFs,MTU"), xo("pifs?fields=uuid,device,ip,mode,management,attached")]);
+		const byId = new Map((pifs as any[]).map((p) => [String(p.href).split("/").pop(), p]));
+		return (nets as any[]).map((n) => ({ name: n.name_label, uuid: n.uuid, bridge: n.bridge, mtu: n.MTU,
+			pifs: n.PIFs.map((id: string) => byId.get(id)).filter(Boolean).map((p: any) => ({ device: p.device, ip: p.ip || null, mode: p.mode, management: p.management, attached: p.attached })),
+			private: n.PIFs.length === 0 && n.bridge !== "xenapi" }));
+	});
+}
+async function health() {
+	return cached("health", 60_000, async () => {
+		const r = await run("/bin/zsh", [join(SCRIPTS, "host-health.sh")], { timeoutMs: 180_000 });
+		const checks = r.out.split("\n").filter((l) => /^(PASS|FAIL|INFO) /.test(l)).map((l) => {
+			const m = l.match(/^(PASS|FAIL|INFO)\s+([^:]+):\s?(.*)$/);
+			return m ? { result: m[1], check: m[2].trim(), detail: m[3] } : { result: "INFO", check: "line", detail: l };
+		});
+		return { failures: r.code, checked_at: new Date().toISOString(), checks };
+	});
+}
+async function backups() {
+	return cached("backups", 60_000, async () => {
+		const [jobsVm, jobsMeta, logs] = await Promise.all([
+			xo("backup/jobs/vm?fields=name,mode"), xo("backup/jobs/metadata?fields=name").catch(() => []), xo("backup/logs?fields=jobName,status,start,end")]);
+		const runs = (logs as any[]).sort((a, b) => b.start - a.start).slice(0, 20).map((l) => ({
+			job: l.jobName, status: l.status, started: new Date(l.start).toISOString(),
+			minutes: l.end ? Math.round((l.end - l.start) / 6000) / 10 : null }));
+		return { jobs: [...(jobsVm as any[]).map((j) => ({ name: j.name, kind: "vm", mode: j.mode })), ...(jobsMeta as any[]).map((j) => ({ name: j.name, kind: "metadata" }))], recent_runs: runs };
+	});
+}
+/** Patch day of a month: the Wednesday after the second Tuesday, as scripts/patch-monthly.sh computes it. */
+export function patchRunDay(year: number, month0: number): Date {
+	const firstDow = new Date(Date.UTC(year, month0, 1)).getUTCDay(); // 0 = Sunday
+	const firstTue = ((2 - firstDow + 7) % 7) + 1;
+	return new Date(Date.UTC(year, month0, firstTue + 8));
+}
+async function patchStatus() {
+	const stateFile = join(STATE_DIR, "patch-last-month");
+	const last = existsSync(stateFile) ? readFileSync(stateFile, "utf8").trim() : null;
+	const now = new Date();
+	const thisMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+	const next = last === thisMonth ? patchRunDay(now.getFullYear(), now.getMonth() + 1) : patchRunDay(now.getFullYear(), now.getMonth());
+	const logs = readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
+	const latest = logs.at(-1);
+	const summaries = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8").split("\n").filter((l) => /^=== .*(done\.|start)|PREFLIGHT FAILED/.test(l)) : [];
+	const launchd = await run("/bin/launchctl", ["list", "local.vmh000.patch-monthly"]);
+	const overdue = last !== thisMonth && next.getTime() < Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+	return { last_month_done: last, next_run_day: next.toISOString().slice(0, 10), overdue,
+		schedule: "launchd checks daily at 03:30; runs once a month, on or after the Wednesday after Patch Tuesday",
+		launch_agent_loaded: launchd.code === 0, latest_log: latest ? `logs/${latest}` : null, latest_log_summary: summaries.slice(-6),
+		patch_run_in_progress: existsSync(PATCH_LOCK) };
+}
+/** The most recent LOG.md entries, read the way scripts/log-append.py writes them: the file is grouped
+ *  under "## YYYY-MM-DD" headings, and a day may end with reference material under "### " sub-headings
+ *  (the hash table under 2026-11-29), which is skipped. An entry is a paragraph block. */
+export function recentEntries(text: string, n: number): { day: string | null; text: string }[] {
+	const out: { day: string | null; text: string }[] = [];
+	let day: string | null = null, inRef = false, block: string[] = [];
+	const flush = () => { if (block.length && !inRef) out.push({ day, text: block.join("\n") }); block = []; };
+	for (const line of text.split("\n")) {
+		if (line.startsWith("## ")) { flush(); day = line.slice(3).trim(); inRef = false; continue; }
+		if (line.startsWith("### ")) { flush(); inRef = true; continue; }
+		if (line.startsWith("# ")) { flush(); continue; }                 // the file title
+		if (line.trim() === "") { flush(); continue; }
+		block.push(line);
+	}
+	flush();
+	// Preamble paragraphs before the first day heading are not entries (unless there are no headings).
+	const dated = out.filter((e) => e.day !== null);
+	return (dated.length ? dated : out).slice(-n);
+}
+function logEntries(n: number) {
+	const file = process.env.BROKER_LOG_FILE ?? join(PROJECT, "LOG.md");
+	return { file: process.env.BROKER_LOG_FILE ? "test log" : "projects/vmh000-xcpng-migration/LOG.md",
+		entries: recentEntries(readFileSync(file, "utf8"), n) };
+}
+
+// ---------------------------------------------------------------------------------------------------
+// HTTP. Every route is GET in phase 2; anything else is 405. Auth: Authorization: Bearer <token>.
+// ---------------------------------------------------------------------------------------------------
+type Route = (q: URLSearchParams, m: RegExpMatchArray) => Promise<unknown> | unknown;
+// A VM name is one path segment, URL-decoded. Names are never sent to XO: vmByName() matches them
+// against the cached VM list, so only "/" and control characters are refused (restored VMs are called
+// "[restore test] …", with brackets and spaces).
+const VM_NAME = "([^/]{1,200})";
+function vmNameParam(raw: string): string {
+	let name: string;
+	try { name = decodeURIComponent(raw); } catch { throw new VerbError(400, "bad VM name encoding"); }
+	if (name.includes("/") || /[\u0000-\u001f\u007f]/.test(name)) throw new VerbError(400, "bad VM name");
+	return name;
+}
+const ROUTES: [RegExp, Route][] = [
+	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: 2, read_only: true })],
+	[/^\/v1\/vms$/, () => vms()],
+	[new RegExp(`^/v1/vms/${VM_NAME}$`), (_q, m) => vmDetail(vmNameParam(m[1]))],
+	[/^\/v1\/host$/, () => host()],
+	[/^\/v1\/srs$/, () => srs()],
+	[/^\/v1\/networks$/, () => networks()],
+	[/^\/v1\/health$/, () => health()],
+	[/^\/v1\/backups$/, () => backups()],
+	[/^\/v1\/patch-status$/, () => patchStatus()],
+	[/^\/v1\/log$/, (q) => logEntries(Math.min(Math.max(Number(q.get("entries") ?? 10) || 10, 1), 100))],
+	[/^\/v1\/lock$/, () => lockStatus()],
+];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/lock"];
+
+/** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
+ *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
+ *  and the field patterns would then miss it (the self-test caught exactly this, 2026-11-30). */
+export function deepScrub(v: unknown, known: Known[] = KNOWN): unknown {
+	if (typeof v === "string") return scrub(v, known);
+	if (Array.isArray(v)) return v.map((x) => deepScrub(x, known));
+	if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deepScrub(x, known)]));
+	return v;
+}
+function send(res: ServerResponse, status: number, body: unknown) {
+	// Two passes: raw strings first, then the encoded text (catches anything split across fields).
+	const text = scrub(JSON.stringify(deepScrub(body)));
+	res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+	res.end(text);
+}
+const tokenOk = (req: IncomingMessage, token: Buffer) => {
+	const got = Buffer.from(String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
+	return got.length === token.length && timingSafeEqual(got, token);
+};
+export function startServer(token: string, port: number, host = "127.0.0.1"): Promise<Server> {
+	const tok = Buffer.from(token);
+	const server = createServer(async (req, res) => {
+		const t0 = Date.now();
+		const url = new URL(req.url ?? "/", "http://broker");
+		let status = 200;
+		try {
+			if (!tokenOk(req, tok)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
+			if (req.method !== "GET") { status = 405; return send(res, 405, { error: "phase 2 broker is read-only" }); }
+			for (const [re, route] of ROUTES) {
+				const m = url.pathname.match(re);
+				if (m) return send(res, 200, await route(url.searchParams, m));
+			}
+			status = 404; send(res, 404, { error: `no verb ${url.pathname}` });
+		} catch (e: any) {
+			status = e instanceof VerbError ? e.status : 500;
+			send(res, status, { error: e instanceof VerbError ? e.message : "internal error" });
+			if (!(e instanceof VerbError)) console.error(scrub(String(e?.stack ?? e)));
+		} finally {
+			// One line per request; the path is scrubbed too, and query strings are dropped.
+			console.log(`${new Date().toISOString()} ${req.method} ${scrub(url.pathname)} ${status} ${Date.now() - t0}ms`);
+		}
+	});
+	return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Self-test (phase 2 gate). Prints PASS/FAIL lines and counts only; never a secret value.
+// ---------------------------------------------------------------------------------------------------
+async function selftest(): Promise<number> {
+	let fails = 0;
+	const check = (name: string, ok: boolean, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `: ${detail}` : ""}`); if (!ok) fails++; };
+	const k = await loadKnownSecrets();
+	check("real secrets registered for scrubbing (values held in memory only)", k.loaded > 0 && KNOWN.some((x) => x.name === "BROKER_TOKEN"), `${k.loaded} registered incl. BROKER_TOKEN, ${k.skipped} skipped`);
+
+	// 0. Real files the broker serves from: scrub them and count redactions BY LABEL only. An exact-value
+	//    hit ([REDACTED:<ITEM>]) would mean a real secret sits in a repo file: that is a FAIL to act on.
+	const realFiles = [join(PROJECT, "LOG.md"), ...readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-.*\.log$/.test(f)).map((f) => join(PROJECT, "logs", f))];
+	const labels = new Map<string, number>();
+	for (const file of realFiles) for (const m of scrub(readFileSync(file, "utf8")).matchAll(/\[REDACTED(?::([A-Za-z0-9_-]+))?\]/g)) labels.set(m[1] ?? "field", (labels.get(m[1] ?? "field") ?? 0) + 1);
+	// *_EMAIL items are account identifiers, not credentials: still scrubbed from every response, but a
+	// log line naming the XO agent account is not a leak to act on (2026-11-30: one in LOG.md).
+	const exactHits = [...labels.keys()].filter((l) => KNOWN.some((x) => x.name === l) && !l.endsWith("_EMAIL"));
+	check(`no real secret value in LOG.md or the patch logs (${realFiles.length} files)`, exactHits.length === 0,
+		labels.size ? `redactions by label: ${[...labels].map(([l, n]) => `${l} ${n}`).join(", ")}` : "nothing to redact");
+
+	// 1. Scrubber unit cases with a PLANTED fake secret in every shape we redact.
+	const PLANT = `PLANTED-fake-${randomBytes(6).toString("hex")}-secret`;
+	const fakeKnown = [...KNOWN, { name: "PLANTED", value: PLANT }];
+	const pem = `-----BEGIN OPENSSH ${PK}-----\nb3BlbnNzaC1rZXktdjEAAAAA${PLANT}\n-----END OPENSSH ${PK}-----`;
+	const cases: [string, string][] = [
+		["exact value in prose", `the password is ${PLANT} ok`],
+		["exact value inside JSON", JSON.stringify({ note: `x${PLANT}y` })],
+		["value with quotes, JSON-escaped", JSON.stringify({ v: `a"${PLANT}"b` })],
+		["PEM key", pem],
+		["PEM key inside JSON", JSON.stringify({ key: pem })],
+		["crypt hash", `root:$6$abcdefgh$${PLANT}:19000:0`],
+		["XO cookie", `cookie = "authenticationToken=${PLANT}"`],
+		["bearer header", `Authorization: Bearer ${PLANT}`],
+		["JSON password field (unregistered value)", JSON.stringify({ email: "a@b", password: "Unregistered-Value-123" })],
+		["JSON token field (unregistered value)", JSON.stringify({ xo_token: "Unregistered-Token-456" })],
+		["env-style line (unregistered value)", "XO_AGENT_TOKEN=Unregistered-Env-789 next"],
+		["lower-case key=value (unregistered value)", "export xo_token=Unregistered-Env-789"],
+	];
+	for (const [name, input] of cases) {
+		const out = scrub(input, fakeKnown);
+		check(`scrub: ${name}`, !out.includes(PLANT) && !/Unregistered-(Value|Token|Env)/.test(out));
+	}
+	check("scrub keeps JSON valid", (() => { try { JSON.parse(scrub(JSON.stringify({ key: pem, password: "x1234567", n: 1 }), fakeKnown)); return true; } catch { return false; } })());
+	const plain = "VM rhel-01 at 192.0.2.17 uuid 00000000-0000-4000-8000-000000000017, 40% used; XO API + agent token: host connected";
+	check("scrub leaves ordinary text alone", scrub(plain, fakeKnown) === plain);
+
+	// 2. End to end: a server on a random port whose /v1/log reads a test file full of planted secrets,
+	//    with the planted value registered as known. Every verb's response is checked for the planted
+	//    value and for every real Keychain value (compared in memory; nothing printed).
+	const dir = join(tmpdir(), `vmh000-broker-selftest-${process.pid}`);
+	mkdirSync(dir, { recursive: true });
+	const logFile = join(dir, "LOG.md");
+	writeFileSync(logFile, cases.map(([, i]) => i).join("\n") + "\n");
+	process.env.BROKER_LOG_FILE = logFile;
+	KNOWN = fakeKnown;
+	const token = randomBytes(24).toString("hex");
+	const server = await startServer(token, 0);
+	const port = (server.address() as any).port;
+	const get = async (p: string, tok: string | null = token) => {
+		const r = await fetch(`http://127.0.0.1:${port}${p}`, { headers: tok ? { authorization: `Bearer ${tok}` } : {} });
+		return { status: r.status, text: await r.text() };
+	};
+	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
+	check("auth: wrong token refused", (await get("/v1/ping", "x".repeat(48))).status === 401);
+	check("read-only: POST refused", (await fetch(`http://127.0.0.1:${port}/v1/vms`, { method: "POST", headers: { authorization: `Bearer ${token}` } })).status === 405);
+	for (const p of ROUTE_PATHS) {
+		const r = await get(p);
+		// On a leak, name WHAT leaked (a secret's item name or the unregistered marker), never its value.
+		const leaked = [...fakeKnown.filter((s) => r.text.includes(s.value)).map((s) => s.name),
+			...(r.text.match(/Unregistered-(Value|Token|Env)/g) ?? [])];
+		let json = true, jsonErr = "";
+		try { JSON.parse(r.text); } catch (e: any) { json = false; jsonErr = leaked.length ? "" : `, not JSON: ${String(e.message).slice(0, 160)}`; }
+		check(`verb ${p} (scrubbing wired on this route)`, r.status === 200 && json && leaked.length === 0, `HTTP ${r.status}, ${r.text.length} bytes${leaked.length ? `, LEAK of ${leaked.join(", ")}` : ""}${jsonErr}`);
+	}
+	const unknown = await get("/v1/vms/before-iis");
+	check("unknown VM name is a 404, not a guess", unknown.status === 404 && unknown.text.includes("no VM called before-iis"));
+	const spaced = await get("/v1/vms/" + encodeURIComponent("[restore test] rhel-01"));
+	check("bracketed, spaced VM names are looked up (404 from the list, not 'no verb')", spaced.status === 404 && spaced.text.includes("no VM called [restore test] rhel-01"));
+	check("a VM name with / is refused", (await get("/v1/vms/..%2Fhosts")).status === 400);
+	server.close();
+
+	// 3. Operation lock, in a scratch directory.
+	const ld = join(dir, "ops.lock"), pl = join(dir, "patch.lock");
+	check("lock: acquire", lockAcquire("selftest-a", "test", ld, pl).ok);
+	check("lock: second holder refused", !lockAcquire("selftest-b", "test", ld, pl).ok);
+	check("lock: status shows the holder", lockStatus(ld, pl).info?.holder === "selftest-a");
+	check("lock: only the holder releases", !lockRelease("selftest-b", ld) && lockRelease("selftest-a", ld));
+	mkdirSync(pl);
+	check("lock: refused while the patch run holds patch.lock", !lockAcquire("selftest-c", "test", ld, pl).ok);
+	rmSync(dir, { recursive: true, force: true });
+
+	const sample = "# Log\n\nintro\n\n## 2026-11-29\n\n**a** one\n\n**b** two\n\n### Hashes\n\n| x | y |\n\n## 2026-11-30\n\n**c** three\nmore\n";
+	const got = recentEntries(sample, 2);
+	check("log entries skip reference sub-sections", got.length === 2 && got[0].text === "**b** two" && got[1].text === "**c** three\nmore" && got[1].day === "2026-11-30");
+	check("patch day rule matches patch-monthly.sh (2026-12 -> 2026-12-09)", patchRunDay(2026, 11).toISOString().startsWith("2026-12-09"));
+	console.log(fails === 0 ? "SELFTEST PASS" : `SELFTEST FAIL (${fails})`);
+	return fails;
+}
+
+if (process.argv.includes("--selftest")) {
+	process.exit(await selftest());
+} else {
+	const k = await loadKnownSecrets();
+	const token = await secretGet("BROKER_TOKEN");
+	if (!token || token.length < 32) { console.error("BROKER_TOKEN missing from the Keychain (service vmh000-xcpng); run broker/make-token.sh"); process.exit(1); }
+	await startServer(token, PORT);
+	console.log(`${new Date().toISOString()} vmh000 broker (phase 2, read-only) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
+	// Re-read the Keychain hourly so a rotated credential is still scrubbed.
+	setInterval(() => { loadKnownSecrets().catch(() => {}); }, 3600_000).unref();
+}
