@@ -1,0 +1,93 @@
+#!/bin/zsh
+# set-model.sh: change the LLM the management agent uses, without touching code (owner's request, 2026-11-30).
+#
+# Usage:
+#   zsh set-model.sh                     show the current setting and the models installed in the agent's Ollama
+#   zsh set-model.sh <model> [context]   switch to <model> (and optionally a context window in tokens)
+#
+# What a switch does, in order (it stops at the first failure and leaves the old setting in place):
+#   1. checks that the agent's Ollama (127.0.0.1:11435) has <model> installed and that the model can call
+#      tools (the agent works only through tools), and that the context asked for fits the model's maximum;
+#   2. writes model.conf (keeping its comments and other keys; a fresh one starts from model.conf.example);
+#   3. loads the model in Ollama with a one-word request, so the first duty does not wait for a cold load
+#      (the instance keeps one model loaded, forever: the previous one is unloaded);
+#   4. restarts the agent container through up.sh (every conversation is re-pointed at the new model at start);
+#   5. confirms the agent reports the new model.
+# Installing a model is not done here: `OLLAMA_HOST=127.0.0.1:11435 ollama pull <model>` first.
+set -eu
+here=${0:A:h}
+LLM=http://127.0.0.1:11435
+conf=$here/model.conf
+# The model the RUNNING agent reports (its status route needs the API token, so ask through cli.ts, which
+# holds it; nothing is printed but the model name).
+running_model() {
+  node $here/cli.ts status 2>/dev/null | /usr/bin/python3 -I -c 'import json,sys; print(json.load(sys.stdin)["model"])' 2>/dev/null
+}
+
+# The agent's Ollama must answer before anything else.
+tags=$(curl -fsS --max-time 10 $LLM/api/tags) || { print -u2 "set-model: the agent's Ollama ($LLM) does not answer"; exit 1; }
+installed=(${(f)"$(print -r -- $tags | /usr/bin/python3 -I -c 'import json,sys; [print(m["name"]) for m in json.load(sys.stdin)["models"]]')"})
+
+if (( $# == 0 )); then
+  source $here/model.sh || exit 1
+  print "current: $AGENT_MODEL (context $AGENT_MODEL_CONTEXT, max reply $AGENT_MODEL_MAX_TOKENS) from ${AGENT_MODEL_CONF_FILE:t}"
+  print "running agent reports: $(running_model || print '?')"
+  print "installed in the agent's Ollama:"; print -l -- "  "${^installed}
+  exit 0
+fi
+
+model=$1 ctx=${2-}
+(( ${installed[(Ie)$model]} )) || { print -u2 "set-model: $model is not installed in the agent's Ollama (pull it with OLLAMA_HOST=127.0.0.1:11435 ollama pull $model)"; exit 1; }
+
+# Capabilities and maximum context, from Ollama's own description of the model (JSON built by python, so the
+# model name is never pasted into JSON by hand).
+info=$(/usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1]}))' $model | curl -fsS --max-time 30 $LLM/api/show -d @-) \
+  || { print -u2 "set-model: Ollama could not describe $model"; exit 1; }
+read -r caps maxctx <<<"$(print -r -- $info | /usr/bin/python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+mi = d.get("model_info", {})
+ctx = next((v for k, v in mi.items() if k.endswith(".context_length")), 0)
+print(",".join(d.get("capabilities") or []) or "-", ctx)')"
+[[ ,$caps, == *,tools,* ]] || { print -u2 "set-model: $model cannot call tools (capabilities: $caps): the agent needs tools"; exit 1; }
+if [[ -n $ctx ]]; then
+  [[ $ctx =~ '^[0-9]+$' ]] || { print -u2 "set-model: context must be a number of tokens"; exit 1; }
+  (( maxctx == 0 || ctx <= maxctx )) || { print -u2 "set-model: $model allows at most $maxctx tokens of context"; exit 1; }
+fi
+
+# Write model.conf: replace the keys in place (comments kept), add them when missing. Validated by model.sh
+# against a temporary copy BEFORE it replaces the real file.
+[[ -e $conf ]] || \cp -f $here/model.conf.example $conf
+tmp=$conf.new.$$
+/usr/bin/python3 -I - $conf $tmp $model "$ctx" <<'PYEOF'
+import re, sys
+src, dst, model, ctx = sys.argv[1:5]
+lines = open(src, encoding="utf-8").read().splitlines()
+want = {"AGENT_MODEL": model}
+if ctx:
+    want["AGENT_MODEL_CONTEXT"] = ctx
+seen = set()
+for i, line in enumerate(lines):
+    m = re.match(r"^(AGENT_MODEL[A-Z0-9_]*)=", line)
+    if m and m.group(1) in want:
+        lines[i] = f"{m.group(1)}={want[m.group(1)]}"; seen.add(m.group(1))
+lines += [f"{k}={v}" for k, v in want.items() if k not in seen]
+open(dst, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PYEOF
+if ! (unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS; MODEL_CONF=$tmp source $here/model.sh); then
+  \rm -f -- $tmp; print -u2 "set-model: the new setting is not valid; model.conf unchanged"; exit 1
+fi
+\mv -f -- $tmp $conf
+print "set-model: model.conf now sets $model"
+
+# Load the model now (a short request; the first load of a large model can take minutes).
+print "set-model: loading $model in the agent's Ollama…"
+/usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "prompt": "ok", "stream": False, "options": {"num_predict": 1}}))' $model \
+  | curl -fsS --max-time 600 $LLM/api/generate -d @- >/dev/null || { print -u2 "set-model: $model did not load (model.conf already changed; fix or switch back)"; exit 1; }
+
+# Restart the agent with the new setting (unset so model.conf, not this shell, decides).
+unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS
+zsh $here/up.sh --force-recreate
+now=$(running_model || true)
+[[ $now == $model ]] || { print -u2 "set-model: the agent reports '$now', not $model"; exit 1; }
+print "set-model: the agent now uses $model"

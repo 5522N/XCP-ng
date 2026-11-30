@@ -113,7 +113,9 @@ Alternatives: a broker as a systemd user service on Linux; a Windows service; a 
 
 **D2. Which LLM, and where it runs.**
 Reference: a dedicated Ollama instance running natively on the Mac (Metal), separate from the user's everyday
-instance, model `qwen3.6:35b-a3b-mlx-bf16`, chosen by the owner and confirmed by a bake-off. The agent is in
+instance, first model `qwen3.6:35b-a3b-mlx-bf16` (bake-off 19/20), since 2026-11-30 `qwen3.8:27b-mlx` (bake-off 20/20, one run), chosen by the owner. Keep the model
+out of the code: here it is read from a local `agent/model.conf` and switched with `agent/set-model.sh`, which refuses a model
+that is not installed or cannot call tools. The agent is in
 Docker and the model is beside it on the host, because Docker Desktop's Linux VM was believed to have no access
 to the Metal GPU (not tested), so a model inside a container would probably run on the CPU.
 Alternatives: a GPU model server on Linux (in a container with GPU pass-through, or native); a separate GPU box

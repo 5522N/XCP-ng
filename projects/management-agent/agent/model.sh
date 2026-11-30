@@ -1,0 +1,63 @@
+#!/bin/zsh
+# model.sh: load the agent's LLM settings from model.conf (beside this file) into AGENT_MODEL* shell variables.
+#
+# Use (in a zsh script, before the first use of any AGENT_MODEL* variable):
+#     source ${0:A:h}/model.sh || exit 1
+#
+# Why: since 2026-11-30 the model the agent talks to is configuration, not code (owner's request): change it
+# with `zsh set-model.sh <model>` (checks the model, writes model.conf, restarts the agent), or edit model.conf
+# and run `zsh up.sh`. model.conf is local (git-ignored); model.conf.example (tracked) documents every key and
+# is used when model.conf does not exist (a fresh clone).
+#
+# Behaviour (the same rules as scripts/site.sh):
+#   - The file is found from THIS file's location, never from the current directory. MODEL_CONF overrides it.
+#   - A variable already set and non-empty in the environment wins over the file (one-off tests:
+#     `AGENT_MODEL=other:tag zsh up.sh`).
+#   - It fails LOUDLY (stderr, status 1) on a malformed line or a missing or malformed value, so the container is
+#     never started with an empty model name.
+#   - The file is parsed line by line, never `source`d: nothing in it is executed.
+#   - Sets AGENT_MODEL_CONF_FILE to the file it read, so callers can say which one was used.
+
+() {
+  emulate -L zsh
+  local f=${MODEL_CONF:-$1/model.conf} line k v
+  [[ -z ${MODEL_CONF-} && ! -e $f ]] && f=$1/model.conf.example     # fresh clone: the tracked defaults
+  if [[ ! -r $f ]]; then
+    print -u2 "model.sh: $f not found or unreadable"
+    return 1
+  fi
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ '^[[:space:]]*(#|$)' ]] && continue          # comment or blank line
+    if [[ ! $line =~ '^(AGENT_MODEL[A-Z0-9_]*)=(.*)$' ]]; then
+      print -u2 "model.sh: malformed line in $f (want AGENT_MODEL...=value): ${line[1,60]}"
+      return 1
+    fi
+    k=$match[1] v=$match[2]
+    [[ $v == \"*\" && ${#v} -ge 2 ]] && v=${v[2,-2]}          # optional surrounding double quotes
+    [[ -n ${(P)k-} ]] || typeset -g "$k=$v"                   # the environment wins
+  done < $f
+  typeset -g AGENT_MODEL_CONF_FILE=$f
+
+  # Defaults for the optional keys (they match the Ollama LaunchAgent's OLLAMA_CONTEXT_LENGTH and the
+  # agent's previous built-in values).
+  [[ -n ${AGENT_MODEL_CONTEXT-} ]] || typeset -g AGENT_MODEL_CONTEXT=65536
+  [[ -n ${AGENT_MODEL_MAX_TOKENS-} ]] || typeset -g AGENT_MODEL_MAX_TOKENS=8192
+
+  # An Ollama model name: name[:tag], optionally namespace/name; letters, digits, . _ - only.
+  if [[ ! ${AGENT_MODEL-} =~ '^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)?(:[A-Za-z0-9._-]+)?$' ]]; then
+    print -u2 "model.sh: AGENT_MODEL in $f is missing or not an Ollama model name: '${AGENT_MODEL-}'"
+    return 1
+  fi
+  # Context window: what the agent lets a conversation grow to before pi-durable compacts it. The MLX runner
+  # does not enforce OLLAMA_CONTEXT_LENGTH, so this is the real bound (main.ts). 4 Ki to 1 Mi tokens.
+  if [[ ! $AGENT_MODEL_CONTEXT =~ '^[0-9]{4,7}$' ]] || (( AGENT_MODEL_CONTEXT < 4096 || AGENT_MODEL_CONTEXT > 1048576 )); then
+    print -u2 "model.sh: AGENT_MODEL_CONTEXT in $f must be a number from 4096 to 1048576: '$AGENT_MODEL_CONTEXT'"
+    return 1
+  fi
+  # Longest single reply. 256 to 65536 tokens, and below the context window.
+  if [[ ! $AGENT_MODEL_MAX_TOKENS =~ '^[0-9]{3,5}$' ]] || (( AGENT_MODEL_MAX_TOKENS < 256 || AGENT_MODEL_MAX_TOKENS > 65536 || AGENT_MODEL_MAX_TOKENS >= AGENT_MODEL_CONTEXT )); then
+    print -u2 "model.sh: AGENT_MODEL_MAX_TOKENS in $f must be 256 to 65536 and below the context window: '$AGENT_MODEL_MAX_TOKENS'"
+    return 1
+  fi
+  return 0
+} ${${(%):-%x}:A:h}

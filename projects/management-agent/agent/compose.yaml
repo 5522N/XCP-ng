@@ -17,7 +17,11 @@ services:
       - "127.0.0.1:8470:8470"          # loopback only (decision D5)
     environment:
       OLLAMA_URL: http://host.docker.internal:11435/v1     # the agent's own Ollama (decision D2)
-      MODEL_ID: qwen3.6:35b-a3b-mlx-bf16
+      # The model and its limits come from model.conf (loaded by up.sh through model.sh; change them with
+      # `zsh set-model.sh <model>`). Required: `docker compose up` fails without them, so run it through up.sh.
+      MODEL_ID: ${AGENT_MODEL:?run up.sh (model.conf)}
+      MODEL_CONTEXT: ${AGENT_MODEL_CONTEXT:?run up.sh (model.conf)}
+      MODEL_MAX_TOKENS: ${AGENT_MODEL_MAX_TOKENS:?run up.sh (model.conf)}
       TZ: Europe/London                                    # standing duties' daily times are local (duties.ts)
       BROKER_URL: http://host.docker.internal:8471         # the broker (decision D1)
       # How long a proposed change waits for the owner's approval (seconds; default 24 h). The phase 5

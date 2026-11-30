@@ -543,7 +543,7 @@ document.addEventListener("DOMContentLoaded", () => {
   <dl class="meta-band">
     <div class="meta-row"><dt>status</dt><dd>phases 2–8 live</dd></div>
     <div class="meta-row"><dt>as of</dt><dd>2026.11.30</dd></div>
-    <div class="meta-row"><dt>model</dt><dd>qwen3.6 35b-a3b (mlx)</dd></div>
+    <div class="meta-row"><dt>model</dt><dd>qwen3.8 27b (mlx), set in model.conf</dd></div>
     <div class="meta-row"><dt>runtime</dt><dd>docker · launchd</dd></div>
     <div class="meta-row"><dt>framework</dt><dd>pi-durable 1.7.0</dd></div>
     <div class="meta-row"><dt>broker self-test</dt><dd>159 checks pass</dd></div>
@@ -653,7 +653,7 @@ document.addEventListener("DOMContentLoaded", () => {
             <tbody>
               <tr><td>agent</td><td class="mono">docker</td><td>Disposable, restartable, no host credentials; its state is one SQLite file on a named volume.</td></tr>
               <tr><td>broker</td><td class="mono">launchd, native</td><td>The proven scripts are macOS-bound (zsh, <code class="inline-code">security</code>, <code class="inline-code">hdiutil</code>, launchd); the Keychain stays the only store.</td></tr>
-              <tr><td>model</td><td class="mono">ollama, native</td><td>Docker Desktop's Linux VM has no Metal GPU; a dedicated Ollama on its own loopback port runs the 35B MoE model on the M2 Ultra.</td></tr>
+              <tr><td>model</td><td class="mono">ollama, native</td><td>Docker Desktop's Linux VM has no Metal GPU; a dedicated Ollama on its own loopback port runs the model on the M2 Ultra. The model is configuration: <code>agent/model.conf</code>, switched with <code>set-model.sh</code>.</td></tr>
             </tbody>
           </table>
         </div>
@@ -1094,7 +1094,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
       <li><span><b>Set, not tested:</b> a build or patch job surviving a broker restart under launchd; the Windows patch reboot branch; sandbox destroy through the agent (the script itself has run).</span></li>
       <li><span><b>Thresholds are starting values.</b> Only G1 met real traffic; G2–G5 act only after a clean observe period that includes patch day.</span></li>
       <li><span><b>Backups are on the same array.</b> Nightly XO backups guard against mistakes and bad patches, not against losing the host, until the NAS arrives.</span></li>
-      <li><span><b>The model is local and modest.</b> A 35B mixture-of-experts model passed 19 of 20 scripted bake-off tasks; it reports inferences as facts at times. That is acceptable only because it holds no authority.</span></li>
+      <li><span><b>The model is local and modest.</b> The first model, a 35B mixture-of-experts, passed 19 of 20 scripted bake-off tasks, and the current 27B model passed 20 of 20 in one run; it reports inferences as facts at times. That is acceptable only because it holds no authority.</span></li>
     </ul>
   </div>
 </section>
@@ -1172,8 +1172,8 @@ const NODES = {
              d: { what: "pi-durable keeps every conversation, tool call and task in one SQLite file on a named volume. resume() continues unfinished work after a crash; tools park with a checkpoint until a time or a signal.", holds: "Transcripts, already scrubbed; no credential values.", may: "Run model turns and tools; compacts the context before 64 k tokens.", files: "agent/src/main.ts" } },
   tools:   { x: 200, y: 234, w: 216, h: 58, kind: "extensions", name: "Tools · duties · triage", sub: "read · write (parked) · sandbox", secret: "broker token",
              d: { what: "Typed tools only: read tools (inventory, health, backups, logs, stats), write tools that file a plan and park, sandbox tools bound to the conversation's owner, eight standing duties and the read-only triage conversation.", holds: "BROKER_TOKEN and the sandbox SSH key, as Compose secret files.", may: "Ask the broker; open sandboxes through the jump user. No shell against the host, XO or the guests.", files: "agent/src/skills.ts · writes.ts · duties.ts · sandbox.ts" } },
-  llm:     { x: 476, y: 66,  w: 226, h: 58, kind: "local model", name: "Ollama · qwen3.6 35b", sub: "native, metal · own port", cls: "",
-             d: { what: "A dedicated Ollama instance under launchd, on its own loopback port, running a 35B mixture-of-experts model on the M2 Ultra's GPU. Chosen by the owner and checked in a 20-task bake-off.", holds: "Nothing. It only ever sees scrubbed text.", may: "Choose tools from the list it is given.", files: "llm/local.vmh000.agent-llm.plist · bakeoff/" } },
+  llm:     { x: 476, y: 66,  w: 226, h: 58, kind: "local model", name: "Ollama · qwen3.8 27b", sub: "native, metal · own port", cls: "",
+             d: { what: "A dedicated Ollama instance under launchd, on its own loopback port, running the model named in agent/model.conf (now a 27B model) on the M2 Ultra's GPU. Chosen by the owner and checked in a 20-task bake-off; switched with set-model.sh.", holds: "Nothing. It only ever sees scrubbed text.", may: "Choose tools from the list it is given.", files: "llm/local.vmh000.agent-llm.plist · agent/model.conf · bakeoff/" } },
   broker:  { x: 476, y: 212, w: 226, h: 74, kind: "native · launchd · :8471", name: "Broker (the gatekeeper)", sub: "verbs · plans · webauthn · scrub\nguard 30 s · autopilot 60 s · lock", cls: "key", secret: "all secrets",
              d: { what: "The only part that holds credentials. Each verb maps to one proven script or one XO read, with validated arguments. It stores plans, verifies passkey assertions, runs the guard and the autopilot, holds the operation lock and scrubs every reply.", holds: "Loads the Keychain secrets it needs into memory, to use them and to redact their exact values.", may: "Run a write only for an approved plan or an explicit policy; refuses the xo VM and unknown names.", files: "broker/broker.ts · plans.ts · webauthn.ts · guard.ts · autopilot.ts" } },
   keychain:{ x: 476, y: 326, w: 226, h: 52, kind: "store", name: "macOS Keychain", sub: "one service · one item per secret", cls: "", secret: "every secret",

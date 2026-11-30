@@ -35,7 +35,7 @@ floorplan/
 /projects/management-agent/PHASE5.md
 /projects/management-agent/PHASE7.md
 /projects/management-agent/PHASE8.md
-/projects/management-agent/bakeoff/results/qwen3.6_35b-a3b-mlx-bf16.jsonl
+/projects/management-agent/bakeoff/results/
 /projects/xcpng-migration/LOG.md
 /projects/xcpng-migration/CHANGES.md
 /projects/xcpng-migration/FINDINGS.md
@@ -50,3 +50,5 @@ floorplan/
 /projects/xcpng-migration/site.conf
 # The autopilot's policy names this site's VMs: local only; projects/management-agent/remediation.example.json is the template.
 /projects/management-agent/remediation.json
+# The agent's LLM choice (set-model.sh writes it): local, like site.conf; agent/model.conf.example is the template.
+/projects/management-agent/agent/model.conf

@@ -1,0 +1,21 @@
+# model.conf: the LLM the management agent uses (since 2026-11-30 configuration, not code).
+#
+# How to change the model:
+#   zsh set-model.sh                    list the models in the agent's Ollama and show the current setting
+#   zsh set-model.sh <model> [context]  check the model (installed, can call tools), write model.conf,
+#                                       restart the agent and load the model
+# or edit model.conf (copy this file to model.conf first) and run `zsh up.sh`.
+#
+# model.conf is local (git-ignored); this tracked example is used when model.conf does not exist.
+# Format: KEY=value, one per line; `#` starts a comment; values are never executed.
+# Every existing conversation (ops, triage, named ones) switches to the new model when the agent restarts.
+
+# The Ollama model name as `ollama list` shows it on the agent's instance (127.0.0.1:11435). Required.
+AGENT_MODEL=qwen3.8:27b-mlx
+
+# Optional. The context window the agent allows a conversation before it compacts it (tokens; default 65536,
+# matching OLLAMA_CONTEXT_LENGTH in llm/local.vmh000.agent-llm.plist). Never above the model's own maximum.
+AGENT_MODEL_CONTEXT=65536
+
+# Optional. The longest single reply (tokens; default 8192).
+AGENT_MODEL_MAX_TOKENS=8192

@@ -34,7 +34,7 @@ const FEED_MAX = 300;
 
 type Event = { level: FeedItem["level"]; text: string };
 type Result = { ok: boolean; summary: string; events: Event[]; state: any };
-type Deps = { broker: BrokerConfig; ollamaUrl: string; dbFile: string; statSize: (f: string) => number | undefined };
+type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined };
 /** quiet: the duty's events go to the Watch feed only (the broker already notified, e.g. the guard). */
 type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; check: (prev: any, d: Deps) => Promise<Result> };
 
@@ -183,11 +183,18 @@ export const DUTIES: Record<string, Duty> = {
 		async check(prev, d) {
 			const down: string[] = [];
 			try { await brokerGet(d.broker, "ping"); } catch { down.push("broker"); }
-			try { const r = await fetch(`${d.ollamaUrl}/models`, { signal: AbortSignal.timeout(10_000) }); if (!r.ok) down.push("LLM"); } catch { down.push("LLM"); }
+			// The LLM counts as up only if it answers AND still has the configured model (model.conf): a model
+			// removed from Ollama, or a typo set by hand, would otherwise fail only at the next conversation.
+			try {
+				const r = await fetch(`${d.ollamaUrl}/models`, { signal: AbortSignal.timeout(10_000) });
+				const ids: string[] = r.ok ? ((await r.json()) as any)?.data?.map((m: any) => m?.id) ?? [] : [];
+				if (!r.ok) down.push("LLM");
+				else if (!ids.includes(d.modelId)) down.push(`model ${d.modelId}`);
+			} catch { down.push("LLM"); }
 			const size = d.statSize(d.dbFile);
 			const mb = size === undefined ? "?" : (size / 2 ** 20).toFixed(1);
 			if (size !== undefined && size > 2 * 2 ** 30) down.push("store over 2 GiB");
-			return { ok: !down.length, summary: `broker ${down.includes("broker") ? "DOWN" : "ok"}, LLM ${down.includes("LLM") ? "DOWN" : "ok"}, store ${mb} MiB`,
+			return { ok: !down.length, summary: `broker ${down.includes("broker") ? "DOWN" : "ok"}, LLM ${down.includes("LLM") ? "DOWN" : down.includes(`model ${d.modelId}`) ? `up, but ${d.modelId} is MISSING` : `ok (${d.modelId})`}, store ${mb} MiB`,
 				state: { down }, events: diff(prev?.down, down, (n) => `agent: ${n} is down or unreachable`, (n) => `agent: ${n} is back`) };
 		},
 	},

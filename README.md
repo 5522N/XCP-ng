@@ -119,8 +119,10 @@ three running parts and two ways in:
   - **read skills**, which are safe to replay: health, VMs, storage, backups, the log and so on;
   - **write skills**, which file a plan with the broker and park until the owner decides;
   - **sandbox tools** (pi-env over SSH), which run commands inside per-owner sandbox VMs.
-- **Local LLM** (`llm/`). This is a dedicated Ollama instance on the Mac running `qwen3.6:35b-a3b-mlx-bf16`. The owner chose the model, and a
-  20-task bake-off with fake tools (`bakeoff/`) checked its tool calls. Conversations never leave the house.
+- **Local LLM** (`llm/`). This is a dedicated Ollama instance on the Mac. The model is configuration, not code: `agent/model.conf`
+  (local; template `agent/model.conf.example`), now `qwen3.8:27b-mlx`. `zsh agent/set-model.sh <model>` checks that the model is
+  installed and can call tools, writes the file, loads the model and restarts the agent. The owner chooses the model, and a
+  20-task bake-off with fake tools (`bakeoff/`) checks its tool calls. Conversations never leave the house.
 - **Web console** (`agent/web/`, `http://localhost:8470`). Chat, a live map of the host and VMs, host, backups,
   log and watch panels, the approvals queue and an emergency stop. Sign-in uses a one-time code from the Mac; approval
   needs Touch ID.
@@ -321,6 +323,7 @@ As of 30 November 2026:
 │   ├── management-agent/         the agent
 │   │   ├── broker/               broker.ts, plans.ts, webauthn.ts, guard.ts, autopilot.ts (+ self-tests)
 │   │   ├── agent/                container: src/ (harness, skills, duties, UI and MCP routes), web/, cli.ts, tests/
+│   │   │                         model.conf.example + set-model.sh: which LLM the agent uses (model.conf is local)
 │   │   ├── llm/                  the Ollama LaunchAgent
 │   │   ├── bakeoff/, spike/      model selection and the first feasibility test
 │   │   ├── remediation.example.json   what the autopilot may touch (copy to remediation.json, local only)

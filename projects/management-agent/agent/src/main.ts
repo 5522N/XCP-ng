@@ -39,7 +39,19 @@ import { createUi } from "./ui.ts";
 const context = BACKGROUND_CONTEXT;
 const env = (k: string, d: string) => process.env[k] ?? d;
 const OLLAMA_URL = env("OLLAMA_URL", "http://host.docker.internal:11435/v1");
-const MODEL_ID = env("MODEL_ID", "qwen3.6:35b-a3b-mlx-bf16");
+// The model and its limits are configuration (model.conf on the Mac → up.sh → compose.yaml), never code: change
+// them with `zsh set-model.sh <model>`. No built-in default, so a missing value stops the agent loudly at start.
+const MODEL_ID = process.env.MODEL_ID ?? "";
+if (!/^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9._-]+)?(:[A-Za-z0-9._-]+)?$/.test(MODEL_ID))
+	throw new Error(`MODEL_ID is missing or not an Ollama model name (set by up.sh from model.conf): "${MODEL_ID}"`);
+/** A whole number from the environment within [lo, hi], else the default `d` (same bounds as model.sh). */
+const envInt = (k: string, d: number, lo: number, hi: number) => {
+	const n = Number(process.env[k] ?? d);
+	if (!Number.isInteger(n) || n < lo || n > hi) throw new Error(`${k} must be a whole number from ${lo} to ${hi}: "${process.env[k]}"`);
+	return n;
+};
+const MODEL_CONTEXT = envInt("MODEL_CONTEXT", 65536, 4096, 1_048_576);
+const MODEL_MAX_TOKENS = envInt("MODEL_MAX_TOKENS", 8192, 256, Math.min(65536, MODEL_CONTEXT - 1));
 // The PLAN.md phase this build implements, reported by both status routes (the MCP/CLI `status` tool and
 // GET /api/status). One constant so the two cannot drift apart again: they said 6 and 7 while phase 8 ran.
 // Raise it when a later phase (e.g. the optional phase 9) is built.
@@ -63,7 +75,7 @@ const log = (msg: string) => console.log(`${new Date().toISOString()} ${scrubAll
 const model: Model<"openai-completions"> = {
 	id: MODEL_ID, name: MODEL_ID, api: "openai-completions", provider: "ollama", baseUrl: OLLAMA_URL,
 	reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 65536, maxTokens: 8192,
+	contextWindow: MODEL_CONTEXT, maxTokens: MODEL_MAX_TOKENS,
 };
 const models = createModels();
 models.setProvider(createProvider({
@@ -88,7 +100,7 @@ registry.install(Skills);
 const APPROVAL_TTL_S = Math.min(Math.max(Number(env("APPROVAL_TTL_S", "86400")) || 86400, 60), 86400);
 registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: APPROVAL_TTL_S, ownerOf: ownerOfConversation }));
 // Phase 4b: standing duties (read-only checks on a schedule, reported to the watch feed; duties.ts).
-const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, dbFile: DB,
+const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, modelId: MODEL_ID, dbFile: DB,
 	statSize: (f) => { try { return statSync(f).size; } catch { return undefined; } } }, (m) => log(m));
 registry.install(Duties.extension);
 // Phase 7: sandbox_list and sandbox_exec (pi-env over SSH through agent-gw; sandbox.ts).

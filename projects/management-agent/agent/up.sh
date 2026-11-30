@@ -8,6 +8,9 @@ set -eu
 cd ${0:A:h}
 source ../../xcpng-migration/scripts/site.sh || exit 1   # this site's addresses (site.conf), for compose.yaml
 export SITE_HOST_NAME SITE_DOM0 SITE_XO SITE_AGW SITE_LAN_PREFIX SITE_SBX_PREFIX
+source ./model.sh || exit 1   # the LLM to use (model.conf, or model.conf.example on a fresh clone; set-model.sh)
+export AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS
+print "up.sh: model $AGENT_MODEL (context $AGENT_MODEL_CONTEXT) from ${AGENT_MODEL_CONF_FILE:t}"
 source ../../xcpng-migration/scripts/secrets.sh
 secret_load BROKER_TOKEN AGENT_API_TOKEN SANDBOX_SSH_KEY
 # agent-gw's host key, as the Mac accepted it when new-vm.sh built the gateway (public, not a secret).
