@@ -40,6 +40,10 @@ const context = BACKGROUND_CONTEXT;
 const env = (k: string, d: string) => process.env[k] ?? d;
 const OLLAMA_URL = env("OLLAMA_URL", "http://host.docker.internal:11435/v1");
 const MODEL_ID = env("MODEL_ID", "qwen3.6:35b-a3b-mlx-bf16");
+// The PLAN.md phase this build implements, reported by both status routes (the MCP/CLI `status` tool and
+// GET /api/status). One constant so the two cannot drift apart again: they said 6 and 7 while phase 8 ran.
+// Raise it when a later phase (e.g. the optional phase 9) is built.
+const AGENT_PHASE = 8;
 const BROKER_URL = env("BROKER_URL", "http://host.docker.internal:8471");
 const DB = env("AGENT_DB", "/data/agent.sqlite");
 const PORT = Number(env("PORT", "8470"));
@@ -251,7 +255,7 @@ const mcp = createMcp({
 	status: async () => {
 		const a = await approvalsList().catch(() => undefined);
 		const w = await watchFeed(0);
-		return { model: MODEL_ID, phase: 6, conversations: { ops: root.id, ...(await namesMap()) }, pending_approvals: a ? a.pending.length : "broker unreachable",
+		return { model: MODEL_ID, phase: AGENT_PHASE, conversations: { ops: root.id, ...(await namesMap()) }, pending_approvals: a ? a.pending.length : "broker unreachable",
 			duties: Object.fromEntries(Object.entries<any>(w.status).map(([k, v]) => [k, `${v.ok ? "ok" : "ATTENTION"}: ${v.summary}`])) };
 	},
 	approvals: approvalsList,
@@ -337,7 +341,7 @@ createServer(async (req, res) => {
 		if (await ui.handleAuthed(req, res, url)) return;
 		let m: RegExpMatchArray | null;
 		if (req.method === "GET" && url.pathname === "/api/status") {
-			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: 7, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...(await namesMap()) } });
+			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: AGENT_PHASE, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...(await namesMap()) } });
 		}
 		if (req.method === "GET" && url.pathname === "/api/conversations") {
 			return send(res, 200, { ops: root.id, ...(await namesMap()) });
