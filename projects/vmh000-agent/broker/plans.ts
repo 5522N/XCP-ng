@@ -38,6 +38,8 @@ type Deps = {
 	approvalOptions: (purpose: string) => unknown;
 	logmd: (text: string) => Promise<void>; scrub: (s: string) => string;
 	VerbError: new (status: number, message: string) => Error;
+	/** Sandbox VMs (tag `sandbox`) with owner, vCPUs, memory and disk, for the quotas (PHASE7.md S4). */
+	sandboxes: () => Promise<{ name: string; owner: string | null; vcpus: number; memory_gib: number; disk_gib: number }[]>;
 	pollMs?: number; // how often to settle jobs (default 5000; 0 = only when poll() is called, for the self-test)
 };
 
@@ -48,6 +50,11 @@ const NAME_RE = /^[a-z0-9][a-z0-9-]{1,30}$/;
 // It bounds what a lost wake-up signal can do (the agent would otherwise find the approval at the plan's
 // expiry, up to a day later) and covers the agent's 30 min of retries while the operation lock is busy.
 export const RUN_WINDOW_MS = 45 * 60_000;
+// Sandbox quotas (owner's decision S4, 2026-11-30): all sandboxes together, and per owning agent.
+export const QUOTA = { total: { vcpus: 16, memory_gib: 64, disk_gib: 600 }, owner: { vcpus: 8, memory_gib: 32, disk_gib: 300 } } as const;
+// Approval policy (S5): these run without the owner's Touch ID when inside the quota; everything else waits.
+const POLICY_APPROVED = new Set(["sandbox_create", "sandbox_reset"]);
+const OWNER_RE = /^[a-z][a-z0-9-]{0,30}$/;
 
 export function createPlans(d: Deps) {
 	const dir = join(d.stateDir, "plans");
@@ -120,6 +127,32 @@ export function createPlans(d: Deps) {
 				return { resolved: { distro, name, vcpus, memory_gib, disk_gib, network },
 					summary: `Build a new ${distro} VM "${name}": ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, network ${network} (scripts/new-vm.sh, tagged agent-built)` };
 			}
+			case "sandbox_create": {
+				const distro = String(a?.distro ?? "");
+				if (!DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10 or arch");
+				const name = String(a?.name ?? "");
+				if (!NAME_RE.test(name)) throw bad("name: 2-31 lower-case letters, digits or dashes, starting with a letter or digit");
+				const owner = String(a?.owner ?? "");
+				if (!OWNER_RE.test(owner)) throw bad("owner: lower-case letters, digits or dashes (the agent or project the sandbox is for)");
+				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
+				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
+				// Quota: what all sandboxes, and this owner's, would use with this one added.
+				const all = await d.sandboxes();
+				const sum = (list: typeof all) => ({ vcpus: list.reduce((n, s) => n + s.vcpus, 0) + vcpus, memory_gib: list.reduce((n, s) => n + s.memory_gib, 0) + memory_gib, disk_gib: list.reduce((n, s) => n + s.disk_gib, 0) + disk_gib });
+				const total = sum(all), mine = sum(all.filter((s) => s.owner === owner));
+				const over = [...(["vcpus", "memory_gib", "disk_gib"] as const).filter((k) => total[k] > QUOTA.total[k]).map((k) => `all sandboxes ${k} ${total[k]} > ${QUOTA.total[k]}`),
+					...(["vcpus", "memory_gib", "disk_gib"] as const).filter((k) => mine[k] > QUOTA.owner[k]).map((k) => `owner ${owner} ${k} ${mine[k]} > ${QUOTA.owner[k]}`)];
+				return { resolved: { distro, name, owner, vcpus, memory_gib, disk_gib, network: "agents-lan", quota_after: { total, owner: mine }, over_quota: over },
+					summary: `Create sandbox "${name}" for ${owner}: ${distro}, ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk on agents-lan${over.length ? ` (OVER QUOTA: ${over.join("; ")})` : ""}` };
+			}
+			case "sandbox_reset":
+			case "sandbox_destroy": {
+				const vm = await vmOf(a?.name);
+				if (!vm.tags.includes("sandbox")) throw new d.VerbError(403, `${vm.name} is not a sandbox (no tag "sandbox"); only sandboxes can be ${verb === "sandbox_reset" ? "reset" : "destroyed"} this way`);
+				const owner = vm.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
+				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, ip: vm.ip },
+					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} to its "clean" snapshot (everything since is lost)` : `DESTROY sandbox ${vm.name}${owner ? ` (owner ${owner})` : ""}: delete the VM, its disks and snapshots` };
+			}
 			default: throw bad(`unknown verb ${verb}`);
 		}
 	}
@@ -133,6 +166,13 @@ export function createPlans(d: Deps) {
 		const ttl = Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb: String(body.verb), args: body.args ?? {},
 			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
+		// Policy approval (S5): sandbox create inside the quota, and sandbox reset, need no Touch ID.
+		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length)) {
+			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (PHASE7.md S5: sandbox within quota)" };
+			save(p);
+			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by policy (sandbox within quota, PHASE7.md S5).`);
+			return p;
+		}
 		save(p);
 		await d.logmd(`Agent proposed plan** \`${p.id}\`: ${summary}. Waiting for the owner's approval until ${p.expires.slice(0, 16).replace("T", " ")} UTC.`);
 		return p;
@@ -194,6 +234,9 @@ export function createPlans(d: Deps) {
 					const args = [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), r.network];
 					startJob(p, "new-vm.sh", args); save(p); return p;
 				}
+				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "agents-lan", r.owner]); save(p); return p;
+				case "sandbox_reset": startJob(p, "sandbox-op.sh", ["reset", r.vm]); save(p); return p;
+				case "sandbox_destroy": startJob(p, "sandbox-op.sh", ["destroy", r.vm]); save(p); return p;
 			}
 			p.status = "done";
 		} catch (e: any) {
@@ -221,7 +264,7 @@ export function createPlans(d: Deps) {
 				j.exit = Number(readFileSync(j.exitFile, "utf8").trim()); j.finished = new Date().toISOString();
 				// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
 				const tail = existsSync(j.log) ? readFileSync(j.log, "utf8").trimEnd().split("\n").slice(-1)[0] ?? "" : "";
-				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK)\b/.test(tail) ? "done" : "failed";
+				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK)\b/.test(tail) ? "done" : "failed";
 				p.result = { last_line: d.scrub(tail).slice(0, 300) };
 			} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 			else continue;

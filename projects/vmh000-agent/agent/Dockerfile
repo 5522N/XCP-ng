@@ -5,7 +5,8 @@
 FROM node:24-bookworm-slim
 
 # Tini as PID 1 so `docker stop` delivers SIGTERM to node and the Harness closes cleanly.
-RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates \
+# openssh-client: pi-env reaches sandbox VMs over SSH through agent-gw (phase 7, src/sandbox.ts).
+RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates openssh-client \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

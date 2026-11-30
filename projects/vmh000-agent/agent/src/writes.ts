@@ -78,11 +78,16 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number }) {
 		}
 	}
 
-	/** One change tool. `toBroker` maps the model's arguments onto the broker verb's arguments. */
-	const change = (name: string, description: string, parameters: any, toBroker: (a: any) => Record<string, unknown> = (a) => a) =>
+	/** One change tool. `toBroker` maps the model's arguments onto the broker verb's arguments. `gate` says who
+	 *  approves: "owner" (Touch ID, always) or "policy" (sandbox work inside the quota runs at once, PHASE7.md S5). */
+	const GATE_TEXT = {
+		owner: "NEEDS THE OWNER'S APPROVAL: the call waits until the owner approves (Touch ID) or denies it in the console, or the request expires; then it runs and reports. Only call this when the owner asked for exactly this change.",
+		policy: "Runs at once when inside the sandbox quota (no approval needed); over the quota it waits for the owner's Touch ID like other changes.",
+	};
+	const change = (name: string, description: string, parameters: any, toBroker: (a: any) => Record<string, unknown> = (a) => a, gate: keyof typeof GATE_TEXT = "owner") =>
 		defineTool({
 			name, parameters, replay: "safe",
-			description: `${description} NEEDS THE OWNER'S APPROVAL: the call waits until the owner approves (Touch ID) or denies it in the console, or the request expires; then it runs and reports. Only call this when the owner asked for exactly this change.`,
+			description: `${description} ${GATE_TEXT[gate]}`,
 			execute: async (args: any, api: any, context: any) => {
 				const cp = api.checkpoint as Checkpoint | undefined;
 				if (!cp) {
@@ -118,6 +123,16 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number }) {
 				disk_gib: int({ minimum: 10, maximum: 200 }),
 				network: opt(str({ description: "'dhcp' (default) or a free static address 192.0.2.x/24" })),
 			})),
+		// Sandboxes (phase 7): VMs on the private network agents-lan for AI agents and AI development.
+		change("sandbox_create", "Create a sandbox VM on the private network agents-lan (internet only to the allow-list, no LAN), for an owner (the agent or project it is for), with a 'clean' snapshot to reset to. Takes 2-5 minutes.",
+			obj({
+				distro: oneOf(["rocky9", "rocky10", "arch"]),
+				name: str({ description: "new VM name: 2-31 lower-case letters, digits or dashes; start sandboxes with sbx-" }),
+				owner: str({ description: "who the sandbox is for: lower-case letters, digits, dashes" }),
+				vcpus: int({ minimum: 1, maximum: 8 }), memory_gib: int({ minimum: 1, maximum: 32 }), disk_gib: int({ minimum: 10, maximum: 200 }),
+			}), (a) => a, "policy"),
+		change("sandbox_reset", "Reset a sandbox VM to its 'clean' snapshot: everything changed inside it since it was built is lost. Only VMs tagged sandbox.", obj({ name: vmName }), (a) => a, "policy"),
+		change("sandbox_destroy", "Destroy a sandbox VM: delete it with its disks and snapshots. Only VMs tagged sandbox.", obj({ name: vmName })),
 	];
 	return defineExtension({ name: "vmh000-write", tools });
 }

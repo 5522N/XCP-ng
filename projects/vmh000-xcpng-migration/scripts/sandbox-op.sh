@@ -1,0 +1,65 @@
+#!/bin/zsh
+# sandbox-op.sh: reset or destroy ONE sandbox VM on vmh000 (projects/vmh000-agent/PHASE7.md). Run on the Mac; the
+# agent's broker runs it as a job for an approved (or, for reset, policy-approved) plan.
+#
+# Usage: sandbox-op.sh reset   <vm-name>   revert to its snapshot "clean" (taken by new-vm.sh) and start it again
+#        sandbox-op.sh destroy <vm-name>   shut down, delete its snapshots, then the VM with its disks; delete its
+#                                          console-password Keychain item
+# Safety: refuses any VM that is not tagged `sandbox` or whose NICs are not all on agents-lan (checked on dom0
+# right before acting, not only by the caller). Output: last line SANDBOX_OK <op> <vm> … or SANDBOX_FAILED <vm>: <why>.
+set -u
+here=${0:A:h}
+op=${1:?usage: sandbox-op.sh reset|destroy <vm-name>} vm=${2:?usage: sandbox-op.sh reset|destroy <vm-name>}
+SSH=(ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@192.0.2.7)
+log() { echo "$(date +%T) $vm: $*"; }
+die() { echo "SANDBOX_FAILED $vm: $*"; exit 1; }
+[[ $op == reset || $op == destroy ]] || die "unknown operation $op"
+[[ $vm =~ '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' ]] || die "bad VM name"
+
+# One dom0 script; the name and operation are passed as arguments, never spliced into its code.
+out=$("${SSH[@]}" bash -s -- "$op" "$vm" <<'DOM0' 2>&1 | grep -v '^\*\*'
+set -u
+op=$1 name=$2
+uuids=$(xe vm-list name-label="$name" is-a-snapshot=false is-control-domain=false --minimal)
+[ -n "$uuids" ] || { echo "FAIL no VM called $name"; exit 1; }
+case $uuids in *,*) echo "FAIL more than one VM is called $name"; exit 1 ;; esac
+vm=$uuids
+case ",$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ')," in *,sandbox,*) ;; *) echo "FAIL $name is not tagged sandbox"; exit 1 ;; esac
+lan=$(xe network-list name-label=agents-lan --minimal)
+for n in $(xe vif-list vm-uuid=$vm params=network-uuid --minimal | tr , ' '); do
+  [ "$n" = "$lan" ] || { echo "FAIL $name has a NIC outside agents-lan"; exit 1; }
+done
+if [ "$op" = reset ]; then
+  snap=$(xe snapshot-list snapshot-of=$vm name-label=clean --minimal)
+  [ -n "$snap" ] && case $snap in *,*) false ;; *) true ;; esac || { echo "FAIL no single snapshot 'clean'"; exit 1; }
+  xe snapshot-revert snapshot-uuid=$snap || { echo "FAIL snapshot-revert"; exit 1; }
+  [ "$(xe vm-param-get uuid=$vm param-name=power-state)" = running ] || xe vm-start uuid=$vm || { echo "FAIL vm-start after revert"; exit 1; }
+  echo "OK reset $vm to $snap"
+else
+  [ "$(xe vm-param-get uuid=$vm param-name=power-state)" = halted ] || xe vm-shutdown uuid=$vm || xe vm-shutdown uuid=$vm force=true || { echo "FAIL shutdown"; exit 1; }
+  for s in $(xe snapshot-list snapshot-of=$vm --minimal | tr , ' '); do xe snapshot-uninstall snapshot-uuid=$s force=true >/dev/null || { echo "FAIL removing snapshot $s"; exit 1; }; done
+  xe vm-uninstall uuid=$vm force=true >/dev/null || { echo "FAIL vm-uninstall"; exit 1; }
+  echo "OK destroy $vm"
+fi
+DOM0
+)
+print -r -- "$out" | sed 's/^/  dom0: /'
+last=${out##*$'\n'}
+[[ $last == OK* ]] || die "${last#FAIL }"
+if [[ $op == reset ]]; then
+  # Wait for the guest agent to report an address again (it was off after the revert).
+  uuid=${${last#OK reset }%% *}
+  for i in {1..30}; do
+    sleep 10
+    ip=$("${SSH[@]}" "xe vm-param-get uuid=$uuid param-name=networks 2>/dev/null" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
+    [[ -n $ip ]] && break
+  done
+  [[ -n ${ip:-} ]] || die "reverted and started, but no IPv4 from the guest agent after 5 min"
+  log "back up at $ip"
+  echo "SANDBOX_OK reset $vm $uuid $ip"
+else
+  source $here/secrets.sh
+  item=VMCONSOLE_${${vm:u}//-/_}
+  security delete-generic-password -s vmh000-xcpng -a $item >/dev/null 2>&1 && log "Keychain item $item deleted" || log "no Keychain item $item"
+  echo "SANDBOX_OK destroy $vm"
+fi

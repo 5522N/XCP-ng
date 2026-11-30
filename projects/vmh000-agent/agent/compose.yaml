@@ -23,11 +23,14 @@ services:
       # How long a proposed change waits for the owner's approval (seconds; default 24 h). The phase 5
       # gate's expiry test starts the agent with a short value: `APPROVAL_TTL_S=120 zsh up.sh`.
       APPROVAL_TTL_S: ${APPROVAL_TTL_S:-86400}
+      # agent-gw's SSH host key line(s) from the Mac's known_hosts (public; set by up.sh), for the jump hop (phase 7).
+      AGW_HOST_KEY: ${AGW_HOST_KEY:-}
     volumes:
       - agent-data:/data               # named volume, not a bind mount (SQLite WAL)
     secrets:
       - broker_token
       - agent_api_token
+      - sandbox_ssh_key                # phase 7: opens only sandboxes, through agent-gw's jump user
     # No `read_only: true`: Compose can only copy `environment:` secrets into a writable container
     # ("`file` is the sole supported option" otherwise), and a secrets FILE would put the tokens in a
     # plain file in the home folder. The process still runs as the unprivileged user `node`, with no
@@ -48,3 +51,5 @@ secrets:
     environment: BROKER_TOKEN
   agent_api_token:
     environment: AGENT_API_TOKEN
+  sandbox_ssh_key:
+    environment: SANDBOX_SSH_KEY       # base64 of ~/.ssh/vmh000_sandbox_ed25519 (Keychain item SANDBOX_SSH_KEY)

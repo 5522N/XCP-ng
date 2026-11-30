@@ -25,7 +25,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
-import { createPlans } from "./plans.ts";
+import { createPlans, QUOTA } from "./plans.ts";
 
 const PROJECT = process.env.VMH_PROJECT ?? join(homedir(), "Development/AI/CursorAI/Projects/scratchpad/projects/vmh000-xcpng-migration");
 const SCRIPTS = join(PROJECT, "scripts");
@@ -236,6 +236,17 @@ async function vmByName(name: string) {
 	if (hit.length > 1) throw new VerbError(409, `more than one VM is called ${name}`);
 	throw new VerbError(404, `no VM called ${name}; known VMs: ${all.map((v) => v.name).join(", ")}`);
 }
+/** Sandbox VMs (tag "sandbox") with their owner and size, for the quotas and the console (PHASE7.md). Disk is
+ *  the sum of the VM's non-CD virtual disks (XO vbds + vdis). */
+async function sandboxes() {
+	const list = (await vms()).filter((v) => v.tags.includes("sandbox"));
+	if (!list.length) return [];
+	const [vbds, vdis] = await Promise.all([cached("vbds", 10_000, () => xo("vbds?fields=VM,VDI,is_cd_drive")), cached("vdis", 10_000, () => xo("vdis?fields=uuid,size"))]);
+	const size = new Map((vdis as any[]).map((x) => [x.uuid, x.size]));
+	return list.map((v) => ({ name: v.name, uuid: v.uuid, owner: v.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null, power_state: v.power_state, ip: v.ip,
+		os: v.distro ?? v.os, vcpus: v.vcpus ?? 0, memory_gib: v.memory_gib ?? 0,
+		disk_gib: GiB((vbds as any[]).filter((b) => b.VM === v.uuid && !b.is_cd_drive).reduce((n, b) => n + (size.get(b.VDI) ?? 0), 0)) }));
+}
 async function vmDetail(name: string) {
 	const vm = await vmByName(name);
 	const snaps = await cached("snapshots", 10_000, () => xo("vm-snapshots?fields=uuid,name_label,snapshot_time,$snapshot_of"));
@@ -376,7 +387,7 @@ const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) =>
 // Plans (the write path, PHASE5.md and plans.ts). Created in main / the self-test, never at import,
 // so a self-test run cannot touch the live plans directory.
 const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stateDir, scripts, env: ENV, vmByName, vms, xoPost,
-	invalidate: () => cache.clear(), lockAcquire: (h: string, o: string) => lockAcquire(h, o), lockRelease: (h: string) => lockRelease(h),
+	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string) => lockAcquire(h, o), lockRelease: (h: string) => lockRelease(h),
 	lockSetPid: (h: string, p: number) => { lockSetPid(h, p); }, verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
 	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs });
 let plans: ReturnType<typeof createPlans> | undefined;
@@ -421,11 +432,24 @@ const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/patch-status$/, () => patchStatus()],
 	[/^\/v1\/log$/, (q) => logEntries(Math.min(Math.max(Number(q.get("entries") ?? 10) || 10, 1), 100))],
 	[/^\/v1\/lock$/, () => lockStatus()],
+	// Sandboxes and quota use (PHASE7.md); one sandbox by name (only tagged sandboxes), for the agent's pi-env.
+	[/^\/v1\/sandboxes$/, async () => {
+		const list = await sandboxes();
+		const use = (l: typeof list) => ({ vcpus: l.reduce((n, s) => n + s.vcpus, 0), memory_gib: l.reduce((n, s) => n + s.memory_gib, 0), disk_gib: Math.round(l.reduce((n, s) => n + s.disk_gib, 0)) });
+		const owners = [...new Set(list.map((s) => s.owner ?? "none"))];
+		return { quota: QUOTA, use: { total: use(list), by_owner: Object.fromEntries(owners.map((o) => [o, use(list.filter((s) => (s.owner ?? "none") === o))])) }, sandboxes: list };
+	}],
+	[new RegExp(`^/v1/sandboxes/${VM_NAME}$`), async (_q, m) => {
+		const name = vmNameParam(m[1]);
+		const s = (await sandboxes()).find((x) => x.name === name);
+		if (!s) throw new VerbError(404, `no sandbox called ${name} (only VMs tagged "sandbox")`);
+		return s;
+	}],
 	[/^\/v1\/plans$/, (q) => P().list(q.get("status") ?? undefined)],
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/lock", "/v1/plans"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/lock", "/v1/plans", "/v1/sandboxes"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -626,12 +650,15 @@ async function selftest(): Promise<number> {
 			{ name: "xo", uuid: "u-xo", power_state: "Running", ip: "192.0.2.8", tags: [], distro: "debian" },
 			{ name: "lab-1", uuid: "u-lab1", power_state: "Running", ip: "192.0.2.20", tags: ["agent-built"], distro: "rocky" },
 			{ name: "lab-off", uuid: "u-off", power_state: "Halted", ip: null, tags: [], distro: null },
+			{ name: "sbx-a", uuid: "u-sa", power_state: "Running", ip: "10.66.0.101", tags: ["sandbox", "owner:alpha"], distro: "rocky" },
 		];
+		const fakeSandboxes = [{ name: "sbx-a", owner: "alpha", vcpus: 6, memory_gib: 24, disk_gib: 100 }];
 		const xoCalls: string[] = [];
 		const pp = createPlans({ ...planDeps(pd, join(pd, "scripts"), 0),
 			vms: async () => fakeVms as any[],
 			vmByName: async (n: string) => { const v = fakeVms.find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
 			xoPost: async (rel: string) => { xoCalls.push(rel); return "ok"; },
+			sandboxes: async () => fakeSandboxes,
 			lockAcquire: (h: string, o: string) => lockAcquire(h, o, pld, ppl), lockRelease: (h: string) => lockRelease(h, pld),
 			lockSetPid: (h: string, pid: number) => { lockSetPid(h, pid, pld); },
 			verifyApproval: (a: any, purpose: string) => scratch.verifyAssertion(a, purpose), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose) });
@@ -696,6 +723,16 @@ async function selftest(): Promise<number> {
 		edit(cut.id, (j) => { j.status = "executing"; });
 		await pp.poll();
 		check("plan: an inline action cut off by a broker restart settles as interrupted", pp.get(cut.id).status === "interrupted");
+		const sc = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-b", owner: "beta", vcpus: 2, memory_gib: 4, disk_gib: 20 }, key: "task-sc" });
+		check("sandbox: create within quota is approved by policy (no Touch ID)", sc.status === "approved" && String(sc.decision?.by).startsWith("policy"));
+		const so = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-c", owner: "alpha", vcpus: 4, memory_gib: 8, disk_gib: 20 }, key: "task-so" });
+		check("sandbox: create over the owner's quota waits for the owner", so.status === "pending" && /OVER QUOTA/.test(so.summary));
+		const sr = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, key: "task-sr" });
+		check("sandbox: reset of a sandbox is approved by policy", sr.status === "approved");
+		const sd = await pp.create({ verb: "sandbox_destroy", args: { name: "sbx-a" }, key: "task-sd" });
+		check("sandbox: destroy always waits for the owner", sd.status === "pending");
+		check("sandbox: reset or destroy of a non-sandbox VM refused", (await tryP(() => pp.create({ verb: "sandbox_destroy", args: { name: "lab-1" }, key: "task-sx" }))) === "403"
+			&& (await tryP(() => pp.create({ verb: "sandbox_reset", args: { name: "xo" }, key: "task-sy" }))) === "403");
 		mkdirSync(ppl);
 		check("lock: acquire refused when patch.lock appears (set-then-check)", !lockAcquire("x", "y", pld, ppl).ok && !existsSync(pld));
 		rmSync(pd, { recursive: true, force: true });

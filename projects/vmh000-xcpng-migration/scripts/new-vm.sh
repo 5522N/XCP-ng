@@ -4,6 +4,12 @@
 #
 # Usage:
 #   new-vm.sh <rocky9|rocky10|arch> <name> <vcpus> <memGiB> <diskGiB> <dhcp|ip/prefix> [gateway]
+#   new-vm.sh <rocky9|rocky10|arch> <name> <vcpus> <memGiB> <diskGiB> agents-lan <owner>     (a SANDBOX)
+#     A sandbox (projects/vmh000-agent/PHASE7.md) gets its only NIC on the private network agents-lan (DHCP from
+#     agent-gw, egress only to the allow-list), ONLY the sandbox SSH key (~/.ssh/vmh000_sandbox_ed25519.pub) for
+#     user ops, package repositories pointed at allow-listed hosts, tags sandbox / owner:<owner> / no-auto-patch,
+#     and a snapshot "clean" at the end (sandbox_reset reverts to it). It is reached through the jump host:
+#     ssh -i ~/.ssh/vmh000_sandbox_ed25519 -J jump@192.0.2.9 ops@10.66.0.x
 #   e.g.  new-vm.sh rocky9 rhel-02 2 4 40 192.0.2.20/24 192.0.2.1   (Rocky 9 if it must be in Azure Arc/Sentinel)
 #         new-vm.sh arch test-arch 1 2 20 dhcp
 #
@@ -36,6 +42,13 @@ here=${0:A:h}
 source $here/secrets.sh
 distro=${1:?usage} name=${2:?usage} vcpus=${3:?usage} memg=${4:?usage} diskg=${5:?usage} ipnet=${6:?usage} gw=${7:-192.0.2.1}
 K=~/.ssh/vmh000_xcpng_ed25519
+sandbox=0 owner=
+if [[ $ipnet == agents-lan ]]; then
+  sandbox=1 owner=${7:?a sandbox needs an owner: new-vm.sh ... agents-lan <owner>}
+  [[ $owner =~ '^[a-z][a-z0-9-]{0,30}$' ]] || { echo "NEWVM_FAILED $name: owner must be lower-case letters, digits and '-'"; exit 1; }
+  SK=~/.ssh/vmh000_sandbox_ed25519
+  [[ -r $SK && -r $SK.pub ]] || { echo "NEWVM_FAILED $name: no sandbox key $SK"; exit 1; }
+fi
 SSH=(ssh -o BatchMode=yes -i $K root@192.0.2.7)
 OPENSSL=/opt/homebrew/bin/openssl
 log() { echo "$(date +%T) $name: $*"; }
@@ -48,7 +61,7 @@ case $distro in
   arch)    tmpl="Generic Linux UEFI"; sb=false ;;
   *) die "distro must be rocky9, rocky10 or arch" ;;
 esac
-if [[ $ipnet != dhcp ]]; then
+if [[ $ipnet != dhcp && $ipnet != agents-lan ]]; then
   [[ $ipnet =~ '^10\.0\.1\.[0-9]{1,3}/[0-9]{1,2}$' ]] || die "static address must be 192.0.2.x/prefix"
   # An address that answers is in use. Wi-Fi clients can be slow to answer, so wait 3 s, twice.
   ping -c 2 -t 3 ${ipnet%/*} >/dev/null 2>&1 && die "${ipnet%/*} answers ping: already in use"
@@ -99,7 +112,7 @@ local-hostname: $name
 EOF
 # Default route as 0.0.0.0/0, never "default": Rocky 10's cloud-init 24.4 rejects "default" (not a
 # valid ip network) and falls back to DHCP. Keep comments OUT of this string: a quote in it ends it.
-if [[ $ipnet == dhcp ]]; then netblock="    dhcp4: true"
+if [[ $ipnet == dhcp || $ipnet == agents-lan ]]; then netblock="    dhcp4: true"
 else netblock="    addresses: [$ipnet]
     routes:
       - to: 0.0.0.0/0
@@ -126,6 +139,14 @@ else
   agent="tar --keep-directory-symlink -xzf /run/seed/xe-gu.tgz -C / usr etc/udev && install -m 0644 /run/seed/xe-ld.service /etc/systemd/system/xe-linux-distribution.service && systemctl daemon-reload"
 fi
 pub=$(<$K.pub)
+# Sandboxes: only the sandbox key, and repositories on allow-listed hosts (mirror lists point at third-party
+# mirrors that agent-gw would block).
+repos=
+if (( sandbox )); then
+  pub=$(<$SK.pub)
+  if [[ $distro == rocky* ]]; then repos="sed -i -e 's/^mirrorlist=/#mirrorlist=/' -e 's|^#baseurl=http://dl.rockylinux.org|baseurl=https://dl.rockylinux.org|' /etc/yum.repos.d/rocky*.repo"
+  else repos="echo 'Server = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch' > /etc/pacman.d/mirrorlist"; fi
+fi
 cat > $seed/root/user-data <<EOF
 #cloud-config
 # Built by new-vm.sh ($distro) on $(date +%F) for vmh000. Seed is deleted after first boot.
@@ -156,14 +177,16 @@ resize_rootfs: true
 runcmd:
   - [sh, -c, "mkdir -p /run/seed && mount -o ro /dev/sr0 /run/seed && $agent && systemctl enable --now xe-linux-distribution.service; umount /run/seed"]
 EOF
+(( sandbox )) && print -r -- "  - [sh, -c, \"$repos\"]" >> $seed/root/user-data
 siso=seed-$name.iso
 hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o $seed/$siso $seed/root || die "hdiutil"
 scp -q -o BatchMode=yes -i $K $seed/$siso root@192.0.2.7:/var/opt/iso/$siso || die "upload seed"
 log "seed ISO uploaded (MAC $mac, network $ipnet)"
 
 # 6. VM and disk on the host.
-net=$($SSH "xe network-list name-label='bond0 (eth0+eth1)' --minimal")
-[[ -n $net && $net != *,* ]] || die "bond network not found"
+if (( sandbox )); then net=$($SSH "xe network-list name-label=agents-lan --minimal")
+else net=$($SSH "xe network-list name-label='bond0 (eth0+eth1)' --minimal"); fi
+[[ -n $net && $net != *,* ]] || die "network not found"
 desc="$distro, built by new-vm.sh $(date +%F) from ${ver:-${img:t}} sha256 ${sha[1,16]}"
 out=$($SSH bash -s -- "$name" "'$tmpl'" uefi $sb $vcpus $memg $diskg $mac $dimg $siso $net "os:$distro" "'$desc'" < $here/../host/new-vm-dom0.sh)
 print -r -- "$out" | sed 's/^/  /'
@@ -182,11 +205,14 @@ done
 [[ -n $ip ]] || die "no IPv4 from the guest agent after 10 min (VM $vm running; check its console; seed ISO left)"
 log "guest agent reports $ip after ~$((i*10)) s"
 # A static VM that reports any other address fell back to DHCP: its network-config was ignored.
-[[ $ipnet == dhcp || $ip == ${ipnet%/*} ]] || die "asked for ${ipnet%/*} but the guest has $ip (network-config not applied; VM $vm running; seed ISO left)"
+[[ $ipnet == dhcp || $ipnet == agents-lan || $ip == ${ipnet%/*} ]] || die "asked for ${ipnet%/*} but the guest has $ip (network-config not applied; VM $vm running; seed ISO left)"
 
 # 8. Prove cloud-init finished cleanly over SSH as ops. The host key is new, so accept it once
 # (LAN only) and keep it in the agent's own known_hosts file.
 SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$ip)
+# A sandbox is reached through agent-gw's jump user, with the sandbox key on both hops.
+(( sandbox )) && SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK
+  -o "ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK jump@192.0.2.9" ops@$ip)
 $SSHG 'sudo cloud-init status --wait --long; echo "---"; . /etc/os-release; echo "$PRETTY_NAME"; uname -r; df -h / | tail -1; systemctl is-active xe-linux-distribution; sudo -n true && echo sudo-ok' | sed 's/^/  guest: /'
 st=$($SSHG 'cloud-init status --format json' 2>/dev/null | jq -r '.extended_status // .status')
 # "done" alone is not enough: a schema error leaves status "done" but "degraded done", and the
@@ -200,4 +226,9 @@ log "checks passed: cloud-init clean, schema valid, console password set, guest 
 # 9. Remove the seed: eject, delete on dom0, rescan.
 $SSH "xe vm-cd-eject uuid=$vm; rm -f /var/opt/iso/$siso; xe sr-scan uuid=\$(xe sr-list name-label='Local ISOs' --minimal)"
 log "seed ISO ejected and deleted"
+if (( sandbox )); then
+  $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=sandbox; xe vm-param-add uuid=$vm param-name=tags param-key=owner:$owner; xe vm-param-add uuid=$vm param-name=tags param-key=no-auto-patch" || die "tags"
+  snap=$($SSH "xe vm-snapshot uuid=$vm new-name-label=clean new-name-description='sandbox baseline: sandbox_reset reverts to this'") || die "clean snapshot"
+  log "sandbox: tags sandbox, owner:$owner, no-auto-patch; snapshot clean $snap"
+fi
 echo "NEWVM_OK $name $vm $ip $mac $item"

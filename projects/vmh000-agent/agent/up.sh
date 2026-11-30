@@ -7,9 +7,11 @@
 set -eu
 cd ${0:A:h}
 source ../../vmh000-xcpng-migration/scripts/secrets.sh
-secret_load BROKER_TOKEN AGENT_API_TOKEN
+secret_load BROKER_TOKEN AGENT_API_TOKEN SANDBOX_SSH_KEY
+# agent-gw's host key, as the Mac accepted it when new-vm.sh built the gateway (public, not a secret).
+export AGW_HOST_KEY="$(ssh-keygen -F 192.0.2.9 -f ~/.ssh/known_hosts_vmh000 2>/dev/null | grep -v '^#')"
 docker compose up -d --build "$@"
-unset BROKER_TOKEN AGENT_API_TOKEN
+unset BROKER_TOKEN AGENT_API_TOKEN SANDBOX_SSH_KEY
 # Wait for the healthcheck rather than assuming it started.
 for i in {1..30}; do
   st=$(docker inspect -f '{{.State.Health.Status}}' vmh000-agent 2>/dev/null || echo missing)

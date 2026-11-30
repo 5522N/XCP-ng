@@ -119,6 +119,19 @@ export const DUTIES: Record<string, Duty> = {
 				state: { problems }, events: diff(prev?.problems, problems, (n) => `patching: ${n}`, (n) => `patching: cleared: ${n}`) };
 		},
 	},
+	sandboxes: {
+		title: "sandboxes", dailyAt: [8, 0],
+		// Quota use (PHASE7.md S4): alert when all sandboxes together, or one owner, reach 80 % of a limit.
+		async check(prev, d) {
+			const s: any = await brokerGet(d.broker, "sandboxes");
+			const near: string[] = [];
+			const dims = ["vcpus", "memory_gib", "disk_gib"] as const;
+			for (const k of dims) if (s.use.total[k] >= 0.8 * s.quota.total[k]) near.push(`all sandboxes ${k} ${s.use.total[k]}/${s.quota.total[k]}`);
+			for (const [o, u] of Object.entries<any>(s.use.by_owner)) for (const k of dims) if (u[k] >= 0.8 * s.quota.owner[k]) near.push(`owner ${o} ${k} ${u[k]}/${s.quota.owner[k]}`);
+			return { ok: !near.length, summary: `${s.sandboxes.length} sandbox(es); use ${dims.map((k) => `${k} ${s.use.total[k]}/${s.quota.total[k]}`).join(", ")}`,
+				state: { near }, events: diff(prev?.near, near, (n) => `sandboxes: ${n} (80 % of the quota or more)`, (n) => `sandboxes: back under 80 %: ${n}`) };
+		},
+	},
 	self: {
 		title: "the agent itself", every: HOUR,
 		async check(prev, d) {
