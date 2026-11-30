@@ -14,6 +14,8 @@ A home-lab virtualisation host, and the always-on AI agent that runs it.
 
 ## Contents
 
+- [Illustrated guides](#illustrated-guides)
+- [For AI agents: repeat this build](#for-ai-agents-repeat-this-build)
 - [The two projects](#the-two-projects)
   - [1. `xcpng-migration`: the host](#1-xcpng-migration-the-host)
   - [2. `management-agent`: the agent](#2-management-agent-the-agent)
@@ -24,6 +26,39 @@ A home-lab virtualisation host, and the always-on AI agent that runs it.
 - [Working on it with Claude Code](#working-on-it-with-claude-code)
 - [Status and known limits](#status-and-known-limits)
 - [Repository layout](#repository-layout)
+
+---
+
+## Illustrated guides
+
+Two self-contained, interactive HTML pages tell the story of each project with animated figures, diagrams and
+step-through flows. Each is a single file with its fonts in `docs/fonts/`: it makes no network requests, works offline
+and has light and dark themes. Open them in a browser from a clone; GitHub shows only their source.
+
+| Guide | What it covers |
+|---|---|
+| [`docs/xcpng-migration.html`](docs/xcpng-migration.html) | **The migration: ESXi 6.7 to XCP-ng 8.3 in one day.** The animated hero, "the host swap", shows a crane carrying the two kept VMs off the old host and back. Below it: before and after, the day's timeline, the three-hash copy proof, the network-shaping diagnosis, the iLO and the SD-card installer, the network bond, the VM imports, typing through VNC, patch day, credential rotation, recovery paths and the lessons learnt. |
+| [`docs/management-agent.html`](docs/management-agent.html) | **The management agent: how it is built and kept safe.** The animated hero, "the approval interlock", shows a change held until the owner's Touch ID. Below it: the architecture with its credential and trust boundaries, the Docker container, the pi-durable crash-and-resume simulator, the security model, the guard, autopilot and triage, console screenshots, the Floorplan map and the honest limits. |
+
+---
+
+## For AI agents: repeat this build
+
+The `4AI/` folder is written **for an AI, not for a person**. Hand these files to whichever AI assistant or agent you
+want to use (Claude Code, or another LLM with a shell) when you want to do the same thing on your own hardware. They
+turn this repository's work into a phased procedure, so the AI can carry it out with you:
+
+1. it discovers your setup;
+2. it puts each decision to you;
+3. it acts one step at a time, only after you approve;
+4. it proves each phase passes its gate before starting the next.
+
+Everything specific to vmh000 is marked as a worked reference example to adapt, not a value to copy.
+
+| File | For the AI to |
+|---|---|
+| [`4AI/01-xcp-ng-migration-and-installation.md`](4AI/01-xcp-ng-migration-and-installation.md) | Move a server from another hypervisor or OS to XCP-ng 8.3 with Xen Orchestra (or clean-install it), then set the host up so an agent can run it safely. It covers discovery, the decisions to make, the gated phases, gotchas, recovery and the hand-over to the agent. |
+| [`4AI/02-management-agent.md`](4AI/02-management-agent.md) | Design, build and run an always-on management agent for that host. It covers the design principles that carry over unchanged, the decisions to put to the user, the architecture, the gated phases, gotchas and honest limits, platform variants and a map of the reference code in this repository. |
 
 ---
 
@@ -255,10 +290,17 @@ As of 30 November 2026:
 .
 ├── README.md                     this file
 ├── CLAUDE.md                     workspace rules for Claude Code (local only)
-├── 4AI/                          instructions for other AI agents repeating this build for their own user
+├── .githooks/pre-commit          refuses documents (and HTML under docs/, blueprints/) that contain an IP address
+├── .claude/                      settings.json and the secret-guard hook for Claude Code (settings.local.json is local only)
+├── 4AI/                          instructions for any AI the reader uses to repeat this build (see "For AI agents")
 │   ├── 01-xcp-ng-migration-and-installation.md   migrate or clean-install XCP-ng, make the host agent-manageable
 │   └── 02-management-agent.md                    design and build the management agent on that host
-├── docs/images/                  screenshots used here
+├── docs/                         the illustrated guides (see "Illustrated guides")
+│   ├── xcpng-migration.html      the migration, with the animated "host swap" hero
+│   ├── management-agent.html     the agent, with the animated "approval interlock" hero
+│   ├── figures/                  build scripts for the two animated heroes (anatomy kit; each writes into its page)
+│   ├── fonts/                    Instrument Sans and JetBrains Mono, with their OFL licences
+│   └── images/                   screenshots used here and in the agent guide (addresses masked)
 ├── blueprints/                   exported Floorplan map, a single HTML file (addresses masked)
 ├── projects/
 │   ├── xcpng-migration/          the host
@@ -269,13 +311,14 @@ As of 30 November 2026:
 │   │   ├── launchd/              the monthly patching LaunchAgent
 │   │   ├── installer/, sdcard/   the unattended XCP-ng install (finished)
 │   │   └── *.md                  README, GUIDE, PLAN, FINDINGS, LOG, CHANGES (local only)
-│   └── management-agent/         the agent
-│       ├── broker/               broker.ts, plans.ts, webauthn.ts, guard.ts, autopilot.ts (+ self-tests)
-│       ├── agent/                container: src/ (harness, skills, duties, UI and MCP routes), web/, cli.ts, tests/
-│       ├── llm/                  the Ollama LaunchAgent
-│       ├── bakeoff/, spike/      model selection and the first feasibility test
-│       ├── remediation.json      what the autopilot may touch
-│       └── PLAN.md, PHASE*.md    design, phases and gates (local only)
+│   ├── management-agent/         the agent
+│   │   ├── broker/               broker.ts, plans.ts, webauthn.ts, guard.ts, autopilot.ts (+ self-tests)
+│   │   ├── agent/                container: src/ (harness, skills, duties, UI and MCP routes), web/, cli.ts, tests/
+│   │   ├── llm/                  the Ollama LaunchAgent
+│   │   ├── bakeoff/, spike/      model selection and the first feasibility test
+│   │   ├── remediation.json      what the autopilot may touch
+│   │   └── PLAN.md, PHASE*.md    design, phases and gates (local only)
+│   └── floorplan/                the live Floorplan map and mask-ips.mjs (local only)
 ├── skills/xcp-ng/                copy of the Claude Code skill (local only)
 └── reference/journal/            project journal (local only)
 ```
