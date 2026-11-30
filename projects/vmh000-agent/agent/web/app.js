@@ -243,8 +243,11 @@ async function decide(p, kind, card) {
 		}
 		setTimeout(renderApprovals, 1500);
 	} catch (e) {
+		// Leave a trace in the agent's log (name and message only), so a failure can be diagnosed afterwards.
+		fetch("/api/ui/client-error", { method: "POST", headers: { "x-requested-with": "vmh000-ui", "content-type": "application/json" }, body: JSON.stringify({ what: `${kind} ${p.id}`, name: e.name, message: e.message }) }).catch(() => {});
 		out.className = "outcome error";
-		out.textContent = e.name === "NotAllowedError" ? "Touch ID was cancelled or timed out: nothing was approved. Try again, or deny." : `Not done: ${e.message}`;
+		out.textContent = location.hostname !== "localhost" ? `Passkeys only work at http://localhost:8470 (this page is ${location.host}). Open the console there and approve again.`
+			: e.name === "NotAllowedError" ? `Touch ID was cancelled, timed out or not allowed (${e.message}): nothing was approved. Try again, or deny.` : `Not done: ${e.name}: ${e.message}`;
 		$$("button", card).forEach((b) => { b.disabled = false; });
 	} finally { approvals.busy.delete(p.id); }
 }

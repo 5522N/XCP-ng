@@ -147,6 +147,22 @@ export function createUi(d: Deps) {
 			res.end();
 			return true;
 		}
+		// ---- passkeys only work on http://localhost:8470 (the RP ID is "localhost"): send the pages there.
+		// The session cookie is per host, so a tab left on 127.0.0.1 from phase 4 would otherwise look signed
+		// in and then fail every approval in the browser (2026-11-30).
+		if (req.method === "GET" && (p === "/" || p === "/index.html" || p === "/passkeys") && /^127\.0\.0\.1(:\d+)?$/.test(String(req.headers.host ?? ""))) {
+			res.writeHead(302, { location: `http://localhost:${String(req.headers.host).split(":")[1] ?? "8470"}${p}`, ...SECURITY_HEADERS });
+			res.end();
+			return true;
+		}
+		// ---- the browser reports a failed passkey ceremony here, so a failure leaves a trace in the agent log
+		if (req.method === "POST" && p === "/api/ui/client-error" && csrfOk(req) && await hasSession(req)) {
+			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 4000) s += c; }); req.on("end", () => { try { resolve(JSON.parse(s)); } catch { resolve({}); } }); });
+			const clip = (v: unknown) => String(v ?? "").replace(/[^\x20-\x7e]/g, "?").slice(0, 300);
+			d.log(`ui: browser error during ${clip(body.what)}: ${clip(body.name)}: ${clip(body.message)} (page host ${clip(req.headers.host)}, ${clip(req.headers["user-agent"]).slice(0, 120)})`);
+			res.writeHead(204, SECURITY_HEADERS); res.end();
+			return true;
+		}
 		// ---- static files
 		if (req.method === "GET" && (p === "/" || p === "/index.html")) { sendFile(res, (await hasSession(req)) ? "index.html" : "login.html"); return true; }
 		if (req.method === "GET" && p === "/passkeys") { sendFile(res, (await hasSession(req)) ? "passkeys.html" : "login.html"); return true; }

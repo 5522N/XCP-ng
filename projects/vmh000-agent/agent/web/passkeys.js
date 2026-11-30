@@ -70,6 +70,9 @@ $("#test").addEventListener("click", async () => {
 	try {
 		const out = await api("/api/webauthn/test", await assertWith(await api("/api/webauthn/test-options", {})));
 		show("ok", `Touch ID works: the broker verified a signature from "${out.label}" (${out.fingerprint}).`);
-	} catch (e) { show("error", `Test failed: ${e.message}`); }
+	} catch (e) {
+		fetch("/api/ui/client-error", { method: "POST", headers: { "x-requested-with": "vmh000-ui", "content-type": "application/json" }, body: JSON.stringify({ what: "passkey test", name: e.name, message: e.message }) }).catch(() => {});
+		show("error", `Test failed: ${e.name}: ${e.message}`);
+	}
 });
 refresh().catch((e) => show("error", e.message));
