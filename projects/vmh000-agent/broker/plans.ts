@@ -136,12 +136,8 @@ export function createPlans(d: Deps) {
 				if (!OWNER_RE.test(owner)) throw bad("owner: lower-case letters, digits or dashes (the agent or project the sandbox is for)");
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
 				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
-				// Quota: what all sandboxes, and this owner's, would use with this one added.
-				const all = await d.sandboxes();
-				const sum = (list: typeof all) => ({ vcpus: list.reduce((n, s) => n + s.vcpus, 0) + vcpus, memory_gib: list.reduce((n, s) => n + s.memory_gib, 0) + memory_gib, disk_gib: list.reduce((n, s) => n + s.disk_gib, 0) + disk_gib });
-				const total = sum(all), mine = sum(all.filter((s) => s.owner === owner));
-				const over = [...(["vcpus", "memory_gib", "disk_gib"] as const).filter((k) => total[k] > QUOTA.total[k]).map((k) => `all sandboxes ${k} ${total[k]} > ${QUOTA.total[k]}`),
-					...(["vcpus", "memory_gib", "disk_gib"] as const).filter((k) => mine[k] > QUOTA.owner[k]).map((k) => `owner ${owner} ${k} ${mine[k]} > ${QUOTA.owner[k]}`)];
+				// Quota: what all sandboxes (and builds in progress), and this owner's, would use with this one added.
+				const { total, owner: mine, over } = await quotaWith({ name, owner, vcpus, memory_gib, disk_gib });
 				return { resolved: { distro, name, owner, vcpus, memory_gib, disk_gib, network: "agents-lan", quota_after: { total, owner: mine }, over_quota: over },
 					summary: `Create sandbox "${name}" for ${owner}: ${distro}, ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk on agents-lan${over.length ? ` (OVER QUOTA: ${over.join("; ")})` : ""}` };
 			}
@@ -155,6 +151,20 @@ export function createPlans(d: Deps) {
 			}
 			default: throw bad(`unknown verb ${verb}`);
 		}
+	}
+
+	/** Quota use with `r` added: tagged sandboxes in XO, PLUS sandbox_create plans approved or running but not yet
+	 *  visible as tagged VMs (two creates close together must not both fit the same free space). */
+	async function quotaWith(r: { name: string; owner: string; vcpus: number; memory_gib: number; disk_gib: number }, excludeId?: string) {
+		const tagged = await d.sandboxes();
+		const inflight = all().filter((p) => p.verb === "sandbox_create" && p.id !== excludeId && ["approved", "executing"].includes(p.status)
+			&& !tagged.some((s) => s.name === (p.resolved as any).name)).map((p) => ({ owner: (p.resolved as any).owner, ...(p.resolved as any) }));
+		const list = [...tagged, ...inflight];
+		const sum = (l: any[]) => ({ vcpus: l.reduce((n, s) => n + s.vcpus, 0) + r.vcpus, memory_gib: l.reduce((n, s) => n + s.memory_gib, 0) + r.memory_gib, disk_gib: l.reduce((n, s) => n + s.disk_gib, 0) + r.disk_gib });
+		const total = sum(list), mine = sum(list.filter((s) => s.owner === r.owner));
+		const over = [...(["vcpus", "memory_gib", "disk_gib"] as const).filter((k) => total[k] > QUOTA.total[k]).map((k) => `all sandboxes ${k} ${total[k]} > ${QUOTA.total[k]}`),
+			...(["vcpus", "memory_gib", "disk_gib"] as const).filter((k) => mine[k] > QUOTA.owner[k]).map((k) => `owner ${r.owner} ${k} ${mine[k]} > ${QUOTA.owner[k]}`)];
+		return { total, owner: mine, over };
 	}
 
 	async function create(body: any): Promise<Plan> {
@@ -217,6 +227,17 @@ export function createPlans(d: Deps) {
 		const p = load(id);
 		if (["executing", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
 		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
+		// A policy-approved sandbox create is checked against the quota AGAIN, now: if another create was approved
+		// in the meantime and this one no longer fits, it goes back to the owner instead of running.
+		if (p.verb === "sandbox_create" && String(p.decision?.by ?? "").startsWith("policy")) {
+			const q = await quotaWith(p.resolved as any, p.id);
+			if (q.over.length) {
+				p.status = "pending"; p.decision = undefined; p.summary = `${p.summary} (OVER QUOTA at run time: ${q.over.join("; ")})`;
+				p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
+				await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}. Policy approval withdrawn: the quota no longer fits.`);
+				return p;
+			}
+		}
 		const lock = d.lockAcquire(holder(p), p.summary);
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
 		inflight.add(p.id); // before the status is saved, so poll() never mistakes it for a cut-off action

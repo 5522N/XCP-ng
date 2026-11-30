@@ -192,6 +192,11 @@ out=$($SSH bash -s -- "$name" "'$tmpl'" uefi $sb $vcpus $memg $diskg $mac $dimg 
 print -r -- "$out" | sed 's/^/  /'
 [[ ${out##*$'\n'} == DOM0_OK* ]] || die "host step failed (seed ISO /var/opt/iso/$siso left in place)"
 read -r _ vm vdi <<< "${out##*$'\n'}"
+# A sandbox is tagged as soon as it exists: a build in progress then counts against the quota, and a failed build
+# is still a sandbox the agent may reset or destroy (sandbox-op.sh refuses untagged VMs).
+if (( sandbox )); then
+  $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=sandbox; xe vm-param-add uuid=$vm param-name=tags param-key=owner:$owner; xe vm-param-add uuid=$vm param-name=tags param-key=no-auto-patch" || die "tags"
+fi
 
 # 7. Boot and wait for the guest agent to report an address (first boot: cloud-init, growpart, agent).
 $SSH "xe vm-start uuid=$vm" || die "vm-start"
@@ -227,8 +232,17 @@ log "checks passed: cloud-init clean, schema valid, console password set, guest 
 $SSH "xe vm-cd-eject uuid=$vm; rm -f /var/opt/iso/$siso; xe sr-scan uuid=\$(xe sr-list name-label='Local ISOs' --minimal)"
 log "seed ISO ejected and deleted"
 if (( sandbox )); then
-  $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=sandbox; xe vm-param-add uuid=$vm param-name=tags param-key=owner:$owner; xe vm-param-add uuid=$vm param-name=tags param-key=no-auto-patch" || die "tags"
-  snap=$($SSH "xe vm-snapshot uuid=$vm new-name-label=clean new-name-description='sandbox baseline: sandbox_reset reverts to this'") || die "clean snapshot"
-  log "sandbox: tags sandbox, owner:$owner, no-auto-patch; snapshot clean $snap"
+  # The baseline is taken from a HALTED VM: a snapshot of a running guest is only crash-consistent, and XFS had
+  # not yet written files changed seconds earlier, so the first sandbox's "clean" held 0-byte repo files (2026-11-30).
+  $SSH "xe vm-shutdown uuid=$vm" || die "clean shutdown before the baseline snapshot"
+  snap=$($SSH "xe vm-snapshot uuid=$vm new-name-label=clean new-name-description='sandbox baseline (taken halted): sandbox_reset reverts to this'") || die "clean snapshot"
+  $SSH "xe vm-start uuid=$vm" || die "vm-start after the baseline snapshot"
+  for i in {1..30}; do
+    sleep 10
+    ip=$($SSH "xe vm-param-get uuid=$vm param-name=networks 2>/dev/null" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
+    [[ -n $ip ]] && break
+  done
+  [[ -n $ip ]] || die "no IPv4 after restarting from the baseline snapshot"
+  log "sandbox: tagged sandbox, owner:$owner, no-auto-patch at creation; snapshot clean $snap"
 fi
 echo "NEWVM_OK $name $vm $ip $mac $item"

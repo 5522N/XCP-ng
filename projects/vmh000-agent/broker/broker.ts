@@ -731,6 +731,14 @@ async function selftest(): Promise<number> {
 		check("sandbox: reset of a sandbox is approved by policy", sr.status === "approved");
 		const sd = await pp.create({ verb: "sandbox_destroy", args: { name: "sbx-a" }, key: "task-sd" });
 		check("sandbox: destroy always waits for the owner", sd.status === "pending");
+		// Two creates that each fit alone but not together: the second is re-checked at execute and goes back to the owner.
+		const q1 = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-q1", owner: "gamma", vcpus: 6, memory_gib: 4, disk_gib: 20 }, key: "task-q1" });
+		const q2 = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-q2", owner: "gamma", vcpus: 3, memory_gib: 4, disk_gib: 20 }, key: "task-q2" });
+		check("sandbox: an approved create in flight counts against the quota at proposal", q1.status === "approved" && q2.status === "pending");
+		const q3 = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-q3", owner: "delta", vcpus: 2, memory_gib: 4, disk_gib: 20 }, key: "task-q3" });
+		fakeSandboxes.push({ name: "sbx-big", owner: "delta", vcpus: 7, memory_gib: 4, disk_gib: 20 }); // appeared after q3 was approved
+		const q3x = await pp.execute(q3.id);
+		check("sandbox: a policy-approved create re-checked at execute goes back to the owner when it no longer fits", q3.status === "approved" && q3x.status === "pending" && /OVER QUOTA at run time/.test(q3x.summary));
 		check("sandbox: reset or destroy of a non-sandbox VM refused", (await tryP(() => pp.create({ verb: "sandbox_destroy", args: { name: "lab-1" }, key: "task-sx" }))) === "403"
 			&& (await tryP(() => pp.create({ verb: "sandbox_reset", args: { name: "xo" }, key: "task-sy" }))) === "403");
 		mkdirSync(ppl);

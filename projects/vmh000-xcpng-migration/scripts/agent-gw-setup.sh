@@ -8,7 +8,7 @@
 #   2. in the guest (ssh ops@192.0.2.9, sudo): 10.66.0.1/24 on that NIC; IPv4 forwarding;
 #      dnsmasq on agents-lan ONLY: DHCP 10.66.0.100-199 (router, DNS and NTP = 10.66.0.1), and DNS that answers
 #      ONLY allow-listed names (everything else gets 0.0.0.0); the service agw-dnsset reads dnsmasq's query log and
-#      adds each IPv4 answer to the nftables set agw/allow4 (Rocky's dnsmasq is built without nftset), so a sandbox
+#      adds (and refreshes) each IPv4 answer, forwarded or cached, in the nftables set agw/allow4 (Rocky's dnsmasq is built without nftset), so a sandbox
 #      can connect only to what an allowed name resolved to. The first SYN may race the set update by a few ms;
 #      TCP's retransmit (1 s) then gets through;
 #      nftables: sandboxes may reach the gateway for DNS, DHCP, NTP and ping only; forwarding to private and
@@ -114,18 +114,26 @@ systemctl enable -q dnsmasq; systemctl restart dnsmasq
 # agw-dnsset: answers to allowed names -> nft set allow4 (an hour after the last lookup they expire).
 cat > /usr/local/sbin/agw-dnsset <<'PY'
 #!/usr/bin/python3
-# agw-dnsset: follow dnsmasq's query log; add each IPv4 answer it FORWARDED (only allow-listed names are
-# forwarded; the rest are answered "config ... is 0.0.0.0") to nft set inet agw allow4. Private, loopback and
-# link-local answers are ignored (the forward chain drops those ranges anyway). Written by agent-gw-setup.sh.
-import ipaddress, re, subprocess
-pat = re.compile(r" reply (\S+) is (\d+\.\d+\.\d+\.\d+)$")
+# agw-dnsset: follow dnsmasq's query log; put each IPv4 answer for an allow-listed name (forwarded "reply" or a
+# "cached" answer; names not on the list are answered "config ... is 0.0.0.0" and never appear here) into the nft
+# set inet agw allow4 with a fresh 1 h expiry. nft's "add" does NOT refresh an existing element's expiry (tested
+# 2026-11-30), so each refresh is add + delete + add in ONE nft transaction; at most once per 5 min per address.
+# Private, loopback, link-local and multicast answers are ignored (the forward chain drops those ranges anyway).
+# Written by agent-gw-setup.sh.
+import ipaddress, re, subprocess, time
+pat = re.compile(r" (?:reply|cached) (\S+) is (\d+\.\d+\.\d+\.\d+)$")
+last = {}
 log = subprocess.Popen(["journalctl", "-u", "dnsmasq", "-f", "-n", "0", "-o", "cat"], stdout=subprocess.PIPE, text=True)
 for line in log.stdout:
     m = pat.search(line.rstrip())
     if not m: continue
     ip = ipaddress.ip_address(m.group(2))
     if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast: continue
-    subprocess.run(["nft", "add", "element", "inet", "agw", "allow4", "{", str(ip), "timeout", "1h", "}"], check=False)
+    now = time.monotonic()
+    if now - last.get(str(ip), -1e9) < 300: continue
+    last[str(ip)] = now
+    e = f"inet agw allow4 {{ {ip} timeout 1h }}"
+    subprocess.run(["nft", "-f", "-"], input=f"add element {e}\ndelete element inet agw allow4 {{ {ip} }}\nadd element {e}\n", text=True, check=False)
 PY
 chmod 755 /usr/local/sbin/agw-dnsset
 cat > /etc/systemd/system/agw-dnsset.service <<'UNIT'
