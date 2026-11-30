@@ -6,10 +6,15 @@
 #     found when Xen unplugs the emulated disk controller at boot.
 #  2. Tie the NetworkManager profile "ens33" to the VM's MAC address instead of the interface
 #     name, because the NIC will be named differently under Xen (xen-netfront, e.g. enX0).
-#     The MAC is kept on XCP-ng (02:00:00:00:00:17), so the same static IP config applies.
+#     The MAC is kept on XCP-ng, so the same static IP config applies.
+# Historical: used once for the 2026-11-29 ESXi -> XCP-ng migration. The guest's MAC is no longer written
+# here (no site values in code since 2026-11-30): pass it as LINUX_PREP_MAC, e.g.
+#   LINUX_PREP_MAC=02:00:00:00:00:17 bash linux-prep.sh   (read the real MAC from the VM's VIF first).
 # Stops with a non-zero exit and leaves the old state if a check fails.
 set -u
-MAC=02:00:00:00:00:17
+MAC=${LINUX_PREP_MAC:-}
+# Refuse to run without a well-formed MAC: a wrong one would tie the network profile to no NIC.
+[[ $MAC =~ ^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$ ]] || { echo "set LINUX_PREP_MAC to the guest NIC's MAC (aa:bb:cc:dd:ee:ff)"; exit 2; }
 echo "### 1. dracut: add Xen drivers"
 cat > /etc/dracut.conf.d/90-xen-migration.conf <<'EOF'
 # Added 2026-11-29 for the ESXi -> XCP-ng migration (vmh000): Xen PV disk and network drivers
