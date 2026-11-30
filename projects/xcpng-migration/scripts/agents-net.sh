@@ -9,7 +9,9 @@
 # Usage: agents-net.sh ensure <owner>   create the network and agent-gw's NIC on it if missing, then re-run
 #                                       agent-gw-setup.sh so the gateway serves it; prints AGENTS_NET_OK <owner> <subnet>
 #        agents-net.sh remove <owner>   reclaim an owner's network once NO VM or snapshot uses it any more: unplug and
-#                                       delete agent-gw's NIC on it, delete the network, re-run agent-gw-setup.sh
+#                                       delete agent-gw's NIC on it, delete the network, re-run agent-gw-setup.sh;
+#                                       when it was the LAST owner network, put agent-gw into IDLE instead (dnsmasq and
+#                                       agw-dnsset off and disabled, jump key removed; see the remove branch)
 #        agents-net.sh list             owner, network uuid, gateway NIC device, subnet
 # Run it under the operation lock when calling it by hand (with-ops-lock.sh); new-vm.sh calls `ensure` in sandbox mode.
 # Limits: agent-gw's allowed NIC devices are 1-15 here, so at most 15 owners; set, NOT tested beyond 2 (XCP-ng's
@@ -95,13 +97,47 @@ for v in $(xe vif-list network-uuid=$net --minimal | tr , ' '); do
 done
 for v in $(xe vif-list network-uuid=$net vm-uuid=$gw --minimal | tr , ' '); do xe vif-unplug uuid=$v; xe vif-destroy uuid=$v || { echo "FAIL vif-destroy"; exit 1; }; done
 xe network-destroy uuid=$net || { echo "FAIL network-destroy"; exit 1; }
-echo "OK removed $name"
+# How many owner networks agent-gw still serves: none left means the Mac puts the gateway into idle (below).
+left=0
+for v in $(xe vif-list vm-uuid=$gw --minimal | tr , ' '); do
+  case $(xe network-param-get uuid=$(xe vif-param-get uuid=$v param-name=network-uuid) param-name=name-label) in agents-*) left=$((left + 1)) ;; esac
+done
+echo "OK removed $name left=$left"
 DOM0
 )
     print -r -- "$out" | sed 's/^/  dom0: /'
-    [[ ${out##*$'\n'} == OK* ]] || die "${${out##*$'\n'}#FAIL }"
-    gwout=$(zsh $here/agent-gw-setup.sh 2>&1); print -r -- "$gwout" | tail -4 | sed 's/^/  gw: /'
-    [[ $gwout == *AGW_OK* ]] || die "network removed, but agent-gw-setup.sh failed"
+    last=${out##*$'\n'}
+    [[ $last == OK* ]] || die "${last#FAIL }"
+    left=${last##*left=}
+    [[ $left =~ '^[0-9]+$' ]] || die "network removed, but could not count the owner networks left ('$last')"
+    if (( left > 0 )); then
+      # Other owners remain: the (idempotent) gateway setup rewrites the config for them and deletes the
+      # NetworkManager connection of the network that is gone.
+      gwout=$(zsh $here/agent-gw-setup.sh 2>&1); print -r -- "$gwout" | tail -4 | sed 's/^/  gw: /'
+      [[ $gwout == *AGW_OK* ]] || die "network removed, but agent-gw-setup.sh failed"
+    else
+      # The LAST owner network is gone. agent-gw-setup.sh refuses to run with no owner network, and a gateway
+      # config with no owner interfaces would be unsafe (dnsmasq without interface= lines listens on the LAN; the
+      # jump user without permitopen limits could forward anywhere). So switch the sandbox side OFF instead
+      # (2026-11-30): stop and disable agw-dnsset and dnsmasq (both: agw-dnsset Requires= dnsmasq, so leaving it
+      # enabled would start dnsmasq again at boot); empty the jump user's authorized_keys (the sandbox key opens
+      # nothing); delete the agents-* NetworkManager connections. agents.conf is left as it is (its interface=
+      # lines name NICs that no longer exist, so a stray start binds nothing) and nftables stays loaded (its
+      # rules are fail-closed for any non-WAN interface). The next `ensure` re-runs agent-gw-setup.sh, which
+      # rewrites the config and restarts both services because they are inactive (set, not tested from idle).
+      gwout=$(ssh -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i ~/.ssh/vmh000_xcpng_ed25519 ops@192.0.2.9 'sudo bash -s' <<'IDLE' 2>&1
+set -uo pipefail
+for u in agw-dnsset dnsmasq; do systemctl disable --now -q "$u" 2>/dev/null; echo "$u: $(systemctl is-enabled "$u" 2>/dev/null) $(systemctl is-active "$u" 2>/dev/null)"; done
+if [[ -d /home/jump/.ssh ]]; then : > /home/jump/.ssh/authorized_keys; echo "jump: authorized_keys emptied ($(wc -c < /home/jump/.ssh/authorized_keys) bytes)"; fi
+while IFS= read -r c; do [[ -n $c ]] || continue; nmcli con delete "$c" >/dev/null && echo "removed connection $c"; done < <(nmcli -t -f NAME con show | grep '^agents-' || true)
+if systemctl is-active -q agw-dnsset || systemctl is-active -q dnsmasq || systemctl is-enabled -q dnsmasq 2>/dev/null; then echo "IDLE_FAILED a service is still on"; exit 1; fi
+[[ ! -s /home/jump/.ssh/authorized_keys ]] || { echo "IDLE_FAILED jump key still present"; exit 1; }
+echo AGW_IDLE_OK
+IDLE
+)
+      print -r -- "$gwout" | sed 's/^/  gw: /'
+      [[ $gwout == *AGW_IDLE_OK* ]] || die "network removed, but putting agent-gw into idle failed"
+    fi
     echo "AGENTS_NET_OK removed $owner"
     ;;
   *) die "unknown command $cmd" ;;
