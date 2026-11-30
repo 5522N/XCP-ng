@@ -134,7 +134,7 @@ The agent was built in gated phases (`PLAN.md`). Each phase had to pass a live t
 | Phase | What it added |
 |---|---|
 | 1–2 | Model bake-off; the broker with read verbs, scrubbing and the operation lock |
-| 3–4b | Agent container, web console (read-only), **standing duties**: scheduled checks with no LLM in the loop |
+| 3–4b | Agent container, web console (read-only), **standing duties**: scheduled checks with no LLM in the loop, except the hourly **log sweep**, where the local model only classifies new kinds of journal message |
 | 5–6 | State-changing skills behind **Touch ID approval**; the MCP endpoint for Claude Code |
 | 7 | **Sandboxes** for other AI agents: per-owner private networks behind a gateway VM (`agent-gw`), proven by a 21-check isolation gate |
 | 8 | Autonomous operation: **guard** (containment), **autopilot** (routine fixes by policy), **triage** (the model investigates each alert, read-only) |
@@ -196,7 +196,8 @@ Everything below serves that.
 - **The broker is the trust boundary.** The container holds only the broker's bearer token, its own API token and a
   sandbox-only SSH key. Every broker response is scrubbed, first for exact secret values and then for secret-shaped
   text (keys, hashes, tokens, auth headers). The agent scrubs again before anything reaches the model or a transcript.
-- **The model is local.** Tool output goes to Ollama on the Mac, never to a hosted LLM.
+- **The model is local.** Tool output goes to Ollama on the Mac, never to a hosted LLM. The log sweep's judge is the
+  same local model (a hosted classifier was considered and kept out, 2026-11-30).
 - **Changes need a passkey.** A plan runs only after the owner's passkey signs a single-use challenge for *that* plan,
   with user verification (Touch ID). The broker checks the signature itself. Claude Code can request, deny and watch,
   but cannot approve.

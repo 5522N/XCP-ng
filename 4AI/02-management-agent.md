@@ -307,6 +307,20 @@ figures are in brackets.
 - **Build (4b).** Standing duties: durable tasks that run a **read-only, deterministic** check, compare with the
   last result, report only changes (alert, recovered) to a watch feed and a notification, then sleep until the
   next time. No LLM in the loop: a duty cannot be steered by what it reads and costs nothing while healthy.
+- **One exception, added later: the log sweep.**
+  - **What it does.** Every hour, the broker collects warning-and-worse journal lines from the Linux guests with one fixed
+    command; sandboxes, Windows and dom0 are left out (dom0's journal is not persistent). The agent folds repeats into
+    kinds of message. The local model answers one narrow question per new kind (routine, watch or act), through Ollama's
+    schema-constrained output with thinking off: about 10 s for some 40 kinds.
+  - **Code decides.**
+    - Critical-priority lines are always reported, without asking the model.
+    - A failed or malformed judgement is reported as "unjudged", never as routine.
+    - Verdicts are cached per kind and model, and each kind is reported at most once a day.
+    - The feed carries the guest's own line, never model-written text.
+  - **It starts in observe mode** (Watch-feed info only) until the owner switches findings to alerts.
+  - **Reference:** [`broker/logsweep.ts`](../projects/management-agent/broker/logsweep.ts),
+    [`agent/src/logsweep.ts`](../projects/management-agent/agent/src/logsweep.ts) and its unit test
+    [`agent/tests/logsweep-test.ts`](../projects/management-agent/agent/tests/logsweep-test.ts).
 - **Reference.** [`agent/src/ui.ts`](../projects/management-agent/agent/src/ui.ts), [`agent/web/`](../projects/management-agent/agent/web/index.html),
   [`agent/src/duties.ts`](../projects/management-agent/agent/src/duties.ts); notifications go through a broker
   verb that passes title and text to the OS as arguments, never spliced into a script.
@@ -596,7 +610,7 @@ the plan verbs above. MCP: `agent_ask`, `agent_submission`, `agent_status`, `age
 
 **Standing duties.** Health every 15 min; backups daily 07:00; storage hourly (80 % used, or full within 14 days
 at the current rate); patching daily 09:00; sandboxes daily 08:00 (80 % of a quota); guard and autopilot events
-every 2 min (feed only); the agent itself hourly (broker, model server, store size).
+every 2 min (feed only); the agent itself hourly (broker, model server, store size); a **log sweep** hourly (below).
 
 **Guard rules.** G1 probing: distinct private destinations from a sandbox, or spoofed sources, per 5 minutes
 (link-local, multicast and broadcast ignored), attributed by the sender's MAC as XAPI knows it, never by address.
