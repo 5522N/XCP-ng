@@ -15,6 +15,9 @@ node_modules/
 __pycache__/
 *.pyc
 
+# Generated codebase maps (the floorplan skill writes floorplan/index.html); a folder named floorplan at any depth.
+floorplan/
+
 # Claude Code per-user settings (permissions you grant locally)
 .claude/settings.local.json
 
