@@ -80,7 +80,7 @@ export function siteSelftest(check: (name: string, ok: boolean) => void) {
 	check("site.conf: the environment wins over the file", load(good, { SITE_DOM0: "198.51.100.7" }).site?.dom0 === "198.51.100.7");
 	check("site.conf: a missing key is refused", !!load(good.replace(/SITE_XO=.*\n/, "")).err);
 	check("site.conf: a malformed address is refused", !!load(good.replace("192.0.2.7", "192.0.2.700")).err);
-	check("site.conf: a malformed line is refused", !!load("SITE_DOM0 = 1.2.3.4\n").err);
+	check("site.conf: a malformed line is refused", !!load("SITE_DOM0 = 192.0.2.4\n").err);
 	let missingFile = false;
 	try { loadSite("/nonexistent-project", { SITE_CONF: "/nonexistent-site-conf" }); } catch { missingFile = true; }
 	check("site.conf: a missing file is refused", missingFile);

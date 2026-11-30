@@ -37,8 +37,8 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		const verbs = () => plans.map((p) => `${p.verb}:${p.args.vm ?? p.args.job ?? p.args.uuid}`);
 
 		// start: deliberate (API shutdown in the last 24 h) is left alone; halted by itself waits the grace time, then starts.
-		host = { a: { power: "halted", audit: "Dec  2 10:40:01", started: "20261202T09:00:00Z" }, b: { power: "running", ip: "1.1.1.2" }, c: { power: "running", ip: "1.1.1.3" } };
-		up = { "1.1.1.2": true, "1.1.1.3": true };
+		host = { a: { power: "halted", audit: "Dec  2 10:40:01", started: "20261202T09:00:00Z" }, b: { power: "running", ip: "198.51.100.2" }, c: { power: "running", ip: "198.51.100.3" } };
+		up = { "198.51.100.2": true, "198.51.100.3": true };
 		let ap = fresh(); await ap.tick(); now += 11 * 60_000; await ap.tick();
 		check("autopilot start: a VM shut down through XO/xe after its last start is NOT restarted", plans.length === 0);
 		host.a = { power: "halted", audit: "Dec  2 08:00:01", started: "20261202T09:00:00Z" };
@@ -58,23 +58,23 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		check("autopilot start: a contained VM is never started", plans.length === 0);
 
 		// reboot: silent for 15 min after passing before; not when most probes fail (the Mac's network).
-		host = { a: { power: "running", ip: "1.1.1.1" }, b: { power: "running", ip: "1.1.1.2" }, c: { power: "running", ip: "1.1.1.3" } };
-		up = { "1.1.1.1": true, "1.1.1.2": true, "1.1.1.3": true };
+		host = { a: { power: "running", ip: "198.51.100.1" }, b: { power: "running", ip: "198.51.100.2" }, c: { power: "running", ip: "198.51.100.3" } };
+		up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true };
 		ap = fresh(); now = NOW; await ap.tick();
-		up["1.1.1.1"] = false;
+		up["198.51.100.1"] = false;
 		for (let i = 1; i <= 16; i++) { now = NOW + i * 60_000; await ap.tick(); }
 		check("autopilot reboot: 15 min silent after passing before -> one reboot", verbs().join() === "rb_reboot:a");
-		ap = fresh(); now = NOW; up = { "1.1.1.1": true, "1.1.1.2": true, "1.1.1.3": true }; await ap.tick();
-		up = { "1.1.1.1": false, "1.1.1.2": false, "1.1.1.3": true };
+		ap = fresh(); now = NOW; up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true }; await ap.tick();
+		up = { "198.51.100.1": false, "198.51.100.2": false, "198.51.100.3": true };
 		for (let i = 1; i <= 16; i++) { now = NOW + i * 60_000; await ap.tick(); }
 		check("autopilot reboot: when most probes fail, nothing is rebooted (network suspected)", plans.length === 0);
-		ap = fresh(); now = NOW; up = { "1.1.1.1": false, "1.1.1.2": true, "1.1.1.3": true };
+		ap = fresh(); now = NOW; up = { "198.51.100.1": false, "198.51.100.2": true, "198.51.100.3": true };
 		for (let i = 0; i <= 16; i++) { now = NOW + i * 60_000; await ap.tick(); }
 		check("autopilot reboot: a VM never seen alive is not rebooted", plans.length === 0);
 
 		// limits and breaker: reboot 1/day; two failures in a row stop it.
-		ap = fresh(); now = NOW; up = { "1.1.1.1": true, "1.1.1.2": true, "1.1.1.3": true }; await ap.tick();
-		up["1.1.1.1"] = false;
+		ap = fresh(); now = NOW; up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true }; await ap.tick();
+		up["198.51.100.1"] = false;
 		for (let i = 1; i <= 40; i++) { now = NOW + i * 60_000; await ap.tick(); if (statusOf["p-0"] === "executing" && i > 20) statusOf["p-0"] = "done"; }
 		check("autopilot limit: at most one reboot a day per VM", plans.filter((p) => p.verb === "rb_reboot").length === 1);
 		// lock busy: nothing counted, the same key is retried.
@@ -91,7 +91,7 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		check("autopilot breaker: two failures in a row stop the runbook on that VM", plans.filter((p) => p.verb === "rb_start").length === 2, verbs().join());
 
 		// service: only listed units.
-		host = { a: { power: "running", ip: "1.1.1.1" } }; up = { "1.1.1.1": true };
+		host = { a: { power: "running", ip: "198.51.100.1" } }; up = { "198.51.100.1": true };
 		ap = fresh(); now = Date.parse("2026-12-02T11:05:00Z"); failed = ["nginx.service", "sshd.service"]; await ap.tick();
 		check("autopilot service: only a unit on the VM's list is restarted", verbs().join() === "rb_service:a" && plans[0].args.unit === "nginx.service");
 		failed = [];

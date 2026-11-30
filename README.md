@@ -208,7 +208,8 @@ Everything below serves that.
   the broker and the agent container all read (`site.conf.example` lists every key, with placeholder values). The
   autopilot's VM list, `remediation.json`, is local too (`remediation.example.json`). Documents that contain IP
   addresses are git-ignored and were scrubbed from history. A pre-commit hook (`.githooks/pre-commit`) refuses any
-  staged document, or HTML page under `docs/` or `blueprints/`, that has one.
+  staged document, or HTML page under `docs/` or `blueprints/`, that has one, and any code or config that holds an
+  address other than a generic constant or documentation example, or any value from the local `site.conf`.
   The screenshots in this README have every address masked as `x.x.x.x`.
 
 ---

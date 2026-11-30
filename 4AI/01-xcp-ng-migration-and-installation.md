@@ -686,7 +686,7 @@ stop the bridge when done. The console display sleeps after about 10 idle minute
 | Copy and verify (ESXi) | `scripts/pull-one.sh`, `pull-flats.sh`, `esxi-rehash.sh`, `backup-sdcard.sh`, `esx.sh`, `gv.sh` (obsolete) |
 | Guest prep | `scripts/linux-prep.sh`, `linux-record.sh` |
 | Installer | `../projects/xcpng-migration/installer/vmh000-answerfile.template.xml`, `scripts/render-answerfile.sh`, `write-sdcard.sh`, `../projects/xcpng-migration/sdcard/EFI/xenserver/grub.cfg`, `scripts/vsp-type.sh` |
-| BMC | `scripts/ilo-redfish.sh`, `ilo-ssh.sh`, `ilo-thumb.sh`, `ilo-shared-after-copy.sh` |
+| BMC | `scripts/ilo-redfish.sh`, `ilo-ssh.sh`, `ilo-shared-after-copy.sh` |
 | dom0 | `../projects/xcpng-migration/host/bond-create.sh`, `host/vmh000-config-backup.sh`, `host/new-vm-dom0.sh`, `scripts/xapi-login-test.sh`, `xapi-import-raw.sh` |
 | Xen Orchestra | `../projects/xcpng-migration/xo-vm/xo-build.sh`, `xo-configure.sh`, `xo-setup.mjs`, `xo-backup.mjs`, `xo-rotate.mjs`, `xo-vm/cidata/`, `scripts/xo-setup.sh`, `xo-api.sh`, `xo-backup.sh` |
 | VMs and consoles | `scripts/import-vm.sh`, `new-vm.sh`, `vm-image.sh`, `vm-set-console-password.sh`, `vnc-bridge.py`, `vnc-type.py`, `vnc-type-secret.sh` |

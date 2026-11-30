@@ -3,7 +3,7 @@
 #
 # Each sandbox owner gets its OWN private XCP-ng network `agents-<owner>` (no physical NIC), so sandboxes of
 # different owners share no network segment at all. agent-gw has one NIC on each; NIC device d serves the subnet
-# 10.66.(d-1).0/24, with the gateway at .1 and DHCP .100-.199. agent-gw routes only to the internet allow-list and
+# <SITE_SBX_PREFIX>.(d-1).0/24 (site.conf), with the gateway at .1 and DHCP .100-.199. agent-gw routes only to the internet allow-list and
 # drops everything to private ranges, which includes every other owner's subnet.
 #
 # Usage: agents-net.sh ensure <owner>   create the network and agent-gw's NIC on it if missing, then re-run

@@ -32,6 +32,7 @@ services:
       SITE_XO: ${SITE_XO:?run up.sh (site.conf)}
       SITE_AGW: ${SITE_AGW:?run up.sh (site.conf)}
       SITE_LAN_PREFIX: ${SITE_LAN_PREFIX:?run up.sh (site.conf)}
+      SITE_SBX_PREFIX: ${SITE_SBX_PREFIX:?run up.sh (site.conf)}
     volumes:
       - agent-data:/data               # named volume, not a bind mount (SQLite WAL)
     secrets:

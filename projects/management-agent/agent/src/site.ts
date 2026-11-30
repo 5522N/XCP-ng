@@ -4,6 +4,7 @@
 // site.conf. A missing or malformed value stops the agent at start, loudly, instead of running with an empty
 // address (the same rule as the broker's site.ts and scripts/site.sh).
 const ADDR = /^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}$/;
+const PREFIX2 = /^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])$/;
 const PREFIX3 = /^(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){2}$/;
 
 function need(key: string, shape: RegExp): string {
@@ -18,4 +19,5 @@ export const SITE = {
 	/** the Xen Orchestra VM */ xo: need("SITE_XO", ADDR),
 	/** agent-gw on the LAN: the jump host in front of the sandboxes */ agw: need("SITE_AGW", ADDR),
 	/** the LAN's first three octets: static VM addresses are <lanPrefix>.x/24 */ lanPrefix: need("SITE_LAN_PREFIX", PREFIX3),
+	/** the sandbox networks' first two octets (owner network n = <sbxPrefix>.n.0/24) */ sbxPrefix: need("SITE_SBX_PREFIX", PREFIX2),
 } as const;

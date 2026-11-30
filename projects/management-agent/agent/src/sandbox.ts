@@ -50,7 +50,7 @@ function setup(log: (m: string) => void): { key: string; config: string } | unde
 	// The jump hop is explicit (ProxyCommand with -F none), so nothing else in any ssh config can change it.
 	writeFileSync(config, [
 		"# written by the agent at start (sandbox.ts): sandboxes on the agents-<owner> networks, through agent-gw's jump user",
-		"Host 10.66.*.*",
+		`Host ${SITE.sbxPrefix}.*.*`,
 		`  ProxyCommand ssh -F none -T -o BatchMode=yes -o IdentitiesOnly=yes -i ${key} -o UserKnownHostsFile=${gwKnown} -o GlobalKnownHostsFile=none -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -W %h:%p jump@${GW}`,
 		"",
 	].join("\n"), { mode: 0o600 });

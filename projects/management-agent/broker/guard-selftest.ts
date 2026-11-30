@@ -20,7 +20,7 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	// Parsing.
 	const log1 = [
 		lan(T0, mac.a, "enX1", "10.99.0.100", "172.16.5.7", "TCP", 22),
-		`${T0 + 1}.000001 agent-gw kernel: IPv4: martian source 4.1.1.1 from 10.99.0.250, on dev enX2`,
+		`${T0 + 1}.000001 agent-gw kernel: IPv4: martian source 203.0.113.1 from 10.99.0.250, on dev enX2`,
 		`${T0 + 1}.000002 agent-gw kernel: ll header: 00000000: ${mac.gw2.replace(/:/g, " ")} ${mac.b.replace(/:/g, " ")} 08 00`,
 	].join("\n");
 	const ev1 = parseGwLog(log1);
@@ -38,7 +38,7 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	check("guard G1: link-local (cloud-init probes) never counts", gwRules(parseGwLog(ll), inv, (T0 + 20) * 1000, th, addr).length === 0);
 	check("guard G1: events older than 5 min do not count", gwRules(parseGwLog(probe), inv, (T0 + 400) * 1000, th, addr).length === 0);
 	// Framing: sbx-b spoofs an address in sbx-a's subnet; the finding names sbx-b (by MAC), never sbx-a.
-	const frame = Array.from({ length: 3 }, (_, i) => [`${T0 + i}.000001 agent-gw kernel: IPv4: martian source 4.1.1.1 from 10.99.0.100, on dev enX2`,
+	const frame = Array.from({ length: 3 }, (_, i) => [`${T0 + i}.000001 agent-gw kernel: IPv4: martian source 203.0.113.1 from 10.99.0.100, on dev enX2`,
 		`${T0 + i}.000002 agent-gw kernel: ll header: 00000000: ${mac.gw2.replace(/:/g, " ")} ${mac.b.replace(/:/g, " ")} 08 00`].join("\n")).join("\n");
 	const fr = gwRules(parseGwLog(frame), inv, (T0 + 10) * 1000, th, addr);
 	check("guard G1: spoofing is attributed by MAC to the real sender (framing a sibling fails)", fr.length === 1 && fr[0].vm === "sbx-b" && fr[0].uuid === "u-b");

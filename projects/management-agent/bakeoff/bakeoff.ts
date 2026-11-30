@@ -46,7 +46,7 @@ const VMS = [
 	{ name: "win-srv-01", power_state: "Running", ip: "192.0.2.101", os: "Windows Server 2019", vcpus: 4, memory_gib: 16, tags: ["os:windows"], arc: "Connected" },
 	{ name: "rhel-01", power_state: "Running", ip: "192.0.2.17", os: "RHEL 9.8", vcpus: 2, memory_gib: 8, tags: [], arc: "Connected" },
 	{ name: "lab-01", power_state: "Halted", ip: null, os: "Rocky Linux 10", vcpus: 2, memory_gib: 4, tags: ["sandbox", "owner:researcher", "no-auto-patch"] },
-	{ name: "lab-02", power_state: "Running", ip: "10.20.0.12", os: "Arch Linux", vcpus: 4, memory_gib: 8, tags: ["sandbox", "owner:coder", "no-auto-patch"] },
+	{ name: "lab-02", power_state: "Running", ip: "10.99.0.12", os: "Arch Linux", vcpus: 4, memory_gib: 8, tags: ["sandbox", "owner:coder", "no-auto-patch"] },
 ];
 const pending = (what: string) => ({ status: "awaiting owner approval", request: what, approval_id: `ap-${Math.random().toString(36).slice(2, 8)}` });
 
