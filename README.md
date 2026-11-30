@@ -259,7 +259,9 @@ This repository is meant to be worked on by Claude Code together with the owner.
 - **`CLAUDE.md`** (local only) holds the workspace rules. They cover the security constraint, the records duty (every host action in
   `LOG.md`, every state change in `CHANGES.md`) and the services that are running.
 - **The `xcp-ng` skill** (`~/.claude/skills/xcp-ng/`, with a local copy in `skills/`) holds access commands,
-  inventory, safety rules and procedures. Load it before any work on vmh000.
+  live look-ups, safety rules and procedures. It keeps no inventory or addresses: it looks VMs, addresses and
+  tags up through Xen Orchestra each time, and reads the few fixed site facts from the host project's local README.
+  Load it before any work on vmh000.
 - **The `vmh000-agent` MCP server** gives Claude Code `agent_ask`, `agent_watch`, `agent_approvals` and related tools.
 - **Guardrails** apply to Claude Code as well as to the agent:
   - destroying VMs, disks or snapshots, dom0, XO or firmware updates, and host reboots each need the owner's explicit OK;
