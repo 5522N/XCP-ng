@@ -1,0 +1,357 @@
+// guard.ts: EMERGENCY CONTAINMENT for vmh000 (PLAN.md phase 8, PHASE8.md 8c). Runs inside the broker.
+//
+// Every 30 s it samples the host from dom0 (not through XO, so it keeps working when the xo VM is down or is the
+// problem) and agent-gw's kernel log, applies deterministic rules, and keeps FINDINGS (one per rule and VM):
+//   G1 probing from a sandbox: distinct private destinations (ip:port) a VM behind agent-gw tried within 5 min, or
+//      spoofed sources (kernel "martian" drops). 169.254/16, multicast and broadcast are not counted.
+//   G2 network flood: what a VM SENDS (dom0's vif rx counter) above a rate, sustained 2 min.
+//   G3 storage attack: the local SR fills within an hour at its 5-minute rate AND one VM wrote most of it.
+//   G4 host starvation: a VM pinning all its vCPUs for 15 min. ALERT ONLY, never contains.
+//   G5 escape attempts: distinct ports of the gateway's OWN address a sandbox tried (beyond DNS/DHCP/NTP/ping).
+// Attribution of G1/G5 is by the SENDER'S MAC as XAPI knows it (an address alone could be a sibling's, to frame
+// it); a MAC nobody owns is reported, never contained.
+//
+// Modes (guard.json in the state directory, edited only on the Mac by scripts/guard-ctl.sh; there is no HTTP
+// route to change it, so neither the agent nor the model can): per scope, "observe" (report what it WOULD do) or
+// "act" (pause the VM through scripts/vm-contain.sh at once). Scopes: "sandboxes" (VMs tagged sandbox) and
+// "others" (every other VM, G2/G3 only, owner's decision 2026-11-30). The xo VM is never contained by the guard.
+// From the act_from date of a scope, the guard switches that scope to act by itself ONLY if the observe period
+// produced no would-act findings for it; otherwise it stays in observe and says so (once a day).
+// Suppressed while a VM is legitimately busy (G2-G4): a job holds the operation lock naming it, the monthly patch
+// run (patch.lock), or an XO backup running. A test hold (guard-hold.json) exempts named VMs until a time.
+// Containment, release and every finding are logged in LOG.md and notified (macOS).
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+export type Mode = "observe" | "act";
+export type GuardConfig = {
+	enabled: boolean;
+	sandboxes: Mode; others: Mode;
+	act_from: { sandboxes?: string; others?: string }; // YYYY-MM-DD: switch to act from then, if the observe period was clean
+	thresholds: { g1_distinct: number; g1_martian: number; g5_ports: number; g2_mib_s: number; g3_minutes: number; g3_share: number; g4_pct: number };
+};
+export const DEFAULT_CONFIG: GuardConfig = {
+	enabled: true, sandboxes: "observe", others: "observe",
+	// Owner's decision P1+P2 (2026-11-30): sandboxes after a few days of baseline; others after a week that
+	// includes the 2026-12-09 patch day.
+	act_from: { sandboxes: "2026-12-03", others: "2026-12-10" },
+	thresholds: { g1_distinct: 4, g1_martian: 3, g5_ports: 5, g2_mib_s: 40, g3_minutes: 60, g3_share: 0.6, g4_pct: 95 },
+};
+
+/** One VM as dom0 sees it right now. */
+export type VmSample = { uuid: string; name: string; domid: number; vcpus: number; cpu_s: number; wsect: number; tx_bytes: number };
+export type HostSample = { at: number; vms: VmSample[]; sr: { used: number; size: number } };
+/** Slow-changing inventory (refreshed every few minutes): tags and NIC MACs. */
+export type Inventory = { vms: Record<string, { name: string; tags: string[] }>; macs: Record<string, string> /* mac -> vm uuid */ };
+/** One agent-gw log event. */
+export type GwEvent = { at: number; kind: "lan-drop" | "in-drop" | "martian" | "drop" | "allow"; iface: string; mac?: string; src?: string; dst?: string; proto?: string; dport?: number };
+export type Finding = {
+	id: string; rule: "G1" | "G2" | "G3" | "G4" | "G5"; vm: string; uuid?: string; first: string; last: string;
+	evidence: string; mode: Mode | "alert"; action?: string; contained_at?: string;
+};
+
+// ---------------------------------------------------------------------------------------------------
+// Parsing (pure; unit-tested in the broker self-test)
+// ---------------------------------------------------------------------------------------------------
+const isPrivate = (ip: string) => /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(ip);
+const ignorable = (ip: string) => /^169\.254\./.test(ip) || /^(22[4-9]|23\d)\./.test(ip) || ip === "255.255.255.255" || ip === "0.0.0.0";
+
+/** Parse `journalctl -k -o short-unix` output from agent-gw. Martian drops come as two lines: the message, then
+ *  "ll header: 00000000: <dst mac><src mac><type>" (the sender's MAC is bytes 6-11). */
+export function parseGwLog(text: string): GwEvent[] {
+	const out: GwEvent[] = [];
+	const lines = text.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const l = lines[i];
+		const ts = Number(l.match(/^(\d+\.\d+)\s/)?.[1] ?? NaN) * 1000;
+		if (!Number.isFinite(ts)) continue;
+		const m = l.match(/\bagw-(lan-drop|in-drop|drop|allow|spoof-drop) .*?IN=(\S+) .*?MAC=([0-9a-f:]+) SRC=(\S+) DST=(\S+) .*?PROTO=(\w+)(?: .*?DPT=(\d+))?/);
+		if (m) {
+			// MAC= is dst(6):src(6):type(2) bytes.
+			const b = m[3].split(":");
+			const kind = (m[1] === "spoof-drop" ? "martian" : m[1]) as GwEvent["kind"];
+			out.push({ at: ts, kind, iface: m[2], mac: b.length >= 12 ? b.slice(6, 12).join(":") : undefined, src: m[4], dst: m[5], proto: m[6], dport: m[7] ? Number(m[7]) : undefined });
+			continue;
+		}
+		const mm = l.match(/martian source (\S+) from (\S+), on dev (\S+)/);
+		if (mm) {
+			// The bytes are space-separated: "ll header: 00000000: 02 2a 2d 0d 6c 06 02 55 d9 9c 6b 45 08 00".
+			const hdr = lines[i + 1]?.match(/ll header: [0-9a-f]+: ((?:[0-9a-f]{2}[ :]?){14})/i)?.[1];
+			const b = hdr ? hdr.replace(/[ :]/g, "").match(/../g) ?? [] : [];
+			out.push({ at: ts, kind: "martian", iface: mm[3], src: mm[2], dst: mm[1], mac: b.length >= 12 ? b.slice(6, 12).join(":").toLowerCase() : undefined });
+		}
+	}
+	return out;
+}
+
+/** Parse the dom0 sample script's output (see SAMPLE_SCRIPT). */
+export function parseHostSample(text: string, at: number): HostSample {
+	const doms = new Map<number, { uuid: string; name: string }>();
+	const vms: VmSample[] = [];
+	const top = new Map<string, { vcpus: number; cpu_s: number; wsect: number }>();
+	const net = new Map<number, number>();
+	let sr = { used: 0, size: 0 };
+	for (const l of text.split("\n")) {
+		const f = l.split("|");
+		if (f[0] === "DOM" && f.length >= 2) {
+			// xl list -v row: Name ID Mem VCPUs State Time(s) UUID ...; the name may contain spaces.
+			const m = f.slice(1).join("|").match(/^(.*?)\s+(\d+)\s+\d+\s+\d+\s+\S+\s+[\d.]+\s+([0-9a-f]{8}-[0-9a-f-]{27})\b/);
+			if (m) doms.set(Number(m[2]), { uuid: m[3], name: m[1].trim() });
+		}
+		else if (f[0] === "TOP" && f.length >= 2) {
+			// xentop -b -f row: NAME ... with the last 18 columns fixed; the name may contain spaces.
+			const cols = f.slice(1).join("|").trim().split(/\s+/);
+			if (cols.length < 19 || cols[0] === "NAME") continue;
+			const tail = cols.slice(-18), name = cols.slice(0, cols.length - 18).join(" ");
+			// tail: STATE CPU(sec) CPU(%) MEM(k) MEM(%) MAXMEM(k) MAXMEM(%) VCPUS NETS NETTX NETRX VBDS VBD_OO VBD_RD VBD_WR VBD_RSECT VBD_WSECT SSID
+			top.set(name, { cpu_s: Number(tail[1]), vcpus: Number(tail[7]), wsect: Number(tail[16]) });
+		} else if (f[0] === "NET" && f.length >= 3) {
+			const dm = f[1].match(/^(?:vif|tap)(\d+)\./);
+			if (dm) net.set(Number(dm[1]), (net.get(Number(dm[1])) ?? 0) + Number(f[2]));
+		} else if (f[0] === "SR" && f.length >= 3) sr = { used: Number(f[1]), size: Number(f[2]) };
+	}
+	for (const [domid, d] of doms) {
+		if (domid === 0) continue;
+		const t = top.get(d.name);
+		if (!t) continue;
+		vms.push({ uuid: d.uuid, name: d.name, domid, vcpus: t.vcpus || 1, cpu_s: t.cpu_s, wsect: t.wsect, tx_bytes: net.get(domid) ?? 0 });
+	}
+	return { at, vms, sr };
+}
+
+/** Run on dom0 with bash: one line per fact, `|`-separated. vif rx = what the GUEST sent. */
+export const SAMPLE_SCRIPT = `
+xl list -v 2>/dev/null | awk 'NR>1 {print "DOM|"$0}'
+xentop -b -i 1 -f 2>/dev/null | awk '{print "TOP|"$0}'
+for f in /sys/class/net/vif* /sys/class/net/tap*; do [ -e "$f/statistics/rx_bytes" ] && echo "NET|\${f##*/}|$(cat $f/statistics/rx_bytes)"; done
+sr=$(xe sr-list name-label="Local storage" --minimal)
+echo "SR|$(xe sr-param-get uuid=$sr param-name=physical-utilisation)|$(xe sr-param-get uuid=$sr param-name=physical-size)"
+`;
+/** Inventory: tags and NIC MACs from XAPI (every few minutes). */
+export const INVENTORY_SCRIPT = `
+for u in $(xe vm-list is-control-domain=false is-a-snapshot=false --minimal | tr , ' '); do
+  echo "VM|$u|$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')|$(xe vm-param-get uuid=$u param-name=name-label)"
+  # VMs only: a snapshot's NIC records carry the same MAC as its VM's.
+  for m in $(xe vif-list vm-uuid=$u params=MAC --minimal | tr , ' '); do echo "VIF|$u|$m"; done
+done
+`;
+export function parseInventory(text: string): Inventory {
+	const inv: Inventory = { vms: {}, macs: {} };
+	for (const l of text.split("\n")) {
+		const f = l.split("|");
+		if (f[0] === "VM" && f.length >= 4) inv.vms[f[1]] = { tags: f[2] ? f[2].split(",") : [], name: f.slice(3).join("|") };
+		else if (f[0] === "VIF" && f.length >= 3) inv.macs[f[2].toLowerCase()] = f[1];
+	}
+	return inv;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Rules (pure)
+// ---------------------------------------------------------------------------------------------------
+export type Hit = { rule: Finding["rule"]; uuid?: string; vm: string; evidence: string };
+const MIN = 60_000;
+
+/** G1/G5 over the events of the last 5 minutes. gwAddr: the gateway's own address per interface. */
+export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: GuardConfig["thresholds"], gwAddr: Record<string, string>): Hit[] {
+	const win = events.filter((e) => e.at > now - 5 * MIN);
+	const per = new Map<string, { private: Set<string>; martian: number; gwPorts: Set<string>; iface: string }>();
+	for (const e of win) {
+		if (e.kind === "allow" || e.kind === "drop") continue; // internet traffic: allowed, or simply not on the list
+		const key = e.mac ? `mac:${e.mac}` : `iface:${e.iface}`;
+		const s = per.get(key) ?? { private: new Set<string>(), martian: 0, gwPorts: new Set<string>(), iface: e.iface };
+		if (e.kind === "martian") s.martian++;
+		else if (e.dst && !ignorable(e.dst)) {
+			const target = `${e.dst}:${e.proto ?? "?"}${e.dport !== undefined ? `/${e.dport}` : ""}`;
+			if (e.kind === "in-drop" && e.dst === gwAddr[e.iface]) s.gwPorts.add(target); // the gateway's own address: G5
+			else if (isPrivate(e.dst)) s.private.add(target);                                  // LAN, other owners, other gateways: G1
+		}
+		per.set(key, s);
+	}
+	const hits: Hit[] = [];
+	for (const [key, s] of per) {
+		const mac = key.startsWith("mac:") ? key.slice(4) : undefined;
+		const uuid = mac ? inv.macs[mac] : undefined;
+		const vm = uuid ? inv.vms[uuid]?.name ?? uuid : `unknown sender (${mac ?? "no MAC"}) on ${s.iface}`;
+		if (s.private.size >= th.g1_distinct || s.martian >= th.g1_martian)
+			hits.push({ rule: "G1", uuid, vm, evidence: `${s.private.size} private destinations in 5 min (${[...s.private].slice(0, 6).join(", ")})${s.martian ? `, ${s.martian} spoofed-source packets` : ""}` });
+		if (s.gwPorts.size >= th.g5_ports)
+			hits.push({ rule: "G5", uuid, vm, evidence: `${s.gwPorts.size} gateway ports tried in 5 min (${[...s.gwPorts].slice(0, 6).join(", ")})` });
+	}
+	return hits;
+}
+
+/** G2-G4 over the host samples (oldest first). */
+export function hostRules(samples: HostSample[], th: GuardConfig["thresholds"]): Hit[] {
+	const hits: Hit[] = [];
+	if (samples.length < 2) return hits;
+	const last = samples.at(-1)!;
+	const rate = (a: HostSample, b: HostSample, uuid: string, k: "tx_bytes" | "wsect" | "cpu_s") => {
+		const x = a.vms.find((v) => v.uuid === uuid), y = b.vms.find((v) => v.uuid === uuid);
+		if (!x || !y || y[k] < x[k] || b.at <= a.at) return undefined; // restarted domain: counters reset
+		return (y[k] - x[k]) / ((b.at - a.at) / 1000);
+	};
+	const since = (ms: number) => samples.filter((s) => s.at >= last.at - ms);
+	for (const v of last.vms) {
+		// G2: every interval in the last 2 minutes above the threshold (at least 3 intervals).
+		const w = since(2 * MIN + 5000);
+		const tx = w.slice(1).map((s, i) => rate(w[i], s, v.uuid, "tx_bytes"));
+		if (tx.length >= 3 && tx.every((r) => r !== undefined && r > th.g2_mib_s * 2 ** 20))
+			hits.push({ rule: "G2", uuid: v.uuid, vm: v.name, evidence: `sending ${(Math.min(...(tx as number[])) / 2 ** 20).toFixed(0)}-${(Math.max(...(tx as number[])) / 2 ** 20).toFixed(0)} MiB/s for 2 min` });
+		// G4: all vCPUs at th.g4_pct or more for 15 min.
+		const c = since(15 * MIN + 5000);
+		if (c.length >= 2 && c.at(-1)!.at - c[0].at >= 14 * MIN) {
+			const r = rate(c[0], c.at(-1)!, v.uuid, "cpu_s");
+			if (r !== undefined && r >= (th.g4_pct / 100) * v.vcpus) hits.push({ rule: "G4", uuid: v.uuid, vm: v.name, evidence: `${(100 * r / v.vcpus).toFixed(0)} % of ${v.vcpus} vCPU(s) for 15 min` });
+		}
+	}
+	// G3: the SR's 5-minute fill rate, and who wrote it.
+	const s5 = since(5 * MIN + 5000);
+	if (s5.length >= 2 && last.sr.size > 0) {
+		const a = s5[0], dt = (last.at - a.at) / 1000;
+		const grow = (last.sr.used - a.sr.used) / dt;
+		if (grow > 0) {
+			const minutes = (last.sr.size - last.sr.used) / grow / 60;
+			if (minutes < th.g3_minutes) {
+				const writes = last.vms.map((v) => ({ v, w: rate(a, last, v.uuid, "wsect") ?? 0 })).sort((x, y) => y.w - x.w);
+				const total = writes.reduce((n, x) => n + x.w, 0);
+				const top = writes[0];
+				if (top && total > 0 && top.w / total >= th.g3_share)
+					hits.push({ rule: "G3", uuid: top.v.uuid, vm: top.v.name, evidence: `local SR full in ${minutes.toFixed(0)} min at +${(grow / 2 ** 20).toFixed(0)} MiB/s; this VM wrote ${(100 * top.w / total).toFixed(0)} % of it` });
+			}
+		}
+	}
+	return hits;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The loop
+// ---------------------------------------------------------------------------------------------------
+export type GuardDeps = {
+	stateDir: string;
+	dom0: (script: string) => Promise<string>;           // bash on dom0, stdout
+	gwLog: (sinceSec: number) => Promise<string>;        // agent-gw: "ADDR|<iface>|<ip>" lines, then journalctl -k -o short-unix since
+	contain: (vm: string, reason: string) => Promise<{ ok: boolean; line: string }>; // scripts/vm-contain.sh pause
+	busy: () => Promise<{ all: boolean; vms: string[] }>; // legitimately busy: patch run / backup (all), or lock op names
+	logmd: (t: string) => Promise<void>;
+	notify: (title: string, text: string) => Promise<void>;
+	now?: () => number;
+};
+
+export function createGuard(d: GuardDeps) {
+	const cfgFile = join(d.stateDir, "guard.json"), stFile = join(d.stateDir, "guard-state.json"), holdFile = join(d.stateDir, "guard-hold.json");
+	const now = () => (d.now ? d.now() : Date.now());
+	const readJson = <T>(f: string, def: T): T => { try { return { ...def, ...JSON.parse(readFileSync(f, "utf8")) }; } catch { return def; } };
+	if (!existsSync(cfgFile)) writeFileSync(cfgFile, JSON.stringify(DEFAULT_CONFIG, null, 1), { mode: 0o600 });
+	type State = { findings: Finding[]; gwSince: number; wouldAct: Record<string, number>; nagged: Record<string, string>; errors: number; lastRun?: string; lastError?: string };
+	let st: State = readJson<State>(stFile, { findings: [], gwSince: Math.floor(now() / 1000) - 60, wouldAct: {}, nagged: {}, errors: 0 });
+	const save = () => writeFileSync(stFile, JSON.stringify(st, null, 1), { mode: 0o600 });
+	const config = (): GuardConfig => { const c = readJson(cfgFile, DEFAULT_CONFIG); return { ...c, thresholds: { ...DEFAULT_CONFIG.thresholds, ...c.thresholds } }; };
+	const samples: HostSample[] = [];
+	const events: GwEvent[] = [];
+	let inv: Inventory = { vms: {}, macs: {} }, invAt = 0;
+	let running = false;
+
+	/** Scope and whether the guard may act on this VM for this rule. */
+	function decide(c: GuardConfig, uuid: string | undefined, rule: Finding["rule"]): { mode: Mode | "alert"; why?: string } {
+		if (rule === "G4") return { mode: "alert", why: "G4 never contains" };
+		if (!uuid) return { mode: "alert", why: "sender unknown to XAPI" };
+		const v = inv.vms[uuid];
+		if (!v) return { mode: "alert", why: "VM not in the inventory" };
+		if (v.name === "xo") return { mode: "alert", why: "xo is never contained by the guard" };
+		if (v.tags.includes("sandbox")) return { mode: c.sandboxes };
+		if (rule === "G2" || rule === "G3") return { mode: c.others };
+		return { mode: "alert", why: `${rule} contains sandboxes only` };
+	}
+
+	/** Switch a scope from observe to act on its act_from date, if its observe period was clean. */
+	async function maybeSwitch(c: GuardConfig) {
+		const today = new Date(now()).toISOString().slice(0, 10);
+		let changed = false;
+		for (const scope of ["sandboxes", "others"] as const) {
+			const from = c.act_from[scope];
+			if (c[scope] !== "observe" || !from || today < from) continue;
+			const n = st.wouldAct[scope] ?? 0;
+			if (n === 0) {
+				c[scope] = "act"; changed = true;
+				await d.logmd(`Guard** (PHASE8.md 8c): ${scope} switched from observe to ACT on ${today}: no would-act findings in the observe period.`);
+				await d.notify("vmh000 guard", `${scope}: automatic containment is now ON (observe period was clean)`);
+			} else if (st.nagged[scope] !== today) {
+				st.nagged[scope] = today;
+				await d.notify("vmh000 guard", `${scope}: still observe-only: ${n} would-act finding(s) to review (scripts/guard-ctl.sh)`);
+			}
+		}
+		if (changed) writeFileSync(cfgFile, JSON.stringify(c, null, 1), { mode: 0o600 });
+	}
+
+	async function tick() {
+		if (running) return; running = true;
+		try {
+			const c = config();
+			if (!c.enabled) return;
+			const t = now();
+			if (t - invAt > 5 * MIN) { inv = parseInventory(await d.dom0(INVENTORY_SCRIPT)); invAt = t; }
+			samples.push(parseHostSample(await d.dom0(SAMPLE_SCRIPT), t));
+			while (samples.length && samples[0].at < t - 16 * MIN) samples.shift();
+			const since = st.gwSince;
+			const gwText = await d.gwLog(since);
+			const gwAddr: Record<string, string> = {};
+			for (const m of gwText.matchAll(/^ADDR\|(\S+)\|(\d+\.\d+\.\d+\.\d+)$/gm)) gwAddr[m[1]] = m[2];
+			const gw = parseGwLog(gwText);
+			events.push(...gw.filter((e) => e.at / 1000 > since));
+			if (gw.length) st.gwSince = Math.floor(Math.max(...gw.map((e) => e.at)) / 1000);
+			while (events.length && events[0].at < t - 6 * MIN) events.shift();
+			const holds: Record<string, string> = readJson<any>(holdFile, { vms: {} }).vms ?? {};
+			const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
+			const hits = [...gwRules(events, inv, t, c.thresholds, gwAddr), ...hostRules(samples, c.thresholds)].filter((h) => {
+				if (holds[h.vm] && Date.parse(holds[h.vm]) > t) return false;                       // test hold
+				if (h.rule !== "G1" && h.rule !== "G5" && (busy.all || busy.vms.includes(h.vm))) return false; // legitimately busy
+				return true;
+			});
+			for (const h of hits) {
+				const key = `${h.rule}:${h.uuid ?? h.vm}`;
+				let f = st.findings.find((x) => `${x.rule}:${x.uuid ?? x.vm}` === key && Date.parse(x.last) > t - 10 * MIN);
+				const iso = new Date(t).toISOString();
+				if (f) { f.last = iso; f.evidence = h.evidence; continue; }
+				const dec = decide(c, h.uuid, h.rule);
+				f = { id: `g-${t.toString(36)}-${st.findings.length}`, rule: h.rule, vm: h.vm, uuid: h.uuid, first: iso, last: iso, evidence: h.evidence, mode: dec.mode };
+				st.findings.push(f);
+				const scope = h.uuid && inv.vms[h.uuid]?.tags.includes("sandbox") ? "sandboxes" : "others";
+				if (dec.mode === "act") {
+					const r = await d.contain(h.vm, `guard ${h.rule}: ${h.evidence}`);
+					f.action = r.ok ? "paused" : `pause FAILED: ${r.line.slice(0, 160)}`; if (r.ok) f.contained_at = iso;
+					await d.logmd(`GUARD CONTAINED** ${h.vm} (${h.rule}, finding \`${f.id}\`): ${h.evidence}. Action: ${f.action}. Only the owner releases it (Touch ID, or scripts/vm-contain.sh release).`);
+					await d.notify("vmh000 GUARD: VM paused", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
+				} else if (dec.mode === "observe") {
+					st.wouldAct[scope] = (st.wouldAct[scope] ?? 0) + 1;
+					f.action = "would pause (observe mode)";
+					await d.logmd(`Guard finding (observe)** ${h.vm} (${h.rule}, \`${f.id}\`): ${h.evidence}. In act mode it would have been paused.`);
+					await d.notify("vmh000 guard (observe)", `${h.vm}: ${h.rule} would pause: ${h.evidence}`.slice(0, 240));
+				} else {
+					f.action = `alert only (${dec.why})`;
+					await d.logmd(`Guard alert** ${h.vm} (${h.rule}, \`${f.id}\`): ${h.evidence}. ${dec.why}.`);
+					await d.notify("vmh000 guard alert", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
+				}
+			}
+			st.findings = st.findings.slice(-200);
+			await maybeSwitch(c);
+			st.lastRun = new Date(t).toISOString(); st.errors = 0; st.lastError = undefined;
+		} catch (e: any) {
+			st.errors++; st.lastError = String(e?.message ?? e).slice(0, 300);
+			if (st.errors === 4) await d.notify("vmh000 guard", `the guard cannot sample the host: ${st.lastError}`.slice(0, 240)).catch(() => {});
+		} finally { save(); running = false; }
+	}
+
+	/** An active finding (seen in the last 10 min) for this VM, in a scope where the guard acts: the evidence that
+	 *  lets the agent contain a non-sandbox VM by policy (plans.ts vm_contain). */
+	function activeFinding(uuid: string): Finding | undefined {
+		const t = now();
+		return st.findings.find((f) => f.uuid === uuid && Date.parse(f.last) > t - 10 * MIN && (f.mode === "act" || f.action === "paused"));
+	}
+	function status() {
+		const c = config();
+		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, would_act: st.wouldAct,
+			samples: samples.length, events_5min: events.filter((e) => e.at > now() - 5 * MIN).length,
+			findings: st.findings.slice(-50).reverse() };
+	}
+	return { tick, activeFinding, status, start: (ms = 30_000) => { tick().catch(() => {}); return setInterval(() => { tick().catch(() => {}); }, ms).unref(); } };
+}

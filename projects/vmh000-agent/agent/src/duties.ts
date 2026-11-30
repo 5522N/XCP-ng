@@ -35,7 +35,8 @@ const FEED_MAX = 300;
 type Event = { level: FeedItem["level"]; text: string };
 type Result = { ok: boolean; summary: string; events: Event[]; state: any };
 type Deps = { broker: BrokerConfig; ollamaUrl: string; dbFile: string; statSize: (f: string) => number | undefined };
-type Duty = { title: string; every?: number; dailyAt?: [number, number]; check: (prev: any, d: Deps) => Promise<Result> };
+/** quiet: the duty's events go to the Watch feed only (the broker already notified, e.g. the guard). */
+type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; check: (prev: any, d: Deps) => Promise<Result> };
 
 const MIN = 60_000, HOUR = 60 * MIN;
 /** Alert when a name appears in a set, report recovery when it leaves: the pattern most duties share. */
@@ -132,6 +133,26 @@ export const DUTIES: Record<string, Duty> = {
 				state: { near }, events: diff(prev?.near, near, (n) => `sandboxes: ${n} (80 % of the quota or more)`, (n) => `sandboxes: back under 80 %: ${n}`) };
 		},
 	},
+	guard: {
+		// PHASE8.md 8c: the broker's guard (emergency containment) runs on its own every 30 s and notifies; this duty
+		// copies its new findings and containments into the Watch feed, and alerts when the guard itself stops working.
+		title: "guard", every: 2 * MIN, quiet: true,
+		async check(prev, d) {
+			const g: any = await brokerGet(d.broker, "guard");
+			const seen: string[] = prev?.seen ?? [];
+			const fresh = (g.findings ?? []).filter((f: any) => !seen.includes(f.id)).reverse();
+			const contained = Array.isArray(g.contained) ? g.contained.map((c: any) => c.name) : (prev?.contained ?? []);
+			const broken = g.running === false ? ["the guard is not running in the broker"] : (g.errors ?? 0) >= 4 ? [`the guard cannot sample the host: ${g.last_error ?? "?"}`] : [];
+			const modes = g.config ? `${g.config.enabled ? "on" : "OFF"}; sandboxes ${g.config.sandboxes}, others ${g.config.others}` : "not running";
+			return { ok: !broken.length && !contained.length, summary: `guard ${modes}; ${contained.length ? `CONTAINED: ${contained.join(", ")}` : "nothing contained"}`,
+				state: { seen: [...seen, ...fresh.map((f: any) => f.id)].slice(-300), contained, broken },
+				events: [
+					...fresh.map((f: any) => ({ level: "alert" as const, text: `guard ${f.rule} ${f.vm}: ${f.action ?? ""} (${String(f.evidence).slice(0, 160)})` })),
+					...diff(prev?.contained, contained, (n) => `${n} is CONTAINED (paused by an emergency stop); only the owner releases it`, (n) => `${n} released from containment`),
+					...diff(prev?.broken, broken, (n) => n, () => "the guard works again"),
+				] };
+		},
+	},
 	self: {
 		title: "the agent itself", every: HOUR,
 		async check(prev, d) {
@@ -179,7 +200,7 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 				if (!erroring && cp.erroring) res.events.push({ level: "recovered", text: `${duty.title}: checking works again` });
 				const now = Date.now(), next = nextRun(duty, now);
 				const events = res.events.map((e) => ({ ...e, text: scrubShapes(e.text) }));
-				for (const e of events) await notify(`vmh000 · ${e.level === "alert" ? "alert" : "recovered"}`, e.text);
+				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level === "alert" ? "alert" : "recovered"}`, e.text);
 				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);
 				await runtime.commit(async (tx: any) => {
 					const f = await tx.doc(Feed);

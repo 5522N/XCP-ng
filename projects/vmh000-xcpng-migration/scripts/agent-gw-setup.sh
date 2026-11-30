@@ -143,6 +143,10 @@ sysctl -q -p /etc/sysctl.d/90-agent-gw.conf
   echo "  }"
   echo "}"
 } > /etc/nftables/agent-gw.nft.new
+# Log rate limit (PHASE8.md 8c): every "<match> log prefix ... <verdict>" rule becomes two rules, a rate-limited log
+# (20/s, burst 50) and the verdict on its own, so a flooding sandbox cannot fill the gateway's disk with log lines,
+# while the verdict still applies to every packet. (The limit is per rule, not per sandbox.)
+sed -E -i 's/^( *)(.*[^ ]|) *log prefix ("[^"]*") (drop|accept)$/\1\2 limit rate 20\/second burst 50 packets log prefix \3\n\1\2 \4/; s/^( +) +(limit|drop|accept)/\1\2/' /etc/nftables/agent-gw.nft.new
 nft -c -f /etc/nftables/agent-gw.nft.new
 mv -f /etc/nftables/agent-gw.nft.new /etc/nftables/agent-gw.nft; restorecon /etc/nftables/agent-gw.nft 2>/dev/null || true
 grep -q 'agent-gw.nft' /etc/sysconfig/nftables.conf || echo 'include "/etc/nftables/agent-gw.nft"' >> /etc/sysconfig/nftables.conf

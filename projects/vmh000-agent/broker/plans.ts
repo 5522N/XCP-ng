@@ -41,6 +41,8 @@ type Deps = {
 	/** Sandbox VMs (tag `sandbox`) with owner, vCPUs, memory and disk, for the quotas (PHASE7.md S4). */
 	sandboxes: () => Promise<{ name: string; owner: string | null; vcpus: number; memory_gib: number; disk_gib: number }[]>;
 	pollMs?: number; // how often to settle jobs (default 5000; 0 = only when poll() is called, for the self-test)
+	/** Phase 8: the guard's active finding for a VM (by uuid) in a scope where it acts, if any (guard.ts). */
+	guardFinding?: (uuid: string) => { id: string; rule: string; evidence: string } | undefined;
 };
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
@@ -104,10 +106,42 @@ export function createPlans(d: Deps) {
 			if (!Number.isInteger(v) || v < LIMITS[k][0] || v > LIMITS[k][1]) throw bad(`${k} must be a whole number from ${LIMITS[k][0]} to ${LIMITS[k][1]}`);
 			return v;
 		};
+		// Phase 8: a CONTAINED VM (tag "contained", set by scripts/vm-contain.sh) is frozen: nothing starts, stops,
+		// reboots or patches it until the owner releases it (vm_release, Touch ID).
+		const notContained = (vm: any) => { if ((vm.tags ?? []).includes("contained")) throw new d.VerbError(409, `${vm.name} is CONTAINED (emergency stop): only the owner can release it first (vm_release, Touch ID)`); return vm; };
 		switch (verb) {
-			case "vm_start": { const vm = await vmOf(a?.name, "Halted"); return { resolved: { vm: vm.name, uuid: vm.uuid, from: vm.power_state }, summary: `Start ${vm.name} (now ${vm.power_state})` }; }
-			case "vm_clean_shutdown": { const vm = await vmOf(a?.name, "Running"); return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip }, summary: `Shut down ${vm.name} cleanly (${vm.ip ?? "no IP"}, now Running)` }; }
-			case "vm_clean_reboot": { const vm = await vmOf(a?.name, "Running"); return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip }, summary: `Reboot ${vm.name} cleanly (${vm.ip ?? "no IP"})` }; }
+			case "vm_contain": {
+				// Emergency containment (PHASE8.md 8c). Policy (runs at once, no Touch ID) when the VM is a sandbox the caller
+				// may act on (its own owner's, or the administrator "ops"), or when the guard has an active finding for it
+				// in a scope where it acts. Anything else, and the xo VM always, waits for the owner's Touch ID.
+				const name = a?.name;
+				if (typeof name !== "string" || !name) throw bad("a VM name is required");
+				const vm = await d.vmByName(name);
+				if ((vm.tags ?? []).includes("contained")) throw new d.VerbError(409, `${vm.name} is already contained`);
+				const mode = String(a?.mode ?? "pause");
+				if (mode !== "pause" && mode !== "shutdown") throw bad("mode: pause (default: freeze it, memory kept) or shutdown (force it off)");
+				const reason = String(a?.reason ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 200);
+				if (reason.length < 5) throw bad("reason: say what the VM is doing (5-200 characters)");
+				const me = asOwner === undefined ? undefined : String(asOwner);
+				const owner = vm.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
+				const f = vm.name !== "xo" ? d.guardFinding?.(vm.uuid) : undefined;
+				const policy = vm.name === "xo" ? undefined
+					: vm.tags.includes("sandbox") && me && (me === owner || me === ADMIN_OWNER) ? `policy (PHASE8.md 8c: ${me === owner ? "own" : "administrator's"} sandbox)`
+					: f ? `policy (PHASE8.md 8c: guard finding ${f.id}, ${f.rule}: ${f.evidence.slice(0, 80)})` : undefined;
+				return { resolved: { vm: vm.name, uuid: vm.uuid, mode, reason, by: me ?? null, owner, power_state: vm.power_state, ...(policy ? { policy } : {}) },
+					summary: `EMERGENCY ${mode === "pause" ? "PAUSE" : "FORCED SHUTDOWN"} of ${vm.name}${owner ? ` (owner ${owner})` : ""}: ${reason}` };
+			}
+			case "vm_release": {
+				const name = a?.name;
+				if (typeof name !== "string" || !name) throw bad("a VM name is required");
+				const vm = await d.vmByName(name);
+				if (!(vm.tags ?? []).includes("contained")) throw new d.VerbError(409, `${vm.name} is not contained`);
+				const reason = String(a?.reason ?? "released by the owner").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 200);
+				return { resolved: { vm: vm.name, uuid: vm.uuid, reason, power_state: vm.power_state }, summary: `RELEASE ${vm.name} from containment (${vm.power_state === "Paused" ? "unpause" : "start"} it): ${reason}` };
+			}
+			case "vm_start": { const vm = notContained(await vmOf(a?.name, "Halted")); return { resolved: { vm: vm.name, uuid: vm.uuid, from: vm.power_state }, summary: `Start ${vm.name} (now ${vm.power_state})` }; }
+			case "vm_clean_shutdown": { const vm = notContained(await vmOf(a?.name, "Running")); return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip }, summary: `Shut down ${vm.name} cleanly (${vm.ip ?? "no IP"}, now Running)` }; }
+			case "vm_clean_reboot": { const vm = notContained(await vmOf(a?.name, "Running")); return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip }, summary: `Reboot ${vm.name} cleanly (${vm.ip ?? "no IP"})` }; }
 			case "snapshot_create": {
 				const vm = await vmOf(a?.vm);
 				const name = String(a?.name ?? "").trim();
@@ -115,7 +149,7 @@ export function createPlans(d: Deps) {
 				return { resolved: { vm: vm.name, uuid: vm.uuid, snapshot: name }, summary: `Snapshot ${vm.name} as "${name}"` };
 			}
 			case "patch_vm": {
-				const vm = await vmOf(a?.name, "Running");
+				const vm = notContained(await vmOf(a?.name, "Running"));
 				const windows = vm.tags.includes("os:windows");
 				if (!windows && !/^(rocky|rhel|almalinux|centos|arch)$/.test(String(vm.distro ?? ""))) throw new d.VerbError(409, `${vm.name}: no patch script for ${vm.distro ?? vm.os ?? "this OS"}`);
 				return { resolved: { vm: vm.name, uuid: vm.uuid, script: windows ? "patch-windows.sh" : "patch-linux.sh" },
@@ -163,7 +197,9 @@ export function createPlans(d: Deps) {
 				if (!owner || !OWNER_RE.test(owner)) throw new d.VerbError(403, `${vm.name} has no valid owner tag; fix its tags by hand first`);
 				if (owner !== me && me !== ADMIN_OWNER) throw new d.VerbError(403, `${vm.name} belongs to ${owner}, not ${me}: a conversation acts only on its own owner's sandboxes`);
 				const by = me !== owner ? ` (by the administrator, ${me})` : "";
-				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, by: me, ip: vm.ip },
+				// A contained sandbox: a reset would wipe the evidence, so it needs the owner's Touch ID (never policy).
+				const contained = vm.tags.includes("contained");
+				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, by: me, ip: vm.ip, ...(contained ? { contained: true } : {}) },
 					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} (owner ${owner})${by} to its "clean" snapshot (everything since is lost)` : `DESTROY sandbox ${vm.name} (owner ${owner})${by}: delete the VM, its disks and snapshots` };
 			}
 			default: throw bad(`unknown verb ${verb}`);
@@ -194,10 +230,17 @@ export function createPlans(d: Deps) {
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb: String(body.verb), args: body.args ?? {},
 			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
 		// Policy approval (S5): sandbox create inside the quota, and sandbox reset, need no Touch ID.
-		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length)) {
+		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length) && !(resolved as any).contained) {
 			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (PHASE7.md S5: sandbox within quota)" };
 			save(p);
 			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by policy (sandbox within quota, PHASE7.md S5).`);
+			return p;
+		}
+		// Phase 8: an emergency containment the policy allows runs at once.
+		if (p.verb === "vm_contain" && (resolved as any).policy) {
+			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: String((resolved as any).policy) };
+			save(p);
+			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by ${(resolved as any).policy}.`);
 			return p;
 		}
 		save(p);
@@ -231,10 +274,10 @@ export function createPlans(d: Deps) {
 
 	/** Start a detached job: zsh runs the script with its arguments as positional parameters (no shell
 	 *  string is built from the arguments) and writes the exit code to a file when it ends. */
-	function startJob(p: Plan, script: string, args: string[]) {
+	function startJob(p: Plan, script: string, args: string[], extraEnv: Record<string, string> = {}) {
 		const log = join(dir, `${p.id}.log`), exitFile = join(dir, `${p.id}.exit`);
 		const child = spawn("/bin/zsh", ["-c", 's=$1; shift; zsh "$s" "$@" > "$JOB_LOG" 2>&1; print -r -- $? > "$JOB_EXIT"', "job", join(d.scripts, script), ...args],
-			{ env: { ...d.env, JOB_LOG: log, JOB_EXIT: exitFile }, detached: true, stdio: "ignore" });
+			{ env: { ...d.env, ...extraEnv, JOB_LOG: log, JOB_EXIT: exitFile }, detached: true, stdio: "ignore" });
 		child.unref();
 		p.job = { pid: child.pid!, started: new Date().toISOString(), log, exitFile };
 		d.lockSetPid(holder(p), child.pid!);
@@ -254,6 +297,16 @@ export function createPlans(d: Deps) {
 				await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}. Policy approval withdrawn: the quota no longer fits.`);
 				return p;
 			}
+		}
+		// Emergency containment and its release never wait for the operation lock (PHASE8.md 8c).
+		const r0 = p.resolved as any;
+		if (p.verb === "vm_contain" || p.verb === "vm_release") {
+			p.status = "executing"; save(p);
+			await d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (no operation lock: emergency path).`);
+			const byOwner = !String(p.decision?.by ?? "").startsWith("policy");
+			startJob(p, "vm-contain.sh", [p.verb === "vm_release" ? "release" : r0.mode, r0.vm, `${r0.reason} (plan ${p.id})`],
+				r0.vm === "xo" && byOwner ? { VMC_ALLOW_XO: "1" } : {});
+			save(p); return p;
 		}
 		const lock = d.lockAcquire(holder(p), p.summary);
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
@@ -302,7 +355,7 @@ export function createPlans(d: Deps) {
 				j.exit = Number(readFileSync(j.exitFile, "utf8").trim()); j.finished = new Date().toISOString();
 				// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
 				const tail = existsSync(j.log) ? readFileSync(j.log, "utf8").trimEnd().split("\n").slice(-1)[0] ?? "" : "";
-				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK)\b/.test(tail) ? "done" : "failed";
+				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK)\b/.test(tail) ? "done" : "failed";
 				p.result = { last_line: d.scrub(tail).slice(0, 300) };
 			} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 			else continue;

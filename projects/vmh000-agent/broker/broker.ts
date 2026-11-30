@@ -26,6 +26,8 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createPlans, QUOTA } from "./plans.ts";
+import { createGuard } from "./guard.ts";
+import { guardSelftest } from "./guard-selftest.ts";
 
 const PROJECT = process.env.VMH_PROJECT ?? join(homedir(), "Development/AI/CursorAI/Projects/scratchpad/projects/vmh000-xcpng-migration");
 const SCRIPTS = join(PROJECT, "scripts");
@@ -406,8 +408,54 @@ const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) =>
 const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stateDir, scripts, env: ENV, vmByName, vms, xoPost,
 	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string) => lockAcquire(h, o), lockRelease: (h: string) => lockRelease(h),
 	lockSetPid: (h: string, p: number) => { lockSetPid(h, p); }, verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
-	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs });
+	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
+	guardFinding: (uuid: string) => guard?.activeFinding(uuid) });
 let plans: ReturnType<typeof createPlans> | undefined;
+// ---------------------------------------------------------------------------------------------------
+// Guard (PHASE8.md 8c): emergency containment. Samples dom0 and agent-gw directly (not through XO), contains
+// through scripts/vm-contain.sh. Created in main only (never in the self-test, which tests its pure rules).
+// ---------------------------------------------------------------------------------------------------
+let guard: ReturnType<typeof createGuard> | undefined;
+const SSH_DOM0 = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), "root@192.0.2.7", "bash -s"];
+const SSH_GW = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", `UserKnownHostsFile=${join(homedir(), ".ssh/known_hosts_vmh000")}`,
+	"-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), "ops@192.0.2.9", "bash -s"];
+async function notifyMac(title: string, text: string) {
+	const clip = (v: unknown, n: number) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, n);
+	const r = await run("/usr/bin/osascript", ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", clip(title, 60) || "vmh000", clip(text, 240)], { timeoutMs: 10_000 });
+	return r.code === 0;
+}
+function guardDeps() {
+	return {
+		stateDir: STATE_DIR,
+		dom0: async (script: string) => { const r = await run("/usr/bin/ssh", SSH_DOM0, { input: script, timeoutMs: 25_000 }); if (r.code !== 0 && !r.out) throw new Error(`dom0: ${r.err.trim().slice(0, 200)}`); return r.out; },
+		// `since` is a number the guard keeps (never text from elsewhere), so it is safe inside the script.
+		gwLog: async (since: number) => {
+			const s = `ip -4 -o addr show | awk '{split($4,a,"/"); print "ADDR|"$2"|"a[1]}'\nsudo journalctl -k --since @${Math.floor(Number(since))} -o short-unix --no-pager | grep -E 'agw-|martian|ll header' || true\n`;
+			const r = await run("/usr/bin/ssh", SSH_GW, { input: s, timeoutMs: 25_000 });
+			if (r.code !== 0) throw new Error(`agent-gw: ${r.err.trim().slice(0, 200)}`);
+			return r.out;
+		},
+		contain: async (vm: string, reason: string) => {
+			const r = await run("/bin/zsh", [join(SCRIPTS, "vm-contain.sh"), "pause", vm, reason], { timeoutMs: 120_000 });
+			const line = r.out.trimEnd().split("\n").at(-1) ?? "";
+			cache.clear();
+			return { ok: r.code === 0 && line.startsWith("CONTAIN_OK"), line: scrub(line) };
+		},
+		// Legitimately busy: the monthly patch run or an XO backup (all VMs), or a job holding the lock (the VMs its
+		// operation names). XO being down must not stop the guard: then only patch.lock and the lock count.
+		busy: async () => {
+			if (existsSync(PATCH_LOCK)) return { all: true, vms: [] };
+			let backup = false;
+			try { backup = ((await backups()) as any).recent_runs.some((r: any) => /pending|running/i.test(String(r.status))); } catch {}
+			const l = lockStatus();
+			const op = l.held && l.info ? String(l.info.op) : "";
+			let names: string[] = [];
+			if (op) try { names = (await vms()).map((v: any) => v.name).filter((n: string) => op.includes(n)); } catch {}
+			return { all: backup, vms: names };
+		},
+		logmd, notify: async (t: string, x: string) => { await notifyMac(t, x); },
+	};
+}
 const P = () => { if (!plans) throw new VerbError(503, "plans are not available"); return plans; };
 const PLAN = "(p-[a-z0-9]{10,40})";
 type PostRoute = (body: any, m: RegExpMatchArray) => Promise<unknown> | unknown;
@@ -426,8 +474,7 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 		const clip = (v: unknown, n: number) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, n);
 		const title = clip(b?.title, 60) || "vmh000 agent", text = clip(b?.text, 240);
 		if (!text) throw new VerbError(400, "text is required");
-		const r = await run("/usr/bin/osascript", ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, text], { timeoutMs: 10_000 });
-		return { ok: r.code === 0 };
+		return { ok: await notifyMac(title, text) };
 	}],
 	[/^\/v1\/plans$/, (b) => P().create(b)],
 	[new RegExp(`^/v1/plans/${PLAN}/approve-options$`), (_b, m) => P().approveOptions(m[1])],
@@ -462,11 +509,17 @@ const ROUTES: [RegExp, Route][] = [
 		if (!s) throw new VerbError(404, `no sandbox called ${name} (only VMs tagged "sandbox")`);
 		return s;
 	}],
+	// The guard's status, findings and the contained VMs (PHASE8.md 8c). Read-only: its modes change only on the Mac.
+	[/^\/v1\/guard$/, async () => {
+		let contained: unknown = "unknown (XO unreachable)";
+		try { contained = (await vms()).filter((v: any) => v.tags.includes("contained")).map((v: any) => ({ name: v.name, power_state: v.power_state, owner: v.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null })); } catch {}
+		return { ...(guard ? guard.status() : { running: false }), contained };
+	}],
 	[/^\/v1\/plans$/, (q) => P().list(q.get("status") ?? undefined)],
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/lock", "/v1/plans", "/v1/sandboxes"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -663,12 +716,16 @@ async function selftest(): Promise<number> {
 		const pld = join(pd, "ops.lock"), ppl = join(pd, "patch.lock");
 		writeFileSync(join(pd, "scripts", "new-vm.sh"), 'print "building $2 ($1, $3 vCPU)"; sleep 1; print "NEWVM_OK $2 u-new 192.0.2.99 aa:bb VMCONSOLE_X"\n');
 		writeFileSync(join(pd, "scripts", "patch-linux.sh"), 'print "patching $1"; print "PATCH_FAILED $1: planted failure"; exit 1\n');
+		writeFileSync(join(pd, "scripts", "vm-contain.sh"), 'print "allow_xo=${VMC_ALLOW_XO:-0}"; print "CONTAIN_OK $1 $2 u-x paused"\n');
 		const fakeVms = [
 			{ name: "xo", uuid: "u-xo", power_state: "Running", ip: "192.0.2.8", tags: [], distro: "debian" },
 			{ name: "lab-1", uuid: "u-lab1", power_state: "Running", ip: "192.0.2.20", tags: ["agent-built"], distro: "rocky" },
 			{ name: "lab-off", uuid: "u-off", power_state: "Halted", ip: null, tags: [], distro: null },
 			{ name: "sbx-a", uuid: "u-sa", power_state: "Running", ip: "10.66.0.101", tags: ["sandbox", "owner:alpha"], distro: "rocky" },
+			{ name: "sbx-held", uuid: "u-sh", power_state: "Paused", ip: "10.66.0.102", tags: ["sandbox", "owner:alpha", "contained"], distro: "rocky" },
+			{ name: "lab-held", uuid: "u-lh", power_state: "Halted", ip: null, tags: ["contained"], distro: "rocky" },
 		];
+		let fakeFinding: { id: string; rule: string; evidence: string } | undefined;
 		const fakeSandboxes = [{ name: "sbx-a", owner: "alpha", vcpus: 6, memory_gib: 24, disk_gib: 100 }];
 		const xoCalls: string[] = [];
 		const pp = createPlans({ ...planDeps(pd, join(pd, "scripts"), 0),
@@ -676,6 +733,7 @@ async function selftest(): Promise<number> {
 			vmByName: async (n: string) => { const v = fakeVms.find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
 			xoPost: async (rel: string) => { xoCalls.push(rel); return "ok"; },
 			sandboxes: async () => fakeSandboxes,
+			guardFinding: (u: string) => (u === "u-lab1" ? fakeFinding : undefined),
 			lockAcquire: (h: string, o: string) => lockAcquire(h, o, pld, ppl), lockRelease: (h: string) => lockRelease(h, pld),
 			lockSetPid: (h: string, pid: number) => { lockSetPid(h, pid, pld); },
 			verifyApproval: (a: any, purpose: string) => scratch.verifyAssertion(a, purpose), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose) });
@@ -774,6 +832,33 @@ async function selftest(): Promise<number> {
 		const ac = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-a3", owner: "beta", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "ops", key: "task-a3" });
 		check("admin: ops may create for another owner, on that owner's network", (ac.resolved as any).owner === "beta" && (ac.resolved as any).network === "agents-beta");
 		check("admin: ops create with a bad owner refused", (await tryP(() => pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-a4", owner: "Bad!", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "ops", key: "task-a4" }))) === "400");
+		// Phase 8 (8c): emergency containment.
+		const c1 = await pp.create({ verb: "vm_contain", args: { name: "sbx-a", reason: "probing the LAN" }, as_owner: "alpha", key: "task-c1" });
+		check("contain: an owner may pause its own sandbox at once (policy)", c1.status === "approved" && /own sandbox/.test(String(c1.decision?.by)));
+		const c2 = await pp.create({ verb: "vm_contain", args: { name: "sbx-a", reason: "probing the LAN" }, as_owner: "beta", key: "task-c2" });
+		check("contain: another owner's sandbox waits for Touch ID", c2.status === "pending");
+		const c3 = await pp.create({ verb: "vm_contain", args: { name: "lab-1", reason: "flooding the LAN" }, as_owner: "ops", key: "task-c3" });
+		check("contain: a non-sandbox VM without a guard finding waits for Touch ID (even for ops)", c3.status === "pending");
+		fakeFinding = { id: "g-test", rule: "G2", evidence: "sending 90 MiB/s for 2 min" };
+		const c4 = await pp.create({ verb: "vm_contain", args: { name: "lab-1", reason: "flooding the LAN" }, as_owner: "triage", key: "task-c4" });
+		check("contain: with an active guard finding it runs by policy", c4.status === "approved" && /guard finding g-test/.test(String(c4.decision?.by)));
+		const c5 = await pp.create({ verb: "vm_contain", args: { name: "xo", reason: "flooding the LAN" }, as_owner: "ops", key: "task-c5" });
+		check("contain: xo always waits for Touch ID", c5.status === "pending");
+		check("contain: a reason is required", (await tryP(() => pp.create({ verb: "vm_contain", args: { name: "sbx-a", reason: "x" }, as_owner: "alpha", key: "task-c6" }))) === "400");
+		check("contain: an already contained VM is refused", (await tryP(() => pp.create({ verb: "vm_contain", args: { name: "sbx-held", reason: "again please" }, as_owner: "alpha", key: "task-c7" }))) === "409");
+		// Containment does not wait for the operation lock: hold it, then execute.
+		check("contain: (setup) someone else holds the operation lock", lockAcquire("someone-else", "a long patch run", pld, ppl).ok);
+		const c1x = await pp.execute(c1.id);
+		const c1d = await waitJob(c1.id);
+		check("contain: runs while the operation lock is held by someone else (emergency path)", c1x.status === "executing" && c1d.status === "done" && /CONTAIN_OK/.test(JSON.stringify(c1d.result)));
+		lockRelease("someone-else", pld);
+		const r1 = await pp.create({ verb: "vm_release", args: { name: "sbx-held" }, as_owner: "ops", key: "task-r1" });
+		check("release: always waits for the owner's Touch ID (never policy, not even for ops)", r1.status === "pending");
+		check("release: a VM that is not contained is refused", (await tryP(() => pp.create({ verb: "vm_release", args: { name: "lab-1" }, key: "task-r2" }))) === "409");
+		check("contained: start of a contained VM is refused", (await tryP(() => pp.create({ verb: "vm_start", args: { name: "lab-held" }, key: "task-r3" }))) === "409");
+		const r4 = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-held" }, as_owner: "alpha", key: "task-r4" });
+		check("contained: a policy reset of a contained sandbox waits for Touch ID (it would wipe the evidence)", r4.status === "pending");
+		await guardSelftest(check);
 		mkdirSync(ppl);
 		check("lock: acquire refused when patch.lock appears (set-then-check)", !lockAcquire("x", "y", pld, ppl).ok && !existsSync(pld));
 		rmSync(pd, { recursive: true, force: true });
@@ -792,6 +877,7 @@ if (process.argv.includes("--selftest")) {
 	const token = await secretGet("BROKER_TOKEN");
 	if (!token || token.length < 32) { console.error("BROKER_TOKEN missing from the Keychain (service vmh000-xcpng); run broker/make-token.sh"); process.exit(1); }
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
+	if (process.env.GUARD_OFF !== "1") { guard = createGuard(guardDeps()); guard.start(30_000); }
 	await startServer(token, PORT);
 	console.log(`${new Date().toISOString()} vmh000 broker (phase 5: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
 	// Re-read the Keychain hourly so a rotated credential is still scrubbed.

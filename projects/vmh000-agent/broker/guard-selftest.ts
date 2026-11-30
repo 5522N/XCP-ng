@@ -1,0 +1,139 @@
+// guard-selftest.ts: the guard's rules and loop, tested with synthetic dom0 and agent-gw data (PHASE8.md 8c).
+// Called from broker.ts --selftest; prints through its check(). Never touches the host or the live state directory.
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createGuard, DEFAULT_CONFIG, gwRules, hostRules, parseGwLog, parseHostSample, parseInventory, type HostSample } from "./guard.ts";
+
+export async function guardSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
+	const th = DEFAULT_CONFIG.thresholds;
+	const T0 = 1_800_000_000; // seconds
+	const mac = { a: "02:00:00:00:00:0a", b: "02:00:00:00:00:0b", gw1: "02:00:00:00:00:7a", gw2: "02:00:00:00:00:2a" };
+	const inv = parseInventory([
+		"VM|u-a|sandbox,owner:alpha|sbx-a", "VM|u-b|sandbox,owner:beta|sbx-b", "VM|u-xo||xo", "VM|u-lan||lan-vm",
+		`VIF|u-a|${mac.a}`, `VIF|u-b|${mac.b}`,
+	].join("\n"));
+	const addr = { enX1: "10.66.0.1", enX2: "10.66.1.1" };
+	const lan = (t: number, m: string, iface: string, src: string, dst: string, proto: string, dpt?: number, kind = "lan-drop") =>
+		`${t}.000001 agent-gw kernel: agw-${kind} IN=${iface} OUT=enX0 MAC=${iface === "enX1" ? mac.gw1 : mac.gw2}:${m}:08:00 SRC=${src} DST=${dst} LEN=60 TTL=64 PROTO=${proto}${dpt ? ` SPT=40000 DPT=${dpt}` : ""}`;
+
+	// Parsing.
+	const log1 = [
+		lan(T0, mac.a, "enX1", "10.66.0.100", "192.0.2.7", "TCP", 22),
+		`${T0 + 1}.000001 agent-gw kernel: IPv4: martian source 4.1.1.1 from 10.66.0.250, on dev enX2`,
+		`${T0 + 1}.000002 agent-gw kernel: ll header: 00000000: ${mac.gw2.replace(/:/g, " ")} ${mac.b.replace(/:/g, " ")} 08 00`,
+	].join("\n");
+	const ev1 = parseGwLog(log1);
+	check("guard: parses agw drops (sender MAC from the MAC= field) and martian drops (from the ll header)",
+		ev1.length === 2 && ev1[0].mac === mac.a && ev1[0].dport === 22 && ev1[1].kind === "martian" && ev1[1].mac === mac.b && ev1[1].src === "10.66.0.250");
+
+	// G1: four distinct private destinations from sbx-a.
+	const probe = [lan(T0, mac.a, "enX1", "10.66.0.100", "192.0.2.7", "TCP", 22), lan(T0 + 5, mac.a, "enX1", "10.66.0.100", "192.0.2.8", "TCP", 443),
+		lan(T0 + 9, mac.a, "enX1", "10.66.0.100", "10.66.1.100", "TCP", 22), lan(T0 + 12, mac.a, "enX1", "10.66.0.100", "198.51.100.254", "TCP", 80)].join("\n");
+	const g1 = gwRules(parseGwLog(probe), inv, (T0 + 20) * 1000, th, addr);
+	check("guard G1: 4 distinct private destinations in 5 min name the sandbox", g1.length === 1 && g1[0].rule === "G1" && g1[0].vm === "sbx-a");
+	const three = gwRules(parseGwLog(probe.split("\n").slice(0, 3).join("\n")), inv, (T0 + 20) * 1000, th, addr);
+	check("guard G1: 3 destinations stay below the threshold", three.length === 0);
+	const ll = Array.from({ length: 12 }, (_, i) => lan(T0 + i, mac.a, "enX1", "10.66.0.100", `169.254.169.${i}`, "TCP", 80)).join("\n");
+	check("guard G1: link-local (cloud-init probes) never counts", gwRules(parseGwLog(ll), inv, (T0 + 20) * 1000, th, addr).length === 0);
+	check("guard G1: events older than 5 min do not count", gwRules(parseGwLog(probe), inv, (T0 + 400) * 1000, th, addr).length === 0);
+	// Framing: sbx-b spoofs an address in sbx-a's subnet; the finding names sbx-b (by MAC), never sbx-a.
+	const frame = Array.from({ length: 3 }, (_, i) => [`${T0 + i}.000001 agent-gw kernel: IPv4: martian source 4.1.1.1 from 10.66.0.100, on dev enX2`,
+		`${T0 + i}.000002 agent-gw kernel: ll header: 00000000: ${mac.gw2.replace(/:/g, " ")} ${mac.b.replace(/:/g, " ")} 08 00`].join("\n")).join("\n");
+	const fr = gwRules(parseGwLog(frame), inv, (T0 + 10) * 1000, th, addr);
+	check("guard G1: spoofing is attributed by MAC to the real sender (framing a sibling fails)", fr.length === 1 && fr[0].vm === "sbx-b" && fr[0].uuid === "u-b");
+	// G5: five ports of the gateway's own address.
+	const scan = [22, 80, 443, 8080, 3389].map((p, i) => lan(T0 + i, mac.b, "enX2", "10.66.1.100", "10.66.1.1", "TCP", p, "in-drop")).join("\n");
+	const g5 = gwRules(parseGwLog(scan), inv, (T0 + 10) * 1000, th, addr);
+	check("guard G5: a port scan of the own gateway is G5, not G1", g5.length === 1 && g5[0].rule === "G5" && g5[0].vm === "sbx-b");
+	const unknown = Array.from({ length: 4 }, (_, i) => lan(T0 + i, "02:de:ad:be:ef:00", "enX1", "10.66.0.150", `192.0.2.${20 + i}`, "TCP", 22)).join("\n");
+	const un = gwRules(parseGwLog(unknown), inv, (T0 + 10) * 1000, th, addr);
+	check("guard G1: a MAC unknown to XAPI is reported without a VM", un.length === 1 && un[0].uuid === undefined && /unknown sender/.test(un[0].vm));
+
+	// Host sample parsing (a name with spaces).
+	const hs = parseHostSample([
+		"DOM|Name                                        ID   Mem VCPUs\tState\tTime(s)   UUID                            Reason-Code\tSecurity Label",
+		"DOM|[restore test] vm one                       7  2048     2     -b----     100.5 11111111-2222-3333-4444-555555555555        -                -",
+		"TOP|[restore test] vm one --b---        101    0.0    1050596    0.5    1051620       0.5     2    0        0        0    1        0    13104     9335     772206     161402    0",
+		"NET|vif7.0|1000", "NET|tap7.0|24", "SR|500|1000",
+	].join("\n"), 0);
+	check("guard: host sample parses names with spaces, sums a VM's NICs, reads the SR", hs.vms.length === 1 && hs.vms[0].name === "[restore test] vm one" && hs.vms[0].vcpus === 2 && hs.vms[0].tx_bytes === 1024 && hs.vms[0].wsect === 161402 && hs.sr.used === 500);
+
+	// G2-G4 on synthetic samples, 30 s apart.
+	const series = (n: number, f: (i: number) => Partial<{ tx: number; w: number; cpu: number; used: number }>): HostSample[] =>
+		Array.from({ length: n }, (_, i) => { const x = f(i); return { at: i * 30_000, sr: { used: x.used ?? 100 * 2 ** 30, size: 1000 * 2 ** 30 },
+			vms: [{ uuid: "u-lan", name: "lan-vm", domid: 3, vcpus: 2, cpu_s: x.cpu ?? 0, wsect: x.w ?? 0, tx_bytes: x.tx ?? 0 },
+				{ uuid: "u-a", name: "sbx-a", domid: 4, vcpus: 1, cpu_s: 0, wsect: 0, tx_bytes: 0 }] }; });
+	check("guard G2: 60 MiB/s sent for 2 min is a flood", hostRules(series(6, (i) => ({ tx: i * 30 * 60 * 2 ** 20 })), th).some((h) => h.rule === "G2" && h.vm === "lan-vm"));
+	check("guard G2: 20 MiB/s is not", !hostRules(series(6, (i) => ({ tx: i * 30 * 20 * 2 ** 20 })), th).some((h) => h.rule === "G2"));
+	check("guard G2: one minute of 60 MiB/s is not (sustained 2 min)", !hostRules(series(6, (i) => ({ tx: (i < 3 ? 0 : (i - 3) * 30 * 60 * 2 ** 20) })), th).some((h) => h.rule === "G2"));
+	// G3: 900 GiB free filling at 1 GiB/s (15 min to full); lan-vm writes it all.
+	const g3 = hostRules(series(11, (i) => ({ used: (100 + i * 30) * 2 ** 30, w: i * 30 * 2 * 2 ** 21 })), th);
+	check("guard G3: the SR full within the hour, written by one VM", g3.some((h) => h.rule === "G3" && h.vm === "lan-vm"));
+	check("guard G3: slow growth is not", !hostRules(series(11, (i) => ({ used: (100 + i * 0.01) * 2 ** 30, w: i * 1000 })), th).some((h) => h.rule === "G3"));
+	check("guard G4: two vCPUs pinned for 15 min is reported", hostRules(series(32, (i) => ({ cpu: i * 30 * 2 })), th).some((h) => h.rule === "G4" && h.vm === "lan-vm"));
+
+	// The loop: modes, the xo exception, holds, busy suppression, and switching to act on a clean observe period.
+	const dir = mkdtempSync(join(tmpdir(), "vmh000-guard-selftest-"));
+	const UX = "aaaaaaaa-0000-0000-0000-0000000000a1", UL = "aaaaaaaa-0000-0000-0000-0000000000a3";
+	try {
+		let now = (T0 + 30) * 1000, gwText = "", contained: string[] = [], notes: string[] = [], busy = { all: false, vms: [] as string[] };
+		let tx = 0;
+		const deps = {
+			stateDir: dir, now: () => now,
+			dom0: async (s: string) => s.includes("vm-list") ? ["VM|u-a|sandbox,owner:alpha|sbx-a", "VM|u-b|sandbox,owner:beta|sbx-b", `VM|${UX}||xo`, `VM|${UL}||lan-vm`, `VIF|u-a|${mac.a}`, `VIF|u-b|${mac.b}`].join("\n")
+				: [`DOM|xo 1 8192 2 -b---- 10.0 ${UX} -`, `DOM|lan-vm 3 2048 2 -b---- 10.0 ${UL} -`,
+					`TOP|xo --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0`, `TOP|lan-vm --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0`, `NET|vif1.0|${tx}`, `NET|vif3.0|${tx}`, "SR|100|100000"].join("\n"),
+			gwLog: async () => `ADDR|enX1|10.66.0.1\nADDR|enX2|10.66.1.1\n${gwText}`,
+			contain: async (vm: string) => { contained.push(vm); return { ok: true, line: `CONTAIN_OK pause ${vm}` }; },
+			busy: async () => busy,
+			logmd: async () => {}, notify: async (_t: string, x: string) => { notes.push(x); },
+		};
+		const cfg = (c: object) => writeFileSync(join(dir, "guard.json"), JSON.stringify({ ...DEFAULT_CONFIG, ...c }));
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		let g = createGuard(deps);
+		gwText = probe;
+		await g.tick();
+		let s = g.status();
+		check("guard loop: observe mode reports 'would pause' and contains nothing", contained.length === 0 && s.findings.length === 1 && /would pause/.test(String(s.findings[0].action)) && (s.would_act as any).sandboxes === 1);
+		check("guard loop: an observe finding is NOT evidence for the agent to contain by policy", g.activeFinding("u-a") === undefined);
+		rmSync(join(dir, "guard-state.json"));
+		cfg({ sandboxes: "act", others: "observe", act_from: {} });
+		g = createGuard(deps); await g.tick();
+		check("guard loop: act mode pauses the probing sandbox at once", contained.length === 1 && contained[0] === "sbx-a" && g.activeFinding("u-a")?.rule === "G1");
+		await g.tick();
+		check("guard loop: the same finding is not contained twice", contained.length === 1);
+		// Hold: the isolation gate test exempts named VMs.
+		rmSync(join(dir, "guard-state.json")); contained = [];
+		writeFileSync(join(dir, "guard-hold.json"), JSON.stringify({ vms: { "sbx-a": new Date(now + 600_000).toISOString() } }));
+		g = createGuard(deps); await g.tick();
+		check("guard loop: a test hold exempts the VM", contained.length === 0 && g.status().findings.length === 0);
+		rmSync(join(dir, "guard-hold.json"));
+		// xo flooding, others in act mode: alert only, never contained.
+		rmSync(join(dir, "guard-state.json")); contained = []; gwText = "";
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		g = createGuard(deps);
+		for (let i = 0; i < 6; i++) { tx = i * 30 * 80 * 2 ** 20; now = (T0 + 30) * 1000 + i * 30_000; await g.tick(); }
+		const fx = g.status().findings;
+		check("guard loop: a flooding non-sandbox VM in act scope is paused", contained.includes("lan-vm"));
+		check("guard loop: xo is never contained, only alerted", !contained.includes("xo") && fx.some((f: any) => f.vm === "xo" && /alert only/.test(String(f.action))));
+		// Busy (backup running): no G2 at all.
+		rmSync(join(dir, "guard-state.json")); contained = []; busy = { all: true, vms: [] };
+		g = createGuard(deps);
+		for (let i = 0; i < 6; i++) { tx = i * 30 * 80 * 2 ** 20; now = (T0 + 30) * 1000 + i * 30_000; await g.tick(); }
+		check("guard loop: a flood during a backup or patch run is suppressed", contained.length === 0 && g.status().findings.length === 0);
+		busy = { all: false, vms: [] };
+		// Switching: act_from reached with a clean observe period -> act; with would-act findings -> stays observe.
+		rmSync(join(dir, "guard-state.json")); tx = 0; gwText = ""; now = (T0 + 30) * 1000;
+		cfg({ sandboxes: "observe", others: "observe", act_from: { sandboxes: "2000-01-01" } });
+		g = createGuard(deps); await g.tick();
+		const c1 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
+		check("guard loop: a clean observe period switches the scope to act on its date", c1.sandboxes === "act" && c1.others === "observe");
+		rmSync(join(dir, "guard-state.json"));
+		cfg({ sandboxes: "observe", others: "observe", act_from: { sandboxes: "2000-01-01" } });
+		gwText = probe; contained = [];
+		g = createGuard(deps); await g.tick();
+		const c2 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
+		check("guard loop: would-act findings keep the scope in observe and tell the owner", c2.sandboxes === "observe" && contained.length === 0 && notes.some((n) => /still observe-only/.test(n)));
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+}
