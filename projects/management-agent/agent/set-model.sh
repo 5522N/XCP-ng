@@ -74,7 +74,7 @@ for i, line in enumerate(lines):
 lines += [f"{k}={v}" for k, v in want.items() if k not in seen]
 open(dst, "w", encoding="utf-8").write("\n".join(lines) + "\n")
 PYEOF
-if ! (unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS; MODEL_CONF=$tmp source $here/model.sh); then
+if ! (unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS; MODEL_CONF=$tmp source $here/model.sh); then
   \rm -f -- $tmp; print -u2 "set-model: the new setting is not valid; model.conf unchanged"; exit 1
 fi
 \mv -f -- $tmp $conf
@@ -86,7 +86,7 @@ print "set-model: loading $model in the agent's Ollama…"
   | curl -fsS --max-time 600 $LLM/api/generate -d @- >/dev/null || { print -u2 "set-model: $model did not load (model.conf already changed; fix or switch back)"; exit 1; }
 
 # Restart the agent with the new setting (unset so model.conf, not this shell, decides).
-unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS
+unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS
 zsh $here/up.sh --force-recreate
 now=$(running_model || true)
 [[ $now == $model ]] || { print -u2 "set-model: the agent reports '$now', not $model"; exit 1; }

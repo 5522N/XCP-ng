@@ -28,11 +28,11 @@
   fi
   while IFS= read -r line || [[ -n $line ]]; do
     [[ $line =~ '^[[:space:]]*(#|$)' ]] && continue          # comment or blank line
-    if [[ ! $line =~ '^(AGENT_MODEL[A-Z0-9_]*)=(.*)$' ]]; then
-      print -u2 "model.sh: malformed line in $f (want AGENT_MODEL...=value): ${line[1,60]}"
+    if [[ ! $line =~ '^(AGENT_(MODEL|LOGSWEEP)[A-Z0-9_]*)=(.*)$' ]]; then
+      print -u2 "model.sh: malformed line in $f (want AGENT_MODEL...=value or AGENT_LOGSWEEP...=value): ${line[1,60]}"
       return 1
     fi
-    k=$match[1] v=$match[2]
+    k=$match[1] v=$match[3]
     [[ $v == \"*\" && ${#v} -ge 2 ]] && v=${v[2,-2]}          # optional surrounding double quotes
     [[ -n ${(P)k-} ]] || typeset -g "$k=$v"                   # the environment wins
   done < $f
@@ -42,6 +42,7 @@
   # agent's previous built-in values).
   [[ -n ${AGENT_MODEL_CONTEXT-} ]] || typeset -g AGENT_MODEL_CONTEXT=65536
   [[ -n ${AGENT_MODEL_MAX_TOKENS-} ]] || typeset -g AGENT_MODEL_MAX_TOKENS=8192
+  [[ -n ${AGENT_LOGSWEEP_ALERTS-} ]] || typeset -g AGENT_LOGSWEEP_ALERTS=0
 
   # An Ollama model name: name[:tag], optionally namespace/name; letters, digits, . _ - only.
   if [[ ! ${AGENT_MODEL-} =~ '^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)?(:[A-Za-z0-9._-]+)?$' ]]; then
@@ -57,6 +58,11 @@
   # Longest single reply. 256 to 65536 tokens, and below the context window.
   if [[ ! $AGENT_MODEL_MAX_TOKENS =~ '^[0-9]{3,5}$' ]] || (( AGENT_MODEL_MAX_TOKENS < 256 || AGENT_MODEL_MAX_TOKENS > 65536 || AGENT_MODEL_MAX_TOKENS >= AGENT_MODEL_CONTEXT )); then
     print -u2 "model.sh: AGENT_MODEL_MAX_TOKENS in $f must be 256 to 65536 and below the context window: '$AGENT_MODEL_MAX_TOKENS'"
+    return 1
+  fi
+  # Log sweep findings as alerts (1) or Watch-feed info only (0, observe mode: the default).
+  if [[ $AGENT_LOGSWEEP_ALERTS != [01] ]]; then
+    print -u2 "model.sh: AGENT_LOGSWEEP_ALERTS in $f must be 0 or 1: '$AGENT_LOGSWEEP_ALERTS'"
     return 1
   fi
   return 0

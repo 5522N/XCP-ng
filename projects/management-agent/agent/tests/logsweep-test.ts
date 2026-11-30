@@ -1,0 +1,97 @@
+// logsweep-test.ts: unit tests for the log sweep's logic (src/logsweep.ts), with no broker, no model and no host.
+// Run: node projects/management-agent/agent/tests/logsweep-test.ts   (prints PASS/FAIL per check; exit 1 on a failure)
+// The judge is faked (a function, or a fake fetch for ollamaJudge's reply checks), so the truth table, the reply
+// validation and the caching are tested exactly; the real model is exercised by the live first run instead.
+import { decide, groupLines, normalise, ollamaJudge, runSweep, type Judged, type Sweep } from "../src/logsweep.ts";
+
+let fails = 0;
+const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
+
+// 1. normalise: repeats of one event fold to one template; ids are replaced whole.
+const a = normalise("Failed password for invalid user admin from 198.51.100.7 port 40112 ssh2");
+const b = normalise("Failed password for invalid user admin from 203.0.113.9 port 51001 ssh2");
+check("normalise: two failed logins from different addresses and ports are one template", a === b, `${a} | ${b}`);
+check("normalise: uuid, mac and hex ids become placeholders, not digit soup",
+	normalise("vif 02:00:00:00:00:2a on 123e4567-e89b-12d3-a456-426614174000 at 0x1fa3 hash deadbeef12") === "vif <mac> on <uuid> at <hex> hash <hex>",
+	normalise("vif 02:00:00:00:00:2a on 123e4567-e89b-12d3-a456-426614174000 at 0x1fa3 hash deadbeef12"));
+check("normalise: kernel byte dumps (space-separated hex pairs) fold to one template",
+	normalise("ll header: 00000000: 02 2a 2d 0d 6c 06 02 55 d9 9c 6b 45 08 00") === normalise("ll header: 00000000: 02 19 c7 3a 10 00 02 86 da ec f3 83 08 00"));
+check("groupLines: numbered units (session-N.scope) group under one name",
+	groupLines({ skipped: [], sources: [{ vm: "v", status: "ok", lines: [{ t: "a", prio: 3, unit: "session-10.scope", msg: "x" }, { t: "b", prio: 3, unit: "session-38.scope", msg: "x" }] }] }, {}).groups.length === 1);
+check("normalise: ordinary words with hex letters are left alone", normalise("Accepted publickey for ops") === "Accepted publickey for ops");
+
+// 2. decide: the truth table, every row, both modes.
+const rows: [number, Judged | null, boolean, boolean, string][] = [
+	[2, null, false, true, "info"], [2, null, true, true, "alert"], [0, "routine", true, true, "alert"],
+	[3, "act", false, true, "info"], [3, "act", true, true, "alert"], [4, "watch", true, true, "info"],
+	[4, "routine", true, false, "info"], [3, "unjudged", true, true, "info"], [3, null, true, true, "info"],
+];
+for (const [prio, v, alerts, report, level] of rows) {
+	const d = decide(prio, v, alerts);
+	check(`decide: prio ${prio}, ${v ?? "no verdict"}, ${alerts ? "alerts" : "observe"} -> ${report ? level : "not reported"}`, d.report === report && (!report || d.level === level), JSON.stringify(d));
+}
+check("decide: a critical line is reported even if a judge said routine (the floor)", decide(1, "routine", true).report);
+
+// 3. groupLines: overlap removal and grouping.
+const T = "2026-11-30T21:00:00.000Z";
+const line = (msg: string, t = T, prio = 4, unit = "sshd.service") => ({ t, prio, unit, msg });
+const sweep: Sweep = { skipped: [{ vm: "sbx-1", why: "sandbox (untrusted; sandbox key only)" }], sources: [
+	{ vm: "rhel-01", status: "ok", lines: [
+		line("Failed password for invalid user admin from 198.51.100.7 port 1 ssh2", "2026-11-30T21:00:01.000Z"),
+		line("Failed password for invalid user admin from 198.51.100.8 port 2 ssh2", "2026-11-30T21:00:02.000Z"),
+		line("EXT4-fs error (device xvda2): ext4_find_entry:1455: inode #2: comm ls: reading directory lblock 0", T, 3, "kernel"),
+		line("Kernel panic - not syncing: Fatal exception", T, 0, "kernel"),
+	] },
+	{ vm: "win-01", status: "unreachable", detail: "Connection timed out", lines: [] },
+] };
+const g1 = groupLines(sweep, {});
+check("groupLines: 4 lines -> 3 kinds (the two failed logins merge, counted twice)", g1.groups.length === 3 && g1.groups.find((g) => g.unit === "sshd.service")?.count === 2);
+const g2 = groupLines(sweep, g1.seenNow);
+check("groupLines: lines seen in the previous (overlapping) window are not counted again", g2.groups.length === 0);
+
+// 4. runSweep with a fake judge: verdicts, caching, events, once-a-day reporting, unreachable sources.
+let asked = 0;
+const judge = async (groups: any[]) => { asked += groups.length; return groups.map((g: any) => (g.unit === "kernel" ? "act" : "watch") as Judged); };
+const r1 = await runSweep(sweep, null, judge, { model: "m1", alerts: false, now: Date.parse("2026-11-30T21:05:00Z") });
+check("runSweep: critical line not sent to the judge; the other two kinds asked once", asked === 2, `asked ${asked}`);
+check("runSweep: observe mode reports everything as info", r1.events.every((e) => e.level === "info"), JSON.stringify(r1.events));
+check("runSweep: the critical line comes first and is marked", /^log rhel-01: \[critical priority\] kernel: Kernel panic/.test(r1.events[0].text), r1.events[0].text);
+check("runSweep: an unreachable VM is reported and makes the duty not-ok", r1.events.some((e) => /cannot read the journal of win-01/.test(e.text)) && !r1.ok && /UNREACHABLE: win-01/.test(r1.summary));
+check("runSweep: the summary names what was not swept", /not swept: 1 VM\(s\) \(sandbox\) and dom0/.test(r1.summary), r1.summary);
+// Same messages an hour later (new timestamps): verdicts come from the cache, and nothing is reported again today.
+const later: Sweep = { ...sweep, sources: [{ ...sweep.sources[0], lines: sweep.sources[0].lines.map((l) => ({ ...l, t: l.t.replace("T21:", "T22:") })) }] };
+asked = 0;
+const r2 = await runSweep(later, r1.state, judge, { model: "m1", alerts: true, now: Date.parse("2026-11-30T22:05:00Z") });
+check("runSweep: cached verdicts are reused (judge not asked)", asked === 0, `asked ${asked}`);
+check("runSweep: a kind already reported today is not reported again", r2.events.filter((e) => e.text.startsWith("log rhel-01")).length === 0, JSON.stringify(r2.events));
+check("runSweep: the VM that came back is reported as readable again", r2.events.some((e) => /journal of win-01 can be read again/.test(e.text)));
+// A different model does not reuse the old model's verdicts.
+asked = 0;
+await runSweep(later, r1.state, judge, { model: "m2", alerts: true, now: Date.parse("2026-11-30T22:05:00Z") });
+check("runSweep: a model change asks again (cache keyed by model)", asked === 2, `asked ${asked}`);
+// Alerts mode, fresh state: "act" and critical become alerts, "watch" stays info.
+const r3 = await runSweep(sweep, null, judge, { model: "m1", alerts: true, now: Date.parse("2026-11-30T21:05:00Z") });
+const lv = (re: RegExp) => r3.events.find((e) => re.test(e.text))?.level;
+check("runSweep: alerts mode: critical -> alert, act -> alert, watch -> info", lv(/Kernel panic/) === "alert" && lv(/EXT4-fs error/) === "alert" && lv(/Failed password/) === "info", JSON.stringify(r3.events));
+// A failing judge: unjudged, reported, never cached, duty not ok.
+const r4 = await runSweep({ ...sweep, sources: [sweep.sources[0]] }, null, async (gs) => gs.map(() => "unjudged" as Judged), { model: "m1", alerts: true });
+check("runSweep: a failed judge gives unjudged findings, the duty is not ok, nothing is cached",
+	r4.events.filter((e) => /\[unjudged\]/.test(e.text)).length === 2 && !r4.ok && Object.keys(r4.state.verdicts).length === 0 && /UNJUDGED 2/.test(r4.summary), r4.summary);
+
+// 5. ollamaJudge: reply validation through a fake fetch.
+const groups = g1.groups.filter((g) => g.prio > 2);
+const fakeFetch = (content: unknown, status = 200) => (async () => new Response(JSON.stringify({ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }), { status })) as unknown as typeof fetch;
+const j = (f: typeof fetch) => ollamaJudge({ ollamaUrl: "http://x:1/v1", model: "m", fetchFn: f })(groups);
+check("ollamaJudge: a well-formed reply is used", JSON.stringify(await j(fakeFetch({ L00: "act", L01: "routine" }))) === JSON.stringify(["act", "routine"]));
+check("ollamaJudge: a missing id makes the whole batch unjudged", (await j(fakeFetch({ L00: "act" }))).every((v) => v === "unjudged"));
+check("ollamaJudge: a value outside routine/watch/act is unjudged", (await j(fakeFetch({ L00: "act", L01: "ignore" }))).every((v) => v === "unjudged"));
+check("ollamaJudge: text that is not JSON is unjudged", (await j(fakeFetch("sure, here you go"))).every((v) => v === "unjudged"));
+check("ollamaJudge: an HTTP error is unjudged, not routine", (await j(fakeFetch({}, 500))).every((v) => v === "unjudged"));
+check("ollamaJudge: a network failure is unjudged", (await j((async () => { throw new Error("ECONNREFUSED"); }) as unknown as typeof fetch)).every((v) => v === "unjudged"));
+let sentUrl = "", sentBody: any = null;
+await j((async (u: string, init: any) => { sentUrl = u; sentBody = JSON.parse(init.body); return new Response(JSON.stringify({ message: { content: "{}" } })); }) as unknown as typeof fetch);
+check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperature 0",
+	sentUrl === "http://x:1/api/chat" && sentBody.think === false && sentBody.options.temperature === 0 && sentBody.format.required.length === 2 && sentBody.stream === false, sentUrl);
+
+console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
+process.exit(fails ? 1 : 0);

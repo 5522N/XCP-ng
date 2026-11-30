@@ -22,6 +22,8 @@ services:
       MODEL_ID: ${AGENT_MODEL:?run up.sh (model.conf)}
       MODEL_CONTEXT: ${AGENT_MODEL_CONTEXT:?run up.sh (model.conf)}
       MODEL_MAX_TOKENS: ${AGENT_MODEL_MAX_TOKENS:?run up.sh (model.conf)}
+      # Log sweep findings: "1" = alerts (notified to triage), "0" = Watch-feed info only (observe mode; model.conf).
+      LOGSWEEP_ALERTS: ${AGENT_LOGSWEEP_ALERTS:-0}
       TZ: Europe/London                                    # standing duties' daily times are local (duties.ts)
       BROKER_URL: http://host.docker.internal:8471         # the broker (decision D1)
       # How long a proposed change waits for the owner's approval (seconds; default 24 h). The phase 5

@@ -100,7 +100,7 @@ registry.install(Skills);
 const APPROVAL_TTL_S = Math.min(Math.max(Number(env("APPROVAL_TTL_S", "86400")) || 86400, 60), 86400);
 registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: APPROVAL_TTL_S, ownerOf: ownerOfConversation }));
 // Phase 4b: standing duties (read-only checks on a schedule, reported to the watch feed; duties.ts).
-const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, modelId: MODEL_ID, dbFile: DB,
+const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, modelId: MODEL_ID, logAlerts: env("LOGSWEEP_ALERTS", "0") === "1", log: (m: string) => log(m), dbFile: DB,
 	statSize: (f) => { try { return statSync(f).size; } catch { return undefined; } } }, (m) => log(m));
 registry.install(Duties.extension);
 // Phase 7: sandbox_list and sandbox_exec (pi-env over SSH through agent-gw; sandbox.ts).

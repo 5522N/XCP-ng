@@ -10,13 +10,16 @@
 //   - the Watch feed, a Session document (Feed below) that the console's "watch" tab and the MCP endpoint read;
 //   - a macOS notification through the broker (POST /v1/notify) for alerts and recoveries.
 // No LLM is involved: the checks and their wording are deterministic, so a duty cannot be steered by text
-// it reads, and it costs nothing while the host is healthy.
+// it reads, and it costs nothing while the host is healthy. ONE EXCEPTION (2026-11-30): the "logs" duty asks the
+// local model to classify new kinds of journal message; its limits are in logsweep.ts (classification only, a
+// priority floor no verdict lowers, failures reported as unjudged, observe mode until the owner switches it).
 //
 // Duties never change anything. The tasks are owned (background) by the "watch" conversation, so they
 // never make a chat conversation busy and a Stop in a chat never reaches them.
 import { defineDoc, defineExtension, defineTask } from "@earendil-works/pi-durable";
 import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
 import { scrubShapes } from "./scrub.ts";
+import { ollamaJudge, runSweep } from "./logsweep.ts";
 
 export type FeedItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string };
 type DutyStatus = { last: string; ok: boolean; summary: string; next: string };
@@ -34,7 +37,8 @@ const FEED_MAX = 300;
 
 type Event = { level: FeedItem["level"]; text: string };
 type Result = { ok: boolean; summary: string; events: Event[]; state: any };
-type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined };
+type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
+	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean; log: (m: string) => void };
 /** quiet: the duty's events go to the Watch feed only (the broker already notified, e.g. the guard). */
 type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; check: (prev: any, d: Deps) => Promise<Result> };
 
@@ -176,6 +180,15 @@ export const DUTIES: Record<string, Duty> = {
 					...diff(prev?.waiting, waiting, (n) => `${n} halted by itself; the autopilot will start it after the grace time`, (n) => `${n} no longer waiting to be started`),
 					...diff(prev?.failing, failing, (n) => `${n} does not answer its liveness probe`, (n) => `${n} answers its liveness probe again`),
 				] };
+		},
+	},
+	logs: {
+		// The log sweep (logsweep.ts): guests' warning-and-worse journal lines of the last hour, new kinds judged by the
+		// local model. Quiet: no macOS notification in either mode (findings are in the Watch feed; alerts reach triage).
+		title: "log sweep", every: HOUR, quiet: true,
+		async check(prev, d) {
+			const sweep: any = await brokerGet({ ...d.broker, timeoutMs: 120_000 }, "logs/sweep");
+			return runSweep(sweep, prev, ollamaJudge({ ollamaUrl: d.ollamaUrl, model: d.modelId, log: d.log }), { model: d.modelId, alerts: d.logAlerts });
 		},
 	},
 	self: {
