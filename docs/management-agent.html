@@ -1,0 +1,1324 @@
+<!doctype html>
+<!--
+  management-agent.html: an interactive technical explainer for the vmh000 management agent
+  (projects/management-agent), with the emphasis on its security model and its automation.
+
+  Built 2026-11-30 from the as-built records (PHASE5.md, PHASE7.md, PHASE8.md "As built" and "Honest limits")
+  and the code (broker.ts, webauthn.ts, guard.ts, autopilot.ts, agent/src/main.ts, writes.ts, duties.ts,
+  compose.yaml, Dockerfile). Style: the owner's Intersect design system, tokens inlined below.
+
+  Self-contained on purpose: open it straight from disk (file://). No network fetches; the fonts and images load
+  by relative path from docs/fonts and docs/images. No IP address appears anywhere in this page or its captures
+  (the owner keeps addresses out of documents that may be pushed; screenshots show them masked as x.x.x.x).
+  Code excerpts are abridged where noted, so they carry no addresses.
+-->
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vmh000 management agent: how it works and how it is kept safe</title>
+<meta name="description" content="An interactive explainer of the vmh000 management agent: Docker, pi-durable, the credential broker, Touch ID approvals, sandboxes, the guard and the autopilot.">
+<style>
+/* ---- fonts: local copies of the OFL variable fonts (docs/fonts), so the page renders offline ---- */
+@font-face { font-family: "Instrument Sans"; src: url("fonts/InstrumentSans.ttf") format("truetype"); font-weight: 400 700; font-stretch: 75% 100%; font-display: swap; }
+@font-face { font-family: "JetBrains Mono"; src: url("fonts/JetBrainsMono.ttf") format("truetype"); font-weight: 100 800; font-display: swap; }
+:root { --font-sans: "Instrument Sans", "Helvetica Neue", Arial, sans-serif; --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+/* ---- Intersect tokens: colors.css (verbatim values) ---- */
+:root {
+  --grey-0:#FFFFFF; --grey-50:#F4F4F4; --grey-100:#E8E8E8; --grey-150:#DEDEDE; --grey-200:#D2D2D2; --grey-300:#B8B8B8; --grey-400:#8D8D8D; --grey-500:#666666; --grey-600:#4A4A4A; --grey-700:#2E2E2E; --grey-800:#1E1E1E; --grey-850:#161616; --grey-900:#0F0F0F; --grey-950:#0A0A0A;
+  --lime-300:#E2F56B; --lime-400:#D3EE3E; --lime-500:#C4E817; --lime-600:#A3C40F; --lime-700:#7E980C; --lime-800:#5B6E09;
+  --syn-teal-light:#0F766E; --syn-teal-dark:#75D1C4; --syn-blue-light:#2F5FD0; --syn-blue-dark:#6E9CF1; --syn-purple-light:#6D3FB0; --syn-purple-dark:#9372C9; --syn-amber-light:#A65E00; --syn-amber-dark:#FEC97D; --syn-rose-light:#B3213A; --syn-rose-dark:#F07178;
+  color-scheme: light;
+  --canvas:var(--grey-100); --surface:#EFEFEF; --surface-strong:var(--grey-150); --frame:#DCDCDC; --inset:#DEDEDE; --on-card:var(--grey-0);
+  --ink:var(--grey-800); --ink-2:var(--grey-600); --muted:var(--grey-500); --faint:var(--grey-400); --on-ink:#EAEAEA;
+  --hairline:rgba(30,30,30,0.27); --hairline-soft:rgba(30,30,30,0.12); --chip:rgba(30,30,30,0.067);
+  --accent:var(--lime-500); --accent-hover:var(--lime-400); --accent-press:var(--lime-600); --accent-text:var(--lime-800); --on-accent:var(--grey-800); --accent-wash:rgba(196,232,23,0.22);
+  --success:#2F7A3E; --warning:#A65E00; --error:#C9203A; --info:#2F5FD0;
+  --syn-teal:var(--syn-teal-light); --syn-blue:var(--syn-blue-light); --syn-purple:var(--syn-purple-light); --syn-amber:var(--syn-amber-light); --syn-rose:var(--syn-rose-light); --syn-comment:var(--grey-500);
+  --node-fill:#D8DCE0; --live:#D4711F; --overlay:rgba(0,0,0,0.6); --shadow-media:0 8px 24px rgba(0,0,0,0.10); --focus:var(--lime-600);
+}
+[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas:var(--grey-950); --surface:#141414; --surface-strong:#1C1C1C; --frame:#202020; --inset:var(--grey-900); --on-card:var(--grey-850);
+  --ink:#E6E6E6; --ink-2:#B4B4B4; --muted:#8E8E8E; --faint:#5C5C5C; --on-ink:var(--grey-950);
+  --hairline:rgba(230,230,230,0.22); --hairline-soft:rgba(230,230,230,0.10); --chip:rgba(230,230,230,0.07);
+  --accent:var(--lime-500); --accent-hover:var(--lime-300); --accent-press:var(--lime-600); --accent-text:var(--lime-500); --on-accent:var(--grey-950); --accent-wash:rgba(196,232,23,0.14);
+  --success:#6ACB7A; --warning:#FEC97D; --error:#EF5350; --info:#6E9CF1;
+  --syn-teal:var(--syn-teal-dark); --syn-blue:var(--syn-blue-dark); --syn-purple:var(--syn-purple-dark); --syn-amber:var(--syn-amber-dark); --syn-rose:var(--syn-rose-dark); --syn-comment:#5C5C5C;
+  --node-fill:#2A3038; --live:#F0862E; --overlay:rgba(0,0,0,0.7); --shadow-media:0 8px 24px rgba(0,0,0,0.5); --focus:var(--lime-500);
+}
+/* ---- typography.css + spacing.css ---- */
+:root {
+  --display-xl-size:clamp(44px,7vw,92px); --display-lg-size:56px; --display-md-size:36px; --title-lg-size:28px; --title-md-size:22px; --title-sm-size:17px;
+  --body-lg-size:18px; --body-md-size:16px; --body-sm-size:14px; --label-size:12px; --mono-sm-size:12px; --mono-md-size:14px;
+  --sp-1:4px; --sp-2:8px; --sp-3:12px; --sp-4:16px; --sp-5:24px; --sp-6:32px; --sp-7:48px; --sp-8:64px; --sp-9:96px; --section:var(--sp-9); --nav-h:56px;
+  --r-xs:2px; --r-sm:3px; --r-md:4px; --r-lg:8px; --r-full:999px;
+  --rule:1px solid var(--hairline); --rule-soft:1px solid var(--hairline-soft);
+  --measure:68ch; --content-max:1280px; --gutter:clamp(20px,4vw,64px);
+  --row-h:40px; --control-h:36px; --cell-py:12px; --cell-px:12px;
+  --ease:cubic-bezier(0.2,0,0,1); --dur-1:120ms; --dur-2:200ms; --dur-3:320ms;
+}
+/* ---- base.css ---- */
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;scroll-behavior:smooth;scroll-padding-top:calc(var(--nav-h) + 16px)}
+body{margin:0;background:var(--canvas);color:var(--ink);font-family:var(--font-sans);font-size:var(--body-md-size);line-height:1.5;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
+a{color:var(--ink);text-decoration:underline;text-decoration-color:var(--hairline);text-underline-offset:3px}
+a:hover{text-decoration-color:var(--ink)}
+::selection{background:var(--accent);color:var(--on-accent)}
+:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+img,svg{display:block;max-width:100%}
+code,kbd,pre{font-family:var(--font-mono)}
+h1,h2,h3,h4,p,ul,ol,figure,blockquote{margin:0}
+button,input,select{font:inherit;color:inherit}
+table{border-collapse:collapse}
+.display-xl{font-size:var(--display-xl-size);line-height:.94;letter-spacing:-.045em;font-weight:400;text-wrap:balance}
+.display-md{font-size:var(--display-md-size);line-height:1.05;letter-spacing:-.035em;font-weight:400;text-wrap:balance}
+.title-md{font-size:var(--title-md-size);line-height:1.15;letter-spacing:-.015em;font-weight:500}
+.title-sm{font-size:var(--title-sm-size);line-height:1.25;font-weight:600}
+.body-lg{font-size:var(--body-lg-size);line-height:1.4;letter-spacing:-.008em;text-wrap:pretty}
+.body-sm{font-size:var(--body-sm-size);line-height:1.5}
+.label{font-family:var(--font-mono);font-size:var(--label-size);line-height:1.2;letter-spacing:.06em;text-transform:uppercase;font-weight:500}
+.mono-sm{font-family:var(--font-mono);font-size:var(--mono-sm-size);line-height:1.3;letter-spacing:-.01em}
+.muted{color:var(--muted)} .ink-2{color:var(--ink-2)}
+/* ---- components.css (the classes this page uses) ---- */
+.section-label{display:flex;align-items:center;gap:var(--sp-3);color:var(--muted);font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;font-weight:500;line-height:1.2}
+.section-label::before{content:"|"}
+.section-label::after{content:"";flex:1;border-top:var(--rule)}
+.section-label.accent{color:var(--accent-text)}
+.mark{position:relative}
+.mark::before,.mark::after{content:"+";position:absolute;color:var(--faint);font-family:var(--font-mono);font-size:12px;line-height:1}
+.mark::before{top:-7px;left:-5px}.mark::after{top:-7px;right:-5px}
+.meta-row{display:grid;grid-template-columns:minmax(96px,1fr) 2fr;gap:var(--sp-3);padding:var(--sp-2) 0;border-bottom:var(--rule);align-items:baseline}
+.meta-row dt{font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:500}
+.meta-row dd{margin:0;font-family:var(--font-mono);font-size:var(--mono-sm-size)}
+.tag{display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border:var(--rule);border-radius:var(--r-xs);font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;font-weight:500;white-space:nowrap}
+.tag.accent{border-color:var(--accent);color:var(--accent-text)}
+.tag.filled{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.tag.live{border-color:var(--live);color:var(--live)}
+.btn{display:inline-flex;align-items:center;justify-content:flex-start;gap:var(--sp-2);height:var(--control-h);padding:0 var(--sp-4);border:var(--rule);border-radius:var(--r-sm);background:var(--chip);color:var(--ink);font-family:var(--font-mono);font-size:var(--mono-sm-size);letter-spacing:.02em;text-transform:uppercase;font-weight:500;cursor:pointer;text-decoration:none;transition:background var(--dur-1) var(--ease),border-color var(--dur-1) var(--ease)}
+.btn:hover{border-color:var(--ink)} .btn:active{background:var(--surface-strong)}
+.btn.primary{background:var(--ink);color:var(--on-ink);border-color:var(--ink)}
+.btn.accent{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
+.btn.accent:hover{background:var(--accent-hover)}
+.btn.ghost{background:transparent;border-color:transparent}.btn.ghost:hover{background:var(--chip)}
+.btn.icon{width:var(--control-h);padding:0;justify-content:center}
+.btn[disabled]{opacity:.45;pointer-events:none}
+.btn .kbd{color:var(--muted)} .btn.primary .kbd{color:inherit;opacity:.7}
+.nav{position:sticky;top:0;z-index:20;height:var(--nav-h);display:flex;align-items:center;gap:var(--sp-5);padding:0 var(--gutter);border-bottom:var(--rule);background:var(--canvas)}
+.nav-items{display:flex;gap:2px;flex:1;overflow-x:auto;scrollbar-width:none}
+.nav-item{padding:6px 9px;border-radius:var(--r-md);font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;font-weight:500;text-decoration:none;white-space:nowrap}
+.nav-item:hover{background:var(--chip)} .nav-item.active{background:var(--ink);color:var(--on-ink)}
+.nav-item .kbd{color:var(--muted)} .nav-item.active .kbd{color:inherit;opacity:.7}
+.window{border:var(--rule);border-radius:var(--r-md);background:var(--surface);overflow:hidden}
+.window-bar{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;height:32px;padding:0 var(--sp-3);background:var(--frame);border-bottom:var(--rule);font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:500}
+.window-bar>:last-child{text-align:right}
+.window-body{padding:var(--sp-4)} .window-body.flush{padding:0}
+.figure-caption{display:flex;gap:var(--sp-3);margin-top:var(--sp-3);color:var(--ink-2);font-size:var(--body-sm-size)}
+.figure-caption::before{content:"";width:2px;background:var(--accent);flex:none}
+.code{margin:0;background:var(--inset);border:var(--rule);border-radius:var(--r-md);padding:var(--sp-4);font-family:var(--font-mono);font-size:13px;line-height:1.55;overflow:auto;color:var(--ink);tab-size:2}
+.code .k{color:var(--syn-purple)}.code .f{color:var(--syn-blue)}.code .s{color:var(--syn-teal)}.code .n{color:var(--syn-amber)}.code .c{color:var(--syn-comment);font-style:italic}.code .e{color:var(--syn-rose)}
+.code-title{display:flex;justify-content:space-between;align-items:center;gap:var(--sp-3);font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);padding:4px 4px 4px var(--sp-3);border:var(--rule);border-bottom:0;border-radius:var(--r-md) var(--r-md) 0 0;background:var(--frame)}
+.code-title+.code{border-radius:0 0 var(--r-md) var(--r-md)}
+.code-title .btn{height:24px;padding:0 8px;font-size:11px}
+.table{width:100%;font-size:var(--body-sm-size);font-variant-numeric:tabular-nums lining-nums}
+.table th{text-align:left;font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);font-weight:500;padding:var(--cell-py) var(--cell-px);border-bottom:1px solid var(--ink)}
+.table td{padding:var(--cell-py) var(--cell-px);border-bottom:var(--rule-soft);vertical-align:top}
+.table tr:hover td{background:var(--chip)}
+.table td.mono{font-family:var(--font-mono);font-size:var(--mono-sm-size)}
+.table td.n,.table th.n{text-align:right}
+.stat{display:grid;gap:var(--sp-2);padding:var(--sp-4) 0;border-top:var(--rule)}
+.stat.hot{border-top:2px solid var(--accent)}
+.stat .value{font-size:var(--display-md-size);line-height:1;letter-spacing:-.035em;font-variant-numeric:tabular-nums}
+.stat .delta{font-family:var(--font-mono);font-size:var(--mono-sm-size);color:var(--muted)}
+.callout{display:grid;grid-template-columns:auto 1fr;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4);border:var(--rule);border-radius:var(--r-md);background:var(--surface);font-size:var(--body-sm-size)}
+.callout .label{color:var(--muted);padding-top:3px}
+.callout.note .label{color:var(--info)}.callout.warn .label{color:var(--warning)}.callout.error .label{color:var(--error)}.callout.ok .label{color:var(--success)}
+.seg{display:inline-flex;border:var(--rule);border-radius:var(--r-sm);overflow:hidden;flex-wrap:wrap}
+.seg-opt{padding:0 var(--sp-3);height:var(--control-h);display:inline-flex;align-items:center;font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;font-weight:500;cursor:pointer;border:0;border-right:var(--rule);background:transparent;color:var(--muted)}
+.seg-opt:last-child{border-right:0}.seg-opt:hover{color:var(--ink)}.seg-opt[aria-selected="true"],.seg-opt.active{background:var(--ink);color:var(--on-ink)}
+.poster{background:var(--accent);color:var(--on-accent);padding:var(--sp-2) var(--sp-4);display:inline-block;font-weight:700;letter-spacing:-.04em;line-height:.95}
+.poster-dot{display:inline-block;width:.22em;height:.22em;border-radius:var(--r-full);background:var(--ink);margin-left:.08em}
+.poster .poster-dot{background:var(--on-accent)}
+.grid-paper{background-image:linear-gradient(var(--hairline-soft) 1px,transparent 1px),linear-gradient(90deg,var(--hairline-soft) 1px,transparent 1px);background-size:48px 48px}
+.row{display:flex;gap:var(--sp-3);align-items:center;flex-wrap:wrap}
+.container{max-width:var(--content-max);margin:0 auto;padding:0 var(--gutter)}
+.live-dot{display:inline-block;width:8px;height:8px;border-radius:var(--r-full);background:var(--live)}
+
+/* ================= page layout ================= */
+.brand{font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;font-weight:600;text-decoration:none;white-space:nowrap}
+.brand span{color:var(--accent-text)}
+.hero{padding:var(--sp-8) 0 var(--sp-7);display:grid;gap:var(--sp-5)}
+.hero-grid{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);gap:var(--sp-7);align-items:end}
+.lede{max-width:60ch;color:var(--ink-2)}
+.meta-band{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:0 var(--sp-5);margin-top:var(--sp-5)}
+.meta-band .meta-row{grid-template-columns:1fr;gap:4px}
+section.chapter{padding:var(--section) 0 0}
+.chapter-head{display:grid;gap:var(--sp-4);margin-bottom:var(--sp-6)}
+.chapter-head .num{font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;color:var(--accent-text);text-transform:uppercase}
+.prose{max-width:var(--measure);display:grid;gap:var(--sp-4)}
+.prose p{font-size:17px;line-height:1.55;color:var(--ink)}
+.prose code,.inline-code{font-family:var(--font-mono);font-size:.86em;background:var(--chip);padding:1px 5px;border-radius:var(--r-xs)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:var(--sp-6);align-items:start}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-5)}
+.stats{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:var(--sp-5)}
+.principle{display:grid;gap:var(--sp-3);padding-top:var(--sp-4);border-top:var(--rule)}
+.principle .k{font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;color:var(--muted);text-transform:uppercase}
+.principle p{color:var(--ink-2);font-size:15px}
+.stack{display:grid;gap:var(--sp-4)}
+/* grid children default to min-width:auto, so a long code line would widen its column past the page: let them shrink
+   and scroll inside the code block instead */
+.stack>*,.two>*,.three>*,.hero-grid>*,.arch-wrap>*{min-width:0}
+.list{margin:0;padding:0;list-style:none;display:grid;gap:0}
+.list li{display:grid;grid-template-columns:20px 1fr;gap:var(--sp-2);padding:var(--sp-2) 0;border-bottom:var(--rule-soft);font-size:15px}
+.list li::before{content:"+";font-family:var(--font-mono);color:var(--accent-text)}
+.list li b{font-weight:600}
+figure.fig img{width:100%;height:auto;background:var(--inset)}
+figure.fig .zoom{all:unset;display:block;cursor:zoom-in;width:100%}
+figure.fig .zoom:focus-visible{outline:2px solid var(--focus);outline-offset:-2px}
+.footer{border-top:var(--rule);margin-top:var(--section);padding:var(--sp-7) 0 var(--sp-8);display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--sp-6)}
+.footer p,.footer li{font-size:13px;color:var(--ink-2)}
+.footer ul{margin:var(--sp-3) 0 0;padding:0;list-style:none;display:grid;gap:4px;font-family:var(--font-mono);font-size:12px}
+.kbd-hint{font-family:var(--font-mono);font-size:11px;color:var(--muted)}
+
+/* ---- architecture diagram ---- */
+.arch-wrap{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:var(--sp-5);align-items:start}
+.arch svg{width:100%;height:auto;font-family:var(--font-mono)}
+.arch .grp rect{fill:none;stroke:var(--hairline);stroke-dasharray:4 4}
+.arch .grp text{fill:var(--muted);font-size:10px;letter-spacing:.06em}
+.arch .grp .bg{fill:var(--canvas);stroke:none}
+.arch .node{cursor:pointer;outline:none}
+.arch .node rect.box{fill:var(--node-fill);stroke:var(--ink);stroke-width:1;rx:2;transition:stroke var(--dur-1) var(--ease),fill var(--dur-1) var(--ease)}
+.arch .node.ext rect.box{stroke-dasharray:4 3;stroke:var(--muted)}
+.arch .node.key rect.box{stroke:var(--accent-press)}
+.arch .node .rule{fill:var(--accent)}
+.arch .node text.kind{fill:var(--muted);font-size:9px;letter-spacing:.06em}
+.arch .node text.name{fill:var(--ink);font-family:var(--font-sans);font-size:13px;font-weight:600}
+.arch .node text.sub{fill:var(--ink-2);font-size:10px}
+.arch .node:hover rect.box,.arch .node:focus-visible rect.box{stroke-width:2}
+.arch .node.sel rect.box{stroke:var(--ink);stroke-width:2.5}
+.arch .edge path{fill:none;stroke:var(--ink);stroke-width:1;opacity:.55;transition:opacity var(--dur-2) var(--ease),stroke var(--dur-2) var(--ease)}
+.arch .edge.dash path{stroke-dasharray:4 4}
+.arch .edge text{fill:var(--muted);font-size:9.5px}
+.arch .edge .lbl-bg{fill:var(--canvas)}
+.arch.dimmed .node{opacity:.28;transition:opacity var(--dur-2) var(--ease)}
+.arch.dimmed .edge{opacity:.12;transition:opacity var(--dur-2) var(--ease)}
+.arch.dimmed .node.hl,.arch.dimmed .edge.hl{opacity:1}
+.arch .edge.hl path{stroke:var(--accent-text);stroke-width:2;opacity:1}
+[data-theme="dark"] .arch .edge.hl path{stroke:var(--accent)}
+.arch .node.hl rect.box{stroke:var(--accent-press);stroke-width:2.5}
+.arch .secret-badge{display:none}
+.arch.show-secrets .secret-badge{display:inline}
+.arch .secret-badge circle{fill:var(--accent)}
+.arch .secret-badge text{fill:var(--on-accent);font-size:9px;font-weight:700}
+.arch .tb{display:none}
+.arch.show-trust .tb{display:inline}
+.arch .tb rect{fill:none;stroke:var(--accent-text);stroke-width:1.5;stroke-dasharray:6 4}
+[data-theme="dark"] .arch .tb rect{stroke:var(--accent)}
+.arch .tb text{fill:var(--accent-text);font-size:10px;letter-spacing:.06em}
+[data-theme="dark"] .arch .tb text{fill:var(--accent)}
+.panel{position:sticky;top:calc(var(--nav-h) + 16px);display:grid;gap:var(--sp-3);padding:var(--sp-4);border:var(--rule);border-radius:var(--r-md);background:var(--surface);min-height:300px}
+.panel .kind{font-family:var(--font-mono);font-size:10px;letter-spacing:.06em;color:var(--muted);text-transform:uppercase}
+.panel h3{font-size:22px;font-weight:500;letter-spacing:-.015em;line-height:1.15}
+.panel p{font-size:14px;color:var(--ink-2)}
+.panel dl{margin:0}
+.panel .meta-row{grid-template-columns:96px 1fr}
+.panel .meta-row dd{font-size:11.5px;line-height:1.45}
+.flow-bar{display:grid;grid-template-columns:auto 1fr auto;gap:var(--sp-4);align-items:center;padding:var(--sp-3) var(--sp-4);border:var(--rule);border-radius:var(--r-md);background:var(--surface);margin-top:var(--sp-4)}
+.flow-text{font-size:15px}
+.flow-text .step{font-family:var(--font-mono);font-size:11px;color:var(--muted);letter-spacing:.04em;display:block;margin-bottom:2px}
+.flow-dots{display:flex;gap:4px;margin-top:6px}
+.flow-dots i{width:18px;height:3px;background:var(--hairline);display:block}
+.flow-dots i.on{background:var(--accent)}
+
+/* ---- simulator (pi-durable) ---- */
+.sim{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0;border:var(--rule);border-radius:var(--r-md);overflow:hidden}
+.sim-steps{list-style:none;margin:0;padding:0;border-right:var(--rule)}
+.sim-steps li{display:grid;grid-template-columns:28px 1fr;gap:var(--sp-2);padding:10px var(--sp-4);border-bottom:var(--rule-soft);font-size:14px;color:var(--muted);transition:background var(--dur-2) var(--ease),color var(--dur-2) var(--ease)}
+.sim-steps li .n{font-family:var(--font-mono);font-size:11px;padding-top:2px}
+.sim-steps li.done{color:var(--ink-2)}
+.sim-steps li.cur{color:var(--ink);background:var(--accent-wash)}
+.sim-steps li.crash{color:var(--error)}
+.sim-side{display:grid;grid-template-rows:auto auto 1fr auto;background:var(--surface)}
+.sim-status{display:flex;gap:var(--sp-3);align-items:center;padding:var(--sp-3) var(--sp-4);border-bottom:var(--rule);font-family:var(--font-mono);font-size:12px}
+.proc{display:inline-flex;gap:6px;align-items:center}
+.proc i{width:8px;height:8px;border-radius:50%;background:var(--success);display:inline-block}
+.proc.down i{background:var(--error)}
+.proc.parked i{background:var(--live)}
+.sim-db{padding:var(--sp-3) var(--sp-4)}
+.sim-db pre{margin:0;font-family:var(--font-mono);font-size:12px;line-height:1.55;white-space:pre-wrap;color:var(--ink)}
+.sim-note{padding:var(--sp-3) var(--sp-4);font-size:13.5px;color:var(--ink-2);border-top:var(--rule)}
+.sim-ctl{display:flex;gap:var(--sp-2);flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:var(--rule)}
+
+/* ---- tabs ---- */
+.tabs{display:flex;gap:2px;border-bottom:var(--rule);margin-bottom:var(--sp-5);flex-wrap:wrap}
+.tab{all:unset;cursor:pointer;padding:10px 12px;font-family:var(--font-mono);font-size:var(--label-size);letter-spacing:.06em;text-transform:uppercase;font-weight:500;color:var(--muted);border-bottom:2px solid transparent;margin-bottom:-1px}
+.tab:hover{color:var(--ink)}
+.tab[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--accent)}
+.tab:focus-visible{outline:2px solid var(--focus)}
+.tab .kbd{color:var(--faint)}
+[role="tabpanel"][hidden]{display:none}
+
+/* ---- sequence (approval) ---- */
+.seq svg{width:100%;height:auto;font-family:var(--font-mono)}
+.seq .life text.h{fill:var(--ink);font-size:11px;font-weight:600;letter-spacing:.04em}
+.seq .life text.s{fill:var(--muted);font-size:9.5px}
+.seq .life rect{fill:var(--node-fill);stroke:var(--ink)}
+.seq .life rect.key{stroke:var(--accent-press);stroke-width:2}
+.seq .life line{stroke:var(--hairline);stroke-dasharray:3 4}
+.seq .msg{opacity:.18;transition:opacity var(--dur-2) var(--ease)}
+.seq .msg.on{opacity:1}
+.seq .msg.cur line,.seq .msg.cur path{stroke:var(--accent-text);stroke-width:2}
+[data-theme="dark"] .seq .msg.cur line,[data-theme="dark"] .seq .msg.cur path{stroke:var(--accent)}
+.seq .msg line,.seq .msg path{stroke:var(--ink);stroke-width:1;fill:none}
+.seq .msg.dash line{stroke-dasharray:4 4}
+.seq .msg text{fill:var(--ink);font-size:10.5px}
+.seq .msg .bg{fill:var(--canvas)}
+.seq-explain{min-height:72px;padding:var(--sp-3) var(--sp-4);border-left:2px solid var(--accent);background:var(--surface);font-size:15px}
+.seq-explain b{font-family:var(--font-mono);font-size:11px;letter-spacing:.06em;color:var(--muted);display:block;margin-bottom:4px;font-weight:500;text-transform:uppercase}
+
+/* ---- checklist (isolation gate) ---- */
+.checks{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 var(--sp-5)}
+.checks li{list-style:none;display:grid;grid-template-columns:auto 1fr;gap:var(--sp-2);padding:7px 0;border-bottom:var(--rule-soft);font-size:13.5px}
+.checks ul{margin:0;padding:0}
+.checks .ok{font-family:var(--font-mono);font-size:11px;color:var(--success);padding-top:2px}
+.checks li.hide{display:none}
+
+/* ---- timeline (a day of automation) ---- */
+.day{position:relative;border:var(--rule);border-radius:var(--r-md);background:var(--surface);padding:var(--sp-4) var(--sp-4) var(--sp-3)}
+.day-lanes{display:grid;gap:10px}
+.lane{display:grid;grid-template-columns:150px 1fr;gap:var(--sp-3);align-items:center}
+.lane .who{font-family:var(--font-mono);font-size:11px;letter-spacing:.04em;color:var(--ink-2);text-transform:uppercase}
+.track{position:relative;height:22px;border-bottom:var(--rule-soft)}
+.track .tick{position:absolute;top:4px;bottom:4px;width:1px;background:var(--ink);opacity:.45}
+.track .ev{all:unset;position:absolute;top:2px;height:18px;min-width:9px;transform:translateX(-50%);background:var(--accent);border:1px solid var(--accent-press);border-radius:var(--r-xs);cursor:pointer}
+.track .ev:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.track .ev.muted{background:var(--node-fill);border-color:var(--ink)}
+.track .band{position:absolute;top:6px;bottom:6px;left:0;right:0;background:repeating-linear-gradient(90deg,var(--ink) 0 1px,transparent 1px 6px);opacity:.35}
+.hours{display:grid;grid-template-columns:150px 1fr;gap:var(--sp-3);margin-top:6px}
+.hours .h{position:relative;height:14px}
+.hours .h span{position:absolute;transform:translateX(-50%);font-family:var(--font-mono);font-size:10px;color:var(--muted)}
+.day-info{margin-top:var(--sp-3);min-height:44px;font-size:14px;color:var(--ink-2);padding-top:var(--sp-3);border-top:var(--rule)}
+.day-info b{font-family:var(--font-mono);font-size:11px;letter-spacing:.06em;color:var(--ink);text-transform:uppercase;font-weight:500;margin-right:8px}
+
+/* ---- gallery + lightbox ---- */
+.gallery-stage{display:grid;gap:var(--sp-3)}
+dialog.lightbox{border:var(--rule);border-radius:var(--r-md);padding:0;background:var(--canvas);color:var(--ink);max-width:min(96vw,1600px);width:96vw}
+dialog.lightbox::backdrop{background:var(--overlay)}
+dialog.lightbox img{width:100%;height:auto;max-height:84vh;object-fit:contain;background:var(--inset)}
+dialog.lightbox .window-bar button{all:unset;cursor:pointer;color:var(--ink);font-family:var(--font-mono);font-size:12px;justify-self:end}
+.cap-bar{padding:var(--sp-3) var(--sp-4);font-size:14px;color:var(--ink-2);border-top:var(--rule)}
+
+@media (max-width:1100px){
+  .arch-wrap{grid-template-columns:1fr}.panel{position:static}
+  .stats{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .meta-band{grid-template-columns:repeat(3,minmax(0,1fr))}
+}
+@media (max-width:860px){
+  .hero-grid,.two,.three,.sim,.checks,.footer{grid-template-columns:1fr}
+  .sim-steps{border-right:0;border-bottom:var(--rule)}
+  .lane,.hours{grid-template-columns:90px 1fr}
+  .flow-bar{grid-template-columns:1fr}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
+@media print{.nav,.sim-ctl,.flow-bar .row,.code-title .btn{display:none}}
+</style>
+</head>
+<body>
+
+<header class="nav" role="banner">
+  <a class="brand" href="#top">vmh000<span>.</span>agent</a>
+  <nav class="nav-items" aria-label="Chapters">
+    <a class="nav-item" href="#intent"><span class="kbd">[1]</span> intent</a>
+    <a class="nav-item" href="#architecture"><span class="kbd">[2]</span> architecture</a>
+    <a class="nav-item" href="#docker"><span class="kbd">[3]</span> docker</a>
+    <a class="nav-item" href="#durable"><span class="kbd">[4]</span> pi-durable</a>
+    <a class="nav-item" href="#security"><span class="kbd">[5]</span> security</a>
+    <a class="nav-item" href="#automation"><span class="kbd">[6]</span> automation</a>
+    <a class="nav-item" href="#console"><span class="kbd">[7]</span> console</a>
+    <a class="nav-item" href="#floorplan"><span class="kbd">[8]</span> floorplan</a>
+    <a class="nav-item" href="#limits"><span class="kbd">[9]</span> limits</a>
+  </nav>
+  <button class="btn ghost icon" id="theme-toggle" aria-label="Toggle light and dark theme" title="Toggle theme [T]">◐</button>
+</header>
+
+<main class="container" id="top">
+
+<!-- ================= HERO ================= -->
+<section class="hero mark" aria-labelledby="title">
+  <div class="label" style="color:var(--accent-text)">home lab · xcp-ng 8.3 · an always-on operator with a human hand on every change</div>
+  <div class="hero-grid">
+    <div class="stack">
+      <h1 class="display-xl" id="title"><span class="poster">management agent<span class="poster-dot"></span></span></h1>
+      <p class="body-lg lede">An always-on agent that watches the lab host <b>vmh000</b> and its virtual machines, answers questions about them, investigates every alert, fixes routine faults by itself, and proposes every other change for the owner to approve with Touch ID. It runs locally on a Mac: a Docker container built on <b>pi-durable</b>, a local language model, and a small native <b>broker</b> that is the only part allowed to hold a credential.</p>
+      <div class="row">
+        <span class="tag accent">credentials never leave the keychain</span>
+        <span class="tag">local model only</span>
+        <span class="tag">touch id for every change</span>
+        <span class="tag">survives sigkill</span>
+        <span class="tag">deterministic guard</span>
+      </div>
+    </div>
+    <figure class="fig">
+      <div class="window">
+        <div class="window-bar"><span>[&gt;_]</span><span>[ fig. 0 ]</span><span>illustration</span></div>
+        <div class="window-body flush"><img src="images/agent-doc-hero.png" alt="Line drawing: a fingerprint, a gatekeeper's booth with a keyhole, a container with a circuit-brain glyph and a server rack holding VM blocks, joined by connector lines with one lime path" width="1672" height="941"></div>
+      </div>
+      <figcaption class="figure-caption">An impression, not a diagram: the owner's fingerprint, the gatekeeper, the agent in its container and the host. The wiring as built is in Fig. 1.</figcaption>
+    </figure>
+  </div>
+  <dl class="meta-band">
+    <div class="meta-row"><dt>status</dt><dd>phases 2–8 live</dd></div>
+    <div class="meta-row"><dt>as of</dt><dd>2026.11.30</dd></div>
+    <div class="meta-row"><dt>model</dt><dd>qwen3.6 35b-a3b (mlx)</dd></div>
+    <div class="meta-row"><dt>runtime</dt><dd>docker · launchd</dd></div>
+    <div class="meta-row"><dt>framework</dt><dd>pi-durable 1.7.0</dd></div>
+    <div class="meta-row"><dt>broker self-test</dt><dd>159 checks pass</dd></div>
+  </dl>
+</section>
+
+<!-- ================= 1 INTENT ================= -->
+<section class="chapter" id="intent" aria-labelledby="h-intent">
+  <div class="chapter-head">
+    <div class="section-label">01 · intent</div>
+    <h2 class="display-md" id="h-intent">Take the routine load, never take the keys</h2>
+  </div>
+  <div class="two">
+    <div class="prose">
+      <p>The host runs two long-lived guests (a Windows Server and a RHEL machine that feed Microsoft Sentinel), Xen Orchestra, and a growing number of throwaway <b>sandbox</b> VMs for other AI agents. The owner's brief was to have the agents "reliably take the management and maintenance load" with the owner out of the loop, plus an <b>immediate emergency stop</b> for any VM that goes rogue, under one standing constraint: credentials must never pass to Anthropic, and in practice never to any model.</p>
+      <p>So the design splits judgement from authority. The language model is good at reading state, explaining it and choosing among a short list of actions. It is not trusted to decide whether an action may run. That decision lives in plain, tested code in the broker, and for anything that is not routine, in the owner's finger.</p>
+    </div>
+    <div class="three" style="grid-template-columns:1fr">
+      <div class="principle"><span class="k">principle 1</span><div class="title-sm">The model decides what; the broker decides whether</div><p>Preconditions, quotas, rate limits and the operation lock are checked by deterministic code. Text the model reads can, at worst, make it pick a wrong item from a short, bounded list, which the broker then refuses or parks.</p></div>
+      <div class="principle"><span class="k">principle 2</span><div class="title-sm">Secrets live in one place and are referred to, never passed</div><p>The macOS Keychain is the only store. Only the broker reads it. Tools take references ("console password item for lab-03"), and every reply is scrubbed twice before a model or a person sees it.</p></div>
+      <div class="principle"><span class="k">principle 3</span><div class="title-sm">Every change is a plan; every plan is signed or bounded</div><p>A change is a stored plan with an expiry. It runs only after a passkey signature with user verification, or by an explicit policy (sandbox work inside its quota, six named routine fixes) with daily limits and a circuit breaker.</p></div>
+    </div>
+  </div>
+  <div class="stats" style="margin-top:var(--sp-7)">
+    <div class="stat hot"><span class="label muted">broker self-test</span><span class="value">159</span><span class="delta">checks, all pass</span></div>
+    <div class="stat"><span class="label muted">isolation gate</span><span class="value">21/21</span><span class="delta">run twice, 2026.11.30</span></div>
+    <div class="stat"><span class="label muted">standing duties</span><span class="value">8</span><span class="delta">durable, model-free</span></div>
+    <div class="stat"><span class="label muted">routine runbooks</span><span class="value">6</span><span class="delta">limits + breaker</span></div>
+    <div class="stat"><span class="label muted">guard rules</span><span class="value">5</span><span class="delta">every 30 s</span></div>
+    <div class="stat"><span class="label muted">containment</span><span class="value">16 s</span><span class="delta">probe → pause, live test</span></div>
+  </div>
+</section>
+
+<!-- ================= 2 ARCHITECTURE ================= -->
+<section class="chapter" id="architecture" aria-labelledby="h-arch">
+  <div class="chapter-head">
+    <div class="section-label">02 · architecture</div>
+    <h2 class="display-md" id="h-arch">Three processes on the Mac, one host on the LAN</h2>
+    <p class="body-lg ink-2" style="max-width:72ch">Click any box for what it does and what it is allowed to touch. The switches overlay where the credentials live and where the trust boundaries run; the flows replay three real paths through the system, step by step.</p>
+  </div>
+  <div class="row" style="margin-bottom:var(--sp-4)">
+    <div class="seg" role="group" aria-label="Overlays">
+      <button class="seg-opt" id="ov-secrets" aria-pressed="false">show credentials</button>
+      <button class="seg-opt" id="ov-trust" aria-pressed="false">show trust boundaries</button>
+    </div>
+    <div class="seg" role="group" aria-label="Flows">
+      <button class="seg-opt" data-flow="question">flow: a question</button>
+      <button class="seg-opt" data-flow="change">flow: a change waits for touch id</button>
+      <button class="seg-opt" data-flow="autopilot">flow: the autopilot fixes a fault</button>
+    </div>
+  </div>
+  <div class="arch-wrap">
+    <div>
+      <div class="window">
+        <div class="window-bar"><span>[&gt;_]</span><span>[ fig. 1 ]</span><span>click a box</span></div>
+        <div class="window-body arch" id="arch">
+          <svg viewBox="0 0 1100 640" role="group" aria-label="Architecture diagram of the management agent" id="arch-svg">
+            <defs>
+              <marker id="ah" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L8 4 L0 8z" fill="currentColor"/></marker>
+            </defs>
+            <!-- groups -->
+            <g class="grp"><rect x="160" y="18" width="560" height="604" rx="2"/><rect class="bg" x="172" y="11" width="236" height="14"/><text x="178" y="22">MAC · THE OWNER'S LOGIN SESSION</text></g>
+            <g class="grp"><rect x="182" y="48" width="252" height="300" rx="2"/><rect class="bg" x="192" y="41" width="214" height="14"/><text x="198" y="52">DOCKER · CONTAINER "VMH000-AGENT"</text></g>
+            <g class="grp"><rect x="760" y="18" width="322" height="604" rx="2"/><rect class="bg" x="772" y="11" width="186" height="14"/><text x="778" y="22">VMH000 · XCP-NG 8.3 HOST</text></g>
+            <g class="grp"><rect x="776" y="404" width="290" height="206" rx="2"/><rect class="bg" x="786" y="397" width="196" height="14"/><text x="792" y="408">PRIVATE OWNER NETWORKS</text></g>
+            <!-- trust boundaries (overlay) -->
+            <g class="tb"><rect x="174" y="40" width="268" height="316" rx="3"/><text x="186" y="372">TB1 · HOLDS TWO TOKENS, NO HOST CREDENTIAL</text></g>
+            <g class="tb"><rect x="452" y="188" width="260" height="246" rx="3"/><text x="462" y="203">TB2 · THE ONLY CREDENTIAL HOLDER</text></g>
+            <g class="tb"><rect x="768" y="396" width="306" height="222" rx="3"/><text x="780" y="634">TB3 · UNTRUSTED: OTHER AGENTS LIVE HERE</text></g>
+            <g id="edges"></g>
+            <g id="nodes"></g>
+          </svg>
+        </div>
+      </div>
+      <div class="flow-bar" id="flow-bar" hidden>
+        <div class="label muted" id="flow-name">flow</div>
+        <div class="flow-text" id="flow-text"></div>
+        <div class="row" style="gap:6px">
+          <button class="btn icon" id="flow-prev" aria-label="Previous step">←</button>
+          <button class="btn icon" id="flow-next" aria-label="Next step">→</button>
+          <button class="btn icon" id="flow-close" aria-label="Close the flow">×</button>
+        </div>
+      </div>
+    </div>
+    <aside class="panel" id="panel" aria-live="polite">
+      <span class="kind">select a component</span>
+      <h3>Everything goes through the broker</h3>
+      <p>The container never talks to the host directly. Questions and changes alike become calls to the broker, which validates them, runs one proven script and scrubs the answer. Pick a box on the left to see its role, its inputs and what it may touch.</p>
+      <p class="kbd-hint">tip: the flows above step through real request paths; keys ← → work while a flow is open.</p>
+    </aside>
+  </div>
+</section>
+
+<!-- ================= 3 DOCKER ================= -->
+<section class="chapter" id="docker" aria-labelledby="h-docker">
+  <div class="chapter-head">
+    <div class="section-label">03 · docker</div>
+    <h2 class="display-md" id="h-docker">A container that holds tokens, not keys</h2>
+    <p class="body-lg ink-2" style="max-width:72ch">Docker gives the agent a small, disposable, restartable box. What it deliberately does not get is any credential for the host, Xen Orchestra or the long-lived guests. The two things that need the Mac itself, the Keychain and the GPU, stay native.</p>
+  </div>
+  <div class="two">
+    <div class="stack">
+      <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ why the split ]</span><span></span></div>
+        <div class="window-body flush">
+          <table class="table">
+            <thead><tr><th>part</th><th>where</th><th>why there</th></tr></thead>
+            <tbody>
+              <tr><td>agent</td><td class="mono">docker</td><td>Disposable, restartable, no host credentials; its state is one SQLite file on a named volume.</td></tr>
+              <tr><td>broker</td><td class="mono">launchd, native</td><td>The proven scripts are macOS-bound (zsh, <code class="inline-code">security</code>, <code class="inline-code">hdiutil</code>, launchd); the Keychain stays the only store.</td></tr>
+              <tr><td>model</td><td class="mono">ollama, native</td><td>Docker Desktop's Linux VM has no Metal GPU; a dedicated Ollama on its own loopback port runs the 35B MoE model on the M2 Ultra.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <ul class="list">
+        <li><span><b>Non-root, no capabilities.</b> <code class="inline-code">USER node</code>, <code class="inline-code">cap_drop: [ALL]</code>, <code class="inline-code">no-new-privileges</code>, a 2 GiB memory limit and a tmpfs <code class="inline-code">/tmp</code>.</span></li>
+        <li><span><b>Loopback only.</b> The console and MCP port is published on the Mac's loopback interface, never the LAN (decision D5).</span></li>
+        <li><span><b>Secrets as files, not variables.</b> <code class="inline-code">up.sh</code> reads three items from the Keychain into its own environment; Compose copies them to <code class="inline-code">/run/secrets/*</code> inside the container. They never land in a file in the home folder and <code class="inline-code">docker inspect</code> does not show them.</span></li>
+        <li><span><b>Pinned, script-free install.</b> <code class="inline-code">npm ci --omit=dev --ignore-scripts</code> against pinned 1.7.0 pi packages: nothing in the dependency tree runs an install script.</span></li>
+        <li><span><b>Clean shutdown, self-healing start.</b> tini as PID 1 delivers SIGTERM so the Harness closes cleanly; <code class="inline-code">restart: unless-stopped</code> and a health check bring it back.</span></li>
+        <li><span><b>State on a named volume.</b> <code class="inline-code">vmh000-agent-data</code> holds <code class="inline-code">agent.sqlite</code>; a rebuild or a recreated container keeps every conversation.</span></li>
+      </ul>
+    </div>
+    <div class="stack">
+      <div>
+        <div class="code-title"><span>agent/compose.yaml · abridged</span><button class="btn copy" data-copy="cmp">copy</button></div>
+<pre class="code" id="cmp"><span class="k">name</span>: vmh000-agent
+<span class="k">services</span>:
+  <span class="k">agent</span>:
+    <span class="k">build</span>: .
+    <span class="k">image</span>: <span class="s">vmh000-agent:latest</span>
+    <span class="k">restart</span>: unless-stopped
+    <span class="c"># ports: 8470 published on the Mac's loopback only (D5)</span>
+    <span class="k">environment</span>:
+      <span class="k">OLLAMA_URL</span>: <span class="s">http://host.docker.internal:11435/v1</span>
+      <span class="k">BROKER_URL</span>: <span class="s">http://host.docker.internal:8471</span>
+      <span class="k">APPROVAL_TTL_S</span>: <span class="s">${APPROVAL_TTL_S:-86400}</span>
+    <span class="k">volumes</span>:
+      - agent-data:/data          <span class="c"># SQLite WAL: named volume, not a bind mount</span>
+    <span class="k">secrets</span>: [broker_token, agent_api_token, sandbox_ssh_key]
+    <span class="k">cap_drop</span>: [ALL]
+    <span class="k">security_opt</span>: [<span class="s">"no-new-privileges:true"</span>]
+    <span class="k">tmpfs</span>: [/tmp]
+    <span class="k">mem_limit</span>: <span class="n">2g</span>
+<span class="k">volumes</span>:
+  <span class="k">agent-data</span>: { <span class="k">name</span>: vmh000-agent-data }
+<span class="k">secrets</span>:
+  <span class="k">broker_token</span>:    { <span class="k">environment</span>: BROKER_TOKEN }
+  <span class="k">agent_api_token</span>: { <span class="k">environment</span>: AGENT_API_TOKEN }
+  <span class="k">sandbox_ssh_key</span>: { <span class="k">environment</span>: SANDBOX_SSH_KEY }  <span class="c"># opens sandboxes only</span></pre>
+      </div>
+      <div>
+        <div class="code-title"><span>agent/Dockerfile · abridged</span><button class="btn copy" data-copy="dkf">copy</button></div>
+<pre class="code" id="dkf"><span class="k">FROM</span> node:24-bookworm-slim
+<span class="k">RUN</span> apt-get install -y --no-install-recommends tini ca-certificates openssh-client
+<span class="k">COPY</span> package.json package-lock.json ./
+<span class="k">RUN</span> npm ci --omit=dev --ignore-scripts   <span class="c"># no install scripts from the tree</span>
+<span class="k">COPY</span> src ./src
+<span class="k">COPY</span> web ./web
+<span class="k">RUN</span> mkdir -p /data &amp;&amp; chown node:node /data
+<span class="k">USER</span> node
+<span class="k">ENV</span> AGENT_DB=/data/agent.sqlite PORT=<span class="n">8470</span>
+<span class="k">HEALTHCHECK</span> --interval=30s CMD node -e <span class="s">"fetch('http://localhost:8470/healthz')…"</span>
+<span class="k">ENTRYPOINT</span> [<span class="s">"/usr/bin/tini"</span>, <span class="s">"--"</span>]
+<span class="k">CMD</span> [<span class="s">"node"</span>, <span class="s">"src/main.ts"</span>]   <span class="c"># Node 24 strips the types: no build step</span></pre>
+      </div>
+      <div class="callout note"><span class="label">note</span><div><code class="inline-code">host.docker.internal</code> reaches every service bound to the Mac's loopback, not just the two the agent needs. That is why the broker demands its bearer token on every route, and why the model's Ollama instance is separate from the owner's own.</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 4 PI-DURABLE ================= -->
+<section class="chapter" id="durable" aria-labelledby="h-durable">
+  <div class="chapter-head">
+    <div class="section-label">04 · pi-durable</div>
+    <h2 class="display-md" id="h-durable">Long waits without long-running processes</h2>
+    <p class="body-lg ink-2" style="max-width:72ch">The agent is built on <b>pi-durable</b>, a durable execution harness for agents: conversations, tool calls and background tasks are records in SQLite, and a tool can <i>park</i> with a checkpoint until a time or a signal. That is what lets a change wait a day for the owner's Touch ID while the container is rebuilt underneath it.</p>
+  </div>
+  <div class="two">
+    <div class="prose">
+      <p><b>One Harness, one file.</b> <code>main.ts</code> opens a Harness on <code>/data/agent.sqlite</code> and calls <code>harness.resume()</code>, which picks up whatever the previous process left unfinished: a model turn, a tool call, a sleeping task. The phase 3 gate killed node with SIGKILL in the middle of a health check; the call re-ran after Docker restarted the container and the conversation answered from memory.</p>
+      <p><b>Tools that park.</b> A change tool never changes anything. It files a plan with the broker, keyed by its own task id so a replay finds the same plan, then returns <code>{ kind: "sleep", signals, until, checkpoint }</code>. No process is held while the owner thinks. When the console relays a decision it sends the signal <code>vmh000.approval</code>; the tool wakes and asks the broker what the plan's status really is. The signal's value is never trusted.</p>
+      <p><b>Duties as durable tasks.</b> The eight standing duties are pi-durable tasks that commit a <code>sleeping</code> status with their next run time. A duty that was due while the container was down runs on restart and reports. They call no model at all.</p>
+      <p><b>Bounded context.</b> The MLX runner does not enforce Ollama's context setting, so the agent declares a 64 k context window itself and pi-durable compacts the conversation before it fills.</p>
+    </div>
+    <figure class="fig">
+      <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ fig. 2 ]</span><span>⤢</span></div>
+        <div class="window-body flush"><button class="zoom" data-full="images/agent-doc-approval-console.png" data-cap="A parked tool call: the model called snapshot_create, the broker filed the plan, and the conversation shows 'waiting for your approval' while no process is busy."><img src="images/agent-doc-approval-console.png" alt="The agent console: a conversation whose snapshot_create call is waiting for approval, with the approval card above it" loading="lazy" width="3200" height="2000"></button></div>
+      </div>
+      <figcaption class="figure-caption">A parked call, captured for this page and then denied. The tool is <code class="inline-code">snapshot_create</code>; the card above it is the broker's own summary of the plan, not the model's wording.</figcaption>
+    </figure>
+  </div>
+
+  <div style="margin-top:var(--sp-7)">
+    <div class="section-label" style="margin-bottom:var(--sp-4)">fig. 3 · step through a change, crash included</div>
+    <div class="sim" id="sim">
+      <ol class="sim-steps" id="sim-steps"></ol>
+      <div class="sim-side">
+        <div class="sim-status"><span class="proc" id="sim-proc"><i></i><span>agent process: running</span></span><span class="muted" id="sim-clock">t = 0</span></div>
+        <div class="label muted" style="padding:var(--sp-3) var(--sp-4) 0">task row in agent.sqlite</div>
+        <div class="sim-db"><pre id="sim-db"></pre></div>
+        <div>
+          <div class="sim-note" id="sim-note"></div>
+          <div class="sim-ctl">
+            <button class="btn primary" id="sim-next">next step <span class="kbd">[→]</span></button>
+            <button class="btn" id="sim-crash">sigkill the container</button>
+            <button class="btn ghost" id="sim-reset">reset</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="two" style="margin-top:var(--sp-6)">
+    <div>
+      <div class="code-title"><span>agent/src/writes.ts · react(), abridged</span><button class="btn copy" data-copy="w1">copy</button></div>
+<pre class="code" id="w1"><span class="c">// The broker is the only judge: the signal only wakes the call.</span>
+<span class="k">switch</span> (plan.status) {
+  <span class="k">case</span> <span class="s">"pending"</span>:
+    <span class="k">if</span> (fresh) <span class="k">return</span> { kind: <span class="s">"sleep"</span>,
+      signals: [Approval.<span class="f">key</span>(DECISION_KEY)],
+      until: Date.<span class="f">parse</span>(plan.expires) + <span class="n">5_000</span>,
+      checkpoint: { phase: <span class="s">"approval"</span>, plan_id: plan.id } };
+    <span class="k">return</span> <span class="f">sleep</span>(POLL_PENDING_MS, <span class="s">"approval"</span>);
+  <span class="k">case</span> <span class="s">"approved"</span>:
+    after = <span class="k">await</span> <span class="f">brokerPost</span>(exec, <span class="s">`plans/${plan.id}/execute`</span>, {});
+    <span class="c">// 423 = operation lock held: park and retry, ~30 min</span>
+    <span class="k">return</span> <span class="f">react</span>(after, <span class="k">false</span>, …);
+  <span class="k">case</span> <span class="s">"executing"</span>: <span class="k">return</span> <span class="f">sleep</span>(POLL_JOB_MS, <span class="s">"job"</span>);
+  <span class="k">case</span> <span class="s">"denied"</span>:  <span class="k">return</span> <span class="f">text</span>(<span class="s">"The owner DENIED this … Nothing was changed."</span>);
+  <span class="k">case</span> <span class="s">"expired"</span>: <span class="k">return</span> <span class="f">text</span>(<span class="s">"Nobody approved this in time …"</span>);
+}</pre>
+    </div>
+    <div>
+      <div class="code-title"><span>agent/src/duties.ts · one duty run, abridged</span><button class="btn copy" data-copy="d1">copy</button></div>
+<pre class="code" id="d1"><span class="k">const</span> DutyTask = <span class="f">defineTask</span>({ name: <span class="s">"vmh000.duty"</span>, version: <span class="n">1</span>,
+  phases: { run: <span class="k">async</span> (task, runtime, context) =&gt; {
+    <span class="k">const</span> res = <span class="k">await</span> duty.<span class="f">check</span>(cp.state, deps);   <span class="c">// no model call</span>
+    <span class="k">const</span> next = <span class="f">nextRun</span>(duty, Date.<span class="f">now</span>());
+    <span class="k">await</span> runtime.<span class="f">commit</span>(<span class="k">async</span> (tx) =&gt; {
+      <span class="k">const</span> f = <span class="k">await</span> tx.<span class="f">doc</span>(Feed);                  <span class="c">// Watch feed</span>
+      f.items.<span class="f">push</span>(...events.<span class="f">map</span>(scrubbed));
+      <span class="k">return</span> { status: <span class="s">"sleeping"</span>, until: next,
+               checkpoint: { phase: <span class="s">"run"</span>, state: res.state } };
+    }, context);
+  } } });</pre>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 5 SECURITY ================= -->
+<section class="chapter" id="security" aria-labelledby="h-sec">
+  <div class="chapter-head">
+    <div class="section-label accent">05 · security</div>
+    <h2 class="display-md" id="h-sec">Five layers, each one assuming the one above it failed</h2>
+    <p class="body-lg ink-2" style="max-width:72ch">The model is never the security boundary. Each layer below is enforced by code that does not ask the model's opinion, and each was tested with a live failure, not only a happy path.</p>
+  </div>
+  <div class="tabs" role="tablist" aria-label="Security layers">
+    <button class="tab" role="tab" id="t-sec1" aria-controls="p-sec1" aria-selected="true">secrets <span class="kbd">a</span></button>
+    <button class="tab" role="tab" id="t-sec2" aria-controls="p-sec2" aria-selected="false" tabindex="-1">approvals <span class="kbd">b</span></button>
+    <button class="tab" role="tab" id="t-sec3" aria-controls="p-sec3" aria-selected="false" tabindex="-1">sandboxes <span class="kbd">c</span></button>
+    <button class="tab" role="tab" id="t-sec4" aria-controls="p-sec4" aria-selected="false" tabindex="-1">guard <span class="kbd">d</span></button>
+    <button class="tab" role="tab" id="t-sec5" aria-controls="p-sec5" aria-selected="false" tabindex="-1">workspace <span class="kbd">e</span></button>
+  </div>
+
+  <!-- secrets -->
+  <div role="tabpanel" id="p-sec1" aria-labelledby="t-sec1">
+    <div class="two">
+      <div class="prose">
+        <p><b>One store, one reader.</b> Every credential (host root, Xen Orchestra accounts and token, guest passwords, the iLO, per-VM console passwords) is a generic-password item in the macOS Keychain under one service name. Scripts load them through a single helper, <code>secrets.sh</code>, into a child process's environment and hand them on by stdin, askpass or <code>curl -K -</code>, so a value never appears in an argument list.</p>
+        <p><b>The container gets three tokens, and none of them opens the host.</b> <code>BROKER_TOKEN</code> lets it ask the broker; <code>AGENT_API_TOKEN</code> guards its own API; the sandbox SSH key opens sandbox VMs only, through a restricted jump user. Claude Code reaches the agent over MCP with the API token, and gets back answers that are already scrubbed, never raw broker output.</p>
+        <p><b>Scrubbed twice.</b> The broker redacts the <i>exact values</i> of the Keychain secrets it holds in memory first, then anything <i>shaped</i> like a secret. The agent, which holds no values, repeats the shape pass on every tool result, feed item and log line before a model or a person sees it.</p>
+        <p><b>References, not values.</b> A tool can name "console password item VMCONSOLE_LAB_03"; only the broker creates or reads it.</p>
+      </div>
+      <div class="stack">
+        <div>
+          <div class="code-title"><span>broker/broker.ts · SHAPES, abridged</span><button class="btn copy" data-copy="sh">copy</button></div>
+<pre class="code" id="sh"><span class="c">// Order: exact known values first (most precise), then shapes.</span>
+<span class="k">const</span> SHAPES: [RegExp, string][] = [
+  [<span class="e">/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END …-----/g</span>, <span class="s">"[REDACTED:private-key]"</span>],
+  [<span class="e">/\$(?:1|2[aby]?|5|6|y|gy|7|argon2…)\$[^\s"',;\\]{8,}/g</span>, <span class="s">"[REDACTED:hash]"</span>],
+  [<span class="e">/authenticationToken=[^\s"';,\\]+/gi</span>, <span class="s">"authenticationToken=[REDACTED]"</span>],
+  [<span class="e">/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g</span>, <span class="s">"$1 [REDACTED]"</span>],
+  <span class="c">// JSON fields whose NAME says secret: "password", "xo_token", "apiKey" …</span>
+  [<span class="e">/"([^"\\]*(?:passw(?:or)?d|secret|token|api[_-]?key|…)[^"\\]*)"\s*:\s*"…"/gi</span>, <span class="s">'"$1":"[REDACTED]"'</span>],
+  <span class="c">// KEY=value in logs; lower-case names only with "=", so prose survives</span>
+  [<span class="e">/\b((?:[A-Z0-9_]*_)?(?:PASSWORD|SECRET|TOKEN|API_KEY))\s*[=:]\s*[^\s"',;\\]{4,}/g</span>, <span class="s">"$1=[REDACTED]"</span>],
+];</pre>
+        </div>
+        <div class="callout ok"><span class="label">tested</span><div>The broker self-test plants a secret in every shape and checks that each route returns it redacted, and scans real files for any credential value. A real over-redaction ("agent token: host connected" mangled) was found that way and fixed.</div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- approvals -->
+  <div role="tabpanel" id="p-sec2" aria-labelledby="t-sec2" hidden>
+    <div class="prose" style="margin-bottom:var(--sp-5)">
+      <p><b>The broker is the only judge of an approval.</b> Holding a token lets a caller <i>propose</i> a change and <i>relay</i> a decision, never make one. A write runs only for a stored plan that a registered passkey signed with user verification, which on this Mac means Touch ID. There is no approve tool on the MCP endpoint or the command line: in the phase 6 gate, approving a plan with both Keychain tokens and a forged assertion was refused at the agent and at the broker.</p>
+    </div>
+    <div class="window seq">
+      <div class="window-bar"><span>[&gt;_]</span><span>[ fig. 4 · a change, from proposal to record ]</span><span id="seq-count">1 / 9</span></div>
+      <div class="window-body">
+        <svg viewBox="0 0 1100 470" id="seq-svg" role="img" aria-label="Sequence diagram of an approval"></svg>
+      </div>
+      <div class="cap-bar row" style="justify-content:space-between">
+        <div class="seq-explain" id="seq-explain" style="flex:1"></div>
+        <div class="row" style="gap:6px">
+          <button class="btn icon" id="seq-prev" aria-label="Previous message">←</button>
+          <button class="btn primary" id="seq-next">next</button>
+          <button class="btn ghost" id="seq-all">show all</button>
+        </div>
+      </div>
+    </div>
+    <div class="two" style="margin-top:var(--sp-6)">
+      <div class="stack">
+        <div class="section-label">what the broker checks in an assertion</div>
+        <ul class="list">
+          <li><span><b>Challenge:</b> made by the broker, single use, bound to one purpose (this plan id and "approve"), expires after 2 minutes.</span></li>
+          <li><span><b>Client data:</b> type <code class="inline-code">webauthn.get</code>, origin exactly the console's <code class="inline-code">http://localhost:8470</code>, no cross-origin ceremony.</span></li>
+          <li><span><b>Authenticator data:</b> RP ID hash of <code class="inline-code">localhost</code>; user-presence AND user-verification flags set.</span></li>
+          <li><span><b>Signature:</b> ES256 or RS256 by a registered credential. The counter is not relied on (passkeys often report 0).</span></li>
+          <li><span><b>Then the plan:</b> pending, unexpired, not yet run. An approval is for now: it must start within 45 minutes or it lapses, and it can be withdrawn until then.</span></li>
+          <li><span><b>Trust on first use:</b> the owner registered first; every later passkey needs an assertion from an existing one. Tests use a scratch store, so a test key can never become the trust anchor.</span></li>
+        </ul>
+        <div>
+          <div class="code-title"><span>broker/webauthn.ts · abridged</span><button class="btn copy" data-copy="wa">copy</button></div>
+<pre class="code" id="wa"><span class="k">if</span> (cd.origin !== ORIGIN) <span class="k">throw new</span> <span class="f">WebAuthnError</span>(<span class="s">`wrong origin`</span>);
+<span class="k">if</span> (cd.crossOrigin === <span class="k">true</span>) <span class="k">throw new</span> <span class="f">WebAuthnError</span>(<span class="s">"cross-origin ceremony refused"</span>);
+<span class="k">const</span> entry = challenges.<span class="f">get</span>(cd.challenge);
+challenges.<span class="f">delete</span>(cd.challenge);          <span class="c">// single use, whatever the outcome</span>
+<span class="k">if</span> (!entry || entry.expires &lt; Date.<span class="f">now</span>()) <span class="k">throw</span> …(<span class="s">"unknown, used or expired challenge"</span>);
+<span class="k">if</span> (entry.purpose !== purpose) <span class="k">throw</span> …(<span class="s">"challenge was issued for something else"</span>);
+<span class="k">const</span> flags = authData[<span class="n">32</span>];
+<span class="k">if</span> (!(flags &amp; <span class="n">0x01</span>)) <span class="k">throw</span> …(<span class="s">"user presence flag not set"</span>);
+<span class="k">if</span> (!(flags &amp; <span class="n">0x04</span>)) <span class="k">throw</span> …(<span class="s">"user verification flag not set (Touch ID / PIN required)"</span>);</pre>
+        </div>
+      </div>
+      <div class="stack">
+        <div class="section-label">the card the owner sees</div>
+        <div class="row"><div class="seg" role="group" aria-label="Card theme"><button class="seg-opt active" data-card="dark" aria-pressed="true">dark</button><button class="seg-opt" data-card="light" aria-pressed="false">light</button></div></div>
+        <figure class="fig">
+          <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ fig. 5 ]</span><span>⤢</span></div>
+            <div class="window-body flush"><button class="zoom" id="card-zoom" data-full="images/agent-doc-approval-card-dark.png" data-cap="The approval card: the broker's summary, the resolved target (VM name and uuid), the plan id, Approve with Touch ID, Deny, and the expiry."><img id="card-img" src="images/agent-doc-approval-card-dark.png" alt="Approval card for 'Snapshot rhel-01 as docs-demo' with Approve with Touch ID and Deny buttons" loading="lazy"></button></div>
+          </div>
+          <figcaption class="figure-caption">The broker resolved the request to an exact VM uuid before asking. This plan was filed for this page and denied from the command line a minute later; nothing changed.</figcaption>
+        </figure>
+        <div class="callout warn"><span class="label">limit</span><div>Tamper-evident, not tamper-proof: the passkey store, the broker's code and the scripts are files the owner's macOS user can write, and so can anything running as that user, Claude Code included. The guarantee is that the local model and anything holding only the tokens cannot change the host without Touch ID, and that a registration or code change leaves a trace (the log, the console's credential list, git). A dedicated agent user and keychain is the planned next step.</div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- sandboxes -->
+  <div role="tabpanel" id="p-sec3" aria-labelledby="t-sec3" hidden>
+    <div class="two">
+      <div class="prose">
+        <p><b>One private network per owner.</b> In the agent, the owner of a sandbox is the name of the conversation that made it. Each owner gets its own XCP-ng network with no physical interface, so sandboxes of different owners share no segment at all. Their only way out is the VM <b>agent-gw</b>, which has one NIC per owner network and serves each its own private subnet.</p>
+        <p><b>Fail-closed egress.</b> agent-gw answers DNS only for an allow-list (OS mirrors, GitHub, PyPI, npm, Hugging Face); everything else resolves to nothing. A small service turns each allowed answer into an nftables set entry with a one-hour expiry, and forwarding allows only that set, on ports 80 and 443. Every private, link-local and carrier-grade range is dropped, which includes every other owner's subnet. A NIC hot-plugged before the gateway is configured is already restricted.</p>
+        <p><b>One way in.</b> A restricted <code>jump</code> user on agent-gw with the sandbox key, allowed to open TCP 22 on the sandbox DHCP ranges and nothing else. The admin key does not open sandboxes; the sandbox key opens nothing else.</p>
+        <p><b>No owners, no service.</b> When the last owner network is removed, agent-gw goes idle: DNS and DHCP stop and are disabled, and the jump key is removed, rather than running an owner-less config that would listen on the LAN. Idle, coming back from idle, and idle across a reboot were all tested on 2026.11.30.</p>
+        <p><b>Untrusted by definition.</b> Output from inside a sandbox is data, never instructions: other agents live there.</p>
+      </div>
+      <div class="stack">
+        <div>
+          <div class="code-title"><span>agent-gw nftables forward chain · abridged, ranges named</span><button class="btn copy" data-copy="nft">copy</button></div>
+<pre class="code" id="nft"><span class="k">chain</span> forward {
+  <span class="k">type</span> filter hook forward priority <span class="n">0</span>; policy <span class="e">drop</span>;
+  ct state established,related <span class="k">accept</span>
+  <span class="c"># a sandbox network may only send from its own subnet</span>
+  iifname <span class="s">"enX1"</span> ip saddr != <span class="s">$owner1_subnet</span> log prefix <span class="s">"agw-spoof-drop "</span> <span class="e">drop</span>
+  <span class="c"># never to private or link-local ranges: LAN, host, XO, Mac, other owners</span>
+  iifname != <span class="s">$wan</span> ip daddr <span class="s">$private_and_link_local</span> log prefix <span class="s">"agw-lan-drop "</span> <span class="e">drop</span>
+  iifname != <span class="s">$wan</span> oifname <span class="s">$wan</span> ip daddr <span class="s">@allow4</span> tcp dport { <span class="n">80</span>, <span class="n">443</span> } \
+    ct state new log prefix <span class="s">"agw-allow "</span> <span class="k">accept</span>
+  log prefix <span class="s">"agw-drop "</span> <span class="e">drop</span>
+}</pre>
+        </div>
+        <div class="section-label">isolation gate · 21 checks · passed twice</div>
+        <div class="row"><div class="seg" role="group" aria-label="Filter checks"><button class="seg-opt active" data-chk="all" aria-pressed="true">all</button><button class="seg-opt" data-chk="block" aria-pressed="false">must be blocked</button><button class="seg-opt" data-chk="allow" aria-pressed="false">must work</button></div></div>
+        <div class="checks" id="checks"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- guard -->
+  <div role="tabpanel" id="p-sec4" aria-labelledby="t-sec4" hidden>
+    <div class="two">
+      <div class="prose">
+        <p><b>An emergency stop that does not need the model.</b> The guard runs inside the broker every 30 seconds: dom0's per-VM counters, the storage repository's fill rate and agent-gw's kernel log. A finding names one VM and its evidence. It works when the agent, the model or Xen Orchestra is down or misled.</p>
+        <p><b>Attribution by MAC, not address.</b> A sandbox can send from a sibling's address to frame it, so probes and spoofs are attributed by the sending interface and the sender's MAC as XAPI knows it, with snapshots' NICs excluded.</p>
+        <p><b>Pause first.</b> Containment is <code>xe vm-pause</code>: CPU, disk and network stop at once, memory is kept as evidence, and it is fully reversible. A contained VM is tagged, frozen for every automatic action, and released only by the owner with Touch ID. <code>xo</code> is never contained automatically, because the broker, the backups and Xen Orchestra itself depend on it.</p>
+        <p><b>Phased trust.</b> The guard starts in observe mode and reports what it would have done. Each scope switches to act by itself on its date, sandboxes on 2026.12.03 and other VMs (floods and storage only) on 2026.12.10, and only if its observe period produced no would-act finding.</p>
+      </div>
+      <div class="stack">
+        <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ guard rules · as built ]</span><span></span></div>
+          <div class="window-body flush">
+            <table class="table">
+              <thead><tr><th>rule</th><th>signal</th><th class="n">threshold</th><th>scope</th></tr></thead>
+              <tbody>
+                <tr><td class="mono">G1</td><td>probing: distinct private destinations, or spoofed sources, from a sandbox in 5 min</td><td class="n mono">4 dst · 3 spoof</td><td class="mono">sandboxes</td></tr>
+                <tr><td class="mono">G2</td><td>network flood: what a VM sends, sustained for 2 min</td><td class="n mono">40 MiB/s</td><td class="mono">all but xo</td></tr>
+                <tr><td class="mono">G3</td><td>storage attack: SR full within the hour at its 5-min rate, one VM writing most of it</td><td class="n mono">60 min · 60 %</td><td class="mono">all but xo</td></tr>
+                <tr><td class="mono">G4</td><td>host starvation: one VM pins its vCPUs</td><td class="n mono">95 %</td><td class="mono">alert only</td></tr>
+                <tr><td class="mono">G5</td><td>escape attempts at the gateway's own ports or the jump user</td><td class="n mono">5 ports</td><td class="mono">sandboxes</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div class="callout ok"><span class="label">live</span><div>On 2026.11.30 a sandbox probed four private targets on purpose; the guard paused it <b>16 seconds after the probing ended</b>, logged and notified it, and the owner released it with Touch ID. The first attempt failed on unquoted shell arguments, which is why the pause now retries every 30 s, up to five times, and words its log by the result.</div></div>
+        <div class="callout warn"><span class="label">honest</span><div>Only G1 has met real traffic. G2–G5 are tested on synthetic data in the self-test, and their thresholds are starting values: the observe week, which includes patch day, is there to show false positives before any of them acts.</div></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- workspace -->
+  <div role="tabpanel" id="p-sec5" aria-labelledby="t-sec5" hidden>
+    <div class="three">
+      <div class="principle"><span class="k">claude code hook</span><div class="title-sm">secret-guard</div><p>A PreToolUse hook in this repository refuses shell commands that would echo or print secret-looking variables. When it refuses, the logic moves into a script that loads the secret itself. Claude Code never runs a value-printing Keychain read.</p></div>
+      <div class="principle"><span class="k">git</span><div class="title-sm">no addresses in documents</div><p>Every notes file and document that held an IP address is ignored and was removed from the whole git history. A pre-commit hook refuses any staged document (Markdown, text, logs, Word, PDF) that contains one, loopback included. Screenshots mask addresses as x.x.x.x.</p></div>
+      <div class="principle"><span class="k">records</span><div class="title-sm">everything leaves a trace</div><p>The broker appends every plan, decision, runbook and containment to the operations log as "agent"; every state change gets a row with its undo. A cause is labelled "probably" until checked, and a wrong entry is corrected by a new one, never edited away.</p></div>
+    </div>
+    <div class="two" style="margin-top:var(--sp-6)">
+      <div class="prose">
+        <p><b>One operation lock.</b> The agent's plans, the autopilot's runbooks, the monthly patch run and a human session all take the same lock before changing the host, so two of them never change it at once. The guard's emergency pause is the one deliberate exception.</p>
+        <p><b>Switches the model cannot flip back.</b> The guard and the autopilot each have an on/off switch and a mode, settable only on the Mac. Turning automation off leaves monitoring and reports running.</p>
+      </div>
+      <div class="callout note"><span class="label">why so strict</span><div>The owner's words when handing over credentials: "I'll give you credentials, but we will need to make arrangements for them not to be passed to Anthropic on security grounds". Every layer on this page serves that sentence first.</div></div>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 6 AUTOMATION ================= -->
+<section class="chapter" id="automation" aria-labelledby="h-auto">
+  <div class="chapter-head">
+    <div class="section-label">06 · automation</div>
+    <h2 class="display-md" id="h-auto">Watch, investigate, fix the routine, ask for the rest</h2>
+    <p class="body-lg ink-2" style="max-width:72ch">Automation comes in four layers with different trust: duties that only observe, a read-only investigator, a deterministic autopilot with a fixed list of fixes, and a monthly patch run. Hover or tap the marks on the day below to see what runs when.</p>
+  </div>
+  <div class="day" id="day">
+    <div class="day-lanes" id="day-lanes"></div>
+    <div class="hours"><span></span><div class="h" id="day-hours"></div></div>
+    <div class="day-info" id="day-info"><b>select a mark</b>Times are local (Europe/London). Continuous lanes are drawn as hatching.</div>
+  </div>
+
+  <div class="two" style="margin-top:var(--sp-7)">
+    <div class="stack">
+      <div class="section-label">autopilot · six routine fixes, by policy, no touch id</div>
+      <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ runbooks ]</span><span></span></div>
+        <div class="window-body flush">
+          <table class="table">
+            <thead><tr><th>runbook</th><th>only when</th><th class="n">limit</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">start</td><td>a keep-running VM halted by itself (no XO/xe shutdown after its last start), not tagged maintenance or contained; announced, then started after a 10-min grace</td><td class="n mono">3/day/vm</td></tr>
+              <tr><td class="mono">reboot</td><td>its liveness probe passed before and has been silent 15 min, and the host itself is healthy; clean reboot</td><td class="n mono">1/day/vm</td></tr>
+              <tr><td class="mono">service</td><td>a unit is failed AND on that VM's explicit allow-list</td><td class="n mono">3/day/unit</td></tr>
+              <tr><td class="mono">backup</td><td>an XO backup job's last run failed; re-run through its schedule</td><td class="n mono">1/day/job</td></tr>
+              <tr><td class="mono">snapshot</td><td>a snapshot whose uuid the broker itself recorded creating, older than 14 days; never by name</td><td class="n mono">daily</td></tr>
+              <tr><td class="mono">patch</td><td>a VM failed this month's patch run; never xo; the script snapshots first</td><td class="n mono">1/month/vm</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <ul class="list">
+        <li><span><b>Deterministic triggers.</b> Power, tags, address, the last start time and XAPI's audit log of API shutdowns come from dom0; liveness is a direct TCP probe per VM (guest metrics only update on change, so they are not a liveness signal).</span></li>
+        <li><span><b>Do the work and prove it.</b> Each runbook is an internal, policy-approved plan, unreachable over HTTP, run through one script that does the work AND verifies it (probe back, unit active two minutes later, run succeeded).</span></li>
+        <li><span><b>Circuit breaker.</b> Two failures of the same runbook on the same target stop it there until the owner resets it on the Mac.</span></li>
+        <li><span><b>Never by policy:</b> deleting VMs or disks, host, network or storage changes, the xo VM's power, anything not on the list.</span></li>
+      </ul>
+    </div>
+    <div class="stack">
+      <div class="section-label">triage · every alert is investigated, read-only</div>
+      <div class="prose">
+        <p>Each new alert in the Watch feed is sent to a dedicated conversation, <code>triage</code>, which may only read: it is refused every change tool except asking the guard for containment, and it is not an administrator. It gets fixed diagnostics, such as per-VM rates, a fixed read-only command set inside Linux guests (failed units, recent errors, disk and memory, top processes, listening ports) and the guard's and autopilot's state, and it writes a report in four parts: <b>summary, evidence, cause, action</b>.</p>
+        <p>Its first live investigation found a real bug in the autopilot, an old shutdown counted as deliberate. A later one found a genuinely failed service on the RHEL guest.</p>
+      </div>
+      <figure class="fig">
+        <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ fig. 6 ]</span><span>⤢</span></div>
+          <div class="window-body flush"><button class="zoom" data-full="images/agent-doc-watch-false-alarm.png" data-cap="The Watch feed with a triage report that got the cause wrong: the 'unknown devices' were two test sandboxes destroyed minutes after a deliberate probing test."><img src="images/agent-doc-watch-false-alarm.png" alt="The Watch tab: standing duties, and a triage report blaming unauthorised physical hardware" loading="lazy" width="3200" height="2000"></button></div>
+        </div>
+        <figcaption class="figure-caption">Kept on purpose, as a limit: this report blames "rogue physical hardware". There was none. Two test sandboxes were destroyed minutes after a deliberate probing test, so their MACs no longer resolved to a VM and the guard (correctly, alert-only) called the senders unknown. The model reasoned well from evidence that was missing its context. Reports are leads, not verdicts.</figcaption>
+      </figure>
+    </div>
+  </div>
+
+  <div class="two" style="margin-top:var(--sp-7)">
+    <div class="prose">
+      <div class="section-label" style="margin-bottom:var(--sp-3)">monthly patching · pre-authorised by the owner</div>
+      <p>A LaunchAgent starts <code>patch-monthly.sh</code> every day at 03:30; it does real work once a month, on or after the Wednesday after Patch Tuesday, and only after every host health check passes. It patches running Rocky, RHEL, Alma and Arch guests one at a time, then Windows through a SYSTEM scheduled task (Windows Update refuses to install from a remote logon). Each VM gets a snapshot, the update, a clean reboot through Xen Orchestra if needed, checks (failed units, the guest agent, nothing pending, the running kernel, Azure Arc "Connected"), and the snapshot is deleted. The last line is a contract the scheduler parses: <code>PATCH_OK</code> or <code>PATCH_FAILED &lt;reason&gt;</code> with the snapshot kept.</p>
+      <p>Arch upgrades stop when the Arch news has an item newer than the last upgrade; a person reads it first. The nightly backup at 01:00 runs before the patch window, so a patch day always has a fresh backup.</p>
+    </div>
+    <figure class="fig">
+      <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ fig. 7 ]</span><span>⤢</span></div>
+        <div class="window-body flush"><button class="zoom" data-full="images/console-dark-duties.png" data-cap="The standing duties at 18:29 on 2026.11.30, each with its state, last and next run."><img src="images/console-dark-duties.png" alt="Table of standing duties: autopilot, backups, guard, health, patching, sandboxes, self, storage, all OK" loading="lazy" width="1086" height="1150"></button></div>
+      </div>
+      <figcaption class="figure-caption">The eight standing duties. Two lines here are a day behind: the backups duty still counts one job (the broker learnt to list the metadata job at 17:28; the duty's next daily run picks it up) and the sandboxes count predates the rebuilt sandboxes.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ================= 7 CONSOLE ================= -->
+<section class="chapter" id="console" aria-labelledby="h-console">
+  <div class="chapter-head">
+    <div class="section-label">07 · the console</div>
+    <h2 class="display-md" id="h-console">Chat on the left, the truth on the right</h2>
+    <p class="body-lg ink-2" style="max-width:72ch">The web console is served by the agent on the Mac's loopback interface. Sign-in is a one-time code from the command line; changes need the passkey. The panel on the right is drawn from the broker's reads, not from the model's answers. All addresses are masked.</p>
+  </div>
+  <div class="tabs" role="tablist" aria-label="Console views" id="gal-tabs"></div>
+  <div class="gallery-stage">
+    <figure class="fig">
+      <div class="window"><div class="window-bar"><span>[&gt;_]</span><span id="gal-fig">[ fig. 8 ]</span><span>⤢</span></div>
+        <div class="window-body flush"><button class="zoom" id="gal-zoom"><img id="gal-img" alt="" loading="lazy"></button></div>
+      </div>
+      <figcaption class="figure-caption" id="gal-cap"></figcaption>
+    </figure>
+  </div>
+</section>
+
+<!-- ================= 8 FLOORPLAN ================= -->
+<section class="chapter" id="floorplan" aria-labelledby="h-fp">
+  <div class="chapter-head">
+    <div class="section-label">08 · floorplan</div>
+    <h2 class="display-md" id="h-fp">The code base as a map</h2>
+    <p class="body-lg ink-2" style="max-width:72ch">Floorplan is a generated, interactive map of the repository: every subsystem and module with a one-line description, joined by its imports and calls, with guided flows. About 96 files and 8.5 k lines across the console, the agent, the broker and the server toolkit. The map itself stays on the Mac; these are captures of it.</p>
+  </div>
+  <div class="tabs" role="tablist" aria-label="Floorplan views" id="fp-tabs"></div>
+  <figure class="fig">
+    <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ fig. 9 ]</span><span>⤢</span></div>
+      <div class="window-body flush"><button class="zoom" id="fp-zoom"><img id="fp-img" alt="" loading="lazy"></button></div>
+    </div>
+    <figcaption class="figure-caption" id="fp-cap"></figcaption>
+  </figure>
+</section>
+
+<!-- ================= 9 LIMITS ================= -->
+<section class="chapter" id="limits" aria-labelledby="h-limits">
+  <div class="chapter-head">
+    <div class="section-label">09 · honest limits</div>
+    <h2 class="display-md" id="h-limits">What it does not do, and what is not yet proven</h2>
+  </div>
+  <div class="two">
+    <ul class="list">
+      <li><span><b>Same user, same power.</b> Anything running as the owner's macOS user, Claude Code included, can edit the broker, the scripts or the passkey store, and can run the scripts outside any gate. The design makes that visible, not impossible.</span></li>
+      <li><span><b>The hypervisor's view is coarse.</b> A VM that quietly encrypts or deletes data at normal rates looks like ordinary disk and network use. The guard stops floods, storage exhaustion and probing, not slow sabotage inside a guest.</span></li>
+      <li><span><b>Reports are as good as their evidence.</b> Triage has repeated a wrong log line as a cause and has invented physical hardware to explain missing context (Fig. 6). It proposes; deterministic code and the owner decide.</span></li>
+      <li><span><b>Alerts stay on the Mac.</b> Notifications are macOS-only for now; a push channel, with its token in the Keychain, is an open decision.</span></li>
+    </ul>
+    <ul class="list">
+      <li><span><b>Set, not tested:</b> a build or patch job surviving a broker restart under launchd; the Windows patch reboot branch; sandbox destroy through the agent (the script itself has run).</span></li>
+      <li><span><b>Thresholds are starting values.</b> Only G1 met real traffic; G2–G5 act only after a clean observe period that includes patch day.</span></li>
+      <li><span><b>Backups are on the same array.</b> Nightly XO backups guard against mistakes and bad patches, not against losing the host, until the NAS arrives.</span></li>
+      <li><span><b>The model is local and modest.</b> A 35B mixture-of-experts model passed 19 of 20 scripted bake-off tasks; it reports inferences as facts at times. That is acceptable only because it holds no authority.</span></li>
+    </ul>
+  </div>
+</section>
+
+<footer class="footer mark">
+  <div><div class="section-label">sources</div>
+    <ul><li>projects/management-agent/PLAN.md</li><li>PHASE5.md · PHASE7.md · PHASE8.md (as built)</li><li>broker/ · broker.ts · webauthn.ts · guard.ts · autopilot.ts</li><li>agent/ · main.ts · writes.ts · duties.ts · compose.yaml · Dockerfile</li><li>projects/floorplan/architecture.json (flows)</li></ul>
+  </div>
+  <div><div class="section-label">this page</div>
+    <p style="margin-top:var(--sp-3)">Written 2026.11.30. One file, no network requests; images and fonts load from <code class="inline-code">docs/images</code> and <code class="inline-code">docs/fonts</code>. Keys: 1–9 chapters, T theme, ← → inside flows and the simulator, Esc closes an image.</p>
+  </div>
+  <div><div class="section-label">colophon</div>
+    <p style="margin-top:var(--sp-3)">Set in Instrument Sans and JetBrains Mono (both SIL Open Font License) in the Intersect design system. Screenshots by Playwright with every IPv4 address masked before capture.</p>
+  </div>
+</footer>
+</main>
+
+<dialog class="lightbox" id="lightbox" aria-label="Enlarged image">
+  <div class="window-bar"><span>[&gt;_]</span><span id="lb-title">[ image ]</span><button id="lb-close" aria-label="Close">close [esc]</button></div>
+  <img id="lb-img" alt="">
+  <div class="cap-bar" id="lb-cap"></div>
+</dialog>
+
+<script>
+/* management-agent.html behaviour. Plain JS, no dependencies, works from file://.
+   Sections: theme, nav and keys, architecture diagram (+ overlays, flows), simulator, security tabs,
+   approval sequence, isolation checks, day timeline, galleries, lightbox, copy buttons. */
+(() => {
+"use strict";
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const NS = "http://www.w3.org/2000/svg";
+const svgEl = (tag, attrs = {}, parent) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); if (parent) parent.appendChild(e); return e; };
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+/* ---------- theme: stored choice, else the system preference ---------- */
+const root = document.documentElement;
+const stored = (() => { try { return localStorage.getItem("agent-doc-theme"); } catch { return null; } })();
+const setTheme = (t) => { root.dataset.theme = t; try { localStorage.setItem("agent-doc-theme", t); } catch {} syncThemedImages(); };
+function syncThemedImages() { if (typeof gallery !== "undefined") gallery.render(); }
+root.dataset.theme = stored || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+$("#theme-toggle").addEventListener("click", () => setTheme(root.dataset.theme === "dark" ? "light" : "dark"));
+
+/* ---------- nav: scroll spy and number keys ---------- */
+const chapters = ["intent", "architecture", "docker", "durable", "security", "automation", "console", "floorplan", "limits"];
+const navLinks = $$(".nav-item");
+const spy = new IntersectionObserver((entries) => {
+  for (const e of entries) if (e.isIntersecting) navLinks.forEach((a) => a.classList.toggle("active", a.getAttribute("href") === "#" + e.target.id));
+}, { rootMargin: "-45% 0px -50% 0px" });
+chapters.forEach((id) => spy.observe(document.getElementById(id)));
+document.addEventListener("keydown", (ev) => {
+  if (ev.metaKey || ev.ctrlKey || ev.altKey || /INPUT|TEXTAREA/.test(document.activeElement?.tagName ?? "")) return;
+  if ($("#lightbox").open) return;
+  if (/^[1-9]$/.test(ev.key)) { document.getElementById(chapters[Number(ev.key) - 1]).scrollIntoView(); }
+  else if (ev.key === "t" || ev.key === "T") setTheme(root.dataset.theme === "dark" ? "light" : "dark");
+  else if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+    const fwd = ev.key === "ArrowRight";
+    if (flow.active) { flow.go(fwd ? 1 : -1); ev.preventDefault(); }
+    else if (inView($("#sim")) && fwd) { sim.next(); ev.preventDefault(); }
+  } else if (/^[a-e]$/.test(ev.key) && inView($("#security"))) { secTabs.select("abcde".indexOf(ev.key)); }
+});
+const inView = (el) => { const r = el.getBoundingClientRect(); return r.top < innerHeight * 0.7 && r.bottom > innerHeight * 0.3; };
+
+/* ---------- architecture diagram ---------- */
+// Nodes: x, y, w, h in the 1100x640 viewBox. kind/name/sub are drawn; d (detail) feeds the side panel.
+// secret: badge shown with "show credentials" (what this part holds). cls: ext (outside) or key (critical).
+const NODES = {
+  owner:   { x: 18,  y: 70,  w: 128, h: 58, kind: "person", name: "Owner", sub: "browser · touch id", cls: "ext", secret: "passkey",
+             d: { what: "The only person who can approve a change. Uses the console in a browser on the Mac and signs each approval with a passkey (Touch ID).", holds: "A platform passkey in the Mac's secure enclave: the private key never leaves the device.", may: "Approve, deny or withdraw plans; release contained VMs; switch the guard and autopilot on the Mac.", files: "agent/web/ · broker/webauthn.ts" } },
+  claude:  { x: 18,  y: 210, w: 128, h: 58, kind: "client", name: "Claude Code", sub: "mcp over http", cls: "ext", secret: "api token",
+             d: { what: "A coding session on the Mac that can ask the agent questions and request changes through its MCP endpoint, or run the host scripts directly under the operation lock.", holds: "The agent's API token, through a header helper. No host credential reaches the model.", may: "Ask, list approvals, deny. There is no approve tool: approving needs the passkey.", files: "agent/src/mcp.ts · agent/cli.ts" } },
+  console: { x: 200, y: 66,  w: 216, h: 58, kind: "http · mcp · console", name: "Agent API and console", sub: "loopback :8470 · sessions, csrf", secret: "api token",
+             d: { what: "Serves the web console (chat, host panel, VM map, approvals, Watch feed) and the MCP endpoint for Claude Code. Sign-in is a one-time code from the CLI; every approval still needs the passkey.", holds: "AGENT_API_TOKEN as a Compose secret file.", may: "Relay decisions to the broker; it cannot make one.", files: "agent/src/ui.ts · agent/src/mcp.ts · agent/web/" } },
+  harness: { x: 200, y: 150, w: 216, h: 58, kind: "pi-durable", name: "Harness + SQLite", sub: "/data/agent.sqlite · resume()", cls: "key",
+             d: { what: "pi-durable keeps every conversation, tool call and task in one SQLite file on a named volume. resume() continues unfinished work after a crash; tools park with a checkpoint until a time or a signal.", holds: "Transcripts, already scrubbed; no credential values.", may: "Run model turns and tools; compacts the context before 64 k tokens.", files: "agent/src/main.ts" } },
+  tools:   { x: 200, y: 234, w: 216, h: 58, kind: "extensions", name: "Tools · duties · triage", sub: "read · write (parked) · sandbox", secret: "broker token",
+             d: { what: "Typed tools only: read tools (inventory, health, backups, logs, stats), write tools that file a plan and park, sandbox tools bound to the conversation's owner, eight standing duties and the read-only triage conversation.", holds: "BROKER_TOKEN and the sandbox SSH key, as Compose secret files.", may: "Ask the broker; open sandboxes through the jump user. No shell against the host, XO or the guests.", files: "agent/src/skills.ts · writes.ts · duties.ts · sandbox.ts" } },
+  llm:     { x: 476, y: 66,  w: 226, h: 58, kind: "local model", name: "Ollama · qwen3.6 35b", sub: "native, metal · own port", cls: "",
+             d: { what: "A dedicated Ollama instance under launchd, on its own loopback port, running a 35B mixture-of-experts model on the M2 Ultra's GPU. Chosen by the owner and checked in a 20-task bake-off.", holds: "Nothing. It only ever sees scrubbed text.", may: "Choose tools from the list it is given.", files: "llm/local.vmh000.agent-llm.plist · bakeoff/" } },
+  broker:  { x: 476, y: 212, w: 226, h: 74, kind: "native · launchd · :8471", name: "Broker (the gatekeeper)", sub: "verbs · plans · webauthn · scrub\nguard 30 s · autopilot 60 s · lock", cls: "key", secret: "all secrets",
+             d: { what: "The only part that holds credentials. Each verb maps to one proven script or one XO read, with validated arguments. It stores plans, verifies passkey assertions, runs the guard and the autopilot, holds the operation lock and scrubs every reply.", holds: "Loads the Keychain secrets it needs into memory, to use them and to redact their exact values.", may: "Run a write only for an approved plan or an explicit policy; refuses the xo VM and unknown names.", files: "broker/broker.ts · plans.ts · webauthn.ts · guard.ts · autopilot.ts" } },
+  keychain:{ x: 476, y: 326, w: 226, h: 52, kind: "store", name: "macOS Keychain", sub: "one service · one item per secret", cls: "", secret: "every secret",
+             d: { what: "The only credential store: host root, XO accounts and token, guest passwords, iLO, per-VM console passwords, the broker and agent tokens.", holds: "Everything; read only through secrets.sh.", may: "—", files: "xcpng-migration/scripts/secrets.sh" } },
+  toolkit: { x: 476, y: 410, w: 226, h: 58, kind: "zsh scripts", name: "Server toolkit", sub: "xo-api · new-vm · patch · runbook", cls: "",
+             d: { what: "The proven scripts that do the real work: XO REST calls, VM builds from signed cloud images, patching, backups, containment, runbooks. Each ends with a parsable contract line.", holds: "Secrets only inside their own process, loaded through secrets.sh.", may: "Whatever the calling verb allows; state changes under the operation lock.", files: "xcpng-migration/scripts/" } },
+  patch:   { x: 200, y: 410, w: 216, h: 58, kind: "launchd · daily 03:30", name: "Monthly patch run", sub: "patch-monthly.sh", cls: "",
+             d: { what: "Patches the guests once a month after Patch Tuesday, after host health passes, one VM at a time with a snapshot. Skips a day while the operation lock has a live holder.", holds: "Nothing of its own; uses the toolkit.", may: "Guest OS and Azure Arc agent updates (pre-authorised by the owner).", files: "xcpng-migration/scripts/patch-monthly.sh" } },
+  xo:      { x: 790, y: 52,  w: 266, h: 58, kind: "vm · debian 12", name: "Xen Orchestra", sub: "rest api · backups", cls: "",
+             d: { what: "The management application for the host, built from source. Holds the state of every VM and runs the nightly backups.", holds: "Its own accounts; the agent's token is in the Keychain.", may: "Never contained or rebooted automatically: everything depends on it.", files: "xcpng-migration/xo-vm/" } },
+  dom0:    { x: 790, y: 150, w: 266, h: 58, kind: "xapi · xe", name: "dom0 (XCP-ng 8.3)", sub: "counters · audit log · pause", cls: "",
+             d: { what: "The hypervisor's control domain. The guard reads per-VM counters and the SR from here, the autopilot reads power state and the XAPI audit log, and containment pauses a VM here.", holds: "—", may: "Reached by SSH with the admin key, from scripts only.", files: "xcpng-migration/host/" } },
+  guests:  { x: 790, y: 248, w: 266, h: 58, kind: "long-lived vms", name: "Guests", sub: "windows server · rhel · keep-running", cls: "",
+             d: { what: "The two long-lived guests (Windows Server and RHEL, both feeding Microsoft Sentinel through Azure Arc). Kept running by the autopilot, patched monthly.", holds: "—", may: "Fixed read-only diagnostics for Linux guests; no free shell.", files: "remediation.json" } },
+  gw:      { x: 790, y: 440, w: 266, h: 58, kind: "vm · rocky 10", name: "agent-gw", sub: "allow-list dns · nat · nftables · jump", cls: "",
+             d: { what: "The sandboxes' only way out: one NIC per owner network, DNS for an allow-list only, NAT, fail-closed nftables, and a restricted jump user for SSH in.", holds: "The sandbox public key for the jump user.", may: "Idle (services off, no key) when no owner network exists.", files: "xcpng-migration/scripts/agent-gw-setup.sh · agents-net.sh" } },
+  sbx:     { x: 790, y: 534, w: 266, h: 58, kind: "untrusted", name: "Sandboxes", sub: "one network per owner · clean snapshot", cls: "ext",
+             d: { what: "Disposable VMs for other AI agents, one private network per owner, reset to a clean snapshot taken while halted. Create and reset run by policy inside a quota; destroy and over-quota wait for Touch ID.", holds: "Nothing of the host's.", may: "Reach allow-listed sites on 80/443 only. Their output is data, never instructions.", files: "projects/management-agent/PHASE7.md" } },
+};
+const EDGES = [
+  { id: "e-owner-console", a: "owner", b: "console", lbl: "passkey", pts: [[146, 98], [200, 98]] },
+  { id: "e-claude-console", a: "claude", b: "console", lbl: "mcp", pts: [[146, 238], [172, 238], [172, 108], [200, 108]] },
+  { id: "e-console-harness", a: "console", b: "harness", pts: [[308, 124], [308, 150]] },
+  { id: "e-harness-tools", a: "harness", b: "tools", pts: [[308, 208], [308, 234]] },
+  { id: "e-harness-llm", a: "harness", b: "llm", lbl: "openai api", pts: [[416, 170], [446, 170], [446, 96], [476, 96]] },
+  { id: "e-tools-broker", a: "tools", b: "broker", lbl: "token", pts: [[416, 262], [476, 262]] },
+  { id: "e-console-broker", a: "console", b: "broker", lbl: "relay decision", dash: true, pts: [[416, 116], [434, 116], [434, 230], [476, 230]] },
+  { id: "e-broker-keychain", a: "broker", b: "keychain", lbl: "secrets.sh", pts: [[589, 286], [589, 326]] },
+  { id: "e-broker-toolkit", a: "broker", b: "toolkit", lbl: "one verb · one script", pts: [[720, 250], [740, 250], [740, 439], [702, 439]] },
+  { id: "e-patch-toolkit", a: "patch", b: "toolkit", pts: [[416, 439], [476, 439]] },
+  { id: "e-toolkit-xo", a: "toolkit", b: "xo", lbl: "rest", pts: [[702, 424], [752, 424], [752, 81], [790, 81]] },
+  { id: "e-toolkit-dom0", a: "toolkit", b: "dom0", lbl: "ssh · xe", pts: [[702, 432], [760, 432], [760, 179], [790, 179]] },
+  { id: "e-toolkit-guests", a: "toolkit", b: "guests", lbl: "ssh", pts: [[702, 452], [768, 452], [768, 277], [790, 277]] },
+  { id: "e-tools-gw", a: "tools", b: "gw", lbl: "pi-env · sandbox key", dash: true, pts: [[300, 292], [300, 394], [776, 394], [776, 469], [790, 469]] },
+  { id: "e-gw-sbx", a: "gw", b: "sbx", lbl: "jump · tcp 22", dash: true, pts: [[923, 498], [923, 534]] },
+];
+const arch = $("#arch"), gN = $("#nodes"), gE = $("#edges");
+for (const e of EDGES) {
+  const g = svgEl("g", { class: "edge" + (e.dash ? " dash" : ""), id: e.id }, gE);
+  svgEl("path", { d: "M" + e.pts.map((p) => p.join(" ")).join(" L"), "marker-end": "url(#ah)", style: "color:var(--ink)" }, g);
+  if (e.lbl) {
+    const [p, q] = e.pts.length > 2 ? [e.pts[1], e.pts[2]] : [e.pts[0], e.pts[1]];
+    const x = (p[0] + q[0]) / 2, y = (p[1] + q[1]) / 2;
+    const vertical = p[0] === q[0];
+    const tx = vertical ? x + 5 : x - e.lbl.length * 2.6, ty = vertical ? y : y - 4;
+    svgEl("rect", { class: "lbl-bg", x: tx - 2, y: ty - 9, width: e.lbl.length * 5.6 + 4, height: 12 }, g);
+    const t = svgEl("text", { x: tx, y: ty }, g); t.textContent = e.lbl;
+  }
+}
+for (const [id, n] of Object.entries(NODES)) {
+  const g = svgEl("g", { class: "node " + (n.cls || ""), "data-id": id, tabindex: 0, role: "button", "aria-label": n.name + ": details" }, gN);
+  svgEl("rect", { class: "box", x: n.x, y: n.y, width: n.w, height: n.h }, g);
+  if (n.cls === "key") svgEl("rect", { class: "rule", x: n.x, y: n.y, width: 3, height: n.h }, g);
+  const k = svgEl("text", { class: "kind", x: n.x + 10, y: n.y + 15 }, g); k.textContent = n.kind.toUpperCase();
+  const nm = svgEl("text", { class: "name", x: n.x + 10, y: n.y + 32 }, g); nm.textContent = n.name;
+  n.sub.split("\n").forEach((line, i) => { const s = svgEl("text", { class: "sub", x: n.x + 10, y: n.y + 47 + i * 13 }, g); s.textContent = line; });
+  if (n.secret) {
+    const b = svgEl("g", { class: "secret-badge" }, g);
+    const w = n.secret.length * 5.4 + 14;
+    svgEl("rect", { x: n.x + n.w - w - 6, y: n.y - 8, width: w, height: 15, rx: 2, style: "fill:var(--accent)" }, b);
+    const t = svgEl("text", { x: n.x + n.w - w + 1, y: n.y + 3, style: "fill:var(--on-accent);font-size:9px;font-weight:700;letter-spacing:.04em" }, b); t.textContent = n.secret.toUpperCase();
+  }
+  const pick = () => select(id);
+  g.addEventListener("click", pick);
+  g.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); pick(); } });
+}
+function select(id) {
+  const n = NODES[id];
+  $$(".node", gN).forEach((g) => g.classList.toggle("sel", g.dataset.id === id));
+  $("#panel").innerHTML = `<span class="kind">${esc(n.kind)}</span><h3>${esc(n.name)}</h3><p>${esc(n.d.what)}</p>
+    <dl><div class="meta-row"><dt>holds</dt><dd>${esc(n.d.holds)}</dd></div><div class="meta-row"><dt>may</dt><dd>${esc(n.d.may)}</dd></div><div class="meta-row"><dt>code</dt><dd>${esc(n.d.files)}</dd></div></dl>`;
+}
+const toggle = (btn, cls) => btn.addEventListener("click", () => { const on = !arch.classList.contains(cls); arch.classList.toggle(cls, on); btn.setAttribute("aria-pressed", on); btn.classList.toggle("active", on); });
+toggle($("#ov-secrets"), "show-secrets");
+toggle($("#ov-trust"), "show-trust");
+
+/* ---------- flows (from the floorplan's architecture.json, mapped onto Fig. 1) ---------- */
+const FLOWS = {
+  question: { name: "the owner asks a question", steps: [
+    { n: ["owner", "console"], e: ["e-owner-console"], t: "The owner types a question in a conversation." },
+    { n: ["console", "harness"], e: ["e-console-harness"], t: "The agent's web server checks the session and starts a run." },
+    { n: ["harness", "llm"], e: ["e-harness-llm"], t: "The Harness hands the question to the model with its list of tools." },
+    { n: ["llm", "harness"], e: ["e-harness-llm"], t: "The local model decides which tool it needs, for example \"list the VMs\"." },
+    { n: ["harness", "tools"], e: ["e-harness-tools"], t: "The Harness runs the tool the model picked." },
+    { n: ["tools", "broker"], e: ["e-tools-broker"], t: "The read tool calls one broker verb with its bearer token, and scrubs the reply again on the way back." },
+    { n: ["broker", "keychain", "toolkit"], e: ["e-broker-keychain", "e-broker-toolkit"], t: "The broker checks the token, runs the proven script with secrets loaded inside it, and removes anything secret from the answer." },
+    { n: ["toolkit", "xo"], e: ["e-toolkit-xo"], t: "xo-api.sh asks Xen Orchestra, which knows the state of every machine." } ] },
+  change: { name: "a change waits for the owner's touch id", steps: [
+    { n: ["tools"], e: [], t: "The model proposes a change, such as patching a machine; the tool only files a plan and parks." },
+    { n: ["tools", "broker"], e: ["e-tools-broker"], t: "The broker checks the plan, resolves it to an exact VM, refuses the XO machine and anything doubtful, and holds it as pending." },
+    { n: ["console", "broker"], e: ["e-console-broker"], t: "The console's server fetches the waiting plans from the broker, with the broker's own summary." },
+    { n: ["owner", "console"], e: ["e-owner-console"], t: "The plan appears under approvals; the owner approves with Touch ID or denies." },
+    { n: ["console", "broker", "harness"], e: ["e-console-broker", "e-console-harness"], t: "The console relays the passkey signature to the broker and wakes the parked tool with a signal." },
+    { n: ["broker"], e: [], t: "Only the broker judges the signature; once approved it takes the operation lock and runs the job." },
+    { n: ["broker", "toolkit", "guests"], e: ["e-broker-toolkit", "e-toolkit-guests"], t: "The patch script logs in to the machine, updates it, checks it and records the result." } ] },
+  autopilot: { name: "the autopilot fixes a routine fault", steps: [
+    { n: ["broker", "dom0"], e: ["e-broker-toolkit", "e-toolkit-dom0"], t: "Every minute it checks whether a key machine stopped, a backup failed or a snapshot is old: dom0 state plus direct probes." },
+    { n: ["broker", "toolkit"], e: ["e-broker-toolkit"], t: "A due fix runs through runbook.sh under the operation lock, within its daily limits and circuit breaker." },
+    { n: ["toolkit", "guests", "xo"], e: ["e-toolkit-guests", "e-toolkit-xo"], t: "The machine is started, the backup re-run or the snapshot removed, then verified, logged and notified." } ] },
+};
+const flow = {
+  active: null, i: 0,
+  start(key) { this.active = key; this.i = 0; $("#flow-bar").hidden = false; $$("[data-flow]").forEach((b) => b.classList.toggle("active", b.dataset.flow === key)); this.show(); },
+  go(d) { const s = FLOWS[this.active].steps; this.i = Math.max(0, Math.min(s.length - 1, this.i + d)); this.show(); },
+  show() {
+    const f = FLOWS[this.active], s = f.steps[this.i];
+    arch.classList.add("dimmed");
+    $$(".node", gN).forEach((g) => g.classList.toggle("hl", s.n.includes(g.dataset.id)));
+    $$(".edge", gE).forEach((g) => g.classList.toggle("hl", s.e.includes(g.id)));
+    $("#flow-name").textContent = "flow · " + f.name;
+    $("#flow-text").innerHTML = `<span class="step">step ${this.i + 1} of ${f.steps.length}</span>${esc(s.t)}<div class="flow-dots">${f.steps.map((_, j) => `<i class="${j <= this.i ? "on" : ""}"></i>`).join("")}</div>`;
+    $("#flow-prev").disabled = this.i === 0; $("#flow-next").disabled = this.i === f.steps.length - 1;
+    select(s.n[s.n.length - 1]);
+  },
+  stop() { this.active = null; $("#flow-bar").hidden = true; arch.classList.remove("dimmed"); $$(".hl").forEach((e) => e.classList.remove("hl")); $$("[data-flow]").forEach((b) => b.classList.remove("active")); },
+};
+$$("[data-flow]").forEach((b) => b.addEventListener("click", () => flow.active === b.dataset.flow ? flow.stop() : flow.start(b.dataset.flow)));
+$("#flow-prev").addEventListener("click", () => flow.go(-1));
+$("#flow-next").addEventListener("click", () => flow.go(1));
+$("#flow-close").addEventListener("click", () => flow.stop());
+
+/* ---------- pi-durable simulator: one write tool call, with an optional crash ---------- */
+// Each step: the visible text, the task row as stored, the process state and a note. A crash can be injected
+// at any step; the next "step" is then the restart, which resumes from the stored row.
+const SIM = [
+  { t: "The model calls snapshot_create { vm: \"rhel-01\" }", row: { task: 620, tool: "snapshot_create", status: "running", checkpoint: null }, p: "run", note: "A tool call is a task row before any code runs, so a crash from here on is recoverable." },
+  { t: "The tool files a plan: POST /v1/plans, key agent-task-620", row: { task: 620, status: "running", checkpoint: null, broker: "plan p-… pending (key agent-task-620)" }, p: "run", note: "The key is the task id. A replayed call after a crash finds the SAME plan instead of filing a second one." },
+  { t: "It parks: { kind: \"sleep\", signals: [vmh000.approval/decision], until: expiry }", row: { task: 620, status: "sleeping", until: "expiry + 5 s", signals: ["vmh000.approval/decision"], checkpoint: { phase: "approval", plan_id: "p-…" } }, p: "parked", note: "No process is held. The conversation shows 'waiting for your approval'; new messages queue until the owner decides." },
+  { t: "The owner approves with Touch ID; the broker verifies the assertion", row: { task: 620, status: "sleeping", checkpoint: { phase: "approval", plan_id: "p-…" }, broker: "plan p-… approved (passkey, UV)" }, p: "parked", note: "The decision is recorded at the broker, not in the agent." },
+  { t: "The console sends the signal; the tool wakes and asks the broker for the status", row: { task: 620, status: "running", checkpoint: { phase: "approval", plan_id: "p-…" } }, p: "run", note: "The signal's value is never trusted: a forged 'approved' meets a broker that still says pending." },
+  { t: "Approved → POST /v1/plans/p-…/execute (takes the operation lock)", row: { task: 620, status: "running", checkpoint: { phase: "approved", plan_id: "p-…" }, broker: "executing · ops.lock held" }, p: "run", note: "Execute is idempotent: running it again returns the same job, never a second run (replay: \"safe\")." },
+  { t: "Done: the tool returns what happened; the broker logs it as \"agent\"", row: { task: 620, status: "completed", result: "Done: Snapshot rhel-01 …" }, p: "run", note: "Every plan, decision and execution is appended to the operations log." },
+];
+const sim = {
+  i: 0, crashed: false, t: 0,
+  render() {
+    $("#sim-steps").innerHTML = SIM.map((s, j) => `<li class="${j < this.i ? "done" : j === this.i ? (this.crashed ? "cur crash" : "cur") : ""}"><span class="n">${String(j + 1).padStart(2, "0")}</span><span>${esc(s.t)}</span></li>`).join("");
+    const s = SIM[this.i];
+    const proc = $("#sim-proc");
+    proc.className = "proc" + (this.crashed ? " down" : s.p === "parked" ? " parked" : "");
+    proc.lastElementChild.textContent = this.crashed ? "agent process: killed (SIGKILL)" : s.p === "parked" ? "agent process: idle, call parked" : "agent process: running";
+    $("#sim-db").textContent = JSON.stringify(s.row, null, 2);
+    $("#sim-note").textContent = this.crashed ? "Killed mid-step. Docker restarts the container; main.ts calls harness.resume(), which reloads this exact row and re-enters the tool with its checkpoint. Press next." : s.note;
+    $("#sim-clock").textContent = `step ${this.i + 1} / ${SIM.length}`;
+    $("#sim-next").firstChild.textContent = this.crashed ? "restart and resume " : this.i === SIM.length - 1 ? "finished " : "next step ";
+    $("#sim-next").disabled = !this.crashed && this.i === SIM.length - 1;
+    $("#sim-crash").disabled = this.crashed || this.i === SIM.length - 1;
+  },
+  next() { if (this.crashed) { this.crashed = false; } else if (this.i < SIM.length - 1) this.i++; this.render(); },
+  crash() { this.crashed = true; this.render(); },
+  reset() { this.i = 0; this.crashed = false; this.render(); },
+};
+$("#sim-next").addEventListener("click", () => sim.next());
+$("#sim-crash").addEventListener("click", () => sim.crash());
+$("#sim-reset").addEventListener("click", () => sim.reset());
+sim.render();
+
+/* ---------- tabs (security; also reused by the galleries) ---------- */
+function tabset(tabs, panels, onSelect) {
+  const api = { select(i) { tabs.forEach((t, j) => { t.setAttribute("aria-selected", j === i); t.tabIndex = j === i ? 0 : -1; if (panels) panels[j].hidden = j !== i; }); onSelect?.(i); } };
+  tabs.forEach((t, i) => {
+    t.addEventListener("click", () => api.select(i));
+    t.addEventListener("keydown", (ev) => { if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") { ev.stopPropagation(); ev.preventDefault(); const j = (i + (ev.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length; api.select(j); tabs[j].focus(); } });
+  });
+  return api;
+}
+const secTabs = tabset($$("#security [role=tab]"), $$("#security [role=tabpanel]"));
+
+/* ---------- approval sequence diagram ---------- */
+const LIVES = [
+  { id: "model", h: "MODEL", s: "local llm" }, { id: "tool", h: "WRITE TOOL", s: "pi-durable, parks" }, { id: "broker", h: "BROKER", s: "plans · webauthn", key: true },
+  { id: "console", h: "CONSOLE", s: "agent :8470" }, { id: "owner", h: "OWNER", s: "browser · touch id" }, { id: "host", h: "HOST", s: "script · xo · lock" },
+];
+const LX = (id) => 90 + LIVES.findIndex((l) => l.id === id) * 184;
+const MSGS = [
+  { a: "model", b: "tool", m: "snapshot_create { vm }", x: "The model picks a write tool. The tool changes nothing by itself." },
+  { a: "tool", b: "broker", m: "POST /plans { verb, args, key }", x: "The broker validates the arguments, resolves the VM to its uuid and power state, refuses xo and unknown names, and stores a plan with an expiry (24 h)." },
+  { a: "broker", b: "tool", m: "plan · pending", dash: true, x: "The tool parks on the signal vmh000.approval until the expiry. No process is held." },
+  { a: "console", b: "broker", m: "GET /plans", x: "The console lists waiting plans with the BROKER's summary, never the model's wording." },
+  { a: "owner", b: "console", m: "approve", x: "The owner presses Approve with Touch ID. Deny needs no passkey: denying is always safe." },
+  { a: "broker", b: "owner", m: "challenge (plan, \"approve\") · 2 min", dash: true, x: "The broker issues a single-use challenge bound to this plan and this purpose." },
+  { a: "owner", b: "broker", m: "assertion · UP + UV · origin", x: "navigator.credentials.get with userVerification required. The broker checks origin, RP ID hash, flags and signature, then marks the plan approved." },
+  { a: "console", b: "tool", m: "signal vmh000.approval", dash: true, x: "The console wakes the parked tool. The tool asks the broker for the plan's real status; the signal is only an alarm clock." },
+  { a: "tool", b: "host", m: "POST /plans/:id/execute → lock → script", x: "Approved, unexpired, not yet run: the broker takes the operation lock, runs the proven script or XO action as a job, releases the lock, and appends it all to the operations log." },
+];
+const seqSvg = $("#seq-svg");
+LIVES.forEach((l) => {
+  const g = svgEl("g", { class: "life" }, seqSvg), x = LX(l.id);
+  svgEl("rect", { x: x - 72, y: 10, width: 144, height: 42, rx: 2, class: l.key ? "key" : "" }, g);
+  const h = svgEl("text", { class: "h", x: x - 62, y: 28 }, g); h.textContent = l.h;
+  const s = svgEl("text", { class: "s", x: x - 62, y: 43 }, g); s.textContent = l.s;
+  svgEl("line", { x1: x, y1: 52, x2: x, y2: 462 }, g);
+});
+const msgEls = MSGS.map((m, i) => {
+  const y = 86 + i * 43, x1 = LX(m.a), x2 = LX(m.b), g = svgEl("g", { class: "msg" + (m.dash ? " dash" : "") }, seqSvg);
+  svgEl("line", { x1, y1: y, x2: x2 + (x2 > x1 ? -6 : 6), y2: y }, g);
+  svgEl("path", { d: x2 > x1 ? `M${x2 - 7} ${y - 4} L${x2} ${y} L${x2 - 7} ${y + 4}` : `M${x2 + 7} ${y - 4} L${x2} ${y} L${x2 + 7} ${y + 4}` }, g);
+  const tx = Math.min(x1, x2) + 10, w = m.m.length * 6.1 + 10;
+  svgEl("rect", { class: "bg", x: tx - 4, y: y - 17, width: w, height: 13 }, g);
+  const t = svgEl("text", { x: tx, y: y - 7 }, g); t.textContent = `${i + 1}. ${m.m}`;
+  return g;
+});
+const seq = {
+  i: 0, all: false,
+  render() {
+    msgEls.forEach((g, j) => { g.classList.toggle("on", this.all || j <= this.i); g.classList.toggle("cur", !this.all && j === this.i); });
+    $("#seq-explain").innerHTML = this.all ? `<b>all nine messages</b>The whole exchange. Step through it to read each part.` : `<b>${this.i + 1}. ${esc(MSGS[this.i].m)}</b>${esc(MSGS[this.i].x)}`;
+    $("#seq-count").textContent = this.all ? "all" : `${this.i + 1} / ${MSGS.length}`;
+    $("#seq-prev").disabled = !this.all && this.i === 0; $("#seq-next").disabled = !this.all && this.i === MSGS.length - 1;
+  },
+};
+$("#seq-next").addEventListener("click", () => { if (seq.all) { seq.all = false; seq.i = 0; } else seq.i = Math.min(MSGS.length - 1, seq.i + 1); seq.render(); });
+$("#seq-prev").addEventListener("click", () => { if (seq.all) { seq.all = false; seq.i = 0; } else seq.i = Math.max(0, seq.i - 1); seq.render(); });
+$("#seq-all").addEventListener("click", () => { seq.all = true; seq.render(); });
+seq.render();
+
+/* approval card theme switch */
+$$("[data-card]").forEach((b) => b.addEventListener("click", () => {
+  $$("[data-card]").forEach((x) => { x.classList.toggle("active", x === b); x.setAttribute("aria-pressed", x === b); });
+  const src = `images/agent-doc-approval-card-${b.dataset.card}.png`;
+  $("#card-img").src = src; $("#card-zoom").dataset.full = src;
+}));
+
+/* ---------- isolation gate checks (the 21 lines of gate-phase7-isolation.sh) ---------- */
+const CHECKS = [
+  ["block", "Owner A → owner B's sandbox, TCP 22"], ["block", "Owner A → owner B's sandbox, ping"], ["block", "Owner B → owner A's sandbox, TCP 22"], ["block", "Owner B → owner A's sandbox, ping"],
+  ["block", "A → B's gateway address, ping"], ["block", "B → A's gateway address, ping"], ["block", "B → A's gateway address, DNS"],
+  ["allow", "B → its own gateway, DNS"], ["allow", "A → its own gateway, ping"], ["allow", "B → its own gateway, ping"],
+  ["allow", "A: allow-list only (github, pypi 200; others nothing)"], ["block", "A → the host's SSH"], ["block", "A → Xen Orchestra HTTPS"],
+  ["allow", "B: allow-list only (github, pypi 200; others nothing)"], ["block", "B → the host's SSH"], ["block", "B → Xen Orchestra HTTPS"],
+  ["block", "B spoofing a source in A's subnet"], ["allow", "agent-gw logged the spoofed packets"], ["block", "jump user → the host's SSH"], ["block", "jump user → a gateway's DNS port"], ["allow", "jump into the newest owner subnet"],
+];
+const half = Math.ceil(CHECKS.length / 2);
+const col = (arr, off) => `<ul>${arr.map(([k, t], j) => `<li data-k="${k}"><span class="ok">PASS</span><span>${String(off + j + 1).padStart(2, "0")} · ${esc(t)}${k === "block" ? " <span class=\"muted\">· blocked</span>" : ""}</span></li>`).join("")}</ul>`;
+$("#checks").innerHTML = col(CHECKS.slice(0, half), 0) + col(CHECKS.slice(half), half);
+$$("[data-chk]").forEach((b) => b.addEventListener("click", () => {
+  $$("[data-chk]").forEach((x) => { x.classList.toggle("active", x === b); x.setAttribute("aria-pressed", x === b); });
+  $$("#checks li").forEach((li) => li.classList.toggle("hide", b.dataset.chk !== "all" && li.dataset.k !== b.dataset.chk));
+}));
+
+/* ---------- a day of automation ---------- */
+// Lanes: continuous ones are hatched; events are positioned by local time (hours from midnight).
+const LANES = [
+  { who: "guard", cont: "every 30 s · broker · dom0 counters, SR fill, agent-gw log · G1–G5" },
+  { who: "autopilot", cont: "every 60 s · broker · keep-running probes, failed units, backups, old snapshots" },
+  { who: "health duty", ev: Array.from({ length: 96 }, (_, i) => ({ h: i / 4, tick: true, t: "host-health.sh: 10 checks (dom0 SSH, XAPI, SR, SD mount, write cache, management PIF, xo auto-start, XO API, SR space, backup disk) every 15 min" })) },
+  { who: "hourly duties", ev: Array.from({ length: 24 }, (_, i) => ({ h: i + 0.07, tick: true, t: "storage (SR use) and self (broker, LLM, store size) duties, hourly" })) },
+  { who: "backups (xo)", ev: [{ h: 0.5, t: "00:30 · XO config + pool metadata backup to the local backup disk (14 kept)" }, { h: 1, t: "01:00 · nightly guests: incremental backup of both long-lived guests (7 kept, a full every 7th)" }] },
+  { who: "host (dom0)", ev: [{ h: 2.5, t: "02:30 · dom0 config backup to the SD card's second partition (14 kept)", muted: true }] },
+  { who: "patching", ev: [{ h: 3.5, t: "03:30 · launchd starts patch-monthly.sh; real work once a month, on or after the Wednesday after Patch Tuesday, after every health check passes; skips a day while the operation lock is held" }] },
+  { who: "daily duties", ev: [{ h: 7, t: "07:00 · backups duty: every XO job ran fine in the last 26 h (VM and metadata)" }, { h: 8, t: "08:00 · sandboxes duty: count and quota use (16 vCPU / 64 GiB / 600 GiB in total)" }, { h: 9, t: "09:00 · patching duty: last month done, next patch day, failures kept" }] },
+  { who: "triage", ev: [{ h: 18.1, t: "on every new alert (not recoveries; the same text once per 6 h): a read-only investigation, report in the Watch feed. Example: 18:06 on 2026.11.30", muted: true }] },
+];
+const lanesEl = $("#day-lanes");
+for (const l of LANES) {
+  const lane = document.createElement("div"); lane.className = "lane";
+  lane.innerHTML = `<span class="who">${esc(l.who)}</span>`;
+  const tr = document.createElement("div"); tr.className = "track";
+  if (l.cont) { const b = document.createElement("button"); b.className = "band"; b.style.cssText = "all:unset;position:absolute;inset:6px 0;cursor:pointer;background:repeating-linear-gradient(90deg,var(--ink) 0 1px,transparent 1px 6px);opacity:.35"; b.setAttribute("aria-label", l.who + ": " + l.cont); b.addEventListener("click", () => info(l.who, l.cont)); b.addEventListener("mouseenter", () => info(l.who, l.cont)); tr.appendChild(b); }
+  for (const e of l.ev ?? []) {
+    if (e.tick) { const t = document.createElement("span"); t.className = "tick"; t.style.left = (e.h / 24 * 100) + "%"; tr.appendChild(t); continue; }
+    const b = document.createElement("button"); b.className = "ev" + (e.muted ? " muted" : ""); b.style.left = (e.h / 24 * 100) + "%"; b.setAttribute("aria-label", e.t);
+    b.addEventListener("click", () => info(l.who, e.t)); b.addEventListener("mouseenter", () => info(l.who, e.t)); b.addEventListener("focus", () => info(l.who, e.t));
+    tr.appendChild(b);
+  }
+  if (l.ev?.[0]?.tick) { const b = document.createElement("button"); b.style.cssText = "all:unset;position:absolute;inset:0;cursor:pointer"; b.setAttribute("aria-label", l.ev[0].t); b.addEventListener("click", () => info(l.who, l.ev[0].t)); b.addEventListener("mouseenter", () => info(l.who, l.ev[0].t)); tr.appendChild(b); }
+  lane.appendChild(tr); lanesEl.appendChild(lane);
+}
+$("#day-hours").innerHTML = [0, 3, 6, 9, 12, 15, 18, 21, 24].map((h) => `<span style="${h === 24 ? "right:0;transform:none" : "left:" + h / 24 * 100 + "%"}">${String(h).padStart(2, "0")}:00</span>`).join("");
+function info(who, t) { $("#day-info").innerHTML = `<b>${esc(who)}</b>${esc(t)}`; }
+
+/* ---------- galleries (console, floorplan) ---------- */
+function makeGallery(tabsEl, img, zoom, cap, items, fig) {
+  tabsEl.innerHTML = items.map((it, i) => `<button class="tab" role="tab" aria-selected="${i === 0}" ${i ? 'tabindex="-1"' : ""}>${esc(it.label)}</button>`).join("");
+  const g = { i: 0, render() {
+    const it = items[this.i];
+    const src = typeof it.src === "function" ? it.src() : it.src;
+    img.src = src; img.alt = it.alt; zoom.dataset.full = src; zoom.dataset.cap = it.cap; cap.textContent = it.cap;
+    if (it.w) { img.width = it.w; img.height = it.h; }
+  } };
+  tabset($$("[role=tab]", tabsEl), null, (i) => { g.i = i; g.render(); });
+  g.render();
+  return g;
+}
+const themed = (dark, light) => () => root.dataset.theme === "dark" ? dark : light;
+var gallery = makeGallery($("#gal-tabs"), $("#gal-img"), $("#gal-zoom"), $("#gal-cap"), [
+  { label: "chat + map", src: themed("images/console-dark-chat.png", "images/console-light-chat.png"), alt: "The console: conversations, a status answer with its tool calls, and the VM map", cap: "A read-only question: the model called host_health, vm_list and backup_status (each reply size shown), then answered. The map on the right is drawn from the broker's reads: the host, the management network and one private network per sandbox owner. Follows the page's theme." },
+  { label: "host", src: "images/console-light-host.png", alt: "The host tab: memory, disk, health checks and patch schedule", cap: "The host panel: memory and disk use, the ten health checks with their evidence, and the patch schedule." },
+  { label: "vm + stop", src: "images/console-dark-vm.png", alt: "A VM's detail dialog with its snapshots and the emergency stop", cap: "A VM's details: power, OS, size, networks, tags, uuid, snapshots, and the emergency STOP. A sandbox pauses at once; any other VM waits for Touch ID. Release always needs Touch ID." },
+  { label: "approval", src: "images/agent-doc-approval-console.png", alt: "A pending approval card above a parked tool call", cap: "A change waiting for the owner: the broker's summary and resolved target, Approve with Touch ID, Deny, the expiry; below, the parked tool call. Captured for this page and denied." },
+  { label: "backups", src: "images/agent-doc-backups.png", alt: "The backups tab: two jobs and their recent runs", cap: "Backups as the broker reports them: both XO jobs (VM delta and metadata) and their recent runs with durations." },
+  { label: "watch", src: "images/console-dark-duties.png", alt: "Standing duties with state, last and next run", cap: "The Watch tab's standing duties: each with its state and its last and next run. Alerts, recoveries and triage reports appear below them." },
+], "fig. 8");
+makeGallery($("#fp-tabs"), $("#fp-img"), $("#fp-zoom"), $("#fp-cap"), [
+  { label: "overview", src: "images/floorplan-overview.png", alt: "Floorplan overview of the code base", cap: "The whole repository: the web console, the management assistant (the agent), the broker and the server toolkit, with the outside services they use (Claude Code, the Keychain, Xen Orchestra, the host, Ollama, the pi framework)." },
+  { label: "broker", src: "images/floorplan-broker.png", alt: "Floorplan board for the broker", cap: "Inside the broker: questions and safety checks, change approvals, the autopilot and the guard, and what each depends on: the toolkit, the host and the Keychain." },
+  { label: "agent", src: "images/agent-doc-floorplan-agent.png", alt: "Floorplan board for the management assistant", cap: "Inside the agent: the assistant core, the tools the model may use, the scheduled checks, the console and Claude Code access, and the start-up command line that loads the tokens from the Keychain." },
+  { label: "guided flow", src: "images/floorplan-flow.png", alt: "Floorplan guided flow, step 2 of 7", cap: "A guided flow, step 2 of 7: a change waits for the owner's Touch ID. The three flows in Fig. 1 come from these." },
+]);
+
+/* ---------- lightbox ---------- */
+const lb = $("#lightbox");
+document.addEventListener("click", (ev) => {
+  const z = ev.target.closest(".zoom"); if (!z) return;
+  $("#lb-img").src = z.dataset.full || z.querySelector("img").src; $("#lb-img").alt = z.querySelector("img").alt;
+  $("#lb-cap").textContent = z.dataset.cap || ""; $("#lb-title").textContent = "[ " + (z.closest(".window")?.querySelector(".window-bar span:nth-child(2)")?.textContent.replace(/[\[\]]/g, "").trim() || "image") + " ]";
+  lb.showModal();
+});
+$("#lb-close").addEventListener("click", () => lb.close());
+lb.addEventListener("click", (ev) => { if (ev.target === lb) lb.close(); });
+
+/* ---------- copy buttons ---------- */
+$$(".copy").forEach((b) => b.addEventListener("click", async () => {
+  const text = document.getElementById(b.dataset.copy).textContent;
+  try { await navigator.clipboard.writeText(text); b.textContent = "copied"; }
+  catch { const r = document.createRange(); r.selectNodeContents(document.getElementById(b.dataset.copy)); getSelection().removeAllRanges(); getSelection().addRange(r); b.textContent = "selected"; }
+  setTimeout(() => { b.textContent = "copy"; }, 1400);
+}));
+})();
+</script>
+</body>
+</html>
