@@ -1,0 +1,99 @@
+#!/usr/bin/python3 -I
+"""pre-commit: refuse to commit any notes file or document that contains an IPv4 address.
+
+Why: the owner keeps every notes file and document with IP addresses out of git, so that they are never pushed to
+GitHub (decision of 2026-11-30; those that existed then are listed in .gitignore and were removed from all history).
+.gitignore can only name files, not judge their content, so this hook catches a NEW or edited document that has an
+address before it reaches a commit.
+
+What it checks: the STAGED content (what the commit would contain, not the working copy) of every added, copied,
+modified or renamed file that is a document:
+  - by extension: .md .markdown .txt .text .log .jsonl .csv .tsv .rtf .rst .adoc .org .docx .pdf
+  - by name, without an extension: README, NOTES, CHANGES, CHANGELOG, TODO (any case)
+Code and config files are NOT checked (the owner's choice: scripts may hold the lab's addresses).
+.docx is read from its XML parts; .pdf through pdftotext (Homebrew poppler). A PDF that cannot be read is refused,
+because it cannot be shown to be free of addresses.
+
+An address is four dotted numbers 0-255 that are not part of a longer dotted run, so version strings such as
+1.7.0.0.1 or 17763.9487 do not count. EVERY address counts, loopback (127.0.0.1) included: the owner asked for
+"any IP addresses".
+
+Install (once per clone): git config core.hooksPath .githooks
+Bypass for one commit, only when the owner agrees: git commit --no-verify
+Exit status: 0 = nothing found; 1 = refused (each finding printed as file:line: address).
+Note: `git commit <paths>` stages into a temporary index (GIT_INDEX_FILE); git's own commands below honour it, so
+the check sees exactly what that commit would record.
+"""
+from __future__ import annotations  # keeps the type hints valid on the system Python 3.9
+
+import io
+import re
+import subprocess
+import sys
+import zipfile
+
+OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+IPV4 = re.compile(rf"(?<![\d.]){OCTET}\.{OCTET}\.{OCTET}\.{OCTET}(?![\d]|\.\d)")
+DOC_EXT = {".md", ".markdown", ".txt", ".text", ".log", ".jsonl", ".csv", ".tsv", ".rtf", ".rst", ".adoc", ".org",
+           ".docx", ".pdf"}
+DOC_NAMES = {"readme", "notes", "changes", "changelog", "todo"}
+
+
+def git(*args: str) -> bytes:
+    """Run a git command and return its stdout (bytes); a failure aborts the hook (fail closed)."""
+    return subprocess.run(["git", *args], check=True, capture_output=True).stdout
+
+
+def is_document(path: str) -> bool:
+    """True for the document types listed in the module docstring."""
+    name = path.rsplit("/", 1)[-1]
+    if "." in name:
+        return "." + name.rsplit(".", 1)[1].lower() in DOC_EXT
+    return name.lower() in DOC_NAMES
+
+
+def text_of(path: str, data: bytes) -> str | None:
+    """The searchable text of a staged document, or None when it cannot be read (PDF without pdftotext)."""
+    lower = path.lower()
+    if lower.endswith(".docx"):
+        # A .docx is a zip of XML parts: search the text of every part (body, headers, footers, comments).
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            return "\n".join(z.read(n).decode("utf-8", "ignore") for n in z.namelist() if n.endswith(".xml"))
+    if lower.endswith(".pdf"):
+        try:
+            r = subprocess.run(["pdftotext", "-q", "-", "-"], input=data, capture_output=True, check=True)
+        except (OSError, subprocess.CalledProcessError):
+            return None
+        return r.stdout.decode("utf-8", "ignore")
+    return data.decode("utf-8", "ignore")
+
+
+def main() -> int:
+    # Staged files that the commit adds or changes (-z: NUL-separated, safe for any file name).
+    staged = git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z").decode().split("\0")
+    findings: list[str] = []
+    for path in filter(None, staged):
+        if not is_document(path):
+            continue
+        data = git("show", f":{path}")  # the staged blob, not the working copy
+        text = text_of(path, data)
+        if text is None:
+            findings.append(f"{path}: cannot read this PDF (is pdftotext installed?), so it cannot be checked")
+            continue
+        for n, line in enumerate(text.splitlines(), 1):
+            for m in IPV4.finditer(line):
+                findings.append(f"{path}:{n}: {m.group(0)}")
+    if not findings:
+        return 0
+    print("pre-commit: refused. These documents contain IP addresses, which are kept out of git:", file=sys.stderr)
+    for f in findings[:50]:
+        print(f"  {f}", file=sys.stderr)
+    if len(findings) > 50:
+        print(f"  … and {len(findings) - 50} more", file=sys.stderr)
+    print("Remove the addresses, or keep the file local: add it to .gitignore and `git rm --cached <file>`.\n"
+          "Only with the owner's agreement: git commit --no-verify", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
