@@ -37,7 +37,7 @@ host and its proven tooling, the other is the agent that drives that tooling.
 | **What it is** | The host: how vmh000 was migrated and rebuilt, and every script that operates it | The agent: a credential broker, a containerised LLM agent, a web console and an MCP endpoint |
 | **Runs where** | zsh scripts on the Mac; helpers on dom0, the XO VM and Windows guests | A native macOS service (broker) plus a Docker container (agent) plus a local Ollama model |
 | **Main language** | zsh (around 50 scripts), a little Python, JavaScript and PowerShell | TypeScript on Node 24 (run directly, no build step), plain HTML, CSS and JS for the UI |
-| **Holds credentials?** | Reads them from the macOS Keychain at run time, never stores or prints them | Only the broker can reach them; the container holds two tokens and nothing else |
+| **Holds credentials?** | Reads them from the macOS Keychain at run time, never stores or prints them | Only the broker can reach them; the container holds two API tokens and a sandbox-only SSH key |
 | **Built** | 29 November 2026 (phases 0–7) | 30 November 2026 (phases 0–8) |
 
 ### 1. `xcpng-migration`: the host
@@ -84,8 +84,8 @@ three running parts and two ways in:
   - **read skills**, which are safe to replay: health, VMs, storage, backups, the log and so on;
   - **write skills**, which file a plan with the broker and park until the owner decides;
   - **sandbox tools** (pi-env over SSH), which run commands inside per-owner sandbox VMs.
-- **Local LLM** (`llm/`). This is a dedicated Ollama instance on the Mac running `qwen3.6:35b-a3b-mlx-bf16`, picked by a
-  20-task bake-off with fake tools (`bakeoff/`). Conversations never leave the house.
+- **Local LLM** (`llm/`). This is a dedicated Ollama instance on the Mac running `qwen3.6:35b-a3b-mlx-bf16`. The owner chose the model, and a
+  20-task bake-off with fake tools (`bakeoff/`) checked its tool calls. Conversations never leave the house.
 - **Web console** (`agent/web/`, `http://localhost:8470`). Chat, a live map of the host and VMs, host, backups,
   log and watch panels, the approvals queue and an emergency stop. Sign-in uses a one-time code from the Mac; approval
   needs Touch ID.
@@ -107,8 +107,9 @@ The agent was built in gated phases (`PLAN.md`). Each phase had to pass a live t
 
 ## How the two connect
 
-The agent project never talks to vmh000 directly. It calls the broker, and the broker runs the host project's
-scripts. The folders must stay siblings, because the broker finds the toolkit by a relative path.
+The agent project never manages vmh000 directly. It calls the broker, and the broker runs the host project's
+scripts. The one direct path is the sandbox tools: they SSH into sandbox VMs through the `agent-gw` gateway, with a key
+that opens nothing else. The folders must stay siblings, because the broker finds the toolkit by a relative path.
 
 ![Floorplan overview: the web console, the management assistant, the broker and the server toolkit, with the outside services they use](docs/images/floorplan-overview.png)
 
@@ -156,10 +157,13 @@ Everything below serves that.
 - **Changes need a passkey.** A plan runs only after the owner's passkey signs a single-use challenge for *that* plan,
   with user verification (Touch ID). The broker checks the signature itself. Claude Code can request, deny and watch,
   but cannot approve.
-- **Autonomy is narrow and deterministic.** The guard and autopilot are rule-based, with no model in the loop. They have
-  daily limits, a circuit breaker after two failures, and an observe-only period before they act. Neither ever touches the `xo` VM.
+- **Autonomy is narrow and deterministic.** The guard and the autopilot are rule-based, with no model in the loop.
+  - The **autopilot** has daily limits and a circuit breaker after two failures.
+  - The **guard** observes for a set period before it may act, and never contains the `xo` VM.
+  - Plans that touch `xo` are refused; the autopilot only keeps it running.
 - **Sandbox output is data, not instructions.** Another agent may live inside a sandbox, so its output is treated as untrusted.
-- **Addresses stay out of git.** Documents that contain IP addresses are git-ignored and were scrubbed from history.
+- **Addresses stay out of git documents.** Documents that contain IP addresses are git-ignored and were scrubbed from
+  history. Code and config files that contain them stay tracked, by the owner's choice.
   The screenshots in this README have every address masked as `x.x.x.x`.
 
 ---
@@ -174,7 +178,7 @@ from outside the agent (a strict Content-Security-Policy).
 | ![Light theme: the host panel with memory, disk, health checks and patch schedule](docs/images/console-light-host.png) | ![Light theme: the same conversation with the VM map](docs/images/console-light-chat.png) |
 | **Host panel (light).** Live health checks, capacity and the next patch day. | **Chat and VM map (light).** The map is grouped by network, including the private sandbox networks. |
 | ![Dark theme: a VM's detail dialog with its snapshots and the emergency stop](docs/images/console-dark-vm.png) | ![Dark theme: the standing duties, each with its state and next run](docs/images/console-dark-duties.png) |
-| **VM detail (dark).** Power, OS, networks, snapshots, and an emergency STOP that still needs Touch ID to carry out. | **Standing duties (dark).** Autopilot, backups, guard, health, patching, sandboxes, self-check and storage, each with its last and next run. |
+| **VM detail (dark).** Power, OS, networks, snapshots, and an emergency STOP that still needs Touch ID to carry out. | **Standing duties (dark).** Autopilot, backups, guard, health, patching, sandboxes, self-check and storage, each with its last and next run. The daily duties last ran earlier that day, so their counts predate the evening's sandbox rebuild. |
 
 The conversation shown was a single read-only question ("give me a short status summary…"). The agent answered it with
 three tool calls (`host_health`, `vm_list`, `backup_status`) and changed nothing.
@@ -183,7 +187,8 @@ three tool calls (`host_health`, `vm_list`, `backup_status`) and changed nothing
 
 ## Running it
 
-Everything runs on the Mac and comes back by itself after a restart (`pmset autorestart 1`, plus LaunchAgents).
+Everything runs on the Mac. After a power cut the Mac restarts by itself (`pmset autorestart 1`), and the services
+come back at login (LaunchAgents and Docker).
 
 | Service | How it runs | Check or restart |
 |---|---|---|
@@ -211,7 +216,7 @@ This repository is meant to be worked on by Claude Code together with the owner.
 
 - **`CLAUDE.md`** (local only) holds the workspace rules. They cover the security constraint, the records duty (every host action in
   `LOG.md`, every state change in `CHANGES.md`) and the services that are running.
-- **The `xcp-ng` skill** (`~/.claude/skills/xcp-ng/`, with a versioned copy in `skills/`) holds access commands,
+- **The `xcp-ng` skill** (`~/.claude/skills/xcp-ng/`, with a local copy in `skills/`) holds access commands,
   inventory, safety rules and procedures. Load it before any work on vmh000.
 - **The `vmh000-agent` MCP server** gives Claude Code `agent_ask`, `agent_watch`, `agent_approvals` and related tools.
 - **Guardrails** apply to Claude Code as well as to the agent:
@@ -260,6 +265,6 @@ As of 30 November 2026:
 │       ├── bakeoff/, spike/      model selection and the first feasibility test
 │       ├── remediation.json      what the autopilot may touch
 │       └── PLAN.md, PHASE*.md    design, phases and gates (local only)
-├── skills/xcp-ng/                versioned copy of the Claude Code skill
+├── skills/xcp-ng/                copy of the Claude Code skill (local only)
 └── reference/journal/            project journal (local only)
 ```
