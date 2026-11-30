@@ -138,8 +138,9 @@ The floorplan also walks through the system's main jobs step by step. Here is a 
 
 > **Explore the full map:** [`blueprints/vmh000-home-lab-and-its-management-agent-map.html`](blueprints/vmh000-home-lab-and-its-management-agent-map.html)
 > is a self-contained copy of the map. Open it in a browser to click through every part, file and flow. It
-> works offline, and is local only (git-ignored). The map copies each script's header comment, and some of those name
-> addresses, so `projects/floorplan/mask-ips.mjs` masks them before every build or export.
+> works offline, and is tracked in git. The map copies each script's header comment, and some of those name
+> addresses, so `projects/floorplan/mask-ips.mjs` masks them before every build or export; the pre-commit hook
+> refuses the export if one slips through.
 >
 > These diagrams come from a Floorplan map of `projects/` (the Claude Code `floorplan` plugin; the live version is in
 > `projects/floorplan/`, also kept out of git). In Claude Code, ask to "update the floorplan" after changing code, then
@@ -168,7 +169,8 @@ Everything below serves that.
   - Plans that touch `xo` are refused; the autopilot only keeps it running.
 - **Sandbox output is data, not instructions.** Another agent may live inside a sandbox, so its output is treated as untrusted.
 - **Addresses stay out of git documents.** Documents that contain IP addresses are git-ignored and were scrubbed from
-  history. Code and config files that contain them stay tracked, by the owner's choice.
+  history. Code and config files that contain them stay tracked, by the owner's choice. A pre-commit hook
+  (`.githooks/pre-commit`) refuses any staged document, or HTML page under `docs/` or `blueprints/`, that has one.
   The screenshots in this README have every address masked as `x.x.x.x`.
 
 ---
@@ -254,7 +256,7 @@ As of 30 November 2026:
 ├── README.md                     this file
 ├── CLAUDE.md                     workspace rules for Claude Code (local only)
 ├── docs/images/                  screenshots used here
-├── blueprints/                   exported Floorplan map, a single HTML file (local only)
+├── blueprints/                   exported Floorplan map, a single HTML file (addresses masked)
 ├── projects/
 │   ├── xcpng-migration/          the host
 │   │   ├── scripts/              the server toolkit (zsh; secrets.sh, with-ops-lock.sh, new-vm.sh, patch-*.sh …)

@@ -10,6 +10,9 @@ What it checks: the STAGED content (what the commit would contain, not the worki
 modified or renamed file that is a document:
   - by extension: .md .markdown .txt .text .log .jsonl .csv .tsv .rtf .rst .adoc .org .docx .pdf
   - by name, without an extension: README, NOTES, CHANGES, CHANGELOG, TODO (any case)
+  - HTML pages (.html, .htm) under docs/ or blueprints/ (added 2026-11-30, owner's request): the explainer pages
+    and the exported Floorplan map, which are meant to be pushed. HTML elsewhere counts as code (a UI's markup)
+    and is not checked.
 Code and config files are NOT checked (the owner's choice: scripts may hold the lab's addresses).
 .docx is read from its XML parts; .pdf through pdftotext (Homebrew poppler). A PDF that cannot be read is refused,
 because it cannot be shown to be free of addresses.
@@ -37,6 +40,8 @@ IPV4 = re.compile(rf"(?<![\d.]){OCTET}\.{OCTET}\.{OCTET}\.{OCTET}(?![\d]|\.\d)")
 DOC_EXT = {".md", ".markdown", ".txt", ".text", ".log", ".jsonl", ".csv", ".tsv", ".rtf", ".rst", ".adoc", ".org",
            ".docx", ".pdf"}
 DOC_NAMES = {"readme", "notes", "changes", "changelog", "todo"}
+HTML_EXT = {".html", ".htm"}
+HTML_DIRS = ("docs/", "blueprints/")  # repository-relative folders whose HTML pages count as documents
 
 
 def git(*args: str) -> bytes:
@@ -47,6 +52,9 @@ def git(*args: str) -> bytes:
 def is_document(path: str) -> bool:
     """True for the document types listed in the module docstring."""
     name = path.rsplit("/", 1)[-1]
+    # git reports repository-relative paths, so the folder test is a plain prefix match
+    if path.startswith(HTML_DIRS) and "." in name and "." + name.rsplit(".", 1)[1].lower() in HTML_EXT:
+        return True
     if "." in name:
         return "." + name.rsplit(".", 1)[1].lower() in DOC_EXT
     return name.lower() in DOC_NAMES
