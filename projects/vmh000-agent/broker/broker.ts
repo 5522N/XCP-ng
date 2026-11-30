@@ -130,6 +130,7 @@ export function scrub(text: string, known: Known[] = KNOWN): string {
 // The monthly patch run's own lock (patch.lock) counts as "held" too, so nothing else starts then.
 // ---------------------------------------------------------------------------------------------------
 const LOCK_DIR = join(STATE_DIR, "ops.lock");
+const HEALTH_PLANT = join(STATE_DIR, "health-planted"); // see health(): a test-only failing check
 const PATCH_LOCK = join(STATE_DIR, "patch.lock");
 type LockInfo = { holder: string; op: string; pid: number; since: string };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === "EPERM"; } };
@@ -274,7 +275,15 @@ async function health() {
 			const m = l.match(/^(PASS|FAIL|INFO)\s+([^:]+):\s?(.*)$/);
 			return m ? { result: m[1], check: m[2].trim(), detail: m[3] } : { result: "INFO", check: "line", detail: l };
 		});
-		return { failures: r.code, checked_at: new Date().toISOString(), checks };
+		// A PLANTED failing check, for testing the agent's standing duties end to end without touching the
+		// host (PLAN.md phase 4b gate): it exists only while the file STATE_DIR/health-planted exists, and
+		// says so in its name. Remove the file and the next check (cache 60 s) is clean again.
+		let failures = r.code;
+		if (existsSync(HEALTH_PLANT)) {
+			checks.push({ result: "FAIL", check: "planted test failure", detail: `${readFileSync(HEALTH_PLANT, "utf8").trim().slice(0, 120) || "planted"} (delete ${HEALTH_PLANT} to clear)` });
+			failures++;
+		}
+		return { failures, checked_at: new Date().toISOString(), checks };
 	});
 }
 async function backups() {
@@ -383,6 +392,15 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	}],
 	[/^\/v1\/webauthn\/test-options$/, () => wa.assertionOptions("assert-test")],
 	[/^\/v1\/webauthn\/test$/, (b) => { const c = wa.verifyAssertion(b, "assert-test"); return { ok: true, fingerprint: c.fingerprint, label: c.label }; }],
+	// A macOS notification for the agent's standing duties (phase 4b). Title and text are plain text, passed
+	// to osascript as arguments (never spliced into the script), and clipped.
+	[/^\/v1\/notify$/, async (b) => {
+		const clip = (v: unknown, n: number) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, n);
+		const title = clip(b?.title, 60) || "vmh000 agent", text = clip(b?.text, 240);
+		if (!text) throw new VerbError(400, "text is required");
+		const r = await run("/usr/bin/osascript", ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", title, text], { timeoutMs: 10_000 });
+		return { ok: r.code === 0 };
+	}],
 	[/^\/v1\/plans$/, (b) => P().create(b)],
 	[new RegExp(`^/v1/plans/${PLAN}/approve-options$`), (_b, m) => P().approveOptions(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/approve$`), (b, m) => P().approve(m[1], b?.assertion)],

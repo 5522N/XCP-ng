@@ -7,6 +7,7 @@
 //        node cli.ts sub SUBMISSION_ID [--wait SECONDS]
 //        node cli.ts entries [--conv NAME] [--after ENTRY_ID] [--limit N]
 //        node cli.ts ui        sign in to the web console (one-time code, opens the browser)
+//        node cli.ts watch [--items N]       standing duties' status and the newest reports (phase 4b)
 //        node cli.ts approvals             plans waiting for the owner, and recent decisions (phase 5)
 //        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in
 //                                          the web console; nothing on the command line can approve)
@@ -55,6 +56,10 @@ else if (cmd === "entries") {
 		else if (e.text) console.log(`${head}: ${e.text}`);
 		else console.log(head);
 	}
+} else if (cmd === "watch") {
+	const j = await call("GET", `/api/watch?items=${opt("items", "15")}`);
+	for (const [n, s] of Object.entries<any>(j.status).sort()) console.log(`${n.padEnd(9)} ${s.ok ? "ok       " : "ATTENTION"} last ${s.last.slice(11, 16)}Z next ${s.next.slice(0, 16).replace("T", " ")}Z  ${s.summary}`);
+	if (j.items.length) console.log(`reports (newest first):\n${j.items.map((i: any) => `${i.at.slice(0, 16).replace("T", " ")}Z ${i.duty} ${i.level}: ${i.text}`).join("\n")}`);
 } else if (cmd === "approvals") {
 	const j = await call("GET", "/api/approvals");
 	const line = (p: any) => `${p.id}  ${p.status.padEnd(11)} ${p.summary}${p.status === "pending" ? `  (expires ${p.expires})` : ""}`;
@@ -64,4 +69,4 @@ else if (cmd === "entries") {
 	const id = args.shift();
 	const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
 	console.log(`${j.plan.id}: ${j.plan.status} (${j.plan.summary})`);
-} else { console.error("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | approvals | deny PLAN [reason]"); process.exit(2); }
+} else { console.error("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | deny PLAN [reason]"); process.exit(2); }

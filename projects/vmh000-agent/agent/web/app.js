@@ -150,6 +150,7 @@ async function renderStatusTags() {
 	try { const l = await view("lock"); out.push(h("span", { class: l.held ? "tag live" : "tag muted", text: l.held ? `lock · ${l.patch_run ? "patch run" : l.info?.holder ?? "held"}` : "lock · free" })); } catch {}
 	tags.replaceChildren(...out);
 	renderApprovals();
+	if (tab !== "watch") renderWatch().catch(() => {}); // keeps the "watch · N" tag current
 }
 
 function kv(k, v) { return h("div", { class: "kv" }, h("span", { text: k }), h("span", { class: "num", text: v })); }
@@ -330,7 +331,27 @@ async function renderLog() {
 		...l.entries.slice().reverse().map((e) => h("div", { class: "log-entry" }, h("span", { class: "label", text: e.day ? e.day.replace(/-/g, ".") : "" }), h("div", { html: md(e.text) }))));
 }
 
-const RENDER = { map: renderMap, host: renderHost, backups: renderBackups, log: renderLog };
+// Standing duties (phase 4b): each duty's latest status, then the feed of alerts and recoveries, newest first.
+async function renderWatch() {
+	const w = await api("/api/watch?items=60");
+	const names = Object.keys(w.status).sort();
+	$("#tab-watch").replaceChildren(
+		h("div", { class: "section-label", text: "standing duties" }),
+		names.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "duty" }), h("th", { text: "state" }), h("th", { text: "last" }), h("th", { text: "next" }))),
+			h("tbody", {}, names.map((n) => { const s = w.status[n]; return h("tr", { title: s.summary }, h("td", { text: n }),
+				h("td", {}, h("span", { class: `status ${s.ok ? "ok" : "fail"}`, text: s.ok ? "ok" : "attention" }), " ", h("span", { class: "hint", text: s.summary })),
+				h("td", { class: "mono", text: fmtDate(s.last).slice(11) }), h("td", { class: "mono", text: fmtDate(s.next) })); }))) : h("div", { class: "hint", text: "no duty has run yet" }),
+		h("div", { class: "section-label", text: `reports · ${w.items.length}` }),
+		w.items.length ? h("div", { class: "stack" }, w.items.map((i) => h("div", { class: "log-entry" },
+			h("span", { class: "label", text: `${fmtDate(i.at)} · ${i.duty}` }), h("div", {}, h("span", { class: `tag ${i.level === "alert" ? "bad" : "muted"}`, text: i.level }), " ", h("span", { text: i.text }))))) :
+			h("div", { class: "hint", text: "Nothing to report yet. Alerts and recoveries appear here and as macOS notifications." }));
+	const bad = names.filter((n) => !w.status[n].ok).length;
+	const tag = $("#watch-tag");
+	if (bad) { const t = tag ?? h("button", { id: "watch-tag", class: "tag bad", onclick: () => showTab("watch") }); t.textContent = `watch · ${bad}`; if (!tag) $("#status-tags").prepend(t); }
+	else tag?.remove();
+}
+
+const RENDER = { map: renderMap, host: renderHost, backups: renderBackups, log: renderLog, watch: renderWatch };
 let tab = localStorage.getItem("vmh-tab") ?? "map";
 function showTab(name) {
 	tab = name; localStorage.setItem("vmh-tab", name);
@@ -367,7 +388,7 @@ $("#vm-dialog-close").addEventListener("click", () => { $("#vm-dialog").hidden =
 document.addEventListener("keydown", (ev) => {
 	if (ev.key === "Escape") { $("#vm-dialog").hidden = true; return; }
 	if (ev.target.closest("input, textarea") || ev.metaKey || ev.ctrlKey || ev.altKey) return;
-	const k = { m: "map", h: "host", b: "backups", l: "log" }[ev.key.toLowerCase()];
+	const k = { m: "map", h: "host", b: "backups", l: "log", w: "watch" }[ev.key.toLowerCase()];
 	if (k) showTab(k);
 });
 

@@ -27,6 +27,7 @@ import { defineDoc } from "@earendil-works/pi-durable";
 import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
 import { scrubAll } from "./scrub.ts";
 import { Approval, DECISION_KEY, taskIdOfKey } from "./writes.ts";
+import { Feed } from "./duties.ts";
 
 const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
 const SESSION_DAYS = 30;
@@ -182,6 +183,13 @@ export function createUi(d: Deps) {
 			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 32_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
 			try { const r = await brokerPost(d.broker, `webauthn/${m[1]}`, body); d.log(`ui: passkey ${m[1]} ok`); json(res, 200, r); }
 			catch (e: any) { d.log(`ui: passkey ${m[1]} refused: ${String(e?.message ?? e)}`); json(res, e?.status === 400 ? 400 : 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
+		// ---- watch feed (phase 4b): duty statuses and the newest reports
+		if (req.method === "GET" && p === "/api/watch") {
+			const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [], status: {} };
+			const n = Math.min(Math.max(Number(url.searchParams.get("items") ?? 50) || 50, 1), 300);
+			json(res, 200, { status: f.status, items: f.items.slice(-n).reverse() });
 			return true;
 		}
 		// ---- approvals (phase 5)

@@ -18,6 +18,7 @@ services:
     environment:
       OLLAMA_URL: http://host.docker.internal:11435/v1     # the agent's own Ollama (decision D2)
       MODEL_ID: qwen3.6:35b-a3b-mlx-bf16
+      TZ: Europe/London                                    # standing duties' daily times are local (duties.ts)
       BROKER_URL: http://host.docker.internal:8471         # the broker (decision D1)
       # How long a proposed change waits for the owner's approval (seconds; default 24 h). The phase 5
       # gate's expiry test starts the agent with a short value: `APPROVAL_TTL_S=120 zsh up.sh`.

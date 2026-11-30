@@ -1,0 +1,197 @@
+// duties.ts: the agent's STANDING DUTIES (PLAN.md phase 4b): what makes it "always on".
+//
+// Each duty is one durable pi-durable task ("vmh000.duty", input { duty }) that runs a READ-ONLY check
+// through the broker, compares the result with what it saw last time (kept in its checkpoint), reports
+// what CHANGED, then sleeps until its next time. The sleep is stored, so a restart or a stopped container
+// costs nothing: a time missed while the agent was down is simply due at once when it comes back (the
+// phase 4b gate checks exactly that).
+//
+// Reports go to:
+//   - the Watch feed, a Session document (Feed below) that the console's "watch" tab and the MCP endpoint read;
+//   - a macOS notification through the broker (POST /v1/notify) for alerts and recoveries.
+// No LLM is involved: the checks and their wording are deterministic, so a duty cannot be steered by text
+// it reads, and it costs nothing while the host is healthy.
+//
+// Duties never change anything. The tasks are owned (background) by the "watch" conversation, so they
+// never make a chat conversation busy and a Stop in a chat never reaches them.
+import { defineDoc, defineExtension, defineTask } from "@earendil-works/pi-durable";
+import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
+import { scrubShapes } from "./scrub.ts";
+
+export type FeedItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string };
+type DutyStatus = { last: string; ok: boolean; summary: string; next: string };
+/** The watch feed: newest items last, capped at FEED_MAX; plus each duty's latest status. */
+export const Feed = defineDoc<{ items: FeedItem[]; status: Record<string, DutyStatus> }>({
+	kind: "vmh000.watch-feed", version: 1, scope: "session", history: "latest",
+	initial: () => ({ items: [], status: {} }), checkpointWhen: () => true,
+} as any);
+/** Which task runs which duty, so start-up creates each duty task once, ever. */
+export const DutyTasks = defineDoc<{ byDuty: Record<string, number> }>({
+	kind: "vmh000.duty-tasks", version: 1, scope: "session", history: "latest",
+	initial: () => ({ byDuty: {} }), checkpointWhen: () => true,
+} as any);
+const FEED_MAX = 300;
+
+type Event = { level: FeedItem["level"]; text: string };
+type Result = { ok: boolean; summary: string; events: Event[]; state: any };
+type Deps = { broker: BrokerConfig; ollamaUrl: string; dbFile: string; statSize: (f: string) => number | undefined };
+type Duty = { title: string; every?: number; dailyAt?: [number, number]; check: (prev: any, d: Deps) => Promise<Result> };
+
+const MIN = 60_000, HOUR = 60 * MIN;
+/** Alert when a name appears in a set, report recovery when it leaves: the pattern most duties share. */
+function diff(prev: string[] = [], now: string[], what: (n: string) => string, back: (n: string) => string): Event[] {
+	return [...now.filter((n) => !prev.includes(n)).map((n) => ({ level: "alert" as const, text: what(n) })),
+		...prev.filter((n) => !now.includes(n)).map((n) => ({ level: "recovered" as const, text: back(n) }))];
+}
+
+export const DUTIES: Record<string, Duty> = {
+	health: {
+		title: "host health", every: 15 * MIN,
+		async check(prev, d) {
+			const h: any = await brokerGet(d.broker, "health");
+			const fails = h.checks.filter((c: any) => c.result === "FAIL");
+			const detail = new Map(fails.map((c: any) => [c.check, c.detail]));
+			const counted = h.checks.filter((c: any) => c.result !== "INFO").length;
+			return { ok: fails.length === 0, summary: `${counted - fails.length}/${counted} checks pass`, state: { failing: fails.map((c: any) => c.check) },
+				events: diff(prev?.failing, fails.map((c: any) => c.check), (n) => `FAIL ${n}: ${detail.get(n)}`, (n) => `recovered: ${n} passes again`) };
+		},
+	},
+	backups: {
+		title: "backups", dailyAt: [7, 0],
+		async check(_prev, d) {
+			const b: any = await brokerGet(d.broker, "backups");
+			const since = Date.now() - 26 * HOUR;
+			const problems: string[] = [];
+			for (const j of b.jobs) {
+				const runs = b.recent_runs.filter((r: any) => r.job === j.name && Date.parse(r.started) > since);
+				if (!runs.length) problems.push(`${j.name}: no run in the last 26 h`);
+				else if (runs[0].status !== "success") problems.push(`${j.name}: last run ${runs[0].status} (${runs[0].started.slice(0, 16).replace("T", " ")})`);
+			}
+			return { ok: !problems.length, summary: problems.length ? `${problems.length} job(s) need a look` : `${b.jobs.length} job${b.jobs.length === 1 ? "" : "s"} ran fine in the last 26 h`, state: {},
+				events: problems.map((t) => ({ level: "alert" as const, text: `backup ${t}` })) };
+		},
+	},
+	storage: {
+		title: "storage", every: HOUR,
+		async check(prev, d) {
+			const srs: any[] = (await brokerGet(d.broker, "srs")) as any[];
+			const t = Date.now();
+			// Samples per SR for the growth rate: one an hour, the last 7 days.
+			const samples: Record<string, [number, number][]> = { ...(prev?.samples ?? {}) };
+			const over: string[] = [], soon: string[] = [];
+			const notes: string[] = [];
+			for (const s of srs) {
+				samples[s.name] = [...(samples[s.name] ?? []), [t, s.physical_used_gib] as [number, number]].filter(([at]) => at > t - 7 * 24 * HOUR);
+				if (s.physical_used_pct >= 80) over.push(s.name);
+				const list = samples[s.name];
+				if (list.length >= 2 && list.at(-1)![0] - list[0][0] >= 24 * HOUR) {
+					const perDay = (list.at(-1)![1] - list[0][1]) / ((list.at(-1)![0] - list[0][0]) / (24 * HOUR));
+					if (perDay > 0) {
+						const days = (s.size_gib - s.physical_used_gib) / perDay;
+						notes.push(`${s.name} +${perDay.toFixed(1)} GiB/day`);
+						if (days < 14) soon.push(s.name);
+					}
+				}
+			}
+			const pct = new Map(srs.map((s) => [s.name, s.physical_used_pct]));
+			return { ok: !over.length && !soon.length,
+				summary: srs.map((s) => `${s.name} ${s.physical_used_pct} %`).join(", ") + (notes.length ? `; ${notes.join(", ")}` : ""),
+				state: { samples, over, soon },
+				events: [...diff(prev?.over, over, (n) => `storage ${n} is ${pct.get(n)} % used (alert at 80 %)`, (n) => `storage ${n} is below 80 % again`),
+					...diff(prev?.soon, soon, (n) => `storage ${n} is full within 14 days at its current growth`, (n) => `storage ${n} growth no longer fills it within 14 days`)] };
+		},
+	},
+	patching: {
+		title: "patching", dailyAt: [9, 0],
+		async check(prev, d) {
+			const p: any = await brokerGet(d.broker, "patch-status");
+			const done = (p.latest_log_summary as string[]).filter((l) => / done\. /.test(l)).at(-1) ?? "";
+			const failed = done.match(/failed: ([^;]*)/)?.[1]?.trim();
+			const news = done.match(/waiting on Arch news review: ([^;]*)/)?.[1]?.trim();
+			const problems = [
+				...(p.overdue ? [`the monthly patch run is overdue (last month done: ${p.last_month_done ?? "never"})`] : []),
+				...(!p.launch_agent_loaded ? ["the patch LaunchAgent is not loaded"] : []),
+				...(failed && failed !== "none" ? [`last run failed on: ${failed}`] : []),
+				...(news && news !== "none" ? [`Arch news review waiting for: ${news}`] : []),
+			];
+			// Report a given month's run once; overdue and LaunchAgent problems as they appear and clear.
+			return { ok: !problems.length, summary: problems.length ? problems.join("; ") : `last month done ${p.last_month_done ?? "never"}, next ${p.next_run_day}`,
+				state: { problems }, events: diff(prev?.problems, problems, (n) => `patching: ${n}`, (n) => `patching: cleared: ${n}`) };
+		},
+	},
+	self: {
+		title: "the agent itself", every: HOUR,
+		async check(prev, d) {
+			const down: string[] = [];
+			try { await brokerGet(d.broker, "ping"); } catch { down.push("broker"); }
+			try { const r = await fetch(`${d.ollamaUrl}/models`, { signal: AbortSignal.timeout(10_000) }); if (!r.ok) down.push("LLM"); } catch { down.push("LLM"); }
+			const size = d.statSize(d.dbFile);
+			const mb = size === undefined ? "?" : (size / 2 ** 20).toFixed(1);
+			if (size !== undefined && size > 2 * 2 ** 30) down.push("store over 2 GiB");
+			return { ok: !down.length, summary: `broker ${down.includes("broker") ? "DOWN" : "ok"}, LLM ${down.includes("LLM") ? "DOWN" : "ok"}, store ${mb} MiB`,
+				state: { down }, events: diff(prev?.down, down, (n) => `agent: ${n} is down or unreachable`, (n) => `agent: ${n} is back`) };
+		},
+	},
+};
+
+/** The next time a duty is due after `now`: every N ms, or daily at HH:MM local time (TZ is set in compose). */
+export function nextRun(duty: Duty, now: number): number {
+	if (duty.every) return now + duty.every;
+	const [h, m] = duty.dailyAt!;
+	const t = new Date(now); t.setHours(h, m, 0, 0);
+	if (t.getTime() <= now) t.setDate(t.getDate() + 1);
+	return t.getTime();
+}
+
+type Checkpoint = { phase: "run"; state: any; erroring?: boolean };
+export function createDuties(deps: Deps, log: (m: string) => void) {
+	const notify = (title: string, text: string) => brokerPost(deps.broker, "notify", { title, text }).catch(() => undefined);
+	const DutyTask = defineTask<{ duty: string }, Checkpoint, null>({
+		name: "vmh000.duty", version: 1,
+		initial: () => ({ phase: "run", state: null }),
+		phases: {
+			run: async (task, runtime, context) => {
+				const duty = DUTIES[task.input.duty];
+				if (!duty) { await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context); return; }
+				const cp = task.state.checkpoint;
+				let res: Result, erroring = false;
+				try { res = await duty.check(cp.state, deps); }
+				catch (e: any) {
+					// The check itself could not run (broker or XO down): one alert when that starts, one when it ends;
+					// the duty's own state is kept, so its comparisons carry on afterwards.
+					erroring = true;
+					res = { ok: false, summary: `could not check: ${String(e?.message ?? e).slice(0, 160)}`, state: cp.state,
+						events: cp.erroring ? [] : [{ level: "alert", text: `${duty.title}: could not check (${String(e?.message ?? e).slice(0, 160)})` }] };
+				}
+				if (!erroring && cp.erroring) res.events.push({ level: "recovered", text: `${duty.title}: checking works again` });
+				const now = Date.now(), next = nextRun(duty, now);
+				const events = res.events.map((e) => ({ ...e, text: scrubShapes(e.text) }));
+				for (const e of events) await notify(`vmh000 · ${e.level === "alert" ? "alert" : "recovered"}`, e.text);
+				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);
+				await runtime.commit(async (tx: any) => {
+					const f = await tx.doc(Feed);
+					for (const e of events) f.items.push({ at: new Date(now).toISOString(), duty: task.input.duty, ...e });
+					if (f.items.length > FEED_MAX) f.items.splice(0, f.items.length - FEED_MAX);
+					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: scrubShapes(res.summary), next: new Date(next).toISOString() };
+					return { status: "sleeping", until: next, checkpoint: { phase: "run", state: res.state, erroring } };
+				}, context);
+			},
+		},
+		abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
+	} as any);
+
+	/** Create any duty task that does not exist yet, owned (background) by the watch conversation. */
+	async function ensure(harness: any, watchConversationId: number, context: any) {
+		const doc = (await harness.snapshot(DutyTasks as any, context)) as any;
+		const have = doc?.byDuty ?? {};
+		for (const name of Object.keys(DUTIES)) {
+			if (Object.hasOwn(have, name)) continue;
+			await harness.commit(async (tx: any) => {
+				const id = await tx.createTask(DutyTask, { duty: name }, { ownership: { kind: "conversation" }, conversationId: watchConversationId, background: true });
+				(await tx.doc(DutyTasks)).byDuty[name] = id;
+			}, context);
+			log(`duty ${name}: task created`);
+		}
+	}
+	return { extension: defineExtension({ name: "vmh000-duties", tasks: [DutyTask] } as any), ensure };
+}

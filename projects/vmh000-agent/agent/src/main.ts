@@ -19,7 +19,7 @@
 //   GET  /api/submissions/<id>?wait_s=N               status, and the answer once done
 //   GET  /api/conversations/<name>/entries?after=ID&limit=N   simplified transcript (oldest first)
 // Conversation names: lower-case letters, digits and dashes. "ops" is the root conversation.
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -29,6 +29,9 @@ import { AgentDoc, AssistantEntry, createRegistry, defineDoc, Harness } from "@e
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createSkills, INSTRUCTIONS } from "./skills.ts";
 import { createWrites } from "./writes.ts";
+import { createDuties, Feed } from "./duties.ts";
+import { createMcp } from "./mcp.ts";
+import { brokerGet } from "./skills.ts";
 import { registerOwnSecret, scrubAll } from "./scrub.ts";
 import { createUi } from "./ui.ts";
 
@@ -79,6 +82,10 @@ registry.install(Skills);
 // APPROVAL_TTL_S: how long a proposal waits for the owner (default 24 h; the gate's expiry test sets it short).
 const APPROVAL_TTL_S = Math.min(Math.max(Number(env("APPROVAL_TTL_S", "86400")) || 86400, 60), 86400);
 registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: APPROVAL_TTL_S }));
+// Phase 4b: standing duties (read-only checks on a schedule, reported to the watch feed; duties.ts).
+const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, dbFile: DB,
+	statSize: (f) => { try { return statSync(f).size; } catch { return undefined; } } }, (m) => log(m));
+registry.install(Duties.extension);
 const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: INSTRUCTIONS, maxTurns: 12 } as const;
 
 const harness = await Harness.open(await openNodeSqliteStorage(DB), {
@@ -189,7 +196,53 @@ const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) =>
 	req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new Error("body is not JSON")); } });
 });
 const NAME = "([a-z0-9][a-z0-9-]{0,40})";
+// Duty tasks are owned by the "watch" conversation (created once, by name) and created once each.
+await Duties.ensure(harness, (await conversationByName("watch", true))!.id, context);
 const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf });
+
+// ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
+async function entriesOf(name: string, after: number, limit: number) {
+	const conv: any = await conversationByName(name, false);
+	if (!conv) throw new HttpError(404, `no conversation called ${name}`);
+	const page: any = await conv.entries({ order: "ascending", ...(after ? { minEntryId: after + 1 } : {}) }, limit, undefined, context);
+	return { conversation: name, entries: page.items.map(simplify) };
+}
+async function approvalsList() {
+	const all = (await brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "plans")) as any[];
+	const view = (p: any) => ({ id: p.id, status: p.status, summary: p.summary, created: p.created, expires: p.expires, decision: p.decision?.kind, decided: p.decision?.at });
+	const pending = all.filter((x) => x.status === "pending" && Date.parse(x.expires) > Date.now());
+	return { pending: pending.map(view), recent: all.filter((x) => !pending.includes(x)).slice(0, 10).map(view),
+		note: "Only the owner can approve, with Touch ID in the web console at http://localhost:8470." };
+}
+async function watchFeed(n: number) {
+	const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [], status: {} };
+	return { status: f.status, items: f.items.slice(-n).reverse() };
+}
+const mcp = createMcp({
+	log,
+	ask: async (name, text, waitS, requestId) => {
+		const conv = await conversationByName(name, true);
+		const sub = await conv!.submit({ type: "input", content: text, ...(requestId ? { requestId } : {}) } as any, context);
+		log(`mcp submit ${name} submission ${sub.id}`);
+		return settle(conv, sub, waitS);
+	},
+	submission: async (id, waitS) => {
+		const sub: any = await harness.submission(posInt(id, "submission id") as any, context);
+		if (!sub) throw new HttpError(404, "no such submission");
+		const record: any = await sub.status(context);
+		const conv = await harness.conversation(posInt(record.conversationId, "conversation id") as any, context);
+		return settle(conv, sub, waitS);
+	},
+	status: async () => {
+		const a = await approvalsList().catch(() => undefined);
+		const w = await watchFeed(0);
+		return { model: MODEL_ID, phase: 6, conversations: { ops: root.id, ...(await namesMap()) }, pending_approvals: a ? a.pending.length : "broker unreachable",
+			duties: Object.fromEntries(Object.entries<any>(w.status).map(([k, v]) => [k, `${v.ok ? "ok" : "ATTENTION"}: ${v.summary}`])) };
+	},
+	approvals: approvalsList,
+	watch: watchFeed,
+	entries: entriesOf,
+});
 
 createServer(async (req, res) => {
 	const url = new URL(req.url ?? "/", "http://agent");
@@ -203,10 +256,15 @@ createServer(async (req, res) => {
 		// Everything else needs the bearer token (CLI, MCP later) or a UI session cookie; a cookie-
 		// authenticated request that changes something must also carry the UI's CSRF header.
 		if (!bearer && !(await ui.hasSession(req) && ui.csrfOk(req))) { status = 401; return send(res, 401, { error: "not signed in (bearer token or UI session required)" }); }
+		if (url.pathname === "/mcp") {
+			// Bearer token only: a browser session must never be able to drive the MCP endpoint.
+			if (!bearer) { status = 401; return send(res, 401, { error: "bearer token required" }); }
+			return await mcp.handle(req, res);
+		}
 		if (await ui.handleAuthed(req, res, url)) return;
 		let m: RegExpMatchArray | null;
 		if (req.method === "GET" && url.pathname === "/api/status") {
-			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: 5, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...(await namesMap()) } });
+			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: 6, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...(await namesMap()) } });
 		}
 		if (req.method === "GET" && url.pathname === "/api/conversations") {
 			return send(res, 200, { ops: root.id, ...(await namesMap()) });
