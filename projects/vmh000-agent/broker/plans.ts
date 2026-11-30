@@ -55,6 +55,9 @@ export const QUOTA = { total: { vcpus: 16, memory_gib: 64, disk_gib: 600 }, owne
 // Approval policy (S5): these run without the owner's Touch ID when inside the quota; everything else waits.
 const POLICY_APPROVED = new Set(["sandbox_create", "sandbox_reset"]);
 const OWNER_RE = /^[a-z][a-z0-9-]{0,30}$/;
+// The administrator (owner's decision, 2026-11-30): the agent's main conversation "ops" may create sandboxes for any
+// owner and reset or destroy any owner's sandbox. No other conversation can be called "ops" (the name is the root's).
+export const ADMIN_OWNER = "ops";
 
 export function createPlans(d: Deps) {
 	const dir = join(d.stateDir, "plans");
@@ -139,14 +142,17 @@ export function createPlans(d: Deps) {
 				if (!DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10 or arch");
 				const name = String(a?.name ?? "");
 				if (!NAME_RE.test(name)) throw bad("name: 2-31 lower-case letters, digits or dashes, starting with a letter or digit");
-				const owner = actingOwner();
-				if (a?.owner !== undefined && a.owner !== owner) throw new d.VerbError(403, `a sandbox can only be created for the caller's own owner (${owner}), not ${String(a.owner).slice(0, 40)}`);
+				const me = actingOwner();
+				// The administrator names the owner (default: itself); everyone else builds only for themselves.
+				const owner = me === ADMIN_OWNER && a?.owner !== undefined ? String(a.owner) : me;
+				if (!OWNER_RE.test(owner)) throw bad("owner: lower-case letters, digits or dashes, starting with a letter");
+				if (a?.owner !== undefined && a.owner !== owner) throw new d.VerbError(403, `a sandbox can only be created for the caller's own owner (${me}), not ${String(a.owner).slice(0, 40)}`);
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
 				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
 				// Quota: what all sandboxes (and builds in progress), and this owner's, would use with this one added.
 				const { total, owner: mine, over } = await quotaWith({ name, owner, vcpus, memory_gib, disk_gib });
-				return { resolved: { distro, name, owner, vcpus, memory_gib, disk_gib, network: `agents-${owner}`, quota_after: { total, owner: mine }, over_quota: over },
-					summary: `Create sandbox "${name}" for ${owner}: ${distro}, ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk on agents-${owner}${over.length ? ` (OVER QUOTA: ${over.join("; ")})` : ""}` };
+				return { resolved: { distro, name, owner, by: me, vcpus, memory_gib, disk_gib, network: `agents-${owner}`, quota_after: { total, owner: mine }, over_quota: over },
+					summary: `Create sandbox "${name}" for ${owner}${me !== owner ? ` (by the administrator, ${me})` : ""}: ${distro}, ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk on agents-${owner}${over.length ? ` (OVER QUOTA: ${over.join("; ")})` : ""}` };
 			}
 			case "sandbox_reset":
 			case "sandbox_destroy": {
@@ -154,9 +160,11 @@ export function createPlans(d: Deps) {
 				if (!vm.tags.includes("sandbox")) throw new d.VerbError(403, `${vm.name} is not a sandbox (no tag "sandbox"); only sandboxes can be ${verb === "sandbox_reset" ? "reset" : "destroyed"} this way`);
 				const owner = vm.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
 				const me = actingOwner();
-				if (owner !== me) throw new d.VerbError(403, `${vm.name} belongs to ${owner ?? "no owner"}, not ${me}: a conversation acts only on its own owner's sandboxes`);
-				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, ip: vm.ip },
-					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} to its "clean" snapshot (everything since is lost)` : `DESTROY sandbox ${vm.name}${owner ? ` (owner ${owner})` : ""}: delete the VM, its disks and snapshots` };
+				if (!owner || !OWNER_RE.test(owner)) throw new d.VerbError(403, `${vm.name} has no valid owner tag; fix its tags by hand first`);
+				if (owner !== me && me !== ADMIN_OWNER) throw new d.VerbError(403, `${vm.name} belongs to ${owner}, not ${me}: a conversation acts only on its own owner's sandboxes`);
+				const by = me !== owner ? ` (by the administrator, ${me})` : "";
+				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, by: me, ip: vm.ip },
+					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} (owner ${owner})${by} to its "clean" snapshot (everything since is lost)` : `DESTROY sandbox ${vm.name} (owner ${owner})${by}: delete the VM, its disks and snapshots` };
 			}
 			default: throw bad(`unknown verb ${verb}`);
 		}

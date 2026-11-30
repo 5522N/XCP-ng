@@ -766,6 +766,14 @@ async function selftest(): Promise<number> {
 		check("isolation: create for another owner refused", (await tryP(() => pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-i5", owner: "alpha", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "task-i5" }))) === "403");
 		const ic = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-i6", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "task-i6" });
 		check("isolation: create without an owner argument builds for as_owner, on its own network", (ic.resolved as any).owner === "beta" && (ic.resolved as any).network === "agents-beta");
+		// The administrator "ops" acts over all owners; ordinary owners still may not.
+		const ar = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "ops", key: "task-a1" });
+		check("admin: ops may reset another owner's sandbox (policy, owner unchanged)", ar.status === "approved" && (ar.resolved as any).owner === "alpha" && /administrator/.test(ar.summary));
+		const ad = await pp.create({ verb: "sandbox_destroy", args: { name: "sbx-a" }, as_owner: "ops", key: "task-a2" });
+		check("admin: ops destroying another owner's sandbox still waits for Touch ID", ad.status === "pending");
+		const ac = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-a3", owner: "beta", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "ops", key: "task-a3" });
+		check("admin: ops may create for another owner, on that owner's network", (ac.resolved as any).owner === "beta" && (ac.resolved as any).network === "agents-beta");
+		check("admin: ops create with a bad owner refused", (await tryP(() => pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-a4", owner: "Bad!", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "ops", key: "task-a4" }))) === "400");
 		mkdirSync(ppl);
 		check("lock: acquire refused when patch.lock appears (set-then-check)", !lockAcquire("x", "y", pld, ppl).ok && !existsSync(pld));
 		rmSync(pd, { recursive: true, force: true });

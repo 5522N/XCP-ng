@@ -21,6 +21,9 @@ import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { acceptHostKey, RemoteExecutionEnv, scanHostKey, sshConnection, type SshTarget } from "@earendil-works/pi-env";
 import { brokerGet, type BrokerConfig } from "./skills.ts";
 import type { OwnerOf } from "./writes.ts";
+/** The main conversation is the administrator over all owners (owner's decision, 2026-11-30); keep in step with the
+ *  broker's ADMIN_OWNER. Every other conversation sees and works in its own owner's sandboxes only. */
+const ADMIN = "ops";
 import { registerOwnSecret, scrubShapes } from "./scrub.ts";
 
 const GW = "192.0.2.9";
@@ -63,7 +66,7 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		const sb: any = await brokerGet(cfg, `sandboxes/${encodeURIComponent(name)}`, signal);
 		// Per-owner isolation: only this conversation's owner's sandboxes (the same answer whether it exists or not
 		// would hide names better, but the list is the owner's own anyway; the refusal says why).
-		if (sb.owner !== owner) throw new Error(`sandbox ${name} belongs to ${sb.owner ?? "no owner"}, not ${owner}: a conversation works only in its own owner's sandboxes`);
+		if (sb.owner !== owner && owner !== ADMIN) throw new Error(`sandbox ${name} belongs to ${sb.owner ?? "no owner"}, not ${owner}: a conversation works only in its own owner's sandboxes`);
 		if (sb.power_state !== "Running") throw new Error(`sandbox ${name} is ${sb.power_state}`);
 		if (!/^10\.77\.\d{1,3}\.\d{1,3}$/.test(String(sb.ip ?? ""))) throw new Error(`sandbox ${name} has no sandbox-network address yet (${sb.ip ?? "none"})`);
 		// The address is the guest's own report: connect only when the broker confirmed (from XAPI) that the VM is on
@@ -90,14 +93,15 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 
 	const sandboxList = defineTool({
 		name: "sandbox_list", replay: "safe",
-		description: "List THIS conversation's owner's sandbox VMs (name, state, address, size) and the quota use against the limits (all owners' totals included, other owners' sandboxes not listed).",
+		description: "List THIS conversation's owner's sandbox VMs (name, owner, state, address, size) and the quota use against the limits (all owners' totals included). In the main conversation (ops, the administrator) it lists every owner's sandboxes.",
 		parameters: obj({}),
 		execute: async (_a: any, api: any) => {
 			const owner = await ownerOf(api?.conversationId);
 			const all: any = await brokerGet(cfg, "sandboxes", api?.signal);
 			const view = { owner: owner ?? "(this conversation has no usable owner name)", quota: all.quota,
 				use: { total: all.use?.total, mine: owner ? all.use?.by_owner?.[owner] ?? { vcpus: 0, memory_gib: 0, disk_gib: 0 } : undefined },
-				sandboxes: (all.sandboxes ?? []).filter((s: any) => owner && s.owner === owner) };
+				...(owner === ADMIN ? { administrator: true, by_owner: all.use?.by_owner } : {}),
+				sandboxes: (all.sandboxes ?? []).filter((s: any) => owner && (owner === ADMIN || s.owner === owner)) };
 			return { output: [{ type: "text" as const, text: scrubShapes(JSON.stringify(view, null, 1)) }] };
 		},
 	} as any);

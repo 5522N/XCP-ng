@@ -137,9 +137,10 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				distro: oneOf(["rocky9", "rocky10", "arch"]),
 				name: str({ description: "new VM name: 2-31 lower-case letters, digits or dashes; start sandboxes with sbx-" }),
 				vcpus: int({ minimum: 1, maximum: 8 }), memory_gib: int({ minimum: 1, maximum: 32 }), disk_gib: int({ minimum: 10, maximum: 200 }),
-			}), ({ distro, name, vcpus, memory_gib, disk_gib }) => ({ distro, name, vcpus, memory_gib, disk_gib }), "policy", true),
-		change("sandbox_reset", "Reset one of THIS conversation's owner's sandboxes to its 'clean' snapshot: everything changed inside it since it was built is lost. Other owners' sandboxes are refused.", obj({ name: vmName }), (a) => a, "policy", true),
-		change("sandbox_destroy", "Destroy one of THIS conversation's owner's sandboxes: delete it with its disks and snapshots. Other owners' sandboxes are refused.", obj({ name: vmName }), (a) => a, "owner", true),
+				owner: opt(str({ description: "ONLY in the main conversation (ops, the administrator): the owner to build it for (default ops). Any other conversation always builds for itself; naming another owner there is refused." })),
+			}), ({ distro, name, vcpus, memory_gib, disk_gib, owner }) => ({ distro, name, vcpus, memory_gib, disk_gib, ...(owner ? { owner } : {}) }), "policy", true),
+		change("sandbox_reset", "Reset one of THIS conversation's owner's sandboxes (the main conversation, ops, may reset any owner's) to its 'clean' snapshot: everything changed inside it since it was built is lost. Other owners' sandboxes are refused.", obj({ name: vmName }), (a) => a, "policy", true),
+		change("sandbox_destroy", "Destroy one of THIS conversation's owner's sandboxes (the main conversation, ops, may destroy any owner's): delete it with its disks and snapshots. Other owners' sandboxes are refused.", obj({ name: vmName }), (a) => a, "owner", true),
 	];
 	return defineExtension({ name: "vmh000-write", tools });
 }
