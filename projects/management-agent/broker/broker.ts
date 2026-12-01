@@ -789,9 +789,11 @@ export function failedUnitsLogin(v: KrVm): { user: string; args: string[] } {
 }
 /** Read the check's output (E006). The script ends with `true`, so any non-zero exit (255: SSH could not log in; 1 with
  *  `incomplete`: killed at the time limit) means the check did not run: that THROWS, so it never reads as "nothing
- *  failed". (autopilot.ts still maps a throw to an empty list: handed off to its package.) */
+ *  failed". (The autopilot keeps the error per VM in its status and notes it once a day: H08.) */
 export function failedUnitsFrom(r: { code: number; out: string; err: string; incomplete?: string }): string[] {
-	if (r.code !== 0 || r.incomplete) throw new Error(`service check failed (exit ${r.code}${r.incomplete ? `, ${r.incomplete}` : ""}): ${scrubCut(r.err.trim(), 160, "tail")}`);
+	// printable (H08): this text is kept in the autopilot's status and its daily note; the ssh standard error can carry
+	// text the guest wrote, so no raw control character or line break goes on (as for the sweep's detail, H21).
+	if (r.code !== 0 || r.incomplete) throw new Error(`service check failed (exit ${r.code}${r.incomplete ? `, ${r.incomplete}` : ""}): ${printable(scrubCut(r.err.trim(), 160, "tail")).slice(-160)}`);
 	return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
 }
 /** The agent's own snapshots (done snapshot_create plans, by the uuid XO returned) that STILL EXIST in XO (`existing`:
@@ -1585,6 +1587,10 @@ async function selftest(): Promise<number> {
 			check("E006: an SSH failure, a killed read or a failed script is an error, not an empty list",
 				throws({ code: 255, out: "", err: "Permission denied" }) && throws({ code: 1, out: "", err: "", incomplete: "time limit" }) && throws({ code: 1, out: "x.service\n", err: "" })
 				&& JSON.stringify(failedUnitsFrom({ code: 0, out: "a.service\n\n", err: "" })) === '["a.service"]' && failedUnitsFrom({ code: 0, out: "", err: "" }).length === 0);
+			// H08: the autopilot now keeps this error in /v1/autopilot (service_check_errors) and in a daily note, so the ssh
+			// standard error in it (guest-controlled text) must carry no raw control character or line break (as H21).
+			let svcMsg = ""; try { failedUnitsFrom({ code: 255, out: "", err: "Warning: x\u001b[2J\u0007\nforged line\r\n" }); } catch (e: any) { svcMsg = String(e?.message); }
+			check("H08: the service check's error text holds no control characters or line breaks", svcMsg.includes("forged line") && !/[\u0000-\u001f\u007f-\u009f]/.test(svcMsg), JSON.stringify(svcMsg));
 		}
 		// F09 / E003: the sandbox address test follows the configured sandbox prefix (a test prefix here), not a literal.
 		check("F09: a sandbox address is judged by the configured sandbox prefix", sandboxAddressOk("10.99.0.5", "10.99.0.", "10.99")
