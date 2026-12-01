@@ -23,6 +23,7 @@
 () {
   emulate -L zsh
   local f=${SITE_CONF:-$1/../site.conf} line k v
+  local -A seen                                               # keys already read from the file (duplicates)
   if [[ ! -r $f ]]; then
     print -u2 "site.sh: $f not found or unreadable: copy site.conf.example to site.conf and fill it in"
     return 1
@@ -34,6 +35,14 @@
       return 1
     fi
     k=$match[1] v=$match[2]
+    # A key given twice is refused (H16, 2026-12-01). This reader kept the FIRST value while the broker's reader
+    # (broker/site.ts) keeps the LAST, so an edit that left the old line in place made the host scripts and the broker
+    # aim at different machines without a word. Refusing makes the mistake visible instead.
+    if (( ${+seen[$k]} )); then
+      print -u2 "site.sh: $k appears more than once in $f: keep one line"
+      return 1
+    fi
+    seen[$k]=1
     [[ $v == \"*\" && ${#v} -ge 2 ]] && v=${v[2,-2]}          # optional surrounding double quotes
     [[ -n ${(P)k-} ]] || typeset -g "$k=$v"                   # the environment wins
   done < $f
