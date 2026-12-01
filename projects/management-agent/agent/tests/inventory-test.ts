@@ -191,6 +191,21 @@ const invAt = (vms: any[], now: number) => inventory(vms, iso(now - HOUR));
 	const u3 = inventoryFindings(w("unknown", ""), frozen(u2.state), T0 + 2 * HOUR, true);
 	check("watched unit 'unknown': no finding; 'inactive/not-found': one; 'unknown' again keeps it (no false resolved)",
 		u1.events.length === 0 && u1.ok && u2.events.length === 1 && /pg\.service is inactive\/not-found/.test(u2.events[0].text) && u3.events.length === 0 && !u3.ok, JSON.stringify([u1.events, u2.events, u3.events]));
+	// Review 2: VMs and units named "__proto__" / "constructor" are ordinary keys (no prototype reads or writes), through a
+	// structuredClone (frozen) and a JSON round trip of the state.
+	const evil = (status: string, at: number) => ["__proto__", "constructor", "hasOwnProperty"].map((vm) => entry(vm, { status, collected_at: iso(at), detail: "x",
+		units: { failed: [], watched: [{ unit: "__proto__", active: "failed", sub: "failed", enabled: null, since: null, restartable: false }] } }));
+	const p1 = inventoryFindings(inventory(evil("unreachable", T0)), null, T0, true);
+	const p2 = inventoryFindings(inventory(evil("unreachable", T0 + 6 * HOUR)), JSON.parse(JSON.stringify(p1.state)), T0 + 6 * HOUR, true);
+	const p3 = inventoryFindings(invAt(evil("ok", T0 + 12 * HOUR), T0 + 12 * HOUR), frozen(p2.state), T0 + 12 * HOUR, true);
+	const p4 = inventoryFindings(invAt(evil("ok", T0 + 12 * HOUR), T0 + 13 * HOUR), JSON.parse(JSON.stringify(p3.state)), T0 + 13 * HOUR, true);
+	check("review 2: VMs called __proto__/constructor are counted like any other (unreachable twice -> 3 alerts, all own keys)",
+		p1.events.length === 0 && p2.events.filter((e) => /unreachable in 2/.test(e.text)).length === 3
+		&& Object.hasOwn(p2.state.unreach, "__proto__") && p2.state.unreach["__proto__"].n === 2 && Object.getPrototypeOf(p2.state.unreach) === null, JSON.stringify([p1.events, p2.events]));
+	check("review 2: then reachable with a unit '__proto__' failed: unreachable resolved, unit findings raised, nothing on the next run; Object.prototype untouched",
+		p3.events.filter((e) => e.level === "recovered").length === 3 && p3.events.filter((e) => /watched unit __proto__ is failed/.test(e.text)).length === 3
+		&& p4.events.length === 0 && Object.hasOwn(p3.state.problems, "unit:__proto__:__proto__") && !("n" in Object.prototype) && !("mark" in Object.prototype) && ({} as any).vm === undefined,
+		JSON.stringify([p3.events, p4.events]));
 	// Malformed broker data does not throw.
 	let threw = "";
 	try { inventoryFindings({ vms: [null, { vm: 7 }, { vm: "web-01", units: { watched: "x" } }] }, null, T0, true); inventoryFindings(null, null, T0, false); } catch (e: any) { threw = String(e?.message ?? e); }
@@ -269,11 +284,16 @@ const invAt = (vms: any[], now: number) => inventory(vms, iso(now - HOUR));
 		bad.every((b) => (b as any).error === "bad VM name") && ["vm", "vm-inventory", "vm-stats"].every((v) => (viewPath(v, q("name=a/b")) as any).error === "bad VM name"), JSON.stringify(bad));
 	check("viewPath: an unknown view is refused; log entries still clamped",
 		(viewPath("plans", q("")) as any).error === "no such view" && (viewPath("log", q("entries=999")) as any).path === "log?entries=50", JSON.stringify(viewPath("log", q("entries=999"))));
+	const dots = [".", "..", "%2E%2E"].flatMap((n) => ["vm", "vm-inventory", "vm-stats", "vm-activity"].map((v) => viewPath(v, q(`name=${n}`))));
+	check("review 5: '.' and '..' are refused for every per-VM view (they would climb the broker path)", dots.every((b) => (b as any).error === "bad VM name") && !validVmName(".") && !validVmName("..") && validVmName("...") && validVmName(".x"), JSON.stringify(dots));
 	check("validVmName: types and limits", validVmName("web-01") && !validVmName(7) && !validVmName("") && !validVmName("a/b") && validVmName("x".repeat(200)) && !validVmName("x".repeat(201)));
 
 	check("namesVm: whole word only ('web-01' not inside 'my-web-01', 'web-01b' or 'web-01_x'; fine before punctuation)",
 		namesVm("autopilot rb_restart web-01: ok", "web-01") && namesVm("(web-01)", "web-01") && namesVm("ends with web-01.", "web-01")
 		&& !namesVm("my-web-01 is down", "web-01") && !namesVm("web-01b is down", "web-01") && !namesVm("web-01_x", "web-01") && !namesVm("anything", ""), "");
+	check("review 4: namesVm uses the broker's rule: 'lab.xo', 'xo.sh', 'xo/x' and 'XO' do not name xo; 'xo.', 'xo:', '(xo)', 'xo/' do",
+		!namesVm("backup of lab.xo done", "xo") && !namesVm("ran xo.sh", "xo") && !namesVm("path xo/x", "xo") && !namesVm("XO is up", "xo")
+		&& namesVm("restarted xo.", "xo") && namesVm("xo: ok", "xo") && namesVm("(xo)", "xo") && namesVm("dir xo/ empty", "xo") && namesVm("a xo.-b", "xo"), "");
 	check("namesVm: names with regexp characters are matched literally", namesVm("guard probe [restore test] lab-rhel: paused", "[restore test] lab-rhel") && !namesVm("web-0x1", "web-0.1") && namesVm("web-0.1 ok", "web-0.1"));
 
 	const items = [
