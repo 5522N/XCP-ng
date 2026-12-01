@@ -346,7 +346,11 @@ function triagePlan(items: any[], st: TriageState, now: number) {
 	// entry had expired.
 	const c = st.cursor;
 	let from = -1;
-	if (c) for (let k = items.length - 1; k >= 0; k--) if (items[k]?.at === c.at && items[k]?.duty === c.duty && items[k]?.text === c.text) { from = k; break; }
+	// The FIRST match, not the last (REVIEW-1): one duty run can write two identical items (same stamp, duty and text),
+	// and when alerts are left waiting the cursor is the last alert taken, so a later identical copy may follow it with
+	// waiting alerts in between. Starting after that copy skipped them for good; starting after the first copy only
+	// re-scans items whose alerts are already in `seen`. Identical items from different runs cannot occur (new stamp).
+	if (c) for (let k = 0; k < items.length; k++) if (items[k]?.at === c.at && items[k]?.duty === c.duty && items[k]?.text === c.text) { from = k; break; }
 	const scan = from >= 0 ? items.slice(from + 1) : items.filter((i) => typeof i?.at === "string" && (c ? i.at >= st.lastAt : i.at > st.lastAt));
 	const fresh = scan.filter((i) => typeof i?.at === "string" && i.duty !== "triage" && i.level === "alert");
 	const todo: any[] = [];
