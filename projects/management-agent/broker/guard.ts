@@ -54,6 +54,9 @@ export type Finding = {
 	/** F10: when the guard saw that the VM it had contained was released (a fresh dom0 read); the finding is then
 	 *  closed: it no longer matches new hits and is no evidence for containing by policy. */
 	released_at?: string;
+	/** REVIEW-2: where agent-gw's log stood when the pause took effect (ms, the gateway's clock as far as it is
+	 *  known): on a release, this VM's gateway events up to here are forgotten, and nothing newer. */
+	gw_cut?: number;
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -507,11 +510,17 @@ export function createGuard(d: GuardDeps) {
 			while (events.length && events[0].at < t - 6 * MIN) events.shift();
 			const holds: Record<string, string> = readJson<any>(holdFile, { vms: {} }).vms ?? {};
 			const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
-			const hits = [...gwRules(events, inv, t, c.thresholds, gwAddr), ...hostRules(samples, c.thresholds)].filter((h) => {
+			// A function, so the hits can be built again after a release has removed a VM's old events (REVIEW-2).
+			const ruleHits = () => [...gwRules(events, inv, t, c.thresholds, gwAddr), ...hostRules(samples, c.thresholds)].filter((h) => {
 				if (holds[h.vm] && Date.parse(holds[h.vm]) > t) return false;                       // test hold
 				if (h.rule !== "G1" && h.rule !== "G5" && (busy.all || busy.vms.includes(h.vm))) return false; // legitimately busy
 				return true;
 			});
+			let hits = ruleHits();
+			// REVIEW-2: the gateway log's position when a pause has just taken effect (read after contain() returned):
+			// the newest event counted, or the clock now if later (agent-gw's and the Mac's clocks agree within the
+			// minute E098 reports on).
+			const pauseCut = () => Math.max(st.gwLast ?? 0, now());
 			const iso = new Date(t).toISOString();
 			const keyOf = (x: { rule: string; uuid?: string; vm: string }) => `${x.rule}:${x.uuid ?? x.vm}`;
 			// A finding still open for this hit: same rule and VM, seen in the last 10 minutes, and not closed by a release.
@@ -527,10 +536,14 @@ export function createGuard(d: GuardDeps) {
 			for (const [u, at] of releasedAt) if (t - at > 17 * MIN) releasedAt.delete(u);
 			if (toCheck.length) { try { released = parseReleased(await d.dom0(containedScript(toCheck)), toCheck); } catch {} }
 			for (const u of released) {
-				let vmName = u, pausedAt = 0;
-				for (const f of st.findings) if (f.uuid === u && f.contained_at && !f.released_at) { f.released_at = iso; vmName = f.vm; pausedAt = Math.max(pausedAt, Date.parse(f.contained_at)); }
-				// Gateway events carry agent-gw's clock: everything of this VM up to the newest event already counted goes.
-				const evCut = Math.max(t, st.gwLast ?? 0);
+				let vmName = u, pausedAt = 0, evCut = 0;
+				for (const f of st.findings) if (f.uuid === u && f.contained_at && !f.released_at) {
+					f.released_at = iso; vmName = f.vm; pausedAt = Math.max(pausedAt, Date.parse(f.contained_at));
+					evCut = Math.max(evCut, f.gw_cut ?? Date.parse(f.contained_at));
+				}
+				// REVIEW-2: only this VM's events from before its PAUSE go (a paused VM sends nothing). Cutting at the
+				// moment the release was SEEN also threw away the behaviour after the release that revealed it, which can
+				// be minutes of it. Findings saved before this field existed fall back to contained_at (the Mac's clock).
 				const macs = new Set(Object.entries(inv.macs).filter(([, v]) => v === u).map(([m]) => m));
 				for (let i = events.length - 1; i >= 0; i--) if (events[i].mac && macs.has(events[i].mac!) && events[i].at <= evCut) events.splice(i, 1);
 				// The host samples are NOT edited: they are shared by every VM, and without this VM's rows its earlier
@@ -541,8 +554,9 @@ export function createGuard(d: GuardDeps) {
 				releasedAt.set(u, pausedAt || t);
 				await d.logmd(`Guard** ${vmName}: released (no contained tag, running); its guard findings are closed and its earlier evidence no longer counts.`);
 			}
+			// Built again on what is left: a hit made before the cut could mix pre-pause and post-release evidence.
+			if (released.size) hits = ruleHits();
 			for (const h of hits) {
-				if (h.uuid && released.has(h.uuid)) continue; // its evidence predates the release (forgotten above)
 				const rel = h.uuid ? releasedAt.get(h.uuid) : undefined;
 				// Judged by the newest SAMPLE's time, not the clock: while samples fail, the old ones stay in the buffer
 				// and the rules keep re-reading them (REVIEW-1).
@@ -576,7 +590,7 @@ export function createGuard(d: GuardDeps) {
 						f.action = r.ok ? `paused (attempt ${f.attempts})` : `pause FAILED (attempt ${f.attempts}): ${r.line.slice(0, 160)}`;
 						const raised = was !== "act" ? `, was ${was}: the scope acts now` : "";
 						if (r.ok) {
-							f.contained_at = iso;
+							f.contained_at = iso; f.gw_cut = pauseCut();
 							await d.logmd(`GUARD CONTAINED** ${h.vm} (${h.rule}, finding \`${f.id}\`, attempt ${f.attempts}${raised}): ${h.evidence}.`);
 							await d.notify("vmh000 GUARD: VM paused", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
 						} else if (raised) {
@@ -597,7 +611,7 @@ export function createGuard(d: GuardDeps) {
 				if (dec.mode === "act") {
 					const r = await d.contain(h.vm, `guard ${h.rule}: ${h.evidence}`);
 					f.attempts = 1;
-					f.action = r.ok ? "paused" : `pause FAILED (attempt 1, retried every 30 s): ${r.line.slice(0, 160)}`; if (r.ok) f.contained_at = iso;
+					f.action = r.ok ? "paused" : `pause FAILED (attempt 1, retried every 30 s): ${r.line.slice(0, 160)}`; if (r.ok) { f.contained_at = iso; f.gw_cut = pauseCut(); }
 					await d.logmd(r.ok ? `GUARD CONTAINED** ${h.vm} (${h.rule}, finding \`${f.id}\`): ${h.evidence}. Paused. Only the owner releases it (Touch ID, or scripts/vm-contain.sh release).`
 						: `GUARD CONTAINMENT FAILED** ${h.vm} (${h.rule}, finding \`${f.id}\`): ${h.evidence}. ${f.action}`);
 					await d.notify(r.ok ? "vmh000 GUARD: VM paused" : "vmh000 GUARD: pause FAILED, retrying", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));

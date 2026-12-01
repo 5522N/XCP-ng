@@ -458,6 +458,38 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		now = (T0 + 9000) * 1000;
 		const stale = [await staleRun("incomplete", 180), await staleRun("throw", 180), await staleRun("incomplete", 30)];
 		check("guard F10: a released VM is not paused again on stale samples from before its pause", stale.every((x) => x.endsWith(": 1")), stale.join(", "));
+		// REVIEW-2 (F10): the first hit after a release may itself be post-release behaviour (the release is only seen
+		// when a hit lands on the contained finding). sbx-c is paused, released 7 minutes later (its old events have aged
+		// out, the finding is still open), probes 4 destinations once 30 s after: it must be paused again.
+		rmSync(join(dir, "guard-state.json")); contained = []; cState = "sandbox,contained|paused"; invHasD = true; txD = 0;
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		now = (T0 + 12000) * 1000; gwText = probeC(T0 + 11990);
+		g = createGuard(deps2); await g.tick();
+		const pauseAt = now;
+		for (let i = 1; i <= 20 && contained.length < 2; i++) {
+			now += 30_000;
+			if (now - pauseAt === 420_000) cState = "sandbox|running";
+			if (now - pauseAt === 450_000) gwText += "\n" + [0, 1, 2, 3].map((k) => lan(Math.floor(now / 1000) - 5 + k, macC, "enX1", "10.99.0.120", `172.16.5.${60 + k}`, "TCP", 22)).join("\n");
+			await g.tick();
+		}
+		check("guard F10: one burst right after a release is enough to pause the sandbox again (the hit that reveals the release counts)", contained.length === 2, `pauses ${contained.length}`);
+		// The same for a flood (G2): lab-d paused, released 3 minutes later, floods again at once: paused again within
+		// about two minutes of the release (G2 needs 2 minutes of flooding).
+		rmSync(join(dir, "guard-state.json")); contained = []; gwText = ""; cState = "contained|paused";
+		let floodOn = true, relD = 0, pausedD = 0;
+		const UDs = "aaaaaaaa-0000-0000-0000-0000000000d4";
+		g = createGuard({ ...deps2,
+			dom0: async (s: string) => s.includes("param-name=power-state") ? `C|${UDs}|${cState}\nEND|1\n` : deps2.dom0(s),
+			contain: async (vm: string) => { contained.push(vm); floodOn = false; return { ok: true, line: "CONTAIN_OK" }; } });
+		for (let i = 0; i < 40 && contained.length < 2; i++) {
+			now += 30_000;
+			if (floodOn) txD += 30 * 80 * 2 ** 20;
+			if (contained.length === 1 && !pausedD) pausedD = now;
+			if (pausedD && !relD && now - pausedD >= 180_000) { cState = "|running"; relD = now; floodOn = true; }
+			await g.tick();
+			if (contained.length === 2) break;
+		}
+		check("guard F10: a flood resumed right after a release is paused again within about two minutes", contained.length === 2 && now - relD <= 150_000, `pauses ${contained.length}, ${(now - relD) / 1000} s after the release`);
 		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
 		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
 		// findings keep their values and meaning.
