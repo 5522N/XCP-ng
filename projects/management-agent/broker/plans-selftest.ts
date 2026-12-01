@@ -132,5 +132,24 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("F07: a deny reason with line breaks is stored as one line", d.status === "denied" && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(reason) && reason.includes("## 2099-01-01") && reason.endsWith("end"), JSON.stringify(reason));
 			check("F07: the LOG.md entry for the denial is one paragraph (no line break at all)", /Plan denied/.test(logged) && !/[\r\n\u2028\u2029\u0085]/.test(logged), JSON.stringify(logged.slice(-80)));
 		}
+		// F06: caller plans (create) and the autopilot's plans (createInternal) live in separate key namespaces.
+		{
+			const { pp, edit } = world(root, "f06");
+			const day = new Date().toISOString().slice(0, 10);
+			check("F06: a caller key with the reserved autopilot- prefix is refused (400)",
+				(await status(() => pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: `autopilot-start-lab-off-${day}-0` }))) === "400");
+			// A caller plan planted under the autopilot's next key before this fix (a file on disk): createInternal ignores it.
+			const planted = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f06-plant" });
+			edit(planted.id, (j) => { j.key = `autopilot-start-lab-off-${day}-1`; });
+			const ip = await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", `autopilot-start-lab-off-${day}-1`, "policy (autopilot test)");
+			check("F06: createInternal never returns a caller plan that holds its key (it makes its own rb_* plan)", ip.id !== planted.id && ip.verb === "rb_start" && ip.status === "approved", `${ip.verb} ${ip.status}`);
+			check("F06: createInternal with the same key again returns the same internal plan (idempotent)",
+				(await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", `autopilot-start-lab-off-${day}-1`, "policy (autopilot test)")).id === ip.id);
+			const ir = await pp.createInternal("rb_reboot", { vm: "lab-1", uuid: "u-lab1", probe: 22 }, "Reboot lab-1", "shared-key-1", "policy (autopilot test)");
+			const other = await pp.createInternal("rb_backup", { schedule: "s", job: "j" }, "Backup", "shared-key-1", "policy (autopilot test)");
+			check("F06: createInternal never returns an internal plan of another verb", other.id !== ir.id && other.verb === "rb_backup");
+			const cp = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "shared-key-1" });
+			check("F06: a caller key equal to an internal plan's key never returns that (approved) internal plan", cp.id !== ir.id && cp.id !== other.id && cp.verb === "vm_start" && cp.status === "pending", `${cp.verb} ${cp.status}`);
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

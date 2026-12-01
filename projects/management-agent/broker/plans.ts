@@ -65,6 +65,11 @@ const OWNER_RE = /^[a-z][a-z0-9-]{0,30}$/;
 // The administrator (owner's decision, 2026-11-30): the agent's main conversation "ops" may create sandboxes for any
 // owner and reset or destroy any owner's sandbox. No other conversation can be called "ops" (the name is the root's).
 export const ADMIN_OWNER = "ops";
+// The broker's own autopilot plans (createInternal): verbs no caller can propose (resolve() refuses them), and a key
+// prefix no caller may use (F06). An internal plan is recognised by its verb, which create() can never produce.
+const INTERNAL_VERB_RE = /^rb_(start|reboot|service|backup|snapshot|patch)$/;
+const INTERNAL_KEY_PREFIX = "autopilot-";
+const isInternal = (p: { verb: string }) => INTERNAL_VERB_RE.test(p.verb);
 
 export function createPlans(d: Deps) {
 	const dir = join(d.stateDir, "plans");
@@ -232,7 +237,11 @@ export function createPlans(d: Deps) {
 	async function create(body: any): Promise<Plan> {
 		const key = String(body?.key ?? "");
 		if (!/^[\w:.-]{1,120}$/.test(key)) throw bad("key is required (the caller's idempotency key)");
-		const same = all().find((p) => p.key === key);
+		// Caller keys and the autopilot's keys are separate namespaces (F06): the autopilot's keys are predictable, and a
+		// caller plan stored under one made the autopilot's runbook fail and trip its breaker. The prefix is reserved,
+		// and the lookup below never returns an internal (rb_*) plan, whatever its key.
+		if (key.startsWith(INTERNAL_KEY_PREFIX)) throw bad(`keys starting with ${INTERNAL_KEY_PREFIX} are reserved for the broker's autopilot`);
+		const same = all().find((p) => p.key === key && !isInternal(p));
 		if (same) return same; // the same tool call asking again (replay, wake) gets the same plan
 		const { resolved, summary } = await resolve(String(body?.verb ?? ""), body?.args ?? {}, body?.as_owner);
 		const ttl = Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
@@ -260,8 +269,11 @@ export function createPlans(d: Deps) {
 	/** Phase 8b: an approved plan made by the broker's own autopilot (never reachable over HTTP: the routes call
 	 *  create(), whose resolve() does not know the rb_* verbs). The autopilot checked the preconditions itself. */
 	async function createInternal(verb: string, args: Record<string, unknown>, summary: string, key: string, by: string): Promise<Plan> {
-		if (!/^rb_(start|reboot|service|backup|snapshot|patch)$/.test(verb)) throw bad(`not an internal verb: ${verb}`);
-		const same = all().find((p) => p.key === key);
+		if (!INTERNAL_VERB_RE.test(verb)) throw bad(`not an internal verb: ${verb}`);
+		// Only an internal plan of the SAME verb counts as "the same attempt" (F06). Any other plan under this key (a caller
+		// plan stored before the prefix was reserved, or another runbook's) is ignored: a fresh rb_* plan is made. Throwing
+		// instead would again count as a failed runbook and trip the autopilot's breaker.
+		const same = all().find((p) => p.key === key && p.verb === verb && isInternal(p));
 		if (same) return same;
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb, args, resolved: args, summary,
 			created: new Date().toISOString(), expires: new Date(Date.now() + 3600_000).toISOString(), status: "approved",
