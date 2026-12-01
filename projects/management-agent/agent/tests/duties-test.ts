@@ -123,6 +123,32 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 		typeof nextAfter === "function" ? String([nextAfter(DUTIES.logs, t0, t0 + 9 * M) - t0, nextAfter(DUTIES.health, t0, t0 + 2 * M) - t0]) : "no nextAfter");
 }
 
+// H13 (guard E103/E027): the guard duty alerts on the guard's own trouble that it reported only in its status: a state
+// file it cannot save, an unreadable guard.json, a state file found unreadable at start, and a guard whose rules stopped
+// running (last_tick does not move across two duty runs while it is on). One alert each, one "resolved" each.
+{
+	const gd = DUTIES.guard;
+	const base = (extra: any = {}) => ({ guard: { config: { enabled: true, sandboxes: "observe", others: "observe" }, errors: 0, findings: [], contained: [], ...extra } });
+	const seq = async (replyList: any[]) => { const out: any[] = []; let st: any = null; for (const r of replyList) { replies = r; const x = await gd.check(st === null ? null : deepFreeze(structuredClone(st)), deps); out.push(x); st = x.state; } return out; };
+	const t = (m: number) => new Date(Date.parse("2026-12-01T10:00:00Z") + m * 60_000).toISOString();
+	const s = await seq([base({ last_tick: t(0) }), base({ last_tick: t(2), save_error: "EACCES: permission denied" }), base({ last_tick: t(4), save_error: "EACCES: permission denied" }), base({ last_tick: t(6) })]);
+	check("H13: a state file the guard cannot save: not ok, one alert, no repeat, one 'resolved' when it saves again",
+		s[0].ok && !s[1].ok && s[1].events.length === 1 && s[1].events[0].level === "alert" && /cannot save/.test(s[1].events[0].text) && /EACCES/.test(s[1].summary)
+		&& s[2].events.length === 0 && s[3].ok && s[3].events.length === 1 && s[3].events[0].level === "recovered", JSON.stringify(s.map((x) => [x.ok, x.events, x.summary])));
+	const c = await seq([base({ last_tick: t(0), config_error: "Unexpected token" }), base({ last_tick: t(2), state_lost: t(-5) })]);
+	check("H13: an unreadable guard.json and a state file lost at start each give one alert",
+		!c[0].ok && c[0].events.some((e: any) => e.level === "alert" && /guard\.json/.test(e.text)) && !c[1].ok && c[1].events.some((e: any) => e.level === "alert" && /state file was unreadable/.test(e.text))
+		&& c[1].events.some((e: any) => e.level === "recovered" && /guard\.json/.test(e.text)), JSON.stringify(c.map((x) => x.events)));
+	const st = await seq([base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(8) })]);
+	check("H13: rules that stop running (last_tick unchanged on two later runs) give one alert, and one 'resolved' when it moves",
+		st[0].ok && st[1].ok && !st[2].ok && st[2].events.length === 1 && /has not run its checks/.test(st[2].events[0].text) && st[3].events.length === 0 && st[4].ok && st[4].events.length === 1 && st[4].events[0].level === "recovered",
+		JSON.stringify(st.map((x) => [x.ok, x.events])));
+	const old = await seq([base(), base(), base(), base()]);
+	check("H13: a broker without last_tick (older code) gives no staleness alert", old.every((x) => x.ok && !x.events.length), JSON.stringify(old.map((x) => x.events)));
+	const off = (await seq([base({ last_tick: t(0) }), { guard: { ...base({ last_tick: t(0) }).guard, config: { enabled: false, sandboxes: "observe", others: "observe" } } }, { guard: { ...base({ last_tick: t(0) }).guard, config: { enabled: false, sandboxes: "observe", others: "observe" } } }, { guard: { ...base({ last_tick: t(0) }).guard, config: { enabled: false, sandboxes: "observe", others: "observe" } } }]));
+	check("H13: a guard switched off (its ticks stop on purpose) gives no staleness alert", !off.some((x) => x.events.some((e: any) => /has not run its checks/.test(e.text))), JSON.stringify(off.map((x) => x.events)));
+}
+
 // H10 (E002): a duty's macOS notification is titled with the event's own level; an "info" event was titled "recovered".
 {
 	const { createDuties } = await import("../src/duties.ts");
