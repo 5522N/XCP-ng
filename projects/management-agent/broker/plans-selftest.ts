@@ -476,5 +476,18 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("REVIEW-6: a destroy approved before the containment is not told allow-contained", /no-4th/.test(r1), r1);
 			check("REVIEW-6: a destroy proposed while contained says so in its summary and, owner-approved, is told allow-contained", /CONTAINED/.test(d2.summary) && /allow-contained/.test(r2), `${d2.summary} | ${r2}`);
 		}
+		// REVIEW-8 (E004): a plan file that is repaired and then damaged again is named in the broker log again.
+		{
+			const { pp, w } = world(root, "rv8");
+			const f = join(w.dir, "plans", "p-damaged0000009.json");
+			const errs: string[] = [], orig = console.error;
+			console.error = (...a: unknown[]) => { errs.push(a.join(" ")); };
+			try {
+				writeFileSync(f, ""); pp.list();
+				writeFileSync(f, JSON.stringify({ id: "p-damaged0000009", key: "k9", verb: "vm_start", args: {}, resolved: {}, summary: "s", created: new Date().toISOString(), expires: new Date(Date.now() + 3600_000).toISOString(), status: "denied" })); pp.list();
+				writeFileSync(f, ""); pp.list();
+			} finally { console.error = orig; }
+			check("REVIEW-8: a damaged plan file is logged again after it was readable in between", errs.filter((e) => e.includes("p-damaged0000009")).length === 2, String(errs.length));
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

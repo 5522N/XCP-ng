@@ -178,7 +178,7 @@ export function createPlans(d: Deps) {
 	// repairs or removes the file by hand.
 	const unreadable = new Set<string>();
 	const all = () => readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).flatMap((f) => {
-		try { return [load(f.slice(0, -5))]; } catch (e: any) {
+		try { const p = load(f.slice(0, -5)); unreadable.delete(f); return [p]; } catch (e: any) { // readable again: log it anew if damaged later (REVIEW-8)
 			if (!unreadable.has(f)) { unreadable.add(f); console.error(`${new Date().toISOString()} plans: skipping ${f}: ${d.scrub(String(e?.message ?? e)).slice(0, 200)}`); }
 			return [];
 		}
