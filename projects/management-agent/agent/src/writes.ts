@@ -101,7 +101,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 	const GATE_TEXT = {
 		owner: "NEEDS THE OWNER'S APPROVAL: the call waits until the owner approves (Touch ID) or denies it in the console, or the request expires; then it runs and reports. Only call this when the owner asked for exactly this change.",
 		policy: "Runs at once when inside the sandbox quota (no approval needed); over the quota it waits for the owner's Touch ID like other changes.",
-		contain: "Runs AT ONCE (no approval) for a sandbox this conversation may act on, or when the broker's guard currently has a finding for that VM; otherwise it waits for the owner's Touch ID. Only the owner can release a contained VM.",
+		contain: "Runs AT ONCE (no approval) for a sandbox this conversation may act on, or when the broker's guard currently has a finding for that VM; otherwise it waits for the owner's Touch ID (in the triage conversation it is withdrawn and refused instead: recommend the stop in the report). Only the owner can release a contained VM.",
 	};
 	const change = (name: string, description: string, parameters: any, toBroker: (a: any) => Record<string, unknown> = (a) => a, gate: keyof typeof GATE_TEXT = "owner", sandbox = false) =>
 		defineTool({
