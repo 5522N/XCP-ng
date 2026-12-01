@@ -25,8 +25,7 @@
 #      retrying every night would only repeat them; the summary says what to look at). NOT marked done
 #      (since 2026-12-01, review item E121) when no VM could be patched at all, or when a guest named in
 #      SITE_GUESTS (site.conf) was neither a target nor tagged no-auto-patch (missing, not running, or no
-#      guest agent data): the next daily run tries again, and patches only the VMs this month's runs
-#      have not attempted yet (patch-attempted-YYYY-MM in the state folder).
+#      guest agent data): the next daily run tries again.
 # Arch VMs stop with "read the news" when archlinux.org has news since their last upgrade: that is
 # deliberate (Arch's rule); the summary flags it for an agent session to read and re-run.
 set -u
@@ -147,51 +146,33 @@ echo "not handled automatically: ${skipped:-none}"
 echo "excluded (no-auto-patch): ${excluded:-none}; not running: ${notrunning:-none}; expected but not patchable now: ${(j:, :)missed:-none}"
 if (( dry )); then echo "=== dry run: nothing changed"; exit 0; fi
 
-# >>> patch-monthly: attempted this month
-# A month held open (see "expected guests") is run again by the next daily firing. That run must not patch again the
-# VMs this month's runs already attempted: a VM that failed would get a new kept snapshot every night, and VMs would be
-# patched and rebooted outside the patch-day window (review 1). So each VM's outcome is recorded once its patch script
-# has returned, in patch-attempted-YYYY-MM ("<ok|failed|news> <name>" per line), and later runs of the month skip it.
-# Failed ones stay with the autopilot's retry (they are still named in the result line below). The file goes when the
-# month is marked done. A VM whose run was cut off by a stop signal is not recorded, so it is tried again.
-attempted=$state_dir/patch-attempted-$month
-typeset -A prior=()
-if [[ -r $attempted ]]; then while read -r s n; do [[ -n $n ]] && prior[$n]=$s; done < $attempted; fi
-tried() { print -r -- "$2 $1" >> $attempted; }     # tried <vm> <ok|failed|news>
-# <<< patch-monthly: attempted this month
-
 # badvms: the bare names of the VMs in `bad`, for the machine-readable result line below.
 ok=() bad=() news=() badvms=()
 for vm in $targets; do
   stop_if_told $vm
-  (( ${+prior[$vm]} )) && { echo "--- $vm: already attempted this month (${prior[$vm]}), not repeated"; continue; }
   echo "--- $(date +%T) $vm"
   out=$(zsh $here/patch-linux.sh $vm 2>&1); print -r -- "$out" | sed 's/^/  /'
   last=${out##*$'\n'}
   case $last in
-    PATCH_OK*) ok+="$vm (${last##* })"; tried $vm ok ;;
-    *--news-read*) news+=$vm; tried $vm news ;;
-    *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm; tried $vm failed ;;
+    PATCH_OK*) ok+="$vm (${last##* })" ;;
+    *--news-read*) news+=$vm ;;
+    *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm ;;
   esac
 done
 
 for vm in $wintargets; do
   stop_if_told "$vm (windows)"
-  (( ${+prior[$vm]} )) && { echo "--- $vm (windows): already attempted this month (${prior[$vm]}), not repeated"; continue; }
   echo "--- $(date +%T) $vm (windows)"
   out=$(zsh $here/patch-windows.sh $vm 2>&1); print -r -- "$out" | sed 's/^/  /'
   last=${out##*$'\n'}
-  case $last in PATCH_OK*) ok+="$vm (${last##* })"; tried $vm ok ;; *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm; tried $vm failed ;; esac
+  case $last in PATCH_OK*) ok+="$vm (${last##* })" ;; *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm ;; esac
 done
-# What earlier runs of this month did (not repeated now); their failures stay in the result line for the autopilot.
-earlier=()
-for n in ${(ko)prior}; do earlier+="$n (${prior[$n]})"; [[ ${prior[$n]} == failed ]] && badvms+=$n; done
 
 # hold: why the month must NOT be marked done (empty = mark it). See "expected guests" above (E121).
 hold=
 (( ${#targets} + ${#wintargets} )) || hold="no VM could be patched"
 (( ${#missed} )) && hold="expected guest(s) not patched: ${(j:, :)missed}"
-summary="ok: ${(j:, :)ok:-none}; failed: ${(j:; :)bad:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}; excluded (no-auto-patch): ${excluded:-none}; not running: ${notrunning:-none}; expected but not patched: ${(j:, :)missed:-none}; attempted earlier this month (not repeated): ${(j:, :)earlier:-none}"
+summary="ok: ${(j:, :)ok:-none}; failed: ${(j:; :)bad:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}; excluded (no-auto-patch): ${excluded:-none}; not running: ${notrunning:-none}; expected but not patched: ${(j:, :)missed:-none}"
 echo "=== $(date '+%F %T') done. $summary"
 # The same outcome for programs: the broker's autopilot reads the failed VM names from THIS line to retry them
 # (broker/autopilot.ts failedVmsFromPatchLog). The summary above is for people: a failure reason may hold ";" and
@@ -205,6 +186,5 @@ if [[ -n $hold ]]; then
 fi
 logmd "**$(date +%H:%M) Automatic monthly patch run** (\`scripts/patch-monthly.sh\`, log \`logs/patch-$month.log\`): $summary."
 print -r -- $month > $state
-command rm -f $attempted                         # the month is done: its attempt list is no longer needed
 if (( ${#bad} || ${#news} )); then notify "Done with problems: ${#bad} failed, ${#news} need Arch news review. See LOG.md."
 else notify "Done: ${#ok} VM(s) patched."; fi
