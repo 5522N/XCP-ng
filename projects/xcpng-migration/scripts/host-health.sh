@@ -19,14 +19,20 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/vmh000_xcpng_ed25519 ro
 fails=0
 check() { if [[ $2 == PASS ]]; then echo "PASS  $1: $3"; else echo "FAIL  $1: $3"; fails=$((fails+1)); fi; }
 
-out=$("${SSH[@]}" 'h=$(xe host-list --minimal); echo "$(xe host-param-get uuid=$h param-name=name-label) enabled=$(xe host-param-get uuid=$h param-name=enabled)"; echo "--sr"; xe pbd-list sr-uuid=$(xe sr-list name-label="Local storage" --minimal) params=currently-attached --minimal; echo "--mnt"; mountpoint -q /mnt/sdbackup && echo mounted || echo NOT; echo "--wc"; ssacli ctrl slot=4 show detail | grep "Drive Write Cache"; echo "--mgmt"; p=$(xe pif-list management=true --minimal); echo "$(xe pif-param-get uuid=$p param-name=device) $(xe pif-param-get uuid=$p param-name=IP)"; echo "--vms"; for v in xo '"$SITE_GUESTS"'; do echo "$v=$(xe vm-list name-label=$v params=power-state --minimal)"; done; echo "--srpct"; S=$(xe sr-list name-label="Local storage" --minimal); echo $(( $(xe sr-param-get uuid=$S param-name=physical-utilisation) * 100 / $(xe sr-param-get uuid=$S param-name=physical-size) )); echo "--uptime"; uptime -s' 2>&1 | grep -v '^\*\*')
-[[ -n $out ]] && check "dom0 SSH" PASS "reachable, up since $(print -r -- "$out" | sed -n '/--uptime/{n;p;}')" || check "dom0 SSH" FAIL "no answer"
+out=$("${SSH[@]}" 'h=$(xe host-list --minimal); echo "$(xe host-param-get uuid=$h param-name=name-label) enabled=$(xe host-param-get uuid=$h param-name=enabled)"; echo "--sr"; xe pbd-list sr-uuid=$(xe sr-list name-label="Local storage" --minimal) params=currently-attached --minimal; echo "--mnt"; mountpoint -q /mnt/sdbackup && echo mounted || echo NOT; echo "--wc"; ssacli ctrl slot=4 show detail | grep "Drive Write Cache"; echo "--mgmt"; p=$(xe pif-list management=true --minimal); echo "$(xe pif-param-get uuid=$p param-name=device) $(xe pif-param-get uuid=$p param-name=IP)"; echo "--vms"; for v in xo '"$SITE_GUESTS"'; do echo "$v=$(xe vm-list name-label=$v params=power-state --minimal)"; done; echo "--srpct"; S=$(xe sr-list name-label="Local storage" --minimal); echo $(( $(xe sr-param-get uuid=$S param-name=physical-utilisation) * 100 / $(xe sr-param-get uuid=$S param-name=physical-size) )); echo "--uptime"; uptime -s' 2>&1)
+# E035: ssh's own exit status is taken BEFORE the banner filter (a pipeline's status is grep's), and "reachable" needs
+# status 0 AND the uptime section: an ssh error message is output too, so non-empty output proved nothing.
+rc=$?
+out=$(print -r -- "$out" | grep -v '^\*\*')
+upt=$(print -r -- "$out" | sed -n '/^--uptime$/{n;p;}')
+(( rc == 0 )) && [[ -n $upt ]] && check "dom0 SSH" PASS "reachable, up since $upt" || check "dom0 SSH" FAIL "no answer (ssh exit $rc): $(print -r -- "$out" | head -1)"
 sect() { print -r -- "$out" | sed -n "/^--$1\$/,/^--/p" | sed '1d;$d'; }
 en=$(print -r -- "$out" | sed -n '1p'); [[ $en == *enabled=true* ]] && check "XAPI / host enabled" PASS "$en" || check "XAPI / host enabled" FAIL "$en"
 sr=$(sect sr); [[ $sr == true ]] && check "Local storage SR" PASS "attached" || check "Local storage SR" FAIL "currently-attached=$sr"
 mn=$(sect mnt); [[ $mn == mounted ]] && check "SD backup mount" PASS "/mnt/sdbackup mounted" || check "SD backup mount" FAIL "$mn"
 wc=$(sect wc); [[ $wc == *Enabled* ]] && check "drive write cache" PASS "${wc## }" || check "drive write cache" FAIL "$wc"
-check "management PIF" PASS "$(sect mgmt)"
+# E035: the management PIF must report a device AND an IPv4 address (it was printed as PASS whatever came back).
+mg=$(sect mgmt); [[ $mg =~ '^[^ ]+ [0-9]{1,3}(\.[0-9]{1,3}){3}$' ]] && check "management PIF" PASS "$mg" || check "management PIF" FAIL "device and address expected, got '${mg:-nothing}'"
 vms=$(sect vms)
 [[ $vms == *"xo=running"* ]] && check "VM xo auto-start" PASS "running" || check "VM xo auto-start" FAIL "$(print -r -- "$vms" | grep '^xo=')"
 st=$(zsh $here/xo-api.sh 'servers?fields=status' 2>/dev/null | jq -r '.[0].status' 2>/dev/null)
