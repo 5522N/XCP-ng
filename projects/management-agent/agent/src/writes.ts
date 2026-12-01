@@ -74,8 +74,9 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 						const now: any = await brokerGet(cfg, `plans/${plan.id}`, api.signal).catch(() => undefined);
 						if (now?.id === plan.id && typeof now.status === "string" && now.status !== "approved") return react(now, now.status === "pending", undefined, api, context);
 					}
-					// H09 (E002): a policy approval (sandbox inside the quota, a guard-finding contain) is not the owner's.
-					return text(`Approved by ${plan.decision?.via === "policy" ? "policy" : "the owner"}, but the broker did not run it: ${e.message}. Plan ${plan.id} (${plan.summary}) is still approved and unrun; tell the owner.`, true);
+					// H09 (E002): a policy approval (sandbox inside the quota, a guard-finding contain) is not the owner's; REVIEW-6:
+					// nor any other way but a passkey (plans.ts also knows "autopilot"), so the way is named.
+					return text(`Approved by ${plan.decision?.via && plan.decision.via !== "passkey" ? String(plan.decision.via).slice(0, 40) : "the owner"}, but the broker did not run it: ${e.message}. Plan ${plan.id} (${plan.summary}) is still approved and unrun; tell the owner.`, true);
 				}
 				return react(after, false, undefined, api, context);
 			}

@@ -313,6 +313,9 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	};
 	const byPolicy = await fail500({ kind: "approved", by: "policy: guard finding", via: "policy" });
 	check("H09: a policy-approved plan that the broker did not run is not called the owner's approval", /^Approved by policy, but the broker did not run it/.test(byPolicy) && !/by the owner/.test(byPolicy), byPolicy);
+	// REVIEW-6: plans.ts knows three ways (passkey, policy, autopilot); only a passkey approval is the owner's.
+	const byAuto = await fail500({ kind: "approved", by: "autopilot", via: "autopilot" });
+	check("REVIEW-6: an autopilot approval is not called the owner's", /^Approved by autopilot, but/.test(byAuto), byAuto);
 	const byOwner = await fail500({ kind: "approved", by: "lab key (ab:cd)", via: "passkey" });
 	check("H09: an owner-approved plan still says the owner approved it", /^Approved by the owner, but the broker did not run it/.test(byOwner), byOwner);
 }
