@@ -290,7 +290,11 @@ export function createPlans(d: Deps) {
 		// else is decided or running already: denying again changes nothing.
 		if (p.status !== "pending" && p.status !== "approved") return p;
 		const withdrawn = p.status === "approved";
-		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: (withdrawn ? "approval withdrawn: " : "") + String(reason ?? "").slice(0, 200) || undefined }; save(p);
+		// The reason is free text from the caller (any broker-token holder): flatten line breaks and control characters
+		// (C0, DEL, C1, Unicode line and paragraph separators) to one space BEFORE it is stored or logged. One LOG.md
+		// entry is one paragraph; a reason with blank lines or "## " lines could forge entries and days there (F07).
+		const clean = String(reason ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 200);
+		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: (withdrawn ? "approval withdrawn: " : "") + clean || undefined }; save(p);
 		await d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}${p.decision.reason ? ` (${p.decision.reason})` : ""}. Nothing was changed.`);
 		return p;
 	}

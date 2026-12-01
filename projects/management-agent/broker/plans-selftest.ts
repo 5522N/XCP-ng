@@ -122,5 +122,15 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("E105: a leading-zero octet is normalised in the plan (192.0.2.50/24) and its summary", (p.resolved as any).network === "192.0.2.50/24" && p.summary.includes("192.0.2.50/24") && !p.summary.includes("050"), String((p.resolved as any).network));
 			check("E105: the normalised address is still checked against addresses in use", (await status(() => pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-y", vcpus: 1, memory_gib: 2, disk_gib: 20, network: "192.0.2.020/24" }, key: "e105-2" }))) === "409");
 		}
+		// F07: a deny reason is one line: no line breaks or control characters reach decision.reason or the LOG.md entry
+		// (log-append.py and recentEntries split entries at blank lines and days at "## " lines).
+		{
+			const { pp, w } = world(root, "f07");
+			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f07-1" });
+			const d = await pp.deny(p.id, "a\n\n## 2099-01-01\n\n**00:00 X** y\r\u2028z\u0085\u0000end");
+			const reason = String(d.decision?.reason), logged = w.logs.at(-1) ?? "";
+			check("F07: a deny reason with line breaks is stored as one line", d.status === "denied" && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(reason) && reason.includes("## 2099-01-01") && reason.endsWith("end"), JSON.stringify(reason));
+			check("F07: the LOG.md entry for the denial is one paragraph (no line break at all)", /Plan denied/.test(logged) && !/[\r\n\u2028\u2029\u0085]/.test(logged), JSON.stringify(logged.slice(-80)));
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
