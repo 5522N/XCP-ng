@@ -67,5 +67,7 @@ export async function mockApi(path, opts = {}) {
 	return json({ error: `mock: no fixture for ${method} ${p}` }, 404);
 }
 function emit(type, data) { for (const l of listeners) l(type, data); }
+/** Simulation hook (web-dev/mock-sim.js, 3D tab): an inventory collection "runs" for ms milliseconds. */
+export function simCollect(ms) { refresh.runningUntil = Math.max(refresh.runningUntil, Date.now() + ms); }
 /** Test hook: change one VM's pending count, so a refresh has a real difference to apply. */
 export function setPending(vm, n) { const e = MOCK_INVENTORY.vms.find((x) => x.vm === vm); e.patch.pending = n; return true; }

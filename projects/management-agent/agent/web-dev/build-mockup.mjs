@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
 const OUT = process.argv[2] ?? "/private/tmp/claude-501/-Users-zombie-pilot-Development-AI-xcp-ng-manager/1a8d3ddd-7079-49be-84db-73db75c1b8ed/scratchpad/ui-mockup.html";
-const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["layout", WEB], ["app", WEB]];
+const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["layout", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops
@@ -29,7 +29,7 @@ const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-shim"
 const EXPORTS = new Map();
 function transform(name, src) {
 	const exportsList = [];
-	let out = src.replace(/^import\s*\{([^}]*)\}\s*from\s*"\.\/([a-z-]+)\.js";\s*$/gm, (_m, names, mod) => {
+	let out = src.replace(/^import\s*\{([^}]*)\}\s*from\s*"\.\/([a-z0-9-]+)\.js";\s*$/gm, (_m, names, mod) => {
 		if (!EXPORTS.has(mod)) throw new Error(`${name}: imports ${mod}, which is unknown or comes later in ORDER`);
 		for (const n of names.split(",").map((x) => x.trim().split(/\s+as\s+/)[0]).filter(Boolean)) if (!EXPORTS.get(mod).includes(n)) throw new Error(`${name}: imports ${n} from ${mod}, which does not export it`);
 		return `const {${names.replace(/\s+as\s+/g, ": ")}} = __m[${JSON.stringify(mod)}];`;
@@ -43,14 +43,25 @@ function transform(name, src) {
 
 const font = (f) => `url("data:font/ttf;base64,${readFileSync(join(WEB, "fonts", f)).toString("base64")}")`;
 const css = ["fonts", "colors", "typography", "spacing", "base", "components"].map((n) => readFileSync(join(WEB, "intersect", `${n}.css`), "utf8"))
-	.concat(readFileSync(join(WEB, "app.css"), "utf8")).join("\n")
+	.concat(readFileSync(join(WEB, "app.css"), "utf8"), readFileSync(join(WEB, "scene3d.css"), "utf8")).join("\n")
 	.replace(/url\("\.\.\/fonts\/([A-Za-z0-9-]+\.ttf)"\)/g, (_m, f) => font(f));
 const js = `const __m = {};\n${ORDER.map(([n, dir]) => transform(n, readFileSync(join(dir, `${n}.js`), "utf8"))).join("\n")}`;
 // The inline module must not contain "</script" (a string in the code could end the element early).
 if (/<\/script/i.test(js)) throw new Error("the bundle contains </script");
+// three.js for the 3D tab (web/vendor, two ES modules: three.module.min.js imports ./three.core.min.js). The bundler
+// cannot inline them as modules, so they go in as two string literals, and a classic script defines the loader
+// scene3d.js looks for (globalThis.__vmhLoadThree): on first use it turns the strings into blob: module URLs, points the
+// module's import at the core's URL and imports it. "</" is escaped so no "</script" can end the element early.
+const lit = (t) => JSON.stringify(t).replace(/<\//g, "<\\/").replace(/<!--/g, "<\\!--");
+const [threeCore, threeModule] = ["three.core.min.js", "three.module.min.js"].map((f) => readFileSync(join(WEB, "vendor", f), "utf8"));
+// (it names the core twice: an import and a re-export; every occurrence is pointed at the core's blob URL)
+if (threeModule.split('"./three.core.min.js"').length < 2 || /from\s*"\.\/(?!three\.core\.min\.js")/.test(threeModule)) throw new Error("three.module.min.js: expected imports of ./three.core.min.js only");
+const threeLoader = `(() => { const core = ${lit(threeCore)}, mod = ${lit(threeModule)}; let p = null;
+globalThis.__vmhLoadThree = () => (p ??= (() => { const url = (t) => URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
+  return import(url(mod.split('"./three.core.min.js"').join(JSON.stringify(url(core))))); })()); })();`;
 
 let html = readFileSync(join(WEB, "index.html"), "utf8");
-html = html.replace(/<link rel="stylesheet"[^>]*>\s*/g, "").replace(/<script type="module" src="\/app\.js"><\/script>/, () => `<style>\n${css}\n</style>\n<script type="module">\n${js}\n</script>`)
+html = html.replace(/<link rel="stylesheet"[^>]*>\s*/g, "").replace(/<script type="module" src="\/app\.js"><\/script>/, () => `<style>\n${css}\n</style>\n<script>\n${threeLoader}\n</script>\n<script type="module">\n${js}\n</script>`)
 	.replace("<title>vmh000 agent</title>", "<title>Console mock-up</title>")
 	.replace('<a class="btn ghost" href="/passkeys">passkeys</a>', '<a class="btn ghost" href="#" title="Passkey management (not in the mock-up)">passkeys</a>');
 if (!html.includes("__m[\"app\"]")) throw new Error("the app module was not inlined (index.html changed?)");

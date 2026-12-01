@@ -1,0 +1,172 @@
+// scene3d-test.mjs: DEV ONLY. Test and screenshots of the console's 3D tab in Chrome over the DevTools protocol (the same
+// minimal CDP client as ui-test.mjs; no Puppeteer).
+//
+//   node projects/management-agent/agent/web-dev/scene3d-test.mjs <mockup-3d.html> <screenshot-dir> [--gpu]
+//
+// Part 1 drives the single-file mock-up (web-dev/build-mockup.mjs output): the scene starts and draws, labels and the
+// text alternative exist, dark/light and focus mode, a click on a label unfurls a card and its button opens the
+// inspector, a click on the CANVAS picks the VM under the pointer, Tab/Enter/Esc work, the simulated activity changes
+// the scene (a new sandbox grows in, a VM halts) without moving the camera, reduced motion draws no particles, and a
+// 60-VM fleet keeps a reasonable frame time (fps and the WebGL renderer string are printed: a software renderer's
+// figure is NOT the owner's Mac).
+// Part 2 serves the REAL modules under the production CSP (serve-dev.mjs on port 8481) and checks that three.js is NOT
+// requested until the 3D tab is opened, then that it loads from /vendor/ and draws with no exception, console error or
+// CSP report.
+// Screenshots go to <screenshot-dir>/scene3d-*.png. Exit code = number of failures.
+
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, existsSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DEV = dirname(fileURLToPath(import.meta.url));
+const [MOCK, SHOTS] = process.argv.slice(2);
+const GPU = process.argv.includes("--gpu");
+if (!MOCK || !SHOTS) throw new Error("usage: scene3d-test.mjs <mockup-3d.html> <screenshot-dir> [--gpu]");
+mkdirSync(SHOTS, { recursive: true });
+const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let failures = 0;
+const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${detail}` : ""}`); };
+
+const udd = mkdtempSync(join(tmpdir(), "scene3d-test-chrome-"));
+const flags = ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1440,900", "--hide-scrollbars", ...(GPU ? ["--enable-gpu", "--use-angle=metal", "--ignore-gpu-blocklist"] : ["--enable-unsafe-swiftshader"]), "about:blank"];
+const chrome = spawn(CHROME, flags, { stdio: "ignore" });
+let port = null;
+for (let i = 0; i < 100 && !port; i++) { await wait(100); const f = join(udd, "DevToolsActivePort"); if (existsSync(f)) port = Number(readFileSync(f, "utf8").split("\n")[0]); }
+if (!port) throw new Error("Chrome did not start");
+const page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page");
+const ws = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((r) => ws.addEventListener("open", r));
+let seq = 0; const pending = new Map(); const problems = []; const requests = [];
+ws.addEventListener("message", (m) => {
+	const msg = JSON.parse(m.data);
+	if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); return; }
+	if (msg.method === "Runtime.exceptionThrown") problems.push(`exception: ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`.slice(0, 300));
+	if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") problems.push(`console.error: ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`.slice(0, 300));
+	if (msg.method === "Log.entryAdded" && msg.params.entry.level === "error" && !/favicon/.test(msg.params.entry.url ?? "")) problems.push(`log: ${msg.params.entry.text}`.slice(0, 300));
+	if (msg.method === "Network.requestWillBeSent") requests.push(msg.params.request.url);
+});
+const send = (method, params = {}) => new Promise((r) => { const id = ++seq; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
+const ev = async (expression) => { const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.result?.exceptionDetails) throw new Error(`${expression.slice(0, 80)}: ${r.result.exceptionDetails.exception?.description}`); return r.result?.result?.value; };
+async function key(k, mods = 0) {
+	const codes = { Enter: 13, Escape: 27, Tab: 9, ArrowLeft: 37, ArrowRight: 39 };
+	await send("Input.dispatchKeyEvent", { type: "keyDown", key: k, modifiers: mods, windowsVirtualKeyCode: codes[k] ?? k.toUpperCase().charCodeAt(0), text: k.length === 1 ? k : k === "Enter" ? "\r" : undefined });
+	await send("Input.dispatchKeyEvent", { type: "keyUp", key: k, modifiers: mods, windowsVirtualKeyCode: codes[k] ?? k.toUpperCase().charCodeAt(0) });
+	await wait(150);
+}
+async function click(x, y) { for (const type of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }); await wait(250); }
+async function shot(name) { const r = await send("Page.captureScreenshot", { format: "png" }); const f = join(SHOTS, `scene3d-${name}.png`); writeFileSync(f, Buffer.from(r.result.data, "base64")); console.log(`     screenshot ${f}`); }
+await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable"); await send("Network.enable");
+await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+async function go(url, settle = 3500) { await send("Page.navigate", { url }); await wait(settle); }
+const stats = async () => JSON.parse((await ev(`document.querySelector("#s3-stage")?.dataset.stats ?? "null"`)) ?? "null");
+const cardTitle = () => ev(`document.querySelector("#s3-card:not([hidden]) #s3-card-title")?.textContent ?? null`);
+
+// ==== part 1: the mock-up ===========================================================================================
+const base = `file://${MOCK}`;
+await go(`${base}#theme=dark&tab=3d&w=860`, 4500);
+console.log(`     webgl renderer: ${await ev(`document.querySelector("#s3-stage")?.dataset.renderer ?? "none"`)}`);
+check("the scene starts (canvas, no failure message)", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden`)) === true, await ev(`document.querySelector("#s3-msg")?.textContent`));
+check("a label per VM and component", (await ev(`document.querySelectorAll("#s3-labels .s3-lbl.vm").length`)) === 29 && (await ev(`!!document.querySelector('.s3-lbl[data-key="host"]')`)) === true);
+check("the text alternative describes the scene", /29 VMs/.test(await ev(`document.querySelector("#s3-summary").textContent`)), (await ev(`document.querySelector("#s3-summary").textContent`)).slice(0, 160));
+check("the gateway is found by structure (gw-01) and Xen Orchestra by policy (orch-01)", /gateway gw-01/.test(await ev(`document.querySelector("#s3-summary").textContent`)) && /Xen Orchestra: orch-01/.test(await ev(`document.querySelector("#s3-summary").textContent`)));
+let st = await stats();
+check("frames are drawn and particles move", st && st.fps > 0 && st.particles > 0, JSON.stringify(st));
+await shot("dark-normal");
+const camBefore = await ev(`document.querySelector('.s3-lbl[data-key="host"]').style.transform`);
+
+// Unfurl a card from a label, then open the inspector from it.
+await ev(`document.querySelector('.s3-lbl[data-key="db-01"]').click(), true`); await wait(600);
+check("clicking a label unfurls its card", (await cardTitle()) === "db-01");
+check("the card shows status and figures", /reboot/.test(await ev(`document.querySelector("#s3-card").textContent`)) && /open in inspector/.test(await ev(`document.querySelector("#s3-card").textContent`)));
+await shot("dark-card");
+await ev(`[...document.querySelectorAll("#s3-card button")].find((b) => /open in inspector/.test(b.textContent)).click(), true`); await wait(800);
+check("the card's button opens the inspector on that VM", (await ev(`document.querySelector("#inspector:not([hidden]) #insp-title")?.textContent ?? null`)) === "db-01");
+await shot("dark-inspector");
+await key("Escape"); await wait(300);
+
+// Pick on the canvas: click just below a VM's label (on its block).
+await ev(`document.activeElement?.blur(), true`);
+const pos = JSON.parse(await ev(`(() => { const b = document.querySelector('.s3-lbl[data-key="web-02"]'), r = b.getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.bottom }); })()`));
+await click(pos.x, pos.y + 14);
+check("a click on the canvas picks the VM under the pointer", (await cardTitle()) === "web-02", `clicked ${Math.round(pos.x)},${Math.round(pos.y + 14)} → ${await cardTitle()}`);
+await key("Escape");
+check("Esc closes the card", (await cardTitle()) === null);
+
+// Keyboard: Tab from the stage reaches the host's button, Enter unfurls, Esc closes and gives focus back.
+await ev(`document.querySelector("#s3-stage").focus(), true`);
+await key("Tab");
+check("Tab reaches the first component (host)", (await ev(`document.activeElement?.dataset?.key`)) === "host");
+await key("Enter"); await wait(400);
+check("Enter unfurls the focused component", (await cardTitle()) === "lab-host-01");
+await key("Escape");
+check("Esc gives focus back to the component's button", (await ev(`document.activeElement?.dataset?.key`)) === "host" && (await cardTitle()) === null);
+await ev(`document.querySelector("#s3-stage").focus(), true`);
+await key("ArrowLeft"); await key("ArrowLeft"); await wait(800);
+check("arrow keys orbit the camera", (await ev(`document.querySelector('.s3-lbl[data-key="host"]').style.transform`)) !== camBefore);
+await key("0"); await wait(1500);
+
+// Focus mode and themes.
+await go(`${base}#theme=dark&tab=3d&focus=1`, 4500); await shot("dark-focus");
+await go(`${base}#theme=light&tab=3d&focus=1`, 4500); await shot("light-focus");
+await go(`${base}#theme=light&tab=3d&w=860`, 4500); await shot("light-normal");
+// A theme switch recolours in place (no reload): the scene keeps running.
+await ev(`document.querySelector("#theme").click(), true`); await wait(800);
+check("theme switch keeps the scene", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden`)) === true);
+
+// Live updates from the simulation (it starts when the 3D tab opens): a sandbox appears at 40 s, ci-runner-03 halts at 20 s.
+await go(`${base}#theme=dark&tab=3d&focus=1`, 3000);
+await shot("before-change");
+const t0 = await ev(`document.querySelector('.s3-lbl[data-key="host"]').style.transform`);
+await wait(43_000);
+check("a new sandbox appears in the scene", (await ev(`!!document.querySelector('.s3-lbl[data-key="sbx-alpha-04"]')`)) === true);
+check("a VM's state change reaches the scene", /ci-runner-03/.test(await ev(`document.querySelector("#s3-changes").textContent`)), await ev(`document.querySelector("#s3-changes").textContent`));
+check("updates keep the camera where it was", (await ev(`document.querySelector('.s3-lbl[data-key="host"]').style.transform`)) === t0);
+st = await stats();
+check("activity flows run (lock held, backup)", st && st.flows > 29, JSON.stringify(st));
+await shot("after-change");
+await wait(60_000);
+check("the sandbox is destroyed later", (await ev(`!!document.querySelector('.s3-lbl[data-key="sbx-alpha-04"]')`)) === false);
+
+// Reduced motion: static flows, no particles.
+await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+await go(`${base}#theme=dark&tab=3d&focus=1`, 4500);
+st = await stats();
+check("reduced motion: no particles", st && st.particles === 0, JSON.stringify(st));
+await shot("reduced-motion");
+await send("Emulation.setEmulatedMedia", { features: [] });
+
+// Scale: 60 VMs, frame time.
+await go(`${base}#theme=dark&tab=3d&focus=1&vms=60`, 5000);
+check("60 VMs: a label per VM", (await ev(`document.querySelectorAll("#s3-labels .s3-lbl.vm").length`)) === 60);
+await ev(`(() => { const s = document.querySelector("#s3-stage"); s.dispatchEvent(new PointerEvent("pointermove", { bubbles: true })); return true; })()`);
+// Keep the camera moving so the loop runs at full rate while measuring.
+for (let i = 0; i < 12; i++) { await key("ArrowLeft"); await wait(250); }
+st = await stats();
+console.log(`     60 VMs: ${JSON.stringify(st)}`);
+check("60 VMs: frame work under 16 ms", st && st.frameMs < 16, `${st?.frameMs} ms of script per frame, ${st?.fps} fps`);
+await shot("60-vms");
+check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
+
+// ==== part 2: the real modules under the production CSP ===============================================================
+problems.length = 0; requests.length = 0;
+const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), "8481"], { stdio: ["ignore", "pipe", "inherit"] });
+await new Promise((r) => server.stdout.once("data", r));
+await ev(`(localStorage.setItem("vmh-tab", "fleet"), true)`).catch(() => {});
+await go("http://127.0.0.1:8481/", 3000);
+await ev(`(localStorage.setItem("vmh-tab", "fleet"), true)`); await go("http://127.0.0.1:8481/", 3000);
+for (const k of ["n", "h", "b", "w", "f"]) { await key(k); await wait(500); }
+check("served: three.js is not requested while the 3D tab is never opened", !requests.some((u) => /\/vendor\/|scene3d/.test(u) && /three/.test(u)), requests.filter((u) => /vendor/.test(u)).join(","));
+await key("e"); await wait(4000);
+check("served: opening the 3D tab loads three.js from /vendor/", requests.some((u) => /\/vendor\/three\.module\.min\.js$/.test(u)) && requests.some((u) => /\/vendor\/three\.core\.min\.js$/.test(u)));
+check("served: the scene draws", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden && document.querySelectorAll(".s3-lbl.vm").length === 29`)) === true);
+await shot("served-csp");
+check("served under the production CSP: no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));
+await ev(`(document.body.setAttribute("style", "outline: 1px solid red"), true)`); await wait(400);
+check("the CSP check is live (a planted inline style is reported)", problems.some((x) => /Content Security Policy|style-src/i.test(x)));
+
+server.kill(); ws.close(); chrome.kill(); await wait(300); rmSync(udd, { recursive: true, force: true });
+console.log(failures ? `${failures} FAILED` : "ALL PASS");
+process.exit(failures);

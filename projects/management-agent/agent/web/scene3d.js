@@ -1,0 +1,557 @@
+// scene3d.js: the 3D tab (phase 9): a live, interactive 3D view of the environment, generated from the console's model.
+//
+// What it shows (layout: scene3d-layout.js; drawing: scene3d-gfx.js):
+//   the host as a rack chassis at the back; each network as a lane with its VMs on it (multi-homed VMs arc across to
+//   their other lanes); sandbox networks fenced off behind the gateway; the Mac (agent container, broker, local model);
+//   Xen Orchestra; the storage repository as a tank filled to its physical use; backups as a vault.
+//   State: power (solid, ghost with dashed edges when halted, pause bars when paused), problems as a floating marker
+//   whose SHAPE and colour both say what it is (legend in the tab), CPU as block height and memory as a gauge when
+//   stats exist. Flows: particles along their paths, with rates from the data where the data has them (net traffic from
+//   vm-stats, the ops lock, backup runs, the inventory collection, a patch run) and a slow idle shimmer otherwise.
+//
+// Data (all through core.js's api layer, every source optional: a missing route degrades to "no data", never an error):
+//   the fleet model (model.js: /api/view/vms, inventory, networks), /api/view/host, srs, health (panels.js's cache
+//   first), backups, lock, patch-status, /api/approvals, /api/watch, /api/status, and /api/view/vm-stats?name= for a
+//   few running VMs per poll (round robin, at most 4 at a time; switched off for 10 min when the route is missing).
+//   It polls every 15 s, ONLY while this tab is on show and the page is visible.
+//
+// Lifecycle: the first renderScene3d() mounts the tab ONCE (canvas, overlay, toolbar) and loads three.js lazily from
+// web/vendor/ (the rest of the console never loads it); later calls only refresh the data and diff the scene. It never
+// throws (app.js's refreshTab would replace the tab body, and with it the canvas and the owner's camera).
+//
+// Accessibility: every component has a real button (its label) in a sensible tab order: Tab walks host, Mac, storage,
+// backups, then each lane followed by its VMs; Enter or a click unfurls the component's card; Esc closes it. Arrow keys
+// orbit (Shift pans), + and - zoom, 0 resets the view. A text summary of the scene is kept for screen readers, and
+// changes are announced politely. Meaning never rests on colour alone (shapes and words).
+//
+// Safety: every string from the server is inserted as text (h()'s "text"), as everywhere in the console.
+
+import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref } from "./core.js";
+import { fleet, loadFleet, ISSUES } from "./model.js";
+import { panelCache } from "./panels.js";
+import { layoutScene } from "./scene3d-layout.js";
+import { createScene } from "./scene3d-gfx.js";
+
+// three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
+const loadThree = () => (globalThis.__vmhLoadThree ? globalThis.__vmhLoadThree() : import("./vendor/three.module.min.js"));
+
+const POLL_MS = 15_000;
+const S = {
+	mounted: false, gfx: null, THREE: null, failed: null, loading: null,
+	data: {}, stats: new Map(), statsOff: 0, statsCursor: 0, statsBusy: false,
+	layout: null, prev: null, card: null, labels: new Map(), timer: 0, sweepTimer: 0, changes: [],
+	labelMode: loadPref("vmh-3d-labels", "auto", (v) => ["auto", "all", "off"].includes(v)),
+	motion: loadPref("vmh-3d-motion", true, (v) => typeof v === "boolean"),
+	legend: loadPref("vmh-3d-legend", null, (v) => typeof v === "boolean"), // null: open only in focus mode (decided at mount)
+	hoverKey: null, focusKey: null, desc: new Map(), lastSig: "",
+};
+const mq = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+const reduced = () => Boolean(mq?.matches) || !S.motion;
+
+/** Issue priority for the one marker a VM shows, with its legend glyph and the word that goes with it. */
+const MARKS = [
+	["unreachable", "✕", "unreachable", "the last inventory could not reach or read the VM"],
+	["watched", "▼", "unit down", "a watched unit (remediation.json) is not active"],
+	["security", "◆", "security", "security updates are waiting"],
+	["reboot", "○", "reboot", "a reboot is needed (update or kernel behind)"],
+	["failed", "■", "failed", "the monthly patch run failed, or a unit has failed"],
+	["stale", "◦", "stale", "the inventory is older than 7 h"],
+];
+const GLYPH = Object.fromEntries(MARKS.map(([k, g]) => [k, g]));
+const WORD = Object.fromEntries(MARKS.map(([k, , w]) => [k, w]));
+/** The flows, their colour roles and what they mean (legend and cards). */
+const FLOWS = {
+	control: { role: "data-4", title: "plans and jobs", what: "the agent asks the broker, the broker drives Xen Orchestra, Xen Orchestra drives the host" },
+	inventory: { role: "data-3", title: "inventory collection", what: "the broker reads each guest over SSH (read-only), every 6 h" },
+	backup: { role: "data-5", title: "backup run", what: "VM disks copied to the backup target on the host" },
+	patch: { role: "data-6", title: "patch run", what: "the monthly guest patching, VM by VM" },
+	egress: { role: "live", title: "sandbox egress", what: "sandbox traffic leaves only through the gateway and its allow-list" },
+	net: { role: "net", title: "network traffic", what: "a VM's measured send and receive rate (vm-stats), on its own network" },
+};
+
+// ---- palette from the page's tokens ----------------------------------------------------------------------------------
+const probe = document.createElement("canvas").getContext("2d");
+/** A CSS colour (any form, custom properties already substituted) → { css: "#rrggbb", a }. */
+function cssColour(v, fallback = "#888888") {
+	probe.fillStyle = fallback; probe.fillStyle = (v || "").trim() || fallback;
+	const s = probe.fillStyle;
+	if (s.startsWith("#")) return { css: s, a: 1 };
+	const m = s.match(/rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)/);
+	if (!m) return { css: fallback, a: 1 };
+	const hex = (n) => Math.round(Number(n)).toString(16).padStart(2, "0");
+	return { css: `#${hex(m[1])}${hex(m[2])}${hex(m[3])}`, a: m[4] === undefined ? 1 : Number(m[4]) };
+}
+function readPalette() {
+	const cs = getComputedStyle(document.documentElement), t = (n) => cssColour(cs.getPropertyValue(n));
+	const dark = document.documentElement.dataset.theme === "dark";
+	const withA = (c, a) => ({ css: c.css, a });
+	return {
+		dark,
+		canvas: t("--canvas"), floor: t("--inset"), grid: withA(t("--ink"), dark ? 0.07 : 0.09), sky: { css: "#ffffff", a: 1 },
+		node: t("--node-fill"), sandboxFill: t("--data-muted-1"), ghost: t("--muted"), chassis: dark ? t("--surface-strong") : t("--grey-200"),
+		bezel: t("--data-muted-1"), bay: t("--inset"), plate: withA(t("--surface"), dark ? 0.85 : 0.7), bus: t("--ink-2"),
+		edge: withA(t("--ink"), dark ? 0.42 : 0.5), edgeSoft: withA(t("--ink"), dark ? 0.16 : 0.2), link: withA(t("--ink-2"), dark ? 0.5 : 0.55),
+		fence: withA(t("--ink-2"), 0.7), fencePanel: withA(t("--ink"), 0.045), post: t("--muted"), glass: withA(t("--ink"), dark ? 0.1 : 0.12), tank: t("--data-muted-3"),
+		gauge: t("--ink-2"), success: t("--success"), warning: t("--warning"), error: t("--error"), info: t("--info"), muted: t("--muted"), ink: t("--ink"), accent: t("--accent"),
+		"data-3": t("--data-3"), "data-4": t("--data-4"), "data-5": t("--data-5"), "data-6": t("--data-6"), live: t("--live"), net: t("--ink-2"),
+	};
+}
+
+// ---- mount -------------------------------------------------------------------------------------------------------------
+function mount() {
+	const body = $("#tab-3d");
+	S.legend ??= document.body.classList.contains("focus-panel");
+	const stage = h("div", { class: "s3-stage", id: "s3-stage", tabindex: "0", role: "group", "aria-roledescription": "3D scene", "aria-label": "The environment in 3D. Arrow keys orbit, Shift and arrows pan, plus and minus zoom, 0 resets the view; Tab walks the components.", "aria-describedby": "s3-summary" },
+		h("div", { class: "s3-labels", id: "s3-labels" }),
+		h("div", { class: "s3-tip", id: "s3-tip", hidden: true, "aria-hidden": "true" }),
+		h("section", { class: "s3-card", id: "s3-card", hidden: true, role: "dialog", "aria-modal": "false", "aria-labelledby": "s3-card-title" }),
+		h("div", { class: "s3-msg hint", id: "s3-msg", text: "loading the 3D view…" }));
+	const btn = (id, text, title, onclick) => h("button", { type: "button", class: "btn ghost s3-btn", id, title, onclick }, text);
+	const bar = h("div", { class: "s3-bar" },
+		h("span", { class: "label muted s3-caption", id: "s3-caption", text: "3d · environment" }),
+		h("div", { class: "grow" }),
+		btn("s3-reset", "reset view", "Frame the whole environment again (0)", () => S.gfx?.resetView()),
+		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; S.gfx?.kick(); }),
+		btn("s3-motion", `motion · ${S.motion ? "on" : "off"}`, "Particles and animation (also off when the system asks for reduced motion)", () => { S.motion = !S.motion; savePref("vmh-3d-motion", S.motion); motionChanged(); }),
+		btn("s3-legend-btn", "legend", "Show or hide the legend", () => { S.legend = !S.legend; savePref("vmh-3d-legend", S.legend); $("#s3-legend").hidden = !S.legend; $("#s3-legend-btn").setAttribute("aria-pressed", String(S.legend)); }));
+	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: !S.legend, "aria-label": "Legend" },
+		h("div", { class: "label muted", text: "markers" }),
+		h("div", { class: "s3-leg-grid" }, MARKS.map(([k, g, w, why]) => h("div", { class: `s3-leg ${k === "stale" ? "muted" : k === "reboot" || k === "failed" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
+		h("div", { class: "label muted", text: "flows" }),
+		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
+		h("div", { class: "hint s3-leg-note", text: "height = cpu · strip = memory · ghost = halted · bars = paused · lime = selected" }));
+	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
+	body.replaceChildren(stage, bar, legend, changes,
+		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
+	$("#s3-legend-btn").setAttribute("aria-pressed", String(S.legend));
+	stage.addEventListener("keydown", stageKey);
+	S.mounted = true;
+	// Theme: recolour in place when the console switches theme.
+	new MutationObserver(() => S.gfx?.setPalette(readPalette())).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+	// Run only while this tab is on show and the page is visible (battery).
+	new MutationObserver(syncRunning).observe(document.body, { attributes: true, attributeFilter: ["data-tab"] });
+	document.addEventListener("visibilitychange", syncRunning);
+	mq?.addEventListener?.("change", motionChanged);
+}
+function motionChanged() { $("#s3-motion").textContent = `motion · ${S.motion ? "on" : "off"}`; S.gfx?.reducedChanged(); syncRunning(); }
+const visible = () => document.body.dataset.tab === "3d" && !document.hidden;
+function syncRunning() {
+	if (!S.gfx) return;
+	if (visible()) {
+		S.gfx.start();
+		if (!S.timer) S.timer = setInterval(() => { if (visible()) refresh().catch(() => {}); }, POLL_MS);
+		// Guard sweep: the guard checks every 30 s; one calm ring across the floor per tick.
+		if (!S.sweepTimer) S.sweepTimer = setInterval(() => { if (visible()) S.gfx.sweep(); }, 30_000);
+	} else {
+		S.gfx.stop(); clearInterval(S.timer); clearInterval(S.sweepTimer); S.timer = 0; S.sweepTimer = 0;
+	}
+}
+
+// ---- data ---------------------------------------------------------------------------------------------------------------
+const soft = (p) => p.catch(() => null);
+async function gather() {
+	if (!fleet.loadedAt || Date.now() - fleet.loadedAt > 5_000) await loadFleet(); // the agent caches its views for 10-30 s anyway
+	const [host, srs, backups, lock, patch, approvals, watch, status] = await Promise.all([
+		soft(view("host")), soft(view("srs")), soft(view("backups")), soft(view("lock")), soft(view("patch-status")),
+		soft(api("/api/approvals")), soft(api("/api/watch?items=20")), soft(api("/api/status"))]);
+	const health = panelCache.health ?? (S.data.health && Date.now() - S.data.healthAt < 300_000 ? S.data.health : await soft(view("health")));
+	S.data = { host: host ?? panelCache.host ?? null, srs: srs ?? panelCache.srs ?? null, backups, lock, patch, approvals, watch, status, health, healthAt: S.data.healthAt && S.data.health === health ? S.data.healthAt : Date.now() };
+	pollStats(); // in the background: the scene is redrawn when stats arrive
+}
+/** vm-stats for a few running VMs per poll, round robin; switched off for 10 min when the route is missing. */
+async function pollStats() {
+	if (S.statsBusy || Date.now() < S.statsOff) return;
+	const running = fleet.rows.filter((r) => r.running).map((r) => r.name);
+	if (!running.length) return;
+	S.statsBusy = true;
+	const batch = [];
+	for (let i = 0; i < Math.min(8, running.length); i++) batch.push(running[(S.statsCursor + i) % running.length]);
+	S.statsCursor = (S.statsCursor + batch.length) % running.length;
+	try {
+		for (let i = 0; i < batch.length; i += 4) {
+			const got = await Promise.all(batch.slice(i, i + 4).map((n) => view("vm-stats", nameQ(n)).then((s) => [n, s], (e) => [n, e])));
+			for (const [n, s] of got) {
+				if (s instanceof Error) { if (s.status === 404 && /view/.test(s.message)) { S.statsOff = Date.now() + 600_000; return; } continue; }
+				if (s?.cpu_pct_all_vcpus) S.stats.set(n, { at: Date.now(), cpu: s.cpu_pct_all_vcpus.last_min_avg, tx: s.net_tx_mib_s?.last_min_avg ?? 0, rx: s.net_rx_mib_s?.last_min_avg ?? 0, free: s.memory_free_mib?.last_min_avg ?? null });
+			}
+		}
+	} finally { S.statsBusy = false; }
+	if (S.gfx && visible()) draw(false);
+}
+
+// ---- derive the scene state from the data ---------------------------------------------------------------------------------
+function primaryIssue(r) {
+	const i = r.issues;
+	if (i.includes("unreachable")) return "unreachable";
+	if (i.includes("watched")) return "watched";
+	if (i.includes("security")) return "security";
+	if (i.includes("reboot") || i.includes("kernel")) return "reboot";
+	if (r.monthly?.result === "failed" || r.failedUnits.length) return "failed";
+	if (i.includes("stale")) return "stale";
+	return null;
+}
+function vmIssues(r) { // every issue word for the card and the label's accessible name
+	const out = [];
+	for (const k of ["unreachable", "watched", "security", "reboot", "kernel", "stale"]) if (r.issues.includes(k)) out.push(k === "kernel" ? "kernel behind" : WORD[k] ?? ISSUES[k]?.label ?? k);
+	if (r.monthly?.result === "failed") out.push("monthly patch failed");
+	if (r.failedUnits.length) out.push(plural(r.failedUnits.length, "failed unit"));
+	return out;
+}
+function vmState(r) {
+	const st = S.stats.get(r.name), fresh = st && Date.now() - st.at < 300_000 ? st : null;
+	const cpuFrac = fresh && r.vcpus ? Math.min(1, fresh.cpu / (100 * r.vcpus)) : null; // cpu_pct_all_vcpus: the sum over vCPUs (fixtures; set, not tested against the broker)
+	const mem = r.eff?.memory;
+	const memFrac = fresh?.free !== null && fresh?.free !== undefined && r.memGib ? Math.max(0, 1 - fresh.free / (r.memGib * 1024)) : mem?.total_mib ? 1 - mem.available_mib / mem.total_mib : null;
+	const issue = primaryIssue(r);
+	const s = { power: r.power, sandbox: r.sandbox, xo: S.layout?.xo?.vm === r.name, issue, cpuFrac, memFrac, vcpus: r.vcpus };
+	s.sig = JSON.stringify([s.power, s.sandbox, s.xo, issue, cpuFrac === null ? null : Math.round(cpuFrac * 50), memFrac === null ? null : Math.round(memFrac * 50)]);
+	return s;
+}
+function compState() {
+	const d = S.data, host = d.host, sr = srOf(), checks = d.health?.checks?.filter((c) => c.result !== "INFO") ?? null;
+	const runs = d.backups?.recent_runs ?? [];
+	return {
+		health: !checks ? "unknown" : checks.some((c) => c.result === "FAIL") ? "fail" : "ok",
+		memFrac: host?.memory_gib ? host.memory_gib.used / host.memory_gib.total : null,
+		srPct: sr?.physical_used_pct ?? null,
+		backup: backupRunning() ? "running" : !runs.length ? null : runs[0].status === "success" ? "ok" : "fail",
+		lock: Boolean(d.lock?.held), plans: d.approvals?.pending?.length ?? 0, agent: d.lock?.held ? "busy" : "idle",
+	};
+}
+const srOf = () => { const s = S.data.srs; return Array.isArray(s) ? s.find((x) => x.name === "Local storage") ?? s[0] ?? null : null; };
+// A backup run counts as running when its status says so (XO's run states; "pending"/"started" taken as running: set, not
+// tested against a live run) and it has no duration yet.
+const backupRunning = () => (S.data.backups?.recent_runs ?? []).some((r) => /^(running|started|pending)$/i.test(r.status ?? "") && !r.minutes);
+const patchRunning = () => Boolean(S.data.patch?.patch_run_in_progress || S.data.lock?.patch_run);
+
+/** The flows to draw now. Rates come from data where it exists; otherwise a slow idle shimmer on the control path. */
+function flowDefs() {
+	const out = [], d = S.data, slot = Math.floor(Date.now() / 8000);
+	const running = fleet.rows.filter((r) => r.running);
+	const busy = Boolean(d.lock?.held);
+	out.push({ key: "flow:control", kind: "control", role: FLOWS.control.role, route: ["agent", "broker", "xo", "host"], rate: busy ? 5 : 0.5, active: busy, speed: 5.5 });
+	if (fleet.inventory?.running) for (const r of running) if (!r.sandbox) out.push({ key: `flow:inventory:${r.name}`, kind: "inventory", vm: r.name, role: FLOWS.inventory.role, route: ["broker", `vmtop:${r.name}`], rate: 0.7, active: true, reverse: true, speed: 7 });
+	// Backups and patching: the data says THAT a run is going, not which VM it is on, so the flow walks the candidate VMs a
+	// few at a time (every 8 s). The card says so.
+	const cycle = (list, n) => list.length ? Array.from({ length: Math.min(n, list.length) }, (_, i) => list[(slot * n + i) % list.length]) : [];
+	if (backupRunning()) for (const r of cycle(running.filter((x) => !x.sandbox), 4)) out.push({ key: `flow:backup:${r.name}`, kind: "backup", vm: r.name, role: FLOWS.backup.role, route: [`vm:${r.name}`, `bus:${r.name}`, `spine:${r.name}`, "hostfront", "vault"], rate: 4, active: true });
+	if (patchRunning()) for (const r of cycle(running.filter((x) => !x.sandbox && x.policy === "auto"), 3)) out.push({ key: `flow:patch:${r.name}`, kind: "patch", vm: r.name, role: FLOWS.patch.role, route: ["hostfront", `spine:${r.name}`, `bus:${r.name}`, `vm:${r.name}`], rate: 3, active: true });
+	for (const r of running) {
+		const st = S.stats.get(r.name), fresh = st && Date.now() - st.at < 300_000;
+		const rate = (mib) => Math.min(9, 0.6 + 2.2 * Math.log2(1 + mib * 4));
+		if (r.sandbox && S.layout?.gateways.length) out.push({ key: `flow:egress:${r.name}`, kind: "egress", vm: r.name, role: FLOWS.egress.role, route: [`vm:${r.name}`, `sbxbus:${r.name}`, "gate", "uplink", "out"], rate: fresh ? rate(st.tx) : 0.25, active: Boolean(fresh && st.tx > 0.02), mib: fresh ? st.tx : null });
+		if (fresh && st.tx + st.rx > 0.02) {
+			out.push({ key: `flow:net-tx:${r.name}`, kind: "net", vm: r.name, role: "net", route: [`vm:${r.name}`, `bus:${r.name}`], rate: rate(st.tx), active: true, showLine: false, speed: 2.4, mib: st.tx, dir: "send" });
+			out.push({ key: `flow:net-rx:${r.name}`, kind: "net", vm: r.name, role: "net", route: [`vm:${r.name}`, `bus:${r.name}`], rate: rate(st.rx), active: true, showLine: false, speed: 2.4, reverse: true, mib: st.rx, dir: "receive" });
+		} else out.push({ key: `flow:net-idle:${r.name}`, kind: "net", vm: r.name, role: "net", route: [`vm:${r.name}`, `bus:${r.name}`], rate: 0.12, active: false, showLine: false, speed: 1.6 });
+	}
+	return out;
+}
+
+// ---- draw (diff) ----------------------------------------------------------------------------------------------------------
+function draw(initial) {
+	const layout = layoutScene({ rows: fleet.rows, networks: fleet.networks ?? [] });
+	S.layout = layout;
+	const states = new Map(fleet.rows.map((r) => [r.name, vmState(r)]));
+	const flows = flowDefs();
+	S.flows = new Map(flows.map((f) => [f.key, f]));
+	S.gfx.setModel(layout, { vms: states, comps: compState() }, flows, { initial });
+	announce(states);
+	syncLabels(layout, states);
+	describe(layout);
+	$("#s3-caption").textContent = `3d · ${plural(fleet.rows.length, "vm")} · ${plural(layout.lanes.filter((l) => l.kind !== "none").length, "network")} · ${new Date(fleet.loadedAt || Date.now()).toLocaleTimeString("en-GB")}`;
+	if (S.card) fillCard(S.card); // the open card shows the new figures
+}
+/** Changes since the last draw: announced to screen readers and listed briefly in the corner. */
+function announce(states) {
+	const prev = S.prev; S.prev = new Map([...states].map(([k, s]) => [k, { power: s.power, issue: s.issue }]));
+	if (!prev) return;
+	const msgs = [];
+	for (const [k, s] of states) {
+		const p = prev.get(k);
+		if (!p) msgs.push([k, "appeared", "info"]);
+		else {
+			if (p.power !== s.power) msgs.push([k, s.power.toLowerCase(), s.power === "Running" ? "ok" : "warn"]);
+			if (p.issue !== s.issue) msgs.push([k, s.issue ? WORD[s.issue] : "issue cleared", s.issue ? "bad" : "ok"]);
+		}
+	}
+	for (const k of prev.keys()) if (!states.has(k)) msgs.push([k, "removed", "muted"]);
+	if (!msgs.length) return;
+	const t = new Date().toLocaleTimeString("en-GB").slice(0, 5);
+	$("#s3-live").textContent = msgs.map(([k, w]) => `${k} ${w}`).join("; ");
+	S.changes = [...msgs.map(([k, w, c]) => ({ t, k, w, c })), ...S.changes].slice(0, 4);
+	$("#s3-changes").replaceChildren(...S.changes.map((c) => h("div", { class: `s3-chg ${c.c}` }, h("span", { class: "muted", text: c.t }), " ", h("span", { text: c.k }), " ", h("span", { class: "w", text: c.w }))));
+}
+/** The text alternative: what the scene shows, in a few sentences. */
+function describe(L) {
+	const rows = fleet.rows, run = rows.filter((r) => r.running).length, halted = rows.filter((r) => r.power === "Halted").length, other = rows.length - run - halted;
+	const attn = rows.filter((r) => primaryIssue(r) && primaryIssue(r) !== "stale");
+	const lanes = L.lanes.map((l) => `${l.name} (${l.kind}, ${plural(l.count, "VM")})`).join(", ");
+	const fl = [...S.flows.values()].filter((f) => f.active && f.kind !== "net");
+	const kinds = [...new Set(fl.map((f) => FLOWS[f.kind].title))];
+	const host = S.data.host;
+	$("#s3-summary").textContent = [
+		`Host ${host?.name ?? "(not read)"}${host?.product ? `, ${host.product}` : ""}; health ${compState().health}.`,
+		`${plural(rows.length, "VM")}: ${run} running, ${halted} halted${other ? `, ${other} paused or suspended` : ""}.`,
+		`Networks: ${lanes || "none"}.`,
+		L.fence ? `Sandbox networks are fenced off; ${L.gateways.length ? `traffic leaves them only through the gateway ${L.gateways.join(", ")}` : "no gateway VM was found"}.` : "",
+		`Xen Orchestra: ${L.xo.derived ? L.xo.vm : "not identified among the VMs"}.`,
+		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : "No VM needs attention.",
+		kinds.length ? `Active now: ${kinds.join(", ")}.` : "No plan, backup, patch run or collection is running.",
+	].filter(Boolean).join(" ");
+}
+
+// ---- labels (the components' buttons) -----------------------------------------------------------------------------------
+function labelFor(key, text, cls, aria) {
+	let b = S.labels.get(key);
+	if (!b) {
+		b = h("button", { type: "button", class: "s3-lbl", "data-key": key });
+		b.addEventListener("click", () => openCard(key));
+		b.addEventListener("focus", () => { S.focusKey = key; S.gfx?.setHover(key); S.gfx?.kick(); });
+		b.addEventListener("blur", () => { if (S.focusKey === key) { S.focusKey = null; S.gfx?.setHover(null); } });
+		b.addEventListener("pointerenter", () => S.gfx?.setHover(key));
+		S.labels.set(key, b);
+	}
+	b.className = `s3-lbl ${cls}`;
+	// Text: "name" or "name\0sub"; a sub starting with a marker glyph is split so the compact form can keep the glyph only.
+	if (b.dataset.text !== text) {
+		const [name, sub] = text.split("\u0000");
+		const m = sub?.match(/^([✕▼◆○■◦]) (.*)$/);
+		// (filter(Boolean): replaceChildren would print a null as the text "null")
+		b.replaceChildren(...[h("span", { class: "n", text: name }), sub === undefined ? null : m ? h("span", { class: "g" }, h("span", { class: "gg", text: m[1] }), h("span", { class: "gw", text: ` ${m[2]}` })) : h("span", { class: "g", text: sub })].filter(Boolean));
+		b.dataset.text = text;
+	}
+	b.setAttribute("aria-label", aria);
+	S.desc.set(key, aria);
+	return b;
+}
+function syncLabels(L, states) {
+	const want = [];
+	const host = S.data.host, sr = srOf(), cs = compState();
+	want.push(labelFor("host", host?.name ?? "host", "comp", `Host ${host?.name ?? ""}: health ${cs.health}${cs.memFrac !== null ? `, memory ${Math.round(cs.memFrac * 100)} % used` : ""}`));
+	want.push(labelFor("agent", "agent", "comp small", "Agent container on this Mac"));
+	want.push(labelFor("broker", `broker${cs.lock ? " · lock" : ""}`, "comp small", `Broker on this Mac: ops lock ${cs.lock ? "held" : "free"}, ${plural(cs.plans, "plan")} waiting for your approval`));
+	want.push(labelFor("llm", "local model", "comp small", "Local language model on this Mac"));
+	if (!L.xo.derived) want.push(labelFor("xo", "xen orchestra", "comp small", "Xen Orchestra (not identified among the VMs)"));
+	want.push(labelFor("sr", `storage${sr ? ` · ${Math.round(sr.physical_used_pct)} %` : ""}`, "comp small", `Storage repository ${sr?.name ?? ""}${sr ? `: ${sr.physical_used_pct} % physically used` : ""}`));
+	want.push(labelFor("backups", `backups${cs.backup === "running" ? " · running" : cs.backup === "fail" ? " · failed" : ""}`, `comp small ${cs.backup === "fail" ? "bad" : ""}`, `Backups: last run ${cs.backup ?? "unknown"}`));
+	for (const l of L.lanes) {
+		want.push(labelFor(l.key, `${l.name}\u0000${l.kind}${l.bridge ? ` · ${l.bridge}` : ""}`, `lane ${l.sandbox ? "sbx" : ""}`, `Network ${l.name}, ${l.kind}${l.bridge ? `, bridge ${l.bridge}` : ""}, ${plural(l.count, "VM")}`));
+		for (const p of L.vms.filter((v) => v.lane === l.key)) { // a gateway counts under its primary lane
+			const r = fleet.byName.get(p.key), s = states.get(p.key);
+			if (!r || want.includes(S.labels.get(p.key))) continue;
+			const g = s.issue ? `\u0000${GLYPH[s.issue]} ${WORD[s.issue]}` : "";
+			const role = p.gateway ? "sandbox gateway, " : L.xo.vm === p.key ? "Xen Orchestra, " : r.sandbox ? "sandbox, " : "";
+			want.push(labelFor(p.key, `${p.key}${g}`, `vm ${s.issue ? `has-issue ${s.issue}` : ""} ${r.running ? "" : "off"}`, `VM ${p.key}: ${role}${r.power.toLowerCase()}${vmIssues(r).length ? `, ${vmIssues(r).join(", ")}` : ""}`));
+		}
+	}
+	// Any VM not placed yet goes at the end.
+	for (const p of L.vms) if (!want.includes(S.labels.get(p.key))) { const r = fleet.byName.get(p.key); if (r) want.push(labelFor(p.key, p.key, "vm", `VM ${p.key}: ${r.power.toLowerCase()}`)); }
+	const box = $("#s3-labels");
+	for (const [k, b] of S.labels) if (!want.includes(b)) { b.remove(); S.labels.delete(k); S.desc.delete(k); }
+	// Re-append in order only when the order changed (appending a focused button would blur it).
+	const order = want.map((b) => b.dataset.key).join("|");
+	if (order !== S.lastSig) { const f = document.activeElement; want.forEach((b) => box.append(b)); if (f && box.contains(f)) f.focus({ preventScroll: true }); S.lastSig = order; }
+}
+/** Each frame: place the labels (level of detail by zoom), the tooltip and the open card. */
+let statsAt = 0;
+function onFrame(g) {
+	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
+	// Frame statistics on the stage, once a second (read by the dev test web-dev/scene3d-test.mjs; harmless otherwise).
+	if (performance.now() - statsAt > 1000) { statsAt = performance.now(); stage.dataset.stats = JSON.stringify(g.stats()); }
+	const spacing = g.ppu() * 1.75; // pixels between neighbouring VMs at the target distance
+	for (const [k, b] of S.labels) {
+		const p = g.project(k);
+		const isVm = b.classList.contains("vm");
+		const special = k === S.hoverKey || k === S.focusKey || k === S.card?.key;
+		let show = p && p.x > -40 && p.x < W + 40 && p.y > -20 && p.y < H + 20;
+		if (show && S.labelMode === "off") show = special;
+		else if (show && S.labelMode === "auto" && isVm) show = special || spacing > 70 || (b.classList.contains("has-issue") && !b.classList.contains("stale") && spacing > 18);
+		else if (show && S.labelMode === "auto" && b.classList.contains("small")) show = special || spacing > 36;
+		// Zoomed out, a VM with a problem keeps only its marker glyph (its name comes back on hover, focus or zoom).
+		b.classList.toggle("compact", isVm && !special && S.labelMode === "auto" && spacing <= 70);
+		b.classList.toggle("hid", !show);
+		b.classList.toggle("on", special);
+		if (p) b.style.transform = `translate(${Math.round(p.x)}px, ${Math.round(p.y)}px)`;
+	}
+	if (S.card) placeCard();
+	const tip = $("#s3-tip");
+	if (S.hoverKey && S.hoverKey.startsWith("flow:") && S.hoverAt) {
+		const f = S.flows.get(S.hoverKey);
+		tip.hidden = !f; if (f) { tip.textContent = flowTitle(f); tip.style.transform = `translate(${Math.round(S.hoverAt.x)}px, ${Math.round(S.hoverAt.y)}px)`; }
+	} else tip.hidden = true;
+}
+
+// ---- the unfurled card ------------------------------------------------------------------------------------------------------
+const dl = (rows) => h("dl", { class: "s3-dl" }, rows.filter(Boolean).map(([k, v, cls]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { class: cls ?? null, text: v === null || v === undefined || v === "" ? "—" : String(v) }))));
+const flowTitle = (f) => `${FLOWS[f.kind].title}${f.vm ? ` · ${f.vm}` : ""}${f.dir ? ` · ${f.dir}` : ""}${typeof f.mib === "number" ? ` · ${f.mib.toFixed(2)} MiB/s` : ""}`;
+function openCard(key) {
+	if (!key) { closeCard(); return; }
+	S.card = { key, from: document.activeElement };
+	S.gfx?.setSelected(key);
+	fillCard(S.card);
+	const c = $("#s3-card"); c.hidden = false;
+	placeCard();
+	$("#s3-card-title")?.focus({ preventScroll: true });
+	S.gfx?.kick();
+}
+function closeCard() {
+	if (!S.card) return;
+	const key = S.card.key;
+	S.card = null; $("#s3-card").hidden = true; $("#s3-card").replaceChildren();
+	S.gfx?.setSelected(null);
+	(S.labels.get(key) ?? $("#s3-stage"))?.focus({ preventScroll: true });
+}
+function fillCard(card) {
+	const k = card.key, c = $("#s3-card");
+	const head = (kind, title, ...extra) => h("header", { class: "s3-card-head" }, h("span", { class: "label muted", text: kind }),
+		h("h3", { class: "s3-card-title", id: "s3-card-title", tabindex: "-1", text: title }), ...extra,
+		h("button", { type: "button", class: "btn ghost icon s3-close", "aria-label": "Close the card (Esc)", onclick: closeCard, text: "×" }));
+	const acts = (...b) => h("div", { class: "row tight s3-acts" }, b.filter(Boolean));
+	const go = (text, fn) => h("button", { type: "button", class: "btn ghost", onclick: fn, text });
+	const r = fleet.byName.get(k);
+	let kids;
+	if (r) kids = vmCard(r, head, acts, go);
+	else if (k.startsWith("net:")) kids = laneCard(k, head);
+	else if (k.startsWith("flow:")) { const f = S.flows.get(k); kids = f ? [head("flow", flowTitle(f)), h("p", { class: "s3-p", text: `${FLOWS[f.kind].what}.` }), dl(flowRows(f))] : [head("flow", "no longer running")]; }
+	else kids = compCard(k, head, acts, go);
+	// Keep focus inside the card across a refill (the 15 s refresh): remember which button had it.
+	const fi = [...c.querySelectorAll("button, h3")].indexOf(document.activeElement);
+	c.replaceChildren(...kids.filter(Boolean));
+	if (fi >= 0) [...c.querySelectorAll("button, h3")][fi]?.focus({ preventScroll: true });
+}
+function flowRows(f) {
+	const rows = [["state", f.active ? "running now" : "idle (shimmer only)"]];
+	if (f.kind === "control") rows.push(["ops lock", S.data.lock?.held ? `held${S.data.lock.info?.holder ? ` · ${S.data.lock.info.holder}` : ""}` : "free"], ["plans waiting", String(S.data.approvals?.pending?.length ?? "—")]);
+	if (f.kind === "backup" || f.kind === "patch") rows.push(["note", "the data says a run is going, not which VM it is on: the flow walks the candidate VMs a few at a time"]);
+	if (f.kind === "inventory") rows.push(["next run", fmtDate(fleet.inventory?.next_run)]);
+	if (typeof f.mib === "number") rows.push(["rate", `${f.mib.toFixed(2)} MiB/s (vm-stats, last minute)`]);
+	if (f.kind === "egress" && typeof f.mib !== "number") rows.push(["rate", "no stats: idle shimmer"]);
+	return rows;
+}
+function vmCard(r, head, acts, go) {
+	const p = S.layout?.vms.find((v) => v.key === r.name), st = S.stats.get(r.name), e = r.eff;
+	const role = p?.gateway ? "sandbox gateway" : S.layout?.xo.vm === r.name ? "xen orchestra" : r.sandbox ? "sandbox" : "vm";
+	const iss = vmIssues(r);
+	const watched = r.watched.length ? `${r.watched.length - r.watchedDown.length}/${r.watched.length} active${r.watchedDown.length ? ` · down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : ""}` : "none listed";
+	const memPct = e?.memory?.total_mib ? Math.round(100 * (1 - e.memory.available_mib / e.memory.total_mib)) : null;
+	return [
+		head(role, r.name, h("span", { class: `pstate ${String(r.power).toLowerCase()}`, text: r.power.toLowerCase() })),
+		iss.length ? h("div", { class: "s3-issues" }, iss.map((w) => h("span", { class: "tag warn", text: w }))) : h("div", { class: "hint", text: r.inv ? "no open issues" : "no inventory yet" }),
+		dl([["os", r.os], ["address", r.ip], ["networks", r.networks.map((n) => n.network).join(", ")], ["policy", r.policy],
+			["updates", r.pending === null ? null : `${r.pending} pending${r.security ? ` · ${r.security} security` : ""}`, r.security ? "bad" : null],
+			["reboot", r.rebootNeeded ? "needed" : r.inv ? "no" : null, r.rebootNeeded ? "warn" : null], ["kernel", r.kernelBehind ? "behind the installed one" : e?.os?.kernel_running ?? null],
+			["watched units", watched, r.watchedDown.length ? "bad" : null], ["uptime", r.running ? fmtDur(r.upS) : "—"],
+			["load", e?.load ? e.load.join(" · ") : null], ["memory", memPct === null ? null : `${memPct} % used of ${gib(r.memGib)}`],
+			st ? ["cpu (1 min)", `${st.cpu.toFixed(1)} % over ${r.vcpus} vCPU · net ↑${st.tx.toFixed(2)} ↓${st.rx.toFixed(2)} MiB/s`] : ["cpu", r.vcpus ? `${r.vcpus} vCPU (no stats yet)` : null],
+			["monthly patch", r.monthly?.result ? `${r.monthly.result}${r.monthly.detail ? ` · ${r.monthly.detail}` : ""}` : null],
+			["inventory", r.inv ? `${r.inv.status} · ${ago(e?.collected_at ?? r.inv.collected_at)}` : "not collected"]]),
+		acts(go("open in inspector", () => { const n = r.name; closeCard(); hooks.openInspector(n); }), go("ask the agent", () => hooks.askAbout([r.name]))),
+	];
+}
+function laneCard(k, head) {
+	const l = S.layout?.lanes.find((x) => x.key === k);
+	if (!l) return [head("network", "no longer present")];
+	const members = fleet.rows.filter((r) => r.networks.some((n) => `net:${n.network_uuid}` === k) || (k === "net:none" && !r.networks.length));
+	const multi = members.filter((r) => r.networks.length > 1);
+	const gws = S.layout.gateways;
+	return [head(`network · ${l.kind}`, l.name),
+		dl([["bridge", l.bridge], ["physical", l.pifs.map((p) => `${p.device}${p.ip ? ` ${p.ip}` : ""}`).join(", ") || "none"], ["vms", `${members.length} · ${members.filter((r) => r.running).length} running`],
+			["multi-homed", multi.length ? multi.map((r) => r.name).join(", ") : "none"]]),
+		l.sandbox ? h("p", { class: "s3-p", text: gws.length ? `Fenced: guests here reach the outside only through ${gws.join(", ")} and its egress allow-list.` : "Fenced sandbox network: no gateway VM is on it at the moment." } ) : null,
+		h("div", { class: "s3-chips" }, members.slice(0, 40).map((r) => h("button", { type: "button", class: `vm-chip${r.running ? "" : " off"}`, onclick: () => openCard(r.name), text: r.name })))];
+}
+function compCard(k, head, acts, go) {
+	const d = S.data, cs = compState();
+	if (k === "host") {
+		const host = d.host, sr = srOf(), checks = d.health?.checks ?? [];
+		const fails = checks.filter((c) => c.result === "FAIL");
+		return [head("host", host?.name ?? "host", h("span", { class: `status ${cs.health === "ok" ? "ok" : cs.health === "fail" ? "fail" : "info"}`, text: cs.health })),
+			dl([["product", host?.product], ["uptime", host?.up_since ? fmtDur(ageS(host.up_since)) : null], ["cpu", host?.cpu ? `${host.cpu.threads} threads${host.cpu.model ? ` · ${host.cpu.model}` : ""}` : null],
+				["memory", host?.memory_gib ? `${host.memory_gib.used} / ${host.memory_gib.total} GiB` : null], ["disk", sr ? `${sr.physical_used_gib} / ${sr.size_gib} GiB physically used` : null],
+				["health", checks.length ? `${checks.filter((c) => c.result === "PASS").length}/${checks.filter((c) => c.result !== "INFO").length} pass · ${fmtDate(d.health?.checked_at)}` : "not read"],
+				["vms", `${fleet.rows.filter((r) => r.running).length} running of ${fleet.rows.length}`], ["patch run", patchRunning() ? "in progress" : d.patch?.next_run_day ? `next ${fmtDate(d.patch.next_run_day).slice(0, 10)}` : null]]),
+			host?.memory_gib ? bar((host.memory_gib.used / host.memory_gib.total) * 100) : null,
+			fails.length ? h("div", { class: "callout error" }, h("span", { class: "label", text: "failing checks" }), h("div", { text: fails.map((c) => `${c.check}: ${c.detail}`).join("; ") })) : null,
+			acts(go("host tab", () => hooks.showTab("host")))];
+	}
+	if (k === "sr") { const sr = srOf(); return [head("storage", sr?.name ?? "storage"), dl([["type", sr?.type], ["size", sr ? gib(sr.size_gib) : null], ["allocated", sr ? gib(sr.allocated_gib) : null], ["physically used", sr ? `${sr.physical_used_pct} % · ${gib(sr.physical_used_gib)}` : null]]), sr ? bar(sr.physical_used_pct) : null]; }
+	if (k === "backups") {
+		const b = d.backups;
+		return [head("backups", cs.backup === "running" ? "running now" : "backups"),
+			dl([...(b?.jobs ?? []).map((j) => [j.kind, `${j.name}${j.mode ? ` · ${j.mode}` : ""}`]), ...(b?.recent_runs ?? []).slice(0, 4).map((r) => [fmtDate(r.started), `${r.job} · ${r.status}${r.minutes ? ` · ${r.minutes} min` : ""}`, r.status === "success" ? null : /fail/i.test(r.status) ? "bad" : null])]),
+			acts(go("backups tab", () => hooks.showTab("backups")))];
+	}
+	if (k === "agent") return [head("this mac", "agent container"), h("p", { class: "s3-p", text: "Conversations, standing duties (guard, autopilot, inventory, log sweep) and this console. It asks the broker for everything; it holds no credentials." }), dl([["model", d.status?.model], ["ops lock", cs.lock ? "held" : "free"]])];
+	if (k === "broker") return [head("this mac", "broker"), h("p", { class: "s3-p", text: "Holds the credentials, runs plans only after your Touch ID, and runs the guard, autopilot and inventory collection." }),
+		dl([["ops lock", d.lock?.held ? `held${d.lock.info?.holder ? ` · ${d.lock.info.holder}` : ""}${d.lock.patch_run ? " · patch run" : ""}` : "free"], ["plans waiting", String(cs.plans)], ["inventory", fleet.inventory ? `${fleet.inventory.running ? "collecting now" : `collected ${ago(fleet.inventory.generated_at)}`}` : "not read"]])];
+	if (k === "llm") return [head("this mac", "local model"), dl([["model", d.status?.model], ["where", d.status?.llm]])];
+	if (k === "xo") return [head("component", "xen orchestra"), h("p", { class: "s3-p", text: "Not identified among the VMs (the inventory marks it with the policy \"manual\"). Drawn here as its own component on the path from the broker to the host." })];
+	if (k === "mac") return [head("this mac", "the management Mac"), h("p", { class: "s3-p", text: "The agent container, the broker and the local model run here, outside the host." })];
+	return [head("component", k)];
+}
+function placeCard() {
+	const c = $("#s3-card"), stage = $("#s3-stage");
+	if (!S.card || c.hidden) return;
+	const p = S.gfx?.project(S.card.key);
+	const W = stage.clientWidth, H = stage.clientHeight, cw = c.offsetWidth, ch = c.offsetHeight;
+	// Beside the component, on whichever side has room; clamped inside the stage.
+	let x = p ? p.x + 18 : W - cw - 12, y = p ? p.y - 24 : 12;
+	if (x + cw > W - 8) x = p ? p.x - cw - 18 : W - cw - 12;
+	x = Math.max(8, Math.min(W - cw - 8, x)); y = Math.max(8, Math.min(H - ch - 8, y));
+	c.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`;
+}
+
+// ---- keys ---------------------------------------------------------------------------------------------------------------------
+function stageKey(ev) {
+	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+	if (ev.key === "Escape" && S.card) { ev.stopPropagation(); ev.preventDefault(); closeCard(); return; }
+	if (ev.target.closest("#s3-card")) return; // keys inside the card stay with its buttons
+	const g = S.gfx; if (!g) return;
+	const step = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[ev.key];
+	if (step) { ev.preventDefault(); ev.stopPropagation(); if (ev.shiftKey) g.pan(-step[0] * 60, -step[1] * 60); else g.orbit(step[0] * 0.12, step[1] * 0.08); return; }
+	if (ev.key === "+" || ev.key === "=") { ev.preventDefault(); g.zoom(0.85); return; }
+	if (ev.key === "-" || ev.key === "_") { ev.preventDefault(); g.zoom(1 / 0.85); return; }
+	if (ev.key === "0") { ev.preventDefault(); g.resetView(); }
+}
+
+// ---- entry point --------------------------------------------------------------------------------------------------------------
+/** Start the 3D engine once (lazy three.js), then draw. Resolves when the scene is up or a reason is shown. */
+async function boot() {
+	const msg = $("#s3-msg");
+	try {
+		S.THREE = await loadThree();
+		S.gfx = createScene(S.THREE, $("#s3-stage"), {
+			onFrame, reducedMotion: reduced,
+			onPick: (k) => (k ? openCard(k) : closeCard()),
+			onHover: (k, at) => { S.hoverKey = k; S.hoverAt = at ? { x: at.x - $("#s3-stage").getBoundingClientRect().left, y: at.y - $("#s3-stage").getBoundingClientRect().top } : null; $("#s3-stage").classList.toggle("pointing", Boolean(k)); },
+		});
+		S.gfx.setPalette(readPalette());
+		try { $("#s3-stage").dataset.renderer = String(S.gfx.renderer()); } catch {}
+		msg.hidden = true;
+		return true;
+	} catch (e) {
+		S.failed = e;
+		msg.hidden = false;
+		msg.className = "callout note s3-msg";
+		msg.replaceChildren(h("span", { class: "label", text: "3d unavailable" }), h("div", { text: `The 3D view could not start (${String(e?.message ?? e).slice(0, 160)}). WebGL may be switched off in this browser; the fleet and network tabs show the same data.` }));
+		return false;
+	}
+}
+async function refresh(initial = false) {
+	await gather();
+	draw(initial);
+}
+/** The tab's render function (app.js RENDER["3d"]): mounts on first use, then refreshes. Never throws. */
+export async function renderScene3d() {
+	try {
+		if (!S.mounted) mount();
+		if (S.failed) return;
+		if (!S.gfx) { S.loading ??= boot(); if (!(await S.loading)) return; await refresh(true); syncRunning(); return; }
+		syncRunning();
+		await refresh(false);
+	} catch (e) {
+		const msg = $("#s3-msg");
+		if (msg) { msg.hidden = false; msg.className = "callout error s3-msg"; msg.replaceChildren(h("span", { class: "label", text: "error" }), h("div", { text: `Could not refresh the 3D view: ${e?.message ?? e}` })); setTimeout(() => { if (S.gfx) msg.hidden = true; }, 8000); }
+	}
+}

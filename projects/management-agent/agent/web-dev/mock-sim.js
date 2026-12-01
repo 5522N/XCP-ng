@@ -1,0 +1,100 @@
+// mock-sim.js: DEV ONLY. Simulated activity for the single-file mock-up, so the owner can watch the 3D tab update live.
+// It changes the fixtures IN PLACE (MOCK_VMS, MOCK_INVENTORY, MOCK_MISC), exactly as the real data would change between
+// two polls, and then nudges the console to refresh (a "visibilitychange" event: app.js refreshes the visible tab on it).
+//
+// When it runs: only after the 3D tab has been opened (it watches <body data-tab>), or when the URL hash has sim=1, so the
+// existing interaction test (web-dev/ui-test.mjs, which counts 29 rows) never sees a changing fleet. Never loaded by the
+// served console (web-dev/serve-dev.mjs answers from mock-api.js alone).
+//
+// A 120-second cycle, starting when the simulation starts:
+//   every 20 s   one VM changes state, in turn: ci-runner-03 halts / web-04 gets security updates / ci-runner-03 starts /
+//                cache-01's redis comes back / web-04 is patched / cache-01's redis goes down again
+//   10 – 40 s    a plan holds the ops lock (the control flow agent → broker → Xen Orchestra → host speeds up)
+//   30 – 80 s    a backup run is going (VM → host → backups flows)
+//   40 s         a new sandbox, sbx-alpha-04, appears (it grows in behind the fence) …
+//   100 s        … and is destroyed (it sinks and fades)
+//   85 – 100 s   an inventory collection runs (broker → VMs)
+//   100 – 118 s  a monthly patch run is in progress (host → VMs)
+// Net traffic per VM already varies: fixtures.mockStats() draws new figures every 10 s.
+//
+// Scale test: a hash such as #vms=60 adds placeholder VMs (app-01 …) until the fleet has that many, before the console
+// loads, to check the 3D layout and frame time with a large fleet.
+
+import { MOCK_VMS, MOCK_INVENTORY, MOCK_MISC, MOCK_NETWORKS } from "./fixtures.js";
+import { simCollect } from "./mock-api.js";
+
+const hash = new URLSearchParams(location.hash.slice(1));
+const byName = (n) => MOCK_VMS.find((v) => v.name === n);
+const invOf = (n) => MOCK_INVENTORY.vms.find((e) => e.vm === n);
+const netRef = (name, device) => { const n = MOCK_NETWORKS.find((x) => x.name === name); return { device, network: n.name, network_uuid: n.uuid }; };
+let uuidSeq = 0x9000;
+const newUuid = () => `${(uuidSeq++).toString(16).padStart(8, "0")}-0000-4000-8000-${uuidSeq.toString(16).padStart(12, "0")}`;
+
+// ---- scale: #vms=N ----------------------------------------------------------------------------------------------------
+const want = Math.min(120, Number(hash.get("vms")) || 0);
+if (want > MOCK_VMS.length) {
+	const templates = MOCK_VMS.filter((v) => v.power_state === "Running" && !v.tags.includes("sandbox"));
+	const nets = [["lan"], ["backend"], ["dmz", "backend"], ["lan", "storage"], ["lan"], ["backend"]];
+	for (let i = 1; MOCK_VMS.length < want; i++) {
+		const t = templates[i % templates.length], name = `app-${String(i).padStart(2, "0")}`, uuid = newUuid();
+		MOCK_VMS.push({ ...structuredClone(t), name, uuid, ip: `198.51.100.${100 + i}`, networks: nets[i % nets.length].map((n, d) => netRef(n, d)), tags: ["agent-built"] });
+		const e = structuredClone(invOf(t.name)); e.vm = name; e.uuid = uuid; e.policy = "auto";
+		MOCK_INVENTORY.vms.push(e);
+	}
+}
+
+// ---- the activity cycle -----------------------------------------------------------------------------------------------
+const STEPS = [
+	() => { const v = byName("ci-runner-03"); v.power_state = "Halted"; v.ip = null; v.up_since = null; },
+	() => { const e = invOf("web-04"); e.patch.security = 2; e.patch.pending = (e.patch.pending ?? 0) + 2; },
+	() => { const v = byName("ci-runner-03"); v.power_state = "Running"; v.ip = "192.0.2.83"; v.up_since = new Date().toISOString().slice(0, 19) + "Z"; },
+	() => { const u = invOf("cache-01").units.watched.find((x) => x.unit === "redis.service"); u.active = "active"; u.sub = "running"; },
+	() => { const e = invOf("web-04"); e.patch.pending = Math.max(0, (e.patch.pending ?? 2) - 2); e.patch.security = 0; },
+	() => { const u = invOf("cache-01").units.watched.find((x) => x.unit === "redis.service"); u.active = "inactive"; u.sub = "dead"; },
+];
+const SBX = "sbx-alpha-04";
+function addSandbox() {
+	if (byName(SBX)) return;
+	const uuid = newUuid();
+	MOCK_VMS.push({ name: SBX, uuid, power_state: "Running", ip: "203.0.113.14", networks: [netRef("agents-alpha", 0)], os: "Rocky Linux 10.1 (Red Quartz)", os_source: "guest agent", distro: "rocky", vcpus: 1, memory_gib: 2,
+		tags: ["sandbox", "owner:alpha", "agent-built"], kernel: "6.12.0-124.13.1.el10_1.x86_64", up_since: new Date().toISOString().slice(0, 19) + "Z", guest_agent: true });
+	const e = structuredClone(invOf("sbx-alpha-01")); e.vm = SBX; e.uuid = uuid;
+	MOCK_INVENTORY.vms.push(e);
+}
+function removeSandbox() {
+	const i = MOCK_VMS.findIndex((v) => v.name === SBX); if (i >= 0) MOCK_VMS.splice(i, 1);
+	const j = MOCK_INVENTORY.vms.findIndex((e) => e.vm === SBX); if (j >= 0) MOCK_INVENTORY.vms.splice(j, 1);
+}
+const RUN = { status: "running", job: "nightly-vms", started: null, minutes: null };
+let t0 = 0, last = -1, timer = 0;
+function tick() {
+	const t = ((Date.now() - t0) / 1000) % 120, prevT = last;
+	last = t;
+	const crossed = (at) => (prevT < at && t >= at) || (prevT > t && t >= at && at < 5); // passed `at` since the last tick (cycle wrap included)
+	let changed = false;
+	for (let k = 0; k < 6; k++) if (crossed(k * 20 + 0.01)) { STEPS[k](); changed = true; }
+	const lockOn = t >= 10 && t < 40;
+	if (Boolean(MOCK_MISC.lock.held) !== lockOn) { MOCK_MISC.lock = lockOn ? { held: true, info: { holder: "plan p-sim1 vm_clean_reboot db-01" } } : { held: false }; changed = true; }
+	const bkOn = t >= 30 && t < 80, runs = MOCK_MISC.backups.recent_runs;
+	if (bkOn && runs[0] !== RUN) { RUN.started = new Date().toISOString(); runs.unshift(RUN); changed = true; }
+	if (!bkOn && runs[0] === RUN) { runs.shift(); runs.unshift({ status: "success", job: "nightly-vms", started: RUN.started, minutes: 1 }); runs.length = Math.min(runs.length, 6); changed = true; }
+	if (crossed(40)) { addSandbox(); changed = true; }
+	if (crossed(100)) { removeSandbox(); changed = true; }
+	if (crossed(85)) { simCollect(15_000); changed = true; }
+	if (crossed(100.5) || (t >= 118 && prevT < 118)) changed = true; // the collection ends: refresh
+	const patchOn = t >= 100 && t < 118;
+	if (MOCK_MISC["patch-status"].patch_run_in_progress !== patchOn) { MOCK_MISC["patch-status"].patch_run_in_progress = patchOn; changed = true; }
+	if (changed) document.dispatchEvent(new Event("visibilitychange"));
+}
+export function startSim() {
+	if (timer) return;
+	t0 = Date.now(); last = -1;
+	timer = setInterval(tick, 1000);
+	tick();
+}
+if (hash.get("sim") === "1") startSim();
+else {
+	const mo = new MutationObserver(() => { if (document.body.dataset.tab === "3d") { mo.disconnect(); startSim(); } });
+	mo.observe(document.body, { attributes: true, attributeFilter: ["data-tab"] });
+	if (document.body.dataset.tab === "3d") startSim();
+}

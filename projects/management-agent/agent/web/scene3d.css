@@ -1,0 +1,97 @@
+/* scene3d.css: the 3D tab (phase 9, scene3d.js). Intersect rules kept: hairlines, mono uppercase labels, tabular
+   figures, lime only on the selected component (the scene itself, the selected label and the card's rule), the error
+   and warning colours only for problems, and every marker carries a glyph and a word as well as a colour.
+   Positions of labels, the tooltip and the card are set through the CSSOM (style.transform), which the
+   Content-Security-Policy allows; there is no style attribute in any markup. */
+
+/* The tab body: the stage fills it; the toolbar, legend and change list float over the stage's edges. */
+.tab-body.s3 { position: relative; display: block; padding: 0; overflow: hidden; }
+.tab-body.s3[hidden] { display: none; }
+.s3-stage { position: absolute; inset: 0; overflow: hidden; outline: none; cursor: grab; touch-action: none; background: var(--canvas); }
+.s3-stage:active { cursor: grabbing; }
+.s3-stage.pointing { cursor: pointer; }
+.s3-stage:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.s3-canvas { position: absolute; inset: 0; display: block; }
+.s3-msg { position: absolute; left: var(--sp-4); top: 56px; max-width: 60ch; }
+
+/* Toolbar along the top edge: caption on the left, controls on the right. */
+.s3-bar { position: absolute; left: 0; right: 0; top: 0; display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3);
+	background: linear-gradient(var(--canvas), color-mix(in srgb, var(--canvas) 0%, transparent)); pointer-events: none; }
+.s3-bar > * { pointer-events: auto; }
+.s3-bar .grow { flex: 1; pointer-events: none; }
+.s3-caption { font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.s3-btn { height: 26px; padding: 0 var(--sp-3); font-size: 11px; background: color-mix(in srgb, var(--canvas) 80%, transparent); }
+.s3-btn[aria-pressed="true"] { border-color: var(--ink-2); }
+
+/* Legend, bottom left: glyph + word per marker, swatch + word per flow. */
+.s3-legend { position: absolute; left: var(--sp-3); bottom: var(--sp-3); display: grid; gap: 4px; padding: var(--sp-2) var(--sp-3); max-width: min(380px, 70%);
+	border: var(--rule-soft); border-radius: var(--r-sm); background: color-mix(in srgb, var(--canvas) 86%, transparent); font-family: var(--font-mono); font-size: 10.5px; }
+.s3-legend[hidden] { display: none; }
+.s3-leg-grid { display: grid; grid-template-columns: repeat(3, auto); gap: 2px var(--sp-3); justify-content: start; }
+.s3-leg { display: inline-flex; align-items: center; gap: 5px; color: var(--ink-2); text-transform: uppercase; letter-spacing: 0.04em; white-space: nowrap; }
+.s3-leg .s3-glyph { width: 1.1em; text-align: center; }
+.s3-leg.bad .s3-glyph { color: var(--error); } .s3-leg.warn .s3-glyph { color: var(--warning); } .s3-leg.muted .s3-glyph { color: var(--muted); }
+.s3-swatch { width: 14px; height: 0; border-top: 2px dotted currentColor; }
+.s3-leg.f-control { color: var(--data-4); } .s3-leg.f-inventory { color: var(--data-3); } .s3-leg.f-backup { color: var(--data-5); }
+.s3-leg.f-patch { color: var(--data-6); } .s3-leg.f-egress { color: var(--live); } .s3-leg.f-net { color: var(--ink-2); }
+.s3-leg.flow span:last-child { color: var(--ink-2); }
+.s3-leg-note { font-size: 10px; }
+
+/* Recent changes, bottom right (also announced to screen readers through #s3-live). */
+.s3-changes { position: absolute; right: var(--sp-3); bottom: var(--sp-3); display: grid; gap: 2px; justify-items: end; font-family: var(--font-mono); font-size: 11px; pointer-events: none; font-variant-numeric: tabular-nums; }
+.s3-chg { padding: 1px 6px; background: color-mix(in srgb, var(--canvas) 85%, transparent); color: var(--ink-2); border-left: 2px solid var(--hairline); }
+.s3-chg.bad { border-left-color: var(--error); } .s3-chg.warn { border-left-color: var(--warning); } .s3-chg.ok { border-left-color: var(--success); }
+.s3-chg .w { text-transform: uppercase; letter-spacing: 0.04em; font-size: 10px; }
+
+/* Labels: real buttons anchored above their component; level of detail hides some (they stay focusable). */
+.s3-labels { position: absolute; inset: 0; pointer-events: none; }
+.s3-lbl { position: absolute; left: 0; top: 0; transform-origin: 0 0; translate: -50% -100%; pointer-events: auto; display: inline-flex; flex-direction: column; align-items: center; gap: 0;
+	padding: 1px 5px; border: 0; border-radius: var(--r-xs); background: color-mix(in srgb, var(--canvas) 72%, transparent); color: var(--ink);
+	font-family: var(--font-mono); font-size: 10.5px; line-height: 1.3; letter-spacing: 0.02em; white-space: nowrap; cursor: pointer; transition: opacity var(--dur-1) var(--ease); }
+.s3-lbl .g { font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+.s3-lbl.comp { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; }
+.s3-lbl.comp.small { font-size: 10px; color: var(--ink-2); }
+.s3-lbl.compact { padding: 0 3px; translate: -50% -60%; }
+.s3-lbl.compact .n, .s3-lbl.compact .gw { display: none; }
+.s3-lbl.compact .g { font-size: 12px; }
+.s3-lbl.lane { translate: calc(-100% - 6px) -50%; align-items: flex-end; text-transform: uppercase; letter-spacing: 0.06em; font-size: 10.5px; background: transparent; }
+.s3-lbl.lane.sbx { color: var(--ink-2); }
+.s3-lbl.vm.off { color: var(--muted); }
+.s3-lbl.has-issue .g { color: var(--error); }
+.s3-lbl.has-issue.reboot .g, .s3-lbl.has-issue.failed .g { color: var(--warning); }
+.s3-lbl.has-issue.stale .g { color: var(--muted); }
+.s3-lbl.bad { color: var(--error); }
+.s3-lbl.hid { opacity: 0; pointer-events: none; }
+.s3-lbl.hid:focus-visible { opacity: 1; }
+.s3-lbl.on { opacity: 1; pointer-events: auto; background: var(--canvas); box-shadow: 0 0 0 1px var(--hairline); z-index: 2; }
+.s3-lbl:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; opacity: 1; z-index: 3; }
+
+/* Tooltip for flows under the pointer. */
+.s3-tip { position: absolute; left: 0; top: 0; translate: 12px 12px; padding: 2px 6px; border: var(--rule); border-radius: var(--r-xs); background: var(--canvas); color: var(--ink);
+	font-family: var(--font-mono); font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.04em; pointer-events: none; white-space: nowrap; z-index: 4; }
+.s3-tip[hidden] { display: none; }
+
+/* The unfurled card: a hairline panel with the lime rule of the selected component. */
+.s3-card { position: absolute; left: 0; top: 0; width: min(340px, calc(100% - 16px)); max-height: calc(100% - 16px); overflow: auto; z-index: 5;
+	display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-3) var(--sp-3) calc(var(--sp-3) + 2px);
+	border: var(--rule); border-left: 2px solid var(--accent); border-radius: var(--r-sm); background: var(--canvas); box-shadow: var(--shadow-media);
+	animation: s3-unfurl var(--dur-2, 240ms) var(--ease) both; transform-origin: 0 0; }
+.s3-card[hidden] { display: none; }
+@keyframes s3-unfurl { from { clip-path: inset(0 0 100% 0); opacity: 0.3; } to { clip-path: inset(0 0 0 0); opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .s3-card { animation: none; } .s3-lbl { transition: none; } }
+.s3-card-head { display: grid; grid-template-columns: 1fr auto; align-items: start; gap: 2px var(--sp-2); }
+.s3-card-head .label { grid-column: 1; }
+.s3-card-head .s3-card-title { grid-column: 1; margin: 0; font-size: 20px; font-weight: 400; letter-spacing: -0.02em; line-height: 1.2; outline: none; word-break: break-word; }
+.s3-card-head .pstate, .s3-card-head .status { grid-column: 1; font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
+.s3-card-head .s3-close { grid-column: 2; grid-row: 1 / span 2; }
+.s3-dl { display: grid; gap: 0; margin: 0; }
+.s3-dl .meta-row { grid-template-columns: 110px 1fr; }
+.s3-dl dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.s3-dl dd.bad { color: var(--error); } .s3-dl dd.warn { color: var(--warning); }
+.s3-issues { display: flex; flex-wrap: wrap; gap: 4px; }
+.s3-p { margin: 0; font-size: var(--body-sm-size); color: var(--ink-2); line-height: 1.4; }
+.s3-acts { flex-wrap: wrap; gap: var(--sp-2); }
+.s3-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* Narrow panels: the legend gives way to the scene. */
+@container panel (max-width: 520px) { .s3-legend { display: none; } .s3-btn#s3-labels-btn, .s3-btn#s3-motion { display: none; } }
