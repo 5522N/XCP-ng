@@ -61,7 +61,7 @@ case $rb in
       #                     has one, fail without forcing; if its state cannot be read, fail without forcing;
       #   then (any non-zero exit) -> a new start-time means the clean reboot did happen: not forced; the same
       #                     start-time means it failed: forced, as before.
-      t0=$(xe1 "xe vm-param-get uuid=$u param-name=start-time"); t0rc=$?
+      t0=$(xe1 "xe vm-param-get uuid=$u param-name=start-time")
       "${DOM0[@]}" "timeout 300 xe vm-clean-reboot uuid=$u" >/dev/null 2>&1; crc=$?
       if (( crc == 255 )); then
         die "dom0 did not answer over ssh during the clean reboot: not forcing" $vm
@@ -75,12 +75,7 @@ case $rb in
           done
           [[ -n ${ops//[[:space:]]/} ]] && die "the clean reboot is still in progress after 20 min: not forcing a reboot over it" $vm
         fi
-        t1=$(xe1 "xe vm-param-get uuid=$u param-name=start-time"); t1rc=$?
-        # After a time-out the clean reboot may well have happened: without both start times there is no telling,
-        # so nothing is forced (review 2). A clean reboot refused at once (other exits) still falls through to force.
-        if (( crc == 124 )) && { (( t0rc || t1rc )) || [[ -z $t0 || -z $t1 ]]; }; then
-          die "could not read the VM's start time after the time-out: not forcing" $vm
-        fi
+        t1=$(xe1 "xe vm-param-get uuid=$u param-name=start-time")
         if [[ -n $t0 && -n $t1 && $t1 != $t0 ]]; then
           log "the clean reboot completed (exit $crc, new start time $t1)"
         else
