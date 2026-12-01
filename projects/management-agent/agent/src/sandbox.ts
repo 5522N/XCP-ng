@@ -15,7 +15,7 @@
 // CHANGED key for the same uuid is refused, never accepted).
 // Output from inside a sandbox is untrusted (another AI agent may live there): it is scrubbed, clipped, and handed
 // to the model labelled as data. It can only ever lead to changes the approval gates allow.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { acceptHostKey, RemoteExecutionEnv, scanHostKey, sshConnection, type SshTarget } from "@earendil-works/pi-env";
@@ -30,6 +30,45 @@ import { SITE } from "./site.ts";
 const GW = SITE.agw;                         // agent-gw on the LAN (site.conf, through up.sh)
 const DIR = "/tmp/sbx";                       // tmpfs: the private key never reaches the volume
 const KNOWN = "/data/ssh/known_hosts";        // sandbox host keys (by alias), kept across restarts
+/** Where the capped ssh program (below) is written at every start. Not /tmp/sbx: Docker mounts a Compose `tmpfs:`
+ *  noexec by default, and pi-env must be able to execute this file. The volume's ssh folder is the agent's own (0700). */
+const WRAPPER_DIR = "/data/ssh";
+/** Bytes of stdout, and separately of stderr, that one ONE-SHOT ssh command may return (pi-env's host-key scan,
+ *  platform probe, daemon hash check and upload). Their honest answers are a few lines; pi-env keeps the whole
+ *  stream in memory and joins it into one string, so a sandbox answering with gigabytes could exhaust the agent's
+ *  memory or make that join throw inside a callback and end the whole agent process (security finding 13). */
+const ONESHOT_MAX = 262_144;
+/** The program pi-env runs in place of `ssh` for every sandbox (SshTarget.ssh). The daemon connection (pi-env's
+ *  Connection appends "serve --token <32 hex>" to its command) passes straight through: its stream is framed and
+ *  bounded by pi-env itself (frames up to 16 MiB, start-up noise up to 1 MiB, a stderr tail of 2000 characters).
+ *  Every other call is a one-shot: `exec` keeps ssh on this PID (so pi-env's timer, which sends SIGTERM, reaches ssh
+ *  itself), stdin is left alone (the upload feeds the daemon through it), and stdout and stderr each pass through a
+ *  filter that forwards the first ONESHOT_MAX bytes (the head of stderr, where ssh's host-key messages are) and, if
+ *  anything more arrives, stops ssh ($$ inside a process substitution names the shell, which is ssh after the exec),
+ *  so an overflowing call fails instead of handing back a cut answer as complete. Needs bash (Debian: always there). */
+const SSH_WRAPPER = [
+	"#!/bin/bash",
+	"# ssh-capped: written by the management agent at every start (src/sandbox.ts); changes here are overwritten.",
+	"n=$#",
+	`if [ "$n" -ge 3 ] && [ "\${@:$((n-2)):1}" = serve ] && [ "\${@:$((n-1)):1}" = --token ] && [[ "\${@:$n:1}" =~ ^[0-9a-f]{32}$ ]]; then`,
+	'\texec ssh "$@"',
+	"fi",
+	`cap=${ONESHOT_MAX}`,
+	'exec 2> >(exec >&2; head -c "$cap"; if [ "$(head -c 1 | wc -c)" -gt 0 ]; then kill -TERM "$$" 2>/dev/null; fi)',
+	'exec > >(head -c "$cap"; if [ "$(head -c 1 | wc -c)" -gt 0 ]; then kill -TERM "$$" 2>/dev/null; fi)',
+	'exec ssh "$@"',
+	"",
+].join("\n");
+
+/** Write the capped ssh program into `dir`; its path, or undefined when it cannot be executed there (no bash, or a
+ *  noexec mount), in which case sandbox_exec stays unavailable rather than running pi-env's ssh without a cap. */
+export function writeSshWrapper(dir: string): string | undefined {
+	const file = `${dir}/ssh-capped`;
+	writeFileSync(file, SSH_WRAPPER, { mode: 0o700 });
+	chmodSync(file, 0o700); // writeFileSync's mode applies only when it creates the file
+	try { accessSync(file, constants.X_OK); } catch { return undefined; }
+	return existsSync("/bin/bash") ? file : undefined;
+}
 const OUT_MAX = 16_000;                       // characters of output kept (the tail)
 /** A sandbox address: <sandbox prefix>.N.x, built from site.conf's SITE_SBX_PREFIX (the same value as the ssh config's
  *  Host pattern in setup()), never typed in: a literal here once disagreed with the configured value in principle and
@@ -38,7 +77,7 @@ const OUT_MAX = 16_000;                       // characters of output kept (the 
 const SBX_ADDR = new RegExp(`^${SITE.sbxPrefix.replaceAll(".", "\\.")}\\.\\d{1,3}\\.\\d{1,3}$`);
 
 /** Write the key, the gateway's host key and the ssh config. Returns undefined when no key is configured. */
-function setup(log: (m: string) => void): { key: string; config: string } | undefined {
+function setup(log: (m: string) => void): { key: string; config: string; wrapper: string } | undefined {
 	let b64: string;
 	try { b64 = readFileSync(process.env.SANDBOX_SSH_KEY_FILE ?? "/run/secrets/sandbox_ssh_key", "utf8").trim(); } catch { return undefined; }
 	if (b64.length < 100) return undefined;
@@ -52,6 +91,8 @@ function setup(log: (m: string) => void): { key: string; config: string } | unde
 	const gwLines = String(process.env.AGW_HOST_KEY ?? "").split("\n").filter((l) => l.startsWith(`${GW} `));
 	if (!gwLines.length) log("sandbox: AGW_HOST_KEY is empty: the jump hop will refuse agent-gw (StrictHostKeyChecking)");
 	writeFileSync(gwKnown, gwLines.join("\n") + "\n", { mode: 0o600 });
+	const wrapper = writeSshWrapper(WRAPPER_DIR);
+	if (!wrapper) { log(`sandbox: cannot execute the capped ssh program in ${WRAPPER_DIR} (bash missing or a noexec mount); sandbox_exec is unavailable`); return undefined; }
 	// The jump hop is explicit (ProxyCommand with -F none), so nothing else in any ssh config can change it.
 	writeFileSync(config, [
 		"# written by the agent at start (sandbox.ts): sandboxes on the agents-<owner> networks, through agent-gw's jump user",
@@ -59,12 +100,9 @@ function setup(log: (m: string) => void): { key: string; config: string } | unde
 		`  ProxyCommand ssh -F none -T -o BatchMode=yes -o IdentitiesOnly=yes -i ${key} -o UserKnownHostsFile=${gwKnown} -o GlobalKnownHostsFile=none -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -W %h:%p jump@${GW}`,
 		"",
 	].join("\n"), { mode: 0o600 });
-	return { key, config };
+	return { key, config, wrapper };
 }
 
-/** Test seams for tests/sandbox-test.ts. Production (main.ts) passes none, so every default is the real thing: setup()'s
- *  files, the known_hosts file on the volume, pi-env over ssh, and trust on first use through scanHostKey. A test passes
- *  fakes here so it never writes under /tmp/sbx or /data and never starts a real ssh. */
 /** `p`, or a rejection as soon as `signal` aborts (`p` itself goes on: a host-key scan cannot be aborted). A late
  *  rejection of `p` is caught here, so an abandoned step can never become an unhandled rejection that ends the agent. */
 function untilStopped<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -77,9 +115,12 @@ function untilStopped<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
 	});
 }
 
+/** Test seams for tests/sandbox-test.ts. Production (main.ts) passes none, so every default is the real thing: setup()'s
+ *  files, the known_hosts file on the volume, pi-env over ssh, and trust on first use through scanHostKey. A test passes
+ *  fakes here so it never writes under /tmp/sbx or /data and never starts a real ssh. */
 export interface SandboxDeps {
-	/** the key and ssh config paths, instead of the files setup() writes */
-	ssh?: { key: string; config: string };
+	/** the key, ssh config and capped ssh program paths, instead of the files setup() writes */
+	ssh?: { key: string; config: string; wrapper: string };
 	/** the sandbox known_hosts file (default KNOWN) */
 	knownHosts?: string;
 	/** builds the execution environment for one sandbox (default: pi-env's daemon over ssh) */
@@ -118,7 +159,8 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		// The address is the guest's own report: connect only when the broker confirmed (from XAPI) that the VM is on
 		// its owner's network and the address is inside that network's subnet.
 		if (sb.ip_ok !== true) throw new Error(`sandbox ${name} reports ${sb.ip}, which is not inside its owner's subnet ${sb.subnet ?? "(unknown)"}; not connecting`);
-		const target: SshTarget = { host: sb.ip, user: "ops", identityFile: ssh.key, configFile: ssh.config, knownHostsFile: known, hostKeyAlias: `sbx-${sb.uuid}` };
+		const target: SshTarget = { host: sb.ip, user: "ops", identityFile: ssh.key, configFile: ssh.config, knownHostsFile: known, hostKeyAlias: `sbx-${sb.uuid}`,
+			ssh: ssh.wrapper }; // every ssh pi-env runs for this sandbox goes through the capped program (finding 13)
 		// First use of this VM: trust its host key now (logged). Known already: ssh checks it strictly, so a CHANGED
 		// key fails the connection and is never accepted here.
 		const alias = `sbx-${sb.uuid}`;

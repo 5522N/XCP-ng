@@ -48,7 +48,7 @@ function fakeEnv(behave?: Behave) {
 function tools(behave?: Behave, extra: Record<string, unknown> = {}) {
 	const made: { target: any; env: any }[] = [];
 	const ext: any = createSandboxTools({ url: "http://broker.invalid", token: "t" }, () => {}, async (id: any) => id ?? undefined, {
-		ssh: { key: join(scratch, "key"), config: join(scratch, "config") }, knownHosts: known,
+		ssh: { key: join(scratch, "key"), config: join(scratch, "config"), wrapper: join(scratch, "ssh-unused") }, knownHosts: known,
 		trust: async () => { trusted++; },
 		newEnv: (target: any) => { const env = fakeEnv(behave); made.push({ target, env }); return env; }, ...extra,
 	});
@@ -175,6 +175,67 @@ async function within(p: Promise<any>, ms: number) {
 	await t.run({ sandbox: "lab-a", command: "true" });
 	check("env cache: after eviction the next call builds a fresh environment", t.made.length === 4, `${t.made.length} environment(s)`);
 	broker["lab-a"] = sandbox();
+}
+
+// 6. F13: pi-env's one-shot ssh commands (host-key scan, platform probe, daemon hash check, upload) keep ALL their
+//    output in the agent's memory, so sandbox.ts hands pi-env a capped ssh program (SshTarget.ssh). A stub "ssh" on
+//    PATH stands in for the real one; nothing connects anywhere.
+{
+	const { spawn } = await import("node:child_process");
+	const { detectPlatform } = await import("@earendil-works/pi-env");
+	const mod: any = await import("../src/sandbox.ts");
+	const bin = join(scratch, "bin"); (await import("node:fs")).mkdirSync(bin);
+	writeFileSync(join(bin, "ssh"), [
+		"#!/bin/bash",
+		"# stub ssh for sandbox-test.ts: what it prints is chosen by STUB_MODE",
+		'case "$STUB_MODE" in',
+		"  flood) yes 'ééééééééééééééééééééééééééééééééééééééé' | head -c 52428800; exit 0;;",
+		"  flood-err) yes 'ééééééééééééééééééééééééééééééééééééééé' | head -c 52428800 >&2; exit 0;;",
+		"  bulk) head -c 2097152 /dev/zero | tr '\\0' 'a'; exit 0;;",
+		"  echo) cat; echo 'diagnostic line' >&2; exit 3;;",
+		"  sleep) exec sleep 30;;   # one process, like ssh itself",
+		"esac",
+	].join("\n") + "\n", { mode: 0o755 });
+	process.env.PATH = `${bin}:${process.env.PATH}`;
+	const wdir = join(scratch, "wrap"); (await import("node:fs")).mkdirSync(wdir);
+	const wrapper: string | undefined = typeof mod.writeSshWrapper === "function" ? mod.writeSshWrapper(wdir) : undefined;
+
+	// The target sandbox.ts really builds (through the env factory), handed to pi-env's real detectPlatform.
+	const t = tools(undefined, { ssh: { key: join(scratch, "key"), config: join(scratch, "config"), wrapper } });
+	await t.run({ sandbox: "lab-a", command: "true" });
+	const target = t.made[0]?.target;
+	check("ssh cap: sandbox.ts gives pi-env the capped ssh program", Boolean(wrapper) && target?.ssh === wrapper, `target.ssh=${target?.ssh}`);
+	process.env.STUB_MODE = "flood";
+	const t0 = Date.now();
+	const err: any = await detectPlatform(target).then(() => null, (e: any) => e);
+	const len = String(err?.message ?? "").length;
+	check("ssh cap: a sandbox answering the probe with 50 MB is cut off (the error holds under 1 MiB, not the whole stream)",
+		err !== null && len < 1024 * 1024, `${err ? `error message of ${len} characters` : "probe resolved"} after ${Date.now() - t0} ms`);
+
+	/** Run the wrapper directly: stdout bytes, stderr bytes, exit code and signal. */
+	const direct = (args: string[], mode: string, stdin = "", killAfterMs = 0) => new Promise<any>((resolve) => {
+		const child = spawn(wrapper ?? "false", args, { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, STUB_MODE: mode } });
+		let out = 0, errb = 0, outText = "", errText = "";
+		child.stdout.on("data", (c: Buffer) => { out += c.length; if (outText.length < 4096) outText += c.toString(); });
+		child.stderr.on("data", (c: Buffer) => { errb += c.length; if (errText.length < 4096) errText += c.toString(); });
+		if (killAfterMs) setTimeout(() => child.kill(), killAfterMs);
+		const t1 = Date.now();
+		child.on("close", (code: number | null, signal: string | null) => resolve({ out, errb, outText, errText, code, signal, ms: Date.now() - t1 }));
+		child.stdin.on("error", () => {});
+		child.stdin.end(stdin);
+	});
+	const r1 = await direct(["-T", "--", "lab-a", "probe"], "flood-err");
+	check("ssh cap: a stderr flood is cut off too, and the call fails (never a clean exit)", r1.errb <= 262144 && r1.code !== 0, JSON.stringify({ errb: r1.errb, code: r1.code, signal: r1.signal }));
+	const r2 = await direct(["-T", "--", "lab-a", "sh -c upload"], "echo", "the daemon binary, fed on stdin");
+	check("ssh cap: stdin reaches ssh unchanged (the upload) and ssh's own exit code and stderr come back",
+		r2.outText === "the daemon binary, fed on stdin" && r2.code === 3 && /diagnostic line/.test(r2.errText), JSON.stringify({ out: r2.outText, code: r2.code, err: r2.errText }));
+	const r3 = await direct(["-T", "--", "lab-a", "'/home/ops/.pi/mobile/tools/pi-env-0123'", "serve", "--token", "0123456789abcdef0123456789abcdef"], "bulk");
+	check("ssh cap: the long-lived daemon connection (… serve --token <hex>) passes through uncapped", r3.out === 2097152 && r3.code === 0, JSON.stringify({ out: r3.out, code: r3.code }));
+	const r4 = await direct(["-T", "--", "lab-a", "x", "serve", "--token", "not-hex"], "bulk");
+	check("ssh cap: a one-shot whose words merely look like a daemon start stays capped", r4.out <= 262144, JSON.stringify({ out: r4.out }));
+	const r5 = await direct(["-T", "--", "lab-a", "probe"], "sleep", "", 300);
+	check("ssh cap: pi-env's timer (SIGTERM to the program) ends ssh itself promptly", r5.ms < 3000 && r5.code !== 0, JSON.stringify({ ms: r5.ms, code: r5.code, signal: r5.signal }));
+	delete process.env.STUB_MODE;
 }
 
 //@@NEXT@@
