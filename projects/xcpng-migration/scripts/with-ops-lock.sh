@@ -46,7 +46,9 @@ older6h() { [[ -n $(find $1 -maxdepth 0 -mmin +360 2>/dev/null) ]]; }
 # ops_lock_stale <lock dir>: exit 0 = stale (may be taken over), 1 = held. Changes nothing. The rule is in the header.
 ops_lock_stale() {
   local d=$1 opid
-  opid=$(/usr/bin/python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["pid"]))' $d/owner.json 2>/dev/null)
+  # A record counts only when it is JSON with a positive whole-number pid (a JSON integer, not a string, a fraction or
+  # a boolean); anything else is "no readable record", exactly as the broker reads it.
+  opid=$(/usr/bin/python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])).get("pid"); print(p if type(p) is int and p > 0 else "")' $d/owner.json 2>/dev/null)
   if [[ $opid != <1-> ]]; then older6h $d; return; fi          # no readable owner record: held for 6 h
   kill -0 $opid 2>/dev/null || return 0                         # its holder is gone
   older6h $d                                                    # alive, but older than 6 h
@@ -58,7 +60,7 @@ if ! mkdir $L 2>/dev/null; then
   if [[ -n $ino0 ]]; then
     ops_lock_stale $L || { echo "ops lock held by ${who:-a holder still writing its record}; nothing was run"; exit 75; }
     echo "ops lock: taking over a stale lock (${who:-no owner record})"
-    aside=$L.stale.$$.$RANDOM
+    aside=$L.stale-$$-$RANDOM                       # the same naming as the broker
     [[ -e $aside ]] && { echo "ops lock: $aside is in the way; nothing was run"; exit 75; }
     command mv $L $aside 2>/dev/null || { echo "ops lock: lost a race; nothing was run"; exit 75; }
     if [[ $(zstat +inode $aside 2>/dev/null) != $ino0 || $(cat $aside/owner.json 2>/dev/null) != $seen ]]; then
@@ -73,8 +75,9 @@ if ! mkdir $L 2>/dev/null; then
 fi
 # The record goes in under a temporary name and is renamed, so nobody ever reads half of it. If it cannot be
 # written, the directory we just made is removed again: a lock without a record would block everyone for 6 h.
-if ! /usr/bin/python3 -I -c 'import json,sys,datetime; json.dump({"holder":sys.argv[1],"op":sys.argv[2],"pid":int(sys.argv[3]),"since":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}, open(sys.argv[4],"w"))' $holder "$op" $$ $L/owner.json.tmp ||
-   ! command mv -f $L/owner.json.tmp $L/owner.json; then
+tmpown=$L/.owner.json.tmp-$$-$RANDOM             # the same naming as the broker
+if ! /usr/bin/python3 -I -c 'import json,sys,datetime; json.dump({"holder":sys.argv[1],"op":sys.argv[2],"pid":int(sys.argv[3]),"since":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}, open(sys.argv[4],"w"))' $holder "$op" $$ $tmpown ||
+   ! command mv -f $tmpown $L/owner.json; then
   command rm -rf $L; echo "ops lock: could not write the owner record; nothing was run"; exit 75
 fi
 # Release only our own lock (the holder name carries our pid).
