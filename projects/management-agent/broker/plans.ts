@@ -174,8 +174,11 @@ export function createPlans(d: Deps) {
 				// A static address already reported by another VM (or the host, dom0, XO) is refused outright.
 				const ip = m ? `${lan}.${Number(m[1])}` : null;
 				if (ip && (d.site.reserved.includes(ip) || (await d.vms()).some((v) => v.ip === ip))) throw new d.VerbError(409, `${ip} is already in use`);
-				return { resolved: { distro, name, vcpus, memory_gib, disk_gib, network },
-					summary: `Build a new ${distro} VM "${name}": ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, network ${network} (scripts/new-vm.sh, tagged agent-built)` };
+				// Store and pass on the address in the normalised spelling that was checked above ("050" becomes "50"): the raw
+				// text went to new-vm.sh, whose ping and cloud-init could read a leading-zero octet differently (E105).
+				const net = ip ? `${ip}/24` : "dhcp";
+				return { resolved: { distro, name, vcpus, memory_gib, disk_gib, network: net },
+					summary: `Build a new ${distro} VM "${name}": ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, network ${net} (scripts/new-vm.sh, tagged agent-built)` };
 			}
 			case "sandbox_create": {
 				const distro = String(a?.distro ?? "");

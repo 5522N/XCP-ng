@@ -115,5 +115,12 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("E018: names the scripts refuse (2 characters, leading digit, trailing dash) are refused at proposal (400)", bad.every((s) => s === "400"), bad.join(","));
 			check("E018: a name the scripts accept still resolves (lab-01, 3-character abc)", (await build("lab-01", "e018-5")) === "ok" && (await build("abc", "e018-6")) === "ok");
 		}
+		// E105: a static address with a leading-zero octet is stored, shown and passed on in the normalised form that was checked.
+		{
+			const { pp } = world(root, "e105");
+			const p = await pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-z", vcpus: 1, memory_gib: 2, disk_gib: 20, network: "192.0.2.050/24" }, key: "e105-1" });
+			check("E105: a leading-zero octet is normalised in the plan (192.0.2.50/24) and its summary", (p.resolved as any).network === "192.0.2.50/24" && p.summary.includes("192.0.2.50/24") && !p.summary.includes("050"), String((p.resolved as any).network));
+			check("E105: the normalised address is still checked against addresses in use", (await status(() => pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-y", vcpus: 1, memory_gib: 2, disk_gib: 20, network: "192.0.2.020/24" }, key: "e105-2" }))) === "409");
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
