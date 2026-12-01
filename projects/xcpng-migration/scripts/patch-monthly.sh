@@ -94,13 +94,18 @@ fi
 
 stop_if_told "the VM list"
 vms=$(zsh $here/xo-api.sh 'vms?fields=name_label,power_state,tags,os_version' 2>/dev/null) || { echo "XO API unreadable"; exit 1; }
-targets=(${(f)"$(jq -r '.[] | select(.power_state == "Running") | select(.name_label != "xo")
+# The distributions patch-linux.sh can patch, as XO's guest agent names them: ONE list for both selections below. Keep
+# it in step with the `case $id in` line of patch-linux.sh, which has the last word. CentOS used to be listed here but
+# not there, so a CentOS guest was sent to patch-linux.sh and failed every month; it now shows under "not handled
+# automatically" (review item E039).
+linux_distros='^(rocky|rhel|almalinux|arch)$'
+targets=(${(f)"$(jq -r --arg d $linux_distros '.[] | select(.power_state == "Running") | select(.name_label != "xo")
   | select((.tags // []) | index("no-auto-patch") | not)
-  | select((.os_version.distro // "") | test("^(rocky|rhel|almalinux|centos|arch)$"))
+  | select((.os_version.distro // "") | test($d))
   | .name_label' <<< $vms)"})
 wintargets=(${(f)"$(jq -r '.[] | select(.power_state == "Running") | select((.tags // []) | index("os:windows"))
   | select((.tags // []) | index("no-auto-patch") | not) | .name_label' <<< $vms)"})
-skipped=$(jq -r '[.[] | select(.name_label != "xo") | select((.tags // []) | index("os:windows") | not) | select((.os_version.distro // "") | test("^(rocky|rhel|almalinux|centos|arch)$") | not)
+skipped=$(jq -r --arg d $linux_distros '[.[] | select(.name_label != "xo") | select((.tags // []) | index("os:windows") | not) | select((.os_version.distro // "") | test($d) | not)
   | "\(.name_label) (\(.power_state), \(.os_version.distro // "no agent data"))"] | join(", ")' <<< $vms)
 echo "targets: ${targets[*]:-none}; windows: ${wintargets[*]:-none}"
 echo "not handled automatically: ${skipped:-none}"

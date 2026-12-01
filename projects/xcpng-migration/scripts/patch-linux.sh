@@ -47,6 +47,7 @@ G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o UserKnownHostsF
 S() { $G "sudo -n sh -c $(printf %q "$1")"; }   # run as root on the guest (sudo is a no-op for root)
 
 id=$(S '. /etc/os-release; echo $ID') || die "SSH to $user@$ip failed"
+# The supported distributions. patch-monthly.sh selects its targets with the same list (linux_distros there): change both.
 case $id in rocky|rhel|almalinux) fam=dnf ;; arch) fam=pacman ;; *) die "unsupported distribution '$id'" ;; esac
 arc=0; S 'command -v azcmagent' >/dev/null 2>&1 && arc=1
 log "before: $(S '. /etc/os-release; echo $PRETTY_NAME') kernel $(S 'uname -r')$( ((arc)) && echo ", Arc $(S 'azcmagent show 2>/dev/null' | awk -F': *' '/Agent Status/{print $2}')")"
