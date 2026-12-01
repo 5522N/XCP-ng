@@ -140,9 +140,12 @@ def is_document(path: str) -> bool:
 
 def decode(data: bytes) -> str:
     """Bytes to text: UTF-16 when the data starts with a UTF-16 byte-order mark (finding E045: such text has NUL
-    bytes, so it was decoded as noise or skipped as binary), otherwise UTF-8; undecodable bytes are dropped."""
+    bytes, so it was decoded as noise or skipped as binary), otherwise UTF-8; undecodable bytes are dropped.
+    With a BOM the UTF-8 reading is kept as well (appended): two bytes that merely LOOK like a BOM in front of
+    plain ASCII must not hide what the UTF-8 reading, used before 2026-12-01, would find."""
     if data.startswith(UTF16_BOMS):
-        return data.decode("utf-16", "ignore")   # the codec reads the BOM and picks the byte order
+        # the codec reads the BOM and picks the byte order
+        return data.decode("utf-16", "ignore") + "\n" + data.decode("utf-8", "ignore")
     return data.decode("utf-8", "ignore")
 
 
@@ -404,12 +407,14 @@ def selftest() -> int:
         ("E045 address in a UTF-16 document", "docs/a.txt", f"host {other}\n".encode("utf-16"), True),
         ("E045 address in UTF-16 code", "src/a.ps1", f"$h = '{other}'\n".encode("utf-16"), True),
         ("E045 clean UTF-16 code allowed", "src/a.ps1", "$h = 'x'\n".encode("utf-16"), False),
+        # a UTF-16 byte-order mark in front of plain ASCII must not hide what the old UTF-8 reading found
+        ("E045 bogus BOM before ASCII code", "src/a.ts", b"\xff\xfe" + f"host = '{other}'\n".encode(), True),
+        ("E045 bogus BOM before an ASCII document", "docs/a.md", b"\xff\xfe" + f"see {other}\n".encode(), True),
         # F15: images are refused unless their exact content is listed as reviewed
         ("F15 unreviewed image under docs/", "docs/images/new.png", png_a, True),
         ("F15 reviewed image allowed", "docs/images/shot.png", png_b, False),
         ("F15 reviewed image changed after the review", "docs/images/shot.png", png_b + b"x", True),
-        ("F15 unreviewed image elsewhere in the repository", "projects/x/shot.jpg", png_a, True),
-    ]
+        ("F15 unreviewed image elsewhere in the repository", "projects/x/shot.jpg", png_a, True),    ]
     # F15: the review list parser (comments, other words and malformed digests ignored)
     parsed = load_reviewed(f"# reviewed images\n{hashlib.sha256(png_b).hexdigest()}  docs/images/shot.png  owner\n"
                            "abc  too-short\n")
