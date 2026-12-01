@@ -38,7 +38,7 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		let plans: { verb: string; args: any; key: string; by: string }[] = [], statusOf: Record<string, string> = {}, lockBusy = false;
 		// Like plans.ts createInternal + execute: a key made while the lock was busy keeps its approved plan, and that
 		// plan lapses (status expired, execute answers 409) once it has waited more than 45 min (RUN_WINDOW_MS).
-		let waiting: Record<string, number> = {}, dom0Down = false;
+		let waiting: Record<string, number> = {}, dom0Down = false, lockFollowsPlans = false;
 		const deps = {
 			stateDir: dir, configFile: cfgFile, now: () => now,
 			dom0: async () => { if (dom0Down) throw new Error("dom0: ssh: connect timed out"); return Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"); },
@@ -47,7 +47,7 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 			osOf: async (vm: string) => { if (vm === "gone-vm") throw new Error("no such VM"); return "linux" as const; },
 			runPlan: async (verb: string, args: any, _s: string, key: string, by: string) => {
 				if (waiting[key] !== undefined && now - waiting[key] > 45 * 60_000) { const e: any = new Error("plan p-lapsed is expired; only an approved plan runs"); e.status = 409; throw e; }
-				if (lockBusy) { waiting[key] ??= now; const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
+				if (lockBusy || (lockFollowsPlans && Object.values(statusOf).includes("executing"))) { waiting[key] ??= now; const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
 				delete waiting[key];
 				const id = `p-${plans.length}`; plans.push({ verb, args, key, by }); statusOf[id] = "executing"; return { id, status: "executing" };
 			},
@@ -200,6 +200,17 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		await ap.tick();
 		check("autopilot snapshot: only agent-made snapshots older than 14 days are deleted", plans.length === 1 && plans[0].verb === "rb_snapshot" && plans[0].args.uuid === "11111111-1111-1111-1111-111111111111");
 		snaps = [];
+		// E092: several old snapshots are deleted one per cycle (each job holds the operation lock), all on the same
+		// day, without leaving approved plans waiting for the lock; a deleted one is never tried again.
+		ap = fresh(); now = Date.parse("2026-12-02T07:00:00Z"); lockFollowsPlans = true;
+		const old = (k: number) => ({ uuid: `3333333${k}-3333-3333-3333-333333333333`, name: `old-${k}`, vm: "a", created: now - 20 * 86400_000 });
+		snaps = [old(1), old(2), old(3), { uuid: "44444444-4444-4444-4444-444444444444", name: "new", vm: "a", created: now - 86400_000 }];
+		for (let i = 0; i < 8; i++) { await ap.tick(); for (const id of Object.keys(statusOf)) statusOf[id] = "done"; now += 60_000; }
+		const sameDay = plans.map((p) => p.args.uuid), leftWaiting = Object.keys(waiting).length;
+		now = Date.parse("2026-12-03T07:00:00Z"); await ap.tick();
+		check("autopilot snapshot: all due snapshots are deleted the same day, one at a time, none left waiting, none twice",
+			sameDay.length === 3 && new Set(sameDay).size === 3 && leftWaiting === 0 && plans.length === 3, `${sameDay.join()} waiting=${leftWaiting} total=${plans.length}`);
+		lockFollowsPlans = false; snaps = [];
 
 		// patch retry: this month's failures, in working hours, never xo.
 		ap = fresh(); now = Date.parse("2026-12-10T08:00:00Z"); patchF = { month: "2026-12", vms: ["lab-rhel", "xo"] };

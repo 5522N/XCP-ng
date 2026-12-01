@@ -126,6 +126,7 @@ export function createAutopilot(d: AutopilotDeps) {
 	const save = () => writeFileSync(stFile, JSON.stringify(st, null, 1), { mode: 0o600 });
 	const cfg = (): RemediationConfig => read<RemediationConfig>(d.configFile, { keep_running: {}, services: {}, start_grace_min: 10, reboot_after_min: 15, snapshot_max_age_days: 14, patch_retry_hours: [10, 20] });
 	let running = false;
+	let lockWasBusy = false; // set by run() when its last attempt met a busy operation lock (423)
 	/** The switch (E023). A file that exists but cannot be read (autopilot-ctl.sh rewrites it in place, so a read can
 	 *  meet it empty or half-written; or a crash damaged it) does NOT fall back to the default ON: the last value read
 	 *  successfully is kept, and with none read since the broker started it counts as OFF (acting is the risky side).
@@ -170,6 +171,7 @@ export function createAutopilot(d: AutopilotDeps) {
 			await once(`${rb}:${target}:${no}`, `autopilot did NOT ${rb} ${target}: ${no} (${why})`, per);
 			return false;
 		}
+		lockWasBusy = false;
 		const t = now();
 		// The key is stable for this attempt (target, day, how many ran today): when the operation lock is busy the
 		// same approved plan is picked up again next cycle instead of a new one each minute.
@@ -189,7 +191,7 @@ export function createAutopilot(d: AutopilotDeps) {
 			await d.notify("vmh000 autopilot", `${summary} (${why})`.slice(0, 240));
 			return true;
 		} catch (e: any) {
-			if (e?.status === 423) return false; // the operation lock is busy: try again next cycle, nothing counted
+			if (e?.status === 423) { lockWasBusy = true; return false; } // the operation lock is busy: try again next cycle, nothing counted
 			// Only a LAPSED plan is remade. A plan the owner denied (withdrew) also answers 409, but that stays a
 			// failure as before, so the breaker stops it after the second denial instead of asking again each minute.
 			if (e?.status === 409 && /\bis expired\b/.test(String(e?.message ?? ""))) { st.lapsed[base] = (st.lapsed[base] ?? 0) + 1; return false; }
@@ -329,13 +331,26 @@ export function createAutopilot(d: AutopilotDeps) {
 				}
 			});
 			await part(async () => {
-				// snapshots (once a day, from 06:00 local)
+				// snapshots (once a day, from 06:00 local), ONE deletion per cycle (E092). Each deletion is a job that holds
+				// the operation lock, so starting them all in one cycle made one run and left the others as approved plans
+				// that met the busy lock and lapsed; and the day was marked done before any of them started (E090), so the
+				// rest waited for the next day. Now the day is marked done only when no due snapshot is left to start today.
+				// Skipped: a snapshot whose deletion is done (the plan list still names it; trying again would fail with
+				// "no such snapshot" and trip the breaker) or was already tried today (a failed one is tried again tomorrow,
+				// as before).
 				if (st.lastSnapshotDay !== day(t) && new Date(t).getHours() >= 6) {
-					st.lastSnapshotDay = day(t);
-					for (const s of await d.agentSnapshots().catch(() => [])) {
-						if (s.created > t - c.snapshot_max_age_days * 24 * 60 * MIN) continue;
-						await run("snapshot", s.uuid, "rb_snapshot", { uuid: s.uuid, name: s.name, vm: s.vm }, `Delete snapshot "${s.name}" of ${s.vm} (made by the agent, ${Math.floor((t - s.created) / 86400_000)} days old)`, `older than ${c.snapshot_max_age_days} days`);
+					const all = await d.agentSnapshots().catch(() => undefined);
+					if (!all) return; // the list could not be read: try again next cycle, the day is not marked done
+					const due = all.filter((s) => s.created <= t - c.snapshot_max_age_days * 24 * 60 * MIN
+						&& !st.ledger.some((l) => l.rb === "snapshot" && l.target === s.uuid && (l.outcome === "done" || day(Date.parse(l.at)) === day(t))));
+					if (Object.keys(st.running).some((k) => k.startsWith("snapshot:"))) return; // one at a time: wait for it
+					let left = false;
+					for (const s of due) {
+						const started = await run("snapshot", s.uuid, "rb_snapshot", { uuid: s.uuid, name: s.name, vm: s.vm }, `Delete snapshot "${s.name}" of ${s.vm} (made by the agent, ${Math.floor((t - s.created) / 86400_000)} days old)`, `older than ${c.snapshot_max_age_days} days`);
+						if (started || lockWasBusy) { left = true; break; } // started, or the lock is busy: the rest next cycle
+						// Refused (switched off, breaker, limit): run() said why; that one is not left for today.
 					}
+					if (!left) st.lastSnapshotDay = day(t);
 				}
 			});
 			await part(async () => {
