@@ -184,6 +184,13 @@ const invAt = (vms: any[], now: number) => inventory(vms, iso(now - HOUR));
 	const a = inventoryFindings(inventory([down]), null, T0, true);
 	const b = inventoryFindings(inventory([]), frozen(a.state), T0 + HOUR, true);
 	check("a VM gone from the inventory: its finding resolved, its clocks dropped", b.events.length === 1 && b.events[0].level === "recovered" && Object.keys(b.state.since).length === 0, JSON.stringify(b));
+	// A watched unit "unknown" (no data) neither raises a finding nor clears an earlier one; "inactive"/"not-found" does raise.
+	const w = (active: string, sub: string) => inventory([entry("db-01", { units: { failed: [], watched: [{ unit: "pg.service", active, sub, enabled: null, since: null, restartable: false }] } })]);
+	const u1 = inventoryFindings(w("unknown", ""), null, T0, true);
+	const u2 = inventoryFindings(w("inactive", "not-found"), frozen(u1.state), T0 + HOUR, true);
+	const u3 = inventoryFindings(w("unknown", ""), frozen(u2.state), T0 + 2 * HOUR, true);
+	check("watched unit 'unknown': no finding; 'inactive/not-found': one; 'unknown' again keeps it (no false resolved)",
+		u1.events.length === 0 && u1.ok && u2.events.length === 1 && /pg\.service is inactive\/not-found/.test(u2.events[0].text) && u3.events.length === 0 && !u3.ok, JSON.stringify([u1.events, u2.events, u3.events]));
 	// Malformed broker data does not throw.
 	let threw = "";
 	try { inventoryFindings({ vms: [null, { vm: 7 }, { vm: "web-01", units: { watched: "x" } }] }, null, T0, true); inventoryFindings(null, null, T0, false); } catch (e: any) { threw = String(e?.message ?? e); }

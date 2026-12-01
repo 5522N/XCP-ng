@@ -77,8 +77,8 @@ type InvState = {
 	unreach: Record<string, { n: number; mark: string }>;
 	problems: Record<string, { vm: string; text: string }>;
 };
-/** A watched unit counts as up when systemd says "active" or a Windows service says "running" (the broker may pass the
- *  service state through unnormalised; either spelling is accepted, case-insensitively). */
+/** A watched unit counts as up when its state is "active". The broker normalises Windows services to active/inactive
+ *  (raw state, lower case, in `sub`); "running" is still accepted, case-insensitively, in case a raw state slips through. */
 const unitUp = (active: unknown) => /^(active|running)$/i.test(String(active ?? ""));
 const clip = (v: unknown, n = 120) => String(v ?? "").slice(0, n);
 
@@ -136,6 +136,13 @@ export function inventoryFindings(inv: any, prev: Partial<InvState> | null | und
 				problems[`kernel:${vm}`] = { vm, text: `${vm} runs kernel ${clip(e.os?.kernel_running, 60) || "?"} but ${clip(e.os?.kernel_installed, 60) || "?"} is installed, for ${days(kAt)} days` };
 			for (const u of Array.isArray(e.units?.watched) ? e.units.watched : []) {
 				if (!u || typeof u.unit !== "string" || unitUp(u.active)) continue;
+				// "unknown" = the broker has no data for the unit (it does not count it as watched_down): like a null, it neither
+				// raises a finding nor clears one raised before. A unit the guest does not have is "inactive" (sub "not-found").
+				if (/^unknown$/i.test(String(u.active ?? ""))) {
+					const k = `unit:${vm}:${u.unit}`;
+					if (prevProblems[k]) problems[k] = prevProblems[k];
+					continue;
+				}
 				problems[`unit:${vm}:${u.unit}`] = { vm, text: `${vm}: watched unit ${clip(u.unit, 80)} is ${clip(u.active, 20) || "?"}${u.sub ? `/${clip(u.sub, 20)}` : ""}` };
 			}
 		} else {
