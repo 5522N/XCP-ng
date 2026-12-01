@@ -296,7 +296,9 @@ async function decide(p, kind, card) {
 }
 
 function planCard(p) {
-	const rows = [["action", VERB_LABEL[p.verb] ?? p.verb], ...Object.entries(p.resolved ?? {}).map(([k, v]) => [k, String(v)]),
+	// Nested values (sandbox_create's quota_after object, over_quota array) are shown as JSON: String() would print
+	// "[object Object]" and hide the quota figures (E082). Plain values and null print as before.
+	const rows = [["action", VERB_LABEL[p.verb] ?? p.verb], ...Object.entries(p.resolved ?? {}).map(([k, v]) => [k, v !== null && typeof v === "object" ? JSON.stringify(v) : String(v)]),
 		["requested", fmtDate(p.created)], ["plan", p.id]];
 	const card = h("article", { class: "plan", "data-plan": p.id },
 		h("span", { class: "label", text: "| approval needed" }),
