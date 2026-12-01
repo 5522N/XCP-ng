@@ -129,7 +129,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 					// of this call then finds it denied and reports that reason) and the model is told to recommend the stop.
 					if (name === "vm_contain" && asOwner === "triage" && plan?.status === "pending") {
 						const withdrawn = await brokerPost(cfg, `plans/${plan.id}/deny`, { reason: TRIAGE_CONTAIN_WITHDRAWN }, api.signal).then(() => true, () => false);
-						return text(`Refused: the broker did not allow an immediate emergency stop of this VM (no current guard finding), and the triage conversation does not wait for the owner. ${withdrawn ? "The request was withdrawn automatically" : `Withdrawing the request failed, so plan ${plan.id} may still be listed for the owner`}. Nothing was changed. Put the recommended stop, with its evidence, in your report; the owner can stop the VM from the console.`, true);
+						return text(`Refused: the broker did not allow an immediate emergency stop of this VM (it needs the owner), and the triage conversation does not wait for the owner. ${withdrawn ? "The request was withdrawn automatically" : `Withdrawing the request failed, so plan ${plan.id} may still be listed for the owner`}. Nothing was changed. Put the recommended stop, with its evidence, in your report; the owner can stop the VM from the console.`, true);
 					}
 					return react(plan, plan.status === "pending", undefined, api, context);
 				}

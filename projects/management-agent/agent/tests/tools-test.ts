@@ -215,6 +215,9 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const out = await tool("triage", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
 	check("E072/E074: a pending triage vm_contain does not park (no sleep returned)", out?.kind !== "sleep", JSON.stringify(out).slice(0, 200));
 	check("E072/E074: ... it returns a refusal the model can read", out?.isError === true && /Refused/.test(out?.output?.[0]?.text ?? ""), JSON.stringify(out).slice(0, 300));
+	// REVIEW-3: the broker leaves a contain pending for more reasons than a missing guard finding (the xo VM always
+	// needs the owner; a finding in an observe-only scope), so the refusal must not name one cause.
+	check("REVIEW-3: the refusal does not claim a cause it cannot know", !/no current guard finding/.test(out?.output?.[0]?.text ?? "") && /needs the owner/.test(out?.output?.[0]?.text ?? ""), out?.output?.[0]?.text);
 	const deny = brokerCalls.find((c) => c.method === "POST" && c.url.endsWith("/v1/plans/p-abcdefghij/deny"));
 	check("E072/E074: ... and denies the plan, so no emergency request is left in the owner's list", !!deny && /triage/i.test(String(deny?.body?.reason)), JSON.stringify(brokerCalls.map((c) => `${c.method} ${c.url}`)));
 
