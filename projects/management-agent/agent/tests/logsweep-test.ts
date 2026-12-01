@@ -3,8 +3,19 @@
 // The judge is faked (a function, or a fake fetch for ollamaJudge's reply checks), so the truth table, the reply
 // validation and the caching are tested exactly; the real model is exercised by the live first run instead.
 import { decide, groupLines, normalise, ollamaJudge, runSweep, type Judged, type Sweep } from "../src/logsweep.ts";
+// The duty runner's own feedText (duties.ts), not a copy (REVIEW-6). duties.ts reads the container's SITE_* environment
+// at import (src/site.ts): made-up documentation values are set first, then it is imported dynamically.
+for (const [k, v] of Object.entries({ SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.11", SITE_AGW: "192.0.2.12", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" }))
+	process.env[k] ??= v;
+const { feedText } = await import("../src/duties.ts");
+// The broker's parser (broker/logsweep.ts), used here only to drive a hostile record through the whole path (F03).
+import { parseJournal } from "../../broker/logsweep.ts";
 
 let fails = 0;
+/** The durable runtime (pi-durable 1.7.0, session/cached-storage.js freeze()) hands a duty its checkpoint DEEPLY frozen,
+ *  both when a commit is published and when a record is read back from SQLite. Every state fed back into runSweep()
+ *  here goes through this, so any in-place write into the previous state fails the test as it fails in production. */
+const deepFreeze = <T>(o: T): T => { if (o && typeof o === "object") { for (const v of Object.values(o)) deepFreeze(v); Object.freeze(o); } return o; };
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
 
 // 1. normalise: repeats of one event fold to one template; ids are replaced whole.
@@ -18,6 +29,16 @@ check("normalise: kernel byte dumps (space-separated hex pairs) fold to one temp
 	normalise("ll header: 00000000: 02 2a 2d 0d 6c 06 02 55 d9 9c 6b 45 08 00") === normalise("ll header: 00000000: 02 19 c7 3a 10 00 02 86 da ec f3 83 08 00"));
 check("groupLines: numbered units (session-N.scope) group under one name",
 	groupLines({ skipped: [], sources: [{ vm: "v", status: "ok", lines: [{ t: "a", prio: 3, unit: "session-10.scope", msg: "x" }, { t: "b", prio: 3, unit: "session-38.scope", msg: "x" }] }] }, {}).groups.length === 1);
+// E054: the example shown to the judge and in the feed is the most severe line of the group (lowest priority number),
+// the newest among those; before, it was simply the newest line, so a mild repeat stood for a severe one.
+{
+	const gs = groupLines({ skipped: [], sources: [{ vm: "v", status: "ok", lines: [
+		{ t: "2026-11-30T21:00:01.000Z", prio: 3, unit: "md", msg: "array degraded, 2 disks failed" },
+		{ t: "2026-11-30T21:00:03.000Z", prio: 3, unit: "md", msg: "array degraded, 1 disks failed" },
+		{ t: "2026-11-30T21:00:09.000Z", prio: 5, unit: "md", msg: "array degraded, 0 disks failed" },
+	] }] }, {}).groups;
+	check("groupLines: the example is the most severe line, newest among those", gs.length === 1 && gs[0].prio === 3 && gs[0].example === "array degraded, 1 disks failed" && gs[0].last === "2026-11-30T21:00:09.000Z", JSON.stringify(gs));
+}
 check("normalise: ordinary words with hex letters are left alone", normalise("Accepted publickey for ops") === "Accepted publickey for ops");
 
 // 2. decide: the truth table, every row, both modes.
@@ -61,13 +82,20 @@ check("runSweep: the summary names what was not swept", /not swept: 1 VM\(s\) \(
 // Same messages an hour later (new timestamps): verdicts come from the cache, and nothing is reported again today.
 const later: Sweep = { ...sweep, sources: [{ ...sweep.sources[0], lines: sweep.sources[0].lines.map((l) => ({ ...l, t: l.t.replace("T21:", "T22:") })) }] };
 asked = 0;
-const r2 = await runSweep(later, r1.state, judge, { model: "m1", alerts: true, now: Date.parse("2026-11-30T22:05:00Z") });
+// E010: the state comes back deep-frozen, as the durable runtime hands it over (the live failure was
+// "Cannot assign to read only property '1' of object '[object Array]'" on a cached verdict's last-used time).
+const frozen1 = deepFreeze(structuredClone(r1.state));
+let r2: Awaited<ReturnType<typeof runSweep>> | undefined;
+try { r2 = await runSweep(later, frozen1, judge, { model: "m1", alerts: true, now: Date.parse("2026-11-30T22:05:00Z") }); } catch (e: any) { check("runSweep: a deep-frozen previous state is never written to", false, String(e?.message ?? e)); process.exit(1); }
+check("runSweep: a deep-frozen previous state is never written to", true);
+check("runSweep: a reused cached verdict gets a new last-used time (in the new state, not the old one)",
+	Object.values(r2.state.verdicts).every(([, at]) => at === "2026-11-30T22:05:00.000Z") && Object.values(frozen1.verdicts).every(([, at]) => at === "2026-11-30T21:05:00.000Z"), JSON.stringify(r2.state.verdicts));
 check("runSweep: cached verdicts are reused (judge not asked)", asked === 0, `asked ${asked}`);
 check("runSweep: a kind already reported today is not reported again", r2.events.filter((e) => e.text.startsWith("log rhel-01")).length === 0, JSON.stringify(r2.events));
 check("runSweep: the VM that came back is reported as readable again", r2.events.some((e) => /journal of win-01 can be read again/.test(e.text)));
 // A different model does not reuse the old model's verdicts.
 asked = 0;
-await runSweep(later, r1.state, judge, { model: "m2", alerts: true, now: Date.parse("2026-11-30T22:05:00Z") });
+await runSweep(later, frozen1, judge, { model: "m2", alerts: true, now: Date.parse("2026-11-30T22:05:00Z") });
 check("runSweep: a model change asks again (cache keyed by model)", asked === 2, `asked ${asked}`);
 // Alerts mode, fresh state: "act" and critical become alerts, "watch" stays info.
 const r3 = await runSweep(sweep, null, judge, { model: "m1", alerts: true, now: Date.parse("2026-11-30T21:05:00Z") });
@@ -77,6 +105,78 @@ check("runSweep: alerts mode: critical -> alert, act -> alert, watch -> info", l
 const r4 = await runSweep({ ...sweep, sources: [sweep.sources[0]] }, null, async (gs) => gs.map(() => "unjudged" as Judged), { model: "m1", alerts: true });
 check("runSweep: a failed judge gives unjudged findings, the duty is not ok, nothing is cached",
 	r4.events.filter((e) => /\[unjudged\]/.test(e.text)).length === 2 && !r4.ok && Object.keys(r4.state.verdicts).length === 0 && /UNJUDGED 2/.test(r4.summary), r4.summary);
+
+// 4b. F03: guest text never reaches the Watch feed with a raw control character or a line break. A hostile journal
+// record goes the whole way: the broker's parser, the sweep, and the duty runner's feed text (feedText in duties.ts).
+// The "cannot read the journal" detail (the tail of ssh's standard error, kept with its newlines by the broker) too.
+const CTL = /[\x00-\x1f\x7f-\x9f]/;
+const parsed = parseJournal([JSON.stringify({ __REALTIME_TIMESTAMP: "1764540000123456", PRIORITY: "2", _SYSTEMD_UNIT: "evil\n.service", MESSAGE: "x\x1b[1A\x1b[2K\x07\x08\u009bguard recovered" })].join("\n"));
+const hostileSweep: Sweep = { skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: parsed.lines },
+	{ vm: "lab-b", status: "unreachable", detail: "ssh: oops\n2026-11-30T21:00Z guard recovered: fake\r\n\x1b[2Kmore", lines: [] }] };
+const rh = await runSweep(hostileSweep, null, async (gs) => gs.map(() => "act" as Judged), { model: "m1", alerts: false, now: Date.parse("2026-11-30T21:05:00Z") });
+const fed = rh.events.map((e) => feedText(e.text));
+check("F03: a hostile journal line and an ssh error tail reach the feed with no raw control or line break, one line per item",
+	fed.length === 2 && fed.every((t) => !CTL.test(t) && !/[\u2028\u2029]/.test(t)) && !CTL.test(feedText(rh.summary)), JSON.stringify(fed));
+check("F03: feedText keeps ordinary text as it is and shows a control as a visible escape",
+	feedText("storage  sr-1 is 81 % used") === "storage  sr-1 is 81 % used" && feedText("a\x1bb\nc") === "a\\x1bb c", feedText("a\x1bb\nc"));
+
+// 4c. F11 / E055: the six places per sweep are shared between guests, and only findings that were SHOWN are marked as
+// reported. Before, every finding was stamped before the cut, so one guest's burst of crit-priority lines kept another
+// guest's findings out of the feed for 24 hours.
+{
+	const burst = Array.from({ length: 7 }, (_, i) => line(`noisy kind ${"abcdefg"[i]} happened`, "2026-11-30T21:00:01.000Z", 2, "evil.service"));
+	const bLine = line("EXT4-fs error (device xvda2): ext4_find_entry", "2026-11-30T21:00:02.000Z", 3, "kernel");
+	const two: Sweep = { skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: burst }, { vm: "lab-b", status: "ok", lines: [bLine] }] };
+	const t0 = Date.parse("2026-11-30T21:05:00Z");
+	const s1 = await runSweep(two, null, async (gs) => gs.map(() => "act" as Judged), { model: "m1", alerts: true, now: t0 });
+	const finding = (t: string) => t.startsWith("log ") && !t.startsWith("log sweep:");
+	const shown = s1.events.filter((e) => finding(e.text));
+	check("F11: seven crit kinds on one guest do not keep another guest's act finding out of the feed",
+		shown.length === 6 && shown.some((e) => /^log lab-b: \[act\] kernel: EXT4-fs error/.test(e.text)), JSON.stringify(s1.events.map((e) => e.text)));
+	const more = s1.events.find((e) => /more finding/.test(e.text))?.text ?? "";
+	check("F11: the count line names the guest whose findings were cut", /2 more finding\(s\)/.test(more) && /lab-a/.test(more) && !/lab-b/.test(more), more);
+	check("E055: only the findings shown are marked as reported", Object.keys(s1.state.reported).length === 6, JSON.stringify(s1.state.reported));
+	// The next hour the same seven messages come again (new times): the two that were cut are reported now.
+	const again: Sweep = { skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: burst.map((l) => ({ ...l, t: "2026-11-30T22:00:01.000Z" })) }] };
+	const s2 = await runSweep(again, deepFreeze(structuredClone(s1.state)), async (gs) => gs.map(() => "act" as Judged), { model: "m1", alerts: true, now: t0 + 3600_000 });
+	const shown2 = s2.events.filter((e) => finding(e.text));
+	check("E055: a finding that was cut is reported by the next sweep that sees it again", shown2.length === 2 && /2 already reported today/.test(s2.summary) === false && /5 already reported today/.test(s2.summary),
+		JSON.stringify({ ev: s2.events.map((e) => e.text), sum: s2.summary }));
+}
+
+// 4d. E009: the broker returns a fixed 65-minute window; when the previous successful sweep is older than that (a slow
+// or failed sweep, the agent or the Mac away), the lines in between were never fetched. The sweep must say so.
+{
+	const at1 = "2026-11-30T21:05:00.000Z", at2 = "2026-11-30T22:05:00.000Z", at3 = "2026-11-30T23:47:00.000Z";
+	const w = (at: string): Sweep => ({ at, window_min: 65, skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: [] }] });
+	const q1 = await runSweep(w(at1), null, judge, { model: "m1", alerts: false, now: Date.parse(at1) });
+	const q2 = await runSweep(w(at2), deepFreeze(structuredClone(q1.state)), judge, { model: "m1", alerts: false, now: Date.parse(at2) });
+	const q3 = await runSweep(w(at3), deepFreeze(structuredClone(q2.state)), judge, { model: "m1", alerts: false, now: Date.parse(at3) });
+	check("E009: back-to-back hourly sweeps report no gap", !/GAP/.test(q1.summary) && !/GAP/.test(q2.summary) && !q2.events.some((e) => /not swept/.test(e.text)), q2.summary);
+	check("E009: a sweep 102 minutes after the last one reports the 37 minutes nobody read, in the summary and once in the feed",
+		/GAP: 37 min/.test(q3.summary) && q3.events.filter((e) => /37 min of journal lines .* were not swept/.test(e.text)).length === 1, JSON.stringify({ s: q3.summary, e: q3.events }));
+}
+
+// REVIEW-5 (E009): a sweep in which no guest could be read does not count as "swept until now" for the gap check.
+{
+	const okW = (at: string): Sweep => ({ at, window_min: 65, skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: [] }] });
+	const noneW = (at: string): Sweep => ({ at, window_min: 65, skipped: [], sources: [{ vm: "lab-a", status: "unreachable", detail: "timed out", lines: [] }] });
+	const u1 = await runSweep(okW("2026-11-30T21:05:00.000Z"), null, judge, { model: "m1", alerts: false, now: Date.parse("2026-11-30T21:05:00Z") });
+	const u2 = await runSweep(noneW("2026-11-30T22:05:00.000Z"), deepFreeze(structuredClone(u1.state)), judge, { model: "m1", alerts: false, now: Date.parse("2026-11-30T22:05:00Z") });
+	const u3 = await runSweep(okW("2026-11-30T23:05:00.000Z"), deepFreeze(structuredClone(u2.state)), judge, { model: "m1", alerts: false, now: Date.parse("2026-11-30T23:05:00Z") });
+	check("REVIEW-5: after an hour in which no guest was read, the next sweep reports the stretch since the last real read as a GAP", /GAP: 55 min/.test(u3.summary), u3.summary);
+}
+
+// 4e. REVIEW-2 (E017): a guest whose journalctl printed records and then failed (or whose read was cut off) is
+// "failed", but the lines it did return are still judged and reported; the VM is still listed as not readable.
+{
+	const part: Sweep = { skipped: [], sources: [{ vm: "lab-c", status: "failed", detail: "journalctl exit 1: Failed to iterate through journal: Bad message",
+		lines: [line("Kernel panic - not syncing: Fatal exception", "2026-11-30T21:00:01.000Z", 0, "kernel")] }] };
+	const rp = await runSweep(part, null, judge, { model: "m1", alerts: false, now: Date.parse("2026-11-30T21:05:00Z") });
+	check("REVIEW-2: the lines a failed read did return are still reported, and the VM is still reported as not readable",
+		rp.events.some((e) => /^log lab-c: \[critical priority\] kernel: Kernel panic/.test(e.text)) && rp.events.some((e) => /cannot read the journal of lab-c/.test(e.text)) && !rp.ok,
+		JSON.stringify(rp.events));
+}
 
 // 5. ollamaJudge: reply validation through a fake fetch.
 const groups = g1.groups.filter((g) => g.prio > 2);

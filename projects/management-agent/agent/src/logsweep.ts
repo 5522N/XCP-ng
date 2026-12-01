@@ -21,7 +21,8 @@ import { createHash } from "node:crypto";
 
 export type JournalLine = { t: string; prio: number; unit: string; msg: string };
 export type SweepSource = { vm: string; status: string; detail?: string; lines: JournalLine[]; bad?: number; truncated?: boolean };
-export type Sweep = { sources: SweepSource[]; skipped: { vm: string; why: string }[]; not_swept?: string };
+/** at: when the broker collected (its reply's `at`); window_min: how far back each guest was read (65). */
+export type Sweep = { sources: SweepSource[]; skipped: { vm: string; why: string }[]; not_swept?: string; at?: string; window_min?: number };
 export type Verdict = "routine" | "watch" | "act";
 export type Judged = Verdict | "unjudged";
 /** One kind of message on one VM in this sweep: lines that differ only in numbers, addresses and ids. */
@@ -36,6 +37,8 @@ export type SweepState = {
 	reported: Record<string, string>;
 	/** VMs that could not be swept last time (reported when that starts and when it ends) */
 	down?: string[];
+	/** when the last successful sweep was collected (the broker's `at`), to find a stretch no window covered (E009) */
+	lastAt?: string;
 };
 
 /** Raise when the question or the verdict meanings change: cached verdicts from the old wording are then not reused. */
@@ -70,8 +73,11 @@ export function normalise(msg: string): string {
 export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups: Group[]; seenNow: Record<string, string> } {
 	const seenNow: Record<string, string> = {};
 	const by = new Map<string, Group>();
+	const exT = new Map<string, string>();
 	for (const s of sweep.sources) {
-		if (s.status !== "ok") continue;
+		// "failed" (broker/logsweep.ts: journalctl exited non-zero, or the read was cut off) still carries the lines it did
+		// read: judge them (REVIEW-2); the VM stays in `down` and is reported as not readable. "unreachable" has none.
+		if (s.status !== "ok" && s.status !== "failed") continue;
 		for (const l of s.lines) {
 			const lineKey = h(`${s.vm}|${l.t}|${l.unit}|${l.msg}`);
 			seenNow[lineKey] = l.t;
@@ -81,8 +87,16 @@ export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups
 			const unit = l.unit.replace(/\d+/g, "#");
 			const k = `${s.vm}|${unit}|${template}`;
 			const g = by.get(k);
-			if (!g) by.set(k, { vm: s.vm, unit, template, example: l.msg, prio: l.prio, count: 1, last: l.t });
-			else { g.count++; g.prio = Math.min(g.prio, l.prio); if (l.t > g.last) { g.last = l.t; g.example = l.msg; } }
+			// The example is taken from the most severe line (lowest priority number), the newest among those, so the
+			// text shown to the judge and in the feed is the line that gave the group its priority (E054); exT is the
+			// example's own time, kept apart from `last` (the newest line of any priority).
+			if (!g) { by.set(k, { vm: s.vm, unit, template, example: l.msg, prio: l.prio, count: 1, last: l.t }); exT.set(k, l.t); }
+			else {
+				g.count++;
+				if (l.prio < g.prio || (l.prio === g.prio && l.t > exT.get(k)!)) { g.example = l.msg; exT.set(k, l.t); }
+				g.prio = Math.min(g.prio, l.prio);
+				if (l.t > g.last) g.last = l.t;
+			}
 		}
 	}
 	return { groups: [...by.values()], seenNow };
@@ -158,6 +172,15 @@ export function ollamaJudge(opts: { ollamaUrl: string; model: string; timeoutMs?
 export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: JudgeFn, opts: { model: string; alerts: boolean; now?: number }) {
 	const now = opts.now ?? Date.now(), nowIso = new Date(now).toISOString();
 	const st: SweepState = { seen: {}, verdicts: { ...(prev?.verdicts ?? {}) }, reported: { ...(prev?.reported ?? {}) } };
+	// E009: the broker reads a fixed window (65 min) back from `at`. If the previous successful sweep is older than
+	// that (a slow or failed sweep, the agent or the Mac away), the lines between them were never read: say so, in the
+	// summary and once in the feed. Approximate by up to the broker's per-guest time limit (its `at` is taken after
+	// the guests answered), so only a gap of 2 minutes or more is reported.
+	const atMs = sweep.at && Number.isFinite(Date.parse(sweep.at)) ? Date.parse(sweep.at) : now;
+	const prevAt = prev?.lastAt ? Date.parse(prev.lastAt) : NaN;
+	const gapMin = Number.isFinite(prevAt) ? Math.floor((atMs - (sweep.window_min ?? 65) * 60_000 - prevAt) / 60_000) : 0;
+	// Only a sweep that read at least one guest moves the mark (REVIEW-5); otherwise the last real read is kept.
+	st.lastAt = sweep.sources.some((s) => s.status === "ok") ? new Date(atMs).toISOString() : prev?.lastAt;
 	const { groups, seenNow } = groupLines(sweep, prev?.seen ?? {});
 	st.seen = seenNow; // only the current window: the next window overlaps it by five minutes at most
 
@@ -168,7 +191,10 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	for (const g of groups) {
 		if (g.prio <= 2) continue;
 		const c = st.verdicts[cacheKey(g)];
-		if (c) { verdictOf.set(g, c[0]); c[1] = nowIso; } else ask.push(g);
+		// A fresh tuple, never `c[1] = nowIso`: `c` is the very array held in the previous checkpoint, which the durable
+		// runtime hands over deep-frozen, so an in-place write threw "Cannot assign to read only property '1'" and
+		// failed every sweep in which a cached kind of message came back (E010).
+		if (c) { verdictOf.set(g, c[0]); st.verdicts[cacheKey(g)] = [c[0], nowIso]; } else ask.push(g);
 	}
 	const answers = ask.length ? await judge(ask) : [];
 	ask.forEach((g, i) => {
@@ -182,7 +208,10 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 		for (const k of keys.sort((a, b) => st.verdicts[a][1].localeCompare(st.verdicts[b][1])).slice(0, keys.length - VERDICT_CACHE_MAX)) delete st.verdicts[k];
 
 	// Decide and report: each (vm, unit, template) at most once a day.
-	const findings: { level: "alert" | "info"; text: string; rank: number }[] = [];
+	// F11 / E055: a finding is marked as reported only once it is chosen for the feed (below). Stamping every finding
+	// before the six-place cut lost the rest for 24 hours, and let one guest's burst of crit-priority lines (a priority
+	// the writer of the line chooses) keep every other guest's findings out of the feed.
+	const findings: { level: "alert" | "info"; text: string; rank: number; vm: string; rk?: string }[] = [];
 	const tally: Record<string, number> = { routine: 0, watch: 0, act: 0, unjudged: 0, "critical priority": 0, "already reported today": 0 };
 	for (const g of groups) {
 		const v = verdictOf.get(g) ?? null;
@@ -192,25 +221,35 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 		const rk = h(`${g.vm}|${g.unit}|${g.template}`);
 		const last = st.reported[rk];
 		if (last && now - Date.parse(last) < REPORT_AGAIN_MS && d.why !== "unjudged") { tally["already reported today"]++; continue; }
-		if (d.why !== "unjudged") st.reported[rk] = nowIso;
 		const rank = d.why === "critical priority" ? 0 : d.why === "act" ? 1 : d.why === "unjudged" ? 2 : 3;
-		findings.push({ level: d.level, rank, text: `log ${g.vm}: [${d.why}] ${g.unit ? `${g.unit}: ` : ""}${g.example.slice(0, 180)}${g.count > 1 ? ` (x${g.count} in the hour)` : ""}` });
+		// Unjudged findings are never marked (no rk): they are reported again until a judge has answered.
+		findings.push({ level: d.level, rank, vm: g.vm, ...(d.why !== "unjudged" ? { rk } : {}), text: `log ${g.vm}: [${d.why}] ${g.unit ? `${g.unit}: ` : ""}${g.example.slice(0, 180)}${g.count > 1 ? ` (x${g.count} in the hour)` : ""}` });
 	}
 	for (const [k, at] of Object.entries(st.reported)) if (now - Date.parse(at) > 2 * REPORT_AGAIN_MS) delete st.reported[k];
-	findings.sort((a, b) => a.rank - b.rank);
-	const events: { level: "alert" | "info"; text: string }[] = findings.slice(0, MAX_EVENTS).map(({ level, text }) => ({ level, text }));
-	if (findings.length > MAX_EVENTS) events.push({ level: "info", text: `log sweep: ${findings.length - MAX_EVENTS} more finding(s) this hour (ask the agent to run guest_diag on the VM for detail)` });
+	findings.sort((a, b) => a.rank - b.rank); // stable: equal ranks keep the broker's VM order
+	// The places are shared between guests: each guest's best finding first (by rank), then the rest by rank. Only the
+	// findings shown are marked as reported; a cut one is reported by the next sweep in which its message comes again.
+	const chosen = new Set<(typeof findings)[number]>();
+	const placed = new Set<string>();
+	for (const f of findings) if (chosen.size < MAX_EVENTS && !placed.has(f.vm)) { chosen.add(f); placed.add(f.vm); }
+	for (const f of findings) if (chosen.size < MAX_EVENTS) chosen.add(f);
+	const shown = findings.filter((f) => chosen.has(f)), cut = findings.filter((f) => !chosen.has(f));
+	for (const f of shown) if (f.rk) st.reported[f.rk] = nowIso;
+	const events: { level: "alert" | "info"; text: string }[] = shown.map(({ level, text }) => ({ level, text }));
+	if (cut.length) events.push({ level: "info", text: `log sweep: ${cut.length} more finding(s) this hour on ${[...new Set(cut.map((f) => f.vm))].join(", ")}, not shown and not marked as reported: they come back when the message recurs (ask the agent to run guest_diag on the VM for detail)` });
 
 	const ok = sweep.sources.filter((s) => s.status === "ok");
 	const down = sweep.sources.filter((s) => s.status !== "ok").map((s) => s.vm);
 	st.down = down;
 	for (const vm of down.filter((v) => !(prev?.down ?? []).includes(v))) events.push({ level: "info", text: `log sweep: cannot read the journal of ${vm} (${sweep.sources.find((s) => s.vm === vm)?.detail?.slice(0, 120) || "unreachable"})` });
 	for (const vm of (prev?.down ?? []).filter((v) => !down.includes(v))) events.push({ level: "info", text: `log sweep: the journal of ${vm} can be read again` });
+	if (gapMin >= 2) events.push({ level: "info", text: `log sweep: about ${gapMin} min of journal lines (after ${prev!.lastAt!.slice(0, 16).replace("T", " ")}Z, the previous sweep) were not swept: the window reaches back only ${sweep.window_min ?? 65} min` });
 	const trunc = ok.filter((s) => s.truncated).map((s) => s.vm);
 	const summary = [
 		`${ok.length} VM(s) swept, ${ok.reduce((n, s) => n + s.lines.length, 0)} line(s), ${groups.length} new kind(s)`,
 		`act ${tally.act}, watch ${tally.watch}, routine ${tally.routine}, critical ${tally["critical priority"]}${tally.unjudged ? `, UNJUDGED ${tally.unjudged}` : ""}${tally["already reported today"] ? `, ${tally["already reported today"]} already reported today` : ""}`,
 		...(down.length ? [`UNREACHABLE: ${down.join(", ")}`] : []),
+		...(gapMin >= 2 ? [`GAP: ${gapMin} min before this window not swept`] : []),
 		...(trunc.length ? [`over the line cap: ${trunc.join(", ")}`] : []),
 		`${opts.alerts ? "alerts on" : "observe mode"}; not swept: ${sweep.skipped.length} VM(s) (${[...new Set(sweep.skipped.map((s) => s.why.split(" ")[0]))].join(", ") || "none"}) and dom0`,
 	].join("; ");

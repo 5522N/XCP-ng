@@ -1,0 +1,127 @@
+// duties-test.ts: unit tests for the standing duties' own logic (src/duties.ts), with no broker, no model, no host and
+// no durable store. Run: node projects/management-agent/agent/tests/duties-test.ts   (PASS/FAIL per check; exit 1 on a failure)
+// The broker is faked by replacing global fetch, so each duty's check() sees exactly the reply a test gives it.
+// duties.ts reads the container's SITE_* environment at import (src/site.ts), so made-up documentation values are set
+// first and the module is imported afterwards (a static import would run before these lines).
+for (const [k, v] of Object.entries({ SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.11", SITE_AGW: "192.0.2.12", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" }))
+	process.env[k] ??= v;
+const { DUTIES, feedText } = await import("../src/duties.ts");
+
+let fails = 0;
+const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
+/** The durable runtime hands a duty its previous state deep-frozen (pi-durable cached-storage freeze()). */
+const deepFreeze = <T>(o: T): T => { if (o && typeof o === "object") { for (const v of Object.values(o)) deepFreeze(v); Object.freeze(o); } return o; };
+/** Fake broker: GET /v1/<verb> answers with replies[verb]. */
+let replies: Record<string, unknown> = {};
+globalThis.fetch = (async (url: string) => {
+	const verb = String(url).replace(/^.*\/v1\//, "");
+	return Object.hasOwn(replies, verb) ? new Response(JSON.stringify(replies[verb]), { status: 200 }) : new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+}) as unknown as typeof fetch;
+// startedAt an hour ago: the agent is not in its first minutes after a start (REVIEW-3), unless a test says otherwise.
+const deps: any = { broker: { url: "http://broker.invalid", token: "t" }, ollamaUrl: "http://llm.invalid/v1", modelId: "m", dbFile: "/nonexistent", statSize: () => undefined, logAlerts: false, log: () => {}, startedAt: Date.now() - 3600_000 };
+
+// F03: the feed-text choke point (every event text and status summary goes through feedText before the commit).
+check("F03: feedText shows controls as visible escapes and makes one line; ordinary text unchanged",
+	feedText("a\x1b[2Kb\nfake item\u009b") === "a\\x1b[2Kb fake item\\x9b" && feedText("host health: 12/12 checks pass") === "host health: 12/12 checks pass", feedText("a\x1b[2Kb\nfake item\u009b"));
+check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh1234") === "XO_TOKEN=[REDACTED]", feedText("XO_TOKEN=abcdefgh1234"));
+
+// E008: the autopilot duty reports "not running" once when it starts and once when it ends, not on every 2-minute run.
+{
+	const ap = DUTIES.autopilot;
+	replies = { autopilot: { running: false } };
+	const a1 = await ap.check(null, deps);
+	const a2 = await ap.check(deepFreeze(structuredClone(a1.state)), deps);
+	replies = { autopilot: { running: true, enabled: true, recent: [], breaker: {}, halted_waiting: {}, liveness: {} } };
+	const a3 = await ap.check(deepFreeze(structuredClone(a2.state)), deps);
+	const a4 = await ap.check(deepFreeze(structuredClone(a3.state)), deps);
+	check("E008: autopilot not running: one alert when it starts, none on the next run",
+		a1.events.length === 1 && a1.events[0].level === "alert" && !a1.ok && a2.events.length === 0 && !a2.ok, JSON.stringify([a1.events, a2.events]));
+	check("E008: autopilot running again: one 'recovered' event, then quiet",
+		a3.events.length === 1 && a3.events[0].level === "recovered" && /autopilot/.test(a3.events[0].text) && a3.ok && a4.events.length === 0, JSON.stringify([a3.events, a4.events]));
+}
+
+// E052: a guard switched off makes the duty not ok with one alert (and one recovery), and a scope's mode change is
+// reported. Before, only the summary said OFF and the status row stayed green.
+{
+	const gd = DUTIES.guard;
+	const g = (enabled: boolean, sandboxes = "observe", others = "observe") => ({ guard: { config: { enabled, sandboxes, others }, errors: 0, findings: [], contained: [] } });
+	replies = g(true);
+	const g1 = await gd.check(null, deps);
+	replies = g(false);
+	const g2 = await gd.check(deepFreeze(structuredClone(g1.state)), deps);
+	const g3 = await gd.check(deepFreeze(structuredClone(g2.state)), deps);
+	replies = g(true, "act");
+	const g4 = await gd.check(deepFreeze(structuredClone(g3.state)), deps);
+	const g5 = await gd.check(deepFreeze(structuredClone(g4.state)), deps);
+	check("E052: guard on is ok and quiet", g1.ok && g1.events.length === 0, JSON.stringify(g1));
+	check("E052: guard switched off: not ok, one alert, then no repeat", !g2.ok && g2.events.length === 1 && g2.events[0].level === "alert" && /OFF/.test(g2.events[0].text) && !g3.ok && g3.events.length === 0, JSON.stringify([g2, g3.events]));
+	check("E052: guard on again: ok, a recovery, and the sandboxes' mode change reported once",
+		g4.ok && g4.events.some((e) => e.level === "recovered") && g4.events.some((e) => /sandboxes.*observe.*act/.test(e.text)) && g5.events.length === 0, JSON.stringify([g4.events, g5.events]));
+}
+
+// E053: a duty whose task ended is created again at start-up, and the 'self' duty flags a sibling duty whose next run
+// is more than one interval in the past.
+{
+	const { createDuties, overdueDuties } = await import("../src/duties.ts");
+	const names = Object.keys(DUTIES);
+	const byDuty: Record<string, number> = Object.fromEntries(names.map((n, i) => [n, i + 1]));
+	delete byDuty[names[1]]; // never created
+	const records: Record<number, any> = Object.fromEntries(names.map((n, i) => [i + 1, { id: i + 1, state: { status: "sleeping" } }]));
+	records[byDuty.health] = { id: byDuty.health, state: { status: "terminal", outcome: { status: "aborted" } } };
+	delete records[byDuty.storage]; // record gone
+	const created: string[] = [];
+	const doc = { byDuty: { ...byDuty } };
+	const harness = {
+		snapshot: async () => deepFreeze(structuredClone(doc)),
+		getTask: async (id: number) => records[id],
+		commit: async (fn: any) => fn({ createTask: async (_t: any, input: any) => { created.push(input.duty); return 100 + created.length; }, doc: async () => doc }),
+	};
+	const D = createDuties(deps, () => {});
+	await D.ensure(harness, 1, {});
+	check("E053: ensure() creates missing duties and re-creates ended or vanished ones, and leaves live ones alone",
+		JSON.stringify(created.sort()) === JSON.stringify([names[1], "health", "storage"].sort()) && doc.byDuty.health > 100, JSON.stringify({ created, byDuty: doc.byDuty }));
+	const now = Date.parse("2026-12-01T12:00:00Z");
+	const st = (next: string) => ({ last: "x", ok: true, summary: "", next });
+	const od = overdueDuties({ health: st("2026-12-01T11:40:00Z"), storage: st("2026-12-01T11:30:00Z"), backups: st("2026-12-01T07:00:00Z"), patching: st("2026-11-29T09:00:00Z"), self: st("2026-12-01T13:00:00Z") }, now);
+	check("E053: overdueDuties flags only duties more than one interval late (health 20 min late with a 15 min interval, patching 51 h late on a daily one)",
+		JSON.stringify(od) === JSON.stringify(["health", "patching"]), JSON.stringify(od));
+
+	// The 'self' duty's run phase, driven with a fake runtime: the feed's status table says 'health' is long overdue.
+	const taskDef: any = (D.extension as any).tasks?.[0]?.definition;
+	const nowIso = (ms: number) => new Date(Date.now() + ms).toISOString();
+	const feed: any = { items: [], status: { health: { last: "x", ok: true, summary: "", next: nowIso(-2 * 3600_000) }, self: { last: "x", ok: true, summary: "", next: nowIso(-60_000) } } };
+	let committed: any = null;
+	const runtime = { snapshot: async () => deepFreeze(structuredClone(feed)), commit: async (fn: any) => { committed = await fn({ doc: async () => feed }); } };
+	replies = { ping: { ok: true }, models: { data: [{ id: "m" }] } };
+	await taskDef.phases.run({ input: { duty: "self" }, state: { checkpoint: deepFreeze({ phase: "run", state: { down: [], overdue: [] } }) } }, runtime, {});
+	const selfStatus = feed.status.self;
+	check("E053: the 'self' duty is not ok and alerts once when a sibling duty is overdue",
+		!!taskDef && selfStatus.ok === false && /OVERDUE: health/.test(selfStatus.summary) && feed.items.some((i: any) => i.level === "alert" && /duty health is overdue/.test(i.text))
+		&& JSON.stringify(committed?.checkpoint?.state?.overdue) === JSON.stringify(["health"]), JSON.stringify({ selfStatus, items: feed.items, cp: committed?.checkpoint }));
+
+	// REVIEW-3: right after an agent (re)start, siblings that fell due during the downtime may not have committed their
+	// new `next` yet when 'self' reads the table: no verdict (and no alert) in the first 10 minutes after start.
+	const fresh = createDuties({ ...deps, startedAt: Date.now() - 60_000 }, () => {});
+	const freshDef: any = (fresh.extension as any).tasks?.[0]?.definition;
+	const feed2: any = { items: [], status: structuredClone(feed.status) };
+	feed2.status.self = { last: "x", ok: true, summary: "", next: nowIso(-60_000) };
+	let committed2: any = null;
+	const runtime2 = { snapshot: async () => deepFreeze(structuredClone(feed2)), commit: async (fn: any) => { committed2 = await fn({ doc: async () => feed2 }); } };
+	await freshDef.phases.run({ input: { duty: "self" }, state: { checkpoint: deepFreeze({ phase: "run", state: { down: [], overdue: [] } }) } }, runtime2, {});
+	check("REVIEW-3 (E053): no overdue verdict in the first minutes after the agent started (no false alert at a restart)",
+		feed2.status.self.ok === true && !/OVERDUE/.test(feed2.status.self.summary) && !feed2.items.some((i: any) => /overdue/.test(i.text)) && JSON.stringify(committed2?.checkpoint?.state?.overdue) === "[]",
+		JSON.stringify({ s: feed2.status.self, items: feed2.items }));
+}
+
+// E009: the log sweep is scheduled from the START of its run, so a slow sweep does not eat the 5 minutes of overlap
+// between its 65-minute windows; other duties keep "every N after the run ended".
+{
+	const { nextAfter } = await import("../src/duties.ts");
+	const t0 = Date.parse("2026-12-01T10:00:00Z"), M = 60_000;
+	check("E009: log sweep that took 9 min is next due 60 min after it started; one that overran its hour falls back to 60 min after the end; health unchanged",
+		typeof nextAfter === "function" && nextAfter(DUTIES.logs, t0, t0 + 9 * M) === t0 + 60 * M && nextAfter(DUTIES.logs, t0, t0 + 61 * M) === t0 + 121 * M && nextAfter(DUTIES.health, t0, t0 + 2 * M) === t0 + 17 * M,
+		typeof nextAfter === "function" ? String([nextAfter(DUTIES.logs, t0, t0 + 9 * M) - t0, nextAfter(DUTIES.health, t0, t0 + 2 * M) - t0]) : "no nextAfter");
+}
+
+console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
+process.exit(fails ? 1 : 0);

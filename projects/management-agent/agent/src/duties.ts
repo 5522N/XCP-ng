@@ -18,7 +18,7 @@
 // never make a chat conversation busy and a Stop in a chat never reaches them.
 import { defineDoc, defineExtension, defineTask } from "@earendil-works/pi-durable";
 import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
-import { scrubShapes } from "./scrub.ts";
+import { printableLine, scrubShapes } from "./scrub.ts";
 import { ollamaJudge, runSweep } from "./logsweep.ts";
 
 export type FeedItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string };
@@ -34,13 +34,22 @@ export const DutyTasks = defineDoc<{ byDuty: Record<string, number> }>({
 	initial: () => ({ byDuty: {} }), checkpointWhen: () => true,
 } as any);
 const FEED_MAX = 300;
+/** Every feed text and status summary passes through this before the commit: secret shapes redacted, then reduced to
+ *  one printable line (F03). Duty texts carry guest-written strings (journal lines, ssh error tails, a guard finding's
+ *  evidence, a patch failure reason); the operator's CLI prints them raw and joins feed items with newlines, so a raw
+ *  ESC could drive the terminal and an embedded line break could print as a forged feed item. */
+export function feedText(s: string): string { return printableLine(scrubShapes(s)); }
 
 type Event = { level: FeedItem["level"]; text: string };
 type Result = { ok: boolean; summary: string; events: Event[]; state: any };
 type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
-	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean; log: (m: string) => void };
+	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean; log: (m: string) => void;
+	/** when the agent process started (default: when this module was loaded); tests set it (REVIEW-3) */ startedAt?: number };
+/** When this module was loaded, i.e. when the agent process started. */
+const AGENT_STARTED = Date.now();
 /** quiet: the duty's events go to the Watch feed only (the broker already notified, e.g. the guard). */
-type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; check: (prev: any, d: Deps) => Promise<Result> };
+/** fromStart: the next run is `every` after this run STARTED, not after it ended (the log sweep, E009). */
+type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; fromStart?: boolean; check: (prev: any, d: Deps) => Promise<Result> };
 
 const MIN = 60_000, HOUR = 60 * MIN;
 /** Alert when a name appears in a set, report recovery when it leaves: the pattern most duties share. */
@@ -148,12 +157,22 @@ export const DUTIES: Record<string, Duty> = {
 			const contained = Array.isArray(g.contained) ? g.contained.map((c: any) => c.name) : (prev?.contained ?? []);
 			const broken = g.running === false ? ["the guard is not running in the broker"] : (g.errors ?? 0) >= 4 ? [`the guard cannot sample the host: ${g.last_error ?? "?"}`] : [];
 			const modes = g.config ? `${g.config.enabled ? "on" : "OFF"}; sandboxes ${g.config.sandboxes}, others ${g.config.others}` : "not running";
-			return { ok: !broken.length && !contained.length, summary: `guard ${modes}; ${contained.length ? `CONTAINED: ${contained.join(", ")}` : "nothing contained"}`,
-				state: { seen: [...seen, ...fresh.map((f: any) => f.id)].slice(-300), contained, broken },
+			// E052: a guard switched off is not ok, with one alert when it goes off and one when it comes back (before, only
+			// the summary said OFF and the status row stayed green); a scope's mode change (observe <-> act, by the owner
+			// or on its act-from date) is reported once as info. Without a config (guard not running) both are kept as
+			// they were: `broken` already reports that case.
+			const off = g.config ? (g.config.enabled === false ? ["the guard is switched OFF in the broker (only the owner turns it on, on the Mac)"] : []) : (prev?.off ?? []);
+			const modesNow: Record<string, string> | undefined = g.config ? { sandboxes: String(g.config.sandboxes), others: String(g.config.others) } : prev?.modes;
+			const modeEvents = prev?.modes && modesNow ? Object.keys(modesNow).filter((k) => prev.modes[k] !== undefined && prev.modes[k] !== modesNow[k])
+				.map((k) => ({ level: "info" as const, text: `guard mode for ${k}: ${prev.modes[k]} -> ${modesNow[k]}` })) : [];
+			return { ok: !broken.length && !contained.length && !off.length, summary: `guard ${modes}; ${contained.length ? `CONTAINED: ${contained.join(", ")}` : "nothing contained"}`,
+				state: { seen: [...seen, ...fresh.map((f: any) => f.id)].slice(-300), contained, broken, off, ...(modesNow ? { modes: modesNow } : {}) },
 				events: [
 					...fresh.map((f: any) => ({ level: "alert" as const, text: `guard ${f.rule} ${f.vm}: ${f.action ?? ""} (${String(f.evidence).slice(0, 160)})` })),
 					...diff(prev?.contained, contained, (n) => `${n} is CONTAINED (paused by an emergency stop); only the owner releases it`, (n) => `${n} released from containment`),
 					...diff(prev?.broken, broken, (n) => n, () => "the guard works again"),
+					...diff(prev?.off, off, (n) => n, () => "the guard is switched on again"),
+					...modeEvents,
 				] };
 		},
 	},
@@ -163,7 +182,10 @@ export const DUTIES: Record<string, Duty> = {
 		title: "autopilot", every: 2 * MIN, quiet: true,
 		async check(prev, d) {
 			const a: any = await brokerGet(d.broker, "autopilot");
-			if (a.running === false) return { ok: false, summary: "not running in the broker", state: prev ?? {}, events: prev?.down ? [] : [{ level: "alert" as const, text: "the autopilot is not running in the broker" }] };
+			// E008: `down` is remembered in the state, so the alert is written once when the autopilot stops (before,
+			// nothing set it and the same alert, each starting a triage, came every 2 minutes) and a recovery once when it
+			// runs again. The rest of the state (seen, breakers ...) is kept for when it comes back.
+			if (a.running === false) return { ok: false, summary: "not running in the broker", state: { ...(prev ?? {}), down: true }, events: prev?.down ? [] : [{ level: "alert" as const, text: "the autopilot is not running in the broker" }] };
 			const key = (r: any) => `${r.at}|${r.rb}|${r.target}|${r.outcome ?? "running"}`;
 			const seen: string[] = prev?.seen ?? [];
 			const fresh = (a.recent ?? []).filter((r: any) => !seen.includes(key(r))).reverse();
@@ -174,6 +196,7 @@ export const DUTIES: Record<string, Duty> = {
 				summary: `autopilot ${a.enabled ? "on" : "OFF"}; ${failing.length ? `NOT ANSWERING: ${failing.join(", ")}` : "keep-running VMs answer"}${breakers.length ? `; breakers open: ${breakers.join(", ")}` : ""}`,
 				state: { seen: [...seen, ...fresh.map(key)].slice(-400), breakers, waiting, failing },
 				events: [
+					...(prev?.down ? [{ level: "recovered" as const, text: "the autopilot runs again in the broker" }] : []),
 					...fresh.map((r: any) => ({ level: (r.outcome === "failed" || r.outcome === "interrupted" ? "alert" : "info") as any,
 						text: `autopilot ${r.rb} ${r.target}: ${r.outcome ?? "started"} (${String(r.why).slice(0, 140)})` })),
 					...diff(prev?.breakers, breakers, (n) => `autopilot stopped trying ${n} after 2 failures: needs the owner`, (n) => `autopilot breaker cleared: ${n}`),
@@ -185,7 +208,9 @@ export const DUTIES: Record<string, Duty> = {
 	logs: {
 		// The log sweep (logsweep.ts): guests' warning-and-worse journal lines of the last hour, new kinds judged by the
 		// local model. Quiet: no macOS notification in either mode (findings are in the Watch feed; alerts reach triage).
-		title: "log sweep", every: HOUR, quiet: true,
+		// fromStart (E009): the broker reads a fixed 65-minute window, so the next sweep must start an hour after this one
+		// STARTED; counted from the end, a slow sweep (ssh to every guest, the judge) ate the 5 minutes of overlap.
+		title: "log sweep", every: HOUR, quiet: true, fromStart: true,
 		async check(prev, d) {
 			const sweep: any = await brokerGet({ ...d.broker, timeoutMs: 120_000 }, "logs/sweep");
 			return runSweep(sweep, prev, ollamaJudge({ ollamaUrl: d.ollamaUrl, model: d.modelId, log: d.log }), { model: d.modelId, alerts: d.logAlerts });
@@ -213,6 +238,18 @@ export const DUTIES: Record<string, Duty> = {
 	},
 };
 
+/** Duties whose next run is more than one interval in the past (E053): a duty task that ended or got stuck would
+ *  otherwise leave its last result, ok = true, in the status table for ever. The interval is `every`, or a day for
+ *  daily duties. 'self' is not judged here (it is the one asking). `status` is the Watch feed's status table. */
+export function overdueDuties(status: Readonly<Record<string, DutyStatus>>, now: number): string[] {
+	return Object.keys(DUTIES).filter((n) => {
+		const s = status?.[n];
+		if (n === "self" || !s) return false;
+		const due = Date.parse(s.next);
+		return Number.isFinite(due) && now - due > (DUTIES[n].every ?? 24 * HOUR);
+	});
+}
+
 /** The next time a duty is due after `now`: every N ms, or daily at HH:MM local time (TZ is set in compose). */
 export function nextRun(duty: Duty, now: number): number {
 	if (duty.every) return now + duty.every;
@@ -220,6 +257,14 @@ export function nextRun(duty: Duty, now: number): number {
 	const t = new Date(now); t.setHours(h, m, 0, 0);
 	if (t.getTime() <= now) t.setDate(t.getDate() + 1);
 	return t.getTime();
+}
+
+/** When a duty runs next after a run that started at `started` and ended at `now`. A fromStart duty is due `every` after
+ *  its start; if the run took longer than that, `every` after its end, as for every other duty (never at once, so a
+ *  check that keeps timing out cannot run back to back). */
+export function nextAfter(duty: Duty, started: number, now: number): number {
+	if (duty.every && duty.fromStart && started + duty.every > now) return started + duty.every;
+	return nextRun(duty, now);
 }
 
 type Checkpoint = { phase: "run"; state: any; erroring?: boolean };
@@ -234,6 +279,7 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 				if (!duty) { await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context); return; }
 				const cp = task.state.checkpoint;
 				let res: Result, erroring = false;
+				const started = Date.now();
 				try { res = await duty.check(cp.state, deps); }
 				catch (e: any) {
 					// The check itself could not run (broker or XO down): one alert when that starts, one when it ends;
@@ -243,15 +289,34 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 						events: cp.erroring ? [] : [{ level: "alert", text: `${duty.title}: could not check (${String(e?.message ?? e).slice(0, 160)})` }] };
 				}
 				if (!erroring && cp.erroring) res.events.push({ level: "recovered", text: `${duty.title}: checking works again` });
-				const now = Date.now(), next = nextRun(duty, now);
-				const events = res.events.map((e) => ({ ...e, text: scrubShapes(e.text) }));
+				// E053: the 'self' duty also checks its siblings: one whose next run is more than one interval in the past
+				// (its task ended or is stuck) makes 'self' not ok, with one alert when that starts and one when it ends.
+				// Read from the Watch feed's status table, outside the commit (a read inside a commit may never resolve).
+				if (task.input.duty === "self" && !erroring) {
+					let status: Record<string, DutyStatus> | undefined;
+					try { status = ((await runtime.snapshot(Feed as any, context)) as any)?.status; } catch { status = undefined; }
+					if (status) {
+						// When 'self' is itself late (the agent or the Mac was away), every sibling is late for the same reason
+						// and due at once: keep the previous verdict and judge again at the next run.
+						const selfLate = !!status.self && Date.now() - Date.parse(status.self.next) > 10 * MIN;
+						// REVIEW-3: in the first 10 minutes after the agent started, siblings that fell due during a short
+						// downtime may not have committed their new `next` yet: no verdict either (keep the previous one).
+						const justStarted = Date.now() - (deps.startedAt ?? AGENT_STARTED) < 10 * MIN;
+						const overdue: string[] = selfLate || justStarted ? (cp.state?.overdue ?? []) : overdueDuties(status, Date.now());
+						res = { ...res, ok: res.ok && !overdue.length, summary: res.summary + (overdue.length ? `; OVERDUE: ${overdue.join(", ")}` : ""),
+							state: { ...(res.state ?? {}), overdue },
+							events: [...res.events, ...diff(cp.state?.overdue, overdue, (n) => `duty ${n} is overdue: its next run is more than one interval in the past (restarting the agent creates an ended duty task again)`, (n) => `duty ${n} runs on time again`)] };
+					}
+				}
+				const now = Date.now(), next = nextAfter(duty, started, now);
+				const events = res.events.map((e) => ({ ...e, text: feedText(e.text) }));
 				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level === "alert" ? "alert" : "recovered"}`, e.text);
 				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);
 				await runtime.commit(async (tx: any) => {
 					const f = await tx.doc(Feed);
 					for (const e of events) f.items.push({ at: new Date(now).toISOString(), duty: task.input.duty, ...e });
 					if (f.items.length > FEED_MAX) f.items.splice(0, f.items.length - FEED_MAX);
-					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: scrubShapes(res.summary), next: new Date(next).toISOString() };
+					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: feedText(res.summary), next: new Date(next).toISOString() };
 					return { status: "sleeping", until: next, checkpoint: { phase: "run", state: res.state, erroring } };
 				}, context);
 			},
@@ -259,12 +324,19 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 		abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 	} as any);
 
-	/** Create any duty task that does not exist yet, owned (background) by the watch conversation. */
+	/** Create any duty task that does not exist yet, owned (background) by the watch conversation. E053: also create
+	 *  it again when its recorded task has ended (terminal: an abort, or a failure the run phase did not catch) or its
+	 *  record is gone; before, a duty created once whose task ended never ran again, with nothing to show it. A task
+	 *  that is still live (sleeping, running, waiting, completing) is left alone, so a duty never runs twice. */
 	async function ensure(harness: any, watchConversationId: number, context: any) {
 		const doc = (await harness.snapshot(DutyTasks as any, context)) as any;
 		const have = doc?.byDuty ?? {};
 		for (const name of Object.keys(DUTIES)) {
-			if (Object.hasOwn(have, name)) continue;
+			if (Object.hasOwn(have, name)) {
+				const rec = await harness.getTask(have[name], context);
+				if (rec && rec.state?.status !== "terminal") continue;
+				log(`duty ${name}: its task ${have[name]} ${rec ? "has ended" : "is gone"}; creating it again`);
+			}
 			await harness.commit(async (tx: any) => {
 				const id = await tx.createTask(DutyTask, { duty: name }, { ownership: { kind: "conversation" }, conversationId: watchConversationId, background: true });
 				(await tx.doc(DutyTasks)).byDuty[name] = id;
