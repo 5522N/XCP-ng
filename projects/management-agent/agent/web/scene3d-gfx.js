@@ -309,12 +309,17 @@ export function createScene(THREE, mount, hooks) {
 		const links = new THREE.Group();
 		const sel = new THREE.Mesh(SEL_RING, M.sel); sel.visible = false; sel.position.y = 0.02;
 		g.add(body, edge, dashed, led, gauge, crown, pause, marker, links, sel);
-		addPick(`vm:${p.key}`, body);
 		const rec = { key: p.key, p, g, body, edge, dashed, led, gauge, crown, pause, marker, links, sel, fill, line, dash, st: null, h: 0.7, w: 1.1, d: 1.1,
 			from: null, t0: 0, born: performance.now(), dying: 0, linkSig: "" };
 		G.vms.add(g);
-		objects.set(`vm:${p.key}`, { group: g, kind: "vm", get labelY() { return rec.h + (rec.marker.children.length ? 1.05 : 0.55); }, pick: [body] }); // above the marker when there is one
+		registerVm(rec);
 		return rec;
+	}
+	/** Make a VM's block pickable and labelled (at creation, and again when a VM that was being removed comes back). */
+	function registerVm(rec) {
+		const k = `vm:${rec.key}`;
+		dropPicks(k); addPick(k, rec.body);
+		objects.set(k, { group: rec.g, kind: "vm", get labelY() { return rec.h + (rec.marker.children.length ? 1.05 : 0.55); }, pick: [rec.body] }); // above the marker when there is one
 	}
 	/** Apply a VM's state to its block: size, materials, LED, gauge, crown, pause bars, marker. */
 	function styleVm(r) {
@@ -642,6 +647,8 @@ export function createScene(THREE, mount, hooks) {
 				r = makeVm(p); vms.set(p.key, r); r.st = s; styleVm(r);
 				if (!still) { r.g.scale.set(1, 0.001, 1); r.growing = now; ring(p.x, p.z, 0.4, 2.2, 1400, "success"); }
 			} else {
+				// Back while it was still sinking (removed, then present again before the fade ended): revive it in place.
+				if (r.dying) { r.dying = 0; r.dieT0 = 0; r.g.scale.y = 1; registerVm(r); r.st = null; }
 				const moved = Math.abs(r.p.x - p.x) > 0.001 || Math.abs(r.p.z - p.z) > 0.001;
 				if (moved) { if (still) r.g.position.set(p.x, 0, p.z); else { r.from = r.g.position.clone(); r.t0 = now; } }
 				if (r.st?.sig !== s.sig) {

@@ -53,9 +53,10 @@ const SECURITY_HEADERS = {
 // Every file matched here (each root .js included) is served WITHOUT sign-in (handle() runs before any session check, so
 // the login page can load): never put anything secret or site-specific in web/; data reaches the page only through /api/.
 // The 3D tab (phase 9, web/scene3d*.js, also root modules) adds exactly two more kinds of file: its stylesheet and the two
-// vendored three.js files (MIT, web/vendor/, loaded only when the 3D tab is first opened). Named one by one: nothing
-// else under vendor/ is served.
-const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|scene3d\.css|vendor\/three\.(?:core|module)\.min\.js|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
+// vendored three.js files (MIT, web/vendor/r<release>/, loaded only when the 3D tab is first opened). The release is in
+// the path because these files are cached for a day (an upgrade gets a new folder, never a mix of old and new files).
+// Nothing else under vendor/ is served.
+const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|scene3d\.css|vendor\/r\d{1,4}\/three\.(?:core|module)\.min\.js|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
 // Passkey ceremonies are relayed to the broker unchanged: the broker issues the challenges, verifies the
 // responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
 const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);

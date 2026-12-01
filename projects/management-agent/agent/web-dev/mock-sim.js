@@ -18,12 +18,13 @@
 //   100 – 118 s  a monthly patch run is in progress (host → VMs)
 // Net traffic per VM already varies: fixtures.mockStats() draws new figures every 10 s.
 //
-// Name clash test: #extra=host,broker adds VMs named like the scene's components.
+// Name clash test: #extra=host,broker adds VMs named like the scene's components; #dup=web-01 a second VM of that name.
+// Test hooks: window.__mock.failView(verb, on), .flicker(name), .remove(name) (scene3d-test.mjs).
 // Scale test: a hash such as #vms=60 adds placeholder VMs (app-01 …) until the fleet has that many, before the console
 // loads, to check the 3D layout and frame time with a large fleet.
 
 import { MOCK_VMS, MOCK_INVENTORY, MOCK_MISC, MOCK_NETWORKS } from "./fixtures.js";
-import { simCollect } from "./mock-api.js";
+import { simCollect, simFailing, removeVm } from "./mock-api.js";
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const byName = (n) => MOCK_VMS.find((v) => v.name === n);
@@ -51,6 +52,30 @@ for (const name of (hash.get("extra") ?? "").split(",").filter((n) => /^[a-z0-9-
 	MOCK_VMS.push({ ...structuredClone(t), name, uuid });
 	const e = structuredClone(invOf("dns-01")); e.vm = name; e.uuid = uuid; MOCK_INVENTORY.vms.push(e);
 }
+
+// ---- duplicate name test: #dup=web-01 adds a second VM with that name (another uuid) ----------------------------------
+for (const name of (hash.get("dup") ?? "").split(",").filter((n) => byName(n))) {
+	const uuid = newUuid();
+	MOCK_VMS.push({ ...structuredClone(byName(name)), uuid });
+	const e = structuredClone(invOf(name)); e.uuid = uuid; MOCK_INVENTORY.vms.push(e);
+}
+
+// ---- test hooks for web-dev/scene3d-test.mjs (added to the shim's window.__mock once it exists) ------------------------
+const refreshNow = () => document.dispatchEvent(new Event("vmh:refresh"));
+const hooks3d = {
+	/** Make /api/view/<verb> answer 502 (on = true) or recover (on = false), then ask the 3D tab to re-read now. */
+	failView(verb, on) { if (on) simFailing.add(verb); else simFailing.delete(verb); refreshNow(); return true; },
+	/** Remove a VM, and put the very same VM back after ms (while its block is still sinking). */
+	flicker(name, ms = 400) {
+		const v = byName(name), e = invOf(name);
+		removeVm(name); refreshNow();
+		setTimeout(() => { MOCK_VMS.push(v); MOCK_INVENTORY.vms.push(e); refreshNow(); }, ms);
+		return true;
+	},
+	/** Remove a VM for good (its open card must say "no longer present"). */
+	remove(name) { removeVm(name); refreshNow(); return true; },
+};
+setTimeout(() => { window.__mock = { ...(window.__mock ?? {}), ...hooks3d }; }, 0);
 
 // ---- the activity cycle -----------------------------------------------------------------------------------------------
 const STEPS = [

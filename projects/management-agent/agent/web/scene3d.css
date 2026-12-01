@@ -19,6 +19,7 @@
 	background: linear-gradient(var(--canvas), color-mix(in srgb, var(--canvas) 0%, transparent)); pointer-events: none; }
 .s3-bar > * { pointer-events: auto; }
 .s3-bar .grow { flex: 1; pointer-events: none; }
+.s3-caption.stale { color: var(--warning); }
 .s3-caption { font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .s3-btn { white-space: nowrap; flex: none; height: 26px; padding: 0 var(--sp-3); font-size: 11px; background: color-mix(in srgb, var(--canvas) 80%, transparent); }
 .s3-btn[aria-pressed="true"] { border-color: var(--ink-2); }
