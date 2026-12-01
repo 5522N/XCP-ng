@@ -10,7 +10,7 @@ A home-lab virtualisation host, and the always-on AI agent that runs it.
 > within fixed rules. One constraint shaped every design decision: **credentials never reach Anthropic or the model**.
 > Claude Code built both halves with the owner in two days (29–30 November 2026), and it remains the operator alongside the agent.
 
-![The agent console: a read-only status question answered with tool calls, and the live map of the host and its VMs](docs/images/console-dark-chat.png)
+![The agent console: a conversation that waits for a Touch ID approval, beside the fleet table with its compliance counters](docs/images/console-dark-fleet-chat.png)
 
 ---
 
@@ -226,13 +226,16 @@ from outside the agent (a strict Content-Security-Policy).
 
 | | |
 |---|---|
-| ![Light theme: the host panel with memory, disk, health checks and patch schedule](docs/images/console-light-host.png) | ![Light theme: the same conversation with the VM map](docs/images/console-light-chat.png) |
-| **Host panel (light).** Live health checks, capacity and the next patch day. | **Chat and VM map (light).** The map is grouped by network, including the private sandbox networks. |
-| ![Dark theme: a VM's detail dialog with its snapshots and the emergency stop](docs/images/console-dark-vm.png) | ![Dark theme: the standing duties, each with its state and next run](docs/images/console-dark-duties.png) |
-| **VM detail (dark).** Power, OS, networks, snapshots, and an emergency STOP that still needs Touch ID to carry out. | **Standing duties (dark).** Autopilot, backups, guard, health, patching, sandboxes, self-check and storage, each with its last and next run. The daily duties last ran earlier that day, so their counts predate the evening's sandbox rebuild. |
+| ![Light theme: the fleet table in focus mode, grouped by network, with the compliance counters](docs/images/console-light-fleet.png) | ![Dark theme: the inspector's patch tab for one VM](docs/images/console-dark-patch.png) |
+| **Fleet (light).** One dense row per VM, grouped here by network. The counters at the top (security updates, reboot pending, kernel behind, watched units down, unreachable, stale) are also filters; search, sort and group-by keep their state across refreshes. | **Patch level (dark).** The inspector beside the table: pending and security updates, running against installed kernel, last update, this month's patch result and the pending package list, from the broker's 6-hourly inventory. |
+| ![Dark theme: the 3D environment view in focus mode, with its legend](docs/images/console-dark-3d.png) | ![Light theme: the 3D view with one VM's status card unfurled](docs/images/console-light-3d-card.png) |
+| **3D environment (dark).** The host, its networks, the VMs on them, the fenced sandbox network behind its gateway, storage, backups and the Mac-side agent, all generated from live data. Markers show problems by shape and colour; flows animate only where activity is measured. | **Unfurled card (light).** Click any component for its status and key figures, then open it in the inspector or ask the agent about it. The scene updates in place as the environment changes. |
+| ![Light theme: the inspector's processes tab, with watched units, failed units and top processes](docs/images/console-light-processes.png) | ![Dark theme: the standing duties, including the inventory duty, and the report feed](docs/images/console-dark-watch.png) |
+| **Processes (light).** The units the owner watches for this VM (from `remediation.json`; "may restart" means the autopilot may restart it), failed units, top processes by CPU and memory, listening ports and disks. | **Standing duties (dark).** Each duty with its state and next run, including the inventory duty, and the feed of alerts and reports. |
 
-The conversation shown was a single read-only question ("give me a short status summary…"). The agent answered it with
-three tool calls (`host_health`, `vm_list`, `backup_status`) and changed nothing.
+These screenshots show the real console code running on placeholder data (29 VMs named `web-01`, `db-01` …, documentation
+addresses only), because the live console shows the site's own names and addresses, which stay out of git. They are
+rebuilt with `node docs/figures/readme-shots.mjs --gpu`.
 
 ---
 

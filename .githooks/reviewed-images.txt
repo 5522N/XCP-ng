@@ -26,3 +26,10 @@ abd381eb2820b431cd135b983db4a8e3cd584a20a874bdb75239cb41874dbe61  docs/images/co
 e2dcd5e5562a13532bf9c8b32d7e795051cf3e4860674ca97c0473b1a94c30e9  docs/images/floorplan-overview.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
 492a51b23e01f45d435fba6abce7ce9213595c6e22774fe3b785f3bb6533f02b  docs/images/floorplan-toolkit.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
 f97f597f9a6d753ee158375ac163ba2a267b776603cea221de10b2ee7ee9dda9  docs/images/readme-hero.png  owner
+7d703fbcdf395e6bf5efc8aa28ba9f1f91ca7037f5d1a9d03a00a3c4d55b292b  docs/images/console-dark-fleet-chat.png  owner
+66dbdaf6a659c248c3be0ef235873e9708b7d689595f6c69adbc9cde9a0d35d8  docs/images/console-light-fleet.png  owner
+3c06a657d1f5e94e1a8226a35928adb3582752ec0d1995aabbbc675fa262548e  docs/images/console-dark-patch.png  owner
+db8eccd4165d0e7f9fed213f66f0507a3aef4e846ed219f8d00cfb24f16bb3c9  docs/images/console-dark-3d.png  owner
+5425114f740f3019d3fdac3b34c10b7845182f740b545aa9088c02379ec438e2  docs/images/console-light-3d-card.png  owner
+5ad4c026cc5aa3fb9640413255d7202f8f475b96b6ef89db00a8ee067edeb289  docs/images/console-light-processes.png  owner
+d9f8d281ef88f2c3b26a415f170d8fa7732290726361f6cad2e149e8c516fef9  docs/images/console-dark-watch.png  owner
