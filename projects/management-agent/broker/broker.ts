@@ -176,8 +176,9 @@ export function redactPem(t: string, cut: { head?: boolean; tail?: boolean } = {
 }
 /** Scrub a long, lower-trust text (guest or script output) of which only `keep` characters are kept, from its start
  *  ("head") or its end ("tail"). F05: callers used to scrub the WHOLE text (up to execFile's buffer limit) and cut
- *  afterwards; now a piece of keep + margin characters is cut first and scrubbed, so the work is bounded by what is
- *  kept, not by what the guest printed. The margin keeps a secret that straddles the kept edge whole, so it is still
+ *  afterwards; now a piece of keep + margin characters is cut first and scrubbed, so ordinary output costs about
+ *  what is kept. (Crafted output, e.g. a dangling key header, can widen the piece up to the whole text: the work is
+ *  then linear in that text, which run()'s maxBuffer bounds.) The margin keeps a secret that straddles the kept edge whole, so it is still
  *  matched. Redactions inside the piece can shorten it (or, briefly, lengthen it) and pull the zone next to the cut,
  *  where a secret may sit half cut, towards the kept part: when the scrubbed piece is no longer comfortably longer
  *  than what is kept, the margin grows (x4) and the piece is scrubbed again, up to the whole text.
