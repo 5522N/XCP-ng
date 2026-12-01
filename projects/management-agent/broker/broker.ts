@@ -561,7 +561,12 @@ export function logmdEntry(text: string, now = new Date()): { day: string; input
 	// one space, so text from a caller (a plan's deny reason, a VM name, guest evidence) can never end the entry, start a
 	// "## day" heading or add an entry of its own. No call site builds a multi-line entry on purpose.
 	const oneLine = text.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ");
-	return { day: new Date().toISOString().slice(0, 10), input: `**${new Date().toTimeString().slice(0, 5)} ${oneLine}` };
+	// Day and time from ONE clock reading in local time (E015), as the scripts' `date +%F` and `date +%H:%M` do: the
+	// day used to be the UTC date, so in British Summer Time an entry made between 00:00 and 01:00 landed under the
+	// previous day's heading.
+	const p2 = (n: number) => String(n).padStart(2, "0");
+	const day = `${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())}`;
+	return { day, input: `**${p2(now.getHours())}:${p2(now.getMinutes())} ${oneLine}` };
 }
 async function logmd(text: string) {
 	if (!logToLogMd) return;
@@ -1210,6 +1215,15 @@ async function selftest(): Promise<number> {
 	rmSync(join(tmpdir(), `vmh000-passkeys-selftest-${process.pid}.json`), { force: true });
 
 	check("patch day rule matches patch-monthly.sh (2026-12 -> 2026-12-09)", patchRunDay(2026, 11).toISOString().startsWith("2026-12-09"));
+	{
+		// E015: the entry's day heading and its time must come from the same (local) clock, as `date +%F` and
+		// `date +%H:%M` do in the scripts. A zone far from UTC makes the difference visible in any season.
+		const tz = process.env.TZ;
+		process.env.TZ = "Pacific/Auckland"; // UTC+13 on this date
+		const e = logmdEntry("x", new Date(Date.UTC(2026, 11, 1, 12, 30)));
+		if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz;
+		check("E015: LOG.md day and time come from the same local clock", e.day === "2026-12-02" && e.input.startsWith("**01:30 "), `${e.day} ${e.input.slice(2, 7)}`);
+	}
 	{
 		// Shape of XO's real `backup-jobs?fields=name,type,mode` answer on 2026-11-30 (names only, no secrets).
 		const bj = backupJobsFrom([
