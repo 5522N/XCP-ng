@@ -9,13 +9,14 @@ of that day's running entries: before the first "### " sub-heading of the sectio
 next "## " heading, else at the end of the file. A missing day heading is added at the end.
 Written for scripts/patch-monthly.sh (automatic runs) so its summaries read in time order.
 
-One call writes ONE entry of ONE line (security finding F07, 2026-12-01). The entry text can come from a less
-trusted caller (the broker logs a plan's deny reason, which the agent container supplies), and both this script
-and the broker's reader (recentEntries in broker.ts) treat a blank line as the end of an entry and a "## " line as
-a new day. So every run of control characters and Unicode line/paragraph separators (CR, LF, tab, VT, FF, NEL,
-U+2028/U+2029 ...) becomes one space, and an entry that would start with "#" (a heading) gets a backslash in
-front ("\\#" shows as a plain "#" in Markdown). Every caller writes one-line entries, so nothing they write today
-changes. An entry that is empty after this is refused with exit status 2 and the file is left untouched.
+One call writes ONE entry, one paragraph (security finding F07, 2026-12-01; refined after review). The entry text
+can come from a less trusted caller (the broker logs a plan's deny reason, which the agent container supplies), and
+both this script and the broker's reader (recentEntries in broker.ts) treat a blank line as the end of an entry and a
+"## " line as a new day. So every line break other than LF (CRLF, CR, VT, FF, NEL, U+2028/U+2029) becomes LF, every
+other control character (tab included) becomes a space, blank and whitespace-only lines are dropped, and any line
+that would start with "#" (a heading) gets a backslash in front ("\\#" shows as a plain "#" in Markdown). Single
+line breaks are kept, so the owner's manual multi-line entries (wrapped text, lists) keep their lines and still read
+as one entry. An entry that is empty after this is refused with exit status 2 and the file is left untouched.
 """
 import fcntl
 import os
@@ -24,17 +25,26 @@ import stat
 import sys
 import tempfile
 
-# Characters that end a line for some reader (Python's splitlines, universal-newline reads, Markdown viewers),
-# plus every other C0 control and DEL: none belongs in a log line.
-LINE_BREAKS = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]+")
+# Line breaks some reader honours besides LF (Python's splitlines, universal-newline reads, Markdown viewers): made LF.
+OTHER_BREAKS = re.compile(r"\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
+# Every other C0 control (tab included) and DEL: no place in a log line, made a space.
+CONTROLS = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]+")
 
 path, day = sys.argv[1], sys.argv[2]
-entry = LINE_BREAKS.sub(" ", sys.stdin.read()).strip()
+kept = []
+for line in CONTROLS.sub(" ", OTHER_BREAKS.sub("\n", sys.stdin.read())).split("\n"):
+    line = line.rstrip()
+    if not line.strip():
+        continue                       # a blank line would end the entry and start a new one
+    if line.lstrip().startswith("#"):
+        line = "\\" + line.lstrip()     # never a heading: "## 2099-01-01" would open a day of the caller's choice
+    kept.append(line)
+entry = "\n".join(kept)
 if not entry:
     print("log-append.py: empty entry, nothing written", file=sys.stderr)
     sys.exit(2)
-if entry.startswith("#"):
-    entry = "\\" + entry   # never a heading: "## 2099-01-01" would open a day of the caller's choice
+
+
 def open_locked(target):
     """Open the log and hold an exclusive flock on it; return the open file (closing it releases the lock).
 

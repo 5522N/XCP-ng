@@ -90,14 +90,14 @@ class LogAppendTest(unittest.TestCase):
         self.assertNotIn("\n## 2099", self.read())
         self.assertTrue(got[-1][1].startswith("**10:15 Plan denied**"), got[-1])
 
-    def test_F07_other_line_breaks_and_controls_are_flattened(self):
+    def test_F07_other_line_breaks_and_controls_cannot_split_the_entry(self):
         # \r, vertical tab, form feed, NEL and the Unicode line/paragraph separators all end a line for some reader.
         payload = "**10:20 A** a\r\r## 2099-01-02\x0b\x0c**00:00 B** b\x85c\u2028d\u2029\x00e\tf"
         append(self.log, "2026-12-01", payload)
         text = self.read()
         got = entries(text)
         self.assertEqual(len(got), 2, got)
-        self.assertEqual(got[-1][1].count("\n"), 0)
+        self.assertNotIn("2099-01-02", [d for d, _ in got])
         for ch in "\r\x0b\x0c\x85\u2028\u2029\x00\t":
             self.assertNotIn(ch, text)
 
@@ -107,6 +107,15 @@ class LogAppendTest(unittest.TestCase):
         append(self.log, "2026-12-01", "# title")
         got = entries(self.read())
         self.assertEqual([d for d, _ in got], ["2026-12-01"] * 4, got)
+
+    def test_REVIEW1_a_multi_line_entry_keeps_its_lines_as_one_paragraph(self):
+        # The owner's documented manual command writes wrapped text and lists: they keep their lines, but blank
+        # lines go and a line that starts with "#" is escaped, so the entry is still ONE paragraph with no heading.
+        entry = "**17:18 Title** (who): text\n- item one\n\n## 2099-01-04\n  # also\n- item two\r\n"
+        append(self.log, "2026-12-01", entry)
+        got = entries(self.read())
+        self.assertEqual(len(got), 2, got)
+        self.assertEqual(got[-1], ("2026-12-01", "**17:18 Title** (who): text\n- item one\n\\## 2099-01-04\n\\# also\n- item two"))
 
     def test_F07_an_empty_entry_is_refused_and_the_file_is_unchanged(self):
         before = self.read()
