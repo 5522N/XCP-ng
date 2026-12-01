@@ -663,8 +663,11 @@ export function createGuard(d: GuardDeps) {
 	 *  lets the agent contain a non-sandbox VM by policy (plans.ts vm_contain). */
 	function activeFinding(uuid: string): Finding | undefined {
 		const t = now();
-		// F10: a finding closed by the VM's release is no evidence any more.
-		return st.findings.find((f) => f.uuid === uuid && Date.parse(f.last) > t - 10 * MIN && f.mode === "act" && !f.released_at);
+		// F10: a finding closed by the VM's release is no evidence any more. REVIEW-3: nor is one whose pause worked: while
+		// the VM is contained, vm_contain refuses it anyway (plans.ts), and once the owner has released it (seen here or
+		// not yet) that old finding must not let the agent pause it again without Touch ID. What remains is the case the
+		// policy path exists for: the guard acts on this VM but its own pause failed.
+		return st.findings.find((f) => f.uuid === uuid && Date.parse(f.last) > t - 10 * MIN && f.mode === "act" && !f.released_at && !f.contained_at);
 	}
 	function status() {
 		const c = config();

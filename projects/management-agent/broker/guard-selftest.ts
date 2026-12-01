@@ -118,7 +118,7 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		rmSync(join(dir, "guard-state.json"));
 		cfg({ sandboxes: "act", others: "observe", act_from: {} });
 		g = createGuard(deps); await g.tick();
-		check("guard loop: act mode pauses the probing sandbox at once", contained.length === 1 && contained[0] === "sbx-a" && g.activeFinding("u-a")?.rule === "G1");
+		check("guard loop: act mode pauses the probing sandbox at once", contained.length === 1 && contained[0] === "sbx-a" && (g.status().findings as any[]).some((f) => f.uuid === "u-a" && f.rule === "G1" && f.mode === "act" && f.contained_at));
 		await g.tick();
 		check("guard loop: the same finding is not contained twice", contained.length === 1);
 		// A failed containment is retried on the next cycles (the first live test failed once, 2026-11-30).
@@ -331,7 +331,7 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		// It probes again after the release: a new finding, paused again.
 		gwText += "\n" + probeC(Math.floor(now / 1000) + 5);
 		now += 30_000; await g.tick();
-		check("guard F10: a sandbox that probes again after its release is paused again", contained.length === 2 && g.activeFinding(UC)?.rule === "G1", JSON.stringify({ contained, findings: g.status().findings.map((f: any) => [f.vm, f.action, f.released_at]) }));
+		check("guard F10: a sandbox that probes again after its release is paused again", contained.length === 2 && (g.status().findings as any[]).some((f) => f.uuid === UC && f.rule === "G1" && f.contained_at && !f.released_at), JSON.stringify({ contained, findings: g.status().findings.map((f: any) => [f.vm, f.action, f.released_at]) }));
 		// Observe -> act by hand while the behaviour goes on: the continuing finding now acts.
 		rmSync(join(dir, "guard-state.json")); contained = []; cState = "sandbox,contained|paused";
 		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
@@ -339,7 +339,7 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		g = createGuard(deps2); await g.tick();
 		cfg({ sandboxes: "act", others: "observe", act_from: {} });
 		now += 30_000; await g.tick();
-		check("guard F10: a finding made in observe mode is contained once its scope is set to act by hand", contained.length === 1 && contained[0] === "sbx-c" && g.activeFinding(UC)?.mode === "act", JSON.stringify(contained));
+		check("guard F10: a finding made in observe mode is contained once its scope is set to act by hand", contained.length === 1 && contained[0] === "sbx-c" && (g.status().findings as any[]).some((f) => f.uuid === UC && f.mode === "act" && f.contained_at), JSON.stringify(contained));
 		// A VM missing from the inventory when its flood is first seen: alert only, then contained once the
 		// inventory lists it (refreshed early because a hit named a VM it did not know).
 		rmSync(join(dir, "guard-state.json")); contained = []; gwText = ""; invHasD = false;
@@ -490,6 +490,22 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 			if (contained.length === 2) break;
 		}
 		check("guard F10: a flood resumed right after a release is paused again within about two minutes", contained.length === 2 && now - relD <= 150_000, `pauses ${contained.length}, ${(now - relD) / 1000} s after the release`);
+		// REVIEW-3 (F10): an act finding whose pause WORKED is no evidence for containing by policy: while the VM is
+		// contained vm_contain refuses it anyway, and once the owner releases it the old finding must not let the agent
+		// pause it again without Touch ID (the release may not have been seen yet: no hit since).
+		rmSync(join(dir, "guard-state.json")); contained = []; cState = "sandbox,contained|paused";
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		now = (T0 + 15000) * 1000; gwText = probeC(T0 + 14990);
+		g = createGuard(deps2); await g.tick();
+		const pausedOk = contained.length === 1;
+		cState = "sandbox|running"; now += 6 * 60_000; await g.tick(); // released, quiet: no hit, so the read never runs
+		check("guard F10: a finding whose pause worked is not evidence for containing by policy (released or not)", pausedOk && g.activeFinding(UC) === undefined, JSON.stringify(g.activeFinding(UC) ?? null));
+		// A finding whose pause FAILED still is (that is what the policy path is for).
+		rmSync(join(dir, "guard-state.json")); cState = "sandbox,contained|paused";
+		now = (T0 + 16000) * 1000; gwText = probeC(T0 + 15990);
+		g = createGuard({ ...deps2, contain: async () => ({ ok: false, line: "CONTAIN_FAILED test" }) }); await g.tick();
+		check("guard F10: an act finding whose pause failed is still evidence for containing by policy", g.activeFinding(UC)?.rule === "G1");
+		gwText = "";
 		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
 		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
 		// findings keep their values and meaning.
