@@ -132,7 +132,9 @@ export const DUTIES: Record<string, Duty> = {
 			const nameOf = (item: string) => item.match(/^([A-Za-z0-9][A-Za-z0-9._-]*): /)?.[1];
 			let retriedHere: string[] = [];
 			if (logMonth && failedItems.some(nameOf)) {
-				const plans = await brokerGet(d.broker, "plans").catch(() => undefined) as any;
+				// Done plans only: the broker lists the newest 50 of the status asked for, so other plans cannot crowd out
+				// the retry (with more than 50 plans done since, nothing is taken off: the failure is reported as before).
+				const plans = await brokerGet(d.broker, "plans?status=done").catch(() => undefined) as any;
 				const retried = new Set<string>(Array.isArray(plans) ? plans.filter((x: any) => x?.verb === "rb_patch" && x.status === "done"
 					&& String(x.created ?? "").slice(0, 7) >= logMonth && typeof x.resolved?.vm === "string").map((x: any) => x.resolved.vm) : []);
 				retriedHere = failedItems.map(nameOf).filter((n): n is string => !!n && retried.has(n));
