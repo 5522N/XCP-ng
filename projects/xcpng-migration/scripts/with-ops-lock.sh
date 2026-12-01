@@ -50,7 +50,14 @@ ops_lock_stale() {
   # a boolean); anything else is "no readable record", exactly as the broker reads it.
   opid=$(/usr/bin/python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])).get("pid"); print(p if type(p) is int and p > 0 else "")' $d/owner.json 2>/dev/null)
   if [[ $opid != <1-> ]]; then older6h $d; return; fi          # no readable owner record: held for 6 h
-  kill -0 $opid 2>/dev/null || return 0                         # its holder is gone
+  # Its holder is gone? Judged as the broker's alive() does (H28, 2026-12-01): a pid that exists but belongs to another
+  # user (EPERM) counts as ALIVE. zsh's kill -0 fails on EPERM as well, so a reused pid of a root process read as "gone"
+  # here and "held" in the broker; the two must give the same answer for the same lock.
+  /usr/bin/python3 -I -c '
+import os, sys
+try: os.kill(int(sys.argv[1]), 0)
+except PermissionError: pass
+except OSError: sys.exit(1)' $opid || return 0
   older6h $d                                                    # alive, but older than 6 h
 }
 if ! mkdir $L 2>/dev/null; then
