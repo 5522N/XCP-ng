@@ -88,7 +88,10 @@ for pass in 1 2; do
     [[ -n $nb ]] || die "no SSH after reboot within 10 min (snapshot $snapid kept)"
     log "rebooted (boot $nb); waiting 5 min for any restart Windows does by itself"
     sleep 300
-    for i in {1..60}; do nb2=$(booted 2>/dev/null) && [[ -n $nb2 ]] && break; sleep 10; done
+    for i in {1..60}; do nb2=$(booted 2>/dev/null) && [[ -n $nb2 ]] && break; nb2=; sleep 10; done
+    # No answer for the whole settle wait: stop here. Going on would set boot0 to nothing, so any later boot time would
+    # pass for a "new boot" in pass 2 (review item E124).
+    [[ -n $nb2 ]] || die "no SSH after the settle wait (snapshot $snapid kept)"
     [[ $nb2 != $nb ]] && log "Windows restarted again by itself (boot $nb2)"
     boot0=$nb2
   fi
