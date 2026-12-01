@@ -151,6 +151,25 @@ try {
 	const jsonErr = run(["sub", "12"], { status: 404, body: JSON.stringify({ error: "no such submission\u001b[2K" }) });
 	check("e2e E048: a JSON error reply still prints its error text, encoded, and exits 1",
 		jsonErr.code === 1 && errLines(jsonErr.stderr).join("|") === "HTTP 404: no such submission\\u001b[2K", JSON.stringify(jsonErr));
+	// E049: names and ids are checked against the agent's own patterns before any request (and before the Keychain).
+	const refusedArgs: string[][] = [["entries", "--conv", "a/b"], ["ask", "--conv", "x?y", "hello"], ["ask", "--conv"], ["sub"], ["sub", "../status"],
+		["sub", "12", "--wait", "5&x=1"], ["deny"], ["deny", "p-abcdefghij/../x"], ["entries", "--after", "1&limit=999"], ["entries", "--limit", "-1"],
+		["watch", "--items", "abc"], ["ask", "--wait", "soon", "hi"], ["entries", "--conv", "constructor/../ops"]];
+	for (const a of refusedArgs) {
+		const x = run(a);
+		check(`e2e E049: ${JSON.stringify(a)} is refused (exit 2, one line, no request, no Keychain)`,
+			x.code === 2 && errLines(x.stderr).length === 1 && !x.stderr.includes("STUB"), JSON.stringify(x));
+	}
+	const okReply = { status: 200, body: JSON.stringify({ submission_id: 12, status: "done", answer: "ok", entries: [], status: {}, items: [], plan: { id: "p-abcdefghij12", status: "denied", summary: "s" } }) };
+	const accepted: [string[], string][] = [[["sub", "12", "--wait", "5"], "GET http://agent.invalid:8470/api/submissions/12?wait_s=5"],
+		[["deny", "p-abcdefghij12", "not", "now"], "POST http://agent.invalid:8470/api/approvals/p-abcdefghij12/deny"],
+		[["entries", "--conv", "lab-a", "--after", "3", "--limit", "10"], "GET http://agent.invalid:8470/api/conversations/lab-a/entries?after=3&limit=10"],
+		[["ask", "--conv", "claude-code", "how", "are", "things"], "POST http://agent.invalid:8470/api/conversations/claude-code/messages"],
+		[["watch", "--items", "30"], "GET http://agent.invalid:8470/api/watch?items=30"]];
+	for (const [a, want] of accepted) {
+		const x = run(a, okReply);
+		check(`e2e E049: ${JSON.stringify(a)} is accepted and requests ${want.split(" ")[1].replace("http://agent.invalid:8470", "")}`, x.code === 0 && x.stderr.includes(`STUB fetch ${want}`), JSON.stringify(x));
+	}
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nall checks passed");

@@ -107,6 +107,16 @@ async function call(method: string, path: string, body?: unknown) {
 	if (!r.ok) { err(oneLine(`HTTP ${r.status}: ${j?.error ?? JSON.stringify(j)}`)); process.exit(1); }
 	return j;
 }
+// E049: names and ids go into the request path, so they are checked against the agent's own route patterns
+// (main.ts NAME, the submission and plan routes) before any request: a typo with "/" or "?" can no longer reach
+// another route, and a missing argument is a usage error instead of a request for ".../undefined".
+const CONV_RE = /^[a-z0-9][a-z0-9-]{0,40}$/, SUBMISSION_RE = /^\d{1,15}$/, PLAN_RE = /^p-[a-z0-9]{10,40}$/, COUNT_RE = /^\d{1,9}$/;
+function valid(what: string, v: string | undefined, re: RegExp, hint: string): string {
+	if (v !== undefined && re.test(v)) return v;
+	err(oneLine(`cli.ts: ${what} ${v === undefined ? "is missing" : `"${v}" is not valid`} (${hint})`)); process.exit(2);
+}
+const convName = (v: string | undefined) => valid("conversation name", v, CONV_RE, "lower-case letters, digits and dashes, up to 41");
+const count = (what: string, v: string | undefined) => valid(what, v, COUNT_RE, "a whole number");
 const show = (j: any) => { const f = formatShow(j); out(f.stdout); if (f.stderr !== undefined) err(f.stderr); };
 
 async function main(args: string[]) {
@@ -114,7 +124,7 @@ async function main(args: string[]) {
 	const opt = (name: string, d?: string) => { const i = args.indexOf(`--${name}`); if (i < 0) return d; const v = args[i + 1]; args.splice(i, 2); return v; };
 	if (cmd === "status") show(await call("GET", "/api/status"));
 	else if (cmd === "ask") {
-		const conv = opt("conv", "ops")!, wait = Number(opt("wait", "300")), id = opt("id");
+		const conv = convName(opt("conv", "ops")), wait = Number(count("--wait", opt("wait", "300"))), id = opt("id");
 		show(await call("POST", `/api/conversations/${conv}/messages`, { text: args.join(" "), wait_s: wait, ...(id ? { request_id: id } : {}) }));
 	} else if (cmd === "ui") {
 		// Ask for a one-time login code (valid 2 min) and open the console in the default browser. The code
@@ -122,19 +132,22 @@ async function main(args: string[]) {
 		const j = await call("POST", "/api/ui/login-code");
 		execFileSync("/usr/bin/open", [`${URL_BASE}${j.url}`]);
 		out(oneLine(`opened ${URL_BASE}/ in the browser (one-time code, valid ${j.expires_in_s} s)`));
-	} else if (cmd === "sub") { const id = args.shift(); show(await call("GET", `/api/submissions/${id}?wait_s=${opt("wait", "0")}`)); }
+	} else if (cmd === "sub") {
+		const id = valid("submission id", args.shift(), SUBMISSION_RE, "digits"), wait = count("--wait", opt("wait", "0"));
+		show(await call("GET", `/api/submissions/${id}?wait_s=${wait}`));
+	}
 	else if (cmd === "entries") {
-		const conv = opt("conv", "ops")!, after = opt("after", "0"), limit = opt("limit", "50");
+		const conv = convName(opt("conv", "ops")), after = count("--after", opt("after", "0")), limit = count("--limit", opt("limit", "50"));
 		const j = await call("GET", `/api/conversations/${conv}/entries?after=${after}&limit=${limit}`);
 		for (const line of formatEntries(j.entries)) out(line);
 	} else if (cmd === "watch") {
-		const j = await call("GET", `/api/watch?items=${opt("items", "15")}`);
+		const j = await call("GET", `/api/watch?items=${count("--items", opt("items", "15"))}`);
 		for (const line of formatWatch(j)) out(line);
 	} else if (cmd === "approvals") {
 		const j = await call("GET", "/api/approvals");
 		for (const line of formatApprovals(j)) out(line);
 	} else if (cmd === "deny") {
-		const id = args.shift();
+		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
 		out(oneLine(`${j.plan.id}: ${j.plan.status} (${j.plan.summary})`));
 	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | deny PLAN [reason]"); process.exit(2); }
