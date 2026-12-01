@@ -3,10 +3,11 @@
 // The judge is faked (a function, or a fake fetch for ollamaJudge's reply checks), so the truth table, the reply
 // validation and the caching are tested exactly; the real model is exercised by the live first run instead.
 import { decide, groupLines, normalise, ollamaJudge, runSweep, type Judged, type Sweep } from "../src/logsweep.ts";
-import { printableLine, scrubShapes } from "../src/scrub.ts";
-// What the duty runner does to every feed text and status summary before the commit (duties.ts feedText; that file
-// needs the container's SITE_* environment, so tests/duties-test.ts checks the wiring there).
-const feedText = (s: string) => printableLine(scrubShapes(s));
+// The duty runner's own feedText (duties.ts), not a copy (REVIEW-6). duties.ts reads the container's SITE_* environment
+// at import (src/site.ts): made-up documentation values are set first, then it is imported dynamically.
+for (const [k, v] of Object.entries({ SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.11", SITE_AGW: "192.0.2.12", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" }))
+	process.env[k] ??= v;
+const { feedText } = await import("../src/duties.ts");
 // The broker's parser (broker/logsweep.ts), used here only to drive a hostile record through the whole path (F03).
 import { parseJournal } from "../../broker/logsweep.ts";
 
