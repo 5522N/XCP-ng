@@ -31,8 +31,8 @@ command from the repo root. Paths below use:
 **Records:** APPEND every action to `$P/LOG.md` and every state change to `$P/CHANGES.md` (the command is in the
 workspace `CLAUDE.md`).
 
-**This skill's copy:** a local copy lives at `skills/xcp-ng/` in the repo, ignored by git. After editing this file,
-run `\cp -R ~/.claude/skills/xcp-ng skills/` from the repo root. Documents with IP addresses stay out of git: the
+**This skill's copy:** a copy lives at `skills/xcp-ng/` in the repo and is tracked in git (it holds no addresses).
+After editing this file, run `\cp -R ~/.claude/skills/xcp-ng skills/` from the repo root and commit the copy. Documents with IP addresses stay out of git: the
 pre-commit hook (`.githooks/pre-commit`) refuses a staged document, or an HTML page under `docs/` or `blueprints/`,
 that contains one. Keep addresses out of this skill too: they belong in `$P/README.md`.
 
@@ -389,7 +389,8 @@ and run `patch-linux.sh` on it at once (cloud images are weeks old).
 - **Driving them:** `zsh $P/scripts/xo-backup.sh setup | run vm | run metadata | list | restore <vm-uuid>`.
 - **Checking runs:** `xo-api.sh 'backup/logs?fields=jobName,status,start'`. List the jobs and their VM selection
   with `xo-api.sh 'backup-jobs?fields=name,type'` (`backup/jobs/metadata` redirects and lists nothing).
-- **Monitoring:** the agent's backups duty (daily, 07:00 UTC) checks both jobs through the broker's `/v1/backups`.
+- **Monitoring:** the agent's backups duty (daily at 07:00 local time: the container runs on
+  Europe/London, so 07:00 UTC in winter and 06:00 UTC in summer) checks both jobs through the broker's `/v1/backups`.
   `host-health.sh` checks the backup disk and SR space.
 - **Order:** the nightly 01:00 backup runs before the 03:30 patch run, so a patch day always has a fresh backup.
 - **Limits:** these guard against mistakes, bad patches and corruption, **not against losing the host**. There is
