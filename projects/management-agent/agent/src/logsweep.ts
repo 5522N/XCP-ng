@@ -75,7 +75,9 @@ export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups
 	const by = new Map<string, Group>();
 	const exT = new Map<string, string>();
 	for (const s of sweep.sources) {
-		if (s.status !== "ok") continue;
+		// "failed" (broker/logsweep.ts: journalctl exited non-zero, or the read was cut off) still carries the lines it did
+		// read: judge them (REVIEW-2); the VM stays in `down` and is reported as not readable. "unreachable" has none.
+		if (s.status !== "ok" && s.status !== "failed") continue;
 		for (const l of s.lines) {
 			const lineKey = h(`${s.vm}|${l.t}|${l.unit}|${l.msg}`);
 			seenNow[lineKey] = l.t;

@@ -156,6 +156,17 @@ check("F03: feedText keeps ordinary text as it is and shows a control as a visib
 		/GAP: 37 min/.test(q3.summary) && q3.events.filter((e) => /37 min of journal lines .* were not swept/.test(e.text)).length === 1, JSON.stringify({ s: q3.summary, e: q3.events }));
 }
 
+// 4e. REVIEW-2 (E017): a guest whose journalctl printed records and then failed (or whose read was cut off) is
+// "failed", but the lines it did return are still judged and reported; the VM is still listed as not readable.
+{
+	const part: Sweep = { skipped: [], sources: [{ vm: "lab-c", status: "failed", detail: "journalctl exit 1: Failed to iterate through journal: Bad message",
+		lines: [line("Kernel panic - not syncing: Fatal exception", "2026-11-30T21:00:01.000Z", 0, "kernel")] }] };
+	const rp = await runSweep(part, null, judge, { model: "m1", alerts: false, now: Date.parse("2026-11-30T21:05:00Z") });
+	check("REVIEW-2: the lines a failed read did return are still reported, and the VM is still reported as not readable",
+		rp.events.some((e) => /^log lab-c: \[critical priority\] kernel: Kernel panic/.test(e.text)) && rp.events.some((e) => /cannot read the journal of lab-c/.test(e.text)) && !rp.ok,
+		JSON.stringify(rp.events));
+}
+
 // 5. ollamaJudge: reply validation through a fake fetch.
 const groups = g1.groups.filter((g) => g.prio > 2);
 const fakeFetch = (content: unknown, status = 200) => (async () => new Response(JSON.stringify({ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }), { status })) as unknown as typeof fetch;
