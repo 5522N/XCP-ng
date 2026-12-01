@@ -241,6 +241,15 @@ async function within(p: Promise<any>, ms: number) {
 	catch (e: any) { threw = String(e?.message ?? e); check("ssh cap: a folder the program cannot be written to gives 'unavailable', not a throw at start", false, threw); }
 }
 
+// 7. REVIEW-2: the model is told that timeout_s covers connecting too (since F14 the whole call is bounded), so a
+//    first call to a sandbox (daemon start or upload) is not given a few seconds and then reported as timed out.
+{
+	const ext: any = createSandboxTools({ url: "http://broker.invalid", token: "t" }, () => {}, async () => "alice",
+		{ ssh: { key: "k", config: "c", wrapper: "w" }, knownHosts: known, newEnv: () => fakeEnv() as any, trust: async () => {} });
+	const desc = String(JSON.stringify(ext.tools.find((t: any) => t.name === "sandbox_exec")?.parameters ?? {}));
+	check("time limit: the timeout_s description says it includes connecting and asks for 60 s or more on a first call", /connect/i.test(desc) && /60 s/.test(desc), desc.slice(0, 600));
+}
+
 //@@NEXT@@
 
 rmSync(scratch, { recursive: true, force: true }); // the stub ssh, the program and the known_hosts file

@@ -223,7 +223,9 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 			sandbox: str({ description: "sandbox VM name, as sandbox_list shows it" }),
 			command: str({ description: "a bash command line" }),
 			cwd: opt(str({ description: "working directory (default /home/ops)" })),
-			timeout_s: opt(int({ minimum: 1, maximum: 1800, description: "default 120" })),
+			// Since F14 the limit bounds the whole call, connecting included (the first call after a restart probes the
+			// sandbox and checks the daemon; the first call to a new sandbox uploads it), so the model is told so.
+			timeout_s: opt(int({ minimum: 1, maximum: 1800, description: "default 120; includes connecting to the sandbox, so allow 60 s or more for the first call to a sandbox" })),
 		}),
 		execute: async (a: any, api: any, context: any) => {
 			const owner = await ownerOf(api?.conversationId);
