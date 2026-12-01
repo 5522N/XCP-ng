@@ -428,7 +428,8 @@ figures are in brackets.
   [`broker/autopilot.ts`](../projects/management-agent/broker/autopilot.ts), their self-tests
   ([`guard-selftest.ts`](../projects/management-agent/broker/guard-selftest.ts),
   [`autopilot-selftest.ts`](../projects/management-agent/broker/autopilot-selftest.ts)),
-  [`remediation.json`](../projects/management-agent/remediation.json),
+  [`remediation.example.json`](../projects/management-agent/remediation.example.json) (the template; the live
+  `remediation.json` names this site's VMs and is local only, never committed),
   [`vm-contain.sh`](../projects/xcpng-migration/scripts/vm-contain.sh),
   [`runbook.sh`](../projects/xcpng-migration/scripts/runbook.sh),
   [`guard-ctl.sh`](../projects/xcpng-migration/scripts/guard-ctl.sh),
@@ -645,7 +646,7 @@ entry with a new correction entry, never by editing history.
 | [`../projects/management-agent/broker/guard.ts`](../projects/management-agent/broker/guard.ts) | Emergency containment rules and modes |
 | [`../projects/management-agent/broker/autopilot.ts`](../projects/management-agent/broker/autopilot.ts) | Routine fixes, limits, breaker |
 | [`../projects/management-agent/broker/local.vmh000.agent-broker.plist`](../projects/management-agent/broker/local.vmh000.agent-broker.plist) | Broker service definition |
-| [`../projects/management-agent/remediation.json`](../projects/management-agent/remediation.json) | What the autopilot may touch |
+| [`../projects/management-agent/remediation.example.json`](../projects/management-agent/remediation.example.json) | What the autopilot may touch: the template (the live `remediation.json` is local only, git-ignored) |
 | [`../projects/management-agent/agent/src/main.ts`](../projects/management-agent/agent/src/main.ts) | Harness, model, API, named conversations, triage |
 | [`../projects/management-agent/agent/src/skills.ts`](../projects/management-agent/agent/src/skills.ts) | Read tools and the standing instructions |
 | [`../projects/management-agent/agent/src/writes.ts`](../projects/management-agent/agent/src/writes.ts) | Change tools that park on approval |
