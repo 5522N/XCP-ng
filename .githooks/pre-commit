@@ -325,7 +325,7 @@ def all_versions(root: str) -> list[tuple[str, list[tuple[str, bytes]]]]:
         if p in index and index[p] != head.get(p):
             versions.append(("index", git("cat-file", "blob", index[p])))
         full = os.path.join(root, p)
-        if os.path.isfile(full) and not os.path.islink(full):
+        if os.path.isfile(full):   # follows a symlink to its target, as the working-copy audit always did
             with open(full, "rb") as f:
                 wc = f.read()
             if all(wc != d for _, d in versions):
