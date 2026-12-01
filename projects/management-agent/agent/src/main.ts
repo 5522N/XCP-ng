@@ -297,7 +297,9 @@ const mcp = createMcp({
 const TRIAGE_STATE = "/data/triage-state.json";
 const TRIAGE_WAIT_S = 15 * 60;
 let triageBusy = false;
-type TriageState = { lastAt: string; seen: Record<string, string> };
+// cursor: the Watch-feed item the last plan stopped at (E060); lastAt: its time, used when that item is gone.
+type TriageCursor = { at: string; duty: string; text: string };
+type TriageState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor };
 /** The state file's text as a state, or undefined when it is not one (empty, truncated, or the wrong shape: E059). */
 function parseTriageState(raw: string): TriageState | undefined {
 	let v: any;
@@ -305,7 +307,10 @@ function parseTriageState(raw: string): TriageState | undefined {
 	if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
 	if (typeof v.lastAt !== "string" || !Number.isFinite(Date.parse(v.lastAt))) return undefined;
 	if (!v.seen || typeof v.seen !== "object" || Array.isArray(v.seen) || !Object.values(v.seen).every((x) => typeof x === "string")) return undefined;
-	return { lastAt: v.lastAt, seen: v.seen };
+	const st: TriageState = { lastAt: v.lastAt, seen: v.seen };
+	const c = v.cursor;
+	if (c && typeof c === "object" && typeof c.at === "string" && typeof c.duty === "string" && typeof c.text === "string") st.cursor = { at: c.at, duty: c.duty, text: c.text };
+	return st;
 }
 /** Write the state through a temporary file and a rename (atomic on one file system), so a killed container or a
  *  full volume leaves the old file or the new one, never a truncated one (E059). */
@@ -322,10 +327,17 @@ const TRIAGE_BATCH = 8;
 function triagePlan(items: any[], st: TriageState, now: number) {
 	const seen: Record<string, string> = {};
 	for (const [k, at] of Object.entries(st.seen)) if (!(Date.parse(at) < now - 6 * 3600_000)) seen[k] = at;
-	// ">=", not ">": all events of one duty run carry the same stamp, so an alert left waiting can share its stamp with
-	// the last one taken. The ones already investigated are recognised by their text in `seen` (as before, the same
-	// text is not investigated twice within 6 hours).
-	const fresh = items.filter((i) => typeof i?.at === "string" && i.at >= st.lastAt && i.duty !== "triage" && i.level === "alert");
+	// Where to start (E060): just after the feed item the last plan stopped at, found again by its identity. The feed is
+	// appended in commit order, but a duty stamps its items BEFORE it awaits its notifications and commits (duties.ts),
+	// so stamp order can differ from feed order, and a time cursor skipped an alert that was committed after a later-
+	// stamped one. Only when that item has been trimmed from the feed (it keeps 300) does the time cursor decide:
+	// ">=", not ">", because all events of one duty run carry the same stamp. Alerts already investigated are
+	// recognised by their text in `seen` (as before, the same text is not investigated twice within 6 hours).
+	const c = st.cursor;
+	let from = -1;
+	if (c) for (let k = items.length - 1; k >= 0; k--) if (items[k]?.at === c.at && items[k]?.duty === c.duty && items[k]?.text === c.text) { from = k; break; }
+	const scan = from >= 0 ? items.slice(from + 1) : items.filter((i) => typeof i?.at === "string" && i.at >= st.lastAt);
+	const fresh = scan.filter((i) => typeof i?.at === "string" && i.duty !== "triage" && i.level === "alert");
 	const todo: any[] = [];
 	const left: any[] = [];
 	for (const i of fresh) {
@@ -333,9 +345,12 @@ function triagePlan(items: any[], st: TriageState, now: number) {
 		(todo.length < TRIAGE_BATCH ? todo : left).push(i);
 	}
 	for (const i of todo) seen[i.text] = i.at;
-	// The cursor never moves past an alert left waiting; otherwise past everything looked at.
-	const lastAt = left.length ? left.map((i) => i.at).sort()[0] : fresh.length ? fresh.at(-1).at : st.lastAt;
-	const next: TriageState = { ...st, lastAt, seen };
+	// The cursor never moves past an alert left waiting (it stops at the last alert taken, which comes before them in
+	// the feed); otherwise it moves past everything looked at. lastAt, the fallback, is kept no later than any of them.
+	const stop = left.length ? todo.at(-1) : scan.at(-1);
+	const cursor: TriageCursor | undefined = stop && typeof stop.at === "string" ? { at: stop.at, duty: String(stop.duty), text: String(stop.text) } : st.cursor;
+	const lastAt = [cursor?.at ?? st.lastAt, ...left.map((i) => i.at)].sort()[0];
+	const next: TriageState = { ...st, lastAt, seen, ...(cursor ? { cursor } : {}) };
 	return { todo, waiting: left.length, next, changed: JSON.stringify(next) !== JSON.stringify(st) };
 }
 /** Read the state. A missing file is a first start: a fresh state, saved at once. A file that cannot be read or is
