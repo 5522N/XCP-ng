@@ -145,19 +145,14 @@ const SHAPES: [RegExp, string][] = [
 // PEM private keys (any type), including JSON-escaped newlines. Until 2026-12-01 this was one regular expression with a
 // lazy scan from every BEGIN header to the next END marker: with no END marker, every header scanned to the end of the
 // text, so megabytes of headers from a guest held the event loop for seconds to minutes (F05). redactPem() makes one
-// pass instead. `cut` says the text was cut short on that side, so a key can straddle the cut: a BEGIN with no END
-// after it in a head-cut text is redacted to the end, and an END with no BEGIN before it in a tail-cut text is
-// redacted from the start (an uncut text keeps the old behaviour: an unmatched header is left alone).
+// pass instead. `cut.head` says the text was cut short at its end, so a key can straddle the cut: a BEGIN with no END
+// after it is then redacted to the end (an uncut text keeps the old behaviour: an unmatched header is left alone).
+// (Tail cuts no longer reach here: scrubCut scrubs the whole text for them, see REVIEW-1.)
 const PEM_BEGIN = new RegExp(`-----BEGIN [A-Z ]*${PK}-----`, "g");
 const PEM_END = new RegExp(`-----END [A-Z ]*${PK}-----`, "g");
 const PEM_REDACTED = "[REDACTED:private-key]";
-export function redactPem(t: string, cut: { head?: boolean; tail?: boolean } = {}): string {
+export function redactPem(t: string, cut: { head?: boolean } = {}): string {
 	let out = "", pos = 0;
-	if (cut.tail) {
-		PEM_END.lastIndex = 0; const e = PEM_END.exec(t);
-		PEM_BEGIN.lastIndex = 0; const b = PEM_BEGIN.exec(t);
-		if (e && (!b || e.index < b.index)) { out = PEM_REDACTED; pos = e.index + e[0].length; }
-	}
 	for (;;) {
 		PEM_BEGIN.lastIndex = pos;
 		const b = PEM_BEGIN.exec(t);
@@ -184,17 +179,25 @@ export function redactPem(t: string, cut: { head?: boolean; tail?: boolean } = {
  *  than what is kept, the margin grows (x4) and the piece is scrubbed again, up to the whole text.
  *  Residual: the "comfortably longer" bound (4 x (1024 + longest known value)) is a judgement, not a proof. */
 export function scrubCut(text: string, keep: number, side: "head" | "tail", known: Known[] = KNOWN): string {
+	// REVIEW-1 (review of 2026-12-01): a piece cut at its START can begin inside a secret JSON value whose field name lies
+	// outside the piece, and nothing in the piece can tell that it starts inside a string. So for a tail cut the whole
+	// text is scrubbed and then cut, as before F05; the patterns are linear now and run()'s maxBuffer bounds the text
+	// (measured by the reviewer: 34 / 134 / 269 ms at 4 / 16 / 32 MiB). Only the short stderr details cut from the tail.
+	if (side === "tail") return scrub(text, known).slice(-keep);
 	const longest = known.reduce((n, k) => Math.max(n, JSON.stringify(k.value).length), 0);
 	const edge = 1024 + longest;
 	for (let margin = 16 * 1024; ; margin *= 4) {
 		const piece = side === "head" ? text.slice(0, keep + margin) : text.slice(-(keep + margin));
 		const cut = piece.length < text.length;
-		const s = scrub(piece, known, cut ? (side === "head" ? { head: true } : { tail: true }) : {});
-		if (!cut || s.length >= keep + 4 * edge) return side === "head" ? s.slice(0, keep) : s.slice(-keep);
+		const s = scrub(piece, known, cut ? { head: true } : {});
+		if (!cut || s.length >= keep + 4 * edge) return s.slice(0, keep);
 	}
 }
-/** `cut` is only for scrubCut(): which side of the text was cut short (see redactPem). */
-export function scrub(text: string, known: Known[] = KNOWN, cut: { head?: boolean; tail?: boolean } = {}): string {
+// REVIEW-1: in a head-cut piece, a secret-named JSON string still open at the end (its value runs past the cut, so the
+// field pattern above, which needs the closing quote, cannot match) is redacted to the end, as redactPem does for a key.
+const OPEN_SECRET_FIELD_AT_END = /"([^"\\]{0,80}(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]{0,80})"\s*:\s*"(?:[^"\\]|\\.)*$/i;
+/** `cut.head` is only for scrubCut(): the text was cut short at its end (see redactPem and OPEN_SECRET_FIELD_AT_END). */
+export function scrub(text: string, known: Known[] = KNOWN, cut: { head?: boolean } = {}): string {
 	let t = text;
 	for (const k of known) {
 		// The raw value and its JSON-escaped form (a value with quotes or backslashes is stored escaped).
@@ -204,6 +207,7 @@ export function scrub(text: string, known: Known[] = KNOWN, cut: { head?: boolea
 	}
 	t = redactPem(t, cut);
 	for (const [re, rep] of SHAPES) t = t.replace(re, rep);
+	if (cut.head) t = t.replace(OPEN_SECRET_FIELD_AT_END, '"$1":"[REDACTED]');
 	return t;
 }
 
@@ -732,7 +736,8 @@ function autopilotDeps() {
 		failedUnits: async (v: KrVm, units: string[]) => {
 			const { args } = failedUnitsLogin(v);
 			// Unit names were checked against a strict pattern; they go in as single-quoted words.
-			const r = await run("/usr/bin/ssh", args, { input: units.map((u) => `[ "$(systemctl is-failed '${u}')" = failed ] && echo '${u}'`).join("\n") + "\ntrue\n", timeoutMs: 30_000 });
+			// 1 MiB (REVIEW-1): the output is unit names, and its stderr is now scrubbed whole before it is cut.
+			const r = await run("/usr/bin/ssh", args, { input: units.map((u) => `[ "$(systemctl is-failed '${u}')" = failed ] && echo '${u}'`).join("\n") + "\ntrue\n", timeoutMs: 30_000, maxBuffer: 1024 * 1024 });
 			return failedUnitsFrom(r);
 		},
 		backupState: async () => {
@@ -1035,6 +1040,13 @@ async function selftest(): Promise<number> {
 		const shrink = pem.repeat(Math.ceil(40_000 / pem.length)), at = 12_000 + 16 * 1024 - 5;
 		const slid = (shrink + "q".repeat(100_000)).slice(0, at) + PLANT + "w".repeat(60_000);
 		check("F05: a value at the edge of the first cut does not slide into the kept part after redactions", !leaks(scrubCut(slid, 12_000, "head", fakeKnown)) && scrubCut(slid, 12_000, "head", fakeKnown) === scrub(slid, fakeKnown).slice(0, 12_000));
+		// REVIEW-1: a secret-named JSON field whose value is longer than the margin used to be cut inside its value (no
+		// closing quote in a head piece, no field name in a tail piece), so the shape pattern missed it.
+		const longVal = "Zq".repeat(8500);
+		const jHead0 = '"password":"' + longVal + '"', jHead = "x".repeat(11_980) + jHead0, jTail = "y".repeat(500) + jHead0 + "x".repeat(150);
+		const zq = (s: string) => s.includes("ZqZqZq");
+		check("REVIEW-1: a long secret JSON value cut by a head cut does not survive", !zq(scrubCut(jHead0, 12_000, "head", fakeKnown)) && !zq(scrubCut(jHead, 12_000, "head", fakeKnown)));
+		check("REVIEW-1: a long secret JSON value cut by a tail cut does not survive", !zq(scrubCut(jTail, 200, "tail", fakeKnown)) && scrubCut(jTail, 200, "tail", fakeKnown) === scrub(jTail, fakeKnown).slice(-200));
 	}
 
 	// 2. End to end: a server on a random port whose /v1/log reads a test file full of planted secrets,
