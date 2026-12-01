@@ -273,6 +273,8 @@ export function createGuard(d: GuardDeps) {
 	let running = false;
 	let incompleteRun = 0; // incomplete host samples in a row (in memory): the owner is told at the fourth
 	let saveError: string | undefined; // the last failed state write (in memory: it could not be saved), see E103
+	let gwAddr: Record<string, string> = {}; // agent-gw's own address per interface, from its last good read
+	let lastTick: string | undefined, sourceErrors: string[] = []; // the last tick whose rules ran, and what failed in it
 
 	/** Scope and whether the guard may act on this VM for this rule. */
 	function decide(c: GuardConfig, uuid: string | undefined, rule: Finding["rule"]): { mode: Mode | "alert"; why?: string } {
@@ -325,26 +327,39 @@ export function createGuard(d: GuardDeps) {
 			// agent-gw for the whole time off in one batch (events older than 6 minutes are thrown away anyway).
 			if (!c.enabled) { st.gwSince = Math.floor(now() / 1000); return; }
 			const t = now();
-			if (t - invAt > 5 * MIN) { inv = parseInventory(await d.dom0(INVENTORY_SCRIPT)); invAt = t; }
-			// An incomplete sample (cut short, or no storage reading) is dropped: the rules then simply see a gap.
-			const sample = parseHostSample(await d.dom0(SAMPLE_SCRIPT), t);
-			if (sample.incomplete) {
-				st.incompleteSamples = (st.incompleteSamples ?? 0) + 1;
-				// Dropping samples must never be silent for long: without them G2-G4 see nothing.
-				if (++incompleteRun === 4) await d.notify("vmh000 guard", "host samples from dom0 are incomplete (4 in a row): floods and storage fill are not being checked").catch(() => {});
-			} else { incompleteRun = 0; samples.push(sample); }
+			// E016: every source is read in its own try. One that fails is recorded (and counted in errors, so the
+			// owner and the agent's guard duty still hear of it), but the rules still run on what the others gave:
+			// agent-gw down must not switch off the flood and storage rules, which need dom0 only, and the reverse.
+			const failed: string[] = [];
+			const why = (e: any) => String(e?.message ?? e).slice(0, 200);
+			// A failed inventory refresh keeps the last good inventory and is retried on the next tick.
+			if (t - invAt > 5 * MIN) { try { inv = parseInventory(await d.dom0(INVENTORY_SCRIPT)); invAt = t; } catch (e) { failed.push(`dom0 inventory: ${why(e)}`); } }
+			try {
+				// An incomplete sample (cut short, or no storage reading) is dropped: the rules then simply see a gap.
+				const sample = parseHostSample(await d.dom0(SAMPLE_SCRIPT), t);
+				if (sample.incomplete) {
+					st.incompleteSamples = (st.incompleteSamples ?? 0) + 1;
+					// Dropping samples must never be silent for long: without them G2-G4 see nothing.
+					if (++incompleteRun === 4) await d.notify("vmh000 guard", "host samples from dom0 are incomplete (4 in a row): floods and storage fill are not being checked").catch(() => {});
+				} else { incompleteRun = 0; samples.push(sample); }
+			} catch (e) { failed.push(`dom0 sample: ${why(e)}`); }
 			while (samples.length && samples[0].at < t - 16 * MIN) samples.shift();
-			const since = st.gwSince;
-			const gwText = await d.gwLog(since);
-			const gwAddr: Record<string, string> = {};
-			for (const m of gwText.matchAll(/^ADDR\|(\S+)\|(\d+\.\d+\.\d+\.\d+)$/gm)) gwAddr[m[1]] = m[2];
-			const gw = parseGwLog(gwText);
-			// Count only events newer than the newest one already counted (full precision). journalctl is asked by
-			// whole seconds, so the lines of the cursor's own second come back on every tick.
-			const seenUpTo = st.gwLast ?? since * 1000;
-			let newest = seenUpTo;
-			for (const e of gw) { if (e.at > seenUpTo) { events.push(e); if (e.at > newest) newest = e.at; } }
-			if (newest > seenUpTo) { st.gwLast = newest; st.gwSince = Math.floor(newest / 1000); }
+			try {
+				const since = st.gwSince;
+				const gwText = await d.gwLog(since);
+				// The gateway's own addresses are kept from the last good read: without them a scan of the gateway
+				// (G5) would be counted as private destinations (G1) while agent-gw cannot be read.
+				const addr: Record<string, string> = {};
+				for (const m of gwText.matchAll(/^ADDR\|(\S+)\|(\d+\.\d+\.\d+\.\d+)$/gm)) addr[m[1]] = m[2];
+				if (Object.keys(addr).length) gwAddr = addr;
+				const gw = parseGwLog(gwText);
+				// Count only events newer than the newest one already counted (full precision). journalctl is asked by
+				// whole seconds, so the lines of the cursor's own second come back on every tick.
+				const seenUpTo = st.gwLast ?? since * 1000;
+				let newest = seenUpTo;
+				for (const e of gw) { if (e.at > seenUpTo) { events.push(e); if (e.at > newest) newest = e.at; } }
+				if (newest > seenUpTo) { st.gwLast = newest; st.gwSince = Math.floor(newest / 1000); }
+			} catch (e) { failed.push(`agent-gw: ${why(e)}`); }
 			while (events.length && events[0].at < t - 6 * MIN) events.shift();
 			const holds: Record<string, string> = readJson<any>(holdFile, { vms: {} }).vms ?? {};
 			const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
@@ -398,8 +413,17 @@ export function createGuard(d: GuardDeps) {
 				}
 			}
 			st.findings = st.findings.slice(-200);
-			await maybeSwitch(c);
-			st.lastRun = new Date(t).toISOString(); st.errors = 0; st.lastError = undefined;
+			lastTick = new Date(t).toISOString(); sourceErrors = failed;
+			if (failed.length) {
+				// The rules ran on what could be read, but this is not a successful tick: it does not count as an
+				// observed tick for the switch to act (maybeSwitch is skipped), and last_run keeps meaning "the last
+				// tick where every source answered".
+				st.errors++; st.lastError = failed.join("; ").slice(0, 300);
+				if (st.errors === 4) await d.notify("vmh000 guard", `the guard cannot read part of the host: ${st.lastError}`.slice(0, 240)).catch(() => {});
+			} else {
+				await maybeSwitch(c);
+				st.lastRun = new Date(t).toISOString(); st.errors = 0; st.lastError = undefined;
+			}
 		} catch (e: any) {
 			st.errors++; st.lastError = String(e?.message ?? e).slice(0, 300);
 			if (st.errors === 4) await d.notify("vmh000 guard", `the guard cannot sample the host: ${st.lastError}`.slice(0, 240)).catch(() => {});
@@ -427,7 +451,7 @@ export function createGuard(d: GuardDeps) {
 	}
 	function status() {
 		const c = config();
-		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
+		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, last_tick: lastTick, source_errors: sourceErrors, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
 			samples: samples.length, events_5min: events.filter((e) => e.at > now() - 5 * MIN).length,
 			findings: st.findings.slice(-50).reverse() };
 	}

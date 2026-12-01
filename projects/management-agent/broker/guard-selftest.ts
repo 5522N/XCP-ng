@@ -199,5 +199,27 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		now += 30_000; await g.tick();
 		const offSince = JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8")).gwSince;
 		check("guard loop: a tick while switched off moves the gateway cursor to now", offSince === Math.floor(now / 1000), `gwSince ${offSince}, now ${Math.floor(now / 1000)}`);
+		// E016/F12: each source stands alone. agent-gw unreachable must not switch off the dom0 rules (G2-G4), and a
+		// failed dom0 sample must not switch off the gateway rules (G1/G5). The failure still counts in errors (the
+		// agent's guard duty alerts at 4) and such a tick is not an observed tick for the switch to act.
+		rmSync(join(dir, "guard-state.json")); contained = []; notes = []; gwText = ""; tx = 0;
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		const realGw = deps.gwLog;
+		deps.gwLog = async () => { throw new Error("agent-gw: connection refused"); };
+		g = createGuard(deps);
+		for (let i = 0; i < 6; i++) { tx = i * 30 * 80 * 2 ** 20; now += 30_000; await g.tick(); }
+		const sGw = g.status() as any;
+		check("guard loop: agent-gw unreachable: a flood (G2) is still found and contained", contained.includes("lan-vm") && sGw.findings.some((f: any) => f.rule === "G2" && f.vm === "lan-vm"), JSON.stringify({ contained, errors: sGw.errors, last_error: sGw.last_error }));
+		check("guard loop: agent-gw unreachable is still counted as an error and named", sGw.errors === 6 && /agent-gw/.test(String(sGw.last_error)) && notes.filter((n) => /cannot/.test(n)).length === 1, JSON.stringify({ errors: sGw.errors, last_error: sGw.last_error, notes }));
+		deps.gwLog = realGw;
+		rmSync(join(dir, "guard-state.json")); contained = []; tx = 0;
+		cfg({ sandboxes: "act", others: "act", act_from: { sandboxes: "2000-01-01" } });
+		deps.dom0 = async (s: string) => { if (s.includes("vm-list")) return fullDom0(s); throw new Error("dom0: timed out"); };
+		gwText = probe; now = (T0 + 30) * 1000;
+		g = createGuard(deps); await g.tick();
+		const sD0 = g.status() as any;
+		check("guard loop: a failed dom0 sample does not stop the gateway rules (G1 still contains)", contained.includes("sbx-a") && sD0.errors === 1 && /sample/.test(String(sD0.last_error)), JSON.stringify({ contained, errors: sD0.errors, last_error: sD0.last_error }));
+		check("guard loop: a tick with a failed source is not an observed tick", sD0.observed?.sandboxes === undefined || sD0.observed.sandboxes.ticks === 0, JSON.stringify(sD0.observed));
+		deps.dom0 = fullDom0; gwText = "";
 	} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
 }
