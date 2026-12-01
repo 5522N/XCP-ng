@@ -15,7 +15,7 @@
 //   inspector, x or Space ticks the row, / focuses the search, Esc in the search clears it.
 
 import { $, $$, h, api, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks } from "./core.js";
-import { fleet, loadFleet, ISSUES, summaryTotal } from "./model.js";
+import { fleet, loadFleet, ISSUES, summaryTotal, SUMMARY_NOTE } from "./model.js";
 
 // ---- view state --------------------------------------------------------------------------------------------------
 const POWER = { all: "all", running: "running", halted: "off" };
@@ -117,7 +117,9 @@ function patchCell(r) {
 	if (r.kernelBehind) out.push(mk("K", "warn", `Kernel behind: running ${r.eff?.os?.kernel_running ?? "?"}, installed ${r.eff?.os?.kernel_installed ?? "?"}`));
 	const m = r.monthly?.result && MONTHLY[r.monthly.result];
 	if (m) out.push(mk(m[0], m[1], `Monthly patch run ${r.monthly.month ?? ""}: ${r.monthly.result}${r.monthly.detail ? ` (${r.monthly.detail})` : ""}`));
-	if (r.issues.includes("stale")) out.push(mk("stale", "dim", `Collected ${ago(r.eff?.collected_at)}`));
+	// A skipped VM (not running) shows its last good figures marked "skipped", never "stale": nothing could be collected.
+	if (r.inv.status === "skipped") out.push(mk("skipped", "dim", `${r.inv.skipped_why ?? "skipped"}; figures from the last good collection, ${ago(r.eff?.collected_at)}`));
+	else if (r.issues.includes("stale")) out.push(mk("stale", "dim", `Collected ${ago(r.eff?.collected_at)}`));
 	return out;
 }
 function unitsCell(r) {
@@ -219,7 +221,8 @@ export async function refreshInventory(name, btn, out) {
 		setTimeout(() => { renderFleet().catch(() => {}); }, 30_000); setTimeout(() => { renderFleet().catch(() => {}); }, 90_000);
 	} catch (e) {
 		out.className = "hint err";
-		out.textContent = e.status === 409 ? `Already collecting: ${e.message}` : e.status === 429 ? `Collected under 2 minutes ago: ${e.message}` : `Not started: ${e.message}`;
+		out.textContent = e.status === 409 ? `Already collecting: ${e.message}` : e.status === 429 ? `Collected under 2 minutes ago: ${e.message}`
+			: e.status === 404 ? `No such VM: ${e.message}` : e.status === 400 ? `Not accepted: ${e.message}` : `Not started: ${e.message}`;
 	} finally { if (btn) setTimeout(() => { btn.disabled = false; }, 3000); }
 }
 
@@ -237,7 +240,7 @@ function paintStrip() {
 		const k = b.dataset.issue, d = ISSUES[k], n = fleet.rows.filter((r) => r.issues.includes(k)).length, tot = summaryTotal(k), on = fv.issue === k;
 		b.className = `ctr${n ? (k === "stale" ? " warn" : " bad") : ""}${on ? " on" : ""}`;
 		b.setAttribute("aria-pressed", on ? "true" : "false");
-		b.title = `${d.hint}${tot !== null && tot !== undefined ? ` (inventory summary: ${tot})` : ""}. Click to ${on ? "clear the filter" : "show only these"}.`;
+		b.title = `${d.hint}${tot !== null && tot !== undefined ? ` (${SUMMARY_NOTE}: ${tot} VMs)` : ""}. Click to ${on ? "clear the filter" : "show only these"}.`;
 		b.firstChild.textContent = String(n);
 	}
 	const s = fleet.inventory?.summary, info = strip.querySelector(".ctr-info");
@@ -306,6 +309,7 @@ export function paint() {
 	$("#fleet-updated").textContent = `${filtered ? `${shown} of ` : ""}${plural(fleet.rows.length, "vm")} · inventory ${inv?.generated_at ? `${fmtDate(inv.generated_at).slice(5)} (${ago(inv.generated_at)})` : "not collected yet"}${inv?.running ? " · collecting now" : inv?.next_run ? ` · next ${fmtDate(inv.next_run).slice(11)}` : ""} · xo ${new Date(fleet.loadedAt).toLocaleTimeString("en-GB")}`;
 	const note = $("#fleet-note");
 	note.hidden = Boolean(inv && !fleet.error);
+	if (!note.hidden) note.className = "callout note inv-note"; // (a failed VM-list load turns it into an error callout: undo that)
 	if (!note.hidden) note.replaceChildren(h("span", { class: "label", text: "inventory" }), h("div", { text: fleet.error ? `The inventory did not load (${fleet.error}). Power, address and tags still come from Xen Orchestra; patch and unit columns show — until it does.` : "No inventory yet: patch and unit columns show — until the broker's first collection (every 6 h)." }));
 }
 
@@ -348,6 +352,8 @@ export function setOpen(name) {
 	ui.open = name; if (name) ui.cursor = name; paint();
 	if (name) ui.rowEls.get(`v:${name}`)?.scrollIntoView({ block: "nearest" });
 }
+/** Has the fleet table been built (skeleton and at least one paint)? */
+export const fleetReady = () => ui.built && fleet.loadedAt > 0;
 export function focusCursorRow() { if (ui.cursor) ui.rowEls.get(`v:${ui.cursor}`)?.focus({ preventScroll: true }); }
 
 /** Load the data and paint. Keeps the scroll position of the table (the reconcile keeps nodes; this is a guard for

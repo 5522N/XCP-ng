@@ -28,8 +28,9 @@
   fi
   while IFS= read -r line || [[ -n $line ]]; do
     [[ $line =~ '^[[:space:]]*(#|$)' ]] && continue          # comment or blank line
-    if [[ ! $line =~ '^(AGENT_(MODEL|LOGSWEEP)[A-Z0-9_]*)=(.*)$' ]]; then
-      print -u2 "model.sh: malformed line in $f (want AGENT_MODEL...=value or AGENT_LOGSWEEP...=value): ${line[1,60]}"
+    # Keys: AGENT_MODEL*, AGENT_LOGSWEEP* and (phase 9) AGENT_INVENTORY*; any other line is refused.
+    if [[ ! $line =~ '^(AGENT_(MODEL|LOGSWEEP|INVENTORY)[A-Z0-9_]*)=(.*)$' ]]; then
+      print -u2 "model.sh: malformed line in $f (want AGENT_MODEL...=value, AGENT_LOGSWEEP...=value or AGENT_INVENTORY...=value): ${line[1,60]}"
       return 1
     fi
     k=$match[1] v=$match[3]
@@ -43,6 +44,7 @@
   [[ -n ${AGENT_MODEL_CONTEXT-} ]] || typeset -g AGENT_MODEL_CONTEXT=65536
   [[ -n ${AGENT_MODEL_MAX_TOKENS-} ]] || typeset -g AGENT_MODEL_MAX_TOKENS=8192
   [[ -n ${AGENT_LOGSWEEP_ALERTS-} ]] || typeset -g AGENT_LOGSWEEP_ALERTS=0
+  [[ -n ${AGENT_INVENTORY_ALERTS-} ]] || typeset -g AGENT_INVENTORY_ALERTS=0
 
   # An Ollama model name: name[:tag], optionally namespace/name; letters, digits, . _ - only.
   if [[ ! ${AGENT_MODEL-} =~ '^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)?(:[A-Za-z0-9._-]+)?$' ]]; then
@@ -63,6 +65,11 @@
   # Log sweep findings as alerts (1) or Watch-feed info only (0, observe mode: the default).
   if [[ $AGENT_LOGSWEEP_ALERTS != [01] ]]; then
     print -u2 "model.sh: AGENT_LOGSWEEP_ALERTS in $f must be 0 or 1: '$AGENT_LOGSWEEP_ALERTS'"
+    return 1
+  fi
+  # Inventory duty findings (phase 9) as alerts (1) or Watch-feed info only (0, observe mode: the default).
+  if [[ $AGENT_INVENTORY_ALERTS != [01] ]]; then
+    print -u2 "model.sh: AGENT_INVENTORY_ALERTS in $f must be 0 or 1: '$AGENT_INVENTORY_ALERTS'"
     return 1
   fi
   return 0

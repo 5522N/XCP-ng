@@ -13,7 +13,7 @@ import { createServer } from "node:http";
 import { readFileSync, existsSync, statSync } from "node:fs";
 import { dirname, join, normalize, extname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mockApi, onEvent, transcript } from "./mock-api.js";
+import { mockApi, onEvent, transcriptOf } from "./mock-api.js";
 
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
@@ -34,8 +34,9 @@ createServer(async (req, res) => {
 		const stream = p.match(/^\/api\/conversations\/[^/]+\/stream$/);
 		if (stream) {
 			res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store", ...SECURITY_HEADERS });
-			const send = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
-			send("entries", transcript); send("live", { busy: false });
+			const conv = decodeURIComponent(p.split("/")[3]);
+			const send = (type, data, c = conv) => { if (c === conv) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`); };
+			send("entries", transcriptOf(conv)); send("live", { busy: false });
 			const off = onEvent(send); req.on("close", off);
 			return;
 		}

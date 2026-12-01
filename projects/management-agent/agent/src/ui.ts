@@ -10,7 +10,11 @@
 //   Static      /, /app.js, /app.css, /intersect/*.css, /fonts/*.ttf from web/ (whitelisted names only),
 //               with a strict Content-Security-Policy: the page loads nothing from outside the agent.
 //   Views       GET /api/view/<verb> proxies the broker's read verbs (vms, host, srs, networks, health,
-//               backups, patch-status, log, lock), scrubbed again on the way out.
+//               backups, patch-status, log, lock; phase 9: inventory, guard, autopilot, sandboxes, and per VM with
+//               ?name=: vm, vm-inventory, vm-stats, vm-activity), scrubbed again on the way out. vm-activity adds the
+//               agent's own Watch-feed items that name the VM (mergeActivity below).
+//   Inventory   (phase 9) POST /api/inventory/refresh {"vm"?} asks the broker for a fresh inventory collection
+//               (read-only on the guests, so no plan or approval); its 409 (one running) and 429 (too soon) pass through.
 //   Stream      GET /api/conversations/<name>/stream?after=<entryId> is a Server-Sent Events stream fed by
 //               pi-durable's conversation.watch(): new transcript entries and a summary of the live run
 //               (busy, partial answer, running tools, why a run failed).
@@ -44,11 +48,69 @@ const SECURITY_HEADERS = {
 	"content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 	"x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-frame-options": "DENY",
 };
-const STATIC = /^\/(app\.js|app\.css|login\.html|passkeys\.js|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
+// Phase 9: the console is split into ES modules at web/'s root (app.js, core.js, fleet.js ...), so any lower-case root
+// .js name is served; still only names of letters, digits and "-" (no dots, slashes or "..": sendFile also checks the path).
+// Every file matched here (each root .js included) is served WITHOUT sign-in (handle() runs before any session check, so
+// the login page can load): never put anything secret or site-specific in web/; data reaches the page only through /api/.
+// The 3D tab (phase 9, web/scene3d*.js, also root modules) adds exactly two more kinds of file: its stylesheet and the two
+// vendored three.js files (MIT, web/vendor/, loaded only when the 3D tab is first opened). Named one by one: nothing
+// else under vendor/ is served.
+const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|scene3d\.css|vendor\/three\.(?:core|module)\.min\.js|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
 // Passkey ceremonies are relayed to the broker unchanged: the broker issues the challenges, verifies the
 // responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
 const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);
-const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock"]);
+const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock",
+	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes"]);
+/** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
+ *  list (404 for an unknown VM); the agent only refuses names that could change the path. */
+const VM_VIEWS: Record<string, (encoded: string) => string> = {
+	vm: (n) => `vms/${n}`,
+	"vm-inventory": (n) => `vms/${n}/inventory`,
+	"vm-stats": (n) => `vms/${n}/stats`,
+	"vm-activity": (n) => `vms/${n}/activity`,
+};
+/** How many of the agent's own Watch-feed items vm-activity adds (newest first). */
+const ACTIVITY_WATCH_MAX = 15;
+
+/** A VM name the console may pass on: non-empty, at most 200 characters, no "/", and not "." or ".." (review fix 5:
+ *  encodeURIComponent leaves those unchanged, so vm-inventory?name=.. became /v1/vms/../inventory, which the URL parser
+ *  resolves to /v1/inventory). The name is put into a broker path, encoded. */
+export function validVmName(name: unknown): name is string {
+	return typeof name === "string" && name.length > 0 && name.length <= 200 && !name.includes("/") && name !== "." && name !== "..";
+}
+
+/** The broker path for a console view, or why it is refused. `verb` must already be in VIEW_VERBS. Exported for tests. */
+export function viewPath(verb: string, params: URLSearchParams): { path: string } | { error: string } {
+	if (!VIEW_VERBS.has(verb)) return { error: "no such view" };
+	if (verb === "log") return { path: `log?entries=${Math.min(Math.max(Number(params.get("entries") ?? 12) || 12, 1), 50)}` };
+	if (Object.hasOwn(VM_VIEWS, verb)) {
+		const name = params.get("name") ?? "";
+		if (!validVmName(name)) return { error: "bad VM name" };
+		return { path: VM_VIEWS[verb](encodeURIComponent(name)) };
+	}
+	return { path: verb };
+}
+
+/** True when `text` names the VM `vm` as a whole word, by EXACTLY the broker's rule for /v1/vms/<name>/activity (review
+ *  fix 4: the two halves of one activity view must agree): case-sensitive, the name matched literally (escaped; names may
+ *  hold brackets, dots or spaces), not preceded by a letter, digit, "_", "." or "-", and not followed by a letter, digit,
+ *  "_" or "-", nor by "." or "/" plus a letter or digit. So "web-01" is not named by "my-web-01" or "web-01b", "xo" not by
+ *  "lab.xo" or "xo.sh", while "xo." at a sentence end and "(xo)" still name it. */
+export function namesVm(text: string, vm: string): boolean {
+	if (!vm) return false;
+	const esc = vm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return new RegExp(`(?<![A-Za-z0-9_.-])${esc}(?![A-Za-z0-9_-]|[./][A-Za-z0-9])`).test(text);
+}
+
+/** vm-activity: the broker's plans and LOG.md entries for one VM, plus the agent's own Watch-feed items whose text names
+ *  it (`items` is the feed, newest LAST, as stored): `watch`, newest first, at most 15. Exported for tests. */
+export function mergeActivity(body: any, items: unknown, vm: string): any {
+	const feed = Array.isArray(items) ? items : [];
+	const watch = feed.filter((i: any) => i && typeof i.text === "string" && namesVm(i.text, vm))
+		.slice(-ACTIVITY_WATCH_MAX).reverse()
+		.map((i: any) => ({ at: i.at, duty: i.duty, level: i.level, text: i.text }));
+	return { ...(body && typeof body === "object" ? body : {}), watch };
+}
 
 type Deps = {
 	harness: any; context: any; broker: BrokerConfig; log: (m: string) => void;
@@ -63,7 +125,9 @@ export function createUi(d: Deps) {
 	// Health is kept 5 minutes (the agent's own host_health tool still runs fresh checks on request);
 	// everything else 10 s.
 	const viewCache = new Map<string, { at: number; body: unknown }>();
-	const VIEW_TTL: Record<string, number> = { health: 300_000 };
+	// Phase 9: the inventory changes only every 6 h (or on a refresh, which drops it from the cache), but the console polls
+	// it on every fleet page: 30 s; a VM's live rates 10 s; its activity 15 s.
+	const VIEW_TTL: Record<string, number> = { health: 300_000, inventory: 30_000, "vm-inventory": 30_000, "vm-stats": 10_000, "vm-activity": 15_000 };
 
 	const cookieOf = (req: IncomingMessage) => {
 		const m = String(req.headers.cookie ?? "").match(new RegExp(`(?:^|;\\s*)${COOKIE}=([A-Za-z0-9_-]{20,100})`));
@@ -84,7 +148,9 @@ export function createUi(d: Deps) {
 		const file = join(WEB_DIR, rel);
 		if (!file.startsWith(WEB_DIR) || !existsSync(file)) { res.writeHead(404, SECURITY_HEADERS); return res.end("not found"); }
 		const ext = rel.slice(rel.lastIndexOf("."));
-		res.writeHead(200, { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": ext === ".ttf" ? "max-age=86400" : "no-cache", ...SECURITY_HEADERS });
+		// Fonts and the vendored three.js (about 740 KB, pinned and never edited) may be cached for a day; the console's own
+		// files are revalidated every time so a deploy shows at once.
+		res.writeHead(200, { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": ext === ".ttf" || rel.startsWith("vendor/") ? "max-age=86400" : "no-cache", ...SECURITY_HEADERS });
 		res.end(readFileSync(file));
 	}
 	const json = (res: ServerResponse, status: number, body: unknown) => {
@@ -259,18 +325,41 @@ export function createUi(d: Deps) {
 		}
 		if (req.method === "GET" && (m = p.match(/^\/api\/view\/([a-z-]+)$/))) {
 			if (!VIEW_VERBS.has(m[1])) { json(res, 404, { error: "no such view" }); return true; }
-			let verb = m[1];
-			if (verb === "log") verb = `log?entries=${Math.min(Math.max(Number(url.searchParams.get("entries") ?? 12) || 12, 1), 50)}`;
-			if (verb === "vm") { // one VM's detail; the broker validates the name against XO's list
-				const name = url.searchParams.get("name") ?? "";
-				if (!name || name.length > 200 || name.includes("/")) { json(res, 400, { error: "bad VM name" }); return true; }
-				verb = `vms/${encodeURIComponent(name)}`;
-			}
+			const target = viewPath(m[1], url.searchParams);
+			if ("error" in target) { json(res, 400, { error: target.error }); return true; }
+			const verb = target.path;
+			// vm-activity: only the broker's part is cached; the Watch-feed items are read fresh from the agent's own store.
+			const finish = async (body: unknown) => {
+				if (m![1] !== "vm-activity") return body;
+				const f = ((await harness.snapshot(Feed as any, context)) as any) ?? {};
+				return mergeActivity(body, f.items, url.searchParams.get("name") ?? "");
+			};
 			const ttl = VIEW_TTL[m[1]] ?? 10_000;
 			const hit = viewCache.get(verb);
-			if (hit && Date.now() - hit.at < ttl) { json(res, 200, hit.body); return true; }
-			try { const body = await brokerGet(d.broker, verb); viewCache.set(verb, { at: Date.now(), body }); json(res, 200, body); }
-			catch (e: any) { json(res, 502, { error: String(e?.message ?? e) }); }
+			try {
+				if (hit && Date.now() - hit.at < ttl) { json(res, 200, await finish(hit.body)); return true; }
+				const body = await brokerGet(d.broker, verb);
+				viewCache.set(verb, { at: Date.now(), body });
+				json(res, 200, await finish(body));
+			}
+			// The broker's 400 (bad name) and 404 (unknown VM) pass through; anything else is the broker or XO being away.
+			catch (e: any) { json(res, [400, 404].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
+		// ---- phase 9: ask the broker for a fresh inventory collection (all VMs, or one). Read-only on the guests, so no
+		// plan or approval; the broker allows one collection at a time (409) and the same scope once in 2 minutes (429).
+		// main.ts has already checked the caller (bearer, or a session with the CSRF header).
+		if (req.method === "POST" && p === "/api/inventory/refresh") {
+			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 8_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
+			const vm = body?.vm;
+			if (vm !== undefined && vm !== null && vm !== "" && !validVmName(vm)) { json(res, 400, { error: "bad VM name" }); return true; }
+			try {
+				const r = await brokerPost(d.broker, "inventory/refresh", validVmName(vm) ? { vm } : {});
+				// Drop the cached inventory views, so the console sees the new collection as soon as the broker has it.
+				for (const k of [...viewCache.keys()]) if (k === "inventory" || k.endsWith("/inventory")) viewCache.delete(k);
+				d.log(`ui: inventory refresh asked for ${validVmName(vm) ? vm : "all VMs"}`);
+				json(res, 200, r);
+			} catch (e: any) { json(res, [400, 404, 409, 429].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
 		if (req.method === "GET" && (m = p.match(/^\/api\/conversations\/([a-z0-9][a-z0-9-]{0,40})\/stream$/))) {

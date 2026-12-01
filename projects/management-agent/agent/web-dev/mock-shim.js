@@ -12,7 +12,7 @@
 // them, then opens the VM and ticks rows once the page has started. Without a hash the mock-up opens like the console.
 
 import { setTransport, hooks, $ } from "./core.js";
-import { mockApi, onEvent, transcript, setPending } from "./mock-api.js";
+import { mockApi, onEvent, transcriptOf, setPending, removeVm } from "./mock-api.js";
 const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
 
 const hash = new URLSearchParams(location.hash.slice(1));
@@ -28,12 +28,13 @@ if (hash.size) {
 }
 
 /** An EventSource look-alike: replays the transcript once, then relays emit() calls. */
-function mockStream() {
+function mockStream(url) {
+	const conv = decodeURIComponent(url.match(/\/api\/conversations\/([^/]+)\/stream/)?.[1] ?? "ops");
 	const handlers = {};
 	const es = { readyState: 1, onopen: null, onerror: null, addEventListener: (t, f) => { (handlers[t] ??= []).push(f); }, close() { off(); es.readyState = 2; } };
-	const fwd = (t, d) => (handlers[t] ?? []).forEach((f) => f({ data: JSON.stringify(d) }));
+	const fwd = (t, d, c = conv) => { if (c === conv) (handlers[t] ?? []).forEach((f) => f({ data: JSON.stringify(d) })); };
 	const off = onEvent(fwd);
-	setTimeout(() => { es.onopen?.(); fwd("entries", transcript); fwd("live", { busy: false }); }, 50);
+	setTimeout(() => { es.onopen?.(); fwd("entries", transcriptOf(conv)); fwd("live", { busy: false }); }, 50);
 	return es;
 }
 setTransport({ api: mockApi, stream: mockStream });
@@ -47,9 +48,11 @@ try {
 
 // "Sign out" would navigate to / (nothing there in a file): swallow it in the mock-up.
 document.addEventListener("click", (ev) => { if (ev.target.closest?.("#logout")) { ev.stopImmediatePropagation(); ev.preventDefault(); } }, true);
+// The few direct fetch() calls of the console (client-error trace, logout) must not reach the network either.
+{ const realFetch = window.fetch.bind(window); window.fetch = (u, o) => (String(u).startsWith("/api/") ? Promise.resolve(new Response("{}", { status: 200, headers: { "content-type": "application/json" } })) : realFetch(u, o)); }
 // Test hook for the dev interaction test (web-dev/ui-test.mjs): change one VM's fixture so the next refresh has a real
 // difference to apply (in-place update of exactly that row).
-window.__mock = { setPending };
+window.__mock = { setPending, removeVm };
 
 // A visible marker in the top bar, and the scripted view once the console has started.
 setTimeout(() => {

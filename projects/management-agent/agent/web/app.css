@@ -148,6 +148,7 @@ body.login { min-height: 100vh; display: grid; align-content: center; padding: v
 .panel > .tab-body, .panel > .inspector { grid-row: 2; grid-column: 1; }
 .tabs { align-items: center; overflow-x: auto; scrollbar-width: none; }
 .tabs .nav-item { white-space: nowrap; }
+.panel-notice { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; color: var(--error); padding: 0 var(--sp-2); }
 .focus-btn[aria-pressed="true"] { background: var(--ink); color: var(--on-ink); }
 .panel-handle { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; z-index: 5; touch-action: none; }
 .panel-handle::after { content: ""; position: absolute; left: 3px; top: 0; bottom: 0; width: 2px; background: transparent; transition: background var(--dur-1) var(--ease); }
@@ -235,6 +236,7 @@ td > .mk:first-child, .chips .mk:first-child { margin-left: 0; }
 .bad-text { color: var(--error) !important; }
 .mh { margin-left: 4px; font-size: 10px; color: var(--muted); font-weight: 400; }
 td[data-col="patch"] > .num + .mk, td[data-col="units"] > .num + .mk { margin-left: 6px; }
+td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .num.dim { color: var(--muted); }
 
 /* columns drop as the table's container narrows: uptime, cpu·ram, ip, flags, then os; never name, state, patch, units */

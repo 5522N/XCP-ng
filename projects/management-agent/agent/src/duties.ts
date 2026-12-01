@@ -44,18 +44,155 @@ type Event = { level: FeedItem["level"]; text: string };
 type Result = { ok: boolean; summary: string; events: Event[]; state: any };
 type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
 	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean; log: (m: string) => void;
+	/** inventory duty (phase 9): findings as alerts (true, AGENT_INVENTORY_ALERTS=1) or Watch-feed info only (observe mode,
+	 *  false, the default). Optional so older callers and tests keep observe mode. */ inventoryAlerts?: boolean;
 	/** when the agent process started (default: when this module was loaded); tests set it (REVIEW-3) */ startedAt?: number };
 /** When this module was loaded, i.e. when the agent process started. */
 const AGENT_STARTED = Date.now();
 /** quiet: the duty's events go to the Watch feed only (the broker already notified, e.g. the guard). */
 /** fromStart: the next run is `every` after this run STARTED, not after it ended (the log sweep, E009). */
-type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; fromStart?: boolean; check: (prev: any, d: Deps) => Promise<Result> };
+/** observeMode: true while the duty is in observe mode (phase 9, the inventory duty): its "could not check" and "checking
+ *  works again" events are then Watch-feed info lines, so a deploy gap (a broker without the route yet) starts no triage. */
+type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; fromStart?: boolean; observeMode?: (d: Deps) => boolean; check: (prev: any, d: Deps) => Promise<Result> };
 
 const MIN = 60_000, HOUR = 60 * MIN;
 /** Alert when a name appears in a set, report recovery when it leaves: the pattern most duties share. */
 function diff(prev: string[] = [], now: string[], what: (n: string) => string, back: (n: string) => string): Event[] {
 	return [...now.filter((n) => !prev.includes(n)).map((n) => ({ level: "alert" as const, text: what(n) })),
 		...prev.filter((n) => !now.includes(n)).map((n) => ({ level: "recovered" as const, text: back(n) }))];
+}
+
+/** The inventory duty's thresholds (phase 9 contract). Clocks are this duty's own first-seen times, kept in its
+ *  checkpoint, so they survive agent restarts the way every duty's state does. */
+export const INVENTORY_LIMITS = { securityDays: 14, rebootDays: 3, kernelDays: 3, staleHours: 13, unreachableRuns: 2 } as const;
+/** State of the inventory duty. Keys are FIXED per VM and condition ("security:<vm>", "unit:<vm>:<unit>", "stale" ...),
+ *  never carrying a count or an age, so a changing number does not report the same finding again.
+ *    alerts    the mode of the previous run (a switch to alerts raises the standing findings once, as alerts)
+ *    since     condition key → when this duty first saw it (and which VM it belongs to)
+ *    unreach   per VM: unreachable collections in a row, and the collection marker last counted
+ *    problems  active finding key → its VM ("" for host-wide) and the text it was raised with */
+type InvState = {
+	alerts: boolean;
+	since: Record<string, { vm: string; at: string }>;
+	unreach: Record<string, { n: number; mark: string }>;
+	problems: Record<string, { vm: string; text: string }>;
+};
+/** A watched unit counts as up when its state is "active". The broker normalises Windows services to active/inactive
+ *  (raw state, lower case, in `sub`); "running" is still accepted, case-insensitively, in case a raw state slips through. */
+const unitUp = (active: unknown) => /^(active|running)$/i.test(String(active ?? ""));
+const clip = (v: unknown, n = 120) => String(v ?? "").slice(0, n);
+/** A prototype-free copy of a stored map's OWN entries (review fix 2). The inventory duty's maps are keyed by VM and unit
+ *  names, which come from XO and the guests: on a plain object, a VM called "__proto__" or "constructor" would read
+ *  Object.prototype (prevUnreach["__proto__"]) or, when written, change the map's prototype instead of adding a key.
+ *  Every map the duty reads or builds is therefore an Object.create(null) dictionary; such objects store and restore as
+ *  ordinary JSON, and a restored one is copied back into a dictionary here. */
+function dict<T>(o: unknown): Record<string, T> {
+	const d: Record<string, T> = Object.create(null);
+	if (o && typeof o === "object") for (const [k, v] of Object.entries(o)) d[k] = v as T;
+	return d;
+}
+
+/** The inventory duty's decision, in code (no model involved): what /v1/inventory says now, compared with this duty's
+ *  previous state. Pure (no I/O; `now` given), so the tests drive it directly. `prev` arrives deep-frozen and is never
+ *  mutated.
+ *
+ *  Findings (one fixed key each):
+ *    security:<vm>     security updates pending for more than 14 days (since this duty first saw them)
+ *    reboot:<vm>       a reboot pending for more than 3 days (patch.reboot_needed or, on Windows, windows.reboot_pending)
+ *    kernel:<vm>       the running kernel is not the installed one for more than 3 days
+ *    unit:<vm>:<unit>  a watched unit (remediation.json services ∪ watch_units) is not active, at once
+ *    unreachable:<vm>  the VM was unreachable in two COLLECTIONS in a row (not two runs of this duty: a collection runs
+ *                      every 6 h and this duty every 30 min). A collection is told apart by the VM's collected_at, or
+ *                      the inventory's generated_at when the entry has none; the same marker seen again does not count.
+ *    stale             the newest collection is more than 13 h old; with no collection at all (a fresh broker), only once
+ *                      this duty has seen "none" for 13 h, so a deployment does not alert at once.
+ *  Only an entry with fresh data (status ok or incomplete, not stale) is judged. A value the broker could not tell (null)
+ *  neither starts nor stops a clock, and an entry not judged this time (unreachable, skipped, failed, stale) keeps its
+ *  clocks and its earlier findings as they were: one bad collection must not restart a 14-day count or clear an alert.
+ *  A VM that left the inventory (deleted, or now a sandbox) loses its clocks and findings (reported as resolved).
+ *
+ *  Levels: observe mode (alerts false, the default) reports everything as Watch-feed "info"; alerts mode raises new
+ *  findings as "alert" (triage investigates those) and their end as "recovered". */
+export function inventoryFindings(inv: any, prev: Partial<InvState> | null | undefined, now: number, alerts: boolean): Result {
+	const p = prev ?? {};
+	const prevSince = dict<InvState["since"][string]>(p.since), prevUnreach = dict<InvState["unreach"][string]>(p.unreach), prevProblems = dict<InvState["problems"][string]>(p.problems);
+	const vms: any[] = Array.isArray(inv?.vms) ? inv.vms.filter((e: any) => e && typeof e.vm === "string" && e.vm) : [];
+	const generated: string | null = typeof inv?.generated_at === "string" ? inv.generated_at : null;
+	const nowIso = new Date(now).toISOString();
+	const since: InvState["since"] = dict(null), unreach: InvState["unreach"] = dict(null), problems: InvState["problems"] = dict(null);
+	const days = (iso: string) => Math.floor((now - Date.parse(iso)) / (24 * HOUR));
+	/** Run one condition's clock: true starts it (or keeps its start), null (cannot tell) keeps whatever was there, false
+	 *  stops it. Returns the start time while it runs. */
+	const clock = (key: string, vm: string, cond: boolean | null): string | undefined => {
+		if (cond === true) since[key] = prevSince[key] ?? { vm, at: nowIso };
+		else if (cond === null && prevSince[key]) since[key] = prevSince[key];
+		return since[key]?.at;
+	};
+	for (const e of vms) {
+		const vm: string = e.vm;
+		const judged = (e.status === "ok" || e.status === "incomplete") && e.stale !== true;
+		if (judged) {
+			const sec = e.patch?.security;
+			const secAt = clock(`security:${vm}`, vm, typeof sec === "number" ? sec > 0 : null);
+			if (secAt && now - Date.parse(secAt) > INVENTORY_LIMITS.securityDays * 24 * HOUR)
+				problems[`security:${vm}`] = { vm, text: `${vm} has had security updates pending for ${days(secAt)} days (${typeof sec === "number" ? sec : "?"} now; first seen ${secAt.slice(0, 10)})` };
+			const rb = [e.patch?.reboot_needed, e.windows?.reboot_pending].filter((v) => typeof v === "boolean");
+			const rbAt = clock(`reboot:${vm}`, vm, rb.includes(true) ? true : rb.length ? false : null);
+			if (rbAt && now - Date.parse(rbAt) > INVENTORY_LIMITS.rebootDays * 24 * HOUR)
+				problems[`reboot:${vm}`] = { vm, text: `${vm} has needed a reboot for ${days(rbAt)} days (first seen ${rbAt.slice(0, 10)})` };
+			const kc = e.os?.kernel_current;
+			const kAt = clock(`kernel:${vm}`, vm, kc === false ? true : kc === true ? false : null);
+			if (kAt && now - Date.parse(kAt) > INVENTORY_LIMITS.kernelDays * 24 * HOUR)
+				problems[`kernel:${vm}`] = { vm, text: `${vm} runs kernel ${clip(e.os?.kernel_running, 60) || "?"} but ${clip(e.os?.kernel_installed, 60) || "?"} is installed, for ${days(kAt)} days` };
+			for (const u of Array.isArray(e.units?.watched) ? e.units.watched : []) {
+				if (!u || typeof u.unit !== "string" || unitUp(u.active)) continue;
+				// "unknown" = the broker has no data for the unit (it does not count it as watched_down): like a null, it neither
+				// raises a finding nor clears one raised before. A unit the guest does not have is "inactive" (sub "not-found").
+				if (/^unknown$/i.test(String(u.active ?? ""))) {
+					const k = `unit:${vm}:${u.unit}`;
+					if (prevProblems[k]) problems[k] = prevProblems[k];
+					continue;
+				}
+				problems[`unit:${vm}:${u.unit}`] = { vm, text: `${vm}: watched unit ${clip(u.unit, 80)} is ${clip(u.active, 20) || "?"}${u.sub ? `/${clip(u.sub, 20)}` : ""}` };
+			}
+		} else {
+			// Not judged this time: keep this VM's clocks and its earlier findings (except unreachable, worked out below).
+			for (const [k, v] of Object.entries(prevSince)) if (v?.vm === vm) since[k] = v;
+			for (const [k, v] of Object.entries(prevProblems)) if (v?.vm === vm && !k.startsWith("unreachable:")) problems[k] = v;
+		}
+		// Unreachable in collections in a row: count only when this VM's collection marker changed.
+		const mark = String(e.collected_at ?? generated ?? "");
+		const pu = prevUnreach[vm];
+		unreach[vm] = !mark || (pu && pu.mark === mark) ? (pu ?? { n: 0, mark }) : { n: e.status === "unreachable" ? (pu?.n ?? 0) + 1 : 0, mark };
+		if (unreach[vm].n >= INVENTORY_LIMITS.unreachableRuns)
+			problems[`unreachable:${vm}`] = { vm, text: `${vm} was unreachable in ${unreach[vm].n} inventory collections in a row${e.detail ? ` (${clip(e.detail)})` : ""}` };
+	}
+	// Collection age: host-wide.
+	if (generated === null) {
+		const at = clock("never", "", true)!;
+		if (now - Date.parse(at) > INVENTORY_LIMITS.staleHours * HOUR)
+			problems.stale = { vm: "", text: `no inventory has been collected in the ${INVENTORY_LIMITS.staleHours} h or more since this duty first looked (the broker collects every 6 h)` };
+	} else {
+		const ageH = (now - Date.parse(generated)) / HOUR;
+		if (ageH > INVENTORY_LIMITS.staleHours) problems.stale = { vm: "", text: `the newest inventory collection is ${Math.floor(ageH)} h old (${generated.slice(0, 16).replace("T", " ")}Z; the broker collects every 6 h)` };
+	}
+	// A switch from observe to alerts raises every standing finding once, as an alert (they are already in prev, so a plain
+	// diff would never raise them).
+	const known = alerts && p.alerts !== true ? dict<InvState["problems"][string]>(null) : prevProblems;
+	const events: Event[] = [
+		...Object.keys(problems).filter((k) => !Object.hasOwn(known, k)).map((k) => ({ level: (alerts ? "alert" : "info") as Event["level"], text: `inventory: ${problems[k].text}` })),
+		...Object.keys(prevProblems).filter((k) => !Object.hasOwn(problems, k)).map((k) => ({ level: (alerts ? "recovered" : "info") as Event["level"], text: `inventory: resolved: ${prevProblems[k].text}` })),
+	];
+	const s = inv?.summary ?? {};
+	const n = (v: unknown) => (typeof v === "number" ? v : "?");
+	const age = generated ? `${Math.floor((now - Date.parse(generated)) / HOUR)} h ago` : "never";
+	const count = Object.keys(problems).length;
+	// ok: with alerts on, false while findings stand. In observe mode it says only whether the duty itself ran (as the log
+	// sweep does), so the console's watch tag is not lit for good before the owner switches alerts on; the standing
+	// findings are counted in the summary instead.
+	return { ok: alerts ? count === 0 : true,
+		summary: `${n(s.collected)}/${n(s.vms)} VMs collected (${age}); updates pending ${n(s.pending_updates)} (security ${n(s.security_updates)}); reboot pending ${n(s.reboot_pending)}; kernel behind ${n(s.kernel_behind)}; watched units down ${n(s.watched_down)}; unreachable ${n(s.unreachable)}${count ? `; ${alerts ? "FINDINGS" : "findings standing"}: ${count}` : ""}; ${alerts ? "alerts on" : "observe mode"}`,
+		state: { alerts, since, unreach, problems } satisfies InvState, events };
 }
 
 export const DUTIES: Record<string, Duty> = {
@@ -257,6 +394,17 @@ export const DUTIES: Record<string, Duty> = {
 			return runSweep(sweep, prev, ollamaJudge({ ollamaUrl: d.ollamaUrl, model: d.modelId, log: d.log }), { model: d.modelId, alerts: d.logAlerts });
 		},
 	},
+	inventory: {
+		// Phase 9: the broker collects each guest's inventory (patch level, processes, watched units) every 6 h; this duty
+		// only READS the latest result (GET /v1/inventory, never a refresh, so it cannot cause guest load) and judges it in
+		// code (inventoryFindings below). Quiet: no macOS notification in either mode. In observe mode (the default) every
+		// event is a Watch-feed info line, which triage ignores; AGENT_INVENTORY_ALERTS=1 in model.conf makes findings alerts.
+		title: "inventory", every: 30 * MIN, quiet: true, observeMode: (d) => d.inventoryAlerts !== true,
+		async check(prev, d) {
+			const inv: any = await brokerGet(d.broker, "inventory");
+			return inventoryFindings(inv, prev, Date.now(), d.inventoryAlerts === true);
+		},
+	},
 	self: {
 		title: "the agent itself", every: HOUR,
 		async check(prev, d) {
@@ -327,9 +475,9 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 					// the duty's own state is kept, so its comparisons carry on afterwards.
 					erroring = true;
 					res = { ok: false, summary: `could not check: ${String(e?.message ?? e).slice(0, 160)}`, state: cp.state,
-						events: cp.erroring ? [] : [{ level: "alert", text: `${duty.title}: could not check (${String(e?.message ?? e).slice(0, 160)})` }] };
+						events: cp.erroring ? [] : [{ level: duty.observeMode?.(deps) ? "info" : "alert", text: `${duty.title}: could not check (${String(e?.message ?? e).slice(0, 160)})` }] };
 				}
-				if (!erroring && cp.erroring) res.events.push({ level: "recovered", text: `${duty.title}: checking works again` });
+				if (!erroring && cp.erroring) res.events.push({ level: duty.observeMode?.(deps) ? "info" : "recovered", text: `${duty.title}: checking works again` });
 				// E053: the 'self' duty also checks its siblings: one whose next run is more than one interval in the past
 				// (its task ended or is stuck) makes 'self' not ok, with one alert when that starts and one when it ends.
 				// Read from the Watch feed's status table, outside the commit (a read inside a commit may never resolve).

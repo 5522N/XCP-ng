@@ -15,7 +15,9 @@ import { view, ageS } from "./core.js";
 export const fleet = { rows: [], byName: new Map(), networks: [], inventory: null, loadedAt: 0, error: null };
 
 /** Issue keys, in the order of the compliance strip. `label` is the strip's text, `hint` its tooltip. A VM counts
- *  once per issue, so the strip's figures are VM counts (the inventory summary's totals are shown in the tooltips). */
+ *  once per issue, so the strip's figures are VM counts, worked out here so that they match the filter exactly. The
+ *  broker's summary fields are VM counts too, but from CURRENT collections only (a last_ok copy is not counted), so
+ *  they can be lower; they are shown in the tooltips. */
 export const ISSUES = {
 	attention: { label: "attention", hint: "VMs with at least one of the issues to the right, or a failed monthly patch" },
 	security: { label: "security", hint: "VMs with security updates waiting" },
@@ -23,10 +25,11 @@ export const ISSUES = {
 	kernel: { label: "kernel", hint: "VMs running an older kernel than the one installed" },
 	watched: { label: "units down", hint: "VMs where a watched unit (remediation.json) is not active" },
 	unreachable: { label: "unreachable", hint: "VMs the last inventory could not reach or read" },
-	stale: { label: "stale", hint: "VMs whose inventory is older than 7 h, or only an older good collection is left" },
+	stale: { label: "stale", hint: "VMs whose inventory is older than 7 h, or only an older good collection is left (skipped VMs are not counted)" },
 };
 /** Map an issue key to the inventory summary field whose total goes in the strip's tooltip. */
 const SUMMARY_FIELD = { security: "security_updates", reboot: "reboot_pending", kernel: "kernel_behind", watched: "watched_down", unreachable: "unreachable" };
+export const SUMMARY_NOTE = "broker summary, current collections only";
 export const summaryTotal = (key) => (SUMMARY_FIELD[key] && fleet.inventory?.summary ? fleet.inventory.summary[SUMMARY_FIELD[key]] : null);
 
 const tagVal = (tags, prefix) => tags.find((t) => t.startsWith(prefix))?.slice(prefix.length) ?? null;
@@ -54,7 +57,9 @@ export function buildRow(v, inv) {
 	if (inv && eff?.os?.kernel_current === false) issues.push("kernel");
 	if (inv && watchedDown.length) issues.push("watched");
 	if (inv && (inv.status === "unreachable" || inv.status === "failed")) issues.push("unreachable");
-	if (inv && (inv.stale || fromLastOk)) issues.push("stale");
+	// Stale: old data for a VM that COULD be collected. A skipped VM (halted, sandbox) is never stale; its last good
+	// figures are shown marked "skipped" instead, so the strip and the rows agree.
+	if (inv && inv.status !== "skipped" && (inv.stale || fromLastOk)) issues.push("stale");
 	const monthlyFailed = p?.monthly?.result === "failed";
 	// "needs attention": any real problem; staleness alone is not one (it says the data is old, not that the VM is bad).
 	if (issues.some((k) => k !== "stale") || monthlyFailed || failedUnits.length) issues.unshift("attention");

@@ -44,7 +44,8 @@ async function decide(p, kind, card) {
 		// (plain fetch, as before phase 9: api() would send the page to the login page on a 401 and hide the message below)
 		fetch("/api/ui/client-error", { method: "POST", headers: { "x-requested-with": "vmh000-ui", "content-type": "application/json" }, body: JSON.stringify({ what: `${kind} ${p.id}`, name: e.name, message: e.message }) }).catch(() => {});
 		out.className = "outcome error";
-		out.textContent = location.hostname !== "localhost" ? `Passkeys only work at http://localhost:8470 (this page is ${location.host}). Open the console there and approve again.`
+		// Only a WebAuthn origin error (SecurityError) is the address's fault; any other error says what it is.
+		out.textContent = e.name === "SecurityError" && location.hostname !== "localhost" ? `Passkeys only work at http://localhost:8470 (this page is ${location.host}). Open the console there and approve again.`
 			: e.name === "NotAllowedError" ? `Touch ID was cancelled, timed out or not allowed (${e.message}): nothing was approved. Try again, or deny.` : `Not done: ${e.name}: ${e.message}`;
 		$$("button", card).forEach((b) => { b.disabled = false; });
 	} finally { approvals.busy.delete(p.id); }
