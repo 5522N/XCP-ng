@@ -128,4 +128,5 @@ export const oneOf = (table, v) => typeof v === "string" && Object.hasOwn(table,
 //   askAbout(names, text?) pre-fill the composer with a question about these VMs and focus it
 //   renderApprovals()      re-read the approvals list (after a stop/release request)
 //   currentTab()           the panel tab on show
-export const hooks = { showTab() {}, openInspector() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet" };
+//   notify(text)           a short note in the panel's tab bar (e.g. "db-01 is no longer in Xen Orchestra")
+export const hooks = { showTab() {}, openInspector() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet", notify() {} };

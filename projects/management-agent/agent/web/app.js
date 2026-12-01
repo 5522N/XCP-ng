@@ -32,7 +32,7 @@ import { openInspector, closeInspector, inspectorKey, refreshInspector, inspecto
 import { renderNetwork } from "./netmap.js";
 import { renderStatusTags, renderHostMini, renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
 import { approvals, renderApprovals } from "./approvals.js";
-import { initLayout, toggleFocusMode, setFocusMode } from "./layout.js";
+import { initLayout, toggleFocusMode, setFocusMode, notify } from "./layout.js";
 import { fleet } from "./model.js";
 
 // ---- conversations and the live stream -----------------------------------------------------------------------
@@ -178,6 +178,7 @@ hooks.showTab = showTab;
 hooks.currentTab = () => tab;
 hooks.renderApprovals = renderApprovals;
 hooks.askAbout = askAbout;
+hooks.notify = notify;
 hooks.openInspector = async (name) => {
 	// The inspector reads the fleet model: load it first if this tab has not (the network tab loads it too).
 	// The fleet table must exist too (prev/next walk its order), even when the fleet tab has never been shown.
@@ -232,7 +233,8 @@ document.addEventListener("keydown", (ev) => {
 	if (k) showTab(k);
 });
 
-document.documentElement.dataset.theme = lsGet("vmh-theme") === "light" ? "light" : "dark";
+// Theme: the stored choice, else the system's (prefers-color-scheme), so a first visit matches the Mac's appearance.
+{ const t = lsGet("vmh-theme"); document.documentElement.dataset.theme = t === "light" || t === "dark" ? t : matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"; }
 { const d = lsGet("vmh-density"); if (oneOf(DENSITY, d)) setDensity(d); }
 initLayout();
 await loadConversations().catch(() => {});

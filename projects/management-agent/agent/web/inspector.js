@@ -46,6 +46,7 @@ function issueLines(r) {
 	const inv = r.inv;
 	if (!inv) return ["No inventory for this VM yet (collected every 6 h; sandboxes are not collected)."];
 	if (inv.status === "skipped" && !r.eff) return [`No inventory figures: ${inv.skipped_why ?? "skipped"}.`];
+	if (inv.status === "skipped") out.push(`Not collected now (${inv.skipped_why ?? "skipped"}): the figures are from the last good collection, ${ago(r.eff?.collected_at)}.`);
 	if (r.issues.includes("unreachable")) out.push(`The last inventory ${inv.status === "failed" ? "failed" : "could not reach the VM"}${inv.detail ? `: ${inv.detail}` : ""}${r.fromLastOk ? ". The figures below are from the last good collection." : "."}`);
 	if (r.security > 0) out.push(`${plural(r.security, "security update")} waiting (${plural(r.pending ?? 0, "update")} in all).`);
 	if (r.rebootNeeded) out.push("A reboot is pending to finish an update.");
@@ -249,7 +250,7 @@ function tabBar() {
 async function paintTab(keepScroll) {
 	const r = fleet.byName.get(insp.name);
 	const body = $("#insp-body");
-	if (!r) { body.replaceChildren(h("div", { class: "callout error" }, h("span", { class: "label", text: "gone" }), h("div", { text: `${insp.name} is no longer in Xen Orchestra.` }))); return; }
+	if (!r) { vmGone(insp.name); return; }
 	const seq = ++insp.seq, top = body.scrollTop;
 	if (!keepScroll && (insp.tab === "performance" || insp.tab === "snapshots" || insp.tab === "activity")) body.replaceChildren(hint("loading…"));
 	try {
@@ -259,6 +260,9 @@ async function paintTab(keepScroll) {
 		body.scrollTop = keepScroll ? top : 0;
 	} catch (e) {
 		if (seq !== insp.seq) return;
+		// 404: the VM was deleted (or renamed) while the drawer was open. The agent answers 404 for an unknown VM and
+		// 400 for a malformed name since phase 9; neither can be fixed by retrying, so the drawer closes with a note.
+		if (e.status === 404 || e.status === 400) { vmGone(insp.name, e.message); return; }
 		body.replaceChildren(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Could not load ${insp.tab}: ${e.message}` })));
 	}
 }
@@ -288,6 +292,11 @@ export function openInspector(name) {
 	paintTab(false); armStats();
 	if (!same) $("#insp-title").focus({ preventScroll: true });
 }
+/** The open VM no longer exists: close the drawer and say so in the panel's notice line (tab bar). */
+function vmGone(name, why) {
+	closeInspector(false);
+	hooks.notify(`${name} is no longer in Xen Orchestra${why ? ` (${why})` : ""}; the inspector was closed.`);
+}
 /** Close the drawer. `refocus`: give the keyboard focus back to the fleet row (not when a tab change closes it). */
 export function closeInspector(refocus = true) {
 	if (!insp.name) return;
@@ -305,8 +314,10 @@ function step(delta) {
 /** Keys while the inspector is open (app.js calls this first): Esc closes, [ and ] step, 1-7 pick a tab. */
 export function inspectorKey(ev) {
 	if (!insp.name) return false;
+	// Typing in a field (the stop reason, the search): Esc leaves the field first and never closes the drawer, so typed
+	// text is not lost; a second Esc (focus no longer in the field) closes it.
+	if (ev.target.closest?.("input, textarea, select")) { if (ev.key === "Escape" && ev.target.closest("#inspector")) { ev.target.blur(); return true; } return false; }
 	if (ev.key === "Escape") { closeInspector(); return true; }
-	if (ev.target.closest?.("input, textarea, select")) return false;
 	if (ev.key === "[") { step(-1); return true; }
 	if (ev.key === "]") { step(1); return true; }
 	const k = Object.keys(TABS)[Number(ev.key) - 1];
@@ -319,6 +330,7 @@ export function refreshInspector() {
 	if (!insp.name) return;
 	const r = fleet.byName.get(insp.name);
 	const box = $("#inspector");
+	if (!r) { vmGone(insp.name); return; }
 	if (r) {
 		// Rebuild the header (prev/next counts, facts) but keep the refresh outcome text and the keyboard focus.
 		const old = box.querySelector(".insp-head"), fresh = header(r);

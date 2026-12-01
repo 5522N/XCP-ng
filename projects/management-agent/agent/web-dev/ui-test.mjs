@@ -220,6 +220,28 @@ check("→ on the handle narrows it by 40 px", Math.abs(w1 - w2 - 40) <= 2, `${M
 await go(`file://${MOCK}?reload=2`);
 check("the width survives a reload", Math.abs((await ev(`document.querySelector(".panel").getBoundingClientRect().width`)) - w2) <= 2);
 
+// Review fixes (second round): Esc in the stop reason keeps the drawer and the text; a deleted VM closes the drawer with
+// a note; a decision lands in "recent decisions"; conversations have their own transcripts; a new one appears.
+await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(500);
+await ev(`document.querySelector('tr.vrow[data-vm="dns-01"]').click(), true`); await wait(400); await key("7"); await wait(300);
+await ev(`(() => { const i = document.querySelector("#insp-body .stop-panel input"); i.focus(); return true; })()`);
+await send("Input.insertText", { text: "half typed" }); await key("Escape");
+check("Esc in the stop reason leaves the drawer open and keeps the text", (await inspTitle()) === "dns-01" && (await ev(`document.querySelector("#insp-body .stop-panel input").value`)) === "half typed");
+await key("Escape");
+await ev(`document.querySelector('tr.vrow[data-vm="dev-01"]').click(), true`); await wait(400);
+await ev(`window.__mock.removeVm("dev-01")`);
+await ev(`document.dispatchEvent(new Event("visibilitychange")), true`); await wait(1500);
+check("a VM deleted while open closes the drawer with a note", (await inspTitle()) === null && /dev-01 is no longer/.test(await ev(`document.querySelector("#panel-notice").textContent`)) && !(await rowNames()).includes("dev-01"));
+await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(3500);
+await ev(`(() => { const d = document.querySelector("#approvals .recent-plans"); d.open = true; return true; })()`);
+check("the approved plan is listed under recent decisions", /Reboot db-01/.test(await ev(`document.querySelector("#approvals .recent-plans").textContent`)));
+await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("triage")).click(), true`); await wait(600);
+check("another conversation shows its own transcript", /Lead:/.test(await ev(`document.querySelector("#transcript").textContent`)) && !/Which VMs still need/.test(await ev(`document.querySelector("#transcript").textContent`)));
+await ev(`(() => { const i = document.querySelector("#new-conv-name"); i.value = "mock-new"; document.querySelector("#new-conv").requestSubmit(); return true; })()`); await wait(300);
+await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "first message"; document.querySelector("#composer").requestSubmit(); return true; })()`); await wait(2500);
+check("a new conversation appears in the rail after its first message", (await ev(`[...document.querySelectorAll("#conv-list button")].some((b) => b.textContent.startsWith("mock-new"))`)) === true);
+await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("ops")).click(), true`); await wait(400);
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================

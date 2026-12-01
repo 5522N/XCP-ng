@@ -33,6 +33,14 @@ export function setFocusMode(on) {
 }
 export const toggleFocusMode = () => setFocusMode(!layout.focus);
 
+/** Show a short note in the tab bar for 20 s (the full text stays in its tooltip). One note at a time. */
+let noticeTimer = 0;
+export function notify(text) {
+	const n = $("#panel-notice"); if (!n) return;
+	n.textContent = text; n.title = text;
+	clearTimeout(noticeTimer); noticeTimer = setTimeout(() => { n.textContent = ""; n.title = ""; }, 20_000);
+}
+
 export function initLayout() {
 	const panel = $(".panel");
 	const handle = h("div", { class: "panel-handle", id: "panel-handle", role: "separator", "aria-orientation": "vertical", "aria-label": "Resize the panel", "aria-valuemin": String(MIN_W), tabindex: "0", title: "Drag to resize the panel; double-click to reset (←/→ with the keyboard)" });
@@ -50,7 +58,7 @@ export function initLayout() {
 		if (to !== undefined) { ev.preventDefault(); setWidth(to); }
 	});
 	const tabs = $(".panel .tabs");
-	tabs.append(h("div", { class: "grow" }), h("button", { type: "button", class: "nav-item focus-btn", id: "focus-toggle", "aria-pressed": "false", onclick: toggleFocusMode }, "focus ", h("span", { class: "kbd", text: "[Z]" })));
+	tabs.append(h("div", { class: "grow" }), h("span", { class: "panel-notice", id: "panel-notice", role: "status" }), h("button", { type: "button", class: "nav-item focus-btn", id: "focus-toggle", "aria-pressed": "false", onclick: toggleFocusMode }, "focus ", h("span", { class: "kbd", text: "[Z]" })));
 	window.addEventListener("resize", applyWidth);
 	applyWidth(); setFocusMode(layout.focus);
 }

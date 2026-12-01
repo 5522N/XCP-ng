@@ -128,12 +128,12 @@ function invEntry(spec, vmUuid) {
 		processes: { top_cpu: procs(r, fam), top_mem: procs(r, fam).sort((a, b) => b.mem - a.mem) },
 		units: { failed: s.failed ?? (s.down ? Object.entries(s.down).filter(([, v]) => v[0] === "failed").map(([u]) => u) : []), watched },
 		ports: fam === "windows" ? [{ proto: "tcp", local: "0.0.0.0:22", process: "sshd" }, { proto: "tcp", local: "0.0.0.0:3389", process: "TermService" }, { proto: "tcp", local: "0.0.0.0:443", process: "w3wp" }, { proto: "udp", local: "0.0.0.0:53", process: "dns" }]
-			: [{ proto: "tcp", local: "0.0.0.0:22", process: "sshd" }, ...(SERVICES[name]?.[0]?.startsWith("nginx") ? [{ proto: "tcp", local: "0.0.0.0:443", process: "nginx" }, { proto: "tcp", local: "127.0.0.1:9000", process: "php-fpm" }] : []), ...(name.startsWith("db") ? [{ proto: "tcp", local: "198.51.100.31:5432", process: "postgres" }] : []), { proto: "udp", local: "127.0.0.1:323", process: "chronyd" }],
+			: [{ proto: "tcp", local: "0.0.0.0:22", process: "sshd" }, ...(SERVICES[name]?.[0]?.startsWith("nginx") ? [{ proto: "tcp", local: "0.0.0.0:443", process: "nginx" }, { proto: "tcp", local: "127.0.0.1:9000", process: "php-fpm" }] : []), ...(name.startsWith("db") ? [{ proto: "tcp", local: `${spec[6]}:5432`, process: "postgres" }] : []), { proto: "udp", local: "127.0.0.1:323", process: "chronyd" }],
 		...(fam === "windows" ? { windows: { reboot_pending: Boolean(s.winReboot), defender_sig_age_days: s.defender ?? 0, last_hotfix: iso(24 * 21), stopped_auto_services: s.winReboot ? ["sppsvc", "RemoteRegistry"] : ["sppsvc"] } } : {}),
 	};
 	if (power !== "Running") {
 		const last = { ...data, collected_at: iso(24 * 6), stale: true };
-		return { ...base, status: "skipped", skipped_why: "not running", collected_at: null, stale: true, ...emptyData(), ...(name === "legacy-app-01" ? { last_ok: last } : {}) };
+		return { ...base, status: "skipped", skipped_why: "not running", collected_at: null, stale: name === "legacy-app-01", ...emptyData(), ...(name === "legacy-app-01" ? { last_ok: last } : {}) };
 	}
 	if (s.unreachable) return { ...base, status: "unreachable", detail: s.unreachable, collected_at: iso(0.9), stale: true, ...emptyData(), last_ok: { ...data, collected_at: iso(6.9), stale: false } };
 	return data;
