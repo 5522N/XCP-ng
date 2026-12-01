@@ -30,6 +30,8 @@ type Deps = {
 };
 
 const SERVER = { name: "vmh000-agent", version: "0.6.0" };
+/** Largest POST /mcp body read, in characters (the limit is unchanged; only what happens past it changed, E064). */
+const MAX_BODY = 256_000;
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const CONV = { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,40}$", description: "conversation name (lower-case letters, digits, dashes); default \"claude-code\"" };
 
@@ -124,7 +126,21 @@ export function createMcp(d: Deps) {
 	/** Handle /mcp. The caller has already checked the bearer token. */
 	async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
 		if (req.method !== "POST") { res.writeHead(405, { allow: "POST" }); res.end(); return; }
-		const body = await new Promise<string>((resolve, reject) => { let s = ""; req.on("data", (c) => { s += c; if (s.length > 256_000) reject(new Error("too large")); }); req.on("end", () => resolve(s)); });
+		// Read the body up to MAX_BODY characters. Past that, stop appending (the listener is removed, so the rest is
+		// dropped), answer 413 and tear the request down once the answer is written (finding E064). Rejecting here used
+		// to reach main.ts's catch-all as an HTTP 500, while the listener went on concatenating until the client stopped.
+		// The answer is written BEFORE the destroy: destroying first would reset the connection instead of answering.
+		const body = await new Promise<string | undefined>((resolve) => {
+			let s = "";
+			const onData = (c: any) => { s += c; if (s.length > MAX_BODY) { req.removeListener("data", onData); s = ""; resolve(undefined); } };
+			req.on("data", onData);
+			req.on("end", () => resolve(s)); // a no-op after an overflow: the promise has settled
+		});
+		if (body === undefined) {
+			res.writeHead(413, { "content-type": "application/json", connection: "close" });
+			res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: `request body over ${MAX_BODY} characters` } }), () => req.destroy());
+			return;
+		}
 		let msg: any;
 		try { msg = JSON.parse(body); } catch { res.writeHead(400, { "content-type": "application/json" }); res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } })); return; }
 		const out = Array.isArray(msg) ? (await Promise.all(msg.map(rpc))).filter(Boolean) : await rpc(msg);

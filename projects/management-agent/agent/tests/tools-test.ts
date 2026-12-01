@@ -107,5 +107,22 @@ check("E063: 5, \"7\" and a missing value (default 20) are still accepted", JSON
 	check("E063: after = null is refused (Number(null) would make it 0)", j?.error?.code === -32602, JSON.stringify(j).slice(0, 200));
 }
 
+// ---- E064: a body over the limit is answered 413 (not a rejected promise, which main.ts turns into a 500), and
+// buffering stops at the limit.
+{
+	const req = fakeReq("POST"), res = fakeRes();
+	let settled = "pending";
+	const done = mcp.handle(req, res).then(() => { settled = "resolved"; }, (e: any) => { settled = `rejected: ${e?.message}`; });
+	const chunk = "x".repeat(64_000);
+	for (let i = 0; i < 5; i++) req.emit("data", chunk); // 320 000 characters, over the 256 000 limit; no "end" yet
+	await new Promise((r) => setTimeout(r, 20));
+	check("E064: an oversize body settles the handler without waiting for the end of the body, and does not reject", settled === "resolved", settled);
+	check("E064: the answer is HTTP 413", res.status === 413, `status ${res.status}`);
+	check("E064: the request is torn down after the answer is written", req.destroyed && res.ended);
+	check("E064: no data listener keeps appending after the limit", req.listenerCount("data") === 0, `${req.listenerCount("data")} listener(s)`);
+	req.emit("data", chunk); req.emit("end");
+	await done;
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
