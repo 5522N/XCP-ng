@@ -644,6 +644,15 @@ export function failedUnitsFrom(r: { code: number; out: string; err: string; inc
 	if (r.code !== 0 || r.incomplete) throw new Error(`service check failed (exit ${r.code}${r.incomplete ? `, ${r.incomplete}` : ""}): ${scrubCut(r.err.trim(), 160, "tail")}`);
 	return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
 }
+/** The agent's own snapshots (done snapshot_create plans, by the uuid XO returned) that STILL EXIST in XO (`existing`:
+ *  the uuids of XO's vm-snapshots). E007: nothing marks a plan's snapshot as deleted, so after the autopilot (or the
+ *  owner) had deleted one, the same record was offered again every day; runbook.sh failed with "no such snapshot" and
+ *  the circuit breaker opened. Filtering against what exists ends that, whoever deleted it. */
+export function agentSnapshotsFrom(plans: any[], existing: Set<string>): { uuid: string; name: string; vm: string; created: number }[] {
+	return plans.filter((p: any) => p && p.verb === "snapshot_create" && p.status === "done" && /^[0-9a-f-]{36}$/.test(String(p.result?.id ?? "")))
+		.filter((p: any) => existing.has(p.result.id))
+		.map((p: any) => ({ uuid: p.result.id, name: p.resolved.snapshot, vm: p.resolved.vm, created: Date.parse(p.created) }));
+}
 function autopilotDeps() {
 	const g = guardDeps();
 	return {
@@ -674,9 +683,12 @@ function autopilotDeps() {
 		agentSnapshots: async () => {
 			// Only snapshots the agent's own approved plans created, by the UUID XO returned (never by name).
 			const dir = join(STATE_DIR, "plans");
-			return readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => { try { return JSON.parse(readFileSync(join(dir, f), "utf8")); } catch { return undefined; } })
-				.filter((p: any) => p && p.verb === "snapshot_create" && p.status === "done" && /^[0-9a-f-]{36}$/.test(String(p.result?.id ?? "")))
-				.map((p: any) => ({ uuid: p.result.id, name: p.resolved.snapshot, vm: p.resolved.vm, created: Date.parse(p.created) }));
+			const all = readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => { try { return JSON.parse(readFileSync(join(dir, f), "utf8")); } catch { return undefined; } });
+			// The same read (and cache) as vmDetail(). If XO cannot be read this throws, and the autopilot deletes nothing
+			// this time: never the unfiltered list.
+			const snaps = await cached("snapshots", 10_000, () => xo("vm-snapshots?fields=uuid,name_label,snapshot_time,$snapshot_of"));
+			if (!Array.isArray(snaps)) throw new Error("XO vm-snapshots did not return a list");
+			return agentSnapshotsFrom(all, new Set((snaps as any[]).map((s) => String(s?.uuid))));
 		},
 		osOf: async (vm: string) => ((await vmByName(vm)).tags.includes("os:windows") ? "windows" as const : "linux" as const),
 		runPlan: async (verb: string, args: Record<string, unknown>, summary: string, key: string, by: string) => {
@@ -1256,6 +1268,12 @@ async function selftest(): Promise<number> {
 			check("E006: the service check logs in to the Xen Orchestra VM as xoadmin, to agent-built VMs as ops, to others as root",
 				failedUnitsLogin(kr([], SITE.xo)).user === "xoadmin" && failedUnitsLogin(kr(["agent-built"], "192.0.2.20")).user === "ops" && failedUnitsLogin(kr([], "192.0.2.21")).user === "root");
 			const throws = (r: any) => { try { failedUnitsFrom(r); return false; } catch { return true; } };
+			// E007: a snapshot the agent made and that is gone from XO (the autopilot deleted it, or the owner did) is not
+			// offered for deletion again (it failed every day, then opened the circuit breaker).
+			const u1 = "11111111-1111-1111-1111-111111111111", u2 = "22222222-2222-2222-2222-222222222222";
+			const sp = (id: unknown) => ({ verb: "snapshot_create", status: "done", result: id, resolved: { snapshot: "s", vm: "lab-a" }, created: "2026-11-01T00:00:00Z" });
+			const left = agentSnapshotsFrom([sp({ id: u1 }), sp({ id: u2 }), undefined], new Set([u2]));
+			check("E007: only agent snapshots that still exist in XO are offered for deletion", left.length === 1 && left[0].uuid === u2, left.map((s) => s.uuid.slice(0, 1)).join(","));
 			check("E006: an SSH failure, a killed read or a failed script is an error, not an empty list",
 				throws({ code: 255, out: "", err: "Permission denied" }) && throws({ code: 1, out: "", err: "", incomplete: "time limit" }) && throws({ code: 1, out: "x.service\n", err: "" })
 				&& JSON.stringify(failedUnitsFrom({ code: 0, out: "a.service\n\n", err: "" })) === '["a.service"]' && failedUnitsFrom({ code: 0, out: "", err: "" }).length === 0);
