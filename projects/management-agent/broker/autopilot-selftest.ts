@@ -1,7 +1,7 @@
 // autopilot-selftest.ts: the autopilot's triggers, preconditions, limits and breaker with synthetic host state
 // (PHASE8.md 8b). Called from broker.ts --selftest. Never touches the host or the live state directory.
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAutopilot, failedVmsFromPatchLog, krScript, parseKr } from "./autopilot.ts";
@@ -351,12 +351,14 @@ async function secondWaveChecks(check: (name: string, ok: boolean, detail?: stri
 		try {
 			cfg(dir, { keep_running: { a: { probe: 22 } } });
 			writeFileSync(join(dir, "autopilot-state.json"), JSON.stringify({ ledger: [] }), { mode: 0o400 });
+			const inoBefore = statSync(join(dir, "autopilot-state.json")).ino; // REVIEW-9: the effect itself, a new file
 			const { ap } = mini(dir);
 			await ap.tick().catch(() => {});
 			const s = ap.status() as any;
 			let ok = false; try { ok = Array.isArray(JSON.parse(readFileSync(join(dir, "autopilot-state.json"), "utf8")).ledger); } catch {}
 			const leftovers = readdirSync(dir).filter((f) => f.includes(".tmp"));
-			check("H02: the autopilot state is written by temporary file and rename (no in-place rewrite, no leftovers)", s.save_error === undefined && ok && leftovers.length === 0, `save_error ${s.save_error}, leftovers ${leftovers.join(",")}`);
+			const replaced = statSync(join(dir, "autopilot-state.json")).ino !== inoBefore;
+			check("H02: the autopilot state is written by temporary file and rename (no in-place rewrite, no leftovers)", s.save_error === undefined && ok && leftovers.length === 0 && replaced, `save_error ${s.save_error}, leftovers ${leftovers.join(",")}`);
 		} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
 	}
 	// H02 part 2: a state file that exists but cannot be read is not "absent": a copy is kept, the owner is told, and
