@@ -12,6 +12,9 @@
 #  - Dedicated unprivileged user `xo` (home /opt/xo) owns the checkout and runs the service; the doc
 #    recommends a non-root user. Ports 80/443 come from a systemd capability, not from root.
 # Progress goes to /var/log/xo-build.log; the last line is BUILD_OK or BUILD_FAILED.
+# Running it again UPDATES Xen Orchestra (E141, 2026-12-01): an existing checkout is fetched and moved to
+# XO_REF (default origin/master; a commit hash or tag pins a version) instead of cloned again, then rebuilt.
+# The running xo-server keeps the old code until it is restarted (systemctl restart xo-server).
 set -euo pipefail
 exec > >(tee -a /var/log/xo-build.log) 2>&1
 trap 'echo "BUILD_FAILED at line $LINENO"' ERR
@@ -42,7 +45,13 @@ yarn -v
 
 echo "== $(date -Is) service user and code"
 id xo >/dev/null 2>&1 || useradd --system --create-home --home-dir /opt/xo --shell /usr/sbin/nologin xo
-sudo -u xo -H git -C /opt/xo clone -q -b master https://github.com/vatesfr/xen-orchestra
+if [ -d /opt/xo/xen-orchestra/.git ]; then
+  # A second run used to fail here ("destination path already exists"): update the checkout instead.
+  sudo -u xo -H git -C /opt/xo/xen-orchestra fetch -q origin master
+  sudo -u xo -H git -C /opt/xo/xen-orchestra checkout -q --detach "${XO_REF:-origin/master}"
+else
+  sudo -u xo -H git -C /opt/xo clone -q -b master https://github.com/vatesfr/xen-orchestra
+fi
 sudo -u xo -H git -C /opt/xo/xen-orchestra log -1 --format='commit %H %cd'
 
 echo "== $(date -Is) yarn && yarn build (as xo)"
