@@ -46,7 +46,7 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 			probe: async (ip: string) => up[ip] ?? false,
 			failedUnits: async () => failed, backupState: async () => backups, patchFailed: async () => patchF, agentSnapshots: async () => snaps,
 			// Like broker.ts vmByName: 404 for a name that is no VM, 502 when XO cannot be asked.
-			osOf: async (vm: string) => { if (xoDown) { const e: any = new Error("XO API call failed (exit 1)"); e.status = 502; throw e; } if (vm === "gone-vm") { const e: any = new Error("no VM called gone-vm"); e.status = 404; throw e; } return "linux" as const; },
+			osOf: async (vm: string) => { if (xoDown) { const e: any = new Error("XO API call failed (exit 1)"); e.status = 502; throw e; } if (vm === "gone-vm") { const e: any = new Error("no VM called gone-vm"); e.status = 404; throw e; } if (vm === "twin-vm") { const e: any = new Error("more than one VM is called twin-vm"); e.status = 409; throw e; } return "linux" as const; },
 			runPlan: async (verb: string, args: any, _s: string, key: string, by: string) => {
 				if (waiting[key] !== undefined && now - waiting[key] > 45 * 60_000) { const e: any = new Error("plan p-lapsed is expired; only an approved plan runs"); e.status = 409; throw e; }
 				if (lockBusy || (lockFollowsPlans && Object.values(statusOf).includes("executing"))) { waiting[key] ??= now; const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
@@ -275,6 +275,17 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		const falseGone = logs.filter((l) => /is not a VM now/.test(l)).length, triedDown = plans.length;
 		dom0Down = false; xoDown = false; now += 60_000; await ap.tick();
 		check("autopilot patch: XO unreachable is not 'not a VM now'; the retry runs once XO answers", falseGone === 0 && triedDown === 0 && verbs().join() === "rb_patch:lab-rhel", `notes=${falseGone} then=${verbs().join()}`);
+		// M2 (autopilot REVIEW2): a failed name that matches several VMs (409 from vmByName) is not retried, and the owner is
+		// told once a day, rather than nothing every cycle; a 404 keeps its own note and the real VM is still retried.
+		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); patchF = { month: "2026-12", vms: ["twin-vm", "gone-vm", "lab-rhel"] }; logs = [];
+		await ap.tick(); now += 60_000; await ap.tick();
+		const dupSameDay = logs.filter((l) => /patch retry: twin-vm matches several VMs; not retried/.test(l)).length;
+		const goneNote = logs.filter((l) => /gone-vm failed in the 2026-12 run but is not a VM now/.test(l)).length;
+		now = Date.parse("2026-12-11T12:00:00Z"); await ap.tick();
+		const dupNextDay = logs.filter((l) => /twin-vm matches several VMs/.test(l)).length;
+		check("M2: a patch-retry name matching several VMs (409) is noted once a day and not retried; 404 keeps its note",
+			dupSameDay === 1 && dupNextDay === 2 && goneNote === 1 && verbs().join() === "rb_patch:lab-rhel" && !logs.some((l) => /twin-vm.*not a VM now/.test(l)),
+			`same day ${dupSameDay}, next day ${dupNextDay}, gone ${goneNote}, plans ${verbs().join()}; ${logs.join(" / ")}`);
 		patchF = { month: "", vms: [] };
 		// The failed names come from the run's result line, never from the free-text summary.
 		const plog = ["=== 2026-12-09 03:30:01 patch-monthly start (dry-run=0 force=0, run day 9)",

@@ -465,9 +465,12 @@ export function createAutopilot(d: AutopilotDeps) {
 						if (st.ledger.some((l) => l.rb === "patch" && l.target === vm && l.outcome === "done" && month(Date.parse(l.at)) === month(t))) continue;
 						// A name that is no VM any more (removed since the run) is skipped: it must not end the tick. Only XO's
 						// "no VM called …" (404) means that; any other error (XO or the host unreachable) just waits for a later
-						// cycle, without a false "is not a VM now" note (REVIEW-2).
-						const os = await d.osOf(vm).catch((e: any) => (e?.status === 404 ? null : undefined));
+						// cycle, without a false "is not a VM now" note (REVIEW-2). M2 (autopilot REVIEW2): a name that matches several
+						// VMs (409 "more than one VM is called …") cannot be retried safely either, but unlike an outage it will not go
+						// away by itself, so the owner is told once a day instead of the retry being skipped silently every cycle.
+						const os = await d.osOf(vm).catch((e: any) => (e?.status === 404 ? null : e?.status === 409 ? "several" as const : undefined));
 						if (os === undefined) continue;
+						if (os === "several") { await once(`patchdup:${pf.month}:${vm}`, `patch retry: ${vm} matches several VMs; not retried`); continue; }
 						if (!os) { await once(`patchgone:${pf.month}:${vm}`, `patch retry: ${vm} failed in the ${pf.month} run but is not a VM now`); continue; }
 						await run("patch", vm, "rb_patch", { vm, script: os === "windows" ? "patch-windows.sh" : "patch-linux.sh" }, `Retry this month's failed patch of ${vm} (snapshot first)`, `failed in the ${pf.month} patch run`);
 					}
