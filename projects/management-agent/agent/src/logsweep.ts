@@ -194,7 +194,10 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 		for (const k of keys.sort((a, b) => st.verdicts[a][1].localeCompare(st.verdicts[b][1])).slice(0, keys.length - VERDICT_CACHE_MAX)) delete st.verdicts[k];
 
 	// Decide and report: each (vm, unit, template) at most once a day.
-	const findings: { level: "alert" | "info"; text: string; rank: number }[] = [];
+	// F11 / E055: a finding is marked as reported only once it is chosen for the feed (below). Stamping every finding
+	// before the six-place cut lost the rest for 24 hours, and let one guest's burst of crit-priority lines (a priority
+	// the writer of the line chooses) keep every other guest's findings out of the feed.
+	const findings: { level: "alert" | "info"; text: string; rank: number; vm: string; rk?: string }[] = [];
 	const tally: Record<string, number> = { routine: 0, watch: 0, act: 0, unjudged: 0, "critical priority": 0, "already reported today": 0 };
 	for (const g of groups) {
 		const v = verdictOf.get(g) ?? null;
@@ -204,14 +207,22 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 		const rk = h(`${g.vm}|${g.unit}|${g.template}`);
 		const last = st.reported[rk];
 		if (last && now - Date.parse(last) < REPORT_AGAIN_MS && d.why !== "unjudged") { tally["already reported today"]++; continue; }
-		if (d.why !== "unjudged") st.reported[rk] = nowIso;
 		const rank = d.why === "critical priority" ? 0 : d.why === "act" ? 1 : d.why === "unjudged" ? 2 : 3;
-		findings.push({ level: d.level, rank, text: `log ${g.vm}: [${d.why}] ${g.unit ? `${g.unit}: ` : ""}${g.example.slice(0, 180)}${g.count > 1 ? ` (x${g.count} in the hour)` : ""}` });
+		// Unjudged findings are never marked (no rk): they are reported again until a judge has answered.
+		findings.push({ level: d.level, rank, vm: g.vm, ...(d.why !== "unjudged" ? { rk } : {}), text: `log ${g.vm}: [${d.why}] ${g.unit ? `${g.unit}: ` : ""}${g.example.slice(0, 180)}${g.count > 1 ? ` (x${g.count} in the hour)` : ""}` });
 	}
 	for (const [k, at] of Object.entries(st.reported)) if (now - Date.parse(at) > 2 * REPORT_AGAIN_MS) delete st.reported[k];
-	findings.sort((a, b) => a.rank - b.rank);
-	const events: { level: "alert" | "info"; text: string }[] = findings.slice(0, MAX_EVENTS).map(({ level, text }) => ({ level, text }));
-	if (findings.length > MAX_EVENTS) events.push({ level: "info", text: `log sweep: ${findings.length - MAX_EVENTS} more finding(s) this hour (ask the agent to run guest_diag on the VM for detail)` });
+	findings.sort((a, b) => a.rank - b.rank); // stable: equal ranks keep the broker's VM order
+	// The places are shared between guests: each guest's best finding first (by rank), then the rest by rank. Only the
+	// findings shown are marked as reported; a cut one is reported by the next sweep in which its message comes again.
+	const chosen = new Set<(typeof findings)[number]>();
+	const placed = new Set<string>();
+	for (const f of findings) if (chosen.size < MAX_EVENTS && !placed.has(f.vm)) { chosen.add(f); placed.add(f.vm); }
+	for (const f of findings) if (chosen.size < MAX_EVENTS) chosen.add(f);
+	const shown = findings.filter((f) => chosen.has(f)), cut = findings.filter((f) => !chosen.has(f));
+	for (const f of shown) if (f.rk) st.reported[f.rk] = nowIso;
+	const events: { level: "alert" | "info"; text: string }[] = shown.map(({ level, text }) => ({ level, text }));
+	if (cut.length) events.push({ level: "info", text: `log sweep: ${cut.length} more finding(s) this hour on ${[...new Set(cut.map((f) => f.vm))].join(", ")}, not shown and not marked as reported: they come back when the message recurs (ask the agent to run guest_diag on the VM for detail)` });
 
 	const ok = sweep.sources.filter((s) => s.status === "ok");
 	const down = sweep.sources.filter((s) => s.status !== "ok").map((s) => s.vm);

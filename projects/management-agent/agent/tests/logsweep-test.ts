@@ -119,6 +119,30 @@ check("F03: a hostile journal line and an ssh error tail reach the feed with no 
 check("F03: feedText keeps ordinary text as it is and shows a control as a visible escape",
 	feedText("storage  sr-1 is 81 % used") === "storage  sr-1 is 81 % used" && feedText("a\x1bb\nc") === "a\\x1bb c", feedText("a\x1bb\nc"));
 
+// 4c. F11 / E055: the six places per sweep are shared between guests, and only findings that were SHOWN are marked as
+// reported. Before, every finding was stamped before the cut, so one guest's burst of crit-priority lines kept another
+// guest's findings out of the feed for 24 hours.
+{
+	const burst = Array.from({ length: 7 }, (_, i) => line(`noisy kind ${"abcdefg"[i]} happened`, "2026-11-30T21:00:01.000Z", 2, "evil.service"));
+	const bLine = line("EXT4-fs error (device xvda2): ext4_find_entry", "2026-11-30T21:00:02.000Z", 3, "kernel");
+	const two: Sweep = { skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: burst }, { vm: "lab-b", status: "ok", lines: [bLine] }] };
+	const t0 = Date.parse("2026-11-30T21:05:00Z");
+	const s1 = await runSweep(two, null, async (gs) => gs.map(() => "act" as Judged), { model: "m1", alerts: true, now: t0 });
+	const finding = (t: string) => t.startsWith("log ") && !t.startsWith("log sweep:");
+	const shown = s1.events.filter((e) => finding(e.text));
+	check("F11: seven crit kinds on one guest do not keep another guest's act finding out of the feed",
+		shown.length === 6 && shown.some((e) => /^log lab-b: \[act\] kernel: EXT4-fs error/.test(e.text)), JSON.stringify(s1.events.map((e) => e.text)));
+	const more = s1.events.find((e) => /more finding/.test(e.text))?.text ?? "";
+	check("F11: the count line names the guest whose findings were cut", /2 more finding\(s\)/.test(more) && /lab-a/.test(more) && !/lab-b/.test(more), more);
+	check("E055: only the findings shown are marked as reported", Object.keys(s1.state.reported).length === 6, JSON.stringify(s1.state.reported));
+	// The next hour the same seven messages come again (new times): the two that were cut are reported now.
+	const again: Sweep = { skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: burst.map((l) => ({ ...l, t: "2026-11-30T22:00:01.000Z" })) }] };
+	const s2 = await runSweep(again, deepFreeze(structuredClone(s1.state)), async (gs) => gs.map(() => "act" as Judged), { model: "m1", alerts: true, now: t0 + 3600_000 });
+	const shown2 = s2.events.filter((e) => finding(e.text));
+	check("E055: a finding that was cut is reported by the next sweep that sees it again", shown2.length === 2 && /2 already reported today/.test(s2.summary) === false && /5 already reported today/.test(s2.summary),
+		JSON.stringify({ ev: s2.events.map((e) => e.text), sum: s2.summary }));
+}
+
 // 5. ollamaJudge: reply validation through a fake fetch.
 const groups = g1.groups.filter((g) => g.prio > 2);
 const fakeFetch = (content: unknown, status = 200) => (async () => new Response(JSON.stringify({ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }), { status })) as unknown as typeof fetch;
