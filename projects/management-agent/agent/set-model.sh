@@ -43,12 +43,18 @@ model=$1 ctx=${2-}
 # model name is never pasted into JSON by hand).
 info=$(/usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1]}))' $model | curl -fsS --max-time 30 $LLM/api/show -d @-) \
   || { print -u2 "set-model: Ollama could not describe $model"; exit 1; }
-read -r caps maxctx <<<"$(print -r -- $info | /usr/bin/python3 -I -c '
+# Two lines: the capabilities joined by "," (a name containing a space stays on line 1), then the maximum context
+# as a whole number (0 when Ollama gives none). Before 2026-12-01 (E050) both shared one space-separated line, so
+# a space in a capability name spilled into the context, and a failed parse looked like "cannot call tools".
+parsed=$(print -r -- $info | /usr/bin/python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 mi = d.get("model_info", {})
 ctx = next((v for k, v in mi.items() if k.endswith(".context_length")), 0)
-print(",".join(d.get("capabilities") or []) or "-", ctx)')"
+print(",".join(str(c).replace("\n", " ") for c in d.get("capabilities") or []) or "-")
+print(int(ctx))') || { print -u2 "set-model: could not read the capabilities and context of $model from Ollama's reply"; exit 1; }
+caps=${parsed%%$'\n'*} maxctx=${parsed#*$'\n'}
+[[ $maxctx =~ '^[0-9]+$' ]] || { print -u2 "set-model: Ollama gave no usable maximum context for $model"; exit 1; }
 [[ ,$caps, == *,tools,* ]] || { print -u2 "set-model: $model cannot call tools (capabilities: $caps): the agent needs tools"; exit 1; }
 if [[ -n $ctx ]]; then
   [[ $ctx =~ '^[0-9]+$' ]] || { print -u2 "set-model: context must be a number of tokens"; exit 1; }
