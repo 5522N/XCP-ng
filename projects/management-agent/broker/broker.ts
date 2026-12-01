@@ -907,14 +907,14 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 	const tok = Buffer.from(token);
 	const server = createServer(guardedListener(async (req, res) => {
 		const t0 = Date.now();
-		// Parsed inside the try (F02): Node's HTTP parser accepts targets such as "//" or "//x:y/" that new URL() refuses,
-		// and a throw here used to reject the listener before any answer. The token is checked first, so a caller
-		// without it still gets the same 401 as before, whatever its target.
+		// Parsed inside the try (F02), in the same place as before (ahead of the token check, which no route precedes):
+		// Node's HTTP parser accepts targets such as "//" or "//x:y/" that new URL() refuses, and a throw here used to
+		// reject the listener before any answer. Such a target is now a 400.
 		let url: URL | undefined;
 		let status = 200;
 		try {
-			if (!tokenOk(req, tok)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
 			try { url = new URL(req.url ?? "/", "http://broker"); } catch { status = 400; return send(res, 400, { error: "bad request target" }); }
+			if (!tokenOk(req, tok)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
 			if (req.method === "POST") {
 				for (const [re, route] of POST_ROUTES) {
 					const m = url.pathname.match(re);
@@ -936,7 +936,7 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			if (!(e instanceof VerbError || e instanceof WebAuthnError)) console.error(scrub(String(e?.stack ?? e)));
 		} finally {
 			// One line per request; the path is scrubbed too, and query strings are dropped. A target that could not be
-			// parsed (or was never parsed, for a request without the token) is not echoed at all.
+			// parsed is not echoed at all.
 			console.log(`${new Date().toISOString()} ${req.method} ${url ? scrub(url.pathname) : "(target not parsed)"} ${status} ${Date.now() - t0}ms`);
 		}
 	}));
@@ -1090,7 +1090,7 @@ async function selftest(): Promise<number> {
 		s.write(`${line}\r\nHost: x\r\n${tok ? `Authorization: Bearer ${tok}\r\n` : ""}Connection: close\r\n\r\n`);
 	});
 	const noTok = await rawReq("GET // HTTP/1.1", null), withTok = await rawReq("GET //x:y/ HTTP/1.1", token);
-	check("F02: GET // without a token is refused (401) and does not end the broker", /^HTTP\/1\.1 401 /.test(noTok), noTok.split("\r\n")[0] || "no response");
+	check("F02: GET // without a token is a 400 and does not end the broker", /^HTTP\/1\.1 400 /.test(noTok), noTok.split("\r\n")[0] || "no response");
 	check("F02: an unparsable target with the token is a 400 and the broker keeps serving", /^HTTP\/1\.1 400 /.test(withTok) && (await get("/v1/ping")).status === 200, withTok.split("\r\n")[0] || "no response");
 	{
 		// F02 case 2: a handler that throws after writeHead(200) ends that one response; the next request is served.
