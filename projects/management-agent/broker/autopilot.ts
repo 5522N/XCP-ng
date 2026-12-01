@@ -30,6 +30,7 @@ type State = {
 	ledger: Ledger[]; breaker: Record<string, number>; haltSeen: Record<string, number>; announced: Record<string, string>;
 	live: Record<string, { lastOk?: number; failingSince?: number }>; lastSnapshotDay?: string; running: Record<string, string>; // key -> plan id
 	lapsed: Record<string, number>; // attempt key -> how many of its approved plans lapsed while the lock was busy (E086)
+	unknownSince: Record<string, number>; // plan id -> when its status first could not be read (E024)
 };
 export const LIMITS: Record<Rb, { n: number; per: "day" | "month" }> = {
 	start: { n: 3, per: "day" }, reboot: { n: 1, per: "day" }, service: { n: 3, per: "day" }, backup: { n: 1, per: "day" }, snapshot: { n: 50, per: "day" }, patch: { n: 1, per: "month" },
@@ -119,8 +120,8 @@ export function createAutopilot(d: AutopilotDeps) {
 	const swFile = join(d.stateDir, "autopilot.json"), stFile = join(d.stateDir, "autopilot-state.json");
 	if (!existsSync(swFile)) writeFileSync(swFile, JSON.stringify({ enabled: true }, null, 1), { mode: 0o600 });
 	const read = <T>(f: string, def: T): T => { try { return { ...def, ...JSON.parse(readFileSync(f, "utf8")) }; } catch { return def; } };
-	let st: State = read<State>(stFile, { ledger: [], breaker: {}, haltSeen: {}, announced: {}, live: {}, running: {}, lapsed: {} });
-	st.lapsed ??= {}; // a state file from before E086 has none
+	let st: State = read<State>(stFile, { ledger: [], breaker: {}, haltSeen: {}, announced: {}, live: {}, running: {}, lapsed: {}, unknownSince: {} });
+	st.lapsed ??= {}; st.unknownSince ??= {}; // a state file from before E086/E024 has none
 	const save = () => writeFileSync(stFile, JSON.stringify(st, null, 1), { mode: 0o600 });
 	const cfg = (): RemediationConfig => read<RemediationConfig>(d.configFile, { keep_running: {}, services: {}, start_grace_min: 10, reboot_after_min: 15, snapshot_max_age_days: 14, patch_retry_hours: [10, 20] });
 	let running = false;
@@ -191,8 +192,18 @@ export function createAutopilot(d: AutopilotDeps) {
 	/** Settle the outcomes of runbook plans started earlier. */
 	async function settle() {
 		for (const [key, id] of Object.entries(st.running)) {
-			const s = d.planStatus(id);
-			if (!s || s === "approved" || s === "executing") continue;
+			let s = d.planStatus(id);
+			// No status: the plan file is gone or unreadable (planStatus answers undefined). A moment's unreadable file
+			// (caught mid-write) is waited out; after 10 min the runbook is settled as interrupted, outcome unknown, so it
+			// no longer blocks that runbook on that target as "already running" for ever (E024).
+			let lost = false;
+			if (!s) {
+				st.unknownSince[id] ??= now();
+				if (now() - st.unknownSince[id] < 10 * MIN) continue;
+				s = "interrupted"; lost = true;
+			}
+			delete st.unknownSince[id];
+			if (s === "approved" || s === "executing") continue;
 			delete st.running[key];
 			const l = [...st.ledger].reverse().find((x) => x.plan === id);
 			if (l) l.outcome = s === "done" ? "done" : s === "interrupted" ? "interrupted" : "failed";
@@ -200,7 +211,7 @@ export function createAutopilot(d: AutopilotDeps) {
 			else {
 				st.breaker[key] = (st.breaker[key] ?? 0) + 1;
 				const stop = st.breaker[key] >= 2;
-				await d.logmd(`Autopilot runbook ${s}** ${key} (plan \`${id}\`).${stop ? " Second failure in a row: the circuit breaker stops it there until the owner resets it (autopilot-ctl.sh reset)." : ""}`);
+				await d.logmd(`Autopilot runbook ${s}** ${key} (plan \`${id}\`${lost ? ": its plan record has been missing or unreadable for 10 min, outcome unknown, check the target" : ""}).${stop ? " Second failure in a row: the circuit breaker stops it there until the owner resets it (autopilot-ctl.sh reset)." : ""}`);
 				await d.notify(stop ? "vmh000 autopilot NEEDS YOU" : "vmh000 autopilot", `${key.replace(":", " ")} ${s}${stop ? "; stopped trying (2 failures)" : ""}`);
 			}
 		}

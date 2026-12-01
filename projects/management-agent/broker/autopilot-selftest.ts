@@ -133,6 +133,18 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		writeFileSync(resetFile, '{"keys":["start:a"]}'); now += 60_000; await ap.tick();
 		check("autopilot breaker: a half-written reset request is kept and applied once it reads whole", keptHalf && !existsSync(resetFile) && !(ap.status() as any).breaker["start:a"], `kept=${keptHalf}`);
 
+		// E024: a runbook whose plan record is gone (or never reads again) is settled as interrupted after 10 min,
+		// instead of staying "already running" for ever.
+		host = { a: { power: "halted" } }; up = {};
+		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
+		const pid0 = Object.values((ap.status() as any).running)[0] as string;
+		delete statusOf[pid0];
+		now += 5 * 60_000; await ap.tick();
+		const stillRunning = (ap.status() as any).running["start:a"] === pid0;
+		now += 10 * 60_000; await ap.tick();
+		const s24 = ap.status() as any;
+		check("autopilot: a runbook whose plan record is missing is settled as interrupted after a grace time", stillRunning && s24.running["start:a"] !== pid0 && s24.recent.find((l: any) => l.plan === pid0)?.outcome === "interrupted" && s24.breaker["start:a"] === 1, JSON.stringify({ stillRunning, running: s24.running, breaker: s24.breaker }));
+
 		// service: only listed units.
 		host = { a: { power: "running", ip: "198.51.100.1" } }; up = { "198.51.100.1": true };
 		ap = fresh(); now = Date.parse("2026-12-02T11:05:00Z"); failed = ["nginx.service", "sshd.service"]; await ap.tick();
