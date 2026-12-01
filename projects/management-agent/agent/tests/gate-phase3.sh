@@ -43,11 +43,17 @@ pid=$(docker exec vmh000-agent sh -c 'for p in /proc/[0-9]*; do tr "\\0" " " < $
 [[ $pid == <-> ]] || { say "FAIL could not find the node process"; exit 1; }
 nowms() { /usr/bin/python3 -c 'import datetime; print(datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z")'; }  # macOS date has no %N
 started0=$(docker inspect -f '{{.State.StartedAt}}' vmh000-agent)
+# Since 2026-12-01 (E075) the gate FAILS when the call is not seen within 90 s or the kill does not go through:
+# before, it killed anyway after the timeout and logged "call seen", and a failed kill left $killed unset, so
+# set -u aborted with an unrelated message.
+seen=0
 for i in {1..450}; do
-  api GET "/api/conversations/$conv/entries?limit=50" | jq -e '[.entries[].tool_calls[]?.name] | index("host_health")' >/dev/null && break
+  api GET "/api/conversations/$conv/entries?limit=50" | jq -e '[.entries[].tool_calls[]?.name] | index("host_health")' >/dev/null && { seen=1; break; }
   sleep 0.2
 done
-docker exec vmh000-agent sh -c "kill -9 $pid" && killed=$(nowms)
+(( seen )) || { say "FAIL the host_health call was not seen within 90 s; no SIGKILL sent (conversation $conv, submission $sub)"; exit 1; }
+docker exec vmh000-agent sh -c "kill -9 $pid" || { say "FAIL could not send SIGKILL to node (pid $pid) in the container"; exit 1; }
+killed=$(nowms)
 say "host_health call seen; SIGKILL sent to node (pid $pid) at $killed"
 
 for i in {1..60}; do

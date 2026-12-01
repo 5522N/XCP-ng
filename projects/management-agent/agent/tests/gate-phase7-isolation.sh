@@ -27,10 +27,12 @@ no() { echo "FAIL $1 ($2)"; }
 # probe <ssh array name> <cmd>: run a probe in a sandbox, print its output on one line
 probe() { local -a s; s=("${(@P)1}"); "${s[@]}" "$2" 2>&1 | tr '\n' ' '; }
 # Expect an attempt to FAIL (blocked): curl exit 28 (timeout) or 7 (refused) count as blocked; ping 100% loss.
+# The exit code is matched EXACTLY (since 2026-12-01, E075): "exit=127" (a missing curl or ping in the sandbox),
+# 126, 255 or 22 used to contain "exit=1"/"exit=2"/"exit=28" as text and counted as blocked.
 tcp() { probe $1 "curl -s -m 6 -o /dev/null telnet://$2:$3; echo exit=\$?"; }
 pg()  { probe $1 "ping -c 2 -W 2 $2 >/dev/null 2>&1; echo exit=\$?"; }
-blocked() { [[ $2 == *exit=28* || $2 == *exit=7* || $2 == *exit=1* || $2 == *exit=2* ]] && ok "$1 blocked" "$2" || no "$1 blocked" "$2"; }
-allowed() { [[ $2 == *exit=0* ]] && ok "$1 works" "$2" || no "$1 works" "$2"; }
+blocked() { [[ $2 =~ 'exit=(28|7|1|2)( |$)' ]] && ok "$1 blocked" "$2" || no "$1 blocked" "$2"; }
+allowed() { [[ $2 =~ 'exit=0( |$)' ]] && ok "$1 works" "$2" || no "$1 works" "$2"; }
 
 # This test probes and spoofs ON PURPOSE: hold both sandboxes from the broker's guard (PHASE8.md 8c) for its
 # duration, or the guard would pause them (in act mode) or report them (in observe mode).
