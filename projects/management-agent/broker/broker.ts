@@ -514,13 +514,19 @@ export function patchRunDay(year: number, month0: number): Date {
 	const firstTue = ((2 - firstDow + 7) % 7) + 1;
 	return new Date(Date.UTC(year, month0, firstTue + 8));
 }
+/** File names in `dir`, or none when the folder does not exist (E014: the git-ignored logs/ folder is made by the first
+ *  monthly run, so a fresh checkout has none, and /v1/patch-status answered 500). Only ENOENT is swallowed: any other
+ *  error (permissions, not a folder) still throws, so a real fault is not read as "no logs". */
+export function listOrEmpty(dir: string): string[] {
+	try { return readdirSync(dir); } catch (e: any) { if (e?.code === "ENOENT") return []; throw e; }
+}
 async function patchStatus() {
 	const stateFile = join(STATE_DIR, "patch-last-month");
 	const last = existsSync(stateFile) ? readFileSync(stateFile, "utf8").trim() : null;
 	const now = new Date();
 	const thisMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
 	const next = last === thisMonth ? patchRunDay(now.getFullYear(), now.getMonth() + 1) : patchRunDay(now.getFullYear(), now.getMonth());
-	const logs = readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
+	const logs = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 	const latest = logs.at(-1);
 	const summaries = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8").split("\n").filter((l) => /^=== \S+ \S+ (done\.|patch-monthly start)|PREFLIGHT FAILED/.test(l)) : []; // not the "result {json}" line
 	const launchd = await run("/bin/launchctl", ["list", "local.vmh000.patch-monthly"]);
@@ -681,7 +687,7 @@ function autopilotDeps() {
 			});
 		},
 		patchFailed: async () => {
-			const logs = readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
+			const logs = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 			const latest = logs.at(-1);
 			if (!latest) return { month: "", vms: [] };
 			// Names come from the run's machine-readable result line, not from the free-text summary (autopilot.ts).
@@ -900,7 +906,7 @@ async function selftest(): Promise<number> {
 
 	// 0. Real files the broker serves from: scrub them and count redactions BY LABEL only. An exact-value
 	//    hit ([REDACTED:<ITEM>]) would mean a real secret sits in a repo file: that is a FAIL to act on.
-	const realFiles = [join(PROJECT, "LOG.md"), ...readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-.*\.log$/.test(f)).map((f) => join(PROJECT, "logs", f))];
+	const realFiles = [join(PROJECT, "LOG.md"), ...listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-.*\.log$/.test(f)).map((f) => join(PROJECT, "logs", f))];
 	const labels = new Map<string, number>();
 	for (const file of realFiles) for (const m of scrub(readFileSync(file, "utf8")).matchAll(/\[REDACTED(?::([A-Za-z0-9_-]+))?\]/g)) labels.set(m[1] ?? "field", (labels.get(m[1] ?? "field") ?? 0) + 1);
 	// *_EMAIL items are account identifiers, not credentials: still scrubbed from every response, but a
@@ -1302,6 +1308,15 @@ async function selftest(): Promise<number> {
 	}
 	rmSync(join(tmpdir(), `vmh000-passkeys-selftest-${process.pid}.json`), { force: true });
 
+	{
+		// E014: logs/ is git-ignored and made by the first monthly run: a fresh checkout has none, and patch-status, the
+		// autopilot's patch check and this self-test used to throw. A missing folder is "no logs yet"; other errors still throw.
+		let missing: string;
+		try { missing = JSON.stringify(listOrEmpty(join(tmpdir(), `vmh000-no-such-logs-${process.pid}`))); } catch (e: any) { missing = `threw ${e?.code ?? e}`; }
+		let notDir = "returned";
+		try { listOrEmpty(fileURLToPath(import.meta.url)); } catch (e: any) { notDir = `threw ${e?.code ?? e}`; }
+		check("E014: a missing logs folder reads as no logs; a path that is not a folder still throws", missing === "[]" && notDir.startsWith("threw"), `${missing}, ${notDir}`);
+	}
 	check("patch day rule matches patch-monthly.sh (2026-12 -> 2026-12-09)", patchRunDay(2026, 11).toISOString().startsWith("2026-12-09"));
 	{
 		// E015: the entry's day heading and its time must come from the same (local) clock, as `date +%F` and
