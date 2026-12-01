@@ -1,0 +1,14 @@
+#!/bin/sh
+# commit-msg: check the message with the pre-commit scanner (addresses, MACs, site values; guest names allowed).
+#
+# Why (finding E045, handoff H20, 2026-12-01): commit messages are pushed with the history, but before this hook nothing
+# checked them, so an address or a site value typed into a message went out although the same text in a file would
+# have been refused. The rules live in ONE place: pre-commit's --message mode (check_message) reads the message as a
+# document, checks "#" lines too (git keeps them with commit -m) and drops only what follows git's exact scissors line.
+# It refuses any IPv4 address that is not a generic constant (loopback included), any MAC outside the placeholder and
+# documentation blocks, and every value of the local site.conf except guest names.
+#
+# git passes the path of the message file as $1. Enabled like pre-commit: `git config core.hooksPath .githooks`.
+# A refusal keeps the message in .git/COMMIT_EDITMSG; fix the text and commit again. Bypass only with the owner's
+# agreement (git commit --no-verify), as for pre-commit.
+exec "$(dirname "$0")/pre-commit" --message "$1"
