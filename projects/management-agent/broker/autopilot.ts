@@ -367,10 +367,11 @@ export function createAutopilot(d: AutopilotDeps) {
 					const ok = await d.probe(v.ip, c.keep_running[v.name].probe) || await d.probe(v.ip, c.keep_running[v.name].probe);
 					if (ok) { live.lastOk = t; live.failingSince = undefined; } else { failing++; live.failingSince ??= t; }
 				}
-				// Most probes fail (strictly more than half): the Mac's network, not the VMs. Equivalent to the documented rule
-				// "reboot only while most OTHER probes pass" for the failing VM (E088: ">= 0.5" took one dead VM of two for a
-				// network fault, so with two keep-running VMs nothing was ever rebooted).
-				const netSuspect = probed >= 2 && failing / probed > 0.5;
+				// Half or more of the probes fail: taken for the Mac's network, not the VMs, so nothing is rebooted. Review item
+				// E088 wants "strictly more than half" (today one dead VM of two is never rebooted, and two silent VMs of four
+				// are not either). That change makes the autopilot reboot MORE by itself, so it is HELD for the owner's decision
+				// (2026-12-01): the fix is on branch fix/autopilot, commit a33d539 (this line with "> 0.5", plus its check).
+				const netSuspect = probed >= 2 && failing / probed >= 0.5;
 				if (netSuspect) await once("net-suspect", `${failing} of ${probed} keep-running VMs do not answer: probably the Mac's network or the host, so no VM is rebooted`);
 				for (const v of vms) {
 					const hold = v.tags.includes("maintenance") ? "maintenance" : v.tags.includes("contained") ? "contained" : undefined;
