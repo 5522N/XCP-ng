@@ -955,7 +955,7 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 		} finally {
 			// One line per request; the path is scrubbed too, and query strings are dropped. A target that could not be
 			// parsed is not echoed at all.
-			console.log(`${new Date().toISOString()} ${req.method} ${url ? scrub(url.pathname) : "(target not parsed)"} ${status} ${Date.now() - t0}ms`);
+			console.log(`${new Date().toISOString()} ${req.method} ${url ? scrub(url.pathname) : "(target not parsed)"} ${res.headersSent ? res.statusCode : status} ${Date.now() - t0}ms`); // the status really sent (REVIEW-6)
 		}
 	}));
 	// E096: a failed listen (EADDRINUSE) emitted 'error' with no listener, an uncaught exception. Now it rejects the start,
