@@ -24,5 +24,20 @@ check("F03: feedText shows controls as visible escapes and makes one line; ordin
 	feedText("a\x1b[2Kb\nfake item\u009b") === "a\\x1b[2Kb fake item\\x9b" && feedText("host health: 12/12 checks pass") === "host health: 12/12 checks pass", feedText("a\x1b[2Kb\nfake item\u009b"));
 check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh1234") === "XO_TOKEN=[REDACTED]", feedText("XO_TOKEN=abcdefgh1234"));
 
+// E008: the autopilot duty reports "not running" once when it starts and once when it ends, not on every 2-minute run.
+{
+	const ap = DUTIES.autopilot;
+	replies = { autopilot: { running: false } };
+	const a1 = await ap.check(null, deps);
+	const a2 = await ap.check(deepFreeze(structuredClone(a1.state)), deps);
+	replies = { autopilot: { running: true, enabled: true, recent: [], breaker: {}, halted_waiting: {}, liveness: {} } };
+	const a3 = await ap.check(deepFreeze(structuredClone(a2.state)), deps);
+	const a4 = await ap.check(deepFreeze(structuredClone(a3.state)), deps);
+	check("E008: autopilot not running: one alert when it starts, none on the next run",
+		a1.events.length === 1 && a1.events[0].level === "alert" && !a1.ok && a2.events.length === 0 && !a2.ok, JSON.stringify([a1.events, a2.events]));
+	check("E008: autopilot running again: one 'recovered' event, then quiet",
+		a3.events.length === 1 && a3.events[0].level === "recovered" && /autopilot/.test(a3.events[0].text) && a3.ok && a4.events.length === 0, JSON.stringify([a3.events, a4.events]));
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

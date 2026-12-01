@@ -168,7 +168,10 @@ export const DUTIES: Record<string, Duty> = {
 		title: "autopilot", every: 2 * MIN, quiet: true,
 		async check(prev, d) {
 			const a: any = await brokerGet(d.broker, "autopilot");
-			if (a.running === false) return { ok: false, summary: "not running in the broker", state: prev ?? {}, events: prev?.down ? [] : [{ level: "alert" as const, text: "the autopilot is not running in the broker" }] };
+			// E008: `down` is remembered in the state, so the alert is written once when the autopilot stops (before,
+			// nothing set it and the same alert, each starting a triage, came every 2 minutes) and a recovery once when it
+			// runs again. The rest of the state (seen, breakers ...) is kept for when it comes back.
+			if (a.running === false) return { ok: false, summary: "not running in the broker", state: { ...(prev ?? {}), down: true }, events: prev?.down ? [] : [{ level: "alert" as const, text: "the autopilot is not running in the broker" }] };
 			const key = (r: any) => `${r.at}|${r.rb}|${r.target}|${r.outcome ?? "running"}`;
 			const seen: string[] = prev?.seen ?? [];
 			const fresh = (a.recent ?? []).filter((r: any) => !seen.includes(key(r))).reverse();
@@ -179,6 +182,7 @@ export const DUTIES: Record<string, Duty> = {
 				summary: `autopilot ${a.enabled ? "on" : "OFF"}; ${failing.length ? `NOT ANSWERING: ${failing.join(", ")}` : "keep-running VMs answer"}${breakers.length ? `; breakers open: ${breakers.join(", ")}` : ""}`,
 				state: { seen: [...seen, ...fresh.map(key)].slice(-400), breakers, waiting, failing },
 				events: [
+					...(prev?.down ? [{ level: "recovered" as const, text: "the autopilot runs again in the broker" }] : []),
 					...fresh.map((r: any) => ({ level: (r.outcome === "failed" || r.outcome === "interrupted" ? "alert" : "info") as any,
 						text: `autopilot ${r.rb} ${r.target}: ${r.outcome ?? "started"} (${String(r.why).slice(0, 140)})` })),
 					...diff(prev?.breakers, breakers, (n) => `autopilot stopped trying ${n} after 2 failures: needs the owner`, (n) => `autopilot breaker cleared: ${n}`),
