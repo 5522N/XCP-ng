@@ -3,7 +3,9 @@
 #
 # Usage: vm-contain.sh pause    <vm-name> <reason>   freeze it NOW (xe vm-pause: CPU, disk and network stop; memory
 #                                                    kept as evidence); if pausing fails, force it off
-#        vm-contain.sh shutdown <vm-name> <reason>   force it off now (xe vm-shutdown force=true)
+#        vm-contain.sh shutdown <vm-name> <reason>   force it off now (xe vm-shutdown force=true); a paused VM is forced
+#                                                    off AS IT IS, never unpaused first (only if XAPI refuses that is it
+#                                                    unpaused and forced off, and paused again should that fail too)
 #        vm-contain.sh release  <vm-name> <reason>   undo: unpause it (or start it, if it was forced off), untag
 #
 # Contained VMs are tagged `contained` and carry other-config:contained = "<when> <action> <reason>"; while tagged,
@@ -44,8 +46,15 @@ case $op in
     else act="already $st"; fi ;;
   shutdown)
     if [ "$st" = halted ]; then act="already halted"; else
-      [ "$st" = paused ] && xe vm-unpause uuid=$u
-      xe vm-shutdown uuid=$u force=true && act=forced-off || { echo "FAIL could not force off"; exit 1; }
+      # A paused (contained) VM is forced off directly (E132, 2026-12-01): unpausing it first let it run again between
+      # the two calls, which is what containment exists to prevent, and left it RUNNING if the forced shutdown then
+      # failed. XAPI probably accepts a hard shutdown of a paused VM (not tested on the host), so the unpause is now
+      # only the fallback, and a failed fallback pauses the VM again before reporting.
+      if xe vm-shutdown uuid=$u force=true; then act=forced-off
+      elif [ "$st" = paused ]; then
+        if xe vm-unpause uuid=$u && xe vm-shutdown uuid=$u force=true; then act="forced-off (after unpause)"
+        else xe vm-pause uuid=$u 2>/dev/null; echo "FAIL could not force off (power state now $(xe vm-param-get uuid=$u param-name=power-state))"; exit 1; fi
+      else echo "FAIL could not force off"; exit 1; fi
     fi ;;
   release)
     case ",$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')," in *,contained,*) ;; *) echo "FAIL $name is not contained"; exit 1 ;; esac
