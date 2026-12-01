@@ -106,7 +106,11 @@ import { writeSync } from "node:fs";
 // Replace execFileSync before cli.ts is evaluated: the Keychain read returns a dummy token and is reported;
 // anything else (open, a real security call) is refused.
 cp.execFileSync = (file) => {
-	if (file === "/usr/bin/security") { writeSync(2, "STUB keychain-read\\n"); return "dummy-token\\n"; }
+	if (file === "/usr/bin/security") {
+		writeSync(2, "STUB keychain-read\\n");
+		if (process.env.CLI_TEST_KEYCHAIN === "fail") throw new Error("stub: The specified item could not be found in the keychain.");
+		return "dummy-token\\n";
+	}
 	throw new Error("stub: execFileSync " + file + " refused in the test");
 };
 syncBuiltinESMExports();
@@ -119,9 +123,11 @@ globalThis.fetch = async (url, init) => {
 	return new Response(sc.body, { status: sc.status, headers: { "content-type": sc.type ?? "application/json" } });
 };
 `);
-const run = (args: string[], reply: unknown = "none") => {
+// HOME points at the temporary folder: cli.ts builds the keychain path from homedir(), so even a broken stub could
+// not reach the real login keychain.
+const run = (args: string[], reply: unknown = "none", extraEnv: Record<string, string> = {}) => {
 	const r = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, CLI, ...args], {
-		encoding: "utf8", env: { ...process.env, AGENT_URL: "http://agent.invalid:8470", CLI_TEST_REPLY: JSON.stringify(reply) } });
+		encoding: "utf8", env: { ...process.env, HOME: tmp, AGENT_URL: "http://agent.invalid:8470", CLI_TEST_REPLY: JSON.stringify(reply), ...extraEnv } });
 	return { code: r.status, stdout: r.stdout, stderr: r.stderr };
 };
 
@@ -148,6 +154,9 @@ try {
 	const refused = run(["watch"], "refuse");
 	check("e2e E048: a refused connection prints one line naming the agent URL and exits 1",
 		refused.code === 1 && errLines(refused.stderr).length === 1 && errLines(refused.stderr)[0].startsWith("cannot reach the agent at http://agent.invalid:8470") && noStack(refused.stderr), JSON.stringify(refused));
+	const kc = run(["status"], "none", { CLI_TEST_KEYCHAIN: "fail" });
+	check("e2e E048: a Keychain failure is not reported as a connection failure, and no request is made",
+		kc.code !== 0 && kc.stderr.includes("could not be found in the keychain") && !kc.stderr.includes("cannot reach the agent") && !kc.stderr.includes("STUB fetch"), JSON.stringify(kc));
 	const jsonErr = run(["sub", "12"], { status: 404, body: JSON.stringify({ error: "no such submission\u001b[2K" }) });
 	check("e2e E048: a JSON error reply still prints its error text, encoded, and exits 1",
 		jsonErr.code === 1 && errLines(jsonErr.stderr).join("|") === "HTTP 404: no such submission\\u001b[2K", JSON.stringify(jsonErr));

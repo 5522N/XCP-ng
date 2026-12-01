@@ -90,14 +90,16 @@ export function formatApprovals(j: any): string[] {
 // E048: the reply is read as text and parsed here, so a reply that is not JSON (the agent still starting, a proxy's
 // HTML error page) and a connection that fails end with one line on stderr and exit 1, not a stack trace.
 async function call(method: string, path: string, body?: unknown) {
-	let r: Response;
+	// The token is read outside the try: a Keychain failure is not a connection failure and keeps its own error.
+	const auth = `Bearer ${token()}`;
+	let r: Response, text: string;
 	try {
-		r = await fetch(`${URL_BASE}${path}`, { method, headers: { authorization: `Bearer ${token()}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+		r = await fetch(`${URL_BASE}${path}`, { method, headers: { authorization: auth, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+		text = await r.text(); // inside the try: a reply cut off mid-body is a connection failure too
 	} catch (e: any) {
 		// fetch reports a refused or unresolvable connection as "fetch failed"; the useful part is in its cause.
 		err(oneLine(`cannot reach the agent at ${URL_BASE}: ${e?.cause?.code ?? e?.cause?.message ?? e?.message ?? e}`)); process.exit(1);
 	}
-	const text = await r.text();
 	let j: any;
 	try { j = JSON.parse(text); } catch {
 		// Show the start of what came back (encoded, one line) so the cause can be guessed; a success status with a
