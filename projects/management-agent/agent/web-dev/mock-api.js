@@ -33,6 +33,7 @@ export async function mockApi(path, opts = {}) {
 		if (p === "/api/approvals") return json(MOCK_MISC.approvals);
 		if (p === "/api/watch") return json(MOCK_MISC.watch);
 		const verb = p.match(/^\/api\/view\/([a-z-]+)$/)?.[1];
+		if (simFailing.has(verb)) return json({ error: `mock: /api/view/${verb} failing on purpose (test)` }, 502);
 		switch (verb) {
 			case "vms": return json(MOCK_VMS);
 			case "inventory": return json({ ...MOCK_INVENTORY, running: Date.now() < refresh.runningUntil });
@@ -81,6 +82,8 @@ export async function mockApi(path, opts = {}) {
 function emit(type, data, conv) { for (const l of listeners) l(type, data, conv); }
 /** Test hook: delete a VM from the fixtures (as if destroyed while the console is open). */
 export function removeVm(vm) { for (const a of [MOCK_VMS, MOCK_INVENTORY.vms]) { const i = a.findIndex((x) => (x.name ?? x.vm) === vm); if (i >= 0) a.splice(i, 1); } return true; }
+/** Test hook (web-dev/scene3d-test.mjs via mock-sim.js): view verbs that answer 502, to test a failing source. */
+export const simFailing = new Set();
 /** Simulation hook (web-dev/mock-sim.js, 3D tab): an inventory collection "runs" for ms milliseconds. */
 export function simCollect(ms) { refresh.runningUntil = Math.max(refresh.runningUntil, Date.now() + ms); }
 /** Test hook: change one VM's pending count, so a refresh has a real difference to apply. */

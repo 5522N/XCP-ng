@@ -30,6 +30,9 @@
 //
 // Units are scene units (about a metre); y is up. Every position is the centre of the object's footprint on the floor.
 
+/** The scene key of a VM: its XO uuid (two VMs may share a NAME, never a uuid), or its name when no uuid is known. */
+export const sceneId = (r) => (r.uuid ? String(r.uuid) : `name:${r.name}`);
+
 export const DIM = {
 	SP: 1.75,            // VM pitch along a lane (block width is 1.1)
 	GAP: 1.5,            // distance from the spine to the first VM on either side
@@ -58,7 +61,8 @@ const KIND_ORDER = { management: 0, external: 1, private: 2, internal: 3, none: 
  *   networks  /api/view/networks entries: name, uuid, bridge, pifs, private
  * @returns {object} { lanes, vms, host, sr, vault, mac, xo, gateways, fence, spine, halfW, bounds }
  *   lanes[]   { key, uuid, name, kind, bridge, pifs, z, rows, x0, x1, uplink: boolean, sandbox: boolean }
- *   vms[]     { key (= VM name), x, z, lane (key), row, gateway, xo, links: [{ lane, x, z }] }
+ *   vms[]     { key (= sceneId: the uuid), name, x, z, lane (key), row, gateway, xo, links: [{ lane, x, z }] }
+ *   gateways  scene keys of the gateway VMs (gatewayNames: their names); xo.vm is a scene key too (xo.name its name)
  * Pure and deterministic: the same input gives the same output (the diffing in the graphics module relies on it).
  */
 export function layoutScene({ rows = [], networks = [] }) {
@@ -117,14 +121,14 @@ export function layoutScene({ rows = [], networks = [] }) {
 			// Left half fills from the spine outwards so that alphabetical order reads left to right.
 			const x = j < left ? -(DIM.GAP + (left - 1 - j) * DIM.SP) : DIM.GAP + (j - left) * DIM.SP;
 			// Rows after the first are offset by half a pitch so their links to the bus pass between the blocks in front.
-			out.vms.push({ key: v.r.name, x: x + (row % 2 ? DIM.SP / 2 * Math.sign(x || 1) : 0), z: z + DIM.LANE_PAD + row * DIM.ROW, lane: l.key, row, gateway: false, xo: v.xo, v });
+			out.vms.push({ key: sceneId(v.r), name: v.r.name, x: x + (row % 2 ? DIM.SP / 2 * Math.sign(x || 1) : 0), z: z + DIM.LANE_PAD + row * DIM.ROW, lane: l.key, row, gateway: false, xo: v.xo, v });
 		});
 		z += DIM.LANE_PAD + nRows * DIM.ROW + DIM.LANE_TAIL;
 	}
 	if (fence) fence.z1 = z - DIM.LANE_TAIL + 0.3;
 	// Gate row: gateways stand at the right-hand end, just before the fence (or after the last lane if no sandbox lane).
 	if (gateZ === null) gateZ = z + 0.4;
-	gateways.forEach((v, i) => out.vms.push({ key: v.r.name, x: halfW - 1.4 - i * DIM.SP, z: gateZ + 0.6, lane: v.primary.key, row: 0, gateway: true, xo: v.xo, v }));
+	gateways.forEach((v, i) => out.vms.push({ key: sceneId(v.r), name: v.r.name, x: halfW - 1.4 - i * DIM.SP, z: gateZ + 0.6, lane: v.primary.key, row: 0, gateway: true, xo: v.xo, v }));
 	if (fence && gateways.length) fence.gates = gateways.map((_, i) => halfW - 1.4 - i * DIM.SP);
 
 	// Links: every VM to each of its lanes' buses (primary first). A link is the point on the bus it joins.
@@ -139,7 +143,7 @@ export function layoutScene({ rows = [], networks = [] }) {
 	const xoVm = out.vms.find((p) => p.xo) ?? null;
 	const sandboxLanes = out.lanes.filter((l) => l.sandbox);
 	const result = {
-		...out, halfW, fence: fence && sandboxLanes.length ? fence : null, gateways: gateways.map((v) => v.r.name),
+		...out, halfW, fence: fence && sandboxLanes.length ? fence : null, gateways: gateways.map((v) => sceneId(v.r)), gatewayNames: gateways.map((v) => v.r.name),
 		host: { x: 0, z: hostZ, ...DIM.HOST },
 		sr: { x: DIM.HOST.w / 2 + 2.2, z: hostZ },
 		vault: { x: DIM.HOST.w / 2 + 5.6, z: hostZ },
@@ -147,7 +151,7 @@ export function layoutScene({ rows = [], networks = [] }) {
 		// nearest the host, is where the control path leaves the Mac).
 		mac: { x: -(DIM.HOST.w / 2 + 6.2), z: hostZ, llm: { x: -(DIM.HOST.w / 2 + 8.4), z: hostZ }, agent: { x: -(DIM.HOST.w / 2 + 6.4), z: hostZ }, broker: { x: -(DIM.HOST.w / 2 + 4.2), z: hostZ } },
 		// Xen Orchestra: the VM found by policy, or a component of its own between the Mac and the host.
-		xo: xoVm ? { derived: true, vm: xoVm.key, x: xoVm.x, z: xoVm.z } : { derived: false, vm: null, x: -(DIM.HOST.w / 2 + 1.6), z: hostZ + 2.0 },
+		xo: xoVm ? { derived: true, vm: xoVm.key, name: xoVm.name, x: xoVm.x, z: xoVm.z } : { derived: false, vm: null, x: -(DIM.HOST.w / 2 + 1.6), z: hostZ + 2.0 },
 		// The spine (the host's virtual switch) runs from the host's front to the last lane on the owner's side.
 		spine: { x: 0, z0: hostFront, z1: lastOwnerLaneZ ?? hostFront + 2.4 },
 	};

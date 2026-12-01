@@ -420,11 +420,11 @@ function fakeRes() {
 	check("static: another lower-case root module name is routed (404 only because the file does not exist here)", routedOnly.handled && routedOnly.status === 404, JSON.stringify(routedOnly));
 	check("static: upper case, dotted, nested, leading '-', empty and .ts names are not static routes", refused.every((r) => !r.handled), JSON.stringify(refused));
 	// The 3D tab: its stylesheet and exactly the two vendored three.js files; nothing else under vendor/, no other css.
-	const s3 = await Promise.all(["/scene3d.css", "/vendor/three.module.min.js", "/vendor/three.core.min.js", "/scene3d.js", "/scene3d-gfx.js", "/scene3d-layout.js"].map(st));
-	const s3no = await Promise.all(["/vendor/three.module.js", "/vendor/three.webgpu.min.js", "/vendor/x.js", "/vendor/three.core.min.js.map", "/other.css", "/vendor/", "/Vendor/three.core.min.js"].map(st));
+	const s3 = await Promise.all(["/scene3d.css", "/vendor/r185/three.module.min.js", "/vendor/r185/three.core.min.js", "/scene3d.js", "/scene3d-gfx.js", "/scene3d-layout.js"].map(st));
+	const s3no = await Promise.all(["/vendor/three.core.min.js", "/vendor/three.module.min.js", "/vendor/r185/three.module.js", "/vendor/r185/three.webgpu.min.js", "/vendor/x.js", "/vendor/r185/x.js", "/vendor/rx/three.core.min.js", "/vendor/r185/three.core.min.js.map", "/vendor/r185/../r185/x.js", "/other.css", "/vendor/", "/Vendor/three.core.min.js"].map(st));
 	check("static: the 3D tab's css, modules and both vendored three.js files are served (200)", s3.every((r) => r.handled && r.status === 200), JSON.stringify(s3));
-	check("static: nothing else under vendor/ and no other css is a static route", s3no.every((r) => !r.handled), JSON.stringify(s3no));
-	{ const res = fakeRes(); await ui.handle(fakeReq("GET"), res, new URL("http://agent/vendor/three.core.min.js"), false);
+	check("static: nothing else under vendor/ (unversioned names included) and no other css is a static route", s3no.every((r) => !r.handled), JSON.stringify(s3no));
+	{ const res = fakeRes(); await ui.handle(fakeReq("GET"), res, new URL("http://agent/vendor/r185/three.core.min.js"), false);
 		const cc = res.headers?.["cache-control"];
 		check("static: the vendored three.js may be cached for a day", /max-age=86400/.test(String(cc)), String(cc)); }
 }

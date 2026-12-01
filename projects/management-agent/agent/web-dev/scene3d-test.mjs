@@ -80,7 +80,7 @@ await shot("dark-normal");
 const camBefore = await ev(`document.querySelector('.s3-lbl[data-key="c:host"]').style.transform`);
 
 // Unfurl a card from a label, then open the inspector from it.
-await ev(`document.querySelector('.s3-lbl[data-key="vm:db-01"]').click(), true`); await wait(600);
+await ev(`[...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "db-01").click(), true`); await wait(600);
 check("clicking a label unfurls its card", (await cardTitle()) === "db-01");
 check("the card shows status and figures", /reboot/.test(await ev(`document.querySelector("#s3-card").textContent`)) && /open in inspector/.test(await ev(`document.querySelector("#s3-card").textContent`)));
 await shot("dark-card");
@@ -91,7 +91,7 @@ await key("Escape"); await wait(300);
 
 // Pick on the canvas: click just below a VM's label (on its block).
 await ev(`document.activeElement?.blur(), true`);
-const pos = JSON.parse(await ev(`(() => { const b = document.querySelector('.s3-lbl[data-key="vm:web-02"]'), r = b.getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.bottom }); })()`));
+const pos = JSON.parse(await ev(`(() => { const b = [...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "web-02"), r = b.getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.bottom }); })()`));
 await click(pos.x, pos.y + 14);
 check("a click on the canvas picks the VM under the pointer", (await cardTitle()) === "web-02", `clicked ${Math.round(pos.x)},${Math.round(pos.y + 14)} → ${await cardTitle()}`);
 await key("Escape");
@@ -131,7 +131,7 @@ const lb = JSON.parse(await ev(`JSON.stringify(document.querySelector('.s3-lbl[d
 before = await hostT(); await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: lb.left + 4, y: lb.top + 4, deltaX: 0, deltaY: -240 }); await wait(900);
 check("the wheel zooms over a label too", (await hostT()) !== before, `label at ${Math.round(lb.left)},${Math.round(lb.top)}`);
 await key("0"); await wait(1500);
-const hv = JSON.parse(await ev(`(() => { const r = document.querySelector('.s3-lbl[data-key="vm:web-02"]').getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.bottom + 14 }); })()`));
+const hv = JSON.parse(await ev(`(() => { const r = [...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "web-02").getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.bottom + 14 }); })()`));
 await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hv.x, y: hv.y }); await wait(700);
 check("hovering a block shows its tooltip", /web-02/.test(await ev(`document.querySelector("#s3-tip").hidden ? "" : document.querySelector("#s3-tip").textContent`)), await ev(`document.querySelector("#s3-tip").textContent`));
 await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: ex, y: ey }); await wait(300);
@@ -164,18 +164,40 @@ check("back on the 3D tab: it draws again", (await ev(`document.querySelector("#
 
 // Name clash: guests called "host" and "broker" are VMs of their own; the components keep their own buttons and cards.
 await go(`${base}#theme=dark&tab=3d&w=860&extra=host,broker`, 4500);
-check("a VM named like a component gets its own button", (await ev(`!!document.querySelector('.s3-lbl.vm[data-key="vm:host"]') && !!document.querySelector('.s3-lbl.vm[data-key="vm:broker"]') && !!document.querySelector('.s3-lbl[data-key="c:host"]') && !!document.querySelector('.s3-lbl[data-key="c:broker"]')`)) === true);
-await ev(`document.querySelector('.s3-lbl[data-key="vm:host"]').click(), true`); await wait(500);
+check("a VM named like a component gets its own button", (await ev(`!![...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "host") && !![...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "broker") && !!document.querySelector('.s3-lbl[data-key="c:host"]') && !!document.querySelector('.s3-lbl[data-key="c:broker"]')`)) === true);
+await ev(`[...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "host").click(), true`); await wait(500);
 check("…and its own VM card", (await cardTitle()) === "host" && /open in inspector/.test(await ev(`document.querySelector("#s3-card").textContent`)));
 await ev(`document.querySelector('.s3-lbl[data-key="c:broker"]').click(), true`); await wait(500);
 check("…while the broker component keeps its card", (await cardTitle()) === "broker" && /credentials/.test(await ev(`document.querySelector("#s3-card").textContent`)));
+
+// Duplicate names, a failing source, a removed VM with its card open, and a VM that comes back mid-removal.
+const L = (n) => `[...document.querySelectorAll(".s3-lbl.vm")].filter((b) => b.querySelector(".n")?.textContent === "${n}")`;
+await go(`${base}#theme=dark&tab=3d&w=860&dup=web-01`, 4500);
+check("two VMs with the same name are two blocks (keyed by uuid)", (await ev(`(() => { const t = ${L("web-01")}; return t.length === 2 && t[0].dataset.key !== t[1].dataset.key; })()`)) === true);
+await ev(`window.__mock.failView("vms", true)`); await wait(2500);
+const capFail = await ev(`document.querySelector("#s3-caption").textContent`);
+check("a failing VM list: the scene stays, the caption says how old the data is", /data from \d\d:\d\d \(could not refresh\)/.test(capFail) && (await ev(`document.querySelectorAll(".s3-lbl.vm").length`)) === 30 && (await ev(`document.querySelector("#s3-msg").hidden`)) === true, capFail);
+await ev(`window.__mock.failView("vms", false)`); await wait(2500);
+check("…and recovers when the VM list answers again", !/could not refresh/.test(await ev(`document.querySelector("#s3-caption").textContent`)));
+await ev(`${L("web-03")}[0].click(), true`); await wait(500);
+check("card open on web-03", (await cardTitle()) === "web-03");
+await ev(`window.__mock.remove("web-03")`); await wait(2500);
+check("a removed VM's open card says it is no longer present", (await cardTitle()) === "no longer present" && (await ev(`${L("web-03")}.length`)) === 0);
+await key("Escape");
+await ev(`window.__mock.flicker("web-02", 400)`); await wait(3000);
+check("a VM back mid-removal has its button again", (await ev(`${L("web-02")}.length`)) === 1);
+await ev(`document.activeElement?.blur(), true`);
+const fp = JSON.parse(await ev(`(() => { const r = ${L("web-02")}[0].getBoundingClientRect(); return JSON.stringify({ x: r.left + r.width / 2, y: r.bottom + 14 }); })()`));
+await click(fp.x, fp.y);
+check("…and is pickable on the canvas again", (await cardTitle()) === "web-02", `clicked ${Math.round(fp.x)},${Math.round(fp.y)} → ${await cardTitle()}`);
+await key("Escape");
 
 // Live updates from the simulation (it starts when the 3D tab opens): a sandbox appears at 40 s, ci-runner-03 halts at 20 s.
 await go(`${base}#theme=dark&tab=3d&focus=1`, 3000);
 await shot("before-change");
 const t0 = await ev(`document.querySelector('.s3-lbl[data-key="c:host"]').style.transform`);
 await wait(43_000);
-check("a new sandbox appears in the scene", (await ev(`!!document.querySelector('.s3-lbl[data-key="vm:sbx-alpha-04"]')`)) === true);
+check("a new sandbox appears in the scene", (await ev(`!![...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "sbx-alpha-04")`)) === true);
 check("a VM's state change reaches the scene", /ci-runner-03/.test(await ev(`document.querySelector("#s3-changes").textContent`)), await ev(`document.querySelector("#s3-changes").textContent`));
 check("updates keep the camera where it was", (await ev(`document.querySelector('.s3-lbl[data-key="c:host"]').style.transform`)) === t0);
 st = await stats();
@@ -187,7 +209,7 @@ await ev(`document.activeElement?.blur(), true`); await key("f"); await wait(150
 const rows0 = await ev(`document.querySelectorAll("#fleet-body tr.vrow").length`); await wait(25_000);
 check("mock: the simulation is paused while the 3D tab is not shown", (await ev(`document.querySelectorAll("#fleet-body tr.vrow").length`)) === rows0 && rows0 > 0, String(rows0));
 await key("e"); await wait(1500);
-check("the sandbox is destroyed later", (await ev(`!!document.querySelector('.s3-lbl[data-key="vm:sbx-alpha-04"]')`)) === false);
+check("the sandbox is destroyed later", (await ev(`!![...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "sbx-alpha-04")`)) === false);
 
 // Reduced motion: static flows, no particles.
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
@@ -223,7 +245,7 @@ await ev(`(localStorage.setItem("vmh-tab", "fleet"), true)`); await go("http://1
 for (const k of ["n", "h", "b", "w", "f"]) { await key(k); await wait(500); }
 check("served: three.js is not requested while the 3D tab is never opened", !requests.some((u) => /\/vendor\/|scene3d/.test(u) && /three/.test(u)), requests.filter((u) => /vendor/.test(u)).join(","));
 await key("e"); await wait(4000);
-check("served: opening the 3D tab loads three.js from /vendor/", requests.some((u) => /\/vendor\/three\.module\.min\.js$/.test(u)) && requests.some((u) => /\/vendor\/three\.core\.min\.js$/.test(u)));
+check("served: opening the 3D tab loads three.js from the versioned /vendor/r185/", requests.some((u) => /\/vendor\/r185\/three\.module\.min\.js$/.test(u)) && requests.some((u) => /\/vendor\/r185\/three\.core\.min\.js$/.test(u)));
 check("served: the scene draws", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden && document.querySelectorAll(".s3-lbl.vm").length === 29`)) === true);
 await shot("served-csp");
 check("served under the production CSP: no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));

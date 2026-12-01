@@ -261,7 +261,7 @@ check("served: network tab renders", (await ev(`document.querySelectorAll("#tab-
 await key("e"); await wait(3500);
 check("served: the 3D tab draws (canvas, a button per VM, no failure message)", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden && document.querySelectorAll(".s3-lbl.vm").length === 29`)) === true,
 	await ev(`document.querySelector("#s3-msg")?.textContent ?? "no stage"`));
-await ev(`document.querySelector('.s3-lbl[data-key="vm:db-01"]').click(), true`); await wait(500);
+await ev(`[...document.querySelectorAll(".s3-lbl.vm")].find((b) => b.querySelector(".n")?.textContent === "db-01").click(), true`); await wait(500);
 check("served: a 3D card unfurls", (await ev(`document.querySelector("#s3-card:not([hidden]) #s3-card-title")?.textContent ?? null`)) === "db-01");
 await key("Escape");
 for (const k of ["h", "b", "l", "w", "f"]) { await key(k); await wait(500); }

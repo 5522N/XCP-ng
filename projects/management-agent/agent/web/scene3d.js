@@ -34,15 +34,20 @@
 import { $, h, api, view, nameQ, fmtDate, fmtDur, ageS, ago, gib, plural, bar, hooks, loadPref, savePref } from "./core.js";
 import { fleet, loadFleet, ISSUES } from "./model.js";
 import { panelCache } from "./panels.js";
-import { layoutScene } from "./scene3d-layout.js";
+import { layoutScene, sceneId } from "./scene3d-layout.js";
 import { createScene } from "./scene3d-gfx.js";
 
 // three.js, loaded on first use. The single-file mock-up hands in its inlined copy through __vmhLoadThree.
-const loadThree = () => (globalThis.__vmhLoadThree ? globalThis.__vmhLoadThree() : import("./vendor/three.module.min.js"));
+// The vendored files live under a VERSIONED folder (web/vendor/r185/): the agent lets browsers cache them for a day, so an
+// upgrade must change the path, or a browser could pair a cached old core with a new module. Upgrading three.js =
+// new folder + this constant + build-mockup.mjs's THREE_DIR (ui.ts serves any vendor/r<digits>/ folder).
+export const THREE_DIR = "vendor/r185";
+const loadThree = () => (globalThis.__vmhLoadThree ? globalThis.__vmhLoadThree() : import("./vendor/r185/three.module.min.js"));
 
 const POLL_MS = 10_000;
 /** How often each source is re-read (ms). The tick runs every POLL_MS; a source is fetched when its time is due. */
-const RATE = { fleet: 30_000, lock: 20_000, approvals: 20_000, backups: 60_000, patch: 60_000, watch: 60_000, status: 300_000, host: 120_000, health: 300_000 };
+const RATE = { fleet: 30_000, lock: 20_000, approvals: 20_000, backups: 60_000, patch: 60_000, watch: 60_000, status: 300_000, host: 120_000, srs: 120_000, health: 300_000 };
+const FLEET_BACKOFF_MAX = 300_000; // a failing VM list is retried at 30 s, 60 s, 120 s … up to 5 min, not every tick
 const STATS_PER_TICK = 3;
 const S = {
 	mounted: false, gfx: null, THREE: null, failed: null, loading: null,
@@ -174,13 +179,20 @@ const due = (k) => Date.now() - (fetchedAt[k] ?? 0) >= RATE[k];
 async function gather(all = false) {
 	const jobs = [];
 	const get = (k, fn, field = k) => { if (all || due(k)) { fetchedAt[k] = Date.now(); jobs.push(fn().then((v) => { if (v !== null && v !== undefined) S.data[field] = v; }, () => {})); } };
-	if (all || !fleet.loadedAt || Date.now() - fleet.loadedAt >= RATE.fleet) jobs.push(loadFleet()); // shared with the fleet tab: a fresh load there counts here
+	// The fleet (VMs, inventory, networks) is shared with the fleet tab: a fresh load there counts here. Every source is
+	// caught on its own, so one failing route never stops the others from being drawn; a failing fleet backs off.
+	const fleetWait = S.fleetFails ? Math.min(FLEET_BACKOFF_MAX, RATE.fleet * 2 ** S.fleetFails) : RATE.fleet;
+	const fleetDue = !fleet.loadedAt || Date.now() - Math.max(fleet.loadedAt, S.fleetTriedAt ?? 0) >= fleetWait;
+	if (all || fleetDue) {
+		S.fleetTriedAt = Date.now();
+		jobs.push(loadFleet().then(() => { S.fleetFails = 0; S.fleetError = null; }, (e) => { S.fleetFails = Math.min(8, (S.fleetFails ?? 0) + 1); S.fleetError = String(e?.message ?? e); }));
+	}
 	get("lock", () => view("lock")); get("approvals", () => api("/api/approvals"));
 	get("backups", () => view("backups")); get("patch", () => view("patch-status")); get("watch", () => api("/api/watch?items=20"));
 	get("status", () => api("/api/status"));
 	// Host, storage and health: the rail (panels.js) re-reads host and SRs every 60 s and health every 2 min; use its copy
 	// when it has one, and fetch only when it has none.
-	if (panelCache.host) { S.data.host = panelCache.host; S.data.srs = panelCache.srs ?? S.data.srs; } else { get("host", () => view("host")); get("host", () => view("srs"), "srs"); fetchedAt.host = Date.now(); }
+	if (panelCache.host) { S.data.host = panelCache.host; S.data.srs = panelCache.srs ?? S.data.srs; } else { get("host", () => view("host")); get("srs", () => view("srs")); }
 	if (panelCache.health) S.data.health = panelCache.health; else get("health", () => view("health"));
 	await Promise.all(jobs);
 	pollStats(); // in the background: the scene is redrawn when stats arrive
@@ -190,8 +202,9 @@ async function gather(all = false) {
 async function pollStats() {
 	if (S.statsBusy || Date.now() < S.statsOff || !S.gfx) return;
 	const stage = $("#s3-stage"), W = stage.clientWidth, H = stage.clientHeight;
-	const onScreen = (n) => { const p = S.gfx.project(`vm:${n}`); return p && p.x >= 0 && p.x <= W && p.y >= 0 && p.y <= H; };
-	const running = fleet.rows.filter((r) => r.running && onScreen(r.name)).map((r) => r.name);
+	const onScreen = (r) => { const p = S.gfx.project(`vm:${sceneId(r)}`); return p && p.x >= 0 && p.x <= W && p.y >= 0 && p.y <= H; };
+	// (vm-stats is asked by NAME, the broker's key: two VMs sharing a name would share these figures)
+	const running = [...new Set(fleet.rows.filter((r) => r.running && onScreen(r)).map((r) => r.name))];
 	if (!running.length) return;
 	S.statsBusy = true;
 	const batch = [];
@@ -233,7 +246,7 @@ function vmState(r) {
 	const mem = r.eff?.memory;
 	const memFrac = fresh?.free !== null && fresh?.free !== undefined && r.memGib ? Math.max(0, 1 - fresh.free / (r.memGib * 1024)) : mem?.total_mib ? 1 - mem.available_mib / mem.total_mib : null;
 	const issue = primaryIssue(r);
-	const s = { power: r.power, sandbox: r.sandbox, xo: S.layout?.xo?.vm === r.name, issue, cpuFrac, memFrac, vcpus: r.vcpus };
+	const s = { power: r.power, sandbox: r.sandbox, xo: S.layout?.xo?.vm === sceneId(r), issue, cpuFrac, memFrac, vcpus: r.vcpus };
 	s.sig = JSON.stringify([s.power, s.sandbox, s.xo, issue, cpuFrac === null ? null : Math.round(cpuFrac * 50), memFrac === null ? null : Math.round(memFrac * 50)]);
 	return s;
 }
@@ -262,21 +275,21 @@ function flowDefs() {
 	const busy = Boolean(d.lock?.held);
 	// The control path is always drawn (a faint line: it exists), but particles run only while the ops lock is held.
 	out.push({ key: "flow:control", kind: "control", role: FLOWS.control.role, route: ["agent", "broker", "xo", "host"], rate: busy ? 5 : 0, active: busy, speed: 5.5 });
-	if (fleet.inventory?.running) for (const r of running) if (!r.sandbox) out.push({ key: `flow:inventory:${r.name}`, kind: "inventory", vm: r.name, role: FLOWS.inventory.role, route: ["broker", `vmtop:${r.name}`], rate: 0.7, active: true, reverse: true, speed: 7 });
+	if (fleet.inventory?.running) for (const r of running) if (!r.sandbox) out.push({ key: `flow:inventory:${sceneId(r)}`, kind: "inventory", vm: r.name, role: FLOWS.inventory.role, route: ["broker", `vmtop:${sceneId(r)}`], rate: 0.7, active: true, reverse: true, speed: 7 });
 	// Backups and patching: the data says THAT a run is going, not which VM it is on, so the flow walks the candidate VMs a
 	// few at a time, moving on every FLOW_SLOT_MS (the one second clock in syncRunning redraws when the slot changes). The
 	// card says so.
 	const cycle = (list, n) => list.length ? Array.from({ length: Math.min(n, list.length) }, (_, i) => list[(slot * n + i) % list.length]) : [];
-	if (backupRunning()) for (const r of cycle(running.filter((x) => !x.sandbox), 4)) out.push({ key: `flow:backup:${r.name}`, kind: "backup", vm: r.name, role: FLOWS.backup.role, route: [`vm:${r.name}`, `bus:${r.name}`, `spine:${r.name}`, "hostfront", "vault"], rate: 4, active: true });
-	if (patchRunning()) for (const r of cycle(running.filter((x) => !x.sandbox && x.policy === "auto"), 3)) out.push({ key: `flow:patch:${r.name}`, kind: "patch", vm: r.name, role: FLOWS.patch.role, route: ["hostfront", `spine:${r.name}`, `bus:${r.name}`, `vm:${r.name}`], rate: 3, active: true });
+	if (backupRunning()) for (const r of cycle(running.filter((x) => !x.sandbox), 4)) out.push({ key: `flow:backup:${sceneId(r)}`, kind: "backup", vm: r.name, role: FLOWS.backup.role, route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`, `spine:${sceneId(r)}`, "hostfront", "vault"], rate: 4, active: true });
+	if (patchRunning()) for (const r of cycle(running.filter((x) => !x.sandbox && x.policy === "auto"), 3)) out.push({ key: `flow:patch:${sceneId(r)}`, kind: "patch", vm: r.name, role: FLOWS.patch.role, route: ["hostfront", `spine:${sceneId(r)}`, `bus:${sceneId(r)}`, `vm:${sceneId(r)}`], rate: 3, active: true });
 	for (const r of running) {
 		const st = S.stats.get(r.name), fresh = st && Date.now() - st.at < 300_000;
 		const rate = (mib) => Math.min(9, 0.6 + 2.2 * Math.log2(1 + mib * 4));
 		// Sandbox egress: the path through the gateway is drawn; particles only for MEASURED traffic (vm-stats send rate).
-		if (r.sandbox && S.layout?.gateways.length) out.push({ key: `flow:egress:${r.name}`, kind: "egress", vm: r.name, role: FLOWS.egress.role, route: [`vm:${r.name}`, `sbxbus:${r.name}`, "gate", "uplink", "out"], rate: fresh && st.tx > 0.02 ? rate(st.tx) : 0, active: Boolean(fresh && st.tx > 0.02), mib: fresh ? st.tx : null });
+		if (r.sandbox && S.layout?.gateways.length) out.push({ key: `flow:egress:${sceneId(r)}`, kind: "egress", vm: r.name, role: FLOWS.egress.role, route: [`vm:${sceneId(r)}`, `sbxbus:${sceneId(r)}`, "gate", "uplink", "out"], rate: fresh && st.tx > 0.02 ? rate(st.tx) : 0, active: Boolean(fresh && st.tx > 0.02), mib: fresh ? st.tx : null });
 		if (fresh && st.tx + st.rx > 0.02) {
-			out.push({ key: `flow:net-tx:${r.name}`, kind: "net", vm: r.name, role: "net", route: [`vm:${r.name}`, `bus:${r.name}`], rate: rate(st.tx), active: true, showLine: false, speed: 2.4, mib: st.tx, dir: "send" });
-			out.push({ key: `flow:net-rx:${r.name}`, kind: "net", vm: r.name, role: "net", route: [`vm:${r.name}`, `bus:${r.name}`], rate: rate(st.rx), active: true, showLine: false, speed: 2.4, reverse: true, mib: st.rx, dir: "receive" });
+			out.push({ key: `flow:net-tx:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: rate(st.tx), active: true, showLine: false, speed: 2.4, mib: st.tx, dir: "send" });
+			out.push({ key: `flow:net-rx:${sceneId(r)}`, kind: "net", vm: r.name, role: "net", route: [`vm:${sceneId(r)}`, `bus:${sceneId(r)}`], rate: rate(st.rx), active: true, showLine: false, speed: 2.4, reverse: true, mib: st.rx, dir: "receive" });
 		} // no measured traffic: nothing moves on the VM's link
 	}
 	return out;
@@ -286,30 +299,37 @@ function flowDefs() {
 function draw(initial) {
 	const layout = layoutScene({ rows: fleet.rows, networks: fleet.networks ?? [] });
 	S.layout = layout;
-	const states = new Map(fleet.rows.map((r) => [r.name, vmState(r)]));
+	S.rowBySid = new Map(fleet.rows.map((r) => [sceneId(r), r]));
+	const states = new Map(fleet.rows.map((r) => [sceneId(r), vmState(r)]));
 	const flows = flowDefs();
 	S.flows = new Map(flows.map((f) => [f.key, f]));
 	S.gfx.setModel(layout, { vms: states, comps: compState() }, flows, { initial });
 	announce(states);
 	syncLabels(layout, states);
 	describe(layout);
-	$("#s3-caption").textContent = `3d · ${plural(fleet.rows.length, "vm")} · ${plural(layout.lanes.filter((l) => l.kind !== "none").length, "network")} · ${new Date(fleet.loadedAt || Date.now()).toLocaleTimeString("en-GB")}`;
+	// The caption says how fresh the picture is; when the VM list could not be re-read, it says so with the time of the
+	// data on show (warning colour, and the reason in its tooltip).
+	const cap = $("#s3-caption"), hhmm = (t) => new Date(t).toLocaleTimeString("en-GB").slice(0, 5);
+	const stale = Boolean(S.fleetError); // the latest attempt to re-read the VM list failed: say how old the picture is
+	cap.textContent = `3d · ${plural(fleet.rows.length, "vm")} · ${plural(layout.lanes.filter((l) => l.kind !== "none").length, "network")} · ${stale ? (fleet.loadedAt ? `data from ${hhmm(fleet.loadedAt)} (could not refresh)` : "no VM list yet (could not load)") : new Date(fleet.loadedAt || Date.now()).toLocaleTimeString("en-GB")}`;
+	cap.classList.toggle("stale", Boolean(stale)); cap.title = stale ? `The VM list could not be re-read: ${S.fleetError}` : "";
 	if (S.card) fillCard(S.card); // the open card shows the new figures
 }
 /** Changes since the last draw: announced to screen readers and listed briefly in the corner. */
 function announce(states) {
-	const prev = S.prev; S.prev = new Map([...states].map(([k, s]) => [k, { power: s.power, issue: s.issue }]));
+	// States are keyed by scene id (uuid); messages name the VM (a removed VM's name comes from the previous round).
+	const prev = S.prev; S.prev = new Map([...states].map(([k, s]) => [k, { power: s.power, issue: s.issue, name: S.rowBySid.get(k)?.name ?? k }]));
 	if (!prev) return;
-	const msgs = [];
+	const msgs = [], nm = (k) => S.rowBySid.get(k)?.name ?? prev.get(k)?.name ?? k;
 	for (const [k, s] of states) {
 		const p = prev.get(k);
-		if (!p) msgs.push([k, "appeared", "info"]);
+		if (!p) msgs.push([nm(k), "appeared", "info"]);
 		else {
-			if (p.power !== s.power) msgs.push([k, s.power.toLowerCase(), s.power === "Running" ? "ok" : "warn"]);
-			if (p.issue !== s.issue) msgs.push([k, s.issue ? WORD[s.issue] : "issue cleared", s.issue ? "bad" : "ok"]);
+			if (p.power !== s.power) msgs.push([nm(k), s.power.toLowerCase(), s.power === "Running" ? "ok" : "warn"]);
+			if (p.issue !== s.issue) msgs.push([nm(k), s.issue ? WORD[s.issue] : "issue cleared", s.issue ? "bad" : "ok"]);
 		}
 	}
-	for (const k of prev.keys()) if (!states.has(k)) msgs.push([k, "removed", "muted"]);
+	for (const k of prev.keys()) if (!states.has(k)) msgs.push([nm(k), "removed", "muted"]);
 	if (!msgs.length) return;
 	const t = new Date().toLocaleTimeString("en-GB").slice(0, 5);
 	$("#s3-live").textContent = msgs.map(([k, w]) => `${k} ${w}`).join("; ");
@@ -328,8 +348,8 @@ function describe(L) {
 		`Host ${host?.name ?? "(not read)"}${host?.product ? `, ${host.product}` : ""}; health ${compState().health}.`,
 		`${plural(rows.length, "VM")}: ${run} running, ${halted} halted${other ? `, ${other} paused or suspended` : ""}.`,
 		`Networks: ${lanes || "none"}.`,
-		L.fence ? `Sandbox networks are fenced off; ${L.gateways.length ? `traffic leaves them only through the gateway ${L.gateways.join(", ")}` : "no gateway VM was found"}.` : "",
-		`Xen Orchestra: ${L.xo.derived ? L.xo.vm : "not identified among the VMs"}.`,
+		L.fence ? `Sandbox networks are fenced off; ${L.gateways.length ? `traffic leaves them only through the gateway ${L.gatewayNames.join(", ")}` : "no gateway VM was found"}.` : "",
+		`Xen Orchestra: ${L.xo.derived ? L.xo.name : "not identified among the VMs"}.`,
 		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : "No VM needs attention.",
 		kinds.length ? `Active now: ${kinds.join(", ")}.` : "No plan, backup, patch run or collection is running.",
 		S.data.watch?.status?.guard ? `The guard checks every 30 s (last ${ago(S.data.watch.status.guard.last)}: ${S.data.watch.status.guard.summary ?? (S.data.watch.status.guard.ok ? "ok" : "attention")}).` : "",
@@ -373,15 +393,15 @@ function syncLabels(L, states) {
 	for (const l of L.lanes) {
 		want.push(labelFor(l.key, `${l.name}\u0000${l.kind}${l.bridge ? ` · ${l.bridge}` : ""}`, `lane ${l.sandbox ? "sbx" : ""}`, `Network ${l.name}, ${l.kind}${l.bridge ? `, bridge ${l.bridge}` : ""}, ${plural(l.attached, "VM")}`));
 		for (const p of L.vms.filter((v) => v.lane === l.key)) { // a gateway counts under its primary lane
-			const r = fleet.byName.get(p.key), s = states.get(p.key);
+			const r = S.rowBySid.get(p.key), s = states.get(p.key);
 			if (!r || want.includes(S.labels.get(`vm:${p.key}`))) continue;
 			const g = s.issue ? `\u0000${GLYPH[s.issue]} ${WORD[s.issue]}` : "";
 			const role = p.gateway ? "sandbox gateway, " : L.xo.vm === p.key ? "Xen Orchestra, " : r.sandbox ? "sandbox, " : "";
-			want.push(labelFor(`vm:${p.key}`, `${p.key}${g}`, `vm ${s.issue ? `has-issue ${s.issue}` : ""} ${r.running ? "" : "off"}`, `VM ${p.key}: ${role}${r.power.toLowerCase()}${vmIssues(r).length ? `, ${vmIssues(r).join(", ")}` : ""}`));
+			want.push(labelFor(`vm:${p.key}`, `${p.name}${g}`, `vm ${s.issue ? `has-issue ${s.issue}` : ""} ${r.running ? "" : "off"}`, `VM ${p.name}: ${role}${r.power.toLowerCase()}${vmIssues(r).length ? `, ${vmIssues(r).join(", ")}` : ""}`));
 		}
 	}
 	// Any VM not placed yet goes at the end.
-	for (const p of L.vms) if (!want.includes(S.labels.get(`vm:${p.key}`))) { const r = fleet.byName.get(p.key); if (r) want.push(labelFor(`vm:${p.key}`, p.key, "vm", `VM ${p.key}: ${r.power.toLowerCase()}`)); }
+	for (const p of L.vms) if (!want.includes(S.labels.get(`vm:${p.key}`))) { const r = S.rowBySid.get(p.key); if (r) want.push(labelFor(`vm:${p.key}`, p.name, "vm", `VM ${p.name}: ${r.power.toLowerCase()}`)); }
 	const box = $("#s3-labels");
 	for (const [k, b] of S.labels) if (!want.includes(b)) { b.remove(); S.labels.delete(k); S.desc.delete(k); }
 	// Re-append in order only when the order changed (appending a focused button would blur it).
@@ -463,9 +483,10 @@ function fillCard(card) {
 		h("button", { type: "button", class: "btn ghost icon s3-close", "aria-label": "Close the card (Esc)", onclick: closeCard, text: "×" }));
 	const acts = (...b) => h("div", { class: "row tight s3-acts" }, b.filter(Boolean));
 	const go = (text, fn) => h("button", { type: "button", class: "btn ghost", onclick: fn, text });
-	const r = k.startsWith("vm:") ? fleet.byName.get(k.slice(3)) : null; // keys: vm:<name>, c:<component>, net:<uuid>, flow:…
+	const r = k.startsWith("vm:") ? S.rowBySid?.get(k.slice(3)) ?? null : null; // keys: vm:<uuid>, c:<component>, net:<uuid>, flow:…
 	let kids;
 	if (r) kids = vmCard(r, head, acts, go);
+	else if (k.startsWith("vm:")) { kids = [head("vm", "no longer present"), h("p", { class: "s3-p", text: "This VM is not in the list any more (destroyed or renamed)." })]; S.gfx?.setSelected(null); }
 	else if (k.startsWith("net:")) kids = laneCard(k, head);
 	else if (k.startsWith("flow:")) { const f = S.flows.get(k); kids = f ? [head("flow", flowTitle(f)), h("p", { class: "s3-p", text: `${FLOWS[f.kind].what}.` }), dl(flowRows(f))] : [head("flow", "no longer running")]; }
 	else kids = compCard(k, head, acts, go);
@@ -489,8 +510,8 @@ function flowRows(f) {
 	return rows;
 }
 function vmCard(r, head, acts, go) {
-	const p = S.layout?.vms.find((v) => v.key === r.name), st = S.stats.get(r.name), e = r.eff;
-	const role = p?.gateway ? "sandbox gateway" : S.layout?.xo.vm === r.name ? "xen orchestra" : r.sandbox ? "sandbox" : "vm";
+	const p = S.layout?.vms.find((v) => v.key === sceneId(r)), st = S.stats.get(r.name), e = r.eff;
+	const role = p?.gateway ? "sandbox gateway" : S.layout?.xo.vm === sceneId(r) ? "xen orchestra" : r.sandbox ? "sandbox" : "vm";
 	const iss = vmIssues(r);
 	const watched = r.watched.length ? `${r.watched.length - r.watchedDown.length}/${r.watched.length} active${r.watchedDown.length ? ` · down: ${r.watchedDown.map((u) => u.unit).join(", ")}` : ""}` : "none listed";
 	const memPct = e?.memory?.total_mib ? Math.round(100 * (1 - e.memory.available_mib / e.memory.total_mib)) : null;
@@ -517,8 +538,8 @@ function laneCard(k, head) {
 	return [head(`network · ${l.kind}`, l.name),
 		dl([["bridge", l.bridge], ["physical", l.pifs.map((p) => `${p.device}${p.ip ? ` ${p.ip}` : ""}`).join(", ") || "none"], ["vms", `${members.length} · ${members.filter((r) => r.running).length} running`],
 			["multi-homed", multi.length ? multi.map((r) => r.name).join(", ") : "none"]]),
-		l.sandbox ? h("p", { class: "s3-p", text: gws.length ? `Fenced: guests here reach the outside only through ${gws.join(", ")} and its egress allow-list.` : "Fenced sandbox network: no gateway VM is on it at the moment." } ) : null,
-		h("div", { class: "s3-chips" }, members.slice(0, 40).map((r) => h("button", { type: "button", class: `vm-chip${r.running ? "" : " off"}`, onclick: () => openCard(`vm:${r.name}`), text: r.name })))];
+		l.sandbox ? h("p", { class: "s3-p", text: gws.length ? `Fenced: guests here reach the outside only through ${S.layout.gatewayNames.join(", ")} and its egress allow-list.` : "Fenced sandbox network: no gateway VM is on it at the moment." } ) : null,
+		h("div", { class: "s3-chips" }, members.slice(0, 40).map((r) => h("button", { type: "button", class: `vm-chip${r.running ? "" : " off"}`, onclick: () => openCard(`vm:${sceneId(r)}`), text: r.name })))];
 }
 function compCard(k, head, acts, go) {
 	const d = S.data, cs = compState();
@@ -605,7 +626,7 @@ async function boot() {
 async function refresh(initial = false, all = initial) {
 	await gather(all);
 	// Redraw only when something was actually re-read (a quiet tick costs no frame at all: true idle).
-	const sig = JSON.stringify([fleet.loadedAt, fetchedAt, [...S.stats.values()].map((x) => x.at)]);
+	const sig = JSON.stringify([fleet.loadedAt, S.fleetError, S.fleetFails, fetchedAt, [...S.stats.values()].map((x) => x.at)]);
 	if (!initial && sig === S.dataSig) return;
 	S.dataSig = sig;
 	draw(initial);
@@ -618,7 +639,7 @@ export async function renderScene3d() {
 		syncRunning(); // before the data: a failing first load must not leave the poll unarmed
 		// The first SUCCESSFUL draw frames the view (if the first load fails, the next one that works does it).
 		await refresh(!S.drawn);
-		S.drawn = true;
+		S.drawn = Boolean(fleet.loadedAt); // framed only once there was a VM list to frame
 	} catch (e) {
 		const msg = $("#s3-msg");
 		if (msg) { msg.hidden = false; msg.className = "callout error s3-msg"; msg.replaceChildren(h("span", { class: "label", text: "error" }), h("div", { text: `Could not refresh the 3D view: ${e?.message ?? e}` })); setTimeout(() => { if (S.gfx) msg.hidden = true; }, 8000); }

@@ -6,7 +6,7 @@
 //
 // The 3D tab needs three.js (web/vendor, two ES modules). In the single file they are inlined as strings and imported
 // through blob: URLs; a host that blocks blob: module imports (a sandboxed artifact) needs the FOLDER variant instead:
-// the same page, with no loader, so scene3d.js does its plain relative import("./vendor/three.module.min.js") and the two
+// the same page, with no loader, so scene3d.js does its plain relative import("./vendor/r185/three.module.min.js") and the two
 // vendor files are copied next to it.
 //
 // What it does: reads web/index.html, inlines the Intersect CSS and app.css (fonts embedded as data: URLs, so the file
@@ -62,7 +62,10 @@ if (/<\/script/i.test(js)) throw new Error("the bundle contains </script");
 // scene3d.js looks for (globalThis.__vmhLoadThree): on first use it turns the strings into blob: module URLs, points the
 // module's import at the core's URL and imports it. "</" is escaped so no "</script" can end the element early.
 const lit = (t) => JSON.stringify(t).replace(/<\//g, "<\\/").replace(/<!--/g, "<\\!--");
-const [threeCore, threeModule] = ["three.core.min.js", "three.module.min.js"].map((f) => readFileSync(join(WEB, "vendor", f), "utf8"));
+// The versioned vendor folder: read from scene3d.js (THREE_DIR), so the builder can never point at another release.
+const THREE_DIR = readFileSync(join(WEB, "scene3d.js"), "utf8").match(/export const THREE_DIR = "(vendor\/r\d+)";/)?.[1];
+if (!THREE_DIR || !readFileSync(join(WEB, "scene3d.js"), "utf8").includes(`import("./${THREE_DIR}/three.module.min.js")`)) throw new Error("scene3d.js: THREE_DIR and its import disagree");
+const [threeCore, threeModule] = ["three.core.min.js", "three.module.min.js"].map((f) => readFileSync(join(WEB, THREE_DIR, f), "utf8"));
 // (it names the core twice: an import and a re-export; every occurrence is pointed at the core's blob URL)
 if (threeModule.split('"./three.core.min.js"').length < 2 || /from\s*"\.\/(?!three\.core\.min\.js")/.test(threeModule)) throw new Error("three.module.min.js: expected imports of ./three.core.min.js only");
 const threeLoader = `(() => { const core = ${lit(threeCore)}, mod = ${lit(threeModule)}; let p = null;
@@ -75,6 +78,6 @@ html = html.replace(/<link rel="stylesheet"[^>]*>\s*/g, "").replace(/<script typ
 	.replace("<title>vmh000 agent</title>", "<title>Console mock-up</title>")
 	.replace('<a class="btn ghost" href="/passkeys">passkeys</a>', '<a class="btn ghost" href="#" title="Passkey management (not in the mock-up)">passkeys</a>');
 if (!html.includes("__m[\"app\"]")) throw new Error("the app module was not inlined (index.html changed?)");
-if (FOLDER) { mkdirSync(join(FOLDER, "vendor"), { recursive: true }); for (const f of ["three.core.min.js", "three.module.min.js"]) copyFileSync(join(WEB, "vendor", f), join(FOLDER, "vendor", f)); }
+if (FOLDER) { mkdirSync(join(FOLDER, THREE_DIR), { recursive: true }); for (const f of ["three.core.min.js", "three.module.min.js"]) copyFileSync(join(WEB, THREE_DIR, f), join(FOLDER, THREE_DIR, f)); }
 writeFileSync(OUT, html);
 console.log(`wrote ${OUT} (${(html.length / 1024).toFixed(0)} KiB)`);
