@@ -122,7 +122,9 @@ const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_re
  *  such process or cannot run. Recorded with a job's pid and compared in poll() (E033). Synchronous, but ps answers
  *  in milliseconds and it runs once per executing job per poll. */
 function processStart(pid: number): string | undefined {
-	const r = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000 });
+	// A fixed locale and time zone (REVIEW-4): lstart is printed text, and a broker started from a Terminal (another
+	// LANG) or after a time-zone change would otherwise read a live job as a different process.
+	const r = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
 	const s = r.status === 0 ? String(r.stdout ?? "").trim() : "";
 	return s || undefined;
 }

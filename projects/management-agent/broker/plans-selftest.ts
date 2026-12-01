@@ -430,5 +430,19 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const ll = String((pp.get(p.id).result as any)?.last_line);
 			check("REVIEW-2: a job's last line never ends in the part of a known value that a head cut split off", !ll.includes(PLANTED.slice(0, 10)), ll.slice(-40));
 		}
+		// REVIEW-4 (E033): the recorded start time of a job's process does not depend on the broker's locale or time zone.
+		{
+			const { pp, w, signFor, waitJob } = world(root, "rv4");
+			writeFileSync(join(w.dir, "scripts", "new-vm.sh"), 'sleep 2; print "NEWVM_OK $2 u-new"\n');
+			const b = await pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-slow", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "rv4-1" });
+			await pp.approve(b.id, signFor(b.id));
+			await pp.execute(b.id);
+			const saved = { LC_ALL: process.env.LC_ALL, LANG: process.env.LANG, TZ: process.env.TZ };
+			process.env.LC_ALL = "en_GB.UTF-8"; process.env.LANG = "en_GB.UTF-8"; process.env.TZ = "America/New_York"; // a broker restarted from a Terminal
+			try { await pp.poll(); } finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+			const mid = pp.get(b.id).status;
+			const fin = await waitJob(b.id);
+			check("REVIEW-4: a running job polled under another locale and time zone is still running (not interrupted)", mid === "executing" && fin.status === "done", `${mid} then ${fin.status}`);
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
