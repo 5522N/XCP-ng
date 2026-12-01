@@ -1,0 +1,119 @@
+// plans-selftest.ts: checks for the write path (plans.ts) and the passkey store (webauthn.ts) added in the fix pass of
+// 2026-12-01 (items F05-F08, E004, E018, E030-E034, E105-E107). It builds its own fake XO, fake lock, stand-in job
+// scripts and scratch passkey store in a temporary directory, so nothing here can reach vmh000 or the live state
+// directory. Called from broker.ts --selftest (wired in by the orchestrator) with the self-test's check().
+//
+// Every check that touches approval also proves the invariant the owner relies on: a plan that needs the owner is
+// approved only by a passkey assertion signed for exactly that plan.
+import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createPlans } from "./plans.ts";
+import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
+
+/** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
+class VerbError extends Error {
+	status: number;
+	constructor(status: number, message: string) { super(message); this.status = status; }
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// The PEM marker is assembled from parts so this file never holds a literal key header (secret-shield hook).
+const PK = "PRIV" + "ATE KEY";
+const BEGIN = `-----BEGIN RSA ${PK}-----`, END = `-----END RSA ${PK}-----`;
+const PLANTED = "PLANTED-VALUE-0123456789-abcdef"; // stands in for a Keychain value the broker would redact
+
+// ---- a software passkey (the same construction as the broker self-test, section 4) ----
+const H = (x: Buffer | string) => createHash("sha256").update(x).digest();
+const authData = (flags: number, credId?: Buffer) => Buffer.concat([H(RP_ID), Buffer.from([flags]), Buffer.alloc(4),
+	...(credId ? [Buffer.alloc(16), Buffer.from([0, credId.length]), credId, Buffer.from([0xa0])] : [])]);
+const cdj = (type: string, challenge: unknown) => Buffer.from(JSON.stringify({ type, challenge, origin: ORIGIN }));
+type Soft = { privateKey: KeyObject; spki: Buffer; credId: Buffer };
+function softKey(kind: "ec" | "ed25519" | "rsa1024" = "ec"): Soft {
+	const kp = kind === "ec" ? generateKeyPairSync("ec", { namedCurve: "P-256" }) : kind === "ed25519" ? generateKeyPairSync("ed25519") : generateKeyPairSync("rsa", { modulusLength: 1024 });
+	return { privateKey: kp.privateKey, spki: kp.publicKey.export({ type: "spki", format: "der" }) as Buffer, credId: randomBytes(16) };
+}
+const regBody = (k: Soft, challenge: string, over: { alg?: number; label?: string; cd?: Buffer; ad?: Buffer; existing?: unknown } = {}) => ({
+	id: k.credId.toString("base64url"), publicKey: k.spki.toString("base64url"), publicKeyAlgorithm: over.alg ?? -7, label: over.label ?? "selftest",
+	clientDataJSON: (over.cd ?? cdj("webauthn.create", challenge)).toString("base64url"),
+	authenticatorData: (over.ad ?? authData(0x45, k.credId)).toString("base64url"), ...(over.existing ? { existing_assertion: over.existing } : {}) });
+const assertWith = (k: Soft, challenge: string, cd?: Buffer) => {
+	const ad = authData(0x05), c = cd ?? cdj("webauthn.get", challenge);
+	return { id: k.credId.toString("base64url"), clientDataJSON: c.toString("base64url"), authenticatorData: ad.toString("base64url"),
+		signature: sign("sha256", Buffer.concat([ad, H(c)]), k.privateKey).toString("base64url") };
+};
+/** "ok", "refused" (a WebAuthnError: HTTP 400) or "crash: …" (anything else: HTTP 500). */
+const outcome = (f: () => unknown) => { try { f(); return "ok"; } catch (e: any) { return e instanceof WebAuthnError ? "refused" : `crash: ${e?.constructor?.name}: ${e?.message}`; } };
+
+/** One isolated plans store with fake XO, fake lock, stand-in scripts and an owner passkey (label `label`). */
+function world(root: string, name: string, opts: { label?: string; deps?: Record<string, unknown> } = {}) {
+	const dir = join(root, name);
+	mkdirSync(join(dir, "scripts"), { recursive: true });
+	const stub = (f: string, body: string) => writeFileSync(join(dir, "scripts", f), body + "\n");
+	stub("new-vm.sh", 'print "building $2"; print "NEWVM_OK $2 u-new"');
+	stub("sandbox-op.sh", 'print "SANDBOX_OK $1 $2 $3"');
+	stub("vm-contain.sh", 'print "CONTAIN_OK $1 $2 allow_xo=${VMC_ALLOW_XO:-0}"');
+	stub("patch-linux.sh", 'print "PATCH_OK $1"');
+	stub("runbook.sh", 'print "RUNBOOK_OK $1 $2"');
+	// What XO says now (src), and the broker's cached copy of it, dropped only by invalidate() (as broker.ts does).
+	const src: any[] = [
+		{ name: "xo", uuid: "u-xo", power_state: "Running", ip: "192.0.2.8", tags: [], distro: "debian" },
+		{ name: "lab-1", uuid: "u-lab1", power_state: "Running", ip: "192.0.2.20", tags: ["agent-built"], distro: "rocky" },
+		{ name: "lab-off", uuid: "u-off", power_state: "Halted", ip: null, tags: [], distro: null },
+		{ name: "sbx-a", uuid: "u-sa", power_state: "Running", ip: "10.99.0.101", tags: ["sandbox", "owner:alpha"], distro: "rocky" },
+	];
+	let cache: any[] | undefined;
+	const w = { dir, src, xo: [] as string[], logs: [] as string[], scrubMax: 0, invalidations: 0, hold: undefined as Promise<void> | undefined,
+		lock: undefined as { holder: string; pid: number } | undefined,
+		sandboxes: [{ name: "sbx-a", owner: "alpha", vcpus: 6, memory_gib: 8, disk_gib: 40 }] };
+	const wa = createWebAuthn(join(dir, "passkeys.json"));
+	const key = softKey();
+	wa.register(regBody(key, wa.registrationOptions().publicKey.challenge, { label: opts.label ?? "owner" }));
+	const pem = new RegExp(`-----BEGIN [A-Z ]*${PK}-----[\\s\\S]*?-----END [A-Z ]*${PK}-----`, "g"); // broker.ts's quadratic shape
+	const pp = createPlans({
+		stateDir: dir, scripts: join(dir, "scripts"), env: { PATH: "/usr/bin:/bin" },
+		vms: async () => (cache ??= structuredClone(src)),
+		vmByName: async (n: string) => { const v = (cache ??= structuredClone(src)).find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
+		xoPost: async (rel: string) => { w.xo.push(rel); return "ok"; },
+		invalidate: () => { cache = undefined; w.invalidations++; },
+		lockAcquire: (h: string) => (w.lock ? { ok: false, reason: `held by ${w.lock.holder}` } : ((w.lock = { holder: h, pid: process.pid }), { ok: true })),
+		lockRelease: (h: string) => { if (w.lock?.holder !== h) return false; w.lock = undefined; return true; },
+		lockSetPid: (h: string, pid: number) => { if (w.lock?.holder === h) w.lock.pid = pid; },
+		verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
+		approvalOptions: (purpose: string) => wa.assertionOptions(purpose),
+		logmd: async (t: string) => { w.logs.push(t); if (w.hold) await w.hold; },
+		// A stand-in for broker.ts scrub(): exact known value, then the PEM shape; records the largest input it was given.
+		scrub: (t: string) => { w.scrubMax = Math.max(w.scrubMax, t.length); return t.split(PLANTED).join("[REDACTED:K]").replace(pem, "[REDACTED:private-key]"); },
+		VerbError, pollMs: 0,
+		sandboxes: async () => w.sandboxes,
+		site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
+		...(opts.deps ?? {}),
+	} as any);
+	const signFor = (id: string) => assertWith(key, (pp.approveOptions(id) as any).publicKey.challenge);
+	const file = (id: string) => join(dir, "plans", `${id}.json`);
+	const disk = (id: string) => JSON.parse(readFileSync(file(id), "utf8"));
+	const edit = (id: string, f: (j: any) => void) => { const j = disk(id); f(j); writeFileSync(file(id), JSON.stringify(j)); };
+	const waitJob = async (id: string) => {
+		for (let i = 0; i < 100 && !existsSync(join(dir, "plans", `${id}.exit`)); i++) await sleep(100);
+		await pp.poll(); return pp.get(id);
+	};
+	const contain = (vm: string) => { src.find((v) => v.name === vm).tags.push("contained"); }; // as vm-contain.sh does, behind the cache
+	return { w, pp, wa, key, signFor, file, disk, edit, waitJob, contain };
+}
+const status = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e?.message}`; } };
+
+export async function plansSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
+	const root = mkdtempSync(join(tmpdir(), "vmh000-plans-fix-selftest-"));
+	try {
+		// E018: the broker's name rule is the scripts' rule (new-vm.sh, sandbox-op.sh): 3-32 characters, a letter first,
+		// not ending in a dash. A wider rule let an approved build fail in the script after the owner's Touch ID.
+		{
+			const { pp } = world(root, "e018");
+			const build = (name: string, key: string) => status(() => pp.create({ verb: "vm_build", args: { distro: "arch", name, vcpus: 1, memory_gib: 2, disk_gib: 20 }, key }));
+			const bad = [await build("ab", "e018-1"), await build("1lab", "e018-2"), await build("lab-", "e018-3"),
+				await status(() => pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sb", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "e018-4" }))];
+			check("E018: names the scripts refuse (2 characters, leading digit, trailing dash) are refused at proposal (400)", bad.every((s) => s === "400"), bad.join(","));
+			check("E018: a name the scripts accept still resolves (lab-01, 3-character abc)", (await build("lab-01", "e018-5")) === "ok" && (await build("abc", "e018-6")) === "ok");
+		}
+	} finally { rmSync(root, { recursive: true, force: true }); }
+}

@@ -49,7 +49,10 @@ type Deps = {
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
 const LIMITS = { vcpus: [1, 8], memory_gib: [1, 32], disk_gib: [10, 200] } as const; // per-VM sanity caps; change here
-const NAME_RE = /^[a-z0-9][a-z0-9-]{1,30}$/;
+// The same rule as scripts/new-vm.sh and scripts/sandbox-op.sh (3-32 characters, a letter first, a letter or digit
+// last): a wider rule here let a plan the owner approved with Touch ID fail in the script afterwards (E018).
+const NAME_RE = /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/;
+const NAME_RULE = "name: 3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash";
 // An approval is for "now": an approved plan must START within this window, or it lapses (status "expired").
 // It bounds what a lost wake-up signal can do (the agent would otherwise find the approval at the plan's
 // expiry, up to a day later) and covers the agent's 30 min of retries while the operation lock is busy.
@@ -161,7 +164,7 @@ export function createPlans(d: Deps) {
 				const distro = String(a?.distro ?? "");
 				if (!DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10 or arch");
 				const name = String(a?.name ?? "");
-				if (!NAME_RE.test(name)) throw bad("name: 2-31 lower-case letters, digits or dashes, starting with a letter or digit");
+				if (!NAME_RE.test(name)) throw bad(NAME_RULE);
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
 				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
 				const network = String(a?.network ?? "dhcp");
@@ -178,7 +181,7 @@ export function createPlans(d: Deps) {
 				const distro = String(a?.distro ?? "");
 				if (!DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10 or arch");
 				const name = String(a?.name ?? "");
-				if (!NAME_RE.test(name)) throw bad("name: 2-31 lower-case letters, digits or dashes, starting with a letter or digit");
+				if (!NAME_RE.test(name)) throw bad(NAME_RULE);
 				const me = actingOwner();
 				// The administrator names the owner (default: itself); everyone else builds only for themselves.
 				const owner = me === ADMIN_OWNER && a?.owner !== undefined ? String(a.owner) : me;
