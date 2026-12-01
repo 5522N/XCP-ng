@@ -360,6 +360,25 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		const un2 = g.status().findings as any[];
 		check("guard F10: a sender unknown to XAPI stays alert only across ticks in act mode", contained.length === 0 && un2.length === 1 && /alert only/.test(un2[0].action), JSON.stringify(un2));
 		gwText = "";
+		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
+		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
+		// findings keep their values and meaning.
+		rmSync(join(dir, "guard-state.json")); contained = []; gwText = "";
+		cfg({ sandboxes: "observe", others: "observe", act_from: { sandboxes: "2099-01-01", others: "2099-01-01" } });
+		now = (T0 + 5000) * 1000;
+		const oldFinding = { id: "g-old-0", rule: "G1", vm: "sbx-a", uuid: "u-a", first: "2026-11-30T18:00:00.000Z", last: "2026-11-30T18:05:00.000Z", evidence: "4 private destinations in 5 min", mode: "observe", action: "would pause (observe mode)" };
+		const liveShape = { findings: [oldFinding], gwSince: Math.floor(now / 1000) - 30, gwLast: (Math.floor(now / 1000) - 30) * 1000 + 123.456, wouldAct: { sandboxes: 2 },
+			nagged: { sandboxes: "2026-11-30" }, errors: 0, lastRun: "2026-12-01T17:00:00.000Z", observed: { sandboxes: { since: "2026-12-01T16:57:00.000Z", ticks: 1234 }, others: { since: "2026-12-01T16:57:00.000Z", ticks: 1234 } }, incompleteSamples: 7 };
+		writeFileSync(join(dir, "guard-state.json"), JSON.stringify(liveShape));
+		const copiesBefore = readdirSync(dir).filter((f) => f.includes("unreadable")).length; // the E027 check above left one
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		const after = JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8"));
+		check("guard: a state file shaped like today's loads unchanged: observed survives a tick and counts on",
+			after.observed.sandboxes.ticks === 1235 && after.observed.others.ticks === 1235 && after.observed.sandboxes.since === liveShape.observed.sandboxes.since
+			&& after.wouldAct.sandboxes === 2 && after.gwLast === liveShape.gwLast && after.gwSince === liveShape.gwSince && after.incompleteSamples === 7
+			&& JSON.stringify(after.findings) === JSON.stringify([oldFinding]) && after.errors === 0 && !after.stateLost && readdirSync(dir).filter((f) => f.includes("unreadable")).length === copiesBefore,
+			JSON.stringify(after));
 		// E098: agent-gw's clock far from the Mac's is reported (once), when the gateway prints its own time.
 		rmSync(join(dir, "guard-state.json")); notes = [];
 		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
