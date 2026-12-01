@@ -310,8 +310,8 @@ def all_versions(root: str) -> list[tuple[str, list[tuple[str, bytes]]]]:
         for rec in filter(None, git(*args).decode().split("\0")):
             meta, p = rec.split("\t", 1)
             f = meta.split()
-            if args[0] == "ls-tree" and f[1] != "blob":
-                continue   # a submodule (commit) has no content here
+            if f[0] == "160000" or (args[0] == "ls-tree" and f[1] != "blob"):
+                continue   # a submodule (gitlink, mode 160000) has no content here, in HEAD or in the index
             out[p] = f[2] if args[0] == "ls-tree" else f[1]
         return out
     has_head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], capture_output=True).returncode == 0
