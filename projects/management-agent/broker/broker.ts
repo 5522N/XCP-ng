@@ -223,10 +223,19 @@ type LockJudgement = { held: boolean; info?: LockInfo; stale?: boolean; patch_ru
  *  there is none) and the directory's inode. Internal: /v1/lock gets lockStatus() without those two. */
 function lockJudge(dir: string, patchLock: string, ps: () => string | null): LockJudgement {
 	const patch_run = patchLockHeld(patchLock, ps);
-	if (!existsSync(dir)) return { held: patch_run, patch_run };
+	// E026: one stat in a try instead of existsSync then statSync, which threw ENOENT (an error from /v1/lock or the
+	// guard's busy check) when the lock was released between the two calls.
+	let st: ReturnType<typeof statSync>;
+	try { st = statSync(dir); } catch { return { held: patch_run, patch_run }; }
+	// A record counts only when it is readable JSON with a positive whole pid (E026). Anything else (no record yet:
+	// a holder between its mkdir and writing it; garbage; no valid pid) is "no readable owner record": held while
+	// the directory is younger than 6 h, stale after. scripts/with-ops-lock.sh follows the same rule.
 	let info: LockInfo | undefined, raw: string | null = null;
-	try { raw = readFileSync(join(dir, "owner.json"), "utf8"); info = JSON.parse(raw); } catch {}
-	const st = statSync(dir);
+	try {
+		raw = readFileSync(join(dir, "owner.json"), "utf8");
+		const o = JSON.parse(raw);
+		if (o && typeof o === "object" && Number.isInteger(o.pid) && o.pid > 0) info = o;
+	} catch {}
 	const age = Date.now() - st.mtimeMs;
 	const stale = age > 6 * 3600_000 || (info !== undefined && !alive(info.pid));
 	return { held: !stale || patch_run, info, stale, patch_run, raw, ino: st.ino };
@@ -259,6 +268,13 @@ export function lockTakeover(dir: string, judged: { raw?: string | null; ino?: n
 	rmSync(aside, { recursive: true, force: true });
 	try { mkdirSync(dir); return true; } catch { return false; }
 }
+/** Write owner.json whole (E026): to a temporary name inside the lock directory, then renamed over owner.json, so a
+ *  reader never sees a half-written record (which would read as "no readable record"). */
+function writeOwner(dir: string, info: LockInfo) {
+	const tmp = join(dir, `.owner.json.tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+	writeFileSync(tmp, JSON.stringify(info));
+	renameSync(tmp, join(dir, "owner.json"));
+}
 export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { ok: boolean; reason?: string } {
 	mkdirSync(join(dir, ".."), { recursive: true });
 	if (patchLockHeld(patchLock, ps)) return { ok: false, reason: "the monthly patch run is in progress" };
@@ -267,7 +283,7 @@ export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLoc
 		if (!s.stale) return { ok: false, reason: `held by ${s.info?.holder ?? "unknown"} for ${s.info?.op ?? "?"} since ${s.info?.since ?? "?"}` };
 		if (!lockTakeover(dir, s)) return { ok: false, reason: "lost a race for a stale lock" };
 	}
-	writeFileSync(join(dir, "owner.json"), JSON.stringify({ holder, op, pid: process.pid, since: new Date().toISOString() }));
+	writeOwner(dir, { holder, op, pid: process.pid, since: new Date().toISOString() });
 	// Set, then check again: patch-monthly.sh takes patch.lock and THEN looks at ops.lock, so with both
 	// sides setting their own flag before looking at the other's, they can never both go ahead.
 	// (A run that has just made its directory has no owner record yet: that reads as held, so the order still holds.)
@@ -280,7 +296,7 @@ export function lockSetPid(holder: string, pid: number, dir = LOCK_DIR): boolean
 	try {
 		const info: LockInfo = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8"));
 		if (info.holder !== holder) return false;
-		writeFileSync(join(dir, "owner.json"), JSON.stringify({ ...info, pid }));
+		writeOwner(dir, { ...info, pid });
 		return true;
 	} catch { return false; }
 }
@@ -1124,6 +1140,28 @@ async function selftest(): Promise<number> {
 		const leftovers = readdirSync(dir).filter((f) => f.startsWith("ops.lock."));
 		check("E093: a stale lock is taken over and nothing is left beside it", won.ok && lockStatus(ld, pl, () => "").info?.holder === "selftest-e" && leftovers.length === 0, `${won.ok ? "taken" : won.reason}, ${leftovers.length} left`);
 		lockRelease("selftest-e", ld);
+		// E026: a lock without a READABLE owner record (none yet, garbage, or no valid pid) is held while younger than
+		// 6 h and stale after, on both sides (with-ops-lock.sh follows the same rule): a holder between its mkdir and
+		// its owner record must not be taken over.
+		const bare = (age_h: number, ownerText?: string) => {
+			rmSync(ld, { recursive: true, force: true }); mkdirSync(ld);
+			if (ownerText !== undefined) writeFileSync(join(ld, "owner.json"), ownerText);
+			const t = new Date(Date.now() - age_h * 3600_000); utimesSync(ld, t, t);
+			return lockStatus(ld, pl, () => "");
+		};
+		const young = [bare(0), bare(0, "{not json"), bare(0, JSON.stringify({ holder: "x", op: "y" })), bare(0, JSON.stringify({ holder: "x", op: "y", pid: "abc" }))];
+		const youngRefused = !lockAcquire("selftest-f", "test", ld, pl, () => "").ok; // the last of them is still on disk
+		const old = [bare(7), bare(7, "{not json"), bare(7, JSON.stringify({ holder: "x", op: "y" }))];
+		check("E026: without a readable owner record the lock is held for 6 h, then stale", young.every((s) => s.held && !s.stale) && youngRefused && old.every((s) => s.stale && !s.held),
+			`young ${young.map((s) => (s.held ? "held" : "free")).join(",")}; old ${old.map((s) => (s.stale ? "stale" : "held")).join(",")}`);
+		rmSync(ld, { recursive: true, force: true });
+		// The owner record is written whole (temporary name, then rename): nothing but owner.json is left in the lock.
+		const took = lockAcquire("selftest-g", "test", ld, pl, () => "").ok;
+		const setPid = lockSetPid("selftest-g", process.pid, ld);
+		const inLock = readdirSync(ld);
+		check("E026: the owner record is written by rename and nothing else is left in the lock", took && setPid && inLock.length === 1 && inLock[0] === "owner.json"
+			&& lockStatus(ld, pl, () => "").info?.pid === process.pid, inLock.join(","));
+		lockRelease("selftest-g", ld);
 	}
 	mkdirSync(pl);
 	check("lock: refused while the patch run holds patch.lock", !lockAcquire("selftest-c", "test", ld, pl).ok);
