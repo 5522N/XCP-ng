@@ -1467,7 +1467,13 @@ async function selftest(): Promise<number> {
 if (process.argv.includes("--selftest")) {
 	process.exit(await selftest());
 } else {
-	const k = await loadKnownSecrets();
+	// E025: a failed listing now throws (so a refresh keeps what it has). At START that would keep the broker, and the
+	// guard and autopilot with it, down until the Keychain answers: start as before with what could be read (nothing),
+	// say so loudly, and let the hourly refresh fill the list. Whether the broker should refuse to start is the owner's call.
+	const k = await loadKnownSecrets().catch((e: any) => {
+		console.error(`${new Date().toISOString()} could not read the Keychain items for scrubbing at start (${scrub(String(e?.message ?? e))}); scrubbing by shape only until the hourly refresh succeeds`);
+		return { loaded: 0, skipped: 0 };
+	});
 	const token = await secretGet("BROKER_TOKEN");
 	if (!token || token.length < 32) { console.error("BROKER_TOKEN missing from the Keychain (service vmh000-xcpng); run broker/make-token.sh"); process.exit(1); }
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
