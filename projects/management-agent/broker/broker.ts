@@ -894,10 +894,13 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 	// E096: a failed listen (EADDRINUSE) emitted 'error' with no listener, an uncaught exception. Now it rejects the start,
 	// so the caller decides (main's top-level await still ends the process: launchd restarts it, as before), and a
 	// later server error is logged instead of ending the process.
-	server.on("error", (e: any) => console.error(`${new Date().toISOString()} server error: ${scrub(String(e?.code ?? e))}`));
 	return new Promise((resolve, reject) => {
 		server.once("error", reject);
-		server.listen(port, host, () => { server.off("error", reject); resolve(server); });
+		server.listen(port, host, () => {
+			server.off("error", reject);
+			server.on("error", (e: any) => console.error(`${new Date().toISOString()} server error: ${scrub(String(e?.code ?? e))}`));
+			resolve(server);
+		});
 	});
 }
 
