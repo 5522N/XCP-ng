@@ -1,0 +1,277 @@
+// ui-test.mjs: DEV ONLY. Interaction test of the phase 9 console in headless Chrome over the DevTools protocol (no
+// Puppeteer or Playwright needed: Node's built-in WebSocket speaks CDP).
+//
+//   node projects/management-agent/agent/web-dev/ui-test.mjs [mockup.html]       (default: <tmpdir>/ui-mockup.html)
+//
+// Part 1 drives the single-file mock-up (keys, clicks, refresh) and checks the EFFECTS in the DOM: one row per VM, the
+// keyboard cursor and inspector, filters, an in-place refresh that rebuilds only the row whose data changed and keeps
+// ticks, the open inspector, scroll and search, focus kept on a counter across repaints, 409/429 texts, the composer
+// pre-fill, focus mode, collapsed groups, persistence across a reload, and Enter left alone outside the table.
+// Part 2 starts web-dev/serve-dev.mjs and loads the REAL modules under the production CSP, failing on any exception,
+// console error or CSP report.
+// Every check prints PASS/FAIL; the exit code is the number of failures. Callbacks never return large objects (only
+// strings, numbers, booleans and small arrays).
+
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, existsSync, readdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DEV = dirname(fileURLToPath(import.meta.url));
+const MOCK = process.argv[2] ?? join(tmpdir(), "ui-mockup.html"); // build-mockup.mjs's default output
+const CHROME = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let failures = 0;
+const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? ` · ${detail}` : ""}`); };
+
+// ---- a minimal CDP client ------------------------------------------------------------------------------------------
+const udd = mkdtempSync(join(tmpdir(), "ui-test-chrome-"));
+const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1440,900", "about:blank"], { stdio: "ignore" });
+let port = null;
+for (let i = 0; i < 100 && !port; i++) { await wait(100); const f = join(udd, "DevToolsActivePort"); if (existsSync(f)) port = Number(readFileSync(f, "utf8").split("\n")[0]); }
+if (!port) throw new Error("Chrome did not start");
+const page = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page");
+const ws = new WebSocket(page.webSocketDebuggerUrl);
+await new Promise((r) => ws.addEventListener("open", r));
+let seq = 0; const pending = new Map(); const problems = [];
+ws.addEventListener("message", (m) => {
+	const msg = JSON.parse(m.data);
+	if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); return; }
+	if (msg.method === "Runtime.exceptionThrown") problems.push(`exception: ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`.slice(0, 300));
+	if (msg.method === "Runtime.consoleAPICalled" && msg.params.type === "error") problems.push(`console.error: ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`.slice(0, 300));
+	if (msg.method === "Log.entryAdded" && msg.params.entry.level === "error" && !/favicon/.test(msg.params.entry.url ?? "")) problems.push(`log: ${msg.params.entry.text}`.slice(0, 300));
+});
+const send = (method, params = {}) => new Promise((r) => { const id = ++seq; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
+const ev = async (expression) => { const r = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true }); if (r.result?.exceptionDetails) throw new Error(`${expression.slice(0, 80)}: ${r.result.exceptionDetails.exception?.description}`); return r.result?.result?.value; };
+const KEYS = { Enter: [13, "\r"], Escape: [27, ""], ArrowDown: [40, ""], ArrowUp: [38, ""], ArrowLeft: [37, ""], ArrowRight: [39, ""] };
+async function key(k) {
+	const [code, text] = KEYS[k] ?? [k.toUpperCase().charCodeAt(0), k];
+	await send("Input.dispatchKeyEvent", { type: "keyDown", key: k, windowsVirtualKeyCode: code, text: text || undefined });
+	await send("Input.dispatchKeyEvent", { type: "keyUp", key: k, windowsVirtualKeyCode: code });
+	await wait(120);
+}
+await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable");
+// Every navigation gets a fresh query string: a URL that differs from the current one only in its #fragment would be a
+// same-document navigation (no reload), and the mock-up's scripted view would not run.
+let navN = 0;
+async function go(url, settle = 1800) { const u = new URL(url); u.searchParams.set("nav", String(++navN)); await send("Page.navigate", { url: u.href }); await wait(settle); }
+const rowNames = () => ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].map((r) => r.dataset.vm)`);
+const inspTitle = () => ev(`document.querySelector("#inspector:not([hidden]) #insp-title")?.textContent ?? null`);
+
+// ==== part 1: the mock-up ===========================================================================================
+await go(`file://${MOCK}#theme=dark&tab=fleet`);
+let names = await rowNames();
+check("one row per VM (29 VMs, no duplicates)", names.length === 29 && new Set(names).size === 29, `${names.length} rows`);
+check("multi-homed VM marked once", (await ev(`document.querySelector('tr.vrow[data-vm="gw-01"] .mh')?.textContent`)) === "+2");
+
+await ev(`document.activeElement?.blur(), true`);
+await key("j"); await key("j"); await key("j");
+const cur = await ev(`document.querySelector("tr.vrow.is-cursor")?.dataset.vm`);
+check("j moves the cursor", cur === names[2], `cursor ${cur}`);
+await key("Enter");
+check("Enter opens the inspector on the cursor row", (await inspTitle()) === names[2]);
+await key("]"); check("] steps to the next VM", (await inspTitle()) === names[3]);
+await key("["); check("[ steps back", (await inspTitle()) === names[2]);
+await key("2"); await wait(200);
+check("2 shows the patch section", (await ev(`document.querySelector("#itab-patch")?.getAttribute("aria-selected")`)) === "true");
+await key("Escape");
+check("Esc closes the inspector", (await inspTitle()) === null);
+check("focus returns to the table row", (await ev(`document.activeElement?.dataset?.vm ?? document.activeElement?.tagName`)) === names[2]);
+
+await key("/");
+check("/ focuses the search", (await ev(`document.activeElement?.id`)) === "fleet-q");
+await send("Input.insertText", { text: "web" }); await wait(200);
+names = await rowNames();
+check("search narrows the rows", names.length === 4 && names.every((n) => n.startsWith("web-")), names.join(","));
+await key("Escape"); await wait(150);
+check("Esc in the search clears it", (await rowNames()).length === 29);
+
+await ev(`document.querySelector('.ctr[data-issue="security"]').focus(), true`);
+await key("Enter"); await wait(250);
+names = await rowNames();
+check("security counter filters", names.length > 0 && names.length < 29 && (await ev(`document.querySelector('.ctr[data-issue="security"]').getAttribute("aria-pressed")`)) === "true", names.join(","));
+check("the counter keeps keyboard focus after the repaint", (await ev(`document.activeElement?.dataset?.issue`)) === "security");
+await key("Enter"); await wait(250);
+check("pressing it again clears the filter", (await rowNames()).length === 29);
+
+// In-place refresh with a real change.
+await ev(`document.querySelector('tr.vrow[data-vm="web-01"] input').click(), true`);
+await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(600);
+await ev(`(document.querySelector("#fleet-scroll").scrollTop = 120, true)`);
+await ev(`document.querySelectorAll("#fleet-body tr.vrow").forEach((r) => { r.__keep = 1; }), true`);
+const before = await ev(`document.querySelector('tr.vrow[data-vm="web-02"] td[data-col="patch"]').textContent`);
+await ev(`window.__mock.setPending("web-02", 99)`);
+await ev(`document.dispatchEvent(new Event("visibilitychange")), true`); await wait(1500);
+const after = await ev(`document.querySelector('tr.vrow[data-vm="web-02"] td[data-col="patch"]').textContent`);
+check("refresh applies the changed figure", after.startsWith("99") && !before.startsWith("99"), `${before} → ${after}`);
+check("only the changed row was rebuilt", (await ev(`[...document.querySelectorAll("#fleet-body tr.vrow")].filter((r) => !r.__keep).map((r) => r.dataset.vm).join(",")`)) === "web-02");
+check("tick survives the refresh", (await ev(`document.querySelector('tr.vrow[data-vm="web-01"] input').checked`)) === true);
+check("inspector stays open on its VM", (await inspTitle()) === "db-01");
+check("scroll position survives", Math.abs((await ev(`document.querySelector("#fleet-scroll").scrollTop`)) - 120) <= 2);
+
+// Inventory refresh: started, then 409 while it runs, then 429 within 2 minutes.
+await ev(`document.querySelector("#fleet-collect").click(), true`); await wait(500);
+check("collect now starts", /Collecting/.test(await ev(`document.querySelector("#fleet-refresh-out").textContent`)));
+await wait(3200); await ev(`document.querySelector("#fleet-collect").click(), true`); await wait(500);
+check("a second collect while running shows the 409 text", /Already collecting/.test(await ev(`document.querySelector("#fleet-refresh-out").textContent`)));
+await wait(17_500); await ev(`document.querySelector("#fleet-collect").click(), true`); await wait(500);
+check("collect again within 2 minutes shows the 429 text", /under 2 minutes/.test(await ev(`document.querySelector("#fleet-refresh-out").textContent`)));
+
+// Ask the agent about the ticked rows.
+await ev(`document.querySelector('tr.vrow[data-vm="web-03"] input').click(), true`);
+await ev(`[...document.querySelectorAll("#fleet-selbar button")].find((b) => /ask the agent/.test(b.textContent)).click(), true`);
+const prompt = await ev(`document.querySelector("#prompt").value`);
+check("ask the agent pre-fills the composer", /web-01, web-03/.test(prompt) && (await ev(`document.activeElement?.id`)) === "prompt", prompt);
+await ev(`(document.querySelector("#prompt").value = "", document.activeElement.blur(), true)`);
+
+await key("z"); check("Z turns focus mode on", (await ev(`document.body.classList.contains("focus-panel")`)) === true);
+await key("z"); check("Z turns it off", (await ev(`document.body.classList.contains("focus-panel")`)) === false);
+
+// Inspector sections that fetch.
+await key("4"); await wait(700);
+check("performance section draws bars", (await ev(`document.querySelectorAll("#insp-body .perf-row").length`)) >= 5);
+await key("6"); await wait(700);
+check("activity section draws a timeline", (await ev(`document.querySelectorAll("#insp-body .tl-item").length`)) >= 3);
+await key("5"); await wait(700);
+check("snapshots section lists snapshots", (await ev(`document.querySelectorAll("#insp-body tbody tr").length`)) >= 1);
+await ev(`document.querySelector('tr.vrow[data-vm="sbx-alpha-01"]').click(), true`); await wait(300); await key("2"); await wait(300);
+check("a skipped sandbox says why instead of showing ?", /Not collected: sandbox/.test(await ev(`document.querySelector("#insp-body").textContent`)));
+await key("Escape");
+
+// Grouping: collapse every group; the table must not claim that nothing matches.
+await ev(`(() => { const s = document.querySelectorAll(".fleet-tools select")[1]; s.value = "network"; s.dispatchEvent(new Event("change")); return true; })()`);
+await ev(`document.querySelectorAll(".grp-btn").forEach((b) => b.click()), true`); await wait(200);
+check("all groups collapsed: no 'no VM matches' row", (await ev(`document.querySelectorAll("#fleet-body tr.empty").length`)) === 0 && (await rowNames()).length === 0);
+
+// Persistence across a reload (no hash this time, so the stored view is what loads).
+await ev(`(() => { const q = document.querySelector("#fleet-q"); q.value = "ci-"; q.dispatchEvent(new Event("input")); return true; })()`);
+await go(`file://${MOCK}?reload=1`);
+check("search and group-by survive a reload", (await ev(`document.querySelector("#fleet-q").value`)) === "ci-" && (await ev(`document.querySelectorAll(".fleet-tools select")[1].value`)) === "network");
+
+// Enter on a <summary> in the transcript must open it, not the inspector.
+await ev(`(() => { const s = document.querySelector("#transcript details summary"); s.tabIndex = 0; s.focus(); return true; })()`);
+await key("Enter"); await wait(200);
+check("Enter on a summary opens it and leaves the inspector shut", (await ev(`document.querySelector("#transcript details").open`)) === true && (await inspTitle()) === null);
+
+// Sorting and a filter chip.
+await go(`file://${MOCK}#theme=dark&tab=fleet`);
+const firstLast = () => ev(`(() => { const r = [...document.querySelectorAll("#fleet-body tr.vrow")]; return [r[0]?.dataset.vm, r.at(-1)?.dataset.vm]; })()`);
+await ev(`document.querySelector('.th-btn[data-sort="name"]').click(), true`); await wait(150);
+const desc = await firstLast();
+check("clicking the sorted header reverses it (aria-sort descending)", (await ev(`document.querySelector('.th-btn[data-sort="name"]').closest("th").getAttribute("aria-sort")`)) === "descending" && desc[0] === "win-dc-01", desc.join(" … "));
+await ev(`document.querySelector('.th-btn[data-sort="patch"]').click(), true`); await wait(150);
+check("another header sorts by it, ascending", (await ev(`document.querySelector('.th-btn[data-sort="patch"]').closest("th").getAttribute("aria-sort")`)) === "ascending" && (await ev(`document.querySelector('.th-btn[data-sort="name"]').closest("th").getAttribute("aria-sort")`)) === "none");
+await ev(`[...document.querySelectorAll(".fleet-tools .seg-opt")].find((b) => b.textContent === "windows").click(), true`); await wait(150);
+check("the windows chip leaves the two Windows VMs", (await rowNames()).join(",") === "win-app-01,win-dc-01" || (await rowNames()).sort().join(",") === "win-app-01,win-dc-01", (await rowNames()).join(","));
+await ev(`[...document.querySelectorAll(".fleet-tools .seg-opt")].filter((b) => b.textContent === "all")[1].click(), true`);
+await ev(`document.querySelector('.th-btn[data-sort="name"]').click(), true`);
+
+// A tab change with the inspector open shows the new tab (not the drawer).
+await ev(`document.querySelector('tr.vrow[data-vm="db-01"]').click(), true`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="network"]').click(), true`); await wait(800);
+check("switching tab closes the inspector and shows the tab", (await inspTitle()) === null && (await ev(`(() => { const r = document.querySelector("#tab-network").getBoundingClientRect(); return Boolean(document.elementFromPoint(r.left + r.width / 2, r.top + 60)?.closest("#tab-network")); })()`)) === true);
+await ev(`[...document.querySelectorAll("#tab-network .vm-chip")].find((b) => b.textContent.startsWith("web-02")).click(), true`); await wait(500);
+check("a network chip opens the inspector", (await inspTitle()) === "web-02" && /\d+ \/ 29/.test(await ev(`document.querySelector(".insp-nav .label").textContent`)));
+await key("Escape");
+
+// Cold start on the network tab, inspector opened before the fleet tab was ever shown: prev/next must work.
+await go(`file://${MOCK}#theme=dark&tab=network&vm=db-01`, 2200);
+check("inspector from a cold network tab has its place in the fleet order", (await inspTitle()) === "db-01" && /\d+ \/ 29/.test(await ev(`document.querySelector(".insp-nav .label").textContent`)), await ev(`document.querySelector(".insp-nav .label")?.textContent`));
+await key("]"); check("and ] steps to the next VM", (await inspTitle()) !== "db-01");
+await key("Escape");
+
+// Moved features: approvals (fake Touch ID in the mock-up), emergency stop, send and the streamed reply, theme, density.
+await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(1500);
+check("approve with Touch ID runs the ceremony and reports", /Approved/.test(await ev(`document.querySelector("#approvals .plan .outcome")?.textContent ?? ""`)));
+await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(600);
+await ev(`document.querySelector('tr.vrow[data-vm="sbx-alpha-01"]').click(), true`); await wait(400); await key("7"); await wait(300);
+await ev(`[...document.querySelectorAll("#insp-body .stop-panel button")][0].click(), true`); await wait(200);
+check("stop refuses a reason under 5 characters", /5 characters/.test(await ev(`document.querySelector("#insp-body .stop-panel .outcome").textContent`)));
+await ev(`(() => { const i = document.querySelector("#insp-body .stop-panel input"); i.value = "probing the backend"; return true; })()`);
+await ev(`[...document.querySelectorAll("#insp-body .stop-panel button")][0].click(), true`); await wait(600);
+check("a sandbox stop runs at once", /Stopping: plan/.test(await ev(`document.querySelector("#insp-body .stop-panel .outcome").textContent`)));
+await ev(`document.querySelector('tr.vrow[data-vm="web-01"]').click(), true`); await wait(400);
+await ev(`(() => { const i = document.querySelector("#insp-body .stop-panel input"); i.value = "sending spam"; return true; })()`);
+await ev(`[...document.querySelectorAll("#insp-body .stop-panel button")][0].click(), true`); await wait(600);
+check("any other VM's stop waits for Touch ID", /Waiting for your Touch ID/.test(await ev(`document.querySelector("#insp-body .stop-panel .outcome").textContent`)));
+await key("Escape");
+const msgs = await ev(`document.querySelectorAll("#transcript .msg").length`);
+await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "hello from the test"; document.querySelector("#composer").requestSubmit(); return true; })()`); await wait(2600);
+check("send shows the message and the streamed reply", (await ev(`document.querySelectorAll("#transcript .msg").length`)) === msgs + 2 && /mock-up/.test(await ev(`[...document.querySelectorAll("#transcript .msg.agent")].at(-1).textContent`)));
+const theme0 = await ev(`document.documentElement.dataset.theme`);
+await ev(`document.querySelector("#theme").click(), true`);
+check("theme toggles", (await ev(`document.documentElement.dataset.theme`)) !== theme0);
+await ev(`document.querySelector('.top .seg-opt[data-density="default"]').click(), true`);
+check("density switches", (await ev(`document.documentElement.dataset.density`)) === "default");
+await ev(`document.querySelector('.top .seg-opt[data-density="compact"]').click(), true`);
+
+// Layout: drag the handle, keyboard on the handle, persistence across a reload.
+const w0 = await ev(`document.querySelector(".panel").getBoundingClientRect().width`);
+const hx = await ev(`(() => { const r = document.querySelector("#panel-handle").getBoundingClientRect(); return [r.left + r.width / 2, r.top + 200]; })()`);
+await send("Input.dispatchMouseEvent", { type: "mousePressed", x: hx[0], y: hx[1], button: "left", clickCount: 1 });
+for (let d = 20; d <= 200; d += 20) await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: hx[0] - d, y: hx[1], button: "left", buttons: 1 });
+await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: hx[0] - 200, y: hx[1], button: "left", clickCount: 1 }); await wait(200);
+const w1 = await ev(`document.querySelector(".panel").getBoundingClientRect().width`);
+check("dragging the handle widens the panel", Math.abs(w1 - w0 - 200) <= 4, `${Math.round(w0)} → ${Math.round(w1)}`);
+await ev(`document.querySelector("#panel-handle").focus(), true`); await key("ArrowRight");
+const w2 = await ev(`document.querySelector(".panel").getBoundingClientRect().width`);
+check("→ on the handle narrows it by 40 px", Math.abs(w1 - w2 - 40) <= 2, `${Math.round(w1)} → ${Math.round(w2)}`);
+await go(`file://${MOCK}?reload=2`);
+check("the width survives a reload", Math.abs((await ev(`document.querySelector(".panel").getBoundingClientRect().width`)) - w2) <= 2);
+
+// Review fixes (second round): Esc in the stop reason keeps the drawer and the text; a deleted VM closes the drawer with
+// a note; a decision lands in "recent decisions"; conversations have their own transcripts; a new one appears.
+await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(500);
+await ev(`document.querySelector('tr.vrow[data-vm="dns-01"]').click(), true`); await wait(400); await key("7"); await wait(300);
+await ev(`(() => { const i = document.querySelector("#insp-body .stop-panel input"); i.focus(); return true; })()`);
+await send("Input.insertText", { text: "half typed" }); await key("Escape");
+check("Esc in the stop reason leaves the drawer open and keeps the text", (await inspTitle()) === "dns-01" && (await ev(`document.querySelector("#insp-body .stop-panel input").value`)) === "half typed");
+await key("Escape");
+await ev(`document.querySelector('tr.vrow[data-vm="dev-01"]').click(), true`); await wait(400);
+await ev(`window.__mock.removeVm("dev-01")`);
+await ev(`document.dispatchEvent(new Event("visibilitychange")), true`); await wait(1500);
+check("a VM deleted while open closes the drawer with a note", (await inspTitle()) === null && /dev-01 is no longer/.test(await ev(`document.querySelector("#panel-notice").textContent`)) && !(await rowNames()).includes("dev-01"));
+await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(3500);
+await ev(`(() => { const d = document.querySelector("#approvals .recent-plans"); d.open = true; return true; })()`);
+check("the approved plan is listed under recent decisions", /Reboot db-01/.test(await ev(`document.querySelector("#approvals .recent-plans").textContent`)));
+await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("triage")).click(), true`); await wait(600);
+check("another conversation shows its own transcript", /Lead:/.test(await ev(`document.querySelector("#transcript").textContent`)) && !/Which VMs still need/.test(await ev(`document.querySelector("#transcript").textContent`)));
+await ev(`(() => { const i = document.querySelector("#new-conv-name"); i.value = "mock-new"; document.querySelector("#new-conv").requestSubmit(); return true; })()`); await wait(300);
+await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "first message"; document.querySelector("#composer").requestSubmit(); return true; })()`); await wait(2500);
+check("a new conversation appears in the rail after its first message", (await ev(`[...document.querySelectorAll("#conv-list button")].some((b) => b.textContent.startsWith("mock-new"))`)) === true);
+await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("ops")).click(), true`); await wait(400);
+
+check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
+
+// ==== part 2: the real modules under the production CSP ===============================================================
+problems.length = 0;
+const server = spawn(process.execPath, [join(DEV, "serve-dev.mjs"), "8479"], { stdio: ["ignore", "pipe", "inherit"] });
+await new Promise((r) => server.stdout.once("data", r));
+await go("http://127.0.0.1:8479/", 2500);
+check("served: the fleet loads 29 rows", (await rowNames()).length === 29);
+check("served: the transcript arrived over the real EventSource", (await ev(`document.querySelectorAll("#transcript .msg").length`)) >= 4);
+await ev(`document.querySelector('tr.vrow[data-vm="web-03"]').click(), true`); await wait(700);
+check("served: the inspector opens", (await inspTitle()) === "web-03");
+await key("3"); await wait(400);
+check("served: processes section renders", (await ev(`document.querySelectorAll("#insp-body tbody tr").length`)) > 3);
+await key("n"); await wait(800);
+check("served: network tab renders", (await ev(`document.querySelectorAll("#tab-network .vm-chip").length`)) > 29);
+for (const k of ["h", "b", "l", "w", "f"]) { await key(k); await wait(500); }
+check("served: host, backups, log and watch tabs render", (await ev(`["host","backups","log","watch"].every((t) => document.querySelector("#tab-" + t).textContent.length > 40)`)) === true);
+check("served under the production CSP: no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));
+// Sensitivity: a deliberate inline style attribute must be reported, or the check above proves nothing.
+await ev(`(document.body.setAttribute("style", "outline: 1px solid red"), true)`); await wait(400);
+check("the CSP check is live (a planted inline style is reported)", problems.some((x) => /Content Security Policy|style-src/i.test(x)), problems.join(" | ").slice(0, 160));
+
+// Integration gate (not counted as a failure: src/ui.ts belongs to the agent builder): every web/*.js module must match
+// the agent's STATIC whitelist, or the real console 404s it and stays blank.
+{
+	const ui = readFileSync(join(DEV, "../src/ui.ts"), "utf8");
+	const re = new RegExp(ui.match(/const STATIC = \/(.*)\/;/)[1]);
+	const missing = readdirSync(join(DEV, "../web")).filter((f) => f.endsWith(".js")).filter((f) => !re.test(`/${f}`));
+	console.log(missing.length ? `GATE agent/src/ui.ts STATIC does not serve: ${missing.join(", ")} (widen it before deploying)` : "GATE ok: STATIC serves every web/*.js module");
+}
+server.kill(); ws.close(); chrome.kill(); await wait(300); rmSync(udd, { recursive: true, force: true });
+console.log(failures ? `${failures} FAILED` : "ALL PASS");
+process.exit(failures);

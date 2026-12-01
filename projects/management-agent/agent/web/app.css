@@ -10,8 +10,10 @@
 [hidden] { display: none !important; }
 
 /* ---- console grid ------------------------------------------------------------------------------- */
+/* The panel's width comes from --panel-w (set by layout.js when the owner drags the handle; kept in localStorage),
+   else a default that gives the fleet table room. */
 body.console { height: 100vh; display: grid; overflow: hidden;
-  grid-template-columns: 220px minmax(0, 1fr) minmax(360px, 34vw);
+  grid-template-columns: 220px minmax(0, 1fr) var(--panel-w, clamp(440px, 46vw, 940px));
   grid-template-rows: var(--nav-h) minmax(0, 1fr); }
 .top { grid-column: 1 / -1; display: flex; align-items: center; gap: var(--sp-3); padding: 0 var(--sp-4); border-bottom: var(--rule); min-width: 0; }
 .top .label, .top .btn, .seg-opt { white-space: nowrap; }
@@ -79,6 +81,12 @@ details.result pre { margin-top: var(--sp-2); max-height: 280px; font-size: 12px
 .tab-body { overflow: auto; padding: var(--sp-4); display: grid; gap: var(--sp-5); align-content: start; }
 /* failure state: the kit's error colour, never lime (lime is emphasis, not alarm) */
 .tag.bad { border-color: var(--error); color: var(--error); }
+/* the approvals and watch tags are buttons (they jump somewhere): keep the tag look, not the browser's button fill */
+button.tag { background: transparent; cursor: pointer; font-family: var(--font-mono); }
+/* When the top bar is short of room the subtitle gives way first (it shrinks 100 times faster), then the status tags. */
+.top #status-tags { min-width: 0; overflow: hidden; flex: 0 1 auto; }
+.top > .label.muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 100 auto; }
+.top .seg, .top .btn { flex: none; }
 .tag.warn { border-color: var(--warning); color: var(--warning); }
 
 /* ---- approvals (phase 5): plans waiting for the owner, above the transcript ----------------------- */
@@ -97,20 +105,8 @@ details.result pre { margin-top: var(--sp-2); max-height: 280px; font-size: 12px
 .gap { border-bottom: var(--rule-soft); padding-bottom: var(--sp-2); }
 .updated { font-family: var(--font-mono); font-size: 11px; color: var(--muted); }
 
-/* the VM map: networks as dashed groups (dg-group), VMs as stencil nodes (dg-node) */
-.map { display: grid; gap: var(--sp-6); }
-.map .host-node { justify-self: start; }
-.map .wire { height: var(--sp-4); border-left: 1px solid var(--ink); margin-left: var(--sp-5); margin-top: calc(-1 * var(--sp-6)); margin-bottom: calc(-1 * var(--sp-6)); }
-.net-meta { font-family: var(--font-mono); font-size: 11px; color: var(--muted); margin-bottom: var(--sp-3); }
-.vm-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: var(--sp-3); }
-.vm-node { cursor: pointer; text-align: left; font: inherit; color: inherit; }
-.vm-node:hover { border-color: var(--accent); }
-.vm-node .tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
-.vm-node .tags .tag { padding: 1px 5px; font-size: 10px; }
-.vm-node.halted { opacity: .7; }
 .pstate::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: var(--r-full); background: currentColor; margin-right: 6px; vertical-align: 1px; }
 .pstate.running { color: var(--success); } .pstate.halted { color: var(--muted); } .pstate.paused, .pstate.suspended { color: var(--warning); }
-.empty-net { color: var(--muted); font-size: var(--body-sm-size); }
 
 .stats4 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0 var(--sp-5); }
 .stats4 .stat .value { font-size: 28px; }
@@ -122,18 +118,18 @@ details.result pre { margin-top: var(--sp-2); max-height: 280px; font-size: 12px
 .log-entry .label { color: var(--muted); }
 .log-entry p { margin: 0; }
 
-/* VM detail dialog */
-.dialog { width: min(620px, 100%); }
-.dialog dl { margin: 0; }
-
 /* ---- login page --------------------------------------------------------------------------------- */
 body.login { min-height: 100vh; display: grid; align-content: center; padding: var(--sp-7) var(--gutter); }
 .login-box { max-width: 62ch; gap: var(--sp-5); }
 
 /* ---- narrow windows ------------------------------------------------------------------------------ */
-@media (max-width: 1180px) { body.console { grid-template-columns: 200px minmax(0, 1fr) 340px; } .hide-narrow { display: none; } }
-@media (max-width: 900px) { body.console { grid-template-columns: minmax(0, 1fr); grid-template-rows: var(--nav-h) auto minmax(0, 1fr) auto; overflow: auto; height: auto; }
-  .side { border-right: 0; border-bottom: var(--rule); } .panel { border-left: 0; border-top: var(--rule); } }
+@media (max-width: 1180px) { body.console { grid-template-columns: 200px minmax(0, 1fr) var(--panel-w, minmax(420px, 50vw)); } .hide-narrow { display: none; } }
+/* Narrow windows: one column (top bar, rail, chat, panel); the panel gets a fixed, scrollable height so the fleet
+   table and the inspector still work; the resize handle and focus mode step aside. */
+@media (max-width: 900px) { body.console { grid-template-columns: minmax(0, 1fr); grid-template-rows: var(--nav-h) auto minmax(60vh, 1fr) auto; overflow: auto; height: auto; }
+  .side { border-right: 0; border-bottom: var(--rule); } .panel { border-left: 0; border-top: var(--rule); height: 85vh; }
+  .panel-handle, .focus-btn { display: none; }
+  body.console.focus-panel .chat { display: grid; } body.console.focus-panel .panel { grid-column: auto; } }
 
 /* Phase 8c: the emergency stop panel in the VM dialog. The STOP button uses the error colour as a hairline, not a
    fill (Intersect: one accent, hairlines not boxes); its outcome line reuses the plan card's error colour. */
@@ -141,3 +137,194 @@ body.login { min-height: 100vh; display: grid; align-content: center; padding: v
 .stop-panel .input { width: 100%; }
 .btn.danger { border-color: var(--error); color: var(--error); }
 .stop-panel .outcome.error { color: var(--error); }
+
+/* ==== phase 9: fleet, inspector, network, resizable panel, focus mode ==================================== */
+/* Intersect rules kept here: hairlines not boxes, mono uppercase labels, tabular figures, lime only on the primary
+   action (the send button and Touch ID approval), the error colour for failures and the warning colour for
+   "needs a look". Meaning never rests on colour alone: every marker also carries a word or a symbol and a tooltip. */
+
+/* ---- panel frame: resize handle, tab bar, focus mode ---- */
+.panel { position: relative; container: panel / inline-size; }
+.panel > .tab-body, .panel > .inspector { grid-row: 2; grid-column: 1; }
+.tabs { align-items: center; overflow-x: auto; scrollbar-width: none; }
+.tabs .nav-item { white-space: nowrap; }
+.panel-notice { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; color: var(--error); padding: 0 var(--sp-2); }
+.focus-btn[aria-pressed="true"] { background: var(--ink); color: var(--on-ink); }
+.panel-handle { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; z-index: 5; touch-action: none; }
+.panel-handle::after { content: ""; position: absolute; left: 3px; top: 0; bottom: 0; width: 2px; background: transparent; transition: background var(--dur-1) var(--ease); }
+.panel-handle:hover::after, .panel-handle:focus-visible::after, body.resizing .panel-handle::after { background: var(--ink-2); }
+.panel-handle:focus-visible { outline: none; }
+body.resizing { cursor: col-resize; user-select: none; }
+/* Focus mode: the panel takes the chat's column; the rail stays. */
+body.console.focus-panel .chat { display: none; }
+body.console.focus-panel .panel { grid-column: 2 / -1; }
+body.console.focus-panel .panel-handle { display: none; }
+
+/* ---- fleet tab ---- */
+.tab-body.fleet { display: flex; flex-direction: column; gap: var(--sp-3); overflow: hidden; padding: var(--sp-3) var(--sp-4) var(--sp-2); container: fleet / inline-size; }
+.tab-body.fleet[hidden] { display: none; }
+.fleet > * { flex: none; }
+.fleet .fleet-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; border-top: var(--rule); }
+
+/* compliance strip: VM counts per issue; a pressed counter is an active filter (filled ink, like the tabs) */
+/* one line always; a narrow panel scrolls the strip sideways rather than doubling its height */
+.strip { display: flex; flex-wrap: nowrap; align-items: stretch; border-bottom: var(--rule); overflow-x: auto; scrollbar-width: thin; }
+.ctr, .ctr-info { flex: none; }
+.ctr { display: grid; gap: 2px; align-content: start; padding: 2px 10px 6px 0; margin-right: 10px; border: 0; border-right: var(--rule-soft); background: transparent; color: var(--ink); text-align: left; cursor: pointer; font: inherit; border-radius: 0; }
+.ctr .v { font-family: var(--font-sans); font-size: 22px; line-height: 1.1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.ctr .l, .ctr-info .l { font-family: var(--font-mono); font-size: 10px; letter-spacing: var(--label-tr); text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+.ctr:hover .l { color: var(--ink); }
+.ctr.bad .v { color: var(--error); } .ctr.warn .v { color: var(--warning); }
+.ctr:not(.bad):not(.warn) .v { color: var(--muted); }
+.ctr.on { background: var(--ink); color: var(--on-ink); padding-left: 8px; border-radius: var(--r-sm); }
+.ctr.on .v, .ctr.on .l { color: inherit; }
+.ctr:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.ctr-info { display: grid; gap: 2px; align-content: start; margin-left: auto; padding: 4px 0 8px; text-align: right; }
+.ctr-info .v { font-family: var(--font-sans); font-size: 22px; line-height: 1.1; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.ctr-info .sub { letter-spacing: 0; text-transform: none; }
+
+/* tool row: search, segmented filters, selects */
+.fleet-tools { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
+.search-wrap { position: relative; flex: 1 1 200px; min-width: 160px; }
+.search-wrap .input { width: 100%; height: var(--control-h); padding-right: 28px; font-family: var(--font-mono); font-size: var(--mono-sm-size); }
+.search-wrap .kbd { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); pointer-events: none; color: var(--muted); }
+.fleet-tools .seg { height: var(--control-h); }
+.fleet-tools .seg-opt { cursor: pointer; padding: 0 8px; font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: var(--label-tr); }
+.fleet-tools .seg-opt.active { background: var(--ink); color: var(--on-ink); }
+.input.sel { height: var(--control-h); padding: 0 6px; width: auto; font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: var(--label-tr); cursor: pointer; }
+
+.selbar { display: flex; align-items: center; gap: var(--sp-2); padding: 6px 8px; border: var(--rule); border-radius: var(--r-md); background: var(--surface); }
+.selbar .label { margin-right: auto; }
+.inv-note { font-size: var(--body-sm-size); }
+
+/* the table: ~28 px rows in compact density, mono, tabular figures, sticky head */
+.fleet-table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 12px; font-variant-numeric: tabular-nums; table-layout: auto; }
+.fleet-table thead th { position: sticky; top: 0; z-index: 1; background: var(--canvas); text-align: left; font-weight: 400; height: 28px; padding: 0 6px; border-bottom: var(--rule);
+  font-size: 10px; letter-spacing: var(--label-tr); text-transform: uppercase; color: var(--muted); white-space: nowrap; }
+.th-btn { background: none; border: 0; padding: 0; font: inherit; color: inherit; letter-spacing: inherit; text-transform: inherit; cursor: pointer; display: inline-flex; gap: 3px; }
+.th-btn:hover, th[aria-sort="ascending"] .th-btn, th[aria-sort="descending"] .th-btn { color: var(--ink); }
+.fleet-table td { height: 28px; padding: 0 6px; border-bottom: var(--rule-soft); white-space: nowrap; vertical-align: middle; color: var(--ink-2); }
+[data-density="default"] .fleet-table td { height: 36px; }
+.fleet-table [data-col="sel"] { width: 22px; padding-right: 0; }
+.fleet-table [data-col="state"] { width: 14px; padding: 0 2px; }
+.fleet-table [data-col="state"] .pstate::before { margin-right: 0; }
+.fleet-table input[type="checkbox"] { margin: 0; vertical-align: middle; accent-color: var(--ink); cursor: pointer; }
+.fleet-table td[data-col="name"] { color: var(--ink); font-weight: 500; }
+.fleet-table td[data-col="name"] .vname { overflow: hidden; text-overflow: ellipsis; }
+tr.vrow { cursor: pointer; }
+tr.vrow:hover td { background: var(--chip); }
+tr.vrow.off td { color: var(--muted); }
+tr.vrow.off td[data-col="name"] { color: var(--ink-2); font-weight: 400; }
+tr.vrow[aria-selected="true"] td { background: var(--surface-strong); }
+tr.vrow.is-open td { background: var(--surface-strong); }
+tr.vrow.is-open td:first-child, tr.vrow.is-cursor td:first-child { box-shadow: inset 2px 0 0 var(--ink); }
+tr.vrow:focus { outline: none; }
+tr.vrow:focus-visible td { box-shadow: inset 0 1px 0 var(--focus), inset 0 -1px 0 var(--focus); }
+tr.vrow:focus-visible td:first-child { box-shadow: inset 2px 0 0 var(--focus), inset 0 1px 0 var(--focus), inset 0 -1px 0 var(--focus); }
+tr.grp th { text-align: left; padding: 12px 0 4px; border-bottom: var(--rule); background: var(--canvas); }
+.grp-btn { background: none; border: 0; padding: 0; cursor: pointer; font-family: var(--font-mono); font-size: 11px; letter-spacing: var(--label-tr); text-transform: uppercase; color: var(--ink); }
+.grp-btn .caret { display: inline-block; width: 1.2em; color: var(--muted); }
+tr.empty td { padding: var(--sp-4) 6px; white-space: normal; color: var(--ink-2); font-family: var(--font-sans); font-size: var(--body-sm-size); }
+
+/* markers: short words in hairline chips; bad = error, warn = warning, dim = muted text without a frame */
+.mk { display: inline-block; margin-left: 4px; padding: 0 4px; line-height: 16px; border: 1px solid var(--hairline); border-radius: var(--r-xs); font-family: var(--font-mono); font-size: 10.5px; color: var(--ink-2); white-space: nowrap; }
+td > .mk:first-child, .chips .mk:first-child { margin-left: 0; }
+.mk.bad { color: var(--error); border-color: var(--error); }
+.mk.warn { color: var(--warning); border-color: var(--warning); }
+.mk.dim { color: var(--muted); border-color: transparent; padding: 0 2px; }
+.mk.chip.dim { border-color: var(--hairline-soft); padding: 0 4px; }
+.bad-text { color: var(--error) !important; }
+.mh { margin-left: 4px; font-size: 10px; color: var(--muted); font-weight: 400; }
+td[data-col="patch"] > .num + .mk, td[data-col="units"] > .num + .mk { margin-left: 6px; }
+td[data-col="patch"] > .mk + .num { margin-left: 6px; }
+.num.dim { color: var(--muted); }
+
+/* columns drop as the table's container narrows: uptime, cpu·ram, ip, flags, then os; never name, state, patch, units */
+@container fleet (max-width: 720px) { .fleet-table [data-col="uptime"] { display: none; } .ctr-info .sub { display: none; } }
+@container fleet (max-width: 600px) { .ctr-info { display: none; } .ctr .v { font-size: 18px; } .fleet-tools .seg-opt { padding: 0 6px; } }
+@container fleet (max-width: 640px) { .fleet-table [data-col="res"] { display: none; } }
+@container fleet (max-width: 600px) { .fleet-table [data-col="ip"] { display: none; } }
+@container fleet (max-width: 540px) { .fleet-table [data-col="flags"] { display: none; } }
+@container fleet (max-width: 440px) { .fleet-table [data-col="os"] { display: none; } }
+/* a narrow panel drops the key hints from its tab bar so every tab and the focus button fit */
+@container panel (max-width: 780px) { .tabs .kbd { display: none; } }
+
+.fleet-foot { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.fleet-foot .btn { height: 26px; }
+.hint.err { color: var(--error); }
+
+/* ---- inspector drawer ---- */
+/* Over the tab body. On a wide panel it takes the right ~56 % and the tab body shrinks to the rest, so the table stays
+   usable beside it; on a narrow panel it covers the tab body (prev/next and Esc get back). */
+.inspector { justify-self: end; width: 100%; min-height: 0; min-width: 0; display: flex; flex-direction: column; background: var(--canvas); border-left: var(--rule); z-index: 2; container: insp / inline-size; }
+.inspector[hidden] { display: none; }
+@container panel (min-width: 900px) {
+  .inspector { width: 56%; }
+  .inspecting .panel > .tab-body { width: 44%; }
+}
+.insp-head { display: grid; gap: var(--sp-2); padding: var(--sp-2) var(--sp-4) var(--sp-3); border-bottom: var(--rule); }
+.insp-nav { align-items: center; }
+.insp-nav .btn.icon { width: 28px; height: 28px; font-size: 16px; }
+.insp-title { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.insp-title h2 { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.insp-title h2:focus { outline: none; } /* focused only so a screen reader starts here; it is not a control */
+.insp-facts { font-family: var(--font-mono); font-size: 12px; color: var(--ink-2); }
+.insp-actions { flex-wrap: wrap; align-items: center; }
+.insp-actions .hint { flex: 1 1 100%; }
+.insp-actions .hint:empty { display: none; }
+.insp-tabs { display: flex; flex-wrap: wrap; gap: 2px; padding: var(--sp-2) var(--sp-3); border-bottom: var(--rule); }
+.insp-tabs .nav-item { border: 0; background: transparent; cursor: pointer; padding: 0 6px; height: 26px; }
+.insp-tabs .nav-item.active { background: var(--ink); color: var(--on-ink); }
+.insp-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: var(--sp-4); display: grid; gap: var(--sp-4); align-content: start; }
+.insp-body:focus { outline: none; }
+.insp-body > .section-label { margin-bottom: calc(-1 * var(--sp-2)); }
+.insp-dl { margin: 0; }
+.insp-dl .meta-row dd { font-family: var(--font-mono); font-size: var(--mono-sm-size); overflow-wrap: anywhere; }
+.issues { margin: 0; padding-left: 1.2em; display: grid; gap: 2px; font-size: var(--body-sm-size); }
+.callout.error > .label { color: var(--error); }
+.stat-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 var(--sp-4); }
+.mini-stat .value { font-size: 22px; }
+.mini-stat.bad .value { color: var(--error); } .mini-stat.warn .value { color: var(--warning); }
+.barline { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px var(--sp-3); align-items: baseline; font-size: 12px; }
+.barline > .prog { grid-column: 1 / -1; }
+.barline .mono { font-family: var(--font-mono); }
+.disks { gap: var(--sp-3); }
+.compact-table { font-size: 12px; }
+.compact-table th, .compact-table td { padding: 4px 6px; }
+.compact-table td.mono { max-width: 30ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plain-list { margin: 0; padding-left: 1.2em; font-size: 12px; display: grid; gap: 2px; }
+.plain-list .mono, li.mono { font-family: var(--font-mono); }
+.perf { display: grid; gap: var(--sp-3); }
+.perf-row, .barline .num { font-family: var(--font-mono); }
+.perf-row { display: grid; grid-template-columns: 130px 110px 90px minmax(0, 1fr); gap: var(--sp-3); align-items: center; font-size: 12px; }
+.perf-track { position: relative; height: 8px; background: var(--surface-strong); }
+.perf-track .avg { position: absolute; inset: 0 auto 0 0; background: var(--ink-2); }
+.perf-track .peak { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--ink); }
+.timeline { list-style: none; margin: 0; padding: 0 0 0 var(--sp-3); border-left: var(--rule); display: grid; gap: var(--sp-3); }
+.tl-item { position: relative; display: grid; gap: 4px; font-size: var(--body-sm-size); color: var(--ink-2); }
+.tl-item::before { content: ""; position: absolute; left: calc(-1 * var(--sp-3) - 4px); top: 4px; width: 7px; height: 7px; border-radius: var(--r-full); background: var(--canvas); border: 1px solid var(--ink-2); }
+.tl-plan::before { background: var(--ink-2); }
+.tl-head { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
+.tl-head .label { color: var(--muted); }
+.tl-item .md p { margin: 0; }
+@container insp (max-width: 520px) {
+  .stat-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2) var(--sp-4); }
+  .perf-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+  .perf-row .perf-track { grid-column: 1 / -1; }
+}
+
+/* ---- network tab ---- */
+.net-table { font-size: 12px; }
+.net-table td.net-cell { min-width: 110px; }
+.net-table td { vertical-align: top; }
+.net-name { font-family: var(--font-mono); font-size: 13px; color: var(--ink); }
+.net-if { white-space: nowrap; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.vm-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border: var(--rule); border-radius: var(--r-sm); background: transparent; color: var(--ink); font-family: var(--font-mono); font-size: 11.5px; cursor: pointer; }
+.vm-chip:hover { border-color: var(--ink); }
+.vm-chip:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+.vm-chip.off { color: var(--muted); border-style: dashed; }
+.vm-chip.attn { border-color: var(--error); }
+.vm-chip .pstate::before { margin-right: 0; }
+.vm-chip .mh { margin-left: 0; }
+@container panel (max-width: 560px) { .net-table thead th:nth-child(2), .net-table td.net-if { display: none; } }

@@ -1,0 +1,241 @@
+// fixtures.js: DEV ONLY (agent/web-dev is never served). Placeholder data for the console mock-up, shaped exactly like
+// the agent's /api routes and the phase 9 contract (P9-CONTRACT.md: /v1/vms fields kernel, up_since, guest_agent;
+// /v1/inventory with summary and InventoryVm entries; /v1/vms/<n>/activity merged with Watch-feed items).
+//
+// Every name and address is a placeholder: RFC 5737 documentation addresses (192.0.2.x, 198.51.100.x, 203.0.113.x),
+// MACs nowhere, invented VM names (web-01, db-01, build-arch-01, win-app-01, gw-01, sbx-alpha-01 …). No site value may
+// appear here: the pre-commit hook checks this file like any other.
+//
+// The fleet (29 VMs on 5 networks) is built to show every state the console must handle: several multi-homed VMs,
+// halted VMs, 3 sandboxes (one contained), 2 Windows guests, security updates, reboot pending, kernel behind, watched
+// units down, failed units, one unreachable VM (with its last good collection), one stale collection, monthly results of
+// every kind, skipped entries, and VMs with and without watched units.
+
+const NOW = Date.now();
+const iso = (hoursAgo) => new Date(NOW - hoursAgo * 3600_000).toISOString();
+const isoS = (hoursAgo) => iso(hoursAgo).slice(0, 19) + "Z";
+/** A tiny deterministic generator per VM name, so the mock-up looks the same on every load. */
+function rng(seed) { let s = [...seed].reduce((n, c) => (n * 31 + c.charCodeAt(0)) >>> 0, 7); return () => ((s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32); }
+
+// ---- networks -----------------------------------------------------------------------------------------------------
+const NETS = {
+	lan: { name: "lan", uuid: "0000000a-0000-4000-8000-00000000000a", bridge: "xenbr0", mtu: 1500, pifs: [{ device: "eth0", ip: "192.0.2.10", mode: "Static", management: true, attached: true }], private: false },
+	storage: { name: "storage", uuid: "0000000b-0000-4000-8000-00000000000b", bridge: "xenbr1", mtu: 9000, pifs: [{ device: "eth1", ip: null, mode: "None", management: false, attached: true }], private: false },
+	dmz: { name: "dmz", uuid: "0000000c-0000-4000-8000-00000000000c", bridge: "xapi1", mtu: 1500, pifs: [], private: true },
+	backend: { name: "backend", uuid: "0000000d-0000-4000-8000-00000000000d", bridge: "xapi2", mtu: 1500, pifs: [], private: true },
+	"agents-alpha": { name: "agents-alpha", uuid: "0000000e-0000-4000-8000-00000000000e", bridge: "xapi3", mtu: 1500, pifs: [], private: true },
+	internal: { name: "Host internal management network", uuid: "0000000f-0000-4000-8000-00000000000f", bridge: "xenapi", mtu: 1500, pifs: [], private: false },
+};
+
+// ---- the fleet ----------------------------------------------------------------------------------------------------
+// [name, family, networks (first = primary NIC), power, vCPUs, GiB, ip, tags]
+const SPEC = [
+	["orch-01", "debian", ["lan"], "Running", 4, 8, "192.0.2.20", ["os:debian"]],
+	["gw-01", "arch", ["lan", "agents-alpha", "backend"], "Running", 2, 2, "192.0.2.21", ["agent-built"]],
+	["web-01", "rocky", ["dmz", "backend"], "Running", 2, 4, "198.51.100.11", ["agent-built", "role:web"]],
+	["web-02", "rocky", ["dmz", "backend"], "Running", 2, 4, "198.51.100.12", ["agent-built", "role:web"]],
+	["web-03", "rocky", ["dmz", "backend"], "Running", 2, 4, "198.51.100.13", ["agent-built", "role:web"]],
+	["web-04", "rocky", ["dmz", "backend"], "Running", 2, 4, "198.51.100.14", ["agent-built", "role:web"]],
+	["db-01", "rhel", ["backend", "storage"], "Running", 8, 32, "198.51.100.31", ["no-auto-patch", "role:db"]],
+	["db-02", "rhel", ["backend", "storage"], "Running", 8, 32, "198.51.100.32", ["no-auto-patch", "role:db"]],
+	["build-arch-01", "arch", ["lan"], "Running", 8, 16, "192.0.2.41", ["agent-built", "owner:alpha"]],
+	["build-arch-02", "arch", ["lan"], "Running", 8, 16, "192.0.2.42", ["agent-built", "owner:alpha"]],
+	["win-app-01", "windows", ["lan"], "Running", 4, 16, "192.0.2.51", ["os:windows-server-2022"]],
+	["win-dc-01", "windows", ["lan", "backend"], "Running", 2, 8, "192.0.2.52", ["os:windows-server-2022", "role:dc"]],
+	["mon-01", "debian", ["lan"], "Running", 2, 4, "192.0.2.61", ["agent-built"]],
+	["cache-01", "debian", ["backend"], "Running", 2, 8, "198.51.100.41", ["agent-built"]],
+	["mail-01", "rhel", ["dmz"], "Running", 2, 4, "198.51.100.21", []],
+	["dns-01", "debian", ["lan"], "Running", 1, 1, "192.0.2.53", ["agent-built"]],
+	["nas-proxy-01", "rocky", ["lan", "storage"], "Running", 2, 4, "192.0.2.71", ["agent-built"]],
+	["ci-runner-01", "rocky", ["lan"], "Running", 4, 8, "192.0.2.81", ["agent-built", "owner:beta"]],
+	["ci-runner-02", "rocky", ["lan"], "Running", 4, 8, "192.0.2.82", ["agent-built", "owner:beta"]],
+	["ci-runner-03", "rocky", ["lan"], "Running", 4, 8, "192.0.2.83", ["agent-built", "owner:beta", "maintenance"]],
+	["vpn-01", "debian", ["dmz", "lan"], "Running", 1, 2, "198.51.100.5", ["agent-built"]],
+	["legacy-app-01", "rhel", ["lan"], "Halted", 2, 4, null, []],
+	["test-arch-01", "arch", ["lan"], "Halted", 2, 2, null, ["agent-built"]],
+	["dev-01", "alma", ["lan"], "Running", 4, 8, "192.0.2.91", ["agent-built", "owner:alpha"]],
+	["log-01", "rocky", ["lan", "storage"], "Running", 2, 8, "192.0.2.92", ["agent-built"]],
+	["media-01", "debian", ["lan"], "Running", 4, 8, "192.0.2.93", []],
+	["sbx-alpha-01", "rocky", ["agents-alpha"], "Running", 1, 2, "203.0.113.11", ["sandbox", "owner:alpha", "agent-built"]],
+	["sbx-alpha-02", "arch", ["agents-alpha"], "Running", 1, 2, "203.0.113.12", ["sandbox", "owner:alpha", "agent-built"]],
+	["sbx-alpha-03", "rocky", ["agents-alpha"], "Paused", 1, 2, "203.0.113.13", ["sandbox", "owner:alpha", "agent-built", "contained"]],
+];
+const FAMILY = {
+	rocky: { pretty: "Rocky Linux 10.1 (Red Quartz)", distro: "rocky", manager: "dnf", kernel: "6.12.0-124.8.1.el10_1.x86_64", next: "6.12.0-124.13.1.el10_1.x86_64", pkgs: ["openssl-libs", "glibc", "systemd", "curl", "kernel-core", "python3", "libxml2", "sudo", "vim-minimal", "tzdata"] },
+	rhel: { pretty: "Red Hat Enterprise Linux 9.7 (Plow)", distro: "rhel", manager: "dnf", kernel: "5.14.0-611.5.1.el9_7.x86_64", next: "5.14.0-611.9.1.el9_7.x86_64", pkgs: ["openssl", "glibc", "postfix", "kernel", "bind-libs", "nss", "rsync", "tzdata"] },
+	alma: { pretty: "AlmaLinux 10.1 (Heliotrope Lion)", distro: "almalinux", manager: "dnf", kernel: "6.12.0-124.8.1.el10_1.x86_64", next: "6.12.0-124.8.1.el10_1.x86_64", pkgs: ["git", "podman", "kernel-core", "glibc"] },
+	arch: { pretty: "Arch Linux", distro: "arch", manager: "pacman", kernel: "6.17.9-arch1-1", next: "6.17.9-arch1-1", pkgs: ["linux", "openssl", "systemd", "pacman-contrib", "glibc", "nodejs", "python"] },
+	debian: { pretty: "Debian GNU/Linux 13 (trixie)", distro: "debian", manager: "apt", kernel: "6.12.57+deb13-amd64", next: "6.12.57+deb13-amd64", pkgs: ["libssl3t64", "openssh-server", "libc6", "bind9-libs", "tzdata", "curl"] },
+	windows: { pretty: "Microsoft Windows Server 2022 Standard", distro: null, manager: "windows-update", kernel: null, next: null, pkgs: ["2026-11 Cumulative Update for Microsoft server operating system (KB5070000)", "Security Intelligence Update for Microsoft Defender Antivirus (KB2267602)", "2026-11 .NET Framework security update (KB5070011)"] },
+};
+// Watched units the owner would list in remediation.json: services[vm] (restartable) and watch_units[vm] (watch only).
+const SERVICES = { "web-01": ["nginx.service"], "web-02": ["nginx.service"], "web-03": ["nginx.service"], "web-04": ["nginx.service"], "cache-01": ["redis.service"], "dns-01": ["unbound.service"], "mon-01": ["prometheus.service", "grafana-server.service"], "vpn-01": ["wg-quick@wg0.service"], "log-01": ["rsyslog.service"] };
+const WATCH_ONLY = { "web-01": ["php-fpm.service"], "web-02": ["php-fpm.service"], "web-03": ["php-fpm.service"], "web-04": ["php-fpm.service"], "db-01": ["postgresql.service"], "db-02": ["postgresql.service"], "mail-01": ["postfix.service", "dovecot.service"], "orch-01": ["xo-server.service"], "nas-proxy-01": ["nfs-server.service"] };
+
+/** Per-VM inventory overrides that create the interesting states. */
+const STATE = {
+	"web-02": { security: 3, pending: 12 },
+	"web-03": { down: { "nginx.service": ["failed", "failed"] }, pending: 2 },
+	"db-01": { reboot: true, kernelBehind: true, pending: 0, security: 0, lastUpdate: 52 },
+	"db-02": { security: 1, pending: 4 },
+	"mail-01": { security: 5, pending: 9, monthly: ["failed", "dnf exited 1: conflicting requests for postfix"] },
+	"win-app-01": { security: 2, pending: 3, sourceAge: 30 },
+	"win-dc-01": { winReboot: true, pending: 1, security: 0, sourceAge: 50, defender: 6 },
+	"cache-01": { down: { "redis.service": ["inactive", "dead"] } },
+	"mon-01": { failed: ["fwupd-refresh.service"] },
+	"ci-runner-02": { kernelBehind: true, reboot: true },
+	"build-arch-02": { monthly: ["news_wait", "an Arch news item since the last run needs a manual step"], pending: null, security: null },
+	"vpn-01": { monthly: ["retried_ok", "first run failed: mirror timeout"] },
+	"orch-01": { policy: "manual", monthly: ["not_targeted", null] },
+	"dev-01": { monthly: ["failed", "guest did not come back after the reboot within 10 min"], pending: 7 },
+	"log-01": { unreachable: "ssh: connect timed out after 8 s" },
+	"media-01": { stale: 9.5 },
+};
+
+const procs = (r, fam) => {
+	const cmds = fam === "windows" ? ["sqlservr.exe", "w3wp.exe", "MsMpEng.exe", "svchost.exe", "lsass.exe", "dns.exe"] : ["nginx", "php-fpm", "postgres", "node", "systemd-journald", "sshd", "redis-server", "python3", "prometheus", "containerd"];
+	return Array.from({ length: 5 }, (_, i) => ({ pid: 400 + Math.floor(r() * 30000), user: fam === "windows" ? "SYSTEM" : ["root", "nginx", "postgres", "ops", "redis"][i % 5], cpu: +(r() * (i ? 8 : 40)).toFixed(1), mem: +(r() * 12).toFixed(1), etime: `${Math.floor(r() * 30)}-0${Math.floor(r() * 9)}:1${Math.floor(r() * 9)}:0${Math.floor(r() * 9)}`, command: cmds[Math.floor(r() * cmds.length)] }))
+		.sort((a, b) => b.cpu - a.cpu);
+};
+
+function invEntry(spec, vmUuid) {
+	const [name, fam, , power, , gibs, , tags] = spec;
+	const F = FAMILY[fam], r = rng(name), s = STATE[name] ?? {};
+	const sandbox = tags.includes("sandbox");
+	const policy = s.policy ?? (sandbox ? "sandbox" : tags.includes("no-auto-patch") ? "no-auto-patch" : "auto");
+	const base = { vm: name, uuid: vmUuid, kind: fam === "windows" ? "windows" : "linux", policy };
+	if (sandbox) return { ...base, status: "skipped", skipped_why: "sandbox: trusts only the sandbox key", collected_at: null, stale: false, ...emptyData() };
+	const collectedH = s.stale ?? 1.2 + r() * 0.5;
+	const pending = s.pending === undefined ? Math.floor(r() * 5) : s.pending;
+	const security = s.security === undefined ? (pending && r() > 0.8 ? 1 : 0) : s.security;
+	const watched = [...(SERVICES[name] ?? []).map((u) => [u, true]), ...(WATCH_ONLY[name] ?? []).map((u) => [u, false])].map(([unit, restartable]) => {
+		const d = s.down?.[unit];
+		return { unit, active: d ? d[0] : "active", sub: d ? d[1] : "running", enabled: "enabled", since: d ? iso(3.4) : iso(200 + r() * 300), restartable };
+	});
+	const pendingList = pending === null ? [] : Array.from({ length: Math.min(pending, 50) }, (_, i) => ({ name: F.pkgs[i % F.pkgs.length] + (i >= F.pkgs.length ? `-${i}` : ""), version: fam === "windows" ? "—" : `${1 + Math.floor(r() * 3)}.${Math.floor(r() * 20)}.${Math.floor(r() * 9)}-${1 + Math.floor(r() * 4)}`, security: i < (security ?? 0) }));
+	const month = new Date(NOW).toISOString().slice(0, 7);
+	const up = 86400 * (3 + Math.floor(r() * 40));
+	const data = {
+		...base, status: "ok", collected_at: iso(collectedH), stale: collectedH > 7,
+		os: { pretty: F.pretty, kernel_running: s.kernelBehind ? F.kernel : F.next ?? F.kernel, kernel_installed: F.next, kernel_current: fam === "windows" ? null : !s.kernelBehind, ...(fam === "windows" ? { build: "20348.4405" } : {}) },
+		patch: { manager: F.manager, pending, security, reboot_needed: fam === "windows" ? Boolean(s.winReboot) : Boolean(s.reboot), last_update: iso(s.lastUpdate ?? 24 * (2 + Math.floor(r() * 20))), pending_list: pendingList,
+			source_age_h: fam === "windows" ? s.sourceAge ?? 20 : F.manager === "apt" ? +(5 + r() * 30).toFixed(1) : null,
+			monthly: { month, result: s.monthly ? s.monthly[0] : policy === "no-auto-patch" ? "not_targeted" : "ok", detail: s.monthly ? s.monthly[1] : null } },
+		uptime_s: up, load: [+(r() * 2).toFixed(2), +(r() * 1.5).toFixed(2), +(r() * 1.2).toFixed(2)],
+		memory: { total_mib: gibs * 1024 - 180, available_mib: Math.floor((gibs * 1024 - 180) * (0.15 + r() * 0.6)) },
+		disks: fam === "windows" ? [{ mount: "C:", size_gib: 120, used_pct: 40 + Math.floor(r() * 50) }, { mount: "D:", size_gib: 200, used_pct: 20 + Math.floor(r() * 40) }]
+			: [{ mount: "/", size_gib: 40, used_pct: 25 + Math.floor(r() * 60) }, { mount: "/boot", size_gib: 1, used_pct: 30 + Math.floor(r() * 40) }, ...(gibs >= 16 ? [{ mount: "/var/lib", size_gib: 200, used_pct: 50 + Math.floor(r() * 45) }] : [])],
+		processes: { top_cpu: procs(r, fam), top_mem: procs(r, fam).sort((a, b) => b.mem - a.mem) },
+		units: { failed: s.failed ?? (s.down ? Object.entries(s.down).filter(([, v]) => v[0] === "failed").map(([u]) => u) : []), watched },
+		ports: fam === "windows" ? [{ proto: "tcp", local: "0.0.0.0:22", process: "sshd" }, { proto: "tcp", local: "0.0.0.0:3389", process: "TermService" }, { proto: "tcp", local: "0.0.0.0:443", process: "w3wp" }, { proto: "udp", local: "0.0.0.0:53", process: "dns" }]
+			: [{ proto: "tcp", local: "0.0.0.0:22", process: "sshd" }, ...(SERVICES[name]?.[0]?.startsWith("nginx") ? [{ proto: "tcp", local: "0.0.0.0:443", process: "nginx" }, { proto: "tcp", local: "127.0.0.1:9000", process: "php-fpm" }] : []), ...(name.startsWith("db") ? [{ proto: "tcp", local: `${spec[6]}:5432`, process: "postgres" }] : []), { proto: "udp", local: "127.0.0.1:323", process: "chronyd" }],
+		...(fam === "windows" ? { windows: { reboot_pending: Boolean(s.winReboot), defender_sig_age_days: s.defender ?? 0, last_hotfix: iso(24 * 21), stopped_auto_services: s.winReboot ? ["sppsvc", "RemoteRegistry"] : ["sppsvc"] } } : {}),
+	};
+	if (power !== "Running") {
+		const last = { ...data, collected_at: iso(24 * 6), stale: true };
+		return { ...base, status: "skipped", skipped_why: "not running", collected_at: null, stale: name === "legacy-app-01", ...emptyData(), ...(name === "legacy-app-01" ? { last_ok: last } : {}) };
+	}
+	if (s.unreachable) return { ...base, status: "unreachable", detail: s.unreachable, collected_at: iso(0.9), stale: true, ...emptyData(), last_ok: { ...data, collected_at: iso(6.9), stale: false } };
+	return data;
+}
+function emptyData() {
+	return { os: { pretty: null, kernel_running: null, kernel_installed: null, kernel_current: null }, patch: { manager: null, pending: null, security: null, reboot_needed: null, last_update: null, pending_list: [], monthly: { month: null, result: null, detail: null } },
+		uptime_s: null, load: null, memory: null, disks: [], processes: { top_cpu: [], top_mem: [] }, units: { failed: [], watched: [] }, ports: [] };
+}
+
+const uuidOf = (i) => `${(0x1000 + i).toString(16).padStart(8, "0")}-0000-4000-8000-${(0x200 + i).toString(16).padStart(12, "0")}`;
+export const MOCK_VMS = SPEC.map((spec, i) => {
+	const [name, fam, nets, power, vcpus, gibs, ip, tags] = spec;
+	const F = FAMILY[fam], r = rng(`${name}-xo`), s = STATE[name] ?? {};
+	return {
+		networks: nets.map((k, d) => ({ device: d, network: NETS[k].name, network_uuid: NETS[k].uuid })),
+		name, uuid: uuidOf(i), power_state: power, ip: power === "Halted" ? null : ip,
+		os: fam === "windows" ? "windows-server-2022" : F.pretty, os_source: fam === "windows" ? "tag" : "guest agent", distro: F.distro,
+		vcpus, memory_gib: gibs, tags,
+		kernel: fam === "windows" || power === "Halted" ? null : s.kernelBehind ? F.kernel : F.next ?? F.kernel,
+		up_since: power === "Running" ? isoS(24 * (2 + Math.floor(r() * 45))) : null, guest_agent: fam !== "windows" && power !== "Halted",
+	};
+});
+export const MOCK_INV_VMS = SPEC.map((spec, i) => invEntry(spec, uuidOf(i)));
+export const MOCK_NETWORKS = Object.values(NETS);
+
+const issues = (e) => e.last_ok && e.status !== "ok" ? e.last_ok : e;
+export const MOCK_INVENTORY = {
+	generated_at: iso(1.2), next_run: new Date(NOW + 4.8 * 3600_000).toISOString(), running: false, schedule: "every 6 h, and after each monthly patch run",
+	summary: (() => {
+		const v = MOCK_INV_VMS, eff = v.map(issues);
+		return { vms: v.length, collected: v.filter((e) => e.status === "ok").length, unreachable: v.filter((e) => e.status === "unreachable" || e.status === "failed").length, skipped: v.filter((e) => e.status === "skipped").length,
+			patched_this_month: eff.filter((e) => ["ok", "retried_ok"].includes(e.patch?.monthly?.result)).length, patch_failed: eff.filter((e) => e.patch?.monthly?.result === "failed").length,
+			pending_updates: eff.reduce((n, e) => n + (e.patch?.pending ?? 0), 0), security_updates: eff.reduce((n, e) => n + (e.patch?.security ?? 0), 0),
+			reboot_pending: eff.filter((e) => e.patch?.reboot_needed || e.windows?.reboot_pending).length, kernel_behind: eff.filter((e) => e.os?.kernel_current === false).length,
+			failed_units: eff.reduce((n, e) => n + (e.units?.failed?.length ?? 0), 0), watched_down: eff.filter((e) => e.units?.watched?.some((u) => u.active !== "active")).length };
+	})(),
+	vms: MOCK_INV_VMS,
+};
+
+export function mockStats(name) {
+	const v = MOCK_VMS.find((x) => x.name === name), r = rng(`${name}-${Math.floor(Date.now() / 10_000)}`);
+	if (!v) return null;
+	if (v.power_state !== "Running") return { vm: name, power_state: v.power_state, note: "not running: no stats" };
+	const m = (avg, peakX = 2.5) => { const a = +(avg * (0.6 + r() * 0.8)).toFixed(2); return { last_min_avg: a, window_peak: +(a * (1 + r() * peakX)).toFixed(2) }; };
+	return { vm: name, interval_s: 5, window_min: 10, cpu_pct_all_vcpus: m(v.vcpus * 12), net_tx_mib_s: m(0.8), net_rx_mib_s: m(1.6), disk_write_mib_s: m(2.4), disk_read_mib_s: m(0.9), iops_total: m(40), memory_free_mib: m(v.memory_gib * 1024 * 0.35, 0.3) };
+}
+
+const PLANS = [
+	{ id: "p-7f31", verb: "vm_clean_reboot", status: "pending", summary: "Reboot db-01 to finish the kernel update (running kernel is older than the installed one).", created: iso(0.2), finished: null, vm: "db-01" },
+	{ id: "p-7e02", verb: "patch_vm", status: "done", summary: "Patch web-02 (dnf upgrade, 9 packages).", created: iso(26), finished: iso(25.8), vm: "web-02" },
+	{ id: "p-7d88", verb: "snapshot_create", status: "done", summary: "Snapshot db-01 before the schema change.", created: iso(50), finished: iso(49.9), vm: "db-01" },
+	{ id: "p-7c10", verb: "vm_contain", status: "done", summary: "EMERGENCY STOP sbx-alpha-03: probing the backend network.", created: iso(3.1), finished: iso(3.1), vm: "sbx-alpha-03" },
+	{ id: "p-7b55", verb: "vm_clean_shutdown", status: "denied", summary: "Shut down legacy-app-01.", created: iso(120), finished: iso(119), vm: "legacy-app-01" },
+	{ id: "p-7a90", verb: "vm_clean_reboot", status: "failed", summary: "Reboot dev-01 after the monthly patch run.", created: iso(160), finished: iso(159.8), vm: "dev-01" },
+];
+const WATCH_ITEMS = [
+	{ at: iso(0.4), duty: "inventory", level: "info", text: "observe: db-01 has a reboot pending for 2 d; would alert after 3 d" },
+	{ at: iso(1.1), duty: "inventory", level: "info", text: "observe: web-03 watched unit nginx.service is failed" },
+	{ at: iso(1.2), duty: "inventory", level: "info", text: "observe: log-01 unreachable at the last collection (1 of 2 before an alert)" },
+	{ at: iso(3.1), duty: "guard", level: "alert", text: "sbx-alpha-03 probed 14 ports on the backend network; contained (paused)" },
+	{ at: iso(5.5), duty: "health", level: "info", text: "all 11 host checks pass" },
+	{ at: iso(8), duty: "autopilot", level: "info", text: "cache-01 redis.service is inactive; not in services list, so not restarted" },
+	{ at: iso(30), duty: "backups", level: "info", text: "2 jobs: last runs succeeded" },
+];
+const LOG = [
+	{ day: iso(0).slice(0, 10), text: "**" + new Date(NOW - 0.2 * 3600_000).toTimeString().slice(0, 5) + " Reboot requested for db-01** (agent): plan p-7f31 waits for the owner's Touch ID." },
+	{ day: iso(3).slice(0, 10), text: "**" + new Date(NOW - 3.1 * 3600_000).toTimeString().slice(0, 5) + " Guard contained sbx-alpha-03** (broker): port probing on the backend network; paused, memory kept." },
+	{ day: iso(26).slice(0, 10), text: "**10:12 Patched web-02** (agent): 9 packages, no reboot needed. `dnf` reported 0 failures." },
+	{ day: iso(50).slice(0, 10), text: "**09:40 Snapshot of db-01** (agent): `pre-schema-change`, kept 14 days." },
+	{ day: iso(160).slice(0, 10), text: "**03:41 Monthly patch run** (patch-monthly): dev-01 FAILED (guest did not come back); mail-01 FAILED (dnf conflict); 21 VMs patched." },
+];
+const mentions = (text, name) => new RegExp(`(^|[^A-Za-z0-9_-])${name.replace(/[-.]/g, "\\$&")}($|[^A-Za-z0-9_-])`).test(text);
+export function mockActivity(name) {
+	return { vm: name, plans: PLANS.filter((p) => p.vm === name).map(({ vm, ...p }) => p), log: LOG.filter((l) => mentions(l.text, name)), watch: WATCH_ITEMS.filter((w) => mentions(w.text, name)) };
+}
+export function mockVm(name) {
+	const v = MOCK_VMS.find((x) => x.name === name);
+	if (!v) return null;
+	const r = rng(`${name}-snap`);
+	const n = name.startsWith("db") ? 3 : Math.floor(r() * 2.4);
+	return { ...v, snapshots: Array.from({ length: n }, (_, i) => ({ name: ["pre-schema-change", "agent-2026-11-monthly", "before-upgrade"][i % 3], taken: iso(24 * (2 + i * 5)) })) };
+}
+
+export const MOCK_MISC = {
+	status: { model: "local-llm:27b", llm: "local model on this Mac (fixture)" },
+	host: { name: "lab-host-01", product: "XCP-ng 8.3.0", power_state: "Running", up_since: iso(24 * 23), cpu: { model: "Intel Xeon (fixture)", threads: 24, sockets: 1 }, memory_gib: { total: 128, used: 86.4 } },
+	srs: [{ name: "Local storage", uuid: "sr-0001", type: "lvm", size_gib: 3576, allocated_gib: 2410, physical_used_gib: 1980, physical_used_pct: 55.4 }],
+	health: { failures: 0, checked_at: iso(0.1), checks: [["PASS", "xo api", "answers in 120 ms"], ["PASS", "storage", "55 % used"], ["PASS", "raid", "logical drive OK"], ["PASS", "dom0 memory", "4.1 GiB free"], ["PASS", "backups", "last run succeeded"], ["INFO", "uptime", "23 d"]].map(([result, check, detail]) => ({ result, check, detail })) },
+	lock: { held: false },
+	"patch-status": { schedule: "second Tuesday, 03:30", launch_agent_loaded: true, patch_run_in_progress: false, latest_log: "logs/patch-2026-11.log", latest_log_summary: ["=== 2026-11-10 03:30 start", "ok: 21 VMs", "failed: dev-01, mail-01", "=== 2026-11-10 04:41 result {\"failed\":[\"dev-01\",\"mail-01\"]}"], next_run_day: "2026-12-09T03:30:00", overdue: false, last_month_done: "2026-11" },
+	backups: { jobs: [{ kind: "vm", name: "nightly-vms", mode: "delta" }, { kind: "metadata", name: "pool-metadata", mode: null }], recent_runs: [{ status: "success", job: "nightly-vms", started: iso(20), minutes: 41 }, { status: "success", job: "pool-metadata", started: iso(21), minutes: 1 }, { status: "failure", job: "nightly-vms", started: iso(44), minutes: 12 }] },
+	log: { file: "LOG.md", entries: LOG.slice().reverse() },
+	watch: { status: { autopilot: { ok: true, summary: "4 VMs kept running", last: iso(0.02), next: iso(-0.02) }, backups: { ok: true, summary: "2 jobs ok", last: iso(5), next: iso(-19) }, guard: { ok: false, summary: "sbx-alpha-03 contained", last: iso(0.01), next: iso(-0.01) }, health: { ok: true, summary: "11/11", last: iso(0.5), next: iso(-0.5) }, inventory: { ok: true, summary: "observe mode: 4 findings", last: iso(0.4), next: iso(-0.1) }, logs: { ok: true, summary: "no new kinds", last: iso(0.7), next: iso(-0.3) } }, items: WATCH_ITEMS },
+	approvals: { pending: PLANS.filter((p) => p.status === "pending").map((p) => ({ ...p, key: "agent-ops-41", expires: new Date(NOW + 38 * 60_000).toISOString(), resolved: { vm: p.vm, uuid: MOCK_VMS.find((v) => v.name === p.vm).uuid, power_state: "Running" } })),
+		recent: PLANS.filter((p) => p.status !== "pending").map((p) => ({ ...p, decision: { at: p.finished } })) },
+	conversations: { ops: 41, "lab-03-setup": 7, triage: 12 },
+};
+export const MOCK_TRANSCRIPT = [
+	{ id: 1, role: "user", text: "Which VMs still need security updates, and is anything waiting on a reboot?" },
+	{ id: 2, role: "assistant", text: "", tool_calls: [{ name: "vm_inventory", arguments: {} }] },
+	{ id: 3, role: "toolResult", tool: "vm_inventory", text: JSON.stringify({ summary: MOCK_INVENTORY.summary }) },
+	{ id: 4, role: "assistant", text: "From the inventory collected 1 h ago:\n\n| VM | security | reboot |\n|---|---|---|\n| web-02 | 3 | no |\n| mail-01 | 5 | no |\n| win-app-01 | 2 | no |\n| db-02 | 1 | no |\n| db-01 | 0 | **yes** (kernel behind) |\n| win-dc-01 | 0 | **yes** |\n\n**mail-01** also failed this month's patch run (`dnf` conflict on postfix). I can ask to reboot **db-01**: that needs your Touch ID." },
+	{ id: 5, role: "user", text: "Yes, reboot db-01." },
+	{ id: 6, role: "assistant", text: "Plan p-7f31 is waiting for your approval above.", tool_calls: [{ name: "vm_clean_reboot", arguments: { name: "db-01" } }] },
+];

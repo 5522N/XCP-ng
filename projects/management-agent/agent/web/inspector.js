@@ -1,0 +1,347 @@
+// inspector.js: the VM INSPECTOR (phase 9), a drawer inside the right-hand panel that replaced the blocking VM dialog.
+//
+// It opens from the fleet table (click or Enter), from the network tab's VM chips, or from hooks.openInspector(name).
+// The table stays usable beside it when the panel is wide enough (CSS: the drawer takes ~60 % of a wide panel and the
+// whole of a narrow one). Prev/next walk the fleet table's current order (filters and sort applied); Esc closes it and
+// gives focus back to the table row.
+//
+// Tabs: overview · patch · processes · performance · snapshots · activity · safety.
+//   overview, patch, processes  from the fleet model (inventory entry; the last good collection when the latest failed)
+//   performance                 /api/view/vm-stats?name=  polled every 10 s, ONLY while this tab is on show
+//   snapshots                   /api/view/vm?name=
+//   activity                    /api/view/vm-activity?name=  plans, Watch-feed items and LOG.md entries as one timeline
+//   safety                      the phase 8c emergency STOP / RELEASE panel; its logic is unchanged
+// The 60 s console refresh calls refreshInspector(): the model-based tabs repaint in place (scroll kept); the safety tab
+// is never repainted while its reason field holds text, so a refresh cannot wipe what the owner is typing.
+
+import { $, $$, h, api, view, nameQ, fmtDate, fmtDur, ago, gib, plural, bar, md, loadPref, savePref, oneOf, hooks } from "./core.js";
+import { fleet } from "./model.js";
+import { visibleOrder, setOpen, refreshInventory, focusCursorRow } from "./fleet.js";
+
+const TABS = { overview: "overview", patch: "patch", processes: "processes", performance: "performance", snapshots: "snapshots", activity: "activity", safety: "safety" };
+const insp = { name: null, tab: loadPref("vmh-insp-tab", "overview", (v) => oneOf(TABS, v)), statsTimer: 0, seq: 0 };
+
+export const inspectorOpen = () => insp.name;
+
+// ---- small builders ----------------------------------------------------------------------------------------------
+const meta = (rows) => h("dl", { class: "insp-dl" }, rows.filter(Boolean).map(([k, v, cls]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { class: cls, text: v === null || v === undefined || v === "" ? "—" : String(v) }))));
+const section = (text) => h("div", { class: "section-label", text });
+const hint = (text) => h("div", { class: "hint", text });
+const table = (cols, rows, cls = "") => h("table", { class: `table compact-table ${cls}` }, h("thead", {}, h("tr", {}, cols.map((c) => h("th", { class: c.n ? "n" : null, text: c.label })))),
+	h("tbody", {}, rows.map((r) => h("tr", {}, cols.map((c) => { const v = c.get(r); return v instanceof Node ? h("td", { class: c.n ? "n" : null }, v) : h("td", { class: c.n ? "n num" : c.mono ? "mono" : null, title: c.title ? String(v ?? "") : null, text: v ?? "—" }); })))));
+const statusDot = (ok, text) => h("span", { class: `status ${ok === true ? "ok" : ok === false ? "fail" : "info"}`, text });
+
+/** Why a VM has no inventory figures (no entry, skipped, or unreachable with nothing collected before). */
+function noFigures(r) {
+	const inv = r.inv;
+	const text = !inv ? "No inventory for this VM yet: the broker collects every 6 h (sandboxes are left out)."
+		: inv.status === "skipped" ? `Not collected: ${inv.skipped_why ?? "skipped"}.${r.sandbox && !/sandbox/i.test(inv.skipped_why ?? "") ? " Sandboxes trust only the sandbox key, so the inventory leaves them out." : ""}`
+		: `The last collection ${inv.status === "failed" ? "failed" : "could not reach the VM"}${inv.detail ? ` (${inv.detail})` : ""}, and there is no earlier good collection.`;
+	return h("div", { class: "callout note" }, h("span", { class: "label", text: inv?.status ?? "no inventory" }), h("div", { text }));
+}
+
+/** Plain-language list of what is wrong with a row (the overview's "attention" callout). */
+function issueLines(r) {
+	const out = [];
+	const inv = r.inv;
+	if (!inv) return ["No inventory for this VM yet (collected every 6 h; sandboxes are not collected)."];
+	if (inv.status === "skipped" && !r.eff) return [`No inventory figures: ${inv.skipped_why ?? "skipped"}.`];
+	if (inv.status === "skipped") out.push(`Not collected now (${inv.skipped_why ?? "skipped"}): the figures are from the last good collection, ${ago(r.eff?.collected_at)}.`);
+	if (r.issues.includes("unreachable")) out.push(`The last inventory ${inv.status === "failed" ? "failed" : "could not reach the VM"}${inv.detail ? `: ${inv.detail}` : ""}${r.fromLastOk ? ". The figures below are from the last good collection." : "."}`);
+	if (r.security > 0) out.push(`${plural(r.security, "security update")} waiting (${plural(r.pending ?? 0, "update")} in all).`);
+	if (r.rebootNeeded) out.push("A reboot is pending to finish an update.");
+	if (r.kernelBehind) out.push(`Running kernel ${r.eff.os.kernel_running ?? "?"}, but ${r.eff.os.kernel_installed ?? "?"} is installed.`);
+	for (const u of r.watchedDown) out.push(`Watched unit ${u.unit} is ${u.active} (${u.sub}).`);
+	if (r.failedUnits.length) out.push(`Failed units: ${r.failedUnits.join(", ")}.`);
+	if (r.monthly?.result === "failed") out.push(`This month's patch run failed${r.monthly.detail ? `: ${r.monthly.detail}` : "."}`);
+	if (r.issues.includes("stale")) out.push(`The inventory is stale: collected ${ago(r.eff?.collected_at)}.`);
+	return out;
+}
+
+// ---- tabs --------------------------------------------------------------------------------------------------------
+function tabOverview(r) {
+	const e = r.eff, v = r.vm;
+	const lines = issueLines(r);
+	const mem = e?.memory;
+	const memPct = mem && mem.total_mib ? ((mem.total_mib - mem.available_mib) / mem.total_mib) * 100 : null;
+	const fullest = (e?.disks ?? []).slice().sort((a, b) => b.used_pct - a.used_pct)[0];
+	return [
+		lines.length ? h("div", { class: `callout ${r.issues.includes("attention") ? "error" : "note"}` }, h("span", { class: "label", text: r.issues.includes("attention") ? "needs attention" : "note" }), h("ul", { class: "issues" }, lines.map((t) => h("li", { text: t })))) : null,
+		meta([
+			["power", r.power], ["address", r.ip], ["networks", r.networks.map((n) => `${n.network} (nic ${n.device})`).join(", ")],
+			["os", e?.os?.pretty ?? r.os], ["kernel", v.kernel ?? e?.os?.kernel_running], e?.os?.build ? ["build", e.os.build] : null,
+			["guest agent", v.guest_agent === undefined ? null : v.guest_agent ? "reporting" : "not reporting"],
+			["vcpus · memory", `${r.vcpus ?? "?"} · ${gib(r.memGib)}`], ["up", r.running ? `${fmtDur(r.upS)}${v.up_since ? ` (since ${fmtDate(v.up_since)})` : ""}` : "not running"],
+			["load", e?.load ? e.load.map((x) => x.toFixed(2)).join("  ") : null],
+			["patch policy", r.policy], ["owner", r.owner], ["tags", r.tags.join(", ")], ["uuid", r.uuid, "mono"],
+			["inventory", r.inv ? `${r.inv.status}${r.inv.skipped_why ? ` (${r.inv.skipped_why})` : ""} · collected ${ago(e?.collected_at)}` : "not collected"],
+		]),
+		memPct !== null ? h("div", { class: "barline" }, h("span", { class: "label muted", text: "memory in use" }), h("span", { class: "num", text: `${Math.round(memPct)} % of ${(mem.total_mib / 1024).toFixed(1)} GiB` }), bar(memPct)) : null,
+		fullest ? h("div", { class: "barline" }, h("span", { class: "label muted", text: `fullest disk ${fullest.mount}` }), h("span", { class: "num", text: `${fullest.used_pct} % of ${fullest.size_gib} GiB` }), bar(fullest.used_pct)) : null,
+		hint("To change this VM, ask the agent (start, shut down, reboot, snapshot, patch). Each change waits for your Touch ID approval in the chat."),
+	];
+}
+
+const MONTHLY_TEXT = { ok: "patched", failed: "FAILED", retried_ok: "failed, then patched on retry", news_wait: "held: waiting on Arch news", not_targeted: "not in the patch targets" };
+function tabPatch(r) {
+	const e = r.eff;
+	if (!e) return [noFigures(r)];
+	const p = e.patch ?? {}, w = e.windows;
+	const stat = (label, value, cls, sub) => h("div", { class: `stat mini-stat${cls ? ` ${cls}` : ""}` }, h("div", { class: "label muted", text: label }), h("div", { class: "value num", text: value }), sub ? h("div", { class: "delta", text: sub }) : null);
+	const list = (p.pending_list ?? []).slice().sort((a, b) => Number(b.security) - Number(a.security) || a.name.localeCompare(b.name));
+	const sourceAge = typeof p.source_age_h === "number" ? `${p.source_age_h} h old (${r.kind === "windows" ? "last Windows Update result file" : p.manager === "apt" ? "package lists: apt update is never run" : "package metadata"})` : null;
+	return [
+		r.issues.includes("stale") ? h("div", { class: "callout note" }, h("span", { class: "label", text: "stale" }), h("div", { text: `These figures were collected ${ago(e.collected_at)}${r.fromLastOk ? ", the last good collection; the latest attempt did not succeed" : ""}. Use "refresh inventory" above for a fresh look.` })) : null,
+		h("div", { class: "stat-row" },
+			stat("pending", p.pending === null || p.pending === undefined ? "?" : String(p.pending)),
+			stat("security", p.security === null || p.security === undefined ? "?" : String(p.security), p.security > 0 ? "bad" : ""),
+			stat("reboot", p.reboot_needed === null || p.reboot_needed === undefined ? "?" : p.reboot_needed ? "needed" : "no", p.reboot_needed ? "warn" : ""),
+			r.kind === "windows" ? stat("build", e.os?.build ?? "?") // Windows has no separate kernel figure: show its build instead
+				: stat("kernel", e.os?.kernel_current === null || e.os?.kernel_current === undefined ? "?" : e.os.kernel_current ? "current" : "behind", e.os?.kernel_current === false ? "warn" : "")),
+		meta([
+			["manager", p.manager], r.kind === "windows" ? null : ["kernel running", e.os?.kernel_running, "mono"], r.kind === "windows" ? null : ["kernel installed", e.os?.kernel_installed, "mono"],
+			["last update", p.last_update ? `${fmtDate(p.last_update)} (${ago(p.last_update)})` : null],
+			["monthly run", p.monthly?.month ? `${p.monthly.month} · ${MONTHLY_TEXT[p.monthly.result] ?? p.monthly.result ?? "no result"}${p.monthly.detail ? ` · ${p.monthly.detail}` : ""}` : "no run this month yet", p.monthly?.result === "failed" ? "bad-text" : null],
+			["policy", { auto: "patched by the monthly run", "no-auto-patch": "no-auto-patch tag: left out of the monthly run", manual: "manual (patched by hand)", sandbox: "sandbox (not patched)" }[r.policy] ?? r.policy],
+			["source age", sourceAge], ["collected", `${fmtDate(e.collected_at)} (${ago(e.collected_at)})`],
+		]),
+		w ? section("windows") : null,
+		w ? meta([["build", e.os?.build], ["reboot pending", w.reboot_pending === null ? "?" : w.reboot_pending ? "yes" : "no", w.reboot_pending ? "bad-text" : null], ["defender signatures", w.defender_sig_age_days === null ? null : `${w.defender_sig_age_days} d old`, w.defender_sig_age_days > 3 ? "bad-text" : null], ["last hotfix", fmtDate(w.last_hotfix)]]) : null,
+		section(`pending updates · ${list.length}${p.pending > list.length ? ` of ${p.pending} shown` : ""}`),
+		list.length ? table([{ label: "package", get: (x) => x.name, mono: true }, { label: "version", get: (x) => x.version, mono: true, title: true }, { label: "", get: (x) => (x.security ? h("span", { class: "mk bad", text: "security" }) : "") }], list, "pending-table")
+			: hint(p.pending === 0 ? "Nothing pending." : p.pending === null || p.pending === undefined ? "Could not tell (for Arch: checkupdates is not installed)." : "The guest gave a count but no list."),
+	];
+}
+
+function tabProcesses(r) {
+	const e = r.eff;
+	if (!e) return [noFigures(r)];
+	const procCols = [{ label: "pid", get: (p) => p.pid, n: true }, { label: "user", get: (p) => p.user, mono: true }, { label: "cpu %", get: (p) => p.cpu, n: true }, { label: "mem %", get: (p) => p.mem, n: true }, { label: "time", get: (p) => p.etime, mono: true }, { label: "command", get: (p) => p.command, mono: true, title: true }];
+	const w = e.units?.watched ?? [];
+	const mem = e.memory;
+	return [
+		section(`watched units · ${w.length}`),
+		w.length ? table([
+			{ label: "unit", get: (u) => u.unit, mono: true },
+			{ label: "state", get: (u) => statusDot(u.active === "active", `${u.active} · ${u.sub}`) },
+			{ label: "enabled", get: (u) => u.enabled, mono: true },
+			{ label: "since", get: (u) => (u.since ? fmtDate(u.since).slice(5) : "—"), mono: true },
+			{ label: "", get: (u) => h("span", { class: `mk chip${u.restartable ? "" : " dim"}`, title: u.restartable ? "Listed under services: the autopilot may restart it" : "Listed under watch_units: watched only, never restarted", text: u.restartable ? "may restart" : "watch only" }) },
+		], w) : h("div", { class: "callout note" }, h("span", { class: "label", text: "none watched" }), h("div", { text: "No units are watched on this VM. The owner lists them in remediation.json: services[<vm>] (watched, and the autopilot may restart them) or watch_units[<vm>] (watched only)." })),
+		section(`failed units · ${e.units?.failed?.length ?? 0}`),
+		e.units?.failed?.length ? h("ul", { class: "plain-list bad-text" }, e.units.failed.map((u) => h("li", { class: "mono", text: u }))) : hint("none"),
+		e.windows?.stopped_auto_services?.length ? section(`stopped automatic services · ${e.windows.stopped_auto_services.length}`) : null,
+		e.windows?.stopped_auto_services?.length ? h("ul", { class: "plain-list" }, e.windows.stopped_auto_services.map((u) => h("li", { class: "mono", text: u }))) : null,
+		section("top by cpu"), e.processes?.top_cpu?.length ? table(procCols, e.processes.top_cpu) : hint("none reported"),
+		section("top by memory"), e.processes?.top_mem?.length ? table(procCols, e.processes.top_mem) : hint("none reported"),
+		section(`listening ports · ${e.ports?.length ?? 0}`),
+		e.ports?.length ? table([{ label: "proto", get: (p) => p.proto, mono: true }, { label: "local", get: (p) => p.local, mono: true }, { label: "process", get: (p) => p.process, mono: true }], e.ports) : hint("none reported"),
+		section("disks"),
+		(e.disks ?? []).length ? h("div", { class: "stack disks" }, e.disks.map((d) => h("div", { class: "barline" }, h("span", { class: "mono", text: d.mount }), h("span", { class: "num", text: `${d.used_pct} % of ${d.size_gib} GiB` }), bar(d.used_pct)))) : hint("none reported"),
+		mem ? section("memory") : null,
+		mem ? h("div", { class: "barline" }, h("span", { class: "mono", text: "in use" }), h("span", { class: "num", text: `${((mem.total_mib - mem.available_mib) / 1024).toFixed(1)} of ${(mem.total_mib / 1024).toFixed(1)} GiB` }), bar(((mem.total_mib - mem.available_mib) / mem.total_mib) * 100)) : null,
+	];
+}
+
+/** Performance: one row per metric, last-minute average as a solid bar and the 10-minute peak as a tick, on a scale
+ *  that makes sense per metric (CPU: 100 % per vCPU; memory: the VM's size; rates: the larger of peak and a floor). */
+async function tabPerformance(r) {
+	if (!r.running) return [hint("Not running: no performance figures.")];
+	const s = await view("vm-stats", nameQ(r.name));
+	if (s.note) return [hint(s.note)];
+	const vmMiB = (r.memGib ?? 0) * 1024;
+	const rows = [
+		["cpu (all vcpus)", s.cpu_pct_all_vcpus, "%", Math.max(100, (r.vcpus ?? 1) * 100)],
+		["memory free", s.memory_free_mib, "MiB", Math.max(vmMiB, s.memory_free_mib?.window_peak ?? 0, 1)],
+		["disk read", s.disk_read_mib_s, "MiB/s", null], ["disk write", s.disk_write_mib_s, "MiB/s", null], ["iops", s.iops_total, "", null],
+		["net in", s.net_rx_mib_s, "MiB/s", null], ["net out", s.net_tx_mib_s, "MiB/s", null],
+	].filter(([, m]) => m);
+	const perf = h("div", { class: "perf" }, rows.map(([label, m, unit, scale]) => {
+		const max = scale ?? Math.max(m.window_peak, m.last_min_avg, unit === "" ? 50 : 1);
+		const track = h("div", { class: "perf-track", role: "img", "aria-label": `${label}: average ${m.last_min_avg} ${unit}, peak ${m.window_peak} ${unit}` }, h("i", { class: "avg" }), h("b", { class: "peak" }));
+		track.querySelector(".avg").style.width = `${Math.min(100, (m.last_min_avg / max) * 100)}%`;
+		track.querySelector(".peak").style.left = `${Math.min(100, (m.window_peak / max) * 100)}%`;
+		return h("div", { class: "perf-row" }, h("span", { class: "label muted", text: label }), h("span", { class: "num", text: `${m.last_min_avg} ${unit}` }), h("span", { class: "num muted", text: `peak ${m.window_peak}` }), track);
+	}));
+	return [h("div", { class: "hint", text: `Last minute's average (bar) and the ${s.window_min ?? 10}-minute peak (tick), from Xen Orchestra at ${s.interval_s ?? 5} s steps.` }), perf,
+		h("div", { class: "updated", text: `updated ${new Date().toLocaleTimeString("en-GB")} · refreshes every 10 s while this tab is open` })];
+}
+
+async function tabSnapshots(r) {
+	const v = await view("vm", nameQ(r.name));
+	const snaps = (v.snapshots ?? []).slice().sort((a, b) => String(b.taken).localeCompare(String(a.taken)));
+	return [section(`snapshots · ${snaps.length}`),
+		snaps.length ? table([{ label: "name", get: (s) => s.name, mono: true, title: true }, { label: "taken", get: (s) => fmtDate(s.taken), mono: true }, { label: "age", get: (s) => ago(s.taken), mono: true }], snaps) : hint("none"),
+		hint("The agent's own snapshots are deleted after 14 days by the autopilot. Ask the agent to take one (it waits for your Touch ID).")];
+}
+
+const VERB = { vm_contain: "emergency stop", vm_release: "release", vm_start: "start", vm_clean_shutdown: "shut down", vm_clean_reboot: "reboot", snapshot_create: "snapshot", patch_vm: "patch", vm_build: "build", sandbox_create: "create sandbox", sandbox_reset: "reset sandbox", sandbox_destroy: "destroy sandbox" };
+async function tabActivity(r) {
+	const a = await view("vm-activity", nameQ(r.name));
+	// One timeline: plans (created), Watch-feed items (at), LOG.md entries (day + the HH:MM their title starts with).
+	const items = [
+		...(a.plans ?? []).map((p) => ({ at: p.created, kind: "plan", head: `plan · ${VERB[p.verb] ?? p.verb}`, tag: [p.status, p.status === "done" ? "" : p.status === "failed" || p.status === "interrupted" ? "bad" : "muted"], body: h("div", { text: `${p.summary}${p.finished ? ` (finished ${fmtDate(p.finished)})` : ""}` }) })),
+		...(a.watch ?? []).map((w) => ({ at: w.at, kind: "watch", head: `watch · ${w.duty}`, tag: [w.level, w.level === "alert" ? "bad" : "muted"], body: h("div", { text: w.text }) })),
+		...(a.log ?? []).map((l) => { const t = String(l.text).match(/^\*\*(\d\d:\d\d)/); return { at: `${l.day}T${t ? t[1] : "00:00"}`, kind: "log", head: "log", tag: null, body: h("div", { class: "md", html: md(l.text) }) }; }),
+	].sort((x, y) => String(y.at).localeCompare(String(x.at)));
+	if (!items.length) return [hint("No plans, Watch-feed items or log entries name this VM yet.")];
+	return [h("ol", { class: "timeline" }, items.map((i) => h("li", { class: `tl-item tl-${i.kind}` },
+		h("div", { class: "tl-head" }, h("span", { class: "label", text: `${fmtDate(i.at)} · ${i.head}` }), i.tag ? h("span", { class: `tag ${i.tag[1]}`, text: i.tag[0] }) : null), i.body)))];
+}
+
+// ---- emergency STOP / RELEASE (phase 8c; moved here from the old VM dialog, logic unchanged) ------------------------
+// STOP pauses the VM (frozen, memory kept). A sandbox stops at once; any other VM waits for Touch ID in the approvals
+// list. RELEASE always waits for Touch ID. The xo VM can be stopped only with Touch ID (the console itself depends on it).
+function stopPanel(v) {
+	const contained = v.tags.includes("contained");
+	const reason = h("input", { type: "text", class: "input", placeholder: contained ? "why it is safe again" : "what is it doing? (required)", "aria-label": "reason" });
+	const out = h("div", { class: "outcome" });
+	const act = async (what) => {
+		if (what === "contain" && reason.value.trim().length < 5) { out.className = "outcome error"; out.textContent = "Say what the VM is doing (5 characters or more)."; return; }
+		out.className = "outcome"; out.textContent = "…";
+		try {
+			const r = await api(`/api/vms/${encodeURIComponent(v.name)}/${what}`, { method: "POST", body: JSON.stringify({ reason: reason.value.trim() }) });
+			out.textContent = r.plan.status === "pending" ? "Waiting for your Touch ID: approve it under approvals." : `${what === "contain" ? "Stopping" : "Releasing"}: plan ${r.plan.id} ${r.plan.status}.`;
+			setTimeout(hooks.renderApprovals, 800);
+		} catch (e) { out.className = "outcome error"; out.textContent = `Not done: ${e.message}`; }
+	};
+	return h("div", { class: "stop-panel" },
+		h("div", { class: "section-label", text: contained ? "contained (emergency stop)" : "emergency stop" }),
+		reason,
+		contained ? h("button", { class: "btn", text: "release (touch id)", onclick: () => act("release") })
+			: v.power_state === "Running" ? h("button", { class: "btn danger", text: "stop now (pause)", onclick: () => act("contain") }) : h("div", { class: "hint", text: "not running" }),
+		out);
+}
+function tabSafety(r) {
+	return [hint("Emergency stop pauses the VM at once (frozen, memory kept). A sandbox stops immediately; any other VM waits for your Touch ID. Releasing always waits for Touch ID."), stopPanel(r.vm)];
+}
+
+const RENDER_TAB = { overview: tabOverview, patch: tabPatch, processes: tabProcesses, performance: tabPerformance, snapshots: tabSnapshots, activity: tabActivity, safety: tabSafety };
+
+// ---- the drawer --------------------------------------------------------------------------------------------------
+function header(r) {
+	const order = visibleOrder(), i = order.indexOf(r.name);
+	const out = h("span", { class: "hint", id: "insp-out", role: "status" });
+	const facts = [r.ip ?? "no address", r.osShort, `${r.vcpus ?? "?"} vcpu`, gib(r.memGib), r.running ? `up ${fmtDur(r.upS)}` : r.power.toLowerCase(), r.policy];
+	return h("div", { class: "insp-head" },
+		h("div", { class: "row tight insp-nav" },
+			h("button", { type: "button", class: "btn ghost icon", "aria-label": "Previous VM", title: "Previous VM in the table ([)", disabled: i <= 0 ? true : null, onclick: () => step(-1) }, "‹"),
+			h("button", { type: "button", class: "btn ghost icon", "aria-label": "Next VM", title: "Next VM in the table (])", disabled: i < 0 || i >= order.length - 1 ? true : null, onclick: () => step(1) }, "›"),
+			h("span", { class: "label muted", text: i >= 0 ? `${i + 1} / ${order.length}` : "not in the current filter" }),
+			h("div", { class: "grow" }),
+			h("button", { type: "button", class: "btn ghost", onclick: () => closeInspector(), title: "Close the inspector (Esc)" }, "close ", h("span", { class: "kbd", text: "[esc]" }))),
+		h("div", { class: "insp-title" }, h("span", { class: `pstate ${String(r.power).toLowerCase()}`, title: r.power }, h("span", { class: "sr-only", text: r.power })), h("h2", { class: "title-md", id: "insp-title", tabindex: "-1", text: r.name })),
+		h("div", { class: "insp-facts mono", text: facts.join(" · ") }),
+		h("div", { class: "row tight insp-actions" },
+			h("button", { type: "button", class: "btn", text: "ask the agent", title: "Write a question about this VM in the chat", onclick: () => hooks.askAbout([r.name]) }),
+			h("button", { type: "button", class: "btn ghost", text: "refresh inventory", disabled: r.sandbox || !r.running ? true : null,
+				title: r.sandbox ? "Sandboxes are not inventoried (they trust only the sandbox key)" : !r.running ? "Not running: the inventory skips it" : "Collect this VM's inventory now (read-only)",
+				onclick: (ev) => refreshInventory(r.name, ev.target, out) }),
+			out));
+}
+function tabBar() {
+	return h("div", { class: "insp-tabs", role: "tablist", "aria-label": "Inspector sections" }, Object.entries(TABS).map(([k, label]) =>
+		h("button", { type: "button", role: "tab", id: `itab-${k}`, class: `nav-item${insp.tab === k ? " active" : ""}`, "aria-selected": insp.tab === k ? "true" : "false", "aria-controls": "insp-body", tabindex: insp.tab === k ? "0" : "-1", text: label,
+			onclick: () => showInspectorTab(k),
+			onkeydown: (ev) => { const keys = Object.keys(TABS), i = keys.indexOf(k); if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") { ev.preventDefault(); const n = keys[(i + (ev.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length]; showInspectorTab(n); $(`#itab-${n}`)?.focus(); } } })));
+}
+
+/** Paint the current tab into the body. `keepScroll`: a refresh (keep the reader's place). */
+async function paintTab(keepScroll) {
+	const r = fleet.byName.get(insp.name);
+	const body = $("#insp-body");
+	if (!r) { vmGone(insp.name); return; }
+	const seq = ++insp.seq, top = body.scrollTop;
+	if (!keepScroll && (insp.tab === "performance" || insp.tab === "snapshots" || insp.tab === "activity")) body.replaceChildren(hint("loading…"));
+	try {
+		const kids = await RENDER_TAB[insp.tab](r);
+		if (seq !== insp.seq) return; // a newer paint (another tab or VM) won
+		body.replaceChildren(...kids.filter(Boolean));
+		body.scrollTop = keepScroll ? top : 0;
+	} catch (e) {
+		if (seq !== insp.seq) return;
+		// 404: the VM was deleted (or renamed) while the drawer was open. The agent answers 404 for an unknown VM and
+		// 400 for a malformed name since phase 9; neither can be fixed by retrying, so the drawer closes with a note.
+		if (e.status === 404 || e.status === 400) { vmGone(insp.name, e.message); return; }
+		body.replaceChildren(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Could not load ${insp.tab}: ${e.message}` })));
+	}
+}
+function showInspectorTab(k) {
+	insp.tab = k; savePref("vmh-insp-tab", k);
+	$$(".insp-tabs [role=tab]").forEach((b) => { const on = b.id === `itab-${k}`; b.classList.toggle("active", on); b.setAttribute("aria-selected", on ? "true" : "false"); b.tabIndex = on ? 0 : -1; });
+	$("#insp-body").setAttribute("aria-labelledby", `itab-${k}`);
+	paintTab(false);
+	armStats();
+}
+/** Poll vm-stats every 10 s, only while the inspector is open on the performance tab and the page is visible. */
+function armStats() {
+	clearInterval(insp.statsTimer); insp.statsTimer = 0;
+	if (insp.name && insp.tab === "performance") insp.statsTimer = setInterval(() => { if (!document.hidden) paintTab(true); }, 10_000);
+}
+
+export function openInspector(name) {
+	const r = fleet.byName.get(name);
+	if (!r) return;
+	const box = $("#inspector");
+	const same = insp.name === name && !box.hidden;
+	insp.name = name;
+	box.replaceChildren(header(r), tabBar(), h("div", { class: "insp-body", id: "insp-body", role: "tabpanel", "aria-labelledby": `itab-${insp.tab}`, tabindex: "0" }));
+	box.hidden = false;
+	document.body.classList.add("inspecting");
+	setOpen(name);
+	paintTab(false); armStats();
+	if (!same) $("#insp-title").focus({ preventScroll: true });
+}
+/** The open VM no longer exists: close the drawer and say so in the panel's notice line (tab bar). */
+function vmGone(name, why) {
+	closeInspector(false);
+	hooks.notify(`${name} is no longer in Xen Orchestra${why ? ` (${why})` : ""}; the inspector was closed.`);
+}
+/** Close the drawer. `refocus`: give the keyboard focus back to the fleet row (not when a tab change closes it). */
+export function closeInspector(refocus = true) {
+	if (!insp.name) return;
+	insp.name = null; clearInterval(insp.statsTimer); insp.seq++;
+	$("#inspector").hidden = true; $("#inspector").replaceChildren();
+	document.body.classList.remove("inspecting");
+	setOpen(null);
+	if (refocus && hooks.currentTab() === "fleet") focusCursorRow();
+}
+function step(delta) {
+	const order = visibleOrder(), i = order.indexOf(insp.name);
+	const n = order[i + delta];
+	if (n) openInspector(n);
+}
+/** Keys while the inspector is open (app.js calls this first): Esc closes, [ and ] step, 1-7 pick a tab. */
+export function inspectorKey(ev) {
+	if (!insp.name) return false;
+	// Typing in a field (the stop reason, the search): Esc leaves the field first and never closes the drawer, so typed
+	// text is not lost; a second Esc (focus no longer in the field) closes it.
+	if (ev.target.closest?.("input, textarea, select")) { if (ev.key === "Escape" && ev.target.closest("#inspector")) { ev.target.blur(); return true; } return false; }
+	if (ev.key === "Escape") { closeInspector(); return true; }
+	if (ev.key === "[") { step(-1); return true; }
+	if (ev.key === "]") { step(1); return true; }
+	const k = Object.keys(TABS)[Number(ev.key) - 1];
+	if (/^[1-7]$/.test(ev.key) && k) { showInspectorTab(k); return true; }
+	return false;
+}
+/** After a fleet refresh: repaint the header and the model-based tabs in place (scroll kept). The safety tab is left
+ *  alone while its reason field holds text; the fetched tabs refresh on their own schedule or on tab change. */
+export function refreshInspector() {
+	if (!insp.name) return;
+	const r = fleet.byName.get(insp.name);
+	const box = $("#inspector");
+	if (!r) { vmGone(insp.name); return; }
+	if (r) {
+		// Rebuild the header (prev/next counts, facts) but keep the refresh outcome text and the keyboard focus.
+		const old = box.querySelector(".insp-head"), fresh = header(r);
+		const outOld = old.querySelector("#insp-out"), outNew = fresh.querySelector("#insp-out");
+		outNew.className = outOld.className; outNew.textContent = outOld.textContent;
+		const focusables = (el) => [...el.querySelectorAll("button, h2")];
+		const fi = focusables(old).indexOf(document.activeElement);
+		box.replaceChild(fresh, old);
+		if (fi >= 0) focusables(fresh)[fi]?.focus({ preventScroll: true });
+	}
+	const reason = $("#insp-body .stop-panel input");
+	if (insp.tab === "safety" && reason && (reason.value || document.activeElement === reason)) return;
+	if (["overview", "patch", "processes", "safety"].includes(insp.tab) || !r) paintTab(true);
+}
