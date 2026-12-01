@@ -123,5 +123,25 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 		typeof nextAfter === "function" ? String([nextAfter(DUTIES.logs, t0, t0 + 9 * M) - t0, nextAfter(DUTIES.health, t0, t0 + 2 * M) - t0]) : "no nextAfter");
 }
 
+// H10 (E002): a duty's macOS notification is titled with the event's own level; an "info" event was titled "recovered".
+{
+	const { createDuties } = await import("../src/duties.ts");
+	const notes: any[] = [];
+	const savedFetch = globalThis.fetch;
+	globalThis.fetch = (async (url: string, init: any) => {
+		if (String(url).endsWith("/v1/notify")) { notes.push(JSON.parse(init.body)); return new Response("{}", { status: 200 }); }
+		return savedFetch(url as any, init);
+	}) as unknown as typeof fetch;
+	// A throw-away duty that is not quiet and reports one event of each level (removed again below).
+	(DUTIES as any).h10test = { title: "h10 test", every: 60_000, check: async () => ({ ok: true, summary: "s", state: {}, events: [{ level: "info", text: "an info" }, { level: "alert", text: "an alert" }, { level: "recovered", text: "a recovery" }] }) };
+	try {
+		const def: any = (createDuties(deps, () => {}).extension as any).tasks?.[0]?.definition;
+		const feed: any = { items: [], status: {} };
+		await def.phases.run({ input: { duty: "h10test" }, state: { checkpoint: deepFreeze({ phase: "run", state: null }) } }, { snapshot: async () => feed, commit: async (fn: any) => fn({ doc: async () => feed }) }, {});
+		check("H10: notification titles follow the event level (info, alert, recovered)",
+			JSON.stringify(notes.map((n) => n.title)) === JSON.stringify(["vmh000 · info", "vmh000 · alert", "vmh000 · recovered"]), JSON.stringify(notes));
+	} finally { delete (DUTIES as any).h10test; globalThis.fetch = savedFetch; }
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

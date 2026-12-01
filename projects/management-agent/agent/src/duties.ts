@@ -310,7 +310,8 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 				}
 				const now = Date.now(), next = nextAfter(duty, started, now);
 				const events = res.events.map((e) => ({ ...e, text: feedText(e.text) }));
-				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level === "alert" ? "alert" : "recovered"}`, e.text);
+				// H10 (E002): titled with the event's own level; an "info" event was titled "recovered".
+				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level}`, e.text);
 				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);
 				await runtime.commit(async (tx: any) => {
 					const f = await tx.doc(Feed);
