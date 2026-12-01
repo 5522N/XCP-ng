@@ -46,18 +46,29 @@ export function krScript(names: string[]): string {
 case "$u" in ""|*,*) echo 'KR|${n}|-|missing||||';; *)
   ip=$(xe vm-param-get uuid=$u param-name=networks 2>/dev/null | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
   a=$(grep -h -E "audit\\] VM\\.(clean_shutdown|hard_shutdown|shutdown|suspend): VM = '$u" /var/log/xensource.log.1 /var/log/xensource.log 2>/dev/null | tail -1 | cut -c1-15)
-  echo 'KR|${n}|'"$u|$(xe vm-param-get uuid=$u param-name=power-state)|$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')|$ip|$a|$(xe vm-param-get uuid=$u param-name=start-time 2>/dev/null)";;
+  e=; [ -n "$a" ] && e=$(date -d "$a" +%s 2>/dev/null)
+  echo 'KR|${n}|'"$u|$(xe vm-param-get uuid=$u param-name=power-state)|$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')|$ip|$a|$(xe vm-param-get uuid=$u param-name=start-time 2>/dev/null)|$e";;
 esac`).join("\n");
 }
-/** Parse krScript output. The audit timestamp ("Nov 30 12:51:07", no year) is taken in the current year, or the
- *  previous one when that would be in the future. */
+/** Parse krScript output. The audit timestamp ("Nov 30 12:51:07", no year) is in dom0's local time, so dom0 also prints
+ *  it as epoch seconds (date -d, in dom0's own zone: the last field) and that is used (E022: parsing the text here took
+ *  it in the Mac's zone, so a deliberate shutdown could shift before the last start when the two zones differ). An
+ *  epoch in the future means the stamp was last year's (date -d assumes the current year). Only when dom0 printed no
+ *  epoch (date failed) is the text parsed here as before: in the current year, or the previous one when that would
+ *  be in the future. */
 export function parseKr(text: string, now: number): KrVm[] {
 	const out: KrVm[] = [];
 	for (const l of text.split("\n")) {
 		const f = l.split("|");
 		if (f[0] !== "KR" || f.length < 7) continue;
 		let apiShutdownAt: number | undefined;
-		if (f[6]) {
+		const ep = (f[8] ?? "").trim();
+		if (f[6] && /^\d{9,11}$/.test(ep)) {
+			const e = new Date(Number(ep) * 1000);
+			// Same calendar date and UTC time a year earlier (the zone offset on one date is the same in both years).
+			if (e.getTime() > now + MIN) e.setUTCFullYear(e.getUTCFullYear() - 1);
+			apiShutdownAt = e.getTime();
+		} else if (f[6]) {
 			const y = new Date(now).getFullYear();
 			let t = Date.parse(`${f[6]} ${y}`);
 			if (t > now + MIN) t = Date.parse(`${f[6]} ${y - 1}`);

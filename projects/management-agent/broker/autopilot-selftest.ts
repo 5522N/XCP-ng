@@ -18,6 +18,15 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 	const inj = krRun(["lab-$(echo RAN)", "ghost-`echo RAN`"]);
 	check("autopilot: a VM name is never run as shell code in the dom0 script (both branches)", inj.includes("KR|lab-$(echo RAN)|u-1|running|") && inj.includes("KR|ghost-`echo RAN`|-|missing|") && !inj.includes("|RAN") && !/-RAN\|/.test(inj), inj);
 
+	// E022: dom0 turns the audit stamp into epoch seconds in ITS OWN zone (date -d), so the Mac's zone never shifts a
+	// deliberate shutdown; the epoch wins over the text. A stamp that comes out in the future is last year's.
+	const e1 = Date.parse("2026-12-02T09:40:01Z") / 1000;
+	const kz = parseKr([`KR|a|u-a|halted||| Dec  2 10:40:01|20261202T09:00:00Z|${e1}`, `KR|b|u-b|halted|||Dec 31 23:59:00||${Date.parse("2027-12-31T23:59:00Z") / 1000}`].join("\n"), Date.parse("2027-01-01T00:05:00Z"));
+	check("autopilot: the audit time comes from dom0's epoch, not the Mac's zone", kz[0]?.apiShutdownAt === e1 * 1000, String(kz[0]?.apiShutdownAt));
+	check("autopilot: an audit epoch in the future (no year in the log) is taken a year earlier", kz[1]?.apiShutdownAt === Date.parse("2026-12-31T23:59:00Z"), String(kz[1]?.apiShutdownAt));
+	const krDate = spawnSync("/bin/bash", ["-c", 'xe() { case "$*" in *vm-list*) echo u-1;; *power-state*) echo halted;; *) echo "";; esac; }\ngrep() { case "$1" in -h) echo "Dec  2 10:40:01 host xapi: audit";; esac; }\ndate() { [ "$1" = -d ] && echo 1764668401; }\n' + krScript(["lab-a"])], { encoding: "utf8" }).stdout;
+	check("autopilot: the dom0 script prints the audit stamp's epoch as the last field", parseKr(krDate, NOW)[0]?.apiShutdownAt === 1764668401_000, krDate);
+
 	const dir = mkdtempSync(join(tmpdir(), "vmh000-autopilot-selftest-"));
 	try {
 		const cfgFile = join(dir, "remediation.json");
