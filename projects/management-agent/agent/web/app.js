@@ -63,7 +63,8 @@ function md(src) {
 
 // ---- conversations and the live stream -----------------------------------------------------------
 // newConvPoll: the interval that waits for a new conversation to exist (see the #new-conv handler); at most one runs.
-const state = { conv: localStorage.getItem("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConvPoll: 0 };
+// retryMs: the delay before the stream is reopened after the server closed it (see connect()).
+const state = { conv: localStorage.getItem("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConvPoll: 0, retryMs: 3000 };
 
 async function loadConversations() {
 	const map = await api("/api/conversations");
@@ -115,7 +116,7 @@ function renderLive(live) {
 function openConversation(name) {
 	clearInterval(state.newConvPoll); // opening any conversation ends the wait for a new one (E021)
 	state.conv = name; localStorage.setItem("vmh-conv", name);
-	state.seen.clear(); state.lastId = 0;
+	state.seen.clear(); state.lastId = 0; state.retryMs = 3000;
 	$("#transcript").replaceChildren(); $("#conv-title").textContent = name;
 	state.stream?.close();
 	connect();
@@ -128,8 +129,18 @@ function connect() {
 	es.addEventListener("entries", (ev) => { if (state.conv === name) JSON.parse(ev.data).forEach(renderEntry); });
 	es.addEventListener("live", (ev) => { if (state.conv === name) renderLive(JSON.parse(ev.data)); });
 	es.addEventListener("gap", (ev) => { if (state.conv === name && !$("#transcript .gap")) $("#transcript").prepend(h("div", { class: "hint gap", text: `Earlier entries (before #${JSON.parse(ev.data).before}) are not shown: this conversation is long. Ask the agent, or use cli.ts entries, to read them.` })); });
+	es.onopen = () => { state.retryMs = 3000; };
 	// EventSource reconnects with its original URL; reopen it ourselves so "after" is current (no duplicates either way: entries are de-duplicated by id).
-	es.onerror = () => { if (es.readyState === EventSource.CLOSED && state.stream === es) setTimeout(connect, 3000); };
+	// CLOSED means the server refused the stream (401 once the session ended or after a logout in another tab, 404
+	// for an unknown conversation), so it is not reopened blindly every 3 s (E080): ask /api/status once, which sends
+	// the page to the login page on a 401, and back off (3 s doubling to 60 s; reset when a stream opens). The timer
+	// reconnects only if this stream is still the current one: a conversation opened in the meantime has its own.
+	es.onerror = () => {
+		if (es.readyState !== EventSource.CLOSED || state.stream !== es) return;
+		api("/api/status").catch(() => {});
+		const wait = state.retryMs; state.retryMs = Math.min(wait * 2, 60_000);
+		setTimeout(() => { if (state.stream === es) connect(); }, wait);
+	};
 }
 
 async function send(text) {
