@@ -15,7 +15,10 @@ print "up.sh: model $AGENT_MODEL (context $AGENT_MODEL_CONTEXT) from ${AGENT_MOD
 source ../../xcpng-migration/scripts/secrets.sh
 secret_load BROKER_TOKEN AGENT_API_TOKEN SANDBOX_SSH_KEY
 # agent-gw's host key, as the Mac accepted it when new-vm.sh built the gateway (public, not a secret).
-export AGW_HOST_KEY="$(ssh-keygen -F $SITE_AGW -f ~/.ssh/known_hosts_vmh000 2>/dev/null | grep -v '^#')"
+# The agent (sandbox.ts) keeps only lines that START with "$SITE_AGW ". In a HASHED known_hosts (HashKnownHosts)
+# ssh-keygen -F prints field 1 as "|1|salt|hash", so nothing was kept and every sandbox_exec failed at the jump hop
+# (E078): field 1 of each key line is therefore set to the address; comment ("#") and marker ("@") lines dropped.
+export AGW_HOST_KEY="$(ssh-keygen -F $SITE_AGW -f ~/.ssh/known_hosts_vmh000 2>/dev/null | awk -v h=$SITE_AGW '/^[#@]/ { next } NF >= 3 { $1 = h; print }')"
 docker compose up -d --build "$@"
 unset BROKER_TOKEN AGENT_API_TOKEN SANDBOX_SSH_KEY
 # Wait for the healthcheck rather than assuming it started.
