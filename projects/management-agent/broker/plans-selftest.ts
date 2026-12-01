@@ -51,7 +51,7 @@ function world(root: string, name: string, opts: { label?: string; deps?: Record
 	mkdirSync(join(dir, "scripts"), { recursive: true });
 	const stub = (f: string, body: string) => writeFileSync(join(dir, "scripts", f), body + "\n");
 	stub("new-vm.sh", 'print "building $2"; print "NEWVM_OK $2 u-new"');
-	stub("sandbox-op.sh", 'print "SANDBOX_OK $1 $2 $3"');
+	stub("sandbox-op.sh", 'print "SANDBOX_OK $1 $2 $3 ${4:-no-4th}"');
 	stub("vm-contain.sh", 'print "CONTAIN_OK $1 $2 allow_xo=${VMC_ALLOW_XO:-0}"');
 	stub("patch-linux.sh", 'print "PATCH_OK $1"');
 	stub("runbook.sh", 'print "RUNBOOK_OK $1 $2"');
@@ -241,6 +241,44 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("E004: the good plans are still listed and the damaged one answers an error, not a crash", (() => { try { return pp.list().some((p) => p.id === ok.id); } catch { return false; } })() && (await status(() => pp.get("p-damaged0000001"))) === "500");
 			check("E004: plan writes leave no temporary files", !readdirSync(join(w.dir, "plans")).some((f) => f.endsWith(".tmp")));
 			check("E004: the poll reports when it last succeeded", typeof (pp as any).pollHealth?.().last_ok === "string", JSON.stringify((pp as any).pollHealth?.()));
+		}
+		// F08: at execute, the VM is read again (cache dropped) for the verbs that creation gates on "contained".
+		{
+			const { pp, w, signFor, contain, waitJob } = world(root, "f08");
+			const rs = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "f08-1" });
+			check("F08: (setup) a reset of a free sandbox is approved by policy", rs.status === "approved");
+			contain("sbx-a");
+			const rx = await pp.execute(rs.id);
+			check("F08: a policy reset approved before the containment goes back to the owner at execute (pending, contained)", rx.status === "pending" && (rx.resolved as any).contained === true && !(rx as any).job && w.lock === undefined, rx.status);
+			check("F08: (no approval made easier) it can only be approved now with the owner's passkey", (await status(() => pp.execute(rs.id))) === "409" && (await status(() => pp.approve(rs.id, undefined))) === "passkey");
+			await pp.approve(rs.id, signFor(rs.id));
+			const rk = await pp.execute(rs.id);
+			const rkd = await waitJob(rs.id);
+			check("F08: once the owner approves the contained reset knowingly (Touch ID), it runs, telling sandbox-op.sh allow-contained", rk.status === "executing" && rkd.status === "done" && /allow-contained/.test(JSON.stringify(rkd.result)), JSON.stringify(rkd.result));
+			const free = world(root, "f08c");
+			const fr = await free.pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "f08c-1" });
+			await free.pp.execute(fr.id);
+			const frd = await free.waitJob(fr.id);
+			check("F08: a policy reset of a free sandbox runs without allow-contained", frd.status === "done" && /no-4th/.test(JSON.stringify(frd.result)), JSON.stringify(frd.result));
+			const st = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f08-2" });
+			await pp.approve(st.id, signFor(st.id));
+			contain("lab-off");
+			const sr = await status(() => pp.execute(st.id));
+			check("F08: an owner-approved start of a VM contained since is refused (409), denied, and XO is not called", sr === "409" && pp.get(st.id).status === "denied" && w.xo.length === 0 && w.lock === undefined, `${sr} ${pp.get(st.id).status} xo=${w.xo.length}`);
+			const pa = await pp.createInternal("rb_patch", { vm: "lab-1", script: "patch-linux.sh" }, "Retry patch of lab-1", "autopilot-f08", "policy (autopilot test)");
+			contain("lab-1");
+			check("F08: an autopilot patch retry of a contained VM is refused at execute", (await status(() => pp.execute(pa.id))) === "409" && pp.get(pa.id).status === "denied");
+			const sn = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "evidence" }, key: "f08-3" });
+			await pp.approve(sn.id, signFor(sn.id));
+			check("F08: a snapshot of a contained VM still runs (creation allows it)", (await pp.execute(sn.id)).status === "done");
+		}
+		{
+			const { pp, w, signFor } = world(root, "f08b");
+			const st = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f08b-1" });
+			await pp.approve(st.id, signFor(st.id));
+			w.src.splice(w.src.findIndex((v) => v.name === "lab-off"), 1); // gone from XO since the approval
+			const r = await status(() => pp.execute(st.id));
+			check("F08: a failed look-up at execute stops the run (no XO call, plan stays approved, lock free)", r === "404" && pp.get(st.id).status === "approved" && w.xo.length === 0 && w.lock === undefined, `${r} ${pp.get(st.id).status}`);
 		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

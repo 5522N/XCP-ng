@@ -76,6 +76,9 @@ export const ADMIN_OWNER = "ops";
 const INTERNAL_VERB_RE = /^rb_(start|reboot|service|backup|snapshot|patch)$/;
 const INTERNAL_KEY_PREFIX = "autopilot-";
 const isInternal = (p: { verb: string }) => INTERNAL_VERB_RE.test(p.verb);
+// Verbs whose VM must not be contained, re-checked at execute (F08): the ones resolve() gates with notContained, the
+// autopilot's patch retry, and sandbox_reset (which then needs the owner's Touch ID).
+const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot", "patch_vm", "rb_patch", "sandbox_reset"]);
 /** A process's start time as `ps -o lstart=` prints it (fixed at fork, unchanged by exec), or undefined when ps has no
  *  such process or cannot run. Recorded with a job's pid and compared in poll() (E033). Synchronous, but ps answers
  *  in milliseconds and it runs once per executing job per poll. */
@@ -375,6 +378,35 @@ export function createPlans(d: Deps) {
 		const p = load(id);
 		if (["executing", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
 		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
+		// Containment is re-checked NOW (F08), not only at proposal: a plan approved before its VM was contained must not
+		// run on the contained VM without the owner. The broker's VM list is cached (10 s) and a containment done by hand
+		// with vm-contain.sh does not clear it, so the cache is dropped first; a failed look-up stops the run (the plan
+		// stays approved, nothing is touched). snapshot_create and sandbox_destroy are not re-checked: creation allows
+		// both on a contained VM (destroy always needs the owner's Touch ID).
+		if (RECHECK_CONTAINED.has(p.verb)) {
+			const rc = p.resolved as any;
+			d.invalidate();
+			const vmNow = await d.vmByName(String(rc.vm));
+			if ((vmNow.tags ?? []).includes("contained")) {
+				if (p.verb === "sandbox_reset" && (!rc.contained || approvedByPolicy(p))) {
+					// A reset proposed while the sandbox was free (approved by policy, or by the owner not knowing it would be
+					// contained) loses its approval and goes back to the owner, flagged contained, exactly as a reset
+					// proposed after the containment does: the owner approves it knowingly with Touch ID, or not at all.
+					p.status = "pending"; p.decision = undefined; p.resolved = { ...rc, contained: true };
+					p.summary = `${p.summary} — CONTAINED since it was approved: the reset wipes the evidence, so it needs the owner`;
+					p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
+					await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}. Approval withdrawn at run time: ${rc.vm} is contained now.`);
+					return p;
+				}
+				if (p.verb !== "sandbox_reset") {
+					// Creation refuses these verbs on a contained VM outright, so the approval is void: deny the plan.
+					p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `${rc.vm} was contained after this plan was approved` }; save(p);
+					await d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. ${rc.vm} was contained after the approval; nothing was changed.`);
+					throw new d.VerbError(409, `${rc.vm} is CONTAINED (emergency stop) since this plan was approved: only the owner can release it first (vm_release, Touch ID)`);
+				}
+				// Otherwise: a reset proposed while contained and approved by the owner's passkey, knowingly. It runs.
+			}
+		}
 		// A policy-approved sandbox create is checked against the quota AGAIN, now: if another create was approved
 		// in the meantime and this one no longer fits, it goes back to the owner instead of running.
 		if (p.verb === "sandbox_create" && approvedByPolicy(p)) {
@@ -427,8 +459,11 @@ export function createPlans(d: Deps) {
 					startJob(p, "new-vm.sh", args); save(p); return p;
 				}
 				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "sandbox", r.owner]); save(p); return p;
-				case "sandbox_reset": startJob(p, "sandbox-op.sh", ["reset", r.vm, r.owner]); save(p); return p;
-				case "sandbox_destroy": startJob(p, "sandbox-op.sh", ["destroy", r.vm, r.owner]); save(p); return p;
+				// sandbox-op.sh refuses a contained VM on dom0 unless told "allow-contained" (4th argument; package host-vm,
+				// 2026-12-01; an older script ignores it). It is passed only for what the owner approved with Touch ID: a
+				// reset proposed while contained, and a destroy. Never for a policy approval.
+				case "sandbox_reset": startJob(p, "sandbox-op.sh", ["reset", r.vm, r.owner, ...(r.contained && !approvedByPolicy(p) ? ["allow-contained"] : [])]); save(p); return p;
+				case "sandbox_destroy": startJob(p, "sandbox-op.sh", ["destroy", r.vm, r.owner, ...(!approvedByPolicy(p) ? ["allow-contained"] : [])]); save(p); return p;
 				// Phase 8b runbooks (autopilot): scripts/runbook.sh does the work and verifies it.
 				case "rb_start": startJob(p, "runbook.sh", ["start", r.vm, String(r.probe)]); save(p); return p;
 				case "rb_reboot": startJob(p, "runbook.sh", ["reboot", r.vm, String(r.probe)]); save(p); return p;
