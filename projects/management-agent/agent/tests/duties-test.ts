@@ -212,6 +212,19 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	} finally { delete (DUTIES as any).h16test; }
 }
 
+// REVIEW-10 (w2-broker H02/H03/H08 handoff, optional): the autopilot duty's summary shows the autopilot's own trouble
+// fields when the broker sends them (save_error, config_error, state_lost); an older broker sends none. No new alert.
+{
+	const ap = (extra: any) => ({ autopilot: { running: true, enabled: true, recent: [], breaker: {}, halted_waiting: {}, liveness: {}, ...extra } });
+	replies = ap({ save_error: "EACCES: permission denied", config_error: "remediation.json: bad JSON", state_lost: "2026-12-01T10:00:00.000Z" });
+	const x = await DUTIES.autopilot.check(null, deps);
+	check("REVIEW-10: the autopilot duty's summary names the autopilot's save, config and lost-state problems, without a new alert",
+		/save: EACCES/.test(x.summary) && /config: remediation\.json/.test(x.summary) && /state lost/.test(x.summary) && x.events.length === 0, JSON.stringify(x));
+	replies = ap({});
+	const y = await DUTIES.autopilot.check(null, deps);
+	check("REVIEW-10: without those fields the summary is as before", !/problems/.test(y.summary), y.summary);
+}
+
 // H10 (E002): a duty's macOS notification is titled with the event's own level; an "info" event was titled "recovered".
 {
 	const { createDuties } = await import("../src/duties.ts");

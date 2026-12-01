@@ -230,8 +230,11 @@ export const DUTIES: Record<string, Duty> = {
 			const breakers = Object.keys(a.breaker ?? {}).filter((k) => (a.breaker[k] ?? 0) >= 2);
 			const waiting = Object.keys(a.halted_waiting ?? {});
 			const failing = Object.entries<any>(a.liveness ?? {}).filter(([, l]) => l.failingSince).map(([vm]) => vm);
+			const apProblems = [a.save_error ? `save: ${String(a.save_error).slice(0, 120)}` : "", a.config_error ? `config: ${String(a.config_error).slice(0, 120)}` : "",
+				a.state_lost ? `state lost at ${String(a.state_lost).slice(0, 30)}` : ""].filter(Boolean);
 			return { ok: a.enabled && !breakers.length && !failing.length,
-				summary: `autopilot ${a.enabled ? "on" : "OFF"}; ${failing.length ? `NOT ANSWERING: ${failing.join(", ")}` : "keep-running VMs answer"}${breakers.length ? `; breakers open: ${breakers.join(", ")}` : ""}`,
+				// REVIEW-10 (w2-broker H02/H03/H08): the autopilot's own trouble, when the broker reports it (shown only; no alert).
+				summary: `autopilot ${a.enabled ? "on" : "OFF"}; ${failing.length ? `NOT ANSWERING: ${failing.join(", ")}` : "keep-running VMs answer"}${breakers.length ? `; breakers open: ${breakers.join(", ")}` : ""}${apProblems.length ? `; problems: ${apProblems.join(", ")}` : ""}`,
 				state: { seen: [...seen, ...fresh.map(key)].slice(-400), breakers, waiting, failing },
 				events: [
 					...(prev?.down ? [{ level: "recovered" as const, text: "the autopilot runs again in the broker" }] : []),
