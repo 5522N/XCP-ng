@@ -355,7 +355,11 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);
 				await runtime.commit(async (tx: any) => {
 					const f = await tx.doc(Feed);
-					for (const e of events) f.items.push({ at: new Date(now).toISOString(), duty: task.input.duty, ...e });
+					// H16 (E060): stamped here, inside the commit, so the feed's order (commit order) and its stamps agree. A
+					// stamp taken before awaiting the notifications and the commit let a slower duty commit an earlier stamp
+					// after a later one, which made a time cursor over the feed (main.ts triage) skip alerts.
+					const at = new Date().toISOString();
+					for (const e of events) f.items.push({ at, duty: task.input.duty, ...e });
 					if (f.items.length > FEED_MAX) f.items.splice(0, f.items.length - FEED_MAX);
 					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: feedText(res.summary), next: new Date(next).toISOString() };
 					return { status: "sleeping", until: next, checkpoint: { phase: "run", state: res.state, erroring } };

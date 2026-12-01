@@ -175,6 +175,23 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	check("H15: when the plans cannot be read the failure is reported as before (the first failure, as the old pattern reads it)", z.summary === "last run failed on: lab-a: dnf exit 1", z.summary);
 }
 
+// H16 (agent-main E060): feed items are stamped inside the commit, so the feed's order (commit order) and its stamps
+// agree; they were stamped before the duty awaited its notifications and the commit, so a slower duty could commit an
+// earlier stamp after a later one (the triage cursor had to work around that).
+{
+	const { createDuties } = await import("../src/duties.ts");
+	(DUTIES as any).h16test = { title: "h16 test", every: 60_000, quiet: true, check: async () => ({ ok: true, summary: "s", state: {}, events: [{ level: "info", text: "x" }] }) };
+	try {
+		const def: any = (createDuties(deps, () => {}).extension as any).tasks?.[0]?.definition;
+		const feed: any = { items: [], status: {} };
+		let commitAt = 0;
+		const runtime = { snapshot: async () => feed, commit: async (fn: any) => { await new Promise((r) => setTimeout(r, 40)); commitAt = Date.now(); return fn({ doc: async () => feed }); } };
+		await def.phases.run({ input: { duty: "h16test" }, state: { checkpoint: deepFreeze({ phase: "run", state: null }) } }, runtime, {});
+		const at = Date.parse(feed.items[0]?.at ?? "");
+		check("H16: a feed item carries the time of its commit, not a time taken before the commit was awaited", at >= commitAt, `item ${feed.items[0]?.at}, commit ${new Date(commitAt).toISOString()}`);
+	} finally { delete (DUTIES as any).h16test; }
+}
+
 // H10 (E002): a duty's macOS notification is titled with the event's own level; an "info" event was titled "recovered".
 {
 	const { createDuties } = await import("../src/duties.ts");

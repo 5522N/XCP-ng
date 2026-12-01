@@ -351,7 +351,9 @@ function triagePlan(items: any[], st: TriageState, now: number) {
 	// Where to start (E060): just after the feed item the last plan stopped at, found again by its identity. The feed is
 	// appended in commit order, but a duty stamps its items BEFORE it awaits its notifications and commits (duties.ts),
 	// so stamp order can differ from feed order, and a time cursor skipped an alert that was committed after a later-
-	// stamped one. Only when that item has been trimmed from the feed (it keeps 300) does the time cursor decide:
+	// stamped one. (Since H16 duties stamp inside the commit, so this probably no longer happens: it holds if pi-durable
+	// applies commits one at a time, which was not checked. The identity cursor stays either way.) Only when that item has been trimmed
+	// from the feed (it keeps 300) does the time cursor decide:
 	// ">=", not ">", because all events of one duty run carry the same stamp. Alerts already investigated are
 	// recognised by their text in `seen` (as before, the same text is not investigated twice within 6 hours).
 	// With no cursor at all (a first start, or a state file written before the cursor existed, whose lastAt is the stamp
