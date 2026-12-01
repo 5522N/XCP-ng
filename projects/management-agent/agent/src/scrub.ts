@@ -58,6 +58,15 @@ export function printableLine(s: string): string {
 	return s.replace(/[\t\n\v\f\r\u0085\u2028\u2029]/g, " ").replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 }
 
+/** The multi-line form of printableLine, for the one feed item that keeps its lines: the triage report (main.ts), whose
+ *  SUMMARY / EVIDENCE / CAUSE / ACTION lines must stay lines (H01, the triage half of F03). CR LF and a lone CR become LF;
+ *  every other C0 control (tab included), DEL and C1 control is shown as a visible "\xNN". The report is model text
+ *  that may quote guest output (guest_diag journal lines), so without this a raw ESC or a CR could reach the operator's
+ *  terminal through the feed. Splitting the feed into display lines is left to the readers (cli.ts encodes at its sink). */
+export function printableLines(s: string): string {
+	return s.replace(/\r\n?/g, "\n").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+}
+
 /** Extra exact values to redact (the agent's own tokens), registered at start-up. */
 const own: string[] = [];
 export function registerOwnSecret(value: string) { if (value.length >= 8) own.push(value); }

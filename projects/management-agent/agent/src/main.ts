@@ -42,7 +42,7 @@ import { createDuties, Feed } from "./duties.ts";
 import { createMcp } from "./mcp.ts";
 import { createSandboxTools } from "./sandbox.ts";
 import { brokerGet, brokerPost } from "./skills.ts";
-import { registerOwnSecret, scrubAll } from "./scrub.ts";
+import { printableLines, registerOwnSecret, scrubAll } from "./scrub.ts";
 import { createUi } from "./ui.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -395,7 +395,10 @@ function triageState(): TriageState {
 /** Post an investigation's outcome (settle()'s result) to the Watch feed (duty "triage") and as a notification. */
 async function postTriageReport(r: any, subId: unknown) {
 	const report = r.status === "done" && r.answer ? String(r.answer) : `investigation did not finish (${r.status}${r.reason ? `: ${r.reason}` : ""}; submission ${subId})`;
-	const clean = scrubAll(report).slice(0, 2400);
+	// H01 (F03): the report is model text that can quote guest output, and it is the only Watch-feed item not written by
+	// a duty (duties.ts passes all of theirs through feedText). Controls are made visible here too, but its lines are
+	// kept (printableLines keeps LF), so the SUMMARY line below and the readers still see the report's structure.
+	const clean = printableLines(scrubAll(report)).slice(0, 2400);
 	await harness.commit(async (tx: any) => {
 		const feed = await tx.doc(Feed);
 		feed.items.push({ at: new Date().toISOString(), duty: "triage", level: "info", text: clean });
