@@ -6,6 +6,7 @@
 //   fleet.js       FLEET tab: compliance strip, search, filters, group-by, dense sortable table, multi-select
 //   inspector.js   VM inspector drawer (overview, patch, processes, performance, snapshots, activity, safety)
 //   netmap.js      NETWORK tab: one row per network with VM chips
+//   scene3d.js     3D tab: a live 3D view of the environment (scene3d-layout.js, scene3d-gfx.js; three.js loaded lazily)
 //   panels.js      status tags, rail host summary, host / backups / log / watch tabs
 //   approvals.js   plans waiting for the owner (Touch ID)
 //   layout.js      resizable panel and focus mode
@@ -22,7 +23,7 @@
 // Safety: every string from the server is inserted as text (textContent) or through esc(); the small markdown
 // renderer escapes first and only then adds a fixed set of tags.
 //
-// Keys (ignored while typing in a field, and with ⌘/Ctrl/Alt): F fleet · N network (M too, the old map key) · H host ·
+// Keys (ignored while typing in a field, and with ⌘/Ctrl/Alt): F fleet · N network (M too, the old map key) · E 3d · H host ·
 // B backups · L log · W watch · Z focus mode · / search the fleet · j/k move · Enter inspect · x tick · [ ] previous /
 // next VM in the inspector · 1-7 inspector sections · Esc closes the inspector.
 
@@ -30,6 +31,7 @@ import { $, $$, h, api, md, openStream, hooks, oneOf } from "./core.js";
 import { renderFleet, fleetKey, fleetReady } from "./fleet.js";
 import { openInspector, closeInspector, inspectorKey, refreshInspector, inspectorOpen } from "./inspector.js";
 import { renderNetwork } from "./netmap.js";
+import { renderScene3d } from "./scene3d.js";
 import { renderStatusTags, renderHostMini, renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
 import { approvals, renderApprovals } from "./approvals.js";
 import { initLayout, toggleFocusMode, setFocusMode, notify } from "./layout.js";
@@ -140,7 +142,7 @@ function askAbout(names, text) {
 }
 
 // ---- panel tabs ------------------------------------------------------------------------------------------------
-const RENDER = { fleet: renderFleet, network: renderNetwork, host: renderHost, backups: renderBackups, log: renderLog, watch: renderWatch };
+const RENDER = { fleet: renderFleet, network: renderNetwork, "3d": renderScene3d, host: renderHost, backups: renderBackups, log: renderLog, watch: renderWatch };
 // A stored name that is not a tab (an old version's tab, or an inherited name such as "constructor") would leave
 // $("#tab-…") null and break the panel on every load until the storage entry is removed: fall back to the fleet (E083).
 // The old "map" tab became "network" in phase 9.
@@ -229,7 +231,7 @@ document.addEventListener("keydown", (ev) => {
 	if (tab === "fleet" && fleetKey(ev)) { ev.preventDefault(); return; }
 	if (ev.key === "/") { ev.preventDefault(); if (tab !== "fleet") showTab("fleet"); setTimeout(() => $("#fleet-q")?.focus(), 0); return; }
 	if (ev.key === "z" || ev.key === "Z") { toggleFocusMode(); return; }
-	const k = { f: "fleet", n: "network", m: "network", h: "host", b: "backups", l: "log", w: "watch" }[ev.key.toLowerCase()];
+	const k = { f: "fleet", n: "network", m: "network", e: "3d", h: "host", b: "backups", l: "log", w: "watch" }[ev.key.toLowerCase()];
 	if (k) showTab(k);
 });
 

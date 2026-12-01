@@ -52,7 +52,10 @@ const SECURITY_HEADERS = {
 // .js name is served; still only names of letters, digits and "-" (no dots, slashes or "..": sendFile also checks the path).
 // Every file matched here (each root .js included) is served WITHOUT sign-in (handle() runs before any session check, so
 // the login page can load): never put anything secret or site-specific in web/; data reaches the page only through /api/.
-const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
+// The 3D tab (phase 9, web/scene3d*.js, also root modules) adds exactly two more kinds of file: its stylesheet and the two
+// vendored three.js files (MIT, web/vendor/, loaded only when the 3D tab is first opened). Named one by one: nothing
+// else under vendor/ is served.
+const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|scene3d\.css|vendor\/three\.(?:core|module)\.min\.js|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
 // Passkey ceremonies are relayed to the broker unchanged: the broker issues the challenges, verifies the
 // responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
 const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);
@@ -145,7 +148,9 @@ export function createUi(d: Deps) {
 		const file = join(WEB_DIR, rel);
 		if (!file.startsWith(WEB_DIR) || !existsSync(file)) { res.writeHead(404, SECURITY_HEADERS); return res.end("not found"); }
 		const ext = rel.slice(rel.lastIndexOf("."));
-		res.writeHead(200, { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": ext === ".ttf" ? "max-age=86400" : "no-cache", ...SECURITY_HEADERS });
+		// Fonts and the vendored three.js (about 740 KB, pinned and never edited) may be cached for a day; the console's own
+		// files are revalidated every time so a deploy shows at once.
+		res.writeHead(200, { "content-type": TYPES[ext] ?? "application/octet-stream", "cache-control": ext === ".ttf" || rel.startsWith("vendor/") ? "max-age=86400" : "no-cache", ...SECURITY_HEADERS });
 		res.end(readFileSync(file));
 	}
 	const json = (res: ServerResponse, status: number, body: unknown) => {

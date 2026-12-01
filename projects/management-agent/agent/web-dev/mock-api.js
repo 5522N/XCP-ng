@@ -81,5 +81,7 @@ export async function mockApi(path, opts = {}) {
 function emit(type, data, conv) { for (const l of listeners) l(type, data, conv); }
 /** Test hook: delete a VM from the fixtures (as if destroyed while the console is open). */
 export function removeVm(vm) { for (const a of [MOCK_VMS, MOCK_INVENTORY.vms]) { const i = a.findIndex((x) => (x.name ?? x.vm) === vm); if (i >= 0) a.splice(i, 1); } return true; }
+/** Simulation hook (web-dev/mock-sim.js, 3D tab): an inventory collection "runs" for ms milliseconds. */
+export function simCollect(ms) { refresh.runningUntil = Math.max(refresh.runningUntil, Date.now() + ms); }
 /** Test hook: change one VM's pending count, so a refresh has a real difference to apply. */
 export function setPending(vm, n) { const e = MOCK_INVENTORY.vms.find((x) => x.vm === vm); e.patch.pending = n; return true; }

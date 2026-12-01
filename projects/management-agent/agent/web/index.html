@@ -1,7 +1,7 @@
 <!doctype html>
 <!-- index.html: the vmh000 management agent console (PLAN.md phases 4-5; changes need the owner's approval).
      Intersect app layout (ui_kits/app): top bar, conversation rail, chat, and a resizable right-hand panel
-     with the fleet (default), network, host, backups, log and watch tabs, plus the VM inspector drawer
+     with the fleet (default), network, 3d, host, backups, log and watch tabs, plus the VM inspector drawer
      (phase 9). Behaviour is in app.js and the ES modules it imports (core, model, fleet, inspector, netmap,
      panels, approvals, layout); styling in app.css and the Intersect tokens (no inline styles or scripts:
      the Content-Security-Policy forbids them). -->
@@ -12,7 +12,7 @@
 <link rel="stylesheet" href="/intersect/fonts.css"><link rel="stylesheet" href="/intersect/colors.css">
 <link rel="stylesheet" href="/intersect/typography.css"><link rel="stylesheet" href="/intersect/spacing.css">
 <link rel="stylesheet" href="/intersect/base.css"><link rel="stylesheet" href="/intersect/components.css">
-<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/scene3d.css">
 <script type="module" src="/app.js"></script>
 </head>
 <body class="console">
@@ -64,6 +64,7 @@
   <nav class="tabs" aria-label="Panels">
     <button class="nav-item active" data-tab="fleet">fleet <span class="kbd">[F]</span></button>
     <button class="nav-item" data-tab="network">network <span class="kbd">[N]</span></button>
+    <button class="nav-item" data-tab="3d">3d <span class="kbd">[E]</span></button>
     <button class="nav-item" data-tab="host">host <span class="kbd">[H]</span></button>
     <button class="nav-item" data-tab="backups">backups <span class="kbd">[B]</span></button>
     <button class="nav-item" data-tab="log">log <span class="kbd">[L]</span></button>
@@ -71,6 +72,8 @@
   </nav>
   <section class="tab-body fleet" id="tab-fleet"></section>
   <section class="tab-body" id="tab-network" hidden></section>
+  <!-- phase 9: the 3D view of the environment (scene3d.js; three.js from /vendor/, loaded on first opening) -->
+  <section class="tab-body s3" id="tab-3d" hidden></section>
   <section class="tab-body" id="tab-host" hidden></section>
   <section class="tab-body" id="tab-backups" hidden></section>
   <section class="tab-body" id="tab-log" hidden></section>

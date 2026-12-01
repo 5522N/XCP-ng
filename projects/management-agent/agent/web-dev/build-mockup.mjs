@@ -2,6 +2,12 @@
 // click through before the phase 9 console is deployed.
 //
 //   node projects/management-agent/agent/web-dev/build-mockup.mjs [output.html]     (default: <tmpdir>/ui-mockup.html)
+//   node projects/management-agent/agent/web-dev/build-mockup.mjs --folder <dir>     (3D tab: <dir>/index.html + <dir>/vendor/)
+//
+// The 3D tab needs three.js (web/vendor, two ES modules). In the single file they are inlined as strings and imported
+// through blob: URLs; a host that blocks blob: module imports (a sandboxed artifact) needs the FOLDER variant instead:
+// the same page, with no loader, so scene3d.js does its plain relative import("./vendor/three.module.min.js") and the two
+// vendor files are copied next to it.
 //
 // What it does: reads web/index.html, inlines the Intersect CSS and app.css (fonts embedded as data: URLs, so the file
 // needs no network), and replaces the module <script> with ONE inline module that holds every console module plus
@@ -14,15 +20,17 @@
 // Limits: the tiny module transform handles only the import/export forms this codebase uses (named imports from
 // relative "./x.js" paths; `export` before function/const/let/class). It refuses anything else rather than guess.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
-const OUT = process.argv[2] ?? join(tmpdir(), "ui-mockup.html"); // pass a path to write elsewhere
-const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["layout", WEB], ["app", WEB]];
+const FOLDER = process.argv[2] === "--folder" ? process.argv[3] : null;
+if (process.argv[2] === "--folder" && !FOLDER) throw new Error("--folder needs a directory");
+const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir(), "ui-mockup.html"); // pass a path to write elsewhere
+const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["layout", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops
@@ -30,7 +38,7 @@ const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-shim"
 const EXPORTS = new Map();
 function transform(name, src) {
 	const exportsList = [];
-	let out = src.replace(/^import\s*\{([^}]*)\}\s*from\s*"\.\/([a-z-]+)\.js";\s*$/gm, (_m, names, mod) => {
+	let out = src.replace(/^import\s*\{([^}]*)\}\s*from\s*"\.\/([a-z0-9-]+)\.js";\s*$/gm, (_m, names, mod) => {
 		if (!EXPORTS.has(mod)) throw new Error(`${name}: imports ${mod}, which is unknown or comes later in ORDER`);
 		for (const n of names.split(",").map((x) => x.trim().split(/\s+as\s+/)[0]).filter(Boolean)) if (!EXPORTS.get(mod).includes(n)) throw new Error(`${name}: imports ${n} from ${mod}, which does not export it`);
 		return `const {${names.replace(/\s+as\s+/g, ": ")}} = __m[${JSON.stringify(mod)}];`;
@@ -44,16 +52,29 @@ function transform(name, src) {
 
 const font = (f) => `url("data:font/ttf;base64,${readFileSync(join(WEB, "fonts", f)).toString("base64")}")`;
 const css = ["fonts", "colors", "typography", "spacing", "base", "components"].map((n) => readFileSync(join(WEB, "intersect", `${n}.css`), "utf8"))
-	.concat(readFileSync(join(WEB, "app.css"), "utf8")).join("\n")
+	.concat(readFileSync(join(WEB, "app.css"), "utf8"), readFileSync(join(WEB, "scene3d.css"), "utf8")).join("\n")
 	.replace(/url\("\.\.\/fonts\/([A-Za-z0-9-]+\.ttf)"\)/g, (_m, f) => font(f));
 const js = `const __m = {};\n${ORDER.map(([n, dir]) => transform(n, readFileSync(join(dir, `${n}.js`), "utf8"))).join("\n")}`;
 // The inline module must not contain "</script" (a string in the code could end the element early).
 if (/<\/script/i.test(js)) throw new Error("the bundle contains </script");
+// three.js for the 3D tab (web/vendor, two ES modules: three.module.min.js imports ./three.core.min.js). The bundler
+// cannot inline them as modules, so they go in as two string literals, and a classic script defines the loader
+// scene3d.js looks for (globalThis.__vmhLoadThree): on first use it turns the strings into blob: module URLs, points the
+// module's import at the core's URL and imports it. "</" is escaped so no "</script" can end the element early.
+const lit = (t) => JSON.stringify(t).replace(/<\//g, "<\\/").replace(/<!--/g, "<\\!--");
+const [threeCore, threeModule] = ["three.core.min.js", "three.module.min.js"].map((f) => readFileSync(join(WEB, "vendor", f), "utf8"));
+// (it names the core twice: an import and a re-export; every occurrence is pointed at the core's blob URL)
+if (threeModule.split('"./three.core.min.js"').length < 2 || /from\s*"\.\/(?!three\.core\.min\.js")/.test(threeModule)) throw new Error("three.module.min.js: expected imports of ./three.core.min.js only");
+const threeLoader = `(() => { const core = ${lit(threeCore)}, mod = ${lit(threeModule)}; let p = null;
+globalThis.__vmhLoadThree = () => (p ??= (() => { const url = (t) => URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
+  return import(url(mod.split('"./three.core.min.js"').join(JSON.stringify(url(core))))).catch((e) => { p = null; throw e; }); })()); })();`;
+// (a failed import is not cached: the 3D tab's "try again" really tries again)
 
 let html = readFileSync(join(WEB, "index.html"), "utf8");
-html = html.replace(/<link rel="stylesheet"[^>]*>\s*/g, "").replace(/<script type="module" src="\/app\.js"><\/script>/, () => `<style>\n${css}\n</style>\n<script type="module">\n${js}\n</script>`)
+html = html.replace(/<link rel="stylesheet"[^>]*>\s*/g, "").replace(/<script type="module" src="\/app\.js"><\/script>/, () => `<style>\n${css}\n</style>\n${FOLDER ? "" : `<script>\n${threeLoader}\n</script>\n`}<script type="module">\n${js}\n</script>`)
 	.replace("<title>vmh000 agent</title>", "<title>Console mock-up</title>")
 	.replace('<a class="btn ghost" href="/passkeys">passkeys</a>', '<a class="btn ghost" href="#" title="Passkey management (not in the mock-up)">passkeys</a>');
 if (!html.includes("__m[\"app\"]")) throw new Error("the app module was not inlined (index.html changed?)");
+if (FOLDER) { mkdirSync(join(FOLDER, "vendor"), { recursive: true }); for (const f of ["three.core.min.js", "three.module.min.js"]) copyFileSync(join(WEB, "vendor", f), join(FOLDER, "vendor", f)); }
 writeFileSync(OUT, html);
 console.log(`wrote ${OUT} (${(html.length / 1024).toFixed(0)} KiB)`);
