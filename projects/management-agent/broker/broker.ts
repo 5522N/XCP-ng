@@ -1086,7 +1086,8 @@ async function selftest(): Promise<number> {
 			`${slow.incomplete ?? "none"}, ${big.incomplete ?? "none"}`);
 		const line = JSON.stringify({ PRIORITY: "4", MESSAGE: "m", __REALTIME_TIMESTAMP: "1764590000000000", _SYSTEMD_UNIT: "u" });
 		const cutRead = sweepSourceFrom("lab-a", "root", { code: 1, out: `${line}\n{"PRIORI`, err: "", incomplete: "time limit" }) as any;
-		const fullRead = sweepSourceFrom("lab-a", "root", { code: 0, out: `${line}\n`, err: "" }) as any;
+		// The guest script ends with its status line (logsweep.ts, E017); without it a read is "failed", so a full read carries one.
+		const fullRead = sweepSourceFrom("lab-a", "root", { code: 0, out: `${line}\nSWEEP_RC|0|\n`, err: "" }) as any;
 		check("E094: a sweep read cut off by a limit is not reported as ok", cutRead.status !== "ok" && cutRead.incomplete === "time limit" && fullRead.status === "ok" && fullRead.incomplete === undefined, `status ${cutRead.status}`);
 	}
 	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
