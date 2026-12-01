@@ -18,7 +18,8 @@ here=${0:A:h}
 source $here/site.sh || exit 1
 op=${1:?usage: sandbox-op.sh reset|destroy <vm-name> <owner>} vm=${2:?usage: sandbox-op.sh reset|destroy <vm-name> <owner>}
 owner=${3:-} allow=${4:-}
-SSH=(ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0)
+# ConnectTimeout: an unreachable dom0 fails the job in seconds instead of holding the operation lock (E130).
+SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0)
 log() { echo "$(date +%T) $vm: $*"; }
 die() { echo "SANDBOX_FAILED $vm: $*"; exit 1; }
 [[ $op == reset || $op == destroy ]] || die "unknown operation $op"
@@ -54,7 +55,11 @@ if [ "$op" = reset ]; then
   [ "$(xe vm-param-get uuid=$vm param-name=power-state)" = running ] || xe vm-start uuid=$vm || { echo "FAIL vm-start after revert"; exit 1; }
   echo "OK reset $vm to $snap"
 else
-  [ "$(xe vm-param-get uuid=$vm param-name=power-state)" = halted ] || xe vm-shutdown uuid=$vm || xe vm-shutdown uuid=$vm force=true || { echo "FAIL shutdown"; exit 1; }
+  # The clean shutdown gets 120 s (E130): a guest without a working agent never answers it, and xe would wait for
+  # ever with the job (and the operation lock) behind it. Then it is forced off, as before when the clean one failed.
+  # (Killing the xe client does not cancel XAPI's clean-shutdown task; XAPI probably accepts the forced shutdown
+  # alongside it: not tested on the host.)
+  [ "$(xe vm-param-get uuid=$vm param-name=power-state)" = halted ] || timeout 120 xe vm-shutdown uuid=$vm || xe vm-shutdown uuid=$vm force=true || { echo "FAIL shutdown"; exit 1; }
   for s in $(xe snapshot-list snapshot-of=$vm --minimal | tr , ' '); do xe snapshot-uninstall snapshot-uuid=$s force=true >/dev/null || { echo "FAIL removing snapshot $s"; exit 1; }; done
   xe vm-uninstall uuid=$vm force=true >/dev/null || { echo "FAIL vm-uninstall"; exit 1; }
   echo "OK destroy $vm"
