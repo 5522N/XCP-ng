@@ -5,9 +5,11 @@
 [[ ${VMH000_RUN_OBSOLETE-} == 1 ]] || { print -u2 "${0:t}: OBSOLETE (ESXi era, kept as a record); refusing to run. Set VMH000_RUN_OBSOLETE=1 only if you know why."; exit 2; }
 # esx.sh: send one read-only command line to the ESXi SSH terminal in Orca,
 # wait for the prompt to come back, and print only the new output.
-# Usage: esx.sh "<command>" [wait-seconds]
+# Usage: ESX_TERMINAL=<Orca terminal id> esx.sh "<command>" [wait-seconds]
+# The terminal id used to be fixed in this file (one session's terminal, long gone); since 2026-12-01 (E111) it must
+# be given in ESX_TERMINAL, so the script never types into whatever terminal happens to carry an old id.
+T=${ESX_TERMINAL:?set ESX_TERMINAL to the Orca terminal id of the ESXi SSH session}
 source ${0:A:h}/site.sh || exit 1   # SITE_HOST_NAME: the ESXi prompt shows the host name
-T=term_0a7f6d6f-9f89-47c1-880d-c777f0cd58e8
 # Remember where the output stream ends before sending, so we print only new lines.
 start=$(orca terminal read --terminal $T --limit 1 --json | python3 -c 'import json,sys;print(json.load(sys.stdin)["result"]["terminal"]["latestCursor"])')
 orca terminal send --terminal $T --text "$1" --enter --json >/dev/null
