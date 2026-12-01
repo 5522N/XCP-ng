@@ -94,5 +94,18 @@ entriesReply = { conversation: "lab", entries: [
 	check("E020: ... and the triage reports, and says feed text is untrusted", desc.includes("triage") && desc.includes("untrusted"), desc);
 }
 
+// ---- E063: whole-number arguments must really be numbers (or digit strings), not anything Number() coerces.
+for (const bad of ["", null, [5], true, "0x10", "1e1", " 5", 2.5]) {
+	const j = await callTool("agent_watch", { items: bad });
+	check(`E063: items = ${JSON.stringify(bad)} is refused`, j?.error?.code === -32602, JSON.stringify(j));
+}
+calls.watch.length = 0;
+await callTool("agent_watch", { items: 5 }); await callTool("agent_watch", { items: "7" }); await callTool("agent_watch", {});
+check("E063: 5, \"7\" and a missing value (default 20) are still accepted", JSON.stringify(calls.watch) === "[5,7,20]", JSON.stringify(calls.watch));
+{
+	const j = await callTool("agent_entries", { after: null });
+	check("E063: after = null is refused (Number(null) would make it 0)", j?.error?.code === -32602, JSON.stringify(j).slice(0, 200));
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

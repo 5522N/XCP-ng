@@ -71,7 +71,9 @@ const convName = (v: unknown) => {
 	if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(n)) throw new RpcError(-32602, "conversation: lower-case letters, digits and dashes");
 	return n;
 };
-const int = (v: unknown, d: number, lo: number, hi: number) => { const n = v === undefined ? d : Number(v); if (!Number.isInteger(n) || n < lo || n > hi) throw new RpcError(-32602, `expected a whole number from ${lo} to ${hi}`); return n; };
+// Whole numbers only: a JSON number, or a string of digits (a client may send a number as text). Plain Number(v) would
+// accept "", null, [5], true and "0x10" as 0, 0, 5, 1 and 16 although the schema says integer (finding E063).
+const int = (v: unknown, d: number, lo: number, hi: number) => { const n = v === undefined ? d : typeof v === "number" ? v : typeof v === "string" && /^[0-9]{1,16}$/.test(v) ? Number(v) : NaN; if (!Number.isInteger(n) || n < lo || n > hi) throw new RpcError(-32602, `expected a whole number from ${lo} to ${hi}`); return n; };
 
 export function createMcp(d: Deps) {
 	async function call(name: string, a: any): Promise<unknown> {
