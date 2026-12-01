@@ -5,19 +5,28 @@
 //     so any run or tool call a crash or `docker kill` cut off continues (replay-safe tools rerun);
 //   - drives the dedicated local LLM (Ollama on the Mac, OLLAMA_URL) through pi-ai's OpenAI-completions API;
 //   - offers the model the read-only skills in skills.ts, which call the broker (BROKER_URL);
-//   - serves a small HTTP API (port 8470) for the CLI, and later the web UI and the MCP endpoint.
+//   - serves a small HTTP API (port 8470) for the CLI, the web console (routes in ui.ts) and the MCP endpoint (mcp.ts).
 //
 // Secrets: two files mounted by Docker Compose from the Mac's Keychain at `up.sh` time:
 //   /run/secrets/broker_token     the broker's bearer token (the agent's only way to reach vmh000)
 //   /run/secrets/agent_api_token  the token callers of this API must present
 // Neither is ever logged, returned or given to the model; both are registered for scrubbing.
 //
-// API (all need "Authorization: Bearer <agent_api_token>"):
-//   GET  /api/status                                  model, conversations, busy flags
-//   GET  /api/conversations                           names → ids
-//   POST /api/conversations/<name>/messages           {"text", "request_id"?, "wait_s"?} → submission
-//   GET  /api/submissions/<id>?wait_s=N               status, and the answer once done
-//   GET  /api/conversations/<name>/entries?after=ID&limit=N   simplified transcript (oldest first)
+// API: who may call what (the request listener at the end of this file applies it; ui.ts and mcp.ts hold their routes).
+//   No credentials: GET /healthz (Docker's healthcheck; no data), and the console routes that decide their own access
+//     in ui.ts handle(): the login page and static files, the login-code swap, logout, the client-error report
+//     (needs a session) and POST /api/ui/login-code (bearer only).
+//   Bearer token ("Authorization: Bearer <agent_api_token>") OR a console session cookie; a cookie-authenticated
+//   request that is not a GET must also carry the console's CSRF header (ui.ts csrfOk):
+//     GET  /api/status                                  model, phase, conversations
+//     GET  /api/conversations                           names → ids
+//     POST /api/conversations/<name>/messages           {"text", "request_id"?, "wait_s"?} → submission
+//     GET  /api/submissions/<id>?wait_s=N               status, and the answer once done
+//     GET  /api/conversations/<name>/entries?after=ID&limit=N   simplified transcript (oldest first)
+//     and the console's routes in ui.ts handleAuthed(): /api/watch, /api/approvals (approve-options, approve, deny),
+//     /api/view/<what>, /api/vms/<vm>/contain|release, /api/passkeys, /api/webauthn/<op>,
+//     /api/conversations/<name>/stream (event stream).
+//   Bearer token only (a console session is refused): POST /mcp, the MCP endpoint for Claude Code (mcp.ts; no approve).
 // Conversation names: lower-case letters, digits and dashes. "ops" is the root conversation.
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
