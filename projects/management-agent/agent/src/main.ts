@@ -316,7 +316,8 @@ function parseTriageState(raw: string): TriageState | undefined {
 	const o = v.open;
 	if (o !== undefined) {
 		if (o && Number.isSafeInteger(o.id) && o.id >= 1) st.open = { id: o.id, n: Number.isSafeInteger(o.n) && o.n >= 0 ? o.n : 0 };
-		else log("triage: state file names an open investigation that is not a valid submission id; dropped");
+		// Rewritten at once without the record (REVIEW-2), or the same line was logged on every tick until the cursor moved.
+		else { log("triage: state file names an open investigation that is not a valid submission id; dropped"); saveTriageState(st); }
 	}
 	return st;
 }
