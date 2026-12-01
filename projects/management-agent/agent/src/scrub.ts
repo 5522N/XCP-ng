@@ -35,7 +35,10 @@ const SHAPES: [RegExp, string][] = [
 	// run. The old form `"([^"\\]*(?:keyword)[^"\\]*)"` tried the rest of the pattern at every place the keyword occurs
 	// in the name, which is quadratic for a long quoted name made of a repeated keyword. Same matches: a name (no quote,
 	// no backslash) that contains a keyword.
-	[/"(?=[^"\\]*(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential))([^"\\]*)"\s*:\s*"(?:[^"\\]|\\.)*"/gi, '"$1":"[REDACTED]"'],
+	// H27 (broker review N1): the value is written unrolled, "[^"\\]*(?:\\.[^"\\]*)*", the same strings as the old
+	// "(?:[^"\\]|\\.)*": the alternation took one backtrack entry per character, so a value of about 8 MiB overflowed V8's
+	// regexp stack and scrubbing threw (RangeError) instead of redacting.
+	[/"(?=[^"\\]*(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential))([^"\\]*)"\s*:\s*"[^"\\]*(?:\\.[^"\\]*)*"/gi, '"$1":"[REDACTED]"'],
 	// Upper-case env names with = or : (XO_AGENT_TOKEN=…, PASSWORD: …); lower-case names only with "=",
 	// because prose like "agent token: host connected" must not be mangled (over-redaction seen 2026-11-30).
 	[/\b((?:[A-Z0-9_]*_)?(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY))\s*[=:]\s*[^\s"',;\\]{4,}/g, "$1=[REDACTED]"],
