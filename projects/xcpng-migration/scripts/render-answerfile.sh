@@ -39,7 +39,8 @@ pw = t.find("root-password").text or ""
 print("rendered:", sys.argv[1])
 print("primary-disk:", t.find("primary-disk").text)
 hash_ok = pw.startswith("$6$") and len(pw) > 90
-left = "__" in open(sys.argv[1]).read()
+import re
+left = bool(re.search(r"__[A-Z][A-Z0-9_]*__", open(sys.argv[1]).read()))   # a placeholder's shape, not any "__"
 print("root hash looks like SHA-512 crypt:", hash_ok)
 print("placeholders left:", left)
 sys.exit(0 if hash_ok and not left else 1)   # E126: a bad file must not look like success
