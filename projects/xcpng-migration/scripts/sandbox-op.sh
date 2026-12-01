@@ -6,31 +6,42 @@
 #        sandbox-op.sh destroy <vm-name> <owner>   shut down, delete its snapshots, then the VM with its disks; delete
 #                                                  its console-password Keychain item
 # <owner> is the owner the caller acts for (the broker passes the plan's owner; per-owner isolation, PHASE7.md).
+# Optional 4th argument `allow-contained`: act on a sandbox tagged `contained` (finding F08, 2026-12-01). Without it a
+# contained VM is refused, because a reset or destroy wipes the evidence the emergency stop froze, and only the owner
+# may decide that: the broker passes it only for a plan the owner approved with Touch ID knowing the VM was contained.
 # Safety: refuses any VM that is not tagged `sandbox` AND `owner:<owner>`, or whose NICs are not all on that owner's
-# network agents-<owner> (checked on dom0 right before acting, not only by the caller).
+# network agents-<owner>, or that is tagged `contained` (unless allow-contained) — all checked on dom0 right before
+# acting, not only by the caller, so a plan approved before a containment, or a run by hand, cannot slip through.
 # Output: last line SANDBOX_OK <op> <vm> … or SANDBOX_FAILED <vm>: <why>.
 set -u
 here=${0:A:h}
 source $here/site.sh || exit 1
 op=${1:?usage: sandbox-op.sh reset|destroy <vm-name> <owner>} vm=${2:?usage: sandbox-op.sh reset|destroy <vm-name> <owner>}
-owner=${3:-}
+owner=${3:-} allow=${4:-}
 SSH=(ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0)
 log() { echo "$(date +%T) $vm: $*"; }
 die() { echo "SANDBOX_FAILED $vm: $*"; exit 1; }
 [[ $op == reset || $op == destroy ]] || die "unknown operation $op"
 [[ $vm =~ '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' ]] || die "bad VM name"
 [[ $owner =~ '^[a-z][a-z0-9-]{0,30}$' ]] || die "an owner is required (sandbox-op.sh $op $vm <owner>)"
+[[ -z $allow || $allow == allow-contained ]] || die "unknown fourth argument '$allow' (the only one is allow-contained)"
 
 # One dom0 script; the name and operation are passed as arguments, never spliced into its code.
-out=$("${SSH[@]}" bash -s -- "$op" "$vm" "$owner" <<'DOM0' 2>&1 | grep -v '^\*\*'
+out=$("${SSH[@]}" bash -s -- "$op" "$vm" "$owner" "${allow:-none}" <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
-op=$1 name=$2 owner=$3
+op=$1 name=$2 owner=$3 allow=$4
 uuids=$(xe vm-list name-label="$name" is-a-snapshot=false is-control-domain=false --minimal)
 [ -n "$uuids" ] || { echo "FAIL no VM called $name"; exit 1; }
 case $uuids in *,*) echo "FAIL more than one VM is called $name"; exit 1 ;; esac
 vm=$uuids
 case ",$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ')," in *,sandbox,*) ;; *) echo "FAIL $name is not tagged sandbox"; exit 1 ;; esac
 case ",$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ')," in *,owner:$owner,*) ;; *) echo "FAIL $name is not tagged owner:$owner"; exit 1 ;; esac
+# A contained VM (vm-contain.sh / the guard) is frozen as evidence: read the tag HERE, at run time, because the plan
+# may have been approved before the containment (F08). Only the owner's explicit allow-contained lets it through.
+case ",$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ')," in
+  *,contained,*) [ "$allow" = allow-contained ] || { echo "FAIL $name is tagged contained (emergency stop): refused without the owner's allow-contained"; exit 1; }
+                 echo "$name is contained: acting on the owner's allow-contained" ;;
+esac
 lan=$(xe network-list name-label="agents-$owner" --minimal)
 [ -n "$lan" ] || { echo "FAIL no network agents-$owner"; exit 1; }
 for n in $(xe vif-list vm-uuid=$vm params=network-uuid --minimal | tr , ' '); do
