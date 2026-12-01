@@ -39,7 +39,10 @@ uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< 
 jq -e '.[0].tags | type == "array"' <<< $vm >/dev/null || die "could not read the VM's tags from XO: not patching it"
 jq -e '.[0].tags | index("contained")' <<< $vm >/dev/null && die "tagged contained (paused by the guard or by hand): not patching it"
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
-W=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=10 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K Administrator@$ip)
+# ServerAlive (E139, H12, 2026-12-01): a guest that stops answering ends the ssh (and the scp below) after about 60 s
+# (4 unanswered keep-alives, 15 s apart) instead of blocking the unattended monthly run for ever; a silent but healthy
+# command is not affected, because the guest's sshd answers the keep-alives itself.
+W=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K Administrator@$ip)
 # PS <script>: run a PowerShell script on the guest (sent on stdin) and print its output without carriage returns.
 # Its exit status is ssh's own (255 = no connection, otherwise PowerShell's exit code). It used to pipe into tr, whose
 # status (always 0) hid an unreachable guest: the run went on to take a snapshot and left it behind (review item E123).
@@ -76,7 +79,7 @@ snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: app
 log "snapshot $snapid"
 
 PS 'New-Item -ItemType Directory -Force C:\ProgramData\vmh000 | Out-Null' >/dev/null || die "could not create the folder C:/ProgramData/vmh000 (snapshot $snapid kept)"
-scp -q -o BatchMode=yes -o LogLevel=ERROR -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/ProgramData/vmh000/wu-run.ps1" || die "copy wu-run.ps1 failed (snapshot $snapid kept)"
+scp -q -o BatchMode=yes -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/ProgramData/vmh000/wu-run.ps1" || die "copy wu-run.ps1 failed (snapshot $snapid kept)"
 
 reboots=0
 for pass in 1 2; do
