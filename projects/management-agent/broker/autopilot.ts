@@ -203,7 +203,10 @@ export function createAutopilot(d: AutopilotDeps) {
 				const ok = await d.probe(v.ip, c.keep_running[v.name].probe) || await d.probe(v.ip, c.keep_running[v.name].probe);
 				if (ok) { live.lastOk = t; live.failingSince = undefined; } else { failing++; live.failingSince ??= t; }
 			}
-			const netSuspect = probed >= 2 && failing / probed >= 0.5; // most probes fail: the Mac's network, not the VMs
+			// Most probes fail (strictly more than half): the Mac's network, not the VMs. Equivalent to the documented rule
+			// "reboot only while most OTHER probes pass" for the failing VM (E088: ">= 0.5" took one dead VM of two for a
+			// network fault, so with two keep-running VMs nothing was ever rebooted).
+			const netSuspect = probed >= 2 && failing / probed > 0.5;
 			if (netSuspect) await once("net-suspect", `${failing} of ${probed} keep-running VMs do not answer: probably the Mac's network or the host, so no VM is rebooted`);
 			for (const v of vms) {
 				const hold = v.tags.includes("maintenance") ? "maintenance" : v.tags.includes("contained") ? "contained" : undefined;

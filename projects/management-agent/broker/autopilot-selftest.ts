@@ -87,6 +87,13 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		ap = fresh(); now = NOW; up = { "198.51.100.1": false, "198.51.100.2": true, "198.51.100.3": true };
 		for (let i = 0; i <= 16; i++) { now = NOW + i * 60_000; await ap.tick(); }
 		check("autopilot reboot: a VM never seen alive is not rebooted", plans.length === 0);
+		// E088: "most" means more than half. With two probed VMs, one dead VM is the VM's problem (the other answers).
+		host = { a: { power: "running", ip: "198.51.100.1" }, b: { power: "running", ip: "198.51.100.2" } };
+		ap = fresh(); now = NOW; up = { "198.51.100.1": true, "198.51.100.2": true }; await ap.tick();
+		up["198.51.100.1"] = false;
+		for (let i = 1; i <= 16; i++) { now = NOW + i * 60_000; await ap.tick(); }
+		check("autopilot reboot: one of two probed VMs silent -> it is rebooted (half is not most)", verbs().join() === "rb_reboot:a", verbs().join());
+		host = { a: { power: "running", ip: "198.51.100.1" }, b: { power: "running", ip: "198.51.100.2" }, c: { power: "running", ip: "198.51.100.3" } };
 
 		// limits and breaker: reboot 1/day; two failures in a row stop it.
 		ap = fresh(); now = NOW; up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true }; await ap.tick();
