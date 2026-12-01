@@ -42,7 +42,9 @@ An address is four dotted numbers 0-255 that are not part of a longer dotted run
 1.7.0.0.1 or 17763.9487 do not count.
 
 Install (once per clone): git config core.hooksPath .githooks
-Audit every tracked file instead of the staged ones: .githooks/pre-commit --all
+Audit every tracked file instead of the staged ones: .githooks/pre-commit --all (each file as HEAD holds it, which
+is what a push sends, plus its staged and working-copy versions where they differ; a file deleted from the working
+copy is still audited as HEAD holds it)
 Check a commit message (as a document; for a commit-msg hook): .githooks/pre-commit --message <file>
 Self-test of every rule against synthetic fixtures (never the real site.conf): .githooks/pre-commit --selftest
 Bypass for one commit, only when the owner agrees: git commit --no-verify
@@ -262,6 +264,39 @@ def check_file(path: str, data: bytes, site: list[tuple[str, re.Pattern]], findi
         findings.extend(dict.fromkeys(found))   # drop the duplicates the second form repeats, keep the order
 
 
+def all_versions(root: str) -> list[tuple[str, list[tuple[str, bytes]]]]:
+    """--all: every path in HEAD or in the index, with each DISTINCT version of it: the HEAD blob, the staged blob
+    and the working copy (a version equal to one already listed is skipped; a deleted file has no working copy)."""
+    def blobs(*args: str) -> dict[str, str]:
+        # "<mode> blob <sha>\t<path>" records (ls-tree -r) or "<mode> <sha> <stage>\t<path>" (ls-files -s)
+        out: dict[str, str] = {}
+        for rec in filter(None, git(*args).decode().split("\0")):
+            meta, p = rec.split("\t", 1)
+            f = meta.split()
+            if args[0] == "ls-tree" and f[1] != "blob":
+                continue   # a submodule (commit) has no content here
+            out[p] = f[2] if args[0] == "ls-tree" else f[1]
+        return out
+    has_head = subprocess.run(["git", "rev-parse", "--verify", "-q", "HEAD"], capture_output=True).returncode == 0
+    head = blobs("ls-tree", "-r", "-z", "HEAD") if has_head else {}
+    index = blobs("ls-files", "-s", "-z")
+    result = []
+    for p in sorted(set(head) | set(index)):
+        versions: list[tuple[str, bytes]] = []
+        if p in head:
+            versions.append(("HEAD", git("cat-file", "blob", head[p])))
+        if p in index and index[p] != head.get(p):
+            versions.append(("index", git("cat-file", "blob", index[p])))
+        full = os.path.join(root, p)
+        if os.path.isfile(full) and not os.path.islink(full):
+            with open(full, "rb") as f:
+                wc = f.read()
+            if all(wc != d for _, d in versions):
+                versions.append(("working copy", wc))
+        result.append((p, versions))
+    return result
+
+
 def selftest() -> int:
     """--selftest: run every rule against synthetic fixtures and report PASS/FAIL per case (exit 0 = all pass).
 
@@ -382,19 +417,27 @@ def main() -> int:
         if findings:
             print("commit-msg: refused. Remove the addresses or site values from the message.", file=sys.stderr)
         return 1 if findings else 0
+    findings: list[str] = []
     if "--all" in sys.argv[1:]:
-        paths = git("ls-files", "-z").decode().split("\0")
-        read = lambda p: open(os.path.join(root, p), "rb").read() if os.path.isfile(os.path.join(root, p)) else b""
+        # Audit what a push would send (the files in HEAD) AND what the next commit could add (the index and the
+        # working copy). Before 2026-12-01 (finding E046) only the working copy was read, and a missing file as
+        # empty, so a value still in HEAD passed once the file was deleted or edited on disk.
+        for path, versions in all_versions(root):
+            if path == SITE_CONF:
+                findings.append(f"{path}: this site's addresses must never be committed (it is git-ignored on purpose)")
+                continue
+            for where, data in versions:
+                found: list[str] = []
+                check_file(path, data, site, found)
+                findings.extend(f if where == "HEAD" else f"{f} [in the {where}]" for f in found)
     else:
         # Staged files that the commit adds or changes (-z: NUL-separated, safe for any file name).
         paths = git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z").decode().split("\0")
-        read = lambda p: git("show", f":{p}")  # the staged blob, not the working copy
-    findings: list[str] = []
-    for path in filter(None, paths):
-        if path == SITE_CONF:
-            findings.append(f"{path}: this site's addresses must never be committed (it is git-ignored on purpose)")
-            continue
-        check_file(path, read(path), site, findings)
+        for path in filter(None, paths):
+            if path == SITE_CONF:
+                findings.append(f"{path}: this site's addresses must never be committed (it is git-ignored on purpose)")
+                continue
+            check_file(path, git("show", f":{path}"), site, findings)  # the staged blob, not the working copy
     if not findings:
         return 0
     print("pre-commit: refused. Addresses or site names found; they are kept out of git:", file=sys.stderr)
