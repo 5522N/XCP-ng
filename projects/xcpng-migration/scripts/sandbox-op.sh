@@ -39,7 +39,10 @@ case ",$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ')," in *,sandbox,*)
 case ",$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ')," in *,owner:$owner,*) ;; *) echo "FAIL $name is not tagged owner:$owner"; exit 1 ;; esac
 # A contained VM (vm-contain.sh / the guard) is frozen as evidence: read the tag HERE, at run time, because the plan
 # may have been approved before the containment (F08). Only the owner's explicit allow-contained lets it through.
-case ",$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ')," in
+tags=",$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' '),"
+# A failed read (empty tags) must not pass as "not contained": the tags just read must still show the sandbox tag.
+case $tags in *,sandbox,*) ;; *) echo "FAIL could not re-read the tags of $name"; exit 1 ;; esac
+case $tags in
   *,contained,*) [ "$allow" = allow-contained ] || { echo "FAIL $name is tagged contained (emergency stop): refused without the owner's allow-contained"; exit 1; }
                  echo "$name is contained: acting on the owner's allow-contained" ;;
 esac
