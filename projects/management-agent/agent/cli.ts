@@ -39,11 +39,12 @@ const token = () => (tokenCache ??= execFileSync("/usr/bin/security", ["find-gen
 // ---- encoding for the terminal (F03) ---------------------------------------------------------------------
 // C0 controls, DEL and the C1 range (U+0080-U+009F: U+009B is a one-character CSI on terminals that honour
 // C1), the Unicode line and paragraph separators (some pipe readers split lines on them) and the bidirectional
-// embedding/override/isolate controls (they reorder what is shown without changing the bytes).
-const LINE_UNSAFE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+// embedding/override/isolate controls and the bidi marks (they reorder what is shown without changing the bytes), and
+// the zero-width characters (U+200B-U+200D, U+2060-U+2064, U+FEFF: invisible text that a reader cannot see).
+const LINE_UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
 // The same set less LF and TAB: a multi-line answer keeps its line structure and indentation, CR does not
 // pass (it would let a line overwrite itself).
-const BLOCK_UNSAFE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+const BLOCK_UNSAFE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
 const escapeChar = (c: string) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
 /** A single-line record: no character in the result can start a new line or reach the terminal as a control. */
 export const oneLine = (s: unknown) => String(s ?? "").replace(LINE_UNSAFE, escapeChar);

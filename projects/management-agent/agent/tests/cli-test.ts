@@ -49,6 +49,9 @@ check("oneLine: ESC, BEL, BS, CR, LF, TAB, DEL, C1, U+2028 and a bidi override a
 	oneLine("a\u001b[2Kb\u0007\u0008\r\n\t\u007f\u009b\u2028\u202ez"));
 check("block: LF and TAB are kept, CR and ESC are escaped", block("one\r\n\ttwo\u001b[0m") === "one\\u000d\n\ttwo\\u001b[0m", block("one\r\n\ttwo\u001b[0m"));
 check("oneLine/block: ordinary text, accents and emoji pass unchanged", oneLine("Zoë's café → ok ✓") === "Zoë's café → ok ✓" && block("a\nb") === "a\nb");
+check("oneLine/block: bidi marks and zero-width characters are escaped too (review finding 4)",
+	["\u061c", "\u200b", "\u200d", "\u200e", "\u200f", "\u2060", "\u2064", "\ufeff"].every((c) => !oneLine(`a${c}b`).includes(c) && !block(`a${c}b`).includes(c)),
+	JSON.stringify(oneLine("a\u200eb\ufeff")));
 check("oneLine: undefined and null print as empty text", oneLine(undefined) === "" && oneLine(null) === "");
 
 // ---- 2. the formatters -------------------------------------------------------------------------------
