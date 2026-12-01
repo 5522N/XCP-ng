@@ -344,8 +344,12 @@ export function createGuard(d: GuardDeps) {
 				} else { incompleteRun = 0; samples.push(sample); }
 			} catch (e) { failed.push(`dom0 sample: ${why(e)}`); }
 			while (samples.length && samples[0].at < t - 16 * MIN) samples.shift();
+			// F12: agent-gw is asked for no more than the last 6 minutes: older events are thrown away below anyway, and
+			// after a long gap (broker stopped, Mac asleep, guard off) the whole backlog in one fetch can exceed the
+			// output cap or the time limit, fail, and then fail again on every tick because the cursor never moved.
+			const gwFloor = Math.floor(t / 1000) - 6 * 60;
 			try {
-				const since = st.gwSince;
+				const since = Math.max(st.gwSince, gwFloor);
 				const gwText = await d.gwLog(since);
 				// The gateway's own addresses are kept from the last good read: without them a scan of the gateway
 				// (G5) would be counted as private destinations (G1) while agent-gw cannot be read.
@@ -359,7 +363,11 @@ export function createGuard(d: GuardDeps) {
 				let newest = seenUpTo;
 				for (const e of gw) { if (e.at > seenUpTo) { events.push(e); if (e.at > newest) newest = e.at; } }
 				if (newest > seenUpTo) { st.gwLast = newest; st.gwSince = Math.floor(newest / 1000); }
-			} catch (e) { failed.push(`agent-gw: ${why(e)}`); }
+			} catch (e) {
+				failed.push(`agent-gw: ${why(e)}`);
+				// The cursor still moves forward to the floor, so a failure can never pin it in the past.
+				if (st.gwSince < gwFloor) st.gwSince = gwFloor;
+			}
 			while (events.length && events[0].at < t - 6 * MIN) events.shift();
 			const holds: Record<string, string> = readJson<any>(holdFile, { vms: {} }).vms ?? {};
 			const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));

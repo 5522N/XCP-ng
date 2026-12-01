@@ -221,5 +221,26 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		check("guard loop: a failed dom0 sample does not stop the gateway rules (G1 still contains)", contained.includes("sbx-a") && sD0.errors === 1 && /sample/.test(String(sD0.last_error)), JSON.stringify({ contained, errors: sD0.errors, last_error: sD0.last_error }));
 		check("guard loop: a tick with a failed source is not an observed tick", sD0.observed?.sandboxes === undefined || sD0.observed.sandboxes.ticks === 0, JSON.stringify(sD0.observed));
 		deps.dom0 = fullDom0; gwText = "";
+		// F12: the gateway step is bounded. After a long gap (broker stopped, Mac asleep) agent-gw is asked only for
+		// the last 6 minutes (older events are thrown away anyway), a failed fetch still moves the cursor to that
+		// floor, and a very large batch (400 000 lines; spreads over 125 000 elements used to throw) is processed.
+		rmSync(join(dir, "guard-state.json")); contained = []; notes = [];
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		writeFileSync(join(dir, "guard-state.json"), JSON.stringify({ findings: [], gwSince: Math.floor(now / 1000) - 3 * 3600, wouldAct: {}, nagged: {}, errors: 0, observed: {}, incompleteSamples: 0 }));
+		const asked: number[] = [];
+		deps.gwLog = async (since: number) => { asked.push(since); throw new Error("agent-gw: output over 32 MiB"); };
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		const floorSec = Math.floor(now / 1000) - 360;
+		const stF = JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8"));
+		check("guard loop: after a long gap agent-gw is asked for the last 6 minutes only", asked[0] === floorSec, `asked ${asked[0]}, floor ${floorSec}`);
+		check("guard loop: a failed gateway fetch still moves the cursor forward to that floor", stF.gwSince === floorSec, `gwSince ${stF.gwSince}`);
+		const big = Array.from({ length: 400_000 }, (_, i) => lan(Math.floor(now / 1000) - 200 + Math.floor(i / 4000), mac.a, "enX1", "10.99.0.100", "198.51.100.7", "TCP", 443, "allow")).join("\n");
+		const bigNewest = Math.floor(now / 1000) - 200 + 99;
+		deps.gwLog = async () => `ADDR|enX1|10.99.0.1\n${big}`;
+		now += 30_000; await g.tick();
+		const stB = JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8"));
+		check("guard loop: a 400 000-line gateway batch is processed (errors 0, cursor moved)", g.status().errors === 0 && stB.gwSince === bigNewest, `errors ${g.status().errors} ${g.status().last_error ?? ""}, gwSince ${stB.gwSince}`);
+		deps.gwLog = realGw;
 	} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
 }
