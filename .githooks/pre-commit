@@ -155,8 +155,11 @@ def text_of(path: str, data: bytes) -> str | None:
     if ext_of(lower) in ZIP_DOC_EXT:
         # An Office file is a zip of XML parts: search the text of every part (body, headers, footers, comments,
         # sheets, slides) AND the relationship parts (*.rels), which hold hyperlink targets (finding E045).
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            return "\n".join(decode(z.read(n)) for n in z.namelist() if n.endswith((".xml", ".rels")))
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                return "\n".join(decode(z.read(n)) for n in z.namelist() if n.endswith((".xml", ".rels")))
+        except zipfile.BadZipFile:
+            return None   # not a zip: unreadable, refused like an unreadable PDF (review finding 5: was a crash)
     if lower.endswith(".pdf"):
         try:
             r = subprocess.run(["pdftotext", "-q", "-", "-"], input=data, capture_output=True, check=True)
@@ -284,7 +287,8 @@ def check_file(path: str, data: bytes, site: list[tuple[str, re.Pattern]], findi
     if is_document(path):
         text = text_of(path, data)
         if text is None:
-            findings.append(f"{path}: cannot read this PDF (is pdftotext installed?), so it cannot be checked")
+            findings.append(f"{path}: cannot read this file (a PDF needs pdftotext; an Office file must be a zip), "
+                            f"so it cannot be checked")
             return
         check_document(path, text, site, findings)
         return
@@ -414,6 +418,9 @@ def selftest() -> int:
                  "word/_rels/document.xml.rels": f'<Relationship Target="http://{other}/"/>'}), True),
         ("E045 address in an .xlsx sheet", "docs/a.xlsx", office({"xl/sharedStrings.xml": f"<t>{other}</t>"}), True),
         ("E045 clean .docx allowed", "docs/a.docx", office({"word/document.xml": "<w:t>lab-a</w:t>"}), False),
+        # REVIEW-5: an Office name on a file that is not a zip is refused as unreadable, not a crash (--all goes on)
+        ("REVIEW-5 non-zip .xlsx refused as unreadable", "docs/a.xlsx", b"just text\n",
+         lambda got: bool(got) and "cannot read" in got[0]),
         ("E045 address in a UTF-16 document", "docs/a.txt", f"host {other}\n".encode("utf-16"), True),
         ("E045 address in UTF-16 code", "src/a.ps1", f"$h = '{other}'\n".encode("utf-16"), True),
         ("E045 clean UTF-16 code allowed", "src/a.ps1", "$h = 'x'\n".encode("utf-16"), False),
