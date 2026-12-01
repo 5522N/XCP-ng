@@ -4,7 +4,7 @@
 // object or pi-env's real RemoteExecutionEnv over a fake connection (so its time-limit unit is the real one). Nothing
 // here starts ssh against a real address or writes under /tmp/sbx or /data: the seams are createSandboxTools' deps.
 // Site values are test values only (10.99.0.0/16 and the RFC 5737 ranges), never this site's.
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -243,5 +243,6 @@ async function within(p: Promise<any>, ms: number) {
 
 //@@NEXT@@
 
+rmSync(scratch, { recursive: true, force: true }); // the stub ssh, the program and the known_hosts file
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

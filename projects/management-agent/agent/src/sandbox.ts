@@ -30,8 +30,9 @@ import { SITE } from "./site.ts";
 const GW = SITE.agw;                         // agent-gw on the LAN (site.conf, through up.sh)
 const DIR = "/tmp/sbx";                       // tmpfs: the private key never reaches the volume
 const KNOWN = "/data/ssh/known_hosts";        // sandbox host keys (by alias), kept across restarts
-/** Where the capped ssh program (below) is written at every start. Not /tmp/sbx: Docker mounts a Compose `tmpfs:`
- *  noexec by default, and pi-env must be able to execute this file. The volume's ssh folder is the agent's own (0700). */
+/** Where the capped ssh program (below) is written at every start. Not /tmp/sbx: as far as known (not checked in the
+ *  container), Docker mounts a Compose `tmpfs:` noexec by default, and pi-env must be able to execute this file. The
+ *  volume's ssh folder is the agent's own (0700). */
 const WRAPPER_DIR = "/data/ssh";
 /** Bytes of stdout, and separately of stderr, that one ONE-SHOT ssh command may return (pi-env's host-key scan,
  *  platform probe, daemon hash check and upload). Their honest answers are a few lines; pi-env keeps the whole
@@ -80,8 +81,10 @@ const OUT_MAX = 16_000;                       // characters of output kept (the 
  *  escaped, so they match only a dot. */
 const SBX_ADDR = new RegExp(`^${SITE.sbxPrefix.replaceAll(".", "\\.")}\\.\\d{1,3}\\.\\d{1,3}$`);
 
-/** Write the key, the gateway's host key and the ssh config. Returns undefined when no key is configured. */
-function setup(log: (m: string) => void): { key: string; config: string; wrapper: string } | undefined {
+/** Write the key, the gateway's host key, the capped ssh program and the ssh config. Returns undefined when no key is
+ *  configured, and a sentence saying why when the key is there but the capped ssh program cannot run (so neither the
+ *  log nor the tool's refusal sends the owner to the Keychain for a problem that is not the key). */
+function setup(log: (m: string) => void): { key: string; config: string; wrapper: string } | string | undefined {
 	let b64: string;
 	try { b64 = readFileSync(process.env.SANDBOX_SSH_KEY_FILE ?? "/run/secrets/sandbox_ssh_key", "utf8").trim(); } catch { return undefined; }
 	if (b64.length < 100) return undefined;
@@ -96,7 +99,7 @@ function setup(log: (m: string) => void): { key: string; config: string; wrapper
 	if (!gwLines.length) log("sandbox: AGW_HOST_KEY is empty: the jump hop will refuse agent-gw (StrictHostKeyChecking)");
 	writeFileSync(gwKnown, gwLines.join("\n") + "\n", { mode: 0o600 });
 	const wrapper = writeSshWrapper(WRAPPER_DIR);
-	if (!wrapper) { log(`sandbox: cannot execute the capped ssh program in ${WRAPPER_DIR} (bash missing or a noexec mount); sandbox_exec is unavailable`); return undefined; }
+	if (!wrapper) return `the capped ssh program cannot be written or executed in ${WRAPPER_DIR} (bash missing, a read-only folder or a noexec mount)`;
 	// The jump hop is explicit (ProxyCommand with -F none), so nothing else in any ssh config can change it.
 	writeFileSync(config, [
 		"# written by the agent at start (sandbox.ts): sandboxes on the agents-<owner> networks, through agent-gw's jump user",
@@ -134,8 +137,10 @@ export interface SandboxDeps {
 }
 
 export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, ownerOf: OwnerOf, deps: SandboxDeps = {}) {
-	const ssh = deps.ssh ?? setup(log);
-	log(ssh ? "sandbox: key and jump route ready" : "sandbox: no sandbox key mounted; sandbox_exec is unavailable");
+	const made = deps.ssh ?? setup(log);
+	const ssh = typeof made === "object" ? made : undefined;
+	const noProgram = typeof made === "string" ? made : undefined; // key present, capped ssh program unusable
+	log(ssh ? "sandbox: key and jump route ready" : noProgram ? `sandbox: ${noProgram}; sandbox_exec is unavailable` : "sandbox: no sandbox key mounted; sandbox_exec is unavailable");
 	const known = deps.knownHosts ?? KNOWN;
 	const newEnv = deps.newEnv ?? ((target: SshTarget, name: string) =>
 		new RemoteExecutionEnv({ connection: sshConnection(target).connection, id: `pi-env:${name}`, cwd: "/home/ops" }));
@@ -153,7 +158,7 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 	};
 
 	async function envFor(name: string, owner: string, signal?: AbortSignal): Promise<{ env: RemoteExecutionEnv; sb: any }> {
-		if (!ssh) throw new Error("no sandbox key is configured in the agent (Keychain item SANDBOX_SSH_KEY; run up.sh)");
+		if (!ssh) throw new Error(noProgram ?? "no sandbox key is configured in the agent (Keychain item SANDBOX_SSH_KEY; run up.sh)");
 		const sb: any = await brokerGet(cfg, `sandboxes/${encodeURIComponent(name)}`, signal);
 		// Per-owner isolation: only this conversation's owner's sandboxes (the same answer whether it exists or not
 		// would hide names better, but the list is the owner's own anyway; the refusal says why).
