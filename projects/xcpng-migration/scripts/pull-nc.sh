@@ -1,4 +1,9 @@
 #!/bin/zsh
+# OBSOLETE since 2026-11-29: written for the ESXi host that XCP-ng replaced; kept only as a record of the migration
+# (owner's decision: not deleted, not moved). site.conf's SITE_DOM0 now names the XCP-ng dom0, so it would aim ESXi
+# commands (firewall off, nc, vim-cmd) at the wrong system.
+# It refuses to start unless VMH000_RUN_OBSOLETE=1 is set (fix pass 2026-12-01, E125); this check runs before anything else.
+[[ ${VMH000_RUN_OBSOLETE-} == 1 ]] || { print -u2 "${0:t}: OBSOLETE (ESXi era, kept as a record); refusing to run. Set VMH000_RUN_OBSOLETE=1 only if you know why."; exit 2; }
 # pull-nc.sh: copy VM files from ESXi vmh000 to the Mac at disk speed.
 # Why: ESXi's sshd caps a stream at ~12 MB/s, while the disks read at ~150 MB/s.
 # Large flat VMDKs go over a raw TCP stream (ESXi `nc -l` serves the file, the Mac

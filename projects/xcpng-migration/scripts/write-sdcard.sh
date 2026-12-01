@@ -1,4 +1,9 @@
 #!/bin/zsh
+# OBSOLETE since 2026-11-29: written for the ESXi host that XCP-ng replaced; kept only as a record of the migration
+# (owner's decision: not deleted, not moved). site.conf's SITE_DOM0 now names the XCP-ng dom0, so it would aim a raw
+# device write at the wrong system.
+# It refuses to start unless VMH000_RUN_OBSOLETE=1 is set (fix pass 2026-12-01, E125); this check runs before anything else.
+[[ ${VMH000_RUN_OBSOLETE-} == 1 ]] || { print -u2 "${0:t}: OBSOLETE (ESXi era, kept as a record); refusing to run. Set VMH000_RUN_OBSOLETE=1 only if you know why."; exit 2; }
 # write-sdcard.sh: write the used part of the SD card's partition-1 FAT32 image to the card in the
 # ESXi host, at partition 1's offset (1 MiB = sector 2048; ESXi refuses writes to the partition
 # node itself), then read the same range back and compare SHA-256. Log: ~/VMs/xcpng-iso/sdwrite.log

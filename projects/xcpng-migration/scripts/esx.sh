@@ -1,4 +1,8 @@
 #!/bin/zsh
+# OBSOLETE since 2026-11-29: written for the ESXi host that XCP-ng replaced; kept only as a record of the migration
+# (owner's decision: not deleted, not moved). It drove a terminal of the Orca app that no longer exists.
+# It refuses to start unless VMH000_RUN_OBSOLETE=1 is set (fix pass 2026-12-01, E125); this check runs before anything else.
+[[ ${VMH000_RUN_OBSOLETE-} == 1 ]] || { print -u2 "${0:t}: OBSOLETE (ESXi era, kept as a record); refusing to run. Set VMH000_RUN_OBSOLETE=1 only if you know why."; exit 2; }
 # esx.sh: send one read-only command line to the ESXi SSH terminal in Orca,
 # wait for the prompt to come back, and print only the new output.
 # Usage: esx.sh "<command>" [wait-seconds]
