@@ -855,7 +855,10 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 
 const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/passkeys$/, () => ({ rp_id: RP_ID, origin: ORIGIN, credentials: wa.list() })],
-	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: BROKER_PHASE, writes: "plans approved by passkey only" })],
+	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: BROKER_PHASE, writes: "plans approved by passkey only",
+		// H26 (plans E004): when the plan poll (settling finished jobs every 5 s) last succeeded and its last error, so a
+		// stuck poll is visible without reading the broker log. null before the plans are loaded.
+		plans_poll: plans ? plans.pollHealth() : null })],
 	[/^\/v1\/vms$/, () => vms()],
 	[new RegExp(`^/v1/vms/${VM_NAME}$`), (_q, m) => vmDetail(vmNameParam(m[1]))],
 	[/^\/v1\/host$/, () => host()],
@@ -1106,6 +1109,9 @@ async function selftest(): Promise<number> {
 		const ping = await get("/v1/ping");
 		let phase: unknown; try { phase = JSON.parse(ping.text).phase; } catch {}
 		check("H18: /v1/ping reports the phase the broker is built to (8)", ping.status === 200 && phase === 8, `phase ${phase}`);
+		// H26 (plans E004): the plan poll's health (last success, last error) is visible on a status route.
+		let poll: unknown; try { poll = JSON.parse(ping.text).plans_poll; } catch {}
+		check("H26: /v1/ping shows the plan poll's health (plans_poll)", !!poll && typeof poll === "object", JSON.stringify(poll) ?? "missing");
 	}
 	check("read-only: POST refused", (await fetch(`http://127.0.0.1:${port}/v1/vms`, { method: "POST", headers: { authorization: `Bearer ${token}` } })).status === 405);
 	for (const p of ROUTE_PATHS) {
