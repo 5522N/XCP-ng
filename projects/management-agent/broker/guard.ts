@@ -367,7 +367,7 @@ export function createGuard(d: GuardDeps) {
 		}
 	};
 	const samples: HostSample[] = [];
-	const events: GwEvent[] = [];
+	let events: GwEvent[] = [];
 	let inv: Inventory = { vms: {}, macs: {} }, invAt = 0;
 	let running = false;
 	let incompleteRun = 0; // incomplete host samples in a row (in memory): the owner is told at the fourth
@@ -550,7 +550,8 @@ export function createGuard(d: GuardDeps) {
 				// moment the release was SEEN also threw away the behaviour after the release that revealed it, which can
 				// be minutes of it. Findings saved before this field existed fall back to contained_at (the Mac's clock).
 				const macs = new Set(Object.entries(inv.macs).filter(([, v]) => v === u).map(([m]) => m));
-				for (let i = events.length - 1; i >= 0; i--) if (events[i].mac && macs.has(events[i].mac!) && events[i].at <= evCut) events.splice(i, 1);
+				// One pass (REVIEW-6): splicing inside a loop over tens of thousands of events was quadratic.
+				events = events.filter((e) => !(e.mac && macs.has(e.mac) && e.at <= evCut));
 				// The host samples are NOT edited: they are shared by every VM, and without this VM's rows its earlier
 				// writes would still be in the SR's growth while counting as nobody's, so G3 would blame whoever wrote a
 				// little. Instead its own G2/G3 hits are ignored until those rules' windows lie wholly after the PAUSE
