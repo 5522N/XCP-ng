@@ -555,10 +555,18 @@ function vmNameParam(raw: string): string {
 const PASSKEY_FILE = process.env.PASSKEY_FILE ?? join(STATE_DIR, "passkeys.json");
 let wa = createWebAuthn(PASSKEY_FILE);
 let logToLogMd = true; // the self-test turns this off
+/** The day heading and the text that logmd() hands to log-append.py for one entry (pure, for the self-test). */
+export function logmdEntry(text: string, now = new Date()): { day: string; input: string } {
+	// One call is one paragraph (F07): every run of control characters and Unicode line or paragraph separators becomes
+	// one space, so text from a caller (a plan's deny reason, a VM name, guest evidence) can never end the entry, start a
+	// "## day" heading or add an entry of its own. No call site builds a multi-line entry on purpose.
+	const oneLine = text.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ");
+	return { day: new Date().toISOString().slice(0, 10), input: `**${new Date().toTimeString().slice(0, 5)} ${oneLine}` };
+}
 async function logmd(text: string) {
 	if (!logToLogMd) return;
-	await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), join(PROJECT, "LOG.md"), new Date().toISOString().slice(0, 10)],
-		{ input: `**${new Date().toTimeString().slice(0, 5)} ${text}` });
+	const { day, input } = logmdEntry(text);
+	await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), join(PROJECT, "LOG.md"), day], { input });
 }
 const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) => {
 	let s = ""; req.on("data", (c) => { s += c; if (s.length > 64_000) reject(new VerbError(413, "body too large")); });
@@ -990,6 +998,17 @@ async function selftest(): Promise<number> {
 	const sample = "# Log\n\nintro\n\n## 2026-11-29\n\n**a** one\n\n**b** two\n\n### Hashes\n\n| x | y |\n\n## 2026-11-30\n\n**c** three\nmore\n";
 	const got = recentEntries(sample, 2);
 	check("log entries skip reference sub-sections", got.length === 2 && got[0].text === "**b** two" && got[1].text === "**c** three\nmore" && got[1].day === "2026-11-30");
+	{
+		// F07: one logmd() call must be one LOG.md entry. A deny reason with line breaks and a heading used to add stand-alone
+		// entries under a day of the caller's choice (log-append.py writes its input as it is).
+		const forged = "Plan denied** `p-abc`: Start lab-a (a\n\n## 2099-01-01\n\n**00:00 X** y\u2028## 2099-01-02\u2029**00:01 Z** w\r\n\r\n## 2099-01-03). Nothing was changed.";
+		const e = logmdEntry(forged);
+		const doc = `# Log\n\n## ${e.day}\n\n**09:00 earlier** entry\n\n${e.input}\n`;
+		const after = recentEntries(doc, 10);
+		const oneLine = !/[\u0000-\u001f\u007f\u0085\u2028\u2029]/.test(e.input);
+		check("F07: one logmd() call is one LOG.md entry (no line breaks or headings from caller text)", after.length === 2 && after.every((x) => x.day === e.day) && oneLine,
+			`${after.length} entries, days ${[...new Set(after.map((x) => x.day))].join(" ")}`);
+	}
 	// 4. Passkeys with a SOFTWARE key against a SCRATCH store (never the live passkeys.json).
 	//    (Function scope, not a block: section 5 approves plans with the same software key.)
 		const scratch = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-${process.pid}.json`));
