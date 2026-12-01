@@ -5,7 +5,10 @@
 # - XCPNG_ROOT_PASSWORD comes from the Keychain (secrets.sh). If it is missing, a 40-character one is
 #   generated and stored there (never printed).
 # - The password is hashed with `openssl passwd -6 -stdin` (SHA-512 crypt), fed on stdin, so it
-#   never appears on a command line. Only the hash goes into the rendered file.
+#   never appears on a command line. Only the hash goes into the rendered file. Homebrew's OpenSSL by its full path
+#   (as new-vm.sh does): the system openssl is LibreSSL, which has no -6, and from PATH it produced an EMPTY hash
+#   that was written and reported with exit 0 (E126). A hash that is not SHA-512 crypt now stops the script before
+#   anything is written, and a failed structural check removes the file and exits 1.
 # - Output: ~/VMs/xcpng-iso/serve/vmh000-answerfile.xml (mode 600, outside git). The script prints
 #   only the file path and a structural check, never the hash.
 set -u
@@ -22,17 +25,22 @@ if ! secret_load XCPNG_ROOT_PASSWORD 2>/dev/null; then
   secret_new | secret_put XCPNG_ROOT_PASSWORD && secret_load XCPNG_ROOT_PASSWORD || exit 1
   echo "generated a new XCPNG_ROOT_PASSWORD and saved it in the Keychain"
 fi
-hash=$(print -rn -- "$XCPNG_ROOT_PASSWORD" | openssl passwd -6 -stdin)
+OPENSSL=/opt/homebrew/bin/openssl
+hash=$(print -rn -- "$XCPNG_ROOT_PASSWORD" | $OPENSSL passwd -6 -stdin 2>/dev/null)
+[[ $hash == '$6$'* ]] || { echo "FAILED: password hash (needs OpenSSL with passwd -6 at $OPENSSL); nothing written"; exit 1; }
 umask 077
 print -r -- "$filled" | sed -e "s|__PRIMARY_DISK__|$disk|" -e "s|__ROOT_HASH__|$hash|" > $out
 chmod 600 $out
 # Structural check without showing the hash: well-formed XML, placeholders gone, hash shape right.
-python3 - "$out" <<'PY'
+python3 - "$out" <<'PY' || { \rm -f -- $out; echo "FAILED: structural check; $out removed"; exit 1; }
 import sys, xml.etree.ElementTree as ET
 t = ET.parse(sys.argv[1]).getroot()
 pw = t.find("root-password").text or ""
 print("rendered:", sys.argv[1])
 print("primary-disk:", t.find("primary-disk").text)
-print("root hash looks like SHA-512 crypt:", pw.startswith("$6$") and len(pw) > 90)
-print("placeholders left:", "__" in open(sys.argv[1]).read())
+hash_ok = pw.startswith("$6$") and len(pw) > 90
+left = "__" in open(sys.argv[1]).read()
+print("root hash looks like SHA-512 crypt:", hash_ok)
+print("placeholders left:", left)
+sys.exit(0 if hash_ok and not left else 1)   # E126: a bad file must not look like success
 PY
