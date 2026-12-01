@@ -275,6 +275,8 @@ const mcp = createMcp({
 		if (!sub) throw new HttpError(404, "no such submission");
 		const record: any = await sub.status(context);
 		const conv = await harness.conversation(posInt(record.conversationId, "conversation id") as any, context);
+		// Same check as the HTTP route (E058): without it settle() failed on the missing conversation with a TypeError.
+		if (!conv) throw new HttpError(404, "submission's conversation not found");
 		return settle(conv, sub, waitS);
 	},
 	status: async () => {
