@@ -755,7 +755,14 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			console.log(`${new Date().toISOString()} ${req.method} ${url ? scrub(url.pathname) : "(target not parsed)"} ${status} ${Date.now() - t0}ms`);
 		}
 	}));
-	return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
+	// E096: a failed listen (EADDRINUSE) emitted 'error' with no listener, an uncaught exception. Now it rejects the start,
+	// so the caller decides (main's top-level await still ends the process: launchd restarts it, as before), and a
+	// later server error is logged instead of ending the process.
+	server.on("error", (e: any) => console.error(`${new Date().toISOString()} server error: ${scrub(String(e?.code ?? e))}`));
+	return new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(port, host, () => { server.off("error", reject); resolve(server); });
+	});
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -862,6 +869,9 @@ async function selftest(): Promise<number> {
 		const late = await fetch(`http://127.0.0.1:${sp}/late-throw`).then((r) => r.text()).then(() => "complete", () => "cut off");
 		const next = await fetch(`http://127.0.0.1:${sp}/next`).then((r) => r.text(), () => "");
 		check("F02: a handler that throws after its headers went out ends only that response; the next is served", late === "cut off" && next === "ok", `${late}, next ${next || "no answer"}`);
+		// E096: a port already in use is a rejected start, not an uncaught 'error' event that ends the process.
+		const clash = await startServer(token, sp).then((s) => { s.close(); return "started"; }, (e: any) => `refused: ${e?.code ?? e}`);
+		check("E096: starting on a port in use rejects the start (no uncaught server error)", clash.startsWith("refused"), clash);
 		scratch.close();
 	}
 	server.close();
