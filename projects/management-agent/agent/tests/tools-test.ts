@@ -164,5 +164,21 @@ const uiDeps = (h: any, conv: any) => ({ harness: h, context: {}, broker: { url:
 	check("E070: a code that is not base64url is not copied into the redirect", r3.status === 302 && r3.headers.location === "http://localhost:8470/login", JSON.stringify(r3.headers.location));
 }
 
+{
+	// E071: a throw after the stream's 200 headers are sent must not escape (main.ts would call writeHead again and
+	// the process would exit on the unhandled rejection).
+	for (const where of ["entries", "watch"]) {
+		const conv = {
+			entries: async () => { if (where === "entries") throw new Error("storage hiccup"); return { items: [] }; },
+			watch: async () => { throw new Error("watch failed"); },
+		};
+		const ui = createUi(uiDeps(fakeHarness(), conv) as any);
+		const req = fakeReq("GET"), res = fakeRes();
+		let outcome = "resolved";
+		try { await ui.handleAuthed(req, res, new URL("http://agent/api/conversations/lab/stream")); } catch (e: any) { outcome = `threw: ${e?.message}`; }
+		check(`E071: a failing conv.${where}() after the headers are sent is handled in the route`, outcome === "resolved" && res.status === 200 && (res.ended || res.destroyed), outcome);
+	}
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
