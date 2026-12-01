@@ -365,5 +365,21 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const r5 = outcome(() => lw.verifyAssertion({ ...assertWith(k1, lw.assertionOptions("assert-test").publicKey.challenge), id: ed.credId.toString("base64url") }, "assert-test"));
 			check("E107: an unusable key already in the store gives a refusal (400) at approval, never an approval", r5 === "refused", r5);
 		}
+		// The invariant every change above keeps: a plan that needs the owner is approved only by a passkey assertion signed
+		// for exactly that plan, and no caller can make an internal (autopilot) plan or an rb_* verb.
+		{
+			const { pp, signFor, w } = world(root, "inv", { label: "policy (PHASE7.md S5: sandbox within quota)" });
+			const a = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "inv-1" });
+			const b = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "inv-2" });
+			check("invariant: a start proposal waits for the owner, even when the only passkey's label imitates a policy", a.status === "pending" && (await status(() => pp.execute(a.id))) === "409" && w.xo.length === 0);
+			check("invariant: no assertion, or one signed for another plan, does not approve", (await status(() => pp.approve(a.id, undefined))) === "passkey"
+				&& (await status(() => pp.approve(a.id, signFor(b.id)))) === "passkey" && pp.get(a.id).status === "pending");
+			check("invariant: a caller cannot propose an rb_* verb, and createInternal refuses a caller verb",
+				(await status(() => pp.create({ verb: "rb_start", args: { vm: "lab-off" }, key: "inv-3" }))) === "400"
+				&& (await status(() => pp.createInternal("vm_start", { vm: "lab-off" }, "x", "autopilot-inv", "policy"))) === "400");
+			const ok = await pp.approve(a.id, signFor(a.id));
+			check("invariant: the owner's assertion for this plan approves it (via passkey) and it runs once", ok.status === "approved" && (ok.decision as any)?.via === "passkey"
+				&& (await pp.execute(a.id)).status === "done" && w.xo.join() === "vms/u-off/actions/start?sync=true");
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
