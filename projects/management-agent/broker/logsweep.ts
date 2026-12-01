@@ -52,8 +52,12 @@ export function parseJournal(out: string): { lines: JournalLine[]; bad: number; 
 		const us = Number(o?.__REALTIME_TIMESTAMP);
 		const prio = Number(o?.PRIORITY);
 		if (typeof msg !== "string" || !msg.trim() || !Number.isFinite(us) || !Number.isInteger(prio)) { bad++; continue; }
+		// A finite number can still lie outside the range of a Date (about 8.64e18 microseconds either way), and then
+		// toISOString() throws RangeError: one such record from one guest failed the whole sweep for every guest (F04).
+		const when = new Date(Math.floor(us / 1000));
+		if (Number.isNaN(when.getTime())) { bad++; continue; }
 		lines.push({
-			t: new Date(Math.floor(us / 1000)).toISOString(),
+			t: when.toISOString(),
 			prio: Math.min(Math.max(prio, 0), 7),
 			unit: String(o?._SYSTEMD_UNIT ?? o?.SYSLOG_IDENTIFIER ?? "").slice(0, 80),
 			msg: msg.replace(/\s+/g, " ").trim().slice(0, SWEEP_MAX_MSG),
@@ -73,6 +77,12 @@ export function logsweepSelftest(check: (name: string, ok: boolean, detail?: str
 	check("logsweep: a long message is cut to SWEEP_MAX_MSG", long.lines[0].msg.length === SWEEP_MAX_MSG);
 	const many = parseJournal(Array.from({ length: SWEEP_MAX_LINES + 1 }, () => rec({})).join("\n"));
 	check("logsweep: more than SWEEP_MAX_LINES is flagged truncated", many.truncated && many.lines.length === SWEEP_MAX_LINES);
+	// F04: a finite timestamp beyond the range of a Date (about 8.64e18 microseconds either way) once threw RangeError in
+	// toISOString(), which failed the whole sweep for every guest; it must be one bad record, nothing thrown.
+	let odd: ReturnType<typeof parseJournal> | undefined, oddErr = "";
+	try { odd = parseJournal([rec({ __REALTIME_TIMESTAMP: "8650000000000000000" }), rec({ __REALTIME_TIMESTAMP: "-1e30" }), rec({ __REALTIME_TIMESTAMP: "8640000000000000000" }), rec({})].join("\n")); }
+	catch (e: any) { oddErr = String(e?.message ?? e); }
+	check("logsweep: a timestamp outside the Date range is a bad record, never thrown", !!odd && odd.bad === 2 && odd.lines.length === 2, oddErr || JSON.stringify(odd));
 	const k = (msg: string) => ({ t: "x", prio: 4, unit: "kernel", msg });
 	const gw = dropGuardLines("agent-gw", [k("IPv4: martian source 192.0.2.1 from 10.99.0.5, on dev enX2"), k("ll header: 00000000: 02 00"), k("EXT4-fs error")]);
 	check("logsweep: agent-gw's martian lines are left to the guard; other kernel lines kept; other VMs untouched",
