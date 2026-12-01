@@ -21,7 +21,7 @@ set -u
 here=${0:A:h}
 source $here/site.sh || exit 1
 DOM0=(ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0)
-cmd=${1:?usage: agents-net.sh ensure <owner> | list}
+cmd=${1:?usage: agents-net.sh ensure <owner> | remove <owner> | list}
 die() { echo "AGENTS_NET_FAILED: $*"; exit 1; }
 
 list() {
