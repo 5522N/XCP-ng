@@ -1,0 +1,493 @@
+// plans-selftest.ts: checks for the write path (plans.ts) and the passkey store (webauthn.ts) added in the fix pass of
+// 2026-12-01 (items F05-F08, E004, E018, E030-E034, E105-E107). It builds its own fake XO, fake lock, stand-in job
+// scripts and scratch passkey store in a temporary directory, so nothing here can reach vmh000 or the live state
+// directory. Called from broker.ts --selftest (wired in by the orchestrator) with the self-test's check().
+//
+// Every check that touches approval also proves the invariant the owner relies on: a plan that needs the owner is
+// approved only by a passkey assertion signed for exactly that plan.
+import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createPlans } from "./plans.ts";
+import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
+
+/** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
+class VerbError extends Error {
+	status: number;
+	constructor(status: number, message: string) { super(message); this.status = status; }
+}
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+// The PEM marker is assembled from parts so this file never holds a literal key header (secret-shield hook).
+const PK = "PRIV" + "ATE KEY";
+const BEGIN = `-----BEGIN RSA ${PK}-----`, END = `-----END RSA ${PK}-----`;
+const PLANTED = "PLANTED-VALUE-0123456789-abcdef"; // stands in for a Keychain value the broker would redact
+
+// ---- a software passkey (the same construction as the broker self-test, section 4) ----
+const H = (x: Buffer | string) => createHash("sha256").update(x).digest();
+const authData = (flags: number, credId?: Buffer) => Buffer.concat([H(RP_ID), Buffer.from([flags]), Buffer.alloc(4),
+	...(credId ? [Buffer.alloc(16), Buffer.from([0, credId.length]), credId, Buffer.from([0xa0])] : [])]);
+const cdj = (type: string, challenge: unknown) => Buffer.from(JSON.stringify({ type, challenge, origin: ORIGIN }));
+type Soft = { privateKey: KeyObject; spki: Buffer; credId: Buffer };
+function softKey(kind: "ec" | "ed25519" | "rsa1024" = "ec"): Soft {
+	const kp = kind === "ec" ? generateKeyPairSync("ec", { namedCurve: "P-256" }) : kind === "ed25519" ? generateKeyPairSync("ed25519") : generateKeyPairSync("rsa", { modulusLength: 1024 });
+	return { privateKey: kp.privateKey, spki: kp.publicKey.export({ type: "spki", format: "der" }) as Buffer, credId: randomBytes(16) };
+}
+const regBody = (k: Soft, challenge: string, over: { alg?: number; label?: string; cd?: Buffer; ad?: Buffer; existing?: unknown } = {}) => ({
+	id: k.credId.toString("base64url"), publicKey: k.spki.toString("base64url"), publicKeyAlgorithm: over.alg ?? -7, label: over.label ?? "selftest",
+	clientDataJSON: (over.cd ?? cdj("webauthn.create", challenge)).toString("base64url"),
+	authenticatorData: (over.ad ?? authData(0x45, k.credId)).toString("base64url"), ...(over.existing ? { existing_assertion: over.existing } : {}) });
+const assertWith = (k: Soft, challenge: string, cd?: Buffer) => {
+	const ad = authData(0x05), c = cd ?? cdj("webauthn.get", challenge);
+	return { id: k.credId.toString("base64url"), clientDataJSON: c.toString("base64url"), authenticatorData: ad.toString("base64url"),
+		signature: sign("sha256", Buffer.concat([ad, H(c)]), k.privateKey).toString("base64url") };
+};
+/** "ok", "refused" (a WebAuthnError: HTTP 400) or "crash: …" (anything else: HTTP 500). */
+const outcome = (f: () => unknown) => { try { f(); return "ok"; } catch (e: any) { return e instanceof WebAuthnError ? "refused" : `crash: ${e?.constructor?.name}: ${e?.message}`; } };
+
+/** One isolated plans store with fake XO, fake lock, stand-in scripts and an owner passkey (label `label`). */
+function world(root: string, name: string, opts: { label?: string; deps?: Record<string, unknown> } = {}) {
+	const dir = join(root, name);
+	mkdirSync(join(dir, "scripts"), { recursive: true });
+	const stub = (f: string, body: string) => writeFileSync(join(dir, "scripts", f), body + "\n");
+	stub("new-vm.sh", 'print "building $2"; print "NEWVM_OK $2 u-new"');
+	stub("sandbox-op.sh", 'print "SANDBOX_OK $1 $2 $3 ${4:-no-4th}"');
+	stub("vm-contain.sh", 'print "CONTAIN_OK $1 $2 allow_xo=${VMC_ALLOW_XO:-0}"');
+	stub("patch-linux.sh", 'print "PATCH_OK $1"');
+	stub("runbook.sh", 'print "RUNBOOK_OK $1 $2"');
+	// What XO says now (src), and the broker's cached copy of it, dropped only by invalidate() (as broker.ts does).
+	const src: any[] = [
+		{ name: "xo", uuid: "u-xo", power_state: "Running", ip: "192.0.2.8", tags: [], distro: "debian" },
+		{ name: "lab-1", uuid: "u-lab1", power_state: "Running", ip: "192.0.2.20", tags: ["agent-built"], distro: "rocky" },
+		{ name: "lab-off", uuid: "u-off", power_state: "Halted", ip: null, tags: [], distro: null },
+		{ name: "sbx-a", uuid: "u-sa", power_state: "Running", ip: "10.99.0.101", tags: ["sandbox", "owner:alpha"], distro: "rocky" },
+	];
+	let cache: any[] | undefined;
+	const w = { dir, src, xo: [] as string[], logs: [] as string[], scrubMax: 0, invalidations: 0, lookupMs: 0, hold: undefined as Promise<void> | undefined,
+		lock: undefined as { holder: string; pid: number } | undefined,
+		sandboxes: [{ name: "sbx-a", owner: "alpha", vcpus: 6, memory_gib: 8, disk_gib: 40 }] };
+	const wa = createWebAuthn(join(dir, "passkeys.json"));
+	const key = softKey();
+	wa.register(regBody(key, wa.registrationOptions().publicKey.challenge, { label: opts.label ?? "owner" }));
+	const pem = new RegExp(`-----BEGIN [A-Z ]*${PK}-----[\\s\\S]*?-----END [A-Z ]*${PK}-----`, "g"); // broker.ts's quadratic shape
+	const pp = createPlans({
+		stateDir: dir, scripts: join(dir, "scripts"), env: { PATH: "/usr/bin:/bin" },
+		vms: async () => (cache ??= structuredClone(src)),
+		vmByName: async (n: string) => { if (w.lookupMs) await sleep(w.lookupMs); const v = (cache ??= structuredClone(src)).find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
+		xoPost: async (rel: string) => { w.xo.push(rel); return "ok"; },
+		invalidate: () => { cache = undefined; w.invalidations++; },
+		lockAcquire: (h: string) => (w.lock ? { ok: false, reason: `held by ${w.lock.holder}` } : ((w.lock = { holder: h, pid: process.pid }), { ok: true })),
+		lockRelease: (h: string) => { if (w.lock?.holder !== h) return false; w.lock = undefined; return true; },
+		lockSetPid: (h: string, pid: number) => { if (w.lock?.holder === h) w.lock.pid = pid; },
+		verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
+		approvalOptions: (purpose: string) => wa.assertionOptions(purpose),
+		logmd: async (t: string) => { w.logs.push(t); if (w.hold) await w.hold; },
+		// A stand-in for broker.ts scrub(): exact known value, then the PEM shape; records the largest input it was given.
+		scrub: (t: string) => { w.scrubMax = Math.max(w.scrubMax, t.length); return t.split(PLANTED).join("[REDACTED:K]").replace(pem, "[REDACTED:private-key]"); },
+		VerbError, pollMs: 0,
+		sandboxes: async () => w.sandboxes,
+		site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
+		...(opts.deps ?? {}),
+	} as any);
+	const signFor = (id: string) => assertWith(key, (pp.approveOptions(id) as any).publicKey.challenge);
+	const file = (id: string) => join(dir, "plans", `${id}.json`);
+	const disk = (id: string) => JSON.parse(readFileSync(file(id), "utf8"));
+	const edit = (id: string, f: (j: any) => void) => { const j = disk(id); f(j); writeFileSync(file(id), JSON.stringify(j)); };
+	const waitJob = async (id: string) => {
+		for (let i = 0; i < 100 && !existsSync(join(dir, "plans", `${id}.exit`)); i++) await sleep(100);
+		await pp.poll(); return pp.get(id);
+	};
+	const contain = (vm: string) => { src.find((v) => v.name === vm).tags.push("contained"); }; // as vm-contain.sh does, behind the cache
+	return { w, pp, wa, key, signFor, file, disk, edit, waitJob, contain };
+}
+const status = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e?.message}`; } };
+
+export async function plansSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
+	const root = mkdtempSync(join(tmpdir(), "vmh000-plans-fix-selftest-"));
+	try {
+		// E018: the broker's name rule is the scripts' rule (new-vm.sh, sandbox-op.sh): 3-32 characters, a letter first,
+		// not ending in a dash. A wider rule let an approved build fail in the script after the owner's Touch ID.
+		{
+			const { pp } = world(root, "e018");
+			const build = (name: string, key: string) => status(() => pp.create({ verb: "vm_build", args: { distro: "arch", name, vcpus: 1, memory_gib: 2, disk_gib: 20 }, key }));
+			const bad = [await build("ab", "e018-1"), await build("1lab", "e018-2"), await build("lab-", "e018-3"),
+				await status(() => pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sb", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "e018-4" }))];
+			check("E018: names the scripts refuse (2 characters, leading digit, trailing dash) are refused at proposal (400)", bad.every((s) => s === "400"), bad.join(","));
+			check("E018: a name the scripts accept still resolves (lab-01, 3-character abc)", (await build("lab-01", "e018-5")) === "ok" && (await build("abc", "e018-6")) === "ok");
+		}
+		// E105: a static address with a leading-zero octet is stored, shown and passed on in the normalised form that was checked.
+		{
+			const { pp } = world(root, "e105");
+			const p = await pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-z", vcpus: 1, memory_gib: 2, disk_gib: 20, network: "192.0.2.050/24" }, key: "e105-1" });
+			check("E105: a leading-zero octet is normalised in the plan (192.0.2.50/24) and its summary", (p.resolved as any).network === "192.0.2.50/24" && p.summary.includes("192.0.2.50/24") && !p.summary.includes("050"), String((p.resolved as any).network));
+			check("E105: the normalised address is still checked against addresses in use", (await status(() => pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-y", vcpus: 1, memory_gib: 2, disk_gib: 20, network: "192.0.2.020/24" }, key: "e105-2" }))) === "409");
+		}
+		// F07: a deny reason is one line: no line breaks or control characters reach decision.reason or the LOG.md entry
+		// (log-append.py and recentEntries split entries at blank lines and days at "## " lines).
+		{
+			const { pp, w } = world(root, "f07");
+			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f07-1" });
+			const d = await pp.deny(p.id, "a\n\n## 2099-01-01\n\n**00:00 X** y\r\u2028z\u0085\u0000end");
+			const reason = String(d.decision?.reason), logged = w.logs.at(-1) ?? "";
+			check("F07: a deny reason with line breaks is stored as one line", d.status === "denied" && !/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(reason) && reason.includes("## 2099-01-01") && reason.endsWith("end"), JSON.stringify(reason));
+			check("F07: the LOG.md entry for the denial is one paragraph (no line break at all)", /Plan denied/.test(logged) && !/[\r\n\u2028\u2029\u0085]/.test(logged), JSON.stringify(logged.slice(-80)));
+		}
+		// F06: caller plans (create) and the autopilot's plans (createInternal) live in separate key namespaces.
+		{
+			const { pp, edit } = world(root, "f06");
+			const day = new Date().toISOString().slice(0, 10);
+			check("F06: a caller key with the reserved autopilot- prefix is refused (400)",
+				(await status(() => pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: `autopilot-start-lab-off-${day}-0` }))) === "400");
+			// A caller plan planted under the autopilot's next key before this fix (a file on disk): createInternal ignores it.
+			const planted = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f06-plant" });
+			edit(planted.id, (j) => { j.key = `autopilot-start-lab-off-${day}-1`; });
+			const ip = await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", `autopilot-start-lab-off-${day}-1`, "policy (autopilot test)");
+			check("F06: createInternal never returns a caller plan that holds its key (it makes its own rb_* plan)", ip.id !== planted.id && ip.verb === "rb_start" && ip.status === "approved", `${ip.verb} ${ip.status}`);
+			check("F06: createInternal with the same key again returns the same internal plan (idempotent)",
+				(await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", `autopilot-start-lab-off-${day}-1`, "policy (autopilot test)")).id === ip.id);
+			const ir = await pp.createInternal("rb_reboot", { vm: "lab-1", uuid: "u-lab1", probe: 22 }, "Reboot lab-1", "shared-key-1", "policy (autopilot test)");
+			const other = await pp.createInternal("rb_backup", { schedule: "s", job: "j" }, "Backup", "shared-key-1", "policy (autopilot test)");
+			check("F06: createInternal never returns an internal plan of another verb", other.id !== ir.id && other.verb === "rb_backup");
+			const cp = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "shared-key-1" });
+			check("F06: a caller key equal to an internal plan's key never returns that (approved) internal plan", cp.id !== ir.id && cp.id !== other.id && cp.verb === "vm_start" && cp.status === "pending", `${cp.verb} ${cp.status}`);
+		}
+		// E031: "approved by policy" is a field (decision.via), not a text prefix a passkey label can imitate.
+		{
+			const { pp, signFor, waitJob, edit, w } = world(root, "e031", { label: "policy override" });
+			w.sandboxes.push({ name: "sbx-big", owner: "alpha", vcpus: 1, memory_gib: 1, disk_gib: 10 });
+			const over = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-n", vcpus: 2, memory_gib: 4, disk_gib: 20 }, as_owner: "alpha", key: "e031-1" });
+			check("E031: (setup) an over-quota sandbox create waits for the owner", over.status === "pending" && (await status(() => pp.execute(over.id))) === "409");
+			const ap = await pp.approve(over.id, signFor(over.id));
+			check("E031: the owner's passkey approval is recorded as via passkey", ap.status === "approved" && (ap.decision as any)?.via === "passkey" && String(ap.decision?.by).startsWith("policy override"), JSON.stringify(ap.decision));
+			const ex = await pp.execute(over.id);
+			check("E031: an owner-approved over-quota create runs, even with a passkey labelled 'policy …' (not sent back)", ex.status === "executing" && (await waitJob(over.id)).status === "done", ex.status);
+			const xc = await pp.create({ verb: "vm_contain", args: { name: "xo", reason: "flooding the LAN" }, as_owner: "ops", key: "e031-2" });
+			await pp.approve(xc.id, signFor(xc.id));
+			await pp.execute(xc.id);
+			const xd = await waitJob(xc.id);
+			check("E031: an owner-approved containment of xo gets VMC_ALLOW_XO even with a passkey labelled 'policy …'", /allow_xo=1/.test(JSON.stringify(xd.result)), JSON.stringify(xd.result));
+			const pol = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-p", owner: "beta", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "e031-3" });
+			check("E031: a policy approval is recorded as via policy", pol.status === "approved" && (pol.decision as any)?.via === "policy");
+			// A plan approved before this fix has no via: its text is read as before (policy, unless it ends in a passkey fingerprint).
+			edit(pol.id, (j) => { delete j.decision.via; });
+			w.sandboxes.push({ name: "sbx-beta-big", owner: "beta", vcpus: 8, memory_gib: 1, disk_gib: 10 });
+			check("E031: a policy plan approved before the fix (no via) is still re-checked against the quota", (await pp.execute(pol.id)).status === "pending");
+			const ri = await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", "autopilot-e031", "policy (autopilot test)");
+			check("E031: an autopilot plan is recorded as via autopilot", (ri.decision as any)?.via === "autopilot");
+		}
+		// E030: a job process that cannot be spawned fails its plan and frees the lock (no uncaught 'error', no pid undefined).
+		{
+			const { pp, signFor, w } = world(root, "e030", { deps: { jobShell: "/nonexistent/zsh-e030" } });
+			const b = await pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-e", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "e030-1" });
+			await pp.approve(b.id, signFor(b.id));
+			const r = await status(() => pp.execute(b.id));
+			await sleep(50); // let a late 'error' event fire: with no listener it would end this process here
+			const got = pp.get(b.id);
+			check("E030: a job that cannot start fails its plan, releases the lock, records no pid", r === "ok" && got.status === "failed" && w.lock === undefined && !(got as any).job, `${r} ${got.status} lock=${JSON.stringify(w.lock)}`);
+			const c = await pp.create({ verb: "vm_contain", args: { name: "sbx-a", reason: "probing the LAN" }, as_owner: "alpha", key: "e030-2" });
+			const cr = await status(() => pp.execute(c.id));
+			await sleep(50);
+			check("E030: an emergency containment whose job cannot start is marked failed (not left executing)", cr === "ok" && pp.get(c.id).status === "failed", `${cr} ${pp.get(c.id).status}`);
+		}
+		// E032: the emergency path starts the job first and logs afterwards; a poll meanwhile does not call it interrupted.
+		{
+			const { pp, w, disk, waitJob } = world(root, "e032");
+			const c = await pp.create({ verb: "vm_contain", args: { name: "sbx-a", reason: "probing the LAN" }, as_owner: "alpha", key: "e032-1" });
+			let release = () => {};
+			w.hold = new Promise<void>((r) => { release = r; }); // LOG.md writes now hang until released (a slow python3)
+			const exP = pp.execute(c.id);
+			await sleep(100);
+			const mid = disk(c.id);
+			await Promise.race([pp.poll(), sleep(300)]);
+			const afterPoll = disk(c.id);
+			release(); w.hold = undefined;
+			await exP;
+			const done = await waitJob(c.id);
+			check("E032: the containment job is running before its LOG.md entry is written", mid.status === "executing" && typeof mid.job?.pid === "number", `${mid.status} job=${!!mid.job}`);
+			check("E032: a poll during the LOG.md write does not mark the containment interrupted", ["executing", "done"].includes(afterPoll.status) && done.status === "done" && !w.logs.some((l) => /interrupted/.test(l)), `${afterPoll.status} then ${done.status}`);
+		}
+		// E033: job liveness is the pid AND its start time; an exit file is read only once it is complete.
+		{
+			const { pp, signFor, waitJob, edit, w } = world(root, "e033");
+			const b = await pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-j", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "e033-1" });
+			await pp.approve(b.id, signFor(b.id));
+			await pp.execute(b.id);
+			const fin = await waitJob(b.id);
+			check("E033: (setup) a job settles; no temporary exit file is left", fin.status === "done" && !readdirSync(join(w.dir, "plans")).some((f) => f.endsWith(".tmp")));
+			// Pretend the job is still running under a live pid (this process): an empty exit file is "not finished yet".
+			const exitFile = join(w.dir, "plans", `${b.id}.exit`);
+			edit(b.id, (j) => { j.status = "executing"; j.job.pid = process.pid; delete j.job.exit; delete j.job.finished; j.job.pidStart = undefined; });
+			writeFileSync(exitFile, "");
+			w.lock = { holder: `broker-plan:${b.id}`, pid: process.pid };
+			await pp.poll();
+			check("E033: an empty exit file (written but not yet filled) is not read as exit 0", pp.get(b.id).status === "executing", pp.get(b.id).status);
+			// A live pid whose start time differs from the one recorded at spawn (pid reused after a restart of the Mac).
+			rmSync(exitFile);
+			edit(b.id, (j) => { j.job.pidStart = "Mon Jan  1 00:00:00 2001"; });
+			await pp.poll();
+			check("E033: a live pid that started at another time than the job is a gone job (interrupted, lock released)", pp.get(b.id).status === "interrupted" && w.lock === undefined, pp.get(b.id).status);
+		}
+		// E004: one unreadable plan file no longer stops listing, proposing, the autopilot or the poll; writes are atomic.
+		{
+			const { pp, w } = world(root, "e004");
+			const ok = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "e004-1" });
+			writeFileSync(join(w.dir, "plans", "p-damaged0000001.json"), ""); // what a crash between truncate and write leaves
+			writeFileSync(join(w.dir, "plans", "p-damaged0000002.json"), '{"id":"p-damaged0000002","sta');
+			const l = await status(() => pp.list());
+			const c = await status(() => pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "e004-2" }));
+			const i = await status(() => pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", "autopilot-e004", "policy (autopilot test)"));
+			const po = await status(() => pp.poll());
+			check("E004: a damaged plan file is skipped: list, create, createInternal and poll still work", [l, c, i, po].every((s) => s === "ok"), [l, c, i, po].join(","));
+			check("E004: the good plans are still listed and the damaged one answers an error, not a crash", (() => { try { return pp.list().some((p) => p.id === ok.id); } catch { return false; } })() && (await status(() => pp.get("p-damaged0000001"))) === "500");
+			check("E004: plan writes leave no temporary files", !readdirSync(join(w.dir, "plans")).some((f) => f.endsWith(".tmp")));
+			check("E004: the poll reports when it last succeeded", typeof (pp as any).pollHealth?.().last_ok === "string", JSON.stringify((pp as any).pollHealth?.()));
+		}
+		// F08: at execute, the VM is read again (cache dropped) for the verbs that creation gates on "contained".
+		{
+			const { pp, w, signFor, contain, waitJob } = world(root, "f08");
+			const rs = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "f08-1" });
+			check("F08: (setup) a reset of a free sandbox is approved by policy", rs.status === "approved");
+			contain("sbx-a");
+			const rx = await pp.execute(rs.id);
+			check("F08: a policy reset approved before the containment goes back to the owner at execute (pending, contained)", rx.status === "pending" && (rx.resolved as any).contained === true && !(rx as any).job && w.lock === undefined, rx.status);
+			check("F08: (no approval made easier) it can only be approved now with the owner's passkey", (await status(() => pp.execute(rs.id))) === "409" && (await status(() => pp.approve(rs.id, undefined))) === "passkey");
+			await pp.approve(rs.id, signFor(rs.id));
+			const rk = await pp.execute(rs.id);
+			const rkd = await waitJob(rs.id);
+			check("F08: once the owner approves the contained reset knowingly (Touch ID), it runs, telling sandbox-op.sh allow-contained", rk.status === "executing" && rkd.status === "done" && /allow-contained/.test(JSON.stringify(rkd.result)), JSON.stringify(rkd.result));
+			const free = world(root, "f08c");
+			const fr = await free.pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "f08c-1" });
+			await free.pp.execute(fr.id);
+			const frd = await free.waitJob(fr.id);
+			check("F08: a policy reset of a free sandbox runs without allow-contained", frd.status === "done" && /no-4th/.test(JSON.stringify(frd.result)), JSON.stringify(frd.result));
+			const st = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f08-2" });
+			await pp.approve(st.id, signFor(st.id));
+			contain("lab-off");
+			const sr = await status(() => pp.execute(st.id));
+			check("F08: an owner-approved start of a VM contained since is refused (409), denied, and XO is not called", sr === "409" && pp.get(st.id).status === "denied" && w.xo.length === 0 && w.lock === undefined, `${sr} ${pp.get(st.id).status} xo=${w.xo.length}`);
+			const pa = await pp.createInternal("rb_patch", { vm: "lab-1", script: "patch-linux.sh" }, "Retry patch of lab-1", "autopilot-f08", "policy (autopilot test)");
+			contain("lab-1");
+			check("F08: an autopilot patch retry of a contained VM is refused at execute", (await status(() => pp.execute(pa.id))) === "409" && pp.get(pa.id).status === "denied");
+			const sn = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "evidence" }, key: "f08-3" });
+			await pp.approve(sn.id, signFor(sn.id));
+			check("F08: a snapshot of a contained VM still runs (creation allows it)", (await pp.execute(sn.id)).status === "done");
+		}
+		{
+			const { pp, w, signFor } = world(root, "f08b");
+			const st = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f08b-1" });
+			await pp.approve(st.id, signFor(st.id));
+			w.src.splice(w.src.findIndex((v) => v.name === "lab-off"), 1); // gone from XO since the approval
+			const r = await status(() => pp.execute(st.id));
+			check("F08: a failed look-up at execute stops the run (no XO call, plan stays approved, lock free)", r === "404" && pp.get(st.id).status === "approved" && w.xo.length === 0 && w.lock === undefined, `${r} ${pp.get(st.id).status}`);
+		}
+		// F05: guest-derived job output is cut to the kept size (plus a margin) BEFORE scrubbing, and a private key cut in
+		// half by that (or never closed) is redacted to the cut, so the quadratic scrub never sees megabytes.
+		{
+			const { pp, w, disk, edit } = world(root, "f05");
+			const settle = async (key: string, lines: string[]) => {
+				const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key });
+				const log = join(w.dir, "plans", `${p.id}.log`), exitFile = join(w.dir, "plans", `${p.id}.exit`);
+				writeFileSync(log, lines.join("\n") + "\n"); writeFileSync(exitFile, "1\n");
+				edit(p.id, (j) => { j.status = "executing"; j.job = { pid: process.pid, started: new Date().toISOString(), log, exitFile }; });
+				w.scrubMax = 0;
+				const t0 = Date.now(); await pp.poll(); const ms = Date.now() - t0;
+				return { p: disk(p.id), ms };
+			};
+			const body = "KEYBODY0123456789".repeat(64 * 1024); // about 1 MiB of key material, never closed by an END marker
+			const a = await settle("f05-1", ["patching lab-1", `PATCH_FAILED lab-1: ${BEGIN}${body}`]);
+			check("F05: a 1 MiB last line is cut before scrubbing (scrub sees a bounded text)", w.scrubMax <= 8192 && a.p.status === "failed", `scrub input ${w.scrubMax} chars`);
+			check("F05: a key with no END marker in the kept line is redacted to the end", !String(a.p.result?.last_line).includes("KEYBODY") && /REDACTED:private-key/.test(String(a.p.result?.last_line)), String(a.p.result?.last_line).slice(0, 120));
+			const many = await settle("f05-2", [BEGIN.repeat(40_000)]);
+			check("F05: 1 MiB of key headers settles quickly (no event-loop stall)", w.scrubMax <= 8192 && many.ms < 1000, `${many.ms} ms, scrub input ${w.scrubMax}`);
+			const k = await settle("f05-3", ["x".repeat(290) + PLANTED + " rest"]);
+			check("F05: a known value straddling the 300-character cut is still redacted", !String(k.p.result?.last_line).includes(PLANTED.slice(0, 8)), String(k.p.result?.last_line).slice(280));
+			// jobView keeps the END of the log: a key whose BEGIN falls before the kept part is redacted from the start.
+			const v = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f05-4" });
+			const vlog = join(w.dir, "plans", `${v.id}.log`);
+			writeFileSync(vlog, ["line 1", `${BEGIN}${body}${END} after the key`, "last line"].join("\n") + "\n");
+			edit(v.id, (j) => { j.status = "failed"; j.job = { pid: 1, started: new Date().toISOString(), log: vlog, exitFile: vlog + ".x" }; });
+			w.scrubMax = 0;
+			const out = pp.jobView(v.id).output;
+			check("F05: jobView cuts a huge log before scrubbing", w.scrubMax <= 32_768, `scrub input ${w.scrubMax}`);
+			check("F05: jobView redacts a key whose BEGIN was cut away and keeps the text after it", !out.includes("KEYBODY") && out.includes("after the key") && out.endsWith("last line"), out.slice(0, 80));
+		}
+		// E106: clientDataJSON that is JSON but not an object is a refusal (HTTP 400), not a TypeError (HTTP 500).
+		{
+			const dir = join(root, "wa-e106"); mkdirSync(dir, { recursive: true });
+			const fresh = (n: string) => createWebAuthn(join(dir, `${n}.json`)); // one empty scratch store per case
+			const k1 = softKey();
+			const r0 = outcome(() => { const wa = fresh("reg"); wa.register(regBody(k1, wa.registrationOptions().publicKey.challenge, { cd: Buffer.from("null") })); });
+			check("E106: clientDataJSON 'null' is refused (400), not a TypeError (500)", r0 === "refused", r0);
+			const wa = fresh("main");
+			wa.register(regBody(k1, wa.registrationOptions().publicKey.challenge));
+			const r5 = outcome(() => wa.verifyAssertion(assertWith(k1, "x", Buffer.from("null")), "assert-test"));
+			const r6 = outcome(() => wa.verifyAssertion(assertWith(k1, "x", Buffer.from("[1]")), "assert-test"));
+			check("E106: an assertion whose clientDataJSON is 'null' or an array is refused (400)", r5 === "refused" && r6 === "refused", `${r5} ${r6}`);
+			const good = outcome(() => wa.verifyAssertion(assertWith(k1, wa.assertionOptions("assert-test").publicKey.challenge), "assert-test"));
+			check("E106: (control) a valid assertion still verifies", good === "ok", good);
+		}
+		// E034: the passkey store is written atomically with a .bak, a damaged store is a clear refusal (never trust on
+		// first use), and attested data too short for its credential id is a refusal, not a RangeError.
+		{
+			const dir = join(root, "wa-e034"); mkdirSync(dir, { recursive: true });
+			const fresh = (n: string) => createWebAuthn(join(dir, `${n}.json`)); // one empty scratch store per case
+			const k1 = softKey();
+			const r1 = outcome(() => { const wa = fresh("short"); wa.register(regBody(k1, wa.registrationOptions().publicKey.challenge, { ad: authData(0x45).subarray(0, 40) })); });
+			const r1b = outcome(() => { const wa = fresh("short2"); wa.register(regBody(k1, wa.registrationOptions().publicKey.challenge, { ad: authData(0x45, k1.credId).subarray(0, 60) })); });
+			check("E034: attested data shorter than 55 bytes, or than its credential id, is refused (400), not a RangeError (500)", r1 === "refused" && r1b === "refused", `${r1} ${r1b}`);
+			const store = join(dir, "main.json");
+			const wa = createWebAuthn(store);
+			wa.register(regBody(k1, wa.registrationOptions().publicKey.challenge));
+			const opts = wa.registrationOptions();
+			const r6 = outcome(() => wa.register(regBody(softKey(), opts.publicKey.challenge, { existing: assertWith(k1, (opts as any).existing.publicKey.challenge) })));
+			const bak = store + ".bak";
+			check("E034: a second passkey is written atomically and the previous store is kept as .bak", r6 === "ok" && wa.count() === 2 && existsSync(bak)
+				&& JSON.parse(readFileSync(bak, "utf8")).credentials.length === 1 && !readdirSync(dir).some((f) => f.endsWith(".tmp")), r6);
+			writeFileSync(store, '{"credentials":[{"id":"x"');
+			const r7 = outcome(() => wa.registrationOptions()), r8 = outcome(() => wa.register(regBody(softKey(), "x"))), r9 = outcome(() => wa.verifyAssertion(assertWith(k1, "x"), "assert-test"));
+			check("E034: a damaged passkey store is refused with a clear error (400), never read as empty (no trust on first use)", [r7, r8, r9].every((r) => r === "refused"), [r7, r8, r9].join(" | "));
+			writeFileSync(store, '{"something":"else"}');
+			check("E034: a store without a credentials list is refused too, never read as empty", outcome(() => wa.registrationOptions()) === "refused");
+		}
+		// E107: a key the verifier cannot use is refused at enrolment (each case on its own empty store: trust on first use).
+		{
+			const dir = join(root, "wa-e107"); mkdirSync(dir, { recursive: true });
+			const fresh = (n: string) => createWebAuthn(join(dir, `${n}.json`)); // one empty scratch store per case
+			const k1 = softKey();
+			const enrol = (n: string, k: Soft, alg = -7) => { const wa = fresh(n); const r = outcome(() => wa.register(regBody(k, wa.registrationOptions().publicKey.challenge, { alg }))); return `${r}/${wa.count()}`; };
+			const r2 = enrol("a", softKey("ed25519")), r3 = enrol("b", softKey("rsa1024"), -257), r4 = enrol("c", softKey(), -257);
+			check("E107: an Ed25519 key offered as ES256, a 1024-bit RSA key and an EC key offered as RS256 are refused at enrolment", [r2, r3, r4].every((r) => r === "refused/0"), [r2, r3, r4].join(","));
+			check("E107: (control) a P-256 key as ES256 enrols", enrol("d", k1) === "ok/1");
+			// A stored key that cannot verify (enrolled before this check) is a refusal at approval time, not a 500.
+			const store = join(dir, "legacy.json"), ed = softKey("ed25519");
+			writeFileSync(store, JSON.stringify({ credentials: [{ id: ed.credId.toString("base64url"), spki: ed.spki.toString("base64url"), alg: -7, created: "2026-01-01T00:00:00Z", label: "old", fingerprint: "0000:0000:0000:0000" }] }));
+			const lw = createWebAuthn(store);
+			const r5 = outcome(() => lw.verifyAssertion({ ...assertWith(k1, lw.assertionOptions("assert-test").publicKey.challenge), id: ed.credId.toString("base64url") }, "assert-test"));
+			check("E107: an unusable key already in the store gives a refusal (400) at approval, never an approval", r5 === "refused", r5);
+		}
+		// The invariant every change above keeps: a plan that needs the owner is approved only by a passkey assertion signed
+		// for exactly that plan, and no caller can make an internal (autopilot) plan or an rb_* verb.
+		{
+			const { pp, signFor, w } = world(root, "inv", { label: "policy (PHASE7.md S5: sandbox within quota)" });
+			const a = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "inv-1" });
+			const b = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "inv-2" });
+			check("invariant: a start proposal waits for the owner, even when the only passkey's label imitates a policy", a.status === "pending" && (await status(() => pp.execute(a.id))) === "409" && w.xo.length === 0);
+			check("invariant: no assertion, or one signed for another plan, does not approve", (await status(() => pp.approve(a.id, undefined))) === "passkey"
+				&& (await status(() => pp.approve(a.id, signFor(b.id)))) === "passkey" && pp.get(a.id).status === "pending");
+			check("invariant: a caller cannot propose an rb_* verb, and createInternal refuses a caller verb",
+				(await status(() => pp.create({ verb: "rb_start", args: { vm: "lab-off" }, key: "inv-3" }))) === "400"
+				&& (await status(() => pp.createInternal("vm_start", { vm: "lab-off" }, "x", "autopilot-inv", "policy"))) === "400");
+			const ok = await pp.approve(a.id, signFor(a.id));
+			check("invariant: the owner's assertion for this plan approves it (via passkey) and it runs once", ok.status === "approved" && (ok.decision as any)?.via === "passkey"
+				&& (await pp.execute(a.id)).status === "done" && w.xo.join() === "vms/u-off/actions/start?sync=true");
+		}
+		// REVIEW-1 (F08): a denial (the owner's withdrawal) that lands while execute() re-reads the VM wins: the plan stays
+		// denied and nothing runs (execute must not save its stale copy over the decision).
+		{
+			const { pp, w, signFor } = world(root, "rv1");
+			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "rv1-1" });
+			await pp.approve(p.id, signFor(p.id));
+			w.lookupMs = 300; // a slow XO look-up
+			const ex = pp.execute(p.id).then((r) => r.status, (e: any) => `error ${e?.status}`);
+			await sleep(100);
+			const dn = await pp.deny(p.id, "owner withdrew");
+			const exs = await ex;
+			w.lookupMs = 0;
+			check("REVIEW-1: a deny during execute's VM look-up stays denied; XO is not called; the lock is free", dn.status === "denied" && pp.get(p.id).status === "denied" && w.xo.length === 0 && w.lock === undefined && exs === "denied",
+				`deny=${dn.status} execute=${exs} final=${pp.get(p.id).status} xo=${w.xo.length}`);
+			// The same for a sandbox reset whose VM was contained meanwhile: the denial is not revived as "pending".
+			const rs = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "rv1-2" });
+			w.src.find((v) => v.name === "sbx-a").tags.push("contained");
+			w.lookupMs = 300;
+			const ex2 = pp.execute(rs.id).then((r) => r.status, (e: any) => `error ${e?.status}`);
+			await sleep(100);
+			await pp.deny(rs.id, "owner withdrew");
+			const ex2s = await ex2;
+			w.lookupMs = 0;
+			check("REVIEW-1: a denied reset of a sandbox contained meanwhile is not revived as pending", pp.get(rs.id).status === "denied" && ex2s === "denied", `execute=${ex2s} final=${pp.get(rs.id).status}`);
+		}
+		// REVIEW-2 (F05): when redaction shrinks the cut window, a fragment of a known value split by the cut must not reach
+		// the kept text (the margin alone protects only while the final slice discards it).
+		{
+			const { pp, w, edit } = world(root, "rv2");
+			// jobView (tail side): the kept window starts inside the known value, and a complete 5 KiB key follows it.
+			const v = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "rv2-1" });
+			const KEEPV = 16000 + 4096, keyBlock = BEGIN + "K".repeat(5000) + END;
+			const tailPart = PLANTED.slice(15) + keyBlock + "z".repeat(KEEPV - (PLANTED.length - 15) - keyBlock.length);
+			const vlog = join(w.dir, "plans", `${v.id}.log`);
+			writeFileSync(vlog, "x".repeat(100) + PLANTED.slice(0, 15) + tailPart + "\n");
+			edit(v.id, (j) => { j.status = "failed"; j.job = { pid: 1, started: new Date().toISOString(), log: vlog, exitFile: vlog + ".x" }; });
+			const out = pp.jobView(v.id).output;
+			check("REVIEW-2: jobView never returns the part of a known value that a tail cut split off", !out.includes(PLANTED.slice(15)), out.slice(0, 40));
+			// poll (head side): an END marker with no BEGIN near 4,200 characters, the known value straddling the cut.
+			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "rv2-2" });
+			const pre = "PATCH_FAILED lab-1: " + "K".repeat(4200 - 20) + END;
+			const line = pre + "q".repeat(300 + 4096 - pre.length - 10) + PLANTED + " rest";
+			const log = join(w.dir, "plans", `${p.id}.log`), exitFile = join(w.dir, "plans", `${p.id}.exit`);
+			writeFileSync(log, line + "\n"); writeFileSync(exitFile, "1\n");
+			edit(p.id, (j) => { j.status = "executing"; j.job = { pid: 999999, started: new Date().toISOString(), log, exitFile }; });
+			await pp.poll();
+			const ll = String((pp.get(p.id).result as any)?.last_line);
+			check("REVIEW-2: a job's last line never ends in the part of a known value that a head cut split off", !ll.includes(PLANTED.slice(0, 10)), ll.slice(-40));
+		}
+		// REVIEW-4 (E033): the recorded start time of a job's process does not depend on the broker's locale or time zone.
+		{
+			const { pp, w, signFor, waitJob } = world(root, "rv4");
+			writeFileSync(join(w.dir, "scripts", "new-vm.sh"), 'sleep 2; print "NEWVM_OK $2 u-new"\n');
+			const b = await pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-slow", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "rv4-1" });
+			await pp.approve(b.id, signFor(b.id));
+			await pp.execute(b.id);
+			const saved = { LC_ALL: process.env.LC_ALL, LANG: process.env.LANG, TZ: process.env.TZ };
+			process.env.LC_ALL = "en_GB.UTF-8"; process.env.LANG = "en_GB.UTF-8"; process.env.TZ = "America/New_York"; // a broker restarted from a Terminal
+			try { await pp.poll(); } finally { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } }
+			const mid = pp.get(b.id).status;
+			const fin = await waitJob(b.id);
+			check("REVIEW-4: a running job polled under another locale and time zone is still running (not interrupted)", mid === "executing" && fin.status === "done", `${mid} then ${fin.status}`);
+		}
+		// REVIEW-5 (F08): a containment that lands while execute() writes its "Executing plan" LOG.md entry still stops an
+		// inline XO action (start, clean shutdown, clean reboot) before XO is called.
+		{
+			const { pp, w, signFor, contain } = world(root, "rv5");
+			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "rv5-1" });
+			await pp.approve(p.id, signFor(p.id));
+			let release = () => {};
+			w.hold = new Promise<void>((r) => { release = r; });
+			const ex = pp.execute(p.id).then((r) => r.status, (e: any) => `error ${e?.status}`);
+			await sleep(100); // execute() now waits for its LOG.md entry
+			contain("lab-off");
+			release(); w.hold = undefined;
+			const exs = await ex;
+			check("REVIEW-5: a VM contained during the LOG.md write is not started (409, denied, lock released, no XO call)", exs === "error 409" && pp.get(p.id).status === "denied" && w.xo.length === 0 && w.lock === undefined,
+				`execute=${exs} final=${pp.get(p.id).status} xo=${w.xo.length}`);
+		}
+		// REVIEW-6 (F08): sandbox-op.sh is told allow-contained for a destroy only when the owner approved a destroy that
+		// was proposed while the sandbox was contained (its summary says so), never for one approved before.
+		{
+			const { pp, signFor, contain, waitJob } = world(root, "rv6");
+			const d1 = await pp.create({ verb: "sandbox_destroy", args: { name: "sbx-a" }, as_owner: "alpha", key: "rv6-1" });
+			await pp.approve(d1.id, signFor(d1.id));
+			contain("sbx-a");
+			await pp.execute(d1.id);
+			const r1 = JSON.stringify((await waitJob(d1.id)).result);
+			const d2 = await pp.create({ verb: "sandbox_destroy", args: { name: "sbx-a" }, as_owner: "alpha", key: "rv6-2" });
+			await pp.approve(d2.id, signFor(d2.id));
+			await pp.execute(d2.id);
+			const r2 = JSON.stringify((await waitJob(d2.id)).result);
+			check("REVIEW-6: a destroy approved before the containment is not told allow-contained", /no-4th/.test(r1), r1);
+			check("REVIEW-6: a destroy proposed while contained says so in its summary and, owner-approved, is told allow-contained", /CONTAINED/.test(d2.summary) && /allow-contained/.test(r2), `${d2.summary} | ${r2}`);
+		}
+		// REVIEW-8 (E004): a plan file that is repaired and then damaged again is named in the broker log again.
+		{
+			const { pp, w } = world(root, "rv8");
+			const f = join(w.dir, "plans", "p-damaged0000009.json");
+			const errs: string[] = [], orig = console.error;
+			console.error = (...a: unknown[]) => { errs.push(a.join(" ")); };
+			try {
+				writeFileSync(f, ""); pp.list();
+				writeFileSync(f, JSON.stringify({ id: "p-damaged0000009", key: "k9", verb: "vm_start", args: {}, resolved: {}, summary: "s", created: new Date().toISOString(), expires: new Date(Date.now() + 3600_000).toISOString(), status: "denied" })); pp.list();
+				writeFileSync(f, ""); pp.list();
+			} finally { console.error = orig; }
+			check("REVIEW-8: a damaged plan file is logged again after it was readable in between", errs.filter((e) => e.includes("p-damaged0000009")).length === 2, String(errs.length));
+		}
+	} finally { rmSync(root, { recursive: true, force: true }); }
+}

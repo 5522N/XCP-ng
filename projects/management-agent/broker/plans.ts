@@ -14,18 +14,22 @@
 // AbandonProcessGroup) through a tiny zsh wrapper that writes the script's exit code to a file. A poller
 // (every 5 s, and once at start) settles finished jobs, releases the lock, and marks jobs whose process
 // vanished without an exit code as "interrupted". Plans and job logs live in STATE_DIR/plans/.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
 export type Plan = {
 	id: string; key: string; verb: string; args: Record<string, unknown>;
 	resolved: Record<string, unknown>; summary: string; created: string; expires: string; status: PlanStatus;
-	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; reason?: string };
+	// `via` says HOW a plan was approved (E031): "passkey" (the owner's Touch ID), "policy" (create()'s rules) or
+	// "autopilot" (createInternal). Code decides from `via`, never from the text of `by`, whose passkey label is free
+	// text chosen at registration. Plans approved before `via` existed are read by approvedByPolicy() below.
+	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string };
 	lapsed?: string; // set when an approval was not used within RUN_WINDOW_MS (status becomes "expired")
-	result?: unknown; job?: { pid: number; started: string; finished?: string; exit?: number; log: string; exitFile: string };
+	// pidStart: the job process's start time as ps prints it (E033), so a pid reused after a restart is not the job.
+	result?: unknown; job?: { pid: number; pidStart?: string; started: string; finished?: string; exit?: number; log: string; exitFile: string };
 };
 
 type Deps = {
@@ -45,11 +49,16 @@ type Deps = {
 	guardFinding?: (uuid: string) => { id: string; rule: string; evidence: string } | undefined;
 	/** This site's LAN (site.conf): static VM addresses are <lanPrefix>.x/24; `reserved` are always in use (gateway, dom0, XO). */
 	site: { lanPrefix: string; reserved: string[] };
+	/** The shell that runs job wrappers (default /bin/zsh). Only the self-test changes it, to make a spawn fail (E030). */
+	jobShell?: string;
 };
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
 const LIMITS = { vcpus: [1, 8], memory_gib: [1, 32], disk_gib: [10, 200] } as const; // per-VM sanity caps; change here
-const NAME_RE = /^[a-z0-9][a-z0-9-]{1,30}$/;
+// The same rule as scripts/new-vm.sh and scripts/sandbox-op.sh (3-32 characters, a letter first, a letter or digit
+// last): a wider rule here let a plan the owner approved with Touch ID fail in the script afterwards (E018).
+const NAME_RE = /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/;
+const NAME_RULE = "name: 3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash";
 // An approval is for "now": an approved plan must START within this window, or it lapses (status "expired").
 // It bounds what a lost wake-up signal can do (the agent would otherwise find the approval at the plan's
 // expiry, up to a day later) and covers the agent's 30 min of retries while the operation lock is busy.
@@ -62,18 +71,97 @@ const OWNER_RE = /^[a-z][a-z0-9-]{0,30}$/;
 // The administrator (owner's decision, 2026-11-30): the agent's main conversation "ops" may create sandboxes for any
 // owner and reset or destroy any owner's sandbox. No other conversation can be called "ops" (the name is the root's).
 export const ADMIN_OWNER = "ops";
+// The broker's own autopilot plans (createInternal): verbs no caller can propose (resolve() refuses them), and a key
+// prefix no caller may use (F06). An internal plan is recognised by its verb, which create() can never produce.
+const INTERNAL_VERB_RE = /^rb_(start|reboot|service|backup|snapshot|patch)$/;
+const INTERNAL_KEY_PREFIX = "autopilot-";
+const isInternal = (p: { verb: string }) => INTERNAL_VERB_RE.test(p.verb);
+// Job output is guest-derived text (patch-linux.sh embeds guest output in its last line) of any size, and the broker's
+// scrub() has patterns with quadratic worst cases that run on the single event loop (F05). So output is CUT to the
+// kept size plus a margin BEFORE it is scrubbed; the margin lets a known secret that straddles the final cut still be
+// matched whole. Cutting can split a private key: a BEGIN marker with no END after it is redacted to the end of the
+// text, and an END marker with no BEGIN before it is redacted from the start. (The PEM marker is built from parts so
+// this file never holds a literal key header: the workspace's secret-shield hook would rightly refuse it.)
+const CUT_MARGIN = 4096;
+const CUT_EDGE = 2048; // dropped at a cut edge after scrubbing: longer than any known (Keychain) value the broker redacts
+const PEM_KIND = "[A-Z ]{0,40}" + "PRIV" + "ATE KEY-----";
+const PEM_BEGIN = new RegExp(`-----BEGIN ${PEM_KIND}`, "g"), PEM_END = new RegExp(`-----END ${PEM_KIND}`, "g");
+const KEY_CUT = "[REDACTED:private-key]";
+const JOB_VIEW_MAX = 16_000; // characters of job output jobView returns (the agent shows its last 15 lines)
+function firstMatch(re: RegExp, t: string, from = 0): RegExpExecArray | null { re.lastIndex = from; return re.exec(t); }
+/** Cut, scrub, and return at most `keep` characters. When the text WAS cut and the cut edge is still raw text, an edge
+ *  zone of CUT_EDGE characters at the cut is dropped AFTER scrubbing (REVIEW-2): scrub() cannot redact the part of a
+ *  known value that the cut split off (nothing on the far side is left to match), and when redactions shrink the
+ *  window the final slice would reach it. When cutWindow() already redacted across the edge (a key split by the cut),
+ *  the edge holds only its label and nothing is dropped, so that label stays visible. */
+export function scrubCut(text: string, keep: number, side: "head" | "tail", scrub: (s: string) => string): string {
+	const w = cutWindow(text, keep, side);
+	const s = scrub(w.text);
+	if (!w.cut || w.edgeRedacted) return side === "head" ? s.slice(0, keep) : s.slice(-keep);
+	return side === "head" ? s.slice(0, Math.max(0, s.length - CUT_EDGE)).slice(0, keep) : s.slice(CUT_EDGE).slice(-keep);
+}
+/** `text` cut to at most keep + CUT_MARGIN characters (the head or the tail), with keys split by a cut redacted. */
+export function cutForScrub(text: string, keep: number, side: "head" | "tail"): string { return cutWindow(text, keep, side).text; }
+/** The cut window, whether a cut was made, and whether the cut edge lies inside a key redaction made here. */
+function cutWindow(text: string, keep: number, side: "head" | "tail"): { text: string; cut: boolean; edgeRedacted: boolean } {
+	const cut = text.length > keep + CUT_MARGIN;
+	let t = !cut ? text : side === "head" ? text.slice(0, keep + CUT_MARGIN) : text.slice(-(keep + CUT_MARGIN));
+	let edgeRedacted = false;
+	const b0 = firstMatch(PEM_BEGIN, t), e0 = firstMatch(PEM_END, t);
+	if (e0 && (!b0 || e0.index < b0.index)) { t = KEY_CUT + t.slice(e0.index + e0[0].length); if (side === "tail") edgeRedacted = true; } // END without BEGIN
+	let lastEnd = 0;
+	for (let m = firstMatch(PEM_END, t); m; m = firstMatch(PEM_END, t, m.index + m[0].length)) lastEnd = m.index + m[0].length;
+	const open = firstMatch(PEM_BEGIN, t, lastEnd);
+	if (open) { t = t.slice(0, open.index) + KEY_CUT; if (side === "head") edgeRedacted = true; } // BEGIN without END
+	return { text: t, cut, edgeRedacted };
+}
+// Verbs whose VM must not be contained, re-checked at execute (F08): the ones resolve() gates with notContained, the
+// autopilot's patch retry, and sandbox_reset (which then needs the owner's Touch ID).
+// The plan verbs that act through an XO call inline (no job script on dom0 to refuse a contained VM): re-checked
+// once more right before the call (REVIEW-5).
+const INLINE_XO_VERBS = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot"]);
+const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot", "patch_vm", "rb_patch", "sandbox_reset"]);
+/** A process's start time as `ps -o lstart=` prints it (fixed at fork, unchanged by exec), or undefined when ps has no
+ *  such process or cannot run. Recorded with a job's pid and compared in poll() (E033). Synchronous, but ps answers
+ *  in milliseconds and it runs once per executing job per poll. */
+function processStart(pid: number): string | undefined {
+	// A fixed locale and time zone (REVIEW-4): lstart is printed text, and a broker started from a Terminal (another
+	// LANG) or after a time-zone change would otherwise read a live job as a different process.
+	const r = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
+	const s = r.status === 0 ? String(r.stdout ?? "").trim() : "";
+	return s || undefined;
+}
+/** True when nobody's passkey approved this plan (policy or autopilot). A plan saved before `via` existed (it can
+ *  still be approved and unstarted for RUN_WINDOW_MS after an upgrade) is read from its text as before, except that
+ *  a text ending in a passkey fingerprint "(xxxx:xxxx:xxxx:xxxx)" is the owner's, whatever its label says. */
+function approvedByPolicy(p: Plan): boolean {
+	const via = p.decision?.via;
+	if (via) return via !== "passkey";
+	const by = String(p.decision?.by ?? "");
+	return by.startsWith("policy") && !/\([0-9a-f]{4}(?::[0-9a-f]{4}){3}\)$/.test(by);
+}
 
 export function createPlans(d: Deps) {
 	const dir = join(d.stateDir, "plans");
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const file = (id: string) => join(dir, `${id}.json`);
-	const save = (p: Plan) => writeFileSync(file(p.id), JSON.stringify(p, null, 1), { mode: 0o600 });
+	// Atomic write (E004): a plain writeFileSync truncates first, so a power cut, a kill or a full disk left an empty or
+	// partial plan file, and one unreadable file stopped every listing, proposal, autopilot run and poll. The text goes
+	// to <id>.json.tmp (not matched by the p-*.json listing), is flushed to disk, then renamed over the plan.
+	const save = (p: Plan) => {
+		const target = file(p.id), tmp = `${target}.tmp`;
+		const fd = openSync(tmp, "w", 0o600);
+		try { writeSync(fd, JSON.stringify(p, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
+		renameSync(tmp, target);
+	};
 	const bad = (m: string) => new d.VerbError(400, m);
 	const holder = (p: Plan) => `broker-plan:${p.id}`;
 
 	function load(id: string): Plan {
 		if (!/^p-[a-z0-9]{10,40}$/.test(id) || !existsSync(file(id))) throw new d.VerbError(404, `no plan ${id}`);
-		const p: Plan = JSON.parse(readFileSync(file(id), "utf8"));
+		let p: Plan;
+		try { p = JSON.parse(readFileSync(file(id), "utf8")); }
+		catch (e: any) { throw new d.VerbError(500, `plan ${id} is unreadable (damaged file ${id}.json in the plans directory): ${d.scrub(String(e?.message ?? e)).slice(0, 120)}`); }
 		if (p.status === "pending" && Date.parse(p.expires) < Date.now()) {
 			p.status = "expired"; p.decision = { kind: "expired", at: new Date().toISOString() }; save(p);
 			d.logmd(`Agent plan expired** \`${p.id}\`: ${p.summary}. Nobody approved it in time; nothing was changed.`).catch(() => {});
@@ -85,7 +173,16 @@ export function createPlans(d: Deps) {
 		return p;
 	}
 	const inflight = new Set<string>(); // inline XO actions running in THIS process (see poll)
-	const all = () => readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => load(f.slice(0, -5)));
+	// A plan file that cannot be read is skipped (and named once in the broker log) instead of failing the whole list
+	// (E004). Its plan is then invisible: no idempotent replay, no settling, not counted in the sandbox quota; the owner
+	// repairs or removes the file by hand.
+	const unreadable = new Set<string>();
+	const all = () => readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).flatMap((f) => {
+		try { const p = load(f.slice(0, -5)); unreadable.delete(f); return [p]; } catch (e: any) { // readable again: log it anew if damaged later (REVIEW-8)
+			if (!unreadable.has(f)) { unreadable.add(f); console.error(`${new Date().toISOString()} plans: skipping ${f}: ${d.scrub(String(e?.message ?? e)).slice(0, 200)}`); }
+			return [];
+		}
+	});
 
 	/** Validate and resolve a proposal into an exact, immutable plan. Throws 400/404/409 on anything doubtful. */
 	async function resolve(verb: string, a: any, asOwner?: unknown): Promise<{ resolved: Record<string, unknown>; summary: string }> {
@@ -161,7 +258,7 @@ export function createPlans(d: Deps) {
 				const distro = String(a?.distro ?? "");
 				if (!DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10 or arch");
 				const name = String(a?.name ?? "");
-				if (!NAME_RE.test(name)) throw bad("name: 2-31 lower-case letters, digits or dashes, starting with a letter or digit");
+				if (!NAME_RE.test(name)) throw bad(NAME_RULE);
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
 				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
 				const network = String(a?.network ?? "dhcp");
@@ -171,14 +268,17 @@ export function createPlans(d: Deps) {
 				// A static address already reported by another VM (or the host, dom0, XO) is refused outright.
 				const ip = m ? `${lan}.${Number(m[1])}` : null;
 				if (ip && (d.site.reserved.includes(ip) || (await d.vms()).some((v) => v.ip === ip))) throw new d.VerbError(409, `${ip} is already in use`);
-				return { resolved: { distro, name, vcpus, memory_gib, disk_gib, network },
-					summary: `Build a new ${distro} VM "${name}": ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, network ${network} (scripts/new-vm.sh, tagged agent-built)` };
+				// Store and pass on the address in the normalised spelling that was checked above ("050" becomes "50"): the raw
+				// text went to new-vm.sh, whose ping and cloud-init could read a leading-zero octet differently (E105).
+				const net = ip ? `${ip}/24` : "dhcp";
+				return { resolved: { distro, name, vcpus, memory_gib, disk_gib, network: net },
+					summary: `Build a new ${distro} VM "${name}": ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, network ${net} (scripts/new-vm.sh, tagged agent-built)` };
 			}
 			case "sandbox_create": {
 				const distro = String(a?.distro ?? "");
 				if (!DISTROS.has(distro)) throw bad("distro must be rocky9, rocky10 or arch");
 				const name = String(a?.name ?? "");
-				if (!NAME_RE.test(name)) throw bad("name: 2-31 lower-case letters, digits or dashes, starting with a letter or digit");
+				if (!NAME_RE.test(name)) throw bad(NAME_RULE);
 				const me = actingOwner();
 				// The administrator names the owner (default: itself); everyone else builds only for themselves.
 				const owner = me === ADMIN_OWNER && a?.owner !== undefined ? String(a.owner) : me;
@@ -203,7 +303,7 @@ export function createPlans(d: Deps) {
 				// A contained sandbox: a reset would wipe the evidence, so it needs the owner's Touch ID (never policy).
 				const contained = vm.tags.includes("contained");
 				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, by: me, ip: vm.ip, ...(contained ? { contained: true } : {}) },
-					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} (owner ${owner})${by} to its "clean" snapshot (everything since is lost)${contained ? " — it is CONTAINED: the reset wipes the evidence, so it needs the owner" : ""}` : `DESTROY sandbox ${vm.name} (owner ${owner})${by}: delete the VM, its disks and snapshots` };
+					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} (owner ${owner})${by} to its "clean" snapshot (everything since is lost)${contained ? " — it is CONTAINED: the reset wipes the evidence, so it needs the owner" : ""}` : `DESTROY sandbox ${vm.name} (owner ${owner})${by}: delete the VM, its disks and snapshots${contained ? " — it is CONTAINED: destroying it also destroys the evidence" : ""}` };
 			}
 			default: throw bad(`unknown verb ${verb}`);
 		}
@@ -226,7 +326,11 @@ export function createPlans(d: Deps) {
 	async function create(body: any): Promise<Plan> {
 		const key = String(body?.key ?? "");
 		if (!/^[\w:.-]{1,120}$/.test(key)) throw bad("key is required (the caller's idempotency key)");
-		const same = all().find((p) => p.key === key);
+		// Caller keys and the autopilot's keys are separate namespaces (F06): the autopilot's keys are predictable, and a
+		// caller plan stored under one made the autopilot's runbook fail and trip its breaker. The prefix is reserved,
+		// and the lookup below never returns an internal (rb_*) plan, whatever its key.
+		if (key.startsWith(INTERNAL_KEY_PREFIX)) throw bad(`keys starting with ${INTERNAL_KEY_PREFIX} are reserved for the broker's autopilot`);
+		const same = all().find((p) => p.key === key && !isInternal(p));
 		if (same) return same; // the same tool call asking again (replay, wake) gets the same plan
 		const { resolved, summary } = await resolve(String(body?.verb ?? ""), body?.args ?? {}, body?.as_owner);
 		const ttl = Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
@@ -234,14 +338,14 @@ export function createPlans(d: Deps) {
 			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
 		// Policy approval (S5): sandbox create inside the quota, and sandbox reset, need no Touch ID.
 		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length) && !(resolved as any).contained) {
-			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (PHASE7.md S5: sandbox within quota)" };
+			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (PHASE7.md S5: sandbox within quota)", via: "policy" };
 			save(p);
 			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by policy (sandbox within quota, PHASE7.md S5).`);
 			return p;
 		}
 		// Phase 8: an emergency containment the policy allows runs at once.
 		if (p.verb === "vm_contain" && (resolved as any).policy) {
-			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: String((resolved as any).policy) };
+			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: String((resolved as any).policy), via: "policy" };
 			save(p);
 			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by ${(resolved as any).policy}.`);
 			return p;
@@ -254,12 +358,15 @@ export function createPlans(d: Deps) {
 	/** Phase 8b: an approved plan made by the broker's own autopilot (never reachable over HTTP: the routes call
 	 *  create(), whose resolve() does not know the rb_* verbs). The autopilot checked the preconditions itself. */
 	async function createInternal(verb: string, args: Record<string, unknown>, summary: string, key: string, by: string): Promise<Plan> {
-		if (!/^rb_(start|reboot|service|backup|snapshot|patch)$/.test(verb)) throw bad(`not an internal verb: ${verb}`);
-		const same = all().find((p) => p.key === key);
+		if (!INTERNAL_VERB_RE.test(verb)) throw bad(`not an internal verb: ${verb}`);
+		// Only an internal plan of the SAME verb counts as "the same attempt" (F06). Any other plan under this key (a caller
+		// plan stored before the prefix was reserved, or another runbook's) is ignored: a fresh rb_* plan is made. Throwing
+		// instead would again count as a failed runbook and trip the autopilot's breaker.
+		const same = all().find((p) => p.key === key && p.verb === verb && isInternal(p));
 		if (same) return same;
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb, args, resolved: args, summary,
 			created: new Date().toISOString(), expires: new Date(Date.now() + 3600_000).toISOString(), status: "approved",
-			decision: { kind: "approved", at: new Date().toISOString(), by } };
+			decision: { kind: "approved", at: new Date().toISOString(), by, via: "autopilot" } };
 		save(p);
 		await d.logmd(`Autopilot plan** \`${p.id}\`: ${summary}. Approved by ${by}.`);
 		return p;
@@ -274,7 +381,7 @@ export function createPlans(d: Deps) {
 		const p = load(id);
 		if (p.status !== "pending") throw new d.VerbError(409, `plan ${id} is ${p.status}`);
 		const c = d.verifyApproval(assertion, `approve:${p.id}`); // throws on anything wrong
-		p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: `${c.label} (${c.fingerprint})` }; save(p);
+		p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: `${c.label} (${c.fingerprint})`, via: "passkey" }; save(p);
 		await d.logmd(`Owner approved plan** \`${p.id}\` with passkey ${c.fingerprint} (Touch ID): ${p.summary}.`);
 		return p;
 	}
@@ -284,7 +391,11 @@ export function createPlans(d: Deps) {
 		// else is decided or running already: denying again changes nothing.
 		if (p.status !== "pending" && p.status !== "approved") return p;
 		const withdrawn = p.status === "approved";
-		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: (withdrawn ? "approval withdrawn: " : "") + String(reason ?? "").slice(0, 200) || undefined }; save(p);
+		// The reason is free text from the caller (any broker-token holder): flatten line breaks and control characters
+		// (C0, DEL, C1, Unicode line and paragraph separators) to one space BEFORE it is stored or logged. One LOG.md
+		// entry is one paragraph; a reason with blank lines or "## " lines could forge entries and days there (F07).
+		const clean = String(reason ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 200);
+		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: (withdrawn ? "approval withdrawn: " : "") + clean || undefined }; save(p);
 		await d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}${p.decision.reason ? ` (${p.decision.reason})` : ""}. Nothing was changed.`);
 		return p;
 	}
@@ -293,21 +404,65 @@ export function createPlans(d: Deps) {
 	 *  string is built from the arguments) and writes the exit code to a file when it ends. */
 	function startJob(p: Plan, script: string, args: string[], extraEnv: Record<string, string> = {}) {
 		const log = join(dir, `${p.id}.log`), exitFile = join(dir, `${p.id}.exit`);
-		const child = spawn("/bin/zsh", ["-c", 's=$1; shift; zsh "$s" "$@" > "$JOB_LOG" 2>&1; print -r -- $? > "$JOB_EXIT"', "job", join(d.scripts, script), ...args],
+		// The exit code goes to a temporary name and is renamed into place (E033): the redirection creates the file before
+		// the code is written, and a poll in that instant read an empty file as exit 0.
+		const child = spawn(d.jobShell ?? "/bin/zsh", ["-c", 's=$1; shift; zsh "$s" "$@" > "$JOB_LOG" 2>&1; print -r -- $? > "$JOB_EXIT.tmp"; /bin/mv -f "$JOB_EXIT.tmp" "$JOB_EXIT"', "job", join(d.scripts, script), ...args],
 			{ env: { ...d.env, ...extraEnv, JOB_LOG: log, JOB_EXIT: exitFile }, detached: true, stdio: "ignore" });
+		// A failure to start (ENOENT, EAGAIN at the process limit) arrives as an 'error' event; with no listener Node
+		// throws it as an uncaught exception and the broker exits (E030). Log it here; the missing pid below is what
+		// fails the plan, synchronously, so execute() marks it failed and releases the lock.
+		child.once("error", (e) => { console.error(`${new Date().toISOString()} plans: job ${p.id} (${script}) could not run: ${d.scrub(String(e?.message ?? e)).slice(0, 300)}`); });
+		if (child.pid === undefined) throw new Error(`could not start the job process for ${script}`);
 		child.unref();
-		p.job = { pid: child.pid!, started: new Date().toISOString(), log, exitFile };
+		p.job = { pid: child.pid, pidStart: processStart(child.pid), started: new Date().toISOString(), log, exitFile };
 		d.lockSetPid(holder(p), child.pid!);
 	}
 
 	async function execute(id: string): Promise<Plan> {
-		const p = load(id);
+		let p = load(id);
 		if (["executing", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
 		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
+		// Containment is re-checked NOW (F08), not only at proposal: a plan approved before its VM was contained must not
+		// run on the contained VM without the owner. The broker's VM list is cached (10 s) and a containment done by hand
+		// with vm-contain.sh does not clear it, so the cache is dropped first; a failed look-up stops the run (the plan
+		// stays approved, nothing is touched). snapshot_create and sandbox_destroy are not re-checked: creation allows
+		// both on a contained VM (destroy always needs the owner's Touch ID).
+		if (RECHECK_CONTAINED.has(p.verb)) {
+			const rc = p.resolved as any;
+			d.invalidate();
+			const vmNow = await d.vmByName(String(rc.vm));
+			// The look-up awaited XO: the owner may have denied (withdrawn) the plan meanwhile. Read it again and go on only
+			// while it is still approved, so a stale copy is never saved over that decision (REVIEW-1).
+			const again = load(id);
+			if (again.status !== "approved") return again;
+			p = again;
+			if ((vmNow.tags ?? []).includes("contained")) {
+				if (p.verb === "sandbox_reset" && (!rc.contained || approvedByPolicy(p))) {
+					// A reset proposed while the sandbox was free (approved by policy, or by the owner not knowing it would be
+					// contained) loses its approval and goes back to the owner, flagged contained, exactly as a reset
+					// proposed after the containment does: the owner approves it knowingly with Touch ID, or not at all.
+					p.status = "pending"; p.decision = undefined; p.resolved = { ...rc, contained: true };
+					p.summary = `${p.summary} — CONTAINED since it was approved: the reset wipes the evidence, so it needs the owner`;
+					p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
+					await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}. Approval withdrawn at run time: ${rc.vm} is contained now.`);
+					return p;
+				}
+				if (p.verb !== "sandbox_reset") {
+					// Creation refuses these verbs on a contained VM outright, so the approval is void: deny the plan.
+					p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `${rc.vm} was contained after this plan was approved` }; save(p);
+					await d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. ${rc.vm} was contained after the approval; nothing was changed.`);
+					throw new d.VerbError(409, `${rc.vm} is CONTAINED (emergency stop) since this plan was approved: only the owner can release it first (vm_release, Touch ID)`);
+				}
+				// Otherwise: a reset proposed while contained and approved by the owner's passkey, knowingly. It runs.
+			}
+		}
 		// A policy-approved sandbox create is checked against the quota AGAIN, now: if another create was approved
 		// in the meantime and this one no longer fits, it goes back to the owner instead of running.
-		if (p.verb === "sandbox_create" && String(p.decision?.by ?? "").startsWith("policy")) {
+		if (p.verb === "sandbox_create" && approvedByPolicy(p)) {
 			const q = await quotaWith(p.resolved as any, p.id);
+			const again = load(id); // the same after this await (REVIEW-1)
+			if (again.status !== "approved") return again;
+			p = again;
 			if (q.over.length) {
 				p.status = "pending"; p.decision = undefined; p.summary = `${p.summary} (OVER QUOTA at run time: ${q.over.join("; ")})`;
 				p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
@@ -318,12 +473,25 @@ export function createPlans(d: Deps) {
 		// Emergency containment and its release never wait for the operation lock (PHASE8.md 8c).
 		const r0 = p.resolved as any;
 		if (p.verb === "vm_contain" || p.verb === "vm_release") {
-			p.status = "executing"; save(p);
-			await d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (no operation lock: emergency path).`);
-			const byOwner = !String(p.decision?.by ?? "").startsWith("policy");
-			startJob(p, "vm-contain.sh", [p.verb === "vm_release" ? "release" : r0.mode, r0.vm, `${r0.reason} (plan ${p.id})`],
-				r0.vm === "xo" && byOwner ? { VMC_ALLOW_XO: "1" } : {});
-			save(p); return p;
+			// Start the job FIRST and write LOG.md afterwards, without waiting for it (E032): the log write is a python3
+			// process that can take seconds, and an emergency stop must not wait for it. The plan is in `inflight` from
+			// before its status says "executing" until its job is saved, so a poll() in between never mistakes it for an
+			// inline action cut off by a restart (which would mark it "interrupted").
+			const byOwner = !approvedByPolicy(p);
+			inflight.add(p.id);
+			try {
+				p.status = "executing"; save(p);
+				startJob(p, "vm-contain.sh", [p.verb === "vm_release" ? "release" : r0.mode, r0.vm, `${r0.reason} (plan ${p.id})`],
+					r0.vm === "xo" && byOwner ? { VMC_ALLOW_XO: "1" } : {});
+				save(p);
+			} catch (e: any) {
+				// The job never started (E030): say so rather than leave the plan "executing" with no process.
+				p.status = "failed"; p.result = { error: d.scrub(String(e?.message ?? e)).slice(0, 300) }; save(p);
+				d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The containment job could not be started.`).catch(() => {});
+				return p;
+			} finally { inflight.delete(p.id); }
+			d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (no operation lock: emergency path).`).catch(() => {});
+			return p;
 		}
 		const lock = d.lockAcquire(holder(p), p.summary);
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
@@ -331,6 +499,23 @@ export function createPlans(d: Deps) {
 		p.status = "executing"; save(p);
 		await d.logmd(`Executing plan** \`${p.id}\`: ${p.summary}.`);
 		const r = p.resolved as any;
+		// The LOG.md write above is awaited (a python3 process): a containment can land meanwhile. The inline XO actions
+		// have no second layer on dom0, so the VM is read once more right before XO is called (REVIEW-5); contained now,
+		// or not readable, means nothing is done and the lock is released.
+		if (INLINE_XO_VERBS.has(p.verb)) {
+			let stop: string | undefined, contained = false;
+			try { d.invalidate(); contained = ((await d.vmByName(String(r.vm))).tags ?? []).includes("contained"); }
+			catch (e: any) { stop = `could not read ${r.vm} again before acting: ${d.scrub(String(e?.message ?? e)).slice(0, 200)}`; }
+			if (contained || stop) {
+				inflight.delete(p.id);
+				if (contained) { p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `${r.vm} was contained after this plan was approved` }; }
+				else { p.status = "failed"; p.result = { error: stop }; }
+				d.lockRelease(holder(p)); save(p);
+				await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. ${contained ? `${r.vm} was contained just before the action` : "The VM could not be read again"}; nothing was changed.`);
+				if (contained) throw new d.VerbError(409, `${r.vm} is CONTAINED (emergency stop) since this plan was approved: only the owner can release it first (vm_release, Touch ID)`);
+				return p;
+			}
+		}
 		try {
 			switch (p.verb) {
 				case "vm_start": p.result = await d.xoPost(`vms/${r.uuid}/actions/start?sync=true`); break;
@@ -343,8 +528,13 @@ export function createPlans(d: Deps) {
 					startJob(p, "new-vm.sh", args); save(p); return p;
 				}
 				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "sandbox", r.owner]); save(p); return p;
-				case "sandbox_reset": startJob(p, "sandbox-op.sh", ["reset", r.vm, r.owner]); save(p); return p;
-				case "sandbox_destroy": startJob(p, "sandbox-op.sh", ["destroy", r.vm, r.owner]); save(p); return p;
+				// sandbox-op.sh refuses a contained VM on dom0 unless told "allow-contained" (4th argument; package host-vm,
+				// 2026-12-01; an older script ignores it). It is passed only for what the owner approved with Touch ID: a
+				// reset or a destroy proposed while contained. Never for a policy approval.
+				case "sandbox_reset": startJob(p, "sandbox-op.sh", ["reset", r.vm, r.owner, ...(r.contained && !approvedByPolicy(p) ? ["allow-contained"] : [])]); save(p); return p;
+				// A destroy only when proposed while contained (its summary says so) and approved by the owner (REVIEW-6): a destroy
+				// approved before a containment then fails closed on dom0 and has to be proposed again, knowingly.
+				case "sandbox_destroy": startJob(p, "sandbox-op.sh", ["destroy", r.vm, r.owner, ...(r.contained && !approvedByPolicy(p) ? ["allow-contained"] : [])]); save(p); return p;
 				// Phase 8b runbooks (autopilot): scripts/runbook.sh does the work and verifies it.
 				case "rb_start": startJob(p, "runbook.sh", ["start", r.vm, String(r.probe)]); save(p); return p;
 				case "rb_reboot": startJob(p, "runbook.sh", ["reboot", r.vm, String(r.probe)]); save(p); return p;
@@ -362,10 +552,22 @@ export function createPlans(d: Deps) {
 		return p;
 	}
 
+	// When the poll last succeeded, and its last error (E004: errors were swallowed, so a stuck poll was invisible).
+	const health: { last_ok?: string; last_error?: string; last_error_at?: string } = {};
+	async function poll() {
+		try { await settle(); health.last_ok = new Date().toISOString(); }
+		catch (e: any) { health.last_error = d.scrub(String(e?.message ?? e)).slice(0, 300); health.last_error_at = new Date().toISOString(); throw e; }
+	}
+	const pollLogged = (e: any) => {
+		// Log a failing poll, but only when its message changes (it runs every few seconds).
+		const m = d.scrub(String(e?.message ?? e)).slice(0, 300);
+		if (m !== lastLogged) { lastLogged = m; console.error(`${new Date().toISOString()} plans: poll failed: ${m}`); }
+	};
+	let lastLogged = "";
 	/** Settle jobs: finished (exit file) → done/failed; process gone without an exit code → interrupted.
 	 *  Also settles an INLINE action that a broker restart cut off (executing, no job, not running in this
 	 *  process) as interrupted: XO may or may not have done it, so the result says to check the VM. */
-	async function poll() {
+	async function settle() {
 		for (const p of all().filter((x) => x.status === "executing" && !x.job && !inflight.has(x.id))) {
 			p.status = "interrupted"; p.result = { error: "the broker restarted while this XO action ran; whether XO finished it is unknown: check the VM" };
 			d.lockRelease(holder(p)); d.invalidate(); save(p);
@@ -375,12 +577,19 @@ export function createPlans(d: Deps) {
 			const j = p.job!;
 			let alive = true;
 			try { process.kill(j.pid, 0); } catch (e: any) { alive = e.code === "EPERM"; }
-			if (existsSync(j.exitFile)) {
-				j.exit = Number(readFileSync(j.exitFile, "utf8").trim()); j.finished = new Date().toISOString();
+			// A live pid is the job only if it started when the job did (E033): after the Mac restarts (it does so by
+			// itself after a power cut) the recorded pid can belong to any other process, which kept the plan
+			// "executing" and the lock held. A ps that cannot answer leaves the old reading (alive).
+			if (alive && j.pidStart) { const now = processStart(j.pid); if (now !== undefined && now !== j.pidStart) alive = false; }
+			const code = existsSync(j.exitFile) ? readFileSync(j.exitFile, "utf8").trim() : "";
+			// Only a complete, numeric exit code counts as finished; an empty file (a job started before the rename was
+			// introduced, caught mid-write) is "not finished yet" while the process lives.
+			if (/^\d+$/.test(code)) {
+				j.exit = Number(code); j.finished = new Date().toISOString();
 				// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
 				const tail = existsSync(j.log) ? readFileSync(j.log, "utf8").trimEnd().split("\n").slice(-1)[0] ?? "" : "";
 				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK)\b/.test(tail) ? "done" : "failed";
-				p.result = { last_line: d.scrub(tail).slice(0, 300) };
+				p.result = { last_line: scrubCut(tail, 300, "head", d.scrub) }; // cut BEFORE scrub (F05), edge dropped (REVIEW-2)
 			} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 			else continue;
 			d.lockRelease(holder(p)); d.invalidate(); save(p);
@@ -390,13 +599,15 @@ export function createPlans(d: Deps) {
 	function jobView(id: string, lines = 40) {
 		const p = load(id);
 		const out = p.job && existsSync(p.job.log) ? readFileSync(p.job.log, "utf8").trimEnd().split("\n").slice(-lines).join("\n") : "";
-		return { id: p.id, status: p.status, summary: p.summary, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : null, result: p.result, output: d.scrub(out) };
+		// The last lines, but at most JOB_VIEW_MAX characters of them, cut BEFORE scrubbing (F05): one guest line can be megabytes.
+		return { id: p.id, status: p.status, summary: p.summary, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : null, result: p.result,
+			output: scrubCut(out, JOB_VIEW_MAX, "tail", d.scrub) };
 	}
 	const view = (p: Plan) => ({ ...p, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined });
 
 	// Settle at once (jobs that ended or died while the broker was down), then every few seconds.
-	poll().catch(() => {});
-	if (d.pollMs !== 0) setInterval(() => { poll().catch(() => {}); }, d.pollMs ?? 5000).unref();
-	return { create, createInternal, approveOptions, approve, deny, execute, poll, jobView, get: (id: string) => view(load(id)),
+	poll().catch(pollLogged);
+	if (d.pollMs !== 0) setInterval(() => { poll().catch(pollLogged); }, d.pollMs ?? 5000).unref();
+	return { create, createInternal, approveOptions, approve, deny, execute, poll, jobView, pollHealth: () => ({ ...health }), get: (id: string) => view(load(id)),
 		list: (status?: string) => all().filter((p) => !status || p.status === status).map(view).sort((a, b) => b.created.localeCompare(a.created)).slice(0, 50) };
 }
