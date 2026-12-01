@@ -53,7 +53,8 @@ const envInt = (k: string, d: number, lo: number, hi: number) => {
 const MODEL_CONTEXT = envInt("MODEL_CONTEXT", 65536, 4096, 1_048_576);
 const MODEL_MAX_TOKENS = envInt("MODEL_MAX_TOKENS", 8192, 256, Math.min(65536, MODEL_CONTEXT - 1));
 // The PLAN.md phase this build implements, reported by both status routes (the MCP/CLI `status` tool and
-// GET /api/status). One constant so the two cannot drift apart again: they said 6 and 7 while phase 8 ran.
+// GET /api/status) and by the start-up log line. One constant so they cannot drift apart again: the routes said
+// 6 and 7, and the start-up line 7, while phase 8 ran.
 // Raise it when a later phase (e.g. the optional phase 9) is built.
 const AGENT_PHASE = 8;
 const BROKER_URL = env("BROKER_URL", "http://host.docker.internal:8471");
@@ -419,6 +420,6 @@ createServer(guarded(async (req, res) => {
 		// The raw target is never logged (it is caller-chosen and unbounded); an unparsable one is named as such.
 		if (url?.pathname !== "/healthz") log(`${req.method} ${url ? url.pathname : "(unparsable request target)"} ${status} ${Date.now() - t0}ms`);
 	}
-})).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase 7: changes need the owner's passkey approval, sandbox work within quota runs by policy; TTL ${APPROVAL_TTL_S} s) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
+})).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase ${AGENT_PHASE}: changes need the owner's passkey approval, sandbox work within quota runs by policy; TTL ${APPROVAL_TTL_S} s) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
 
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, async () => { log(`${sig}: closing`); await harness.close(context); process.exit(0); });
