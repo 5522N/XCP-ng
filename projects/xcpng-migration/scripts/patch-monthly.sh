@@ -81,6 +81,8 @@ fi
 log=$P/logs/patch-$month.log; mkdir -p $P/logs
 exec > >(tee -a $log) 2>&1
 echo "=== $(date '+%F %T') patch-monthly start (dry-run=$dry force=$force, run day $run_day)"
+# SITE_GUESTS (site.conf): the long-lived guests every monthly run is expected to patch (see "expected guests" below).
+source $here/site.sh || { echo "site.conf unreadable: not patching; will retry at the next daily run"; exit 1; }
 
 notify() { osascript -e "display notification \"$1\" with title \"vmh000 patching\"" >/dev/null 2>&1; }
 logmd() {   # add a summary entry to LOG.md at the end of today's entries (log-append.py knows the layout)
@@ -92,14 +94,6 @@ print -r -- "$hh" | sed 's/^/  /'
 if (( hrc != 0 )); then
   echo "PREFLIGHT FAILED ($hrc checks): not patching; will retry at the next daily run"
   (( dry )) || { logmd "**$(date +%H:%M) Automatic patch run: preflight FAILED** ($hrc host checks failed; nothing changed; retries daily). Details: \`logs/patch-$month.log\`."; notify "Preflight failed: nothing patched, retrying tomorrow"; }
-  exit 1
-fi
-# SITE_GUESTS (site.conf): the long-lived guests every monthly run is expected to patch (see "expected guests" below).
-# Read AFTER the preflight on purpose: host-health.sh reads site.conf too, so a broken file gives the visible
-# PREFLIGHT FAILED report above (LOG.md entry, notification); reading it first made that failure silent (review 3).
-if ! source $here/site.sh; then
-  echo "site.conf unreadable: not patching; will retry at the next daily run"
-  (( dry )) || { logmd "**$(date +%H:%M) Automatic patch run: site.conf unreadable** (nothing changed; retries daily). Details: \`logs/patch-$month.log\`."; notify "site.conf unreadable: nothing patched, retrying tomorrow"; }
   exit 1
 fi
 
