@@ -1,6 +1,7 @@
 #!/bin/zsh
-# up.sh: build and (re)start the vmh000 agent container with its two tokens from the Keychain.
-# The tokens are in this script's environment only while `docker compose up` runs; Compose copies the
+# up.sh: build and (re)start the vmh000 agent container with its three secrets from the Keychain: the broker
+# token (BROKER_TOKEN), the agent's API token (AGENT_API_TOKEN) and the sandbox SSH key (SANDBOX_SSH_KEY).
+# The secrets are in this script's environment only while `docker compose up` runs; Compose copies the
 # `environment:` secrets in compose.yaml into files under /run/secrets in the container (its writable
 # layer, inside Docker Desktop's disk image; never a file in the home folder).
 # Usage: up.sh [extra docker compose up arguments]   e.g. up.sh --force-recreate
