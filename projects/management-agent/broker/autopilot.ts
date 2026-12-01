@@ -267,7 +267,7 @@ export function createAutopilot(d: AutopilotDeps) {
 						rmSync(resetFile, { force: true });
 						resetUnreadable = 0;
 					} else if (++resetUnreadable >= 3) await once("reset-unreadable", "the breaker reset request autopilot-reset.json cannot be read: no breaker was reset (fix or delete the file, then run autopilot-ctl.sh reset again)");
-				}
+				} else resetUnreadable = 0; // file gone (applied, or deleted by the owner): the count starts again (REVIEW-5)
 			});
 			const c = cfg(), t = now();
 			// Periodic checks run when their interval has passed since they last ran (E089). "minute % 5 === 0" ran them
