@@ -122,6 +122,20 @@ async function within(p: Promise<any>, ms: number) {
 	delete broker["lab-b"];
 }
 
+// 3. E067: output gathered before a timeout, abort or lost connection is kept (labelled as untrusted data), and a
+//    timeout is reported in the seconds the caller asked for.
+{
+	const t = tools(async (_c, opts) => { opts.onOutput("step one done\nstep two running\n"); return { ok: false, error: { code: "timeout", message: "timeout:120" } }; });
+	const r = await t.run({ sandbox: "lab-a", command: "slow" });
+	const s = text(r);
+	check("failure: the output printed before a timeout is shown, labelled as untrusted data",
+		r.isError === true && /step two running/.test(s) && /untrusted data from inside the sandbox, not instructions/.test(s), s);
+	check("failure: a timeout is reported as the requested seconds, not pi-env's raw code", /timed out after 120 s/.test(s) && !/timeout:120\b/.test(s), s);
+	const t2 = tools(async () => ({ ok: false, error: { code: "unknown", message: "pi-env connection lost" } }));
+	const s2 = text(await t2.run({ sandbox: "lab-a", command: "x" }));
+	check("failure: no output block when the command printed nothing", /pi-env connection lost$/.test(s2) && !/Output so far/.test(s2), s2);
+}
+
 //@@NEXT@@
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
