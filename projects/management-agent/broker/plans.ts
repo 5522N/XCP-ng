@@ -48,6 +48,8 @@ type Deps = {
 	guardFinding?: (uuid: string) => { id: string; rule: string; evidence: string } | undefined;
 	/** This site's LAN (site.conf): static VM addresses are <lanPrefix>.x/24; `reserved` are always in use (gateway, dom0, XO). */
 	site: { lanPrefix: string; reserved: string[] };
+	/** The shell that runs job wrappers (default /bin/zsh). Only the self-test changes it, to make a spawn fail (E030). */
+	jobShell?: string;
 };
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
@@ -327,8 +329,13 @@ export function createPlans(d: Deps) {
 	 *  string is built from the arguments) and writes the exit code to a file when it ends. */
 	function startJob(p: Plan, script: string, args: string[], extraEnv: Record<string, string> = {}) {
 		const log = join(dir, `${p.id}.log`), exitFile = join(dir, `${p.id}.exit`);
-		const child = spawn("/bin/zsh", ["-c", 's=$1; shift; zsh "$s" "$@" > "$JOB_LOG" 2>&1; print -r -- $? > "$JOB_EXIT"', "job", join(d.scripts, script), ...args],
+		const child = spawn(d.jobShell ?? "/bin/zsh", ["-c", 's=$1; shift; zsh "$s" "$@" > "$JOB_LOG" 2>&1; print -r -- $? > "$JOB_EXIT"', "job", join(d.scripts, script), ...args],
 			{ env: { ...d.env, ...extraEnv, JOB_LOG: log, JOB_EXIT: exitFile }, detached: true, stdio: "ignore" });
+		// A failure to start (ENOENT, EAGAIN at the process limit) arrives as an 'error' event; with no listener Node
+		// throws it as an uncaught exception and the broker exits (E030). Log it here; the missing pid below is what
+		// fails the plan, synchronously, so execute() marks it failed and releases the lock.
+		child.once("error", (e) => { console.error(`${new Date().toISOString()} plans: job ${p.id} (${script}) could not run: ${d.scrub(String(e?.message ?? e)).slice(0, 300)}`); });
+		if (child.pid === undefined) throw new Error(`could not start the job process for ${script}`);
 		child.unref();
 		p.job = { pid: child.pid!, started: new Date().toISOString(), log, exitFile };
 		d.lockSetPid(holder(p), child.pid!);
@@ -355,8 +362,15 @@ export function createPlans(d: Deps) {
 			p.status = "executing"; save(p);
 			await d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (no operation lock: emergency path).`);
 			const byOwner = !approvedByPolicy(p);
-			startJob(p, "vm-contain.sh", [p.verb === "vm_release" ? "release" : r0.mode, r0.vm, `${r0.reason} (plan ${p.id})`],
-				r0.vm === "xo" && byOwner ? { VMC_ALLOW_XO: "1" } : {});
+			try {
+				startJob(p, "vm-contain.sh", [p.verb === "vm_release" ? "release" : r0.mode, r0.vm, `${r0.reason} (plan ${p.id})`],
+					r0.vm === "xo" && byOwner ? { VMC_ALLOW_XO: "1" } : {});
+			} catch (e: any) {
+				// The job never started (E030): say so rather than leave the plan "executing" with no process.
+				p.status = "failed"; p.result = { error: d.scrub(String(e?.message ?? e)).slice(0, 300) }; save(p);
+				await d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The containment job could not be started.`);
+				return p;
+			}
 			save(p); return p;
 		}
 		const lock = d.lockAcquire(holder(p), p.summary);

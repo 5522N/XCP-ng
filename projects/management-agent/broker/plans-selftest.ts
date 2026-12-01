@@ -175,5 +175,19 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const ri = await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", "autopilot-e031", "policy (autopilot test)");
 			check("E031: an autopilot plan is recorded as via autopilot", (ri.decision as any)?.via === "autopilot");
 		}
+		// E030: a job process that cannot be spawned fails its plan and frees the lock (no uncaught 'error', no pid undefined).
+		{
+			const { pp, signFor, w } = world(root, "e030", { deps: { jobShell: "/nonexistent/zsh-e030" } });
+			const b = await pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-e", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "e030-1" });
+			await pp.approve(b.id, signFor(b.id));
+			const r = await status(() => pp.execute(b.id));
+			await sleep(50); // let a late 'error' event fire: with no listener it would end this process here
+			const got = pp.get(b.id);
+			check("E030: a job that cannot start fails its plan, releases the lock, records no pid", r === "ok" && got.status === "failed" && w.lock === undefined && !(got as any).job, `${r} ${got.status} lock=${JSON.stringify(w.lock)}`);
+			const c = await pp.create({ verb: "vm_contain", args: { name: "sbx-a", reason: "probing the LAN" }, as_owner: "alpha", key: "e030-2" });
+			const cr = await status(() => pp.execute(c.id));
+			await sleep(50);
+			check("E030: an emergency containment whose job cannot start is marked failed (not left executing)", cr === "ok" && pp.get(c.id).status === "failed", `${cr} ${pp.get(c.id).status}`);
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
