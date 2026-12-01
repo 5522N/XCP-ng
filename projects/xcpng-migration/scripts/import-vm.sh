@@ -21,23 +21,30 @@ SSH=(ssh -o BatchMode=yes -c aes128-gcm@openssh.com -i $K root@$SITE_DOM0)
 size=$(stat -f %z "$img")
 fail() { echo "IMPORT_FAILED: $*"; exit 1; }
 echo "$(date +%T) $name: creating VM from '$tmpl' ($fw, secureboot=$sb, ${vcpus} vCPU, ${memg} GiB, MAC $mac)"
-out=$($SSH "set -e
-SR=\$(xe sr-list name-label='Local storage' --minimal)
-[ -z \"\$(xe vm-list name-label='$name' --minimal)\" ] || { echo 'VM exists'; exit 3; }
-VM=\$(xe vm-install template='$tmpl' new-name-label='$name' sr-uuid=\$SR)
-for v in \$(xe vbd-list vm-uuid=\$VM type=Disk params=vdi-uuid --minimal | tr , ' '); do xe vdi-destroy uuid=\$v; done
-xe vm-param-set uuid=\$VM name-description='$desc'
-xe vm-param-set uuid=\$VM HVM-boot-params:firmware=$fw platform:secureboot=$sb
-xe vm-memory-limits-set uuid=\$VM static-min=${memg}GiB dynamic-min=${memg}GiB dynamic-max=${memg}GiB static-max=${memg}GiB
-xe vm-param-set uuid=\$VM VCPUs-max=$vcpus; xe vm-param-set uuid=\$VM VCPUs-at-startup=$vcpus
-NET=\$(xe pif-list device=eth0 params=network-uuid --minimal)
-xe vif-create vm-uuid=\$VM network-uuid=\$NET device=0 mac=$mac >/dev/null
-VDI=\$(xe vdi-create sr-uuid=\$SR name-label='$name disk 0' virtual-size=$size type=user)
-DOM0=\$(xe vm-list is-control-domain=true --minimal)
-VBD=\$(xe vbd-create vm-uuid=\$DOM0 vdi-uuid=\$VDI device=autodetect)
-xe vbd-plug uuid=\$VBD
-DEV=/dev/\$(xe vbd-param-get uuid=\$VBD param-name=device)
-echo \"\$VM \$VDI \$VBD \$DEV\"") || fail "VM/VDI creation: $out"
+# The dom0 script is sent on stdin (bash -s) and every value goes as a separate argument, quoted for the remote
+# shell with ${(qq)…}: since 2026-12-01 (E115) a name, template or description holding an apostrophe can neither
+# break the script nor run the rest of it as shell on dom0 (they used to be pasted inside '…' in the script text).
+out=$($SSH "bash -s -- ${(qq)name} ${(qq)tmpl} ${(qq)fw} ${(qq)sb} ${(qq)vcpus} ${(qq)memg} ${(qq)mac} ${(qq)size} ${(qq)desc}" <<'DOM0'
+set -e
+name=$1 tmpl=$2 fw=$3 sb=$4 vcpus=$5 memg=$6 mac=$7 size=$8 desc=$9
+SR=$(xe sr-list name-label='Local storage' --minimal)
+[ -z "$(xe vm-list name-label="$name" --minimal)" ] || { echo 'VM exists'; exit 3; }
+VM=$(xe vm-install template="$tmpl" new-name-label="$name" sr-uuid="$SR")
+for v in $(xe vbd-list vm-uuid="$VM" type=Disk params=vdi-uuid --minimal | tr , ' '); do xe vdi-destroy uuid="$v"; done
+xe vm-param-set uuid="$VM" name-description="$desc"
+xe vm-param-set uuid="$VM" HVM-boot-params:firmware="$fw" platform:secureboot="$sb"
+xe vm-memory-limits-set uuid="$VM" static-min="${memg}GiB" dynamic-min="${memg}GiB" dynamic-max="${memg}GiB" static-max="${memg}GiB"
+xe vm-param-set uuid="$VM" VCPUs-max="$vcpus"; xe vm-param-set uuid="$VM" VCPUs-at-startup="$vcpus"
+NET=$(xe pif-list device=eth0 params=network-uuid --minimal)
+xe vif-create vm-uuid="$VM" network-uuid="$NET" device=0 mac="$mac" >/dev/null
+VDI=$(xe vdi-create sr-uuid="$SR" name-label="$name disk 0" virtual-size="$size" type=user)
+DOM0=$(xe vm-list is-control-domain=true --minimal)
+VBD=$(xe vbd-create vm-uuid="$DOM0" vdi-uuid="$VDI" device=autodetect)
+xe vbd-plug uuid="$VBD"
+DEV=/dev/$(xe vbd-param-get uuid="$VBD" param-name=device)
+echo "$VM $VDI $VBD $DEV"
+DOM0
+) || fail "VM/VDI creation: $out"
 read vm vdi vbd dev <<< "${out##*$'\n'}"
 echo "$(date +%T) $name: VM $vm, VDI $vdi attached to dom0 as $dev; streaming $size bytes"
 $SSH "dd of=$dev bs=4M conv=sparse,fsync iflag=fullblock 2>&1 | tail -1" < "$img" || fail "dd stream"
