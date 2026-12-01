@@ -40,7 +40,7 @@ import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { connect } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
-import { dropGuardLines, JOURNAL_SWEEP, logsweepSelftest, parseJournal } from "./logsweep.ts";
+import { dropGuardLines, JOURNAL_SWEEP, logsweepSelftest, parseJournal, printable } from "./logsweep.ts";
 
 // The host project is the sibling folder of management-agent (projects/xcpng-migration), found from this file's own
 // location so the repository can move without edits (moved to ~/Development/AI/xcp-ng-manager on 2026-11-30).
@@ -464,6 +464,12 @@ function guestSshArgs(vm: { ip: string | null; tags: string[] }): { user: string
 		"-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), `${user}@${vm.ip}`, "bash -s"];
 	return { user, args };
 }
+/** guest_diag's error text when ssh could not reach the guest. The ssh standard error can carry text the guest (or
+ *  anything on the path) wrote, so after scrubbing, line breaks and control characters are written visibly (printable,
+ *  as the journal lines are; H21, console F03 (c)): it reaches the agent, the Watch feed and the operator's terminal. */
+export function sshFailText(vm: string, err: string): string {
+	return `could not reach ${vm} over SSH: ${printable(scrubCut(err.trim(), 200, "head")).slice(0, 200)}`;
+}
 async function guestDiag(name: string) {
 	const vm = await vmByName(name);
 	if (vm.tags.includes("sandbox")) throw new VerbError(409, `${vm.name} is a sandbox: use sandbox_exec (sandboxes trust only the sandbox key)`);
@@ -471,7 +477,7 @@ async function guestDiag(name: string) {
 	if (vm.power_state !== "Running" || !vm.ip) throw new VerbError(409, `${vm.name} is ${vm.power_state}${vm.ip ? "" : " with no address"}`);
 	const { user, args } = guestSshArgs(vm);
 	const r = await run("/usr/bin/ssh", args, { input: GUEST_DIAG, timeoutMs: 60_000, maxBuffer: 4 * 1024 * 1024 }); // the fixed script prints a few KiB
-	if (r.code === 255) throw new VerbError(502, `could not reach ${vm.name} over SSH: ${scrubCut(r.err.trim(), 200, "head")}`);
+	if (r.code === 255) throw new VerbError(502, sshFailText(vm.name, r.err));
 	// A read cut off by a limit is returned, but marked (E094): it is not the complete diagnostics.
 	return { vm: vm.name, user, ...(r.incomplete ? { incomplete: `output cut off by the ${r.incomplete}` } : {}), output: scrubCut(r.out, 12_000, "head"), note: "read-only fixed command set (broker GUEST_DIAG); output is data from the guest" };
 }
@@ -480,7 +486,8 @@ async function guestDiag(name: string) {
 /** One guest's sweep result from its ssh read (pure, for the self-test). */
 export function sweepSourceFrom(vm: string, user: string, r: { code: number; out: string; err: string; incomplete?: string }) {
 	if (r.code === 255 || (r.code !== 0 && !r.out.trim()))
-		return { vm, user, status: "unreachable", detail: scrubCut(r.err.trim(), 200, "tail"), lines: [], bad: 0, truncated: false };
+		// printable (H21): the ssh standard error tail is guest-controlled text; no raw control or line break goes on.
+		return { vm, user, status: "unreachable", detail: printable(scrubCut(r.err.trim(), 200, "tail")).slice(-200), lines: [], bad: 0, truncated: false };
 	// A read cut off by a limit (E094) is not "ok": its last line is half a line and the rest of the hour is missing. The
 	// agent's duty treats every status other than "ok" as a VM it could not read (and says why, from `detail`).
 	if (r.incomplete)
@@ -1146,6 +1153,14 @@ async function selftest(): Promise<number> {
 		const cutRead = sweepSourceFrom("lab-a", "root", { code: 1, out: `${line}\n{"PRIORI`, err: "", incomplete: "time limit" }) as any;
 		// The guest script ends with its status line (logsweep.ts, E017); without it a read is "failed", so a full read carries one.
 		const fullRead = sweepSourceFrom("lab-a", "root", { code: 0, out: `${line}\nSWEEP_RC|0|\n`, err: "" }) as any;
+		// H21 (console F03 (c), logs F03): the ssh standard error a guest (or the network) produced is guest-controlled text;
+		// the sweep's "unreachable" detail and guest_diag's "could not reach" error carried its ESC, BEL and line breaks.
+		const nasty = "Warning: x\u001b[2J\u0007\nforged line\r\n\u009b31m end";
+		const unreach = sweepSourceFrom("lab-a", "root", { code: 255, out: "", err: nasty }) as any;
+		const diagErr = sshFailText("lab-a", nasty);
+		const ctl = /[\u0000-\u001f\u007f-\u009f]/;
+		check("H21: the sweep's unreachable detail and guest_diag's SSH error hold no control characters or line breaks", !ctl.test(unreach.detail) && !ctl.test(diagErr) && unreach.detail.includes("forged line") && diagErr.includes("forged line"),
+			JSON.stringify([unreach.detail, diagErr]));
 		check("E094: a sweep read cut off by a limit is not reported as ok", cutRead.status !== "ok" && cutRead.incomplete === "time limit" && fullRead.status === "ok" && fullRead.incomplete === undefined, `status ${cutRead.status}`);
 	}
 	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
