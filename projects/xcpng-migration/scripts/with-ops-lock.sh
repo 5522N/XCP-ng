@@ -53,11 +53,16 @@ ops_lock_stale() {
   # Its holder is gone? Judged as the broker's alive() does (H28, 2026-12-01): a pid that exists but belongs to another
   # user (EPERM) counts as ALIVE. zsh's kill -0 fails on EPERM as well, so a reused pid of a root process read as "gone"
   # here and "held" in the broker; the two must give the same answer for the same lock.
+  # Only an explicit answer counts as "gone" (exit 3: no such process, or a pid too large to exist, which the broker's
+  # process.kill also rejects as dead). Any other end of the check (python killed by Ctrl-C reaching the process group,
+  # a failed fork or exec, an uncaught error) reads as ALIVE: a check that did not finish must never let a live holder's
+  # lock be taken over (review finding 1 on H28: it failed open, 3 of 20 interrupted checks took a live lock).
   /usr/bin/python3 -I -c '
 import os, sys
 try: os.kill(int(sys.argv[1]), 0)
 except PermissionError: pass
-except OSError: sys.exit(1)' $opid || return 0
+except (OSError, OverflowError): sys.exit(3)' $opid 2>/dev/null
+  (( $? == 3 )) && return 0                                     # only a clear "no such process" is gone
   older6h $d                                                    # alive, but older than 6 h
 }
 if ! mkdir $L 2>/dev/null; then
