@@ -38,13 +38,15 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		let plans: { verb: string; args: any; key: string; by: string }[] = [], statusOf: Record<string, string> = {}, lockBusy = false;
 		// Like plans.ts createInternal + execute: a key made while the lock was busy keeps its approved plan, and that
 		// plan lapses (status expired, execute answers 409) once it has waited more than 45 min (RUN_WINDOW_MS).
+		let xoDown = false;
 		let waiting: Record<string, number> = {}, dom0Down = false, lockFollowsPlans = false, failUuids: string[] = [];
 		const deps = {
 			stateDir: dir, configFile: cfgFile, now: () => now,
 			dom0: async () => { if (dom0Down) throw new Error("dom0: ssh: connect timed out"); return Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"); },
 			probe: async (ip: string) => up[ip] ?? false,
 			failedUnits: async () => failed, backupState: async () => backups, patchFailed: async () => patchF, agentSnapshots: async () => snaps,
-			osOf: async (vm: string) => { if (vm === "gone-vm") throw new Error("no such VM"); return "linux" as const; },
+			// Like broker.ts vmByName: 404 for a name that is no VM, 502 when XO cannot be asked.
+			osOf: async (vm: string) => { if (xoDown) { const e: any = new Error("XO API call failed (exit 1)"); e.status = 502; throw e; } if (vm === "gone-vm") { const e: any = new Error("no VM called gone-vm"); e.status = 404; throw e; } return "linux" as const; },
 			runPlan: async (verb: string, args: any, _s: string, key: string, by: string) => {
 				if (waiting[key] !== undefined && now - waiting[key] > 45 * 60_000) { const e: any = new Error("plan p-lapsed is expired; only an approved plan runs"); e.status = 409; throw e; }
 				if (lockBusy || (lockFollowsPlans && Object.values(statusOf).includes("executing"))) { waiting[key] ??= now; const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
@@ -258,6 +260,13 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); patchF = { month: "2026-12", vms: ["gone-vm", "lab-rhel"] };
 		let threw = false; await ap.tick().catch(() => { threw = true; });
 		check("autopilot patch: a failed name that is no VM any more does not stop the tick", !threw && verbs().join() === "rb_patch:lab-rhel");
+		patchF = { month: "", vms: [] };
+		// REVIEW-2: with XO (and dom0) down, a failed VM is NOT reported as "not a VM now"; it is retried once XO answers.
+		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); patchF = { month: "2026-12", vms: ["lab-rhel"] }; logs = []; dom0Down = true; xoDown = true;
+		await ap.tick().catch(() => {});
+		const falseGone = logs.filter((l) => /is not a VM now/.test(l)).length, triedDown = plans.length;
+		dom0Down = false; xoDown = false; now += 60_000; await ap.tick();
+		check("autopilot patch: XO unreachable is not 'not a VM now'; the retry runs once XO answers", falseGone === 0 && triedDown === 0 && verbs().join() === "rb_patch:lab-rhel", `notes=${falseGone} then=${verbs().join()}`);
 		patchF = { month: "", vms: [] };
 		// The failed names come from the run's result line, never from the free-text summary.
 		const plog = ["=== 2026-12-09 03:30:01 patch-monthly start (dry-run=0 force=0, run day 9)",

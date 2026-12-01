@@ -367,8 +367,11 @@ export function createAutopilot(d: AutopilotDeps) {
 						// E085: the monthly log still names a VM whose retry this month succeeded (only patch-monthly.sh writes
 						// the result line); the ledger knows better, so that VM is done for the month, silently.
 						if (st.ledger.some((l) => l.rb === "patch" && l.target === vm && l.outcome === "done" && month(Date.parse(l.at)) === month(t))) continue;
-						// A name that is no VM any more (removed since the run) is skipped: it must not end the tick.
-						const os = await d.osOf(vm).catch(() => null);
+						// A name that is no VM any more (removed since the run) is skipped: it must not end the tick. Only XO's
+						// "no VM called …" (404) means that; any other error (XO or the host unreachable) just waits for a later
+						// cycle, without a false "is not a VM now" note (REVIEW-2).
+						const os = await d.osOf(vm).catch((e: any) => (e?.status === 404 ? null : undefined));
+						if (os === undefined) continue;
 						if (!os) { await once(`patchgone:${pf.month}:${vm}`, `patch retry: ${vm} failed in the ${pf.month} run but is not a VM now`); continue; }
 						await run("patch", vm, "rb_patch", { vm, script: os === "windows" ? "patch-windows.sh" : "patch-linux.sh" }, `Retry this month's failed patch of ${vm} (snapshot first)`, `failed in the ${pf.month} patch run`);
 					}
