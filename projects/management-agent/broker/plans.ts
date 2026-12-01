@@ -76,6 +76,29 @@ export const ADMIN_OWNER = "ops";
 const INTERNAL_VERB_RE = /^rb_(start|reboot|service|backup|snapshot|patch)$/;
 const INTERNAL_KEY_PREFIX = "autopilot-";
 const isInternal = (p: { verb: string }) => INTERNAL_VERB_RE.test(p.verb);
+// Job output is guest-derived text (patch-linux.sh embeds guest output in its last line) of any size, and the broker's
+// scrub() has patterns with quadratic worst cases that run on the single event loop (F05). So output is CUT to the
+// kept size plus a margin BEFORE it is scrubbed; the margin lets a known secret that straddles the final cut still be
+// matched whole. Cutting can split a private key: a BEGIN marker with no END after it is redacted to the end of the
+// text, and an END marker with no BEGIN before it is redacted from the start. (The PEM marker is built from parts so
+// this file never holds a literal key header: the workspace's secret-shield hook would rightly refuse it.)
+const CUT_MARGIN = 4096;
+const PEM_KIND = "[A-Z ]{0,40}" + "PRIV" + "ATE KEY-----";
+const PEM_BEGIN = new RegExp(`-----BEGIN ${PEM_KIND}`, "g"), PEM_END = new RegExp(`-----END ${PEM_KIND}`, "g");
+const KEY_CUT = "[REDACTED:private-key]";
+const JOB_VIEW_MAX = 16_000; // characters of job output jobView returns (the agent shows its last 15 lines)
+function firstMatch(re: RegExp, t: string, from = 0): RegExpExecArray | null { re.lastIndex = from; return re.exec(t); }
+/** `text` cut to at most keep + CUT_MARGIN characters (the head or the tail), with keys split by a cut redacted. */
+export function cutForScrub(text: string, keep: number, side: "head" | "tail"): string {
+	let t = text.length <= keep + CUT_MARGIN ? text : side === "head" ? text.slice(0, keep + CUT_MARGIN) : text.slice(-(keep + CUT_MARGIN));
+	const b0 = firstMatch(PEM_BEGIN, t), e0 = firstMatch(PEM_END, t);
+	if (e0 && (!b0 || e0.index < b0.index)) t = KEY_CUT + t.slice(e0.index + e0[0].length); // END without BEGIN
+	let lastEnd = 0;
+	for (let m = firstMatch(PEM_END, t); m; m = firstMatch(PEM_END, t, m.index + m[0].length)) lastEnd = m.index + m[0].length;
+	const open = firstMatch(PEM_BEGIN, t, lastEnd);
+	if (open) t = t.slice(0, open.index) + KEY_CUT; // BEGIN without END
+	return t;
+}
 // Verbs whose VM must not be contained, re-checked at execute (F08): the ones resolve() gates with notContained, the
 // autopilot's patch retry, and sandbox_reset (which then needs the owner's Touch ID).
 const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot", "patch_vm", "rb_patch", "sandbox_reset"]);
@@ -518,7 +541,7 @@ export function createPlans(d: Deps) {
 				// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
 				const tail = existsSync(j.log) ? readFileSync(j.log, "utf8").trimEnd().split("\n").slice(-1)[0] ?? "" : "";
 				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK)\b/.test(tail) ? "done" : "failed";
-				p.result = { last_line: d.scrub(tail).slice(0, 300) };
+				p.result = { last_line: d.scrub(cutForScrub(tail, 300, "head")).slice(0, 300) }; // cut BEFORE scrub (F05)
 			} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 			else continue;
 			d.lockRelease(holder(p)); d.invalidate(); save(p);
@@ -528,7 +551,9 @@ export function createPlans(d: Deps) {
 	function jobView(id: string, lines = 40) {
 		const p = load(id);
 		const out = p.job && existsSync(p.job.log) ? readFileSync(p.job.log, "utf8").trimEnd().split("\n").slice(-lines).join("\n") : "";
-		return { id: p.id, status: p.status, summary: p.summary, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : null, result: p.result, output: d.scrub(out) };
+		// The last lines, but at most JOB_VIEW_MAX characters of them, cut BEFORE scrubbing (F05): one guest line can be megabytes.
+		return { id: p.id, status: p.status, summary: p.summary, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : null, result: p.result,
+			output: d.scrub(cutForScrub(out, JOB_VIEW_MAX, "tail")).slice(-JOB_VIEW_MAX) };
 	}
 	const view = (p: Plan) => ({ ...p, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined });
 

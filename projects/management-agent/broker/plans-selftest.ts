@@ -280,5 +280,36 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const r = await status(() => pp.execute(st.id));
 			check("F08: a failed look-up at execute stops the run (no XO call, plan stays approved, lock free)", r === "404" && pp.get(st.id).status === "approved" && w.xo.length === 0 && w.lock === undefined, `${r} ${pp.get(st.id).status}`);
 		}
+		// F05: guest-derived job output is cut to the kept size (plus a margin) BEFORE scrubbing, and a private key cut in
+		// half by that (or never closed) is redacted to the cut, so the quadratic scrub never sees megabytes.
+		{
+			const { pp, w, disk, edit } = world(root, "f05");
+			const settle = async (key: string, lines: string[]) => {
+				const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key });
+				const log = join(w.dir, "plans", `${p.id}.log`), exitFile = join(w.dir, "plans", `${p.id}.exit`);
+				writeFileSync(log, lines.join("\n") + "\n"); writeFileSync(exitFile, "1\n");
+				edit(p.id, (j) => { j.status = "executing"; j.job = { pid: process.pid, started: new Date().toISOString(), log, exitFile }; });
+				w.scrubMax = 0;
+				const t0 = Date.now(); await pp.poll(); const ms = Date.now() - t0;
+				return { p: disk(p.id), ms };
+			};
+			const body = "KEYBODY0123456789".repeat(64 * 1024); // about 1 MiB of key material, never closed by an END marker
+			const a = await settle("f05-1", ["patching lab-1", `PATCH_FAILED lab-1: ${BEGIN}${body}`]);
+			check("F05: a 1 MiB last line is cut before scrubbing (scrub sees a bounded text)", w.scrubMax <= 8192 && a.p.status === "failed", `scrub input ${w.scrubMax} chars`);
+			check("F05: a key with no END marker in the kept line is redacted to the end", !String(a.p.result?.last_line).includes("KEYBODY") && /REDACTED:private-key/.test(String(a.p.result?.last_line)), String(a.p.result?.last_line).slice(0, 120));
+			const many = await settle("f05-2", [BEGIN.repeat(40_000)]);
+			check("F05: 1 MiB of key headers settles quickly (no event-loop stall)", w.scrubMax <= 8192 && many.ms < 1000, `${many.ms} ms, scrub input ${w.scrubMax}`);
+			const k = await settle("f05-3", ["x".repeat(290) + PLANTED + " rest"]);
+			check("F05: a known value straddling the 300-character cut is still redacted", !String(k.p.result?.last_line).includes(PLANTED.slice(0, 8)), String(k.p.result?.last_line).slice(280));
+			// jobView keeps the END of the log: a key whose BEGIN falls before the kept part is redacted from the start.
+			const v = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f05-4" });
+			const vlog = join(w.dir, "plans", `${v.id}.log`);
+			writeFileSync(vlog, ["line 1", `${BEGIN}${body}${END} after the key`, "last line"].join("\n") + "\n");
+			edit(v.id, (j) => { j.status = "failed"; j.job = { pid: 1, started: new Date().toISOString(), log: vlog, exitFile: vlog + ".x" }; });
+			w.scrubMax = 0;
+			const out = pp.jobView(v.id).output;
+			check("F05: jobView cuts a huge log before scrubbing", w.scrubMax <= 32_768, `scrub input ${w.scrubMax}`);
+			check("F05: jobView redacts a key whose BEGIN was cut away and keeps the text after it", !out.includes("KEYBODY") && out.includes("after the key") && out.endsWith("last line"), out.slice(0, 80));
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
