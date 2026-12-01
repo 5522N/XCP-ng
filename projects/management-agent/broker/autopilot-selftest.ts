@@ -1,7 +1,7 @@
 // autopilot-selftest.ts: the autopilot's triggers, preconditions, limits and breaker with synthetic host state
 // (PHASE8.md 8b). Called from broker.ts --selftest. Never touches the host or the live state directory.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAutopilot, failedVmsFromPatchLog, krScript, parseKr } from "./autopilot.ts";
@@ -304,4 +304,42 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		host = { a: { power: "halted" } }; ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
 		check("autopilot: switched off, nothing runs", plans.length === 0);
 	} finally { rmSync(dir, { recursive: true, force: true }); }
+	await secondWaveChecks(check);
+}
+
+/** Second-wave checks (w2-broker), each in its own scratch directory so the shared sequence above is untouched.
+ *  `mini` builds an autopilot with one keep-running VM "a" that is up, and counts the dom0 reads and notes. */
+async function secondWaveChecks(check: (name: string, ok: boolean, detail?: string) => void) {
+	const NOW = Date.parse("2026-12-02T11:00:00Z");
+	const mini = (dir: string, over: Record<string, unknown> = {}) => {
+		const seen = { dom0: 0, logs: [] as string[], notes: [] as string[] };
+		const deps = {
+			stateDir: dir, configFile: join(dir, "remediation.json"), now: () => NOW,
+			dom0: async () => { seen.dom0++; return "KR|a|u-a|running||198.51.100.9||"; },
+			probe: async () => true, failedUnits: async () => [] as string[], backupState: async () => [], patchFailed: async () => ({ month: "", vms: [] as string[] }),
+			agentSnapshots: async () => [], osOf: async () => "linux" as const,
+			runPlan: async () => { const e: any = new Error("operation lock: busy"); e.status = 423; throw e; },
+			planStatus: () => undefined, busy: async () => ({ all: false, vms: [] as string[] }),
+			logmd: async (t: string) => { seen.logs.push(t); }, notify: async (_t: string, x: string) => { seen.notes.push(x); },
+			...over,
+		};
+		return { ap: createAutopilot(deps as any), seen };
+	};
+	const scratch = (name: string) => mkdtempSync(join(tmpdir(), `vmh000-autopilot-${name}-`));
+	const cfg = (dir: string, c: unknown) => writeFileSync(join(dir, "remediation.json"), typeof c === "string" ? c : JSON.stringify(c));
+
+	// H03 (guard E103): a state save that fails must not leave the running flag set (every later tick returned at once,
+	// so the autopilot stopped for good and silently); the failure is shown in the status with the last run time.
+	{
+		const dir = scratch("h03");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			mkdirSync(join(dir, "autopilot-state.json")); // a state "file" that cannot be written
+			const { ap, seen } = mini(dir);
+			await ap.tick().catch(() => {}); await ap.tick().catch(() => {});
+			const s = ap.status() as any;
+			check("H03: a failed state save does not stop later ticks, and status shows it with last_run and errors", seen.dom0 === 2 && typeof s.save_error === "string" && typeof s.last_run === "string" && typeof s.errors === "number",
+				JSON.stringify({ dom0: seen.dom0, save_error: s.save_error, last_run: s.last_run, errors: s.errors }));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
 }

@@ -386,14 +386,33 @@ export function createAutopilot(d: AutopilotDeps) {
 			if (!failures.length) { errors = 0; return; }
 			errors++;
 			const e: any = failures[0];
+			lastError = String(e?.message ?? e).slice(0, 300);
 			if (errors === 5) await d.notify("vmh000 autopilot", `the autopilot cannot check the host: ${String(e?.message ?? e).slice(0, 160)}`).catch(() => {});
 			throw e;
-		} finally { save(); running = false; }
+		} finally {
+			// H03 (guard E103): the flag first, then the save in its own try. A save that threw here used to leave
+			// `running` set, so every later tick returned at once: the autopilot stopped for good with no trace.
+			running = false;
+			lastRun = new Date(now()).toISOString();
+			try { save(); saveError = undefined; }
+			catch (e: any) {
+				const first = saveError === undefined;
+				saveError = String(e?.message ?? e).slice(0, 300);
+				console.error(`autopilot: cannot save its state: ${saveError}`);
+				// Told once per run of failures (not awaited: the tick is over and must not wait on a notification).
+				if (first) d.notify("vmh000 autopilot", `the autopilot cannot save its state file: ${saveError}`.slice(0, 240)).catch(() => {});
+			}
+		}
 	}
 	let errors = 0, resetUnreadable = 0, switchUnreadable = 0;
+	// H03: shown in status(): when the last tick ended, the last tick error, and a state save that is failing now.
+	let lastRun: string | undefined, lastError: string | undefined, saveError: string | undefined;
 	function status() {
 		return { enabled: switchState().on, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
-			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse() };
+			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse(),
+			last_run: lastRun, errors, last_error: lastError, save_error: saveError };
 	}
-	return { tick, status, start: (ms = 60_000) => { tick().catch(() => {}); return setInterval(() => { tick().catch(() => {}); }, ms).unref(); } };
+	// A rejected tick is logged (H03: it used to be discarded without a trace); the count is in status().errors.
+	const go = () => { tick().catch((e: any) => console.error(`autopilot: tick failed: ${String(e?.message ?? e).slice(0, 300)}`)); };
+	return { tick, status, start: (ms = 60_000) => { go(); return setInterval(go, ms).unref(); } };
 }
