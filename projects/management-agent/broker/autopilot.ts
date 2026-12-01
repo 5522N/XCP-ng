@@ -138,7 +138,13 @@ export function createAutopilot(d: AutopilotDeps) {
 		} catch { /* unreadable: below */ }
 		return { on: lastSwitch ?? false, unreadable: true };
 	}
-	const day = (t: number) => new Date(t).toISOString().slice(0, 10), month = (t: number) => new Date(t).toISOString().slice(0, 7);
+	// One clock for "a day" and "a month": the Mac's LOCAL date (E091). The limits, the attempt keys and the once-a-day
+	// notes used the UTC date while the snapshot (06:00) and patch (working hours) windows use local hours, so in a zone
+	// away from UTC the daily limits reset in the middle of the local day and the snapshot run could be skipped or
+	// doubled. The monthly patch log is named by the local month too (patch-monthly.sh's date).
+	const two = (n: number) => String(n).padStart(2, "0");
+	const day = (t: number) => { const x = new Date(t); return `${x.getFullYear()}-${two(x.getMonth() + 1)}-${two(x.getDate())}`; };
+	const month = (t: number) => day(t).slice(0, 7);
 
 	/** May runbook `rb` run on `target` now? (switch, breaker, limit, already running) */
 	function allowed(rb: Rb, target: string): string | undefined {

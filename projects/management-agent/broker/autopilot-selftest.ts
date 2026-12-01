@@ -146,6 +146,20 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		const s24 = ap.status() as any;
 		check("autopilot: a runbook whose plan record is missing is settled as interrupted after a grace time", stillRunning && s24.running["start:a"] !== pid0 && s24.recent.find((l: any) => l.plan === pid0)?.outcome === "interrupted" && s24.breaker["start:a"] === 1, JSON.stringify({ stillRunning, running: s24.running, breaker: s24.breaker }));
 
+		// E091: "a day" is the Mac's local day, the same clock as the 06:00 snapshot and patch working-hour windows.
+		// In a zone 13 h ahead of UTC, local midnight falls at 11:00Z: a second reboot of a still-silent VM is allowed
+		// then, not only at UTC midnight. (TZ is switched for this check only and restored.)
+		const oldTZ = process.env.TZ;
+		try {
+			process.env.TZ = "Pacific/Auckland";
+			host = { a: { power: "running", ip: "198.51.100.1" }, b: { power: "running", ip: "198.51.100.2" }, c: { power: "running", ip: "198.51.100.3" } };
+			const T0 = Date.parse("2026-12-02T10:00:00Z");
+			ap = fresh(); now = T0 - 20 * 60_000; up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true }; await ap.tick();
+			up["198.51.100.1"] = false;
+			for (now = T0 - 19 * 60_000; now <= T0 + 90 * 60_000; now += 60_000) { await ap.tick(); for (const id of Object.keys(statusOf)) statusOf[id] = "done"; }
+			check("autopilot: daily limits follow the local day (a new local day allows the next reboot)", plans.filter((p) => p.verb === "rb_reboot").length === 2, verbs().join());
+		} finally { if (oldTZ === undefined) delete process.env.TZ; else process.env.TZ = oldTZ; }
+
 		// service: only listed units.
 		host = { a: { power: "running", ip: "198.51.100.1" } }; up = { "198.51.100.1": true };
 		ap = fresh(); now = Date.parse("2026-12-02T11:05:00Z"); failed = ["nginx.service", "sshd.service"]; await ap.tick();
