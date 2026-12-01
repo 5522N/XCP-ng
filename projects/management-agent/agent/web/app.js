@@ -69,7 +69,8 @@ async function loadConversations() {
 	const list = $("#conv-list");
 	list.replaceChildren(...Object.entries(map).sort(([a], [b]) => (a === "ops" ? -1 : b === "ops" ? 1 : a.localeCompare(b))).map(([name, id]) =>
 		h("button", { class: name === state.conv ? "active" : "", onclick: () => openConversation(name), "aria-current": name === state.conv ? "true" : null }, h("span", { text: name }), h("span", { class: "n", text: `#${id}` }))));
-	if (!(state.conv in map)) state.conv = "ops";
+	// Object.hasOwn, not "in": "constructor" fits the name pattern and is inherited by every object (E079).
+	if (!Object.hasOwn(map, state.conv)) state.conv = "ops";
 }
 
 function renderEntry(e) {
@@ -402,7 +403,7 @@ $("#new-conv").addEventListener("submit", async (ev) => {
 	state.conv = name; localStorage.setItem("vmh-conv", name); state.seen.clear(); state.lastId = 0; state.stream?.close();
 	$("#transcript").replaceChildren(h("div", { class: "hint", text: `New conversation "${name}": it is created when you send the first message.` }));
 	$("#conv-title").textContent = name; $("#prompt").focus();
-	const unsub = setInterval(async () => { const map = await api("/api/conversations").catch(() => ({})); if (name in map) { clearInterval(unsub); if (state.conv === name) openConversation(name); } }, 1500);
+	const unsub = setInterval(async () => { const map = await api("/api/conversations").catch(() => ({})); if (Object.hasOwn(map, name)) { clearInterval(unsub); if (state.conv === name) openConversation(name); } }, 1500);
 });
 $("#new-conv-name").addEventListener("input", (ev) => ev.target.setCustomValidity(""));
 $$(".tabs .nav-item").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
