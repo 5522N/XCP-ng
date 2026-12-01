@@ -117,6 +117,9 @@ function cutWindow(text: string, keep: number, side: "head" | "tail"): { text: s
 }
 // Verbs whose VM must not be contained, re-checked at execute (F08): the ones resolve() gates with notContained, the
 // autopilot's patch retry, and sandbox_reset (which then needs the owner's Touch ID).
+// The plan verbs that act through an XO call inline (no job script on dom0 to refuse a contained VM): re-checked
+// once more right before the call (REVIEW-5).
+const INLINE_XO_VERBS = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot"]);
 const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot", "patch_vm", "rb_patch", "sandbox_reset"]);
 /** A process's start time as `ps -o lstart=` prints it (fixed at fork, unchanged by exec), or undefined when ps has no
  *  such process or cannot run. Recorded with a job's pid and compared in poll() (E033). Synchronous, but ps answers
@@ -496,6 +499,23 @@ export function createPlans(d: Deps) {
 		p.status = "executing"; save(p);
 		await d.logmd(`Executing plan** \`${p.id}\`: ${p.summary}.`);
 		const r = p.resolved as any;
+		// The LOG.md write above is awaited (a python3 process): a containment can land meanwhile. The inline XO actions
+		// have no second layer on dom0, so the VM is read once more right before XO is called (REVIEW-5); contained now,
+		// or not readable, means nothing is done and the lock is released.
+		if (INLINE_XO_VERBS.has(p.verb)) {
+			let stop: string | undefined, contained = false;
+			try { d.invalidate(); contained = ((await d.vmByName(String(r.vm))).tags ?? []).includes("contained"); }
+			catch (e: any) { stop = `could not read ${r.vm} again before acting: ${d.scrub(String(e?.message ?? e)).slice(0, 200)}`; }
+			if (contained || stop) {
+				inflight.delete(p.id);
+				if (contained) { p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `${r.vm} was contained after this plan was approved` }; }
+				else { p.status = "failed"; p.result = { error: stop }; }
+				d.lockRelease(holder(p)); save(p);
+				await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. ${contained ? `${r.vm} was contained just before the action` : "The VM could not be read again"}; nothing was changed.`);
+				if (contained) throw new d.VerbError(409, `${r.vm} is CONTAINED (emergency stop) since this plan was approved: only the owner can release it first (vm_release, Touch ID)`);
+				return p;
+			}
+		}
 		try {
 			switch (p.verb) {
 				case "vm_start": p.result = await d.xoPost(`vms/${r.uuid}/actions/start?sync=true`); break;

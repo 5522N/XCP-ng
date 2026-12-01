@@ -444,5 +444,21 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const fin = await waitJob(b.id);
 			check("REVIEW-4: a running job polled under another locale and time zone is still running (not interrupted)", mid === "executing" && fin.status === "done", `${mid} then ${fin.status}`);
 		}
+		// REVIEW-5 (F08): a containment that lands while execute() writes its "Executing plan" LOG.md entry still stops an
+		// inline XO action (start, clean shutdown, clean reboot) before XO is called.
+		{
+			const { pp, w, signFor, contain } = world(root, "rv5");
+			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "rv5-1" });
+			await pp.approve(p.id, signFor(p.id));
+			let release = () => {};
+			w.hold = new Promise<void>((r) => { release = r; });
+			const ex = pp.execute(p.id).then((r) => r.status, (e: any) => `error ${e?.status}`);
+			await sleep(100); // execute() now waits for its LOG.md entry
+			contain("lab-off");
+			release(); w.hold = undefined;
+			const exs = await ex;
+			check("REVIEW-5: a VM contained during the LOG.md write is not started (409, denied, lock released, no XO call)", exs === "error 409" && pp.get(p.id).status === "denied" && w.xo.length === 0 && w.lock === undefined,
+				`execute=${exs} final=${pp.get(p.id).status} xo=${w.xo.length}`);
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
