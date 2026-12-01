@@ -1,6 +1,7 @@
 // autopilot-selftest.ts: the autopilot's triggers, preconditions, limits and breaker with synthetic host state
 // (PHASE8.md 8b). Called from broker.ts --selftest. Never touches the host or the live state directory.
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAutopilot, failedVmsFromPatchLog, krScript, parseKr } from "./autopilot.ts";
@@ -10,6 +11,21 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 	const kr = parseKr(["KR|lab-rhel|u-z|halted|os:rocky||Dec  2 10:40:01|20261202T09:00:00Z", "KR|xo|u-x|running||192.0.2.8||", "KR|ghost|-|missing||||"].join("\n"), NOW);
 	check("autopilot: parses dom0 state, the XAPI audit time of an API shutdown and the last start", kr.length === 3 && kr[0].apiShutdownAt === Date.parse("Dec 2 10:40:01 2026") && kr[0].startedAt === Date.parse("2026-12-02T09:00:00Z") && kr[1].ip === "192.0.2.8" && kr[2].power === "missing");
 	check("autopilot: the dom0 script refuses names with quotes", !krScript(["ok-vm", "bad'name"]).includes("bad'name"));
+	// E084: every use of a name in the dom0 script is a single-quoted literal, so shell syntax that the name filter lets
+	// through ($, backticks, double quotes) is printed, never run. The script runs here under a local bash with a stub
+	// `xe` (nothing reaches dom0): a name "…ghost…" is missing, any other exists and is running.
+	const krRun = (names: string[]) => spawnSync("/bin/bash", ["-c", 'xe() { case "$*" in *ghost*vm-list*|*vm-list*ghost*) echo "";; *vm-list*) echo u-1;; *power-state*) echo running;; *) echo "";; esac; }\n' + krScript(names)], { encoding: "utf8" }).stdout;
+	const inj = krRun(["lab-$(echo RAN)", "ghost-`echo RAN`"]);
+	check("autopilot: a VM name is never run as shell code in the dom0 script (both branches)", inj.includes("KR|lab-$(echo RAN)|u-1|running|") && inj.includes("KR|ghost-`echo RAN`|-|missing|") && !inj.includes("|RAN") && !/-RAN\|/.test(inj), inj);
+
+	// E022: dom0 turns the audit stamp into epoch seconds in ITS OWN zone (date -d), so the Mac's zone never shifts a
+	// deliberate shutdown; the epoch wins over the text. A stamp that comes out in the future is last year's.
+	const e1 = Date.parse("2026-12-02T09:40:01Z") / 1000;
+	const kz = parseKr([`KR|a|u-a|halted||| Dec  2 10:40:01|20261202T09:00:00Z|${e1}`, `KR|b|u-b|halted|||Dec 31 23:59:00||${Date.parse("2027-12-31T23:59:00Z") / 1000}`].join("\n"), Date.parse("2027-01-01T00:05:00Z"));
+	check("autopilot: the audit time comes from dom0's epoch, not the Mac's zone", kz[0]?.apiShutdownAt === e1 * 1000, String(kz[0]?.apiShutdownAt));
+	check("autopilot: an audit epoch in the future (no year in the log) is taken a year earlier", kz[1]?.apiShutdownAt === Date.parse("2026-12-31T23:59:00Z"), String(kz[1]?.apiShutdownAt));
+	const krDate = spawnSync("/bin/bash", ["-c", 'xe() { case "$*" in *vm-list*) echo u-1;; *power-state*) echo halted;; *) echo "";; esac; }\ngrep() { case "$1" in -h) echo "Dec  2 10:40:01 host xapi: audit";; esac; }\ndate() { [ "$1" = -d ] && echo 1764668401; }\n' + krScript(["lab-a"])], { encoding: "utf8" }).stdout;
+	check("autopilot: the dom0 script prints the audit stamp's epoch as the last field", parseKr(krDate, NOW)[0]?.apiShutdownAt === 1764668401_000, krDate);
 
 	const dir = mkdtempSync(join(tmpdir(), "vmh000-autopilot-selftest-"));
 	try {
@@ -20,20 +36,29 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		let host: Record<string, { power: string; tags?: string; ip?: string; audit?: string; started?: string }> = {};
 		let up: Record<string, boolean> = {}, failed: string[] = [], backups: any[] = [], snaps: any[] = [], patchF = { month: "", vms: [] as string[] };
 		let plans: { verb: string; args: any; key: string; by: string }[] = [], statusOf: Record<string, string> = {}, lockBusy = false;
+		// Like plans.ts createInternal + execute: a key made while the lock was busy keeps its approved plan, and that
+		// plan lapses (status expired, execute answers 409) once it has waited more than 45 min (RUN_WINDOW_MS).
+		let xoDown = false;
+		let waiting: Record<string, number> = {}, dom0Down = false, lockFollowsPlans = false, failUuids: string[] = [];
 		const deps = {
 			stateDir: dir, configFile: cfgFile, now: () => now,
-			dom0: async () => Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"),
+			dom0: async () => { if (dom0Down) throw new Error("dom0: ssh: connect timed out"); return Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"); },
 			probe: async (ip: string) => up[ip] ?? false,
 			failedUnits: async () => failed, backupState: async () => backups, patchFailed: async () => patchF, agentSnapshots: async () => snaps,
-			osOf: async (vm: string) => { if (vm === "gone-vm") throw new Error("no such VM"); return "linux" as const; },
+			// Like broker.ts vmByName: 404 for a name that is no VM, 502 when XO cannot be asked.
+			osOf: async (vm: string) => { if (xoDown) { const e: any = new Error("XO API call failed (exit 1)"); e.status = 502; throw e; } if (vm === "gone-vm") { const e: any = new Error("no VM called gone-vm"); e.status = 404; throw e; } return "linux" as const; },
 			runPlan: async (verb: string, args: any, _s: string, key: string, by: string) => {
-				if (lockBusy) { const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
+				if (waiting[key] !== undefined && now - waiting[key] > 45 * 60_000) { const e: any = new Error("plan p-lapsed is expired; only an approved plan runs"); e.status = 409; throw e; }
+				if (lockBusy || (lockFollowsPlans && Object.values(statusOf).includes("executing"))) { waiting[key] ??= now; const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
+				delete waiting[key];
+				if (failUuids.includes(args?.uuid)) { const e: any = new Error("XO: snapshot call failed"); e.status = 502; throw e; }
 				const id = `p-${plans.length}`; plans.push({ verb, args, key, by }); statusOf[id] = "executing"; return { id, status: "executing" };
 			},
 			planStatus: (id: string) => statusOf[id], busy: async () => ({ all: false, vms: [] as string[] }),
-			logmd: async () => {}, notify: async () => {},
+			logmd: async (t: string) => { logs.push(t); }, notify: async () => {},
 		};
-		const fresh = () => { rmSync(join(dir, "autopilot-state.json"), { force: true }); plans = []; statusOf = {}; return createAutopilot(deps); };
+		let logs: string[] = [];
+		const fresh = () => { rmSync(join(dir, "autopilot-state.json"), { force: true }); plans = []; statusOf = {}; waiting = {}; return createAutopilot(deps); };
 		const verbs = () => plans.map((p) => `${p.verb}:${p.args.vm ?? p.args.job ?? p.args.uuid}`);
 
 		// start: deliberate (API shutdown in the last 24 h) is left alone; halted by itself waits the grace time, then starts.
@@ -71,6 +96,13 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		ap = fresh(); now = NOW; up = { "198.51.100.1": false, "198.51.100.2": true, "198.51.100.3": true };
 		for (let i = 0; i <= 16; i++) { now = NOW + i * 60_000; await ap.tick(); }
 		check("autopilot reboot: a VM never seen alive is not rebooted", plans.length === 0);
+		// E088: "most" means more than half. With two probed VMs, one dead VM is the VM's problem (the other answers).
+		host = { a: { power: "running", ip: "198.51.100.1" }, b: { power: "running", ip: "198.51.100.2" } };
+		ap = fresh(); now = NOW; up = { "198.51.100.1": true, "198.51.100.2": true }; await ap.tick();
+		up["198.51.100.1"] = false;
+		for (let i = 1; i <= 16; i++) { now = NOW + i * 60_000; await ap.tick(); }
+		check("autopilot reboot: one of two probed VMs silent -> it is rebooted (half is not most)", verbs().join() === "rb_reboot:a", verbs().join());
+		host = { a: { power: "running", ip: "198.51.100.1" }, b: { power: "running", ip: "198.51.100.2" }, c: { power: "running", ip: "198.51.100.3" } };
 
 		// limits and breaker: reboot 1/day; two failures in a row stop it.
 		ap = fresh(); now = NOW; up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true }; await ap.tick();
@@ -81,6 +113,15 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		ap = fresh(); now = NOW; host = { a: { power: "halted" } }; up = {};
 		await ap.tick(); now += 11 * 60_000; lockBusy = true; await ap.tick(); lockBusy = false; now += 60_000; await ap.tick();
 		check("autopilot: a busy operation lock defers the fix (retried next cycle)", verbs().join() === "rb_start:a");
+		// E086/E012: a lock busy for longer than the 45-min run window (patch night, a 4-hour backup re-run) lets the
+		// waiting plan lapse; that is a "make a new plan", never a failure, so the breaker stays shut and the VM is
+		// started once the lock is free.
+		ap = fresh(); now = NOW;
+		await ap.tick(); now += 11 * 60_000; lockBusy = true;
+		for (let i = 0; i < 100; i++) { await ap.tick(); now += 60_000; }
+		lockBusy = false; await ap.tick();
+		const brk = (ap.status() as any).breaker, failedLedger = (ap.status() as any).recent.filter((l: any) => l.outcome === "failed").length;
+		check("autopilot: a plan that lapsed behind a lock busy for 100 min is remade, not counted (breaker shut, VM started)", verbs().join() === "rb_start:a" && !Object.keys(brk).length && failedLedger === 0, `${verbs().join()} ${JSON.stringify(brk)} failed=${failedLedger}`);
 		// breaker: two failed starts in a row, then it stops.
 		ap = fresh(); now = NOW;
 		for (let k = 0; k < 3; k++) {
@@ -89,12 +130,75 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 			now += 60_000; await ap.tick();
 		}
 		check("autopilot breaker: two failures in a row stop the runbook on that VM", plans.filter((p) => p.verb === "rb_start").length === 2, verbs().join());
+		// E087: a reset request read half-written is kept for the next cycle, never deleted unread.
+		const resetFile = join(dir, "autopilot-reset.json");
+		writeFileSync(resetFile, '{"keys":["start:a"'); now += 60_000; await ap.tick();
+		const keptHalf = existsSync(resetFile) && (ap.status() as any).breaker["start:a"] === 2;
+		writeFileSync(resetFile, '{"keys":["start:a"]}'); now += 60_000; await ap.tick();
+		check("autopilot breaker: a half-written reset request is kept and applied once it reads whole", keptHalf && !existsSync(resetFile) && !(ap.status() as any).breaker["start:a"], `kept=${keptHalf}`);
+
+		// E024: a runbook whose plan record is gone (or never reads again) is settled as interrupted after 10 min,
+		// instead of staying "already running" for ever.
+		host = { a: { power: "halted" } }; up = {};
+		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
+		const pid0 = Object.values((ap.status() as any).running)[0] as string;
+		delete statusOf[pid0];
+		now += 5 * 60_000; await ap.tick();
+		const stillRunning = (ap.status() as any).running["start:a"] === pid0;
+		now += 10 * 60_000; await ap.tick();
+		const s24 = ap.status() as any;
+		check("autopilot: a runbook whose plan record is missing is settled as interrupted after a grace time", stillRunning && s24.running["start:a"] !== pid0 && s24.recent.find((l: any) => l.plan === pid0)?.outcome === "interrupted" && s24.breaker["start:a"] === 1, JSON.stringify({ stillRunning, running: s24.running, breaker: s24.breaker }));
+
+		// E091: "a day" is the Mac's local day, the same clock as the 06:00 snapshot and patch working-hour windows.
+		// In a zone 13 h ahead of UTC, local midnight falls at 11:00Z: a second reboot of a still-silent VM is allowed
+		// then, not only at UTC midnight. (TZ is switched for this check only and restored.)
+		const oldTZ = process.env.TZ;
+		try {
+			process.env.TZ = "Pacific/Auckland";
+			host = { a: { power: "running", ip: "198.51.100.1" }, b: { power: "running", ip: "198.51.100.2" }, c: { power: "running", ip: "198.51.100.3" } };
+			const T0 = Date.parse("2026-12-02T10:00:00Z");
+			ap = fresh(); now = T0 - 20 * 60_000; up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true }; await ap.tick();
+			up["198.51.100.1"] = false;
+			for (now = T0 - 19 * 60_000; now <= T0 + 90 * 60_000; now += 60_000) { await ap.tick(); for (const id of Object.keys(statusOf)) statusOf[id] = "done"; }
+			check("autopilot: daily limits follow the local day (a new local day allows the next reboot)", plans.filter((p) => p.verb === "rb_reboot").length === 2, verbs().join());
+		} finally { if (oldTZ === undefined) delete process.env.TZ; else process.env.TZ = oldTZ; }
 
 		// service: only listed units.
 		host = { a: { power: "running", ip: "198.51.100.1" } }; up = { "198.51.100.1": true };
 		ap = fresh(); now = Date.parse("2026-12-02T11:05:00Z"); failed = ["nginx.service", "sshd.service"]; await ap.tick();
 		check("autopilot service: only a unit on the VM's list is restarted", verbs().join() === "rb_service:a" && plans[0].args.unit === "nginx.service");
 		failed = [];
+
+		// E089: service and backup checks run when their interval has passed, not only in a tick that lands exactly on a
+		// minute divisible by 5 or 10 (ticks here come at minutes ending in 1, so the old rule never ran them).
+		host = { a: { power: "running", ip: "198.51.100.1" } }; up = { "198.51.100.1": true };
+		ap = fresh(); failed = []; backups = [];
+		for (let i = 0; i < 3; i++) {
+			now = Date.parse("2026-12-02T11:01:00Z") + i * 10 * 60_000;
+			if (i === 1) { failed = ["nginx.service"]; backups = [{ job: "nightly", schedule: "s-1", status: "failure", start: now - 3600_000 }]; }
+			await ap.tick();
+		}
+		check("autopilot: service and backup checks do not depend on a tick landing in an exact minute", verbs().sort().join() === "rb_backup:nightly,rb_service:a", verbs().join());
+		failed = []; backups = [];
+
+		// E090: dom0 unreachable stops only the keep-running checks: a failed backup is still re-run, and the tick still
+		// reports the dom0 failure (so "cannot check the host" is still counted).
+		host = { a: { power: "running", ip: "198.51.100.1" } }; dom0Down = true;
+		ap = fresh(); now = Date.parse("2026-12-02T11:10:00Z");
+		backups = [{ job: "nightly", schedule: "s-1", status: "failure", start: now - 9 * 3600_000 }];
+		let dom0Err = ""; await ap.tick().catch((e) => { dom0Err = String(e?.message ?? e); });
+		check("autopilot: with dom0 unreachable the backup re-run still runs, and the tick still reports the dom0 error", verbs().join() === "rb_backup:nightly" && /dom0/.test(dom0Err), `${verbs().join()} err=${dom0Err}`);
+		dom0Down = false; backups = [];
+		// REVIEW-1 (E090): the snapshot runbook DOES need dom0 (runbook.sh snapshot runs xe over ssh), so it is not started
+		// in a cycle whose dom0 read failed; the day stays open and it starts once dom0 answers again.
+		host = { a: { power: "running", ip: "198.51.100.1" } }; up = { "198.51.100.1": true }; dom0Down = true;
+		ap = fresh(); now = Date.parse("2026-12-02T07:00:00Z");
+		snaps = [{ uuid: "55555555-5555-5555-5555-555555555555", name: "old-dom0", vm: "a", created: now - 20 * 86400_000 }];
+		await ap.tick().catch(() => {});
+		const whileDown = plans.length;
+		dom0Down = false; now += 60_000; await ap.tick();
+		check("autopilot snapshot: not started while dom0 cannot be read, started once it answers (same day)", whileDown === 0 && plans.length === 1 && plans[0].args.uuid === "55555555-5555-5555-5555-555555555555", `whileDown=${whileDown} then=${verbs().join()}`);
+		snaps = [];
 
 		// backup: a failed run in 26 h is re-run through its schedule; a success is not.
 		host = {}; ap = fresh(); now = Date.parse("2026-12-02T11:10:00Z");
@@ -109,6 +213,35 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		await ap.tick();
 		check("autopilot snapshot: only agent-made snapshots older than 14 days are deleted", plans.length === 1 && plans[0].verb === "rb_snapshot" && plans[0].args.uuid === "11111111-1111-1111-1111-111111111111");
 		snaps = [];
+		// E092: several old snapshots are deleted one per cycle (each job holds the operation lock), all on the same
+		// day, without leaving approved plans waiting for the lock; a deleted one is never tried again.
+		ap = fresh(); now = Date.parse("2026-12-02T07:00:00Z"); lockFollowsPlans = true;
+		const old = (k: number) => ({ uuid: `3333333${k}-3333-3333-3333-333333333333`, name: `old-${k}`, vm: "a", created: now - 20 * 86400_000 });
+		snaps = [old(1), old(2), old(3), { uuid: "44444444-4444-4444-4444-444444444444", name: "new", vm: "a", created: now - 86400_000 }];
+		for (let i = 0; i < 8; i++) { await ap.tick(); for (const id of Object.keys(statusOf)) statusOf[id] = "done"; now += 60_000; }
+		const sameDay = plans.map((p) => p.args.uuid), leftWaiting = Object.keys(waiting).length;
+		now = Date.parse("2026-12-03T07:00:00Z"); await ap.tick();
+		check("autopilot snapshot: all due snapshots are deleted the same day, one at a time, none left waiting, none twice",
+			sameDay.length === 3 && new Set(sameDay).size === 3 && leftWaiting === 0 && plans.length === 3, `${sameDay.join()} waiting=${leftWaiting} total=${plans.length}`);
+		// A snapshot stopped by its breaker, first in the list, must not hold the others back after one busy-lock cycle
+		// (run() used to keep the busy flag of an earlier call when it refused one).
+		ap = fresh(); now = Date.parse("2026-12-02T07:00:00Z");
+		snaps = [old(1)]; failUuids = [old(1).uuid];
+		for (const at of ["2026-12-02T07:00:00Z", "2026-12-02T07:01:00Z", "2026-12-03T07:00:00Z", "2026-12-03T07:01:00Z"]) { now = Date.parse(at); await ap.tick(); }
+		const brk1 = (ap.status() as any).breaker[`snapshot:${old(1).uuid}`];
+		failUuids = []; snaps = [old(1), old(2), old(3)];
+		now = Date.parse("2026-12-04T07:00:00Z"); lockBusy = true; await ap.tick(); lockBusy = false;
+		for (let i = 1; i <= 6; i++) { now = Date.parse("2026-12-04T07:00:00Z") + i * 60_000; await ap.tick(); for (const id of Object.keys(statusOf)) statusOf[id] = "done"; }
+		check("autopilot snapshot: one stopped by its breaker does not hold the others back after a busy-lock cycle",
+			brk1 === 2 && plans.map((p) => p.args.uuid).sort().join() === [old(2).uuid, old(3).uuid].join(), `breaker=${brk1} started=${plans.map((p) => p.args.name).join()}`);
+		lockFollowsPlans = false; snaps = [];
+		// REVIEW-3 (E086 + E092): a snapshot whose plan lapsed behind a busy lock keeps the day open and is deleted the
+		// same day once the lock frees (lock busy 07:00-07:50, free until 08:20).
+		ap = fresh(); now = Date.parse("2026-12-02T07:00:00Z"); snaps = [old(5)];
+		lockBusy = true;
+		for (let i = 0; i < 80; i++) { if (i === 50) lockBusy = false; await ap.tick(); now += 60_000; }
+		check("autopilot snapshot: a plan that lapsed behind the lock does not end the day; deleted once the lock frees", plans.length === 1 && plans[0].args.uuid === old(5).uuid, `started=${plans.length}`);
+		lockBusy = false; snaps = [];
 
 		// patch retry: this month's failures, in working hours, never xo.
 		ap = fresh(); now = Date.parse("2026-12-10T08:00:00Z"); patchF = { month: "2026-12", vms: ["lab-rhel", "xo"] };
@@ -118,10 +251,29 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		check("autopilot patch: retried in working hours only, never xo", early === 0 && verbs().join() === "rb_patch:lab-rhel");
 		now = Date.parse("2026-12-10T13:00:00Z"); statusOf["p-0"] = "failed"; await ap.tick();
 		check("autopilot patch: once a month per VM", plans.length === 1);
+		// E085: no "did NOT … already running" entry while a runbook runs; a retry that succeeded is not reported as a
+		// refusal for the rest of the month; a failed retry's "limit reached" is said once per limit period (month).
+		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); patchF = { month: "2026-12", vms: ["lab-rhel"] }; logs = [];
+		await ap.tick(); now += 60_000; await ap.tick();
+		const saidRunning = logs.some((l) => /already running/.test(l));
+		statusOf["p-0"] = "done";
+		for (const at of ["2026-12-10T13:00:00Z", "2026-12-11T12:00:00Z", "2026-12-12T12:00:00Z"]) { now = Date.parse(at); await ap.tick(); }
+		check("autopilot: no 'already running' entry, and a patch retry that succeeded is not reported as refused afterwards", !saidRunning && plans.length === 1 && !logs.some((l) => /did NOT patch/.test(l)), logs.join(" / "));
+		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); logs = [];
+		await ap.tick(); statusOf["p-0"] = "failed";
+		for (const at of ["2026-12-10T13:00:00Z", "2026-12-11T12:00:00Z", "2026-12-12T12:00:00Z"]) { now = Date.parse(at); await ap.tick(); }
+		check("autopilot: a monthly limit is announced once a month, not every day", logs.filter((l) => /did NOT patch lab-rhel: limit reached/.test(l)).length === 1, logs.join(" / "));
 		// A failed name that is no VM any more is skipped; the tick goes on and the real VM is still retried.
 		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); patchF = { month: "2026-12", vms: ["gone-vm", "lab-rhel"] };
 		let threw = false; await ap.tick().catch(() => { threw = true; });
 		check("autopilot patch: a failed name that is no VM any more does not stop the tick", !threw && verbs().join() === "rb_patch:lab-rhel");
+		patchF = { month: "", vms: [] };
+		// REVIEW-2: with XO (and dom0) down, a failed VM is NOT reported as "not a VM now"; it is retried once XO answers.
+		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); patchF = { month: "2026-12", vms: ["lab-rhel"] }; logs = []; dom0Down = true; xoDown = true;
+		await ap.tick().catch(() => {});
+		const falseGone = logs.filter((l) => /is not a VM now/.test(l)).length, triedDown = plans.length;
+		dom0Down = false; xoDown = false; now += 60_000; await ap.tick();
+		check("autopilot patch: XO unreachable is not 'not a VM now'; the retry runs once XO answers", falseGone === 0 && triedDown === 0 && verbs().join() === "rb_patch:lab-rhel", `notes=${falseGone} then=${verbs().join()}`);
 		patchF = { month: "", vms: [] };
 		// The failed names come from the run's result line, never from the free-text summary.
 		const plog = ["=== 2026-12-09 03:30:01 patch-monthly start (dry-run=0 force=0, run day 9)",
@@ -130,6 +282,22 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		check("autopilot patch: failed VM names are read from the result line (names with commas and spaces survive)", failedVmsFromPatchLog(plog).join("|") === "lab-rhel|win, 2");
 		check("autopilot patch: a log without a result line, or with a broken one, names nothing", failedVmsFromPatchLog(plog.split("\n").slice(0, 2).join("\n")).length === 0
 			&& failedVmsFromPatchLog("=== x result {broken}").length === 0 && failedVmsFromPatchLog('=== x result {"failed":"lab"}').length === 0);
+
+		// E023: a switch file that cannot be read (caught half-written by autopilot-ctl.sh, or damaged) never means ON:
+		// the last value read is kept, and with none read yet the autopilot does nothing.
+		host = { a: { power: "halted" } }; up = {};
+		writeFileSync(join(dir, "autopilot.json"), JSON.stringify({ enabled: false }));
+		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000;
+		logs = []; writeFileSync(join(dir, "autopilot.json"), '{"enab'); await ap.tick();
+		// REVIEW-4: one unreadable read (caught mid-write) is not yet worth a note; three cycles in a row are.
+		const noteAfterOne = logs.some((l) => /autopilot\.json cannot be read/.test(l));
+		await ap.tick(); await ap.tick();
+		check("autopilot: an unreadable switch file is reported after 3 cycles, not after one", !noteAfterOne && logs.some((l) => /autopilot\.json cannot be read/.test(l)), logs.join(" / "));
+		check("autopilot: an unreadable switch file keeps the last value read (off stays off)", plans.length === 0 && (ap.status() as any).enabled === false, verbs().join());
+		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
+		check("autopilot: an unreadable switch file with no earlier reading counts as off", plans.length === 0, verbs().join());
+		writeFileSync(join(dir, "autopilot.json"), JSON.stringify({ enabled: true })); now += 60_000; await ap.tick();
+		check("autopilot: once the switch file reads again, ON works", verbs().join() === "rb_start:a", verbs().join());
 
 		// switch off: nothing runs.
 		writeFileSync(join(dir, "autopilot.json"), JSON.stringify({ enabled: false }));

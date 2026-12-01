@@ -29,6 +29,9 @@ type Ledger = { rb: Rb; target: string; at: string; plan?: string; outcome?: "do
 type State = {
 	ledger: Ledger[]; breaker: Record<string, number>; haltSeen: Record<string, number>; announced: Record<string, string>;
 	live: Record<string, { lastOk?: number; failingSince?: number }>; lastSnapshotDay?: string; running: Record<string, string>; // key -> plan id
+	lapsed: Record<string, number>; // attempt key -> how many of its approved plans lapsed while the lock was busy (E086)
+	unknownSince: Record<string, number>; // plan id -> when its status first could not be read (E024)
+	lastServiceCheck?: number; lastBackupCheck?: number; // when those periodic checks last ran (E089)
 };
 export const LIMITS: Record<Rb, { n: number; per: "day" | "month" }> = {
 	start: { n: 3, per: "day" }, reboot: { n: 1, per: "day" }, service: { n: 3, per: "day" }, backup: { n: 1, per: "day" }, snapshot: { n: 50, per: "day" }, patch: { n: 1, per: "month" },
@@ -37,24 +40,38 @@ const MIN = 60_000;
 
 /** The dom0 script for the keep-running VMs: power, tags, address, and the latest API shutdown in XAPI's audit log. */
 export function krScript(names: string[]): string {
-	// Names go in as single-quoted literals: they come from remediation.json (the owner's repo), and quotes are refused.
+	// Names go in ONLY as single-quoted literals (name-label='…' and the start of each echoed KR line): they come from
+	// remediation.json (the owner's repo), single quotes, backslashes, slashes and control characters are refused, and
+	// inside single quotes nothing else is special. Double quotes are never used around a name: there $, backticks and
+	// " would still be live, and a name such as "lab-$(cmd)" would run cmd on dom0 (E084).
 	const safe = names.filter((n) => /^[^'\\/\u0000-\u001f]{1,200}$/.test(n));
 	return safe.map((n) => `u=$(xe vm-list name-label='${n}' is-a-snapshot=false is-control-domain=false --minimal)
-case "$u" in ""|*,*) echo "KR|${n}|-|missing||||";; *)
+case "$u" in ""|*,*) echo 'KR|${n}|-|missing||||';; *)
   ip=$(xe vm-param-get uuid=$u param-name=networks 2>/dev/null | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
   a=$(grep -h -E "audit\\] VM\\.(clean_shutdown|hard_shutdown|shutdown|suspend): VM = '$u" /var/log/xensource.log.1 /var/log/xensource.log 2>/dev/null | tail -1 | cut -c1-15)
-  echo "KR|${n}|$u|$(xe vm-param-get uuid=$u param-name=power-state)|$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')|$ip|$a|$(xe vm-param-get uuid=$u param-name=start-time 2>/dev/null)";;
+  e=; [ -n "$a" ] && e=$(date -d "$a" +%s 2>/dev/null)
+  echo 'KR|${n}|'"$u|$(xe vm-param-get uuid=$u param-name=power-state)|$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')|$ip|$a|$(xe vm-param-get uuid=$u param-name=start-time 2>/dev/null)|$e";;
 esac`).join("\n");
 }
-/** Parse krScript output. The audit timestamp ("Nov 30 12:51:07", no year) is taken in the current year, or the
- *  previous one when that would be in the future. */
+/** Parse krScript output. The audit timestamp ("Nov 30 12:51:07", no year) is in dom0's local time, so dom0 also prints
+ *  it as epoch seconds (date -d, in dom0's own zone: the last field) and that is used (E022: parsing the text here took
+ *  it in the Mac's zone, so a deliberate shutdown could shift before the last start when the two zones differ). An
+ *  epoch in the future means the stamp was last year's (date -d assumes the current year). Only when dom0 printed no
+ *  epoch (date failed) is the text parsed here as before: in the current year, or the previous one when that would
+ *  be in the future. */
 export function parseKr(text: string, now: number): KrVm[] {
 	const out: KrVm[] = [];
 	for (const l of text.split("\n")) {
 		const f = l.split("|");
 		if (f[0] !== "KR" || f.length < 7) continue;
 		let apiShutdownAt: number | undefined;
-		if (f[6]) {
+		const ep = (f[8] ?? "").trim();
+		if (f[6] && /^\d{9,11}$/.test(ep)) {
+			const e = new Date(Number(ep) * 1000);
+			// Same calendar date and UTC time a year earlier (the zone offset on one date is the same in both years).
+			if (e.getTime() > now + MIN) e.setUTCFullYear(e.getUTCFullYear() - 1);
+			apiShutdownAt = e.getTime();
+		} else if (f[6]) {
 			const y = new Date(now).getFullYear();
 			let t = Date.parse(`${f[6]} ${y}`);
 			if (t > now + MIN) t = Date.parse(`${f[6]} ${y - 1}`);
@@ -104,15 +121,36 @@ export function createAutopilot(d: AutopilotDeps) {
 	const swFile = join(d.stateDir, "autopilot.json"), stFile = join(d.stateDir, "autopilot-state.json");
 	if (!existsSync(swFile)) writeFileSync(swFile, JSON.stringify({ enabled: true }, null, 1), { mode: 0o600 });
 	const read = <T>(f: string, def: T): T => { try { return { ...def, ...JSON.parse(readFileSync(f, "utf8")) }; } catch { return def; } };
-	let st: State = read<State>(stFile, { ledger: [], breaker: {}, haltSeen: {}, announced: {}, live: {}, running: {} });
+	let st: State = read<State>(stFile, { ledger: [], breaker: {}, haltSeen: {}, announced: {}, live: {}, running: {}, lapsed: {}, unknownSince: {} });
+	st.lapsed ??= {}; st.unknownSince ??= {}; // a state file from before E086/E024 has none
 	const save = () => writeFileSync(stFile, JSON.stringify(st, null, 1), { mode: 0o600 });
 	const cfg = (): RemediationConfig => read<RemediationConfig>(d.configFile, { keep_running: {}, services: {}, start_grace_min: 10, reboot_after_min: 15, snapshot_max_age_days: 14, patch_retry_hours: [10, 20] });
 	let running = false;
-	const day = (t: number) => new Date(t).toISOString().slice(0, 10), month = (t: number) => new Date(t).toISOString().slice(0, 7);
+	let lockWasBusy = false; // set by run() when its last attempt met a busy operation lock (423)
+	/** The switch (E023). A file that exists but cannot be read (autopilot-ctl.sh rewrites it in place, so a read can
+	 *  meet it empty or half-written; or a crash damaged it) does NOT fall back to the default ON: the last value read
+	 *  successfully is kept, and with none read since the broker started it counts as OFF (acting is the risky side).
+	 *  A missing file is the first start's default ON (the file is created above), or the last value read. */
+	let lastSwitch: boolean | undefined;
+	function switchState(): { on: boolean; unreadable: boolean } {
+		if (!existsSync(swFile)) return { on: lastSwitch ?? true, unreadable: false };
+		try {
+			const j = JSON.parse(readFileSync(swFile, "utf8"));
+			if (typeof j?.enabled === "boolean") { lastSwitch = j.enabled; return { on: j.enabled, unreadable: false }; }
+		} catch { /* unreadable: below */ }
+		return { on: lastSwitch ?? false, unreadable: true };
+	}
+	// One clock for "a day" and "a month": the Mac's LOCAL date (E091). The limits, the attempt keys and the once-a-day
+	// notes used the UTC date while the snapshot (06:00) and patch (working hours) windows use local hours, so in a zone
+	// away from UTC the daily limits reset in the middle of the local day and the snapshot run could be skipped or
+	// doubled. The monthly patch log is named by the local month too (patch-monthly.sh's date).
+	const two = (n: number) => String(n).padStart(2, "0");
+	const day = (t: number) => { const x = new Date(t); return `${x.getFullYear()}-${two(x.getMonth() + 1)}-${two(x.getDate())}`; };
+	const month = (t: number) => day(t).slice(0, 7);
 
 	/** May runbook `rb` run on `target` now? (switch, breaker, limit, already running) */
 	function allowed(rb: Rb, target: string): string | undefined {
-		if (!read(swFile, { enabled: true }).enabled) return "the autopilot is switched off";
+		if (!switchState().on) return "the autopilot is switched off";
 		const key = `${rb}:${target}`;
 		if (st.running[key]) return "already running";
 		if ((st.breaker[key] ?? 0) >= 2) return "stopped after 2 failures in a row (circuit breaker): needs the owner";
@@ -123,36 +161,68 @@ export function createAutopilot(d: AutopilotDeps) {
 	}
 	/** Returns true when the runbook's plan started (false: not allowed now, or the operation lock was busy). */
 	async function run(rb: Rb, target: string, verb: string, args: Record<string, unknown>, summary: string, why: string): Promise<boolean> {
+		lockWasBusy = false; // first, so a refused call never leaves an earlier call's busy flag behind
 		const no = allowed(rb, target);
-		if (no) { await once(`${rb}:${target}:${no}`, `autopilot did NOT ${rb} ${target}: ${no} (${why})`); return false; }
+		if (no) {
+			// E085: "already running" is the normal state on the cycles after a runbook started (a start, reboot or patch
+			// takes longer than a minute), not news for the owner. A limit is said once per its own period (a monthly
+			// limit once a month, not every day until the month ends); everything else once a day as before.
+			if (no === "already running") return false;
+			const per = no.startsWith("limit reached") && LIMITS[rb].per === "month" ? month(now()) : day(now());
+			await once(`${rb}:${target}:${no}`, `autopilot did NOT ${rb} ${target}: ${no} (${why})`, per);
+			return false;
+		}
 		const t = now();
 		// The key is stable for this attempt (target, day, how many ran today): when the operation lock is busy the
 		// same approved plan is picked up again next cycle instead of a new one each minute.
 		const n = st.ledger.filter((l) => l.rb === rb && l.target === target && day(Date.parse(l.at)) === day(t)).length;
+		// An approved plan that waited for the lock longer than plans.ts's run window (45 min) lapses ("expired"), and
+		// createInternal keeps returning that lapsed plan for the same key, which execute refuses with 409. That is not
+		// a failed fix (nothing ran): the attempt gets a fresh key ("-r<k>") and a new plan, and the breaker and the
+		// ledger are left alone (E086/E012: two lapses behind a long patch night or backup re-run opened the breaker).
+		const base = `autopilot-${rb}-${target}-${day(t)}-${n}`.replace(/[^\w:.-]/g, "_");
+		for (const k of Object.keys(st.lapsed)) if (!k.includes(`-${day(t)}-`)) delete st.lapsed[k]; // keys of past days are dead
+		const key = st.lapsed[base] ? `${base}-r${st.lapsed[base]}` : base;
 		try {
-			const p = await d.runPlan(verb, args, summary, `autopilot-${rb}-${target}-${day(t)}-${n}`.replace(/[^\w:.-]/g, "_"), `policy (PHASE8.md 8b autopilot: ${why})`);
+			const p = await d.runPlan(verb, args, summary, key, `policy (PHASE8.md 8b autopilot: ${why})`);
+			delete st.lapsed[base];
 			st.running[`${rb}:${target}`] = p.id;
 			st.ledger.push({ rb, target, at: new Date(t).toISOString(), plan: p.id, why });
 			await d.notify("vmh000 autopilot", `${summary} (${why})`.slice(0, 240));
 			return true;
 		} catch (e: any) {
-			if (e?.status === 423) return false; // the operation lock is busy: try again next cycle, nothing counted
+			if (e?.status === 423) { lockWasBusy = true; return false; } // the operation lock is busy: try again next cycle, nothing counted
+			// Only a LAPSED plan is remade. A plan the owner denied (withdrew) also answers 409, but that stays a
+			// failure as before, so the breaker stops it after the second denial instead of asking again each minute.
+			// A lapse means the lock was busy for the whole run window: report it as busy too, so a caller that waits for
+			// a free lock (the snapshot part) tries again next cycle instead of ending its day (REVIEW-3).
+			if (e?.status === 409 && /\bis expired\b/.test(String(e?.message ?? ""))) { st.lapsed[base] = (st.lapsed[base] ?? 0) + 1; lockWasBusy = true; return false; }
 			st.ledger.push({ rb, target, at: new Date(t).toISOString(), outcome: "failed", why: `could not start: ${String(e?.message ?? e).slice(0, 160)}` });
 			st.breaker[`${rb}:${target}`] = (st.breaker[`${rb}:${target}`] ?? 0) + 1;
 			return false;
 		}
 	}
-	/** Say something once (per day) to the owner and the log. */
-	async function once(key: string, text: string) {
-		if (st.announced[key] === day(now())) return;
-		st.announced[key] = day(now());
+	/** Say something once per period (default: per day) to the owner and the log. */
+	async function once(key: string, text: string, period = day(now())) {
+		if (st.announced[key] === period) return;
+		st.announced[key] = period;
 		await d.logmd(`Autopilot** ${text}`); await d.notify("vmh000 autopilot", text.slice(0, 240));
 	}
 	/** Settle the outcomes of runbook plans started earlier. */
 	async function settle() {
 		for (const [key, id] of Object.entries(st.running)) {
-			const s = d.planStatus(id);
-			if (!s || s === "approved" || s === "executing") continue;
+			let s = d.planStatus(id);
+			// No status: the plan file is gone or unreadable (planStatus answers undefined). A moment's unreadable file
+			// (caught mid-write) is waited out; after 10 min the runbook is settled as interrupted, outcome unknown, so it
+			// no longer blocks that runbook on that target as "already running" for ever (E024).
+			let lost = false;
+			if (!s) {
+				st.unknownSince[id] ??= now();
+				if (now() - st.unknownSince[id] < 10 * MIN) continue;
+				s = "interrupted"; lost = true;
+			}
+			delete st.unknownSince[id];
+			if (s === "approved" || s === "executing") continue;
 			delete st.running[key];
 			const l = [...st.ledger].reverse().find((x) => x.plan === id);
 			if (l) l.outcome = s === "done" ? "done" : s === "interrupted" ? "interrupted" : "failed";
@@ -160,7 +230,7 @@ export function createAutopilot(d: AutopilotDeps) {
 			else {
 				st.breaker[key] = (st.breaker[key] ?? 0) + 1;
 				const stop = st.breaker[key] >= 2;
-				await d.logmd(`Autopilot runbook ${s}** ${key} (plan \`${id}\`).${stop ? " Second failure in a row: the circuit breaker stops it there until the owner resets it (autopilot-ctl.sh reset)." : ""}`);
+				await d.logmd(`Autopilot runbook ${s}** ${key} (plan \`${id}\`${lost ? ": its plan record has been missing or unreadable for 10 min, outcome unknown, check the target" : ""}).${stop ? " Second failure in a row: the circuit breaker stops it there until the owner resets it (autopilot-ctl.sh reset)." : ""}`);
 				await d.notify(stop ? "vmh000 autopilot NEEDS YOU" : "vmh000 autopilot", `${key.replace(":", " ")} ${s}${stop ? "; stopped trying (2 failures)" : ""}`);
 			}
 		}
@@ -168,101 +238,161 @@ export function createAutopilot(d: AutopilotDeps) {
 
 	async function tick() {
 		if (running) return; running = true;
+		// Each part of the cycle runs in its own try (E090): one shared try let a failed dom0 read (SSH down) skip the
+		// backup re-run and the patch retry, which do not use dom0 (XO and guest SSH only). The snapshot runbook DOES use
+		// dom0 (runbook.sh snapshot runs xe over ssh), so it waits while the dom0 read fails (REVIEW-1: it would fail on the
+		// host and open its breaker). A failure in any part is still counted ("cannot check the host" after 5 cycles in a
+		// row) and the first one is rethrown at the end, as before.
+		const failures: unknown[] = [];
+		let dom0Failed = false;
+		const part = async (fn: () => Promise<void>) => { try { await fn(); } catch (e) { failures.push(e); } };
 		try {
-			await settle();
-			// Breaker resets requested by the owner on the Mac (autopilot-ctl.sh reset writes this file).
-			const resetFile = join(d.stateDir, "autopilot-reset.json");
-			if (existsSync(resetFile)) {
-				for (const k of read<{ keys: string[] }>(resetFile, { keys: [] }).keys ?? []) if (typeof k === "string") delete st.breaker[k];
-				rmSync(resetFile, { force: true });
-			}
+			await part(async () => {
+				await settle();
+				const sw = switchState();
+				// Reported after 3 unreadable cycles in a row (REVIEW-4): one read that meets autopilot-ctl.sh mid-write is
+				// not news; the safe reading (last value, or OFF) applies from the first unreadable cycle regardless.
+				switchUnreadable = sw.unreadable ? switchUnreadable + 1 : 0;
+				if (switchUnreadable >= 3) await once("switch-unreadable", `the switch file autopilot.json cannot be read: treated as ${sw.on ? "ON (the last value read)" : "OFF"} until it reads again (autopilot-ctl.sh on|off rewrites it)`);
+				// Breaker resets requested by the owner on the Mac (autopilot-ctl.sh reset writes this file).
+				const resetFile = join(d.stateDir, "autopilot-reset.json");
+				// The file is deleted only after it parsed (E087): autopilot-ctl.sh rewrites it in place, so a read can meet it
+				// empty or half-written, and deleting it then lost a reset the script had already logged as requested. An
+				// unreadable file stays for the next cycle; one that stays unreadable for 3 cycles is reported (once a day).
+				if (existsSync(resetFile)) {
+					let req: { keys?: unknown } | undefined;
+					try { req = JSON.parse(readFileSync(resetFile, "utf8")); } catch { req = undefined; }
+					if (req && Array.isArray(req.keys)) {
+						for (const k of req.keys) if (typeof k === "string") delete st.breaker[k];
+						rmSync(resetFile, { force: true });
+						resetUnreadable = 0;
+					} else if (++resetUnreadable >= 3) await once("reset-unreadable", "the breaker reset request autopilot-reset.json cannot be read: no breaker was reset (fix or delete the file, then run autopilot-ctl.sh reset again)");
+				} else resetUnreadable = 0; // file gone (applied, or deleted by the owner): the count starts again (REVIEW-5)
+			});
 			const c = cfg(), t = now();
-			const names = Object.keys(c.keep_running);
-			const vms = names.length ? parseKr(await d.dom0(krScript(names)), t) : [];
-			const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
-			// Liveness first, for every running keep-running VM with an address.
-			let probed = 0, failing = 0;
-			for (const v of vms) {
-				const live = (st.live[v.name] ??= {});
-				if (v.power !== "running" || !v.ip) { live.failingSince = undefined; continue; }
-				probed++;
-				const ok = await d.probe(v.ip, c.keep_running[v.name].probe) || await d.probe(v.ip, c.keep_running[v.name].probe);
-				if (ok) { live.lastOk = t; live.failingSince = undefined; } else { failing++; live.failingSince ??= t; }
-			}
-			const netSuspect = probed >= 2 && failing / probed >= 0.5; // most probes fail: the Mac's network, not the VMs
-			if (netSuspect) await once("net-suspect", `${failing} of ${probed} keep-running VMs do not answer: probably the Mac's network or the host, so no VM is rebooted`);
-			for (const v of vms) {
-				const hold = v.tags.includes("maintenance") ? "maintenance" : v.tags.includes("contained") ? "contained" : undefined;
-				if (v.power === "missing") { await once(`missing:${v.name}`, `keep-running VM ${v.name} does not exist (remediation.json)`); continue; }
-				// start
-				if (v.power === "halted") {
-					if (hold) { delete st.haltSeen[v.name]; continue; }
-					// Deliberate = an API shutdown AFTER the latest boot (an older one, before a later start, does not count:
-					// the first live test, 2026-11-30 16:06, took a 12:51 shutdown for a guest that powered itself off at 16:05).
-					if (v.apiShutdownAt && v.apiShutdownAt > t - 24 * 60 * MIN && (!v.startedAt || v.apiShutdownAt >= v.startedAt - MIN)) {
-						await once(`deliberate:${v.name}`, `${v.name} was shut down through XO/xe at ${new Date(v.apiShutdownAt).toISOString().slice(0, 16)}: treated as deliberate, not restarted (tag it maintenance to silence this)`);
+			// Periodic checks run when their interval has passed since they last ran (E089). "minute % 5 === 0" ran them
+			// only in a tick that started inside that exact minute; a tick skipped while the previous one still ran, or
+			// delayed by slow probes or interval drift, missed the slot until the next one.
+			const serviceDue = t - (st.lastServiceCheck ?? 0) >= 5 * MIN, backupDue = t - (st.lastBackupCheck ?? 0) >= 10 * MIN;
+			await part(async () => {
+				const names = Object.keys(c.keep_running);
+				const vms = names.length ? parseKr(await d.dom0(krScript(names)).catch((e) => { dom0Failed = true; throw e; }), t) : [];
+				const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
+				// Liveness first, for every running keep-running VM with an address.
+				let probed = 0, failing = 0;
+				for (const v of vms) {
+					const live = (st.live[v.name] ??= {});
+					if (v.power !== "running" || !v.ip) { live.failingSince = undefined; continue; }
+					probed++;
+					const ok = await d.probe(v.ip, c.keep_running[v.name].probe) || await d.probe(v.ip, c.keep_running[v.name].probe);
+					if (ok) { live.lastOk = t; live.failingSince = undefined; } else { failing++; live.failingSince ??= t; }
+				}
+				// Most probes fail (strictly more than half): the Mac's network, not the VMs. Equivalent to the documented rule
+				// "reboot only while most OTHER probes pass" for the failing VM (E088: ">= 0.5" took one dead VM of two for a
+				// network fault, so with two keep-running VMs nothing was ever rebooted).
+				const netSuspect = probed >= 2 && failing / probed > 0.5;
+				if (netSuspect) await once("net-suspect", `${failing} of ${probed} keep-running VMs do not answer: probably the Mac's network or the host, so no VM is rebooted`);
+				for (const v of vms) {
+					const hold = v.tags.includes("maintenance") ? "maintenance" : v.tags.includes("contained") ? "contained" : undefined;
+					if (v.power === "missing") { await once(`missing:${v.name}`, `keep-running VM ${v.name} does not exist (remediation.json)`); continue; }
+					// start
+					if (v.power === "halted") {
+						if (hold) { delete st.haltSeen[v.name]; continue; }
+						// Deliberate = an API shutdown AFTER the latest boot (an older one, before a later start, does not count:
+						// the first live test, 2026-11-30 16:06, took a 12:51 shutdown for a guest that powered itself off at 16:05).
+						if (v.apiShutdownAt && v.apiShutdownAt > t - 24 * 60 * MIN && (!v.startedAt || v.apiShutdownAt >= v.startedAt - MIN)) {
+							await once(`deliberate:${v.name}`, `${v.name} was shut down through XO/xe at ${new Date(v.apiShutdownAt).toISOString().slice(0, 16)}: treated as deliberate, not restarted (tag it maintenance to silence this)`);
+							continue;
+						}
+						st.haltSeen[v.name] ??= t;
+						const due = st.haltSeen[v.name] + c.start_grace_min * MIN;
+						if (t < due) { await once(`halt:${v.name}`, `${v.name} halted by itself (no shutdown through XO/xe): starting it at ${new Date(due).toTimeString().slice(0, 5)} unless you tag it maintenance`); continue; }
+						// The grace clock restarts only once a start actually ran (a busy lock retries next cycle).
+						if (await run("start", v.name, "rb_start", { vm: v.name, uuid: v.uuid, probe: c.keep_running[v.name].probe }, `Start ${v.name} (keep-running; it halted by itself)`, "halted without a shutdown through XO/xe"))
+							delete st.haltSeen[v.name];
 						continue;
 					}
-					st.haltSeen[v.name] ??= t;
-					const due = st.haltSeen[v.name] + c.start_grace_min * MIN;
-					if (t < due) { await once(`halt:${v.name}`, `${v.name} halted by itself (no shutdown through XO/xe): starting it at ${new Date(due).toTimeString().slice(0, 5)} unless you tag it maintenance`); continue; }
-					// The grace clock restarts only once a start actually ran (a busy lock retries next cycle).
-					if (await run("start", v.name, "rb_start", { vm: v.name, uuid: v.uuid, probe: c.keep_running[v.name].probe }, `Start ${v.name} (keep-running; it halted by itself)`, "halted without a shutdown through XO/xe"))
-						delete st.haltSeen[v.name];
-					continue;
+					delete st.haltSeen[v.name];
+					if (v.power !== "running" || hold) continue;
+					// reboot
+					const live = st.live[v.name] ?? {};
+					if (live.failingSince && live.lastOk && t - live.failingSince >= c.reboot_after_min * MIN && !netSuspect && !busy.all && !busy.vms.includes(v.name))
+						await run("reboot", v.name, "rb_reboot", { vm: v.name, uuid: v.uuid, probe: c.keep_running[v.name].probe }, `Reboot ${v.name} (port ${c.keep_running[v.name].probe} silent for ${Math.round((t - live.failingSince) / MIN)} min)`, `probe failing since ${new Date(live.failingSince).toISOString().slice(11, 16)}Z`);
+					// service (every 5 min)
+					const units = (c.services[v.name] ?? []).filter((u) => /^[A-Za-z0-9@._-]{1,80}$/.test(u));
+					if (units.length && serviceDue) {
+						for (const u of await d.failedUnits(v, units).catch(() => [] as string[]))
+							if (units.includes(u)) await run("service", `${v.name}/${u}`, "rb_service", { vm: v.name, unit: u }, `Restart ${u} on ${v.name} (failed)`, "unit failed, on the allow-list");
+					}
 				}
-				delete st.haltSeen[v.name];
-				if (v.power !== "running" || hold) continue;
-				// reboot
-				const live = st.live[v.name] ?? {};
-				if (live.failingSince && live.lastOk && t - live.failingSince >= c.reboot_after_min * MIN && !netSuspect && !busy.all && !busy.vms.includes(v.name))
-					await run("reboot", v.name, "rb_reboot", { vm: v.name, uuid: v.uuid, probe: c.keep_running[v.name].probe }, `Reboot ${v.name} (port ${c.keep_running[v.name].probe} silent for ${Math.round((t - live.failingSince) / MIN)} min)`, `probe failing since ${new Date(live.failingSince).toISOString().slice(11, 16)}Z`);
-				// service (every 5 min)
-				const units = (c.services[v.name] ?? []).filter((u) => /^[A-Za-z0-9@._-]{1,80}$/.test(u));
-				if (units.length && Math.floor(t / MIN) % 5 === 0) {
-					for (const u of await d.failedUnits(v, units).catch(() => [] as string[]))
-						if (units.includes(u)) await run("service", `${v.name}/${u}`, "rb_service", { vm: v.name, unit: u }, `Restart ${u} on ${v.name} (failed)`, "unit failed, on the allow-list");
+				if (serviceDue) st.lastServiceCheck = t;
+			});
+			await part(async () => {
+				// backup (every 10 min)
+				if (backupDue) {
+					st.lastBackupCheck = t;
+					for (const b of await d.backupState().catch(() => [])) {
+						if (!/failure|interrupted|skipped/i.test(b.status) || b.start < t - 26 * 60 * MIN) continue;
+						if (!b.schedule) { await once(`nosched:${b.job}`, `backup ${b.job} failed but has no schedule to run`); continue; }
+						await run("backup", b.job, "rb_backup", { schedule: b.schedule, job: b.job }, `Re-run backup "${b.job}" (last run ${b.status})`, `last run ${b.status} at ${new Date(b.start).toISOString().slice(0, 16)}`);
+					}
 				}
-			}
-			// backup (every 10 min)
-			if (Math.floor(t / MIN) % 10 === 0) {
-				for (const b of await d.backupState().catch(() => [])) {
-					if (!/failure|interrupted|skipped/i.test(b.status) || b.start < t - 26 * 60 * MIN) continue;
-					if (!b.schedule) { await once(`nosched:${b.job}`, `backup ${b.job} failed but has no schedule to run`); continue; }
-					await run("backup", b.job, "rb_backup", { schedule: b.schedule, job: b.job }, `Re-run backup "${b.job}" (last run ${b.status})`, `last run ${b.status} at ${new Date(b.start).toISOString().slice(0, 16)}`);
+			});
+			await part(async () => {
+				// snapshots (once a day, from 06:00 local), ONE deletion per cycle (E092). Each deletion is a job that holds
+				// the operation lock, so starting them all in one cycle made one run and left the others as approved plans
+				// that met the busy lock and lapsed; and the day was marked done before any of them started (E090), so the
+				// rest waited for the next day. Now the day is marked done only when no due snapshot is left to start today.
+				// Skipped: a snapshot whose deletion is done (the plan list still names it; trying again would fail with
+				// "no such snapshot" and trip the breaker) or was already tried today (a failed one is tried again tomorrow,
+				// as before).
+				if (dom0Failed) return; // dom0 unreachable this cycle: the deletion would fail there; the day stays open
+				if (st.lastSnapshotDay !== day(t) && new Date(t).getHours() >= 6) {
+					const all = await d.agentSnapshots().catch(() => undefined);
+					if (!all) return; // the list could not be read: try again next cycle, the day is not marked done
+					const due = all.filter((s) => s.created <= t - c.snapshot_max_age_days * 24 * 60 * MIN
+						&& !st.ledger.some((l) => l.rb === "snapshot" && l.target === s.uuid && (l.outcome === "done" || day(Date.parse(l.at)) === day(t))));
+					if (Object.keys(st.running).some((k) => k.startsWith("snapshot:"))) return; // one at a time: wait for it
+					let left = false;
+					for (const s of due) {
+						const started = await run("snapshot", s.uuid, "rb_snapshot", { uuid: s.uuid, name: s.name, vm: s.vm }, `Delete snapshot "${s.name}" of ${s.vm} (made by the agent, ${Math.floor((t - s.created) / 86400_000)} days old)`, `older than ${c.snapshot_max_age_days} days`);
+						if (started || lockWasBusy) { left = true; break; } // started, or the lock is busy: the rest next cycle
+						// Refused (switched off, breaker, limit): run() said why; that one is not left for today.
+					}
+					if (!left) st.lastSnapshotDay = day(t);
 				}
-			}
-			// snapshots (once a day, from 06:00 local)
-			if (st.lastSnapshotDay !== day(t) && new Date(t).getHours() >= 6) {
-				st.lastSnapshotDay = day(t);
-				for (const s of await d.agentSnapshots().catch(() => [])) {
-					if (s.created > t - c.snapshot_max_age_days * 24 * 60 * MIN) continue;
-					await run("snapshot", s.uuid, "rb_snapshot", { uuid: s.uuid, name: s.name, vm: s.vm }, `Delete snapshot "${s.name}" of ${s.vm} (made by the agent, ${Math.floor((t - s.created) / 86400_000)} days old)`, `older than ${c.snapshot_max_age_days} days`);
+			});
+			await part(async () => {
+				// patch retry (working hours)
+				const h = new Date(t).getHours();
+				if (h >= c.patch_retry_hours[0] && h < c.patch_retry_hours[1]) {
+					const pf = await d.patchFailed().catch(() => ({ month: "", vms: [] as string[] }));
+					if (pf.month === month(t)) for (const vm of pf.vms) {
+						if (vm === "xo") continue;
+						// E085: the monthly log still names a VM whose retry this month succeeded (only patch-monthly.sh writes
+						// the result line); the ledger knows better, so that VM is done for the month, silently.
+						if (st.ledger.some((l) => l.rb === "patch" && l.target === vm && l.outcome === "done" && month(Date.parse(l.at)) === month(t))) continue;
+						// A name that is no VM any more (removed since the run) is skipped: it must not end the tick. Only XO's
+						// "no VM called …" (404) means that; any other error (XO or the host unreachable) just waits for a later
+						// cycle, without a false "is not a VM now" note (REVIEW-2).
+						const os = await d.osOf(vm).catch((e: any) => (e?.status === 404 ? null : undefined));
+						if (os === undefined) continue;
+						if (!os) { await once(`patchgone:${pf.month}:${vm}`, `patch retry: ${vm} failed in the ${pf.month} run but is not a VM now`); continue; }
+						await run("patch", vm, "rb_patch", { vm, script: os === "windows" ? "patch-windows.sh" : "patch-linux.sh" }, `Retry this month's failed patch of ${vm} (snapshot first)`, `failed in the ${pf.month} patch run`);
+					}
 				}
-			}
-			// patch retry (working hours)
-			const h = new Date(t).getHours();
-			if (h >= c.patch_retry_hours[0] && h < c.patch_retry_hours[1]) {
-				const pf = await d.patchFailed().catch(() => ({ month: "", vms: [] as string[] }));
-				if (pf.month === month(t)) for (const vm of pf.vms) {
-					if (vm === "xo") continue;
-					// A name that is no VM any more (removed since the run) is skipped: it must not end the tick.
-					const os = await d.osOf(vm).catch(() => null);
-					if (!os) { await once(`patchgone:${pf.month}:${vm}`, `patch retry: ${vm} failed in the ${pf.month} run but is not a VM now`); continue; }
-					await run("patch", vm, "rb_patch", { vm, script: os === "windows" ? "patch-windows.sh" : "patch-linux.sh" }, `Retry this month's failed patch of ${vm} (snapshot first)`, `failed in the ${pf.month} patch run`);
-				}
-			}
+			});
 			st.ledger = st.ledger.slice(-500);
-			errors = 0;
-		} catch (e: any) {
+			if (!failures.length) { errors = 0; return; }
 			errors++;
+			const e: any = failures[0];
 			if (errors === 5) await d.notify("vmh000 autopilot", `the autopilot cannot check the host: ${String(e?.message ?? e).slice(0, 160)}`).catch(() => {});
 			throw e;
 		} finally { save(); running = false; }
 	}
-	let errors = 0;
+	let errors = 0, resetUnreadable = 0, switchUnreadable = 0;
 	function status() {
-		return { enabled: read(swFile, { enabled: true }).enabled, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
+		return { enabled: switchState().on, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
 			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse() };
 	}
 	return { tick, status, start: (ms = 60_000) => { tick().catch(() => {}); return setInterval(() => { tick().catch(() => {}); }, ms).unref(); } };
