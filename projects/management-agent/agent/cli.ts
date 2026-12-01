@@ -157,4 +157,6 @@ async function main(args: string[]) {
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).
+// On an older Node import.meta.main is undefined: say so instead of printing nothing with exit 0 (review finding 2).
+if (import.meta.main === undefined) { err("cli.ts needs Node 24.2 or later (import.meta.main)"); process.exit(1); }
 if (import.meta.main) await main(process.argv.slice(2));
