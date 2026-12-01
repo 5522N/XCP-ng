@@ -1,4 +1,5 @@
-// broker.ts: the vmh000 broker (PLAN.md decision D1, phase 2: READ verbs only).
+// broker.ts: the vmh000 broker (PLAN.md decision D1). Built through phase 8 (BROKER_PHASE below): reads, plans that run
+// only once approved (by the owner's passkey, by policy or by the broker's own autopilot), the guard and the autopilot.
 //
 // A small native-macOS HTTP service, bound to 127.0.0.1, that the management agent's container calls
 // for everything about vmh000. It is the only part of the agent system that holds vmh000 credentials,
@@ -25,9 +26,13 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+/** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
+ *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
+export const BROKER_PHASE = 8;
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createPlans, QUOTA } from "./plans.ts";
-import { createGuard } from "./guard.ts";
+import { createGuard, parseGwLog } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
 import { createAutopilot, failedVmsFromPatchLog, type KrVm } from "./autopilot.ts";
 import { patchLockHeld, psList } from "./patch-lock.ts";
@@ -35,7 +40,7 @@ import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { connect } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
-import { dropGuardLines, JOURNAL_SWEEP, logsweepSelftest, parseJournal } from "./logsweep.ts";
+import { dropGuardLines, JOURNAL_SWEEP, logsweepSelftest, parseJournal, printable } from "./logsweep.ts";
 
 // The host project is the sibling folder of management-agent (projects/xcpng-migration), found from this file's own
 // location so the repository can move without edits (moved to ~/Development/AI/xcp-ng-manager on 2026-11-30).
@@ -459,6 +464,12 @@ function guestSshArgs(vm: { ip: string | null; tags: string[] }): { user: string
 		"-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), `${user}@${vm.ip}`, "bash -s"];
 	return { user, args };
 }
+/** guest_diag's error text when ssh could not reach the guest. The ssh standard error can carry text the guest (or
+ *  anything on the path) wrote, so after scrubbing, line breaks and control characters are written visibly (printable,
+ *  as the journal lines are; H21, console F03 (c)): it reaches the agent, the Watch feed and the operator's terminal. */
+export function sshFailText(vm: string, err: string): string {
+	return `could not reach ${vm} over SSH: ${printable(scrubCut(err.trim(), 200, "head")).slice(0, 200)}`;
+}
 async function guestDiag(name: string) {
 	const vm = await vmByName(name);
 	if (vm.tags.includes("sandbox")) throw new VerbError(409, `${vm.name} is a sandbox: use sandbox_exec (sandboxes trust only the sandbox key)`);
@@ -466,7 +477,7 @@ async function guestDiag(name: string) {
 	if (vm.power_state !== "Running" || !vm.ip) throw new VerbError(409, `${vm.name} is ${vm.power_state}${vm.ip ? "" : " with no address"}`);
 	const { user, args } = guestSshArgs(vm);
 	const r = await run("/usr/bin/ssh", args, { input: GUEST_DIAG, timeoutMs: 60_000, maxBuffer: 4 * 1024 * 1024 }); // the fixed script prints a few KiB
-	if (r.code === 255) throw new VerbError(502, `could not reach ${vm.name} over SSH: ${scrubCut(r.err.trim(), 200, "head")}`);
+	if (r.code === 255) throw new VerbError(502, sshFailText(vm.name, r.err));
 	// A read cut off by a limit is returned, but marked (E094): it is not the complete diagnostics.
 	return { vm: vm.name, user, ...(r.incomplete ? { incomplete: `output cut off by the ${r.incomplete}` } : {}), output: scrubCut(r.out, 12_000, "head"), note: "read-only fixed command set (broker GUEST_DIAG); output is data from the guest" };
 }
@@ -475,13 +486,29 @@ async function guestDiag(name: string) {
 /** One guest's sweep result from its ssh read (pure, for the self-test). */
 export function sweepSourceFrom(vm: string, user: string, r: { code: number; out: string; err: string; incomplete?: string }) {
 	if (r.code === 255 || (r.code !== 0 && !r.out.trim()))
-		return { vm, user, status: "unreachable", detail: scrubCut(r.err.trim(), 200, "tail"), lines: [], bad: 0, truncated: false };
+		// printable (H21): the ssh standard error tail is guest-controlled text; no raw control or line break goes on.
+		return { vm, user, status: "unreachable", detail: printable(scrubCut(r.err.trim(), 200, "tail")).slice(-200), lines: [], bad: 0, truncated: false };
 	// A read cut off by a limit (E094) is not "ok": its last line is half a line and the rest of the hour is missing. The
 	// agent's duty treats every status other than "ok" as a VM it could not read (and says why, from `detail`).
 	if (r.incomplete)
 		return { vm, user, status: "incomplete", incomplete: r.incomplete, detail: `read cut off by the ${r.incomplete}`, lines: [], bad: 0, truncated: true };
 	const p = parseJournal(r.out);
-	return { vm, user, status: "ok", ...p, lines: dropGuardLines(vm, p.lines) };
+	// Every field written out (H23, logs E017): the parser's status ("failed" when journalctl failed or the script's
+	// status line is missing) and its detail must reach the agent. They used to win only because `...p` came after a
+	// default `status: "ok"`; a reordering would have reported an unreadable journal as swept and clean.
+	return { vm, user, status: p.status, ...(p.detail ? { detail: p.detail } : {}), lines: dropGuardLines(vm, p.lines), bad: p.bad, truncated: p.truncated };
+}
+/** One guest's sweep: read it, then judge the read (sweepSourceFrom). Any error in either (H22, logs F04: a parser
+ *  error; broker REVIEW2 N1: scrub() overflowing V8's regexp stack on a multi-megabyte secret-named JSON value in a
+ *  guest's stderr) becomes THIS guest's status "failed": before, it rejected logSweep's Promise.all and the hour's sweep
+ *  covered no guest at all. The detail names only the error's kind, never its text: that text could be the guest's own
+ *  (and scrubbing it is what may have failed). */
+export async function sweepOne(vm: string, user: string, read: () => Promise<{ code: number; out: string; err: string; incomplete?: string }>) {
+	try { return sweepSourceFrom(vm, user, await read()); }
+	catch (e: any) {
+		const kind = typeof e?.name === "string" && /^[A-Za-z]{1,40}$/.test(e.name) ? e.name : "error";
+		return { vm, user, status: "failed", detail: `could not read or parse the guest's journal output (${kind})`, lines: [], bad: 0, truncated: false };
+	}
 }
 async function logSweep() {
 	const all = await vms();
@@ -492,11 +519,10 @@ async function logSweep() {
 		if (why) skipped.push({ vm: v.name, why });
 		return !why;
 	});
-	const sources = await Promise.all(targets.map(async (vm) => {
+	const sources = await Promise.all(targets.map((vm) => {
 		const { user, args } = guestSshArgs(vm);
 		// At most SWEEP_MAX_LINES + 1 journal lines arrive (head in JOURNAL_SWEEP); 16 MiB leaves room for long messages.
-		const r = await run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: 16 * 1024 * 1024 });
-		return sweepSourceFrom(vm.name, user, r);
+		return sweepOne(vm.name, user, () => run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: 16 * 1024 * 1024 }));
 	}));
 	return { window_min: 65, at: new Date().toISOString(), sources, skipped,
 		not_swept: "dom0: its journal is not persistent (its logs are syslog files without priorities); Windows guests; sandboxes",
@@ -593,6 +619,42 @@ export function patchRunDay(year: number, month0: number): Date {
 export function listOrEmpty(dir: string): string[] {
 	try { return readdirSync(dir); } catch (e: any) { if (e?.code === "ENOENT") return []; throw e; }
 }
+/** When the latest monthly run wrote its machine-readable result line (`=== YYYY-MM-DD HH:MM:SS result {...}`, the
+ *  Mac's local time, patch-monthly.sh), in epoch ms; NaN when the log has no such line. */
+export function patchResultAt(text: string): number {
+	const m = text.split("\n").filter((l) => /^=== .* result \{.*\}\s*$/.test(l)).at(-1)?.match(/^=== (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) /);
+	return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() : NaN;
+}
+/** H05 (autopilot E085): of the VMs that failed in the latest monthly run (`failed`), those patched successfully SINCE
+ *  that run wrote its result (`since`, epoch ms): a done rb_patch plan (the autopilot's retry) or a done patch_vm plan
+ *  (one the owner approved) whose job finished after it. Only the monthly script writes the result line, so without
+ *  this the retry's success was never reported. A patch that finished before the result line (a later forced run that
+ *  failed again) does not count, and with no result time (NaN) nothing counts: the VM stays "failed". */
+export function patchRetriedOk(plans: any[], failed: string[], since: number): string[] {
+	const ok = new Set(plans.filter((p: any) => p && (p.verb === "rb_patch" || p.verb === "patch_vm") && p.status === "done"
+		&& typeof p.resolved?.vm === "string" && Date.parse(p.job?.finished ?? "") > since).map((p: any) => p.resolved.vm as string));
+	return failed.filter((v) => ok.has(v));
+}
+/** The plan records in the state directory (an unreadable file is skipped, as agentSnapshots() does). */
+function planRecords(): any[] {
+	const dir = join(STATE_DIR, "plans");
+	return listOrEmpty(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => { try { return JSON.parse(readFileSync(join(dir, f), "utf8")); } catch { return undefined; } });
+}
+/** Is the monthly patch run overdue, given the month marker `last` ("YYYY-MM", or null when there is none) and the
+ *  local time `now`? Reporting only: the agent's patching duty turns it into an alert and the console shows it; nothing
+ *  starts a run from it (catching a missed month up is the owner's decision, patch-scripts E120). */
+export function patchOverdue(last: string | null, now: Date): boolean {
+	const thisMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+	if (last === thisMonth) return false;
+	// This month's run day has passed (the day after it, as before: the run itself happens early on the run day).
+	if (patchRunDay(now.getFullYear(), now.getMonth()).getTime() < Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) return true;
+	// Or an earlier month was missed: the marker is older than LAST month, so last month's run day passed with no done
+	// run (E120; patch-monthly.sh does not catch it up). Only a well-formed marker counts here: a missing or damaged one
+	// is left to the rule above, so a fresh install does not report "overdue" before its first run.
+	const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1); // January wraps to December of the year before
+	const prevMonth = `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, "0")}`;
+	return last !== null && /^\d{4}-\d{2}$/.test(last) && last < prevMonth;
+}
 async function patchStatus() {
 	const stateFile = join(STATE_DIR, "patch-last-month");
 	const last = existsSync(stateFile) ? readFileSync(stateFile, "utf8").trim() : null;
@@ -601,10 +663,16 @@ async function patchStatus() {
 	const next = last === thisMonth ? patchRunDay(now.getFullYear(), now.getMonth() + 1) : patchRunDay(now.getFullYear(), now.getMonth());
 	const logs = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 	const latest = logs.at(-1);
-	const summaries = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8").split("\n").filter((l) => /^=== \S+ \S+ (done\.|patch-monthly start)|PREFLIGHT FAILED/.test(l)) : []; // not the "result {json}" line
+	const latestText = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8") : "";
+	const summaries = latest ? latestText.split("\n").filter((l) => /^=== \S+ \S+ (done\.|patch-monthly start)|PREFLIGHT FAILED/.test(l)) : []; // not the "result {json}" line
+	// H05 (autopilot E085): the latest run's failed VMs (its result line) and those patched successfully since then, so a
+	// reader can report the retry's result (the summary text above still names them as failed: only the monthly script
+	// writes it).
+	const lastRunFailed = latest ? failedVmsFromPatchLog(latestText) : [];
+	const retriedOk = lastRunFailed.length ? patchRetriedOk(planRecords(), lastRunFailed, patchResultAt(latestText)) : [];
 	const launchd = await run("/bin/launchctl", ["list", "local.vmh000.patch-monthly"]);
-	const overdue = last !== thisMonth && next.getTime() < Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
-	return { last_month_done: last, next_run_day: next.toISOString().slice(0, 10), overdue,
+	const overdue = patchOverdue(last, now);
+	return { last_month_done: last, next_run_day: next.toISOString().slice(0, 10), overdue, last_run_failed: lastRunFailed, retried_ok: retriedOk,
 		schedule: "launchd checks daily at 03:30; runs once a month, on or after the Wednesday after Patch Tuesday",
 		launch_agent_loaded: launchd.code === 0, latest_log: latest ? `logs/${latest}` : null, latest_log_summary: summaries.slice(-6),
 		patch_run_in_progress: patchLockHeld(PATCH_LOCK) };
@@ -635,7 +703,8 @@ function logEntries(n: number) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// HTTP. Every route is GET in phase 2; anything else is 405. Auth: Authorization: Bearer <token>.
+// HTTP. Reads are GET (ROUTES); the write verbs (plans, passkeys, notify) are POST (POST_ROUTES); a POST to anything else, or
+// any other method, is 405. Auth: Authorization: Bearer <token>.
 // ---------------------------------------------------------------------------------------------------
 type Route = (q: URLSearchParams, m: RegExpMatchArray) => Promise<unknown> | unknown;
 // A VM name is one path segment, URL-decoded. Names are never sent to XO: vmByName() matches them
@@ -720,9 +789,11 @@ export function failedUnitsLogin(v: KrVm): { user: string; args: string[] } {
 }
 /** Read the check's output (E006). The script ends with `true`, so any non-zero exit (255: SSH could not log in; 1 with
  *  `incomplete`: killed at the time limit) means the check did not run: that THROWS, so it never reads as "nothing
- *  failed". (autopilot.ts still maps a throw to an empty list: handed off to its package.) */
+ *  failed". (The autopilot keeps the error per VM in its status and notes it once a day: H08.) */
 export function failedUnitsFrom(r: { code: number; out: string; err: string; incomplete?: string }): string[] {
-	if (r.code !== 0 || r.incomplete) throw new Error(`service check failed (exit ${r.code}${r.incomplete ? `, ${r.incomplete}` : ""}): ${scrubCut(r.err.trim(), 160, "tail")}`);
+	// printable (H08): this text is kept in the autopilot's status and its daily note; the ssh standard error can carry
+	// text the guest wrote, so no raw control character or line break goes on (as for the sweep's detail, H21).
+	if (r.code !== 0 || r.incomplete) throw new Error(`service check failed (exit ${r.code}${r.incomplete ? `, ${r.incomplete}` : ""}): ${printable(scrubCut(r.err.trim(), 160, "tail")).slice(-160)}`);
 	return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
 }
 /** The agent's own snapshots (done snapshot_create plans, by the uuid XO returned) that STILL EXIST in XO (`existing`:
@@ -766,8 +837,13 @@ function autopilotDeps() {
 			const logs = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 			const latest = logs.at(-1);
 			if (!latest) return { month: "", vms: [] };
-			// Names come from the run's machine-readable result line, not from the free-text summary (autopilot.ts).
-			return { month: latest.slice(6, 13), vms: failedVmsFromPatchLog(readFileSync(join(PROJECT, "logs", latest), "utf8")) };
+			// Names come from the run's machine-readable result line, not from the free-text summary (autopilot.ts). VMs
+			// patched successfully since that line (H05) are left out, so the autopilot never retries them, whatever its
+			// own ledger remembers.
+			const text = readFileSync(join(PROJECT, "logs", latest), "utf8");
+			const failed = failedVmsFromPatchLog(text);
+			const done = new Set(failed.length ? patchRetriedOk(planRecords(), failed, patchResultAt(text)) : []);
+			return { month: latest.slice(6, 13), vms: failed.filter((v) => !done.has(v)) };
 		},
 		agentSnapshots: async () => {
 			// Only snapshots the agent's own approved plans created, by the UUID XO returned (never by name).
@@ -787,14 +863,26 @@ function autopilotDeps() {
 		planStatus: (id: string) => { try { return P().get(id).status; } catch { return undefined; } },
 	};
 }
+/** The read-only script the guard's gateway fetch runs on agent-gw (bash -s), for events since `since` (epoch s;
+ *  a number the guard keeps, never text from elsewhere). Three parts, all read-only:
+ *   - "ADDR|<iface>|<ip>" lines: the gateway's own addresses (G5 tells a scan of the gateway from private destinations);
+ *   - "NOW|<epoch seconds>": the gateway's clock (H01 for guard E098: the guard compares it with the Mac's and reports a
+ *     skew over a minute; without this line that check never ran). Printed AFTER the journal pipeline (REVIEW-7), so the
+ *     read's time does not bias the skew; tail cuts only the pipeline's own output, so it is never cut;
+ *   - the kernel journal lines the guard parses, capped at the source to the NEWEST 50 000 (H01 for guard F12): after a
+ *     long gap the whole backlog came back at once and could pass run()'s 32 MiB output cap or the 25 s limit. 50 000
+ *     lines are about 12 MiB. A cut can leave an "ll header" line without its martian line first: parseGwLog ignores it.
+ *  The pipeline's status is tail's, and "|| true" keeps "no matching line" from failing the fetch, as before. */
+export function gwScript(since: number): string {
+	return `ip -4 -o addr show | awk '{split($4,a,"/"); print "ADDR|"$2"|"a[1]}'\nsudo journalctl -k --since @${Math.floor(Number(since))} -o short-unix --no-pager | grep -E 'agw-|martian|ll header' | tail -n 50000 || true\necho "NOW|$(date +%s)"\n`;
+}
 function guardDeps() {
 	return {
 		stateDir: STATE_DIR,
 		dom0: async (script: string) => { const r = await run("/usr/bin/ssh", SSH_DOM0, { input: script, timeoutMs: 25_000 }); if (r.code !== 0 && !r.out) throw new Error(`dom0: ${r.err.trim().slice(0, 200)}`); return r.out; },
 		// `since` is a number the guard keeps (never text from elsewhere), so it is safe inside the script.
 		gwLog: async (since: number) => {
-			const s = `ip -4 -o addr show | awk '{split($4,a,"/"); print "ADDR|"$2"|"a[1]}'\nsudo journalctl -k --since @${Math.floor(Number(since))} -o short-unix --no-pager | grep -E 'agw-|martian|ll header' || true\n`;
-			const r = await run("/usr/bin/ssh", SSH_GW, { input: s, timeoutMs: 25_000 });
+			const r = await run("/usr/bin/ssh", SSH_GW, { input: gwScript(since), timeoutMs: 25_000 });
 			if (r.code !== 0) throw new Error(`agent-gw: ${r.err.trim().slice(0, 200)}`);
 			return r.out;
 		},
@@ -842,13 +930,17 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	[/^\/v1\/plans$/, (b) => P().create(b)],
 	[new RegExp(`^/v1/plans/${PLAN}/approve-options$`), (_b, m) => P().approveOptions(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/approve$`), (b, m) => P().approve(m[1], b?.assertion)],
-	[new RegExp(`^/v1/plans/${PLAN}/deny$`), (b, m) => P().deny(m[1], b?.reason)],
+	// pending_only (H19): deny only while pending; an approved plan is left approved. Strictly the JSON value true.
+	[new RegExp(`^/v1/plans/${PLAN}/deny$`), (b, m) => P().deny(m[1], b?.reason, { pendingOnly: b?.pending_only === true })],
 	[new RegExp(`^/v1/plans/${PLAN}/execute$`), (_b, m) => P().execute(m[1])],
 ];
 
 const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/passkeys$/, () => ({ rp_id: RP_ID, origin: ORIGIN, credentials: wa.list() })],
-	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: 5, writes: "plans approved by passkey only" })],
+	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: BROKER_PHASE, writes: "plans approved by passkey only",
+		// H26 (plans E004): when the plan poll (settling finished jobs every 5 s) last succeeded and its last error, so a
+		// stuck poll is visible without reading the broker log. null before the plans are loaded.
+		plans_poll: plans ? plans.pollHealth() : null })],
 	[/^\/v1\/vms$/, () => vms()],
 	[new RegExp(`^/v1/vms/${VM_NAME}$`), (_q, m) => vmDetail(vmNameParam(m[1]))],
 	[/^\/v1\/host$/, () => host()],
@@ -1089,10 +1181,43 @@ async function selftest(): Promise<number> {
 		const cutRead = sweepSourceFrom("lab-a", "root", { code: 1, out: `${line}\n{"PRIORI`, err: "", incomplete: "time limit" }) as any;
 		// The guest script ends with its status line (logsweep.ts, E017); without it a read is "failed", so a full read carries one.
 		const fullRead = sweepSourceFrom("lab-a", "root", { code: 0, out: `${line}\nSWEEP_RC|0|\n`, err: "" }) as any;
+		// H21 (console F03 (c), logs F03): the ssh standard error a guest (or the network) produced is guest-controlled text;
+		// the sweep's "unreachable" detail and guest_diag's "could not reach" error carried its ESC, BEL and line breaks.
+		const nasty = "Warning: x\u001b[2J\u0007\nforged line\r\n\u009b31m end";
+		const unreach = sweepSourceFrom("lab-a", "root", { code: 255, out: "", err: nasty }) as any;
+		const diagErr = sshFailText("lab-a", nasty);
+		const ctl = /[\u0000-\u001f\u007f-\u009f]/;
+		// H23 (logs FIXUP 1 / E017): the parser's own status wins over the broker's default. A read without the script's
+		// status line is "failed" with the parser's detail, and the fields are written explicitly, not by spread order.
+		const noRc = sweepSourceFrom("lab-a", "root", { code: 0, out: `${line}\n`, err: "" }) as any;
+		check("H23: a sweep read without its status line is failed with the parser's detail; a full read is ok", noRc.status === "failed" && /status line/.test(noRc.detail ?? "") && fullRead.status === "ok" && fullRead.detail === undefined && fullRead.lines.length === 1,
+			JSON.stringify({ s: noRc.status, d: noRc.detail }));
+		check("H21: the sweep's unreachable detail and guest_diag's SSH error hold no control characters or line breaks", !ctl.test(unreach.detail) && !ctl.test(diagErr) && unreach.detail.includes("forged line") && diagErr.includes("forged line"),
+			JSON.stringify([unreach.detail, diagErr]));
 		check("E094: a sweep read cut off by a limit is not reported as ok", cutRead.status !== "ok" && cutRead.incomplete === "time limit" && fullRead.status === "ok" && fullRead.incomplete === undefined, `status ${cutRead.status}`);
+	}
+	{
+		// H22 (logs F04, broker REVIEW2 N1): one guest's read or parse error must become that guest's status, not reject the
+		// whole sweep (Promise.all) and leave every other guest unswept for the hour. Two failures: a read that throws, and
+		// a secret-named JSON value of 8 MiB on stderr, which overflows V8's regexp stack inside scrub().
+		const thrown = await sweepOne("lab-a", "root", async () => { throw new RangeError("planted parse failure"); }).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
+		const huge = '"password":"' + "a".repeat(8 * 1024 * 1024) + '"';
+		const big = await sweepOne("lab-b", "root", async () => ({ code: 1, out: "", err: huge })).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
+		const fine = await sweepOne("lab-c", "root", async () => ({ code: 0, out: "SWEEP_RC|0|\n", err: "" })).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
+		check("H22: a guest whose read or parse fails is reported as that guest's failure; the sweep goes on", thrown === "failed" && (big === "failed" || big === "unreachable") && fine === "ok", `${thrown} / ${big} / ${fine}`);
 	}
 	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
 	check("auth: wrong token refused", (await get("/v1/ping", "x".repeat(48))).status === 401);
+	{
+		// H18 (agent-main E002): /v1/ping and the start-up line said "phase 5" while the broker is built through phase 8.
+		// Both now read BROKER_PHASE, so this check pins the number the agent's AGENT_PHASE also carries.
+		const ping = await get("/v1/ping");
+		let phase: unknown; try { phase = JSON.parse(ping.text).phase; } catch {}
+		check("H18: /v1/ping reports the phase the broker is built to (8)", ping.status === 200 && phase === 8, `phase ${phase}`);
+		// H26 (plans E004): the plan poll's health (last success, last error) is visible on a status route.
+		let poll: unknown; try { poll = JSON.parse(ping.text).plans_poll; } catch {}
+		check("H26: /v1/ping shows the plan poll's health (plans_poll)", !!poll && typeof poll === "object", JSON.stringify(poll) ?? "missing");
+	}
 	check("read-only: POST refused", (await fetch(`http://127.0.0.1:${port}/v1/vms`, { method: "POST", headers: { authorization: `Bearer ${token}` } })).status === 405);
 	for (const p of ROUTE_PATHS) {
 		const r = await get(p);
@@ -1463,6 +1588,10 @@ async function selftest(): Promise<number> {
 			check("E006: an SSH failure, a killed read or a failed script is an error, not an empty list",
 				throws({ code: 255, out: "", err: "Permission denied" }) && throws({ code: 1, out: "", err: "", incomplete: "time limit" }) && throws({ code: 1, out: "x.service\n", err: "" })
 				&& JSON.stringify(failedUnitsFrom({ code: 0, out: "a.service\n\n", err: "" })) === '["a.service"]' && failedUnitsFrom({ code: 0, out: "", err: "" }).length === 0);
+			// H08: the autopilot now keeps this error in /v1/autopilot (service_check_errors) and in a daily note, so the ssh
+			// standard error in it (guest-controlled text) must carry no raw control character or line break (as H21).
+			let svcMsg = ""; try { failedUnitsFrom({ code: 255, out: "", err: "Warning: x\u001b[2J\u0007\nforged line\r\n" }); } catch (e: any) { svcMsg = String(e?.message); }
+			check("H08: the service check's error text holds no control characters or line breaks", svcMsg.includes("forged line") && !/[\u0000-\u001f\u007f-\u009f]/.test(svcMsg), JSON.stringify(svcMsg));
 		}
 		// F09 / E003: the sandbox address test follows the configured sandbox prefix (a test prefix here), not a literal.
 		check("F09: a sandbox address is judged by the configured sandbox prefix", sandboxAddressOk("10.99.0.5", "10.99.0.", "10.99")
@@ -1488,7 +1617,51 @@ async function selftest(): Promise<number> {
 		try { listOrEmpty(fileURLToPath(import.meta.url)); } catch (e: any) { notDir = `threw ${e?.code ?? e}`; }
 		check("E014: a missing logs folder reads as no logs; a path that is not a folder still throws", missing === "[]" && notDir.startsWith("threw"), `${missing}, ${notDir}`);
 	}
+	{
+		// H01 (guard F12 + E098): the gateway fetch is capped at the source and prints the gateway's clock. Run here under a
+		// local bash with stub ip, sudo and journalctl (nothing reaches agent-gw): 60 001 matching journal lines, of which
+		// only the newest 50 000 may come back, after an ADDR line and a NOW|<epoch> line. The cut lands just after a
+		// martian line, so the first line kept is an orphaned "ll header" line, which parseGwLog must ignore.
+		const stubs = 'ip() { echo "2: eth0    inet 192.0.2.1/24 brd 192.0.2.255 scope global eth0"; }\nsudo() { "$@"; }\n'
+			+ 'journalctl() { /usr/bin/awk \'BEGIN { for (k = 1; k <= 60001; k++) { if (k % 2) printf "%d.000000 gw kernel: IPv4: martian source 10.99.0.9 from 10.99.0.5, on dev eth1\\n", 1700000000 + k; else print "1700000000.000000 gw kernel: ll header: 00000000: 02 00 00 00 00 01 02 00 00 00 00 02 08 00" } }\'; sleep 2; }\n'; // REVIEW-7: a slow journal read
+		const t0 = Math.floor(Date.now() / 1000);
+		const out = spawnSync("/bin/bash", ["-c", stubs + gwScript(1700000000)], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).stdout ?? "";
+		const journal = out.split("\n").filter((l) => /^\d+\.\d+ /.test(l));
+		const nowLine = Number(out.match(/^NOW\|(\d+)$/m)?.[1] ?? NaN);
+		const ev = parseGwLog(out);
+		check("H01: the gateway fetch returns its addresses, its clock (NOW) and at most the newest 50 000 journal lines", /^ADDR\|eth0\|192\.0\.2\.1$/m.test(out)
+			&& Math.abs(nowLine - t0) < 60 && journal.length === 50_000 && journal.at(-1)!.startsWith("1700060001.") && ev.length === 25_000 && ev[0].at === 1700010003_000,
+			`${journal.length} lines, NOW ${nowLine}, ${ev.length} events, first ${ev[0]?.at}`);
+		// REVIEW-7: the clock line is taken AFTER the journal read, so the read's time (up to the 25 s limit) does not bias
+		// the skew the guard measures against the Mac's clock when the fetch returns.
+		check("REVIEW-7: the gateway clock (NOW) is read after the journal read", nowLine >= t0 + 2, `NOW ${nowLine}, start ${t0}`);
+	}
 	check("patch day rule matches patch-monthly.sh (2026-12 -> 2026-12-09)", patchRunDay(2026, 11).toISOString().startsWith("2026-12-09"));
+	{
+		// H25 (patch-scripts E120): a month whose run day passed without a done marker is overdue even before this month's
+		// run day (it was only "overdue" after this month's run day). A missing marker stays not overdue until this month's
+		// run day has passed (no alert on deploy before the first real run); a damaged marker reads like a missing one.
+		const at = (y: number, m0: number, d: number) => new Date(y, m0, d, 12);
+		const cases: [string | null, Date, boolean][] = [
+			[null, at(2026, 11, 1), false], [null, at(2026, 11, 10), true], ["x", at(2026, 11, 1), false],
+			["2026-11", at(2026, 11, 1), false], ["2026-10", at(2026, 11, 1), true], ["2026-11", at(2026, 11, 10), true],
+			["2026-12", at(2026, 11, 20), false], ["2026-11", at(2027, 0, 5), true], ["2026-12", at(2027, 0, 5), false],
+			["2026-12", at(2027, 0, 14), true]];
+		const wrong = cases.filter(([l, n, want]) => patchOverdue(l, n) !== want).map(([l, n, want]) => `${l} on ${n.toDateString()}: want ${want}`);
+		{
+			// H05 (autopilot E085): a retry that succeeded after the run's result line is reported; one that finished before
+			// it (a later run failed again), a failed retry, a plan of another verb, and a log without a result line are not.
+			const log = "=== 2026-12-09 03:30:00 patch-monthly start\n=== 2026-12-09 05:00:00 result {\"failed\":[\"lab-a\",\"lab-b\",\"lab-c\"]}\n";
+			const since = patchResultAt(log);
+			const pl = (verb: string, vm: string, status: string, finished: Date) => ({ verb, status, resolved: { vm }, job: { finished: finished.toISOString() } });
+			const plans = [pl("rb_patch", "lab-a", "done", new Date(2026, 11, 9, 10)), pl("rb_patch", "lab-b", "done", new Date(2026, 11, 9, 4)),
+				pl("rb_patch", "lab-c", "failed", new Date(2026, 11, 9, 11)), pl("vm_start", "lab-c", "done", new Date(2026, 11, 9, 12)), pl("patch_vm", "lab-d", "done", new Date(2026, 11, 9, 12)), undefined];
+			const got = patchRetriedOk(plans, ["lab-a", "lab-b", "lab-c", "lab-d"], since).join(",");
+			const none = patchRetriedOk(plans, ["lab-a"], patchResultAt("=== 2026-12-09 03:30:00 patch-monthly start\n")).join(",");
+			check("H05: a patch retry (or owner-approved patch) done after the run's result line is reported; an earlier, failed or other-verb plan is not", got === "lab-a,lab-d" && none === "" && since === new Date(2026, 11, 9, 5).getTime(), `got [${got}], no result line [${none}]`);
+		}
+		check("H25: overdue also after a missed earlier month; a missing marker only after this month's run day; January wrap", wrong.length === 0, wrong.join("; "));
+	}
 	{
 		// E015: the entry's day heading and its time must come from the same (local) clock, as `date +%F` and
 		// `date +%H:%M` do in the scripts. A zone far from UTC makes the difference visible in any season.
@@ -1529,7 +1702,7 @@ if (process.argv.includes("--selftest")) {
 	if (process.env.GUARD_OFF !== "1") { guard = createGuard(guardDeps()); guard.start(30_000); }
 	if (process.env.AUTOPILOT_OFF !== "1") { autopilot = createAutopilot(autopilotDeps()); autopilot.start(60_000); }
 	await startServer(token, PORT);
-	console.log(`${new Date().toISOString()} vmh000 broker (phase 5: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
+	console.log(`${new Date().toISOString()} vmh000 broker (phase ${BROKER_PHASE}: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
 	// Re-read the Keychain hourly so a rotated credential is still scrubbed. Counts only are logged (never names or values);
 	// a failed listing or fewer items read than last time is logged as an error and notified once (E025), and the values
 	// already held stay in use either way.

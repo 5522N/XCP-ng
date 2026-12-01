@@ -98,7 +98,10 @@ export function scrubCut(text: string, keep: number, side: "head" | "tail", scru
 	const w = cutWindow(text, keep, side);
 	const s = scrub(w.text);
 	if (!w.cut || w.edgeRedacted) return side === "head" ? s.slice(0, keep) : s.slice(-keep);
-	return side === "head" ? s.slice(0, Math.max(0, s.length - CUT_EDGE)).slice(0, keep) : s.slice(CUT_EDGE).slice(-keep);
+	const out = side === "head" ? s.slice(0, Math.max(0, s.length - CUT_EDGE)).slice(0, keep) : s.slice(CUT_EDGE).slice(-keep);
+	// plans REVIEW2 N1: when redaction shrank the window below the dropped edge, say so instead of returning "" (which
+	// read as "the job printed nothing"). Nothing of the dropped text is shown.
+	return out === "" && text !== "" ? "[cut]" : out;
 }
 /** `text` cut to at most keep + CUT_MARGIN characters (the head or the tail), with keys split by a cut redacted. */
 export function cutForScrub(text: string, keep: number, side: "head" | "tail"): string { return cutWindow(text, keep, side).text; }
@@ -385,11 +388,16 @@ export function createPlans(d: Deps) {
 		await d.logmd(`Owner approved plan** \`${p.id}\` with passkey ${c.fingerprint} (Touch ID): ${p.summary}.`);
 		return p;
 	}
-	async function deny(id: string, reason: unknown): Promise<Plan> {
+	/** `opts.pendingOnly` (H19, agent-tools REVIEW-4): a caller withdrawing its own proposal (the agent's triage contain)
+	 *  asks to deny it only while it is still pending. An approval the owner gave in the meantime is then left in force
+	 *  and the plan comes back unchanged (status "approved"), instead of being withdrawn milliseconds after the Touch ID.
+	 *  Only the boolean true selects it; without it deny() is as before. It can only make a deny do less, never approve. */
+	async function deny(id: string, reason: unknown, opts: { pendingOnly?: boolean } = {}): Promise<Plan> {
 		const p = load(id);
-		// Pending: a plain denial. Approved but not started: the owner withdraws the approval. Anything
-		// else is decided or running already: denying again changes nothing.
+		// Pending: a plain denial. Approved but not started: the owner withdraws the approval (unless pendingOnly).
+		// Anything else is decided or running already: denying again changes nothing.
 		if (p.status !== "pending" && p.status !== "approved") return p;
+		if (opts.pendingOnly === true && p.status === "approved") return p;
 		const withdrawn = p.status === "approved";
 		// The reason is free text from the caller (any broker-token holder): flatten line breaks and control characters
 		// (C0, DEL, C1, Unicode line and paragraph separators) to one space BEFORE it is stored or logged. One LOG.md

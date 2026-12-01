@@ -1,7 +1,7 @@
 // autopilot-selftest.ts: the autopilot's triggers, preconditions, limits and breaker with synthetic host state
 // (PHASE8.md 8b). Called from broker.ts --selftest. Never touches the host or the live state directory.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAutopilot, failedVmsFromPatchLog, krScript, parseKr } from "./autopilot.ts";
@@ -304,4 +304,189 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		host = { a: { power: "halted" } }; ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
 		check("autopilot: switched off, nothing runs", plans.length === 0);
 	} finally { rmSync(dir, { recursive: true, force: true }); }
+	await secondWaveChecks(check);
+}
+
+/** Second-wave checks (w2-broker), each in its own scratch directory so the shared sequence above is untouched.
+ *  `mini` builds an autopilot with one keep-running VM "a" that is up, and counts the dom0 reads and notes. */
+async function secondWaveChecks(check: (name: string, ok: boolean, detail?: string) => void) {
+	const NOW = Date.parse("2026-12-02T11:00:00Z");
+	const mini = (dir: string, over: Record<string, unknown> = {}) => {
+		const seen = { dom0: 0, logs: [] as string[], notes: [] as string[] };
+		const deps = {
+			stateDir: dir, configFile: join(dir, "remediation.json"), now: () => NOW,
+			dom0: async () => { seen.dom0++; return "KR|a|u-a|running||198.51.100.9||"; },
+			probe: async () => true, failedUnits: async () => [] as string[], backupState: async () => [], patchFailed: async () => ({ month: "", vms: [] as string[] }),
+			agentSnapshots: async () => [], osOf: async () => "linux" as const,
+			runPlan: async () => { const e: any = new Error("operation lock: busy"); e.status = 423; throw e; },
+			planStatus: () => undefined, busy: async () => ({ all: false, vms: [] as string[] }),
+			logmd: async (t: string) => { seen.logs.push(t); }, notify: async (_t: string, x: string) => { seen.notes.push(x); },
+			...over,
+		};
+		return { ap: createAutopilot(deps as any), seen };
+	};
+	const scratch = (name: string) => mkdtempSync(join(tmpdir(), `vmh000-autopilot-${name}-`));
+	const cfg = (dir: string, c: unknown) => writeFileSync(join(dir, "remediation.json"), typeof c === "string" ? c : JSON.stringify(c));
+
+	// H03 (guard E103): a state save that fails must not leave the running flag set (every later tick returned at once,
+	// so the autopilot stopped for good and silently); the failure is shown in the status with the last run time.
+	{
+		const dir = scratch("h03");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			mkdirSync(join(dir, "autopilot-state.json")); // a state "file" that cannot be written
+			const { ap, seen } = mini(dir);
+			await ap.tick().catch(() => {}); await ap.tick().catch(() => {});
+			const s = ap.status() as any;
+			check("H03: a failed state save does not stop later ticks, and status shows it with last_run and errors", seen.dom0 === 2 && typeof s.save_error === "string" && typeof s.last_run === "string" && typeof s.errors === "number",
+				JSON.stringify({ dom0: seen.dom0, save_error: s.save_error, last_run: s.last_run, errors: s.errors }));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
+
+	// H02 (guard E027), part 1: the state file is replaced whole (temporary file, then rename), never rewritten in
+	// place, so a reader or a crash never meets half of it. Shown by a read-only state file: an in-place write is
+	// refused (EACCES), a rename over it is not.
+	{
+		const dir = scratch("h02a");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			writeFileSync(join(dir, "autopilot-state.json"), JSON.stringify({ ledger: [] }), { mode: 0o400 });
+			const inoBefore = statSync(join(dir, "autopilot-state.json")).ino; // REVIEW-9: the effect itself, a new file
+			const { ap } = mini(dir);
+			await ap.tick().catch(() => {});
+			const s = ap.status() as any;
+			let ok = false; try { ok = Array.isArray(JSON.parse(readFileSync(join(dir, "autopilot-state.json"), "utf8")).ledger); } catch {}
+			const leftovers = readdirSync(dir).filter((f) => f.includes(".tmp"));
+			const replaced = statSync(join(dir, "autopilot-state.json")).ino !== inoBefore;
+			check("H02: the autopilot state is written by temporary file and rename (no in-place rewrite, no leftovers)", s.save_error === undefined && ok && leftovers.length === 0 && replaced, `save_error ${s.save_error}, leftovers ${leftovers.join(",")}`);
+		} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
+	}
+	// H02 part 2: a state file that exists but cannot be read is not "absent": a copy is kept, the owner is told, and
+	// the status says so (the breaker counts and daily limits it held are gone; the autopilot carries on as before).
+	{
+		const dir = scratch("h02b");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			writeFileSync(join(dir, "autopilot-state.json"), '{"ledger": [');
+			const { ap, seen } = mini(dir);
+			await new Promise((r) => setTimeout(r, 10));
+			const kept = readdirSync(dir).filter((f) => f.startsWith("autopilot-state.json.unreadable-"));
+			const keptText = kept.length ? readFileSync(join(dir, kept[0]), "utf8") : "";
+			check("H02: an unreadable state file is kept as a copy, logged, notified and shown as state_lost", kept.length === 1 && keptText === '{"ledger": ['
+				&& seen.logs.some((l) => /autopilot-state\.json could not be read/.test(l)) && seen.notes.length === 1 && typeof (ap.status() as any).state_lost === "string",
+				JSON.stringify({ kept, logs: seen.logs, notes: seen.notes.length }));
+			const dir2 = scratch("h02b2");
+			try {
+				const fresh = mini(dir2);
+				await new Promise((r) => setTimeout(r, 10));
+				check("H02: a missing state file is a first start: no note, no state_lost", fresh.seen.logs.length === 0 && (fresh.ap.status() as any).state_lost === undefined);
+			} finally { rmSync(dir2, { recursive: true, force: true }); }
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
+	// H08 (broker E006): a service check that fails (SSH refused, the guest down) used to read as "no failed units", so a
+	// failed unit on the allow-list was silently never restarted. Now the failure is shown per VM in the status and
+	// noted once a day; a later successful check clears it. Nothing is restarted on a failed check.
+	{
+		const dir = scratch("h08");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } }, services: { a: ["nginx.service"] } });
+			let t = NOW, fail = true, restarts = 0;
+			const { ap, seen } = mini(dir, { now: () => t,
+				failedUnits: async () => { if (fail) throw new Error("service check failed (exit 255): ssh: connect to host port 22: Connection refused"); return [] as string[]; },
+				runPlan: async () => { restarts++; return { id: "p-x", status: "executing" }; } });
+			await ap.tick().catch(() => {});
+			const s1 = JSON.parse(JSON.stringify(ap.status())) as any; // a snapshot: status() hands out live objects
+			t += 6 * 60_000; await ap.tick().catch(() => {});
+			const told = seen.logs.filter((l) => /service check/.test(l)).length;
+			fail = false; t += 6 * 60_000; await ap.tick().catch(() => {});
+			const s3 = ap.status() as any;
+			check("H08: a failed service check is shown in the status and noted once a day; nothing is restarted; a good check clears it",
+				typeof s1.service_check_errors?.a?.error === "string" && told === 1 && restarts === 0 && s3.service_check_errors?.a === undefined,
+				JSON.stringify({ s1: s1.service_check_errors, told, restarts, s3: s3.service_check_errors }));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
+	// H02 part 3: remediation.json that cannot be read or has the wrong shape no longer becomes the built-in defaults
+	// silently: the last good settings stay in force (none read yet: the defaults, which keep nothing running), the
+	// status shows config_error, and three bad cycles in a row are reported once.
+	{
+		const dir = scratch("h02c");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } }, services: { a: ["nginx.service"] } });
+			const { ap, seen } = mini(dir);
+			await ap.tick().catch(() => {});
+			cfg(dir, '{"keep_running": {"a"');
+			for (let i = 0; i < 3; i++) await ap.tick().catch(() => {});
+			const s1 = ap.status() as any;
+			const told = seen.logs.filter((l) => /remediation\.json/.test(l)).length;
+			cfg(dir, { keep_running: { a: { probe: "22" } } });
+			const s2 = ap.status() as any;
+			cfg(dir, { keep_running: { b: { probe: 443 } } });
+			const s3 = ap.status() as any;
+			check("H02: an unreadable remediation.json keeps the last good settings, shows config_error and is reported once after 3 cycles",
+				s1.config?.keep_running?.a?.probe === 22 && s1.config?.services?.a?.[0] === "nginx.service" && typeof s1.config_error === "string" && told === 1, JSON.stringify({ cfg: s1.config?.keep_running, err: s1.config_error, told }));
+			check("H02: a remediation.json of the wrong shape (a probe that is not a port number) is refused the same way; a good one clears the error",
+				s2.config?.keep_running?.a?.probe === 22 && typeof s2.config_error === "string" && s3.config_error === undefined && s3.config?.keep_running?.b?.probe === 443, JSON.stringify({ e2: s2.config_error, e3: s3.config_error }));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
+	// REVIEW-1 (H02): the note about an unusable remediation.json must say what is really in force: the settings last
+	// read (the autopilot goes on keeping those VMs running), or, with none read since the broker started, nothing.
+	{
+		const dir = scratch("rv1");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			const { ap, seen } = mini(dir);
+			await ap.tick().catch(() => {});
+			cfg(dir, '{"keep_running": {"a"');
+			for (let i = 0; i < 3; i++) await ap.tick().catch(() => {});
+			const note = seen.logs.find((l) => /remediation\.json/.test(l)) ?? "";
+			const dir2 = scratch("rv1b");
+			let note2 = "";
+			try {
+				cfg(dir2, '{"keep_running": {"a"');
+				const m2 = mini(dir2);
+				for (let i = 0; i < 3; i++) await m2.ap.tick().catch(() => {});
+				note2 = m2.seen.logs.find((l) => /remediation\.json/.test(l)) ?? "";
+			} finally { rmSync(dir2, { recursive: true, force: true }); }
+			check("REVIEW-1: the note names the settings in force (1 keep-running VM from the last good read), or none when none was read",
+				/1 keep-running VM/.test(note) && !/nothing is kept running/.test(note) && /nothing is kept running/.test(note2), JSON.stringify([note, note2]));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
+	// REVIEW-2 (H02): a remediation.json whose top level is not an object (null, a list, a string, a number: e.g. a jq
+	// rewrite that printed null) was merged over the defaults and accepted as them: every keep-running VM dropped silently.
+	{
+		const dir = scratch("rv2");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			const { ap } = mini(dir);
+			await ap.tick().catch(() => {});
+			const got = ["null", "[]", '"abc"', "42"].map((text) => { cfg(dir, text); const s = ap.status() as any; return `${text}:${typeof s.config_error === "string" && s.config?.keep_running?.a?.probe === 22 ? "refused" : "accepted"}`; });
+			check("REVIEW-2: a remediation.json that is not a JSON object is refused (config_error), the last good settings stay", got.every((g) => g.endsWith(":refused")), got.join(" "));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
+	// REVIEW-4 (H02): state_lost clears 24 h after it was set (as the guard's does), so an alert on it can clear.
+	{
+		const dir = scratch("rv4");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			writeFileSync(join(dir, "autopilot-state.json"), '{"ledger": [');
+			let t = NOW;
+			const { ap } = mini(dir, { now: () => t });
+			t += 3600_000; await ap.tick().catch(() => {});
+			const after1h = (ap.status() as any).state_lost;
+			t += 24 * 3600_000; await ap.tick().catch(() => {});
+			const after25h = (ap.status() as any).state_lost;
+			check("REVIEW-4: autopilot state_lost is shown for 24 h after it was set, then cleared", typeof after1h === "string" && after25h === undefined, JSON.stringify([after1h, after25h]));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
+	// REVIEW-5 (H03): a tick error carries its time (last_error_at), so an old last_error beside errors: 0 reads as old.
+	{
+		const dir = scratch("rv5");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			const { ap } = mini(dir, { dom0: async () => { throw new Error("dom0: ssh: connect timed out"); } });
+			await ap.tick().catch(() => {});
+			const s = ap.status() as any;
+			check("REVIEW-5: a tick error is shown with its time (last_error_at)", typeof s.last_error === "string" && s.last_error_at === new Date(NOW).toISOString(), JSON.stringify([s.last_error, s.last_error_at]));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
 }

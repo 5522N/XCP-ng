@@ -15,8 +15,8 @@
 // Limits: start 3/day/VM, reboot 1/day/VM, service 3/day/unit, backup 1/day/job, patch 1/month/VM. Circuit breaker:
 // 2 failures in a row of one runbook on one target stop it there until the owner resets it (autopilot-ctl.sh).
 // Switch: autopilot.json in the state directory {enabled}, changed only on the Mac (autopilot-ctl.sh), never over HTTP.
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 
 export type Rb = "start" | "reboot" | "service" | "backup" | "snapshot" | "patch";
 export type RemediationConfig = {
@@ -37,6 +37,28 @@ export const LIMITS: Record<Rb, { n: number; per: "day" | "month" }> = {
 	start: { n: 3, per: "day" }, reboot: { n: 1, per: "day" }, service: { n: 3, per: "day" }, backup: { n: 1, per: "day" }, snapshot: { n: 50, per: "day" }, patch: { n: 1, per: "month" },
 };
 const MIN = 60_000;
+
+/** Write a whole file atomically (H02, guard E027; the same as guard.ts writeAtomic): a temporary file in the same
+ *  directory, then a rename over the old one, so a reader or a crash mid-write never meets half a file. Mode 0600. */
+function writeAtomic(f: string, text: string) {
+	const tmp = `${f}.tmp-${process.pid}`;
+	try { writeFileSync(tmp, text, { mode: 0o600 }); renameSync(tmp, f); }
+	catch (e) { try { unlinkSync(tmp); } catch {} throw e; }
+}
+/** Why a remediation.json (already merged over the defaults) cannot be used, or undefined when it can (H02, guard
+ *  E027). Only the shape the autopilot relies on is checked; unknown extra keys are allowed. */
+export function remediationProblem(c: any): string | undefined {
+	const obj = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v);
+	if (!obj(c)) return "not a JSON object";
+	if (!obj(c.keep_running)) return "keep_running is not an object";
+	for (const [n, k] of Object.entries(c.keep_running)) if (!obj(k) || !Number.isInteger((k as any).probe) || (k as any).probe < 1 || (k as any).probe > 65535) return `keep_running.${n}.probe is not a port number`;
+	if (!obj(c.services)) return "services is not an object";
+	for (const [n, u] of Object.entries(c.services)) if (!Array.isArray(u) || !u.every((x) => typeof x === "string")) return `services.${n} is not a list of unit names`;
+	for (const k of ["start_grace_min", "reboot_after_min", "snapshot_max_age_days"]) if (typeof c[k] !== "number" || !(c[k] > 0)) return `${k} is not a positive number`;
+	const h = c.patch_retry_hours;
+	if (!Array.isArray(h) || h.length !== 2 || !h.every((x: unknown) => Number.isInteger(x) && (x as number) >= 0 && (x as number) <= 24)) return "patch_retry_hours is not two hours of the day";
+	return undefined;
+}
 
 /** The dom0 script for the keep-running VMs: power, tags, address, and the latest API shutdown in XAPI's audit log. */
 export function krScript(names: string[]): string {
@@ -120,11 +142,57 @@ export function createAutopilot(d: AutopilotDeps) {
 	const now = () => (d.now ? d.now() : Date.now());
 	const swFile = join(d.stateDir, "autopilot.json"), stFile = join(d.stateDir, "autopilot-state.json");
 	if (!existsSync(swFile)) writeFileSync(swFile, JSON.stringify({ enabled: true }, null, 1), { mode: 0o600 });
-	const read = <T>(f: string, def: T): T => { try { return { ...def, ...JSON.parse(readFileSync(f, "utf8")) }; } catch { return def; } };
-	let st: State = read<State>(stFile, { ledger: [], breaker: {}, haltSeen: {}, announced: {}, live: {}, running: {}, lapsed: {}, unknownSince: {} });
+	const freshState = (): State => ({ ledger: [], breaker: {}, haltSeen: {}, announced: {}, live: {}, running: {}, lapsed: {}, unknownSince: {} });
+	let st: State = freshState();
+	// H02 (guard E027): "absent" (a first start: the empty state is right) is told apart from "present but unreadable"
+	// (damaged; before H02 the file was rewritten in place, so a crash could leave half of it). The second used to be
+	// silent: the breaker counts, the daily limits and the running fixes were forgotten without a word. Now a copy of
+	// the bad file is kept, the owner is told, and the status shows state_lost (until the broker restarts). The
+	// autopilot then carries on with an empty state, as before (whether it should rather stay off is the owner's call).
+	// Fields missing from a readable file still take their defaults, so a state file of the previous version loads.
+	let stateLost: string | undefined;
+	if (existsSync(stFile)) {
+		try {
+			const raw = JSON.parse(readFileSync(stFile, "utf8"));
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not a JSON object");
+			st = { ...st, ...raw };
+		} catch (e: any) {
+			const when = new Date(now()).toISOString();
+			const keep = `${stFile}.unreadable-${when.replace(/[:.]/g, "-")}`;
+			try { copyFileSync(stFile, keep); } catch {}
+			stateLost = when;
+			const text = `autopilot-state.json could not be read (${String(e?.message ?? e).slice(0, 120)}); a copy was kept as ${basename(keep)}. The autopilot starts a new record: its circuit breakers, daily limits and running fixes are forgotten.`;
+			// Not awaited (this is the constructor), and wrapped so a dependency that throws cannot stop the autopilot being made.
+			Promise.resolve().then(() => d.logmd(`Autopilot state unreadable** (PHASE8.md 8b): ${text}`)).catch(() => {});
+			Promise.resolve().then(() => d.notify("vmh000 autopilot", text.slice(0, 240))).catch(() => {});
+		}
+	}
 	st.lapsed ??= {}; st.unknownSince ??= {}; // a state file from before E086/E024 has none
-	const save = () => writeFileSync(stFile, JSON.stringify(st, null, 1), { mode: 0o600 });
-	const cfg = (): RemediationConfig => read<RemediationConfig>(d.configFile, { keep_running: {}, services: {}, start_grace_min: 10, reboot_after_min: 15, snapshot_max_age_days: 14, patch_retry_hours: [10, 20] });
+	const save = () => writeAtomic(stFile, JSON.stringify(st, null, 1));
+	// H02 (guard E027): remediation.json is the owner's hand-edited file. One that cannot be read, or whose shape is
+	// wrong, used to become the built-in defaults without a word. Now the last good settings read since the broker
+	// started stay in force (none yet: the defaults, which keep nothing running and restart nothing), and the reason is
+	// in status().config_error; three bad cycles in a row are reported once a day (see tick). A missing file is the
+	// defaults, as before.
+	const DEFAULT_CFG: RemediationConfig = { keep_running: {}, services: {}, start_grace_min: 10, reboot_after_min: 15, snapshot_max_age_days: 14, patch_retry_hours: [10, 20] };
+	let lastGoodCfg: RemediationConfig | undefined, lastGoodAt: string | undefined, cfgError: string | undefined, cfgBad = 0;
+	const cfg = (): RemediationConfig => {
+		if (!existsSync(d.configFile)) { cfgError = undefined; return structuredClone(DEFAULT_CFG); }
+		try {
+			const raw = JSON.parse(readFileSync(d.configFile, "utf8"));
+			// REVIEW-2: checked BEFORE the merge: spread over the defaults, null, a list, a string or a number became the
+			// defaults (keep nothing running) and passed remediationProblem's own object test.
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not a JSON object");
+			const c = { ...structuredClone(DEFAULT_CFG), ...raw };
+			const why = remediationProblem(c);
+			if (why) throw new Error(why);
+			lastGoodCfg = c; lastGoodAt = new Date(now()).toISOString(); cfgError = undefined;
+			return c;
+		} catch (e: any) {
+			cfgError = String(e?.message ?? e).slice(0, 200);
+			return lastGoodCfg ?? structuredClone(DEFAULT_CFG);
+		}
+	};
 	let running = false;
 	let lockWasBusy = false; // set by run() when its last attempt met a busy operation lock (423)
 	/** The switch (E023). A file that exists but cannot be read (autopilot-ctl.sh rewrites it in place, so a read can
@@ -270,6 +338,18 @@ export function createAutopilot(d: AutopilotDeps) {
 				} else resetUnreadable = 0; // file gone (applied, or deleted by the owner): the count starts again (REVIEW-5)
 			});
 			const c = cfg(), t = now();
+			// REVIEW-4: state_lost is news for a day (as the guard's), then cleared, so an alert on it can clear too.
+			if (stateLost && t - Date.parse(stateLost) >= 24 * 60 * MIN) stateLost = undefined;
+			// H02: an unusable remediation.json is reported once a day from its third cycle in a row (one read caught
+			// while an editor saves it is not news); the last good settings are in force meanwhile.
+			cfgBad = cfgError ? cfgBad + 1 : 0;
+			// REVIEW-1: the note says what is really in force (it used to say "nothing is kept running" even when the last
+			// good settings, and their keep-running VMs, were still being acted on).
+			if (cfgBad >= 3) {
+				const n = lastGoodCfg ? Object.keys(lastGoodCfg.keep_running).length : 0;
+				const inForce = lastGoodCfg ? `the settings last read at ${lastGoodAt?.slice(0, 16)}Z stay in force (${n} keep-running VM${n === 1 ? "" : "s"})` : "none was read since the broker started, so nothing is kept running and no service is restarted";
+				await once("config-unreadable", `remediation.json cannot be used (${cfgError}): ${inForce} until it is fixed`).catch(() => {});
+			}
 			// Periodic checks run when their interval has passed since they last ran (E089). "minute % 5 === 0" ran them
 			// only in a tick that started inside that exact minute; a tick skipped while the previous one still ran, or
 			// delayed by slow probes or interval drift, missed the slot until the next one.
@@ -321,7 +401,17 @@ export function createAutopilot(d: AutopilotDeps) {
 					// service (every 5 min)
 					const units = (c.services[v.name] ?? []).filter((u) => /^[A-Za-z0-9@._-]{1,80}$/.test(u));
 					if (units.length && serviceDue) {
-						for (const u of await d.failedUnits(v, units).catch(() => [] as string[]))
+						// H08 (broker E006): a check that fails (SSH refused, the guest busy) is not "no failed units". It
+						// used to be mapped to [] silently, so an allow-listed unit that had failed was never restarted and
+						// nobody knew. Now nothing is restarted on a failed check (as before), but the failure is kept per VM
+						// in the status (service_check_errors) and noted once a day; the next good check clears it.
+						let failedNow: string[] = [];
+						try { failedNow = await d.failedUnits(v, units); delete svcErrors[v.name]; }
+						catch (e: any) {
+							svcErrors[v.name] = { at: new Date(t).toISOString(), error: String(e?.message ?? e).slice(0, 200) };
+							await once(`svc-check:${v.name}`, `the service check of ${v.name} failed (${svcErrors[v.name].error}): its allow-listed units are not checked or restarted until it works again`);
+						}
+						for (const u of failedNow)
 							if (units.includes(u)) await run("service", `${v.name}/${u}`, "rb_service", { vm: v.name, unit: u }, `Restart ${u} on ${v.name} (failed)`, "unit failed, on the allow-list");
 					}
 				}
@@ -386,14 +476,35 @@ export function createAutopilot(d: AutopilotDeps) {
 			if (!failures.length) { errors = 0; return; }
 			errors++;
 			const e: any = failures[0];
+			lastError = String(e?.message ?? e).slice(0, 300); lastErrorAt = new Date(t).toISOString(); // REVIEW-5: when it happened
 			if (errors === 5) await d.notify("vmh000 autopilot", `the autopilot cannot check the host: ${String(e?.message ?? e).slice(0, 160)}`).catch(() => {});
 			throw e;
-		} finally { save(); running = false; }
+		} finally {
+			// H03 (guard E103): the flag first, then the save in its own try. A save that threw here used to leave
+			// `running` set, so every later tick returned at once: the autopilot stopped for good with no trace.
+			running = false;
+			lastRun = new Date(now()).toISOString();
+			try { save(); saveError = undefined; }
+			catch (e: any) {
+				const first = saveError === undefined;
+				saveError = String(e?.message ?? e).slice(0, 300);
+				console.error(`autopilot: cannot save its state: ${saveError}`);
+				// Told once per run of failures (not awaited: the tick is over and must not wait on a notification).
+				if (first) d.notify("vmh000 autopilot", `the autopilot cannot save its state file: ${saveError}`.slice(0, 240)).catch(() => {});
+			}
+		}
 	}
 	let errors = 0, resetUnreadable = 0, switchUnreadable = 0;
+	// H03: shown in status(): when the last tick ended, the last tick error, and a state save that is failing now.
+	let lastRun: string | undefined, lastError: string | undefined, lastErrorAt: string | undefined, saveError: string | undefined;
+	// H08: the VMs whose last service check failed, and why (cleared by the next good check). In memory only.
+	const svcErrors: Record<string, { at: string; error: string }> = {};
 	function status() {
 		return { enabled: switchState().on, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
-			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse() };
+			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse(),
+			last_run: lastRun, errors, last_error: lastError, last_error_at: lastErrorAt, save_error: saveError, config_error: cfgError, state_lost: stateLost, service_check_errors: svcErrors };
 	}
-	return { tick, status, start: (ms = 60_000) => { tick().catch(() => {}); return setInterval(() => { tick().catch(() => {}); }, ms).unref(); } };
+	// A rejected tick is logged (H03: it used to be discarded without a trace); the count is in status().errors.
+	const go = () => { tick().catch((e: any) => console.error(`autopilot: tick failed: ${String(e?.message ?? e).slice(0, 300)}`)); };
+	return { tick, status, start: (ms = 60_000) => { go(); return setInterval(go, ms).unref(); } };
 }
