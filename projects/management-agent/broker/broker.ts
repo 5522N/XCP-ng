@@ -495,6 +495,18 @@ export function sweepSourceFrom(vm: string, user: string, r: { code: number; out
 	const p = parseJournal(r.out);
 	return { vm, user, status: "ok", ...p, lines: dropGuardLines(vm, p.lines) };
 }
+/** One guest's sweep: read it, then judge the read (sweepSourceFrom). Any error in either (H22, logs F04: a parser
+ *  error; broker REVIEW2 N1: scrub() overflowing V8's regexp stack on a multi-megabyte secret-named JSON value in a
+ *  guest's stderr) becomes THIS guest's status "failed": before, it rejected logSweep's Promise.all and the hour's sweep
+ *  covered no guest at all. The detail names only the error's kind, never its text: that text could be the guest's own
+ *  (and scrubbing it is what may have failed). */
+export async function sweepOne(vm: string, user: string, read: () => Promise<{ code: number; out: string; err: string; incomplete?: string }>) {
+	try { return sweepSourceFrom(vm, user, await read()); }
+	catch (e: any) {
+		const kind = typeof e?.name === "string" && /^[A-Za-z]{1,40}$/.test(e.name) ? e.name : "error";
+		return { vm, user, status: "failed", detail: `could not read or parse the guest's journal output (${kind})`, lines: [], bad: 0, truncated: false };
+	}
+}
 async function logSweep() {
 	const all = await vms();
 	const skipped: { vm: string; why: string }[] = [];
@@ -504,11 +516,10 @@ async function logSweep() {
 		if (why) skipped.push({ vm: v.name, why });
 		return !why;
 	});
-	const sources = await Promise.all(targets.map(async (vm) => {
+	const sources = await Promise.all(targets.map((vm) => {
 		const { user, args } = guestSshArgs(vm);
 		// At most SWEEP_MAX_LINES + 1 journal lines arrive (head in JOURNAL_SWEEP); 16 MiB leaves room for long messages.
-		const r = await run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: 16 * 1024 * 1024 });
-		return sweepSourceFrom(vm.name, user, r);
+		return sweepOne(vm.name, user, () => run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: 16 * 1024 * 1024 }));
 	}));
 	return { window_min: 65, at: new Date().toISOString(), sources, skipped,
 		not_swept: "dom0: its journal is not persistent (its logs are syslog files without priorities); Windows guests; sandboxes",
@@ -1162,6 +1173,16 @@ async function selftest(): Promise<number> {
 		check("H21: the sweep's unreachable detail and guest_diag's SSH error hold no control characters or line breaks", !ctl.test(unreach.detail) && !ctl.test(diagErr) && unreach.detail.includes("forged line") && diagErr.includes("forged line"),
 			JSON.stringify([unreach.detail, diagErr]));
 		check("E094: a sweep read cut off by a limit is not reported as ok", cutRead.status !== "ok" && cutRead.incomplete === "time limit" && fullRead.status === "ok" && fullRead.incomplete === undefined, `status ${cutRead.status}`);
+	}
+	{
+		// H22 (logs F04, broker REVIEW2 N1): one guest's read or parse error must become that guest's status, not reject the
+		// whole sweep (Promise.all) and leave every other guest unswept for the hour. Two failures: a read that throws, and
+		// a secret-named JSON value of 8 MiB on stderr, which overflows V8's regexp stack inside scrub().
+		const thrown = await sweepOne("lab-a", "root", async () => { throw new RangeError("planted parse failure"); }).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
+		const huge = '"password":"' + "a".repeat(8 * 1024 * 1024) + '"';
+		const big = await sweepOne("lab-b", "root", async () => ({ code: 1, out: "", err: huge })).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
+		const fine = await sweepOne("lab-c", "root", async () => ({ code: 0, out: "SWEEP_RC|0|\n", err: "" })).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
+		check("H22: a guest whose read or parse fails is reported as that guest's failure; the sweep goes on", thrown === "failed" && (big === "failed" || big === "unreachable") && fine === "ok", `${thrown} / ${big} / ${fine}`);
 	}
 	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
 	check("auth: wrong token refused", (await get("/v1/ping", "x".repeat(48))).status === 401);
