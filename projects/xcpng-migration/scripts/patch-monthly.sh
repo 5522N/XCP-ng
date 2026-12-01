@@ -22,7 +22,10 @@
 #      OpenSSH (key only; set up 2026-11-29), after the Linux VMs;
 #   4. writes the full output to logs/patch-YYYY-MM.log, appends a summary entry to LOG.md, shows a
 #      macOS notification, and marks the month done (even with VM failures: those need a person, and
-#      retrying every night would only repeat them; the summary says what to look at).
+#      retrying every night would only repeat them; the summary says what to look at). NOT marked done
+#      (since 2026-12-01, review item E121) when no VM could be patched at all, or when a guest named in
+#      SITE_GUESTS (site.conf) was neither a target nor tagged no-auto-patch (missing, not running, or no
+#      guest agent data): the next daily run tries again.
 # Arch VMs stop with "read the news" when archlinux.org has news since their last upgrade: that is
 # deliberate (Arch's rule); the summary flags it for an agent session to read and re-run.
 set -u
@@ -78,6 +81,8 @@ fi
 log=$P/logs/patch-$month.log; mkdir -p $P/logs
 exec > >(tee -a $log) 2>&1
 echo "=== $(date '+%F %T') patch-monthly start (dry-run=$dry force=$force, run day $run_day)"
+# SITE_GUESTS (site.conf): the long-lived guests every monthly run is expected to patch (see "expected guests" below).
+source $here/site.sh || { echo "site.conf unreadable: not patching; will retry at the next daily run"; exit 1; }
 
 notify() { osascript -e "display notification \"$1\" with title \"vmh000 patching\"" >/dev/null 2>&1; }
 logmd() {   # add a summary entry to LOG.md at the end of today's entries (log-append.py knows the layout)
@@ -107,8 +112,32 @@ wintargets=(${(f)"$(jq -r '.[] | select(.power_state == "Running") | select((.ta
   | select((.tags // []) | index("no-auto-patch") | not) | .name_label' <<< $vms)"})
 skipped=$(jq -r --arg d $linux_distros '[.[] | select(.name_label != "xo") | select((.tags // []) | index("os:windows") | not) | select((.os_version.distro // "") | test($d) | not)
   | "\(.name_label) (\(.power_state), \(.os_version.distro // "no agent data"))"] | join(", ")' <<< $vms)
+# >>> patch-monthly: expected guests
+# Review item E121: the targets come only from what XO reports at this moment, so after an XO or host restart (no guest
+# agent data yet) or with a guest halted, the lists were short or empty and the month was still marked done ("ok: none")
+# with nothing retried until next month. Now every guest named in SITE_GUESTS must be a target or explicitly excluded
+# (tag no-auto-patch); one that is missing from XO, not running, or running without agent data holds the month open, and
+# so does a run with no target at all: the next daily run tries again (VMs already patched then have nothing to do).
+# A running guest whose distribution is simply not supported does not hold it (retrying would not change that); it is
+# listed under "not handled automatically". Halted VMs and no-auto-patch VMs are now named in the summary as well.
+excluded=$(jq -r '[.[] | select(.name_label != "xo") | select((.tags // []) | index("no-auto-patch")) | .name_label] | join(", ")' <<< $vms)
+notrunning=$(jq -r '[.[] | select(.name_label != "xo") | select(.power_state != "Running") | select((.tags // []) | index("no-auto-patch") | not)
+  | "\(.name_label) (\(.power_state))"] | join(", ")' <<< $vms)
+missed=()
+for g in ${=SITE_GUESTS}; do
+  why=$(jq -r --arg g $g '[.[] | select(.name_label == $g)]
+    | if length == 0 then "not found in XO" elif length > 1 then "\(length) VMs with this name" else .[0]
+      | if ((.tags // []) | index("no-auto-patch")) then empty
+        elif .power_state != "Running" then .power_state
+        elif ((.tags // []) | index("os:windows")) then empty
+        elif (.os_version.distro // "") == "" then "no guest agent data"
+        else empty end end' <<< $vms) || why="XO answer unreadable"
+  [[ -n $why ]] && missed+="$g ($why)"
+done
+# <<< patch-monthly: expected guests
 echo "targets: ${targets[*]:-none}; windows: ${wintargets[*]:-none}"
 echo "not handled automatically: ${skipped:-none}"
+echo "excluded (no-auto-patch): ${excluded:-none}; not running: ${notrunning:-none}; expected but not patchable now: ${(j:, :)missed:-none}"
 if (( dry )); then echo "=== dry run: nothing changed"; exit 0; fi
 
 # badvms: the bare names of the VMs in `bad`, for the machine-readable result line below.
@@ -133,12 +162,22 @@ for vm in $wintargets; do
   case $last in PATCH_OK*) ok+="$vm (${last##* })" ;; *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm ;; esac
 done
 
-summary="ok: ${(j:, :)ok:-none}; failed: ${(j:; :)bad:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}"
+# hold: why the month must NOT be marked done (empty = mark it). See "expected guests" above (E121).
+hold=
+(( ${#targets} + ${#wintargets} )) || hold="no VM could be patched"
+(( ${#missed} )) && hold="expected guest(s) not patched: ${(j:, :)missed}"
+summary="ok: ${(j:, :)ok:-none}; failed: ${(j:; :)bad:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}; excluded (no-auto-patch): ${excluded:-none}; not running: ${notrunning:-none}; expected but not patched: ${(j:, :)missed:-none}"
 echo "=== $(date '+%F %T') done. $summary"
 # The same outcome for programs: the broker's autopilot reads the failed VM names from THIS line to retry them
 # (broker/autopilot.ts failedVmsFromPatchLog). The summary above is for people: a failure reason may hold ";" and
 # ",", so names cannot be cut out of it. If jq fails, no line is written and nothing is retried.
 result=$(jq -cn '{failed: $ARGS.positional}' --args -- $badvms 2>/dev/null) && echo "=== $(date '+%F %T') result $result"
+if [[ -n $hold ]]; then
+  echo "=== $(date '+%F %T') the month is NOT marked done ($hold): the next daily run tries again"
+  logmd "**$(date +%H:%M) Automatic monthly patch run, NOT marked done** (\`scripts/patch-monthly.sh\`, log \`logs/patch-$month.log\`): $summary. Not marked done ($hold): the next daily run tries again."
+  notify "Not finished: $hold. Retrying at the next daily run; see LOG.md."
+  exit 0
+fi
 logmd "**$(date +%H:%M) Automatic monthly patch run** (\`scripts/patch-monthly.sh\`, log \`logs/patch-$month.log\`): $summary."
 print -r -- $month > $state
 if (( ${#bad} || ${#news} )); then notify "Done with problems: ${#bad} failed, ${#news} need Arch news review. See LOG.md."
