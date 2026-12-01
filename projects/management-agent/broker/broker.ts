@@ -1,4 +1,5 @@
-// broker.ts: the vmh000 broker (PLAN.md decision D1, phase 2: READ verbs only).
+// broker.ts: the vmh000 broker (PLAN.md decision D1). Built through phase 8 (BROKER_PHASE below): reads, plans that run
+// only once approved (by the owner's passkey, by policy or by the broker's own autopilot), the guard and the autopilot.
 //
 // A small native-macOS HTTP service, bound to 127.0.0.1, that the management agent's container calls
 // for everything about vmh000. It is the only part of the agent system that holds vmh000 credentials,
@@ -25,6 +26,10 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+/** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
+ *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
+export const BROKER_PHASE = 8;
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createPlans, QUOTA } from "./plans.ts";
 import { createGuard } from "./guard.ts";
@@ -635,7 +640,8 @@ function logEntries(n: number) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-// HTTP. Every route is GET in phase 2; anything else is 405. Auth: Authorization: Bearer <token>.
+// HTTP. Reads are GET (ROUTES); the write verbs (plans, passkeys, notify) are POST (POST_ROUTES); a POST to anything else, or
+// any other method, is 405. Auth: Authorization: Bearer <token>.
 // ---------------------------------------------------------------------------------------------------
 type Route = (q: URLSearchParams, m: RegExpMatchArray) => Promise<unknown> | unknown;
 // A VM name is one path segment, URL-decoded. Names are never sent to XO: vmByName() matches them
@@ -848,7 +854,7 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 
 const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/passkeys$/, () => ({ rp_id: RP_ID, origin: ORIGIN, credentials: wa.list() })],
-	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: 5, writes: "plans approved by passkey only" })],
+	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: BROKER_PHASE, writes: "plans approved by passkey only" })],
 	[/^\/v1\/vms$/, () => vms()],
 	[new RegExp(`^/v1/vms/${VM_NAME}$`), (_q, m) => vmDetail(vmNameParam(m[1]))],
 	[/^\/v1\/host$/, () => host()],
@@ -1093,6 +1099,13 @@ async function selftest(): Promise<number> {
 	}
 	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
 	check("auth: wrong token refused", (await get("/v1/ping", "x".repeat(48))).status === 401);
+	{
+		// H18 (agent-main E002): /v1/ping and the start-up line said "phase 5" while the broker is built through phase 8.
+		// Both now read BROKER_PHASE, so this check pins the number the agent's AGENT_PHASE also carries.
+		const ping = await get("/v1/ping");
+		let phase: unknown; try { phase = JSON.parse(ping.text).phase; } catch {}
+		check("H18: /v1/ping reports the phase the broker is built to (8)", ping.status === 200 && phase === 8, `phase ${phase}`);
+	}
 	check("read-only: POST refused", (await fetch(`http://127.0.0.1:${port}/v1/vms`, { method: "POST", headers: { authorization: `Bearer ${token}` } })).status === 405);
 	for (const p of ROUTE_PATHS) {
 		const r = await get(p);
@@ -1529,7 +1542,7 @@ if (process.argv.includes("--selftest")) {
 	if (process.env.GUARD_OFF !== "1") { guard = createGuard(guardDeps()); guard.start(30_000); }
 	if (process.env.AUTOPILOT_OFF !== "1") { autopilot = createAutopilot(autopilotDeps()); autopilot.start(60_000); }
 	await startServer(token, PORT);
-	console.log(`${new Date().toISOString()} vmh000 broker (phase 5: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
+	console.log(`${new Date().toISOString()} vmh000 broker (phase ${BROKER_PHASE}: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
 	// Re-read the Keychain hourly so a rotated credential is still scrubbed. Counts only are logged (never names or values);
 	// a failed listing or fewer items read than last time is logged as an error and notified once (E025), and the values
 	// already held stay in use either way.
