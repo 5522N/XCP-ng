@@ -149,6 +149,14 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	check("H13: a guard switched off (its ticks stop on purpose) gives no staleness alert", !off.some((x) => x.events.some((e: any) => /has not run its checks/.test(e.text))), JSON.stringify(off.map((x) => x.events)));
 }
 
+// H14 (guard E016): the sources that failed in the guard's last tick are shown in the duty's summary (the alert itself
+// still comes from errors >= 4, as before), so a partial outage is visible before that.
+{
+	replies = { guard: { config: { enabled: true, sandboxes: "observe", others: "observe" }, errors: 1, findings: [], contained: [], last_tick: "2026-12-01T10:00:00.000Z", source_errors: ["agent-gw: ssh timed out"] } };
+	const x = await DUTIES.guard.check(null, deps);
+	check("H14: the guard duty's summary names the sources that failed in the last tick, without a new alert", /sources failing: agent-gw: ssh timed out/.test(x.summary) && x.ok && !x.events.length, JSON.stringify(x));
+}
+
 // H10 (E002): a duty's macOS notification is titled with the event's own level; an "info" event was titled "recovered".
 {
 	const { createDuties } = await import("../src/duties.ts");

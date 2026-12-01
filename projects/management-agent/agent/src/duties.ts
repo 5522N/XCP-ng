@@ -182,7 +182,9 @@ export const DUTIES: Record<string, Duty> = {
 			const modeEvents = prev?.modes && modesNow ? Object.keys(modesNow).filter((k) => prev.modes[k] !== undefined && prev.modes[k] !== modesNow[k])
 				.map((k) => ({ level: "info" as const, text: `guard mode for ${k}: ${prev.modes[k]} -> ${modesNow[k]}` })) : [];
 			return { ok: !broken.length && !contained.length && !off.length && !issues.length,
-				summary: `guard ${modes}; ${contained.length ? `CONTAINED: ${contained.join(", ")}` : "nothing contained"}${issues.length ? `; PROBLEMS: ${issues.length}${issueDetail ? ` (${issueDetail})` : ""}` : ""}`,
+				// H14 (guard E016): the sources that failed in the last tick (the rules still ran on the others); the alert
+				// still comes from errors >= 4 above.
+				summary: `guard ${modes}; ${contained.length ? `CONTAINED: ${contained.join(", ")}` : "nothing contained"}${issues.length ? `; PROBLEMS: ${issues.length}${issueDetail ? ` (${issueDetail})` : ""}` : ""}${Array.isArray(g.source_errors) && g.source_errors.length ? `; sources failing: ${g.source_errors.map((x: unknown) => String(x).slice(0, 120)).join("; ")}` : ""}`,
 				state: { seen: [...seen, ...fresh.map((f: any) => f.id)].slice(-300), contained, broken, off, issues, ...(tick !== undefined ? { tick, tickSame } : {}), ...(modesNow ? { modes: modesNow } : {}) },
 				events: [
 					...fresh.map((f: any) => ({ level: "alert" as const, text: `guard ${f.rule} ${f.vm}: ${f.action ?? ""} (${String(f.evidence).slice(0, 160)})` })),
