@@ -314,6 +314,14 @@ async function vmByName(name: string) {
  *  device d on that network serves <sbxPrefix>.(d-1).0/24, site.conf), and `ip_ok` says the VM's NICs are all on that network AND the
  *  address its guest agent reports is inside that subnet. The address is the guest's own claim: the agent connects
  *  only when ip_ok is true, so a sandbox cannot point it at another owner's sandbox. */
+/** Is `ip` (the guest's own claim) an address inside its owner's subnet `prefix` ("<sbxPrefix>.<n>.", from prefixOf in
+ *  sandboxes())? F09/E003: the full-address shape test is built from the configured sandbox prefix (site.conf
+ *  SITE_SBX_PREFIX). It used to be a regular-expression literal with this site's prefix typed in, which carried a site
+ *  value in tracked code (in escaped form, so the pre-commit scan missed it) and would have refused every sandbox had
+ *  the prefix ever changed. */
+export function sandboxAddressOk(ip: unknown, prefix: string | null, sbxPrefix: string): boolean {
+	return Boolean(prefix && typeof ip === "string" && ip.startsWith(prefix) && new RegExp(`^${escapeRe(sbxPrefix)}\\.\\d{1,3}\\.\\d{1,3}$`).test(ip));
+}
 async function sandboxes() {
 	const everything = await vms();
 	const list = everything.filter((v) => v.tags.includes("sandbox"));
@@ -330,7 +338,7 @@ async function sandboxes() {
 		const network = owner ? `agents-${owner}` : null, prefix = prefixOf(network);
 		const onHome = v.networks.length > 0 && v.networks.every((n: any) => n.network === network);
 		return { name: v.name, uuid: v.uuid, owner, network, subnet: prefix ? `${prefix}0/24` : null,
-		ip_ok: Boolean(onHome && prefix && typeof v.ip === "string" && v.ip.startsWith(prefix) && /^10\.77\.\d{1,3}\.\d{1,3}$/.test(v.ip)),
+		ip_ok: Boolean(onHome && sandboxAddressOk(v.ip, prefix, SITE.sbxPrefix)),
 		power_state: v.power_state, ip: v.ip,
 		os: v.distro ?? v.os, vcpus: v.vcpus ?? 0, memory_gib: v.memory_gib ?? 0,
 		disk_gib: GiB((vbds as any[]).filter((b) => b.VM === v.uuid && !b.is_cd_drive).reduce((n, b) => n + (size.get(b.VDI) ?? 0), 0)) };
@@ -1205,6 +1213,10 @@ async function selftest(): Promise<number> {
 		const r4 = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-held" }, as_owner: "alpha", key: "task-r4" });
 		check("contained: a policy reset of a contained sandbox waits for Touch ID (it would wipe the evidence)", r4.status === "pending");
 		siteSelftest(check);
+		// F09 / E003: the sandbox address test follows the configured sandbox prefix (a test prefix here), not a literal.
+		check("F09: a sandbox address is judged by the configured sandbox prefix", sandboxAddressOk("10.99.0.5", "10.99.0.", "10.99")
+			&& !sandboxAddressOk("10.99.1.5", "10.99.0.", "10.99") && !sandboxAddressOk("10.99.0.5x", "10.99.0.", "10.99") && !sandboxAddressOk(null, "10.99.0.", "10.99")
+			&& !sandboxAddressOk("10.99.0.5", null, "10.99") && !sandboxAddressOk("10.990.0.5", "10.99", "10.99"));
 		logsweepSelftest(check);
 		await guardSelftest(check);
 		await autopilotSelftest(check);
