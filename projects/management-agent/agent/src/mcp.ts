@@ -143,6 +143,14 @@ export function createMcp(d: Deps) {
 		}
 		let msg: any;
 		try { msg = JSON.parse(body); } catch { res.writeHead(400, { "content-type": "application/json" }); res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "parse error" } })); return; }
+		// JSON-RPC 2.0: an empty batch is itself an invalid request, answered with ONE error object, not an array, and
+		// not the silent 202 that a batch of notifications gets (finding E065). The test is on the INPUT: a batch whose
+		// members are all notifications also produces no output, and still gets 202 below.
+		if (Array.isArray(msg) && !msg.length) {
+			res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+			res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "invalid request: empty batch" } }));
+			return;
+		}
 		const out = Array.isArray(msg) ? (await Promise.all(msg.map(rpc))).filter(Boolean) : await rpc(msg);
 		if (out === undefined || (Array.isArray(out) && !out.length)) { res.writeHead(202); res.end(); return; }
 		res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });

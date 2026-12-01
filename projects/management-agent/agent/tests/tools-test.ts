@@ -124,5 +124,15 @@ check("E063: 5, \"7\" and a missing value (default 20) are still accepted", JSON
 	await done;
 }
 
+// ---- E065: an empty JSON-RPC batch is an invalid request (-32600), not a silent 202; notifications still get 202.
+{
+	const { res, json } = await post("[]");
+	check("E065: an empty batch gets one invalid-request error object", res.status === 200 && json?.error?.code === -32600 && json?.id === null && !Array.isArray(json), `${res.status} ${JSON.stringify(json)}`);
+	const n = await post(JSON.stringify([{ jsonrpc: "2.0", method: "notifications/initialized" }]));
+	check("E065: a batch of notifications only still gets 202 with no body", n.res.status === 202 && !n.res.body);
+	const one = await post(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }));
+	check("E065: a single notification still gets 202", one.res.status === 202);
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
