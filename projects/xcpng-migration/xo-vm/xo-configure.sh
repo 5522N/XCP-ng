@@ -12,7 +12,9 @@
 #   - RuntimeDirectory=xo-server gives it /run/xo-server (default mountsDir /run/xo-server/mounts)
 #   - StateDirectory=xo-server gives it /var/lib/xo-server (XO's data directory)
 #   - sudoers allows only mount, umount and findmnt without a password (from the doc)
-# Prints the service state and the listening sockets at the end.
+# Prints the service state and the listening sockets at the end, and fails (exit 1) if nothing listens on 443.
+# Each text replacement in the sample is checked (E142, 2026-12-01): if upstream rewords the sample, the script
+# stops before writing a config without the HTTPS listener or the redirect.
 set -euo pipefail
 SRC=/opt/xo/xen-orchestra/packages/xo-server
 install -d -m 750 -o root -g xo /etc/xo-server
@@ -21,6 +23,9 @@ cp "$SRC/sample.config.toml" /etc/xo-server/config.toml.sample
 python3 - <<'PY'
 import re
 s = open("/etc/xo-server/config.toml.sample").read()
+# Every edit must find its anchor (the first one is changed, as before): an unchecked str.replace silently did
+# nothing when the wording changed (E142).
+assert "# redirectToHttps = true" in s, "redirectToHttps line not found in the sample"
 s = s.replace("# redirectToHttps = true", "redirectToHttps = true", 1)
 https = """
 # Added for vmh000 (2026-11-29): HTTPS on 443 with an auto-generated self-signed certificate.
@@ -31,6 +36,7 @@ cert = '/etc/xo-server/certs/cert.pem'
 key = '/etc/xo-server/certs/key.pem'
 
 """
+assert "[http.mounts]" in s, "[http.mounts] section not found in the sample"
 s = s.replace("[http.mounts]", https + "[http.mounts]", 1)
 s, n = re.subn(r"^#useSudo = false", "useSudo = true", s, count=1, flags=re.M)
 assert n == 1, "useSudo line not found"
@@ -75,3 +81,6 @@ for i in $(seq 1 60); do ss -ltn | grep -q ':443 ' && break; sleep 2; done
 systemctl is-active xo-server
 ss -ltnp | grep -E ':(80|443) '
 journalctl -u xo-server --no-pager -n 15 | grep -viE 'password' || true
+# The wait above gives up quietly after 120 s; the setup is only done when HTTPS really listens (E142).
+# grep reads all of ss's output (no -q): under pipefail an early grep exit could SIGPIPE ss and fail the check.
+ss -ltn | grep ':443 ' >/dev/null || { echo "FAILED: xo-server is not listening on 443 (see the journal lines above)"; exit 1; }

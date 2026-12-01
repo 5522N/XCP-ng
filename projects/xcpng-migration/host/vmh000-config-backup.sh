@@ -8,6 +8,10 @@
 #     `xe pool-restore-database` after a reinstall
 #   - key dom0 files: xensource-inventory, fstab, network and NTP config, cron, ssh authorized_keys
 # Keeps the newest 14 of each. Logs to syslog (tag vmh000-backup). Exits non-zero on failure.
+# A dump counts as saved only when the compressed file passes `gzip -t` and is at least 1 KiB (E108, 2026-12-01: a
+# full card used to leave a cut-short .gz that was logged as "saved"). Failures go to syslog only, so
+# scripts/host-health.sh checks from the Mac that the newest pool-db dump is younger than 36 h, at least 1 KiB and
+# gzip-valid.
 set -u
 DEST=/mnt/sdbackup
 KEEP=14
@@ -20,11 +24,16 @@ mountpoint -q "$DEST" || { log "ERROR: $DEST not mounted; backup skipped"; exit 
 stamp=$(date +%Y%m%d-%H%M%S)
 mkdir -p "$DEST/pool-db" "$DEST/dom0-files"
 
-if xe pool-dump-database file-name="$DEST/pool-db/pool-db-$stamp.xml" >/dev/null 2>&1; then
-  gzip -f "$DEST/pool-db/pool-db-$stamp.xml"
-  log "pool database saved: pool-db-$stamp.xml.gz"
+dump="$DEST/pool-db/pool-db-$stamp.xml"
+if xe pool-dump-database file-name="$dump" >/dev/null 2>&1 && [ -s "$dump" ]; then
+  # gzip's status, the archive's integrity and its size are all checked: any one failing means no good copy.
+  if gzip -f "$dump" && gzip -t "$dump.gz" 2>/dev/null && [ "$(stat -c %s "$dump.gz")" -ge 1024 ]; then
+    log "pool database saved: pool-db-$stamp.xml.gz ($(stat -c %s "$dump.gz") bytes)"
+  else
+    log "ERROR: compressing the pool database failed (card full?): pool-db-$stamp.xml.gz is missing, damaged or under 1 KiB"; rc=1
+  fi
 else
-  log "ERROR: xe pool-dump-database failed"; rc=1
+  log "ERROR: xe pool-dump-database failed or wrote an empty file"; rc=1
 fi
 
 tar -czf "$DEST/dom0-files/dom0-files-$stamp.tar.gz" -C / \

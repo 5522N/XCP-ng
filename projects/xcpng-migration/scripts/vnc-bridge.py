@@ -68,7 +68,8 @@ while True:
 
 def domid(vm: str) -> str:
     """Return the running domain id of the VM, or exit if it is not running."""
-    out = subprocess.run(SSH + [f"xe vm-list name-label='{vm}' power-state=running params=dom-id --minimal"],
+    # sh_quote: a name with a single quote broke the remote command (E134); ssh hands this line to dom0's shell.
+    out = subprocess.run(SSH + [f"xe vm-list name-label={sh_quote(vm)} power-state=running params=dom-id --minimal"],
                          capture_output=True, text=True).stdout.strip()
     if not out or out == "-1":
         sys.exit(f"{vm} is not running")
@@ -103,7 +104,15 @@ def serve(conn, sock_path):
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
     t = threading.Thread(target=pump, args=(conn, p.stdin), daemon=True); t.start()
     pump(p.stdout, conn)
-    p.terminate(); conn.close()
+    # terminate() alone left one defunct ssh process per client for the life of the bridge (E134): reap it, and
+    # kill it if it does not go within 5 s.
+    p.terminate()
+    try:
+        p.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    conn.close()
 
 
 def sh_quote(s: str) -> str:
