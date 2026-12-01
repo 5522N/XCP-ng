@@ -338,6 +338,8 @@ export function createAutopilot(d: AutopilotDeps) {
 				} else resetUnreadable = 0; // file gone (applied, or deleted by the owner): the count starts again (REVIEW-5)
 			});
 			const c = cfg(), t = now();
+			// REVIEW-4: state_lost is news for a day (as the guard's), then cleared, so an alert on it can clear too.
+			if (stateLost && t - Date.parse(stateLost) >= 24 * 60 * MIN) stateLost = undefined;
 			// H02: an unusable remediation.json is reported once a day from its third cycle in a row (one read caught
 			// while an editor saves it is not news); the last good settings are in force meanwhile.
 			cfgBad = cfgError ? cfgBad + 1 : 0;

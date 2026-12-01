@@ -461,4 +461,19 @@ async function secondWaveChecks(check: (name: string, ok: boolean, detail?: stri
 			check("REVIEW-2: a remediation.json that is not a JSON object is refused (config_error), the last good settings stay", got.every((g) => g.endsWith(":refused")), got.join(" "));
 		} finally { rmSync(dir, { recursive: true, force: true }); }
 	}
+	// REVIEW-4 (H02): state_lost clears 24 h after it was set (as the guard's does), so an alert on it can clear.
+	{
+		const dir = scratch("rv4");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			writeFileSync(join(dir, "autopilot-state.json"), '{"ledger": [');
+			let t = NOW;
+			const { ap } = mini(dir, { now: () => t });
+			t += 3600_000; await ap.tick().catch(() => {});
+			const after1h = (ap.status() as any).state_lost;
+			t += 24 * 3600_000; await ap.tick().catch(() => {});
+			const after25h = (ap.status() as any).state_lost;
+			check("REVIEW-4: autopilot state_lost is shown for 24 h after it was set, then cleared", typeof after1h === "string" && after25h === undefined, JSON.stringify([after1h, after25h]));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
 }
