@@ -5,8 +5,8 @@
 # checked them, so an address or a site value typed into a message went out although the same text in a file would
 # have been refused. The rules live in ONE place: pre-commit's --message mode (check_message) reads the message as a
 # document, checks "#" lines too (git keeps them with commit -m) and drops only what follows git's exact scissors line.
-# It refuses ANY IPv4 address (a message is a document: documentation ranges, masks and loopback included), any MAC
-# outside the placeholder and documentation blocks, and every value of the local site.conf except guest names.
+# It refuses any IPv4 address that is not a generic constant (loopback included), any MAC outside the placeholder and
+# documentation blocks, and every value of the local site.conf except guest names.
 #
 # git passes the path of the message file as $1. Enabled like pre-commit: `git config core.hooksPath .githooks`.
 # A refusal keeps the message in .git/COMMIT_EDITMSG; fix the text and commit again. Bypass only with the owner's
