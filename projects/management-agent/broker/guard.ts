@@ -321,7 +321,9 @@ export function createGuard(d: GuardDeps) {
 		if (running) return; running = true;
 		try {
 			const c = config();
-			if (!c.enabled) return;
+			// E101: while switched off, keep the gateway cursor at now. Otherwise the first tick after "on" asks
+			// agent-gw for the whole time off in one batch (events older than 6 minutes are thrown away anyway).
+			if (!c.enabled) { st.gwSince = Math.floor(now() / 1000); return; }
 			const t = now();
 			if (t - invAt > 5 * MIN) { inv = parseInventory(await d.dom0(INVENTORY_SCRIPT)); invAt = t; }
 			// An incomplete sample (cut short, or no storage reading) is dropped: the rules then simply see a gap.

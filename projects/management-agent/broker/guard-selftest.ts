@@ -191,5 +191,13 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		await g.tick();
 		check("guard loop: a failed state write does not stop later ticks (the running flag is reset first)",
 			g.status().last_run === new Date(now).toISOString() && existsSync(join(dir, "guard-state.json")), `first tick ${failedSave}, last_run ${g.status().last_run}`);
+		// E101: a tick while the guard is switched off moves the gateway cursor to now, so the first tick after
+		// "guard-ctl.sh on" does not fetch the whole time off in one batch.
+		writeFileSync(join(dir, "guard-state.json"), JSON.stringify({ findings: [], gwSince: Math.floor(now / 1000) - 7200, wouldAct: {}, nagged: {}, errors: 0, observed: {}, incompleteSamples: 0 }));
+		cfg({ enabled: false, sandboxes: "observe", others: "observe", act_from: {} });
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		const offSince = JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8")).gwSince;
+		check("guard loop: a tick while switched off moves the gateway cursor to now", offSince === Math.floor(now / 1000), `gwSince ${offSince}, now ${Math.floor(now / 1000)}`);
 	} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
 }
