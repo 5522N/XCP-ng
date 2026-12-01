@@ -179,7 +179,11 @@ export function createAutopilot(d: AutopilotDeps) {
 	const cfg = (): RemediationConfig => {
 		if (!existsSync(d.configFile)) { cfgError = undefined; return structuredClone(DEFAULT_CFG); }
 		try {
-			const c = { ...structuredClone(DEFAULT_CFG), ...JSON.parse(readFileSync(d.configFile, "utf8")) };
+			const raw = JSON.parse(readFileSync(d.configFile, "utf8"));
+			// REVIEW-2: checked BEFORE the merge: spread over the defaults, null, a list, a string or a number became the
+			// defaults (keep nothing running) and passed remediationProblem's own object test.
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not a JSON object");
+			const c = { ...structuredClone(DEFAULT_CFG), ...raw };
 			const why = remediationProblem(c);
 			if (why) throw new Error(why);
 			lastGoodCfg = c; lastGoodAt = new Date(now()).toISOString(); cfgError = undefined;

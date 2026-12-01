@@ -449,4 +449,16 @@ async function secondWaveChecks(check: (name: string, ok: boolean, detail?: stri
 				/1 keep-running VM/.test(note) && !/nothing is kept running/.test(note) && /nothing is kept running/.test(note2), JSON.stringify([note, note2]));
 		} finally { rmSync(dir, { recursive: true, force: true }); }
 	}
+	// REVIEW-2 (H02): a remediation.json whose top level is not an object (null, a list, a string, a number: e.g. a jq
+	// rewrite that printed null) was merged over the defaults and accepted as them: every keep-running VM dropped silently.
+	{
+		const dir = scratch("rv2");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			const { ap } = mini(dir);
+			await ap.tick().catch(() => {});
+			const got = ["null", "[]", '"abc"', "42"].map((text) => { cfg(dir, text); const s = ap.status() as any; return `${text}:${typeof s.config_error === "string" && s.config?.keep_running?.a?.probe === 22 ? "refused" : "accepted"}`; });
+			check("REVIEW-2: a remediation.json that is not a JSON object is refused (config_error), the last good settings stay", got.every((g) => g.endsWith(":refused")), got.join(" "));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
 }
