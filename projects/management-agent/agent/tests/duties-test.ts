@@ -123,5 +123,127 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 		typeof nextAfter === "function" ? String([nextAfter(DUTIES.logs, t0, t0 + 9 * M) - t0, nextAfter(DUTIES.health, t0, t0 + 2 * M) - t0]) : "no nextAfter");
 }
 
+// H13 (guard E103/E027): the guard duty alerts on the guard's own trouble that it reported only in its status: a state
+// file it cannot save, an unreadable guard.json, a state file found unreadable at start, and a guard whose rules stopped
+// running (last_tick does not move across two duty runs while it is on). One alert each, one "resolved" each.
+{
+	const gd = DUTIES.guard;
+	const base = (extra: any = {}) => ({ guard: { config: { enabled: true, sandboxes: "observe", others: "observe" }, errors: 0, findings: [], contained: [], ...extra } });
+	const seq = async (replyList: any[]) => { const out: any[] = []; let st: any = null; for (const r of replyList) { replies = r; const x = await gd.check(st === null ? null : deepFreeze(structuredClone(st)), deps); out.push(x); st = x.state; } return out; };
+	const t = (m: number) => new Date(Date.parse("2026-12-01T10:00:00Z") + m * 60_000).toISOString();
+	const s = await seq([base({ last_tick: t(0) }), base({ last_tick: t(2), save_error: "EACCES: permission denied" }), base({ last_tick: t(4), save_error: "EACCES: permission denied" }), base({ last_tick: t(6) })]);
+	check("H13: a state file the guard cannot save: not ok, one alert, no repeat, one 'resolved' when it saves again",
+		s[0].ok && !s[1].ok && s[1].events.length === 1 && s[1].events[0].level === "alert" && /cannot save/.test(s[1].events[0].text) && /EACCES/.test(s[1].summary)
+		&& s[2].events.length === 0 && s[3].ok && s[3].events.length === 1 && s[3].events[0].level === "recovered", JSON.stringify(s.map((x) => [x.ok, x.events, x.summary])));
+	// REVIEW-4 (b): guard.json unreadable is alerted only when two runs in a row see it (the guard itself reports it from
+	// its second bad tick: one bad read can be a write in progress).
+	const c = await seq([base({ last_tick: t(0), config_error: "Unexpected token" }), base({ last_tick: t(2), config_error: "Unexpected token" }), base({ last_tick: t(4), state_lost: t(-5) })]);
+	check("H13: an unreadable guard.json (seen twice in a row) and a state file lost at start each give one alert",
+		c[0].events.length === 0 && !c[1].ok && c[1].events.some((e: any) => e.level === "alert" && /guard\.json/.test(e.text)) && !c[2].ok && c[2].events.some((e: any) => e.level === "alert" && /state file was unreadable/.test(e.text))
+		&& c[2].events.some((e: any) => e.level === "recovered" && /guard\.json/.test(e.text)), JSON.stringify(c.map((x) => x.events)));
+	const once = await seq([base({ last_tick: t(0) }), base({ last_tick: t(2), config_error: "Unexpected token" }), base({ last_tick: t(4) })]);
+	check("REVIEW-4: guard.json unreadable on one duty run only gives no alert", once.every((x) => x.events.length === 0), JSON.stringify(once.map((x) => x.events)));
+	// REVIEW-4 (a): unchanged on THREE later runs (about 6 minutes): a slow round (two hanging pauses of 120 s each) must
+	// not read as a stopped guard.
+	const st = await seq([base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(10) })]);
+	check("H13: rules that stop running (last_tick unchanged on three later runs) give one alert, and one 'resolved' when it moves",
+		st[0].ok && st[1].ok && st[2].ok && !st[3].ok && st[3].events.length === 1 && /has not finished a round of checks/.test(st[3].events[0].text) && st[4].events.length === 0 && st[5].ok && st[5].events.length === 1 && st[5].events[0].level === "recovered",
+		JSON.stringify(st.map((x) => [x.ok, x.events])));
+	const old = await seq([base(), base(), base(), base()]);
+	check("H13: a broker without last_tick (older code) gives no staleness alert", old.every((x) => x.ok && !x.events.length), JSON.stringify(old.map((x) => x.events)));
+	const off = (await seq([base({ last_tick: t(0) }), { guard: { ...base({ last_tick: t(0) }).guard, config: { enabled: false, sandboxes: "observe", others: "observe" } } }, { guard: { ...base({ last_tick: t(0) }).guard, config: { enabled: false, sandboxes: "observe", others: "observe" } } }, { guard: { ...base({ last_tick: t(0) }).guard, config: { enabled: false, sandboxes: "observe", others: "observe" } } }]));
+	check("H13: a guard switched off (its ticks stop on purpose) gives no staleness alert", !off.some((x) => x.events.some((e: any) => /has not (run its checks|finished a round)/.test(e.text))), JSON.stringify(off.map((x) => x.events)));
+}
+
+// H14 (guard E016): the sources that failed in the guard's last tick are shown in the duty's summary (the alert itself
+// still comes from errors >= 4, as before), so a partial outage is visible before that.
+{
+	replies = { guard: { config: { enabled: true, sandboxes: "observe", others: "observe" }, errors: 1, findings: [], contained: [], last_tick: "2026-12-01T10:00:00.000Z", source_errors: ["agent-gw: ssh timed out"] } };
+	const x = await DUTIES.guard.check(null, deps);
+	check("H14: the guard duty's summary names the sources that failed in the last tick, without a new alert", /sources failing: agent-gw: ssh timed out/.test(x.summary) && x.ok && !x.events.length, JSON.stringify(x));
+}
+
+// H15 (autopilot E085) as reworked by REVIEW-1/2/3: the failed VMs and those patched successfully since the run come from
+// the broker's machine-readable fields (/v1/patch-status last_run_failed and retried_ok, fix2/w2-broker H05), never from
+// the human summary, whose failure reasons may themselves hold "; " (patch-linux.sh joins several post-update checks).
+// An older broker without the fields: the text is exactly as before, and no plan is read.
+{
+	const sum = "=== 2026-12-09 04:40:00 done. ok: lab-c (rebooted); failed: lab-a: a.service failed after the update; b.service failed after the update (snapshot s1 kept); lab-b: dnf exit 1; waiting on Arch news review: none; manual: none";
+	const ps = (extra: any = {}) => ({ overdue: false, launch_agent_loaded: true, last_month_done: "2026-11", next_run_day: "2026-12-09", latest_log: "logs/patch-2026-12.log",
+		latest_log_summary: ["=== 2026-12-09 03:30:00 patch-monthly start", sum], ...extra });
+	const old = "last run failed on: lab-a: a.service failed after the update";
+	replies = { "patch-status": ps() };
+	const z = await DUTIES.patching.check(null, deps);
+	check("H15: an older broker without last_run_failed/retried_ok: the failure is reported as before", z.summary === old && !z.ok, z.summary);
+	replies = { "patch-status": ps({ last_run_failed: ["lab-a", "lab-b"], retried_ok: [] }) };
+	const n0 = await DUTIES.patching.check(deepFreeze(structuredClone(z.state)), deps);
+	check("H15: nothing retried yet: the text is unchanged, so no new alert", n0.summary === old && n0.events.length === 0, JSON.stringify(n0));
+	replies = { "patch-status": ps({ last_run_failed: ["lab-a", "lab-b"], retried_ok: ["lab-b"] }) };
+	const n1 = await DUTIES.patching.check(deepFreeze(structuredClone(n0.state)), deps);
+	check("REVIEW-3: a retry of a VM the text does not name (not the first failure) keeps the text, so no new alert",
+		n1.summary.startsWith(old) && /retried successfully: lab-b/.test(n1.summary) && n1.events.length === 0, JSON.stringify(n1));
+	replies = { "patch-status": ps({ last_run_failed: ["lab-a", "lab-b"], retried_ok: ["lab-a"] }) };
+	const x = await DUTIES.patching.check(deepFreeze(structuredClone(n0.state)), deps);
+	check("REVIEW-1: the first failure (with a two-part reason) retried: the rest is named by VM, no nameless reason fragment",
+		!x.ok && x.summary.startsWith("last run failed on: lab-b;") && !/b\.service/.test(x.summary) && /retried successfully: lab-a/.test(x.summary), x.summary);
+	replies = { "patch-status": ps({ last_run_failed: ["lab-a", "lab-b"], retried_ok: ["lab-a", "lab-b"] }) };
+	const y = await DUTIES.patching.check(deepFreeze(structuredClone(x.state)), deps);
+	check("H15: every failed VM retried successfully: ok, and the failure is reported as cleared, with no new alert",
+		y.ok && y.events.length === 1 && y.events[0].level === "recovered", JSON.stringify(y));
+	replies = { "patch-status": ps({ last_run_failed: ["lab-a"], retried_ok: ["lab-a", "lab-z"] }) };
+	const w = await DUTIES.patching.check(null, deps);
+	check("REVIEW-1: a single failure with a two-part reason, retried: ok, no fragment left", w.ok && !/failed on/.test(w.summary), w.summary);
+}
+
+// H16 (agent-main E060): feed items are stamped inside the commit, so the feed's order (commit order) and its stamps
+// agree; they were stamped before the duty awaited its notifications and the commit, so a slower duty could commit an
+// earlier stamp after a later one (the triage cursor had to work around that).
+{
+	const { createDuties } = await import("../src/duties.ts");
+	(DUTIES as any).h16test = { title: "h16 test", every: 60_000, quiet: true, check: async () => ({ ok: true, summary: "s", state: {}, events: [{ level: "info", text: "x" }] }) };
+	try {
+		const def: any = (createDuties(deps, () => {}).extension as any).tasks?.[0]?.definition;
+		const feed: any = { items: [], status: {} };
+		let commitAt = 0;
+		const runtime = { snapshot: async () => feed, commit: async (fn: any) => { await new Promise((r) => setTimeout(r, 40)); commitAt = Date.now(); return fn({ doc: async () => feed }); } };
+		await def.phases.run({ input: { duty: "h16test" }, state: { checkpoint: deepFreeze({ phase: "run", state: null }) } }, runtime, {});
+		const at = Date.parse(feed.items[0]?.at ?? "");
+		check("H16: a feed item carries the time of its commit, not a time taken before the commit was awaited", at >= commitAt, `item ${feed.items[0]?.at}, commit ${new Date(commitAt).toISOString()}`);
+	} finally { delete (DUTIES as any).h16test; }
+}
+
+// REVIEW-10 (w2-broker H02/H03/H08 handoff, optional): the autopilot duty's summary shows the autopilot's own trouble
+// fields when the broker sends them (save_error, config_error, state_lost); an older broker sends none. No new alert.
+{
+	const ap = (extra: any) => ({ autopilot: { running: true, enabled: true, recent: [], breaker: {}, halted_waiting: {}, liveness: {}, ...extra } });
+	replies = ap({ save_error: "EACCES: permission denied", config_error: "remediation.json: bad JSON", state_lost: "2026-12-01T10:00:00.000Z" });
+	const x = await DUTIES.autopilot.check(null, deps);
+	check("REVIEW-10: the autopilot duty's summary names the autopilot's save, config and lost-state problems, without a new alert",
+		/save: EACCES/.test(x.summary) && /config: remediation\.json/.test(x.summary) && /state lost/.test(x.summary) && x.events.length === 0, JSON.stringify(x));
+	replies = ap({});
+	const y = await DUTIES.autopilot.check(null, deps);
+	check("REVIEW-10: without those fields the summary is as before", !/problems/.test(y.summary), y.summary);
+}
+
+// H10 (E002): a duty's macOS notification is titled with the event's own level; an "info" event was titled "recovered".
+{
+	const { createDuties } = await import("../src/duties.ts");
+	const notes: any[] = [];
+	const savedFetch = globalThis.fetch;
+	globalThis.fetch = (async (url: string, init: any) => {
+		if (String(url).endsWith("/v1/notify")) { notes.push(JSON.parse(init.body)); return new Response("{}", { status: 200 }); }
+		return savedFetch(url as any, init);
+	}) as unknown as typeof fetch;
+	// A throw-away duty that is not quiet and reports one event of each level (removed again below).
+	(DUTIES as any).h10test = { title: "h10 test", every: 60_000, check: async () => ({ ok: true, summary: "s", state: {}, events: [{ level: "info", text: "an info" }, { level: "alert", text: "an alert" }, { level: "recovered", text: "a recovery" }] }) };
+	try {
+		const def: any = (createDuties(deps, () => {}).extension as any).tasks?.[0]?.definition;
+		const feed: any = { items: [], status: {} };
+		await def.phases.run({ input: { duty: "h10test" }, state: { checkpoint: deepFreeze({ phase: "run", state: null }) } }, { snapshot: async () => feed, commit: async (fn: any) => fn({ doc: async () => feed }) }, {});
+		check("H10: notification titles follow the event level (info, alert, recovered)",
+			JSON.stringify(notes.map((n) => n.title)) === JSON.stringify(["vmh000 · info", "vmh000 · alert", "vmh000 · recovered"]), JSON.stringify(notes));
+	} finally { delete (DUTIES as any).h10test; globalThis.fetch = savedFetch; }
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

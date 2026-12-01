@@ -205,7 +205,7 @@ async function renderMap() {
 				h("div", { class: "net-meta", text: `bridge ${g.net.bridge} · ${g.net.pifs.map((p) => `${p.device}${p.ip ? ` ${p.ip}` : ""}`).join(", ") || "no physical interface"} · ${g.vms.length} vm${g.vms.length === 1 ? "" : "s"}` }),
 				g.vms.length ? h("div", { class: "vm-grid" }, g.vms.map(vmNode)) : h("div", { class: "empty-net", text: "No VMs on this network." }))),
 			nets.some((n) => n.private) ? null : h("div", { class: "dg-group" }, h("span", { class: "dg-title", text: "agents-<owner> · private · none yet" }),
-				h("div", { class: "empty-net", text: "The private network for AI-agent sandbox VMs arrives in phase 7, with the agent-gw gateway (egress allow-list). Until then every VM sits on the home LAN." })),
+				h("div", { class: "empty-net", text: "No sandbox network exists at the moment. An owner's private network (agents-<owner>, behind the agent-gw gateway with its egress allow-list) is created with that owner's first sandbox." })),
 			unplugged.length ? h("div", { class: "dg-group" }, h("span", { class: "dg-title", text: "no network" }), h("div", { class: "vm-grid" }, unplugged.map(vmNode))) : null),
 		h("div", { class: "updated", text: `updated ${new Date().toLocaleTimeString("en-GB")} · from xen orchestra via the broker` }));
 }

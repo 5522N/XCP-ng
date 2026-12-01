@@ -42,7 +42,7 @@ import { createDuties, Feed } from "./duties.ts";
 import { createMcp } from "./mcp.ts";
 import { createSandboxTools } from "./sandbox.ts";
 import { brokerGet, brokerPost } from "./skills.ts";
-import { registerOwnSecret, scrubAll } from "./scrub.ts";
+import { printableLines, registerOwnSecret, scrubAll } from "./scrub.ts";
 import { createUi } from "./ui.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -235,8 +235,20 @@ const send = (res: ServerResponse, status: number, body: unknown) => {
 	res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
 	res.end(scrubAll(JSON.stringify(body)));
 };
+/** Largest request body read by the API routes (characters). */
+const MAX_API_BODY = 64_000;
+/** Read a JSON body of at most MAX_API_BODY characters. Past the limit the data listener is removed, so the rest of the
+ *  body is dropped instead of concatenated, and the promise rejects with a 413 marked `close`: the catch below then
+ *  answers 413 with "connection: close" and tears the request down once the answer is written (H02, the same shape as
+ *  mcp.ts, finding E064). It used to reject with a plain Error (answered 500) while the listener kept appending. */
 const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) => {
-	let s = ""; req.on("data", (c) => { s += c; if (s.length > 64_000) reject(new Error("body too large")); });
+	let s = "";
+	const onData = (c: any) => {
+		s += c;
+		if (s.length > MAX_API_BODY) { req.removeListener("data", onData); s = ""; reject(Object.assign(new HttpError(413, `request body over ${MAX_API_BODY} characters`), { close: true })); }
+	};
+	req.on("data", onData);
+	// A no-op after an overflow (the promise has settled); otherwise the whole body, parsed.
 	req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new Error("body is not JSON")); } });
 });
 const NAME = "([a-z0-9][a-z0-9-]{0,40})";
@@ -339,7 +351,9 @@ function triagePlan(items: any[], st: TriageState, now: number) {
 	// Where to start (E060): just after the feed item the last plan stopped at, found again by its identity. The feed is
 	// appended in commit order, but a duty stamps its items BEFORE it awaits its notifications and commits (duties.ts),
 	// so stamp order can differ from feed order, and a time cursor skipped an alert that was committed after a later-
-	// stamped one. Only when that item has been trimmed from the feed (it keeps 300) does the time cursor decide:
+	// stamped one. (Since H16 duties stamp inside the commit, so this probably no longer happens: it holds if pi-durable
+	// applies commits one at a time, which was not checked. The identity cursor stays either way.) Only when that item has been trimmed
+	// from the feed (it keeps 300) does the time cursor decide:
 	// ">=", not ">", because all events of one duty run carry the same stamp. Alerts already investigated are
 	// recognised by their text in `seen` (as before, the same text is not investigated twice within 6 hours).
 	// With no cursor at all (a first start, or a state file written before the cursor existed, whose lastAt is the stamp
@@ -395,7 +409,10 @@ function triageState(): TriageState {
 /** Post an investigation's outcome (settle()'s result) to the Watch feed (duty "triage") and as a notification. */
 async function postTriageReport(r: any, subId: unknown) {
 	const report = r.status === "done" && r.answer ? String(r.answer) : `investigation did not finish (${r.status}${r.reason ? `: ${r.reason}` : ""}; submission ${subId})`;
-	const clean = scrubAll(report).slice(0, 2400);
+	// H01 (F03): the report is model text that can quote guest output, and it is the only Watch-feed item not written by
+	// a duty (duties.ts passes all of theirs through feedText). Controls are made visible here too, but its lines are
+	// kept (printableLines keeps LF), so the SUMMARY line below and the readers still see the report's structure.
+	const clean = printableLines(scrubAll(report)).slice(0, 2400);
 	await harness.commit(async (tx: any) => {
 		const feed = await tx.doc(Feed);
 		feed.items.push({ at: new Date().toISOString(), duty: "triage", level: "info", text: clean });
@@ -553,10 +570,18 @@ createServer(guarded(async (req, res) => {
 		// response: writeHead would throw ERR_HTTP_HEADERS_SENT here, inside the catch (F02). End that response only.
 		// A response the handler already ended is left to finish (REVIEW-4): destroying it dropped its buffered bytes.
 		if (res.headersSent) { log(`request failed after its headers were sent: ${String(e?.message ?? e).slice(0, 200)}`); if (!res.writableEnded) res.destroy(); }
-		else send(res, status, { error: e instanceof HttpError ? e.message : String(e?.message ?? e) });
+		else {
+			// An oversize body (readBody): ask the client to close, and destroy the request once the answer is out, so the
+			// rest of the body is not read at all. Destroying before the answer would reset the connection instead.
+			if (e?.close) { res.setHeader("connection", "close"); res.once("finish", () => req.destroy()); }
+			send(res, status, { error: e instanceof HttpError ? e.message : String(e?.message ?? e) });
+		}
 	} finally {
 		// The raw target is never logged (it is caller-chosen and unbounded); an unparsable one is named as such.
-		if (url?.pathname !== "/healthz") log(`${req.method} ${url ? url.pathname : "(unparsable request target)"} ${status} ${Date.now() - t0}ms`);
+		// H03 (E064): once headers are out, the status really sent is logged. Routes answered by mcp.ts and ui.ts write
+		// their own responses and never set `status`, so the /mcp 413 and every console route were logged as 200.
+		const shown = res.headersSent ? res.statusCode : status;
+		if (url?.pathname !== "/healthz") log(`${req.method} ${url ? url.pathname : "(unparsable request target)"} ${shown} ${Date.now() - t0}ms`);
 	}
 })).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase ${AGENT_PHASE}: changes need the owner's passkey approval, sandbox work within quota runs by policy; TTL ${APPROVAL_TTL_S} s) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
 

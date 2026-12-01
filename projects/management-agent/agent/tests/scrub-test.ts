@@ -59,5 +59,28 @@ for (let i = 0; i < 20000; i++) {
 }
 check("F05: the linear patterns redact exactly what the old ones did (20000 generated texts)", diffs === 0, `${diffs} differ; first: ${first}`);
 
+// H27 (broker REVIEW2 N1, second wave): a secret-named JSON value of several MiB overflowed V8's regexp backtrack stack
+// in the value part (?:[^"\\]|\\.)* ("Maximum call stack size exceeded" at about 8 MiB), so scrubbing threw instead of
+// redacting. The unrolled form matches the same values without the overflow.
+{
+	const name = '"pass' + 'word":"';
+	let got: string;
+	try { got = scrubShapes(`{${name}${"v".repeat(8 * 2 ** 20)}"}`); } catch (e: any) { got = "threw " + e?.message; }
+	check("H27: an 8 MiB secret-named JSON value is redacted, not a thrown RangeError", got === '{"password":"[REDACTED]"}', got.slice(0, 120));
+	let esc: string;
+	try { esc = scrubShapes(`{${name}${"a\\\"b".repeat(2 ** 20)}"}`); } catch (e: any) { esc = "threw " + e?.message; }
+	check("H27: ... also with escaped quotes all through the value", esc === '{"password":"[REDACTED]"}', esc.slice(0, 120));
+}
+
+// H01 (F03, second wave): the multi-line form for the triage report (main.ts writes it to the Watch feed). Every C0
+// control but LF, DEL and C1 become a visible "\xNN"; CR LF and a lone CR become LF, so the report keeps its lines.
+{
+	const { printableLines } = (await import("../src/scrub.ts")) as any;
+	const got = typeof printableLines === "function" ? printableLines("SUMMARY: a\x1b[2Kb\r\nEVIDENCE: c\x07d\u009be\rCAUSE: f\tg\x7f\nACTION: none needed") : "printableLines is not a function";
+	check("H01: printableLines keeps LF only, folds CR LF and CR into LF, and shows every other C0/DEL/C1 control as \\xNN",
+		got === "SUMMARY: a\\x1b[2Kb\nEVIDENCE: c\\x07d\\x9be\nCAUSE: f\\x09g\\x7f\nACTION: none needed", JSON.stringify(got));
+	check("H01: printableLines leaves ordinary multi-line text unchanged", typeof printableLines === "function" && printableLines("SUMMARY: ok\nACTION: none needed") === "SUMMARY: ok\nACTION: none needed");
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

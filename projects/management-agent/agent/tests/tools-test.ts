@@ -275,5 +275,79 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("E073: a job that starts after lock retries begins its own count at the first poll", a?.kind === "sleep" && a?.checkpoint?.phase === "job" && a?.checkpoint?.tries <= 1, JSON.stringify(a?.checkpoint));
 }
 
+{
+	// REVIEW-9 (w2-broker H19 handoff): the automatic withdrawal of a pending triage contain asks the broker to deny it only
+	// while it is still pending ("pending_only"). If the owner approved it in the same instant, the broker returns it
+	// approved: that is the owner's approval, so the call goes on and runs it instead of reporting it withdrawn.
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("pending") }
+		: u.endsWith("/deny") ? { status: 200, body: plan("approved", { decision: { kind: "approved", by: "lab key", via: "passkey" } }) }
+		: u.endsWith("/execute") ? { status: 200, body: plan("executing") } : { status: 404, body: {} });
+	const raced = await tool("triage", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	const denyCall = brokerCalls.find((c) => c.url.endsWith("/deny"));
+	check("REVIEW-9: the withdrawal is sent as pending_only", denyCall?.body?.pending_only === true, JSON.stringify(denyCall?.body));
+	check("REVIEW-9: a contain the owner approved in the same instant is run, not reported as withdrawn",
+		brokerCalls.some((c) => c.url.endsWith("/execute")) && raced?.kind === "sleep" && raced?.checkpoint?.phase === "job", JSON.stringify(raced).slice(0, 200));
+	// The usual case is unchanged: the broker denies the pending plan and the call refuses.
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("pending") } : u.endsWith("/deny") ? { status: 200, body: plan("denied") } : { status: 404, body: {} });
+	const usual = await tool("triage", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	check("REVIEW-9: a withdrawn contain still refuses and says it was withdrawn", usual?.isError === true && /withdrawn automatically/.test(usual?.output?.[0]?.text ?? ""), usual?.output?.[0]?.text);
+}
+
+{
+	// H12 (F08): execute answers 409 when the plan stopped being approved (denied because its VM was contained since the
+	// approval, or lapsed, or the owner denied it meanwhile). The call must read the plan again and report what it is now,
+	// not "still approved and unrun"; a plan sent back to the owner (pending) waits for the owner again.
+	const contained = "lab-a was contained after this plan was approved";
+	// The parked call wakes and reads the plan (approved), executes (409), then reads it again: the second read answers
+	// `after` (undefined: the re-read fails).
+	const runWake = async (after: any) => {
+		let gets = 0;
+		brokerCalls.length = 0;
+		brokerReply = (m, u) => (u.endsWith("/execute") ? { status: 409, body: { error: "plan p-abcdefghij is denied; only an approved plan runs" } }
+			: m === "GET" && u.endsWith("/v1/plans/p-abcdefghij") ? (gets++ === 0 ? { status: 200, body: plan("approved") } : after ? { status: 200, body: after } : { status: 502, body: { error: "down" } }) : { status: 404, body: {} });
+		return tool("ops", "vm_start").execute({ name: "lab-a" }, fakeApi({ phase: "approval", plan_id: "p-abcdefghij" }), {});
+	};
+	const dn = await runWake(plan("denied", { decision: { kind: "denied", reason: contained } }));
+	check("H12: a 409 for a plan denied since its approval reports the denial and its reason, not 'still approved and unrun'",
+		dn?.isError === true && !/still approved and unrun/.test(dn?.output?.[0]?.text ?? "") && /DENIED/.test(dn?.output?.[0]?.text ?? "") && dn.output[0].text.includes(contained), dn?.output?.[0]?.text);
+	const pd = await runWake(plan("pending"));
+	check("H12: a 409 for a plan sent back to the owner (pending again) waits for the owner's decision again", pd?.kind === "sleep" && pd?.checkpoint?.phase === "approval", JSON.stringify(pd).slice(0, 200));
+	const ex = await runWake(plan("expired", { lapsed: true }));
+	check("H12: a 409 for a plan whose approval lapsed reports the lapse", /approval lapsed/.test(ex?.output?.[0]?.text ?? ""), ex?.output?.[0]?.text);
+	const ap = await runWake(plan("approved"));
+	check("H12: a 409 while the plan still reads approved keeps the old refusal and executes only once",
+		/did not run it/.test(ap?.output?.[0]?.text ?? "") && brokerCalls.filter((c) => c.url.endsWith("/execute")).length === 1, ap?.output?.[0]?.text);
+	const gf = await runWake(undefined);
+	check("H12: a 409 whose re-read fails keeps the old refusal", /did not run it/.test(gf?.output?.[0]?.text ?? ""), gf?.output?.[0]?.text);
+}
+
+{
+	// H09 (E002): the refusal after a failed execute named the owner as the approver for every plan; a policy approval
+	// (sandbox inside the quota, a guard-finding contain) is not the owner's.
+	const fail500 = async (decision: any) => {
+		brokerReply = (m, u) => (u.endsWith("/execute") ? { status: 500, body: { error: "XO said no" } } : m === "GET" && u.endsWith("/v1/plans/p-abcdefghij") ? { status: 200, body: plan("approved", { decision }) } : { status: 404, body: {} });
+		const o = await tool("ops", "vm_start").execute({ name: "lab-a" }, fakeApi({ phase: "approval", plan_id: "p-abcdefghij" }), {});
+		return String(o?.output?.[0]?.text ?? "");
+	};
+	const byPolicy = await fail500({ kind: "approved", by: "policy: guard finding", via: "policy" });
+	check("H09: a policy-approved plan that the broker did not run is not called the owner's approval", /^Approved by policy, but the broker did not run it/.test(byPolicy) && !/by the owner/.test(byPolicy), byPolicy);
+	// REVIEW-6: plans.ts knows three ways (passkey, policy, autopilot); only a passkey approval is the owner's.
+	const byAuto = await fail500({ kind: "approved", by: "autopilot", via: "autopilot" });
+	check("REVIEW-6: an autopilot approval is not called the owner's", /^Approved by autopilot, but/.test(byAuto), byAuto);
+	const byOwner = await fail500({ kind: "approved", by: "lab key (ab:cd)", via: "passkey" });
+	check("H09: an owner-approved plan still says the owner approved it", /^Approved by the owner, but the broker did not run it/.test(byOwner), byOwner);
+}
+
+{
+	// H11 (E018): the name rule the tools tell the model matches the broker's (plans.ts NAME_RE /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/:
+	// 3-32 characters, starting with a letter, not ending in a dash). The old text "2-31" invited names the broker refuses.
+	for (const n of ["vm_build", "sandbox_create"]) {
+		const d = JSON.stringify(tool("ops", n)?.parameters ?? {});
+		check(`H11: ${n}'s name description states the broker's rule (3-32, starting with a letter, not ending in a dash)`,
+			/3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash/.test(d) && !/2-31/.test(d), d.match(/new VM name[^"]*/)?.[0] ?? d.slice(0, 200));
+	}
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

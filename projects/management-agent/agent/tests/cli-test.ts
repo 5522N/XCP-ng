@@ -108,7 +108,9 @@ import { syncBuiltinESMExports } from "node:module";
 import { writeSync } from "node:fs";
 // Replace execFileSync before cli.ts is evaluated: the Keychain read returns a dummy token and is reported;
 // anything else (open, a real security call) is refused.
-cp.execFileSync = (file) => {
+cp.execFileSync = (file, args) => {
+	// H06: the ui command opens the console with /usr/bin/open: recorded, never run.
+	if (file === "/usr/bin/open") { writeSync(2, "STUB open " + JSON.stringify(args) + "\\n"); return ""; }
 	if (file === "/usr/bin/security") {
 		writeSync(2, "STUB keychain-read\\n");
 		if (process.env.CLI_TEST_KEYCHAIN === "fail") throw new Error("stub: The specified item could not be found in the keychain.");
@@ -181,6 +183,17 @@ try {
 	for (const [a, want] of accepted) {
 		const x = run(a, okReply);
 		check(`e2e E049: ${JSON.stringify(a)} is accepted and requests ${want.split(" ")[1].replace("http://agent.invalid:8470", "")}`, x.code === 0 && x.stderr.includes(`STUB fetch ${want}`), JSON.stringify(x));
+	}
+	// H06: `ui` opens the browser only on a path of the agent's own origin: the server-supplied url must start with "/"
+	// and not "//". A value such as "@203.0.113.5/" would turn ${URL_BASE}${j.url} into a URL whose host is another site.
+	const uiReply = (url: unknown) => ({ status: 200, body: JSON.stringify({ code: "c", expires_in_s: 120, ...(url === undefined ? {} : { url }) }) });
+	const uiOk = run(["ui"], uiReply("/login?code=abc"));
+	check("e2e H06: ui opens the console path the agent sent, on the agent's own origin",
+		uiOk.code === 0 && uiOk.stderr.includes('STUB open ["http://agent.invalid:8470/login?code=abc"]'), JSON.stringify(uiOk));
+	for (const bad of ["@203.0.113.5/", "//203.0.113.5/x", ".example.org/", "login?code=abc", 42, undefined]) {
+		const x = run(["ui"], uiReply(bad));
+		check(`e2e H06: ui refuses the url ${JSON.stringify(bad)} (no browser opened, exit 1, one line)`,
+			x.code === 1 && !x.stderr.includes("STUB open") && errLines(x.stderr).length === 1, JSON.stringify(x));
 	}
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 

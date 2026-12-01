@@ -248,7 +248,10 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	const summary = [
 		`${ok.length} VM(s) swept, ${ok.reduce((n, s) => n + s.lines.length, 0)} line(s), ${groups.length} new kind(s)`,
 		`act ${tally.act}, watch ${tally.watch}, routine ${tally.routine}, critical ${tally["critical priority"]}${tally.unjudged ? `, UNJUDGED ${tally.unjudged}` : ""}${tally["already reported today"] ? `, ${tally["already reported today"]} already reported today` : ""}`,
-		...(down.length ? [`UNREACHABLE: ${down.join(", ")}`] : []),
+		// H18 (broker E094): a read the broker cut off at its time or output limit reached the guest, so it is named as such;
+		// every other non-ok source (unreachable, failed) keeps the old word. Both count as not read (`down`).
+		...(() => { const cut = sweep.sources.filter((s) => s.status === "incomplete").map((s) => s.vm), other = down.filter((v) => !cut.includes(v));
+			return [...(other.length ? [`UNREACHABLE: ${other.join(", ")}`] : []), ...(cut.length ? [`READ CUT OFF: ${cut.join(", ")}`] : [])]; })(),
 		...(gapMin >= 2 ? [`GAP: ${gapMin} min before this window not swept`] : []),
 		...(trunc.length ? [`over the line cap: ${trunc.join(", ")}`] : []),
 		`${opts.alerts ? "alerts on" : "observe mode"}; not swept: ${sweep.skipped.length} VM(s) (${[...new Set(sweep.skipped.map((s) => s.why.split(" ")[0]))].join(", ") || "none"}) and dom0`,

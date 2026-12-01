@@ -120,7 +120,22 @@ export const DUTIES: Record<string, Duty> = {
 		async check(prev, d) {
 			const p: any = await brokerGet(d.broker, "patch-status");
 			const done = (p.latest_log_summary as string[]).filter((l) => / done\. /.test(l)).at(-1) ?? "";
-			const failed = done.match(/failed: ([^;]*)/)?.[1]?.trim();
+			let failed = done.match(/failed: ([^;]*)/)?.[1]?.trim();
+			// H15 (autopilot E085), reworked after review (REVIEW-1/2/3): the autopilot retries a VM whose monthly patch failed;
+			// the run's summary line keeps naming it for the rest of the month. Which VMs failed, and which were patched
+			// successfully since the run, come from the broker's machine-readable fields (/v1/patch-status last_run_failed and
+			// retried_ok, from the run's result line and the plan records), never from the summary: a failure reason may hold
+			// "; " itself (patch-linux.sh joins several post-update checks), so names cannot be cut out of it.
+			// - A broker without the fields (older code): the text is exactly as before.
+			// - The text names only the FIRST failure (the old pattern). It changes only when that VM was retried: then it
+			//   names the remaining failed VMs (names only), or none; a retry of another VM leaves it as it is, so the
+			//   problem key (and the alert) does not change for VMs that were failing all along.
+			const runFailed: string[] | undefined = Array.isArray(p.last_run_failed) ? p.last_run_failed.filter((v: unknown) => typeof v === "string") : undefined;
+			const retriedHere: string[] = runFailed && Array.isArray(p.retried_ok) ? runFailed.filter((v) => p.retried_ok.includes(v)) : [];
+			if (runFailed?.length && retriedHere.includes(runFailed[0])) {
+				const left = runFailed.filter((v) => !retriedHere.includes(v));
+				failed = left.length ? left.join(", ") : "none";
+			}
 			const news = done.match(/waiting on Arch news review: ([^;]*)/)?.[1]?.trim();
 			const problems = [
 				...(p.overdue ? [`the monthly patch run is overdue (last month done: ${p.last_month_done ?? "never"})`] : []),
@@ -129,7 +144,7 @@ export const DUTIES: Record<string, Duty> = {
 				...(news && news !== "none" ? [`Arch news review waiting for: ${news}`] : []),
 			];
 			// Report a given month's run once; overdue and LaunchAgent problems as they appear and clear.
-			return { ok: !problems.length, summary: problems.length ? problems.join("; ") : `last month done ${p.last_month_done ?? "never"}, next ${p.next_run_day}`,
+			return { ok: !problems.length, summary: (problems.length ? problems.join("; ") : `last month done ${p.last_month_done ?? "never"}, next ${p.next_run_day}`) + (retriedHere.length ? `; retried successfully: ${retriedHere.join(", ")}` : ""),
 				state: { problems }, events: diff(prev?.problems, problems, (n) => `patching: ${n}`, (n) => `patching: cleared: ${n}`) };
 		},
 	},
@@ -163,15 +178,38 @@ export const DUTIES: Record<string, Duty> = {
 			// they were: `broken` already reports that case.
 			const off = g.config ? (g.config.enabled === false ? ["the guard is switched OFF in the broker (only the owner turns it on, on the Mac)"] : []) : (prev?.off ?? []);
 			const modesNow: Record<string, string> | undefined = g.config ? { sandboxes: String(g.config.sandboxes), others: String(g.config.others) } : prev?.modes;
+			// H13 (guard E103, E027): trouble the guard reports about itself only in its status. Fixed texts (they are the
+			// diff keys, so a changing error message does not alert again); the details go into the summary. Staleness is
+			// judged by last_tick NOT MOVING over three later runs of this duty (about 6 minutes, twelve 30-second ticks), never by
+			// comparing it with this container's clock (a skew between the Mac and the container would give false alerts).
+			// It is judged only while the guard is on (a switched-off guard stops ticking on purpose, E052 reports that) and
+			// only when the broker reports last_tick at all (an older broker does not).
+			const tick: string | undefined = typeof g.last_tick === "string" ? g.last_tick : undefined;
+			const tickSame = g.config && g.config.enabled !== false && tick !== undefined && prev?.tick === tick ? (prev?.tickSame ?? 0) + 1 : 0;
+			const issues = [
+				...(g.save_error ? ["the guard cannot save its state file (it keeps checking, but a broker restart would lose its findings and observe count)"] : []),
+				// REVIEW-4 (b): only when the previous run saw it too, as the guard itself reports it from its second bad tick.
+				...(g.config_error && prev?.cfgErr ? ["guard.json cannot be read: the guard keeps its last good settings and nothing switches to act until it is fixed (scripts/guard-ctl.sh)"] : []),
+				...(g.state_lost ? ["the guard's state file was unreadable at start: its observe count started again (this clears itself after a day)"] : []),
+				// REVIEW-4 (a): three runs (about 6 minutes), so one slow round (a pause that hangs for its 120 s limit, twice)
+				// is not reported as a guard that stopped.
+				...(tickSame >= 3 ? ["the guard has not finished a round of checks for 6 minutes or more (its last tick does not move)"] : []),
+			];
+			const issueDetail = [g.save_error ? `save: ${String(g.save_error).slice(0, 120)}` : "", g.config_error ? `guard.json: ${String(g.config_error).slice(0, 120)}` : "",
+				tickSame >= 3 ? `last tick ${tick}` : ""].filter(Boolean).join(", ");
 			const modeEvents = prev?.modes && modesNow ? Object.keys(modesNow).filter((k) => prev.modes[k] !== undefined && prev.modes[k] !== modesNow[k])
 				.map((k) => ({ level: "info" as const, text: `guard mode for ${k}: ${prev.modes[k]} -> ${modesNow[k]}` })) : [];
-			return { ok: !broken.length && !contained.length && !off.length, summary: `guard ${modes}; ${contained.length ? `CONTAINED: ${contained.join(", ")}` : "nothing contained"}`,
-				state: { seen: [...seen, ...fresh.map((f: any) => f.id)].slice(-300), contained, broken, off, ...(modesNow ? { modes: modesNow } : {}) },
+			return { ok: !broken.length && !contained.length && !off.length && !issues.length,
+				// H14 (guard E016): the sources that failed in the last tick (the rules still ran on the others); the alert
+				// still comes from errors >= 4 above.
+				summary: `guard ${modes}; ${contained.length ? `CONTAINED: ${contained.join(", ")}` : "nothing contained"}${issues.length ? `; PROBLEMS: ${issues.length}${issueDetail ? ` (${issueDetail})` : ""}` : ""}${Array.isArray(g.source_errors) && g.source_errors.length ? `; sources failing: ${g.source_errors.map((x: unknown) => String(x).slice(0, 120)).join("; ")}` : ""}`,
+				state: { seen: [...seen, ...fresh.map((f: any) => f.id)].slice(-300), contained, broken, off, issues, cfgErr: !!g.config_error, ...(tick !== undefined ? { tick, tickSame } : {}), ...(modesNow ? { modes: modesNow } : {}) },
 				events: [
 					...fresh.map((f: any) => ({ level: "alert" as const, text: `guard ${f.rule} ${f.vm}: ${f.action ?? ""} (${String(f.evidence).slice(0, 160)})` })),
 					...diff(prev?.contained, contained, (n) => `${n} is CONTAINED (paused by an emergency stop); only the owner releases it`, (n) => `${n} released from containment`),
 					...diff(prev?.broken, broken, (n) => n, () => "the guard works again"),
 					...diff(prev?.off, off, (n) => n, () => "the guard is switched on again"),
+					...diff(prev?.issues, issues, (n) => n, (n) => `resolved: ${n}`),
 					...modeEvents,
 				] };
 		},
@@ -192,8 +230,11 @@ export const DUTIES: Record<string, Duty> = {
 			const breakers = Object.keys(a.breaker ?? {}).filter((k) => (a.breaker[k] ?? 0) >= 2);
 			const waiting = Object.keys(a.halted_waiting ?? {});
 			const failing = Object.entries<any>(a.liveness ?? {}).filter(([, l]) => l.failingSince).map(([vm]) => vm);
+			const apProblems = [a.save_error ? `save: ${String(a.save_error).slice(0, 120)}` : "", a.config_error ? `config: ${String(a.config_error).slice(0, 120)}` : "",
+				a.state_lost ? `state lost at ${String(a.state_lost).slice(0, 30)}` : ""].filter(Boolean);
 			return { ok: a.enabled && !breakers.length && !failing.length,
-				summary: `autopilot ${a.enabled ? "on" : "OFF"}; ${failing.length ? `NOT ANSWERING: ${failing.join(", ")}` : "keep-running VMs answer"}${breakers.length ? `; breakers open: ${breakers.join(", ")}` : ""}`,
+				// REVIEW-10 (w2-broker H02/H03/H08): the autopilot's own trouble, when the broker reports it (shown only; no alert).
+				summary: `autopilot ${a.enabled ? "on" : "OFF"}; ${failing.length ? `NOT ANSWERING: ${failing.join(", ")}` : "keep-running VMs answer"}${breakers.length ? `; breakers open: ${breakers.join(", ")}` : ""}${apProblems.length ? `; problems: ${apProblems.join(", ")}` : ""}`,
 				state: { seen: [...seen, ...fresh.map(key)].slice(-400), breakers, waiting, failing },
 				events: [
 					...(prev?.down ? [{ level: "recovered" as const, text: "the autopilot runs again in the broker" }] : []),
@@ -310,11 +351,16 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 				}
 				const now = Date.now(), next = nextAfter(duty, started, now);
 				const events = res.events.map((e) => ({ ...e, text: feedText(e.text) }));
-				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level === "alert" ? "alert" : "recovered"}`, e.text);
+				// H10 (E002): titled with the event's own level; an "info" event was titled "recovered".
+				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level}`, e.text);
 				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);
 				await runtime.commit(async (tx: any) => {
 					const f = await tx.doc(Feed);
-					for (const e of events) f.items.push({ at: new Date(now).toISOString(), duty: task.input.duty, ...e });
+					// H16 (E060): stamped here, inside the commit, so the feed's order (commit order) and its stamps agree. A
+					// stamp taken before awaiting the notifications and the commit let a slower duty commit an earlier stamp
+					// after a later one, which made a time cursor over the feed (main.ts triage) skip alerts.
+					const at = new Date().toISOString();
+					for (const e of events) f.items.push({ at, duty: task.input.duty, ...e });
 					if (f.items.length > FEED_MAX) f.items.splice(0, f.items.length - FEED_MAX);
 					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: feedText(res.summary), next: new Date(next).toISOString() };
 					return { status: "sleeping", until: next, checkpoint: { phase: "run", state: res.state, erroring } };

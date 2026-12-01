@@ -66,7 +66,17 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				try { after = await brokerPost(exec, `plans/${plan.id}/execute`, {}, api.signal); }
 				catch (e: any) {
 					if (e.status === 423 && (cp?.tries ?? 0) < LOCK_RETRIES) return sleep(LOCK_RETRY_MS, "approved", (cp?.tries ?? 0) + 1);
-					return text(`Approved by the owner, but the broker did not run it: ${e.message}. Plan ${plan.id} (${plan.summary}) is still approved and unrun; tell the owner.`, true);
+					// H12 (F08): 409 means the plan is no longer approved at the broker: denied because its VM was contained
+					// after the approval, sent back to the owner, lapsed, or denied by the owner meanwhile. Read it again and
+					// react to what it is NOW (a plan back to "pending" waits for the owner again). Only a status other than
+					// "approved" is followed, so this can never execute twice; a failed re-read keeps the text below.
+					if (e.status === 409) {
+						const now: any = await brokerGet(cfg, `plans/${plan.id}`, api.signal).catch(() => undefined);
+						if (now?.id === plan.id && typeof now.status === "string" && now.status !== "approved") return react(now, now.status === "pending", undefined, api, context);
+					}
+					// H09 (E002): a policy approval (sandbox inside the quota, a guard-finding contain) is not the owner's; REVIEW-6:
+					// nor any other way but a passkey (plans.ts also knows "autopilot"), so the way is named.
+					return text(`Approved by ${plan.decision?.via && plan.decision.via !== "passkey" ? String(plan.decision.via).slice(0, 40) : "the owner"}, but the broker did not run it: ${e.message}. Plan ${plan.id} (${plan.summary}) is still approved and unrun; tell the owner.`, true);
 				}
 				return react(after, false, undefined, api, context);
 			}
@@ -133,7 +143,12 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 					// unattended model would sit in the owner's list. So the plan is denied at once with a fixed reason (a rerun
 					// of this call then finds it denied and reports that reason) and the model is told to recommend the stop.
 					if (name === "vm_contain" && asOwner === "triage" && plan?.status === "pending") {
-						const withdrawn = await brokerPost(cfg, `plans/${plan.id}/deny`, { reason: TRIAGE_CONTAIN_WITHDRAWN }, api.signal).then(() => true, () => false);
+						// REVIEW-9 (w2-broker H19): denied only while still pending. If the owner approved it in the same instant, a
+						// broker with pending_only returns it approved: that is the owner's own approval, so the call runs it rather
+						// than calling it withdrawn (an older broker ignores the field and withdraws it, as before).
+						const after: any = await brokerPost(cfg, `plans/${plan.id}/deny`, { reason: TRIAGE_CONTAIN_WITHDRAWN, pending_only: true }, api.signal).then((r) => r ?? {}, () => undefined);
+						if (after?.id === plan.id && after.status === "approved") return react(after, false, undefined, api, context);
+						const withdrawn = after !== undefined;
 						return text(`Refused: the broker did not allow an immediate emergency stop of this VM (it needs the owner), and the triage conversation does not wait for the owner. ${withdrawn ? "The request was withdrawn automatically" : `Withdrawing the request failed, so plan ${plan.id} may still be listed for the owner`}. Nothing was changed. Put the recommended stop, with its evidence, in your report; the owner can stop the VM from the console.`, true);
 					}
 					return react(plan, plan.status === "pending", undefined, api, context);
@@ -159,7 +174,8 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 		change("vm_build", "Build a new VM from the distribution's cloud image (Rocky Linux 9 or 10, or Arch Linux), tagged agent-built, with user ops and the agent's SSH key. Takes 5-20 minutes.",
 			obj({
 				distro: oneOf(["rocky9", "rocky10", "arch"]),
-				name: str({ description: "new VM name: 2-31 lower-case letters, digits or dashes" }),
+				// H11 (E018): the broker's rule (plans.ts NAME_RE, the same as new-vm.sh and sandbox-op.sh).
+				name: str({ description: "new VM name: 3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash" }),
 				vcpus: int({ minimum: 1, maximum: 8 }),
 				memory_gib: int({ minimum: 1, maximum: 32 }),
 				disk_gib: int({ minimum: 10, maximum: 200 }),
@@ -170,7 +186,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 		change("sandbox_create", "Create a sandbox VM for THIS conversation's owner (the conversation's name), on that owner's own private network (internet only to the allow-list; no LAN, no other owner's sandboxes), with a 'clean' snapshot to reset to. Takes 2-5 minutes.",
 			obj({
 				distro: oneOf(["rocky9", "rocky10", "arch"]),
-				name: str({ description: "new VM name: 2-31 lower-case letters, digits or dashes; start sandboxes with sbx-" }),
+				name: str({ description: "new VM name: 3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash; start sandboxes with sbx-" }),
 				vcpus: int({ minimum: 1, maximum: 8 }), memory_gib: int({ minimum: 1, maximum: 32 }), disk_gib: int({ minimum: 10, maximum: 200 }),
 				owner: opt(str({ description: "ONLY in the main conversation (ops, the administrator): the owner to build it for (default ops). Any other conversation always builds for itself; naming another owner there is refused." })),
 			}), ({ distro, name, vcpus, memory_gib, disk_gib, owner }) => ({ distro, name, vcpus, memory_gib, disk_gib, ...(owner ? { owner } : {}) }), "policy", true),
