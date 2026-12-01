@@ -311,5 +311,20 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("F05: jobView cuts a huge log before scrubbing", w.scrubMax <= 32_768, `scrub input ${w.scrubMax}`);
 			check("F05: jobView redacts a key whose BEGIN was cut away and keeps the text after it", !out.includes("KEYBODY") && out.includes("after the key") && out.endsWith("last line"), out.slice(0, 80));
 		}
+		// E106: clientDataJSON that is JSON but not an object is a refusal (HTTP 400), not a TypeError (HTTP 500).
+		{
+			const dir = join(root, "wa-e106"); mkdirSync(dir, { recursive: true });
+			const fresh = (n: string) => createWebAuthn(join(dir, `${n}.json`)); // one empty scratch store per case
+			const k1 = softKey();
+			const r0 = outcome(() => { const wa = fresh("reg"); wa.register(regBody(k1, wa.registrationOptions().publicKey.challenge, { cd: Buffer.from("null") })); });
+			check("E106: clientDataJSON 'null' is refused (400), not a TypeError (500)", r0 === "refused", r0);
+			const wa = fresh("main");
+			wa.register(regBody(k1, wa.registrationOptions().publicKey.challenge));
+			const r5 = outcome(() => wa.verifyAssertion(assertWith(k1, "x", Buffer.from("null")), "assert-test"));
+			const r6 = outcome(() => wa.verifyAssertion(assertWith(k1, "x", Buffer.from("[1]")), "assert-test"));
+			check("E106: an assertion whose clientDataJSON is 'null' or an array is refused (400)", r5 === "refused" && r6 === "refused", `${r5} ${r6}`);
+			const good = outcome(() => wa.verifyAssertion(assertWith(k1, wa.assertionOptions("assert-test").publicKey.challenge), "assert-test"));
+			check("E106: (control) a valid assertion still verifies", good === "ok", good);
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

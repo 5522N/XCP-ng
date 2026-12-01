@@ -50,6 +50,8 @@ export function createWebAuthn(storeFile: string) {
 	function consumeClientData(clientDataJSON: Buffer, type: "webauthn.create" | "webauthn.get", purpose: string) {
 		let cd: any;
 		try { cd = JSON.parse(clientDataJSON.toString("utf8")); } catch { throw new WebAuthnError("clientDataJSON is not JSON"); }
+		// JSON such as null, 1 or [] parses too; reading its fields then threw a TypeError (HTTP 500) (E106).
+		if (!cd || typeof cd !== "object" || Array.isArray(cd) || typeof cd.challenge !== "string") throw new WebAuthnError("clientDataJSON is not an object with a challenge");
 		if (cd.type !== type) throw new WebAuthnError(`wrong ceremony type ${cd.type}`);
 		if (cd.origin !== ORIGIN) throw new WebAuthnError(`wrong origin ${cd.origin}`);
 		if (cd.crossOrigin === true) throw new WebAuthnError("cross-origin ceremony refused");
