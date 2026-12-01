@@ -630,18 +630,30 @@ const tcpProbe = (ip: string, port: number) => new Promise<boolean>((resolve) =>
 	const done = (ok: boolean) => { s.destroy(); resolve(ok); };
 	s.once("connect", () => done(true)); s.once("timeout", () => done(false)); s.once("error", () => done(false));
 });
+/** The autopilot's service check logs in exactly as guest_diag and the log sweep do (E006): it used to rebuild the
+ *  login and lacked the xoadmin case, so units listed for the Xen Orchestra VM (root login refused) could never be
+ *  checked. A VM with no address is an error, not a login to "undefined". */
+export function failedUnitsLogin(v: KrVm): { user: string; args: string[] } {
+	if (!v.ip) throw new Error(`${v.name} has no address`);
+	return guestSshArgs({ ip: v.ip, tags: v.tags });
+}
+/** Read the check's output (E006). The script ends with `true`, so any non-zero exit (255: SSH could not log in; 1 with
+ *  `incomplete`: killed at the time limit) means the check did not run: that THROWS, so it never reads as "nothing
+ *  failed". (autopilot.ts still maps a throw to an empty list: handed off to its package.) */
+export function failedUnitsFrom(r: { code: number; out: string; err: string; incomplete?: string }): string[] {
+	if (r.code !== 0 || r.incomplete) throw new Error(`service check failed (exit ${r.code}${r.incomplete ? `, ${r.incomplete}` : ""}): ${scrubCut(r.err.trim(), 160, "tail")}`);
+	return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
+}
 function autopilotDeps() {
 	const g = guardDeps();
 	return {
 		stateDir: STATE_DIR, configFile: join(PROJECT, "..", "management-agent", "remediation.json"),
 		dom0: g.dom0, probe: tcpProbe, busy: g.busy, logmd, notify: g.notify,
 		failedUnits: async (v: KrVm, units: string[]) => {
-			const user = v.tags.includes("agent-built") ? "ops" : "root";
-			const args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ...(user === "ops" ? ["-o", `UserKnownHostsFile=${join(homedir(), ".ssh/known_hosts_vmh000")}`] : []),
-				"-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), `${user}@${v.ip}`, "bash -s"];
+			const { args } = failedUnitsLogin(v);
 			// Unit names were checked against a strict pattern; they go in as single-quoted words.
 			const r = await run("/usr/bin/ssh", args, { input: units.map((u) => `[ "$(systemctl is-failed '${u}')" = failed ] && echo '${u}'`).join("\n") + "\ntrue\n", timeoutMs: 30_000 });
-			return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
+			return failedUnitsFrom(r);
 		},
 		backupState: async () => {
 			// Jobs come from the SCHEDULES (every scheduled job, VM or metadata: backup/jobs/metadata does not list the
@@ -1237,6 +1249,17 @@ async function selftest(): Promise<number> {
 		const r4 = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-held" }, as_owner: "alpha", key: "task-r4" });
 		check("contained: a policy reset of a contained sandbox waits for Touch ID (it would wipe the evidence)", r4.status === "pending");
 		siteSelftest(check);
+		{
+			// E006: the autopilot's service check logs in as guest_diag and the log sweep do, and a read that failed is an
+			// error, never "no failed units".
+			const kr = (tags: string[], ip?: string) => ({ name: "lab-a", uuid: "u-a", power: "Running", tags, ip });
+			check("E006: the service check logs in to the Xen Orchestra VM as xoadmin, to agent-built VMs as ops, to others as root",
+				failedUnitsLogin(kr([], SITE.xo)).user === "xoadmin" && failedUnitsLogin(kr(["agent-built"], "192.0.2.20")).user === "ops" && failedUnitsLogin(kr([], "192.0.2.21")).user === "root");
+			const throws = (r: any) => { try { failedUnitsFrom(r); return false; } catch { return true; } };
+			check("E006: an SSH failure, a killed read or a failed script is an error, not an empty list",
+				throws({ code: 255, out: "", err: "Permission denied" }) && throws({ code: 1, out: "", err: "", incomplete: "time limit" }) && throws({ code: 1, out: "x.service\n", err: "" })
+				&& JSON.stringify(failedUnitsFrom({ code: 0, out: "a.service\n\n", err: "" })) === '["a.service"]' && failedUnitsFrom({ code: 0, out: "", err: "" }).length === 0);
+		}
 		// F09 / E003: the sandbox address test follows the configured sandbox prefix (a test prefix here), not a literal.
 		check("F09: a sandbox address is judged by the configured sandbox prefix", sandboxAddressOk("10.99.0.5", "10.99.0.", "10.99")
 			&& !sandboxAddressOk("10.99.1.5", "10.99.0.", "10.99") && !sandboxAddressOk("10.99.0.5x", "10.99.0.", "10.99") && !sandboxAddressOk(null, "10.99.0.", "10.99")
