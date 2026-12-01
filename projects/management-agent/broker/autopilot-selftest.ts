@@ -52,8 +52,9 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 				const id = `p-${plans.length}`; plans.push({ verb, args, key, by }); statusOf[id] = "executing"; return { id, status: "executing" };
 			},
 			planStatus: (id: string) => statusOf[id], busy: async () => ({ all: false, vms: [] as string[] }),
-			logmd: async () => {}, notify: async () => {},
+			logmd: async (t: string) => { logs.push(t); }, notify: async () => {},
 		};
+		let logs: string[] = [];
 		const fresh = () => { rmSync(join(dir, "autopilot-state.json"), { force: true }); plans = []; statusOf = {}; waiting = {}; return createAutopilot(deps); };
 		const verbs = () => plans.map((p) => `${p.verb}:${p.args.vm ?? p.args.job ?? p.args.uuid}`);
 
@@ -173,6 +174,18 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		check("autopilot patch: retried in working hours only, never xo", early === 0 && verbs().join() === "rb_patch:lab-rhel");
 		now = Date.parse("2026-12-10T13:00:00Z"); statusOf["p-0"] = "failed"; await ap.tick();
 		check("autopilot patch: once a month per VM", plans.length === 1);
+		// E085: no "did NOT … already running" entry while a runbook runs; a retry that succeeded is not reported as a
+		// refusal for the rest of the month; a failed retry's "limit reached" is said once per limit period (month).
+		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); patchF = { month: "2026-12", vms: ["lab-rhel"] }; logs = [];
+		await ap.tick(); now += 60_000; await ap.tick();
+		const saidRunning = logs.some((l) => /already running/.test(l));
+		statusOf["p-0"] = "done";
+		for (const at of ["2026-12-10T13:00:00Z", "2026-12-11T12:00:00Z", "2026-12-12T12:00:00Z"]) { now = Date.parse(at); await ap.tick(); }
+		check("autopilot: no 'already running' entry, and a patch retry that succeeded is not reported as refused afterwards", !saidRunning && plans.length === 1 && !logs.some((l) => /did NOT patch/.test(l)), logs.join(" / "));
+		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); logs = [];
+		await ap.tick(); statusOf["p-0"] = "failed";
+		for (const at of ["2026-12-10T13:00:00Z", "2026-12-11T12:00:00Z", "2026-12-12T12:00:00Z"]) { now = Date.parse(at); await ap.tick(); }
+		check("autopilot: a monthly limit is announced once a month, not every day", logs.filter((l) => /did NOT patch lab-rhel: limit reached/.test(l)).length === 1, logs.join(" / "));
 		// A failed name that is no VM any more is skipped; the tick goes on and the real VM is still retried.
 		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); patchF = { month: "2026-12", vms: ["gone-vm", "lab-rhel"] };
 		let threw = false; await ap.tick().catch(() => { threw = true; });

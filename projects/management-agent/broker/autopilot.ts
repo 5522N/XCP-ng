@@ -154,7 +154,15 @@ export function createAutopilot(d: AutopilotDeps) {
 	/** Returns true when the runbook's plan started (false: not allowed now, or the operation lock was busy). */
 	async function run(rb: Rb, target: string, verb: string, args: Record<string, unknown>, summary: string, why: string): Promise<boolean> {
 		const no = allowed(rb, target);
-		if (no) { await once(`${rb}:${target}:${no}`, `autopilot did NOT ${rb} ${target}: ${no} (${why})`); return false; }
+		if (no) {
+			// E085: "already running" is the normal state on the cycles after a runbook started (a start, reboot or patch
+			// takes longer than a minute), not news for the owner. A limit is said once per its own period (a monthly
+			// limit once a month, not every day until the month ends); everything else once a day as before.
+			if (no === "already running") return false;
+			const per = no.startsWith("limit reached") && LIMITS[rb].per === "month" ? month(now()) : day(now());
+			await once(`${rb}:${target}:${no}`, `autopilot did NOT ${rb} ${target}: ${no} (${why})`, per);
+			return false;
+		}
 		const t = now();
 		// The key is stable for this attempt (target, day, how many ran today): when the operation lock is busy the
 		// same approved plan is picked up again next cycle instead of a new one each minute.
@@ -183,10 +191,10 @@ export function createAutopilot(d: AutopilotDeps) {
 			return false;
 		}
 	}
-	/** Say something once (per day) to the owner and the log. */
-	async function once(key: string, text: string) {
-		if (st.announced[key] === day(now())) return;
-		st.announced[key] = day(now());
+	/** Say something once per period (default: per day) to the owner and the log. */
+	async function once(key: string, text: string, period = day(now())) {
+		if (st.announced[key] === period) return;
+		st.announced[key] = period;
 		await d.logmd(`Autopilot** ${text}`); await d.notify("vmh000 autopilot", text.slice(0, 240));
 	}
 	/** Settle the outcomes of runbook plans started earlier. */
@@ -310,6 +318,9 @@ export function createAutopilot(d: AutopilotDeps) {
 				const pf = await d.patchFailed().catch(() => ({ month: "", vms: [] as string[] }));
 				if (pf.month === month(t)) for (const vm of pf.vms) {
 					if (vm === "xo") continue;
+					// E085: the monthly log still names a VM whose retry this month succeeded (only patch-monthly.sh writes
+					// the result line); the ledger knows better, so that VM is done for the month, silently.
+					if (st.ledger.some((l) => l.rb === "patch" && l.target === vm && l.outcome === "done" && month(Date.parse(l.at)) === month(t))) continue;
 					// A name that is no VM any more (removed since the run) is skipped: it must not end the tick.
 					const os = await d.osOf(vm).catch(() => null);
 					if (!os) { await once(`patchgone:${pf.month}:${vm}`, `patch retry: ${vm} failed in the ${pf.month} run but is not a VM now`); continue; }
