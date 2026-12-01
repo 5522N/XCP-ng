@@ -7,7 +7,7 @@ since 2026-11-30 the code reads every site address and name from projects/xcpng-
 .gitignore can only name files, not judge their content, so this hook checks what each commit would contain.
 
 What it checks: the STAGED content (what the commit would contain, not the working copy) of every added, copied,
-modified or renamed file. Files are sorted into three kinds:
+modified or renamed file. Files are sorted into four kinds:
 
   1. DOCUMENTS: any IPv4 address is refused, loopback (127.0.0.1) included (the owner asked for "any IP
      addresses"). Documents are:
@@ -36,7 +36,13 @@ modified or renamed file. Files are sorted into three kinds:
           Keychain service and the SSH key files). These are matched as whole words, case-insensitively.
      site.conf itself and site.conf.example are never committed with real values: site.conf is git-ignored, and the
      example must use documentation addresses (rule a applies to it).
-  3. BINARY files (a NUL byte in the first 8 KiB, or images and fonts by extension): not checked.
+  3. IMAGES (.png .jpg .jpeg .gif .webp .bmp .tif .tiff .heic, anywhere in the repository; since 2026-12-01,
+     security finding 15: a pushed screenshot showed two MAC addresses, and no text rule can read pixels): refused
+     unless the SHA-256 of the exact file content is listed in .githooks/reviewed-images.txt. The list is the
+     owner's record that someone LOOKED at that picture for addresses, MACs, domains and site names; a changed
+     picture has a new hash and needs a new look. Staged mode reads the list as staged (commit the picture and its
+     list line together); --all reads the working copy's list (HEAD's when there is none).
+  4. OTHER BINARY files (a NUL byte in the first 8 KiB, or fonts, archives and media by extension): not checked.
 
 An address is four dotted numbers 0-255 that are not part of a longer dotted run, so version strings such as
 1.7.0.0.1 or 17763.9487 do not count.
@@ -54,6 +60,7 @@ the check sees exactly what that commit would record.
 """
 from __future__ import annotations  # keeps the type hints valid on the system Python 3.9
 
+import hashlib
 import io
 import ipaddress
 import os
@@ -100,6 +107,10 @@ MAC = re.compile(r"(?<![0-9A-Fa-f:-])[0-9A-Fa-f]{2}([:-])[0-9A-Fa-f]{2}(?:\1[0-9
 # Private ranges reserved for self-test fixtures that need a PRIVATE address (the guard classifies by range):
 # never use them for a real network. Rule 2c still refuses them if a site's site.conf ever uses them.
 TEST_NETS = [ipaddress.ip_network(n) for n in ("10.99.0.0/16", "172.16.5.0/24", "192.168.50.0/24")]
+
+# Rule 3 (images): extensions whose content must be listed as reviewed, and the list (see the module docstring).
+IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".heic"}
+REVIEWED_IMAGES = ".githooks/reviewed-images.txt"
 
 SITE_CONF = "projects/xcpng-migration/site.conf"
 SITE_ADDR_KEYS_EXEMPT = {"SITE_HOST_NAME"}  # see rule 2c in the docstring
@@ -237,7 +248,27 @@ def check_message(text: str, site: list[tuple[str, re.Pattern]], findings: list[
     check_document("commit message", "\n".join(keep), site, findings)
 
 
-def check_file(path: str, data: bytes, site: list[tuple[str, re.Pattern]], findings: list[str]) -> None:
+def load_reviewed(text: str) -> set[str]:
+    """Rule 3: the SHA-256 digests listed in reviewed-images.txt (first word of each line; "#" starts a comment)."""
+    out: set[str] = set()
+    for line in text.splitlines():
+        word = line.split("#", 1)[0].split()[:1]
+        if word and re.fullmatch(r"[0-9a-f]{64}", word[0]):
+            out.add(word[0])
+    return out
+
+
+def check_file(path: str, data: bytes, site: list[tuple[str, re.Pattern]], findings: list[str],
+               reviewed: set[str] | None = None) -> None:
+    """Check one file's content (path decides its kind); append "path:line: what" findings.
+    reviewed: the image digests from reviewed-images.txt (rule 3); None counts as an empty list (fail closed)."""
+    if ext_of(path) in IMAGE_EXT:
+        digest = hashlib.sha256(data).hexdigest()
+        if digest not in (reviewed or set()):
+            findings.append(f"{path}: image not reviewed (sha256 {digest}). No rule can read pixels: look at it for "
+                            f"addresses, MACs, domains and site names, then add \"{digest}  {path}  <who, date>\" "
+                            f"to {REVIEWED_IMAGES}")
+        return
     if is_document(path):
         text = text_of(path, data)
         if text is None:
@@ -324,6 +355,10 @@ def selftest() -> int:
     real_mac = ":".join(["0a", "1b", "2c", "3d", "4e", "5f"])  # a MAC outside the placeholder blocks
     esc = lambda s: s.replace(".", "\\.")                      # regex-escaped form: a backslash before each dot
 
+    png_a = b"\x89PNG\r\n\x1a\n\0\0\0\rfixture-a"   # image fixtures (content only matters for the digest)
+    png_b = b"\x89PNG\r\n\x1a\n\0\0\0\rfixture-b"
+    reviewed = {hashlib.sha256(png_b).hexdigest()}
+
     def office(parts: dict[str, str]) -> bytes:
         """A minimal Office file (zip of XML parts) for the document cases."""
         buf = io.BytesIO()
@@ -369,7 +404,18 @@ def selftest() -> int:
         ("E045 address in a UTF-16 document", "docs/a.txt", f"host {other}\n".encode("utf-16"), True),
         ("E045 address in UTF-16 code", "src/a.ps1", f"$h = '{other}'\n".encode("utf-16"), True),
         ("E045 clean UTF-16 code allowed", "src/a.ps1", "$h = 'x'\n".encode("utf-16"), False),
+        # F15: images are refused unless their exact content is listed as reviewed
+        ("F15 unreviewed image under docs/", "docs/images/new.png", png_a, True),
+        ("F15 reviewed image allowed", "docs/images/shot.png", png_b, False),
+        ("F15 reviewed image changed after the review", "docs/images/shot.png", png_b + b"x", True),
+        ("F15 unreviewed image elsewhere in the repository", "projects/x/shot.jpg", png_a, True),
     ]
+    # F15: the review list parser (comments, other words and malformed digests ignored)
+    parsed = load_reviewed(f"# reviewed images\n{hashlib.sha256(png_b).hexdigest()}  docs/images/shot.png  owner\n"
+                           "abc  too-short\n")
+    cases_ok = parsed == reviewed
+    fails_list = 0 if cases_ok else 1
+    print(f"{'PASS' if cases_ok else 'FAIL'} F15 review list parsed")
     # E045: commit messages (--message), checked as documents; comments and the -v diff below the scissors dropped.
     msg_cases = [
         ("E045 address in a commit message", f"Fix: reach {other} first\n", True),
@@ -382,7 +428,7 @@ def selftest() -> int:
     fails = 0
     for name, path, content, want in cases:
         got: list[str] = []
-        check_file(path, content if isinstance(content, bytes) else content.encode(), site, got)
+        check_file(path, content if isinstance(content, bytes) else content.encode(), site, got, reviewed)
         ok = bool(got) == want
         fails += not ok
         detail = "" if ok else f"  (expected {'refusal' if want else 'no finding'}; got: {got[:1] or 'nothing'})"
@@ -394,7 +440,8 @@ def selftest() -> int:
         fails += not ok
         detail = "" if ok else f"  (expected {'refusal' if want else 'no finding'}; got: {got[:1] or 'nothing'})"
         print(f"{'PASS' if ok else 'FAIL'} {name}{detail}")
-    total = len(cases) + len(msg_cases)
+    fails += fails_list
+    total = len(cases) + len(msg_cases) + 1
     print(f"SELFTEST {'PASS' if not fails else 'FAIL'} ({total - fails}/{total})")
     return 1 if fails else 0
 
@@ -419,6 +466,13 @@ def main() -> int:
         return 1 if findings else 0
     findings: list[str] = []
     if "--all" in sys.argv[1:]:
+        listf = os.path.join(root, REVIEWED_IMAGES)
+        if os.path.isfile(listf):
+            with open(listf, encoding="utf-8") as f:
+                reviewed = load_reviewed(f.read())
+        else:
+            r = subprocess.run(["git", "show", f"HEAD:{REVIEWED_IMAGES}"], capture_output=True)
+            reviewed = load_reviewed(r.stdout.decode("utf-8", "ignore") if r.returncode == 0 else "")
         # Audit what a push would send (the files in HEAD) AND what the next commit could add (the index and the
         # working copy). Before 2026-12-01 (finding E046) only the working copy was read, and a missing file as
         # empty, so a value still in HEAD passed once the file was deleted or edited on disk.
@@ -428,16 +482,19 @@ def main() -> int:
                 continue
             for where, data in versions:
                 found: list[str] = []
-                check_file(path, data, site, found)
+                check_file(path, data, site, found, reviewed)
                 findings.extend(f if where == "HEAD" else f"{f} [in the {where}]" for f in found)
     else:
         # Staged files that the commit adds or changes (-z: NUL-separated, safe for any file name).
         paths = git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z").decode().split("\0")
+        # The review list as this commit will record it (an image and its list line are committed together).
+        r = subprocess.run(["git", "show", f":{REVIEWED_IMAGES}"], capture_output=True)
+        reviewed = load_reviewed(r.stdout.decode("utf-8", "ignore") if r.returncode == 0 else "")
         for path in filter(None, paths):
             if path == SITE_CONF:
                 findings.append(f"{path}: this site's addresses must never be committed (it is git-ignored on purpose)")
                 continue
-            check_file(path, git("show", f":{path}"), site, findings)  # the staged blob, not the working copy
+            check_file(path, git("show", f":{path}"), site, findings, reviewed)  # the staged blob, not the working copy
     if not findings:
         return 0
     print("pre-commit: refused. Addresses or site names found; they are kept out of git:", file=sys.stderr)

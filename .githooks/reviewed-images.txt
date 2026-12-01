@@ -1,0 +1,26 @@
+# reviewed-images.txt: the images the pre-commit hook lets through (rule 3; added 2026-12-01, security finding 15).
+#
+# Why: no text rule can read pixels, and a pushed screenshot once showed two MAC addresses of the lab network.
+# A line here is the record that someone LOOKED at that exact picture (its SHA-256) for IP addresses, MAC
+# addresses, the site's domain and other site values, and found none. A changed picture has a new digest and
+# needs a new look and a new line.
+#
+# Format: <sha256 of the file>  <path>  <who looked, when, notes>      ("#" starts a comment)
+# Digest:  shasum -a 256 <file>
+# Owner: review the GRANDFATHERED entries below and replace "NOT reviewed by the owner" with your own note.
+#
+cca19e2a7f67e367bab15ead18da75b1de31237f44d68d3a6396c139dfa977fa  docs/images/agent-doc-approval-card-dark.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+f07622ce1f42ee4713954b7c1db7e3f495d8f81ef2d8f6d6b89df280702be427  docs/images/agent-doc-approval-card-light.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+4970741b738175f766664b0dc1f7b61f16756361fb058fd13d12001fcab4499f  docs/images/agent-doc-approval-console.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+41d21dd483e7ea1b66584e86b13c49d2dd4e37d3373d372576a8f13cb505a866  docs/images/agent-doc-backups.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+42704e823e74839345fb58573273172c48362606b35ca8d8ce2a1f266c828f7f  docs/images/agent-doc-floorplan-agent.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+726d2413bb6f763c426dff4d046120073a03b1ad6c7b18efe444cdd31c224bf9  docs/images/agent-doc-watch-false-alarm.png  MASKED 2026-12-01 by the fix pass: the two MAC addresses in the triage report covered by solid boxes; OCR (tesseract) finds no address or MAC; NOT yet reviewed by the owner
+0476c4d9b630bf3fdd491bf7d058b47dabcbd90898a72fcca6e907ebd4fd5067  docs/images/console-dark-chat.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+9c837a38c1b0ea08263290eae2308ef867cbb302f26cb2adf5faf8d730f0e027  docs/images/console-dark-duties.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+1507e7b3c4b4c885028a588f2b35e3d0e41310b9f905cabccaf37170962783e1  docs/images/console-dark-vm.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+abd381eb2820b431cd135b983db4a8e3cd584a20a874bdb75239cb41874dbe61  docs/images/console-light-chat.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+6fb9a20f494f72131de4c12156218afef200a33a08510a44d414573c09a2c926  docs/images/console-light-host.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+619c0c8f5869693171175a6855efc808f895645129a6f8b3035bdeae0d7e026a  docs/images/floorplan-broker.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+15427109a1690dd74735690ebc9de0942aba9a2957eb5a841793f280e1616f28  docs/images/floorplan-flow.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+e2dcd5e5562a13532bf9c8b32d7e795051cf3e4860674ca97c0473b1a94c30e9  docs/images/floorplan-overview.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+492a51b23e01f45d435fba6abce7ce9213595c6e22774fe3b785f3bb6533f02b  docs/images/floorplan-toolkit.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
