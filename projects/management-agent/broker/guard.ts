@@ -373,7 +373,7 @@ export function createGuard(d: GuardDeps) {
 	let incompleteRun = 0; // incomplete host samples in a row (in memory): the owner is told at the fourth
 	let saveError: string | undefined; // the last failed state write (in memory: it could not be saved), see E103
 	let gwAddr: Record<string, string> = {}; // agent-gw's own address per interface, from its last good read
-	let dupNames: string[] = [], dupTold = new Set<string>(); // E097: names held by two domains (last sample), and those reported
+	let dupNames: string[] = []; const dupRun = new Map<string, number>(); // E097: names held by two domains (last sample); samples in a row showing each
 	let gwSkew: number | undefined, skewTold = false; // E098: agent-gw's clock minus the Mac's (s), when it prints it
 	let lastTick: string | undefined, sourceErrors: string[] = []; // the last tick whose rules ran, and what failed in it
 
@@ -468,10 +468,12 @@ export function createGuard(d: GuardDeps) {
 					// Dropping samples must never be silent for long: without them G2-G4 see nothing.
 					if (++incompleteRun === 4) await d.notify("vmh000 guard", "host samples from dom0 are incomplete (4 in a row): floods and storage fill are not being checked").catch(() => {});
 				} else { incompleteRun = 0; samples.push(sample); }
-				// E097: VMs left out of the sample because their name is not unique are reported once each (in memory).
+				// E097: VMs left out of the sample because their name is not unique are reported once per run of samples
+				// that show it (in memory). REVIEW-5: only from the SECOND such sample in a row: one doubled name may be a
+				// domain and its replacement seen together during a reboot or migration.
 				dupNames = sample.duplicates ?? [];
-				for (const n of dupNames) if (!dupTold.has(n)) {
-					dupTold.add(n);
+				for (const n of [...dupRun.keys()]) if (!dupNames.includes(n)) dupRun.delete(n);
+				for (const n of dupNames) if (dupRun.set(n, (dupRun.get(n) ?? 0) + 1).get(n) === 2) {
 					await d.notify("vmh000 guard", `two domains are called "${n}": floods, storage fill and CPU are not checked for them until one is renamed`.slice(0, 240)).catch(() => {});
 				}
 			} catch (e) { failed.push(`dom0 sample: ${why(e)}`); }

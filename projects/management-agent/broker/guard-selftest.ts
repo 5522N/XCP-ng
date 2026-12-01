@@ -517,6 +517,13 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		now += 25 * 3600_000; await g.tick();
 		check("guard: the unreadable-state mark shows at first and is cleared after a day", lostFirst && (g.status() as any).state_lost === undefined
 			&& JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8")).stateLost === undefined, JSON.stringify({ lostFirst, now: (g.status() as any).state_lost }));
+		// REVIEW-5 (E097): a name doubled in ONE sample (perhaps a domain and its replacement during a reboot) is left out
+		// of that sample but not reported; only a name doubled in two samples in a row is.
+		rmSync(join(dir, "guard-state.json")); notes = []; txD = 0;
+		let dupOnce = 1;
+		g = createGuard({ ...deps, dom0: async (s: string) => s.includes("vm-list") ? fullDom0(s) : dupOnce-- > 0 ? (await fullDom0(s)).replace("DOM|lan-vm 3", "DOM|xo 3") : fullDom0(s) });
+		for (let i = 0; i < 3; i++) { now += 30_000; await g.tick(); }
+		check("guard: a domain name doubled in a single sample is not reported", notes.filter((n) => /two domains/.test(n)).length === 0, JSON.stringify(notes));
 		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
 		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
 		// findings keep their values and meaning.
