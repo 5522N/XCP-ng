@@ -237,9 +237,12 @@ export function createAutopilot(d: AutopilotDeps) {
 	async function tick() {
 		if (running) return; running = true;
 		// Each part of the cycle runs in its own try (E090): one shared try let a failed dom0 read (SSH down) skip the
-		// backup re-run, snapshot expiry and patch retry, none of which need dom0. A failure in any part is still counted
-		// ("cannot check the host" after 5 cycles in a row) and the first one is rethrown at the end, as before.
+		// backup re-run and the patch retry, which do not use dom0 (XO and guest SSH only). The snapshot runbook DOES use
+		// dom0 (runbook.sh snapshot runs xe over ssh), so it waits while the dom0 read fails (REVIEW-1: it would fail on the
+		// host and open its breaker). A failure in any part is still counted ("cannot check the host" after 5 cycles in a
+		// row) and the first one is rethrown at the end, as before.
 		const failures: unknown[] = [];
+		let dom0Failed = false;
 		const part = async (fn: () => Promise<void>) => { try { await fn(); } catch (e) { failures.push(e); } };
 		try {
 			await part(async () => {
@@ -268,7 +271,7 @@ export function createAutopilot(d: AutopilotDeps) {
 			const serviceDue = t - (st.lastServiceCheck ?? 0) >= 5 * MIN, backupDue = t - (st.lastBackupCheck ?? 0) >= 10 * MIN;
 			await part(async () => {
 				const names = Object.keys(c.keep_running);
-				const vms = names.length ? parseKr(await d.dom0(krScript(names)), t) : [];
+				const vms = names.length ? parseKr(await d.dom0(krScript(names)).catch((e) => { dom0Failed = true; throw e; }), t) : [];
 				const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
 				// Liveness first, for every running keep-running VM with an address.
 				let probed = 0, failing = 0;
@@ -338,6 +341,7 @@ export function createAutopilot(d: AutopilotDeps) {
 				// Skipped: a snapshot whose deletion is done (the plan list still names it; trying again would fail with
 				// "no such snapshot" and trip the breaker) or was already tried today (a failed one is tried again tomorrow,
 				// as before).
+				if (dom0Failed) return; // dom0 unreachable this cycle: the deletion would fail there; the day stays open
 				if (st.lastSnapshotDay !== day(t) && new Date(t).getHours() >= 6) {
 					const all = await d.agentSnapshots().catch(() => undefined);
 					if (!all) return; // the list could not be read: try again next cycle, the day is not marked done

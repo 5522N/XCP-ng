@@ -187,6 +187,16 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		let dom0Err = ""; await ap.tick().catch((e) => { dom0Err = String(e?.message ?? e); });
 		check("autopilot: with dom0 unreachable the backup re-run still runs, and the tick still reports the dom0 error", verbs().join() === "rb_backup:nightly" && /dom0/.test(dom0Err), `${verbs().join()} err=${dom0Err}`);
 		dom0Down = false; backups = [];
+		// REVIEW-1 (E090): the snapshot runbook DOES need dom0 (runbook.sh snapshot runs xe over ssh), so it is not started
+		// in a cycle whose dom0 read failed; the day stays open and it starts once dom0 answers again.
+		host = { a: { power: "running", ip: "198.51.100.1" } }; up = { "198.51.100.1": true }; dom0Down = true;
+		ap = fresh(); now = Date.parse("2026-12-02T07:00:00Z");
+		snaps = [{ uuid: "55555555-5555-5555-5555-555555555555", name: "old-dom0", vm: "a", created: now - 20 * 86400_000 }];
+		await ap.tick().catch(() => {});
+		const whileDown = plans.length;
+		dom0Down = false; now += 60_000; await ap.tick();
+		check("autopilot snapshot: not started while dom0 cannot be read, started once it answers (same day)", whileDown === 0 && plans.length === 1 && plans[0].args.uuid === "55555555-5555-5555-5555-555555555555", `whileDown=${whileDown} then=${verbs().join()}`);
+		snaps = [];
 
 		// backup: a failed run in 26 h is re-run through its schedule; a success is not.
 		host = {}; ap = fresh(); now = Date.parse("2026-12-02T11:10:00Z");
