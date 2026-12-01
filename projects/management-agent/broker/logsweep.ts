@@ -36,6 +36,13 @@ export function dropGuardLines(vmName: string, lines: JournalLine[]): JournalLin
 	return lines.filter((l) => !(l.unit === "kernel" || l.unit === "") || !/^(IPv4: martian source |ll header: )/.test(l.msg));
 }
 
+/** One journal field as journalctl's JSON gives it: a string, or an array of bytes when the value holds bytes that are
+ *  not printable or not valid UTF-8 (decoded leniently). Any other value is returned as it is. Shared by MESSAGE and the
+ *  unit fields, so a unit in byte-array form is a name and not a list of numbers (E104). */
+function journalText(v: unknown): unknown {
+	return Array.isArray(v) ? Buffer.from(v.filter((b: unknown) => Number.isInteger(b)) as number[]).toString("utf8") : v;
+}
+
 /** Parse the guest's `journalctl -o json` output into bounded records. Lines that are not JSON, or have no usable
  *  message, are counted in `bad` (never thrown: one odd record must not lose the rest). MESSAGE can be an array of
  *  bytes when the text is not valid UTF-8: decoded leniently. */
@@ -47,8 +54,7 @@ export function parseJournal(out: string): { lines: JournalLine[]; bad: number; 
 	for (const l of raw.slice(0, SWEEP_MAX_LINES)) {
 		let o: any;
 		try { o = JSON.parse(l); } catch { bad++; continue; }
-		let msg = o?.MESSAGE;
-		if (Array.isArray(msg)) msg = Buffer.from(msg.filter((b: unknown) => Number.isInteger(b))).toString("utf8");
+		const msg = journalText(o?.MESSAGE);
 		const us = Number(o?.__REALTIME_TIMESTAMP);
 		const prio = Number(o?.PRIORITY);
 		if (typeof msg !== "string" || !msg.trim() || !Number.isFinite(us) || !Number.isInteger(prio)) { bad++; continue; }
@@ -59,7 +65,7 @@ export function parseJournal(out: string): { lines: JournalLine[]; bad: number; 
 		lines.push({
 			t: when.toISOString(),
 			prio: Math.min(Math.max(prio, 0), 7),
-			unit: String(o?._SYSTEMD_UNIT ?? o?.SYSLOG_IDENTIFIER ?? "").slice(0, 80),
+			unit: String(journalText(o?._SYSTEMD_UNIT) ?? journalText(o?.SYSLOG_IDENTIFIER) ?? "").slice(0, 80),
 			msg: msg.replace(/\s+/g, " ").trim().slice(0, SWEEP_MAX_MSG),
 		});
 	}
@@ -83,6 +89,10 @@ export function logsweepSelftest(check: (name: string, ok: boolean, detail?: str
 	try { odd = parseJournal([rec({ __REALTIME_TIMESTAMP: "8650000000000000000" }), rec({ __REALTIME_TIMESTAMP: "-1e30" }), rec({ __REALTIME_TIMESTAMP: "8640000000000000000" }), rec({})].join("\n")); }
 	catch (e: any) { oddErr = String(e?.message ?? e); }
 	check("logsweep: a timestamp outside the Date range is a bad record, never thrown", !!odd && odd.bad === 2 && odd.lines.length === 2, oddErr || JSON.stringify(odd));
+	// E104: journalctl writes any field with non-printable bytes as an array of bytes, the unit too; String(array) gave
+	// "117,110,..." as the unit name. Both unit fields are decoded the same way as MESSAGE.
+	const bu = parseJournal([rec({ _SYSTEMD_UNIT: [117, 110, 105, 116] }), rec({ _SYSTEMD_UNIT: undefined, SYSLOG_IDENTIFIER: [107, 101, 114, 110, 101, 108] })].join("\n"));
+	check("logsweep: a unit name in byte-array form is decoded, not joined as numbers", bu.lines[0]?.unit === "unit" && bu.lines[1]?.unit === "kernel", JSON.stringify(bu.lines.map((l) => l.unit)));
 	const k = (msg: string) => ({ t: "x", prio: 4, unit: "kernel", msg });
 	const gw = dropGuardLines("agent-gw", [k("IPv4: martian source 192.0.2.1 from 10.99.0.5, on dev enX2"), k("ll header: 00000000: 02 00"), k("EXT4-fs error")]);
 	check("logsweep: agent-gw's martian lines are left to the guard; other kernel lines kept; other VMs untouched",
