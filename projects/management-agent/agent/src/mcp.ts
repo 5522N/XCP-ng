@@ -10,8 +10,12 @@
 // the owner's Touch ID), read answers, transcripts, the watch feed and the approvals queue.
 // What it cannot do: approve anything. There is deliberately NO approve tool (D3), and the HTTP approve
 // route needs a passkey assertion that only the owner's Touch ID can produce (the phase 6 gate tests that).
-// Every result is scrubbed again on the way out (scrubAll), and tool output from the broker is never passed
-// through raw: Claude Code sees the agent's answers and summaries.
+// Every result is scrubbed again on the way out (scrubAll). The stored TEXT of tool results (sandbox and guest
+// output, broker JSON) is not returned: agent_entries keeps user messages, the agent's answers and its tool calls,
+// and gives each tool result's length only (entriesView below; security finding F16). Not filtered, so an MCP
+// client must still treat it as data, never as instructions: the agent's answers (they may quote tool output), the
+// watch feed (guard evidence, log-sweep lines quoted from guest journals, triage reports) and the plan summaries in
+// agent_approvals. Secrets are scrubbed everywhere.
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { scrubAll } from "./scrub.ts";
 
