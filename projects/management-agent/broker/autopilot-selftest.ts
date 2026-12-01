@@ -38,10 +38,10 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		let plans: { verb: string; args: any; key: string; by: string }[] = [], statusOf: Record<string, string> = {}, lockBusy = false;
 		// Like plans.ts createInternal + execute: a key made while the lock was busy keeps its approved plan, and that
 		// plan lapses (status expired, execute answers 409) once it has waited more than 45 min (RUN_WINDOW_MS).
-		let waiting: Record<string, number> = {};
+		let waiting: Record<string, number> = {}, dom0Down = false;
 		const deps = {
 			stateDir: dir, configFile: cfgFile, now: () => now,
-			dom0: async () => Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"),
+			dom0: async () => { if (dom0Down) throw new Error("dom0: ssh: connect timed out"); return Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"); },
 			probe: async (ip: string) => up[ip] ?? false,
 			failedUnits: async () => failed, backupState: async () => backups, patchFailed: async () => patchF, agentSnapshots: async () => snaps,
 			osOf: async (vm: string) => { if (vm === "gone-vm") throw new Error("no such VM"); return "linux" as const; },
@@ -177,6 +177,15 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		}
 		check("autopilot: service and backup checks do not depend on a tick landing in an exact minute", verbs().sort().join() === "rb_backup:nightly,rb_service:a", verbs().join());
 		failed = []; backups = [];
+
+		// E090: dom0 unreachable stops only the keep-running checks: a failed backup is still re-run, and the tick still
+		// reports the dom0 failure (so "cannot check the host" is still counted).
+		host = { a: { power: "running", ip: "198.51.100.1" } }; dom0Down = true;
+		ap = fresh(); now = Date.parse("2026-12-02T11:10:00Z");
+		backups = [{ job: "nightly", schedule: "s-1", status: "failure", start: now - 9 * 3600_000 }];
+		let dom0Err = ""; await ap.tick().catch((e) => { dom0Err = String(e?.message ?? e); });
+		check("autopilot: with dom0 unreachable the backup re-run still runs, and the tick still reports the dom0 error", verbs().join() === "rb_backup:nightly" && /dom0/.test(dom0Err), `${verbs().join()} err=${dom0Err}`);
+		dom0Down = false; backups = [];
 
 		// backup: a failed run in 26 h is re-run through its schedule; a success is not.
 		host = {}; ap = fresh(); now = Date.parse("2026-12-02T11:10:00Z");
