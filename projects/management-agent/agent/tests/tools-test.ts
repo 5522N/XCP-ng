@@ -275,5 +275,15 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("E073: a job that starts after lock retries begins its own count at the first poll", a?.kind === "sleep" && a?.checkpoint?.phase === "job" && a?.checkpoint?.tries <= 1, JSON.stringify(a?.checkpoint));
 }
 
+{
+	// H11 (E018): the name rule the tools tell the model matches the broker's (plans.ts NAME_RE /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/:
+	// 3-32 characters, starting with a letter, not ending in a dash). The old text "2-31" invited names the broker refuses.
+	for (const n of ["vm_build", "sandbox_create"]) {
+		const d = JSON.stringify(tool("ops", n)?.parameters ?? {});
+		check(`H11: ${n}'s name description states the broker's rule (3-32, starting with a letter, not ending in a dash)`,
+			/3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash/.test(d) && !/2-31/.test(d), d.match(/new VM name[^"]*/)?.[0] ?? d.slice(0, 200));
+	}
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

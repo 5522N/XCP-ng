@@ -159,7 +159,8 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 		change("vm_build", "Build a new VM from the distribution's cloud image (Rocky Linux 9 or 10, or Arch Linux), tagged agent-built, with user ops and the agent's SSH key. Takes 5-20 minutes.",
 			obj({
 				distro: oneOf(["rocky9", "rocky10", "arch"]),
-				name: str({ description: "new VM name: 2-31 lower-case letters, digits or dashes" }),
+				// H11 (E018): the broker's rule (plans.ts NAME_RE, the same as new-vm.sh and sandbox-op.sh).
+				name: str({ description: "new VM name: 3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash" }),
 				vcpus: int({ minimum: 1, maximum: 8 }),
 				memory_gib: int({ minimum: 1, maximum: 32 }),
 				disk_gib: int({ minimum: 10, maximum: 200 }),
@@ -170,7 +171,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 		change("sandbox_create", "Create a sandbox VM for THIS conversation's owner (the conversation's name), on that owner's own private network (internet only to the allow-list; no LAN, no other owner's sandboxes), with a 'clean' snapshot to reset to. Takes 2-5 minutes.",
 			obj({
 				distro: oneOf(["rocky9", "rocky10", "arch"]),
-				name: str({ description: "new VM name: 2-31 lower-case letters, digits or dashes; start sandboxes with sbx-" }),
+				name: str({ description: "new VM name: 3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash; start sandboxes with sbx-" }),
 				vcpus: int({ minimum: 1, maximum: 8 }), memory_gib: int({ minimum: 1, maximum: 32 }), disk_gib: int({ minimum: 10, maximum: 200 }),
 				owner: opt(str({ description: "ONLY in the main conversation (ops, the administrator): the owner to build it for (default ops). Any other conversation always builds for itself; naming another owner there is refused." })),
 			}), ({ distro, name, vcpus, memory_gib, disk_gib, owner }) => ({ distro, name, vcpus, memory_gib, disk_gib, ...(owner ? { owner } : {}) }), "policy", true),
