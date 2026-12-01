@@ -125,6 +125,17 @@ export function createUi(d: Deps) {
 		}
 		// ---- swap the code for a session cookie
 		if (req.method === "GET" && p === "/login") {
+			// On 127.0.0.1 (AGENT_URL may point there), send the code on to localhost BEFORE it is used (finding E070):
+			// the cookie set here would belong to 127.0.0.1, the "/" it redirects to is sent on to localhost (below),
+			// where that cookie does not exist, and the one-time code would already be spent. Only a base64url code is
+			// copied into the Location header; anything else goes to the plain login page.
+			if (/^127\.0\.0\.1(:\d+)?$/.test(String(req.headers.host ?? ""))) {
+				const raw = url.searchParams.get("code") ?? "";
+				const q = /^[A-Za-z0-9_-]{1,100}$/.test(raw) ? `?code=${raw}` : "";
+				res.writeHead(302, { location: `http://localhost:${String(req.headers.host).split(":")[1] ?? "8470"}/login${q}`, ...SECURITY_HEADERS });
+				res.end();
+				return true;
+			}
 			const code = url.searchParams.get("code") ?? "";
 			const exp = codes.get(code);
 			codes.delete(code);
@@ -272,29 +283,41 @@ export function createUi(d: Deps) {
 			req.on("close", () => { closed = true; clearInterval(ping); watch?.stop().catch(() => {}); });
 			res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive", ...SECURITY_HEADERS });
 			const event = (type: string, data: unknown) => res.write(`event: ${type}\ndata: ${scrubAll(JSON.stringify(data))}\n\n`);
-			// Backlog: the NEWEST 200 entries after `after`, sent oldest first. If there were more, a "gap" event
-			// tells the page that earlier entries were not loaded (long conversations open on the latest messages).
-			const BACKLOG = 200;
-			const page: any = await conv.entries({ order: "descending", ...(last ? { minEntryId: last + 1 } : {}) }, BACKLOG, undefined, context);
-			const items = [...page.items].reverse();
-			if (items.length === BACKLOG) event("gap", { before: items[0].id });
-			if (items.length) { event("entries", items.map(d.simplify)); last = items.at(-1).id; }
-			if (closed) return true;
-			watch = await conv.watch(context);
-			if (closed) { watch.stop().catch(() => {}); return true; }
-			let lastLive = "";
-			const onValue = (value: any) => {
-				const fresh = (value?.entries ?? []).filter((e: any) => typeof e?.id === "number" && e.id > last);
-				if (fresh.length) { event("entries", fresh.map(d.simplify)); last = fresh.at(-1).id; }
-				const live = JSON.stringify(liveSummary(value?.docs?.["pi.live"]));
-				if (live !== lastLive) { lastLive = live; res.write(`event: live\ndata: ${scrubAll(live)}\n\n`); }
-			};
-			onValue(watch.value);
-			watch.start(async (call: any) => {
-				if (call.kind !== "value") return;
-				onValue(call.value);
-			});
-			ping = setInterval(() => res.write(": ping\n\n"), 20_000);
+			// Everything below runs AFTER the 200 event-stream headers are sent, so a throw must not leave this route:
+			// main.ts's catch-all would call writeHead again, which throws ERR_HTTP_HEADERS_SENT inside its catch, and the
+			// unhandled rejection ends the agent process (finding E071; a storage or library error in conv.entries() or
+			// conv.watch() is enough). Instead the stream is ended here; the page's EventSource reconnects by itself.
+			try {
+				// Backlog: the NEWEST 200 entries after `after`, sent oldest first. If there were more, a "gap" event
+				// tells the page that earlier entries were not loaded (long conversations open on the latest messages).
+				const BACKLOG = 200;
+				const page: any = await conv.entries({ order: "descending", ...(last ? { minEntryId: last + 1 } : {}) }, BACKLOG, undefined, context);
+				const items = [...page.items].reverse();
+				if (items.length === BACKLOG) event("gap", { before: items[0].id });
+				if (items.length) { event("entries", items.map(d.simplify)); last = items.at(-1).id; }
+				if (closed) return true;
+				watch = await conv.watch(context);
+				if (closed) { watch.stop().catch(() => {}); return true; }
+				let lastLive = "";
+				const onValue = (value: any) => {
+					const fresh = (value?.entries ?? []).filter((e: any) => typeof e?.id === "number" && e.id > last);
+					if (fresh.length) { event("entries", fresh.map(d.simplify)); last = fresh.at(-1).id; }
+					const live = JSON.stringify(liveSummary(value?.docs?.["pi.live"]));
+					if (live !== lastLive) { lastLive = live; res.write(`event: live\ndata: ${scrubAll(live)}\n\n`); }
+				};
+				onValue(watch.value);
+				watch.start(async (call: any) => {
+					if (call.kind !== "value") return;
+					onValue(call.value);
+				});
+				ping = setInterval(() => res.write(": ping\n\n"), 20_000);
+			} catch (e: any) {
+				d.log(`ui: stream ${m[1]} failed after its headers were sent: ${String(e?.message ?? e).slice(0, 200)}`);
+				closed = true; clearInterval(ping); watch?.stop().catch(() => {});
+				// The page's EventSource reconnects by itself after a few seconds; ask it to wait 30 s, so a lasting storage
+				// error costs one log line and one entries() call per tab every 30 s, not every ~3 s (review finding 5).
+				res.end("retry: 30000\n\n");
+			}
 			return true;
 		}
 		return false;

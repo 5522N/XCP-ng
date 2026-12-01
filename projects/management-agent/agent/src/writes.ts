@@ -38,6 +38,11 @@ const POLL_JOB_MS = 15_000;     // how often a parked call looks at a running bu
 const POLL_PENDING_MS = 60_000; // only after an early wake with the plan still pending (should not happen)
 const LOCK_RETRY_MS = 60_000;   // an approved plan waiting for the operation lock retries this often…
 const LOCK_RETRIES = 30;        // …for about half an hour, then gives up (the plan stays approved, unrun)
+const JOB_MAX_POLLS = 960;      // a job still "executing" after this many polls (4 h at POLL_JOB_MS; the longest job, a
+                                // patch, takes up to an hour) is handed back: the call stops waiting (finding E073)
+/** The deny reason of a triage contain that policy did not allow (E072, E074): it says the withdrawal was automatic,
+ *  because the owner's list and a rerun of the tool call both show it. */
+const TRIAGE_CONTAIN_WITHDRAWN = "withdrawn automatically: the unattended triage conversation does not wait for the owner's approval";
 
 /** Resolves the owner a conversation acts for (its name; "ops" for the root), or undefined when it has no usable name.
  *  Per-owner isolation (PHASE7.md): sandbox tools act only for this owner, whatever the model asks. */
@@ -65,7 +70,15 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				}
 				return react(after, false, undefined, api, context);
 			}
-			case "executing": return sleep(POLL_JOB_MS, "job");
+			case "executing": {
+				// Count the polls of a running job, so a plan the broker never settles cannot park this call (and its
+				// conversation) for ever (finding E073). Only the "job" phase counts: the lock retries of "approved" have
+				// their own limit. Giving up does not touch the plan: the job runs on and the broker still settles it.
+				const polls = cp?.phase === "job" ? (cp.tries ?? 0) + 1 : 1;
+				if (polls > JOB_MAX_POLLS)
+					return text(`Still running after about ${Math.round(JOB_MAX_POLLS * POLL_JOB_MS / 3_600_000)} hours: ${plan.summary} (plan ${plan.id} is still executing at the broker). It has not been cancelled or stopped; this call only stops waiting for it. Do not retry it; tell the owner, who can check the job log and the operations log.`, true);
+				return sleep(POLL_JOB_MS, "job", polls);
+			}
 			case "done": {
 				const job = plan.job ? await brokerGet(cfg, `plans/${plan.id}/job?lines=15`, api.signal).catch(() => undefined) as any : undefined;
 				return text(`Done: ${plan.summary}. Approved by ${plan.decision?.by ?? "the owner"}.${job?.output ? `\nLast lines of the job log:\n${tail(job.output)}` : plan.result !== undefined ? `\nXO answered: ${JSON.stringify(plan.result).slice(0, 300)}` : ""}`);
@@ -75,7 +88,12 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				const job = plan.job ? await brokerGet(cfg, `plans/${plan.id}/job?lines=25`, api.signal).catch(() => undefined) as any : undefined;
 				return text(`${plan.status === "failed" ? "FAILED" : "INTERRUPTED (the job's process vanished)"}: ${plan.summary}. ${job?.output ? `Last lines of the job log:\n${tail(job.output, 25)}` : JSON.stringify(plan.result ?? {}).slice(0, 400)}\nPlan ${plan.id}; the operations log has the details. Do not retry without asking the owner.`, true);
 			}
-			case "denied": return text(`The owner DENIED this: ${plan.summary}${plan.decision?.reason ? ` (reason: ${plan.decision.reason})` : ""}. Nothing was changed. Do not propose it again unless asked.`, true);
+			case "denied":
+				// A plan this code withdrew itself (a triage contain left pending, TRIAGE_CONTAIN_WITHDRAWN) is found denied
+				// when the call reruns after a crash: say so, rather than attributing it to the owner (review finding 4).
+				if (String(plan.decision?.reason ?? "").startsWith(TRIAGE_CONTAIN_WITHDRAWN))
+					return text(`Refused: this emergency stop needed the owner, so the request was withdrawn automatically (the triage conversation does not wait for the owner): ${plan.summary}. Nothing was changed. Put the recommended stop, with its evidence, in your report.`, true);
+				return text(`The owner DENIED this: ${plan.summary}${plan.decision?.reason ? ` (reason: ${plan.decision.reason})` : ""}. Nothing was changed. Do not propose it again unless asked.`, true);
 			case "expired": return text(plan.lapsed
 				? `The owner approved this, but it did not start within the run window, so the approval lapsed: ${plan.summary}. Nothing was changed; ask the owner before proposing it again.`
 				: `Nobody approved this in time, so it expired: ${plan.summary}. Nothing was changed.`, true);
@@ -88,7 +106,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 	const GATE_TEXT = {
 		owner: "NEEDS THE OWNER'S APPROVAL: the call waits until the owner approves (Touch ID) or denies it in the console, or the request expires; then it runs and reports. Only call this when the owner asked for exactly this change.",
 		policy: "Runs at once when inside the sandbox quota (no approval needed); over the quota it waits for the owner's Touch ID like other changes.",
-		contain: "Runs AT ONCE (no approval) for a sandbox this conversation may act on, or when the broker's guard currently has a finding for that VM; otherwise it waits for the owner's Touch ID. Only the owner can release a contained VM.",
+		contain: "Runs AT ONCE (no approval) for a sandbox this conversation may act on, or when the broker's guard currently has a finding for that VM; otherwise it waits for the owner's Touch ID (in the triage conversation it is withdrawn and refused instead: recommend the stop in the report). Only the owner can release a contained VM.",
 	};
 	const change = (name: string, description: string, parameters: any, toBroker: (a: any) => Record<string, unknown> = (a) => a, gate: keyof typeof GATE_TEXT = "owner", sandbox = false) =>
 		defineTool({
@@ -98,7 +116,9 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				const cp = api.checkpoint as Checkpoint | undefined;
 				if (!cp) {
 					// The "triage" conversation investigates alerts unattended (PHASE8.md 8a): it reports and recommends, and
-					// asks for no changes, except an emergency stop, which the broker allows only on a guard finding.
+					// asks for no changes, except an emergency stop that the broker allows AT ONCE (a sandbox, or a VM with a
+					// current guard finding). The broker does not refuse other contains: it makes a pending owner plan, which
+					// is withdrawn below (findings E072, E074).
 					if (name !== "vm_contain" && (await opts.ownerOf(api.conversationId)) === "triage")
 						return text("Refused: the triage conversation does not request changes. Put the recommended change in your report; the routine fixes run by themselves (autopilot) and the owner decides the rest.", true);
 					let plan: any;
@@ -107,6 +127,15 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 					if (sandbox && !asOwner) return text("Refused: this conversation has no owner name usable for sandboxes (lower-case letters, digits, dashes, starting with a letter). Nothing was changed.", true);
 					try { plan = await brokerPost(cfg, "plans", { verb: name, args: toBroker(args), ...(asOwner ? { as_owner: asOwner } : {}), key: planKey(Number(api.taskId)), ttl_s: opts.ttlS }, api.signal); }
 					catch (e: any) { return text(`Refused before asking the owner: ${e.message}. Nothing was changed.`, true); }
+					// A triage contain that comes back PENDING (no policy allowed it) must not wait for the owner: the call would
+					// park until the plan expires (24 h by default), the triage conversation would stay busy so every later
+					// investigation queues behind it and is reported as "did not finish", and an emergency request from an
+					// unattended model would sit in the owner's list. So the plan is denied at once with a fixed reason (a rerun
+					// of this call then finds it denied and reports that reason) and the model is told to recommend the stop.
+					if (name === "vm_contain" && asOwner === "triage" && plan?.status === "pending") {
+						const withdrawn = await brokerPost(cfg, `plans/${plan.id}/deny`, { reason: TRIAGE_CONTAIN_WITHDRAWN }, api.signal).then(() => true, () => false);
+						return text(`Refused: the broker did not allow an immediate emergency stop of this VM (it needs the owner), and the triage conversation does not wait for the owner. ${withdrawn ? "The request was withdrawn automatically" : `Withdrawing the request failed, so plan ${plan.id} may still be listed for the owner`}. Nothing was changed. Put the recommended stop, with its evidence, in your report; the owner can stop the VM from the console.`, true);
+					}
 					return react(plan, plan.status === "pending", undefined, api, context);
 				}
 				const plan = await brokerGet(cfg, `plans/${cp.plan_id}`, api.signal);
