@@ -341,10 +341,13 @@ function triagePlan(items: any[], st: TriageState, now: number) {
 	// stamped one. Only when that item has been trimmed from the feed (it keeps 300) does the time cursor decide:
 	// ">=", not ">", because all events of one duty run carry the same stamp. Alerts already investigated are
 	// recognised by their text in `seen` (as before, the same text is not investigated twice within 6 hours).
+	// With no cursor at all (a first start, or a state file written before the cursor existed, whose lastAt is the stamp
+	// of the last alert it took) the comparison stays ">", as before: ">=" would take that alert again once its seen
+	// entry had expired.
 	const c = st.cursor;
 	let from = -1;
 	if (c) for (let k = items.length - 1; k >= 0; k--) if (items[k]?.at === c.at && items[k]?.duty === c.duty && items[k]?.text === c.text) { from = k; break; }
-	const scan = from >= 0 ? items.slice(from + 1) : items.filter((i) => typeof i?.at === "string" && i.at >= st.lastAt);
+	const scan = from >= 0 ? items.slice(from + 1) : items.filter((i) => typeof i?.at === "string" && (c ? i.at >= st.lastAt : i.at > st.lastAt));
 	const fresh = scan.filter((i) => typeof i?.at === "string" && i.duty !== "triage" && i.level === "alert");
 	const todo: any[] = [];
 	const left: any[] = [];
