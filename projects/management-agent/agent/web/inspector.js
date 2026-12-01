@@ -31,11 +31,21 @@ const table = (cols, rows, cls = "") => h("table", { class: `table compact-table
 	h("tbody", {}, rows.map((r) => h("tr", {}, cols.map((c) => { const v = c.get(r); return v instanceof Node ? h("td", { class: c.n ? "n" : null }, v) : h("td", { class: c.n ? "n num" : c.mono ? "mono" : null, title: c.title ? String(v ?? "") : null, text: v ?? "—" }); })))));
 const statusDot = (ok, text) => h("span", { class: `status ${ok === true ? "ok" : ok === false ? "fail" : "info"}`, text });
 
+/** Why a VM has no inventory figures (no entry, skipped, or unreachable with nothing collected before). */
+function noFigures(r) {
+	const inv = r.inv;
+	const text = !inv ? "No inventory for this VM yet: the broker collects every 6 h (sandboxes are left out)."
+		: inv.status === "skipped" ? `Not collected: ${inv.skipped_why ?? "skipped"}.${r.sandbox ? " Sandboxes trust only the sandbox key, so the inventory leaves them out." : ""}`
+		: `The last collection ${inv.status === "failed" ? "failed" : "could not reach the VM"}${inv.detail ? ` (${inv.detail})` : ""}, and there is no earlier good collection.`;
+	return h("div", { class: "callout note" }, h("span", { class: "label", text: inv?.status ?? "no inventory" }), h("div", { text }));
+}
+
 /** Plain-language list of what is wrong with a row (the overview's "attention" callout). */
 function issueLines(r) {
 	const out = [];
 	const inv = r.inv;
 	if (!inv) return ["No inventory for this VM yet (collected every 6 h; sandboxes are not collected)."];
+	if (inv.status === "skipped" && !r.eff) return [`No inventory figures: ${inv.skipped_why ?? "skipped"}.`];
 	if (r.issues.includes("unreachable")) out.push(`The last inventory ${inv.status === "failed" ? "failed" : "could not reach the VM"}${inv.detail ? `: ${inv.detail}` : ""}${r.fromLastOk ? ". The figures below are from the last good collection." : "."}`);
 	if (r.security > 0) out.push(`${plural(r.security, "security update")} waiting (${plural(r.pending ?? 0, "update")} in all).`);
 	if (r.rebootNeeded) out.push("A reboot is pending to finish an update.");
@@ -74,7 +84,7 @@ function tabOverview(r) {
 const MONTHLY_TEXT = { ok: "patched", failed: "FAILED", retried_ok: "failed, then patched on retry", news_wait: "held: waiting on Arch news", not_targeted: "not in the patch targets" };
 function tabPatch(r) {
 	const e = r.eff;
-	if (!e) return [hint(r.inv?.skipped_why ? `Not collected: ${r.inv.skipped_why}.` : "No inventory for this VM yet (collected every 6 h; sandboxes are not collected).")];
+	if (!e) return [noFigures(r)];
 	const p = e.patch ?? {}, w = e.windows;
 	const stat = (label, value, cls, sub) => h("div", { class: `stat mini-stat${cls ? ` ${cls}` : ""}` }, h("div", { class: "label muted", text: label }), h("div", { class: "value num", text: value }), sub ? h("div", { class: "delta", text: sub }) : null);
 	const list = (p.pending_list ?? []).slice().sort((a, b) => Number(b.security) - Number(a.security) || a.name.localeCompare(b.name));
@@ -85,9 +95,10 @@ function tabPatch(r) {
 			stat("pending", p.pending === null || p.pending === undefined ? "?" : String(p.pending)),
 			stat("security", p.security === null || p.security === undefined ? "?" : String(p.security), p.security > 0 ? "bad" : ""),
 			stat("reboot", p.reboot_needed === null || p.reboot_needed === undefined ? "?" : p.reboot_needed ? "needed" : "no", p.reboot_needed ? "warn" : ""),
-			stat("kernel", e.os?.kernel_current === null || e.os?.kernel_current === undefined ? "?" : e.os.kernel_current ? "current" : "behind", e.os?.kernel_current === false ? "warn" : "")),
+			r.kind === "windows" ? stat("build", e.os?.build ?? "?") // Windows has no separate kernel figure: show its build instead
+				: stat("kernel", e.os?.kernel_current === null || e.os?.kernel_current === undefined ? "?" : e.os.kernel_current ? "current" : "behind", e.os?.kernel_current === false ? "warn" : "")),
 		meta([
-			["manager", p.manager], ["kernel running", e.os?.kernel_running, "mono"], ["kernel installed", e.os?.kernel_installed, "mono"],
+			["manager", p.manager], r.kind === "windows" ? null : ["kernel running", e.os?.kernel_running, "mono"], r.kind === "windows" ? null : ["kernel installed", e.os?.kernel_installed, "mono"],
 			["last update", p.last_update ? `${fmtDate(p.last_update)} (${ago(p.last_update)})` : null],
 			["monthly run", p.monthly?.month ? `${p.monthly.month} · ${MONTHLY_TEXT[p.monthly.result] ?? p.monthly.result ?? "no result"}${p.monthly.detail ? ` · ${p.monthly.detail}` : ""}` : "no run this month yet", p.monthly?.result === "failed" ? "bad-text" : null],
 			["policy", { auto: "patched by the monthly run", "no-auto-patch": "no-auto-patch tag: left out of the monthly run", manual: "manual (patched by hand)", sandbox: "sandbox (not patched)" }[r.policy] ?? r.policy],
@@ -103,7 +114,7 @@ function tabPatch(r) {
 
 function tabProcesses(r) {
 	const e = r.eff;
-	if (!e) return [hint(r.inv?.skipped_why ? `Not collected: ${r.inv.skipped_why}.` : "No inventory for this VM yet.")];
+	if (!e) return [noFigures(r)];
 	const procCols = [{ label: "pid", get: (p) => p.pid, n: true }, { label: "user", get: (p) => p.user, mono: true }, { label: "cpu %", get: (p) => p.cpu, n: true }, { label: "mem %", get: (p) => p.mem, n: true }, { label: "time", get: (p) => p.etime, mono: true }, { label: "command", get: (p) => p.command, mono: true, title: true }];
 	const w = e.units?.watched ?? [];
 	const mem = e.memory;
@@ -222,7 +233,8 @@ function header(r) {
 		h("div", { class: "insp-facts mono", text: facts.join(" · ") }),
 		h("div", { class: "row tight insp-actions" },
 			h("button", { type: "button", class: "btn", text: "ask the agent", title: "Write a question about this VM in the chat", onclick: () => hooks.askAbout([r.name]) }),
-			h("button", { type: "button", class: "btn ghost", text: "refresh inventory", title: r.sandbox ? "Sandboxes are not inventoried (they trust only the sandbox key)" : "Collect this VM's inventory now (read-only)", disabled: r.sandbox ? true : null,
+			h("button", { type: "button", class: "btn ghost", text: "refresh inventory", disabled: r.sandbox || !r.running ? true : null,
+				title: r.sandbox ? "Sandboxes are not inventoried (they trust only the sandbox key)" : !r.running ? "Not running: the inventory skips it" : "Collect this VM's inventory now (read-only)",
 				onclick: (ev) => refreshInventory(r.name, ev.target, out) }),
 			out));
 }
@@ -306,7 +318,16 @@ export function refreshInspector() {
 	if (!insp.name) return;
 	const r = fleet.byName.get(insp.name);
 	const box = $("#inspector");
-	if (r) box.replaceChild(header(r), box.querySelector(".insp-head"));
+	if (r) {
+		// Rebuild the header (prev/next counts, facts) but keep the refresh outcome text and the keyboard focus.
+		const old = box.querySelector(".insp-head"), fresh = header(r);
+		const outOld = old.querySelector("#insp-out"), outNew = fresh.querySelector("#insp-out");
+		outNew.className = outOld.className; outNew.textContent = outOld.textContent;
+		const focusables = (el) => [...el.querySelectorAll("button, h2")];
+		const fi = focusables(old).indexOf(document.activeElement);
+		box.replaceChild(fresh, old);
+		if (fi >= 0) focusables(fresh)[fi]?.focus({ preventScroll: true });
+	}
 	if (insp.tab === "safety" && $("#insp-body input")?.value) return;
 	if (["overview", "patch", "processes", "safety"].includes(insp.tab) || !r) paintTab(true);
 }

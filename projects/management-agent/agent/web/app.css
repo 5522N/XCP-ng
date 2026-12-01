@@ -83,7 +83,9 @@ details.result pre { margin-top: var(--sp-2); max-height: 280px; font-size: 12px
 .tag.bad { border-color: var(--error); color: var(--error); }
 /* the approvals and watch tags are buttons (they jump somewhere): keep the tag look, not the browser's button fill */
 button.tag { background: transparent; cursor: pointer; font-family: var(--font-mono); }
-.top #status-tags { min-width: 0; overflow: hidden; flex-shrink: 1; }
+/* When the top bar is short of room the subtitle gives way first (it shrinks 100 times faster), then the status tags. */
+.top #status-tags { min-width: 0; overflow: hidden; flex: 0 1 auto; }
+.top > .label.muted { min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 100 auto; }
 .top .seg, .top .btn { flex: none; }
 .tag.warn { border-color: var(--warning); color: var(--warning); }
 
@@ -291,6 +293,7 @@ td[data-col="patch"] > .num + .mk, td[data-col="units"] > .num + .mk { margin-le
 .plain-list { margin: 0; padding-left: 1.2em; font-size: 12px; display: grid; gap: 2px; }
 .plain-list .mono, li.mono { font-family: var(--font-mono); }
 .perf { display: grid; gap: var(--sp-3); }
+.perf-row, .barline .num { font-family: var(--font-mono); }
 .perf-row { display: grid; grid-template-columns: 130px 110px 90px minmax(0, 1fr); gap: var(--sp-3); align-items: center; font-size: 12px; }
 .perf-track { position: relative; height: 8px; background: var(--surface-strong); }
 .perf-track .avg { position: absolute; inset: 0 auto 0 0; background: var(--ink-2); }

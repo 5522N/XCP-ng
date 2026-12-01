@@ -38,7 +38,11 @@ import { fleet } from "./model.js";
 // ---- conversations and the live stream -----------------------------------------------------------------------
 // newConvPoll: the interval that waits for a new conversation to exist (see the #new-conv handler); at most one runs.
 // retryMs: the delay before the stream is reopened after the server closed it (see connect()).
-const state = { conv: localStorage.getItem("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConvPoll: 0, retryMs: 3000 };
+// Storage can throw (blocked site data, some private windows): every read goes through lsGet, so the console still
+// starts, without its remembered settings.
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const state = { conv: lsGet("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConvPoll: 0, retryMs: 3000 };
 
 async function loadConversations() {
 	const map = await api("/api/conversations");
@@ -89,7 +93,7 @@ function renderLive(live) {
 
 function openConversation(name) {
 	clearInterval(state.newConvPoll); // opening any conversation ends the wait for a new one (E021)
-	state.conv = name; localStorage.setItem("vmh-conv", name);
+	state.conv = name; lsSet("vmh-conv", name);
 	state.seen.clear(); state.lastId = 0; state.retryMs = 3000;
 	$("#transcript").replaceChildren(); $("#conv-title").textContent = name;
 	state.stream?.close();
@@ -140,10 +144,10 @@ const RENDER = { fleet: renderFleet, network: renderNetwork, host: renderHost, b
 // A stored name that is not a tab (an old version's tab, or an inherited name such as "constructor") would leave
 // $("#tab-…") null and break the panel on every load until the storage entry is removed: fall back to the fleet (E083).
 // The old "map" tab became "network" in phase 9.
-const storedTab = localStorage.getItem("vmh-tab") === "map" ? "network" : localStorage.getItem("vmh-tab");
+const storedTab = lsGet("vmh-tab") === "map" ? "network" : lsGet("vmh-tab");
 let tab = oneOf(RENDER, storedTab) ? storedTab : "fleet";
 function showTab(name) {
-	tab = name; localStorage.setItem("vmh-tab", name);
+	tab = name; lsSet("vmh-tab", name);
 	$$(".tabs .nav-item[data-tab]").forEach((b) => { const on = b.dataset.tab === name; b.classList.toggle("active", on); b.setAttribute("aria-current", on ? "page" : "false"); });
 	$$(".tab-body").forEach((s) => { s.hidden = s.id !== `tab-${name}`; });
 	document.body.dataset.tab = name;
@@ -187,7 +191,7 @@ $("#new-conv").addEventListener("submit", async (ev) => {
 	if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) { $("#new-conv-name").setCustomValidity("lower-case letters, digits and dashes"); $("#new-conv-name").reportValidity(); return; }
 	$("#new-conv-name").value = "";
 	// A conversation is created by its first message; open it empty and let the first send create it.
-	state.conv = name; localStorage.setItem("vmh-conv", name); state.seen.clear(); state.lastId = 0; state.stream?.close();
+	state.conv = name; lsSet("vmh-conv", name); state.seen.clear(); state.lastId = 0; state.stream?.close();
 	// Forget the closed stream and its back-off: a reconnect timer still pending for it checks state.stream, and must
 	// not open a stream for this name before the first message has created it (review finding 1, E080).
 	state.stream = null; state.retryMs = 3000;
@@ -209,9 +213,9 @@ $("#new-conv-name").addEventListener("input", (ev) => ev.target.setCustomValidit
 $$(".tabs .nav-item[data-tab]").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
 // Density: the top bar's segmented control (kept in localStorage since phase 9; validated on load).
 const DENSITY = { compact: 1, default: 1 };
-function setDensity(d) { document.documentElement.dataset.density = d; $$(".top .seg-opt").forEach((o) => o.classList.toggle("active", o.dataset.density === d)); try { localStorage.setItem("vmh-density", d); } catch {} }
+function setDensity(d) { document.documentElement.dataset.density = d; $$(".top .seg-opt").forEach((o) => o.classList.toggle("active", o.dataset.density === d)); lsSet("vmh-density", d); }
 $$(".top .seg-opt").forEach((b) => b.addEventListener("click", () => setDensity(b.dataset.density)));
-$("#theme").addEventListener("click", () => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === "dark" ? "light" : "dark"; localStorage.setItem("vmh-theme", r.dataset.theme); });
+$("#theme").addEventListener("click", () => { const r = document.documentElement; r.dataset.theme = r.dataset.theme === "dark" ? "light" : "dark"; lsSet("vmh-theme", r.dataset.theme); });
 $("#logout").addEventListener("click", async () => { await fetch("/api/ui/logout", { method: "POST", headers: { "x-requested-with": "vmh000-ui" } }).catch(() => {}); location.href = "/"; });
 document.addEventListener("keydown", (ev) => {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
@@ -225,8 +229,8 @@ document.addEventListener("keydown", (ev) => {
 	if (k) showTab(k);
 });
 
-document.documentElement.dataset.theme = localStorage.getItem("vmh-theme") ?? "dark";
-{ const d = localStorage.getItem("vmh-density"); if (oneOf(DENSITY, d)) setDensity(d); }
+document.documentElement.dataset.theme = lsGet("vmh-theme") === "light" ? "light" : "dark";
+{ const d = lsGet("vmh-density"); if (oneOf(DENSITY, d)) setDensity(d); }
 initLayout();
 await loadConversations().catch(() => {});
 openConversation(state.conv);

@@ -107,7 +107,8 @@ const MONTHLY = { failed: ["m fail", "bad"], retried_ok: ["m retry", ""], news_w
 
 function patchCell(r) {
 	if (!r.inv) return [mk("—", "dim", "Not collected yet: the broker's inventory runs every 6 h")];
-	if (r.inv.status === "skipped" && !r.inv.last_ok) return [mk("skipped", "dim", r.inv.skipped_why ?? "skipped")];
+	if (r.inv.status === "skipped" && !r.eff) return [mk("skipped", "dim", r.inv.skipped_why ?? "skipped")];
+	if (!r.eff) return [mk("unreach", "bad", `Last inventory: ${r.inv.status}${r.inv.detail ? ` (${r.inv.detail})` : ""}; nothing collected before`)];
 	const out = [];
 	if (r.issues.includes("unreachable")) out.push(mk("unreach", "bad", `Last inventory: ${r.inv.status}${r.inv.detail ? ` (${r.inv.detail})` : ""}${r.fromLastOk ? "; showing the last good collection" : ""}`));
 	out.push(r.pending === null ? mk("?", "dim", "Could not tell how many updates are pending") : h("span", { class: `num${r.pending ? "" : " dim"}`, title: `${plural(r.pending, "update")} pending`, text: String(r.pending) }));
@@ -124,7 +125,7 @@ function unitsCell(r) {
 	if (r.watched.length) {
 		const ok = r.watched.length - r.watchedDown.length;
 		out.push(h("span", { class: `num${r.watchedDown.length ? " bad-text" : ""}`, title: r.watchedDown.length ? `Down: ${r.watchedDown.map((u) => `${u.unit} (${u.active}/${u.sub})`).join(", ")}` : "All watched units active", text: `${ok}/${r.watched.length}` }));
-	} else out.push(mk("—", "dim", r.inv ? "No watched units: the owner lists them in remediation.json (services / watch_units)" : "Not collected yet"));
+	} else out.push(mk("—", "dim", !r.inv ? "Not collected yet" : !r.eff ? `No figures: ${r.inv.skipped_why ?? r.inv.status}` : "No watched units: the owner lists them in remediation.json (services / watch_units)"));
 	if (r.failedUnits.length) out.push(mk(`f ${r.failedUnits.length}`, "bad", `Failed units: ${r.failedUnits.join(", ")}`));
 	return out;
 }
@@ -204,7 +205,7 @@ function buildSkeleton(body) {
 }
 function resetView() {
 	Object.assign(fv, DEFAULT_VIEW, { group: fv.group, sort: fv.sort, dir: fv.dir }); saveView();
-	const body = $("#tab-fleet"); ui.built = false; buildSkeleton(body); ui.rowEls.clear(); paint();
+	const body = $("#tab-fleet"); ui.built = false; buildSkeleton(body); ui.rowEls.clear(); paint(); $("#fleet-q").focus();
 }
 
 /** POST /api/inventory/refresh for one VM (name) or all (null); the outcome goes into `out` (409: one is running,
@@ -223,20 +224,25 @@ export async function refreshInventory(name, btn, out) {
 }
 
 // ---- painting (in place) -----------------------------------------------------------------------------------------
+/** The compliance strip. Built once, then updated IN PLACE (text, classes, aria-pressed), so a counter that has
+ *  keyboard focus keeps it across repaints and refreshes. */
 function paintStrip() {
 	const strip = $("#fleet-strip");
-	const counts = Object.fromEntries(Object.keys(ISSUES).map((k) => [k, fleet.rows.filter((r) => r.issues.includes(k)).length]));
-	const btns = Object.entries(ISSUES).map(([k, d]) => {
-		const tot = summaryTotal(k);
-		return h("button", { type: "button", class: `ctr${counts[k] ? (k === "stale" ? " warn" : " bad") : ""}${fv.issue === k ? " on" : ""}${k === "attention" ? " lead" : ""}`, "aria-pressed": fv.issue === k ? "true" : "false",
-			title: `${d.hint}${tot !== null && tot !== undefined ? ` (inventory total: ${tot})` : ""}. Click to ${fv.issue === k ? "clear the filter" : "show only these"}.`,
-			onclick: () => { fv.issue = fv.issue === k ? null : k; saveView(); paint(); } },
-		h("span", { class: "v num", text: String(counts[k]) }), h("span", { class: "l", text: d.label }));
-	});
-	const s = fleet.inventory?.summary;
-	btns.push(h("div", { class: "ctr-info" }, h("span", { class: "v num", text: `${fleet.rows.filter((r) => r.running).length}/${fleet.rows.length}` }), h("span", { class: "l", text: "running" }),
-		s ? h("span", { class: "l sub", text: `${s.patched_this_month}/${s.vms} patched this month${s.patch_failed ? ` · ${s.patch_failed} failed` : ""}` }) : null));
-	strip.replaceChildren(...btns);
+	if (!strip.childElementCount) {
+		strip.append(...Object.entries(ISSUES).map(([k, d]) => h("button", { type: "button", class: "ctr", "data-issue": k, "aria-pressed": "false",
+			onclick: () => { fv.issue = fv.issue === k ? null : k; saveView(); paint(); } }, h("span", { class: "v num" }), h("span", { class: "l", text: d.label }))),
+		h("div", { class: "ctr-info" }, h("span", { class: "v num" }), h("span", { class: "l", text: "running" }), h("span", { class: "l sub" })));
+	}
+	for (const b of strip.querySelectorAll(".ctr")) {
+		const k = b.dataset.issue, d = ISSUES[k], n = fleet.rows.filter((r) => r.issues.includes(k)).length, tot = summaryTotal(k), on = fv.issue === k;
+		b.className = `ctr${n ? (k === "stale" ? " warn" : " bad") : ""}${on ? " on" : ""}`;
+		b.setAttribute("aria-pressed", on ? "true" : "false");
+		b.title = `${d.hint}${tot !== null && tot !== undefined ? ` (inventory summary: ${tot})` : ""}. Click to ${on ? "clear the filter" : "show only these"}.`;
+		b.firstChild.textContent = String(n);
+	}
+	const s = fleet.inventory?.summary, info = strip.querySelector(".ctr-info");
+	info.firstChild.textContent = `${fleet.rows.filter((r) => r.running).length}/${fleet.rows.length}`;
+	info.lastChild.textContent = s ? `${s.patched_this_month}/${s.vms} patched this month${s.patch_failed ? ` · ${s.patch_failed} failed` : ""}` : "";
 }
 export function paint() {
 	if (!ui.built) return;
@@ -269,7 +275,7 @@ export function paint() {
 			want.push(el); order.push(r.name);
 		}
 	}
-	if (!want.some((el) => el.classList.contains("vrow"))) {
+	if (!groups.some((g) => g.rows.length)) {
 		const any = fleet.rows.length;
 		want.push(h("tr", { class: "empty" }, h("td", { colspan: String(nCols) }, any ? h("span", {}, "No VM matches the search and filters. ", h("button", { type: "button", class: "btn ghost", text: "reset filters", onclick: resetView })) : h("span", { class: "hint", text: "No VMs: Xen Orchestra returned an empty list." }))));
 	}
@@ -330,7 +336,8 @@ export function fleetKey(ev) {
 		case "ArrowUp": if (!inTable) return false; moveCursor(-1); return true;
 		case "Home": if (!inTable) return false; setCursor(ui.order[0], true); return true;
 		case "End": if (!inTable) return false; setCursor(ui.order.at(-1), true); return true;
-		case "Enter": if (!ui.cursor) return false; hooks.openInspector(ui.cursor); return true;
+		// Enter only from the table or the bare page: elsewhere it belongs to the focused element (a <summary>, a link).
+		case "Enter": if (!ui.cursor || !(inTable || ev.target === document.body)) return false; hooks.openInspector(ui.cursor); return true;
 		case "x": case " ": if (!ui.cursor || (ev.key === " " && !inTable)) return false; toggleSelect(ui.cursor); return true;
 		case "/": $("#fleet-q")?.focus(); $("#fleet-q")?.select(); return true;
 		default: return false;

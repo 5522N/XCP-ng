@@ -35,8 +35,10 @@ const tagVal = (tags, prefix) => tags.find((t) => t.startsWith(prefix))?.slice(p
 export function buildRow(v, inv) {
 	const tags = v.tags ?? [];
 	const sandbox = tags.includes("sandbox");
-	// The effective inventory: the latest entry when it holds data, else its last good collection.
-	const eff = inv ? (inv.status === "ok" || inv.status === "incomplete" || !inv.last_ok ? inv : inv.last_ok) : null;
+	// The effective inventory: the latest entry when it holds data (ok, incomplete), else its last good collection, else
+	// null (skipped, unreachable or failed with nothing collected before: there are no figures to show, and the readers
+	// say why from inv.status / skipped_why / detail instead of showing "?" everywhere).
+	const eff = !inv ? null : inv.status === "ok" || inv.status === "incomplete" ? inv : inv.last_ok ?? null;
 	const fromLastOk = Boolean(inv && eff && eff !== inv);
 	const kind = inv?.kind ?? (/windows/i.test(`${v.os ?? ""} ${tagVal(tags, "os:") ?? ""}`) ? "windows" : "linux");
 	const policy = inv?.policy ?? (sandbox ? "sandbox" : tags.includes("no-auto-patch") ? "no-auto-patch" : "auto");

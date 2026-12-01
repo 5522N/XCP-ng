@@ -21,17 +21,23 @@ import { fileURLToPath } from "node:url";
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
 const OUT = process.argv[2] ?? "/private/tmp/claude-501/-Users-zombie-pilot-Development-AI-xcp-ng-manager/1a8d3ddd-7079-49be-84db-73db75c1b8ed/scratchpad/ui-mockup.html";
-const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["layout", WEB], ["app", WEB]];
+const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["layout", WEB], ["app", WEB]];
 
+// Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
+// is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops
+// the whole page).
+const EXPORTS = new Map();
 function transform(name, src) {
 	const exportsList = [];
 	let out = src.replace(/^import\s*\{([^}]*)\}\s*from\s*"\.\/([a-z-]+)\.js";\s*$/gm, (_m, names, mod) => {
-		if (!ORDER.some(([n]) => n === mod)) throw new Error(`${name}: imports unknown module ${mod}`);
+		if (!EXPORTS.has(mod)) throw new Error(`${name}: imports ${mod}, which is unknown or comes later in ORDER`);
+		for (const n of names.split(",").map((x) => x.trim().split(/\s+as\s+/)[0]).filter(Boolean)) if (!EXPORTS.get(mod).includes(n)) throw new Error(`${name}: imports ${n} from ${mod}, which does not export it`);
 		return `const {${names.replace(/\s+as\s+/g, ": ")}} = __m[${JSON.stringify(mod)}];`;
 	});
 	out = out.replace(/^export\s+((?:async\s+)?function\*?\s+([A-Za-z_$][\w$]*)|(?:const|let|class)\s+([A-Za-z_$][\w$]*))/gm, (_m, decl, fn, other) => { exportsList.push(fn ?? other); return decl; });
 	if (/^\s*(import|export)\b/m.test(out)) throw new Error(`${name}: an import/export form this bundler does not handle is left`);
-	const asyncBody = /^await\s|^\{[^\n]*\bawait\b|^[^\n/]*\bawait\s+(loadConversations|import)/m.test(out) || name === "app";
+	EXPORTS.set(name, exportsList);
+	const asyncBody = name === "app"; // the only module with top-level await
 	return `// ---- ${name}.js ----\n__m[${JSON.stringify(name)}] = ${asyncBody ? "await (async" : "("} () => {\n${out}\nreturn { ${exportsList.join(", ")} };\n})();\n`;
 }
 
