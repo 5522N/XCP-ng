@@ -10,7 +10,12 @@
 //            run, report on failure; job "XO config + pool metadata (local)" at 00:30, 14 kept. The xo VM
 //            itself is not in the VM job (it would back up its own backup disk); its configuration is
 //            covered by the metadata job and it can be rebuilt from xo-vm/.
-//   run      { job: "vm" | "metadata" } run that job's schedule now and wait for it to finish
+//            setup does NOT change a job that already exists (E140, 2026-12-01): it compares the VM job's VM selection,
+//            schedule (cron, time zone) and retention with the wanted ones and lists every difference in "drift", then
+//            exits with status 3, so a guest added to SITE_GUESTS later is reported instead of silently left out.
+//            Bringing the job in line (backupNg.editJob) is left to the owner: its parameters were not verified here.
+//   run      { job: "vm" | "metadata" } run that job's schedule now and wait for it to finish (up to 1 h); exits 3
+//            with status "still running after 1 h" if it has not finished, and fails clearly if setup was not run
 //   list     backups on the remote, per VM
 //   restore  { vmUuid } restore that VM's newest backup to Local storage as "[restore test] <name>"
 //            with the tag "restore-test" and fresh MAC addresses; does NOT start it (the caller removes
@@ -82,12 +87,35 @@ if (cfg.action === 'setup') {
     })
     mdJob = await findJob('md', MDJOB)
   }
-  out({ remote: remote.id, remoteTest: test, vmJob: vmJob.id, vmSchedule: (await scheduleOf(vmJob.id))?.id,
-        mdJob: mdJob.id, mdSchedule: (await scheduleOf(mdJob.id))?.id, vms })
+  // Drift of an existing VM job from what this setup would create (E140). Read-only: nothing is edited.
+  const vmSchedule = await scheduleOf(vmJob.id)
+  const drift = []
+  const sel = vmJob.vms?.id
+  const have = (typeof sel === 'string' ? [sel] : Array.isArray(sel?.__or) ? sel.__or : []).slice().sort()
+  const want = vms.slice().sort()
+  if (JSON.stringify(have) !== JSON.stringify(want)) {
+    const name = id => all.find(o => o.id === id)?.name_label ?? id
+    drift.push({ field: 'vms', job: have.map(name), wanted: want.map(name),
+      missing: want.filter(v => !have.includes(v)).map(name), extra: have.filter(v => !want.includes(v)).map(name) })
+  }
+  if (!vmSchedule) drift.push({ field: 'schedule', job: null, wanted: '0 1 * * * ' + TZ })
+  else if (vmSchedule.cron !== '0 1 * * *' || vmSchedule.timezone !== TZ)
+    drift.push({ field: 'schedule', job: `${vmSchedule.cron} ${vmSchedule.timezone}`, wanted: '0 1 * * * ' + TZ })
+  const retention = vmSchedule ? vmJob.settings?.[vmSchedule.id]?.exportRetention : undefined
+  if (retention !== 7) drift.push({ field: 'exportRetention', job: retention ?? null, wanted: 7 })
+  out({ remote: remote.id, remoteTest: test, vmJob: vmJob.id, vmSchedule: vmSchedule?.id,
+        mdJob: mdJob.id, mdSchedule: (await scheduleOf(mdJob.id))?.id, vms, drift })
+  if (drift.length) {
+    console.error(`setup: the existing job "${VMJOB}" differs from the wanted one (see "drift"); it was NOT changed`)
+    await xo.close()
+    process.exit(3)
+  }
 } else if (cfg.action === 'run') {
   const [kind, name] = cfg.job === 'vm' ? ['vm', VMJOB] : ['md', MDJOB]
   const job = await findJob(kind, name)
+  if (!job) throw new Error(`no backup job "${name}": run setup first`)
   const schedule = await scheduleOf(job.id)
+  if (!schedule) throw new Error(`the backup job "${name}" has no schedule: run setup first`)
   const t0 = Date.now()
   await call(kind === 'vm' ? 'backupNg.runJob' : 'metadataBackup.runJob', { id: job.id, schedule: schedule.id })
   // runJob may return before the work ends: wait for this run's log to finish.
@@ -97,6 +125,12 @@ if (cfg.action === 'setup') {
     log = logs.filter(l => l.jobId === job.id && l.start >= t0 - 5000).sort((a, b) => b.start - a.start)[0]
     if (log && log.end !== undefined) break
     await new Promise(r => setTimeout(r, 5000))
+  }
+  // The wait ended without the run finishing (E140): say so and fail, never report a running job as a result.
+  if (!log || log.end === undefined) {
+    out({ job: name, status: 'still running after 1 h', started: log ? new Date(log.start).toISOString() : null })
+    await xo.close()
+    process.exit(3)
   }
   const tasks = (log?.tasks ?? []).map(t => ({ data: t.data?.id ?? t.data?.type, status: t.status,
     message: t.result?.message, size: t.tasks?.flatMap(x => x.tasks ?? []).reduce((s, x) => s + (x.result?.size ?? 0), 0) }))
