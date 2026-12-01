@@ -444,11 +444,12 @@ export function createScene(THREE, mount, hooks) {
 		for (const [k, f] of flows) if (!seen.has(k)) { G.flows.remove(f.line); f.line.geometry.dispose(); if (f.arrows) G.flows.remove(f.arrows); dropPicks(k); objects.delete(k); flows.delete(k); }
 		syncArrows();
 	}
-	/** Reduced motion: each active flow gets static arrowheads along its path instead of particles. */
+	/** Reduced motion: every drawn flow path gets static arrowheads (its direction) instead of particles; an active flow's
+	 *  line is the brighter one, so "running now" still reads without motion. */
 	function syncArrows() {
 		const still = hooks.reducedMotion();
 		for (const f of flows.values()) {
-			const want = still && f.def.active && f.def.showLine !== false;
+			const want = still && f.def.showLine !== false;
 			if (want && !f.arrows) {
 				f.arrows = new THREE.Group();
 				const n = Math.max(1, Math.min(5, Math.round(f.len / 5)));
@@ -520,11 +521,12 @@ export function createScene(THREE, mount, hooks) {
 		kick();
 	}
 	const clampGoal = () => { goal.phi = Math.min(1.42, Math.max(0.18, goal.phi)); goal.radius = Math.min(320, Math.max(6, goal.radius)); };
-	function orbit(dx, dy) { goal.theta -= dx; goal.phi -= dy; clampGoal(); kick(); }
-	function zoom(f) { goal.radius *= f; clampGoal(); kick(); }
+	// Every camera move counts as interaction: the loop runs at full rate while the owner moves (keys included).
+	function orbit(dx, dy) { goal.theta -= dx; goal.phi -= dy; clampGoal(); lastInteract = performance.now(); kick(); }
+	function zoom(f) { goal.radius *= f; clampGoal(); lastInteract = performance.now(); kick(); }
 	function pan(dx, dy) { // screen-space pan, scaled to the distance
 		const s = goal.radius * 0.0016, right = new V3(Math.cos(cam.theta), 0, -Math.sin(cam.theta)), fwd = new V3(-Math.sin(cam.theta), 0, -Math.cos(cam.theta));
-		goal.target.addScaledVector(right, -dx * s).addScaledVector(fwd, dy * s); kick();
+		goal.target.addScaledVector(right, -dx * s).addScaledVector(fwd, dy * s); lastInteract = performance.now(); kick();
 	}
 	function stepCamera(dt) {
 		const still = hooks.reducedMotion(), k = still ? 1 : 1 - Math.exp(-dt * 9);
@@ -637,7 +639,9 @@ export function createScene(THREE, mount, hooks) {
 				if (moved) { if (still) r.g.position.set(p.x, 0, p.z); else { r.from = r.g.position.clone(); r.t0 = now; } }
 				if (r.st?.sig !== s.sig) {
 					const worse = s.issue && s.issue !== r.st?.issue, off = r.st?.power === "Running" && s.power !== "Running";
-					if (!still) ring(p.x, p.z, 0.5, 2.6, 1600, worse ? "error" : off ? "warning" : "info");
+					// A pulse only for a change of power or issue; load figures (cpu, memory) just reshape the block quietly.
+					const real = r.st?.power !== s.power || r.st?.issue !== s.issue;
+					if (!still && real) ring(p.x, p.z, 0.5, 2.6, 1600, worse ? "error" : off ? "warning" : "info");
 					r.st = s; styleVm(r);
 				}
 				r.p = p;

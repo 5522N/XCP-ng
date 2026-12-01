@@ -112,7 +112,7 @@ function mount() {
 		h("div", { class: "grow" }),
 		btn("s3-reset", "reset view", "Frame the whole environment again (0)", () => S.gfx?.resetView()),
 		btn("s3-labels-btn", `labels · ${S.labelMode}`, "Labels: auto (by zoom), all, or off", () => { S.labelMode = { auto: "all", all: "off", off: "auto" }[S.labelMode]; savePref("vmh-3d-labels", S.labelMode); $("#s3-labels-btn").textContent = `labels · ${S.labelMode}`; S.gfx?.kick(); }),
-		btn("s3-motion", `motion · ${S.motion ? "on" : "off"}`, "Particles and animation (also off when the system asks for reduced motion)", () => { S.motion = !S.motion; savePref("vmh-3d-motion", S.motion); motionChanged(); }),
+		btn("s3-motion", motionText(), "Particles and animation (also off when the system asks for reduced motion)", () => { S.motion = !S.motion; savePref("vmh-3d-motion", S.motion); motionChanged(); }),
 		btn("s3-legend-btn", "legend", "Show or hide the legend", () => { S.legend = !S.legend; savePref("vmh-3d-legend", S.legend); $("#s3-legend").hidden = !S.legend; $("#s3-legend-btn").setAttribute("aria-pressed", String(S.legend)); }));
 	const legend = h("div", { class: "s3-legend", id: "s3-legend", hidden: !S.legend, "aria-label": "Legend" },
 		h("div", { class: "label muted", text: "markers" }),
@@ -133,7 +133,8 @@ function mount() {
 	document.addEventListener("visibilitychange", syncRunning);
 	mq?.addEventListener?.("change", motionChanged);
 }
-function motionChanged() { $("#s3-motion").textContent = `motion · ${S.motion ? "on" : "off"}`; S.gfx?.reducedChanged(); syncRunning(); }
+const motionText = () => (mq?.matches ? "motion · off (system)" : `motion · ${S.motion ? "on" : "off"}`);
+function motionChanged() { $("#s3-motion").textContent = motionText(); S.gfx?.reducedChanged(); syncRunning(); }
 const visible = () => document.body.dataset.tab === "3d" && !document.hidden;
 function syncRunning() {
 	if (!S.gfx) return;
@@ -286,7 +287,7 @@ function announce(states) {
 function describe(L) {
 	const rows = fleet.rows, run = rows.filter((r) => r.running).length, halted = rows.filter((r) => r.power === "Halted").length, other = rows.length - run - halted;
 	const attn = rows.filter((r) => primaryIssue(r) && primaryIssue(r) !== "stale");
-	const lanes = L.lanes.map((l) => `${l.name} (${l.kind}, ${plural(l.count, "VM")})`).join(", ");
+	const lanes = L.lanes.map((l) => `${l.name} (${l.kind}, ${plural(l.attached, "VM")})`).join(", ");
 	const fl = [...S.flows.values()].filter((f) => f.active && f.kind !== "net");
 	const kinds = [...new Set(fl.map((f) => FLOWS[f.kind].title))];
 	const host = S.data.host;
@@ -336,7 +337,7 @@ function syncLabels(L, states) {
 	want.push(labelFor("sr", `storage${sr ? ` · ${Math.round(sr.physical_used_pct)} %` : ""}`, "comp small", `Storage repository ${sr?.name ?? ""}${sr ? `: ${sr.physical_used_pct} % physically used` : ""}`));
 	want.push(labelFor("backups", `backups${cs.backup === "running" ? " · running" : cs.backup === "fail" ? " · failed" : ""}`, `comp small ${cs.backup === "fail" ? "bad" : ""}`, `Backups: last run ${cs.backup ?? "unknown"}`));
 	for (const l of L.lanes) {
-		want.push(labelFor(l.key, `${l.name}\u0000${l.kind}${l.bridge ? ` · ${l.bridge}` : ""}`, `lane ${l.sandbox ? "sbx" : ""}`, `Network ${l.name}, ${l.kind}${l.bridge ? `, bridge ${l.bridge}` : ""}, ${plural(l.count, "VM")}`));
+		want.push(labelFor(l.key, `${l.name}\u0000${l.kind}${l.bridge ? ` · ${l.bridge}` : ""}`, `lane ${l.sandbox ? "sbx" : ""}`, `Network ${l.name}, ${l.kind}${l.bridge ? `, bridge ${l.bridge}` : ""}, ${plural(l.attached, "VM")}`));
 		for (const p of L.vms.filter((v) => v.lane === l.key)) { // a gateway counts under its primary lane
 			const r = fleet.byName.get(p.key), s = states.get(p.key);
 			if (!r || want.includes(S.labels.get(p.key))) continue;

@@ -60,7 +60,9 @@ async function click(x, y) { for (const type of ["mousePressed", "mouseReleased"
 async function shot(name) { const r = await send("Page.captureScreenshot", { format: "png" }); const f = join(SHOTS, `scene3d-${name}.png`); writeFileSync(f, Buffer.from(r.result.data, "base64")); console.log(`     screenshot ${f}`); }
 await send("Runtime.enable"); await send("Log.enable"); await send("Page.enable"); await send("Network.enable");
 await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
-async function go(url, settle = 3500) { await send("Page.navigate", { url }); await wait(settle); }
+// A hash-only change is a same-document navigation (no reload): a query string that changes every time forces a real load.
+let loads = 0;
+async function go(url, settle = 3500) { const u = url.startsWith("file:") ? url.replace("#", `?load=${++loads}#`) : url; await send("Page.navigate", { url: u }); await wait(settle); }
 const stats = async () => JSON.parse((await ev(`document.querySelector("#s3-stage")?.dataset.stats ?? "null"`)) ?? "null");
 const cardTitle = () => ev(`document.querySelector("#s3-card:not([hidden]) #s3-card-title")?.textContent ?? null`);
 
@@ -115,6 +117,13 @@ await go(`${base}#theme=light&tab=3d&w=860`, 4500); await shot("light-normal");
 // A theme switch recolours in place (no reload): the scene keeps running.
 await ev(`document.querySelector("#theme").click(), true`); await wait(800);
 check("theme switch keeps the scene", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden`)) === true);
+// Battery: on another tab the loop stops (the stats, refreshed once a second while drawing, stay the same), and resumes.
+await ev(`document.activeElement?.blur(), true`);
+await key("f"); await wait(1500);
+const hid1 = await ev(`document.querySelector("#s3-stage").dataset.stats`); await wait(2500);
+check("another tab on show: the 3D loop is stopped", (await ev(`document.querySelector("#s3-stage").dataset.stats`)) === hid1);
+await key("e"); await wait(2500);
+check("back on the 3D tab: it draws again", (await ev(`document.querySelector("#s3-stage").dataset.stats`)) !== hid1);
 
 // Live updates from the simulation (it starts when the 3D tab opens): a sandbox appears at 40 s, ci-runner-03 halts at 20 s.
 await go(`${base}#theme=dark&tab=3d&focus=1`, 3000);

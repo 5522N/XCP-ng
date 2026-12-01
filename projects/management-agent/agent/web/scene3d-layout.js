@@ -106,7 +106,8 @@ export function layoutScene({ rows = [], networks = [] }) {
 		}
 		const n = l.members.length, nRows = rowsOf(n), perRow = perRowOf(n);
 		const lane = { key: l.key, uuid: l.uuid, name: l.name, kind: l.kind, bridge: l.bridge, pifs: l.pifs, sandbox: l.kind === "sandbox", z, rows: nRows, x0: -halfW, x1: halfW,
-			uplink: l.kind === "management" || l.kind === "external", count: n };
+			uplink: l.kind === "management" || l.kind === "external", count: n,
+			attached: vmInfo.filter((v) => v.laneList.includes(l) || (l === none && v.primary === none)).length }; // count: VMs placed on it; attached: every VM with a NIC on it
 		out.lanes.push(lane);
 		if (l.kind !== "sandbox") lastOwnerLaneZ = z;
 		const members = l.members.slice().sort((a, b) => a.r.name.localeCompare(b.r.name));

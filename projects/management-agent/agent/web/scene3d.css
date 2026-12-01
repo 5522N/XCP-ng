@@ -23,8 +23,9 @@
 .s3-btn { height: 26px; padding: 0 var(--sp-3); font-size: 11px; background: color-mix(in srgb, var(--canvas) 80%, transparent); }
 .s3-btn[aria-pressed="true"] { border-color: var(--ink-2); }
 
-/* Legend, bottom left: glyph + word per marker, swatch + word per flow. */
-.s3-legend { position: absolute; left: var(--sp-3); bottom: var(--sp-3); display: grid; gap: 4px; padding: var(--sp-2) var(--sp-3); max-width: min(380px, 70%);
+/* Legend, top right under the toolbar (the scene's far corner beyond the backups, usually empty): glyph + word per
+   marker, swatch + word per flow. */
+.s3-legend { position: absolute; right: var(--sp-3); top: 44px; display: grid; gap: 4px; padding: var(--sp-2) var(--sp-3); width: max-content; max-width: calc(100% - 24px);
 	border: var(--rule-soft); border-radius: var(--r-sm); background: color-mix(in srgb, var(--canvas) 86%, transparent); font-family: var(--font-mono); font-size: 10.5px; }
 .s3-legend[hidden] { display: none; }
 .s3-leg-grid { display: grid; grid-template-columns: repeat(3, auto); gap: 2px var(--sp-3); justify-content: start; }
