@@ -524,6 +524,18 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		g = createGuard({ ...deps, dom0: async (s: string) => s.includes("vm-list") ? fullDom0(s) : dupOnce-- > 0 ? (await fullDom0(s)).replace("DOM|lan-vm 3", "DOM|xo 3") : fullDom0(s) });
 		for (let i = 0; i < 3; i++) { now += 30_000; await g.tick(); }
 		check("guard: a domain name doubled in a single sample is not reported", notes.filter((n) => /two domains/.test(n)).length === 0, JSON.stringify(notes));
+		// REVIEW-7 (E100): a guard.json deleted after the start still switches on its (default) date, as before E100,
+		// and is written again.
+		rmSync(join(dir, "guard-state.json")); notes = [];
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		(deps as any).minObserveTicks = 1;
+		g = createGuard(deps);
+		rmSync(join(dir, "guard.json"));
+		now += 30_000; await g.tick();
+		(deps as any).minObserveTicks = 3;
+		check("guard loop: a guard.json deleted after the start is written again when a scope switches on its default date",
+			existsSync(join(dir, "guard.json")) && JSON.parse(readFileSync(join(dir, "guard.json"), "utf8")).sandboxes === "act");
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
 		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
 		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
 		// findings keep their values and meaning.

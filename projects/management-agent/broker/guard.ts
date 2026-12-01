@@ -424,7 +424,9 @@ export function createGuard(d: GuardDeps) {
 				// changed guard.json since. Re-read it now, switch only if it still says observe for this scope with
 				// the same date and the guard on, and change only this one key of what is in the file.
 				let fresh: any;
-				try { fresh = JSON.parse(readFileSync(cfgFile, "utf8")); } catch { fresh = undefined; }
+				// Absent (deleted since the start): config() gave the defaults, so the defaults are what is switched and
+				// written again (REVIEW-7), as before E100. Unreadable: no switch.
+				try { fresh = JSON.parse(readFileSync(cfgFile, "utf8")); } catch { fresh = existsSync(cfgFile) ? undefined : structuredClone(DEFAULT_CONFIG); }
 				if (!fresh || checkConfig(fresh) || fresh.enabled === false || (fresh[scope] ?? DEFAULT_CONFIG[scope]) !== "observe"
 					|| (fresh.act_from ?? DEFAULT_CONFIG.act_from)[scope] !== from) continue; // changed meanwhile: the next tick decides
 				fresh[scope] = "act";
