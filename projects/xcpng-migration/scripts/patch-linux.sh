@@ -39,6 +39,11 @@ xo() { zsh $here/xo-api.sh "$@"; }
 vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,tags,power_state" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
 [[ $(jq length <<< $vm) == 1 ]] || die "expected exactly one VM called $vmname in XO"
 uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< $vm)
+# A VM tagged contained was paused or cut off by the guard or by hand (vm-contain.sh): never patch it. runbook.sh and
+# sandbox-op.sh refuse it already; the patch scripts did not (F08, H11, 2026-12-01). Fail closed: tags that cannot be
+# read as a list refuse as well. The check is before any SSH or snapshot, and the refusal is an ordinary PATCH_FAILED.
+jq -e '.[0].tags | type == "array"' <<< $vm >/dev/null || die "could not read the VM's tags from XO: not patching it"
+jq -e '.[0].tags | index("contained")' <<< $vm >/dev/null && die "tagged contained (paused by the guard or by hand): not patching it"
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
 user=root; jq -e '.[0].tags | index("agent-built")' <<< $vm >/dev/null && user=ops
 G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $user@$ip)
