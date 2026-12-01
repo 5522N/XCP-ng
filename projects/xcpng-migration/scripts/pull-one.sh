@@ -1,4 +1,9 @@
 #!/bin/zsh
+# OBSOLETE since 2026-11-29: written for the ESXi host that XCP-ng replaced; kept only as a record of the migration
+# (owner's decision: not deleted, not moved). site.conf's SITE_DOM0 now names the XCP-ng dom0, so it would aim ESXi
+# commands at the wrong system.
+# It refuses to start unless VMH000_RUN_OBSOLETE=1 is set (fix pass 2026-12-01, E125 / H21); this check runs before anything else.
+[[ ${VMH000_RUN_OBSOLETE-} == 1 ]] || { print -u2 "${0:t}: OBSOLETE (ESXi era, kept as a record); refusing to run. Set VMH000_RUN_OBSOLETE=1 only if you know why."; exit 2; }
 # pull-one.sh: copy ONE powered-off VM from ESXi vmh000 to the Mac and verify it end to end.
 # Usage: pull-one.sh <vm-name> <output-root>      e.g. pull-one.sh <vm-name> ~/VMs/vmh000-export/post-tools
 #
