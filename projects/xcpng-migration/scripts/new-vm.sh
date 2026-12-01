@@ -98,10 +98,14 @@ if [[ "$($SSH "sha256sum $dimg 2>/dev/null" | awk '{print $1}')" != $sha ]]; the
   [[ "$($SSH "sha256sum $dimg" | awk '{print $1}')" == $sha ]] || die "image hash on dom0 does not match"
 fi
 vsize=$($SSH "qemu-img info --output=json $dimg" | jq -r '."virtual-size"')
+# An unreadable image gave an empty size, and the comparison below then passed or blamed the disk size (E116).
+[[ $vsize == <-> ]] || die "could not read the image's virtual size on dom0 (qemu-img info $dimg)"
 (( diskg * 1073741824 >= vsize )) || die "disk ${diskg} GiB is smaller than the image ($vsize bytes)"
 
 # 3. Guest agent files from the host's guest-tools ISO (cached per ISO name).
-tiso=$($SSH 'ls /opt/xensource/packages/iso/guest-tools-*.iso | tail -1') || die "no guest-tools ISO"
+# The pipeline's status is tail's, so the result itself is checked (E116).
+tiso=$($SSH 'ls /opt/xensource/packages/iso/guest-tools-*.iso | tail -1')
+[[ $tiso == /*.iso ]] || die "no guest-tools ISO on dom0"
 tcache=~/VMs/images/guest-tools/${tiso:t:r}; mkdir -p $tcache
 if [[ ! -s $tcache/xe-gu.rpm || ! -s $tcache/xe-gu.tgz || ! -s $tcache/xe-ld.service ]]; then
   log "fetching guest agent files from ${tiso:t}"
@@ -212,7 +216,9 @@ read -r _ vm vdi <<< "${out##*$'\n'}"
 # A sandbox is tagged as soon as it exists: a build in progress then counts against the quota, and a failed build
 # is still a sandbox the agent may reset or destroy (sandbox-op.sh refuses untagged VMs).
 if (( sandbox )); then
-  $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=sandbox; xe vm-param-add uuid=$vm param-name=tags param-key=owner:$owner; xe vm-param-add uuid=$vm param-name=tags param-key=no-auto-patch" || die "tags"
+  # Joined with && (E116): with ";" only the last tag's failure was seen, and a sandbox without its sandbox or owner
+  # tag is one sandbox-op.sh refuses to reset or destroy.
+  $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=sandbox && xe vm-param-add uuid=$vm param-name=tags param-key=owner:$owner && xe vm-param-add uuid=$vm param-name=tags param-key=no-auto-patch" || die "tags"
 fi
 
 # 7. Boot and wait for the guest agent to report an address (first boot: cloud-init, growpart, agent).
@@ -248,7 +254,10 @@ $SSHG 'sudo cloud-init schema --system >/dev/null 2>&1' || die "cloud-init schem
 log "checks passed: cloud-init clean, schema valid, console password set, guest agent active"
 
 # 9. Remove the seed: eject, delete on dom0, rescan.
-$SSH "xe vm-cd-eject uuid=$vm; rm -f /var/opt/iso/$siso; xe sr-scan uuid=\$(xe sr-list name-label='Local ISOs' --minimal)"
+# The seed holds the root password hash: the deletion is proved on dom0 (the command's status is the final test's)
+# before it is reported (E116). The eject stays best effort, as before: the file's absence is what matters.
+$SSH "xe vm-cd-eject uuid=$vm; rm -f /var/opt/iso/$siso; xe sr-scan uuid=\$(xe sr-list name-label='Local ISOs' --minimal); test ! -e /var/opt/iso/$siso" ||
+  die "seed ISO /var/opt/iso/$siso is still on dom0 (it holds the root password hash): delete it by hand"
 log "seed ISO ejected and deleted"
 if (( sandbox )); then
   # The baseline is taken from a HALTED VM: a snapshot of a running guest is only crash-consistent, and XFS had
