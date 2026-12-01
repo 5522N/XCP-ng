@@ -304,6 +304,20 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 }
 
 {
+	// H09 (E002): the refusal after a failed execute named the owner as the approver for every plan; a policy approval
+	// (sandbox inside the quota, a guard-finding contain) is not the owner's.
+	const fail500 = async (decision: any) => {
+		brokerReply = (m, u) => (u.endsWith("/execute") ? { status: 500, body: { error: "XO said no" } } : m === "GET" && u.endsWith("/v1/plans/p-abcdefghij") ? { status: 200, body: plan("approved", { decision }) } : { status: 404, body: {} });
+		const o = await tool("ops", "vm_start").execute({ name: "lab-a" }, fakeApi({ phase: "approval", plan_id: "p-abcdefghij" }), {});
+		return String(o?.output?.[0]?.text ?? "");
+	};
+	const byPolicy = await fail500({ kind: "approved", by: "policy: guard finding", via: "policy" });
+	check("H09: a policy-approved plan that the broker did not run is not called the owner's approval", /^Approved by policy, but the broker did not run it/.test(byPolicy) && !/by the owner/.test(byPolicy), byPolicy);
+	const byOwner = await fail500({ kind: "approved", by: "lab key (ab:cd)", via: "passkey" });
+	check("H09: an owner-approved plan still says the owner approved it", /^Approved by the owner, but the broker did not run it/.test(byOwner), byOwner);
+}
+
+{
 	// H11 (E018): the name rule the tools tell the model matches the broker's (plans.ts NAME_RE /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/:
 	// 3-32 characters, starting with a letter, not ending in a dash). The old text "2-31" invited names the broker refuses.
 	for (const n of ["vm_build", "sandbox_create"]) {
