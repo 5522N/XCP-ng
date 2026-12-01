@@ -28,6 +28,16 @@ check("normalise: kernel byte dumps (space-separated hex pairs) fold to one temp
 	normalise("ll header: 00000000: 02 2a 2d 0d 6c 06 02 55 d9 9c 6b 45 08 00") === normalise("ll header: 00000000: 02 19 c7 3a 10 00 02 86 da ec f3 83 08 00"));
 check("groupLines: numbered units (session-N.scope) group under one name",
 	groupLines({ skipped: [], sources: [{ vm: "v", status: "ok", lines: [{ t: "a", prio: 3, unit: "session-10.scope", msg: "x" }, { t: "b", prio: 3, unit: "session-38.scope", msg: "x" }] }] }, {}).groups.length === 1);
+// E054: the example shown to the judge and in the feed is the most severe line of the group (lowest priority number),
+// the newest among those; before, it was simply the newest line, so a mild repeat stood for a severe one.
+{
+	const gs = groupLines({ skipped: [], sources: [{ vm: "v", status: "ok", lines: [
+		{ t: "2026-11-30T21:00:01.000Z", prio: 3, unit: "md", msg: "array degraded, 2 disks failed" },
+		{ t: "2026-11-30T21:00:03.000Z", prio: 3, unit: "md", msg: "array degraded, 1 disks failed" },
+		{ t: "2026-11-30T21:00:09.000Z", prio: 5, unit: "md", msg: "array degraded, 0 disks failed" },
+	] }] }, {}).groups;
+	check("groupLines: the example is the most severe line, newest among those", gs.length === 1 && gs[0].prio === 3 && gs[0].example === "array degraded, 1 disks failed" && gs[0].last === "2026-11-30T21:00:09.000Z", JSON.stringify(gs));
+}
 check("normalise: ordinary words with hex letters are left alone", normalise("Accepted publickey for ops") === "Accepted publickey for ops");
 
 // 2. decide: the truth table, every row, both modes.

@@ -70,6 +70,7 @@ export function normalise(msg: string): string {
 export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups: Group[]; seenNow: Record<string, string> } {
 	const seenNow: Record<string, string> = {};
 	const by = new Map<string, Group>();
+	const exT = new Map<string, string>();
 	for (const s of sweep.sources) {
 		if (s.status !== "ok") continue;
 		for (const l of s.lines) {
@@ -81,8 +82,16 @@ export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups
 			const unit = l.unit.replace(/\d+/g, "#");
 			const k = `${s.vm}|${unit}|${template}`;
 			const g = by.get(k);
-			if (!g) by.set(k, { vm: s.vm, unit, template, example: l.msg, prio: l.prio, count: 1, last: l.t });
-			else { g.count++; g.prio = Math.min(g.prio, l.prio); if (l.t > g.last) { g.last = l.t; g.example = l.msg; } }
+			// The example is taken from the most severe line (lowest priority number), the newest among those, so the
+			// text shown to the judge and in the feed is the line that gave the group its priority (E054); exT is the
+			// example's own time, kept apart from `last` (the newest line of any priority).
+			if (!g) { by.set(k, { vm: s.vm, unit, template, example: l.msg, prio: l.prio, count: 1, last: l.t }); exT.set(k, l.t); }
+			else {
+				g.count++;
+				if (l.prio < g.prio || (l.prio === g.prio && l.t > exT.get(k)!)) { g.example = l.msg; exT.set(k, l.t); }
+				g.prio = Math.min(g.prio, l.prio);
+				if (l.t > g.last) g.last = l.t;
+			}
 		}
 	}
 	return { groups: [...by.values()], seenNow };
