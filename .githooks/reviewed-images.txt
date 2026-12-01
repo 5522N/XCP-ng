@@ -7,6 +7,7 @@
 #
 # Format: <sha256 of the file>  <path>  <who looked, when, notes>      ("#" starts a comment)
 # Digest:  shasum -a 256 <file>
+# ONLY THE OWNER adds or changes lines here, after looking at the picture; agents never do (review finding 3).
 # Owner: review the GRANDFATHERED entries below and replace "NOT reviewed by the owner" with your own note.
 #
 cca19e2a7f67e367bab15ead18da75b1de31237f44d68d3a6396c139dfa977fa  docs/images/agent-doc-approval-card-dark.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)

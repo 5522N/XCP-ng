@@ -272,9 +272,11 @@ def check_file(path: str, data: bytes, site: list[tuple[str, re.Pattern]], findi
     if ext_of(path) in IMAGE_EXT:
         digest = hashlib.sha256(data).hexdigest()
         if digest not in (reviewed or set()):
-            findings.append(f"{path}: image not reviewed (sha256 {digest}). No rule can read pixels: look at it for "
-                            f"addresses, MACs, domains and site names, then add \"{digest}  {path}  <who, date>\" "
-                            f"to {REVIEWED_IMAGES}")
+            # Review finding 3: the committer is usually an agent, the actor that once published an unmasked
+            # screenshot, so the message sends it to the owner instead of telling it to add the line itself.
+            findings.append(f"{path}: image not reviewed (sha256 {digest}). No rule can read pixels: ask the owner to "
+                            f"look at it for addresses, MACs, domains and site names; only the owner adds the line "
+                            f"\"{digest}  {path}  <who, date>\" to {REVIEWED_IMAGES} (agents never do)")
         if ext_of(path) in BINARY_EXT:
             return
         # .bmp .tif .tiff .heic were not binary by extension before rule 3: such a file without NUL bytes was
@@ -423,6 +425,9 @@ def selftest() -> int:
         ("F15 reviewed image allowed", "docs/images/shot.png", png_b, False),
         ("F15 reviewed image changed after the review", "docs/images/shot.png", png_b + b"x", True),
         ("F15 unreviewed image elsewhere in the repository", "projects/x/shot.jpg", png_a, True),
+        # REVIEW-3: the refusal must send the committer to the owner, not tell it to add the line itself
+        ("REVIEW-3 unreviewed image refusal names the owner as the only reviewer", "docs/images/new.png", png_a,
+         lambda got: bool(got) and "only the owner" in got[0]),
         # a reviewed file with an image extension that is really text is still scanned as code (as before rule 3)
         ("F15 reviewed text file named .tif still scanned", "docs/x.tif", tif_text, True),    ]
     # F15: the review list parser (comments, other words and malformed digests ignored)
@@ -446,7 +451,7 @@ def selftest() -> int:
     for name, path, content, want in cases:
         got: list[str] = []
         check_file(path, content if isinstance(content, bytes) else content.encode(), site, got, reviewed)
-        ok = bool(got) == want
+        ok = want(got) if callable(want) else bool(got) == want
         fails += not ok
         detail = "" if ok else f"  (expected {'refusal' if want else 'no finding'}; got: {got[:1] or 'nothing'})"
         print(f"{'PASS' if ok else 'FAIL'} {name}{detail}")
