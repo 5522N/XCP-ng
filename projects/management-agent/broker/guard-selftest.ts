@@ -506,6 +506,17 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		g = createGuard({ ...deps2, contain: async () => ({ ok: false, line: "CONTAIN_FAILED test" }) }); await g.tick();
 		check("guard F10: an act finding whose pause failed is still evidence for containing by policy", g.activeFinding(UC)?.rule === "G1");
 		gwText = "";
+		// REVIEW-4 (E027): the "state was unreadable" mark is cleared a day later, so a status alert on it can end.
+		rmSync(join(dir, "guard-state.json")); notes = []; gwText = "";
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		writeFileSync(join(dir, "guard-state.json"), "{ not json");
+		now = (T0 + 20000) * 1000;
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		const lostFirst = !!(g.status() as any).state_lost;
+		now += 25 * 3600_000; await g.tick();
+		check("guard: the unreadable-state mark shows at first and is cleared after a day", lostFirst && (g.status() as any).state_lost === undefined
+			&& JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8")).stateLost === undefined, JSON.stringify({ lostFirst, now: (g.status() as any).state_lost }));
 		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
 		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
 		// findings keep their values and meaning.

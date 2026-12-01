@@ -443,6 +443,9 @@ export function createGuard(d: GuardDeps) {
 		if (running) return; running = true;
 		try {
 			const c = config();
+			// REVIEW-4: the unreadable-state mark (E027) is informational; it is cleared a day after it was set, so a
+			// status alert on it does not last for ever (the observe period it reported restarted at the time).
+			if (st.stateLost && now() - Date.parse(st.stateLost) > 24 * 3600_000) delete st.stateLost;
 			// E027: an unreadable guard.json is reported from its second tick in a row, once per run of bad reads.
 			if (cfgError) { if (++cfgBadTicks === 2) await d.notify("vmh000 guard", `guard.json cannot be read (${cfgError}): the last good settings stay in force and nothing switches to act until it is fixed (scripts/guard-ctl.sh)`.slice(0, 240)).catch(() => {}); }
 			else cfgBadTicks = 0;
