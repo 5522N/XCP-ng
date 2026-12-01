@@ -179,7 +179,8 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	const atMs = sweep.at && Number.isFinite(Date.parse(sweep.at)) ? Date.parse(sweep.at) : now;
 	const prevAt = prev?.lastAt ? Date.parse(prev.lastAt) : NaN;
 	const gapMin = Number.isFinite(prevAt) ? Math.floor((atMs - (sweep.window_min ?? 65) * 60_000 - prevAt) / 60_000) : 0;
-	st.lastAt = new Date(atMs).toISOString();
+	// Only a sweep that read at least one guest moves the mark (REVIEW-5); otherwise the last real read is kept.
+	st.lastAt = sweep.sources.some((s) => s.status === "ok") ? new Date(atMs).toISOString() : prev?.lastAt;
 	const { groups, seenNow } = groupLines(sweep, prev?.seen ?? {});
 	st.seen = seenNow; // only the current window: the next window overlaps it by five minutes at most
 

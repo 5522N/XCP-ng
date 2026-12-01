@@ -156,6 +156,16 @@ check("F03: feedText keeps ordinary text as it is and shows a control as a visib
 		/GAP: 37 min/.test(q3.summary) && q3.events.filter((e) => /37 min of journal lines .* were not swept/.test(e.text)).length === 1, JSON.stringify({ s: q3.summary, e: q3.events }));
 }
 
+// REVIEW-5 (E009): a sweep in which no guest could be read does not count as "swept until now" for the gap check.
+{
+	const okW = (at: string): Sweep => ({ at, window_min: 65, skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: [] }] });
+	const noneW = (at: string): Sweep => ({ at, window_min: 65, skipped: [], sources: [{ vm: "lab-a", status: "unreachable", detail: "timed out", lines: [] }] });
+	const u1 = await runSweep(okW("2026-11-30T21:05:00.000Z"), null, judge, { model: "m1", alerts: false, now: Date.parse("2026-11-30T21:05:00Z") });
+	const u2 = await runSweep(noneW("2026-11-30T22:05:00.000Z"), deepFreeze(structuredClone(u1.state)), judge, { model: "m1", alerts: false, now: Date.parse("2026-11-30T22:05:00Z") });
+	const u3 = await runSweep(okW("2026-11-30T23:05:00.000Z"), deepFreeze(structuredClone(u2.state)), judge, { model: "m1", alerts: false, now: Date.parse("2026-11-30T23:05:00Z") });
+	check("REVIEW-5: after an hour in which no guest was read, the next sweep reports the stretch since the last real read as a GAP", /GAP: 55 min/.test(u3.summary), u3.summary);
+}
+
 // 4e. REVIEW-2 (E017): a guest whose journalctl printed records and then failed (or whose read was cut off) is
 // "failed", but the lines it did return are still judged and reported; the VM is still listed as not readable.
 {
