@@ -50,6 +50,8 @@ const SECURITY_HEADERS = {
 };
 // Phase 9: the console is split into ES modules at web/'s root (app.js, core.js, fleet.js ...), so any lower-case root
 // .js name is served; still only names of letters, digits and "-" (no dots, slashes or "..": sendFile also checks the path).
+// Every file matched here (each root .js included) is served WITHOUT sign-in (handle() runs before any session check, so
+// the login page can load): never put anything secret or site-specific in web/; data reaches the page only through /api/.
 const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
 // Passkey ceremonies are relayed to the broker unchanged: the broker issues the challenges, verifies the
 // responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
@@ -67,9 +69,11 @@ const VM_VIEWS: Record<string, (encoded: string) => string> = {
 /** How many of the agent's own Watch-feed items vm-activity adds (newest first). */
 const ACTIVITY_WATCH_MAX = 15;
 
-/** A VM name the console may pass on: non-empty, at most 200 characters, no "/" (it is put into a broker path, encoded). */
+/** A VM name the console may pass on: non-empty, at most 200 characters, no "/", and not "." or ".." (review fix 5:
+ *  encodeURIComponent leaves those unchanged, so vm-inventory?name=.. became /v1/vms/../inventory, which the URL parser
+ *  resolves to /v1/inventory). The name is put into a broker path, encoded. */
 export function validVmName(name: unknown): name is string {
-	return typeof name === "string" && name.length > 0 && name.length <= 200 && !name.includes("/");
+	return typeof name === "string" && name.length > 0 && name.length <= 200 && !name.includes("/") && name !== "." && name !== "..";
 }
 
 /** The broker path for a console view, or why it is refused. `verb` must already be in VIEW_VERBS. Exported for tests. */
@@ -84,13 +88,15 @@ export function viewPath(verb: string, params: URLSearchParams): { path: string 
 	return { path: verb };
 }
 
-/** True when `text` names the VM `vm` as a whole word: the name must not be part of a longer name, so "web-01" does not
- *  match "my-web-01" or "web-01b" (letters, digits, "_" and "-" count as part of a name; "\b" would let "-" split it).
- *  The name is matched literally (names may hold brackets, dots or spaces) and case-sensitively, as XO names are. */
+/** True when `text` names the VM `vm` as a whole word, by EXACTLY the broker's rule for /v1/vms/<name>/activity (review
+ *  fix 4: the two halves of one activity view must agree): case-sensitive, the name matched literally (escaped; names may
+ *  hold brackets, dots or spaces), not preceded by a letter, digit, "_", "." or "-", and not followed by a letter, digit,
+ *  "_" or "-", nor by "." or "/" plus a letter or digit. So "web-01" is not named by "my-web-01" or "web-01b", "xo" not by
+ *  "lab.xo" or "xo.sh", while "xo." at a sentence end and "(xo)" still name it. */
 export function namesVm(text: string, vm: string): boolean {
 	if (!vm) return false;
 	const esc = vm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-	return new RegExp(`(?<![A-Za-z0-9_-])${esc}(?![A-Za-z0-9_-])`).test(text);
+	return new RegExp(`(?<![A-Za-z0-9_.-])${esc}(?![A-Za-z0-9_-]|[./][A-Za-z0-9])`).test(text);
 }
 
 /** vm-activity: the broker's plans and LOG.md entries for one VM, plus the agent's own Watch-feed items whose text names

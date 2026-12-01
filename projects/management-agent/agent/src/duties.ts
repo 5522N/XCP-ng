@@ -81,6 +81,16 @@ type InvState = {
  *  (raw state, lower case, in `sub`); "running" is still accepted, case-insensitively, in case a raw state slips through. */
 const unitUp = (active: unknown) => /^(active|running)$/i.test(String(active ?? ""));
 const clip = (v: unknown, n = 120) => String(v ?? "").slice(0, n);
+/** A prototype-free copy of a stored map's OWN entries (review fix 2). The inventory duty's maps are keyed by VM and unit
+ *  names, which come from XO and the guests: on a plain object, a VM called "__proto__" or "constructor" would read
+ *  Object.prototype (prevUnreach["__proto__"]) or, when written, change the map's prototype instead of adding a key.
+ *  Every map the duty reads or builds is therefore an Object.create(null) dictionary; such objects store and restore as
+ *  ordinary JSON, and a restored one is copied back into a dictionary here. */
+function dict<T>(o: unknown): Record<string, T> {
+	const d: Record<string, T> = Object.create(null);
+	if (o && typeof o === "object") for (const [k, v] of Object.entries(o)) d[k] = v as T;
+	return d;
+}
 
 /** The inventory duty's decision, in code (no model involved): what /v1/inventory says now, compared with this duty's
  *  previous state. Pure (no I/O; `now` given), so the tests drive it directly. `prev` arrives deep-frozen and is never
@@ -105,11 +115,11 @@ const clip = (v: unknown, n = 120) => String(v ?? "").slice(0, n);
  *  findings as "alert" (triage investigates those) and their end as "recovered". */
 export function inventoryFindings(inv: any, prev: Partial<InvState> | null | undefined, now: number, alerts: boolean): Result {
 	const p = prev ?? {};
-	const prevSince = p.since ?? {}, prevUnreach = p.unreach ?? {}, prevProblems = p.problems ?? {};
+	const prevSince = dict<InvState["since"][string]>(p.since), prevUnreach = dict<InvState["unreach"][string]>(p.unreach), prevProblems = dict<InvState["problems"][string]>(p.problems);
 	const vms: any[] = Array.isArray(inv?.vms) ? inv.vms.filter((e: any) => e && typeof e.vm === "string" && e.vm) : [];
 	const generated: string | null = typeof inv?.generated_at === "string" ? inv.generated_at : null;
 	const nowIso = new Date(now).toISOString();
-	const since: InvState["since"] = {}, unreach: InvState["unreach"] = {}, problems: InvState["problems"] = {};
+	const since: InvState["since"] = dict(null), unreach: InvState["unreach"] = dict(null), problems: InvState["problems"] = dict(null);
 	const days = (iso: string) => Math.floor((now - Date.parse(iso)) / (24 * HOUR));
 	/** Run one condition's clock: true starts it (or keeps its start), null (cannot tell) keeps whatever was there, false
 	 *  stops it. Returns the start time while it runs. */
@@ -168,7 +178,7 @@ export function inventoryFindings(inv: any, prev: Partial<InvState> | null | und
 	}
 	// A switch from observe to alerts raises every standing finding once, as an alert (they are already in prev, so a plain
 	// diff would never raise them).
-	const known = alerts && p.alerts !== true ? {} : prevProblems;
+	const known = alerts && p.alerts !== true ? dict<InvState["problems"][string]>(null) : prevProblems;
 	const events: Event[] = [
 		...Object.keys(problems).filter((k) => !Object.hasOwn(known, k)).map((k) => ({ level: (alerts ? "alert" : "info") as Event["level"], text: `inventory: ${problems[k].text}` })),
 		...Object.keys(prevProblems).filter((k) => !Object.hasOwn(problems, k)).map((k) => ({ level: (alerts ? "recovered" : "info") as Event["level"], text: `inventory: resolved: ${prevProblems[k].text}` })),
