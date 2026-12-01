@@ -14,7 +14,7 @@
 // AbandonProcessGroup) through a tiny zsh wrapper that writes the script's exit code to a file. A poller
 // (every 5 s, and once at start) settles finished jobs, releases the lock, and marks jobs whose process
 // vanished without an exit code as "interrupted". Plans and job logs live in STATE_DIR/plans/.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -28,7 +28,8 @@ export type Plan = {
 	// text chosen at registration. Plans approved before `via` existed are read by approvedByPolicy() below.
 	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string };
 	lapsed?: string; // set when an approval was not used within RUN_WINDOW_MS (status becomes "expired")
-	result?: unknown; job?: { pid: number; started: string; finished?: string; exit?: number; log: string; exitFile: string };
+	// pidStart: the job process's start time as ps prints it (E033), so a pid reused after a restart is not the job.
+	result?: unknown; job?: { pid: number; pidStart?: string; started: string; finished?: string; exit?: number; log: string; exitFile: string };
 };
 
 type Deps = {
@@ -75,6 +76,14 @@ export const ADMIN_OWNER = "ops";
 const INTERNAL_VERB_RE = /^rb_(start|reboot|service|backup|snapshot|patch)$/;
 const INTERNAL_KEY_PREFIX = "autopilot-";
 const isInternal = (p: { verb: string }) => INTERNAL_VERB_RE.test(p.verb);
+/** A process's start time as `ps -o lstart=` prints it (fixed at fork, unchanged by exec), or undefined when ps has no
+ *  such process or cannot run. Recorded with a job's pid and compared in poll() (E033). Synchronous, but ps answers
+ *  in milliseconds and it runs once per executing job per poll. */
+function processStart(pid: number): string | undefined {
+	const r = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000 });
+	const s = r.status === 0 ? String(r.stdout ?? "").trim() : "";
+	return s || undefined;
+}
 /** True when nobody's passkey approved this plan (policy or autopilot). A plan saved before `via` existed (it can
  *  still be approved and unstarted for RUN_WINDOW_MS after an upgrade) is read from its text as before, except that
  *  a text ending in a passkey fingerprint "(xxxx:xxxx:xxxx:xxxx)" is the owner's, whatever its label says. */
@@ -329,7 +338,9 @@ export function createPlans(d: Deps) {
 	 *  string is built from the arguments) and writes the exit code to a file when it ends. */
 	function startJob(p: Plan, script: string, args: string[], extraEnv: Record<string, string> = {}) {
 		const log = join(dir, `${p.id}.log`), exitFile = join(dir, `${p.id}.exit`);
-		const child = spawn(d.jobShell ?? "/bin/zsh", ["-c", 's=$1; shift; zsh "$s" "$@" > "$JOB_LOG" 2>&1; print -r -- $? > "$JOB_EXIT"', "job", join(d.scripts, script), ...args],
+		// The exit code goes to a temporary name and is renamed into place (E033): the redirection creates the file before
+		// the code is written, and a poll in that instant read an empty file as exit 0.
+		const child = spawn(d.jobShell ?? "/bin/zsh", ["-c", 's=$1; shift; zsh "$s" "$@" > "$JOB_LOG" 2>&1; print -r -- $? > "$JOB_EXIT.tmp"; /bin/mv -f "$JOB_EXIT.tmp" "$JOB_EXIT"', "job", join(d.scripts, script), ...args],
 			{ env: { ...d.env, ...extraEnv, JOB_LOG: log, JOB_EXIT: exitFile }, detached: true, stdio: "ignore" });
 		// A failure to start (ENOENT, EAGAIN at the process limit) arrives as an 'error' event; with no listener Node
 		// throws it as an uncaught exception and the broker exits (E030). Log it here; the missing pid below is what
@@ -337,7 +348,7 @@ export function createPlans(d: Deps) {
 		child.once("error", (e) => { console.error(`${new Date().toISOString()} plans: job ${p.id} (${script}) could not run: ${d.scrub(String(e?.message ?? e)).slice(0, 300)}`); });
 		if (child.pid === undefined) throw new Error(`could not start the job process for ${script}`);
 		child.unref();
-		p.job = { pid: child.pid!, started: new Date().toISOString(), log, exitFile };
+		p.job = { pid: child.pid, pidStart: processStart(child.pid), started: new Date().toISOString(), log, exitFile };
 		d.lockSetPid(holder(p), child.pid!);
 	}
 
@@ -429,8 +440,15 @@ export function createPlans(d: Deps) {
 			const j = p.job!;
 			let alive = true;
 			try { process.kill(j.pid, 0); } catch (e: any) { alive = e.code === "EPERM"; }
-			if (existsSync(j.exitFile)) {
-				j.exit = Number(readFileSync(j.exitFile, "utf8").trim()); j.finished = new Date().toISOString();
+			// A live pid is the job only if it started when the job did (E033): after the Mac restarts (it does so by
+			// itself after a power cut) the recorded pid can belong to any other process, which kept the plan
+			// "executing" and the lock held. A ps that cannot answer leaves the old reading (alive).
+			if (alive && j.pidStart) { const now = processStart(j.pid); if (now !== undefined && now !== j.pidStart) alive = false; }
+			const code = existsSync(j.exitFile) ? readFileSync(j.exitFile, "utf8").trim() : "";
+			// Only a complete, numeric exit code counts as finished; an empty file (a job started before the rename was
+			// introduced, caught mid-write) is "not finished yet" while the process lives.
+			if (/^\d+$/.test(code)) {
+				j.exit = Number(code); j.finished = new Date().toISOString();
 				// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
 				const tail = existsSync(j.log) ? readFileSync(j.log, "utf8").trimEnd().split("\n").slice(-1)[0] ?? "" : "";
 				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK)\b/.test(tail) ? "done" : "failed";

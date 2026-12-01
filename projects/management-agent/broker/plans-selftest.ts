@@ -206,5 +206,26 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("E032: the containment job is running before its LOG.md entry is written", mid.status === "executing" && typeof mid.job?.pid === "number", `${mid.status} job=${!!mid.job}`);
 			check("E032: a poll during the LOG.md write does not mark the containment interrupted", ["executing", "done"].includes(afterPoll.status) && done.status === "done" && !w.logs.some((l) => /interrupted/.test(l)), `${afterPoll.status} then ${done.status}`);
 		}
+		// E033: job liveness is the pid AND its start time; an exit file is read only once it is complete.
+		{
+			const { pp, signFor, waitJob, edit, w } = world(root, "e033");
+			const b = await pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-j", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "e033-1" });
+			await pp.approve(b.id, signFor(b.id));
+			await pp.execute(b.id);
+			const fin = await waitJob(b.id);
+			check("E033: (setup) a job settles; no temporary exit file is left", fin.status === "done" && !readdirSync(join(w.dir, "plans")).some((f) => f.endsWith(".tmp")));
+			// Pretend the job is still running under a live pid (this process): an empty exit file is "not finished yet".
+			const exitFile = join(w.dir, "plans", `${b.id}.exit`);
+			edit(b.id, (j) => { j.status = "executing"; j.job.pid = process.pid; delete j.job.exit; delete j.job.finished; j.job.pidStart = undefined; });
+			writeFileSync(exitFile, "");
+			w.lock = { holder: `broker-plan:${b.id}`, pid: process.pid };
+			await pp.poll();
+			check("E033: an empty exit file (written but not yet filled) is not read as exit 0", pp.get(b.id).status === "executing", pp.get(b.id).status);
+			// A live pid whose start time differs from the one recorded at spawn (pid reused after a restart of the Mac).
+			rmSync(exitFile);
+			edit(b.id, (j) => { j.job.pidStart = "Mon Jan  1 00:00:00 2001"; });
+			await pp.poll();
+			check("E033: a live pid that started at another time than the job is a gone job (interrupted, lock released)", pp.get(b.id).status === "interrupted" && w.lock === undefined, pp.get(b.id).status);
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
