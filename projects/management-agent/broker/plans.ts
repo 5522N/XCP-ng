@@ -16,7 +16,7 @@
 // vanished without an exit code as "interrupted". Plans and job logs live in STATE_DIR/plans/.
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
@@ -98,13 +98,23 @@ export function createPlans(d: Deps) {
 	const dir = join(d.stateDir, "plans");
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const file = (id: string) => join(dir, `${id}.json`);
-	const save = (p: Plan) => writeFileSync(file(p.id), JSON.stringify(p, null, 1), { mode: 0o600 });
+	// Atomic write (E004): a plain writeFileSync truncates first, so a power cut, a kill or a full disk left an empty or
+	// partial plan file, and one unreadable file stopped every listing, proposal, autopilot run and poll. The text goes
+	// to <id>.json.tmp (not matched by the p-*.json listing), is flushed to disk, then renamed over the plan.
+	const save = (p: Plan) => {
+		const target = file(p.id), tmp = `${target}.tmp`;
+		const fd = openSync(tmp, "w", 0o600);
+		try { writeSync(fd, JSON.stringify(p, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
+		renameSync(tmp, target);
+	};
 	const bad = (m: string) => new d.VerbError(400, m);
 	const holder = (p: Plan) => `broker-plan:${p.id}`;
 
 	function load(id: string): Plan {
 		if (!/^p-[a-z0-9]{10,40}$/.test(id) || !existsSync(file(id))) throw new d.VerbError(404, `no plan ${id}`);
-		const p: Plan = JSON.parse(readFileSync(file(id), "utf8"));
+		let p: Plan;
+		try { p = JSON.parse(readFileSync(file(id), "utf8")); }
+		catch (e: any) { throw new d.VerbError(500, `plan ${id} is unreadable (damaged file ${id}.json in the plans directory): ${d.scrub(String(e?.message ?? e)).slice(0, 120)}`); }
 		if (p.status === "pending" && Date.parse(p.expires) < Date.now()) {
 			p.status = "expired"; p.decision = { kind: "expired", at: new Date().toISOString() }; save(p);
 			d.logmd(`Agent plan expired** \`${p.id}\`: ${p.summary}. Nobody approved it in time; nothing was changed.`).catch(() => {});
@@ -116,7 +126,16 @@ export function createPlans(d: Deps) {
 		return p;
 	}
 	const inflight = new Set<string>(); // inline XO actions running in THIS process (see poll)
-	const all = () => readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => load(f.slice(0, -5)));
+	// A plan file that cannot be read is skipped (and named once in the broker log) instead of failing the whole list
+	// (E004). Its plan is then invisible: no idempotent replay, no settling, not counted in the sandbox quota; the owner
+	// repairs or removes the file by hand.
+	const unreadable = new Set<string>();
+	const all = () => readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).flatMap((f) => {
+		try { return [load(f.slice(0, -5))]; } catch (e: any) {
+			if (!unreadable.has(f)) { unreadable.add(f); console.error(`${new Date().toISOString()} plans: skipping ${f}: ${d.scrub(String(e?.message ?? e)).slice(0, 200)}`); }
+			return [];
+		}
+	});
 
 	/** Validate and resolve a proposal into an exact, immutable plan. Throws 400/404/409 on anything doubtful. */
 	async function resolve(verb: string, a: any, asOwner?: unknown): Promise<{ resolved: Record<string, unknown>; summary: string }> {
@@ -427,10 +446,22 @@ export function createPlans(d: Deps) {
 		return p;
 	}
 
+	// When the poll last succeeded, and its last error (E004: errors were swallowed, so a stuck poll was invisible).
+	const health: { last_ok?: string; last_error?: string; last_error_at?: string } = {};
+	async function poll() {
+		try { await settle(); health.last_ok = new Date().toISOString(); }
+		catch (e: any) { health.last_error = d.scrub(String(e?.message ?? e)).slice(0, 300); health.last_error_at = new Date().toISOString(); throw e; }
+	}
+	const pollLogged = (e: any) => {
+		// Log a failing poll, but only when its message changes (it runs every few seconds).
+		const m = d.scrub(String(e?.message ?? e)).slice(0, 300);
+		if (m !== lastLogged) { lastLogged = m; console.error(`${new Date().toISOString()} plans: poll failed: ${m}`); }
+	};
+	let lastLogged = "";
 	/** Settle jobs: finished (exit file) → done/failed; process gone without an exit code → interrupted.
 	 *  Also settles an INLINE action that a broker restart cut off (executing, no job, not running in this
 	 *  process) as interrupted: XO may or may not have done it, so the result says to check the VM. */
-	async function poll() {
+	async function settle() {
 		for (const p of all().filter((x) => x.status === "executing" && !x.job && !inflight.has(x.id))) {
 			p.status = "interrupted"; p.result = { error: "the broker restarted while this XO action ran; whether XO finished it is unknown: check the VM" };
 			d.lockRelease(holder(p)); d.invalidate(); save(p);
@@ -467,8 +498,8 @@ export function createPlans(d: Deps) {
 	const view = (p: Plan) => ({ ...p, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined });
 
 	// Settle at once (jobs that ended or died while the broker was down), then every few seconds.
-	poll().catch(() => {});
-	if (d.pollMs !== 0) setInterval(() => { poll().catch(() => {}); }, d.pollMs ?? 5000).unref();
-	return { create, createInternal, approveOptions, approve, deny, execute, poll, jobView, get: (id: string) => view(load(id)),
+	poll().catch(pollLogged);
+	if (d.pollMs !== 0) setInterval(() => { poll().catch(pollLogged); }, d.pollMs ?? 5000).unref();
+	return { create, createInternal, approveOptions, approve, deny, execute, poll, jobView, pollHealth: () => ({ ...health }), get: (id: string) => view(load(id)),
 		list: (status?: string) => all().filter((p) => !status || p.status === status).map(view).sort((a, b) => b.created.localeCompare(a.created)).slice(0, 50) };
 }

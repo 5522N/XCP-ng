@@ -227,5 +227,20 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			await pp.poll();
 			check("E033: a live pid that started at another time than the job is a gone job (interrupted, lock released)", pp.get(b.id).status === "interrupted" && w.lock === undefined, pp.get(b.id).status);
 		}
+		// E004: one unreadable plan file no longer stops listing, proposing, the autopilot or the poll; writes are atomic.
+		{
+			const { pp, w } = world(root, "e004");
+			const ok = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "e004-1" });
+			writeFileSync(join(w.dir, "plans", "p-damaged0000001.json"), ""); // what a crash between truncate and write leaves
+			writeFileSync(join(w.dir, "plans", "p-damaged0000002.json"), '{"id":"p-damaged0000002","sta');
+			const l = await status(() => pp.list());
+			const c = await status(() => pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "e004-2" }));
+			const i = await status(() => pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", "autopilot-e004", "policy (autopilot test)"));
+			const po = await status(() => pp.poll());
+			check("E004: a damaged plan file is skipped: list, create, createInternal and poll still work", [l, c, i, po].every((s) => s === "ok"), [l, c, i, po].join(","));
+			check("E004: the good plans are still listed and the damaged one answers an error, not a crash", (() => { try { return pp.list().some((p) => p.id === ok.id); } catch { return false; } })() && (await status(() => pp.get("p-damaged0000001"))) === "500");
+			check("E004: plan writes leave no temporary files", !readdirSync(join(w.dir, "plans")).some((f) => f.endsWith(".tmp")));
+			check("E004: the poll reports when it last succeeded", typeof (pp as any).pollHealth?.().last_ok === "string", JSON.stringify((pp as any).pollHealth?.()));
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
