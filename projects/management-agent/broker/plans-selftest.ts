@@ -189,5 +189,22 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			await sleep(50);
 			check("E030: an emergency containment whose job cannot start is marked failed (not left executing)", cr === "ok" && pp.get(c.id).status === "failed", `${cr} ${pp.get(c.id).status}`);
 		}
+		// E032: the emergency path starts the job first and logs afterwards; a poll meanwhile does not call it interrupted.
+		{
+			const { pp, w, disk, waitJob } = world(root, "e032");
+			const c = await pp.create({ verb: "vm_contain", args: { name: "sbx-a", reason: "probing the LAN" }, as_owner: "alpha", key: "e032-1" });
+			let release = () => {};
+			w.hold = new Promise<void>((r) => { release = r; }); // LOG.md writes now hang until released (a slow python3)
+			const exP = pp.execute(c.id);
+			await sleep(100);
+			const mid = disk(c.id);
+			await Promise.race([pp.poll(), sleep(300)]);
+			const afterPoll = disk(c.id);
+			release(); w.hold = undefined;
+			await exP;
+			const done = await waitJob(c.id);
+			check("E032: the containment job is running before its LOG.md entry is written", mid.status === "executing" && typeof mid.job?.pid === "number", `${mid.status} job=${!!mid.job}`);
+			check("E032: a poll during the LOG.md write does not mark the containment interrupted", ["executing", "done"].includes(afterPoll.status) && done.status === "done" && !w.logs.some((l) => /interrupted/.test(l)), `${afterPoll.status} then ${done.status}`);
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

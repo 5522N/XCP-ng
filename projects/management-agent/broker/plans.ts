@@ -359,19 +359,25 @@ export function createPlans(d: Deps) {
 		// Emergency containment and its release never wait for the operation lock (PHASE8.md 8c).
 		const r0 = p.resolved as any;
 		if (p.verb === "vm_contain" || p.verb === "vm_release") {
-			p.status = "executing"; save(p);
-			await d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (no operation lock: emergency path).`);
+			// Start the job FIRST and write LOG.md afterwards, without waiting for it (E032): the log write is a python3
+			// process that can take seconds, and an emergency stop must not wait for it. The plan is in `inflight` from
+			// before its status says "executing" until its job is saved, so a poll() in between never mistakes it for an
+			// inline action cut off by a restart (which would mark it "interrupted").
 			const byOwner = !approvedByPolicy(p);
+			inflight.add(p.id);
 			try {
+				p.status = "executing"; save(p);
 				startJob(p, "vm-contain.sh", [p.verb === "vm_release" ? "release" : r0.mode, r0.vm, `${r0.reason} (plan ${p.id})`],
 					r0.vm === "xo" && byOwner ? { VMC_ALLOW_XO: "1" } : {});
+				save(p);
 			} catch (e: any) {
 				// The job never started (E030): say so rather than leave the plan "executing" with no process.
 				p.status = "failed"; p.result = { error: d.scrub(String(e?.message ?? e)).slice(0, 300) }; save(p);
-				await d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The containment job could not be started.`);
+				d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The containment job could not be started.`).catch(() => {});
 				return p;
-			}
-			save(p); return p;
+			} finally { inflight.delete(p.id); }
+			d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (no operation lock: emergency path).`).catch(() => {});
+			return p;
 		}
 		const lock = d.lockAcquire(holder(p), p.summary);
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
