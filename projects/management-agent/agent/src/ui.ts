@@ -125,6 +125,17 @@ export function createUi(d: Deps) {
 		}
 		// ---- swap the code for a session cookie
 		if (req.method === "GET" && p === "/login") {
+			// On 127.0.0.1 (AGENT_URL may point there), send the code on to localhost BEFORE it is used (finding E070):
+			// the cookie set here would belong to 127.0.0.1, the "/" it redirects to is sent on to localhost (below),
+			// where that cookie does not exist, and the one-time code would already be spent. Only a base64url code is
+			// copied into the Location header; anything else goes to the plain login page.
+			if (/^127\.0\.0\.1(:\d+)?$/.test(String(req.headers.host ?? ""))) {
+				const raw = url.searchParams.get("code") ?? "";
+				const q = /^[A-Za-z0-9_-]{1,100}$/.test(raw) ? `?code=${raw}` : "";
+				res.writeHead(302, { location: `http://localhost:${String(req.headers.host).split(":")[1] ?? "8470"}/login${q}`, ...SECURITY_HEADERS });
+				res.end();
+				return true;
+			}
 			const code = url.searchParams.get("code") ?? "";
 			const exp = codes.get(code);
 			codes.delete(code);

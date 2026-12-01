@@ -140,5 +140,29 @@ check("E069: the instructions no longer say flatly that VMs cannot be deleted", 
 check("E069: the instructions name the immediate classes (sandbox quota, emergency stop)", /sandbox_create and sandbox_reset run at once/.test(INSTRUCTIONS) && /vm_contain/.test(INSTRUCTIONS.split("\n").slice(0, 4).join("\n")),
 	INSTRUCTIONS.split("\n").slice(2, 4).join(" | "));
 
+// ---- E070 / E071: console routes, with a fake Harness.
+function fakeHarness() {
+	const sessions: any = { byHash: {} };
+	return { sessions, snapshot: async () => sessions, commit: async (fn: any) => fn({ doc: async () => sessions }), signal: async () => ({ kind: "delivered" }) };
+}
+const uiDeps = (h: any, conv: any) => ({ harness: h, context: {}, broker: { url: "http://192.0.2.1:9", token: "t".repeat(40) }, log: () => {},
+	conversationByName: async () => conv, simplify: (e: any) => e, textOf: () => "" });
+{
+	const h = fakeHarness();
+	const ui = createUi(uiDeps(h, undefined) as any);
+	const r0 = fakeRes();
+	await ui.handle(fakeReq("POST"), r0, new URL("http://agent/api/ui/login-code"), true);
+	const code = JSON.parse(r0.body).code as string;
+	const r1 = fakeRes();
+	await ui.handle(fakeReq("GET", { host: "127.0.0.1:8470" }), r1, new URL(`http://agent/login?code=${code}`), false);
+	check("E070: /login on 127.0.0.1 redirects to localhost with the code, before using it", r1.status === 302 && r1.headers.location === `http://localhost:8470/login?code=${code}`, `${r1.status} ${JSON.stringify(r1.headers.location)}`);
+	const r2 = fakeRes();
+	await ui.handle(fakeReq("GET", { host: "localhost:8470" }), r2, new URL(`http://agent/login?code=${code}`), false);
+	check("E070: the same code then signs in on localhost (303 with the session cookie)", r2.status === 303 && /vmh_session=/.test(String(r2.headers["set-cookie"])), `${r2.status}`);
+	const r3 = fakeRes();
+	await ui.handle(fakeReq("GET", { host: "127.0.0.1:8470" }), r3, new URL("http://agent/login?code=a%22%3E%3Cx&y=1"), false);
+	check("E070: a code that is not base64url is not copied into the redirect", r3.status === 302 && r3.headers.location === "http://localhost:8470/login", JSON.stringify(r3.headers.location));
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
