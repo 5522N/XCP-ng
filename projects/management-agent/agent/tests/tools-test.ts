@@ -228,5 +228,20 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("E072/E074: other change tools are still refused in triage without contacting the broker", st?.isError === true && !brokerCalls.length);
 }
 
+{
+	// E073: a plan that never leaves "executing" must not keep the call parked for ever.
+	brokerReply = (m, u) => (u.endsWith("/v1/plans/p-abcdefghij") ? { status: 200, body: plan("executing") } : { status: 404, body: {} });
+	const t = tool("ops", "patch_vm");
+	let cp: any = { phase: "job", plan_id: "p-abcdefghij", tries: 0 }, polls = 0, out: any;
+	for (; polls < 5000; polls++) { out = await t.execute({ name: "lab-a" }, fakeApi(cp), {}); if (out?.kind !== "sleep") break; cp = out.checkpoint; }
+	check("E073: the call returns after a bounded number of polls", out?.kind !== "sleep", `still parked after ${polls} polls`);
+	check("E073: ... not before 4 hours of polling (a patch takes up to an hour)", polls * 15_000 >= 4 * 3600_000, `${polls} polls`);
+	check("E073: ... saying the plan is still running and nothing was cancelled", /still running|still executing/i.test(out?.output?.[0]?.text ?? "") && /not (been )?cancel|was not stopped|not stopped/i.test(out?.output?.[0]?.text ?? ""), out?.output?.[0]?.text);
+	// The lock-retry counter of the "approved" phase does not count towards the job limit.
+	brokerReply = (m, u) => (u.endsWith("/v1/plans/p-abcdefghij") ? { status: 200, body: plan("approved") } : u.endsWith("/execute") ? { status: 200, body: plan("executing") } : { status: 404, body: {} });
+	const a = await t.execute({ name: "lab-a" }, fakeApi({ phase: "approved", plan_id: "p-abcdefghij", tries: 29 }), {});
+	check("E073: a job that starts after lock retries begins its own count at the first poll", a?.kind === "sleep" && a?.checkpoint?.phase === "job" && a?.checkpoint?.tries <= 1, JSON.stringify(a?.checkpoint));
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

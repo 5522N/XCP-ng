@@ -38,6 +38,8 @@ const POLL_JOB_MS = 15_000;     // how often a parked call looks at a running bu
 const POLL_PENDING_MS = 60_000; // only after an early wake with the plan still pending (should not happen)
 const LOCK_RETRY_MS = 60_000;   // an approved plan waiting for the operation lock retries this often…
 const LOCK_RETRIES = 30;        // …for about half an hour, then gives up (the plan stays approved, unrun)
+const JOB_MAX_POLLS = 960;      // a job still "executing" after this many polls (4 h at POLL_JOB_MS; the longest job, a
+                                // patch, takes up to an hour) is handed back: the call stops waiting (finding E073)
 /** The deny reason of a triage contain that policy did not allow (E072, E074): it says the withdrawal was automatic,
  *  because the owner's list and a rerun of the tool call both show it. */
 const TRIAGE_CONTAIN_WITHDRAWN = "withdrawn automatically: the unattended triage conversation does not wait for the owner's approval";
@@ -68,7 +70,15 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				}
 				return react(after, false, undefined, api, context);
 			}
-			case "executing": return sleep(POLL_JOB_MS, "job");
+			case "executing": {
+				// Count the polls of a running job, so a plan the broker never settles cannot park this call (and its
+				// conversation) for ever (finding E073). Only the "job" phase counts: the lock retries of "approved" have
+				// their own limit. Giving up does not touch the plan: the job runs on and the broker still settles it.
+				const polls = cp?.phase === "job" ? (cp.tries ?? 0) + 1 : 1;
+				if (polls > JOB_MAX_POLLS)
+					return text(`Still running after about ${Math.round(JOB_MAX_POLLS * POLL_JOB_MS / 3_600_000)} hours: ${plan.summary} (plan ${plan.id} is still executing at the broker). It has not been cancelled or stopped; this call only stops waiting for it. Do not retry it; tell the owner, who can check the job log and the operations log.`, true);
+				return sleep(POLL_JOB_MS, "job", polls);
+			}
 			case "done": {
 				const job = plan.job ? await brokerGet(cfg, `plans/${plan.id}/job?lines=15`, api.signal).catch(() => undefined) as any : undefined;
 				return text(`Done: ${plan.summary}. Approved by ${plan.decision?.by ?? "the owner"}.${job?.output ? `\nLast lines of the job log:\n${tail(job.output)}` : plan.result !== undefined ? `\nXO answered: ${JSON.stringify(plan.result).slice(0, 300)}` : ""}`);
