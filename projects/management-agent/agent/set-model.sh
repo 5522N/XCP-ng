@@ -69,6 +69,9 @@ fi
 # against a temporary copy BEFORE it replaces the real file.
 [[ -e $conf ]] || \cp -f $here/model.conf.example $conf
 tmp=$conf.new.$$
+# The new setting waits in $tmp through the model load (up to 600 s): an interruption must not leave it in agent/
+# (review finding 7). A signal ends the script; model.conf itself is replaced only after the load.
+trap '\rm -f -- $tmp; exit 130' INT; trap '\rm -f -- $tmp; exit 143' TERM; trap '\rm -f -- $tmp; exit 129' HUP
 /usr/bin/python3 -I - $conf $tmp $model "$ctx" <<'PYEOF'
 import re, sys
 src, dst, model, ctx = sys.argv[1:5]
