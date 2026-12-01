@@ -22,7 +22,14 @@ die() { echo "RUNBOOK_FAILED $rb ${2:-}: $1"; exit 1; }
 # success (xe vm-start prints nothing) would otherwise look like a failure.
 xe1() { local o rc; o=$("${DOM0[@]}" "$@" 2>&1); rc=$?; print -r -- "$o" | grep -v '^\*\*'; return $rc; }
 vmuuid() { local u; u=$(xe1 "xe vm-list name-label=${(qq)1} is-a-snapshot=false is-control-domain=false --minimal"); [[ -n $u && $u != *,* ]] || return 1; print -r -- $u; }
-vmip() { xe1 "xe vm-param-get uuid=$1 param-name=networks" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}'; }
+# vmip <uuid>: the VM's IPv4 address as its guest agent reports it in "networks" ("0/ip: a; 0/ipv4/0: a; 1/ipv4/0: b;
+# 0/ipv6/0: …"): device 0's first address when it has one, otherwise the first IPv4 address on any device. Only
+# "0/ipv4/0" used to be read (and "10/ipv4/0" matched it too), so a VM reporting its address on another device was never
+# found and the wait ran out with "no answer" although the VM was up (review item E128).
+vmip() { xe1 "xe vm-param-get uuid=$1 param-name=networks" | tr ';' '\n' | awk -F': ' '
+  { k = $1; gsub(/^ +| +$/, "", k); v = $2; gsub(/^ +| +$/, "", v) }
+  k ~ /^[0-9]+\/ipv4\/[0-9]+$/ && v ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { if (k == "0/ipv4/0") { print v; found = 1; exit } if (first == "") first = v }
+  END { if (!found && first != "") print first }'; }
 # Wait until the VM reports an address and <port> answers there (LAN clients can be slow: 3 s, retried).
 wait_probe() { local u=$1 port=$2 ip
   for i in {1..60}; do
