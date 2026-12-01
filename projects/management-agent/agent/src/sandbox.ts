@@ -64,9 +64,13 @@ const SSH_WRAPPER = [
  *  noexec mount), in which case sandbox_exec stays unavailable rather than running pi-env's ssh without a cap. */
 export function writeSshWrapper(dir: string): string | undefined {
 	const file = `${dir}/ssh-capped`;
-	writeFileSync(file, SSH_WRAPPER, { mode: 0o700 });
-	chmodSync(file, 0o700); // writeFileSync's mode applies only when it creates the file
-	try { accessSync(file, constants.X_OK); } catch { return undefined; }
+	try {
+		// A failure to write is reported like a missing program (sandbox_exec unavailable), never thrown: setup()
+		// runs while the agent starts, and a throw there would stop the whole agent, not just the sandbox tools.
+		writeFileSync(file, SSH_WRAPPER, { mode: 0o700 });
+		chmodSync(file, 0o700); // writeFileSync's mode applies only when it creates the file
+		accessSync(file, constants.X_OK);
+	} catch { return undefined; }
 	return existsSync("/bin/bash") ? file : undefined;
 }
 const OUT_MAX = 16_000;                       // characters of output kept (the tail)

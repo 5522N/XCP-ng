@@ -236,6 +236,9 @@ async function within(p: Promise<any>, ms: number) {
 	const r5 = await direct(["-T", "--", "lab-a", "probe"], "sleep", "", 300);
 	check("ssh cap: pi-env's timer (SIGTERM to the program) ends ssh itself promptly", r5.ms < 3000 && r5.code !== 0, JSON.stringify({ ms: r5.ms, code: r5.code, signal: r5.signal }));
 	delete process.env.STUB_MODE;
+	let threw = "";
+	try { check("ssh cap: a folder the program cannot be written to gives 'unavailable', not a throw at start", mod.writeSshWrapper?.(join(scratch, "no-such-dir")) === undefined); }
+	catch (e: any) { threw = String(e?.message ?? e); check("ssh cap: a folder the program cannot be written to gives 'unavailable', not a throw at start", false, threw); }
 }
 
 //@@NEXT@@
