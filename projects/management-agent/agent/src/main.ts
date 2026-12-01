@@ -28,7 +28,7 @@
 //     /api/conversations/<name>/stream (event stream).
 //   Bearer token only (a console session is refused): POST /mcp, the MCP endpoint for Claude Code (mcp.ts; no approve).
 // Conversation names: lower-case letters, digits and dashes. "ops" is the root conversation.
-import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -297,15 +297,49 @@ const mcp = createMcp({
 const TRIAGE_STATE = "/data/triage-state.json";
 const TRIAGE_WAIT_S = 15 * 60;
 let triageBusy = false;
-function triageState(): { lastAt: string; seen: Record<string, string> } {
-	try { return JSON.parse(readFileSync(TRIAGE_STATE, "utf8")); } catch { return { lastAt: new Date().toISOString(), seen: {} }; }
+type TriageState = { lastAt: string; seen: Record<string, string> };
+/** The state file's text as a state, or undefined when it is not one (empty, truncated, or the wrong shape: E059). */
+function parseTriageState(raw: string): TriageState | undefined {
+	let v: any;
+	try { v = JSON.parse(raw); } catch { return undefined; }
+	if (!v || typeof v !== "object" || Array.isArray(v)) return undefined;
+	if (typeof v.lastAt !== "string" || !Number.isFinite(Date.parse(v.lastAt))) return undefined;
+	if (!v.seen || typeof v.seen !== "object" || Array.isArray(v.seen) || !Object.values(v.seen).every((x) => typeof x === "string")) return undefined;
+	return { lastAt: v.lastAt, seen: v.seen };
+}
+/** Write the state through a temporary file and a rename (atomic on one file system), so a killed container or a
+ *  full volume leaves the old file or the new one, never a truncated one (E059). */
+function saveTriageState(st: TriageState) {
+	const tmp = `${TRIAGE_STATE}.tmp`;
+	writeFileSync(tmp, JSON.stringify(st));
+	renameSync(tmp, TRIAGE_STATE);
+}
+/** Read the state. A missing file is a first start: a fresh state, saved at once. A file that cannot be read or is
+ *  not a valid state used to give a fresh "now" on EVERY tick without being rewritten, so no alert was ever newer
+ *  and triage stayed off, silently, until someone deleted the file (E059). Now it is logged and replaced, and the
+ *  next tick reads the replacement; alerts from before the replacement are not investigated. */
+function triageState(): TriageState {
+	const fresh = (): TriageState => ({ lastAt: new Date().toISOString(), seen: {} });
+	let raw: string;
+	try { raw = readFileSync(TRIAGE_STATE, "utf8"); }
+	catch (e: any) {
+		if (e?.code !== "ENOENT") log(`triage: state file unreadable (${String(e?.code ?? e?.message ?? e).slice(0, 80)}); starting again from now`);
+		const st = fresh();
+		saveTriageState(st);
+		return st;
+	}
+	const st = parseTriageState(raw);
+	if (st) return st;
+	log("triage: state file is empty or malformed; replaced with a fresh state (alerts before now are not investigated)");
+	const replaced = fresh();
+	saveTriageState(replaced);
+	return replaced;
 }
 async function triageTick() {
 	if (triageBusy || process.env.TRIAGE_OFF === "1") return;
 	triageBusy = true;
 	try {
 		const st = triageState();
-		if (!existsSync(TRIAGE_STATE)) writeFileSync(TRIAGE_STATE, JSON.stringify(st));
 		const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [] };
 		const now = Date.now();
 		const fresh = (f.items as any[]).filter((i) => i.at > st.lastAt && i.duty !== "triage" && i.level === "alert");
@@ -314,7 +348,7 @@ async function triageTick() {
 		for (const [k, at] of Object.entries(st.seen)) if (Date.parse(at) < now - 6 * 3600_000) delete st.seen[k];
 		const todo = fresh.filter((i) => !st.seen[i.text]).slice(-8);
 		for (const i of todo) st.seen[i.text] = i.at;
-		writeFileSync(TRIAGE_STATE, JSON.stringify(st));
+		saveTriageState(st);
 		if (!todo.length) return;
 		const prompt = [
 			"AUTOMATIC INVESTIGATION. Nobody is watching; the owner reads your report later. New alerts from the standing duties:",
