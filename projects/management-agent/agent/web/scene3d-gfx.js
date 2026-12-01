@@ -102,7 +102,10 @@ export function createScene(THREE, mount, hooks) {
 	})();
 
 	// ---- helpers ----------------------------------------------------------------------------------------------------
-	const objects = new Map();   // key → { group, kind, labelY, pick: [meshes], hl(on, sel) }
+	// Keys: a VM's name; "c:<name>" for the fixed components (host, sr, backups, mac, agent, broker, llm, xo, spine, fence),
+	// so a guest that happens to be called "host" or "broker" can never take a component's place; "net:<uuid>" lanes;
+	// "flow:…" flows.
+	const objects = new Map();   // key → { group, kind, labelY, pick: [meshes] }
 	const pickables = [];        // meshes and lines the raycaster tests
 	function addPick(key, obj) { obj.userData.key = key; pickables.push(obj); }
 	function dropPicks(key) { for (let i = pickables.length - 1; i >= 0; i--) if (pickables[i].userData.key === key) pickables.splice(i, 1); }
@@ -188,7 +191,7 @@ export function createScene(THREE, mount, hooks) {
 		// Memory gauge on the top: a lit strip whose length is the share of host memory in use.
 		if (st.memFrac !== null) { const mw = (w - 1.2) * Math.min(1, st.memFrac); g.add(box(mw, 0.03, 0.12, st.memFrac > 0.9 ? M.ledWarn : M.ledInfo, -w / 2 + 0.6 + mw / 2, 0.16 + h, d / 2 - 0.35)); }
 		if (st.health === "fail") { const m = new THREE.Mesh(MARK.watched, M.markErr); m.position.set(0, 0.16 + h + 0.7, 0); m.userData.bob = true; g.add(m); }
-		comp("host", "host", g, 0.16 + h + 0.5, [body]);
+		comp("c:host", "host", g, 0.16 + h + 0.5, [body]);
 	}
 	/** Storage repository: a glass tank with its fill at the share physically used (warning colour above 85 %). */
 	function buildSr(st) {
@@ -200,7 +203,7 @@ export function createScene(THREE, mount, hooks) {
 		const rimG = new THREE.EdgesGeometry(new THREE.CylinderGeometry(0.85, 0.85, 2.0, 40, 1, true).translate(0, 1.0, 0), 30);
 		g.add(base, fill, tank, new THREE.LineSegments(rimG, M.plateLine));
 		for (const y of [0.5, 1.0, 1.5]) { const r = new THREE.Mesh(new THREE.TorusGeometry(0.86, 0.012, 4, 48).rotateX(Math.PI / 2), M.chassisLine); r.position.y = y; g.add(r); }
-		comp("sr", "sr", g, 2.5, [tank, fill]);
+		comp("c:sr", "sr", g, 3.0, [tank, fill]); // label above the backups label beside it
 	}
 	/** Backups: a vault (a block with a round door), its LED the last run's result. */
 	function buildVault(st) {
@@ -212,44 +215,44 @@ export function createScene(THREE, mount, hooks) {
 		const led = st.backup === "fail" ? M.ledBad : st.backup === "running" ? M.ledInfo : st.backup === "ok" ? M.ledOk : M.ledWarn;
 		g.add(box(0.14, 0.14, 0.03, led, 0.65, 1.3, 0.92));
 		if (st.backup === "fail") { const m = new THREE.Mesh(MARK.watched, M.markErr); m.position.set(0, 2.3, 0); m.userData.bob = true; g.add(m); }
-		comp("backups", "backups", g, 2.0, [body]);
+		comp("c:backups", "backups", g, 1.85, [body]);
 	}
 	/** The Mac: a low slab carrying the agent container, the broker (which holds the credentials) and the local model. */
 	function buildMac(st) {
 		const m = L.mac, g = new THREE.Group();
 		const slab = box(6.2, 0.18, 2.6, M.plate, m.x, 0, m.z); g.add(slab, edges(6.2, 0.18, 2.6, M.plateLine, m.x, 0, m.z));
-		comp("mac", "mac", g, 0.6, [slab]);
+		comp("c:mac", "mac", g, 0.6, [slab]);
 		const a = new THREE.Group(); a.position.set(m.agent.x, 0.18, m.agent.z);
 		const ab = box(1.5, 1.0, 1.4, M.node); a.add(ab, edges(1.5, 1.0, 1.4, M.chassisLine));
 		for (let i = 1; i < 4; i++) a.add(edges(1.5, 0.001, 1.4, M.plateLine, 0, i * 0.25, 0)); // container ribs
 		a.add(box(0.12, 0.12, 0.03, st.agent === "busy" ? M.ledInfo : M.ledOk, -0.5, 0.8, 0.71));
-		comp("agent", "agent", a, 1.6, [ab]);
+		comp("c:agent", "agent", a, 1.6, [ab]);
 		const b = new THREE.Group(); b.position.set(m.broker.x, 0.18, m.broker.z);
 		const bb = box(1.5, 0.8, 1.4, M.chassis); b.add(bb, edges(1.5, 0.8, 1.4, M.chassisLine));
 		const lock = new THREE.Mesh(new THREE.TorusGeometry(0.16, 0.045, 8, 24, Math.PI), st.lock ? M.ledWarn : M.bezel); lock.position.set(0, 0.95, 0); b.add(lock, box(0.4, 0.26, 0.2, st.lock ? M.ledWarn : M.bezel, 0, 0.82, 0));
 		b.add(box(0.12, 0.12, 0.03, st.plans ? M.ledWarn : M.ledOk, -0.5, 0.6, 0.71));
-		comp("broker", "broker", b, 1.6, [bb]);
+		comp("c:broker", "broker", b, 1.6, [bb]);
 		const llm = new THREE.Group(); llm.position.set(m.llm.x, 0.18, m.llm.z);
 		const lb = box(0.8, 0.5, 0.8, M.node); llm.add(lb, edges(0.8, 0.5, 0.8, M.chassisLine));
-		comp("llm", "llm", llm, 1.0, [lb]);
+		comp("c:llm", "llm", llm, 1.0, [lb]);
 	}
 	function buildXoComponent() {
-		if (L.xo.derived) { if (objects.has("xo")) { const o = objects.get("xo"); G.comps.remove(o.group); disposeTree(o.group); dropPicks("xo"); objects.delete("xo"); } return; }
+		if (L.xo.derived) { if (objects.has("c:xo")) { const o = objects.get("c:xo"); G.comps.remove(o.group); disposeTree(o.group); dropPicks("c:xo"); objects.delete("c:xo"); } return; }
 		const g = new THREE.Group(); g.position.set(L.xo.x, 0, L.xo.z);
 		const b = box(1.3, 0.9, 1.3, M.node); g.add(b, edges(1.3, 0.9, 1.3, M.chassisLine), solid(0.8, 0.35, 0.8, M.node, M.chassisLine, 0, 0.9, 0));
-		comp("xo", "xo", g, 1.7, [b]);
+		comp("c:xo", "xo", g, 1.7, [b]);
 	}
 	/** The spine (the host's virtual switch) and a junction where it meets each lane on the owner's side. */
 	function buildSpine() {
 		const s = L.spine, g = new THREE.Group(), len = s.z1 - s.z0;
 		g.add(box(0.2, 0.08, len, M.spine, 0, 0, s.z0 + len / 2));
 		for (const l of L.lanes) if (!l.sandbox && l.z <= s.z1 + 0.01) { const j = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.14, 20), M.bezel); j.position.set(0, 0.07, l.z); g.add(j); }
-		comp("spine", "spine", g, 0.4, []);
+		comp("c:spine", "spine", g, 0.4, []);
 	}
 	/** The fence around the sandbox lanes: posts, two rails and faint panels, with a gate (taller posts) per gateway. */
 	function buildFence() {
 		const f = L.fence;
-		if (!f) { if (objects.has("fence")) { const o = objects.get("fence"); G.comps.remove(o.group); disposeTree(o.group); objects.delete("fence"); } return; }
+		if (!f) { if (objects.has("c:fence")) { const o = objects.get("c:fence"); G.comps.remove(o.group); disposeTree(o.group); objects.delete("c:fence"); } return; }
 		const g = new THREE.Group(), gates = f.gates ?? [];
 		const inGate = (x) => gates.some((gx) => Math.abs(x - gx) < 0.75);
 		const rails = [];
@@ -271,7 +274,7 @@ export function createScene(THREE, mount, hooks) {
 		side(f.x0, f.z0, f.x1, f.z0, true); side(f.x0, f.z1, f.x1, f.z1, false); side(f.x0, f.z0, f.x0, f.z1, false); side(f.x1, f.z0, f.x1, f.z1, false);
 		for (const gx of gates) for (const dx of [-0.75, 0.75]) g.add(box(0.12, 1.3, 0.12, M.bezel, gx + dx, 0, f.z0));
 		const rg = new THREE.BufferGeometry(); rg.setAttribute("position", new THREE.Float32BufferAttribute(rails, 3)); g.add(new THREE.LineSegments(rg, M.fence));
-		comp("fence", "fence", g, 1.0, []);
+		comp("c:fence", "fence", g, 1.0, []);
 	}
 
 	// ---- lanes ------------------------------------------------------------------------------------------------------
@@ -389,7 +392,9 @@ export function createScene(THREE, mount, hooks) {
 		const vmP = (n) => vms.get(n)?.p;
 		const laneZ = (k) => L.lanes.find((l) => l.key === k)?.z;
 		const hostTop = new V3(L.host.x, L.host.h + 0.3, L.host.z), hostFront = new V3(0, 0.12, L.spine.z0 + 0.05);
-		let prev = null;
+		let prev = null, curGw = null;
+		// The gateway that serves a sandbox VM: the one with a NIC on that VM's sandbox lane (else the first one).
+		const gwFor = (v) => L.gateways.map(vmP).find((g) => g?.links?.some((l) => l.lane === v.lane)) ?? vmP(L.gateways[0]);
 		const push = (v, lift = 0) => { if (!v) return; if (prev && lift) arc(prev, v, lift, 26).slice(1).forEach((q) => pts.push(q)); else pts.push(v); prev = v; };
 		for (const s of stops) {
 			const [kind, name] = s.split(/:(.*)/s);
@@ -404,9 +409,9 @@ export function createScene(THREE, mount, hooks) {
 			else if (kind === "vmtop") { const v = vmP(name); if (!v) return null; push(new V3(v.x, (vms.get(name)?.h ?? 0.7) + 0.2, v.z), 5); }
 			else if (kind === "bus") { const v = vmP(name); if (!v) return null; push(new V3(v.x, 0.12, laneZ(v.lane) ?? v.z)); }
 			else if (kind === "spine") { const v = vmP(name); if (!v) return null; const z = laneZ(v.lane) ?? v.z; push(new V3(0, 0.12, z)); if (z > L.spine.z1 + 0.01) return null; }
-			else if (kind === "sbxbus") { const v = vmP(name), gw = vmP(L.gateways[0]); if (!v || !gw) return null; const z = laneZ(v.lane); push(new V3(v.x, 0.12, z)); push(new V3(gw.x, 0.12, z)); push(new V3(gw.x, 0.12, L.fence?.z0 ?? gw.z + 1)); }
-			else if (kind === "gate") { const gw = vmP(L.gateways[0]); if (!gw) return null; push(new V3(gw.x, 0.5, gw.z)); }
-			else if (kind === "uplink") { const gw = vmP(L.gateways[0]); if (!gw) return null; const z = laneZ(gw.lane); push(new V3(gw.x, 0.12, z), 0.5); push(new V3(L.halfW + 1.5, 0.2, z)); }
+			else if (kind === "sbxbus") { const v = vmP(name), gw = gwFor(v); if (!v || !gw) return null; curGw = gw; const z = laneZ(v.lane); push(new V3(v.x, 0.12, z)); push(new V3(gw.x, 0.12, z)); push(new V3(gw.x, 0.12, L.fence?.z0 ?? gw.z + 1)); }
+			else if (kind === "gate") { const gw = curGw; if (!gw) return null; push(new V3(gw.x, 0.5, gw.z)); }
+			else if (kind === "uplink") { const gw = curGw; if (!gw) return null; const z = laneZ(gw.lane); push(new V3(gw.x, 0.12, z), 0.5); push(new V3(L.halfW + 1.5, 0.2, z)); }
 			else if (kind === "out") { const last = pts[pts.length - 1]; if (last) push(new V3(last.x + 3, last.y, last.z)); }
 		}
 		return pts.length >= 2 ? pts : null;
@@ -574,7 +579,8 @@ export function createScene(THREE, mount, hooks) {
 	};
 	canvas.addEventListener("pointerup", endPtr); canvas.addEventListener("pointercancel", endPtr);
 	canvas.addEventListener("pointerleave", () => { hoverAt = null; if (hoverKey) { setHover(null); hooks.onHover(null); } });
-	canvas.addEventListener("wheel", (e) => { e.preventDefault(); zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY)) * 0.0022)); lastInteract = performance.now(); }, { passive: false });
+	// Wheel on the whole stage (labels sit above the canvas), except over the card, which scrolls itself.
+	mount.addEventListener("wheel", (e) => { if (e.target.closest?.(".s3-card")) return; e.preventDefault(); zoom(Math.exp(Math.max(-60, Math.min(60, e.deltaY)) * 0.0022)); }, { passive: false });
 	let hoverAt = null;
 
 	// ---- highlight -------------------------------------------------------------------------------------------------------

@@ -46,6 +46,24 @@ check("fixtures: the gateway links to all three of its lanes", gw.links.length =
 check("fixtures: a multi-homed VM links to each lane (db-01: backend + storage)", L.vms.find((p) => p.key === "db-01").links.length === 2);
 check("fixtures: sandboxes sit inside the fence", L.vms.filter((p) => p.key.startsWith("sbx-")).every((p) => p.z > L.fence.z0 && p.z < L.fence.z1 && Math.abs(p.x) < L.fence.x1));
 
+// ---- two sandbox networks, one gateway on both, and a VM named like a component ("host") ----
+{
+	const nets2 = [...MOCK_NETWORKS, { name: "agents-beta", uuid: "0000001e-0000-4000-8000-00000000001e", bridge: "xapi4", mtu: 1500, pifs: [], private: true }];
+	const ref = (k, d) => { const x = nets2.find((y) => y.name === k); return { device: d, network: x.name, network_uuid: x.uuid }; };
+	const vms = [
+		{ name: "host", uuid: "u-h", power_state: "Running", tags: [], networks: [ref("lan", 0)] },
+		{ name: "gw-02", uuid: "u-g", power_state: "Running", tags: [], networks: [ref("lan", 0), ref("agents-alpha", 1), ref("agents-beta", 2)] },
+		...["alpha", "beta"].flatMap((o) => [1, 2, 3].map((i) => ({ name: `sbx-${o}-0${i}`, uuid: `u-${o}${i}`, power_state: "Running", tags: ["sandbox"], networks: [ref(`agents-${o}`, 0)] }))),
+	];
+	const r2 = vms.map((v) => buildRow(v, undefined));
+	const L2 = layoutScene({ rows: r2, networks: nets2 });
+	const sbxLanes = L2.lanes.filter((l) => l.sandbox);
+	check("two sandbox networks: both lanes last, inside one fence", sbxLanes.length === 2 && L2.lanes.slice(-2).every((l) => l.sandbox) && sbxLanes.every((l) => l.z > L2.fence.z0 && l.z < L2.fence.z1));
+	check("two sandbox networks: every sandbox inside the fence", L2.vms.filter((p) => p.key.startsWith("sbx-")).every((p) => p.z > L2.fence.z0 && p.z < L2.fence.z1));
+	check("two sandbox networks: the gateway links to both and stands at the gate", L2.gateways[0] === "gw-02" && L2.vms.find((p) => p.key === "gw-02").links.length === 3 && L2.vms.find((p) => p.key === "gw-02").z < L2.fence.z0);
+	check("a VM named \"host\" is an ordinary VM in the layout", L2.vms.some((p) => p.key === "host" && !p.gateway));
+}
+
 // ---- generated fleets: 5 to 60 VMs, one VM with no network ----
 const nets = MOCK_NETWORKS;
 for (const n of [5, 12, 29, 45, 60]) {

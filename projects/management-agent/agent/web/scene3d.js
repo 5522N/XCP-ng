@@ -119,7 +119,7 @@ function mount() {
 		h("div", { class: "s3-leg-grid" }, MARKS.map(([k, g, w, why]) => h("div", { class: `s3-leg ${k === "stale" ? "muted" : k === "reboot" || k === "failed" ? "warn" : "bad"}`, title: why }, h("span", { class: "s3-glyph", "aria-hidden": "true", text: g }), h("span", { text: w })))),
 		h("div", { class: "label muted", text: "flows" }),
 		h("div", { class: "s3-leg-grid" }, Object.entries(FLOWS).map(([k, f]) => h("div", { class: `s3-leg flow f-${k}`, title: f.what }, h("span", { class: "s3-swatch", "aria-hidden": "true" }), h("span", { text: f.title })))),
-		h("div", { class: "hint s3-leg-note", text: "height = cpu · strip = memory · ghost = halted · bars = paused · lime = selected" }));
+		h("div", { class: "hint s3-leg-note", text: "height = cpu · strip = memory · ghost = halted · bars = paused · lime = selected · ring across the floor = a guard check (every 30 s)" }));
 	const changes = h("div", { class: "s3-changes", id: "s3-changes", "aria-hidden": "true" });
 	body.replaceChildren(stage, bar, legend, changes,
 		h("p", { class: "sr-only", id: "s3-summary" }), h("div", { class: "sr-only", id: "s3-live", "aria-live": "polite" }));
@@ -141,8 +141,14 @@ function syncRunning() {
 	if (visible()) {
 		S.gfx.start();
 		if (!S.timer) S.timer = setInterval(() => { if (visible()) refresh().catch(() => {}); }, POLL_MS);
-		// Guard sweep: the guard checks every 30 s; one calm ring across the floor per tick.
-		if (!S.sweepTimer) S.sweepTimer = setInterval(() => { if (visible()) S.gfx.sweep(); }, 30_000);
+		// Guard sweep: one calm ring across the floor per guard tick. The guard checks every 30 s; when the watch feed
+		// gives its last run time, the rings follow that clock (one at each 30 s step after it), otherwise a plain 30 s timer.
+		if (!S.sweepTimer) S.sweepTimer = setInterval(() => {
+			if (!visible()) return;
+			const last = Date.parse(S.data.watch?.status?.guard?.last ?? ""), now = Date.now();
+			const due = Number.isFinite(last) ? (now - last) % 30_000 < 1000 : now - (S.lastSweep ?? 0) >= 30_000;
+			if (due && now - (S.lastSweep ?? 0) > 5000) { S.lastSweep = now; S.gfx.sweep(); }
+		}, 1000);
 	} else {
 		S.gfx.stop(); clearInterval(S.timer); clearInterval(S.sweepTimer); S.timer = 0; S.sweepTimer = 0;
 	}
@@ -299,6 +305,7 @@ function describe(L) {
 		`Xen Orchestra: ${L.xo.derived ? L.xo.vm : "not identified among the VMs"}.`,
 		attn.length ? `Needing attention: ${attn.map((r) => `${r.name} (${vmIssues(r).join(", ")})`).join("; ")}.` : "No VM needs attention.",
 		kinds.length ? `Active now: ${kinds.join(", ")}.` : "No plan, backup, patch run or collection is running.",
+		S.data.watch?.status?.guard ? `The guard checks every 30 s (last ${ago(S.data.watch.status.guard.last)}: ${S.data.watch.status.guard.summary ?? (S.data.watch.status.guard.ok ? "ok" : "attention")}).` : "",
 	].filter(Boolean).join(" ");
 }
 
@@ -329,13 +336,13 @@ function labelFor(key, text, cls, aria) {
 function syncLabels(L, states) {
 	const want = [];
 	const host = S.data.host, sr = srOf(), cs = compState();
-	want.push(labelFor("host", host?.name ?? "host", "comp", `Host ${host?.name ?? ""}: health ${cs.health}${cs.memFrac !== null ? `, memory ${Math.round(cs.memFrac * 100)} % used` : ""}`));
-	want.push(labelFor("agent", "agent", "comp small", "Agent container on this Mac"));
-	want.push(labelFor("broker", `broker${cs.lock ? " · lock" : ""}`, "comp small", `Broker on this Mac: ops lock ${cs.lock ? "held" : "free"}, ${plural(cs.plans, "plan")} waiting for your approval`));
-	want.push(labelFor("llm", "local model", "comp small", "Local language model on this Mac"));
-	if (!L.xo.derived) want.push(labelFor("xo", "xen orchestra", "comp small", "Xen Orchestra (not identified among the VMs)"));
-	want.push(labelFor("sr", `storage${sr ? ` · ${Math.round(sr.physical_used_pct)} %` : ""}`, "comp small", `Storage repository ${sr?.name ?? ""}${sr ? `: ${sr.physical_used_pct} % physically used` : ""}`));
-	want.push(labelFor("backups", `backups${cs.backup === "running" ? " · running" : cs.backup === "fail" ? " · failed" : ""}`, `comp small ${cs.backup === "fail" ? "bad" : ""}`, `Backups: last run ${cs.backup ?? "unknown"}`));
+	want.push(labelFor("c:host", host?.name ?? "host", "comp", `Host ${host?.name ?? ""}: health ${cs.health}${cs.memFrac !== null ? `, memory ${Math.round(cs.memFrac * 100)} % used` : ""}`));
+	want.push(labelFor("c:agent", "agent", "comp small", "Agent container on this Mac"));
+	want.push(labelFor("c:broker", `broker${cs.lock ? " · lock" : ""}`, "comp small", `Broker on this Mac: ops lock ${cs.lock ? "held" : "free"}, ${plural(cs.plans, "plan")} waiting for your approval`));
+	want.push(labelFor("c:llm", "local model", "comp small", "Local language model on this Mac"));
+	if (!L.xo.derived) want.push(labelFor("c:xo", "xen orchestra", "comp small", "Xen Orchestra (not identified among the VMs)"));
+	want.push(labelFor("c:sr", `storage${sr ? ` · ${Math.round(sr.physical_used_pct)} %` : ""}`, "comp small", `Storage repository ${sr?.name ?? ""}${sr ? `: ${sr.physical_used_pct} % physically used` : ""}`));
+	want.push(labelFor("c:backups", `backups${cs.backup === "running" ? " · running" : cs.backup === "fail" ? " · failed" : ""}`, `comp small ${cs.backup === "fail" ? "bad" : ""}`, `Backups: last run ${cs.backup ?? "unknown"}`));
 	for (const l of L.lanes) {
 		want.push(labelFor(l.key, `${l.name}\u0000${l.kind}${l.bridge ? ` · ${l.bridge}` : ""}`, `lane ${l.sandbox ? "sbx" : ""}`, `Network ${l.name}, ${l.kind}${l.bridge ? `, bridge ${l.bridge}` : ""}, ${plural(l.attached, "VM")}`));
 		for (const p of L.vms.filter((v) => v.lane === l.key)) { // a gateway counts under its primary lane
@@ -377,10 +384,10 @@ function onFrame(g) {
 	}
 	if (S.card) placeCard();
 	const tip = $("#s3-tip");
-	if (S.hoverKey && S.hoverKey.startsWith("flow:") && S.hoverAt) {
-		const f = S.flows.get(S.hoverKey);
-		tip.hidden = !f; if (f) { tip.textContent = flowTitle(f); tip.style.transform = `translate(${Math.round(S.hoverAt.x)}px, ${Math.round(S.hoverAt.y)}px)`; }
-	} else tip.hidden = true;
+	// Tooltip under the pointer: a flow's title, or a component's one-line status (the same words as its button's name).
+	const tipText = S.hoverKey && S.hoverAt && S.hoverKey !== S.card?.key ? (S.hoverKey.startsWith("flow:") ? (S.flows.get(S.hoverKey) ? flowTitle(S.flows.get(S.hoverKey)) : null) : S.desc.get(S.hoverKey) ?? null) : null;
+	tip.hidden = !tipText;
+	if (tipText) { if (tip.textContent !== tipText) tip.textContent = tipText; tip.style.transform = `translate(${Math.round(S.hoverAt.x)}px, ${Math.round(S.hoverAt.y)}px)`; }
 }
 
 // ---- the unfurled card ------------------------------------------------------------------------------------------------------
@@ -410,7 +417,7 @@ function fillCard(card) {
 		h("button", { type: "button", class: "btn ghost icon s3-close", "aria-label": "Close the card (Esc)", onclick: closeCard, text: "×" }));
 	const acts = (...b) => h("div", { class: "row tight s3-acts" }, b.filter(Boolean));
 	const go = (text, fn) => h("button", { type: "button", class: "btn ghost", onclick: fn, text });
-	const r = fleet.byName.get(k);
+	const r = k.startsWith("c:") || k.startsWith("net:") || k.startsWith("flow:") ? null : fleet.byName.get(k); // component keys never resolve to a VM
 	let kids;
 	if (r) kids = vmCard(r, head, acts, go);
 	else if (k.startsWith("net:")) kids = laneCard(k, head);
@@ -464,7 +471,7 @@ function laneCard(k, head) {
 }
 function compCard(k, head, acts, go) {
 	const d = S.data, cs = compState();
-	if (k === "host") {
+	if (k === "c:host") {
 		const host = d.host, sr = srOf(), checks = d.health?.checks ?? [];
 		const fails = checks.filter((c) => c.result === "FAIL");
 		return [head("host", host?.name ?? "host", h("span", { class: `status ${cs.health === "ok" ? "ok" : cs.health === "fail" ? "fail" : "info"}`, text: cs.health })),
@@ -476,19 +483,19 @@ function compCard(k, head, acts, go) {
 			fails.length ? h("div", { class: "callout error" }, h("span", { class: "label", text: "failing checks" }), h("div", { text: fails.map((c) => `${c.check}: ${c.detail}`).join("; ") })) : null,
 			acts(go("host tab", () => hooks.showTab("host")))];
 	}
-	if (k === "sr") { const sr = srOf(); return [head("storage", sr?.name ?? "storage"), dl([["type", sr?.type], ["size", sr ? gib(sr.size_gib) : null], ["allocated", sr ? gib(sr.allocated_gib) : null], ["physically used", sr ? `${sr.physical_used_pct} % · ${gib(sr.physical_used_gib)}` : null]]), sr ? bar(sr.physical_used_pct) : null]; }
-	if (k === "backups") {
+	if (k === "c:sr") { const sr = srOf(); return [head("storage", sr?.name ?? "storage"), dl([["type", sr?.type], ["size", sr ? gib(sr.size_gib) : null], ["allocated", sr ? gib(sr.allocated_gib) : null], ["physically used", sr ? `${sr.physical_used_pct} % · ${gib(sr.physical_used_gib)}` : null]]), sr ? bar(sr.physical_used_pct) : null]; }
+	if (k === "c:backups") {
 		const b = d.backups;
 		return [head("backups", cs.backup === "running" ? "running now" : "backups"),
 			dl([...(b?.jobs ?? []).map((j) => [j.kind, `${j.name}${j.mode ? ` · ${j.mode}` : ""}`]), ...(b?.recent_runs ?? []).slice(0, 4).map((r) => [fmtDate(r.started), `${r.job} · ${r.status}${r.minutes ? ` · ${r.minutes} min` : ""}`, r.status === "success" ? null : /fail/i.test(r.status) ? "bad" : null])]),
 			acts(go("backups tab", () => hooks.showTab("backups")))];
 	}
-	if (k === "agent") return [head("this mac", "agent container"), h("p", { class: "s3-p", text: "Conversations, standing duties (guard, autopilot, inventory, log sweep) and this console. It asks the broker for everything; it holds no credentials." }), dl([["model", d.status?.model], ["ops lock", cs.lock ? "held" : "free"]])];
-	if (k === "broker") return [head("this mac", "broker"), h("p", { class: "s3-p", text: "Holds the credentials, runs plans only after your Touch ID, and runs the guard, autopilot and inventory collection." }),
+	if (k === "c:agent") return [head("this mac", "agent container"), h("p", { class: "s3-p", text: "Conversations, standing duties (guard, autopilot, inventory, log sweep) and this console. It asks the broker for everything; it holds no credentials." }), dl([["model", d.status?.model], ["ops lock", cs.lock ? "held" : "free"]])];
+	if (k === "c:broker") return [head("this mac", "broker"), h("p", { class: "s3-p", text: "Holds the credentials, runs plans only after your Touch ID, and runs the guard, autopilot and inventory collection." }),
 		dl([["ops lock", d.lock?.held ? `held${d.lock.info?.holder ? ` · ${d.lock.info.holder}` : ""}${d.lock.patch_run ? " · patch run" : ""}` : "free"], ["plans waiting", String(cs.plans)], ["inventory", fleet.inventory ? `${fleet.inventory.running ? "collecting now" : `collected ${ago(fleet.inventory.generated_at)}`}` : "not read"]])];
-	if (k === "llm") return [head("this mac", "local model"), dl([["model", d.status?.model], ["where", d.status?.llm]])];
-	if (k === "xo") return [head("component", "xen orchestra"), h("p", { class: "s3-p", text: "Not identified among the VMs (the inventory marks it with the policy \"manual\"). Drawn here as its own component on the path from the broker to the host." })];
-	if (k === "mac") return [head("this mac", "the management Mac"), h("p", { class: "s3-p", text: "The agent container, the broker and the local model run here, outside the host." })];
+	if (k === "c:llm") return [head("this mac", "local model"), dl([["model", d.status?.model], ["where", d.status?.llm]])];
+	if (k === "c:xo") return [head("component", "xen orchestra"), h("p", { class: "s3-p", text: "Not identified among the VMs (the inventory marks it with the policy \"manual\"). Drawn here as its own component on the path from the broker to the host." })];
+	if (k === "c:mac") return [head("this mac", "the management Mac"), h("p", { class: "s3-p", text: "The agent container, the broker and the local model run here, outside the host." })];
 	return [head("component", k)];
 }
 function placeCard() {
@@ -548,9 +555,11 @@ export async function renderScene3d() {
 	try {
 		if (!S.mounted) mount();
 		if (S.failed) return;
-		if (!S.gfx) { S.loading ??= boot(); if (!(await S.loading)) return; await refresh(true); syncRunning(); return; }
-		syncRunning();
-		await refresh(false);
+		if (!S.gfx) { S.loading ??= boot(); if (!(await S.loading)) return; }
+		syncRunning(); // before the data: a failing first load must not leave the poll unarmed
+		// The first SUCCESSFUL draw frames the view (if the first load fails, the next one that works does it).
+		await refresh(!S.drawn);
+		S.drawn = true;
 	} catch (e) {
 		const msg = $("#s3-msg");
 		if (msg) { msg.hidden = false; msg.className = "callout error s3-msg"; msg.replaceChildren(h("span", { class: "label", text: "error" }), h("div", { text: `Could not refresh the 3D view: ${e?.message ?? e}` })); setTimeout(() => { if (S.gfx) msg.hidden = true; }, 8000); }

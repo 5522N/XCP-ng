@@ -17,6 +17,7 @@
 //   100 – 118 s  a monthly patch run is in progress (host → VMs)
 // Net traffic per VM already varies: fixtures.mockStats() draws new figures every 10 s.
 //
+// Name clash test: #extra=host,broker adds VMs named like the scene's components.
 // Scale test: a hash such as #vms=60 adds placeholder VMs (app-01 …) until the fleet has that many, before the console
 // loads, to check the 3D layout and frame time with a large fleet.
 
@@ -41,6 +42,13 @@ if (want > MOCK_VMS.length) {
 		const e = structuredClone(invOf(t.name)); e.vm = name; e.uuid = uuid; e.policy = "auto";
 		MOCK_INVENTORY.vms.push(e);
 	}
+}
+
+// ---- name clash test: #extra=host,broker adds VMs with those names (a guest may share a component's name) ----------
+for (const name of (hash.get("extra") ?? "").split(",").filter((n) => /^[a-z0-9-]{1,30}$/.test(n) && !byName(n))) {
+	const t = byName("dns-01"), uuid = newUuid();
+	MOCK_VMS.push({ ...structuredClone(t), name, uuid });
+	const e = structuredClone(invOf("dns-01")); e.vm = name; e.uuid = uuid; MOCK_INVENTORY.vms.push(e);
 }
 
 // ---- the activity cycle -----------------------------------------------------------------------------------------------
