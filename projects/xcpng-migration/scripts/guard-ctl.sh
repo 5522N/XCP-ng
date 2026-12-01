@@ -11,13 +11,22 @@
 #        guard-ctl.sh unhold <vm>
 # Release a contained VM: approve its vm_release plan in the console (Touch ID), or by hand:
 #        zsh scripts/vm-contain.sh release <vm> "<why>"
-# Every change is written to LOG.md.
+# Every change is written to LOG.md, with who ran it (VMH000_ACTOR, see below) and the parent process.
 set -u
 here=${0:A:h}
 S=~/.local/share/vmh000-xcpng
 CFG=$S/guard.json HOLD=$S/guard-hold.json
 cmd=${1:-status}
-logit() { print -r -- "**$(date +%H:%M) Guard settings** (guard-ctl.sh, by the owner on the Mac): $*" | /usr/bin/python3 -I $here/log-append.py $here/../LOG.md $(date +%F) >/dev/null; echo "$*"; }
+# Who made the change, for LOG.md (E112, 2026-12-01: every entry used to say "by the owner", whoever ran it, so the
+# audit trail of this safety switch could not tell the owner from an agent session or a test script). Set
+# VMH000_ACTOR (for example VMH000_ACTOR=owner); otherwise a run from Claude Code (CLAUDECODE set) says so, and
+# anything else is "an unknown session". The parent process's command line is logged too. Both are cut short and
+# stripped of control characters, as they land in the operations record.
+actor=${VMH000_ACTOR:-${CLAUDECODE:+a Claude Code session}}
+actor=${${${actor:-an unknown session}//[[:cntrl:]]/ }[1,60]}
+parent=$(ps -o command= -p $PPID 2>/dev/null)
+parent=${${parent//[[:cntrl:]]/ }[1,80]}
+logit() { print -r -- "**$(date +%H:%M) Guard settings** (guard-ctl.sh, by $actor on the Mac; parent process: ${parent:-unknown}): $*" | /usr/bin/python3 -I $here/log-append.py $here/../LOG.md $(date +%F) >/dev/null; echo "$*"; }
 py() { /usr/bin/python3 -I -c "$1" "${@:2}"; }   # every value goes in as an argument, never into the code
 [[ -f $CFG ]] || { echo "no $CFG yet: the broker writes it on its first start with the guard"; exit 1; }
 case $cmd in
