@@ -161,6 +161,7 @@ export function createAutopilot(d: AutopilotDeps) {
 	}
 	/** Returns true when the runbook's plan started (false: not allowed now, or the operation lock was busy). */
 	async function run(rb: Rb, target: string, verb: string, args: Record<string, unknown>, summary: string, why: string): Promise<boolean> {
+		lockWasBusy = false; // first, so a refused call never leaves an earlier call's busy flag behind
 		const no = allowed(rb, target);
 		if (no) {
 			// E085: "already running" is the normal state on the cycles after a runbook started (a start, reboot or patch
@@ -171,7 +172,6 @@ export function createAutopilot(d: AutopilotDeps) {
 			await once(`${rb}:${target}:${no}`, `autopilot did NOT ${rb} ${target}: ${no} (${why})`, per);
 			return false;
 		}
-		lockWasBusy = false;
 		const t = now();
 		// The key is stable for this attempt (target, day, how many ran today): when the operation lock is busy the
 		// same approved plan is picked up again next cycle instead of a new one each minute.

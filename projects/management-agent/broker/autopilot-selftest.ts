@@ -38,7 +38,7 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		let plans: { verb: string; args: any; key: string; by: string }[] = [], statusOf: Record<string, string> = {}, lockBusy = false;
 		// Like plans.ts createInternal + execute: a key made while the lock was busy keeps its approved plan, and that
 		// plan lapses (status expired, execute answers 409) once it has waited more than 45 min (RUN_WINDOW_MS).
-		let waiting: Record<string, number> = {}, dom0Down = false, lockFollowsPlans = false;
+		let waiting: Record<string, number> = {}, dom0Down = false, lockFollowsPlans = false, failUuids: string[] = [];
 		const deps = {
 			stateDir: dir, configFile: cfgFile, now: () => now,
 			dom0: async () => { if (dom0Down) throw new Error("dom0: ssh: connect timed out"); return Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"); },
@@ -49,6 +49,7 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 				if (waiting[key] !== undefined && now - waiting[key] > 45 * 60_000) { const e: any = new Error("plan p-lapsed is expired; only an approved plan runs"); e.status = 409; throw e; }
 				if (lockBusy || (lockFollowsPlans && Object.values(statusOf).includes("executing"))) { waiting[key] ??= now; const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
 				delete waiting[key];
+				if (failUuids.includes(args?.uuid)) { const e: any = new Error("XO: snapshot call failed"); e.status = 502; throw e; }
 				const id = `p-${plans.length}`; plans.push({ verb, args, key, by }); statusOf[id] = "executing"; return { id, status: "executing" };
 			},
 			planStatus: (id: string) => statusOf[id], busy: async () => ({ all: false, vms: [] as string[] }),
@@ -210,6 +211,17 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		now = Date.parse("2026-12-03T07:00:00Z"); await ap.tick();
 		check("autopilot snapshot: all due snapshots are deleted the same day, one at a time, none left waiting, none twice",
 			sameDay.length === 3 && new Set(sameDay).size === 3 && leftWaiting === 0 && plans.length === 3, `${sameDay.join()} waiting=${leftWaiting} total=${plans.length}`);
+		// A snapshot stopped by its breaker, first in the list, must not hold the others back after one busy-lock cycle
+		// (run() used to keep the busy flag of an earlier call when it refused one).
+		ap = fresh(); now = Date.parse("2026-12-02T07:00:00Z");
+		snaps = [old(1)]; failUuids = [old(1).uuid];
+		for (const at of ["2026-12-02T07:00:00Z", "2026-12-02T07:01:00Z", "2026-12-03T07:00:00Z", "2026-12-03T07:01:00Z"]) { now = Date.parse(at); await ap.tick(); }
+		const brk1 = (ap.status() as any).breaker[`snapshot:${old(1).uuid}`];
+		failUuids = []; snaps = [old(1), old(2), old(3)];
+		now = Date.parse("2026-12-04T07:00:00Z"); lockBusy = true; await ap.tick(); lockBusy = false;
+		for (let i = 1; i <= 6; i++) { now = Date.parse("2026-12-04T07:00:00Z") + i * 60_000; await ap.tick(); for (const id of Object.keys(statusOf)) statusOf[id] = "done"; }
+		check("autopilot snapshot: one stopped by its breaker does not hold the others back after a busy-lock cycle",
+			brk1 === 2 && plans.map((p) => p.args.uuid).sort().join() === [old(2).uuid, old(3).uuid].join(), `breaker=${brk1} started=${plans.map((p) => p.args.name).join()}`);
 		lockFollowsPlans = false; snaps = [];
 
 		// patch retry: this month's failures, in working hours, never xo.
