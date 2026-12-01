@@ -51,6 +51,9 @@ export type GwEvent = { at: number; kind: "lan-drop" | "in-drop" | "martian" | "
 export type Finding = {
 	id: string; rule: "G1" | "G2" | "G3" | "G4" | "G5"; vm: string; uuid?: string; first: string; last: string;
 	evidence: string; mode: Mode | "alert"; action?: string; contained_at?: string; attempts?: number;
+	/** F10: when the guard saw that the VM it had contained was released (a fresh dom0 read); the finding is then
+	 *  closed: it no longer matches new hits and is no evidence for containing by policy. */
+	released_at?: string;
 };
 
 // ---------------------------------------------------------------------------------------------------
@@ -161,6 +164,27 @@ export function parseInventory(text: string): Inventory {
 		else if (f[0] === "VIF" && f.length >= 3) inv.macs[f[2].toLowerCase()] = f[1];
 	}
 	return inv;
+}
+
+/** F10: is a VM the guard contained still contained? A FRESH dom0 read (never the 5-minute inventory, which lacks
+ *  the contained tag straight after a pause): its tags and power state, one "C|<uuid>|<tags>|<power-state>" line per
+ *  VM, then END|1. Only uuids of the XAPI form are ever put into the script. */
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export function containedScript(uuids: string[]): string {
+	return uuids.filter((u) => UUID_RE.test(u)).map((u) => `echo "C|${u}|$(xe vm-param-get uuid=${u} param-name=tags | tr -d ' ')|$(xe vm-param-get uuid=${u} param-name=power-state)"`).join("\n") + `\necho "END|1"\n`;
+}
+/** The uuids that are positively RELEASED: the read ended (END line), the VM's line is there, the contained tag is
+ *  gone and it runs. Anything else (no line, a cut read, a paused or halted VM, the tag still on) is "contained". */
+export function parseReleased(text: string, uuids: string[]): Set<string> {
+	const out = new Set<string>();
+	const lines = text.split("\n");
+	if (!lines.some((l) => l.trim() === "END|1")) return out;
+	for (const l of lines) {
+		const f = l.trim().split("|");
+		if (f[0] !== "C" || f.length !== 4 || !uuids.includes(f[1]) || !UUID_RE.test(f[1])) continue;
+		if (!f[2].split(",").includes("contained") && f[3] === "running") out.add(f[1]);
+	}
+	return out;
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -348,6 +372,15 @@ export function createGuard(d: GuardDeps) {
 	let gwSkew: number | undefined, skewTold = false; // E098: agent-gw's clock minus the Mac's (s), when it prints it
 	let lastTick: string | undefined, sourceErrors: string[] = []; // the last tick whose rules ran, and what failed in it
 
+	/** F10: a hit names a VM (by dom0 uuid) that the inventory does not know yet (made since the last read): read the
+	 *  inventory again at once rather than up to 5 minutes later, at most once a minute. A failure keeps the old one. */
+	let invTried = 0;
+	async function knowVm(uuid: string | undefined, t: number) {
+		if (!uuid || inv.vms[uuid] || t - Math.max(invAt, invTried) <= MIN) return;
+		invTried = t;
+		try { inv = parseInventory(await d.dom0(INVENTORY_SCRIPT)); invAt = t; } catch {}
+	}
+
 	/** Scope and whether the guard may act on this VM for this rule. */
 	function decide(c: GuardConfig, uuid: string | undefined, rule: Finding["rule"]): { mode: Mode | "alert"; why?: string } {
 		if (rule === "G4") return { mode: "alert", why: "G4 never contains" };
@@ -474,21 +507,64 @@ export function createGuard(d: GuardDeps) {
 				if (h.rule !== "G1" && h.rule !== "G5" && (busy.all || busy.vms.includes(h.vm))) return false; // legitimately busy
 				return true;
 			});
+			const iso = new Date(t).toISOString();
+			const keyOf = (x: { rule: string; uuid?: string; vm: string }) => `${x.rule}:${x.uuid ?? x.vm}`;
+			// A finding still open for this hit: same rule and VM, seen in the last 10 minutes, and not closed by a release.
+			const openFor = (h: Hit) => st.findings.find((x) => keyOf(x) === keyOf(h) && !x.released_at && Date.parse(x.last) > t - 10 * MIN);
+			// F10: a hit on a finding whose VM the guard contained used to be ignored for as long as the behaviour went
+			// on, even after the owner released the VM. Now such VMs are checked with ONE fresh dom0 read (only when such
+			// a hit exists). Released (positively: read complete, tag gone, running): every finding of the VM is closed,
+			// and its evidence from before the release is forgotten, so the release itself cannot cause a second pause
+			// from old events; behaviour after the release opens a new finding. A failed or unclear read: still contained.
+			const toCheck = [...new Set(hits.map((h) => openFor(h)).filter((f) => f?.contained_at && f.uuid && UUID_RE.test(f.uuid)).map((f) => f!.uuid!))];
+			let released = new Set<string>();
+			if (toCheck.length) { try { released = parseReleased(await d.dom0(containedScript(toCheck)), toCheck); } catch {} }
+			for (const u of released) {
+				let vmName = u;
+				for (const f of st.findings) if (f.uuid === u && f.contained_at && !f.released_at) { f.released_at = iso; vmName = f.vm; }
+				// Gateway events carry agent-gw's clock: everything of this VM up to the newest event already counted goes.
+				const evCut = Math.max(t, st.gwLast ?? 0);
+				const macs = new Set(Object.entries(inv.macs).filter(([, v]) => v === u).map(([m]) => m));
+				for (let i = events.length - 1; i >= 0; i--) if (events[i].mac && macs.has(events[i].mac!) && events[i].at <= evCut) events.splice(i, 1);
+				for (const s of samples) if (s.at <= t) s.vms = s.vms.filter((v) => v.uuid !== u);
+				await d.logmd(`Guard** ${vmName}: released (no contained tag, running); its guard findings are closed and its earlier evidence no longer counts.`);
+			}
 			for (const h of hits) {
-				const key = `${h.rule}:${h.uuid ?? h.vm}`;
-				let f = st.findings.find((x) => `${x.rule}:${x.uuid ?? x.vm}` === key && Date.parse(x.last) > t - 10 * MIN);
-				const iso = new Date(t).toISOString();
+				if (h.uuid && released.has(h.uuid)) continue; // its evidence predates the release (forgotten above)
+				let f = openFor(h);
 				if (f) {
 					f.last = iso; f.evidence = h.evidence;
-					// A containment that failed is retried every cycle while the finding lasts, up to 5 attempts.
-					if (f.mode === "act" && !f.contained_at && (f.attempts ?? 1) < 5) {
+					// F10: decided again on every hit, not only when the finding was made: the owner may have set the scope
+					// to act by hand, or the inventory now knows the VM. Only ever raised (alert -> observe -> act).
+					if (f.mode !== "act" || !f.contained_at) await knowVm(h.uuid, t);
+					const dec = decide(c, h.uuid, h.rule);
+					const rank = { alert: 0, observe: 1, act: 2 } as const;
+					const was = f.mode;
+					if (rank[dec.mode] > rank[f.mode]) {
+						f.mode = dec.mode;
+						if (dec.mode === "observe") {
+							// Counted once, as a finding made in observe mode would have been.
+							const scope = h.uuid && inv.vms[h.uuid]?.tags.includes("sandbox") ? "sandboxes" : "others";
+							st.wouldAct[scope] = (st.wouldAct[scope] ?? 0) + 1;
+							f.action = "would pause (observe mode)";
+							await d.logmd(`Guard finding (observe)** ${h.vm} (${h.rule}, \`${f.id}\`, was ${was}): ${h.evidence}. In act mode it would have been paused.`);
+							await d.notify("vmh000 guard (observe)", `${h.vm}: ${h.rule} would pause: ${h.evidence}`.slice(0, 240));
+						} else f.attempts = 0; // act: the retry below makes attempt 1 now
+					}
+					// A containment that failed is retried every cycle while the finding lasts, up to 5 attempts, and
+					// only while the scope still says act (the owner may have set it back to observe).
+					if (f.mode === "act" && !f.contained_at && (f.attempts ?? 1) < 5 && dec.mode === "act") {
 						f.attempts = (f.attempts ?? 1) + 1;
 						const r = await d.contain(h.vm, `guard ${h.rule}: ${h.evidence}`);
 						f.action = r.ok ? `paused (attempt ${f.attempts})` : `pause FAILED (attempt ${f.attempts}): ${r.line.slice(0, 160)}`;
+						const raised = was !== "act" ? `, was ${was}: the scope acts now` : "";
 						if (r.ok) {
 							f.contained_at = iso;
-							await d.logmd(`GUARD CONTAINED** ${h.vm} (${h.rule}, finding \`${f.id}\`, attempt ${f.attempts}): ${h.evidence}.`);
+							await d.logmd(`GUARD CONTAINED** ${h.vm} (${h.rule}, finding \`${f.id}\`, attempt ${f.attempts}${raised}): ${h.evidence}.`);
 							await d.notify("vmh000 GUARD: VM paused", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
+						} else if (raised) {
+							await d.logmd(`GUARD CONTAINMENT FAILED** ${h.vm} (${h.rule}, finding \`${f.id}\`${raised}): ${h.evidence}. ${f.action}`);
+							await d.notify("vmh000 GUARD: pause FAILED, retrying", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
 						} else if (f.attempts === 5) {
 							await d.logmd(`GUARD COULD NOT CONTAIN** ${h.vm} (${h.rule}, \`${f.id}\`) after 5 attempts: ${f.action}. The owner must stop it by hand.`);
 							await d.notify("vmh000 GUARD FAILED", `could not pause ${h.vm} (${h.rule}); stop it by hand`);
@@ -496,6 +572,7 @@ export function createGuard(d: GuardDeps) {
 					}
 					continue;
 				}
+				await knowVm(h.uuid, t);
 				const dec = decide(c, h.uuid, h.rule);
 				f = { id: `g-${t.toString(36)}-${st.findings.length}`, rule: h.rule, vm: h.vm, uuid: h.uuid, first: iso, last: iso, evidence: h.evidence, mode: dec.mode };
 				st.findings.push(f);
@@ -555,7 +632,8 @@ export function createGuard(d: GuardDeps) {
 	 *  lets the agent contain a non-sandbox VM by policy (plans.ts vm_contain). */
 	function activeFinding(uuid: string): Finding | undefined {
 		const t = now();
-		return st.findings.find((f) => f.uuid === uuid && Date.parse(f.last) > t - 10 * MIN && f.mode === "act");
+		// F10: a finding closed by the VM's release is no evidence any more.
+		return st.findings.find((f) => f.uuid === uuid && Date.parse(f.last) > t - 10 * MIN && f.mode === "act" && !f.released_at);
 	}
 	function status() {
 		const c = config();

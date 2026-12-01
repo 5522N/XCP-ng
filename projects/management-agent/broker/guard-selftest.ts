@@ -3,7 +3,7 @@
 import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createGuard, DEFAULT_CONFIG, gwRules, hostRules, parseGwLog, parseHostSample, parseInventory, type HostSample } from "./guard.ts";
+import { containedScript, createGuard, DEFAULT_CONFIG, gwRules, parseReleased, hostRules, parseGwLog, parseHostSample, parseInventory, type HostSample } from "./guard.ts";
 
 export async function guardSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const th = DEFAULT_CONFIG.thresholds;
@@ -292,6 +292,74 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		deps.dom0 = fullDom0; (deps as any).minObserveTicks = 3;
 		const c3 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
 		check("guard loop: the switch to act keeps a guard-ctl.sh change made during the tick", c3.sandboxes === "act" && c3.others === "act", JSON.stringify(c3));
+		// F10: the containment read counts a VM as released only when it positively is.
+		const U1 = "aaaaaaaa-0000-0000-0000-0000000000e1";
+		check("guard F10: released only on a complete read showing no contained tag and a running VM",
+			parseReleased(`C|${U1}|sandbox|running\nEND|1`, [U1]).has(U1) && !parseReleased(`C|${U1}|sandbox|running`, [U1]).size
+			&& !parseReleased(`C|${U1}|sandbox,contained|running\nEND|1`, [U1]).size && !parseReleased(`C|${U1}|sandbox|paused\nEND|1`, [U1]).size
+			&& !parseReleased(`C|${U1}|sandbox|halted\nEND|1`, [U1]).size && !parseReleased("END|1", [U1]).size && !parseReleased(`C|${U1}|sandbox|running\nEND|1`, []).size);
+		check("guard F10: the containment read script takes XAPI-form uuids only", !containedScript(["u-a; reboot", U1]).includes("reboot") && containedScript([U1]).includes(U1));
+		// F10/E102: a continuing finding is decided again on every hit. Separate VMs with uuid-shaped ids (the
+		// containment read accepts nothing else): sbx-c (a sandbox) and lab-d (not in the inventory at first).
+		const UC = "aaaaaaaa-0000-0000-0000-0000000000c1", UD = "aaaaaaaa-0000-0000-0000-0000000000d4", macC = "02:00:00:00:00:0c";
+		let cState = "sandbox,contained|paused", contReads = 0, contThrow = false, invHasD = true, txD = 0;
+		const deps2 = {
+			...deps,
+			dom0: async (s: string) => {
+				if (s.includes("vm-list")) return [`VM|${UC}|sandbox,owner:gamma|sbx-c`, ...(invHasD ? [`VM|${UD}||lab-d`] : []), `VIF|${UC}|${macC}`].join("\n");
+				if (s.includes("param-name=power-state")) { contReads++; if (contThrow) throw new Error("dom0: timed out"); return `C|${UC}|${cState}\nEND|1\n`; }
+				return [`DOM|lab-d 9 2048 2 -b---- 10.0 ${UD} -`, "TOP|lab-d --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0", `NET|vif9.0|${txD}`, "SR|100|100000", "END|1"].join("\n");
+			},
+		};
+		const probeC = (t0: number) => [0, 1, 2, 3].map((i) => lan(t0 + i, macC, "enX1", "10.99.0.120", `172.16.5.${30 + i}`, "TCP", 22)).join("\n");
+		rmSync(join(dir, "guard-state.json")); contained = []; notes = [];
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		now = (T0 + 1000) * 1000;
+		gwText = probeC(T0 + 990);
+		g = createGuard(deps2);
+		await g.tick();
+		check("guard F10: act mode pauses sbx-c once", contained.length === 1 && contained[0] === "sbx-c");
+		now += 30_000; await g.tick();
+		check("guard F10: while it stays contained (fresh dom0 read) it is not paused again", contained.length === 1 && contReads === 1, `contained ${contained.length}, reads ${contReads}`);
+		contThrow = true; now += 30_000; await g.tick(); contThrow = false;
+		check("guard F10: a failed containment read counts as still contained (no second pause)", contained.length === 1);
+		// The owner releases it; the old events are still inside the 5-minute window.
+		cState = "sandbox|running";
+		now += 30_000; await g.tick();
+		const relF = (g.status().findings as any[]).find((f) => f.vm === "sbx-c");
+		check("guard F10: a release is seen from a fresh dom0 read; the old evidence does not pause it again at once", contained.length === 1 && !!relF?.released_at && g.activeFinding(UC) === undefined, JSON.stringify({ contained, relF }));
+		// It probes again after the release: a new finding, paused again.
+		gwText += "\n" + probeC(Math.floor(now / 1000) + 5);
+		now += 30_000; await g.tick();
+		check("guard F10: a sandbox that probes again after its release is paused again", contained.length === 2 && g.activeFinding(UC)?.rule === "G1", JSON.stringify({ contained, findings: g.status().findings.map((f: any) => [f.vm, f.action, f.released_at]) }));
+		// Observe -> act by hand while the behaviour goes on: the continuing finding now acts.
+		rmSync(join(dir, "guard-state.json")); contained = []; cState = "sandbox,contained|paused";
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		now = (T0 + 2000) * 1000; gwText = probeC(T0 + 1990);
+		g = createGuard(deps2); await g.tick();
+		cfg({ sandboxes: "act", others: "observe", act_from: {} });
+		now += 30_000; await g.tick();
+		check("guard F10: a finding made in observe mode is contained once its scope is set to act by hand", contained.length === 1 && contained[0] === "sbx-c" && g.activeFinding(UC)?.mode === "act", JSON.stringify(contained));
+		// A VM missing from the inventory when its flood is first seen: alert only, then contained once the
+		// inventory lists it (refreshed early because a hit named a VM it did not know).
+		rmSync(join(dir, "guard-state.json")); contained = []; gwText = ""; invHasD = false;
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		now = (T0 + 3000) * 1000;
+		g = createGuard(deps2);
+		for (let i = 0; i < 5; i++) { txD = i * 30 * 80 * 2 ** 20; now += 30_000; await g.tick(); }
+		const alertD = String((g.status().findings as any[]).find((f) => f.vm === "lab-d")?.action); // copied: status hands out live objects
+		invHasD = true;
+		for (let i = 5; i < 9; i++) { txD = i * 30 * 80 * 2 ** 20; now += 30_000; await g.tick(); }
+		check("guard F10: a flood first seen before the inventory knew the VM is contained once it does", /alert only/.test(alertD) && contained.includes("lab-d"), JSON.stringify({ alertD, contained }));
+		// A sender unknown to XAPI stays alert only, however long it goes on, in act mode.
+		rmSync(join(dir, "guard-state.json")); contained = []; txD = 0;
+		now = (T0 + 4000) * 1000;
+		gwText = Array.from({ length: 4 }, (_, i) => lan(T0 + 3990 + i, "02:00:00:00:00:de", "enX1", "10.99.0.150", `172.16.5.${20 + i}`, "TCP", 22)).join("\n");
+		g = createGuard(deps2);
+		for (let i = 0; i < 4; i++) { now += 30_000; await g.tick(); }
+		const un2 = g.status().findings as any[];
+		check("guard F10: a sender unknown to XAPI stays alert only across ticks in act mode", contained.length === 0 && un2.length === 1 && /alert only/.test(un2[0].action), JSON.stringify(un2));
+		gwText = "";
 		// E098: agent-gw's clock far from the Mac's is reported (once), when the gateway prints its own time.
 		rmSync(join(dir, "guard-state.json")); notes = [];
 		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
@@ -299,6 +367,7 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		g = createGuard(deps);
 		now += 30_000; await g.tick(); now += 30_000; await g.tick();
 		deps.gwLog = realGw;
+
 		check("guard loop: a gateway clock 10 minutes behind is reported once and shown in the status", notes.filter((n) => /clock/.test(n)).length === 1 && (g.status() as any).gw_clock_skew_s === -600 && g.status().errors === 0, JSON.stringify({ notes, skew: (g.status() as any).gw_clock_skew_s }));
 	} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
 }
