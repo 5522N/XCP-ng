@@ -310,7 +310,7 @@ export function createScene(THREE, mount, hooks) {
 		const rec = { key: p.key, p, g, body, edge, dashed, led, gauge, crown, pause, marker, links, sel, fill, line, dash, st: null, h: 0.7, w: 1.1, d: 1.1,
 			from: null, t0: 0, born: performance.now(), dying: 0, linkSig: "" };
 		G.vms.add(g);
-		objects.set(p.key, { group: g, kind: "vm", get labelY() { return rec.h + 0.55; }, pick: [body] });
+		objects.set(p.key, { group: g, kind: "vm", get labelY() { return rec.h + (rec.marker.children.length ? 1.05 : 0.55); }, pick: [body] }); // above the marker when there is one
 		return rec;
 	}
 	/** Apply a VM's state to its block: size, materials, LED, gauge, crown, pause bars, marker. */
