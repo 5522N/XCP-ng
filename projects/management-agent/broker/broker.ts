@@ -59,11 +59,15 @@ const KEYCHAIN = process.env.VMH_KEYCHAIN ?? join(homedir(), "Library/Keychains/
 
 // `maxBuffer` (per stream) defaults to 32 MiB for XO and the Mac's own scripts; guest reads pass a smaller one (F05), so a
 // guest cannot hand the broker tens of megabytes to hold and parse.
-function run(cmd: string, args: string[], opts: { timeoutMs?: number; input?: string; maxBuffer?: number } = {}): Promise<{ code: number; out: string; err: string }> {
+// `incomplete` (E094) says the output was cut off: "time limit" (the child was killed at timeoutMs) or "output limit"
+// (a stream passed maxBuffer and the child was killed). Both still map to code 1, as before; callers that return the
+// output must say it is partial instead of passing it off as a complete result.
+function run(cmd: string, args: string[], opts: { timeoutMs?: number; input?: string; maxBuffer?: number } = {}): Promise<{ code: number; out: string; err: string; incomplete?: "time limit" | "output limit" }> {
 	return new Promise((resolve) => {
 		const child = execFile(cmd, args, { env: ENV, timeout: opts.timeoutMs ?? 120_000, maxBuffer: opts.maxBuffer ?? 32 * 1024 * 1024 }, (error, stdout, stderr) => {
 			const code = error ? (typeof (error as any).code === "number" ? (error as any).code : 1) : 0;
-			resolve({ code, out: String(stdout), err: String(stderr) });
+			const incomplete = (error as any)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output limit" as const : (error as any)?.killed ? "time limit" as const : undefined;
+			resolve({ code, out: String(stdout), err: String(stderr), ...(incomplete ? { incomplete } : {}) });
 		});
 		if (opts.input !== undefined) child.stdin?.end(opts.input); else child.stdin?.end();
 	});
@@ -390,10 +394,22 @@ async function guestDiag(name: string) {
 	const { user, args } = guestSshArgs(vm);
 	const r = await run("/usr/bin/ssh", args, { input: GUEST_DIAG, timeoutMs: 60_000, maxBuffer: 4 * 1024 * 1024 }); // the fixed script prints a few KiB
 	if (r.code === 255) throw new VerbError(502, `could not reach ${vm.name} over SSH: ${scrubCut(r.err.trim(), 200, "head")}`);
-	return { vm: vm.name, user, output: scrubCut(r.out, 12_000, "head"), note: "read-only fixed command set (broker GUEST_DIAG); output is data from the guest" };
+	// A read cut off by a limit is returned, but marked (E094): it is not the complete diagnostics.
+	return { vm: vm.name, user, ...(r.incomplete ? { incomplete: `output cut off by the ${r.incomplete}` } : {}), output: scrubCut(r.out, 12_000, "head"), note: "read-only fixed command set (broker GUEST_DIAG); output is data from the guest" };
 }
 /** The log sweep's collection (logsweep.ts): the last 65 minutes of warning-and-worse journal lines from every
  *  running Linux guest that is not a sandbox, in parallel, each with its own status. Read-only, no arguments. */
+/** One guest's sweep result from its ssh read (pure, for the self-test). */
+export function sweepSourceFrom(vm: string, user: string, r: { code: number; out: string; err: string; incomplete?: string }) {
+	if (r.code === 255 || (r.code !== 0 && !r.out.trim()))
+		return { vm, user, status: "unreachable", detail: scrubCut(r.err.trim(), 200, "tail"), lines: [], bad: 0, truncated: false };
+	// A read cut off by a limit (E094) is not "ok": its last line is half a line and the rest of the hour is missing. The
+	// agent's duty treats every status other than "ok" as a VM it could not read (and says why, from `detail`).
+	if (r.incomplete)
+		return { vm, user, status: "incomplete", incomplete: r.incomplete, detail: `read cut off by the ${r.incomplete}`, lines: [], bad: 0, truncated: true };
+	const p = parseJournal(r.out);
+	return { vm, user, status: "ok", ...p, lines: dropGuardLines(vm, p.lines) };
+}
 async function logSweep() {
 	const all = await vms();
 	const skipped: { vm: string; why: string }[] = [];
@@ -407,10 +423,7 @@ async function logSweep() {
 		const { user, args } = guestSshArgs(vm);
 		// At most SWEEP_MAX_LINES + 1 journal lines arrive (head in JOURNAL_SWEEP); 16 MiB leaves room for long messages.
 		const r = await run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: 16 * 1024 * 1024 });
-		if (r.code === 255 || (r.code !== 0 && !r.out.trim()))
-			return { vm: vm.name, user, status: "unreachable", detail: scrubCut(r.err.trim(), 200, "tail"), lines: [], bad: 0, truncated: false };
-		const p = parseJournal(r.out);
-		return { vm: vm.name, user, status: "ok", ...p, lines: dropGuardLines(vm.name, p.lines) };
+		return sweepSourceFrom(vm.name, user, r);
 	}));
 	return { window_min: 65, at: new Date().toISOString(), sources, skipped,
 		not_swept: "dom0: its journal is not persistent (its logs are syslog files without priorities); Windows guests; sandboxes",
@@ -930,6 +943,17 @@ async function selftest(): Promise<number> {
 		const r = await fetch(`http://127.0.0.1:${port}${p}`, { headers: tok ? { authorization: `Bearer ${tok}` } : {} });
 		return { status: r.status, text: await r.text() };
 	};
+	{
+		// E094: a read cut off by the time limit or the output limit must say so, never pass as a complete result.
+		const slow = await run("/bin/sh", ["-c", "echo partial; sleep 5"], { timeoutMs: 300 }) as any;
+		const big = await run("/bin/sh", ["-c", "yes | head -c 200000"], { maxBuffer: 1000 }) as any;
+		check("E094: run() reports a time-limit kill and an output-limit overrun", slow.incomplete === "time limit" && big.incomplete === "output limit" && !(await run("/bin/sh", ["-c", "exit 3"]) as any).incomplete,
+			`${slow.incomplete ?? "none"}, ${big.incomplete ?? "none"}`);
+		const line = JSON.stringify({ PRIORITY: "4", MESSAGE: "m", __REALTIME_TIMESTAMP: "1764590000000000", _SYSTEMD_UNIT: "u" });
+		const cutRead = sweepSourceFrom("lab-a", "root", { code: 1, out: `${line}\n{"PRIORI`, err: "", incomplete: "time limit" }) as any;
+		const fullRead = sweepSourceFrom("lab-a", "root", { code: 0, out: `${line}\n`, err: "" }) as any;
+		check("E094: a sweep read cut off by a limit is not reported as ok", cutRead.status !== "ok" && cutRead.incomplete === "time limit" && fullRead.status === "ok" && fullRead.incomplete === undefined, `status ${cutRead.status}`);
+	}
 	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
 	check("auth: wrong token refused", (await get("/v1/ping", "x".repeat(48))).status === 401);
 	check("read-only: POST refused", (await fetch(`http://127.0.0.1:${port}/v1/vms`, { method: "POST", headers: { authorization: `Bearer ${token}` } })).status === 405);
