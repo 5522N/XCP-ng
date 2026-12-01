@@ -598,6 +598,21 @@ export function patchRunDay(year: number, month0: number): Date {
 export function listOrEmpty(dir: string): string[] {
 	try { return readdirSync(dir); } catch (e: any) { if (e?.code === "ENOENT") return []; throw e; }
 }
+/** Is the monthly patch run overdue, given the month marker `last` ("YYYY-MM", or null when there is none) and the
+ *  local time `now`? Reporting only: the agent's patching duty turns it into an alert and the console shows it; nothing
+ *  starts a run from it (catching a missed month up is the owner's decision, patch-scripts E120). */
+export function patchOverdue(last: string | null, now: Date): boolean {
+	const thisMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+	if (last === thisMonth) return false;
+	// This month's run day has passed (the day after it, as before: the run itself happens early on the run day).
+	if (patchRunDay(now.getFullYear(), now.getMonth()).getTime() < Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) return true;
+	// Or an earlier month was missed: the marker is older than LAST month, so last month's run day passed with no done
+	// run (E120; patch-monthly.sh does not catch it up). Only a well-formed marker counts here: a missing or damaged one
+	// is left to the rule above, so a fresh install does not report "overdue" before its first run.
+	const prev = new Date(now.getFullYear(), now.getMonth() - 1, 1); // January wraps to December of the year before
+	const prevMonth = `${prev.getFullYear()}-${String(prev.getMonth() + 1).padStart(2, "0")}`;
+	return last !== null && /^\d{4}-\d{2}$/.test(last) && last < prevMonth;
+}
 async function patchStatus() {
 	const stateFile = join(STATE_DIR, "patch-last-month");
 	const last = existsSync(stateFile) ? readFileSync(stateFile, "utf8").trim() : null;
@@ -608,7 +623,7 @@ async function patchStatus() {
 	const latest = logs.at(-1);
 	const summaries = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8").split("\n").filter((l) => /^=== \S+ \S+ (done\.|patch-monthly start)|PREFLIGHT FAILED/.test(l)) : []; // not the "result {json}" line
 	const launchd = await run("/bin/launchctl", ["list", "local.vmh000.patch-monthly"]);
-	const overdue = last !== thisMonth && next.getTime() < Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+	const overdue = patchOverdue(last, now);
 	return { last_month_done: last, next_run_day: next.toISOString().slice(0, 10), overdue,
 		schedule: "launchd checks daily at 03:30; runs once a month, on or after the Wednesday after Patch Tuesday",
 		launch_agent_loaded: launchd.code === 0, latest_log: latest ? `logs/${latest}` : null, latest_log_summary: summaries.slice(-6),
@@ -1509,6 +1524,19 @@ async function selftest(): Promise<number> {
 		check("E014: a missing logs folder reads as no logs; a path that is not a folder still throws", missing === "[]" && notDir.startsWith("threw"), `${missing}, ${notDir}`);
 	}
 	check("patch day rule matches patch-monthly.sh (2026-12 -> 2026-12-09)", patchRunDay(2026, 11).toISOString().startsWith("2026-12-09"));
+	{
+		// H25 (patch-scripts E120): a month whose run day passed without a done marker is overdue even before this month's
+		// run day (it was only "overdue" after this month's run day). A missing marker stays not overdue until this month's
+		// run day has passed (no alert on deploy before the first real run); a damaged marker reads like a missing one.
+		const at = (y: number, m0: number, d: number) => new Date(y, m0, d, 12);
+		const cases: [string | null, Date, boolean][] = [
+			[null, at(2026, 11, 1), false], [null, at(2026, 11, 10), true], ["x", at(2026, 11, 1), false],
+			["2026-11", at(2026, 11, 1), false], ["2026-10", at(2026, 11, 1), true], ["2026-11", at(2026, 11, 10), true],
+			["2026-12", at(2026, 11, 20), false], ["2026-11", at(2027, 0, 5), true], ["2026-12", at(2027, 0, 5), false],
+			["2026-12", at(2027, 0, 14), true]];
+		const wrong = cases.filter(([l, n, want]) => patchOverdue(l, n) !== want).map(([l, n, want]) => `${l} on ${n.toDateString()}: want ${want}`);
+		check("H25: overdue also after a missed earlier month; a missing marker only after this month's run day; January wrap", wrong.length === 0, wrong.join("; "));
+	}
 	{
 		// E015: the entry's day heading and its time must come from the same (local) clock, as `date +%F` and
 		// `date +%H:%M` do in the scripts. A zone far from UTC makes the difference visible in any season.
