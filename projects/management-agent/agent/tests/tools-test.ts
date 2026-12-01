@@ -84,5 +84,15 @@ entriesReply = { conversation: "lab", entries: [
 	check("F16: the agent_entries description says tool results are withheld", /withheld|not returned|not included/i.test(desc), desc);
 }
 
+// ---- E020: agent_watch's description names every standing duty (duties.ts) and the triage reports, and warns
+// that the feed may quote guest logs.
+{
+	const list = (await post(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }))).json;
+	const desc = String(list?.result?.tools?.find((x: any) => x.name === "agent_watch")?.description ?? "").toLowerCase();
+	const missing = Object.values(DUTIES).map((d: any) => String(d.title).toLowerCase()).filter((t) => !desc.includes(t));
+	check("E020: agent_watch's description names every duty in duties.ts", !missing.length, `missing: ${missing.join(", ")}`);
+	check("E020: ... and the triage reports, and says feed text is untrusted", desc.includes("triage") && desc.includes("untrusted"), desc);
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
