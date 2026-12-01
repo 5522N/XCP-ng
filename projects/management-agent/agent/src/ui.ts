@@ -48,7 +48,9 @@ const SECURITY_HEADERS = {
 	"content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
 	"x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "x-frame-options": "DENY",
 };
-const STATIC = /^\/(app\.js|app\.css|login\.html|passkeys\.js|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
+// Phase 9: the console is split into ES modules at web/'s root (app.js, core.js, fleet.js ...), so any lower-case root
+// .js name is served; still only names of letters, digits and "-" (no dots, slashes or "..": sendFile also checks the path).
+const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
 // Passkey ceremonies are relayed to the broker unchanged: the broker issues the challenges, verifies the
 // responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
 const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);

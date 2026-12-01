@@ -77,13 +77,15 @@ const invAt = (vms: any[], now: number) => inventory(vms, iso(now - HOUR));
 	// Observe mode: a watched unit down is reported at once, as info; it ends as info too.
 	const down = entry("web-01", { units: { failed: [], watched: [{ unit: "nginx.service", active: "failed", sub: "failed", enabled: "enabled", since: null, restartable: true }] } });
 	const r1 = inventoryFindings(inventory([down]), null, T0, false);
-	check("observe mode: a watched unit not active is one INFO event at once, and the duty is not ok",
-		!r1.ok && r1.events.length === 1 && r1.events[0].level === "info" && /web-01: watched unit nginx\.service is failed\/failed/.test(r1.events[0].text), JSON.stringify(r1.events));
+	check("observe mode: a watched unit not active is one INFO event at once; the duty stays ok (it ran) and counts it in the summary",
+		r1.ok && /findings standing: 1; observe mode$/.test(r1.summary) && r1.events.length === 1 && r1.events[0].level === "info" && /web-01: watched unit nginx\.service is failed\/failed/.test(r1.events[0].text), JSON.stringify(r1.events));
 	const r2 = inventoryFindings(inventory([down]), frozen(r1.state), T0 + 30 * 60_000, false);
-	check("observe mode: the same finding is not repeated on the next run (a frozen previous state is not mutated)", r2.events.length === 0 && !r2.ok, JSON.stringify(r2.events));
+	check("observe mode: the same finding is not repeated on the next run (a frozen previous state is not mutated)", r2.events.length === 0 && r2.ok, JSON.stringify(r2.events));
 	const r3 = inventoryFindings(inventory([entry("web-01")]), frozen(r2.state), T0 + HOUR, false);
 	check("observe mode: the unit active again is one info 'resolved' line, and the duty is ok",
 		r3.ok && r3.events.length === 1 && r3.events[0].level === "info" && /resolved: web-01: watched unit nginx/.test(r3.events[0].text), JSON.stringify(r3.events));
+	const al = inventoryFindings(inventory([entry("web-01", { units: { failed: [], watched: [{ unit: "nginx.service", active: "failed", sub: "failed", enabled: null, since: null, restartable: true }] } })]), null, T0, true);
+	check("alerts mode: the duty is NOT ok while a finding stands, and says FINDINGS", !al.ok && /FINDINGS: 1; alerts on$/.test(al.summary), al.summary);
 	check("the summary names the mode", /observe mode$/.test(r3.summary) && /alerts on$/.test(inventoryFindings(inventory([]), null, T0, true).summary), r3.summary);
 }
 {
@@ -215,12 +217,29 @@ const invAt = (vms: any[], now: number) => inventory(vms, iso(now - HOUR));
 	await taskDef.phases.run({ input: { duty: "inventory" }, state: { checkpoint: deepFreeze({ phase: "run", state: null }) } }, runtime, {});
 	check("run phase: the finding is in the Watch feed, the state is checkpointed, and NO notification was sent",
 		feed.items.length === 1 && feed.items[0].duty === "inventory" && feed.items[0].level === "alert" && !calls.some((c) => c.path === "notify")
-		&& committed?.checkpoint?.state?.problems?.["unit:web-01:nginx.service"] && feed.status.inventory?.ok === false,
+		&& committed?.checkpoint?.state?.problems?.["unit:web-01:nginx.service"] && feed.status.inventory?.ok === false /* alerts on */,
 		JSON.stringify({ items: feed.items, calls, cp: committed?.checkpoint }));
 	// The broker without the route yet (older broker): one "could not check" alert, as for every duty.
 	replies = {};
 	const fail = await (async () => { try { await duty.check(null, deps); return "no throw"; } catch (e: any) { return String(e?.message ?? e); } })();
 	check("duty: a broker without /v1/inventory makes the check throw (the run loop turns it into 'could not check')", /broker:/.test(fail), fail);
+	// The run loop's "could not check" (a deploy gap: broker without the route) and its end: info in observe mode, so no
+	// triage starts; alert and recovered with alerts on. Other duties are unchanged (still alert).
+	const runOnce = async (alertsOn: boolean, duty: string, cpState: any, erroring: boolean) => {
+		const Dx = createDuties({ ...deps, inventoryAlerts: alertsOn }, () => {});
+		const def: any = (Dx.extension as any).tasks?.[0]?.definition;
+		const fx: any = { items: [], status: {} };
+		await def.phases.run({ input: { duty }, state: { checkpoint: deepFreeze({ phase: "run", state: cpState, erroring }) } }, { snapshot: async () => fx, commit: async (fn: any) => fn({ doc: async () => fx }) }, {});
+		return fx.items;
+	};
+	replies = {};
+	const eObs = await runOnce(false, "inventory", null, false), eAct = await runOnce(true, "inventory", null, false), eOther = await runOnce(false, "backups", null, false);
+	check("could not check: INFO in observe mode, ALERT with alerts on; another duty still alerts",
+		eObs.length === 1 && eObs[0].level === "info" && /inventory: could not check/.test(eObs[0].text) && eAct[0]?.level === "alert" && eOther[0]?.level === "alert", JSON.stringify([eObs, eAct, eOther]));
+	replies = { inventory: { status: 200, body: inventory([], new Date().toISOString()) } };
+	const bObs = await runOnce(false, "inventory", null, true), bAct = await runOnce(true, "inventory", null, true);
+	check("checking works again: info in observe mode, recovered with alerts on",
+		bObs.length === 1 && bObs[0].level === "info" && /checking works again/.test(bObs[0].text) && bAct[0]?.level === "recovered", JSON.stringify([bObs, bAct]));
 }
 
 // =====================================================================================================================
@@ -359,6 +378,20 @@ function fakeRes() {
 	check("refresh: any other broker error is a 502", r7.status === 502);
 	const g = await get("/api/inventory/refresh");
 	check("refresh: GET is not a route", g.handled === false);
+}
+
+{
+	// The console's ES modules at web/'s root are served (any lower-case root .js); nothing outside the whitelist is.
+	const sessions: any = { byHash: {} };
+	const ui = createUi({ harness: { snapshot: async () => sessions, commit: async () => {} }, context: {}, broker: { url: "http://broker.invalid", token: "t".repeat(40) }, log: () => {},
+		conversationByName: async () => undefined, simplify: (e: any) => e, textOf: () => "" } as any);
+	const st = async (p: string) => { const res = fakeRes(); const handled = await ui.handle(fakeReq("GET"), res, new URL(`http://agent${p}`), false); return { handled, status: res.status }; };
+	const ok = await Promise.all(["/app.js", "/passkeys.js"].map(st));
+	const routedOnly = await st("/fleet-view.js"); // not in web/ here: matched, then 404 from sendFile
+	const refused = await Promise.all(["/App.js", "/x.min.js", "/../src/ui.js", "/sub/x.js", "/-x.js", "/.js", "/app.ts"].map(st));
+	check("static: app.js and passkeys.js still served (200)", ok.every((r) => r.handled && r.status === 200), JSON.stringify(ok));
+	check("static: another lower-case root module name is routed (404 only because the file does not exist here)", routedOnly.handled && routedOnly.status === 404, JSON.stringify(routedOnly));
+	check("static: upper case, dotted, nested, leading '-', empty and .ts names are not static routes", refused.every((r) => !r.handled), JSON.stringify(refused));
 }
 
 // =====================================================================================================================

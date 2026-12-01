@@ -51,7 +51,9 @@ type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: 
 const AGENT_STARTED = Date.now();
 /** quiet: the duty's events go to the Watch feed only (the broker already notified, e.g. the guard). */
 /** fromStart: the next run is `every` after this run STARTED, not after it ended (the log sweep, E009). */
-type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; fromStart?: boolean; check: (prev: any, d: Deps) => Promise<Result> };
+/** observeMode: true while the duty is in observe mode (phase 9, the inventory duty): its "could not check" and "checking
+ *  works again" events are then Watch-feed info lines, so a deploy gap (a broker without the route yet) starts no triage. */
+type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; fromStart?: boolean; observeMode?: (d: Deps) => boolean; check: (prev: any, d: Deps) => Promise<Result> };
 
 const MIN = 60_000, HOUR = 60 * MIN;
 /** Alert when a name appears in a set, report recovery when it leaves: the pattern most duties share. */
@@ -168,8 +170,11 @@ export function inventoryFindings(inv: any, prev: Partial<InvState> | null | und
 	const n = (v: unknown) => (typeof v === "number" ? v : "?");
 	const age = generated ? `${Math.floor((now - Date.parse(generated)) / HOUR)} h ago` : "never";
 	const count = Object.keys(problems).length;
-	return { ok: count === 0,
-		summary: `${n(s.collected)}/${n(s.vms)} VMs collected (${age}); updates pending ${n(s.pending_updates)} (security ${n(s.security_updates)}); reboot pending ${n(s.reboot_pending)}; kernel behind ${n(s.kernel_behind)}; watched units down ${n(s.watched_down)}; unreachable ${n(s.unreachable)}${count ? `; FINDINGS: ${count}` : ""}; ${alerts ? "alerts on" : "observe mode"}`,
+	// ok: with alerts on, false while findings stand. In observe mode it says only whether the duty itself ran (as the log
+	// sweep does), so the console's watch tag is not lit for good before the owner switches alerts on; the standing
+	// findings are counted in the summary instead.
+	return { ok: alerts ? count === 0 : true,
+		summary: `${n(s.collected)}/${n(s.vms)} VMs collected (${age}); updates pending ${n(s.pending_updates)} (security ${n(s.security_updates)}); reboot pending ${n(s.reboot_pending)}; kernel behind ${n(s.kernel_behind)}; watched units down ${n(s.watched_down)}; unreachable ${n(s.unreachable)}${count ? `; ${alerts ? "FINDINGS" : "findings standing"}: ${count}` : ""}; ${alerts ? "alerts on" : "observe mode"}`,
 		state: { alerts, since, unreach, problems } satisfies InvState, events };
 }
 
@@ -377,7 +382,7 @@ export const DUTIES: Record<string, Duty> = {
 		// only READS the latest result (GET /v1/inventory, never a refresh, so it cannot cause guest load) and judges it in
 		// code (inventoryFindings below). Quiet: no macOS notification in either mode. In observe mode (the default) every
 		// event is a Watch-feed info line, which triage ignores; AGENT_INVENTORY_ALERTS=1 in model.conf makes findings alerts.
-		title: "inventory", every: 30 * MIN, quiet: true,
+		title: "inventory", every: 30 * MIN, quiet: true, observeMode: (d) => d.inventoryAlerts !== true,
 		async check(prev, d) {
 			const inv: any = await brokerGet(d.broker, "inventory");
 			return inventoryFindings(inv, prev, Date.now(), d.inventoryAlerts === true);
@@ -453,9 +458,9 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 					// the duty's own state is kept, so its comparisons carry on afterwards.
 					erroring = true;
 					res = { ok: false, summary: `could not check: ${String(e?.message ?? e).slice(0, 160)}`, state: cp.state,
-						events: cp.erroring ? [] : [{ level: "alert", text: `${duty.title}: could not check (${String(e?.message ?? e).slice(0, 160)})` }] };
+						events: cp.erroring ? [] : [{ level: duty.observeMode?.(deps) ? "info" : "alert", text: `${duty.title}: could not check (${String(e?.message ?? e).slice(0, 160)})` }] };
 				}
-				if (!erroring && cp.erroring) res.events.push({ level: "recovered", text: `${duty.title}: checking works again` });
+				if (!erroring && cp.erroring) res.events.push({ level: duty.observeMode?.(deps) ? "info" : "recovered", text: `${duty.title}: checking works again` });
 				// E053: the 'self' duty also checks its siblings: one whose next run is more than one interval in the past
 				// (its task ended or is stuck) makes 'self' not ok, with one alert when that starts and one when it ends.
 				// Read from the Watch feed's status table, outside the commit (a read inside a commit may never resolve).
