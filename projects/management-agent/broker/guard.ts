@@ -351,18 +351,20 @@ export function createGuard(d: GuardDeps) {
 	// everywhere with no act_from date. The owner is told from the second unreadable tick in a row (one bad read can
 	// be guard-ctl.sh writing at that moment).
 	let goodCfg: GuardConfig | undefined, cfgError: string | undefined, cfgBadTicks = 0;
-	const config = (): GuardConfig => {
+	// track: only the tick records what it read (REVIEW-8); status() reads without changing the error the tick's
+	// switch gate looks at, so a /v1/guard call during a tick cannot flip that gate.
+	const config = (track = true): GuardConfig => {
 		try {
 			const raw = JSON.parse(readFileSync(cfgFile, "utf8"));
 			const bad = checkConfig(raw);
 			if (bad) throw new Error(bad);
 			const c: GuardConfig = { ...DEFAULT_CONFIG, ...raw, thresholds: { ...DEFAULT_CONFIG.thresholds, ...raw.thresholds } };
-			goodCfg = c; cfgError = undefined;
+			if (track) { goodCfg = c; cfgError = undefined; }
 			return c;
 		} catch (e: any) {
 			// Absent (deleted by hand after the start): the defaults, as before.
-			if (!existsSync(cfgFile)) { cfgError = undefined; return { ...DEFAULT_CONFIG }; }
-			cfgError = String(e?.message ?? e).slice(0, 200);
+			if (!existsSync(cfgFile)) { if (track) cfgError = undefined; return { ...DEFAULT_CONFIG }; }
+			if (track) cfgError = String(e?.message ?? e).slice(0, 200);
 			return goodCfg ?? { ...DEFAULT_CONFIG, sandboxes: "observe", others: "observe", act_from: {} };
 		}
 	};
@@ -678,7 +680,7 @@ export function createGuard(d: GuardDeps) {
 		return st.findings.find((f) => f.uuid === uuid && Date.parse(f.last) > t - 10 * MIN && f.mode === "act" && !f.released_at && !f.contained_at);
 	}
 	function status() {
-		const c = config();
+		const c = config(false);
 		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, gw_clock_skew_s: gwSkew, duplicate_names: dupNames, config_error: cfgError, state_lost: st.stateLost, last_tick: lastTick, source_errors: sourceErrors, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
 			samples: samples.length, events_5min: events.filter((e) => e.at > now() - 5 * MIN).length,
 			findings: st.findings.slice(-50).reverse() };

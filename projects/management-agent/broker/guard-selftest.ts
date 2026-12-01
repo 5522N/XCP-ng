@@ -536,6 +536,16 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		check("guard loop: a guard.json deleted after the start is written again when a scope switches on its default date",
 			existsSync(join(dir, "guard.json")) && JSON.parse(readFileSync(join(dir, "guard.json"), "utf8")).sandboxes === "act");
 		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		// REVIEW-8 (E027): reading the status does not change the configuration error the tick's switch gate looks at.
+		rmSync(join(dir, "guard-state.json"));
+		g = createGuard(deps);
+		writeFileSync(join(dir, "guard.json"), '{"sandboxes": "obs');
+		now += 30_000; await g.tick();
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		const e1 = (g.status() as any).config_error, e2 = (g.status() as any).config_error;
+		check("guard: reading the status leaves the tick's configuration error alone", !!e1 && e2 === e1, JSON.stringify({ e1, e2 }));
+		now += 30_000; await g.tick();
+		check("guard: the next tick clears the configuration error once guard.json reads again", (g.status() as any).config_error === undefined);
 		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
 		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
 		// findings keep their values and meaning.
