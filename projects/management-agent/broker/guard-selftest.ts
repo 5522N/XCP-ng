@@ -1,6 +1,6 @@
 // guard-selftest.ts: the guard's rules and loop, tested with synthetic dom0 and agent-gw data (PHASE8.md 8c).
 // Called from broker.ts --selftest; prints through its check(). Never touches the host or the live state directory.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGuard, DEFAULT_CONFIG, gwRules, hostRules, parseGwLog, parseHostSample, parseInventory, type HostSample } from "./guard.ts";
@@ -177,5 +177,19 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		g = createGuard(deps); await g.tick(); await g.tick(); await g.tick();
 		const c2 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
 		check("guard loop: would-act findings keep the scope in observe and tell the owner", c2.sandboxes === "observe" && contained.length === 0 && notes.some((n) => /still observe-only/.test(n)));
-	} finally { rmSync(dir, { recursive: true, force: true }); }
+		// E103: a state write that fails (disk full, permissions) must not leave the loop marked as running: every
+		// later tick would return at once and the guard would stop for good, silently. Here the state directory is
+		// made read-only for one tick; the tick after it (directory writable again) must run and save.
+		rmSync(join(dir, "guard-state.json")); gwText = ""; notes = [];
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		g = createGuard(deps);
+		chmodSync(dir, 0o500);
+		now += 30_000;
+		const failedSave = await g.tick().then(() => "resolved", (e) => `rejected: ${e?.message ?? e}`);
+		chmodSync(dir, 0o700);
+		now += 30_000;
+		await g.tick();
+		check("guard loop: a failed state write does not stop later ticks (the running flag is reset first)",
+			g.status().last_run === new Date(now).toISOString() && existsSync(join(dir, "guard-state.json")), `first tick ${failedSave}, last_run ${g.status().last_run}`);
+	} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
 }

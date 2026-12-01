@@ -272,6 +272,7 @@ export function createGuard(d: GuardDeps) {
 	let inv: Inventory = { vms: {}, macs: {} }, invAt = 0;
 	let running = false;
 	let incompleteRun = 0; // incomplete host samples in a row (in memory): the owner is told at the fourth
+	let saveError: string | undefined; // the last failed state write (in memory: it could not be saved), see E103
 
 	/** Scope and whether the guard may act on this VM for this rule. */
 	function decide(c: GuardConfig, uuid: string | undefined, rule: Finding["rule"]): { mode: Mode | "alert"; why?: string } {
@@ -400,7 +401,20 @@ export function createGuard(d: GuardDeps) {
 		} catch (e: any) {
 			st.errors++; st.lastError = String(e?.message ?? e).slice(0, 300);
 			if (st.errors === 4) await d.notify("vmh000 guard", `the guard cannot sample the host: ${st.lastError}`.slice(0, 240)).catch(() => {});
-		} finally { save(); running = false; }
+		} finally {
+			// E103: clear the flag FIRST. If save() threw before it (disk full, permissions, state directory gone),
+			// every later tick would return at `if (running)` and the guard would stop for good without a word.
+			running = false;
+			try { save(); saveError = undefined; }
+			catch (e: any) {
+				// The tick itself ran; only its record could not be written. Kept in memory and shown in the status;
+				// the owner is told once per run of failures, not every 30 s.
+				const first = saveError === undefined;
+				saveError = String(e?.message ?? e).slice(0, 300);
+				console.error(`guard: cannot save its state: ${saveError}`);
+				if (first) await d.notify("vmh000 guard", `the guard cannot save its state file: ${saveError}`.slice(0, 240)).catch(() => {});
+			}
+		}
 	}
 
 	/** An active finding (seen in the last 10 min) for this VM, in a scope where the guard acts: the evidence that
@@ -411,9 +425,13 @@ export function createGuard(d: GuardDeps) {
 	}
 	function status() {
 		const c = config();
-		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
+		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
 			samples: samples.length, events_5min: events.filter((e) => e.at > now() - 5 * MIN).length,
 			findings: st.findings.slice(-50).reverse() };
 	}
-	return { tick, activeFinding, status, start: (ms = 30_000) => { tick().catch(() => {}); return setInterval(() => { tick().catch(() => {}); }, ms).unref(); } };
+	return { tick, activeFinding, status, start: (ms = 30_000) => {
+		// A rejection that escapes tick() goes to the broker log (it used to be discarded without a trace).
+		const go = () => { tick().catch((e) => console.error(`guard: tick failed: ${e?.message ?? e}`)); };
+		go(); return setInterval(go, ms).unref();
+	} };
 }
