@@ -183,9 +183,12 @@ async function conversationByName(name: string, create: boolean) {
 	const made = creating.then(async () => {
 		const again = await idForName(name);
 		if (again !== undefined) return harness.conversation(again as any, context);
-		const conv = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: AGENT } as any, context);
-		await harness.commit(async (tx: any) => { (await tx.doc(Names)).byName[name] = conv.id; }, context);
-		return conv;
+		// The name is written by `init`, inside the commit that creates the conversation (E057): one commit, so a crash
+		// or a storage failure can no longer leave a conversation with no name (never configured, never visible, and
+		// replaced by a second one on the next request). pi-durable allows document access in `init`; only table reads
+		// are refused there, and none is made.
+		return harness.createConversation({ ownership: { kind: "ownerless" }, agent: AGENT,
+			init: async (tx: any, id: any) => { (await tx.doc(Names)).byName[name] = id; } } as any, context);
 	});
 	creating = made.catch(() => undefined);
 	return made;
