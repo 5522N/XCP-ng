@@ -9,7 +9,7 @@ import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } fr
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPlans } from "./plans.ts";
+import { createPlans, scrubCut } from "./plans.ts";
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 
 /** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
@@ -405,6 +405,16 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const ex2s = await ex2;
 			w.lookupMs = 0;
 			check("REVIEW-1: a denied reset of a sandbox contained meanwhile is not revived as pending", pp.get(rs.id).status === "denied" && ex2s === "denied", `execute=${ex2s} final=${pp.get(rs.id).status}`);
+		}
+		// Missed handoff (plans REVIEW2 N1): a head-cut line whose start is redacted (an END marker with no BEGIN ~4 200
+		// characters in) shrank below the dropped cut edge, and the job's last_line came back as "" with nothing to say
+		// that something was there. It now says "[cut]". The stand-in scrub redacts from the start to an END marker.
+		{
+			const endMark = "-----END RSA " + "PRIV" + "ATE KEY-----";
+			const line = "k".repeat(4_200) + endMark + "z".repeat(800);
+			const pemScrub = (s: string) => s.replace(new RegExp("^[\\s\\S]*" + endMark), "[REDACTED:private-key]");
+			const got = scrubCut(line, 300, "head", pemScrub);
+			check("plans REVIEW2 N1: a head-cut line that redaction shrank to nothing says [cut] instead of an empty string", got === "[cut]", JSON.stringify(got));
 		}
 		// H19 (agent-tools REVIEW-4): a caller that withdraws its OWN proposal (the agent's triage contain) must not withdraw
 		// an approval the owner gave in the meantime. With pending_only it denies a pending plan and leaves an approved

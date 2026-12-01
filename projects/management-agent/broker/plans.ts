@@ -98,7 +98,10 @@ export function scrubCut(text: string, keep: number, side: "head" | "tail", scru
 	const w = cutWindow(text, keep, side);
 	const s = scrub(w.text);
 	if (!w.cut || w.edgeRedacted) return side === "head" ? s.slice(0, keep) : s.slice(-keep);
-	return side === "head" ? s.slice(0, Math.max(0, s.length - CUT_EDGE)).slice(0, keep) : s.slice(CUT_EDGE).slice(-keep);
+	const out = side === "head" ? s.slice(0, Math.max(0, s.length - CUT_EDGE)).slice(0, keep) : s.slice(CUT_EDGE).slice(-keep);
+	// plans REVIEW2 N1: when redaction shrank the window below the dropped edge, say so instead of returning "" (which
+	// read as "the job printed nothing"). Nothing of the dropped text is shown.
+	return out === "" && text !== "" ? "[cut]" : out;
 }
 /** `text` cut to at most keep + CUT_MARGIN characters (the head or the tail), with keys split by a cut redacted. */
 export function cutForScrub(text: string, keep: number, side: "head" | "tail"): string { return cutWindow(text, keep, side).text; }
