@@ -1,9 +1,9 @@
 // guard-selftest.ts: the guard's rules and loop, tested with synthetic dom0 and agent-gw data (PHASE8.md 8c).
 // Called from broker.ts --selftest; prints through its check(). Never touches the host or the live state directory.
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createGuard, DEFAULT_CONFIG, gwRules, hostRules, parseGwLog, parseHostSample, parseInventory, type HostSample } from "./guard.ts";
+import { containedScript, createGuard, DEFAULT_CONFIG, gwRules, parseReleased, hostRules, parseGwLog, parseHostSample, parseInventory, type HostSample } from "./guard.ts";
 
 export async function guardSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const th = DEFAULT_CONFIG.thresholds;
@@ -59,6 +59,16 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	].join("\n"), 0);
 	check("guard: host sample parses names with spaces, sums a VM's NICs, reads the SR", hs.vms.length === 1 && hs.vms[0].name === "[restore test] vm one" && hs.vms[0].vcpus === 2 && hs.vms[0].tx_bytes === 1024 && hs.vms[0].wsect === 161402 && hs.sr.used === 500);
 
+	// E097: two domains with the same name share one xentop row (xentop has no domain id): neither is sampled, and
+	// the name is reported, so G2-G4 can never name the wrong one of them.
+	const dupS = parseHostSample([
+		"DOM|lab-a 5 2048 2 -b---- 10.0 aaaaaaaa-0000-0000-0000-0000000000d1 -", "DOM|lab-a 6 2048 2 -b---- 10.0 aaaaaaaa-0000-0000-0000-0000000000d2 -",
+		"DOM|lab-b 7 2048 2 -b---- 10.0 aaaaaaaa-0000-0000-0000-0000000000d3 -",
+		"TOP|lab-a --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0", "TOP|lab-a --b--- 99 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0", "TOP|lab-b --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0",
+		"NET|vif5.0|100", "NET|vif6.0|200", "SR|500|1000", "END|1",
+	].join("\n"), 0);
+	check("guard: a VM name held by two domains is left out of the sample and reported", dupS.vms.length === 1 && dupS.vms[0].name === "lab-b" && JSON.stringify(dupS.duplicates) === '["lab-a"]', JSON.stringify(dupS));
+
 	// G2-G4 on synthetic samples, 30 s apart.
 	const series = (n: number, f: (i: number) => Partial<{ tx: number; w: number; cpu: number; used: number }>): HostSample[] =>
 		Array.from({ length: n }, (_, i) => { const x = f(i); return { at: i * 30_000, sr: { used: x.used ?? 100 * 2 ** 30, size: 1000 * 2 ** 30 },
@@ -108,7 +118,7 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		rmSync(join(dir, "guard-state.json"));
 		cfg({ sandboxes: "act", others: "observe", act_from: {} });
 		g = createGuard(deps); await g.tick();
-		check("guard loop: act mode pauses the probing sandbox at once", contained.length === 1 && contained[0] === "sbx-a" && g.activeFinding("u-a")?.rule === "G1");
+		check("guard loop: act mode pauses the probing sandbox at once", contained.length === 1 && contained[0] === "sbx-a" && (g.status().findings as any[]).some((f) => f.uuid === "u-a" && f.rule === "G1" && f.mode === "act" && f.contained_at));
 		await g.tick();
 		check("guard loop: the same finding is not contained twice", contained.length === 1);
 		// A failed containment is retried on the next cycles (the first live test failed once, 2026-11-30).
@@ -177,5 +187,401 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		g = createGuard(deps); await g.tick(); await g.tick(); await g.tick();
 		const c2 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
 		check("guard loop: would-act findings keep the scope in observe and tell the owner", c2.sandboxes === "observe" && contained.length === 0 && notes.some((n) => /still observe-only/.test(n)));
-	} finally { rmSync(dir, { recursive: true, force: true }); }
+		// E103: a state write that fails (disk full, permissions) must not leave the loop marked as running: every
+		// later tick would return at once and the guard would stop for good, silently. Here the state directory is
+		// made read-only for one tick; the tick after it (directory writable again) must run and save.
+		rmSync(join(dir, "guard-state.json")); gwText = ""; notes = [];
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		g = createGuard(deps);
+		chmodSync(dir, 0o500);
+		now += 30_000;
+		const failedSave = await g.tick().then(() => "resolved", (e) => `rejected: ${e?.message ?? e}`);
+		chmodSync(dir, 0o700);
+		now += 30_000;
+		await g.tick();
+		check("guard loop: a failed state write does not stop later ticks (the running flag is reset first)",
+			g.status().last_run === new Date(now).toISOString() && existsSync(join(dir, "guard-state.json")), `first tick ${failedSave}, last_run ${g.status().last_run}`);
+		// E101: a tick while the guard is switched off moves the gateway cursor to now, so the first tick after
+		// "guard-ctl.sh on" does not fetch the whole time off in one batch.
+		writeFileSync(join(dir, "guard-state.json"), JSON.stringify({ findings: [], gwSince: Math.floor(now / 1000) - 7200, wouldAct: {}, nagged: {}, errors: 0, observed: {}, incompleteSamples: 0 }));
+		cfg({ enabled: false, sandboxes: "observe", others: "observe", act_from: {} });
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		const offSince = JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8")).gwSince;
+		check("guard loop: a tick while switched off moves the gateway cursor to now", offSince === Math.floor(now / 1000), `gwSince ${offSince}, now ${Math.floor(now / 1000)}`);
+		// E016/F12: each source stands alone. agent-gw unreachable must not switch off the dom0 rules (G2-G4), and a
+		// failed dom0 sample must not switch off the gateway rules (G1/G5). The failure still counts in errors (the
+		// agent's guard duty alerts at 4) and such a tick is not an observed tick for the switch to act.
+		rmSync(join(dir, "guard-state.json")); contained = []; notes = []; gwText = ""; tx = 0;
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		const realGw = deps.gwLog;
+		deps.gwLog = async () => { throw new Error("agent-gw: connection refused"); };
+		g = createGuard(deps);
+		for (let i = 0; i < 6; i++) { tx = i * 30 * 80 * 2 ** 20; now += 30_000; await g.tick(); }
+		const sGw = g.status() as any;
+		check("guard loop: agent-gw unreachable: a flood (G2) is still found and contained", contained.includes("lan-vm") && sGw.findings.some((f: any) => f.rule === "G2" && f.vm === "lan-vm"), JSON.stringify({ contained, errors: sGw.errors, last_error: sGw.last_error }));
+		check("guard loop: agent-gw unreachable is still counted as an error and named", sGw.errors === 6 && /agent-gw/.test(String(sGw.last_error)) && notes.filter((n) => /cannot/.test(n)).length === 1, JSON.stringify({ errors: sGw.errors, last_error: sGw.last_error, notes }));
+		deps.gwLog = realGw;
+		rmSync(join(dir, "guard-state.json")); contained = []; tx = 0;
+		cfg({ sandboxes: "act", others: "act", act_from: { sandboxes: "2000-01-01" } });
+		deps.dom0 = async (s: string) => { if (s.includes("vm-list")) return fullDom0(s); throw new Error("dom0: timed out"); };
+		gwText = probe; now = (T0 + 30) * 1000;
+		g = createGuard(deps); await g.tick();
+		const sD0 = g.status() as any;
+		check("guard loop: a failed dom0 sample does not stop the gateway rules (G1 still contains)", contained.includes("sbx-a") && sD0.errors === 1 && /sample/.test(String(sD0.last_error)), JSON.stringify({ contained, errors: sD0.errors, last_error: sD0.last_error }));
+		check("guard loop: a tick with a failed source is not an observed tick", sD0.observed?.sandboxes === undefined || sD0.observed.sandboxes.ticks === 0, JSON.stringify(sD0.observed));
+		deps.dom0 = fullDom0; gwText = "";
+		// F12: the gateway step is bounded. After a long gap (broker stopped, Mac asleep) agent-gw is asked only for
+		// the last 6 minutes (older events are thrown away anyway), a failed fetch still moves the cursor to that
+		// floor, and a very large batch (400 000 lines; spreads over 125 000 elements used to throw) is processed.
+		rmSync(join(dir, "guard-state.json")); contained = []; notes = [];
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		writeFileSync(join(dir, "guard-state.json"), JSON.stringify({ findings: [], gwSince: Math.floor(now / 1000) - 3 * 3600, wouldAct: {}, nagged: {}, errors: 0, observed: {}, incompleteSamples: 0 }));
+		const asked: number[] = [];
+		deps.gwLog = async (since: number) => { asked.push(since); throw new Error("agent-gw: output over 32 MiB"); };
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		const floorSec = Math.floor(now / 1000) - 360;
+		const stF = JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8"));
+		check("guard loop: after a long gap agent-gw is asked for the last 6 minutes only", asked[0] === floorSec, `asked ${asked[0]}, floor ${floorSec}`);
+		check("guard loop: a failed gateway fetch still moves the cursor forward to that floor", stF.gwSince === floorSec, `gwSince ${stF.gwSince}`);
+		const big = Array.from({ length: 400_000 }, (_, i) => lan(Math.floor(now / 1000) - 200 + Math.floor(i / 4000), mac.a, "enX1", "10.99.0.100", "198.51.100.7", "TCP", 443, "allow")).join("\n");
+		const bigNewest = Math.floor(now / 1000) - 200 + 99;
+		deps.gwLog = async () => `ADDR|enX1|10.99.0.1\n${big}`;
+		now += 30_000; await g.tick();
+		const stB = JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8"));
+		check("guard loop: a 400 000-line gateway batch is processed (errors 0, cursor moved)", g.status().errors === 0 && stB.gwSince === bigNewest, `errors ${g.status().errors} ${g.status().last_error ?? ""}, gwSince ${stB.gwSince}`);
+		deps.gwLog = realGw;
+		// E027: unreadable files are not silently replaced by defaults. (1) A damaged guard-state.json is kept as a
+		// copy and reported; (2) a damaged guard.json keeps the last good settings in force and is reported from its
+		// second bad tick; (3) a guard.json unreadable from the start never switches a scope to act or is written over.
+		rmSync(join(dir, "guard-state.json")); notes = []; contained = []; gwText = "";
+		writeFileSync(join(dir, "guard-state.json"), '{"findings": [ {"id": "g-1", "rule": "G1"');
+		g = createGuard(deps);
+		await new Promise((r) => setTimeout(r, 0));
+		const kept = readdirSync(dir).filter((f) => f.startsWith("guard-state.json.unreadable-"));
+		check("guard: an unreadable state file is kept as a copy and reported, not silently replaced", kept.length === 1 && notes.some((n) => /could not be read/.test(n)) && !!(g.status() as any).state_lost, JSON.stringify({ kept, notes }));
+		cfg({ sandboxes: "act", others: "observe", act_from: {} });
+		now += 30_000; await g.tick();
+		writeFileSync(join(dir, "guard.json"), '{"enabled": true, "sandboxes": "ac');
+		now += 30_000; await g.tick();
+		const sBad = g.status() as any;
+		check("guard: an unreadable guard.json keeps the last good settings in force", sBad.config.sandboxes === "act" && /JSON|Unexpected|Unterminated/.test(String(sBad.config_error)), JSON.stringify({ mode: sBad.config.sandboxes, err: sBad.config_error }));
+		const n1 = notes.filter((n) => /guard\.json/.test(n)).length;
+		now += 30_000; await g.tick();
+		check("guard: an unreadable guard.json is reported from its second bad tick", n1 === 0 && notes.filter((n) => /guard\.json/.test(n)).length === 1, JSON.stringify(notes));
+		rmSync(join(dir, "guard-state.json"));
+		const badText = '{"enabled": true, "sandboxes": "observe", "others": "obs';
+		writeFileSync(join(dir, "guard.json"), badText);
+		(deps as any).minObserveTicks = 1;
+		g = createGuard(deps);
+		for (let i = 0; i < 3; i++) { now += 30_000; await g.tick(); }
+		check("guard: a guard.json unreadable from the start never switches to act and is not written over", readFileSync(join(dir, "guard.json"), "utf8") === badText && (g.status() as any).config.sandboxes === "observe");
+		(deps as any).minObserveTicks = 3;
+		// E100: a guard-ctl.sh change made while a tick waits on ssh survives the automatic switch of another scope
+		// (the switch used to write back the whole configuration read at the start of the tick).
+		rmSync(join(dir, "guard-state.json"));
+		cfg({ sandboxes: "observe", others: "observe", act_from: { sandboxes: "2000-01-01" } });
+		(deps as any).minObserveTicks = 1;
+		deps.dom0 = async (s: string) => {
+			if (!s.includes("vm-list")) { const c = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8")); c.others = "act"; writeFileSync(join(dir, "guard.json"), JSON.stringify(c)); }
+			return fullDom0(s);
+		};
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		deps.dom0 = fullDom0; (deps as any).minObserveTicks = 3;
+		const c3 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
+		check("guard loop: the switch to act keeps a guard-ctl.sh change made during the tick", c3.sandboxes === "act" && c3.others === "act", JSON.stringify(c3));
+		// F10: the containment read counts a VM as released only when it positively is.
+		const U1 = "aaaaaaaa-0000-0000-0000-0000000000e1";
+		check("guard F10: released only on a complete read showing no contained tag and a running VM",
+			parseReleased(`C|${U1}|sandbox|running\nEND|1`, [U1]).has(U1) && !parseReleased(`C|${U1}|sandbox|running`, [U1]).size
+			&& !parseReleased(`C|${U1}|sandbox,contained|running\nEND|1`, [U1]).size && !parseReleased(`C|${U1}|sandbox|paused\nEND|1`, [U1]).size
+			&& !parseReleased(`C|${U1}|sandbox|halted\nEND|1`, [U1]).size && !parseReleased("END|1", [U1]).size && !parseReleased(`C|${U1}|sandbox|running\nEND|1`, []).size);
+		check("guard F10: the containment read script takes XAPI-form uuids only", !containedScript(["u-a; reboot", U1]).includes("reboot") && containedScript([U1]).includes(U1));
+		// F10/E102: a continuing finding is decided again on every hit. Separate VMs with uuid-shaped ids (the
+		// containment read accepts nothing else): sbx-c (a sandbox) and lab-d (not in the inventory at first).
+		const UC = "aaaaaaaa-0000-0000-0000-0000000000c1", UD = "aaaaaaaa-0000-0000-0000-0000000000d4", macC = "02:00:00:00:00:0c";
+		let cState = "sandbox,contained|paused", contReads = 0, contThrow = false, invHasD = true, txD = 0;
+		const deps2 = {
+			...deps,
+			dom0: async (s: string) => {
+				if (s.includes("vm-list")) return [`VM|${UC}|sandbox,owner:gamma|sbx-c`, ...(invHasD ? [`VM|${UD}||lab-d`] : []), `VIF|${UC}|${macC}`].join("\n");
+				if (s.includes("param-name=power-state")) { contReads++; if (contThrow) throw new Error("dom0: timed out"); return `C|${UC}|${cState}\nEND|1\n`; }
+				return [`DOM|lab-d 9 2048 2 -b---- 10.0 ${UD} -`, "TOP|lab-d --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0", `NET|vif9.0|${txD}`, "SR|100|100000", "END|1"].join("\n");
+			},
+		};
+		const probeC = (t0: number) => [0, 1, 2, 3].map((i) => lan(t0 + i, macC, "enX1", "10.99.0.120", `172.16.5.${30 + i}`, "TCP", 22)).join("\n");
+		rmSync(join(dir, "guard-state.json")); contained = []; notes = [];
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		now = (T0 + 1000) * 1000;
+		gwText = probeC(T0 + 990);
+		g = createGuard(deps2);
+		await g.tick();
+		check("guard F10: act mode pauses sbx-c once", contained.length === 1 && contained[0] === "sbx-c");
+		now += 30_000; await g.tick();
+		check("guard F10: while it stays contained (fresh dom0 read) it is not paused again", contained.length === 1 && contReads === 1, `contained ${contained.length}, reads ${contReads}`);
+		contThrow = true; now += 30_000; await g.tick(); contThrow = false;
+		check("guard F10: a failed containment read counts as still contained (no second pause)", contained.length === 1);
+		// The owner releases it; the old events are still inside the 5-minute window.
+		cState = "sandbox|running";
+		now += 30_000; await g.tick();
+		const relF = (g.status().findings as any[]).find((f) => f.vm === "sbx-c");
+		check("guard F10: a release is seen from a fresh dom0 read; the old evidence does not pause it again at once", contained.length === 1 && !!relF?.released_at && g.activeFinding(UC) === undefined, JSON.stringify({ contained, relF }));
+		// It probes again after the release: a new finding, paused again.
+		gwText += "\n" + probeC(Math.floor(now / 1000) + 5);
+		now += 30_000; await g.tick();
+		check("guard F10: a sandbox that probes again after its release is paused again", contained.length === 2 && (g.status().findings as any[]).some((f) => f.uuid === UC && f.rule === "G1" && f.contained_at && !f.released_at), JSON.stringify({ contained, findings: g.status().findings.map((f: any) => [f.vm, f.action, f.released_at]) }));
+		// Observe -> act by hand while the behaviour goes on: the continuing finding now acts.
+		rmSync(join(dir, "guard-state.json")); contained = []; cState = "sandbox,contained|paused";
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		now = (T0 + 2000) * 1000; gwText = probeC(T0 + 1990);
+		g = createGuard(deps2); await g.tick();
+		cfg({ sandboxes: "act", others: "observe", act_from: {} });
+		now += 30_000; await g.tick();
+		check("guard F10: a finding made in observe mode is contained once its scope is set to act by hand", contained.length === 1 && contained[0] === "sbx-c" && (g.status().findings as any[]).some((f) => f.uuid === UC && f.mode === "act" && f.contained_at), JSON.stringify(contained));
+		// A VM missing from the inventory when its flood is first seen: alert only, then contained once the
+		// inventory lists it (refreshed early because a hit named a VM it did not know).
+		rmSync(join(dir, "guard-state.json")); contained = []; gwText = ""; invHasD = false;
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		now = (T0 + 3000) * 1000;
+		g = createGuard(deps2);
+		for (let i = 0; i < 5; i++) { txD = i * 30 * 80 * 2 ** 20; now += 30_000; await g.tick(); }
+		const alertD = String((g.status().findings as any[]).find((f) => f.vm === "lab-d")?.action); // copied: status hands out live objects
+		invHasD = true;
+		for (let i = 5; i < 9; i++) { txD = i * 30 * 80 * 2 ** 20; now += 30_000; await g.tick(); }
+		check("guard F10: a flood first seen before the inventory knew the VM is contained once it does", /alert only/.test(alertD) && contained.includes("lab-d"), JSON.stringify({ alertD, contained }));
+		// A sender unknown to XAPI stays alert only, however long it goes on, in act mode.
+		rmSync(join(dir, "guard-state.json")); contained = []; txD = 0;
+		now = (T0 + 4000) * 1000;
+		gwText = Array.from({ length: 4 }, (_, i) => lan(T0 + 3990 + i, "02:00:00:00:00:de", "enX1", "10.99.0.150", `172.16.5.${20 + i}`, "TCP", 22)).join("\n");
+		g = createGuard(deps2);
+		for (let i = 0; i < 4; i++) { now += 30_000; await g.tick(); }
+		const un2 = g.status().findings as any[];
+		check("guard F10: a sender unknown to XAPI stays alert only across ticks in act mode", contained.length === 0 && un2.length === 1 && /alert only/.test(un2[0].action), JSON.stringify(un2));
+		gwText = "";
+		// F10 follow-up: a released VM's own storage writes from before its release must not be blamed on another VM.
+		// lab-x fills the SR (G3) and is paused, released while its writes are still inside G3's 5-minute window; lab-y
+		// writes a little all along. No G3 finding may name lab-y.
+		const UXX = "aaaaaaaa-0000-0000-0000-0000000000f1", UYY = "aaaaaaaa-0000-0000-0000-0000000000f2";
+		let xW = 0, yW = 0, srUsed = 100 * 2 ** 30, xState = "contained|paused";
+		const deps3 = {
+			...deps,
+			dom0: async (s: string) => {
+				if (s.includes("vm-list")) return [`VM|${UXX}||lab-x`, `VM|${UYY}||lab-y`].join("\n");
+				if (s.includes("param-name=power-state")) return `C|${UXX}|${xState}\nEND|1\n`;
+				return [`DOM|lab-x 11 2048 2 -b---- 10.0 ${UXX} -`, `DOM|lab-y 12 2048 2 -b---- 10.0 ${UYY} -`,
+					`TOP|lab-x --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 ${xW} 0`, `TOP|lab-y --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 ${yW} 0`,
+					`SR|${srUsed}|${1000 * 2 ** 30}`, "END|1"].join("\n");
+			},
+		};
+		rmSync(join(dir, "guard-state.json")); contained = []; gwText = "";
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		now = (T0 + 6000) * 1000;
+		g = createGuard(deps3);
+		for (let i = 0; i < 3; i++) { xW += 60 * 2 ** 21; yW += 1000; srUsed += 30 * 2 ** 30; now += 30_000; await g.tick(); }
+		const xPaused = contained.includes("lab-x");
+		now += 30_000; yW += 1000; await g.tick();                       // paused: lab-x writes nothing more
+		xState = "|running"; now += 30_000; yW += 1000; await g.tick();  // released
+		const xReleased = !!(g.status().findings as any[]).find((f) => f.vm === "lab-x" && f.released_at);
+		for (let i = 0; i < 6; i++) { yW += 1000; now += 30_000; await g.tick(); }
+		const yF = (g.status().findings as any[]).filter((f) => f.vm === "lab-y");
+		check("guard F10: after a release, the VM's earlier storage writes are not blamed on another VM (G3)", xPaused && xReleased && yF.length === 0 && !contained.includes("lab-y"),
+			JSON.stringify({ xPaused, xReleased, contained, yF: yF.map((f) => [f.rule, f.action]) }));
+		gwText = "";
+		// Further checks of behaviour added in this fix pass.
+		// F10: a failed pause is no longer retried once the owner sets the scope back to observe.
+		rmSync(join(dir, "guard-state.json")); contained = []; cState = "sandbox,contained|paused"; invHasD = true; txD = 0;
+		cfg({ sandboxes: "act", others: "observe", act_from: {} });
+		now = (T0 + 7000) * 1000; gwText = probeC(T0 + 6990);
+		let tries = 0;
+		g = createGuard({ ...deps2, contain: async () => { tries++; return { ok: false, line: "CONTAIN_FAILED test" }; } });
+		await g.tick();
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		now += 30_000; await g.tick(); now += 30_000; await g.tick();
+		check("guard F10: a failed pause is not retried once the scope is set back to observe", tries === 1, `contain calls ${tries}`);
+		// F10: a continuing alert finding raised to observe counts one would-act, once.
+		rmSync(join(dir, "guard-state.json")); gwText = ""; invHasD = false; txD = 0;
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		now = (T0 + 8000) * 1000;
+		g = createGuard(deps2);
+		for (let i = 0; i < 5; i++) { txD = i * 30 * 80 * 2 ** 20; now += 30_000; await g.tick(); }
+		invHasD = true;
+		for (let i = 5; i < 10; i++) { txD = i * 30 * 80 * 2 ** 20; now += 30_000; await g.tick(); }
+		const sObs = g.status() as any;
+		check("guard F10: an alert finding raised to observe counts one would-act finding, once", sObs.would_act.others === 1 && sObs.findings.filter((f: any) => f.vm === "lab-d").length === 1 && /would pause/.test(sObs.findings.find((f: any) => f.vm === "lab-d").action), JSON.stringify({ wa: sObs.would_act, f: sObs.findings.map((f: any) => [f.vm, f.mode, f.action]) }));
+		// E097: the duplicate name is reported once from the loop, not every tick.
+		rmSync(join(dir, "guard-state.json")); notes = []; txD = 0;
+		g = createGuard({ ...deps, dom0: async (s: string) => s.includes("vm-list") ? fullDom0(s) : (await fullDom0(s)).replace("DOM|lan-vm 3", "DOM|xo 3") });
+		for (let i = 0; i < 3; i++) { now += 30_000; await g.tick(); }
+		check("guard: a duplicate domain name is reported once from the loop and shown in the status", notes.filter((n) => /two domains/.test(n)).length === 1 && JSON.stringify((g.status() as any).duplicate_names) === '["xo"]', JSON.stringify({ notes, d: (g.status() as any).duplicate_names }));
+		// E027: a guard.json that parses but holds a value guard-ctl.sh would never write is not used either.
+		rmSync(join(dir, "guard-state.json")); notes = [];
+		cfg({ sandboxes: "act", others: "observe", act_from: {} });
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		writeFileSync(join(dir, "guard.json"), JSON.stringify({ ...DEFAULT_CONFIG, sandboxes: "Act", act_from: {} }));
+		now += 30_000; await g.tick();
+		const sInv = g.status() as any;
+		check("guard: a guard.json with a mode other than observe/act is refused and the last good settings stay", sInv.config.sandboxes === "act" && /not observe or act/.test(String(sInv.config_error)), JSON.stringify({ m: sInv.config.sandboxes, e: sInv.config_error }));
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		gwText = "";
+		// REVIEW-1 (F10): a released VM is not paused again on STALE host samples from before its pause. lab-e floods, is
+		// paused; from then on dom0 samples are cut short (or fail) while the containment read still answers; it is
+		// released 3 minutes (or 30 s) later and does nothing more. The samples left in the buffer must not pause it again.
+		const UE = "aaaaaaaa-0000-0000-0000-0000000000e4";
+		const staleRun = async (how: "incomplete" | "throw", releaseAfterS: number) => {
+			let txE = 0, eState = "contained|paused", flooding = true, broken = false, pauses = 0, pausedAt = 0, relAt = 0;
+			rmSync(join(dir, "guard-state.json"));
+			cfg({ sandboxes: "act", others: "act", act_from: {} });
+			const gE = createGuard({ ...deps,
+				dom0: async (s: string) => {
+					if (s.includes("vm-list")) return `VM|${UE}||lab-e`;
+					if (s.includes("param-name=power-state")) return `C|${UE}|${eState}\nEND|1\n`;
+					const out = [`DOM|lab-e 9 2048 2 -b---- 10.0 ${UE} -`, "TOP|lab-e --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0", `NET|vif9.0|${txE}`, "SR|100|100000", "END|1"].join("\n");
+					if (broken) { if (how === "throw") throw new Error("dom0: timed out"); return out.replace(/\nEND\|1$/, ""); }
+					return out;
+				},
+				gwLog: async () => "",
+				contain: async () => { pauses++; flooding = false; broken = true; return { ok: true, line: "CONTAIN_OK" }; },
+			});
+			for (let i = 0; i < 40; i++) {
+				now += 30_000;
+				if (flooding) txE += 30 * 80 * 2 ** 20;
+				if (pauses === 1 && !pausedAt) pausedAt = now;
+				if (pausedAt && !relAt && now - pausedAt >= releaseAfterS * 1000) { eState = "|running"; relAt = now; }
+				await gE.tick();
+				if (pauses >= 2) break;
+			}
+			return `${how}/${releaseAfterS}s: ${pauses}`;
+		};
+		now = (T0 + 9000) * 1000;
+		const stale = [await staleRun("incomplete", 180), await staleRun("throw", 180), await staleRun("incomplete", 30)];
+		check("guard F10: a released VM is not paused again on stale samples from before its pause", stale.every((x) => x.endsWith(": 1")), stale.join(", "));
+		// REVIEW-2 (F10): the first hit after a release may itself be post-release behaviour (the release is only seen
+		// when a hit lands on the contained finding). sbx-c is paused, released 7 minutes later (its old events have aged
+		// out, the finding is still open), probes 4 destinations once 30 s after: it must be paused again.
+		rmSync(join(dir, "guard-state.json")); contained = []; cState = "sandbox,contained|paused"; invHasD = true; txD = 0;
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		now = (T0 + 12000) * 1000; gwText = probeC(T0 + 11990);
+		g = createGuard(deps2); await g.tick();
+		const pauseAt = now;
+		for (let i = 1; i <= 20 && contained.length < 2; i++) {
+			now += 30_000;
+			if (now - pauseAt === 420_000) cState = "sandbox|running";
+			if (now - pauseAt === 450_000) gwText += "\n" + [0, 1, 2, 3].map((k) => lan(Math.floor(now / 1000) - 5 + k, macC, "enX1", "10.99.0.120", `172.16.5.${60 + k}`, "TCP", 22)).join("\n");
+			await g.tick();
+		}
+		check("guard F10: one burst right after a release is enough to pause the sandbox again (the hit that reveals the release counts)", contained.length === 2, `pauses ${contained.length}`);
+		// The same for a flood (G2): lab-d paused, released 3 minutes later, floods again at once: paused again within
+		// about two minutes of the release (G2 needs 2 minutes of flooding).
+		rmSync(join(dir, "guard-state.json")); contained = []; gwText = ""; cState = "contained|paused";
+		let floodOn = true, relD = 0, pausedD = 0;
+		const UDs = "aaaaaaaa-0000-0000-0000-0000000000d4";
+		g = createGuard({ ...deps2,
+			dom0: async (s: string) => s.includes("param-name=power-state") ? `C|${UDs}|${cState}\nEND|1\n` : deps2.dom0(s),
+			contain: async (vm: string) => { contained.push(vm); floodOn = false; return { ok: true, line: "CONTAIN_OK" }; } });
+		for (let i = 0; i < 40 && contained.length < 2; i++) {
+			now += 30_000;
+			if (floodOn) txD += 30 * 80 * 2 ** 20;
+			if (contained.length === 1 && !pausedD) pausedD = now;
+			if (pausedD && !relD && now - pausedD >= 180_000) { cState = "|running"; relD = now; floodOn = true; }
+			await g.tick();
+			if (contained.length === 2) break;
+		}
+		check("guard F10: a flood resumed right after a release is paused again within about two minutes", contained.length === 2 && now - relD <= 150_000, `pauses ${contained.length}, ${(now - relD) / 1000} s after the release`);
+		// REVIEW-3 (F10): an act finding whose pause WORKED is no evidence for containing by policy: while the VM is
+		// contained vm_contain refuses it anyway, and once the owner releases it the old finding must not let the agent
+		// pause it again without Touch ID (the release may not have been seen yet: no hit since).
+		rmSync(join(dir, "guard-state.json")); contained = []; cState = "sandbox,contained|paused";
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		now = (T0 + 15000) * 1000; gwText = probeC(T0 + 14990);
+		g = createGuard(deps2); await g.tick();
+		const pausedOk = contained.length === 1;
+		cState = "sandbox|running"; now += 6 * 60_000; await g.tick(); // released, quiet: no hit, so the read never runs
+		check("guard F10: a finding whose pause worked is not evidence for containing by policy (released or not)", pausedOk && g.activeFinding(UC) === undefined, JSON.stringify(g.activeFinding(UC) ?? null));
+		// A finding whose pause FAILED still is (that is what the policy path is for).
+		rmSync(join(dir, "guard-state.json")); cState = "sandbox,contained|paused";
+		now = (T0 + 16000) * 1000; gwText = probeC(T0 + 15990);
+		g = createGuard({ ...deps2, contain: async () => ({ ok: false, line: "CONTAIN_FAILED test" }) }); await g.tick();
+		check("guard F10: an act finding whose pause failed is still evidence for containing by policy", g.activeFinding(UC)?.rule === "G1");
+		gwText = "";
+		// REVIEW-4 (E027): the "state was unreadable" mark is cleared a day later, so a status alert on it can end.
+		rmSync(join(dir, "guard-state.json")); notes = []; gwText = "";
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		writeFileSync(join(dir, "guard-state.json"), "{ not json");
+		now = (T0 + 20000) * 1000;
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		const lostFirst = !!(g.status() as any).state_lost;
+		now += 25 * 3600_000; await g.tick();
+		check("guard: the unreadable-state mark shows at first and is cleared after a day", lostFirst && (g.status() as any).state_lost === undefined
+			&& JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8")).stateLost === undefined, JSON.stringify({ lostFirst, now: (g.status() as any).state_lost }));
+		// REVIEW-5 (E097): a name doubled in ONE sample (perhaps a domain and its replacement during a reboot) is left out
+		// of that sample but not reported; only a name doubled in two samples in a row is.
+		rmSync(join(dir, "guard-state.json")); notes = []; txD = 0;
+		let dupOnce = 1;
+		g = createGuard({ ...deps, dom0: async (s: string) => s.includes("vm-list") ? fullDom0(s) : dupOnce-- > 0 ? (await fullDom0(s)).replace("DOM|lan-vm 3", "DOM|xo 3") : fullDom0(s) });
+		for (let i = 0; i < 3; i++) { now += 30_000; await g.tick(); }
+		check("guard: a domain name doubled in a single sample is not reported", notes.filter((n) => /two domains/.test(n)).length === 0, JSON.stringify(notes));
+		// REVIEW-7 (E100): a guard.json deleted after the start still switches on its (default) date, as before E100,
+		// and is written again.
+		rmSync(join(dir, "guard-state.json")); notes = [];
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		(deps as any).minObserveTicks = 1;
+		g = createGuard(deps);
+		rmSync(join(dir, "guard.json"));
+		now += 30_000; await g.tick();
+		(deps as any).minObserveTicks = 3;
+		check("guard loop: a guard.json deleted after the start is written again when a scope switches on its default date",
+			existsSync(join(dir, "guard.json")) && JSON.parse(readFileSync(join(dir, "guard.json"), "utf8")).sandboxes === "act");
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		// REVIEW-8 (E027): reading the status does not change the configuration error the tick's switch gate looks at.
+		rmSync(join(dir, "guard-state.json"));
+		g = createGuard(deps);
+		writeFileSync(join(dir, "guard.json"), '{"sandboxes": "obs');
+		now += 30_000; await g.tick();
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		const e1 = (g.status() as any).config_error, e2 = (g.status() as any).config_error;
+		check("guard: reading the status leaves the tick's configuration error alone", !!e1 && e2 === e1, JSON.stringify({ e1, e2 }));
+		now += 30_000; await g.tick();
+		check("guard: the next tick clears the configuration error once guard.json reads again", (g.status() as any).config_error === undefined);
+		// REVIEW-9 (E027): a failed atomic write leaves no temporary file behind (here the state file's name is taken
+		// by a directory, so the rename fails).
+		rmSync(join(dir, "guard-state.json"), { recursive: true, force: true });
+		mkdirSync(join(dir, "guard-state.json")); writeFileSync(join(dir, "guard-state.json", "x"), "x");
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		const tmps = readdirSync(dir).filter((f) => f.includes(".tmp-"));
+		check("guard: a failed atomic write leaves no temporary file behind", tmps.length === 0 && !!(g.status() as any).save_error, JSON.stringify(tmps));
+		rmSync(join(dir, "guard-state.json"), { recursive: true, force: true }); writeFileSync(join(dir, "guard-state.json"), "{}");
+		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
+		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
+		// findings keep their values and meaning.
+		rmSync(join(dir, "guard-state.json")); contained = []; gwText = "";
+		cfg({ sandboxes: "observe", others: "observe", act_from: { sandboxes: "2099-01-01", others: "2099-01-01" } });
+		now = (T0 + 5000) * 1000;
+		const oldFinding = { id: "g-old-0", rule: "G1", vm: "sbx-a", uuid: "u-a", first: "2026-11-30T18:00:00.000Z", last: "2026-11-30T18:05:00.000Z", evidence: "4 private destinations in 5 min", mode: "observe", action: "would pause (observe mode)" };
+		const liveShape = { findings: [oldFinding], gwSince: Math.floor(now / 1000) - 30, gwLast: (Math.floor(now / 1000) - 30) * 1000 + 123.456, wouldAct: { sandboxes: 2 },
+			nagged: { sandboxes: "2026-11-30" }, errors: 0, lastRun: "2026-12-01T17:00:00.000Z", observed: { sandboxes: { since: "2026-12-01T16:57:00.000Z", ticks: 1234 }, others: { since: "2026-12-01T16:57:00.000Z", ticks: 1234 } }, incompleteSamples: 7 };
+		writeFileSync(join(dir, "guard-state.json"), JSON.stringify(liveShape));
+		const copiesBefore = readdirSync(dir).filter((f) => f.includes("unreadable")).length; // the E027 check above left one
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		const after = JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8"));
+		check("guard: a state file shaped like today's loads unchanged: observed survives a tick and counts on",
+			after.observed.sandboxes.ticks === 1235 && after.observed.others.ticks === 1235 && after.observed.sandboxes.since === liveShape.observed.sandboxes.since
+			&& after.wouldAct.sandboxes === 2 && after.gwLast === liveShape.gwLast && after.gwSince === liveShape.gwSince && after.incompleteSamples === 7
+			&& JSON.stringify(after.findings) === JSON.stringify([oldFinding]) && after.errors === 0 && !after.stateLost && readdirSync(dir).filter((f) => f.includes("unreadable")).length === copiesBefore,
+			JSON.stringify(after));
+		// E098: agent-gw's clock far from the Mac's is reported (once), when the gateway prints its own time.
+		rmSync(join(dir, "guard-state.json")); notes = [];
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		deps.gwLog = async () => `ADDR|enX1|10.99.0.1\nNOW|${Math.floor(now / 1000) - 600}\n`;
+		g = createGuard(deps);
+		now += 30_000; await g.tick(); now += 30_000; await g.tick();
+		deps.gwLog = realGw;
+
+		check("guard loop: a gateway clock 10 minutes behind is reported once and shown in the status", notes.filter((n) => /clock/.test(n)).length === 1 && (g.status() as any).gw_clock_skew_s === -600 && g.status().errors === 0, JSON.stringify({ notes, skew: (g.status() as any).gw_clock_skew_s }));
+	} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
 }
