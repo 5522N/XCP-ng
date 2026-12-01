@@ -63,7 +63,7 @@ function world(root: string, name: string, opts: { label?: string; deps?: Record
 		{ name: "sbx-a", uuid: "u-sa", power_state: "Running", ip: "10.99.0.101", tags: ["sandbox", "owner:alpha"], distro: "rocky" },
 	];
 	let cache: any[] | undefined;
-	const w = { dir, src, xo: [] as string[], logs: [] as string[], scrubMax: 0, invalidations: 0, hold: undefined as Promise<void> | undefined,
+	const w = { dir, src, xo: [] as string[], logs: [] as string[], scrubMax: 0, invalidations: 0, lookupMs: 0, hold: undefined as Promise<void> | undefined,
 		lock: undefined as { holder: string; pid: number } | undefined,
 		sandboxes: [{ name: "sbx-a", owner: "alpha", vcpus: 6, memory_gib: 8, disk_gib: 40 }] };
 	const wa = createWebAuthn(join(dir, "passkeys.json"));
@@ -73,7 +73,7 @@ function world(root: string, name: string, opts: { label?: string; deps?: Record
 	const pp = createPlans({
 		stateDir: dir, scripts: join(dir, "scripts"), env: { PATH: "/usr/bin:/bin" },
 		vms: async () => (cache ??= structuredClone(src)),
-		vmByName: async (n: string) => { const v = (cache ??= structuredClone(src)).find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
+		vmByName: async (n: string) => { if (w.lookupMs) await sleep(w.lookupMs); const v = (cache ??= structuredClone(src)).find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
 		xoPost: async (rel: string) => { w.xo.push(rel); return "ok"; },
 		invalidate: () => { cache = undefined; w.invalidations++; },
 		lockAcquire: (h: string) => (w.lock ? { ok: false, reason: `held by ${w.lock.holder}` } : ((w.lock = { holder: h, pid: process.pid }), { ok: true })),
@@ -380,6 +380,31 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const ok = await pp.approve(a.id, signFor(a.id));
 			check("invariant: the owner's assertion for this plan approves it (via passkey) and it runs once", ok.status === "approved" && (ok.decision as any)?.via === "passkey"
 				&& (await pp.execute(a.id)).status === "done" && w.xo.join() === "vms/u-off/actions/start?sync=true");
+		}
+		// REVIEW-1 (F08): a denial (the owner's withdrawal) that lands while execute() re-reads the VM wins: the plan stays
+		// denied and nothing runs (execute must not save its stale copy over the decision).
+		{
+			const { pp, w, signFor } = world(root, "rv1");
+			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "rv1-1" });
+			await pp.approve(p.id, signFor(p.id));
+			w.lookupMs = 300; // a slow XO look-up
+			const ex = pp.execute(p.id).then((r) => r.status, (e: any) => `error ${e?.status}`);
+			await sleep(100);
+			const dn = await pp.deny(p.id, "owner withdrew");
+			const exs = await ex;
+			w.lookupMs = 0;
+			check("REVIEW-1: a deny during execute's VM look-up stays denied; XO is not called; the lock is free", dn.status === "denied" && pp.get(p.id).status === "denied" && w.xo.length === 0 && w.lock === undefined && exs === "denied",
+				`deny=${dn.status} execute=${exs} final=${pp.get(p.id).status} xo=${w.xo.length}`);
+			// The same for a sandbox reset whose VM was contained meanwhile: the denial is not revived as "pending".
+			const rs = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "rv1-2" });
+			w.src.find((v) => v.name === "sbx-a").tags.push("contained");
+			w.lookupMs = 300;
+			const ex2 = pp.execute(rs.id).then((r) => r.status, (e: any) => `error ${e?.status}`);
+			await sleep(100);
+			await pp.deny(rs.id, "owner withdrew");
+			const ex2s = await ex2;
+			w.lookupMs = 0;
+			check("REVIEW-1: a denied reset of a sandbox contained meanwhile is not revived as pending", pp.get(rs.id).status === "denied" && ex2s === "denied", `execute=${ex2s} final=${pp.get(rs.id).status}`);
 		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

@@ -398,7 +398,7 @@ export function createPlans(d: Deps) {
 	}
 
 	async function execute(id: string): Promise<Plan> {
-		const p = load(id);
+		let p = load(id);
 		if (["executing", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
 		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
 		// Containment is re-checked NOW (F08), not only at proposal: a plan approved before its VM was contained must not
@@ -410,6 +410,11 @@ export function createPlans(d: Deps) {
 			const rc = p.resolved as any;
 			d.invalidate();
 			const vmNow = await d.vmByName(String(rc.vm));
+			// The look-up awaited XO: the owner may have denied (withdrawn) the plan meanwhile. Read it again and go on only
+			// while it is still approved, so a stale copy is never saved over that decision (REVIEW-1).
+			const again = load(id);
+			if (again.status !== "approved") return again;
+			p = again;
 			if ((vmNow.tags ?? []).includes("contained")) {
 				if (p.verb === "sandbox_reset" && (!rc.contained || approvedByPolicy(p))) {
 					// A reset proposed while the sandbox was free (approved by policy, or by the owner not knowing it would be
@@ -434,6 +439,9 @@ export function createPlans(d: Deps) {
 		// in the meantime and this one no longer fits, it goes back to the owner instead of running.
 		if (p.verb === "sandbox_create" && approvedByPolicy(p)) {
 			const q = await quotaWith(p.resolved as any, p.id);
+			const again = load(id); // the same after this await (REVIEW-1)
+			if (again.status !== "approved") return again;
+			p = again;
 			if (q.over.length) {
 				p.status = "pending"; p.decision = undefined; p.summary = `${p.summary} (OVER QUOTA at run time: ${q.over.join("; ")})`;
 				p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
