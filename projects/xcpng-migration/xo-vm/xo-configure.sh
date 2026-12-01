@@ -82,4 +82,5 @@ systemctl is-active xo-server
 ss -ltnp | grep -E ':(80|443) '
 journalctl -u xo-server --no-pager -n 15 | grep -viE 'password' || true
 # The wait above gives up quietly after 120 s; the setup is only done when HTTPS really listens (E142).
-ss -ltn | grep -q ':443 ' || { echo "FAILED: xo-server is not listening on 443 (see the journal lines above)"; exit 1; }
+# grep reads all of ss's output (no -q): under pipefail an early grep exit could SIGPIPE ss and fail the check.
+ss -ltn | grep ':443 ' >/dev/null || { echo "FAILED: xo-server is not listening on 443 (see the journal lines above)"; exit 1; }
