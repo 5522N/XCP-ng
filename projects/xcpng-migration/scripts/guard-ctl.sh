@@ -39,6 +39,8 @@ def put(p, s):
     try:
         with os.fdopen(fd, "w") as f:
             f.write(s); f.flush(); os.fsync(f.fileno())
+        if os.path.exists(p):
+            os.chmod(t, os.stat(p).st_mode & 0o777)   # keep the mode of the file (mkstemp makes 0600)
         os.replace(t, p)
     except PermissionError:
         os.unlink(t)
