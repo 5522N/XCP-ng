@@ -73,12 +73,19 @@ if ! mkdir $L 2>/dev/null; then
   fi
   mkdir $L 2>/dev/null || { echo "ops lock: lost a race; nothing was run"; exit 75; }
 fi
+# The identity of the directory this run created (H06, 2026-12-01; the broker's lockAcquire does the same): a failed
+# record write below removes the lock only while it is still this directory.
+mine=$(zstat +inode $L 2>/dev/null)
 # The record goes in under a temporary name and is renamed, so nobody ever reads half of it. If it cannot be
-# written, the directory we just made is removed again: a lock without a record would block everyone for 6 h.
+# written, the directory we just made is removed again: a lock without a record would block everyone for 6 h. Only
+# that directory, though: the write also fails when another party has moved the fresh lock aside meanwhile (a takeover
+# based on an older stale judgement), and a third party may already hold a NEW lock under the same name, which must
+# not be deleted (H06: with-ops-lock.sh removed whatever was there; the broker compares the inode).
 tmpown=$L/.owner.json.tmp-$$-$RANDOM             # the same naming as the broker
 if ! /usr/bin/python3 -I -c 'import json,sys,datetime; json.dump({"holder":sys.argv[1],"op":sys.argv[2],"pid":int(sys.argv[3]),"since":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}, open(sys.argv[4],"w"))' $holder "$op" $$ $tmpown ||
    ! command mv -f $tmpown $L/owner.json; then
-  command rm -rf $L; echo "ops lock: could not write the owner record; nothing was run"; exit 75
+  [[ -n $mine && $(zstat +inode $L 2>/dev/null) == $mine ]] && command rm -rf $L
+  echo "ops lock: could not write the owner record; nothing was run"; exit 75
 fi
 # Release only our own lock (the holder name carries our pid).
 release() { /usr/bin/python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["holder"]==sys.argv[2] else 1)' $L/owner.json $holder 2>/dev/null && rm -rf $L; }
