@@ -476,4 +476,15 @@ async function secondWaveChecks(check: (name: string, ok: boolean, detail?: stri
 			check("REVIEW-4: autopilot state_lost is shown for 24 h after it was set, then cleared", typeof after1h === "string" && after25h === undefined, JSON.stringify([after1h, after25h]));
 		} finally { rmSync(dir, { recursive: true, force: true }); }
 	}
+	// REVIEW-5 (H03): a tick error carries its time (last_error_at), so an old last_error beside errors: 0 reads as old.
+	{
+		const dir = scratch("rv5");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			const { ap } = mini(dir, { dom0: async () => { throw new Error("dom0: ssh: connect timed out"); } });
+			await ap.tick().catch(() => {});
+			const s = ap.status() as any;
+			check("REVIEW-5: a tick error is shown with its time (last_error_at)", typeof s.last_error === "string" && s.last_error_at === new Date(NOW).toISOString(), JSON.stringify([s.last_error, s.last_error_at]));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
 }

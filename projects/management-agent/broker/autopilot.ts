@@ -476,7 +476,7 @@ export function createAutopilot(d: AutopilotDeps) {
 			if (!failures.length) { errors = 0; return; }
 			errors++;
 			const e: any = failures[0];
-			lastError = String(e?.message ?? e).slice(0, 300);
+			lastError = String(e?.message ?? e).slice(0, 300); lastErrorAt = new Date(t).toISOString(); // REVIEW-5: when it happened
 			if (errors === 5) await d.notify("vmh000 autopilot", `the autopilot cannot check the host: ${String(e?.message ?? e).slice(0, 160)}`).catch(() => {});
 			throw e;
 		} finally {
@@ -496,13 +496,13 @@ export function createAutopilot(d: AutopilotDeps) {
 	}
 	let errors = 0, resetUnreadable = 0, switchUnreadable = 0;
 	// H03: shown in status(): when the last tick ended, the last tick error, and a state save that is failing now.
-	let lastRun: string | undefined, lastError: string | undefined, saveError: string | undefined;
+	let lastRun: string | undefined, lastError: string | undefined, lastErrorAt: string | undefined, saveError: string | undefined;
 	// H08: the VMs whose last service check failed, and why (cleared by the next good check). In memory only.
 	const svcErrors: Record<string, { at: string; error: string }> = {};
 	function status() {
 		return { enabled: switchState().on, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
 			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse(),
-			last_run: lastRun, errors, last_error: lastError, save_error: saveError, config_error: cfgError, state_lost: stateLost, service_check_errors: svcErrors };
+			last_run: lastRun, errors, last_error: lastError, last_error_at: lastErrorAt, save_error: saveError, config_error: cfgError, state_lost: stateLost, service_check_errors: svcErrors };
 	}
 	// A rejected tick is logged (H03: it used to be discarded without a trace); the count is in status().errors.
 	const go = () => { tick().catch((e: any) => console.error(`autopilot: tick failed: ${String(e?.message ?? e).slice(0, 300)}`)); };
