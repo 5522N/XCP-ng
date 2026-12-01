@@ -136,6 +136,19 @@ async function within(p: Promise<any>, ms: number) {
 	check("failure: no output block when the command printed nothing", /pi-env connection lost$/.test(s2) && !/Output so far/.test(s2), s2);
 }
 
+// 4. E068: the daemon's exitCode is used only when it is an integer; anything else reads "exit unknown" and is an error.
+{
+	const runWith = async (value: any) => { try { return await tools(async () => ({ ok: true, value })).run({ sandbox: "lab-a", command: "x" }); } catch (e: any) { return { thrown: String(e?.message ?? e) }; } };
+	const r1: any = await runWith({});
+	check("exit code: a reply without exitCode reads 'exit unknown' and is an error", r1.isError === true && /^exit unknown in sandbox lab-a/.test(text(r1)), r1.thrown ?? text(r1));
+	const r2: any = await runWith(JSON.parse('{"exitCode":{"toString":1}}'));
+	check("exit code: an object exitCode (not convertible to text) does not throw out of the tool", !r2.thrown && r2.isError === true && /^exit unknown/.test(text(r2)), r2.thrown ?? text(r2));
+	const r3: any = await runWith({ exitCode: "0" });
+	check("exit code: a string exitCode is not printed verbatim as a success", r3.isError === true && /^exit unknown/.test(text(r3)), r3.thrown ?? text(r3));
+	const r4: any = await runWith({ exitCode: 2 });
+	check("exit code: an integer exitCode is shown and non-zero is an error", r4.isError === true && /^exit 2 in sandbox/.test(text(r4)), r4.thrown ?? text(r4));
+}
+
 //@@NEXT@@
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
