@@ -372,13 +372,15 @@ function triagePlan(items: any[], st: TriageState, now: number) {
 /** Read the state. A missing file is a first start: a fresh state, saved at once. A file that cannot be read or is
  *  not a valid state used to give a fresh "now" on EVERY tick without being rewritten, so no alert was ever newer
  *  and triage stayed off, silently, until someone deleted the file (E059). Now it is logged and replaced, and the
- *  next tick reads the replacement; alerts from before the replacement are not investigated. */
+ *  next tick reads the replacement; alerts from before the replacement are not investigated. A read error other than
+ *  a missing file (EIO, EMFILE, EACCES) skips this tick and keeps the file (REVIEW-3): it may be transient, and a
+ *  replacement would throw away the cursor, the seen list and an open investigation. It is logged on every tick. */
 function triageState(): TriageState {
 	const fresh = (): TriageState => ({ lastAt: new Date().toISOString(), seen: {} });
 	let raw: string;
 	try { raw = readFileSync(TRIAGE_STATE, "utf8"); }
 	catch (e: any) {
-		if (e?.code !== "ENOENT") log(`triage: state file unreadable (${String(e?.code ?? e?.message ?? e).slice(0, 80)}); starting again from now`);
+		if (e?.code !== "ENOENT") throw new Error(`state file unreadable (${String(e?.code ?? e?.message ?? e).slice(0, 80)}); this tick is skipped, the file is kept`);
 		const st = fresh();
 		saveTriageState(st);
 		return st;
