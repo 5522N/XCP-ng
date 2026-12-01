@@ -314,7 +314,9 @@ export function createUi(d: Deps) {
 			} catch (e: any) {
 				d.log(`ui: stream ${m[1]} failed after its headers were sent: ${String(e?.message ?? e).slice(0, 200)}`);
 				closed = true; clearInterval(ping); watch?.stop().catch(() => {});
-				res.end();
+				// The page's EventSource reconnects by itself after a few seconds; ask it to wait 30 s, so a lasting storage
+				// error costs one log line and one entries() call per tab every 30 s, not every ~3 s (review finding 5).
+				res.end("retry: 30000\n\n");
 			}
 			return true;
 		}

@@ -192,6 +192,8 @@ const uiDeps = (h: any, conv: any) => ({ harness: h, context: {}, broker: { url:
 		let outcome = "resolved";
 		try { await ui.handleAuthed(req, res, new URL("http://agent/api/conversations/lab/stream")); } catch (e: any) { outcome = `threw: ${e?.message}`; }
 		check(`E071: a failing conv.${where}() after the headers are sent is handled in the route`, outcome === "resolved" && res.status === 200 && (res.ended || res.destroyed), outcome);
+		// REVIEW-5: EventSource reconnects by itself; a lasting failure must not become a reconnect every ~3 s per tab.
+		check(`REVIEW-5: the failed stream (${where}) asks the browser to wait 30 s before reconnecting`, /^retry: 30000$/m.test(res.body), JSON.stringify(res.body));
 	}
 }
 
