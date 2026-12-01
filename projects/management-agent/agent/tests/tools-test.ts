@@ -228,6 +228,16 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("E072/E074: a failed withdrawal still refuses and names the plan that may remain", nf?.isError === true && nf?.kind !== "sleep" && /may still be listed/.test(nf?.output?.[0]?.text ?? ""), JSON.stringify(nf).slice(0, 300));
 	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("pending") } : u.includes("/deny") ? { status: 200, body: plan("denied") } : { status: 404, body: {} });
 
+	// REVIEW-4: a rerun after a crash finds the plan withdrawn by this code; it must not report that as the owner's denial.
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("denied", { decision: { kind: "denied", reason: "withdrawn automatically: the unattended triage conversation does not wait for the owner's approval" } }) } : { status: 404, body: {} });
+	const rr = await tool("triage", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	check("REVIEW-4: a rerun reports the automatic withdrawal, not 'The owner DENIED'", rr?.isError === true && !/owner DENIED/.test(rr?.output?.[0]?.text ?? "") && /withdrawn automatically/.test(rr?.output?.[0]?.text ?? ""), rr?.output?.[0]?.text);
+	// The owner's own denial is still reported as such.
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("denied", { decision: { kind: "denied", reason: "not now" } }) } : { status: 404, body: {} });
+	const od = await tool("triage", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	check("REVIEW-4: an owner's denial is still reported as the owner's", /owner DENIED/.test(od?.output?.[0]?.text ?? ""), od?.output?.[0]?.text);
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("pending") } : u.includes("/deny") ? { status: 200, body: plan("denied") } : { status: 404, body: {} });
+
 	// The same call from the owner's own conversation still waits for the owner (unchanged).
 	brokerCalls.length = 0;
 	const ops = await tool("ops", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});

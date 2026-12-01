@@ -88,7 +88,12 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				const job = plan.job ? await brokerGet(cfg, `plans/${plan.id}/job?lines=25`, api.signal).catch(() => undefined) as any : undefined;
 				return text(`${plan.status === "failed" ? "FAILED" : "INTERRUPTED (the job's process vanished)"}: ${plan.summary}. ${job?.output ? `Last lines of the job log:\n${tail(job.output, 25)}` : JSON.stringify(plan.result ?? {}).slice(0, 400)}\nPlan ${plan.id}; the operations log has the details. Do not retry without asking the owner.`, true);
 			}
-			case "denied": return text(`The owner DENIED this: ${plan.summary}${plan.decision?.reason ? ` (reason: ${plan.decision.reason})` : ""}. Nothing was changed. Do not propose it again unless asked.`, true);
+			case "denied":
+				// A plan this code withdrew itself (a triage contain left pending, TRIAGE_CONTAIN_WITHDRAWN) is found denied
+				// when the call reruns after a crash: say so, rather than attributing it to the owner (review finding 4).
+				if (String(plan.decision?.reason ?? "").startsWith(TRIAGE_CONTAIN_WITHDRAWN))
+					return text(`Refused: this emergency stop needed the owner, so the request was withdrawn automatically (the triage conversation does not wait for the owner): ${plan.summary}. Nothing was changed. Put the recommended stop, with its evidence, in your report.`, true);
+				return text(`The owner DENIED this: ${plan.summary}${plan.decision?.reason ? ` (reason: ${plan.decision.reason})` : ""}. Nothing was changed. Do not propose it again unless asked.`, true);
 			case "expired": return text(plan.lapsed
 				? `The owner approved this, but it did not start within the run window, so the approval lapsed: ${plan.summary}. Nothing was changed; ask the owner before proposing it again.`
 				: `Nobody approved this in time, so it expired: ${plan.summary}. Nothing was changed.`, true);
