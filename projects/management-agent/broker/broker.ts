@@ -493,7 +493,10 @@ export function sweepSourceFrom(vm: string, user: string, r: { code: number; out
 	if (r.incomplete)
 		return { vm, user, status: "incomplete", incomplete: r.incomplete, detail: `read cut off by the ${r.incomplete}`, lines: [], bad: 0, truncated: true };
 	const p = parseJournal(r.out);
-	return { vm, user, status: "ok", ...p, lines: dropGuardLines(vm, p.lines) };
+	// Every field written out (H23, logs E017): the parser's status ("failed" when journalctl failed or the script's
+	// status line is missing) and its detail must reach the agent. They used to win only because `...p` came after a
+	// default `status: "ok"`; a reordering would have reported an unreadable journal as swept and clean.
+	return { vm, user, status: p.status, ...(p.detail ? { detail: p.detail } : {}), lines: dropGuardLines(vm, p.lines), bad: p.bad, truncated: p.truncated };
 }
 /** One guest's sweep: read it, then judge the read (sweepSourceFrom). Any error in either (H22, logs F04: a parser
  *  error; broker REVIEW2 N1: scrub() overflowing V8's regexp stack on a multi-megabyte secret-named JSON value in a
@@ -1170,6 +1173,11 @@ async function selftest(): Promise<number> {
 		const unreach = sweepSourceFrom("lab-a", "root", { code: 255, out: "", err: nasty }) as any;
 		const diagErr = sshFailText("lab-a", nasty);
 		const ctl = /[\u0000-\u001f\u007f-\u009f]/;
+		// H23 (logs FIXUP 1 / E017): the parser's own status wins over the broker's default. A read without the script's
+		// status line is "failed" with the parser's detail, and the fields are written explicitly, not by spread order.
+		const noRc = sweepSourceFrom("lab-a", "root", { code: 0, out: `${line}\n`, err: "" }) as any;
+		check("H23: a sweep read without its status line is failed with the parser's detail; a full read is ok", noRc.status === "failed" && /status line/.test(noRc.detail ?? "") && fullRead.status === "ok" && fullRead.detail === undefined && fullRead.lines.length === 1,
+			JSON.stringify({ s: noRc.status, d: noRc.detail }));
 		check("H21: the sweep's unreachable detail and guest_diag's SSH error hold no control characters or line breaks", !ctl.test(unreach.detail) && !ctl.test(diagErr) && unreach.detail.includes("forged line") && diagErr.includes("forged line"),
 			JSON.stringify([unreach.detail, diagErr]));
 		check("E094: a sweep read cut off by a limit is not reported as ok", cutRead.status !== "ok" && cutRead.incomplete === "time limit" && fullRead.status === "ok" && fullRead.incomplete === undefined, `status ${cutRead.status}`);
