@@ -25,3 +25,4 @@ abd381eb2820b431cd135b983db4a8e3cd584a20a874bdb75239cb41874dbe61  docs/images/co
 15427109a1690dd74735690ebc9de0942aba9a2957eb5a841793f280e1616f28  docs/images/floorplan-flow.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
 e2dcd5e5562a13532bf9c8b32d7e795051cf3e4860674ca97c0473b1a94c30e9  docs/images/floorplan-overview.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
 492a51b23e01f45d435fba6abce7ce9213595c6e22774fe3b785f3bb6533f02b  docs/images/floorplan-toolkit.png  GRANDFATHERED 2026-12-01 when rule 3 was added: NOT reviewed by the owner; OCR (tesseract) found no address, MAC or site value (OCR can miss text)
+f97f597f9a6d753ee158375ac163ba2a267b776603cea221de10b2ee7ee9dda9  docs/images/readme-hero.png  owner

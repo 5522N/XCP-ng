@@ -1,3 +1,5 @@
+![xcp-ng-manager: the console's fleet table and 3D environment view, drawn from placeholder data](docs/images/readme-hero.png)
+
 # xcp-ng-manager
 
 A home-lab virtualisation host, and the always-on AI agent that runs it.
