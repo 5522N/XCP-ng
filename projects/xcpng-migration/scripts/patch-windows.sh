@@ -35,7 +35,10 @@ vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,power_state" | jq -c --arg n $
 uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< $vm)
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
 W=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=10 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K Administrator@$ip)
-PS() { $W 'powershell -NoProfile -NonInteractive -Command -' <<< "$1" | tr -d '\r'; }   # script on stdin
+# PS <script>: run a PowerShell script on the guest (sent on stdin) and print its output without carriage returns.
+# Its exit status is ssh's own (255 = no connection, otherwise PowerShell's exit code). It used to pipe into tr, whose
+# status (always 0) hid an unreachable guest: the run went on to take a snapshot and left it behind (review item E123).
+PS() { local o; o=$($W 'powershell -NoProfile -NonInteractive -Command -' <<< "$1") || return; print -r -- "${o//$'\r'/}"; }
 
 build()  { PS '$k = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"; "$($k.CurrentBuild).$($k.UBR)"'; }
 booted() { PS '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("s")'; }
@@ -46,7 +49,7 @@ wu() {   # $1 = "" or "-SearchOnly"
       Remove-Item C:\\ProgramData\\vmh000\\wu-result.json -ErrorAction SilentlyContinue
       \$a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\vmh000\\wu-run.ps1 $1'
       Register-ScheduledTask -TaskName vmh000-wu -Action \$a -User SYSTEM -RunLevel Highest -Force | Out-Null
-      Start-ScheduledTask -TaskName vmh000-wu" >/dev/null || return 1
+      Start-ScheduledTask -TaskName vmh000-wu" >/dev/null || return 2   # 2 = the task was not registered or started
   local i r
   for i in {1..360}; do
     sleep 30
@@ -56,8 +59,10 @@ wu() {   # $1 = "" or "-SearchOnly"
   return 1
 }
 
-b0=$(build) || die "SSH to Administrator@$ip failed"
-boot0=$(booted); arc0=$(arc)
+# Nothing is snapshotted until the guest has answered: an empty build or boot time means no working SSH.
+b0=$(build) && [[ -n $b0 ]] || die "SSH to Administrator@$ip failed"
+boot0=$(booted) && [[ -n $boot0 ]] || die "could not read the last boot time over SSH"
+arc0=$(arc)
 log "before: build $b0, booted $boot0, Arc $arc0"
 
 snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "{\"name_label\":\"pre-patch $(date +%F)\"}" |
@@ -65,12 +70,13 @@ snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: app
 [[ $snapid =~ '^[0-9a-f-]{36}$' ]] || die "snapshot failed"
 log "snapshot $snapid"
 
-PS 'New-Item -ItemType Directory -Force C:\ProgramData\vmh000 | Out-Null' >/dev/null
+PS 'New-Item -ItemType Directory -Force C:\ProgramData\vmh000 | Out-Null' >/dev/null || die "could not create the folder C:/ProgramData/vmh000 (snapshot $snapid kept)"
 scp -q -o BatchMode=yes -o LogLevel=ERROR -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/ProgramData/vmh000/wu-run.ps1" || die "copy wu-run.ps1 failed (snapshot $snapid kept)"
 
 reboots=0
 for pass in 1 2; do
-  res=$(wu "") || die "install pass $pass gave no result within 3 h (snapshot $snapid kept)"
+  res=$(wu "") || { (( $? == 2 )) && die "install pass $pass: could not register or start the Windows Update task (snapshot $snapid kept)"
+                    die "install pass $pass gave no result within 3 h (snapshot $snapid kept)"; }
   log "pass $pass: $(jq -r '"found \(.found), download \(.download // "-"), install \(.install // "-"), reboot \(.rebootRequired), pending \(.pendingReboot)"' <<< $res)"
   jq -r '.titles[]? // empty' <<< $res | sed 's/^/    /'
   [[ $(jq -r .ok <<< $res) == true ]] || die "Windows Update error: $(jq -r .error <<< $res) (snapshot $snapid kept)"
@@ -89,7 +95,8 @@ for pass in 1 2; do
   [[ $(jq -r .found <<< $res) == 0 ]] && break
 done
 
-res=$(wu "-SearchOnly") || die "search pass gave no result (snapshot $snapid kept)"
+res=$(wu "-SearchOnly") || { (( $? == 2 )) && die "search pass: could not register or start the Windows Update task (snapshot $snapid kept)"
+                            die "search pass gave no result (snapshot $snapid kept)"; }
 fails=()
 [[ $(jq -r .found <<< $res) == 0 ]] || fails+="still missing: $(jq -r '.titles | join("; ")' <<< $res)"
 [[ $(jq -r .pendingReboot <<< $res) == false ]] || fails+="a reboot is still pending"
