@@ -21,7 +21,8 @@
 # milliseconds between the first one's mkdir and its owner.json ran its command at the same time (review item E042). The monthly patch run's patch.lock counts as held while that run is alive (scripts/patch-lock.sh; a dead
 # run's leftover lock does not count): the command does not start then, and patch.lock is checked again after
 # taking ops.lock (set, then check), as the broker does.
-# Exit: the command's exit code; 75 if the lock is held by someone else (nothing was run).
+# Exit: the command's exit code; 75 if the lock is held by someone else (nothing was run); 143/129/130 when a
+# TERM/HUP/INT arrived (the lock is released only after the command has ended).
 set -u
 op=${1:?usage: with-ops-lock.sh "<what>" -- <command...>}; shift
 [[ ${1:-} == -- ]] && shift
@@ -30,6 +31,14 @@ S=~/.local/share/vmh000-xcpng; L=$S/ops.lock; P=$S/patch.lock
 mkdir -p $S
 source ${0:A:h}/patch-lock.sh
 holder="claude-code:$$"
+# Signals (review item E136): a stop signal only sets a flag. zsh may run a trap while the command it waits for is still
+# going, and an untrapped HUP ended this shell at once (its EXIT trap released the lock) while the command carried on
+# changing the host: tested 2026-12-01. So the lock stays until the command has ended, and the wrapper then exits
+# with the signal's code. A signal that arrives before the command starts stops it from starting. Ctrl-C reaches the
+# command itself too (same process group), so it still stops at once. The command is not killed on TERM/HUP: a half-
+# done host change is worse than one that finishes; stop the command itself if it must end now.
+sig=0
+trap 'sig=143' TERM; trap 'sig=129' HUP; trap 'sig=130' INT
 patch_lock_held $P && { echo "ops lock: the monthly patch run is in progress; nothing was run"; exit 75; }
 zmodload -F zsh/stat b:zstat                      # zstat +inode: the identity of a lock directory
 # older6h <dir>: true when the directory was last changed more than 6 h ago (a missing directory is not old).
@@ -70,7 +79,11 @@ if ! /usr/bin/python3 -I -c 'import json,sys,datetime; json.dump({"holder":sys.a
 fi
 # Release only our own lock (the holder name carries our pid).
 release() { /usr/bin/python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["holder"]==sys.argv[2] else 1)' $L/owner.json $holder 2>/dev/null && rm -rf $L; }
-trap release EXIT INT TERM
+trap release EXIT                                 # at the top level on purpose: in a function it would fire on return
 patch_lock_held $P && { echo "ops lock: the monthly patch run started at the same moment; nothing was run"; exit 75; }
+(( sig )) && { echo "ops lock: stopped by a signal before the command started; nothing was run"; exit $sig; }
 echo "ops lock taken ($holder): $op"
 "$@"
+rc=$?
+(( sig )) && exit $sig                            # the command has ended; EXIT releases the lock now
+exit $rc
