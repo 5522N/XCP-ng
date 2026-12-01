@@ -157,24 +157,36 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	check("H14: the guard duty's summary names the sources that failed in the last tick, without a new alert", /sources failing: agent-gw: ssh timed out/.test(x.summary) && x.ok && !x.events.length, JSON.stringify(x));
 }
 
-// H15 (autopilot E085): a VM whose failed monthly patch the autopilot has since retried successfully (an rb_patch plan
-// "done", created in the month of the patch log) is no longer reported as failed for the rest of the month.
+// H15 (autopilot E085) as reworked by REVIEW-1/2/3: the failed VMs and those patched successfully since the run come from
+// the broker's machine-readable fields (/v1/patch-status last_run_failed and retried_ok, fix2/w2-broker H05), never from
+// the human summary, whose failure reasons may themselves hold "; " (patch-linux.sh joins several post-update checks).
+// An older broker without the fields: the text is exactly as before, and no plan is read.
 {
-	const ps = { overdue: false, launch_agent_loaded: true, last_month_done: "2026-11", next_run_day: "2026-12-09", latest_log: "logs/patch-2026-12.log",
-		latest_log_summary: ["=== 2026-12-09 03:30:00 patch-monthly start", "=== 2026-12-09 04:40:00 done. ok: lab-c (rebooted); failed: lab-a: dnf exit 1; lab-b: x.service failed after the update; waiting on Arch news review: none; manual: none"] };
-	const rb = (vm: string, status: string, created: string) => ({ id: "p-" + vm, verb: "rb_patch", status, created, resolved: { vm, script: "patch-linux.sh" } });
-	// The duty asks for done plans only (the broker lists the newest 50 of a status); the failed plan here checks the
-	// duty's own filter as well.
-	replies = { "patch-status": ps, "plans?status=done": [rb("lab-a", "done", "2026-12-10T03:00:00.000Z"), rb("lab-b", "failed", "2026-12-10T03:05:00.000Z"), rb("lab-b", "done", "2026-11-12T03:05:00.000Z")] };
-	const x = await DUTIES.patching.check(null, deps);
-	check("H15: a VM retried successfully this month is not reported as failed; one retried in another month or failed again still is",
-		!x.ok && x.summary.includes("last run failed on: lab-b: x.service failed after the update") && !/failed on: lab-a/.test(x.summary) && /retried successfully: lab-a/.test(x.summary), x.summary);
-	replies = { "patch-status": ps, "plans?status=done": [rb("lab-a", "done", "2026-12-10T03:00:00.000Z"), rb("lab-b", "done", "2026-12-10T03:05:00.000Z")] };
-	const y = await DUTIES.patching.check(deepFreeze(structuredClone(x.state)), deps);
-	check("H15: when every failed VM was retried successfully the duty is ok and reports the failure as cleared", y.ok && y.events.some((e: any) => e.level === "recovered" && /lab-b/.test(e.text)), JSON.stringify(y));
-	replies = { "patch-status": ps };
+	const sum = "=== 2026-12-09 04:40:00 done. ok: lab-c (rebooted); failed: lab-a: a.service failed after the update; b.service failed after the update (snapshot s1 kept); lab-b: dnf exit 1; waiting on Arch news review: none; manual: none";
+	const ps = (extra: any = {}) => ({ overdue: false, launch_agent_loaded: true, last_month_done: "2026-11", next_run_day: "2026-12-09", latest_log: "logs/patch-2026-12.log",
+		latest_log_summary: ["=== 2026-12-09 03:30:00 patch-monthly start", sum], ...extra });
+	const old = "last run failed on: lab-a: a.service failed after the update";
+	replies = { "patch-status": ps() };
 	const z = await DUTIES.patching.check(null, deps);
-	check("H15: when the plans cannot be read the failure is reported as before (the first failure, as the old pattern reads it)", z.summary === "last run failed on: lab-a: dnf exit 1", z.summary);
+	check("H15: an older broker without last_run_failed/retried_ok: the failure is reported as before", z.summary === old && !z.ok, z.summary);
+	replies = { "patch-status": ps({ last_run_failed: ["lab-a", "lab-b"], retried_ok: [] }) };
+	const n0 = await DUTIES.patching.check(deepFreeze(structuredClone(z.state)), deps);
+	check("H15: nothing retried yet: the text is unchanged, so no new alert", n0.summary === old && n0.events.length === 0, JSON.stringify(n0));
+	replies = { "patch-status": ps({ last_run_failed: ["lab-a", "lab-b"], retried_ok: ["lab-b"] }) };
+	const n1 = await DUTIES.patching.check(deepFreeze(structuredClone(n0.state)), deps);
+	check("REVIEW-3: a retry of a VM the text does not name (not the first failure) keeps the text, so no new alert",
+		n1.summary.startsWith(old) && /retried successfully: lab-b/.test(n1.summary) && n1.events.length === 0, JSON.stringify(n1));
+	replies = { "patch-status": ps({ last_run_failed: ["lab-a", "lab-b"], retried_ok: ["lab-a"] }) };
+	const x = await DUTIES.patching.check(deepFreeze(structuredClone(n0.state)), deps);
+	check("REVIEW-1: the first failure (with a two-part reason) retried: the rest is named by VM, no nameless reason fragment",
+		!x.ok && x.summary.startsWith("last run failed on: lab-b;") && !/b\.service/.test(x.summary) && /retried successfully: lab-a/.test(x.summary), x.summary);
+	replies = { "patch-status": ps({ last_run_failed: ["lab-a", "lab-b"], retried_ok: ["lab-a", "lab-b"] }) };
+	const y = await DUTIES.patching.check(deepFreeze(structuredClone(x.state)), deps);
+	check("H15: every failed VM retried successfully: ok, and the failure is reported as cleared, with no new alert",
+		y.ok && y.events.length === 1 && y.events[0].level === "recovered", JSON.stringify(y));
+	replies = { "patch-status": ps({ last_run_failed: ["lab-a"], retried_ok: ["lab-a", "lab-z"] }) };
+	const w = await DUTIES.patching.check(null, deps);
+	check("REVIEW-1: a single failure with a two-part reason, retried: ok, no fragment left", w.ok && !/failed on/.test(w.summary), w.summary);
 }
 
 // H16 (agent-main E060): feed items are stamped inside the commit, so the feed's order (commit order) and its stamps

@@ -121,27 +121,20 @@ export const DUTIES: Record<string, Duty> = {
 			const p: any = await brokerGet(d.broker, "patch-status");
 			const done = (p.latest_log_summary as string[]).filter((l) => / done\. /.test(l)).at(-1) ?? "";
 			let failed = done.match(/failed: ([^;]*)/)?.[1]?.trim();
-			// H15 (autopilot E085): the autopilot retries a VM whose monthly patch failed (an rb_patch plan; the script takes
-			// a snapshot first). The run's summary line keeps naming it for the rest of the month, so a VM whose retry plan
-			// is "done" and was made in the month of the patch log is taken off the failed list here. The summary lists
-			// failures as "<vm>: <reason>" joined by "; " (patch-monthly.sh), so the names are read from the item starts;
-			// a name is taken off only when it also has such a plan. Nothing retried (or the plans cannot be read): the
-			// text is exactly as before (only the first failure, as the old pattern reads it).
-			const logMonth = String(p.latest_log ?? "").match(/patch-(\d{4}-\d{2})\.log$/)?.[1];
-			const failedItems = (done.match(/failed: (.*?); waiting on Arch news review: /)?.[1] ?? "").split("; ").filter((s) => s && s !== "none");
-			const nameOf = (item: string) => item.match(/^([A-Za-z0-9][A-Za-z0-9._-]*): /)?.[1];
-			let retriedHere: string[] = [];
-			if (logMonth && failedItems.some(nameOf)) {
-				// Done plans only: the broker lists the newest 50 of the status asked for, so other plans cannot crowd out
-				// the retry (with more than 50 plans done since, nothing is taken off: the failure is reported as before).
-				const plans = await brokerGet(d.broker, "plans?status=done").catch(() => undefined) as any;
-				const retried = new Set<string>(Array.isArray(plans) ? plans.filter((x: any) => x?.verb === "rb_patch" && x.status === "done"
-					&& String(x.created ?? "").slice(0, 7) >= logMonth && typeof x.resolved?.vm === "string").map((x: any) => x.resolved.vm) : []);
-				retriedHere = failedItems.map(nameOf).filter((n): n is string => !!n && retried.has(n));
-				if (retriedHere.length) {
-					const left = failedItems.filter((s) => !retriedHere.includes(nameOf(s) ?? ""));
-					failed = left.length ? left.join("; ") : "none";
-				}
+			// H15 (autopilot E085), reworked after review (REVIEW-1/2/3): the autopilot retries a VM whose monthly patch failed;
+			// the run's summary line keeps naming it for the rest of the month. Which VMs failed, and which were patched
+			// successfully since the run, come from the broker's machine-readable fields (/v1/patch-status last_run_failed and
+			// retried_ok, from the run's result line and the plan records), never from the summary: a failure reason may hold
+			// "; " itself (patch-linux.sh joins several post-update checks), so names cannot be cut out of it.
+			// - A broker without the fields (older code): the text is exactly as before.
+			// - The text names only the FIRST failure (the old pattern). It changes only when that VM was retried: then it
+			//   names the remaining failed VMs (names only), or none; a retry of another VM leaves it as it is, so the
+			//   problem key (and the alert) does not change for VMs that were failing all along.
+			const runFailed: string[] | undefined = Array.isArray(p.last_run_failed) ? p.last_run_failed.filter((v: unknown) => typeof v === "string") : undefined;
+			const retriedHere: string[] = runFailed && Array.isArray(p.retried_ok) ? runFailed.filter((v) => p.retried_ok.includes(v)) : [];
+			if (runFailed?.length && retriedHere.includes(runFailed[0])) {
+				const left = runFailed.filter((v) => !retriedHere.includes(v));
+				failed = left.length ? left.join(", ") : "none";
 			}
 			const news = done.match(/waiting on Arch news review: ([^;]*)/)?.[1]?.trim();
 			const problems = [
