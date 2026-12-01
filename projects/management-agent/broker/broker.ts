@@ -665,6 +665,8 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string) => lockAcquire(h, o), lockRelease: (h: string) => lockRelease(h),
 	lockSetPid: (h: string, p: number) => { lockSetPid(h, p); }, verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
 	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
+	// F05: cut-then-scrub for job-log lines and other long lower-trust text (for plans.ts's call sites; its package wires them).
+	scrubCut: (t: string, keep: number, side: "head" | "tail") => scrubCut(t, keep, side),
 	guardFinding: (uuid: string) => guard?.activeFinding(uuid),
 	// Static addresses for vm_build: the LAN prefix, and the addresses that are always taken (gateway, dom0, XO).
 	site: { lanPrefix: SITE.lanPrefix, reserved: [SITE.lanGw, SITE.dom0, SITE.xo] } });
