@@ -342,4 +342,66 @@ async function secondWaveChecks(check: (name: string, ok: boolean, detail?: stri
 				JSON.stringify({ dom0: seen.dom0, save_error: s.save_error, last_run: s.last_run, errors: s.errors }));
 		} finally { rmSync(dir, { recursive: true, force: true }); }
 	}
+
+	// H02 (guard E027), part 1: the state file is replaced whole (temporary file, then rename), never rewritten in
+	// place, so a reader or a crash never meets half of it. Shown by a read-only state file: an in-place write is
+	// refused (EACCES), a rename over it is not.
+	{
+		const dir = scratch("h02a");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			writeFileSync(join(dir, "autopilot-state.json"), JSON.stringify({ ledger: [] }), { mode: 0o400 });
+			const { ap } = mini(dir);
+			await ap.tick().catch(() => {});
+			const s = ap.status() as any;
+			let ok = false; try { ok = Array.isArray(JSON.parse(readFileSync(join(dir, "autopilot-state.json"), "utf8")).ledger); } catch {}
+			const leftovers = readdirSync(dir).filter((f) => f.includes(".tmp"));
+			check("H02: the autopilot state is written by temporary file and rename (no in-place rewrite, no leftovers)", s.save_error === undefined && ok && leftovers.length === 0, `save_error ${s.save_error}, leftovers ${leftovers.join(",")}`);
+		} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
+	}
+	// H02 part 2: a state file that exists but cannot be read is not "absent": a copy is kept, the owner is told, and
+	// the status says so (the breaker counts and daily limits it held are gone; the autopilot carries on as before).
+	{
+		const dir = scratch("h02b");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			writeFileSync(join(dir, "autopilot-state.json"), '{"ledger": [');
+			const { ap, seen } = mini(dir);
+			await new Promise((r) => setTimeout(r, 10));
+			const kept = readdirSync(dir).filter((f) => f.startsWith("autopilot-state.json.unreadable-"));
+			const keptText = kept.length ? readFileSync(join(dir, kept[0]), "utf8") : "";
+			check("H02: an unreadable state file is kept as a copy, logged, notified and shown as state_lost", kept.length === 1 && keptText === '{"ledger": ['
+				&& seen.logs.some((l) => /autopilot-state\.json could not be read/.test(l)) && seen.notes.length === 1 && typeof (ap.status() as any).state_lost === "string",
+				JSON.stringify({ kept, logs: seen.logs, notes: seen.notes.length }));
+			const dir2 = scratch("h02b2");
+			try {
+				const fresh = mini(dir2);
+				await new Promise((r) => setTimeout(r, 10));
+				check("H02: a missing state file is a first start: no note, no state_lost", fresh.seen.logs.length === 0 && (fresh.ap.status() as any).state_lost === undefined);
+			} finally { rmSync(dir2, { recursive: true, force: true }); }
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
+	// H02 part 3: remediation.json that cannot be read or has the wrong shape no longer becomes the built-in defaults
+	// silently: the last good settings stay in force (none read yet: the defaults, which keep nothing running), the
+	// status shows config_error, and three bad cycles in a row are reported once.
+	{
+		const dir = scratch("h02c");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } }, services: { a: ["nginx.service"] } });
+			const { ap, seen } = mini(dir);
+			await ap.tick().catch(() => {});
+			cfg(dir, '{"keep_running": {"a"');
+			for (let i = 0; i < 3; i++) await ap.tick().catch(() => {});
+			const s1 = ap.status() as any;
+			const told = seen.logs.filter((l) => /remediation\.json/.test(l)).length;
+			cfg(dir, { keep_running: { a: { probe: "22" } } });
+			const s2 = ap.status() as any;
+			cfg(dir, { keep_running: { b: { probe: 443 } } });
+			const s3 = ap.status() as any;
+			check("H02: an unreadable remediation.json keeps the last good settings, shows config_error and is reported once after 3 cycles",
+				s1.config?.keep_running?.a?.probe === 22 && s1.config?.services?.a?.[0] === "nginx.service" && typeof s1.config_error === "string" && told === 1, JSON.stringify({ cfg: s1.config?.keep_running, err: s1.config_error, told }));
+			check("H02: a remediation.json of the wrong shape (a probe that is not a port number) is refused the same way; a good one clears the error",
+				s2.config?.keep_running?.a?.probe === 22 && typeof s2.config_error === "string" && s3.config_error === undefined && s3.config?.keep_running?.b?.probe === 443, JSON.stringify({ e2: s2.config_error, e3: s3.config_error }));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
 }
