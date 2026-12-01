@@ -232,6 +232,18 @@ export const DUTIES: Record<string, Duty> = {
 	},
 };
 
+/** Duties whose next run is more than one interval in the past (E053): a duty task that ended or got stuck would
+ *  otherwise leave its last result, ok = true, in the status table for ever. The interval is `every`, or a day for
+ *  daily duties. 'self' is not judged here (it is the one asking). `status` is the Watch feed's status table. */
+export function overdueDuties(status: Readonly<Record<string, DutyStatus>>, now: number): string[] {
+	return Object.keys(DUTIES).filter((n) => {
+		const s = status?.[n];
+		if (n === "self" || !s) return false;
+		const due = Date.parse(s.next);
+		return Number.isFinite(due) && now - due > (DUTIES[n].every ?? 24 * HOUR);
+	});
+}
+
 /** The next time a duty is due after `now`: every N ms, or daily at HH:MM local time (TZ is set in compose). */
 export function nextRun(duty: Duty, now: number): number {
 	if (duty.every) return now + duty.every;
@@ -262,6 +274,22 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 						events: cp.erroring ? [] : [{ level: "alert", text: `${duty.title}: could not check (${String(e?.message ?? e).slice(0, 160)})` }] };
 				}
 				if (!erroring && cp.erroring) res.events.push({ level: "recovered", text: `${duty.title}: checking works again` });
+				// E053: the 'self' duty also checks its siblings: one whose next run is more than one interval in the past
+				// (its task ended or is stuck) makes 'self' not ok, with one alert when that starts and one when it ends.
+				// Read from the Watch feed's status table, outside the commit (a read inside a commit may never resolve).
+				if (task.input.duty === "self" && !erroring) {
+					let status: Record<string, DutyStatus> | undefined;
+					try { status = ((await runtime.snapshot(Feed as any, context)) as any)?.status; } catch { status = undefined; }
+					if (status) {
+						// When 'self' is itself late (the agent or the Mac was away), every sibling is late for the same reason
+						// and due at once: keep the previous verdict and judge again at the next run.
+						const selfLate = !!status.self && Date.now() - Date.parse(status.self.next) > 10 * MIN;
+						const overdue: string[] = selfLate ? (cp.state?.overdue ?? []) : overdueDuties(status, Date.now());
+						res = { ...res, ok: res.ok && !overdue.length, summary: res.summary + (overdue.length ? `; OVERDUE: ${overdue.join(", ")}` : ""),
+							state: { ...(res.state ?? {}), overdue },
+							events: [...res.events, ...diff(cp.state?.overdue, overdue, (n) => `duty ${n} is overdue: its next run is more than one interval in the past (restarting the agent creates an ended duty task again)`, (n) => `duty ${n} runs on time again`)] };
+					}
+				}
 				const now = Date.now(), next = nextRun(duty, now);
 				const events = res.events.map((e) => ({ ...e, text: feedText(e.text) }));
 				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level === "alert" ? "alert" : "recovered"}`, e.text);
@@ -278,12 +306,19 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 		abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
 	} as any);
 
-	/** Create any duty task that does not exist yet, owned (background) by the watch conversation. */
+	/** Create any duty task that does not exist yet, owned (background) by the watch conversation. E053: also create
+	 *  it again when its recorded task has ended (terminal: an abort, or a failure the run phase did not catch) or its
+	 *  record is gone; before, a duty created once whose task ended never ran again, with nothing to show it. A task
+	 *  that is still live (sleeping, running, waiting, completing) is left alone, so a duty never runs twice. */
 	async function ensure(harness: any, watchConversationId: number, context: any) {
 		const doc = (await harness.snapshot(DutyTasks as any, context)) as any;
 		const have = doc?.byDuty ?? {};
 		for (const name of Object.keys(DUTIES)) {
-			if (Object.hasOwn(have, name)) continue;
+			if (Object.hasOwn(have, name)) {
+				const rec = await harness.getTask(have[name], context);
+				if (rec && rec.state?.status !== "terminal") continue;
+				log(`duty ${name}: its task ${have[name]} ${rec ? "has ended" : "is gone"}; creating it again`);
+			}
 			await harness.commit(async (tx: any) => {
 				const id = await tx.createTask(DutyTask, { duty: name }, { ownership: { kind: "conversation" }, conversationId: watchConversationId, background: true });
 				(await tx.doc(DutyTasks)).byDuty[name] = id;

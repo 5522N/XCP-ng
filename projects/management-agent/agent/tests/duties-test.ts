@@ -58,5 +58,46 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 		g4.ok && g4.events.some((e) => e.level === "recovered") && g4.events.some((e) => /sandboxes.*observe.*act/.test(e.text)) && g5.events.length === 0, JSON.stringify([g4.events, g5.events]));
 }
 
+// E053: a duty whose task ended is created again at start-up, and the 'self' duty flags a sibling duty whose next run
+// is more than one interval in the past.
+{
+	const { createDuties, overdueDuties } = await import("../src/duties.ts");
+	const names = Object.keys(DUTIES);
+	const byDuty: Record<string, number> = Object.fromEntries(names.map((n, i) => [n, i + 1]));
+	delete byDuty[names[1]]; // never created
+	const records: Record<number, any> = Object.fromEntries(names.map((n, i) => [i + 1, { id: i + 1, state: { status: "sleeping" } }]));
+	records[byDuty.health] = { id: byDuty.health, state: { status: "terminal", outcome: { status: "aborted" } } };
+	delete records[byDuty.storage]; // record gone
+	const created: string[] = [];
+	const doc = { byDuty: { ...byDuty } };
+	const harness = {
+		snapshot: async () => deepFreeze(structuredClone(doc)),
+		getTask: async (id: number) => records[id],
+		commit: async (fn: any) => fn({ createTask: async (_t: any, input: any) => { created.push(input.duty); return 100 + created.length; }, doc: async () => doc }),
+	};
+	const D = createDuties(deps, () => {});
+	await D.ensure(harness, 1, {});
+	check("E053: ensure() creates missing duties and re-creates ended or vanished ones, and leaves live ones alone",
+		JSON.stringify(created.sort()) === JSON.stringify([names[1], "health", "storage"].sort()) && doc.byDuty.health > 100, JSON.stringify({ created, byDuty: doc.byDuty }));
+	const now = Date.parse("2026-12-01T12:00:00Z");
+	const st = (next: string) => ({ last: "x", ok: true, summary: "", next });
+	const od = overdueDuties({ health: st("2026-12-01T11:40:00Z"), storage: st("2026-12-01T11:30:00Z"), backups: st("2026-12-01T07:00:00Z"), patching: st("2026-11-29T09:00:00Z"), self: st("2026-12-01T13:00:00Z") }, now);
+	check("E053: overdueDuties flags only duties more than one interval late (health 20 min late with a 15 min interval, patching 51 h late on a daily one)",
+		JSON.stringify(od) === JSON.stringify(["health", "patching"]), JSON.stringify(od));
+
+	// The 'self' duty's run phase, driven with a fake runtime: the feed's status table says 'health' is long overdue.
+	const taskDef: any = (D.extension as any).tasks?.[0]?.definition;
+	const nowIso = (ms: number) => new Date(Date.now() + ms).toISOString();
+	const feed: any = { items: [], status: { health: { last: "x", ok: true, summary: "", next: nowIso(-2 * 3600_000) }, self: { last: "x", ok: true, summary: "", next: nowIso(-60_000) } } };
+	let committed: any = null;
+	const runtime = { snapshot: async () => deepFreeze(structuredClone(feed)), commit: async (fn: any) => { committed = await fn({ doc: async () => feed }); } };
+	replies = { ping: { ok: true }, models: { data: [{ id: "m" }] } };
+	await taskDef.phases.run({ input: { duty: "self" }, state: { checkpoint: deepFreeze({ phase: "run", state: { down: [], overdue: [] } }) } }, runtime, {});
+	const selfStatus = feed.status.self;
+	check("E053: the 'self' duty is not ok and alerts once when a sibling duty is overdue",
+		!!taskDef && selfStatus.ok === false && /OVERDUE: health/.test(selfStatus.summary) && feed.items.some((i: any) => i.level === "alert" && /duty health is overdue/.test(i.text))
+		&& JSON.stringify(committed?.checkpoint?.state?.overdue) === JSON.stringify(["health"]), JSON.stringify({ selfStatus, items: feed.items, cp: committed?.checkpoint }));
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);
