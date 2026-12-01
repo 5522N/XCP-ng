@@ -426,4 +426,27 @@ async function secondWaveChecks(check: (name: string, ok: boolean, detail?: stri
 				s2.config?.keep_running?.a?.probe === 22 && typeof s2.config_error === "string" && s3.config_error === undefined && s3.config?.keep_running?.b?.probe === 443, JSON.stringify({ e2: s2.config_error, e3: s3.config_error }));
 		} finally { rmSync(dir, { recursive: true, force: true }); }
 	}
+	// REVIEW-1 (H02): the note about an unusable remediation.json must say what is really in force: the settings last
+	// read (the autopilot goes on keeping those VMs running), or, with none read since the broker started, nothing.
+	{
+		const dir = scratch("rv1");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } } });
+			const { ap, seen } = mini(dir);
+			await ap.tick().catch(() => {});
+			cfg(dir, '{"keep_running": {"a"');
+			for (let i = 0; i < 3; i++) await ap.tick().catch(() => {});
+			const note = seen.logs.find((l) => /remediation\.json/.test(l)) ?? "";
+			const dir2 = scratch("rv1b");
+			let note2 = "";
+			try {
+				cfg(dir2, '{"keep_running": {"a"');
+				const m2 = mini(dir2);
+				for (let i = 0; i < 3; i++) await m2.ap.tick().catch(() => {});
+				note2 = m2.seen.logs.find((l) => /remediation\.json/.test(l)) ?? "";
+			} finally { rmSync(dir2, { recursive: true, force: true }); }
+			check("REVIEW-1: the note names the settings in force (1 keep-running VM from the last good read), or none when none was read",
+				/1 keep-running VM/.test(note) && !/nothing is kept running/.test(note) && /nothing is kept running/.test(note2), JSON.stringify([note, note2]));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
 }

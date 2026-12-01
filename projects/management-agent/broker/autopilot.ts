@@ -175,14 +175,14 @@ export function createAutopilot(d: AutopilotDeps) {
 	// in status().config_error; three bad cycles in a row are reported once a day (see tick). A missing file is the
 	// defaults, as before.
 	const DEFAULT_CFG: RemediationConfig = { keep_running: {}, services: {}, start_grace_min: 10, reboot_after_min: 15, snapshot_max_age_days: 14, patch_retry_hours: [10, 20] };
-	let lastGoodCfg: RemediationConfig | undefined, cfgError: string | undefined, cfgBad = 0;
+	let lastGoodCfg: RemediationConfig | undefined, lastGoodAt: string | undefined, cfgError: string | undefined, cfgBad = 0;
 	const cfg = (): RemediationConfig => {
 		if (!existsSync(d.configFile)) { cfgError = undefined; return structuredClone(DEFAULT_CFG); }
 		try {
 			const c = { ...structuredClone(DEFAULT_CFG), ...JSON.parse(readFileSync(d.configFile, "utf8")) };
 			const why = remediationProblem(c);
 			if (why) throw new Error(why);
-			lastGoodCfg = c; cfgError = undefined;
+			lastGoodCfg = c; lastGoodAt = new Date(now()).toISOString(); cfgError = undefined;
 			return c;
 		} catch (e: any) {
 			cfgError = String(e?.message ?? e).slice(0, 200);
@@ -337,7 +337,13 @@ export function createAutopilot(d: AutopilotDeps) {
 			// H02: an unusable remediation.json is reported once a day from its third cycle in a row (one read caught
 			// while an editor saves it is not news); the last good settings are in force meanwhile.
 			cfgBad = cfgError ? cfgBad + 1 : 0;
-			if (cfgBad >= 3) await once("config-unreadable", `remediation.json cannot be used (${cfgError}): the last good settings stay in force (none read since the broker started: nothing is kept running) until it is fixed`).catch(() => {});
+			// REVIEW-1: the note says what is really in force (it used to say "nothing is kept running" even when the last
+			// good settings, and their keep-running VMs, were still being acted on).
+			if (cfgBad >= 3) {
+				const n = lastGoodCfg ? Object.keys(lastGoodCfg.keep_running).length : 0;
+				const inForce = lastGoodCfg ? `the settings last read at ${lastGoodAt?.slice(0, 16)}Z stay in force (${n} keep-running VM${n === 1 ? "" : "s"})` : "none was read since the broker started, so nothing is kept running and no service is restarted";
+				await once("config-unreadable", `remediation.json cannot be used (${cfgError}): ${inForce} until it is fixed`).catch(() => {});
+			}
 			// Periodic checks run when their interval has passed since they last ran (E089). "minute % 5 === 0" ran them
 			// only in a tick that started inside that exact minute; a tick skipped while the previous one still ran, or
 			// delayed by slow probes or interval drift, missed the slot until the next one.
