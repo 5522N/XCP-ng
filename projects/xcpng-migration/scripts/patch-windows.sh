@@ -18,8 +18,11 @@
 # Output: last line PATCH_OK <vm> … or PATCH_FAILED <vm>: <reason> (same contract as patch-linux.sh).
 set -u
 here=${0:A:h}
-vmname=${1:?usage: patch-windows.sh <vm-name> [--keep-snapshot]}
-keep=0; [[ ${2:-} == --keep-snapshot ]] && keep=1
+vmname=${1:?usage: patch-windows.sh <vm-name> [--keep-snapshot]}; shift
+# Every option is checked, as in patch-linux.sh: a mistyped one used to be ignored, so the run went ahead and deleted
+# the snapshot that was meant to be kept (review item E122).
+keep=0
+for a in "$@"; do case $a in --keep-snapshot) keep=1 ;; *) echo "unknown option $a"; exit 2 ;; esac; done
 K=~/.ssh/vmh000_xcpng_ed25519
 log() { echo "$(date +%T) $vmname: $*"; }
 die() { echo "PATCH_FAILED $vmname: $*"; exit 1; }
