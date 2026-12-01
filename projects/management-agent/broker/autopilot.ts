@@ -250,7 +250,10 @@ export function createAutopilot(d: AutopilotDeps) {
 			await part(async () => {
 				await settle();
 				const sw = switchState();
-				if (sw.unreadable) await once("switch-unreadable", `the switch file autopilot.json cannot be read: treated as ${sw.on ? "ON (the last value read)" : "OFF"} until it reads again (autopilot-ctl.sh on|off rewrites it)`);
+				// Reported after 3 unreadable cycles in a row (REVIEW-4): one read that meets autopilot-ctl.sh mid-write is
+				// not news; the safe reading (last value, or OFF) applies from the first unreadable cycle regardless.
+				switchUnreadable = sw.unreadable ? switchUnreadable + 1 : 0;
+				if (switchUnreadable >= 3) await once("switch-unreadable", `the switch file autopilot.json cannot be read: treated as ${sw.on ? "ON (the last value read)" : "OFF"} until it reads again (autopilot-ctl.sh on|off rewrites it)`);
 				// Breaker resets requested by the owner on the Mac (autopilot-ctl.sh reset writes this file).
 				const resetFile = join(d.stateDir, "autopilot-reset.json");
 				// The file is deleted only after it parsed (E087): autopilot-ctl.sh rewrites it in place, so a read can meet it
@@ -387,7 +390,7 @@ export function createAutopilot(d: AutopilotDeps) {
 			throw e;
 		} finally { save(); running = false; }
 	}
-	let errors = 0, resetUnreadable = 0;
+	let errors = 0, resetUnreadable = 0, switchUnreadable = 0;
 	function status() {
 		return { enabled: switchState().on, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
 			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse() };

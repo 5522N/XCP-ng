@@ -288,7 +288,11 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		host = { a: { power: "halted" } }; up = {};
 		writeFileSync(join(dir, "autopilot.json"), JSON.stringify({ enabled: false }));
 		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000;
-		writeFileSync(join(dir, "autopilot.json"), '{"enab'); await ap.tick();
+		logs = []; writeFileSync(join(dir, "autopilot.json"), '{"enab'); await ap.tick();
+		// REVIEW-4: one unreadable read (caught mid-write) is not yet worth a note; three cycles in a row are.
+		const noteAfterOne = logs.some((l) => /autopilot\.json cannot be read/.test(l));
+		await ap.tick(); await ap.tick();
+		check("autopilot: an unreadable switch file is reported after 3 cycles, not after one", !noteAfterOne && logs.some((l) => /autopilot\.json cannot be read/.test(l)), logs.join(" / "));
 		check("autopilot: an unreadable switch file keeps the last value read (off stays off)", plans.length === 0 && (ap.status() as any).enabled === false, verbs().join());
 		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
 		check("autopilot: an unreadable switch file with no earlier reading counts as off", plans.length === 0, verbs().join());
