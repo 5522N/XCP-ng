@@ -27,7 +27,7 @@ const check = (name, ok, detail = "") => { if (!ok) failures++; console.log(`${o
 
 // ---- a minimal CDP client ------------------------------------------------------------------------------------------
 const udd = mkdtempSync(join(tmpdir(), "ui-test-chrome-"));
-const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1440,900", "about:blank"], { stdio: "ignore" });
+const chrome = spawn(CHROME, ["--headless=new", "--disable-gpu", "--enable-unsafe-swiftshader", "--remote-debugging-port=0", `--user-data-dir=${udd}`, "--window-size=1440,900", "about:blank"], { stdio: "ignore" });
 let port = null;
 for (let i = 0; i < 100 && !port; i++) { await wait(100); const f = join(udd, "DevToolsActivePort"); if (existsSync(f)) port = Number(readFileSync(f, "utf8").split("\n")[0]); }
 if (!port) throw new Error("Chrome did not start");
@@ -257,9 +257,16 @@ await key("3"); await wait(400);
 check("served: processes section renders", (await ev(`document.querySelectorAll("#insp-body tbody tr").length`)) > 3);
 await key("n"); await wait(800);
 check("served: network tab renders", (await ev(`document.querySelectorAll("#tab-network .vm-chip").length`)) > 29);
+// The 3D tab on the real modules (three.js from /vendor/ under the CSP; software WebGL in this headless Chrome).
+await key("e"); await wait(3500);
+check("served: the 3D tab draws (canvas, a button per VM, no failure message)", (await ev(`!!document.querySelector("#s3-stage canvas") && document.querySelector("#s3-msg").hidden && document.querySelectorAll(".s3-lbl.vm").length === 29`)) === true,
+	await ev(`document.querySelector("#s3-msg")?.textContent ?? "no stage"`));
+await ev(`document.querySelector('.s3-lbl[data-key="vm:db-01"]').click(), true`); await wait(500);
+check("served: a 3D card unfurls", (await ev(`document.querySelector("#s3-card:not([hidden]) #s3-card-title")?.textContent ?? null`)) === "db-01");
+await key("Escape");
 for (const k of ["h", "b", "l", "w", "f"]) { await key(k); await wait(500); }
 check("served: host, backups, log and watch tabs render", (await ev(`["host","backups","log","watch"].every((t) => document.querySelector("#tab-" + t).textContent.length > 40)`)) === true);
-check("served under the production CSP: no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));
+check("served under the production CSP (3D tab included): no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));
 // Sensitivity: a deliberate inline style attribute must be reported, or the check above proves nothing.
 await ev(`(document.body.setAttribute("style", "outline: 1px solid red"), true)`); await wait(400);
 check("the CSP check is live (a planted inline style is reported)", problems.some((x) => /Content Security Policy|style-src/i.test(x)), problems.join(" | ").slice(0, 160));

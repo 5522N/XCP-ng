@@ -102,8 +102,8 @@ export function createScene(THREE, mount, hooks) {
 	})();
 
 	// ---- helpers ----------------------------------------------------------------------------------------------------
-	// Keys: a VM's name; "c:<name>" for the fixed components (host, sr, backups, mac, agent, broker, llm, xo, spine, fence),
-	// so a guest that happens to be called "host" or "broker" can never take a component's place; "net:<uuid>" lanes;
+	// Keys: "vm:<name>" for VMs; "c:<name>" for the fixed components (host, sr, backups, mac, agent, broker, llm, xo, spine, fence),
+	// so no VM name (whatever it is) can take a component's, a lane's or a flow's place; "net:<uuid>" lanes;
 	// "flow:…" flows.
 	const objects = new Map();   // key → { group, kind, labelY, pick: [meshes] }
 	const pickables = [];        // meshes and lines the raycaster tests
@@ -190,7 +190,7 @@ export function createScene(THREE, mount, hooks) {
 		const vg = new THREE.BufferGeometry(); vg.setAttribute("position", new THREE.Float32BufferAttribute(vents, 3)); g.add(new THREE.LineSegments(vg, M.plateLine));
 		// Memory gauge on the top: a lit strip whose length is the share of host memory in use.
 		if (st.memFrac !== null) { const mw = (w - 1.2) * Math.min(1, st.memFrac); g.add(box(mw, 0.03, 0.12, st.memFrac > 0.9 ? M.ledWarn : M.ledInfo, -w / 2 + 0.6 + mw / 2, 0.16 + h, d / 2 - 0.35)); }
-		if (st.health === "fail") { const m = new THREE.Mesh(MARK.watched, M.markErr); m.position.set(0, 0.16 + h + 0.7, 0); m.userData.bob = true; g.add(m); }
+		if (st.health === "fail") { const m = new THREE.Mesh(MARK.watched, M.markErr); m.position.set(0, 0.16 + h + 0.7, 0); g.add(m); }
 		comp("c:host", "host", g, 0.16 + h + 0.5, [body]);
 	}
 	/** Storage repository: a glass tank with its fill at the share physically used (warning colour above 85 %). */
@@ -214,7 +214,7 @@ export function createScene(THREE, mount, hooks) {
 		for (let i = 0; i < 3; i++) { const s = box(0.04, 0.3, 0.03, M.bezel); s.position.set(0, 0.8, 0.95); s.rotation.z = (i * TAU) / 6; g.add(s); }
 		const led = st.backup === "fail" ? M.ledBad : st.backup === "running" ? M.ledInfo : st.backup === "ok" ? M.ledOk : M.ledWarn;
 		g.add(box(0.14, 0.14, 0.03, led, 0.65, 1.3, 0.92));
-		if (st.backup === "fail") { const m = new THREE.Mesh(MARK.watched, M.markErr); m.position.set(0, 2.3, 0); m.userData.bob = true; g.add(m); }
+		if (st.backup === "fail") { const m = new THREE.Mesh(MARK.watched, M.markErr); m.position.set(0, 2.3, 0); g.add(m); }
 		comp("c:backups", "backups", g, 1.85, [body]);
 	}
 	/** The Mac: a low slab carrying the agent container, the broker (which holds the credentials) and the local model. */
@@ -305,15 +305,15 @@ export function createScene(THREE, mount, hooks) {
 		const gauge = new THREE.Mesh(CENTRED_BOX, M.gauge);
 		const crown = solid(1, 1, 1, fill, line);
 		const pause = new THREE.Group(); pause.add(box(0.1, 0.06, 0.4, M.ledWarn, -0.12, 0, 0), box(0.1, 0.06, 0.4, M.ledWarn, 0.12, 0, 0));
-		const marker = new THREE.Group(); marker.userData.bob = true;
+		const marker = new THREE.Group(); // static: markers never move on their own (no frames spent on idle motion)
 		const links = new THREE.Group();
 		const sel = new THREE.Mesh(SEL_RING, M.sel); sel.visible = false; sel.position.y = 0.02;
 		g.add(body, edge, dashed, led, gauge, crown, pause, marker, links, sel);
-		addPick(p.key, body);
+		addPick(`vm:${p.key}`, body);
 		const rec = { key: p.key, p, g, body, edge, dashed, led, gauge, crown, pause, marker, links, sel, fill, line, dash, st: null, h: 0.7, w: 1.1, d: 1.1,
 			from: null, t0: 0, born: performance.now(), dying: 0, linkSig: "" };
 		G.vms.add(g);
-		objects.set(p.key, { group: g, kind: "vm", get labelY() { return rec.h + (rec.marker.children.length ? 1.05 : 0.55); }, pick: [body] }); // above the marker when there is one
+		objects.set(`vm:${p.key}`, { group: g, kind: "vm", get labelY() { return rec.h + (rec.marker.children.length ? 1.05 : 0.55); }, pick: [body] }); // above the marker when there is one
 		return rec;
 	}
 	/** Apply a VM's state to its block: size, materials, LED, gauge, crown, pause bars, marker. */
@@ -325,7 +325,7 @@ export function createScene(THREE, mount, hooks) {
 		const fillRole = halted ? "ghost" : s.sandbox ? "sandboxFill" : "node";
 		r.fill.color.copy(col(fillRole)); r.fill.transparent = halted; r.fill.opacity = halted ? 0.35 : 1; r.fill.needsUpdate = true;
 		r.body.visible = true;
-		const sel = selKey === r.key, hov = hoverKey === r.key;
+		const sel = selKey === `vm:${r.key}`, hov = hoverKey === `vm:${r.key}`;
 		const edgeRole = sel ? "accent" : hov ? "ink" : "edge";
 		r.line.color.copy(col(edgeRole)); r.line.opacity = sel || hov ? 1 : alpha("edge"); r.line.transparent = !(sel || hov);
 		r.dash.color.copy(col(sel ? "accent" : hov ? "ink" : "muted")); r.dash.transparent = false;
@@ -428,7 +428,9 @@ export function createScene(THREE, mount, hooks) {
 	const flowMat = (role, active) => { const k = `${role}:${active}`; if (!flowMats.has(k)) flowMats.set(k, lineMat(role, active ? 0.75 : 0.22)); return flowMats.get(k); };
 	const arrowMats = new Map();
 	const arrowMat = (role) => { if (!arrowMats.has(role)) arrowMats.set(role, emitMat(role)); return arrowMats.get(role); };
+	let flowing = false; // any flow with a measured, non-zero rate (particles to emit)
 	function setFlows(defs) {
+		flowing = defs.some((d) => d.rate > 0);
 		const seen = new Set();
 		for (const d of defs) {
 			const pts = routePoints(d.route);
@@ -449,12 +451,11 @@ export function createScene(THREE, mount, hooks) {
 		for (const [k, f] of flows) if (!seen.has(k)) { G.flows.remove(f.line); f.line.geometry.dispose(); if (f.arrows) G.flows.remove(f.arrows); dropPicks(k); objects.delete(k); flows.delete(k); }
 		syncArrows();
 	}
-	/** Reduced motion: every drawn flow path gets static arrowheads (its direction) instead of particles; an active flow's
-	 *  line is the brighter one, so "running now" still reads without motion. */
+	/** Reduced motion: each ACTIVE flow gets static arrowheads (its direction) instead of particles. */
 	function syncArrows() {
 		const still = hooks.reducedMotion();
 		for (const f of flows.values()) {
-			const want = still && f.def.showLine !== false;
+			const want = still && f.def.active && f.def.showLine !== false;
 			if (want && !f.arrows) {
 				f.arrows = new THREE.Group();
 				const n = Math.max(1, Math.min(5, Math.round(f.len / 5)));
@@ -584,7 +585,7 @@ export function createScene(THREE, mount, hooks) {
 	let hoverAt = null;
 
 	// ---- highlight -------------------------------------------------------------------------------------------------------
-	function restyle(k) { const r = vms.get(k); if (r?.st) styleVm(r); const f = flows.get(k); if (f) { f.line.material = k === selKey ? M.selLine : k === hoverKey ? M.hover : flowMat(f.def.role, f.def.active); } }
+	function restyle(k) { const r = k?.startsWith("vm:") ? vms.get(k.slice(3)) : null; if (r?.st) styleVm(r); const f = flows.get(k); if (f) { f.line.material = k === selKey ? M.selLine : k === hoverKey ? M.hover : flowMat(f.def.role, f.def.active); } }
 	function setHover(k) { if (k === hoverKey) return; const old = hoverKey; hoverKey = k; restyle(old); restyle(k); compHighlight(); kick(); }
 	function setSelected(k) { if (k === selKey) return; const old = selKey; selKey = k; restyle(old); restyle(k); compHighlight(); kick(); }
 	// Components and lanes: a lime ring under the selected one, ink edges on hover (their edge material is shared, so the
@@ -655,7 +656,7 @@ export function createScene(THREE, mount, hooks) {
 			r.p = p; buildLinks(r);
 		}
 		for (const [k, r] of vms) if (!seen.has(k) && !r.dying) {
-			dropPicks(k); objects.delete(k);
+			dropPicks(`vm:${k}`); objects.delete(`vm:${k}`);
 			if (still) { G.vms.remove(r.g); disposeTree(r.g); r.fill.dispose(); r.line.dispose(); r.dash.dispose(); vms.delete(k); }
 			else { r.dying = 0.0001; r.dieT0 = now; ring(r.p.x, r.p.z, 0.4, 2.4, 1400, "muted"); }
 		}
@@ -665,7 +666,7 @@ export function createScene(THREE, mount, hooks) {
 		kick();
 	}
 	/** Guard sweep: a wide ring across the floor from the host (called by scene3d.js on each guard tick). */
-	function sweep() { if (!L) return; const b = L.bounds, R = Math.hypot(Math.max(-b.x0, b.x1), b.z1 - L.host.z); ring(L.host.x, L.host.z, 1.5, R, 5200, "muted", 0.02); kick(); }
+	function sweep() { if (!L) return; const b = L.bounds, R = Math.hypot(Math.max(-b.x0, b.x1), b.z1 - L.host.z); ring(L.host.x, L.host.z, 1.5, R, 2600, "muted", 0.02); kick(); }
 
 	// ---- loop ------------------------------------------------------------------------------------------------------------
 	let running = false, raf = 0, last = 0, lastDraw = 0, dirty = true, frameMs = 0, frames = 0, fpsT0 = 0, fps = 0;
@@ -683,26 +684,24 @@ export function createScene(THREE, mount, hooks) {
 			if (r.hTarget !== undefined && Math.abs(r.h - r.hTarget) > 0.002) { placeVmParts(r, hooks.reducedMotion() ? r.hTarget : r.h + (r.hTarget - r.h) * (1 - Math.exp(-dt * 4))); moving = true; }
 			if (r.dying) { r.dying = Math.min(1, (now - r.dieT0) / 1100); r.fill.transparent = true; r.fill.opacity = 1 - r.dying; r.line.transparent = true; r.line.opacity = 1 - r.dying; r.g.scale.y = Math.max(0.001, 1 - ease(r.dying)); moving = true;
 				if (r.dying >= 1) { G.vms.remove(r.g); disposeTree(r.g); r.fill.dispose(); r.line.dispose(); r.dash.dispose(); vms.delete(k); } }
-			// Calm bob of the markers (and the LED's breathing would be one more thing; the markers are enough).
-			if (r.marker.children.length && !hooks.reducedMotion()) { r.marker.position.y = r.h + (r.crown.visible ? 0.3 : 0) + 0.55 + Math.sin(now / 700 + r.p.x) * 0.06; r.marker.rotation.y = now / 1600; }
 		}
 		for (let i = fx.length - 1; i >= 0; i--) { const e = fx[i], k = Math.min(1, (now - e.t0) / e.dur); e.update(k); if (k >= 1) { e.done(); fx.splice(i, 1); } }
 		if (fx.length) moving = true;
-		G.comps.traverse((o) => { if (o.userData.bob && !hooks.reducedMotion()) { o.position.y += Math.sin(now / 700) * 0.0015; o.rotation.y = now / 1600; } });
 		const nParts = stepParticles(dt);
 		// Hover picking once per frame at most.
 		if (hoverAt && !drag) { const k = pickAt(hoverAt.x, hoverAt.y); if (k !== hoverKey) { setHover(k); hooks.onHover(k, hoverAt); } }
-		// Draw: always when dirty or moving or interacting; otherwise about 30 fps for the particles; nothing if still.
+		// Draw: always when dirty, moving or interacting; about 30 fps while particles fly; otherwise NOTHING (true idle).
 		const interacting = now - lastInteract < 1500 || drag;
-		const animate = nParts > 0 || moving || interacting || fx.length;
+		const animate = nParts > 0 || flowing || moving || interacting || fx.length;
 		if (dirty || moving || interacting || (animate && now - lastDraw >= 32)) {
 			applyCamera(); renderer.render(scene, camera); lastDraw = now; dirty = false;
 			hooks.onFrame(api);
 			frames++; if (now - fpsT0 > 1000) { fps = (frames * 1000) / (now - fpsT0); frames = 0; fpsT0 = now; }
 		}
 		frameMs = frameMs * 0.9 + (performance.now() - t0) * 0.1;
-		// Keep looping while anything can change on screen; with reduced motion only while the camera or a tween moves.
-		if (hooks.reducedMotion() ? moving || interacting : true) raf = requestAnimationFrame(frame);
+		// Keep looping only while something can change on screen: the camera or a tween moves, the owner interacts, a ring
+		// spreads, or a MEASURED flow has particles in flight. Otherwise the loop ends; kick() (input, data, resize) restarts it.
+		if (hooks.reducedMotion() ? moving || interacting : animate) raf = requestAnimationFrame(frame);
 	}
 	function start() { if (running) return; running = true; last = 0; fpsT0 = performance.now(); frames = 0; kick(); }
 	function stop() { running = false; if (raf) cancelAnimationFrame(raf); raf = 0; }

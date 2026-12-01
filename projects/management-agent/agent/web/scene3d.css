@@ -94,5 +94,5 @@
 .s3-acts { flex-wrap: wrap; gap: var(--sp-2); }
 .s3-chips { display: flex; flex-wrap: wrap; gap: 4px; }
 
-/* Narrow panels: the legend gives way to the scene. */
-@container panel (max-width: 520px) { .s3-legend { display: none; } .s3-btn#s3-labels-btn, .s3-btn#s3-motion { display: none; } }
+/* Narrow panels: two legend columns (the legend button still works); the label and motion switches step aside. */
+@container panel (max-width: 520px) { .s3-legend { max-height: 60%; overflow: auto; } .s3-leg-grid { grid-template-columns: repeat(2, auto); } .s3-btn#s3-labels-btn, .s3-btn#s3-motion { display: none; } }

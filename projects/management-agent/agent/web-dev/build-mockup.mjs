@@ -2,6 +2,12 @@
 // click through before the phase 9 console is deployed.
 //
 //   node projects/management-agent/agent/web-dev/build-mockup.mjs [output.html]     (default: <tmpdir>/ui-mockup.html)
+//   node projects/management-agent/agent/web-dev/build-mockup.mjs --folder <dir>     (3D tab: <dir>/index.html + <dir>/vendor/)
+//
+// The 3D tab needs three.js (web/vendor, two ES modules). In the single file they are inlined as strings and imported
+// through blob: URLs; a host that blocks blob: module imports (a sandboxed artifact) needs the FOLDER variant instead:
+// the same page, with no loader, so scene3d.js does its plain relative import("./vendor/three.module.min.js") and the two
+// vendor files are copied next to it.
 //
 // What it does: reads web/index.html, inlines the Intersect CSS and app.css (fonts embedded as data: URLs, so the file
 // needs no network), and replaces the module <script> with ONE inline module that holds every console module plus
@@ -14,14 +20,16 @@
 // Limits: the tiny module transform handles only the import/export forms this codebase uses (named imports from
 // relative "./x.js" paths; `export` before function/const/let/class). It refuses anything else rather than guess.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, copyFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
-const OUT = process.argv[2] ?? join(tmpdir(), "ui-mockup.html"); // pass a path to write elsewhere
+const FOLDER = process.argv[2] === "--folder" ? process.argv[3] : null;
+if (process.argv[2] === "--folder" && !FOLDER) throw new Error("--folder needs a directory");
+const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir(), "ui-mockup.html"); // pass a path to write elsewhere
 const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["layout", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
@@ -59,12 +67,14 @@ const [threeCore, threeModule] = ["three.core.min.js", "three.module.min.js"].ma
 if (threeModule.split('"./three.core.min.js"').length < 2 || /from\s*"\.\/(?!three\.core\.min\.js")/.test(threeModule)) throw new Error("three.module.min.js: expected imports of ./three.core.min.js only");
 const threeLoader = `(() => { const core = ${lit(threeCore)}, mod = ${lit(threeModule)}; let p = null;
 globalThis.__vmhLoadThree = () => (p ??= (() => { const url = (t) => URL.createObjectURL(new Blob([t], { type: "text/javascript" }));
-  return import(url(mod.split('"./three.core.min.js"').join(JSON.stringify(url(core))))); })()); })();`;
+  return import(url(mod.split('"./three.core.min.js"').join(JSON.stringify(url(core))))).catch((e) => { p = null; throw e; }); })()); })();`;
+// (a failed import is not cached: the 3D tab's "try again" really tries again)
 
 let html = readFileSync(join(WEB, "index.html"), "utf8");
-html = html.replace(/<link rel="stylesheet"[^>]*>\s*/g, "").replace(/<script type="module" src="\/app\.js"><\/script>/, () => `<style>\n${css}\n</style>\n<script>\n${threeLoader}\n</script>\n<script type="module">\n${js}\n</script>`)
+html = html.replace(/<link rel="stylesheet"[^>]*>\s*/g, "").replace(/<script type="module" src="\/app\.js"><\/script>/, () => `<style>\n${css}\n</style>\n${FOLDER ? "" : `<script>\n${threeLoader}\n</script>\n`}<script type="module">\n${js}\n</script>`)
 	.replace("<title>vmh000 agent</title>", "<title>Console mock-up</title>")
 	.replace('<a class="btn ghost" href="/passkeys">passkeys</a>', '<a class="btn ghost" href="#" title="Passkey management (not in the mock-up)">passkeys</a>');
 if (!html.includes("__m[\"app\"]")) throw new Error("the app module was not inlined (index.html changed?)");
+if (FOLDER) { mkdirSync(join(FOLDER, "vendor"), { recursive: true }); for (const f of ["three.core.min.js", "three.module.min.js"]) copyFileSync(join(WEB, "vendor", f), join(FOLDER, "vendor", f)); }
 writeFileSync(OUT, html);
 console.log(`wrote ${OUT} (${(html.length / 1024).toFixed(0)} KiB)`);
