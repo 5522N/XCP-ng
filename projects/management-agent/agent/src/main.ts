@@ -410,6 +410,9 @@ async function triageTick() {
 		// that is gone, or an error), so a bad record cannot block triage on every tick.
 		if (st.open) {
 			const { id, n } = st.open;
+			// Prove the state file can be written first: if clearing the record afterwards failed, every tick would post
+			// the same report and notification again. Until it can be written, nothing is posted.
+			saveTriageState(st);
 			try {
 				const sub: any = await harness.submission(posInt(id, "triage submission id") as any, context);
 				const record: any = sub ? await sub.status(context) : undefined;
