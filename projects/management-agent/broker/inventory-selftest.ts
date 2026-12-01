@@ -5,12 +5,12 @@
 //
 // The monthly-log helpers (patchResultAt, patchRetriedOk in broker.ts; failedVmsFromPatchLog in autopilot.ts) and
 // the autopilot's remediationProblem are passed in, so the checks use the real ones without importing broker.ts.
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	activityFrom, createInventory, entryFromRead, INV_APT, INV_DNF, INV_PACMAN, INV_WINDOWS, monthlyFor, namesVm, parseAptList, parseDnfList, parseLinux,
-	parseWindows, policyOf, resolveWatched, sections, skipWhy, storeRead, summaryOf, viewOf, watchedUnitsFor, windowsSshArgs,
+	parseWindows, patchingVms, policyOf, resolveWatched, sections, skipWhy, storeRead, summaryOf, viewOf, watchedUnitsFor, windowsSshArgs,
 	type InvVmInfo, type MonthlyHelpers, type RunResult,
 } from "./inventory.ts";
 
@@ -322,6 +322,35 @@ export async function inventorySelftest(check: Check, h: MonthlyHelpers, remedia
 			a.plans.length === 20 && a.plans[0].id === "p-2" && a.plans[0].finished === null && a.plans[1].finished === "2026-12-01T10:01:00Z" && !a.plans.some((p) => p.id === "p-3")
 			&& a.log.length === 2 && a.log[0].text.includes("z") && a.log[1].text.includes("rebooted"), JSON.stringify({ p: a.plans.slice(0, 3).map((p) => p.id), l: a.log.map((e) => e.day) }));
 	}
+	// --- Review fixes (2026-12-01): listings read whole, keys a guest chooses, missing numbers.
+	{
+		// Fix 1: a failed, missing or cut-off unit/service listing resolves watched units as "unknown", never "not-found".
+		const winErr = parseWindows(WIN.replace(/== services\n.*\n/, "== services\nERR Get-CimInstance failed\n"), undefined, NOW);
+		const winMiss = parseWindows(WIN.replace(/== services\n.*\n/, ""), undefined, NOW);
+		const linNoId = parseLinux(DNF.replace(UNITS, "garbage\n"), undefined, NOW);
+		const linCut = parseLinux(DNF.split("== unit_files")[0], undefined, NOW);
+		const w = (st: any, kind: "linux" | "windows", unit: string) => resolveWatched([{ unit, restartable: false }], st, kind)[0];
+		check("inventory fix 1: an errored, missing or cut-off unit or service listing gives no unit states; watched units are unknown, not not-found",
+			winErr.unit_states === undefined && winMiss.unit_states === undefined && linNoId.unit_states === undefined && linCut.unit_states === undefined
+			&& w(winErr.unit_states, "windows", "W3SVC").active === "unknown" && w(linCut.unit_states, "linux", "nginx").active === "unknown"
+			&& w(parseLinux(DNF, undefined, NOW).unit_states, "linux", "absent.service").sub === "not-found",
+			JSON.stringify([w(winErr.unit_states, "windows", "W3SVC"), w(linCut.unit_states, "linux", "nginx")]));
+		// Fix 2: unit, service and VM names such as __proto__ and constructor are ordinary keys.
+		const evilUnits = parseLinux(DNF.replace("Id=chronyd.service", "Id=__proto__").replace("backup-sync.timer", "constructor"), undefined, NOW).unit_states!;
+		const evilWin = parseWindows(WIN.replace('"sshd|Running|Auto"', '"__proto__|Running|Auto"'), undefined, NOW).unit_states!;
+		const proto = (Object.prototype as any).active === undefined && ({} as any).sub === undefined;
+		check("inventory fix 2: unit and service names __proto__ / constructor are plain entries; an absent constructor is not-found, never Object's",
+			proto && Object.getPrototypeOf(evilUnits) === null && w(evilUnits, "linux", "__proto__").active === "active" && w(evilUnits, "linux", "constructor").enabled === "disabled"
+			&& w(parseLinux(DNF, undefined, NOW).unit_states, "linux", "constructor").sub === "not-found" && w(evilWin, "windows", "__proto__").active === "active" && w(evilWin, "windows", "constructor").sub === "not-found",
+			JSON.stringify([w(evilUnits, "linux", "__proto__"), w(evilUnits, "linux", "constructor")]));
+		// Fix 3: a missing section is null, not 0.
+		const noUp = parseLinux(DNF.replace(/== uptime\n.*\n/, "== uptime\n\n").replace(/== meminfo\n(.*\n){2}/, ""), undefined, NOW);
+		const winNoMem = parseWindows(WIN.replace('"total_kb":8388608', '"total_kb":""'), undefined, NOW);
+		check("inventory fix 3: a missing uptime or memory is null, never 0", noUp.uptime_s === null && noUp.memory === null && winNoMem.memory === null, JSON.stringify({ u: noUp.uptime_s, m: winNoMem.memory }));
+		check("inventory fix 6: VMs being patched: rb_patch or patch_vm plans executing or approved; not done, denied or other verbs",
+			[...patchingVms([{ verb: "rb_patch", status: "executing", resolved: { vm: "a" } }, { verb: "patch_vm", status: "approved", resolved: { vm: "b" } }, { verb: "patch_vm", status: "done", resolved: { vm: "c" } },
+				{ verb: "vm_clean_reboot", status: "executing", resolved: { vm: "d" } }, { verb: "rb_patch", status: "denied", resolved: { vm: "e" } }, null, "x"])].sort().join() === "a,b");
+	}
 	// --- Summary counts.
 	{
 		const vm = vmInfo("web-01");
@@ -336,7 +365,7 @@ export async function inventorySelftest(check: Check, h: MonthlyHelpers, remedia
 	{
 		const dir = mkdtempSync(join(tmpdir(), "vmh000-inventory-selftest-"));
 		try {
-			let t = NOW, lock = false, reads = 0, gate: (() => void) | undefined, holdReads = false, patchText: string | null = null;
+			let t = NOW, lock = false, reads = 0, gate: (() => void) | undefined, holdReads = false, patchText: string | null = null, planList: any[] = [];
 			const list = [vmInfo("web-01"), vmInfo("db-01", { distro: "debian", tags: [] }), vmInfo("win-app-01", { tags: ["os:windows"], distro: null }), vmInfo("sbx-alpha-01", { tags: ["sandbox"] }), vmInfo("gw-01", { power_state: "Halted" })];
 			class VE extends Error { status: number; constructor(s: number, m: string) { super(m); this.status = s; } }
 			const deps = {
@@ -349,7 +378,7 @@ export async function inventorySelftest(check: Check, h: MonthlyHelpers, remedia
 					return { code: 0, out: fam === "windows" ? WIN : fam === "apt" ? APT : DNF, err: "" };
 				},
 				remediation: () => ({ services: { "web-01": ["nginx"] }, watch_units: { "web-01": ["sshd"] } }),
-				patchLog: () => (patchText ? { name: "patch-2026-12.log", text: patchText } : null), plans: () => [],
+				patchLog: () => (patchText ? { name: "patch-2026-12.log", text: patchText } : null), plans: () => planList,
 				patchLockHeld: () => lock, monthly: h, xoIp: "192.0.2.8", clean: (x: string, n: number) => x.slice(0, n), VerbError: VE, log: () => {},
 			};
 			const inv = createInventory(deps);
@@ -394,6 +423,43 @@ export async function inventorySelftest(check: Check, h: MonthlyHelpers, remedia
 			check("inventory: ... and only once", (await inv.tick()) === "not due");
 			t += 7 * 3600_000;
 			check("inventory: due again after 6 h", (await inv.tick()) === "ran");
+			// Fix 6: a VM a patch plan is changing is skipped (keeps last_ok) and its refresh is 409.
+			planList = [{ id: "p-r", verb: "rb_patch", status: "executing", resolved: { vm: "web-01" } }];
+			t += 3 * 60_000;
+			const refusePatch = await code(() => inv.refresh("web-01"));
+			t += 7 * 3600_000;
+			await inv.tick();
+			const wp = (await inv.one("web-01"))!;
+			check("inventory fix 6: a VM under an rb_patch/patch_vm plan is skipped (patching in progress) with its last_ok; its refresh is 409",
+				refusePatch === "409" && wp.status === "skipped" && /patching in progress/.test(wp.skipped_why ?? "") && wp.last_ok?.status === "ok", `${refusePatch}, ${wp.status}`);
+			planList = [];
+			// Fix 7: a VM missing from XO's list is kept as skipped for one more full run, then dropped.
+			const gone = list.splice(list.findIndex((v) => v.name === "win-app-01"), 1);
+			t += 7 * 3600_000;
+			await inv.tick();
+			const kept = await inv.one("win-app-01");
+			t += 7 * 3600_000;
+			await inv.tick();
+			const dropped = await inv.one("win-app-01");
+			check("inventory fix 7: a VM missing from XO's list is kept one full run (skipped, last_ok kept), then dropped",
+				kept?.status === "skipped" && kept?.skipped_why === "not in XO's list" && kept?.last_ok?.status === "ok" && kept?.kind === "windows" && dropped === undefined, `${kept?.status}/${kept?.skipped_why}, then ${dropped?.status ?? "gone"}`);
+			list.push(...gone);
+			// Fix 2 (VM names) and fix 8 (damaged records): a VM called "constructor" is stored and read like any other; a
+			// latest.json with damaged records loads without them, and reads do not fail.
+			list.push(vmInfo("constructor"));
+			t += 7 * 3600_000;
+			await inv.tick();
+			const ctor = await inv.one("constructor");
+			const file = join(dir, "inventory", "latest.json");
+			const good = JSON.parse(readFileSync(file, "utf8"));
+			good.vms["bad-1"] = { entry: 5 }; good.vms["bad-2"] = null; good.vms["bad-3"] = { entry: { uuid: "x" } }; good.vms["bad-4"] = { entry: { vm: "bad-4" }, last_ok: { entry: "x" } };
+			writeFileSync(file, JSON.stringify(good));
+			const logged: string[] = [];
+			const re = createInventory({ ...deps, log: (l: string) => logged.push(l) });
+			let st2: any; try { st2 = await re.status(); } catch (e: any) { st2 = String(e?.message); }
+			check("inventory fix 2 and 8: a VM called constructor is stored and read; damaged records in latest.json are dropped and logged, reads still answer",
+				ctor?.status === "ok" && ctor?.vm === "constructor" && typeof st2 === "object" && Object.keys(re.stored().vms).filter((k) => k.startsWith("bad-")).length === 0 && logged.some((l) => /4 damaged record/.test(l))
+				&& st2.vms.some((v: any) => v.vm === "constructor" && v.status === "ok"), `${ctor?.status}, ${typeof st2 === "object" ? "answered" : st2}, ${logged.join(" | ")}`);
 		} finally { rmSync(dir, { recursive: true, force: true }); }
 	}
 }
