@@ -576,7 +576,10 @@ createServer(guarded(async (req, res) => {
 		}
 	} finally {
 		// The raw target is never logged (it is caller-chosen and unbounded); an unparsable one is named as such.
-		if (url?.pathname !== "/healthz") log(`${req.method} ${url ? url.pathname : "(unparsable request target)"} ${status} ${Date.now() - t0}ms`);
+		// H03 (E064): once headers are out, the status really sent is logged. Routes answered by mcp.ts and ui.ts write
+		// their own responses and never set `status`, so the /mcp 413 and every console route were logged as 200.
+		const shown = res.headersSent ? res.statusCode : status;
+		if (url?.pathname !== "/healthz") log(`${req.method} ${url ? url.pathname : "(unparsable request target)"} ${shown} ${Date.now() - t0}ms`);
 	}
 })).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase ${AGENT_PHASE}: changes need the owner's passkey approval, sandbox work within quota runs by policy; TTL ${APPROVAL_TTL_S} s) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
 
