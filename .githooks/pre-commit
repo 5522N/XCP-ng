@@ -271,7 +271,10 @@ def check_file(path: str, data: bytes, site: list[tuple[str, re.Pattern]], findi
             findings.append(f"{path}: image not reviewed (sha256 {digest}). No rule can read pixels: look at it for "
                             f"addresses, MACs, domains and site names, then add \"{digest}  {path}  <who, date>\" "
                             f"to {REVIEWED_IMAGES}")
-        return
+        if ext_of(path) in BINARY_EXT:
+            return
+        # .bmp .tif .tiff .heic were not binary by extension before rule 3: such a file without NUL bytes was
+        # scanned as text, and still is (the NUL test below skips real pictures), so rule 3 loosens nothing.
     if is_document(path):
         text = text_of(path, data)
         if text is None:
@@ -360,7 +363,8 @@ def selftest() -> int:
 
     png_a = b"\x89PNG\r\n\x1a\n\0\0\0\rfixture-a"   # image fixtures (content only matters for the digest)
     png_b = b"\x89PNG\r\n\x1a\n\0\0\0\rfixture-b"
-    reviewed = {hashlib.sha256(png_b).hexdigest()}
+    tif_text = f"host = '{other}'\n".encode()           # text (no NUL byte) under an image extension
+    reviewed = {hashlib.sha256(png_b).hexdigest(), hashlib.sha256(tif_text).hexdigest()}
 
     def office(parts: dict[str, str]) -> bytes:
         """A minimal Office file (zip of XML parts) for the document cases."""
@@ -414,11 +418,13 @@ def selftest() -> int:
         ("F15 unreviewed image under docs/", "docs/images/new.png", png_a, True),
         ("F15 reviewed image allowed", "docs/images/shot.png", png_b, False),
         ("F15 reviewed image changed after the review", "docs/images/shot.png", png_b + b"x", True),
-        ("F15 unreviewed image elsewhere in the repository", "projects/x/shot.jpg", png_a, True),    ]
+        ("F15 unreviewed image elsewhere in the repository", "projects/x/shot.jpg", png_a, True),
+        # a reviewed file with an image extension that is really text is still scanned as code (as before rule 3)
+        ("F15 reviewed text file named .tif still scanned", "docs/x.tif", tif_text, True),    ]
     # F15: the review list parser (comments, other words and malformed digests ignored)
     parsed = load_reviewed(f"# reviewed images\n{hashlib.sha256(png_b).hexdigest()}  docs/images/shot.png  owner\n"
                            "abc  too-short\n")
-    cases_ok = parsed == reviewed
+    cases_ok = parsed == {hashlib.sha256(png_b).hexdigest()}
     fails_list = 0 if cases_ok else 1
     print(f"{'PASS' if cases_ok else 'FAIL'} F15 review list parsed")
     # E045: commit messages (--message), checked as documents; comments and the -v diff below the scissors dropped.
