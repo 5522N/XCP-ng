@@ -235,6 +235,13 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		check("autopilot snapshot: one stopped by its breaker does not hold the others back after a busy-lock cycle",
 			brk1 === 2 && plans.map((p) => p.args.uuid).sort().join() === [old(2).uuid, old(3).uuid].join(), `breaker=${brk1} started=${plans.map((p) => p.args.name).join()}`);
 		lockFollowsPlans = false; snaps = [];
+		// REVIEW-3 (E086 + E092): a snapshot whose plan lapsed behind a busy lock keeps the day open and is deleted the
+		// same day once the lock frees (lock busy 07:00-07:50, free until 08:20).
+		ap = fresh(); now = Date.parse("2026-12-02T07:00:00Z"); snaps = [old(5)];
+		lockBusy = true;
+		for (let i = 0; i < 80; i++) { if (i === 50) lockBusy = false; await ap.tick(); now += 60_000; }
+		check("autopilot snapshot: a plan that lapsed behind the lock does not end the day; deleted once the lock frees", plans.length === 1 && plans[0].args.uuid === old(5).uuid, `started=${plans.length}`);
+		lockBusy = false; snaps = [];
 
 		// patch retry: this month's failures, in working hours, never xo.
 		ap = fresh(); now = Date.parse("2026-12-10T08:00:00Z"); patchF = { month: "2026-12", vms: ["lab-rhel", "xo"] };

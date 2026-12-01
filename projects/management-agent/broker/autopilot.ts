@@ -194,7 +194,9 @@ export function createAutopilot(d: AutopilotDeps) {
 			if (e?.status === 423) { lockWasBusy = true; return false; } // the operation lock is busy: try again next cycle, nothing counted
 			// Only a LAPSED plan is remade. A plan the owner denied (withdrew) also answers 409, but that stays a
 			// failure as before, so the breaker stops it after the second denial instead of asking again each minute.
-			if (e?.status === 409 && /\bis expired\b/.test(String(e?.message ?? ""))) { st.lapsed[base] = (st.lapsed[base] ?? 0) + 1; return false; }
+			// A lapse means the lock was busy for the whole run window: report it as busy too, so a caller that waits for
+			// a free lock (the snapshot part) tries again next cycle instead of ending its day (REVIEW-3).
+			if (e?.status === 409 && /\bis expired\b/.test(String(e?.message ?? ""))) { st.lapsed[base] = (st.lapsed[base] ?? 0) + 1; lockWasBusy = true; return false; }
 			st.ledger.push({ rb, target, at: new Date(t).toISOString(), outcome: "failed", why: `could not start: ${String(e?.message ?? e).slice(0, 160)}` });
 			st.breaker[`${rb}:${target}`] = (st.breaker[`${rb}:${target}`] ?? 0) + 1;
 			return false;
