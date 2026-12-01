@@ -9,8 +9,9 @@
 # The lock is the directory ~/.local/share/vmh000-xcpng/ops.lock with owner.json {holder, op, pid, since}.
 # This script holds it under ITS OWN pid for as long as the command runs, then releases it (also on
 # Ctrl-C). A lock whose holder process is gone, or older than 6 h, is stale and is taken over, as the broker
-# does. The monthly patch run's patch.lock counts as held: the command does not start while it exists, and
-# patch.lock is checked again after taking ops.lock (set, then check), as the broker does.
+# does. The monthly patch run's patch.lock counts as held while that run is alive (scripts/patch-lock.sh; a dead
+# run's leftover lock does not count): the command does not start then, and patch.lock is checked again after
+# taking ops.lock (set, then check), as the broker does.
 # Exit: the command's exit code; 75 if the lock is held by someone else (nothing was run).
 set -u
 op=${1:?usage: with-ops-lock.sh "<what>" -- <command...>}; shift
@@ -18,8 +19,9 @@ op=${1:?usage: with-ops-lock.sh "<what>" -- <command...>}; shift
 (( $# )) || { echo "usage: with-ops-lock.sh \"<what>\" -- <command...>"; exit 2; }
 S=~/.local/share/vmh000-xcpng; L=$S/ops.lock; P=$S/patch.lock
 mkdir -p $S
+source ${0:A:h}/patch-lock.sh
 holder="claude-code:$$"
-[[ -e $P ]] && { echo "ops lock: the monthly patch run is in progress; nothing was run"; exit 75; }
+patch_lock_held $P && { echo "ops lock: the monthly patch run is in progress; nothing was run"; exit 75; }
 if ! mkdir $L 2>/dev/null; then
   opid=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' $L/owner.json 2>/dev/null)
   who=$(/usr/bin/python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["holder"], "for", d["op"], "since", d["since"])' $L/owner.json 2>/dev/null)
@@ -33,6 +35,6 @@ fi
 # Release only our own lock (the holder name carries our pid).
 release() { /usr/bin/python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["holder"]==sys.argv[2] else 1)' $L/owner.json $holder 2>/dev/null && rm -rf $L; }
 trap release EXIT INT TERM
-[[ -e $P ]] && { echo "ops lock: the monthly patch run started at the same moment; nothing was run"; exit 75; }
+patch_lock_held $P && { echo "ops lock: the monthly patch run started at the same moment; nothing was run"; exit 75; }
 echo "ops lock taken ($holder): $op"
 "$@"

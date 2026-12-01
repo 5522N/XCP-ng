@@ -3,7 +3,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAutopilot, krScript, parseKr } from "./autopilot.ts";
+import { createAutopilot, failedVmsFromPatchLog, krScript, parseKr } from "./autopilot.ts";
 
 export async function autopilotSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const NOW = Date.parse("2026-12-02T11:00:00Z");
@@ -25,7 +25,7 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 			dom0: async () => Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"),
 			probe: async (ip: string) => up[ip] ?? false,
 			failedUnits: async () => failed, backupState: async () => backups, patchFailed: async () => patchF, agentSnapshots: async () => snaps,
-			osOf: async () => "linux" as const,
+			osOf: async (vm: string) => { if (vm === "gone-vm") throw new Error("no such VM"); return "linux" as const; },
 			runPlan: async (verb: string, args: any, _s: string, key: string, by: string) => {
 				if (lockBusy) { const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
 				const id = `p-${plans.length}`; plans.push({ verb, args, key, by }); statusOf[id] = "executing"; return { id, status: "executing" };
@@ -118,7 +118,18 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		check("autopilot patch: retried in working hours only, never xo", early === 0 && verbs().join() === "rb_patch:lab-rhel");
 		now = Date.parse("2026-12-10T13:00:00Z"); statusOf["p-0"] = "failed"; await ap.tick();
 		check("autopilot patch: once a month per VM", plans.length === 1);
+		// A failed name that is no VM any more is skipped; the tick goes on and the real VM is still retried.
+		ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); patchF = { month: "2026-12", vms: ["gone-vm", "lab-rhel"] };
+		let threw = false; await ap.tick().catch(() => { threw = true; });
+		check("autopilot patch: a failed name that is no VM any more does not stop the tick", !threw && verbs().join() === "rb_patch:lab-rhel");
 		patchF = { month: "", vms: [] };
+		// The failed names come from the run's result line, never from the free-text summary.
+		const plog = ["=== 2026-12-09 03:30:01 patch-monthly start (dry-run=0 force=0, run day 9)",
+			"=== 2026-12-09 04:10:00 done. ok: lab-a (5.14); failed: lab-rhel: failed units since the update: a.service; still needs a restart (snapshot kept); win, 2: update error; waiting on Arch news review: none; manual: none",
+			'=== 2026-12-09 04:10:00 result {"failed":["lab-rhel","win, 2"]}'].join("\n");
+		check("autopilot patch: failed VM names are read from the result line (names with commas and spaces survive)", failedVmsFromPatchLog(plog).join("|") === "lab-rhel|win, 2");
+		check("autopilot patch: a log without a result line, or with a broken one, names nothing", failedVmsFromPatchLog(plog.split("\n").slice(0, 2).join("\n")).length === 0
+			&& failedVmsFromPatchLog("=== x result {broken}").length === 0 && failedVmsFromPatchLog('=== x result {"failed":"lab"}').length === 0);
 
 		// switch off: nothing runs.
 		writeFileSync(join(dir, "autopilot.json"), JSON.stringify({ enabled: false }));

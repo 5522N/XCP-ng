@@ -19,7 +19,8 @@
 #      partial one), and list any new .pacnew files to merge;
 #   5. reboot via XO clean_reboot when needed (dnf needs-restarting -r, or on Arch when the installed
 #      kernel differs from the running one), wait for SSH and a new boot id;
-#   6. checks: no failed units, guest agent active, a second update pass finds nothing, the running
+#   6. checks: no unit failed that was not already failed before the update (older failures are noted in the
+#      log, not counted: since 2026-12-01), guest agent active, a second update pass finds nothing, the running
 #      kernel is the newest installed, Arc agent "Connected" if installed;
 #   7. delete the snapshot when everything passed (unless --keep-snapshot); keep it on any failure.
 # Output: a log of what happened, last line PATCH_OK <vm> … or PATCH_FAILED <vm>: <reason>.
@@ -64,6 +65,18 @@ for it in ET.parse(sys.stdin).getroot().iter("item"):
   else log "no Arch news since the last upgrade ($last)"; fi
 fi
 
+# >>> failed-units: before
+# The units that are ALREADY failed, read before anything changes. The check after the update fails the run only for
+# units that are newly failed: a guest with one long-standing failed unit used to fail every monthly run, keep its
+# snapshot and be retried for nothing (review of 2026-12-01). The read ends with an END line; without it the read
+# itself did not work (ssh, sudo or systemctl), and that is never taken for "no failed units".
+units_failed() { S 'u=$(systemctl --failed --no-legend --plain) || exit 1; printf "%s\n" "$u" | awk "{print \$1}"; echo END'; }
+f0=$(units_failed)
+[[ ${f0##*$'\n'} == END ]] || die "could not read the failed units before the update (nothing was changed)"
+failed0=(${(f)f0}); failed0=(${failed0:#END})
+(( ${#failed0} )) && log "already failed before the update: ${failed0[*]}"
+# <<< failed-units: before
+
 snapname="pre-patch $(date +%F)"
 # With sync=true XO answers {"id": "<snapshot uuid>"} (an href string in some versions: handle both).
 snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "{\"name_label\":\"$snapname\"}" |
@@ -95,7 +108,17 @@ fi
 
 # Checks: each is the effect itself, not a command's exit code alone.
 fails=()
-[[ $(S 'systemctl --failed --no-legend | wc -l') == 0 ]] || fails+="failed units: $(S 'systemctl --failed --no-legend' | awk '{print $2}' | tr '\n' ' ')"
+# >>> failed-units: after
+f1=$(units_failed)
+if [[ ${f1##*$'\n'} != END ]]; then fails+="could not read the failed units after the update"
+else
+  failed1=(${(f)f1}); failed1=(${failed1:#END})
+  newfailed=(${failed1:|failed0})                 # failed now, not failed before
+  stillfailed=(${failed1:*failed0})               # failed before and now: the owner's to look at, not this run's doing
+  (( ${#newfailed} )) && fails+="failed units since the update: ${newfailed[*]}"
+  (( ${#stillfailed} )) && log "note: failed before the update and still failed (not counted): ${stillfailed[*]}"
+fi
+# <<< failed-units: after
 [[ $(S 'systemctl is-active xe-linux-distribution') == active ]] || fails+="guest agent not active"
 if [[ $fam == dnf ]]; then
   S 'dnf -q check-update >/dev/null 2>&1' || fails+="updates still pending after the run"

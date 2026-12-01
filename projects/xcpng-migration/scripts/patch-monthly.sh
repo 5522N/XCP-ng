@@ -45,13 +45,23 @@ if (( ! dry )); then
   (( force || today >= run_day )) || exit 0                              # not yet due: silent
 fi
 
-# One run at a time (mkdir is atomic). A lock older than 6 h is a dead run: take it over.
+# One run at a time (mkdir is atomic). The lock records this run (pid, process group), is released when the run
+# ends or is told to stop, and a lock left by a dead run is taken over at once (scripts/patch-lock.sh; before
+# 2026-12-01 a killed run's lock blocked the broker and the guard's judgement for hours).
+source $here/patch-lock.sh
 lock=$state_dir/patch.lock
-if ! mkdir $lock 2>/dev/null; then
-  if [[ -n $(find $lock -maxdepth 0 -mmin +360 2>/dev/null) ]]; then rmdir $lock; mkdir $lock || exit 1
-  else exit 0; fi
-fi
-trap 'rmdir $lock 2>/dev/null' EXIT
+patch_lock_take $lock || exit 0                                           # a live run holds it
+# >>> patch-lock: traps (kept at the top level on purpose, see patch-lock.sh)
+# Told to stop (TERM from launchd at logout, HUP, Ctrl-C): only note it. The VM being patched is finished first;
+# the loops below stop before the next one, and the EXIT trap releases the lock. If this shell is killed outright
+# the lock stays behind, and counts as held only while a patch script of this run is still alive.
+stop=0
+trap 'patch_lock_release $lock' EXIT
+trap 'stop=143' TERM; trap 'stop=129' HUP; trap 'stop=130' INT
+# stop_if_told <what comes next>: leave now when a stop signal arrived. The month is NOT marked done, so the next
+# daily run starts again (VMs already patched then simply have nothing to do).
+stop_if_told() { (( stop )) || return 0; echo "=== $(date '+%F %T') stopped by a signal before $1; the month is not marked done, the next daily run starts again"; exit $stop; }
+# <<< patch-lock: traps
 # The agent broker's operation lock (management-agent PHASE5.md): while an approved agent action runs (a VM
 # build, a patch, a reboot), skip today WITHOUT marking the month done; the next daily firing retries.
 # patch.lock was taken first and the broker re-checks patch.lock after taking ops.lock, so the two can
@@ -82,6 +92,7 @@ if (( hrc != 0 )); then
   exit 1
 fi
 
+stop_if_told "the VM list"
 vms=$(zsh $here/xo-api.sh 'vms?fields=name_label,power_state,tags,os_version' 2>/dev/null) || { echo "XO API unreadable"; exit 1; }
 targets=(${(f)"$(jq -r '.[] | select(.power_state == "Running") | select(.name_label != "xo")
   | select((.tags // []) | index("no-auto-patch") | not)
@@ -95,27 +106,34 @@ echo "targets: ${targets[*]:-none}; windows: ${wintargets[*]:-none}"
 echo "not handled automatically: ${skipped:-none}"
 if (( dry )); then echo "=== dry run: nothing changed"; exit 0; fi
 
-ok=() bad=() news=()
+# badvms: the bare names of the VMs in `bad`, for the machine-readable result line below.
+ok=() bad=() news=() badvms=()
 for vm in $targets; do
+  stop_if_told $vm
   echo "--- $(date +%T) $vm"
   out=$(zsh $here/patch-linux.sh $vm 2>&1); print -r -- "$out" | sed 's/^/  /'
   last=${out##*$'\n'}
   case $last in
     PATCH_OK*) ok+="$vm (${last##* })" ;;
     *--news-read*) news+=$vm ;;
-    *) bad+="$vm: ${last#PATCH_FAILED $vm: }" ;;
+    *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm ;;
   esac
 done
 
 for vm in $wintargets; do
+  stop_if_told "$vm (windows)"
   echo "--- $(date +%T) $vm (windows)"
   out=$(zsh $here/patch-windows.sh $vm 2>&1); print -r -- "$out" | sed 's/^/  /'
   last=${out##*$'\n'}
-  case $last in PATCH_OK*) ok+="$vm (${last##* })" ;; *) bad+="$vm: ${last#PATCH_FAILED $vm: }" ;; esac
+  case $last in PATCH_OK*) ok+="$vm (${last##* })" ;; *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm ;; esac
 done
 
 summary="ok: ${(j:, :)ok:-none}; failed: ${(j:; :)bad:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}"
 echo "=== $(date '+%F %T') done. $summary"
+# The same outcome for programs: the broker's autopilot reads the failed VM names from THIS line to retry them
+# (broker/autopilot.ts failedVmsFromPatchLog). The summary above is for people: a failure reason may hold ";" and
+# ",", so names cannot be cut out of it. If jq fails, no line is written and nothing is retried.
+result=$(jq -cn '{failed: $ARGS.positional}' --args -- $badvms 2>/dev/null) && echo "=== $(date '+%F %T') result $result"
 logmd "**$(date +%H:%M) Automatic monthly patch run** (\`scripts/patch-monthly.sh\`, log \`logs/patch-$month.log\`): $summary."
 print -r -- $month > $state
 if (( ${#bad} || ${#news} )); then notify "Done with problems: ${#bad} failed, ${#news} need Arch news review. See LOG.md."

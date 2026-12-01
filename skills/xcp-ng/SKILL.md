@@ -281,7 +281,7 @@ monthly run, start a patch run only when the owner asks.
       - Arch: checks the archlinux.org news since the last upgrade, upgrades `archlinux-keyring` first, then runs a
         full `pacman -Su` (never a partial upgrade);
    3. reboots through XO when needed;
-   4. checks failed units, the guest agent, that nothing is left pending, the running kernel and Arc "Connected";
+   4. checks that no unit has newly failed (units already failed before the update are noted, not counted), the guest agent, that nothing is left pending, the running kernel and Arc "Connected";
    5. deletes the snapshot.
 
    Its last line is `PATCH_OK`, or `PATCH_FAILED <reason>` with the snapshot kept. Tested 2026-11-29 on Rocky 9,

@@ -20,7 +20,7 @@
 // No npm dependencies: node:http, node:child_process, node:crypto only (Node 24+ runs this .ts directly).
 import { execFile } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -29,7 +29,8 @@ import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createPlans, QUOTA } from "./plans.ts";
 import { createGuard } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
-import { createAutopilot, type KrVm } from "./autopilot.ts";
+import { createAutopilot, failedVmsFromPatchLog, type KrVm } from "./autopilot.ts";
+import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { connect } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
@@ -140,7 +141,8 @@ export function scrub(text: string, known: Known[] = KNOWN): string {
 // ---------------------------------------------------------------------------------------------------
 // Operation lock: one directory, created atomically with mkdir; owner.json says who holds it.
 // A lock whose holder process is gone, or older than 6 h, is stale and may be taken over.
-// The monthly patch run's own lock (patch.lock) counts as "held" too, so nothing else starts then.
+// The monthly patch run's own lock (patch.lock) counts as "held" too, so nothing else starts then; but only while
+// that run is alive (patch-lock.ts): a killed run's leftover directory no longer blocks anything.
 // ---------------------------------------------------------------------------------------------------
 const LOCK_DIR = join(STATE_DIR, "ops.lock");
 const HEALTH_PLANT = join(STATE_DIR, "health-planted"); // see health(): a test-only failing check
@@ -148,8 +150,8 @@ const PATCH_LOCK = join(STATE_DIR, "patch.lock");
 type LockInfo = { holder: string; op: string; pid: number; since: string };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === "EPERM"; } };
 
-export function lockStatus(dir = LOCK_DIR, patchLock = PATCH_LOCK): { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean } {
-	const patch_run = existsSync(patchLock);
+export function lockStatus(dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean } {
+	const patch_run = patchLockHeld(patchLock, ps);
 	if (!existsSync(dir)) return { held: patch_run, patch_run };
 	let info: LockInfo | undefined;
 	try { info = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8")); } catch {}
@@ -157,11 +159,11 @@ export function lockStatus(dir = LOCK_DIR, patchLock = PATCH_LOCK): { held: bool
 	const stale = age > 6 * 3600_000 || (info !== undefined && !alive(info.pid));
 	return { held: !stale || patch_run, info, stale, patch_run };
 }
-export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK): { ok: boolean; reason?: string } {
+export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { ok: boolean; reason?: string } {
 	mkdirSync(join(dir, ".."), { recursive: true });
-	if (existsSync(patchLock)) return { ok: false, reason: "the monthly patch run is in progress" };
+	if (patchLockHeld(patchLock, ps)) return { ok: false, reason: "the monthly patch run is in progress" };
 	try { mkdirSync(dir); } catch {
-		const s = lockStatus(dir, patchLock);
+		const s = lockStatus(dir, patchLock, ps);
 		if (!s.stale) return { ok: false, reason: `held by ${s.info?.holder ?? "unknown"} for ${s.info?.op ?? "?"} since ${s.info?.since ?? "?"}` };
 		rmSync(dir, { recursive: true, force: true });
 		try { mkdirSync(dir); } catch { return { ok: false, reason: "lost a race for a stale lock" }; }
@@ -169,7 +171,8 @@ export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLoc
 	writeFileSync(join(dir, "owner.json"), JSON.stringify({ holder, op, pid: process.pid, since: new Date().toISOString() }));
 	// Set, then check again: patch-monthly.sh takes patch.lock and THEN looks at ops.lock, so with both
 	// sides setting their own flag before looking at the other's, they can never both go ahead.
-	if (existsSync(patchLock)) { rmSync(dir, { recursive: true, force: true }); return { ok: false, reason: "the monthly patch run started at the same moment" }; }
+	// (A run that has just made its directory has no owner record yet: that reads as held, so the order still holds.)
+	if (patchLockHeld(patchLock, ps)) { rmSync(dir, { recursive: true, force: true }); return { ok: false, reason: "the monthly patch run started at the same moment" }; }
 	return { ok: true };
 }
 /** Hand the lock to a job's process, so it stays held while the job runs (even across a broker
@@ -441,13 +444,13 @@ async function patchStatus() {
 	const next = last === thisMonth ? patchRunDay(now.getFullYear(), now.getMonth() + 1) : patchRunDay(now.getFullYear(), now.getMonth());
 	const logs = readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 	const latest = logs.at(-1);
-	const summaries = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8").split("\n").filter((l) => /^=== .*(done\.|start)|PREFLIGHT FAILED/.test(l)) : [];
+	const summaries = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8").split("\n").filter((l) => /^=== \S+ \S+ (done\.|patch-monthly start)|PREFLIGHT FAILED/.test(l)) : []; // not the "result {json}" line
 	const launchd = await run("/bin/launchctl", ["list", "local.vmh000.patch-monthly"]);
 	const overdue = last !== thisMonth && next.getTime() < Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
 	return { last_month_done: last, next_run_day: next.toISOString().slice(0, 10), overdue,
 		schedule: "launchd checks daily at 03:30; runs once a month, on or after the Wednesday after Patch Tuesday",
 		launch_agent_loaded: launchd.code === 0, latest_log: latest ? `logs/${latest}` : null, latest_log_summary: summaries.slice(-6),
-		patch_run_in_progress: existsSync(PATCH_LOCK) };
+		patch_run_in_progress: patchLockHeld(PATCH_LOCK) };
 }
 /** The most recent LOG.md entries, read the way scripts/log-append.py writes them: the file is grouped
  *  under "## YYYY-MM-DD" headings, and a day may end with reference material under "### " sub-headings
@@ -562,9 +565,8 @@ function autopilotDeps() {
 			const logs = readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 			const latest = logs.at(-1);
 			if (!latest) return { month: "", vms: [] };
-			const done = readFileSync(join(PROJECT, "logs", latest), "utf8").split("\n").filter((l) => /^=== .* done\. /.test(l)).at(-1) ?? "";
-			const list = done.match(/failed: ([^;]*)/)?.[1]?.trim() ?? "none";
-			return { month: latest.slice(6, 13), vms: list === "none" ? [] : list.split(",").map((x) => x.trim().replace(/\s*\(.*$/, "")).filter(Boolean) };
+			// Names come from the run's machine-readable result line, not from the free-text summary (autopilot.ts).
+			return { month: latest.slice(6, 13), vms: failedVmsFromPatchLog(readFileSync(join(PROJECT, "logs", latest), "utf8")) };
 		},
 		agentSnapshots: async () => {
 			// Only snapshots the agent's own approved plans created, by the UUID XO returned (never by name).
@@ -601,7 +603,7 @@ function guardDeps() {
 		// Legitimately busy: the monthly patch run or an XO backup (all VMs), or a job holding the lock (the VMs its
 		// operation names). XO being down must not stop the guard: then only patch.lock and the lock count.
 		busy: async () => {
-			if (existsSync(PATCH_LOCK)) return { all: true, vms: [] };
+			if (patchLockHeld(PATCH_LOCK)) return { all: true, vms: [] };
 			let backup = false;
 			try { backup = ((await backups()) as any).recent_runs.some((r: any) => /pending|running/i.test(String(r.status))); } catch {}
 			const l = lockStatus();
@@ -826,6 +828,28 @@ async function selftest(): Promise<number> {
 	check("lock: only the holder releases", !lockRelease("selftest-b", ld) && lockRelease("selftest-a", ld));
 	mkdirSync(pl);
 	check("lock: refused while the patch run holds patch.lock", !lockAcquire("selftest-c", "test", ld, pl).ok);
+	// patch.lock is held only while its run lives (patch-lock.ts): a killed run or a restart must not block for hours.
+	{
+		const own = (t: string) => writeFileSync(join(pl, "owner"), t);
+		const ps = (rows: string) => () => rows;
+		own("4242 4242 1796000000\n");
+		check("patch lock: held while the owner is a live patch-monthly run", patchLockHeld(pl, ps("  4242  4242 /bin/zsh /x/scripts/patch-monthly.sh\n   77    77 /sbin/launchd")));
+		check("patch lock: free when the owner process is gone", !patchLockHeld(pl, ps("   77    77 /sbin/launchd")));
+		check("patch lock: free when the owner's pid now belongs to another program", !patchLockHeld(pl, ps("  4242  4242 /usr/sbin/cupsd -l")));
+		check("patch lock: held while a patch script of the dead owner's process group still runs", patchLockHeld(pl, ps("  4250  4242 zsh /x/scripts/patch-linux.sh lab-a")));
+		own("4242 0 1796000000\n");
+		check("patch lock: without a recorded group, another process's patch script does not hold it", !patchLockHeld(pl, ps("  4250  4242 zsh /x/scripts/patch-linux.sh lab-a")));
+		check("patch lock: held when the process list cannot be read", patchLockHeld(pl, () => null));
+		check("patch lock: a dead run's lock does not refuse the operation lock or show as a patch run", lockStatus(ld, pl, ps("1 1 /sbin/launchd")).patch_run === false
+			&& lockAcquire("selftest-d", "test", join(dir, "ops2.lock"), pl, ps("1 1 /sbin/launchd")).ok);
+		rmSync(join(dir, "ops2.lock"), { recursive: true, force: true });
+		own("garbage");
+		check("patch lock: an unreadable owner record counts as held", patchLockHeld(pl, ps("1 1 /sbin/launchd")));
+		const old = new Date(Date.now() - 7 * 3600_000); utimesSync(pl, old, old);
+		check("patch lock: without an owner record it goes stale after 6 h", !patchLockHeld(pl, ps("1 1 /sbin/launchd")));
+		rmSync(join(pl, "owner")); // back to the bare, fresh lock the checks below expect
+		check("patch lock: a fresh lock without an owner record counts as held", patchLockHeld(pl, ps("1 1 /sbin/launchd")));
+	}
 	rmSync(dir, { recursive: true, force: true });
 
 	const sample = "# Log\n\nintro\n\n## 2026-11-29\n\n**a** one\n\n**b** two\n\n### Hashes\n\n| x | y |\n\n## 2026-11-30\n\n**c** three\nmore\n";

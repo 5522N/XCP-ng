@@ -68,13 +68,27 @@ export function parseKr(text: string, now: number): KrVm[] {
 	return out;
 }
 
+/** The VM names that failed in a monthly patch run, from the run's machine-readable line
+ *  `=== <date> result {"failed":["<vm>", ...]}` (written by scripts/patch-monthly.sh since 2026-12-01). The
+ *  human summary line ("failed: <vm>: <reason>; ...") is NOT parsed: a reason may contain ";" and ",", so names
+ *  cannot be split out of it (the old parser returned "<vm>: <reason>" and never matched a VM).
+ *  No result line (an older log) or a malformed one: no names, so nothing is retried. */
+export function failedVmsFromPatchLog(text: string): string[] {
+	const line = text.split("\n").filter((l) => /^=== .* result \{.*\}\s*$/.test(l)).at(-1);
+	if (!line) return [];
+	try {
+		const failed = JSON.parse(line.slice(line.indexOf(" result ") + 8)).failed;
+		return Array.isArray(failed) ? failed.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+	} catch { return []; }
+}
+
 export type AutopilotDeps = {
 	stateDir: string; configFile: string;
 	dom0: (script: string) => Promise<string>;
 	probe: (ip: string, port: number) => Promise<boolean>;
 	failedUnits: (vm: KrVm, units: string[]) => Promise<string[]>;
 	backupState: () => Promise<{ job: string; schedule?: string; status: string; start: number }[]>; // latest run per job
-	patchFailed: () => Promise<{ month: string; vms: string[] }>;
+	patchFailed: () => Promise<{ month: string; vms: string[] }>; // broker: failedVmsFromPatchLog() of the latest monthly log
 	agentSnapshots: () => Promise<{ uuid: string; name: string; vm: string; created: number }[]>;
 	osOf: (vm: string) => Promise<"windows" | "linux">;
 	/** Create an approved internal plan and execute it; throws with .status 423 when the operation lock is busy. */
@@ -232,7 +246,10 @@ export function createAutopilot(d: AutopilotDeps) {
 				const pf = await d.patchFailed().catch(() => ({ month: "", vms: [] as string[] }));
 				if (pf.month === month(t)) for (const vm of pf.vms) {
 					if (vm === "xo") continue;
-					await run("patch", vm, "rb_patch", { vm, script: (await d.osOf(vm)) === "windows" ? "patch-windows.sh" : "patch-linux.sh" }, `Retry this month's failed patch of ${vm} (snapshot first)`, `failed in the ${pf.month} patch run`);
+					// A name that is no VM any more (removed since the run) is skipped: it must not end the tick.
+					const os = await d.osOf(vm).catch(() => null);
+					if (!os) { await once(`patchgone:${pf.month}:${vm}`, `patch retry: ${vm} failed in the ${pf.month} run but is not a VM now`); continue; }
+					await run("patch", vm, "rb_patch", { vm, script: os === "windows" ? "patch-windows.sh" : "patch-linux.sh" }, `Retry this month's failed patch of ${vm} (snapshot first)`, `failed in the ${pf.month} patch run`);
 				}
 			}
 			st.ledger = st.ledger.slice(-500);
