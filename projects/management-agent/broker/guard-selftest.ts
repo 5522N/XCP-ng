@@ -59,6 +59,16 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	].join("\n"), 0);
 	check("guard: host sample parses names with spaces, sums a VM's NICs, reads the SR", hs.vms.length === 1 && hs.vms[0].name === "[restore test] vm one" && hs.vms[0].vcpus === 2 && hs.vms[0].tx_bytes === 1024 && hs.vms[0].wsect === 161402 && hs.sr.used === 500);
 
+	// E097: two domains with the same name share one xentop row (xentop has no domain id): neither is sampled, and
+	// the name is reported, so G2-G4 can never name the wrong one of them.
+	const dupS = parseHostSample([
+		"DOM|lab-a 5 2048 2 -b---- 10.0 aaaaaaaa-0000-0000-0000-0000000000d1 -", "DOM|lab-a 6 2048 2 -b---- 10.0 aaaaaaaa-0000-0000-0000-0000000000d2 -",
+		"DOM|lab-b 7 2048 2 -b---- 10.0 aaaaaaaa-0000-0000-0000-0000000000d3 -",
+		"TOP|lab-a --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0", "TOP|lab-a --b--- 99 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0", "TOP|lab-b --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0",
+		"NET|vif5.0|100", "NET|vif6.0|200", "SR|500|1000", "END|1",
+	].join("\n"), 0);
+	check("guard: a VM name held by two domains is left out of the sample and reported", dupS.vms.length === 1 && dupS.vms[0].name === "lab-b" && JSON.stringify(dupS.duplicates) === '["lab-a"]', JSON.stringify(dupS));
+
 	// G2-G4 on synthetic samples, 30 s apart.
 	const series = (n: number, f: (i: number) => Partial<{ tx: number; w: number; cpu: number; used: number }>): HostSample[] =>
 		Array.from({ length: n }, (_, i) => { const x = f(i); return { at: i * 30_000, sr: { used: x.used ?? 100 * 2 ** 30, size: 1000 * 2 ** 30 },

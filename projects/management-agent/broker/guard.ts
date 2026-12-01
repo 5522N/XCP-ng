@@ -43,7 +43,7 @@ export const DEFAULT_CONFIG: GuardConfig = {
 export type VmSample = { uuid: string; name: string; domid: number; vcpus: number; cpu_s: number; wsect: number; tx_bytes: number };
 /** sr.size is 0 when the sample carried no usable storage reading; incomplete = the sample was cut short (no END
  *  line) or its storage line was missing or empty: such a sample is never used by the rules. */
-export type HostSample = { at: number; vms: VmSample[]; sr: { used: number; size: number }; incomplete?: boolean };
+export type HostSample = { at: number; vms: VmSample[]; sr: { used: number; size: number }; incomplete?: boolean; duplicates?: string[] };
 /** Slow-changing inventory (refreshed every few minutes): tags and NIC MACs. */
 export type Inventory = { vms: Record<string, { name: string; tags: string[] }>; macs: Record<string, string> /* mac -> vm uuid */ };
 /** One agent-gw log event. */
@@ -93,6 +93,7 @@ export function parseHostSample(text: string, at: number): HostSample {
 	const vms: VmSample[] = [];
 	const top = new Map<string, { vcpus: number; cpu_s: number; wsect: number }>();
 	const net = new Map<number, number>();
+	const topDup = new Set<string>();
 	// No storage reading until a well-formed SR line is seen: Number("") is 0, so an empty reading (xe failed or
 	// was cut off) must not be taken as "0 bytes used". ended: the script's last line arrived.
 	let sr = { used: 0, size: 0 }, ended = false;
@@ -108,6 +109,7 @@ export function parseHostSample(text: string, at: number): HostSample {
 			const cols = f.slice(1).join("|").trim().split(/\s+/);
 			if (cols.length < 19 || cols[0] === "NAME") continue;
 			const tail = cols.slice(-18), name = cols.slice(0, cols.length - 18).join(" ");
+			if (top.has(name)) topDup.add(name); // E097: the same name twice (see below)
 			// tail: STATE CPU(sec) CPU(%) MEM(k) MEM(%) MAXMEM(k) MAXMEM(%) VCPUS NETS NETTX NETRX VBDS VBD_OO VBD_RD VBD_WR VBD_RSECT VBD_WSECT SSID
 			top.set(name, { cpu_s: Number(tail[1]), vcpus: Number(tail[7]), wsect: Number(tail[16]) });
 		} else if (f[0] === "NET" && f.length >= 3) {
@@ -117,13 +119,21 @@ export function parseHostSample(text: string, at: number): HostSample {
 			if (/^\d+$/.test(f[1].trim()) && /^\d+$/.test(f[2].trim()) && Number(f[2]) > 0) sr = { used: Number(f[1]), size: Number(f[2]) };
 		} else if (f[0] === "END") ended = true;
 	}
+	// E097: xentop rows carry no domain id, so they are joined to xl list rows by name. Two domains with the same
+	// name (a restored copy, a migration) would share one row's counters and G2-G4 could name the wrong VM: such
+	// names are left out of the sample and reported (duplicates) instead.
+	const dups = new Set<string>(topDup);
+	const seen = new Set<string>();
+	for (const [domid, d] of doms) { if (domid === 0) continue; if (seen.has(d.name)) dups.add(d.name); seen.add(d.name); }
 	for (const [domid, d] of doms) {
-		if (domid === 0) continue;
+		if (domid === 0 || dups.has(d.name)) continue;
 		const t = top.get(d.name);
 		if (!t) continue;
 		vms.push({ uuid: d.uuid, name: d.name, domid, vcpus: t.vcpus || 1, cpu_s: t.cpu_s, wsect: t.wsect, tx_bytes: net.get(domid) ?? 0 });
 	}
-	return ended && sr.size > 0 ? { at, vms, sr } : { at, vms, sr, incomplete: true };
+	const out: HostSample = ended && sr.size > 0 ? { at, vms, sr } : { at, vms, sr, incomplete: true };
+	if (dups.size) out.duplicates = [...dups];
+	return out;
 }
 
 /** Run on dom0 with bash: one line per fact, `|`-separated. vif rx = what the GUEST sent. */
@@ -334,6 +344,7 @@ export function createGuard(d: GuardDeps) {
 	let incompleteRun = 0; // incomplete host samples in a row (in memory): the owner is told at the fourth
 	let saveError: string | undefined; // the last failed state write (in memory: it could not be saved), see E103
 	let gwAddr: Record<string, string> = {}; // agent-gw's own address per interface, from its last good read
+	let dupNames: string[] = [], dupTold = new Set<string>(); // E097: names held by two domains (last sample), and those reported
 	let lastTick: string | undefined, sourceErrors: string[] = []; // the last tick whose rules ran, and what failed in it
 
 	/** Scope and whether the guard may act on this VM for this rule. */
@@ -412,6 +423,12 @@ export function createGuard(d: GuardDeps) {
 					// Dropping samples must never be silent for long: without them G2-G4 see nothing.
 					if (++incompleteRun === 4) await d.notify("vmh000 guard", "host samples from dom0 are incomplete (4 in a row): floods and storage fill are not being checked").catch(() => {});
 				} else { incompleteRun = 0; samples.push(sample); }
+				// E097: VMs left out of the sample because their name is not unique are reported once each (in memory).
+				dupNames = sample.duplicates ?? [];
+				for (const n of dupNames) if (!dupTold.has(n)) {
+					dupTold.add(n);
+					await d.notify("vmh000 guard", `two domains are called "${n}": floods, storage fill and CPU are not checked for them until one is renamed`.slice(0, 240)).catch(() => {});
+				}
 			} catch (e) { failed.push(`dom0 sample: ${why(e)}`); }
 			while (samples.length && samples[0].at < t - 16 * MIN) samples.shift();
 			// F12: agent-gw is asked for no more than the last 6 minutes: older events are thrown away below anyway, and
@@ -531,7 +548,7 @@ export function createGuard(d: GuardDeps) {
 	}
 	function status() {
 		const c = config();
-		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, config_error: cfgError, state_lost: st.stateLost, last_tick: lastTick, source_errors: sourceErrors, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
+		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, duplicate_names: dupNames, config_error: cfgError, state_lost: st.stateLost, last_tick: lastTick, source_errors: sourceErrors, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
 			samples: samples.length, events_5min: events.filter((e) => e.at > now() - 5 * MIN).length,
 			findings: st.findings.slice(-50).reverse() };
 	}
