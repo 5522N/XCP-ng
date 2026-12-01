@@ -235,8 +235,20 @@ const send = (res: ServerResponse, status: number, body: unknown) => {
 	res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
 	res.end(scrubAll(JSON.stringify(body)));
 };
+/** Largest request body read by the API routes (characters). */
+const MAX_API_BODY = 64_000;
+/** Read a JSON body of at most MAX_API_BODY characters. Past the limit the data listener is removed, so the rest of the
+ *  body is dropped instead of concatenated, and the promise rejects with a 413 marked `close`: the catch below then
+ *  answers 413 with "connection: close" and tears the request down once the answer is written (H02, the same shape as
+ *  mcp.ts, finding E064). It used to reject with a plain Error (answered 500) while the listener kept appending. */
 const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) => {
-	let s = ""; req.on("data", (c) => { s += c; if (s.length > 64_000) reject(new Error("body too large")); });
+	let s = "";
+	const onData = (c: any) => {
+		s += c;
+		if (s.length > MAX_API_BODY) { req.removeListener("data", onData); s = ""; reject(Object.assign(new HttpError(413, `request body over ${MAX_API_BODY} characters`), { close: true })); }
+	};
+	req.on("data", onData);
+	// A no-op after an overflow (the promise has settled); otherwise the whole body, parsed.
 	req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new Error("body is not JSON")); } });
 });
 const NAME = "([a-z0-9][a-z0-9-]{0,40})";
@@ -556,7 +568,12 @@ createServer(guarded(async (req, res) => {
 		// response: writeHead would throw ERR_HTTP_HEADERS_SENT here, inside the catch (F02). End that response only.
 		// A response the handler already ended is left to finish (REVIEW-4): destroying it dropped its buffered bytes.
 		if (res.headersSent) { log(`request failed after its headers were sent: ${String(e?.message ?? e).slice(0, 200)}`); if (!res.writableEnded) res.destroy(); }
-		else send(res, status, { error: e instanceof HttpError ? e.message : String(e?.message ?? e) });
+		else {
+			// An oversize body (readBody): ask the client to close, and destroy the request once the answer is out, so the
+			// rest of the body is not read at all. Destroying before the answer would reset the connection instead.
+			if (e?.close) { res.setHeader("connection", "close"); res.once("finish", () => req.destroy()); }
+			send(res, status, { error: e instanceof HttpError ? e.message : String(e?.message ?? e) });
+		}
 	} finally {
 		// The raw target is never logged (it is caller-chosen and unbounded); an unparsable one is named as such.
 		if (url?.pathname !== "/healthz") log(`${req.method} ${url ? url.pathname : "(unparsable request target)"} ${status} ${Date.now() - t0}ms`);
