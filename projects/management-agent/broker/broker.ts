@@ -34,13 +34,15 @@ import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createPlans, QUOTA } from "./plans.ts";
 import { createGuard, parseGwLog } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
-import { createAutopilot, failedVmsFromPatchLog, type KrVm } from "./autopilot.ts";
+import { createAutopilot, failedVmsFromPatchLog, remediationProblem, type KrVm } from "./autopilot.ts";
 import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { connect } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
 import { dropGuardLines, JOURNAL_SWEEP, logsweepSelftest, parseJournal, printable } from "./logsweep.ts";
+import { activityFrom, createInventory, READ_TIMEOUT_MS, windowsSshArgs, type Family, type InvVmInfo } from "./inventory.ts";
+import { inventorySelftest } from "./inventory-selftest.ts";
 
 // The host project is the sibling folder of management-agent (projects/xcpng-migration), found from this file's own
 // location so the repository can move without edits (moved to ~/Development/AI/xcp-ng-manager on 2026-11-30).
@@ -375,7 +377,7 @@ async function vms() {
 		// VIFs say which network each VM is plugged into (for the UI's map); snapshot VIFs are left out
 		// because they belong to snapshot objects, not to VMs in this list.
 		const [list, vifs, nets] = await Promise.all([
-			xo("vms?fields=uuid,name_label,power_state,mainIpAddress,os_version,CPUs,memory,tags"),
+			xo("vms?fields=uuid,name_label,power_state,mainIpAddress,os_version,CPUs,memory,tags,startTime"),
 			xo("vifs?fields=$VM,$network,device"), xo("networks?fields=uuid,name_label")]);
 		const netName = new Map((nets as any[]).map((n) => [n.uuid, n.name_label]));
 		const netsOf = (uuid: string) => (vifs as any[]).filter((f) => f.$VM === uuid).sort((a, b) => Number(a.device) - Number(b.device))
@@ -389,8 +391,20 @@ async function vms() {
 			os_source: v.os_version?.name ? "guest agent" : (v.tags ?? []).some((t: string) => t.startsWith("os:")) ? "tag" : null,
 			distro: v.os_version?.distro ?? null,
 			vcpus: v.CPUs?.number ?? null, memory_gib: v.memory?.size ? GiB(v.memory.size) : null, tags: v.tags ?? [],
+			...vmRuntimeFields(v),
 		})).sort((a, b) => a.name.localeCompare(b.name));
 	});
+}
+/** Phase 9 (P9 contract): three fields on every /v1/vms and /v1/vms/<name> entry, from XO's own record (pure, for the
+ *  self-test). kernel: the running kernel the guest agent reports (os_version.uname), null without agent data.
+ *  up_since: XO's startTime (epoch seconds) as ISO, null when it is 0 or absent or the VM is not running (XO keeps the
+ *  last start of a halted VM). guest_agent: the guest agent reports an OS name (Linux guests here; the Windows guest
+ *  reports none). */
+export function vmRuntimeFields(v: any): { kernel: string | null; up_since: string | null; guest_agent: boolean } {
+	const st = Number(v?.startTime);
+	return { kernel: typeof v?.os_version?.uname === "string" && v.os_version.uname ? v.os_version.uname : null,
+		up_since: v?.power_state === "Running" && Number.isFinite(st) && st > 0 ? new Date(st * 1000).toISOString() : null,
+		guest_agent: typeof v?.os_version?.name === "string" && v.os_version.name.length > 0 };
 }
 /** Resolve a VM by exact name; unknown names are an error, never a guess (bake-off finding, 2026-11-30). */
 async function vmByName(name: string) {
@@ -873,6 +887,46 @@ function autopilotDeps() {
 		planStatus: (id: string) => { try { return P().get(id).status; } catch { return undefined; } },
 	};
 }
+// ---------------------------------------------------------------------------------------------------
+// Inventory (phase 9, inventory.ts): read-only collection of patch level, processes and watched units. Created in main
+// only (its schedule runs there); the self-test makes its own with a scratch folder. Routes answer 503 without it.
+// ---------------------------------------------------------------------------------------------------
+let inventory: ReturnType<typeof createInventory> | undefined;
+/** One guest string made safe to keep and return: scrubbed (exact Keychain values and secret shapes), control characters
+ *  and line breaks written visibly, at most n characters. */
+const cleanGuest = (t: string, n: number) => printable(scrubCut(String(t), n, "head")).slice(0, n);
+/** The latest monthly patch log (logs/patch-YYYY-MM.log), or null when there is none yet. */
+function latestPatchLog(): { name: string; text: string } | null {
+	const latest = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort().at(-1);
+	return latest ? { name: latest, text: readFileSync(join(PROJECT, "logs", latest), "utf8") } : null;
+}
+function inventoryDeps(stateDir: string) {
+	return {
+		stateDir,
+		listVms: async (): Promise<InvVmInfo[]> => (await vms()).map((v) => ({ name: v.name, uuid: v.uuid, power_state: v.power_state, ip: v.ip, tags: v.tags, distro: v.distro })),
+		// The fixed script goes in on standard input; no argument reaches the guest. Linux: the admin login guest_diag and
+		// the log sweep use; Windows: Administrator over OpenSSH, as patch-windows.sh. 4 MiB per stream: the scripts print
+		// well under 200 KiB (largest seen 2026-12-01: 68 KB).
+		read: async (vm: InvVmInfo, family: Family, script: string) => {
+			if (vm.tags.includes("sandbox")) throw new Error("sandboxes are never read with the admin key");
+			if (!vm.ip) throw new Error("no address");
+			const args = family === "windows" ? windowsSshArgs(vm.ip, homedir()) : guestSshArgs({ ip: vm.ip, tags: vm.tags }).args;
+			return run("/usr/bin/ssh", args, { input: script, timeoutMs: READ_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 });
+		},
+		remediation: () => { const f = join(PROJECT, "..", "management-agent", "remediation.json"); return existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : undefined; },
+		patchLog: latestPatchLog, plans: planRecords, patchLockHeld: () => patchLockHeld(PATCH_LOCK),
+		monthly: { failedVms: failedVmsFromPatchLog, resultAt: patchResultAt, retriedOk: patchRetriedOk },
+		xoIp: SITE.xo, clean: cleanGuest, VerbError,
+	};
+}
+const INV = () => { if (!inventory) throw new VerbError(503, "the inventory is not available"); return inventory; };
+/** GET /v1/vms/<name>/activity: the VM's plans and the LOG.md entries naming it (inventory.ts activityFrom). */
+async function vmActivity(name: string) {
+	const vm = await vmByName(name);
+	const file = process.env.BROKER_LOG_FILE ?? join(PROJECT, "LOG.md");
+	const entries = existsSync(file) ? recentEntries(readFileSync(file, "utf8"), Number.MAX_SAFE_INTEGER) : [];
+	return activityFrom(vm.name, planRecords(), entries, (t, n) => scrubCut(t, n, "head"));
+}
 /** The read-only script the guard's gateway fetch runs on agent-gw (bash -s), for events since `since` (epoch s;
  *  a number the guard keeps, never text from elsewhere). Three parts, all read-only:
  *   - "ADDR|<iface>|<ip>" lines: the gateway's own addresses (G5 tells a scan of the gateway from private destinations);
@@ -943,6 +997,9 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	// pending_only (H19): deny only while pending; an approved plan is left approved. Strictly the JSON value true.
 	[new RegExp(`^/v1/plans/${PLAN}/deny$`), (b, m) => P().deny(m[1], b?.reason, { pendingOnly: b?.pending_only === true })],
 	[new RegExp(`^/v1/plans/${PLAN}/execute$`), (_b, m) => P().execute(m[1])],
+	// Phase 9: start an inventory collection now (all VMs, or {"vm": name}). Read-only on the guests: no plan, no approval.
+	// 409 while one runs or the monthly patch run holds patch.lock; 429 when the same scope started under 2 min ago.
+	[/^\/v1\/inventory\/refresh$/, (b) => INV().refresh(b?.vm)],
 ];
 
 const ROUTES: [RegExp, Route][] = [
@@ -985,11 +1042,20 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/vms/${VM_NAME}/stats$`), (_q, m) => vmStats(vmNameParam(m[1]))],
 	[new RegExp(`^/v1/vms/${VM_NAME}/diag$`), (_q, m) => guestDiag(vmNameParam(m[1]))],
 	[/^\/v1\/logs\/sweep$/, () => logSweep()],
+	// Phase 9: the VM inventory (all VMs with a summary, or one), and one VM's recent plans and LOG.md entries.
+	[/^\/v1\/inventory$/, () => INV().status()],
+	[new RegExp(`^/v1/vms/${VM_NAME}/inventory$`), async (_q, m) => {
+		const name = vmNameParam(m[1]);
+		const v = await INV().one(name);
+		if (!v) throw new VerbError(404, `no VM called ${name}`);
+		return v;
+	}],
+	[new RegExp(`^/v1/vms/${VM_NAME}/activity$`), (_q, m) => vmActivity(vmNameParam(m[1]))],
 	[/^\/v1\/plans$/, (q) => P().list(q.get("status") ?? undefined)],
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/inventory"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -1201,6 +1267,11 @@ async function selftest(): Promise<number> {
 	KNOWN = fakeKnown;
 	const token = randomBytes(24).toString("hex");
 	plans = createPlans(planDeps(join(dir, "state"), SCRIPTS, 0)); // an empty scratch plans store for the route checks
+	// Phase 9: a scratch inventory for the route checks. The VM list is XO's (read-only, as /v1/vms here); guest reads are
+	// FAKE (nothing reaches a guest), the plan records are none (the live plans folder is not read) and the state folder
+	// is the scratch one, so a collection here never touches the live latest.json.
+	inventory = createInventory({ ...inventoryDeps(join(dir, "state")), plans: () => [],
+		read: async () => { await new Promise((r) => setTimeout(r, 200)); return { code: 0, out: "== manager dnf\n== end\n", err: "" }; } });
 	const server = await startServer(token, 0);
 	const port = (server.address() as any).port;
 	const get = async (p: string, tok: string | null = token) => {
@@ -1269,6 +1340,33 @@ async function selftest(): Promise<number> {
 	const spaced = await get("/v1/vms/" + encodeURIComponent("[restore test] lab-rhel"));
 	check("bracketed, spaced VM names are looked up (404 from the list, not 'no verb')", spaced.status === 404 && spaced.text.includes("no VM called [restore test] lab-rhel"));
 	check("a VM name with / is refused", (await get("/v1/vms/..%2Fhosts")).status === 400);
+	{
+		// Phase 9 routes. Unknown VMs are 404 on the inventory and activity routes; the refresh POST starts a collection
+		// (fake reads), refuses a second one while it runs (409) or within 2 min (429), and 404s an unknown VM.
+		const post = async (p: string, body: unknown) => { const r = await fetch(`http://127.0.0.1:${port}${p}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, text: await r.text() }; };
+		check("P9: /v1/vms/<unknown>/inventory and /activity are 404", (await get("/v1/vms/before-iis/inventory")).status === 404 && (await get("/v1/vms/before-iis/activity")).status === 404);
+		const r1 = await post("/v1/inventory/refresh", {});
+		const r2 = await post("/v1/inventory/refresh", {});
+		let s1: any = {}; try { s1 = JSON.parse(r1.text); } catch {}
+		check("P9: POST /v1/inventory/refresh starts a collection; a second at once is 409 (running) or 429 (under 2 min)", r1.status === 200 && s1.started === true && Array.isArray(s1.vms) && (r2.status === 409 || r2.status === 429), `${r1.status} then ${r2.status}`);
+		for (let i = 0; i < 100 && inventory?.isRunning(); i++) await new Promise((r) => setTimeout(r, 50));
+		check("P9: a refresh for an unknown VM is 404; a bad body value is 400", (await post("/v1/inventory/refresh", { vm: "before-iis" })).status === 404 && (await post("/v1/inventory/refresh", { vm: 7 })).status === 400);
+		const inv = await get("/v1/inventory");
+		let ij: any = {}; try { ij = JSON.parse(inv.text); } catch {}
+		check("P9: GET /v1/inventory has the contract's top-level shape and one entry per VM", inv.status === 200 && typeof ij.next_run === "string" && ij.running === false && ij.schedule === "every 6 h, and after each monthly patch run"
+			&& ij.summary && typeof ij.summary.vms === "number" && Array.isArray(ij.vms) && ij.vms.length === ij.summary.vms && typeof ij.generated_at === "string", `HTTP ${inv.status}, ${ij.vms?.length} entries`);
+		const vl = await get("/v1/vms");
+		let vj: any[] = []; try { vj = JSON.parse(vl.text); } catch {}
+		check("P9: /v1/vms entries carry kernel, up_since and guest_agent", vj.length > 0 && vj.every((v) => "kernel" in v && "up_since" in v && typeof v.guest_agent === "boolean"));
+		const rf = (v: any) => JSON.stringify(vmRuntimeFields(v));
+		check("P9: kernel/up_since/guest_agent rules (uname, startTime seconds, 0 or not running is null, Windows without agent data)",
+			rf({ power_state: "Running", startTime: 1795983213, os_version: { name: "Rocky", uname: "6.12.0" } }) === JSON.stringify({ kernel: "6.12.0", up_since: new Date(1795983213_000).toISOString(), guest_agent: true })
+			&& rf({ power_state: "Running", startTime: 0, os_version: {} }) === JSON.stringify({ kernel: null, up_since: null, guest_agent: false })
+			&& rf({ power_state: "Halted", startTime: 1795983213, os_version: { name: "x", uname: "y" } }) === JSON.stringify({ kernel: "y", up_since: null, guest_agent: true }) && rf({}) === JSON.stringify({ kernel: null, up_since: null, guest_agent: false }));
+	}
+	// The inventory's own checks (inventory-selftest.ts: parsers on captured text, watched units, monthly, schedule).
+	await inventorySelftest(check, { failedVms: failedVmsFromPatchLog, resultAt: patchResultAt, retriedOk: patchRetriedOk }, remediationProblem);
+	inventory = undefined;
 	// F02: a request target that Node's HTTP parser accepts but new URL() refuses ("GET //") used to reject the async
 	// listener before the try block and end the whole broker process. Sent over a raw socket so "//" really arrives.
 	const rawReq = (line: string, tok: string | null) => new Promise<string>((resolve) => {
@@ -1746,6 +1844,10 @@ if (process.argv.includes("--selftest")) {
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
 	if (process.env.GUARD_OFF !== "1") { guard = createGuard(guardDeps()); guard.start(30_000); }
 	if (process.env.AUTOPILOT_OFF !== "1") { autopilot = createAutopilot(autopilotDeps()); autopilot.start(60_000); }
+	// Phase 9: the inventory (first check 3 min after start, then every 5 min; INVENTORY_OFF=1 keeps the routes on the
+	// stored data without collecting).
+	inventory = createInventory(inventoryDeps(STATE_DIR));
+	if (process.env.INVENTORY_OFF !== "1") inventory.start();
 	await startServer(token, PORT);
 	console.log(`${new Date().toISOString()} vmh000 broker (phase ${BROKER_PHASE}: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
 	// Re-read the Keychain hourly so a rotated credential is still scrubbed. Counts only are logged (never names or values);
