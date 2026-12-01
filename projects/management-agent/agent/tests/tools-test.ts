@@ -276,6 +276,25 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 }
 
 {
+	// REVIEW-9 (w2-broker H19 handoff): the automatic withdrawal of a pending triage contain asks the broker to deny it only
+	// while it is still pending ("pending_only"). If the owner approved it in the same instant, the broker returns it
+	// approved: that is the owner's approval, so the call goes on and runs it instead of reporting it withdrawn.
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("pending") }
+		: u.endsWith("/deny") ? { status: 200, body: plan("approved", { decision: { kind: "approved", by: "lab key", via: "passkey" } }) }
+		: u.endsWith("/execute") ? { status: 200, body: plan("executing") } : { status: 404, body: {} });
+	const raced = await tool("triage", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	const denyCall = brokerCalls.find((c) => c.url.endsWith("/deny"));
+	check("REVIEW-9: the withdrawal is sent as pending_only", denyCall?.body?.pending_only === true, JSON.stringify(denyCall?.body));
+	check("REVIEW-9: a contain the owner approved in the same instant is run, not reported as withdrawn",
+		brokerCalls.some((c) => c.url.endsWith("/execute")) && raced?.kind === "sleep" && raced?.checkpoint?.phase === "job", JSON.stringify(raced).slice(0, 200));
+	// The usual case is unchanged: the broker denies the pending plan and the call refuses.
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("pending") } : u.endsWith("/deny") ? { status: 200, body: plan("denied") } : { status: 404, body: {} });
+	const usual = await tool("triage", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	check("REVIEW-9: a withdrawn contain still refuses and says it was withdrawn", usual?.isError === true && /withdrawn automatically/.test(usual?.output?.[0]?.text ?? ""), usual?.output?.[0]?.text);
+}
+
+{
 	// H12 (F08): execute answers 409 when the plan stopped being approved (denied because its VM was contained since the
 	// approval, or lapsed, or the owner denied it meanwhile). The call must read the plan again and report what it is now,
 	// not "still approved and unrun"; a plan sent back to the owner (pending) waits for the owner again.

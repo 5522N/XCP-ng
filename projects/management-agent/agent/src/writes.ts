@@ -143,7 +143,12 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 					// unattended model would sit in the owner's list. So the plan is denied at once with a fixed reason (a rerun
 					// of this call then finds it denied and reports that reason) and the model is told to recommend the stop.
 					if (name === "vm_contain" && asOwner === "triage" && plan?.status === "pending") {
-						const withdrawn = await brokerPost(cfg, `plans/${plan.id}/deny`, { reason: TRIAGE_CONTAIN_WITHDRAWN }, api.signal).then(() => true, () => false);
+						// REVIEW-9 (w2-broker H19): denied only while still pending. If the owner approved it in the same instant, a
+						// broker with pending_only returns it approved: that is the owner's own approval, so the call runs it rather
+						// than calling it withdrawn (an older broker ignores the field and withdraws it, as before).
+						const after: any = await brokerPost(cfg, `plans/${plan.id}/deny`, { reason: TRIAGE_CONTAIN_WITHDRAWN, pending_only: true }, api.signal).then((r) => r ?? {}, () => undefined);
+						if (after?.id === plan.id && after.status === "approved") return react(after, false, undefined, api, context);
+						const withdrawn = after !== undefined;
 						return text(`Refused: the broker did not allow an immediate emergency stop of this VM (it needs the owner), and the triage conversation does not wait for the owner. ${withdrawn ? "The request was withdrawn automatically" : `Withdrawing the request failed, so plan ${plan.id} may still be listed for the owner`}. Nothing was changed. Put the recommended stop, with its evidence, in your report; the owner can stop the VM from the console.`, true);
 					}
 					return react(plan, plan.status === "pending", undefined, api, context);
