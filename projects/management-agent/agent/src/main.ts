@@ -481,7 +481,7 @@ function guarded(handler: (req: IncomingMessage, res: ServerResponse) => Promise
 	return (req: IncomingMessage, res: ServerResponse) => {
 		handler(req, res).catch((e: any) => {
 			log(`request handler failed: ${String(e?.message ?? e).slice(0, 200)}`);
-			if (res.headersSent) { res.destroy(); return; }
+			if (res.headersSent) { if (!res.writableEnded) res.destroy(); return; } // an ended response is left to finish
 			try { send(res, 500, { error: "internal error" }); } catch { res.destroy(); }
 		});
 	};
@@ -551,7 +551,8 @@ createServer(guarded(async (req, res) => {
 		status = e instanceof HttpError ? e.status : 500;
 		// A handler that already sent its headers (the console's event stream, ui.ts) cannot be given an error
 		// response: writeHead would throw ERR_HTTP_HEADERS_SENT here, inside the catch (F02). End that response only.
-		if (res.headersSent) { log(`request failed after its headers were sent: ${String(e?.message ?? e).slice(0, 200)}`); res.destroy(); }
+		// A response the handler already ended is left to finish (REVIEW-4): destroying it dropped its buffered bytes.
+		if (res.headersSent) { log(`request failed after its headers were sent: ${String(e?.message ?? e).slice(0, 200)}`); if (!res.writableEnded) res.destroy(); }
 		else send(res, status, { error: e instanceof HttpError ? e.message : String(e?.message ?? e) });
 	} finally {
 		// The raw target is never logged (it is caller-chosen and unbounded); an unparsable one is named as such.
