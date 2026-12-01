@@ -34,7 +34,9 @@ log() { echo "$(date +%T) $vmname: $*"; }
 die() { echo "PATCH_FAILED $vmname: $*"; exit 1; }
 xo() { zsh $here/xo-api.sh "$@"; }
 
-vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,tags,power_state&filter=name_label:$vmname" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
+# All VMs are listed and the name is matched by jq alone: put raw into the URL filter, a name with spaces, brackets or
+# & (restored VMs carry "(…)" and spaces) broke the curl request or cut the query short (review item E117).
+vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,tags,power_state" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
 [[ $(jq length <<< $vm) == 1 ]] || die "expected exactly one VM called $vmname in XO"
 uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< $vm)
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"

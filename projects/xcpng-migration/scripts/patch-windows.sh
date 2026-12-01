@@ -25,7 +25,9 @@ log() { echo "$(date +%T) $vmname: $*"; }
 die() { echo "PATCH_FAILED $vmname: $*"; exit 1; }
 xo() { zsh $here/xo-api.sh "$@"; }
 
-vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,power_state&filter=name_label:$vmname" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
+# All VMs are listed and the name is matched by jq alone (as in patch-linux.sh; review item E117): a raw name in the
+# URL filter broke on spaces, brackets and &.
+vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,power_state" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
 [[ $(jq length <<< $vm) == 1 ]] || die "expected exactly one VM called $vmname in XO"
 uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< $vm)
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
