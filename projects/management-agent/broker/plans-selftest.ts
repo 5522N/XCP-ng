@@ -349,5 +349,21 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			writeFileSync(store, '{"something":"else"}');
 			check("E034: a store without a credentials list is refused too, never read as empty", outcome(() => wa.registrationOptions()) === "refused");
 		}
+		// E107: a key the verifier cannot use is refused at enrolment (each case on its own empty store: trust on first use).
+		{
+			const dir = join(root, "wa-e107"); mkdirSync(dir, { recursive: true });
+			const fresh = (n: string) => createWebAuthn(join(dir, `${n}.json`)); // one empty scratch store per case
+			const k1 = softKey();
+			const enrol = (n: string, k: Soft, alg = -7) => { const wa = fresh(n); const r = outcome(() => wa.register(regBody(k, wa.registrationOptions().publicKey.challenge, { alg }))); return `${r}/${wa.count()}`; };
+			const r2 = enrol("a", softKey("ed25519")), r3 = enrol("b", softKey("rsa1024"), -257), r4 = enrol("c", softKey(), -257);
+			check("E107: an Ed25519 key offered as ES256, a 1024-bit RSA key and an EC key offered as RS256 are refused at enrolment", [r2, r3, r4].every((r) => r === "refused/0"), [r2, r3, r4].join(","));
+			check("E107: (control) a P-256 key as ES256 enrols", enrol("d", k1) === "ok/1");
+			// A stored key that cannot verify (enrolled before this check) is a refusal at approval time, not a 500.
+			const store = join(dir, "legacy.json"), ed = softKey("ed25519");
+			writeFileSync(store, JSON.stringify({ credentials: [{ id: ed.credId.toString("base64url"), spki: ed.spki.toString("base64url"), alg: -7, created: "2026-01-01T00:00:00Z", label: "old", fingerprint: "0000:0000:0000:0000" }] }));
+			const lw = createWebAuthn(store);
+			const r5 = outcome(() => lw.verifyAssertion({ ...assertWith(k1, lw.assertionOptions("assert-test").publicKey.challenge), id: ed.credId.toString("base64url") }, "assert-test"));
+			check("E107: an unusable key already in the store gives a refusal (400) at approval, never an approval", r5 === "refused", r5);
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

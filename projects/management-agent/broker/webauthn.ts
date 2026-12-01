@@ -120,8 +120,11 @@ export function createWebAuthn(storeFile: string) {
 		const sig = fromB64u(a.signature, "signature");
 		consumeClientData(clientDataJSON, "webauthn.get", purpose);
 		checkAuthData(authData);
-		const key = createPublicKey({ key: Buffer.from(cred.spki, "base64url"), format: "der", type: "spki" });
-		const ok = verify("sha256", Buffer.concat([authData, sha256(clientDataJSON)]), key, sig);
+		// A stored key the verifier cannot use (one enrolled before the check in register(), E107) made verify() throw
+		// ("invalid digest"), an HTTP 500. It is a refusal: such a key can never approve anything.
+		let ok = false;
+		try { ok = verify("sha256", Buffer.concat([authData, sha256(clientDataJSON)]), createPublicKey({ key: Buffer.from(cred.spki, "base64url"), format: "der", type: "spki" }), sig); }
+		catch { throw new WebAuthnError("this passkey's stored key cannot verify signatures; register a new passkey"); }
 		if (!ok) throw new WebAuthnError("signature does not verify");
 		return cred;
 	}
@@ -149,7 +152,14 @@ export function createWebAuthn(storeFile: string) {
 		const len = authData.readUInt16BE(53);
 		if (authData.length < 55 + len) throw new WebAuthnError("attested credential data shorter than its credential id");
 		if (!authData.subarray(55, 55 + len).equals(credId)) throw new WebAuthnError("credential id does not match the authenticator data");
-		try { createPublicKey({ key: spki, format: "der", type: "spki" }); } catch { throw new WebAuthnError("public key is not valid SPKI"); }
+		let pub: ReturnType<typeof createPublicKey>;
+		try { pub = createPublicKey({ key: spki, format: "der", type: "spki" }); } catch { throw new WebAuthnError("public key is not valid SPKI"); }
+		// The key must be one the verifier can use for the algorithm claimed (E107): any SPKI parses, and an Ed25519 key
+		// enrolled as ES256 made every later approval fail with HTTP 500 (and, as the only passkey, made approval impossible).
+		const det = pub.asymmetricKeyDetails ?? {};
+		const usable = alg === -7 ? pub.asymmetricKeyType === "ec" && det.namedCurve === "prime256v1"
+			: pub.asymmetricKeyType === "rsa" && (det.modulusLength ?? 0) >= 2048;
+		if (!usable) throw new WebAuthnError(`public key does not fit algorithm ${alg}: ES256 (-7) needs a P-256 EC key, RS256 (-257) an RSA key of 2048 bits or more`);
 		if (s.credentials.some((c) => c.id === b64u(credId))) throw new WebAuthnError("credential already registered");
 		const label = String(r?.label ?? "passkey").replace(/[^\w .:-]/g, "").slice(0, 40) || "passkey";
 		const c: Credential = { id: b64u(credId), spki: b64u(spki), alg, created: new Date().toISOString(), label, fingerprint: fingerprint(spki) };
