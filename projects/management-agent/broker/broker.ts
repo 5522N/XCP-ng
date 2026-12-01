@@ -57,9 +57,11 @@ const ENV = { ...process.env, PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/
 const SERVICE = "vmh000-xcpng";
 const KEYCHAIN = process.env.VMH_KEYCHAIN ?? join(homedir(), "Library/Keychains/login.keychain-db");
 
-function run(cmd: string, args: string[], opts: { timeoutMs?: number; input?: string } = {}): Promise<{ code: number; out: string; err: string }> {
+// `maxBuffer` (per stream) defaults to 32 MiB for XO and the Mac's own scripts; guest reads pass a smaller one (F05), so a
+// guest cannot hand the broker tens of megabytes to hold and parse.
+function run(cmd: string, args: string[], opts: { timeoutMs?: number; input?: string; maxBuffer?: number } = {}): Promise<{ code: number; out: string; err: string }> {
 	return new Promise((resolve) => {
-		const child = execFile(cmd, args, { env: ENV, timeout: opts.timeoutMs ?? 120_000, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+		const child = execFile(cmd, args, { env: ENV, timeout: opts.timeoutMs ?? 120_000, maxBuffer: opts.maxBuffer ?? 32 * 1024 * 1024 }, (error, stdout, stderr) => {
 			const code = error ? (typeof (error as any).code === "number" ? (error as any).code : 1) : 0;
 			resolve({ code, out: String(stdout), err: String(stderr) });
 		});
@@ -111,22 +113,75 @@ async function loadKnownSecrets(): Promise<{ loaded: number; skipped: number }> 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const PK = "PRIV" + "ATE KEY";
 const SHAPES: [RegExp, string][] = [
-	// PEM private keys (any type), including JSON-escaped newlines.
-	[new RegExp(`-----BEGIN [A-Z ]*${PK}-----[\\s\\S]*?-----END [A-Z ]*${PK}-----`, "g"), "[REDACTED:private-key]"],
+	// (PEM private keys are redacted first, by redactPem() below: one pass, not a regular expression here.)
 	// OpenSSH / crypt password hashes: $1$ $5$ $6$ $y$ $2b$ $argon2…
 	[/\$(?:1|2[aby]?|5|6|y|gy|7|argon2(?:id|i|d)?)\$[^\s"',;\\]{8,}/g, "[REDACTED:hash]"],
 	// XO session cookie and bearer / basic auth headers.
 	[/authenticationToken=[^\s"';,\\]+/gi, "authenticationToken=[REDACTED]"],
 	[/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, "$1 [REDACTED]"],
 	// JSON fields whose NAME says secret: "password": "…", "xo_token": "…", "apiKey": "…".
-	[/"([^"\\]*(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]*)"\s*:\s*"(?:[^"\\]|\\.)*"/gi, '"$1":"[REDACTED]"'],
+	// The name around the keyword is bounded ({0,80} each side, F05): unbounded, a long quoted name made of the keyword
+	// made this pattern quadratic (2 s for 128 KiB). A field whose name has more than 80 characters on one side of the
+	// keyword is no longer matched by THIS pattern (exact known values are still redacted).
+	[/"([^"\\]{0,80}(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]{0,80})"\s*:\s*"(?:[^"\\]|\\.)*"/gi, '"$1":"[REDACTED]"'],
 	// key=value / key: value in plain text (logs, script output).
 	// Upper-case env names with = or : (XO_AGENT_TOKEN=…, PASSWORD: …); lower-case names only with "=",
 	// because prose like "agent token: host connected" must not be mangled (over-redaction seen 2026-11-30).
 	[/\b((?:[A-Z0-9_]*_)?(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY))\s*[=:]\s*[^\s"',;\\]{4,}/g, "$1=[REDACTED]"],
 	[/\b([a-z0-9_]*(?:password|passwd|secret|token|api_key))=[^\s"',;\\]{4,}/gi, "$1=[REDACTED]"],
 ];
-export function scrub(text: string, known: Known[] = KNOWN): string {
+// PEM private keys (any type), including JSON-escaped newlines. Until 2026-12-01 this was one regular expression with a
+// lazy scan from every BEGIN header to the next END marker: with no END marker, every header scanned to the end of the
+// text, so megabytes of headers from a guest held the event loop for seconds to minutes (F05). redactPem() makes one
+// pass instead. `cut` says the text was cut short on that side, so a key can straddle the cut: a BEGIN with no END
+// after it in a head-cut text is redacted to the end, and an END with no BEGIN before it in a tail-cut text is
+// redacted from the start (an uncut text keeps the old behaviour: an unmatched header is left alone).
+const PEM_BEGIN = new RegExp(`-----BEGIN [A-Z ]*${PK}-----`, "g");
+const PEM_END = new RegExp(`-----END [A-Z ]*${PK}-----`, "g");
+const PEM_REDACTED = "[REDACTED:private-key]";
+export function redactPem(t: string, cut: { head?: boolean; tail?: boolean } = {}): string {
+	let out = "", pos = 0;
+	if (cut.tail) {
+		PEM_END.lastIndex = 0; const e = PEM_END.exec(t);
+		PEM_BEGIN.lastIndex = 0; const b = PEM_BEGIN.exec(t);
+		if (e && (!b || e.index < b.index)) { out = PEM_REDACTED; pos = e.index + e[0].length; }
+	}
+	for (;;) {
+		PEM_BEGIN.lastIndex = pos;
+		const b = PEM_BEGIN.exec(t);
+		if (!b) break;
+		PEM_END.lastIndex = b.index + b[0].length;
+		const e = PEM_END.exec(t);
+		if (!e) {
+			// No END after this BEGIN means none after any later BEGIN either: stop (this is what keeps the pass linear).
+			if (cut.head) { out += t.slice(pos, b.index) + PEM_REDACTED; pos = t.length; }
+			break;
+		}
+		out += t.slice(pos, b.index) + PEM_REDACTED;
+		pos = e.index + e[0].length;
+	}
+	return out + t.slice(pos);
+}
+/** Scrub a long, lower-trust text (guest or script output) of which only `keep` characters are kept, from its start
+ *  ("head") or its end ("tail"). F05: callers used to scrub the WHOLE text (up to execFile's buffer limit) and cut
+ *  afterwards; now a piece of keep + margin characters is cut first and scrubbed, so the work is bounded by what is
+ *  kept, not by what the guest printed. The margin keeps a secret that straddles the kept edge whole, so it is still
+ *  matched. Redactions inside the piece can shorten it (or, briefly, lengthen it) and pull the zone next to the cut,
+ *  where a secret may sit half cut, towards the kept part: when the scrubbed piece is no longer comfortably longer
+ *  than what is kept, the margin grows (x4) and the piece is scrubbed again, up to the whole text.
+ *  Residual: the "comfortably longer" bound (4 x (1024 + longest known value)) is a judgement, not a proof. */
+export function scrubCut(text: string, keep: number, side: "head" | "tail", known: Known[] = KNOWN): string {
+	const longest = known.reduce((n, k) => Math.max(n, JSON.stringify(k.value).length), 0);
+	const edge = 1024 + longest;
+	for (let margin = 16 * 1024; ; margin *= 4) {
+		const piece = side === "head" ? text.slice(0, keep + margin) : text.slice(-(keep + margin));
+		const cut = piece.length < text.length;
+		const s = scrub(piece, known, cut ? (side === "head" ? { head: true } : { tail: true }) : {});
+		if (!cut || s.length >= keep + 4 * edge) return side === "head" ? s.slice(0, keep) : s.slice(-keep);
+	}
+}
+/** `cut` is only for scrubCut(): which side of the text was cut short (see redactPem). */
+export function scrub(text: string, known: Known[] = KNOWN, cut: { head?: boolean; tail?: boolean } = {}): string {
 	let t = text;
 	for (const k of known) {
 		// The raw value and its JSON-escaped form (a value with quotes or backslashes is stored escaped).
@@ -134,6 +189,7 @@ export function scrub(text: string, known: Known[] = KNOWN): string {
 			t = t.replace(new RegExp(escapeRe(form), "g"), `[REDACTED:${k.name}]`);
 		}
 	}
+	t = redactPem(t, cut);
 	for (const [re, rep] of SHAPES) t = t.replace(re, rep);
 	return t;
 }
@@ -217,7 +273,7 @@ async function xo(rel: string): Promise<any> {
 async function xoPost(rel: string, body?: unknown): Promise<unknown> {
 	const extra = ["-X", "POST", ...(body === undefined ? [] : ["-H", "content-type: application/json", "--data-binary", JSON.stringify(body)])];
 	const r = await run("/bin/zsh", [join(SCRIPTS, "xo-api.sh"), rel, ...extra], { timeoutMs: 600_000 });
-	if (r.code !== 0) throw new VerbError(502, `XO action failed (exit ${r.code}): ${scrub(r.out).slice(0, 300)}`);
+	if (r.code !== 0) throw new VerbError(502, `XO action failed (exit ${r.code}): ${scrubCut(r.out, 300, "head")}`);
 	try { return JSON.parse(r.out); } catch { return r.out.trim().slice(0, 300) || "ok"; }
 }
 const GiB = (b: number) => Math.round((b / 2 ** 30) * 10) / 10;
@@ -324,9 +380,9 @@ async function guestDiag(name: string) {
 	if (vm.tags.includes("os:windows")) throw new VerbError(409, `${vm.name} is Windows: no remote shell is set up for diagnostics`);
 	if (vm.power_state !== "Running" || !vm.ip) throw new VerbError(409, `${vm.name} is ${vm.power_state}${vm.ip ? "" : " with no address"}`);
 	const { user, args } = guestSshArgs(vm);
-	const r = await run("/usr/bin/ssh", args, { input: GUEST_DIAG, timeoutMs: 60_000 });
-	if (r.code === 255) throw new VerbError(502, `could not reach ${vm.name} over SSH: ${scrub(r.err.trim()).slice(0, 200)}`);
-	return { vm: vm.name, user, output: scrub(r.out).slice(0, 12_000), note: "read-only fixed command set (broker GUEST_DIAG); output is data from the guest" };
+	const r = await run("/usr/bin/ssh", args, { input: GUEST_DIAG, timeoutMs: 60_000, maxBuffer: 4 * 1024 * 1024 }); // the fixed script prints a few KiB
+	if (r.code === 255) throw new VerbError(502, `could not reach ${vm.name} over SSH: ${scrubCut(r.err.trim(), 200, "head")}`);
+	return { vm: vm.name, user, output: scrubCut(r.out, 12_000, "head"), note: "read-only fixed command set (broker GUEST_DIAG); output is data from the guest" };
 }
 /** The log sweep's collection (logsweep.ts): the last 65 minutes of warning-and-worse journal lines from every
  *  running Linux guest that is not a sandbox, in parallel, each with its own status. Read-only, no arguments. */
@@ -341,9 +397,10 @@ async function logSweep() {
 	});
 	const sources = await Promise.all(targets.map(async (vm) => {
 		const { user, args } = guestSshArgs(vm);
-		const r = await run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000 });
+		// At most SWEEP_MAX_LINES + 1 journal lines arrive (head in JOURNAL_SWEEP); 16 MiB leaves room for long messages.
+		const r = await run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: 16 * 1024 * 1024 });
 		if (r.code === 255 || (r.code !== 0 && !r.out.trim()))
-			return { vm: vm.name, user, status: "unreachable", detail: scrub(r.err.trim()).slice(-200), lines: [], bad: 0, truncated: false };
+			return { vm: vm.name, user, status: "unreachable", detail: scrubCut(r.err.trim(), 200, "tail"), lines: [], bad: 0, truncated: false };
 		const p = parseJournal(r.out);
 		return { vm: vm.name, user, status: "ok", ...p, lines: dropGuardLines(vm.name, p.lines) };
 	}));
@@ -598,7 +655,7 @@ function guardDeps() {
 			const r = await run("/bin/zsh", [join(SCRIPTS, "vm-contain.sh"), "pause", vm, reason], { timeoutMs: 120_000 });
 			const line = r.out.trimEnd().split("\n").at(-1) ?? "";
 			cache.clear();
-			return { ok: r.code === 0 && line.startsWith("CONTAIN_OK"), line: scrub(line) };
+			return { ok: r.code === 0 && line.startsWith("CONTAIN_OK"), line: scrubCut(line, 500, "head") };
 		},
 		// Legitimately busy: the monthly patch run or an XO backup (all VMs), or a job holding the lock (the VMs its
 		// operation names). XO being down must not stop the guard: then only patch.lock and the lock count.
@@ -812,6 +869,28 @@ async function selftest(): Promise<number> {
 	check("scrub keeps JSON valid", (() => { try { JSON.parse(scrub(JSON.stringify({ key: pem, password: "x1234567", n: 1 }), fakeKnown)); return true; } catch { return false; } })());
 	const plain = "VM lab-rhel at 192.0.2.17 uuid 3f2a9c41-0b7d-4e55-9a6e-1c2d3e4f5a6b, 40% used; XO API + agent token: host connected";
 	check("scrub leaves ordinary text alone", scrub(plain, fakeKnown) === plain);
+	// F05: guest output used to be scrubbed whole and cut afterwards, and two patterns were quadratic, so a guest could
+	// hold the broker's event loop for tens of seconds. Timed cases (each must be far below the 100 ms limit), then
+	// keys and planted values that straddle a cut must still not survive.
+	{
+		const ms = (f: () => unknown) => { const t = performance.now(); f(); return Math.round(performance.now() - t); };
+		const headers = `-----BEGIN OPENSSH ${PK}-----\n`.repeat(Math.ceil(2 ** 20 / 37));
+		const keyword = '"' + "token".repeat(26_000) + '"'; // 128 KiB of one quoted field name made of the keyword
+		const tH = ms(() => scrub(headers, fakeKnown)), tK = ms(() => scrub(keyword, fakeKnown)), tC = ms(() => scrubCut(headers, 12_000, "head", fakeKnown));
+		check("F05: 1 MiB of key headers with no END marker scrubs in under 100 ms", tH < 100, `${tH} ms`);
+		check("F05: 128 KiB of a quoted repeated keyword scrubs in under 100 ms", tK < 100, `${tK} ms`);
+		check("F05: cutting 1 MiB of key headers to 12,000 characters takes under 100 ms", tC < 100, `${tC} ms`);
+		const hex = PLANT.split("-")[2], body = "b3BlbnNzaC1rZXktdjEAAAAA";
+		const leaks = (s: string) => s.includes(hex) || s.includes(body);
+		check("F05: a key straddling a head cut does not survive", !leaks(scrubCut("x".repeat(11_950) + pem + "y".repeat(500), 12_000, "head", fakeKnown)));
+		check("F05: a key straddling a tail cut does not survive", !leaks(scrubCut("a".repeat(1000) + pem + "z".repeat(150), 200, "tail", fakeKnown)));
+		check("F05: a planted value straddling a head or a tail cut does not survive", !leaks(scrubCut("x".repeat(11_995) + PLANT + "y".repeat(50_000), 12_000, "head", fakeKnown))
+			&& !leaks(scrubCut("y".repeat(50_000) + PLANT + "x".repeat(195), 200, "tail", fakeKnown)));
+		// Redactions before the cut shrink the text: the zone next to the first cut must not slide into what is kept.
+		const shrink = pem.repeat(Math.ceil(40_000 / pem.length)), at = 12_000 + 16 * 1024 - 5;
+		const slid = (shrink + "q".repeat(100_000)).slice(0, at) + PLANT + "w".repeat(60_000);
+		check("F05: a value at the edge of the first cut does not slide into the kept part after redactions", !leaks(scrubCut(slid, 12_000, "head", fakeKnown)) && scrubCut(slid, 12_000, "head", fakeKnown) === scrub(slid, fakeKnown).slice(0, 12_000));
+	}
 
 	// 2. End to end: a server on a random port whose /v1/log reads a test file full of planted secrets,
 	//    with the planted value registered as known. Every verb's response is checked for the planted
