@@ -17,7 +17,8 @@ globalThis.fetch = (async (url: string) => {
 	const verb = String(url).replace(/^.*\/v1\//, "");
 	return Object.hasOwn(replies, verb) ? new Response(JSON.stringify(replies[verb]), { status: 200 }) : new Response(JSON.stringify({ error: "not found" }), { status: 404 });
 }) as unknown as typeof fetch;
-const deps: any = { broker: { url: "http://broker.invalid", token: "t" }, ollamaUrl: "http://llm.invalid/v1", modelId: "m", dbFile: "/nonexistent", statSize: () => undefined, logAlerts: false, log: () => {} };
+// startedAt an hour ago: the agent is not in its first minutes after a start (REVIEW-3), unless a test says otherwise.
+const deps: any = { broker: { url: "http://broker.invalid", token: "t" }, ollamaUrl: "http://llm.invalid/v1", modelId: "m", dbFile: "/nonexistent", statSize: () => undefined, logAlerts: false, log: () => {}, startedAt: Date.now() - 3600_000 };
 
 // F03: the feed-text choke point (every event text and status summary goes through feedText before the commit).
 check("F03: feedText shows controls as visible escapes and makes one line; ordinary text unchanged",
@@ -97,6 +98,19 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	check("E053: the 'self' duty is not ok and alerts once when a sibling duty is overdue",
 		!!taskDef && selfStatus.ok === false && /OVERDUE: health/.test(selfStatus.summary) && feed.items.some((i: any) => i.level === "alert" && /duty health is overdue/.test(i.text))
 		&& JSON.stringify(committed?.checkpoint?.state?.overdue) === JSON.stringify(["health"]), JSON.stringify({ selfStatus, items: feed.items, cp: committed?.checkpoint }));
+
+	// REVIEW-3: right after an agent (re)start, siblings that fell due during the downtime may not have committed their
+	// new `next` yet when 'self' reads the table: no verdict (and no alert) in the first 10 minutes after start.
+	const fresh = createDuties({ ...deps, startedAt: Date.now() - 60_000 }, () => {});
+	const freshDef: any = (fresh.extension as any).tasks?.[0]?.definition;
+	const feed2: any = { items: [], status: structuredClone(feed.status) };
+	feed2.status.self = { last: "x", ok: true, summary: "", next: nowIso(-60_000) };
+	let committed2: any = null;
+	const runtime2 = { snapshot: async () => deepFreeze(structuredClone(feed2)), commit: async (fn: any) => { committed2 = await fn({ doc: async () => feed2 }); } };
+	await freshDef.phases.run({ input: { duty: "self" }, state: { checkpoint: deepFreeze({ phase: "run", state: { down: [], overdue: [] } }) } }, runtime2, {});
+	check("REVIEW-3 (E053): no overdue verdict in the first minutes after the agent started (no false alert at a restart)",
+		feed2.status.self.ok === true && !/OVERDUE/.test(feed2.status.self.summary) && !feed2.items.some((i: any) => /overdue/.test(i.text)) && JSON.stringify(committed2?.checkpoint?.state?.overdue) === "[]",
+		JSON.stringify({ s: feed2.status.self, items: feed2.items }));
 }
 
 // E009: the log sweep is scheduled from the START of its run, so a slow sweep does not eat the 5 minutes of overlap

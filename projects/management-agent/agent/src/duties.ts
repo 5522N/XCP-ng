@@ -43,7 +43,10 @@ export function feedText(s: string): string { return printableLine(scrubShapes(s
 type Event = { level: FeedItem["level"]; text: string };
 type Result = { ok: boolean; summary: string; events: Event[]; state: any };
 type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
-	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean; log: (m: string) => void };
+	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean; log: (m: string) => void;
+	/** when the agent process started (default: when this module was loaded); tests set it (REVIEW-3) */ startedAt?: number };
+/** When this module was loaded, i.e. when the agent process started. */
+const AGENT_STARTED = Date.now();
 /** quiet: the duty's events go to the Watch feed only (the broker already notified, e.g. the guard). */
 /** fromStart: the next run is `every` after this run STARTED, not after it ended (the log sweep, E009). */
 type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; fromStart?: boolean; check: (prev: any, d: Deps) => Promise<Result> };
@@ -296,7 +299,10 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 						// When 'self' is itself late (the agent or the Mac was away), every sibling is late for the same reason
 						// and due at once: keep the previous verdict and judge again at the next run.
 						const selfLate = !!status.self && Date.now() - Date.parse(status.self.next) > 10 * MIN;
-						const overdue: string[] = selfLate ? (cp.state?.overdue ?? []) : overdueDuties(status, Date.now());
+						// REVIEW-3: in the first 10 minutes after the agent started, siblings that fell due during a short
+						// downtime may not have committed their new `next` yet: no verdict either (keep the previous one).
+						const justStarted = Date.now() - (deps.startedAt ?? AGENT_STARTED) < 10 * MIN;
+						const overdue: string[] = selfLate || justStarted ? (cp.state?.overdue ?? []) : overdueDuties(status, Date.now());
 						res = { ...res, ok: res.ok && !overdue.length, summary: res.summary + (overdue.length ? `; OVERDUE: ${overdue.join(", ")}` : ""),
 							state: { ...(res.state ?? {}), overdue },
 							events: [...res.events, ...diff(cp.state?.overdue, overdue, (n) => `duty ${n} is overdue: its next run is more than one interval in the past (restarting the agent creates an ended duty task again)`, (n) => `duty ${n} runs on time again`)] };
