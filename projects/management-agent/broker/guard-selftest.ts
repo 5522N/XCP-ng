@@ -389,6 +389,43 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		check("guard F10: after a release, the VM's earlier storage writes are not blamed on another VM (G3)", xPaused && xReleased && yF.length === 0 && !contained.includes("lab-y"),
 			JSON.stringify({ xPaused, xReleased, contained, yF: yF.map((f) => [f.rule, f.action]) }));
 		gwText = "";
+		// Further checks of behaviour added in this fix pass.
+		// F10: a failed pause is no longer retried once the owner sets the scope back to observe.
+		rmSync(join(dir, "guard-state.json")); contained = []; cState = "sandbox,contained|paused"; invHasD = true; txD = 0;
+		cfg({ sandboxes: "act", others: "observe", act_from: {} });
+		now = (T0 + 7000) * 1000; gwText = probeC(T0 + 6990);
+		let tries = 0;
+		g = createGuard({ ...deps2, contain: async () => { tries++; return { ok: false, line: "CONTAIN_FAILED test" }; } });
+		await g.tick();
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		now += 30_000; await g.tick(); now += 30_000; await g.tick();
+		check("guard F10: a failed pause is not retried once the scope is set back to observe", tries === 1, `contain calls ${tries}`);
+		// F10: a continuing alert finding raised to observe counts one would-act, once.
+		rmSync(join(dir, "guard-state.json")); gwText = ""; invHasD = false; txD = 0;
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		now = (T0 + 8000) * 1000;
+		g = createGuard(deps2);
+		for (let i = 0; i < 5; i++) { txD = i * 30 * 80 * 2 ** 20; now += 30_000; await g.tick(); }
+		invHasD = true;
+		for (let i = 5; i < 10; i++) { txD = i * 30 * 80 * 2 ** 20; now += 30_000; await g.tick(); }
+		const sObs = g.status() as any;
+		check("guard F10: an alert finding raised to observe counts one would-act finding, once", sObs.would_act.others === 1 && sObs.findings.filter((f: any) => f.vm === "lab-d").length === 1 && /would pause/.test(sObs.findings.find((f: any) => f.vm === "lab-d").action), JSON.stringify({ wa: sObs.would_act, f: sObs.findings.map((f: any) => [f.vm, f.mode, f.action]) }));
+		// E097: the duplicate name is reported once from the loop, not every tick.
+		rmSync(join(dir, "guard-state.json")); notes = []; txD = 0;
+		g = createGuard({ ...deps, dom0: async (s: string) => s.includes("vm-list") ? fullDom0(s) : (await fullDom0(s)).replace("DOM|lan-vm 3", "DOM|xo 3") });
+		for (let i = 0; i < 3; i++) { now += 30_000; await g.tick(); }
+		check("guard: a duplicate domain name is reported once from the loop and shown in the status", notes.filter((n) => /two domains/.test(n)).length === 1 && JSON.stringify((g.status() as any).duplicate_names) === '["xo"]', JSON.stringify({ notes, d: (g.status() as any).duplicate_names }));
+		// E027: a guard.json that parses but holds a value guard-ctl.sh would never write is not used either.
+		rmSync(join(dir, "guard-state.json")); notes = [];
+		cfg({ sandboxes: "act", others: "observe", act_from: {} });
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		writeFileSync(join(dir, "guard.json"), JSON.stringify({ ...DEFAULT_CONFIG, sandboxes: "Act", act_from: {} }));
+		now += 30_000; await g.tick();
+		const sInv = g.status() as any;
+		check("guard: a guard.json with a mode other than observe/act is refused and the last good settings stay", sInv.config.sandboxes === "act" && /not observe or act/.test(String(sInv.config_error)), JSON.stringify({ m: sInv.config.sandboxes, e: sInv.config_error }));
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		gwText = "";
 		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
 		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
 		// findings keep their values and meaning.
