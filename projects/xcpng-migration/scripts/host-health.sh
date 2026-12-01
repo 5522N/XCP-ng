@@ -10,6 +10,9 @@
 #   7. power state of the guests named in SITE_GUESTS (informational: they do not auto-start)
 #   8. Local storage SR below 85% used, and the XO backup disk (/mnt/xo-backups on the xo VM, on the same
 #      array since 2026-11-29) mounted and below 85% used
+#   9. the nightly dom0 configuration backup (host/vmh000-config-backup.sh) is fresh: the newest pool-db dump on
+#      /mnt/sdbackup is younger than 36 h, at least 1 KiB and passes gzip -t (E108, 2026-12-01; that script reports
+#      failures only to dom0's syslog). Like every check here, a FAIL stops the monthly patch preflight.
 # Exit code = number of FAILs.
 set -u
 here=${0:A:h}
@@ -19,7 +22,7 @@ SSH=(ssh -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/vmh000_xcpng_ed25519 ro
 fails=0
 check() { if [[ $2 == PASS ]]; then echo "PASS  $1: $3"; else echo "FAIL  $1: $3"; fails=$((fails+1)); fi; }
 
-out=$("${SSH[@]}" 'h=$(xe host-list --minimal); echo "$(xe host-param-get uuid=$h param-name=name-label) enabled=$(xe host-param-get uuid=$h param-name=enabled)"; echo "--sr"; xe pbd-list sr-uuid=$(xe sr-list name-label="Local storage" --minimal) params=currently-attached --minimal; echo "--mnt"; mountpoint -q /mnt/sdbackup && echo mounted || echo NOT; echo "--wc"; ssacli ctrl slot=4 show detail | grep "Drive Write Cache"; echo "--mgmt"; p=$(xe pif-list management=true --minimal); echo "$(xe pif-param-get uuid=$p param-name=device) $(xe pif-param-get uuid=$p param-name=IP)"; echo "--vms"; for v in xo '"$SITE_GUESTS"'; do echo "$v=$(xe vm-list name-label=$v params=power-state --minimal)"; done; echo "--srpct"; S=$(xe sr-list name-label="Local storage" --minimal); echo $(( $(xe sr-param-get uuid=$S param-name=physical-utilisation) * 100 / $(xe sr-param-get uuid=$S param-name=physical-size) )); echo "--uptime"; uptime -s' 2>&1)
+out=$("${SSH[@]}" 'h=$(xe host-list --minimal); echo "$(xe host-param-get uuid=$h param-name=name-label) enabled=$(xe host-param-get uuid=$h param-name=enabled)"; echo "--sr"; xe pbd-list sr-uuid=$(xe sr-list name-label="Local storage" --minimal) params=currently-attached --minimal; echo "--mnt"; mountpoint -q /mnt/sdbackup && echo mounted || echo NOT; echo "--wc"; ssacli ctrl slot=4 show detail | grep "Drive Write Cache"; echo "--mgmt"; p=$(xe pif-list management=true --minimal); echo "$(xe pif-param-get uuid=$p param-name=device) $(xe pif-param-get uuid=$p param-name=IP)"; echo "--vms"; for v in xo '"$SITE_GUESTS"'; do echo "$v=$(xe vm-list name-label=$v params=power-state --minimal)"; done; echo "--srpct"; S=$(xe sr-list name-label="Local storage" --minimal); echo $(( $(xe sr-param-get uuid=$S param-name=physical-utilisation) * 100 / $(xe sr-param-get uuid=$S param-name=physical-size) )); echo "--pooldb"; f=$(ls -1t /mnt/sdbackup/pool-db/pool-db-*.xml.gz 2>/dev/null | head -1); [ -n "$f" ] && echo "$(( $(date +%s) - $(stat -c %Y "$f") )) $(stat -c %s "$f") $(gzip -t "$f" 2>/dev/null && echo gzip-ok || echo gzip-damaged)"; echo "--uptime"; uptime -s' 2>&1)
 # E035: ssh's own exit status is taken BEFORE the banner filter (a pipeline's status is grep's), and "reachable" needs
 # status 0 AND the uptime section: an ssh error message is output too, so non-empty output proved nothing.
 rc=$?
@@ -38,6 +41,11 @@ vms=$(sect vms)
 st=$(zsh $here/xo-api.sh 'servers?fields=status' 2>/dev/null | jq -r '.[0].status' 2>/dev/null)
 [[ $st == connected ]] && check "XO API + agent token" PASS "host connected" || check "XO API + agent token" FAIL "status '${st:-no answer}'"
 srp=$(sect srpct); [[ $srp == <-> ]] && (( srp < 85 )) && check "Local storage space" PASS "${srp}% used" || check "Local storage space" FAIL "${srp:-?}% used"
+# The pool-db section sits before --uptime on purpose: sect() drops the last line of its range.
+pdb=$(sect pooldb); read -r pdb_age pdb_size pdb_gz <<< "$pdb"
+[[ $pdb_age == <-> && $pdb_size == <-> && $pdb_gz == gzip-ok ]] && (( pdb_age < 129600 && pdb_size >= 1024 )) &&
+  check "SD config backup" PASS "newest pool-db dump $(( pdb_age / 3600 )) h old, $pdb_size bytes" ||
+  check "SD config backup" FAIL "${pdb:-no pool-db dump on /mnt/sdbackup} (want age in s under 129600, size at least 1024, gzip-ok)"
 bk=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -i ~/.ssh/vmh000_xcpng_ed25519 xoadmin@$SITE_XO 'findmnt -n /mnt/xo-backups >/dev/null && df --output=pcent /mnt/xo-backups | tail -1 | tr -dc 0-9' 2>/dev/null)
 [[ $bk == <-> ]] && (( bk < 85 )) && check "XO backup disk" PASS "/mnt/xo-backups ${bk}% used" || check "XO backup disk" FAIL "${bk:-not mounted} (want mounted, below 85%)"
 echo "INFO  guests: $(print -r -- "$vms" | grep -v '^xo=' | tr '\n' ' ')"
