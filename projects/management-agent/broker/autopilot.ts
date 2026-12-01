@@ -124,11 +124,24 @@ export function createAutopilot(d: AutopilotDeps) {
 	const save = () => writeFileSync(stFile, JSON.stringify(st, null, 1), { mode: 0o600 });
 	const cfg = (): RemediationConfig => read<RemediationConfig>(d.configFile, { keep_running: {}, services: {}, start_grace_min: 10, reboot_after_min: 15, snapshot_max_age_days: 14, patch_retry_hours: [10, 20] });
 	let running = false;
+	/** The switch (E023). A file that exists but cannot be read (autopilot-ctl.sh rewrites it in place, so a read can
+	 *  meet it empty or half-written; or a crash damaged it) does NOT fall back to the default ON: the last value read
+	 *  successfully is kept, and with none read since the broker started it counts as OFF (acting is the risky side).
+	 *  A missing file is the first start's default ON (the file is created above), or the last value read. */
+	let lastSwitch: boolean | undefined;
+	function switchState(): { on: boolean; unreadable: boolean } {
+		if (!existsSync(swFile)) return { on: lastSwitch ?? true, unreadable: false };
+		try {
+			const j = JSON.parse(readFileSync(swFile, "utf8"));
+			if (typeof j?.enabled === "boolean") { lastSwitch = j.enabled; return { on: j.enabled, unreadable: false }; }
+		} catch { /* unreadable: below */ }
+		return { on: lastSwitch ?? false, unreadable: true };
+	}
 	const day = (t: number) => new Date(t).toISOString().slice(0, 10), month = (t: number) => new Date(t).toISOString().slice(0, 7);
 
 	/** May runbook `rb` run on `target` now? (switch, breaker, limit, already running) */
 	function allowed(rb: Rb, target: string): string | undefined {
-		if (!read(swFile, { enabled: true }).enabled) return "the autopilot is switched off";
+		if (!switchState().on) return "the autopilot is switched off";
 		const key = `${rb}:${target}`;
 		if (st.running[key]) return "already running";
 		if ((st.breaker[key] ?? 0) >= 2) return "stopped after 2 failures in a row (circuit breaker): needs the owner";
@@ -197,6 +210,8 @@ export function createAutopilot(d: AutopilotDeps) {
 		if (running) return; running = true;
 		try {
 			await settle();
+			const sw = switchState();
+			if (sw.unreadable) await once("switch-unreadable", `the switch file autopilot.json cannot be read: treated as ${sw.on ? "ON (the last value read)" : "OFF"} until it reads again (autopilot-ctl.sh on|off rewrites it)`);
 			// Breaker resets requested by the owner on the Mac (autopilot-ctl.sh reset writes this file).
 			const resetFile = join(d.stateDir, "autopilot-reset.json");
 			if (existsSync(resetFile)) {
@@ -292,7 +307,7 @@ export function createAutopilot(d: AutopilotDeps) {
 	}
 	let errors = 0;
 	function status() {
-		return { enabled: read(swFile, { enabled: true }).enabled, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
+		return { enabled: switchState().on, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
 			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse() };
 	}
 	return { tick, status, start: (ms = 60_000) => { tick().catch(() => {}); return setInterval(() => { tick().catch(() => {}); }, ms).unref(); } };

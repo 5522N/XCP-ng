@@ -168,6 +168,18 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		check("autopilot patch: a log without a result line, or with a broken one, names nothing", failedVmsFromPatchLog(plog.split("\n").slice(0, 2).join("\n")).length === 0
 			&& failedVmsFromPatchLog("=== x result {broken}").length === 0 && failedVmsFromPatchLog('=== x result {"failed":"lab"}').length === 0);
 
+		// E023: a switch file that cannot be read (caught half-written by autopilot-ctl.sh, or damaged) never means ON:
+		// the last value read is kept, and with none read yet the autopilot does nothing.
+		host = { a: { power: "halted" } }; up = {};
+		writeFileSync(join(dir, "autopilot.json"), JSON.stringify({ enabled: false }));
+		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000;
+		writeFileSync(join(dir, "autopilot.json"), '{"enab'); await ap.tick();
+		check("autopilot: an unreadable switch file keeps the last value read (off stays off)", plans.length === 0 && (ap.status() as any).enabled === false, verbs().join());
+		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
+		check("autopilot: an unreadable switch file with no earlier reading counts as off", plans.length === 0, verbs().join());
+		writeFileSync(join(dir, "autopilot.json"), JSON.stringify({ enabled: true })); now += 60_000; await ap.tick();
+		check("autopilot: once the switch file reads again, ON works", verbs().join() === "rb_start:a", verbs().join());
+
 		// switch off: nothing runs.
 		writeFileSync(join(dir, "autopilot.json"), JSON.stringify({ enabled: false }));
 		host = { a: { power: "halted" } }; ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
