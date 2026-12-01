@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""log-append-test.py: tests for log-append.py, run against temporary files only (never the real LOG.md).
+
+Usage: /usr/bin/python3 -I projects/xcpng-migration/scripts/log-append-test.py
+Each test runs log-append.py the way its callers do (a separate /usr/bin/python3 -I process, the entry on stdin)
+and reads the result back with entries(), a Python copy of the broker's recentEntries() (broker.ts), so a test
+fails if the log would read differently to the broker, the console and the model.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SCRIPT = os.path.join(HERE, "log-append.py")
+PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
+
+SEED = "# Test log\n\n## 2026-12-01\n\n**10:00 First entry** (test): one line.\n"
+
+
+def entries(text):
+    """The broker's recentEntries(text, all) in Python: [(day, entry text)] for every dated paragraph."""
+    out, day, in_ref, block = [], None, False, []
+
+    def flush():
+        nonlocal block
+        if block and not in_ref:
+            out.append((day, "\n".join(block)))
+        block = []
+
+    for line in text.split("\n"):
+        if line.startswith("## "):
+            flush(); day = line[3:].strip(); in_ref = False; continue
+        if line.startswith("### "):
+            flush(); in_ref = True; continue
+        if line.startswith("# "):
+            flush(); continue
+        if line.strip() == "":
+            flush(); continue
+        block.append(line)
+    flush()
+    dated = [e for e in out if e[0] is not None]
+    return dated if dated else out
+
+
+def append(path, day, entry, wrapper=None):
+    """Run log-append.py as its callers do; wrapper (Python code) may patch os before the script runs."""
+    if wrapper is None:
+        cmd = [PY, "-I", SCRIPT, path, day]
+    else:
+        code = wrapper + "\nimport runpy, sys\nsys.argv = [sys.argv[1]] + sys.argv[2:]\nrunpy.run_path(sys.argv[0], run_name='__main__')\n"
+        cmd = [PY, "-I", "-c", code, SCRIPT, path, day]
+    return subprocess.run(cmd, input=entry, text=True, capture_output=True)
+
+
+class LogAppendTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory(prefix="log-append-test-")
+        self.log = os.path.join(self.dir.name, "LOG.md")
+        with open(self.log, "w", encoding="utf-8") as f:
+            f.write(SEED)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def read(self):
+        with open(self.log, encoding="utf-8") as f:
+            return f.read()
+
+    # --- the normal case: unchanged behaviour ---------------------------------------------------------
+    def test_one_line_entry_lands_under_its_day(self):
+        r = append(self.log, "2026-12-01", "**10:05 Second entry** (test): text.\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(entries(self.read()), [("2026-12-01", "**10:00 First entry** (test): one line."),
+                                                ("2026-12-01", "**10:05 Second entry** (test): text.")])
+
+    def test_new_day_heading_is_added_at_the_end(self):
+        append(self.log, "2026-12-02", "**09:00 Next day** (test): text.")
+        self.assertEqual([d for d, _ in entries(self.read())], ["2026-12-01", "2026-12-02"])
+
+    # --- F07: one call is one entry, whatever the text holds -----------------------------------------
+    def test_F07_report_payload_adds_exactly_one_entry_and_no_day(self):
+        payload = "**10:15 Plan denied** `p-x`: Start lab-a (a\n\n## 2099-01-01\n\n**00:00 X** y). Nothing was changed."
+        r = append(self.log, "2026-12-01", payload)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = entries(self.read())
+        self.assertEqual(len(got), 2, got)
+        self.assertNotIn("2099-01-01", [d for d, _ in got])
+        self.assertNotIn("\n## 2099", self.read())
+        self.assertTrue(got[-1][1].startswith("**10:15 Plan denied**"), got[-1])
+
+    def test_F07_other_line_breaks_and_controls_are_flattened(self):
+        # \r, vertical tab, form feed, NEL and the Unicode line/paragraph separators all end a line for some reader.
+        payload = "**10:20 A** a\r\r## 2099-01-02\x0b\x0c**00:00 B** b\x85c\u2028d\u2029\x00e\tf"
+        append(self.log, "2026-12-01", payload)
+        text = self.read()
+        got = entries(text)
+        self.assertEqual(len(got), 2, got)
+        self.assertEqual(got[-1][1].count("\n"), 0)
+        for ch in "\r\x0b\x0c\x85\u2028\u2029\x00\t":
+            self.assertNotIn(ch, text)
+
+    def test_F07_an_entry_that_starts_like_a_heading_is_not_a_heading(self):
+        append(self.log, "2026-12-01", "## 2099-01-03")
+        append(self.log, "2026-12-01", "   ### reference")
+        append(self.log, "2026-12-01", "# title")
+        got = entries(self.read())
+        self.assertEqual([d for d, _ in got], ["2026-12-01"] * 4, got)
+
+    def test_F07_an_empty_entry_is_refused_and_the_file_is_unchanged(self):
+        before = self.read()
+        r = append(self.log, "2026-12-01", "\n \r\n\t\n")
+        self.assertEqual(r.returncode, 2)
+        self.assertEqual(self.read(), before)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
