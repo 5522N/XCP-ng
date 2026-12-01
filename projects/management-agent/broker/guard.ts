@@ -334,8 +334,10 @@ export function createGuard(d: GuardDeps) {
 			try { copyFileSync(stFile, keep); } catch {}
 			st.stateLost = when;
 			const text = `guard-state.json could not be read (${String(e?.message ?? e).slice(0, 120)}); a copy was kept as ${basename(keep)}. The guard starts a new record: the would-act findings and observed time of the observe period so far are lost, and the 24 h of observing before a switch to act start again.`;
-			d.logmd(`Guard state unreadable** (PHASE8.md 8c): ${text}`).catch(() => {});
-			d.notify("vmh000 guard", text.slice(0, 240)).catch(() => {});
+			// Not awaited (we are in the constructor); wrapped so that even a dependency that throws synchronously or
+			// returns no promise can never stop the guard from being created on this very path.
+			Promise.resolve().then(() => d.logmd(`Guard state unreadable** (PHASE8.md 8c): ${text}`)).catch(() => {});
+			Promise.resolve().then(() => d.notify("vmh000 guard", text.slice(0, 240))).catch(() => {});
 		}
 	}
 	const minObserve = d.minObserveTicks ?? MIN_OBSERVE_TICKS;
