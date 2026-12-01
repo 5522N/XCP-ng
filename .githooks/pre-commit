@@ -239,15 +239,19 @@ def check_document(path: str, text: str, site: list[tuple[str, re.Pattern]], fin
         findings.extend(dict.fromkeys(found))
 
 
+SCISSORS = re.compile(r"# -{24} >8 -{24}")   # git's cut line for `commit -v` (default comment character)
+
+
 def check_message(text: str, site: list[tuple[str, re.Pattern]], findings: list[str]) -> None:
-    """--message: a commit message is checked as a document (finding E045). Comment lines and everything below
-    git's scissors line (the diff that `git commit -v` shows) are dropped first, as git drops them."""
+    """--message: a commit message is checked as a document (finding E045). Only the text below git's exact
+    scissors line (the diff that `git commit -v` shows) is dropped. "#" lines are checked like any other line
+    (review finding 2): git KEEPS them with `commit -m`, cleanup=verbatim or another core.commentChar, and git's
+    own template comments hold no addresses."""
     keep: list[str] = []
     for line in text.splitlines():
-        if line.startswith("#") and ">8" in line:
+        if SCISSORS.fullmatch(line):
             break
-        if not line.startswith("#"):
-            keep.append(line)
+        keep.append(line)
     check_document("commit message", "\n".join(keep), site, findings)
 
 
@@ -432,6 +436,8 @@ def selftest() -> int:
         ("E045 address in a commit message", f"Fix: reach {other} first\n", True),
         ("E045 site prefix in a commit message", f"Sandboxes moved to {sbx}.2.x\n", True),
         ("E045 guest name in a commit message allowed", "lab-a: patch fix\n", False),
+        ("REVIEW-2 a '#' line that git keeps (commit -m) is checked", f"Title\n\n#42 reach {other} first\n", True),
+        ("REVIEW-2 a '#' line with >8 is not the scissors line", f"Fix\n# note >8\n{other}\n", True),
         ("E045 commit message comments and -v diff ignored",
          "Tidy\n# Please enter the commit message\n# ------------------------ >8 ------------------------\n"
          f"+host = '{other}'\n", False),
