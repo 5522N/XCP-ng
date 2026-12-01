@@ -18,9 +18,9 @@
 //            BROKER_LOG_FILE (override the LOG.md the /v1/log verb reads; used by the self-test)
 //
 // No npm dependencies: node:http, node:child_process, node:crypto only (Node 24+ runs this .ts directly).
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -218,23 +218,54 @@ const PATCH_LOCK = join(STATE_DIR, "patch.lock");
 type LockInfo = { holder: string; op: string; pid: number; since: string };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === "EPERM"; } };
 
-export function lockStatus(dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean } {
+type LockJudgement = { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean; raw?: string | null; ino?: number };
+/** The lock as judged, plus what a takeover needs to recognise the same lock again: the raw owner.json text (null when
+ *  there is none) and the directory's inode. Internal: /v1/lock gets lockStatus() without those two. */
+function lockJudge(dir: string, patchLock: string, ps: () => string | null): LockJudgement {
 	const patch_run = patchLockHeld(patchLock, ps);
 	if (!existsSync(dir)) return { held: patch_run, patch_run };
-	let info: LockInfo | undefined;
-	try { info = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8")); } catch {}
-	const age = Date.now() - statSync(dir).mtimeMs;
+	let info: LockInfo | undefined, raw: string | null = null;
+	try { raw = readFileSync(join(dir, "owner.json"), "utf8"); info = JSON.parse(raw); } catch {}
+	const st = statSync(dir);
+	const age = Date.now() - st.mtimeMs;
 	const stale = age > 6 * 3600_000 || (info !== undefined && !alive(info.pid));
-	return { held: !stale || patch_run, info, stale, patch_run };
+	return { held: !stale || patch_run, info, stale, patch_run, raw, ino: st.ino };
+}
+export function lockStatus(dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean } {
+	const { raw: _raw, ino: _ino, ...shown } = lockJudge(dir, patchLock, ps);
+	return shown;
+}
+/** Take over a lock that `judged` (from lockJudge) found stale; true when this caller now holds the empty directory.
+ *  E093: the takeover was "remove, then create", so two parties that had both judged the lock stale could each remove
+ *  the other's fresh lock and both go ahead. Now (the same rule as scripts/with-ops-lock.sh): rename the directory aside
+ *  to a unique name (only one party's rename can move it), check that the moved copy is still the lock that was judged
+ *  stale (same owner.json text, same directory inode: the inode tells a fresh bare directory from an old bare one),
+ *  and only then remove it and create the lock. If the copy is someone else's fresh lock, put it back and give up.
+ *  Residual: while a wrong copy is aside, the lock path is briefly free; if a third party creates the lock in that
+ *  moment, the copy is not put back (it is left beside the lock, and the caller gives up). */
+export function lockTakeover(dir: string, judged: { raw?: string | null; ino?: number }): boolean {
+	const aside = `${dir}.stale-${process.pid}-${randomBytes(4).toString("hex")}`;
+	try { renameSync(dir, aside); } catch { return false; } // gone already, or another party moved it first
+	let same = false;
+	try {
+		let raw: string | null = null;
+		try { raw = readFileSync(join(aside, "owner.json"), "utf8"); } catch {}
+		same = statSync(aside).ino === judged.ino && raw === (judged.raw ?? null);
+	} catch {}
+	if (!same) {
+		try { if (!existsSync(dir)) renameSync(aside, dir); } catch {}
+		return false;
+	}
+	rmSync(aside, { recursive: true, force: true });
+	try { mkdirSync(dir); return true; } catch { return false; }
 }
 export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { ok: boolean; reason?: string } {
 	mkdirSync(join(dir, ".."), { recursive: true });
 	if (patchLockHeld(patchLock, ps)) return { ok: false, reason: "the monthly patch run is in progress" };
 	try { mkdirSync(dir); } catch {
-		const s = lockStatus(dir, patchLock, ps);
+		const s = lockJudge(dir, patchLock, ps);
 		if (!s.stale) return { ok: false, reason: `held by ${s.info?.holder ?? "unknown"} for ${s.info?.op ?? "?"} since ${s.info?.since ?? "?"}` };
-		rmSync(dir, { recursive: true, force: true });
-		try { mkdirSync(dir); } catch { return { ok: false, reason: "lost a race for a stale lock" }; }
+		if (!lockTakeover(dir, s)) return { ok: false, reason: "lost a race for a stale lock" };
 	}
 	writeFileSync(join(dir, "owner.json"), JSON.stringify({ holder, op, pid: process.pid, since: new Date().toISOString() }));
 	// Set, then check again: patch-monthly.sh takes patch.lock and THEN looks at ops.lock, so with both
@@ -1067,6 +1098,33 @@ async function selftest(): Promise<number> {
 	check("lock: second holder refused", !lockAcquire("selftest-b", "test", ld, pl).ok);
 	check("lock: status shows the holder", lockStatus(ld, pl).info?.holder === "selftest-a");
 	check("lock: only the holder releases", !lockRelease("selftest-b", ld) && lockRelease("selftest-a", ld));
+	{
+		// E093: a stale-lock takeover must take over only the lock it judged stale. Two parties that both judged it stale
+		// used to remove each other's fresh lock (remove, then create) and both go ahead.
+		const dead = spawnSync("/usr/bin/true").pid as number; // a pid that has just ended
+		const record = (holder: string, pid: number) => writeFileSync(join(ld, "owner.json"), JSON.stringify({ holder, op: "test", pid, since: new Date().toISOString() }));
+		mkdirSync(ld); record("crashed", dead);
+		const judged = lockJudge(ld, pl, () => "");
+		// Party A takes the stale lock over first...
+		rmSync(ld, { recursive: true, force: true }); mkdirSync(ld); record("party-a", process.pid);
+		// ...then party B, holding the same old judgement, tries.
+		const bWon = lockTakeover(ld, judged);
+		const after = (() => { try { return JSON.parse(readFileSync(join(ld, "owner.json"), "utf8")).holder; } catch { return "none"; } })();
+		check("E093: a takeover based on an old judgement does not remove the lock another party just took", judged.stale === true && !bWon && after === "party-a", `B ${bWon ? "won" : "refused"}, holder now ${after}`);
+		// The same with no owner record on either side: an old bare directory judged stale, replaced by a fresh bare one.
+		rmSync(ld, { recursive: true, force: true }); mkdirSync(ld);
+		const old7h = new Date(Date.now() - 7 * 3600_000); utimesSync(ld, old7h, old7h);
+		const judgedBare = lockJudge(ld, pl, () => "");
+		rmSync(ld, { recursive: true, force: true }); mkdirSync(ld);
+		const bareWon = lockTakeover(ld, judgedBare);
+		check("E093: a fresh lock without an owner record is not taken over on an old bare lock's judgement", judgedBare.stale === true && !bareWon && existsSync(ld), bareWon ? "taken" : "kept");
+		// And the ordinary case still works: a stale lock is taken over, leaving nothing behind beside it.
+		rmSync(ld, { recursive: true, force: true }); mkdirSync(ld); record("crashed", dead);
+		const won = lockAcquire("selftest-e", "test", ld, pl, () => "");
+		const leftovers = readdirSync(dir).filter((f) => f.startsWith("ops.lock."));
+		check("E093: a stale lock is taken over and nothing is left beside it", won.ok && lockStatus(ld, pl, () => "").info?.holder === "selftest-e" && leftovers.length === 0, `${won.ok ? "taken" : won.reason}, ${leftovers.length} left`);
+		lockRelease("selftest-e", ld);
+	}
 	mkdirSync(pl);
 	check("lock: refused while the patch run holds patch.lock", !lockAcquire("selftest-c", "test", ld, pl).ok);
 	// patch.lock is held only while its run lives (patch-lock.ts): a killed run or a restart must not block for hours.
