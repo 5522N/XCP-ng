@@ -389,7 +389,17 @@ export function createAutopilot(d: AutopilotDeps) {
 					// service (every 5 min)
 					const units = (c.services[v.name] ?? []).filter((u) => /^[A-Za-z0-9@._-]{1,80}$/.test(u));
 					if (units.length && serviceDue) {
-						for (const u of await d.failedUnits(v, units).catch(() => [] as string[]))
+						// H08 (broker E006): a check that fails (SSH refused, the guest busy) is not "no failed units". It
+						// used to be mapped to [] silently, so an allow-listed unit that had failed was never restarted and
+						// nobody knew. Now nothing is restarted on a failed check (as before), but the failure is kept per VM
+						// in the status (service_check_errors) and noted once a day; the next good check clears it.
+						let failedNow: string[] = [];
+						try { failedNow = await d.failedUnits(v, units); delete svcErrors[v.name]; }
+						catch (e: any) {
+							svcErrors[v.name] = { at: new Date(t).toISOString(), error: String(e?.message ?? e).slice(0, 200) };
+							await once(`svc-check:${v.name}`, `the service check of ${v.name} failed (${svcErrors[v.name].error}): its allow-listed units are not checked or restarted until it works again`);
+						}
+						for (const u of failedNow)
 							if (units.includes(u)) await run("service", `${v.name}/${u}`, "rb_service", { vm: v.name, unit: u }, `Restart ${u} on ${v.name} (failed)`, "unit failed, on the allow-list");
 					}
 				}
@@ -475,10 +485,12 @@ export function createAutopilot(d: AutopilotDeps) {
 	let errors = 0, resetUnreadable = 0, switchUnreadable = 0;
 	// H03: shown in status(): when the last tick ended, the last tick error, and a state save that is failing now.
 	let lastRun: string | undefined, lastError: string | undefined, saveError: string | undefined;
+	// H08: the VMs whose last service check failed, and why (cleared by the next good check). In memory only.
+	const svcErrors: Record<string, { at: string; error: string }> = {};
 	function status() {
 		return { enabled: switchState().on, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
 			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse(),
-			last_run: lastRun, errors, last_error: lastError, save_error: saveError, config_error: cfgError, state_lost: stateLost };
+			last_run: lastRun, errors, last_error: lastError, save_error: saveError, config_error: cfgError, state_lost: stateLost, service_check_errors: svcErrors };
 	}
 	// A rejected tick is logged (H03: it used to be discarded without a trace); the count is in status().errors.
 	const go = () => { tick().catch((e: any) => console.error(`autopilot: tick failed: ${String(e?.message ?? e).slice(0, 300)}`)); };

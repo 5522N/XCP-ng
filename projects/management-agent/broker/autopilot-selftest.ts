@@ -381,6 +381,28 @@ async function secondWaveChecks(check: (name: string, ok: boolean, detail?: stri
 			} finally { rmSync(dir2, { recursive: true, force: true }); }
 		} finally { rmSync(dir, { recursive: true, force: true }); }
 	}
+	// H08 (broker E006): a service check that fails (SSH refused, the guest down) used to read as "no failed units", so a
+	// failed unit on the allow-list was silently never restarted. Now the failure is shown per VM in the status and
+	// noted once a day; a later successful check clears it. Nothing is restarted on a failed check.
+	{
+		const dir = scratch("h08");
+		try {
+			cfg(dir, { keep_running: { a: { probe: 22 } }, services: { a: ["nginx.service"] } });
+			let t = NOW, fail = true, restarts = 0;
+			const { ap, seen } = mini(dir, { now: () => t,
+				failedUnits: async () => { if (fail) throw new Error("service check failed (exit 255): ssh: connect to host port 22: Connection refused"); return [] as string[]; },
+				runPlan: async () => { restarts++; return { id: "p-x", status: "executing" }; } });
+			await ap.tick().catch(() => {});
+			const s1 = JSON.parse(JSON.stringify(ap.status())) as any; // a snapshot: status() hands out live objects
+			t += 6 * 60_000; await ap.tick().catch(() => {});
+			const told = seen.logs.filter((l) => /service check/.test(l)).length;
+			fail = false; t += 6 * 60_000; await ap.tick().catch(() => {});
+			const s3 = ap.status() as any;
+			check("H08: a failed service check is shown in the status and noted once a day; nothing is restarted; a good check clears it",
+				typeof s1.service_check_errors?.a?.error === "string" && told === 1 && restarts === 0 && s3.service_check_errors?.a === undefined,
+				JSON.stringify({ s1: s1.service_check_errors, told, restarts, s3: s3.service_check_errors }));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
 	// H02 part 3: remediation.json that cannot be read or has the wrong shape no longer becomes the built-in defaults
 	// silently: the last good settings stay in force (none read yet: the defaults, which keep nothing running), the
 	// status shows config_error, and three bad cycles in a row are reported once.
