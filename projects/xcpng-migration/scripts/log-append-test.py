@@ -159,6 +159,25 @@ class LogAppendTest(unittest.TestCase):
         self.assertEqual(self.read(), before)
         self.assertEqual(sorted(os.listdir(self.dir.name)), ["LOG.md"])
 
+    def test_REVIEW2_a_stalled_lock_holder_delays_a_writer_10_s_at_most(self):
+        # Another process holds the lock and never lets go (SIGSTOP, hung I/O): the writer must not wait for ever,
+        # because the broker awaits it on the containment path. After about 10 s it writes without the lock.
+        import fcntl
+        import time
+        with open(self.log, encoding="utf-8") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            t0 = time.monotonic()
+            try:
+                r = subprocess.run([PY, "-I", SCRIPT, self.log, "2026-12-01"], input="**12:20 Stalled** (test): text.",
+                                   text=True, capture_output=True, timeout=30)
+            except subprocess.TimeoutExpired:
+                self.fail("log-append.py was still waiting for the lock after 30 s")
+            took = time.monotonic() - t0
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(took, 20)
+        self.assertIn("without the lock", r.stderr)
+        self.assertIn(("2026-12-01", "**12:20 Stalled** (test): text."), entries(self.read()))
+
     def test_E019_rename_refused_falls_back_to_writing_in_place(self):
         # Some sandboxes refuse a rename over an existing file (EPERM): the entry must still be written.
         r = append(self.log, "2026-12-01", "**12:10 Fallback** (test): text.",

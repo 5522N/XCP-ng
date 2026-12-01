@@ -24,6 +24,7 @@ import re
 import stat
 import sys
 import tempfile
+import time
 
 # Line breaks some reader honours besides LF (Python's splitlines, universal-newline reads, Markdown viewers): made LF.
 OTHER_BREAKS = re.compile(r"\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
@@ -45,7 +46,7 @@ if not entry:
     sys.exit(2)
 
 
-def open_locked(target):
+def open_locked(target, wait=10.0):
     """Open the log and hold an exclusive flock on it; return the open file (closing it releases the lock).
 
     Every writer (the broker's logmd, patch-monthly.sh, guard-ctl.sh, autopilot-ctl.sh, the manual command) goes
@@ -53,10 +54,25 @@ def open_locked(target):
     The lock sits on the log file itself, not on a sidecar file, so no new file appears next to LOG.md. Because a
     writer REPLACES the file (below), a process that waited on the old file's lock re-checks that the path still
     names the file it locked, and starts again on the new one if not.
+
+    The wait is bounded (review finding 2): the broker awaits this script, also on the containment path, so a
+    stalled lock holder (stopped, hung I/O) must not stall it. After `wait` seconds without the lock the entry is
+    written anyway, unlocked, as before E019 (a lost update is possible then; a lost or late entry is worse), and a
+    warning goes to stderr.
     """
+    deadline = time.monotonic() + wait
     while True:
         f = open(target, encoding="utf-8")
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        while True:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    print(f"log-append.py: {target} stayed locked for {wait:.0f} s (a stalled writer?); "
+                          "writing without the lock", file=sys.stderr)
+                    return f
+                time.sleep(0.05)
         try:
             now = os.stat(target)
         except FileNotFoundError:
