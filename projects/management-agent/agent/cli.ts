@@ -133,7 +133,15 @@ async function main(args: string[]) {
 		// Ask for a one-time login code (valid 2 min) and open the console in the default browser. The code
 		// is put on the `open` command line briefly; it is single-use and expires, unlike the API token.
 		const j = await call("POST", "/api/ui/login-code");
-		execFileSync("/usr/bin/open", [`${URL_BASE}${j.url}`]);
+		// H06: the path comes from the server and is appended to URL_BASE, so only a path of the agent's own origin is
+		// opened: it must start with "/" and not "//", and the joined URL must still have URL_BASE's origin. A value such
+		// as "@203.0.113.5/" would otherwise make the browser go to another host (userinfo), ".example.org/" would extend
+		// the host name when AGENT_URL has no port. Refused: one line on stderr, exit 1, no browser.
+		const target = typeof j.url === "string" && j.url.startsWith("/") && !j.url.startsWith("//") ? `${URL_BASE}${j.url}` : undefined;
+		let sameOrigin = false;
+		try { sameOrigin = target !== undefined && new URL(target).origin === new URL(URL_BASE).origin; } catch { sameOrigin = false; }
+		if (!sameOrigin) { err(oneLine(`the agent sent a console address that is not a path on ${URL_BASE} (${String(j.url).slice(0, 80)}); nothing was opened`)); process.exit(1); }
+		execFileSync("/usr/bin/open", [target!]);
 		out(oneLine(`opened ${URL_BASE}/ in the browser (one-time code, valid ${j.expires_in_s} s)`));
 	} else if (cmd === "sub") {
 		const id = valid("submission id", args.shift(), SUBMISSION_RE, "digits"), wait = count("--wait", opt("wait", "0"));
