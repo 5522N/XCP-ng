@@ -31,6 +31,11 @@ const GW = SITE.agw;                         // agent-gw on the LAN (site.conf, 
 const DIR = "/tmp/sbx";                       // tmpfs: the private key never reaches the volume
 const KNOWN = "/data/ssh/known_hosts";        // sandbox host keys (by alias), kept across restarts
 const OUT_MAX = 16_000;                       // characters of output kept (the tail)
+/** A sandbox address: <sandbox prefix>.N.x, built from site.conf's SITE_SBX_PREFIX (the same value as the ssh config's
+ *  Host pattern in setup()), never typed in: a literal here once disagreed with the configured value in principle and
+ *  put a site value into tracked code in an escaped form the pre-commit hook could not see. The prefix's dots are
+ *  escaped, so they match only a dot. */
+const SBX_ADDR = new RegExp(`^${SITE.sbxPrefix.replaceAll(".", "\\.")}\\.\\d{1,3}\\.\\d{1,3}$`);
 
 /** Write the key, the gateway's host key and the ssh config. Returns undefined when no key is configured. */
 function setup(log: (m: string) => void): { key: string; config: string } | undefined {
@@ -57,9 +62,26 @@ function setup(log: (m: string) => void): { key: string; config: string } | unde
 	return { key, config };
 }
 
-export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, ownerOf: OwnerOf) {
-	const ssh = setup(log);
+/** Test seams for tests/sandbox-test.ts. Production (main.ts) passes none, so every default is the real thing: setup()'s
+ *  files, the known_hosts file on the volume, pi-env over ssh, and trust on first use through scanHostKey. A test passes
+ *  fakes here so it never writes under /tmp/sbx or /data and never starts a real ssh. */
+export interface SandboxDeps {
+	/** the key and ssh config paths, instead of the files setup() writes */
+	ssh?: { key: string; config: string };
+	/** the sandbox known_hosts file (default KNOWN) */
+	knownHosts?: string;
+	/** builds the execution environment for one sandbox (default: pi-env's daemon over ssh) */
+	newEnv?: (target: SshTarget, name: string) => RemoteExecutionEnv;
+	/** trusts a new sandbox's host key on first use (default: scanHostKey + acceptHostKey, logged) */
+	trust?: (sb: any) => Promise<void>;
+}
+
+export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, ownerOf: OwnerOf, deps: SandboxDeps = {}) {
+	const ssh = deps.ssh ?? setup(log);
 	log(ssh ? "sandbox: key and jump route ready" : "sandbox: no sandbox key mounted; sandbox_exec is unavailable");
+	const known = deps.knownHosts ?? KNOWN;
+	const newEnv = deps.newEnv ?? ((target: SshTarget, name: string) =>
+		new RemoteExecutionEnv({ connection: sshConnection(target).connection, id: `pi-env:${name}`, cwd: "/home/ops" }));
 	const envs = new Map<string, RemoteExecutionEnv>(); // one environment per sandbox VM (by uuid)
 
 	async function envFor(name: string, owner: string, signal?: AbortSignal): Promise<{ env: RemoteExecutionEnv; sb: any }> {
@@ -69,18 +91,18 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		// would hide names better, but the list is the owner's own anyway; the refusal says why).
 		if (sb.owner !== owner && owner !== ADMIN) throw new Error(`sandbox ${name} belongs to ${sb.owner ?? "no owner"}, not ${owner}: a conversation works only in its own owner's sandboxes`);
 		if (sb.power_state !== "Running") throw new Error(`sandbox ${name} is ${sb.power_state}`);
-		if (!/^10\.77\.\d{1,3}\.\d{1,3}$/.test(String(sb.ip ?? ""))) throw new Error(`sandbox ${name} has no sandbox-network address yet (${sb.ip ?? "none"})`);
+		if (!SBX_ADDR.test(String(sb.ip ?? ""))) throw new Error(`sandbox ${name} has no sandbox-network address yet (${sb.ip ?? "none"})`);
 		// The address is the guest's own report: connect only when the broker confirmed (from XAPI) that the VM is on
 		// its owner's network and the address is inside that network's subnet.
 		if (sb.ip_ok !== true) throw new Error(`sandbox ${name} reports ${sb.ip}, which is not inside its owner's subnet ${sb.subnet ?? "(unknown)"}; not connecting`);
-		const target: SshTarget = { host: sb.ip, user: "ops", identityFile: ssh.key, configFile: ssh.config, knownHostsFile: KNOWN, hostKeyAlias: `sbx-${sb.uuid}` };
+		const target: SshTarget = { host: sb.ip, user: "ops", identityFile: ssh.key, configFile: ssh.config, knownHostsFile: known, hostKeyAlias: `sbx-${sb.uuid}` };
 		// First use of this VM: trust its host key now (logged). Known already: ssh checks it strictly, so a CHANGED
 		// key fails the connection and is never accepted here.
 		const alias = `sbx-${sb.uuid}`;
-		if (!(existsSync(KNOWN) && readFileSync(KNOWN, "utf8").split("\n").some((l) => l.startsWith(`${alias} `)))) await trust({ ...sb, target });
+		if (!(existsSync(known) && readFileSync(known, "utf8").split("\n").some((l) => l.startsWith(`${alias} `)))) await (deps.trust ?? trust)({ ...sb, target });
 		let env = envs.get(sb.uuid);
 		if (!env) {
-			env = new RemoteExecutionEnv({ connection: sshConnection(target).connection, id: `pi-env:${name}`, cwd: "/home/ops" });
+			env = newEnv(target, name);
 			envs.set(sb.uuid, env);
 		}
 		return { env, sb: { ...sb, target } };
