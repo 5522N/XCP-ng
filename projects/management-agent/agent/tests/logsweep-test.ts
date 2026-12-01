@@ -193,5 +193,16 @@ await j((async (u: string, init: any) => { sentUrl = u; sentBody = JSON.parse(in
 check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperature 0",
 	sentUrl === "http://x:1/api/chat" && sentBody.think === false && sentBody.options.temperature === 0 && sentBody.format.required.length === 2 && sentBody.stream === false, sentUrl);
 
+// H18 (broker E094): a read the broker cut off at its time or output limit (status "incomplete") answered, so it is not
+// called UNREACHABLE in the summary; an unreachable VM still is. The duty stays not ok either way.
+{
+	const inc: any = { at: "2026-11-30T21:05:00Z", window_min: 65, skipped: [], sources: [
+		{ vm: "lab-a", status: "incomplete", incomplete: "time limit", detail: "read cut off by the time limit", lines: [], truncated: true },
+		{ vm: "lab-b", status: "unreachable", detail: "Connection timed out", lines: [] }] };
+	const ri = await runSweep(inc, null, async (gs) => gs.map(() => "watch" as Judged), { model: "m1", alerts: false, now: Date.parse("2026-11-30T21:05:00Z") });
+	check("H18: a read cut off by a limit is named as such, not UNREACHABLE; an unreachable VM still is; the duty is not ok",
+		/READ CUT OFF: lab-a/.test(ri.summary) && /UNREACHABLE: lab-b/.test(ri.summary) && !/UNREACHABLE:[^;]*lab-a/.test(ri.summary) && !ri.ok, ri.summary);
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);
