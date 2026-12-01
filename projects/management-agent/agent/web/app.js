@@ -62,7 +62,8 @@ function md(src) {
 }
 
 // ---- conversations and the live stream -----------------------------------------------------------
-const state = { conv: localStorage.getItem("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0 };
+// newConvPoll: the interval that waits for a new conversation to exist (see the #new-conv handler); at most one runs.
+const state = { conv: localStorage.getItem("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConvPoll: 0 };
 
 async function loadConversations() {
 	const map = await api("/api/conversations");
@@ -112,6 +113,7 @@ function renderLive(live) {
 }
 
 function openConversation(name) {
+	clearInterval(state.newConvPoll); // opening any conversation ends the wait for a new one (E021)
 	state.conv = name; localStorage.setItem("vmh-conv", name);
 	state.seen.clear(); state.lastId = 0;
 	$("#transcript").replaceChildren(); $("#conv-title").textContent = name;
@@ -403,7 +405,17 @@ $("#new-conv").addEventListener("submit", async (ev) => {
 	state.conv = name; localStorage.setItem("vmh-conv", name); state.seen.clear(); state.lastId = 0; state.stream?.close();
 	$("#transcript").replaceChildren(h("div", { class: "hint", text: `New conversation "${name}": it is created when you send the first message.` }));
 	$("#conv-title").textContent = name; $("#prompt").focus();
-	const unsub = setInterval(async () => { const map = await api("/api/conversations").catch(() => ({})); if (Object.hasOwn(map, name)) { clearInterval(unsub); if (state.conv === name) openConversation(name); } }, 1500);
+	// Poll until the first message has created the conversation, then attach its stream. Only one poller runs, and it
+	// stops as soon as the owner is no longer on this new conversation (another new name, or any conversation
+	// opened), so abandoned names are not polled for the life of the tab (E021). No try limit: the owner may take
+	// a while to write the first message, and this poller is what attaches the stream when they send it.
+	clearInterval(state.newConvPoll);
+	const unsub = setInterval(async () => {
+		if (state.conv !== name) { clearInterval(unsub); return; }
+		const map = await api("/api/conversations").catch(() => ({}));
+		if (Object.hasOwn(map, name)) { clearInterval(unsub); if (state.conv === name) openConversation(name); }
+	}, 1500);
+	state.newConvPoll = unsub;
 });
 $("#new-conv-name").addEventListener("input", (ev) => ev.target.setCustomValidity(""));
 $$(".tabs .nav-item").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));
