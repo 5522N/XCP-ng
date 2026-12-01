@@ -396,7 +396,10 @@ async function renderWatch() {
 }
 
 const RENDER = { map: renderMap, host: renderHost, backups: renderBackups, log: renderLog, watch: renderWatch };
-let tab = localStorage.getItem("vmh-tab") ?? "map";
+// A stored name that is not a tab (an old version's tab, or an inherited name such as "constructor") would leave
+// $("#tab-…") null and break the panel on every load until the storage entry is removed: fall back to the map (E083).
+const storedTab = localStorage.getItem("vmh-tab");
+let tab = storedTab !== null && Object.hasOwn(RENDER, storedTab) ? storedTab : "map";
 function showTab(name) {
 	tab = name; localStorage.setItem("vmh-tab", name);
 	$$(".tabs .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
