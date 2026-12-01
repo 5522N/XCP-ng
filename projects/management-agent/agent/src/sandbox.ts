@@ -65,6 +65,18 @@ function setup(log: (m: string) => void): { key: string; config: string } | unde
 /** Test seams for tests/sandbox-test.ts. Production (main.ts) passes none, so every default is the real thing: setup()'s
  *  files, the known_hosts file on the volume, pi-env over ssh, and trust on first use through scanHostKey. A test passes
  *  fakes here so it never writes under /tmp/sbx or /data and never starts a real ssh. */
+/** `p`, or a rejection as soon as `signal` aborts (`p` itself goes on: a host-key scan cannot be aborted). A late
+ *  rejection of `p` is caught here, so an abandoned step can never become an unhandled rejection that ends the agent. */
+function untilStopped<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
+	p.catch(() => {});
+	if (signal.aborted) return Promise.reject(signal.reason ?? new Error("aborted"));
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason ?? new Error("aborted"));
+		signal.addEventListener("abort", onAbort, { once: true });
+		p.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+	});
+}
+
 export interface SandboxDeps {
 	/** the key and ssh config paths, instead of the files setup() writes */
 	ssh?: { key: string; config: string };
@@ -141,13 +153,33 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		execute: async (a: any, api: any, context: any) => {
 			const owner = await ownerOf(api?.conversationId);
 			if (!owner) return { output: [{ type: "text" as const, text: "Refused: this conversation has no owner name usable for sandboxes." }], isError: true };
+			// The stated limit (timeout_s) bounds the WHOLE call, not only the command: the broker look-up, a first-use
+			// host-key scan (which has no abort of its own and which the sandbox can hold for pi-env's 60 s), the daemon
+			// start and the command. The harness's own abort still ends it at any time.
+			const limitS = a.timeout_s ?? 120;
+			const started = Date.now();
+			const harness = [context?.abortSignal, api?.signal].filter((s): s is AbortSignal => s instanceof AbortSignal);
+			const deadline = AbortSignal.timeout(limitS * 1000);
+			const stop = AbortSignal.any([...harness, deadline]);
+			const timedOut = (what: string) => ({ output: [{ type: "text" as const, text: `sandbox ${a.sandbox}: timed out after ${limitS} s ${what}` }], isError: true });
 			let got: { env: RemoteExecutionEnv; sb: any };
-			try { got = await envFor(a.sandbox, owner, api?.signal); }
-			catch (e: any) { return { output: [{ type: "text" as const, text: scrubShapes(`Refused or unavailable: ${String(e?.message ?? e).slice(0, 400)}`) }], isError: true }; }
+			try { got = await untilStopped(envFor(a.sandbox, owner, stop), stop); }
+			catch (e: any) {
+				if (deadline.aborted) return timedOut("before the command started (broker look-up, host key or connection)");
+				return { output: [{ type: "text" as const, text: scrubShapes(`Refused or unavailable: ${String(e?.message ?? e).slice(0, 400)}`) }], isError: true };
+			}
 			const { env, sb } = got;
+			// pi-env's exec takes its time limit in SECONDS (it multiplies by 1000 for its own timer and for the daemon's
+			// timeoutMs); this once passed milliseconds, so the default 120 s was really about 33 hours. Whole seconds,
+			// because the daemon reads timeoutMs as an integer; what the steps above used is taken off.
+			const left = Math.floor(limitS - (Date.now() - started) / 1000);
+			if (left < 1) return timedOut("before the command started (broker look-up, host key or connection)");
+			// Backstop: should pi-env's own timer not end the call, this abort does, one second after the stated limit
+			// (pi-env then settles an unanswered request within its one-second abort grace).
+			const backstop = AbortSignal.timeout((limitS + 1) * 1000 - (Date.now() - started));
 			let out = "";
-			const run = () => env.exec(a.command, { cwd: a.cwd ?? "/home/ops", timeout: (a.timeout_s ?? 120) * 1000,
-				onOutput: (t: string) => { out = (out + t).slice(-OUT_MAX * 2); } }, context);
+			const run = () => env.exec(a.command, { cwd: a.cwd ?? "/home/ops", timeout: left,
+				onOutput: (t: string) => { out = (out + t).slice(-OUT_MAX * 2); } }, { ...context, abortSignal: AbortSignal.any([...harness, backstop]) });
 			let r: any;
 			try { r = await run(); }
 			catch (e: any) { return { output: [{ type: "text" as const, text: scrubShapes(`could not reach sandbox ${a.sandbox}: ${String(e?.message ?? e).slice(0, 400)}`) }], isError: true }; }

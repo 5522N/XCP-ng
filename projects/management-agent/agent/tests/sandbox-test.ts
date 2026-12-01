@@ -74,6 +74,54 @@ const text = (r: any) => String(r?.output?.[0]?.text ?? "");
 	broker["lab-a"] = sandbox();
 }
 
+// 2. F14: the time limit reaches pi-env in SECONDS (its unit), and the whole call (broker look-up, first-use trust,
+//    start and command) ends near timeout_s even when the sandbox withholds every answer.
+/** pi-env's real RemoteExecutionEnv over a fake connection whose daemon never answers an exec (it records the request). */
+function silentDaemonEnv(seen: any[]) {
+	const connection: any = {
+		info: async () => ({ protocol: 1, os: "linux", arch: "x86_64", home: "/home/ops", cwd: "/home/ops" }),
+		request: (op: string, json: any, opts: any) => { seen.push({ op, json }); return new Promise((_res, rej) => {
+			opts?.signal?.addEventListener("abort", () => rej(new RemoteError({ code: "aborted", message: "aborted" })), { once: true }); }); },
+		close: () => {},
+	};
+	return new RemoteExecutionEnv({ connection, id: "pi-env:lab-a", cwd: "/home/ops" });
+}
+/** Await `p` for at most `ms`: whether it settled, its value and how long it took. */
+async function within(p: Promise<any>, ms: number) {
+	const t0 = Date.now(); let timer: any;
+	const r = await Promise.race([p.then((v) => ({ done: true, v })), new Promise<any>((res) => { timer = setTimeout(() => res({ done: false }), ms); })]);
+	clearTimeout(timer);
+	return { ...r, ms: Date.now() - t0 };
+}
+{
+	const seen: any[] = [];
+	const t = tools(undefined, { newEnv: () => silentDaemonEnv(seen) });
+	const ac = new AbortController();
+	const p = t.run({ sandbox: "lab-a", command: "sleep 1000" }, { abortSignal: ac.signal });
+	await new Promise((r) => setTimeout(r, 200));
+	const sent = seen.find((s) => s.op === "exec")?.json?.timeoutMs;
+	check("time limit: the default 120 s reaches the daemon as 120000 ms (pi-env takes seconds)", sent === 120_000, `daemon got timeoutMs=${sent}`);
+	ac.abort(); await within(p, 3000);
+
+	const seen1: any[] = [];
+	const t1 = tools(undefined, { newEnv: () => silentDaemonEnv(seen1) });
+	const ac1 = new AbortController();
+	const r1 = await within(t1.run({ sandbox: "lab-a", command: "sleep 1000", timeout_s: 1 }, { abortSignal: ac1.signal }), 3500);
+	check("time limit: timeout_s 1 against a daemon that never answers ends as an error within timeout_s + 2 s",
+		r1.done && r1.v?.isError === true && r1.ms <= 3000 && /timed out|timeout/.test(text(r1.v)), r1.done ? `${r1.ms} ms: ${text(r1.v)}` : "still pending after 3.5 s");
+	ac1.abort(); // releases a call that ran on (red run only)
+
+	// First use of a sandbox (host key not known yet) whose host-key scan never ends: still bounded by timeout_s.
+	broker["lab-b"] = sandbox({ name: "lab-b", uuid: "99999999-2222-4333-8444-555555555555", ip: "10.99.3.8" });
+	const t2 = tools(undefined, { trust: () => new Promise(() => {}) });
+	const ac2 = new AbortController();
+	const r2 = await within(t2.run({ sandbox: "lab-b", command: "true", timeout_s: 1 }, { abortSignal: ac2.signal }), 3500);
+	check("time limit: a first-use host-key step that never ends is cut at timeout_s too",
+		r2.done && r2.v?.isError === true && r2.ms <= 3000 && /timed out/.test(text(r2.v)), r2.done ? `${r2.ms} ms: ${text(r2.v)}` : "still pending after 3.5 s");
+	ac2.abort();
+	delete broker["lab-b"];
+}
+
 //@@NEXT@@
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
