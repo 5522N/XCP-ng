@@ -1,6 +1,6 @@
 # compose.yaml: the vmh000 management agent container (PLAN.md phase 3).
-# Start it with `zsh up.sh` (not bare `docker compose up`): up.sh reads the two tokens from the Mac's
-# Keychain into its own environment, and Compose copies them into the container as secret files
+# Start it with `zsh up.sh` (not bare `docker compose up`): up.sh reads the three secrets (two tokens and the sandbox
+# SSH key) from the Mac's Keychain into its own environment, and Compose copies them into the container as secret files
 # (/run/secrets/*). They are not in any file in the home folder and not container environment variables
 # (`docker inspect` does not show them). They DO persist in the container's writable layer, which lives
 # inside Docker Desktop's disk image on the Mac, until the container is removed or recreated.
