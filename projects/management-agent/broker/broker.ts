@@ -649,9 +649,16 @@ export function failedUnitsFrom(r: { code: number; out: string; err: string; inc
  *  owner) had deleted one, the same record was offered again every day; runbook.sh failed with "no such snapshot" and
  *  the circuit breaker opened. Filtering against what exists ends that, whoever deleted it. */
 export function agentSnapshotsFrom(plans: any[], existing: Set<string>): { uuid: string; name: string; vm: string; created: number }[] {
-	return plans.filter((p: any) => p && p.verb === "snapshot_create" && p.status === "done" && /^[0-9a-f-]{36}$/.test(String(p.result?.id ?? "")))
-		.filter((p: any) => existing.has(p.result.id))
-		.map((p: any) => ({ uuid: p.result.id, name: p.resolved.snapshot, vm: p.resolved.vm, created: Date.parse(p.created) }));
+	// E095: XO answers the snapshot action with {"id": "<uuid>"}, or in some versions with an href string
+	// (".../vm-snapshots/<uuid>"); read both as patch-linux.sh does (.id of an object, else the string's last path
+	// segment), and keep only a well-formed uuid. The `existing` filter still has the last word.
+	const idOf = (r: unknown) => {
+		const s = r && typeof r === "object" ? String((r as any).id ?? "") : typeof r === "string" ? r.trim().split("/").pop() ?? "" : "";
+		return /^[0-9a-f-]{36}$/.test(s) ? s : "";
+	};
+	return plans.filter((p: any) => p && p.verb === "snapshot_create" && p.status === "done" && idOf(p.result))
+		.filter((p: any) => existing.has(idOf(p.result)))
+		.map((p: any) => ({ uuid: idOf(p.result), name: p.resolved.snapshot, vm: p.resolved.vm, created: Date.parse(p.created) }));
 }
 function autopilotDeps() {
 	const g = guardDeps();
@@ -1274,6 +1281,10 @@ async function selftest(): Promise<number> {
 			const sp = (id: unknown) => ({ verb: "snapshot_create", status: "done", result: id, resolved: { snapshot: "s", vm: "lab-a" }, created: "2026-11-01T00:00:00Z" });
 			const left = agentSnapshotsFrom([sp({ id: u1 }), sp({ id: u2 }), undefined], new Set([u2]));
 			check("E007: only agent snapshots that still exist in XO are offered for deletion", left.length === 1 && left[0].uuid === u2, left.map((s) => s.uuid.slice(0, 1)).join(","));
+			// E095: some XO versions answer the snapshot action with an href string instead of {"id": …} (patch-linux.sh
+			// handles both): such a snapshot is the agent's too.
+			const shapes = agentSnapshotsFrom([sp(`/rest/v0/vm-snapshots/${u1}`), sp({ id: u2 }), sp("ok"), sp(`/rest/v0/vm-snapshots/${u1}x`)], new Set([u1, u2]));
+			check("E095: a snapshot answered as an href string is recognised like one answered as {id}", shapes.length === 2 && shapes[0].uuid === u1 && shapes[1].uuid === u2, `${shapes.length} recognised`);
 			check("E006: an SSH failure, a killed read or a failed script is an error, not an empty list",
 				throws({ code: 255, out: "", err: "Permission denied" }) && throws({ code: 1, out: "", err: "", incomplete: "time limit" }) && throws({ code: 1, out: "x.service\n", err: "" })
 				&& JSON.stringify(failedUnitsFrom({ code: 0, out: "a.service\n\n", err: "" })) === '["a.service"]' && failedUnitsFrom({ code: 0, out: "", err: "" }).length === 0);
