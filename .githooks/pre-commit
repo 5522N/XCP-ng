@@ -40,6 +40,7 @@ An address is four dotted numbers 0-255 that are not part of a longer dotted run
 
 Install (once per clone): git config core.hooksPath .githooks
 Audit every tracked file instead of the staged ones: .githooks/pre-commit --all
+Self-test of every rule against synthetic fixtures (never the real site.conf): .githooks/pre-commit --selftest
 Bypass for one commit, only when the owner agrees: git commit --no-verify
 Exit status: 0 = nothing found; 1 = refused (each finding printed as file:line: what).
 Note: `git commit <paths>` stages into a temporary index (GIT_INDEX_FILE); git's own commands below honour it, so
@@ -175,32 +176,115 @@ def site_patterns(root: str) -> list[tuple[str, re.Pattern]]:
     return out
 
 
+# A dot written in regex-escaped form: one or more backslashes before it ("\.", "\\." in a string literal) or a
+# one-character class "[.]". Since 2026-12-01 (security finding 9) every line is ALSO scanned with these turned back
+# into plain dots: a site prefix typed into a regular expression literal (/^a\.b\./) slipped past rules a and c,
+# which only knew the plain dotted form.
+ESCAPED_DOT = re.compile(r"\\+\.|\[\.\]")
+
+
+def variants(line: str) -> list[str]:
+    """The forms of a line to scan: the line itself, plus its de-escaped form when that differs (finding 9)."""
+    plain = ESCAPED_DOT.sub(".", line)
+    return [line] if plain == line else [line, plain]
+
+
 def check_file(path: str, data: bytes, site: list[tuple[str, re.Pattern]], findings: list[str]) -> None:
     if is_document(path):
         text = text_of(path, data)
         if text is None:
             findings.append(f"{path}: cannot read this PDF (is pdftotext installed?), so it cannot be checked")
             return
-        for n, line in enumerate(text.splitlines(), 1):
-            for m in IPV4.finditer(line):
-                findings.append(f"{path}:{n}: {m.group(0)} (address in a document)")
+        for n, raw in enumerate(text.splitlines(), 1):
+            seen: set[str] = set()   # one finding per value and line, even when both forms of the line match
+            for line in variants(raw):
+                for m in IPV4.finditer(line):
+                    f = f"{path}:{n}: {m.group(0)} (address in a document)"
+                    if f not in seen:
+                        seen.add(f); findings.append(f)
         return
     if ext_of(path) in BINARY_EXT or b"\0" in data[:8192]:
         return
     text = data.decode("utf-8", "ignore")
-    for n, line in enumerate(text.splitlines(), 1):
-        for m in IPV4.finditer(line):
-            if not generic(m.group(0)):
-                findings.append(f"{path}:{n}: {m.group(0)} (address in code: read it from site.conf, or use 192.0.2.x in examples)")
-        for m in MAC.finditer(line):
-            if not generic_mac(m.group(0)):
-                findings.append(f"{path}:{n}: {m.group(0)} (MAC in code: read it from config, or use 02:00:00:00:00:xx in fixtures and examples)")
-        for label, rx in site:
-            for m in rx.finditer(line):
-                findings.append(f"{path}:{n}: {m.group(0)} ({label}: read it from site.conf instead)")
+    for n, raw in enumerate(text.splitlines(), 1):
+        found: list[str] = []
+        for line in variants(raw):   # the raw line, then its de-escaped form (finding 9)
+            for m in IPV4.finditer(line):
+                if not generic(m.group(0)):
+                    found.append(f"{path}:{n}: {m.group(0)} (address in code: read it from site.conf, or use 192.0.2.x in examples)")
+            for m in MAC.finditer(line):
+                if not generic_mac(m.group(0)):
+                    found.append(f"{path}:{n}: {m.group(0)} (MAC in code: read it from config, or use 02:00:00:00:00:xx in fixtures and examples)")
+            for label, rx in site:
+                for m in rx.finditer(line):
+                    found.append(f"{path}:{n}: {m.group(0)} ({label}: read it from site.conf instead)")
+        findings.extend(dict.fromkeys(found))   # drop the duplicates the second form repeats, keep the order
+
+
+def selftest() -> int:
+    """--selftest: run every rule against synthetic fixtures and report PASS/FAIL per case (exit 0 = all pass).
+
+    The fixtures use the self-test ranges and invented names only, and the site.conf used here is a synthetic one
+    written to a temporary folder: the real site.conf is never read, so nothing of the site is printed. Values that
+    the rules must refuse are ASSEMBLED AT RUN TIME (joined from pieces), so that this file itself contains no
+    literal the hook would refuse when it checks its own source.
+    """
+    import tempfile
+    j = ".".join
+    sbx = j(["10", "99"])                    # synthetic SITE_SBX_PREFIX (two octets)
+    lan = j(["192", "168", "50"])            # synthetic SITE_LAN_PREFIX (three octets)
+    dom0 = j([lan, "10"])                    # synthetic SITE_DOM0
+    host_mac = ":".join(["02", "00", "00", "00", "00", "42"])
+    domain = "lab.example"
+    conf = (f"SITE_HOST_NAME=labhost\nSITE_DOM0={dom0}\nSITE_LAN_PREFIX={lan}\nSITE_SBX_PREFIX={sbx}\n"
+            f"SITE_DOMAIN={domain}\nSITE_HOST_MAC={host_mac}\nSITE_GUESTS=\"lab-a lab-b\"\n"
+            f"SITE_LINUX_GUEST=lab-a\nSITE_WINDOWS_GUEST=lab-b\n")
+    with tempfile.TemporaryDirectory() as d:
+        os.makedirs(os.path.join(d, os.path.dirname(SITE_CONF)))
+        with open(os.path.join(d, SITE_CONF), "w", encoding="utf-8") as f:
+            f.write(conf)
+        site = site_patterns(d)
+    other = j(["10", "1", "2", "3"])                          # private, outside every allowed range
+    real_mac = ":".join(["0a", "1b", "2c", "3d", "4e", "5f"])  # a MAC outside the placeholder blocks
+    esc = lambda s: s.replace(".", "\\.")                      # regex-escaped form: a backslash before each dot
+    # (name, path, content, must be refused?)
+    cases: list[tuple[str, str, bytes | str, bool]] = [
+        # rules as they were before the fix pass (they must keep refusing)
+        ("plain site prefix in code", "src/a.ts", f"const p = '{sbx}.0.1';", True),
+        ("plain non-generic address in code", "src/a.ts", f"host = '{other}'", True),
+        ("documentation address in code allowed", "src/a.ts", "host = '192.0.2.1'", False),
+        ("non-placeholder MAC in code", "src/a.ts", f"mac = '{real_mac}'", True),
+        ("placeholder MAC in code allowed", "src/a.ts", "mac = '02:00:00:00:00:01'", False),
+        ("site guest name in code", "src/a.ts", "vm = 'lab-a'", True),
+        ("site domain in code", "src/a.ts", f"search {domain}", True),
+        ("host name in code allowed (exempt)", "src/a.ts", "name = 'labhost'", False),
+        ("any address in a document", "docs/a.md", "see 192.0.2.1", True),
+        ("guest name in a document allowed", "docs/a.md", "lab-a was imported", False),
+        # F09: a site value or address written in regex-escaped form
+        ("F09 escaped site prefix in a regex", "src/a.ts", f"const r = /^{esc(sbx)}\\./;", True),
+        ("F09 double-escaped site prefix in a string", "src/a.ts",
+         'new RegExp("^' + lan.replace(".", "\\\\.") + '\\\\.")', True),
+        ("F09 escaped site address", "src/a.ts", f"/^{esc(dom0)}$/", True),
+        ("F09 escaped non-generic address", "src/a.ts", f"/^{esc(other)}$/", True),
+        ("F09 site prefix with bracketed dots", "src/a.ts", "/^" + sbx.replace(".", "[.]") + "[.]/", True),
+        ("F09 escaped documentation address allowed", "src/a.ts", "/^" + esc("192.0.2.1") + "$/", False),
+        ("F09 digit-class regex allowed", "src/a.ts", "/^\\d+\\.\\d+$/", False),
+    ]
+    fails = 0
+    for name, path, content, want in cases:
+        got: list[str] = []
+        check_file(path, content if isinstance(content, bytes) else content.encode(), site, got)
+        ok = bool(got) == want
+        fails += not ok
+        detail = "" if ok else f"  (expected {'refusal' if want else 'no finding'}; got: {got[:1] or 'nothing'})"
+        print(f"{'PASS' if ok else 'FAIL'} {name}{detail}")
+    print(f"SELFTEST {'PASS' if not fails else 'FAIL'} ({len(cases) - fails}/{len(cases)})")
+    return 1 if fails else 0
 
 
 def main() -> int:
+    if "--selftest" in sys.argv[1:]:
+        return selftest()
     root = git("rev-parse", "--show-toplevel").decode().strip()
     site = site_patterns(root)
     if "--all" in sys.argv[1:]:
