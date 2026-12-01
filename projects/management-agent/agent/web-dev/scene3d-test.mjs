@@ -151,7 +151,8 @@ await send("Emulation.setEmulatedMedia", { features: [] });
 await go(`${base}#theme=dark&tab=3d&focus=1&vms=60`, 5000);
 check("60 VMs: a label per VM", (await ev(`document.querySelectorAll("#s3-labels .s3-lbl.vm").length`)) === 60);
 await ev(`(() => { const s = document.querySelector("#s3-stage"); s.dispatchEvent(new PointerEvent("pointermove", { bubbles: true })); return true; })()`);
-// Keep the camera moving so the loop runs at full rate while measuring.
+// Keep the camera moving (keys on the focused stage) so the loop runs at full rate while measuring.
+await ev(`document.querySelector("#s3-stage").focus(), true`);
 for (let i = 0; i < 12; i++) { await key("ArrowLeft"); await wait(250); }
 st = await stats();
 console.log(`     60 VMs: ${JSON.stringify(st)}`);
