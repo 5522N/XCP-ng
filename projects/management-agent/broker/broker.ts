@@ -1,4 +1,4 @@
-// broker.ts: the vmh000 broker (PLAN.md decision D1). Built through phase 8 (BROKER_PHASE below): reads, plans that run
+// broker.ts: the vmh000 broker (PLAN.md decision D1). Built through phase 9 (BROKER_PHASE below; 9 = the VM inventory): reads, plans that run
 // only once approved (by the owner's passkey, by policy or by the broker's own autopilot), the guard and the autopilot.
 //
 // A small native-macOS HTTP service, bound to 127.0.0.1, that the management agent's container calls
@@ -29,7 +29,7 @@ import { fileURLToPath } from "node:url";
 
 /** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
-export const BROKER_PHASE = 8;
+export const BROKER_PHASE = 9;
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createPlans, QUOTA } from "./plans.ts";
 import { createGuard, parseGwLog } from "./guard.ts";
@@ -1319,11 +1319,11 @@ async function selftest(): Promise<number> {
 	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
 	check("auth: wrong token refused", (await get("/v1/ping", "x".repeat(48))).status === 401);
 	{
-		// H18 (agent-main E002): /v1/ping and the start-up line said "phase 5" while the broker is built through phase 8.
+		// H18 (agent-main E002): /v1/ping and the start-up line said "phase 5" while the broker is built through phase 8 (phase 9 since the inventory, 2026-12-01).
 		// Both now read BROKER_PHASE, so this check pins the number the agent's AGENT_PHASE also carries.
 		const ping = await get("/v1/ping");
 		let phase: unknown; try { phase = JSON.parse(ping.text).phase; } catch {}
-		check("H18: /v1/ping reports the phase the broker is built to (8)", ping.status === 200 && phase === 8, `phase ${phase}`);
+		check("H18: /v1/ping reports the phase the broker is built to (9, as the agent's AGENT_PHASE)", ping.status === 200 && phase === 9, `phase ${phase}`);
 		// H26 (plans E004): the plan poll's health (last success, last error) is visible on a status route.
 		let poll: unknown; try { poll = JSON.parse(ping.text).plans_poll; } catch {}
 		check("H26: /v1/ping shows the plan poll's health (plans_poll)", !!poll && typeof poll === "object", JSON.stringify(poll) ?? "missing");

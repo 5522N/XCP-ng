@@ -11,8 +11,10 @@
 //     the contract's InventoryVm (the self-test, inventory-selftest.ts, feeds them captured text with placeholders);
 //   - every string that came from a guest goes through `clean` (the broker's scrubCut + printable, with a length cap)
 //     per field, after parsing and before it is stored; the HTTP layer scrubs the whole answer again (send()).
-// The one thing a read can change on a guest: `dnf check-update` refreshes the dnf metadata cache (accepted in the
-// owner's scope). `apt update` is never run: the Debian count comes from the lists already on the guest.
+// What a read can change on a guest: `dnf check-update` refreshes the dnf metadata cache (accepted in the owner's
+// scope), and on RHEL dnf's subscription-manager plugin may also rewrite /etc/yum.repos.d/redhat.repo from the
+// system's entitlements while it runs (as any dnf call there does). `apt update` is never run: the Debian count comes
+// from the lists already on the guest.
 //
 // The collector never runs while the monthly patch run holds patch.lock (patching reboots guests): the 5-minute check
 // skips and tries again; a manual refresh is refused with 409 and says why.
@@ -51,6 +53,11 @@ export type InventoryVm = {
 /** One unit's state as the guest reported it (systemd unit, or Windows service), kept per VM so the watched list can be
  *  re-resolved against remediation.json at READ time: a unit the owner adds shows at once, not after the next run. */
 export type UnitState = { active: string; sub: string; enabled: string | null; since: string | null };
+/** A map keyed by text a guest or XO chose (unit names, VM names): no prototype, so a key such as "__proto__" or
+ *  "constructor" is an ordinary entry and never reaches Object.prototype. Read it only through own(). */
+export function dict<T>(): Record<string, T> { return Object.create(null) as Record<string, T>; }
+/** An own entry of a map, or undefined (never an inherited property such as Object.prototype.constructor). */
+export function own<T>(m: Record<string, T> | undefined, k: string): T | undefined { return m && Object.prototype.hasOwnProperty.call(m, k) ? m[k] : undefined; }
 /** What is kept per VM in latest.json: the entry as collected, its unit states, and the last good collection. */
 export type StoredVm = { entry: InventoryVm; unit_states?: Record<string, UnitState>; last_ok?: { entry: InventoryVm; unit_states?: Record<string, UnitState> } };
 export type Store = { version: 1; generated_at: string | null; last_full_start: string | null; vms: Record<string, StoredVm> };
@@ -213,7 +220,13 @@ function rcOf(sec: { lines: string[] } | undefined): { rc: string | null; body: 
 	return { rc: sec.lines[i].slice(3).trim(), body: sec.lines.slice(i + 1) };
 }
 const first = (sec: { lines: string[] } | undefined) => (sec?.lines.find((l) => l.trim() !== "") ?? "").trim();
-const num = (s: unknown) => { const n = Number(s); return Number.isFinite(n) ? n : null; };
+/** A number from a guest field, or null when the field is missing: an empty or blank string, null, a list, a boolean
+ *  (Number("") and Number([]) are 0, which would report a missing uptime as 0 s). */
+const num = (s: unknown): number | null => {
+	if (typeof s === "number") return Number.isFinite(s) ? s : null;
+	if (typeof s !== "string" || s.trim() === "") return null;
+	const n = Number(s); return Number.isFinite(n) ? n : null;
+};
 const iso = (ms: number | null) => (ms !== null && Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : null);
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
@@ -282,23 +295,23 @@ export function parsePs(lines: string[], clean: Clean, minAgeS = MIN_PROC_AGE_S)
  *  `systemctl list-unit-files` lines into unit states keyed by unit name. A unit file that is not loaded is "inactive"
  *  / "dead" with its file state. The time is "@<epoch>" (--timestamp=unix); empty or 0 is null. */
 export function parseUnits(showLines: string[], fileLines: string[], clean: Clean): Record<string, UnitState> {
-	const out: Record<string, UnitState> = {};
+	const out = dict<UnitState>();
 	let n = 0;
-	const ok = (u: string) => /^[A-Za-z0-9@._:\\-]{1,120}$/.test(u);
+	const ok = (u: string) => /^[A-Za-z0-9@._:\\_-]{1,120}$/.test(u);
 	for (const l of fileLines) {
 		const t = l.trim().split(/\s+/);
-		if (t.length >= 2 && ok(t[0]) && n < UNIT_STATES_MAX && !out[t[0]]) { out[t[0]] = { active: "inactive", sub: "dead", enabled: clean(t[1], 24), since: null }; n++; }
+		if (t.length >= 2 && ok(t[0]) && n < UNIT_STATES_MAX && !own(out, t[0])) { out[t[0]] = { active: "inactive", sub: "dead", enabled: clean(t[1], 24), since: null }; n++; }
 	}
-	let cur: Record<string, string> = {};
+	let cur = dict<string>();
 	const flush = () => {
-		const id = cur.Id;
-		if (id && ok(id) && (out[id] || n < UNIT_STATES_MAX)) {
-			if (!out[id]) n++;
+		const id = own(cur, "Id");
+		if (id && ok(id) && (own(out, id) || n < UNIT_STATES_MAX)) {
+			if (!own(out, id)) n++;
 			const ts = (cur.ActiveEnterTimestamp ?? "").match(/^@(\d{1,12})$/);
 			out[id] = { active: clean(cur.ActiveState || "unknown", 24), sub: clean(cur.SubState || "unknown", 24),
-				enabled: cur.UnitFileState ? clean(cur.UnitFileState, 24) : out[id]?.enabled ?? null, since: ts && Number(ts[1]) > 0 ? iso(Number(ts[1]) * 1000) : null };
+				enabled: cur.UnitFileState ? clean(cur.UnitFileState, 24) : own(out, id)?.enabled ?? null, since: ts && Number(ts[1]) > 0 ? iso(Number(ts[1]) * 1000) : null };
 		}
-		cur = {};
+		cur = dict<string>();
 	};
 	for (const l of showLines) {
 		if (l.trim() === "") { flush(); continue; }
@@ -326,7 +339,9 @@ export function parseSs(lines: string[], clean: Clean): InventoryVm["ports"] {
 export type Parsed = {
 	os: InventoryVm["os"]; patch: Omit<InventoryVm["patch"], "monthly">; uptime_s: number | null; load: InventoryVm["load"]; memory: InventoryVm["memory"];
 	disks: InventoryVm["disks"]; processes: InventoryVm["processes"]; failed: string[]; ports: InventoryVm["ports"];
-	windows?: InventoryVm["windows"]; unit_states: Record<string, UnitState>; notes: string[]; complete: boolean;
+	/** undefined when the unit (or service) listing was not read whole: then the watched units resolve "unknown",
+	 *  never "not-found" (a failed listing is not evidence that a unit is missing). */
+	windows?: InventoryVm["windows"]; unit_states: Record<string, UnitState> | undefined; notes: string[]; complete: boolean;
 };
 
 /** Parse a Linux script's output (INV_DNF / INV_PACMAN / INV_APT). `now` (ms) dates the apt lists' age. */
@@ -391,9 +406,13 @@ export function parseLinux(text: string, clean: Clean = plainClean, now = Date.n
 		disks.push({ mount: clean(t.slice(5).join(" "), 120), size_gib: round1(Number(t[1]) / 2 ** 20), used_pct: Number(t[4].slice(0, -1)) });
 		if (disks.length >= DISKS_MAX) break;
 	}
-	const failed = (s.get("failed")?.lines ?? []).map((l) => l.trim().replace(/^[●*]\s*/, "").split(/\s+/)[0]).filter((u) => /^[A-Za-z0-9@._:\\-]{1,120}$/.test(u)).slice(0, FAILED_MAX).map((u) => clean(u, 120));
+	const failed = (s.get("failed")?.lines ?? []).map((l) => l.trim().replace(/^[●*]\s*/, "").split(/\s+/)[0]).filter((u) => /^[A-Za-z0-9@._:\\_-]{1,120}$/.test(u)).slice(0, FAILED_MAX).map((u) => clean(u, 120));
 	const complete = s.has("end");
-	if (!s.get("units")?.lines.some((l) => l.startsWith("Id="))) notes.push("unit states not read");
+	// The unit listing counts only when it was read whole: some "Id=" line, the next section (unit_files) reached (so
+	// the read was not cut off inside it), and neither list stopped at its head limit in the script.
+	const unitLines = s.get("units")?.lines ?? [], fileLines = s.get("unit_files")?.lines ?? [];
+	const unitsWhole = unitLines.some((l) => l.startsWith("Id=")) && s.has("unit_files") && unitLines.length < 24_000 && fileLines.length < 4000;
+	if (!unitsWhole) notes.push("unit states not read whole: watched units unknown");
 	return {
 		os: { pretty: first(s.get("os")) ? clean(first(s.get("os")), 120) : null, kernel_running: kernel, kernel_installed: kInst, kernel_current: kCur },
 		patch: { manager, pending, security, reboot_needed: reboot, last_update, pending_list: list.slice(0, PENDING_LIST_MAX).map((p) => ({ name: clean(p.name, 120), version: clean(p.version, 80), security: p.security })),
@@ -403,7 +422,7 @@ export function parseLinux(text: string, clean: Clean = plainClean, now = Date.n
 		memory: mem.has("MemTotal") && mem.has("MemAvailable") ? { total_mib: Math.round(mem.get("MemTotal")! / 1024), available_mib: Math.round(mem.get("MemAvailable")! / 1024) } : null,
 		disks, processes: { top_cpu: parsePs(s.get("ps_cpu")?.lines ?? [], clean), top_mem: parsePs(s.get("ps_mem")?.lines ?? [], clean) },
 		failed, ports: parseSs(s.get("ports")?.lines ?? [], clean),
-		unit_states: parseUnits(s.get("units")?.lines ?? [], s.get("unit_files")?.lines ?? [], clean), notes, complete,
+		unit_states: unitsWhole ? parseUnits(unitLines, fileLines, clean) : undefined, notes, complete,
 	};
 }
 
@@ -457,10 +476,17 @@ export function parseWindows(text: string, clean: Clean = plainClean, now = Date
 	const proc = (p: any): Proc | null => (p && Number.isInteger(p.pid) ? { pid: p.pid, user: p.user ? clean(String(p.user), 64) : null, cpu: num(p.cpu) ?? 0, mem: num(p.mem) ?? 0, etime: clean(String(p.etime ?? ""), 20), command: clean(String(p.command ?? ""), 64) } : null);
 	// Drop processes younger than MIN_PROC_AGE_S (the collector's own sshd and powershell), as on Linux.
 	const top = (v: unknown) => listOf(v).filter((p) => !(Number.isFinite(p?.age) && p.age >= 0 && p.age < MIN_PROC_AGE_S)).map(proc).filter((p): p is Proc => !!p).slice(0, PROCS_MAX);
-	const unit_states: Record<string, UnitState> = {};
-	for (const x of services.slice(0, UNIT_STATES_MAX)) {
-		const m = typeof x === "string" ? x.match(/^([^|]{1,120})\|([^|]{0,40})\|([^|]{0,40})$/) : null;
-		if (m) unit_states[m[1].toLowerCase()] = { active: m[2] === "Running" ? "active" : "inactive", sub: clean(m[2].toLowerCase(), 24), enabled: m[3] ? clean(m[3].toLowerCase(), 24) : null, since: null };
+	// The service listing counts only when its section parsed as a list (not "ERR …", not missing) and did not stop at
+	// the script's limit of 1500 (fix 1): otherwise the watched services are "unknown", not "not-found".
+	const svcSec = first(s.get("services"));
+	const svcWhole = svcSec.startsWith("[") && services.length > 0 && services.length < 1500;
+	let unit_states: Record<string, UnitState> | undefined;
+	if (svcWhole) {
+		unit_states = dict<UnitState>();
+		for (const x of services.slice(0, UNIT_STATES_MAX)) {
+			const m = typeof x === "string" ? x.match(/^([^|]{1,120})\|([^|]{0,40})\|([^|]{0,40})$/) : null;
+			if (m) unit_states[m[1].toLowerCase()] = { active: m[2] === "Running" ? "active" : "inactive", sub: clean(m[2].toLowerCase(), 24), enabled: m[3] ? clean(m[3].toLowerCase(), 24) : null, since: null };
+		}
 	}
 	const lastHotfix = hf && typeof hf.on === "string" && /^\d{4}-\d{2}-\d{2}$/.test(hf.on) ? `${hf.on}T00:00:00.000Z` : null;
 	return {
@@ -502,7 +528,7 @@ export function watchedUnitsFor(cfg: any, vm: string): { unit: string; restartab
 export function resolveWatched(units: { unit: string; restartable: boolean }[], states: Record<string, UnitState> | undefined, kind: "linux" | "windows"): Watched[] {
 	return units.map(({ unit, restartable }) => {
 		if (!states) return { unit, active: "unknown", sub: "unknown", enabled: null, since: null, restartable };
-		const st = kind === "windows" ? states[unit.toLowerCase()] : states[unit] ?? (/\.[a-z]+$/.test(unit) ? undefined : states[`${unit}.service`]);
+		const st = kind === "windows" ? own(states, unit.toLowerCase()) : own(states, unit) ?? (/\.[a-z]+$/.test(unit) ? undefined : own(states, `${unit}.service`));
 		return st ? { unit, ...st, restartable } : { unit, active: "inactive", sub: "not-found", enabled: null, since: null, restartable };
 	});
 }
@@ -607,6 +633,16 @@ export function skipWhy(vm: InvVmInfo): string {
 	if (!vm.tags.includes("os:windows") && !familyOf(vm.distro)) return `no inventory script for this distribution (${vm.distro ?? "no guest agent data"})`;
 	return "";
 }
+/** The VMs a patch plan is changing now (fix 6): an rb_patch (the autopilot's retry) or patch_vm (owner-approved) plan
+ *  that is executing, or approved and about to start (it runs within minutes of approval). Such a VM reboots during
+ *  the patch, so it is not read: it is skipped ("patching in progress") and keeps its last good collection. The monthly
+ *  run itself is covered by patch.lock. */
+export function patchingVms(plans: any[]): Set<string> {
+	return new Set(plans.filter((p) => p && typeof p === "object" && (p.verb === "rb_patch" || p.verb === "patch_vm") && (p.status === "executing" || p.status === "approved")
+		&& typeof p.resolved?.vm === "string").map((p) => p.resolved.vm as string));
+}
+export const PATCHING_WHY = "patching in progress (an rb_patch or patch_vm plan is running)";
+export const NOT_IN_XO_WHY = "not in XO's list";
 /** Judge one read: unreachable (ssh could not log in), failed (the script did not run or could not be parsed),
  *  incomplete (cut off by a limit, or no end marker: what was read is kept), or ok. */
 export function entryFromRead(vm: InvVmInfo, policy: InventoryVm["policy"], at: string, r: RunResult, clean: Clean = plainClean, now = Date.now()): { entry: InventoryVm; unit_states?: Record<string, UnitState> } {
@@ -696,7 +732,7 @@ export type InventoryDeps = {
 	VerbError: new (status: number, message: string) => Error;
 	log?: (line: string) => void;
 };
-export const emptyStore = (): Store => ({ version: 1, generated_at: null, last_full_start: null, vms: {} });
+export const emptyStore = (): Store => ({ version: 1, generated_at: null, last_full_start: null, vms: dict<StoredVm>() });
 /** Write a whole file atomically (temporary file in the same folder, then rename), mode 0600, as autopilot.ts does. */
 function writeAtomic(f: string, text: string) {
 	const tmp = `${f}.tmp-${process.pid}`;
@@ -714,14 +750,25 @@ export function createInventory(d: InventoryDeps) {
 	try {
 		if (existsSync(file)) {
 			const raw = JSON.parse(readFileSync(file, "utf8"));
-			if (raw && raw.version === 1 && raw.vms && typeof raw.vms === "object") store = { ...emptyStore(), ...raw };
-			else log("latest.json has an unknown shape: starting empty");
+			if (raw && raw.version === 1 && raw.vms && typeof raw.vms === "object" && !Array.isArray(raw.vms)) {
+				// Each record must be an object whose entry is an object with a string vm (fix 8): a damaged one is dropped
+				// and named in the log, instead of making every later read answer 500.
+				const vmsIn = dict<StoredVm>();
+				let dropped = 0;
+				for (const [k, r] of Object.entries(raw.vms as Record<string, any>)) {
+					const okRec = r && typeof r === "object" && r.entry && typeof r.entry === "object" && !Array.isArray(r.entry) && typeof r.entry.vm === "string"
+						&& (r.last_ok === undefined || (r.last_ok && typeof r.last_ok.entry === "object" && r.last_ok.entry && typeof r.last_ok.entry.vm === "string"));
+					if (okRec) vmsIn[k] = r; else dropped++;
+				}
+				if (dropped) log(`latest.json: ${dropped} damaged record(s) dropped`);
+				store = { ...emptyStore(), generated_at: typeof raw.generated_at === "string" ? raw.generated_at : null, last_full_start: typeof raw.last_full_start === "string" ? raw.last_full_start : null, vms: vmsIn };
+			} else log("latest.json has an unknown shape: starting empty");
 		}
 	} catch (e: any) { log(`latest.json could not be read (${String(e?.code ?? e?.name ?? "error")}): starting empty`); }
 	const save = () => { mkdirSync(dir, { recursive: true, mode: 0o700 }); writeAtomic(file, JSON.stringify(store)); };
 	let running = false;
 	let started = now();
-	const lastRun: Record<string, number> = {};      // scope ("all" or "vm:<name>") -> when it last started
+	const lastRun = dict<number>();      // scope ("all" or "vm:<name>") -> when it last started
 	let timer: ReturnType<typeof setInterval> | undefined, firstTimer: ReturnType<typeof setTimeout> | undefined;
 	let lastSkipNote = 0;
 
@@ -744,11 +791,14 @@ export function createInventory(d: InventoryDeps) {
 		try {
 			const all = list ?? await d.listVms();
 			const scope = only === undefined ? all : all.filter((v) => v.name === only);
-			const fresh: Record<string, StoredVm> = {};
+			const fresh = dict<StoredVm>();
+			// Read once per run: the VMs a patch plan is changing now (fix 6).
+			let patching = new Set<string>();
+			try { patching = patchingVms(d.plans()); } catch { /* unreadable plans: no VM is known to be patching */ }
 			await Promise.all(scope.map(async (vm) => {
 				const policy = policyOf(vm, d.xoIp);
-				const why = skipWhy(vm);
-				const prev = store.vms[vm.name];
+				const why = skipWhy(vm) || (patching.has(vm.name) ? PATCHING_WHY : "");
+				const prev = own(store.vms, vm.name);
 				if (why) { fresh[vm.name] = storeRead(prev, { entry: { ...emptyEntry(vm, policy, at), skipped_why: why } }); return; }
 				const fam: Family = vm.tags.includes("os:windows") ? "windows" : familyOf(vm.distro)!;
 				let next: { entry: InventoryVm; unit_states?: Record<string, UnitState> };
@@ -761,9 +811,16 @@ export function createInventory(d: InventoryDeps) {
 				fresh[vm.name] = storeRead(prev, next);
 			}));
 			if (only === undefined) {
-				// A full run: VMs no longer in XO are dropped.
+				// A full run (fix 7): a VM missing from XO's list is kept for ONE more full run, as skipped ("not in XO's
+				// list") with its last good collection, so one short answer from XO does not wipe the history; a VM missing
+				// twice in a row is dropped.
+				for (const [name, prev] of Object.entries(store.vms)) {
+					if (own(fresh, name) || prev.entry.skipped_why === NOT_IN_XO_WHY) continue;
+					const ghost: InvVmInfo = { name, uuid: prev.entry.uuid, power_state: "unknown", ip: null, tags: prev.entry.kind === "windows" ? ["os:windows"] : [], distro: null };
+					fresh[name] = storeRead(prev, { entry: { ...emptyEntry(ghost, prev.entry.policy, at), skipped_why: NOT_IN_XO_WHY } });
+				}
 				store = { ...store, generated_at: at, last_full_start: at, vms: fresh };
-			} else store = { ...store, vms: { ...store.vms, ...fresh } };
+			} else store = { ...store, vms: Object.assign(dict<StoredVm>(), store.vms, fresh) };
 			save();
 			const st = Object.values(fresh).map((r) => r.entry.status);
 			log(`${only === undefined ? "full run" : "one VM"}: ${scope.length} VM(s), ${st.filter((s) => s === "ok").length} ok, ${st.filter((s) => s === "skipped").length} skipped, ${st.filter((s) => s !== "ok" && s !== "skipped").length} not ok, ${Math.round((now() - startedAt) / 1000)} s`);
@@ -803,6 +860,11 @@ export function createInventory(d: InventoryDeps) {
 		if (ago < REFRESH_GAP_MS) throw new d.VerbError(429, `${name === undefined ? "a full inventory" : `the inventory of ${name}`} was started ${Math.round(ago / 1000)} s ago; try again in ${Math.ceil((REFRESH_GAP_MS - ago) / 1000)} s`);
 		const list = await d.listVms();
 		if (name !== undefined && !list.some((v) => v.name === name)) throw new d.VerbError(404, `no VM called ${name}`);
+		if (name !== undefined) {
+			let patching = new Set<string>();
+			try { patching = patchingVms(d.plans()); } catch {}
+			if (patching.has(name)) throw new d.VerbError(409, `${name} is being patched by a plan (rb_patch or patch_vm): the inventory waits until it ends`);
+		}
 		if (running) throw new d.VerbError(409, "an inventory collection is already running");
 		const vms = (name === undefined ? list : list.filter((v) => v.name === name)).map((v) => v.name);
 		runOnce(name, list).catch((e: any) => log(`refresh failed (${String(e?.message ?? e).slice(0, 160)})`));
@@ -819,11 +881,13 @@ export function createInventory(d: InventoryDeps) {
 		try { plans = pl ? d.plans() : []; } catch { plans = []; }
 		const t = now();
 		const mon = (name: string) => (pl ? monthlyFor(name, pl.name, pl.text, plans, d.monthly, d.clean) : { month: null, result: null, detail: null });
-		const names = list ? list.map((v) => v.name) : Object.keys(store.vms).sort();
+		// XO's VMs, plus stored VMs kept after they left XO's list (fix 7: shown as skipped until the next full run).
+		const names = list ? [...list.map((v) => v.name), ...Object.keys(store.vms).filter((n) => !list!.some((v) => v.name === n) && own(store.vms, n)?.entry.skipped_why === NOT_IN_XO_WHY)]
+			: Object.keys(store.vms).sort();
 		return names.map((name) => {
 			const info = list?.find((v) => v.name === name);
 			const pol = info ? policyOf(info, d.xoIp) : undefined;
-			const rec = store.vms[name] ?? { entry: { ...emptyEntry(info!, pol!, null), skipped_why: "not collected yet" } };
+			const rec = own(store.vms, name) ?? { entry: { ...emptyEntry(info!, pol!, null), skipped_why: "not collected yet" } };
 			return viewOf(rec, cfg, t, mon(name), pol);
 		});
 	}
