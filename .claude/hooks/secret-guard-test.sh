@@ -26,6 +26,7 @@ deny	print -rn -- "$BROKER_TOKEN" | pbcopy
 deny	echo $XO_ADMIN_PASSWORD_PENDING
 deny	printf '%s' "${XCPNG_ROOT_PASSWORD_PENDING}"
 deny	echo $WIN2_PASSWORD
+deny	echo $XO_TOKEN2
 deny	echo "${XO_TOKEN:0:4}"
 deny	print -r -- $SANDBOX_SSH_KEY
 deny	print -r -- "$(security find-generic-password -s svc -a acct -w)"

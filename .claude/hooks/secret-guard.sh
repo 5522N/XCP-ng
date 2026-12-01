@@ -44,9 +44,9 @@ fi
 
 # 2. echo/printf/print of variables whose names look secret (WIN_GUEST_PASSWORD, XO_TOKEN, …). Since 2026-12-01
 #    (E044) the name may also hold digits before the keyword (WIN2_PASSWORD) and an "_SUFFIX" after it
-#    (XO_ADMIN_PASSWORD_PENDING, the names rotate-credential.sh creates), and SSH_KEY / PRIVATE_KEY / API_KEY count
+#    (XO_ADMIN_PASSWORD_PENDING, the names rotate-credential.sh creates) or a digit (XO_TOKEN2), and SSH_KEY / PRIVATE_KEY / API_KEY count
 #    (SANDBOX_SSH_KEY). A plain letter after the keyword still does not (AGENT_MODEL_MAX_TOKENS is a number).
-if printf '%s' "$cmd" | grep -Eq '(echo|print)[^|;&]*\$\{?[A-Za-z0-9_]*(PASSWORD|PASSWD|SECRET|TOKEN|_PASS|SSH_KEY|PRIVATE_KEY|API_KEY)(_[A-Za-z0-9_]*)?([^A-Za-z0-9_]|$)'; then
+if printf '%s' "$cmd" | grep -Eq '(echo|print)[^|;&]*\$\{?[A-Za-z0-9_]*(PASSWORD|PASSWD|SECRET|TOKEN|_PASS|SSH_KEY|PRIVATE_KEY|API_KEY)([0-9_][A-Za-z0-9_]*)?([^A-Za-z0-9_]|$)'; then
   deny "a secret-looking variable would be echoed"
 fi
 
