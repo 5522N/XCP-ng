@@ -99,5 +99,15 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 		&& JSON.stringify(committed?.checkpoint?.state?.overdue) === JSON.stringify(["health"]), JSON.stringify({ selfStatus, items: feed.items, cp: committed?.checkpoint }));
 }
 
+// E009: the log sweep is scheduled from the START of its run, so a slow sweep does not eat the 5 minutes of overlap
+// between its 65-minute windows; other duties keep "every N after the run ended".
+{
+	const { nextAfter } = await import("../src/duties.ts");
+	const t0 = Date.parse("2026-12-01T10:00:00Z"), M = 60_000;
+	check("E009: log sweep that took 9 min is next due 60 min after it started; one that overran its hour falls back to 60 min after the end; health unchanged",
+		typeof nextAfter === "function" && nextAfter(DUTIES.logs, t0, t0 + 9 * M) === t0 + 60 * M && nextAfter(DUTIES.logs, t0, t0 + 61 * M) === t0 + 121 * M && nextAfter(DUTIES.health, t0, t0 + 2 * M) === t0 + 17 * M,
+		typeof nextAfter === "function" ? String([nextAfter(DUTIES.logs, t0, t0 + 9 * M) - t0, nextAfter(DUTIES.health, t0, t0 + 2 * M) - t0]) : "no nextAfter");
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

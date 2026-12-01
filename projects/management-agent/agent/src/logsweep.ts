@@ -21,7 +21,8 @@ import { createHash } from "node:crypto";
 
 export type JournalLine = { t: string; prio: number; unit: string; msg: string };
 export type SweepSource = { vm: string; status: string; detail?: string; lines: JournalLine[]; bad?: number; truncated?: boolean };
-export type Sweep = { sources: SweepSource[]; skipped: { vm: string; why: string }[]; not_swept?: string };
+/** at: when the broker collected (its reply's `at`); window_min: how far back each guest was read (65). */
+export type Sweep = { sources: SweepSource[]; skipped: { vm: string; why: string }[]; not_swept?: string; at?: string; window_min?: number };
 export type Verdict = "routine" | "watch" | "act";
 export type Judged = Verdict | "unjudged";
 /** One kind of message on one VM in this sweep: lines that differ only in numbers, addresses and ids. */
@@ -36,6 +37,8 @@ export type SweepState = {
 	reported: Record<string, string>;
 	/** VMs that could not be swept last time (reported when that starts and when it ends) */
 	down?: string[];
+	/** when the last successful sweep was collected (the broker's `at`), to find a stretch no window covered (E009) */
+	lastAt?: string;
 };
 
 /** Raise when the question or the verdict meanings change: cached verdicts from the old wording are then not reused. */
@@ -167,6 +170,14 @@ export function ollamaJudge(opts: { ollamaUrl: string; model: string; timeoutMs?
 export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: JudgeFn, opts: { model: string; alerts: boolean; now?: number }) {
 	const now = opts.now ?? Date.now(), nowIso = new Date(now).toISOString();
 	const st: SweepState = { seen: {}, verdicts: { ...(prev?.verdicts ?? {}) }, reported: { ...(prev?.reported ?? {}) } };
+	// E009: the broker reads a fixed window (65 min) back from `at`. If the previous successful sweep is older than
+	// that (a slow or failed sweep, the agent or the Mac away), the lines between them were never read: say so, in the
+	// summary and once in the feed. Approximate by up to the broker's per-guest time limit (its `at` is taken after
+	// the guests answered), so only a gap of 2 minutes or more is reported.
+	const atMs = sweep.at && Number.isFinite(Date.parse(sweep.at)) ? Date.parse(sweep.at) : now;
+	const prevAt = prev?.lastAt ? Date.parse(prev.lastAt) : NaN;
+	const gapMin = Number.isFinite(prevAt) ? Math.floor((atMs - (sweep.window_min ?? 65) * 60_000 - prevAt) / 60_000) : 0;
+	st.lastAt = new Date(atMs).toISOString();
 	const { groups, seenNow } = groupLines(sweep, prev?.seen ?? {});
 	st.seen = seenNow; // only the current window: the next window overlaps it by five minutes at most
 
@@ -229,11 +240,13 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	st.down = down;
 	for (const vm of down.filter((v) => !(prev?.down ?? []).includes(v))) events.push({ level: "info", text: `log sweep: cannot read the journal of ${vm} (${sweep.sources.find((s) => s.vm === vm)?.detail?.slice(0, 120) || "unreachable"})` });
 	for (const vm of (prev?.down ?? []).filter((v) => !down.includes(v))) events.push({ level: "info", text: `log sweep: the journal of ${vm} can be read again` });
+	if (gapMin >= 2) events.push({ level: "info", text: `log sweep: about ${gapMin} min of journal lines (after ${prev!.lastAt!.slice(0, 16).replace("T", " ")}Z, the previous sweep) were not swept: the window reaches back only ${sweep.window_min ?? 65} min` });
 	const trunc = ok.filter((s) => s.truncated).map((s) => s.vm);
 	const summary = [
 		`${ok.length} VM(s) swept, ${ok.reduce((n, s) => n + s.lines.length, 0)} line(s), ${groups.length} new kind(s)`,
 		`act ${tally.act}, watch ${tally.watch}, routine ${tally.routine}, critical ${tally["critical priority"]}${tally.unjudged ? `, UNJUDGED ${tally.unjudged}` : ""}${tally["already reported today"] ? `, ${tally["already reported today"]} already reported today` : ""}`,
 		...(down.length ? [`UNREACHABLE: ${down.join(", ")}`] : []),
+		...(gapMin >= 2 ? [`GAP: ${gapMin} min before this window not swept`] : []),
 		...(trunc.length ? [`over the line cap: ${trunc.join(", ")}`] : []),
 		`${opts.alerts ? "alerts on" : "observe mode"}; not swept: ${sweep.skipped.length} VM(s) (${[...new Set(sweep.skipped.map((s) => s.why.split(" ")[0]))].join(", ") || "none"}) and dom0`,
 	].join("; ");

@@ -45,7 +45,8 @@ type Result = { ok: boolean; summary: string; events: Event[]; state: any };
 type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
 	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean; log: (m: string) => void };
 /** quiet: the duty's events go to the Watch feed only (the broker already notified, e.g. the guard). */
-type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; check: (prev: any, d: Deps) => Promise<Result> };
+/** fromStart: the next run is `every` after this run STARTED, not after it ended (the log sweep, E009). */
+type Duty = { title: string; every?: number; dailyAt?: [number, number]; quiet?: boolean; fromStart?: boolean; check: (prev: any, d: Deps) => Promise<Result> };
 
 const MIN = 60_000, HOUR = 60 * MIN;
 /** Alert when a name appears in a set, report recovery when it leaves: the pattern most duties share. */
@@ -204,7 +205,9 @@ export const DUTIES: Record<string, Duty> = {
 	logs: {
 		// The log sweep (logsweep.ts): guests' warning-and-worse journal lines of the last hour, new kinds judged by the
 		// local model. Quiet: no macOS notification in either mode (findings are in the Watch feed; alerts reach triage).
-		title: "log sweep", every: HOUR, quiet: true,
+		// fromStart (E009): the broker reads a fixed 65-minute window, so the next sweep must start an hour after this one
+		// STARTED; counted from the end, a slow sweep (ssh to every guest, the judge) ate the 5 minutes of overlap.
+		title: "log sweep", every: HOUR, quiet: true, fromStart: true,
 		async check(prev, d) {
 			const sweep: any = await brokerGet({ ...d.broker, timeoutMs: 120_000 }, "logs/sweep");
 			return runSweep(sweep, prev, ollamaJudge({ ollamaUrl: d.ollamaUrl, model: d.modelId, log: d.log }), { model: d.modelId, alerts: d.logAlerts });
@@ -253,6 +256,14 @@ export function nextRun(duty: Duty, now: number): number {
 	return t.getTime();
 }
 
+/** When a duty runs next after a run that started at `started` and ended at `now`. A fromStart duty is due `every` after
+ *  its start; if the run took longer than that, `every` after its end, as for every other duty (never at once, so a
+ *  check that keeps timing out cannot run back to back). */
+export function nextAfter(duty: Duty, started: number, now: number): number {
+	if (duty.every && duty.fromStart && started + duty.every > now) return started + duty.every;
+	return nextRun(duty, now);
+}
+
 type Checkpoint = { phase: "run"; state: any; erroring?: boolean };
 export function createDuties(deps: Deps, log: (m: string) => void) {
 	const notify = (title: string, text: string) => brokerPost(deps.broker, "notify", { title, text }).catch(() => undefined);
@@ -265,6 +276,7 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 				if (!duty) { await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context); return; }
 				const cp = task.state.checkpoint;
 				let res: Result, erroring = false;
+				const started = Date.now();
 				try { res = await duty.check(cp.state, deps); }
 				catch (e: any) {
 					// The check itself could not run (broker or XO down): one alert when that starts, one when it ends;
@@ -290,7 +302,7 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 							events: [...res.events, ...diff(cp.state?.overdue, overdue, (n) => `duty ${n} is overdue: its next run is more than one interval in the past (restarting the agent creates an ended duty task again)`, (n) => `duty ${n} runs on time again`)] };
 					}
 				}
-				const now = Date.now(), next = nextRun(duty, now);
+				const now = Date.now(), next = nextAfter(duty, started, now);
 				const events = res.events.map((e) => ({ ...e, text: feedText(e.text) }));
 				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level === "alert" ? "alert" : "recovered"}`, e.text);
 				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);

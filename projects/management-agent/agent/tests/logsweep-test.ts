@@ -143,6 +143,19 @@ check("F03: feedText keeps ordinary text as it is and shows a control as a visib
 		JSON.stringify({ ev: s2.events.map((e) => e.text), sum: s2.summary }));
 }
 
+// 4d. E009: the broker returns a fixed 65-minute window; when the previous successful sweep is older than that (a slow
+// or failed sweep, the agent or the Mac away), the lines in between were never fetched. The sweep must say so.
+{
+	const at1 = "2026-11-30T21:05:00.000Z", at2 = "2026-11-30T22:05:00.000Z", at3 = "2026-11-30T23:47:00.000Z";
+	const w = (at: string): Sweep => ({ at, window_min: 65, skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: [] }] });
+	const q1 = await runSweep(w(at1), null, judge, { model: "m1", alerts: false, now: Date.parse(at1) });
+	const q2 = await runSweep(w(at2), deepFreeze(structuredClone(q1.state)), judge, { model: "m1", alerts: false, now: Date.parse(at2) });
+	const q3 = await runSweep(w(at3), deepFreeze(structuredClone(q2.state)), judge, { model: "m1", alerts: false, now: Date.parse(at3) });
+	check("E009: back-to-back hourly sweeps report no gap", !/GAP/.test(q1.summary) && !/GAP/.test(q2.summary) && !q2.events.some((e) => /not swept/.test(e.text)), q2.summary);
+	check("E009: a sweep 102 minutes after the last one reports the 37 minutes nobody read, in the summary and once in the feed",
+		/GAP: 37 min/.test(q3.summary) && q3.events.filter((e) => /37 min of journal lines .* were not swept/.test(e.text)).length === 1, JSON.stringify({ s: q3.summary, e: q3.events }));
+}
+
 // 5. ollamaJudge: reply validation through a fake fetch.
 const groups = g1.groups.filter((g) => g.prio > 2);
 const fakeFetch = (content: unknown, status = 200) => (async () => new Response(JSON.stringify({ message: { content: typeof content === "string" ? content : JSON.stringify(content) } }), { status })) as unknown as typeof fetch;
