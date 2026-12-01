@@ -18,9 +18,9 @@
 //            BROKER_LOG_FILE (override the LOG.md the /v1/log verb reads; used by the self-test)
 //
 // No npm dependencies: node:http, node:child_process, node:crypto only (Node 24+ runs this .ts directly).
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -57,11 +57,17 @@ const ENV = { ...process.env, PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/
 const SERVICE = "vmh000-xcpng";
 const KEYCHAIN = process.env.VMH_KEYCHAIN ?? join(homedir(), "Library/Keychains/login.keychain-db");
 
-function run(cmd: string, args: string[], opts: { timeoutMs?: number; input?: string } = {}): Promise<{ code: number; out: string; err: string }> {
+// `maxBuffer` (per stream) defaults to 32 MiB for XO and the Mac's own scripts; guest reads pass a smaller one (F05), so a
+// guest cannot hand the broker tens of megabytes to hold and parse.
+// `incomplete` (E094) says the output was cut off: "time limit" (the child was killed at timeoutMs) or "output limit"
+// (a stream passed maxBuffer and the child was killed). Both still map to code 1, as before; callers that return the
+// output must say it is partial instead of passing it off as a complete result.
+function run(cmd: string, args: string[], opts: { timeoutMs?: number; input?: string; maxBuffer?: number } = {}): Promise<{ code: number; out: string; err: string; incomplete?: "time limit" | "output limit" }> {
 	return new Promise((resolve) => {
-		const child = execFile(cmd, args, { env: ENV, timeout: opts.timeoutMs ?? 120_000, maxBuffer: 32 * 1024 * 1024 }, (error, stdout, stderr) => {
+		const child = execFile(cmd, args, { env: ENV, timeout: opts.timeoutMs ?? 120_000, maxBuffer: opts.maxBuffer ?? 32 * 1024 * 1024 }, (error, stdout, stderr) => {
 			const code = error ? (typeof (error as any).code === "number" ? (error as any).code : 1) : 0;
-			resolve({ code, out: String(stdout), err: String(stderr) });
+			const incomplete = (error as any)?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" ? "output limit" as const : (error as any)?.killed ? "time limit" as const : undefined;
+			resolve({ code, out: String(stdout), err: String(stderr), ...(incomplete ? { incomplete } : {}) });
 		});
 		if (opts.input !== undefined) child.stdin?.end(opts.input); else child.stdin?.end();
 	});
@@ -69,7 +75,12 @@ function run(cmd: string, args: string[], opts: { timeoutMs?: number; input?: st
 
 /** Names of the generic-password items in the vmh000 service (attributes only; no values). */
 async function secretNames(): Promise<string[]> {
-	const { out } = await run("/usr/bin/security", ["dump-keychain", KEYCHAIN], { timeoutMs: 30_000 });
+	return secretNamesFrom(await run("/usr/bin/security", ["dump-keychain", KEYCHAIN], { timeoutMs: 30_000 }));
+}
+/** Item names from `security dump-keychain` output. E025: a failed listing (locked keychain, time limit) used to read
+ *  as "no items", and the refresh then emptied the exact-value scrub list: it now THROWS, and the caller keeps what it had. */
+export function secretNamesFrom({ code, out, incomplete }: { code: number; out: string; incomplete?: string }): string[] {
+	if (code !== 0 || incomplete) throw new Error(`could not list the Keychain items (exit ${code}${incomplete ? `, ${incomplete}` : ""})`);
 	const names = new Set<string>();
 	for (const item of out.split("keychain: ")) {
 		if (!item.includes(`"svce"<blob>="${SERVICE}"`)) continue;
@@ -87,16 +98,19 @@ async function secretGet(name: string): Promise<string | undefined> {
 
 type Known = { name: string; value: string };
 let KNOWN: Known[] = [];
-async function loadKnownSecrets(): Promise<{ loaded: number; skipped: number }> {
+async function loadKnownSecrets(src: { names: () => Promise<string[]>; get: (name: string) => Promise<string | undefined> } = { names: secretNames, get: secretGet }): Promise<{ loaded: number; skipped: number }> {
 	const known: Known[] = [];
 	let skipped = 0;
-	for (const name of await secretNames()) {
+	for (const name of await src.names()) {
 		if (name.endsWith("_USER")) { skipped++; continue; }
-		const value = await secretGet(name);
+		const value = await src.get(name);
 		if (value === undefined || value.length < 8) { skipped++; continue; }
 		known.push({ name, value });
 	}
-	KNOWN = known;
+	// Merged, never replaced (E025): a value that could not be read this time, or the old value of a rotated secret,
+	// stays scrubbed until the broker restarts. A listing that failed has already thrown above, leaving KNOWN as it was.
+	const fresh = new Set(known.map((k) => k.value));
+	KNOWN = [...known, ...KNOWN.filter((k) => !fresh.has(k.value))];
 	return { loaded: known.length, skipped };
 }
 
@@ -111,22 +125,79 @@ async function loadKnownSecrets(): Promise<{ loaded: number; skipped: number }> 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const PK = "PRIV" + "ATE KEY";
 const SHAPES: [RegExp, string][] = [
-	// PEM private keys (any type), including JSON-escaped newlines.
-	[new RegExp(`-----BEGIN [A-Z ]*${PK}-----[\\s\\S]*?-----END [A-Z ]*${PK}-----`, "g"), "[REDACTED:private-key]"],
+	// (PEM private keys are redacted first, by redactPem() below: one pass, not a regular expression here.)
 	// OpenSSH / crypt password hashes: $1$ $5$ $6$ $y$ $2b$ $argon2…
 	[/\$(?:1|2[aby]?|5|6|y|gy|7|argon2(?:id|i|d)?)\$[^\s"',;\\]{8,}/g, "[REDACTED:hash]"],
 	// XO session cookie and bearer / basic auth headers.
 	[/authenticationToken=[^\s"';,\\]+/gi, "authenticationToken=[REDACTED]"],
 	[/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, "$1 [REDACTED]"],
 	// JSON fields whose NAME says secret: "password": "…", "xo_token": "…", "apiKey": "…".
-	[/"([^"\\]*(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]*)"\s*:\s*"(?:[^"\\]|\\.)*"/gi, '"$1":"[REDACTED]"'],
+	// The name around the keyword is bounded ({0,80} each side, F05): unbounded, a long quoted name made of the keyword
+	// made this pattern quadratic (2 s for 128 KiB). A field whose name has more than 80 characters on one side of the
+	// keyword is no longer matched by THIS pattern (exact known values are still redacted).
+	[/"([^"\\]{0,80}(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]{0,80})"\s*:\s*"(?:[^"\\]|\\.)*"/gi, '"$1":"[REDACTED]"'],
 	// key=value / key: value in plain text (logs, script output).
 	// Upper-case env names with = or : (XO_AGENT_TOKEN=…, PASSWORD: …); lower-case names only with "=",
 	// because prose like "agent token: host connected" must not be mangled (over-redaction seen 2026-11-30).
 	[/\b((?:[A-Z0-9_]*_)?(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY))\s*[=:]\s*[^\s"',;\\]{4,}/g, "$1=[REDACTED]"],
 	[/\b([a-z0-9_]*(?:password|passwd|secret|token|api_key))=[^\s"',;\\]{4,}/gi, "$1=[REDACTED]"],
 ];
-export function scrub(text: string, known: Known[] = KNOWN): string {
+// PEM private keys (any type), including JSON-escaped newlines. Until 2026-12-01 this was one regular expression with a
+// lazy scan from every BEGIN header to the next END marker: with no END marker, every header scanned to the end of the
+// text, so megabytes of headers from a guest held the event loop for seconds to minutes (F05). redactPem() makes one
+// pass instead. `cut.head` says the text was cut short at its end, so a key can straddle the cut: a BEGIN with no END
+// after it is then redacted to the end (an uncut text keeps the old behaviour: an unmatched header is left alone).
+// (Tail cuts no longer reach here: scrubCut scrubs the whole text for them, see REVIEW-1.)
+const PEM_BEGIN = new RegExp(`-----BEGIN [A-Z ]*${PK}-----`, "g");
+const PEM_END = new RegExp(`-----END [A-Z ]*${PK}-----`, "g");
+const PEM_REDACTED = "[REDACTED:private-key]";
+export function redactPem(t: string, cut: { head?: boolean } = {}): string {
+	let out = "", pos = 0;
+	for (;;) {
+		PEM_BEGIN.lastIndex = pos;
+		const b = PEM_BEGIN.exec(t);
+		if (!b) break;
+		PEM_END.lastIndex = b.index + b[0].length;
+		const e = PEM_END.exec(t);
+		if (!e) {
+			// No END after this BEGIN means none after any later BEGIN either: stop (this is what keeps the pass linear).
+			if (cut.head) { out += t.slice(pos, b.index) + PEM_REDACTED; pos = t.length; }
+			break;
+		}
+		out += t.slice(pos, b.index) + PEM_REDACTED;
+		pos = e.index + e[0].length;
+	}
+	return out + t.slice(pos);
+}
+/** Scrub a long, lower-trust text (guest or script output) of which only `keep` characters are kept, from its start
+ *  ("head") or its end ("tail"). F05: callers used to scrub the WHOLE text (up to execFile's buffer limit) and cut
+ *  afterwards; now a piece of keep + margin characters is cut first and scrubbed, so ordinary output costs about
+ *  what is kept. (Crafted output, e.g. a dangling key header, can widen the piece up to the whole text: the work is
+ *  then linear in that text, which run()'s maxBuffer bounds.) The margin keeps a secret that straddles the kept edge whole, so it is still
+ *  matched. Redactions inside the piece can shorten it (or, briefly, lengthen it) and pull the zone next to the cut,
+ *  where a secret may sit half cut, towards the kept part: when the scrubbed piece is no longer comfortably longer
+ *  than what is kept, the margin grows (x4) and the piece is scrubbed again, up to the whole text.
+ *  Residual: the "comfortably longer" bound (4 x (1024 + longest known value)) is a judgement, not a proof. */
+export function scrubCut(text: string, keep: number, side: "head" | "tail", known: Known[] = KNOWN): string {
+	// REVIEW-1 (review of 2026-12-01): a piece cut at its START can begin inside a secret JSON value whose field name lies
+	// outside the piece, and nothing in the piece can tell that it starts inside a string. So for a tail cut the whole
+	// text is scrubbed and then cut, as before F05; the patterns are linear now and run()'s maxBuffer bounds the text
+	// (measured by the reviewer: 34 / 134 / 269 ms at 4 / 16 / 32 MiB). Only the short stderr details cut from the tail.
+	if (side === "tail") return scrub(text, known).slice(-keep);
+	const longest = known.reduce((n, k) => Math.max(n, JSON.stringify(k.value).length), 0);
+	const edge = 1024 + longest;
+	for (let margin = 16 * 1024; ; margin *= 4) {
+		const piece = side === "head" ? text.slice(0, keep + margin) : text.slice(-(keep + margin));
+		const cut = piece.length < text.length;
+		const s = scrub(piece, known, cut ? { head: true } : {});
+		if (!cut || s.length >= keep + 4 * edge) return s.slice(0, keep);
+	}
+}
+// REVIEW-1: in a head-cut piece, a secret-named JSON string still open at the end (its value runs past the cut, so the
+// field pattern above, which needs the closing quote, cannot match) is redacted to the end, as redactPem does for a key.
+const OPEN_SECRET_FIELD_AT_END = /"([^"\\]{0,80}(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]{0,80})"\s*:\s*"(?:[^"\\]|\\.)*$/i;
+/** `cut.head` is only for scrubCut(): the text was cut short at its end (see redactPem and OPEN_SECRET_FIELD_AT_END). */
+export function scrub(text: string, known: Known[] = KNOWN, cut: { head?: boolean } = {}): string {
 	let t = text;
 	for (const k of known) {
 		// The raw value and its JSON-escaped form (a value with quotes or backslashes is stored escaped).
@@ -134,7 +205,9 @@ export function scrub(text: string, known: Known[] = KNOWN): string {
 			t = t.replace(new RegExp(escapeRe(form), "g"), `[REDACTED:${k.name}]`);
 		}
 	}
+	t = redactPem(t, cut);
 	for (const [re, rep] of SHAPES) t = t.replace(re, rep);
+	if (cut.head) t = t.replace(OPEN_SECRET_FIELD_AT_END, '"$1":"[REDACTED]');
 	return t;
 }
 
@@ -150,25 +223,82 @@ const PATCH_LOCK = join(STATE_DIR, "patch.lock");
 type LockInfo = { holder: string; op: string; pid: number; since: string };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === "EPERM"; } };
 
-export function lockStatus(dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean } {
+type LockJudgement = { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean; raw?: string | null; ino?: number };
+/** The lock as judged, plus what a takeover needs to recognise the same lock again: the raw owner.json text (null when
+ *  there is none) and the directory's inode. Internal: /v1/lock gets lockStatus() without those two. */
+function lockJudge(dir: string, patchLock: string, ps: () => string | null): LockJudgement {
 	const patch_run = patchLockHeld(patchLock, ps);
-	if (!existsSync(dir)) return { held: patch_run, patch_run };
-	let info: LockInfo | undefined;
-	try { info = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8")); } catch {}
-	const age = Date.now() - statSync(dir).mtimeMs;
+	// E026: one stat in a try instead of existsSync then statSync, which threw ENOENT (an error from /v1/lock or the
+	// guard's busy check) when the lock was released between the two calls.
+	let st: ReturnType<typeof statSync>;
+	try { st = statSync(dir); } catch { return { held: patch_run, patch_run }; }
+	// A record counts only when it is readable JSON with a positive whole pid (E026). Anything else (no record yet:
+	// a holder between its mkdir and writing it; garbage; no valid pid) is "no readable owner record": held while
+	// the directory is younger than 6 h, stale after. scripts/with-ops-lock.sh follows the same rule.
+	let info: LockInfo | undefined, raw: string | null = null;
+	try {
+		raw = readFileSync(join(dir, "owner.json"), "utf8");
+		const o = JSON.parse(raw);
+		if (o && typeof o === "object" && Number.isInteger(o.pid) && o.pid > 0) info = o;
+	} catch {}
+	const age = Date.now() - st.mtimeMs;
 	const stale = age > 6 * 3600_000 || (info !== undefined && !alive(info.pid));
-	return { held: !stale || patch_run, info, stale, patch_run };
+	return { held: !stale || patch_run, info, stale, patch_run, raw, ino: st.ino };
 }
-export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { ok: boolean; reason?: string } {
+export function lockStatus(dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean } {
+	const { raw: _raw, ino: _ino, ...shown } = lockJudge(dir, patchLock, ps);
+	return shown;
+}
+/** Take over a lock that `judged` (from lockJudge) found stale; true when this caller now holds the empty directory.
+ *  E093: the takeover was "remove, then create", so two parties that had both judged the lock stale could each remove
+ *  the other's fresh lock and both go ahead. Now (the same rule as scripts/with-ops-lock.sh): rename the directory aside
+ *  to a unique name (only one party's rename can move it), check that the moved copy is still the lock that was judged
+ *  stale (same owner.json text, same directory inode: the inode tells a fresh bare directory from an old bare one),
+ *  and only then remove it and create the lock. If the copy is someone else's fresh lock, put it back and give up.
+ *  Residual: while a wrong copy is aside, the lock path is briefly free; if a third party creates the lock in that
+ *  moment, the copy is not put back (it is left beside the lock, and the caller gives up). */
+export function lockTakeover(dir: string, judged: { raw?: string | null; ino?: number }): boolean {
+	const aside = `${dir}.stale-${process.pid}-${randomBytes(4).toString("hex")}`;
+	try { renameSync(dir, aside); } catch { return false; } // gone already, or another party moved it first
+	let same = false;
+	try {
+		let raw: string | null = null;
+		try { raw = readFileSync(join(aside, "owner.json"), "utf8"); } catch {}
+		same = statSync(aside).ino === judged.ino && raw === (judged.raw ?? null);
+	} catch {}
+	if (!same) {
+		try { if (!existsSync(dir)) renameSync(aside, dir); } catch {}
+		return false;
+	}
+	rmSync(aside, { recursive: true, force: true });
+	try { mkdirSync(dir); return true; } catch { return false; }
+}
+/** Write owner.json whole (E026): to a temporary name inside the lock directory, then renamed over owner.json, so a
+ *  reader never sees a half-written record (which would read as "no readable record"). */
+function writeOwner(dir: string, info: LockInfo) {
+	const tmp = join(dir, `.owner.json.tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+	writeFileSync(tmp, JSON.stringify(info));
+	renameSync(tmp, join(dir, "owner.json"));
+}
+export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList, beforeOwnerWrite?: () => void): { ok: boolean; reason?: string } {
 	mkdirSync(join(dir, ".."), { recursive: true });
 	if (patchLockHeld(patchLock, ps)) return { ok: false, reason: "the monthly patch run is in progress" };
 	try { mkdirSync(dir); } catch {
-		const s = lockStatus(dir, patchLock, ps);
+		const s = lockJudge(dir, patchLock, ps);
 		if (!s.stale) return { ok: false, reason: `held by ${s.info?.holder ?? "unknown"} for ${s.info?.op ?? "?"} since ${s.info?.since ?? "?"}` };
-		rmSync(dir, { recursive: true, force: true });
-		try { mkdirSync(dir); } catch { return { ok: false, reason: "lost a race for a stale lock" }; }
+		if (!lockTakeover(dir, s)) return { ok: false, reason: "lost a race for a stale lock" };
 	}
-	writeFileSync(join(dir, "owner.json"), JSON.stringify({ holder, op, pid: process.pid, since: new Date().toISOString() }));
+	// REVIEW-2: the directory this call created, so a failed record write removes this lock and nothing else.
+	let mine: number | undefined;
+	try { mine = statSync(dir).ino; } catch {}
+	beforeOwnerWrite?.(); // self-test only (REVIEW-2): stands for another party acting between the mkdir and the record
+	try { writeOwner(dir, { holder, op, pid: process.pid, since: new Date().toISOString() }); } catch {
+		// Another party moved or changed the fresh lock (a stale-lock takeover based on an older judgement). Give up as
+		// with-ops-lock.sh does, removing the directory only if it is still the one created here. Residual: if the other
+		// party puts the moved copy back after this, that copy (with at most a temporary record file) reads as held for 6 h.
+		try { if (mine !== undefined && statSync(dir).ino === mine) rmSync(dir, { recursive: true, force: true }); } catch {}
+		return { ok: false, reason: "lost a race for a stale lock" };
+	}
 	// Set, then check again: patch-monthly.sh takes patch.lock and THEN looks at ops.lock, so with both
 	// sides setting their own flag before looking at the other's, they can never both go ahead.
 	// (A run that has just made its directory has no owner record yet: that reads as held, so the order still holds.)
@@ -181,7 +311,9 @@ export function lockSetPid(holder: string, pid: number, dir = LOCK_DIR): boolean
 	try {
 		const info: LockInfo = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8"));
 		if (info.holder !== holder) return false;
-		writeFileSync(join(dir, "owner.json"), JSON.stringify({ ...info, pid }));
+		const before = statSync(dir); // REVIEW-3: the rename inside writeOwner moves the mtime the 6 h rule reads; put it back
+		writeOwner(dir, { ...info, pid });
+		utimesSync(dir, before.atime, before.mtime);
 		return true;
 	} catch { return false; }
 }
@@ -217,7 +349,7 @@ async function xo(rel: string): Promise<any> {
 async function xoPost(rel: string, body?: unknown): Promise<unknown> {
 	const extra = ["-X", "POST", ...(body === undefined ? [] : ["-H", "content-type: application/json", "--data-binary", JSON.stringify(body)])];
 	const r = await run("/bin/zsh", [join(SCRIPTS, "xo-api.sh"), rel, ...extra], { timeoutMs: 600_000 });
-	if (r.code !== 0) throw new VerbError(502, `XO action failed (exit ${r.code}): ${scrub(r.out).slice(0, 300)}`);
+	if (r.code !== 0) throw new VerbError(502, `XO action failed (exit ${r.code}): ${scrubCut(r.out, 300, "head")}`);
 	try { return JSON.parse(r.out); } catch { return r.out.trim().slice(0, 300) || "ok"; }
 }
 const GiB = (b: number) => Math.round((b / 2 ** 30) * 10) / 10;
@@ -258,6 +390,14 @@ async function vmByName(name: string) {
  *  device d on that network serves <sbxPrefix>.(d-1).0/24, site.conf), and `ip_ok` says the VM's NICs are all on that network AND the
  *  address its guest agent reports is inside that subnet. The address is the guest's own claim: the agent connects
  *  only when ip_ok is true, so a sandbox cannot point it at another owner's sandbox. */
+/** Is `ip` (the guest's own claim) an address inside its owner's subnet `prefix` ("<sbxPrefix>.<n>.", from prefixOf in
+ *  sandboxes())? F09/E003: the full-address shape test is built from the configured sandbox prefix (site.conf
+ *  SITE_SBX_PREFIX). It used to be a regular-expression literal with this site's prefix typed in, which carried a site
+ *  value in tracked code (in escaped form, so the pre-commit scan missed it) and would have refused every sandbox had
+ *  the prefix ever changed. */
+export function sandboxAddressOk(ip: unknown, prefix: string | null, sbxPrefix: string): boolean {
+	return Boolean(prefix && typeof ip === "string" && ip.startsWith(prefix) && new RegExp(`^${escapeRe(sbxPrefix)}\\.\\d{1,3}\\.\\d{1,3}$`).test(ip));
+}
 async function sandboxes() {
 	const everything = await vms();
 	const list = everything.filter((v) => v.tags.includes("sandbox"));
@@ -274,7 +414,7 @@ async function sandboxes() {
 		const network = owner ? `agents-${owner}` : null, prefix = prefixOf(network);
 		const onHome = v.networks.length > 0 && v.networks.every((n: any) => n.network === network);
 		return { name: v.name, uuid: v.uuid, owner, network, subnet: prefix ? `${prefix}0/24` : null,
-		ip_ok: Boolean(onHome && prefix && typeof v.ip === "string" && v.ip.startsWith(prefix) && /^10\.77\.\d{1,3}\.\d{1,3}$/.test(v.ip)),
+		ip_ok: Boolean(onHome && sandboxAddressOk(v.ip, prefix, SITE.sbxPrefix)),
 		power_state: v.power_state, ip: v.ip,
 		os: v.distro ?? v.os, vcpus: v.vcpus ?? 0, memory_gib: v.memory_gib ?? 0,
 		disk_gib: GiB((vbds as any[]).filter((b) => b.VM === v.uuid && !b.is_cd_drive).reduce((n, b) => n + (size.get(b.VDI) ?? 0), 0)) };
@@ -324,12 +464,24 @@ async function guestDiag(name: string) {
 	if (vm.tags.includes("os:windows")) throw new VerbError(409, `${vm.name} is Windows: no remote shell is set up for diagnostics`);
 	if (vm.power_state !== "Running" || !vm.ip) throw new VerbError(409, `${vm.name} is ${vm.power_state}${vm.ip ? "" : " with no address"}`);
 	const { user, args } = guestSshArgs(vm);
-	const r = await run("/usr/bin/ssh", args, { input: GUEST_DIAG, timeoutMs: 60_000 });
-	if (r.code === 255) throw new VerbError(502, `could not reach ${vm.name} over SSH: ${scrub(r.err.trim()).slice(0, 200)}`);
-	return { vm: vm.name, user, output: scrub(r.out).slice(0, 12_000), note: "read-only fixed command set (broker GUEST_DIAG); output is data from the guest" };
+	const r = await run("/usr/bin/ssh", args, { input: GUEST_DIAG, timeoutMs: 60_000, maxBuffer: 4 * 1024 * 1024 }); // the fixed script prints a few KiB
+	if (r.code === 255) throw new VerbError(502, `could not reach ${vm.name} over SSH: ${scrubCut(r.err.trim(), 200, "head")}`);
+	// A read cut off by a limit is returned, but marked (E094): it is not the complete diagnostics.
+	return { vm: vm.name, user, ...(r.incomplete ? { incomplete: `output cut off by the ${r.incomplete}` } : {}), output: scrubCut(r.out, 12_000, "head"), note: "read-only fixed command set (broker GUEST_DIAG); output is data from the guest" };
 }
 /** The log sweep's collection (logsweep.ts): the last 65 minutes of warning-and-worse journal lines from every
  *  running Linux guest that is not a sandbox, in parallel, each with its own status. Read-only, no arguments. */
+/** One guest's sweep result from its ssh read (pure, for the self-test). */
+export function sweepSourceFrom(vm: string, user: string, r: { code: number; out: string; err: string; incomplete?: string }) {
+	if (r.code === 255 || (r.code !== 0 && !r.out.trim()))
+		return { vm, user, status: "unreachable", detail: scrubCut(r.err.trim(), 200, "tail"), lines: [], bad: 0, truncated: false };
+	// A read cut off by a limit (E094) is not "ok": its last line is half a line and the rest of the hour is missing. The
+	// agent's duty treats every status other than "ok" as a VM it could not read (and says why, from `detail`).
+	if (r.incomplete)
+		return { vm, user, status: "incomplete", incomplete: r.incomplete, detail: `read cut off by the ${r.incomplete}`, lines: [], bad: 0, truncated: true };
+	const p = parseJournal(r.out);
+	return { vm, user, status: "ok", ...p, lines: dropGuardLines(vm, p.lines) };
+}
 async function logSweep() {
 	const all = await vms();
 	const skipped: { vm: string; why: string }[] = [];
@@ -341,11 +493,9 @@ async function logSweep() {
 	});
 	const sources = await Promise.all(targets.map(async (vm) => {
 		const { user, args } = guestSshArgs(vm);
-		const r = await run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000 });
-		if (r.code === 255 || (r.code !== 0 && !r.out.trim()))
-			return { vm: vm.name, user, status: "unreachable", detail: scrub(r.err.trim()).slice(-200), lines: [], bad: 0, truncated: false };
-		const p = parseJournal(r.out);
-		return { vm: vm.name, user, status: "ok", ...p, lines: dropGuardLines(vm.name, p.lines) };
+		// At most SWEEP_MAX_LINES + 1 journal lines arrive (head in JOURNAL_SWEEP); 16 MiB leaves room for long messages.
+		const r = await run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: 16 * 1024 * 1024 });
+		return sweepSourceFrom(vm.name, user, r);
 	}));
 	return { window_min: 65, at: new Date().toISOString(), sources, skipped,
 		not_swept: "dom0: its journal is not persistent (its logs are syslog files without priorities); Windows guests; sandboxes",
@@ -436,13 +586,19 @@ export function patchRunDay(year: number, month0: number): Date {
 	const firstTue = ((2 - firstDow + 7) % 7) + 1;
 	return new Date(Date.UTC(year, month0, firstTue + 8));
 }
+/** File names in `dir`, or none when the folder does not exist (E014: the git-ignored logs/ folder is made by the first
+ *  monthly run, so a fresh checkout has none, and /v1/patch-status answered 500). Only ENOENT is swallowed: any other
+ *  error (permissions, not a folder) still throws, so a real fault is not read as "no logs". */
+export function listOrEmpty(dir: string): string[] {
+	try { return readdirSync(dir); } catch (e: any) { if (e?.code === "ENOENT") return []; throw e; }
+}
 async function patchStatus() {
 	const stateFile = join(STATE_DIR, "patch-last-month");
 	const last = existsSync(stateFile) ? readFileSync(stateFile, "utf8").trim() : null;
 	const now = new Date();
 	const thisMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
 	const next = last === thisMonth ? patchRunDay(now.getFullYear(), now.getMonth() + 1) : patchRunDay(now.getFullYear(), now.getMonth());
-	const logs = readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
+	const logs = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 	const latest = logs.at(-1);
 	const summaries = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8").split("\n").filter((l) => /^=== \S+ \S+ (done\.|patch-monthly start)|PREFLIGHT FAILED/.test(l)) : []; // not the "result {json}" line
 	const launchd = await run("/bin/launchctl", ["list", "local.vmh000.patch-monthly"]);
@@ -498,10 +654,23 @@ function vmNameParam(raw: string): string {
 const PASSKEY_FILE = process.env.PASSKEY_FILE ?? join(STATE_DIR, "passkeys.json");
 let wa = createWebAuthn(PASSKEY_FILE);
 let logToLogMd = true; // the self-test turns this off
+/** The day heading and the text that logmd() hands to log-append.py for one entry (pure, for the self-test). */
+export function logmdEntry(text: string, now = new Date()): { day: string; input: string } {
+	// One call is one paragraph (F07): every run of control characters and Unicode line or paragraph separators becomes
+	// one space, so text from a caller (a plan's deny reason, a VM name, guest evidence) can never end the entry, start a
+	// "## day" heading or add an entry of its own. No call site builds a multi-line entry on purpose.
+	const oneLine = text.replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ");
+	// Day and time from ONE clock reading in local time (E015), as the scripts' `date +%F` and `date +%H:%M` do: the
+	// day used to be the UTC date, so in British Summer Time an entry made between 00:00 and 01:00 landed under the
+	// previous day's heading.
+	const p2 = (n: number) => String(n).padStart(2, "0");
+	const day = `${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())}`;
+	return { day, input: `**${p2(now.getHours())}:${p2(now.getMinutes())} ${oneLine}` };
+}
 async function logmd(text: string) {
 	if (!logToLogMd) return;
-	await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), join(PROJECT, "LOG.md"), new Date().toISOString().slice(0, 10)],
-		{ input: `**${new Date().toTimeString().slice(0, 5)} ${text}` });
+	const { day, input } = logmdEntry(text);
+	await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), join(PROJECT, "LOG.md"), day], { input });
 }
 const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) => {
 	let s = ""; req.on("data", (c) => { s += c; if (s.length > 64_000) reject(new VerbError(413, "body too large")); });
@@ -513,6 +682,8 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string) => lockAcquire(h, o), lockRelease: (h: string) => lockRelease(h),
 	lockSetPid: (h: string, p: number) => { lockSetPid(h, p); }, verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
 	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
+	// F05: cut-then-scrub for job-log lines and other long lower-trust text (for plans.ts's call sites; its package wires them).
+	scrubCut: (t: string, keep: number, side: "head" | "tail") => scrubCut(t, keep, side),
 	guardFinding: (uuid: string) => guard?.activeFinding(uuid),
 	// Static addresses for vm_build: the LAN prefix, and the addresses that are always taken (gateway, dom0, XO).
 	site: { lanPrefix: SITE.lanPrefix, reserved: [SITE.lanGw, SITE.dom0, SITE.xo] } });
@@ -539,18 +710,47 @@ const tcpProbe = (ip: string, port: number) => new Promise<boolean>((resolve) =>
 	const done = (ok: boolean) => { s.destroy(); resolve(ok); };
 	s.once("connect", () => done(true)); s.once("timeout", () => done(false)); s.once("error", () => done(false));
 });
+/** The autopilot's service check logs in exactly as guest_diag and the log sweep do (E006): it used to rebuild the
+ *  login and lacked the xoadmin case, so units listed for the Xen Orchestra VM (root login refused) could never be
+ *  checked. A VM with no address is an error, not a login to "undefined". */
+export function failedUnitsLogin(v: KrVm): { user: string; args: string[] } {
+	if (!v.ip) throw new Error(`${v.name} has no address`);
+	return guestSshArgs({ ip: v.ip, tags: v.tags });
+}
+/** Read the check's output (E006). The script ends with `true`, so any non-zero exit (255: SSH could not log in; 1 with
+ *  `incomplete`: killed at the time limit) means the check did not run: that THROWS, so it never reads as "nothing
+ *  failed". (autopilot.ts still maps a throw to an empty list: handed off to its package.) */
+export function failedUnitsFrom(r: { code: number; out: string; err: string; incomplete?: string }): string[] {
+	if (r.code !== 0 || r.incomplete) throw new Error(`service check failed (exit ${r.code}${r.incomplete ? `, ${r.incomplete}` : ""}): ${scrubCut(r.err.trim(), 160, "tail")}`);
+	return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
+}
+/** The agent's own snapshots (done snapshot_create plans, by the uuid XO returned) that STILL EXIST in XO (`existing`:
+ *  the uuids of XO's vm-snapshots). E007: nothing marks a plan's snapshot as deleted, so after the autopilot (or the
+ *  owner) had deleted one, the same record was offered again every day; runbook.sh failed with "no such snapshot" and
+ *  the circuit breaker opened. Filtering against what exists ends that, whoever deleted it. */
+export function agentSnapshotsFrom(plans: any[], existing: Set<string>): { uuid: string; name: string; vm: string; created: number }[] {
+	// E095: XO answers the snapshot action with {"id": "<uuid>"}, or in some versions with an href string
+	// (".../vm-snapshots/<uuid>"); read both as patch-linux.sh does (.id of an object, else the string's last path
+	// segment), and keep only a well-formed uuid. The `existing` filter still has the last word.
+	const idOf = (r: unknown) => {
+		const s = r && typeof r === "object" ? String((r as any).id ?? "") : typeof r === "string" ? r.trim().split("/").pop() ?? "" : "";
+		return /^[0-9a-f-]{36}$/.test(s) ? s : "";
+	};
+	return plans.filter((p: any) => p && p.verb === "snapshot_create" && p.status === "done" && idOf(p.result))
+		.filter((p: any) => existing.has(idOf(p.result)))
+		.map((p: any) => ({ uuid: idOf(p.result), name: p.resolved.snapshot, vm: p.resolved.vm, created: Date.parse(p.created) }));
+}
 function autopilotDeps() {
 	const g = guardDeps();
 	return {
 		stateDir: STATE_DIR, configFile: join(PROJECT, "..", "management-agent", "remediation.json"),
 		dom0: g.dom0, probe: tcpProbe, busy: g.busy, logmd, notify: g.notify,
 		failedUnits: async (v: KrVm, units: string[]) => {
-			const user = v.tags.includes("agent-built") ? "ops" : "root";
-			const args = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ...(user === "ops" ? ["-o", `UserKnownHostsFile=${join(homedir(), ".ssh/known_hosts_vmh000")}`] : []),
-				"-i", join(homedir(), ".ssh/vmh000_xcpng_ed25519"), `${user}@${v.ip}`, "bash -s"];
+			const { args } = failedUnitsLogin(v);
 			// Unit names were checked against a strict pattern; they go in as single-quoted words.
-			const r = await run("/usr/bin/ssh", args, { input: units.map((u) => `[ "$(systemctl is-failed '${u}')" = failed ] && echo '${u}'`).join("\n") + "\ntrue\n", timeoutMs: 30_000 });
-			return r.out.split("\n").map((x) => x.trim()).filter(Boolean);
+			// 1 MiB (REVIEW-1): the output is unit names, and its stderr is now scrubbed whole before it is cut.
+			const r = await run("/usr/bin/ssh", args, { input: units.map((u) => `[ "$(systemctl is-failed '${u}')" = failed ] && echo '${u}'`).join("\n") + "\ntrue\n", timeoutMs: 30_000, maxBuffer: 1024 * 1024 });
+			return failedUnitsFrom(r);
 		},
 		backupState: async () => {
 			// Jobs come from the SCHEDULES (every scheduled job, VM or metadata: backup/jobs/metadata does not list the
@@ -562,7 +762,7 @@ function autopilotDeps() {
 			});
 		},
 		patchFailed: async () => {
-			const logs = readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
+			const logs = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 			const latest = logs.at(-1);
 			if (!latest) return { month: "", vms: [] };
 			// Names come from the run's machine-readable result line, not from the free-text summary (autopilot.ts).
@@ -571,9 +771,12 @@ function autopilotDeps() {
 		agentSnapshots: async () => {
 			// Only snapshots the agent's own approved plans created, by the UUID XO returned (never by name).
 			const dir = join(STATE_DIR, "plans");
-			return readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => { try { return JSON.parse(readFileSync(join(dir, f), "utf8")); } catch { return undefined; } })
-				.filter((p: any) => p && p.verb === "snapshot_create" && p.status === "done" && /^[0-9a-f-]{36}$/.test(String(p.result?.id ?? "")))
-				.map((p: any) => ({ uuid: p.result.id, name: p.resolved.snapshot, vm: p.resolved.vm, created: Date.parse(p.created) }));
+			const all = readdirSync(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => { try { return JSON.parse(readFileSync(join(dir, f), "utf8")); } catch { return undefined; } });
+			// The same read (and cache) as vmDetail(). If XO cannot be read this throws, and the autopilot deletes nothing
+			// this time: never the unfiltered list.
+			const snaps = await cached("snapshots", 10_000, () => xo("vm-snapshots?fields=uuid,name_label,snapshot_time,$snapshot_of"));
+			if (!Array.isArray(snaps)) throw new Error("XO vm-snapshots did not return a list");
+			return agentSnapshotsFrom(all, new Set((snaps as any[]).map((s) => String(s?.uuid))));
 		},
 		osOf: async (vm: string) => ((await vmByName(vm)).tags.includes("os:windows") ? "windows" as const : "linux" as const),
 		runPlan: async (verb: string, args: Record<string, unknown>, summary: string, key: string, by: string) => {
@@ -598,7 +801,7 @@ function guardDeps() {
 			const r = await run("/bin/zsh", [join(SCRIPTS, "vm-contain.sh"), "pause", vm, reason], { timeoutMs: 120_000 });
 			const line = r.out.trimEnd().split("\n").at(-1) ?? "";
 			cache.clear();
-			return { ok: r.code === 0 && line.startsWith("CONTAIN_OK"), line: scrub(line) };
+			return { ok: r.code === 0 && line.startsWith("CONTAIN_OK"), line: scrubCut(line, 500, "head") };
 		},
 		// Legitimately busy: the monthly patch run or an XO backup (all VMs), or a job holding the lock (the VMs its
 		// operation names). XO being down must not stop the guard: then only patch.lock and the lock count.
@@ -704,13 +907,31 @@ const tokenOk = (req: IncomingMessage, token: Buffer) => {
 	const got = Buffer.from(String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
 	return got.length === token.length && timingSafeEqual(got, token);
 };
+/** Wrap an async request listener so that its promise can never reject unobserved (F02, 2026-12-01). node:http does
+ *  not watch the promise an async listener returns, and Node's default for an unhandled rejection is to end the
+ *  process: one bad request then stopped the broker, and with it the guard, the autopilot and every plan route. This
+ *  backstop logs the error (scrubbed) and ends only that one response; the listener's own try/catch still answers
+ *  every error it knows about. Deliberately not a process-wide unhandledRejection handler, which would hide faults
+ *  elsewhere in the process as well. */
+export function guardedListener(fn: (req: IncomingMessage, res: ServerResponse) => Promise<unknown>) {
+	return (req: IncomingMessage, res: ServerResponse) => {
+		fn(req, res).catch((e: any) => {
+			try { console.error(scrub(String(e?.stack ?? e))); } catch { /* logging must not throw here */ }
+			res.destroy();
+		});
+	};
+}
 export function startServer(token: string, port: number, host = "127.0.0.1"): Promise<Server> {
 	const tok = Buffer.from(token);
-	const server = createServer(async (req, res) => {
+	const server = createServer(guardedListener(async (req, res) => {
 		const t0 = Date.now();
-		const url = new URL(req.url ?? "/", "http://broker");
+		// Parsed inside the try (F02), in the same place as before (ahead of the token check, which no route precedes):
+		// Node's HTTP parser accepts targets such as "//" or "//x:y/" that new URL() refuses, and a throw here used to
+		// reject the listener before any answer. Such a target is now a 400.
+		let url: URL | undefined;
 		let status = 200;
 		try {
+			try { url = new URL(req.url ?? "/", "http://broker"); } catch { status = 400; return send(res, 400, { error: "bad request target" }); }
 			if (!tokenOk(req, tok)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
 			if (req.method === "POST") {
 				for (const [re, route] of POST_ROUTES) {
@@ -726,14 +947,28 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			status = 404; send(res, 404, { error: `no verb ${url.pathname}` });
 		} catch (e: any) {
 			status = e instanceof VerbError ? e.status : e instanceof WebAuthnError ? 400 : 500;
-			send(res, status, { error: e instanceof VerbError || e instanceof WebAuthnError ? e.message : "internal error" });
+			// A response whose headers are already out cannot carry an error body: send() would throw
+			// ERR_HTTP_HEADERS_SENT inside this catch. End that one connection instead (F02).
+			if (res.headersSent) res.destroy();
+			else send(res, status, { error: e instanceof VerbError || e instanceof WebAuthnError ? e.message : "internal error" });
 			if (!(e instanceof VerbError || e instanceof WebAuthnError)) console.error(scrub(String(e?.stack ?? e)));
 		} finally {
-			// One line per request; the path is scrubbed too, and query strings are dropped.
-			console.log(`${new Date().toISOString()} ${req.method} ${scrub(url.pathname)} ${status} ${Date.now() - t0}ms`);
+			// One line per request; the path is scrubbed too, and query strings are dropped. A target that could not be
+			// parsed is not echoed at all.
+			console.log(`${new Date().toISOString()} ${req.method} ${url ? scrub(url.pathname) : "(target not parsed)"} ${res.headersSent ? res.statusCode : status} ${Date.now() - t0}ms`); // the status really sent (REVIEW-6)
 		}
+	}));
+	// E096: a failed listen (EADDRINUSE) emitted 'error' with no listener, an uncaught exception. Now it rejects the start,
+	// so the caller decides (main's top-level await still ends the process: launchd restarts it, as before), and a
+	// later server error is logged instead of ending the process.
+	return new Promise((resolve, reject) => {
+		server.once("error", reject);
+		server.listen(port, host, () => {
+			server.off("error", reject);
+			server.on("error", (e: any) => console.error(`${new Date().toISOString()} server error: ${scrub(String(e?.code ?? e))}`));
+			resolve(server);
+		});
 	});
-	return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -746,10 +981,23 @@ async function selftest(): Promise<number> {
 	wa = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`)); // never the live store
 	const k = await loadKnownSecrets();
 	check("real secrets registered for scrubbing (values held in memory only)", k.loaded > 0 && KNOWN.some((x) => x.name === "BROKER_TOKEN"), `${k.loaded} registered incl. BROKER_TOKEN, ${k.skipped} skipped`);
+	{
+		// E025: the hourly refresh must never shrink the exact-value list because the Keychain could not be read. Fake
+		// sources only (no Keychain access here); the real list is put back afterwards.
+		const real = KNOWN;
+		let listingFailed = false;
+		try { secretNamesFrom({ code: 51, out: "" }); } catch { listingFailed = true; }
+		KNOWN = [{ name: "FAKE_A", value: "fake-old-value-aaaa" }, { name: "FAKE_B", value: "fake-old-value-bbbb" }];
+		await loadKnownSecrets({ names: async () => ["FAKE_A", "FAKE_B", "FAKE_USER"], get: async (n) => (n === "FAKE_B" ? "fake-new-value-bbbb" : undefined) });
+		const vals = new Set(KNOWN.map((x) => x.value));
+		check("E025: a failed Keychain listing is an error, and a value that could not be read or was rotated stays scrubbed", listingFailed
+			&& vals.has("fake-old-value-aaaa") && vals.has("fake-old-value-bbbb") && vals.has("fake-new-value-bbbb"), `listing ${listingFailed ? "refused" : "read as empty"}, ${KNOWN.length} values kept`);
+		KNOWN = real;
+	}
 
 	// 0. Real files the broker serves from: scrub them and count redactions BY LABEL only. An exact-value
 	//    hit ([REDACTED:<ITEM>]) would mean a real secret sits in a repo file: that is a FAIL to act on.
-	const realFiles = [join(PROJECT, "LOG.md"), ...readdirSync(join(PROJECT, "logs")).filter((f) => /^patch-.*\.log$/.test(f)).map((f) => join(PROJECT, "logs", f))];
+	const realFiles = [join(PROJECT, "LOG.md"), ...listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-.*\.log$/.test(f)).map((f) => join(PROJECT, "logs", f))];
 	const labels = new Map<string, number>();
 	for (const file of realFiles) for (const m of scrub(readFileSync(file, "utf8")).matchAll(/\[REDACTED(?::([A-Za-z0-9_-]+))?\]/g)) labels.set(m[1] ?? "field", (labels.get(m[1] ?? "field") ?? 0) + 1);
 	// *_EMAIL items are account identifiers, not credentials: still scrubbed from every response, but a
@@ -783,6 +1031,35 @@ async function selftest(): Promise<number> {
 	check("scrub keeps JSON valid", (() => { try { JSON.parse(scrub(JSON.stringify({ key: pem, password: "x1234567", n: 1 }), fakeKnown)); return true; } catch { return false; } })());
 	const plain = "VM lab-rhel at 192.0.2.17 uuid 3f2a9c41-0b7d-4e55-9a6e-1c2d3e4f5a6b, 40% used; XO API + agent token: host connected";
 	check("scrub leaves ordinary text alone", scrub(plain, fakeKnown) === plain);
+	// F05: guest output used to be scrubbed whole and cut afterwards, and two patterns were quadratic, so a guest could
+	// hold the broker's event loop for tens of seconds. Timed cases (each must be far below the 100 ms limit), then
+	// keys and planted values that straddle a cut must still not survive.
+	{
+		const ms = (f: () => unknown) => { const t = performance.now(); f(); return Math.round(performance.now() - t); };
+		const headers = `-----BEGIN OPENSSH ${PK}-----\n`.repeat(Math.ceil(2 ** 20 / 37));
+		const keyword = '"' + "token".repeat(26_000) + '"'; // 128 KiB of one quoted field name made of the keyword
+		const tH = ms(() => scrub(headers, fakeKnown)), tK = ms(() => scrub(keyword, fakeKnown)), tC = ms(() => scrubCut(headers, 12_000, "head", fakeKnown));
+		check("F05: 1 MiB of key headers with no END marker scrubs in under 100 ms", tH < 100, `${tH} ms`);
+		check("F05: 128 KiB of a quoted repeated keyword scrubs in under 100 ms", tK < 100, `${tK} ms`);
+		check("F05: cutting 1 MiB of key headers to 12,000 characters takes under 100 ms", tC < 100, `${tC} ms`);
+		const hex = PLANT.split("-")[2], body = "b3BlbnNzaC1rZXktdjEAAAAA";
+		const leaks = (s: string) => s.includes(hex) || s.includes(body);
+		check("F05: a key straddling a head cut does not survive", !leaks(scrubCut("x".repeat(11_950) + pem + "y".repeat(500), 12_000, "head", fakeKnown)));
+		check("F05: a key straddling a tail cut does not survive", !leaks(scrubCut("a".repeat(1000) + pem + "z".repeat(150), 200, "tail", fakeKnown)));
+		check("F05: a planted value straddling a head or a tail cut does not survive", !leaks(scrubCut("x".repeat(11_995) + PLANT + "y".repeat(50_000), 12_000, "head", fakeKnown))
+			&& !leaks(scrubCut("y".repeat(50_000) + PLANT + "x".repeat(195), 200, "tail", fakeKnown)));
+		// Redactions before the cut shrink the text: the zone next to the first cut must not slide into what is kept.
+		const shrink = pem.repeat(Math.ceil(40_000 / pem.length)), at = 12_000 + 16 * 1024 - 5;
+		const slid = (shrink + "q".repeat(100_000)).slice(0, at) + PLANT + "w".repeat(60_000);
+		check("F05: a value at the edge of the first cut does not slide into the kept part after redactions", !leaks(scrubCut(slid, 12_000, "head", fakeKnown)) && scrubCut(slid, 12_000, "head", fakeKnown) === scrub(slid, fakeKnown).slice(0, 12_000));
+		// REVIEW-1: a secret-named JSON field whose value is longer than the margin used to be cut inside its value (no
+		// closing quote in a head piece, no field name in a tail piece), so the shape pattern missed it.
+		const longVal = "Zq".repeat(8500);
+		const jHead0 = '"password":"' + longVal + '"', jHead = "x".repeat(11_980) + jHead0, jTail = "y".repeat(500) + jHead0 + "x".repeat(150);
+		const zq = (s: string) => s.includes("ZqZqZq");
+		check("REVIEW-1: a long secret JSON value cut by a head cut does not survive", !zq(scrubCut(jHead0, 12_000, "head", fakeKnown)) && !zq(scrubCut(jHead, 12_000, "head", fakeKnown)));
+		check("REVIEW-1: a long secret JSON value cut by a tail cut does not survive", !zq(scrubCut(jTail, 200, "tail", fakeKnown)) && scrubCut(jTail, 200, "tail", fakeKnown) === scrub(jTail, fakeKnown).slice(-200));
+	}
 
 	// 2. End to end: a server on a random port whose /v1/log reads a test file full of planted secrets,
 	//    with the planted value registered as known. Every verb's response is checked for the planted
@@ -801,6 +1078,17 @@ async function selftest(): Promise<number> {
 		const r = await fetch(`http://127.0.0.1:${port}${p}`, { headers: tok ? { authorization: `Bearer ${tok}` } : {} });
 		return { status: r.status, text: await r.text() };
 	};
+	{
+		// E094: a read cut off by the time limit or the output limit must say so, never pass as a complete result.
+		const slow = await run("/bin/sh", ["-c", "echo partial; sleep 5"], { timeoutMs: 300 }) as any;
+		const big = await run("/bin/sh", ["-c", "yes | head -c 200000"], { maxBuffer: 1000 }) as any;
+		check("E094: run() reports a time-limit kill and an output-limit overrun", slow.incomplete === "time limit" && big.incomplete === "output limit" && !(await run("/bin/sh", ["-c", "exit 3"]) as any).incomplete,
+			`${slow.incomplete ?? "none"}, ${big.incomplete ?? "none"}`);
+		const line = JSON.stringify({ PRIORITY: "4", MESSAGE: "m", __REALTIME_TIMESTAMP: "1764590000000000", _SYSTEMD_UNIT: "u" });
+		const cutRead = sweepSourceFrom("lab-a", "root", { code: 1, out: `${line}\n{"PRIORI`, err: "", incomplete: "time limit" }) as any;
+		const fullRead = sweepSourceFrom("lab-a", "root", { code: 0, out: `${line}\n`, err: "" }) as any;
+		check("E094: a sweep read cut off by a limit is not reported as ok", cutRead.status !== "ok" && cutRead.incomplete === "time limit" && fullRead.status === "ok" && fullRead.incomplete === undefined, `status ${cutRead.status}`);
+	}
 	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
 	check("auth: wrong token refused", (await get("/v1/ping", "x".repeat(48))).status === 401);
 	check("read-only: POST refused", (await fetch(`http://127.0.0.1:${port}/v1/vms`, { method: "POST", headers: { authorization: `Bearer ${token}` } })).status === 405);
@@ -818,6 +1106,33 @@ async function selftest(): Promise<number> {
 	const spaced = await get("/v1/vms/" + encodeURIComponent("[restore test] lab-rhel"));
 	check("bracketed, spaced VM names are looked up (404 from the list, not 'no verb')", spaced.status === 404 && spaced.text.includes("no VM called [restore test] lab-rhel"));
 	check("a VM name with / is refused", (await get("/v1/vms/..%2Fhosts")).status === 400);
+	// F02: a request target that Node's HTTP parser accepts but new URL() refuses ("GET //") used to reject the async
+	// listener before the try block and end the whole broker process. Sent over a raw socket so "//" really arrives.
+	const rawReq = (line: string, tok: string | null) => new Promise<string>((resolve) => {
+		const s = connect({ host: "127.0.0.1", port });
+		let buf = "";
+		s.on("data", (c) => { buf += c; }); s.on("close", () => resolve(buf)); s.on("error", () => resolve(buf));
+		s.write(`${line}\r\nHost: x\r\n${tok ? `Authorization: Bearer ${tok}\r\n` : ""}Connection: close\r\n\r\n`);
+	});
+	const noTok = await rawReq("GET // HTTP/1.1", null), withTok = await rawReq("GET //x:y/ HTTP/1.1", token);
+	check("F02: GET // without a token is a 400 and does not end the broker", /^HTTP\/1\.1 400 /.test(noTok), noTok.split("\r\n")[0] || "no response");
+	check("F02: an unparsable target with the token is a 400 and the broker keeps serving", /^HTTP\/1\.1 400 /.test(withTok) && (await get("/v1/ping")).status === 200, withTok.split("\r\n")[0] || "no response");
+	{
+		// F02 case 2: a handler that throws after writeHead(200) ends that one response; the next request is served.
+		const scratch = createServer(guardedListener(async (req, res) => {
+			if (req.url === "/late-throw") { res.writeHead(200); res.write("partial"); throw new Error("planted failure after the headers"); }
+			res.writeHead(200); res.end("ok");
+		}));
+		await new Promise<void>((r) => scratch.listen(0, "127.0.0.1", () => r()));
+		const sp = (scratch.address() as any).port;
+		const late = await fetch(`http://127.0.0.1:${sp}/late-throw`).then((r) => r.text()).then(() => "complete", () => "cut off");
+		const next = await fetch(`http://127.0.0.1:${sp}/next`).then((r) => r.text(), () => "");
+		check("F02: a handler that throws after its headers went out ends only that response; the next is served", late === "cut off" && next === "ok", `${late}, next ${next || "no answer"}`);
+		// E096: a port already in use is a rejected start, not an uncaught 'error' event that ends the process.
+		const clash = await startServer(token, sp).then((s) => { s.close(); return "started"; }, (e: any) => `refused: ${e?.code ?? e}`);
+		check("E096: starting on a port in use rejects the start (no uncaught server error)", clash.startsWith("refused"), clash);
+		scratch.close();
+	}
 	server.close();
 
 	// 3. Operation lock, in a scratch directory.
@@ -826,6 +1141,75 @@ async function selftest(): Promise<number> {
 	check("lock: second holder refused", !lockAcquire("selftest-b", "test", ld, pl).ok);
 	check("lock: status shows the holder", lockStatus(ld, pl).info?.holder === "selftest-a");
 	check("lock: only the holder releases", !lockRelease("selftest-b", ld) && lockRelease("selftest-a", ld));
+	{
+		// E093: a stale-lock takeover must take over only the lock it judged stale. Two parties that both judged it stale
+		// used to remove each other's fresh lock (remove, then create) and both go ahead.
+		const dead = spawnSync("/usr/bin/true").pid as number; // a pid that has just ended
+		const record = (holder: string, pid: number) => writeFileSync(join(ld, "owner.json"), JSON.stringify({ holder, op: "test", pid, since: new Date().toISOString() }));
+		mkdirSync(ld); record("crashed", dead);
+		const judged = lockJudge(ld, pl, () => "");
+		// Party A takes the stale lock over first...
+		rmSync(ld, { recursive: true, force: true }); mkdirSync(ld); record("party-a", process.pid);
+		// ...then party B, holding the same old judgement, tries.
+		const bWon = lockTakeover(ld, judged);
+		const after = (() => { try { return JSON.parse(readFileSync(join(ld, "owner.json"), "utf8")).holder; } catch { return "none"; } })();
+		check("E093: a takeover based on an old judgement does not remove the lock another party just took", judged.stale === true && !bWon && after === "party-a", `B ${bWon ? "won" : "refused"}, holder now ${after}`);
+		// The same with no owner record on either side: an old bare directory judged stale, replaced by a fresh bare one.
+		rmSync(ld, { recursive: true, force: true }); mkdirSync(ld);
+		const old7h = new Date(Date.now() - 7 * 3600_000); utimesSync(ld, old7h, old7h);
+		const judgedBare = lockJudge(ld, pl, () => "");
+		rmSync(ld, { recursive: true, force: true }); mkdirSync(ld);
+		const bareWon = lockTakeover(ld, judgedBare);
+		check("E093: a fresh lock without an owner record is not taken over on an old bare lock's judgement", judgedBare.stale === true && !bareWon && existsSync(ld), bareWon ? "taken" : "kept");
+		// And the ordinary case still works: a stale lock is taken over, leaving nothing behind beside it.
+		rmSync(ld, { recursive: true, force: true }); mkdirSync(ld); record("crashed", dead);
+		const won = lockAcquire("selftest-e", "test", ld, pl, () => "");
+		const leftovers = readdirSync(dir).filter((f) => f.startsWith("ops.lock."));
+		check("E093: a stale lock is taken over and nothing is left beside it", won.ok && lockStatus(ld, pl, () => "").info?.holder === "selftest-e" && leftovers.length === 0, `${won.ok ? "taken" : won.reason}, ${leftovers.length} left`);
+		lockRelease("selftest-e", ld);
+		// E026: a lock without a READABLE owner record (none yet, garbage, or no valid pid) is held while younger than
+		// 6 h and stale after, on both sides (with-ops-lock.sh follows the same rule): a holder between its mkdir and
+		// its owner record must not be taken over.
+		const bare = (age_h: number, ownerText?: string) => {
+			rmSync(ld, { recursive: true, force: true }); mkdirSync(ld);
+			if (ownerText !== undefined) writeFileSync(join(ld, "owner.json"), ownerText);
+			const t = new Date(Date.now() - age_h * 3600_000); utimesSync(ld, t, t);
+			return lockStatus(ld, pl, () => "");
+		};
+		const young = [bare(0), bare(0, "{not json"), bare(0, JSON.stringify({ holder: "x", op: "y" })), bare(0, JSON.stringify({ holder: "x", op: "y", pid: "abc" }))];
+		const youngRefused = !lockAcquire("selftest-f", "test", ld, pl, () => "").ok; // the last of them is still on disk
+		const old = [bare(7), bare(7, "{not json"), bare(7, JSON.stringify({ holder: "x", op: "y" }))];
+		check("E026: without a readable owner record the lock is held for 6 h, then stale", young.every((s) => s.held && !s.stale) && youngRefused && old.every((s) => s.stale && !s.held),
+			`young ${young.map((s) => (s.held ? "held" : "free")).join(",")}; old ${old.map((s) => (s.stale ? "stale" : "held")).join(",")}`);
+		rmSync(ld, { recursive: true, force: true });
+		// The owner record is written whole (temporary name, then rename): nothing but owner.json is left in the lock.
+		const took = lockAcquire("selftest-g", "test", ld, pl, () => "").ok;
+		const setPid = lockSetPid("selftest-g", process.pid, ld);
+		const inLock = readdirSync(ld);
+		check("E026: the owner record is written by rename and nothing else is left in the lock", took && setPid && inLock.length === 1 && inLock[0] === "owner.json"
+			&& lockStatus(ld, pl, () => "").info?.pid === process.pid, inLock.join(","));
+		lockRelease("selftest-g", ld);
+		// REVIEW-2: when the owner record cannot be written (another party moved or changed the fresh lock in between),
+		// lockAcquire must give up cleanly, as with-ops-lock.sh does (remove its own lock, report a lost race), not throw
+		// and leave a record-less lock that reads as held for 6 h.
+		const tryAcq = (hook: () => void) => { try { return lockAcquire("selftest-h", "test", ld, pl, () => "", hook); } catch (e: any) { return { ok: false, reason: `threw ${e?.code ?? e}` }; } };
+		const r1 = tryAcq(() => mkdirSync(join(ld, "owner.json"))); // the record cannot be renamed into place
+		const r1Left = existsSync(ld);
+		const asideB = `${ld}.party-b`;
+		const r2 = tryAcq(() => renameSync(ld, asideB)); // another party has the fresh lock aside
+		const r2Kept = existsSync(asideB);
+		rmSync(asideB, { recursive: true, force: true });
+		check("REVIEW-2: a failed owner-record write is a lost race, and the caller removes only its own lock", !r1.ok && r1.reason === "lost a race for a stale lock" && !r1Left
+			&& !r2.ok && r2.reason === "lost a race for a stale lock" && r2Kept, `${r1.reason}, ${r1Left ? "lock left" : "lock removed"}; ${r2.reason}`);
+		rmSync(ld, { recursive: true, force: true });
+		// REVIEW-3: handing the lock to a job's pid must not restart the 6 h age clock (the record rename changes the
+		// directory's mtime; the in-place write before did not).
+		lockAcquire("selftest-i", "test", ld, pl, () => "");
+		const aged = new Date(Date.now() - 7 * 3600_000); utimesSync(ld, aged, aged);
+		lockSetPid("selftest-i", process.pid, ld);
+		check("REVIEW-3: handing the lock to a pid keeps its age", lockStatus(ld, pl, () => "").stale === true);
+		rmSync(ld, { recursive: true, force: true });
+	}
 	mkdirSync(pl);
 	check("lock: refused while the patch run holds patch.lock", !lockAcquire("selftest-c", "test", ld, pl).ok);
 	// patch.lock is held only while its run lives (patch-lock.ts): a killed run or a restart must not block for hours.
@@ -855,6 +1239,17 @@ async function selftest(): Promise<number> {
 	const sample = "# Log\n\nintro\n\n## 2026-11-29\n\n**a** one\n\n**b** two\n\n### Hashes\n\n| x | y |\n\n## 2026-11-30\n\n**c** three\nmore\n";
 	const got = recentEntries(sample, 2);
 	check("log entries skip reference sub-sections", got.length === 2 && got[0].text === "**b** two" && got[1].text === "**c** three\nmore" && got[1].day === "2026-11-30");
+	{
+		// F07: one logmd() call must be one LOG.md entry. A deny reason with line breaks and a heading used to add stand-alone
+		// entries under a day of the caller's choice (log-append.py writes its input as it is).
+		const forged = "Plan denied** `p-abc`: Start lab-a (a\n\n## 2099-01-01\n\n**00:00 X** y\u2028## 2099-01-02\u2029**00:01 Z** w\r\n\r\n## 2099-01-03). Nothing was changed.";
+		const e = logmdEntry(forged);
+		const doc = `# Log\n\n## ${e.day}\n\n**09:00 earlier** entry\n\n${e.input}\n`;
+		const after = recentEntries(doc, 10);
+		const oneLine = !/[\u0000-\u001f\u007f\u0085\u2028\u2029]/.test(e.input);
+		check("F07: one logmd() call is one LOG.md entry (no line breaks or headings from caller text)", after.length === 2 && after.every((x) => x.day === e.day) && oneLine,
+			`${after.length} entries, days ${[...new Set(after.map((x) => x.day))].join(" ")}`);
+	}
 	// 4. Passkeys with a SOFTWARE key against a SCRATCH store (never the live passkeys.json).
 	//    (Function scope, not a block: section 5 approves plans with the same software key.)
 		const scratch = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-${process.pid}.json`));
@@ -1046,6 +1441,31 @@ async function selftest(): Promise<number> {
 		const r4 = await pp.create({ verb: "sandbox_reset", args: { name: "sbx-held" }, as_owner: "alpha", key: "task-r4" });
 		check("contained: a policy reset of a contained sandbox waits for Touch ID (it would wipe the evidence)", r4.status === "pending");
 		siteSelftest(check);
+		{
+			// E006: the autopilot's service check logs in as guest_diag and the log sweep do, and a read that failed is an
+			// error, never "no failed units".
+			const kr = (tags: string[], ip?: string) => ({ name: "lab-a", uuid: "u-a", power: "Running", tags, ip });
+			check("E006: the service check logs in to the Xen Orchestra VM as xoadmin, to agent-built VMs as ops, to others as root",
+				failedUnitsLogin(kr([], SITE.xo)).user === "xoadmin" && failedUnitsLogin(kr(["agent-built"], "192.0.2.20")).user === "ops" && failedUnitsLogin(kr([], "192.0.2.21")).user === "root");
+			const throws = (r: any) => { try { failedUnitsFrom(r); return false; } catch { return true; } };
+			// E007: a snapshot the agent made and that is gone from XO (the autopilot deleted it, or the owner did) is not
+			// offered for deletion again (it failed every day, then opened the circuit breaker).
+			const u1 = "11111111-1111-1111-1111-111111111111", u2 = "22222222-2222-2222-2222-222222222222";
+			const sp = (id: unknown) => ({ verb: "snapshot_create", status: "done", result: id, resolved: { snapshot: "s", vm: "lab-a" }, created: "2026-11-01T00:00:00Z" });
+			const left = agentSnapshotsFrom([sp({ id: u1 }), sp({ id: u2 }), undefined], new Set([u2]));
+			check("E007: only agent snapshots that still exist in XO are offered for deletion", left.length === 1 && left[0].uuid === u2, left.map((s) => s.uuid.slice(0, 1)).join(","));
+			// E095: some XO versions answer the snapshot action with an href string instead of {"id": …} (patch-linux.sh
+			// handles both): such a snapshot is the agent's too.
+			const shapes = agentSnapshotsFrom([sp(`/rest/v0/vm-snapshots/${u1}`), sp({ id: u2 }), sp("ok"), sp(`/rest/v0/vm-snapshots/${u1}x`)], new Set([u1, u2]));
+			check("E095: a snapshot answered as an href string is recognised like one answered as {id}", shapes.length === 2 && shapes[0].uuid === u1 && shapes[1].uuid === u2, `${shapes.length} recognised`);
+			check("E006: an SSH failure, a killed read or a failed script is an error, not an empty list",
+				throws({ code: 255, out: "", err: "Permission denied" }) && throws({ code: 1, out: "", err: "", incomplete: "time limit" }) && throws({ code: 1, out: "x.service\n", err: "" })
+				&& JSON.stringify(failedUnitsFrom({ code: 0, out: "a.service\n\n", err: "" })) === '["a.service"]' && failedUnitsFrom({ code: 0, out: "", err: "" }).length === 0);
+		}
+		// F09 / E003: the sandbox address test follows the configured sandbox prefix (a test prefix here), not a literal.
+		check("F09: a sandbox address is judged by the configured sandbox prefix", sandboxAddressOk("10.99.0.5", "10.99.0.", "10.99")
+			&& !sandboxAddressOk("10.99.1.5", "10.99.0.", "10.99") && !sandboxAddressOk("10.99.0.5x", "10.99.0.", "10.99") && !sandboxAddressOk(null, "10.99.0.", "10.99")
+			&& !sandboxAddressOk("10.99.0.5", null, "10.99") && !sandboxAddressOk("10.990.0.5", "10.99", "10.99"));
 		logsweepSelftest(check);
 		await guardSelftest(check);
 		await autopilotSelftest(check);
@@ -1055,7 +1475,25 @@ async function selftest(): Promise<number> {
 	}
 	rmSync(join(tmpdir(), `vmh000-passkeys-selftest-${process.pid}.json`), { force: true });
 
+	{
+		// E014: logs/ is git-ignored and made by the first monthly run: a fresh checkout has none, and patch-status, the
+		// autopilot's patch check and this self-test used to throw. A missing folder is "no logs yet"; other errors still throw.
+		let missing: string;
+		try { missing = JSON.stringify(listOrEmpty(join(tmpdir(), `vmh000-no-such-logs-${process.pid}`))); } catch (e: any) { missing = `threw ${e?.code ?? e}`; }
+		let notDir = "returned";
+		try { listOrEmpty(fileURLToPath(import.meta.url)); } catch (e: any) { notDir = `threw ${e?.code ?? e}`; }
+		check("E014: a missing logs folder reads as no logs; a path that is not a folder still throws", missing === "[]" && notDir.startsWith("threw"), `${missing}, ${notDir}`);
+	}
 	check("patch day rule matches patch-monthly.sh (2026-12 -> 2026-12-09)", patchRunDay(2026, 11).toISOString().startsWith("2026-12-09"));
+	{
+		// E015: the entry's day heading and its time must come from the same (local) clock, as `date +%F` and
+		// `date +%H:%M` do in the scripts. A zone far from UTC makes the difference visible in any season.
+		const tz = process.env.TZ;
+		process.env.TZ = "Pacific/Auckland"; // UTC+13 on this date
+		const e = logmdEntry("x", new Date(Date.UTC(2026, 11, 1, 12, 30)));
+		if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz;
+		check("E015: LOG.md day and time come from the same local clock", e.day === "2026-12-02" && e.input.startsWith("**01:30 "), `${e.day} ${e.input.slice(2, 7)}`);
+	}
 	{
 		// Shape of XO's real `backup-jobs?fields=name,type,mode` answer on 2026-11-30 (names only, no secrets).
 		const bj = backupJobsFrom([
@@ -1074,7 +1512,13 @@ async function selftest(): Promise<number> {
 if (process.argv.includes("--selftest")) {
 	process.exit(await selftest());
 } else {
-	const k = await loadKnownSecrets();
+	// E025: a failed listing now throws (so a refresh keeps what it has). At START that would keep the broker, and the
+	// guard and autopilot with it, down until the Keychain answers: start as before with what could be read (nothing),
+	// say so loudly, and let the hourly refresh fill the list. Whether the broker should refuse to start is the owner's call.
+	const k = await loadKnownSecrets().catch((e: any) => {
+		console.error(`${new Date().toISOString()} could not read the Keychain items for scrubbing at start (${scrub(String(e?.message ?? e))}); scrubbing by shape only until the hourly refresh succeeds`);
+		return { loaded: 0, skipped: 0 };
+	});
 	const token = await secretGet("BROKER_TOKEN");
 	if (!token || token.length < 32) { console.error("BROKER_TOKEN missing from the Keychain (service vmh000-xcpng); run broker/make-token.sh"); process.exit(1); }
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
@@ -1082,6 +1526,22 @@ if (process.argv.includes("--selftest")) {
 	if (process.env.AUTOPILOT_OFF !== "1") { autopilot = createAutopilot(autopilotDeps()); autopilot.start(60_000); }
 	await startServer(token, PORT);
 	console.log(`${new Date().toISOString()} vmh000 broker (phase 5: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
-	// Re-read the Keychain hourly so a rotated credential is still scrubbed.
-	setInterval(() => { loadKnownSecrets().catch(() => {}); }, 3600_000).unref();
+	// Re-read the Keychain hourly so a rotated credential is still scrubbed. Counts only are logged (never names or values);
+	// a failed listing or fewer items read than last time is logged as an error and notified once (E025), and the values
+	// already held stay in use either way.
+	let lastLoaded = k.loaded, refreshFailing = false;
+	setInterval(() => {
+		loadKnownSecrets().then((r) => {
+			console.log(`${new Date().toISOString()} secret refresh: ${r.loaded} read, ${r.skipped} skipped, ${KNOWN.length} values scrubbed`);
+			if (r.loaded < lastLoaded) {
+				console.error(`${new Date().toISOString()} secret refresh: only ${r.loaded} of ${lastLoaded} items could be read; earlier values stay scrubbed`);
+				notifyMac("vmh000 broker", `Only ${r.loaded} of ${lastLoaded} Keychain items could be read for scrubbing; earlier values stay scrubbed.`).catch(() => {});
+			}
+			lastLoaded = r.loaded; refreshFailing = false;
+		}).catch((e: any) => {
+			console.error(`${new Date().toISOString()} secret refresh failed (${scrub(String(e?.message ?? e))}); the ${KNOWN.length} values already held stay in use`);
+			if (!refreshFailing) notifyMac("vmh000 broker", "The hourly Keychain refresh for scrubbing failed; the values already held stay in use.").catch(() => {});
+			refreshFailing = true;
+		});
+	}, 3600_000).unref();
 }
