@@ -306,6 +306,7 @@ export function paint() {
 	$("#fleet-updated").textContent = `${filtered ? `${shown} of ` : ""}${plural(fleet.rows.length, "vm")} · inventory ${inv?.generated_at ? `${fmtDate(inv.generated_at).slice(5)} (${ago(inv.generated_at)})` : "not collected yet"}${inv?.running ? " · collecting now" : inv?.next_run ? ` · next ${fmtDate(inv.next_run).slice(11)}` : ""} · xo ${new Date(fleet.loadedAt).toLocaleTimeString("en-GB")}`;
 	const note = $("#fleet-note");
 	note.hidden = Boolean(inv && !fleet.error);
+	if (!note.hidden) note.className = "callout note inv-note"; // (a failed VM-list load turns it into an error callout: undo that)
 	if (!note.hidden) note.replaceChildren(h("span", { class: "label", text: "inventory" }), h("div", { text: fleet.error ? `The inventory did not load (${fleet.error}). Power, address and tags still come from Xen Orchestra; patch and unit columns show — until it does.` : "No inventory yet: patch and unit columns show — until the broker's first collection (every 6 h)." }));
 }
 
@@ -348,6 +349,8 @@ export function setOpen(name) {
 	ui.open = name; if (name) ui.cursor = name; paint();
 	if (name) ui.rowEls.get(`v:${name}`)?.scrollIntoView({ block: "nearest" });
 }
+/** Has the fleet table been built (skeleton and at least one paint)? */
+export const fleetReady = () => ui.built && fleet.loadedAt > 0;
 export function focusCursorRow() { if (ui.cursor) ui.rowEls.get(`v:${ui.cursor}`)?.focus({ preventScroll: true }); }
 
 /** Load the data and paint. Keeps the scroll position of the table (the reconcile keeps nodes; this is a guard for

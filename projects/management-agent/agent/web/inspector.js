@@ -35,7 +35,7 @@ const statusDot = (ok, text) => h("span", { class: `status ${ok === true ? "ok" 
 function noFigures(r) {
 	const inv = r.inv;
 	const text = !inv ? "No inventory for this VM yet: the broker collects every 6 h (sandboxes are left out)."
-		: inv.status === "skipped" ? `Not collected: ${inv.skipped_why ?? "skipped"}.${r.sandbox ? " Sandboxes trust only the sandbox key, so the inventory leaves them out." : ""}`
+		: inv.status === "skipped" ? `Not collected: ${inv.skipped_why ?? "skipped"}.${r.sandbox && !/sandbox/i.test(inv.skipped_why ?? "") ? " Sandboxes trust only the sandbox key, so the inventory leaves them out." : ""}`
 		: `The last collection ${inv.status === "failed" ? "failed" : "could not reach the VM"}${inv.detail ? ` (${inv.detail})` : ""}, and there is no earlier good collection.`;
 	return h("div", { class: "callout note" }, h("span", { class: "label", text: inv?.status ?? "no inventory" }), h("div", { text }));
 }
@@ -228,7 +228,7 @@ function header(r) {
 			h("button", { type: "button", class: "btn ghost icon", "aria-label": "Next VM", title: "Next VM in the table (])", disabled: i < 0 || i >= order.length - 1 ? true : null, onclick: () => step(1) }, "›"),
 			h("span", { class: "label muted", text: i >= 0 ? `${i + 1} / ${order.length}` : "not in the current filter" }),
 			h("div", { class: "grow" }),
-			h("button", { type: "button", class: "btn ghost", onclick: closeInspector, title: "Close the inspector (Esc)" }, "close ", h("span", { class: "kbd", text: "[esc]" }))),
+			h("button", { type: "button", class: "btn ghost", onclick: () => closeInspector(), title: "Close the inspector (Esc)" }, "close ", h("span", { class: "kbd", text: "[esc]" }))),
 		h("div", { class: "insp-title" }, h("span", { class: `pstate ${String(r.power).toLowerCase()}`, title: r.power }, h("span", { class: "sr-only", text: r.power })), h("h2", { class: "title-md", id: "insp-title", tabindex: "-1", text: r.name })),
 		h("div", { class: "insp-facts mono", text: facts.join(" · ") }),
 		h("div", { class: "row tight insp-actions" },
@@ -288,13 +288,14 @@ export function openInspector(name) {
 	paintTab(false); armStats();
 	if (!same) $("#insp-title").focus({ preventScroll: true });
 }
-export function closeInspector() {
+/** Close the drawer. `refocus`: give the keyboard focus back to the fleet row (not when a tab change closes it). */
+export function closeInspector(refocus = true) {
 	if (!insp.name) return;
 	insp.name = null; clearInterval(insp.statsTimer); insp.seq++;
 	$("#inspector").hidden = true; $("#inspector").replaceChildren();
 	document.body.classList.remove("inspecting");
 	setOpen(null);
-	if (hooks.currentTab() === "fleet") focusCursorRow();
+	if (refocus && hooks.currentTab() === "fleet") focusCursorRow();
 }
 function step(delta) {
 	const order = visibleOrder(), i = order.indexOf(insp.name);
@@ -328,6 +329,7 @@ export function refreshInspector() {
 		box.replaceChild(fresh, old);
 		if (fi >= 0) focusables(fresh)[fi]?.focus({ preventScroll: true });
 	}
-	if (insp.tab === "safety" && $("#insp-body input")?.value) return;
+	const reason = $("#insp-body .stop-panel input");
+	if (insp.tab === "safety" && reason && (reason.value || document.activeElement === reason)) return;
 	if (["overview", "patch", "processes", "safety"].includes(insp.tab) || !r) paintTab(true);
 }

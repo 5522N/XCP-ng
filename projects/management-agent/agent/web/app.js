@@ -27,8 +27,8 @@
 // next VM in the inspector · 1-7 inspector sections · Esc closes the inspector.
 
 import { $, $$, h, api, md, openStream, hooks, oneOf } from "./core.js";
-import { renderFleet, fleetKey } from "./fleet.js";
-import { openInspector, inspectorKey, refreshInspector, inspectorOpen } from "./inspector.js";
+import { renderFleet, fleetKey, fleetReady } from "./fleet.js";
+import { openInspector, closeInspector, inspectorKey, refreshInspector, inspectorOpen } from "./inspector.js";
 import { renderNetwork } from "./netmap.js";
 import { renderStatusTags, renderHostMini, renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
 import { approvals, renderApprovals } from "./approvals.js";
@@ -147,6 +147,9 @@ const RENDER = { fleet: renderFleet, network: renderNetwork, host: renderHost, b
 const storedTab = lsGet("vmh-tab") === "map" ? "network" : lsGet("vmh-tab");
 let tab = oneOf(RENDER, storedTab) ? storedTab : "fleet";
 function showTab(name) {
+	// A tab change closes the inspector: on a narrow panel it covers the tab body, so the new tab would stay hidden
+	// behind it. (The network tab's VM chips open it again on top of the network tab.)
+	if (name !== tab && inspectorOpen()) closeInspector(false);
 	tab = name; lsSet("vmh-tab", name);
 	$$(".tabs .nav-item[data-tab]").forEach((b) => { const on = b.dataset.tab === name; b.classList.toggle("active", on); b.setAttribute("aria-current", on ? "page" : "false"); });
 	$$(".tab-body").forEach((s) => { s.hidden = s.id !== `tab-${name}`; });
@@ -164,8 +167,7 @@ async function refreshTab() {
 }
 /** The 60 s refresh: the visible tab (in place for fleet and network), and the open inspector's model-based tabs. */
 async function refreshAll() {
-	if (tab === "log") return;
-	await refreshTab();
+	if (tab !== "log") await refreshTab(); // the log tab is left alone (it is read top to bottom; a refresh would jump)
 	if (inspectorOpen()) {
 		if (tab !== "fleet" && tab !== "network") await renderFleet().catch(() => {}); // the inspector reads the fleet model
 		refreshInspector();
@@ -178,7 +180,8 @@ hooks.renderApprovals = renderApprovals;
 hooks.askAbout = askAbout;
 hooks.openInspector = async (name) => {
 	// The inspector reads the fleet model: load it first if this tab has not (the network tab loads it too).
-	if (!fleet.byName.has(name)) await renderFleet().catch(() => {});
+	// The fleet table must exist too (prev/next walk its order), even when the fleet tab has never been shown.
+	if (!fleetReady() || !fleet.byName.has(name)) await renderFleet().catch(() => {});
 	openInspector(name);
 };
 

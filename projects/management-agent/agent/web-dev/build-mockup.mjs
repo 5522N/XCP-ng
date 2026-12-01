@@ -1,7 +1,7 @@
 // build-mockup.mjs: DEV ONLY. Writes ONE self-contained HTML file of the console running on fixtures, for the owner to
 // click through before the phase 9 console is deployed.
 //
-//   node projects/management-agent/agent/web-dev/build-mockup.mjs [output.html]
+//   node projects/management-agent/agent/web-dev/build-mockup.mjs [output.html]     (default: <tmpdir>/ui-mockup.html)
 //
 // What it does: reads web/index.html, inlines the Intersect CSS and app.css (fonts embedded as data: URLs, so the file
 // needs no network), and replaces the module <script> with ONE inline module that holds every console module plus
@@ -16,11 +16,12 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 const DEV = dirname(fileURLToPath(import.meta.url));
 const WEB = join(DEV, "../web");
-const OUT = process.argv[2] ?? "/private/tmp/claude-501/-Users-zombie-pilot-Development-AI-xcp-ng-manager/1a8d3ddd-7079-49be-84db-73db75c1b8ed/scratchpad/ui-mockup.html";
+const OUT = process.argv[2] ?? join(tmpdir(), "ui-mockup.html"); // pass a path to write elsewhere
 const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["layout", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
