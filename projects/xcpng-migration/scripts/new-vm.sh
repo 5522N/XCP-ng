@@ -239,6 +239,17 @@ log "guest agent reports $ip after ~$((i*10)) s"
 
 # 8. Prove cloud-init finished cleanly over SSH as ops. The host key is new, so accept it once
 # (LAN only) and keep it in the agent's own known_hosts file.
+# Any key already pinned for this ADDRESS belongs to an earlier VM that had it (DHCP and sandbox addresses come from
+# pools of 100, and nothing removed a destroyed VM's entry), and made this step fail with a changed host key after
+# the VM was built (E037). The address was just reported by XAPI for the VM built above (a static one was also
+# checked free by ping), so the old entry is dropped here and the new key accepted. Entries stay keyed by address
+# because every other script (patch, runbook, gates, the broker) looks guests up by IP in this same file.
+[[ $ip =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' ]] || die "unexpected guest address '$ip'"
+# (-R exits 0 whether or not it found the address, so -F, which does not, decides whether there is one to drop.)
+if ssh-keygen -F "$ip" -f ~/.ssh/known_hosts_vmh000 >/dev/null 2>&1; then
+  ssh-keygen -R "$ip" -f ~/.ssh/known_hosts_vmh000 >/dev/null 2>&1 || die "could not drop the old known_hosts entry for $ip"
+  log "dropped an old known_hosts entry for $ip (a VM that had this address before)"
+fi
 SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$ip)
 # A sandbox is reached through agent-gw's jump user, with the sandbox key on both hops.
 (( sandbox )) && SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK
