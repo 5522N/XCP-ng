@@ -377,8 +377,8 @@ export function createGuard(d: GuardDeps) {
 	/** F10: a hit names a VM (by dom0 uuid) that the inventory does not know yet (made since the last read): read the
 	 *  inventory again at once rather than up to 5 minutes later, at most once a minute. A failure keeps the old one. */
 	let invTried = 0;
-	/** F10: when the guard saw each VM released (in memory, like the samples): its own G2/G3 hits wait until the
-	 *  rule's window lies wholly after the release. */
+	/** F10: for each VM seen released, when it had been paused (in memory, like the samples): its own G2/G3 hits wait
+	 *  until the rule's window (by sample time) lies wholly after the pause. */
 	const releasedAt = new Map<string, number>();
 	async function knowVm(uuid: string | undefined, t: number) {
 		if (!uuid || inv.vms[uuid] || t - Math.max(invAt, invTried) <= MIN) return;
@@ -523,25 +523,31 @@ export function createGuard(d: GuardDeps) {
 			// from old events; behaviour after the release opens a new finding. A failed or unclear read: still contained.
 			const toCheck = [...new Set(hits.map((h) => openFor(h)).filter((f) => f?.contained_at && f.uuid && UUID_RE.test(f.uuid)).map((f) => f!.uuid!))];
 			let released = new Set<string>();
-			for (const [u, at] of releasedAt) if (t - at > 6 * MIN) releasedAt.delete(u);
+			// Kept until no host sample from before the pause can be left (the buffer holds 16 minutes).
+			for (const [u, at] of releasedAt) if (t - at > 17 * MIN) releasedAt.delete(u);
 			if (toCheck.length) { try { released = parseReleased(await d.dom0(containedScript(toCheck)), toCheck); } catch {} }
 			for (const u of released) {
-				let vmName = u;
-				for (const f of st.findings) if (f.uuid === u && f.contained_at && !f.released_at) { f.released_at = iso; vmName = f.vm; }
+				let vmName = u, pausedAt = 0;
+				for (const f of st.findings) if (f.uuid === u && f.contained_at && !f.released_at) { f.released_at = iso; vmName = f.vm; pausedAt = Math.max(pausedAt, Date.parse(f.contained_at)); }
 				// Gateway events carry agent-gw's clock: everything of this VM up to the newest event already counted goes.
 				const evCut = Math.max(t, st.gwLast ?? 0);
 				const macs = new Set(Object.entries(inv.macs).filter(([, v]) => v === u).map(([m]) => m));
 				for (let i = events.length - 1; i >= 0; i--) if (events[i].mac && macs.has(events[i].mac!) && events[i].at <= evCut) events.splice(i, 1);
 				// The host samples are NOT edited: they are shared by every VM, and without this VM's rows its earlier
 				// writes would still be in the SR's growth while counting as nobody's, so G3 would blame whoever wrote a
-				// little. Instead its own G2/G3 hits are ignored until those rules' windows start after the release.
-				releasedAt.set(u, t);
+				// little. Instead its own G2/G3 hits are ignored until those rules' windows lie wholly after the PAUSE
+				// (REVIEW-1): a paused VM adds no evidence, and keying on the pause rather than on when the release was
+				// seen keeps stale samples (dom0 samples failing since) from pausing it again.
+				releasedAt.set(u, pausedAt || t);
 				await d.logmd(`Guard** ${vmName}: released (no contained tag, running); its guard findings are closed and its earlier evidence no longer counts.`);
 			}
 			for (const h of hits) {
 				if (h.uuid && released.has(h.uuid)) continue; // its evidence predates the release (forgotten above)
 				const rel = h.uuid ? releasedAt.get(h.uuid) : undefined;
-				if (rel !== undefined && ((h.rule === "G2" && t - rel <= 2 * MIN + 5000) || (h.rule === "G3" && t - rel <= 5 * MIN + 5000))) continue; // window still holds pre-release samples
+				// Judged by the newest SAMPLE's time, not the clock: while samples fail, the old ones stay in the buffer
+				// and the rules keep re-reading them (REVIEW-1).
+				const lastAt = samples.at(-1)?.at ?? 0;
+				if (rel !== undefined && ((h.rule === "G2" && lastAt - (2 * MIN + 5000) <= rel) || (h.rule === "G3" && lastAt - (5 * MIN + 5000) <= rel))) continue; // window still holds pre-pause samples
 				let f = openFor(h);
 				if (f) {
 					f.last = iso; f.evidence = h.evidence;

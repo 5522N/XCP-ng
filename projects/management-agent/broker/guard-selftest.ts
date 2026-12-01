@@ -426,6 +426,38 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		check("guard: a guard.json with a mode other than observe/act is refused and the last good settings stay", sInv.config.sandboxes === "act" && /not observe or act/.test(String(sInv.config_error)), JSON.stringify({ m: sInv.config.sandboxes, e: sInv.config_error }));
 		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
 		gwText = "";
+		// REVIEW-1 (F10): a released VM is not paused again on STALE host samples from before its pause. lab-e floods, is
+		// paused; from then on dom0 samples are cut short (or fail) while the containment read still answers; it is
+		// released 3 minutes (or 30 s) later and does nothing more. The samples left in the buffer must not pause it again.
+		const UE = "aaaaaaaa-0000-0000-0000-0000000000e4";
+		const staleRun = async (how: "incomplete" | "throw", releaseAfterS: number) => {
+			let txE = 0, eState = "contained|paused", flooding = true, broken = false, pauses = 0, pausedAt = 0, relAt = 0;
+			rmSync(join(dir, "guard-state.json"));
+			cfg({ sandboxes: "act", others: "act", act_from: {} });
+			const gE = createGuard({ ...deps,
+				dom0: async (s: string) => {
+					if (s.includes("vm-list")) return `VM|${UE}||lab-e`;
+					if (s.includes("param-name=power-state")) return `C|${UE}|${eState}\nEND|1\n`;
+					const out = [`DOM|lab-e 9 2048 2 -b---- 10.0 ${UE} -`, "TOP|lab-e --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0", `NET|vif9.0|${txE}`, "SR|100|100000", "END|1"].join("\n");
+					if (broken) { if (how === "throw") throw new Error("dom0: timed out"); return out.replace(/\nEND\|1$/, ""); }
+					return out;
+				},
+				gwLog: async () => "",
+				contain: async () => { pauses++; flooding = false; broken = true; return { ok: true, line: "CONTAIN_OK" }; },
+			});
+			for (let i = 0; i < 40; i++) {
+				now += 30_000;
+				if (flooding) txE += 30 * 80 * 2 ** 20;
+				if (pauses === 1 && !pausedAt) pausedAt = now;
+				if (pausedAt && !relAt && now - pausedAt >= releaseAfterS * 1000) { eState = "|running"; relAt = now; }
+				await gE.tick();
+				if (pauses >= 2) break;
+			}
+			return `${how}/${releaseAfterS}s: ${pauses}`;
+		};
+		now = (T0 + 9000) * 1000;
+		const stale = [await staleRun("incomplete", 180), await staleRun("throw", 180), await staleRun("incomplete", 30)];
+		check("guard F10: a released VM is not paused again on stale samples from before its pause", stale.every((x) => x.endsWith(": 1")), stale.join(", "));
 		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
 		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
 		// findings keep their values and meaning.
