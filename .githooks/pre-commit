@@ -11,12 +11,15 @@ modified or renamed file. Files are sorted into three kinds:
 
   1. DOCUMENTS: any IPv4 address is refused, loopback (127.0.0.1) included (the owner asked for "any IP
      addresses"). Documents are:
-       - by extension: .md .markdown .txt .text .log .jsonl .csv .tsv .rtf .rst .adoc .org .docx .pdf
+       - by extension: .md .markdown .txt .text .log .jsonl .csv .tsv .rtf .rst .adoc .org .docx .xlsx .pptx .pdf
        - by name, without an extension: README, NOTES, CHANGES, CHANGELOG, TODO (any case)
        - HTML pages (.html, .htm) under docs/ or blueprints/ (the explainer pages and the Floorplan export)
-     .docx is read from its XML parts; .pdf through pdftotext (Homebrew poppler). A PDF that cannot be read is
-     refused, because it cannot be shown to be free of addresses. Documents MAY name the lab's VMs (they tell the
-     story of the build).
+     .docx/.xlsx/.pptx are read from their XML parts and relationship parts (.rels, where hyperlink targets live);
+     .pdf through pdftotext (Homebrew poppler). A PDF that cannot be read is refused, because it cannot be shown to
+     be free of addresses. Since 2026-12-01 documents are also held to rule 2b (MAC addresses) and to rule 2c for
+     every site.conf value except the guest VM names (SITE_GUESTS, SITE_LINUX_GUEST, SITE_WINDOWS_GUEST):
+     documents MAY name the lab's VMs (they tell the story of the build), but not its prefixes written as text,
+     its domain or its MACs. Text with a UTF-16 byte-order mark is decoded as UTF-16 (documents and code).
   2. CODE AND CONFIG (every other text file; checked since 2026-11-30 at the owner's request: "None of the
      scripts/code should contain any hardcoded hostnames or IPs"):
        a. an IPv4 address is refused unless it is a generic constant that names no site (GENERIC_NETS below:
@@ -40,6 +43,7 @@ An address is four dotted numbers 0-255 that are not part of a longer dotted run
 
 Install (once per clone): git config core.hooksPath .githooks
 Audit every tracked file instead of the staged ones: .githooks/pre-commit --all
+Check a commit message (as a document; for a commit-msg hook): .githooks/pre-commit --message <file>
 Self-test of every rule against synthetic fixtures (never the real site.conf): .githooks/pre-commit --selftest
 Bypass for one commit, only when the owner agrees: git commit --no-verify
 Exit status: 0 = nothing found; 1 = refused (each finding printed as file:line: what).
@@ -59,7 +63,11 @@ import zipfile
 OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 IPV4 = re.compile(rf"(?<![\d.]){OCTET}\.{OCTET}\.{OCTET}\.{OCTET}(?![\d]|\.\d)")
 DOC_EXT = {".md", ".markdown", ".txt", ".text", ".log", ".jsonl", ".csv", ".tsv", ".rtf", ".rst", ".adoc", ".org",
-           ".docx", ".pdf"}
+           ".docx", ".xlsx", ".pptx", ".pdf"}
+ZIP_DOC_EXT = {".docx", ".xlsx", ".pptx"}  # Office files: zips of XML parts, read part by part
+# site.conf keys whose values documents MAY contain (the guests' names); every other value is refused there too.
+DOC_SITE_KEYS_EXEMPT = {"SITE_GUESTS", "SITE_LINUX_GUEST", "SITE_WINDOWS_GUEST"}
+UTF16_BOMS = (b"\xff\xfe", b"\xfe\xff")
 DOC_NAMES = {"readme", "notes", "changes", "changelog", "todo"}
 HTML_EXT = {".html", ".htm"}
 HTML_DIRS = ("docs/", "blueprints/")  # repository-relative folders whose HTML pages count as documents
@@ -117,20 +125,29 @@ def is_document(path: str) -> bool:
     return name.lower() in DOC_NAMES
 
 
+def decode(data: bytes) -> str:
+    """Bytes to text: UTF-16 when the data starts with a UTF-16 byte-order mark (finding E045: such text has NUL
+    bytes, so it was decoded as noise or skipped as binary), otherwise UTF-8; undecodable bytes are dropped."""
+    if data.startswith(UTF16_BOMS):
+        return data.decode("utf-16", "ignore")   # the codec reads the BOM and picks the byte order
+    return data.decode("utf-8", "ignore")
+
+
 def text_of(path: str, data: bytes) -> str | None:
     """The searchable text of a staged document, or None when it cannot be read (PDF without pdftotext)."""
     lower = path.lower()
-    if lower.endswith(".docx"):
-        # A .docx is a zip of XML parts: search the text of every part (body, headers, footers, comments).
+    if ext_of(lower) in ZIP_DOC_EXT:
+        # An Office file is a zip of XML parts: search the text of every part (body, headers, footers, comments,
+        # sheets, slides) AND the relationship parts (*.rels), which hold hyperlink targets (finding E045).
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            return "\n".join(z.read(n).decode("utf-8", "ignore") for n in z.namelist() if n.endswith(".xml"))
+            return "\n".join(decode(z.read(n)) for n in z.namelist() if n.endswith((".xml", ".rels")))
     if lower.endswith(".pdf"):
         try:
             r = subprocess.run(["pdftotext", "-q", "-", "-"], input=data, capture_output=True, check=True)
         except (OSError, subprocess.CalledProcessError):
             return None
         return r.stdout.decode("utf-8", "ignore")
-    return data.decode("utf-8", "ignore")
+    return decode(data)
 
 
 def generic(addr: str) -> bool:
@@ -189,23 +206,47 @@ def variants(line: str) -> list[str]:
     return [line] if plain == line else [line, plain]
 
 
+def check_document(path: str, text: str, site: list[tuple[str, re.Pattern]], findings: list[str]) -> None:
+    """Rule 1: any IPv4 address; since 2026-12-01 also rule 2b (MACs) and rule 2c without the guest names."""
+    doc_site = [(label, rx) for label, rx in site if label.split(" ", 1)[0] not in DOC_SITE_KEYS_EXEMPT]
+    for n, raw in enumerate(text.splitlines(), 1):
+        found: list[str] = []
+        for line in variants(raw):   # the raw line, then its de-escaped form (finding 9)
+            for m in IPV4.finditer(line):
+                found.append(f"{path}:{n}: {m.group(0)} (address in a document)")
+            for m in MAC.finditer(line):
+                if not generic_mac(m.group(0)):
+                    found.append(f"{path}:{n}: {m.group(0)} (MAC in a document)")
+            for label, rx in doc_site:
+                for m in rx.finditer(line):
+                    found.append(f"{path}:{n}: {m.group(0)} ({label}: keep it out of documents)")
+        findings.extend(dict.fromkeys(found))
+
+
+def check_message(text: str, site: list[tuple[str, re.Pattern]], findings: list[str]) -> None:
+    """--message: a commit message is checked as a document (finding E045). Comment lines and everything below
+    git's scissors line (the diff that `git commit -v` shows) are dropped first, as git drops them."""
+    keep: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("#") and ">8" in line:
+            break
+        if not line.startswith("#"):
+            keep.append(line)
+    check_document("commit message", "\n".join(keep), site, findings)
+
+
 def check_file(path: str, data: bytes, site: list[tuple[str, re.Pattern]], findings: list[str]) -> None:
     if is_document(path):
         text = text_of(path, data)
         if text is None:
             findings.append(f"{path}: cannot read this PDF (is pdftotext installed?), so it cannot be checked")
             return
-        for n, raw in enumerate(text.splitlines(), 1):
-            seen: set[str] = set()   # one finding per value and line, even when both forms of the line match
-            for line in variants(raw):
-                for m in IPV4.finditer(line):
-                    f = f"{path}:{n}: {m.group(0)} (address in a document)"
-                    if f not in seen:
-                        seen.add(f); findings.append(f)
+        check_document(path, text, site, findings)
         return
-    if ext_of(path) in BINARY_EXT or b"\0" in data[:8192]:
+    # NUL bytes mean binary, except in text with a UTF-16 byte-order mark (finding E045), which is checked.
+    if ext_of(path) in BINARY_EXT or (b"\0" in data[:8192] and not data.startswith(UTF16_BOMS)):
         return
-    text = data.decode("utf-8", "ignore")
+    text = decode(data)
     for n, raw in enumerate(text.splitlines(), 1):
         found: list[str] = []
         for line in variants(raw):   # the raw line, then its de-escaped form (finding 9)
@@ -247,6 +288,15 @@ def selftest() -> int:
     other = j(["10", "1", "2", "3"])                          # private, outside every allowed range
     real_mac = ":".join(["0a", "1b", "2c", "3d", "4e", "5f"])  # a MAC outside the placeholder blocks
     esc = lambda s: s.replace(".", "\\.")                      # regex-escaped form: a backslash before each dot
+
+    def office(parts: dict[str, str]) -> bytes:
+        """A minimal Office file (zip of XML parts) for the document cases."""
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for name, body in parts.items():
+                z.writestr(name, body)
+        return buf.getvalue()
+
     # (name, path, content, must be refused?)
     cases: list[tuple[str, str, bytes | str, bool]] = [
         # rules as they were before the fix pass (they must keep refusing)
@@ -269,6 +319,30 @@ def selftest() -> int:
         ("F09 site prefix with bracketed dots", "src/a.ts", "/^" + sbx.replace(".", "[.]") + "[.]/", True),
         ("F09 escaped documentation address allowed", "src/a.ts", "/^" + esc("192.0.2.1") + "$/", False),
         ("F09 digit-class regex allowed", "src/a.ts", "/^\\d+\\.\\d+$/", False),
+        # E045: documents are held to the MAC rule and to every site.conf value except the guest names
+        ("E045 site prefix written as text in a document", "docs/a.md", f"sandboxes are on {sbx}.0.x", True),
+        ("E045 site LAN prefix in an HTML page under docs/", "docs/a.html", f"<p>{lan}.x/24</p>", True),
+        ("E045 site domain in a document", "docs/a.md", f"search domain {domain}", True),
+        ("E045 site host MAC in a document", "docs/a.md", f"NIC 1 is {host_mac}", True),
+        ("E045 non-placeholder MAC in a document", "docs/a.md", f"seen from {real_mac}", True),
+        ("E045 placeholder MAC in a document allowed", "docs/a.md", "e.g. 02:00:00:00:00:07", False),
+        ("E045 address only in a .docx hyperlink (.rels part)", "docs/a.docx",
+         office({"word/document.xml": "<w:document/>",
+                 "word/_rels/document.xml.rels": f'<Relationship Target="http://{other}/"/>'}), True),
+        ("E045 address in an .xlsx sheet", "docs/a.xlsx", office({"xl/sharedStrings.xml": f"<t>{other}</t>"}), True),
+        ("E045 clean .docx allowed", "docs/a.docx", office({"word/document.xml": "<w:t>lab-a</w:t>"}), False),
+        ("E045 address in a UTF-16 document", "docs/a.txt", f"host {other}\n".encode("utf-16"), True),
+        ("E045 address in UTF-16 code", "src/a.ps1", f"$h = '{other}'\n".encode("utf-16"), True),
+        ("E045 clean UTF-16 code allowed", "src/a.ps1", "$h = 'x'\n".encode("utf-16"), False),
+    ]
+    # E045: commit messages (--message), checked as documents; comments and the -v diff below the scissors dropped.
+    msg_cases = [
+        ("E045 address in a commit message", f"Fix: reach {other} first\n", True),
+        ("E045 site prefix in a commit message", f"Sandboxes moved to {sbx}.2.x\n", True),
+        ("E045 guest name in a commit message allowed", "lab-a: patch fix\n", False),
+        ("E045 commit message comments and -v diff ignored",
+         "Tidy\n# Please enter the commit message\n# ------------------------ >8 ------------------------\n"
+         f"+host = '{other}'\n", False),
     ]
     fails = 0
     for name, path, content, want in cases:
@@ -278,7 +352,15 @@ def selftest() -> int:
         fails += not ok
         detail = "" if ok else f"  (expected {'refusal' if want else 'no finding'}; got: {got[:1] or 'nothing'})"
         print(f"{'PASS' if ok else 'FAIL'} {name}{detail}")
-    print(f"SELFTEST {'PASS' if not fails else 'FAIL'} ({len(cases) - fails}/{len(cases)})")
+    for name, text, want in msg_cases:
+        got = []
+        check_message(text, site, got)
+        ok = bool(got) == want
+        fails += not ok
+        detail = "" if ok else f"  (expected {'refusal' if want else 'no finding'}; got: {got[:1] or 'nothing'})"
+        print(f"{'PASS' if ok else 'FAIL'} {name}{detail}")
+    total = len(cases) + len(msg_cases)
+    print(f"SELFTEST {'PASS' if not fails else 'FAIL'} ({total - fails}/{total})")
     return 1 if fails else 0
 
 
@@ -287,6 +369,19 @@ def main() -> int:
         return selftest()
     root = git("rev-parse", "--show-toplevel").decode().strip()
     site = site_patterns(root)
+    if sys.argv[1:2] == ["--message"]:
+        # commit-msg hook use: `.githooks/pre-commit --message "$1"` (finding E045: messages were never checked)
+        if len(sys.argv) < 3:
+            print("usage: pre-commit --message <commit message file>", file=sys.stderr)
+            return 2
+        findings: list[str] = []
+        with open(sys.argv[2], "rb") as f:
+            check_message(decode(f.read()), site, findings)
+        for f in findings[:50]:
+            print(f"  {f}", file=sys.stderr)
+        if findings:
+            print("commit-msg: refused. Remove the addresses or site values from the message.", file=sys.stderr)
+        return 1 if findings else 0
     if "--all" in sys.argv[1:]:
         paths = git("ls-files", "-z").decode().split("\0")
         read = lambda p: open(os.path.join(root, p), "rb").read() if os.path.isfile(os.path.join(root, p)) else b""
