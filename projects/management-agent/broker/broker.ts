@@ -598,6 +598,27 @@ export function patchRunDay(year: number, month0: number): Date {
 export function listOrEmpty(dir: string): string[] {
 	try { return readdirSync(dir); } catch (e: any) { if (e?.code === "ENOENT") return []; throw e; }
 }
+/** When the latest monthly run wrote its machine-readable result line (`=== YYYY-MM-DD HH:MM:SS result {...}`, the
+ *  Mac's local time, patch-monthly.sh), in epoch ms; NaN when the log has no such line. */
+export function patchResultAt(text: string): number {
+	const m = text.split("\n").filter((l) => /^=== .* result \{.*\}\s*$/.test(l)).at(-1)?.match(/^=== (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) /);
+	return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() : NaN;
+}
+/** H05 (autopilot E085): of the VMs that failed in the latest monthly run (`failed`), those patched successfully SINCE
+ *  that run wrote its result (`since`, epoch ms): a done rb_patch plan (the autopilot's retry) or a done patch_vm plan
+ *  (one the owner approved) whose job finished after it. Only the monthly script writes the result line, so without
+ *  this the retry's success was never reported. A patch that finished before the result line (a later forced run that
+ *  failed again) does not count, and with no result time (NaN) nothing counts: the VM stays "failed". */
+export function patchRetriedOk(plans: any[], failed: string[], since: number): string[] {
+	const ok = new Set(plans.filter((p: any) => p && (p.verb === "rb_patch" || p.verb === "patch_vm") && p.status === "done"
+		&& typeof p.resolved?.vm === "string" && Date.parse(p.job?.finished ?? "") > since).map((p: any) => p.resolved.vm as string));
+	return failed.filter((v) => ok.has(v));
+}
+/** The plan records in the state directory (an unreadable file is skipped, as agentSnapshots() does). */
+function planRecords(): any[] {
+	const dir = join(STATE_DIR, "plans");
+	return listOrEmpty(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => { try { return JSON.parse(readFileSync(join(dir, f), "utf8")); } catch { return undefined; } });
+}
 /** Is the monthly patch run overdue, given the month marker `last` ("YYYY-MM", or null when there is none) and the
  *  local time `now`? Reporting only: the agent's patching duty turns it into an alert and the console shows it; nothing
  *  starts a run from it (catching a missed month up is the owner's decision, patch-scripts E120). */
@@ -621,10 +642,16 @@ async function patchStatus() {
 	const next = last === thisMonth ? patchRunDay(now.getFullYear(), now.getMonth() + 1) : patchRunDay(now.getFullYear(), now.getMonth());
 	const logs = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 	const latest = logs.at(-1);
-	const summaries = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8").split("\n").filter((l) => /^=== \S+ \S+ (done\.|patch-monthly start)|PREFLIGHT FAILED/.test(l)) : []; // not the "result {json}" line
+	const latestText = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8") : "";
+	const summaries = latest ? latestText.split("\n").filter((l) => /^=== \S+ \S+ (done\.|patch-monthly start)|PREFLIGHT FAILED/.test(l)) : []; // not the "result {json}" line
+	// H05 (autopilot E085): the latest run's failed VMs (its result line) and those patched successfully since then, so a
+	// reader can report the retry's result (the summary text above still names them as failed: only the monthly script
+	// writes it).
+	const lastRunFailed = latest ? failedVmsFromPatchLog(latestText) : [];
+	const retriedOk = lastRunFailed.length ? patchRetriedOk(planRecords(), lastRunFailed, patchResultAt(latestText)) : [];
 	const launchd = await run("/bin/launchctl", ["list", "local.vmh000.patch-monthly"]);
 	const overdue = patchOverdue(last, now);
-	return { last_month_done: last, next_run_day: next.toISOString().slice(0, 10), overdue,
+	return { last_month_done: last, next_run_day: next.toISOString().slice(0, 10), overdue, last_run_failed: lastRunFailed, retried_ok: retriedOk,
 		schedule: "launchd checks daily at 03:30; runs once a month, on or after the Wednesday after Patch Tuesday",
 		launch_agent_loaded: launchd.code === 0, latest_log: latest ? `logs/${latest}` : null, latest_log_summary: summaries.slice(-6),
 		patch_run_in_progress: patchLockHeld(PATCH_LOCK) };
@@ -787,8 +814,13 @@ function autopilotDeps() {
 			const logs = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 			const latest = logs.at(-1);
 			if (!latest) return { month: "", vms: [] };
-			// Names come from the run's machine-readable result line, not from the free-text summary (autopilot.ts).
-			return { month: latest.slice(6, 13), vms: failedVmsFromPatchLog(readFileSync(join(PROJECT, "logs", latest), "utf8")) };
+			// Names come from the run's machine-readable result line, not from the free-text summary (autopilot.ts). VMs
+			// patched successfully since that line (H05) are left out, so the autopilot never retries them, whatever its
+			// own ledger remembers.
+			const text = readFileSync(join(PROJECT, "logs", latest), "utf8");
+			const failed = failedVmsFromPatchLog(text);
+			const done = new Set(failed.length ? patchRetriedOk(planRecords(), failed, patchResultAt(text)) : []);
+			return { month: latest.slice(6, 13), vms: failed.filter((v) => !done.has(v)) };
 		},
 		agentSnapshots: async () => {
 			// Only snapshots the agent's own approved plans created, by the UUID XO returned (never by name).
@@ -1535,6 +1567,18 @@ async function selftest(): Promise<number> {
 			["2026-12", at(2026, 11, 20), false], ["2026-11", at(2027, 0, 5), true], ["2026-12", at(2027, 0, 5), false],
 			["2026-12", at(2027, 0, 14), true]];
 		const wrong = cases.filter(([l, n, want]) => patchOverdue(l, n) !== want).map(([l, n, want]) => `${l} on ${n.toDateString()}: want ${want}`);
+		{
+			// H05 (autopilot E085): a retry that succeeded after the run's result line is reported; one that finished before
+			// it (a later run failed again), a failed retry, a plan of another verb, and a log without a result line are not.
+			const log = "=== 2026-12-09 03:30:00 patch-monthly start\n=== 2026-12-09 05:00:00 result {\"failed\":[\"lab-a\",\"lab-b\",\"lab-c\"]}\n";
+			const since = patchResultAt(log);
+			const pl = (verb: string, vm: string, status: string, finished: Date) => ({ verb, status, resolved: { vm }, job: { finished: finished.toISOString() } });
+			const plans = [pl("rb_patch", "lab-a", "done", new Date(2026, 11, 9, 10)), pl("rb_patch", "lab-b", "done", new Date(2026, 11, 9, 4)),
+				pl("rb_patch", "lab-c", "failed", new Date(2026, 11, 9, 11)), pl("vm_start", "lab-c", "done", new Date(2026, 11, 9, 12)), pl("patch_vm", "lab-d", "done", new Date(2026, 11, 9, 12)), undefined];
+			const got = patchRetriedOk(plans, ["lab-a", "lab-b", "lab-c", "lab-d"], since).join(",");
+			const none = patchRetriedOk(plans, ["lab-a"], patchResultAt("=== 2026-12-09 03:30:00 patch-monthly start\n")).join(",");
+			check("H05: a patch retry (or owner-approved patch) done after the run's result line is reported; an earlier, failed or other-verb plan is not", got === "lab-a,lab-d" && none === "" && since === new Date(2026, 11, 9, 5).getTime(), `got [${got}], no result line [${none}]`);
+		}
 		check("H25: overdue also after a missed earlier month; a missing marker only after this month's run day; January wrap", wrong.length === 0, wrong.join("; "));
 	}
 	{
