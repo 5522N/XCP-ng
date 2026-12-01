@@ -848,7 +848,8 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	[/^\/v1\/plans$/, (b) => P().create(b)],
 	[new RegExp(`^/v1/plans/${PLAN}/approve-options$`), (_b, m) => P().approveOptions(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/approve$`), (b, m) => P().approve(m[1], b?.assertion)],
-	[new RegExp(`^/v1/plans/${PLAN}/deny$`), (b, m) => P().deny(m[1], b?.reason)],
+	// pending_only (H19): deny only while pending; an approved plan is left approved. Strictly the JSON value true.
+	[new RegExp(`^/v1/plans/${PLAN}/deny$`), (b, m) => P().deny(m[1], b?.reason, { pendingOnly: b?.pending_only === true })],
 	[new RegExp(`^/v1/plans/${PLAN}/execute$`), (_b, m) => P().execute(m[1])],
 ];
 

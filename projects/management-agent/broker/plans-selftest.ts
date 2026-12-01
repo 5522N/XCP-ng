@@ -406,6 +406,21 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			w.lookupMs = 0;
 			check("REVIEW-1: a denied reset of a sandbox contained meanwhile is not revived as pending", pp.get(rs.id).status === "denied" && ex2s === "denied", `execute=${ex2s} final=${pp.get(rs.id).status}`);
 		}
+		// H19 (agent-tools REVIEW-4): a caller that withdraws its OWN proposal (the agent's triage contain) must not withdraw
+		// an approval the owner gave in the meantime. With pending_only it denies a pending plan and leaves an approved
+		// one approved; without it, deny() is unchanged (an approved plan is withdrawn). Only the boolean true selects it.
+		{
+			const { pp, signFor } = world(root, "h19");
+			const a = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "h19-1" });
+			await pp.approve(a.id, signFor(a.id));
+			const kept = await (pp.deny as any)(a.id, "withdrawn automatically", { pendingOnly: true });
+			check("H19: a pending-only deny leaves an approved plan approved", kept.status === "approved" && pp.get(a.id).status === "approved", `${kept.status} / ${pp.get(a.id).status}`);
+			const b = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "h19-2" });
+			check("H19: a pending-only deny still denies a pending plan", (await (pp.deny as any)(b.id, "withdrawn automatically", { pendingOnly: true })).status === "denied");
+			const c = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "h19-3" });
+			await pp.approve(c.id, signFor(c.id));
+			check("H19: a plain deny (and a non-boolean flag) still withdraws an approved plan", (await (pp.deny as any)(c.id, "owner withdrew", { pendingOnly: "yes" })).status === "denied");
+		}
 		// REVIEW-2 (F05): when redaction shrinks the cut window, a fragment of a known value split by the cut must not reach
 		// the kept text (the margin alone protects only while the final slice discards it).
 		{
