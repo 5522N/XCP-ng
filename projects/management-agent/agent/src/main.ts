@@ -500,7 +500,7 @@ createServer(guarded(async (req, res) => {
 		// Login, static files and the login-code route decide their own access (ui.ts).
 		const bearer = authed(req);
 		if (await ui.handle(req, res, url, bearer)) return;
-		// Everything else needs the bearer token (CLI, MCP later) or a UI session cookie; a cookie-
+		// Everything else needs the bearer token (CLI, MCP) or a UI session cookie; a cookie-
 		// authenticated request that changes something must also carry the UI's CSRF header.
 		if (!bearer && !(await ui.hasSession(req) && ui.csrfOk(req))) { status = 401; return send(res, 401, { error: "not signed in (bearer token or UI session required)" }); }
 		if (url.pathname === "/mcp") {
