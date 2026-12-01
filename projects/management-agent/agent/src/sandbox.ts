@@ -192,8 +192,10 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 			const { env, sb } = got;
 			// pi-env's exec takes its time limit in SECONDS (it multiplies by 1000 for its own timer and for the daemon's
 			// timeoutMs); this once passed milliseconds, so the default 120 s was really about 33 hours. Whole seconds,
-			// because the daemon reads timeoutMs as an integer; what the steps above used is taken off.
-			const left = Math.floor(limitS - (Date.now() - started) / 1000);
+			// because the daemon reads timeoutMs as an integer; what the steps above used is taken off, rounded UP so
+			// a few milliseconds of look-up do not cost the command a whole second (the backstop still ends the call
+			// within a second of the stated limit).
+			const left = Math.ceil(limitS - (Date.now() - started) / 1000);
 			if (left < 1) return timedOut("before the command started (broker look-up, host key or connection)");
 			// Backstop: should pi-env's own timer not end the call, this abort does, one second after the stated limit
 			// (pi-env then settles an unanswered request within its one-second abort grace).
