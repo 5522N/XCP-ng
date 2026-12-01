@@ -1,6 +1,6 @@
 // guard-selftest.ts: the guard's rules and loop, tested with synthetic dom0 and agent-gw data (PHASE8.md 8c).
 // Called from broker.ts --selftest; prints through its check(). Never touches the host or the live state directory.
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGuard, DEFAULT_CONFIG, gwRules, hostRules, parseGwLog, parseHostSample, parseInventory, type HostSample } from "./guard.ts";
@@ -242,5 +242,31 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		const stB = JSON.parse(readFileSync(join(dir, "guard-state.json"), "utf8"));
 		check("guard loop: a 400 000-line gateway batch is processed (errors 0, cursor moved)", g.status().errors === 0 && stB.gwSince === bigNewest, `errors ${g.status().errors} ${g.status().last_error ?? ""}, gwSince ${stB.gwSince}`);
 		deps.gwLog = realGw;
+		// E027: unreadable files are not silently replaced by defaults. (1) A damaged guard-state.json is kept as a
+		// copy and reported; (2) a damaged guard.json keeps the last good settings in force and is reported from its
+		// second bad tick; (3) a guard.json unreadable from the start never switches a scope to act or is written over.
+		rmSync(join(dir, "guard-state.json")); notes = []; contained = []; gwText = "";
+		writeFileSync(join(dir, "guard-state.json"), '{"findings": [ {"id": "g-1", "rule": "G1"');
+		g = createGuard(deps);
+		await new Promise((r) => setTimeout(r, 0));
+		const kept = readdirSync(dir).filter((f) => f.startsWith("guard-state.json.unreadable-"));
+		check("guard: an unreadable state file is kept as a copy and reported, not silently replaced", kept.length === 1 && notes.some((n) => /could not be read/.test(n)) && !!(g.status() as any).state_lost, JSON.stringify({ kept, notes }));
+		cfg({ sandboxes: "act", others: "observe", act_from: {} });
+		now += 30_000; await g.tick();
+		writeFileSync(join(dir, "guard.json"), '{"enabled": true, "sandboxes": "ac');
+		now += 30_000; await g.tick();
+		const sBad = g.status() as any;
+		check("guard: an unreadable guard.json keeps the last good settings in force", sBad.config.sandboxes === "act" && /JSON|Unexpected|Unterminated/.test(String(sBad.config_error)), JSON.stringify({ mode: sBad.config.sandboxes, err: sBad.config_error }));
+		const n1 = notes.filter((n) => /guard\.json/.test(n)).length;
+		now += 30_000; await g.tick();
+		check("guard: an unreadable guard.json is reported from its second bad tick", n1 === 0 && notes.filter((n) => /guard\.json/.test(n)).length === 1, JSON.stringify(notes));
+		rmSync(join(dir, "guard-state.json"));
+		const badText = '{"enabled": true, "sandboxes": "observe", "others": "obs';
+		writeFileSync(join(dir, "guard.json"), badText);
+		(deps as any).minObserveTicks = 1;
+		g = createGuard(deps);
+		for (let i = 0; i < 3; i++) { now += 30_000; await g.tick(); }
+		check("guard: a guard.json unreadable from the start never switches to act and is not written over", readFileSync(join(dir, "guard.json"), "utf8") === badText && (g.status() as any).config.sandboxes === "observe");
+		(deps as any).minObserveTicks = 3;
 	} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
 }

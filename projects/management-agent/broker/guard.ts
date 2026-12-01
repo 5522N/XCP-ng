@@ -21,8 +21,8 @@
 // Suppressed while a VM is legitimately busy (G2-G4): a job holds the operation lock naming it, the monthly patch
 // run (patch.lock), or an XO backup running. A test hold (guard-hold.json) exempts named VMs until a time.
 // Containment, release and every finding are logged in LOG.md and notified (macOS).
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
 
 export type Mode = "observe" | "act";
 export type GuardConfig = {
@@ -249,24 +249,84 @@ export type GuardDeps = {
 	 *  Default MIN_OBSERVE_TICKS (24 h of 30 s ticks); the self-test sets a small number. */
 	minObserveTicks?: number;
 };
+/** Write a whole file atomically (E027): a temporary file in the same directory, then a rename over the old one, so
+ *  a reader (or a crash mid-write) never sees half a file. Mode 0600 as before. */
+function writeAtomic(f: string, text: string) {
+	const tmp = `${f}.tmp-${process.pid}`;
+	writeFileSync(tmp, text, { mode: 0o600 });
+	renameSync(tmp, f);
+}
+/** Why a parsed guard.json cannot be used, or undefined when it can (E027). Only what guard-ctl.sh writes is
+ *  accepted: modes "observe"/"act", enabled true/false, act_from an object of strings, thresholds numbers. */
+function checkConfig(raw: any): string | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "not a JSON object";
+	for (const k of ["sandboxes", "others"]) if (raw[k] !== undefined && raw[k] !== "observe" && raw[k] !== "act") return `${k} is "${String(raw[k]).slice(0, 20)}", not observe or act`;
+	if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") return "enabled is not true or false";
+	if (raw.act_from !== undefined && (!raw.act_from || typeof raw.act_from !== "object" || Object.values(raw.act_from).some((v) => typeof v !== "string"))) return "act_from is not an object of dates";
+	if (raw.thresholds !== undefined && (!raw.thresholds || typeof raw.thresholds !== "object" || Object.values(raw.thresholds).some((v) => typeof v !== "number" || !Number.isFinite(v)))) return "thresholds are not numbers";
+	return undefined;
+}
 /** 24 h of 30-second ticks: the least observing that counts as "an observe period" (review 2026-12-01). */
 export const MIN_OBSERVE_TICKS = 2880;
 
 export function createGuard(d: GuardDeps) {
 	const cfgFile = join(d.stateDir, "guard.json"), stFile = join(d.stateDir, "guard-state.json"), holdFile = join(d.stateDir, "guard-hold.json");
 	const now = () => (d.now ? d.now() : Date.now());
+	// readJson: for files where a default is the right answer when they cannot be read (the test hold file).
 	const readJson = <T>(f: string, def: T): T => { try { return { ...def, ...JSON.parse(readFileSync(f, "utf8")) }; } catch { return def; } };
-	if (!existsSync(cfgFile)) writeFileSync(cfgFile, JSON.stringify(DEFAULT_CONFIG, null, 1), { mode: 0o600 });
+	if (!existsSync(cfgFile)) writeAtomic(cfgFile, JSON.stringify(DEFAULT_CONFIG, null, 1));
 	// gwSince: whole seconds, what journalctl is asked for. gwLast: the newest gateway event already counted, in ms
 	// with its fraction, so lines of that same second that are read again are not counted again.
 	// observed: per scope, how long the guard has really watched in observe mode (successful ticks). A state file
 	// that is new, lost or unreadable starts at zero, so "no would-act findings" can never mean "nothing was watched".
-	type State = { findings: Finding[]; gwSince: number; gwLast?: number; wouldAct: Record<string, number>; nagged: Record<string, string>; errors: number; lastRun?: string; lastError?: string;
+	type StateV1 = { findings: Finding[]; gwSince: number; gwLast?: number; wouldAct: Record<string, number>; nagged: Record<string, string>; errors: number; lastRun?: string; lastError?: string;
 		observed: Record<string, { since: string; ticks: number }>; incompleteSamples: number };
-	let st: State = readJson<State>(stFile, { findings: [], gwSince: Math.floor(now() / 1000) - 60, wouldAct: {}, nagged: {}, errors: 0, observed: {}, incompleteSamples: 0 });
+	// stateLost (E027): when the state file was present but unreadable at start, the time it was found so; a copy of
+	// the bad file is kept next to it. Informational: the observe period starts again from zero as it always did.
+	type State = StateV1 & { stateLost?: string };
+	const freshState = (): State => ({ findings: [], gwSince: Math.floor(now() / 1000) - 60, wouldAct: {}, nagged: {}, errors: 0, observed: {}, incompleteSamples: 0 });
+	let st: State = freshState();
+	// E027: "absent" (a first start: defaults are right) is told apart from "present but unreadable" (a damaged
+	// write, a hand edit): the second is never silent. Fields missing from a readable file still take their
+	// defaults, as before, so a state file written by the previous version loads unchanged.
+	if (existsSync(stFile)) {
+		try {
+			const raw = JSON.parse(readFileSync(stFile, "utf8"));
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not a JSON object");
+			st = { ...st, ...raw };
+		} catch (e: any) {
+			const when = new Date(now()).toISOString();
+			const keep = `${stFile}.unreadable-${when.replace(/[:.]/g, "-")}`;
+			try { copyFileSync(stFile, keep); } catch {}
+			st.stateLost = when;
+			const text = `guard-state.json could not be read (${String(e?.message ?? e).slice(0, 120)}); a copy was kept as ${basename(keep)}. The guard starts a new record: the would-act findings and observed time of the observe period so far are lost, and the 24 h of observing before a switch to act start again.`;
+			d.logmd(`Guard state unreadable** (PHASE8.md 8c): ${text}`).catch(() => {});
+			d.notify("vmh000 guard", text.slice(0, 240)).catch(() => {});
+		}
+	}
 	const minObserve = d.minObserveTicks ?? MIN_OBSERVE_TICKS;
-	const save = () => writeFileSync(stFile, JSON.stringify(st, null, 1), { mode: 0o600 });
-	const config = (): GuardConfig => { const c = readJson(cfgFile, DEFAULT_CONFIG); return { ...c, thresholds: { ...DEFAULT_CONFIG.thresholds, ...c.thresholds } }; };
+	const save = () => writeAtomic(stFile, JSON.stringify(st, null, 1));
+	// E027: an unreadable guard.json (half written by guard-ctl.sh, a typing mistake) no longer becomes the built-in
+	// defaults: the last good settings stay in force, nothing is written over the file, and the guard does not
+	// switch any scope to act until the file reads again. With no good settings yet (unreadable at start): observe
+	// everywhere with no act_from date. The owner is told from the second unreadable tick in a row (one bad read can
+	// be guard-ctl.sh writing at that moment).
+	let goodCfg: GuardConfig | undefined, cfgError: string | undefined, cfgBadTicks = 0;
+	const config = (): GuardConfig => {
+		try {
+			const raw = JSON.parse(readFileSync(cfgFile, "utf8"));
+			const bad = checkConfig(raw);
+			if (bad) throw new Error(bad);
+			const c: GuardConfig = { ...DEFAULT_CONFIG, ...raw, thresholds: { ...DEFAULT_CONFIG.thresholds, ...raw.thresholds } };
+			goodCfg = c; cfgError = undefined;
+			return c;
+		} catch (e: any) {
+			// Absent (deleted by hand after the start): the defaults, as before.
+			if (!existsSync(cfgFile)) { cfgError = undefined; return { ...DEFAULT_CONFIG }; }
+			cfgError = String(e?.message ?? e).slice(0, 200);
+			return goodCfg ?? { ...DEFAULT_CONFIG, sandboxes: "observe", others: "observe", act_from: {} };
+		}
+	};
 	const samples: HostSample[] = [];
 	const events: GwEvent[] = [];
 	let inv: Inventory = { vms: {}, macs: {} }, invAt = 0;
@@ -316,13 +376,16 @@ export function createGuard(d: GuardDeps) {
 				await d.notify("vmh000 guard", `${scope}: still observe-only: ${n} would-act finding(s) to review (scripts/guard-ctl.sh)`);
 			}
 		}
-		if (changed) writeFileSync(cfgFile, JSON.stringify(c, null, 1), { mode: 0o600 });
+		if (changed) writeAtomic(cfgFile, JSON.stringify(c, null, 1));
 	}
 
 	async function tick() {
 		if (running) return; running = true;
 		try {
 			const c = config();
+			// E027: an unreadable guard.json is reported from its second tick in a row, once per run of bad reads.
+			if (cfgError) { if (++cfgBadTicks === 2) await d.notify("vmh000 guard", `guard.json cannot be read (${cfgError}): the last good settings stay in force and nothing switches to act until it is fixed (scripts/guard-ctl.sh)`.slice(0, 240)).catch(() => {}); }
+			else cfgBadTicks = 0;
 			// E101: while switched off, keep the gateway cursor at now. Otherwise the first tick after "on" asks
 			// agent-gw for the whole time off in one batch (events older than 6 minutes are thrown away anyway).
 			if (!c.enabled) { st.gwSince = Math.floor(now() / 1000); return; }
@@ -429,7 +492,9 @@ export function createGuard(d: GuardDeps) {
 				st.errors++; st.lastError = failed.join("; ").slice(0, 300);
 				if (st.errors === 4) await d.notify("vmh000 guard", `the guard cannot read part of the host: ${st.lastError}`.slice(0, 240)).catch(() => {});
 			} else {
-				await maybeSwitch(c);
+				// E027: with guard.json unreadable the settings in force are not the owner's file: no tick is counted
+				// for the switch and nothing switches to act (maybeSwitch would also write the file back).
+				if (!cfgError) await maybeSwitch(c);
 				st.lastRun = new Date(t).toISOString(); st.errors = 0; st.lastError = undefined;
 			}
 		} catch (e: any) {
@@ -459,7 +524,7 @@ export function createGuard(d: GuardDeps) {
 	}
 	function status() {
 		const c = config();
-		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, last_tick: lastTick, source_errors: sourceErrors, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
+		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, config_error: cfgError, state_lost: st.stateLost, last_tick: lastTick, source_errors: sourceErrors, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
 			samples: samples.length, events_5min: events.filter((e) => e.at > now() - 5 * MIN).length,
 			findings: st.findings.slice(-50).reverse() };
 	}
