@@ -166,6 +166,18 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		check("autopilot service: only a unit on the VM's list is restarted", verbs().join() === "rb_service:a" && plans[0].args.unit === "nginx.service");
 		failed = [];
 
+		// E089: service and backup checks run when their interval has passed, not only in a tick that lands exactly on a
+		// minute divisible by 5 or 10 (ticks here come at minutes ending in 1, so the old rule never ran them).
+		host = { a: { power: "running", ip: "198.51.100.1" } }; up = { "198.51.100.1": true };
+		ap = fresh(); failed = []; backups = [];
+		for (let i = 0; i < 3; i++) {
+			now = Date.parse("2026-12-02T11:01:00Z") + i * 10 * 60_000;
+			if (i === 1) { failed = ["nginx.service"]; backups = [{ job: "nightly", schedule: "s-1", status: "failure", start: now - 3600_000 }]; }
+			await ap.tick();
+		}
+		check("autopilot: service and backup checks do not depend on a tick landing in an exact minute", verbs().sort().join() === "rb_backup:nightly,rb_service:a", verbs().join());
+		failed = []; backups = [];
+
 		// backup: a failed run in 26 h is re-run through its schedule; a success is not.
 		host = {}; ap = fresh(); now = Date.parse("2026-12-02T11:10:00Z");
 		backups = [{ job: "nightly", schedule: "s-1", status: "failure", start: now - 9 * 3600_000 }, { job: "meta", schedule: "s-2", status: "success", start: now - 9 * 3600_000 }];

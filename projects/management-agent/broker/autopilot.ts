@@ -31,6 +31,7 @@ type State = {
 	live: Record<string, { lastOk?: number; failingSince?: number }>; lastSnapshotDay?: string; running: Record<string, string>; // key -> plan id
 	lapsed: Record<string, number>; // attempt key -> how many of its approved plans lapsed while the lock was busy (E086)
 	unknownSince: Record<string, number>; // plan id -> when its status first could not be read (E024)
+	lastServiceCheck?: number; lastBackupCheck?: number; // when those periodic checks last ran (E089)
 };
 export const LIMITS: Record<Rb, { n: number; per: "day" | "month" }> = {
 	start: { n: 3, per: "day" }, reboot: { n: 1, per: "day" }, service: { n: 3, per: "day" }, backup: { n: 1, per: "day" }, snapshot: { n: 50, per: "day" }, patch: { n: 1, per: "month" },
@@ -255,6 +256,10 @@ export function createAutopilot(d: AutopilotDeps) {
 			const names = Object.keys(c.keep_running);
 			const vms = names.length ? parseKr(await d.dom0(krScript(names)), t) : [];
 			const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
+			// Periodic checks run when their interval has passed since they last ran (E089). "minute % 5 === 0" ran them
+			// only in a tick that started inside that exact minute; a tick skipped while the previous one still ran, or
+			// delayed by slow probes or interval drift, missed the slot until the next one.
+			const serviceDue = t - (st.lastServiceCheck ?? 0) >= 5 * MIN, backupDue = t - (st.lastBackupCheck ?? 0) >= 10 * MIN;
 			// Liveness first, for every running keep-running VM with an address.
 			let probed = 0, failing = 0;
 			for (const v of vms) {
@@ -297,13 +302,15 @@ export function createAutopilot(d: AutopilotDeps) {
 					await run("reboot", v.name, "rb_reboot", { vm: v.name, uuid: v.uuid, probe: c.keep_running[v.name].probe }, `Reboot ${v.name} (port ${c.keep_running[v.name].probe} silent for ${Math.round((t - live.failingSince) / MIN)} min)`, `probe failing since ${new Date(live.failingSince).toISOString().slice(11, 16)}Z`);
 				// service (every 5 min)
 				const units = (c.services[v.name] ?? []).filter((u) => /^[A-Za-z0-9@._-]{1,80}$/.test(u));
-				if (units.length && Math.floor(t / MIN) % 5 === 0) {
+				if (units.length && serviceDue) {
 					for (const u of await d.failedUnits(v, units).catch(() => [] as string[]))
 						if (units.includes(u)) await run("service", `${v.name}/${u}`, "rb_service", { vm: v.name, unit: u }, `Restart ${u} on ${v.name} (failed)`, "unit failed, on the allow-list");
 				}
 			}
+			if (serviceDue) st.lastServiceCheck = t;
 			// backup (every 10 min)
-			if (Math.floor(t / MIN) % 10 === 0) {
+			if (backupDue) {
+				st.lastBackupCheck = t;
 				for (const b of await d.backupState().catch(() => [])) {
 					if (!/failure|interrupted|skipped/i.test(b.status) || b.start < t - 26 * 60 * MIN) continue;
 					if (!b.schedule) { await once(`nosched:${b.job}`, `backup ${b.job} failed but has no schedule to run`); continue; }
