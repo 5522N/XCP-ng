@@ -134,5 +134,11 @@ check("E063: 5, \"7\" and a missing value (default 20) are still accepted", JSON
 	check("E065: a single notification still gets 202", one.res.status === 202);
 }
 
+// ---- E069: the standing instructions match the tools: three approval classes, and sandboxes can be destroyed.
+check("E069: the instructions no longer say that every change waits for the owner", !/Every change waits for the owner/.test(INSTRUCTIONS));
+check("E069: the instructions no longer say flatly that VMs cannot be deleted", !/You cannot delete VMs,/.test(INSTRUCTIONS));
+check("E069: the instructions name the immediate classes (sandbox quota, emergency stop)", /sandbox_create and sandbox_reset run at once/.test(INSTRUCTIONS) && /vm_contain/.test(INSTRUCTIONS.split("\n").slice(0, 4).join("\n")),
+	INSTRUCTIONS.split("\n").slice(2, 4).join(" | "));
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
