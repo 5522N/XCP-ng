@@ -180,5 +180,53 @@ const uiDeps = (h: any, conv: any) => ({ harness: h, context: {}, broker: { url:
 	}
 }
 
+// ---- E072 / E073 / E074: the change tools against a stub broker.
+const brokerCalls: { method: string; url: string; body: any }[] = [];
+let brokerReply: (method: string, url: string, body: any) => { status: number; body: any } = () => ({ status: 404, body: { error: "no" } });
+globalThis.fetch = (async (url: any, init: any = {}) => {
+	const method = init.method ?? "GET", body = init.body ? JSON.parse(init.body) : undefined;
+	brokerCalls.push({ method, url: String(url), body });
+	const r = brokerReply(method, String(url), body);
+	return new Response(JSON.stringify(r.body), { status: r.status, headers: { "content-type": "application/json" } });
+}) as any;
+const toolsFor = (owner: string) => (createWrites({ url: "http://broker.test", token: "t".repeat(40) }, { ttlS: 86400, ownerOf: async () => owner }) as any).tools as any[];
+const tool = (owner: string, name: string) => toolsFor(owner).find((t) => t.name === name);
+const fakeApi = (checkpoint?: any) => ({ checkpoint, taskId: 7, conversationId: 42, now: () => 1_000_000, details: async () => {}, signal: undefined });
+const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status, summary: "pause lab-a", expires: new Date(Date.now() + 86400_000).toISOString(), key: "agent-task-7", ...extra });
+{
+	// A triage vm_contain that policy does not allow comes back pending: it must not park the triage conversation.
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("pending") } : u.includes("/deny") ? { status: 200, body: plan("denied") } : { status: 404, body: {} });
+	const out = await tool("triage", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	check("E072/E074: a pending triage vm_contain does not park (no sleep returned)", out?.kind !== "sleep", JSON.stringify(out).slice(0, 200));
+	check("E072/E074: ... it returns a refusal the model can read", out?.isError === true && /Refused/.test(out?.output?.[0]?.text ?? ""), JSON.stringify(out).slice(0, 300));
+	const deny = brokerCalls.find((c) => c.method === "POST" && c.url.endsWith("/v1/plans/p-abcdefghij/deny"));
+	check("E072/E074: ... and denies the plan, so no emergency request is left in the owner's list", !!deny && /triage/i.test(String(deny?.body?.reason)), JSON.stringify(brokerCalls.map((c) => `${c.method} ${c.url}`)));
+
+	// If the withdrawal itself fails, the call still refuses, and says the request may still be listed.
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("pending") } : { status: 502, body: { error: "down" } });
+	const nf = await tool("triage", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	check("E072/E074: a failed withdrawal still refuses and names the plan that may remain", nf?.isError === true && nf?.kind !== "sleep" && /may still be listed/.test(nf?.output?.[0]?.text ?? ""), JSON.stringify(nf).slice(0, 300));
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("pending") } : u.includes("/deny") ? { status: 200, body: plan("denied") } : { status: 404, body: {} });
+
+	// The same call from the owner's own conversation still waits for the owner (unchanged).
+	brokerCalls.length = 0;
+	const ops = await tool("ops", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	check("E072/E074: an ops vm_contain that needs the owner still parks on the approval", ops?.kind === "sleep" && ops?.checkpoint?.phase === "approval" && !brokerCalls.some((c) => c.url.includes("/deny")), JSON.stringify(ops).slice(0, 200));
+
+	// A triage vm_contain the broker approves by policy (guard finding) still runs at once.
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("approved", { decision: { by: "policy: guard finding" } }) }
+		: u.endsWith("/execute") ? { status: 200, body: plan("executing") } : { status: 404, body: {} });
+	const pol = await tool("triage", "vm_contain").execute({ name: "lab-a", reason: "it floods the LAN" }, fakeApi(), {});
+	check("E072/E074: a policy-approved triage vm_contain is still executed", brokerCalls.some((c) => c.url.endsWith("/execute")) && pol?.kind === "sleep" && pol?.checkpoint?.phase === "job", JSON.stringify(pol).slice(0, 200));
+
+	// Other change tools stay refused in triage before any plan is made (unchanged).
+	brokerCalls.length = 0;
+	const st = await tool("triage", "vm_start").execute({ name: "lab-a" }, fakeApi(), {});
+	check("E072/E074: other change tools are still refused in triage without contacting the broker", st?.isError === true && !brokerCalls.length);
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
