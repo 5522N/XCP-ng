@@ -71,6 +71,14 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	const g3 = hostRules(series(11, (i) => ({ used: (100 + i * 30) * 2 ** 30, w: i * 30 * 2 * 2 ** 21 })), th);
 	check("guard G3: the SR full within the hour, written by one VM", g3.some((h) => h.rule === "G3" && h.vm === "lan-vm"));
 	check("guard G3: slow growth is not", !hostRules(series(11, (i) => ({ used: (100 + i * 0.01) * 2 ** 30, w: i * 1000 })), th).some((h) => h.rule === "G3"));
+	// G3 needs TWO good storage readings: one sample whose SR line was missing or empty (dom0 busy, a cut-off
+	// sample) must not turn the SR's whole usage into "growth" (false "storage attack", review 2026-12-01).
+	const holed = series(11, (i) => ({ used: 100 * 2 ** 30, w: i * 1000 }));
+	holed[0].sr = { used: 0, size: 0 };
+	check("guard G3: a sample without a storage reading is never the baseline (no false storage attack)", !hostRules(holed, th).some((h) => h.rule === "G3"));
+	const cut = parseHostSample(["DOM|lan-vm 3 2048 2 -b---- 10.0 aaaaaaaa-0000-0000-0000-0000000000a3 -", "TOP|lan-vm --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0", "SR||"].join("\n"), 0);
+	check("guard: a sample with an empty SR line or without its END line is marked incomplete", cut.incomplete === true && cut.sr.size === 0
+		&& parseHostSample("SR|500|1000", 0).incomplete === true && parseHostSample("SR|500|1000\nEND|1", 0).incomplete !== true);
 	check("guard G4: two vCPUs pinned for 15 min is reported", hostRules(series(32, (i) => ({ cpu: i * 30 * 2 })), th).some((h) => h.rule === "G4" && h.vm === "lan-vm"));
 
 	// The loop: modes, the xo exception, holds, busy suppression, and switching to act on a clean observe period.
@@ -83,7 +91,7 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 			stateDir: dir, now: () => now,
 			dom0: async (s: string) => s.includes("vm-list") ? ["VM|u-a|sandbox,owner:alpha|sbx-a", "VM|u-b|sandbox,owner:beta|sbx-b", `VM|${UX}||xo`, `VM|${UL}||lan-vm`, `VIF|u-a|${mac.a}`, `VIF|u-b|${mac.b}`].join("\n")
 				: [`DOM|xo 1 8192 2 -b---- 10.0 ${UX} -`, `DOM|lan-vm 3 2048 2 -b---- 10.0 ${UL} -`,
-					`TOP|xo --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0`, `TOP|lan-vm --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0`, `NET|vif1.0|${tx}`, `NET|vif3.0|${tx}`, "SR|100|100000"].join("\n"),
+					`TOP|xo --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0`, `TOP|lan-vm --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0`, `NET|vif1.0|${tx}`, `NET|vif3.0|${tx}`, "SR|100|100000", "END|1"].join("\n"),
 			gwLog: async () => `ADDR|enX1|10.99.0.1\nADDR|enX2|10.99.1.1\n${gwText}`,
 			contain: async (vm: string) => { contained.push(vm); return { ok: true, line: `CONTAIN_OK pause ${vm}` }; },
 			busy: async () => busy,
@@ -132,16 +140,41 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		for (let i = 0; i < 6; i++) { tx = i * 30 * 80 * 2 ** 20; now = (T0 + 30) * 1000 + i * 30_000; await g.tick(); }
 		check("guard loop: a flood during a backup or patch run is suppressed", contained.length === 0 && g.status().findings.length === 0);
 		busy = { all: false, vms: [] };
+		// One spoofed-source packet stays ONE packet however often the same log lines are read again (the cursor
+		// used to be cut to a whole second, so the newest event was counted on every tick; review 2026-12-01).
+		rmSync(join(dir, "guard-state.json")); tx = 0; contained = []; now = (T0 + 30) * 1000;
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		gwText = [`${T0 + 20}.000001 agent-gw kernel: IPv4: martian source 203.0.113.1 from 10.99.0.100, on dev enX2`,
+			`${T0 + 20}.000002 agent-gw kernel: ll header: 00000000: ${mac.gw2.replace(/:/g, " ")} ${mac.b.replace(/:/g, " ")} 08 00`].join("\n");
+		g = createGuard(deps);
+		for (let i = 0; i < 4; i++) { now = (T0 + 30) * 1000 + i * 30_000; await g.tick(); }
+		check("guard loop: re-reading the same gateway log lines does not count an event twice", g.status().findings.length === 0 && g.status().events_5min === 1, `findings ${g.status().findings.length}, events ${g.status().events_5min}`);
+		// Incomplete host samples (no END line here) are dropped, counted, and reported at the fourth in a row.
+		rmSync(join(dir, "guard-state.json")); gwText = ""; notes = [];
+		const fullDom0 = deps.dom0;
+		deps.dom0 = async (s: string) => s.includes("vm-list") ? fullDom0(s) : (await fullDom0(s)).replace(/\nEND\|1$/, "");
+		g = createGuard(deps);
+		for (let i = 0; i < 4; i++) { now += 30_000; await g.tick(); }
+		check("guard loop: incomplete host samples are dropped, counted and reported after four in a row", g.status().samples === 0 && (g.status() as any).incomplete_samples === 4 && notes.filter((n) => /incomplete/.test(n)).length === 1 && g.status().errors === 0);
+		deps.dom0 = fullDom0;
 		// Switching: act_from reached with a clean observe period -> act; with would-act findings -> stays observe.
-		rmSync(join(dir, "guard-state.json")); tx = 0; gwText = ""; now = (T0 + 30) * 1000;
+		// A period only counts once the guard has really observed for long enough (minObserveTicks successful ticks).
+		rmSync(join(dir, "guard-state.json")); tx = 0; gwText = ""; now = (T0 + 30) * 1000; notes = [];
 		cfg({ sandboxes: "observe", others: "observe", act_from: { sandboxes: "2000-01-01" } });
 		g = createGuard(deps); await g.tick();
+		const c0 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
+		check("guard loop: no switch to act before the guard has observed long enough (a lost or new state is not 'clean')", c0.sandboxes === "observe" && notes.some((n) => /observed/.test(n)), JSON.stringify(notes));
+		rmSync(join(dir, "guard-state.json"));
+		(deps as any).minObserveTicks = 3;
+		g = createGuard(deps); await g.tick(); await g.tick();
+		check("guard loop: two observed ticks of the three required: still observe", JSON.parse(readFileSync(join(dir, "guard.json"), "utf8")).sandboxes === "observe");
+		await g.tick();
 		const c1 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
 		check("guard loop: a clean observe period switches the scope to act on its date", c1.sandboxes === "act" && c1.others === "observe");
 		rmSync(join(dir, "guard-state.json"));
 		cfg({ sandboxes: "observe", others: "observe", act_from: { sandboxes: "2000-01-01" } });
 		gwText = probe; contained = [];
-		g = createGuard(deps); await g.tick();
+		g = createGuard(deps); await g.tick(); await g.tick(); await g.tick();
 		const c2 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
 		check("guard loop: would-act findings keep the scope in observe and tell the owner", c2.sandboxes === "observe" && contained.length === 0 && notes.some((n) => /still observe-only/.test(n)));
 	} finally { rmSync(dir, { recursive: true, force: true }); }

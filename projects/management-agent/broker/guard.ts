@@ -16,7 +16,8 @@
 // "act" (pause the VM through scripts/vm-contain.sh at once). Scopes: "sandboxes" (VMs tagged sandbox) and
 // "others" (every other VM, G2/G3 only, owner's decision 2026-11-30). The xo VM is never contained by the guard.
 // From the act_from date of a scope, the guard switches that scope to act by itself ONLY if the observe period
-// produced no would-act findings for it; otherwise it stays in observe and says so (once a day).
+// produced no would-act findings for it AND the guard really observed that scope for 24 h of successful ticks
+// (state "observed"; a lost state file starts again); otherwise it stays in observe and says so (once a day).
 // Suppressed while a VM is legitimately busy (G2-G4): a job holds the operation lock naming it, the monthly patch
 // run (patch.lock), or an XO backup running. A test hold (guard-hold.json) exempts named VMs until a time.
 // Containment, release and every finding are logged in LOG.md and notified (macOS).
@@ -40,7 +41,9 @@ export const DEFAULT_CONFIG: GuardConfig = {
 
 /** One VM as dom0 sees it right now. */
 export type VmSample = { uuid: string; name: string; domid: number; vcpus: number; cpu_s: number; wsect: number; tx_bytes: number };
-export type HostSample = { at: number; vms: VmSample[]; sr: { used: number; size: number } };
+/** sr.size is 0 when the sample carried no usable storage reading; incomplete = the sample was cut short (no END
+ *  line) or its storage line was missing or empty: such a sample is never used by the rules. */
+export type HostSample = { at: number; vms: VmSample[]; sr: { used: number; size: number }; incomplete?: boolean };
 /** Slow-changing inventory (refreshed every few minutes): tags and NIC MACs. */
 export type Inventory = { vms: Record<string, { name: string; tags: string[] }>; macs: Record<string, string> /* mac -> vm uuid */ };
 /** One agent-gw log event. */
@@ -90,7 +93,9 @@ export function parseHostSample(text: string, at: number): HostSample {
 	const vms: VmSample[] = [];
 	const top = new Map<string, { vcpus: number; cpu_s: number; wsect: number }>();
 	const net = new Map<number, number>();
-	let sr = { used: 0, size: 0 };
+	// No storage reading until a well-formed SR line is seen: Number("") is 0, so an empty reading (xe failed or
+	// was cut off) must not be taken as "0 bytes used". ended: the script's last line arrived.
+	let sr = { used: 0, size: 0 }, ended = false;
 	for (const l of text.split("\n")) {
 		const f = l.split("|");
 		if (f[0] === "DOM" && f.length >= 2) {
@@ -108,7 +113,9 @@ export function parseHostSample(text: string, at: number): HostSample {
 		} else if (f[0] === "NET" && f.length >= 3) {
 			const dm = f[1].match(/^(?:vif|tap)(\d+)\./);
 			if (dm) net.set(Number(dm[1]), (net.get(Number(dm[1])) ?? 0) + Number(f[2]));
-		} else if (f[0] === "SR" && f.length >= 3) sr = { used: Number(f[1]), size: Number(f[2]) };
+		} else if (f[0] === "SR" && f.length >= 3) {
+			if (/^\d+$/.test(f[1].trim()) && /^\d+$/.test(f[2].trim()) && Number(f[2]) > 0) sr = { used: Number(f[1]), size: Number(f[2]) };
+		} else if (f[0] === "END") ended = true;
 	}
 	for (const [domid, d] of doms) {
 		if (domid === 0) continue;
@@ -116,7 +123,7 @@ export function parseHostSample(text: string, at: number): HostSample {
 		if (!t) continue;
 		vms.push({ uuid: d.uuid, name: d.name, domid, vcpus: t.vcpus || 1, cpu_s: t.cpu_s, wsect: t.wsect, tx_bytes: net.get(domid) ?? 0 });
 	}
-	return { at, vms, sr };
+	return ended && sr.size > 0 ? { at, vms, sr } : { at, vms, sr, incomplete: true };
 }
 
 /** Run on dom0 with bash: one line per fact, `|`-separated. vif rx = what the GUEST sent. */
@@ -126,6 +133,7 @@ xentop -b -i 1 -f 2>/dev/null | awk '{print "TOP|"$0}'
 for f in /sys/class/net/vif* /sys/class/net/tap*; do [ -e "$f/statistics/rx_bytes" ] && echo "NET|\${f##*/}|$(cat $f/statistics/rx_bytes)"; done
 sr=$(xe sr-list name-label="Local storage" --minimal)
 echo "SR|$(xe sr-param-get uuid=$sr param-name=physical-utilisation)|$(xe sr-param-get uuid=$sr param-name=physical-size)"
+echo "END|1"
 `;
 /** Inventory: tags and NIC MACs from XAPI (every few minutes). */
 export const INVENTORY_SCRIPT = `
@@ -205,8 +213,10 @@ export function hostRules(samples: HostSample[], th: GuardConfig["thresholds"]):
 		}
 	}
 	// G3: the SR's 5-minute fill rate, and who wrote it.
-	const s5 = since(5 * MIN + 5000);
-	if (s5.length >= 2 && last.sr.size > 0) {
+	// Both ends of the window need a real storage reading (size > 0): a sample without one must never be the
+	// baseline, or the SR's whole usage would look like five minutes of growth.
+	const s5 = since(5 * MIN + 5000).filter((s) => s.sr.size > 0 && Number.isFinite(s.sr.used));
+	if (s5.length >= 2 && last.sr.size > 0 && Number.isFinite(last.sr.used)) {
 		const a = s5[0], dt = (last.at - a.at) / 1000;
 		const grow = (last.sr.used - a.sr.used) / dt;
 		if (grow > 0) {
@@ -235,21 +245,33 @@ export type GuardDeps = {
 	logmd: (t: string) => Promise<void>;
 	notify: (title: string, text: string) => Promise<void>;
 	now?: () => number;
+	/** Successful ticks a scope must have spent in observe before its act_from date may switch it to act.
+	 *  Default MIN_OBSERVE_TICKS (24 h of 30 s ticks); the self-test sets a small number. */
+	minObserveTicks?: number;
 };
+/** 24 h of 30-second ticks: the least observing that counts as "an observe period" (review 2026-12-01). */
+export const MIN_OBSERVE_TICKS = 2880;
 
 export function createGuard(d: GuardDeps) {
 	const cfgFile = join(d.stateDir, "guard.json"), stFile = join(d.stateDir, "guard-state.json"), holdFile = join(d.stateDir, "guard-hold.json");
 	const now = () => (d.now ? d.now() : Date.now());
 	const readJson = <T>(f: string, def: T): T => { try { return { ...def, ...JSON.parse(readFileSync(f, "utf8")) }; } catch { return def; } };
 	if (!existsSync(cfgFile)) writeFileSync(cfgFile, JSON.stringify(DEFAULT_CONFIG, null, 1), { mode: 0o600 });
-	type State = { findings: Finding[]; gwSince: number; wouldAct: Record<string, number>; nagged: Record<string, string>; errors: number; lastRun?: string; lastError?: string };
-	let st: State = readJson<State>(stFile, { findings: [], gwSince: Math.floor(now() / 1000) - 60, wouldAct: {}, nagged: {}, errors: 0 });
+	// gwSince: whole seconds, what journalctl is asked for. gwLast: the newest gateway event already counted, in ms
+	// with its fraction, so lines of that same second that are read again are not counted again.
+	// observed: per scope, how long the guard has really watched in observe mode (successful ticks). A state file
+	// that is new, lost or unreadable starts at zero, so "no would-act findings" can never mean "nothing was watched".
+	type State = { findings: Finding[]; gwSince: number; gwLast?: number; wouldAct: Record<string, number>; nagged: Record<string, string>; errors: number; lastRun?: string; lastError?: string;
+		observed: Record<string, { since: string; ticks: number }>; incompleteSamples: number };
+	let st: State = readJson<State>(stFile, { findings: [], gwSince: Math.floor(now() / 1000) - 60, wouldAct: {}, nagged: {}, errors: 0, observed: {}, incompleteSamples: 0 });
+	const minObserve = d.minObserveTicks ?? MIN_OBSERVE_TICKS;
 	const save = () => writeFileSync(stFile, JSON.stringify(st, null, 1), { mode: 0o600 });
 	const config = (): GuardConfig => { const c = readJson(cfgFile, DEFAULT_CONFIG); return { ...c, thresholds: { ...DEFAULT_CONFIG.thresholds, ...c.thresholds } }; };
 	const samples: HostSample[] = [];
 	const events: GwEvent[] = [];
 	let inv: Inventory = { vms: {}, macs: {} }, invAt = 0;
 	let running = false;
+	let incompleteRun = 0; // incomplete host samples in a row (in memory): the owner is told at the fourth
 
 	/** Scope and whether the guard may act on this VM for this rule. */
 	function decide(c: GuardConfig, uuid: string | undefined, rule: Finding["rule"]): { mode: Mode | "alert"; why?: string } {
@@ -263,15 +285,26 @@ export function createGuard(d: GuardDeps) {
 		return { mode: "alert", why: `${rule} contains sandboxes only` };
 	}
 
-	/** Switch a scope from observe to act on its act_from date, if its observe period was clean. */
+	/** Switch a scope from observe to act on its act_from date, if its observe period was clean AND really
+	 *  happened: the scope must have been watched for minObserve successful ticks (counted here, once per tick). */
 	async function maybeSwitch(c: GuardConfig) {
 		const today = new Date(now()).toISOString().slice(0, 10);
 		let changed = false;
 		for (const scope of ["sandboxes", "others"] as const) {
+			// Count this tick for a scope in observe; a scope in act has no observe period (it starts again from
+			// zero if the owner sets it back to observe).
+			if (c[scope] !== "observe") { delete st.observed[scope]; continue; }
+			const ob = st.observed[scope] ?? (st.observed[scope] = { since: new Date(now()).toISOString(), ticks: 0 });
+			ob.ticks++;
 			const from = c.act_from[scope];
-			if (c[scope] !== "observe" || !from || today < from) continue;
+			if (!from || today < from) continue;
 			const n = st.wouldAct[scope] ?? 0;
-			if (n === 0) {
+			if (ob.ticks < minObserve) {
+				if (st.nagged[scope] !== today) {
+					st.nagged[scope] = today;
+					await d.notify("vmh000 guard", `${scope}: still observe-only: observed for ${(ob.ticks / 120).toFixed(1)} h of the ${(minObserve / 120).toFixed(0)} h needed before switching to act`);
+				}
+			} else if (n === 0) {
 				c[scope] = "act"; changed = true;
 				await d.logmd(`Guard** (PHASE8.md 8c): ${scope} switched from observe to ACT on ${today}: no would-act findings in the observe period.`);
 				await d.notify("vmh000 guard", `${scope}: automatic containment is now ON (observe period was clean)`);
@@ -290,15 +323,25 @@ export function createGuard(d: GuardDeps) {
 			if (!c.enabled) return;
 			const t = now();
 			if (t - invAt > 5 * MIN) { inv = parseInventory(await d.dom0(INVENTORY_SCRIPT)); invAt = t; }
-			samples.push(parseHostSample(await d.dom0(SAMPLE_SCRIPT), t));
+			// An incomplete sample (cut short, or no storage reading) is dropped: the rules then simply see a gap.
+			const sample = parseHostSample(await d.dom0(SAMPLE_SCRIPT), t);
+			if (sample.incomplete) {
+				st.incompleteSamples = (st.incompleteSamples ?? 0) + 1;
+				// Dropping samples must never be silent for long: without them G2-G4 see nothing.
+				if (++incompleteRun === 4) await d.notify("vmh000 guard", "host samples from dom0 are incomplete (4 in a row): floods and storage fill are not being checked").catch(() => {});
+			} else { incompleteRun = 0; samples.push(sample); }
 			while (samples.length && samples[0].at < t - 16 * MIN) samples.shift();
 			const since = st.gwSince;
 			const gwText = await d.gwLog(since);
 			const gwAddr: Record<string, string> = {};
 			for (const m of gwText.matchAll(/^ADDR\|(\S+)\|(\d+\.\d+\.\d+\.\d+)$/gm)) gwAddr[m[1]] = m[2];
 			const gw = parseGwLog(gwText);
-			events.push(...gw.filter((e) => e.at / 1000 > since));
-			if (gw.length) st.gwSince = Math.floor(Math.max(...gw.map((e) => e.at)) / 1000);
+			// Count only events newer than the newest one already counted (full precision). journalctl is asked by
+			// whole seconds, so the lines of the cursor's own second come back on every tick.
+			const seenUpTo = st.gwLast ?? since * 1000;
+			let newest = seenUpTo;
+			for (const e of gw) { if (e.at > seenUpTo) { events.push(e); if (e.at > newest) newest = e.at; } }
+			if (newest > seenUpTo) { st.gwLast = newest; st.gwSince = Math.floor(newest / 1000); }
 			while (events.length && events[0].at < t - 6 * MIN) events.shift();
 			const holds: Record<string, string> = readJson<any>(holdFile, { vms: {} }).vms ?? {};
 			const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
@@ -368,7 +411,7 @@ export function createGuard(d: GuardDeps) {
 	}
 	function status() {
 		const c = config();
-		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, would_act: st.wouldAct,
+		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
 			samples: samples.length, events_5min: events.filter((e) => e.at > now() - 5 * MIN).length,
 			findings: st.findings.slice(-50).reverse() };
 	}
