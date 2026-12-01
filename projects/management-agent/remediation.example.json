@@ -1,5 +1,5 @@
 {
- "_comment": "TEMPLATE (tracked). Copy to remediation.json in this folder and put in your own VM names; remediation.json is local only (git-ignored since 2026-11-30, because it names this site's VMs). Phase 8b autopilot configuration (PHASE8.md). keep_running: VMs the autopilot keeps up (owner's decision P4), each with the TCP port that proves it is alive (for example: xo 443, a Windows guest WinRM 5985, a Linux guest 22, agent-gw 22). services: the ONLY systemd units the autopilot may restart per Linux VM (owner's decision P5: an explicit list; empty until the owner adds units). A VM tagged 'maintenance' in XO is left alone. The broker re-reads this file every cycle.",
+ "_comment": "TEMPLATE (tracked). Copy to remediation.json in this folder and put in your own VM names; remediation.json is local only (git-ignored since 2026-11-30, because it names this site's VMs). Phase 8b autopilot configuration (PHASE8.md). keep_running: VMs the autopilot keeps up (owner's decision P4), each with the TCP port that proves it is alive (for example: xo 443, a Windows guest WinRM 5985, a Linux guest 22, agent-gw 22). services: the ONLY systemd units the autopilot may restart per Linux VM (owner's decision P5: an explicit list; empty until the owner adds units). A VM tagged 'maintenance' in XO is left alone. The broker re-reads this file every cycle. watch_units (optional, phase 9): further units per VM that the inventory WATCHES only (shown in the console and reported when not active, never restarted; the autopilot ignores this key); a VM's watched units are its services list plus this one. A name without a suffix is a .service; on a Windows VM, Windows service names.",
  "keep_running": {
   "xo": {
    "probe": 443
@@ -18,6 +18,9 @@
   "rhel-01": [],
   "xo": [],
   "agent-gw": []
+ },
+ "watch_units": {
+  "rhel-01": []
  },
  "start_grace_min": 10,
  "reboot_after_min": 15,
