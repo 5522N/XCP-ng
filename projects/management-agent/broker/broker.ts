@@ -21,7 +21,7 @@
 // No npm dependencies: node:http, node:child_process, node:crypto only (Node 24+ runs this .ts directly).
 import { execFile, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -298,12 +298,16 @@ export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLoc
 	let mine: number | undefined;
 	try { mine = statSync(dir).ino; } catch {}
 	beforeOwnerWrite?.(); // self-test only (REVIEW-2): stands for another party acting between the mkdir and the record
-	try { writeOwner(dir, { holder, op, pid: process.pid, since: new Date().toISOString() }); } catch {
+	try { writeOwner(dir, { holder, op, pid: process.pid, since: new Date().toISOString() }); } catch (e: any) {
 		// Another party moved or changed the fresh lock (a stale-lock takeover based on an older judgement). Give up as
 		// with-ops-lock.sh does, removing the directory only if it is still the one created here. Residual: if the other
 		// party puts the moved copy back after this, that copy (with at most a temporary record file) reads as held for 6 h.
 		try { if (mine !== undefined && statSync(dir).ino === mine) rmSync(dir, { recursive: true, force: true }); } catch {}
-		return { ok: false, reason: "lost a race for a stale lock" };
+		// M3 (broker REVIEW2 N2): only ENOENT (the lock directory or the temporary record was moved away under this call)
+		// is a lost race. Any other failure (ENOSPC, EACCES, …) is a real fault and was hidden as a race: name its code, so
+		// the caller's 423 says what went wrong.
+		if (e?.code === "ENOENT") return { ok: false, reason: "lost a race for a stale lock" };
+		return { ok: false, reason: `could not write the owner record (${typeof e?.code === "string" ? e.code : String(e?.message ?? e).slice(0, 80)})` };
 	}
 	// Set, then check again: patch-monthly.sh takes patch.lock and THEN looks at ops.lock, so with both
 	// sides setting their own flag before looking at the other's, they can never both go ahead.
@@ -1326,9 +1330,18 @@ async function selftest(): Promise<number> {
 		const r2 = tryAcq(() => renameSync(ld, asideB)); // another party has the fresh lock aside
 		const r2Kept = existsSync(asideB);
 		rmSync(asideB, { recursive: true, force: true });
-		check("REVIEW-2: a failed owner-record write is a lost race, and the caller removes only its own lock", !r1.ok && r1.reason === "lost a race for a stale lock" && !r1Left
+		// M3 (broker REVIEW2 N2): only a lock moved away under this caller (ENOENT) is a lost race; any other failed write
+		// (here owner.json is a directory, so the rename fails) names its error code. Both remove only this caller's lock.
+		check("REVIEW-2: a failed owner-record write gives up, and the caller removes only its own lock (a moved lock is a lost race)", !r1.ok && /^could not write the owner record \(E[A-Z]+\)$/.test(r1.reason ?? "") && !r1Left
 			&& !r2.ok && r2.reason === "lost a race for a stale lock" && r2Kept, `${r1.reason}, ${r1Left ? "lock left" : "lock removed"}; ${r2.reason}`);
 		rmSync(ld, { recursive: true, force: true });
+		// M3: a record write refused by the file system (EACCES here; ENOSPC alike) is reported with its code, not as a race,
+		// and the lock this call created is still removed.
+		const r3 = tryAcq(() => chmodSync(ld, 0o500));
+		const r3Left = existsSync(ld);
+		if (r3Left) { chmodSync(ld, 0o700); rmSync(ld, { recursive: true, force: true }); }
+		check("M3: an owner-record write that fails for another reason than a race names the error and removes the lock", !r3.ok && r3.reason === "could not write the owner record (EACCES)" && !r3Left,
+			`${r3.reason}, ${r3Left ? "lock left" : "lock removed"}`);
 		// REVIEW-3: handing the lock to a job's pid must not restart the 6 h age clock (the record rename changes the
 		// directory's mtime; the in-place write before did not).
 		lockAcquire("selftest-i", "test", ld, pl, () => "");
