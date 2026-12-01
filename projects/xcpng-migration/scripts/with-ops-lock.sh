@@ -46,9 +46,11 @@ older6h() { [[ -n $(find $1 -maxdepth 0 -mmin +360 2>/dev/null) ]]; }
 # ops_lock_stale <lock dir>: exit 0 = stale (may be taken over), 1 = held. Changes nothing. The rule is in the header.
 ops_lock_stale() {
   local d=$1 opid
-  # A record counts only when it is JSON with a positive whole-number pid (a JSON integer, not a string, a fraction or
-  # a boolean); anything else is "no readable record", exactly as the broker reads it.
-  opid=$(/usr/bin/python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])).get("pid"); print(p if type(p) is int and p > 0 else "")' $d/owner.json 2>/dev/null)
+  # A record counts only when it is JSON with a positive whole-number pid (not a string, a fraction, a boolean or a
+  # non-finite number); anything else is "no readable record", exactly as the broker reads it. A whole number written
+  # with a zero fraction ("pid": 5.0) IS a record, as for the broker (JSON.parse gives 5, Number.isInteger is true);
+  # it used to be "no record" here, so the two sides judged such a lock differently (w2-broker H13, review 2026-12-01).
+  opid=$(/usr/bin/python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])).get("pid"); p=int(p) if type(p) is float and p.is_integer() else p; print(p if type(p) is int and p > 0 else "")' $d/owner.json 2>/dev/null)
   if [[ $opid != <1-> ]]; then older6h $d; return; fi          # no readable owner record: held for 6 h
   # Its holder is gone? Judged as the broker's alive() does (H28, 2026-12-01): a pid that exists but belongs to another
   # user (EPERM) counts as ALIVE. zsh's kill -0 fails on EPERM as well, so a reused pid of a root process read as "gone"
