@@ -243,7 +243,25 @@ put /home/jump/.ssh/authorized_keys "$(printf 'restrict,port-forwarding,%s %s\n'
 chown jump:jump /home/jump/.ssh/authorized_keys; chmod 600 /home/jump/.ssh/authorized_keys
 restorecon -R /home/jump/.ssh 2>/dev/null || true
 
-systemctl is-active -q nftables dnsmasq chronyd agw-dnsset && echo "services active: nftables dnsmasq chronyd agw-dnsset"
+# Proof before AGW_OK (E109, 2026-12-01): agents-net.sh and new-vm.sh take AGW_OK as "the owner network is ready".
+# `systemctl is-active -q a b c` succeeds when ANY of them is active, so each unit is checked on its own, a few
+# seconds after the restarts above (a unit that starts and dies at once, hidden by Restart=always, is then caught
+# in most cases; a crash loop slower than that is not). nftables is a oneshot unit that this script never starts (it
+# loads the rules with `nft -f` itself), so for it the proof is the loaded forward chain, which must hold every owner
+# subnet, plus the unit being enabled so the rules come back at boot.
+# (No message below may contain the text the callers look for, or a failure would read as success.)
+sleep 3
+down=
+for u in dnsmasq chronyd agw-dnsset; do
+  systemctl is-active -q "$u" || down+=" $u=$(systemctl is-active "$u" 2>/dev/null || true)"
+done
+systemctl is-enabled -q nftables || down+=" nftables=not-enabled"
+if [[ -n $down ]]; then echo "services NOT active:$down"; exit 1; fi
+echo "services active: dnsmasq chronyd agw-dnsset; nftables enabled"
+fwd=$(nft list chain inet agw forward) || { echo "cannot list the nftables forward chain"; exit 1; }
+for n in "${subs[@]}"; do
+  grep -qF "$sbx.$n.0/24" <<< "$fwd" || { echo "the forward chain has no rule for $sbx.$n.0/24"; exit 1; }
+done
 nft list set inet agw allow4 >/dev/null && echo "nft set agw/allow4 present ($(nft list set inet agw allow4 | grep -o 'expires' | wc -l) addresses)"
 echo AGW_OK
 EOS
