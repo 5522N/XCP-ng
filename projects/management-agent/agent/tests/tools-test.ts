@@ -133,7 +133,9 @@ check("E063: 5, \"7\" and a missing value (default 20) are still accepted", JSON
 	await new Promise((r) => setTimeout(r, 20));
 	check("E064: an oversize body settles the handler without waiting for the end of the body, and does not reject", settled === "resolved", settled);
 	check("E064: the answer is HTTP 413", res.status === 413, `status ${res.status}`);
-	check("E064: the request is torn down after the answer is written", req.destroyed && res.ended);
+	// The fake res.end() calls its callback at once, so this shows that both happen, not their order; the order (413
+	// delivered, then the socket closed) was checked over a real loopback socket (review finding 7).
+	check("E064: the answer is ended and the request is destroyed", req.destroyed && res.ended);
 	check("E064: no data listener keeps appending after the limit", req.listenerCount("data") === 0, `${req.listenerCount("data")} listener(s)`);
 	req.emit("data", chunk); req.emit("end");
 	await done;
