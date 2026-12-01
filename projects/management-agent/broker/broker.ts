@@ -32,6 +32,7 @@ import { guardSelftest } from "./guard-selftest.ts";
 import { createAutopilot, failedVmsFromPatchLog, type KrVm } from "./autopilot.ts";
 import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
+import { plansSelftest } from "./plans-selftest.ts";
 import { connect } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
 import { dropGuardLines, JOURNAL_SWEEP, logsweepSelftest, parseJournal } from "./logsweep.ts";
@@ -1333,7 +1334,7 @@ async function selftest(): Promise<number> {
 		check("plan: unknown verb refused", (await tryP(() => pp.create({ verb: "vm_destroy", args: { name: "lab-1" }, key: "k-d" }))) === "400");
 		check("plan: build over the vCPU cap refused", (await tryP(() => pp.create({ verb: "vm_build", args: { distro: "arch", name: "t1", vcpus: 99, memory_gib: 2, disk_gib: 20 }, key: "k-b1" }))) === "400");
 		check("plan: build with an existing name refused", (await tryP(() => pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-1", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "k-b2" }))) === "409");
-		check("plan: build on an address in use refused", (await tryP(() => pp.create({ verb: "vm_build", args: { distro: "arch", name: "t3", vcpus: 1, memory_gib: 2, disk_gib: 20, network: "192.0.2.20/24" }, key: "k-b3" }))) === "409");
+		check("plan: build on an address in use refused", (await tryP(() => pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-t3", vcpus: 1, memory_gib: 2, disk_gib: 20, network: "192.0.2.20/24" }, key: "k-b3" }))) === "409");
 		check("plan: approve without an assertion refused", (await tryP(() => pp.approve(a.id, undefined))) === "passkey");
 		const b = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "before test" }, key: "task-b" });
 		check("plan: an assertion signed for another plan is refused", (await tryP(() => pp.approve(a.id, signFor(b.id)))) === "passkey" && pp.get(a.id).status === "pending");
@@ -1470,6 +1471,8 @@ async function selftest(): Promise<number> {
 		logsweepSelftest(check);
 		await guardSelftest(check);
 		await autopilotSelftest(check);
+		// The plan store's own checks (plans-selftest.ts: key namespaces, containment at dispatch, input limits, passkey store).
+		await plansSelftest(check);
 		mkdirSync(ppl);
 		check("lock: acquire refused when patch.lock appears (set-then-check)", !lockAcquire("x", "y", pld, ppl).ok && !existsSync(pld));
 		rmSync(pd, { recursive: true, force: true });
