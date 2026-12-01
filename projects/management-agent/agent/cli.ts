@@ -87,10 +87,24 @@ export function formatApprovals(j: any): string[] {
 	return lines;
 }
 
+// E048: the reply is read as text and parsed here, so a reply that is not JSON (the agent still starting, a proxy's
+// HTML error page) and a connection that fails end with one line on stderr and exit 1, not a stack trace.
 async function call(method: string, path: string, body?: unknown) {
-	const r = await fetch(`${URL_BASE}${path}`, { method, headers: { authorization: `Bearer ${token()}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
-	const j = await r.json();
-	if (!r.ok) { err(oneLine(`HTTP ${r.status}: ${j.error ?? JSON.stringify(j)}`)); process.exit(1); }
+	let r: Response;
+	try {
+		r = await fetch(`${URL_BASE}${path}`, { method, headers: { authorization: `Bearer ${token()}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+	} catch (e: any) {
+		// fetch reports a refused or unresolvable connection as "fetch failed"; the useful part is in its cause.
+		err(oneLine(`cannot reach the agent at ${URL_BASE}: ${e?.cause?.code ?? e?.cause?.message ?? e?.message ?? e}`)); process.exit(1);
+	}
+	const text = await r.text();
+	let j: any;
+	try { j = JSON.parse(text); } catch {
+		// Show the start of what came back (encoded, one line) so the cause can be guessed; a success status with a
+		// body that is not JSON is an error too: no command can use it.
+		err(oneLine(`HTTP ${r.status}: not JSON${text.trim() ? ` (${text.trim().slice(0, 80)})` : ""}`)); process.exit(1);
+	}
+	if (!r.ok) { err(oneLine(`HTTP ${r.status}: ${j?.error ?? JSON.stringify(j)}`)); process.exit(1); }
 	return j;
 }
 const show = (j: any) => { const f = formatShow(j); out(f.stdout); if (f.stderr !== undefined) err(f.stderr); };

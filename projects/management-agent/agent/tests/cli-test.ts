@@ -136,6 +136,21 @@ try {
 	check("e2e watch: no control byte on stdout", controlsIn(w.stdout.replace(/\n$/, "")) === 0 && !/[\r\u001b]/.test(w.stdout), JSON.stringify(w.stdout));
 	check("e2e watch: one stdout line per duty, header and item; only the real items match the item format",
 		lines.length === 5 && lines.filter((l) => ITEM.test(l)).length === 2 && !lines.some((l) => l.startsWith("2026-01-01")), JSON.stringify(lines));
+	// E048: a reply that is not JSON, or no reply at all, ends with one line on stderr and exit 1, not a stack trace.
+	const noStack = (s: string) => !/SyntaxError|TypeError|\n\s+at /.test(s);
+	const errLines = (s: string) => s.split("\n").filter((l) => l && !l.startsWith("STUB "));
+	const html = run(["status"], { status: 502, body: "<html><body>Bad gateway</body></html>", type: "text/html" });
+	check("e2e E048: an HTML 502 prints 'HTTP 502: not JSON' on one line and exits 1",
+		html.code === 1 && errLines(html.stderr).length === 1 && errLines(html.stderr)[0].startsWith("HTTP 502: not JSON") && noStack(html.stderr) && html.stdout === "", JSON.stringify(html));
+	const ok200 = run(["approvals"], { status: 200, body: "starting…", type: "text/plain" });
+	check("e2e E048: a 200 reply that is not JSON is an error too (exit 1, one line)",
+		ok200.code === 1 && errLines(ok200.stderr).length === 1 && errLines(ok200.stderr)[0].startsWith("HTTP 200: not JSON") && noStack(ok200.stderr), JSON.stringify(ok200));
+	const refused = run(["watch"], "refuse");
+	check("e2e E048: a refused connection prints one line naming the agent URL and exits 1",
+		refused.code === 1 && errLines(refused.stderr).length === 1 && errLines(refused.stderr)[0].startsWith("cannot reach the agent at http://agent.invalid:8470") && noStack(refused.stderr), JSON.stringify(refused));
+	const jsonErr = run(["sub", "12"], { status: 404, body: JSON.stringify({ error: "no such submission\u001b[2K" }) });
+	check("e2e E048: a JSON error reply still prints its error text, encoded, and exits 1",
+		jsonErr.code === 1 && errLines(jsonErr.stderr).join("|") === "HTTP 404: no such submission\\u001b[2K", JSON.stringify(jsonErr));
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nall checks passed");
