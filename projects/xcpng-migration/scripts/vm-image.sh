@@ -8,10 +8,12 @@
 #            checked against the .CHECKSUM file next to it (SHA-256). The "latest" name is resolved to the
 #            dated file the server redirects to / reports, recorded as the version note.
 #   arch:    https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2 (arch-boxes)
-#            checked against .SHA256 AND its detached GPG signature (.sig). The signing key is fetched
-#            by WKD from the signer's own domain into a throwaway keyring; the signer must be
-#            @archlinux.org. A checksum from the same server only proves the transfer; the signature
-#            proves who built it.
+#            checked against .SHA256 AND its detached GPG signature (.sig). The signing key is the
+#            arch-boxes CI key published in the project README on Arch's GitLab
+#            (gitlab.archlinux.org/archlinux/arch-boxes), imported into a throwaway keyring; its primary
+#            fingerprint must equal the one PINNED below (ARCH_BOXES_FPR), and the signature must be made by
+#            that key. A checksum from the same server only proves the transfer; the signature proves who
+#            built it.
 # Images are cached in ~/VMs/images/<distro>/ and reused while the checksum still matches upstream.
 set -u
 distro=${1:?usage: vm-image.sh <rocky9|rocky10|arch>}
