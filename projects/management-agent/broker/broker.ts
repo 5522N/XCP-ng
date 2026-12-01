@@ -867,13 +867,14 @@ function autopilotDeps() {
  *  a number the guard keeps, never text from elsewhere). Three parts, all read-only:
  *   - "ADDR|<iface>|<ip>" lines: the gateway's own addresses (G5 tells a scan of the gateway from private destinations);
  *   - "NOW|<epoch seconds>": the gateway's clock (H01 for guard E098: the guard compares it with the Mac's and reports a
- *     skew over a minute; without this line that check never ran). Printed BEFORE the journal read, so it is never cut;
+ *     skew over a minute; without this line that check never ran). Printed AFTER the journal pipeline (REVIEW-7), so the
+ *     read's time does not bias the skew; tail cuts only the pipeline's own output, so it is never cut;
  *   - the kernel journal lines the guard parses, capped at the source to the NEWEST 50 000 (H01 for guard F12): after a
  *     long gap the whole backlog came back at once and could pass run()'s 32 MiB output cap or the 25 s limit. 50 000
  *     lines are about 12 MiB. A cut can leave an "ll header" line without its martian line first: parseGwLog ignores it.
  *  The pipeline's status is tail's, and "|| true" keeps "no matching line" from failing the fetch, as before. */
 export function gwScript(since: number): string {
-	return `ip -4 -o addr show | awk '{split($4,a,"/"); print "ADDR|"$2"|"a[1]}'\necho "NOW|$(date +%s)"\nsudo journalctl -k --since @${Math.floor(Number(since))} -o short-unix --no-pager | grep -E 'agw-|martian|ll header' | tail -n 50000 || true\n`;
+	return `ip -4 -o addr show | awk '{split($4,a,"/"); print "ADDR|"$2"|"a[1]}'\nsudo journalctl -k --since @${Math.floor(Number(since))} -o short-unix --no-pager | grep -E 'agw-|martian|ll header' | tail -n 50000 || true\necho "NOW|$(date +%s)"\n`;
 }
 function guardDeps() {
 	return {
@@ -1622,7 +1623,7 @@ async function selftest(): Promise<number> {
 		// only the newest 50 000 may come back, after an ADDR line and a NOW|<epoch> line. The cut lands just after a
 		// martian line, so the first line kept is an orphaned "ll header" line, which parseGwLog must ignore.
 		const stubs = 'ip() { echo "2: eth0    inet 192.0.2.1/24 brd 192.0.2.255 scope global eth0"; }\nsudo() { "$@"; }\n'
-			+ 'journalctl() { /usr/bin/awk \'BEGIN { for (k = 1; k <= 60001; k++) { if (k % 2) printf "%d.000000 gw kernel: IPv4: martian source 10.99.0.9 from 10.99.0.5, on dev eth1\\n", 1700000000 + k; else print "1700000000.000000 gw kernel: ll header: 00000000: 02 00 00 00 00 01 02 00 00 00 00 02 08 00" } }\'; }\n';
+			+ 'journalctl() { /usr/bin/awk \'BEGIN { for (k = 1; k <= 60001; k++) { if (k % 2) printf "%d.000000 gw kernel: IPv4: martian source 10.99.0.9 from 10.99.0.5, on dev eth1\\n", 1700000000 + k; else print "1700000000.000000 gw kernel: ll header: 00000000: 02 00 00 00 00 01 02 00 00 00 00 02 08 00" } }\'; sleep 2; }\n'; // REVIEW-7: a slow journal read
 		const t0 = Math.floor(Date.now() / 1000);
 		const out = spawnSync("/bin/bash", ["-c", stubs + gwScript(1700000000)], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).stdout ?? "";
 		const journal = out.split("\n").filter((l) => /^\d+\.\d+ /.test(l));
@@ -1631,6 +1632,9 @@ async function selftest(): Promise<number> {
 		check("H01: the gateway fetch returns its addresses, its clock (NOW) and at most the newest 50 000 journal lines", /^ADDR\|eth0\|192\.0\.2\.1$/m.test(out)
 			&& Math.abs(nowLine - t0) < 60 && journal.length === 50_000 && journal.at(-1)!.startsWith("1700060001.") && ev.length === 25_000 && ev[0].at === 1700010003_000,
 			`${journal.length} lines, NOW ${nowLine}, ${ev.length} events, first ${ev[0]?.at}`);
+		// REVIEW-7: the clock line is taken AFTER the journal read, so the read's time (up to the 25 s limit) does not bias
+		// the skew the guard measures against the Mac's clock when the fetch returns.
+		check("REVIEW-7: the gateway clock (NOW) is read after the journal read", nowLine >= t0 + 2, `NOW ${nowLine}, start ${t0}`);
 	}
 	check("patch day rule matches patch-monthly.sh (2026-12 -> 2026-12-09)", patchRunDay(2026, 11).toISOString().startsWith("2026-12-09"));
 	{
