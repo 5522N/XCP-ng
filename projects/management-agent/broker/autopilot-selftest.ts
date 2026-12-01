@@ -1,5 +1,6 @@
 // autopilot-selftest.ts: the autopilot's triggers, preconditions, limits and breaker with synthetic host state
 // (PHASE8.md 8b). Called from broker.ts --selftest. Never touches the host or the live state directory.
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,12 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 	const kr = parseKr(["KR|lab-rhel|u-z|halted|os:rocky||Dec  2 10:40:01|20261202T09:00:00Z", "KR|xo|u-x|running||192.0.2.8||", "KR|ghost|-|missing||||"].join("\n"), NOW);
 	check("autopilot: parses dom0 state, the XAPI audit time of an API shutdown and the last start", kr.length === 3 && kr[0].apiShutdownAt === Date.parse("Dec 2 10:40:01 2026") && kr[0].startedAt === Date.parse("2026-12-02T09:00:00Z") && kr[1].ip === "192.0.2.8" && kr[2].power === "missing");
 	check("autopilot: the dom0 script refuses names with quotes", !krScript(["ok-vm", "bad'name"]).includes("bad'name"));
+	// E084: every use of a name in the dom0 script is a single-quoted literal, so shell syntax that the name filter lets
+	// through ($, backticks, double quotes) is printed, never run. The script runs here under a local bash with a stub
+	// `xe` (nothing reaches dom0): a name "…ghost…" is missing, any other exists and is running.
+	const krRun = (names: string[]) => spawnSync("/bin/bash", ["-c", 'xe() { case "$*" in *ghost*vm-list*|*vm-list*ghost*) echo "";; *vm-list*) echo u-1;; *power-state*) echo running;; *) echo "";; esac; }\n' + krScript(names)], { encoding: "utf8" }).stdout;
+	const inj = krRun(["lab-$(echo RAN)", "ghost-`echo RAN`"]);
+	check("autopilot: a VM name is never run as shell code in the dom0 script (both branches)", inj.includes("KR|lab-$(echo RAN)|u-1|running|") && inj.includes("KR|ghost-`echo RAN`|-|missing|") && !inj.includes("|RAN") && !/-RAN\|/.test(inj), inj);
 
 	const dir = mkdtempSync(join(tmpdir(), "vmh000-autopilot-selftest-"));
 	try {

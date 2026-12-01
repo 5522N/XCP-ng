@@ -37,13 +37,16 @@ const MIN = 60_000;
 
 /** The dom0 script for the keep-running VMs: power, tags, address, and the latest API shutdown in XAPI's audit log. */
 export function krScript(names: string[]): string {
-	// Names go in as single-quoted literals: they come from remediation.json (the owner's repo), and quotes are refused.
+	// Names go in ONLY as single-quoted literals (name-label='…' and the start of each echoed KR line): they come from
+	// remediation.json (the owner's repo), single quotes, backslashes, slashes and control characters are refused, and
+	// inside single quotes nothing else is special. Double quotes are never used around a name: there $, backticks and
+	// " would still be live, and a name such as "lab-$(cmd)" would run cmd on dom0 (E084).
 	const safe = names.filter((n) => /^[^'\\/\u0000-\u001f]{1,200}$/.test(n));
 	return safe.map((n) => `u=$(xe vm-list name-label='${n}' is-a-snapshot=false is-control-domain=false --minimal)
-case "$u" in ""|*,*) echo "KR|${n}|-|missing||||";; *)
+case "$u" in ""|*,*) echo 'KR|${n}|-|missing||||';; *)
   ip=$(xe vm-param-get uuid=$u param-name=networks 2>/dev/null | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
   a=$(grep -h -E "audit\\] VM\\.(clean_shutdown|hard_shutdown|shutdown|suspend): VM = '$u" /var/log/xensource.log.1 /var/log/xensource.log 2>/dev/null | tail -1 | cut -c1-15)
-  echo "KR|${n}|$u|$(xe vm-param-get uuid=$u param-name=power-state)|$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')|$ip|$a|$(xe vm-param-get uuid=$u param-name=start-time 2>/dev/null)";;
+  echo 'KR|${n}|'"$u|$(xe vm-param-get uuid=$u param-name=power-state)|$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')|$ip|$a|$(xe vm-param-get uuid=$u param-name=start-time 2>/dev/null)";;
 esac`).join("\n");
 }
 /** Parse krScript output. The audit timestamp ("Nov 30 12:51:07", no year) is taken in the current year, or the
