@@ -268,5 +268,19 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		for (let i = 0; i < 3; i++) { now += 30_000; await g.tick(); }
 		check("guard: a guard.json unreadable from the start never switches to act and is not written over", readFileSync(join(dir, "guard.json"), "utf8") === badText && (g.status() as any).config.sandboxes === "observe");
 		(deps as any).minObserveTicks = 3;
+		// E100: a guard-ctl.sh change made while a tick waits on ssh survives the automatic switch of another scope
+		// (the switch used to write back the whole configuration read at the start of the tick).
+		rmSync(join(dir, "guard-state.json"));
+		cfg({ sandboxes: "observe", others: "observe", act_from: { sandboxes: "2000-01-01" } });
+		(deps as any).minObserveTicks = 1;
+		deps.dom0 = async (s: string) => {
+			if (!s.includes("vm-list")) { const c = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8")); c.others = "act"; writeFileSync(join(dir, "guard.json"), JSON.stringify(c)); }
+			return fullDom0(s);
+		};
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		deps.dom0 = fullDom0; (deps as any).minObserveTicks = 3;
+		const c3 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
+		check("guard loop: the switch to act keeps a guard-ctl.sh change made during the tick", c3.sandboxes === "act" && c3.others === "act", JSON.stringify(c3));
 	} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
 }

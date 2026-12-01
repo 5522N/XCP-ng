@@ -352,7 +352,6 @@ export function createGuard(d: GuardDeps) {
 	 *  happened: the scope must have been watched for minObserve successful ticks (counted here, once per tick). */
 	async function maybeSwitch(c: GuardConfig) {
 		const today = new Date(now()).toISOString().slice(0, 10);
-		let changed = false;
 		for (const scope of ["sandboxes", "others"] as const) {
 			// Count this tick for a scope in observe; a scope in act has no observe period (it starts again from
 			// zero if the owner sets it back to observe).
@@ -368,7 +367,16 @@ export function createGuard(d: GuardDeps) {
 					await d.notify("vmh000 guard", `${scope}: still observe-only: observed for ${(ob.ticks / 120).toFixed(1)} h of the ${(minObserve / 120).toFixed(0)} h needed before switching to act`);
 				}
 			} else if (n === 0) {
-				c[scope] = "act"; changed = true;
+				// E100: c was read at the start of the tick, before seconds of waiting on ssh; guard-ctl.sh may have
+				// changed guard.json since. Re-read it now, switch only if it still says observe for this scope with
+				// the same date and the guard on, and change only this one key of what is in the file.
+				let fresh: any;
+				try { fresh = JSON.parse(readFileSync(cfgFile, "utf8")); } catch { fresh = undefined; }
+				if (!fresh || checkConfig(fresh) || fresh.enabled === false || (fresh[scope] ?? DEFAULT_CONFIG[scope]) !== "observe"
+					|| (fresh.act_from ?? DEFAULT_CONFIG.act_from)[scope] !== from) continue; // changed meanwhile: the next tick decides
+				fresh[scope] = "act";
+				writeAtomic(cfgFile, JSON.stringify(fresh, null, 1));
+				c[scope] = "act";
 				await d.logmd(`Guard** (PHASE8.md 8c): ${scope} switched from observe to ACT on ${today}: no would-act findings in the observe period.`);
 				await d.notify("vmh000 guard", `${scope}: automatic containment is now ON (observe period was clean)`);
 			} else if (st.nagged[scope] !== today) {
@@ -376,7 +384,6 @@ export function createGuard(d: GuardDeps) {
 				await d.notify("vmh000 guard", `${scope}: still observe-only: ${n} would-act finding(s) to review (scripts/guard-ctl.sh)`);
 			}
 		}
-		if (changed) writeAtomic(cfgFile, JSON.stringify(c, null, 1));
 	}
 
 	async function tick() {
