@@ -30,11 +30,19 @@ xo() { zsh $here/xo-api.sh "$@"; }
 
 # All VMs are listed and the name is matched by jq alone (as in patch-linux.sh; review item E117): a raw name in the
 # URL filter broke on spaces, brackets and &.
-vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,power_state" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
+vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,power_state,tags" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
 [[ $(jq length <<< $vm) == 1 ]] || die "expected exactly one VM called $vmname in XO"
 uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< $vm)
+# A VM tagged contained was paused or cut off by the guard or by hand (vm-contain.sh): never patch it. runbook.sh and
+# sandbox-op.sh refuse it already; the patch scripts did not (F08, H11, 2026-12-01). Fail closed: tags that cannot be
+# read as a list refuse as well. The check is before any SSH or snapshot, and the refusal is an ordinary PATCH_FAILED.
+jq -e '.[0].tags | type == "array"' <<< $vm >/dev/null || die "could not read the VM's tags from XO: not patching it"
+jq -e '.[0].tags | index("contained")' <<< $vm >/dev/null && die "tagged contained (paused by the guard or by hand): not patching it"
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
-W=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=10 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K Administrator@$ip)
+# ServerAlive (E139, H12, 2026-12-01): a guest that stops answering ends the ssh (and the scp below) after about 60 s
+# (4 unanswered keep-alives, 15 s apart) instead of blocking the unattended monthly run for ever; a silent but healthy
+# command is not affected, because the guest's sshd answers the keep-alives itself.
+W=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K Administrator@$ip)
 # PS <script>: run a PowerShell script on the guest (sent on stdin) and print its output without carriage returns.
 # Its exit status is ssh's own (255 = no connection, otherwise PowerShell's exit code). It used to pipe into tr, whose
 # status (always 0) hid an unreachable guest: the run went on to take a snapshot and left it behind (review item E123).
@@ -71,7 +79,7 @@ snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: app
 log "snapshot $snapid"
 
 PS 'New-Item -ItemType Directory -Force C:\ProgramData\vmh000 | Out-Null' >/dev/null || die "could not create the folder C:/ProgramData/vmh000 (snapshot $snapid kept)"
-scp -q -o BatchMode=yes -o LogLevel=ERROR -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/ProgramData/vmh000/wu-run.ps1" || die "copy wu-run.ps1 failed (snapshot $snapid kept)"
+scp -q -o BatchMode=yes -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/ProgramData/vmh000/wu-run.ps1" || die "copy wu-run.ps1 failed (snapshot $snapid kept)"
 
 reboots=0
 for pass in 1 2; do

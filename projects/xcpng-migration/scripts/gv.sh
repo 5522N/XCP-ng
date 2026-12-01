@@ -1,5 +1,7 @@
 #!/bin/zsh
 # OBSOLETE since 2026-11-29: ESXi was removed from vmh000 and the .env it read no longer exists. Kept as a record.
+# It refuses to start unless VMH000_RUN_OBSOLETE=1 is set (fix pass 2026-12-01, E125 / H21); this check runs before anything else.
+[[ ${VMH000_RUN_OBSOLETE-} == 1 ]] || { print -u2 "${0:t}: OBSOLETE (ESXi era, kept as a record); refusing to run. Set VMH000_RUN_OBSOLETE=1 only if you know why."; exit 2; }
 # gv.sh: run govc against the ESXi host vmh000 with credentials loaded from the project's .env,
 # so no password ever appears on a command line, in a log or in tool output.
 #

@@ -40,12 +40,16 @@ allowed() { [[ $2 =~ 'exit=0( |$)' ]] && ok "$1 works" "$2" || no "$1 works" "$2
 # This test probes and spoofs ON PURPOSE: hold both sandboxes from the broker's guard (PHASE8.md 8c) for its
 # duration, or the guard would pause them (in act mode) or report them (in observe mode).
 GC=$here/../../../xcpng-migration/scripts/guard-ctl.sh
+# guard-ctl.sh writes who changed the guard into LOG.md (VMH000_ACTOR; E112). Name this gate, unless the caller already
+# set an actor (for example the owner running it), so its holds are not recorded as "a Claude Code session" or "an
+# unknown session" (H14, 2026-12-01).
+actor=${VMH000_ACTOR:-gate-phase7-isolation.sh}
 if [[ -f ~/.local/share/vmh000-xcpng/guard.json ]]; then
-  zsh $GC hold sbx-gate-01 15 >/dev/null && zsh $GC hold sbx-iso-b-01 15 >/dev/null && echo "guard hold set (15 min)"
+  VMH000_ACTOR=$actor zsh $GC hold sbx-gate-01 15 >/dev/null && VMH000_ACTOR=$actor zsh $GC hold sbx-iso-b-01 15 >/dev/null && echo "guard hold set (15 min)"
   # At the end, KEEP the hold for 10 more minutes instead of removing it: the guard judges the gateway's events of
   # the last 5 minutes, so an immediate unhold let the test's own probes count as would-act findings against the
   # sandboxes' observe period (found 2026-11-30 17:58; re-held by hand in time). The hold then expires by itself.
-  trap 'zsh $GC hold sbx-gate-01 10 >/dev/null; zsh $GC hold sbx-iso-b-01 10 >/dev/null; echo "guard hold kept 10 more min (the test events age out of the guard window first)"' EXIT
+  trap 'VMH000_ACTOR=$actor zsh $GC hold sbx-gate-01 10 >/dev/null; VMH000_ACTOR=$actor zsh $GC hold sbx-iso-b-01 10 >/dev/null; echo "guard hold kept 10 more min (the test events age out of the guard window first)"' EXIT
 fi
 echo "$(date +%T) isolation gate"
 for dir in "A B $BIP" "B A $AIP"; do

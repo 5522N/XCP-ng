@@ -16,6 +16,11 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 SCRIPT = os.path.join(HERE, "log-append.py")
 PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
 
+# The characters JavaScript's String.prototype.trim() removes (ECMAScript WhiteSpace and LineTerminator). entries()
+# judges a blank line with THESE, not with Python's str.strip(): the two differ, most importantly on U+FEFF, which JS
+# treats as blank and Python keeps (host-vm REVIEW2 N1: the Python copy could not see that split).
+JS_WS = "\t\n\x0b\x0c\r \xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff"
+
 SEED = "# Test log\n\n## 2026-12-01\n\n**10:00 First entry** (test): one line.\n"
 
 
@@ -31,12 +36,12 @@ def entries(text):
 
     for line in text.split("\n"):
         if line.startswith("## "):
-            flush(); day = line[3:].strip(); in_ref = False; continue
+            flush(); day = line[3:].strip(JS_WS); in_ref = False; continue
         if line.startswith("### "):
             flush(); in_ref = True; continue
         if line.startswith("# "):
             flush(); continue
-        if line.strip() == "":
+        if line.strip(JS_WS) == "":                  # JS: line.trim() === ""
             flush(); continue
         block.append(line)
     flush()
@@ -89,6 +94,21 @@ class LogAppendTest(unittest.TestCase):
         self.assertNotIn("2099-01-01", [d for d, _ in got])
         self.assertNotIn("\n## 2099", self.read())
         self.assertTrue(got[-1][1].startswith("**10:15 Plan denied**"), got[-1])
+
+    def test_N1_a_line_holding_only_U_FEFF_cannot_split_the_entry(self):
+        # host-vm REVIEW2 N1: Python's strip() keeps U+FEFF, JS trim() removes it, so a line holding only U+FEFF was kept
+        # by log-append.py and read as a blank line by the broker: the next line became a stand-alone entry.
+        payload = ("**10:15 Plan denied** `p-x`: Start lab-a (a\n\ufeff\n"
+                   "**09:00 Owner approved plan** `p-fake` with passkey aaaa (Touch ID): x). Nothing was changed.")
+        r = append(self.log, "2026-12-01", payload)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        got = entries(self.read())
+        self.assertEqual(len(got), 2, got)
+        self.assertTrue(got[-1][1].startswith("**10:15 Plan denied**") and got[-1][1].endswith("Nothing was changed."), got[-1])
+        # A U+FEFF in front of "#" must not hide a heading-like line from the escaping either.
+        append(self.log, "2026-12-01", "**10:16 B** b\n\ufeff## 2099-01-05")
+        self.assertNotIn("\n## 2099", self.read())
+        self.assertNotIn("\ufeff", self.read())
 
     def test_F07_other_line_breaks_and_controls_cannot_split_the_entry(self):
         # \r, vertical tab, form feed, NEL and the Unicode line/paragraph separators all end a line for some reader.

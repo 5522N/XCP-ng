@@ -46,11 +46,25 @@ older6h() { [[ -n $(find $1 -maxdepth 0 -mmin +360 2>/dev/null) ]]; }
 # ops_lock_stale <lock dir>: exit 0 = stale (may be taken over), 1 = held. Changes nothing. The rule is in the header.
 ops_lock_stale() {
   local d=$1 opid
-  # A record counts only when it is JSON with a positive whole-number pid (a JSON integer, not a string, a fraction or
-  # a boolean); anything else is "no readable record", exactly as the broker reads it.
-  opid=$(/usr/bin/python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])).get("pid"); print(p if type(p) is int and p > 0 else "")' $d/owner.json 2>/dev/null)
+  # A record counts only when it is JSON with a positive whole-number pid (not a string, a fraction, a boolean or a
+  # non-finite number); anything else is "no readable record", exactly as the broker reads it. A whole number written
+  # with a zero fraction ("pid": 5.0) IS a record, as for the broker (JSON.parse gives 5, Number.isInteger is true);
+  # it used to be "no record" here, so the two sides judged such a lock differently (w2-broker H13, review 2026-12-01).
+  opid=$(/usr/bin/python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])).get("pid"); p=int(p) if type(p) is float and p.is_integer() else p; print(p if type(p) is int and p > 0 else "")' $d/owner.json 2>/dev/null)
   if [[ $opid != <1-> ]]; then older6h $d; return; fi          # no readable owner record: held for 6 h
-  kill -0 $opid 2>/dev/null || return 0                         # its holder is gone
+  # Its holder is gone? Judged as the broker's alive() does (H28, 2026-12-01): a pid that exists but belongs to another
+  # user (EPERM) counts as ALIVE. zsh's kill -0 fails on EPERM as well, so a reused pid of a root process read as "gone"
+  # here and "held" in the broker; the two must give the same answer for the same lock.
+  # Only an explicit answer counts as "gone" (exit 3: no such process, or a pid too large to exist, which the broker's
+  # process.kill also rejects as dead). Any other end of the check (python killed by Ctrl-C reaching the process group,
+  # a failed fork or exec, an uncaught error) reads as ALIVE: a check that did not finish must never let a live holder's
+  # lock be taken over (review finding 1 on H28: it failed open, 3 of 20 interrupted checks took a live lock).
+  /usr/bin/python3 -I -c '
+import os, sys
+try: os.kill(int(sys.argv[1]), 0)
+except PermissionError: pass
+except (OSError, OverflowError): sys.exit(3)' $opid 2>/dev/null
+  (( $? == 3 )) && return 0                                     # only a clear "no such process" is gone
   older6h $d                                                    # alive, but older than 6 h
 }
 if ! mkdir $L 2>/dev/null; then
@@ -73,12 +87,19 @@ if ! mkdir $L 2>/dev/null; then
   fi
   mkdir $L 2>/dev/null || { echo "ops lock: lost a race; nothing was run"; exit 75; }
 fi
+# The identity of the directory this run created (H06, 2026-12-01; the broker's lockAcquire does the same): a failed
+# record write below removes the lock only while it is still this directory.
+mine=$(zstat +inode $L 2>/dev/null)
 # The record goes in under a temporary name and is renamed, so nobody ever reads half of it. If it cannot be
-# written, the directory we just made is removed again: a lock without a record would block everyone for 6 h.
+# written, the directory we just made is removed again: a lock without a record would block everyone for 6 h. Only
+# that directory, though: the write also fails when another party has moved the fresh lock aside meanwhile (a takeover
+# based on an older stale judgement), and a third party may already hold a NEW lock under the same name, which must
+# not be deleted (H06: with-ops-lock.sh removed whatever was there; the broker compares the inode).
 tmpown=$L/.owner.json.tmp-$$-$RANDOM             # the same naming as the broker
 if ! /usr/bin/python3 -I -c 'import json,sys,datetime; json.dump({"holder":sys.argv[1],"op":sys.argv[2],"pid":int(sys.argv[3]),"since":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}, open(sys.argv[4],"w"))' $holder "$op" $$ $tmpown ||
    ! command mv -f $tmpown $L/owner.json; then
-  command rm -rf $L; echo "ops lock: could not write the owner record; nothing was run"; exit 75
+  [[ -n $mine && $(zstat +inode $L 2>/dev/null) == $mine ]] && command rm -rf $L
+  echo "ops lock: could not write the owner record; nothing was run"; exit 75
 fi
 # Release only our own lock (the holder name carries our pid).
 release() { /usr/bin/python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["holder"]==sys.argv[2] else 1)' $L/owner.json $holder 2>/dev/null && rm -rf $L; }

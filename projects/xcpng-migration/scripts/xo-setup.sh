@@ -20,7 +20,11 @@ out=$(jq -n --arg host "$SITE_DOM0" --arg label "$SITE_HOST_NAME" '{host: $host,
               xcpPassword: env.XCPNG_ROOT_PASSWORD}' |
       ssh -o BatchMode=yes -i $K $XO 'NODE_TLS_REJECT_UNAUTHORIZED=0 NODE_NO_WARNINGS=1 node /tmp/xo-setup.mjs; rc=$?; rm -f /tmp/xo-setup.mjs; exit $rc')
 rc=$?
-tok=${${(M)out:#TOKEN *}#TOKEN }
+# The token is the rest of the FIRST line that starts with "TOKEN " (E131, H18, 2026-12-01). The pattern used to be
+# applied to the whole output as one string, where "TOKEN *" matches across line breaks, so any output after the
+# token line (or a second TOKEN line) was stored as part of the token. The two-step form is deliberate: the shorter
+# ${${(M)${(f)out}:#TOKEN *}[1]#TOKEN } gives only the first CHARACTER when exactly one line matches.
+toks=(${(M)${(f)out}:#TOKEN *}); tok=${${toks[1]:-}#TOKEN }   # first line that starts with TOKEN, never more
 if (( rc != 0 )) || [[ -z $tok ]]; then echo "XO_SETUP_FAILED (rc=$rc)"; exit 1; fi
 print -rn -- "$tok" | secret_put XO_AGENT_TOKEN || { echo "XO_SETUP_FAILED: token not stored"; exit 1; }
 echo "XO_SETUP_OK: agent token stored in the Keychain (${#tok} characters)"

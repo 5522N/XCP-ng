@@ -1,4 +1,9 @@
 #!/bin/zsh
+# OBSOLETE since 2026-11-29: written for the ESXi host that XCP-ng replaced; kept only as a record of the migration
+# (owner's decision: not deleted, not moved). site.conf's SITE_DOM0 now names the XCP-ng dom0, so it would aim ESXi
+# commands at the wrong system.
+# It refuses to start unless VMH000_RUN_OBSOLETE=1 is set (fix pass 2026-12-01, E125 / H21); this check runs before anything else.
+[[ ${VMH000_RUN_OBSOLETE-} == 1 ]] || { print -u2 "${0:t}: OBSOLETE (ESXi era, kept as a record); refusing to run. Set VMH000_RUN_OBSOLETE=1 only if you know why."; exit 2; }
 # pull-vms.sh: copy two powered-off VMs from the ESXi host (SITE_DOM0 in site.conf) to the Mac and
 # verify every file with SHA-256 on both ends. Progress and the final verdict go to
 # ~/VMs/vmh000-export/pull.log so a Monitor can follow it.

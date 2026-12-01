@@ -32,14 +32,20 @@ def site_value(key):
     conf = os.environ.get("SITE_CONF") or os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "site.conf")
     try:
         with open(conf, encoding="utf-8") as f:
+            found = []
             for line in f:
                 k, sep, v = line.strip().partition("=")
                 if sep and k == key:
                     v = v.strip()
                     if len(v) >= 2 and v[0] == v[-1] == '"':
                         v = v[1:-1]
-                    if v:
-                        return v
+                    found.append(v)
+        # A key given twice is refused, as scripts/site.sh refuses it (H16, 2026-12-01): this reader took the first
+        # value and the broker's reader the last, so the console bridge could reach another machine than the broker.
+        if len(found) > 1:
+            sys.exit(f"vnc-bridge.py: {key} appears more than once in {conf}: keep one line")
+        if found and found[0]:
+            return found[0]
     except OSError as e:
         sys.exit(f"vnc-bridge.py: cannot read {conf}: {e.strerror} (copy site.conf.example to site.conf)")
     sys.exit(f"vnc-bridge.py: {key} missing or empty in {conf}")
