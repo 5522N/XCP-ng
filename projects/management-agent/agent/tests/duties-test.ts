@@ -157,6 +157,24 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	check("H14: the guard duty's summary names the sources that failed in the last tick, without a new alert", /sources failing: agent-gw: ssh timed out/.test(x.summary) && x.ok && !x.events.length, JSON.stringify(x));
 }
 
+// H15 (autopilot E085): a VM whose failed monthly patch the autopilot has since retried successfully (an rb_patch plan
+// "done", created in the month of the patch log) is no longer reported as failed for the rest of the month.
+{
+	const ps = { overdue: false, launch_agent_loaded: true, last_month_done: "2026-11", next_run_day: "2026-12-09", latest_log: "logs/patch-2026-12.log",
+		latest_log_summary: ["=== 2026-12-09 03:30:00 patch-monthly start", "=== 2026-12-09 04:40:00 done. ok: lab-c (rebooted); failed: lab-a: dnf exit 1; lab-b: x.service failed after the update; waiting on Arch news review: none; manual: none"] };
+	const rb = (vm: string, status: string, created: string) => ({ id: "p-" + vm, verb: "rb_patch", status, created, resolved: { vm, script: "patch-linux.sh" } });
+	replies = { "patch-status": ps, plans: [rb("lab-a", "done", "2026-12-10T03:00:00.000Z"), rb("lab-b", "failed", "2026-12-10T03:05:00.000Z"), rb("lab-b", "done", "2026-11-12T03:05:00.000Z")] };
+	const x = await DUTIES.patching.check(null, deps);
+	check("H15: a VM retried successfully this month is not reported as failed; one retried in another month or failed again still is",
+		!x.ok && x.summary.includes("last run failed on: lab-b: x.service failed after the update") && !/failed on: lab-a/.test(x.summary) && /retried successfully: lab-a/.test(x.summary), x.summary);
+	replies = { "patch-status": ps, plans: [rb("lab-a", "done", "2026-12-10T03:00:00.000Z"), rb("lab-b", "done", "2026-12-10T03:05:00.000Z")] };
+	const y = await DUTIES.patching.check(deepFreeze(structuredClone(x.state)), deps);
+	check("H15: when every failed VM was retried successfully the duty is ok and reports the failure as cleared", y.ok && y.events.some((e: any) => e.level === "recovered" && /lab-b/.test(e.text)), JSON.stringify(y));
+	replies = { "patch-status": ps };
+	const z = await DUTIES.patching.check(null, deps);
+	check("H15: when the plans cannot be read the failure is reported as before (the first failure, as the old pattern reads it)", z.summary === "last run failed on: lab-a: dnf exit 1", z.summary);
+}
+
 // H10 (E002): a duty's macOS notification is titled with the event's own level; an "info" event was titled "recovered".
 {
 	const { createDuties } = await import("../src/duties.ts");

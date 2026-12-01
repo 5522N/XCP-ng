@@ -120,7 +120,27 @@ export const DUTIES: Record<string, Duty> = {
 		async check(prev, d) {
 			const p: any = await brokerGet(d.broker, "patch-status");
 			const done = (p.latest_log_summary as string[]).filter((l) => / done\. /.test(l)).at(-1) ?? "";
-			const failed = done.match(/failed: ([^;]*)/)?.[1]?.trim();
+			let failed = done.match(/failed: ([^;]*)/)?.[1]?.trim();
+			// H15 (autopilot E085): the autopilot retries a VM whose monthly patch failed (an rb_patch plan; the script takes
+			// a snapshot first). The run's summary line keeps naming it for the rest of the month, so a VM whose retry plan
+			// is "done" and was made in the month of the patch log is taken off the failed list here. The summary lists
+			// failures as "<vm>: <reason>" joined by "; " (patch-monthly.sh), so the names are read from the item starts;
+			// a name is taken off only when it also has such a plan. Nothing retried (or the plans cannot be read): the
+			// text is exactly as before (only the first failure, as the old pattern reads it).
+			const logMonth = String(p.latest_log ?? "").match(/patch-(\d{4}-\d{2})\.log$/)?.[1];
+			const failedItems = (done.match(/failed: (.*?); waiting on Arch news review: /)?.[1] ?? "").split("; ").filter((s) => s && s !== "none");
+			const nameOf = (item: string) => item.match(/^([A-Za-z0-9][A-Za-z0-9._-]*): /)?.[1];
+			let retriedHere: string[] = [];
+			if (logMonth && failedItems.some(nameOf)) {
+				const plans = await brokerGet(d.broker, "plans").catch(() => undefined) as any;
+				const retried = new Set<string>(Array.isArray(plans) ? plans.filter((x: any) => x?.verb === "rb_patch" && x.status === "done"
+					&& String(x.created ?? "").slice(0, 7) >= logMonth && typeof x.resolved?.vm === "string").map((x: any) => x.resolved.vm) : []);
+				retriedHere = failedItems.map(nameOf).filter((n): n is string => !!n && retried.has(n));
+				if (retriedHere.length) {
+					const left = failedItems.filter((s) => !retriedHere.includes(nameOf(s) ?? ""));
+					failed = left.length ? left.join("; ") : "none";
+				}
+			}
 			const news = done.match(/waiting on Arch news review: ([^;]*)/)?.[1]?.trim();
 			const problems = [
 				...(p.overdue ? [`the monthly patch run is overdue (last month done: ${p.last_month_done ?? "never"})`] : []),
@@ -129,7 +149,7 @@ export const DUTIES: Record<string, Duty> = {
 				...(news && news !== "none" ? [`Arch news review waiting for: ${news}`] : []),
 			];
 			// Report a given month's run once; overdue and LaunchAgent problems as they appear and clear.
-			return { ok: !problems.length, summary: problems.length ? problems.join("; ") : `last month done ${p.last_month_done ?? "never"}, next ${p.next_run_day}`,
+			return { ok: !problems.length, summary: (problems.length ? problems.join("; ") : `last month done ${p.last_month_done ?? "never"}, next ${p.next_run_day}`) + (retriedHere.length ? `; retried successfully: ${retriedHere.join(", ")}` : ""),
 				state: { problems }, events: diff(prev?.problems, problems, (n) => `patching: ${n}`, (n) => `patching: cleared: ${n}`) };
 		},
 	},
