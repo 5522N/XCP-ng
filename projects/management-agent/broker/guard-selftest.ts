@@ -1,6 +1,6 @@
 // guard-selftest.ts: the guard's rules and loop, tested with synthetic dom0 and agent-gw data (PHASE8.md 8c).
 // Called from broker.ts --selftest; prints through its check(). Never touches the host or the live state directory.
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { containedScript, createGuard, DEFAULT_CONFIG, gwRules, parseReleased, hostRules, parseGwLog, parseHostSample, parseInventory, type HostSample } from "./guard.ts";
@@ -546,6 +546,15 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		check("guard: reading the status leaves the tick's configuration error alone", !!e1 && e2 === e1, JSON.stringify({ e1, e2 }));
 		now += 30_000; await g.tick();
 		check("guard: the next tick clears the configuration error once guard.json reads again", (g.status() as any).config_error === undefined);
+		// REVIEW-9 (E027): a failed atomic write leaves no temporary file behind (here the state file's name is taken
+		// by a directory, so the rename fails).
+		rmSync(join(dir, "guard-state.json"), { recursive: true, force: true });
+		mkdirSync(join(dir, "guard-state.json")); writeFileSync(join(dir, "guard-state.json", "x"), "x");
+		g = createGuard(deps);
+		now += 30_000; await g.tick();
+		const tmps = readdirSync(dir).filter((f) => f.includes(".tmp-"));
+		check("guard: a failed atomic write leaves no temporary file behind", tmps.length === 0 && !!(g.status() as any).save_error, JSON.stringify(tmps));
+		rmSync(join(dir, "guard-state.json"), { recursive: true, force: true }); writeFileSync(join(dir, "guard-state.json"), "{}");
 		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
 		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
 		// findings keep their values and meaning.

@@ -21,7 +21,7 @@
 // Suppressed while a VM is legitimately busy (G2-G4): a job holds the operation lock naming it, the monthly patch
 // run (patch.lock), or an XO backup running. A test hold (guard-hold.json) exempts named VMs until a time.
 // Containment, release and every finding are logged in LOG.md and notified (macOS).
-import { copyFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 export type Mode = "observe" | "act";
@@ -290,8 +290,9 @@ export type GuardDeps = {
  *  a reader (or a crash mid-write) never sees half a file. Mode 0600 as before. */
 function writeAtomic(f: string, text: string) {
 	const tmp = `${f}.tmp-${process.pid}`;
-	writeFileSync(tmp, text, { mode: 0o600 });
-	renameSync(tmp, f);
+	// A write or rename that fails takes its temporary file with it (REVIEW-9), then the error goes on to the caller.
+	try { writeFileSync(tmp, text, { mode: 0o600 }); renameSync(tmp, f); }
+	catch (e) { try { unlinkSync(tmp); } catch {} throw e; }
 }
 /** Why a parsed guard.json cannot be used, or undefined when it can (E027). Only what guard-ctl.sh writes is
  *  accepted: modes "observe"/"act", enabled true/false, act_from an object of strings, thresholds numbers. */
