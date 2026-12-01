@@ -443,6 +443,10 @@ async function triageTick() {
 			"CAUSE: the most likely cause and how sure you are; 'unknown' rather than a guess",
 			"ACTION: 'fixed by the autopilot (<which fix>)', 'none needed', or 'needs the owner: <exact step>'",
 		].join("\n");
+		// Prove the state file can still be written BEFORE submitting (it rewrites the unchanged state). The state is saved
+		// only after the submission now, so on a full or read-only volume each tick would otherwise submit the same
+		// alerts again, every minute; this way nothing is submitted until the state can be recorded.
+		saveTriageState(st);
 		const conv = await conversationByName("triage", true);
 		const sub = await conv!.submit({ type: "input", content: prompt } as any, context);
 		// Saved only now that the investigation is submitted (E005): if the conversation or the submission failed, the
