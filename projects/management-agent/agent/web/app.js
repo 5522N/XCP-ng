@@ -422,6 +422,9 @@ $("#new-conv").addEventListener("submit", async (ev) => {
 	$("#new-conv-name").value = "";
 	// A conversation is created by its first message; open it empty and let the first send create it.
 	state.conv = name; localStorage.setItem("vmh-conv", name); state.seen.clear(); state.lastId = 0; state.stream?.close();
+	// Forget the closed stream and its back-off: a reconnect timer still pending for it checks state.stream, and must
+	// not open a stream for this name before the first message has created it (review finding 1, E080).
+	state.stream = null; state.retryMs = 3000;
 	$("#transcript").replaceChildren(h("div", { class: "hint", text: `New conversation "${name}": it is created when you send the first message.` }));
 	$("#conv-title").textContent = name; $("#prompt").focus();
 	// Poll until the first message has created the conversation, then attach its stream. Only one poller runs, and it
