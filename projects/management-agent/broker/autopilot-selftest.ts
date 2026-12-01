@@ -1,7 +1,7 @@
 // autopilot-selftest.ts: the autopilot's triggers, preconditions, limits and breaker with synthetic host state
 // (PHASE8.md 8b). Called from broker.ts --selftest. Never touches the host or the live state directory.
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAutopilot, failedVmsFromPatchLog, krScript, parseKr } from "./autopilot.ts";
@@ -126,6 +126,12 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 			now += 60_000; await ap.tick();
 		}
 		check("autopilot breaker: two failures in a row stop the runbook on that VM", plans.filter((p) => p.verb === "rb_start").length === 2, verbs().join());
+		// E087: a reset request read half-written is kept for the next cycle, never deleted unread.
+		const resetFile = join(dir, "autopilot-reset.json");
+		writeFileSync(resetFile, '{"keys":["start:a"'); now += 60_000; await ap.tick();
+		const keptHalf = existsSync(resetFile) && (ap.status() as any).breaker["start:a"] === 2;
+		writeFileSync(resetFile, '{"keys":["start:a"]}'); now += 60_000; await ap.tick();
+		check("autopilot breaker: a half-written reset request is kept and applied once it reads whole", keptHalf && !existsSync(resetFile) && !(ap.status() as any).breaker["start:a"], `kept=${keptHalf}`);
 
 		// service: only listed units.
 		host = { a: { power: "running", ip: "198.51.100.1" } }; up = { "198.51.100.1": true };

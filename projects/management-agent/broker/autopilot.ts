@@ -214,9 +214,17 @@ export function createAutopilot(d: AutopilotDeps) {
 			if (sw.unreadable) await once("switch-unreadable", `the switch file autopilot.json cannot be read: treated as ${sw.on ? "ON (the last value read)" : "OFF"} until it reads again (autopilot-ctl.sh on|off rewrites it)`);
 			// Breaker resets requested by the owner on the Mac (autopilot-ctl.sh reset writes this file).
 			const resetFile = join(d.stateDir, "autopilot-reset.json");
+			// The file is deleted only after it parsed (E087): autopilot-ctl.sh rewrites it in place, so a read can meet it
+			// empty or half-written, and deleting it then lost a reset the script had already logged as requested. An
+			// unreadable file stays for the next cycle; one that stays unreadable for 3 cycles is reported (once a day).
 			if (existsSync(resetFile)) {
-				for (const k of read<{ keys: string[] }>(resetFile, { keys: [] }).keys ?? []) if (typeof k === "string") delete st.breaker[k];
-				rmSync(resetFile, { force: true });
+				let req: { keys?: unknown } | undefined;
+				try { req = JSON.parse(readFileSync(resetFile, "utf8")); } catch { req = undefined; }
+				if (req && Array.isArray(req.keys)) {
+					for (const k of req.keys) if (typeof k === "string") delete st.breaker[k];
+					rmSync(resetFile, { force: true });
+					resetUnreadable = 0;
+				} else if (++resetUnreadable >= 3) await once("reset-unreadable", "the breaker reset request autopilot-reset.json cannot be read: no breaker was reset (fix or delete the file, then run autopilot-ctl.sh reset again)");
 			}
 			const c = cfg(), t = now();
 			const names = Object.keys(c.keep_running);
@@ -305,7 +313,7 @@ export function createAutopilot(d: AutopilotDeps) {
 			throw e;
 		} finally { save(); running = false; }
 	}
-	let errors = 0;
+	let errors = 0, resetUnreadable = 0;
 	function status() {
 		return { enabled: switchState().on, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
 			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse() };
