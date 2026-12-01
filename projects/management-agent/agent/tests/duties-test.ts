@@ -39,5 +39,24 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 		a3.events.length === 1 && a3.events[0].level === "recovered" && /autopilot/.test(a3.events[0].text) && a3.ok && a4.events.length === 0, JSON.stringify([a3.events, a4.events]));
 }
 
+// E052: a guard switched off makes the duty not ok with one alert (and one recovery), and a scope's mode change is
+// reported. Before, only the summary said OFF and the status row stayed green.
+{
+	const gd = DUTIES.guard;
+	const g = (enabled: boolean, sandboxes = "observe", others = "observe") => ({ guard: { config: { enabled, sandboxes, others }, errors: 0, findings: [], contained: [] } });
+	replies = g(true);
+	const g1 = await gd.check(null, deps);
+	replies = g(false);
+	const g2 = await gd.check(deepFreeze(structuredClone(g1.state)), deps);
+	const g3 = await gd.check(deepFreeze(structuredClone(g2.state)), deps);
+	replies = g(true, "act");
+	const g4 = await gd.check(deepFreeze(structuredClone(g3.state)), deps);
+	const g5 = await gd.check(deepFreeze(structuredClone(g4.state)), deps);
+	check("E052: guard on is ok and quiet", g1.ok && g1.events.length === 0, JSON.stringify(g1));
+	check("E052: guard switched off: not ok, one alert, then no repeat", !g2.ok && g2.events.length === 1 && g2.events[0].level === "alert" && /OFF/.test(g2.events[0].text) && !g3.ok && g3.events.length === 0, JSON.stringify([g2, g3.events]));
+	check("E052: guard on again: ok, a recovery, and the sandboxes' mode change reported once",
+		g4.ok && g4.events.some((e) => e.level === "recovered") && g4.events.some((e) => /sandboxes.*observe.*act/.test(e.text)) && g5.events.length === 0, JSON.stringify([g4.events, g5.events]));
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

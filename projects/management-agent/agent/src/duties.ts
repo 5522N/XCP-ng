@@ -153,12 +153,22 @@ export const DUTIES: Record<string, Duty> = {
 			const contained = Array.isArray(g.contained) ? g.contained.map((c: any) => c.name) : (prev?.contained ?? []);
 			const broken = g.running === false ? ["the guard is not running in the broker"] : (g.errors ?? 0) >= 4 ? [`the guard cannot sample the host: ${g.last_error ?? "?"}`] : [];
 			const modes = g.config ? `${g.config.enabled ? "on" : "OFF"}; sandboxes ${g.config.sandboxes}, others ${g.config.others}` : "not running";
-			return { ok: !broken.length && !contained.length, summary: `guard ${modes}; ${contained.length ? `CONTAINED: ${contained.join(", ")}` : "nothing contained"}`,
-				state: { seen: [...seen, ...fresh.map((f: any) => f.id)].slice(-300), contained, broken },
+			// E052: a guard switched off is not ok, with one alert when it goes off and one when it comes back (before, only
+			// the summary said OFF and the status row stayed green); a scope's mode change (observe <-> act, by the owner
+			// or on its act-from date) is reported once as info. Without a config (guard not running) both are kept as
+			// they were: `broken` already reports that case.
+			const off = g.config ? (g.config.enabled === false ? ["the guard is switched OFF in the broker (only the owner turns it on, on the Mac)"] : []) : (prev?.off ?? []);
+			const modesNow: Record<string, string> | undefined = g.config ? { sandboxes: String(g.config.sandboxes), others: String(g.config.others) } : prev?.modes;
+			const modeEvents = prev?.modes && modesNow ? Object.keys(modesNow).filter((k) => prev.modes[k] !== undefined && prev.modes[k] !== modesNow[k])
+				.map((k) => ({ level: "info" as const, text: `guard mode for ${k}: ${prev.modes[k]} -> ${modesNow[k]}` })) : [];
+			return { ok: !broken.length && !contained.length && !off.length, summary: `guard ${modes}; ${contained.length ? `CONTAINED: ${contained.join(", ")}` : "nothing contained"}`,
+				state: { seen: [...seen, ...fresh.map((f: any) => f.id)].slice(-300), contained, broken, off, ...(modesNow ? { modes: modesNow } : {}) },
 				events: [
 					...fresh.map((f: any) => ({ level: "alert" as const, text: `guard ${f.rule} ${f.vm}: ${f.action ?? ""} (${String(f.evidence).slice(0, 160)})` })),
 					...diff(prev?.contained, contained, (n) => `${n} is CONTAINED (paused by an emergency stop); only the owner releases it`, (n) => `${n} released from containment`),
 					...diff(prev?.broken, broken, (n) => n, () => "the guard works again"),
+					...diff(prev?.off, off, (n) => n, () => "the guard is switched on again"),
+					...modeEvents,
 				] };
 		},
 	},
