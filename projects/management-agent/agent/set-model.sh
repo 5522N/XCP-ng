@@ -5,14 +5,18 @@
 #   zsh set-model.sh                     show the current setting and the models installed in the agent's Ollama
 #   zsh set-model.sh <model> [context]   switch to <model> (and optionally a context window in tokens)
 #
-# What a switch does, in order (it stops at the first failure and leaves the old setting in place):
+# What a switch does, in order (it stops at the first failure; a failure in steps 1-3 leaves model.conf as it was):
 #   1. checks that the agent's Ollama (127.0.0.1:11435) has <model> installed and that the model can call
-#      tools (the agent works only through tools), and that the context asked for fits the model's maximum;
-#   2. writes model.conf (keeping its comments and other keys; a fresh one starts from model.conf.example);
-#   3. loads the model in Ollama with a one-word request, so the first duty does not wait for a cold load
+#      tools (the agent works only through tools), and that the context the agent will use (the one asked for,
+#      or else the one model.conf already sets) fits the model's maximum;
+#   2. loads the model in Ollama with a one-word request, so the first duty does not wait for a cold load
 #      (the instance keeps one model loaded, forever: the previous one is unloaded);
+#   3. writes model.conf (keeping its comments and other keys; a fresh one starts from model.conf.example);
 #   4. restarts the agent container through up.sh (every conversation is re-pointed at the new model at start);
-#   5. confirms the agent reports the new model.
+#   5. confirms the agent reports the new model. A failure in steps 4-5 leaves model.conf on the new model (the
+#      message says so).
+# Since 2026-12-01 (E051) the load comes BEFORE model.conf is replaced: a model that did not load used to stay
+# in model.conf, and the next up.sh for any other reason switched the agent to it.
 # Installing a model is not done here: `OLLAMA_HOST=127.0.0.1:11435 ollama pull <model>` first.
 set -eu
 here=${0:A:h}
@@ -80,20 +84,30 @@ for i, line in enumerate(lines):
 lines += [f"{k}={v}" for k, v in want.items() if k not in seen]
 open(dst, "w", encoding="utf-8").write("\n".join(lines) + "\n")
 PYEOF
-if ! (unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS; MODEL_CONF=$tmp source $here/model.sh); then
+# The new setting is validated by model.sh in a subshell, which also gives the context the agent WILL use (the one
+# asked for, or the one model.conf already sets, or model.sh's default); that must fit the model's maximum too
+# (E051: without a context argument the existing one was never compared).
+if ! eff=$(unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS; MODEL_CONF=$tmp source $here/model.sh && print -r -- $AGENT_MODEL_CONTEXT); then
   \rm -f -- $tmp; print -u2 "set-model: the new setting is not valid; model.conf unchanged"; exit 1
+fi
+if ! (( maxctx == 0 || eff <= maxctx )); then
+  \rm -f -- $tmp
+  print -u2 "set-model: the context window would be $eff tokens, but $model allows at most $maxctx; give a smaller context as the second argument; model.conf unchanged"
+  exit 1
+fi
+
+# Load the model BEFORE model.conf changes (a short request; the first load of a large model can take minutes).
+print "set-model: loading $model in the agent's Ollama…"
+if ! /usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "prompt": "ok", "stream": False, "options": {"num_predict": 1}}))' $model \
+  | curl -fsS --max-time 600 $LLM/api/generate -d @- >/dev/null; then
+  \rm -f -- $tmp; print -u2 "set-model: $model did not load; model.conf unchanged"; exit 1
 fi
 \mv -f -- $tmp $conf
 print "set-model: model.conf now sets $model"
-
-# Load the model now (a short request; the first load of a large model can take minutes).
-print "set-model: loading $model in the agent's Ollama…"
-/usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "prompt": "ok", "stream": False, "options": {"num_predict": 1}}))' $model \
-  | curl -fsS --max-time 600 $LLM/api/generate -d @- >/dev/null || { print -u2 "set-model: $model did not load (model.conf already changed; fix or switch back)"; exit 1; }
 
 # Restart the agent with the new setting (unset so model.conf, not this shell, decides).
 unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS
 zsh $here/up.sh --force-recreate
 now=$(running_model || true)
-[[ $now == $model ]] || { print -u2 "set-model: the agent reports '$now', not $model"; exit 1; }
+[[ $now == $model ]] || { print -u2 "set-model: the agent reports '$now', not $model (model.conf already names $model)"; exit 1; }
 print "set-model: the agent now uses $model"
