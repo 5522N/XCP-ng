@@ -292,5 +292,13 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		deps.dom0 = fullDom0; (deps as any).minObserveTicks = 3;
 		const c3 = JSON.parse(readFileSync(join(dir, "guard.json"), "utf8"));
 		check("guard loop: the switch to act keeps a guard-ctl.sh change made during the tick", c3.sandboxes === "act" && c3.others === "act", JSON.stringify(c3));
+		// E098: agent-gw's clock far from the Mac's is reported (once), when the gateway prints its own time.
+		rmSync(join(dir, "guard-state.json")); notes = [];
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		deps.gwLog = async () => `ADDR|enX1|10.99.0.1\nNOW|${Math.floor(now / 1000) - 600}\n`;
+		g = createGuard(deps);
+		now += 30_000; await g.tick(); now += 30_000; await g.tick();
+		deps.gwLog = realGw;
+		check("guard loop: a gateway clock 10 minutes behind is reported once and shown in the status", notes.filter((n) => /clock/.test(n)).length === 1 && (g.status() as any).gw_clock_skew_s === -600 && g.status().errors === 0, JSON.stringify({ notes, skew: (g.status() as any).gw_clock_skew_s }));
 	} finally { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); }
 }

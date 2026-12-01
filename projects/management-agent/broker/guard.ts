@@ -345,6 +345,7 @@ export function createGuard(d: GuardDeps) {
 	let saveError: string | undefined; // the last failed state write (in memory: it could not be saved), see E103
 	let gwAddr: Record<string, string> = {}; // agent-gw's own address per interface, from its last good read
 	let dupNames: string[] = [], dupTold = new Set<string>(); // E097: names held by two domains (last sample), and those reported
+	let gwSkew: number | undefined, skewTold = false; // E098: agent-gw's clock minus the Mac's (s), when it prints it
 	let lastTick: string | undefined, sourceErrors: string[] = []; // the last tick whose rules ran, and what failed in it
 
 	/** Scope and whether the guard may act on this VM for this rule. */
@@ -443,6 +444,16 @@ export function createGuard(d: GuardDeps) {
 				const addr: Record<string, string> = {};
 				for (const m of gwText.matchAll(/^ADDR\|(\S+)\|(\d+\.\d+\.\d+\.\d+)$/gm)) addr[m[1]] = m[2];
 				if (Object.keys(addr).length) gwAddr = addr;
+				// E098: event times are agent-gw's clock, the 5-minute window is the Mac's. When the gateway prints its
+				// own time ("NOW|<epoch seconds>", a line the broker's fetch script adds), a difference of more than a
+				// minute is reported once per run of it: far behind, G1/G5 see nothing; far ahead, events count too long.
+				// Alert only: the events are not re-timed.
+				const gwNow = Number(gwText.match(/^NOW\|(\d+(?:\.\d+)?)$/m)?.[1] ?? NaN);
+				if (Number.isFinite(gwNow)) {
+					gwSkew = Math.round(gwNow - now() / 1000);
+					if (Math.abs(gwSkew) > 60) { if (!skewTold) { skewTold = true; await d.notify("vmh000 guard", `agent-gw's clock is ${Math.abs(gwSkew)} s ${gwSkew < 0 ? "behind" : "ahead of"} the Mac's: probing and escape attempts (G1/G5) are judged wrongly until the clocks agree`.slice(0, 240)).catch(() => {}); } }
+					else skewTold = false;
+				}
 				const gw = parseGwLog(gwText);
 				// Count only events newer than the newest one already counted (full precision). journalctl is asked by
 				// whole seconds, so the lines of the cursor's own second come back on every tick.
@@ -548,7 +559,7 @@ export function createGuard(d: GuardDeps) {
 	}
 	function status() {
 		const c = config();
-		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, duplicate_names: dupNames, config_error: cfgError, state_lost: st.stateLost, last_tick: lastTick, source_errors: sourceErrors, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
+		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, gw_clock_skew_s: gwSkew, duplicate_names: dupNames, config_error: cfgError, state_lost: st.stateLost, last_tick: lastTick, source_errors: sourceErrors, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
 			samples: samples.length, events_5min: events.filter((e) => e.at > now() - 5 * MIN).length,
 			findings: st.findings.slice(-50).reverse() };
 	}
