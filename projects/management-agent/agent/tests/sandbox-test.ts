@@ -149,6 +149,34 @@ async function within(p: Promise<any>, ms: number) {
 	check("exit code: an integer exitCode is shown and non-zero is an error", r4.isError === true && /^exit 2 in sandbox/.test(text(r4)), r4.thrown ?? text(r4));
 }
 
+// 5. E011: one environment per sandbox AND address: a new address (reset, reboot, new lease) gets a new environment
+//    and the old one is closed; a sandbox rebuilt under the same name (new uuid) too; and sandboxes the broker no
+//    longer lists lose theirs at the next full listing.
+{
+	broker["lab-a"] = sandbox();
+	const t = tools();
+	await t.run({ sandbox: "lab-a", command: "true" });
+	await t.run({ sandbox: "lab-a", command: "true" });
+	check("env cache: the same sandbox at the same address reuses its environment", t.made.length === 1 && t.made[0].env.calls.length === 2, `${t.made.length} environment(s)`);
+	broker["lab-a"] = sandbox({ ip: "10.99.3.9" });
+	const r = await t.run({ sandbox: "lab-a", command: "true" });
+	check("env cache: a new address gets a new environment pointed at it, and the old one is closed",
+		t.made.length === 2 && t.made[1]?.target.host === "10.99.3.9" && t.made[1]?.env.calls.length === 1 && t.made[0].env.closed === 1 && /\(10\.99\.3\.9\)/.test(text(r)),
+		`${t.made.length} environment(s); hosts ${t.made.map((m) => m.target.host).join(", ")}; old closed ${t.made[0].env.closed}`);
+	const UUID2 = "77777777-2222-4333-8444-555555555555";
+	broker["lab-a"] = sandbox({ uuid: UUID2, ip: "10.99.3.9" });
+	await t.run({ sandbox: "lab-a", command: "true" });
+	check("env cache: a sandbox rebuilt under the same name (new uuid) gets a new environment; the old one is closed",
+		t.made.length === 3 && t.made[2]?.target.hostKeyAlias === `sbx-${UUID2}` && t.made[1]?.env.closed === 1, `${t.made.length} environment(s)`);
+	delete broker["lab-a"];
+	await t.list("ops");
+	check("env cache: a sandbox the broker no longer lists has its environment closed at the next listing", t.made[2]?.env.closed === 1, `closed ${t.made[2]?.env.closed}`);
+	broker["lab-a"] = sandbox({ uuid: UUID2, ip: "10.99.3.9" });
+	await t.run({ sandbox: "lab-a", command: "true" });
+	check("env cache: after eviction the next call builds a fresh environment", t.made.length === 4, `${t.made.length} environment(s)`);
+	broker["lab-a"] = sandbox();
+}
+
 //@@NEXT@@
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");

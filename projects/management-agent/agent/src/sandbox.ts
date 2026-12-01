@@ -94,7 +94,18 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 	const known = deps.knownHosts ?? KNOWN;
 	const newEnv = deps.newEnv ?? ((target: SshTarget, name: string) =>
 		new RemoteExecutionEnv({ connection: sshConnection(target).connection, id: `pi-env:${name}`, cwd: "/home/ops" }));
-	const envs = new Map<string, RemoteExecutionEnv>(); // one environment per sandbox VM (by uuid)
+	// One environment per sandbox VM (by uuid), remembered with the address and name it was built for: the ssh target
+	// is fixed when the environment is built, so a sandbox that comes back on a new address (reset, reboot, new
+	// lease) needs a new one, and an environment whose sandbox is gone is closed rather than kept for ever.
+	const envs = new Map<string, { env: RemoteExecutionEnv; ip: string; name: string }>();
+	/** Forget one cached environment and stop its daemon connection (a closed pi-env Connection never reopens). */
+	const drop = (uuid: string, why: string) => {
+		const e = envs.get(uuid);
+		if (!e) return;
+		envs.delete(uuid);
+		try { e.env.connection.close(); } catch { /* already closed or never started: nothing to stop */ }
+		log(`sandbox: closed the connection to ${e.name} (${uuid}): ${why}`);
+	};
 
 	async function envFor(name: string, owner: string, signal?: AbortSignal): Promise<{ env: RemoteExecutionEnv; sb: any }> {
 		if (!ssh) throw new Error("no sandbox key is configured in the agent (Keychain item SANDBOX_SSH_KEY; run up.sh)");
@@ -112,12 +123,16 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		// key fails the connection and is never accepted here.
 		const alias = `sbx-${sb.uuid}`;
 		if (!(existsSync(known) && readFileSync(known, "utf8").split("\n").some((l) => l.startsWith(`${alias} `)))) await (deps.trust ?? trust)({ ...sb, target });
-		let env = envs.get(sb.uuid);
-		if (!env) {
-			env = newEnv(target, name);
-			envs.set(sb.uuid, env);
+		const had = envs.get(sb.uuid);
+		if (had && had.ip !== sb.ip) drop(sb.uuid, "its address changed");
+		// The same name under another uuid is a rebuilt sandbox: the old VM's environment is of no further use.
+		for (const [uuid, e] of [...envs]) if (e.name === name && uuid !== sb.uuid) drop(uuid, "rebuilt under the same name");
+		let cached = envs.get(sb.uuid);
+		if (!cached) {
+			cached = { env: newEnv(target, name), ip: sb.ip, name };
+			envs.set(sb.uuid, cached);
 		}
-		return { env, sb: { ...sb, target } };
+		return { env: cached.env, sb: { ...sb, target } };
 	}
 	/** Trust a new sandbox's host key once (first use, logged); a changed key is never accepted. */
 	async function trust(sb: any) {
@@ -133,6 +148,12 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		execute: async (_a: any, api: any) => {
 			const owner = await ownerOf(api?.conversationId);
 			const all: any = await brokerGet(cfg, "sandboxes", api?.signal);
+			// Close the environments of sandboxes the broker no longer lists (destroyed), using the full unfiltered list,
+			// and only when it is a well-formed list whose every entry carries a uuid: a malformed answer evicts nothing.
+			if (Array.isArray(all?.sandboxes) && all.sandboxes.every((s: any) => typeof s?.uuid === "string")) {
+				const live = new Set(all.sandboxes.map((s: any) => s.uuid));
+				for (const uuid of [...envs.keys()]) if (!live.has(uuid)) drop(uuid, "the broker no longer lists it");
+			}
 			const view = { owner: owner ?? "(this conversation has no usable owner name)", quota: all.quota,
 				use: { total: all.use?.total, mine: owner ? all.use?.by_owner?.[owner] ?? { vcpus: 0, memory_gib: 0, disk_gib: 0 } : undefined },
 				...(owner === ADMIN ? { administrator: true, by_owner: all.use?.by_owner } : {}),
