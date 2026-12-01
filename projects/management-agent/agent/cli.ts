@@ -141,7 +141,9 @@ async function main(args: string[]) {
 		let sameOrigin = false;
 		try { sameOrigin = target !== undefined && new URL(target).origin === new URL(URL_BASE).origin; } catch { sameOrigin = false; }
 		if (!sameOrigin) { err(oneLine(`the agent sent a console address that is not a path on ${URL_BASE} (${String(j.url).slice(0, 80)}); nothing was opened`)); process.exit(1); }
-		execFileSync("/usr/bin/open", [target!]);
+		// REVIEW-5: open gets the very string whose origin was checked (the WHATWG serialisation), not the raw join:
+		// open's own URL parser treats backslashes, tabs and line breaks differently.
+		execFileSync("/usr/bin/open", [new URL(target!).href]);
 		out(oneLine(`opened ${URL_BASE}/ in the browser (one-time code, valid ${j.expires_in_s} s)`));
 	} else if (cmd === "sub") {
 		const id = valid("submission id", args.shift(), SUBMISSION_RE, "digits"), wait = count("--wait", opt("wait", "0"));
