@@ -704,14 +704,32 @@ const tokenOk = (req: IncomingMessage, token: Buffer) => {
 	const got = Buffer.from(String(req.headers.authorization ?? "").replace(/^Bearer /, ""));
 	return got.length === token.length && timingSafeEqual(got, token);
 };
+/** Wrap an async request listener so that its promise can never reject unobserved (F02, 2026-12-01). node:http does
+ *  not watch the promise an async listener returns, and Node's default for an unhandled rejection is to end the
+ *  process: one bad request then stopped the broker, and with it the guard, the autopilot and every plan route. This
+ *  backstop logs the error (scrubbed) and ends only that one response; the listener's own try/catch still answers
+ *  every error it knows about. Deliberately not a process-wide unhandledRejection handler, which would hide faults
+ *  elsewhere in the process as well. */
+export function guardedListener(fn: (req: IncomingMessage, res: ServerResponse) => Promise<unknown>) {
+	return (req: IncomingMessage, res: ServerResponse) => {
+		fn(req, res).catch((e: any) => {
+			try { console.error(scrub(String(e?.stack ?? e))); } catch { /* logging must not throw here */ }
+			res.destroy();
+		});
+	};
+}
 export function startServer(token: string, port: number, host = "127.0.0.1"): Promise<Server> {
 	const tok = Buffer.from(token);
-	const server = createServer(async (req, res) => {
+	const server = createServer(guardedListener(async (req, res) => {
 		const t0 = Date.now();
-		const url = new URL(req.url ?? "/", "http://broker");
+		// Parsed inside the try (F02): Node's HTTP parser accepts targets such as "//" or "//x:y/" that new URL() refuses,
+		// and a throw here used to reject the listener before any answer. The token is checked first, so a caller
+		// without it still gets the same 401 as before, whatever its target.
+		let url: URL | undefined;
 		let status = 200;
 		try {
 			if (!tokenOk(req, tok)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
+			try { url = new URL(req.url ?? "/", "http://broker"); } catch { status = 400; return send(res, 400, { error: "bad request target" }); }
 			if (req.method === "POST") {
 				for (const [re, route] of POST_ROUTES) {
 					const m = url.pathname.match(re);
@@ -726,13 +744,17 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			status = 404; send(res, 404, { error: `no verb ${url.pathname}` });
 		} catch (e: any) {
 			status = e instanceof VerbError ? e.status : e instanceof WebAuthnError ? 400 : 500;
-			send(res, status, { error: e instanceof VerbError || e instanceof WebAuthnError ? e.message : "internal error" });
+			// A response whose headers are already out cannot carry an error body: send() would throw
+			// ERR_HTTP_HEADERS_SENT inside this catch. End that one connection instead (F02).
+			if (res.headersSent) res.destroy();
+			else send(res, status, { error: e instanceof VerbError || e instanceof WebAuthnError ? e.message : "internal error" });
 			if (!(e instanceof VerbError || e instanceof WebAuthnError)) console.error(scrub(String(e?.stack ?? e)));
 		} finally {
-			// One line per request; the path is scrubbed too, and query strings are dropped.
-			console.log(`${new Date().toISOString()} ${req.method} ${scrub(url.pathname)} ${status} ${Date.now() - t0}ms`);
+			// One line per request; the path is scrubbed too, and query strings are dropped. A target that could not be
+			// parsed (or was never parsed, for a request without the token) is not echoed at all.
+			console.log(`${new Date().toISOString()} ${req.method} ${url ? scrub(url.pathname) : "(target not parsed)"} ${status} ${Date.now() - t0}ms`);
 		}
-	});
+	}));
 	return new Promise((resolve) => server.listen(port, host, () => resolve(server)));
 }
 
@@ -818,6 +840,30 @@ async function selftest(): Promise<number> {
 	const spaced = await get("/v1/vms/" + encodeURIComponent("[restore test] lab-rhel"));
 	check("bracketed, spaced VM names are looked up (404 from the list, not 'no verb')", spaced.status === 404 && spaced.text.includes("no VM called [restore test] lab-rhel"));
 	check("a VM name with / is refused", (await get("/v1/vms/..%2Fhosts")).status === 400);
+	// F02: a request target that Node's HTTP parser accepts but new URL() refuses ("GET //") used to reject the async
+	// listener before the try block and end the whole broker process. Sent over a raw socket so "//" really arrives.
+	const rawReq = (line: string, tok: string | null) => new Promise<string>((resolve) => {
+		const s = connect({ host: "127.0.0.1", port });
+		let buf = "";
+		s.on("data", (c) => { buf += c; }); s.on("close", () => resolve(buf)); s.on("error", () => resolve(buf));
+		s.write(`${line}\r\nHost: x\r\n${tok ? `Authorization: Bearer ${tok}\r\n` : ""}Connection: close\r\n\r\n`);
+	});
+	const noTok = await rawReq("GET // HTTP/1.1", null), withTok = await rawReq("GET //x:y/ HTTP/1.1", token);
+	check("F02: GET // without a token is refused (401) and does not end the broker", /^HTTP\/1\.1 401 /.test(noTok), noTok.split("\r\n")[0] || "no response");
+	check("F02: an unparsable target with the token is a 400 and the broker keeps serving", /^HTTP\/1\.1 400 /.test(withTok) && (await get("/v1/ping")).status === 200, withTok.split("\r\n")[0] || "no response");
+	{
+		// F02 case 2: a handler that throws after writeHead(200) ends that one response; the next request is served.
+		const scratch = createServer(guardedListener(async (req, res) => {
+			if (req.url === "/late-throw") { res.writeHead(200); res.write("partial"); throw new Error("planted failure after the headers"); }
+			res.writeHead(200); res.end("ok");
+		}));
+		await new Promise<void>((r) => scratch.listen(0, "127.0.0.1", () => r()));
+		const sp = (scratch.address() as any).port;
+		const late = await fetch(`http://127.0.0.1:${sp}/late-throw`).then((r) => r.text()).then(() => "complete", () => "cut off");
+		const next = await fetch(`http://127.0.0.1:${sp}/next`).then((r) => r.text(), () => "");
+		check("F02: a handler that throws after its headers went out ends only that response; the next is served", late === "cut off" && next === "ok", `${late}, next ${next || "no answer"}`);
+		scratch.close();
+	}
 	server.close();
 
 	// 3. Operation lock, in a scratch directory.
