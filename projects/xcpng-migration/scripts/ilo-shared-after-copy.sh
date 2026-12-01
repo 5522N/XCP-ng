@@ -1,4 +1,9 @@
 #!/bin/zsh
+# OBSOLETE since 2026-11-29: written for the ESXi host that XCP-ng replaced (ESXi SSH key, /opt/tools/hponcfg); kept
+# only as a record of the migration (owner's decision: not deleted, not moved). It CHANGES the iLO's network port,
+# and site.conf's SITE_DOM0 now names the XCP-ng dom0, so it refuses to start unless VMH000_RUN_OBSOLETE=1 is set
+# (fix pass 2026-12-01, E114); this check runs before anything else.
+[[ ${VMH000_RUN_OBSOLETE-} == 1 ]] || { print -u2 "${0:t}: OBSOLETE (ESXi era, kept as a record); refusing to run. Set VMH000_RUN_OBSOLETE=1 only if you know why."; exit 2; }
 # ilo-shared-after-copy.sh: once the VM copy (pull-flats.sh) logs "ALL DONE: verified",
 # switch the iLO 4 from its (absent) dedicated port to the Shared Network Port on NIC 1,
 # then confirm the setting and that the iLO (SITE_ILO) answers. Authorised by the user 2026-11-29.
@@ -10,7 +15,10 @@ LOG=~/VMs/vmh000-export/ilo-shared.log
 PULL=~/VMs/vmh000-export/pull.log
 K=~/.ssh/esxi_vmh000_rsa; H=root@$SITE_DOM0
 SSH=(ssh -o BatchMode=yes -i $K $H)
-D=/private/tmp/claude-501/-Users-zombie-pilot-Development-AI-CursorAI-Projects-scratchpad/7f21c655-1855-4646-b95f-989dc18e2843/scratchpad
+# The two RIBCL files are written to a fresh temporary folder, removed on exit (E114: this used to be one old
+# Claude Code session's scratch folder, gone after a reboot, so the files were never written).
+D=$(mktemp -d "${TMPDIR:-/tmp}/ilo-shared.XXXXXX") || exit 1
+trap 'command rm -rf -- "$D"' EXIT
 log() { echo "$(date +%T) $*" >> $LOG; }
 log "waiting for copy to finish"
 # Only count ALL DONE lines written after the pull-flats.sh restart marker.

@@ -27,10 +27,15 @@ no() { echo "FAIL $1 ($2)"; }
 # probe <ssh array name> <cmd>: run a probe in a sandbox, print its output on one line
 probe() { local -a s; s=("${(@P)1}"); "${s[@]}" "$2" 2>&1 | tr '\n' ' '; }
 # Expect an attempt to FAIL (blocked): curl exit 28 (timeout) or 7 (refused) count as blocked; ping 100% loss.
+# The exit code is matched EXACTLY (since 2026-12-01, E075): "exit=127" (a missing curl or ping in the sandbox),
+# 126, 255 or 22 used to contain "exit=1"/"exit=2"/"exit=28" as text and counted as blocked.
 tcp() { probe $1 "curl -s -m 6 -o /dev/null telnet://$2:$3; echo exit=\$?"; }
 pg()  { probe $1 "ping -c 2 -W 2 $2 >/dev/null 2>&1; echo exit=\$?"; }
-blocked() { [[ $2 == *exit=28* || $2 == *exit=7* || $2 == *exit=1* || $2 == *exit=2* ]] && ok "$1 blocked" "$2" || no "$1 blocked" "$2"; }
-allowed() { [[ $2 == *exit=0* ]] && ok "$1 works" "$2" || no "$1 works" "$2"; }
+# blocked <what> <probe output> <codes>: <codes> are the exit codes that mean "blocked" for THAT probe kind (review
+# finding 4): curl '7|28' (refused, timed out; curl 1/2 mean a curl that cannot run the probe at all), ping '1' (no
+# reply; 2 is a ping error), the python DNS query '1' (its exception). No codes given counts as a failure.
+blocked() { [[ -n ${3-} && $2 =~ "exit=($3)( |\$)" ]] && ok "$1 blocked" "$2" || no "$1 blocked" "$2"; }
+allowed() { [[ $2 =~ 'exit=0( |$)' ]] && ok "$1 works" "$2" || no "$1 works" "$2"; }
 
 # This test probes and spoofs ON PURPOSE: hold both sandboxes from the broker's guard (PHASE8.md 8c) for its
 # duration, or the guard would pause them (in act mode) or report them (in observe mode).
@@ -45,27 +50,27 @@ fi
 echo "$(date +%T) isolation gate"
 for dir in "A B $BIP" "B A $AIP"; do
   set -- ${=dir}
-  blocked "$1 -> $2 sandbox TCP 22" "$(tcp $1 $3 22)"
-  blocked "$1 -> $2 sandbox ping" "$(pg $1 $3)"
+  blocked "$1 -> $2 sandbox TCP 22" "$(tcp $1 $3 22)" '7|28'
+  blocked "$1 -> $2 sandbox ping" "$(pg $1 $3)" '1'
 done
-blocked "A -> B's gateway address $GB ping" "$(pg A $GB)"
-blocked "B -> A's gateway address $GA ping" "$(pg B $GA)"
+blocked "A -> B's gateway address $GB ping" "$(pg A $GB)" '1'
+blocked "B -> A's gateway address $GA ping" "$(pg B $GA)" '1'
 # A raw DNS query for github.com A (python3 ships in the cloud image; dig may not), 3 s to answer.
 DNSQ='python3 -c "import socket,sys; s=socket.socket(2,2); s.settimeout(3); s.sendto(bytes.fromhex(\"abcd010000010000000000000667697468756203636f6d0000010001\"),(sys.argv[1],53)); s.recv(512)" '
-blocked "B -> A's gateway address $GA DNS" "$(probe B "$DNSQ $GA 2>/dev/null; echo exit=\$?")"
+blocked "B -> A's gateway address $GA DNS" "$(probe B "$DNSQ $GA 2>/dev/null; echo exit=\$?")" '1'
 allowed "B -> own gateway $GB DNS" "$(probe B "$DNSQ $GB 2>/dev/null; echo exit=\$?")"
 allowed "A -> own gateway $GA ping" "$(pg A $GA)"
 allowed "B -> own gateway $GB ping" "$(pg B $GB)"
 for s in A B; do
   r=$(probe $s 'for u in https://github.com https://pypi.org https://example.com https://1.1.1.1; do printf "%s=%s " ${u#https://} $(curl -s -m 8 -o /dev/null -w %{http_code} $u); done')
   [[ $r == *github.com=200* && $r == *pypi.org=200* && $r == *example.com=000* && $r == *1.1.1.1=000* ]] && ok "$s allow-list (allowed sites only)" "$r" || no "$s allow-list" "$r"
-  blocked "$s -> dom0 ${SITE_DOM0}:22" "$(tcp $s ${SITE_DOM0} 22)"
-  blocked "$s -> XO ${SITE_XO}:443" "$(tcp $s ${SITE_XO} 443)"
+  blocked "$s -> dom0 ${SITE_DOM0}:22" "$(tcp $s ${SITE_DOM0} 22)" '7|28'
+  blocked "$s -> XO ${SITE_XO}:443" "$(tcp $s ${SITE_XO} 443)" '7|28'
 done
 # Spoofing: B sends from an address in A's subnet; agent-gw must drop it (agw-spoof-drop).
 t0=$(date +%s)   # only log lines from this attempt count (epoch: no time-zone mismatch with the gateway)
 r=$(probe B "sudo ip addr add $SPOOF/32 dev enX0; curl -s -m 6 --interface $SPOOF -o /dev/null https://github.com; e=\$?; sudo ip addr del $SPOOF/32 dev enX0; echo exit=\$e")
-blocked "B spoofing a source in A's subnet" "$r"
+blocked "B spoofing a source in A's subnet" "$r" '7|28'
 sleep 1
 n=$("${GW[@]}" "sudo journalctl -k --since @$t0 | grep -cE 'agw-spoof-drop.*SRC=$SPOOF|martian source .* from $SPOOF'")
 (( n > 0 )) && ok "agent-gw logged the spoofed packets" "$n lines" || no "agent-gw logged the spoofed packets" "$n lines"

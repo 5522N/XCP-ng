@@ -5,14 +5,18 @@
 #   zsh set-model.sh                     show the current setting and the models installed in the agent's Ollama
 #   zsh set-model.sh <model> [context]   switch to <model> (and optionally a context window in tokens)
 #
-# What a switch does, in order (it stops at the first failure and leaves the old setting in place):
+# What a switch does, in order (it stops at the first failure; a failure in steps 1-3 leaves model.conf as it was):
 #   1. checks that the agent's Ollama (127.0.0.1:11435) has <model> installed and that the model can call
-#      tools (the agent works only through tools), and that the context asked for fits the model's maximum;
-#   2. writes model.conf (keeping its comments and other keys; a fresh one starts from model.conf.example);
-#   3. loads the model in Ollama with a one-word request, so the first duty does not wait for a cold load
+#      tools (the agent works only through tools), and that the context the agent will use (the one asked for,
+#      or else the one model.conf already sets) fits the model's maximum;
+#   2. loads the model in Ollama with a one-word request, so the first duty does not wait for a cold load
 #      (the instance keeps one model loaded, forever: the previous one is unloaded);
+#   3. writes model.conf (keeping its comments and other keys; a fresh one starts from model.conf.example);
 #   4. restarts the agent container through up.sh (every conversation is re-pointed at the new model at start);
-#   5. confirms the agent reports the new model.
+#   5. confirms the agent reports the new model. A failure in steps 4-5 leaves model.conf on the new model (the
+#      message says so).
+# Since 2026-12-01 (E051) the load comes BEFORE model.conf is replaced: a model that did not load used to stay
+# in model.conf, and the next up.sh for any other reason switched the agent to it.
 # Installing a model is not done here: `OLLAMA_HOST=127.0.0.1:11435 ollama pull <model>` first.
 set -eu
 here=${0:A:h}
@@ -43,12 +47,18 @@ model=$1 ctx=${2-}
 # model name is never pasted into JSON by hand).
 info=$(/usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1]}))' $model | curl -fsS --max-time 30 $LLM/api/show -d @-) \
   || { print -u2 "set-model: Ollama could not describe $model"; exit 1; }
-read -r caps maxctx <<<"$(print -r -- $info | /usr/bin/python3 -I -c '
+# Two lines: the capabilities joined by "," (a name containing a space stays on line 1), then the maximum context
+# as a whole number (0 when Ollama gives none). Before 2026-12-01 (E050) both shared one space-separated line, so
+# a space in a capability name spilled into the context, and a failed parse looked like "cannot call tools".
+parsed=$(print -r -- $info | /usr/bin/python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
 mi = d.get("model_info", {})
 ctx = next((v for k, v in mi.items() if k.endswith(".context_length")), 0)
-print(",".join(d.get("capabilities") or []) or "-", ctx)')"
+print(",".join(str(c).replace("\n", " ") for c in d.get("capabilities") or []) or "-")
+print(int(ctx))') || { print -u2 "set-model: could not read the capabilities and context of $model from Ollama's reply"; exit 1; }
+caps=${parsed%%$'\n'*} maxctx=${parsed#*$'\n'}
+[[ $maxctx =~ '^[0-9]+$' ]] || { print -u2 "set-model: Ollama gave no usable maximum context for $model"; exit 1; }
 [[ ,$caps, == *,tools,* ]] || { print -u2 "set-model: $model cannot call tools (capabilities: $caps): the agent needs tools"; exit 1; }
 if [[ -n $ctx ]]; then
   [[ $ctx =~ '^[0-9]+$' ]] || { print -u2 "set-model: context must be a number of tokens"; exit 1; }
@@ -59,6 +69,9 @@ fi
 # against a temporary copy BEFORE it replaces the real file.
 [[ -e $conf ]] || \cp -f $here/model.conf.example $conf
 tmp=$conf.new.$$
+# The new setting waits in $tmp through the model load (up to 600 s): an interruption must not leave it in agent/
+# (review finding 7). A signal ends the script; model.conf itself is replaced only after the load.
+trap '\rm -f -- $tmp; exit 130' INT; trap '\rm -f -- $tmp; exit 143' TERM; trap '\rm -f -- $tmp; exit 129' HUP
 /usr/bin/python3 -I - $conf $tmp $model "$ctx" <<'PYEOF'
 import re, sys
 src, dst, model, ctx = sys.argv[1:5]
@@ -74,20 +87,30 @@ for i, line in enumerate(lines):
 lines += [f"{k}={v}" for k, v in want.items() if k not in seen]
 open(dst, "w", encoding="utf-8").write("\n".join(lines) + "\n")
 PYEOF
-if ! (unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS; MODEL_CONF=$tmp source $here/model.sh); then
+# The new setting is validated by model.sh in a subshell, which also gives the context the agent WILL use (the one
+# asked for, or the one model.conf already sets, or model.sh's default); that must fit the model's maximum too
+# (E051: without a context argument the existing one was never compared).
+if ! eff=$(unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS; MODEL_CONF=$tmp source $here/model.sh && print -r -- $AGENT_MODEL_CONTEXT); then
   \rm -f -- $tmp; print -u2 "set-model: the new setting is not valid; model.conf unchanged"; exit 1
+fi
+if ! (( maxctx == 0 || eff <= maxctx )); then
+  \rm -f -- $tmp
+  print -u2 "set-model: the context window would be $eff tokens, but $model allows at most $maxctx; give a smaller context as the second argument; model.conf unchanged"
+  exit 1
+fi
+
+# Load the model BEFORE model.conf changes (a short request; the first load of a large model can take minutes).
+print "set-model: loading $model in the agent's Ollama…"
+if ! /usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "prompt": "ok", "stream": False, "options": {"num_predict": 1}}))' $model \
+  | curl -fsS --max-time 600 $LLM/api/generate -d @- >/dev/null; then
+  \rm -f -- $tmp; print -u2 "set-model: $model did not load; model.conf unchanged"; exit 1
 fi
 \mv -f -- $tmp $conf
 print "set-model: model.conf now sets $model"
-
-# Load the model now (a short request; the first load of a large model can take minutes).
-print "set-model: loading $model in the agent's Ollama…"
-/usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "prompt": "ok", "stream": False, "options": {"num_predict": 1}}))' $model \
-  | curl -fsS --max-time 600 $LLM/api/generate -d @- >/dev/null || { print -u2 "set-model: $model did not load (model.conf already changed; fix or switch back)"; exit 1; }
 
 # Restart the agent with the new setting (unset so model.conf, not this shell, decides).
 unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS
 zsh $here/up.sh --force-recreate
 now=$(running_model || true)
-[[ $now == $model ]] || { print -u2 "set-model: the agent reports '$now', not $model"; exit 1; }
+[[ $now == $model ]] || { print -u2 "set-model: the agent reports '$now', not $model (model.conf already names $model)"; exit 1; }
 print "set-model: the agent now uses $model"

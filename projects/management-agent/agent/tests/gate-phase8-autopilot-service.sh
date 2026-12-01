@@ -20,11 +20,23 @@ ipof() { "${DOM0[@]}" "xe vm-param-get uuid=$U param-name=networks" 2>/dev/null 
 G() { ssh -o BatchMode=yes -o ConnectTimeout=5 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$(ipof) "$@"; }
 # The service check runs only for keep-running VMs, so the VM is added to both lists (it stays up and its SSH answers
 # throughout, so the start and reboot rules have nothing to do); removed from both BEFORE the deliberate xe shutdown.
-cfgset() { /usr/bin/python3 -I -c 'import json,sys; p=sys.argv[1]; c=json.load(open(p))
+cfgset() { /usr/bin/python3 -I -c 'import json,os,sys,tempfile; p=sys.argv[1]; c=json.load(open(p))
 if sys.argv[2]=="add": c["keep_running"]["p5-test-arch"]={"probe":22}; c["services"]["p5-test-arch"]=["p8-test.service"]
 else: c["keep_running"].pop("p5-test-arch",None); c["services"].pop("p5-test-arch",None)
-open(p,"w").write(json.dumps(c,indent=1)+"\n")' $CFG $1; }
+# Written through a temporary file in the same folder and renamed over the original (E076): the broker reads this
+# file every tick, and an in-place rewrite could be read half-written.
+fd,t=tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(p)),prefix=".remediation.",suffix=".tmp")
+f=os.fdopen(fd,"w"); f.write(json.dumps(c,indent=1)+"\n"); f.close()
+os.chmod(t,os.stat(p).st_mode&0o777); os.replace(t,p)' $CFG $1; }
+# Since 2026-12-01 (E075/E076): an interrupted or failed run must not leave the test VM in the live policy, or the
+# autopilot keeps starting or rebooting it. The EXIT trap removes it whenever this script may have added it;
+# INT/TERM/HUP end the script so that the EXIT trap runs (a zsh signal trap on its own would carry on).
+cfg_added=0
+trap '(( cfg_added )) && { cfgset remove; say "cleanup (exit trap): p5-test-arch removed from remediation.json; the VM and its p8-test.service are left as they are"; }' EXIT
+trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 : > $OUT
+# The test VM must exist (it was removed on 2026-11-30): stop here, before anything is changed (E076).
+[[ -n $U ]] || { say "FAIL the test VM p5-test-arch does not exist (rebuild it, or edit the VM name); nothing changed"; print -u2 "gate: p5-test-arch not found; nothing changed"; exit 1; }
 say "START power $(pw)"
 [[ $(pw) == halted ]] && { "${DOM0[@]}" "xe vm-start uuid=$U" >/dev/null 2>&1; say "started by the test (setup)"; }
 for i in {1..40}; do [[ -n $(ipof) ]] && G true 2>/dev/null && break; sleep 10; done
@@ -39,7 +51,7 @@ ExecStart=/bin/sh -c "test -f /run/p8ok || { touch /run/p8ok; exit 1; }"
 UNIT
 sudo systemctl daemon-reload; sudo rm -f /run/p8ok; sudo systemctl start p8-test.service; systemctl is-failed p8-test.service' 2>&1 | tail -1 | read st
 say "setup: p8-test.service is $st"
-cfgset add; say "setup: p5-test-arch keep-running (probe 22) with services p8-test.service"
+cfg_added=1; cfgset add; say "setup: p5-test-arch keep-running (probe 22) with services p8-test.service"
 # Wait until the autopilot status shows an outcome for a service fix on this unit started after setup.
 t0=$(date -u +%Y-%m-%dT%H:%M)
 for i in {1..90}; do
@@ -49,7 +61,7 @@ for i in {1..90}; do
   sleep 20
 done
 say "autopilot: ${line:-no outcome seen}"
-cfgset remove; say "cleanup: p5-test-arch removed from remediation.json"
+cfgset remove; cfg_added=0; say "cleanup: p5-test-arch removed from remediation.json"
 G 'sudo systemctl disable --now p8-test.service >/dev/null 2>&1; sudo rm -f /etc/systemd/system/p8-test.service; sudo systemctl daemon-reload' 2>/dev/null
 "${DOM0[@]}" "xe vm-shutdown uuid=$U" >/dev/null 2>&1; say "cleanup: unit removed; p5-test-arch shut down through xe (power $(pw))"
 say "DONE"
