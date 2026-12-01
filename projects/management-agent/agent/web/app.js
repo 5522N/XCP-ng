@@ -259,7 +259,10 @@ const left = (iso) => {
 	const s = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
 	return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
 };
-const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_start: "start vm", vm_clean_shutdown: "shut down vm", vm_clean_reboot: "reboot vm", snapshot_create: "snapshot", patch_vm: "patch vm", vm_build: "build vm" };
+// Plain labels for the action row of a plan card; the sandbox verbs reach the owner when over quota or contained, and
+// sandbox_destroy always (E081). Destructive and emergency verbs are written in capitals.
+const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_start: "start vm", vm_clean_shutdown: "shut down vm", vm_clean_reboot: "reboot vm", snapshot_create: "snapshot", patch_vm: "patch vm", vm_build: "build vm",
+	sandbox_create: "create sandbox", sandbox_reset: "reset sandbox", sandbox_destroy: "DESTROY sandbox" };
 
 async function decide(p, kind, card) {
 	const out = $(".outcome", card);
