@@ -135,18 +135,24 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	check("H13: a state file the guard cannot save: not ok, one alert, no repeat, one 'resolved' when it saves again",
 		s[0].ok && !s[1].ok && s[1].events.length === 1 && s[1].events[0].level === "alert" && /cannot save/.test(s[1].events[0].text) && /EACCES/.test(s[1].summary)
 		&& s[2].events.length === 0 && s[3].ok && s[3].events.length === 1 && s[3].events[0].level === "recovered", JSON.stringify(s.map((x) => [x.ok, x.events, x.summary])));
-	const c = await seq([base({ last_tick: t(0), config_error: "Unexpected token" }), base({ last_tick: t(2), state_lost: t(-5) })]);
-	check("H13: an unreadable guard.json and a state file lost at start each give one alert",
-		!c[0].ok && c[0].events.some((e: any) => e.level === "alert" && /guard\.json/.test(e.text)) && !c[1].ok && c[1].events.some((e: any) => e.level === "alert" && /state file was unreadable/.test(e.text))
-		&& c[1].events.some((e: any) => e.level === "recovered" && /guard\.json/.test(e.text)), JSON.stringify(c.map((x) => x.events)));
-	const st = await seq([base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(8) })]);
-	check("H13: rules that stop running (last_tick unchanged on two later runs) give one alert, and one 'resolved' when it moves",
-		st[0].ok && st[1].ok && !st[2].ok && st[2].events.length === 1 && /has not run its checks/.test(st[2].events[0].text) && st[3].events.length === 0 && st[4].ok && st[4].events.length === 1 && st[4].events[0].level === "recovered",
+	// REVIEW-4 (b): guard.json unreadable is alerted only when two runs in a row see it (the guard itself reports it from
+	// its second bad tick: one bad read can be a write in progress).
+	const c = await seq([base({ last_tick: t(0), config_error: "Unexpected token" }), base({ last_tick: t(2), config_error: "Unexpected token" }), base({ last_tick: t(4), state_lost: t(-5) })]);
+	check("H13: an unreadable guard.json (seen twice in a row) and a state file lost at start each give one alert",
+		c[0].events.length === 0 && !c[1].ok && c[1].events.some((e: any) => e.level === "alert" && /guard\.json/.test(e.text)) && !c[2].ok && c[2].events.some((e: any) => e.level === "alert" && /state file was unreadable/.test(e.text))
+		&& c[2].events.some((e: any) => e.level === "recovered" && /guard\.json/.test(e.text)), JSON.stringify(c.map((x) => x.events)));
+	const once = await seq([base({ last_tick: t(0) }), base({ last_tick: t(2), config_error: "Unexpected token" }), base({ last_tick: t(4) })]);
+	check("REVIEW-4: guard.json unreadable on one duty run only gives no alert", once.every((x) => x.events.length === 0), JSON.stringify(once.map((x) => x.events)));
+	// REVIEW-4 (a): unchanged on THREE later runs (about 6 minutes): a slow round (two hanging pauses of 120 s each) must
+	// not read as a stopped guard.
+	const st = await seq([base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(0) }), base({ last_tick: t(10) })]);
+	check("H13: rules that stop running (last_tick unchanged on three later runs) give one alert, and one 'resolved' when it moves",
+		st[0].ok && st[1].ok && st[2].ok && !st[3].ok && st[3].events.length === 1 && /has not finished a round of checks/.test(st[3].events[0].text) && st[4].events.length === 0 && st[5].ok && st[5].events.length === 1 && st[5].events[0].level === "recovered",
 		JSON.stringify(st.map((x) => [x.ok, x.events])));
 	const old = await seq([base(), base(), base(), base()]);
 	check("H13: a broker without last_tick (older code) gives no staleness alert", old.every((x) => x.ok && !x.events.length), JSON.stringify(old.map((x) => x.events)));
 	const off = (await seq([base({ last_tick: t(0) }), { guard: { ...base({ last_tick: t(0) }).guard, config: { enabled: false, sandboxes: "observe", others: "observe" } } }, { guard: { ...base({ last_tick: t(0) }).guard, config: { enabled: false, sandboxes: "observe", others: "observe" } } }, { guard: { ...base({ last_tick: t(0) }).guard, config: { enabled: false, sandboxes: "observe", others: "observe" } } }]));
-	check("H13: a guard switched off (its ticks stop on purpose) gives no staleness alert", !off.some((x) => x.events.some((e: any) => /has not run its checks/.test(e.text))), JSON.stringify(off.map((x) => x.events)));
+	check("H13: a guard switched off (its ticks stop on purpose) gives no staleness alert", !off.some((x) => x.events.some((e: any) => /has not (run its checks|finished a round)/.test(e.text))), JSON.stringify(off.map((x) => x.events)));
 }
 
 // H14 (guard E016): the sources that failed in the guard's last tick are shown in the duty's summary (the alert itself

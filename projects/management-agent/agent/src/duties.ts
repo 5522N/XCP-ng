@@ -180,7 +180,7 @@ export const DUTIES: Record<string, Duty> = {
 			const modesNow: Record<string, string> | undefined = g.config ? { sandboxes: String(g.config.sandboxes), others: String(g.config.others) } : prev?.modes;
 			// H13 (guard E103, E027): trouble the guard reports about itself only in its status. Fixed texts (they are the
 			// diff keys, so a changing error message does not alert again); the details go into the summary. Staleness is
-			// judged by last_tick NOT MOVING between two runs of this duty (about 4 minutes, eight 30-second ticks), never by
+			// judged by last_tick NOT MOVING over three later runs of this duty (about 6 minutes, twelve 30-second ticks), never by
 			// comparing it with this container's clock (a skew between the Mac and the container would give false alerts).
 			// It is judged only while the guard is on (a switched-off guard stops ticking on purpose, E052 reports that) and
 			// only when the broker reports last_tick at all (an older broker does not).
@@ -188,19 +188,22 @@ export const DUTIES: Record<string, Duty> = {
 			const tickSame = g.config && g.config.enabled !== false && tick !== undefined && prev?.tick === tick ? (prev?.tickSame ?? 0) + 1 : 0;
 			const issues = [
 				...(g.save_error ? ["the guard cannot save its state file (it keeps checking, but a broker restart would lose its findings and observe count)"] : []),
-				...(g.config_error ? ["guard.json cannot be read: the guard keeps its last good settings and nothing switches to act until it is fixed (scripts/guard-ctl.sh)"] : []),
+				// REVIEW-4 (b): only when the previous run saw it too, as the guard itself reports it from its second bad tick.
+				...(g.config_error && prev?.cfgErr ? ["guard.json cannot be read: the guard keeps its last good settings and nothing switches to act until it is fixed (scripts/guard-ctl.sh)"] : []),
 				...(g.state_lost ? ["the guard's state file was unreadable at start: its observe count started again (this clears itself after a day)"] : []),
-				...(tickSame >= 2 ? ["the guard has not run its checks for 4 minutes or more (its last tick does not move)"] : []),
+				// REVIEW-4 (a): three runs (about 6 minutes), so one slow round (a pause that hangs for its 120 s limit, twice)
+				// is not reported as a guard that stopped.
+				...(tickSame >= 3 ? ["the guard has not finished a round of checks for 6 minutes or more (its last tick does not move)"] : []),
 			];
 			const issueDetail = [g.save_error ? `save: ${String(g.save_error).slice(0, 120)}` : "", g.config_error ? `guard.json: ${String(g.config_error).slice(0, 120)}` : "",
-				tickSame >= 2 ? `last tick ${tick}` : ""].filter(Boolean).join(", ");
+				tickSame >= 3 ? `last tick ${tick}` : ""].filter(Boolean).join(", ");
 			const modeEvents = prev?.modes && modesNow ? Object.keys(modesNow).filter((k) => prev.modes[k] !== undefined && prev.modes[k] !== modesNow[k])
 				.map((k) => ({ level: "info" as const, text: `guard mode for ${k}: ${prev.modes[k]} -> ${modesNow[k]}` })) : [];
 			return { ok: !broken.length && !contained.length && !off.length && !issues.length,
 				// H14 (guard E016): the sources that failed in the last tick (the rules still ran on the others); the alert
 				// still comes from errors >= 4 above.
 				summary: `guard ${modes}; ${contained.length ? `CONTAINED: ${contained.join(", ")}` : "nothing contained"}${issues.length ? `; PROBLEMS: ${issues.length}${issueDetail ? ` (${issueDetail})` : ""}` : ""}${Array.isArray(g.source_errors) && g.source_errors.length ? `; sources failing: ${g.source_errors.map((x: unknown) => String(x).slice(0, 120)).join("; ")}` : ""}`,
-				state: { seen: [...seen, ...fresh.map((f: any) => f.id)].slice(-300), contained, broken, off, issues, ...(tick !== undefined ? { tick, tickSame } : {}), ...(modesNow ? { modes: modesNow } : {}) },
+				state: { seen: [...seen, ...fresh.map((f: any) => f.id)].slice(-300), contained, broken, off, issues, cfgErr: !!g.config_error, ...(tick !== undefined ? { tick, tickSame } : {}), ...(modesNow ? { modes: modesNow } : {}) },
 				events: [
 					...fresh.map((f: any) => ({ level: "alert" as const, text: `guard ${f.rule} ${f.vm}: ${f.action ?? ""} (${String(f.evidence).slice(0, 160)})` })),
 					...diff(prev?.contained, contained, (n) => `${n} is CONTAINED (paused by an emergency stop); only the owner releases it`, (n) => `${n} released from containment`),
