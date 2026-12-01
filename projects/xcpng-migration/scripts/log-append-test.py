@@ -114,6 +114,50 @@ class LogAppendTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertEqual(self.read(), before)
 
+    # --- E019: no lost entries, no half-written file ------------------------------------------------
+    def test_E019_parallel_appends_lose_nothing(self):
+        n = 40
+        procs = [subprocess.Popen([PY, "-I", SCRIPT, self.log, "2026-12-01"], stdin=subprocess.PIPE, text=True,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(n)]
+        for k, p in enumerate(procs):
+            p.stdin.write(f"**11:{k:02d} Parallel {k}** (test): text.")
+            p.stdin.close()
+        for p in procs:
+            err = p.stderr.read()
+            p.stdout.close()
+            p.stderr.close()
+            self.assertEqual(p.wait(), 0, err)
+        got = [t for _, t in entries(self.read())]
+        missing = [k for k in range(n) if f"**11:{k:02d} Parallel {k}** (test): text." not in got]
+        self.assertEqual(missing, [], f"{len(missing)} of {n} parallel entries lost")
+        self.assertEqual(len(got), n + 1)
+
+    def test_E019_file_is_replaced_whole_and_keeps_its_mode(self):
+        os.chmod(self.log, 0o640)
+        before = os.stat(self.log).st_ino
+        append(self.log, "2026-12-01", "**12:00 Replace** (test): text.")
+        st = os.stat(self.log)
+        self.assertNotEqual(st.st_ino, before, "LOG.md was rewritten in place, not replaced by a complete new file")
+        self.assertEqual(st.st_mode & 0o777, 0o640)
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ["LOG.md"], "a temporary file was left behind")
+
+    def test_E019_a_failed_write_leaves_the_log_as_it_was(self):
+        before = self.read()
+        # The disk "fills" while the new copy is written: the old log must survive untouched, and no temp file stay.
+        r = append(self.log, "2026-12-01", "**12:05 Lost** (test): text.",
+                   wrapper="import os\ndef bad(fd): raise OSError(28, 'No space left on device')\nos.fsync = bad")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.read(), before)
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ["LOG.md"])
+
+    def test_E019_rename_refused_falls_back_to_writing_in_place(self):
+        # Some sandboxes refuse a rename over an existing file (EPERM): the entry must still be written.
+        r = append(self.log, "2026-12-01", "**12:10 Fallback** (test): text.",
+                   wrapper="import os\ndef bad(a, b): raise PermissionError(1, 'Operation not permitted')\nos.replace = bad")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(("2026-12-01", "**12:10 Fallback** (test): text."), entries(self.read()))
+        self.assertEqual(sorted(os.listdir(self.dir.name)), ["LOG.md"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

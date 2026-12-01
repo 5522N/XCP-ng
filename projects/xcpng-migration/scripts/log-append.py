@@ -17,8 +17,12 @@ U+2028/U+2029 ...) becomes one space, and an entry that would start with "#" (a 
 front ("\\#" shows as a plain "#" in Markdown). Every caller writes one-line entries, so nothing they write today
 changes. An entry that is empty after this is refused with exit status 2 and the file is left untouched.
 """
+import fcntl
+import os
 import re
+import stat
 import sys
+import tempfile
 
 # Characters that end a line for some reader (Python's splitlines, universal-newline reads, Markdown viewers),
 # plus every other C0 control and DEL: none belongs in a log line.
@@ -31,21 +35,89 @@ if not entry:
     sys.exit(2)
 if entry.startswith("#"):
     entry = "\\" + entry   # never a heading: "## 2099-01-01" would open a day of the caller's choice
-lines = open(path, encoding="utf-8").read().split("\n")
-head = f"## {day}"
-if head not in lines:
-    while lines and lines[-1] == "":
-        lines.pop()
-    lines += ["", head, "", entry, ""]
-else:
-    i = lines.index(head) + 1
-    end = len(lines)
-    for j in range(i, len(lines)):
-        if lines[j].startswith("## ") or lines[j].startswith("### "):
-            end = j
-            break
-    # keep one blank line between entries
-    while end > i and lines[end - 1] == "":
-        end -= 1
-    lines[end:end] = ["", entry, ""]
-open(path, "w", encoding="utf-8").write("\n".join(lines))
+def open_locked(target):
+    """Open the log and hold an exclusive flock on it; return the open file (closing it releases the lock).
+
+    Every writer (the broker's logmd, patch-monthly.sh, guard-ctl.sh, autopilot-ctl.sh, the manual command) goes
+    through this script, so this one lock serialises them all (finding E019: two appends close together lost one).
+    The lock sits on the log file itself, not on a sidecar file, so no new file appears next to LOG.md. Because a
+    writer REPLACES the file (below), a process that waited on the old file's lock re-checks that the path still
+    names the file it locked, and starts again on the new one if not.
+    """
+    while True:
+        f = open(target, encoding="utf-8")
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            now = os.stat(target)
+        except FileNotFoundError:
+            now = None
+        mine = os.fstat(f.fileno())
+        if now is not None and (now.st_dev, now.st_ino) == (mine.st_dev, mine.st_ino):
+            return f
+        f.close()
+
+
+def write_whole(target, text, mode):
+    """Replace the log with text in one step: a complete copy in the same directory, fsync'd, then renamed over it.
+
+    A crash or power cut now leaves either the old log or the new one, never an empty or cut-short file (LOG.md is
+    not in git, so there is no other copy). The copy keeps the log's permission bits. If the rename (or creating
+    the copy) is refused with EPERM, as some sandboxes do for a rename over an existing file, the text is written
+    in place instead, as before this change, so the entry is never lost; the lock still serialises writers.
+    """
+    folder = os.path.dirname(target)
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix="." + os.path.basename(target) + ".", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as t:
+            t.write(text)
+            t.flush()
+            os.fsync(t.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+        tmp = None
+    except PermissionError:
+        if tmp is not None:
+            os.unlink(tmp)
+            tmp = None
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        return
+    finally:
+        if tmp is not None:      # any other failure: the old log stays as it was; remove the partial copy
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    try:                         # make the rename itself durable
+        dfd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
+target = os.path.realpath(path)   # a symlinked LOG.md keeps its link: the file it points to is replaced
+with open_locked(target) as log:
+    lines = log.read().split("\n")
+    head = f"## {day}"
+    if head not in lines:
+        while lines and lines[-1] == "":
+            lines.pop()
+        lines += ["", head, "", entry, ""]
+    else:
+        i = lines.index(head) + 1
+        end = len(lines)
+        for j in range(i, len(lines)):
+            if lines[j].startswith("## ") or lines[j].startswith("### "):
+                end = j
+                break
+        # keep one blank line between entries
+        while end > i and lines[end - 1] == "":
+            end -= 1
+        lines[end:end] = ["", entry, ""]
+    write_whole(target, "\n".join(lines), stat.S_IMODE(os.fstat(log.fileno()).st_mode))
