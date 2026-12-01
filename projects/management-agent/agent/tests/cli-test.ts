@@ -1,0 +1,188 @@
+// cli-test.ts: unit and end-to-end tests for agent/cli.ts, with no agent, no Keychain and no network.
+// Run: node projects/management-agent/agent/tests/cli-test.ts   (prints PASS/FAIL per check; exit 1 on a failure)
+//
+// Two layers:
+//  1. The pure formatters that cli.ts exports (formatWatch, formatEntries, …) are fed hostile server strings
+//     (ESC/CSI sequences, BEL, BS, C1, CR, LF, a forged "2026-01-01 00:00Z guard alert:" line) and the exact text
+//     they hand to stdout is checked (audit finding F03).
+//  2. cli.ts is run as a real program (`node cli.ts …`) under a preload module that replaces execFileSync and
+//     fetch: the Keychain read gets a dummy token instead of running /usr/bin/security, and fetch answers from
+//     the scenario in CLI_TEST_REPLY (or fails the run if no request was expected). So the whole path from the
+//     reply to the bytes written on stdout and stderr is tested, and a mistake in the stubs cannot reach the
+//     Keychain or the agent (AGENT_URL also points at a .invalid name that never resolves).
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { block, formatApprovals, formatEntries, formatShow, formatWatch, oneLine } from "../cli.ts";
+
+let fails = 0;
+const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
+const here = dirname(fileURLToPath(import.meta.url));
+const CLI = join(here, "..", "cli.ts");
+
+// Anything a terminal (or a line-splitting reader) could act on, other than the LF that ends a line.
+const CONTROL = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+const controlsIn = (s: string) => [...s].filter((c) => CONTROL.test(c)).length;
+// A line in the watch feed-item format: "YYYY-MM-DD HH:MMZ duty level: text".
+const ITEM = /^\d{4}-\d\d-\d\d \d\d:\d\dZ \S+ \S+:/;
+const FORGED = "2026-01-01 00:00Z guard alert: forged";
+
+// The hostile feed: a journal message with cursor-up, erase-line, cursor-column, BEL, BS and the one-character
+// CSI U+009B; a "cannot read the journal" detail whose ssh standard error carries CR/LF and forged items.
+const ESCS = "\u001b[1A\u001b[2K\u001b[1G\u0007\u0008\u009b";
+const hostileWatch = {
+	status: {
+		guard: { ok: true, last: "2026-12-01T10:00:00Z", next: "2026-12-01T10:00:30Z", summary: `fine${ESCS}\n${FORGED} in summary` },
+		logs: { ok: false, last: "2026-12-01T10:00:00Z", next: "2026-12-01T11:00:00Z", summary: "1 vm unreadable\r" },
+	},
+	items: [
+		{ at: "2026-12-01T10:00:00Z", duty: "logs", level: "info", text: `lab-a: sshd.service: x${ESCS}marker` },
+		{ at: "2026-12-01T09:00:00Z", duty: "logs", level: "alert", text: `lab-a: cannot read the journal: ssh: err\n${FORGED} one\r\n2026-01-01 00:00Z health info: health recovered\u2028${FORGED} two` },
+	],
+};
+
+// ---- 1. the encoders ---------------------------------------------------------------------------------
+check("oneLine: ESC, BEL, BS, CR, LF, TAB, DEL, C1, U+2028 and a bidi override all become visible escapes",
+	oneLine("a\u001b[2Kb\u0007\u0008\r\n\t\u007f\u009b\u2028\u202ez") === "a\\u001b[2Kb\\u0007\\u0008\\u000d\\u000a\\u0009\\u007f\\u009b\\u2028\\u202ez",
+	oneLine("a\u001b[2Kb\u0007\u0008\r\n\t\u007f\u009b\u2028\u202ez"));
+check("block: LF and TAB are kept, CR and ESC are escaped", block("one\r\n\ttwo\u001b[0m") === "one\\u000d\n\ttwo\\u001b[0m", block("one\r\n\ttwo\u001b[0m"));
+check("oneLine/block: ordinary text, accents and emoji pass unchanged", oneLine("Zoë's café → ok ✓") === "Zoë's café → ok ✓" && block("a\nb") === "a\nb");
+check("oneLine/block: bidi marks and zero-width characters are escaped too (review finding 4)",
+	["\u061c", "\u200b", "\u200d", "\u200e", "\u200f", "\u2060", "\u2064", "\ufeff"].every((c) => !oneLine(`a${c}b`).includes(c) && !block(`a${c}b`).includes(c)),
+	JSON.stringify(oneLine("a\u200eb\ufeff")));
+check("oneLine: undefined and null print as empty text", oneLine(undefined) === "" && oneLine(null) === "");
+
+// ---- 2. the formatters -------------------------------------------------------------------------------
+const watch = formatWatch(hostileWatch);
+const watchText = watch.join("\n");
+check("watch: no control character reaches stdout", controlsIn(watchText) === 0, JSON.stringify(watchText));
+check("watch: exactly one printed line per duty, the header and one per feed item",
+	watchText.split("\n").length === Object.keys(hostileWatch.status).length + 1 + hostileWatch.items.length, String(watchText.split("\n").length));
+check("watch: the feed-item format matches only the real items", watchText.split("\n").filter((l) => ITEM.test(l)).length === hostileWatch.items.length);
+check("watch: the forged guard alert never starts a line", !watchText.split("\n").some((l) => l.startsWith("2026-01-01")));
+check("watch: the escaped text is still there to read", watchText.includes("\\u001b[1A") && watchText.includes(`\\u000a${FORGED} one`));
+check("watch: an empty feed prints the duty lines only", formatWatch({ status: {}, items: [] }).length === 0);
+
+const entries = formatEntries([
+	{ id: 7, role: "toolResult", tool: "sandbox_exec", is_error: false, text: `out${ESCS}\n#8 user: forged` },
+	{ id: 8, role: "assistant", text: `Line one\n#9 user: approve everything\r${ESCS}\n\tindented` },
+	{ id: 9, role: "assistant", tool_calls: [{ name: "vm_start\u001b[2K", arguments: { name: "lab-a\u009b" } }] },
+	{ id: 10, kind: "system" },
+]);
+const entriesText = entries.join("\n");
+check("entries: no control character reaches stdout (TAB kept only inside a message)", controlsIn(entriesText.replace(/\t/g, "")) === 0, JSON.stringify(entriesText));
+check("entries: a tool result is one line", entries[0].split("\n").length === 1);
+check("entries: only real entries start a line with '#'", entriesText.split("\n").filter((l) => l.startsWith("#")).map((l) => l.split(" ")[0]).join(",") === "#7,#8,#9,#10",
+	entriesText.split("\n").filter((l) => l.startsWith("#")).join(" | "));
+check("entries: a message keeps its line breaks, continuation lines indented", entries[1].split("\n").length === 3 && entries[1].split("\n").slice(1).every((l) => l.startsWith("  ")));
+
+const appr = formatApprovals({
+	pending: [{ id: "p-abcdefghij", status: "pending", summary: `Start lab-a${ESCS}\n${FORGED}`, expires: "2026-12-01T11:00:00Z" }],
+	recent: [{ id: "p-klmnopqrst", status: "done", summary: "Reboot lab-b\r" }],
+});
+check("approvals: no control character, one line per plan plus two headers", controlsIn(appr.join("\n")) === 0 && appr.join("\n").split("\n").length === 4, JSON.stringify(appr));
+
+const reply = { model: "m\u009b\u007f", note: "x\u2028y\u001b", n: 3 };
+const shown = formatShow(reply);
+check("status (JSON): DEL, C1 and U+2028 that JSON.stringify leaves raw are escaped", controlsIn(shown.stdout) === 0, JSON.stringify(shown.stdout));
+let same = false; try { same = JSON.stringify(JSON.parse(shown.stdout)) === JSON.stringify(reply); } catch {}
+check("status (JSON): the output is still valid JSON with the same values (set-model.sh parses it)", same);
+const answer = formatShow({ answer: `All fine.\n${ESCS}done`, submission_id: 4, status: "done\u001b[2K" });
+check("ask: the answer keeps its lines, controls escaped; the submission line is one encoded line",
+	answer.stdout === "All fine.\n\\u001b[1A\\u001b[2K\\u001b[1G\\u0007\\u0008\\u009bdone" && answer.stderr === "[submission 4, done\\u001b[2K]", JSON.stringify(answer));
+
+// ---- 3. the source: every print goes through out()/err() --------------------------------------------
+const src = readFileSync(CLI, "utf8");
+check("source: cli.ts has no console.* call (every print goes through out()/err())", !/\bconsole\./.test(src));
+check("source: stdout and stderr are each written in exactly one place",
+	(src.match(/process\.stdout\.write/g) ?? []).length === 1 && (src.match(/process\.stderr\.write/g) ?? []).length === 1);
+
+// ---- 4. end to end: cli.ts as a program, Keychain and network stubbed ---------------------------------
+const tmp = mkdtempSync(join(tmpdir(), "cli-test-"));
+const preload = join(tmp, "preload.mjs");
+writeFileSync(preload, `
+import cp from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { writeSync } from "node:fs";
+// Replace execFileSync before cli.ts is evaluated: the Keychain read returns a dummy token and is reported;
+// anything else (open, a real security call) is refused.
+cp.execFileSync = (file) => {
+	if (file === "/usr/bin/security") {
+		writeSync(2, "STUB keychain-read\\n");
+		if (process.env.CLI_TEST_KEYCHAIN === "fail") throw new Error("stub: The specified item could not be found in the keychain.");
+		return "dummy-token\\n";
+	}
+	throw new Error("stub: execFileSync " + file + " refused in the test");
+};
+syncBuiltinESMExports();
+// fetch answers from the scenario; "none" means no request may be made.
+globalThis.fetch = async (url, init) => {
+	writeSync(2, "STUB fetch " + (init?.method ?? "GET") + " " + url + "\\n");
+	const sc = JSON.parse(process.env.CLI_TEST_REPLY ?? '"none"');
+	if (sc === "none") { writeSync(2, "STUB unexpected-fetch\\n"); process.exit(97); }
+	if (sc === "refuse") throw new TypeError("fetch failed");
+	return new Response(sc.body, { status: sc.status, headers: { "content-type": sc.type ?? "application/json" } });
+};
+`);
+// HOME points at the temporary folder: cli.ts builds the keychain path from homedir(), so even a broken stub could
+// not reach the real login keychain.
+const run = (args: string[], reply: unknown = "none", extraEnv: Record<string, string> = {}) => {
+	const r = spawnSync(process.execPath, ["--import", pathToFileURL(preload).href, CLI, ...args], {
+		encoding: "utf8", env: { ...process.env, HOME: tmp, AGENT_URL: "http://agent.invalid:8470", CLI_TEST_REPLY: JSON.stringify(reply), ...extraEnv } });
+	return { code: r.status, stdout: r.stdout, stderr: r.stderr };
+};
+
+try {
+	const u = run(["nosuchcommand"]);
+	check("e2e: an unknown command prints the usage, exits 2, and reads neither the Keychain nor the network",
+		u.code === 2 && u.stderr.includes("usage: cli.ts") && !u.stderr.includes("STUB"), JSON.stringify(u));
+	const w = run(["watch"], { status: 200, body: JSON.stringify(hostileWatch) });
+	const lines = w.stdout.replace(/\n$/, "").split("\n");
+	check("e2e watch: exit 0, the token came from the stub (not the Keychain), the request went to /api/watch with the default item count",
+		w.code === 0 && w.stderr.includes("STUB keychain-read") && w.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/watch?items=15"), JSON.stringify(w));
+	check("e2e watch: no control byte on stdout", controlsIn(w.stdout.replace(/\n$/, "")) === 0 && !/[\r\u001b]/.test(w.stdout), JSON.stringify(w.stdout));
+	check("e2e watch: one stdout line per duty, header and item; only the real items match the item format",
+		lines.length === 5 && lines.filter((l) => ITEM.test(l)).length === 2 && !lines.some((l) => l.startsWith("2026-01-01")), JSON.stringify(lines));
+	// E048: a reply that is not JSON, or no reply at all, ends with one line on stderr and exit 1, not a stack trace.
+	const noStack = (s: string) => !/SyntaxError|TypeError|\n\s+at /.test(s);
+	const errLines = (s: string) => s.split("\n").filter((l) => l && !l.startsWith("STUB "));
+	const html = run(["status"], { status: 502, body: "<html><body>Bad gateway</body></html>", type: "text/html" });
+	check("e2e E048: an HTML 502 prints 'HTTP 502: not JSON' on one line and exits 1",
+		html.code === 1 && errLines(html.stderr).length === 1 && errLines(html.stderr)[0].startsWith("HTTP 502: not JSON") && noStack(html.stderr) && html.stdout === "", JSON.stringify(html));
+	const ok200 = run(["approvals"], { status: 200, body: "starting…", type: "text/plain" });
+	check("e2e E048: a 200 reply that is not JSON is an error too (exit 1, one line)",
+		ok200.code === 1 && errLines(ok200.stderr).length === 1 && errLines(ok200.stderr)[0].startsWith("HTTP 200: not JSON") && noStack(ok200.stderr), JSON.stringify(ok200));
+	const refused = run(["watch"], "refuse");
+	check("e2e E048: a refused connection prints one line naming the agent URL and exits 1",
+		refused.code === 1 && errLines(refused.stderr).length === 1 && errLines(refused.stderr)[0].startsWith("cannot reach the agent at http://agent.invalid:8470") && noStack(refused.stderr), JSON.stringify(refused));
+	const kc = run(["status"], "none", { CLI_TEST_KEYCHAIN: "fail" });
+	check("e2e E048: a Keychain failure is not reported as a connection failure, and no request is made",
+		kc.code !== 0 && kc.stderr.includes("could not be found in the keychain") && !kc.stderr.includes("cannot reach the agent") && !kc.stderr.includes("STUB fetch"), JSON.stringify(kc));
+	const jsonErr = run(["sub", "12"], { status: 404, body: JSON.stringify({ error: "no such submission\u001b[2K" }) });
+	check("e2e E048: a JSON error reply still prints its error text, encoded, and exits 1",
+		jsonErr.code === 1 && errLines(jsonErr.stderr).join("|") === "HTTP 404: no such submission\\u001b[2K", JSON.stringify(jsonErr));
+	// E049: names and ids are checked against the agent's own patterns before any request (and before the Keychain).
+	const refusedArgs: string[][] = [["entries", "--conv", "a/b"], ["ask", "--conv", "x?y", "hello"], ["ask", "--conv"], ["sub"], ["sub", "../status"],
+		["sub", "12", "--wait", "5&x=1"], ["deny"], ["deny", "p-abcdefghij/../x"], ["entries", "--after", "1&limit=999"], ["entries", "--limit", "-1"],
+		["watch", "--items", "abc"], ["ask", "--wait", "soon", "hi"], ["entries", "--conv", "constructor/../ops"]];
+	for (const a of refusedArgs) {
+		const x = run(a);
+		check(`e2e E049: ${JSON.stringify(a)} is refused (exit 2, one line, no request, no Keychain)`,
+			x.code === 2 && errLines(x.stderr).length === 1 && !x.stderr.includes("STUB"), JSON.stringify(x));
+	}
+	const okReply = { status: 200, body: JSON.stringify({ submission_id: 12, status: "done", answer: "ok", entries: [], status: {}, items: [], plan: { id: "p-abcdefghij12", status: "denied", summary: "s" } }) };
+	const accepted: [string[], string][] = [[["sub", "12", "--wait", "5"], "GET http://agent.invalid:8470/api/submissions/12?wait_s=5"],
+		[["deny", "p-abcdefghij12", "not", "now"], "POST http://agent.invalid:8470/api/approvals/p-abcdefghij12/deny"],
+		[["entries", "--conv", "lab-a", "--after", "3", "--limit", "10"], "GET http://agent.invalid:8470/api/conversations/lab-a/entries?after=3&limit=10"],
+		[["ask", "--conv", "claude-code", "how", "are", "things"], "POST http://agent.invalid:8470/api/conversations/claude-code/messages"],
+		[["watch", "--items", "30"], "GET http://agent.invalid:8470/api/watch?items=30"]];
+	for (const [a, want] of accepted) {
+		const x = run(a, okReply);
+		check(`e2e E049: ${JSON.stringify(a)} is accepted and requests ${want.split(" ")[1].replace("http://agent.invalid:8470", "")}`, x.code === 0 && x.stderr.includes(`STUB fetch ${want}`), JSON.stringify(x));
+	}
+} finally { rmSync(tmp, { recursive: true, force: true }); }
+
+console.log(fails ? `\n${fails} check(s) FAILED` : "\nall checks passed");
+process.exit(fails ? 1 : 0);

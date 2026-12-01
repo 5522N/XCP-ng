@@ -62,14 +62,17 @@ function md(src) {
 }
 
 // ---- conversations and the live stream -----------------------------------------------------------
-const state = { conv: localStorage.getItem("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0 };
+// newConvPoll: the interval that waits for a new conversation to exist (see the #new-conv handler); at most one runs.
+// retryMs: the delay before the stream is reopened after the server closed it (see connect()).
+const state = { conv: localStorage.getItem("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConvPoll: 0, retryMs: 3000 };
 
 async function loadConversations() {
 	const map = await api("/api/conversations");
 	const list = $("#conv-list");
 	list.replaceChildren(...Object.entries(map).sort(([a], [b]) => (a === "ops" ? -1 : b === "ops" ? 1 : a.localeCompare(b))).map(([name, id]) =>
 		h("button", { class: name === state.conv ? "active" : "", onclick: () => openConversation(name), "aria-current": name === state.conv ? "true" : null }, h("span", { text: name }), h("span", { class: "n", text: `#${id}` }))));
-	if (!(state.conv in map)) state.conv = "ops";
+	// Object.hasOwn, not "in": "constructor" fits the name pattern and is inherited by every object (E079).
+	if (!Object.hasOwn(map, state.conv)) state.conv = "ops";
 }
 
 function renderEntry(e) {
@@ -111,8 +114,9 @@ function renderLive(live) {
 }
 
 function openConversation(name) {
+	clearInterval(state.newConvPoll); // opening any conversation ends the wait for a new one (E021)
 	state.conv = name; localStorage.setItem("vmh-conv", name);
-	state.seen.clear(); state.lastId = 0;
+	state.seen.clear(); state.lastId = 0; state.retryMs = 3000;
 	$("#transcript").replaceChildren(); $("#conv-title").textContent = name;
 	state.stream?.close();
 	connect();
@@ -125,8 +129,18 @@ function connect() {
 	es.addEventListener("entries", (ev) => { if (state.conv === name) JSON.parse(ev.data).forEach(renderEntry); });
 	es.addEventListener("live", (ev) => { if (state.conv === name) renderLive(JSON.parse(ev.data)); });
 	es.addEventListener("gap", (ev) => { if (state.conv === name && !$("#transcript .gap")) $("#transcript").prepend(h("div", { class: "hint gap", text: `Earlier entries (before #${JSON.parse(ev.data).before}) are not shown: this conversation is long. Ask the agent, or use cli.ts entries, to read them.` })); });
+	es.onopen = () => { state.retryMs = 3000; };
 	// EventSource reconnects with its original URL; reopen it ourselves so "after" is current (no duplicates either way: entries are de-duplicated by id).
-	es.onerror = () => { if (es.readyState === EventSource.CLOSED && state.stream === es) setTimeout(connect, 3000); };
+	// CLOSED means the server refused the stream (401 once the session ended or after a logout in another tab, 404
+	// for an unknown conversation), so it is not reopened blindly every 3 s (E080): ask /api/status once, which sends
+	// the page to the login page on a 401, and back off (3 s doubling to 60 s; reset when a stream opens). The timer
+	// reconnects only if this stream is still the current one: a conversation opened in the meantime has its own.
+	es.onerror = () => {
+		if (es.readyState !== EventSource.CLOSED || state.stream !== es) return;
+		api("/api/status").catch(() => {});
+		const wait = state.retryMs; state.retryMs = Math.min(wait * 2, 60_000);
+		setTimeout(() => { if (state.stream === es) connect(); }, wait);
+	};
 }
 
 async function send(text) {
@@ -245,7 +259,10 @@ const left = (iso) => {
 	const s = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
 	return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
 };
-const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_start: "start vm", vm_clean_shutdown: "shut down vm", vm_clean_reboot: "reboot vm", snapshot_create: "snapshot", patch_vm: "patch vm", vm_build: "build vm" };
+// Plain labels for the action row of a plan card; the sandbox verbs reach the owner when over quota or contained, and
+// sandbox_destroy always (E081). Destructive and emergency verbs are written in capitals.
+const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_start: "start vm", vm_clean_shutdown: "shut down vm", vm_clean_reboot: "reboot vm", snapshot_create: "snapshot", patch_vm: "patch vm", vm_build: "build vm",
+	sandbox_create: "create sandbox", sandbox_reset: "reset sandbox", sandbox_destroy: "DESTROY sandbox" };
 
 async function decide(p, kind, card) {
 	const out = $(".outcome", card);
@@ -279,7 +296,9 @@ async function decide(p, kind, card) {
 }
 
 function planCard(p) {
-	const rows = [["action", VERB_LABEL[p.verb] ?? p.verb], ...Object.entries(p.resolved ?? {}).map(([k, v]) => [k, String(v)]),
+	// Nested values (sandbox_create's quota_after object, over_quota array) are shown as JSON: String() would print
+	// "[object Object]" and hide the quota figures (E082). Plain values and null print as before.
+	const rows = [["action", VERB_LABEL[p.verb] ?? p.verb], ...Object.entries(p.resolved ?? {}).map(([k, v]) => [k, v !== null && typeof v === "object" ? JSON.stringify(v) : String(v)]),
 		["requested", fmtDate(p.created)], ["plan", p.id]];
 	const card = h("article", { class: "plan", "data-plan": p.id },
 		h("span", { class: "label", text: "| approval needed" }),
@@ -377,7 +396,10 @@ async function renderWatch() {
 }
 
 const RENDER = { map: renderMap, host: renderHost, backups: renderBackups, log: renderLog, watch: renderWatch };
-let tab = localStorage.getItem("vmh-tab") ?? "map";
+// A stored name that is not a tab (an old version's tab, or an inherited name such as "constructor") would leave
+// $("#tab-…") null and break the panel on every load until the storage entry is removed: fall back to the map (E083).
+const storedTab = localStorage.getItem("vmh-tab");
+let tab = storedTab !== null && Object.hasOwn(RENDER, storedTab) ? storedTab : "map";
 function showTab(name) {
 	tab = name; localStorage.setItem("vmh-tab", name);
 	$$(".tabs .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
@@ -400,9 +422,22 @@ $("#new-conv").addEventListener("submit", async (ev) => {
 	$("#new-conv-name").value = "";
 	// A conversation is created by its first message; open it empty and let the first send create it.
 	state.conv = name; localStorage.setItem("vmh-conv", name); state.seen.clear(); state.lastId = 0; state.stream?.close();
+	// Forget the closed stream and its back-off: a reconnect timer still pending for it checks state.stream, and must
+	// not open a stream for this name before the first message has created it (review finding 1, E080).
+	state.stream = null; state.retryMs = 3000;
 	$("#transcript").replaceChildren(h("div", { class: "hint", text: `New conversation "${name}": it is created when you send the first message.` }));
 	$("#conv-title").textContent = name; $("#prompt").focus();
-	const unsub = setInterval(async () => { const map = await api("/api/conversations").catch(() => ({})); if (name in map) { clearInterval(unsub); if (state.conv === name) openConversation(name); } }, 1500);
+	// Poll until the first message has created the conversation, then attach its stream. Only one poller runs, and it
+	// stops as soon as the owner is no longer on this new conversation (another new name, or any conversation
+	// opened), so abandoned names are not polled for the life of the tab (E021). No try limit: the owner may take
+	// a while to write the first message, and this poller is what attaches the stream when they send it.
+	clearInterval(state.newConvPoll);
+	const unsub = setInterval(async () => {
+		if (state.conv !== name) { clearInterval(unsub); return; }
+		const map = await api("/api/conversations").catch(() => ({}));
+		if (Object.hasOwn(map, name)) { clearInterval(unsub); if (state.conv === name) openConversation(name); }
+	}, 1500);
+	state.newConvPoll = unsub;
 });
 $("#new-conv-name").addEventListener("input", (ev) => ev.target.setCustomValidity(""));
 $$(".tabs .nav-item").forEach((b) => b.addEventListener("click", () => showTab(b.dataset.tab)));

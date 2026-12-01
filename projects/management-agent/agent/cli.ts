@@ -12,61 +12,151 @@
 //        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in
 //                                          the web console; nothing on the command line can approve)
 // Env:   AGENT_URL (default http://localhost:8470)
+//
+// Terminal safety (audit finding F03, 2026-12-01): much of what this tool prints was written by someone else:
+// journal lines and ssh errors from guests (the log sweep's feed items), tool output from sandboxes, model
+// answers. Printed raw, a control character in them reaches the terminal (ESC sequences can move the cursor
+// and erase lines) and an embedded newline makes one feed item print as several lines that look like real
+// items. So every print goes through out()/err(), and every server-supplied string through one of two
+// encoders below: oneLine() for records (a feed item, a status line, a plan line, a tool result), which
+// shows EVERY control character, line breaks included, as a visible \uXXXX escape; block() for multi-line
+// text (an answer, pretty JSON), which keeps LF and TAB only. The escape form is JSON's own, so the JSON
+// that `status` prints stays valid JSON with the same meaning (set-model.sh parses it).
+//
+// The module can be imported without side effects (tests/cli-test.ts does): the Keychain is read only when a
+// request is actually made, and the commands run only when this file is the program node was started with.
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 // localhost, not 127.0.0.1: passkeys (WebAuthn) need a domain RP ID, and the session cookie is per host.
 const URL_BASE = process.env.AGENT_URL ?? "http://localhost:8470";
-const token = execFileSync("/usr/bin/security", ["find-generic-password", "-s", "vmh000-xcpng", "-a", "AGENT_API_TOKEN", "-w",
-	join(homedir(), "Library/Keychains/login.keychain-db")], { encoding: "utf8" }).trim();
+// Read lazily and once: importing the module (the unit test) or a usage error must never touch the Keychain.
+let tokenCache: string | undefined;
+const token = () => (tokenCache ??= execFileSync("/usr/bin/security", ["find-generic-password", "-s", "vmh000-xcpng", "-a", "AGENT_API_TOKEN", "-w",
+	join(homedir(), "Library/Keychains/login.keychain-db")], { encoding: "utf8" }).trim());
 
-const args = process.argv.slice(2);
-const cmd = args.shift();
-const opt = (name: string, d?: string) => { const i = args.indexOf(`--${name}`); if (i < 0) return d; const v = args[i + 1]; args.splice(i, 2); return v; };
+// ---- encoding for the terminal (F03) ---------------------------------------------------------------------
+// C0 controls, DEL and the C1 range (U+0080-U+009F: U+009B is a one-character CSI on terminals that honour
+// C1), the Unicode line and paragraph separators (some pipe readers split lines on them) and the bidirectional
+// embedding/override/isolate controls and the bidi marks (they reorder what is shown without changing the bytes), and
+// the zero-width characters (U+200B-U+200D, U+2060-U+2064, U+FEFF: invisible text that a reader cannot see).
+const LINE_UNSAFE = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+// The same set less LF and TAB: a multi-line answer keeps its line structure and indentation, CR does not
+// pass (it would let a line overwrite itself).
+const BLOCK_UNSAFE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g;
+const escapeChar = (c: string) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`;
+/** A single-line record: no character in the result can start a new line or reach the terminal as a control. */
+export const oneLine = (s: unknown) => String(s ?? "").replace(LINE_UNSAFE, escapeChar);
+/** Multi-line text: LF and TAB kept, every other control shown as an escape. */
+export const block = (s: unknown) => String(s ?? "").replace(BLOCK_UNSAFE, escapeChar);
+// The only two writers. Callers hand them text that is already encoded (or fixed text of this file).
+const out = (text: string) => { process.stdout.write(`${text}\n`); };
+const err = (text: string) => { process.stderr.write(`${text}\n`); };
+
+// ---- formatting (pure: each returns exactly the text that is printed, so the unit test can check it) ------
+/** `ask`/`sub`/`status`: the answer (multi-line) and its submission line, or the reply as pretty JSON. */
+export function formatShow(j: any): { stdout: string; stderr?: string } {
+	if (j.answer !== undefined) return { stdout: block(j.answer), stderr: oneLine(`[submission ${j.submission_id}, ${j.status}]`) };
+	// JSON.stringify escapes C0 but passes DEL, C1 and U+2028/9 through raw: block() turns those into the
+	// equivalent JSON escapes, so the output is still the same JSON.
+	return { stdout: block(JSON.stringify(j, null, 2)) };
+}
+/** `entries`: one record per entry. A message's text may span lines; its continuation lines are indented by two
+ *  spaces, so no line of a message can look like the "#ID role" header of another entry. */
+export function formatEntries(entries: any[]): string[] {
+	return entries.map((e: any) => {
+		const head = `#${e.id} ${e.role ?? e.kind}`;
+		if (e.tool_calls) return oneLine(`${head} calls ${e.tool_calls.map((c: any) => `${c.name}(${JSON.stringify(c.arguments)})`).join(", ")}`);
+		if (e.role === "toolResult") return oneLine(`${head} ${e.tool}${e.is_error ? " ERROR" : ""}: ${String(e.text ?? "").slice(0, 160).replace(/\s+/g, " ")}`);
+		if (e.text) return `${oneLine(head)}: ${block(e.text).replace(/\n/g, "\n  ")}`;
+		return oneLine(head);
+	});
+}
+/** `watch`: one line per duty, then one line per feed item (an item can never print as two lines). */
+export function formatWatch(j: any): string[] {
+	const lines = Object.entries<any>(j.status).sort().map(([n, s]) =>
+		oneLine(`${n.padEnd(9)} ${s.ok ? "ok       " : "ATTENTION"} last ${String(s.last ?? "").slice(11, 16)}Z next ${String(s.next ?? "").slice(0, 16).replace("T", " ")}Z  ${s.summary}`));
+	if (j.items.length) lines.push("reports (newest first):", ...j.items.map((i: any) => oneLine(`${String(i.at ?? "").slice(0, 16).replace("T", " ")}Z ${i.duty} ${i.level}: ${i.text}`)));
+	return lines;
+}
+/** `approvals`: one line per plan (the summary is the broker's text, which quotes agent-supplied arguments). */
+export function formatApprovals(j: any): string[] {
+	const line = (p: any) => oneLine(`${p.id}  ${String(p.status).padEnd(11)} ${p.summary}${p.status === "pending" ? `  (expires ${p.expires})` : ""}`);
+	const lines = j.pending.length ? ["waiting for the owner:", ...j.pending.map(line)] : ["nothing waiting for the owner"];
+	if (j.recent.length) lines.push("recent:", ...j.recent.map(line));
+	return lines;
+}
+
+// E048: the reply is read as text and parsed here, so a reply that is not JSON (the agent still starting, a proxy's
+// HTML error page) and a connection that fails end with one line on stderr and exit 1, not a stack trace.
 async function call(method: string, path: string, body?: unknown) {
-	const r = await fetch(`${URL_BASE}${path}`, { method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
-	const j = await r.json();
-	if (!r.ok) { console.error(`HTTP ${r.status}: ${j.error ?? JSON.stringify(j)}`); process.exit(1); }
+	// The token is read outside the try: a Keychain failure is not a connection failure and keeps its own error.
+	const auth = `Bearer ${token()}`;
+	let r: Response, text: string;
+	try {
+		r = await fetch(`${URL_BASE}${path}`, { method, headers: { authorization: auth, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+		text = await r.text(); // inside the try: a reply cut off mid-body is a connection failure too
+	} catch (e: any) {
+		// fetch reports a refused or unresolvable connection as "fetch failed"; the useful part is in its cause.
+		err(oneLine(`cannot reach the agent at ${URL_BASE}: ${e?.cause?.code ?? e?.cause?.message ?? e?.message ?? e}`)); process.exit(1);
+	}
+	let j: any;
+	try { j = JSON.parse(text); } catch {
+		// Show the start of what came back (encoded, one line) so the cause can be guessed; a success status with a
+		// body that is not JSON is an error too: no command can use it.
+		err(oneLine(`HTTP ${r.status}: not JSON${text.trim() ? ` (${text.trim().slice(0, 80)})` : ""}`)); process.exit(1);
+	}
+	if (!r.ok) { err(oneLine(`HTTP ${r.status}: ${j?.error ?? JSON.stringify(j)}`)); process.exit(1); }
 	return j;
 }
-const show = (j: any) => {
-	if (j.answer !== undefined) { console.log(j.answer); console.error(`[submission ${j.submission_id}, ${j.status}]`); }
-	else console.log(JSON.stringify(j, null, 2));
-};
+// E049: names and ids go into the request path, so they are checked against the agent's own route patterns
+// (main.ts NAME, the submission and plan routes) before any request: a typo with "/" or "?" can no longer reach
+// another route, and a missing argument is a usage error instead of a request for ".../undefined".
+const CONV_RE = /^[a-z0-9][a-z0-9-]{0,40}$/, SUBMISSION_RE = /^\d{1,15}$/, PLAN_RE = /^p-[a-z0-9]{10,40}$/, COUNT_RE = /^\d{1,9}$/;
+function valid(what: string, v: string | undefined, re: RegExp, hint: string): string {
+	if (v !== undefined && re.test(v)) return v;
+	err(oneLine(`cli.ts: ${what} ${v === undefined ? "is missing" : `"${v}" is not valid`} (${hint})`)); process.exit(2);
+}
+const convName = (v: string | undefined) => valid("conversation name", v, CONV_RE, "lower-case letters, digits and dashes, up to 41");
+const count = (what: string, v: string | undefined) => valid(what, v, COUNT_RE, "a whole number");
+const show = (j: any) => { const f = formatShow(j); out(f.stdout); if (f.stderr !== undefined) err(f.stderr); };
 
-if (cmd === "status") show(await call("GET", "/api/status"));
-else if (cmd === "ask") {
-	const conv = opt("conv", "ops")!, wait = Number(opt("wait", "300")), id = opt("id");
-	show(await call("POST", `/api/conversations/${conv}/messages`, { text: args.join(" "), wait_s: wait, ...(id ? { request_id: id } : {}) }));
-} else if (cmd === "ui") {
-	// Ask for a one-time login code (valid 2 min) and open the console in the default browser. The code
-	// is put on the `open` command line briefly; it is single-use and expires, unlike the API token.
-	const j = await call("POST", "/api/ui/login-code");
-	execFileSync("/usr/bin/open", [`${URL_BASE}${j.url}`]);
-	console.log(`opened ${URL_BASE}/ in the browser (one-time code, valid ${j.expires_in_s} s)`);
-} else if (cmd === "sub") { const id = args.shift(); show(await call("GET", `/api/submissions/${id}?wait_s=${opt("wait", "0")}`)); }
-else if (cmd === "entries") {
-	const conv = opt("conv", "ops")!, after = opt("after", "0"), limit = opt("limit", "50");
-	const j = await call("GET", `/api/conversations/${conv}/entries?after=${after}&limit=${limit}`);
-	for (const e of j.entries) {
-		const head = `#${e.id} ${e.role ?? e.kind}`;
-		if (e.tool_calls) console.log(`${head} calls ${e.tool_calls.map((c: any) => `${c.name}(${JSON.stringify(c.arguments)})`).join(", ")}`);
-		else if (e.role === "toolResult") console.log(`${head} ${e.tool}${e.is_error ? " ERROR" : ""}: ${String(e.text ?? "").slice(0, 160).replace(/\s+/g, " ")}`);
-		else if (e.text) console.log(`${head}: ${e.text}`);
-		else console.log(head);
+async function main(args: string[]) {
+	const cmd = args.shift();
+	const opt = (name: string, d?: string) => { const i = args.indexOf(`--${name}`); if (i < 0) return d; const v = args[i + 1]; args.splice(i, 2); return v; };
+	if (cmd === "status") show(await call("GET", "/api/status"));
+	else if (cmd === "ask") {
+		const conv = convName(opt("conv", "ops")), wait = Number(count("--wait", opt("wait", "300"))), id = opt("id");
+		show(await call("POST", `/api/conversations/${conv}/messages`, { text: args.join(" "), wait_s: wait, ...(id ? { request_id: id } : {}) }));
+	} else if (cmd === "ui") {
+		// Ask for a one-time login code (valid 2 min) and open the console in the default browser. The code
+		// is put on the `open` command line briefly; it is single-use and expires, unlike the API token.
+		const j = await call("POST", "/api/ui/login-code");
+		execFileSync("/usr/bin/open", [`${URL_BASE}${j.url}`]);
+		out(oneLine(`opened ${URL_BASE}/ in the browser (one-time code, valid ${j.expires_in_s} s)`));
+	} else if (cmd === "sub") {
+		const id = valid("submission id", args.shift(), SUBMISSION_RE, "digits"), wait = count("--wait", opt("wait", "0"));
+		show(await call("GET", `/api/submissions/${id}?wait_s=${wait}`));
 	}
-} else if (cmd === "watch") {
-	const j = await call("GET", `/api/watch?items=${opt("items", "15")}`);
-	for (const [n, s] of Object.entries<any>(j.status).sort()) console.log(`${n.padEnd(9)} ${s.ok ? "ok       " : "ATTENTION"} last ${s.last.slice(11, 16)}Z next ${s.next.slice(0, 16).replace("T", " ")}Z  ${s.summary}`);
-	if (j.items.length) console.log(`reports (newest first):\n${j.items.map((i: any) => `${i.at.slice(0, 16).replace("T", " ")}Z ${i.duty} ${i.level}: ${i.text}`).join("\n")}`);
-} else if (cmd === "approvals") {
-	const j = await call("GET", "/api/approvals");
-	const line = (p: any) => `${p.id}  ${p.status.padEnd(11)} ${p.summary}${p.status === "pending" ? `  (expires ${p.expires})` : ""}`;
-	console.log(j.pending.length ? `waiting for the owner:\n${j.pending.map(line).join("\n")}` : "nothing waiting for the owner");
-	if (j.recent.length) console.log(`recent:\n${j.recent.map(line).join("\n")}`);
-} else if (cmd === "deny") {
-	const id = args.shift();
-	const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
-	console.log(`${j.plan.id}: ${j.plan.status} (${j.plan.summary})`);
-} else { console.error("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | deny PLAN [reason]"); process.exit(2); }
+	else if (cmd === "entries") {
+		const conv = convName(opt("conv", "ops")), after = count("--after", opt("after", "0")), limit = count("--limit", opt("limit", "50"));
+		const j = await call("GET", `/api/conversations/${conv}/entries?after=${after}&limit=${limit}`);
+		for (const line of formatEntries(j.entries)) out(line);
+	} else if (cmd === "watch") {
+		const j = await call("GET", `/api/watch?items=${count("--items", opt("items", "15"))}`);
+		for (const line of formatWatch(j)) out(line);
+	} else if (cmd === "approvals") {
+		const j = await call("GET", "/api/approvals");
+		for (const line of formatApprovals(j)) out(line);
+	} else if (cmd === "deny") {
+		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
+		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
+		out(oneLine(`${j.plan.id}: ${j.plan.status} (${j.plan.summary})`));
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | deny PLAN [reason]"); process.exit(2); }
+}
+
+// Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).
+// On an older Node import.meta.main is undefined: say so instead of printing nothing with exit 0 (review finding 2).
+if (import.meta.main === undefined) { err("cli.ts needs Node 24.2 or later (import.meta.main)"); process.exit(1); }
+if (import.meta.main) await main(process.argv.slice(2));
