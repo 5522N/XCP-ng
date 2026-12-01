@@ -5,6 +5,10 @@
 import { decide, groupLines, normalise, ollamaJudge, runSweep, type Judged, type Sweep } from "../src/logsweep.ts";
 
 let fails = 0;
+/** The durable runtime (pi-durable 1.7.0, session/cached-storage.js freeze()) hands a duty its checkpoint DEEPLY frozen,
+ *  both when a commit is published and when a record is read back from SQLite. Every state fed back into runSweep()
+ *  here goes through this, so any in-place write into the previous state fails the test as it fails in production. */
+const deepFreeze = <T>(o: T): T => { if (o && typeof o === "object") { for (const v of Object.values(o)) deepFreeze(v); Object.freeze(o); } return o; };
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
 
 // 1. normalise: repeats of one event fold to one template; ids are replaced whole.
@@ -61,13 +65,20 @@ check("runSweep: the summary names what was not swept", /not swept: 1 VM\(s\) \(
 // Same messages an hour later (new timestamps): verdicts come from the cache, and nothing is reported again today.
 const later: Sweep = { ...sweep, sources: [{ ...sweep.sources[0], lines: sweep.sources[0].lines.map((l) => ({ ...l, t: l.t.replace("T21:", "T22:") })) }] };
 asked = 0;
-const r2 = await runSweep(later, r1.state, judge, { model: "m1", alerts: true, now: Date.parse("2026-11-30T22:05:00Z") });
+// E010: the state comes back deep-frozen, as the durable runtime hands it over (the live failure was
+// "Cannot assign to read only property '1' of object '[object Array]'" on a cached verdict's last-used time).
+const frozen1 = deepFreeze(structuredClone(r1.state));
+let r2: Awaited<ReturnType<typeof runSweep>> | undefined;
+try { r2 = await runSweep(later, frozen1, judge, { model: "m1", alerts: true, now: Date.parse("2026-11-30T22:05:00Z") }); } catch (e: any) { check("runSweep: a deep-frozen previous state is never written to", false, String(e?.message ?? e)); process.exit(1); }
+check("runSweep: a deep-frozen previous state is never written to", true);
+check("runSweep: a reused cached verdict gets a new last-used time (in the new state, not the old one)",
+	Object.values(r2.state.verdicts).every(([, at]) => at === "2026-11-30T22:05:00.000Z") && Object.values(frozen1.verdicts).every(([, at]) => at === "2026-11-30T21:05:00.000Z"), JSON.stringify(r2.state.verdicts));
 check("runSweep: cached verdicts are reused (judge not asked)", asked === 0, `asked ${asked}`);
 check("runSweep: a kind already reported today is not reported again", r2.events.filter((e) => e.text.startsWith("log rhel-01")).length === 0, JSON.stringify(r2.events));
 check("runSweep: the VM that came back is reported as readable again", r2.events.some((e) => /journal of win-01 can be read again/.test(e.text)));
 // A different model does not reuse the old model's verdicts.
 asked = 0;
-await runSweep(later, r1.state, judge, { model: "m2", alerts: true, now: Date.parse("2026-11-30T22:05:00Z") });
+await runSweep(later, frozen1, judge, { model: "m2", alerts: true, now: Date.parse("2026-11-30T22:05:00Z") });
 check("runSweep: a model change asks again (cache keyed by model)", asked === 2, `asked ${asked}`);
 // Alerts mode, fresh state: "act" and critical become alerts, "watch" stays info.
 const r3 = await runSweep(sweep, null, judge, { model: "m1", alerts: true, now: Date.parse("2026-11-30T21:05:00Z") });

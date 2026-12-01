@@ -168,7 +168,10 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	for (const g of groups) {
 		if (g.prio <= 2) continue;
 		const c = st.verdicts[cacheKey(g)];
-		if (c) { verdictOf.set(g, c[0]); c[1] = nowIso; } else ask.push(g);
+		// A fresh tuple, never `c[1] = nowIso`: `c` is the very array held in the previous checkpoint, which the durable
+		// runtime hands over deep-frozen, so an in-place write threw "Cannot assign to read only property '1'" and
+		// failed every sweep in which a cached kind of message came back (E010).
+		if (c) { verdictOf.set(g, c[0]); st.verdicts[cacheKey(g)] = [c[0], nowIso]; } else ask.push(g);
 	}
 	const answers = ask.length ? await judge(ask) : [];
 	ask.forEach((g, i) => {
