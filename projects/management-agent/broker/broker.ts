@@ -311,7 +311,9 @@ export function lockSetPid(holder: string, pid: number, dir = LOCK_DIR): boolean
 	try {
 		const info: LockInfo = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8"));
 		if (info.holder !== holder) return false;
+		const before = statSync(dir); // REVIEW-3: the rename inside writeOwner moves the mtime the 6 h rule reads; put it back
 		writeOwner(dir, { ...info, pid });
+		utimesSync(dir, before.atime, before.mtime);
 		return true;
 	} catch { return false; }
 }
@@ -1199,6 +1201,13 @@ async function selftest(): Promise<number> {
 		rmSync(asideB, { recursive: true, force: true });
 		check("REVIEW-2: a failed owner-record write is a lost race, and the caller removes only its own lock", !r1.ok && r1.reason === "lost a race for a stale lock" && !r1Left
 			&& !r2.ok && r2.reason === "lost a race for a stale lock" && r2Kept, `${r1.reason}, ${r1Left ? "lock left" : "lock removed"}; ${r2.reason}`);
+		rmSync(ld, { recursive: true, force: true });
+		// REVIEW-3: handing the lock to a job's pid must not restart the 6 h age clock (the record rename changes the
+		// directory's mtime; the in-place write before did not).
+		lockAcquire("selftest-i", "test", ld, pl, () => "");
+		const aged = new Date(Date.now() - 7 * 3600_000); utimesSync(ld, aged, aged);
+		lockSetPid("selftest-i", process.pid, ld);
+		check("REVIEW-3: handing the lock to a pid keeps its age", lockStatus(ld, pl, () => "").stale === true);
 		rmSync(ld, { recursive: true, force: true });
 	}
 	mkdirSync(pl);
