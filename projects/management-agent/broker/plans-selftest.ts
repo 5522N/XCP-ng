@@ -460,5 +460,21 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("REVIEW-5: a VM contained during the LOG.md write is not started (409, denied, lock released, no XO call)", exs === "error 409" && pp.get(p.id).status === "denied" && w.xo.length === 0 && w.lock === undefined,
 				`execute=${exs} final=${pp.get(p.id).status} xo=${w.xo.length}`);
 		}
+		// REVIEW-6 (F08): sandbox-op.sh is told allow-contained for a destroy only when the owner approved a destroy that
+		// was proposed while the sandbox was contained (its summary says so), never for one approved before.
+		{
+			const { pp, signFor, contain, waitJob } = world(root, "rv6");
+			const d1 = await pp.create({ verb: "sandbox_destroy", args: { name: "sbx-a" }, as_owner: "alpha", key: "rv6-1" });
+			await pp.approve(d1.id, signFor(d1.id));
+			contain("sbx-a");
+			await pp.execute(d1.id);
+			const r1 = JSON.stringify((await waitJob(d1.id)).result);
+			const d2 = await pp.create({ verb: "sandbox_destroy", args: { name: "sbx-a" }, as_owner: "alpha", key: "rv6-2" });
+			await pp.approve(d2.id, signFor(d2.id));
+			await pp.execute(d2.id);
+			const r2 = JSON.stringify((await waitJob(d2.id)).result);
+			check("REVIEW-6: a destroy approved before the containment is not told allow-contained", /no-4th/.test(r1), r1);
+			check("REVIEW-6: a destroy proposed while contained says so in its summary and, owner-approved, is told allow-contained", /CONTAINED/.test(d2.summary) && /allow-contained/.test(r2), `${d2.summary} | ${r2}`);
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

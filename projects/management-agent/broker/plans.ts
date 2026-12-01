@@ -303,7 +303,7 @@ export function createPlans(d: Deps) {
 				// A contained sandbox: a reset would wipe the evidence, so it needs the owner's Touch ID (never policy).
 				const contained = vm.tags.includes("contained");
 				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, by: me, ip: vm.ip, ...(contained ? { contained: true } : {}) },
-					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} (owner ${owner})${by} to its "clean" snapshot (everything since is lost)${contained ? " — it is CONTAINED: the reset wipes the evidence, so it needs the owner" : ""}` : `DESTROY sandbox ${vm.name} (owner ${owner})${by}: delete the VM, its disks and snapshots` };
+					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} (owner ${owner})${by} to its "clean" snapshot (everything since is lost)${contained ? " — it is CONTAINED: the reset wipes the evidence, so it needs the owner" : ""}` : `DESTROY sandbox ${vm.name} (owner ${owner})${by}: delete the VM, its disks and snapshots${contained ? " — it is CONTAINED: destroying it also destroys the evidence" : ""}` };
 			}
 			default: throw bad(`unknown verb ${verb}`);
 		}
@@ -530,9 +530,11 @@ export function createPlans(d: Deps) {
 				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "sandbox", r.owner]); save(p); return p;
 				// sandbox-op.sh refuses a contained VM on dom0 unless told "allow-contained" (4th argument; package host-vm,
 				// 2026-12-01; an older script ignores it). It is passed only for what the owner approved with Touch ID: a
-				// reset proposed while contained, and a destroy. Never for a policy approval.
+				// reset or a destroy proposed while contained. Never for a policy approval.
 				case "sandbox_reset": startJob(p, "sandbox-op.sh", ["reset", r.vm, r.owner, ...(r.contained && !approvedByPolicy(p) ? ["allow-contained"] : [])]); save(p); return p;
-				case "sandbox_destroy": startJob(p, "sandbox-op.sh", ["destroy", r.vm, r.owner, ...(!approvedByPolicy(p) ? ["allow-contained"] : [])]); save(p); return p;
+				// A destroy only when proposed while contained (its summary says so) and approved by the owner (REVIEW-6): a destroy
+				// approved before a containment then fails closed on dom0 and has to be proposed again, knowingly.
+				case "sandbox_destroy": startJob(p, "sandbox-op.sh", ["destroy", r.vm, r.owner, ...(r.contained && !approvedByPolicy(p) ? ["allow-contained"] : [])]); save(p); return p;
 				// Phase 8b runbooks (autopilot): scripts/runbook.sh does the work and verifies it.
 				case "rb_start": startJob(p, "runbook.sh", ["start", r.vm, String(r.probe)]); save(p); return p;
 				case "rb_reboot": startJob(p, "runbook.sh", ["reboot", r.vm, String(r.probe)]); save(p); return p;
