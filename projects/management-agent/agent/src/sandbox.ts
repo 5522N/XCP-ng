@@ -45,8 +45,11 @@ const ONESHOT_MAX = 262_144;
  *  Every other call is a one-shot: `exec` keeps ssh on this PID (so pi-env's timer, which sends SIGTERM, reaches ssh
  *  itself), stdin is left alone (the upload feeds the daemon through it), and stdout and stderr each pass through a
  *  filter that forwards the first ONESHOT_MAX bytes (the head of stderr, where ssh's host-key messages are) and, if
- *  anything more arrives, stops ssh ($$ inside a process substitution names the shell, which is ssh after the exec),
- *  so an overflowing call fails instead of handing back a cut answer as complete. Needs bash (Debian: always there). */
+ *  anything more arrives while ssh is still running, stops ssh ($$ inside a process substitution names the shell, which
+ *  is ssh after the exec), so such a call fails. An overflow that still fits in the pipe after ssh has already exited
+ *  (up to about one pipe buffer, 64 KiB on Linux) cannot be stopped any more: it comes back cut to ONESHOT_MAX bytes with
+ *  ssh's own exit code. Memory stays bounded either way, and a cut answer harms only the sandbox that sent it (a cut
+ *  hash check reads "missing" and the daemon is uploaded again). Needs bash (Debian: always there). */
 const SSH_WRAPPER = [
 	"#!/bin/bash",
 	"# ssh-capped: written by the management agent at every start (src/sandbox.ts); changes here are overwritten.",
