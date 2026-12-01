@@ -8,11 +8,21 @@
 #
 # The lock is the directory ~/.local/share/vmh000-xcpng/ops.lock with owner.json {holder, op, pid, since}.
 # This script holds it under ITS OWN pid for as long as the command runs, then releases it (also on
-# Ctrl-C). A lock whose holder process is gone, or older than 6 h, is stale and is taken over, as the broker
-# does. The monthly patch run's patch.lock counts as held while that run is alive (scripts/patch-lock.sh; a dead
+# Ctrl-C). The rule, the same as the broker's (broker.ts lockStatus/lockAcquire; keep the two identical):
+#   - a lock WITHOUT a readable owner.json is HELD while the directory is younger than 6 h (its owner is between
+#     mkdir and writing the record, or was killed there), and stale after that;
+#   - a lock WITH an owner record is stale when its pid is no longer alive, or when it is older than 6 h;
+#   - a stale lock is renamed aside to a unique name, checked to be still the very directory that was judged
+#     (same inode, same owner.json content), removed, and only then made again with mkdir; if another process
+#     took it in between, it is put back (or left aside when the name is taken again) and nothing is run;
+#   - owner.json is written to a temporary name inside the lock directory and renamed, so a reader never sees half
+#     a record.
+# Before 2026-12-01 a lock without owner.json was taken over at once, so a second wrapper started in the few
+# milliseconds between the first one's mkdir and its owner.json ran its command at the same time (review item E042). The monthly patch run's patch.lock counts as held while that run is alive (scripts/patch-lock.sh; a dead
 # run's leftover lock does not count): the command does not start then, and patch.lock is checked again after
 # taking ops.lock (set, then check), as the broker does.
-# Exit: the command's exit code; 75 if the lock is held by someone else (nothing was run).
+# Exit: the command's exit code; 75 if the lock is held by someone else (nothing was run); 143/129/130 when a
+# TERM/HUP/INT arrived (the lock is released only after the command has ended).
 set -u
 op=${1:?usage: with-ops-lock.sh "<what>" -- <command...>}; shift
 [[ ${1:-} == -- ]] && shift
@@ -21,20 +31,62 @@ S=~/.local/share/vmh000-xcpng; L=$S/ops.lock; P=$S/patch.lock
 mkdir -p $S
 source ${0:A:h}/patch-lock.sh
 holder="claude-code:$$"
+# Signals (review item E136): a stop signal only sets a flag. zsh may run a trap while the command it waits for is still
+# going, and an untrapped HUP ended this shell at once (its EXIT trap released the lock) while the command carried on
+# changing the host: tested 2026-12-01. So the lock stays until the command has ended, and the wrapper then exits
+# with the signal's code. A signal that arrives before the command starts stops it from starting. Ctrl-C reaches the
+# command itself too (same process group), so it still stops at once. The command is not killed on TERM/HUP: a half-
+# done host change is worse than one that finishes; stop the command itself if it must end now.
+sig=0
+trap 'sig=143' TERM; trap 'sig=129' HUP; trap 'sig=130' INT
 patch_lock_held $P && { echo "ops lock: the monthly patch run is in progress; nothing was run"; exit 75; }
+zmodload -F zsh/stat b:zstat                      # zstat +inode: the identity of a lock directory
+# older6h <dir>: true when the directory was last changed more than 6 h ago (a missing directory is not old).
+older6h() { [[ -n $(find $1 -maxdepth 0 -mmin +360 2>/dev/null) ]]; }
+# ops_lock_stale <lock dir>: exit 0 = stale (may be taken over), 1 = held. Changes nothing. The rule is in the header.
+ops_lock_stale() {
+  local d=$1 opid
+  # A record counts only when it is JSON with a positive whole-number pid (a JSON integer, not a string, a fraction or
+  # a boolean); anything else is "no readable record", exactly as the broker reads it.
+  opid=$(/usr/bin/python3 -I -c 'import json,sys; p=json.load(open(sys.argv[1])).get("pid"); print(p if type(p) is int and p > 0 else "")' $d/owner.json 2>/dev/null)
+  if [[ $opid != <1-> ]]; then older6h $d; return; fi          # no readable owner record: held for 6 h
+  kill -0 $opid 2>/dev/null || return 0                         # its holder is gone
+  older6h $d                                                    # alive, but older than 6 h
+}
 if ! mkdir $L 2>/dev/null; then
-  opid=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' $L/owner.json 2>/dev/null)
+  # Read what is judged FIRST (identity and record), so the takeover below can tell whether it is still that lock.
+  ino0=$(zstat +inode $L 2>/dev/null); seen=$(cat $L/owner.json 2>/dev/null)
   who=$(/usr/bin/python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["holder"], "for", d["op"], "since", d["since"])' $L/owner.json 2>/dev/null)
-  if [[ -n $opid ]] && kill -0 $opid 2>/dev/null && [[ -z $(find $L -maxdepth 0 -mmin +360 2>/dev/null) ]]; then
-    echo "ops lock held by ${who:-unknown}; nothing was run"; exit 75
+  if [[ -n $ino0 ]]; then
+    ops_lock_stale $L || { echo "ops lock held by ${who:-a holder still writing its record}; nothing was run"; exit 75; }
+    echo "ops lock: taking over a stale lock (${who:-no owner record})"
+    aside=$L.stale-$$-$RANDOM                       # the same naming as the broker
+    [[ -e $aside ]] && { echo "ops lock: $aside is in the way; nothing was run"; exit 75; }
+    command mv $L $aside 2>/dev/null || { echo "ops lock: lost a race; nothing was run"; exit 75; }
+    if [[ $(zstat +inode $aside 2>/dev/null) != $ino0 || $(cat $aside/owner.json 2>/dev/null) != $seen ]]; then
+      # Another process took the lock between the judgement and the rename: give it back. If the name was taken
+      # again in the meantime, leave the copy aside (never delete a live holder's record) and run nothing.
+      [[ -e $L ]] || command mv $aside $L 2>/dev/null
+      echo "ops lock: taken by someone else meanwhile; nothing was run"; exit 75
+    fi
+    command rm -rf $aside
   fi
-  echo "ops lock: taking over a stale lock (${who:-no owner record})"
-  rm -rf $L; mkdir $L 2>/dev/null || { echo "ops lock: lost a race; nothing was run"; exit 75; }
+  mkdir $L 2>/dev/null || { echo "ops lock: lost a race; nothing was run"; exit 75; }
 fi
-/usr/bin/python3 -I -c 'import json,sys,datetime; json.dump({"holder":sys.argv[1],"op":sys.argv[2],"pid":int(sys.argv[3]),"since":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}, open(sys.argv[4],"w"))' $holder "$op" $$ $L/owner.json
+# The record goes in under a temporary name and is renamed, so nobody ever reads half of it. If it cannot be
+# written, the directory we just made is removed again: a lock without a record would block everyone for 6 h.
+tmpown=$L/.owner.json.tmp-$$-$RANDOM             # the same naming as the broker
+if ! /usr/bin/python3 -I -c 'import json,sys,datetime; json.dump({"holder":sys.argv[1],"op":sys.argv[2],"pid":int(sys.argv[3]),"since":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}, open(sys.argv[4],"w"))' $holder "$op" $$ $tmpown ||
+   ! command mv -f $tmpown $L/owner.json; then
+  command rm -rf $L; echo "ops lock: could not write the owner record; nothing was run"; exit 75
+fi
 # Release only our own lock (the holder name carries our pid).
 release() { /usr/bin/python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["holder"]==sys.argv[2] else 1)' $L/owner.json $holder 2>/dev/null && rm -rf $L; }
-trap release EXIT INT TERM
+trap release EXIT                                 # at the top level on purpose: in a function it would fire on return
 patch_lock_held $P && { echo "ops lock: the monthly patch run started at the same moment; nothing was run"; exit 75; }
+(( sig )) && { echo "ops lock: stopped by a signal before the command started; nothing was run"; exit $sig; }
 echo "ops lock taken ($holder): $op"
 "$@"
+rc=$?
+(( sig )) && exit $sig                            # the command has ended; EXIT releases the lock now
+exit $rc

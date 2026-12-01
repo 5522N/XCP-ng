@@ -34,7 +34,9 @@ log() { echo "$(date +%T) $vmname: $*"; }
 die() { echo "PATCH_FAILED $vmname: $*"; exit 1; }
 xo() { zsh $here/xo-api.sh "$@"; }
 
-vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,tags,power_state&filter=name_label:$vmname" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
+# All VMs are listed and the name is matched by jq alone: put raw into the URL filter, a name with spaces, brackets or
+# & (restored VMs carry "(…)" and spaces) broke the curl request or cut the query short (review item E117).
+vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,tags,power_state" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]')
 [[ $(jq length <<< $vm) == 1 ]] || die "expected exactly one VM called $vmname in XO"
 uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< $vm)
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
@@ -45,6 +47,7 @@ G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o UserKnownHostsF
 S() { $G "sudo -n sh -c $(printf %q "$1")"; }   # run as root on the guest (sudo is a no-op for root)
 
 id=$(S '. /etc/os-release; echo $ID') || die "SSH to $user@$ip failed"
+# The supported distributions. patch-monthly.sh selects its targets with the same list (linux_distros there): change both.
 case $id in rocky|rhel|almalinux) fam=dnf ;; arch) fam=pacman ;; *) die "unsupported distribution '$id'" ;; esac
 arc=0; S 'command -v azcmagent' >/dev/null 2>&1 && arc=1
 log "before: $(S '. /etc/os-release; echo $PRETTY_NAME') kernel $(S 'uname -r')$( ((arc)) && echo ", Arc $(S 'azcmagent show 2>/dev/null' | awk -F': *' '/Agent Status/{print $2}')")"
@@ -52,12 +55,31 @@ log "before: $(S '. /etc/os-release; echo $PRETTY_NAME') kernel $(S 'uname -r')$
 # Arch news gate: items published since the last full upgrade may need a manual step first.
 if [[ $fam == pacman ]]; then
   last=$(S "grep -E 'starting full system upgrade' /var/log/pacman.log | tail -1 | sed -E 's/^\[([^]]+)\].*/\1/'")
-  [[ -n $last ]] || last=$(S "stat -c %w / 2>/dev/null | cut -c1-19")   # never upgraded: since install
+  [[ -n $last ]] || last=$(S "stat -c %w / 2>/dev/null")   # never upgraded: since install (birth time, with its offset)
+  # The time is read WITH its UTC offset (pacman.log writes "2026-12-01T10:00:00+0200"; stat "… 10:00:00.123 +0200"); it
+  # used to be cut to 19 characters and taken as UTC, so on a guest whose clock is not UTC news within the offset was
+  # missed or shown twice. A time without an offset (the old pacman.log format) is still taken as UTC. When there is no
+  # usable time at all (no upgrade logged and no birth time: stat prints "-"), every item in the feed counts as new,
+  # so the run stops for --news-read instead of dying with "could not read the feed" (review item E118).
+  if [[ ! $last =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}' ]]; then
+    log "time of the last upgrade unknown ('$last'): every item in the news feed counts as new"; last=
+  fi
   news=$(curl -fsSL --max-time 20 https://archlinux.org/feeds/news/ | python3 -I -c '
-import sys, email.utils, datetime, xml.etree.ElementTree as ET
-since = datetime.datetime.fromisoformat(sys.argv[1].replace("T", " ")[:19]).replace(tzinfo=datetime.timezone.utc)
+import re, sys, email.utils, datetime, xml.etree.ElementTree as ET
+utc = datetime.timezone.utc
+m = re.match(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(Z|[+-]\d{2}:?\d{2})?$", sys.argv[1].strip())
+if m:
+    y, mo, dd, hh, mi, ss, tz = m.groups()
+    off = datetime.timedelta(0)
+    if tz and tz != "Z":
+        t = tz.replace(":", "")
+        off = datetime.timedelta(hours=int(t[1:3]), minutes=int(t[3:5])) * (1 if t[0] == "+" else -1)
+    since = datetime.datetime(int(y), int(mo), int(dd), int(hh), int(mi), int(ss or 0), tzinfo=datetime.timezone(off))
+else:
+    since = datetime.datetime(1970, 1, 1, tzinfo=utc)   # unknown: every item counts as new
 for it in ET.parse(sys.stdin).getroot().iter("item"):
     d = email.utils.parsedate_to_datetime(it.findtext("pubDate"))
+    if d.tzinfo is None: d = d.replace(tzinfo=utc)
     if d > since: print(d.date(), it.findtext("title"), it.findtext("link"))' "$last") || die "could not read the Arch news feed"
   if [[ -n $news ]]; then
     log "Arch news since the last upgrade ($last):"; print -r -- "$news" | sed 's/^/    /'
@@ -87,10 +109,16 @@ log "snapshot '$snapname' $snapid"
 
 boot0=$(S 'cat /proc/sys/kernel/random/boot_id')
 if [[ $fam == dnf ]]; then
-  S 'dnf -y -q upgrade --refresh' > /dev/null 2>&1 || die "dnf upgrade failed (snapshot $snapid kept)"
+  # On failure the last lines of dnf's own output go into the log (the monthly log keeps all of this script's output),
+  # so a failed upgrade says why; they used to be thrown away (review item E118).
+  upout=$(S 'dnf -y -q upgrade --refresh' 2>&1) || { print -r -- "$upout" | tail -n 20 | sed 's/^/    /'; die "dnf upgrade failed (snapshot $snapid kept)"; }
+  # needs-restarting -r: 0 = no reboot needed, 1 = reboot needed. Anything else (255 = ssh failed, a missing plugin, a
+  # dnf error) is NOT taken for "reboot needed" any more: the run stops and says so, snapshot kept (review item E118).
   S 'dnf -q needs-restarting -r >/dev/null 2>&1'; need=$?
+  (( need == 0 || need == 1 )) || die "could not tell whether a reboot is needed (dnf needs-restarting exit $need) (snapshot $snapid kept)"
 else
-  S 'pacman -Sy --needed --noconfirm archlinux-keyring >/dev/null && pacman -Su --noconfirm >/dev/null' || die "pacman upgrade failed (snapshot $snapid kept)"
+  upout=$(S 'pacman -Sy --needed --noconfirm archlinux-keyring >/dev/null && pacman -Su --noconfirm >/dev/null' 2>&1) ||
+    { print -r -- "$upout" | tail -n 20 | sed 's/^/    /'; die "pacman upgrade failed (snapshot $snapid kept)"; }
   # Reboot when the installed kernel's modules directory is not the running kernel's.
   S '[ -d /usr/lib/modules/$(uname -r) ]'; need=$?
   pacnew=$(S 'find /etc -name "*.pacnew" 2>/dev/null')
@@ -122,7 +150,8 @@ fi
 [[ $(S 'systemctl is-active xe-linux-distribution') == active ]] || fails+="guest agent not active"
 if [[ $fam == dnf ]]; then
   S 'dnf -q check-update >/dev/null 2>&1' || fails+="updates still pending after the run"
-  S 'dnf -q needs-restarting -r >/dev/null 2>&1' || fails+="still needs a restart"
+  S 'dnf -q needs-restarting -r >/dev/null 2>&1'; nr=$?          # 0 no, 1 yes, anything else: could not tell (E118)
+  case $nr in 0) ;; 1) fails+="still needs a restart" ;; *) fails+="could not tell whether a restart is still needed (dnf needs-restarting exit $nr)" ;; esac
 else
   [[ -z $(S 'pacman -Qu 2>/dev/null') ]] || fails+="updates still pending after the run"
   S '[ -d /usr/lib/modules/$(uname -r) ]' || fails+="running kernel is not the installed one"

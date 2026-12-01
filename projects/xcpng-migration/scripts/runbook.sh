@@ -22,7 +22,14 @@ die() { echo "RUNBOOK_FAILED $rb ${2:-}: $1"; exit 1; }
 # success (xe vm-start prints nothing) would otherwise look like a failure.
 xe1() { local o rc; o=$("${DOM0[@]}" "$@" 2>&1); rc=$?; print -r -- "$o" | grep -v '^\*\*'; return $rc; }
 vmuuid() { local u; u=$(xe1 "xe vm-list name-label=${(qq)1} is-a-snapshot=false is-control-domain=false --minimal"); [[ -n $u && $u != *,* ]] || return 1; print -r -- $u; }
-vmip() { xe1 "xe vm-param-get uuid=$1 param-name=networks" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}'; }
+# vmip <uuid>: the VM's IPv4 address as its guest agent reports it in "networks" ("0/ip: a; 0/ipv4/0: a; 1/ipv4/0: b;
+# 0/ipv6/0: …"): device 0's first address when it has one, otherwise the first IPv4 address on any device. Only
+# "0/ipv4/0" used to be read (and "10/ipv4/0" matched it too), so a VM reporting its address on another device was never
+# found and the wait ran out with "no answer" although the VM was up (review item E128).
+vmip() { xe1 "xe vm-param-get uuid=$1 param-name=networks" | tr ';' '\n' | awk -F': ' '
+  { k = $1; gsub(/^ +| +$/, "", k); v = $2; gsub(/^ +| +$/, "", v) }
+  k ~ /^[0-9]+\/ipv4\/[0-9]+$/ && v ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ { if (k == "0/ipv4/0") { print v; found = 1; exit } if (first == "") first = v }
+  END { if (!found && first != "") print first }'; }
 # Wait until the VM reports an address and <port> answers there (LAN clients can be slow: 3 s, retried).
 wait_probe() { local u=$1 port=$2 ip
   for i in {1..60}; do
@@ -44,10 +51,42 @@ case $rb in
       log "$vm started"
     else
       [[ $st == running ]] || die "power state is $st, not running" $vm
-      # Clean first (the guest agent shuts down properly); forced only if the clean reboot fails or hangs.
-      if ! "${DOM0[@]}" "timeout 300 xe vm-clean-reboot uuid=$u" >/dev/null 2>&1; then
-        log "clean reboot failed or hung: forcing"
-        xe1 "xe vm-reboot uuid=$u force=true" || die "forced reboot failed" $vm
+      # Clean first (the guest agent shuts down properly); forced only when the clean reboot really failed. Review item
+      # E129: the 5-minute limit only kills the xe client, not XAPI's task, so a guest that was simply slow to shut down
+      # (a Windows guest finishing updates) used to get a forced reboot over a clean one still running, and an ssh
+      # failure counted as a failed clean reboot. Now:
+      #   exit 0         -> done;
+      #   exit 255 (ssh) -> dom0 did not answer: nothing is forced, the runbook fails;
+      #   exit 124 (time-out) -> wait up to 15 min more while the VM still has an operation in progress; if it still
+      #                     has one, fail without forcing; if its state cannot be read, fail without forcing;
+      #   then (any non-zero exit) -> a new start-time means the clean reboot did happen: not forced; the same
+      #                     start-time means it failed: forced, as before.
+      t0=$(xe1 "xe vm-param-get uuid=$u param-name=start-time"); t0rc=$?
+      "${DOM0[@]}" "timeout 300 xe vm-clean-reboot uuid=$u" >/dev/null 2>&1; crc=$?
+      if (( crc == 255 )); then
+        die "dom0 did not answer over ssh during the clean reboot: not forcing" $vm
+      elif (( crc != 0 )); then
+        if (( crc == 124 )); then
+          log "clean reboot not finished after 5 min: waiting up to 15 min more while it is in progress"
+          for i in {1..90}; do
+            ops=$(xe1 "xe vm-param-get uuid=$u param-name=current-operations") || die "could not read the VM's current operations after the time-out: not forcing" $vm
+            [[ -n ${ops//[[:space:]]/} ]] || break
+            sleep 10
+          done
+          [[ -n ${ops//[[:space:]]/} ]] && die "the clean reboot is still in progress after 20 min: not forcing a reboot over it" $vm
+        fi
+        t1=$(xe1 "xe vm-param-get uuid=$u param-name=start-time"); t1rc=$?
+        # After a time-out the clean reboot may well have happened: without both start times there is no telling,
+        # so nothing is forced (review 2). A clean reboot refused at once (other exits) still falls through to force.
+        if (( crc == 124 )) && { (( t0rc || t1rc )) || [[ -z $t0 || -z $t1 ]]; }; then
+          die "could not read the VM's start time after the time-out: not forcing" $vm
+        fi
+        if [[ -n $t0 && -n $t1 && $t1 != $t0 ]]; then
+          log "the clean reboot completed (exit $crc, new start time $t1)"
+        else
+          log "clean reboot failed (exit $crc): forcing"
+          xe1 "xe vm-reboot uuid=$u force=true" || die "forced reboot failed" $vm
+        fi
       fi
       log "$vm rebooted"
     fi
