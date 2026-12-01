@@ -174,9 +174,11 @@ export function windowsSshArgs(ip: string, home: string): string[] {
  *  use), or null when the inventory has no script for it. */
 export function familyOf(distro: string | null): "dnf" | "pacman" | "apt" | null {
 	const d = (distro ?? "").toLowerCase();
-	if (/^(rocky|rhel|almalinux|centos|fedora|ol)$/.test(d)) return "dnf";
+	// Only the distributions the scripts were written for (the contract's list; dnf 4, Debian's apt). Others (Fedora's
+	// dnf5, Ubuntu) are skipped with their name until a script is checked on them.
+	if (/^(rocky|rhel|almalinux)$/.test(d)) return "dnf";
 	if (d === "arch") return "pacman";
-	if (/^(debian|ubuntu)$/.test(d)) return "apt";
+	if (d === "debian") return "apt";
 	return null;
 }
 export function scriptFor(f: Family): string {
@@ -187,8 +189,8 @@ export function scriptFor(f: Family): string {
 // Pure parsers. `clean(s, n)` makes one guest string safe to keep: scrubbed, control characters made visible, at most
 // n characters. The default only does the printable part (for the self-test); the broker passes its scrubber.
 // ---------------------------------------------------------------------------------------------------
-export type Clean = (s: string, n: number) => string;
-export const plainClean: Clean = (s, n) => String(s).replace(/\s+/g, " ").replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`).trim().slice(0, n);
+export type Clean = (s: string, n: number, side?: "head" | "tail") => string;
+export const plainClean: Clean = (s, n, side = "head") => { const t = String(s).replace(/\s+/g, " ").replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`).trim(); return side === "tail" ? t.slice(-n) : t.slice(0, n); };
 
 /** Split a script's output into its sections ("== name" or "== name value" header lines). The first section of a name
  *  wins (a guest that prints a header twice does not get to replace an earlier one). The header's value (as in
@@ -582,7 +584,7 @@ export function activityFrom(vm: string, plans: any[], entries: { day: string | 
 		.map((p) => ({ id: String(p.id ?? ""), verb: String(p.verb ?? ""), status: String(p.status ?? ""), summary: clean(String(p.summary ?? ""), 400),
 			created: String(p.created ?? ""), finished: typeof p.job?.finished === "string" ? p.job.finished : null }));
 	const log: { day: string | null; text: string }[] = [];
-	for (let i = entries.length - 1; i >= 0 && log.length < 10; i--) if (namesVm(entries[i].text, vm)) log.push({ day: entries[i].day, text: entries[i].text.slice(0, 2000) });
+	for (let i = entries.length - 1; i >= 0 && log.length < 10; i--) if (namesVm(entries[i].text, vm)) log.push({ day: entries[i].day, text: clean(entries[i].text, 2000) });
 	return { vm, plans: mine, log };
 }
 
@@ -611,7 +613,8 @@ export function entryFromRead(vm: InvVmInfo, policy: InventoryVm["policy"], at: 
 	const e = emptyEntry(vm, policy, at);
 	e.stale = false;
 	if (r.code === 255 || (r.code !== 0 && !r.out.trim())) {
-		return { entry: { ...e, status: "unreachable", detail: `could not reach ${vm.name} over SSH: ${clean(r.err.trim().slice(-400), 200)}` } };
+		// The tail of ssh's standard error (where its reason is), scrubbed before it is cut (a secret across the cut).
+		return { entry: { ...e, status: "unreachable", detail: `could not reach ${vm.name} over SSH: ${clean(r.err.trim(), 200, "tail")}` } };
 	}
 	let p: Parsed;
 	try { p = e.kind === "windows" ? parseWindows(r.out, clean, now) : parseLinux(r.out, clean, now); }
@@ -620,6 +623,10 @@ export function entryFromRead(vm: InvVmInfo, policy: InventoryVm["policy"], at: 
 		return { entry: { ...e, status: "failed", detail: `could not parse the guest's inventory output (${kind})` } };
 	}
 	if (!p.patch.manager) return { entry: { ...e, status: "failed", detail: "the inventory script did not run (no manager section)" } };
+	// A read with no system data at all (no OS name, kernel or build: the script's first sections) did not really run
+	// (PowerShell could not define its helper, a shell that printed only the header): "failed", so it never replaces
+	// the last good collection as if it were one.
+	if (!p.os.pretty && !p.os.kernel_running && !p.os.build) return { entry: { ...e, status: "failed", detail: clean(["the inventory script printed no system data", ...p.notes].join("; "), 400) } };
 	const cut = r.incomplete ? `read cut off by the ${r.incomplete}` : !p.complete ? "the script's end marker is missing (output cut short)" : "";
 	const entry: InventoryVm = { ...e, status: cut ? "incomplete" : "ok", os: p.os, patch: { ...p.patch, monthly: e.patch.monthly },
 		uptime_s: p.uptime_s, load: p.load, memory: p.memory, disks: p.disks, processes: p.processes, units: { failed: p.failed, watched: [] }, ports: p.ports,

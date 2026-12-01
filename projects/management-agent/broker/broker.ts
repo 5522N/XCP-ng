@@ -894,7 +894,7 @@ function autopilotDeps() {
 let inventory: ReturnType<typeof createInventory> | undefined;
 /** One guest string made safe to keep and return: scrubbed (exact Keychain values and secret shapes), control characters
  *  and line breaks written visibly, at most n characters. */
-const cleanGuest = (t: string, n: number) => printable(scrubCut(String(t), n, "head")).slice(0, n);
+const cleanGuest = (t: string, n: number, side: "head" | "tail" = "head") => { const c = printable(scrubCut(String(t), n, side)); return side === "tail" ? c.slice(-n) : c.slice(0, n); };
 /** The latest monthly patch log (logs/patch-YYYY-MM.log), or null when there is none yet. */
 function latestPatchLog(): { name: string; text: string } | null {
 	const latest = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort().at(-1);
@@ -925,7 +925,8 @@ async function vmActivity(name: string) {
 	const vm = await vmByName(name);
 	const file = process.env.BROKER_LOG_FILE ?? join(PROJECT, "LOG.md");
 	const entries = existsSync(file) ? recentEntries(readFileSync(file, "utf8"), Number.MAX_SAFE_INTEGER) : [];
-	return activityFrom(vm.name, planRecords(), entries, (t, n) => scrubCut(t, n, "head"));
+	// Scrubbed and cut (cut-then-scrub, F05); line breaks kept: a LOG.md entry may span lines.
+	return activityFrom(vm.name, planRecords(), entries, (t, n, side) => scrubCut(t, n, side ?? "head"));
 }
 /** The read-only script the guard's gateway fetch runs on agent-gw (bash -s), for events since `since` (epoch s;
  *  a number the guard keeps, never text from elsewhere). Three parts, all read-only:
@@ -1271,7 +1272,9 @@ async function selftest(): Promise<number> {
 	// FAKE (nothing reaches a guest), the plan records are none (the live plans folder is not read) and the state folder
 	// is the scratch one, so a collection here never touches the live latest.json.
 	inventory = createInventory({ ...inventoryDeps(join(dir, "state")), plans: () => [],
-		read: async () => { await new Promise((r) => setTimeout(r, 200)); return { code: 0, out: "== manager dnf\n== end\n", err: "" }; } });
+		// The fake output carries a planted secret value and control characters in guest-chosen fields: the route check
+		// below proves they are scrubbed before latest.json and before the answer.
+		read: async () => { await new Promise((r) => setTimeout(r, 200)); return { code: 0, out: `== manager dnf\n== os\nLab ${PLANT} OS\u001b[2J\n== kernel\n6.0-test\n== ps_cpu\n 100 root 1.0 1.0 9999 02:46:39 x${PLANT}\u0007\n== end\n`, err: "" }; } });
 	const server = await startServer(token, 0);
 	const port = (server.address() as any).port;
 	const get = async (p: string, tok: string | null = token) => {
@@ -1355,6 +1358,10 @@ async function selftest(): Promise<number> {
 		let ij: any = {}; try { ij = JSON.parse(inv.text); } catch {}
 		check("P9: GET /v1/inventory has the contract's top-level shape and one entry per VM", inv.status === 200 && typeof ij.next_run === "string" && ij.running === false && ij.schedule === "every 6 h, and after each monthly patch run"
 			&& ij.summary && typeof ij.summary.vms === "number" && Array.isArray(ij.vms) && ij.vms.length === ij.summary.vms && typeof ij.generated_at === "string", `HTTP ${inv.status}, ${ij.vms?.length} entries`);
+		const stored = readFileSync(join(dir, "state", "inventory", "latest.json"), "utf8");
+		const planted = (t: string) => t.includes(PLANT) || /\\u001b|\\u0007|\u001b|\u0007/.test(t);
+		check("P9: guest strings are scrubbed (planted secret value) and control characters made visible, in latest.json and in /v1/inventory",
+			!planted(stored) && !planted(inv.text) && stored.includes("REDACTED") && /\\\\x1b/.test(stored) && ij.summary.collected > 0, `stored ${planted(stored) ? "LEAK" : "clean"}, answer ${planted(inv.text) ? "LEAK" : "clean"}, ${ij.summary?.collected} collected`);
 		const vl = await get("/v1/vms");
 		let vj: any[] = []; try { vj = JSON.parse(vl.text); } catch {}
 		check("P9: /v1/vms entries carry kernel, up_since and guest_agent", vj.length > 0 && vj.every((v) => "kernel" in v && "up_since" in v && typeof v.guest_agent === "boolean"));
