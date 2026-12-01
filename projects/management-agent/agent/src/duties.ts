@@ -18,7 +18,7 @@
 // never make a chat conversation busy and a Stop in a chat never reaches them.
 import { defineDoc, defineExtension, defineTask } from "@earendil-works/pi-durable";
 import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
-import { scrubShapes } from "./scrub.ts";
+import { printableLine, scrubShapes } from "./scrub.ts";
 import { ollamaJudge, runSweep } from "./logsweep.ts";
 
 export type FeedItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string };
@@ -34,6 +34,11 @@ export const DutyTasks = defineDoc<{ byDuty: Record<string, number> }>({
 	initial: () => ({ byDuty: {} }), checkpointWhen: () => true,
 } as any);
 const FEED_MAX = 300;
+/** Every feed text and status summary passes through this before the commit: secret shapes redacted, then reduced to
+ *  one printable line (F03). Duty texts carry guest-written strings (journal lines, ssh error tails, a guard finding's
+ *  evidence, a patch failure reason); the operator's CLI prints them raw and joins feed items with newlines, so a raw
+ *  ESC could drive the terminal and an embedded line break could print as a forged feed item. */
+export function feedText(s: string): string { return printableLine(scrubShapes(s)); }
 
 type Event = { level: FeedItem["level"]; text: string };
 type Result = { ok: boolean; summary: string; events: Event[]; state: any };
@@ -244,14 +249,14 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 				}
 				if (!erroring && cp.erroring) res.events.push({ level: "recovered", text: `${duty.title}: checking works again` });
 				const now = Date.now(), next = nextRun(duty, now);
-				const events = res.events.map((e) => ({ ...e, text: scrubShapes(e.text) }));
+				const events = res.events.map((e) => ({ ...e, text: feedText(e.text) }));
 				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level === "alert" ? "alert" : "recovered"}`, e.text);
 				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);
 				await runtime.commit(async (tx: any) => {
 					const f = await tx.doc(Feed);
 					for (const e of events) f.items.push({ at: new Date(now).toISOString(), duty: task.input.duty, ...e });
 					if (f.items.length > FEED_MAX) f.items.splice(0, f.items.length - FEED_MAX);
-					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: scrubShapes(res.summary), next: new Date(next).toISOString() };
+					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: feedText(res.summary), next: new Date(next).toISOString() };
 					return { status: "sleeping", until: next, checkpoint: { phase: "run", state: res.state, erroring } };
 				}, context);
 			},

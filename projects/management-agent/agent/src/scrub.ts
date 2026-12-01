@@ -25,6 +25,15 @@ export function scrubShapes(text: string): string {
 	return t;
 }
 
+/** Text reduced to ONE printable line for the Watch feed and the duty status (F03): every line break and other
+ *  white-space control (CR, LF, tab, VT, FF, NEL, U+2028, U+2029) becomes a space, and every other C0 control, DEL and
+ *  C1 control (ESC, BEL, BS, U+009B ...) is shown as a visible "\xNN" escape. Ordinary spaces are left alone, so
+ *  ordinary texts are unchanged. Why: the operator's CLI prints feed items raw, one per line; guest-written text with a
+ *  raw ESC could drive the terminal, and one with a line break could print as a forged feed item. */
+export function printableLine(s: string): string {
+	return s.replace(/[\t\n\v\f\r\u0085\u2028\u2029]/g, " ").replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+}
+
 /** Extra exact values to redact (the agent's own tokens), registered at start-up. */
 const own: string[] = [];
 export function registerOwnSecret(value: string) { if (value.length >= 8) own.push(value); }

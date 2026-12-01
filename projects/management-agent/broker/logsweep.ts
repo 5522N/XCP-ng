@@ -36,6 +36,16 @@ export function dropGuardLines(vmName: string, lines: JournalLine[]): JournalLin
 	return lines.filter((l) => !(l.unit === "kernel" || l.unit === "") || !/^(IPv4: martian source |ll header: )/.test(l.msg));
 }
 
+/** Guest text made safe to show (F03, ingress half): white space, line breaks included, folds to one space, and every
+ *  other C0 control, DEL and C1 control (ESC, BEL, BS, U+009B, the one-byte CSI ...) is written as a visible "\xNN"
+ *  escape. Journal text from a guest ends up in the Watch feed, the judge's prompt and the operator's terminal (agent
+ *  cli.ts prints it raw), where a raw ESC could move the cursor or erase a line and a line break could forge a feed item.
+ *  Encoded rather than dropped, so the evidence stays readable. Cut AFTER this: a cut can at worst shorten an escape's
+ *  text, never let a raw control through. */
+export function printable(s: string): string {
+	return s.replace(/\s+/g, " ").replace(/[\x00-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`).trim();
+}
+
 /** One journal field as journalctl's JSON gives it: a string, or an array of bytes when the value holds bytes that are
  *  not printable or not valid UTF-8 (decoded leniently). Any other value is returned as it is. Shared by MESSAGE and the
  *  unit fields, so a unit in byte-array form is a name and not a list of numbers (E104). */
@@ -65,8 +75,8 @@ export function parseJournal(out: string): { lines: JournalLine[]; bad: number; 
 		lines.push({
 			t: when.toISOString(),
 			prio: Math.min(Math.max(prio, 0), 7),
-			unit: String(journalText(o?._SYSTEMD_UNIT) ?? journalText(o?.SYSLOG_IDENTIFIER) ?? "").slice(0, 80),
-			msg: msg.replace(/\s+/g, " ").trim().slice(0, SWEEP_MAX_MSG),
+			unit: printable(String(journalText(o?._SYSTEMD_UNIT) ?? journalText(o?.SYSLOG_IDENTIFIER) ?? "")).slice(0, 80),
+			msg: printable(msg).slice(0, SWEEP_MAX_MSG),
 		});
 	}
 	return { lines, bad, truncated };
@@ -93,6 +103,14 @@ export function logsweepSelftest(check: (name: string, ok: boolean, detail?: str
 	// "117,110,..." as the unit name. Both unit fields are decoded the same way as MESSAGE.
 	const bu = parseJournal([rec({ _SYSTEMD_UNIT: [117, 110, 105, 116] }), rec({ _SYSTEMD_UNIT: undefined, SYSLOG_IDENTIFIER: [107, 101, 114, 110, 101, 108] })].join("\n"));
 	check("logsweep: a unit name in byte-array form is decoded, not joined as numbers", bu.lines[0]?.unit === "unit" && bu.lines[1]?.unit === "kernel", JSON.stringify(bu.lines.map((l) => l.unit)));
+	// F03 (ingress): guest text reaches the Watch feed and the operator's terminal. ESC, BEL, BS and C1 controls (here
+	// U+009B, the one-byte CSI), from the string form and from the byte-array form, and a line break in the unit, must
+	// all leave the parser in a visible, encoded form; nothing below 0x20, no DEL, no C1 character.
+	const ctl = /[\x00-\x1f\x7f-\x9f]/;
+	const hostile = parseJournal([rec({ MESSAGE: "a\x1b[1A\x1b[2K\x07\x08b\u009bc", _SYSTEMD_UNIT: "x\n.service" }), rec({ MESSAGE: [27, 91, 50, 74, 104, 27, 93] })].join("\n"));
+	check("logsweep: control characters in a message or unit leave the parser only as visible escapes",
+		hostile.lines.length === 2 && hostile.lines.every((l) => !ctl.test(l.msg) && !ctl.test(l.unit)) && hostile.lines[0].msg.startsWith("a\\x1b[1A") && hostile.lines[0].unit === "x .service",
+		JSON.stringify(hostile.lines));
 	const k = (msg: string) => ({ t: "x", prio: 4, unit: "kernel", msg });
 	const gw = dropGuardLines("agent-gw", [k("IPv4: martian source 192.0.2.1 from 10.99.0.5, on dev enX2"), k("ll header: 00000000: 02 00"), k("EXT4-fs error")]);
 	check("logsweep: agent-gw's martian lines are left to the guard; other kernel lines kept; other VMs untouched",

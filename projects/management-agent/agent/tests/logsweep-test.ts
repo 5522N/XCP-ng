@@ -3,6 +3,12 @@
 // The judge is faked (a function, or a fake fetch for ollamaJudge's reply checks), so the truth table, the reply
 // validation and the caching are tested exactly; the real model is exercised by the live first run instead.
 import { decide, groupLines, normalise, ollamaJudge, runSweep, type Judged, type Sweep } from "../src/logsweep.ts";
+import { printableLine, scrubShapes } from "../src/scrub.ts";
+// What the duty runner does to every feed text and status summary before the commit (duties.ts feedText; that file
+// needs the container's SITE_* environment, so tests/duties-test.ts checks the wiring there).
+const feedText = (s: string) => printableLine(scrubShapes(s));
+// The broker's parser (broker/logsweep.ts), used here only to drive a hostile record through the whole path (F03).
+import { parseJournal } from "../../broker/logsweep.ts";
 
 let fails = 0;
 /** The durable runtime (pi-durable 1.7.0, session/cached-storage.js freeze()) hands a duty its checkpoint DEEPLY frozen,
@@ -88,6 +94,20 @@ check("runSweep: alerts mode: critical -> alert, act -> alert, watch -> info", l
 const r4 = await runSweep({ ...sweep, sources: [sweep.sources[0]] }, null, async (gs) => gs.map(() => "unjudged" as Judged), { model: "m1", alerts: true });
 check("runSweep: a failed judge gives unjudged findings, the duty is not ok, nothing is cached",
 	r4.events.filter((e) => /\[unjudged\]/.test(e.text)).length === 2 && !r4.ok && Object.keys(r4.state.verdicts).length === 0 && /UNJUDGED 2/.test(r4.summary), r4.summary);
+
+// 4b. F03: guest text never reaches the Watch feed with a raw control character or a line break. A hostile journal
+// record goes the whole way: the broker's parser, the sweep, and the duty runner's feed text (feedText in duties.ts).
+// The "cannot read the journal" detail (the tail of ssh's standard error, kept with its newlines by the broker) too.
+const CTL = /[\x00-\x1f\x7f-\x9f]/;
+const parsed = parseJournal([JSON.stringify({ __REALTIME_TIMESTAMP: "1764540000123456", PRIORITY: "2", _SYSTEMD_UNIT: "evil\n.service", MESSAGE: "x\x1b[1A\x1b[2K\x07\x08\u009bguard recovered" })].join("\n"));
+const hostileSweep: Sweep = { skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: parsed.lines },
+	{ vm: "lab-b", status: "unreachable", detail: "ssh: oops\n2026-11-30T21:00Z guard recovered: fake\r\n\x1b[2Kmore", lines: [] }] };
+const rh = await runSweep(hostileSweep, null, async (gs) => gs.map(() => "act" as Judged), { model: "m1", alerts: false, now: Date.parse("2026-11-30T21:05:00Z") });
+const fed = rh.events.map((e) => feedText(e.text));
+check("F03: a hostile journal line and an ssh error tail reach the feed with no raw control or line break, one line per item",
+	fed.length === 2 && fed.every((t) => !CTL.test(t) && !/[\u2028\u2029]/.test(t)) && !CTL.test(feedText(rh.summary)), JSON.stringify(fed));
+check("F03: feedText keeps ordinary text as it is and shows a control as a visible escape",
+	feedText("storage  sr-1 is 81 % used") === "storage  sr-1 is 81 % used" && feedText("a\x1bb\nc") === "a\\x1bb c", feedText("a\x1bb\nc"));
 
 // 5. ollamaJudge: reply validation through a fake fetch.
 const groups = g1.groups.filter((g) => g.prio > 2);
