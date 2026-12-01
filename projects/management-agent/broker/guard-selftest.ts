@@ -360,6 +360,35 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		const un2 = g.status().findings as any[];
 		check("guard F10: a sender unknown to XAPI stays alert only across ticks in act mode", contained.length === 0 && un2.length === 1 && /alert only/.test(un2[0].action), JSON.stringify(un2));
 		gwText = "";
+		// F10 follow-up: a released VM's own storage writes from before its release must not be blamed on another VM.
+		// lab-x fills the SR (G3) and is paused, released while its writes are still inside G3's 5-minute window; lab-y
+		// writes a little all along. No G3 finding may name lab-y.
+		const UXX = "aaaaaaaa-0000-0000-0000-0000000000f1", UYY = "aaaaaaaa-0000-0000-0000-0000000000f2";
+		let xW = 0, yW = 0, srUsed = 100 * 2 ** 30, xState = "contained|paused";
+		const deps3 = {
+			...deps,
+			dom0: async (s: string) => {
+				if (s.includes("vm-list")) return [`VM|${UXX}||lab-x`, `VM|${UYY}||lab-y`].join("\n");
+				if (s.includes("param-name=power-state")) return `C|${UXX}|${xState}\nEND|1\n`;
+				return [`DOM|lab-x 11 2048 2 -b---- 10.0 ${UXX} -`, `DOM|lab-y 12 2048 2 -b---- 10.0 ${UYY} -`,
+					`TOP|lab-x --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 ${xW} 0`, `TOP|lab-y --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 ${yW} 0`,
+					`SR|${srUsed}|${1000 * 2 ** 30}`, "END|1"].join("\n");
+			},
+		};
+		rmSync(join(dir, "guard-state.json")); contained = []; gwText = "";
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		now = (T0 + 6000) * 1000;
+		g = createGuard(deps3);
+		for (let i = 0; i < 3; i++) { xW += 60 * 2 ** 21; yW += 1000; srUsed += 30 * 2 ** 30; now += 30_000; await g.tick(); }
+		const xPaused = contained.includes("lab-x");
+		now += 30_000; yW += 1000; await g.tick();                       // paused: lab-x writes nothing more
+		xState = "|running"; now += 30_000; yW += 1000; await g.tick();  // released
+		const xReleased = !!(g.status().findings as any[]).find((f) => f.vm === "lab-x" && f.released_at);
+		for (let i = 0; i < 6; i++) { yW += 1000; now += 30_000; await g.tick(); }
+		const yF = (g.status().findings as any[]).filter((f) => f.vm === "lab-y");
+		check("guard F10: after a release, the VM's earlier storage writes are not blamed on another VM (G3)", xPaused && xReleased && yF.length === 0 && !contained.includes("lab-y"),
+			JSON.stringify({ xPaused, xReleased, contained, yF: yF.map((f) => [f.rule, f.action]) }));
+		gwText = "";
 		// Compatibility (fix pass 2026-12-01): a state file shaped like the one the live guard writes today loads
 		// unchanged under this code: observed keeps counting (N -> N+1), would-act counts, the gateway cursor and the
 		// findings keep their values and meaning.
