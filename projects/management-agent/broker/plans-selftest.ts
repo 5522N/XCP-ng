@@ -406,5 +406,29 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			w.lookupMs = 0;
 			check("REVIEW-1: a denied reset of a sandbox contained meanwhile is not revived as pending", pp.get(rs.id).status === "denied" && ex2s === "denied", `execute=${ex2s} final=${pp.get(rs.id).status}`);
 		}
+		// REVIEW-2 (F05): when redaction shrinks the cut window, a fragment of a known value split by the cut must not reach
+		// the kept text (the margin alone protects only while the final slice discards it).
+		{
+			const { pp, w, edit } = world(root, "rv2");
+			// jobView (tail side): the kept window starts inside the known value, and a complete 5 KiB key follows it.
+			const v = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "rv2-1" });
+			const KEEPV = 16000 + 4096, keyBlock = BEGIN + "K".repeat(5000) + END;
+			const tailPart = PLANTED.slice(15) + keyBlock + "z".repeat(KEEPV - (PLANTED.length - 15) - keyBlock.length);
+			const vlog = join(w.dir, "plans", `${v.id}.log`);
+			writeFileSync(vlog, "x".repeat(100) + PLANTED.slice(0, 15) + tailPart + "\n");
+			edit(v.id, (j) => { j.status = "failed"; j.job = { pid: 1, started: new Date().toISOString(), log: vlog, exitFile: vlog + ".x" }; });
+			const out = pp.jobView(v.id).output;
+			check("REVIEW-2: jobView never returns the part of a known value that a tail cut split off", !out.includes(PLANTED.slice(15)), out.slice(0, 40));
+			// poll (head side): an END marker with no BEGIN near 4,200 characters, the known value straddling the cut.
+			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "rv2-2" });
+			const pre = "PATCH_FAILED lab-1: " + "K".repeat(4200 - 20) + END;
+			const line = pre + "q".repeat(300 + 4096 - pre.length - 10) + PLANTED + " rest";
+			const log = join(w.dir, "plans", `${p.id}.log`), exitFile = join(w.dir, "plans", `${p.id}.exit`);
+			writeFileSync(log, line + "\n"); writeFileSync(exitFile, "1\n");
+			edit(p.id, (j) => { j.status = "executing"; j.job = { pid: 999999, started: new Date().toISOString(), log, exitFile }; });
+			await pp.poll();
+			const ll = String((pp.get(p.id).result as any)?.last_line);
+			check("REVIEW-2: a job's last line never ends in the part of a known value that a head cut split off", !ll.includes(PLANTED.slice(0, 10)), ll.slice(-40));
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

@@ -83,21 +83,37 @@ const isInternal = (p: { verb: string }) => INTERNAL_VERB_RE.test(p.verb);
 // text, and an END marker with no BEGIN before it is redacted from the start. (The PEM marker is built from parts so
 // this file never holds a literal key header: the workspace's secret-shield hook would rightly refuse it.)
 const CUT_MARGIN = 4096;
+const CUT_EDGE = 2048; // dropped at a cut edge after scrubbing: longer than any known (Keychain) value the broker redacts
 const PEM_KIND = "[A-Z ]{0,40}" + "PRIV" + "ATE KEY-----";
 const PEM_BEGIN = new RegExp(`-----BEGIN ${PEM_KIND}`, "g"), PEM_END = new RegExp(`-----END ${PEM_KIND}`, "g");
 const KEY_CUT = "[REDACTED:private-key]";
 const JOB_VIEW_MAX = 16_000; // characters of job output jobView returns (the agent shows its last 15 lines)
 function firstMatch(re: RegExp, t: string, from = 0): RegExpExecArray | null { re.lastIndex = from; return re.exec(t); }
+/** Cut, scrub, and return at most `keep` characters. When the text WAS cut and the cut edge is still raw text, an edge
+ *  zone of CUT_EDGE characters at the cut is dropped AFTER scrubbing (REVIEW-2): scrub() cannot redact the part of a
+ *  known value that the cut split off (nothing on the far side is left to match), and when redactions shrink the
+ *  window the final slice would reach it. When cutWindow() already redacted across the edge (a key split by the cut),
+ *  the edge holds only its label and nothing is dropped, so that label stays visible. */
+export function scrubCut(text: string, keep: number, side: "head" | "tail", scrub: (s: string) => string): string {
+	const w = cutWindow(text, keep, side);
+	const s = scrub(w.text);
+	if (!w.cut || w.edgeRedacted) return side === "head" ? s.slice(0, keep) : s.slice(-keep);
+	return side === "head" ? s.slice(0, Math.max(0, s.length - CUT_EDGE)).slice(0, keep) : s.slice(CUT_EDGE).slice(-keep);
+}
 /** `text` cut to at most keep + CUT_MARGIN characters (the head or the tail), with keys split by a cut redacted. */
-export function cutForScrub(text: string, keep: number, side: "head" | "tail"): string {
-	let t = text.length <= keep + CUT_MARGIN ? text : side === "head" ? text.slice(0, keep + CUT_MARGIN) : text.slice(-(keep + CUT_MARGIN));
+export function cutForScrub(text: string, keep: number, side: "head" | "tail"): string { return cutWindow(text, keep, side).text; }
+/** The cut window, whether a cut was made, and whether the cut edge lies inside a key redaction made here. */
+function cutWindow(text: string, keep: number, side: "head" | "tail"): { text: string; cut: boolean; edgeRedacted: boolean } {
+	const cut = text.length > keep + CUT_MARGIN;
+	let t = !cut ? text : side === "head" ? text.slice(0, keep + CUT_MARGIN) : text.slice(-(keep + CUT_MARGIN));
+	let edgeRedacted = false;
 	const b0 = firstMatch(PEM_BEGIN, t), e0 = firstMatch(PEM_END, t);
-	if (e0 && (!b0 || e0.index < b0.index)) t = KEY_CUT + t.slice(e0.index + e0[0].length); // END without BEGIN
+	if (e0 && (!b0 || e0.index < b0.index)) { t = KEY_CUT + t.slice(e0.index + e0[0].length); if (side === "tail") edgeRedacted = true; } // END without BEGIN
 	let lastEnd = 0;
 	for (let m = firstMatch(PEM_END, t); m; m = firstMatch(PEM_END, t, m.index + m[0].length)) lastEnd = m.index + m[0].length;
 	const open = firstMatch(PEM_BEGIN, t, lastEnd);
-	if (open) t = t.slice(0, open.index) + KEY_CUT; // BEGIN without END
-	return t;
+	if (open) { t = t.slice(0, open.index) + KEY_CUT; if (side === "head") edgeRedacted = true; } // BEGIN without END
+	return { text: t, cut, edgeRedacted };
 }
 // Verbs whose VM must not be contained, re-checked at execute (F08): the ones resolve() gates with notContained, the
 // autopilot's patch retry, and sandbox_reset (which then needs the owner's Touch ID).
@@ -549,7 +565,7 @@ export function createPlans(d: Deps) {
 				// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
 				const tail = existsSync(j.log) ? readFileSync(j.log, "utf8").trimEnd().split("\n").slice(-1)[0] ?? "" : "";
 				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK)\b/.test(tail) ? "done" : "failed";
-				p.result = { last_line: d.scrub(cutForScrub(tail, 300, "head")).slice(0, 300) }; // cut BEFORE scrub (F05)
+				p.result = { last_line: scrubCut(tail, 300, "head", d.scrub) }; // cut BEFORE scrub (F05), edge dropped (REVIEW-2)
 			} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 			else continue;
 			d.lockRelease(holder(p)); d.invalidate(); save(p);
@@ -561,7 +577,7 @@ export function createPlans(d: Deps) {
 		const out = p.job && existsSync(p.job.log) ? readFileSync(p.job.log, "utf8").trimEnd().split("\n").slice(-lines).join("\n") : "";
 		// The last lines, but at most JOB_VIEW_MAX characters of them, cut BEFORE scrubbing (F05): one guest line can be megabytes.
 		return { id: p.id, status: p.status, summary: p.summary, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : null, result: p.result,
-			output: d.scrub(cutForScrub(out, JOB_VIEW_MAX, "tail")).slice(-JOB_VIEW_MAX) };
+			output: scrubCut(out, JOB_VIEW_MAX, "tail", d.scrub) };
 	}
 	const view = (p: Plan) => ({ ...p, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined });
 
