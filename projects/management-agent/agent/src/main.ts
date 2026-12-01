@@ -333,11 +333,31 @@ async function triageTick() {
 }
 setInterval(() => { triageTick().catch(() => {}); }, 60_000).unref();
 
-createServer(async (req, res) => {
-	const url = new URL(req.url ?? "/", "http://agent");
+// F02: a request listener must never let a rejection escape. node:http does not observe the promise an async listener
+// returns, so a throw outside the try below (once: `new URL()` of the raw request target, which rejects "GET //" and
+// "GET //x:y/" before any authentication) became an unhandled rejection that ended the whole agent process (Node's
+// default), for one unauthenticated request. This wrapper is the backstop for any future statement outside the try:
+// it logs the failure and ends only that response (a 500 when nothing was sent yet, otherwise the socket is destroyed).
+// Deliberately not a process-wide unhandledRejection handler: that would also keep the process running after real faults.
+function guarded(handler: (req: IncomingMessage, res: ServerResponse) => Promise<void>) {
+	return (req: IncomingMessage, res: ServerResponse) => {
+		handler(req, res).catch((e: any) => {
+			log(`request handler failed: ${String(e?.message ?? e).slice(0, 200)}`);
+			if (res.headersSent) { res.destroy(); return; }
+			try { send(res, 500, { error: "internal error" }); } catch { res.destroy(); }
+		});
+	};
+}
+
+createServer(guarded(async (req, res) => {
 	const t0 = Date.now();
 	let status = 200;
+	// Parsed inside the try (F02), so a target that is not a valid URL path is answered 400 instead of throwing.
+	// Nothing about the request is disclosed or acted on before authentication; 400 is the same for everyone.
+	let url: URL | undefined;
 	try {
+		try { url = new URL(req.url ?? "/", "http://agent"); }
+		catch { status = 400; return send(res, 400, { error: "bad request target" }); }
 		if (url.pathname === "/healthz") return send(res, 200, { ok: true }); // for Docker's healthcheck; no data
 		// Login, static files and the login-code route decide their own access (ui.ts).
 		const bearer = authed(req);
@@ -391,10 +411,14 @@ createServer(async (req, res) => {
 		status = 404; send(res, 404, { error: "not found" });
 	} catch (e: any) {
 		status = e instanceof HttpError ? e.status : 500;
-		send(res, status, { error: e instanceof HttpError ? e.message : String(e?.message ?? e) });
+		// A handler that already sent its headers (the console's event stream, ui.ts) cannot be given an error
+		// response: writeHead would throw ERR_HTTP_HEADERS_SENT here, inside the catch (F02). End that response only.
+		if (res.headersSent) { log(`request failed after its headers were sent: ${String(e?.message ?? e).slice(0, 200)}`); res.destroy(); }
+		else send(res, status, { error: e instanceof HttpError ? e.message : String(e?.message ?? e) });
 	} finally {
-		if (url.pathname !== "/healthz") log(`${req.method} ${url.pathname} ${status} ${Date.now() - t0}ms`);
+		// The raw target is never logged (it is caller-chosen and unbounded); an unparsable one is named as such.
+		if (url?.pathname !== "/healthz") log(`${req.method} ${url ? url.pathname : "(unparsable request target)"} ${status} ${Date.now() - t0}ms`);
 	}
-}).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase 7: changes need the owner's passkey approval, sandbox work within quota runs by policy; TTL ${APPROVAL_TTL_S} s) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
+})).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase 7: changes need the owner's passkey approval, sandbox work within quota runs by policy; TTL ${APPROVAL_TTL_S} s) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
 
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, async () => { log(`${sig}: closing`); await harness.close(context); process.exit(0); });
