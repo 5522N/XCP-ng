@@ -36,6 +36,9 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		let host: Record<string, { power: string; tags?: string; ip?: string; audit?: string; started?: string }> = {};
 		let up: Record<string, boolean> = {}, failed: string[] = [], backups: any[] = [], snaps: any[] = [], patchF = { month: "", vms: [] as string[] };
 		let plans: { verb: string; args: any; key: string; by: string }[] = [], statusOf: Record<string, string> = {}, lockBusy = false;
+		// Like plans.ts createInternal + execute: a key made while the lock was busy keeps its approved plan, and that
+		// plan lapses (status expired, execute answers 409) once it has waited more than 45 min (RUN_WINDOW_MS).
+		let waiting: Record<string, number> = {};
 		const deps = {
 			stateDir: dir, configFile: cfgFile, now: () => now,
 			dom0: async () => Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"),
@@ -43,13 +46,15 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 			failedUnits: async () => failed, backupState: async () => backups, patchFailed: async () => patchF, agentSnapshots: async () => snaps,
 			osOf: async (vm: string) => { if (vm === "gone-vm") throw new Error("no such VM"); return "linux" as const; },
 			runPlan: async (verb: string, args: any, _s: string, key: string, by: string) => {
-				if (lockBusy) { const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
+				if (waiting[key] !== undefined && now - waiting[key] > 45 * 60_000) { const e: any = new Error("plan p-lapsed is expired; only an approved plan runs"); e.status = 409; throw e; }
+				if (lockBusy) { waiting[key] ??= now; const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
+				delete waiting[key];
 				const id = `p-${plans.length}`; plans.push({ verb, args, key, by }); statusOf[id] = "executing"; return { id, status: "executing" };
 			},
 			planStatus: (id: string) => statusOf[id], busy: async () => ({ all: false, vms: [] as string[] }),
 			logmd: async () => {}, notify: async () => {},
 		};
-		const fresh = () => { rmSync(join(dir, "autopilot-state.json"), { force: true }); plans = []; statusOf = {}; return createAutopilot(deps); };
+		const fresh = () => { rmSync(join(dir, "autopilot-state.json"), { force: true }); plans = []; statusOf = {}; waiting = {}; return createAutopilot(deps); };
 		const verbs = () => plans.map((p) => `${p.verb}:${p.args.vm ?? p.args.job ?? p.args.uuid}`);
 
 		// start: deliberate (API shutdown in the last 24 h) is left alone; halted by itself waits the grace time, then starts.
@@ -104,6 +109,15 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		ap = fresh(); now = NOW; host = { a: { power: "halted" } }; up = {};
 		await ap.tick(); now += 11 * 60_000; lockBusy = true; await ap.tick(); lockBusy = false; now += 60_000; await ap.tick();
 		check("autopilot: a busy operation lock defers the fix (retried next cycle)", verbs().join() === "rb_start:a");
+		// E086/E012: a lock busy for longer than the 45-min run window (patch night, a 4-hour backup re-run) lets the
+		// waiting plan lapse; that is a "make a new plan", never a failure, so the breaker stays shut and the VM is
+		// started once the lock is free.
+		ap = fresh(); now = NOW;
+		await ap.tick(); now += 11 * 60_000; lockBusy = true;
+		for (let i = 0; i < 100; i++) { await ap.tick(); now += 60_000; }
+		lockBusy = false; await ap.tick();
+		const brk = (ap.status() as any).breaker, failedLedger = (ap.status() as any).recent.filter((l: any) => l.outcome === "failed").length;
+		check("autopilot: a plan that lapsed behind a lock busy for 100 min is remade, not counted (breaker shut, VM started)", verbs().join() === "rb_start:a" && !Object.keys(brk).length && failedLedger === 0, `${verbs().join()} ${JSON.stringify(brk)} failed=${failedLedger}`);
 		// breaker: two failed starts in a row, then it stops.
 		ap = fresh(); now = NOW;
 		for (let k = 0; k < 3; k++) {

@@ -29,6 +29,7 @@ type Ledger = { rb: Rb; target: string; at: string; plan?: string; outcome?: "do
 type State = {
 	ledger: Ledger[]; breaker: Record<string, number>; haltSeen: Record<string, number>; announced: Record<string, string>;
 	live: Record<string, { lastOk?: number; failingSince?: number }>; lastSnapshotDay?: string; running: Record<string, string>; // key -> plan id
+	lapsed: Record<string, number>; // attempt key -> how many of its approved plans lapsed while the lock was busy (E086)
 };
 export const LIMITS: Record<Rb, { n: number; per: "day" | "month" }> = {
 	start: { n: 3, per: "day" }, reboot: { n: 1, per: "day" }, service: { n: 3, per: "day" }, backup: { n: 1, per: "day" }, snapshot: { n: 50, per: "day" }, patch: { n: 1, per: "month" },
@@ -118,7 +119,8 @@ export function createAutopilot(d: AutopilotDeps) {
 	const swFile = join(d.stateDir, "autopilot.json"), stFile = join(d.stateDir, "autopilot-state.json");
 	if (!existsSync(swFile)) writeFileSync(swFile, JSON.stringify({ enabled: true }, null, 1), { mode: 0o600 });
 	const read = <T>(f: string, def: T): T => { try { return { ...def, ...JSON.parse(readFileSync(f, "utf8")) }; } catch { return def; } };
-	let st: State = read<State>(stFile, { ledger: [], breaker: {}, haltSeen: {}, announced: {}, live: {}, running: {} });
+	let st: State = read<State>(stFile, { ledger: [], breaker: {}, haltSeen: {}, announced: {}, live: {}, running: {}, lapsed: {} });
+	st.lapsed ??= {}; // a state file from before E086 has none
 	const save = () => writeFileSync(stFile, JSON.stringify(st, null, 1), { mode: 0o600 });
 	const cfg = (): RemediationConfig => read<RemediationConfig>(d.configFile, { keep_running: {}, services: {}, start_grace_min: 10, reboot_after_min: 15, snapshot_max_age_days: 14, patch_retry_hours: [10, 20] });
 	let running = false;
@@ -143,14 +145,25 @@ export function createAutopilot(d: AutopilotDeps) {
 		// The key is stable for this attempt (target, day, how many ran today): when the operation lock is busy the
 		// same approved plan is picked up again next cycle instead of a new one each minute.
 		const n = st.ledger.filter((l) => l.rb === rb && l.target === target && day(Date.parse(l.at)) === day(t)).length;
+		// An approved plan that waited for the lock longer than plans.ts's run window (45 min) lapses ("expired"), and
+		// createInternal keeps returning that lapsed plan for the same key, which execute refuses with 409. That is not
+		// a failed fix (nothing ran): the attempt gets a fresh key ("-r<k>") and a new plan, and the breaker and the
+		// ledger are left alone (E086/E012: two lapses behind a long patch night or backup re-run opened the breaker).
+		const base = `autopilot-${rb}-${target}-${day(t)}-${n}`.replace(/[^\w:.-]/g, "_");
+		for (const k of Object.keys(st.lapsed)) if (!k.includes(`-${day(t)}-`)) delete st.lapsed[k]; // keys of past days are dead
+		const key = st.lapsed[base] ? `${base}-r${st.lapsed[base]}` : base;
 		try {
-			const p = await d.runPlan(verb, args, summary, `autopilot-${rb}-${target}-${day(t)}-${n}`.replace(/[^\w:.-]/g, "_"), `policy (PHASE8.md 8b autopilot: ${why})`);
+			const p = await d.runPlan(verb, args, summary, key, `policy (PHASE8.md 8b autopilot: ${why})`);
+			delete st.lapsed[base];
 			st.running[`${rb}:${target}`] = p.id;
 			st.ledger.push({ rb, target, at: new Date(t).toISOString(), plan: p.id, why });
 			await d.notify("vmh000 autopilot", `${summary} (${why})`.slice(0, 240));
 			return true;
 		} catch (e: any) {
 			if (e?.status === 423) return false; // the operation lock is busy: try again next cycle, nothing counted
+			// Only a LAPSED plan is remade. A plan the owner denied (withdrew) also answers 409, but that stays a
+			// failure as before, so the breaker stops it after the second denial instead of asking again each minute.
+			if (e?.status === 409 && /\bis expired\b/.test(String(e?.message ?? ""))) { st.lapsed[base] = (st.lapsed[base] ?? 0) + 1; return false; }
 			st.ledger.push({ rb, target, at: new Date(t).toISOString(), outcome: "failed", why: `could not start: ${String(e?.message ?? e).slice(0, 160)}` });
 			st.breaker[`${rb}:${target}`] = (st.breaker[`${rb}:${target}`] ?? 0) + 1;
 			return false;
