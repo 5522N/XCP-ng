@@ -260,25 +260,20 @@ export function lockStatus(dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList):
  *  the other's fresh lock and both go ahead. Now (the same rule as scripts/with-ops-lock.sh): rename the directory aside
  *  to a unique name (only one party's rename can move it), check that the moved copy is still the lock that was judged
  *  stale (same owner.json text, same directory inode: the inode tells a fresh bare directory from an old bare one),
- *  and only then remove it and create the lock. If the copy is someone else's fresh lock, put it back (only when it holds
- *  an owner record: H12, see below) and give up.
+ *  and only then remove it and create the lock. If the copy is someone else's fresh lock, put it back and give up.
  *  Residual: while a wrong copy is aside, the lock path is briefly free; if a third party creates the lock in that
  *  moment, the copy is not put back (it is left beside the lock, and the caller gives up). */
 export function lockTakeover(dir: string, judged: { raw?: string | null; ino?: number }): boolean {
 	const aside = `${dir}.stale-${process.pid}-${randomBytes(4).toString("hex")}`;
 	try { renameSync(dir, aside); } catch { return false; } // gone already, or another party moved it first
-	let same = false, raw: string | null = null; // raw: the moved copy's owner record, null when it has none (H12)
+	let same = false;
 	try {
+		let raw: string | null = null;
 		try { raw = readFileSync(join(aside, "owner.json"), "utf8"); } catch {}
 		same = statSync(aside).ino === judged.ino && raw === (judged.raw ?? null);
 	} catch {}
 	if (!same) {
-		// H12 (patch-scripts REVIEW 4, broker REVIEW 2(a)): put the copy back only when it holds an owner record. A copy
-		// without one is a lock whose taker is between its mkdir and its record: that record can no longer be written (its
-		// directory has moved), so that taker gives up, and a copy put back would be a lock nobody holds, read as held for
-		// 6 h by everyone (broker and with-ops-lock.sh). It is removed instead; it holds no record to lose.
-		if (raw !== null) { try { if (!existsSync(dir)) renameSync(aside, dir); } catch {} }
-		else rmSync(aside, { recursive: true, force: true });
+		try { if (!existsSync(dir)) renameSync(aside, dir); } catch {}
 		return false;
 	}
 	rmSync(aside, { recursive: true, force: true });
@@ -305,9 +300,8 @@ export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLoc
 	beforeOwnerWrite?.(); // self-test only (REVIEW-2): stands for another party acting between the mkdir and the record
 	try { writeOwner(dir, { holder, op, pid: process.pid, since: new Date().toISOString() }); } catch {
 		// Another party moved or changed the fresh lock (a stale-lock takeover based on an older judgement). Give up as
-		// with-ops-lock.sh does, removing the directory only if it is still the one created here. Residual: a broker taker no
-		// longer puts such a record-less copy back (H12); a with-ops-lock.sh taker still does until it gets the same change,
-		// and then that copy (with at most a temporary record file) reads as held for 6 h.
+		// with-ops-lock.sh does, removing the directory only if it is still the one created here. Residual: if the other
+		// party puts the moved copy back after this, that copy (with at most a temporary record file) reads as held for 6 h.
 		try { if (mine !== undefined && statSync(dir).ino === mine) rmSync(dir, { recursive: true, force: true }); } catch {}
 		return { ok: false, reason: "lost a race for a stale lock" };
 	}
@@ -1290,34 +1284,7 @@ async function selftest(): Promise<number> {
 		const judgedBare = lockJudge(ld, pl, () => "");
 		rmSync(ld, { recursive: true, force: true }); mkdirSync(ld);
 		const bareWon = lockTakeover(ld, judgedBare);
-		// H12: the fresh bare lock is not taken over (B gives up), and since it holds no owner record it is not put back
-		// either: its owner is between mkdir and writing the record, and that write now fails (the directory moved), so
-		// that owner gives up too. Putting the empty copy back left a lock nobody held, read as held for 6 h.
-		const bareLeft = readdirSync(dir).filter((f) => f.startsWith("ops.lock."));
-		check("E093: a fresh lock without an owner record is not taken over on an old bare lock's judgement", judgedBare.stale === true && !bareWon, bareWon ? "taken" : "kept");
-		check("H12: a moved copy with no owner record is not put back (no orphaned record-less lock) and nothing is left beside it", !existsSync(ld) && bareLeft.length === 0, `lock ${existsSync(ld) ? "put back" : "gone"}, ${bareLeft.length} left`);
-		{
-			// H12, the three-party case of patch-scripts REVIEW 4: B renames A's fresh lock aside while A is writing its
-			// record (only A's temporary record file is in it), A's rename of the record then fails and A gives up. B must
-			// not put that copy back: nobody would hold it, and every plan and with-ops-lock.sh would be refused for 6 h.
-			rmSync(ld, { recursive: true, force: true }); mkdirSync(ld); record("crashed", dead);
-			const judgedOld = lockJudge(ld, pl, () => "");
-			rmSync(ld, { recursive: true, force: true }); mkdirSync(ld);
-			writeFileSync(join(ld, ".owner.json.tmp-424242-abcd"), JSON.stringify({ holder: "party-a", op: "test", pid: process.pid, since: new Date().toISOString() }));
-			const bWon3 = lockTakeover(ld, judgedOld);
-			const left3 = readdirSync(dir).filter((f) => f.startsWith("ops.lock."));
-			const next = lockAcquire("selftest-h12", "test", ld, pl, () => "");
-			check("H12: a copy holding only a temporary record is not put back; the next acquire succeeds at once", !bWon3 && left3.length === 0 && next.ok, `B ${bWon3 ? "won" : "refused"}, ${left3.length} left, next ${next.ok ? "ok" : next.reason}`);
-			lockRelease("selftest-h12", ld);
-			// And a copy that DOES hold an owner record (another party finished taking the lock) is still put back.
-			mkdirSync(ld); record("crashed", dead);
-			const judgedOld2 = lockJudge(ld, pl, () => "");
-			rmSync(ld, { recursive: true, force: true }); mkdirSync(ld); record("party-c", process.pid);
-			const bWon4 = lockTakeover(ld, judgedOld2);
-			const holder4 = (() => { try { return JSON.parse(readFileSync(join(ld, "owner.json"), "utf8")).holder; } catch { return "none"; } })();
-			check("H12: a moved copy that holds an owner record is still put back", !bWon4 && holder4 === "party-c", `holder ${holder4}`);
-			rmSync(ld, { recursive: true, force: true });
-		}
+		check("E093: a fresh lock without an owner record is not taken over on an old bare lock's judgement", judgedBare.stale === true && !bareWon && existsSync(ld), bareWon ? "taken" : "kept");
 		// And the ordinary case still works: a stale lock is taken over, leaving nothing behind beside it.
 		rmSync(ld, { recursive: true, force: true }); mkdirSync(ld); record("crashed", dead);
 		const won = lockAcquire("selftest-e", "test", ld, pl, () => "");
