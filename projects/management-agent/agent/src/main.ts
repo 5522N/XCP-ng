@@ -299,7 +299,8 @@ const TRIAGE_WAIT_S = 15 * 60;
 let triageBusy = false;
 // cursor: the Watch-feed item the last plan stopped at (E060); lastAt: its time, used when that item is gone.
 type TriageCursor = { at: string; duty: string; text: string };
-type TriageState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor };
+// open: the investigation submitted and not yet reported (E061), so a restart can still post its report.
+type TriageState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor; open?: { id: number; n: number } };
 /** The state file's text as a state, or undefined when it is not one (empty, truncated, or the wrong shape: E059). */
 function parseTriageState(raw: string): TriageState | undefined {
 	let v: any;
@@ -310,6 +311,13 @@ function parseTriageState(raw: string): TriageState | undefined {
 	const st: TriageState = { lastAt: v.lastAt, seen: v.seen };
 	const c = v.cursor;
 	if (c && typeof c === "object" && typeof c.at === "string" && typeof c.duty === "string" && typeof c.text === "string") st.cursor = { at: c.at, duty: c.duty, text: c.text };
+	// The open submission id reaches the Harness after a restart, so only a positive safe integer is kept (the phase 3
+	// rule: an unchecked id can close the Harness). Anything else is dropped, with a log line, and triage carries on.
+	const o = v.open;
+	if (o !== undefined) {
+		if (o && Number.isSafeInteger(o.id) && o.id >= 1) st.open = { id: o.id, n: Number.isSafeInteger(o.n) && o.n >= 0 ? o.n : 0 };
+		else log("triage: state file names an open investigation that is not a valid submission id; dropped");
+	}
 	return st;
 }
 /** Write the state through a temporary file and a rename (atomic on one file system), so a killed container or a
@@ -374,11 +382,47 @@ function triageState(): TriageState {
 	saveTriageState(replaced);
 	return replaced;
 }
+/** Post an investigation's outcome (settle()'s result) to the Watch feed (duty "triage") and as a notification. */
+async function postTriageReport(r: any, subId: unknown) {
+	const report = r.status === "done" && r.answer ? String(r.answer) : `investigation did not finish (${r.status}${r.reason ? `: ${r.reason}` : ""}; submission ${subId})`;
+	const clean = scrubAll(report).slice(0, 2400);
+	await harness.commit(async (tx: any) => {
+		const feed = await tx.doc(Feed);
+		feed.items.push({ at: new Date().toISOString(), duty: "triage", level: "info", text: clean });
+		if (feed.items.length > 300) feed.items.splice(0, feed.items.length - 300);
+	}, context);
+	const first = (clean.match(/SUMMARY:\s*(.+)/)?.[1] ?? clean.split("\n")[0]).slice(0, 200);
+	await brokerPost({ url: BROKER_URL, token: BROKER_TOKEN }, "notify", { title: "vmh000 diagnosis", text: first }).catch(() => undefined);
+	log(`triage: report posted (${r.status}): ${first}`);
+}
 async function triageTick() {
 	if (triageBusy || process.env.TRIAGE_OFF === "1") return;
 	triageBusy = true;
 	try {
 		const st = triageState();
+		// E061: an investigation submitted before a restart. pi-durable resumes its run, but its report used to be posted
+		// only by the tick that awaited it, which died with the old process: the answer stayed in the triage transcript,
+		// never reached the Watch feed or a notification, and its alerts were already marked seen. Settle and post it
+		// first; new alerts wait for the next tick. The record is cleared whatever happens (a submission or conversation
+		// that is gone, or an error), so a bad record cannot block triage on every tick.
+		if (st.open) {
+			const { id, n } = st.open;
+			try {
+				const sub: any = await harness.submission(posInt(id, "triage submission id") as any, context);
+				const record: any = sub ? await sub.status(context) : undefined;
+				const conv = record ? await harness.conversation(posInt(record.conversationId, "conversation id") as any, context) : undefined;
+				if (!sub || !conv) log(`triage: open investigation (submission ${id}) not found after a restart; its report is lost`);
+				else {
+					log(`triage: finishing investigation ${id} (${n} alert(s)) left open by a restart`);
+					await postTriageReport(await settle(conv, sub, TRIAGE_WAIT_S), id);
+				}
+			} catch (e: any) {
+				log(`triage: open investigation (submission ${id}) could not be finished: ${String(e?.message ?? e).slice(0, 200)}`);
+			}
+			const { open: _done, ...rest } = st;
+			saveTriageState(rest);
+			return;
+		}
 		const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [] };
 		const plan = triagePlan(f.items as any[], st, Date.now());
 		const todo = plan.todo;
@@ -400,19 +444,10 @@ async function triageTick() {
 		const sub = await conv!.submit({ type: "input", content: prompt } as any, context);
 		// Saved only now that the investigation is submitted (E005): if the conversation or the submission failed, the
 		// same alerts are taken again at the next tick instead of being marked seen and lost.
-		saveTriageState(plan.next);
+		saveTriageState({ ...plan.next, open: { id: Number(sub.id), n: todo.length } });
 		log(`triage: investigating ${todo.length} alert(s)${plan.waiting ? ` (${plan.waiting} more waiting)` : ""}, submission ${sub.id}`);
-		const r: any = await settle(conv, sub, TRIAGE_WAIT_S);
-		const report = r.status === "done" && r.answer ? String(r.answer) : `investigation did not finish (${r.status}${r.reason ? `: ${r.reason}` : ""}; submission ${sub.id})`;
-		const clean = scrubAll(report).slice(0, 2400);
-		await harness.commit(async (tx: any) => {
-			const feed = await tx.doc(Feed);
-			feed.items.push({ at: new Date().toISOString(), duty: "triage", level: "info", text: clean });
-			if (feed.items.length > 300) feed.items.splice(0, feed.items.length - 300);
-		}, context);
-		const first = (clean.match(/SUMMARY:\s*(.+)/)?.[1] ?? clean.split("\n")[0]).slice(0, 200);
-		await brokerPost({ url: BROKER_URL, token: BROKER_TOKEN }, "notify", { title: "vmh000 diagnosis", text: first }).catch(() => undefined);
-		log(`triage: report posted (${r.status}): ${first}`);
+		await postTriageReport(await settle(conv, sub, TRIAGE_WAIT_S), sub.id);
+		saveTriageState(plan.next); // reported: the investigation is no longer open
 	} catch (e: any) {
 		log(`triage: ${String(e?.message ?? e).slice(0, 200)}`);
 	} finally { triageBusy = false; }
