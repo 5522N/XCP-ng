@@ -280,7 +280,7 @@ function writeOwner(dir: string, info: LockInfo) {
 	writeFileSync(tmp, JSON.stringify(info));
 	renameSync(tmp, join(dir, "owner.json"));
 }
-export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { ok: boolean; reason?: string } {
+export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList, beforeOwnerWrite?: () => void): { ok: boolean; reason?: string } {
 	mkdirSync(join(dir, ".."), { recursive: true });
 	if (patchLockHeld(patchLock, ps)) return { ok: false, reason: "the monthly patch run is in progress" };
 	try { mkdirSync(dir); } catch {
@@ -288,7 +288,17 @@ export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLoc
 		if (!s.stale) return { ok: false, reason: `held by ${s.info?.holder ?? "unknown"} for ${s.info?.op ?? "?"} since ${s.info?.since ?? "?"}` };
 		if (!lockTakeover(dir, s)) return { ok: false, reason: "lost a race for a stale lock" };
 	}
-	writeOwner(dir, { holder, op, pid: process.pid, since: new Date().toISOString() });
+	// REVIEW-2: the directory this call created, so a failed record write removes this lock and nothing else.
+	let mine: number | undefined;
+	try { mine = statSync(dir).ino; } catch {}
+	beforeOwnerWrite?.(); // self-test only (REVIEW-2): stands for another party acting between the mkdir and the record
+	try { writeOwner(dir, { holder, op, pid: process.pid, since: new Date().toISOString() }); } catch {
+		// Another party moved or changed the fresh lock (a stale-lock takeover based on an older judgement). Give up as
+		// with-ops-lock.sh does, removing the directory only if it is still the one created here. Residual: if the other
+		// party puts the moved copy back after this, that copy (with at most a temporary record file) reads as held for 6 h.
+		try { if (mine !== undefined && statSync(dir).ino === mine) rmSync(dir, { recursive: true, force: true }); } catch {}
+		return { ok: false, reason: "lost a race for a stale lock" };
+	}
 	// Set, then check again: patch-monthly.sh takes patch.lock and THEN looks at ops.lock, so with both
 	// sides setting their own flag before looking at the other's, they can never both go ahead.
 	// (A run that has just made its directory has no owner record yet: that reads as held, so the order still holds.)
@@ -1177,6 +1187,19 @@ async function selftest(): Promise<number> {
 		check("E026: the owner record is written by rename and nothing else is left in the lock", took && setPid && inLock.length === 1 && inLock[0] === "owner.json"
 			&& lockStatus(ld, pl, () => "").info?.pid === process.pid, inLock.join(","));
 		lockRelease("selftest-g", ld);
+		// REVIEW-2: when the owner record cannot be written (another party moved or changed the fresh lock in between),
+		// lockAcquire must give up cleanly, as with-ops-lock.sh does (remove its own lock, report a lost race), not throw
+		// and leave a record-less lock that reads as held for 6 h.
+		const tryAcq = (hook: () => void) => { try { return lockAcquire("selftest-h", "test", ld, pl, () => "", hook); } catch (e: any) { return { ok: false, reason: `threw ${e?.code ?? e}` }; } };
+		const r1 = tryAcq(() => mkdirSync(join(ld, "owner.json"))); // the record cannot be renamed into place
+		const r1Left = existsSync(ld);
+		const asideB = `${ld}.party-b`;
+		const r2 = tryAcq(() => renameSync(ld, asideB)); // another party has the fresh lock aside
+		const r2Kept = existsSync(asideB);
+		rmSync(asideB, { recursive: true, force: true });
+		check("REVIEW-2: a failed owner-record write is a lost race, and the caller removes only its own lock", !r1.ok && r1.reason === "lost a race for a stale lock" && !r1Left
+			&& !r2.ok && r2.reason === "lost a race for a stale lock" && r2Kept, `${r1.reason}, ${r1Left ? "lock left" : "lock removed"}; ${r2.reason}`);
+		rmSync(ld, { recursive: true, force: true });
 	}
 	mkdirSync(pl);
 	check("lock: refused while the patch run holds patch.lock", !lockAcquire("selftest-c", "test", ld, pl).ok);
