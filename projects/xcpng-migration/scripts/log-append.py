@@ -28,8 +28,13 @@ import time
 
 # Line breaks some reader honours besides LF (Python's splitlines, universal-newline reads, Markdown viewers): made LF.
 OTHER_BREAKS = re.compile(r"\r\n|[\r\x0b\x0c\x85\u2028\u2029]")
-# Every other C0 control (tab included) and DEL: no place in a log line, made a space.
-CONTROLS = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]+")
+# Every other C0 control (tab included) and DEL: no place in a log line, made a space. U+FEFF (zero width no-break
+# space) too (host-vm REVIEW2 N1, H-FEFF, 2026-12-01): Python's strip() keeps it, but the broker's reader (recentEntries,
+# JS line.trim() === "") treats a line holding only U+FEFF as BLANK, so such a line ended the entry there and the next
+# line read as a stand-alone entry. U+FEFF is the only character JS trim() removes and Python's isspace() does not
+# (the reviewer compared every BMP code point); as a space, the line is blank here too and is dropped, and a U+FEFF in
+# front of "#" can no longer keep a heading-like line from being escaped.
+CONTROLS = re.compile(r"[\x00-\x09\x0b-\x1f\x7f\ufeff]+")
 
 path, day = sys.argv[1], sys.argv[2]
 kept = []
