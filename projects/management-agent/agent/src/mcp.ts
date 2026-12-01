@@ -6,8 +6,9 @@
 // Claude Code supplies it through a headersHelper that reads the Keychain when it connects (mcp-headers.sh),
 // so the token is not stored in Claude Code's configuration.
 //
-// What Claude Code can do here: ask the agent (it then uses its own tools, and any change still waits for
-// the owner's Touch ID), read answers, transcripts, the watch feed and the approvals queue.
+// What Claude Code can do here: ask the agent (it then uses its own tools; most changes wait for the owner's Touch
+// ID, while sandbox_create/sandbox_reset inside the quota and an emergency vm_contain the broker allows run at once,
+// the same three classes as INSTRUCTIONS in skills.ts), read answers, transcripts, the watch feed and the approvals queue.
 // What it cannot do: approve anything. There is deliberately NO approve tool (D3), and the HTTP approve
 // route needs a passkey assertion that only the owner's Touch ID can produce (the phase 6 gate tests that).
 // Every result is scrubbed again on the way out (scrubAll). The stored TEXT of tool results (sandbox and guest
@@ -36,7 +37,7 @@ const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const CONV = { type: "string", pattern: "^[a-z0-9][a-z0-9-]{0,40}$", description: "conversation name (lower-case letters, digits, dashes); default \"claude-code\"" };
 
 const TOOLS = [
-	{ name: "agent_ask", description: "Ask the vmh000 management agent (local LLM with read tools for the XCP-ng host and its VMs, and change tools that wait for the owner's Touch ID approval). Waits up to wait_s seconds; if the agent is still working, returns the submission id to poll with agent_submission. Use a stable request_id to make a retry safe.",
+	{ name: "agent_ask", description: "Ask the vmh000 management agent (local LLM with read tools for the XCP-ng host and its VMs, and change tools: most wait for the owner's Touch ID approval; sandbox create/reset inside the quota and an emergency stop the broker allows run at once). Waits up to wait_s seconds; if the agent is still working, returns the submission id to poll with agent_submission. Use a stable request_id to make a retry safe.",
 		inputSchema: { type: "object", properties: { text: { type: "string", description: "the question or request, in plain language" }, conversation: CONV,
 			wait_s: { type: "integer", minimum: 0, maximum: 600, description: "how long to wait for the answer (default 120)" }, request_id: { type: "string", maxLength: 120 } }, required: ["text"] } },
 	{ name: "agent_submission", description: "Status of an earlier agent_ask submission, and its answer once done. A change the agent proposed may be waiting for the owner's approval (see agent_approvals).",
@@ -104,7 +105,7 @@ export function createMcp(d: Deps) {
 				case "initialize": {
 					const asked = String(msg.params?.protocolVersion ?? "");
 					return ok({ protocolVersion: VERSIONS.includes(asked) ? asked : VERSIONS[0], capabilities: { tools: { listChanged: false } }, serverInfo: SERVER,
-						instructions: "The vmh000 management agent. Ask it about the XCP-ng host and its VMs with agent_ask. Changes it proposes wait for the owner's Touch ID; you cannot approve them." });
+						instructions: "The vmh000 management agent. Ask it about the XCP-ng host and its VMs with agent_ask. Most changes it proposes wait for the owner's Touch ID; sandbox create/reset inside the quota and an emergency stop the broker allows run at once. You cannot approve anything." });
 				}
 				case "ping": return ok({});
 				case "tools/list": return ok({ tools: TOOLS });

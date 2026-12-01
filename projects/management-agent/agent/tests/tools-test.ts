@@ -89,6 +89,16 @@ entriesReply = { conversation: "lab", entries: [
 	check("F16: ... and that triage user messages quote alert text (data)", /triage/i.test(desc) && /alert/i.test(desc), desc);
 }
 
+// ---- REVIEW-2 (E062/E069): the MCP surface does not claim that every change waits for the owner's Touch ID.
+{
+	const list = (await post(JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/list" }))).json;
+	const ask = String(list?.result?.tools?.find((x: any) => x.name === "agent_ask")?.description ?? "");
+	const init = (await post(JSON.stringify({ jsonrpc: "2.0", id: 5, method: "initialize", params: { protocolVersion: "2025-06-18" } }))).json;
+	const instr = String(init?.result?.instructions ?? "");
+	check("REVIEW-2: agent_ask's description names the changes that run at once", /at once/.test(ask) && /sandbox/.test(ask), ask);
+	check("REVIEW-2: the server instructions name the changes that run at once", /at once/.test(instr) && /sandbox/.test(instr), instr);
+}
+
 // ---- E020: agent_watch's description names every standing duty (duties.ts) and the triage reports, and warns
 // that the feed may quote guest logs.
 {
