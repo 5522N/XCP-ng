@@ -1,0 +1,357 @@
+// fleet.js: the FLEET tab (phase 9), the console's default view of every VM on vmh000 in one dense table.
+//
+// Layout, top to bottom: the compliance strip (VM counts per issue; each counter is a filter), the tool row (search,
+// filter chips, group-by), the selection bar (shown while rows are ticked: "ask the agent about these"), the table, and
+// a footer with the inventory's age and a "collect now" button (POST /api/inventory/refresh; 409/429 explained).
+//
+// Behaviour that matters:
+// - A VM is ONE row, however many networks it is on (grouping by network files it under its first NIC's network and
+//   marks the others).
+// - Refresh (every 60 s, and on demand) updates rows IN PLACE: rows are keyed by VM name and only a row whose shown
+//   data changed is rebuilt, so the filter, sort, selection, the keyboard cursor, the open inspector and the scroll
+//   position all survive. View state (filters, sort, group-by, search) is kept in localStorage and validated on load.
+// - Columns drop progressively as the panel narrows (CSS container queries on .fleet, app.css), never the name.
+// - Keys (when no text field has focus and the tab is on show): j/k or ↓/↑ move the cursor, Enter opens the
+//   inspector, x or Space ticks the row, / focuses the search, Esc in the search clears it.
+
+import { $, $$, h, api, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks } from "./core.js";
+import { fleet, loadFleet, ISSUES, summaryTotal } from "./model.js";
+
+// ---- view state --------------------------------------------------------------------------------------------------
+const POWER = { all: "all", running: "running", halted: "off" };
+const OSK = { all: "all", linux: "linux", windows: "windows" };
+const ROLE = { all: "all", infra: "infra", sandbox: "sandbox" };
+const POLICY = { all: "any policy", auto: "auto", "no-auto-patch": "no auto-patch", manual: "manual", sandbox: "sandbox" };
+const GROUP = { none: "no grouping", network: "by network", owner: "by owner", os: "by os", policy: "by policy" };
+// Sort keys; each maps a row to a comparable value (numbers ascending, strings by locale).
+const SORT = {
+	state: (r) => (r.running ? 0 : 1), name: (r) => r.name, os: (r) => r.osShort,
+	ip: (r) => (r.ip ? r.ip.split(".").reduce((n, x) => n * 256 + Number(x || 0), 0) : Infinity),
+	res: (r) => (r.vcpus ?? 0) * 1e4 + (r.memGib ?? 0), uptime: (r) => r.upS ?? -1,
+	patch: (r) => (r.security ?? 0) * 1e4 + (r.pending ?? -1) + (r.rebootNeeded ? 0.5 : 0), units: (r) => r.watchedDown.length * 100 + r.failedUnits.length,
+	flags: (r) => r.tags.filter((t) => !TAG_HIDDEN(t)).join(" "),
+};
+const DEFAULT_VIEW = { q: "", issue: null, power: "all", os: "all", role: "all", policy: "all", group: "none", sort: "name", dir: 1 };
+const validView = (v) => v && typeof v === "object" && typeof v.q === "string" && v.q.length < 200 && (v.issue === null || oneOf(ISSUES, v.issue))
+	&& oneOf(POWER, v.power) && oneOf(OSK, v.os) && oneOf(ROLE, v.role) && oneOf(POLICY, v.policy) && oneOf(GROUP, v.group) && oneOf(SORT, v.sort) && (v.dir === 1 || v.dir === -1);
+export const fv = { ...DEFAULT_VIEW, ...loadPref("vmh-fleet", DEFAULT_VIEW, validView) };
+const ui = { selected: new Set(), cursor: null, open: null, collapsed: new Set(), rowEls: new Map(), built: false, order: [] };
+const saveView = () => savePref("vmh-fleet", fv);
+
+// ---- columns -----------------------------------------------------------------------------------------------------
+// `col` is the data-col attribute app.css uses to drop columns at narrow widths (uptime first, then cpu·ram, ip, flags,
+// os); the name, state, patch and units columns always stay.
+const COLS = [
+	{ col: "sel", label: "", title: "Tick rows to ask the agent about several VMs" },
+	{ col: "state", label: "st", sort: "state", title: "Power state" },
+	{ col: "name", label: "name", sort: "name" },
+	{ col: "os", label: "os", sort: "os" },
+	{ col: "ip", label: "ip", sort: "ip" },
+	{ col: "res", label: "cpu·ram", sort: "res", title: "vCPUs · memory (GiB)" },
+	{ col: "uptime", label: "up", sort: "uptime", title: "Time since the VM started" },
+	{ col: "patch", label: "patch", sort: "patch", title: "Updates pending · security · reboot ↻ · kernel behind K · this month's patch run" },
+	{ col: "units", label: "units", sort: "units", title: "Watched units active / watched · failed units" },
+	{ col: "flags", label: "flags", sort: "flags", title: "XO tags, short" },
+];
+
+// ---- filtering, sorting, grouping --------------------------------------------------------------------------------
+function matches(r) {
+	if (fv.issue && !r.issues.includes(fv.issue)) return false;
+	if (fv.power === "running" && !r.running) return false;
+	if (fv.power === "halted" && r.running) return false;
+	if (fv.os !== "all" && r.kind !== fv.os) return false;
+	if (fv.role === "sandbox" && !r.sandbox) return false;
+	if (fv.role === "infra" && r.sandbox) return false;
+	if (fv.policy !== "all" && r.policy !== fv.policy) return false;
+	const terms = fv.q.toLowerCase().split(/\s+/).filter(Boolean);
+	if (terms.length) {
+		const hay = [r.name, r.ip, r.os, r.osShort, r.owner, r.policy, r.power, ...r.tags, ...r.networks.map((n) => n.network)].filter(Boolean).join(" ").toLowerCase();
+		if (!terms.every((t) => hay.includes(t))) return false;
+	}
+	return true;
+}
+function groupOf(r) {
+	switch (fv.group) {
+		case "network": return [...r.networks].sort((a, b) => a.device - b.device)[0]?.network ?? "no network";
+		case "owner": return r.owner ? `owner ${r.owner}` : r.sandbox ? "sandbox, no owner" : "infrastructure";
+		case "os": return r.kind === "windows" ? "windows" : (r.osShort.split(" ")[0] || "unknown");
+		case "policy": return r.policy;
+		default: return "";
+	}
+}
+function compareRows(a, b) {
+	const f = SORT[fv.sort]; const x = f(a), y = f(b);
+	const c = typeof x === "string" || typeof y === "string" ? String(x ?? "").localeCompare(String(y ?? "")) : x === y ? 0 : x < y ? -1 : 1;
+	return c * fv.dir || a.name.localeCompare(b.name);
+}
+/** The visible rows in display order, as [{group, rows}]; group "" when not grouping. */
+function arrange() {
+	const rows = fleet.rows.filter(matches).sort(compareRows);
+	if (fv.group === "none") return [{ group: "", rows }];
+	const groups = new Map();
+	for (const r of rows) { const g = groupOf(r); if (!groups.has(g)) groups.set(g, []); groups.get(g).push(r); }
+	return [...groups.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([group, rows]) => ({ group, rows }));
+}
+/** VM names in display order, skipping collapsed groups: the inspector's prev/next walks this list. */
+export function visibleOrder() { return ui.order; }
+
+// ---- cells -------------------------------------------------------------------------------------------------------
+const mk = (text, cls, title) => h("span", { class: `mk${cls ? ` ${cls}` : ""}`, title, text });
+const TAG_SHORT = { sandbox: ["sbx", ""], maintenance: ["maint", "warn"], contained: ["STOP", "bad"], "no-auto-patch": ["no-patch", ""] };
+// Tags left out of the flags column (shown in the inspector's overview): os:/owner: have their own columns or groups,
+// and "agent-built" is on most VMs, so it would only add noise.
+const TAG_HIDDEN = (t) => t.startsWith("os:") || t.startsWith("owner:") || t === "agent-built";
+// This month's patch run: only the results worth a look get a marker ("ok" and "not targeted" would be noise on most
+// rows); the inspector's patch tab always says the result.
+const MONTHLY = { failed: ["m fail", "bad"], retried_ok: ["m retry", ""], news_wait: ["m news", "warn"] };
+
+function patchCell(r) {
+	if (!r.inv) return [mk("—", "dim", "Not collected yet: the broker's inventory runs every 6 h")];
+	if (r.inv.status === "skipped" && !r.inv.last_ok) return [mk("skipped", "dim", r.inv.skipped_why ?? "skipped")];
+	const out = [];
+	if (r.issues.includes("unreachable")) out.push(mk("unreach", "bad", `Last inventory: ${r.inv.status}${r.inv.detail ? ` (${r.inv.detail})` : ""}${r.fromLastOk ? "; showing the last good collection" : ""}`));
+	out.push(r.pending === null ? mk("?", "dim", "Could not tell how many updates are pending") : h("span", { class: `num${r.pending ? "" : " dim"}`, title: `${plural(r.pending, "update")} pending`, text: String(r.pending) }));
+	if (r.security > 0) out.push(mk(`sec ${r.security}`, "bad", `${plural(r.security, "security update")} pending`));
+	if (r.rebootNeeded) out.push(mk("↻", "warn", "Reboot pending to finish an update"));
+	if (r.kernelBehind) out.push(mk("K", "warn", `Kernel behind: running ${r.eff?.os?.kernel_running ?? "?"}, installed ${r.eff?.os?.kernel_installed ?? "?"}`));
+	const m = r.monthly?.result && MONTHLY[r.monthly.result];
+	if (m) out.push(mk(m[0], m[1], `Monthly patch run ${r.monthly.month ?? ""}: ${r.monthly.result}${r.monthly.detail ? ` (${r.monthly.detail})` : ""}`));
+	if (r.issues.includes("stale")) out.push(mk("stale", "dim", `Collected ${ago(r.eff?.collected_at)}`));
+	return out;
+}
+function unitsCell(r) {
+	const out = [];
+	if (r.watched.length) {
+		const ok = r.watched.length - r.watchedDown.length;
+		out.push(h("span", { class: `num${r.watchedDown.length ? " bad-text" : ""}`, title: r.watchedDown.length ? `Down: ${r.watchedDown.map((u) => `${u.unit} (${u.active}/${u.sub})`).join(", ")}` : "All watched units active", text: `${ok}/${r.watched.length}` }));
+	} else out.push(mk("—", "dim", r.inv ? "No watched units: the owner lists them in remediation.json (services / watch_units)" : "Not collected yet"));
+	if (r.failedUnits.length) out.push(mk(`f ${r.failedUnits.length}`, "bad", `Failed units: ${r.failedUnits.join(", ")}`));
+	return out;
+}
+function flagsCell(r) {
+	const shown = r.tags.filter((t) => !TAG_HIDDEN(t));
+	const chips = shown.slice(0, 3).map((t) => { const [s, c] = TAG_SHORT[t] ?? [t.length > 8 ? `${t.slice(0, 7)}…` : t, "dim"]; return mk(s, `chip ${c}`, t); });
+	if (shown.length > 3) chips.push(mk(`+${shown.length - 3}`, "chip dim", shown.slice(3).join(", ")));
+	return chips;
+}
+function rowData(r) {
+	const others = r.networks.length > 1 ? r.networks.map((n) => n.network) : null;
+	return { r, sig: JSON.stringify([r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at]), others };
+}
+function buildRow({ r, sig, others }) {
+	const td = (col, ...kids) => h("td", { "data-col": col }, ...kids);
+	const box = h("input", { type: "checkbox", "aria-label": `Select ${r.name}`, tabindex: "-1", onclick: (ev) => { ev.stopPropagation(); toggleSelect(r.name, ev.target.checked); } });
+	box.checked = ui.selected.has(r.name);
+	const tr = h("tr", { class: `vrow${r.running ? "" : " off"}`, "data-vm": r.name, "data-sig": sig, tabindex: "-1", "aria-selected": ui.selected.has(r.name) ? "true" : "false" },
+		td("sel", box),
+		td("state", h("span", { class: `pstate ${String(r.power).toLowerCase()}`, title: r.power }, h("span", { class: "sr-only", text: r.power }))),
+		td("name", h("span", { class: "vname", text: r.name }), others ? h("span", { class: "mh", title: `On ${others.length} networks: ${others.join(", ")}`, text: `+${others.length - 1}` }) : null),
+		td("os", h("span", { title: r.os ?? "", text: r.osShort })),
+		td("ip", r.ip ?? "—"),
+		td("res", h("span", { title: `${r.vcpus ?? "?"} vCPU · ${r.memGib ?? "?"} GiB`, text: `${r.vcpus ?? "?"}·${r.memGib ?? "?"}` })),
+		td("uptime", r.running ? fmtDur(r.upS) : "—"),
+		td("patch", ...patchCell(r)),
+		td("units", ...unitsCell(r)),
+		td("flags", ...flagsCell(r)));
+	tr.addEventListener("click", (ev) => { if (ev.target.closest("input")) return; setCursor(r.name, true); hooks.openInspector(r.name); });
+	return tr;
+}
+
+// ---- the skeleton (built once) -----------------------------------------------------------------------------------
+function seg(label, table, key) {
+	return h("div", { class: "seg", role: "group", "aria-label": label }, Object.entries(table).map(([k, text]) =>
+		h("button", { type: "button", class: `seg-opt${fv[key] === k ? " active" : ""}`, "data-k": k, "aria-pressed": fv[key] === k ? "true" : "false", text,
+			onclick: (ev) => { fv[key] = k; saveView(); $$(".seg-opt", ev.target.parentNode).forEach((b) => { const on = b.dataset.k === k; b.classList.toggle("active", on); b.setAttribute("aria-pressed", on ? "true" : "false"); }); paint(); } })));
+}
+function select(label, table, key) {
+	const s = h("select", { class: "input sel", "aria-label": label, onchange: (ev) => { fv[key] = ev.target.value; saveView(); paint(); } },
+		Object.entries(table).map(([k, text]) => h("option", { value: k, text })));
+	s.value = fv[key];
+	return s;
+}
+function buildSkeleton(body) {
+	const search = h("input", { type: "search", class: "input search", id: "fleet-q", placeholder: "search name, ip, os, tag, network", "aria-label": "Search VMs (/)", autocomplete: "off", spellcheck: "false" });
+	search.value = fv.q;
+	search.addEventListener("input", () => { fv.q = search.value; saveView(); paint(); });
+	search.addEventListener("keydown", (ev) => {
+		if (ev.key === "Escape") { ev.stopPropagation(); if (search.value) { search.value = ""; fv.q = ""; saveView(); paint(); } else search.blur(); }
+		if (ev.key === "ArrowDown" || ev.key === "Enter") { ev.preventDefault(); search.blur(); moveCursor(0); }
+	});
+	const headRow = h("tr", {}, COLS.map((c) => h("th", { "data-col": c.col, scope: "col", title: c.title, "aria-sort": c.sort ? "none" : null },
+		c.sort ? h("button", { type: "button", class: "th-btn", "data-sort": c.sort, onclick: () => { if (fv.sort === c.sort) fv.dir = -fv.dir; else { fv.sort = c.sort; fv.dir = 1; } saveView(); paint(); } }, c.label, h("span", { class: "arr", "aria-hidden": "true" }))
+			: c.col === "sel" ? h("input", { type: "checkbox", id: "fleet-all", "aria-label": "Select all shown VMs", onclick: (ev) => selectAllShown(ev.target.checked) }) : c.label)));
+	body.replaceChildren(
+		h("div", { class: "strip", id: "fleet-strip", role: "group", "aria-label": "Compliance: click a counter to filter" }),
+		h("div", { class: "fleet-tools" },
+			h("div", { class: "search-wrap" }, search, h("span", { class: "kbd", "aria-hidden": "true", text: "/" })),
+			seg("Power state", POWER, "power"), seg("Operating system", OSK, "os"), seg("Role", ROLE, "role"),
+			select("Patch policy", POLICY, "policy"), select("Group by", GROUP, "group"),
+			h("button", { type: "button", class: "btn ghost reset", id: "fleet-reset", text: "reset", title: "Clear the search and every filter", onclick: resetView })),
+		h("div", { class: "selbar", id: "fleet-selbar", hidden: true, role: "region", "aria-label": "Selection" },
+			h("span", { class: "label", id: "fleet-selcount" }),
+			h("button", { type: "button", class: "btn", text: "ask the agent about these", onclick: () => hooks.askAbout([...ui.selected]) }),
+			h("button", { type: "button", class: "btn ghost", text: "clear", onclick: () => { ui.selected.clear(); paint(); } })),
+		h("div", { class: "callout note inv-note", id: "fleet-note", hidden: true }),
+		h("div", { class: "fleet-scroll", id: "fleet-scroll" },
+			h("table", { class: "fleet-table", "aria-label": "VMs", "aria-multiselectable": "true" }, h("thead", {}, headRow), h("tbody", { id: "fleet-body" }))),
+		h("div", { class: "fleet-foot" },
+			h("span", { class: "updated", id: "fleet-updated" }),
+			h("div", { class: "grow" }),
+			h("span", { class: "hint", id: "fleet-refresh-out", role: "status" }),
+			h("button", { type: "button", class: "btn ghost", id: "fleet-collect", text: "collect inventory now", title: "Ask the broker to collect the inventory of every VM now (read-only, about a minute)", onclick: (ev) => refreshInventory(null, ev.target, $("#fleet-refresh-out")) })));
+	$("#fleet-body").addEventListener("keydown", tableKeys);
+	ui.built = true;
+}
+function resetView() {
+	Object.assign(fv, DEFAULT_VIEW, { group: fv.group, sort: fv.sort, dir: fv.dir }); saveView();
+	const body = $("#tab-fleet"); ui.built = false; buildSkeleton(body); ui.rowEls.clear(); paint();
+}
+
+/** POST /api/inventory/refresh for one VM (name) or all (null); the outcome goes into `out` (409: one is running,
+ *  429: the same scope ran under 2 minutes ago; the broker's own text is shown). Shared with the inspector. */
+export async function refreshInventory(name, btn, out) {
+	if (btn) btn.disabled = true;
+	out.className = "hint"; out.textContent = "asking the broker…";
+	try {
+		const r = await api("/api/inventory/refresh", { method: "POST", body: JSON.stringify(name ? { vm: name } : {}) });
+		out.textContent = `Collecting ${r.vms?.length === 1 ? r.vms[0] : plural(r.vms?.length ?? 0, "VM")}; the table updates when it is done (about a minute).`;
+		setTimeout(() => { renderFleet().catch(() => {}); }, 30_000); setTimeout(() => { renderFleet().catch(() => {}); }, 90_000);
+	} catch (e) {
+		out.className = "hint err";
+		out.textContent = e.status === 409 ? `Already collecting: ${e.message}` : e.status === 429 ? `Collected under 2 minutes ago: ${e.message}` : `Not started: ${e.message}`;
+	} finally { if (btn) setTimeout(() => { btn.disabled = false; }, 3000); }
+}
+
+// ---- painting (in place) -----------------------------------------------------------------------------------------
+function paintStrip() {
+	const strip = $("#fleet-strip");
+	const counts = Object.fromEntries(Object.keys(ISSUES).map((k) => [k, fleet.rows.filter((r) => r.issues.includes(k)).length]));
+	const btns = Object.entries(ISSUES).map(([k, d]) => {
+		const tot = summaryTotal(k);
+		return h("button", { type: "button", class: `ctr${counts[k] ? (k === "stale" ? " warn" : " bad") : ""}${fv.issue === k ? " on" : ""}${k === "attention" ? " lead" : ""}`, "aria-pressed": fv.issue === k ? "true" : "false",
+			title: `${d.hint}${tot !== null && tot !== undefined ? ` (inventory total: ${tot})` : ""}. Click to ${fv.issue === k ? "clear the filter" : "show only these"}.`,
+			onclick: () => { fv.issue = fv.issue === k ? null : k; saveView(); paint(); } },
+		h("span", { class: "v num", text: String(counts[k]) }), h("span", { class: "l", text: d.label }));
+	});
+	const s = fleet.inventory?.summary;
+	btns.push(h("div", { class: "ctr-info" }, h("span", { class: "v num", text: `${fleet.rows.filter((r) => r.running).length}/${fleet.rows.length}` }), h("span", { class: "l", text: "running" }),
+		s ? h("span", { class: "l sub", text: `${s.patched_this_month}/${s.vms} patched this month${s.patch_failed ? ` · ${s.patch_failed} failed` : ""}` }) : null));
+	strip.replaceChildren(...btns);
+}
+export function paint() {
+	if (!ui.built) return;
+	paintStrip();
+	const groups = arrange();
+	const tbody = $("#fleet-body");
+	const want = [];
+	const order = [];
+	const nCols = COLS.length;
+	for (const g of groups) {
+		if (g.group) {
+			const key = `g:${g.group}`, collapsed = ui.collapsed.has(g.group);
+			const attn = g.rows.filter((r) => r.issues.includes("attention")).length;
+			const sig = JSON.stringify([g.rows.length, attn, collapsed]);
+			let el = ui.rowEls.get(key);
+			if (!el || el.dataset.sig !== sig) {
+				el = h("tr", { class: "grp", "data-sig": sig }, h("th", { colspan: String(nCols), scope: "colgroup" },
+					h("button", { type: "button", class: "grp-btn", "aria-expanded": collapsed ? "false" : "true", onclick: () => { if (ui.collapsed.has(g.group)) ui.collapsed.delete(g.group); else ui.collapsed.add(g.group); paint(); } },
+						h("span", { class: "caret", "aria-hidden": "true", text: collapsed ? "▸" : "▾" }), h("span", { text: g.group }), h("span", { class: "muted", text: ` · ${plural(g.rows.length, "vm")}` }),
+						attn ? h("span", { class: "bad-text", text: ` · ${attn} need${attn === 1 ? "s" : ""} attention` }) : null)));
+				ui.rowEls.set(key, el);
+			}
+			want.push(el);
+			if (collapsed) continue;
+		}
+		for (const r of g.rows) {
+			const d = rowData(r); const key = `v:${r.name}`;
+			let el = ui.rowEls.get(key);
+			if (!el || el.dataset.sig !== d.sig) { const fresh = buildRow(d); if (el && el.contains(document.activeElement)) queueMicrotask(() => fresh.focus()); el = fresh; ui.rowEls.set(key, el); }
+			want.push(el); order.push(r.name);
+		}
+	}
+	if (!want.some((el) => el.classList.contains("vrow"))) {
+		const any = fleet.rows.length;
+		want.push(h("tr", { class: "empty" }, h("td", { colspan: String(nCols) }, any ? h("span", {}, "No VM matches the search and filters. ", h("button", { type: "button", class: "btn ghost", text: "reset filters", onclick: resetView })) : h("span", { class: "hint", text: "No VMs: Xen Orchestra returned an empty list." }))));
+	}
+	// Reconcile: move or insert only what differs, so unchanged rows keep their DOM node (and focus).
+	want.forEach((el, i) => { if (tbody.children[i] !== el) tbody.insertBefore(el, tbody.children[i] ?? null); });
+	while (tbody.children.length > want.length) tbody.lastElementChild.remove();
+	ui.order = order;
+	// Per-row state that is not part of the signature.
+	for (const el of tbody.querySelectorAll("tr.vrow")) {
+		const n = el.dataset.vm, sel = ui.selected.has(n);
+		// (is-cursor / is-open, not "cursor": Intersect already has a .cursor class, the blinking caret of the chat)
+		el.classList.toggle("is-cursor", ui.cursor === n); el.classList.toggle("is-open", ui.open === n);
+		el.setAttribute("aria-selected", sel ? "true" : "false"); el.tabIndex = ui.cursor === n ? 0 : -1;
+		const box = el.querySelector("input"); if (box.checked !== sel) box.checked = sel;
+	}
+	for (const th of $$("#tab-fleet thead th[aria-sort]")) {
+		const k = th.querySelector(".th-btn").dataset.sort, on = fv.sort === k;
+		th.setAttribute("aria-sort", on ? (fv.dir === 1 ? "ascending" : "descending") : "none");
+		th.querySelector(".arr").textContent = on ? (fv.dir === 1 ? "↑" : "↓") : "";
+	}
+	const shown = order.length;
+	const all = $("#fleet-all"); all.checked = shown > 0 && order.every((n) => ui.selected.has(n)); all.indeterminate = !all.checked && order.some((n) => ui.selected.has(n));
+	$("#fleet-selbar").hidden = !ui.selected.size;
+	$("#fleet-selcount").textContent = `${ui.selected.size} selected`;
+	const filtered = shown !== fleet.rows.length;
+	$("#fleet-reset").hidden = !(fv.q || fv.issue || fv.power !== "all" || fv.os !== "all" || fv.role !== "all" || fv.policy !== "all");
+	const inv = fleet.inventory;
+	$("#fleet-updated").textContent = `${filtered ? `${shown} of ` : ""}${plural(fleet.rows.length, "vm")} · inventory ${inv?.generated_at ? `${fmtDate(inv.generated_at).slice(5)} (${ago(inv.generated_at)})` : "not collected yet"}${inv?.running ? " · collecting now" : inv?.next_run ? ` · next ${fmtDate(inv.next_run).slice(11)}` : ""} · xo ${new Date(fleet.loadedAt).toLocaleTimeString("en-GB")}`;
+	const note = $("#fleet-note");
+	note.hidden = Boolean(inv && !fleet.error);
+	if (!note.hidden) note.replaceChildren(h("span", { class: "label", text: "inventory" }), h("div", { text: fleet.error ? `The inventory did not load (${fleet.error}). Power, address and tags still come from Xen Orchestra; patch and unit columns show — until it does.` : "No inventory yet: patch and unit columns show — until the broker's first collection (every 6 h)." }));
+}
+
+// ---- selection and cursor ----------------------------------------------------------------------------------------
+function toggleSelect(name, on) { if (on ?? !ui.selected.has(name)) ui.selected.add(name); else ui.selected.delete(name); paint(); }
+function selectAllShown(on) { for (const n of ui.order) { if (on) ui.selected.add(n); else ui.selected.delete(n); } paint(); }
+function setCursor(name, focus) {
+	ui.cursor = name; paint();
+	const el = ui.rowEls.get(`v:${name}`);
+	if (el && focus) { el.focus({ preventScroll: true }); el.scrollIntoView({ block: "nearest" }); }
+}
+/** Move the keyboard cursor by `delta` rows (0: onto the current or first row). */
+function moveCursor(delta) {
+	if (!ui.order.length) return;
+	const i = ui.order.indexOf(ui.cursor);
+	const next = i < 0 ? 0 : Math.max(0, Math.min(ui.order.length - 1, i + delta));
+	setCursor(ui.order[next], true);
+}
+function tableKeys(ev) { if (fleetKey(ev)) { ev.preventDefault(); ev.stopPropagation(); } }
+/** Keyboard handling for the fleet tab; returns true when the key was used. Called by app.js for page-level keys and
+ *  by the table itself. */
+export function fleetKey(ev) {
+	const inTable = Boolean(ev.target.closest?.("#fleet-body"));
+	switch (ev.key) {
+		case "j": moveCursor(1); return true;
+		case "k": moveCursor(-1); return true;
+		case "ArrowDown": if (!inTable) return false; moveCursor(1); return true;
+		case "ArrowUp": if (!inTable) return false; moveCursor(-1); return true;
+		case "Home": if (!inTable) return false; setCursor(ui.order[0], true); return true;
+		case "End": if (!inTable) return false; setCursor(ui.order.at(-1), true); return true;
+		case "Enter": if (!ui.cursor) return false; hooks.openInspector(ui.cursor); return true;
+		case "x": case " ": if (!ui.cursor || (ev.key === " " && !inTable)) return false; toggleSelect(ui.cursor); return true;
+		case "/": $("#fleet-q")?.focus(); $("#fleet-q")?.select(); return true;
+		default: return false;
+	}
+}
+/** The inspector tells the table which VM is open (highlighted row; the cursor follows it). */
+export function setOpen(name) {
+	ui.open = name; if (name) ui.cursor = name; paint();
+	if (name) ui.rowEls.get(`v:${name}`)?.scrollIntoView({ block: "nearest" });
+}
+export function focusCursorRow() { if (ui.cursor) ui.rowEls.get(`v:${ui.cursor}`)?.focus({ preventScroll: true }); }
+
+/** Load the data and paint. Keeps the scroll position of the table (the reconcile keeps nodes; this is a guard for
+ *  the rare full rebuild). */
+export async function renderFleet() {
+	const body = $("#tab-fleet");
+	if (!ui.built) buildSkeleton(body);
+	const sc = $("#fleet-scroll"), top = sc.scrollTop;
+	await loadFleet();
+	// Forget ticks for VMs that no longer exist.
+	for (const n of [...ui.selected]) if (!fleet.byName.has(n)) ui.selected.delete(n);
+	paint();
+	sc.scrollTop = top;
+}

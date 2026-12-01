@@ -1,0 +1,131 @@
+// core.js: shared helpers for the vmh000 agent console (phase 9). Every other module imports from here.
+//
+// What lives here: DOM helpers ($, $$, h), escaping (esc) and the small escaping markdown renderer (md), date and
+// size formatters, the api() layer every request goes through, the view() shorthand for the broker's read verbs,
+// validated localStorage preferences, and a tiny hook registry that lets modules call each other without
+// circular imports (app.js fills it at start).
+//
+// The api() layer is a seam on purpose: the dev-only mock-up (agent/web-dev/build-mockup.mjs) installs a fixture
+// transport with setTransport(), so the very same modules run on fixtures with no network access. In the real console
+// no transport is installed and api() uses fetch() against the agent, exactly as before phase 9.
+//
+// Safety: every string from the server is inserted as text (textContent, the h() "text" attribute) or through
+// esc(); md() escapes first and only then adds a fixed set of tags. Guest output (inventory, process names, unit
+// names) is untrusted data and follows the same rule.
+
+export const $ = (s, el = document) => el.querySelector(s);
+export const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+export const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+/** Build an element. attrs: "class", "text" (textContent), "html" (only for md() output or fixed markup),
+ *  "on<event>" listeners, anything else as an attribute (true → empty attribute; null/undefined/false → left out).
+ *  Children: nodes, strings (as text) or arrays of them; null and undefined are skipped. */
+export const h = (tag, attrs = {}, ...kids) => {
+	const el = document.createElement(tag);
+	for (const [k, v] of Object.entries(attrs)) {
+		if (v === undefined || v === null || v === false) continue;
+		if (k === "class") el.className = v; else if (k === "text") el.textContent = v; else if (k === "html") el.innerHTML = v;
+		else if (k.startsWith("on")) el.addEventListener(k.slice(2), v); else el.setAttribute(k, v === true ? "" : v);
+	}
+	for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+	return el;
+};
+
+// ---- formatters ---------------------------------------------------------------------------------------------
+export const fmtDate = (iso) => (iso ? String(iso).slice(0, 16).replace("T", " ").replace(/-/g, ".") : "—"); // Intersect dates: 2026.11.30 11:42
+export const gib = (n) => (typeof n === "number" ? `${n.toLocaleString("en-GB", { maximumFractionDigits: 1 })} GiB` : "—");
+/** A duration in seconds as a short figure: "45 s", "12 min", "5 h", "12 d". null/NaN → "—". */
+export const fmtDur = (s) => {
+	if (typeof s !== "number" || !Number.isFinite(s) || s < 0) return "—";
+	return s < 60 ? `${Math.round(s)} s` : s < 3600 ? `${Math.floor(s / 60)} min` : s < 172_800 ? `${Math.floor(s / 3600)} h` : `${Math.floor(s / 86_400)} d`;
+};
+/** Seconds since an ISO time (null when absent or unparsable). */
+export const ageS = (iso) => { const t = Date.parse(iso ?? ""); return Number.isFinite(t) ? Math.max(0, (Date.now() - t) / 1000) : null; };
+/** "3 h ago" style age of an ISO time, or "never". */
+export const ago = (iso) => { const a = ageS(iso); return a === null ? "never" : `${fmtDur(a)} ago`; };
+export const plural = (n, word, many = `${word}s`) => `${n} ${n === 1 ? word : many}`;
+
+/** A thin horizontal bar (the .prog style of the rail); `hot` turns it to the warning colour. Width is set through
+ *  the CSSOM, which the Content-Security-Policy allows (no style attribute in markup). */
+export function bar(pct, hot = 85) {
+	const b = h("div", { class: `prog${pct >= hot ? " hot" : ""}`, role: "img", "aria-label": `${Math.round(pct)} %` }, h("i"));
+	b.firstChild.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+	return b;
+}
+export function kv(k, v) { return h("div", { class: "kv" }, h("span", { text: k }), h("span", { class: "num", text: v })); }
+
+// ---- minimal, escaping markdown (the model answers in markdown: tables, lists, bold, code) -----------------------
+export function md(src) {
+	const lines = esc(src).split("\n");
+	const out = [];
+	const inline = (t) => t.replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/(^|\W)\*([^*\s][^*]*)\*(?=\W|$)/g, "$1<em>$2</em>");
+	for (let i = 0; i < lines.length; ) {
+		const l = lines[i];
+		if (/^```/.test(l)) { const buf = []; i++; while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]); i++; out.push(`<pre class="code">${buf.join("\n")}</pre>`); continue; }
+		if (/^\s*\|.*\|\s*$/.test(l) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+			const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => inline(c.trim()));
+			const head = cells(l); i += 2; const rows = [];
+			while (i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i])) rows.push(cells(lines[i++]));
+			out.push(`<table class="table"><thead><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
+			continue;
+		}
+		if (/^\s*[-*] /.test(l)) { const items = []; while (i < lines.length && /^\s*[-*] /.test(lines[i])) items.push(inline(lines[i++].replace(/^\s*[-*] /, ""))); out.push(`<ul>${items.map((x) => `<li>${x}</li>`).join("")}</ul>`); continue; }
+		if (/^\s*\d+[.)] /.test(l)) { const items = []; while (i < lines.length && /^\s*\d+[.)] /.test(lines[i])) items.push(inline(lines[i++].replace(/^\s*\d+[.)] /, ""))); out.push(`<ol>${items.map((x) => `<li>${x}</li>`).join("")}</ol>`); continue; }
+		if (/^#{1,6} /.test(l)) { out.push(`<h4>${inline(l.replace(/^#+ /, ""))}</h4>`); i++; continue; }
+		if (!l.trim()) { i++; continue; }
+		const para = []; while (i < lines.length && lines[i].trim() && !/^(```|\s*[-*] |\s*\d+[.)] |#{1,6} |\s*\|)/.test(lines[i])) para.push(inline(lines[i++]));
+		if (para.length) out.push(`<p>${para.join("<br>")}</p>`); else { out.push(`<p>${inline(l)}</p>`); i++; }
+	}
+	return out.join("");
+}
+
+// ---- the api layer ---------------------------------------------------------------------------------------------
+// transport: null in the real console (fetch is used); the mock-up installs { api(path, opts) → Promise<{status, body}>,
+// stream(url) → an EventSource-like object }. Nothing else in the console talks to the network directly, apart from
+// the two fire-and-forget calls in approvals.js and app.js (client-error trace, logout), which are harmless to miss.
+let transport = null;
+export function setTransport(t) { transport = t; }
+
+/** An error that keeps the HTTP status, so callers can tell 409/429 (refresh) or 404 apart from other failures. */
+export class ApiError extends Error { constructor(message, status) { super(message); this.status = status; } }
+
+export async function api(path, opts = {}) {
+	if (transport) {
+		const r = await transport.api(path, opts);
+		if (r.status >= 400) throw new ApiError(r.body?.error ?? `HTTP ${r.status}`, r.status);
+		return r.body;
+	}
+	const r = await fetch(path, { credentials: "same-origin", ...opts, headers: { "x-requested-with": "vmh000-ui", ...(opts.body ? { "content-type": "application/json" } : {}), ...(opts.headers ?? {}) } });
+	if (r.status === 401) { location.href = "/"; throw new ApiError("signed out", 401); }
+	const j = await r.json().catch(() => ({}));
+	if (!r.ok) throw new ApiError(j.error ?? `HTTP ${r.status}`, r.status);
+	return j;
+}
+/** Open the Server-Sent Events stream of a conversation (the mock-up replaces it with a fixture stream). */
+export const openStream = (url) => (transport ? transport.stream(url) : new EventSource(url));
+/** A broker read verb through the agent: /api/view/<verb>[?query]. */
+export const view = (v, q = "") => api(`/api/view/${v}${q}`);
+export const nameQ = (name) => `?name=${encodeURIComponent(name)}`;
+
+// ---- preferences (localStorage) ---------------------------------------------------------------------------------
+// Values are stored as JSON and VALIDATED on the way back: a stored value from an older version, a hand-edited one or
+// an inherited property name ("constructor") must never break the page on every load (E083). Every reader passes a
+// check; anything that fails it falls back to the default. Storage can be unavailable (private window): both helpers
+// swallow those errors.
+export function loadPref(key, fallback, check) {
+	try { const raw = localStorage.getItem(key); if (raw === null) return fallback; const v = JSON.parse(raw); return check(v) ? v : fallback; }
+	catch { return fallback; }
+}
+export function savePref(key, value) { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} }
+/** Is v one of the own keys of the table (never an inherited name)? */
+export const oneOf = (table, v) => typeof v === "string" && Object.hasOwn(table, v);
+
+// ---- hooks between modules --------------------------------------------------------------------------------------
+// app.js sets these at start; modules call them instead of importing app.js (no import cycles, and the mock-up bundle
+// can concatenate the modules in a fixed order).
+//   showTab(name)          switch the right panel's tab
+//   openInspector(name)    open the VM inspector drawer on a VM
+//   askAbout(names, text?) pre-fill the composer with a question about these VMs and focus it
+//   renderApprovals()      re-read the approvals list (after a stop/release request)
+//   currentTab()           the panel tab on show
+export const hooks = { showTab() {}, openInspector() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet" };

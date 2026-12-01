@@ -1,8 +1,10 @@
 <!doctype html>
 <!-- index.html: the vmh000 management agent console (PLAN.md phases 4-5; changes need the owner's approval).
-     Intersect app layout (ui_kits/app): top bar, conversation rail, chat, and a right-hand panel with
-     the VM map, host, backups and log. All behaviour is in app.js; all styling in app.css and the
-     Intersect tokens (no inline styles or scripts: the Content-Security-Policy forbids them). -->
+     Intersect app layout (ui_kits/app): top bar, conversation rail, chat, and a resizable right-hand panel
+     with the fleet (default), network, host, backups, log and watch tabs, plus the VM inspector drawer
+     (phase 9). Behaviour is in app.js and the ES modules it imports (core, model, fleet, inspector, netmap,
+     panels, approvals, layout); styling in app.css and the Intersect tokens (no inline styles or scripts:
+     the Content-Security-Policy forbids them). -->
 <html lang="en-GB" data-theme="dark" data-density="compact">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -60,24 +62,22 @@
 
 <aside class="panel">
   <nav class="tabs" aria-label="Panels">
-    <button class="nav-item active" data-tab="map">map <span class="kbd">[M]</span></button>
+    <button class="nav-item active" data-tab="fleet">fleet <span class="kbd">[F]</span></button>
+    <button class="nav-item" data-tab="network">network <span class="kbd">[N]</span></button>
     <button class="nav-item" data-tab="host">host <span class="kbd">[H]</span></button>
     <button class="nav-item" data-tab="backups">backups <span class="kbd">[B]</span></button>
     <button class="nav-item" data-tab="log">log <span class="kbd">[L]</span></button>
     <button class="nav-item" data-tab="watch">watch <span class="kbd">[W]</span></button>
   </nav>
-  <section class="tab-body" id="tab-map"></section>
+  <section class="tab-body fleet" id="tab-fleet"></section>
+  <section class="tab-body" id="tab-network" hidden></section>
   <section class="tab-body" id="tab-host" hidden></section>
   <section class="tab-body" id="tab-backups" hidden></section>
   <section class="tab-body" id="tab-log" hidden></section>
   <section class="tab-body" id="tab-watch" hidden></section>
+  <!-- phase 9: the VM inspector (inspector.js), a drawer over the tab body; replaces the old VM dialog -->
+  <section class="inspector" id="inspector" role="region" aria-labelledby="insp-title" hidden></section>
 </aside>
 
-<div class="dialog-backdrop" id="vm-dialog" hidden>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="vm-dialog-title">
-    <div class="dialog-body" id="vm-dialog-body"></div>
-    <div class="dialog-actions"><button class="btn" id="vm-dialog-close">close <span class="kbd">[esc]</span></button></div>
-  </div>
-</div>
 </body>
 </html>
