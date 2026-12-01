@@ -326,5 +326,28 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const good = outcome(() => wa.verifyAssertion(assertWith(k1, wa.assertionOptions("assert-test").publicKey.challenge), "assert-test"));
 			check("E106: (control) a valid assertion still verifies", good === "ok", good);
 		}
+		// E034: the passkey store is written atomically with a .bak, a damaged store is a clear refusal (never trust on
+		// first use), and attested data too short for its credential id is a refusal, not a RangeError.
+		{
+			const dir = join(root, "wa-e034"); mkdirSync(dir, { recursive: true });
+			const fresh = (n: string) => createWebAuthn(join(dir, `${n}.json`)); // one empty scratch store per case
+			const k1 = softKey();
+			const r1 = outcome(() => { const wa = fresh("short"); wa.register(regBody(k1, wa.registrationOptions().publicKey.challenge, { ad: authData(0x45).subarray(0, 40) })); });
+			const r1b = outcome(() => { const wa = fresh("short2"); wa.register(regBody(k1, wa.registrationOptions().publicKey.challenge, { ad: authData(0x45, k1.credId).subarray(0, 60) })); });
+			check("E034: attested data shorter than 55 bytes, or than its credential id, is refused (400), not a RangeError (500)", r1 === "refused" && r1b === "refused", `${r1} ${r1b}`);
+			const store = join(dir, "main.json");
+			const wa = createWebAuthn(store);
+			wa.register(regBody(k1, wa.registrationOptions().publicKey.challenge));
+			const opts = wa.registrationOptions();
+			const r6 = outcome(() => wa.register(regBody(softKey(), opts.publicKey.challenge, { existing: assertWith(k1, (opts as any).existing.publicKey.challenge) })));
+			const bak = store + ".bak";
+			check("E034: a second passkey is written atomically and the previous store is kept as .bak", r6 === "ok" && wa.count() === 2 && existsSync(bak)
+				&& JSON.parse(readFileSync(bak, "utf8")).credentials.length === 1 && !readdirSync(dir).some((f) => f.endsWith(".tmp")), r6);
+			writeFileSync(store, '{"credentials":[{"id":"x"');
+			const r7 = outcome(() => wa.registrationOptions()), r8 = outcome(() => wa.register(regBody(softKey(), "x"))), r9 = outcome(() => wa.verifyAssertion(assertWith(k1, "x"), "assert-test"));
+			check("E034: a damaged passkey store is refused with a clear error (400), never read as empty (no trust on first use)", [r7, r8, r9].every((r) => r === "refused"), [r7, r8, r9].join(" | "));
+			writeFileSync(store, '{"something":"else"}');
+			check("E034: a store without a credentials list is refused too, never read as empty", outcome(() => wa.registrationOptions()) === "refused");
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

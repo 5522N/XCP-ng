@@ -16,7 +16,7 @@
 //   - The store is a JSON file (default ~/.local/share/vmh000-xcpng/passkeys.json, mode 600). Tests use a
 //     scratch file so a test key can never become the live trust anchor.
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 
 export const RP_ID = "localhost";
@@ -36,8 +36,28 @@ const sha256 = (b: Buffer | string) => createHash("sha256").update(b).digest();
 
 export function createWebAuthn(storeFile: string) {
 	const challenges = new Map<string, { purpose: string; expires: number }>();
-	const load = (): Store => (existsSync(storeFile) ? JSON.parse(readFileSync(storeFile, "utf8")) : { credentials: [] });
-	const save = (s: Store) => { mkdirSync(dirname(storeFile), { recursive: true }); writeFileSync(storeFile, JSON.stringify(s, null, 1), { mode: 0o600 }); };
+	// The store is the trust anchor (E034). A damaged one is a clear, logged refusal, NEVER an empty store: an empty
+	// store would mean trust on first use, so anyone could register the "first" passkey. Only a missing file is empty.
+	const load = (): Store => {
+		if (!existsSync(storeFile)) return { credentials: [] };
+		let s: any;
+		try { s = JSON.parse(readFileSync(storeFile, "utf8")); } catch { s = undefined; }
+		if (!s || typeof s !== "object" || !Array.isArray(s.credentials)) {
+			console.error(`${new Date().toISOString()} webauthn: the passkey store ${storeFile} is unreadable or damaged; restore it (the previous version is ${storeFile}.bak)`);
+			throw new WebAuthnError("the passkey store (passkeys.json) is unreadable or damaged: no approval or registration until the owner restores it (passkeys.json.bak holds the previous version)");
+		}
+		return s;
+	};
+	// Atomic write (E034): the new text goes to a temporary file, is flushed, and is renamed over the store, so a crash
+	// leaves the old or the new store, never half of one. The previous version is kept as .bak (mode 600).
+	const save = (s: Store) => {
+		mkdirSync(dirname(storeFile), { recursive: true });
+		const tmp = `${storeFile}.tmp`;
+		const fd = openSync(tmp, "w", 0o600);
+		try { writeSync(fd, JSON.stringify(s, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
+		if (existsSync(storeFile)) { writeFileSync(`${storeFile}.bak`, readFileSync(storeFile), { mode: 0o600 }); chmodSync(`${storeFile}.bak`, 0o600); }
+		renameSync(tmp, storeFile);
+	};
 
 	/** A new single-use challenge for one purpose. */
 	function challenge(purpose: string): string {
@@ -124,7 +144,10 @@ export function createWebAuthn(storeFile: string) {
 		const flags = checkAuthData(authData);
 		if (!(flags & 0x40)) throw new WebAuthnError("no attested credential data");
 		// Attested credential data: aaguid (16) | credIdLen (2) | credId | publicKey (COSE, not parsed)
+		// The fixed part is 55 bytes; shorter data made readUInt16BE throw a RangeError (HTTP 500) (E034).
+		if (authData.length < 55) throw new WebAuthnError("attested credential data too short");
 		const len = authData.readUInt16BE(53);
+		if (authData.length < 55 + len) throw new WebAuthnError("attested credential data shorter than its credential id");
 		if (!authData.subarray(55, 55 + len).equals(credId)) throw new WebAuthnError("credential id does not match the authenticator data");
 		try { createPublicKey({ key: spki, format: "der", type: "spki" }); } catch { throw new WebAuthnError("public key is not valid SPKI"); }
 		if (s.credentials.some((c) => c.id === b64u(credId))) throw new WebAuthnError("credential already registered");
