@@ -66,6 +66,14 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				try { after = await brokerPost(exec, `plans/${plan.id}/execute`, {}, api.signal); }
 				catch (e: any) {
 					if (e.status === 423 && (cp?.tries ?? 0) < LOCK_RETRIES) return sleep(LOCK_RETRY_MS, "approved", (cp?.tries ?? 0) + 1);
+					// H12 (F08): 409 means the plan is no longer approved at the broker: denied because its VM was contained
+					// after the approval, sent back to the owner, lapsed, or denied by the owner meanwhile. Read it again and
+					// react to what it is NOW (a plan back to "pending" waits for the owner again). Only a status other than
+					// "approved" is followed, so this can never execute twice; a failed re-read keeps the text below.
+					if (e.status === 409) {
+						const now: any = await brokerGet(cfg, `plans/${plan.id}`, api.signal).catch(() => undefined);
+						if (now?.id === plan.id && typeof now.status === "string" && now.status !== "approved") return react(now, now.status === "pending", undefined, api, context);
+					}
 					return text(`Approved by the owner, but the broker did not run it: ${e.message}. Plan ${plan.id} (${plan.summary}) is still approved and unrun; tell the owner.`, true);
 				}
 				return react(after, false, undefined, api, context);
