@@ -75,7 +75,12 @@ function run(cmd: string, args: string[], opts: { timeoutMs?: number; input?: st
 
 /** Names of the generic-password items in the vmh000 service (attributes only; no values). */
 async function secretNames(): Promise<string[]> {
-	const { out } = await run("/usr/bin/security", ["dump-keychain", KEYCHAIN], { timeoutMs: 30_000 });
+	return secretNamesFrom(await run("/usr/bin/security", ["dump-keychain", KEYCHAIN], { timeoutMs: 30_000 }));
+}
+/** Item names from `security dump-keychain` output. E025: a failed listing (locked keychain, time limit) used to read
+ *  as "no items", and the refresh then emptied the exact-value scrub list: it now THROWS, and the caller keeps what it had. */
+export function secretNamesFrom({ code, out, incomplete }: { code: number; out: string; incomplete?: string }): string[] {
+	if (code !== 0 || incomplete) throw new Error(`could not list the Keychain items (exit ${code}${incomplete ? `, ${incomplete}` : ""})`);
 	const names = new Set<string>();
 	for (const item of out.split("keychain: ")) {
 		if (!item.includes(`"svce"<blob>="${SERVICE}"`)) continue;
@@ -93,16 +98,19 @@ async function secretGet(name: string): Promise<string | undefined> {
 
 type Known = { name: string; value: string };
 let KNOWN: Known[] = [];
-async function loadKnownSecrets(): Promise<{ loaded: number; skipped: number }> {
+async function loadKnownSecrets(src: { names: () => Promise<string[]>; get: (name: string) => Promise<string | undefined> } = { names: secretNames, get: secretGet }): Promise<{ loaded: number; skipped: number }> {
 	const known: Known[] = [];
 	let skipped = 0;
-	for (const name of await secretNames()) {
+	for (const name of await src.names()) {
 		if (name.endsWith("_USER")) { skipped++; continue; }
-		const value = await secretGet(name);
+		const value = await src.get(name);
 		if (value === undefined || value.length < 8) { skipped++; continue; }
 		known.push({ name, value });
 	}
-	KNOWN = known;
+	// Merged, never replaced (E025): a value that could not be read this time, or the old value of a rotated secret,
+	// stays scrubbed until the broker restarts. A listing that failed has already thrown above, leaving KNOWN as it was.
+	const fresh = new Set(known.map((k) => k.value));
+	KNOWN = [...known, ...KNOWN.filter((k) => !fresh.has(k.value))];
 	return { loaded: known.length, skipped };
 }
 
@@ -903,6 +911,19 @@ async function selftest(): Promise<number> {
 	wa = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`)); // never the live store
 	const k = await loadKnownSecrets();
 	check("real secrets registered for scrubbing (values held in memory only)", k.loaded > 0 && KNOWN.some((x) => x.name === "BROKER_TOKEN"), `${k.loaded} registered incl. BROKER_TOKEN, ${k.skipped} skipped`);
+	{
+		// E025: the hourly refresh must never shrink the exact-value list because the Keychain could not be read. Fake
+		// sources only (no Keychain access here); the real list is put back afterwards.
+		const real = KNOWN;
+		let listingFailed = false;
+		try { secretNamesFrom({ code: 51, out: "" }); } catch { listingFailed = true; }
+		KNOWN = [{ name: "FAKE_A", value: "fake-old-value-aaaa" }, { name: "FAKE_B", value: "fake-old-value-bbbb" }];
+		await loadKnownSecrets({ names: async () => ["FAKE_A", "FAKE_B", "FAKE_USER"], get: async (n) => (n === "FAKE_B" ? "fake-new-value-bbbb" : undefined) });
+		const vals = new Set(KNOWN.map((x) => x.value));
+		check("E025: a failed Keychain listing is an error, and a value that could not be read or was rotated stays scrubbed", listingFailed
+			&& vals.has("fake-old-value-aaaa") && vals.has("fake-old-value-bbbb") && vals.has("fake-new-value-bbbb"), `listing ${listingFailed ? "refused" : "read as empty"}, ${KNOWN.length} values kept`);
+		KNOWN = real;
+	}
 
 	// 0. Real files the broker serves from: scrub them and count redactions BY LABEL only. An exact-value
 	//    hit ([REDACTED:<ITEM>]) would mean a real secret sits in a repo file: that is a FAIL to act on.
@@ -1353,6 +1374,22 @@ if (process.argv.includes("--selftest")) {
 	if (process.env.AUTOPILOT_OFF !== "1") { autopilot = createAutopilot(autopilotDeps()); autopilot.start(60_000); }
 	await startServer(token, PORT);
 	console.log(`${new Date().toISOString()} vmh000 broker (phase 5: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
-	// Re-read the Keychain hourly so a rotated credential is still scrubbed.
-	setInterval(() => { loadKnownSecrets().catch(() => {}); }, 3600_000).unref();
+	// Re-read the Keychain hourly so a rotated credential is still scrubbed. Counts only are logged (never names or values);
+	// a failed listing or fewer items read than last time is logged as an error and notified once (E025), and the values
+	// already held stay in use either way.
+	let lastLoaded = k.loaded, refreshFailing = false;
+	setInterval(() => {
+		loadKnownSecrets().then((r) => {
+			console.log(`${new Date().toISOString()} secret refresh: ${r.loaded} read, ${r.skipped} skipped, ${KNOWN.length} values scrubbed`);
+			if (r.loaded < lastLoaded) {
+				console.error(`${new Date().toISOString()} secret refresh: only ${r.loaded} of ${lastLoaded} items could be read; earlier values stay scrubbed`);
+				notifyMac("vmh000 broker", `Only ${r.loaded} of ${lastLoaded} Keychain items could be read for scrubbing; earlier values stay scrubbed.`).catch(() => {});
+			}
+			lastLoaded = r.loaded; refreshFailing = false;
+		}).catch((e: any) => {
+			console.error(`${new Date().toISOString()} secret refresh failed (${scrub(String(e?.message ?? e))}); the ${KNOWN.length} values already held stay in use`);
+			if (!refreshFailing) notifyMac("vmh000 broker", "The hourly Keychain refresh for scrubbing failed; the values already held stay in use.").catch(() => {});
+			refreshFailing = true;
+		});
+	}, 3600_000).unref();
 }
