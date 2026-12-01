@@ -19,6 +19,7 @@ const { RemoteExecutionEnv, RemoteError } = await import("@earendil-works/pi-env
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
 const scratch = mkdtempSync(join(tmpdir(), "sandbox-test-"));
+process.on("exit", () => rmSync(scratch, { recursive: true, force: true })); // also when a check throws part-way
 
 // The fake broker: GET /v1/sandboxes/<name> answers from this table; GET /v1/sandboxes lists it.
 const UUID = "11111111-2222-4333-8444-555555555555";
@@ -250,8 +251,6 @@ async function within(p: Promise<any>, ms: number) {
 	check("time limit: the timeout_s description says it includes connecting and asks for 60 s or more on a first call", /connect/i.test(desc) && /60 s/.test(desc), desc.slice(0, 600));
 }
 
-//@@NEXT@@
 
-rmSync(scratch, { recursive: true, force: true }); // the stub ssh, the program and the known_hosts file
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
