@@ -1,4 +1,5 @@
 # xcp-ng-manager .gitignore (moved from the scratchpad repo 2026-11-30, which ignored the same things).
+.gitignore
 
 # Secrets never live in files here: they are only in the macOS Keychain (service vmh000-xcpng).
 # These rules are a second line of defence in case one is ever written by mistake.
