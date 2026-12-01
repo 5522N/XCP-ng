@@ -23,7 +23,10 @@ export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "execut
 export type Plan = {
 	id: string; key: string; verb: string; args: Record<string, unknown>;
 	resolved: Record<string, unknown>; summary: string; created: string; expires: string; status: PlanStatus;
-	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; reason?: string };
+	// `via` says HOW a plan was approved (E031): "passkey" (the owner's Touch ID), "policy" (create()'s rules) or
+	// "autopilot" (createInternal). Code decides from `via`, never from the text of `by`, whose passkey label is free
+	// text chosen at registration. Plans approved before `via` existed are read by approvedByPolicy() below.
+	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string };
 	lapsed?: string; // set when an approval was not used within RUN_WINDOW_MS (status becomes "expired")
 	result?: unknown; job?: { pid: number; started: string; finished?: string; exit?: number; log: string; exitFile: string };
 };
@@ -70,6 +73,15 @@ export const ADMIN_OWNER = "ops";
 const INTERNAL_VERB_RE = /^rb_(start|reboot|service|backup|snapshot|patch)$/;
 const INTERNAL_KEY_PREFIX = "autopilot-";
 const isInternal = (p: { verb: string }) => INTERNAL_VERB_RE.test(p.verb);
+/** True when nobody's passkey approved this plan (policy or autopilot). A plan saved before `via` existed (it can
+ *  still be approved and unstarted for RUN_WINDOW_MS after an upgrade) is read from its text as before, except that
+ *  a text ending in a passkey fingerprint "(xxxx:xxxx:xxxx:xxxx)" is the owner's, whatever its label says. */
+function approvedByPolicy(p: Plan): boolean {
+	const via = p.decision?.via;
+	if (via) return via !== "passkey";
+	const by = String(p.decision?.by ?? "");
+	return by.startsWith("policy") && !/\([0-9a-f]{4}(?::[0-9a-f]{4}){3}\)$/.test(by);
+}
 
 export function createPlans(d: Deps) {
 	const dir = join(d.stateDir, "plans");
@@ -249,14 +261,14 @@ export function createPlans(d: Deps) {
 			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
 		// Policy approval (S5): sandbox create inside the quota, and sandbox reset, need no Touch ID.
 		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length) && !(resolved as any).contained) {
-			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (PHASE7.md S5: sandbox within quota)" };
+			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (PHASE7.md S5: sandbox within quota)", via: "policy" };
 			save(p);
 			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by policy (sandbox within quota, PHASE7.md S5).`);
 			return p;
 		}
 		// Phase 8: an emergency containment the policy allows runs at once.
 		if (p.verb === "vm_contain" && (resolved as any).policy) {
-			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: String((resolved as any).policy) };
+			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: String((resolved as any).policy), via: "policy" };
 			save(p);
 			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by ${(resolved as any).policy}.`);
 			return p;
@@ -277,7 +289,7 @@ export function createPlans(d: Deps) {
 		if (same) return same;
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb, args, resolved: args, summary,
 			created: new Date().toISOString(), expires: new Date(Date.now() + 3600_000).toISOString(), status: "approved",
-			decision: { kind: "approved", at: new Date().toISOString(), by } };
+			decision: { kind: "approved", at: new Date().toISOString(), by, via: "autopilot" } };
 		save(p);
 		await d.logmd(`Autopilot plan** \`${p.id}\`: ${summary}. Approved by ${by}.`);
 		return p;
@@ -292,7 +304,7 @@ export function createPlans(d: Deps) {
 		const p = load(id);
 		if (p.status !== "pending") throw new d.VerbError(409, `plan ${id} is ${p.status}`);
 		const c = d.verifyApproval(assertion, `approve:${p.id}`); // throws on anything wrong
-		p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: `${c.label} (${c.fingerprint})` }; save(p);
+		p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: `${c.label} (${c.fingerprint})`, via: "passkey" }; save(p);
 		await d.logmd(`Owner approved plan** \`${p.id}\` with passkey ${c.fingerprint} (Touch ID): ${p.summary}.`);
 		return p;
 	}
@@ -328,7 +340,7 @@ export function createPlans(d: Deps) {
 		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
 		// A policy-approved sandbox create is checked against the quota AGAIN, now: if another create was approved
 		// in the meantime and this one no longer fits, it goes back to the owner instead of running.
-		if (p.verb === "sandbox_create" && String(p.decision?.by ?? "").startsWith("policy")) {
+		if (p.verb === "sandbox_create" && approvedByPolicy(p)) {
 			const q = await quotaWith(p.resolved as any, p.id);
 			if (q.over.length) {
 				p.status = "pending"; p.decision = undefined; p.summary = `${p.summary} (OVER QUOTA at run time: ${q.over.join("; ")})`;
@@ -342,7 +354,7 @@ export function createPlans(d: Deps) {
 		if (p.verb === "vm_contain" || p.verb === "vm_release") {
 			p.status = "executing"; save(p);
 			await d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (no operation lock: emergency path).`);
-			const byOwner = !String(p.decision?.by ?? "").startsWith("policy");
+			const byOwner = !approvedByPolicy(p);
 			startJob(p, "vm-contain.sh", [p.verb === "vm_release" ? "release" : r0.mode, r0.vm, `${r0.reason} (plan ${p.id})`],
 				r0.vm === "xo" && byOwner ? { VMC_ALLOW_XO: "1" } : {});
 			save(p); return p;

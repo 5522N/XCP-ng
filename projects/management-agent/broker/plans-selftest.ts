@@ -151,5 +151,29 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const cp = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "shared-key-1" });
 			check("F06: a caller key equal to an internal plan's key never returns that (approved) internal plan", cp.id !== ir.id && cp.id !== other.id && cp.verb === "vm_start" && cp.status === "pending", `${cp.verb} ${cp.status}`);
 		}
+		// E031: "approved by policy" is a field (decision.via), not a text prefix a passkey label can imitate.
+		{
+			const { pp, signFor, waitJob, edit, w } = world(root, "e031", { label: "policy override" });
+			w.sandboxes.push({ name: "sbx-big", owner: "alpha", vcpus: 1, memory_gib: 1, disk_gib: 10 });
+			const over = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-n", vcpus: 2, memory_gib: 4, disk_gib: 20 }, as_owner: "alpha", key: "e031-1" });
+			check("E031: (setup) an over-quota sandbox create waits for the owner", over.status === "pending" && (await status(() => pp.execute(over.id))) === "409");
+			const ap = await pp.approve(over.id, signFor(over.id));
+			check("E031: the owner's passkey approval is recorded as via passkey", ap.status === "approved" && (ap.decision as any)?.via === "passkey" && String(ap.decision?.by).startsWith("policy override"), JSON.stringify(ap.decision));
+			const ex = await pp.execute(over.id);
+			check("E031: an owner-approved over-quota create runs, even with a passkey labelled 'policy …' (not sent back)", ex.status === "executing" && (await waitJob(over.id)).status === "done", ex.status);
+			const xc = await pp.create({ verb: "vm_contain", args: { name: "xo", reason: "flooding the LAN" }, as_owner: "ops", key: "e031-2" });
+			await pp.approve(xc.id, signFor(xc.id));
+			await pp.execute(xc.id);
+			const xd = await waitJob(xc.id);
+			check("E031: an owner-approved containment of xo gets VMC_ALLOW_XO even with a passkey labelled 'policy …'", /allow_xo=1/.test(JSON.stringify(xd.result)), JSON.stringify(xd.result));
+			const pol = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-p", owner: "beta", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "e031-3" });
+			check("E031: a policy approval is recorded as via policy", pol.status === "approved" && (pol.decision as any)?.via === "policy");
+			// A plan approved before this fix has no via: its text is read as before (policy, unless it ends in a passkey fingerprint).
+			edit(pol.id, (j) => { delete j.decision.via; });
+			w.sandboxes.push({ name: "sbx-beta-big", owner: "beta", vcpus: 8, memory_gib: 1, disk_gib: 10 });
+			check("E031: a policy plan approved before the fix (no via) is still re-checked against the quota", (await pp.execute(pol.id)).status === "pending");
+			const ri = await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", "autopilot-e031", "policy (autopilot test)");
+			check("E031: an autopilot plan is recorded as via autopilot", (ri.decision as any)?.via === "autopilot");
+		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
