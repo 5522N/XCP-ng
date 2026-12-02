@@ -23,7 +23,9 @@
 import { createHash } from "node:crypto";
 
 export type JournalLine = { t: string; prio: number; unit: string; msg: string };
-export type SweepSource = { vm: string; status: string; detail?: string; lines: JournalLine[]; bad?: number; truncated?: boolean };
+/** One guest's read. F26 (2026-12-02): `cut` names the journal priority bands (broker/logsweep.ts SWEEP_BANDS) whose read
+ *  was capped or did not finish; `incomplete` is set when the broker cut the whole read off at its time or output limit. */
+export type SweepSource = { vm: string; status: string; detail?: string; lines: JournalLine[]; bad?: number; truncated?: boolean; cut?: string[]; incomplete?: string };
 /** at: when the broker collected (its reply's `at`); window_min: how far back each guest was read (65). */
 export type Sweep = { sources: SweepSource[]; skipped: { vm: string; why: string }[]; not_swept?: string; at?: string; window_min?: number };
 export type Verdict = "routine" | "watch" | "act";
@@ -81,7 +83,9 @@ export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups
 	for (const s of sweep.sources) {
 		// "failed" (broker/logsweep.ts: journalctl exited non-zero, or the read was cut off) still carries the lines it did
 		// read: judge them (REVIEW-2); the VM stays in `down` and is reported as not readable. "unreachable" has none.
-		if (s.status !== "ok" && s.status !== "failed") continue;
+		// F26: "incomplete" (the broker cut the read off at its time or output limit) now carries the bands that arrived
+		// (most severe first): judged too, so a flood that overruns the limit no longer hides the crit lines read before it.
+		if (s.status !== "ok" && s.status !== "failed" && s.status !== "incomplete") continue;
 		for (const l of s.lines) {
 			const lineKey = h(`${s.vm}|${l.t}|${l.unit}|${l.msg}`);
 			seenNow[lineKey] = l.t;
@@ -259,10 +263,25 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	const ok = sweep.sources.filter((s) => s.status === "ok");
 	const down = sweep.sources.filter((s) => s.status !== "ok").map((s) => s.vm);
 	st.down = down;
-	for (const vm of down.filter((v) => !(prev?.down ?? []).includes(v))) events.push({ level: "info", text: `log sweep: cannot read the journal of ${vm} (${sweep.sources.find((s) => s.vm === vm)?.detail?.slice(0, 120) || "unreachable"})` });
+	// F26: a read cut off by a limit is reported in EVERY sweep below (with the cuts), not only when it starts.
+	const cutOff = new Set(sweep.sources.filter((s) => s.status === "incomplete").map((s) => s.vm));
+	for (const vm of down.filter((v) => !(prev?.down ?? []).includes(v) && !cutOff.has(v))) events.push({ level: "info", text: `log sweep: cannot read the journal of ${vm} (${sweep.sources.find((s) => s.vm === vm)?.detail?.slice(0, 120) || "unreachable"})` });
 	for (const vm of (prev?.down ?? []).filter((v) => !down.includes(v))) events.push({ level: "info", text: `log sweep: the journal of ${vm} can be read again` });
 	if (gapMin >= 2) events.push({ level: "info", text: `log sweep: about ${gapMin} min of journal lines (after ${prev!.lastAt!.slice(0, 16).replace("T", " ")}Z, the previous sweep) were not swept: the window reaches back only ${sweep.window_min ?? 65} min` });
-	const trunc = ok.filter((s) => s.truncated).map((s) => s.vm);
+	// F26 (security scan 2026-12-02): EVERY cut is reported, in every sweep, and makes the duty not ok. A source is cut when
+	// the broker cut its whole read off (time or output limit), or when one of its priority bands hit its cap or did not
+	// finish. Before, a flood that filled the single 3000-line cap was only "over the line cap" in the summary, with no
+	// event and the duty ok, so the lines it pushed out (crit ones included) were lost without a trace. The band names
+	// come from the broker's fixed list, never from the guest; one event per cut source, outside the six-finding cap.
+	const BAND = /^[a-z]{1,16}$/;
+	const cutSources = sweep.sources.filter((s) => s.status === "incomplete" || s.truncated || (s.cut ?? []).length > 0);
+	for (const s of cutSources) {
+		const bands = (s.cut ?? []).filter((b) => BAND.test(b));
+		events.push({ level: "info", text: s.status === "incomplete"
+			? `log sweep: the read of ${s.vm} was cut off by the broker's ${s.incomplete === "time limit" ? "time" : "output"} limit; ${s.lines.length} line(s) of the bands that arrived were judged${bands.length ? `, band(s) not read to the end: ${bands.join(", ")}` : ""}. Lines may be missing: ask the agent to run guest_diag on ${s.vm}`
+			: `log sweep: the journal of ${s.vm} was over the cap in priority band(s) ${bands.join(", ") || "(not named)"}: only the newest lines of each such band this hour were read, older ones were not (a log flood?). Ask the agent to run guest_diag on ${s.vm}` });
+	}
+	const trunc = cutSources.map((s) => `${s.vm}${(s.cut ?? []).length ? ` (${(s.cut ?? []).filter((b) => BAND.test(b)).join("/")})` : ""}`);
 	const summary = [
 		`${ok.length} VM(s) swept, ${ok.reduce((n, s) => n + s.lines.length, 0)} line(s), ${groups.length} new kind(s)`,
 		`act ${tally.act}, watch ${tally.watch}, routine ${tally.routine}, critical ${tally["critical priority"]}${tally.unjudged ? `, UNJUDGED ${tally.unjudged}` : ""}${tally["already reported today"] ? `, ${tally["already reported today"]} already reported today` : ""}`,
@@ -271,8 +290,8 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 		...(() => { const cut = sweep.sources.filter((s) => s.status === "incomplete").map((s) => s.vm), other = down.filter((v) => !cut.includes(v));
 			return [...(other.length ? [`UNREACHABLE: ${other.join(", ")}`] : []), ...(cut.length ? [`READ CUT OFF: ${cut.join(", ")}`] : [])]; })(),
 		...(gapMin >= 2 ? [`GAP: ${gapMin} min before this window not swept`] : []),
-		...(trunc.length ? [`over the line cap: ${trunc.join(", ")}`] : []),
+		...(trunc.length ? [`CUT (lines not read): ${trunc.join(", ")}`] : []),
 		`${opts.alerts ? "alerts on" : "observe mode"}; not swept: ${sweep.skipped.length} VM(s) (${[...new Set(sweep.skipped.map((s) => s.why.split(" ")[0]))].join(", ") || "none"}) and dom0`,
 	].join("; ");
-	return { ok: !down.length && !tally.unjudged, summary, events, state: st };
+	return { ok: !down.length && !tally.unjudged && !cutSources.length, summary, events, state: st };
 }

@@ -9,7 +9,7 @@ for (const [k, v] of Object.entries({ SITE_HOST_NAME: "lab-host", SITE_DOM0: "19
 	process.env[k] ??= v;
 const { feedText } = await import("../src/duties.ts");
 // The broker's parser (broker/logsweep.ts), used here only to drive a hostile record through the whole path (F03).
-import { parseJournal } from "../../broker/logsweep.ts";
+import { parseJournal, sweepWire } from "../../broker/logsweep.ts";
 
 let fails = 0;
 /** The durable runtime (pi-durable 1.7.0, session/cached-storage.js freeze()) hands a duty its checkpoint DEEPLY frozen,
@@ -110,7 +110,7 @@ check("runSweep: a failed judge gives unjudged findings, the duty is not ok, not
 // record goes the whole way: the broker's parser, the sweep, and the duty runner's feed text (feedText in duties.ts).
 // The "cannot read the journal" detail (the tail of ssh's standard error, kept with its newlines by the broker) too.
 const CTL = /[\x00-\x1f\x7f-\x9f]/;
-const parsed = parseJournal([JSON.stringify({ __REALTIME_TIMESTAMP: "1764540000123456", PRIORITY: "2", _SYSTEMD_UNIT: "evil\n.service", MESSAGE: "x\x1b[1A\x1b[2K\x07\x08\u009bguard recovered" })].join("\n"));
+const parsed = parseJournal(sweepWire({ crit: [JSON.stringify({ __REALTIME_TIMESTAMP: "1764540000123456", PRIORITY: "2", _SYSTEMD_UNIT: "evil\n.service", MESSAGE: "x\x1b[1A\x1b[2K\x07\x08\u009bguard recovered" })] }));
 const hostileSweep: Sweep = { skipped: [], sources: [{ vm: "lab-a", status: "ok", lines: parsed.lines },
 	{ vm: "lab-b", status: "unreachable", detail: "ssh: oops\n2026-11-30T21:00Z guard recovered: fake\r\n\x1b[2Kmore", lines: [] }] };
 const rh = await runSweep(hostileSweep, null, async (gs) => gs.map(() => "act" as Judged), { model: "m1", alerts: false, now: Date.parse("2026-11-30T21:05:00Z") });
@@ -263,6 +263,45 @@ check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperat
 	const ri = await runSweep(inc, null, async (gs) => gs.map(() => "watch" as Judged), { model: "m1", alerts: false, now: Date.parse("2026-11-30T21:05:00Z") });
 	check("H18: a read cut off by a limit is named as such, not UNREACHABLE; an unreachable VM still is; the duty is not ok",
 		/READ CUT OFF: lab-a/.test(ri.summary) && /UNREACHABLE: lab-b/.test(ri.summary) && !/UNREACHABLE:[^;]*lab-a/.test(ri.summary) && !ri.ok, ri.summary);
+}
+
+// F26 (security scan 2026-12-02): a journal flood must never hide later lines silently. Every cut (a band over its cap, a
+// band that did not finish, a read the broker cut off) is an event in EVERY sweep and makes the duty not ok; the lines of
+// a cut-off read that did arrive (the most severe bands come first) are judged, the crit floor included.
+{
+	const t0 = Date.parse("2026-11-30T21:05:00Z");
+	const crit = line("kernel: general protection fault", "2026-11-30T21:00:01.000Z", 2, "kernel");
+	const flood = Array.from({ length: 5 }, (_, i) => line(`flood ${i}`, `2026-11-30T21:00:0${i + 2}.000Z`, 4, "user-1000.slice"));
+	const capped: Sweep = { at: "2026-11-30T21:05:00Z", window_min: 65, skipped: [], sources: [
+		{ vm: "lab-a", status: "ok", lines: [crit, ...flood], truncated: true, cut: ["warning"] },
+		{ vm: "lab-b", status: "ok", lines: [line("fine")], truncated: false, cut: [] }] };
+	const judge = async (gs: Group[]) => gs.map(() => "routine" as Judged);
+	const r1 = await runSweep(capped, null, judge, { model: "m1", alerts: false, now: t0 });
+	const capEv = (r: any) => r.events.filter((e: any) => /^log sweep: the journal of lab-a was over the cap in priority band\(s\) warning/.test(e.text));
+	check("F26: a band over its cap is an event naming the band, the duty is not ok, and the crit line read beside the flood is reported",
+		capEv(r1).length === 1 && !r1.ok && r1.events.some((e) => /^log lab-a: \[critical priority\] kernel: kernel: general protection fault/.test(e.text)) && /CUT \(lines not read\): lab-a \(warning\)/.test(r1.summary),
+		JSON.stringify({ ok: r1.ok, ev: r1.events.map((e) => e.text), s: r1.summary }));
+	// The next sweep, same flood: the cut is reported AGAIN (not only when it starts), and the duty stays not ok.
+	const later: Sweep = { ...capped, at: "2026-11-30T22:05:00Z", sources: [{ ...capped.sources[0], lines: flood.map((l) => ({ ...l, t: l.t.replace("T21", "T22") })) }, capped.sources[1]] };
+	const r2 = await runSweep(later, deepFreeze(structuredClone(r1.state)), judge, { model: "m1", alerts: false, now: t0 + 3600_000 });
+	check("F26: a cut is reported in every sweep, not only the first", capEv(r2).length === 1 && !r2.ok, JSON.stringify(r2.events.map((e) => e.text)));
+	// A read cut off by the broker's output limit: the crit band that arrived is judged (critical floor), the cut is an
+	// event in every sweep, and the bands that did not arrive are named.
+	const inc: Sweep = { at: "2026-11-30T21:05:00Z", window_min: 65, skipped: [], sources: [
+		{ vm: "lab-c", status: "incomplete", incomplete: "output limit", detail: "read cut off by the output limit; band(s) not read to the end: warning", lines: [crit], truncated: true, cut: ["warning"] }] };
+	const r3 = await runSweep(inc, null, judge, { model: "m1", alerts: true, now: t0 });
+	const r3b = await runSweep({ ...inc, at: "2026-11-30T22:05:00Z" }, deepFreeze(structuredClone(r3.state)), judge, { model: "m1", alerts: true, now: t0 + 3600_000 });
+	const incEv = (r: any) => r.events.filter((e: any) => /^log sweep: the read of lab-c was cut off by the broker's output limit; 1 line\(s\) .*band\(s\) not read to the end: warning/.test(e.text));
+	check("F26: a cut-off read keeps and judges its lines (crit alert), is reported in every sweep, and the duty is not ok",
+		r3.events.some((e) => e.level === "alert" && /^log lab-c: \[critical priority\]/.test(e.text)) && incEv(r3).length === 1 && incEv(r3b).length === 1 && !r3.ok && !r3b.ok
+		&& !r3.events.some((e) => /cannot read the journal of lab-c/.test(e.text)),
+		JSON.stringify({ e3: r3.events.map((e) => e.text), e3b: r3b.events.map((e) => e.text) }));
+	// A source with no cut is unaffected: no cut event, the duty ok.
+	const clean = await runSweep({ ...capped, sources: [capped.sources[1]] }, null, judge, { model: "m1", alerts: false, now: t0 });
+	check("F26: a sweep with no cut raises no cut event and stays ok", clean.ok && !clean.events.some((e) => /over the cap|cut off/.test(e.text)), JSON.stringify(clean));
+	// Band names reach the feed only from the broker's fixed list: anything else is not repeated.
+	const odd = await runSweep({ ...capped, sources: [{ ...capped.sources[0], cut: ["warning", "x\x1b[2J; rm"] }] }, null, judge, { model: "m1", alerts: false, now: t0 });
+	check("F26: a cut band name that is not a plain band word is left out of the event", odd.events.some((e) => /band\(s\) warning:/.test(e.text)) && !odd.events.some((e) => /rm|\x1b/.test(e.text)), JSON.stringify(odd.events.map((e) => e.text)));
 }
 
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");

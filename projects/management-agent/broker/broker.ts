@@ -40,7 +40,7 @@ import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { connect } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
-import { dropGuardLines, JOURNAL_SWEEP, logsweepSelftest, parseJournal, printable } from "./logsweep.ts";
+import { dropGuardLines, JOURNAL_SWEEP, logsweepSelftest, parseJournal, printable, SWEEP_READ_BYTES, sweepWire } from "./logsweep.ts";
 import { activityFrom, createInventory, READ_TIMEOUT_MS, windowsSshArgs, type Family, type InvVmInfo } from "./inventory.ts";
 import { inventorySelftest } from "./inventory-selftest.ts";
 
@@ -624,17 +624,24 @@ export function sweepRedactKeys<L extends { msg: string }>(lines: L[]): L[] {
 export function sweepSourceFrom(vm: string, user: string, r: { code: number; out: string; err: string; incomplete?: string }) {
 	if (r.code === 255 || (r.code !== 0 && !r.out.trim()))
 		// printable (H21): the ssh standard error tail is guest-controlled text; no raw control or line break goes on.
-		return { vm, user, status: "unreachable", detail: printable(scrubCut(r.err.trim(), 200, "tail")).slice(-200), lines: [], bad: 0, truncated: false };
-	// A read cut off by a limit (E094) is not "ok": its last line is half a line and the rest of the hour is missing. The
-	// agent's duty treats every status other than "ok" as a VM it could not read (and says why, from `detail`).
-	if (r.incomplete)
-		return { vm, user, status: "incomplete", incomplete: r.incomplete, detail: `read cut off by the ${r.incomplete}`, lines: [], bad: 0, truncated: true };
+		return { vm, user, status: "unreachable", detail: printable(scrubCut(r.err.trim(), 200, "tail")).slice(-200), lines: [], bad: 0, truncated: false, cut: [] };
 	const p = parseJournal(r.out);
+	// A read cut off by a limit (E094) is not "ok": the rest of the hour is missing. F26 (2026-12-02): its lines are KEPT
+	// (they used to be dropped, so a flood that passed the output limit also discarded the crit band already read). The
+	// bands arrive most severe first, so what survives a cut is the most severe part; the parser keeps whole records only
+	// and names the bands that did not finish. The agent's duty treats every status other than "ok" as a VM it could not
+	// fully read, judges the lines that did arrive, and reports the cut in every sweep.
+	if (r.incomplete)
+		return { vm, user, status: "incomplete", incomplete: r.incomplete,
+			detail: `read cut off by the ${r.incomplete}${p.unfinished.length ? `; band(s) not read to the end: ${p.unfinished.join(", ")}` : ""}`,
+			lines: sweepRedactKeys(dropGuardLines(vm, p.lines)), bad: p.bad, truncated: true, cut: [...new Set([...p.cut, ...p.unfinished])] };
 	// Every field written out (H23, logs E017): the parser's status ("failed" when journalctl failed or the script's
 	// status line is missing) and its detail must reach the agent. They used to win only because `...p` came after a
 	// default `status: "ok"`; a reordering would have reported an unreadable journal as swept and clean.
 	// F3: a key logged one line per record is redacted across this guest's lines (sweepRedactKeys), before the reply.
-	return { vm, user, status: p.status, ...(p.detail ? { detail: p.detail } : {}), lines: sweepRedactKeys(dropGuardLines(vm, p.lines)), bad: p.bad, truncated: p.truncated };
+	// F26: `cut` names the priority bands whose read was capped (or did not finish): the agent reports each in every sweep.
+	return { vm, user, status: p.status, ...(p.detail ? { detail: p.detail } : {}), lines: sweepRedactKeys(dropGuardLines(vm, p.lines)), bad: p.bad,
+		truncated: p.truncated, cut: [...new Set([...p.cut, ...p.unfinished])] };
 }
 /** One guest's sweep: read it, then judge the read (sweepSourceFrom). Any error in either (H22, logs F04: a parser
  *  error; broker REVIEW2 N1: scrub() overflowing V8's regexp stack on a multi-megabyte secret-named JSON value in a
@@ -645,7 +652,7 @@ export async function sweepOne(vm: string, user: string, read: () => Promise<{ c
 	try { return sweepSourceFrom(vm, user, await read()); }
 	catch (e: any) {
 		const kind = typeof e?.name === "string" && /^[A-Za-z]{1,40}$/.test(e.name) ? e.name : "error";
-		return { vm, user, status: "failed", detail: `could not read or parse the guest's journal output (${kind})`, lines: [], bad: 0, truncated: false };
+		return { vm, user, status: "failed", detail: `could not read or parse the guest's journal output (${kind})`, lines: [], bad: 0, truncated: false, cut: [] };
 	}
 }
 async function logSweep() {
@@ -659,8 +666,10 @@ async function logSweep() {
 	});
 	const sources = await Promise.all(targets.map((vm) => {
 		const { user, args } = guestSshArgs(vm);
-		// At most SWEEP_MAX_LINES + 1 journal lines arrive (head in JOURNAL_SWEEP); 16 MiB leaves room for long messages.
-		return sweepOne(vm.name, user, () => run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: 16 * 1024 * 1024 }));
+		// F26: four priority bands of at most SWEEP_BAND_LINES records and 16 MiB each arrive (awk in JOURNAL_SWEEP); the whole
+		// read is held to SWEEP_READ_BYTES (32 MiB, twice the old single read's 16 MiB). Past it run() cuts the read off and
+		// the bands that arrived are kept (sweepSourceFrom).
+		return sweepOne(vm.name, user, () => run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: SWEEP_READ_BYTES }));
 	}));
 	return { window_min: 65, at: new Date().toISOString(), sources, skipped,
 		not_swept: "dom0: its journal is not persistent (its logs are syslog files without priorities); Windows guests; sandboxes",
@@ -1469,7 +1478,8 @@ async function selftest(): Promise<number> {
 		// header and END are the guest's own and go too, the line after the END stays, and the line count and the other
 		// fields (unit, prio, time) are unchanged.
 		const rec = (unit: string, msg: string, n: number) => JSON.stringify({ PRIORITY: "4", MESSAGE: msg, __REALTIME_TIMESTAMP: String(1764590000000000 + n), _SYSTEMD_UNIT: unit });
-		const journal = (recs: string[]) => recs.join("\n") + "\nSWEEP_RC|0|\n";
+		// F26: the guest sends each priority band newest first (sweepWire builds the banded wire format); given oldest first here.
+		const journal = (recs: string[]) => sweepWire({ warning: [...recs].reverse() });
 		const k1 = "YjNCbGJuTnphQzFyWlhrdGRqRUFBQUFBQkc1dmJtVUFBQUFF", k2 = "bm9uZQAAAARub25lAAAAAAAAAAEAAAAzAAAAC3NzaC1lZDI1";
 		const src = sweepSourceFrom("lab-a", "root", { code: 0, err: "", out: journal([rec("app.service", `key follows ${B}`, 1), rec("app.service", k1, 2),
 			rec("sshd.service", "Failed password for root from a test host", 3), rec("app", k2, 4), rec("app.service", `${E} done`, 5), rec("sshd.service", "after the key", 6)]) }) as any;
@@ -1494,6 +1504,10 @@ async function selftest(): Promise<number> {
 		const headLines = Array.from({ length: 3000 }, (_, i) => ({ unit: "u", msg: `${B} ${i}`.slice(0, 400) }));
 		const tR = ms(() => responseText({ s: heads }, fakeKnown)), tS = ms(() => sweepRedactKeys(headLines));
 		check("F3: 1 MiB of headers in one reply string and 3,000 header-only sweep lines are each handled in under 100 ms", tR < 100 && tS < 100, `${tR} ms, ${tS} ms`);
+		// F26: a guest may now send up to four bands of 3,000 lines each; the redaction over all of them stays cheap.
+		const headLines4 = Array.from({ length: 12_000 }, (_, i) => ({ unit: "u", msg: `${B} ${i}`.slice(0, 400) }));
+		const tS4 = ms(() => sweepRedactKeys(headLines4));
+		check("F26: 12,000 header-only sweep lines (four full bands) are redacted in under 400 ms", tS4 < 400, `${tS4} ms`);
 	}
 
 	// 2. End to end: a server on a random port whose /v1/log reads a test file full of planted secrets,
@@ -1529,7 +1543,7 @@ async function selftest(): Promise<number> {
 		const line = JSON.stringify({ PRIORITY: "4", MESSAGE: "m", __REALTIME_TIMESTAMP: "1764590000000000", _SYSTEMD_UNIT: "u" });
 		const cutRead = sweepSourceFrom("lab-a", "root", { code: 1, out: `${line}\n{"PRIORI`, err: "", incomplete: "time limit" }) as any;
 		// The guest script ends with its status line (logsweep.ts, E017); without it a read is "failed", so a full read carries one.
-		const fullRead = sweepSourceFrom("lab-a", "root", { code: 0, out: `${line}\nSWEEP_RC|0|\n`, err: "" }) as any;
+		const fullRead = sweepSourceFrom("lab-a", "root", { code: 0, out: sweepWire({ warning: [line] }), err: "" }) as any;
 		// H21 (console F03 (c), logs F03): the ssh standard error a guest (or the network) produced is guest-controlled text;
 		// the sweep's "unreachable" detail and guest_diag's "could not reach" error carried its ESC, BEL and line breaks.
 		const nasty = "Warning: x\u001b[2J\u0007\nforged line\r\n\u009b31m end";
@@ -1544,6 +1558,17 @@ async function selftest(): Promise<number> {
 		check("H21: the sweep's unreachable detail and guest_diag's SSH error hold no control characters or line breaks", !ctl.test(unreach.detail) && !ctl.test(diagErr) && unreach.detail.includes("forged line") && diagErr.includes("forged line"),
 			JSON.stringify([unreach.detail, diagErr]));
 		check("E094: a sweep read cut off by a limit is not reported as ok", cutRead.status !== "ok" && cutRead.incomplete === "time limit" && fullRead.status === "ok" && fullRead.incomplete === undefined, `status ${cutRead.status}`);
+		// F26 (2026-12-02): a read cut off by the output limit KEEPS the bands that arrived (most severe first): before, a
+		// warning flood past the limit also threw away the crit line already read. run() hands back what it buffered.
+		const crit = JSON.stringify({ PRIORITY: "2", MESSAGE: "crit before the flood", __REALTIME_TIMESTAMP: "1764590000000001", _SYSTEMD_UNIT: "u" });
+		const partial = sweepWire({ crit: [crit] }, { stopAfter: "err" }) + "SWEEP_BAND|warning\n" + `${line}\n{"PRIORI`;
+		const kept = sweepSourceFrom("lab-a", "root", { code: 1, out: partial, err: "", incomplete: "output limit" }) as any;
+		check("F26: a sweep read cut off by the output limit keeps the finished bands' lines, is not ok, and names the unfinished band",
+			kept.status === "incomplete" && kept.lines.length === 2 && kept.lines.some((l: any) => l.msg === "crit before the flood") && kept.cut.join() === "warning" && /warning/.test(kept.detail),
+			JSON.stringify({ s: kept.status, n: kept.lines?.length, cut: kept.cut, d: kept.detail }));
+		check("F26: run() returns the output it buffered when the output limit cuts a read off (so the kept bands reach the parser)",
+			big.incomplete === "output limit" && big.out.length > 0 && big.out.length <= 1000, `${big.out?.length}`);
+		check("F26: the sweep's whole-read limit is at or above the old 16 MiB", SWEEP_READ_BYTES >= 16 * 1024 * 1024);
 	}
 	{
 		// H22 (logs F04, broker REVIEW2 N1): one guest's read or parse error must become that guest's status, not reject the
@@ -1552,7 +1577,7 @@ async function selftest(): Promise<number> {
 		const thrown = await sweepOne("lab-a", "root", async () => { throw new RangeError("planted parse failure"); }).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
 		const huge = '"password":"' + "a".repeat(8 * 1024 * 1024) + '"';
 		const big = await sweepOne("lab-b", "root", async () => ({ code: 1, out: "", err: huge })).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
-		const fine = await sweepOne("lab-c", "root", async () => ({ code: 0, out: "SWEEP_RC|0|\n", err: "" })).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
+		const fine = await sweepOne("lab-c", "root", async () => ({ code: 0, out: sweepWire({}), err: "" })).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
 		check("H22: a guest whose read or parse fails is reported as that guest's failure; the sweep goes on", thrown === "failed" && (big === "failed" || big === "unreachable") && fine === "ok", `${thrown} / ${big} / ${fine}`);
 	}
 	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
