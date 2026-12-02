@@ -16,7 +16,7 @@
 // vanished without an exit code as "interrupted". Plans and job logs live in STATE_DIR/plans/.
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
@@ -88,14 +88,52 @@ const PEM_KIND = "[A-Z ]{0,40}" + "PRIV" + "ATE KEY-----";
 const PEM_BEGIN = new RegExp(`-----BEGIN ${PEM_KIND}`, "g"), PEM_END = new RegExp(`-----END ${PEM_KIND}`, "g");
 const KEY_CUT = "[REDACTED:private-key]";
 const JOB_VIEW_MAX = 16_000; // characters of job output jobView returns (the agent shows its last 15 lines)
+// A job log is never read whole (scan-F14: finding F14 of the 2026-12-02 security scan, not the earlier audit's F14 in
+// agent/src/sandbox.ts): it holds guest output of any size, and a log longer than Node's longest string
+// (about 512 MiB) made every poll throw, so its plan, and the plans listed after it, never settled; a log of very many
+// lines could also (probably; not tested) abort the broker in split(). Only a bounded window at the END of the log is read:
+//   LAST_LINE_WINDOW for settle(), which judges the START of the last line (the status token, the first 300 characters):
+//     the scripts' own last lines are short, and a guest-filled *_FAILED line of up to 4 MiB is still read from its start.
+//   JOB_VIEW_WINDOW for jobView(), which keeps at most JOB_VIEW_MAX + CUT_MARGIN (20,096) characters of the end: 64 KiB
+//     decodes to at least 21,845 UTF-16 units, so the kept text is normally the same as from the whole log (a log that
+//     ends in kilobytes of white space shows less; scrubCut's alreadyCut keeps that case safe).
+export const LAST_LINE_WINDOW = 4 * 1024 * 1024;
+const JOB_VIEW_WINDOW = 64 * 1024;
+// settle()'s last line when the window holds no line break before it: the line began before the window, so its start
+// cannot be judged. It never matches a success token, so such a job settles as failed (fail closed): a mid-line
+// fragment that happens to begin with PATCH_OK must never count as the script's verdict.
+export const LAST_LINE_UNREAD = `[the job log's last line starts more than ${LAST_LINE_WINDOW / 1024 / 1024} MiB before its end; not read]`;
+/** The last `max` bytes of a file, decoded as UTF-8, and whether that is the whole file. When it is not, the text begins
+ *  at an arbitrary byte: inside a line, maybe inside a character. One descriptor, so the size and the read agree; a short
+ *  read (the file shrank meanwhile) returns what was read. Memory and time are bounded by `max`, whatever the file's size. */
+function readLogTail(path: string, max: number): { text: string; whole: boolean } {
+	const fd = openSync(path, "r");
+	try {
+		const size = fstatSync(fd).size, start = Math.max(0, size - max), buf = Buffer.alloc(size - start);
+		let n = 0;
+		while (n < buf.length) { const r = readSync(fd, buf, n, buf.length - n, start + n); if (r === 0) break; n += r; }
+		return { text: buf.toString("utf8", 0, n), whole: start === 0 };
+	} finally { closeSync(fd); }
+}
+/** The job log's last line exactly as readFileSync(log).trimEnd().split("\n").slice(-1)[0] gave it (the text after the
+ *  last line break once trailing white space is trimmed), read from the final LAST_LINE_WINDOW bytes only (scan-F14). A line
+ *  break inside the window means the whole last line is in it. Without one, and short of the file's start, the line
+ *  began earlier: LAST_LINE_UNREAD comes back instead of a fragment. */
+function lastLogLine(path: string): string {
+	const { text, whole } = readLogTail(path, LAST_LINE_WINDOW);
+	const t = text.trimEnd(), nl = t.lastIndexOf("\n");
+	return whole || nl >= 0 ? t.slice(nl + 1) : LAST_LINE_UNREAD;
+}
 function firstMatch(re: RegExp, t: string, from = 0): RegExpExecArray | null { re.lastIndex = from; return re.exec(t); }
 /** Cut, scrub, and return at most `keep` characters. When the text WAS cut and the cut edge is still raw text, an edge
  *  zone of CUT_EDGE characters at the cut is dropped AFTER scrubbing (REVIEW-2): scrub() cannot redact the part of a
  *  known value that the cut split off (nothing on the far side is left to match), and when redactions shrink the
  *  window the final slice would reach it. When cutWindow() already redacted across the edge (a key split by the cut),
- *  the edge holds only its label and nothing is dropped, so that label stays visible. */
-export function scrubCut(text: string, keep: number, side: "head" | "tail", scrub: (s: string) => string): string {
-	const w = cutWindow(text, keep, side);
+ *  the edge holds only its label and nothing is dropped, so that label stays visible.
+ *  `alreadyCut` (scan-F14): the caller read `text` from a window of a larger file, so it was already cut at its `side` edge
+ *  however short it is; that edge then gets the same treatment as a cut made here. */
+export function scrubCut(text: string, keep: number, side: "head" | "tail", scrub: (s: string) => string, alreadyCut = false): string {
+	const w = cutWindow(text, keep, side, alreadyCut);
 	const s = scrub(w.text);
 	if (!w.cut || w.edgeRedacted) return side === "head" ? s.slice(0, keep) : s.slice(-keep);
 	const out = side === "head" ? s.slice(0, Math.max(0, s.length - CUT_EDGE)).slice(0, keep) : s.slice(CUT_EDGE).slice(-keep);
@@ -106,8 +144,8 @@ export function scrubCut(text: string, keep: number, side: "head" | "tail", scru
 /** `text` cut to at most keep + CUT_MARGIN characters (the head or the tail), with keys split by a cut redacted. */
 export function cutForScrub(text: string, keep: number, side: "head" | "tail"): string { return cutWindow(text, keep, side).text; }
 /** The cut window, whether a cut was made, and whether the cut edge lies inside a key redaction made here. */
-function cutWindow(text: string, keep: number, side: "head" | "tail"): { text: string; cut: boolean; edgeRedacted: boolean } {
-	const cut = text.length > keep + CUT_MARGIN;
+function cutWindow(text: string, keep: number, side: "head" | "tail", alreadyCut = false): { text: string; cut: boolean; edgeRedacted: boolean } {
+	const cut = alreadyCut || text.length > keep + CUT_MARGIN;
 	let t = !cut ? text : side === "head" ? text.slice(0, keep + CUT_MARGIN) : text.slice(-(keep + CUT_MARGIN));
 	let edgeRedacted = false;
 	const b0 = firstMatch(PEM_BEGIN, t), e0 = firstMatch(PEM_END, t);
@@ -581,35 +619,50 @@ export function createPlans(d: Deps) {
 			d.lockRelease(holder(p)); d.invalidate(); save(p);
 			await d.logmd(`Plan interrupted** \`${p.id}\`: ${p.summary}. The broker restarted during the XO call; outcome unknown, check the VM.`);
 		}
+		// Each job is settled on its own (scan-F14): one that throws (its log unreadable, a failed save) no longer stops the
+		// jobs listed after it. The first error still fails this poll, so poll health and the broker log report it (E004).
+		const errors: unknown[] = [];
 		for (const p of all().filter((x) => x.status === "executing" && x.job)) {
-			const j = p.job!;
-			let alive = true;
-			try { process.kill(j.pid, 0); } catch (e: any) { alive = e.code === "EPERM"; }
-			// A live pid is the job only if it started when the job did (E033): after the Mac restarts (it does so by
-			// itself after a power cut) the recorded pid can belong to any other process, which kept the plan
-			// "executing" and the lock held. A ps that cannot answer leaves the old reading (alive).
-			if (alive && j.pidStart) { const now = processStart(j.pid); if (now !== undefined && now !== j.pidStart) alive = false; }
-			const code = existsSync(j.exitFile) ? readFileSync(j.exitFile, "utf8").trim() : "";
-			// Only a complete, numeric exit code counts as finished; an empty file (a job started before the rename was
-			// introduced, caught mid-write) is "not finished yet" while the process lives.
-			if (/^\d+$/.test(code)) {
-				j.exit = Number(code); j.finished = new Date().toISOString();
-				// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
-				const tail = existsSync(j.log) ? readFileSync(j.log, "utf8").trimEnd().split("\n").slice(-1)[0] ?? "" : "";
-				p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK)\b/.test(tail) ? "done" : "failed";
-				p.result = { last_line: scrubCut(tail, 300, "head", d.scrub) }; // cut BEFORE scrub (F05), edge dropped (REVIEW-2)
-			} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
-			else continue;
-			d.lockRelease(holder(p)); d.invalidate(); save(p);
-			await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. Exit ${j.exit ?? "none (process gone)"}; job log \`~/.local/share/vmh000-xcpng/plans/${p.id}.log\`.`);
+			try {
+				const j = p.job!;
+				let alive = true;
+				try { process.kill(j.pid, 0); } catch (e: any) { alive = e.code === "EPERM"; }
+				// A live pid is the job only if it started when the job did (E033): after the Mac restarts (it does so by
+				// itself after a power cut) the recorded pid can belong to any other process, which kept the plan
+				// "executing" and the lock held. A ps that cannot answer leaves the old reading (alive).
+				if (alive && j.pidStart) { const now = processStart(j.pid); if (now !== undefined && now !== j.pidStart) alive = false; }
+				const code = existsSync(j.exitFile) ? readFileSync(j.exitFile, "utf8").trim() : "";
+				// Only a complete, numeric exit code counts as finished; an empty file (a job started before the rename was
+				// introduced, caught mid-write) is "not finished yet" while the process lives.
+				if (/^\d+$/.test(code)) {
+					j.exit = Number(code); j.finished = new Date().toISOString();
+					// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
+					// Read from a bounded window at the end of the log, never the whole log (scan-F14).
+					const tail = existsSync(j.log) ? lastLogLine(j.log) : "";
+					p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK)\b/.test(tail) ? "done" : "failed";
+					p.result = { last_line: scrubCut(tail, 300, "head", d.scrub) }; // cut BEFORE scrub (F05), edge dropped (REVIEW-2)
+				} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
+				else continue;
+				d.lockRelease(holder(p)); d.invalidate(); save(p);
+				await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. Exit ${j.exit ?? "none (process gone)"}; job log \`~/.local/share/vmh000-xcpng/plans/${p.id}.log\`.`);
+			} catch (e) { errors.push(e); }
 		}
+		if (errors.length) throw errors[0];
 	}
 	function jobView(id: string, lines = 40) {
 		const p = load(id);
-		const out = p.job && existsSync(p.job.log) ? readFileSync(p.job.log, "utf8").trimEnd().split("\n").slice(-lines).join("\n") : "";
+		// Only the final JOB_VIEW_WINDOW bytes of the log are read (scan-F14). When that is not the whole log and the kept lines
+		// reach back to the window's first (partial) line, the text was cut there, and scrubCut is told so (alreadyCut):
+		// a known value split by the window's edge is then dropped with the edge, exactly as for a cut made by scrubCut.
+		let out = "", cutAtStart = false;
+		if (p.job && existsSync(p.job.log)) {
+			const { text, whole } = readLogTail(p.job.log, JOB_VIEW_WINDOW);
+			const inWindow = text.trimEnd().split("\n"), kept = inWindow.slice(-lines);
+			out = kept.join("\n"); cutAtStart = !whole && kept.length === inWindow.length;
+		}
 		// The last lines, but at most JOB_VIEW_MAX characters of them, cut BEFORE scrubbing (F05): one guest line can be megabytes.
 		return { id: p.id, status: p.status, summary: p.summary, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : null, result: p.result,
-			output: scrubCut(out, JOB_VIEW_MAX, "tail", d.scrub) };
+			output: scrubCut(out, JOB_VIEW_MAX, "tail", d.scrub, cutAtStart) };
 	}
 	const view = (p: Plan) => ({ ...p, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined });
 

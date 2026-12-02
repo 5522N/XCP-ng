@@ -6,10 +6,10 @@
 // Every check that touches approval also proves the invariant the owner relies on: a plan that needs the owner is
 // approved only by a passkey assertion signed for exactly that plan.
 import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPlans, scrubCut } from "./plans.ts";
+import { createPlans, LAST_LINE_UNREAD, LAST_LINE_WINDOW, scrubCut } from "./plans.ts";
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 
 /** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
@@ -513,6 +513,51 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 				writeFileSync(f, ""); pp.list();
 			} finally { console.error = orig; }
 			check("REVIEW-8: a damaged plan file is logged again after it was readable in between", errs.filter((e) => e.includes("p-damaged0000009")).length === 2, String(errs.length));
+		}
+		// scan-F14: a job log is read only from a bounded window at its end. A log longer than Node's longest string (0x1fffffe8
+		// characters) threw on every poll, so the plan never settled. The big log here is SPARSE (a hole made by
+		// truncateSync), so it takes no real disk space.
+		{
+			const { pp, w, disk, edit } = world(root, "f14");
+			const job = async (key: string, write: (log: string) => void, exit: string) => {
+				const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key });
+				const log = join(w.dir, "plans", `${p.id}.log`), exitFile = join(w.dir, "plans", `${p.id}.exit`);
+				write(log); writeFileSync(exitFile, exit);
+				edit(p.id, (j) => { j.status = "executing"; j.job = { pid: process.pid, started: new Date().toISOString(), log, exitFile }; });
+				return p.id;
+			};
+			const big = await job("f14-1", (log) => { writeFileSync(log, "patching lab-1\n"); truncateSync(log, 0x20000000); appendFileSync(log, "\nPATCH_OK lab-1 done\n"); }, "0\n");
+			w.scrubMax = 0;
+			const r1 = await status(() => pp.poll());
+			const b = disk(big);
+			check("scan-F14: a 512 MiB job log (over Node's string limit) settles from its last line, as done", r1 === "ok" && b.status === "done" && b.result?.last_line === "PATCH_OK lab-1 done", `${r1} ${b.status} ${JSON.stringify(b.result)}`);
+			w.scrubMax = 0;
+			const out = pp.jobView(big).output;
+			check("scan-F14: jobView reads only the end of that log, still returns its last line, and scrubs a bounded text", out.endsWith("PATCH_OK lab-1 done") && w.scrubMax <= 32_768, `scrub input ${w.scrubMax}, ${JSON.stringify(out.slice(-40))}`);
+			// A last line that began before the window cannot be judged from its start: a fragment that happens to begin
+			// with a success token (here exactly at the window's edge, inside a PATCH_FAILED line) must not count.
+			const frag = "PATCH_OK lab-1 " + "q".repeat(LAST_LINE_WINDOW - 16) + "\n"; // exactly LAST_LINE_WINDOW bytes
+			const long = await job("f14-2", (log) => writeFileSync(log, "patching lab-1\nPATCH_FAILED lab-1: " + "z".repeat(1000) + frag), "0\n");
+			await pp.poll();
+			const l = disk(long);
+			check("scan-F14: a last line longer than the window settles as failed (fail closed), even when the window starts with PATCH_OK", l.status === "failed" && l.result?.last_line === LAST_LINE_UNREAD, `${l.status} ${String(l.result?.last_line).slice(0, 60)}`);
+		}
+		// scan-F14: each job is settled on its own. A plan whose log cannot be read (here a directory) no longer stops the plans
+		// listed after it; the poll still fails, so poll health reports it. The broken plan is the first one the poll lists.
+		{
+			const { pp, w, edit } = world(root, "f14b");
+			const ids: string[] = [];
+			for (let i = 0; i < 4; i++) ids.push((await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: `f14b-${i}` })).id);
+			const side = join(w.dir, "f14-side");
+			mkdirSync(join(side, "unreadable.log"), { recursive: true });
+			writeFileSync(join(side, "ok.log"), "patching lab-1\nPATCH_OK lab-1\n"); writeFileSync(join(side, "ok.exit"), "0\n");
+			// settle() lists plans in directory order; nothing is added to the directory after this read (edit rewrites in place).
+			const first = readdirSync(join(w.dir, "plans")).map((f) => f.replace(/\.json$/, "")).find((id) => ids.includes(id))!;
+			for (const id of ids) edit(id, (j) => { j.status = "executing"; j.job = { pid: process.pid, started: new Date().toISOString(), log: join(side, id === first ? "unreadable.log" : "ok.log"), exitFile: join(side, "ok.exit") }; });
+			const r = await status(() => pp.poll());
+			const states = ids.map((id) => `${id === first ? "*" : ""}${pp.get(id).status}`).join(",");
+			check("scan-F14: an unreadable job log no longer stops the plans listed after it from settling; the poll still reports the error",
+				r.startsWith("crash") && ids.every((id) => pp.get(id).status === (id === first ? "executing" : "done")) && !!pp.pollHealth().last_error, `${r} ${states}`);
 		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
