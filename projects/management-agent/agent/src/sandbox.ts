@@ -172,7 +172,7 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		// would hide names better, but the list is the owner's own anyway; the refusal says why).
 		if (sb.owner !== owner && owner !== ADMIN) throw new Error(`sandbox ${name} belongs to ${sb.owner ?? "no owner"}, not ${owner}: a conversation works only in its own owner's sandboxes`);
 		// F16: a command the owner approved for one sandbox runs only in that VM (by uuid), not in one rebuilt under its name.
-		if (expectUuid !== undefined && sb.uuid !== expectUuid) throw new Error(`sandbox ${name} is no longer the VM the owner approved the command for`);
+		if (expectUuid !== undefined && sb.uuid !== expectUuid) throw new Error(`sandbox ${name} is no longer the VM this command was checked or approved for`);
 		if (sb.power_state !== "Running") throw new Error(`sandbox ${name} is ${sb.power_state}`);
 		if (!SBX_ADDR.test(String(sb.ip ?? ""))) throw new Error(`sandbox ${name} has no sandbox-network address yet (${sb.ip ?? "none"})`);
 		// The address is the guest's own report: connect only when the broker confirmed (from XAPI) that the VM is on
@@ -207,7 +207,8 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		description: "List THIS conversation's owner's sandbox VMs (name, owner, state, address, size) and the quota use against the limits (all owners' totals included). In the main conversation (ops, the administrator) it lists every owner's sandboxes.",
 		parameters: obj({}),
 		execute: async (_a: any, api: any) => {
-			const owner = await ownerOf(api?.conversationId);
+			// n3: the system conversations (triage, watch) own no sandboxes and work in none.
+			const owner = ((o) => (o === "triage" || o === "watch" ? undefined : o))(await ownerOf(api?.conversationId));
 			const all: any = await brokerGet(cfg, "sandboxes", api?.signal);
 			// Close the environments of sandboxes the broker no longer lists (destroyed), using the full unfiltered list,
 			// and only when it is a well-formed list whose every entry carries a uuid: a malformed answer evicts nothing.
@@ -272,7 +273,8 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 			timeout_s: opt(int({ minimum: 1, maximum: 1800, description: "default 120; includes connecting to the sandbox, so allow 60 s or more for the first call to a sandbox" })),
 		}),
 		execute: async (a: any, api: any, context: any) => {
-			const owner = await ownerOf(api?.conversationId);
+			// n3: the system conversations (triage, watch) own no sandboxes and work in none.
+			const owner = ((o) => (o === "triage" || o === "watch" ? undefined : o))(await ownerOf(api?.conversationId));
 			if (!owner) return { output: [{ type: "text" as const, text: "Refused: this conversation has no owner name usable for sandboxes." }], isError: true };
 			// F16: a woken cross-owner call (parked for the owner's decision): the broker says what the plan is now.
 			const cp = api?.checkpoint as ExecCheckpoint | undefined;
@@ -292,6 +294,10 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 					catch (e: any) { return { output: [{ type: "text" as const, text: scrubShapes(`Refused before asking the owner: ${String(e?.message ?? e).slice(0, 400)}. Nothing was run.`) }], isError: true }; }
 					return crossOwnerStep(a, api, (uuid) => runIt(a, api, context, owner, uuid), p, p?.status === "pending");
 				}
+				// n1 (review of 2026-12-02): ops's OWN sandbox runs at once, but only in the VM just checked (by uuid): envFor
+				// looks the name up again, and a name that meanwhile points at another owner's sandbox must not slip through.
+				if (typeof sb?.uuid !== "string") return { output: [{ type: "text" as const, text: "Refused: the broker gave no uuid for this sandbox." }], isError: true };
+				return runIt(a, api, context, owner, sb.uuid);
 			}
 			return runIt(a, api, context, owner);
 		},

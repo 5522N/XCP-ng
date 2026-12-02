@@ -73,8 +73,18 @@ export const QUOTA = { total: { vcpus: 16, memory_gib: 64, disk_gib: 600 }, owne
 const POLICY_APPROVED = new Set(["sandbox_create", "sandbox_reset"]);
 // F16: the most an administrator's cross-owner sandbox_exec plan may carry (the command and its working directory are
 // shown to the owner in full before Touch ID; the agent runs exactly these, once).
-const EXEC_COMMAND_MAX = 4000, EXEC_CWD_MAX = 300;
+// B2 (review of 2026-12-02): EXEC_COMMAND_MAX is also what the approval card shows: the whole command, never a cut one.
+const EXEC_COMMAND_MAX = 2000, EXEC_CWD_MAX = 300;
+/** B2: characters that can make the text the owner sees differ from what runs: control characters other than line feed
+ *  and tab (\p{Cc}), invisible format characters (\p{Cf}: bidi overrides and isolates U+202A-202E and U+2066-2069, zero
+ *  widths U+200B-200F, U+FEFF, …) and the Unicode line and paragraph separators. A command or cwd holding any is refused. */
+const EXEC_UNSHOWABLE = /[\u2028\u2029\p{Cf}]|(?![\n\t])\p{Cc}/u;
+export const execTextShowable = (t: string) => !EXEC_UNSHOWABLE.test(t);
 const OWNER_RE = /^[a-z][a-z0-9-]{0,30}$/;
+// n3 (review of 2026-12-02): the agent's own system conversations are named "triage" and "watch". Neither may own or act
+// on sandboxes: "triage" reads every owner's sandboxes (without their guest text), so an owner of that name would see
+// the others'; "watch" runs the duties. Refused as as_owner for sandbox work and as a new sandbox's owner.
+export const RESERVED_OWNERS: ReadonlySet<string> = new Set(["triage", "watch"]);
 // The administrator (owner's decision, 2026-11-30): the agent's main conversation "ops" may create sandboxes for any
 // owner and reset or destroy any owner's sandbox. No other conversation can be called "ops" (the name is the root's).
 export const ADMIN_OWNER = "ops";
@@ -239,6 +249,7 @@ export function createPlans(d: Deps) {
 		const actingOwner = () => {
 			const o = String(asOwner ?? "");
 			if (!OWNER_RE.test(o)) throw new d.VerbError(403, "sandbox work needs as_owner: the owner (lower-case letters, digits, dashes) the caller acts for");
+			if (RESERVED_OWNERS.has(o)) throw new d.VerbError(403, `${o} is one of the agent's system conversations: it does no sandbox work`);
 			return o;
 		};
 		const vmOf = async (name: unknown, ...allowed: string[]) => {
@@ -334,6 +345,7 @@ export function createPlans(d: Deps) {
 				// The administrator names the owner (default: itself); everyone else builds only for themselves.
 				const owner = me === ADMIN_OWNER && a?.owner !== undefined ? String(a.owner) : me;
 				if (!OWNER_RE.test(owner)) throw bad("owner: lower-case letters, digits or dashes, starting with a letter");
+				if (RESERVED_OWNERS.has(owner)) throw bad(`owner: ${owner} is reserved for the agent's system conversations`);
 				if (a?.owner !== undefined && a.owner !== owner) throw new d.VerbError(403, `a sandbox can only be created for the caller's own owner (${me}), not ${String(a.owner).slice(0, 40)}`);
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
 				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
@@ -370,14 +382,17 @@ export function createPlans(d: Deps) {
 				if (me !== ADMIN_OWNER) throw new d.VerbError(403, `${vm.name} belongs to ${owner}, not ${me}: a conversation acts only on its own owner's sandboxes`);
 				if (vm.tags.includes("contained")) throw new d.VerbError(409, `${vm.name} is CONTAINED (emergency stop): only the owner can release it first (vm_release, Touch ID)`);
 				const command = a?.command, cwd = a?.cwd ?? "/home/ops";
-				if (typeof command !== "string" || !command.trim() || command.length > EXEC_COMMAND_MAX || command.includes("\u0000"))
+				if (typeof command !== "string" || !command.trim() || command.length > EXEC_COMMAND_MAX)
 					throw bad(`command: a shell command line of 1-${EXEC_COMMAND_MAX} characters`);
+				if (!execTextShowable(command) || (typeof cwd === "string" && !execTextShowable(cwd)))
+					throw bad("command and cwd may not hold control characters (other than line feed and tab), invisible format characters (bidi overrides, zero-width) or Unicode line separators: the owner must see exactly what runs");
 				if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.length > EXEC_CWD_MAX || /[\u0000-\u001f\u007f]/.test(cwd))
 					throw bad(`cwd: an absolute directory of at most ${EXEC_CWD_MAX} characters, no control characters`);
-				// The command is shown with its line breaks and controls made visible, so what the owner approves is what runs.
-				const shown = command.replace(/[\u0000-\u001f\u007f-\u009f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+				// The command is shown WHOLE with its line feeds and tabs as visible escapes (the only controls left), so what
+				// the owner approves is what runs; the card also shows the raw command in a pre-wrap row (approvals.js).
+				const shown = command.replace(/[\n\t]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, by: me, command, cwd },
-					summary: `Run a command in ANOTHER OWNER'S sandbox ${vm.name} (owner ${owner}) for the administrator (${me}), in ${cwd}: ${shown.length > 600 ? `${shown.slice(0, 600)} … (${command.length} characters in all)` : shown}` };
+					summary: `Run a command in ANOTHER OWNER'S sandbox ${vm.name} (owner ${owner}) for the administrator (${me}), in ${cwd}: ${shown}` };
 			}
 			default: throw bad(`unknown verb ${verb}`);
 		}

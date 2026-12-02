@@ -343,6 +343,23 @@ async function within(p: Promise<any>, ms: number) {
 		const alice = await exec.execute({ sandbox: "lab-a", command: "uname" }, { conversationId: "alice", taskId: 51 }, ctx);
 		check("F16: ops in its own sandbox and an owner in hers run at once, with no plan", !own?.isError && !alice?.isError && posts.filter((p) => p.url === "plans").length === nPosts
 			&& ranCmds().includes("id") && ranCmds().includes("uname"), `${text(own)} | ${text(alice)}`);
+		// n1: ops's own sandbox whose name, by the time envFor looks again, points at another VM (another owner's): nothing runs.
+		let flips = 0;
+		broker["lab-flip"] = new Proxy({}, { get: () => undefined }); // placeholder so the table has the key
+		const flipFetch = globalThis.fetch;
+		globalThis.fetch = (async (url: string, init: any = {}) => {
+			if (String(url).endsWith("/v1/sandboxes/lab-flip")) return new Response(JSON.stringify(flips++ === 0 ? sandbox({ name: "lab-flip", owner: "ops", uuid: UUID })
+				: sandbox({ name: "lab-flip", owner: "alice", uuid: "77777777-2222-4333-8444-555555555555" })));
+			return (flipFetch as any)(url, init);
+		}) as any;
+		const before = ranCmds().length;
+		const flip = await exec.execute({ sandbox: "lab-flip", command: "whoami" }, api({ taskId: 60 }), ctx);
+		globalThis.fetch = flipFetch; delete broker["lab-flip"];
+		check("n1: ops's own-sandbox run is bound to the uuid it checked; a name now pointing at another VM runs nothing",
+			flip?.isError === true && /no longer the VM/.test(text(flip)) && ranCmds().length === before, text(flip));
+		// n3: the triage and watch conversations work in no sandbox (not even with names that look like owners).
+		const tri = await exec.execute(args, { conversationId: "triage", taskId: 61 }, ctx), wat = await exec.execute(args, { conversationId: "watch", taskId: 62 }, ctx);
+		check("n3: the triage and watch conversations are refused by sandbox_exec", tri?.isError === true && wat?.isError === true && /no owner name/.test(text(tri)), text(tri));
 		// Another owner (not ops) is still refused outright, with no plan.
 		const bob = await exec.execute(args, { conversationId: "bob", taskId: 52 }, ctx);
 		check("F16: another (non-admin) owner is refused outright, no plan", bob?.isError === true && /belongs to alice/.test(text(bob)) && posts.filter((p) => p.url === "plans").length === nPosts, text(bob));
