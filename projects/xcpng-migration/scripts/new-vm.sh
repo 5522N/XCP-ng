@@ -29,8 +29,14 @@
 #     the VM tag hostkey-ed25519:<blob> and is pinned in ~/.ssh/known_hosts_vmh000 before the first connection, so
 #     no step ever trusts whatever key answers first; the agent pins sandboxes from the same tag (broker host_key);
 #   - a full package upgrade at first boot (F31, 2026-12-02: `dnf -y upgrade --refresh` on Rocky, `pacman -Syu` on
-#     Arch), checked in step 8, then a reboot onto the new kernel: an image the mirror chose to serve old (a signed
-#     but outdated release) does not stay old, sandboxes and their "clean" baseline included;
+#     Arch), checked in step 8 (its success marker), then a reboot onto the new kernel. What this does and does not
+#     guarantee: the VM runs the newest packages its REPOSITORIES offer at build time, sandboxes and their "clean"
+#     baseline included. It does NOT help when the repository metadata itself is frozen at an old state: dnf then
+#     finds nothing to upgrade and the build still passes. LAN VMs use Rocky's mirror list (other origins than the
+#     image's); sandboxes use baseurl=https://dl.rockylinux.org (below), the same origin as the image, because agent-gw
+#     only lets them reach allow-listed hosts and the mirror list sends them to third-party mirrors. The image itself
+#     cannot be rolled back below the newest release this Mac has accepted (vm-image.sh, monotonic floor);
+#     a frozen (never-updated) origin is the case that stays open;
 #   - a SANDBOX's only NIC is locked in XCP-ng to its MAC and one address of its owner's subnet (F17/F22,
 #     2026-12-02): the address is chosen here (sbx_pick_ip), the lock set by host/new-vm-dom0.sh as the VIF is made
 #     (before the VM first runs), the DHCP reservation written on agent-gw (agent-gw-setup.sh) before the VM starts,
@@ -182,6 +188,12 @@ hkpriv=$(sed 's/^/    /' $hkdir/ssh_host_ed25519_key)
 # Sandboxes: only the sandbox key, and repositories on allow-listed hosts (mirror lists point at third-party
 # mirrors that agent-gw would block).
 repos=
+# Sandbox repositories (see the header on F31): baseurl on dl.rockylinux.org, the one Rocky host on agent-gw's
+# allow-list. A metalink (mirrors.rockylinux.org, which publishes the current repomd.xml checksums, so dnf would refuse
+# frozen metadata from any mirror) would close the freeze for sandboxes, but was NOT adopted here: the metalink also
+# hands dnf third-party mirror URLs that agent-gw blocks, and whether dnf then still downloads from dl.rockylinux.org
+# with the metalink used only to check repomd.xml could not be tested without building a sandbox (no host changes in
+# this round). Open: try `metalink=` alongside `baseurl=` in a test sandbox and keep it if dnf honours both.
 if (( sandbox )); then
   pub=$(<$SK.pub)
   if [[ $distro == rocky* ]]; then repos="sed -i -e 's/^mirrorlist=/#mirrorlist=/' -e 's|^#baseurl=http://dl.rockylinux.org|baseurl=https://dl.rockylinux.org|' /etc/yum.repos.d/rocky*.repo"

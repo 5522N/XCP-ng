@@ -12,9 +12,19 @@
 #            the file downloaded. The version note comes from SIGNED data only: the signature's own creation date
 #            (Rocky-<v>-GenericCloud-Base-signed-YYYY-MM-DD). The server's directory listing is unsigned, so the newest
 #            name in it is printed for information and never recorded (it could name a newer release than the one
-#            served). The release key signs every minor release, so a mirror could still serve an OLDER signed image;
-#            that is not refused here on the clock (a maximum age would also refuse the genuine image when no release
-#            is due): new-vm.sh instead upgrades every package at first boot, so an old image does not stay old.
+#            served). The release key signs every minor release, so a mirror could serve an OLDER signed image
+#            (rollback). Guard, without a clock: the MONOTONIC FLOOR below.
+#   Monotonic floor (F31, 2026-12-02; Rocky and Arch): ~/VMs/images/<distro>/signed-floor keeps the creation time of
+#            the newest signature this Mac has ever accepted for that distro; a signature older than it is REFUSED.
+#            What it guarantees: once this Mac has accepted a release, no older signed release can be served to it.
+#            What it does NOT: (1) on FIRST use (no floor yet) the first signed image is accepted as it comes (said so
+#            in the output; for Rocky the floor is first seeded from the pair already in the cache, when there is
+#            one); (2) a server may keep serving the newest release this Mac has seen while withholding a newer one
+#            (a freeze): no check here can see a release it was never shown; (3) the floor never lowers by itself:
+#            if upstream really withdraws a release, a human checks and edits or deletes the file.
+#            New VMs then run a full package upgrade at first boot (new-vm.sh). That narrows a freeze ONLY if the
+#            package repositories are fresher than the image: a sandbox's repositories point at dl.rockylinux.org
+#            itself (baseurl, no metalink: see new-vm.sh), which a party that freezes the image can freeze too.
 #   arch:    https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2 (arch-boxes)
 #            checked against .SHA256 AND its detached GPG signature (.sig). The signing key is the
 #            arch-boxes CI key published in the project README on Arch's GitLab
@@ -30,10 +40,41 @@
 set -u
 distro=${1:?usage: vm-image.sh <rocky9|rocky10|arch>}
 dir=~/VMs/images/$distro; mkdir -p $dir; cd $dir || exit 1
+# The monotonic floor (F31, see above): "<epoch> <YYYY-MM-DD>" of the newest signature accepted here.
+FLOOR=$dir/signed-floor
+# floor_check <epoch> <date>: refuse a signature older than the floor; say so plainly on first use. A floor file that
+# cannot be read fails closed (a human looks), rather than silently starting again from nothing.
+floor_check() {
+  local e=$1 d=$2 fe fd
+  if [[ ! -e $FLOOR ]]; then
+    echo "FIRST USE: no earlier signature recorded in $FLOOR; accepting this one (signed $d) as the floor."
+    echo "  Rollback protection for $distro starts from this image: check it is the newest release if in doubt."
+    return 0
+  fi
+  read -r fe fd < $FLOOR
+  [[ ${fe:-} =~ '^[0-9]+$' ]] || { echo "FLOOR UNREADABLE: $FLOOR does not hold '<epoch> <date>': inspect it (delete it only knowingly)"; return 1; }
+  if (( e < fe )); then
+    echo "SIGNATURE OLDER THAN THE FLOOR: this $distro image's signature was made $d, but this Mac has already accepted one"
+    echo "  made ${fd:-?}. The server may be serving an older release (rollback): refused. If upstream really withdrew"
+    echo "  the newer release, check by hand, then edit or delete $FLOOR."
+    return 1
+  fi
+  echo "signature $d is not older than the floor (${fd:-?})"
+}
+# floor_write <epoch> <date>: raise the floor (never lowers it), atomically.
+floor_write() {
+  local fe=0
+  [[ -e $FLOOR ]] && read -r fe _ < $FLOOR
+  [[ ${fe:-0} =~ '^[0-9]+$' ]] || fe=0
+  (( $1 >= fe )) || return 0
+  print -r -- "$1 $2" > $FLOOR.tmp && \mv -f $FLOOR.tmp $FLOOR
+}
 case $distro in
   rocky9|rocky10)
            rv=${distro#rocky}
            base=https://dl.rockylinux.org/pub/rocky/$rv/images/x86_64; f=Rocky-$rv-GenericCloud-Base.latest.x86_64.qcow2
+           # The pair from the last run is kept aside first (cached.*): it seeds the floor below if none is recorded.
+           [[ -s $f.CHECKSUM && -s $f.CHECKSUM.asc ]] && { \cp -f $f.CHECKSUM cached.CHECKSUM; \cp -f $f.CHECKSUM.asc cached.CHECKSUM.asc; }
            curl -fsSL -o $f.CHECKSUM $base/$f.CHECKSUM && curl -fsSL -o $f.CHECKSUM.asc $base/$f.CHECKSUM.asc || exit 1
            # The CHECKSUM file is signed by Rocky's release key for that major version. Fingerprints
            # PINNED from https://rockylinux.org/resources/gpg-key-info (checked 2026-11-29); the key
@@ -42,6 +83,15 @@ case $distro in
            g=$(mktemp -d); chmod 700 $g
            curl -fsSL -o $g/k.asc https://dl.rockylinux.org/pub/rocky/RPM-GPG-KEY-Rocky-$rv &&
              GNUPGHOME=$g gpg --batch --quiet --import $g/k.asc 2>/dev/null
+           # Floor seed (F31): with no floor recorded yet, the CHECKSUM pair this cache accepted on an earlier run (the
+           # files are only replaced below) is verified the same way, and its signature time becomes the floor.
+           if [[ ! -e $FLOOR && -s cached.CHECKSUM && -s cached.CHECKSUM.asc ]]; then
+             read -r pd pe <<< "$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify cached.CHECKSUM.asc cached.CHECKSUM 2>/dev/null |
+               awk -v p=$rfpr '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"
+             if [[ ${pd:-} =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && ${pe:-} =~ '^[0-9]+$' ]]; then
+               floor_write $pe $pd && echo "floor seeded from the CHECKSUM accepted on an earlier run (signed $pd)"
+             fi
+           fi
            st=$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify $f.CHECKSUM.asc $f.CHECKSUM 2>/dev/null); rm -rf $g
            print -r -- "$st" | grep -q "^\[GNUPG:\] VALIDSIG .* $rfpr\$" && echo "gpg OK: CHECKSUM signed by Rocky $rv release key $rfpr" ||
              { echo "GPG VERIFY FAILED for $f.CHECKSUM"; exit 1; }
@@ -54,8 +104,9 @@ case $distro in
            fi
            # The version note from the signature's creation date (VALIDSIG field 4, YYYY-MM-DD, in the line that named
            # the pinned key): signed, so the server cannot change it.
-           sdate=$(print -r -- "$st" | awk -v p=$rfpr '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4; exit}')
-           [[ $sdate =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' ]] || { echo "GPG: could not read the signature's creation date ('$sdate')"; exit 1; }
+           read -r sdate sepoch <<< "$(print -r -- "$st" | awk -v p=$rfpr '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"
+           [[ ${sdate:-} =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && ${sepoch:-} =~ '^[0-9]+$' ]] || { echo "GPG: could not read the signature's creation time ('${sdate:-}', '${sepoch:-}')"; exit 1; }
+           floor_check $sepoch $sdate || exit 1
            ver=Rocky-$rv-GenericCloud-Base-signed-$sdate
            echo "CHECKSUM signed $sdate"
            # For information only (unsigned): the newest dated image the server's listing names.
@@ -104,6 +155,7 @@ if [[ $distro == arch ]]; then
     awk -v p=$ARCH_BOXES_FPR '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"
   [[ $sdate =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && $sepoch =~ '^[0-9]+$' ]] ||
     { echo "GPG: could not read the signature's creation time (date '$sdate', time '$sepoch')"; exit 1; }
+  floor_check $sepoch $sdate || exit 1
   # Maximum age in whole days; arch-boxes publishes about every two weeks, so 45 days allows for a couple of
   # missed releases. Override with VMH000_ARCH_IMAGE_MAX_DAYS=<days> after checking upstream really has
   # published nothing newer (a positive integer; anything else fails closed).
@@ -120,4 +172,6 @@ if [[ $distro == arch ]]; then
   # it inside a single-quoted XO description), e.g. Arch-Linux-x86_64-cloudimg-signed-2026-11-15.
   ver=${f%.qcow2}-signed-$sdate
 fi
+# Every check passed: raise the floor to this signature (F31).
+floor_write $sepoch $sdate || { echo "could not record the signature floor in $FLOOR"; exit 1; }
 echo "IMAGE $dir/$f $have ${ver:-unknown}"
