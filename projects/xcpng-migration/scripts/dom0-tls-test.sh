@@ -31,16 +31,21 @@ t()   { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 # ---- fixture project: proj/scripts (copies + stubs), proj/xo-vm, proj/site.conf ----
 P=$T/proj; mkdir -p $P/scripts $P/xo-vm $T/bin
-for f in site.sh dom0-pin.sh xapi-login-test.sh xapi-import-raw.sh xo-dom0-trust.sh rotate-credential.sh xo-node.sh; do command cp $src/$f $P/scripts/; done
+for f in site.sh dom0-pin.sh xapi-login-test.sh xapi-import-raw.sh xo-dom0-trust.sh rotate-credential.sh xo-node.sh host-health.sh; do command cp $src/$f $P/scripts/; done
 for f in xo-rotate.mjs xo-trust-dom0.sh; do command cp $src/../xo-vm/$f $P/xo-vm/; done
-# A real certificate stands in for dom0's (made here, never a site value) and a second one for an impostor.
+# A real certificate stands in for dom0's (made here, never a site value) and a second one for an impostor. Like
+# dom0's own, they carry only a subjectAltName (no CA:TRUE, no keyUsage); a third one, made with openssl's default
+# extensions (basicConstraints CA:TRUE), stands for a certificate that could act as a CA (review note n1).
 OSSL=openssl
+printf '[r]\ndistinguished_name=d\n[d]\n[leaf]\nsubjectAltName=IP:192.0.2.7\n' > $T/leaf.cnf
 for who in dom0 other; do
   $OSSL req -x509 -newkey rsa:2048 -nodes -keyout $T/$who.key -out $T/$who.pem -days 2 -subj "/CN=$who" \
-    >/dev/null 2>&1 || { print -u2 "cannot make a test certificate with openssl"; exit 1; }
+    -config $T/leaf.cnf -extensions leaf >/dev/null 2>&1 || { print -u2 "cannot make a test certificate with openssl"; exit 1; }
 done
+$OSSL req -x509 -newkey rsa:2048 -nodes -keyout $T/ca.key -out $T/ca.pem -days 2 -subj "/CN=ca" >/dev/null 2>&1 &&
+  $OSSL x509 -in $T/ca.pem -noout -text | grep -q 'CA:TRUE' || { print -u2 "cannot make a CA test certificate"; exit 1; }
 pin_of() { $OSSL x509 -in $1 -noout -pubkey | $OSSL pkey -pubin -outform DER | $OSSL dgst -sha256 -binary | $OSSL base64 -A; }
-PIN="sha256//$(pin_of $T/dom0.pem)"; OTHER="sha256//$(pin_of $T/other.pem)"
+PIN="sha256//$(pin_of $T/dom0.pem)"; OTHER="sha256//$(pin_of $T/other.pem)"; CAPIN="sha256//$(pin_of $T/ca.pem)"
 write_conf() {   # write_conf [extra line]
   print -r -- "SITE_HOST_NAME=host-01
 SITE_DOM0=192.0.2.7
@@ -69,7 +74,7 @@ secret_put()  { cat >/dev/null; print -r -- "secret_put $1" >> $LOG; }
 secret_new()  { print -rn -- fakenewvalue; }
 EOF
 # Stub xo-api.sh (only `check` reads it).
-print -r -- 'print -r -- "${FAKE_XOAPI:-[]}"' > $P/scripts/xo-api.sh
+print -r -- 'print -rn -- "${FAKE_XOAPI-[]}"' > $P/scripts/xo-api.sh
 # Stub curl: records whether it was pinned and to what; answers a XAPI login, or fails like a pin mismatch.
 cat > $T/bin/curl <<'EOF'
 #!/bin/zsh
@@ -95,11 +100,15 @@ case $cmd in
   'mktemp -d')                       # xo-node.sh: the private folder on the XO VM
     print -r -- "ssh xo mktemp" >> $LOG; print /tmp/tmp.TestDir1 ;;
   *"sudo -n bash -s -- 'check'"*)
-    cat >/dev/null; print -r -- "ssh xo check" >> $LOG
-    if [[ -e $FAKE_DIR/trusted ]]; then print TRUST_OK; else print "TRUST_MISSING no /etc/xo-server/dom0-ca.pem"; fi
-    print "HOLD ${FAKE_HOLD:-no}"; [[ -e $FAKE_DIR/trusted ]] && exit 0 || exit 3 ;;
+    cat >/dev/null; print -r -- "ssh xo check ${${cmd##*\'check\' \'}%\'}" >> $LOG
+    # The fake XO VM holds the certificate pinned at install time (file installed-pin); the check passes only for
+    # exactly the pin it is asked about, as xo-trust-dom0.sh's pin_in does for one value.
+    if [[ -e $FAKE_DIR/trusted && $cmd == *"$(cat $FAKE_DIR/installed-pin 2>/dev/null)"* ]]; then print TRUST_OK; ok=1
+    else print "TRUST_MISSING no /etc/xo-server/dom0-ca.pem or another certificate"; ok=0; fi
+    print "HOLD ${FAKE_HOLD:-no}"; (( ok )) && exit 0 || exit 3 ;;
   *"sudo -n bash -s -- 'install'"*)
-    cat >/dev/null; print -r -- "ssh xo install" >> $LOG; touch $FAKE_DIR/installed; print INSTALLED ;;
+    cat >/dev/null; print -r -- "ssh xo install" >> $LOG; touch $FAKE_DIR/installed
+    p=${cmd#*\'install\' \'*\' \'}; print -r -- "${p%%\'*}" > $FAKE_DIR/installed-pin; print INSTALLED ;;
   *"sudo -n bash -s -- 'restart'"*)
     cat >/dev/null; print -r -- "ssh xo restart" >> $LOG
     # The restart activates an installed trust, and xo-server reconnects every enabled entry with its CURRENT flag.
@@ -185,7 +194,7 @@ reset() {   # reset <allowUnauthorized> <status> [enabled] [extra JSON fields]: 
   print -r -- "{\"token\":\"fake-XO_AGENT_TOKEN\",\"ownerEmail\":\"fake-XO_ADMIN_EMAIL\",\"ownerPassword\":\"fake-XO_ADMIN_PASSWORD\",\"ownerExists\":true,
     \"servers\":[{\"id\":\"s1\",\"host\":\"192.0.2.7\",\"allowUnauthorized\":$1,\"status\":\"$2\",\"enabled\":${3:-true}}]${4:+,$4}}" > $FAKE_XO_STATE
 }
-calls() { grep -vE '^(secret_|ssh xo mktemp)' $LOG | tr '\n' '|'; }
+calls() { grep -vE '^(secret_|ssh xo mktemp)' $LOG | sed 's/^ssh xo check .*/ssh xo check/' | tr '\n' '|'; }
 rot() { node $P/xo-vm/xo-rotate.mjs; }
 
 # ---- dom0-pin.sh ----
@@ -291,6 +300,40 @@ out=$(FAKE_XOAPI='[{"host":"192.0.2.7","allowUnauthorized":false,"status":"conne
 t "check: trusted and verifying -> exit 0" '(( rc == 0 ))'
 out=$(FAKE_XOAPI='[{"host":"192.0.2.7","allowUnauthorized":true,"status":"connected"}]' zsh $P/scripts/xo-dom0-trust.sh check 2>&1); rc=$?
 t "check: entry not verifying -> exit 1" '(( rc == 1 )) && [[ $out == *"DOES NOT verify"* ]]'
+
+# ---- review O2 / n1 / n2 on xo-dom0-trust.sh ----
+reset false connected; touch $FAKE_DIR/trusted; print -r -- "$PIN" > $FAKE_DIR/installed-pin
+out=$(FAKE_XOAPI='[{"host":"192.0.2.7","status":"connected"}]' zsh $P/scripts/xo-dom0-trust.sh check 2>&1); rc=$?
+t "check (O2): allowUnauthorized missing from XO's answer -> unknown, exit 1" '(( rc == 1 )) && [[ $out == *"unknown"* ]]'
+write_conf "SITE_DOM0_PIN=$CAPIN"
+reset true connected
+out=$(FAKE_DOM0_CERT=$T/ca.pem zsh $P/scripts/xo-dom0-trust.sh ensure 2>&1); rc=$?
+t "ensure (n1): a dom0 certificate that could act as a CA is refused before install" \
+  '(( rc == 1 )) && [[ $out == *"act as a CA"* && $(calls) != *"ssh xo install"* ]]'
+write_conf "SITE_DOM0_PIN=$PIN"
+reset true connected; touch $FAKE_DIR/trusted; print -r -- "$PIN" > $FAKE_DIR/installed-pin
+write_conf "SITE_DOM0_PIN=$PIN;$OTHER"
+: > $LOG
+out=$(FAKE_DOM0_CERT=$T/other.pem zsh $P/scripts/xo-dom0-trust.sh ensure 2>&1); rc=$?
+t "ensure (n2): two pins, dom0 now shows the NEW certificate -> XO checked against it and re-installed" \
+  '(( rc == 0 )) && [[ $(grep "^ssh xo check" $LOG | head -1) == "ssh xo check $OTHER" && $(calls) == *"ssh xo install"* && $(cat $FAKE_DIR/installed-pin) == $OTHER ]]'
+: > $LOG
+out=$(FAKE_DOM0_CERT=$T/other.pem zsh $P/scripts/xo-dom0-trust.sh ensure 2>&1); rc=$?
+t "ensure (n2): two pins, XO already holds dom0's current certificate -> nothing installed" \
+  '(( rc == 0 )) && [[ $(calls) != *"ssh xo install"* ]]'
+write_conf "SITE_DOM0_PIN=$PIN"
+: > $LOG
+out=$(zsh $P/scripts/xo-dom0-trust.sh check 2>&1)
+t "check (n2): one pin -> dom0 is not contacted" '[[ $(calls) != *"ssh dom0"* ]]'
+
+# ---- host-health.sh: XO verifies dom0 certificate (review O1(b), O2) ----
+hh() { FAKE_XOAPI=$1 HOST_HEALTH_PREFLIGHT=${2-} zsh $P/scripts/host-health.sh 2>/dev/null | grep 'XO verifies dom0 certificate'; }
+t "health: allowUnauthorized false -> PASS"          '[[ $(hh "[{\"status\":\"connected\",\"allowUnauthorized\":false}]") == PASS* ]]'
+t "health: allowUnauthorized true -> FAIL (alerts)"   '[[ $(hh "[{\"status\":\"connected\",\"allowUnauthorized\":true}]") == FAIL* ]]'
+t "health: field missing -> FAIL, not PASS (O2)"      '[[ $(hh "[{\"status\":\"connected\"}]") == FAIL* ]]'
+t "health: in the patch preflight true is INFO only"  '[[ $(hh "[{\"status\":\"connected\",\"allowUnauthorized\":true}]" 1) == INFO*NOT\ VERIFYING* ]]'
+t "health: XO did not answer -> INFO not checked"     '[[ $(hh "") == INFO*"not checked"* ]]'
+t "patch-monthly.sh runs host-health.sh with HOST_HEALTH_PREFLIGHT=1" 'grep -q "HOST_HEALTH_PREFLIGHT=1 zsh \$here/host-health.sh" $src/patch-monthly.sh'
 
 # ---- xo-node.sh (review note n3): helpers run from a private mktemp folder, never a fixed /tmp path ----
 : > $LOG
