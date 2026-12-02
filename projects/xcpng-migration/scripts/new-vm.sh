@@ -50,8 +50,8 @@
 # "Local ISOs" SR → host/new-vm-dom0.sh (VM, disk, seed CD) → start → wait for the guest agent to
 # report an IPv4 → SSH as ops: `cloud-init status --wait` → eject and DELETE the seed ISO (it holds
 # the password hash) → print NEWVM_OK.
-# The local seed directory is always removed on exit. On failure the VM is left as it is for a look
-# and the dom0 seed ISO is left in place: say so, and delete it once done (`rm /var/opt/iso/<seed>`).
+# The local seed directory AND the dom0 seed ISO are removed on every exit, failure included (it holds the password
+# hash and the VM's private host key; since 2026-12-02). On failure the VM is left as it is for a look.
 #
 # Assumptions: Local storage SR, Local ISOs SR (/var/opt/iso), bond network named "bond0 (eth0+eth1)";
 # DNS SITE_DNS1 then SITE_DNS2 and search domain SITE_DOMAIN for static addresses (as the xo VM); all addresses
@@ -145,7 +145,23 @@ hash=$(secret_get $item | $OPENSSL passwd -6 -stdin) && [[ $hash == '$6$'* ]] ||
 
 # 5. Seed. Locally administered unicast MAC (02:…), so it can never clash with a vendor address.
 mac=02$(od -An -N5 -tx1 /dev/urandom | tr -s ' ' ':' | sed 's/:$//')
-seed=$(mktemp -d); chmod 700 $seed; trap '\rm -rf $seed' EXIT
+seed=$(mktemp -d); chmod 700 $seed
+# Clean-up on EVERY exit, success or failure (review of 2026-12-02): the local seed folder, and the seed ISO on dom0
+# once it may exist there, because it holds the console password hash AND, since F17, the VM's private SSH host key.
+# A failed build used to leave the ISO for a look; now it is ejected and deleted whatever happened, and the outcome
+# is printed (a deletion that fails says so, with the path to delete by hand). Set at the top level (not in a
+# function), so the trap fires when the SCRIPT exits.
+siso= vm= seed_up=0
+cleanup() {
+  \rm -rf $seed
+  (( seed_up )) || return 0
+  if $SSH "${vm:+xe vm-cd-eject uuid=$vm 2>/dev/null; }rm -f /var/opt/iso/$siso; xe sr-scan uuid=\$(xe sr-list name-label='Local ISOs' --minimal); test ! -e /var/opt/iso/$siso"; then
+    echo "$(date +%T) $name: seed ISO removed from dom0 (it held the password hash and the host key)"
+  else
+    echo "$(date +%T) $name: WARNING: could not remove /var/opt/iso/$siso on dom0 (it holds the password hash and the host private key): delete it by hand"
+  fi
+}
+trap cleanup EXIT
 mkdir $seed/root
 cat > $seed/root/meta-data <<EOF
 instance-id: $name-$(date +%Y%m%d%H%M%S)
@@ -247,6 +263,7 @@ else upg="pacman -Sy --noconfirm archlinux-keyring && pacman -Su --noconfirm && 
 print -r -- "  - [sh, -c, \"$upg\"]" >> $seed/root/user-data
 siso=seed-$name.iso
 hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o $seed/$siso $seed/root || die "hdiutil"
+seed_up=1   # from here the ISO may exist on dom0 (even a failed copy can leave part of it): cleanup removes it
 scp -q -o BatchMode=yes -i $K $seed/$siso root@${SITE_DOM0}:/var/opt/iso/$siso || die "upload seed"
 log "seed ISO uploaded (MAC $mac, network $ipnet)"
 
@@ -256,9 +273,11 @@ else net=$($SSH "xe network-list name-label='bond0 (eth0+eth1)' --minimal"); fi
 [[ -n $net && $net != *,* ]] || die "network not found"
 [[ $net =~ '^[0-9a-f-]{36}$' ]] || die "unexpected network uuid '$net'"
 # A sandbox's address, chosen now and locked into its VIF as the VIF is made (F17/F22). Taken: every address any VIF on
-# the owner network may send from (snapshots too: a revert brings theirs back), every address the network's VMs report,
-# and every address in agent-gw's lease file (dnsmasq does not hand a reserved address to a new MAC while an old lease
-# holds it). Builds run one at a time (the broker's job lock, or with-ops-lock.sh by hand), so two builds cannot pick
+# the owner network may send from (XAPI's ipv4-allowed; snapshots too: a revert brings theirs back) and every address
+# in agent-gw's lease file (dnsmasq does not hand a reserved address to a new MAC while an old lease holds it). NOT the
+# addresses the guests report (review of 2026-12-02): a guest controls its report and could claim the whole range to
+# stop new builds; it is not needed either, because step 0 refuses an owner network with any unlocked VM, so every
+# address in use there is a lock (XAPI) or a lease (agent-gw). Builds run one at a time (the broker's job lock, or with-ops-lock.sh by hand), so two builds cannot pick
 # the same address.
 sip=-
 if (( sandbox )); then
@@ -266,8 +285,6 @@ if (( sandbox )); then
 set -u
 for v in $(xe vif-list network-uuid=$1 --minimal | tr , ' '); do
   echo "$(xe vif-param-get uuid=$v param-name=ipv4-allowed | tr -d ' ' | tr ';' ' ')"
-  vm=$(xe vif-param-get uuid=$v param-name=vm-uuid)
-  xe vm-param-get uuid=$vm param-name=networks 2>/dev/null | grep -o '[0-9]*/ipv4/[0-9]*: [0-9.]*' | awk '{print $2}'
 done
 echo USED_DONE
 DOM0
@@ -281,7 +298,7 @@ fi
 desc="$distro, built by new-vm.sh $(date +%F) from ${ver:-${img:t}} sha256 ${sha[1,16]}"
 out=$($SSH bash -s -- "$name" "'$tmpl'" uefi $sb $vcpus $memg $diskg $mac $dimg $siso $net "os:$distro" "'$desc'" $sip < $here/../host/new-vm-dom0.sh)
 print -r -- "$out" | sed 's/^/  /'
-[[ ${out##*$'\n'} == DOM0_OK* ]] || die "host step failed (seed ISO /var/opt/iso/$siso left in place)"
+[[ ${out##*$'\n'} == DOM0_OK* ]] || die "host step failed"
 read -r _ vm vdi <<< "${out##*$'\n'}"
 [[ $vm =~ '^[0-9a-f-]{36}$' ]] || die "unexpected VM uuid '$vm'"
 # A sandbox is tagged as soon as it exists: a build in progress then counts against the quota, and a failed build
@@ -325,7 +342,7 @@ if (( sandbox )); then
   # The reservation: agent-gw-setup.sh reads every locked sandbox VIF from XAPI (this one included, VM halted) and
   # writes the MAC-to-address list dnsmasq serves (nothing else gets an address on an owner network).
   gwout=$(zsh $here/agent-gw-setup.sh 2>&1); print -r -- "$gwout" | grep -E 'DHCP reservations|WARNING|AGW_' | sed 's/^/  gw: /'
-  [[ $gwout == *AGW_OK* ]] || die "agent-gw-setup.sh failed: no DHCP reservation for $sip (VM $vm halted, seed ISO left)"
+  [[ $gwout == *AGW_OK* ]] || die "agent-gw-setup.sh failed: no DHCP reservation for $sip (VM $vm halted)"
 fi
 
 # 7. Boot and wait for the guest agent to report an address (first boot: cloud-init, growpart, agent).
@@ -337,12 +354,12 @@ for i in {1..60}; do
   ip=$($SSH "xe vm-param-get uuid=$vm param-name=networks 2>/dev/null" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
   [[ -n $ip ]] && break
 done
-[[ -n $ip ]] || die "no IPv4 from the guest agent after 10 min (VM $vm running; check its console; seed ISO left)"
+[[ -n $ip ]] || die "no IPv4 from the guest agent after 10 min (VM $vm running; check its console)"
 log "guest agent reports $ip after ~$((i*10)) s"
 # A static VM that reports any other address fell back to DHCP: its network-config was ignored.
 # A sandbox must have an address in its owner's subnet (it is on that network, and agent-gw's DHCP serves it).
-(( sandbox )) && [[ $ip != $sip ]] && die "sandbox reports $ip, not its locked address $sip (VM $vm running, but its VIF can send only from $sip; seed ISO left)"
-[[ $ipnet == dhcp || $ipnet == sandbox || $ip == ${ipnet%/*} ]] || die "asked for ${ipnet%/*} but the guest has $ip (network-config not applied; VM $vm running; seed ISO left)"
+(( sandbox )) && [[ $ip != $sip ]] && die "sandbox reports $ip, not its locked address $sip (VM $vm running, but its VIF can send only from $sip)"
+[[ $ipnet == dhcp || $ipnet == sandbox || $ip == ${ipnet%/*} ]] || die "asked for ${ipnet%/*} but the guest has $ip (network-config not applied; VM $vm running)"
 
 # 8. Prove cloud-init finished cleanly over SSH as ops. The host key is the one made in step 5 (F17, 2026-12-02): it is
 # pinned for this address in the agent's own known_hosts file BEFORE the first connection, and checked strictly
@@ -367,12 +384,12 @@ $SSHG 'sudo cloud-init status --wait --long; echo "---"; . /etc/os-release; echo
 st=$($SSHG 'cloud-init status --format json' 2>/dev/null | jq -r '.extended_status // .status')
 # "done" alone is not enough: a schema error leaves status "done" but "degraded done", and the
 # offending section (e.g. the root password) was silently skipped. Gate on each effect itself.
-[[ $st == done ]] || die "cloud-init extended status '$st' (run 'sudo cloud-init schema --system --annotate'; seed ISO left)"
-$SSHG 'sudo cloud-init schema --system >/dev/null 2>&1' || die "cloud-init schema invalid (seed ISO left)"
-[[ "$($SSHG "sudo awk -F: '\$1==\"root\"{print substr(\$2,1,3)}' /etc/shadow")" == '$6$' ]] || die "root console password not set (seed ISO left)"
-[[ "$($SSHG 'systemctl is-active xe-linux-distribution')" == active ]] || die "guest agent not running (seed ISO left)"
+[[ $st == done ]] || die "cloud-init extended status '$st' (run 'sudo cloud-init schema --system --annotate')"
+$SSHG 'sudo cloud-init schema --system >/dev/null 2>&1' || die "cloud-init schema invalid"
+[[ "$($SSHG "sudo awk -F: '\$1==\"root\"{print substr(\$2,1,3)}' /etc/shadow")" == '$6$' ]] || die "root console password not set"
+[[ "$($SSHG 'systemctl is-active xe-linux-distribution')" == active ]] || die "guest agent not running"
 # F31: the first-boot upgrade must have finished (its marker is written only on success).
-$SSHG 'test -e /var/lib/vmh000-firstboot-upgrade.ok' || die "the first-boot package upgrade did not complete (see /var/log/cloud-init-output.log; seed ISO left)"
+$SSHG 'test -e /var/lib/vmh000-firstboot-upgrade.ok' || die "the first-boot package upgrade did not complete (see /var/log/cloud-init-output.log)"
 log "checks passed: cloud-init clean, schema valid, console password set, guest agent active, host key pinned, packages upgraded"
 
 # 9. Remove the seed: eject, delete on dom0, rescan.
@@ -380,6 +397,7 @@ log "checks passed: cloud-init clean, schema valid, console password set, guest 
 # before it is reported (E116). The eject stays best effort, as before: the file's absence is what matters.
 $SSH "xe vm-cd-eject uuid=$vm; rm -f /var/opt/iso/$siso; xe sr-scan uuid=\$(xe sr-list name-label='Local ISOs' --minimal); test ! -e /var/opt/iso/$siso" ||
   die "seed ISO /var/opt/iso/$siso is still on dom0 (it holds the root password hash): delete it by hand"
+seed_up=0
 log "seed ISO ejected and deleted"
 if (( sandbox )); then
   # The baseline is taken from a HALTED VM: a snapshot of a running guest is only crash-consistent, and XFS had
