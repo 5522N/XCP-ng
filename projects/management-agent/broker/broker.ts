@@ -1818,6 +1818,7 @@ async function selftest(): Promise<number> {
 			&& lockTargets({ holder: "broker-plan:p-nosuchplan000" }, pd).length === 0);
 		check("F18: a lock holder's free text names no VM (a sandbox called after a word of it, e.g. 'backup', is not exempt)",
 			lockTargets({ holder: "claude-code:4242", op: "backup local nightly sbx-1" } as any, pd).length === 0
+			&& lockTargets({ holder: "claude-code:4242", op: "sbx-1", pid: 4242, since: "x" } as any, pd).length === 0
 			&& JSON.stringify(lockTargets({ holder: "claude-code:4242", vms: ["sbx-1", "x y", 5, "lab-a"] }, pd)) === '["sbx-1","lab-a"]');
 		const h = Date.now();
 		check("F18: an XO backup counts as running only while its log says so AND it started in the last 6 h (a stale pending log is ignored)",

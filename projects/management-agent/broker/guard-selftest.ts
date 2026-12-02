@@ -370,6 +370,9 @@ esac; }
 		const fx2 = await floodS({ all: false, vms: ["sbx-s"] });
 		check("guard F18: a lock target exempts only the VM of exactly that name (a sandbox named after a word of it is not exempt)",
 			fw.contained.includes("sbx-s") && fw.contained.includes("lan-vm") && JSON.stringify(fx2.contained) === '["lan-vm"]', JSON.stringify({ fw, fx2 }));
+		// A lock held without a "vms" list (lockTargets gives []) exempts no sandbox, with or without a backup.
+		const fn = await floodS({ all: false, vms: [] }), fnb = await floodS({ all: true, vms: [] });
+		check("guard F18: an operation lock with no named targets exempts no sandbox", fn.contained.includes("sbx-s") && fnb.contained.includes("sbx-s"), JSON.stringify({ fn, fnb }));
 		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
 
 		// F22: in the loop. sbx-a probes; its network is seen locked only from the first inventory read on, with a
