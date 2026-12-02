@@ -1,8 +1,10 @@
 <?xml version="1.0"?>
 <!--
   XCP-ng 8.3 unattended install: answer-file TEMPLATE (no secrets; safe to keep in git).
-  Rendered by scripts/render-answerfile.sh into ~/VMs/xcpng-iso/serve/vmh000-answerfile.xml, which
-  holds the root password HASH and is served over HTTP to the installer only for the install.
+  Rendered by scripts/render-answerfile.sh and embedded as /answerfile.xml in a copy of the installer's ramdisk,
+  ~/VMs/xcpng-iso/sdcard/install-unattended.img, which goes on the SD card; the card's UNATTENDED entry reads it
+  with answerfile=file:///answerfile.xml (security finding F12, 2026-12-02). It holds the root password HASH, so it
+  is no longer served over HTTP, where any LAN host could fetch it or answer in its place.
   Placeholders:
     __PRIMARY_DISK__  the RAID 10 logical drive, as /dev/disk/by-id/... (known once the array exists)
     __ROOT_HASH__     SHA-512 crypt hash of XCPNG_ROOT_PASSWORD from the Keychain
@@ -14,8 +16,11 @@
   <primary-disk guest-storage="yes">__PRIMARY_DISK__</primary-disk>
   <keymap>uk</keymap>
   <root-password type="hash">__ROOT_HASH__</root-password>
-  <!-- Packages from the extracted, signature-verified ISO served by the admin Mac. -->
-  <source type="url">http://@SITE_WORKSTATION@:8099/repo/</source>
+  <!-- Packages from the extracted, signature-verified ISO served by the admin Mac. Still plain HTTP (F12, residual):
+       the RPMs and the repository metadata are checked against XCP-ng's GPG key inside the installer, set
+       explicitly here (they are also the installer's defaults), so a LAN host answering for the Mac can stop the
+       install but cannot change what is installed. render-answerfile.sh refuses a rendering without both. -->
+  <source type="url" gpgcheck="true" repo-gpgcheck="true">http://@SITE_WORKSTATION@:8099/repo/</source>
   <!-- Management on NIC 1 (LOM port 1, the port the iLO also shares), untagged. -->
   <admin-interface hwaddr="@SITE_HOST_MAC@" proto="static">
     <ipaddr>@SITE_DOM0@</ipaddr>

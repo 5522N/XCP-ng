@@ -90,7 +90,8 @@ SITE_LINUX_GUEST_ADDR=192.0.2.17
 SITE_WINDOWS_GUEST=win-01
 
 # OPTIONAL: needed only to re-render the original installation's templates (render-site-template.sh, used by
-# render-answerfile.sh): the workstation that served the installer over HTTP, and the MAC address of the
+# render-answerfile.sh): the workstation that serves the installer's packages over HTTP (GPG-checked; since
+# 2026-12-02 the answer file itself travels on the SD card, security finding F12), and the MAC address of the
 # host's NIC 1 (the installer's static network device). Leave them out if you never reinstall from these files.
 SITE_WORKSTATION=192.0.2.100
 SITE_HOST_MAC=02:00:00:00:00:01
