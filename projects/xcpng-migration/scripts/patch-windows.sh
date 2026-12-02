@@ -7,8 +7,10 @@
 # Steps:
 #   1. find the VM in XO (uuid, IP); record build (CurrentBuild.UBR), last boot, Arc agent status;
 #   2. snapshot through XO ("pre-patch <date>");
-#   3. copy win/wu-run.ps1 to C:\ProgramData\vmh000\, register the one-off scheduled task "vmh000-wu"
+#   3. copy win/wu-run.ps1 to C:\Windows\vmh000\, register the one-off scheduled task "vmh000-wu"
 #      as SYSTEM (Windows Update will not install from a remote logon) and wait for wu-result.json;
+#      the folder sits under C:\Windows because only administrators may create or change anything there
+#      (see the comment at the copy step below);
 #   4. if a reboot is needed: XO clean_reboot, wait for SSH and a new boot time, then give Windows time
 #      for its own second restart (it did one by itself on 2026-11-29) before judging anything;
 #   5. a second install pass if the first left updates (cumulative updates often bring follow-ons),
@@ -54,14 +56,14 @@ arc()    { PS '$a = "$env:ProgramFiles\AzureConnectedMachineAgent\azcmagent.exe"
 # Run wu-run.ps1 through the SYSTEM task and wait (up to 3 h) for its result file.
 wu() {   # $1 = "" or "-SearchOnly"
   PS "Unregister-ScheduledTask -TaskName vmh000-wu -Confirm:\$false -ErrorAction SilentlyContinue
-      Remove-Item C:\\ProgramData\\vmh000\\wu-result.json -ErrorAction SilentlyContinue
-      \$a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\\ProgramData\\vmh000\\wu-run.ps1 $1'
+      Remove-Item C:\\Windows\\vmh000\\wu-result.json -ErrorAction SilentlyContinue
+      \$a = New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\\Windows\\vmh000\\wu-run.ps1 $1'
       Register-ScheduledTask -TaskName vmh000-wu -Action \$a -User SYSTEM -RunLevel Highest -Force | Out-Null
       Start-ScheduledTask -TaskName vmh000-wu" >/dev/null || return 2   # 2 = the task was not registered or started
   local i r
   for i in {1..360}; do
     sleep 30
-    r=$(PS 'Get-Content C:\ProgramData\vmh000\wu-result.json -ErrorAction SilentlyContinue') 2>/dev/null
+    r=$(PS 'Get-Content C:\Windows\vmh000\wu-result.json -ErrorAction SilentlyContinue') 2>/dev/null
     [[ -n $r ]] && { print -r -- $r; return 0; }
   done
   return 1
@@ -78,8 +80,17 @@ snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: app
 [[ $snapid =~ '^[0-9a-f-]{36}$' ]] || die "snapshot failed"
 log "snapshot $snapid"
 
-PS 'New-Item -ItemType Directory -Force C:\ProgramData\vmh000 | Out-Null' >/dev/null || die "could not create the folder C:/ProgramData/vmh000 (snapshot $snapid kept)"
-scp -q -o BatchMode=yes -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/ProgramData/vmh000/wu-run.ps1" || die "copy wu-run.ps1 failed (snapshot $snapid kept)"
+# The work folder holds the script that the SYSTEM task runs and the result file this run trusts, so no one but an
+# administrator may be able to create or change anything in it. It used to be C:\ProgramData\vmh000: ordinary users may
+# create folders and files under C:\ProgramData, so a local non-admin account could create that folder (or a file in it)
+# before the first run, own it, swap wu-run.ps1 between the copy and the task start (code run as SYSTEM), forge
+# wu-result.json (a false PATCH_OK) or plant links for SYSTEM's writes (security finding F7, 2026-12-02). Ordinary users
+# may only read and run in C:\Windows, never create in it, so no one else can create C:\Windows\vmh000 first, and what
+# an administrator creates there inherits that read-only access for users. New-Item -Force can therefore keep accepting a
+# folder that already exists: only an administrator could have made it. The old C:\ProgramData\vmh000 on each guest is
+# left alone (nothing runs from it any more; remove it by hand if wanted).
+PS 'New-Item -ItemType Directory -Force C:\Windows\vmh000 | Out-Null' >/dev/null || die "could not create the folder C:/Windows/vmh000 (snapshot $snapid kept)"
+scp -q -o BatchMode=yes -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/Windows/vmh000/wu-run.ps1" || die "copy wu-run.ps1 failed (snapshot $snapid kept)"
 
 reboots=0
 for pass in 1 2; do

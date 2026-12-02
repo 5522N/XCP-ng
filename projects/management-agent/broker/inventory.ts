@@ -158,7 +158,7 @@ export const INV_WINDOWS = String.raw`$ErrorActionPreference = 'Stop'; $Progress
 function J($n, [scriptblock]$b) { "== $n"; try { ConvertTo-Json -Compress -Depth 4 -InputObject (& $b) } catch { 'ERR ' + ($_.Exception.Message -replace '\s+', ' ') } }
 "== manager windows-update"
 J 'os' { $k = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'; $o = Get-CimInstance Win32_OperatingSystem; [ordered]@{ pretty = [string]$k.ProductName; build = "$($k.CurrentBuild).$($k.UBR)"; boot = $o.LastBootUpTime.ToUniversalTime().ToString('o'); now = (Get-Date).ToUniversalTime().ToString('o'); total_kb = [int64]$o.TotalVisibleMemorySize; free_kb = [int64]$o.FreePhysicalMemory } }
-J 'wu' { $f = 'C:\ProgramData\vmh000\wu-result.json'; if (Test-Path $f) { [ordered]@{ written = (Get-Item $f).LastWriteTimeUtc.ToString('o'); text = [string](Get-Content -Raw $f) } } else { $null } }
+J 'wu' { $f = 'C:\Windows\vmh000\wu-result.json'; if (Test-Path $f) { [ordered]@{ written = (Get-Item $f).LastWriteTimeUtc.ToString('o'); text = [string](Get-Content -Raw $f) } } else { $null } }
 J 'reboot' { [ordered]@{ wu = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'); cbs = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') } }
 J 'defender' { $m = Get-MpComputerStatus; [ordered]@{ updated = $m.AntivirusSignatureLastUpdated.ToUniversalTime().ToString('o'); age = [int]$m.AntivirusSignatureAge } }
 J 'hotfix' { $h = Get-HotFix | Where-Object { $_.InstalledOn } | Sort-Object InstalledOn | Select-Object -Last 1; if ($h) { [ordered]@{ id = [string]$h.HotFixID; on = $h.InstalledOn.ToString('yyyy-MM-dd') } } else { $null } }
@@ -468,7 +468,7 @@ export function parseWindows(text: string, clean: Clean = plainClean, now = Date
 			} else notes.push(r.ok === false ? `last Windows Update run failed: ${clean(String(r.error ?? ""), 120)}` : "last Windows Update result is not a search: pending count unknown");
 			if (typeof r.pendingReboot === "boolean") wuReboot = r.pendingReboot;
 		}
-	} else if (wu === null) notes.push("no Windows Update result file yet (C:\\ProgramData\\vmh000\\wu-result.json)");
+	} else if (wu === null) notes.push("no Windows Update result file yet (C:\\Windows\\vmh000\\wu-result.json)");
 	// Reboot pending: the registry keys read now (the result file's flag is older; used only when the keys were not read).
 	const reboot = rb && typeof rb === "object" ? Boolean(rb.wu) || Boolean(rb.cbs) : wuReboot;
 	const boot = Date.parse(String(os.boot ?? "")), gnow = Date.parse(String(os.now ?? ""));

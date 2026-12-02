@@ -2,11 +2,14 @@
 # "vmh000-wu" (registered by scripts/patch-windows.sh). The Windows Update Agent refuses to download or
 # install from a remote (SSH/WinRM) logon, hence a local task.
 #   -SearchOnly  only count what is still missing (the after-patch check)
-# Writes C:\ProgramData\vmh000\wu-result.json (atomically, at the end) and appends to wu.log there.
+# Writes C:\Windows\vmh000\wu-result.json (atomically, at the end) and appends to wu.log there.
 # Result codes from the WUA API: 2 = succeeded, 3 = succeeded with errors, 4 = failed, 5 = aborted.
 param([switch]$SearchOnly)
 $ErrorActionPreference = 'Stop'
-$dir = 'C:\ProgramData\vmh000'
+# Under C:\Windows, where only administrators may create or change anything, so no other local account can own this
+# folder, plant links for the writes below or forge the result file (it was C:\ProgramData\vmh000, which any local user
+# could create first; security finding F7, 2026-12-02). patch-windows.sh and broker/inventory.ts use the same path.
+$dir = 'C:\Windows\vmh000'
 $res = Join-Path $dir 'wu-result.json'
 $log = Join-Path $dir 'wu.log'
 function Log($m) { "$(Get-Date -Format s) $m" | Add-Content -Path $log -Encoding ascii }
