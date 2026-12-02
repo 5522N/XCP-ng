@@ -156,7 +156,8 @@ function redactPemPerJsonString(json: string): string {
  *  messages) keeps using scrubAll. */
 export function scrubJson(json: string): string {
 	let t = redactPemPerJsonString(json);
-	for (const [re, rep] of SHAPES) t = t.replace(re, rep);
+	// SHAPES holds regex/replacement pairs and, since F34, functions (the stack-free secret-field walk): run each kind.
+	for (const s of SHAPES) t = typeof s === "function" ? s(t) : t.replace(s[0], s[1]);
 	for (const v of own) t = t.split(v).join("[REDACTED:agent-token]");
 	return t;
 }
