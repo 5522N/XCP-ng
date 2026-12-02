@@ -148,7 +148,8 @@ export const JUDGE_QUESTION = [
  *  batches of JUDGE_BATCH, so text written on one guest can never sit in the same prompt as another guest's lines.
  *  The verdicts are written back by each group's position in `groups` (JudgeFn's contract is index-aligned), whatever
  *  order the VMs' groups came in. */
-export function ollamaJudge(opts: { ollamaUrl: string; model: string; timeoutMs?: number; fetchFn?: typeof fetch; log?: (m: string) => void }): JudgeFn {
+export function ollamaJudge(opts: { ollamaUrl: string; model: string; timeoutMs?: number; fetchFn?: typeof fetch; log?: (m: string) => void;
+	/** F23 (2026-12-02): the LLM proxy's bearer token (llm/llm-proxy.ts); no Authorization header when undefined. */ token?: string }): JudgeFn {
 	const base = opts.ollamaUrl.replace(/\/v1\/?$/, "");
 	const f = opts.fetchFn ?? fetch;
 	return async (groups) => {
@@ -166,7 +167,7 @@ export function ollamaJudge(opts: { ollamaUrl: string; model: string; timeoutMs?
 			let verdicts: Judged[] = batch.map(() => "unjudged");
 			try {
 				const r = await f(`${base}/api/chat`, {
-					method: "POST", headers: { "content-type": "application/json" }, signal: AbortSignal.timeout(opts.timeoutMs ?? 180_000),
+					method: "POST", headers: { "content-type": "application/json", ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}) }, signal: AbortSignal.timeout(opts.timeoutMs ?? 180_000),
 					body: JSON.stringify({ model: opts.model, stream: false, think: false, format: schema, options: { temperature: 0 },
 						messages: [{ role: "user", content: `${JUDGE_QUESTION}\n\n${state}` }] }),
 				});

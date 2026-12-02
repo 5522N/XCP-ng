@@ -457,6 +457,12 @@ function fakeRes() {
 	check("main.ts: vm_inventory is in the triage prompt's tool list", /Investigate with the read-only tools \([^)]*\bvm_inventory\b/.test(mainTs));
 	check("main.ts: AGENT_PHASE is 9", /const AGENT_PHASE = 9;/.test(mainTs));
 	check("main.ts: the duties get inventoryAlerts from INVENTORY_ALERTS", /inventoryAlerts: env\("INVENTORY_ALERTS", "0"\) === "1"/.test(mainTs));
+	// F23 (2026-12-02): the LLM proxy's token reaches the model client and the duties, and Compose/up.sh mount it.
+	const composeY = readFileSync(join(here, "../compose.yaml"), "utf8"), upSh = readFileSync(join(here, "../up.sh"), "utf8");
+	check("F23: main.ts reads the llm_token secret and uses it as the model client's key and for the duties",
+		/readSecret\("llm_token"\)/.test(mainTs) && /apiKey: LLM_TOKEN \?\?/.test(mainTs) && /ollamaToken: LLM_TOKEN/.test(mainTs));
+	check("F23: compose.yaml mounts llm_token from AGENT_LLM_TOKEN, and up.sh loads and unsets it",
+		/- llm_token/.test(composeY) && /llm_token:\s*\n\s*environment: AGENT_LLM_TOKEN/.test(composeY) && /secret_load [^\n]*AGENT_LLM_TOKEN/.test(upSh) && /unset [^\n]*AGENT_LLM_TOKEN/.test(upSh));
 
 	// model.sh accepts AGENT_INVENTORY_ALERTS (0 or 1, default 0) and refuses anything else, as it does AGENT_LOGSWEEP_ALERTS.
 	const dir = mkdtempSync(join(tmpdir(), "inventory-test-"));

@@ -78,6 +78,12 @@ const readSecret = (name: string) => {
 };
 const BROKER_TOKEN = readSecret("broker_token");
 const API_TOKEN = readSecret("agent_api_token");
+// F23 (security scan 2026-12-02): the bearer token of the LLM proxy in front of the agent's Ollama (llm/llm-proxy.ts on the
+// Mac; Keychain item AGENT_LLM_TOKEN, mounted by up.sh as the Compose secret llm_token). Sent as the OpenAI-API key (pi-ai
+// puts it in the Authorization header) and on the duties' own Ollama calls. Optional, so an agent started before the proxy
+// is deployed still talks to the old, unauthenticated Ollama; once the proxy is in place every call without it is refused
+// (the self duty then reports the LLM as down). registerOwnSecret (in readSecret) keeps it out of every output.
+const LLM_TOKEN: string | undefined = (() => { try { return readSecret("llm_token"); } catch { return undefined; } })();
 const log = (msg: string) => console.log(`${new Date().toISOString()} ${scrubAll(msg)}`);
 
 // ---- model: the dedicated Ollama instance; contextWindow bounds the agent's own context, because the
@@ -90,8 +96,9 @@ const model: Model<"openai-completions"> = {
 const models = createModels();
 models.setProvider(createProvider({
 	id: "ollama", name: "Ollama (agent instance)", baseUrl: OLLAMA_URL,
-	// A dummy key: the OpenAI-completions API refuses an empty one, and Ollama ignores it.
-	auth: { apiKey: { name: "Ollama", resolve: async () => ({ auth: { apiKey: "ollama" } }) } },
+	// The LLM proxy's token (F23); without one, a dummy key: the OpenAI-completions API refuses an empty one, and a bare
+	// Ollama ignores it.
+	auth: { apiKey: { name: "Ollama", resolve: async () => ({ auth: { apiKey: LLM_TOKEN ?? "ollama" } }) } },
 	models: [model], api: openAICompletionsApi(),
 }));
 
@@ -111,7 +118,7 @@ registry.install(Skills);
 const APPROVAL_TTL_S = Math.min(Math.max(Number(env("APPROVAL_TTL_S", "86400")) || 86400, 60), 86400);
 registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: APPROVAL_TTL_S, ownerOf: ownerOfConversation }));
 // Phase 4b: standing duties (read-only checks on a schedule, reported to the watch feed; duties.ts).
-const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, modelId: MODEL_ID, logAlerts: env("LOGSWEEP_ALERTS", "0") === "1",
+const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, ollamaToken: LLM_TOKEN, modelId: MODEL_ID, logAlerts: env("LOGSWEEP_ALERTS", "0") === "1",
 	// Phase 9: inventory findings as alerts only when the owner set AGENT_INVENTORY_ALERTS=1 in model.conf (observe mode by default).
 	inventoryAlerts: env("INVENTORY_ALERTS", "0") === "1", log: (m: string) => log(m), dbFile: DB,
 	statSize: (f) => { try { return statSync(f).size; } catch { return undefined; } } }, (m) => log(m));

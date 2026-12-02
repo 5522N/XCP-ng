@@ -6,7 +6,7 @@
 #   zsh set-model.sh <model> [context]   switch to <model> (and optionally a context window in tokens)
 #
 # What a switch does, in order (it stops at the first failure; a failure in steps 1-3 leaves model.conf as it was):
-#   1. checks that the agent's Ollama (127.0.0.1:11435) has <model> installed and that the model can call
+#   1. checks that the agent's Ollama (127.0.0.2:11436, its loopback alias since F23) has <model> installed and that the model can call
 #      tools (the agent works only through tools), and that the context the agent will use (the one asked for,
 #      or else the one model.conf already sets) fits the model's maximum;
 #   2. loads the model in Ollama with a one-word request, so the first duty does not wait for a cold load
@@ -17,10 +17,13 @@
 #      message says so).
 # Since 2026-12-01 (E051) the load comes BEFORE model.conf is replaced: a model that did not load used to stay
 # in model.conf, and the next up.sh for any other reason switched the agent to it.
-# Installing a model is not done here: `OLLAMA_HOST=127.0.0.1:11435 ollama pull <model>` first.
+# Installing a model is not done here: `OLLAMA_HOST=127.0.0.2:11436 ollama pull <model>` first.
+# F23 (2026-12-02): this script talks to the agent's Ollama DIRECTLY on its loopback alias (reachable only from the Mac;
+# keep in step with OLLAMA_HOST in llm/local.vmh000.agent-llm.plist and UPSTREAM in llm/llm-proxy.ts). The token proxy on
+# 127.0.0.1:11435 passes on only the agent's chat calls, not /api/tags, /api/show or a load.
 set -eu
 here=${0:A:h}
-LLM=http://127.0.0.1:11435
+LLM=http://127.0.0.2:11436
 conf=$here/model.conf
 # The model the RUNNING agent reports (its status route needs the API token, so ask through cli.ts, which
 # holds it; nothing is printed but the model name).
@@ -41,7 +44,7 @@ if (( $# == 0 )); then
 fi
 
 model=$1 ctx=${2-}
-(( ${installed[(Ie)$model]} )) || { print -u2 "set-model: $model is not installed in the agent's Ollama (pull it with OLLAMA_HOST=127.0.0.1:11435 ollama pull $model)"; exit 1; }
+(( ${installed[(Ie)$model]} )) || { print -u2 "set-model: $model is not installed in the agent's Ollama (pull it with OLLAMA_HOST=127.0.0.2:11436 ollama pull $model)"; exit 1; }
 
 # Capabilities and maximum context, from Ollama's own description of the model (JSON built by python, so the
 # model name is never pasted into JSON by hand).

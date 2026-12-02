@@ -304,5 +304,15 @@ check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperat
 	check("F26: a cut band name that is not a plain band word is left out of the event", odd.events.some((e) => /band\(s\) warning:/.test(e.text)) && !odd.events.some((e) => /rm|\x1b/.test(e.text)), JSON.stringify(odd.events.map((e) => e.text)));
 }
 
+// F23 (2026-12-02): the judge sends the LLM proxy's token when it has one, and no Authorization header when it has none.
+{
+	const seenAuth: (string | null)[] = [];
+	const rec: typeof fetch = (async (_u: any, init: any) => { seenAuth.push(new Headers(init?.headers).get("authorization")); return new Response(JSON.stringify({ message: { content: JSON.stringify({ L00: "watch" }) } })); }) as any;
+	const g1: Group[] = [{ vm: "lab-a", unit: "u", template: "t", example: "e", prio: 4, count: 1, last: "2026-11-30T21:00:00.000Z" }];
+	await ollamaJudge({ ollamaUrl: "http://x:1/v1", model: "m", fetchFn: rec, token: "k".repeat(48) })(g1);
+	await ollamaJudge({ ollamaUrl: "http://x:1/v1", model: "m", fetchFn: rec })(g1);
+	check("F23: the judge sends Authorization: Bearer <token> to the LLM proxy, and none without a token", seenAuth[0] === `Bearer ${"k".repeat(48)}` && seenAuth[1] === null, JSON.stringify(seenAuth.map((a) => a?.slice(0, 12))));
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  local.vmh000.agent-llm-proxy: the token gate in front of the agent's Ollama (security finding F23, 2026-12-02).
+
+  Listens on 127.0.0.1:11435 (where the agent's Ollama used to be: the container's OLLAMA_URL is unchanged) and passes
+  on only the agent's own calls (chat, the model list), only with the bearer token AGENT_LLM_TOKEN (Keychain service
+  vmh000-xcpng), to the agent's Ollama on its loopback alias 127.0.0.2:11436. See llm/llm-proxy.ts for why.
+
+  Needs first: the Keychain item (zsh broker/make-token.sh AGENT_LLM_TOKEN) and the loopback alias
+  (sudo zsh llm/install-llm-isolation.sh). Without the token it exits; launchd retries every 30 s.
+  Install:   cp llm/local.vmh000.agent-llm-proxy.plist ~/Library/LaunchAgents/
+             launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.vmh000.agent-llm-proxy.plist
+  Restart:   launchctl kickstart -k gui/$(id -u)/local.vmh000.agent-llm-proxy   (after editing llm-proxy.ts or
+             rotating AGENT_LLM_TOKEN; then up.sh --force-recreate so the agent has the new token)
+  Remove:    launchctl bootout gui/$(id -u)/local.vmh000.agent-llm-proxy  (then delete the copied plist)
+  Test:      node llm/llm-proxy.ts --selftest   (offline)
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.vmh000.agent-llm-proxy</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/management-agent/llm/llm-proxy.ts</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/management-agent/llm</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <!-- Start at login; restart if it exits, but not faster than every 30 s (a missing token would loop). -->
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>/Users/zombie.pilot/Library/Logs/vmh000-agent-llm-proxy.log</string>
+  <key>StandardErrorPath</key><string>/Users/zombie.pilot/Library/Logs/vmh000-agent-llm-proxy.log</string>
+</dict>
+</plist>
