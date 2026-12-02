@@ -26,13 +26,21 @@
 #      XO, the Mac AND every other owner's subnet), and allows the internet only to @allow4 on TCP 80/443, logged
 #      per new connection; NAT out of the WAN NIC. The allow4 set is kept across re-runs (only the chains are
 #      rewritten, in one transaction), so adding an owner does not cut other owners' allowed connections;
+#      every logged rule is rate-limited PER SENDER (input interface and source MAC, F25 2026-12-02; see
+#      agw-rules.bash), so one sandbox's flood cannot sample another sandbox's probes out of the log;
 #      strict reverse-path filtering with martian logging (a spoofed source is dropped and logged by the kernel);
+#      DHCP only by RESERVATION (dnsmasq "static" mode, F17/F22 2026-12-02): every sandbox VIF that XCP-ng has locked
+#      to its MAC and ONE IPv4 address (locking-mode=locked, ipv4-allowed; new-vm.sh sets it at build time,
+#      sbx-vif-lock.sh for older sandboxes) gets exactly that address, read from XAPI at every run; any other
+#      machine on an owner network (an unlocked VIF) gets no lease at all;
 #      chrony serves time to <SITE_SBX_PREFIX>.0.0/16;
 #      user `jump` (no shell, no password) whose only key is the SANDBOX key, restricted to opening TCP 22 on
 #      .100-.199 of the subnets in use, so `ssh -J jump@<SITE_AGW> ops@<SITE_SBX_PREFIX>.N.x` works and the key opens nothing else.
 #   Services are restarted only when their configuration changed.
 # Logs: `journalctl -k | grep agw-` on the gateway (prefixes agw-allow, agw-lan-drop, agw-spoof-drop, agw-drop,
 # agw-in-drop).
+# new-vm.sh runs this script after creating a sandbox's locked VIF and BEFORE starting the VM, so the reservation is in
+# place for its first DHCP request; sbx-vif-lock.sh runs it after locking an older sandbox's VIF.
 # Addresses (agent-gw, dom0, the upstream DNS, the sandbox prefix) come from site.conf; the guest-side script
 # receives the prefix and the DNS server as arguments.
 set -u
@@ -54,6 +62,16 @@ out=$("${DOM0[@]}" 'gw=$(xe vm-list name-label=agent-gw --minimal); [ -n "$gw" ]
   for v in $(xe vif-list vm-uuid=$gw --minimal | tr , " "); do
     n=$(xe vif-param-get uuid=$v param-name=network-uuid); name=$(xe network-param-get uuid=$n param-name=name-label)
     case $name in agents-*) echo "NET ${name#agents-}/$(xe vif-param-get uuid=$v param-name=device)/$(xe vif-param-get uuid=$v param-name=MAC)" ;; esac
+  done
+  for n in $(xe network-list --minimal | tr , " "); do
+    name=$(xe network-param-get uuid=$n param-name=name-label)
+    case $name in agents-*) ;; *) continue ;; esac
+    for v in $(xe vif-list network-uuid=$n --minimal | tr , " "); do
+      vm=$(xe vif-param-get uuid=$v param-name=vm-uuid)
+      [ "$vm" = "$gw" ] && continue
+      [ "$(xe vm-param-get uuid=$vm param-name=is-a-snapshot)" = true ] && continue
+      echo "HOST ${name#agents-}/$(xe vif-param-get uuid=$v param-name=MAC)/$(xe vif-param-get uuid=$v param-name=locking-mode)/$(xe vif-param-get uuid=$v param-name=ipv4-allowed | tr -d " " | tr ";" "+")"
+    done
   done; echo DONE' 2>&1 | grep -v '^\*\*')
 [[ ${out##*$'\n'} == DONE ]] || die "dom0: $out"
 nets=()
@@ -67,11 +85,37 @@ done
 (( ${#nets} )) || die "agent-gw has no NIC on any agents-* network (run agents-net.sh ensure <owner>)"
 log "owner networks: ${nets[*]}"
 
+# DHCP reservations (F17/F22, 2026-12-02): one per sandbox VIF (VM or halted VM; snapshots left out, since a revert
+# re-locks the VIF with the values it had: sandbox-op.sh) that XCP-ng has LOCKED to exactly one IPv4 address inside
+# its owner's subnet's DHCP range (.100-.199, the jump user's permitopen range). XAPI is the only record: the
+# reservation is the lock's own ipv4-allowed, so the address dnsmasq hands out and the one the VIF may send from can
+# never differ. Any other VIF on an owner network gets no lease (dnsmasq serves only reserved MACs) and is named here.
+hosts=() hips=" "
+for l in ${(f)out}; do
+  [[ $l == HOST\ * ]] || continue
+  e=${l#HOST }; o=${e%%/*}; rest=${e#*/}; m=${rest%%/*}; rest=${rest#*/}; lk=${rest%%/*}; a=${rest#*/}
+  [[ $o =~ '^[a-z][a-z0-9-]{0,30}$' && $m =~ '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' ]] || die "unexpected VIF line '$l'"
+  d=; for x in $nets; do [[ ${x%%/*} == $o ]] && { d=${${x#*/}%%/*}; break; }; done
+  if [[ -z $d ]]; then log "WARNING: a VIF ($m) is on agents-$o, which agent-gw does not serve: no lease"; continue; fi
+  pre="$SITE_SBX_PREFIX.$((d - 1))."
+  # (The address must be four plain numbers, the last 100-199 with no leading zero: <100-199> alone also matches "0150".)
+  if [[ $lk == locked && $a =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && $a == ${pre}<100-199> && ${a##*.} != 0* ]]; then
+    [[ $hips == *" $a "* ]] && die "address $a is locked to two VIFs on agents-$o: fix the locks first (sbx-vif-lock.sh status)"
+    hips+="$a "; hosts+=("$m,$a")
+  else
+    log "WARNING: VIF $m on agents-$o is not locked to one address in ${pre}100-199 (locking-mode $lk, ipv4-allowed '${a//+/ }'): it gets NO DHCP lease; lock it with sbx-vif-lock.sh"
+  fi
+done
+log "DHCP reservations: ${#hosts} locked sandbox VIF(s)"
+
 # 2. Guest configuration (one root script on stdin; values passed as arguments, never spliced into code).
 # ssh joins its arguments into one remote command line, so each argument is quoted for the remote shell.
-"${G[@]}" "sudo bash -s -- ${(qq)SANDBOX_PUB} ${(qq)${(j:,:)nets}} ${(qq)SITE_SBX_PREFIX} ${(qq)SITE_DNS1} ${(qq)ALLOW[@]}" <<'EOS' || die "guest configuration (see above)"
+# The shared functions (agw-rules.bash: the nftables ruleset, the DHCP reservations file) go first on the same stdin,
+# so the gateway runs exactly the code agw-rules-test.sh tests on the Mac. The pipeline's status is ssh's.
+# The reservations travel as ONE argument ("-" when there are none), entries joined by ";".
+{ cat $here/agw-rules.bash; cat <<'EOS'
 set -euo pipefail
-pub=$1; netlist=$2; sbx=$3; dns=$4; shift 4; allow=("$@")   # sbx: SITE_SBX_PREFIX; dns: SITE_DNS1 (upstream)
+pub=$1; netlist=$2; sbx=$3; dns=$4; hostlist=$5; shift 5; allow=("$@")   # sbx: SITE_SBX_PREFIX; dns: SITE_DNS1 (upstream)
 wan=$(ip -o -4 route show default | awk '{print $5; exit}')
 [[ -n $wan ]] || { echo "no default route (WAN interface not found)"; exit 1; }
 dnf -y -q install dnsmasq nftables chrony >/dev/null
@@ -109,63 +153,12 @@ printf '%s\n' 'net.ipv4.ip_forward = 1' 'net.ipv4.conf.all.rp_filter = 1' 'net.i
   'net.ipv4.conf.all.log_martians = 1' 'net.ipv4.conf.default.log_martians = 1' > /etc/sysctl.d/90-agent-gw.conf
 sysctl -q -p /etc/sysctl.d/90-agent-gw.conf
 
-# nftables. The table and the allow4 set are declared (kept if present), the chains flushed and refilled in ONE
-# transaction: allowed addresses survive, and there is no moment without rules.
-{
-  echo "# agent-gw: egress control for the agents-<owner> networks (written by scripts/agent-gw-setup.sh; PHASE7.md)"
-  echo "table inet agw {"
-  echo "  set allow4 { type ipv4_addr; flags timeout; timeout 1h; }"
-  echo "  chain input { type filter hook input priority 0; policy accept; }"
-  echo "  chain forward { type filter hook forward priority 0; policy drop; }"
-  echo "  chain postrouting { type nat hook postrouting priority 100; }"
-  echo "}"
-  echo "flush chain inet agw input"; echo "flush chain inet agw forward"; echo "flush chain inet agw postrouting"
-  echo "table inet agw {"
-  echo "  chain input {"
-  echo "    iifname { \"lo\", \"$wan\" } accept"
-  echo "    # No IPv6 from sandbox networks at all (they are IPv4-only)."
-  echo "    meta nfproto ipv6 log prefix \"agw-in-drop \" drop"
-  # DNS and DHCP limits, one set per owner network (F27). dnsmasq logs every query and lease, agw-dnsset builds
-  # allow4 from that log, and journald no longer caps dnsmasq (see the drop-in below), so these rules are what
-  # bound the log volume a sandbox can cause. Separate limiters per interface, so one owner's flood never uses up
-  # another owner's share, and per service, so a DNS flood does not starve that owner's DHCP leases. Placed before
-  # the conntrack accept, so a flood on one UDP flow or inside one TCP connection is counted too; TCP is limited in
-  # bytes because one segment can carry many pipelined queries. Only packets to the gateway's own address (and DHCP
-  # broadcasts) are counted: everything else from a sandbox is dropped and logged by the rules after, as before.
-  # No "log prefix" here (the sed below would split the rule, and the guard counts agw-in-drop lines): a counter.
-  for i in "${!ifs[@]}"; do
-    gwip="$sbx.${subs[$i]}.1"
-    echo "    iifname \"${ifs[$i]}\" ip daddr $gwip udp dport 53 limit rate over 100/second burst 300 packets counter drop"
-    echo "    iifname \"${ifs[$i]}\" ip daddr $gwip tcp dport 53 limit rate over 8 kbytes/second burst 32 kbytes counter drop"
-    echo "    iifname \"${ifs[$i]}\" ip daddr { $gwip, 255.255.255.255 } udp dport 67 limit rate over 10/second burst 40 packets counter drop"
-  done
-  echo "    ct state established,related accept"
-  echo "    # From a sandbox network: only the gateway's own address there (and DHCP broadcasts)."
-  for i in "${!ifs[@]}"; do echo "    iifname \"${ifs[$i]}\" ip daddr != { $sbx.${subs[$i]}.1, 255.255.255.255 } log prefix \"agw-in-drop \" drop"; done
-  echo "    udp dport { 53, 67, 123 } accept"
-  echo "    tcp dport 53 accept"
-  echo "    icmp type echo-request accept"
-  echo "    # Everything else from any non-WAN interface, including a NIC this script has not configured yet."
-  echo "    log prefix \"agw-in-drop \" drop"
-  echo "  }"
-  echo "  chain forward {"
-  echo "    ct state established,related accept"
-  echo "    # A sandbox network may only send from its own subnet."
-  for i in "${!ifs[@]}"; do echo "    iifname \"${ifs[$i]}\" ip saddr != $sbx.${subs[$i]}.0/24 log prefix \"agw-spoof-drop \" drop"; done
-  echo "    # Never to private or link-local ranges: the LAN, the host, XO, the Mac and every other owner's subnet."
-  echo "    iifname != \"$wan\" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } log prefix \"agw-lan-drop \" drop"
-  echo "    iifname != \"$wan\" oifname \"$wan\" ip daddr @allow4 tcp dport { 80, 443 } ct state new log prefix \"agw-allow \" accept"
-  echo "    log prefix \"agw-drop \" drop"
-  echo "  }"
-  echo "  chain postrouting {"
-  echo "    oifname \"$wan\" ip saddr $sbx.0.0/16 masquerade"
-  echo "  }"
-  echo "}"
-} > /etc/nftables/agent-gw.nft.new
-# Log rate limit (PHASE8.md 8c): every "<match> log prefix ... <verdict>" rule becomes two rules, a rate-limited log
-# (20/s, burst 50) and the verdict on its own, so a flooding sandbox cannot fill the gateway's disk with log lines,
-# while the verdict still applies to every packet. (The limit is per rule, not per sandbox.)
-sed -E -i 's/^( *)(.*[^ ]|) *log prefix ("[^"]*") (drop|accept)$/\1\2 limit rate 20\/second burst 50 packets log prefix \3\n\1\2 \4/; s/^( +) +(limit|drop|accept)/\1\2/' /etc/nftables/agent-gw.nft.new
+# nftables. The table and its sets (allow4, and the per-sender log meters) are declared (kept if present), the chains
+# flushed and refilled in ONE transaction: allowed addresses survive, and there is no moment without rules. The rules
+# themselves come from agw_nft_ruleset (agw-rules.bash): every logged rule is metered per sender (F25, 2026-12-02),
+# which replaces the sed that used to split each logged rule into one shared 20/s limit and the verdict.
+pairs=(); for i in "${!ifs[@]}"; do pairs+=("${ifs[$i]}:${subs[$i]}"); done
+agw_nft_ruleset "$wan" "$sbx" "${pairs[@]}" > /etc/nftables/agent-gw.nft.new
 nft -c -f /etc/nftables/agent-gw.nft.new
 mv -f /etc/nftables/agent-gw.nft.new /etc/nftables/agent-gw.nft; restorecon /etc/nftables/agent-gw.nft 2>/dev/null || true
 grep -q 'agent-gw.nft' /etc/sysconfig/nftables.conf || echo 'include "/etc/nftables/agent-gw.nft"' >> /etc/sysconfig/nftables.conf
@@ -187,8 +180,13 @@ dhcp-ignore-names
 dhcp-option=option:ntp-server,0.0.0.0
 "
 # Router and DNS server default to the gateway's own address on each subnet; 0.0.0.0 above means the same for NTP.
-for i in "${!ifs[@]}"; do conf+="dhcp-range=$sbx.${subs[$i]}.100,$sbx.${subs[$i]}.199,255.255.255.0,12h
+# DHCP by reservation only (F17/F22, 2026-12-02): "static" serves no address from a pool, only the MAC-to-address
+# entries in the hosts file below, which hold each locked sandbox VIF's own ipv4-allowed. dnsmasq re-reads that file
+# on SIGHUP, so a new sandbox's reservation needs no restart (other owners' DNS is not interrupted).
+for i in "${!ifs[@]}"; do conf+="dhcp-range=$sbx.${subs[$i]}.0,static,255.255.255.0,12h
 "; done
+conf+="dhcp-hostsfile=/etc/agw-dhcp-hosts
+"
 conf+="address=/#/0.0.0.0
 address=/#/::
 "
@@ -197,6 +195,12 @@ for d in "${allow[@]}"; do conf+="server=/$d/$dns
 rm -f /etc/dnsmasq.d/agents-lan.conf   # the single-network file before per-owner networks
 grep -q '^conf-dir=/etc/dnsmasq.d' /etc/dnsmasq.conf || echo 'conf-dir=/etc/dnsmasq.d,.rpmnew,.rpmsave,.rpmorig' >> /etc/dnsmasq.conf
 dns_changed=0; put /etc/dnsmasq.d/agents.conf "$conf" && dns_changed=1
+# The reservations, checked again here (agw_dhcp_hosts refuses a malformed entry or a MAC or address given twice).
+res=(); [[ $hostlist == - ]] || IFS=';' read -r -a res <<< "$hostlist"
+hfile=$(agw_dhcp_hosts "${res[@]}") || { echo "bad DHCP reservation list"; exit 1; }
+hosts_changed=0; put /etc/agw-dhcp-hosts "${hfile:+$hfile$'\n'}" && hosts_changed=1
+chmod 644 /etc/agw-dhcp-hosts; restorecon /etc/agw-dhcp-hosts 2>/dev/null || true
+echo "DHCP reservations: ${#res[@]}"
 # journald drops a unit's lines above its rate limit (by default 10000 per 30 s), and agw-dnsset builds allow4 from
 # dnsmasq's lines, so one sandbox's query flood used to drop the lines of every other owner's lookups (F27). dnsmasq
 # gets a limit far above anything it can write; the per-owner-network DNS and DHCP limits in the input chain bound
@@ -207,7 +211,8 @@ install -d -m 755 /etc/systemd/system/dnsmasq.service.d
 put /etc/systemd/system/dnsmasq.service.d/agw-log.conf $'[Service]\nLogRateLimitIntervalSec=1s\nLogRateLimitBurst=1000000\n' && { systemctl daemon-reload; dns_changed=1; }
 dnsmasq --test
 systemctl enable -q dnsmasq
-if (( dns_changed )) || ! systemctl is-active -q dnsmasq; then systemctl restart dnsmasq; echo "dnsmasq restarted"; fi
+if (( dns_changed )) || ! systemctl is-active -q dnsmasq; then systemctl restart dnsmasq; echo "dnsmasq restarted"
+elif (( hosts_changed )); then systemctl kill -s HUP dnsmasq; echo "dnsmasq re-read the DHCP reservations"; fi
 
 # agw-dnsset: answers to allowed names -> nft set allow4 (an hour after the last lookup they expire).
 read -r -d '' py <<'PY' || true
@@ -289,6 +294,10 @@ for n in "${subs[@]}"; do
   grep -qF "$sbx.$n.0/24" <<< "$fwd" || { echo "the forward chain has no rule for $sbx.$n.0/24"; exit 1; }
 done
 nft list set inet agw allow4 >/dev/null && echo "nft set agw/allow4 present ($(nft list set inet agw allow4 | grep -o 'expires' | wc -l) addresses)"
+# The per-sender log meters (F25) must be loaded, or a logged rule refers to nothing.
+for s in "${AGW_METER_SETS[@]}"; do nft list set inet agw "$s" >/dev/null || { echo "nft set agw/$s missing"; exit 1; }; done
+echo "per-sender log meters present: ${AGW_METER_SETS[*]}"
 echo AGW_OK
 EOS
+} | "${G[@]}" "sudo bash -s -- ${(qq)SANDBOX_PUB} ${(qq)${(j:,:)nets}} ${(qq)SITE_SBX_PREFIX} ${(qq)SITE_DNS1} ${(qq)${${(j:;:)hosts}:--}} ${(qq)ALLOW[@]}" || die "guest configuration (see above)"
 log "done"

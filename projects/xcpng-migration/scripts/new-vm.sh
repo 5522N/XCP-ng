@@ -25,6 +25,16 @@
 #     tarball plus its systemd unit on Arch, as Arch has no package for it), so XAPI/XO see the IP,
 #     the OS and can shut the VM down cleanly;
 #   - XO tags `agent-built` and `os:<distro>`; the description records the image and its SHA-256.
+#   - an SSH host key (ed25519) made HERE on the Mac and put in by cloud-init (F17, 2026-12-02): its public half is
+#     the VM tag hostkey-ed25519:<blob> and is pinned in ~/.ssh/known_hosts_vmh000 before the first connection, so
+#     no step ever trusts whatever key answers first; the agent pins sandboxes from the same tag (broker host_key);
+#   - a full package upgrade at first boot (F31, 2026-12-02: `dnf -y upgrade --refresh` on Rocky, `pacman -Syu` on
+#     Arch), checked in step 8, then a reboot onto the new kernel: an image the mirror chose to serve old (a signed
+#     but outdated release) does not stay old, sandboxes and their "clean" baseline included;
+#   - a SANDBOX's only NIC is locked in XCP-ng to its MAC and one address of its owner's subnet (F17/F22,
+#     2026-12-02): the address is chosen here (sbx_pick_ip), the lock set by host/new-vm-dom0.sh as the VIF is made
+#     (before the VM first runs), the DHCP reservation written on agent-gw (agent-gw-setup.sh) before the VM starts,
+#     and the lock read back before every start; any failure stops the build with the VM halted (fail closed).
 # Firmware: UEFI. Secure Boot follows the template ("auto") for Rocky, whose shim is signed; it is
 # OFF for Arch, whose cloud image boots an unsigned GRUB.
 #
@@ -44,6 +54,7 @@ set -u
 here=${0:A:h}
 source $here/site.sh || exit 1
 source $here/secrets.sh
+source $here/sbx-lib.sh
 distro=${1:?usage} name=${2:?usage} vcpus=${3:?usage} memg=${4:?usage} diskg=${5:?usage} ipnet=${6:?usage} gw=${7:-$SITE_LAN_GW}
 K=~/.ssh/vmh000_xcpng_ed25519
 sandbox=0 owner=
@@ -160,6 +171,11 @@ else
   agent="tar --keep-directory-symlink -xzf /run/seed/xe-gu.tgz -C / usr etc/udev && install -m 0644 /run/seed/xe-ld.service /etc/systemd/system/xe-linux-distribution.service && systemctl daemon-reload"
 fi
 pub=$(<$K.pub)
+# The VM's SSH host key, made here (F17, 2026-12-02). The private half goes only into the seed (deleted after first
+# boot, step 9) and $seed (removed on exit); the public half becomes a VM tag and the known_hosts pin (steps 6 and 8).
+hkdir=$seed/hostkey; mkdir -m 700 $hkdir
+hkblob=$(hostkey_new $hkdir "$name host key (new-vm.sh $(date +%F))") || die "could not make the VM's SSH host key"
+hkpriv=$(sed 's/^/    /' $hkdir/ssh_host_ed25519_key)
 # Sandboxes: only the sandbox key, and repositories on allow-listed hosts (mirror lists point at third-party
 # mirrors that agent-gw would block).
 repos=
@@ -195,10 +211,26 @@ growpart:
   mode: auto
   devices: ["/"]
 resize_rootfs: true
+# The host key made on the Mac (F17): every key the image had is deleted and only this one written; cloud-init makes
+# no other type itself (Rocky's sshd-keygen may still add rsa/ecdsa keys at sshd start: unused, since every client
+# here pins ed25519 and asks for nothing else).
+ssh_deletekeys: true
+ssh_genkeytypes: []
+ssh_keys:
+  ed25519_private: |
+$hkpriv
+  ed25519_public: ssh-ed25519 $hkblob $name
 runcmd:
   - [sh, -c, "mkdir -p /run/seed && mount -o ro /dev/sr0 /run/seed && $agent && systemctl enable --now xe-linux-distribution.service; umount /run/seed"]
 EOF
 (( sandbox )) && print -r -- "  - [sh, -c, \"$repos\"]" >> $seed/root/user-data
+# F31 (2026-12-02): upgrade every package at first boot, AFTER the sandbox repositories are pointed at allow-listed
+# hosts (so not cloud-init's package_upgrade, which runs earlier, in the config stage). The marker is written only on
+# success and step 8 refuses the build without it. (On Arch the keyring is updated first: an image's keyring can be
+# older than the packagers' current keys. Set, not tested on Arch.)
+if [[ $distro == rocky* ]]; then upg="dnf -y upgrade --refresh && touch /var/lib/vmh000-firstboot-upgrade.ok"
+else upg="pacman -Sy --noconfirm archlinux-keyring && pacman -Su --noconfirm && touch /var/lib/vmh000-firstboot-upgrade.ok"; fi
+print -r -- "  - [sh, -c, \"$upg\"]" >> $seed/root/user-data
 siso=seed-$name.iso
 hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o $seed/$siso $seed/root || die "hdiutil"
 scp -q -o BatchMode=yes -i $K $seed/$siso root@${SITE_DOM0}:/var/opt/iso/$siso || die "upload seed"
@@ -208,11 +240,36 @@ log "seed ISO uploaded (MAC $mac, network $ipnet)"
 if (( sandbox )); then net=$($SSH "xe network-list name-label=agents-$owner --minimal")
 else net=$($SSH "xe network-list name-label='bond0 (eth0+eth1)' --minimal"); fi
 [[ -n $net && $net != *,* ]] || die "network not found"
+[[ $net =~ '^[0-9a-f-]{36}$' ]] || die "unexpected network uuid '$net'"
+# A sandbox's address, chosen now and locked into its VIF as the VIF is made (F17/F22). Taken: every address any VIF on
+# the owner network may send from (snapshots too: a revert brings theirs back), every address the network's VMs report,
+# and every address in agent-gw's lease file (dnsmasq does not hand a reserved address to a new MAC while an old lease
+# holds it). Builds run one at a time (the broker's job lock, or with-ops-lock.sh by hand), so two builds cannot pick
+# the same address.
+sip=-
+if (( sandbox )); then
+  used=$($SSH bash -s -- $net <<'DOM0' 2>&1 | grep -v '^\*\*'
+set -u
+for v in $(xe vif-list network-uuid=$1 --minimal | tr , ' '); do
+  echo "$(xe vif-param-get uuid=$v param-name=ipv4-allowed | tr -d ' ' | tr ';' ' ')"
+  vm=$(xe vif-param-get uuid=$v param-name=vm-uuid)
+  xe vm-param-get uuid=$vm param-name=networks 2>/dev/null | grep -o '[0-9]*/ipv4/[0-9]*: [0-9.]*' | awk '{print $2}'
+done
+echo USED_DONE
+DOM0
+)
+  [[ ${used##*$'\n'} == USED_DONE ]] || die "could not list the addresses in use on agents-$owner"
+  leases=$(ssh -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$SITE_AGW 'cat /var/lib/dnsmasq/dnsmasq.leases 2>/dev/null; echo LEASES_DONE' | awk '$NF=="LEASES_DONE"{print; next} {print $3}')
+  [[ ${leases##*$'\n'} == LEASES_DONE ]] || die "could not read agent-gw's DHCP leases"
+  sip=$(sbx_pick_ip ${subnet%0/24} ${(f)used} ${(f)leases}) || die "no free address left in ${subnet%0/24}100-199"
+  log "sandbox address $sip (locked to MAC $mac)"
+fi
 desc="$distro, built by new-vm.sh $(date +%F) from ${ver:-${img:t}} sha256 ${sha[1,16]}"
-out=$($SSH bash -s -- "$name" "'$tmpl'" uefi $sb $vcpus $memg $diskg $mac $dimg $siso $net "os:$distro" "'$desc'" < $here/../host/new-vm-dom0.sh)
+out=$($SSH bash -s -- "$name" "'$tmpl'" uefi $sb $vcpus $memg $diskg $mac $dimg $siso $net "os:$distro" "'$desc'" $sip < $here/../host/new-vm-dom0.sh)
 print -r -- "$out" | sed 's/^/  /'
 [[ ${out##*$'\n'} == DOM0_OK* ]] || die "host step failed (seed ISO /var/opt/iso/$siso left in place)"
 read -r _ vm vdi <<< "${out##*$'\n'}"
+[[ $vm =~ '^[0-9a-f-]{36}$' ]] || die "unexpected VM uuid '$vm'"
 # A sandbox is tagged as soon as it exists: a build in progress then counts against the quota, and a failed build
 # is still a sandbox the agent may reset or destroy (sandbox-op.sh refuses untagged VMs).
 if (( sandbox )); then
@@ -220,9 +277,45 @@ if (( sandbox )); then
   # tag is one sandbox-op.sh refuses to reset or destroy.
   $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=sandbox && xe vm-param-add uuid=$vm param-name=tags param-key=owner:$owner && xe vm-param-add uuid=$vm param-name=tags param-key=no-auto-patch" || die "tags"
 fi
+# The host key's public half, recorded with the VM (F17): the broker reports it and the agent pins it (sandboxes).
+$SSH "xe vm-param-add uuid=$vm param-name=tags param-key=$SBX_HOSTKEY_TAG$hkblob" || die "host key tag"
+
+# A sandbox's VIF must be locked to $mac and $sip, and agent-gw must hold the reservation, BEFORE it first runs (F17/F22).
+# lock_ok reads the lock back on dom0 (every VIF of the VM); start_locked starts the VM only when it holds.
+lock_ok() {
+  local r
+  r=$($SSH bash -s -- $vm <<'DOM0' 2>&1 | grep -v '^\*\*'
+set -u
+for v in $(xe vif-list vm-uuid=$1 --minimal | tr , ' '); do
+  echo "VIF $(xe vif-param-get uuid=$v param-name=MAC) $(xe vif-param-get uuid=$v param-name=locking-mode) $(xe vif-param-get uuid=$v param-name=ipv4-allowed | tr -d ' ')"
+done
+echo VIFS_DONE
+DOM0
+)
+  [[ ${r##*$'\n'} == VIFS_DONE ]] || return 1
+  local n=0 l f
+  for l in ${(f)r}; do
+    [[ $l == VIF\ * ]] || continue
+    f=(${=l}); (( n++ ))
+    [[ ${f[2]} == $mac ]] && sbx_lock_state_ok "${f[3]}" "${f[4]:-}" $sip || return 1
+  done
+  (( n == 1 ))
+}
+start_locked() {
+  if (( sandbox )); then
+    lock_ok || die "the sandbox's VIF is not locked to $mac / $sip: NOT started (VM $vm halted)"
+  fi
+  $SSH "xe vm-start uuid=$vm" || die "vm-start"
+}
+if (( sandbox )); then
+  # The reservation: agent-gw-setup.sh reads every locked sandbox VIF from XAPI (this one included, VM halted) and
+  # writes the MAC-to-address list dnsmasq serves (nothing else gets an address on an owner network).
+  gwout=$(zsh $here/agent-gw-setup.sh 2>&1); print -r -- "$gwout" | grep -E 'DHCP reservations|WARNING|AGW_' | sed 's/^/  gw: /'
+  [[ $gwout == *AGW_OK* ]] || die "agent-gw-setup.sh failed: no DHCP reservation for $sip (VM $vm halted, seed ISO left)"
+fi
 
 # 7. Boot and wait for the guest agent to report an address (first boot: cloud-init, growpart, agent).
-$SSH "xe vm-start uuid=$vm" || die "vm-start"
+start_locked
 log "started $vm; waiting for the guest agent to report an IPv4 (up to 10 min)"
 ip=
 for i in {1..60}; do
@@ -234,11 +327,12 @@ done
 log "guest agent reports $ip after ~$((i*10)) s"
 # A static VM that reports any other address fell back to DHCP: its network-config was ignored.
 # A sandbox must have an address in its owner's subnet (it is on that network, and agent-gw's DHCP serves it).
-(( sandbox )) && [[ $ip != ${subnet%0/24}* ]] && die "sandbox reports $ip, outside its owner's subnet $subnet"
+(( sandbox )) && [[ $ip != $sip ]] && die "sandbox reports $ip, not its locked address $sip (VM $vm running, but its VIF can send only from $sip; seed ISO left)"
 [[ $ipnet == dhcp || $ipnet == sandbox || $ip == ${ipnet%/*} ]] || die "asked for ${ipnet%/*} but the guest has $ip (network-config not applied; VM $vm running; seed ISO left)"
 
-# 8. Prove cloud-init finished cleanly over SSH as ops. The host key is new, so accept it once
-# (LAN only) and keep it in the agent's own known_hosts file.
+# 8. Prove cloud-init finished cleanly over SSH as ops. The host key is the one made in step 5 (F17, 2026-12-02): it is
+# pinned for this address in the agent's own known_hosts file BEFORE the first connection, and checked strictly
+# (no accept-new: the first key to answer is no longer trusted, on the LAN or on an owner network).
 # Any key already pinned for this ADDRESS belongs to an earlier VM that had it (DHCP and sandbox addresses come from
 # pools of 100, and nothing removed a destroyed VM's entry), and made this step fail with a changed host key after
 # the VM was built (E037). The address was just reported by XAPI for the VM built above (a static one was also
@@ -250,9 +344,10 @@ if ssh-keygen -F "$ip" -f ~/.ssh/known_hosts_vmh000 >/dev/null 2>&1; then
   ssh-keygen -R "$ip" -f ~/.ssh/known_hosts_vmh000 >/dev/null 2>&1 || die "could not drop the old known_hosts entry for $ip"
   log "dropped an old known_hosts entry for $ip (a VM that had this address before)"
 fi
-SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$ip)
+print -r -- "$ip ssh-ed25519 $hkblob" >> ~/.ssh/known_hosts_vmh000 || die "could not pin the host key for $ip"
+SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$ip)
 # A sandbox is reached through agent-gw's jump user, with the sandbox key on both hops.
-(( sandbox )) && SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK
+(( sandbox )) && SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK
   -o "ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK jump@${SITE_AGW}" ops@$ip)
 $SSHG 'sudo cloud-init status --wait --long; echo "---"; . /etc/os-release; echo "$PRETTY_NAME"; uname -r; df -h / | tail -1; systemctl is-active xe-linux-distribution; sudo -n true && echo sudo-ok' | sed 's/^/  guest: /'
 st=$($SSHG 'cloud-init status --format json' 2>/dev/null | jq -r '.extended_status // .status')
@@ -262,7 +357,9 @@ st=$($SSHG 'cloud-init status --format json' 2>/dev/null | jq -r '.extended_stat
 $SSHG 'sudo cloud-init schema --system >/dev/null 2>&1' || die "cloud-init schema invalid (seed ISO left)"
 [[ "$($SSHG "sudo awk -F: '\$1==\"root\"{print substr(\$2,1,3)}' /etc/shadow")" == '$6$' ]] || die "root console password not set (seed ISO left)"
 [[ "$($SSHG 'systemctl is-active xe-linux-distribution')" == active ]] || die "guest agent not running (seed ISO left)"
-log "checks passed: cloud-init clean, schema valid, console password set, guest agent active"
+# F31: the first-boot upgrade must have finished (its marker is written only on success).
+$SSHG 'test -e /var/lib/vmh000-firstboot-upgrade.ok' || die "the first-boot package upgrade did not complete (see /var/log/cloud-init-output.log; seed ISO left)"
+log "checks passed: cloud-init clean, schema valid, console password set, guest agent active, host key pinned, packages upgraded"
 
 # 9. Remove the seed: eject, delete on dom0, rescan.
 # The seed holds the root password hash: the deletion is proved on dom0 (the command's status is the final test's)
@@ -275,13 +372,27 @@ if (( sandbox )); then
   # not yet written files changed seconds earlier, so the first sandbox's "clean" held 0-byte repo files (2026-11-30).
   $SSH "xe vm-shutdown uuid=$vm" || die "clean shutdown before the baseline snapshot"
   snap=$($SSH "xe vm-snapshot uuid=$vm new-name-label=clean new-name-description='sandbox baseline (taken halted): sandbox_reset reverts to this'") || die "clean snapshot"
-  $SSH "xe vm-start uuid=$vm" || die "vm-start after the baseline snapshot"
+  start_locked
   for i in {1..30}; do
     sleep 10
     ip=$($SSH "xe vm-param-get uuid=$vm param-name=networks 2>/dev/null" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
     [[ -n $ip ]] && break
   done
   [[ -n $ip ]] || die "no IPv4 after restarting from the baseline snapshot"
-  log "sandbox: tagged sandbox, owner:$owner, no-auto-patch at creation; snapshot clean $snap"
+  [[ $ip == $sip ]] || die "sandbox reports $ip after the restart, not its locked address $sip"
+  lock_ok || { $SSH "xe vm-shutdown uuid=$vm force=true"; die "the VIF lock was gone after the restart: VM $vm forced off"; }
+  log "sandbox: tagged sandbox, owner:$owner, no-auto-patch at creation; snapshot clean $snap (VIF locked to $mac / $sip, host key pinned)"
+else
+  # F31: the upgrade may have brought a new kernel and libraries; boot onto them now (a clean reboot through XAPI).
+  # (A sandbox has just done this through its halted baseline snapshot.)
+  $SSH "xe vm-reboot uuid=$vm" || die "clean reboot after the first-boot upgrade"
+  sleep 20; nip=
+  for i in {1..30}; do
+    nip=$($SSH "xe vm-param-get uuid=$vm param-name=networks 2>/dev/null" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
+    [[ -n $nip ]] && $SSHG true 2>/dev/null && break
+    sleep 10
+  done
+  [[ $nip == $ip ]] || die "after the reboot the guest reports '${nip:-nothing}', not $ip"
+  log "rebooted onto the upgraded system: $($SSHG 'uname -r')"
 fi
 echo "NEWVM_OK $name $vm $ip $mac $item"

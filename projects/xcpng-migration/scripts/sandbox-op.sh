@@ -12,6 +12,13 @@
 # Safety: refuses any VM that is not tagged `sandbox` AND `owner:<owner>`, or whose NICs are not all on that owner's
 # network agents-<owner>, or that is tagged `contained` (unless allow-contained) — all checked on dom0 right before
 # acting, not only by the caller, so a plan approved before a containment, or a run by hand, cannot slip through.
+# Reset and the VIF lock (F17/F22, 2026-12-02): a reset needs the sandbox's NIC LOCKED to its MAC and one address
+# (new-vm.sh does it at build time, sbx-vif-lock.sh for older sandboxes) and refuses otherwise. The revert brings back
+# the snapshot's VIF (for a sandbox built before the lock, an unlocked one), so the lock is set again, and read back,
+# with the values it had before the revert, and the host key tag (hostkey-ed25519:…, F17) put back likewise, BEFORE
+# the VM starts; if either cannot be done the VM is left halted (fail closed). The host key itself is the one the
+# "clean" snapshot holds, i.e. the one recorded at build time (or by sbx-hostkey-repin.sh), so the agent's pin holds.
+# A sibling that stole the key before the reset still cannot use it: its own VIF may only send from its own address.
 # Output: last line SANDBOX_OK <op> <vm> … or SANDBOX_FAILED <vm>: <why>.
 set -u
 here=${0:A:h}
@@ -54,9 +61,35 @@ done
 if [ "$op" = reset ]; then
   snap=$(xe snapshot-list snapshot-of=$vm name-label=clean --minimal)
   [ -n "$snap" ] && case $snap in *,*) false ;; *) true ;; esac || { echo "FAIL no single snapshot 'clean'"; exit 1; }
+  # The lock and the host key record as they are now (F17/F22): one NIC, locked to one address.
+  vif=$(xe vif-list vm-uuid=$vm --minimal)
+  case $vif in ""|*,*) echo "FAIL $name must have exactly one NIC"; exit 1 ;; esac
+  lmac=$(xe vif-param-get uuid=$vif param-name=MAC)
+  lmode=$(xe vif-param-get uuid=$vif param-name=locking-mode)
+  lip=$(xe vif-param-get uuid=$vif param-name=ipv4-allowed | tr -d ' ')
+  if [ "$lmode" != locked ] || ! echo "$lip" | grep -Eqx '[0-9]{1,3}(\.[0-9]{1,3}){3}'; then
+    echo "FAIL $name's NIC is not locked to one address (locking-mode $lmode, ipv4-allowed '$lip'): lock it first (on the Mac: zsh projects/xcpng-migration/scripts/sbx-vif-lock.sh lock $name)"; exit 1
+  fi
+  hk=$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ' | tr , '\n' | grep '^hostkey-ed25519:' || true)
   xe snapshot-revert snapshot-uuid=$snap || { echo "FAIL snapshot-revert"; exit 1; }
+  # From here on a failure leaves the VM halted (forced off should it be running): never running unlocked.
+  off() { [ "$(xe vm-param-get uuid=$vm param-name=power-state)" = halted ] || xe vm-shutdown uuid=$vm force=true; echo "FAIL $* ($name left halted)"; exit 1; }
+  nv=$(xe vif-list vm-uuid=$vm --minimal)
+  case $nv in ""|*,*) off "after the revert $name has not exactly one NIC" ;; esac
+  [ "$(xe vif-param-get uuid=$nv param-name=MAC)" = "$lmac" ] || off "after the revert the NIC's MAC is not $lmac"
+  xe vif-param-set uuid=$nv locking-mode=locked ipv4-allowed=$lip || off "could not lock the NIC again"
+  [ "$(xe vif-param-get uuid=$nv param-name=locking-mode)" = locked ] && [ "$(xe vif-param-get uuid=$nv param-name=ipv4-allowed | tr -d ' ')" = "$lip" ] ||
+    off "the NIC's lock did not hold after the revert"
+  # The host key tag(s) exactly as before the revert (a revert may bring back the snapshot's tag set).
+  for t in $(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ' | tr , '\n' | grep '^hostkey-ed25519:' || true); do
+    xe vm-param-remove uuid=$vm param-name=tags param-key="$t" || off "could not remove host key tag $t"
+  done
+  for t in $hk; do xe vm-param-add uuid=$vm param-name=tags param-key="$t" || off "could not restore host key tag $t"; done
+  [ "$(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ' | tr , '\n' | grep '^hostkey-ed25519:' | sort)" = "$(printf '%s\n' $hk | grep . | sort)" ] ||
+    off "the host key tag is not as before the revert"
+  echo "NIC locked again to $lmac / $lip"
   [ "$(xe vm-param-get uuid=$vm param-name=power-state)" = running ] || xe vm-start uuid=$vm || { echo "FAIL vm-start after revert"; exit 1; }
-  echo "OK reset $vm to $snap"
+  echo "OK reset $vm to $snap locked $lip"
 else
   # The clean shutdown gets 120 s (E130): a guest without a working agent never answers it, and xe would wait for
   # ever with the job (and the operation lock) behind it. Then it is forced off, as before when the clean one failed.
@@ -81,6 +114,8 @@ if [[ $op == reset ]]; then
     [[ -n $ip ]] && break
   done
   [[ -n ${ip:-} ]] || die "reverted and started, but no IPv4 from the guest agent after 5 min"
+  lip=${last##* locked }
+  [[ $ip == $lip ]] || die "reverted and started, but the guest reports $ip, not its locked address $lip (it can send only from $lip)"
   log "back up at $ip"
   echo "SANDBOX_OK reset $vm $uuid $ip"
 else
