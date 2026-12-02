@@ -9,6 +9,7 @@
 #                      certificate's pin the way site.conf.example describes; matches against the list.
 #   xapi-login-test.sh refuses before the Keychain without a pin; pins BOTH curl calls; on curl exit 90 sends no
 #                      logout and says why.
+#   xapi-import-raw.sh (F9) refuses before the Keychain without a pin; pins the upload to the same SITE_DOM0_PIN.
 #   xo-rotate.mjs      the root password is stored only together with allowUnauthorized: false; the entry is never
 #                      enabled unless it reads back verifying (an XO that drops the flag leaves it disabled); the
 #                      "disable" phase takes only an unverified entry offline; a verified, connected entry is left
@@ -30,7 +31,7 @@ t()   { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 # ---- fixture project: proj/scripts (copies + stubs), proj/xo-vm, proj/site.conf ----
 P=$T/proj; mkdir -p $P/scripts $P/xo-vm $T/bin
-for f in site.sh dom0-pin.sh xapi-login-test.sh xo-dom0-trust.sh rotate-credential.sh; do command cp $src/$f $P/scripts/; done
+for f in site.sh dom0-pin.sh xapi-login-test.sh xapi-import-raw.sh xo-dom0-trust.sh rotate-credential.sh; do command cp $src/$f $P/scripts/; done
 for f in xo-rotate.mjs xo-trust-dom0.sh; do command cp $src/../xo-vm/$f $P/xo-vm/; done
 # A real certificate stands in for dom0's (made here, never a site value) and a second one for an impostor.
 OSSL=openssl
@@ -194,6 +195,17 @@ t "login test: login and logout both pinned" '[[ $(calls) == "curl login pin=$PI
 : > $LOG; out=$(FAKE_CURL_RC=90 zsh $P/scripts/xapi-login-test.sh 2>&1); rc=$?
 t "login test: pin mismatch (curl 90) -> FAILED, explained" '(( rc == 1 )) && [[ $out == *"exit 90"* && $out == *FAILED* ]]'
 t "login test: pin mismatch -> no logout call" '[[ $(calls) == "curl login pin=$PIN|" ]]'
+
+# ---- xapi-import-raw.sh (F9, on the same pin) ----
+print -r -- img > $T/disk.raw
+write_conf
+: > $LOG; out=$(zsh $P/scripts/xapi-import-raw.sh vdi-1 $T/disk.raw 2>&1); rc=$?
+t "import: no pin -> refused before the Keychain, nothing sent" '(( rc == 1 )) && [[ -z $(cat $LOG) ]]'
+write_conf "SITE_DOM0_PIN=$PIN"
+: > $LOG; out=$(zsh $P/scripts/xapi-import-raw.sh vdi-1 $T/disk.raw 2>&1); rc=$?
+t "import: upload pinned to SITE_DOM0_PIN, no SSH needed" '(( rc == 0 )) && [[ $(calls) == "curl other pin=$PIN|" ]]'
+: > $LOG; out=$(FAKE_CURL_RC=90 zsh $P/scripts/xapi-import-raw.sh vdi-1 $T/disk.raw 2>&1); rc=$?
+t "import: pin mismatch -> exit 90, explained" '(( rc == 90 )) && [[ $out == *"exit 90"* ]]'
 
 # ---- xo-rotate.mjs against the fake XO (F2) ----
 reset true connected
