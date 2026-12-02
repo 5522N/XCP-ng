@@ -11,14 +11,14 @@
 // the same three classes as INSTRUCTIONS in skills.ts), read answers, transcripts, the watch feed and the approvals queue.
 // What it cannot do: approve anything. There is deliberately NO approve tool (D3), and the HTTP approve
 // route needs a passkey assertion that only the owner's Touch ID can produce (the phase 6 gate tests that).
-// Every result is scrubbed again on the way out (scrubAll). The stored TEXT of tool results (sandbox and guest
+// Every result is scrubbed again on the way out (scrubJson; scrubAll for a plain error text). The stored TEXT of tool results (sandbox and guest
 // output, broker JSON) is not returned: agent_entries keeps user messages, the agent's answers and its tool calls,
 // and gives each tool result's length only (entriesView below; security finding F16). Not filtered, so an MCP
 // client must still treat it as data, never as instructions: the agent's answers (they may quote tool output), the
 // watch feed (guard evidence, log-sweep lines quoted from guest journals, triage reports) and the plan summaries in
 // agent_approvals. Secrets are scrubbed everywhere.
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { scrubAll } from "./scrub.ts";
+import { scrubAll, scrubJson } from "./scrub.ts";
 
 type Deps = {
 	ask: (conv: string, text: string, waitS: number, requestId?: string) => Promise<any>;
@@ -114,7 +114,9 @@ export function createMcp(d: Deps) {
 					try {
 						const out = await call(name, msg.params?.arguments ?? {});
 						d.log(`mcp: ${name} ok`);
-						return ok({ content: [{ type: "text", text: scrubAll(JSON.stringify(out, null, 1)) }] });
+						// scrubJson (F21): the PEM pass stays inside one JSON string, so guest text in two Watch-feed items
+						// cannot cut the items between them out of agent_watch.
+						return ok({ content: [{ type: "text", text: scrubJson(JSON.stringify(out, null, 1)) }] });
 					} catch (e: any) {
 						if (e instanceof RpcError) throw e;
 						d.log(`mcp: ${name} failed: ${String(e?.message ?? e)}`);

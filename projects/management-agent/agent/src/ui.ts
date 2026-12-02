@@ -29,7 +29,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineDoc } from "@earendil-works/pi-durable";
 import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
-import { scrubAll } from "./scrub.ts";
+// scrubJson, not scrubAll, for every JSON reply and event below: its PEM pass stays inside one JSON string, so two guest
+// journal lines in different Watch-feed items (or two sandbox outputs in different transcript entries) cannot cut away
+// everything between them (F21).
+import { scrubJson } from "./scrub.ts";
 import { Approval, DECISION_KEY, taskIdOfKey } from "./writes.ts";
 import { Feed } from "./duties.ts";
 
@@ -156,7 +159,7 @@ export function createUi(d: Deps) {
 	}
 	const json = (res: ServerResponse, status: number, body: unknown) => {
 		res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...SECURITY_HEADERS });
-		res.end(scrubAll(JSON.stringify(body)));
+		res.end(scrubJson(JSON.stringify(body)));
 	};
 
 	/** Summary of pi-durable's live run document ("pi.live", type LiveState in harness/live.d.ts, 1.7.0):
@@ -372,7 +375,7 @@ export function createUi(d: Deps) {
 			let closed = false, watch: any, ping: any;
 			req.on("close", () => { closed = true; clearInterval(ping); watch?.stop().catch(() => {}); });
 			res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-store", connection: "keep-alive", ...SECURITY_HEADERS });
-			const event = (type: string, data: unknown) => res.write(`event: ${type}\ndata: ${scrubAll(JSON.stringify(data))}\n\n`);
+			const event = (type: string, data: unknown) => res.write(`event: ${type}\ndata: ${scrubJson(JSON.stringify(data))}\n\n`);
 			// Everything below runs AFTER the 200 event-stream headers are sent, so a throw must not leave this route:
 			// main.ts's catch-all would call writeHead again, which throws ERR_HTTP_HEADERS_SENT inside its catch, and the
 			// unhandled rejection ends the agent process (finding E071; a storage or library error in conv.entries() or
@@ -393,7 +396,7 @@ export function createUi(d: Deps) {
 					const fresh = (value?.entries ?? []).filter((e: any) => typeof e?.id === "number" && e.id > last);
 					if (fresh.length) { event("entries", fresh.map(d.simplify)); last = fresh.at(-1).id; }
 					const live = JSON.stringify(liveSummary(value?.docs?.["pi.live"]));
-					if (live !== lastLive) { lastLive = live; res.write(`event: live\ndata: ${scrubAll(live)}\n\n`); }
+					if (live !== lastLive) { lastLive = live; res.write(`event: live\ndata: ${scrubJson(live)}\n\n`); }
 				};
 				onValue(watch.value);
 				watch.start(async (call: any) => {

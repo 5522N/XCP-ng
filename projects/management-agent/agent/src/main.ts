@@ -42,7 +42,7 @@ import { createDuties, Feed } from "./duties.ts";
 import { createMcp } from "./mcp.ts";
 import { createSandboxTools } from "./sandbox.ts";
 import { brokerGet, brokerPost } from "./skills.ts";
-import { printableLines, registerOwnSecret, scrubAll } from "./scrub.ts";
+import { printableLines, registerOwnSecret, scrubAll, scrubJson } from "./scrub.ts";
 import { createUi } from "./ui.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -235,7 +235,9 @@ const authed = (req: IncomingMessage) => {
 };
 const send = (res: ServerResponse, status: number, body: unknown) => {
 	res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
-	res.end(scrubAll(JSON.stringify(body)));
+	// scrubJson: the PEM pass stays inside one JSON string, so a key header in one transcript entry and an END marker in
+	// a later one cannot cut away the entries between them (F21).
+	res.end(scrubJson(JSON.stringify(body)));
 };
 /** Largest request body read by the API routes (characters). */
 const MAX_API_BODY = 64_000;

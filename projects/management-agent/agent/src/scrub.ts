@@ -3,7 +3,8 @@
 // The agent holds no vmh000 credential values, so it cannot redact exact values the way the broker does;
 // it redacts secret-SHAPED text only. The patterns are the same as broker.ts SHAPES (kept in step by hand;
 // a deliberate copy, because the container cannot import from the broker's folder). Value patterns never
-// consume a backslash, so escaped quotes in JSON text are never split.
+// consume a backslash, so escaped quotes in JSON text are never split. JSON-encoded text is scrubbed with scrubJson
+// (below), whose PEM pass never crosses from one JSON string into another (F21).
 // The PEM marker is assembled from parts so this file never contains a literal key header.
 const PK = "PRIV" + "ATE KEY";
 // F05: the PEM private-key redaction is a one-pass scan (redactPem below), not one regex. The regex
@@ -75,6 +76,51 @@ const own: string[] = [];
 export function registerOwnSecret(value: string) { if (value.length >= 8) own.push(value); }
 export function scrubAll(text: string): string {
 	let t = scrubShapes(text);
+	for (const v of own) t = t.split(v).join("[REDACTED:agent-token]");
+	return t;
+}
+
+/** F21: the PEM pass for ENCODED JSON, done one JSON string literal at a time (values and property names alike): a
+ *  span runs from a BEGIN header to the first END marker in the SAME string, never across a string boundary.
+ *  Why: redactPem over a whole response cut from a BEGIN in one string to the first END in ANY later string, through
+ *  every field and array item between them. Guest journal lines reach the Watch feed as separate items, so a guest user
+ *  who logged a BEGIN header in one sweep and an END marker in a later one made every feed item between the two (guard
+ *  findings, containments, triage reports) vanish from the console, `cli.ts watch`, vm-activity and MCP agent_watch.
+ *  Same result as before for every key held inside one string: the markers are made of capital letters, spaces and
+ *  dashes, which JSON never escapes, so they read the same in the encoded text as in the raw string; and outside string
+ *  literals JSON holds only punctuation, numbers and true/false/null, which cannot form a marker. A key split over two
+ *  strings (BEGIN in one, END in another) is no longer redacted by this pass; the broker's own pass still sees whatever
+ *  arrives in one of its replies. One forward scan, linear in the text (a backslash skips the character it escapes, so
+ *  \" and \\ are read correctly). A string still open at the end (only for text that is not valid JSON) is treated as
+ *  running to the end of the text, so its content is redacted rather than skipped. */
+function redactPemPerJsonString(json: string): string {
+	// Fast path: a text with no BEGIN header has nothing to redact (every PEM_BEGIN match starts with this text).
+	if (!json.includes("-----BEGIN ")) return json;
+	let out = "", copied = 0, open = -1; // `open`: index just after the opening quote of the string being read, or -1
+	/** Redact json[from, to) (the content of one string literal); copy what lies before it only when something changed. */
+	const take = (from: number, to: number) => {
+		const s = json.slice(from, to), r = redactPem(s);
+		if (r !== s) { out += json.slice(copied, from) + r; copied = to; }
+	};
+	for (let i = 0; i < json.length; i++) {
+		const c = json.charCodeAt(i);
+		if (open < 0) { if (c === 0x22 /* " */) open = i + 1; }
+		else if (c === 0x5c /* \ */) i++; // the escaped character (\" \\ \n \uXXXX ...) never ends the string
+		else if (c === 0x22) { take(open, i); open = -1; }
+	}
+	if (open >= 0) take(open, json.length);
+	return copied === 0 ? json : out + json.slice(copied);
+}
+
+/** scrubAll for a JSON-ENCODED text (what JSON.stringify returned): the agent's HTTP replies (main.ts send(), ui.ts
+ *  json()), the console's event stream (ui.ts) and MCP tool results (mcp.ts). Identical to scrubAll except that the PEM
+ *  pass is confined to one string literal (redactPemPerJsonString above, F21); the SHAPES patterns and the agent's own
+ *  token values already stay local: none of them runs past the string, or the one "name":"value" pair, it started in.
+ *  The order is the same as scrubAll's: keys, shapes, own tokens. Plain text (log lines, the triage report, error
+ *  messages) keeps using scrubAll. */
+export function scrubJson(json: string): string {
+	let t = redactPemPerJsonString(json);
+	for (const [re, rep] of SHAPES) t = t.replace(re, rep);
 	for (const v of own) t = t.split(v).join("[REDACTED:agent-token]");
 	return t;
 }
