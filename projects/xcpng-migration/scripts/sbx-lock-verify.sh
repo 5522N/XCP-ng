@@ -28,25 +28,13 @@ vmname=${1:?usage: sbx-lock-verify.sh <vm>}
 [[ $vmname =~ '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' ]] || die "bad VM name"
 FORGED=02:00:00:00:00:99
 
-# The VIF: locked to its address; its switch port and drop-flow count.
-flows() {
-  "${DOM0[@]}" bash -s -- "$vmname" <<'DOM0' 2>&1 | grep -v '^\*\*'
-set -u
-vm=$(xe vm-list name-label="$1" is-a-snapshot=false --minimal); case $vm in ""|*,*) echo "FAIL no single VM $1"; exit 1 ;; esac
-vif=$(xe vif-list vm-uuid=$vm --minimal); case $vif in ""|*,*) echo "FAIL not one NIC"; exit 1 ;; esac
-lm=$(xe vif-param-get uuid=$vif param-name=locking-mode) a4=$(xe vif-param-get uuid=$vif param-name=ipv4-allowed | tr -d ' ')
-mac=$(xe vif-param-get uuid=$vif param-name=MAC) dom=$(xe vm-param-get uuid=$vm param-name=dom-id) dev=$(xe vif-param-get uuid=$vif param-name=device)
-port=vif$dom.$dev; br=$(ovs-vsctl port-to-br $port) || { echo "FAIL no switch port $port"; exit 1; }
-ofp=$(ovs-vsctl get Interface $port ofport)
-n=$(ovs-ofctl dump-flows $br "in_port=$ofp" | grep 'priority=4000' | grep -o 'n_packets=[0-9]*' | cut -d= -f2 | head -1)
-echo "OK $lm $a4 $mac ${n:-none}"
-DOM0
-}
-f0=$(flows); l0=${f0##*$'\n'}
-[[ $l0 == OK\ * ]] || die "dom0: ${l0#FAIL }"
+# The VIF: locked to its address; its switch port and drop-flow count (host/vif-drop-count.sh, read-only on dom0).
+flows() { "${DOM0[@]}" bash -s -- "$vmname" < $here/../host/vif-drop-count.sh 2>&1 | grep -v '^\*\*' | tail -1; }
+l0=$(flows)
+[[ $l0 == DROPCOUNT\ * ]] || die "dom0: ${l0#FAIL }"
 read -r _ lm ip mac n0 <<< "$l0"
 sbx_lock_state_ok $lm $ip $ip || die "$vmname's VIF is not locked (locking-mode $lm): run sbx-vif-lock.sh lock $vmname first"
-[[ $n0 == <-> ]] || die "no drop flow found for $vmname's switch port (is the lock applied in the switch?)"
+[[ $n0 == <-> ]] || die "unreadable drop count '$n0'"
 gwip=${ip%.*}.1
 echo "  $vmname: $mac / $ip, locked; drop flow count before: $n0"
 
@@ -77,7 +65,7 @@ sleep 3
 logs=$("${AGW[@]}" "sudo journalctl -k --since ${(qq)start} --no-pager -o cat | grep 'agw-in-drop' | grep 'DPT=9 '" 2>&1)
 real_n=$(print -r -- "$logs" | grep -ci "MAC=[0-9a-f:]*:${mac}:08:00" || true)
 forged_n=$(print -r -- "$logs" | grep -ci "MAC=[0-9a-f:]*:${FORGED}:08:00" || true)
-f1=$(flows); l1=${f1##*$'\n'}; read -r _ _ _ _ n1 <<< "$l1"
+l1=$(flows); read -r _ _ _ _ n1 <<< "$l1"
 echo "  agent-gw logged $real_n line(s) from the real MAC and $forged_n from the forged one (log rate limit: up to 20 a second each)"
 echo "  dom0 drop flow count after: ${n1:-?} (was $n0)"
 (( real_n > 0 )) || die "no line from the real MAC reached agent-gw: the test did not get through, so it proves nothing"

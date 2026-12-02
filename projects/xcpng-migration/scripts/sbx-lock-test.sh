@@ -85,7 +85,7 @@ case $cmd in
   vm-param-add) t=$(get vm.tags); put vm.tags "${t:+$t, }$(arg param-key)" ;;
   vm-param-remove) put vm.tags "$(get vm.tags | tr -d ' ' | tr , '\n' | grep -vx -- "$(arg param-key)" | paste -sd, - | sed 's/,/, /g')" ;;
   vm-param-get)
-    case $(arg param-name) in tags) get vm.tags ;; power-state) get vm.power ;; *) ;; esac ;;
+    case $(arg param-name) in tags) get vm.tags ;; power-state) get vm.power ;; dom-id) echo 7 ;; *) ;; esac ;;
   vif-create) n=$(( $(get vif.count || echo 0) + 1 )); put vif.count $n; v=vif-$n
     put $v.mac "$(arg mac)"; put $v.lock network_default; put $v.ipv4 ""; put $v.net "$(arg network-uuid)"; put vm.vif $v; echo $v ;;
   vif-list) v=$(get vm.vif)
@@ -113,6 +113,15 @@ case $cmd in
 esac
 exit 0
 XE
+# Open vSwitch stand-ins for host/vif-drop-count.sh: port vif7.0 on bridge xapi9, OpenFlow port 3; the drop flow's
+# packet count is read from $XE_STATE/ovs.n (no file: no drop flow, as for an unlocked VIF).
+print -r -- '#!/bin/bash
+case "$1 $2" in "port-to-br vif7.0") echo xapi9 ;; "get Interface") echo 3 ;; *) exit 1 ;; esac' > $T/bin/ovs-vsctl
+print -r -- '#!/bin/bash
+[ "$1 $2 $3" = "dump-flows xapi9 in_port=3" ] || exit 1
+echo " cookie=0x0, duration=5.1s, table=0, n_packets=12, n_bytes=900, priority=7000,arp,in_port=3 actions=NORMAL"
+[ -f "$XE_STATE/ovs.n" ] && echo " cookie=0x0, duration=5.1s, table=0, n_packets=$(cat $XE_STATE/ovs.n), n_bytes=0, priority=4000,in_port=3 actions=drop"
+exit 0' > $T/bin/ovs-ofctl
 print -r -- '#!/bin/bash
 exit 0' > $T/bin/qemu-img
 print -r -- '#!/bin/bash
@@ -168,6 +177,24 @@ check "reset: when the lock cannot be set again the VM is left halted, never sta
 setup $T/r4 locked "10.99.3.150;10.99.3.151" network_default "" "sandbox, owner:alice"
 o=$(resetrun $T/r4)
 check "reset: a VIF allowed two addresses counts as not locked to one" "$([[ ${o##*$'\n'} == FAIL*'not locked'* ]]; echo $?)" "${o##*$'\n'}"
+
+# --- 3b. the spoof check (gate-phase7-isolation.sh, sbx-lock-verify.sh): host/vif-drop-count.sh and sbx_spoof_verdict --
+setup $T/s1 locked 10.99.3.150 network_default "" ""
+print -n 40 > $T/s1/ovs.n
+dc() { PATH=$T/bin:$PATH XE_STATE=$1 bash $here/../host/vif-drop-count.sh sbx-t1 2>&1 | tail -1; }
+d0=$(dc $T/s1)
+check "vif-drop-count: lock state, address, MAC and the priority-4000 drop count" "$([[ $d0 == 'DROPCOUNT locked 10.99.3.150 02:00:00:00:00:21 40' ]]; echo $?)" "$d0"
+rm $T/s1/ovs.n; d=$(dc $T/s1)
+check "vif-drop-count: no drop flow (lock not applied in the switch) is a FAIL" "$([[ $d == FAIL*'priority-4000'* ]]; echo $?)" "$d"
+print -n 47 > $T/s1/ovs.n; d1=$(dc $T/s1)
+# The gate's own extraction: the last word of each DROPCOUNT line, "x" when missing.
+v=$(sbx_spoof_verdict 0 "${${d0##* }:-x}" "${${d1##* }:-x}"); check "spoof verdict: 0 agent-gw lines and a growing drop count pass" $? "$v"
+v=$(sbx_spoof_verdict 3 40 47); check "spoof verdict: lines at agent-gw fail (the lock let them through)" $(( $? == 0 )) "$v"
+v=$(sbx_spoof_verdict 0 40 40); check "spoof verdict: no growth fails (nothing was sent: no proof)" $(( $? == 0 )) "$v"
+v=$(sbx_spoof_verdict 0 40 "${${:-FAIL no single VM}##* }"); check "spoof verdict: an unreadable count fails" $(( $? == 0 )) "$v"
+g=$here/../../management-agent/agent/tests/gate-phase7-isolation.sh
+grep -q 'agent-gw logged the spoofed packets' $g; check "isolation gate: no longer expects agent-gw to log the spoofed packets" $(( $? == 0 ))
+grep -q 'sbx_spoof_verdict "$n"' $g && grep -q 'vif-drop-count.sh' $g; check "isolation gate: judges the spoof by zero agent-gw lines and the dom0 drop count" $?
 
 # --- 4. agent-gw-setup.sh carries the reservations and the shared rules to the gateway ---------------------------
 grep -q 'cat $here/agw-rules.bash' $here/agent-gw-setup.sh; check "agent-gw-setup.sh sends agw-rules.bash ahead of its root script" $?

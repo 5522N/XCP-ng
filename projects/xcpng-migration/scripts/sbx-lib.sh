@@ -86,3 +86,18 @@ sbx_reservations() {
 	done
 	return 0
 }
+
+# sbx_spoof_verdict <agent-gw lines> <drop count before> <drop count after>: the spoof check of the isolation gate
+# (agent/tests/gate-phase7-isolation.sh) and of sbx-lock-verify.sh, on a LOCKED sandbox (F17/F22, 2026-12-02).
+# A frame sent under another source address (or MAC) must die in dom0's virtual switch: agent-gw must log NOTHING from
+# it, and the switch's priority-4000 drop flow for the sender's VIF (host/vif-drop-count.sh) must have grown, which
+# also proves frames really left the guest (so "nothing logged" is not just "nothing sent"). Prints one line saying
+# why; returns 0 only when both hold. (The counter also counts other dropped frames, IPv6 for instance: a rise shows
+# that the switch dropped SOMETHING from this VIF during the test, which together with zero agent-gw lines is the claim.)
+sbx_spoof_verdict() {
+	local lines=$1 before=$2 after=$3
+	[[ $lines == <-> && $before == <-> && $after == <-> ]] || { print -r -- "unreadable counts (agent-gw lines '$lines', drop count '$before' -> '$after')"; return 1; }
+	(( lines == 0 )) || { print -r -- "agent-gw logged $lines line(s) from the spoofed source: the frames got past the VIF lock"; return 1; }
+	(( after > before )) || { print -r -- "the switch's drop count did not grow ($before -> $after): no spoofed frame left the guest, so the test proves nothing"; return 1; }
+	print -r -- "dropped in the switch: drop count $before -> $after, 0 lines at agent-gw"
+}
