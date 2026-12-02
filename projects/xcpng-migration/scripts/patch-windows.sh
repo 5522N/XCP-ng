@@ -94,6 +94,17 @@ PSX() {
 }
 PS() { PSX $T_SHORT "$1"; }
 PP() { local o; o=$(perl -e 'alarm shift; exec @ARGV' $T_PROBE $W 'powershell -NoProfile -NonInteractive -Command -' <<< "$1") || return; print -r -- "${o//$'\r'/}"; }
+# GX <seconds> <command…>: for scp only. scp is not the connection: it starts an ssh child that inherits its output, so
+# ending scp alone (the plain alarm above) would leave that ssh, kept open by the guest, holding this script's output
+# pipe, and patch-monthly.sh's $( ) would wait for it for ever (found in review, 2026-12-02). So the command runs in a
+# process group of its own, and on the alarm the whole group gets TERM, then KILL 2 s later; the exit code is 142 as
+# above. Only scp and its ssh are in that group (never a patch script, so patch.lock's rule is not affected).
+GX() {
+  perl -e 'my $n = shift; my $pid = fork; die "fork: $!\n" unless defined $pid;
+    if (!$pid) { setpgrp(0, 0); exec { $ARGV[0] } @ARGV; exit 127 }
+    $SIG{ALRM} = sub { kill "TERM", -$pid; sleep 2; kill "KILL", -$pid; waitpid($pid, 0); exit 142 };
+    alarm $n; waitpid($pid, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@"
+}
 # limit_hit <what>: stop with PATCH_FAILED when any guest command so far was stopped by its time limit.
 limit_hit() { [[ -s $tmark ]] && die "a guest command did not finish within its time limit ($(sort -un $tmark | tr '\n' ' ' | sed 's/ $//') s) $1"; return 0; }
 
@@ -162,7 +173,7 @@ log "snapshot $snapid"
 # folder that already exists: only an administrator could have made it. The old C:\ProgramData\vmh000 on each guest is
 # left alone (nothing runs from it any more; remove it by hand if wanted).
 PS 'New-Item -ItemType Directory -Force C:\Windows\vmh000 | Out-Null' >/dev/null || die "could not create the folder C:/Windows/vmh000 (snapshot $snapid kept)"
-perl -e 'alarm shift; exec @ARGV' $T_COPY scp -q -o BatchMode=yes -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/Windows/vmh000/wu-run.ps1" ||
+GX $T_COPY scp -q -o BatchMode=yes -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/Windows/vmh000/wu-run.ps1" ||
   { rc=$?; (( rc == 142 )) && die "copy wu-run.ps1 did not finish within $T_COPY s (snapshot $snapid kept)"; die "copy wu-run.ps1 failed (snapshot $snapid kept)"; }
 
 reboots=0

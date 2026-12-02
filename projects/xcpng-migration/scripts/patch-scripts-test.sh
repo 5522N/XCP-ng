@@ -63,7 +63,15 @@ case "\$a \$in" in
   *) exit 0 ;;
 esac
 EOF
-command cp $B/ssh $B/scp
+# scp: records the call and succeeds; with "scp" in $T/hang it behaves like a real scp whose ssh child the guest keeps
+# open: a child that inherits scp's output lives on (60 s) while scp itself never returns.
+cat > $B/scp <<EOF
+#!/bin/zsh
+print -r -- "scp \$*" >> $T/calls
+[[ \$(cat $T/ssh-mode 2>/dev/null) == guest ]] || exit 255
+[[ \$(cat $T/hang 2>/dev/null) == scp ]] && { sleep 60 & exec sleep 3600; }
+exit 0
+EOF
 # perl: records each time limit the scripts set (perl -e '<alarm code>' <seconds> …), then runs the real perl.
 cat > $B/perl <<EOF
 #!/bin/zsh
@@ -129,12 +137,15 @@ check "F15 patch-linux.sh: a check after the update that never returns fails the
 # Windows: a healthy run without reboots (the Windows Update wait polls after 30 s, so this takes about a minute).
 run patch-windows.sh lab-p --unattended --expect-uuid=$U
 check "F15 patch-windows.sh: a healthy run ends PATCH_OK and deletes its snapshot" '(( rc == 0 )) && [[ $last == "PATCH_OK lab-p $U build 17763.1" ]] && grep -q -- "-X DELETE" $T/calls'
-check "F15 patch-windows.sh: every guest command and the copy ran under a limit" '[[ $(grep -c "^ssh " $T/calls) == $(wc -l < $T/limits | tr -d " ") ]]'
+check "F15 patch-windows.sh: every guest command and the copy ran under a limit" '[[ $(grep -c "^s[cs][hp] " $T/calls) == $(wc -l < $T/limits | tr -d " ") ]]'
 check "F15 patch-windows.sh: the calls per kind stay within budget() (quick <= 12, copy <= 1, polls <= 3 x 360 + 240)" '(( $(lim 300) <= 12 && $(lim 600) == 1 && $(lim 30) <= 1320 ))'
 check "F15 patch-windows.sh: --budget is the documented worst case (90600 s)" '[[ $(zsh $S/patch-windows.sh --budget) == 90600 ]]'
 print -r -- Win32_ComputerSystemProduct > $T/hang
 PATCH_T_SHORT=2 run patch-windows.sh lab-p --unattended --expect-uuid=$U
 check "F15 patch-windows.sh: a command that never returns before the snapshot: PATCH_FAILED, no snapshot, within seconds" '(( rc == 1 && secs < 20 )) && [[ $last == "PATCH_FAILED lab-p: could not read the system UUID"*"(exit 142)"* ]] && ! grep -q actions/snapshot $T/calls'
+print -r -- scp > $T/hang
+PATCH_T_COPY=2 run patch-windows.sh lab-p --unattended --expect-uuid=$U
+check "F15 patch-windows.sh: a copy that never returns, its ssh child kept open: PATCH_FAILED within seconds (the child does not hold the output), snapshot kept" '(( rc == 1 && secs < 20 )) && [[ $last == "PATCH_FAILED lab-p: copy wu-run.ps1 did not finish within 2 s (snapshot "*" kept)" ]] && ! grep -q -- "-X DELETE" $T/calls'
 print -r -- Register-ScheduledTask > $T/hang
 PATCH_T_SHORT=2 run patch-windows.sh lab-p --unattended --expect-uuid=$U
 check "F15 patch-windows.sh: the update task registration never returns: PATCH_FAILED (time limit), snapshot kept" '(( rc == 1 && secs < 20 )) && [[ $last == *"time limit (2 s) (registering the update task; snapshot "*" kept)" ]] && grep -q actions/snapshot $T/calls && ! grep -q -- "-X DELETE" $T/calls'
