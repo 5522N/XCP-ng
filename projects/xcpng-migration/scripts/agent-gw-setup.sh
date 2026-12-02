@@ -16,7 +16,9 @@
 #      0.0.0.0); the service agw-dnsset reads dnsmasq's query log and adds (and refreshes) each IPv4 answer,
 #      forwarded or cached, in the nftables set agw/allow4 (Rocky's dnsmasq is built without nftset), so a sandbox
 #      can connect only to what an allowed name resolved to. The first SYN may race the set update by a few ms;
-#      TCP's retransmit (1 s) then gets through;
+#      TCP's retransmit (1 s) then gets through. journald's rate limit is lifted for dnsmasq (a dropped log line
+#      is a missing allow4 entry, for every owner), and the input chain caps DNS and DHCP per owner network
+#      instead, so one sandbox's query flood cannot cut the other owners' allow-listed egress;
 #      nftables, FAIL-CLOSED: every interface except the WAN NIC and lo is treated as a sandbox interface, so a NIC
 #      hot-plugged before this script runs is already restricted. From a sandbox interface the gateway answers
 #      only DNS, DHCP, NTP and ping on its OWN address in that subnet; forwarding accepts only packets whose source
@@ -123,6 +125,20 @@ sysctl -q -p /etc/sysctl.d/90-agent-gw.conf
   echo "    iifname { \"lo\", \"$wan\" } accept"
   echo "    # No IPv6 from sandbox networks at all (they are IPv4-only)."
   echo "    meta nfproto ipv6 log prefix \"agw-in-drop \" drop"
+  # DNS and DHCP limits, one set per owner network (F27). dnsmasq logs every query and lease, agw-dnsset builds
+  # allow4 from that log, and journald no longer caps dnsmasq (see the drop-in below), so these rules are what
+  # bound the log volume a sandbox can cause. Separate limiters per interface, so one owner's flood never uses up
+  # another owner's share, and per service, so a DNS flood does not starve that owner's DHCP leases. Placed before
+  # the conntrack accept, so a flood on one UDP flow or inside one TCP connection is counted too; TCP is limited in
+  # bytes because one segment can carry many pipelined queries. Only packets to the gateway's own address (and DHCP
+  # broadcasts) are counted: everything else from a sandbox is dropped and logged by the rules after, as before.
+  # No "log prefix" here (the sed below would split the rule, and the guard counts agw-in-drop lines): a counter.
+  for i in "${!ifs[@]}"; do
+    gwip="$sbx.${subs[$i]}.1"
+    echo "    iifname \"${ifs[$i]}\" ip daddr $gwip udp dport 53 limit rate over 100/second burst 300 packets counter drop"
+    echo "    iifname \"${ifs[$i]}\" ip daddr $gwip tcp dport 53 limit rate over 8 kbytes/second burst 32 kbytes counter drop"
+    echo "    iifname \"${ifs[$i]}\" ip daddr { $gwip, 255.255.255.255 } udp dport 67 limit rate over 10/second burst 40 packets counter drop"
+  done
   echo "    ct state established,related accept"
   echo "    # From a sandbox network: only the gateway's own address there (and DHCP broadcasts)."
   for i in "${!ifs[@]}"; do echo "    iifname \"${ifs[$i]}\" ip daddr != { $sbx.${subs[$i]}.1, 255.255.255.255 } log prefix \"agw-in-drop \" drop"; done
@@ -181,6 +197,14 @@ for d in "${allow[@]}"; do conf+="server=/$d/$dns
 rm -f /etc/dnsmasq.d/agents-lan.conf   # the single-network file before per-owner networks
 grep -q '^conf-dir=/etc/dnsmasq.d' /etc/dnsmasq.conf || echo 'conf-dir=/etc/dnsmasq.d,.rpmnew,.rpmsave,.rpmorig' >> /etc/dnsmasq.conf
 dns_changed=0; put /etc/dnsmasq.d/agents.conf "$conf" && dns_changed=1
+# journald drops a unit's lines above its rate limit (by default 10000 per 30 s), and agw-dnsset builds allow4 from
+# dnsmasq's lines, so one sandbox's query flood used to drop the lines of every other owner's lookups (F27). dnsmasq
+# gets a limit far above anything it can write; the per-owner-network DNS and DHCP limits in the input chain bound
+# its log instead. Both values are explicit and non-zero, because a per-unit 0 probably means "journald's default",
+# not "no limit" (not tested). No log-async: with it dnsmasq keeps its own small queue and drops lines on overflow.
+# A changed drop-in needs a daemon-reload and a dnsmasq restart (which restarts agw-dnsset too, Requires=).
+install -d -m 755 /etc/systemd/system/dnsmasq.service.d
+put /etc/systemd/system/dnsmasq.service.d/agw-log.conf $'[Service]\nLogRateLimitIntervalSec=1s\nLogRateLimitBurst=1000000\n' && { systemctl daemon-reload; dns_changed=1; }
 dnsmasq --test
 systemctl enable -q dnsmasq
 if (( dns_changed )) || ! systemctl is-active -q dnsmasq; then systemctl restart dnsmasq; echo "dnsmasq restarted"; fi
@@ -258,6 +282,8 @@ done
 systemctl is-enabled -q nftables || down+=" nftables=not-enabled"
 if [[ -n $down ]]; then echo "services NOT active:$down"; exit 1; fi
 echo "services active: dnsmasq chronyd agw-dnsset; nftables enabled"
+# Shown, not checked: the journal rate limit dnsmasq runs with (expected 1s and 1000000, from the drop-in above).
+echo "dnsmasq journal limit: $(systemctl show -p LogRateLimitIntervalUSec -p LogRateLimitBurst dnsmasq 2>/dev/null | tr '\n' ' ' || true)"
 fwd=$(nft list chain inet agw forward) || { echo "cannot list the nftables forward chain"; exit 1; }
 for n in "${subs[@]}"; do
   grep -qF "$sbx.$n.0/24" <<< "$fwd" || { echo "the forward chain has no rule for $sbx.$n.0/24"; exit 1; }
