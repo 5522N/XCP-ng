@@ -126,7 +126,8 @@ else if (known) {
   // to change the setting on a connected entry: disable, set, read back (never enable it unverified), enable.
   log(`server ${cfg.host} registered WITHOUT certificate checks: switching it to verify dom0's certificate`)
   const wasEnabled = known.enabled !== false
-  await xo.call('server.disable', { id: known.id })
+  // xo-server's disconnectXenServer throws on an entry that is already disabled and disconnected: skip it then.
+  if (wasEnabled || known.status !== 'disconnected') await xo.call('server.disable', { id: known.id })
   await xo.call('server.set', { id: known.id, allowUnauthorized: false })
   const back = (await xo.call('server.getAll')).find(x => x.id === known.id)
   if (!back || back.allowUnauthorized) throw new Error(`server ${cfg.host}: allowUnauthorized still set; entry left DISABLED`)

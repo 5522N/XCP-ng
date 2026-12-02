@@ -1,8 +1,8 @@
 #!/bin/zsh
 # dom0-tls-test.sh: offline tests for the dom0 TLS fixes (security findings F4 and F2, 2026-12-02). Touches no host,
 # no Keychain and no network: ssh, scp, curl and `security` are stubs on PATH, secrets.sh is a stub that hands out
-# fake values, site.conf is a fixture with documentation addresses, and xo-rotate.mjs runs against a fake xo-lib
-# (XO_ROTATE_TEST_LIB) that simulates XO's server entry and records every call.
+# fake values, site.conf is a fixture with documentation addresses, and a copy of xo-rotate.mjs runs against a fake
+# xo-lib (its import rewritten in the copy) that simulates XO's server entry and records every call.
 #
 # What it checks:
 #   dom0-pin.sh        refuses a missing, malformed or file-path pin; accepts one or two pins; computes a
@@ -116,11 +116,22 @@ case $cmd in
     cat >/dev/null; print -r -- "ssh dom0 passwd" >> $LOG ;;
   *'node /tmp/xo-rotate.mjs'*)
     print -r -- "ssh xo xo-rotate" >> $LOG
-    XO_ROTATE_TEST_LIB=$FAKE_LIB node $FAKE_ROTATE ;;
+    node $FAKE_ROTATE ;;
   *) print -r -- "ssh UNEXPECTED $cmd" >> $LOG; exit 99 ;;
 esac
 EOF
 chmod +x $T/bin/*
+# The copy of xo-rotate.mjs imports the fake xo-lib below instead of the XO checkout's, and waits 5 ms instead of
+# seconds; both lines must exist exactly once (a reworded line fails the run rather than testing the real XO).
+/usr/bin/python3 -I - $P/xo-vm/xo-rotate.mjs $T/fake-xo-lib.mjs <<'PYEOF' || { print -u2 "cannot prepare the xo-rotate.mjs copy"; exit 1; }
+import sys
+p, lib = sys.argv[1:3]; s = open(p).read()
+for a, b in [("'/opt/xo/xen-orchestra/packages/xo-lib/dist/index.js'", repr(lib)),
+             ("setTimeout(r, ms)", "setTimeout(r, 5)")]:
+    assert s.count(a) == 1, a
+    s = s.replace(a, b)
+open(p, "w").write(s)
+PYEOF
 # Fake xo-lib: one class, state in FAKE_XO_STATE, every call appended to LOG (no password values).
 cat > $T/fake-xo-lib.mjs <<'EOF'
 import fs from 'node:fs'
@@ -139,7 +150,10 @@ export default class Xo {
     const st = load(), s = st.servers.find(x => x.id === p.id)
     switch (method) {
       case 'server.getAll': return st.servers.map(x => ({ ...x }))
-      case 'server.disable': log('server.disable'); s.enabled = false; s.status = 'disconnected'; break
+      // As xo-server's disconnectXenServer: an entry already disabled AND disconnected is refused.
+      case 'server.disable':
+        if (s.status === 'disconnected' && s.enabled === false) throw new Error('incorrect state: expected connected')
+        log('server.disable'); s.enabled = false; s.status = 'disconnected'; break
       case 'server.set': {
         if (s.status !== 'disconnected') throw new Error('this entry require disconnecting the server to update it')
         log(`server.set allowUnauthorized=${p.allowUnauthorized} password=${p.password !== undefined ? 'yes' : 'no'}`)
@@ -147,11 +161,14 @@ export default class Xo {
         if (p.password !== undefined) s.passwordSet = true
         break
       }
+      // As xo-server's connectXenServer: only from "disconnected", enabled is set first, and the call waits for the
+      // connection, so a refused TLS handshake makes server.enable itself fail.
       case 'server.enable':
+        if (s.status !== 'disconnected') throw new Error('incorrect state: expected disconnected')
         s.enabled = true
         if (s.allowUnauthorized) { s.status = 'connected'; log('server.enable LOGIN_UNVERIFIED') }
         else if (st.trusted || fs.existsSync(process.env.FAKE_DIR + '/trusted')) { s.status = 'connected'; log('server.enable LOGIN_VERIFIED') }
-        else { s.status = 'disconnected'; log('server.enable TLS_REFUSED') }
+        else { s.status = 'disconnected'; log('server.enable TLS_REFUSED'); save(st); throw new Error('self-signed certificate') }
         break
       default: throw new Error(`fake: ${method} not simulated`)
     }
@@ -159,7 +176,7 @@ export default class Xo {
   }
 }
 EOF
-export LOG FAKE_DIR=$T/fake FAKE_XO_STATE=$T/xo-state.json FAKE_LIB=$T/fake-xo-lib.mjs FAKE_ROTATE=$P/xo-vm/xo-rotate.mjs
+export LOG FAKE_DIR=$T/fake FAKE_XO_STATE=$T/xo-state.json FAKE_ROTATE=$P/xo-vm/xo-rotate.mjs
 export FAKE_DOM0_CERT=$T/dom0.pem PATH=$T/bin:$PATH NODE_NO_WARNINGS=1
 reset() {   # reset <allowUnauthorized> <status> [enabled] [extra JSON fields]: fresh call log and XO state
   : > $LOG; command rm -rf -- $FAKE_DIR; mkdir -p $FAKE_DIR
@@ -167,7 +184,7 @@ reset() {   # reset <allowUnauthorized> <status> [enabled] [extra JSON fields]: 
     \"servers\":[{\"id\":\"s1\",\"host\":\"192.0.2.7\",\"allowUnauthorized\":$1,\"status\":\"$2\",\"enabled\":${3:-true}}]${4:+,$4}}" > $FAKE_XO_STATE
 }
 calls() { grep -v '^secret_' $LOG | tr '\n' '|'; }
-rot() { XO_ROTATE_TEST_LIB=$FAKE_LIB node $P/xo-vm/xo-rotate.mjs; }
+rot() { node $P/xo-vm/xo-rotate.mjs; }
 
 # ---- dom0-pin.sh ----
 pinchk() { ( SITE_DOM0_PIN=$1 source $P/scripts/dom0-pin.sh 2>/dev/null ) }

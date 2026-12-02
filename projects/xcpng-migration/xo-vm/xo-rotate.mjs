@@ -28,9 +28,8 @@
 // (NODE_TLS_REJECT_UNAUTHORIZED=0 set by the caller), as in xo-setup.mjs.
 import { readFileSync } from 'node:fs'
 
-// XO_ROTATE_TEST_LIB: the test harness (scripts/dom0-tls-test.sh) swaps in a fake xo-lib that simulates XO's server
-// entry; it is never set on the XO VM, where the checkout's own xo-lib is used.
-const mod = await import(process.env.XO_ROTATE_TEST_LIB || '/opt/xo/xen-orchestra/packages/xo-lib/dist/index.js')
+// (scripts/dom0-tls-test.sh runs a copy of this file with this path and the waits below rewritten to a fake xo-lib.)
+const mod = await import('/opt/xo/xen-orchestra/packages/xo-lib/dist/index.js')
 const Xo = mod.default?.default ?? mod.default
 const cfg = JSON.parse(readFileSync(0, 'utf8'))
 const URL_ = 'https://localhost'
@@ -49,8 +48,7 @@ async function session(credentials) {
   }
   return xo
 }
-// Under the test harness (fake xo-lib) every wait is cut to a few milliseconds; on the XO VM they are as written.
-const sleep = ms => new Promise(r => setTimeout(r, process.env.XO_ROTATE_TEST_LIB ? 5 : ms))
+const sleep = ms => new Promise(r => setTimeout(r, ms))
 // An entry verifies dom0's certificate unless allowUnauthorized is truthy: xen-api connects with
 // rejectUnauthorized: !allowUnauthorized, so false and absent both mean "verify".
 const verifies = s => !s.allowUnauthorized
