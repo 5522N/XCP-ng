@@ -174,7 +174,7 @@ for vm in $targets; do
   newsline="PATCH_FAILED $vm: read the news above (and do any manual step) then re-run with --news-read"
   if (( prc == 0 )) && [[ $last == "PATCH_OK $vm "* ]]; then ok+="$vm (${last##* })"
   elif (( prc == 1 )) && [[ $last == $newsline ]]; then news+=$vm
-  else bad+="$vm: ${last#PATCH_FAILED $vm: }$( (( prc == 0 )) || [[ $last == PATCH_FAILED* ]] || print -r -- " (exit $prc)")"; badvms+=$vm; fi
+  else why="${last#PATCH_FAILED $vm: }"; bad+="$vm: ${why//;/,}$( (( prc == 0 )) || [[ $last == PATCH_FAILED* ]] || print -r -- " (exit $prc)")"; badvms+=$vm; fi
 done
 
 for vm in $wintargets; do
@@ -183,10 +183,14 @@ for vm in $wintargets; do
   out=$(zsh $here/patch-windows.sh $vm --unattended --expect-uuid=${uuidof[$vm]-} 2>&1); prc=$?; print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
   last=${out##*$'\n'}; last=${last//[[:cntrl:]]/?}
   if (( prc == 0 )) && [[ $last == "PATCH_OK $vm "* ]]; then ok+="$vm (${last##* })"   # exit 0 AND PATCH_OK, as above
-  else bad+="$vm: ${last#PATCH_FAILED $vm: }$( (( prc == 0 )) || [[ $last == PATCH_FAILED* ]] || print -r -- " (exit $prc)")"; badvms+=$vm; fi
+  else why="${last#PATCH_FAILED $vm: }"; bad+="$vm: ${why//;/,}$( (( prc == 0 )) || [[ $last == PATCH_FAILED* ]] || print -r -- " (exit $prc)")"; badvms+=$vm; fi
 done
 
-summary="ok: ${(j:, :)ok:-none}; failed: ${(j:; :)bad:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}"
+# The summary's fields are read by the agent's patching duty (first "failed: " and first "waiting on Arch news review: ").
+# The failure reasons hold guest text, so (review of F20, 2026-12-02) "failed" comes LAST, after every field a reason
+# could imitate, and a ";" inside a reason becomes "," (";" separates the VMs and the fields): a reason such as
+# "x; waiting on Arch news review: db-01" can no longer be read as the news field or split the failed list.
+summary="ok: ${(j:, :)ok:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}; failed: ${(j:; :)bad:-none}"
 print -r -- "=== $(date '+%F %T') done. $summary"
 # The same outcome for programs: the broker's autopilot reads the failed VM names from THIS line to retry them
 # (broker/autopilot.ts failedVmsFromPatchLog). The summary above is for people: a failure reason may hold ";" and

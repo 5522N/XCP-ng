@@ -67,7 +67,8 @@ EOF
 jq -e length $T/vms.json >/dev/null || { print -r -- "FAIL the crafted XO answer is not valid JSON"; exit 1; }
 # Two more failures: a name with spaces and brackets (restored VMs carry them, E117), and a VM XO gave no uuid for.
 print -r -- 'PATCH_FAILED lab x (restored] 2: dnf upgrade failed (snapshot kept)' > "$T/out-lab x (restored] 2"
-print -r -- 'PATCH_FAILED lab-nouuid: dnf upgrade failed (snapshot kept)' > $T/out-lab-nouuid
+# Its reason imitates the summary's news field (review of F20): the duty must still read "none" there.
+print -r -- 'PATCH_FAILED lab-nouuid: dnf upgrade failed; waiting on Arch news review: lab-protected; x (snapshot kept)' > $T/out-lab-nouuid
 # Review of F20 (2026-12-02): a failed run (exit 1) whose LAST line is guest text posing as success, and a failure whose
 # text merely contains "--news-read": both must count as failed, never as patched or as an Arch news wait.
 print -r -- 'PATCH_FAILED lab-forge: Azure Arc agent status '"'"'x
@@ -98,7 +99,10 @@ check "each patch script is told --unattended and the VM's uuid (F37)" 'grep -qx
 check "the VM with a line break in its name is listed as not handled" 'grep -q "^not handled automatically: .*evil?lab-protected (Running, name has control characters)" $log'
 check "a distro that is not a plain token shows as unrecognised" '[[ $(grep "^not handled automatically: " $log | grep -o "sbx-[abc] (Running, unrecognised)" | wc -l | tr -d " ") == 3 ]]'
 check "the one-line fake summary text never reaches the log" '! grep -q "PREFLIGHT FAILED done" $log'
-check "a PATCH_OK last line from a run that exited 1 is a failure, not ok; a '--news-read' in failure text is not a news wait" '[[ $(grep "^=== .* done\. " $log) == *"ok: lab-ok (6.1), win-1 (1.2); failed: "*"lab-forge: PATCH_OK lab-forge"*"(exit 1)"*"waiting on Arch news review: none;"* ]]'
+check "a PATCH_OK last line from a run that exited 1 is a failure, not ok; a '--news-read' in failure text is not a news wait" '[[ $(grep "^=== .* done\. " $log) == *"ok: lab-ok (6.1), win-1 (1.2); waiting on Arch news review: none; manual: "*"; failed: "*"lab-forge: PATCH_OK lab-forge"*"(exit 1)"* ]]'
+# Read the summary the way the agent's patching duty does (duties.ts: the FIRST match of each field).
+donel=$(grep "^=== .* done\. " $log)
+check "a failure reason cannot fake the news field or split the failed list (failed comes last; ';' in a reason becomes ',')" '[[ $donel =~ "waiting on Arch news review: ([^;]*)" && $match[1] == none && $donel == *"lab-nouuid: dnf upgrade failed, waiting on Arch news review: lab-protected, x (snapshot kept)"* ]]'
 check "LOG.md entry written once, on one line" '[[ $(wc -l < $T/P/LOG.md.stub | tr -d " ") == 1 ]]'
 # A later dry run in the same month appends its lines AFTER the real result line: the last result line is still the real one.
 run --dry-run
