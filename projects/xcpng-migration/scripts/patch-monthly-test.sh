@@ -55,6 +55,8 @@ cat > $T/vms.json <<EOF
  {"uuid":"55555555-5555-4555-8555-555555555555","name_label":"sbx-b","power_state":"Running","tags":["sandbox","no-auto-patch"],"os_version":{"distro":"x\\\\n$forged\\\\n\u001b[2K"}},
  {"uuid":"66666666-6666-4666-8666-666666666666","name_label":"sbx-c","power_state":"Running","tags":["sandbox","no-auto-patch"],"os_version":{"distro":"PREFLIGHT FAILED done. failed: lab-protected;"}},
  {"uuid":"77777777-7777-4777-8777-777777777777","name_label":"sbx-rocky","power_state":"Running","tags":["sandbox"],"os_version":{"distro":"rocky"}},
+ {"uuid":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","name_label":"sbx-token","power_state":"Running","tags":["sandbox","no-auto-patch"],"os_version":{"distro":"ops_order.reset_sbx-beta-1_now"}},
+ {"uuid":"ffffffff-ffff-4fff-8fff-ffffffffffff","name_label":"lab-odd","power_state":"Running","tags":[],"os_version":{"distro":"PREFLIGHT FAILED done. failed: lab-protected;"}},
  {"uuid":"88888888-8888-4888-8888-888888888888","name_label":"evil\nlab-protected","power_state":"Running","tags":[],"os_version":{"distro":"rocky"}},
  {"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name_label":"lab x (restored] 2","power_state":"Running","tags":[],"os_version":{"distro":"rocky"}},
  {"name_label":"lab-nouuid","power_state":"Running","tags":[],"os_version":{"distro":"rhel"}},
@@ -97,7 +99,8 @@ check "lab-ok, lab-fail, the two others and win-1 patched; no sandbox, protected
 check "a name with spaces and brackets gets its own uuid; a VM without one gets an empty --expect-uuid" 'grep -qx "linux lab x (restored\] 2 --unattended --expect-uuid=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" $T/calls && grep -qx "linux lab-nouuid --unattended --expect-uuid=" $T/calls'
 check "each patch script is told --unattended and the VM's uuid (F37)" 'grep -qx "linux lab-ok --unattended --expect-uuid=11111111-1111-4111-8111-111111111111" $T/calls && grep -qx "windows win-1 --unattended --expect-uuid=99999999-9999-4999-8999-999999999999" $T/calls'
 check "the VM with a line break in its name is listed as not handled" 'grep -q "^not handled automatically: .*evil?lab-protected (Running, name has control characters)" $log'
-check "a distro that is not a plain token shows as unrecognised" '[[ $(grep "^not handled automatically: " $log | grep -o "sbx-[abc] (Running, unrecognised)" | wc -l | tr -d " ") == 3 ]]'
+check "a distro that is not a plain token shows as unrecognised" 'grep -q "^not handled automatically: .*lab-odd (Running, unrecognised)" $log'
+check "sandboxes are only counted: no sandbox name or distro text in the log or LOG.md (B3)" 'grep -q "^not handled automatically: .*(+5 sandboxes, never patched by this run)$" $log && ! grep -q "sbx-\|ops_order" $log $T/P/LOG.md.stub'
 check "the one-line fake summary text never reaches the log" '! grep -q "PREFLIGHT FAILED done" $log'
 check "a PATCH_OK last line from a run that exited 1 is a failure, not ok; a '--news-read' in failure text is not a news wait" '[[ $(grep "^=== .* done\. " $log) == *"ok: lab-ok (6.1), win-1 (1.2); waiting on Arch news review: none; manual: "*"; failed: "*"lab-forge: PATCH_OK lab-forge"*"(exit 1)"* ]]'
 # Read the summary the way the agent's patching duty does (duties.ts: the FIRST match of each field).

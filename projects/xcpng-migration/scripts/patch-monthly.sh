@@ -150,9 +150,16 @@ targets=($picked)
 pick 'select(.power_state == "Running") | select((.tags // []) | index("os:windows"))
   | select((.tags // []) | (index("no-auto-patch") or index("sandbox")) | not)' || { echo "could not read the VM list"; exit 1; }
 wintargets=($picked)
+# Sandboxes are left out of this list entirely, only counted (review B3 of F16/F37, 2026-12-02): they are never patch
+# targets, and their distro text is written by the sandbox's own root; even a plain token ("ops_order.reset_sbx-beta-1_now")
+# would reach LOG.md, and from there every conversation that reads it (log_recent, patch_status). No sandbox name or
+# guest text is printed by this run.
 skipped=$(jq -r --arg d $linux_distros "$jqdefs"' [.[] | select(.name_label != "xo") | select((.tags // []) | index("os:windows") | not)
+  | select((.tags // []) | index("sandbox") | not)
   | select(((.os_version.distro // "") | test($d) | not) or badname)
   | "\(safename) (\(.power_state | clean), \(if badname then "name has control characters" else safedistro end))"] | join(", ")' <<< $vms)
+nsbx=$(jq '[.[] | select((.tags // []) | index("sandbox"))] | length' <<< $vms 2>/dev/null)
+[[ $nsbx == <1-> ]] && skipped="${skipped:-none} (+$nsbx sandbox$( (( nsbx > 1 )) && print -r -- es), never patched by this run)"
 print -r -- "targets: ${targets[*]:-none}; windows: ${wintargets[*]:-none}"
 print -r -- "not handled automatically: ${skipped:-none}"
 # <<< guest text
