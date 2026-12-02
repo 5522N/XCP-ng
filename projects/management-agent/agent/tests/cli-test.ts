@@ -15,7 +15,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { block, formatApprovals, formatEntries, formatShow, formatWatch, oneLine } from "../cli.ts";
+import { block, formatApprovals, formatEntries, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -93,11 +93,26 @@ const answer = formatShow({ answer: `All fine.\n${ESCS}done`, submission_id: 4, 
 check("ask: the answer keeps its lines, controls escaped; the submission line is one encoded line",
 	answer.stdout === "All fine.\n\\u001b[1A\\u001b[2K\\u001b[1G\\u0007\\u0008\\u009bdone" && answer.stderr === "[submission 4, done\\u001b[2K]", JSON.stringify(answer));
 
+// F30: the AppleScript that `ui` pipes into osascript. The URL is an AppleScript string literal: every backslash
+// and double quote is escaped (backslash first), so no URL text can end the literal and run as AppleScript.
+check("F30 openLocationScript: an ordinary URL becomes one `open location` line, unchanged inside the quotes",
+	openLocationScript("http://127.0.0.1:8470/login?code=Ab_9-z") === 'open location "http://127.0.0.1:8470/login?code=Ab_9-z"\n',
+	JSON.stringify(openLocationScript("http://127.0.0.1:8470/login?code=Ab_9-z")));
+check("F30 openLocationScript: backslashes and double quotes are escaped, a trailing backslash cannot eat the closing quote",
+	openLocationScript('a\\b"c\\') === 'open location "a\\\\b\\"c\\\\"\n', JSON.stringify(openLocationScript('a\\b"c\\')));
+const breakOut = 'http://203.0.113.5/?q=" & (do shell script "id") & "';
+check("F30 openLocationScript: text built to close the literal and run a command stays inside the one string",
+	openLocationScript(breakOut) === 'open location "http://203.0.113.5/?q=\\" & (do shell script \\"id\\") & \\""\n', JSON.stringify(openLocationScript(breakOut)));
+check("F30 openLocationScript: an escaped quote before the end cannot be un-escaped by a preceding backslash",
+	openLocationScript('\\"') === 'open location "\\\\\\""\n', JSON.stringify(openLocationScript('\\"')));
+
 // ---- 3. the source: every print goes through out()/err() --------------------------------------------
 const src = readFileSync(CLI, "utf8");
 check("source: cli.ts has no console.* call (every print goes through out()/err())", !/\bconsole\./.test(src));
 check("source: stdout and stderr are each written in exactly one place",
 	(src.match(/process\.stdout\.write/g) ?? []).length === 1 && (src.match(/process\.stderr\.write/g) ?? []).length === 1);
+check("source F30: cli.ts starts no /usr/bin/open (it takes the URL, login code included, only as an argument)",
+	!/(execFileSync|execFile|spawnSync|spawn|exec)\(\s*["'`]\/usr\/bin\/open["'`]/.test(src));
 
 // ---- 4. end to end: cli.ts as a program, Keychain and network stubbed ---------------------------------
 const tmp = mkdtempSync(join(tmpdir(), "cli-test-"));
@@ -107,10 +122,15 @@ import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { writeSync } from "node:fs";
 // Replace execFileSync before cli.ts is evaluated: the Keychain read returns a dummy token and is reported;
-// anything else (open, a real security call) is refused.
-cp.execFileSync = (file, args) => {
-	// H06: the ui command opens the console with /usr/bin/open: recorded, never run.
-	if (file === "/usr/bin/open") { writeSync(2, "STUB open " + JSON.stringify(args) + "\\n"); return ""; }
+// anything else (/usr/bin/open, a real security call) is refused.
+cp.execFileSync = (file, args, opts) => {
+	// H06/F30: the ui command opens the console with osascript, the URL on its stdin: argv and stdin are recorded
+	// separately (so the test can tell which one carried the code), never run.
+	if (file === "/usr/bin/osascript") {
+		writeSync(2, "STUB osascript argv " + JSON.stringify(args) + "\\n");
+		writeSync(2, "STUB osascript stdin " + JSON.stringify(String(opts?.input ?? "")) + "\\n");
+		return "";
+	}
 	if (file === "/usr/bin/security") {
 		writeSync(2, "STUB keychain-read\\n");
 		if (process.env.CLI_TEST_KEYCHAIN === "fail") throw new Error("stub: The specified item could not be found in the keychain.");
@@ -187,13 +207,27 @@ try {
 	// H06: `ui` opens the browser only on a path of the agent's own origin: the server-supplied url must start with "/"
 	// and not "//". A value such as "@203.0.113.5/" would turn ${URL_BASE}${j.url} into a URL whose host is another site.
 	const uiReply = (url: unknown) => ({ status: 200, body: JSON.stringify({ code: "c", expires_in_s: 120, ...(url === undefined ? {} : { url }) }) });
+	// The stub's two record lines: what osascript got as argv, and what it got on stdin.
+	const stubLines = (s: string, kind: "argv" | "stdin") => s.split("\n").filter((l) => l.startsWith(`STUB osascript ${kind} `)).map((l) => l.slice(`STUB osascript ${kind} `.length));
 	const uiOk = run(["ui"], uiReply("/login?code=abc"));
 	check("e2e H06: ui opens the console path the agent sent, on the agent's own origin",
-		uiOk.code === 0 && uiOk.stderr.includes('STUB open ["http://agent.invalid:8470/login?code=abc"]'), JSON.stringify(uiOk));
+		uiOk.code === 0 && stubLines(uiOk.stderr, "stdin").join("|") === JSON.stringify('open location "http://agent.invalid:8470/login?code=abc"\n'), JSON.stringify(uiOk));
+	// F30: the one-time code must not be on any command line (ps shows argv to every local account).
+	check("e2e F30: osascript is started once, with exactly [\"-\"] as its arguments (the script comes on stdin)",
+		stubLines(uiOk.stderr, "argv").join("|") === JSON.stringify(["-"]), JSON.stringify(uiOk.stderr));
+	check("e2e F30: the login code appears only in osascript's stdin, never in its argv, and /usr/bin/open is not used",
+		!stubLines(uiOk.stderr, "argv").some((a) => a.includes("code=") || a.includes("abc")) && stubLines(uiOk.stderr, "stdin").some((s) => s.includes("code=abc"))
+		&& !uiOk.stderr.includes("/usr/bin/open"), JSON.stringify(uiOk.stderr));
+	// The URL's own characters are escaped for the AppleScript literal on the real path too: in the query the WHATWG
+	// serialisation keeps a backslash and percent-encodes a double quote.
+	const uiEsc = run(["ui"], uiReply('/login?code=a\\b"c'));
+	check("e2e F30: a backslash in the console URL reaches osascript escaped, a double quote percent-encoded",
+		uiEsc.code === 0 && stubLines(uiEsc.stderr, "stdin").join("|") === JSON.stringify('open location "http://agent.invalid:8470/login?code=a\\\\b%22c"\n')
+		&& stubLines(uiEsc.stderr, "argv").join("|") === JSON.stringify(["-"]), JSON.stringify(uiEsc));
 	for (const bad of ["@203.0.113.5/", "//203.0.113.5/x", ".example.org/", "login?code=abc", 42, undefined]) {
 		const x = run(["ui"], uiReply(bad));
 		check(`e2e H06: ui refuses the url ${JSON.stringify(bad)} (no browser opened, exit 1, one line)`,
-			x.code === 1 && !x.stderr.includes("STUB open") && errLines(x.stderr).length === 1, JSON.stringify(x));
+			x.code === 1 && !x.stderr.includes("STUB osascript") && !x.stderr.includes("/usr/bin/open") && errLines(x.stderr).length === 1, JSON.stringify(x));
 	}
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 

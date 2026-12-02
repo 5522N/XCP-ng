@@ -121,6 +121,15 @@ function valid(what: string, v: string | undefined, re: RegExp, hint: string): s
 const convName = (v: string | undefined) => valid("conversation name", v, CONV_RE, "lower-case letters, digits and dashes, up to 41");
 const count = (what: string, v: string | undefined) => valid(what, v, COUNT_RE, "a whole number");
 const show = (j: any) => { const f = formatShow(j); out(f.stdout); if (f.stderr !== undefined) err(f.stderr); };
+/** `ui`: the AppleScript that opens `href` in the default browser, for osascript to read on its STANDARD INPUT.
+ *  F30: the console URL carries the one-time login code, so it must stay off every command line: any local
+ *  account can read argv with ps, and whoever spends the code first gets a 30-day session. /usr/bin/open takes
+ *  the URL only as an argument; osascript is given just "-" and reads this script from a pipe instead.
+ *  The URL sits inside an AppleScript string literal, so its backslashes and double quotes are escaped (backslash
+ *  first, in the same pass): a bare quote would end the literal and the rest of the URL would run as AppleScript.
+ *  The href is the WHATWG serialisation (no tab, CR or LF; other controls percent-encoded), so these two are
+ *  the only characters that can leave the literal. Pure: the unit test checks the exact text. */
+export const openLocationScript = (href: string) => `open location "${href.replace(/[\\"]/g, (c) => `\\${c}`)}"\n`;
 
 async function main(args: string[]) {
 	const cmd = args.shift();
@@ -130,8 +139,9 @@ async function main(args: string[]) {
 		const conv = convName(opt("conv", "ops")), wait = Number(count("--wait", opt("wait", "300"))), id = opt("id");
 		show(await call("POST", `/api/conversations/${conv}/messages`, { text: args.join(" "), wait_s: wait, ...(id ? { request_id: id } : {}) }));
 	} else if (cmd === "ui") {
-		// Ask for a one-time login code (valid 2 min) and open the console in the default browser. The code
-		// is put on the `open` command line briefly; it is single-use and expires, unlike the API token.
+		// Ask for a one-time login code (valid 2 min) and open the console in the default browser. F30: the code
+		// never goes on a command line (single use does not help when another local user reads it from ps and
+		// spends it first): osascript reads the URL on stdin (openLocationScript above).
 		const j = await call("POST", "/api/ui/login-code");
 		// H06: the path comes from the server and is appended to URL_BASE, so only a path of the agent's own origin is
 		// opened: it must start with "/" and not "//", and the joined URL must still have URL_BASE's origin. A value such
@@ -141,9 +151,10 @@ async function main(args: string[]) {
 		let sameOrigin = false;
 		try { sameOrigin = target !== undefined && new URL(target).origin === new URL(URL_BASE).origin; } catch { sameOrigin = false; }
 		if (!sameOrigin) { err(oneLine(`the agent sent a console address that is not a path on ${URL_BASE} (${String(j.url).slice(0, 80)}); nothing was opened`)); process.exit(1); }
-		// REVIEW-5: open gets the very string whose origin was checked (the WHATWG serialisation), not the raw join:
-		// open's own URL parser treats backslashes, tabs and line breaks differently.
-		execFileSync("/usr/bin/open", [new URL(target!).href]);
+		// REVIEW-5: the browser gets the very string whose origin was checked (the WHATWG serialisation), not the raw
+		// join: another URL parser treats backslashes, tabs and line breaks differently. F30: osascript's only argument
+		// is "-" (read the script from stdin); the URL, code included, travels in the script on the pipe.
+		execFileSync("/usr/bin/osascript", ["-"], { input: openLocationScript(new URL(target!).href) });
 		out(oneLine(`opened ${URL_BASE}/ in the browser (one-time code, valid ${j.expires_in_s} s)`));
 	} else if (cmd === "sub") {
 		const id = valid("submission id", args.shift(), SUBMISSION_RE, "digits"), wait = count("--wait", opt("wait", "0"));
