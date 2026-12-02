@@ -78,8 +78,8 @@ read_dom0_cert() {
            'openssl x509 -in /etc/xensource/xapi-ssl.pem') || { echo "FAILED: could not read dom0's certificate over SSH; nothing changed"; return 1; }
   cur_pin=$(print -r -- "$cert" | dom0_pin_of_pem) || { echo "FAILED: what dom0 returned is not a certificate; nothing changed"; return 1; }
   dom0_pin_matches "$cur_pin" || { echo "FAILED: dom0's certificate key is not the one pinned in SITE_DOM0_PIN (re-read the pin as site.conf.example says if dom0's certificate changed on purpose); nothing changed"; return 1; }
-  if print -r -- "$cert" | openssl x509 -noout -text 2>/dev/null | grep -qE 'CA:TRUE|Certificate Sign'; then
-    echo "FAILED: dom0's certificate could act as a CA (CA:TRUE or Certificate Sign); it is not given to xo-server as a trust anchor; nothing changed"; return 1
+  if print -r -- "$cert" | openssl x509 -noout -text 2>/dev/null | grep -qE 'CA:TRUE|Certificate Sign|SSL CA'; then
+    echo "FAILED: dom0's certificate could act as a CA (CA:TRUE, Certificate Sign or Netscape SSL CA); it is not given to xo-server as a trust anchor; nothing changed"; return 1
   fi
   return 0
 }

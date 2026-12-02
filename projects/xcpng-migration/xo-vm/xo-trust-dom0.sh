@@ -53,7 +53,8 @@ running_has_env() {
   tr '\0' '\n' < /proc/$pid/environ 2>/dev/null | grep -qxF -- "$ENVLINE"
 }
 # is_ca <cert file>: status 0 when the certificate could act as a certificate authority: basicConstraints CA:TRUE or
-# keyUsage "Certificate Sign" (review note n1, 2026-12-02). NODE_EXTRA_CA_CERTS adds the file to the trust store
+# keyUsage "Certificate Sign" (review note n1, 2026-12-02), or the legacy Netscape Cert Type "SSL CA" (re-review,
+# 2026-12-02: some TLS stacks still honour it). NODE_EXTRA_CA_CERTS adds the file to the trust store
 # for EVERY TLS connection xo-server makes (plugins, updates, remotes), so only a plain end-entity certificate is
 # accepted: one that cannot vouch for any other certificate. dom0's own certificate has neither extension. Read
 # from the text form, which every openssl prints the same way; unreadable counts as a CA (fail closed).
@@ -61,6 +62,7 @@ is_ca() {
   local txt; txt=$(openssl x509 -in "$1" -noout -text 2>/dev/null) || return 0
   grep -q 'CA:TRUE' <<< "$txt" && return 0
   grep -q 'Certificate Sign' <<< "$txt" && return 0
+  grep -q 'SSL CA' <<< "$txt" && return 0
   return 1
 }
 dropin_ok() { [[ -f $DROPIN ]] && grep -qxF -- "Environment=$ENVLINE" "$DROPIN"; }
@@ -72,7 +74,7 @@ case $mode in
     pins=${2:?pins}
     if [[ ! -s $CA ]]; then echo "TRUST_MISSING no $CA"
     elif ! pin_in "$(pin_of $CA)" "$pins"; then echo "TRUST_MISSING $CA is not the certificate pinned in SITE_DOM0_PIN"
-    elif is_ca $CA; then echo "TRUST_MISSING $CA is a CA certificate (CA:TRUE or Certificate Sign): it is replaced"
+    elif is_ca $CA; then echo "TRUST_MISSING $CA is a CA certificate (CA:TRUE, Certificate Sign or SSL CA): it is replaced"
     elif ! dropin_ok; then echo "TRUST_MISSING the systemd drop-in $DROPIN is missing or changed"
     elif ! running_has_env; then echo "TRUST_MISSING the running xo-server was started without $ENVLINE"
     else echo TRUST_OK; echo "HOLD $(hold)"; exit 0
@@ -91,7 +93,7 @@ case $mode in
     n=$(grep -c -- '-----BEGIN ' "$new"); c=$(grep -c -- '-----BEGIN CERTIFICATE-----' "$new")
     [[ $n == 1 && $c == 1 ]] || { rm -f -- "$new"; echo "FAILED want exactly one PEM certificate"; exit 1; }
     pin_in "$(pin_of "$new")" "$pins" || { rm -f -- "$new"; echo "FAILED the certificate's key is not the one pinned in SITE_DOM0_PIN"; exit 1; }
-    is_ca "$new" && { rm -f -- "$new"; echo "FAILED the certificate could act as a CA (basicConstraints CA:TRUE or keyUsage Certificate Sign); it is not trusted for xo-server"; exit 1; }
+    is_ca "$new" && { rm -f -- "$new"; echo "FAILED the certificate could act as a CA (basicConstraints CA:TRUE, keyUsage Certificate Sign or Netscape SSL CA); it is not trusted for xo-server"; exit 1; }
     openssl x509 -in "$new" -noout -checkip "$addr" 2>/dev/null | grep -q 'does match' ||
       { rm -f -- "$new"; echo "FAILED the certificate does not name $addr (no IP SAN): XO could not verify it by address, and fixing that is a change on dom0 that this script does not make"; exit 1; }
     # Proof, as the service user, with the exact mechanism xo-server will use: a handshake with verification ON. Only

@@ -37,7 +37,7 @@ for f in xo-rotate.mjs xo-trust-dom0.sh; do command cp $src/../xo-vm/$f $P/xo-vm
 # dom0's own, they carry only a subjectAltName (no CA:TRUE, no keyUsage); a third one, made with openssl's default
 # extensions (basicConstraints CA:TRUE), stands for a certificate that could act as a CA (review note n1).
 OSSL=openssl
-printf '[r]\ndistinguished_name=d\n[d]\n[leaf]\nsubjectAltName=IP:192.0.2.7\n' > $T/leaf.cnf
+printf '[r]\ndistinguished_name=d\n[d]\n[leaf]\nsubjectAltName=IP:192.0.2.7\n[nsca]\nsubjectAltName=IP:192.0.2.7\nnsCertType=sslCA\n' > $T/leaf.cnf
 for who in dom0 other; do
   $OSSL req -x509 -newkey rsa:2048 -nodes -keyout $T/$who.key -out $T/$who.pem -days 2 -subj "/CN=$who" \
     -config $T/leaf.cnf -extensions leaf >/dev/null 2>&1 || { print -u2 "cannot make a test certificate with openssl"; exit 1; }
@@ -45,7 +45,13 @@ done
 $OSSL req -x509 -newkey rsa:2048 -nodes -keyout $T/ca.key -out $T/ca.pem -days 2 -subj "/CN=ca" >/dev/null 2>&1 &&
   $OSSL x509 -in $T/ca.pem -noout -text | grep -q 'CA:TRUE' || { print -u2 "cannot make a CA test certificate"; exit 1; }
 pin_of() { $OSSL x509 -in $1 -noout -pubkey | $OSSL pkey -pubin -outform DER | $OSSL dgst -sha256 -binary | $OSSL base64 -A; }
+# A leaf whose only CA marking is the legacy Netscape Cert Type "SSL CA" (re-review hardening 2).
+$OSSL req -x509 -newkey rsa:2048 -nodes -keyout $T/nsca.key -out $T/nsca.pem -days 2 -subj "/CN=nsca" \
+  -config $T/leaf.cnf -extensions nsca >/dev/null 2>&1 &&
+  $OSSL x509 -in $T/nsca.pem -noout -text | grep -q 'SSL CA' && ! $OSSL x509 -in $T/nsca.pem -noout -text | grep -qE 'CA:TRUE|Certificate Sign' ||
+  { print -u2 "cannot make a Netscape SSL CA test certificate"; exit 1; }
 PIN="sha256//$(pin_of $T/dom0.pem)"; OTHER="sha256//$(pin_of $T/other.pem)"; CAPIN="sha256//$(pin_of $T/ca.pem)"
+NSPIN="sha256//$(pin_of $T/nsca.pem)"
 write_conf() {   # write_conf [extra line]
   print -r -- "SITE_HOST_NAME=host-01
 SITE_DOM0=192.0.2.7
@@ -310,6 +316,15 @@ reset true connected
 out=$(FAKE_DOM0_CERT=$T/ca.pem zsh $P/scripts/xo-dom0-trust.sh ensure 2>&1); rc=$?
 t "ensure (n1): a dom0 certificate that could act as a CA is refused before install" \
   '(( rc == 1 )) && [[ $out == *"act as a CA"* && $(calls) != *"ssh xo install"* ]]'
+write_conf "SITE_DOM0_PIN=$NSPIN"
+reset true connected
+out=$(FAKE_DOM0_CERT=$T/nsca.pem zsh $P/scripts/xo-dom0-trust.sh ensure 2>&1); rc=$?
+t "ensure (re-review): a Netscape 'SSL CA' certificate is refused before install" \
+  '(( rc == 1 )) && [[ $out == *"act as a CA"* && $(calls) != *"ssh xo install"* ]]'
+# The XO-side is_ca, taken from xo-trust-dom0.sh itself and run in bash against each test certificate.
+isca() { bash -c "$(sed -n '/^is_ca() {/,/^}/p' $P/xo-vm/xo-trust-dom0.sh)"$'\n'"is_ca $1"; }
+t "xo-trust-dom0.sh is_ca: CA:TRUE, SSL CA refused; dom0-like leaf accepted" \
+  'isca $T/ca.pem && isca $T/nsca.pem && ! isca $T/dom0.pem'
 write_conf "SITE_DOM0_PIN=$PIN"
 reset true connected; touch $FAKE_DIR/trusted; print -r -- "$PIN" > $FAKE_DIR/installed-pin
 write_conf "SITE_DOM0_PIN=$PIN;$OTHER"
