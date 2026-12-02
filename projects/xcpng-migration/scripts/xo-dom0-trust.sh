@@ -30,6 +30,9 @@
 # A failure after c leaves the entry DISABLED (XO shows the host offline, the VMs are not affected): run `ensure` again
 # once the cause is fixed. Nothing here sends dom0's root password: XO already holds it; this only makes XO check
 # dom0 before it uses it.
+# Fails closed when dom0 cannot be reached verified (review note n4): an entry that verifies but is enabled and not
+# connected is reconnected in step e, and if that fails `ensure` exits 1. xo-setup.sh (token renewal) and
+# rotate-credential.sh run `ensure` first, so they then stop before making a token or changing a password.
 # Needs: SITE_DOM0_PIN in site.conf; the admin key ~/.ssh/vmh000_xcpng_ed25519 for root@dom0 (only when the
 # certificate must be installed) and xoadmin@xo (passwordless sudo); dom0's and XO's host keys in known_hosts.
 # Nothing secret is printed: credentials for XO travel as JSON on stdin (jq builds it from the environment).
@@ -66,8 +69,35 @@ load_auth() {
   else secret_load XO_AGENT_TOKEN || exit 1; fi
 }
 
+# read_dom0_cert: dom0's certificate (public; `openssl x509` prints the certificate block only, no private key leaves
+# dom0), read over SSH with dom0's host key checked; -n keeps ssh off this script's stdin. Sets cert and cur_pin, and
+# refuses (status 1, message) unless its key is one of the pinned ones and it cannot act as a CA (review note n1:
+# xo-trust-dom0.sh refuses that too; this stops earlier, before anything is sent to the XO VM).
+read_dom0_cert() {
+  cert=$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -i $K root@$SITE_DOM0 \
+           'openssl x509 -in /etc/xensource/xapi-ssl.pem') || { echo "FAILED: could not read dom0's certificate over SSH; nothing changed"; return 1; }
+  cur_pin=$(print -r -- "$cert" | dom0_pin_of_pem) || { echo "FAILED: what dom0 returned is not a certificate; nothing changed"; return 1; }
+  dom0_pin_matches "$cur_pin" || { echo "FAILED: dom0's certificate key is not the one pinned in SITE_DOM0_PIN (re-read the pin as site.conf.example says if dom0's certificate changed on purpose); nothing changed"; return 1; }
+  if print -r -- "$cert" | openssl x509 -noout -text 2>/dev/null | grep -qE 'CA:TRUE|Certificate Sign'; then
+    echo "FAILED: dom0's certificate could act as a CA (CA:TRUE or Certificate Sign); it is not given to xo-server as a trust anchor; nothing changed"; return 1
+  fi
+  return 0
+}
+
+# Which pin XO's installed certificate must match (review note n2). With ONE pin, that pin names dom0's current
+# certificate and the XO VM is checked against it alone: no dom0 access (a token renewal stays dom0-free). With
+# SEVERAL pins ("old;new", only while dom0's certificate is being replaced), either value would match XO's file, so
+# a file holding the OLD certificate would pass while dom0 already shows the new one: then dom0's current
+# certificate is read over SSH and XO must hold exactly that one.
+want_pin=$DOM0_PIN cert='' cur_pin=''
+if [[ $DOM0_PIN == *';'* ]]; then
+  read_dom0_cert || exit 1
+  want_pin=$cur_pin
+  print -r -- "SITE_DOM0_PIN holds several pins: checking XO against dom0's CURRENT certificate"
+fi
+
 # 1. Trust on the XO VM (read-only check).
-trust=$(xo_side check "$DOM0_PIN"); trust_rc=$?
+trust=$(xo_side check "$want_pin"); trust_rc=$?
 hold=${${(M)${(f)trust}:#HOLD *}#HOLD }
 trust_line=${${(f)trust}[1]:-}
 case $mode in
@@ -75,10 +105,13 @@ case $mode in
     print -r -- "xo-server trust: ${trust_line:-no answer from the XO VM}"
     # The entry, read through the REST API with the agent token (xo-api.sh is pinned to XO's key, F1).
     flag=$(zsh $here/xo-api.sh 'servers?fields=host,allowUnauthorized,status' 2>/dev/null |
-             jq -r --arg h "$SITE_DOM0" '.[] | select(.host == $h) | "\(.allowUnauthorized // false) \(.status)"' 2>/dev/null)
+             jq -r --arg h "$SITE_DOM0" '.[] | select(.host == $h) |
+                 "\(if has("allowUnauthorized") then (.allowUnauthorized | tostring) else "absent" end) \(.status)"' 2>/dev/null)
     case $flag in
       "false "*) print -r -- "XO server entry: verifies dom0's certificate (${flag#* })"; entry_ok=1 ;;
       "true "*)  print -r -- "XO server entry: DOES NOT verify dom0's certificate (allowUnauthorized true; ${flag#* })"; entry_ok=0 ;;
+      # Review O2: a missing field is UNKNOWN (XO's model always gives a boolean), never taken as "verifies".
+      "absent "*) print -r -- "XO server entry: allowUnauthorized not in XO's answer: unknown, treated as NOT verifying (${flag#* })"; entry_ok=0 ;;
       *)         print -r -- "XO server entry: not found or no answer"; entry_ok=0 ;;
     esac
     (( trust_rc == 0 && entry_ok )) && exit 0 || exit 1 ;;
@@ -92,13 +125,9 @@ if (( trust_rc == 0 )); then
   print -r -- "xo-server already trusts dom0's pinned certificate"
 elif (( trust_rc == 3 )); then
   print -r -- "xo-server: ${trust_line#TRUST_MISSING }: installing dom0's certificate"
-  # b. dom0's certificate (public; no private key leaves dom0: `openssl x509` prints the certificate block only),
-  # read over SSH with dom0's host key checked; -n keeps ssh off this script's stdin.
-  cert=$(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -i $K root@$SITE_DOM0 \
-           'openssl x509 -in /etc/xensource/xapi-ssl.pem') || { echo "FAILED: could not read dom0's certificate over SSH; nothing changed"; exit 1; }
-  pin=$(print -r -- "$cert" | dom0_pin_of_pem) || { echo "FAILED: what dom0 returned is not a certificate; nothing changed"; exit 1; }
-  dom0_pin_matches "$pin" || { echo "FAILED: dom0's certificate key is not the one pinned in SITE_DOM0_PIN (re-read the pin as site.conf.example says if dom0's certificate changed on purpose); nothing changed"; exit 1; }
-  res=$(xo_side install "$SITE_DOM0" "$DOM0_PIN" "$(print -r -- "$cert" | base64 | tr -d '\n')")
+  # b. dom0's certificate over host-key-checked SSH (read_dom0_cert, above; already read when there are two pins).
+  [[ -n $cert ]] || read_dom0_cert || exit 1
+  res=$(xo_side install "$SITE_DOM0" "$cur_pin" "$(print -r -- "$cert" | base64 | tr -d '\n')")
   [[ $res == INSTALLED ]] || { echo "FAILED: installing dom0's certificate on the XO VM: ${res:-no answer}; xo-server and its entry unchanged"; exit 1; }
   print -r -- "installed dom0's certificate for xo-server (not yet active)"
   restart_needed=1

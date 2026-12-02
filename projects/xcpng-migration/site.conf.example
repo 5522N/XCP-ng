@@ -32,6 +32,10 @@ SITE_DOM0=192.0.2.7
 #     openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl enc -base64 -A
 # and write "sha256//" before the result. Take it again whenever dom0's certificate changes (a reinstall, or a
 # certificate replaced on dom0): until then those scripts stop with curl status 90 and XO's trust check refuses.
+# Replacing dom0's certificate (review note n2): 1. set SITE_DOM0_PIN to "<old>;<new>"; 2. replace the certificate on
+# dom0; 3. run scripts/xo-dom0-trust.sh ensure: with two pins it reads dom0's CURRENT certificate over SSH and makes
+# XO trust exactly that one (restarting xo-server once); 4. set SITE_DOM0_PIN to "<new>" alone. Until step 3 XO cannot
+# connect to dom0 (it verifies, so it fails closed rather than sending root's password).
 # The value below is a placeholder of the right shape that matches no key.
 SITE_DOM0_PIN=sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 # The Xen Orchestra VM ("xo").
