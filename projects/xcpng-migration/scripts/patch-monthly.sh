@@ -163,24 +163,27 @@ ok=() bad=() news=() badvms=()
 for vm in $targets; do
   stop_if_told $vm
   print -r -- "--- $(date +%T) $vm"
-  out=$(zsh $here/patch-linux.sh $vm --unattended --expect-uuid=${uuidof[$vm]-} 2>&1); print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
+  out=$(zsh $here/patch-linux.sh $vm --unattended --expect-uuid=${uuidof[$vm]-} 2>&1); prc=$?; print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
   # The script's output is guest text (dnf messages, uname -r, unit names): it is copied indented by two spaces (so no
   # line of it can pass for one of this run's own lines) and with control characters shown as "?" (a carriage return or
   # an escape sequence must not rewrite what a terminal shows of the log; F20, 2026-12-02). The last line likewise.
   last=${out##*$'\n'}; last=${last//[[:cntrl:]]/?}
-  case $last in
-    PATCH_OK*) ok+="$vm (${last##* })" ;;
-    *--news-read*) news+=$vm ;;
-    *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm ;;
-  esac
+  # A VM counts as patched only when the script EXITED 0 and its last line is PATCH_OK (review of F20, 2026-12-02; as
+  # plans.ts does for a broker job): the last line alone could be guest text. The Arch news stop is recognised only by
+  # the script's exact wording, so guest text that merely contains "--news-read" is a failure, not a news wait.
+  newsline="PATCH_FAILED $vm: read the news above (and do any manual step) then re-run with --news-read"
+  if (( prc == 0 )) && [[ $last == "PATCH_OK $vm "* ]]; then ok+="$vm (${last##* })"
+  elif (( prc == 1 )) && [[ $last == $newsline ]]; then news+=$vm
+  else bad+="$vm: ${last#PATCH_FAILED $vm: }$( (( prc == 0 )) || [[ $last == PATCH_FAILED* ]] || print -r -- " (exit $prc)")"; badvms+=$vm; fi
 done
 
 for vm in $wintargets; do
   stop_if_told "$vm (windows)"
   print -r -- "--- $(date +%T) $vm (windows)"
-  out=$(zsh $here/patch-windows.sh $vm --unattended --expect-uuid=${uuidof[$vm]-} 2>&1); print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
+  out=$(zsh $here/patch-windows.sh $vm --unattended --expect-uuid=${uuidof[$vm]-} 2>&1); prc=$?; print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
   last=${out##*$'\n'}; last=${last//[[:cntrl:]]/?}
-  case $last in PATCH_OK*) ok+="$vm (${last##* })" ;; *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm ;; esac
+  if (( prc == 0 )) && [[ $last == "PATCH_OK $vm "* ]]; then ok+="$vm (${last##* })"   # exit 0 AND PATCH_OK, as above
+  else bad+="$vm: ${last#PATCH_FAILED $vm: }$( (( prc == 0 )) || [[ $last == PATCH_FAILED* ]] || print -r -- " (exit $prc)")"; badvms+=$vm; fi
 done
 
 summary="ok: ${(j:, :)ok:-none}; failed: ${(j:; :)bad:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}"

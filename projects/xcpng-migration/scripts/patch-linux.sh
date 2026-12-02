@@ -64,8 +64,11 @@ for a in "$@"; do case $a in --news-read) newsread=1 ;; --keep-snapshot) keep=1 
 K=~/.ssh/vmh000_xcpng_ed25519
 # print -r, never echo: the text can hold guest output (uname -r, unit names), and echo would turn a literal "\n" in it
 # into a line break, so a guest could write this run's last line itself (F20, 2026-12-02).
-log() { print -r -- "$(date +%T) $vmname: $*"; }
-die() { print -r -- "PATCH_FAILED $vmname: $*"; exit 1; }
+# Each message is ONE line (review of F20, 2026-12-02): it can hold guest text with real line breaks (/etc/os-release's
+# ID, several "Agent Status" lines, update titles), and patch-monthly.sh reads this script's LAST line, so a break let a
+# guest end a failed run on a line of its own choosing ("PATCH_OK …"). Control characters, line breaks included, become "?".
+log() { local m="$*"; print -r -- "$(date +%T) $vmname: ${m//[[:cntrl:]]/?}"; }
+die() { local m="$*"; print -r -- "PATCH_FAILED $vmname: ${m//[[:cntrl:]]/?}"; exit 1; }
 xo() { zsh $here/xo-api.sh "$@"; }
 
 # All VMs are listed and the name is matched by jq alone: put raw into the URL filter, a name with spaces, brackets or
@@ -272,4 +275,5 @@ log "after: kernel $(S 'uname -r')$( ((arc)) && print -r -- ", Arc $st")"
 
 if (( keep )); then log "snapshot kept on request: $snapid"
 else xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && log "snapshot deleted" || log "WARNING: could not delete snapshot $snapid"; fi
-print -r -- "PATCH_OK $vmname $uuid kernel $(S 'uname -r')"
+kfinal=$(S 'uname -r')
+print -r -- "PATCH_OK $vmname $uuid kernel ${kfinal//[[:cntrl:]]/?}"

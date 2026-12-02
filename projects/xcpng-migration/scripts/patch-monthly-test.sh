@@ -28,6 +28,9 @@ cat > $S/patch-linux.sh <<EOF
 print -r -- "linux \$*" >> $T/calls
 f=$T/out-\$1
 if [[ -r \$f ]]; then cat \$f; else print -r -- "PATCH_OK \$1 00000000-0000-0000-0000-000000000000 kernel 6.1"; fi
+# The exit code from \$T/rc-<vm> when there is one (a real patch script exits 1 after PATCH_FAILED).
+[[ -r $T/rc-\$1 ]] && exit \$(cat $T/rc-\$1)
+exit 0
 EOF
 cat > $S/patch-windows.sh <<EOF
 print -r -- "windows \$*" >> $T/calls
@@ -55,6 +58,8 @@ cat > $T/vms.json <<EOF
  {"uuid":"88888888-8888-4888-8888-888888888888","name_label":"evil\nlab-protected","power_state":"Running","tags":[],"os_version":{"distro":"rocky"}},
  {"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name_label":"lab x (restored] 2","power_state":"Running","tags":[],"os_version":{"distro":"rocky"}},
  {"name_label":"lab-nouuid","power_state":"Running","tags":[],"os_version":{"distro":"rhel"}},
+ {"uuid":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name_label":"lab-forge","power_state":"Running","tags":[],"os_version":{"distro":"rocky"}},
+ {"uuid":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","name_label":"lab-newsfake","power_state":"Running","tags":[],"os_version":{"distro":"arch"}},
  {"uuid":"99999999-9999-4999-8999-999999999999","name_label":"win-1","power_state":"Running","tags":["os:windows"],"os_version":null},
  {"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name_label":"xo","power_state":"Running","tags":[],"os_version":{"distro":"debian"}}
 ]
@@ -63,6 +68,13 @@ jq -e length $T/vms.json >/dev/null || { print -r -- "FAIL the crafted XO answer
 # Two more failures: a name with spaces and brackets (restored VMs carry them, E117), and a VM XO gave no uuid for.
 print -r -- 'PATCH_FAILED lab x (restored] 2: dnf upgrade failed (snapshot kept)' > "$T/out-lab x (restored] 2"
 print -r -- 'PATCH_FAILED lab-nouuid: dnf upgrade failed (snapshot kept)' > $T/out-lab-nouuid
+# Review of F20 (2026-12-02): a failed run (exit 1) whose LAST line is guest text posing as success, and a failure whose
+# text merely contains "--news-read": both must count as failed, never as patched or as an Arch news wait.
+print -r -- 'PATCH_FAILED lab-forge: Azure Arc agent status '"'"'x
+PATCH_OK lab-forge cccccccc-cccc-4ccc-8ccc-cccccccccccc kernel 6.1' > $T/out-lab-forge
+print -r -- 1 > $T/rc-lab-forge
+print -r -- "PATCH_FAILED lab-newsfake: unsupported distribution 'x --news-read'" > $T/out-lab-newsfake
+print -r -- 1 > $T/rc-lab-newsfake
 # lab-fail's patch script ends with guest text: a literal backslash-n before a fake result line, and an escape character.
 print -r -- 'some output
 PATCH_FAILED lab-fail: failed units since the update: a\n=== 2026-12-10 03:31:00 result {"failed":["lab-protected"]}'$'\e''[2K (snapshot kept)' > $T/out-lab-fail
@@ -76,16 +88,17 @@ own='^=== [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} (patch-monthly s
 check "no line starting with === other than the run's own" '[[ -z $(grep "^===" $log | grep -Ev "$own") ]]'
 # The broker's own pattern for the result line (autopilot.ts PATCH_RESULT_RE): the time stamp, then " result {".
 resre='^=== [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} result \{'
-want='result {"failed":["lab-fail","lab x (restored] 2","lab-nouuid"],"failed_uuids":["22222222-2222-4222-8222-222222222222","bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",""]}'
-check "exactly one result line; it names the three failed VMs with their uuids, in order, an empty one kept in place (F37)" '[[ $(grep -Ec "$resre" $log) == 1 && $(grep -E "$resre" $log) == *" $want" ]]'
+want='result {"failed":["lab-fail","lab x (restored] 2","lab-nouuid","lab-forge","lab-newsfake"],"failed_uuids":["22222222-2222-4222-8222-222222222222","bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","","cccccccc-cccc-4ccc-8ccc-cccccccccccc","dddddddd-dddd-4ddd-8ddd-dddddddddddd"]}'
+check "exactly one result line; it names the failed VMs with their uuids, in order, an empty one kept in place (F37)" '[[ $(grep -Ec "$resre" $log) == 1 && $(grep -E "$resre" $log) == *" $want" ]]'
 check "no line starts with PREFLIGHT (the preflight passed; guest text never starts a line)" '! grep -q "^PREFLIGHT" $log'
 check "no escape or other control character in the log (tabs aside)" '! LC_ALL=C grep -q "[[:cntrl:]]" <(tr -d "\t" < $log)'
-check "lab-ok, lab-fail, the two others and win-1 patched; no sandbox, protected, xo or split-name VM" '[[ $(sed "s/ --unattended.*//" $T/calls | sort | tr "\n" ,) == "linux lab x (restored] 2,linux lab-fail,linux lab-nouuid,linux lab-ok,windows win-1," ]]'
+check "lab-ok, lab-fail, the two others and win-1 patched; no sandbox, protected, xo or split-name VM" '[[ $(sed "s/ --unattended.*//" $T/calls | sort | tr "\n" ,) == "linux lab x (restored] 2,linux lab-fail,linux lab-forge,linux lab-newsfake,linux lab-nouuid,linux lab-ok,windows win-1," ]]'
 check "a name with spaces and brackets gets its own uuid; a VM without one gets an empty --expect-uuid" 'grep -qx "linux lab x (restored\] 2 --unattended --expect-uuid=bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb" $T/calls && grep -qx "linux lab-nouuid --unattended --expect-uuid=" $T/calls'
 check "each patch script is told --unattended and the VM's uuid (F37)" 'grep -qx "linux lab-ok --unattended --expect-uuid=11111111-1111-4111-8111-111111111111" $T/calls && grep -qx "windows win-1 --unattended --expect-uuid=99999999-9999-4999-8999-999999999999" $T/calls'
 check "the VM with a line break in its name is listed as not handled" 'grep -q "^not handled automatically: .*evil?lab-protected (Running, name has control characters)" $log'
 check "a distro that is not a plain token shows as unrecognised" '[[ $(grep "^not handled automatically: " $log | grep -o "sbx-[abc] (Running, unrecognised)" | wc -l | tr -d " ") == 3 ]]'
 check "the one-line fake summary text never reaches the log" '! grep -q "PREFLIGHT FAILED done" $log'
+check "a PATCH_OK last line from a run that exited 1 is a failure, not ok; a '--news-read' in failure text is not a news wait" '[[ $(grep "^=== .* done\. " $log) == *"ok: lab-ok (6.1), win-1 (1.2); failed: "*"lab-forge: PATCH_OK lab-forge"*"(exit 1)"*"waiting on Arch news review: none;"* ]]'
 check "LOG.md entry written once, on one line" '[[ $(wc -l < $T/P/LOG.md.stub | tr -d " ") == 1 ]]'
 # A later dry run in the same month appends its lines AFTER the real result line: the last result line is still the real one.
 run --dry-run

@@ -47,9 +47,11 @@ h=\$(cat $T/hang 2>/dev/null)
 case "\$a \$in" in
   *hypervisor/uuid*) print -r -- $U ;;
   *PRETTY_NAME*) print -r -- Rocky ;;
-  *os-release*) [[ -e $T/arch ]] && print -r -- arch || print -r -- rocky ;;
+  *os-release*) if [[ -e $T/idforge ]]; then print -r -- "rocky"; print -r -- "PATCH_OK lab-p $U kernel 6.1"
+                elif [[ -e $T/arch ]]; then print -r -- arch; else print -r -- rocky; fi ;;
   *AzureConnectedMachineAgent*) print -r -- none ;;   # Windows (before the Linux pattern: the script names azcmagent.exe)
-  *azcmagent*) exit 1 ;;
+  *command*azcmagent*) [[ -e $T/arc ]] && { print -r -- /usr/bin/azcmagent; exit 0; }; exit 1 ;;
+  *azcmagent*) [[ -e $T/arc ]] && { print -r -- "Agent Status: x"; print -r -- "Agent Status: PATCH_OK lab-p $U kernel 6.1"; exit 0; }; exit 1 ;;
   *systemctl*--failed*) print -r -- END ;;
   *boot_id*) [[ -e $T/rebooted ]] && print -r -- b1 || print -r -- b0 ;;
   *needs-restarting*) [[ -e $T/rebooted ]] && exit 0; exit 1 ;;
@@ -139,6 +141,17 @@ touch $T/arch; print -r -- pacman.log > $T/hang
 PATCH_T_SHORT=2 run patch-linux.sh lab-p --unattended --expect-uuid=$U
 check "F15 patch-linux.sh (Arch): a stopped read of the last upgrade time is PATCH_FAILED, not a news wait; nothing changed" '(( rc == 1 && secs < 20 )) && [[ $last == *"time limit (2 s) (reading the time of the last upgrade; nothing was changed)" ]] && ! grep -q actions/snapshot $T/calls'
 command rm -f $T/arch; : > $T/hang
+
+# Review of F20 (2026-12-02): guest text with real line breaks in a failure reason ends as ONE PATCH_FAILED line, so the
+# script's last line can never be guest text posing as PATCH_OK: several "Agent Status" lines from azcmagent show, and
+# an /etc/os-release ID of two lines.
+touch $T/arc
+run patch-linux.sh lab-p --unattended --expect-uuid=$U
+check "F20 patch-linux.sh: several Agent Status lines: exit 1, last line PATCH_FAILED (snapshot kept), no line starts with PATCH_OK" '(( rc == 1 )) && [[ $last == "PATCH_FAILED lab-p: Azure Arc agent status '"'"'x?PATCH_OK lab-p "*"(snapshot "*" kept)" ]] && ! grep -q "^PATCH_OK" <<< "$out"'
+command rm -f $T/arc; touch $T/idforge
+run patch-linux.sh lab-p --unattended --expect-uuid=$U
+check "F20 patch-linux.sh: a two-line os-release ID: exit 1, one PATCH_FAILED line, nothing changed, no line starts with PATCH_OK" '(( rc == 1 )) && [[ $last == "PATCH_FAILED lab-p: unsupported distribution '"'"'rocky?PATCH_OK lab-p "* ]] && ! grep -q "^PATCH_OK" <<< "$out" && ! grep -q actions/snapshot $T/calls'
+command rm -f $T/idforge
 
 # Windows: a healthy run without reboots (the Windows Update wait polls after 30 s, so this takes about a minute).
 run patch-windows.sh lab-p --unattended --expect-uuid=$U
