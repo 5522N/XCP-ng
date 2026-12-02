@@ -5,8 +5,16 @@
 #
 # Sources (official, HTTPS):
 #   rocky10: https://dl.rockylinux.org/pub/rocky/10/images/x86_64/Rocky-10-GenericCloud-Base.latest.x86_64.qcow2
-#            checked against the .CHECKSUM file next to it (SHA-256). The "latest" name is resolved to the
-#            dated file the server redirects to / reports, recorded as the version note.
+#            checked against the .CHECKSUM file next to it (SHA-256), whose detached signature (.asc) must be made by
+#            Rocky's release key for that major version (fingerprint PINNED below).
+#            F31 (2026-12-02): the signed file must hold exactly ONE checksum line, "SHA256 (<that .latest. name>) = <hash>":
+#            a file with any other or any further checksum line is refused, so the hash can only be the one signed for
+#            the file downloaded. The version note comes from SIGNED data only: the signature's own creation date
+#            (Rocky-<v>-GenericCloud-Base-signed-YYYY-MM-DD). The server's directory listing is unsigned, so the newest
+#            name in it is printed for information and never recorded (it could name a newer release than the one
+#            served). The release key signs every minor release, so a mirror could still serve an OLDER signed image;
+#            that is not refused here on the clock (a maximum age would also refuse the genuine image when no release
+#            is due): new-vm.sh instead upgrades every package at first boot, so an old image does not stay old.
 #   arch:    https://geo.mirror.pkgbuild.com/images/latest/Arch-Linux-x86_64-cloudimg.qcow2 (arch-boxes)
 #            checked against .SHA256 AND its detached GPG signature (.sig). The signing key is the
 #            arch-boxes CI key published in the project README on Arch's GitLab
@@ -37,8 +45,22 @@ case $distro in
            st=$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify $f.CHECKSUM.asc $f.CHECKSUM 2>/dev/null); rm -rf $g
            print -r -- "$st" | grep -q "^\[GNUPG:\] VALIDSIG .* $rfpr\$" && echo "gpg OK: CHECKSUM signed by Rocky $rv release key $rfpr" ||
              { echo "GPG VERIFY FAILED for $f.CHECKSUM"; exit 1; }
-           want=$(sed -n 's/^SHA256 (.*) = \([0-9a-f]\{64\}\)$/\1/p' $f.CHECKSUM)
-           ver=$(curl -fsSL $base/ | grep -o "Rocky-$rv-GenericCloud-Base-$rv\.[0-9]*-[0-9.]*\.x86_64\.qcow2" | sort -uV | tail -1) ;;
+           # F31: exactly one line that is not blank or a "#" comment, and it is the checksum of $f itself (compared as
+           # exact fields, not as a pattern). Anything else in the signed file is refused.
+           other=$(grep -cv -e '^[[:space:]]*$' -e '^#' $f.CHECKSUM)
+           want=$(awk -v n="($f)" '$1=="SHA256" && $2==n && $3=="=" && NF==4 && $4 ~ /^[0-9a-f]+$/ && length($4)==64 {print $4}' $f.CHECKSUM)
+           if [[ $other != 1 || $want != [0-9a-f]* || $want == *$'\n'* ]]; then
+             echo "CHECKSUM REFUSED: the signed $f.CHECKSUM must hold exactly one line 'SHA256 ($f) = <hash>' ($other non-comment line(s))"; exit 1
+           fi
+           # The version note from the signature's creation date (VALIDSIG field 4, YYYY-MM-DD, in the line that named
+           # the pinned key): signed, so the server cannot change it.
+           sdate=$(print -r -- "$st" | awk -v p=$rfpr '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4; exit}')
+           [[ $sdate =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' ]] || { echo "GPG: could not read the signature's creation date ('$sdate')"; exit 1; }
+           ver=Rocky-$rv-GenericCloud-Base-signed-$sdate
+           echo "CHECKSUM signed $sdate"
+           # For information only (unsigned): the newest dated image the server's listing names.
+           lst=$(curl -fsSL --max-time 30 $base/ | grep -o "Rocky-$rv-GenericCloud-Base-$rv\.[0-9]*-[0-9.]*\.x86_64\.qcow2" | sort -uV | tail -1)
+           echo "server listing (unsigned, not recorded) names ${lst:-nothing}" ;;
   arch)    base=https://geo.mirror.pkgbuild.com/images/latest; f=Arch-Linux-x86_64-cloudimg.qcow2
            curl -fsSL -o $f.SHA256 $base/$f.SHA256 && curl -fsSL -o $f.sig $base/$f.sig || exit 1
            want=$(awk '{print $1}' $f.SHA256)
