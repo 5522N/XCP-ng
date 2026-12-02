@@ -56,7 +56,9 @@ s=socket.socket(socket.AF_PACKET,socket.SOCK_RAW); s.bind((ifc,0))
 for smac in (real,forged):
     for i in range(20): s.send(frame(smac))
 print("SENT")'
-REMOTE="ifc=\$(ip -o -4 addr show | awk '\$4 ~ /^${ip//./\\.}\\// {print \$2; exit}'); gmac=\$(ip neigh show $gwip | awk '{print \$5; exit}'); [ -n \"\$gmac\" ] || { ping -c1 -W2 $gwip >/dev/null; gmac=\$(ip neigh show $gwip | awk '{print \$5; exit}'); }; sudo python3 -c ${(qq)PY} \"\$ifc\" $ip $gwip \"\$gmac\" $mac $FORGED"
+# Values put into the remote command line are checked first (they come from dom0, but the line runs in a shell).
+[[ $ip =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && $mac =~ '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' ]] || die "unexpected address '$ip' or MAC '$mac'"
+REMOTE="ifc=\$(ip -o -4 addr show | awk '\$4 ~ /^${ip//./\\.}\\// {print \$2; exit}'); gmac=\$(ip neigh show $gwip | awk '{print \$5; exit}'); [ -n \"\$gmac\" ] || { ping -c1 -W2 $gwip >/dev/null; gmac=\$(ip neigh show $gwip | awk '{print \$5; exit}'); }; sudo python3 -c ${(qq)PY} \"\$ifc\" ${(qq)ip} ${(qq)gwip} \"\$gmac\" ${(qq)mac} ${(qq)FORGED}"
 sent=$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=$KH -i $SK \
   -o "ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK jump@$SITE_AGW" ops@$ip "$REMOTE" 2>&1)
 [[ $sent == *SENT* ]] || die "could not send the test frames from $vmname: $sent"
