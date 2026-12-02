@@ -65,3 +65,15 @@ SITE_WINDOWS_GUEST=win-01
 # host's NIC 1 (the installer's static network device). Leave them out if you never reinstall from these files.
 SITE_WORKSTATION=192.0.2.100
 SITE_HOST_MAC=02:00:00:00:00:01
+
+# OPTIONAL, but scripts/ilo-rotate.sh refuses to run without it: the pin of the iLO's HTTPS certificate, i.e. the
+# base64 SHA-256 of its public key as curl's --pinnedpubkey takes it (sha256//<44 characters>; several pins may be
+# given, separated by ";", while a certificate is being replaced). The certificate is self-signed, so this pin is
+# the only thing that tells the real iLO from a machine answering for its address: the rotation sends the current
+# and the new Administrator password only to this key. Record it ONCE from a network you trust (it is trust on
+# first use, like an SSH host key; never let a script take it off the wire at rotation time), for example with
+#   openssl s_client -connect <iLO address>:443 </dev/null 2>/dev/null | openssl x509 -pubkey -noout |
+#     openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+# and write sha256// in front of the result. Record it again only after you replace the iLO's certificate
+# yourself; a pin that stops matching otherwise means something else is answering for the iLO.
+#SITE_ILO_TLS_PIN=sha256//<base64 of the SHA-256 of the iLO certificate's public key>
