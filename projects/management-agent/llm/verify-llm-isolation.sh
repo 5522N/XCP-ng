@@ -43,6 +43,37 @@ else
   bad "no AGENT_LLM_ADMIN_TOKEN in the Keychain"
 fi
 
+# Review (2026-12-02): a POSITIVE CONTROL first. Docker Desktop's HTTP proxy must be able to CONNECT to the proxy's own
+# port (127.0.0.1:11435) from inside the container; only then do "unreachable" answers for Ollama's ports mean pf, and
+# not a broken route. The same program then CONNECTs to every port the agent's Ollama tree listens on (11436 and its
+# runners' random ports, found below with lsof on this Mac: the runners are children of the agent instance's `ollama
+# serve`, itself a child of ollama-guarded.sh). It prints one status per port, "unreachable" when the CONNECT failed.
+cprobe='const http = require("http");
+const c = (p) => new Promise((res) => { const r = http.request({ host: "http.docker.internal", port: 3128, method: "CONNECT", path: "127.0.0.1:" + p, timeout: 5000 });
+ r.on("connect", (x, s) => { s.destroy(); res(String(x.statusCode)); }); r.on("response", (x) => res(String(x.statusCode)));
+ r.on("error", () => res("unreachable")); r.on("timeout", () => { r.destroy(); res("unreachable"); }); r.end(); });
+(async () => { const out = []; for (const p of process.argv.slice(1)) out.push(await c(p)); console.log(out.join(" ")); })();'
+gpid=$(launchctl print gui/$(id -u)/local.vmh000.agent-llm 2>/dev/null | /usr/bin/awk '/^\tpid =/ { print $3; exit }')
+tree=() kids=()
+[[ $gpid == <-> ]] && { tree=($gpid); kids=($gpid); while (( ${#kids} )); do next=(); for k in $kids; do next+=(${(f)"$(/usr/bin/pgrep -P $k)"}); done; tree+=($next); kids=($next); done; }
+ports=()
+(( ${#tree} )) && ports=(${(f)"$(/usr/sbin/lsof -nP -a -p ${(j:,:)tree} -iTCP -sTCP:LISTEN 2>/dev/null | /usr/bin/awk 'NR > 1 { n = split($9, a, ":"); print a[n] }' | /usr/bin/sort -u)"})
+runners=(${ports:#11436})
+pc=($(docker exec vmh000-agent node -e "$cprobe" 11435 ${ports} 2>/dev/null))
+if [[ ${pc[1]-} == 200 ]]; then
+  ok "positive control: Docker's HTTP proxy CONNECTs from the container to the LLM proxy's port 11435 (so 'unreachable' below means refused)"
+  (( ${#ports} )) || bad "found no listening port of the agent's Ollama tree (is local.vmh000.agent-llm running?)"
+  (( ${#runners} )) || print "NOTE  no runner is listening (no model loaded): load one (zsh agent/set-model.sh <model>) and rerun to probe the runner ports"
+  # (zsh's {1..0} counts DOWN to 0, so iterate over indices only when there is at least one port.)
+  (( ${#ports} )) && for i in {1..${#ports}}; do
+    p=${ports[i]} s=${pc[i+1]-none}
+    [[ $s != 200 ]] && ok "from the container, Docker's HTTP proxy cannot CONNECT to the agent's Ollama port $p ($s)" \
+      || bad "from the container, Docker's HTTP proxy CONNECTed to the agent's Ollama port $p$([[ $p != 11436 ]] && print ' (a runner: review finding B4)')"
+  done
+else
+  bad "positive control failed: Docker's HTTP proxy could not CONNECT to 127.0.0.1:11435 from the container (${pc[*]:-no output}); the 'unreachable' checks below prove nothing"
+fi
+
 # Inside the agent container: a fixed node program; it prints only status codes or "unreachable".
 probe='const http = require("http");
 const tok = (() => { try { return require("fs").readFileSync("/run/secrets/llm_token", "utf8").trim(); } catch { return ""; } })();

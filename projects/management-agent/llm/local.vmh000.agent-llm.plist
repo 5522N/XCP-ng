@@ -20,8 +20,9 @@
 
   Settings (environment):
     OLLAMA_HOST             127.0.0.1:11436  reachable only through the proxy once the pf anchor is in force
-    OLLAMA_MODELS           ~/.ollama-agent/models   the agent's own model store (F23); see install-llm-isolation.sh
-                                             for copying the agent's model into it (an APFS clone: no extra space)
+    OLLAMA_MODELS           ~/.ollama-agent/models   the agent's own model store (F23); filled once at deploy with
+                                             cp -c -R ~/.ollama/models ~/.ollama-agent/models (cp -c makes APFS clones:
+                                             no extra space until a file changes), or with llm/ollama-agent.sh pull
     OLLAMA_CONTEXT_LENGTH   65536            the default for this model was 16384 (too small for an agent
                                              with many tools and long logs). NOTE (tested 2026-11-30): the MLX
                                              runner does NOT enforce it (a 113k-token prompt was accepted), so

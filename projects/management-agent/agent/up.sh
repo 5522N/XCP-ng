@@ -15,7 +15,11 @@ source ./model.sh || exit 1   # the LLM to use (model.conf, or model.conf.exampl
 export AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS AGENT_INVENTORY_ALERTS
 print "up.sh: model $AGENT_MODEL (context $AGENT_MODEL_CONTEXT) from ${AGENT_MODEL_CONF_FILE:t}"
 source ../../xcpng-migration/scripts/secrets.sh
-secret_load BROKER_TOKEN AGENT_API_TOKEN SANDBOX_SSH_KEY AGENT_LLM_TOKEN
+# n7 (review): a missing token is named, with how to create it (AGENT_LLM_TOKEN is new since F23).
+secret_load BROKER_TOKEN AGENT_API_TOKEN SANDBOX_SSH_KEY AGENT_LLM_TOKEN || {
+  print -u2 "up.sh: a secret above is missing from the Keychain (named on the line before). AGENT_LLM_TOKEN is new since F23: create it with zsh ../broker/make-token.sh AGENT_LLM_TOKEN, then see llm/llm-token-hashes.sh"
+  exit 1
+}
 # agent-gw's host key, as the Mac accepted it when new-vm.sh built the gateway (public, not a secret).
 # The agent (sandbox.ts) keeps only lines that START with "$SITE_AGW ". In a HASHED known_hosts (HashKnownHosts)
 # ssh-keygen -F prints field 1 as "|1|salt|hash", so nothing was kept and every sandbox_exec failed at the jump hop

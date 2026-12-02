@@ -37,6 +37,12 @@ l = socket.socket(); l.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 l.bind(("127.0.0.1", int(sys.argv[1]))); l.listen(4); time.sleep(6)' $PORT &
 lpid=$!
 /bin/sleep 1
+# n6 (review): our own listener must hold the port. If it could not bind, something else already listens on 11436 (a
+# squatter, or a stray Ollama): never start, never trust that port.
+if ! kill -0 $lpid 2>/dev/null; then
+  log "REFUSING TO START: could not bind 127.0.0.1:$PORT for the test, so something else already listens there (lsof -nP -iTCP:$PORT -sTCP:LISTEN)"
+  exit 1
+fi
 if connect_ok; then
   kill $lpid 2>/dev/null; wait $lpid 2>/dev/null
   log "REFUSING TO START: this account could connect to port $PORT, so the pf anchor is not in force (sudo zsh llm/install-llm-isolation.sh; check pf is enabled)"
@@ -48,6 +54,9 @@ log "pf rule in force (a connection from this account to port $PORT was refused)
 # 2. Run Ollama and watch the rule.
 $OLLAMA serve &
 opid=$!
+# n6: Ollama must itself hold the port: if it failed to bind (taken in the moment since our test), it exits; stop here.
+/bin/sleep 3
+kill -0 $opid 2>/dev/null || { log "REFUSING: Ollama exited at start (port $PORT taken?)"; exit 1; }
 stop=0
 trap 'stop=1' TERM INT HUP
 while (( ! stop )) && kill -0 $opid 2>/dev/null; do

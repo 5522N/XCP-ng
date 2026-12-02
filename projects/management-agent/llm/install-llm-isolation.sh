@@ -14,8 +14,10 @@
 # refuses every connection to the Ollama port (11436) that does not come from that account. Everything else reaches
 # Ollama only through the proxy, which needs a token (llm-proxy.ts).
 #
-# What it installs (root-owned, outside the home folder: the hidden account cannot read the owner's home, and the
-# owner's account cannot change what root runs at boot):
+# What it installs (root-owned, outside the home folder, so the hidden account needs nothing from the owner's home and
+# the owner's account cannot change the files root runs at boot). n7 (review): the proxy itself runs on the Homebrew node
+# (/opt/homebrew/bin/node), which the owner's account CAN replace; that changes only what runs as _vmh000llm (never root),
+# and the owner's account is trusted with the agent's Ollama anyway (it runs as the owner):
 #   user _vmh000llm (hidden, no shell, no home, uid in 450-499)      runs the proxy and nothing else
 #   /usr/local/libexec/vmh000-llm/llm-proxy.ts, package.json         a copy of the proxy (rerun after editing it)
 #   /usr/local/libexec/vmh000-llm/pf-load.sh                          loads the pf anchor at boot
@@ -89,7 +91,10 @@ change "wrote $LIB/llm-proxy.ts, $LIB/package.json (copies of the repo's) and $E
 print -r -- "# vmh000-llm: written by install-llm-isolation.sh (xcp-ng-manager, finding F23). Only the proxy's account
 # $ACCT (uid $uid) may open a TCP connection to the agent's Ollama on port $PORT; every other process of every
 # account (Docker Desktop's included, which carries all container traffic to the Mac) is refused at once.
-block return out quick on lo0 proto tcp from any to any port $PORT user != $uid" > $PF.new
+block return out quick on lo0 proto tcp from any to any port $PORT user != $uid
+# n6 (review): and only the owner's account (the agent's Ollama runs as the owner) may LISTEN there: an inbound connection
+# to port $PORT whose listener is any other account (a squatter that bound the port first) is refused too.
+block return in quick on lo0 proto tcp from any to any port $PORT user != $owner" > $PF.new
 /usr/sbin/chown root:wheel $PF.new && /bin/chmod 644 $PF.new && /bin/mv -f $PF.new $PF
 /bin/cat > $LIB/pf-load.sh.new <<'PFEOF'
 #!/bin/sh
@@ -97,13 +102,19 @@ block return out quick on lo0 proto tcp from any to any port $PORT user != $uid"
 # com.apple.pfctl loads /etc/pf.conf (which declares anchor "com.apple/*") at boot; let it go first.
 /bin/sleep 10
 /sbin/pfctl -a com.apple/250.vmh000-llm -f /etc/pf.anchors/vmh000-llm
-# Enable pf with a reference token, kept so the undo releases only this reference.
+# Enable pf with a reference token, kept so the undo releases only this reference. n7 (review): re-asserted on every run
+# (each boot and each rerun of the installer): if pf is not enabled now, whatever the token file says, enable it again
+# and keep the new token (the old one, if any, is released first).
+if ! /sbin/pfctl -si 2>/dev/null | /usr/bin/grep -q '^Status: Enabled'; then
+  [ -s /var/run/vmh000-llm-pf.token ] && /sbin/pfctl -X "$(/bin/cat /var/run/vmh000-llm-pf.token)" 2>/dev/null
+  /bin/rm -f /var/run/vmh000-llm-pf.token
+fi
 if [ ! -s /var/run/vmh000-llm-pf.token ]; then
   /sbin/pfctl -E 2>&1 | /usr/bin/sed -n 's/^Token : //p' > /var/run/vmh000-llm-pf.token
 fi
 PFEOF
 /usr/sbin/chown root:wheel $LIB/pf-load.sh.new && /bin/chmod 755 $LIB/pf-load.sh.new && /bin/mv -f $LIB/pf-load.sh.new $LIB/pf-load.sh
-change "wrote $PF (rule: TCP to port $PORT on lo0 refused unless from uid $uid) and $LIB/pf-load.sh"
+change "wrote $PF (rules on lo0: TCP to port $PORT refused unless from uid $uid; refused unless the listener is uid $owner) and $LIB/pf-load.sh"
 
 # 4. The two LaunchDaemons.
 /bin/cat > $PFPLIST.new <<'PLISTEOF'
