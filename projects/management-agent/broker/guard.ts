@@ -71,7 +71,7 @@ export type VifInfo = { vm: string; mac: string; locking: string; ipv4: string[]
  *  a tags field; only then can "not a sandbox" be believed. dupMacs: MACs found on more than one guest NIC. */
 export type Inventory = {
 	vms: Record<string, { name: string; tags: string[]; tagsKnown?: boolean }>; macs: Record<string, string> /* mac -> vm uuid */;
-	vifs?: VifInfo[]; nets?: Record<string, { name: string; pifs: number }>; dupMacs?: string[];
+	vifs?: VifInfo[]; nets?: Record<string, { name: string; pifs: number; lockDefault?: string }>; dupMacs?: string[];
 };
 /** One agent-gw log event. */
 export type GwEvent = { at: number; kind: "lan-drop" | "in-drop" | "martian" | "drop" | "allow"; iface: string; mac?: string; src?: string; dst?: string; proto?: string; dport?: number };
@@ -190,6 +190,8 @@ echo "SEC|vifs"
 xe vif-list params=uuid,vm-uuid,MAC,locking-mode,ipv4-allowed,network-uuid || echo "ERR|vifs"
 echo "SEC|nets"
 xe network-list params=uuid,name-label,PIF-uuids || echo "ERR|nets"
+echo "SEC|netlock"
+xe network-list params=uuid,default-locking-mode || echo "WARN|netlock"
 echo "END|1"
 `;
 /** Parse INVENTORY_SCRIPT's output: xe's record listing ("key ( RO)  : value" lines, a record starting at its uuid
@@ -218,6 +220,10 @@ export function parseInventory(text: string): Inventory {
 	for (const r of recs.vms) if (r.uuid) inv.vms[r.uuid] = { name: r["name-label"] ?? "", tags: set(r.tags), tagsKnown: "tags" in r };
 	if (!Object.keys(inv.vms).length) throw new Error("inventory: no VM listed");
 	for (const r of recs.nets) if (r.uuid) inv.nets![r.uuid] = { name: r["name-label"] ?? "", pifs: set(r["PIF-uuids"]).length };
+	// The networks' default locking mode (wp-sbxnet sets an owner network to "disabled" once every guest NIC on it is
+	// locked): an OPTIONAL section (a WARN line, not ERR, when it fails), so a failure there only leaves NICs on
+	// "network_default" counted as unlocked (fail closed) instead of refusing the whole read.
+	if (!lines.some((l) => l.startsWith("WARN|netlock"))) for (const r of recs.netlock ?? []) if (r.uuid && inv.nets![r.uuid]) inv.nets![r.uuid].lockDefault = r["default-locking-mode"] ?? "";
 	const seen = new Map<string, number>();
 	for (const r of recs.vifs) {
 		const vm = r["vm-uuid"], mac = (r.MAC ?? "").toLowerCase();
@@ -268,7 +274,8 @@ const MIN = 60_000;
  *  (read from agent-gw's kernel, `ip -o link`); lockedSince: when the network (XAPI uuid) was first seen fully locked
  *  in an unbroken run of inventory reads, given the gateway VM (whose own NICs do not count), or undefined;
  *  marginMs: how much later than that an event must be to count (clock skew between agent-gw and the Mac, and the
- *  read itself); ceiling (F25): agent-gw's logged lines per second per sending MAC, and which event kinds share that
+ *  read itself); ceiling (F25): agent-gw's logged lines per second per sending MAC, PER KIND (each logged prefix has its
+ *  own per-MAC set on agent-gw, wp-sbxnet 04af093), and the kinds judged; lan-drop at its ceiling is G1, in-drop G5
  *  budget; undefined = not judged. Without a context nothing is ever certain (fail closed). */
 export type AttrCtx = {
 	links: Record<string, string>;
@@ -283,6 +290,13 @@ export const CEILING_SHARE = 0.8;
  *  up MACs (alert only: such senders can never be named). */
 export const FORGED_MACS = 8;
 
+/** F22: a NIC's EFFECTIVE locking mode: its own, or for "network_default" its network's default-locking-mode
+ *  ("unlocked" or "disabled"; anything unknown stays "network_default", which counts as unlocked: fail closed). */
+export function lockOf(v: VifInfo, inv: Inventory): string {
+	if (v.locking !== "network_default") return v.locking;
+	const d = inv.nets?.[v.network]?.lockDefault;
+	return d === "disabled" || d === "unlocked" ? d : "network_default";
+}
 /** F22: is this event's source MAC CERTAINLY its sender's? Returns the VM uuid when it is; otherwise the candidate
  *  VM (when XAPI knows the MAC at all) and why it cannot be trusted. Rules in the header comment. */
 export function attribute(e: GwEvent, inv: Inventory, ctx: AttrCtx | undefined): { uuid?: string; candidate?: string; why: string } {
@@ -300,8 +314,9 @@ export function attribute(e: GwEvent, inv: Inventory, ctx: AttrCtx | undefined):
 	const net = inv.nets[vif.network];
 	if (!net) return no("its network is not in the inventory");
 	if (net.pifs > 0) return no("its network has a physical interface (hosts outside XAPI can send there)");
-	if (vif.locking !== "locked") return no(`its NIC is not locked to its MAC (locking-mode ${vif.locking || "unknown"})`);
-	const open = inv.vifs.find((v) => v.network === vif.network && v.vm !== gwVif.vm && v.locking !== "locked" && v.locking !== "disabled");
+	if (vif.locking !== "locked") return no(`its NIC is not locked to its MAC (locking-mode ${lockOf(vif, inv) || "unknown"})`);
+	// agent-gw's own NICs (set explicitly "unlocked" by agent-gw-setup.sh) do not count: the gateway is trusted.
+	const open = inv.vifs.find((v) => v.network === vif.network && v.vm !== gwVif.vm && !["locked", "disabled"].includes(lockOf(v, inv)));
 	if (open) return no(`another NIC on its network is not locked (${inv.vms[open.vm]?.name ?? open.vm})`);
 	if (e.src && e.src !== "0.0.0.0" && !vif.ipv4.includes(e.src)) return no(`source ${e.src} is not an address its NIC may send from`);
 	const since = ctx.lockedSince(vif.network, gwVif.vm);
@@ -317,16 +332,16 @@ export function attribute(e: GwEvent, inv: Inventory, ctx: AttrCtx | undefined):
  *  findings; F25: judged together, a guest rotating its MAC per frame cannot split the count below the thresholds. */
 export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: GuardConfig["thresholds"], gwAddr: Record<string, string>, ctx?: AttrCtx): Hit[] {
 	const win = events.filter((e) => e.at > now - 5 * MIN);
-	type Acc = { private: Set<string>; martian: number; gwPorts: Set<string>; iface: string; lines: number; gwLines: number;
+	type Acc = { private: Set<string>; martian: number; gwPorts: Set<string>; iface: string; lines: number; perKind: Map<string, number>;
 		macs: Set<string>; unknownMacs: Set<string>; cands: Map<string, string> };
-	const acc = (iface: string): Acc => ({ private: new Set(), martian: 0, gwPorts: new Set(), iface, lines: 0, gwLines: 0, macs: new Set(), unknownMacs: new Set(), cands: new Map() });
+	const acc = (iface: string): Acc => ({ private: new Set(), martian: 0, gwPorts: new Set(), iface, lines: 0, perKind: new Map(), macs: new Set(), unknownMacs: new Set(), cands: new Map() });
 	const per = new Map<string, Acc>(), pool = new Map<string, Acc>();
 	for (const e of win) {
 		const a = attribute(e, inv, ctx);
 		const s = a.uuid ? (per.get(a.uuid) ?? per.set(a.uuid, acc(e.iface)).get(a.uuid)!) : (pool.get(e.iface) ?? pool.set(e.iface, acc(e.iface)).get(e.iface)!);
-		// F25: every logged line that shares the sender's budget counts towards its ceiling, BEFORE the filters below
+		// F25: every logged line of a judged kind counts towards that kind's per-sender budget, BEFORE the filters below
 		// (floods to link-local, broadcast or port-less targets are ignored as probes but still eat the budget).
-		if (ctx?.ceiling?.kinds.includes(e.kind)) { s.lines++; if (e.kind === "in-drop" && e.dst === gwAddr[e.iface]) s.gwLines++; }
+		if (ctx?.ceiling?.kinds.includes(e.kind)) { s.lines++; s.perKind.set(e.kind, (s.perKind.get(e.kind) ?? 0) + 1); }
 		if (!a.uuid) {
 			if (e.mac) { s.macs.add(e.mac); if (!a.candidate) s.unknownMacs.add(e.mac); } else s.macs.add("no MAC");
 			if (a.candidate && s.cands.size < 8 && !s.cands.has(a.candidate)) s.cands.set(a.candidate, a.why);
@@ -345,12 +360,12 @@ export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: Guar
 	const full = ctx?.ceiling ? CEILING_SHARE * ctx.ceiling.perSec * 300 : Infinity;
 	for (const [uuid, s] of per) {
 		const vm = inv.vms[uuid]?.name ?? uuid;
-		// F25: a certain sender whose own logged drops filled its budget for the window: what it tried cannot all be
-		// seen. Gateway-address lines are G5's signal, the rest G1's.
-		const atCeiling = s.lines >= full;
-		const ceil = `; its logged drops kept agent-gw's per-sender log limit full for 5 min (${s.lines} lines), so what it tried cannot all be seen`;
-		if (s.private.size >= th.g1_distinct || s.martian >= th.g1_martian || (atCeiling && s.gwLines * 2 < s.lines)) hits.push({ rule: "G1", uuid, vm, evidence: g1(s) + (atCeiling ? ceil : "") });
-		if (s.gwPorts.size >= th.g5_ports || (atCeiling && s.gwLines * 2 >= s.lines)) hits.push({ rule: "G5", uuid, vm, evidence: g5(s) + (atCeiling ? ceil : "") });
+		// F25: a certain sender whose own logged drops of one kind filled that kind's budget for the window: what it
+		// tried there cannot all be seen. lan-drop (LAN, other owners) is G1's signal; in-drop (the gateway) G5's.
+		const lan = s.perKind.get("lan-drop") ?? 0, inp = s.perKind.get("in-drop") ?? 0;
+		const ceil = (n: number, k: string) => `; its logged ${k} lines kept agent-gw's per-sender log limit for them full for 5 min (${n} lines), so what it tried cannot all be seen`;
+		if (s.private.size >= th.g1_distinct || s.martian >= th.g1_martian || lan >= full) hits.push({ rule: "G1", uuid, vm, evidence: g1(s) + (lan >= full ? ceil(lan, "agw-lan-drop") : "") });
+		if (s.gwPorts.size >= th.g5_ports || inp >= full) hits.push({ rule: "G5", uuid, vm, evidence: g5(s) + (inp >= full ? ceil(inp, "agw-in-drop") : "") });
 	}
 	for (const s of pool.values()) {
 		const n = s.macs.size, some = [...s.macs].slice(0, 4).join(", ") + (n > 4 ? ` and ${n - 4} more` : "");
@@ -360,7 +375,7 @@ export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: Guar
 		// F25: a guest on an unlocked NIC making up a new MAC per frame is still reported (never named): by the number
 		// of MACs XAPI does not know, or by the pool's logged lines reaching one sender's whole budget.
 		const forged = (s.unknownMacs.size >= FORGED_MACS ? `; ${s.unknownMacs.size} source MACs unknown to XAPI (a guest making up MACs?)` : "")
-			+ (s.lines >= full ? `; ${s.lines} logged drops in 5 min, a whole sender's log budget or more` : "");
+			+ ([...s.perKind.values()].some((n) => n >= full) ? `; ${s.lines} logged drops in 5 min, a whole sender's log budget or more for one kind` : "");
 		if (s.private.size >= th.g1_distinct || s.martian >= th.g1_martian || forged) hits.push({ rule: "G1", vm, evidence: `${g1(s)}${forged}, together from ${who}` });
 		if (s.gwPorts.size >= th.g5_ports) hits.push({ rule: "G5", vm, evidence: `${g5(s)}, together from ${who}` });
 	}
@@ -582,7 +597,7 @@ export function createGuard(d: GuardDeps) {
 		inv = next; invAt = at;
 		const open: Record<string, string[]> = {}, pifs: Record<string, number> = {};
 		for (const [u, n] of Object.entries(next.nets ?? {})) { pifs[u] = n.pifs; open[u] = []; }
-		for (const v of next.vifs ?? []) if (v.locking !== "locked" && v.locking !== "disabled") (open[v.network] ??= []).push(v.vm);
+		for (const v of next.vifs ?? []) if (!["locked", "disabled"].includes(lockOf(v, next))) (open[v.network] ??= []).push(v.vm);
 		invHist = [...invHist.filter((s) => s.at > at - 30 * MIN && s.at < at), { at, open, pifs }];
 	};
 	/** F22: the time of the oldest read in the unbroken run of reads (up to the newest) in which `network` existed, had

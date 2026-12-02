@@ -1095,11 +1095,16 @@ export function lockTargets(info: { holder?: unknown; vms?: unknown }, plansDir 
 export function backupRunning(runs: { status?: unknown; started?: unknown }[], now: number): boolean {
 	return (runs ?? []).some((r) => /pending|running/i.test(String(r.status)) && now - Date.parse(String(r.started)) < 6 * 3600_000);
 }
-/** F25 (2026-12-02): agent-gw's per-sender log limit, as scripts/agent-gw-setup.sh sets it (keep the two in step):
- *  lines per second per source MAC, and the guard event kinds whose log rules share that budget. undefined = the
- *  ceiling signal is not judged. It can lead to a pause, so it stays off until the deployed agent-gw rules are known
- *  to meter per MAC with this shape (package wp-sbxnet); set it then and restart the broker. */
-export const GW_LOG_LIMIT: { perSec: number; kinds: ("lan-drop" | "in-drop" | "martian" | "drop" | "allow")[] } | undefined = undefined;
+/** F25 (2026-12-02): agent-gw's per-sender log limit, as its nft rules set it (package wp-sbxnet, 04af093,
+ *  agw-rules.bash; keep the two in step): every logged prefix has its OWN per-MAC set @logm_<kind> keyed
+ *  iifname . ether saddr, 20 lines/s burst 50, size 4096, timeout 1 min. The guard judges a sender at its ceiling for
+ *  agw-lan-drop (G1) and agw-in-drop (G5) only: those are where a flood can hide probes or gateway scans.
+ *  agw-drop/agw-allow (internet traffic: a legitimate sandbox can fill them) and spoof-drop (impossible from a locked
+ *  NIC; its kind also holds the kernel's own martian lines, which are not metered this way) are not judged.
+ *  undefined would switch the signal off. Limits: a MAC that gets no set element (set full: a guest making up more
+ *  than 4096 MACs a minute) falls to agent-gw's shared overflow bucket; the guard then reports the MAC forging (pool
+ *  alert), but probes of a named sender in the overflow are sampled as before. */
+export const GW_LOG_LIMIT: { perSec: number; kinds: ("lan-drop" | "in-drop" | "martian" | "drop" | "allow")[] } | undefined = { perSec: 20, kinds: ["lan-drop", "in-drop"] };
 function guardDeps() {
 	return {
 		stateDir: STATE_DIR,
@@ -1820,6 +1825,8 @@ async function selftest(): Promise<number> {
 			lockTargets({ holder: "claude-code:4242", op: "backup local nightly sbx-1" } as any, pd).length === 0
 			&& lockTargets({ holder: "claude-code:4242", op: "sbx-1", pid: 4242, since: "x" } as any, pd).length === 0
 			&& JSON.stringify(lockTargets({ holder: "claude-code:4242", vms: ["sbx-1", "x y", 5, "lab-a"] }, pd)) === '["sbx-1","lab-a"]');
+		check("F25: GW_LOG_LIMIT matches agent-gw's per-kind per-MAC meters (20/s each; lan-drop and in-drop judged)",
+			JSON.stringify(GW_LOG_LIMIT) === '{"perSec":20,"kinds":["lan-drop","in-drop"]}');
 		const h = Date.now();
 		check("F18: an XO backup counts as running only while its log says so AND it started in the last 6 h (a stale pending log is ignored)",
 			backupRunning([{ status: "pending", started: new Date(h - 3600_000).toISOString() }], h) && !backupRunning([{ status: "pending", started: new Date(h - 7 * 3600_000).toISOString() }], h)

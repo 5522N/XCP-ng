@@ -16,13 +16,14 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	// VIF rows: [vm, mac, locking-mode, ipv4-allowed, network]. Tags are written with both of xe's set separators.
 	const NET1 = "bbbbbbbb-0000-0000-0000-000000000001", NET2 = "bbbbbbbb-0000-0000-0000-000000000002", NETLAN = "bbbbbbbb-0000-0000-0000-000000000003";
 	const UG = "aaaaaaaa-0000-0000-0000-0000000000a4";
-	const xeInv = (vms: string[][], vifs: string[][], gwTagsNow = "") => [
+	const xeInv = (vms: string[][], vifs: string[][], gwTagsNow = "", netlock: string[][] = []) => [
 		"SEC|vms", ...[...vms, [UG, "agent-gw", gwTagsNow]].flatMap(([u, name, tags]) => [`uuid ( RO)           : ${u}`, `     name-label ( RW): ${name}`, `           tags (SRW): ${tags}`, ""]),
 		"SEC|vifs", ...[...vifs, [UG, mac.gw1, "unlocked", "", NET1], [UG, mac.gw2, "network_default", "", NET2], [UG, mac.wan, "unlocked", "", NETLAN]]
 			.flatMap(([vm, m, locking, ipv4, net], i) => [`uuid ( RO)             : cccccccc-0000-0000-0000-${String(i).padStart(12, "0")}`, `         vm-uuid ( RO): ${vm}`, `             MAC ( RO): ${m}`,
 				`    locking-mode ( RW): ${locking}`, `    ipv4-allowed (SRW): ${ipv4}`, `    network-uuid ( RO): ${net}`, ""]),
 		"SEC|nets", ...[[NET1, "agents-alpha", ""], [NET2, "agents-beta", ""], [NETLAN, "LAN", "dddddddd-0000-0000-0000-000000000001"]]
 			.flatMap(([u, n, pifs]) => [`uuid ( RO)          : ${u}`, `    name-label ( RW): ${n}`, `     PIF-uuids (SRO): ${pifs}`, ""]),
+		"SEC|netlock", ...netlock.flatMap(([u, d]) => d === "WARN" ? ["WARN|netlock"] : [`uuid ( RO)                    : ${u}`, `    default-locking-mode ( RW): ${d}`, ""]),
 		"END|1"].join("\n");
 	const sbxVifs = [["u-a", mac.a, "locked", "10.99.0.100", NET1], ["u-b", mac.b, "locked", "10.99.1.100; 10.99.1.101", NET2]];
 	const inv = parseInventory(xeInv([["u-a", "sbx-a", "sandbox, owner:alpha"], ["u-b", "sbx-b", "sandbox; owner:beta"], ["u-xo", "xo", ""], ["u-lan", "lan-vm", ""]], sbxVifs));
@@ -146,6 +147,16 @@ esac; }
 	const failedF22 = subF22.map((x, i) => x ? "" : `#${i} `).join("");
 	check("guard F22: the MAC is not trusted on the wrong interface, from a disallowed address, without the gateway's NIC map, on network_default, on two NICs, on a network with a PIF, or before the network was seen locked (with margin)",
 		failedF22 === "", `failed sub-checks: ${failedF22}`);
+	// wp-sbxnet: agent-gw's own NIC is set explicitly "unlocked" (it does not count), sandbox NICs "locked", and the
+	// owner network's default-locking-mode "disabled" once all are locked: a NIC left on network_default there sends
+	// nothing, so it does not stop the sender being named; on an "unlocked" default, or when the default could not be
+	// read (WARN), it does.
+	const invD = (d: string) => parseInventory(xeInv([["u-y", "sbx-y", "sandbox"], ["u-w", "sbx-w", "sandbox"]],
+		[["u-y", "02:00:00:00:00:1f", "locked", "10.99.0.100", NET1], ["u-w", "02:00:00:00:00:1d", "network_default", "", NET1]], "", [[NET1, d]]));
+	check("guard F22: a sibling NIC on network_default counts as disabled only when the network's default is 'disabled' (agent-gw's explicit 'unlocked' NIC never counts)",
+		attribute(ev, invD("disabled"), ctxOk).uuid === "u-y" && !attribute(ev, invD("unlocked"), ctxOk).uuid && !attribute(ev, invD("WARN"), ctxOk).uuid
+		&& invD("WARN").nets![NET1].lockDefault === undefined && invD("disabled").nets![NET1].lockDefault === "disabled"
+		&& /locking-mode disabled/.test(attribute({ ...ev, mac: "02:00:00:00:00:1d" }, invD("disabled"), ctxOk).why));
 	// The LAN-side framing route: a host on agent-gw's LAN sends martians to the WAN NIC with a sandbox's MAC.
 	const lanMart = Array.from({ length: 3 }, (_, i) => [`${T0 + i}.000001 agent-gw kernel: IPv4: martian source 203.0.113.1 from 10.99.0.100, on dev enX0`,
 		`${T0 + i}.000002 agent-gw kernel: ll header: 00000000: ${mac.wan.replace(/:/g, " ")} ${mac.a.replace(/:/g, " ")} 08 00`].join("\n")).join("\n");
@@ -154,17 +165,23 @@ esac; }
 		lm.length === 1 && lm[0].uuid === undefined && lm[0].vm === "unknown sender on enX0" && /not on the network agent-gw's enX0 serves/.test(lm[0].evidence), JSON.stringify(lm));
 
 	// F25: a certain sender that keeps its own log budget full for the window is a signal in its own right.
-	const ctxCeil: AttrCtx = { ...ctxOk, ceiling: { perSec: 20, kinds: ["lan-drop", "in-drop", "martian", "drop"] } };
+	// As GW_LOG_LIMIT in broker.ts: one budget per kind and MAC (wp-sbxnet 04af093), lan-drop and in-drop judged.
+	const ctxCeil: AttrCtx = { ...ctxOk, ceiling: { perSec: 20, kinds: ["lan-drop", "in-drop"] } };
 	const full = Math.ceil(CEILING_SHARE * 20 * 300);
 	const flood = (n: number, dst: string, kind = "lan-drop", dpt = 9) => Array.from({ length: n }, (_, i) => lan(T0 + Math.floor(i * 290 / n), mac.a, "enX1", "10.99.0.100", dst, "UDP", dpt, kind)).join("\n");
 	const atNow = (T0 + 295) * 1000;
 	const fl1 = gwRules(parseGwLog(flood(full, "172.16.5.7")), inv, atNow, th, addr, ctxCeil);
 	check("guard F25: a sandbox keeping its log budget full flooding ONE private target (its scan hidden) is a G1 hit naming it",
-		fl1.length === 1 && fl1[0].rule === "G1" && fl1[0].uuid === "u-a" && /per-sender log limit full/.test(fl1[0].evidence), JSON.stringify(fl1.map((h) => [h.rule, h.uuid, h.evidence.slice(0, 120)])));
+		fl1.length === 1 && fl1[0].rule === "G1" && fl1[0].uuid === "u-a" && /per-sender log limit for them full/.test(fl1[0].evidence), JSON.stringify(fl1.map((h) => [h.rule, h.uuid, h.evidence.slice(0, 120)])));
 	check("guard F25: a flood to link-local or broadcast targets (ignored as probes) still counts towards the ceiling",
 		gwRules(parseGwLog(flood(full, "169.254.1.1")), inv, atNow, th, addr, ctxCeil).some((h) => h.rule === "G1" && h.uuid === "u-a"));
 	check("guard F25: a flood of the gateway's own address at the ceiling is G5",
 		JSON.stringify(gwRules(parseGwLog(flood(full, "10.99.0.1", "in-drop", 22)), inv, atNow, th, addr, ctxCeil).map((h) => [h.rule, h.uuid])) === '[["G5","u-a"]]');
+	const halfL = flood(Math.ceil(full * 0.6), "172.16.5.7"), halfI = flood(Math.ceil(full * 0.6), "10.99.0.1", "in-drop", 22);
+	check("guard F25: budgets are per kind: 60 % of the lan-drop budget plus 60 % of the in-drop budget is no ceiling hit",
+		gwRules(parseGwLog(halfL + "\n" + halfI), inv, atNow, th, addr, ctxCeil).length === 0);
+	check("guard F25: blocked internet traffic (agw-drop) at its own ceiling is no signal (a legitimate sandbox can fill it)",
+		gwRules(parseGwLog(flood(full, "198.51.100.7", "drop", 443)), inv, atNow, th, addr, ctxCeil).length === 0);
 	check("guard F25: below the ceiling, or without a known limit, one target is no hit",
 		gwRules(parseGwLog(flood(full - 200, "172.16.5.7")), inv, atNow, th, addr, ctxCeil).length === 0 && gwRules(parseGwLog(flood(full, "172.16.5.7")), inv, atNow, th, addr, ctxOk).length === 0);
 
