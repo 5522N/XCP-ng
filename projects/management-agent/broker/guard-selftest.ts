@@ -170,6 +170,17 @@ esac; }
 	check("guard F22: martians logged on the WAN interface with a sandbox's MAC never name the sandbox (alert for enX0 only)",
 		lm.length === 1 && lm[0].uuid === undefined && lm[0].vm === "unknown sender on enX0" && /not on the network agent-gw's enX0 serves/.test(lm[0].evidence), JSON.stringify(lm));
 
+	// Review (sbxnet note 2): the nft spoof-drop prefix logged on the WAN side with a sandbox's MAC (a LAN host forging
+	// it), in act mode as far as gwRules goes: never a uuid, so decide() can only alert.
+	const wanSpoof = Array.from({ length: 6 }, (_, i) => lan(T0 + i, mac.a, "enX0", "10.99.0.100", `172.16.5.${100 + i}`, "TCP", 22, "spoof-drop")).join("\n");
+	const ws = gwRules(parseGwLog(wanSpoof), inv, (T0 + 10) * 1000, th, addr, ctxOk);
+	check("guard F22: agw-spoof-drop lines on the WAN interface carrying a sandbox's MAC never name the sandbox (alert for enX0 only)",
+		ws.length === 1 && ws[0].uuid === undefined && ws[0].vm === "unknown sender on enX0", JSON.stringify(ws));
+	// F25 (sbxnet note 1): a sender flooding past its meter is logged at the meter's rate, 20 lines/s, the excess
+	// dropped silently; 20/s for the 5-minute window is 6000 lines, over the 4800 that count as "at the ceiling".
+	const capped = Array.from({ length: 20 * 295 }, (_, i) => lan(T0 + Math.floor(i / 20), mac.a, "enX1", "10.99.0.100", "172.16.5.7", "UDP", 9)).join("\n");
+	check("guard F25: a flood the meter caps at exactly 20 lines/s still reaches the ceiling signal (G1 naming it)",
+		gwRules(parseGwLog(capped), inv, (T0 + 296) * 1000, th, addr, { ...ctxOk, ceiling: { perSec: 20, kinds: ["lan-drop", "in-drop"] } }).some((h) => h.rule === "G1" && h.uuid === "u-a"));
 	// F25: a certain sender that keeps its own log budget full for the window is a signal in its own right.
 	// As GW_LOG_LIMIT in broker.ts: one budget per kind and MAC (wp-sbxnet 04af093), lan-drop and in-drop judged.
 	const ctxCeil: AttrCtx = { ...ctxOk, ceiling: { perSec: 20, kinds: ["lan-drop", "in-drop"] } };
