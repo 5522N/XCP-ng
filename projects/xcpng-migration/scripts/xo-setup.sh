@@ -27,11 +27,12 @@ source $here/secrets.sh
 secret_load XO_ADMIN_EMAIL XO_ADMIN_PASSWORD XO_AGENT_EMAIL XO_AGENT_PASSWORD XCPNG_ROOT_PASSWORD || exit 1
 # F2: XO must verify dom0 before xo-setup.mjs hands it root's password (see the header).
 zsh $here/xo-dom0-trust.sh ensure-setup || { echo "XO_SETUP_FAILED: Xen Orchestra cannot verify dom0's certificate yet (see above); nothing registered, no token made"; exit 1; }
-scp -q -o BatchMode=yes -i $K $here/../xo-vm/xo-setup.mjs $XO:/tmp/xo-setup.mjs || exit 1
+# xo-setup.mjs runs from a private mktemp folder on the XO VM (xo-node.sh; review note n3 on F2, 2026-12-02).
+source $here/xo-node.sh
 out=$(jq -n --arg host "$SITE_DOM0" --arg label "$SITE_HOST_NAME" '{host: $host, label: $label, adminEmail: env.XO_ADMIN_EMAIL, adminPassword: env.XO_ADMIN_PASSWORD,
               agentEmail: env.XO_AGENT_EMAIL, agentPassword: env.XO_AGENT_PASSWORD,
               xcpPassword: env.XCPNG_ROOT_PASSWORD}' |
-      ssh -o BatchMode=yes -i $K $XO 'NODE_TLS_REJECT_UNAUTHORIZED=0 NODE_NO_WARNINGS=1 node /tmp/xo-setup.mjs; rc=$?; rm -f /tmp/xo-setup.mjs; exit $rc')
+      xo_node $here/../xo-vm/xo-setup.mjs)
 rc=$?
 # The token is the rest of the FIRST line that starts with "TOKEN " (E131, H18, 2026-12-01). The pattern used to be
 # applied to the whole output as one string, where "TOKEN *" matches across line breaks, so any output after the

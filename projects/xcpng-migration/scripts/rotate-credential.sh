@@ -36,11 +36,10 @@ promote() {
   secret_get ${1}_PENDING | secret_put $1 || { echo "FAILED: promote $1 (pending kept)"; exit 1; }
   discard $1; echo "PROMOTED $1"
 }
-# Run xo-rotate.mjs on the XO VM with a JSON document read from stdin.
-xo_rotate() {
-  scp -q -o BatchMode=yes -i $K $here/../xo-vm/xo-rotate.mjs xoadmin@$SITE_XO:/tmp/xo-rotate.mjs || return 1
-  "${SSHK[@]}" xoadmin@$SITE_XO 'NODE_TLS_REJECT_UNAUTHORIZED=0 NODE_NO_WARNINGS=1 node /tmp/xo-rotate.mjs; rc=$?; rm -f /tmp/xo-rotate.mjs; exit $rc'
-}
+# Run xo-rotate.mjs on the XO VM with a JSON document read from stdin, from a private mktemp folder there
+# (xo-node.sh; review note n3 on F2, 2026-12-02: the fixed /tmp/xo-rotate.mjs could be planted by another account).
+source $here/xo-node.sh
+xo_rotate() { xo_node $here/../xo-vm/xo-rotate.mjs; }
 
 case ${1:?usage: rotate-credential.sh <NAME>|XO_ACCOUNTS|promote <NAME>|pending <NAME>} in
   LINUX_GUEST_PASSWORD)

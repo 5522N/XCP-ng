@@ -50,16 +50,16 @@ xo_side() { "${XOSSH[@]}" "sudo -n bash -s -- ${(j: :)${(qq)@}}" < $helper; }
 # xo_entry JSON-SERVER-PART: run xo-rotate.mjs on the XO VM for the server entry, signing in as the mode says.
 # The JSON's server part comes from the caller (jq -n --argjson). Prints xo-rotate's result lines.
 source $here/secrets.sh
+source $here/xo-node.sh   # xo_node: runs the helper from a private mktemp folder on the XO VM (review note n3)
 xo_entry() {
   local server=$1
-  scp -q -o BatchMode=yes -o StrictHostKeyChecking=yes -i $K $here/../xo-vm/xo-rotate.mjs $XO:/tmp/xo-rotate.mjs || return 1
   {
     if [[ $mode == ensure-setup ]]; then
       jq -n --argjson server "$server" '{auth: [{email: env.XO_ADMIN_EMAIL, password: env.XO_ADMIN_PASSWORD}], users: [], server: $server}'
     else
       jq -n --argjson server "$server" '{token: env.XO_AGENT_TOKEN, users: [], server: $server}'
     fi
-  } | "${XOSSH[@]}" 'NODE_TLS_REJECT_UNAUTHORIZED=0 NODE_NO_WARNINGS=1 node /tmp/xo-rotate.mjs; rc=$?; rm -f /tmp/xo-rotate.mjs; exit $rc'
+  } | xo_node $here/../xo-vm/xo-rotate.mjs
 }
 load_auth() {
   if [[ $mode == ensure-setup ]]; then secret_load XO_ADMIN_EMAIL XO_ADMIN_PASSWORD || exit 1

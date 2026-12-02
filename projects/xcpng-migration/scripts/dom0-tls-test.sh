@@ -31,7 +31,7 @@ t()   { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
 
 # ---- fixture project: proj/scripts (copies + stubs), proj/xo-vm, proj/site.conf ----
 P=$T/proj; mkdir -p $P/scripts $P/xo-vm $T/bin
-for f in site.sh dom0-pin.sh xapi-login-test.sh xapi-import-raw.sh xo-dom0-trust.sh rotate-credential.sh; do command cp $src/$f $P/scripts/; done
+for f in site.sh dom0-pin.sh xapi-login-test.sh xapi-import-raw.sh xo-dom0-trust.sh rotate-credential.sh xo-node.sh; do command cp $src/$f $P/scripts/; done
 for f in xo-rotate.mjs xo-trust-dom0.sh; do command cp $src/../xo-vm/$f $P/xo-vm/; done
 # A real certificate stands in for dom0's (made here, never a site value) and a second one for an impostor.
 OSSL=openssl
@@ -92,6 +92,8 @@ cat > $T/bin/ssh <<'EOF'
 #!/bin/zsh
 cmd=${@[-1]}
 case $cmd in
+  'mktemp -d')                       # xo-node.sh: the private folder on the XO VM
+    print -r -- "ssh xo mktemp" >> $LOG; print /tmp/tmp.TestDir1 ;;
   *"sudo -n bash -s -- 'check'"*)
     cat >/dev/null; print -r -- "ssh xo check" >> $LOG
     if [[ -e $FAKE_DIR/trusted ]]; then print TRUST_OK; else print "TRUST_MISSING no /etc/xo-server/dom0-ca.pem"; fi
@@ -114,7 +116,7 @@ case $cmd in
     print -r -- "ssh dom0 read-cert" >> $LOG; cat ${FAKE_DOM0_CERT:?} ;;
   *passwd*)
     cat >/dev/null; print -r -- "ssh dom0 passwd" >> $LOG ;;
-  *'node /tmp/xo-rotate.mjs'*)
+  *"node '/tmp/tmp.TestDir1'/'xo-rotate.mjs'; rc=\$?; rm -rf '/tmp/tmp.TestDir1'"*)
     print -r -- "ssh xo xo-rotate" >> $LOG
     node $FAKE_ROTATE ;;
   *) print -r -- "ssh UNEXPECTED $cmd" >> $LOG; exit 99 ;;
@@ -183,7 +185,7 @@ reset() {   # reset <allowUnauthorized> <status> [enabled] [extra JSON fields]: 
   print -r -- "{\"token\":\"fake-XO_AGENT_TOKEN\",\"ownerEmail\":\"fake-XO_ADMIN_EMAIL\",\"ownerPassword\":\"fake-XO_ADMIN_PASSWORD\",\"ownerExists\":true,
     \"servers\":[{\"id\":\"s1\",\"host\":\"192.0.2.7\",\"allowUnauthorized\":$1,\"status\":\"$2\",\"enabled\":${3:-true}}]${4:+,$4}}" > $FAKE_XO_STATE
 }
-calls() { grep -v '^secret_' $LOG | tr '\n' '|'; }
+calls() { grep -vE '^(secret_|ssh xo mktemp)' $LOG | tr '\n' '|'; }
 rot() { node $P/xo-vm/xo-rotate.mjs; }
 
 # ---- dom0-pin.sh ----
@@ -289,6 +291,13 @@ out=$(FAKE_XOAPI='[{"host":"192.0.2.7","allowUnauthorized":false,"status":"conne
 t "check: trusted and verifying -> exit 0" '(( rc == 0 ))'
 out=$(FAKE_XOAPI='[{"host":"192.0.2.7","allowUnauthorized":true,"status":"connected"}]' zsh $P/scripts/xo-dom0-trust.sh check 2>&1); rc=$?
 t "check: entry not verifying -> exit 1" '(( rc == 1 )) && [[ $out == *"DOES NOT verify"* ]]'
+
+# ---- xo-node.sh (review note n3): helpers run from a private mktemp folder, never a fixed /tmp path ----
+: > $LOG
+out=$(print -r -- '{"token":"fake-XO_AGENT_TOKEN","users":[],"server":{"host":"192.0.2.7"}}' | ( source $P/scripts/site.sh; source $P/scripts/xo-node.sh; xo_node $P/xo-vm/xo-rotate.mjs ) 2>&1); rc=$?
+t "xo-node: mktemp first, then the run from that folder (removed in the same command)" \
+  '[[ $(grep -cE "^ssh xo (mktemp|xo-rotate)" $LOG) == 2 && $(head -1 $LOG) == "ssh xo mktemp" ]]'
+t "xo-node: no fixed /tmp/xo-*.mjs path left in the scripts (comments aside)" '! grep -hv "^[[:space:]]*#" $src/xo-node.sh $src/rotate-credential.sh $src/xo-dom0-trust.sh $src/xo-setup.sh $src/xo-backup.sh | grep -q "/tmp/xo-"'
 
 # ---- rotate-credential.sh XCPNG_ROOT_PASSWORD (F4 + F2) ----
 write_conf
