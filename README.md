@@ -257,7 +257,7 @@ Useful entry points:
 node projects/management-agent/agent/cli.ts ui         # sign in to the console (one-time code, opens the browser)
 node projects/management-agent/agent/cli.ts watch      # standing duties and the newest reports
 zsh  projects/xcpng-migration/scripts/host-health.sh   # PASS/FAIL health check of the host
-zsh  projects/xcpng-migration/scripts/with-ops-lock.sh "<what>" -- <command…>   # any state-changing command
+zsh  projects/xcpng-migration/scripts/with-ops-lock.sh [--vm <name>]… "<what>" -- <command…>   # any state-changing command; --vm names each VM it loads (the guard exempts only those)
 zsh  projects/xcpng-migration/scripts/guard-ctl.sh status
 zsh  projects/xcpng-migration/scripts/autopilot-ctl.sh status
 ```

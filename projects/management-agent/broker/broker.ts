@@ -297,7 +297,9 @@ export function scrub(text: string, known: Known[] = KNOWN, opt: { head?: boolea
 const LOCK_DIR = join(STATE_DIR, "ops.lock");
 const HEALTH_PLANT = join(STATE_DIR, "health-planted"); // see health(): a test-only failing check
 const PATCH_LOCK = join(STATE_DIR, "patch.lock");
-type LockInfo = { holder: string; op: string; pid: number; since: string };
+// vms (F18, 2026-12-02): optional, the exact names of the VMs the holder works on (with-ops-lock.sh --vm); the guard's
+// busy check reads it (lockTargets). It is part of the record only: the takeover rule compares the raw text as before.
+type LockInfo = { holder: string; op: string; pid: number; since: string; vms?: string[] };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === "EPERM"; } };
 
 type LockJudgement = { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean; raw?: string | null; ino?: number };
@@ -1063,10 +1065,39 @@ async function vmActivity(name: string) {
  *   - the kernel journal lines the guard parses, capped at the source to the NEWEST 50 000 (H01 for guard F12): after a
  *     long gap the whole backlog came back at once and could pass run()'s 32 MiB output cap or the 25 s limit. 50 000
  *     lines are about 12 MiB. A cut can leave an "ll header" line without its martian line first: parseGwLog ignores it.
+ *   - F22 (2026-12-02): "LINK|<iface>|<mac>" lines, the MAC of each of the gateway's own NICs as its kernel names them,
+ *     so the guard can tie a logged IN= interface to the XAPI network of the agent-gw NIC with that MAC;
  *  The pipeline's status is tail's, and "|| true" keeps "no matching line" from failing the fetch, as before. */
 export function gwScript(since: number): string {
-	return `ip -4 -o addr show | awk '{split($4,a,"/"); print "ADDR|"$2"|"a[1]}'\nsudo journalctl -k --since @${Math.floor(Number(since))} -o short-unix --no-pager | grep -E 'agw-|martian|ll header' | tail -n 50000 || true\necho "NOW|$(date +%s)"\n`;
+	return `ip -4 -o addr show | awk '{split($4,a,"/"); print "ADDR|"$2"|"a[1]}'\nip -o link | awk '{n=$2; sub(":$","",n); sub("@.*","",n); for(i=3;i<NF;i++) if($i=="link/ether") print "LINK|"n"|"$(i+1)}'\nsudo journalctl -k --since @${Math.floor(Number(since))} -o short-unix --no-pager | grep -E 'agw-|martian|ll header' | tail -n 50000 || true\necho "NOW|$(date +%s)"\n`;
 }
+/** F18 (2026-12-02): the VMs an operation lock holder works on, by EXACT name, for the guard's "legitimately busy".
+ *  Before, any VM whose name occurred anywhere in the holder's free text (a plan summary, with-ops-lock.sh's "<what>")
+ *  was exempt from G2/G3, so a sandbox called after a word of that text ("backup", "local") escaped containment.
+ *  Now only: the "vms" list in owner.json (written by with-ops-lock.sh --vm <name>, repeatable), or, for a plan
+ *  (holder "broker-plan:<id>"), the VM its own record names (resolved.vm; resolved.name for a build or a sandbox
+ *  create, whose new VM's disk dom0 writes). Anything else names no target. Names are checked against the same shape
+ *  the plans accept, so a damaged record cannot exempt by an odd value. */
+export function lockTargets(info: { holder?: unknown; vms?: unknown }, plansDir = join(STATE_DIR, "plans")): string[] {
+	const ok = (n: unknown): n is string => typeof n === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(n);
+	if (Array.isArray(info.vms)) return info.vms.filter(ok).slice(0, 16);
+	const id = typeof info.holder === "string" ? info.holder.match(/^broker-plan:(p-[a-z0-9]{10,40})$/)?.[1] : undefined;
+	if (!id) return [];
+	try {
+		const p = JSON.parse(readFileSync(join(plansDir, `${id}.json`), "utf8"));
+		const r = p?.resolved ?? {};
+		const n = p?.verb === "vm_build" || p?.verb === "sandbox_create" ? r.name : r.vm;
+		return ok(n) ? [n] : [];
+	} catch { return []; }
+}
+/** F18: is an XO backup running? A run counts while its log says pending or running AND it started in the last 6 h:
+ *  a log left "pending" by an interrupted run must not keep the guard's backup exemption on for ever. */
+export function backupRunning(runs: { status?: unknown; started?: unknown }[], now: number): boolean {
+	return (runs ?? []).some((r) => /pending|running/i.test(String(r.status)) && now - Date.parse(String(r.started)) < 6 * 3600_000);
+}
+/** F25 (2026-12-02): agent-gw's per-sender log limit, as scripts/agent-gw-setup.sh sets it (keep the two in step):
+ *  lines per second per source MAC, and the guard event kinds whose log rules share that budget. */
+export const GW_LOG_LIMIT: { perSec: number; kinds: ("lan-drop" | "in-drop" | "martian" | "drop" | "allow")[] } = { perSec: 20, kinds: ["lan-drop", "in-drop", "martian", "drop"] };
 function guardDeps() {
 	return {
 		stateDir: STATE_DIR,
@@ -1083,18 +1114,16 @@ function guardDeps() {
 			cache.clear();
 			return { ok: r.code === 0 && line.startsWith("CONTAIN_OK"), line: scrubCut(line, 500, "head") };
 		},
-		// Legitimately busy: the monthly patch run or an XO backup (all VMs), or a job holding the lock (the VMs its
-		// operation names). XO being down must not stop the guard: then only patch.lock and the lock count.
+		// Legitimately busy: the monthly patch run or an XO backup (all: the guard exempts only VMs it positively knows
+		// are not sandboxes, F18), and the operation lock holder's TARGETS by exact name (lockTargets). XO being down
+		// must not stop the guard: then only patch.lock and the lock count.
 		busy: async () => {
-			if (patchLockHeld(PATCH_LOCK)) return { all: true, vms: [] };
 			let backup = false;
-			try { backup = ((await backups()) as any).recent_runs.some((r: any) => /pending|running/i.test(String(r.status))); } catch {}
+			try { backup = backupRunning(((await backups()) as any).recent_runs, Date.now()); } catch {}
 			const l = lockStatus();
-			const op = l.held && l.info ? String(l.info.op) : "";
-			let names: string[] = [];
-			if (op) try { names = (await vms()).map((v: any) => v.name).filter((n: string) => op.includes(n)); } catch {}
-			return { all: backup, vms: names };
+			return { all: !!l.patch_run || backup, vms: l.held && l.info ? lockTargets(l.info) : [] };
 		},
+		gwLogLimit: GW_LOG_LIMIT,
 		logmd, notify: async (t: string, x: string) => { await notifyMac(t, x); },
 	};
 }
@@ -1772,6 +1801,43 @@ async function selftest(): Promise<number> {
 		rmSync(join(pl, "owner")); // back to the bare, fresh lock the checks below expect
 		check("patch lock: a fresh lock without an owner record counts as held", patchLockHeld(pl, ps("1 1 /sbin/launchd")));
 	}
+	{
+		// F18 (2026-12-02): the guard's "legitimately busy" names lock targets by exact name only. A plan's target comes
+		// from its own record; with-ops-lock.sh --vm writes a "vms" list; free text names nothing.
+		const pd = join(dir, "plans-f18"); mkdirSync(pd, { recursive: true });
+		const plan = (id: string, verb: string, resolved: object) => writeFileSync(join(pd, `${id}.json`), JSON.stringify({ id, verb, resolved, summary: "Re-run backup \"nightly\" on local storage" }));
+		plan("p-f18aaaaaaaaaa", "sandbox_reset", { vm: "sbx-1", owner: "alpha" });
+		plan("p-f18bbbbbbbbbb", "sandbox_create", { name: "sbx-new", owner: "alpha" });
+		plan("p-f18cccccccccc", "rb_backup", { schedule: "s", job: "nightly" });
+		plan("p-f18dddddddddd", "vm_start", { vm: "bad name; x" });
+		check("F18: a plan lock names exactly its own VM (reset: the VM; create/build: the new VM; a backup re-run: none; an odd name: none)",
+			JSON.stringify(lockTargets({ holder: "broker-plan:p-f18aaaaaaaaaa" }, pd)) === '["sbx-1"]' && JSON.stringify(lockTargets({ holder: "broker-plan:p-f18bbbbbbbbbb" }, pd)) === '["sbx-new"]'
+			&& lockTargets({ holder: "broker-plan:p-f18cccccccccc" }, pd).length === 0 && lockTargets({ holder: "broker-plan:p-f18dddddddddd" }, pd).length === 0
+			&& lockTargets({ holder: "broker-plan:p-nosuchplan000" }, pd).length === 0);
+		check("F18: a lock holder's free text names no VM (a sandbox called after a word of it, e.g. 'backup', is not exempt)",
+			lockTargets({ holder: "claude-code:4242", op: "backup local nightly sbx-1" } as any, pd).length === 0
+			&& JSON.stringify(lockTargets({ holder: "claude-code:4242", vms: ["sbx-1", "x y", 5, "lab-a"] }, pd)) === '["sbx-1","lab-a"]');
+		const h = Date.now();
+		check("F18: an XO backup counts as running only while its log says so AND it started in the last 6 h (a stale pending log is ignored)",
+			backupRunning([{ status: "pending", started: new Date(h - 3600_000).toISOString() }], h) && !backupRunning([{ status: "pending", started: new Date(h - 7 * 3600_000).toISOString() }], h)
+			&& !backupRunning([{ status: "success", started: new Date(h).toISOString() }], h) && !backupRunning([{ status: "running", started: "garbage" }], h));
+		// with-ops-lock.sh --vm, run for real under a scratch HOME (its lock lives in ~/.local/share/vmh000-xcpng): the
+		// record carries the names while the command runs, a bad name is refused before anything runs, and without --vm
+		// the record has no vms field (it reads exactly as before).
+		const home = join(dir, "home-f18");
+		mkdirSync(home, { recursive: true });
+		const wol = (args: string[]) => spawnSync("/bin/zsh", [join(SCRIPTS, "with-ops-lock.sh"), ...args], { encoding: "utf8", env: { ...process.env, HOME: home } });
+		const rec = wol(["--vm", "sbx-1", "--vm", "lab-a", "by-hand reset", "--", "/bin/cat", join(home, ".local/share/vmh000-xcpng/ops.lock/owner.json")]);
+		const plain = wol(["plain work", "--", "/bin/cat", join(home, ".local/share/vmh000-xcpng/ops.lock/owner.json")]);
+		const bad = wol(["--vm", "x;y", "w", "--", "/usr/bin/touch", join(home, "ran")]);
+		let recVms: unknown, plainKeys = "";
+		try { recVms = JSON.parse(rec.stdout.split("\n").find((l) => l.startsWith("{")) ?? "").vms; } catch {}
+		try { plainKeys = Object.keys(JSON.parse(plain.stdout.split("\n").find((l) => l.startsWith("{")) ?? "")).join(","); } catch {}
+		check("F18: with-ops-lock.sh --vm records the exact names in owner.json; without it the record is unchanged; a bad name runs nothing",
+			rec.status === 0 && JSON.stringify(recVms) === '["sbx-1","lab-a"]' && plain.status === 0 && plainKeys === "holder,op,pid,since"
+			&& bad.status === 2 && !existsSync(join(home, "ran")) && !existsSync(join(home, ".local/share/vmh000-xcpng/ops.lock")),
+			JSON.stringify({ rec: rec.stdout.slice(0, 300), recErr: rec.stderr.slice(0, 200), plain: plain.stdout.slice(0, 200), bad: bad.stdout.slice(0, 120), badStatus: bad.status }));
+	}
 	rmSync(dir, { recursive: true, force: true });
 
 	const sample = "# Log\n\nintro\n\n## 2026-11-29\n\n**a** one\n\n**b** two\n\n### Hashes\n\n| x | y |\n\n## 2026-11-30\n\n**c** three\nmore\n";
@@ -2033,13 +2099,14 @@ async function selftest(): Promise<number> {
 		// local bash with stub ip, sudo and journalctl (nothing reaches agent-gw): 60 001 matching journal lines, of which
 		// only the newest 50 000 may come back, after an ADDR line and a NOW|<epoch> line. The cut lands just after a
 		// martian line, so the first line kept is an orphaned "ll header" line, which parseGwLog must ignore.
-		const stubs = 'ip() { echo "2: eth0    inet 192.0.2.1/24 brd 192.0.2.255 scope global eth0"; }\nsudo() { "$@"; }\n'
+		const stubs = 'ip() { case "$*" in *link*) echo "3: eth1@if7: <BROADCAST,MULTICAST,UP> mtu 1500 qdisc mq state UP mode DEFAULT qlen 1000\\    link/ether 02:00:00:00:00:7a brd ff:ff:ff:ff:ff:ff";; *) echo "2: eth0    inet 192.0.2.1/24 brd 192.0.2.255 scope global eth0";; esac; }\nsudo() { "$@"; }\n'
 			+ 'journalctl() { /usr/bin/awk \'BEGIN { for (k = 1; k <= 60001; k++) { if (k % 2) printf "%d.000000 gw kernel: IPv4: martian source 10.99.0.9 from 10.99.0.5, on dev eth1\\n", 1700000000 + k; else print "1700000000.000000 gw kernel: ll header: 00000000: 02 00 00 00 00 01 02 00 00 00 00 02 08 00" } }\'; sleep 2; }\n'; // REVIEW-7: a slow journal read
 		const t0 = Math.floor(Date.now() / 1000);
 		const out = spawnSync("/bin/bash", ["-c", stubs + gwScript(1700000000)], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).stdout ?? "";
 		const journal = out.split("\n").filter((l) => /^\d+\.\d+ /.test(l));
 		const nowLine = Number(out.match(/^NOW\|(\d+)$/m)?.[1] ?? NaN);
 		const ev = parseGwLog(out);
+		check("F22: the gateway fetch lists its own NICs' MACs by interface (LINK lines, VLAN suffix cut)", /^LINK\|eth1\|02:00:00:00:00:7a$/m.test(out), out.split("\n").slice(0, 3).join(" / "));
 		check("H01: the gateway fetch returns its addresses, its clock (NOW) and at most the newest 50 000 journal lines", /^ADDR\|eth0\|192\.0\.2\.1$/m.test(out)
 			&& Math.abs(nowLine - t0) < 60 && journal.length === 50_000 && journal.at(-1)!.startsWith("1700060001.") && ev.length === 25_000 && ev[0].at === 1700010003_000,
 			`${journal.length} lines, NOW ${nowLine}, ${ev.length} events, first ${ev[0]?.at}`);

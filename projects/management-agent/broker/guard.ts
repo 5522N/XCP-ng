@@ -11,6 +11,18 @@
 // Attribution of G1/G5 is by the SENDER'S MAC as XAPI knows it (an address alone could be a sibling's, to frame
 // it); a MAC nobody owns is reported, never contained, and all such senders on one gateway interface share ONE
 // finding per rule (F13: a guest making up source MACs must not open a finding per MAC).
+// F22 (2026-12-02, owner's decision): a source MAC is the sender's own word unless XAPI makes every guest on that
+// segment send with its own MAC. So a MAC names a VM (and may lead to a pause) only when attribution is CERTAIN:
+// the logged IN= interface is agent-gw's NIC on the very XAPI network of the VIF that owns the MAC, that network
+// has no physical interface (no LAN host can inject frames), every other guest VIF on it is locked (locking-mode
+// "locked", or "disabled", which sends nothing), the sender's own VIF is "locked" with the frame's source address
+// in its ipv4-allowed, and the network has been seen fully locked since before the event (with a clock margin). In
+// every other case the event goes into a per-interface pool: alert only, the candidate VM named in the evidence,
+// never a pause (fail closed). Before a MAC-attributed pause the inventory is read again.
+// F25 (2026-12-02): agent-gw rate-limits its logged drops per sending MAC (scripts/agent-gw-setup.sh). The pool
+// judges all non-certain senders of one interface TOGETHER (MAC rotation cannot split the count), and a certain
+// sender that keeps its own log budget full for the window is a G1/G5 signal in its own right (it could hide a
+// scan under its own flood).
 //
 // Modes (guard.json in the state directory, edited only on the Mac by scripts/guard-ctl.sh; there is no HTTP
 // route to change it, so neither the agent nor the model can): per scope, "observe" (report what it WOULD do) or
@@ -20,8 +32,13 @@
 // From the act_from date of a scope, the guard switches that scope to act by itself ONLY if the observe period
 // produced no would-act findings for it AND the guard really observed that scope for 24 h of successful ticks
 // (state "observed"; a lost state file starts again); otherwise it stays in observe and says so (once a day).
-// Suppressed while a VM is legitimately busy (G2-G4): a job holds the operation lock naming it, the monthly patch
-// run (patch.lock), or an XO backup running. A test hold (guard-hold.json) exempts named VMs until a time.
+// Suppressed while a VM is legitimately busy (G2-G4): it is a TARGET the operation lock's holder names exactly
+// (a plan's VM, or `with-ops-lock.sh --vm <name>`), or the monthly patch run (patch.lock) or an XO backup runs AND
+// the VM is positively known (complete inventory, tags read) not to be a sandbox. F18 (2026-12-02): neither job
+// touches sandboxes, so they never switch a sandbox's G2/G3 off, and the holder's free text is never matched.
+// A test hold (guard-hold.json) exempts named VMs until a time.
+// G3 (F36, 2026-12-02, owner's decision "alert if unsure"): a VM is named (and may be paused) only when the
+// attribution is certain; otherwise an alert with no VM is raised (see hostRules).
 // Containment, release and every finding are logged in LOG.md and notified (macOS).
 import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -46,8 +63,16 @@ export type VmSample = { uuid: string; name: string; domid: number; vcpus: numbe
 /** sr.size is 0 when the sample carried no usable storage reading; incomplete = the sample was cut short (no END
  *  line) or its storage line was missing or empty: such a sample is never used by the rules. */
 export type HostSample = { at: number; vms: VmSample[]; sr: { used: number; size: number }; incomplete?: boolean; duplicates?: string[] };
-/** Slow-changing inventory (refreshed every few minutes): tags and NIC MACs. */
-export type Inventory = { vms: Record<string, { name: string; tags: string[] }>; macs: Record<string, string> /* mac -> vm uuid */ };
+/** One guest NIC as XAPI describes it (F22): its MAC, locking-mode ("locked", "unlocked", "disabled" or
+ *  "network_default"), the IPv4 addresses it may send from, and its network. */
+export type VifInfo = { vm: string; mac: string; locking: string; ipv4: string[]; network: string };
+/** Slow-changing inventory (refreshed every few minutes): tags and NIC MACs, and (F22) every guest NIC with its
+ *  locking state and the networks with their number of physical interfaces. tagsKnown (F18): the VM's record carried
+ *  a tags field; only then can "not a sandbox" be believed. dupMacs: MACs found on more than one guest NIC. */
+export type Inventory = {
+	vms: Record<string, { name: string; tags: string[]; tagsKnown?: boolean }>; macs: Record<string, string> /* mac -> vm uuid */;
+	vifs?: VifInfo[]; nets?: Record<string, { name: string; pifs: number }>; dupMacs?: string[];
+};
 /** One agent-gw log event. */
 export type GwEvent = { at: number; kind: "lan-drop" | "in-drop" | "martian" | "drop" | "allow"; iface: string; mac?: string; src?: string; dst?: string; proto?: string; dport?: number };
 export type Finding = {
@@ -153,21 +178,55 @@ sr=$(xe sr-list name-label="Local storage" --minimal)
 echo "SR|$(xe sr-param-get uuid=$sr param-name=physical-utilisation)|$(xe sr-param-get uuid=$sr param-name=physical-size)"
 echo "END|1"
 `;
-/** Inventory: tags and NIC MACs from XAPI (every few minutes). */
+/** Inventory: tags, NICs and networks from XAPI (every few minutes). F18/F22 (2026-12-02): three whole-list xe
+ *  calls (all or nothing each, instead of one xe call per VM and NIC, where a failed tags read looked like "no
+ *  tags", i.e. not a sandbox), each followed by an ERR line when it fails, and an END line last. parseInventory
+ *  refuses a read without END or with an ERR, so a short read (an ssh cut at 25 s, xe failing) keeps the last
+ *  good inventory and counts as a failed source instead of replacing it. */
 export const INVENTORY_SCRIPT = `
-for u in $(xe vm-list is-control-domain=false is-a-snapshot=false --minimal | tr , ' '); do
-  echo "VM|$u|$(xe vm-param-get uuid=$u param-name=tags | tr -d ' ')|$(xe vm-param-get uuid=$u param-name=name-label)"
-  # VMs only: a snapshot's NIC records carry the same MAC as its VM's.
-  for m in $(xe vif-list vm-uuid=$u params=MAC --minimal | tr , ' '); do echo "VIF|$u|$m"; done
-done
+echo "SEC|vms"
+xe vm-list is-control-domain=false is-a-snapshot=false params=uuid,name-label,tags || echo "ERR|vms"
+echo "SEC|vifs"
+xe vif-list params=uuid,vm-uuid,MAC,locking-mode,ipv4-allowed,network-uuid || echo "ERR|vifs"
+echo "SEC|nets"
+xe network-list params=uuid,name-label,PIF-uuids || echo "ERR|nets"
+echo "END|1"
 `;
+/** Parse INVENTORY_SCRIPT's output: xe's record listing ("key ( RO)  : value" lines, a record starting at its uuid
+ *  line) in three sections. Throws when the read is not whole (no END line, an ERR line, a missing section, or no VM
+ *  at all), so the caller keeps its last good inventory. Sets (tags, ipv4-allowed, PIF-uuids) are split on ";" or ","
+ *  (xe prints sets with "; " in listings; tags were read as ", " separated before). Only NICs of the listed VMs are
+ *  kept: a snapshot's or template's NIC records carry the same MAC as a real VM's. */
 export function parseInventory(text: string): Inventory {
-	const inv: Inventory = { vms: {}, macs: {} };
-	for (const l of text.split("\n")) {
-		const f = l.split("|");
-		if (f[0] === "VM" && f.length >= 4) inv.vms[f[1]] = { tags: f[2] ? f[2].split(",") : [], name: f.slice(3).join("|") };
-		else if (f[0] === "VIF" && f.length >= 3) inv.macs[f[2].toLowerCase()] = f[1];
+	const lines = text.split("\n");
+	if (!lines.some((l) => l.trim() === "END|1")) throw new Error("inventory read cut short (no END line)");
+	const err = lines.find((l) => l.startsWith("ERR|"));
+	if (err) throw new Error(`inventory: xe failed (${err.slice(4, 20)})`);
+	const recs: Record<string, Record<string, string>[]> = {};
+	let sec = "", cur: Record<string, string> | undefined;
+	for (const l of lines) {
+		const s = l.match(/^SEC\|(\w+)$/);
+		if (s) { sec = s[1]; recs[sec] = []; cur = undefined; continue; }
+		const m = l.match(/^\s*([A-Za-z0-9_-]+)\s*\(\s*[RSOW]+\s*\)\s*:\s?(.*)$/);
+		if (!m || !sec) continue;
+		if (m[1] === "uuid") { cur = {}; recs[sec].push(cur); }
+		if (cur) cur[m[1]] = m[2].trim();
 	}
+	for (const k of ["vms", "vifs", "nets"]) if (!recs[k]) throw new Error(`inventory: section ${k} missing`);
+	const set = (v: string | undefined) => (v ?? "").split(/[;,]/).map((x) => x.trim()).filter(Boolean);
+	const inv: Inventory = { vms: {}, macs: {}, vifs: [], nets: {}, dupMacs: [] };
+	for (const r of recs.vms) if (r.uuid) inv.vms[r.uuid] = { name: r["name-label"] ?? "", tags: set(r.tags), tagsKnown: "tags" in r };
+	if (!Object.keys(inv.vms).length) throw new Error("inventory: no VM listed");
+	for (const r of recs.nets) if (r.uuid) inv.nets![r.uuid] = { name: r["name-label"] ?? "", pifs: set(r["PIF-uuids"]).length };
+	const seen = new Map<string, number>();
+	for (const r of recs.vifs) {
+		const vm = r["vm-uuid"], mac = (r.MAC ?? "").toLowerCase();
+		if (!vm || !inv.vms[vm] || !/^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/.test(mac)) continue;
+		inv.vifs!.push({ vm, mac, locking: r["locking-mode"] ?? "", ipv4: set(r["ipv4-allowed"]), network: r["network-uuid"] ?? "" });
+		seen.set(mac, (seen.get(mac) ?? 0) + 1);
+		inv.macs[mac] ??= vm;
+	}
+	inv.dupMacs = [...seen].filter(([, n]) => n > 1).map(([m]) => m);
 	return inv;
 }
 
@@ -195,59 +254,124 @@ export function parseReleased(text: string, uuids: string[]): Set<string> {
 // ---------------------------------------------------------------------------------------------------
 // Rules (pure)
 // ---------------------------------------------------------------------------------------------------
-export type Hit = { rule: Finding["rule"]; uuid?: string; vm: string; evidence: string };
+/** g3 (F36): for a G3 hit that names no VM, what made the attribution uncertain, so the tick can tell whether
+ *  every source of the doubt is legitimately busy (see the suppression in tick()). */
+export type G3Detail = {
+	growth: number; minutes: number; unattributed: number;
+	unknown: { uuid?: string; name: string; why: string }[];          // VMs whose writes in the window cannot be known
+	writers: { uuid: string; name: string; bytes: number }[];        // VMs whose writes are known, most first
+};
+export type Hit = { rule: Finding["rule"]; uuid?: string; vm: string; evidence: string; g3?: G3Detail };
 const MIN = 60_000;
 
-/** G1/G5 over the events of the last 5 minutes. gwAddr: the gateway's own address per interface. Each sender (MAC) is
- *  judged on its own; hits from senders XAPI does not know are returned as at most one hit per rule and interface,
- *  labelled "unknown sender on <iface>" with no uuid (F13). */
-export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: GuardConfig["thresholds"], gwAddr: Record<string, string>): Hit[] {
+/** F22: what the gateway rules need besides the events and the inventory. links: agent-gw's NIC MAC per interface
+ *  (read from agent-gw's kernel, `ip -o link`); lockedSince: when the network (XAPI uuid) was first seen fully locked
+ *  in an unbroken run of inventory reads, given the gateway VM (whose own NICs do not count), or undefined;
+ *  marginMs: how much later than that an event must be to count (clock skew between agent-gw and the Mac, and the
+ *  read itself); ceiling (F25): agent-gw's logged lines per second per sending MAC, and which event kinds share that
+ *  budget; undefined = not judged. Without a context nothing is ever certain (fail closed). */
+export type AttrCtx = {
+	links: Record<string, string>;
+	lockedSince: (network: string, gwVm: string) => number | undefined;
+	marginMs: number;
+	ceiling?: { perSec: number; kinds: GwEvent["kind"][] };
+};
+/** F25: share of a sender's whole log budget over the 5-minute window that counts as "kept at the ceiling" (the
+ *  budget is perSec x 300 lines; the burst and the window's ragged ends make the full figure unreachable). */
+export const CEILING_SHARE = 0.8;
+/** F25: distinct source MACs XAPI does not know, on one gateway interface in 5 minutes, that count as a guest making
+ *  up MACs (alert only: such senders can never be named). */
+export const FORGED_MACS = 8;
+
+/** F22: is this event's source MAC CERTAINLY its sender's? Returns the VM uuid when it is; otherwise the candidate
+ *  VM (when XAPI knows the MAC at all) and why it cannot be trusted. Rules in the header comment. */
+export function attribute(e: GwEvent, inv: Inventory, ctx: AttrCtx | undefined): { uuid?: string; candidate?: string; why: string } {
+	if (!e.mac) return { why: "no source MAC" };
+	const cand = inv.macs[e.mac];
+	if (!cand) return { why: "MAC unknown to XAPI" };
+	const no = (why: string) => ({ candidate: cand, why });
+	if (!ctx || !inv.vifs || !inv.nets) return no("NIC locking state not read");
+	if (inv.dupMacs?.includes(e.mac)) return no("MAC on more than one NIC");
+	const vif = inv.vifs.find((v) => v.mac === e.mac)!;
+	const gwMac = ctx.links[e.iface];
+	const gwVif = gwMac ? inv.vifs.find((v) => v.mac === gwMac) : undefined;
+	if (!gwVif) return no(`agent-gw's ${e.iface} not matched to an XAPI network`);
+	if (gwVif.network !== vif.network) return no(`its NIC is not on the network agent-gw's ${e.iface} serves`);
+	const net = inv.nets[vif.network];
+	if (!net) return no("its network is not in the inventory");
+	if (net.pifs > 0) return no("its network has a physical interface (hosts outside XAPI can send there)");
+	if (vif.locking !== "locked") return no(`its NIC is not locked to its MAC (locking-mode ${vif.locking || "unknown"})`);
+	const open = inv.vifs.find((v) => v.network === vif.network && v.vm !== gwVif.vm && v.locking !== "locked" && v.locking !== "disabled");
+	if (open) return no(`another NIC on its network is not locked (${inv.vms[open.vm]?.name ?? open.vm})`);
+	if (e.src && e.src !== "0.0.0.0" && !vif.ipv4.includes(e.src)) return no(`source ${e.src} is not an address its NIC may send from`);
+	const since = ctx.lockedSince(vif.network, gwVif.vm);
+	if (since === undefined || e.at < since + ctx.marginMs) return no("its network was not yet seen fully locked when this was sent");
+	return { uuid: cand, why: "" };
+}
+
+/** G1/G5 over the events of the last 5 minutes. gwAddr: the gateway's own address per interface.
+ *  Events whose sender is CERTAIN (attribute()) are judged per VM and may name it. Every other event of an
+ *  interface (MAC unknown to XAPI, no MAC, or a MAC that cannot be trusted) goes into ONE pool per interface, judged
+ *  as a whole and reported as at most one hit per rule, labelled "unknown sender on <iface>" with no uuid: alert only.
+ *  F13: the label names the interface (set by agent-gw's kernel, never by the guest), so made-up MACs cannot mint
+ *  findings; F25: judged together, a guest rotating its MAC per frame cannot split the count below the thresholds. */
+export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: GuardConfig["thresholds"], gwAddr: Record<string, string>, ctx?: AttrCtx): Hit[] {
 	const win = events.filter((e) => e.at > now - 5 * MIN);
-	const per = new Map<string, { private: Set<string>; martian: number; gwPorts: Set<string>; iface: string }>();
+	type Acc = { private: Set<string>; martian: number; gwPorts: Set<string>; iface: string; lines: number; gwLines: number;
+		macs: Set<string>; unknownMacs: Set<string>; cands: Map<string, string> };
+	const acc = (iface: string): Acc => ({ private: new Set(), martian: 0, gwPorts: new Set(), iface, lines: 0, gwLines: 0, macs: new Set(), unknownMacs: new Set(), cands: new Map() });
+	const per = new Map<string, Acc>(), pool = new Map<string, Acc>();
 	for (const e of win) {
+		const a = attribute(e, inv, ctx);
+		const s = a.uuid ? (per.get(a.uuid) ?? per.set(a.uuid, acc(e.iface)).get(a.uuid)!) : (pool.get(e.iface) ?? pool.set(e.iface, acc(e.iface)).get(e.iface)!);
+		// F25: every logged line that shares the sender's budget counts towards its ceiling, BEFORE the filters below
+		// (floods to link-local, broadcast or port-less targets are ignored as probes but still eat the budget).
+		if (ctx?.ceiling?.kinds.includes(e.kind)) { s.lines++; if (e.kind === "in-drop" && e.dst === gwAddr[e.iface]) s.gwLines++; }
+		if (!a.uuid) {
+			if (e.mac) { s.macs.add(e.mac); if (!a.candidate) s.unknownMacs.add(e.mac); } else s.macs.add("no MAC");
+			if (a.candidate && s.cands.size < 8 && !s.cands.has(a.candidate)) s.cands.set(a.candidate, a.why);
+		}
 		if (e.kind === "allow" || e.kind === "drop") continue; // internet traffic: allowed, or simply not on the list
-		const key = e.mac ? `mac:${e.mac}` : `iface:${e.iface}`;
-		const s = per.get(key) ?? { private: new Set<string>(), martian: 0, gwPorts: new Set<string>(), iface: e.iface };
 		if (e.kind === "martian") s.martian++;
 		else if (e.dst && !ignorable(e.dst)) {
 			const target = `${e.dst}:${e.proto ?? "?"}${e.dport !== undefined ? `/${e.dport}` : ""}`;
 			if (e.kind === "in-drop" && e.dst === gwAddr[e.iface]) s.gwPorts.add(target); // the gateway's own address: G5
 			else if (isPrivate(e.dst)) s.private.add(target);                                  // LAN, other owners, other gateways: G1
 		}
-		per.set(key, s);
 	}
 	const hits: Hit[] = [];
-	// F13: senders XAPI cannot name (a MAC no VM owns, or no MAC at all) are judged one by one as before, but their
-	// hits are then MERGED into one hit per rule and interface. A finding is keyed by rule and VM label, so a label
-	// that carried the MAC let a guest that sends frames with made-up source MACs open one finding per MAC without
-	// limit (each one a LOG.md entry and a macOS notification, awaited inside the tick): the tick stretched past G2's
-	// window and real findings were pushed out of the record. The interface is set by agent-gw's kernel, never by the
-	// guest, so these labels are bounded by the gateway's NICs. Such hits never carry a uuid: alert only, as before.
-	// unknown: "<rule>|<iface>" -> the first hit's evidence and every unknown sender over the threshold there.
-	const unknown = new Map<string, { rule: Hit["rule"]; iface: string; evidence: string; senders: string[] }>();
-	for (const [key, s] of per) {
-		const mac = key.startsWith("mac:") ? key.slice(4) : undefined;
-		const uuid = mac ? inv.macs[mac] : undefined;
-		const add = (rule: Hit["rule"], evidence: string) => {
-			if (uuid) { hits.push({ rule, uuid, vm: inv.vms[uuid]?.name ?? uuid, evidence }); return; }
-			const k = `${rule}|${s.iface}`, u = unknown.get(k), sender = mac ?? "no MAC";
-			if (u) u.senders.push(sender); else unknown.set(k, { rule, iface: s.iface, evidence, senders: [sender] });
-		};
-		if (s.private.size >= th.g1_distinct || s.martian >= th.g1_martian)
-			add("G1", `${s.private.size} private destinations in 5 min (${[...s.private].slice(0, 6).join(", ")})${s.martian ? `, ${s.martian} spoofed-source packets` : ""}`);
-		if (s.gwPorts.size >= th.g5_ports)
-			add("G5", `${s.gwPorts.size} gateway ports tried in 5 min (${[...s.gwPorts].slice(0, 6).join(", ")})`);
+	const g1 = (s: Acc) => `${s.private.size} private destinations in 5 min (${[...s.private].slice(0, 6).join(", ")})${s.martian ? `, ${s.martian} spoofed-source packets` : ""}`;
+	const g5 = (s: Acc) => `${s.gwPorts.size} gateway ports tried in 5 min (${[...s.gwPorts].slice(0, 6).join(", ")})`;
+	const full = ctx?.ceiling ? CEILING_SHARE * ctx.ceiling.perSec * 300 : Infinity;
+	for (const [uuid, s] of per) {
+		const vm = inv.vms[uuid]?.name ?? uuid;
+		// F25: a certain sender whose own logged drops filled its budget for the window: what it tried cannot all be
+		// seen. Gateway-address lines are G5's signal, the rest G1's.
+		const atCeiling = s.lines >= full;
+		const ceil = `; its logged drops kept agent-gw's per-sender log limit full for 5 min (${s.lines} lines), so what it tried cannot all be seen`;
+		if (s.private.size >= th.g1_distinct || s.martian >= th.g1_martian || (atCeiling && s.gwLines * 2 < s.lines)) hits.push({ rule: "G1", uuid, vm, evidence: g1(s) + (atCeiling ? ceil : "") });
+		if (s.gwPorts.size >= th.g5_ports || (atCeiling && s.gwLines * 2 >= s.lines)) hits.push({ rule: "G5", uuid, vm, evidence: g5(s) + (atCeiling ? ceil : "") });
 	}
-	// The label names the interface only (stable from tick to tick, so the open finding is updated rather than a new
-	// one made); the senders go into the evidence, a few of them by MAC.
-	for (const u of unknown.values()) {
-		const n = u.senders.length, some = u.senders.slice(0, 4).join(", ") + (n > 4 ? ` and ${n - 4} more` : "");
-		hits.push({ rule: u.rule, uuid: undefined, vm: `unknown sender on ${u.iface}`,
-			evidence: n === 1 ? `${u.evidence}, from ${some}` : `${n} senders unknown to XAPI over the threshold (${some}); the first: ${u.evidence}` });
+	for (const s of pool.values()) {
+		const n = s.macs.size, some = [...s.macs].slice(0, 4).join(", ") + (n > 4 ? ` and ${n - 4} more` : "");
+		const cands = [...s.cands].map(([u, why]) => `${inv.vms[u]?.name ?? u} (${why})`).join("; ");
+		const who = `${n} sender MAC${n === 1 ? "" : "s"} that cannot be attributed with certainty (${some})${cands ? `; possible sender${s.cands.size === 1 ? "" : "s"}: ${cands}` : ""}`;
+		const vm = `unknown sender on ${s.iface}`;
+		// F25: a guest on an unlocked NIC making up a new MAC per frame is still reported (never named): by the number
+		// of MACs XAPI does not know, or by the pool's logged lines reaching one sender's whole budget.
+		const forged = (s.unknownMacs.size >= FORGED_MACS ? `; ${s.unknownMacs.size} source MACs unknown to XAPI (a guest making up MACs?)` : "")
+			+ (s.lines >= full ? `; ${s.lines} logged drops in 5 min, a whole sender's log budget or more` : "");
+		if (s.private.size >= th.g1_distinct || s.martian >= th.g1_martian || forged) hits.push({ rule: "G1", vm, evidence: `${g1(s)}${forged}, together from ${who}` });
+		if (s.gwPorts.size >= th.g5_ports) hits.push({ rule: "G5", vm, evidence: `${g5(s)}, together from ${who}` });
 	}
 	return hits;
 }
 
+/** F36: the share of the SR's growth that may be left unexplained by the VMs' known writes before naming a writer is
+ *  no longer certain (VHD metadata, rounding of the 30-second samples). */
+export const G3_UNATTRIBUTED = 0.1;
+/** F36: the label of a G3 alert that names no VM (stable, so one finding is updated rather than new ones made). */
+export const G3_UNNAMED = "local SR (writer not certain)";
 /** G2-G4 over the host samples (oldest first). */
 export function hostRules(samples: HostSample[], th: GuardConfig["thresholds"]): Hit[] {
 	const hits: Hit[] = [];
@@ -282,11 +406,54 @@ export function hostRules(samples: HostSample[], th: GuardConfig["thresholds"]):
 		if (grow > 0) {
 			const minutes = (last.sr.size - last.sr.used) / grow / 60;
 			if (minutes < th.g3_minutes) {
-				const writes = last.vms.map((v) => ({ v, w: rate(a, last, v.uuid, "wsect") ?? 0 })).sort((x, y) => y.w - x.w);
-				const total = writes.reduce((n, x) => n + x.w, 0);
-				const top = writes[0];
-				if (top && total > 0 && top.w / total >= th.g3_share)
-					hits.push({ rule: "G3", uuid: top.v.uuid, vm: top.v.name, evidence: `local SR full in ${minutes.toFixed(0)} min at +${(grow / 2 ** 20).toFixed(0)} MiB/s; this VM wrote ${(100 * top.w / total).toFixed(0)} % of it` });
+				// F36 (2026-12-02, owner's decision "alert if unsure"): name a VM only when the attribution is certain.
+				// The rule used to read each VM's writes through rate(), which returns nothing for a domain whose counter
+				// restarted (a guest reboot), and then counted that as zero: a filler that rebooted itself vanished from
+				// the sum and whoever wrote most of the rest got the blame (and a pause). Now, over the window [a, last]:
+				//  - every VM seen in ANY sample of the window is accounted for (one that halts just before the last
+				//    sample does not vanish either). Its writes are KNOWN only when it is in both end samples with the
+				//    same domain id (a restart gives a new one, even if its counter happens not to fall) and a counter
+				//    that did not fall; otherwise it is an unknown interval. A name held by two domains (E097, left out
+				//    of the sample) is unknown too;
+				//  - known writes (sectors x 512) are compared with the SR's growth in bytes. Growth they leave
+				//    unexplained beyond G3_UNATTRIBUTED (dom0 writing a new VM's image, a VM not sampled) is a doubt;
+				//  - certain = no unknown interval, the growth explained, the top writer's own writes could make
+				//    g3_share of the growth, AND everyone else's writes together could not make more than the rest
+				//    (1 - g3_share). The last condition is the bystander case: a VM that overwrote its own data, or wrote
+				//    to a disk on another SR (which grows nothing here), can no longer be named just for writing most.
+				// Anything else gives an alert with no VM (stable label G3_UNNAMED), the doubt in the evidence and in
+				// `g3` for the tick (which may suppress it while every source of the doubt is legitimately busy).
+				// Caveat (VHD allocation): a sole filler writing sparsely (a new 2 MiB block per small write) grows the
+				// SR far more than it writes, so it is now alerted, not named.
+				const win = samples.filter((s) => s.at >= a.at && s.at <= last.at);
+				const seen = new Map<string, string>();
+				for (const s of win) for (const v of s.vms) seen.set(v.uuid, v.name);
+				const writers: G3Detail["writers"] = [], unknown: G3Detail["unknown"] = [];
+				for (const [uuid, name] of seen) {
+					const x = a.vms.find((v) => v.uuid === uuid), y = last.vms.find((v) => v.uuid === uuid);
+					if (x && y && x.domid === y.domid && y.wsect >= x.wsect) writers.push({ uuid, name, bytes: (y.wsect - x.wsect) * 512 });
+					else unknown.push({ uuid, name, why: !x ? "started or appeared during the window" : !y ? "stopped, restarted or not sampled at the end of the window" : x.domid !== y.domid ? "restarted (new domain)" : "its write counter fell" });
+				}
+				for (const n of new Set(win.flatMap((s) => s.duplicates ?? []))) unknown.push({ name: n, why: "name held by two domains, not sampled" });
+				writers.sort((x, y) => y.bytes - x.bytes);
+				const growth = last.sr.used - a.sr.used;
+				const known = writers.reduce((n, x) => n + x.bytes, 0);
+				const unattributed = Math.max(0, growth - known);
+				const top = writers[0], others = known - (top?.bytes ?? 0);
+				const head = `local SR full in ${minutes.toFixed(0)} min at +${(grow / 2 ** 20).toFixed(0)} MiB/s`;
+				const pct = (b: number) => `${(100 * b / growth).toFixed(0)} %`;
+				if (top && !unknown.length && unattributed <= G3_UNATTRIBUTED * growth && top.bytes >= th.g3_share * growth && others <= (1 - th.g3_share) * growth)
+					hits.push({ rule: "G3", uuid: top.uuid, vm: top.name, evidence: `${head}; this VM wrote ${pct(top.bytes)} of the growth, all other VMs together ${pct(others)}` });
+				else {
+					const why = [
+						...unknown.slice(0, 4).map((u) => `${u.name} ${u.why}`),
+						...(unattributed > G3_UNATTRIBUTED * growth ? [`${pct(unattributed)} of the growth written by no sampled VM`] : []),
+						...(top && others > (1 - th.g3_share) * growth ? [`other VMs wrote ${pct(others)} of the growth too`] : []),
+						...(top && top.bytes < th.g3_share * growth ? [`the most any one VM wrote is ${pct(top.bytes)} of the growth`] : []),
+					];
+					hits.push({ rule: "G3", vm: G3_UNNAMED, evidence: `${head}; no VM can be named as the writer with certainty: ${why.join("; ") || "no VM sampled"}${writers.length ? `. Known writers: ${writers.slice(0, 3).map((w) => `${w.name} ${pct(w.bytes)}`).join(", ")}` : ""}`,
+						g3: { growth, minutes, unattributed, unknown, writers } });
+				}
 			}
 		}
 	}
@@ -301,7 +468,13 @@ export type GuardDeps = {
 	dom0: (script: string) => Promise<string>;           // bash on dom0, stdout
 	gwLog: (sinceSec: number) => Promise<string>;        // agent-gw: "ADDR|<iface>|<ip>" lines, then journalctl -k -o short-unix since
 	contain: (vm: string, reason: string) => Promise<{ ok: boolean; line: string }>; // scripts/vm-contain.sh pause
-	busy: () => Promise<{ all: boolean; vms: string[] }>; // legitimately busy: patch run / backup (all), or lock op names
+	/** Legitimately busy. all: the monthly patch run or an XO backup runs (exempts only VMs positively known not to be
+	 *  sandboxes, F18); vms: the EXACT names of the operation lock holder's targets (a plan's VM, or with-ops-lock.sh
+	 *  --vm), never words of its text. */
+	busy: () => Promise<{ all: boolean; vms: string[] }>;
+	/** F25: agent-gw's per-sender log limit (lines per second per source MAC) and the event kinds that share it; when
+	 *  absent, the ceiling signal is not judged. */
+	gwLogLimit?: { perSec: number; kinds: GwEvent["kind"][] };
 	logmd: (t: string) => Promise<void>;
 	notify: (title: string, text: string) => Promise<void>;
 	now?: () => number;
@@ -395,6 +568,34 @@ export function createGuard(d: GuardDeps) {
 	const samples: HostSample[] = [];
 	let events: GwEvent[] = [];
 	let inv: Inventory = { vms: {}, macs: {} }, invAt = 0;
+	// F22: one entry per accepted inventory read (newest last, the last 30 minutes, in memory: after a restart nothing
+	// is certain until the networks have been seen locked again): per network, the VMs that have a NIC on it which is
+	// neither locked nor disabled, and its number of physical interfaces.
+	type InvSnap = { at: number; open: Record<string, string[]>; pifs: Record<string, number> };
+	let invHist: InvSnap[] = [];
+	const takeInv = (next: Inventory, at: number) => {
+		inv = next; invAt = at;
+		const open: Record<string, string[]> = {}, pifs: Record<string, number> = {};
+		for (const [u, n] of Object.entries(next.nets ?? {})) { pifs[u] = n.pifs; open[u] = []; }
+		for (const v of next.vifs ?? []) if (v.locking !== "locked" && v.locking !== "disabled") (open[v.network] ??= []).push(v.vm);
+		invHist = [...invHist.filter((s) => s.at > at - 30 * MIN && s.at < at), { at, open, pifs }];
+	};
+	/** F22: the time of the oldest read in the unbroken run of reads (up to the newest) in which `network` existed, had
+	 *  no physical interface and no NIC other than the gateway VM's that was not locked; undefined when the newest read
+	 *  does not show it so. Locking may have happened at any moment since the read before, so the run's first read
+	 *  time is the earliest moment known to be locked. */
+	const lockedSince = (network: string, gwVm: string): number | undefined => {
+		let since: number | undefined;
+		for (let i = invHist.length - 1; i >= 0; i--) {
+			const s = invHist[i];
+			if (!(network in s.pifs) || s.pifs[network] > 0 || (s.open[network] ?? []).some((vm) => vm !== gwVm)) break;
+			since = s.at;
+		}
+		return since;
+	};
+	let gwLinks: Record<string, string> = {}; // F22: agent-gw's NIC MAC per interface, from its last good read
+	let certainOff = false; // F22: set for one tick when the re-read before a pause failed: nothing is certain then
+	let g3Suppressed = 0, g3SuppressedLast: { at: string; evidence: string } | undefined; // F36: nameless G3 alerts held back while busy
 	let running = false;
 	let incompleteRun = 0; // incomplete host samples in a row (in memory): the owner is told at the fourth
 	let saveError: string | undefined; // the last failed state write (in memory: it could not be saved), see E103
@@ -412,7 +613,7 @@ export function createGuard(d: GuardDeps) {
 	async function knowVm(uuid: string | undefined, t: number) {
 		if (!uuid || inv.vms[uuid] || t - Math.max(invAt, invTried) <= MIN) return;
 		invTried = t;
-		try { inv = parseInventory(await d.dom0(INVENTORY_SCRIPT)); invAt = t; } catch {}
+		try { takeInv(parseInventory(await d.dom0(INVENTORY_SCRIPT)), t); } catch {}
 	}
 
 	/** Scope and whether the guard may act on this VM for this rule. */
@@ -495,7 +696,9 @@ export function createGuard(d: GuardDeps) {
 			const failed: string[] = [];
 			const why = (e: any) => String(e?.message ?? e).slice(0, 200);
 			// A failed inventory refresh keeps the last good inventory and is retried on the next tick.
-			if (t - invAt > 5 * MIN) { try { inv = parseInventory(await d.dom0(INVENTORY_SCRIPT)); invAt = t; } catch (e) { failed.push(`dom0 inventory: ${why(e)}`); } }
+			// F18: a read that is not whole (parseInventory throws) is a failed source too, never a smaller inventory.
+			if (t - invAt > 5 * MIN) { try { takeInv(parseInventory(await d.dom0(INVENTORY_SCRIPT)), t); } catch (e) { failed.push(`dom0 inventory: ${why(e)}`); } }
+			certainOff = false;
 			try {
 				// An incomplete sample (cut short, or no storage reading) is dropped: the rules then simply see a gap.
 				const sample = parseHostSample(await d.dom0(SAMPLE_SCRIPT), t);
@@ -526,6 +729,11 @@ export function createGuard(d: GuardDeps) {
 				const addr: Record<string, string> = {};
 				for (const m of gwText.matchAll(/^ADDR\|(\S+)\|(\d+\.\d+\.\d+\.\d+)$/gm)) addr[m[1]] = m[2];
 				if (Object.keys(addr).length) gwAddr = addr;
+				// F22: "LINK|<iface>|<mac>" lines, agent-gw's own NICs as its kernel names them (kept from the last good
+				// read, like the addresses): they tie a logged IN= interface to an XAPI network through the NIC's MAC.
+				const links: Record<string, string> = {};
+				for (const m of gwText.matchAll(/^LINK\|(\S+)\|([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})$/gm)) links[m[1]] = m[2].toLowerCase();
+				if (Object.keys(links).length) gwLinks = links;
 				// E098: event times are agent-gw's clock, the 5-minute window is the Mac's. When the gateway prints its
 				// own time ("NOW|<epoch seconds>", a line the broker's fetch script adds), a difference of more than a
 				// minute is reported once per run of it: far behind, G1/G5 see nothing; far ahead, events count too long.
@@ -551,10 +759,40 @@ export function createGuard(d: GuardDeps) {
 			while (events.length && events[0].at < t - 6 * MIN) events.shift();
 			const holds: Record<string, string> = readJson<any>(holdFile, { vms: {} }).vms ?? {};
 			const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
+			const held = (name: string) => !!holds[name] && Date.parse(holds[name]) > t;
+			/** F18: is this VM legitimately busy? It is a target the lock holder names EXACTLY, or a backup or patch
+			 *  run is on and the inventory positively says it is not a sandbox (tags read, no sandbox tag). A VM the
+			 *  inventory does not know (new, or the read failed) is not exempt: fail closed. */
+			const exempt = (uuid: string | undefined, name: string) => {
+				if (busy.vms.includes(name)) return true;
+				if (!busy.all || !uuid) return false;
+				const v = inv.vms[uuid];
+				return !!v && v.tagsKnown === true && !v.tags.includes("sandbox");
+			};
+			/** F36: may a G3 alert that names no VM be held back? Only while EVERY source of the doubt is legitimately
+			 *  busy: each VM with an unknown interval is exempt (or held for a test), no VM that is not exempt wrote a
+			 *  real part of the growth, and growth no sampled VM wrote has a busy explanation (a backup or patch run:
+			 *  dom0 snapshots and coalescing; or a lock target with no complete interval, i.e. a VM being built or
+			 *  reverted, whose disk dom0 writes). And never when the SR is full within a quarter of g3_minutes. So a
+			 *  sandbox that restarts while filling during a backup, or during a sandbox_create it asked for, still
+			 *  raises the alert. */
+			const g3Busy = (g: G3Detail) => {
+				if (g.minutes < c.thresholds.g3_minutes / 4) return false;
+				const ok = (uuid: string | undefined, name: string) => exempt(uuid, name) || held(name);
+				if (!g.unknown.every((u) => ok(u.uuid, u.name))) return false;
+				if (g.writers.some((w) => w.bytes >= G3_UNATTRIBUTED * g.growth && !ok(w.uuid, w.name))) return false;
+				if (g.unattributed > G3_UNATTRIBUTED * g.growth && !(busy.all || busy.vms.some((n) => !g.writers.some((w) => w.name === n)))) return false;
+				return true;
+			};
+			// F22: what attribution needs; none at all (nothing certain) for the rest of a tick whose re-read failed.
+			const ctx = (): AttrCtx | undefined => certainOff ? undefined
+				: { links: gwLinks, lockedSince, marginMs: 60_000 + Math.abs(gwSkew ?? 0) * 1000, ceiling: d.gwLogLimit };
+			let g3Held: string | undefined; // F36: the nameless G3 alert held back in this tick, if any (shown in the status)
 			// A function, so the hits can be built again after a release has removed a VM's old events (REVIEW-2).
-			const ruleHits = () => [...gwRules(events, inv, t, c.thresholds, gwAddr), ...hostRules(samples, c.thresholds)].filter((h) => {
-				if (holds[h.vm] && Date.parse(holds[h.vm]) > t) return false;                       // test hold
-				if (h.rule !== "G1" && h.rule !== "G5" && (busy.all || busy.vms.includes(h.vm))) return false; // legitimately busy
+			const ruleHits = () => [...gwRules(events, inv, t, c.thresholds, gwAddr, ctx()), ...hostRules(samples, c.thresholds)].filter((h) => {
+				if (held(h.vm)) return false;                                                                 // test hold
+				if (h.rule !== "G1" && h.rule !== "G5" && h.uuid && exempt(h.uuid, h.vm)) return false;       // legitimately busy
+				if (h.g3 && g3Busy(h.g3)) { g3Held = h.evidence; return false; }
 				return true;
 			});
 			let hits = ruleHits();
@@ -598,6 +836,14 @@ export function createGuard(d: GuardDeps) {
 			}
 			// Built again on what is left: a hit made before the cut could mix pre-pause and post-release evidence.
 			if (released.size) hits = ruleHits();
+			// F22: before a MAC-attributed pause (a G1/G5 hit with a VM, in a scope that acts, not already contained),
+			// read the inventory again: a NIC unlocked, or a VM gone, since the last read must not leave a pause standing
+			// on stale facts. If that read fails, nothing is certain for the rest of this tick (alerts only).
+			if (hits.some((h) => (h.rule === "G1" || h.rule === "G5") && h.uuid && decide(c, h.uuid, h.rule).mode === "act" && !openFor(h)?.contained_at)) {
+				try { takeInv(parseInventory(await d.dom0(INVENTORY_SCRIPT)), now()); } catch { certainOff = true; }
+				hits = ruleHits();
+			}
+			if (g3Held) { g3Suppressed++; g3SuppressedLast = { at: iso, evidence: g3Held.slice(0, 400) }; }
 			for (const h of hits) {
 				const rel = h.uuid ? releasedAt.get(h.uuid) : undefined;
 				// Judged by the newest SAMPLE's time, not the clock: while samples fail, the old ones stay in the buffer
@@ -714,6 +960,7 @@ export function createGuard(d: GuardDeps) {
 	function status() {
 		const c = config(false);
 		return { config: c, last_run: st.lastRun, errors: st.errors, last_error: st.lastError, save_error: saveError, gw_clock_skew_s: gwSkew, duplicate_names: dupNames, config_error: cfgError, state_lost: st.stateLost, last_tick: lastTick, source_errors: sourceErrors, would_act: st.wouldAct, observed: st.observed, min_observe_ticks: minObserve, incomplete_samples: st.incompleteSamples ?? 0,
+			g3_suppressed: g3Suppressed, g3_suppressed_last: g3SuppressedLast, gw_links: Object.keys(gwLinks).length, inventory_reads: invHist.length,
 			samples: samples.length, events_5min: events.filter((e) => e.at > now() - 5 * MIN).length,
 			findings: st.findings.slice(-50).reverse() };
 	}
