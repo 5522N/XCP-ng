@@ -112,6 +112,13 @@ if ! /usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.arg
   | llm -fsS --max-time 600 $LLM/api/generate -d @- >/dev/null; then
   \rm -f -- $tmp; print -u2 "set-model: $model did not load; model.conf unchanged"; exit 1
 fi
+# F23 (rv-agent's answer, 2026-12-02): pin the model's files (the sha256 of its manifest in the agent's own store), so
+# that after a fail-closed stop ollama-guarded.sh serves again only if this model is still byte-for-byte the same.
+# OLLAMA_AGENT_MODELS overrides the store's location (default: the plist's OLLAMA_MODELS, ~/.ollama-agent/models).
+pin_models=${OLLAMA_AGENT_MODELS:-$HOME/.ollama-agent/models}
+if ! /usr/bin/python3 -I ${here:h}/llm/model-digest.py record $pin_models $model $HOME/.local/share/vmh000-xcpng/agent-llm-model.json; then
+  \rm -f -- $tmp; print -u2 "set-model: could not pin the digest of $model in $pin_models; model.conf unchanged"; exit 1
+fi
 \mv -f -- $tmp $conf
 print "set-model: model.conf now sets $model"
 

@@ -463,6 +463,14 @@ function fakeRes() {
 		/readSecret\("llm_token"\)/.test(mainTs) && /apiKey: LLM_TOKEN \?\?/.test(mainTs) && /ollamaToken: LLM_TOKEN/.test(mainTs));
 	check("F23: compose.yaml mounts llm_token from AGENT_LLM_TOKEN, and up.sh loads and unsets it",
 		/- llm_token/.test(composeY) && /llm_token:\s*\n\s*environment: AGENT_LLM_TOKEN/.test(composeY) && /secret_load [^\n]*AGENT_LLM_TOKEN/.test(upSh) && /unset [^\n]*AGENT_LLM_TOKEN/.test(upSh));
+	// F23 (rv-agent's answers, 2026-12-02): set-model.sh pins the model it switches to, BEFORE model.conf changes, and the
+	// pf loader re-asserts every 30 s. (The guard's behaviour is tested by llm/ollama-guarded-test.sh and the digest by
+	// llm/model-digest.py --selftest.)
+	const setModel = readFileSync(join(here, "../set-model.sh"), "utf8"), installer = readFileSync(join(here, "../../llm/install-llm-isolation.sh"), "utf8");
+	check("F23: set-model.sh pins the model's digest (model-digest.py record) before it replaces model.conf",
+		/model-digest\.py record/.test(setModel) && setModel.indexOf("model-digest.py record") < setModel.indexOf("\\mv -f -- $tmp $conf"));
+	check("F23: the pf loader daemon runs every 30 s and pf-load.sh re-enables pf and reloads a missing or changed anchor",
+		/<key>StartInterval<\/key><integer>30<\/integer>/.test(installer) && /pf was not enabled: enabling it/.test(installer) && /cmp -s \$S\.now \$S/.test(installer));
 
 	// model.sh accepts AGENT_INVENTORY_ALERTS (0 or 1, default 0) and refuses anything else, as it does AGENT_LOGSWEEP_ALERTS.
 	const dir = mkdtempSync(join(tmpdir(), "inventory-test-"));

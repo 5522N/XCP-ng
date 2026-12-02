@@ -20,10 +20,10 @@
 # and the owner's account is trusted with the agent's Ollama anyway (it runs as the owner):
 #   user _vmh000llm (hidden, no shell, no home, uid in 450-499)      runs the proxy and nothing else
 #   /usr/local/libexec/vmh000-llm/llm-proxy.ts, package.json         a copy of the proxy (rerun after editing it)
-#   /usr/local/libexec/vmh000-llm/pf-load.sh                          loads the pf anchor at boot
+#   /usr/local/libexec/vmh000-llm/pf-load.sh                          loads the pf anchor at boot and re-asserts it every 30 s
 #   /usr/local/etc/vmh000-llm/tokens.sha256                           the token digests (not secret)
 #   /etc/pf.anchors/vmh000-llm                                        the anchor: port 11436 for _vmh000llm only
-#   /Library/LaunchDaemons/local.vmh000.llm-pf.plist                  runs pf-load.sh at boot (and now)
+#   /Library/LaunchDaemons/local.vmh000.llm-pf.plist                  runs pf-load.sh at boot, now, and every 30 s
 #   /Library/LaunchDaemons/local.vmh000.agent-llm-proxy.plist         the proxy, as _vmh000llm, on 127.0.0.1:11435
 #   /Library/Logs/vmh000-llm-proxy.log                                the proxy's log
 # pf-load.sh loads the anchor as com.apple/250.vmh000-llm (/etc/pf.conf already declares anchor "com.apple/*", so it is
@@ -99,18 +99,37 @@ block return in quick on lo0 proto tcp from any to any port $PORT user != $owner
 /bin/cat > $LIB/pf-load.sh.new <<'PFEOF'
 #!/bin/sh
 # pf-load.sh: written by install-llm-isolation.sh (xcp-ng-manager, finding F23); removed by remove-llm-isolation.sh.
-# com.apple.pfctl loads /etc/pf.conf (which declares anchor "com.apple/*") at boot; let it go first.
-/bin/sleep 10
-/sbin/pfctl -a com.apple/250.vmh000-llm -f /etc/pf.anchors/vmh000-llm
-# Enable pf with a reference token, kept so the undo releases only this reference. n7 (review): re-asserted on every run
-# (each boot and each rerun of the installer): if pf is not enabled now, whatever the token file says, enable it again
-# and keep the new token (the old one, if any, is released first).
-if ! /sbin/pfctl -si 2>/dev/null | /usr/bin/grep -q '^Status: Enabled'; then
-  [ -s /var/run/vmh000-llm-pf.token ] && /sbin/pfctl -X "$(/bin/cat /var/run/vmh000-llm-pf.token)" 2>/dev/null
-  /bin/rm -f /var/run/vmh000-llm-pf.token
+# Run by local.vmh000.llm-pf at load and then every 30 s (StartInterval; rv-agent's answer, 2026-12-02). Each run
+# RE-ASSERTS the guard: the anchor is reloaded when its rules are missing or differ from the last load (someone ran
+# `pfctl -a … -F all`, or the anchor file changed), and pf is enabled again when it was disabled (`pfctl -d`). It is
+# idempotent and QUIET: it writes a log line only when it changed something. /etc/pf.conf already declares
+# anchor "com.apple/*", so no pf.conf edit is needed (and a macOS update that rewrites pf.conf keeps that line).
+A=com.apple/250.vmh000-llm F=/etc/pf.anchors/vmh000-llm S=/var/run/vmh000-llm-pf.rules T=/var/run/vmh000-llm-pf.token
+log() { echo "$(/bin/date '+%Y-%m-%dT%H:%M:%S') pf-load: $*"; }
+# Just after boot com.apple.pfctl loads /etc/pf.conf (which would replace a ruleset loaded before it): let it go first.
+boot=$(/usr/sbin/sysctl -n kern.boottime | /usr/bin/sed -n 's/.*sec = \([0-9]*\).*/\1/p')
+[ -n "$boot" ] && [ $(( $(/bin/date +%s) - boot )) -lt 90 ] && /bin/sleep 10
+# The anchor: reload when what pf holds now is empty, differs from the snapshot of the last load, or the file is newer.
+/sbin/pfctl -a $A -sr 2>/dev/null > $S.now
+if [ ! -s $S.now ] || [ ! -s $S ] || ! /usr/bin/cmp -s $S.now $S || [ $F -nt $S ]; then
+  if /sbin/pfctl -a $A -f $F 2>/dev/null; then
+    /sbin/pfctl -a $A -sr 2>/dev/null > $S
+    log "anchor $A (re)loaded from $F ($(/usr/bin/wc -l < $S | /usr/bin/tr -d ' ') rules)"
+  else
+    log "ERROR: could not load anchor $A from $F"
+  fi
 fi
-if [ ! -s /var/run/vmh000-llm-pf.token ]; then
-  /sbin/pfctl -E 2>&1 | /usr/bin/sed -n 's/^Token : //p' > /var/run/vmh000-llm-pf.token
+/bin/rm -f $S.now
+# pf itself: enable it with a reference token, kept so the undo releases only this reference. If pf is not enabled
+# now, whatever the token file says, release the old token (it no longer counts) and enable it again.
+if ! /sbin/pfctl -si 2>/dev/null | /usr/bin/grep -q '^Status: Enabled'; then
+  [ -s $T ] && /sbin/pfctl -X "$(/bin/cat $T)" >/dev/null 2>&1
+  /bin/rm -f $T
+  log "pf was not enabled: enabling it"
+fi
+if [ ! -s $T ]; then
+  /sbin/pfctl -E 2>&1 | /usr/bin/sed -n 's/^Token : //p' > $T
+  [ -s $T ] && log "pf enabled (reference token kept in $T)" || log "ERROR: pfctl -E gave no token"
 fi
 PFEOF
 /usr/sbin/chown root:wheel $LIB/pf-load.sh.new && /bin/chmod 755 $LIB/pf-load.sh.new && /bin/mv -f $LIB/pf-load.sh.new $LIB/pf-load.sh
@@ -128,6 +147,8 @@ change "wrote $PF (rules on lo0: TCP to port $PORT refused unless from uid $uid;
   <key>ProgramArguments</key>
   <array><string>/bin/sh</string><string>/usr/local/libexec/vmh000-llm/pf-load.sh</string></array>
   <key>RunAtLoad</key><true/>
+  <!-- every 30 s: re-assert the anchor and pf (quiet unless something changed) -->
+  <key>StartInterval</key><integer>30</integer>
   <key>StandardOutPath</key><string>/var/log/vmh000-llm-pf.log</string>
   <key>StandardErrorPath</key><string>/var/log/vmh000-llm-pf.log</string>
 </dict>

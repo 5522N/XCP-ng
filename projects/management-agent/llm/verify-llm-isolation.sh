@@ -104,6 +104,13 @@ fi
 models=$(launchctl print gui/$(id -u)/local.vmh000.agent-llm 2>/dev/null | /usr/bin/awk -F'=> ' '/OLLAMA_MODELS/ { print $2; exit }')
 [[ -n $models && ${models:A} != ${HOME}/.ollama/models ]] && ok "the agent's Ollama has its own model store ($models)" || bad "the agent's Ollama has no separate OLLAMA_MODELS (got '${models:-none}')"
 
+# The pinned model digest (set-model.sh) that ollama-guarded.sh checks after a fail-closed stop: it must exist and pin the
+# model the agent uses. Full verification hashes the whole model (tens of seconds): `python3 -I llm/model-digest.py verify`.
+pin=~/.local/share/vmh000-xcpng/agent-llm-model.json
+pinned=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["model"])' $pin 2>/dev/null)
+want=$(source $here/../agent/model.sh 2>/dev/null && print -r -- $AGENT_MODEL)
+[[ -n $pinned && $pinned == $want ]] && ok "the agent model's digest is pinned ($pinned)" || bad "no digest pinned for the agent's model '${want:-?}' (got '${pinned:-none}'): run zsh agent/set-model.sh ${want:-<model>}"
+
 if [[ ${1-} == --other-account ]]; then
   c=$(sudo -u nobody /usr/bin/curl -s -o /dev/null -m 5 -w '%{http_code}' http://127.0.0.1:11436/api/version 2>/dev/null)
   [[ $c == 000 ]] && ok "the account nobody cannot connect to the agent's Ollama (pf)" || bad "the account nobody reached the agent's Ollama (HTTP $c)"
