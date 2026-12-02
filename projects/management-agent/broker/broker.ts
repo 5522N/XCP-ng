@@ -690,7 +690,7 @@ async function logSweep() {
 	});
 	const sources = await Promise.all(targets.map((vm) => {
 		const { user, args } = guestSshArgs(vm);
-		// F26: four priority bands of at most SWEEP_BAND_LINES records and 16 MiB each arrive (awk in JOURNAL_SWEEP); the whole
+		// F26: five priority bands of at most SWEEP_BAND_LINES records and 16 MiB each arrive (awk in JOURNAL_SWEEP); the whole
 		// read is held to SWEEP_READ_BYTES (32 MiB, twice the old single read's 16 MiB). Past it run() cuts the read off and
 		// the bands that arrived are kept (sweepSourceFrom).
 		return sweepOne(vm.name, user, () => run("/usr/bin/ssh", args, { input: JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: SWEEP_READ_BYTES }));
@@ -1528,10 +1528,10 @@ async function selftest(): Promise<number> {
 		const headLines = Array.from({ length: 3000 }, (_, i) => ({ unit: "u", msg: `${B} ${i}`.slice(0, 400) }));
 		const tR = ms(() => responseText({ s: heads }, fakeKnown)), tS = ms(() => sweepRedactKeys(headLines));
 		check("F3: 1 MiB of headers in one reply string and 3,000 header-only sweep lines are each handled in under 100 ms", tR < 100 && tS < 100, `${tR} ms, ${tS} ms`);
-		// F26: a guest may now send up to four bands of 3,000 lines each; the redaction over all of them stays cheap.
-		const headLines4 = Array.from({ length: 12_000 }, (_, i) => ({ unit: "u", msg: `${B} ${i}`.slice(0, 400) }));
+		// F26: a guest may now send up to five bands of 3,000 lines each; the redaction over all of them stays cheap.
+		const headLines4 = Array.from({ length: 15_000 }, (_, i) => ({ unit: "u", msg: `${B} ${i}`.slice(0, 400) }));
 		const tS4 = ms(() => sweepRedactKeys(headLines4));
-		check("F26: 12,000 header-only sweep lines (four full bands) are redacted in under 400 ms", tS4 < 400, `${tS4} ms`);
+		check("F26: 15,000 header-only sweep lines (five full bands) are redacted in under 400 ms", tS4 < 400, `${tS4} ms`);
 	}
 
 	// 2. End to end: a server on a random port whose /v1/log reads a test file full of planted secrets,

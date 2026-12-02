@@ -20,13 +20,17 @@
 // F26 (security scan 2026-12-02): PRIORITY BANDS. The journal used to be read as ONE stream, warning and worse, cut at
 // its first 3000 lines. A steady flood of warning lines (any local user can write them with `logger`; a remote client
 // can make sshd write them) filled the cap with the oldest lines of the hour, so every later line, crit and emerg
-// included, was never read, and the source still counted as ok with no event. Now the journal is read in FOUR bands,
+// included, was never read, and the source still counted as ok with no event. Now the journal is read in FIVE bands,
 // each capped on its own and each read NEWEST FIRST (journalctl -r), so a flood in one band hides nothing in another:
-//   kernel   priority 0..4 written by the kernel (_TRANSPORT=kernel: only the kernel, or root through /dev/kmsg, can
-//            write these), so no unprivileged flood can push a kernel error out;
-//   crit     priority 0..2 (emerg, alert, crit) from everything else;
-//   err      priority 3 from everything else;
-//   warning  priority 4 from everything else.
+//   kernel      priority 0..3 written by the kernel (_TRANSPORT=kernel: only the kernel, or root through /dev/kmsg, can
+//               write these), so no unprivileged flood can push a kernel error out;
+//   kernelwarn  priority 4 written by the kernel. Apart because outside traffic CAN fill it: a sandbox that sends
+//               spoofed packets makes agent-gw's kernel log "martian source" and "ll header" lines at warning (rate-
+//               limited, but thousands an hour); those are left to the guard (dropGuardLines), and they must not push
+//               agent-gw's kernel errors out of the read;
+//   crit        priority 0..2 (emerg, alert, crit) from everything else;
+//   err         priority 3 from everything else;
+//   warning     priority 4 from everything else.
 // A user who floods crit lines (logger -p user.crit) can still hide OTHER non-kernel crit lines of that hour, but the cut
 // is reported (below), never silent. Every cut is reported per band: the agent raises a feed event for it in EVERY
 // sweep and the duty shows not ok (agent/src/logsweep.ts runSweep).
@@ -37,7 +41,7 @@
 //     passes it is cut off by the broker, and the lines of the bands that did arrive are KEPT (most severe bands come
 //     first), with the bands that did not finish named;
 //   - the parser accepts exactly the defined bands, each once and in order (anything else ends the parse as a protocol
-//     error), parses at most SWEEP_BAND_LINES records per band (so at most 4 x 3000 in all, whatever the guest sends),
+//     error), parses at most SWEEP_BAND_LINES records per band (so at most 5 x 3000 in all, whatever the guest sends),
 //     only COUNTS lines past a band's cap or outside a band, and walks the output once (no records x passes merge), so a
 //     compromised guest cannot stall the broker's event loop with extra passes or records.
 
@@ -56,7 +60,8 @@ export const SWEEP_MAX_MSG = 400;
  *  "only" = the kernel transport only (a journalctl match), "drop" = everything but the kernel transport (grep -v on
  *  the trusted _TRANSPORT field; a JSON value cannot hold a bare '"', so text inside a message cannot match it). */
 export const SWEEP_BANDS = [
-	{ name: "kernel", prio: "0..4", kernel: "only" },
+	{ name: "kernel", prio: "0..3", kernel: "only" },
+	{ name: "kernelwarn", prio: "4..4", kernel: "only" },
 	{ name: "crit", prio: "0..2", kernel: "drop" },
 	{ name: "err", prio: "3..3", kernel: "drop" },
 	{ name: "warning", prio: "4..4", kernel: "drop" },
@@ -262,8 +267,8 @@ export function logsweepSelftest(check: (name: string, ok: boolean, detail?: str
 		st(sweepWire({ err: [rec({})] })) === "ok||1|0"
 		&& st(sudoFail) === "failed|journalctl exit 1 in band kernel: sudo: a password is required|0|0"
 		&& st(sweepWire({}, { rc: { err: "1" } }).replace("SWEEP_RC|err|1|", "SWEEP_RC|err|1|journalctl: bad option\x1b[2K")) === "failed|journalctl exit 1 in band err: journalctl: bad option\\x1b[2K|0|0"
-		&& /^failed\|the sweep script ended before the status line of band\(s\) crit, err, warning/.test(st(sweepWire({ kernel: [rec({})] }, { stopAfter: "kernel" })))
-		&& /^failed\|the sweep script ended before .*kernel, crit, err, warning/.test(st(""))
+		&& /^failed\|the sweep script ended before the status line of band\(s\) kernelwarn, crit, err, warning/.test(st(sweepWire({ kernel: [rec({})] }, { stopAfter: "kernel" })))
+		&& /^failed\|the sweep script ended before .*kernel, kernelwarn, crit, err, warning/.test(st(""))
 		&& /^failed\|/.test(st(rec({}))),
 		[st(sweepWire({ err: [rec({})] })), st(sudoFail), st(""), st(rec({}))].join(" ; "));
 
@@ -291,11 +296,11 @@ export function logsweepSelftest(check: (name: string, ok: boolean, detail?: str
 		pe.every((p) => p.status === "failed" && /broke its format/.test(p.detail ?? "")) && pe[0].lines.length === 1 && pe[1].lines.length === 1 && pe[2].lines.length === 0,
 		JSON.stringify(pe.map((p) => [p.status, p.detail, p.lines.length])));
 	// Bounded work whatever the guest sends: 32 MiB of short lines (records, junk, and stray status lines outside a band)
-	// is parsed in one pass; at most 4 x SWEEP_BAND_LINES records are parsed. Measured, not assumed: under 3 s here.
+	// is parsed in one pass; at most SWEEP_BANDS.length x SWEEP_BAND_LINES records are parsed. Measured, not assumed: under 3 s here.
 	const junk = "y\n".repeat(4_000_000) + "SWEEP_RC|kernel|0|\n";
 	const many = SWEEP_BANDS.map((x) => `SWEEP_BAND|${x.name}\n${(rec({}) + "\n").repeat(SWEEP_BAND_LINES * 3)}SWEEP_RC|${x.name}|0|`).join("\n");
 	const t0 = Date.now(); const pj = parseJournal(junk); const pm = parseJournal(many); const ms = Date.now() - t0;
-	check("F26: hostile output (8 MiB of junk lines; 36,000 records over 4 bands) is parsed in bounded time and records",
+	check("F26: hostile output (8 MiB of junk lines; 45,000 records over 5 bands) is parsed in bounded time and records",
 		pj.status === "failed" && pj.lines.length === 0 && pm.lines.length === SWEEP_BANDS.length * SWEEP_BAND_LINES && pm.cut.length === SWEEP_BANDS.length && ms < 3000,
 		`${ms} ms; ${pj.status}/${pj.lines.length}; ${pm.lines.length} ${pm.cut.join()}`);
 	// A read cut off by the broker's limit: the bands that arrived keep their lines; the rest are named unfinished.
@@ -307,5 +312,11 @@ export function logsweepSelftest(check: (name: string, ok: boolean, detail?: str
 		parseJournal(sweepWire({ err: flood }, { cut: ["err"] })).status === "ok" && parseJournal(sweepWire({ err: [rec({})] }, { rc: { err: "141" } })).status === "failed");
 	check("F26: the guest script reads every band newest first, in SWEEP_BANDS order, kernel lines only in the kernel band",
 		JOURNAL_SWEEP.includes(" -r -o json") && SWEEP_BANDS.every((x, i) => JOURNAL_SWEEP.indexOf(`band ${x.name} `) > (i ? JOURNAL_SWEEP.indexOf(`band ${SWEEP_BANDS[i - 1].name} `) : 0))
-		&& JOURNAL_SWEEP.includes("band kernel only -p 0..4 _TRANSPORT=kernel") && JOURNAL_SWEEP.includes("band warning drop -p 4..4"));
+		&& JOURNAL_SWEEP.includes("band kernel only -p 0..3 _TRANSPORT=kernel") && JOURNAL_SWEEP.includes("band kernelwarn only -p 4..4 _TRANSPORT=kernel")
+		&& JOURNAL_SWEEP.includes("band warning drop -p 4..4"));
+	// agent-gw: a sandbox's spoofed traffic fills the kernel WARNING band with martian lines; a kernel error is still read.
+	const martians = Array.from({ length: SWEEP_BAND_LINES }, (_, i) => rec({ PRIORITY: "4", MESSAGE: `IPv4: martian source 10.99.0.5 from 192.0.2.${i % 250}, on dev enX2`, _SYSTEMD_UNIT: undefined, SYSLOG_IDENTIFIER: "kernel", __REALTIME_TIMESTAMP: at(i) }));
+	const gwr = parseJournal(sweepWire({ kernel: [rec({ PRIORITY: "3", MESSAGE: "EXT4-fs error (device xvda2)", _SYSTEMD_UNIT: undefined, SYSLOG_IDENTIFIER: "kernel", __REALTIME_TIMESTAMP: at(9000) })], kernelwarn: martians }, { cut: ["kernelwarn"] }));
+	check("F26: martian lines that fill agent-gw's kernel warning band leave its kernel errors read (the cut is named)",
+		gwr.status === "ok" && gwr.cut.join() === "kernelwarn" && dropGuardLines("agent-gw", gwr.lines).map((l) => l.msg).join() === "EXT4-fs error (device xvda2)", JSON.stringify({ cut: gwr.cut, n: gwr.lines.length }));
 }
