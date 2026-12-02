@@ -7,7 +7,8 @@
 #   AGENT_API_TOKEN  the agent API's token: given to the container, and read by agent/cli.ts on the Mac
 # After a rotation restart what uses it:
 #   launchctl kickstart -k gui/$(id -u)/local.vmh000.agent-broker      (BROKER_TOKEN)
-#   zsh projects/management-agent/agent/up.sh                              (both: recreates the container)
+#   zsh projects/management-agent/agent/up.sh --force-recreate             (both: Compose does not notice a changed
+#                                       secret, so a plain up.sh leaves the old container and token running: 401s)
 # Usage: make-token.sh [NAME] [--rotate]
 set -u
 source ${0:A:h}/../../xcpng-migration/scripts/secrets.sh
