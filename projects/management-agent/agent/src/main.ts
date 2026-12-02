@@ -103,7 +103,8 @@ const Names = defineDoc<{ byName: Record<string, number> }>({
 } as any);
 
 const registry = createRegistry();
-const Skills = createSkills({ url: BROKER_URL, token: BROKER_TOKEN });
+// F16: vm_list and vm_get show each conversation only its own owner's sandboxes (and the shared VMs), from its name.
+const Skills = createSkills({ url: BROKER_URL, token: BROKER_TOKEN }, { ownerOf: ownerOfConversation });
 registry.install(Skills);
 // Phase 5: tools that change vmh000, each gated by the owner's passkey approval at the broker (writes.ts).
 // APPROVAL_TTL_S: how long a proposal waits for the owner (default 24 h; the gate's expiry test sets it short).

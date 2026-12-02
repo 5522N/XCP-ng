@@ -251,6 +251,109 @@ async function within(p: Promise<any>, ms: number) {
 	check("time limit: the timeout_s description says it includes connecting and asks for 60 s or more on a first call", /connect/i.test(desc) && /60 s/.test(desc), desc.slice(0, 600));
 }
 
+// 8. F16 (security scan 2026-12-02, owner's decision): the administrator ("ops") running a command in ANOTHER owner's
+//    sandbox needs the owner's Touch ID: a broker plan first, parked for the decision, and the approved command run
+//    exactly once; an owner's own sandboxes run directly. sandbox_list shows ops other owners' sandboxes without their
+//    guest-reported fields. A richer fake broker answers the plan routes; the sandbox table above stays the same.
+{
+	const plans: Record<string, any> = {};
+	const posts: { url: string; body: any }[] = [];
+	let execAnswer: (p: any) => any = (p) => ({ ...p, status: "done", decision: { kind: "approved", via: "passkey" } });
+	const prevFetch = globalThis.fetch;
+	globalThis.fetch = (async (url: string, init: any = {}) => {
+		const verb = decodeURIComponent(String(url).split("/v1/")[1] ?? "");
+		const body = init.body ? JSON.parse(init.body) : undefined;
+		if (init.method === "POST") {
+			posts.push({ url: verb, body });
+			if (verb === "plans") {
+				const id = `p-${body.key}`;
+				plans[id] ??= { id, key: body.key, status: "pending", expires: new Date(Date.now() + 3600_000).toISOString(),
+					resolved: { vm: body.args.name, uuid: UUID, owner: broker[body.args.name]?.owner, by: body.as_owner, command: body.args.command, cwd: body.args.cwd } };
+				return new Response(JSON.stringify(plans[id]));
+			}
+			const m = verb.match(/^plans\/(.+)\/(execute|deny)$/);
+			if (m && plans[m[1]]) {
+				plans[m[1]] = m[2] === "execute" ? execAnswer(plans[m[1]]) : { ...plans[m[1]], status: "denied" };
+				return new Response(JSON.stringify(plans[m[1]]));
+			}
+			return new Response(JSON.stringify({ error: "no" }), { status: 404 });
+		}
+		const pm = verb.match(/^plans\/(.+)$/);
+		if (pm) return plans[pm[1]] ? new Response(JSON.stringify(plans[pm[1]])) : new Response(JSON.stringify({ error: "no plan" }), { status: 404 });
+		return (prevFetch as any)(url, init);
+	}) as any;
+	try {
+		broker["lab-a"] = sandbox(); // alice's
+		broker["lab-ops"] = sandbox({ name: "lab-ops", owner: "ops", ip: "10.99.0.9", uuid: UUID });
+		const made: any[] = [];
+		const ext: any = createSandboxTools({ url: "http://broker.invalid", token: "t" }, () => {}, async (id: any) => id ?? undefined, {
+			ssh: { key: join(scratch, "key"), config: join(scratch, "config"), wrapper: join(scratch, "ssh-unused") }, knownHosts: known, trust: async () => {},
+			newEnv: () => { const env = fakeEnv(); made.push(env); return env; } });
+		const exec = ext.tools.find((t: any) => t.name === "sandbox_exec");
+		const api = (over: any = {}) => ({ conversationId: "ops", taskId: 11, now: () => 1_000_000, ...over });
+		const ctx = { abortSignal: new AbortController().signal };
+		const args = { sandbox: "lab-a", command: "tar -C /home/ops -c . | wc -c" };
+		const ranCmds = () => made.flatMap((e) => e.calls.map((c: any) => c.cmd));
+
+		const first = await exec.execute(args, api(), ctx);
+		const planPost = posts.find((p) => p.url === "plans");
+		check("F16: ops's command in ANOTHER owner's sandbox proposes a sandbox_exec plan and parks for the owner (nothing run)",
+			first?.kind === "sleep" && first.checkpoint?.phase === "exec-approval" && Array.isArray(first.signals) && planPost?.body?.verb === "sandbox_exec"
+			&& planPost.body.as_owner === "ops" && planPost.body.args.command === args.command && ranCmds().length === 0, JSON.stringify({ first, planPost }).slice(0, 400));
+		const pid = first.checkpoint.plan_id;
+		// Woken while still pending: parks again, still nothing run.
+		const still = await exec.execute(args, api({ checkpoint: first.checkpoint }), ctx);
+		check("F16: woken while the plan is still pending, it parks again and runs nothing", still?.kind === "sleep" && ranCmds().length === 0, JSON.stringify(still));
+		// The owner approves (Touch ID at the broker): the call asks the broker to execute (authorise), then runs it once.
+		plans[pid] = { ...plans[pid], status: "approved", decision: { kind: "approved", via: "passkey" } };
+		const done = await exec.execute(args, api({ checkpoint: first.checkpoint }), ctx);
+		check("F16: once the owner approved, the broker authorises it and the exact command runs once", !done?.isError && /^exit 0 in sandbox lab-a/.test(text(done))
+			&& JSON.stringify(ranCmds()) === JSON.stringify([args.command]) && posts.some((p) => p.url === `plans/${pid}/execute`), text(done));
+		// A later wake finds the plan done (already used): never run again.
+		const again = await exec.execute(args, api({ checkpoint: first.checkpoint }), ctx);
+		check("F16: an approval already used is not run again", again?.isError === true && /already used/.test(text(again)) && ranCmds().length === 1, text(again));
+		// Denied: nothing run.
+		const d1 = await exec.execute(args, api({ taskId: 12 }), ctx);
+		plans[d1.checkpoint.plan_id] = { ...plans[d1.checkpoint.plan_id], status: "denied", decision: { kind: "denied", reason: "no" } };
+		const d2 = await exec.execute(args, api({ taskId: 12, checkpoint: d1.checkpoint }), ctx);
+		check("F16: a denied cross-owner command runs nothing", d2?.isError === true && /DENIED/.test(text(d2)) && ranCmds().length === 1, text(d2));
+		// The broker's answer must match the call exactly and be a passkey approval; otherwise nothing runs.
+		for (const [why, bad] of [["another command", (p: any) => ({ ...p, status: "done", decision: { via: "passkey" }, resolved: { ...p.resolved, command: "rm -rf /" } })],
+			["a policy approval", (p: any) => ({ ...p, status: "done", decision: { via: "policy" } })],
+			["not done", (p: any) => ({ ...p, status: "executing", decision: { via: "passkey" } })]] as const) {
+			execAnswer = bad as any;
+			const k = 20 + why.length;
+			const b1 = await exec.execute(args, api({ taskId: k }), ctx);
+			plans[b1.checkpoint.plan_id] = { ...plans[b1.checkpoint.plan_id], status: "approved", decision: { via: "passkey" } };
+			const b2 = await exec.execute(args, api({ taskId: k, checkpoint: b1.checkpoint }), ctx);
+			check(`F16: a broker answer with ${why} runs nothing`, b2?.isError === true && /does not match/.test(text(b2)) && ranCmds().length === 1, text(b2));
+		}
+		execAnswer = (p) => ({ ...p, status: "done", decision: { kind: "approved", via: "passkey" }, resolved: { ...p.resolved, uuid: "99999999-2222-4333-8444-555555555555" } });
+		const u1 = await exec.execute(args, api({ taskId: 40 }), ctx);
+		plans[u1.checkpoint.plan_id] = { ...plans[u1.checkpoint.plan_id], status: "approved", decision: { via: "passkey" } };
+		const u2 = await exec.execute(args, api({ taskId: 40, checkpoint: u1.checkpoint }), ctx);
+		check("F16: an approval for another VM of the same name (rebuilt) runs nothing", u2?.isError === true && /no longer the VM/.test(text(u2)) && ranCmds().length === 1, text(u2));
+		// Stopped while parked: the plan is denied.
+		const c1 = await exec.execute(args, api({ taskId: 41 }), ctx);
+		await exec.cancel(args, api({ taskId: 41, checkpoint: c1.checkpoint }), ctx);
+		check("F16: a parked cross-owner call that is stopped denies its plan", plans[c1.checkpoint.plan_id]?.status === "denied");
+		// Own sandboxes: ops in its own, alice in hers, run at once with no plan.
+		const nPosts = posts.filter((p) => p.url === "plans").length;
+		const own = await exec.execute({ sandbox: "lab-ops", command: "id" }, api({ taskId: 50 }), ctx);
+		const alice = await exec.execute({ sandbox: "lab-a", command: "uname" }, { conversationId: "alice", taskId: 51 }, ctx);
+		check("F16: ops in its own sandbox and an owner in hers run at once, with no plan", !own?.isError && !alice?.isError && posts.filter((p) => p.url === "plans").length === nPosts
+			&& ranCmds().includes("id") && ranCmds().includes("uname"), `${text(own)} | ${text(alice)}`);
+		// Another owner (not ops) is still refused outright, with no plan.
+		const bob = await exec.execute(args, { conversationId: "bob", taskId: 52 }, ctx);
+		check("F16: another (non-admin) owner is refused outright, no plan", bob?.isError === true && /belongs to alice/.test(text(bob)) && posts.filter((p) => p.url === "plans").length === nPosts, text(bob));
+		// sandbox_list: ops sees alice's sandbox without its guest-reported address and OS; its own with them.
+		const lst = JSON.parse(text(await ext.tools.find((t: any) => t.name === "sandbox_list").execute({}, { conversationId: "ops" })));
+		const la = lst.sandboxes.find((x: any) => x.name === "lab-a"), lo = lst.sandboxes.find((x: any) => x.name === "lab-ops");
+		check("F16: sandbox_list shows ops another owner's sandbox without ip/os (labelled), and its own with them",
+			la && !("ip" in la) && !("os" in la) && /withheld/.test(la.guest_fields) && la.ip_ok === true && lo?.ip === "10.99.0.9", JSON.stringify(lst.sandboxes));
+	} finally { globalThis.fetch = prevFetch; delete broker["lab-ops"]; }
+}
+
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
