@@ -93,8 +93,24 @@ export function vmForOwner(v: any, me: string | undefined): any | undefined {
 	if (!isSandbox(v)) return v;
 	if (me && sandboxOwner(v) === me) return v;
 	if (!me || !ADMIN_VIEWERS.has(me)) return undefined;
+	return foreignSandbox(v);
+}
+/** The shapes a sandbox's name and owner must have to be shown to another owner's conversation: the broker's own rules
+ *  at sandbox_create (plans.ts NAME_RE and OWNER_RE). Keep in step with them. */
+export const SANDBOX_NAME_RE = /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/;
+const OWNER_SHAPE = /^[a-z][a-z0-9-]{0,30}$/;
+/** F16 (team lead, 2026-12-02): another owner's sandbox as ops or triage may see it. Its name was chosen by that owner's
+ *  agent (sandbox_create runs by policy), so it is shown only when it has the shape the broker enforces at create
+ *  (a name set by hand in XO that does not is withheld); its guest-reported fields are removed; its tags are cut to the
+ *  ones the broker itself sets ("sandbox", "contained", a well-formed "owner:<name>"), and any free text (a description,
+ *  other tags) is dropped. Pure; exported for tests and for sandbox_list (sandbox.ts). */
+export function foreignSandbox(v: any): any {
 	const out: any = { ...v };
 	for (const k of GUEST_FIELDS) delete out[k];
+	delete out.description;
+	if (typeof out.name !== "string" || !SANDBOX_NAME_RE.test(out.name)) out.name = "(withheld: not a plain sandbox name)";
+	if (out.owner !== undefined && out.owner !== null && !(typeof out.owner === "string" && OWNER_SHAPE.test(out.owner))) out.owner = "(withheld)";
+	if (Array.isArray(out.tags)) out.tags = out.tags.filter((t: unknown) => t === "sandbox" || t === "contained" || (typeof t === "string" && /^owner:/.test(t) && OWNER_SHAPE.test(t.slice(6))));
 	out.guest_fields = "withheld: another owner's sandbox (its guest agent's text is untrusted)";
 	return out;
 }

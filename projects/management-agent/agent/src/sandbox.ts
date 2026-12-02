@@ -19,7 +19,7 @@ import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, 
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { acceptHostKey, RemoteExecutionEnv, scanHostKey, sshConnection, type SshTarget } from "@earendil-works/pi-env";
-import { brokerGet, brokerPost, GUEST_FIELDS, type BrokerConfig } from "./skills.ts";
+import { brokerGet, brokerPost, foreignSandbox, type BrokerConfig } from "./skills.ts";
 import { Approval, DECISION_KEY, planKey, type OwnerOf } from "./writes.ts";
 /** The main conversation is the administrator over all owners (owner's decision, 2026-11-30); keep in step with the
  *  broker's ADMIN_OWNER. Every other conversation sees and works in its own owner's sandboxes only. */
@@ -221,11 +221,8 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 				// F16: the administrator sees every owner's sandboxes, but another owner's WITHOUT the fields its guest agent
 				// reports (address, OS): that text is written by an untrusted machine and is not this conversation's to read.
 				sandboxes: (all.sandboxes ?? []).filter((s: any) => owner && (owner === ADMIN || s.owner === owner)).map((s: any) => {
-					if (s?.owner === owner) return s;
-					const out: any = { ...s };
-					for (const k of GUEST_FIELDS) delete out[k];
-					out.guest_fields = "withheld: another owner's sandbox (its guest agent's text is untrusted)";
-					return out;
+					// F16 (team lead): names, owners and tags held to the broker's own shapes too (foreignSandbox).
+					return s?.owner === owner ? s : foreignSandbox(s);
 				}) };
 			return { output: [{ type: "text" as const, text: scrubShapes(JSON.stringify(view, null, 1)) }] };
 		},
