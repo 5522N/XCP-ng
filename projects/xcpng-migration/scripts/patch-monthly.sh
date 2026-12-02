@@ -191,8 +191,9 @@ print -r -- "=== $(date '+%F %T') done. $summary"
 # print -r: the JSON's own escapes (a "\n" inside a string) stay escapes; echo would turn them into a line break.
 # failed_uuids (F37, 2026-12-02): the uuid of each failed VM, in the same order ("" when the run had none for it): the
 # autopilot retries a name only while it still belongs to that VM. `failed` keeps the bare names for every other reader.
-badpairs=(); for vm in $badvms; do badpairs+=($vm "${uuidof[$vm]-}"); done
-result=$(jq -cn '$ARGS.positional as $a | {failed: [range(0; $a | length; 2) as $i | $a[$i]], failed_uuids: [range(1; $a | length; 2) as $i | $a[$i]]}' --args -- $badpairs 2>/dev/null) &&
+# Quoted with (@) below: an unquoted array drops its empty elements, and an empty uuid would shift every later pair.
+badpairs=(); for vm in $badvms; do badpairs+=("$vm" "${uuidof[$vm]-}"); done
+result=$(jq -cn '$ARGS.positional as $a | {failed: [range(0; $a | length; 2) as $i | $a[$i]], failed_uuids: [range(1; $a | length; 2) as $i | $a[$i]]}' --args -- "${(@)badpairs}" 2>/dev/null) &&
   print -r -- "=== $(date '+%F %T') result $result"
 logmd "**$(date +%H:%M) Automatic monthly patch run** (\`scripts/patch-monthly.sh\`, log \`logs/patch-$month.log\`): $summary."
 print -r -- $month > $state
