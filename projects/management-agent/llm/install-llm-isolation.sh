@@ -28,7 +28,13 @@
 # not edited; a macOS update rewrites it), 10 s after boot so com.apple.pfctl has loaded /etc/pf.conf, and enables pf
 # with a reference token kept in /var/run/vmh000-llm-pf.token (the undo releases only that reference).
 # Set, not tested until verify-llm-isolation.sh runs: the pf rule's effect on loopback traffic (`user` matching on lo0).
+# Idempotent: a rerun reuses the account and its uid, rewrites the same files and reloads the two daemons. It never
+# touches the owner's everyday Ollama (port 11434), its app, its LaunchAgent or its model store, and it does not edit
+# /etc/pf.conf. Every change it makes is printed on a line starting "CHANGE:".
+# Fail closed (team lead): if pf is later disabled or the anchor flushed, the agent's Ollama stops by itself
+# (ollama-guarded.sh proves the rule's effect every 5 s), so the agent gets errors, never open access.
 set -eu
+change() { print -r -- "CHANGE: $*"; }
 (( EUID == 0 )) || { print -u2 "install-llm-isolation: run with sudo (it installs LaunchDaemons, a user and a pf anchor)"; exit 1; }
 owner=${SUDO_UID:-}
 [[ $owner == <-> ]] && (( owner > 0 )) || { print -u2 "install-llm-isolation: run it through sudo from the owner's account (SUDO_UID is not set)"; exit 1; }
@@ -66,7 +72,7 @@ if ! uid=$(/usr/bin/dscl . -read /Users/$ACCT UniqueID 2>/dev/null | /usr/bin/aw
   /usr/bin/dscl . -create /Users/$ACCT RealName "vmh000 agent LLM proxy"
   /usr/bin/dscl . -create /Users/$ACCT IsHidden 1
   /usr/bin/dscl . -create /Users/$ACCT Password '*'
-  print "created hidden account $ACCT (uid $uid)"
+  change "created the hidden account $ACCT (uid $uid, no shell, no home, no password)"
 fi
 [[ $uid == <-> && $uid != 0 && $uid != $owner ]] || { print -u2 "install-llm-isolation: unexpected uid '$uid' for $ACCT"; exit 1; }
 
@@ -77,6 +83,7 @@ for f in llm-proxy.ts package.json; do
   /usr/bin/install -o root -g wheel -m 644 $here/$f $LIB/$f
 done
 /usr/bin/install -o root -g wheel -m 644 $staged $ETC/tokens.sha256
+change "wrote $LIB/llm-proxy.ts, $LIB/package.json (copies of the repo's) and $ETC/tokens.sha256 (token digests), root-owned"
 
 # 3. The pf anchor and its boot loader.
 print -r -- "# vmh000-llm: written by install-llm-isolation.sh (xcp-ng-manager, finding F23). Only the proxy's account
@@ -96,6 +103,7 @@ if [ ! -s /var/run/vmh000-llm-pf.token ]; then
 fi
 PFEOF
 /usr/sbin/chown root:wheel $LIB/pf-load.sh.new && /bin/chmod 755 $LIB/pf-load.sh.new && /bin/mv -f $LIB/pf-load.sh.new $LIB/pf-load.sh
+change "wrote $PF (rule: TCP to port $PORT on lo0 refused unless from uid $uid) and $LIB/pf-load.sh"
 
 # 4. The two LaunchDaemons.
 /bin/cat > $PFPLIST.new <<'PLISTEOF'
@@ -140,11 +148,13 @@ for p in $PFPLIST $PXPLIST; do
   /usr/sbin/chown root:wheel $p.new && /bin/chmod 644 $p.new && /usr/bin/plutil -lint $p.new >/dev/null && /bin/mv -f $p.new $p
 done
 /usr/bin/touch $LOGF && /usr/sbin/chown $uid $LOGF && /bin/chmod 644 $LOGF
+change "wrote $PFPLIST and $PXPLIST (LaunchDaemons) and the log $LOGF"
 
 # 5. Load (a rerun reloads both).
 for l in local.vmh000.llm-pf local.vmh000.agent-llm-proxy; do /bin/launchctl bootout system/$l 2>/dev/null || true; done
 /bin/launchctl bootstrap system $PFPLIST
 /bin/launchctl bootstrap system $PXPLIST
+change "loaded local.vmh000.llm-pf (loads anchor $ANCHOR and enables pf with its own reference) and local.vmh000.agent-llm-proxy (127.0.0.1:11435, as $ACCT)"
 print "install-llm-isolation: installed; waiting 15 s for pf-load.sh …"
 /bin/sleep 15
 print "  pf anchor $ANCHOR:"; /sbin/pfctl -a $ANCHOR -sr 2>/dev/null | /usr/bin/sed 's/^/    /'

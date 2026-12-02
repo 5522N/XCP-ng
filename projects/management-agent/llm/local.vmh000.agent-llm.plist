@@ -29,6 +29,8 @@
     OLLAMA_KEEP_ALIVE       -1               never unload the agent's model (no cold start on a 3 a.m. duty)
     OLLAMA_MAX_LOADED_MODELS 1               one model only: the bake-off switches models one at a time
     OLLAMA_NUM_PARALLEL     1                one request slot, so the whole context goes to that request
+  Fail closed (team lead, 2026-12-02): the program is llm/ollama-guarded.sh, which starts Ollama only after proving the pf
+  rule refuses this account's own connection to port 11436, re-proves it every 5 s and stops Ollama if it ever does not.
   Model management goes through the proxy with the admin token: zsh llm/ollama-agent.sh list|pull <model>|rm <model>,
   and zsh agent/set-model.sh <model>. (The plain `ollama` command cannot send a token.)
 -->
@@ -37,8 +39,9 @@
   <key>Label</key><string>local.vmh000.agent-llm</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Applications/Ollama.app/Contents/Resources/ollama</string>
-    <string>serve</string>
+    <!-- F23: Ollama runs only while the pf rule guarding its port is in force (ollama-guarded.sh: fail closed). -->
+    <string>/bin/zsh</string>
+    <string>/Users/zombie.pilot/Development/AI/xcp-ng-manager/projects/management-agent/llm/ollama-guarded.sh</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -52,6 +55,8 @@
   <!-- Start at login and restart if it exits. -->
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <!-- Without the pf rule ollama-guarded.sh refuses to start; retry every 30 s, not every 10 s. -->
+  <key>ThrottleInterval</key><integer>30</integer>
   <key>ProcessType</key><string>Interactive</string>
   <key>StandardOutPath</key><string>/Users/zombie.pilot/Library/Logs/vmh000-agent-llm.log</string>
   <key>StandardErrorPath</key><string>/Users/zombie.pilot/Library/Logs/vmh000-agent-llm.log</string>
