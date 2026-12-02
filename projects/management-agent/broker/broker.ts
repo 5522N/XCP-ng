@@ -34,7 +34,7 @@ import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createPlans, QUOTA } from "./plans.ts";
 import { createGuard, parseGwLog } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
-import { createAutopilot, failedVmsFromPatchLog, remediationProblem, type KrVm } from "./autopilot.ts";
+import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, remediationProblem, type KrVm } from "./autopilot.ts";
 import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
@@ -760,7 +760,8 @@ export function listOrEmpty(dir: string): string[] {
 /** When the latest monthly run wrote its machine-readable result line (`=== YYYY-MM-DD HH:MM:SS result {...}`, the
  *  Mac's local time, patch-monthly.sh), in epoch ms; NaN when the log has no such line. */
 export function patchResultAt(text: string): number {
-	const m = text.split("\n").filter((l) => /^=== .* result \{.*\}\s*$/.test(l)).at(-1)?.match(/^=== (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) /);
+	// The same line as failedVmsFromPatchLog() reads (PATCH_RESULT_RE, anchored with its time stamp since F37, 2026-12-02).
+	const m = text.split("\n").filter((l) => PATCH_RESULT_RE.test(l)).at(-1)?.match(/^=== (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) /);
 	return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() : NaN;
 }
 /** The lines of a monthly patch log that /v1/patch-status shows as latest_log_summary (and the agent's patching duty
@@ -1002,9 +1003,14 @@ function autopilotDeps() {
 			// patched successfully since that line (H05) are left out, so the autopilot never retries them, whatever its
 			// own ledger remembers.
 			const text = readFileSync(join(PROJECT, "logs", latest), "utf8");
-			const failed = failedVmsFromPatchLog(text);
+			const targets = failedTargetsFromPatchLog(text);
+			const failed = targets.map((t) => t.vm);
 			const done = new Set(failed.length ? patchRetriedOk(planRecords(), failed, patchResultAt(text)) : []);
-			return { month: latest.slice(6, 13), vms: failed.filter((v) => !done.has(v)) };
+			// F37: the uuid each failed VM had in the run, by name. A name listed twice with different uuids gets none
+			// (the retry then refuses it: it cannot tell which VM was meant).
+			const uuids: Record<string, string | undefined> = {};
+			for (const t of targets) uuids[t.vm] = t.vm in uuids && uuids[t.vm] !== t.uuid ? undefined : t.uuid;
+			return { month: latest.slice(6, 13), vms: failed.filter((v) => !done.has(v)), uuids };
 		},
 		agentSnapshots: async () => {
 			// Only snapshots the agent's own approved plans created, by the UUID XO returned (never by name).
@@ -1016,7 +1022,13 @@ function autopilotDeps() {
 			if (!Array.isArray(snaps)) throw new Error("XO vm-snapshots did not return a list");
 			return agentSnapshotsFrom(all, new Set((snaps as any[]).map((s) => String(s?.uuid))));
 		},
-		osOf: async (vm: string) => ((await vmByName(vm)).tags.includes("os:windows") ? "windows" as const : "linux" as const),
+		// F37: read fresh (the VM list is cached for 10 s), so a tag the owner set or a rename just now counts.
+		patchVmOf: async (vm: string) => { cache.delete("vms"); const v = await vmByName(vm); return { os: v.tags.includes("os:windows") ? "windows" as const : "linux" as const, uuid: v.uuid, tags: v.tags }; },
+		withdrawPatchPlans: async (vm: string, reason: string) => {
+			let n = 0;
+			for (const p of P().list("approved")) if (p?.verb === "rb_patch" && (p.resolved as any)?.vm === vm) { await P().deny(p.id, reason); n++; }
+			return n;
+		},
 		runPlan: async (verb: string, args: Record<string, unknown>, summary: string, key: string, by: string) => {
 			const p = await P().createInternal(verb, args, summary, key, by);
 			return P().execute(p.id);

@@ -124,14 +124,32 @@ linux_distros='^(rocky|rhel|almalinux|arch)$'
 # Sandboxes (tag sandbox) are never patched by this run, whatever other tags they carry (F37, 2026-12-02): they are
 # built with no-auto-patch as well (the xcp-ng skill), and this keeps them out even if that tag is removed. A VM is a
 # target only when its name is clean (above).
-targets=(${(f)"$(jq -r --arg d $linux_distros "$jqdefs"' .[] | select(.power_state == "Running") | select(.name_label != "xo")
+# Each target is read as "<uuid> <name>" (F37, 2026-12-02): the uuid is the VM this run means. It goes to the patch
+# script (--expect-uuid: the script refuses if the name now belongs to another VM) and, for a VM that failed, into the
+# result line, where the autopilot's retry checks it against the VM that carries the name at retry time. A name given
+# to two VMs gets no uuid here (the patch script refuses such a name anyway: "expected exactly one VM").
+typeset -A uuidof
+picked=()
+# pick <jq selection>: the names of the VMs it selects (clean names only) into $picked, and their uuids into $uuidof.
+# Not called in $( ): the assignments must reach this shell.
+pick() {
+  local l u n out
+  picked=()
+  out=$(jq -r --arg d $linux_distros "$jqdefs"' .[] | '"$1"' | select(badname | not) | "\(.uuid // "-") \(.name_label)"' <<< $vms) || return 1
+  for l in ${(f)out}; do
+    u=${l%% *}; n=${l#* }
+    [[ $u =~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' ]] || u=
+    if (( ${+uuidof[$n]} )) && [[ ${uuidof[$n]} != $u ]]; then uuidof[$n]=; else uuidof[$n]=$u; fi
+    picked+=$n
+  done
+}
+pick 'select(.power_state == "Running") | select(.name_label != "xo")
   | select((.tags // []) | (index("no-auto-patch") or index("sandbox")) | not)
-  | select((.os_version.distro // "") | test($d))
-  | select(badname | not)
-  | .name_label' <<< $vms)"})
-wintargets=(${(f)"$(jq -r "$jqdefs"' .[] | select(.power_state == "Running") | select((.tags // []) | index("os:windows"))
-  | select((.tags // []) | (index("no-auto-patch") or index("sandbox")) | not)
-  | select(badname | not) | .name_label' <<< $vms)"})
+  | select((.os_version.distro // "") | test($d))' || { echo "could not read the VM list"; exit 1; }
+targets=($picked)
+pick 'select(.power_state == "Running") | select((.tags // []) | index("os:windows"))
+  | select((.tags // []) | (index("no-auto-patch") or index("sandbox")) | not)' || { echo "could not read the VM list"; exit 1; }
+wintargets=($picked)
 skipped=$(jq -r --arg d $linux_distros "$jqdefs"' [.[] | select(.name_label != "xo") | select((.tags // []) | index("os:windows") | not)
   | select(((.os_version.distro // "") | test($d) | not) or badname)
   | "\(safename) (\(.power_state | clean), \(if badname then "name has control characters" else safedistro end))"] | join(", ")' <<< $vms)
@@ -145,7 +163,7 @@ ok=() bad=() news=() badvms=()
 for vm in $targets; do
   stop_if_told $vm
   print -r -- "--- $(date +%T) $vm"
-  out=$(zsh $here/patch-linux.sh $vm 2>&1); print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
+  out=$(zsh $here/patch-linux.sh $vm --unattended --expect-uuid=${uuidof[$vm]-} 2>&1); print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
   # The script's output is guest text (dnf messages, uname -r, unit names): it is copied indented by two spaces (so no
   # line of it can pass for one of this run's own lines) and with control characters shown as "?" (a carriage return or
   # an escape sequence must not rewrite what a terminal shows of the log; F20, 2026-12-02). The last line likewise.
@@ -160,7 +178,7 @@ done
 for vm in $wintargets; do
   stop_if_told "$vm (windows)"
   print -r -- "--- $(date +%T) $vm (windows)"
-  out=$(zsh $here/patch-windows.sh $vm 2>&1); print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
+  out=$(zsh $here/patch-windows.sh $vm --unattended --expect-uuid=${uuidof[$vm]-} 2>&1); print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
   last=${out##*$'\n'}; last=${last//[[:cntrl:]]/?}
   case $last in PATCH_OK*) ok+="$vm (${last##* })" ;; *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm ;; esac
 done
@@ -171,7 +189,11 @@ print -r -- "=== $(date '+%F %T') done. $summary"
 # (broker/autopilot.ts failedVmsFromPatchLog). The summary above is for people: a failure reason may hold ";" and
 # ",", so names cannot be cut out of it. If jq fails, no line is written and nothing is retried.
 # print -r: the JSON's own escapes (a "\n" inside a string) stay escapes; echo would turn them into a line break.
-result=$(jq -cn '{failed: $ARGS.positional}' --args -- $badvms 2>/dev/null) && print -r -- "=== $(date '+%F %T') result $result"
+# failed_uuids (F37, 2026-12-02): the uuid of each failed VM, in the same order ("" when the run had none for it): the
+# autopilot retries a name only while it still belongs to that VM. `failed` keeps the bare names for every other reader.
+badpairs=(); for vm in $badvms; do badpairs+=($vm "${uuidof[$vm]-}"); done
+result=$(jq -cn '$ARGS.positional as $a | {failed: [range(0; $a | length; 2) as $i | $a[$i]], failed_uuids: [range(1; $a | length; 2) as $i | $a[$i]]}' --args -- $badpairs 2>/dev/null) &&
+  print -r -- "=== $(date '+%F %T') result $result"
 logmd "**$(date +%H:%M) Automatic monthly patch run** (\`scripts/patch-monthly.sh\`, log \`logs/patch-$month.log\`): $summary."
 print -r -- $month > $state
 if (( ${#bad} || ${#news} )); then notify "Done with problems: ${#bad} failed, ${#news} need Arch news review. See LOG.md."

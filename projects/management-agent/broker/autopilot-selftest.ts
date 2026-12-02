@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createAutopilot, failedVmsFromPatchLog, krScript, parseKr } from "./autopilot.ts";
+import { createAutopilot, failedTargetsFromPatchLog, failedVmsFromPatchLog, krScript, parseKr, unattendedPatchRefusal } from "./autopilot.ts";
 
 export async function autopilotSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const NOW = Date.parse("2026-12-02T11:00:00Z");
@@ -34,7 +34,11 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 			start_grace_min: 10, reboot_after_min: 15, snapshot_max_age_days: 14, patch_retry_hours: [10, 20] }));
 		let now = NOW;
 		let host: Record<string, { power: string; tags?: string; ip?: string; audit?: string; started?: string }> = {};
-		let up: Record<string, boolean> = {}, failed: string[] = [], backups: any[] = [], snaps: any[] = [], patchF = { month: "", vms: [] as string[] };
+		let up: Record<string, boolean> = {}, failed: string[] = [], backups: any[] = [], snaps: any[] = [], patchF: { month: string; vms: string[]; uuids?: Record<string, string | undefined> } = { month: "", vms: [] as string[] };
+		// F37: what XO shows for a VM now (uuid, tags), and the uuid the monthly run patched (by default the same: a fake
+		// uuid made from the name, so the tests written before F37 run unchanged).
+		const fakeUuid = (vm: string) => `00000000-0000-4000-8000-${Buffer.from(vm).toString("hex").padStart(12, "0").slice(-12)}`;
+		let vmNow: Record<string, { uuid?: string; tags?: string[] }> = {}, withdrawn: string[] = [];
 		let plans: { verb: string; args: any; key: string; by: string }[] = [], statusOf: Record<string, string> = {}, lockBusy = false;
 		// Like plans.ts createInternal + execute: a key made while the lock was busy keeps its approved plan, and that
 		// plan lapses (status expired, execute answers 409) once it has waited more than 45 min (RUN_WINDOW_MS).
@@ -44,9 +48,12 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 			stateDir: dir, configFile: cfgFile, now: () => now,
 			dom0: async () => { if (dom0Down) throw new Error("dom0: ssh: connect timed out"); return Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"); },
 			probe: async (ip: string) => up[ip] ?? false,
-			failedUnits: async () => failed, backupState: async () => backups, patchFailed: async () => patchF, agentSnapshots: async () => snaps,
+			failedUnits: async () => failed, backupState: async () => backups, agentSnapshots: async () => snaps,
+			patchFailed: async () => ({ ...patchF, uuids: patchF.uuids ?? Object.fromEntries(patchF.vms.map((v) => [v, fakeUuid(v)])) }),
 			// Like broker.ts vmByName: 404 for a name that is no VM, 502 when XO cannot be asked.
-			osOf: async (vm: string) => { if (xoDown) { const e: any = new Error("XO API call failed (exit 1)"); e.status = 502; throw e; } if (vm === "gone-vm") { const e: any = new Error("no VM called gone-vm"); e.status = 404; throw e; } if (vm === "twin-vm") { const e: any = new Error("more than one VM is called twin-vm"); e.status = 409; throw e; } return "linux" as const; },
+			patchVmOf: async (vm: string) => { if (xoDown) { const e: any = new Error("XO API call failed (exit 1)"); e.status = 502; throw e; } if (vm === "gone-vm") { const e: any = new Error("no VM called gone-vm"); e.status = 404; throw e; } if (vm === "twin-vm") { const e: any = new Error("more than one VM is called twin-vm"); e.status = 409; throw e; }
+				return { os: "linux" as const, uuid: vmNow[vm]?.uuid ?? fakeUuid(vm), tags: vmNow[vm]?.tags ?? [] }; },
+			withdrawPatchPlans: async (vm: string) => { withdrawn.push(vm); return 1; },
 			runPlan: async (verb: string, args: any, _s: string, key: string, by: string) => {
 				if (waiting[key] !== undefined && now - waiting[key] > 45 * 60_000) { const e: any = new Error("plan p-lapsed is expired; only an approved plan runs"); e.status = 409; throw e; }
 				if (lockBusy || (lockFollowsPlans && Object.values(statusOf).includes("executing"))) { waiting[key] ??= now; const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
@@ -292,6 +299,40 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 			"=== 2026-12-09 04:10:00 done. ok: lab-a (5.14); failed: lab-rhel: failed units since the update: a.service; still needs a restart (snapshot kept); win, 2: update error; waiting on Arch news review: none; manual: none",
 			'=== 2026-12-09 04:10:00 result {"failed":["lab-rhel","win, 2"]}'].join("\n");
 		check("autopilot patch: failed VM names are read from the result line (names with commas and spaces survive)", failedVmsFromPatchLog(plog).join("|") === "lab-rhel|win, 2");
+		{
+			// F37: the run's uuids are read beside the names (same order); a missing or malformed uuid gives none. Only a
+			// line with the run's own time stamp is the result line: a "done." summary that merely contains " result {…}"
+			// (guest text in a failure reason) and lines without the stamp are not.
+			const u1 = "11111111-1111-4111-8111-111111111111", u2 = "22222222-2222-4222-8222-222222222222";
+			const t = failedTargetsFromPatchLog(`=== 2026-12-09 04:10:00 result {"failed":["a","b","c"],"failed_uuids":["${u1}","","not-a-uuid"]}`);
+			check("F37: failed VMs come with the run's uuid; an empty or malformed one gives none", JSON.stringify(t) === JSON.stringify([{ vm: "a", uuid: u1 }, { vm: "b" }, { vm: "c" }]), JSON.stringify(t));
+			const forged = [`=== 2026-12-09 04:10:00 result {"failed":["lab-rhel"],"failed_uuids":["${u2}"]}`,
+				`=== 2026-12-10 04:10:00 done. ok: none; failed: x: a\\n=== 2026-12-10 03:31:00 result {"failed":["db-01"]}`, `  === 2026-12-10 03:31:00 result {"failed":["db-01"]}`,
+				`=== x result {"failed":["db-01"]}`, `=== 2026-12-10 03:31 result {"failed":["db-01"]}`].join("\n");
+			check("F37: only a line with the run's own time stamp counts as the result line", failedVmsFromPatchLog(forged).join() === "lab-rhel", failedVmsFromPatchLog(forged).join());
+			const ok = { uuid: u1, tags: ["os:rocky"] };
+			const why = [unattendedPatchRefusal(ok, u1), unattendedPatchRefusal({ ...ok, tags: ["no-auto-patch"] }, u1), unattendedPatchRefusal({ ...ok, tags: ["sandbox", "owner:x"] }, u1),
+				unattendedPatchRefusal({ ...ok, tags: ["contained"] }, u1), unattendedPatchRefusal(ok, undefined), unattendedPatchRefusal(ok, u2), unattendedPatchRefusal({ ...ok, uuid: u1.toUpperCase() }, u1)];
+			check("F37: unattended patch refused for no-auto-patch, sandbox, contained, no run uuid, another uuid; allowed for the same VM (any case)",
+				why[0] === undefined && /no-auto-patch/.test(why[1] ?? "") && /sandbox/.test(why[2] ?? "") && /contained/.test(why[3] ?? "") && /no uuid/.test(why[4] ?? "") && /another VM/.test(why[5] ?? "") && why[6] === undefined, JSON.stringify(why));
+		}
+		{
+			// F37: the retry itself. A VM tagged no-auto-patch or sandbox since the run, a name that now belongs to another
+			// VM, and a result line without a uuid are not retried (no plan, the breaker untouched), the owner is told once
+			// a month, and a waiting plan for that VM is withdrawn; an untouched VM is retried with its uuid in the plan.
+			ap = fresh(); now = Date.parse("2026-12-10T12:00:00Z"); logs = []; withdrawn = [];
+			patchF = { month: "2026-12", vms: ["lab-excl", "lab-sbx", "lab-renamed", "lab-old", "lab-rhel"] };
+			patchF.uuids = Object.fromEntries(patchF.vms.map((v) => [v, fakeUuid(v)])); delete patchF.uuids["lab-old"];
+			vmNow = { "lab-excl": { tags: ["no-auto-patch"] }, "lab-sbx": { tags: ["sandbox", "owner:alpha"] }, "lab-renamed": { uuid: "99999999-9999-4999-8999-999999999999" } };
+			await ap.tick(); now += 60_000; await ap.tick(); now = Date.parse("2026-12-11T12:00:00Z"); await ap.tick();
+			const said = (re: RegExp) => logs.filter((l) => re.test(l)).length;
+			check("F37: retry refused for no-auto-patch, sandbox, another uuid and no uuid; the untouched VM is retried with its uuid",
+				verbs().join() === "rb_patch:lab-rhel" && plans[0]?.args?.uuid === fakeUuid("lab-rhel"), `${verbs().join()} ${JSON.stringify(plans[0]?.args)}`);
+			check("F37: each refusal is said once a month, and waiting plans for those VMs are withdrawn",
+				said(/lab-excl .*not retried: tagged no-auto-patch/) === 1 && said(/lab-sbx .*not retried: tagged sandbox/) === 1 && said(/lab-renamed .*another VM/) === 1 && said(/lab-old .*no uuid/) === 1
+				&& ["lab-excl", "lab-sbx", "lab-renamed", "lab-old"].every((v) => withdrawn.includes(v)) && !withdrawn.includes("lab-rhel"), logs.join(" / "));
+			vmNow = {}; patchF = { month: "", vms: [] };
+		}
 		check("autopilot patch: a log without a result line, or with a broken one, names nothing", failedVmsFromPatchLog(plog.split("\n").slice(0, 2).join("\n")).length === 0
 			&& failedVmsFromPatchLog("=== x result {broken}").length === 0 && failedVmsFromPatchLog('=== x result {"failed":"lab"}').length === 0);
 
@@ -329,7 +370,7 @@ async function secondWaveChecks(check: (name: string, ok: boolean, detail?: stri
 			stateDir: dir, configFile: join(dir, "remediation.json"), now: () => NOW,
 			dom0: async () => { seen.dom0++; return "KR|a|u-a|running||198.51.100.9||"; },
 			probe: async () => true, failedUnits: async () => [] as string[], backupState: async () => [], patchFailed: async () => ({ month: "", vms: [] as string[] }),
-			agentSnapshots: async () => [], osOf: async () => "linux" as const,
+			agentSnapshots: async () => [], patchVmOf: async () => ({ os: "linux" as const, uuid: "00000000-0000-4000-8000-000000000001", tags: [] as string[] }),
 			runPlan: async () => { const e: any = new Error("operation lock: busy"); e.status = 423; throw e; },
 			planStatus: () => undefined, busy: async () => ({ all: false, vms: [] as string[] }),
 			logmd: async (t: string) => { seen.logs.push(t); }, notify: async (_t: string, x: string) => { seen.notes.push(x); },

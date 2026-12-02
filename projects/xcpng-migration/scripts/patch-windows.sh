@@ -3,7 +3,9 @@
 # Administrator; set up on the Windows guest 2026-11-29). Pre-authorised like patch-linux.sh: guest OS updates,
 # Defender definitions and the Azure Arc agent, with snapshot, clean reboot and checks.
 #
-# Usage: patch-windows.sh <vm-name> [--keep-snapshot]
+# Usage: patch-windows.sh <vm-name> [--keep-snapshot] [--unattended] [--expect-uuid=<uuid>]
+#   --unattended and --expect-uuid=<uuid>: as in patch-linux.sh (F37, 2026-12-02): refuse a VM tagged no-auto-patch or
+#   sandbox, and a VM whose uuid is not the expected one, before any SSH or snapshot.
 # Steps:
 #   1. find the VM in XO (uuid, IP); the host that answers at that IP must show this VM's uuid (SMBIOS) before
 #      anything else runs on it; record build (CurrentBuild.UBR), last boot, Arc agent status;
@@ -21,11 +23,11 @@
 # Output: last line PATCH_OK <vm> … or PATCH_FAILED <vm>: <reason> (same contract as patch-linux.sh).
 set -u
 here=${0:A:h}
-vmname=${1:?usage: patch-windows.sh <vm-name> [--keep-snapshot]}; shift
+vmname=${1:?usage: patch-windows.sh <vm-name> [--keep-snapshot] [--unattended] [--expect-uuid=<uuid>]}; shift
 # Every option is checked, as in patch-linux.sh: a mistyped one used to be ignored, so the run went ahead and deleted
 # the snapshot that was meant to be kept (review item E122).
-keep=0
-for a in "$@"; do case $a in --keep-snapshot) keep=1 ;; *) echo "unknown option $a"; exit 2 ;; esac; done
+keep=0 unattended=0 expect=
+for a in "$@"; do case $a in --keep-snapshot) keep=1 ;; --unattended) unattended=1 ;; --expect-uuid=*) expect=${a#*=} ;; *) print -r -- "unknown option $a"; exit 2 ;; esac; done
 K=~/.ssh/vmh000_xcpng_ed25519
 log() { echo "$(date +%T) $vmname: $*"; }
 die() { echo "PATCH_FAILED $vmname: $*"; exit 1; }
@@ -41,6 +43,12 @@ uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< 
 # read as a list refuse as well. The check is before any SSH or snapshot, and the refusal is an ordinary PATCH_FAILED.
 jq -e '.[0].tags | type == "array"' <<< $vm >/dev/null || die "could not read the VM's tags from XO: not patching it"
 jq -e '.[0].tags | index("contained")' <<< $vm >/dev/null && die "tagged contained (paused by the guard or by hand): not patching it"
+# >>> unattended checks (F37, 2026-12-02): as in patch-linux.sh.
+if (( unattended )); then
+  jq -e '.[0].tags | (index("no-auto-patch") or index("sandbox"))' <<< $vm >/dev/null && die "tagged no-auto-patch or sandbox: an unattended run does not patch it"
+fi
+if [[ -n $expect && ${(L)uuid} != ${(L)expect} ]]; then die "the VM called $vmname is not the one this patch was meant for (uuid $uuid, expected $expect): not patching it"; fi
+# <<< unattended checks
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
 # ServerAlive (E139, H12, 2026-12-01): a guest that stops answering ends the ssh (and the scp below) after about 60 s
 # (4 unanswered keep-alives, 15 s apart) instead of blocking the unattended monthly run for ever; a silent but healthy

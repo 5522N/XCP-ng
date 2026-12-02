@@ -3,7 +3,12 @@
 # pacman). Pre-authorised by the owner on 2026-11-29 for inventoried guests: OS packages and the
 # Azure Arc agent. Not for dom0, XO itself or firmware (those still need a go-ahead).
 #
-# Usage: patch-linux.sh <vm-name> [--news-read] [--keep-snapshot]
+# Usage: patch-linux.sh <vm-name> [--news-read] [--keep-snapshot] [--unattended] [--expect-uuid=<uuid>]
+#   --unattended     a run nobody approved for this VM (the monthly run, the autopilot's retry): refuse a VM tagged
+#                    no-auto-patch or sandbox, before any SSH or snapshot (F37, 2026-12-02). Without it (a patch the
+#                    owner approved with Touch ID, patch_vm) the tags are the owner's business, as before.
+#   --expect-uuid=<uuid>  the VM must be this one: refuse when the VM now called <vm-name> has another uuid (renamed,
+#                    rebuilt, or a new VM given the old name since the run that failed; F37, 2026-12-02).
 #   --news-read      Arch only: confirms the Arch news items printed by a previous run were read and
 #                    any manual step they ask for was done. Without it the run stops when there is
 #                    news newer than the VM's last upgrade (Arch's own rule for rolling upgrades).
@@ -27,9 +32,9 @@
 # Output: a log of what happened, last line PATCH_OK <vm> … or PATCH_FAILED <vm>: <reason>.
 set -u
 here=${0:A:h}
-vmname=${1:?usage: patch-linux.sh <vm-name> [--news-read] [--keep-snapshot]}; shift
-newsread=0 keep=0
-for a in "$@"; do case $a in --news-read) newsread=1 ;; --keep-snapshot) keep=1 ;; *) echo "unknown option $a"; exit 2 ;; esac; done
+vmname=${1:?usage: patch-linux.sh <vm-name> [--news-read] [--keep-snapshot] [--unattended] [--expect-uuid=<uuid>]}; shift
+newsread=0 keep=0 unattended=0 expect=
+for a in "$@"; do case $a in --news-read) newsread=1 ;; --keep-snapshot) keep=1 ;; --unattended) unattended=1 ;; --expect-uuid=*) expect=${a#*=} ;; *) print -r -- "unknown option $a"; exit 2 ;; esac; done
 K=~/.ssh/vmh000_xcpng_ed25519
 log() { echo "$(date +%T) $vmname: $*"; }
 die() { echo "PATCH_FAILED $vmname: $*"; exit 1; }
@@ -45,6 +50,16 @@ uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< 
 # read as a list refuse as well. The check is before any SSH or snapshot, and the refusal is an ordinary PATCH_FAILED.
 jq -e '.[0].tags | type == "array"' <<< $vm >/dev/null || die "could not read the VM's tags from XO: not patching it"
 jq -e '.[0].tags | index("contained")' <<< $vm >/dev/null && die "tagged contained (paused by the guard or by hand): not patching it"
+# >>> unattended checks (F37, 2026-12-02)
+# An unattended run (no Touch ID for this VM) never patches a VM the owner excluded or a sandbox, and only the VM it was
+# meant for: the autopilot's retry names the VM by the name in the monthly log, and that name can belong to another VM
+# by now. The broker checks the same before it starts the job (plans.ts execute); this is the last check, at the moment
+# of acting. Before any SSH or snapshot; a refusal is an ordinary PATCH_FAILED.
+if (( unattended )); then
+  jq -e '.[0].tags | (index("no-auto-patch") or index("sandbox"))' <<< $vm >/dev/null && die "tagged no-auto-patch or sandbox: an unattended run does not patch it"
+fi
+if [[ -n $expect && ${(L)uuid} != ${(L)expect} ]]; then die "the VM called $vmname is not the one this patch was meant for (uuid $uuid, expected $expect): not patching it"; fi
+# <<< unattended checks
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
 user=root; jq -e '.[0].tags | index("agent-built")' <<< $vm >/dev/null && user=ops
 # ServerAlive (E139, H12, 2026-12-01): a guest that stops answering (network loss, hung or paused VM) ends the ssh after

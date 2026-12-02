@@ -71,17 +71,19 @@ own='^=== [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} (patch-monthly s
 check "no line starting with === other than the run's own" '[[ -z $(grep "^===" $log | grep -Ev "$own") ]]'
 # The broker's own pattern for the result line (autopilot.ts PATCH_RESULT_RE): the time stamp, then " result {".
 resre='^=== [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} result \{'
-check "exactly one result line, and it names lab-fail only" '[[ $(grep -Ec "$resre" $log) == 1 && $(grep -E "$resre" $log) == *" result {\"failed\":[\"lab-fail\"]}" ]]'
+want='result {"failed":["lab-fail"],"failed_uuids":["22222222-2222-4222-8222-222222222222"]}'
+check "exactly one result line; it names lab-fail only, with its uuid (F37)" '[[ $(grep -Ec "$resre" $log) == 1 && $(grep -E "$resre" $log) == *" $want" ]]'
 check "no line starts with PREFLIGHT (the preflight passed; guest text never starts a line)" '! grep -q "^PREFLIGHT" $log'
 check "no escape or other control character in the log (tabs aside)" '! LC_ALL=C grep -q "[[:cntrl:]]" <(tr -d "\t" < $log)'
-check "lab-ok, lab-fail and win-1 patched; no sandbox, protected, xo or split-name VM" '[[ $(sort $T/calls | tr "\n" ,) == "linux lab-fail,linux lab-ok,windows win-1," ]]'
+check "lab-ok, lab-fail and win-1 patched; no sandbox, protected, xo or split-name VM" '[[ $(cut -d" " -f1,2 $T/calls | sort | tr "\n" ,) == "linux lab-fail,linux lab-ok,windows win-1," ]]'
+check "each patch script is told --unattended and the VM's uuid (F37)" 'grep -qx "linux lab-ok --unattended --expect-uuid=11111111-1111-4111-8111-111111111111" $T/calls && grep -qx "windows win-1 --unattended --expect-uuid=99999999-9999-4999-8999-999999999999" $T/calls'
 check "the VM with a line break in its name is listed as not handled" 'grep -q "^not handled automatically: .*evil?lab-protected (Running, name has control characters)" $log'
 check "a distro that is not a plain token shows as unrecognised" '[[ $(grep "^not handled automatically: " $log | grep -o "sbx-[abc] (Running, unrecognised)" | wc -l | tr -d " ") == 3 ]]'
 check "the one-line fake summary text never reaches the log" '! grep -q "PREFLIGHT FAILED done" $log'
 check "LOG.md entry written once, on one line" '[[ $(wc -l < $T/P/LOG.md.stub | tr -d " ") == 1 ]]'
 # A later dry run in the same month appends its lines AFTER the real result line: the last result line is still the real one.
 run --dry-run
-check "after a dry run the last result line is still the real run's" '[[ $(grep -E "$resre" $log | tail -1) == *" result {\"failed\":[\"lab-fail\"]}" ]]'
+check "after a dry run the last result line is still the real run's" '[[ $(grep -E "$resre" $log | tail -1) == *" $want" ]]'
 check "the month marker is the scratch one (the real HOME was not used)" '[[ $(cat $T/home/.local/share/vmh000-xcpng/patch-last-month) == $(date +%Y-%m) ]]'
 
 print -r -- "patch-monthly-test: $pass passed, $fail failed"

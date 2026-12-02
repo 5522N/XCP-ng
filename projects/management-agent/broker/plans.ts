@@ -18,6 +18,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { unattendedPatchRefusal } from "./autopilot.ts";
 
 export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
 export type Plan = {
@@ -501,6 +502,21 @@ export function createPlans(d: Deps) {
 				}
 				// Otherwise: a reset proposed while contained and approved by the owner's passkey, knowingly. It runs.
 			}
+			// F37 (2026-12-02): the autopilot's patch retry (rb_patch) is approved by policy, not by the owner, so it runs
+			// only on the VM the failed monthly run patched (its uuid, carried in the plan) and never on a VM the owner has
+			// excluded since (no-auto-patch) or a sandbox. The autopilot checks this before it makes the plan, but a plan
+			// left approved behind a busy lock (423) can be executed later, by the autopilot or over POST
+			// /v1/plans/<id>/execute, after the VM was tagged or its name given to another VM: so the check is repeated
+			// here, on the fresh read above, and a refused plan is denied (its approval is void). The patch script checks
+			// once more when it acts (--unattended, --expect-uuid). An owner-approved patch_vm is not affected.
+			if (p.verb === "rb_patch") {
+				const no = unattendedPatchRefusal(vmNow, rc.uuid);
+				if (no) {
+					p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `unattended patch refused at run time: ${rc.vm} ${no}` }; save(p);
+					await d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${rc.vm} ${no}; nothing was changed.`);
+					throw new d.VerbError(409, `unattended patch of ${rc.vm} refused: ${no}`);
+				}
+			}
 		}
 		// A policy-approved sandbox create is checked against the quota AGAIN, now: if another create was approved
 		// in the meantime and this one no longer fits, it goes back to the owner instead of running.
@@ -587,7 +603,8 @@ export function createPlans(d: Deps) {
 				case "rb_service": startJob(p, "runbook.sh", ["service", r.vm, r.unit]); save(p); return p;
 				case "rb_backup": startJob(p, "runbook.sh", ["backup", r.schedule, r.job]); save(p); return p;
 				case "rb_snapshot": startJob(p, "runbook.sh", ["snapshot", r.uuid, r.name]); save(p); return p;
-				case "rb_patch": startJob(p, r.script, [r.vm]); save(p); return p;
+				// F37: the script refuses on its own too when the VM is excluded or no longer the one meant (at the moment of acting).
+				case "rb_patch": startJob(p, r.script, [r.vm, "--unattended", `--expect-uuid=${String(r.uuid ?? "")}`]); save(p); return p;
 			}
 			p.status = "done";
 		} catch (e: any) {

@@ -272,6 +272,37 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			await pp.approve(sn.id, signFor(sn.id));
 			check("F08: a snapshot of a contained VM still runs (creation allows it)", (await pp.execute(sn.id)).status === "done");
 		}
+		// F37: an autopilot patch retry (rb_patch, approved by policy) runs only on the VM the failed run patched (the uuid
+		// in the plan) and never after the VM was tagged no-auto-patch or sandbox: an approved plan left behind a busy lock
+		// can be executed later (by the autopilot or over POST /v1/plans/<id>/execute), so execute checks again on a fresh
+		// read, denies the plan and starts nothing. A plan that passes tells the script --unattended and the uuid.
+		{
+			const { pp, w, waitJob } = world(root, "f37");
+			const U = "12345678-1234-4234-8234-123456789abc";
+			w.src.push({ name: "lab-p", uuid: U, power_state: "Running", ip: "192.0.2.30", tags: [], distro: "rocky" });
+			writeFileSync(join(w.dir, "scripts", "patch-linux.sh"), 'print -r -- "PATCH_OK $1 args=$*"\n');
+			const vmP = () => w.src.find((v) => v.name === "lab-p");
+			const mk = (key: string, args: Record<string, unknown> = { vm: "lab-p", uuid: U, script: "patch-linux.sh" }) =>
+				pp.createInternal("rb_patch", args, "Retry patch of lab-p", key, "policy (autopilot test)");
+			const refused = async (key: string, change: () => void, args?: Record<string, unknown>) => {
+				const p = await mk(key, args);            // approved, waiting (as after a 423)
+				change();                                  // what changed before it was executed
+				const st = await status(() => pp.execute(p.id));
+				const ok = st === "409" && pp.get(p.id).status === "denied" && w.lock === undefined && !existsSync(join(w.dir, "plans", `${p.id}.exit`));
+				vmP().tags = []; vmP().uuid = U;
+				return ok ? "refused" : `${st}/${pp.get(p.id).status}/lock=${w.lock?.holder ?? "-"}`;
+			};
+			const r = [await refused("f37-1", () => vmP().tags.push("no-auto-patch")), await refused("f37-2", () => vmP().tags.push("sandbox")),
+				await refused("f37-3", () => { vmP().uuid = "99999999-9999-4999-8999-999999999999"; }), await refused("f37-4", () => {}, { vm: "lab-p", script: "patch-linux.sh" })];
+			check("F37: an approved rb_patch is denied at execute when the VM is tagged no-auto-patch or sandbox since, its name has another uuid, or the plan has no uuid",
+				r.every((x) => x === "refused"), r.join(","));
+			check("F37: those refusals are written to LOG.md", w.logs.filter((l) => /Refused at run time: lab-p/.test(l)).length === 4, String(w.logs.filter((l) => /Refused at run time/.test(l)).length));
+			const good = await mk("f37-5");
+			await pp.execute(good.id);
+			const gd = await waitJob(good.id);
+			check("F37: an rb_patch for the same, untagged VM runs and passes --unattended and the uuid to the script",
+				gd.status === "done" && JSON.stringify(gd.result).includes(`args=lab-p --unattended --expect-uuid=${U}`), JSON.stringify(gd.result));
+		}
 		{
 			const { pp, w, signFor } = world(root, "f08b");
 			const st = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f08b-1" });
