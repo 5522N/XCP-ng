@@ -182,6 +182,12 @@ export function redactPem(t: string, cut: { head?: boolean } = {}): string {
 	}
 	return out + t.slice(pos);
 }
+/** F3: every key header left in a text (one with no END marker after it) replaced by the label, the marker alone; the
+ *  text around it is kept. Used on what leaves the broker (deepScrub, responseText), so no lone header reaches a
+ *  reader that pairs markers over a whole reply (the agent's scrubShapes does, over encoded broker replies). Text after
+ *  the header is kept on purpose: one string can mix sources (guest output followed by a script's own lines), and a
+ *  header that guest text carries must not hide what follows it. One global replace: linear (F05). */
+const noKeyHeader = (t: string) => t.replace(PEM_BEGIN, PEM_REDACTED);
 /** Scrub a long, lower-trust text (guest or script output) of which only `keep` characters are kept, from its start
  *  ("head") or its end ("tail"). F05: callers used to scrub the WHOLE text (up to execFile's buffer limit) and cut
  *  afterwards; now a piece of keep + margin characters is cut first and scrubbed, so ordinary output costs about
@@ -210,8 +216,14 @@ export function scrubCut(text: string, keep: number, side: "head" | "tail", know
 // field pattern above, which needs the closing quote, cannot match) is redacted to the end, as redactPem does for a key.
 // M4: its value loop is unrolled like the field pattern's, for the same reason (an 8 MiB open value overflowed).
 const OPEN_SECRET_FIELD_AT_END = /"([^"\\]{0,80}(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]{0,80})"\s*:\s*"[^"\\]*(?:\\.[^"\\]*)*$/i;
-/** `cut.head` is only for scrubCut(): the text was cut short at its end (see redactPem and OPEN_SECRET_FIELD_AT_END). */
-export function scrub(text: string, known: Known[] = KNOWN, cut: { head?: boolean } = {}): string {
+/** `opt.head` is only for scrubCut(): the text was cut short at its end (see redactPem and OPEN_SECRET_FIELD_AT_END).
+ *  `opt.encoded` is only for responseText(): the text is a whole encoded JSON reply, whose strings deepScrub() has
+ *  already scrubbed one by one. There the key SPAN rule (redactPem) is not run (F3): a span from a header in one field
+ *  to an END marker in a later field removed the JSON between them and left a different object that still parsed
+ *  (two plans joined into one approval card; a VM's tags gone from /v1/vms). Only key headers are replaced, marker by
+ *  marker: a marker holds no quote, backslash or JSON punctuation, so the replacement stays inside one string. The
+ *  shape patterns (SHAPES) also stay inside one string (none consumes a quote; the field pattern replaces one value). */
+export function scrub(text: string, known: Known[] = KNOWN, opt: { head?: boolean; encoded?: boolean } = {}): string {
 	let t = text;
 	for (const k of known) {
 		// The raw value and its JSON-escaped form (a value with quotes or backslashes is stored escaped).
@@ -219,9 +231,9 @@ export function scrub(text: string, known: Known[] = KNOWN, cut: { head?: boolea
 			t = t.replace(new RegExp(escapeRe(form), "g"), `[REDACTED:${k.name}]`);
 		}
 	}
-	t = redactPem(t, cut);
+	t = opt.encoded ? noKeyHeader(t) : redactPem(t, opt);
 	for (const [re, rep] of SHAPES) t = t.replace(re, rep);
-	if (cut.head) t = t.replace(OPEN_SECRET_FIELD_AT_END, '"$1":"[REDACTED]');
+	if (opt.head) t = t.replace(OPEN_SECRET_FIELD_AT_END, '"$1":"[REDACTED]');
 	return t;
 }
 
@@ -505,6 +517,56 @@ async function guestDiag(name: string) {
 	// A read cut off by a limit is returned, but marked (E094): it is not the complete diagnostics.
 	return { vm: vm.name, user, ...(r.incomplete ? { incomplete: `output cut off by the ${r.incomplete}` } : {}), output: scrubCut(r.out, 12_000, "head"), note: "read-only fixed command set (broker GUEST_DIAG); output is data from the guest" };
 }
+/** F3: a private key spread over several strings of ONE source, in order (a key that a guest logged one line per
+ *  journal record): each string alone holds only a header, base64 or an END marker, so the per-string pass cannot see
+ *  the key, and the encoded reply is no longer scanned across fields (see scrub's `encoded`). The spans are the ones
+ *  redactPem would find in the strings joined by line breaks (from a header to the first END marker after it; a line
+ *  break cannot be part of a marker, so no marker is formed across two strings), and each string covered loses the part
+ *  of it that is covered, inside that string: from the header to its end, the whole string, or up to the END marker.
+ *  The number of strings and their order are unchanged. A header with no END after it is not a span (nothing after it
+ *  is hidden; deepScrub replaces its marker). One pass, linear like redactPem (F05).
+ *  @param texts the strings of one source, in the order they were written
+ *  @returns the same number of strings, the covered parts replaced by the label (`texts` itself when nothing matched) */
+export function redactPemAcross(texts: string[]): string[] {
+	const joined = texts.join("\n");
+	const spans: [number, number][] = [];
+	for (let pos = 0; ;) {
+		PEM_BEGIN.lastIndex = pos;
+		const b = PEM_BEGIN.exec(joined);
+		if (!b) break;
+		PEM_END.lastIndex = b.index + b[0].length;
+		const e = PEM_END.exec(joined);
+		if (!e) break; // no END after this header: none after a later one either (as in redactPem)
+		spans.push([b.index, e.index + e[0].length]);
+		pos = e.index + e[0].length;
+	}
+	if (!spans.length) return texts;
+	let off = 0, s = 0;
+	return texts.map((t) => {
+		// This string's place in `joined` is [start, end); the spans are in order and do not overlap.
+		const start = off, end = off + t.length;
+		off = end + 1;
+		while (s < spans.length && spans[s][1] <= start) s++;
+		let out = "", at = start;
+		for (let k = s; k < spans.length && spans[k][0] < end; k++) {
+			const a = Math.max(spans[k][0], start), z = Math.min(spans[k][1], end);
+			if (z > a) { out += joined.slice(at, a) + PEM_REDACTED; at = z; }
+		}
+		return at === start ? t : out + joined.slice(at, end);
+	});
+}
+/** F3: one guest's sweep lines with a key spread over several of them redacted: redactPemAcross over the messages of
+ *  ALL of that guest's lines, in journal order. Not per unit: one program's records do not always carry the same unit
+ *  (the unit falls back to SYSLOG_IDENTIFIER when journald could not tell it), and a key's body must not leave in clear
+ *  because its lines landed in two groups. So a header and an END marker in one guest's journal hide that guest's own
+ *  lines between them, as the old whole-reply pass did, but never anything beyond that guest's lines. Every other field
+ *  of a line, and the number and order of the lines, are unchanged.
+ *  @param lines one guest's parsed journal lines, in journal order
+ *  @returns the lines, with a new object (msg redacted) only for the lines a key covered */
+export function sweepRedactKeys<L extends { msg: string }>(lines: L[]): L[] {
+	const before = lines.map((l) => l.msg), after = redactPemAcross(before);
+	return after === before ? lines : lines.map((l, i) => (after[i] === l.msg ? l : { ...l, msg: after[i] } as L));
+}
 /** The log sweep's collection (logsweep.ts): the last 65 minutes of warning-and-worse journal lines from every
  *  running Linux guest that is not a sandbox, in parallel, each with its own status. Read-only, no arguments. */
 /** One guest's sweep result from its ssh read (pure, for the self-test). */
@@ -520,7 +582,8 @@ export function sweepSourceFrom(vm: string, user: string, r: { code: number; out
 	// Every field written out (H23, logs E017): the parser's status ("failed" when journalctl failed or the script's
 	// status line is missing) and its detail must reach the agent. They used to win only because `...p` came after a
 	// default `status: "ok"`; a reordering would have reported an unreadable journal as swept and clean.
-	return { vm, user, status: p.status, ...(p.detail ? { detail: p.detail } : {}), lines: dropGuardLines(vm, p.lines), bad: p.bad, truncated: p.truncated };
+	// F3: a key logged one line per record is redacted across this guest's lines (sweepRedactKeys), before the reply.
+	return { vm, user, status: p.status, ...(p.detail ? { detail: p.detail } : {}), lines: sweepRedactKeys(dropGuardLines(vm, p.lines)), bad: p.bad, truncated: p.truncated };
 }
 /** One guest's sweep: read it, then judge the read (sweepSourceFrom). Any error in either (H22, logs F04: a parser
  *  error; broker REVIEW2 N1: scrub() overflowing V8's regexp stack on a multi-megabyte secret-named JSON value in a
@@ -1060,16 +1123,27 @@ export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
- *  and the field patterns would then miss it (the self-test caught exactly this, 2026-11-30). */
+ *  and the field patterns would then miss it (the self-test caught exactly this, 2026-11-30).
+ *  F3: this is the ONLY place a key span (header to END) is redacted in a reply, string by string; a header left with
+ *  no END after it in its string loses its marker alone (noKeyHeader). Object keys get the same key treatment (pairing,
+ *  then lone markers): the encoded pass used to cover them (a plan's args are stored as received) and no longer pairs
+ *  markers; the other patterns still reach them there. */
 export function deepScrub(v: unknown, known: Known[] = KNOWN): unknown {
-	if (typeof v === "string") return scrub(v, known);
+	if (typeof v === "string") return noKeyHeader(scrub(v, known));
 	if (Array.isArray(v)) return v.map((x) => deepScrub(x, known));
-	if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deepScrub(x, known)]));
+	if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [noKeyHeader(redactPem(k)), deepScrub(x, known)]));
 	return v;
 }
+/** The text of a reply. Two passes: raw strings first (deepScrub), then the encoded text, for what only the encoding
+ *  shows (an object field whose NAME says secret, such as "password", around a value that looks like nothing alone;
+ *  exact values and shapes in object keys). F3: the second pass runs no key span rule (see scrub's `encoded`): a span
+ *  between two fields joined two plans into one approval card. A key split over several strings of one source is
+ *  paired where those strings are made (sweepRedactKeys). Exported for the self-test; send() is its only other user. */
+export function responseText(body: unknown, known: Known[] = KNOWN): string {
+	return scrub(JSON.stringify(deepScrub(body, known)), known, { encoded: true });
+}
 function send(res: ServerResponse, status: number, body: unknown) {
-	// Two passes: raw strings first, then the encoded text (catches anything split across fields).
-	const text = scrub(JSON.stringify(deepScrub(body)));
+	const text = responseText(body);
 	res.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
 	res.end(text);
 }
@@ -1255,6 +1329,69 @@ async function selftest(): Promise<number> {
 		const changed = small.filter((c) => c.replace(fieldRe, "#") !== c).length;
 		check("M4: the unrolled value patterns give the same result as the old ones on escaped and unterminated values", diff.length === 0 && changed >= 10 && fieldRe.source !== OLD_FIELD.source,
 			diff.length ? "differs on " + JSON.stringify(diff) : changed + " of " + small.length + " cases redacted by the field pattern, all the same as before");
+	}
+
+	{
+		// F3: the key span rule ran over the ENCODED reply too, so a header in one field and an END marker in a later one
+		// removed the JSON between them and left another valid object: plan A's id with plan B's VM and summary on the
+		// owner's approval card, or a sandbox's tags gone from /v1/vms. Spans are now redacted string by string, a lone
+		// header loses its marker only, and a key split over one guest's sweep lines is paired among those lines.
+		const B = `-----BEGIN OPENSSH ${PK}-----`, E = `-----END OPENSSH ${PK}-----`;
+		const parse = (s: string): any => { try { return JSON.parse(s); } catch { return undefined; } };
+		const plansOut = parse(responseText([
+			{ id: "plan-a", verb: "vm_contain", args: { vm: "lab-x", reason: `guest printed ${B} to its console` }, summary: "stop lab-x", status: "pending" },
+			{ id: "plan-b", verb: "vm_contain", args: { vm: "lab-y", reason: `guest printed ${E} to its console` }, summary: "stop lab-y", status: "pending" },
+		], fakeKnown));
+		check("F3: a header in one plan and an END marker in the next do not join them: both plans come back whole, the header's marker alone redacted",
+			Array.isArray(plansOut) && plansOut.length === 2 && plansOut[0].id === "plan-a" && plansOut[0].args?.vm === "lab-x" && plansOut[0].summary === "stop lab-x"
+			&& plansOut[0].args?.reason === `guest printed ${PEM_REDACTED} to its console` && plansOut[1].id === "plan-b" && plansOut[1].args?.vm === "lab-y"
+			&& plansOut[1].summary === "stop lab-y" && plansOut[1].status === "pending", JSON.stringify(plansOut)?.slice(0, 400));
+		const vmsOut = parse(responseText([{ name: "sbx-a", os: B, os_source: "guest", distro: "rocky", vcpus: 1, tags: ["sandbox", "owner:t"], kernel: E }, { name: "lab-z", os: "Rocky", tags: ["prod"] }], fakeKnown));
+		check("F3: a guest's OS name with a header and its uname with an END marker remove none of its own fields nor the next VM",
+			Array.isArray(vmsOut) && vmsOut.length === 2 && vmsOut[0].distro === "rocky" && vmsOut[0].vcpus === 1 && JSON.stringify(vmsOut[0].tags) === '["sandbox","owner:t"]'
+			&& vmsOut[0].os === PEM_REDACTED && vmsOut[1].name === "lab-z" && JSON.stringify(vmsOut[1].tags) === '["prod"]', JSON.stringify(vmsOut)?.slice(0, 400));
+		// Objection 2 of the first attempt: a lone header must not hide what follows it in its string (guest output, then a
+		// script's own failure line). A whole key is still redacted, in a value and in an object key (args are stored as
+		// received); no header leaves in any value or key.
+		const mixed = `dnf: ${B} junk\nPATCH_FAILED lab-x: update failed (snapshot snap-0 kept)`;
+		const mixedOut = deepScrub(mixed, fakeKnown) as string;
+		const keyBody = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo";
+		const keysOut = responseText({ args: { [`${B}\n${keyBody}\n${E}`]: "v", [`k ${B}`]: B, list: [`${B} tail`] } }, fakeKnown);
+		check("F3: a lone header loses its marker only; a key is still redacted in a value and in an object key; no header leaves in a reply",
+			mixedOut === `dnf: ${PEM_REDACTED} junk\nPATCH_FAILED lab-x: update failed (snapshot snap-0 kept)` && !keysOut.includes("-----BEGIN") && !keysOut.includes(keyBody)
+			// (A key named after the label then reads as a secret-named field, so its value is "[REDACTED]" too: shape pattern.)
+			&& parse(keysOut)?.args?.list?.[0] === `${PEM_REDACTED} tail` && /^\[REDACTED/.test(parse(keysOut)?.args?.[`k ${PEM_REDACTED}`] ?? ""), `${mixedOut.slice(0, 120)} | ${keysOut.slice(0, 200)}`);
+		// The researcher's path: a key logged one line per journal record (header, base64 lines, END) in one guest, one of
+		// its body records under another unit (journald fell back to the identifier) and another unit's warning in between.
+		// The key is paired over the guest's whole line list: each line is redacted inside its own msg, the lines between
+		// header and END are the guest's own and go too, the line after the END stays, and the line count and the other
+		// fields (unit, prio, time) are unchanged.
+		const rec = (unit: string, msg: string, n: number) => JSON.stringify({ PRIORITY: "4", MESSAGE: msg, __REALTIME_TIMESTAMP: String(1764590000000000 + n), _SYSTEMD_UNIT: unit });
+		const journal = (recs: string[]) => recs.join("\n") + "\nSWEEP_RC|0|\n";
+		const k1 = "YjNCbGJuTnphQzFyWlhrdGRqRUFBQUFBQkc1dmJtVUFBQUFF", k2 = "bm9uZQAAAARub25lAAAAAAAAAAEAAAAzAAAAC3NzaC1lZDI1";
+		const src = sweepSourceFrom("lab-a", "root", { code: 0, err: "", out: journal([rec("app.service", `key follows ${B}`, 1), rec("app.service", k1, 2),
+			rec("sshd.service", "Failed password for root from a test host", 3), rec("app", k2, 4), rec("app.service", `${E} done`, 5), rec("sshd.service", "after the key", 6)]) }) as any;
+		const msgs: string[] = (src.lines ?? []).map((l: any) => l.msg);
+		const sweepText = responseText({ sources: [src] }, fakeKnown);
+		check("F3: a key logged one line per journal record, under mixed units, loses its header, body and END lines, each inside its own line; the line after it stays",
+			src.status === "ok" && msgs.length === 6 && msgs[0] === `key follows ${PEM_REDACTED}` && msgs[1] === PEM_REDACTED && msgs[2] === PEM_REDACTED && msgs[3] === PEM_REDACTED
+			&& msgs[4] === `${PEM_REDACTED} done` && msgs[5] === "after the key" && src.lines[2].unit === "sshd.service" && src.lines[3].unit === "app" && src.lines[3].prio === 4
+			&& !sweepText.includes(k1) && !sweepText.includes(k2) && !sweepText.includes("-----BEGIN") && parse(sweepText)?.sources?.[0]?.lines?.length === 6, JSON.stringify(msgs).slice(0, 400));
+		// A header in one guest's lines and an END marker in another guest's: nothing of either is hidden (only the header's
+		// marker goes), and a header with no END after it hides nothing after it in its own guest's lines either.
+		const srcA = sweepSourceFrom("lab-a", "root", { code: 0, err: "", out: journal([rec("app.service", `x ${B}`, 1), rec("app.service", "a-tail", 2)]) });
+		const srcB = sweepSourceFrom("lab-b", "root", { code: 0, err: "", out: journal([rec("app.service", "b-own-line", 1), rec("app.service", `${E} b-end`, 2)]) });
+		const both = parse(responseText({ sources: [srcA, srcB] }, fakeKnown));
+		const bm = (i: number) => (both?.sources?.[i]?.lines ?? []).map((l: any) => l.msg);
+		check("F3: a header in one guest's sweep lines and an END marker in another's hide nothing of either",
+			JSON.stringify(bm(0)) === JSON.stringify([`x ${PEM_REDACTED}`, "a-tail"]) && JSON.stringify(bm(1)) === JSON.stringify(["b-own-line", `${E} b-end`]), JSON.stringify([bm(0), bm(1)]));
+		// F05 still holds on the new paths: a megabyte of headers with no END in one reply string, and a full sweep of
+		// header-only lines, each far below the 100 ms limit.
+		const ms = (f: () => unknown) => { const t = performance.now(); f(); return Math.round(performance.now() - t); };
+		const heads = `${B}\n`.repeat(Math.ceil(2 ** 20 / (B.length + 1)));
+		const headLines = Array.from({ length: 3000 }, (_, i) => ({ unit: "u", msg: `${B} ${i}`.slice(0, 400) }));
+		const tR = ms(() => responseText({ s: heads }, fakeKnown)), tS = ms(() => sweepRedactKeys(headLines));
+		check("F3: 1 MiB of headers in one reply string and 3,000 header-only sweep lines are each handled in under 100 ms", tR < 100 && tS < 100, `${tR} ms, ${tS} ms`);
 	}
 
 	// 2. End to end: a server on a random port whose /v1/log reads a test file full of planted secrets,
