@@ -59,10 +59,20 @@ DOM0
     echo STATUS_OK ;;
 
   lock|unlock)
-    # One dom0 script: checks, the change, the read-back. The name, prefix and operation are arguments, never code.
-    out=$("${DOM0[@]}" bash -s -- "$cmd" "$vmname" "$SITE_SBX_PREFIX" <<'DOM0' 2>&1 | grep -v '^\*\*'
+    # The address to lock is the one the guest reports, which the guest controls. So it must ALSO be the address
+    # agent-gw's DHCP leased to that VIF's MAC (read-only: dnsmasq's lease file). Read here, checked on dom0 below,
+    # where the MAC is known; no lease, or another address, refuses the lock (review of 2026-12-02).
+    leases=-
+    if [[ $cmd == lock ]]; then
+      lr=$("${AGW[@]}" 'cat /var/lib/dnsmasq/dnsmasq.leases; echo LEASES_DONE' 2>&1)
+      [[ ${lr##*$'\n'} == LEASES_DONE ]] || die "could not read agent-gw's DHCP leases"
+      leases=$(print -r -- "$lr" | awk '$2 ~ /^[0-9a-f:]+$/ && $3 ~ /^[0-9.]+$/ {printf "%s,%s;", $2, $3}')
+      leases=${leases:--}
+    fi
+    # One dom0 script: checks, the change, the read-back. The name, prefix, operation and leases are arguments, never code.
+    out=$("${DOM0[@]}" bash -s -- "$cmd" "$vmname" "$SITE_SBX_PREFIX" "$leases" <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
-op=$1 name=$2 sbx=$3
+op=$1 name=$2 sbx=$3 leases=$4
 fail() { echo "FAIL $*"; exit 1; }
 vm=$(xe vm-list name-label="$name" is-a-snapshot=false is-control-domain=false --minimal)
 [ -n "$vm" ] || fail "no VM called $name"
@@ -98,6 +108,11 @@ pre="$sbx.$((d - 1))."
 ip=$(xe vm-param-get uuid=$vm param-name=networks 2>/dev/null | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
 case $ip in "$pre"1[0-9][0-9]) ;; *) fail "$name reports '${ip:-nothing}', not an address in ${pre}100-199" ;; esac
 case ${ip##*.} in 0*) fail "unexpected address $ip" ;; esac
+# The guest's report must match agent-gw's lease for this MAC (the guest cannot write that).
+lease=$(echo "$leases" | tr ';' '\n' | awk -F, -v m="$mac" '$1==m {print $2}' | sort -u)
+[ -n "$lease" ] || fail "agent-gw holds no DHCP lease for $mac: cannot confirm the address $name reports ($ip); refused"
+[ "$lease" = "$ip" ] || fail "$name reports $ip, but agent-gw leased '$(echo $lease)' to $mac: refused (check which is right before locking)"
+echo "the reported address $ip matches agent-gw's lease for $mac"
 # No other VIF on the network (snapshots included) may already be allowed this address.
 for x in $(xe vif-list network-uuid=$net --minimal | tr , ' '); do
   [ "$x" = "$vif" ] && continue

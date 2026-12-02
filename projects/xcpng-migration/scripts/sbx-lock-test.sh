@@ -77,6 +77,7 @@ case $cmd in
   vdi-list) echo vdi-iso ;;
   vm-list)
     if [[ $(arg is-control-domain) == true ]]; then echo dom0-1
+    elif [[ $(arg name-label) == agent-gw ]]; then echo gw-1
     elif [[ -n $(arg name-label) && $(arg name-label) == "$(get vm.name)" && -e $S/vm.exists ]]; then echo vm-1
     fi ;;
   vm-install) touch $S/vm.exists; put vm.name "$(arg new-name-label)"; put vm.power halted; put vm.tags ""; echo vm-1 ;;
@@ -85,11 +86,12 @@ case $cmd in
   vm-param-add) t=$(get vm.tags); put vm.tags "${t:+$t, }$(arg param-key)" ;;
   vm-param-remove) put vm.tags "$(get vm.tags | tr -d ' ' | tr , '\n' | grep -vx -- "$(arg param-key)" | paste -sd, - | sed 's/,/, /g')" ;;
   vm-param-get)
-    case $(arg param-name) in tags) get vm.tags ;; power-state) get vm.power ;; dom-id) echo 7 ;; *) ;; esac ;;
+    case $(arg param-name) in tags) get vm.tags ;; power-state) get vm.power ;; dom-id) echo 7 ;; networks) get vm.networks ;; *) ;; esac ;;
   vif-create) n=$(( $(get vif.count || echo 0) + 1 )); put vif.count $n; v=vif-$n
     put $v.mac "$(arg mac)"; put $v.lock network_default; put $v.ipv4 ""; put $v.net "$(arg network-uuid)"; put vm.vif $v; echo $v ;;
   vif-list) v=$(get vm.vif)
-    if [[ $(arg params) == network-uuid ]]; then get $v.net; else echo "$v"; fi ;;
+    if [[ $(arg vm-uuid) == gw-1 ]]; then [[ $(arg params) == device ]] && echo 1 || echo gw-vif
+    elif [[ $(arg params) == network-uuid ]]; then get $v.net; else echo "$v"; fi ;;
   vif-param-set) v=$(arg uuid)
     [[ -n ${XE_LOCK_IGNORED:-} ]] && exit 0       # the host accepts the command but nothing changes
     arg locking-mode >/dev/null && put $v.lock "$(arg locking-mode)"
@@ -195,6 +197,23 @@ v=$(sbx_spoof_verdict 0 40 "${${:-FAIL no single VM}##* }"); check "spoof verdic
 g=$here/../../management-agent/agent/tests/gate-phase7-isolation.sh
 grep -q 'agent-gw logged the spoofed packets' $g; check "isolation gate: no longer expects agent-gw to log the spoofed packets" $(( $? == 0 ))
 grep -q 'sbx_spoof_verdict "$n"' $g && grep -q 'vif-drop-count.sh' $g; check "isolation gate: judges the spoof by zero agent-gw lines and the dom0 drop count" $?
+
+# --- 3c. sbx-vif-lock.sh lock: the guest-reported address must match agent-gw's lease for the VIF's MAC --------------
+awk '/lock\|unlock\)/{f=1} f&&/<<.DOM0/{p=1;next} p&&/^DOM0$/{exit} p' $here/sbx-vif-lock.sh > $T/sbx-vif-lock-dom0.bash
+lockrun() {   # lockrun <state-dir> <leases "mac,ip;...">: sbx-t1 (owner alice) reports 10.99.0.150; lock it
+  local st=$1
+  setup $st network_default "" network_default "" ""
+  print -n "0/ip: 10.99.0.150; 0/ipv4/0: 10.99.0.150" > $st/vm.networks
+  PATH=$T/bin:$PATH XE_STATE=$st bash $T/sbx-vif-lock-dom0.bash lock sbx-t1 10.99 "$2" 2>&1
+}
+o=$(lockrun $T/l1 "02:00:00:00:00:99,10.99.0.151;02:00:00:00:00:21,10.99.0.150;")
+check "vif-lock: an address matching agent-gw's lease is locked" "$([[ ${o##*$'\n'} == 'OK lock sbx-t1 alice 02:00:00:00:00:21 10.99.0.150' && $(cat $T/l1/vif-1.lock) == locked && $(cat $T/l1/vif-1.ipv4) == 10.99.0.150 ]]; echo $?)" "${o##*$'\n'}"
+o=$(lockrun $T/l2 "02:00:00:00:00:21,10.99.0.160;")
+check "vif-lock: a guest report that differs from the lease is refused, nothing locked" "$([[ ${o##*$'\n'} == FAIL*'leased'* && $(cat $T/l2/vif-1.lock) == network_default ]]; echo $?)" "${o##*$'\n'}"
+o=$(lockrun $T/l3 "02:00:00:00:00:99,10.99.0.150;")
+check "vif-lock: no lease for the MAC (another MAC holds the address) is refused" "$([[ ${o##*$'\n'} == FAIL*'no DHCP lease'* && $(cat $T/l3/vif-1.lock) == network_default ]]; echo $?)" "${o##*$'\n'}"
+o=$(lockrun $T/l4 "-")
+check "vif-lock: no leases at all is refused" "$([[ ${o##*$'\n'} == FAIL*'no DHCP lease'* ]]; echo $?)" "${o##*$'\n'}"
 
 # --- 4. agent-gw-setup.sh carries the reservations and the shared rules to the gateway ---------------------------
 grep -q 'cat $here/agw-rules.bash' $here/agent-gw-setup.sh; check "agent-gw-setup.sh sends agw-rules.bash ahead of its root script" $?
