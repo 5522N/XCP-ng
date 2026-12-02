@@ -13,7 +13,11 @@
 #            (gitlab.archlinux.org/archlinux/arch-boxes), imported into a throwaway keyring; its primary
 #            fingerprint must equal the one PINNED below (ARCH_BOXES_FPR), and the signature must be made by
 #            that key. A checksum from the same server only proves the transfer; the signature proves who
-#            built it.
+#            built it. The key signs EVERY arch-boxes release, so a valid signature alone would also accept an
+#            old release the mirror chose to serve (a rollback). The signature's creation time (signed, so the
+#            mirror cannot change it) is therefore also checked: images signed more than
+#            VMH000_ARCH_IMAGE_MAX_DAYS days ago (default 45; arch-boxes releases about twice a month) are
+#            refused, and the version note is that signed date, not the mirror's unsigned directory listing.
 # Images are cached in ~/VMs/images/<distro>/ and reused while the checksum still matches upstream.
 set -u
 distro=${1:?usage: vm-image.sh <rocky9|rocky10|arch>}
@@ -38,7 +42,9 @@ case $distro in
   arch)    base=https://geo.mirror.pkgbuild.com/images/latest; f=Arch-Linux-x86_64-cloudimg.qcow2
            curl -fsSL -o $f.SHA256 $base/$f.SHA256 && curl -fsSL -o $f.sig $base/$f.sig || exit 1
            want=$(awk '{print $1}' $f.SHA256)
-           ver=$(curl -fsSL $base/ | grep -o 'Arch-Linux-x86_64-cloudimg-[0-9.]*\.qcow2' | sort -uV | tail -1) ;;
+           # No version from the mirror's directory listing: it is unsigned, so it could name a newer build than
+           # the one served. The version note is set below from the signature's own (signed) creation date.
+           ;;
   *) echo "unknown distro $distro"; exit 2 ;;
 esac
 [[ $want =~ '^[0-9a-f]{64}$' ]] || { echo "no checksum found"; exit 1; }
@@ -67,5 +73,29 @@ if [[ $distro == arch ]]; then
   if print -r -- "$st" | grep -q "^\[GNUPG:\] VALIDSIG .* $ARCH_BOXES_FPR\$"; then
     echo "gpg OK: valid arch-boxes signature (primary $ARCH_BOXES_FPR)"
   else echo "GPG VERIFY FAILED:"; print -r -- "$st" | head -5; exit 1; fi
+  # Freshness (rollback guard). Every arch-boxes release carries a valid signature from the same key, so the
+  # check above cannot tell this week's image from one a year old. The signature's creation time sits in a
+  # HASHED subpacket, i.e. it is covered by the signature and only the key holder could have set it. Take it
+  # from the very VALIDSIG line that named the pinned key: field 4 is the creation date (YYYY-MM-DD, UTC) and
+  # field 5 the creation time in seconds since the epoch. Anything unexpected there fails closed.
+  read -r sdate sepoch <<< "$(print -r -- "$st" |
+    awk -v p=$ARCH_BOXES_FPR '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"
+  [[ $sdate =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && $sepoch =~ '^[0-9]+$' ]] ||
+    { echo "GPG: could not read the signature's creation time (date '$sdate', time '$sepoch')"; exit 1; }
+  # Maximum age in whole days; arch-boxes publishes about every two weeks, so 45 days allows for a couple of
+  # missed releases. Override with VMH000_ARCH_IMAGE_MAX_DAYS=<days> after checking upstream really has
+  # published nothing newer (a positive integer; anything else fails closed).
+  maxd=${VMH000_ARCH_IMAGE_MAX_DAYS:-45}
+  [[ $maxd =~ '^[1-9][0-9]{0,4}$' ]] || { echo "VMH000_ARCH_IMAGE_MAX_DAYS must be a whole number of days, not '$maxd'"; exit 1; }
+  now=$(date +%s)
+  if (( now - sepoch > maxd * 86400 )); then
+    echo "IMAGE TOO OLD: the arch-boxes signature was made on $sdate, more than $maxd days ago;"
+    echo "  the mirror may be serving an old release (rollback). Check the newest image upstream before overriding."
+    exit 1
+  fi
+  echo "signature made $sdate ($(( (now - sepoch) / 86400 )) days ago, limit $maxd)"
+  # The version note comes from the signed date only: one token of letters, digits, '_' and '-' (new-vm.sh puts
+  # it inside a single-quoted XO description), e.g. Arch-Linux-x86_64-cloudimg-signed-2026-11-15.
+  ver=${f%.qcow2}-signed-$sdate
 fi
 echo "IMAGE $dir/$f $have ${ver:-unknown}"
