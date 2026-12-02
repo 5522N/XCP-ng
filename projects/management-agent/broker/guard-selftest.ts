@@ -87,6 +87,12 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	check("guard G1 (F25): 30 made-up MACs with 3 destinations each give ONE alert for the interface (MAC forging), never a uuid",
 		bel.length === 1 && bel[0].uuid === undefined && bel[0].vm === "unknown sender on enX1" && /30 source MACs unknown to XAPI/.test(bel[0].evidence), JSON.stringify(bel));
 	const few = spoofMacs.slice(0, FORGED_MACS - 1).map((m, i) => lan(T0 + 1, m, "enX1", "10.99.0.150", `172.16.5.${40 + (i % 3)}`, "TCP", 22)).join("\n");
+	// Review (c): blocked internet traffic, and the WAN interface (LAN hosts' own MACs), never count as MAC forging.
+	const wanDrops = spoofMacs.slice(0, 12).map((m, i) => lan(T0 + i, m, "enX0", `192.0.2.${10 + i}`, "198.51.100.9", "TCP", 443, "drop")).join("\n");
+	const sbxDrops = spoofMacs.slice(0, 12).map((m, i) => lan(T0 + i, m, "enX1", "10.99.0.150", "198.51.100.9", "TCP", 443, "drop")).join("\n");
+	const wanIn = spoofMacs.slice(0, 12).map((m, i) => lan(T0 + i, m, "enX0", `192.0.2.${10 + i}`, "192.0.2.250", "UDP", 9, "in-drop")).join("\n");
+	check("guard G1 (review c): 12 unknown MACs in agw-drop lines, or on the WAN interface, raise no MAC-forging alert",
+		gwRules(parseGwLog([wanDrops, sbxDrops, wanIn].join("\n")), inv, (T0 + 20) * 1000, th, addr, ctxOk).length === 0);
 	check("guard G1 (F25): a few unknown MACs together touching 3 destinations stay below every threshold", gwRules(parseGwLog(few), inv, (T0 + 20) * 1000, th, addr, ctxOk).length === 0);
 	const rot = spoofMacs.slice(0, 4).map((m, i) => lan(T0 + i, m, "enX1", "10.99.0.150", `172.16.5.${50 + i}`, "TCP", 22)).join("\n");
 	check("guard G1 (F25): a MAC rotated per probe cannot split the count: 4 MACs x 1 destination is one G1 alert for the interface",

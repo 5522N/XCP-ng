@@ -336,6 +336,11 @@ export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: Guar
 		macs: Set<string>; unknownMacs: Set<string>; cands: Map<string, string> };
 	const acc = (iface: string): Acc => ({ private: new Set(), martian: 0, gwPorts: new Set(), iface, lines: 0, perKind: new Map(), macs: new Set(), unknownMacs: new Set(), cands: new Map() });
 	const per = new Map<string, Acc>(), pool = new Map<string, Acc>();
+	/** Is this agent-gw interface positively on a network with a physical interface (the WAN)? Unknown counts as not. */
+	const wanIface = (iface: string) => {
+		const m = ctx?.links[iface], v = m ? inv.vifs?.find((x) => x.mac === m) : undefined;
+		return !!v && (inv.nets?.[v.network]?.pifs ?? 0) > 0;
+	};
 	for (const e of win) {
 		const a = attribute(e, inv, ctx);
 		const s = a.uuid ? (per.get(a.uuid) ?? per.set(a.uuid, acc(e.iface)).get(a.uuid)!) : (pool.get(e.iface) ?? pool.set(e.iface, acc(e.iface)).get(e.iface)!);
@@ -343,7 +348,10 @@ export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: Guar
 		// (floods to link-local, broadcast or port-less targets are ignored as probes but still eat the budget).
 		if (ctx?.ceiling?.kinds.includes(e.kind)) { s.lines++; s.perKind.set(e.kind, (s.perKind.get(e.kind) ?? 0) + 1); }
 		if (!a.uuid) {
-			if (e.mac) { s.macs.add(e.mac); if (!a.candidate) s.unknownMacs.add(e.mac); } else s.macs.add("no MAC");
+			// Review (c): MAC forging is counted only from probe-kind lines (lan-drop, in-drop, spoof/martian) on a sandbox
+			// interface: agw-drop/agw-allow lines, and anything on an interface whose network has a physical interface
+			// (the WAN, where LAN hosts' own MACs appear), are no sign of a guest making up MACs.
+			if (e.mac) { s.macs.add(e.mac); if (!a.candidate && e.kind !== "allow" && e.kind !== "drop" && !wanIface(e.iface)) s.unknownMacs.add(e.mac); } else s.macs.add("no MAC");
 			if (a.candidate && s.cands.size < 8 && !s.cands.has(a.candidate)) s.cands.set(a.candidate, a.why);
 		}
 		if (e.kind === "allow" || e.kind === "drop") continue; // internet traffic: allowed, or simply not on the list
