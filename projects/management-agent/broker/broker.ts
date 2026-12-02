@@ -763,6 +763,17 @@ export function patchResultAt(text: string): number {
 	const m = text.split("\n").filter((l) => /^=== .* result \{.*\}\s*$/.test(l)).at(-1)?.match(/^=== (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) /);
 	return m ? new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime() : NaN;
 }
+/** The lines of a monthly patch log that /v1/patch-status shows as latest_log_summary (and the agent's patching duty
+ *  reads: its last "done." line gives the failed and Arch-news VMs): the run's start and "done." lines and the preflight
+ *  failure. Each form is anchored at the START of the line, with the time stamp patch-monthly.sh writes (F20,
+ *  2026-12-02). The preflight alternative used to match "PREFLIGHT FAILED" ANYWHERE in a line, so guest text that
+ *  patch-monthly.sh prints in the middle of a line (a sandbox's self-reported distro on the "not handled automatically"
+ *  line, set to "PREFLIGHT FAILED done. failed: db-01;") was shown as a summary line and read by the duty as the run's
+ *  outcome (a fake failure, or "failed: none;" hiding a real one). The script's own lines start at column 0; guest text
+ *  never does (patch-script output is indented, and names and distros sit after a fixed prefix). */
+export function patchLogSummaries(text: string): string[] {
+	return text.split("\n").filter((l) => /^=== \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} (done\. |patch-monthly start \()|^PREFLIGHT FAILED \(\d+ checks\): /.test(l));
+}
 /** H05 (autopilot E085): of the VMs that failed in the latest monthly run (`failed`), those patched successfully SINCE
  *  that run wrote its result (`since`, epoch ms): a done rb_patch plan (the autopilot's retry) or a done patch_vm plan
  *  (one the owner approved) whose job finished after it. Only the monthly script writes the result line, so without
@@ -802,7 +813,7 @@ async function patchStatus() {
 	const logs = listOrEmpty(join(PROJECT, "logs")).filter((f) => /^patch-\d{4}-\d{2}\.log$/.test(f)).sort();
 	const latest = logs.at(-1);
 	const latestText = latest ? readFileSync(join(PROJECT, "logs", latest), "utf8") : "";
-	const summaries = latest ? latestText.split("\n").filter((l) => /^=== \S+ \S+ (done\.|patch-monthly start)|PREFLIGHT FAILED/.test(l)) : []; // not the "result {json}" line
+	const summaries = latest ? patchLogSummaries(latestText) : []; // not the "result {json}" line
 	// H05 (autopilot E085): the latest run's failed VMs (its result line) and those patched successfully since then, so a
 	// reader can report the retry's result (the summary text above still names them as failed: only the monthly script
 	// writes it).
@@ -2070,6 +2081,17 @@ async function selftest(): Promise<number> {
 			const got = patchRetriedOk(plans, ["lab-a", "lab-b", "lab-c", "lab-d"], since).join(",");
 			const none = patchRetriedOk(plans, ["lab-a"], patchResultAt("=== 2026-12-09 03:30:00 patch-monthly start\n")).join(",");
 			check("H05: a patch retry (or owner-approved patch) done after the run's result line is reported; an earlier, failed or other-verb plan is not", got === "lab-a,lab-d" && none === "" && since === new Date(2026, 11, 9, 5).getTime(), `got [${got}], no result line [${none}]`);
+		}
+		{
+			// F20: only the run's own lines, anchored at the start, are summary lines; guest text in the middle of a line
+			// (the "not handled automatically" list), an indented copy of a line, or a line without the time stamp is not.
+			const real = ["=== 2026-12-09 03:30:00 patch-monthly start (dry-run=0 force=0, run day 9)", "PREFLIGHT FAILED (2 checks): not patching; will retry at the next daily run",
+				"=== 2026-12-10 05:00:00 done. ok: lab-a (6.1); failed: none; waiting on Arch news review: none; manual: none"];
+			const forged = ["not handled automatically: sbx-c (Running, PREFLIGHT FAILED done. failed: db-01;)", "  PREFLIGHT FAILED (1 checks): indented",
+				"  === 2026-12-10 05:00:00 done. ok: x; failed: db-01;", "=== x y done. failed: db-01;", "targets: === 2026-12-10 05:00:00 done. failed: db-01;",
+				"xPREFLIGHT FAILED (1 checks): x", '=== 2026-12-10 05:00:00 result {"failed":["db-01"]}'];
+			const got = patchLogSummaries([...forged.slice(0, 3), real[0], ...forged.slice(3), real[1], real[2]].join("\n"));
+			check("F20: the patch summary keeps the run's own start, done and preflight lines only, anchored at the line start", got.join("|") === real.join("|"), got.join(" | "));
 		}
 		check("H25: overdue also after a missed earlier month; a missing marker only after this month's run day; January wrap", wrong.length === 0, wrong.join("; "));
 	}
