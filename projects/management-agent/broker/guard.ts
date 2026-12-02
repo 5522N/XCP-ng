@@ -800,7 +800,9 @@ export function createGuard(d: GuardDeps) {
 				if (g.minutes < c.thresholds.g3_minutes / 4) return false;
 				const ok = (uuid: string | undefined, name: string) => exempt(uuid, name) || held(name);
 				if (!g.unknown.every((u) => ok(u.uuid, u.name))) return false;
-				if (g.writers.some((w) => w.bytes >= G3_UNATTRIBUTED * g.growth && !ok(w.uuid, w.name))) return false;
+				// O1 (review 2026-12-02): the SUM of what non-exempt VMs wrote, not each one on its own: several sandboxes
+				// each just under the margin must not hold the alert back together.
+				if (g.writers.reduce((n, w) => n + (ok(w.uuid, w.name) ? 0 : w.bytes), 0) >= G3_UNATTRIBUTED * g.growth) return false;
 				if (g.unattributed > G3_UNATTRIBUTED * g.growth && !(busy.all || busy.vms.some((n) => !g.writers.some((w) => w.name === n)))) return false;
 				return true;
 			};

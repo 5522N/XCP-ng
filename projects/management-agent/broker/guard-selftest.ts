@@ -468,6 +468,23 @@ esac; }
 		const h3b = await g3run({ busy: { all: false, vms: ["new-vm"] }, grow: 10, wL: 10, wS: 0.1, act: true });
 		check("guard F36: a bystander overwriting as much as the growth while a build runs is not named or paused, and the alert is not held back",
 			h3b.contained.length === 0 && JSON.stringify(h3b.f) === `[["${G3_UNNAMED}","G3","alert",null]]`, JSON.stringify(h3b));
+		// O1: four sandbox-sized writers, each just under 10 % of the growth, during a backup (dom0 writes the rest): their
+		// SUM counts, so the alert is not held back. g3many: lab-l and four sandboxes writing 0.99 GiB per 30 s each.
+		const U6 = ["b8", "b9", "ba", "bb"].map((x) => `aaaaaaaa-0000-0000-0000-0000000000${x}`);
+		rmSync(join(dir, "guard-state.json")); contained = []; busy = { all: true, vms: [] };
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		let i6 = 0;
+		const g6 = createGuard({ ...deps, dom0: async (q: string) => {
+			if (q.includes("vm-list")) return xeInv([[U5L, "lab-l", ""], ...U6.map((u, k) => [u, `sbx-${k}`, "sandbox,owner:alpha"])], []);
+			return [`DOM|lab-l 11 2048 2 -b---- 10.0 ${U5L} -`, ...U6.map((u, k) => `DOM|sbx-${k} ${30 + k} 1024 1 -b---- 10.0 ${u} -`),
+				`TOP|lab-l --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0`, ...U6.map((_, k) => `TOP|sbx-${k} --b--- 10 0 0 0 0 0 1 0 0 0 1 0 0 0 0 ${Math.round(0.99 * i6 * 2 ** 21)} 0`),
+				`SR|${(100 + 10 * i6) * 2 ** 30}|${1000 * 2 ** 30}`, "END|1"].join("\n");
+		} });
+		for (i6 = 0; i6 < 6; i6++) { now = (T0 + 30) * 1000 + i6 * 30_000; await g6.tick(); }
+		busy = { all: false, vms: [] };
+		const f6 = (g6.status().findings as any[]).map((f) => [f.vm, f.mode]);
+		check("guard F36 (O1): several sandboxes each under 10 % of the growth during a backup: their sum counts, the alert is not held back",
+			JSON.stringify(f6) === `[["${G3_UNNAMED}","alert"]]`, JSON.stringify({ f6, held: (g6.status() as any).g3_suppressed }));
 		const h6 = await g3run({ busy: { all: true, vms: [] }, grow: 40, wL: 0.1, wS: 0.1 });
 		check("guard F36: an SR full within a quarter of g3_minutes is always reported, busy or not", h6.f.length === 1 && h6.f[0][0] === G3_UNNAMED, JSON.stringify(h6));
 		const h7 = await g3run({ busy: { all: false, vms: [] }, grow: 10, wL: 10, wS: 10, sRestarts: true, act: true });
