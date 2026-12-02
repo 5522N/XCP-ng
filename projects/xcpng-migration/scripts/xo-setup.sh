@@ -19,6 +19,11 @@
 # allowUnauthorized: false and waits until it is connected. On a token renewal where both already hold, this reads
 # the XO VM's state only: no dom0 access and no xo-server restart. The first run after 2026-12-02 restarts
 # xo-server once (and takes the entry offline for that moment). A failure stops the run before any token is made.
+# Token renewal fails CLOSED on a disconnected host (review note n4): when the entry already verifies but is enabled
+# and NOT connected (dom0 down, a network fault, or dom0 showing a certificate XO does not trust), ensure-setup tries
+# to reconnect it, and if that fails the run stops here and NO new token is made. Find the cause with
+# xo-dom0-trust.sh check (and host-health.sh), fix it, re-run. Renew well before the old token expires for that
+# reason. An entry the owner disabled on purpose is left disabled and does not stop the renewal.
 set -u
 here=${0:A:h}
 source $here/site.sh || exit 1
