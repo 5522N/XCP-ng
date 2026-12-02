@@ -10,7 +10,8 @@
 #   --keep-snapshot  keep the pre-patch snapshot even when every check passes.
 #
 # Steps:
-#   1. find the VM in XO (uuid, IP, tags); login user is `ops` for VMs tagged agent-built, else root;
+#   1. find the VM in XO (uuid, IP, tags); login user is `ops` for VMs tagged agent-built, else root; the host
+#      that answers at that IP must show this VM's uuid (Xen/SMBIOS) before anything else runs on it;
 #   2. record the before state (OS, kernel, Arc agent status if installed);
 #   3. snapshot through the XO API ("pre-patch <date>");
 #   4. update: Rocky/RHEL `dnf -y upgrade --refresh` (azcmagent comes from the Microsoft repo and is
@@ -53,6 +54,37 @@ G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInte
 # Legacy VMs (imported from ESXi, not agent-built) have their host key in the normal known_hosts file.
 [[ $user == root ]] && G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i $K $user@$ip)
 S() { $G "sudo -n sh -c $(printf %q "$1")"; }   # run as root on the guest (sudo is a no-op for root)
+
+# >>> identity check
+# The host that answers at $ip must be THIS VM before anything else runs on it (F28/F81, 2026-12-02). $ip is XO's
+# mainIpAddress, which the guest's own agent reports through xenstore, so root in a patched guest could point it at
+# ANOTHER VM that trusts the admin key and whose host key is pinned for that address: the upgrade would run there as
+# root, without that VM's no-auto-patch or contained tag ever being read, while the snapshot and reboot went to this VM.
+# The check: the uuid the hypervisor gives the answering guest (/sys/hypervisor/uuid, from Xen's domain handle, and the
+# SMBIOS system UUID /sys/class/dmi/id/product_uuid, which Xen's firmware fills from the same handle; XAPI sets the
+# handle to the VM's uuid) must be the uuid XO gave for $vmname. A guest cannot change what ANOTHER VM reports there.
+# Either value may match, and the first three fields count in either byte order (firmware that declares SMBIOS 2.6 or
+# later has the kernel print them little-endian: probably the UEFI guests). Fail closed: no readable uuid refuses too.
+# One check is enough: $ip is read once, and every later ssh of this run goes to that same address, where the pinned
+# host key (known_hosts) stands for the host checked here. SET, NOT TESTED on a live guest: a VM that shows its uuid in
+# neither place and neither order is now refused here, before any snapshot (PATCH_FAILED, retried by the autopilot).
+uuidre='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+vu=${(L)uuid}
+[[ $vu =~ $uuidre ]] || die "XO gave no usable uuid for the VM: not patching it"
+vu_le="${vu[7,8]}${vu[5,6]}${vu[3,4]}${vu[1,2]}-${vu[12,13]}${vu[10,11]}-${vu[17,18]}${vu[15,16]}-${vu[20,36]}"
+ids=$(S 'cat /sys/hypervisor/uuid /sys/class/dmi/id/product_uuid 2>/dev/null; true'); rc=$?
+(( rc == 255 )) && die "SSH to $user@$ip failed"
+(( rc == 0 )) || die "could not read the system UUID of the host at $ip (exit $rc): not patching it"
+seen=() same=0                             # not "match": zsh's =~ overwrites the array of that name on every test
+for l in ${(f)ids}; do
+  l=${(L)l//[[:space:]]/}
+  [[ $l =~ $uuidre ]] || continue          # only a well-formed uuid is compared, or shown in a refusal
+  (( ${seen[(Ie)$l]} )) || seen+=$l          # each value once (both files usually print the same uuid)
+  [[ $l == $vu || $l == $vu_le ]] && same=1
+done
+(( ${#seen} )) || die "could not read the system UUID of the host at $ip: not patching it"
+(( same )) || die "the host at $ip is not this VM (its uuid ${seen[*]}, XO's $uuid; the address is the guest's own report): not patching it"
+# <<< identity check
 
 id=$(S '. /etc/os-release; echo $ID') || die "SSH to $user@$ip failed"
 # The supported distributions. patch-monthly.sh selects its targets with the same list (linux_distros there): change both.

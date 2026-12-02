@@ -5,7 +5,8 @@
 #
 # Usage: patch-windows.sh <vm-name> [--keep-snapshot]
 # Steps:
-#   1. find the VM in XO (uuid, IP); record build (CurrentBuild.UBR), last boot, Arc agent status;
+#   1. find the VM in XO (uuid, IP); the host that answers at that IP must show this VM's uuid (SMBIOS) before
+#      anything else runs on it; record build (CurrentBuild.UBR), last boot, Arc agent status;
 #   2. snapshot through XO ("pre-patch <date>");
 #   3. copy win/wu-run.ps1 to C:\Windows\vmh000\, register the one-off scheduled task "vmh000-wu"
 #      as SYSTEM (Windows Update will not install from a remote logon) and wait for wu-result.json;
@@ -68,6 +69,29 @@ wu() {   # $1 = "" or "-SearchOnly"
   done
   return 1
 }
+
+# >>> identity check
+# The host that answers at $ip must be THIS VM before anything else runs on it (F28/F81, 2026-12-02), as in
+# patch-linux.sh. $ip is XO's mainIpAddress, which the guest's own agent reports, so an Administrator in a patched guest
+# could point it at ANOTHER Windows VM that trusts the admin key and whose host key is pinned for that address: Windows
+# Update would run there as SYSTEM, without that VM's tags ever being read, while the snapshot and reboot went to this
+# VM. The check: the SMBIOS system UUID the answering guest reports (Win32_ComputerSystemProduct.UUID; Xen's firmware
+# fills it from the domain handle, which XAPI sets to the VM's uuid, and a guest cannot change what ANOTHER VM reports)
+# must be the uuid XO gave for $vmname, case aside, with the first three fields in either byte order (Windows prints
+# them little-endian, probably always). Fail closed: no readable uuid refuses too. One check is enough: $ip is read
+# once, and every later ssh/scp of this run goes to that same address, where the pinned host key stands for the host
+# checked here. SET, NOT TESTED on a live guest: a VM whose uuid matches in neither order is now refused here, before
+# any snapshot (PATCH_FAILED, retried by the autopilot).
+uuidre='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+vu=${(L)uuid}
+[[ $vu =~ $uuidre ]] || die "XO gave no usable uuid for the VM: not patching it"
+vu_le="${vu[7,8]}${vu[5,6]}${vu[3,4]}${vu[1,2]}-${vu[12,13]}${vu[10,11]}-${vu[17,18]}${vu[15,16]}-${vu[20,36]}"
+gu=$(PS '(Get-CimInstance Win32_ComputerSystemProduct).UUID'); rc=$?
+(( rc == 255 )) && die "SSH to Administrator@$ip failed"
+gu=${(L)gu//[[:space:]]/}
+[[ $rc == 0 && $gu =~ $uuidre ]] || die "could not read the system UUID of the host at $ip (exit $rc): not patching it"
+[[ $gu == $vu || $gu == $vu_le ]] || die "the host at $ip is not this VM (its uuid $gu, XO's $uuid; the address is the guest's own report): not patching it"
+# <<< identity check
 
 # Nothing is snapshotted until the guest has answered: an empty build or boot time means no working SSH.
 b0=$(build) && [[ -n $b0 ]] || die "SSH to Administrator@$ip failed"
