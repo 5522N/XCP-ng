@@ -47,7 +47,7 @@ h=\$(cat $T/hang 2>/dev/null)
 case "\$a \$in" in
   *hypervisor/uuid*) print -r -- $U ;;
   *PRETTY_NAME*) print -r -- Rocky ;;
-  *os-release*) print -r -- rocky ;;
+  *os-release*) [[ -e $T/arch ]] && print -r -- arch || print -r -- rocky ;;
   *AzureConnectedMachineAgent*) print -r -- none ;;   # Windows (before the Linux pattern: the script names azcmagent.exe)
   *azcmagent*) exit 1 ;;
   *systemctl*--failed*) print -r -- END ;;
@@ -133,6 +133,12 @@ print -r -- check-update > $T/hang
 PATCH_T_DNF=2 run patch-linux.sh lab-p --unattended --expect-uuid=$U
 check "F15 patch-linux.sh: a check after the update that never returns fails the run, snapshot kept" '(( rc == 1 )) && [[ $last == "PATCH_FAILED lab-p: "*"did not finish within its time limit (2 s)"*"(snapshot "*" kept)" ]] && ! grep -q -- "-X DELETE" $T/calls'
 : > $T/hang
+# Arch: a stopped read of pacman.log ends as PATCH_FAILED before the news check (no network is reached: the news feed
+# is fetched only after it).
+touch $T/arch; print -r -- pacman.log > $T/hang
+PATCH_T_SHORT=2 run patch-linux.sh lab-p --unattended --expect-uuid=$U
+check "F15 patch-linux.sh (Arch): a stopped read of the last upgrade time is PATCH_FAILED, not a news wait; nothing changed" '(( rc == 1 && secs < 20 )) && [[ $last == *"time limit (2 s) (reading the time of the last upgrade; nothing was changed)" ]] && ! grep -q actions/snapshot $T/calls'
+command rm -f $T/arch; : > $T/hang
 
 # Windows: a healthy run without reboots (the Windows Update wait polls after 30 s, so this takes about a minute).
 run patch-windows.sh lab-p --unattended --expect-uuid=$U

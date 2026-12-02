@@ -153,6 +153,8 @@ log "before: $(S '. /etc/os-release; echo $PRETTY_NAME') kernel $(S 'uname -r')$
 if [[ $fam == pacman ]]; then
   last=$(S "grep -E 'starting full system upgrade' /var/log/pacman.log | tail -1 | sed -E 's/^\[([^]]+)\].*/\1/'")
   [[ -n $last ]] || last=$(S "stat -c %w / 2>/dev/null")   # never upgraded: since install (birth time, with its offset)
+  # A read stopped by its limit must not pass for "time unknown" (which ends as a news wait, not a failure; F15).
+  limit_hit "(reading the time of the last upgrade; nothing was changed)"
   # The time is read WITH its UTC offset (pacman.log writes "2026-12-01T10:00:00+0200"; stat "… 10:00:00.123 +0200"); it
   # used to be cut to 19 characters and taken as UTC, so on a guest whose clock is not UTC news within the offset was
   # missed or shown twice. A time without an offset (the old pacman.log format) is still taken as UTC. When there is no
