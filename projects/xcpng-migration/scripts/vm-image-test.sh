@@ -85,6 +85,14 @@ check "an unreadable floor fails closed" "$([[ $o == *'FLOOR UNREADABLE'* && ${o
 print -r -- "$GOOD" > $D/$F.CHECKSUM; print -r -- "sig 1794700000 2026-11-14" > $D/$F.CHECKSUM.asc
 o=$(run "$GOOD" 1704153600 2024-01-02)
 check "seed: with no floor, the pair accepted on an earlier run sets it, so an older release is still refused" "$([[ $o == *'floor seeded'* && $o == *'SIGNATURE OLDER THAN THE FLOOR'* && $o != *'FIRST USE'* ]]; echo $?)" "$o"
+# The cached pair seeds the floor only if it passes the same one-line format rule (review of 2026-12-02): a Rocky-signed
+# CHECKSUM of another shape (two lines, another image's name) seeds nothing, so it cannot lift the floor.
+for bad in "SHA256 ($F) = $H"$'\n'"SHA256 (Rocky-10-Other.qcow2) = $H" "SHA256 (Rocky-10-Other.qcow2) = $H"; do
+  \rm -rf $T/home/VMs; mkdir -p $D
+  print -r -- "$bad" > $D/$F.CHECKSUM; print -r -- "sig 1899999999 2030-03-17" > $D/$F.CHECKSUM.asc
+  o=$(run "$GOOD" 1794700000 2026-11-14)
+  check "seed: a cached CHECKSUM of the wrong shape does not seed (or lift) the floor" "$([[ $o != *'floor seeded'* && $o == *'FIRST USE'* && ${o##*$'\n'} == IMAGE* && $(cat $D/signed-floor) == '1794700000 2026-11-14' ]]; echo $?)" "$o"
+done
 \rm -rf $T/home/VMs
 
 if (( fails )); then echo "vm-image-test: $fails FAILED"; exit 1; fi

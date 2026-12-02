@@ -35,7 +35,8 @@ die() { echo "SANDBOX_FAILED $vm: $*"; exit 1; }
 [[ -z $allow || $allow == allow-contained ]] || die "unknown fourth argument '$allow' (the only one is allow-contained)"
 
 # One dom0 script; the name and operation are passed as arguments, never spliced into its code.
-out=$("${SSH[@]}" bash -s -- "$op" "$vm" "$owner" "${allow:-none}" <<'DOM0' 2>&1 | grep -v '^\*\*'
+# (Each argument quoted for dom0's shell with ${(qq)}: ssh joins its arguments into one command line.)
+out=$("${SSH[@]}" bash -s -- ${(qq)op} ${(qq)vm} ${(qq)owner} ${(qq)${allow:-none}} <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 op=$1 name=$2 owner=$3 allow=$4
 uuids=$(xe vm-list name-label="$name" is-a-snapshot=false is-control-domain=false --minimal)

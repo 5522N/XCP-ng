@@ -61,6 +61,17 @@ floor_check() {
   fi
   echo "signature $d is not older than the floor (${fd:-?})"
 }
+# one_line_hash <checksum-file> <image-name>: F31's format rule for a Rocky CHECKSUM: exactly one line that is not blank
+# or a "#" comment, and it is "SHA256 (<image-name>) = <64 lower-case hex>" (fields compared exactly, not as a pattern).
+# Prints the hash; returns 1 for any other content. Used for the downloaded file AND for the cached one that may seed
+# the floor, so a different Rocky-signed CHECKSUM (another image's, say) can never lift the floor either.
+one_line_hash() {
+  local other h
+  other=$(grep -cv -e '^[[:space:]]*$' -e '^#' $1)
+  h=$(awk -v n="($2)" '$1=="SHA256" && $2==n && $3=="=" && NF==4 && $4 ~ /^[0-9a-f]+$/ && length($4)==64 {print $4}' $1)
+  [[ $other == 1 && $h =~ '^[0-9a-f]{64}$' ]] || return 1
+  print -r -- $h
+}
 # floor_write <epoch> <date>: raise the floor (never lowers it), atomically.
 floor_write() {
   local fe=0
@@ -85,7 +96,8 @@ case $distro in
              GNUPGHOME=$g gpg --batch --quiet --import $g/k.asc 2>/dev/null
            # Floor seed (F31): with no floor recorded yet, the CHECKSUM pair this cache accepted on an earlier run (the
            # files are only replaced below) is verified the same way, and its signature time becomes the floor.
-           if [[ ! -e $FLOOR && -s cached.CHECKSUM && -s cached.CHECKSUM.asc ]]; then
+           # The cached file must pass the same one-line format rule as a download (one_line_hash), or it seeds nothing.
+           if [[ ! -e $FLOOR && -s cached.CHECKSUM && -s cached.CHECKSUM.asc ]] && one_line_hash cached.CHECKSUM $f >/dev/null; then
              read -r pd pe <<< "$(GNUPGHOME=$g gpg --batch --status-fd 1 --verify cached.CHECKSUM.asc cached.CHECKSUM 2>/dev/null |
                awk -v p=$rfpr '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"
              if [[ ${pd:-} =~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' && ${pe:-} =~ '^[0-9]+$' ]]; then
@@ -97,11 +109,8 @@ case $distro in
              { echo "GPG VERIFY FAILED for $f.CHECKSUM"; exit 1; }
            # F31: exactly one line that is not blank or a "#" comment, and it is the checksum of $f itself (compared as
            # exact fields, not as a pattern). Anything else in the signed file is refused.
-           other=$(grep -cv -e '^[[:space:]]*$' -e '^#' $f.CHECKSUM)
-           want=$(awk -v n="($f)" '$1=="SHA256" && $2==n && $3=="=" && NF==4 && $4 ~ /^[0-9a-f]+$/ && length($4)==64 {print $4}' $f.CHECKSUM)
-           if [[ $other != 1 || $want != [0-9a-f]* || $want == *$'\n'* ]]; then
-             echo "CHECKSUM REFUSED: the signed $f.CHECKSUM must hold exactly one line 'SHA256 ($f) = <hash>' ($other non-comment line(s))"; exit 1
-           fi
+           want=$(one_line_hash $f.CHECKSUM $f) ||
+             { echo "CHECKSUM REFUSED: the signed $f.CHECKSUM must hold exactly one line 'SHA256 ($f) = <hash>' (and nothing else but comments)"; exit 1; }
            # The version note from the signature's creation date (VALIDSIG field 4, YYYY-MM-DD, in the line that named
            # the pinned key): signed, so the server cannot change it.
            read -r sdate sepoch <<< "$(print -r -- "$st" | awk -v p=$rfpr '$1=="[GNUPG:]" && $2=="VALIDSIG" && $NF==p {print $4, $5; exit}')"

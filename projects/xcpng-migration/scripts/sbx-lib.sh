@@ -101,3 +101,14 @@ sbx_spoof_verdict() {
 	(( after > before )) || { print -r -- "the switch's drop count did not grow ($before -> $after): no spoofed frame left the guest, so the test proves nothing"; return 1; }
 	print -r -- "dropped in the switch: drop count $before -> $after, 0 lines at agent-gw"
 }
+
+# sbx_remote_cmd <arg>...: the ONE remote command line `bash -s -- <args>` for `ssh host "$(sbx_remote_cmd …)" < script`,
+# each argument quoted for the remote shell (review of 2026-12-02). ssh does not pass an argument list: it joins its
+# arguments with spaces into one line that the remote shell parses again, so an unquoted ';' (as in a lease list
+# "mac,ip;mac,ip") ended the command there and ran the rest as root commands on dom0. ${(qq)} single-quotes each value,
+# so the remote script receives exactly the arguments given. sbx-lock-test.sh runs it through `sh -c` (as ssh would).
+sbx_remote_cmd() {
+	local out="bash -s --" a
+	for a in "$@"; do out+=" ${(qq)a}"; done
+	print -r -- "$out"
+}

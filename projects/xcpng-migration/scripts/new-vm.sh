@@ -281,7 +281,7 @@ else net=$($SSH "xe network-list name-label='bond0 (eth0+eth1)' --minimal"); fi
 # the same address.
 sip=-
 if (( sandbox )); then
-  used=$($SSH bash -s -- $net <<'DOM0' 2>&1 | grep -v '^\*\*'
+  used=$($SSH "$(sbx_remote_cmd $net)" <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 for v in $(xe vif-list network-uuid=$1 --minimal | tr , ' '); do
   echo "$(xe vif-param-get uuid=$v param-name=ipv4-allowed | tr -d ' ' | tr ';' ' ')"
@@ -296,7 +296,8 @@ DOM0
   log "sandbox address $sip (locked to MAC $mac)"
 fi
 desc="$distro, built by new-vm.sh $(date +%F) from ${ver:-${img:t}} sha256 ${sha[1,16]}"
-out=$($SSH bash -s -- "$name" "'$tmpl'" uefi $sb $vcpus $memg $diskg $mac $dimg $siso $net "os:$distro" "'$desc'" $sip < $here/../host/new-vm-dom0.sh)
+# Every argument quoted for dom0's shell by sbx_remote_cmd (ssh joins them into one command line).
+out=$($SSH "$(sbx_remote_cmd "$name" "$tmpl" uefi $sb $vcpus $memg $diskg $mac $dimg $siso $net "os:$distro" "$desc" $sip)" < $here/../host/new-vm-dom0.sh)
 print -r -- "$out" | sed 's/^/  /'
 [[ ${out##*$'\n'} == DOM0_OK* ]] || die "host step failed"
 read -r _ vm vdi <<< "${out##*$'\n'}"
@@ -315,7 +316,7 @@ $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=$SBX_HOSTKEY_TAG$hkblob
 # lock_ok reads the lock back on dom0 (every VIF of the VM); start_locked starts the VM only when it holds.
 lock_ok() {
   local r
-  r=$($SSH bash -s -- $vm <<'DOM0' 2>&1 | grep -v '^\*\*'
+  r=$($SSH "$(sbx_remote_cmd $vm)" <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 for v in $(xe vif-list vm-uuid=$1 --minimal | tr , ' '); do
   echo "VIF $(xe vif-param-get uuid=$v param-name=MAC) $(xe vif-param-get uuid=$v param-name=locking-mode) $(xe vif-param-get uuid=$v param-name=ipv4-allowed | tr -d ' ')"

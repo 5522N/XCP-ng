@@ -43,7 +43,7 @@ case $cmd in
   ensure)
     owner=${2:?usage: agents-net.sh ensure <owner>}
     [[ $owner =~ '^[a-z][a-z0-9-]{0,30}$' ]] || die "owner must be lower-case letters, digits and '-' (starting with a letter)"
-    out=$("${DOM0[@]}" bash -s -- "$owner" "$SITE_SBX_PREFIX" <<'DOM0' 2>&1 | grep -v '^\*\*'
+    out=$("${DOM0[@]}" bash -s -- ${(qq)owner} ${(qq)SITE_SBX_PREFIX} <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 owner=$1; sbx=$2; name="agents-$owner"
 gw=$(xe vm-list name-label=agent-gw --minimal)
@@ -113,7 +113,7 @@ DOM0
   remove)
     owner=${2:?usage: agents-net.sh remove <owner>}
     [[ $owner =~ '^[a-z][a-z0-9-]{0,30}$' ]] || die "bad owner"
-    out=$("${DOM0[@]}" bash -s -- "$owner" <<'DOM0' 2>&1 | grep -v '^\*\*'
+    out=$("${DOM0[@]}" bash -s -- ${(qq)owner} <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 name="agents-$1"
 net=$(xe network-list name-label="$name" --minimal)

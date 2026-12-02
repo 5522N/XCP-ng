@@ -204,7 +204,8 @@ lockrun() {   # lockrun <state-dir> <leases "mac,ip;...">: sbx-t1 (owner alice) 
   local st=$1
   setup $st network_default "" network_default "" ""
   print -n "0/ip: 10.99.0.150; 0/ipv4/0: 10.99.0.150" > $st/vm.networks
-  PATH=$T/bin:$PATH XE_STATE=$st bash $T/sbx-vif-lock-dom0.bash lock sbx-t1 10.99 "$2" 2>&1
+  # As ssh does: the arguments joined into ONE command line, parsed again by a shell (sh -c), script on stdin.
+  PATH=$T/bin:$PATH XE_STATE=$st sh -c "$(sbx_remote_cmd lock sbx-t1 10.99 "$2")" < $T/sbx-vif-lock-dom0.bash 2>&1
 }
 o=$(lockrun $T/l1 "02:00:00:00:00:99,10.99.0.151;02:00:00:00:00:21,10.99.0.150;")
 check "vif-lock: an address matching agent-gw's lease is locked" "$([[ ${o##*$'\n'} == 'OK lock sbx-t1 alice 02:00:00:00:00:21 10.99.0.150' && $(cat $T/l1/vif-1.lock) == locked && $(cat $T/l1/vif-1.ipv4) == 10.99.0.150 ]]; echo $?)" "${o##*$'\n'}"
@@ -214,6 +215,16 @@ o=$(lockrun $T/l3 "02:00:00:00:00:99,10.99.0.150;")
 check "vif-lock: no lease for the MAC (another MAC holds the address) is refused" "$([[ ${o##*$'\n'} == FAIL*'no DHCP lease'* && $(cat $T/l3/vif-1.lock) == network_default ]]; echo $?)" "${o##*$'\n'}"
 o=$(lockrun $T/l4 "-")
 check "vif-lock: no leases at all is refused" "$([[ ${o##*$'\n'} == FAIL*'no DHCP lease'* ]]; echo $?)" "${o##*$'\n'}"
+# Review of 2026-12-02: several leases joined by ';' cross ssh intact (the target first, last, or among others), and
+# nothing in an argument runs as a command on dom0.
+o=$(lockrun $T/l5 "02:00:00:00:00:21,10.99.0.150;02:00:00:00:00:31,10.99.1.120;02:00:00:00:00:32,10.99.1.121;")
+check "ssh quoting: target lease FIRST of three: locked, and the last line is the OK (no stray command)" "$([[ ${o##*$'\n'} == 'OK lock sbx-t1 alice 02:00:00:00:00:21 10.99.0.150' && $o != *'not found'* ]]; echo $?)" "$o"
+o=$(lockrun $T/l6 "02:00:00:00:00:31,10.99.1.120;02:00:00:00:00:32,10.99.1.121;02:00:00:00:00:21,10.99.0.150;")
+check "ssh quoting: target lease LAST of three: found and locked" "$([[ ${o##*$'\n'} == 'OK lock sbx-t1 alice 02:00:00:00:00:21 10.99.0.150' ]]; echo $?)" "$o"
+o=$(lockrun $T/l7 "02:00:00:00:00:21,10.99.0.150;touch $T/pwned1;'; touch $T/pwned2; ';\$(touch $T/pwned3)")
+check "ssh quoting: hostile text in an argument runs nothing on the remote side" "$([[ ! -e $T/pwned1 && ! -e $T/pwned2 && ! -e $T/pwned3 ]]; echo $?)" "$(ls $T | grep pwned)"
+r=$(sh -c "printf '%s|' $(sbx_remote_cmd 'a b' "c;d" "e'f" '$(g)' '' | cut -d' ' -f4-)")
+check "sbx_remote_cmd: each argument survives the remote shell unchanged (spaces, ;, quotes, \$(), empty)" "$([[ $r == "a b|c;d|e'f|\$(g)||" ]]; echo $?)" "$r"
 
 # --- 4. agent-gw-setup.sh carries the reservations and the shared rules to the gateway ---------------------------
 grep -q 'cat $here/agw-rules.bash' $here/agent-gw-setup.sh; check "agent-gw-setup.sh sends agw-rules.bash ahead of its root script" $?

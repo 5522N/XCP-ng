@@ -43,7 +43,7 @@ trap '\rm -rf $tmp' EXIT
 fp() { print -r -- "x ssh-ed25519 $1" > $tmp/k.pub && ssh-keygen -lf $tmp/k.pub | awk '{print $2}'; }
 
 # 1. dom0: a running sandbox whose one NIC is locked to the address it reports.
-out=$("${DOM0[@]}" bash -s -- "$vmname" <<'DOM0' 2>&1 | grep -v '^\*\*'
+out=$("${DOM0[@]}" "$(sbx_remote_cmd "$vmname")" <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 name=$1
 fail() { echo "FAIL $*"; exit 1; }
@@ -107,7 +107,7 @@ else
 fi
 
 # 4. Record it: any older hostkey-ed25519 tag replaced, then read back.
-rec=$("${DOM0[@]}" bash -s -- "$uuid" "$SBX_HOSTKEY_TAG$s1" <<'DOM0' 2>&1 | grep -v '^\*\*'
+rec=$("${DOM0[@]}" "$(sbx_remote_cmd "$uuid" "$SBX_HOSTKEY_TAG$s1")" <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 vm=$1 tag=$2
 for t in $(xe vm-param-get uuid=$vm param-name=tags | tr -d ' ' | tr , '\n' | grep '^hostkey-ed25519:' || true); do

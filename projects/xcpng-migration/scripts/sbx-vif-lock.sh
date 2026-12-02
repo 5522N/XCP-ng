@@ -70,7 +70,7 @@ DOM0
       leases=${leases:--}
     fi
     # One dom0 script: checks, the change, the read-back. The name, prefix, operation and leases are arguments, never code.
-    out=$("${DOM0[@]}" bash -s -- "$cmd" "$vmname" "$SITE_SBX_PREFIX" "$leases" <<'DOM0' 2>&1 | grep -v '^\*\*'
+    out=$("${DOM0[@]}" "$(sbx_remote_cmd "$cmd" "$vmname" "$SITE_SBX_PREFIX" "$leases")" <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 op=$1 name=$2 sbx=$3 leases=$4
 fail() { echo "FAIL $*"; exit 1; }

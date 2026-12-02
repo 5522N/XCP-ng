@@ -29,7 +29,7 @@ vmname=${1:?usage: sbx-lock-verify.sh <vm>}
 FORGED=02:00:00:00:00:99
 
 # The VIF: locked to its address; its switch port and drop-flow count (host/vif-drop-count.sh, read-only on dom0).
-flows() { "${DOM0[@]}" bash -s -- "$vmname" < $here/../host/vif-drop-count.sh 2>&1 | grep -v '^\*\*' | tail -1; }
+flows() { "${DOM0[@]}" "$(sbx_remote_cmd "$vmname")" < $here/../host/vif-drop-count.sh 2>&1 | grep -v '^\*\*' | tail -1; }
 l0=$(flows)
 [[ $l0 == DROPCOUNT\ * ]] || die "dom0: ${l0#FAIL }"
 read -r _ lm ip mac n0 <<< "$l0"
