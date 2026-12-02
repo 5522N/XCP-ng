@@ -1,42 +1,92 @@
 #!/bin/zsh
-# install-llm-isolation.sh: the host half of finding F23 (security scan 2026-12-02): keep containers and other macOS
-# accounts away from the agent's Ollama. Run ONCE by the owner, with sudo (it changes the Mac):
+# install-llm-isolation.sh: the host half of finding F23 (security scan 2026-12-02): only the token proxy may reach the
+# agent's Ollama. Run by the owner, with sudo (it changes the Mac), after llm-token-hashes.sh:
 #   sudo zsh projects/management-agent/llm/install-llm-isolation.sh
-# Undo: sudo zsh projects/management-agent/llm/remove-llm-isolation.sh
-# Check afterwards (as the owner, no sudo needed except one probe): zsh projects/management-agent/llm/verify-llm-isolation.sh
+# Run it again after editing llm-proxy.ts or rotating a token (it reinstalls and restarts). Undo:
+#   sudo zsh projects/management-agent/llm/remove-llm-isolation.sh
+# Check afterwards, as the owner: zsh projects/management-agent/llm/verify-llm-isolation.sh --other-account
 #
-# What it installs (all root-owned, none of it in the home folder, so the owner's account cannot change what root runs):
-#   /usr/local/libexec/vmh000-llm-net.sh            the boot script (below)
-#   /etc/pf.anchors/vmh000-llm                      a pf anchor: only the owner's account may connect to 127.0.0.2:11436
-#   /Library/LaunchDaemons/local.vmh000.llm-net.plist   runs the boot script at every boot (and now)
-# The boot script
-#   1. adds the loopback alias 127.0.0.2 (the agent's Ollama listens there: local.vmh000.agent-llm.plist). Docker Desktop
-#      forwards a container's host.docker.internal:<port> to the Mac's 127.0.0.1:<port> only, so a service on the alias
-#      is out of every container's reach (probably: verify-llm-isolation.sh tests it from inside the agent container);
-#   2. loads the anchor as com.apple/250.vmh000-llm: /etc/pf.conf already declares anchor "com.apple/*", so pf.conf is
-#      not edited (a macOS update rewrites it). It waits 10 s first so com.apple.pfctl has loaded /etc/pf.conf;
-#   3. enables pf with a reference token (pfctl -E), kept in /var/run/vmh000-llm-pf.token so the undo releases only its
-#      own reference (pf stays on if something else enabled it too).
-# Why pf is only a second layer: on this Mac every container's connection to a host port arrives from Docker Desktop's
-# own process, from 127.0.0.1, as the owner's user (seen 2026-12-02 with lsof on the broker's port), so pf cannot tell
-# the agent container from any other container or from the owner's own programs. The real gate is the token proxy
-# (llm/llm-proxy.ts) on 127.0.0.1:11435; pf only stops OTHER local accounts reaching Ollama on the alias directly.
-# The anchor rule (`user != <owner uid>` on lo0) is set, not tested until verify-llm-isolation.sh runs its probe.
+# Why this shape. Docker Desktop lets every container reach any port on the Mac's loopback: host.docker.internal:<port>
+# and its built-in HTTP proxy http.docker.internal:3128 (which reached 127.0.0.1 and [::1] listeners, measured
+# 2026-12-02), both from Docker Desktop's own process running as the OWNER's user. So pf cannot tell the agent
+# container from other containers or from the owner's programs, and another loopback address does not help. pf CAN
+# tell one dedicated account from all others: the proxy runs as the hidden account _vmh000llm, and the pf anchor
+# refuses every connection to the Ollama port (11436) that does not come from that account. Everything else reaches
+# Ollama only through the proxy, which needs a token (llm-proxy.ts).
+#
+# What it installs (root-owned, outside the home folder: the hidden account cannot read the owner's home, and the
+# owner's account cannot change what root runs at boot):
+#   user _vmh000llm (hidden, no shell, no home, uid in 450-499)      runs the proxy and nothing else
+#   /usr/local/libexec/vmh000-llm/llm-proxy.ts, package.json         a copy of the proxy (rerun after editing it)
+#   /usr/local/libexec/vmh000-llm/pf-load.sh                          loads the pf anchor at boot
+#   /usr/local/etc/vmh000-llm/tokens.sha256                           the token digests (not secret)
+#   /etc/pf.anchors/vmh000-llm                                        the anchor: port 11436 for _vmh000llm only
+#   /Library/LaunchDaemons/local.vmh000.llm-pf.plist                  runs pf-load.sh at boot (and now)
+#   /Library/LaunchDaemons/local.vmh000.agent-llm-proxy.plist         the proxy, as _vmh000llm, on 127.0.0.1:11435
+#   /Library/Logs/vmh000-llm-proxy.log                                the proxy's log
+# pf-load.sh loads the anchor as com.apple/250.vmh000-llm (/etc/pf.conf already declares anchor "com.apple/*", so it is
+# not edited; a macOS update rewrites it), 10 s after boot so com.apple.pfctl has loaded /etc/pf.conf, and enables pf
+# with a reference token kept in /var/run/vmh000-llm-pf.token (the undo releases only that reference).
+# Set, not tested until verify-llm-isolation.sh runs: the pf rule's effect on loopback traffic (`user` matching on lo0).
 set -eu
-(( EUID == 0 )) || { print -u2 "install-llm-isolation: run with sudo (it installs a LaunchDaemon and a pf anchor)"; exit 1; }
+(( EUID == 0 )) || { print -u2 "install-llm-isolation: run with sudo (it installs LaunchDaemons, a user and a pf anchor)"; exit 1; }
 owner=${SUDO_UID:-}
 [[ $owner == <-> ]] && (( owner > 0 )) || { print -u2 "install-llm-isolation: run it through sudo from the owner's account (SUDO_UID is not set)"; exit 1; }
+here=${0:A:h}
+ownerhome=$(/usr/bin/dscl . -read /Users/$(/usr/bin/id -un $owner) NFSHomeDirectory | /usr/bin/awk '{ print $2 }')
+staged=$ownerhome/.local/share/vmh000-xcpng/llm-token-hashes
+NODE=/opt/homebrew/bin/node
+ACCT=_vmh000llm PORT=11436 ANCHOR=com.apple/250.vmh000-llm
+LIB=/usr/local/libexec/vmh000-llm ETC=/usr/local/etc/vmh000-llm PF=/etc/pf.anchors/vmh000-llm
+PFPLIST=/Library/LaunchDaemons/local.vmh000.llm-pf.plist PXPLIST=/Library/LaunchDaemons/local.vmh000.agent-llm-proxy.plist
+LOGF=/Library/Logs/vmh000-llm-proxy.log
 
-ALIAS=127.0.0.2 PORT=11436 ANCHOR=com.apple/250.vmh000-llm
-NET=/usr/local/libexec/vmh000-llm-net.sh PF=/etc/pf.anchors/vmh000-llm PLIST=/Library/LaunchDaemons/local.vmh000.llm-net.plist
+# Preconditions, before anything changes.
+[[ -x $NODE ]] || { print -u2 "install-llm-isolation: $NODE not found"; exit 1; }
+[[ -r $staged ]] || { print -u2 "install-llm-isolation: run llm-token-hashes.sh as the owner first ($staged is missing)"; exit 1; }
+/usr/bin/grep -Eq '^agent [0-9a-f]{64}$' $staged && /usr/bin/grep -Eq '^admin [0-9a-f]{64}$' $staged \
+  || { print -u2 "install-llm-isolation: $staged is not two digest lines (rerun llm-token-hashes.sh)"; exit 1; }
+# Root runs files from these folders: each must be root's and writable by nobody else.
+for d in /usr/local /usr/local/libexec /usr/local/etc; do
+  [[ -e $d ]] || continue
+  [[ $(/usr/bin/stat -L -f '%u' $d) == 0 && $(/usr/bin/stat -L -f '%Lp' $d) != *[2367]? && $(/usr/bin/stat -L -f '%Lp' $d) != *[2367] ]] \
+    || { print -u2 "install-llm-isolation: $d is not root's or is writable by others ($(/usr/bin/stat -f '%Su %Sp' $d)); not installing"; exit 1; }
+done
 
-/bin/mkdir -p /usr/local/libexec
-# The boot script: written with fixed text only (no value from the environment reaches it).
-/bin/cat > $NET.new <<'NETEOF'
+# 1. The hidden account (created once; its uid is reused on a rerun).
+if ! uid=$(/usr/bin/dscl . -read /Users/$ACCT UniqueID 2>/dev/null | /usr/bin/awk '{ print $2 }') || [[ -z $uid ]]; then
+  taken=(${(f)"$(/usr/bin/dscl . -list /Users UniqueID | /usr/bin/awk '{ print $2 }')"})
+  uid=""; for u in {450..499}; do (( ${taken[(Ie)$u]} )) || { uid=$u; break; }; done
+  [[ -n $uid ]] || { print -u2 "install-llm-isolation: no free uid in 450-499"; exit 1; }
+  /usr/bin/dscl . -create /Users/$ACCT
+  /usr/bin/dscl . -create /Users/$ACCT UniqueID $uid
+  /usr/bin/dscl . -create /Users/$ACCT PrimaryGroupID -2
+  /usr/bin/dscl . -create /Users/$ACCT UserShell /usr/bin/false
+  /usr/bin/dscl . -create /Users/$ACCT NFSHomeDirectory /var/empty
+  /usr/bin/dscl . -create /Users/$ACCT RealName "vmh000 agent LLM proxy"
+  /usr/bin/dscl . -create /Users/$ACCT IsHidden 1
+  /usr/bin/dscl . -create /Users/$ACCT Password '*'
+  print "created hidden account $ACCT (uid $uid)"
+fi
+[[ $uid == <-> && $uid != 0 && $uid != $owner ]] || { print -u2 "install-llm-isolation: unexpected uid '$uid' for $ACCT"; exit 1; }
+
+# 2. The proxy's files and the digests (root's; readable by the hidden account).
+/bin/mkdir -p $LIB $ETC
+/usr/sbin/chown root:wheel $LIB $ETC && /bin/chmod 755 $LIB $ETC
+for f in llm-proxy.ts package.json; do
+  /usr/bin/install -o root -g wheel -m 644 $here/$f $LIB/$f
+done
+/usr/bin/install -o root -g wheel -m 644 $staged $ETC/tokens.sha256
+
+# 3. The pf anchor and its boot loader.
+print -r -- "# vmh000-llm: written by install-llm-isolation.sh (xcp-ng-manager, finding F23). Only the proxy's account
+# $ACCT (uid $uid) may open a TCP connection to the agent's Ollama on port $PORT; every other process of every
+# account (Docker Desktop's included, which carries all container traffic to the Mac) is refused at once.
+block return out quick on lo0 proto tcp from any to any port $PORT user != $uid" > $PF.new
+/usr/sbin/chown root:wheel $PF.new && /bin/chmod 644 $PF.new && /bin/mv -f $PF.new $PF
+/bin/cat > $LIB/pf-load.sh.new <<'PFEOF'
 #!/bin/sh
-# vmh000-llm-net.sh: written by install-llm-isolation.sh (xcp-ng-manager, finding F23); removed by remove-llm-isolation.sh.
-# Adds the loopback alias for the agent's Ollama and loads the pf anchor that keeps other accounts away from it.
-/sbin/ifconfig lo0 alias 127.0.0.2 netmask 255.255.255.255 up
+# pf-load.sh: written by install-llm-isolation.sh (xcp-ng-manager, finding F23); removed by remove-llm-isolation.sh.
 # com.apple.pfctl loads /etc/pf.conf (which declares anchor "com.apple/*") at boot; let it go first.
 /bin/sleep 10
 /sbin/pfctl -a com.apple/250.vmh000-llm -f /etc/pf.anchors/vmh000-llm
@@ -44,40 +94,60 @@ NET=/usr/local/libexec/vmh000-llm-net.sh PF=/etc/pf.anchors/vmh000-llm PLIST=/Li
 if [ ! -s /var/run/vmh000-llm-pf.token ]; then
   /sbin/pfctl -E 2>&1 | /usr/bin/sed -n 's/^Token : //p' > /var/run/vmh000-llm-pf.token
 fi
-NETEOF
-/usr/sbin/chown root:wheel $NET.new && /bin/chmod 755 $NET.new && /bin/mv -f $NET.new $NET
+PFEOF
+/usr/sbin/chown root:wheel $LIB/pf-load.sh.new && /bin/chmod 755 $LIB/pf-load.sh.new && /bin/mv -f $LIB/pf-load.sh.new $LIB/pf-load.sh
 
-# The anchor: only the owner's account may open a TCP connection to the alias port (other accounts get a reset).
-print -r -- "# vmh000-llm: written by install-llm-isolation.sh (xcp-ng-manager, finding F23). Only uid $owner (the owner) may
-# connect to the agent's Ollama on its loopback alias; every other local account is refused.
-block return out quick on lo0 proto tcp from any to $ALIAS port $PORT user != $owner" > $PF.new
-/usr/sbin/chown root:wheel $PF.new && /bin/chmod 644 $PF.new && /bin/mv -f $PF.new $PF
-
-/bin/cat > $PLIST.new <<'PLISTEOF'
+# 4. The two LaunchDaemons.
+/bin/cat > $PFPLIST.new <<'PLISTEOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- local.vmh000.llm-net: written by install-llm-isolation.sh (xcp-ng-manager, finding F23). At boot: the loopback
-     alias for the agent's Ollama and its pf anchor. Removed by remove-llm-isolation.sh. -->
+<!-- local.vmh000.llm-pf: written by install-llm-isolation.sh (xcp-ng-manager, finding F23). Loads the pf anchor that
+     lets only the LLM proxy's account reach the agent's Ollama. Removed by remove-llm-isolation.sh. -->
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>local.vmh000.llm-net</string>
+  <key>Label</key><string>local.vmh000.llm-pf</string>
   <key>ProgramArguments</key>
-  <array><string>/bin/sh</string><string>/usr/local/libexec/vmh000-llm-net.sh</string></array>
+  <array><string>/bin/sh</string><string>/usr/local/libexec/vmh000-llm/pf-load.sh</string></array>
   <key>RunAtLoad</key><true/>
-  <key>StandardOutPath</key><string>/var/log/vmh000-llm-net.log</string>
-  <key>StandardErrorPath</key><string>/var/log/vmh000-llm-net.log</string>
+  <key>StandardOutPath</key><string>/var/log/vmh000-llm-pf.log</string>
+  <key>StandardErrorPath</key><string>/var/log/vmh000-llm-pf.log</string>
 </dict>
 </plist>
 PLISTEOF
-/usr/sbin/chown root:wheel $PLIST.new && /bin/chmod 644 $PLIST.new && /bin/mv -f $PLIST.new $PLIST
-/usr/bin/plutil -lint $PLIST >/dev/null
+/bin/cat > $PXPLIST.new <<'PLISTEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- local.vmh000.agent-llm-proxy: written by install-llm-isolation.sh (xcp-ng-manager, finding F23). The token gate in
+     front of the agent's Ollama, as the hidden account _vmh000llm, on 127.0.0.1:11435. Removed by remove-llm-isolation.sh. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>local.vmh000.agent-llm-proxy</string>
+  <key>UserName</key><string>_vmh000llm</string>
+  <key>ProgramArguments</key>
+  <array><string>/opt/homebrew/bin/node</string><string>/usr/local/libexec/vmh000-llm/llm-proxy.ts</string></array>
+  <key>WorkingDirectory</key><string>/usr/local/libexec/vmh000-llm</string>
+  <key>EnvironmentVariables</key>
+  <dict><key>LLM_TOKEN_HASHES</key><string>/usr/local/etc/vmh000-llm/tokens.sha256</string></dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>/Library/Logs/vmh000-llm-proxy.log</string>
+  <key>StandardErrorPath</key><string>/Library/Logs/vmh000-llm-proxy.log</string>
+</dict>
+</plist>
+PLISTEOF
+for p in $PFPLIST $PXPLIST; do
+  /usr/sbin/chown root:wheel $p.new && /bin/chmod 644 $p.new && /usr/bin/plutil -lint $p.new >/dev/null && /bin/mv -f $p.new $p
+done
+/usr/bin/touch $LOGF && /usr/sbin/chown $uid $LOGF && /bin/chmod 644 $LOGF
 
-# Load it now (a second run reloads it).
-/bin/launchctl bootout system/local.vmh000.llm-net 2>/dev/null || true
-/bin/launchctl bootstrap system $PLIST
-print "install-llm-isolation: installed; waiting 15 s for the boot script to finish …"
+# 5. Load (a rerun reloads both).
+for l in local.vmh000.llm-pf local.vmh000.agent-llm-proxy; do /bin/launchctl bootout system/$l 2>/dev/null || true; done
+/bin/launchctl bootstrap system $PFPLIST
+/bin/launchctl bootstrap system $PXPLIST
+print "install-llm-isolation: installed; waiting 15 s for pf-load.sh …"
 /bin/sleep 15
-/sbin/ifconfig lo0 | /usr/bin/grep -q "inet $ALIAS " && print "  alias $ALIAS on lo0: yes" || { print -u2 "  alias $ALIAS on lo0: NO (see /var/log/vmh000-llm-net.log)"; exit 1; }
 print "  pf anchor $ANCHOR:"; /sbin/pfctl -a $ANCHOR -sr 2>/dev/null | /usr/bin/sed 's/^/    /'
 print "  pf: $(/sbin/pfctl -si 2>/dev/null | /usr/bin/awk '/^Status:/ { print $2 }')"
-print "Next: move the agent's Ollama to the alias (see the deploy steps), then run verify-llm-isolation.sh as the owner."
+print "  proxy: $(/bin/launchctl print system/local.vmh000.agent-llm-proxy 2>/dev/null | /usr/bin/awk '/^\tstate =/ { print $3; exit }'); last log line: $(/usr/bin/tail -n 1 $LOGF 2>/dev/null)"
+print "Next, as the owner: zsh $here/verify-llm-isolation.sh --other-account"

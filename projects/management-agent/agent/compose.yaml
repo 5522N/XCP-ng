@@ -17,7 +17,7 @@ services:
       - "127.0.0.1:8470:8470"          # loopback only (decision D5)
     environment:
       # The agent's own Ollama (decision D2), through the token proxy on the Mac since F23 (2026-12-02; llm/llm-proxy.ts):
-      # the agent sends the llm_token secret below; Ollama itself is on a loopback alias no container can reach.
+      # the agent sends the llm_token secret below; Ollama itself (127.0.0.1:11436) accepts only the proxy's account (pf).
       OLLAMA_URL: http://host.docker.internal:11435/v1
       # The model and its limits come from model.conf (loaded by up.sh through model.sh; change them with
       # `zsh set-model.sh <model>`). Required: `docker compose up` fails without them, so run it through up.sh.

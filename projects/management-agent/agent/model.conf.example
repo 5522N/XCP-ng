@@ -10,8 +10,8 @@
 # Format: KEY=value, one per line; `#` starts a comment; values are never executed.
 # Every existing conversation (ops, triage, named ones) switches to the new model when the agent restarts.
 
-# The Ollama model name as `ollama list` shows it on the agent's instance (OLLAMA_HOST=127.0.0.2:11436 ollama list; since
-# F23 the agent's Ollama listens on that loopback alias, with its own model store). Required.
+# The Ollama model name as the agent's instance lists it (zsh ../llm/ollama-agent.sh list; since
+# F23 the agent's Ollama is behind a token proxy, with its own model store). Required.
 AGENT_MODEL=qwen3.8:27b-mlx
 
 # Optional. The context window the agent allows a conversation before it compacts it (tokens; default 65536,

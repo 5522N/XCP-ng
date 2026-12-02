@@ -2,7 +2,7 @@
 // ">= 18/20 correct tool choices and arguments, same task set for every model").
 //
 // It runs the REAL agent stack (pi-durable Harness + pi-ai OpenAI-completions API against the dedicated
-// Ollama instance, on its loopback alias 127.0.0.2:11436 since F23) with FAKE tools: every tool returns canned data shaped like what the
+// Ollama instance, behind its token proxy on 127.0.0.1:11435 since F23) with FAKE tools: every tool returns canned data shaped like what the
 // broker will return, and the state-changing tools only record the call and answer "awaiting owner
 // approval". Nothing touches lab-host; no credentials exist here.
 //
@@ -12,7 +12,9 @@
 // can be watched and a crash loses nothing.
 //
 // Usage: node bakeoff.ts <ollama-model-id> [taskNumber ...]
-// Env:   OLLAMA (default http://127.0.0.2:11436/v1), TASK_TIMEOUT_S (default 300)
+// Env:   OLLAMA (default http://127.0.0.1:11435/v1), OLLAMA_KEY (since F23 the proxy needs a token: run with
+//        the admin token loaded, e.g. `source ../../xcpng-migration/scripts/secrets.sh; secret_load AGENT_LLM_ADMIN_TOKEN;
+//        OLLAMA_KEY=$AGENT_LLM_ADMIN_TOKEN node bakeoff.ts`), TASK_TIMEOUT_S (default 300)
 import { appendFileSync, mkdirSync } from "node:fs";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
@@ -24,9 +26,9 @@ const context = BACKGROUND_CONTEXT;
 const modelId = process.argv[2];
 if (!modelId) throw new Error("usage: node bakeoff.ts <ollama-model-id> [task numbers]");
 const only = process.argv.slice(3).map(Number);
-// F23 (2026-12-02): the agent's Ollama is on its loopback alias now (127.0.0.1:11435 is the token proxy, which passes on
-// only the agent's calls with its token).
-const base = process.env.OLLAMA ?? "http://127.0.0.2:11436/v1";
+// F23 (2026-12-02): 127.0.0.1:11435 is the token proxy in front of the agent's Ollama (llm/llm-proxy.ts); OLLAMA_KEY
+// carries the token (the OpenAI client sends it as the bearer token).
+const base = process.env.OLLAMA ?? "http://127.0.0.1:11435/v1";
 const timeoutMs = Number(process.env.TASK_TIMEOUT_S ?? 300) * 1000;
 
 // ---- provider: keyless local Ollama (a dummy key, because the API refuses an empty one) -------------
@@ -38,7 +40,7 @@ const model: Model<"openai-completions"> = {
 const models = createModels();
 models.setProvider(createProvider({
 	id: "ollama", name: "Ollama", baseUrl: base,
-	auth: { apiKey: { name: "Ollama", resolve: async () => ({ auth: { apiKey: "ollama" } }) } },
+	auth: { apiKey: { name: "Ollama", resolve: async () => ({ auth: { apiKey: process.env.OLLAMA_KEY || "ollama" } }) } },
 	models: [model], api: openAICompletionsApi(),
 }));
 
