@@ -41,6 +41,8 @@ cat > $B/ssh <<EOF
 a="\$*" in=
 [[ \$a == *powershell* ]] && in=\$(cat)
 print -r -- "ssh \${a[1,40]} | \${in[1,60]}" >> $T/calls
+# Every call must pin away ~/.ssh/config's proxy and connection-sharing settings (they could bring back an unbounded hang).
+for o in ProxyCommand=none ProxyJump=none ControlMaster=no ControlPath=none; do [[ \$a == *"-o \$o"* ]] || print -r -- "ssh \$o" >> $T/unpinned; done
 [[ \$(cat $T/ssh-mode 2>/dev/null) == guest ]] || exit 255
 h=\$(cat $T/hang 2>/dev/null)
 [[ -n \$h && ( \$a == *\$h* || \$in == *\$h* ) ]] && exec sleep 3600
@@ -70,6 +72,7 @@ EOF
 cat > $B/scp <<EOF
 #!/bin/zsh
 print -r -- "scp \$*" >> $T/calls
+for o in ProxyCommand=none ProxyJump=none ControlMaster=no ControlPath=none; do [[ "\$*" == *"-o \$o"* ]] || print -r -- "scp \$o" >> $T/unpinned; done
 [[ \$(cat $T/ssh-mode 2>/dev/null) == guest ]] || exit 255
 [[ \$(cat $T/hang 2>/dev/null) == scp ]] && { sleep 60 & exec sleep 3600; }
 exit 0
@@ -170,5 +173,9 @@ PATCH_T_SHORT=2 run patch-windows.sh lab-p --unattended --expect-uuid=$U
 check "F15 patch-windows.sh: the update task registration never returns: PATCH_FAILED (time limit), snapshot kept" '(( rc == 1 && secs < 20 )) && [[ $last == *"time limit (2 s) (registering the update task; snapshot "*" kept)" ]] && grep -q actions/snapshot $T/calls && ! grep -q -- "-X DELETE" $T/calls'
 : > $T/hang
 
+check "every ssh and scp call of both scripts pins ProxyCommand/ProxyJump none, ControlMaster no, ControlPath none" '[[ ! -e $T/unpinned ]]'
+# And those options do override a config that sets a jump host and a shared master (ssh -G only prints the settings).
+printf 'Host *\n  ProxyJump jumphost\n  ControlMaster auto\n  ControlPath %s/cm-%%%%r\n' $T > $T/sshcfg
+check "the pinned options override ProxyJump and ControlMaster from an ssh config (ssh -G)" '[[ -z $(/usr/bin/ssh -F $T/sshcfg -G -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none x 2>/dev/null | grep -iE "^(proxyjump|proxycommand|controlpath) ") && $(/usr/bin/ssh -F $T/sshcfg -G -o ControlMaster=no -o ControlPath=none x 2>/dev/null | grep -i "^controlmaster ") == "controlmaster false" ]]'
 print -r -- "patch-scripts-test: $pass passed, $fail failed"
 (( fail == 0 ))

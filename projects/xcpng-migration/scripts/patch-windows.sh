@@ -79,7 +79,7 @@ if [[ -n $expect && ${(L)uuid} != ${(L)expect} ]]; then die "the VM called $vmna
 # ServerAlive (E139, H12, 2026-12-01): a guest that stops answering ends the ssh (and the scp below) after about 60 s
 # (4 unanswered keep-alives, 15 s apart) instead of blocking the unattended monthly run for ever; a silent but healthy
 # command is not affected, because the guest's sshd answers the keep-alives itself.
-W=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K Administrator@$ip)
+W=(ssh -o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K Administrator@$ip)
 # PS <script>: run a PowerShell script on the guest (sent on stdin) and print its output without carriage returns.
 # Its exit status is ssh's own (255 = no connection, otherwise PowerShell's exit code). It used to pipe into tr, whose
 # status (always 0) hid an unreachable guest: the run went on to take a snapshot and left it behind (review item E123).
@@ -176,7 +176,7 @@ log "snapshot $snapid"
 # folder that already exists: only an administrator could have made it. The old C:\ProgramData\vmh000 on each guest is
 # left alone (nothing runs from it any more; remove it by hand if wanted).
 PS 'New-Item -ItemType Directory -Force C:\Windows\vmh000 | Out-Null' >/dev/null || die "could not create the folder C:/Windows/vmh000 (snapshot $snapid kept)"
-GX $T_COPY scp -q -o BatchMode=yes -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/Windows/vmh000/wu-run.ps1" ||
+GX $T_COPY scp -q -o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/Windows/vmh000/wu-run.ps1" ||
   { rc=$?; (( rc == 142 )) && die "copy wu-run.ps1 did not finish within $T_COPY s (snapshot $snapid kept)"; die "copy wu-run.ps1 failed (snapshot $snapid kept)"; }
 
 reboots=0

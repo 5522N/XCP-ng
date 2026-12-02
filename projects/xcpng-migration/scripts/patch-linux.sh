@@ -96,9 +96,9 @@ user=root; jq -e '.[0].tags | index("agent-built")' <<< $vm >/dev/null && user=o
 # ServerAlive (E139, H12, 2026-12-01): a guest that stops answering (network loss, hung or paused VM) ends the ssh after
 # about 60 s (4 unanswered keep-alives, 15 s apart) instead of blocking the unattended monthly run for ever. A silent but
 # healthy command is not affected: the guest's sshd answers the keep-alives itself.
-G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $user@$ip)
+G=(ssh -o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $user@$ip)
 # Legacy VMs (imported from ESXi, not agent-built) have their host key in the normal known_hosts file.
-[[ $user == root ]] && G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i $K $user@$ip)
+[[ $user == root ]] && G=(ssh -o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i $K $user@$ip)
 # SX <seconds> <command>: run <command> as root on the guest (sudo is a no-op for root), stopped after <seconds> (F15).
 # perl's alarm survives the exec, so SIGALRM ends ssh itself (exit 142) and with it the session; it is noted in $tmark.
 # S <command>: the same with T_SHORT. SP <command>: a probe inside a retry loop, T_PROBE, NOT noted (a cut probe is a retry).
