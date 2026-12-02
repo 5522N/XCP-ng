@@ -19,6 +19,21 @@ SITE_HOST_NAME=host-01
 
 # Management address of the XCP-ng host (dom0), on the bond's management PIF.
 SITE_DOM0=192.0.2.7
+# The pin of dom0's TLS public key (security findings F4 and F2, 2026-12-02), checked by scripts/dom0-pin.sh. Every
+# script that sends dom0's root password (or a XAPI session) over HTTPS refuses to run without a valid one:
+# xapi-login-test.sh (and so rotate-credential.sh XCPNG_ROOT_PASSWORD), xapi-import-raw.sh, and xo-dom0-trust.sh,
+# which checks the certificate it gives Xen Orchestra to trust against it. Nothing else needs it (it is optional for
+# site.sh and the broker). Form: sha256//<base64 of the SHA-256 of the DER public key> (43 characters and "="); while
+# dom0's key is being replaced, give both joined by ";". Take it from the certificate FILE on dom0, read over SSH (whose
+# host key is already checked), never from a TLS connection across the LAN, which is the very thing the pin guards
+# against (zsh, after `source scripts/site.sh`):
+#   ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0 \
+#       'openssl x509 -in /etc/xensource/xapi-ssl.pem -noout -pubkey' |
+#     openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl enc -base64 -A
+# and write "sha256//" before the result. Take it again whenever dom0's certificate changes (a reinstall, or
+# `xe host-refresh-server-certificate`): until then those scripts stop with curl status 90 and XO's trust check refuses.
+# The value below is a placeholder of the right shape that matches no key.
+SITE_DOM0_PIN=sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 # The Xen Orchestra VM ("xo").
 SITE_XO=192.0.2.8
 # The pin of xo's TLS public key (since 2026-12-02). Only scripts/xo-api.sh reads it, and it REFUSES to call XO
