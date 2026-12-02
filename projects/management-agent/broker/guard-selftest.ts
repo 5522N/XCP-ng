@@ -1,9 +1,10 @@
 // guard-selftest.ts: the guard's rules and loop, tested with synthetic dom0 and agent-gw data (PHASE8.md 8c).
 // Called from broker.ts --selftest; prints through its check(). Never touches the host or the live state directory.
+import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { attribute, CEILING_SHARE, containedScript, createGuard, DEFAULT_CONFIG, FORGED_MACS, G3_UNNAMED, gwRules, parseReleased, hostRules, parseGwLog, parseHostSample, parseInventory, type AttrCtx, type HostSample } from "./guard.ts";
+import { attribute, CEILING_SHARE, containedScript, createGuard, DEFAULT_CONFIG, FORGED_MACS, G3_UNNAMED, gwRules, INVENTORY_SCRIPT, parseReleased, hostRules, parseGwLog, parseHostSample, parseInventory, type AttrCtx, type HostSample } from "./guard.ts";
 
 export async function guardSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const th = DEFAULT_CONFIG.thresholds;
@@ -97,6 +98,21 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	check("guard inventory (F18): a read without its END line, with an xe failure, or listing no VM is refused (the last good one stays)",
 		throwsOn(invText.replace(/\nEND\|1$/, "")) && throwsOn(invText.replace("SEC|nets", "ERR|vifs\nSEC|nets")) && throwsOn(invText.replace(/SEC\|vifs[\s\S]*$/, "END|1"))
 		&& throwsOn("SEC|vms\nSEC|vifs\nSEC|nets\nEND|1") && !throwsOn(invText));
+	// The real INVENTORY_SCRIPT under a local bash with a stub xe that prints xe's record listing (keys right-aligned,
+	// "( RO)", "(SRW)" markers, records separated by a blank line): parsed whole; and with xe failing: refused.
+	const xeStub = `xe() { case "$1" in
+  vm-list) printf 'uuid ( RO)           : u-a\\n     name-label ( RW): sbx a\\n           tags (SRW): sandbox; owner:alpha\\n\\n\\nuuid ( RO)           : u-l\\n     name-label ( RW): lan-vm\\n           tags (SRW): \\n\\n' ;;
+  vif-list) printf 'uuid ( RO)             : v-1\\n         vm-uuid ( RO): u-a\\n             MAC ( RO): 02:00:00:00:00:0A\\n    locking-mode ( RW): locked\\n    ipv4-allowed (SRW): 10.99.0.100\\n    network-uuid ( RO): n-1\\n\\n' ;;
+  network-list) printf 'uuid ( RO)          : n-1\\n    name-label ( RW): agents-alpha\\n     PIF-uuids (SRO): \\n\\n' ;;
+esac; }
+`;
+	const runInv = (stub: string) => spawnSync("/bin/bash", ["-c", stub + INVENTORY_SCRIPT], { encoding: "utf8" }).stdout ?? "";
+	let stubInv: any, stubErr = "";
+	try { stubInv = parseInventory(runInv(xeStub)); } catch (e: any) { stubErr = String(e?.message ?? e); }
+	check("guard inventory: the real INVENTORY_SCRIPT (stub xe) parses whole: names with spaces, tags, an empty tag set, MAC case, locking, PIFs",
+		!!stubInv && stubInv.vms["u-a"]?.name === "sbx a" && JSON.stringify(stubInv.vms["u-a"].tags) === '["sandbox","owner:alpha"]' && stubInv.vms["u-l"]?.tags.length === 0 && stubInv.vms["u-l"].tagsKnown === true
+		&& JSON.stringify(stubInv.vifs) === JSON.stringify([{ vm: "u-a", mac: mac.a, locking: "locked", ipv4: ["10.99.0.100"], network: "n-1" }]) && stubInv.nets["n-1"].pifs === 0, stubErr || JSON.stringify(stubInv));
+	check("guard inventory: with xe failing, the real script's output is refused", throwsOn(runInv("xe() { return 1; }\n")) && throwsOn(runInv(xeStub.replace("vif-list)", "vif-list) return 1;;\n  never)"))));
 	const noTags = parseInventory(invText.replace("           tags (SRW): sandbox, owner:alpha\n", ""));
 	check("guard inventory (F18): tags of both separators are read; a record without a tags field is marked unknown (never 'not a sandbox')",
 		JSON.stringify(inv.vms["u-a"].tags) === '["sandbox","owner:alpha"]' && JSON.stringify(inv.vms["u-b"].tags) === '["sandbox","owner:beta"]' && inv.vms["u-a"].tagsKnown === true
@@ -215,6 +231,10 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	const over = g3of([filler, { u: "u-b", n: "lab-b", w: (i) => i * 100 * GiB }]);
 	check("guard G3 (F36): a known filler next to a VM overwriting more than the growth: nobody named (the overwriter used to be)",
 		over.length === 1 && over[0].uuid === undefined && /other VMs wrote 100 %/.test(over[0].evidence), JSON.stringify(over));
+	const opT = hostRules(g3s([{ u: "u-b", n: "lab-b", w: (i) => i * 30 * GiB }]), th, ["new-vm"]).filter((h) => h.rule === "G3");
+	check("guard G3 (F36): while an operation builds a VM (no domain yet), a bystander whose overwrites equal the growth is not named",
+		opT.length === 1 && opT[0].uuid === undefined && /new-vm is the target of the operation in progress/.test(opT[0].evidence)
+		&& hostRules(g3s([{ u: "u-b", n: "lab-b", w: (i) => i * 30 * GiB }]), th, ["lab-b"]).some((h) => h.uuid === "u-b"), JSON.stringify(opT));
 	check("guard G3 (F36): a VM whose counter fell (same domain) is an unknown interval",
 		g3of([filler, { ...small, w: (i) => (10 - i) * GiB }]).every((h) => h.uuid === undefined));
 	const cut = parseHostSample(["DOM|lan-vm 3 2048 2 -b---- 10.0 aaaaaaaa-0000-0000-0000-0000000000a3 -", "TOP|lan-vm --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 0 0", "SR||"].join("\n"), 0);
@@ -381,6 +401,16 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		gwText = probe; await g.tick();
 		check("guard F22: when the re-read before a pause fails, nothing is paused (alert only)", contained.length === 0 && invReads === 2
 			&& (g.status().findings as any[]).every((f) => f.mode === "alert"), JSON.stringify({ invReads, f: g.status().findings }));
+		// An unlocked sibling (sbx-x) forging sbx-a's MAC, sandboxes in act: nothing is paused, the doubt is named.
+		invFail = false; invReads = 0;
+		rmSync(join(dir, "guard-state.json")); contained = []; gwText = ""; now = (T0 + 30) * 1000;
+		g = await warm(createGuard({ ...deps, dom0: async (q: string) => q.includes("vm-list")
+			? xeInv([["u-a", "sbx-a", "sandbox"], ["u-x", "sbx-x", "sandbox"], [UX, "xo", ""], [UL, "lan-vm", ""]], [["u-a", mac.a, "locked", "10.99.0.100", NET1], ["u-x", "02:00:00:00:00:1e", "unlocked", "", NET1]])
+			: deps.dom0(q) }));
+		gwText = probe; await g.tick(); now += 30_000; await g.tick();
+		const spF = (g.status().findings as any[]).map((f) => [f.vm, f.mode, /possible sender: sbx-a \(another NIC on its network is not locked \(sbx-x\)\)/.test(f.evidence)]);
+		check("guard F22: act mode, an unlocked sibling forging a locked VM's MAC: nothing paused, one alert naming the candidate and the unlocked NIC",
+			contained.length === 0 && JSON.stringify(spF) === '[["unknown sender on enX1","alert",true]]', JSON.stringify({ contained, spF }));
 		gwText = ""; cfg({ sandboxes: "observe", others: "observe", act_from: {} });
 
 		// F36 in the loop: lab-l (not a sandbox) and sbx-g (a sandbox); the SR grows `grow` GiB per 30 s from 100 of
@@ -415,6 +445,9 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		check("guard F36: a sandbox writing a real share during that build is not covered by it (alert)", h4.f.length === 1 && h4.f[0][0] === G3_UNNAMED, JSON.stringify(h4));
 		const h5 = await g3run({ busy: { all: false, vms: ["new-vm"] }, grow: 10, wL: 0.1, wS: 5, sRestarts: true });
 		check("guard F36: a sandbox restarting during a build it asked for is not covered by it (alert)", h5.f.length === 1 && h5.f[0][0] === G3_UNNAMED, JSON.stringify(h5));
+		const h3b = await g3run({ busy: { all: false, vms: ["new-vm"] }, grow: 10, wL: 10, wS: 0.1, act: true });
+		check("guard F36: a bystander overwriting as much as the growth while a build runs is not named or paused, and the alert is not held back",
+			h3b.contained.length === 0 && JSON.stringify(h3b.f) === `[["${G3_UNNAMED}","G3","alert",null]]`, JSON.stringify(h3b));
 		const h6 = await g3run({ busy: { all: true, vms: [] }, grow: 40, wL: 0.1, wS: 0.1 });
 		check("guard F36: an SR full within a quarter of g3_minutes is always reported, busy or not", h6.f.length === 1 && h6.f[0][0] === G3_UNNAMED, JSON.stringify(h6));
 		const h7 = await g3run({ busy: { all: false, vms: [] }, grow: 10, wL: 10, wS: 10, sRestarts: true, act: true });

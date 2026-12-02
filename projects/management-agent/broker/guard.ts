@@ -207,7 +207,7 @@ export function parseInventory(text: string): Inventory {
 	for (const l of lines) {
 		const s = l.match(/^SEC\|(\w+)$/);
 		if (s) { sec = s[1]; recs[sec] = []; cur = undefined; continue; }
-		const m = l.match(/^\s*([A-Za-z0-9_-]+)\s*\(\s*[RSOW]+\s*\)\s*:\s?(.*)$/);
+		const m = l.match(/^\s*([A-Za-z0-9_-]+)\s*\(\s*[MRSOW]+\s*\)\s*:\s?(.*)$/);
 		if (!m || !sec) continue;
 		if (m[1] === "uuid") { cur = {}; recs[sec].push(cur); }
 		if (cur) cur[m[1]] = m[2].trim();
@@ -372,8 +372,10 @@ export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: Guar
 export const G3_UNATTRIBUTED = 0.1;
 /** F36: the label of a G3 alert that names no VM (stable, so one finding is updated rather than new ones made). */
 export const G3_UNNAMED = "local SR (writer not certain)";
-/** G2-G4 over the host samples (oldest first). */
-export function hostRules(samples: HostSample[], th: GuardConfig["thresholds"]): Hit[] {
+/** G2-G4 over the host samples (oldest first). opTargets (F36): the exact names of the VMs the operation lock's holder
+ *  works on; one with no complete interval in G3's window (being built or reverted: dom0 writes its disk, which no
+ *  sector counter shows) is an unknown interval, so nobody is named while it runs. */
+export function hostRules(samples: HostSample[], th: GuardConfig["thresholds"], opTargets: string[] = []): Hit[] {
 	const hits: Hit[] = [];
 	if (samples.length < 2) return hits;
 	const last = samples.at(-1)!;
@@ -435,6 +437,9 @@ export function hostRules(samples: HostSample[], th: GuardConfig["thresholds"]):
 					else unknown.push({ uuid, name, why: !x ? "started or appeared during the window" : !y ? "stopped, restarted or not sampled at the end of the window" : x.domid !== y.domid ? "restarted (new domain)" : "its write counter fell" });
 				}
 				for (const n of new Set(win.flatMap((s) => s.duplicates ?? []))) unknown.push({ name: n, why: "name held by two domains, not sampled" });
+				// A bystander overwriting its own data while dom0 writes a new VM's image looks exactly like a sole filler
+				// to the counters (F36 objection 4): the operation's own target, without a complete interval, is a doubt.
+				for (const n of opTargets) if (!writers.some((w) => w.name === n) && !unknown.some((u) => u.name === n)) unknown.push({ name: n, why: "is the target of the operation in progress (its disk may be written by dom0)" });
 				writers.sort((x, y) => y.bytes - x.bytes);
 				const growth = last.sr.used - a.sr.used;
 				const known = writers.reduce((n, x) => n + x.bytes, 0);
@@ -789,7 +794,7 @@ export function createGuard(d: GuardDeps) {
 				: { links: gwLinks, lockedSince, marginMs: 60_000 + Math.abs(gwSkew ?? 0) * 1000, ceiling: d.gwLogLimit };
 			let g3Held: string | undefined; // F36: the nameless G3 alert held back in this tick, if any (shown in the status)
 			// A function, so the hits can be built again after a release has removed a VM's old events (REVIEW-2).
-			const ruleHits = () => [...gwRules(events, inv, t, c.thresholds, gwAddr, ctx()), ...hostRules(samples, c.thresholds)].filter((h) => {
+			const ruleHits = () => [...gwRules(events, inv, t, c.thresholds, gwAddr, ctx()), ...hostRules(samples, c.thresholds, busy.vms)].filter((h) => {
 				if (held(h.vm)) return false;                                                                 // test hold
 				if (h.rule !== "G1" && h.rule !== "G5" && h.uuid && exempt(h.uuid, h.vm)) return false;       // legitimately busy
 				if (h.g3 && g3Busy(h.g3)) { g3Held = h.evidence; return false; }

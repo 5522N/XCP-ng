@@ -1096,8 +1096,10 @@ export function backupRunning(runs: { status?: unknown; started?: unknown }[], n
 	return (runs ?? []).some((r) => /pending|running/i.test(String(r.status)) && now - Date.parse(String(r.started)) < 6 * 3600_000);
 }
 /** F25 (2026-12-02): agent-gw's per-sender log limit, as scripts/agent-gw-setup.sh sets it (keep the two in step):
- *  lines per second per source MAC, and the guard event kinds whose log rules share that budget. */
-export const GW_LOG_LIMIT: { perSec: number; kinds: ("lan-drop" | "in-drop" | "martian" | "drop" | "allow")[] } = { perSec: 20, kinds: ["lan-drop", "in-drop", "martian", "drop"] };
+ *  lines per second per source MAC, and the guard event kinds whose log rules share that budget. undefined = the
+ *  ceiling signal is not judged. It can lead to a pause, so it stays off until the deployed agent-gw rules are known
+ *  to meter per MAC with this shape (package wp-sbxnet); set it then and restart the broker. */
+export const GW_LOG_LIMIT: { perSec: number; kinds: ("lan-drop" | "in-drop" | "martian" | "drop" | "allow")[] } | undefined = undefined;
 function guardDeps() {
 	return {
 		stateDir: STATE_DIR,
