@@ -84,7 +84,10 @@ logmd() {   # add a summary entry to LOG.md at the end of today's entries (log-a
   print -r -- "$1" | /usr/bin/python3 -I $here/log-append.py $P/LOG.md $(date +%F)
 }
 
-hh=$(zsh $here/host-health.sh 2>&1); hrc=$?
+# HOST_HEALTH_PREFLIGHT=1: host-health.sh reports its "XO verifies dom0 certificate" check (security finding F2) as
+# INFO here, not as a failure: an XO setting is no reason to leave the guests unpatched (it alerts through the
+# agent's health duty instead).
+hh=$(HOST_HEALTH_PREFLIGHT=1 zsh $here/host-health.sh 2>&1); hrc=$?
 print -r -- "$hh" | sed 's/^/  /'
 if (( hrc != 0 )); then
   echo "PREFLIGHT FAILED ($hrc checks): not patching; will retry at the next daily run"
