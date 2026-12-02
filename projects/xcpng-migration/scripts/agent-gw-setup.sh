@@ -90,22 +90,18 @@ log "owner networks: ${nets[*]}"
 # its owner's subnet's DHCP range (.100-.199, the jump user's permitopen range). XAPI is the only record: the
 # reservation is the lock's own ipv4-allowed, so the address dnsmasq hands out and the one the VIF may send from can
 # never differ. Any other VIF on an owner network gets no lease (dnsmasq serves only reserved MACs) and is named here.
-hosts=() hips=" "
-for l in ${(f)out}; do
-  [[ $l == HOST\ * ]] || continue
-  e=${l#HOST }; o=${e%%/*}; rest=${e#*/}; m=${rest%%/*}; rest=${rest#*/}; lk=${rest%%/*}; a=${rest#*/}
-  [[ $o =~ '^[a-z][a-z0-9-]{0,30}$' && $m =~ '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' ]] || die "unexpected VIF line '$l'"
-  d=; for x in $nets; do [[ ${x%%/*} == $o ]] && { d=${${x#*/}%%/*}; break; }; done
-  if [[ -z $d ]]; then log "WARNING: a VIF ($m) is on agents-$o, which agent-gw does not serve: no lease"; continue; fi
-  pre="$SITE_SBX_PREFIX.$((d - 1))."
-  # (The address must be four plain numbers, the last 100-199 with no leading zero: <100-199> alone also matches "0150".)
-  if [[ $lk == locked && $a =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && $a == ${pre}<100-199> && ${a##*.} != 0* ]]; then
-    [[ $hips == *" $a "* ]] && die "address $a is locked to two VIFs on agents-$o: fix the locks first (sbx-vif-lock.sh status)"
-    hips+="$a "; hosts+=("$m,$a")
-  else
-    log "WARNING: VIF $m on agents-$o is not locked to one address in ${pre}100-199 (locking-mode $lk, ipv4-allowed '${a//+/ }'): it gets NO DHCP lease; lock it with sbx-vif-lock.sh"
-  fi
+# (sbx_reservations in sbx-lib.sh, tested by sbx-lock-test.sh.)
+source $here/sbx-lib.sh
+hosts=()
+res=$(print -r -- "$out" | sbx_reservations $SITE_SBX_PREFIX $nets); rs=$?
+for l in ${(f)res}; do
+  case $l in
+    RES\ *) hosts+=("${l#RES }") ;;
+    WARN\ *) log "WARNING: ${l#WARN }" ;;
+    DIE\ *) die "${l#DIE }" ;;
+  esac
 done
+(( rs == 0 )) || die "could not decide the DHCP reservations"
 log "DHCP reservations: ${#hosts} locked sandbox VIF(s)"
 
 # 2. Guest configuration (one root script on stdin; values passed as arguments, never spliced into code).

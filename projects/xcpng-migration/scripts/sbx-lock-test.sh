@@ -36,6 +36,28 @@ sbx_lock_state_ok network_default 10.99.3.150 10.99.3.150; check "sbx_lock_state
 sbx_lock_state_ok locked "10.99.3.150; 10.99.3.151" 10.99.3.150; check "sbx_lock_state_ok: two allowed addresses are refused" $(( $? == 0 ))
 sbx_lock_state_ok locked "" ""; check "sbx_lock_state_ok: an empty address is refused" $(( $? == 0 ))
 
+# sbx_reservations: who gets a DHCP lease on the owner networks (agent-gw-setup.sh).
+NETS=(alice/1/02:00:00:00:00:01 bob/4/02:00:00:00:00:04)
+res() { print -r -- "$1" | sbx_reservations 10.99 $NETS; }
+r=$(res $'HOST alice/02:00:00:00:00:21/locked/10.99.0.150\nHOST bob/02:00:00:00:00:22/locked/10.99.3.199')
+check "reservations: locked VIFs in their owner's range get their address" "$([[ $r == $'RES 02:00:00:00:00:21,10.99.0.150\nRES 02:00:00:00:00:22,10.99.3.199' ]]; echo $?)" "$r"
+r=$(res 'HOST alice/02:00:00:00:00:21/locked/10.99.0.150+10.99.0.151')
+check "reservations: a VIF allowed two addresses gets none (named)" "$([[ $r == WARN*'02:00:00:00:00:21'*'NO DHCP lease'* ]]; echo $?)" "$r"
+r=$(res 'HOST alice/02:00:00:00:00:21/network_default/')
+check "reservations: an unlocked VIF gets none (named)" "$([[ $r == WARN*'locking-mode network_default'* ]]; echo $?)" "$r"
+r=$(res 'HOST alice/02:00:00:00:00:21/locked/10.99.3.150')
+check "reservations: an address in ANOTHER owner's subnet gets none" "$([[ $r == WARN* ]]; echo $?)" "$r"
+r=$(res 'HOST alice/02:00:00:00:00:21/locked/10.99.0.99'); r2=$(res 'HOST alice/02:00:00:00:00:21/locked/10.99.0.200'); r3=$(res 'HOST alice/02:00:00:00:00:21/locked/10.99.0.0150')
+check "reservations: outside .100-.199 (or a leading zero) gets none" "$([[ $r == WARN* && $r2 == WARN* && $r3 == WARN* ]]; echo $?)" "$r | $r2 | $r3"
+r=$(res $'HOST alice/02:00:00:00:00:21/locked/10.99.0.150\nHOST alice/02:00:00:00:00:22/locked/10.99.0.150'); rc=$?
+check "reservations: one address locked to two VIFs stops the run" "$([[ $rc != 0 && ${r##*$'\n'} == DIE*'locked to two VIFs'* ]]; echo $?)" "$r"
+r=$(res 'HOST carol/02:00:00:00:00:21/locked/10.99.5.150')
+check "reservations: a VIF on a network agent-gw does not serve gets none" "$([[ $r == WARN*'does not serve'* ]]; echo $?)" "$r"
+r=$(res 'HOST alice/02:00:00:00:00:21/locked/10.99.0.150;rm'); rc=$?
+check "reservations: a malformed line stops the run" "$([[ $rc != 0 && $r == DIE* ]]; echo $?)" "$r"
+r=$(res 'HOST alice/02:00:00:00:00:2G/locked/10.99.0.150'); rc=$?
+check "reservations: a malformed MAC stops the run" "$([[ $rc != 0 && $r == DIE* ]]; echo $?)" "$r"
+
 # --- the fake xe -----------------------------------------------------------------------------------------------------
 # State: $S/<object>.<param> files. One VM (vm-1), one network (net-1), VIFs vif-N. Every call is logged to $S/log with
 # the VIF's lock state at the time of a vm-start, so the tests can see whether a VM was ever started unlocked.

@@ -29,7 +29,7 @@ const broker: Record<string, any> = {};
 const blobOf = (fill: number) => Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from("ssh-ed25519"), Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, fill)]).toString("base64");
 const KEY = blobOf(7), KEY2 = blobOf(8);
 const sandbox = (over: Record<string, unknown> = {}) => ({ name: "lab-a", uuid: UUID, owner: "alice", power_state: "Running",
-	ip: "10.99.3.7", ip_ok: true, subnet: "10.99.3.0/24", vif_locked: true, host_key: KEY, ...over });
+	ip: "10.99.3.7", ip_ok: true, subnet: "10.99.3.0/24", vif_locked: true, net_locked: true, net_open: [], host_key: KEY, ...over });
 globalThis.fetch = (async (url: string, init?: any) => {
 	const verb = decodeURIComponent(String(url).split("/v1/")[1] ?? "");
 	// A broker look-up that never answers (only ends when the caller aborts), for the whole-call time limit (F14).
@@ -282,6 +282,13 @@ async function within(p: Promise<any>, ms: number) {
 	broker["lab-a"] = sandbox({ vif_locked: false });
 	r = await run({ sandbox: "lab-a", command: "true" });
 	check("F17/F22: a sandbox whose NIC is not locked is refused, naming the lock script", r.isError === true && /not locked/.test(text(r)) && /sbx-vif-lock\.sh lock lab-a/.test(text(r)) && made.length === 0, text(r));
+	broker["lab-a"] = sandbox({ net_locked: false, net_open: ["lab-b", "Bad Name; rm"] });
+	r = await run({ sandbox: "lab-a", command: "true" });
+	check("F17/F22: a locked sandbox on a network with an UNLOCKED sibling is refused, naming the sibling (well-formed names only)",
+		r.isError === true && /lab-b/.test(text(r)) && !/Bad Name/.test(text(r)) && /sbx-vif-lock\.sh lock/.test(text(r)) && made.length === 0, text(r));
+	broker["lab-a"] = sandbox({ net_locked: undefined });
+	r = await run({ sandbox: "lab-a", command: "true" });
+	check("F17/F22: a broker answer without net_locked is refused (fail closed)", r.isError === true && /not locked/.test(text(r)) && made.length === 0, text(r));
 	broker["lab-a"] = sandbox({ vif_locked: "true" });
 	r = await run({ sandbox: "lab-a", command: "true" });
 	check("F17/F22: vif_locked must be the boolean true", r.isError === true && /not locked/.test(text(r)), text(r));

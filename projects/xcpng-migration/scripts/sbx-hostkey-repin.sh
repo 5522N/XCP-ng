@@ -8,8 +8,9 @@
 # Usage: sbx-hostkey-repin.sh <vm> [--accept-scan]
 #
 # Why the key read here can be trusted (the channel a sibling cannot spoof):
-#   1. The sandbox's VIF must be LOCKED to its MAC and its address (checked on dom0 first; refused otherwise). Then no
-#      other VM can answer ARP for that address or send from it: the virtual switch drops it. The key is read from
+#   1. The sandbox's VIF must be LOCKED to its MAC and its address, and so must every OTHER VM's VIF on its owner
+#      network (checked on dom0 first; refused otherwise). Then no other VM can answer ARP for that address or send
+#      from it: the virtual switch drops it. The key is read from
 #      agent-gw itself (ssh-keyscan on agent-gw, one hop on the owner network, no authentication sent), twice, and both
 #      readings must agree.
 #   2. It must ALSO equal the key new-vm.sh pinned for that address in ~/.ssh/known_hosts_vmh000 when it built the
@@ -56,7 +57,26 @@ case $vif in ""|*,*) fail "$name must have exactly one NIC" ;; esac
 lm=$(xe vif-param-get uuid=$vif param-name=locking-mode) a4=$(xe vif-param-get uuid=$vif param-name=ipv4-allowed | tr -d ' ')
 ip=$(xe vm-param-get uuid=$vm param-name=networks 2>/dev/null | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
 [ "$lm" = locked ] && [ -n "$ip" ] && [ "$a4" = "$ip" ] || fail "$name's NIC is not locked to the address it reports (locking-mode $lm, ipv4-allowed '$a4', reports '${ip:-nothing}'): run sbx-vif-lock.sh lock $name first"
-echo "network default-locking-mode $(xe network-param-get uuid=$(xe vif-param-get uuid=$vif param-name=network-uuid) param-name=default-locking-mode)"
+# Every OTHER VM on the owner network must be unable to send as another, or it could answer the scan for $name: its
+# NIC locked to one address, or disabled, or on network_default while the network's default is disabled. agent-gw's
+# own NIC is left out (it is the one scanning). Halted VMs count: they can be started.
+net=$(xe vif-param-get uuid=$vif param-name=network-uuid); dl=$(xe network-param-get uuid=$net param-name=default-locking-mode)
+gw=$(xe vm-list name-label=agent-gw --minimal); open=
+for x in $(xe vif-list network-uuid=$net --minimal | tr , ' '); do
+  [ "$x" = "$vif" ] && continue
+  xvm=$(xe vif-param-get uuid=$x param-name=vm-uuid)
+  [ "$xvm" = "$gw" ] && continue
+  [ "$(xe vm-param-get uuid=$xvm param-name=is-a-snapshot)" = true ] && continue
+  xl=$(xe vif-param-get uuid=$x param-name=locking-mode) xa=$(xe vif-param-get uuid=$x param-name=ipv4-allowed | tr -d ' ')
+  case $xl in
+    locked) case $xa in ""|*";"*) open="$open $(xe vm-param-get uuid=$xvm param-name=name-label)" ;; esac ;;
+    disabled) ;;
+    network_default) [ "$dl" = disabled ] || open="$open $(xe vm-param-get uuid=$xvm param-name=name-label)" ;;
+    *) open="$open $(xe vm-param-get uuid=$xvm param-name=name-label)" ;;
+  esac
+done
+[ -z "$open" ] || fail "other VMs on $name's owner network are not locked:$open (any of them could answer for $name): lock them first (sbx-vif-lock.sh lock <vm>)"
+echo "network default-locking-mode $dl; every other VM on it is locked"
 echo "OK $vm $ip"
 DOM0
 )

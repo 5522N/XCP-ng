@@ -52,3 +52,37 @@ sbx_pick_ip() {
 sbx_lock_state_ok() {
 	[[ $1 == locked && ${2// /} == $3 && $3 =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' ]]
 }
+
+# sbx_reservations <sandbox-prefix> <owner>/<device>/<mac>... < HOST lines: the DHCP reservations agent-gw-setup.sh
+# sends to agent-gw (F17/F22, 2026-12-02), decided from what dom0 reported. Arguments: SITE_SBX_PREFIX, then agent-gw's
+# owner-network NICs as "<owner>/<device>/<mac>" (device d serves <prefix>.(d-1).0/24). Standard input: lines
+# "HOST <owner>/<mac>/<locking-mode>/<ipv4-allowed, '+'-joined>", one per VM VIF on an owner network (snapshots left
+# out). Prints one line per decision:
+#   RES <mac>,<address>   a VIF locked to exactly one address in its owner subnet's .100-.199 gets that reservation;
+#   WARN <text>           any other VIF gets NO lease (dnsmasq serves only reserved MACs), and is named;
+#   DIE <text>            a malformed line, or one address locked to two VIFs: the caller must stop.
+# XAPI is the only record: the reservation is the lock's own ipv4-allowed, so the address dnsmasq hands out and the one
+# the VIF may send from can never differ.
+sbx_reservations() {
+	local sbx=$1; shift
+	local -a nets=("$@")
+	local l e o rest m lk a d x pre hips=" "
+	while IFS= read -r l; do
+		[[ $l == HOST\ * ]] || continue
+		e=${l#HOST }; o=${e%%/*}; rest=${e#*/}; m=${rest%%/*}; rest=${rest#*/}; lk=${rest%%/*}; a=${rest#*/}
+		if [[ ! ( $o =~ '^[a-z][a-z0-9-]{0,30}$' && $m =~ '^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' && $lk =~ '^[a-z_]+$' && $a =~ '^[0-9.+]*$' ) ]]; then
+			print -r -- "DIE unexpected VIF line '$l'"; return 1
+		fi
+		d=; for x in $nets; do [[ ${x%%/*} == $o ]] && { d=${${x#*/}%%/*}; break; }; done
+		if [[ -z $d ]]; then print -r -- "WARN a VIF ($m) is on agents-$o, which agent-gw does not serve: no lease"; continue; fi
+		pre="$sbx.$((d - 1))."
+		# (Four plain numbers, the last 100-199 with no leading zero: <100-199> alone also matches "0150".)
+		if [[ $lk == locked && $a =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' && $a == ${pre}<100-199> && ${a##*.} != 0* ]]; then
+			[[ $hips == *" $a "* ]] && { print -r -- "DIE address $a is locked to two VIFs on agents-$o: fix the locks first (sbx-vif-lock.sh status)"; return 1; }
+			hips+="$a "; print -r -- "RES $m,$a"
+		else
+			print -r -- "WARN VIF $m on agents-$o is not locked to one address in ${pre}100-199 (locking-mode $lk, ipv4-allowed '${a//+/ }'): it gets NO DHCP lease; lock it with sbx-vif-lock.sh"
+		fi
+	done
+	return 0
+}

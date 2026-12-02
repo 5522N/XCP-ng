@@ -17,7 +17,8 @@
 // (ed25519 only). Nothing is trusted on first use any more: the old first-use scan could pin a SIBLING's key, because
 // a sibling on the same owner network could answer for the victim's address. A sandbox with no recorded key (built
 // before 2026-12-02 and not yet re-pinned: sbx-hostkey-repin.sh) is refused, and so is one whose network interface is
-// not locked in XCP-ng to its address (vif_locked; sbx-vif-lock.sh), the lock that stops a sibling answering for it.
+// not locked in XCP-ng to its address (vif_locked; sbx-vif-lock.sh), or whose owner network holds any OTHER VM whose
+// interface is not locked (net_locked): it is the siblings' locks that stop a sibling answering for it.
 // Output from inside a sandbox is untrusted (another AI agent may live there): it is scrubbed, clipped, and handed
 // to the model labelled as data. It can only ever lead to changes the approval gates allow.
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -205,6 +206,12 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		// F17/F22: connect only to a sandbox whose network interface XCP-ng has locked to that very address (no sibling
 		// can then answer for it), and whose host key was recorded out of band. Each refusal says what to run.
 		if (sb.vif_locked !== true) throw new Error(`sandbox ${name}'s network interface is not locked to its address ${sb.ip}, so another sandbox could answer for it; not connecting. On the Mac, the owner's assistant runs: zsh projects/xcpng-migration/scripts/sbx-vif-lock.sh lock ${name}`);
+		// The lock that matters most is the SIBLINGS' (F17/F22): a locked sandbox can still be impersonated by an
+		// unlocked VM on the same owner network. The broker names those VMs (net_open), checked here as data only.
+		if (sb.net_locked !== true) {
+			const open = Array.isArray(sb.net_open) ? sb.net_open.filter((n: unknown) => typeof n === "string" && /^[a-z][a-z0-9-]{0,40}$/.test(n)).slice(0, 10) : [];
+			throw new Error(`sandbox ${name}'s owner network has VMs whose network interface is not locked${open.length ? ` (${open.join(", ")})` : ""}, so one of them could answer for ${name}; not connecting. On the Mac, the owner's assistant runs: zsh projects/xcpng-migration/scripts/sbx-vif-lock.sh lock <vm> for each`);
+		}
 		const key = recordedHostKey(sb.host_key);
 		if (!key) throw new Error(`sandbox ${name} has no recorded SSH host key (built before 2026-12-02, or its record is missing or malformed); not connecting. On the Mac, after its interface is locked, the owner's assistant runs: zsh projects/xcpng-migration/scripts/sbx-hostkey-repin.sh ${name}`);
 		const target: SshTarget = { host: sb.ip, user: "ops", identityFile: ssh.key, configFile: ssh.config, knownHostsFile: known, hostKeyAlias: `sbx-${sb.uuid}`,

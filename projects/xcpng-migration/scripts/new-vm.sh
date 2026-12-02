@@ -90,6 +90,9 @@ subnet=
 if (( sandbox )); then
   nout=$(zsh $here/agents-net.sh ensure $owner 2>&1); print -r -- "$nout" | sed 's/^/  net: /'
   [[ ${nout##*$'\n'} == AGENTS_NET_OK* ]] || die "owner network agents-$owner not ready"
+  # F17/F22: a new sandbox is safe only if every VM already on its owner network is locked too (an unlocked one could
+  # answer for the new sandbox's address). ensure says so with a NOTE; nothing has been built yet.
+  [[ $nout == *"NOTE network agents-$owner keeps"* ]] && die "owner network agents-$owner holds VMs whose network interface is not locked (see the NOTE above): lock them first with sbx-vif-lock.sh lock <vm>"
   subnet=${${nout##*$'\n'}##* }   # e.g. <SITE_SBX_PREFIX>.1.0/24
   [[ $subnet == ${SITE_SBX_PREFIX}.<0-254>.0/24 ]] || die "unexpected owner subnet '$subnet'"
   log "owner network agents-$owner ($subnet) ready"
@@ -211,11 +214,10 @@ growpart:
   mode: auto
   devices: ["/"]
 resize_rootfs: true
-# The host key made on the Mac (F17): every key the image had is deleted and only this one written; cloud-init makes
-# no other type itself (Rocky's sshd-keygen may still add rsa/ecdsa keys at sshd start: unused, since every client
-# here pins ed25519 and asks for nothing else).
+# The host key made on the Mac (F17): every key the image had is deleted and this one written. (With ssh_keys given,
+# cloud-init generates no keys of its own; Rocky's sshd-keygen may still add rsa/ecdsa keys at sshd start: unused,
+# since every client here pins ed25519 and asks for nothing else.)
 ssh_deletekeys: true
-ssh_genkeytypes: []
 ssh_keys:
   ed25519_private: |
 $hkpriv
