@@ -38,8 +38,14 @@ wc=$(sect wc); [[ $wc == *Enabled* ]] && check "drive write cache" PASS "${wc## 
 mg=$(sect mgmt); [[ $mg =~ '^[^ ]+ [0-9]{1,3}(\.[0-9]{1,3}){3}$' ]] && check "management PIF" PASS "$mg" || check "management PIF" FAIL "device and address expected, got '${mg:-nothing}'"
 vms=$(sect vms)
 [[ $vms == *"xo=running"* ]] && check "VM xo auto-start" PASS "running" || check "VM xo auto-start" FAIL "$(print -r -- "$vms" | grep '^xo=')"
-st=$(zsh $here/xo-api.sh 'servers?fields=status' 2>/dev/null | jq -r '.[0].status' 2>/dev/null)
+srv=$(zsh $here/xo-api.sh 'servers?fields=status,allowUnauthorized' 2>/dev/null)
+st=$(print -r -- "$srv" | jq -r '.[0].status' 2>/dev/null)
 [[ $st == connected ]] && check "XO API + agent token" PASS "host connected" || check "XO API + agent token" FAIL "status '${st:-no answer}'"
+# F2 (2026-12-02): XO must log in to dom0 only after verifying its certificate. Reported as a WARN line that does not
+# count as a failure (so it cannot stop the monthly patch preflight on its own); scripts/xo-dom0-trust.sh check
+# gives the detail and `… ensure` fixes it.
+[[ $(print -r -- "$srv" | jq -r '.[0].allowUnauthorized // false' 2>/dev/null) == true ]] &&
+  echo "WARN  XO server entry: allowUnauthorized is true, XO sends root's password without checking dom0's certificate (run scripts/xo-dom0-trust.sh ensure)"
 srp=$(sect srpct); [[ $srp == <-> ]] && (( srp < 85 )) && check "Local storage space" PASS "${srp}% used" || check "Local storage space" FAIL "${srp:-?}% used"
 # The pool-db section sits before --uptime on purpose: sect() drops the last line of its range.
 pdb=$(sect pooldb); read -r pdb_age pdb_size pdb_gz <<< "$pdb"

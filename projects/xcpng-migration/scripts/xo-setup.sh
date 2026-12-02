@@ -12,12 +12,21 @@
 # Setup hold (F19, 2026-12-02): a fresh install from xo-configure.sh answers on the XO VM's loopback only. Once
 # xo-setup.mjs has succeeded and the token is stored, xo-vm/xo-open-lan.sh runs on the VM (as root) and opens
 # xo-server to the LAN; where no hold is set (a token renewal) it changes nothing.
+#
+# dom0's certificate (security finding F2, 2026-12-02): before xo-setup.mjs can register dom0 (or touch an existing
+# entry), xo-dom0-trust.sh ensure-setup makes xo-server trust dom0's own certificate (pinned by SITE_DOM0_PIN in
+# site.conf) and sets the entry, if one exists, to verify it. xo-setup.mjs then registers dom0 with
+# allowUnauthorized: false and waits until it is connected. On a token renewal where both already hold, this reads
+# the XO VM's state only: no dom0 access and no xo-server restart. The first run after 2026-12-02 restarts
+# xo-server once (and takes the entry offline for that moment). A failure stops the run before any token is made.
 set -u
 here=${0:A:h}
 source $here/site.sh || exit 1
 K=~/.ssh/vmh000_xcpng_ed25519; XO=xoadmin@$SITE_XO
 source $here/secrets.sh
 secret_load XO_ADMIN_EMAIL XO_ADMIN_PASSWORD XO_AGENT_EMAIL XO_AGENT_PASSWORD XCPNG_ROOT_PASSWORD || exit 1
+# F2: XO must verify dom0 before xo-setup.mjs hands it root's password (see the header).
+zsh $here/xo-dom0-trust.sh ensure-setup || { echo "XO_SETUP_FAILED: Xen Orchestra cannot verify dom0's certificate yet (see above); nothing registered, no token made"; exit 1; }
 scp -q -o BatchMode=yes -i $K $here/../xo-vm/xo-setup.mjs $XO:/tmp/xo-setup.mjs || exit 1
 out=$(jq -n --arg host "$SITE_DOM0" --arg label "$SITE_HOST_NAME" '{host: $host, label: $label, adminEmail: env.XO_ADMIN_EMAIL, adminPassword: env.XO_ADMIN_PASSWORD,
               agentEmail: env.XO_AGENT_EMAIL, agentPassword: env.XO_AGENT_PASSWORD,
