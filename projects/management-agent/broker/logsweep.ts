@@ -83,20 +83,30 @@ export type SweepBand = (typeof SWEEP_BANDS)[number]["name"];
  *  cut marker itself before it exits; journalctl then meets the closed pipe (exit 141 = SIGPIPE, or 1 if it reports
  *  EPIPE itself; parseJournal accepts any exit for a band that was cut). The agw- filter (agent-gw's nftables log of
  *  sandbox traffic, left to the guard) drops only lines whose trusted _TRANSPORT is "kernel", in either field order. */
-export const JOURNAL_SWEEP = `j="journalctl"; [ "$(id -u)" = 0 ] || j="sudo -n journalctl"
+/** n5 (review of 2026-12-02): on agent-gw a sandbox that sends spoofed packets makes the kernel log "martian source" and
+ *  "ll header" lines at warning (thousands an hour, left to the guard), which could keep agent-gw's kernelwarn band cut
+ *  every hour. agent-gw's script drops them on the guest, kernel transport only, in either field order, as it drops the
+ *  agw- lines; every other VM keeps them (there they are news). Still a FIXED script: the broker picks one of the two by
+ *  the VM's name, and nothing from the request reaches the guest. */
+const GW_DROP = ["IPv4: martian source ", "ll header: "].map((p) => ` -e '"_TRANSPORT":"kernel".*"MESSAGE":"${p}' -e '"MESSAGE":"${p}.*"_TRANSPORT":"kernel"'`).join("");
+/** The guest script for one VM: `gw` = agent-gw (also drops its martian lines). */
+export function journalSweep(gw: boolean): string { return `j="journalctl"; [ "$(id -u)" = 0 ] || j="sudo -n journalctl"
 export LC_ALL=C
 exec 3>&1
 nok() { if [ "$1" = drop ]; then grep -v '"_TRANSPORT":"kernel"'; else cat; fi; }
 band() {
 b=$1 k=$2; shift 2
 echo "SWEEP_BAND|$b"
-e=$( { { $j "$@" --since -65min -r -o json --no-pager --output-fields=PRIORITY,MESSAGE,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_TRANSPORT 2>&4 4>&-; echo "rc=$?" >&4; } | grep -v -e '"_TRANSPORT":"kernel".*"MESSAGE":"agw-' -e '"MESSAGE":"agw-.*"_TRANSPORT":"kernel"' | nok "$k" | awk -v n=${SWEEP_BAND_LINES} -v m=${SWEEP_BAND_BYTES} -v b="$b" '{ s += length($0) + 1; if (NR > n || s > m) { print "SWEEP_CUT|" b; exit } print }' >&3; } 4>&1 )
+e=$( { { $j "$@" --since -65min -r -o json --no-pager --output-fields=PRIORITY,MESSAGE,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_TRANSPORT 2>&4 4>&-; echo "rc=$?" >&4; } | grep -v -e '"_TRANSPORT":"kernel".*"MESSAGE":"agw-' -e '"MESSAGE":"agw-.*"_TRANSPORT":"kernel"'${gw ? GW_DROP : ""} | nok "$k" | awk -v n=${SWEEP_BAND_LINES} -v m=${SWEEP_BAND_BYTES} -v b="$b" '{ s += length($0) + 1; if (NR > n || s > m) { print "SWEEP_CUT|" b; exit } print }' >&3; } 4>&1 )
 rc=$(printf '%s\\n' "$e" | sed -n 's/^rc=//p' | tail -n 1)
 err=$(printf '%s\\n' "$e" | grep -v '^rc=' | grep . | tail -n 1 | cut -c1-200)
 echo "SWEEP_RC|$b|\${rc:-?}|$err"
 }
 ${SWEEP_BANDS.map((x) => `band ${x.name} ${x.kernel} -p ${x.prio}${x.kernel === "only" ? " _TRANSPORT=kernel" : ""}`).join("\n")}
-`;
+`; }
+/** The script every swept VM but agent-gw gets; JOURNAL_SWEEP_GW is agent-gw's. */
+export const JOURNAL_SWEEP = journalSweep(false);
+export const JOURNAL_SWEEP_GW = journalSweep(true);
 /** The control lines of the wire format (above). Matched only on short lines, so a huge record is never run through them. */
 const CTL = /^SWEEP_(BAND|CUT|RC)\|([a-z]{1,16})(?:\|([^|]*)\|(.*))?$/;
 const CTL_MAX = 600;
@@ -169,9 +179,16 @@ export type ParsedJournal = {
  *  parsed per band; lines past a band's cap and lines outside any band are only counted. Lines of a band that never got
  *  its status line are kept (a read cut off by a limit keeps what arrived), and the band is named in `unfinished`. */
 export function parseJournal(out: string): ParsedJournal {
-	type Band = { name: SweepBand; lines: JournalLine[]; cut: boolean; rc?: string; err?: string };
+	type Band = { name: SweepBand; lines: JournalLine[]; cut: boolean; seen: number; rc?: string; err?: string };
 	const bands: Band[] = [];
-	let open: Band | undefined, bad = 0, protocol: string | undefined;
+	let open: Band | undefined, bad = 0, outside = 0, protocol: string | undefined;
+	/** B1 (review of 2026-12-02): skip ahead to the next control line. Used once a band has had SWEEP_BAND_LINES lines
+	 *  EXAMINED (records and junk alike), and once OUTSIDE_MAX lines outside any band were seen: the rest is not walked
+	 *  line by line (32 MiB of "a\n" took 35 s when every junk line went through JSON.parse), only searched with one
+	 *  native indexOf for the next "\nSWEEP_" (a control line always starts a line). Lines skipped this way are not
+	 *  counted in `bad`; the band is marked cut, so the skip is reported. */
+	const OUTSIDE_MAX = 1000;
+	const skipToControl = (from: number) => { const i = out.indexOf("\nSWEEP_", from - 1); return i < 0 ? out.length : i + 1; };
 	for (let pos = 0; pos < out.length && !protocol;) {
 		let end = out.indexOf("\n", pos);
 		if (end < 0) end = out.length;
@@ -184,7 +201,7 @@ export function parseJournal(out: string): ParsedJournal {
 			if (kind === "BAND") {
 				const want = SWEEP_BANDS[bands.length]?.name;
 				if (open || name !== want || rc !== undefined) { protocol = `unexpected band marker ${name} (expected ${want ?? "none"})`; break; }
-				open = { name: want, lines: [], cut: false };
+				open = { name: want, lines: [], cut: false, seen: 0 };
 				bands.push(open);
 			} else if (!open || name !== open.name || (kind === "CUT") !== (rc === undefined)) {
 				protocol = `unexpected ${kind === "CUT" ? "cut marker" : "status line"} for ${name}`; break;
@@ -192,9 +209,11 @@ export function parseJournal(out: string): ParsedJournal {
 			else { open.rc = rc; open.err = err; open = undefined; }
 			continue;
 		}
-		if (!open) { bad++; continue; }
-		// A guest that ignores the cap (its awk is not ours) cannot make the broker parse more: the rest is only counted.
-		if (open.lines.length >= SWEEP_BAND_LINES) { open.cut = true; continue; }
+		if (!open) { bad++; if (++outside >= OUTSIDE_MAX) pos = skipToControl(pos); continue; }
+		// A guest that ignores the cap (its awk is not ours) cannot make the broker examine more: once SWEEP_BAND_LINES
+		// lines (records or junk) were examined in this band, the rest of the band is skipped and the band is cut.
+		if (open.seen >= SWEEP_BAND_LINES) { open.cut = true; pos = skipToControl(pos); continue; }
+		open.seen++;
 		const r = record(l);
 		if (r) open.lines.push(r); else bad++;
 	}
@@ -303,6 +322,17 @@ export function logsweepSelftest(check: (name: string, ok: boolean, detail?: str
 	check("F26: hostile output (8 MiB of junk lines; 45,000 records over 5 bands) is parsed in bounded time and records",
 		pj.status === "failed" && pj.lines.length === 0 && pm.lines.length === SWEEP_BANDS.length * SWEEP_BAND_LINES && pm.cut.length === SWEEP_BANDS.length && ms < 3000,
 		`${ms} ms; ${pj.status}/${pj.lines.length}; ${pm.lines.length} ${pm.cut.join()}`);
+	check("n5: agent-gw's script drops kernel martian and ll header lines (either field order); other VMs' script keeps them",
+		JOURNAL_SWEEP_GW.includes(`"_TRANSPORT":"kernel".*"MESSAGE":"IPv4: martian source `) && JOURNAL_SWEEP_GW.includes(`"MESSAGE":"ll header: .*"_TRANSPORT":"kernel"`)
+		&& !JOURNAL_SWEEP.includes("martian") && JOURNAL_SWEEP_GW.replace(GW_DROP, "") === JOURNAL_SWEEP);
+	// B1 (review): 32 MiB of in-band junk ("a" lines: every one fails JSON.parse) is bounded by lines EXAMINED, not records.
+	const junkBand = "SWEEP_BAND|kernel\n" + "a\n".repeat(16 * 1024 * 1024) + "SWEEP_RC|kernel|0|\n";
+	const tj0 = Date.now(); const pjb = parseJournal(junkBand + sweepWire({}).split("\n").slice(2).join("\n")); const tj = Date.now() - tj0;
+	check("B1: 32 MiB of in-band junk lines parses in under 1 s; the band is cut, at most SWEEP_BAND_LINES lines examined, later bands still read",
+		tj < 1000 && pjb.cut.includes("kernel") && pjb.bad === SWEEP_BAND_LINES && pjb.unfinished.length === 0, `${tj} ms; bad ${pjb.bad}; cut ${pjb.cut}; unfinished ${pjb.unfinished}`);
+	const junkOut = "a\n".repeat(16 * 1024 * 1024) + sweepWire({ err: [rec({})] });
+	const to0 = Date.now(); const pjo = parseJournal(junkOut); const to = Date.now() - to0;
+	check("B1: 32 MiB of junk outside any band parses in under 1 s and the bands after it are read", to < 1000 && pjo.lines.length === 1 && pjo.status === "ok", `${to} ms; ${pjo.status} ${pjo.lines.length}`);
 	// A read cut off by the broker's limit: the bands that arrived keep their lines; the rest are named unfinished.
 	const cutOff = sweepWire({ kernel: [rec({ PRIORITY: "1", MESSAGE: "k" })], crit: [rec({ PRIORITY: "2", MESSAGE: "c" })] }, { stopAfter: "crit" }) + `SWEEP_BAND|err\n${rec({})}\n{"PRIORI`;
 	const co = parseJournal(cutOff);
