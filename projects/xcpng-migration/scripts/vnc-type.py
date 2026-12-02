@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """vnc-type.py: type text read from stdin into a VNC console, holding Shift explicitly.
 
-Usage:  print -rn -- "text" | vnc-type.py <local-port> [--enter] [--gb]
+Usage:  print -rn -- "text" | vnc-type.py <port> [--enter] [--gb]
         (run with the vncdotool venv's python; see scripts/vnc-type-secret.sh)
+        <port> is the number given to vnc-bridge.py: it names the bridge's Unix socket
+        ~/.local/share/vmh000-xcpng/vnc/<port>.sock (no longer a TCP port, F8 2026-12-02).
 
 Why: qemu's VNC server on XCP-ng turns each X keysym into a PC scancode for a US keyboard but does
 NOT add Shift for upper-case letters or shifted symbols. `vncdo type 'TestAb12!?'` arrived in
@@ -15,10 +17,16 @@ Shift (qemu sends it for keysym "less"), | is Shift+keysym "brokenbar" (Shift+"l
 because qemu then picks the comma key), £ is Shift+3.
 The text is never printed or logged.
 """
+import os
+import stat
 import sys
 import time
 
 from vncdotool import api
+
+# Folder of vnc-bridge.py's console sockets (its SOCK_DIR; change both together). vncdotool opens a Unix socket
+# when its server argument is the path of an existing file (seen in vncdotool 1.4.2).
+SOCK_DIR = os.path.expanduser("~/.local/share/vmh000-xcpng/vnc")
 
 # Shifted US-layout characters -> the key that produces them with Shift held.
 SHIFTED = dict(zip('~!@#$%^&*()_+{}|:"<>?', "`1234567890-=[]\\;',./"))
@@ -28,11 +36,19 @@ GB = {'"': ('2', True), '@': ("'", True), '#': ('\\', False), '~': ('\\', True),
 
 
 def main():
-    port = sys.argv[1]
+    port = int(sys.argv[1])  # an int, as in vnc-bridge.py, so the socket name cannot carry a path
+    sock = os.path.join(SOCK_DIR, f"{port}.sock")
     enter = "--enter" in sys.argv[2:]
     gb = "--gb" in sys.argv[2:]
     text = sys.stdin.read()
-    c = api.connect(f"127.0.0.1::{port}")
+    # vncdotool treats a server path that does not exist as a host name and tries TCP to it: refuse first.
+    try:
+        is_sock = stat.S_ISSOCK(os.stat(sock).st_mode)
+    except OSError:
+        is_sock = False
+    if not is_sock:
+        sys.exit(f"vnc-type.py: no bridge socket {sock}: start vnc-bridge.py <vm> {port} first")
+    c = api.connect(sock)
     try:
         for ch in text:
             if gb and ch in GB:

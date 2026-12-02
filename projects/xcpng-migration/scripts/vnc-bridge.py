@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""vnc-bridge.py: expose an XCP-ng VM's graphical console (VNC/RFB) on a local TCP port of the Mac.
+"""vnc-bridge.py: expose an XCP-ng VM's graphical console (VNC/RFB) on a local Unix socket of the Mac.
 
-Usage:  vnc-bridge.py <vm-name-label> [local-port, default 5901]
-Then:   vncdo -s 127.0.0.1::5901 capture shot.png      (or any VNC viewer on 127.0.0.1:5901)
+Usage:  vnc-bridge.py <vm-name-label> [port, default 5901]
+Then:   vncdo -s ~/.local/share/vmh000-xcpng/vnc/5901.sock capture shot.png   (or vnc-type.py 5901)
+The "port" is no longer a TCP port: it only names the socket <port>.sock, so vnc-type.py and
+vnc-type-secret.sh keep taking the same number. A viewer must be able to open a Unix socket path.
 
 Why it exists: qemu on dom0 serves each HVM guest's console on a Unix socket,
 /var/run/xen/vnc-<domid>, but dom0's sshd has AllowStreamLocalForwarding=no and dom0 has
@@ -11,11 +13,18 @@ neither socat nor nc. So for every VNC client that connects locally, this script
 joins its stdin/stdout to the Unix socket. The dom-id is looked up once at start, so restart
 this bridge after the VM reboots (the domain id changes).
 
-Runs until killed (Ctrl+C). Listens on 127.0.0.1 only. No credentials involved: SSH uses the
-agent key ~/.ssh/vmh000_xcpng_ed25519.
+Runs until killed (Ctrl+C). No credentials involved: SSH uses the agent key ~/.ssh/vmh000_xcpng_ed25519.
+
+Who can connect (F8, 2026-12-02): the console behind the relay asks for no password, so whoever reaches the
+listener gets the VM's keyboard, mouse and screen. It used to be a TCP port on the loopback address, which
+Docker Desktop containers (through host.docker.internal) and other macOS accounts can reach too. It is now a
+Unix socket in ~/.local/share/vmh000-xcpng/vnc, a folder of this user's own with mode 0700, so only this user's
+processes can open it; the socket file itself is 0600.
 """
+import fcntl
 import os
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -126,13 +135,64 @@ def sh_quote(s: str) -> str:
     return "'" + s.replace("'", "'\\''") + "'"
 
 
+# Folder of the console sockets, one per running bridge, named <port>.sock. vnc-type.py builds the same path from
+# the same number: change both together. The state folder above it is readable by every account, so this
+# subfolder, mode 0700, is what keeps other users out; Docker containers reach Mac loopback TCP ports, not it.
+SOCK_DIR = os.path.expanduser("~/.local/share/vmh000-xcpng/vnc")
+
+
+def listen_unix(sock_dir: str, port: int):
+    """Listen on <sock_dir>/<port>.sock, a Unix socket only this user can open (F8).
+
+    sock_dir: folder of the sockets; created 0700 if missing, refused unless it is a real folder (not a symlink)
+              owned by this user with no group or other permission bits.
+    port:     the bridge's number (an int, so it cannot carry a path); it names <port>.sock and <port>.lock.
+    Returns (listening socket, socket path, lock fd). The lock fd must stay open for the life of the bridge: it holds
+    an flock on <port>.lock, so a second bridge on the same number exits instead of taking the name over. A socket
+    file left by a killed bridge (pkill sends SIGTERM, which skips any clean-up) is removed once the lock is won;
+    liveness is never tested by connecting, because every accepted connection opens a root SSH session to dom0.
+    Exits with a message when a check above fails (a plain file in the folder's place makes makedirs raise instead).
+    """
+    os.makedirs(sock_dir, mode=0o700, exist_ok=True)
+    st = os.lstat(sock_dir)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        sys.exit(f"vnc-bridge.py: {sock_dir} must be a folder of your own with mode 0700: fix or remove it")
+    path = os.path.join(sock_dir, f"{port}.sock")
+    # macOS holds at most 103 bytes in sun_path; vncdotool splits its server argument on ":", so a path holding
+    # one would be read as host:display by vncdo and vnc-type.py.
+    if len(os.fsencode(path)) > 103 or ":" in path:
+        sys.exit(f"vnc-bridge.py: socket path {path} is too long or holds ':'")
+    lock = os.open(os.path.join(sock_dir, f"{port}.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        sys.exit(f"vnc-bridge.py: a bridge on {port} is already running")
+    try:
+        old = os.lstat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISSOCK(old.st_mode):
+            sys.exit(f"vnc-bridge.py: {path} exists and is not a socket: remove it")
+        os.unlink(path)  # stale: we hold the lock, so no bridge is serving it
+    ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    # bind() creates the socket file with the umask applied: 0177 makes it 0600. No other thread runs yet, so
+    # changing the process-wide umask for this one call is safe.
+    mask = os.umask(0o177)
+    try:
+        ls.bind(path)
+    finally:
+        os.umask(mask)
+    ls.listen(4)
+    return ls, path, lock
+
+
 def main():
     vm = sys.argv[1]
     port = int(sys.argv[2]) if len(sys.argv) > 2 else 5901
     path = f"/var/run/xen/vnc-{domid(vm)}"
-    ls = socket.socket(); ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    ls.bind(("127.0.0.1", port)); ls.listen(4)
-    print(f"bridge for {vm} ({path}) on 127.0.0.1:{port}", flush=True)
+    ls, sock, _lock = listen_unix(SOCK_DIR, port)  # _lock stays open (and locked) until the process ends
+    print(f"bridge for {vm} ({path}) on {sock}", flush=True)
     while True:
         c, _ = ls.accept()
         threading.Thread(target=serve, args=(c, path), daemon=True).start()
