@@ -30,8 +30,8 @@ SITE_DOM0=192.0.2.7
 #   ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0 \
 #       'openssl x509 -in /etc/xensource/xapi-ssl.pem -noout -pubkey' |
 #     openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl enc -base64 -A
-# and write "sha256//" before the result. Take it again whenever dom0's certificate changes (a reinstall, or
-# `xe host-refresh-server-certificate`): until then those scripts stop with curl status 90 and XO's trust check refuses.
+# and write "sha256//" before the result. Take it again whenever dom0's certificate changes (a reinstall, or a
+# certificate replaced on dom0): until then those scripts stop with curl status 90 and XO's trust check refuses.
 # The value below is a placeholder of the right shape that matches no key.
 SITE_DOM0_PIN=sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 # The Xen Orchestra VM ("xo").
