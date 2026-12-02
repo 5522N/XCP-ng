@@ -57,7 +57,10 @@ case $cmd in
     py 'import json,sys; c=json.load(open(sys.argv[1])); print("guard", "ON" if c["enabled"] else "OFF", "| sandboxes:", c["sandboxes"], "| others:", c["others"], "| act_from:", c.get("act_from"))' $CFG
     [[ -f $HOLD ]] && py 'import json,sys; print("holds:", json.load(open(sys.argv[1])).get("vms"))' $HOLD
     source $here/secrets.sh && secret_load BROKER_TOKEN >/dev/null || exit 1
-    curl -s -H "Authorization: Bearer $BROKER_TOKEN" http://127.0.0.1:8471/v1/guard | py '
+    # The broker token reaches curl as a config file on its standard input (`-K -`), never as an argument: a `-H`
+    # value sits in curl's argument list, which any local user can read with `ps` while curl runs. `print` is a zsh
+    # builtin, so it starts no process of its own. xo-api.sh and gate-phase3.sh hand their tokens over the same way.
+    { print -r -- "header = \"Authorization: Bearer ${BROKER_TOKEN}\""; } | curl -s -K - http://127.0.0.1:8471/v1/guard | py '
 import json,sys
 d=json.load(sys.stdin)
 print("last run:", d.get("last_run"), "| errors:", d.get("errors"), d.get("last_error") or "", "| would-act:", d.get("would_act"), "| samples:", d.get("samples"), "| gw events (5 min):", d.get("events_5min"))

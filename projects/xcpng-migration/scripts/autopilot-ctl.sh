@@ -50,7 +50,10 @@ def put(p, s):
 case $cmd in
   status)
     source $here/secrets.sh && secret_load BROKER_TOKEN >/dev/null || exit 1
-    curl -s -H "Authorization: Bearer $BROKER_TOKEN" http://127.0.0.1:8471/v1/autopilot | py '
+    # The broker token reaches curl as a config file on its standard input (`-K -`), never as an argument: a `-H`
+    # value sits in curl's argument list, which any local user can read with `ps` while curl runs. `print` is a zsh
+    # builtin, so it starts no process of its own. xo-api.sh and gate-phase3.sh hand their tokens over the same way.
+    { print -r -- "header = \"Authorization: Bearer ${BROKER_TOKEN}\""; } | curl -s -K - http://127.0.0.1:8471/v1/autopilot | py '
 import json,sys,time
 d=json.load(sys.stdin)
 if d.get("running") is False: print("autopilot not running in the broker"); sys.exit()
