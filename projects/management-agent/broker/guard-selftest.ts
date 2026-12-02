@@ -49,6 +49,21 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 	const unknown = Array.from({ length: 4 }, (_, i) => lan(T0 + i, "02:00:00:00:00:de", "enX1", "10.99.0.150", `172.16.5.${20 + i}`, "TCP", 22)).join("\n");
 	const un = gwRules(parseGwLog(unknown), inv, (T0 + 10) * 1000, th, addr);
 	check("guard G1: a MAC unknown to XAPI is reported without a VM", un.length === 1 && un[0].uuid === undefined && /unknown sender/.test(un[0].vm));
+	// F13: a guest making up a fresh source MAC every few packets. Each made-up MAC is still judged on its own, but
+	// their hits come back as ONE hit per rule and interface (label without the MAC, so it cannot mint new findings),
+	// while a known sandbox probing on the same interface at the same time keeps its own hit. 30 MACs from the
+	// placeholder block (0x40-0x5d: none is in the test inventory), 25 on enX1 and 5 on enX2, 4 destinations each.
+	const spoofMacs = Array.from({ length: 30 }, (_, i) => `02:00:00:00:00:${(0x40 + i).toString(16)}`);
+	const cycling = spoofMacs.flatMap((m, i) => [0, 1, 2, 3].map((k) => lan(T0 + (i % 20), m, i < 25 ? "enX1" : "enX2", i < 25 ? "10.99.0.150" : "10.99.1.150", `172.16.5.${40 + k}`, "TCP", 1000 + i))).join("\n");
+	const cyc = gwRules(parseGwLog(cycling + "\n" + probe), inv, (T0 + 20) * 1000, th, addr);
+	const cycU = cyc.filter((h) => h.uuid === undefined);
+	check("guard G1 (F13): made-up MACs give one unknown-sender hit per interface, without a uuid, the senders in the evidence",
+		cycU.length === 2 && cycU.every((h) => h.rule === "G1") && cycU.some((h) => h.vm === "unknown sender on enX1" && /^25 senders unknown to XAPI/.test(h.evidence) && h.evidence.includes(spoofMacs[0]))
+		&& cycU.some((h) => h.vm === "unknown sender on enX2" && /^5 senders unknown to XAPI/.test(h.evidence)), JSON.stringify(cycU));
+	check("guard G1 (F13): a known sandbox probing on the same interface still gets its own hit", cyc.filter((h) => h.uuid !== undefined).length === 1 && cyc.some((h) => h.uuid === "u-a" && h.vm === "sbx-a" && h.rule === "G1"), JSON.stringify(cyc));
+	const below = spoofMacs.flatMap((m) => [0, 1, 2].map((k) => lan(T0 + 1, m, "enX1", "10.99.0.150", `172.16.5.${40 + k}`, "TCP", 22))).join("\n");
+	check("guard G1 (F13): unknown senders are still judged one by one (three destinations each stay below the threshold)", gwRules(parseGwLog(below), inv, (T0 + 20) * 1000, th, addr).length === 0);
+	check("guard G1 (F13): one unknown MAC is named in the evidence, not in the label", un[0].vm === "unknown sender on enX1" && un[0].evidence.endsWith(", from 02:00:00:00:00:de"), JSON.stringify(un));
 
 	// Host sample parsing (a name with spaces).
 	const hs = parseHostSample([
@@ -392,6 +407,27 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		for (let i = 0; i < 4; i++) { now += 30_000; await g.tick(); }
 		const un2 = g.status().findings as any[];
 		check("guard F10: a sender unknown to XAPI stays alert only across ticks in act mode", contained.length === 0 && un2.length === 1 && /alert only/.test(un2[0].action), JSON.stringify(un2));
+		// F13: thirty fresh made-up MACs on every tick, each probing 4 destinations, for four ticks (120 senders), while
+		// sbx-c (known, act mode) probes in the first one: ONE unknown-sender finding with one LOG.md entry and one
+		// notification for the whole run, nothing contained for it, and sbx-c still paused on its own finding.
+		rmSync(join(dir, "guard-state.json")); contained = []; cState = "sandbox,contained|paused";
+		const logs13: string[] = [], notes13: string[] = [];
+		now = (T0 + 4500) * 1000; gwText = "";
+		g = createGuard({ ...deps2, logmd: async (x: string) => { logs13.push(x); }, notify: async (_t: string, x: string) => { notes13.push(x); } });
+		for (let i = 0; i < 4; i++) {
+			now += 30_000;
+			const sNow = Math.floor(now / 1000);
+			gwText += "\n" + Array.from({ length: 30 }, (_, j) => [0, 1, 2, 3].map((k) => lan(sNow - 10 + (j % 10), `02:00:00:00:00:${(0x80 + i * 30 + j).toString(16)}`, "enX1", "10.99.0.150", `172.16.5.${70 + k}`, "TCP", 2000 + i * 30 + j)).join("\n")).join("\n");
+			if (i === 0) gwText += "\n" + probeC(sNow - 9);
+			await g.tick();
+		}
+		const f13 = (g.status().findings as any[]).filter((f) => /unknown sender/.test(f.vm));
+		check("guard F13: made-up MACs on every tick open ONE finding, one LOG.md entry and one notification, and contain nothing for it",
+			f13.length === 1 && f13[0].vm === "unknown sender on enX1" && /alert only/.test(f13[0].action) && /senders unknown to XAPI/.test(f13[0].evidence)
+			&& logs13.filter((x) => /unknown sender/.test(x)).length === 1 && notes13.filter((x) => /unknown sender/.test(x)).length === 1,
+			JSON.stringify({ findings: f13.length, logs: logs13.length, notes: notes13.length }));
+		check("guard F13: a known sandbox probing among them is still paused on its own finding", contained.length === 1 && contained[0] === "sbx-c"
+			&& (g.status().findings as any[]).some((f) => f.uuid === UC && f.rule === "G1" && f.contained_at), JSON.stringify(contained));
 		gwText = "";
 		// F10 follow-up: a released VM's own storage writes from before its release must not be blamed on another VM.
 		// lab-x fills the SR (G3) and is paused, released while its writes are still inside G3's 5-minute window; lab-y

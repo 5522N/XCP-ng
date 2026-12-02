@@ -9,7 +9,8 @@
 //   G4 host starvation: a VM pinning all its vCPUs for 15 min. ALERT ONLY, never contains.
 //   G5 escape attempts: distinct ports of the gateway's OWN address a sandbox tried (beyond DNS/DHCP/NTP/ping).
 // Attribution of G1/G5 is by the SENDER'S MAC as XAPI knows it (an address alone could be a sibling's, to frame
-// it); a MAC nobody owns is reported, never contained.
+// it); a MAC nobody owns is reported, never contained, and all such senders on one gateway interface share ONE
+// finding per rule (F13: a guest making up source MACs must not open a finding per MAC).
 //
 // Modes (guard.json in the state directory, edited only on the Mac by scripts/guard-ctl.sh; there is no HTTP
 // route to change it, so neither the agent nor the model can): per scope, "observe" (report what it WOULD do) or
@@ -197,7 +198,9 @@ export function parseReleased(text: string, uuids: string[]): Set<string> {
 export type Hit = { rule: Finding["rule"]; uuid?: string; vm: string; evidence: string };
 const MIN = 60_000;
 
-/** G1/G5 over the events of the last 5 minutes. gwAddr: the gateway's own address per interface. */
+/** G1/G5 over the events of the last 5 minutes. gwAddr: the gateway's own address per interface. Each sender (MAC) is
+ *  judged on its own; hits from senders XAPI does not know are returned as at most one hit per rule and interface,
+ *  labelled "unknown sender on <iface>" with no uuid (F13). */
 export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: GuardConfig["thresholds"], gwAddr: Record<string, string>): Hit[] {
 	const win = events.filter((e) => e.at > now - 5 * MIN);
 	const per = new Map<string, { private: Set<string>; martian: number; gwPorts: Set<string>; iface: string }>();
@@ -214,14 +217,33 @@ export function gwRules(events: GwEvent[], inv: Inventory, now: number, th: Guar
 		per.set(key, s);
 	}
 	const hits: Hit[] = [];
+	// F13: senders XAPI cannot name (a MAC no VM owns, or no MAC at all) are judged one by one as before, but their
+	// hits are then MERGED into one hit per rule and interface. A finding is keyed by rule and VM label, so a label
+	// that carried the MAC let a guest that sends frames with made-up source MACs open one finding per MAC without
+	// limit (each one a LOG.md entry and a macOS notification, awaited inside the tick): the tick stretched past G2's
+	// window and real findings were pushed out of the record. The interface is set by agent-gw's kernel, never by the
+	// guest, so these labels are bounded by the gateway's NICs. Such hits never carry a uuid: alert only, as before.
+	// unknown: "<rule>|<iface>" -> the first hit's evidence and every unknown sender over the threshold there.
+	const unknown = new Map<string, { rule: Hit["rule"]; iface: string; evidence: string; senders: string[] }>();
 	for (const [key, s] of per) {
 		const mac = key.startsWith("mac:") ? key.slice(4) : undefined;
 		const uuid = mac ? inv.macs[mac] : undefined;
-		const vm = uuid ? inv.vms[uuid]?.name ?? uuid : `unknown sender (${mac ?? "no MAC"}) on ${s.iface}`;
+		const add = (rule: Hit["rule"], evidence: string) => {
+			if (uuid) { hits.push({ rule, uuid, vm: inv.vms[uuid]?.name ?? uuid, evidence }); return; }
+			const k = `${rule}|${s.iface}`, u = unknown.get(k), sender = mac ?? "no MAC";
+			if (u) u.senders.push(sender); else unknown.set(k, { rule, iface: s.iface, evidence, senders: [sender] });
+		};
 		if (s.private.size >= th.g1_distinct || s.martian >= th.g1_martian)
-			hits.push({ rule: "G1", uuid, vm, evidence: `${s.private.size} private destinations in 5 min (${[...s.private].slice(0, 6).join(", ")})${s.martian ? `, ${s.martian} spoofed-source packets` : ""}` });
+			add("G1", `${s.private.size} private destinations in 5 min (${[...s.private].slice(0, 6).join(", ")})${s.martian ? `, ${s.martian} spoofed-source packets` : ""}`);
 		if (s.gwPorts.size >= th.g5_ports)
-			hits.push({ rule: "G5", uuid, vm, evidence: `${s.gwPorts.size} gateway ports tried in 5 min (${[...s.gwPorts].slice(0, 6).join(", ")})` });
+			add("G5", `${s.gwPorts.size} gateway ports tried in 5 min (${[...s.gwPorts].slice(0, 6).join(", ")})`);
+	}
+	// The label names the interface only (stable from tick to tick, so the open finding is updated rather than a new
+	// one made); the senders go into the evidence, a few of them by MAC.
+	for (const u of unknown.values()) {
+		const n = u.senders.length, some = u.senders.slice(0, 4).join(", ") + (n > 4 ? ` and ${n - 4} more` : "");
+		hits.push({ rule: u.rule, uuid: undefined, vm: `unknown sender on ${u.iface}`,
+			evidence: n === 1 ? `${u.evidence}, from ${some}` : `${n} senders unknown to XAPI over the threshold (${some}); the first: ${u.evidence}` });
 	}
 	return hits;
 }
