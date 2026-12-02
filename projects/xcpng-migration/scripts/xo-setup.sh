@@ -8,6 +8,10 @@
 # the environment (env.NAME, so values never appear as command-line arguments) and pipes it over SSH
 # into node's stdin. The token comes back on stdout, is captured into a variable and piped into
 # secret_put; only its length is reported.
+#
+# Setup hold (F19, 2026-12-02): a fresh install from xo-configure.sh answers on the XO VM's loopback only. Once
+# xo-setup.mjs has succeeded and the token is stored, xo-vm/xo-open-lan.sh runs on the VM (as root) and opens
+# xo-server to the LAN; where no hold is set (a token renewal) it changes nothing.
 set -u
 here=${0:A:h}
 source $here/site.sh || exit 1
@@ -27,4 +31,8 @@ rc=$?
 toks=(${(M)${(f)out}:#TOKEN *}); tok=${${toks[1]:-}#TOKEN }   # first line that starts with TOKEN, never more
 if (( rc != 0 )) || [[ -z $tok ]]; then echo "XO_SETUP_FAILED (rc=$rc)"; exit 1; fi
 print -rn -- "$tok" | secret_put XO_AGENT_TOKEN || { echo "XO_SETUP_FAILED: token not stored"; exit 1; }
+# Lift the setup hold only now (F19): the default admin is gone and the token is stored. It prints one LAN_OPEN or
+# LAN_OPEN_FAILED line; a failure leaves XO on localhost (safe) and is fixed by re-running this script.
+ssh -o BatchMode=yes -i $K $XO 'sudo -n bash -s' < $here/../xo-vm/xo-open-lan.sh ||
+  { echo "XO_SETUP_FAILED: agent token stored in the Keychain, but xo-open-lan.sh failed; if a setup hold was set, XO is still on localhost"; exit 1; }
 echo "XO_SETUP_OK: agent token stored in the Keychain (${#tok} characters)"

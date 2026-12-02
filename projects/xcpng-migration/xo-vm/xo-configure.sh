@@ -15,13 +15,26 @@
 # Prints the service state and the listening sockets at the end, and fails (exit 1) if nothing listens on 443.
 # Each text replacement in the sample is checked (E142, 2026-12-01): if upstream rewords the sample, the script
 # stops before writing a config without the HTTPS listener or the redirect.
+#
+# Setup hold (F19, 2026-12-02): on its first start XO creates the public factory admin (admin@admin.net), which
+# stays valid until scripts/xo-setup.sh has replaced it. So on a FIRST install (no config.toml yet), or while the
+# existing config still carries the hold tag, every live [[http.listen]] gets `hostname = 'localhost'` with the tag
+# "# vmh000-setup-hold": xo-server answers only on the VM itself, where xo-setup.mjs talks to it. After a
+# successful setup, scripts/xo-setup.sh runs xo-open-lan.sh, which removes the tagged lines and restarts
+# xo-server on all addresses. A config without the tag (setup already done) is rewritten without a hold, as before.
+# If, with the hold, anything still listens on 80/443 beyond loopback, xo-server is stopped and disabled (exit 1).
 set -euo pipefail
 SRC=/opt/xo/xen-orchestra/packages/xo-server
+HOLD_TAG='vmh000-setup-hold'
+# Decided BEFORE the config is rewritten below: a missing config means a first install; a tagged one means the
+# setup never finished (xo-open-lan.sh has not run yet).
+hold=0
+if [[ ! -e /etc/xo-server/config.toml ]] || grep -q -- "$HOLD_TAG" /etc/xo-server/config.toml; then hold=1; fi
 install -d -m 750 -o root -g xo /etc/xo-server
 install -d -m 750 -o xo -g xo /etc/xo-server/certs
 cp "$SRC/sample.config.toml" /etc/xo-server/config.toml.sample
-python3 - <<'PY'
-import re
+XO_HOLD=$hold XO_HOLD_TAG=$HOLD_TAG python3 - <<'PY'
+import os, re
 s = open("/etc/xo-server/config.toml.sample").read()
 # Every edit must find its anchor (the first one is changed, as before): an unchecked str.replace silently did
 # nothing when the wording changed (E142).
@@ -40,6 +53,17 @@ assert "[http.mounts]" in s, "[http.mounts] section not found in the sample"
 s = s.replace("[http.mounts]", https + "[http.mounts]", 1)
 s, n = re.subn(r"^#useSudo = false", "useSudo = true", s, count=1, flags=re.M)
 assert n == 1, "useSudo line not found"
+if os.environ["XO_HOLD"] == "1":
+    # Setup hold (F19): bind every live listener to the loopback until xo-open-lan.sh removes the tagged lines.
+    # The sample must document the `hostname` key (commented out), and no live listener may set one already
+    # (a second key would make the TOML invalid); otherwise stop rather than guess.
+    assert re.search(r"^\s*#\s*hostname\s*=", s, re.M), "the sample no longer documents [[http.listen]] hostname"
+    assert not re.search(r"^\s*hostname\s*=", s, re.M), "the sample already sets a live hostname"
+    held = "[[http.listen]]\nhostname = 'localhost' # " + os.environ["XO_HOLD_TAG"]
+    s, n = re.subn(r"^\[\[http\.listen\]\][ \t]*$", lambda m: held, s, flags=re.M)
+    # Our own HTTPS listener (inserted above) must be among the held ones.
+    assert n >= 1 and held + "\nport = 443\n" in s, "the HTTPS listener was not found for the setup hold"
+    print(f"setup hold: {n} listener(s) bound to localhost until xo-open-lan.sh runs")
 open("/etc/xo-server/config.toml", "w").write(s)
 PY
 chown root:xo /etc/xo-server/config.toml; chmod 640 /etc/xo-server/config.toml
@@ -78,9 +102,30 @@ EOF
 systemctl daemon-reload
 systemctl enable --now xo-server
 for i in $(seq 1 60); do ss -ltn | grep -q ':443 ' && break; sleep 2; done
+# Loopback listener addresses as ss prints them: 127.x.x.x, [::1] or an IPv4-mapped loopback.
+LOOPBACK_RE='^(127\.[0-9.]+|\[::1\]|\[::ffff:127\.[0-9.]+\]):(80|443)$'
+# hold_check: with the setup hold, nothing may listen on 80 or 443 beyond the loopback. If anything does (the
+# hostname key ignored, or another program), stop and disable xo-server so the factory admin is not exposed.
+hold_check() {
+  local open
+  open=$(ss -ltnH | awk '{print $4}' | grep -E ':(80|443)$' | grep -vE "$LOOPBACK_RE" || true)
+  if [[ -n $open ]]; then
+    systemctl disable --now xo-server || true
+    echo "FAILED: setup hold broken, port 80/443 listens beyond loopback (${open//$'\n'/ }); xo-server stopped and disabled"
+    exit 1
+  fi
+}
+if (( hold )); then hold_check; fi
 systemctl is-active xo-server
 ss -ltnp | grep -E ':(80|443) '
 journalctl -u xo-server --no-pager -n 15 | grep -viE 'password' || true
 # The wait above gives up quietly after 120 s; the setup is only done when HTTPS really listens (E142).
 # grep reads all of ss's output (no -q): under pipefail an early grep exit could SIGPIPE ss and fail the check.
 ss -ltn | grep ':443 ' >/dev/null || { echo "FAILED: xo-server is not listening on 443 (see the journal lines above)"; exit 1; }
+if (( hold )); then
+  # With the hold, the 443 listener must be the loopback one (re-checked after the status lines above).
+  hold_check
+  ss -ltnH | awk '{print $4}' | grep -E ':443$' | grep -E "$LOOPBACK_RE" >/dev/null ||
+    { echo "FAILED: xo-server is not listening on 443 on the loopback (setup hold)"; exit 1; }
+  echo "SETUP HOLD: xo-server answers on localhost only; run scripts/xo-setup.sh from the Mac to finish and open it to the LAN"
+fi
