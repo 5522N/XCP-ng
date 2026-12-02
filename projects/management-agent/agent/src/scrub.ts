@@ -28,18 +28,54 @@ function redactPem(text: string): string {
 	}
 	return pos === 0 ? text : out + text.slice(pos);
 }
-const SHAPES: [RegExp, string][] = [
+// JSON fields whose NAME says secret, matched in two steps: SECRET_FIELD_HEAD finds the head (the quote before the name
+// up to the quote that opens the value), and stringValueEnd() walks the value by hand to its closing quote.
+// F05: the keyword test is a lookahead, which V8 never re-enters once it has matched, and the name is then one plain
+// run. The old form `"([^"\\]*(?:keyword)[^"\\]*)"` tried the rest of the pattern at every place the keyword occurs
+// in the name, which is quadratic for a long quoted name made of a repeated keyword. Same matches: a name (no quote,
+// no backslash) that contains a keyword.
+// H27 (broker review N1) wrote the value unrolled, "[^"\\]*(?:\\.[^"\\]*)*", because the alternation "(?:[^"\\]|\\.)*"
+// took one backtrack entry per character. F34 (2026-12-02, as in the broker's copy): the unrolled loop still took one
+// entry per ESCAPE, so a value made almost wholly of escapes (about 7 MiB of "\a", which a patched guest can put in the
+// failed-unit text the patching duty reads) overflowed V8's regexp stack and scrubbing threw (RangeError) instead of
+// redacting. The hand walk uses no stack, is linear, and accepts exactly the values the expression did.
+const SECRET_FIELD_HEAD = /"(?=[^"\\]*(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential))([^"\\]*)"\s*:\s*"/gi;
+/** Walk a JSON-style string value whose body starts at `i` (just after its opening quote), as the old value expression
+ *  did: any character but a quote or a backslash, or a backslash followed by any character except a line terminator
+ *  (LF, CR, U+2028, U+2029: what "." refuses without the s flag). Returns the index of the closing quote, or -1 when
+ *  there is none (the text ends first, or a backslash is followed by a line terminator or ends the text). */
+function stringValueEnd(t: string, i: number): number {
+	for (let j = i; j < t.length; j++) {
+		const c = t.charCodeAt(j);
+		if (c === 0x22) return j; // the closing quote
+		if (c !== 0x5c) continue; // a plain character
+		const d = j + 1 < t.length ? t.charCodeAt(j + 1) : -1;
+		if (d === -1 || d === 0x0a || d === 0x0d || d === 0x2028 || d === 0x2029) return -1;
+		j++; // skip the escaped character, whatever it is
+	}
+	return -1;
+}
+/** Redact every complete secret-named field to "name":"[REDACTED]", as the old global replace did. A head whose value
+ *  does not close is left alone, and the search goes on from the character after its first quote (where the old
+ *  expression tried again). Built by concatenation, so a "$" in a name is kept as "$1" kept it. */
+function redactSecretFields(t: string): string {
+	let out = "", pos = 0;
+	SECRET_FIELD_HEAD.lastIndex = 0;
+	for (let m: RegExpExecArray | null; (m = SECRET_FIELD_HEAD.exec(t)); ) {
+		const end = stringValueEnd(t, SECRET_FIELD_HEAD.lastIndex);
+		if (end < 0) { SECRET_FIELD_HEAD.lastIndex = m.index + 1; continue; }
+		out += t.slice(pos, m.index) + '"' + m[1] + '":"[REDACTED]"';
+		pos = SECRET_FIELD_HEAD.lastIndex = end + 1;
+	}
+	return out + t.slice(pos);
+}
+// A shape is a regular expression with its replacement, or a function that makes its own pass (F34: the secret field).
+const SHAPES: ([RegExp, string] | ((t: string) => string))[] = [
 	[/\$(?:1|2[aby]?|5|6|y|gy|7|argon2(?:id|i|d)?)\$[^\s"',;\\]{8,}/g, "[REDACTED:hash]"],
 	[/authenticationToken=[^\s"';,\\]+/gi, "authenticationToken=[REDACTED]"],
 	[/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, "$1 [REDACTED]"],
-	// F05: the keyword test is a lookahead, which V8 never re-enters once it has matched, and the name is then one plain
-	// run. The old form `"([^"\\]*(?:keyword)[^"\\]*)"` tried the rest of the pattern at every place the keyword occurs
-	// in the name, which is quadratic for a long quoted name made of a repeated keyword. Same matches: a name (no quote,
-	// no backslash) that contains a keyword.
-	// H27 (broker review N1): the value is written unrolled, "[^"\\]*(?:\\.[^"\\]*)*", the same strings as the old
-	// "(?:[^"\\]|\\.)*": the alternation took one backtrack entry per character, so a value of about 8 MiB overflowed V8's
-	// regexp stack and scrubbing threw (RangeError) instead of redacting.
-	[/"(?=[^"\\]*(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential))([^"\\]*)"\s*:\s*"[^"\\]*(?:\\.[^"\\]*)*"/gi, '"$1":"[REDACTED]"'],
+	// JSON fields whose NAME says secret (SECRET_FIELD_HEAD above), in this place of the order as before.
+	redactSecretFields,
 	// Upper-case env names with = or : (XO_AGENT_TOKEN=…, PASSWORD: …); lower-case names only with "=",
 	// because prose like "agent token: host connected" must not be mangled (over-redaction seen 2026-11-30).
 	[/\b((?:[A-Z0-9_]*_)?(?:PASSWORD|PASSWD|SECRET|TOKEN|API_KEY))\s*[=:]\s*[^\s"',;\\]{4,}/g, "$1=[REDACTED]"],
@@ -49,7 +85,7 @@ const SHAPES: [RegExp, string][] = [
 /** Redact secret-shaped text. Exact known values are the broker's job. */
 export function scrubShapes(text: string): string {
 	let t = redactPem(text);
-	for (const [re, rep] of SHAPES) t = t.replace(re, rep);
+	for (const s of SHAPES) t = typeof s === "function" ? s(t) : t.replace(s[0], s[1]);
 	return t;
 }
 

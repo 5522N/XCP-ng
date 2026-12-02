@@ -132,23 +132,64 @@ async function loadKnownSecrets(src: { names: () => Promise<string[]>; get: (nam
 // ---------------------------------------------------------------------------------------------------
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const PK = "PRIV" + "ATE KEY";
-const SHAPES: [RegExp, string][] = [
+// JSON fields whose NAME says secret: "password": "…", "xo_token": "…", "apiKey": "…". Matched in two steps:
+// SECRET_FIELD_HEAD finds a field's head (the quote before its name up to the quote that opens its value), and
+// stringValueEnd() then walks the value by hand to its closing quote.
+// The name around the keyword is bounded ({0,80} each side, F05): unbounded, a long quoted name made of the keyword
+// made this pattern quadratic (2 s for 128 KiB). A field whose name has more than 80 characters on one side of the
+// keyword is no longer matched by THIS pattern (exact known values are still redacted).
+// F34 (2026-12-02): the value used to be part of the regular expression, as "[^"\\]*(?:\\.[^"\\]*)*" (M4's unrolled
+// form of the older "(?:[^"\\]|\\.)*"). V8 still took one regexp backtrack entry per ESCAPE in that loop, so a value
+// made almost wholly of escapes overflowed the regexp stack from about 7 MiB and scrub() threw a RangeError instead
+// of redacting. A guest patched by the monthly run can put such a value in its failed-unit text, which lands in the
+// monthly patch log and in LOG.md, so /v1/inventory, /v1/patch-status, /v1/log and the activity route answered 500 for
+// as long as that line was shown. The hand walk uses no stack, is linear in the value, and accepts exactly the values
+// the expression did (the self-test runs the old expressions on generated texts as the reference).
+const SECRET_FIELD_HEAD = /"([^"\\]{0,80}(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]{0,80})"\s*:\s*"/gi;
+const STRING_OPEN = -1, STRING_BROKEN = -2;
+/** Walk a JSON-style string value whose body starts at `i` (just after its opening quote), as the old value
+ *  expression did: any character but a quote or a backslash, or a backslash followed by any character except a line
+ *  terminator (LF, CR, U+2028, U+2029: what "." refuses without the s flag; an escaped quote included).
+ *  Returns the index of the closing quote; STRING_OPEN when the text ends inside the value; STRING_BROKEN when a
+ *  backslash is followed by a line terminator or is the text's last character (the expression failed there too).
+ *  One pass over UTF-16 code units, as the expression read them; no recursion, no stack. */
+function stringValueEnd(t: string, i: number): number {
+	for (let j = i; j < t.length; j++) {
+		const c = t.charCodeAt(j);
+		if (c === 0x22) return j; // the closing quote
+		if (c !== 0x5c) continue; // a plain character
+		const d = j + 1 < t.length ? t.charCodeAt(j + 1) : -1;
+		if (d === -1 || d === 0x0a || d === 0x0d || d === 0x2028 || d === 0x2029) return STRING_BROKEN;
+		j++; // skip the escaped character, whatever it is
+	}
+	return STRING_OPEN;
+}
+/** Redact every complete secret-named field to "name":"[REDACTED]", as the old global replace of the field pattern
+ *  did. A head whose value has no closing quote (open or broken) is not redacted here, and the search goes on from the
+ *  character after that head's first quote, which is where the old expression tried again. The replacement is built
+ *  by concatenation, so a "$" in a name is kept as it is (as "$1" kept it). */
+function redactSecretFields(t: string): string {
+	let out = "", pos = 0;
+	SECRET_FIELD_HEAD.lastIndex = 0;
+	for (let m: RegExpExecArray | null; (m = SECRET_FIELD_HEAD.exec(t)); ) {
+		const end = stringValueEnd(t, SECRET_FIELD_HEAD.lastIndex);
+		if (end < 0) { SECRET_FIELD_HEAD.lastIndex = m.index + 1; continue; }
+		out += t.slice(pos, m.index) + '"' + m[1] + '":"[REDACTED]"';
+		pos = SECRET_FIELD_HEAD.lastIndex = end + 1;
+	}
+	return out + t.slice(pos);
+}
+// A shape is a regular expression with its replacement, or a function that makes its own pass (F34: the secret field).
+const SHAPES: ([RegExp, string] | ((t: string) => string))[] = [
 	// (PEM private keys are redacted first, by redactPem() below: one pass, not a regular expression here.)
 	// OpenSSH / crypt password hashes: $1$ $5$ $6$ $y$ $2b$ $argon2…
 	[/\$(?:1|2[aby]?|5|6|y|gy|7|argon2(?:id|i|d)?)\$[^\s"',;\\]{8,}/g, "[REDACTED:hash]"],
 	// XO session cookie and bearer / basic auth headers.
 	[/authenticationToken=[^\s"';,\\]+/gi, "authenticationToken=[REDACTED]"],
 	[/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/g, "$1 [REDACTED]"],
-	// JSON fields whose NAME says secret: "password": "…", "xo_token": "…", "apiKey": "…".
-	// The name around the keyword is bounded ({0,80} each side, F05): unbounded, a long quoted name made of the keyword
-	// made this pattern quadratic (2 s for 128 KiB). A field whose name has more than 80 characters on one side of the
-	// keyword is no longer matched by THIS pattern (exact known values are still redacted).
-	// M4 (broker REVIEW2 N1): the value is written unrolled, "[^"\\]*(?:\\.[^"\\]*)*", matching the same strings as the
-	// old "(?:[^"\\]|\\.)*" (as agent/src/scrub.ts H27 does): the alternation took one backtrack entry per character, so
-	// one value of about 8 MiB overflowed V8's regexp stack and scrub() threw (RangeError) instead of redacting.
-	// Residual: the unrolled loop still takes entries per ESCAPE, so a value made almost wholly of escapes overflows
-	// from about 7 MiB (the old form: 16 MiB); ordinary values no longer overflow (checked to 32 MiB).
-	[/"([^"\\]{0,80}(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]{0,80})"\s*:\s*"[^"\\]*(?:\\.[^"\\]*)*"/gi, '"$1":"[REDACTED]"'],
+	// JSON fields whose NAME says secret: "password": "…", "xo_token": "…", "apiKey": "…" (see SECRET_FIELD_HEAD above).
+	// In this place of the order, as the regular expression it replaces (F34).
+	redactSecretFields,
 	// key=value / key: value in plain text (logs, script output).
 	// Upper-case env names with = or : (XO_AGENT_TOKEN=…, PASSWORD: …); lower-case names only with "=",
 	// because prose like "agent token: host connected" must not be mangled (over-redaction seen 2026-11-30).
@@ -214,9 +255,19 @@ export function scrubCut(text: string, keep: number, side: "head" | "tail", know
 }
 // REVIEW-1: in a head-cut piece, a secret-named JSON string still open at the end (its value runs past the cut, so the
 // field pattern above, which needs the closing quote, cannot match) is redacted to the end, as redactPem does for a key.
-// M4: its value loop is unrolled like the field pattern's, for the same reason (an 8 MiB open value overflowed).
-const OPEN_SECRET_FIELD_AT_END = /"([^"\\]{0,80}(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]{0,80})"\s*:\s*"[^"\\]*(?:\\.[^"\\]*)*$/i;
-/** `opt.head` is only for scrubCut(): the text was cut short at its end (see redactPem and OPEN_SECRET_FIELD_AT_END).
+// F34: this was the regular expression "<field head>[^"\\]*(?:\\.[^"\\]*)*$" (non-global), which overflowed on a value
+// of escapes like the field pattern; it now uses the same head and the hand walk (stringValueEnd). As before, the
+// first (leftmost) head whose value runs cleanly to the end of the text is redacted from that head to the end; a head
+// whose value closes, or breaks, is not, and the search goes on from the character after its first quote.
+function redactOpenSecretFieldAtEnd(t: string): string {
+	SECRET_FIELD_HEAD.lastIndex = 0;
+	for (let m: RegExpExecArray | null; (m = SECRET_FIELD_HEAD.exec(t)); ) {
+		if (stringValueEnd(t, SECRET_FIELD_HEAD.lastIndex) === STRING_OPEN) return t.slice(0, m.index) + '"' + m[1] + '":"[REDACTED]';
+		SECRET_FIELD_HEAD.lastIndex = m.index + 1;
+	}
+	return t;
+}
+/** `opt.head` is only for scrubCut(): the text was cut short at its end (see redactPem and redactOpenSecretFieldAtEnd).
  *  `opt.encoded` is only for responseText(): the text is a whole encoded JSON reply, whose strings deepScrub() has
  *  already scrubbed one by one. There the key SPAN rule (redactPem) is not run (F3): a span from a header in one field
  *  to an END marker in a later field removed the JSON between them and left a different object that still parsed
@@ -232,8 +283,8 @@ export function scrub(text: string, known: Known[] = KNOWN, opt: { head?: boolea
 		}
 	}
 	t = opt.encoded ? noKeyHeader(t) : redactPem(t, opt);
-	for (const [re, rep] of SHAPES) t = t.replace(re, rep);
-	if (opt.head) t = t.replace(OPEN_SECRET_FIELD_AT_END, '"$1":"[REDACTED]');
+	for (const s of SHAPES) t = typeof s === "function" ? s(t) : t.replace(s[0], s[1]);
+	if (opt.head) t = redactOpenSecretFieldAtEnd(t);
 	return t;
 }
 
@@ -1324,6 +1375,7 @@ async function selftest(): Promise<number> {
 		// M4 (broker REVIEW2 N1): the value loop of the secret-field pattern (SHAPES) and of OPEN_SECRET_FIELD_AT_END was
 		// "(?:[^"\\]|\\.)*", one regexp backtrack entry per character: one secret-named value of about 8 MiB (a guest's
 		// stderr, scrubbed whole for a tail cut) overflowed V8's regexp stack and scrub() threw, failing that hour's sweep.
+		// (F34: both values are now walked by hand, stringValueEnd; the open pattern is redactOpenSecretFieldAtEnd.)
 		const bigSecret = (mib: number) => {
 			const v = "a".repeat(mib * 1024 * 1024);
 			try {
@@ -1333,20 +1385,52 @@ async function selftest(): Promise<number> {
 		};
 		const bigRes = [8, 16].map((m) => m + " MiB " + bigSecret(m));
 		check("M4: an 8 MiB and a 16 MiB secret-named JSON value are redacted (closed, and open at a head cut) without a throw", bigRes.every((r) => r.endsWith(" redacted")), bigRes.join(", "));
-		// The unrolled value "[^"\\]*(?:\\.[^"\\]*)*" must match exactly the strings the old alternation matched: the old
-		// patterns are kept here as literals and both are run on small cases (escaped quotes and backslashes, an empty
-		// value, a raw and an escaped newline, a lone trailing backslash, unterminated values, adjacent fields).
+		// The value walk (F34; M4's unrolled "[^"\\]*(?:\\.[^"\\]*)*" before it) must match exactly the strings the old
+		// alternation matched: the old patterns are kept here as literals and both are run on small cases (escaped quotes
+		// and backslashes, an empty value, a raw and an escaped newline, a lone trailing backslash, unterminated values,
+		// adjacent fields).
 		const OLD_FIELD = /"([^"\\]{0,80}(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]{0,80})"\s*:\s*"(?:[^"\\]|\\.)*"/gi;
 		const OLD_OPEN = /"([^"\\]{0,80}(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|private[_-]?key|credential)[^"\\]{0,80})"\s*:\s*"(?:[^"\\]|\\.)*$/i;
-		const fieldRe = SHAPES.find(([re]) => re.source.includes("passphrase"))![0];
+		// F34: the value is now walked by hand (redactSecretFields, redactOpenSecretFieldAtEnd); the old expressions stay the reference.
 		const small = ['{"password":"a\\"b"}', '{"password":"a\\\\"}', '{"password":""}', '{"password":"a' + "\n" + 'b"}', '{"password":"a\\nb"}',
 			'{"password":"abc\\', '{"password":"abc', '{"password":"abc\\"', '{"password":"x","api_key":"y\\"z","n":1}', '{"password":"a\\"}, "user":"bob"}',
 			'{"message":"no secret","token":"t\\\\\\"x"}', '"secret": "spaced" , "token" :"v"', '{"passwd":"\\\\\\\\"}', '{"Private_Key":"k\\\\\\\\\\"q"} tail', '"token":"\\"', '"token":"\\\\'];
-		const diff = small.filter((c) => c.replace(OLD_FIELD, '"$1":"[REDACTED]"') !== c.replace(fieldRe, '"$1":"[REDACTED]"')
-			|| c.replace(OLD_OPEN, '"$1":"[REDACTED]') !== c.replace(OPEN_SECRET_FIELD_AT_END, '"$1":"[REDACTED]'));
-		const changed = small.filter((c) => c.replace(fieldRe, "#") !== c).length;
-		check("M4: the unrolled value patterns give the same result as the old ones on escaped and unterminated values", diff.length === 0 && changed >= 10 && fieldRe.source !== OLD_FIELD.source,
-			diff.length ? "differs on " + JSON.stringify(diff) : changed + " of " + small.length + " cases redacted by the field pattern, all the same as before");
+		const sameAsOld = (c: string) => c.replace(OLD_FIELD, '"$1":"[REDACTED]"') === redactSecretFields(c) && c.replace(OLD_OPEN, '"$1":"[REDACTED]') === redactOpenSecretFieldAtEnd(c);
+		const diff = small.filter((c) => !sameAsOld(c));
+		const changed = small.filter((c) => c.replace(OLD_FIELD, "#") !== c && redactSecretFields(c) !== c).length;
+		check("M4/F34: the hand-walked values give the same result as the old patterns on escaped and unterminated values", diff.length === 0 && changed >= 10,
+			diff.length ? "differs on " + JSON.stringify(diff) : changed + " of " + small.length + " cases redacted by the field shape, all the same as before");
+		// F34: the same comparison on generated texts made of the pieces the value walk cares about (quotes, backslashes,
+		// raw and escaped line terminators, colons, keyword names, names longer than the 80-character bound).
+		{
+			const pieces = ['"', "\\", '\\"', "\\\\", "\n", "\r", "\u2028", "\u2029", ":", " ", '":"', "token", "Pass" + "word", "api_key", "note", "a", "$1", "{", ",", "x".repeat(50)];
+			let seed = 34, gDiffs = 0, gFirst = "";
+			const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+			for (let i = 0; i < 20_000; i++) {
+				const c = Array.from({ length: 1 + rnd(16) }, () => pieces[rnd(pieces.length)]).join("");
+				if (!sameAsOld(c)) { gDiffs++; if (!gFirst) gFirst = JSON.stringify(c); }
+			}
+			check("F34: the hand-walked values give the same result as the old patterns on 20,000 generated texts", gDiffs === 0, gDiffs ? `${gDiffs} differ; first: ${gFirst}` : "");
+		}
+		// F34: M4's unrolled loop still took one regexp backtrack entry per ESCAPE, so a secret-named value made almost
+		// wholly of escapes overflowed from about 7 MiB, and a guest can write one into the monthly patch log (its failed
+		// units), which /v1/inventory (scrubCut), /v1/patch-status and /v1/log (send's two passes) scrub.
+		const escBig = (() => {
+			const head = '"pass' + 'word":"', v = "\\a".repeat(8 * 2 ** 20); // 8 Mi escapes, 16 MiB
+			// The 68 characters before the value are even on purpose: every head piece scrubCut tries then ends on a whole
+			// escape, so its window grows to the whole line (the path that overflowed). A piece ending on a lone backslash
+			// is not redacted as an open value (as at the patch base) and is returned at once.
+			const line = "    PATCH_FAILED web-01: failed units since the update: " + head + v + '"';
+			try {
+				const ok = scrub("{" + head + v + '"}', fakeKnown) === '{"password":"[REDACTED]"}'
+					&& scrub("{" + head + v, fakeKnown, { head: true }) === '{"password":"[REDACTED]'
+					&& scrub("{" + head + v, fakeKnown) === "{" + head + v // no closing quote and no cut: left as it is, as before
+					&& scrubCut(line, 200, "head", fakeKnown) === line.slice(0, line.indexOf(head)) + '"password":"[REDACTED]"'
+					&& !scrub(JSON.stringify(deepScrub({ latest_log_summary: [line] }, fakeKnown)), fakeKnown).includes("\\a");
+				return ok ? "redacted" : "NOT redacted";
+			} catch (e: any) { return "threw " + (e?.name ?? e); }
+		})();
+		check("F34: a secret-named value of 8 Mi escapes is redacted (closed, open at a head cut, through scrubCut and both passes of send) without a throw", escBig === "redacted", escBig);
 	}
 
 	{

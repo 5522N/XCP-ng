@@ -72,6 +72,27 @@ check("F05: the linear patterns redact exactly what the old ones did (20000 gene
 	check("H27: ... also with escaped quotes all through the value", esc === '{"password":"[REDACTED]"}', esc.slice(0, 120));
 }
 
+// F34: the unrolled value loop still took one regexp backtrack entry per ESCAPE, so a secret-named value made almost
+// wholly of escapes overflowed from about 7 MiB (the patching duty passes a failed-unit reason from the monthly patch log
+// through feedText, raw). The value is now walked by hand: redacted when it closes, left alone (as before) when it does not.
+{
+	const name = '"pass' + 'word":"', v = "\\a".repeat(8 * 2 ** 20); // 8 Mi escapes, 16 MiB
+	let closed: string, open: string;
+	try { closed = scrubShapes(`{${name}${v}"}`); } catch (e: any) { closed = "threw " + e?.message; }
+	try { open = scrubShapes(`last run failed on: web-01 (${name}${v}`); } catch (e: any) { open = "threw " + e?.message; }
+	check("F34: a secret-named value of 8 Mi escapes is redacted, not a thrown RangeError", closed === '{"password":"[REDACTED]"}', closed.slice(0, 120));
+	check("F34: ... and one with no closing quote is left as it was, not a thrown RangeError", open === `last run failed on: web-01 (${name}${v}`, open.slice(0, 120));
+	// The same values as the old expressions, on generated texts made of the pieces the value walk cares about (quotes,
+	// backslashes, raw and escaped line terminators, colons, keyword names).
+	const wPieces = ['"', "\\", '\\"', "\\\\", "\n", "\r", "\u2028", "\u2029", ":", " ", '":"', "token", "Pass" + "word", "api_key", "note", "a", "$1", "{", ","];
+	let wDiffs = 0, wFirst = "";
+	for (let i = 0; i < 20000; i++) {
+		const s = Array.from({ length: 1 + rnd(16) }, () => wPieces[rnd(wPieces.length)]).join("");
+		if (scrubShapes(s) !== oldScrub(s)) { wDiffs++; if (!wFirst) wFirst = JSON.stringify({ s, new: scrubShapes(s), old: oldScrub(s) }); }
+	}
+	check("F34: the hand-walked value redacts exactly what the old pattern did (20000 generated texts with escapes and line terminators)", wDiffs === 0, `${wDiffs} differ; first: ${wFirst}`);
+}
+
 // H01 (F03, second wave): the multi-line form for the triage report (main.ts writes it to the Watch feed). Every C0
 // control but LF, DEL and C1 become a visible "\xNN"; CR LF and a lone CR become LF, so the report keeps its lines.
 {
