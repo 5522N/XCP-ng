@@ -21,6 +21,18 @@ SITE_HOST_NAME=host-01
 SITE_DOM0=192.0.2.7
 # The Xen Orchestra VM ("xo").
 SITE_XO=192.0.2.8
+# The pin of xo's TLS public key (since 2026-12-02). Only scripts/xo-api.sh reads it, and it REFUSES to call XO
+# without a valid one (the broker's XO reads and actions, host-health.sh and the patch runs all go through it),
+# because each call carries the agent's XO admin token. Form: sha256//<base64 of the SHA-256 of the DER public key>
+# (43 characters and "="); while a key is being replaced, give both joined by ";". Take it from the certificate
+# FILE on the xo VM, read over SSH (whose host key is already checked), never from a TLS connection across the
+# LAN, which is the very thing the pin guards against:
+#   ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 xoadmin@<SITE_XO> sudo cat /etc/xo-server/certs/cert.pem |
+#     openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl enc -base64
+# and write "sha256//" before the result. Take it again whenever XO's key changes (a real certificate, or XO making
+# a new self-signed one): until then every XO call fails, saying the key does not match. The value below is a
+# placeholder of the right shape that matches no key.
+SITE_XO_PINNEDPUBKEY=sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 # The server's out-of-band controller (HPE iLO).
 SITE_ILO=192.0.2.3
 # agent-gw's address on the LAN: the sandbox egress gateway and the restricted `jump` user.
