@@ -144,6 +144,39 @@ export async function guardSelftest(check: (name: string, ok: boolean, detail?: 
 		const fx = g.status().findings;
 		check("guard loop: a flooding non-sandbox VM in act scope is paused", contained.includes("lan-vm"));
 		check("guard loop: xo is never contained, only alerted", !contained.includes("xo") && fx.some((f: any) => f.vm === "xo" && /alert only/.test(String(f.action))));
+		// F6: agent-gw flooding (a sandbox can make it send that much: allow-listed downloads it forwards, echo replies
+		// to its own address). With "others" in act it is only alerted, never paused, while another flooding VM in the
+		// same run still is; it gives the agent no policy route to pause it; in observe mode its flood is no would-act
+		// finding for "others". A VM tagged sandbox gains nothing by carrying the name agent-gw (gwTags below).
+		const UG = "aaaaaaaa-0000-0000-0000-0000000000a4";
+		const plainDom0 = deps.dom0;
+		let gwTags = "";
+		// The usual dom0 reply plus agent-gw: its inventory line, and its domain, xentop row and vif in each sample
+		// (sending at the same rate as the other VMs, read from tx at call time).
+		deps.dom0 = async (s: string) => {
+			const base = await plainDom0(s);
+			return s.includes("vm-list") ? `${base}\nVM|${UG}|${gwTags}|agent-gw`
+				: base.replace("SR|", `DOM|agent-gw 5 1024 1 -b---- 10.0 ${UG} -\nTOP|agent-gw --b--- 10 0 0 0 0 0 1 0 0 0 1 0 0 0 0 0 0\nNET|vif5.0|${tx}\nSR|`);
+		};
+		const flood = async () => { g = createGuard(deps); for (let i = 0; i < 6; i++) { tx = i * 30 * 80 * 2 ** 20; now = (T0 + 30) * 1000 + i * 30_000; await g.tick(); } };
+		rmSync(join(dir, "guard-state.json")); contained = [];
+		cfg({ sandboxes: "act", others: "act", act_from: {} });
+		await flood();
+		const fgA = g.status().findings as any[];
+		check("guard loop: agent-gw flooding in act scope is only alerted, never paused, while another flooding VM is (F6)",
+			!contained.includes("agent-gw") && contained.includes("lan-vm") && fgA.some((f) => f.vm === "agent-gw" && f.rule === "G2" && f.mode === "alert" && /alert only/.test(String(f.action))), JSON.stringify({ contained, fgA }));
+		check("guard loop: agent-gw's flood finding is no evidence for the agent to pause it by policy", g.activeFinding(UG) === undefined);
+		rmSync(join(dir, "guard-state.json")); contained = [];
+		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
+		await flood();
+		const fgO = g.status().findings as any[];
+		check("guard loop: in observe mode agent-gw's flood is no would-act finding for 'others' (only lan-vm's is)",
+			contained.length === 0 && (g.status().would_act as any).others === 1 && fgO.some((f) => f.vm === "agent-gw" && f.mode === "alert") && fgO.some((f) => f.vm === "lan-vm" && f.mode === "observe"), JSON.stringify({ wa: g.status().would_act, fgO }));
+		rmSync(join(dir, "guard-state.json")); contained = []; gwTags = "sandbox,owner:alpha";
+		cfg({ sandboxes: "act", others: "observe", act_from: {} });
+		await flood();
+		check("guard loop: a VM tagged sandbox and called agent-gw is still paused in the sandboxes scope", contained.includes("agent-gw"), JSON.stringify(contained));
+		deps.dom0 = plainDom0; gwTags = ""; tx = 0;
 		// Busy (backup running): no G2 at all.
 		rmSync(join(dir, "guard-state.json")); contained = []; busy = { all: true, vms: [] };
 		g = createGuard(deps);

@@ -14,7 +14,8 @@
 // Modes (guard.json in the state directory, edited only on the Mac by scripts/guard-ctl.sh; there is no HTTP
 // route to change it, so neither the agent nor the model can): per scope, "observe" (report what it WOULD do) or
 // "act" (pause the VM through scripts/vm-contain.sh at once). Scopes: "sandboxes" (VMs tagged sandbox) and
-// "others" (every other VM, G2/G3 only, owner's decision 2026-11-30). The xo VM is never contained by the guard.
+// "others" (every other VM, G2/G3 only, owner's decision 2026-11-30). The xo VM is never contained by the guard;
+// agent-gw is never contained for a flood (G2): what it sends is mostly what the sandboxes make it forward or answer.
 // From the act_from date of a scope, the guard switches that scope to act by itself ONLY if the observe period
 // produced no would-act findings for it AND the guard really observed that scope for 24 h of successful ticks
 // (state "observed"; a lost state file starts again); otherwise it stays in observe and says so (once a day).
@@ -400,6 +401,14 @@ export function createGuard(d: GuardDeps) {
 		if (!v) return { mode: "alert", why: "VM not in the inventory" };
 		if (v.name === "xo") return { mode: "alert", why: "xo is never contained by the guard" };
 		if (v.tags.includes("sandbox")) return { mode: c.sandboxes };
+		// F6: agent-gw's G2 counter (its dom0 vif rx bytes, summed over every NIC) holds what it FORWARDS to the
+		// sandboxes and what it ANSWERS them: allow-listed downloads, echo replies, DNS answers. A sandbox can drive
+		// that past the threshold itself (it sends little: requests and ACKs), and pausing the gateway of every owner
+		// network would cut off every owner's sandboxes (DHCP, DNS, egress, the agent's jump host) and the guard's own
+		// G1/G5 source until the owner releases it. So a flood on agent-gw is reported, never contained; the owner
+		// can still stop it by hand (scripts/vm-contain.sh). G3 (storage) still follows the "others" scope.
+		// Checked AFTER the sandbox line so that a VM tagged sandbox can never borrow the exemption by its name.
+		if (v.name === "agent-gw" && rule === "G2") return { mode: "alert", why: "agent-gw forwards and answers the sandboxes' traffic, so a flood on it is never contained by the guard" };
 		if (rule === "G2" || rule === "G3") return { mode: c.others };
 		return { mode: "alert", why: `${rule} contains sandboxes only` };
 	}
