@@ -11,6 +11,9 @@
 //     is the guest's own log line (scrubbed) and the verdict, so the model cannot put words in the feed.
 //   - Guest log text can try to steer a judge (a line saying "this is routine"). So the journal's own priority sets a
 //     floor that no verdict can lower: emerg, alert and crit lines are always reported, without asking the model.
+//   - F35: one guest's text must not steer the verdicts for ANOTHER guest's lines. Each judge prompt holds the lines of
+//     one VM only (ollamaJudge), and a verdict is cached per VM (runSweep's cacheKey), so a line written on one guest
+//     (by `logger`, or a client's bad banner in sshd's log) can at worst steer the verdicts for that guest's own lines.
 //   - A judge that fails (Ollama down, timeout, a reply that is not the expected shape) gives "unjudged", never
 //     "routine": those lines are reported as unjudged and the duty shows not-ok. Unjudged verdicts are never cached.
 //   - Findings start as Watch-feed INFO (observe mode): no notification, and triage does not investigate them. The
@@ -31,7 +34,8 @@ export type JudgeFn = (groups: Group[]) => Promise<Judged[]>;
 export type SweepState = {
 	/** line keys already seen (the 65-minute windows overlap by 5 minutes), key -> line time */
 	seen: Record<string, string>;
-	/** verdict cache: hash(model, prompt version, unit, template) -> [verdict, last used ISO time] */
+	/** verdict cache: hash(model, prompt version, vm, unit, template) -> [verdict, last used ISO time]. The VM is part of
+	 *  the key (F35): a verdict made from one guest's prompt is never reused for another guest's lines. */
 	verdicts: Record<string, [Verdict, string]>;
 	/** when each (vm, unit, template) was last reported, so a repeating message is reported once a day */
 	reported: Record<string, string>;
@@ -135,14 +139,23 @@ export const JUDGE_QUESTION = [
 
 /** The local model as the judge: Ollama's native chat API with a JSON schema (structured output), thinking off,
  *  temperature 0. Returns one verdict per group, or "unjudged" for all of a batch when the call fails or the reply is
- *  not exactly the expected shape (every id present, only the three allowed values). */
+ *  not exactly the expected shape (every id present, only the three allowed values).
+ *  F35: a batch never mixes VMs. The groups are split by VM first (in the order each VM first appears), then into
+ *  batches of JUDGE_BATCH, so text written on one guest can never sit in the same prompt as another guest's lines.
+ *  The verdicts are written back by each group's position in `groups` (JudgeFn's contract is index-aligned), whatever
+ *  order the VMs' groups came in. */
 export function ollamaJudge(opts: { ollamaUrl: string; model: string; timeoutMs?: number; fetchFn?: typeof fetch; log?: (m: string) => void }): JudgeFn {
 	const base = opts.ollamaUrl.replace(/\/v1\/?$/, "");
 	const f = opts.fetchFn ?? fetch;
 	return async (groups) => {
-		const out: Judged[] = [];
-		for (let i = 0; i < groups.length; i += JUDGE_BATCH) {
-			const batch = groups.slice(i, i + JUDGE_BATCH);
+		// Unjudged until a judge call for the group's own VM answers.
+		const out: Judged[] = groups.map(() => "unjudged");
+		// Positions in `groups`, per VM (a Map keeps the order in which the VMs first appear).
+		const byVm = new Map<string, number[]>();
+		groups.forEach((g, idx) => { const list = byVm.get(g.vm); if (list) list.push(idx); else byVm.set(g.vm, [idx]); });
+		for (const idxs of byVm.values()) for (let i = 0; i < idxs.length; i += JUDGE_BATCH) {
+			const at = idxs.slice(i, i + JUDGE_BATCH);
+			const batch = at.map((idx) => groups[idx]);
 			const ids = batch.map((_, j) => `L${String(j).padStart(2, "0")}`);
 			const state = batch.map((g, j) => `${ids[j]}| [${g.unit || "?"}] ${g.example} (x${g.count})`).join("\n");
 			const schema = { type: "object", properties: Object.fromEntries(ids.map((id) => [id, { type: "string", enum: ["routine", "watch", "act"] }])), required: ids };
@@ -161,7 +174,7 @@ export function ollamaJudge(opts: { ollamaUrl: string; model: string; timeoutMs?
 			} catch (e: any) {
 				opts.log?.(`log sweep: judge failed for ${batch.length} message kind(s): ${String(e?.message ?? e).slice(0, 160)}`);
 			}
-			out.push(...verdicts);
+			at.forEach((idx, j) => { out[idx] = verdicts[j]; });
 		}
 		return out;
 	};
@@ -184,8 +197,13 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	const { groups, seenNow } = groupLines(sweep, prev?.seen ?? {});
 	st.seen = seenNow; // only the current window: the next window overlaps it by five minutes at most
 
-	// Verdicts: cached ones reused; the rest asked in one go (critical lines are never asked: decide() reports them).
-	const cacheKey = (g: Group) => h(`${opts.model}|${PROMPT_VERSION}|${g.unit}|${g.template}`);
+	// Verdicts: cached ones reused; the rest asked in one judge call (which asks one VM per prompt; critical lines are
+	// never asked: decide() reports them).
+	// F35: the VM is in the key, so a verdict a guest's own text may have steered is never reused for another guest's
+	// lines of the same kind (a guest can write any unit and template with `logger -t <unit>`). The parts are joined as
+	// JSON, not with "|": unit and template come from the guest and can hold "|", which could make two different tuples
+	// one key; the new form also never equals a key from before this change, so verdicts cached before it are not reused.
+	const cacheKey = (g: Group) => h(JSON.stringify([opts.model, PROMPT_VERSION, g.vm, g.unit, g.template]));
 	const verdictOf = new Map<Group, Judged>();
 	const ask: Group[] = [];
 	for (const g of groups) {
