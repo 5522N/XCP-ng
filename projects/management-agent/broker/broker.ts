@@ -829,8 +829,20 @@ async function logmd(text: string) {
 	const { day, input } = logmdEntry(text);
 	await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), join(PROJECT, "LOG.md"), day], { input });
 }
+/** Read a POST route's JSON body of at most 64,000 characters. Past the limit the data listener is removed, so the rest of
+ *  the body is dropped instead of concatenated, and the promise rejects with a 413 marked `close`: startServer's catch then
+ *  answers 413 with "connection: close" and tears the request down once the answer is written (CWE-770, security scan
+ *  2026-12-02; the same shape as the agent's readBody, H02/E064). The listener used to go on appending after the 413 for as
+ *  long as a keep-alive client kept sending, so one token holder could grow the broker's memory without bound and end the
+ *  process, and with it the guard and the autopilot. */
 const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) => {
-	let s = ""; req.on("data", (c) => { s += c; if (s.length > 64_000) reject(new VerbError(413, "body too large")); });
+	let s = "";
+	const onData = (c: any) => {
+		s += c;
+		if (s.length > 64_000) { req.removeListener("data", onData); s = ""; reject(Object.assign(new VerbError(413, "body too large"), { close: true })); }
+	};
+	req.on("data", onData);
+	// A no-op after an overflow (the promise has settled); otherwise the whole body, parsed.
 	req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new VerbError(400, "body is not JSON")); } });
 });
 // Plans (the write path, PHASE5.md and plans.ts). Created in main / the self-test, never at import,
@@ -1194,7 +1206,13 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			// A response whose headers are already out cannot carry an error body: send() would throw
 			// ERR_HTTP_HEADERS_SENT inside this catch. End that one connection instead (F02).
 			if (res.headersSent) res.destroy();
-			else send(res, status, { error: e instanceof VerbError || e instanceof WebAuthnError ? e.message : "internal error" });
+			else {
+				// An oversize body (readBody, CWE-770): ask the client to close, and destroy the request once the answer is
+				// out, so the rest of the body is not read at all. Destroying before the answer would reset the connection
+				// instead of answering 413.
+				if (e?.close === true) { res.setHeader("connection", "close"); res.once("finish", () => req.destroy()); }
+				send(res, status, { error: e instanceof VerbError || e instanceof WebAuthnError ? e.message : "internal error" });
+			}
 			if (!(e instanceof VerbError || e instanceof WebAuthnError)) console.error(scrub(String(e?.stack ?? e)));
 		} finally {
 			// One line per request; the path is scrubbed too, and query strings are dropped. A target that could not be
@@ -1537,6 +1555,28 @@ async function selftest(): Promise<number> {
 		const clash = await startServer(token, sp).then((s) => { s.close(); return "started"; }, (e: any) => `refused: ${e?.code ?? e}`);
 		check("E096: starting on a port in use rejects the start (no uncaught server error)", clash.startsWith("refused"), clash);
 		scratch.close();
+	}
+	{
+		// CWE-770 (security scan 2026-12-02): a POST body over the 64,000-character limit was answered 413 while readBody's
+		// data listener stayed attached, so a keep-alive client could go on sending and the broker went on concatenating
+		// (memory without bound, then a throw outside any handler that ends the process). Now the 413 carries
+		// "connection: close" and the broker ends the connection itself. The client declares a far longer body, sends one
+		// character past the limit and then nothing more: the unfixed broker waited for the rest (the timer fires); the
+		// fixed one answers and closes. Every byte sent has been read when the broker closes, so no reset can race the
+		// answer. The route (test-options, on the scratch passkey store) is not reached either way.
+		const over = await new Promise<{ text: string; closed: boolean }>((resolve) => {
+			const s = connect({ host: "127.0.0.1", port });
+			let buf = "", settled = false;
+			const timer = setTimeout(() => done(false), 5_000);
+			const done = (closed: boolean) => { if (settled) return; settled = true; clearTimeout(timer); s.destroy(); resolve({ text: buf, closed }); };
+			s.on("data", (c) => { buf += c; }); s.on("close", () => done(true)); s.on("error", () => done(true));
+			s.write(`POST /v1/webauthn/test-options HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n\r\n`);
+			s.write("a".repeat(64_001));
+		});
+		check("CWE-770: a POST body over the limit is answered 413 with connection: close, and the broker ends the connection itself",
+			/^HTTP\/1\.1 413 /.test(over.text) && /\r\nconnection: close\r\n/i.test(over.text) && over.closed,
+			`${over.text.split("\r\n")[0] || "no response"}, ${over.closed ? "closed by the broker" : "still open after 5 s"}`);
+		check("CWE-770: the broker keeps serving after an oversize body", (await get("/v1/ping")).status === 200);
 	}
 	server.close();
 
