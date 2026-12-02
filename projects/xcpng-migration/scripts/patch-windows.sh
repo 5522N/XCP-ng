@@ -21,16 +21,39 @@
 #   6. checks: search finds 0, no reboot pending, sshd running, Arc "Connected" if installed; then the
 #      snapshot is deleted (kept on any failure).
 # Output: last line PATCH_OK <vm> … or PATCH_FAILED <vm>: <reason> (same contract as patch-linux.sh).
+#
+# Time limits (security finding F15, 2026-12-02), as in patch-linux.sh: the run holds patch.lock while it lives, and an
+# Administrator on the guest could keep an SSH command open for ever (a shell that never exits while sshd answers the
+# keep-alives). Now every guest command has its own limit and every loop a fixed number of rounds, so the script always
+# ends; no step had its old allowance cut (the Windows Update wait keeps its 360 rounds of 30 s):
+#   T_SHORT 300 s  one PowerShell command over SSH (build, boot time, Arc status, folder, task registration);
+#   T_COPY  600 s  the scp of wu-run.ps1;
+#   T_PROBE  30 s  one poll inside a wait loop (the result file, the boot time after a reboot); a cut poll is a retry;
+#   XO calls keep xo-api.sh's own limits (300 s, 3600 s for the snapshot and the clean reboot).
+# A command stopped by its limit exits 142 (perl's alarm); it is noted, and any such stop ends the run with PATCH_FAILED
+# (before the snapshot when nothing has changed; snapshot KEPT after it). The script then exits, ending its hold on
+# patch.lock, and patch-monthly.sh goes on with the next VM. Worst case for one VM: `patch-windows.sh --budget` (about
+# 25 h, nearly all of it the three Windows Update waits running every poll into its limit; see budget()).
+# The limits can be lowered for the stubbed test (PATCH_T_SHORT, PATCH_T_COPY, PATCH_T_PROBE).
 set -u
 here=${0:A:h}
+T_SHORT=${PATCH_T_SHORT:-300} T_COPY=${PATCH_T_COPY:-600} T_PROBE=${PATCH_T_PROBE:-30}
+for t in $T_SHORT $T_COPY $T_PROBE; do [[ $t == <1-> ]] || { print -r -- "patch-windows.sh: a PATCH_T_* limit is not a whole number of seconds"; exit 2; }; done
+# budget: the most seconds one run can take when every step uses its whole limit: 12 quick commands (identity, build,
+# boot time, Arc, folder, three task registrations, sshd, Arc, task removal, build), the copy, three Windows Update waits
+# of 360 polls each after 30 s, two reboots (XO's 3600 s, 60 polls after 10 s, the 300 s settle, 60 more polls and
+# 10 s pauses), and three more XO calls (list 300, snapshot 3600, snapshot delete 300). Checked by patch-scripts-test.sh.
+budget() { print -r -- $(( 12 * T_SHORT + T_COPY + 3 * 360 * (30 + T_PROBE) + 2 * (3600 + 60 * (10 + T_PROBE) + 300 + 60 * (T_PROBE + 10)) + 300 + 3600 + 300 )); }
+[[ ${1-} == --budget ]] && { budget; exit 0; }
 vmname=${1:?usage: patch-windows.sh <vm-name> [--keep-snapshot] [--unattended] [--expect-uuid=<uuid>]}; shift
 # Every option is checked, as in patch-linux.sh: a mistyped one used to be ignored, so the run went ahead and deleted
 # the snapshot that was meant to be kept (review item E122).
 keep=0 unattended=0 expect=
 for a in "$@"; do case $a in --keep-snapshot) keep=1 ;; --unattended) unattended=1 ;; --expect-uuid=*) expect=${a#*=} ;; *) print -r -- "unknown option $a"; exit 2 ;; esac; done
 K=~/.ssh/vmh000_xcpng_ed25519
-log() { echo "$(date +%T) $vmname: $*"; }
-die() { echo "PATCH_FAILED $vmname: $*"; exit 1; }
+# print -r, never echo: the text can hold guest output, and echo would turn a literal "\n" into a line break (F20).
+log() { print -r -- "$(date +%T) $vmname: $*"; }
+die() { print -r -- "PATCH_FAILED $vmname: $*"; exit 1; }
 xo() { zsh $here/xo-api.sh "$@"; }
 
 # All VMs are listed and the name is matched by jq alone (as in patch-linux.sh; review item E117): a raw name in the
@@ -57,12 +80,28 @@ W=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=10 -o ServerAliveInt
 # PS <script>: run a PowerShell script on the guest (sent on stdin) and print its output without carriage returns.
 # Its exit status is ssh's own (255 = no connection, otherwise PowerShell's exit code). It used to pipe into tr, whose
 # status (always 0) hid an unreachable guest: the run went on to take a snapshot and left it behind (review item E123).
-PS() { local o; o=$($W 'powershell -NoProfile -NonInteractive -Command -' <<< "$1") || return; print -r -- "${o//$'\r'/}"; }
+# F15: each call is stopped after its limit (perl's alarm survives the exec and ends ssh itself: exit 142). PSX <seconds>
+# <script> notes a stop in $tmark (it then fails the run); PS uses T_SHORT; PP is a poll inside a wait loop (T_PROBE,
+# not noted: a cut poll is only a retry).
+tmark=$(mktemp "${TMPDIR:-/tmp}/patch-windows-limits.XXXXXX") || die "could not create a temporary file"
+trap 'command rm -f -- $tmark' EXIT
+PSX() {
+  local n=$1 o rc
+  o=$(perl -e 'alarm shift; exec @ARGV' $n $W 'powershell -NoProfile -NonInteractive -Command -' <<< "$2"); rc=$?
+  if (( rc == 142 )); then print -r -- "$n" >> $tmark; print -u2 -r -- "$(date +%T) $vmname: a guest command was stopped by its time limit ($n s)"; fi
+  (( rc == 0 )) || return $rc
+  print -r -- "${o//$'\r'/}"
+}
+PS() { PSX $T_SHORT "$1"; }
+PP() { local o; o=$(perl -e 'alarm shift; exec @ARGV' $T_PROBE $W 'powershell -NoProfile -NonInteractive -Command -' <<< "$1") || return; print -r -- "${o//$'\r'/}"; }
+# limit_hit <what>: stop with PATCH_FAILED when any guest command so far was stopped by its time limit.
+limit_hit() { [[ -s $tmark ]] && die "a guest command did not finish within its time limit ($(sort -un $tmark | tr '\n' ' ' | sed 's/ $//') s) $1"; return 0; }
 
 build()  { PS '$k = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion"; "$($k.CurrentBuild).$($k.UBR)"'; }
 booted() { PS '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("s")'; }
+boot_poll() { PP '(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToString("s")'; }   # inside the reboot waits
 arc()    { PS '$a = "$env:ProgramFiles\AzureConnectedMachineAgent\azcmagent.exe"; if (Test-Path $a) { (& $a show | Select-String "Agent Status") -replace ".*:\s*", "" } else { "none" }'; }
-# Run wu-run.ps1 through the SYSTEM task and wait (up to 3 h) for its result file.
+# Run wu-run.ps1 through the SYSTEM task and wait (360 polls, 30 s apart: about 3 h) for its result file.
 wu() {   # $1 = "" or "-SearchOnly"
   PS "Unregister-ScheduledTask -TaskName vmh000-wu -Confirm:\$false -ErrorAction SilentlyContinue
       Remove-Item C:\\Windows\\vmh000\\wu-result.json -ErrorAction SilentlyContinue
@@ -72,7 +111,7 @@ wu() {   # $1 = "" or "-SearchOnly"
   local i r
   for i in {1..360}; do
     sleep 30
-    r=$(PS 'Get-Content C:\Windows\vmh000\wu-result.json -ErrorAction SilentlyContinue') 2>/dev/null
+    r=$(PP 'Get-Content C:\Windows\vmh000\wu-result.json -ErrorAction SilentlyContinue') 2>/dev/null
     [[ -n $r ]] && { print -r -- $r; return 0; }
   done
   return 1
@@ -105,6 +144,7 @@ gu=${(L)gu//[[:space:]]/}
 b0=$(build) && [[ -n $b0 ]] || die "SSH to Administrator@$ip failed"
 boot0=$(booted) && [[ -n $boot0 ]] || die "could not read the last boot time over SSH"
 arc0=$(arc)
+limit_hit "before the update (nothing was changed)"   # F15: every read so far answered within its limit
 log "before: build $b0, booted $boot0, Arc $arc0"
 
 snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "{\"name_label\":\"pre-patch $(date +%F)\"}" |
@@ -122,11 +162,12 @@ log "snapshot $snapid"
 # folder that already exists: only an administrator could have made it. The old C:\ProgramData\vmh000 on each guest is
 # left alone (nothing runs from it any more; remove it by hand if wanted).
 PS 'New-Item -ItemType Directory -Force C:\Windows\vmh000 | Out-Null' >/dev/null || die "could not create the folder C:/Windows/vmh000 (snapshot $snapid kept)"
-scp -q -o BatchMode=yes -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/Windows/vmh000/wu-run.ps1" || die "copy wu-run.ps1 failed (snapshot $snapid kept)"
+perl -e 'alarm shift; exec @ARGV' $T_COPY scp -q -o BatchMode=yes -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $here/../win/wu-run.ps1 "Administrator@$ip:C:/Windows/vmh000/wu-run.ps1" ||
+  { rc=$?; (( rc == 142 )) && die "copy wu-run.ps1 did not finish within $T_COPY s (snapshot $snapid kept)"; die "copy wu-run.ps1 failed (snapshot $snapid kept)"; }
 
 reboots=0
 for pass in 1 2; do
-  res=$(wu "") || { (( $? == 2 )) && die "install pass $pass: could not register or start the Windows Update task (snapshot $snapid kept)"
+  res=$(wu "") || { (( $? == 2 )) && { limit_hit "(registering the update task; snapshot $snapid kept)"; die "install pass $pass: could not register or start the Windows Update task (snapshot $snapid kept)"; }
                     die "install pass $pass gave no result within 3 h (snapshot $snapid kept)"; }
   log "pass $pass: $(jq -r '"found \(.found), download \(.download // "-"), install \(.install // "-"), reboot \(.rebootRequired), pending \(.pendingReboot)"' <<< $res)"
   jq -r '.titles[]? // empty' <<< $res | sed 's/^/    /'
@@ -135,11 +176,11 @@ for pass in 1 2; do
   if [[ $(jq -r '.rebootRequired or .pendingReboot' <<< $res) == true ]]; then
     xo "vms/$uuid/actions/clean_reboot?sync=true" -X POST -o /dev/null || die "clean_reboot failed (snapshot $snapid kept)"
     reboots=$((reboots+1))
-    for i in {1..60}; do sleep 10; nb=$(booted 2>/dev/null) && [[ -n $nb && $nb != $boot0 ]] && break; nb=; done
+    for i in {1..60}; do sleep 10; nb=$(boot_poll 2>/dev/null) && [[ -n $nb && $nb != $boot0 ]] && break; nb=; done
     [[ -n $nb ]] || die "no SSH after reboot within 10 min (snapshot $snapid kept)"
     log "rebooted (boot $nb); waiting 5 min for any restart Windows does by itself"
     sleep 300
-    for i in {1..60}; do nb2=$(booted 2>/dev/null) && [[ -n $nb2 ]] && break; nb2=; sleep 10; done
+    for i in {1..60}; do nb2=$(boot_poll 2>/dev/null) && [[ -n $nb2 ]] && break; nb2=; sleep 10; done
     # No answer for the whole settle wait: stop here. Going on would set boot0 to nothing, so any later boot time would
     # pass for a "new boot" in pass 2 (review item E124).
     [[ -n $nb2 ]] || die "no SSH after the settle wait (snapshot $snapid kept)"
@@ -149,7 +190,7 @@ for pass in 1 2; do
   [[ $(jq -r .found <<< $res) == 0 ]] && break
 done
 
-res=$(wu "-SearchOnly") || { (( $? == 2 )) && die "search pass: could not register or start the Windows Update task (snapshot $snapid kept)"
+res=$(wu "-SearchOnly") || { (( $? == 2 )) && { limit_hit "(registering the search task; snapshot $snapid kept)"; die "search pass: could not register or start the Windows Update task (snapshot $snapid kept)"; }
                             die "search pass gave no result (snapshot $snapid kept)"; }
 fails=()
 [[ $(jq -r .found <<< $res) == 0 ]] || fails+="still missing: $(jq -r '.titles | join("; ")' <<< $res)"
@@ -159,7 +200,8 @@ arc1=$(arc); [[ $arc0 == none || $arc1 == Connected ]] || fails+="Azure Arc agen
 PS 'Unregister-ScheduledTask -TaskName vmh000-wu -Confirm:$false -ErrorAction SilentlyContinue' >/dev/null
 b1=$(build)
 log "after: build $b1, reboots $reboots, Arc $arc1"
+[[ -s $tmark ]] && fails+="a guest command did not finish within its time limit ($(sort -un $tmark | tr '\n' ' ' | sed 's/ $//') s)"   # F15
 (( ${#fails} == 0 )) || die "${(j:; :)fails} (snapshot $snapid kept)"
 if (( keep )); then log "snapshot kept on request: $snapid"
 else xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && log "snapshot deleted" || log "WARNING: could not delete snapshot $snapid"; fi
-echo "PATCH_OK $vmname $uuid build $b1"
+print -r -- "PATCH_OK $vmname $uuid build $b1"
