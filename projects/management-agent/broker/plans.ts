@@ -20,6 +20,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readd
 import { join } from "node:path";
 import { unattendedPatchRefusal } from "./autopilot.ts";
 import { checkSetup, describeSetup, EXEC_TIMEOUT_MIN, SETUP_DISTROS } from "./guestops.ts";
+import { WINDOW_MAX_VMS, WINDOW_MIN, type Delegations } from "./delegations.ts";
 
 export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
 export type Plan = {
@@ -53,6 +54,10 @@ type Deps = {
 	site: { lanPrefix: string; reserved: string[] };
 	/** The shell that runs job wrappers (default /bin/zsh). Only the self-test changes it, to make a spawn fail (E030). */
 	jobShell?: string;
+	/** Phase 10 stage 3: delegated windows (delegations.ts). Without it vm_delegate is refused and no window applies. */
+	delegations?: Delegations;
+	/** The Xen Orchestra VM's address (site.conf): xo can never be put in a window. */
+	xoAddr?: string;
 };
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
@@ -428,6 +433,31 @@ export function createPlans(d: Deps) {
 				return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, as: asRoot ? "root" : "ops", cwd, timeout_min: tmin, command },
 					summary: `Run a shell command on ${vm.name} AS ${asRoot ? "ROOT" : "ops (ops has passwordless sudo: treat it as root)"} in ${cwd} (limit ${tmin} min; snapshot first, deleted only if it exits 0): ${shown}` };
 			}
+			case "vm_delegate": {
+				// Phase 10 stage 3: a delegated window (delegations.ts). Always the owner's Touch ID; never xo; one named
+				// conversation (never triage, watch or ops: ops reads every owner's sandbox output, which must not steer
+				// commands approved by policy, the F16 rule); 1-10 running agent-built VMs that are not sandboxes.
+				if (!d.delegations) throw new d.VerbError(501, "delegated windows are not enabled in this broker");
+				const conv = String(a?.conversation ?? "");
+				if (!OWNER_RE.test(conv)) throw bad("conversation: the name of the ONE conversation that may use the window (lower-case letters, digits, dashes)");
+				if (RESERVED_OWNERS.has(conv) || conv === ADMIN_OWNER) throw new d.VerbError(403, `${conv} cannot hold a window: name a dedicated conversation (triage and watch are the agent's own; ops reads every sandbox's output)`);
+				const names = Array.isArray(a?.vms) ? [...new Set(a.vms.map((x: unknown) => String(x ?? "")))] as string[] : [];
+				if (!names.length || names.length > WINDOW_MAX_VMS) throw bad(`vms: 1-${WINDOW_MAX_VMS} VM names`);
+				const vms: { name: string; uuid: string }[] = [];
+				for (const n of names) {
+					const vm = notContained(await vmOf(n, "Running"));
+					const tags: string[] = vm.tags ?? [];
+					if (vm.ip && d.xoAddr && vm.ip === d.xoAddr) throw new d.VerbError(403, `${vm.name} runs Xen Orchestra: every change there needs the owner's Touch ID; it can never be in a window`);
+					if (!tags.includes("agent-built")) throw new d.VerbError(403, `${vm.name} is not an agent-built VM: windows cover only VMs the agent's set-up tools can change`);
+					if (tags.includes("sandbox")) throw new d.VerbError(403, `${vm.name} is a sandbox: sandboxes have their own rules`);
+					vms.push({ name: vm.name, uuid: vm.uuid });
+				}
+				const minutes = a?.minutes === undefined ? WINDOW_MIN.default : Number(a.minutes);
+				if (!Number.isInteger(minutes) || minutes < WINDOW_MIN.min || minutes > WINDOW_MIN.max) throw bad(`minutes: a whole number from ${WINDOW_MIN.min} to ${WINDOW_MIN.max}`);
+				const note = String(a?.note ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 200);
+				return { resolved: { conversation: conv, vms, minutes, note },
+					summary: `DELEGATE for ${minutes} min to conversation "${conv}": set-ups and commands on ${vms.map((v) => v.name).join(", ")} run WITHOUT asking you again (each VM snapshotted when the window opens; you can revoke it at any time)${note ? `. Note: ${note}` : ""}` };
+			}
 			default: throw bad(`unknown verb ${verb}`);
 		}
 	}
@@ -466,6 +496,24 @@ export function createPlans(d: Deps) {
 			save(p);
 			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by policy (sandbox within quota, PHASE7.md S5).`);
 			return p;
+		}
+		// Phase 10 stage 3: a set-up or command from the conversation that holds an open window on this VM runs by policy.
+		// A window with a contained VM ends first (resolve() already refused a contained target).
+		if ((p.verb === "vm_setup" || p.verb === "vm_exec") && d.delegations && typeof body?.as_owner === "string") {
+			const w = d.delegations.covering(body.as_owner, String((resolved as any).uuid));
+			if (w) {
+				const all = await d.vms();
+				const held = w.vms.find((v) => (all.find((x) => x.uuid === v.uuid)?.tags ?? []).includes("contained"));
+				if (held) { d.delegations.end(w.id, `${held.name} was contained`); await d.logmd(`Window ended** \`${w.id}\`: ${held.name} was contained.`); }
+				else {
+					(p.resolved as any).delegation = w.id;
+					p.summary = `${summary} [inside window ${w.id} for "${w.conversation}", until ${w.end.slice(11, 16)} UTC]`;
+					p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: `delegation ${w.id} (window approved by the owner: ${w.approved_by})`, via: "policy" };
+					save(p);
+					await d.logmd(`Agent plan** \`${p.id}\`: ${p.summary}. Approved by the owner's window ${w.id}.`);
+					return p;
+				}
+			}
 		}
 		// Phase 8: an emergency containment the policy allows runs at once.
 		if (p.verb === "vm_contain" && (resolved as any).policy) {
@@ -652,6 +700,18 @@ export function createPlans(d: Deps) {
 			d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (no operation lock: emergency path).`).catch(() => {});
 			return p;
 		}
+		// Phase 10: a plan approved by a window runs only while that window is still open (revoked, timed out, ended by a
+		// restart or a containment: the plan goes back to the owner, as a policy approval that no longer holds).
+		if ((p.verb === "vm_setup" || p.verb === "vm_exec") && (p.resolved as any).delegation) {
+			const w = d.delegations?.get(String((p.resolved as any).delegation));
+			if (!w || w.ended || Date.parse(w.end) <= Date.now()) {
+				p.status = "pending"; p.decision = undefined; p.summary = `${p.summary} — its WINDOW CLOSED before it ran: it needs the owner now`;
+				delete (p.resolved as any).delegation;
+				p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
+				await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}.`);
+				return p;
+			}
+		}
 		const lock = d.lockAcquire(holder(p), p.summary);
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
 		inflight.add(p.id); // before the status is saved, so poll() never mistakes it for a cut-off action
@@ -694,7 +754,25 @@ export function createPlans(d: Deps) {
 					const spec = join(dir, `${p.id}.spec.json`);
 					const fd = openSync(spec, "w", 0o600);
 					try { writeSync(fd, JSON.stringify(p.verb === "vm_setup" ? r.spec : { as: r.as, cwd: r.cwd, timeout_min: r.timeout_min, command: r.command })); fsyncSync(fd); } finally { closeSync(fd); }
-					startJob(p, "vm-guest-op.sh", [p.verb === "vm_setup" ? "setup" : "exec", r.vm, r.uuid, spec, p.id]); save(p); return p;
+					// Inside a window the window's own snapshot (taken when it opened) covers the action: none per action.
+					startJob(p, "vm-guest-op.sh", [p.verb === "vm_setup" ? "setup" : "exec", r.vm, r.uuid, spec, p.id, ...(r.delegation ? ["no-snapshot"] : [])]); save(p); return p;
+				}
+				case "vm_delegate": {
+					// Open the window: one snapshot per VM first (the undo for the whole window), then the record.
+					if (!d.delegations) throw new Error("delegated windows are not enabled in this broker");
+					if (approvedByPolicy(p)) throw new Error("a window needs the owner's Touch ID");
+					const snaps: { vm: string; id: string | null }[] = [];
+					for (const v of r.vms as { name: string; uuid: string }[]) {
+						const res: any = await d.xoPost(`vms/${v.uuid}/actions/snapshot?sync=true`, { name_label: `window ${p.id} ${new Date().toISOString().slice(0, 10)}` });
+						const sid = String(typeof res === "object" && res ? res.id ?? "" : res ?? "").split("/").pop() ?? "";
+						snaps.push({ vm: v.name, id: /^[0-9a-f-]{36}$/.test(sid) ? sid : null });
+					}
+					const now = Date.now();
+					const w = d.delegations.add({ id: `w-${now.toString(36)}${randomBytes(3).toString("hex")}`, plan: p.id, conversation: r.conversation, vms: r.vms,
+						start: new Date(now).toISOString(), end: new Date(now + r.minutes * 60_000).toISOString(), note: r.note ?? "",
+						approved_by: String(p.decision?.by ?? "the owner"), snapshots: snaps });
+					p.result = { window: w.id, until: w.end, snapshots: snaps };
+					break;
 				}
 				// sandbox-op.sh refuses a contained VM on dom0 unless told "allow-contained" (4th argument; package host-vm,
 				// 2026-12-01; an older script ignores it). It is passed only for what the owner approved with Touch ID: a

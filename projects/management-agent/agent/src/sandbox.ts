@@ -25,7 +25,7 @@ import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, 
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import { RemoteExecutionEnv, sshConnection, type SshTarget } from "@earendil-works/pi-env";
-import { brokerGet, brokerPost, foreignSandbox, type BrokerConfig } from "./skills.ts";
+import { brokerGet, brokerPost, foreignSandbox, openWindowFor, type BrokerConfig } from "./skills.ts";
 import { Approval, DECISION_KEY, planKey, type OwnerOf } from "./writes.ts";
 /** The main conversation is the administrator over all owners (owner's decision, 2026-11-30); keep in step with the
  *  broker's ADMIN_OWNER. Every other conversation sees and works in its own owner's sandboxes only. */
@@ -268,6 +268,7 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		execute: async (_a: any, api: any) => {
 			// n3: the system conversations (triage, watch) own no sandboxes and work in none.
 			const owner = ((o) => (o === "triage" || o === "watch" ? undefined : o))(await ownerOf(api?.conversationId));
+			{ const w = await openWindowFor(cfg, owner, api?.signal); if (w) return { output: [{ type: "text" as const, text: `Refused: this conversation holds a delegated window (${w.id}); it has no sandbox tools until the window ends.` }], isError: true }; }
 			const all: any = await brokerGet(cfg, "sandboxes", api?.signal);
 			// Close the environments of sandboxes the broker no longer lists (destroyed), using the full unfiltered list,
 			// and only when it is a well-formed list whose every entry carries a uuid: a malformed answer evicts nothing.
@@ -339,6 +340,9 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 			// n3: the system conversations (triage, watch) own no sandboxes and work in none.
 			const owner = ((o) => (o === "triage" || o === "watch" ? undefined : o))(await ownerOf(api?.conversationId));
 			if (!owner) return { output: [{ type: "text" as const, text: "Refused: this conversation has no owner name usable for sandboxes." }], isError: true };
+			// Phase 10: a conversation holding a delegated window works in no sandbox (sandbox output must not steer commands
+			// that run without asking).
+			{ const w = await openWindowFor(cfg, owner, api?.signal); if (w) return { output: [{ type: "text" as const, text: `Refused: this conversation holds a delegated window (${w.id}); it has no sandbox tools until the window ends. Use another conversation for sandbox work.` }], isError: true }; }
 			// F16: a woken cross-owner call (parked for the owner's decision): the broker says what the plan is now.
 			const cp = api?.checkpoint as ExecCheckpoint | undefined;
 			if (cp?.phase === "exec-approval") {

@@ -31,6 +31,7 @@ export async function mockApi(path, opts = {}) {
 		if (p === "/api/conversations") return json(Object.fromEntries([...transcripts.keys()].map((k) => [k, MOCK_MISC.conversations[k] ?? transcripts.get(k).length])));
 		if (p === "/api/status") return json(MOCK_MISC.status);
 		if (p === "/api/approvals") return json(MOCK_MISC.approvals);
+		if (p === "/api/delegations") return json(MOCK_MISC.delegations.filter((w) => !w.ended));
 		if (p === "/api/watch") return json(MOCK_MISC.watch);
 		const verb = p.match(/^\/api\/view\/([a-z-]+)$/)?.[1];
 		if (simFailing.has(verb)) return json({ error: `mock: /api/view/${verb} failing on purpose (test)` }, 502);
@@ -56,6 +57,14 @@ export async function mockApi(path, opts = {}) {
 	}
 	const vmAct = p.match(/^\/api\/vms\/([^/]+)\/(contain|release)$/);
 	if (vmAct) return json({ plan: { id: "p-mock", status: decodeURIComponent(vmAct[1]).startsWith("sbx-") && vmAct[2] === "contain" ? "running" : "pending" } });
+	// Phase 10 stage 3: revoking a window ends it (it leaves the open list).
+	const rev = p.match(/^\/api\/delegations\/([^/]+)\/revoke$/);
+	if (rev && method === "POST") {
+		const w = MOCK_MISC.delegations.find((x) => x.id === rev[1]);
+		if (!w) return json({ error: `no window ${rev[1]}` }, 404);
+		w.ended = { at: new Date().toISOString(), reason: body.reason ?? "revoked" };
+		return json(w);
+	}
 	const appr = p.match(/^\/api\/approvals\/([^/]+)\/(approve-options|approve|deny)$/);
 	if (appr) {
 		if (appr[2] === "approve-options") return json({ publicKey: { challenge: "AAAA", allowCredentials: [{ type: "public-key", id: "AAAA" }], timeout: 60000, rpId: "localhost" } });

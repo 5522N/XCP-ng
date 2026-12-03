@@ -20,7 +20,9 @@ const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_
 	// F16 (2026-12-02): the administrator's command in ANOTHER owner's sandbox; the card's rows show the exact command.
 	sandbox_exec: "RUN COMMAND in another owner's sandbox",
 	// 2026-12-03: inside an agent-built VM (broker/guestops.ts). vm_exec's card shows the whole command in its rows.
-	vm_setup: "set up vm (users, packages)", vm_exec: "RUN COMMAND in vm" };
+	vm_setup: "set up vm (users, packages)", vm_exec: "RUN COMMAND in vm",
+	// Phase 10 stage 3: a delegated window (changes on the named VMs without asking, for the named conversation).
+	vm_delegate: "OPEN A WINDOW (changes without asking)" };
 
 async function decide(p, kind, card) {
 	const out = $(".outcome", card);
@@ -85,10 +87,20 @@ export async function renderApprovals() {
 		h("table", { class: "table" }, h("tbody", {}, a.recent.map((p) => h("tr", {}, h("td", {}, statusTag(p.status)), h("td", { text: p.summary }), h("td", { class: "mono", text: fmtDate(p.decision?.at ?? p.created) }),
 			// An approved plan that has not started yet (waiting for the agent or the lock) can still be withdrawn.
 			h("td", {}, p.status === "approved" ? h("button", { class: "btn ghost", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "withdrawn in the console" }) }).catch(() => {}); renderApprovals(); } }, "withdraw") : null)))))) : null;
+	// Phase 10 stage 3: open delegated windows, each with its time left and a Revoke button (no Touch ID: closing a window
+	// is always safe, like a denial). A broker without windows answers an error: nothing is shown then.
+	let wins = [];
+	try { wins = await api("/api/delegations"); } catch { wins = []; }
+	const winCards = (Array.isArray(wins) ? wins : []).map((w) => h("article", { class: "plan window", "data-window": w.id },
+		h("span", { class: "label", text: "| delegated window open" }),
+		h("div", { class: "summary", text: `Conversation "${w.conversation}" may set up and run commands on ${w.vms.map((v) => v.name).join(", ")} without asking.${w.note ? ` (${w.note})` : ""}` }),
+		h("div", { class: "row" },
+			h("button", { class: "btn", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/delegations/${w.id}/revoke`, { method: "POST", body: JSON.stringify({ reason: "revoked in the console" }) }).catch(() => {}); renderApprovals(); } }, "revoke now"),
+			h("span", { class: "hint" }, "ends in ", h("span", { class: "countdown", "data-expires": w.end, text: left(w.end) }), ` · ${w.id} · snapshots taken when it opened`))));
 	const open = $(".recent-plans", box)?.open;
-	box.replaceChildren(...cards, ...(recent ? [recent] : []));
+	box.replaceChildren(...winCards, ...cards, ...(recent ? [recent] : []));
 	if (open && recent) recent.open = true;
-	box.hidden = !cards.length && !recent;
+	box.hidden = !winCards.length && !cards.length && !recent;
 	const tag = $("#approval-tag");
 	if (a.pending.length) {
 		const t = tag ?? h("button", { id: "approval-tag", class: "tag warn", onclick: () => $("#approvals").scrollIntoView() });

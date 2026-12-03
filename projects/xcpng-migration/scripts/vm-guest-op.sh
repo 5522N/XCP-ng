@@ -1,7 +1,7 @@
 #!/bin/zsh
 # vm-guest-op.sh: change the INSIDE of one agent-built VM, as an owner-approved broker plan (2026-12-03).
 #
-# Usage: vm-guest-op.sh setup|exec <vm-name> <vm-uuid> <spec.json> [plan-id]
+# Usage: vm-guest-op.sh setup|exec <vm-name> <vm-uuid> <spec.json> [plan-id] [no-snapshot]
 #   setup  the typed set-up (broker/guestops.ts checkSetup): users (sudo, password kept in the Keychain as
 #          VMUSER_<VM>_<USER>, SSH keys, Rust), packages from the distribution's repositories, global npm packages,
 #          services to enable and start. Every value is checked AGAIN here with the same rules.
@@ -162,12 +162,19 @@ if [[ ${VMGOP_DRYRUN:-} == 1 ]]; then
 fi
 
 # --- snapshot, then the work ----------------------------------------------------------------------------------------
-snapname="pre ${mode} ${planid} $(date +%F)"
-snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "$(jq -cn --arg n $snapname '{name_label: $n}')" |
-         jq -r 'if type == "object" then .id else . end' | sed 's#.*/##')
-[[ $snapid =~ '^[0-9a-f-]{36}$' ]] || die "snapshot failed: nothing done"
-log "snapshot '$snapname' $snapid"
-fail() { die "$* (snapshot $snapid kept)"; }
+# Inside a delegated window (6th argument "no-snapshot", passed by the broker only for a plan the window approved) the
+# window's own snapshot, taken when it opened, is the undo for every action in it: none is taken per action.
+if [[ ${6:-} == no-snapshot ]]; then
+  snapid=; log "inside a delegated window: the window's snapshot covers this action"
+  fail() { die "$* (inside a window: its snapshot is the undo)"; }
+else
+  snapname="pre ${mode} ${planid} $(date +%F)"
+  snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "$(jq -cn --arg n $snapname '{name_label: $n}')" |
+           jq -r 'if type == "object" then .id else . end' | sed 's#.*/##')
+  [[ $snapid =~ '^[0-9a-f-]{36}$' ]] || die "snapshot failed: nothing done"
+  log "snapshot '$snapname' $snapid"
+  fail() { die "$* (snapshot $snapid kept)"; }
+fi
 
 if [[ $mode == setup ]]; then
   # One bash run on the guest; its output goes to this job's log, flattened line by line (guest text).
@@ -231,5 +238,5 @@ else
   (( rc == 0 )) || fail "the command exited $rc"
 fi
 
-xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && log "snapshot deleted" || log "WARNING: could not delete snapshot $snapid"
+[[ -z $snapid ]] || { xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && log "snapshot deleted" || log "WARNING: could not delete snapshot $snapid"; }
 print -r -- "${TOK}_OK $vmname"

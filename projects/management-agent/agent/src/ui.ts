@@ -282,6 +282,20 @@ export function createUi(d: Deps) {
 			} catch (e: any) { json(res, 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
+		// ---- phase 10 stage 3: delegated windows (open ones) and the owner's Revoke (no passkey: closing is always safe).
+		if (req.method === "GET" && p === "/api/delegations") {
+			try { json(res, 200, await brokerGet(d.broker, "delegations?open=1")); }
+			catch (e: any) { json(res, e?.status === 404 ? 404 : 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
+		if (req.method === "POST" && (m = p.match(/^\/api\/delegations\/(w-[a-z0-9]{6,30})\/revoke$/))) {
+			try {
+				const w: any = await brokerPost(d.broker, `delegations/${m[1]}/revoke`, { reason: "revoked by the owner in the console" });
+				d.log(`ui: window ${m[1]} revoked in the console`);
+				json(res, 200, w);
+			} catch (e: any) { json(res, e?.status === 404 ? 404 : 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
 		// ---- the owner's emergency STOP and RELEASE (PHASE8.md 8c). The plan acts for the administrator "ops": a
 		// sandbox is paused at once (policy); any other VM, and every release, waits for the owner's Touch ID in the
 		// approvals list, and the console executes it after the approval (no agent tool is waiting for it).

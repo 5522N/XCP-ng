@@ -41,7 +41,7 @@ import { createWrites } from "./writes.ts";
 import { createDuties, Feed } from "./duties.ts";
 import { createMcp } from "./mcp.ts";
 import { createSandboxTools } from "./sandbox.ts";
-import { brokerGet, brokerPost } from "./skills.ts";
+import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
 import { printableLines, registerOwnSecret, scrubAll, scrubJson } from "./scrub.ts";
 import { createUi } from "./ui.ts";
 
@@ -289,6 +289,9 @@ async function watchFeed(n: number) {
 const mcp = createMcp({
 	log,
 	ask: async (name, text, waitS, requestId) => {
+		// Phase 10: a conversation holding a delegated window takes input only from the owner, in the console.
+		const w = await openWindowFor({ url: BROKER_URL, token: BROKER_TOKEN }, name);
+		if (w) throw new HttpError(403, `conversation ${name} holds a delegated window (${w.id}): only the owner writes to it, in the console`);
 		const conv = await conversationByName(name, true);
 		const sub = await conv!.submit({ type: "input", content: text, ...(requestId ? { requestId } : {}) } as any, context);
 		log(`mcp submit ${name} submission ${sub.id}`);

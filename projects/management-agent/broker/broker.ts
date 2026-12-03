@@ -19,6 +19,7 @@
 //            BROKER_LOG_FILE (override the LOG.md the /v1/log verb reads; used by the self-test)
 //
 // No npm dependencies: node:http, node:child_process, node:crypto only (Node 24+ runs this .ts directly).
+import { createDelegations } from "./delegations.ts";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -1017,8 +1018,13 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	scrubCut: (t: string, keep: number, side: "head" | "tail") => scrubCut(t, keep, side),
 	guardFinding: (uuid: string) => guard?.activeFinding(uuid),
 	// Static addresses for vm_build: the LAN prefix, and the addresses that are always taken (gateway, dom0, XO).
-	site: { lanPrefix: SITE.lanPrefix, reserved: [SITE.lanGw, SITE.dom0, SITE.xo] } });
+	site: { lanPrefix: SITE.lanPrefix, reserved: [SITE.lanGw, SITE.dom0, SITE.xo] },
+	// Phase 10 stage 3: delegated windows, kept next to the plans (delegations.ts); xo can never be in one.
+	delegations: createDelegations(stateDir), xoAddr: SITE.xo });
 let plans: ReturnType<typeof createPlans> | undefined;
+// The live broker's window store (main() ends every open window at start: none survives a restart).
+let windows: ReturnType<typeof createDelegations> | undefined;
+const W = () => { if (!windows) throw new VerbError(503, "delegated windows are not ready"); return windows; };
 // ---------------------------------------------------------------------------------------------------
 // Guard (PHASE8.md 8c): emergency containment. Samples dom0 and agent-gw directly (not through XO), contains
 // through scripts/vm-contain.sh. Created in main only (never in the self-test, which tests its pure rules).
@@ -1280,6 +1286,13 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	// pending_only (H19): deny only while pending; an approved plan is left approved. Strictly the JSON value true.
 	[new RegExp(`^/v1/plans/${PLAN}/deny$`), (b, m) => P().deny(m[1], b?.reason, { pendingOnly: b?.pending_only === true })],
 	[new RegExp(`^/v1/plans/${PLAN}/execute$`), (_b, m) => P().execute(m[1])],
+	// Phase 10 stage 3: the owner revokes a delegated window at once (no passkey: closing is always safe, like a denial).
+	[/^\/v1\/delegations\/(w-[a-z0-9]{6,30})\/revoke$/, async (b, m) => {
+		const w = W().end(m[1], typeof b?.reason === "string" && b.reason.trim() ? b.reason : "revoked by the owner");
+		if (!w) throw new VerbError(404, `no window ${m[1]}`);
+		await logmd(`Window ended** \`${w.id}\` for "${w.conversation}" on ${w.vms.map((v) => v.name).join(", ")}: ${w.ended?.reason}.`);
+		return w;
+	}],
 	// Phase 9: start an inventory collection now (all VMs, or {"vm": name}). Read-only on the guests: no plan, no approval.
 	// 409 while one runs or the monthly patch run holds patch.lock; 429 when the same scope started under 2 min ago.
 	[/^\/v1\/inventory\/refresh$/, (b) => INV().refresh(b?.vm)],
@@ -1335,6 +1348,8 @@ const ROUTES: [RegExp, Route][] = [
 	}],
 	[new RegExp(`^/v1/vms/${VM_NAME}/activity$`), (_q, m) => vmActivity(vmNameParam(m[1]))],
 	[/^\/v1\/plans$/, (q) => P().list(q.get("status") ?? undefined)],
+	// Phase 10 stage 3: delegated windows, newest first (?open=1: only the open ones).
+	[/^\/v1\/delegations$/, (q) => (q.get("open") === "1" ? W().open() : W().list())],
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
@@ -2302,6 +2317,43 @@ async function selftest(): Promise<number> {
 		lab1.tags.splice(lab1.tags.indexOf("contained"), 1);
 		check("vm_exec: approved, then its VM contained: denied at execute (409), no job started", veCont === "409" && pp.get(vec.id).status === "denied" && !pp.get(vec.id).job, `${veCont} ${pp.get(vec.id).status}`);
 		check("vm_exec: an unapproved plan does not execute", (await tryP(() => pp.execute(ve.id))) === "409");
+		// Phase 10 stage 3: delegated windows (delegations.ts). Always Touch ID; one named conversation; never ops, triage,
+		// xo, a sandbox or a VM the agent did not build; inside an open window that conversation's set-ups and commands on
+		// the window's VMs run by policy; a closed window sends its unrun plans back to the owner.
+		const dw = await pp.create({ verb: "vm_delegate", args: { vms: ["lab-1"], conversation: "dev-work", minutes: 60, note: "toolchain" }, as_owner: "ops", key: "task-dw1" });
+		check("window: a delegation waits for Touch ID (never policy) and its summary names the conversation, the VMs and that they run without asking",
+			dw.status === "pending" && /DELEGATE for 60 min to conversation "dev-work"/.test(dw.summary) && /lab-1/.test(dw.summary) && /WITHOUT asking/.test(dw.summary), dw.summary);
+		const dwBad = await Promise.all([
+			{ vms: ["lab-1"], conversation: "ops" }, { vms: ["lab-1"], conversation: "triage" }, { vms: ["lab-1"], conversation: "Bad Name" },
+			{ vms: ["sbx-a"], conversation: "dev-work" }, { vms: ["lab-nobuild"], conversation: "dev-work" }, { vms: ["xo"], conversation: "dev-work" },
+			{ vms: [], conversation: "dev-work" }, { vms: ["lab-1"], conversation: "dev-work", minutes: 0 }, { vms: ["lab-1"], conversation: "dev-work", minutes: 481 },
+		].map((a, i) => tryP(() => pp.create({ verb: "vm_delegate", args: a, as_owner: "ops", key: `task-dw-bad-${i}` }))));
+		check("window: ops, triage, a bad name, a sandbox, a VM not built by the agent, xo, no VMs, 0 or 481 minutes are refused",
+			JSON.stringify(dwBad) === JSON.stringify(["403", "403", "400", "403", "403", "403", "400", "400", "400"]), JSON.stringify(dwBad));
+		await pp.approve(dw.id, signFor(dw.id));
+		const xoBefore = xoCalls.length;
+		const dwx = await pp.execute(dw.id);
+		const win = (dwx.result as any)?.window as string;
+		check("window: executing the approved delegation snapshots each VM first and opens the window",
+			dwx.status === "done" && /^w-/.test(win) && xoCalls.slice(xoBefore).some((c) => /vms\/u-lab1\/actions\/snapshot/.test(c)), `${dwx.status} ${JSON.stringify(dwx.result)}`);
+		const inWin = await pp.create({ verb: "vm_exec", args: { name: "lab-1", command: "apt list --upgradable" }, as_owner: "dev-work", key: "task-dw-in" });
+		const otherConv = await pp.create({ verb: "vm_exec", args: { name: "lab-1", command: "id" }, as_owner: "someone-else", key: "task-dw-other" });
+		const noOwner = await pp.create({ verb: "vm_exec", args: { name: "lab-1", command: "id" }, key: "task-dw-none" });
+		check("window: the window's conversation is approved by policy on its VM (summary says so); another conversation, or none, still waits for Touch ID",
+			inWin.status === "approved" && inWin.decision?.via === "policy" && String(inWin.decision?.by).startsWith(`delegation ${win}`) && (inWin.resolved as any).delegation === win && /inside window/.test(inWin.summary)
+			&& otherConv.status === "pending" && noOwner.status === "pending", `${inWin.status} ${otherConv.status} ${noOwner.status}`);
+		const inSetup = await pp.create({ verb: "vm_setup", args: { name: "lab-1", packages: ["git"] }, as_owner: "dev-work", key: "task-dw-setup" });
+		check("window: a set-up in the window is approved by policy too", inSetup.status === "approved" && (inSetup.resolved as any).delegation === win);
+		// Revoke, then the unrun window-approved plan goes back to the owner at execute (never runs on a closed window).
+		createDelegations(pd).end(win, "revoked in the self-test");
+		const back = await pp.execute(inWin.id);
+		check("window: a plan approved by a window that was then revoked goes back to the owner at execute (pending, no job)",
+			back.status === "pending" && !back.job && !(back.resolved as any).delegation && /WINDOW CLOSED/.test(back.summary), `${back.status}`);
+		const after = await pp.create({ verb: "vm_exec", args: { name: "lab-1", command: "id" }, as_owner: "dev-work", key: "task-dw-after" });
+		check("window: after revoking, the same conversation waits for Touch ID again", after.status === "pending");
+		const dl = createDelegations(pd);
+		dl.add({ id: "w-selftest01", plan: "p-x", conversation: "dev-work", vms: [{ name: "lab-1", uuid: "u-lab1" }], start: new Date().toISOString(), end: new Date(Date.now() + 3600_000).toISOString(), note: "", approved_by: "test", snapshots: [] });
+		check("window: no window survives a broker restart (endAll closes every open one)", dl.endAll("the broker restarted") === 1 && dl.open().length === 0);
 		check("contain: a reason is required", (await tryP(() => pp.create({ verb: "vm_contain", args: { name: "sbx-a", reason: "x" }, as_owner: "alpha", key: "task-c6" }))) === "400");
 		check("contain: an already contained VM is refused", (await tryP(() => pp.create({ verb: "vm_contain", args: { name: "sbx-held", reason: "again please" }, as_owner: "alpha", key: "task-c7" }))) === "409");
 		// Containment does not wait for the operation lock: hold it, then execute.
@@ -2491,6 +2543,8 @@ if (process.argv.includes("--selftest")) {
 	const token = await secretGet("BROKER_TOKEN");
 	if (!token || token.length < 32) { console.error("BROKER_TOKEN missing from the Keychain (service vmh000-xcpng); run broker/make-token.sh"); process.exit(1); }
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
+	windows = createDelegations(STATE_DIR);
+	{ const n = windows.endAll("the broker restarted"); if (n) await logmd(`Windows ended** ${n} delegated window(s) closed: the broker restarted (no window survives a restart).`); }
 	if (process.env.GUARD_OFF !== "1") { guard = createGuard(guardDeps()); guard.start(30_000); }
 	if (process.env.AUTOPILOT_OFF !== "1") { autopilot = createAutopilot(autopilotDeps()); autopilot.start(60_000); }
 	// Phase 9: the inventory (first check 3 min after start, then every 5 min; INVENTORY_OFF=1 keeps the routes on the

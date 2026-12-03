@@ -19,7 +19,7 @@
 // expires (the console says so). Tools are `replay: "safe"`: every step is idempotent at the broker.
 import { defineExtension, defineSignal, defineTool } from "@earendil-works/pi-durable";
 import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
-import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
+import { brokerGet, brokerPost, openWindowFor, type BrokerConfig } from "./skills.ts";
 import { scrubShapes } from "./scrub.ts";
 import { SITE } from "./site.ts";
 
@@ -133,8 +133,15 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 						return text("Refused: the triage conversation does not request changes. Put the recommended change in your report; the routine fixes run by themselves (autopilot) and the owner decides the rest.", true);
 					let plan: any;
 					// Sandbox verbs carry the conversation's owner; the broker refuses another owner's sandboxes.
-					const asOwner = sandbox ? await opts.ownerOf(api.conversationId) : undefined;
+					// Phase 10: vm_setup / vm_exec carry the conversation's name too, so the broker can apply a delegated window
+					// the owner opened for THIS conversation (and only this one).
+					const asOwner = sandbox || name === "vm_setup" || name === "vm_exec" ? await opts.ownerOf(api.conversationId) : undefined;
 					if (sandbox && !asOwner) return text("Refused: this conversation has no owner name usable for sandboxes (lower-case letters, digits, dashes, starting with a letter). Nothing was changed.", true);
+					// (Never for vm_contain: an emergency stop is never held back by a window.)
+					if (sandbox && name !== "vm_contain") {
+						const w = await openWindowFor(cfg, asOwner, api.signal);
+						if (w) return text(`Refused: this conversation holds a delegated window (${w.id}) on VMs outside the sandboxes, so it has no sandbox tools until the window ends (sandbox output must not steer commands that run without asking). Use another conversation for sandbox work. Nothing was changed.`, true);
+					}
 					try { plan = await brokerPost(cfg, "plans", { verb: name, args: toBroker(args), ...(asOwner ? { as_owner: asOwner } : {}), key: planKey(Number(api.taskId)), ttl_s: opts.ttlS }, api.signal); }
 					catch (e: any) { return text(`Refused before asking the owner: ${e.message}. Nothing was changed.`, true); }
 					// A triage contain that comes back PENDING (no policy allowed it) must not wait for the owner: the call would
@@ -219,6 +226,13 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				as_root: opt(bool({ description: "run as root (default: as ops)" })),
 				cwd: opt(str({ description: "absolute working directory (default /home/ops)" })),
 				timeout_min: opt(int({ minimum: 1, maximum: 120 })),
+			})),
+		change("vm_delegate", "Ask the owner to open a DELEGATED WINDOW: for the given minutes, ONE named conversation may run vm_setup and vm_exec on the named agent-built VMs WITHOUT asking each time (each VM is snapshotted when the window opens; the owner can revoke it at any time). Only when the owner asked for exactly this window. Never xo, sandboxes, ops, triage or watch.",
+			obj({
+				vms: arr(str({ description: "VM name exactly as vm_list shows it (agent-built, not a sandbox, not xo)" }), { minItems: 1, maxItems: 10 }),
+				conversation: str({ description: "the ONE conversation that may use the window (lower-case letters, digits, dashes), as the owner named it" }),
+				minutes: opt(int({ minimum: 1, maximum: 480, description: "default 120" })),
+				note: opt(str({ description: "what the window is for, in a few words" })),
 			})),
 		change("sandbox_destroy", "Destroy one of THIS conversation's owner's sandboxes (the main conversation, ops, may destroy any owner's): delete it with its disks and snapshots. Other owners' sandboxes are refused.", obj({ name: vmName }), (a) => a, "owner", true),
 	];

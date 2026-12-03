@@ -230,6 +230,9 @@ export const MOCK_MISC = {
 	approvals: { pending: PLANS.filter((p) => p.status === "pending").map((p) => ({ ...p, key: "agent-ops-41", expires: new Date(NOW + 38 * 60_000).toISOString(), resolved: { vm: p.vm, uuid: MOCK_VMS.find((v) => v.name === p.vm).uuid, power_state: "Running" } })),
 		recent: PLANS.filter((p) => p.status !== "pending").map((p) => ({ ...p, decision: { at: p.finished } })) },
 	conversations: { ops: 41, "lab-03-setup": 7, triage: 12 },
+	// Phase 10 stage 3: one open delegated window (placeholder names), so the console's window card and Revoke are exercised.
+	delegations: [{ id: "w-mock0001", plan: "p-mockwindow01", conversation: "lab-03-setup", vms: [{ name: "web-01", uuid: "00000000-0000-4000-8000-000000000001" }],
+		start: new Date(NOW - 20 * 60_000).toISOString(), end: new Date(NOW + 100 * 60_000).toISOString(), note: "toolchain set-up", approved_by: "owner passkey", snapshots: [] }],
 };
 export const MOCK_TRANSCRIPT = [
 	{ id: 1, role: "user", text: "Which VMs still need security updates, and is anything waiting on a reboot?" },
