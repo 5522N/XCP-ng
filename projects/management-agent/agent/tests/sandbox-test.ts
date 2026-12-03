@@ -258,7 +258,9 @@ async function within(p: Promise<any>, ms: number) {
 {
 	const plans: Record<string, any> = {};
 	const posts: { url: string; body: any }[] = [];
-	let execAnswer: (p: any) => any = (p) => ({ ...p, status: "done", decision: { kind: "approved", via: "passkey" } });
+	// Like the broker (seam review 2026-12-03): the execute that authorises answers with authorised_now; the stored plan
+	// never carries it, and a later execute of a done plan returns it without the flag.
+	let execAnswer: (p: any) => any = (p) => ({ ...p, status: "done", decision: { kind: "approved", via: "passkey" }, authorised_now: true });
 	const prevFetch = globalThis.fetch;
 	globalThis.fetch = (async (url: string, init: any = {}) => {
 		const verb = decodeURIComponent(String(url).split("/v1/")[1] ?? "");
@@ -273,8 +275,11 @@ async function within(p: Promise<any>, ms: number) {
 			}
 			const m = verb.match(/^plans\/(.+)\/(execute|deny)$/);
 			if (m && plans[m[1]]) {
-				plans[m[1]] = m[2] === "execute" ? execAnswer(plans[m[1]]) : { ...plans[m[1]], status: "denied" };
-				return new Response(JSON.stringify(plans[m[1]]));
+				if (m[2] === "deny") { plans[m[1]] = { ...plans[m[1]], status: "denied" }; return new Response(JSON.stringify(plans[m[1]])); }
+				if (plans[m[1]].status === "done") return new Response(JSON.stringify(plans[m[1]]));
+				const answer = execAnswer(plans[m[1]]);
+				const { authorised_now: _flag, ...stored } = answer; plans[m[1]] = stored;
+				return new Response(JSON.stringify(answer));
 			}
 			return new Response(JSON.stringify({ error: "no" }), { status: 404 });
 		}
@@ -283,7 +288,9 @@ async function within(p: Promise<any>, ms: number) {
 		return (prevFetch as any)(url, init);
 	}) as any;
 	try {
-		broker["lab-a"] = sandbox(); // alice's
+		// F17's isolation fields (seam review 2026-12-03): a cross-owner plan is proposed only for a reachable sandbox.
+		const reachable = { vif_locked: true, net_locked: true, host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItestkey" };
+		broker["lab-a"] = sandbox(reachable); // alice's
 		broker["lab-ops"] = sandbox({ name: "lab-ops", owner: "ops", ip: "10.99.0.9", uuid: UUID });
 		const made: any[] = [];
 		const ext: any = createSandboxTools({ url: "http://broker.invalid", token: "t" }, () => {}, async (id: any) => id ?? undefined, {
@@ -318,8 +325,8 @@ async function within(p: Promise<any>, ms: number) {
 		const d2 = await exec.execute(args, api({ taskId: 12, checkpoint: d1.checkpoint }), ctx);
 		check("F16: a denied cross-owner command runs nothing", d2?.isError === true && /DENIED/.test(text(d2)) && ranCmds().length === 1, text(d2));
 		// The broker's answer must match the call exactly and be a passkey approval; otherwise nothing runs.
-		for (const [why, bad] of [["another command", (p: any) => ({ ...p, status: "done", decision: { via: "passkey" }, resolved: { ...p.resolved, command: "rm -rf /" } })],
-			["a policy approval", (p: any) => ({ ...p, status: "done", decision: { via: "policy" } })],
+		for (const [why, bad] of [["another command", (p: any) => ({ ...p, status: "done", decision: { via: "passkey" }, authorised_now: true, resolved: { ...p.resolved, command: "rm -rf /" } })],
+			["a policy approval", (p: any) => ({ ...p, status: "done", decision: { via: "policy" }, authorised_now: true })],
 			["not done", (p: any) => ({ ...p, status: "executing", decision: { via: "passkey" } })]] as const) {
 			execAnswer = bad as any;
 			const k = 20 + why.length;
@@ -328,11 +335,30 @@ async function within(p: Promise<any>, ms: number) {
 			const b2 = await exec.execute(args, api({ taskId: k, checkpoint: b1.checkpoint }), ctx);
 			check(`F16: a broker answer with ${why} runs nothing`, b2?.isError === true && /does not match/.test(text(b2)) && ranCmds().length === 1, text(b2));
 		}
-		execAnswer = (p) => ({ ...p, status: "done", decision: { kind: "approved", via: "passkey" }, resolved: { ...p.resolved, uuid: "99999999-2222-4333-8444-555555555555" } });
+		// Seam review: a done answer WITHOUT authorised_now (another wake or a rerun used the approval first) runs nothing.
+		execAnswer = (p) => ({ ...p, status: "done", decision: { kind: "approved", via: "passkey" } });
+		const s1 = await exec.execute(args, api({ taskId: 39 }), ctx);
+		plans[s1.checkpoint.plan_id] = { ...plans[s1.checkpoint.plan_id], status: "approved", decision: { via: "passkey" } };
+		const s2 = await exec.execute(args, api({ taskId: 39, checkpoint: s1.checkpoint }), ctx);
+		check("F16 seam: a broker answer of done without authorised_now (used by another call) runs nothing", s2?.isError === true && /already used/.test(text(s2)) && ranCmds().length === 1, text(s2));
+		execAnswer = (p) => ({ ...p, status: "done", decision: { kind: "approved", via: "passkey" }, authorised_now: true, resolved: { ...p.resolved, uuid: "99999999-2222-4333-8444-555555555555" } });
 		const u1 = await exec.execute(args, api({ taskId: 40 }), ctx);
 		plans[u1.checkpoint.plan_id] = { ...plans[u1.checkpoint.plan_id], status: "approved", decision: { via: "passkey" } };
 		const u2 = await exec.execute(args, api({ taskId: 40, checkpoint: u1.checkpoint }), ctx);
 		check("F16: an approval for another VM of the same name (rebuilt) runs nothing", u2?.isError === true && /no longer the VM/.test(text(u2)) && ranCmds().length === 1, text(u2));
+		// Seam review: an unreachable sandbox (stopped, interfaces or network not locked, no recorded host key, or a record
+		// from a broker without F17's fields) is refused BEFORE a plan is proposed: the owner is never asked for Touch ID.
+		execAnswer = (p) => ({ ...p, status: "done", decision: { kind: "approved", via: "passkey" }, authorised_now: true });
+		for (const [why, rec] of [["halted", sandbox({ ...reachable, power_state: "Halted" })], ["interfaces not locked", sandbox({ ...reachable, vif_locked: false })],
+			["network not locked", sandbox({ ...reachable, net_locked: "true" })], ["no host key", sandbox({ ...reachable, host_key: " " })],
+			["no F17 fields at all", sandbox()]] as const) {
+			broker["lab-a"] = rec;
+			const nBefore = posts.filter((p) => p.url === "plans").length;
+			const r = await exec.execute(args, api({ taskId: 70 + why.length }), ctx);
+			check(`F16 seam: a cross-owner command for a sandbox with ${why} is refused before any plan (no Touch ID asked)`,
+				r?.isError === true && /not reachable/.test(text(r)) && /no approval was requested/.test(text(r)) && posts.filter((p) => p.url === "plans").length === nBefore && ranCmds().length === 1, text(r));
+		}
+		broker["lab-a"] = sandbox(reachable);
 		// Stopped while parked: the plan is denied.
 		const c1 = await exec.execute(args, api({ taskId: 41 }), ctx);
 		await exec.cancel(args, api({ taskId: 41, checkpoint: c1.checkpoint }), ctx);
@@ -366,8 +392,9 @@ async function within(p: Promise<any>, ms: number) {
 		// sandbox_list: ops sees alice's sandbox without its guest-reported address and OS; its own with them.
 		const lst = JSON.parse(text(await ext.tools.find((t: any) => t.name === "sandbox_list").execute({}, { conversationId: "ops" })));
 		const la = lst.sandboxes.find((x: any) => x.name === "lab-a"), lo = lst.sandboxes.find((x: any) => x.name === "lab-ops");
-		check("F16: sandbox_list shows ops another owner's sandbox without ip/os (labelled), and its own with them",
-			la && !("ip" in la) && !("os" in la) && /withheld/.test(la.guest_fields) && la.ip_ok === true && lo?.ip === "10.99.0.9", JSON.stringify(lst.sandboxes));
+		check("F16: sandbox_list shows ops another owner's sandbox as the allowlist only (no ip, os, subnet, host key; flags as booleans), and its own whole",
+			la && !("ip" in la) && !("os" in la) && !("subnet" in la) && !("host_key" in la) && !("ip_ok" in la) && /withheld/.test(la.guest_fields)
+			&& la.vif_locked === true && la.net_locked === true && la.power_state === "Running" && lo?.ip === "10.99.0.9", JSON.stringify(lst.sandboxes));
 	} finally { globalThis.fetch = prevFetch; delete broker["lab-ops"]; }
 }
 

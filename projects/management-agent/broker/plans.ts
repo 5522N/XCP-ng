@@ -178,7 +178,9 @@ function cutWindow(text: string, keep: number, side: "head" | "tail", alreadyCut
 // The plan verbs that act through an XO call inline (no job script on dom0 to refuse a contained VM): re-checked
 // once more right before the call (REVIEW-5).
 const INLINE_XO_VERBS = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot"]);
-const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot", "patch_vm", "rb_patch", "sandbox_reset"]);
+// Seam review (2026-12-03): sandbox_exec too. A command approved before the sandbox was contained is denied at execute,
+// as creation refuses it on a contained sandbox.
+const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot", "patch_vm", "rb_patch", "sandbox_reset", "sandbox_exec"]);
 /** A process's start time as `ps -o lstart=` prints it (fixed at fork, unchanged by exec), or undefined when ps has no
  *  such process or cannot run. Recorded with a job's pid and compared in poll() (E033). Synchronous, but ps answers
  *  in milliseconds and it runs once per executing job per poll. */
@@ -572,9 +574,15 @@ export function createPlans(d: Deps) {
 		// policy approval can never reach this (sandbox_exec is not in POLICY_APPROVED), but it is checked anyway.
 		if (p.verb === "sandbox_exec") {
 			if (approvedByPolicy(p)) throw new d.VerbError(409, `plan ${id}: a command in another owner's sandbox needs the owner's Touch ID`);
+			// Seam review (2026-12-03): single use is the BROKER's property. Only the call that moves the plan approved→done
+			// gets `authorised_now: true` (in the reply only, never saved); every later execute() finds it done and returns
+			// it without the flag (the idempotent return at the top), and the agent runs only on the flag. There is no await
+			// between the last load() (after the containment re-check) and this save, so two concurrent calls cannot both
+			// see "approved".
 			p.status = "done"; p.result = { authorised: true, vm: r0.vm, note: "the agent runs the approved command itself, once" }; save(p);
+			const reply = { ...p, authorised_now: true } as Plan & { authorised_now: true };
 			await d.logmd(`Plan done** \`${p.id}\`: ${p.summary} (authorised by the owner; the agent runs it).`);
-			return p;
+			return reply;
 		}
 		if (p.verb === "vm_contain" || p.verb === "vm_release") {
 			// Start the job FIRST and write LOG.md afterwards, without waiting for it (E032): the log write is a python3

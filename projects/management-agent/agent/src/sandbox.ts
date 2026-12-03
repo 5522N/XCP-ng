@@ -139,6 +139,18 @@ export interface SandboxDeps {
 	trust?: (sb: any) => Promise<void>;
 }
 
+/** Seam review (2026-12-03): why a sandbox record cannot take a command now, or undefined when it can. Checked before a
+ *  cross-owner plan is proposed, so the owner is never asked to approve something the connection would refuse. Uses
+ *  the fields F17 adds to the broker's record (vif_locked, net_locked, host_key); an ABSENT field is "not reachable".
+ *  Pure; exported for tests. */
+export function sandboxUnreachable(sb: any): string | undefined {
+	if (sb?.power_state !== "Running") return `it is ${String(sb?.power_state ?? "in an unknown state").slice(0, 20)}`;
+	if (sb?.vif_locked !== true) return "its network interface is not locked to its address";
+	if (sb?.net_locked !== true) return "its network is not locked";
+	if (typeof sb?.host_key !== "string" || !sb.host_key.trim()) return "the broker has no recorded host key for it";
+	return undefined;
+}
+
 /** F16: how long the administrator's cross-owner command waits for the owner's Touch ID (seconds; the broker caps it at a day). */
 const EXEC_APPROVAL_TTL_S = 3600;
 /** Where a parked cross-owner sandbox_exec is (pi-durable checkpoint): waiting for the owner's decision on its plan. */
@@ -248,9 +260,13 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 				try { after = await brokerPost(cfg, `plans/${planNow.id}/execute`, {}, api?.signal); }
 				catch (e: any) { return text(`The owner approved the command in ${a.sandbox}, but the broker did not authorise it: ${String(e?.message ?? e).slice(0, 200)}. Nothing was run.`); }
 				const r = after?.resolved ?? {};
+				// Seam review (2026-12-03): single use is the broker's. Only the execute call that moved the plan approved→done
+				// carries authorised_now; a plan someone else (another wake, a rerun) already used comes back done without it.
+				if (after?.id === planNow.id && after?.status === "done" && after?.authorised_now !== true)
+					return text(`The owner's approval for this command in ${a.sandbox} (plan ${planNow.id}) was already used once; it is not run again.`);
 				// Run only what the owner approved: the same sandbox, command and directory as this call, on a plan the broker
-				// now calls done, approved by a passkey (never policy).
-				if (after?.id !== planNow.id || after?.status !== "done" || after?.decision?.via !== "passkey" || r.vm !== a.sandbox || r.command !== a.command || r.cwd !== cwd || typeof r.uuid !== "string")
+				// authorised on THIS call, approved by a passkey (never policy).
+				if (after?.id !== planNow.id || after?.status !== "done" || after?.authorised_now !== true || after?.decision?.via !== "passkey" || r.vm !== a.sandbox || r.command !== a.command || r.cwd !== cwd || typeof r.uuid !== "string")
 					return text(`The broker's answer for plan ${planNow.id} does not match this command (status ${String(after?.status).slice(0, 20)}): nothing was run.`);
 				return run(r.uuid);
 			}
@@ -289,6 +305,11 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 				try { sb = await brokerGet(cfg, `sandboxes/${encodeURIComponent(a.sandbox)}`, api?.signal); }
 				catch (e: any) { return { output: [{ type: "text" as const, text: scrubShapes(`Refused or unavailable: ${String(e?.message ?? e).slice(0, 400)}`) }], isError: true }; }
 				if (sb?.owner !== ADMIN) {
+					// Seam review (2026-12-03): never ask the owner for Touch ID for a command envFor would refuse. The sandbox
+					// must be running and reachable the way F17 records it: interfaces locked, network locked, a host key the
+					// broker recorded. A record without those fields (a broker before F17) counts as NOT reachable.
+					const unreachable = sandboxUnreachable(sb);
+					if (unreachable) return { output: [{ type: "text" as const, text: scrubShapes(`Refused before asking the owner: sandbox ${a.sandbox} is not reachable for a command now (${unreachable}). Nothing was run and no approval was requested.`) }], isError: true };
 					let p: any;
 					try { p = await brokerPost(cfg, "plans", { verb: "sandbox_exec", args: { name: a.sandbox, command: a.command, cwd: a.cwd ?? "/home/ops" }, as_owner: ADMIN, key: planKey(Number(api?.taskId)), ttl_s: EXEC_APPROVAL_TTL_S }, api?.signal); }
 					catch (e: any) { return { output: [{ type: "text" as const, text: scrubShapes(`Refused before asking the owner: ${String(e?.message ?? e).slice(0, 400)}. Nothing was run.`) }], isError: true }; }
