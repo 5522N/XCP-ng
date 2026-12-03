@@ -16,7 +16,8 @@
 // ACCEPTED RESIDUAL (owner, 2026-12-03; review finding B4): the agent Ollama's runner processes (one per loaded model)
 // listen on random 127.0.0.1 ports, as the owner's account, that neither this proxy nor the pf anchor covers; any Docker
 // container reaches them through Docker Desktop's HTTP proxy (port 3128, as the owner's account). Accepted by the owner
-// as compute use / denial of service of the agent's LLM, with no follow-up; the runner's API was not examined.
+// with no follow-up: probably compute use / denial of service only (runner routes /health, /completion, /embedding,
+// /load in Ollama as installed 2026-12; /load not tested; recheck after Ollama updates).
 //   - This proxy (LaunchDaemon local.vmh000.agent-llm-proxy, UserName _vmh000llm) listens where Ollama used to
 //     (127.0.0.1:11435, so the container's OLLAMA_URL is unchanged) and passes a call on only with a bearer token:
 //       agent token (Keychain AGENT_LLM_TOKEN; the agent container has it as the Compose secret llm_token): only the

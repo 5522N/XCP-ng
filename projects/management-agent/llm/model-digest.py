@@ -21,7 +21,7 @@
 # tens of seconds), which is why it runs only after a fail-closed stop, not at every start.
 # Limits: the store file is owner-writable; it protects against the container and other accounts (which cannot write the
 # owner's files), not against the owner's own account. It pins ONE model: the one the agent uses (model.conf).
-import hashlib, json, os, re, sys, tempfile, time
+import hashlib, json, os, re, stat, sys, tempfile, time
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*){0,2}(:[A-Za-z0-9][A-Za-z0-9._-]*)?$")
 
@@ -68,6 +68,8 @@ def verify(models: str, store: str) -> tuple[bool, str]:
         return False, f"no usable pinned digest in {store} ({type(e).__name__}); pin it with set-model.sh or model-digest.py record"
     try:
         mp = manifest_path(models, model)
+        if not stat.S_ISREG(os.lstat(mp).st_mode):
+            return False, f"{model}: the manifest is a symlink or not a regular file"
         got = sha256_file(mp)
     except (OSError, ValueError) as e:
         return False, f"{model}: manifest unreadable ({e})"
@@ -86,6 +88,11 @@ def verify(models: str, store: str) -> tuple[bool, str]:
             return False, f"{model}: unexpected digest {d[:80]!r} in the manifest"
         bp = os.path.join(models, "blobs", f"sha256-{hexd}")
         try:
+            # rv-agent (2026-12-02): a blob must be a regular file of the store itself. A symlink could point the check at
+            # a good copy elsewhere while Ollama follows a different path later, or at a device/FIFO that never ends;
+            # lstat does not follow it.
+            if not stat.S_ISREG(os.lstat(bp).st_mode):
+                return False, f"{model}: blob sha256-{hexd[:16]}… is a symlink or not a regular file"
             if sha256_file(bp) != hexd:
                 return False, f"{model}: blob sha256-{hexd[:16]}… does not match its name (changed on disk)"
         except OSError as e:
@@ -130,6 +137,15 @@ def selftest() -> int:
         open(bp, "wb").write(b"evil" * 1000)
         ok, msg = verify(models, store)
         check(f"a blob that no longer matches its name is refused ({msg})", not ok and "does not match" in msg)
+        # A blob replaced by a symlink to a file with the RIGHT content: still refused (not a regular file).
+        good = os.path.join(d, "elsewhere")
+        open(good, "wb").write(b"weights" * 1000)
+        os.remove(bp); os.symlink(good, bp)
+        ok, msg = verify(models, store)
+        check(f"a blob that is a symlink (even to the right bytes) is refused ({msg})", not ok and "symlink" in msg)
+        os.remove(bp); os.mkfifo(bp)
+        ok, msg = verify(models, store)
+        check(f"a blob that is a FIFO is refused without reading it ({msg})", not ok and "not a regular file" in msg)
         os.remove(bp)
         ok, msg = verify(models, store)
         check(f"a missing blob is refused ({msg})", not ok and "unreadable" in msg)

@@ -23,8 +23,9 @@
 # Ollama itself ends this script too, so launchd restarts the pair. The owner's everyday Ollama (port 11434) is not touched.
 # ACCEPTED RESIDUAL (owner, 2026-12-03; review finding B4): the agent Ollama's runner listens on random loopback ports
 # (as the owner's account) that pf and this guard do not cover; any Docker container reaches them through Docker
-# Desktop's HTTP proxy (port 3128, as the owner's account). Accepted by the owner as compute use / denial of service of
-# the agent's LLM; the runner's API was not examined. verify-llm-isolation.sh lists those ports as ACCEPTED RESIDUAL.
+# Desktop's HTTP proxy (port 3128, as the owner's account). Accepted by the owner: probably compute use / denial of
+# service only (runner routes /health, /completion, /embedding, /load in Ollama as installed 2026-12; /load not tested;
+# recheck after Ollama updates). verify-llm-isolation.sh lists those ports as ACCEPTED RESIDUAL.
 set -u
 # GUARD_PORT, OLLAMA_BIN and GUARD_STATE exist for the offline test only (a free port, a stand-in program, a scratch
 # state folder); launchd sets none of them.

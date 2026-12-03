@@ -78,7 +78,7 @@ if [[ ${pc[1]-} == 200 ]]; then
     # Owner's decision (2026-12-03, review finding B4): a reachable RUNNER port is an accepted residual, reported but not
     # counted as a failure. Ollama's own port 11436 must still be refused: that one carries the management API.
     if [[ $s != 200 ]]; then ok "from the container, Docker's HTTP proxy cannot CONNECT to the agent's Ollama port $p ($s)"
-    elif [[ $p != 11436 ]]; then print -r -- "ACCEPTED RESIDUAL (owner, 2026-12-03): the agent Ollama's runner listens on random loopback ports that pf does not cover; any Docker container reaches them through Docker Desktop's HTTP proxy (port 3128, as the owner's account); accepted by the owner on 2026-12-03 as compute use / denial of service of the agent's LLM (runner API not examined) (port $p reachable)"
+    elif [[ $p != 11436 ]]; then print -r -- "ACCEPTED RESIDUAL (owner, 2026-12-03): the agent Ollama's runner listens on random loopback ports that pf does not cover; any Docker container reaches them through Docker Desktop's HTTP proxy (port 3128, as the owner's account); accepted by the owner on 2026-12-03: probably compute use / denial of service only (runner routes /health, /completion, /embedding, /load in Ollama as installed 2026-12; /load not tested; recheck after Ollama updates) (port $p reachable)"
     else bad "from the container, Docker's HTTP proxy CONNECTed to the agent's Ollama port 11436: the pf anchor is not in force"; fi
   done
 else

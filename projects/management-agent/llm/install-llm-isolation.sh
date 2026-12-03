@@ -18,8 +18,9 @@
 # Observed: each loaded model runs in a child process of the agent's Ollama that listens on a random 127.0.0.1 port, as
 # the owner's account, which the pf anchor does not cover; any Docker container (the agent's included) reaches it through
 # Docker Desktop's HTTP proxy (http.docker.internal:3128, connecting as the owner's account). Accepted by the owner on
-# 2026-12-03 as compute use / denial of service of the agent's LLM, with no follow-up. The runner's own API was NOT
-# examined: what else it allows is unknown. verify-llm-isolation.sh lists those ports as ACCEPTED RESIDUAL (not PASS,
+# 2026-12-03, with no follow-up, as what it is believed to allow: probably compute use / denial of service only (runner
+# routes /health, /completion, /embedding, /load in Ollama as installed 2026-12; /load not tested; recheck after Ollama
+# updates). verify-llm-isolation.sh lists those ports as ACCEPTED RESIDUAL (not PASS,
 # not FAIL); Ollama's own port 11436 reachable is still a FAIL.
 #
 # pf stays on: local.vmh000.llm-pf re-asserts the anchor and pf every 30 s, so a manual `pfctl -d` (or a flushed anchor)
@@ -131,6 +132,11 @@ if [ ! -s $S.now ] || [ ! -s $S ] || ! /usr/bin/cmp -s $S.now $S || [ $F -nt $S 
   fi
 fi
 /bin/rm -f $S.now
+# rv-agent (2026-12-02): the anchor only takes effect while the main ruleset references anchor "com.apple/*" (macOS's
+# /etc/pf.conf does). If that line is gone (pf.conf edited, another tool loaded its own ruleset), say so on every run;
+# this never edits pf.conf. ollama-guarded.sh then also sees the rule not in force and keeps Ollama stopped.
+/sbin/pfctl -sr 2>/dev/null | /usr/bin/grep -qF 'anchor "com.apple/*"' \
+  || log "ERROR: the main pf ruleset does not reference anchor \"com.apple/*\" (check /etc/pf.conf); the vmh000-llm anchor is not evaluated"
 # pf itself: enable it with a reference token, kept so the undo releases only this reference. If pf is not enabled
 # now, whatever the token file says, release the old token (it no longer counts) and enable it again.
 if ! /sbin/pfctl -si 2>/dev/null | /usr/bin/grep -q '^Status: Enabled'; then
