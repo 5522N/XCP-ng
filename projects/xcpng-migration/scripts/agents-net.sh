@@ -52,6 +52,11 @@ net=$(xe network-list name-label="$name" --minimal)
 if [ -z "$net" ]; then
   net=$(xe network-create name-label="$name" name-description="Private network for the sandboxes of owner $owner: no physical interface; egress only through agent-gw (projects/management-agent/PHASE7.md)") || { echo "FAIL network-create"; exit 1; }
   echo "created network $name $net"
+  # F22 (live deploy, 2026-12-03): XAPI refuses default-locking-mode on a network that has an active VIF ("Network has
+  # active VIFs"), so the default can only be set NOW, before agent-gw's NIC is plugged. A VIF nobody locked then passes
+  # nothing; agent-gw's own NIC is set explicitly to unlocked below, sandboxes are locked explicitly by new-vm.sh.
+  xe network-param-set uuid=$net default-locking-mode=disabled || { echo "FAIL could not set default-locking-mode on new network $name"; exit 1; }
+  echo "network $name: default-locking-mode disabled (set at creation)"
 fi
 case $net in *,*) echo "FAIL more than one network called $name"; exit 1 ;; esac
 v=$(xe vif-list vm-uuid=$gw network-uuid=$net --minimal)
@@ -85,8 +90,14 @@ if [ "$dl" != disabled ]; then
     case $(xe vif-param-get uuid=$x param-name=locking-mode) in locked|disabled) ;; *) open="$open $(xe vm-param-get uuid=$xvm param-name=name-label)" ;; esac
   done
   if [ -z "$open" ]; then
-    xe network-param-set uuid=$net default-locking-mode=disabled || { echo "FAIL could not set default-locking-mode on $name"; exit 1; }
-    echo "network $name: default-locking-mode disabled (was $dl): a VIF nobody locked passes nothing"
+    # XAPI refuses this while any VIF on the network is active (seen live 2026-12-03: "Network has active VIFs"; agent-gw's
+    # NIC always is). Then the default stays as it is: every VM's VIF on the network is already locked explicitly, which
+    # is what the broker's and the guard's checks require; the default only covers a VIF someone adds by hand.
+    if xe network-param-set uuid=$net default-locking-mode=disabled 2>/dev/null; then
+      echo "network $name: default-locking-mode disabled (was $dl): a VIF nobody locked passes nothing"
+    else
+      echo "NOTE network $name keeps default-locking-mode $dl: XAPI allows the change only with no active VIF on the network; every VM VIF on it is locked explicitly"
+    fi
   else
     echo "NOTE network $name keeps default-locking-mode $dl: the VIFs of$open are not locked (sbx-vif-lock.sh lock <vm>)"
   fi

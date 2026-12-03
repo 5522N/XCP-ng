@@ -12,9 +12,9 @@
 #                                        agent-gw-setup.sh (the reservation; DHCP serves only reserved MACs) and
 #                                        agents-net.sh ensure (switches the owner network's default to `disabled` once
 #                                        every VIF on it is locked), then check the sandbox still answers from agent-gw
-#        sbx-vif-lock.sh unlock <vm>     the undo: the VIF back to network_default with no allowed address, and the owner
-#                                        network's default back to `unlocked` (with `disabled` the VIF would pass nothing);
-#                                        then agent-gw-setup.sh (drops the reservation: the sandbox keeps its address until
+#        sbx-vif-lock.sh unlock <vm>     the undo: the VIF set EXPLICITLY to `unlocked` with no allowed address (XAPI will
+#                                        not change a network's default while a VIF on it is active, so the undo never
+#                                        depends on the default; seen live 2026-12-03); then agent-gw-setup.sh (drops the reservation: the sandbox keeps its address until
 #                                        its lease runs out, at most 12 h, and then gets none from the reservation-only
 #                                        DHCP; to undo the whole change, run master's agent-gw-setup.sh from before it)
 #
@@ -91,11 +91,11 @@ pmode=$(xe vif-param-get uuid=$vif param-name=locking-mode)
 pallow=$(xe vif-param-get uuid=$vif param-name=ipv4-allowed | tr -d ' ')
 echo "before: $name ($vm) owner $owner, NIC $vif mac $mac locking-mode $pmode ipv4-allowed '$pallow'"
 if [ "$op" = unlock ]; then
-  xe vif-param-set uuid=$vif locking-mode=network_default || fail "could not set locking-mode"
+  # EXPLICITLY unlocked, not network_default (live deploy, 2026-12-03): XAPI refuses to change a network's default while
+  # any VIF on it is active, so the undo cannot rely on putting the default back; an explicit mode works whatever the
+  # default is (with the default `disabled`, network_default would pass nothing).
+  xe vif-param-set uuid=$vif locking-mode=unlocked || fail "could not set locking-mode"
   xe vif-param-clear uuid=$vif param-name=ipv4-allowed || fail "could not clear ipv4-allowed"
-  # With the network's default `disabled`, an unlocked VIF would pass nothing: put the default back to unlocked.
-  dl=$(xe network-param-get uuid=$net param-name=default-locking-mode)
-  [ "$dl" = unlocked ] || { xe network-param-set uuid=$net default-locking-mode=unlocked || fail "could not set the network default"; echo "network agents-$owner: default-locking-mode $dl -> unlocked"; }
   echo "after: locking-mode $(xe vif-param-get uuid=$vif param-name=locking-mode) ipv4-allowed '$(xe vif-param-get uuid=$vif param-name=ipv4-allowed)'"
   echo "OK unlock $name $owner $mac"
   exit 0
