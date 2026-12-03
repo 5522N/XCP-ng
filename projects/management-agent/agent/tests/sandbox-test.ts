@@ -421,6 +421,7 @@ async function within(p: Promise<any>, ms: number) {
 		execAnswer = (p) => ({ ...p, status: "done", decision: { kind: "approved", via: "passkey" }, authorised_now: true });
 		for (const [why, rec] of [["halted", sandbox({ ...reachable, power_state: "Halted" })], ["interfaces not locked", sandbox({ ...reachable, vif_locked: false })],
 			["network not locked", sandbox({ ...reachable, net_locked: "true" })], ["no host key", sandbox({ ...reachable, host_key: " " })],
+			["a malformed host key", sandbox({ ...reachable, host_key: "AAAAbad" })], ["no valid address", sandbox({ ...reachable, ip_ok: false })],
 			["no F17 fields at all", sandbox({ vif_locked: undefined, net_locked: undefined, net_open: undefined, host_key: undefined })]] as const) {
 			broker["lab-a"] = rec;
 			const nBefore = posts.filter((p) => p.url === "plans").length;

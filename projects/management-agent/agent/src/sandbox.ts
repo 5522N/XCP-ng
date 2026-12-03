@@ -179,7 +179,11 @@ export function sandboxUnreachable(sb: any): string | undefined {
 	if (sb?.power_state !== "Running") return `it is ${String(sb?.power_state ?? "in an unknown state").slice(0, 20)}`;
 	if (sb?.vif_locked !== true) return "its network interface is not locked to its address";
 	if (sb?.net_locked !== true) return "its network is not locked";
-	if (typeof sb?.host_key !== "string" || !sb.host_key.trim()) return "the broker has no recorded host key for it";
+	// Same strictness as envFor (seam re-check, 2026-12-03): the key must decode as exactly one ed25519 key, and the record
+	// must carry a sandbox-network address the broker found valid; otherwise the owner could approve a command that the
+	// connection then refuses (nothing runs, but the approval is wasted and LOG.md says "done").
+	if (!recordedHostKey(sb?.host_key)) return "the broker has no valid recorded host key for it";
+	if (sb?.ip_ok !== true || !SBX_ADDR.test(String(sb?.ip ?? ""))) return "it has no valid sandbox-network address";
 	return undefined;
 }
 
