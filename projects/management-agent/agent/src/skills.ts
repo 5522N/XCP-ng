@@ -103,20 +103,34 @@ export function vmForOwner(v: any, me: string | undefined): any | undefined {
  *  at sandbox_create (plans.ts NAME_RE and OWNER_RE). Keep in step with them. */
 export const SANDBOX_NAME_RE = /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/;
 const OWNER_SHAPE = /^[a-z][a-z0-9-]{0,30}$/;
-/** F16 (team lead, 2026-12-02): another owner's sandbox as ops or triage may see it. Its name was chosen by that owner's
- *  agent (sandbox_create runs by policy), so it is shown only when it has the shape the broker enforces at create
- *  (a name set by hand in XO that does not is withheld); its guest-reported fields are removed; its tags are cut to the
- *  ones the broker itself sets ("sandbox", "contained", a well-formed "owner:<name>"), and any free text (a description,
- *  other tags) is dropped. Pure; exported for tests and for sandbox_list (sandbox.ts). */
+/** F16 (team lead, 2026-12-02; seam review 2026-12-03): another owner's sandbox as ops or triage may see it, as an
+ *  ALLOWLIST of fields (a denylist let every new field of the broker's record through, host keys and network names
+ *  included). Only:
+ *    name         shown only when it has the shape the broker enforces at create (its owner's agent chose it; a name set
+ *                 by hand in XO that does not is withheld)
+ *    owner        the same, against the owner-name shape (from the record's `owner`, else its "owner:<name>" tag)
+ *    uuid         when it is a plain uuid
+ *    power_state  one of XAPI's four states, else "(other)"
+ *    contained    true when the record or its tags say so
+ *    vif_locked, net_locked   true only when the broker's record says exactly true (F17's isolation fields)
+ *  Nothing else: no guest-reported fields, address, network or subnet names, host key, description, sizes or free tags.
+ *  Pure; exported for tests and for sandbox_list (sandbox.ts). */
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const POWER_STATES = new Set(["Running", "Halted", "Paused", "Suspended"]);
 export function foreignSandbox(v: any): any {
-	const out: any = { ...v };
-	for (const k of GUEST_FIELDS) delete out[k];
-	delete out.description;
-	if (typeof out.name !== "string" || !SANDBOX_NAME_RE.test(out.name)) out.name = "(withheld: not a plain sandbox name)";
-	if (out.owner !== undefined && out.owner !== null && !(typeof out.owner === "string" && OWNER_SHAPE.test(out.owner))) out.owner = "(withheld)";
-	if (Array.isArray(out.tags)) out.tags = out.tags.filter((t: unknown) => t === "sandbox" || t === "contained" || (typeof t === "string" && /^owner:/.test(t) && OWNER_SHAPE.test(t.slice(6))));
-	out.guest_fields = "withheld: another owner's sandbox (its guest agent's text is untrusted)";
-	return out;
+	const tags: unknown[] = Array.isArray(v?.tags) ? v.tags : [];
+	const owner = v?.owner !== undefined ? v.owner : sandboxOwner(v);
+	return {
+		name: typeof v?.name === "string" && SANDBOX_NAME_RE.test(v.name) ? v.name : "(withheld: not a plain sandbox name)",
+		owner: owner === null || owner === undefined ? null : typeof owner === "string" && OWNER_SHAPE.test(owner) ? owner : "(withheld)",
+		...(typeof v?.uuid === "string" && UUID_SHAPE.test(v.uuid) ? { uuid: v.uuid } : {}),
+		power_state: POWER_STATES.has(v?.power_state) ? v.power_state : "(other)",
+		contained: v?.contained === true || tags.includes("contained"),
+		vif_locked: v?.vif_locked === true,
+		net_locked: v?.net_locked === true,
+		sandbox: true,
+		guest_fields: "withheld: another owner's sandbox (only its name, owner, state and isolation flags are shown)",
+	};
 }
 /** vm_list's answer for conversation `me` (pure; exported for tests). A list that is not an array is passed on as it is
  *  (the broker's error shapes are objects with `error`). */

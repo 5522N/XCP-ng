@@ -469,6 +469,12 @@ function fakeRes() {
 	const setModel = readFileSync(join(here, "../set-model.sh"), "utf8"), installer = readFileSync(join(here, "../../llm/install-llm-isolation.sh"), "utf8");
 	check("F23: set-model.sh pins the model's digest (model-digest.py record) before it replaces model.conf",
 		/model-digest\.py record/.test(setModel) && setModel.indexOf("model-digest.py record") < setModel.indexOf("\\mv -f -- $tmp $conf"));
+	// Staged deploy (team lead, 2026-12-03): the store to pin is the RUNNING job's OLLAMA_MODELS, falling back to Ollama's
+	// default, never an empty path; OLLAMA_AGENT_MODELS still overrides.
+	check("F23: set-model.sh pins against OLLAMA_AGENT_MODELS, else the running job's OLLAMA_MODELS, else ~/.ollama/models, and refuses a store without manifests",
+		/pin_models=\$\{OLLAMA_AGENT_MODELS-\}/.test(setModel) && /launchctl print gui\/\$\(id -u\)\/local\.vmh000\.agent-llm/.test(setModel)
+		&& /\|\| pin_models=\$HOME\/\.ollama\/models/.test(setModel) && /\[\[ -n \$pin_models && -d \$pin_models\/manifests \]\]/.test(setModel)
+		&& !/HOME\/\.ollama-agent\/models\}/.test(setModel));
 	check("F23: the pf loader daemon runs every 30 s and pf-load.sh re-enables pf and reloads a missing or changed anchor",
 		/<key>StartInterval<\/key><integer>30<\/integer>/.test(installer) && /pf was not enabled: enabling it/.test(installer) && /cmp -s \$S\.now \$S/.test(installer));
 

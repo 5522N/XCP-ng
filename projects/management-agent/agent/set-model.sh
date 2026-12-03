@@ -114,8 +114,18 @@ if ! /usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.arg
 fi
 # F23 (rv-agent's answer, 2026-12-02): pin the model's files (the sha256 of its manifest in the agent's own store), so
 # that after a fail-closed stop ollama-guarded.sh serves again only if this model is still byte-for-byte the same.
-# OLLAMA_AGENT_MODELS overrides the store's location (default: the plist's OLLAMA_MODELS, ~/.ollama-agent/models).
-pin_models=${OLLAMA_AGENT_MODELS:-$HOME/.ollama-agent/models}
+# Which store: OLLAMA_AGENT_MODELS when set; otherwise the OLLAMA_MODELS of the RUNNING job local.vmh000.agent-llm (so
+# it is right both before F23's install, when today's plist sets none, and after it, when it sets ~/.ollama-agent/models);
+# otherwise Ollama's default ~/.ollama/models: the job sets none, or launchctl could not be read (team lead, 2026-12-03:
+# F23 is deployed last). Never an empty path: the result must be an existing folder, or set-model stops here.
+pin_models=${OLLAMA_AGENT_MODELS-}
+if [[ -z $pin_models ]]; then
+  pin_models=$(launchctl print gui/$(id -u)/local.vmh000.agent-llm 2>/dev/null \
+    | /usr/bin/awk -F'=> ' '/^[[:space:]]*OLLAMA_MODELS =>/ { sub(/[[:space:]]+$/, "", $2); print $2; exit }')
+  [[ -n $pin_models ]] || pin_models=$HOME/.ollama/models
+fi
+[[ -n $pin_models && -d $pin_models/manifests ]] || {
+  \rm -f -- $tmp; print -u2 "set-model: the agent's model store '${pin_models}' has no manifests folder (set OLLAMA_AGENT_MODELS); model.conf unchanged"; exit 1; }
 if ! /usr/bin/python3 -I ${here:h}/llm/model-digest.py record $pin_models $model $HOME/.local/share/vmh000-xcpng/agent-llm-model.json; then
   \rm -f -- $tmp; print -u2 "set-model: could not pin the digest of $model in $pin_models; model.conf unchanged"; exit 1
 fi

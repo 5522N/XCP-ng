@@ -2253,6 +2253,20 @@ async function selftest(): Promise<number> {
 		const exd = await pp.execute(sx.id);
 		check("F16: an approved sandbox_exec plan is marked done (authorised) without the operation lock or any job; a second execute returns the same",
 			exd.status === "done" && (exd.result as any)?.authorised === true && !exd.job && (await pp.execute(sx.id)).status === "done" && exd.decision?.via === "passkey");
+		// Seam review (2026-12-03): single use is the broker's: only the approved→done call carries authorised_now, it is never
+		// saved, and every later execute (or a read) returns the done plan without it.
+		const exAgain: any = await pp.execute(sx.id);
+		check("F16 seam: only the call that authorises a sandbox_exec carries authorised_now; a repeat and the stored plan do not",
+			(exd as any).authorised_now === true && exAgain.status === "done" && !("authorised_now" in exAgain) && !("authorised_now" in (pp.get(sx.id) as any)), JSON.stringify({ again: exAgain.authorised_now }));
+		// Seam review: sandbox_exec is re-checked for containment at execute (F08): approved, then contained, then denied.
+		const sxc = await pp.create({ verb: "sandbox_exec", args: { name: "sbx-a", command: "id" }, as_owner: "ops", key: "task-ex-cont" });
+		await pp.approve(sxc.id, signFor(sxc.id));
+		const sbxA = fakeVms.find((v) => v.name === "sbx-a")!;
+		sbxA.tags.push("contained");
+		const contCode = await tryP(() => pp.execute(sxc.id));
+		sbxA.tags.splice(sbxA.tags.indexOf("contained"), 1);
+		check("F16 seam: a sandbox_exec approved before its sandbox was contained is denied at execute (409), never authorised",
+			contCode === "409" && pp.get(sxc.id).status === "denied" && !(pp.get(sxc.id) as any).result, `${contCode} ${pp.get(sxc.id).status}`);
 		check("contain: a reason is required", (await tryP(() => pp.create({ verb: "vm_contain", args: { name: "sbx-a", reason: "x" }, as_owner: "alpha", key: "task-c6" }))) === "400");
 		check("contain: an already contained VM is refused", (await tryP(() => pp.create({ verb: "vm_contain", args: { name: "sbx-held", reason: "again please" }, as_owner: "alpha", key: "task-c7" }))) === "409");
 		// Containment does not wait for the operation lock: hold it, then execute.
