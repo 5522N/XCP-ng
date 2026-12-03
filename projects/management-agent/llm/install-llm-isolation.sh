@@ -14,13 +14,16 @@
 # refuses every connection to the Ollama port (11436) that does not come from that account. Everything else reaches
 # Ollama only through the proxy, which needs a token (llm-proxy.ts).
 #
-# ACCEPTED RESIDUAL (owner's decision, 2026-12-03; review finding B4): this does NOT cover Ollama's RUNNER processes. Each
-# loaded model runs in a child process that listens on a random 127.0.0.1 port, as the owner's account, with no
-# authentication; Docker Desktop's proxy (also the owner's account) can reach it, so the agent container (or any
-# container) can send it inference requests directly. That gives compute use and denial of service only: the runner has
-# no create, delete, pull or copy endpoints, so the model store and the management API stay behind pf and the token
-# proxy. The owner accepted this residual with no follow-up (no separate account for Ollama, no other runtime);
-# verify-llm-isolation.sh lists the runner ports as ACCEPTED RESIDUAL, not as failures.
+# ACCEPTED RESIDUAL (owner's decision, 2026-12-03; review finding B4): this does NOT cover Ollama's RUNNER processes.
+# Observed: each loaded model runs in a child process of the agent's Ollama that listens on a random 127.0.0.1 port, as
+# the owner's account, which the pf anchor does not cover; any Docker container (the agent's included) reaches it through
+# Docker Desktop's HTTP proxy (http.docker.internal:3128, connecting as the owner's account). Accepted by the owner on
+# 2026-12-03 as compute use / denial of service of the agent's LLM, with no follow-up. The runner's own API was NOT
+# examined: what else it allows is unknown. verify-llm-isolation.sh lists those ports as ACCEPTED RESIDUAL (not PASS,
+# not FAIL); Ollama's own port 11436 reachable is still a FAIL.
+#
+# pf stays on: local.vmh000.llm-pf re-asserts the anchor and pf every 30 s, so a manual `pfctl -d` (or a flushed anchor)
+# is undone within 30 s. The way to turn this off is sudo zsh projects/management-agent/llm/remove-llm-isolation.sh.
 #
 # What it installs (root-owned, outside the home folder, so the hidden account needs nothing from the owner's home and
 # the owner's account cannot change the files root runs at boot). n7 (review): the proxy itself runs on the Homebrew node

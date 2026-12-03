@@ -15,9 +15,10 @@
 #      serves /v1/models with it (200). The container's token is read inside the container and never printed;
 #   4. the agent's Ollama uses its own model store (OLLAMA_MODELS is not the everyday ~/.ollama/models);
 #   5. (--other-account) the account nobody cannot connect to Ollama; the proxy's account can (the positive control).
-#   Ollama's runner ports (random, one per loaded model) are probed too and, when reachable from the container, listed as
-#   "ACCEPTED RESIDUAL (owner, 2026-12-03): runner reachable via Docker proxy — compute/DoS only", NOT counted as a FAIL
-#   (owner's decision on review finding B4); every other check must PASS.
+#   Ollama's runner ports (random, one per loaded model: the listening ports of the agent Ollama's process tree other
+#   than 11436) are probed too and, when reachable from the container, listed as ACCEPTED RESIDUAL (owner's decision on
+#   review finding B4, 2026-12-03). Such a line is neither a PASS nor a FAIL and does not change the exit code; every
+#   other check still fails closed, and 11436 reachable is always a FAIL.
 set -u
 here=${0:A:h}
 fails=0
@@ -66,14 +67,18 @@ pc=($(docker exec vmh000-agent node -e "$cprobe" 11435 ${ports} 2>/dev/null))
 if [[ ${pc[1]-} == 200 ]]; then
   ok "positive control: Docker's HTTP proxy CONNECTs from the container to the LLM proxy's port 11435 (so 'unreachable' below means refused)"
   (( ${#ports} )) || bad "found no listening port of the agent's Ollama tree (is local.vmh000.agent-llm running?)"
+  (( ${#ports} && ! ${ports[(Ie)11436]} )) && bad "the agent Ollama's process tree does not listen on 11436 (ports: ${ports[*]})"
+  (( ${#pc} == ${#ports} + 1 )) || bad "the container's probe answered ${#pc} value(s) for $(( ${#ports} + 1 )) port(s): ${pc[*]}"
   (( ${#runners} )) || print "NOTE  no runner is listening (no model loaded): load one (zsh agent/set-model.sh <model>) and rerun to probe the runner ports"
   # (zsh's {1..0} counts DOWN to 0, so iterate over indices only when there is at least one port.)
   (( ${#ports} )) && for i in {1..${#ports}}; do
     p=${ports[i]} s=${pc[i+1]-none}
+    # A missing answer is not a refusal: only "unreachable" or a non-200 status from the proxy counts as cannot-CONNECT.
+    [[ $s == none ]] && { bad "no probe answer for the agent's Ollama port $p"; continue; }
     # Owner's decision (2026-12-03, review finding B4): a reachable RUNNER port is an accepted residual, reported but not
     # counted as a failure. Ollama's own port 11436 must still be refused: that one carries the management API.
     if [[ $s != 200 ]]; then ok "from the container, Docker's HTTP proxy cannot CONNECT to the agent's Ollama port $p ($s)"
-    elif [[ $p != 11436 ]]; then print "ACCEPTED RESIDUAL (owner, 2026-12-03): runner reachable via Docker proxy — compute/DoS only (port $p)"
+    elif [[ $p != 11436 ]]; then print -r -- "ACCEPTED RESIDUAL (owner, 2026-12-03): the agent Ollama's runner listens on random loopback ports that pf does not cover; any Docker container reaches them through Docker Desktop's HTTP proxy (port 3128, as the owner's account); accepted by the owner on 2026-12-03 as compute use / denial of service of the agent's LLM (runner API not examined) (port $p reachable)"
     else bad "from the container, Docker's HTTP proxy CONNECTed to the agent's Ollama port 11436: the pf anchor is not in force"; fi
   done
 else
