@@ -50,7 +50,7 @@ export const AGENT_ALLOWED: ReadonlyArray<{ method: string; path: string }> = [
 /** The largest request body passed on (a whole conversation in a 65k-token context is well under 1 MiB of JSON). */
 export const MAX_BODY = 16 * 1024 * 1024;
 /** The digests file: two lines, "agent <64 hex>" and "admin <64 hex>" (root-owned, not secret). */
-export const TOKEN_HASHES = process.env.LLM_TOKEN_HASHES ?? "/usr/local/etc/vmh000-llm/tokens.sha256";
+export const TOKEN_HASHES = process.env.LLM_TOKEN_HASHES ?? "/usr/local/libexec/vmh000-llm/tokens.sha256";
 export type Hashes = { agent: Buffer; admin: Buffer };
 
 /** Parse the digests file. Throws on anything but exactly one well-formed agent line and one admin line, which differ. */

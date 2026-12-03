@@ -19,7 +19,7 @@ if [[ -s /var/run/vmh000-llm-pf.token ]]; then
   /sbin/pfctl -X "$(/bin/cat /var/run/vmh000-llm-pf.token)" 2>/dev/null && print "pf reference released"
 fi
 /bin/rm -f /var/run/vmh000-llm-pf.token /var/run/vmh000-llm-pf.rules /var/run/vmh000-llm-pf.rules.now /etc/pf.anchors/vmh000-llm /Library/Logs/vmh000-llm-proxy.log /var/log/vmh000-llm-pf.log
-/bin/rm -f /usr/local/libexec/vmh000-llm/llm-proxy.ts /usr/local/libexec/vmh000-llm/package.json /usr/local/libexec/vmh000-llm/pf-load.sh /usr/local/etc/vmh000-llm/tokens.sha256
+/bin/rm -f /usr/local/libexec/vmh000-llm/llm-proxy.ts /usr/local/libexec/vmh000-llm/package.json /usr/local/libexec/vmh000-llm/pf-load.sh /usr/local/libexec/vmh000-llm/tokens.sha256 /usr/local/etc/vmh000-llm/tokens.sha256
 /bin/rmdir /usr/local/libexec/vmh000-llm /usr/local/etc/vmh000-llm 2>/dev/null
 if /usr/bin/dscl . -read /Users/_vmh000llm >/dev/null 2>&1; then /usr/bin/dscl . -delete /Users/_vmh000llm && print "hidden account _vmh000llm deleted"; fi
 print "pf: $(/sbin/pfctl -si 2>/dev/null | /usr/bin/awk '/^Status:/ { print $2 }')"

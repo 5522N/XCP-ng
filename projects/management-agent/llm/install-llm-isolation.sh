@@ -33,7 +33,7 @@
 #   user _vmh000llm (hidden, no shell, no home, uid in 450-499)      runs the proxy and nothing else
 #   /usr/local/libexec/vmh000-llm/llm-proxy.ts, package.json         a copy of the proxy (rerun after editing it)
 #   /usr/local/libexec/vmh000-llm/pf-load.sh                          loads the pf anchor at boot and re-asserts it every 30 s
-#   /usr/local/etc/vmh000-llm/tokens.sha256                           the token digests (not secret)
+#   /usr/local/libexec/vmh000-llm/tokens.sha256                       the token digests (not secret)
 #   /etc/pf.anchors/vmh000-llm                                        the anchor: port 11436 for _vmh000llm only
 #   /Library/LaunchDaemons/local.vmh000.llm-pf.plist                  runs pf-load.sh at boot, now, and every 30 s
 #   /Library/LaunchDaemons/local.vmh000.agent-llm-proxy.plist         the proxy, as _vmh000llm, on 127.0.0.1:11435
@@ -57,7 +57,9 @@ ownerhome=$(/usr/bin/dscl . -read /Users/$(/usr/bin/id -un $owner) NFSHomeDirect
 staged=$ownerhome/.local/share/vmh000-xcpng/llm-token-hashes
 NODE=/opt/homebrew/bin/node
 ACCT=_vmh000llm PORT=11436 ANCHOR=com.apple/250.vmh000-llm
-LIB=/usr/local/libexec/vmh000-llm ETC=/usr/local/etc/vmh000-llm PF=/etc/pf.anchors/vmh000-llm
+# The digests live beside the proxy in its own root-owned folder (live deploy 2026-12-03): /usr/local/etc is often the
+# owner's (a user-level installer made it), and root must not read the proxy's configuration from a folder the owner can write.
+LIB=/usr/local/libexec/vmh000-llm ETC=/usr/local/libexec/vmh000-llm PF=/etc/pf.anchors/vmh000-llm
 PFPLIST=/Library/LaunchDaemons/local.vmh000.llm-pf.plist PXPLIST=/Library/LaunchDaemons/local.vmh000.agent-llm-proxy.plist
 LOGF=/Library/Logs/vmh000-llm-proxy.log
 
@@ -67,7 +69,7 @@ LOGF=/Library/Logs/vmh000-llm-proxy.log
 /usr/bin/grep -Eq '^agent [0-9a-f]{64}$' $staged && /usr/bin/grep -Eq '^admin [0-9a-f]{64}$' $staged \
   || { print -u2 "install-llm-isolation: $staged is not two digest lines (rerun llm-token-hashes.sh)"; exit 1; }
 # Root runs files from these folders: each must be root's and writable by nobody else.
-for d in /usr/local /usr/local/libexec /usr/local/etc; do
+for d in /usr/local /usr/local/libexec; do
   [[ -e $d ]] || continue
   [[ $(/usr/bin/stat -L -f '%u' $d) == 0 && $(/usr/bin/stat -L -f '%Lp' $d) != *[2367]? && $(/usr/bin/stat -L -f '%Lp' $d) != *[2367] ]] \
     || { print -u2 "install-llm-isolation: $d is not root's or is writable by others ($(/usr/bin/stat -f '%Su %Sp' $d)); not installing"; exit 1; }
@@ -184,7 +186,7 @@ PLISTEOF
   <array><string>/opt/homebrew/bin/node</string><string>/usr/local/libexec/vmh000-llm/llm-proxy.ts</string></array>
   <key>WorkingDirectory</key><string>/usr/local/libexec/vmh000-llm</string>
   <key>EnvironmentVariables</key>
-  <dict><key>LLM_TOKEN_HASHES</key><string>/usr/local/etc/vmh000-llm/tokens.sha256</string></dict>
+  <dict><key>LLM_TOKEN_HASHES</key><string>/usr/local/libexec/vmh000-llm/tokens.sha256</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
