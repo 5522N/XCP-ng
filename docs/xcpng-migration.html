@@ -1081,7 +1081,7 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
   <div class="chapter-head">
     <div class="section-label accent">08 · running it</div>
     <h2 class="display-md" id="h-run">From a migration to a managed host, the same evening</h2>
-    <p class="body-lg ink-2" style="max-width:72ch">By 18:09 the host was handed over to an agent through a Claude Code skill: access paths, inventory, safety rules and the scripts. The rest of the evening turned one-off work into routine.</p>
+    <p class="body-lg ink-2" style="max-width:72ch">By 18:09 the host was handed over to an agent through a Claude Code skill: access paths, inventory, safety rules and the scripts. The rest of the evening turned one-off work into routine. Where a tab below says "since then", it reports a change made after the day, up to the security deploy of 2026.12.02–03.</p>
   </div>
   <div class="tabs" role="tablist" aria-label="Operations" id="run-tabs">
     <button class="tab" role="tab" aria-selected="true">credentials</button>
@@ -1097,7 +1097,7 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
       <div class="prose">
         <p><b>The owner's condition.</b> No password could reach the AI provider, yet the agent had to log in to a hypervisor, a management VM, two guests and an iLO. Anything an agent types into a tool, or a tool prints, becomes conversation.</p>
         <p><b>So scripts hold the secrets, not the conversation.</b> Every credential is an item in the macOS Keychain. Only <code>secrets.sh</code> reads or writes them, and it hands each value to its tool by standard input, an <code>SSH_ASKPASS</code> helper or <code>curl -K -</code>: never as an argument, never printed. When a login failed, scripts answered yes/no questions about the value (its length, its character classes) instead of showing it.</p>
-        <p><b>Then every password was rotated</b> to 40 random characters (the iLO to 39, its maximum), each new one proven by a fresh login before it replaced the old one. The temporary <code>.env</code> used during setup was deleted.</p>
+        <p><b>Then every password was rotated</b> to 40 random characters (the iLO to 39, its maximum), each new one proven by a fresh login before it replaced the old one. The temporary <code>.env</code> used during setup was deleted. <i>Since then:</i> dom0's root password was rotated again on 2026.12.03, and the scripts reach Xen Orchestra and the iLO only with their keys pinned.</p>
         <div class="callout warn"><span class="label">limit</span><div>This is discipline plus tooling, not isolation: the agent's shell could read the Keychain, and a buggy script could leak a value. Two hooks catch the common slips. The management agent later moved the credentials behind a broker (<a href="management-agent.html#security">security, on its page</a>).</div></div>
       </div>
       <div class="stepper dg" id="rot">
@@ -1114,7 +1114,7 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
       <div class="stack">
         <div class="prose">
           <p><b>Pre-authorised, monthly, automatic.</b> Guest OS and Azure Arc agent updates need no approval each time (dom0, Xen Orchestra and firmware still do). A LaunchAgent on the Mac starts <code>patch-monthly.sh</code> at 03:30 every day; it does real work once a month, on or after the <b>Wednesday after Patch Tuesday</b>, and only when every host health check passes.</p>
-          <p><b>One VM at a time:</b> snapshot, update, a clean reboot through Xen Orchestra if needed, then checks: no failed units, the guest agent running, nothing pending, the new kernel running, Azure Arc "Connected" (Sentinel watches the guests through it). Then the snapshot is deleted. The last line is a contract: <code>PATCH_OK</code>, or <code>PATCH_FAILED &lt;reason&gt;</code> with the snapshot kept.</p>
+          <p><b>One VM at a time:</b> snapshot, update, a clean reboot through Xen Orchestra if needed, then checks: no failed units, the guest agent running, nothing pending, the new kernel running, Azure Arc "Connected" (Sentinel watches the guests through it). Then the snapshot is deleted. The last line is a contract: <code>PATCH_OK</code>, or <code>PATCH_FAILED &lt;reason&gt;</code> with the snapshot kept. <i>Since then:</i> each run is unattended, time-limited and bound to the VM's uuid, a VM fails only for units the update newly broke, and the first real monthly run is due on 2026.12.09.</p>
           <p><b>Windows</b> goes through OpenSSH and a SYSTEM scheduled task, because Windows Update refuses to install from a remote logon. <b>Arch</b> upgrades stop if the Arch news has an item newer than the last upgrade, until a person has read it.</p>
         </div>
       </div>
@@ -1134,7 +1134,7 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
     <div class="two">
       <div class="prose">
         <p><b>New VMs are Rocky Linux and Arch Linux</b> (the owner's choice), built by <code>new-vm.sh &lt;rocky9|rocky10|arch&gt; …</code> in about two minutes. The script fetches the official cloud image and checks it against a checksum <i>and</i> a pinned signing key, imports it, and configures the first boot with cloud-init: a user <code>ops</code> with the agent's key, a per-VM console password kept in the Keychain, and the XCP-ng guest agent. It reports success only after its own checks pass.</p>
-        <p>Azure Arc supports Rocky 9 but not Rocky 10 or Arch, so a VM that must be visible in Sentinel is built as Rocky 9. Seven throwaway test VMs proved the builds and the patch routine on all three, then were destroyed with the owner's OK.</p>
+        <p>Azure Arc supports Rocky 9 but not Rocky 10 or Arch, so a VM that must be visible in Sentinel is built as Rocky 9. Seven throwaway test VMs proved the builds and the patch routine on all three, then were destroyed with the owner's OK. <i>Since then:</i> new VMs install their updates at first boot, and sandbox VMs get NICs locked to one MAC and address and an SSH host key recorded on the VM.</p>
       </div>
       <div class="dg window"><div class="window-bar"><span>[&gt;_]</span><span>[ new-vm.sh ]</span><span></span></div>
         <div class="window-body"><svg viewBox="0 0 520 300" id="nv-svg" role="img" aria-label="New VM build steps"></svg></div>
@@ -1148,7 +1148,7 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
       <div class="stack">
         <div class="section-label">host-health.sh · pass or fail per check</div>
         <div class="checks" style="grid-template-columns:1fr"><ul id="hh"></ul></div>
-        <p class="body-sm ink-2">Run after any change or reboot. The 20:03 host reboot test passed every check: XAPI back in under 4 minutes, <code class="inline-code">xo</code> started by itself, Xen Orchestra connected after about 6 minutes, the SD backup partition mounted, the write cache still on, management on the bond.</p>
+        <p class="body-sm ink-2">Run after any change or reboot. Twelve checks since 2026.12.03 (the SD card's config backup and Xen Orchestra verifying dom0's certificate were added). The 20:03 host reboot test passed every check of the day: XAPI back in under 4 minutes, <code class="inline-code">xo</code> started by itself, Xen Orchestra connected after about 6 minutes, the SD backup partition mounted, the write cache still on, management on the bond.</p>
       </div>
       <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ what protects what ]</span><span></span></div>
         <div class="window-body flush">
@@ -1216,7 +1216,7 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
         <li><span><b>No copy off the host.</b> Nightly backups sit on the host's own RAID 10. They cover mistakes and bad patches, not the loss of the host, until the NAS arrives.</span></li>
         <li><span><b>A UPS.</b> The drive write cache has no battery behind it.</span></li>
         <li><span><b>Proved only in part:</b> the pool database restore (dry run passed), bond failover (no cable pulled), the Windows patch reboot branch.</span></li>
-        <li><span><b>Housekeeping:</b> a real TLS certificate for Xen Orchestra, stale UEFI boot entries, iLO and BIOS firmware, the RHEL guest's Red Hat registration (it gets no updates until it is renewed).</span></li>
+        <li><span><b>Housekeeping:</b> a real TLS certificate for Xen Orchestra (it does verify dom0's own certificate since 2026.12.03), stale UEFI boot entries, iLO and BIOS firmware, the RHEL guest's Red Hat registration (it gets no updates until it is renewed).</span></li>
       </ul>
     </div>
     <div class="prose">
@@ -1231,7 +1231,7 @@ B=$(<span class="f">xe</span> bond-create network-uuid=$NB pif-uuids=$P0,$P1 mod
     <ul><li>projects/xcpng-migration/GUIDE.md</li><li>FINDINGS.md · PLAN.md · LOG.md · CHANGES.md</li><li>scripts/ · host/ · installer/ · sdcard/ · xo-vm/</li><li>docs/management-agent.html (the agent)</li></ul>
   </div>
   <div><div class="section-label">this page</div>
-    <p style="margin-top:var(--sp-3)">Written 2026.11.30. One file, no network requests; fonts load from <code class="inline-code">docs/fonts</code>. Keys: 1–9 chapters, T theme, ← → inside the hero and the steppers. Code excerpts are abridged and show placeholders where the real files hold addresses.</p>
+    <p style="margin-top:var(--sp-3)">Written 2026.11.30; "since then" notes added 2026.12.03. One file, no network requests; fonts load from <code class="inline-code">docs/fonts</code>. Keys: 1–9 chapters, T theme, ← → inside the hero and the steppers. Code excerpts are abridged and show placeholders where the real files hold addresses.</p>
   </div>
   <div><div class="section-label">colophon</div>
     <p style="margin-top:var(--sp-3)">Set in Instrument Sans and JetBrains Mono (SIL Open Font License) in the Intersect design system. Fig. 0 is an isometric SVG built by <code class="inline-code">docs/figures/hero-migration.mjs</code> with the anatomy drawing kit.</p>
@@ -1507,7 +1507,8 @@ $$(".bars").forEach((b) => { if (!b.closest("#diag")) barObs.observe(b); });
 /* ---------- Fig. 5: GRUB menu on the SD card ---------- */
 const GRUB = [
   ["vmh000 DRY RUN: installer shell, installs nothing (COM2)", "The default, on purpose. Boots Xen and the installer kernel into a root shell on the serial console with a static address, and installs nothing. Used for the 15:19 dry run and kept as the recovery shell: a wrong boot can never wipe a disk."],
-  ["vmh000 UNATTENDED INSTALL: WIPES the primary disk (COM2)", "Fetches the answer file and packages from the Mac over HTTP and installs to the volume named in it. Never the default; chosen by hand on the serial console at 16:06. Needs the Mac's one-off HTTP server and a freshly rendered answer file."],
+  ["vmh000 CHECK the unattended image: installer shell, installs nothing (COM2)", "Added 2026.12.03. Boots the unattended image into the same harmless shell, to prove the image and its embedded answer file are on the card and intact. Tested on the host that day."],
+  ["vmh000 UNATTENDED INSTALL: WIPES the primary disk (answer file on this card) (COM2)", "Installs to the volume named in the answer file. Never the default. On the day it fetched the answer file and packages from the Mac over HTTP (chosen by hand at 16:06); since 2026.12.03 the answer file is embedded in an image on the card, so the Mac is no longer needed."],
   ["Interactive install (COM2)", "The stock interactive installer, mirrored to COM2."],
   ["Interactive install (stock, COM1/VGA)", "Unchanged from the ISO: for a person at the screen."],
   ["Safe mode install (COM2)", "The stock safe-mode options, on COM2."],
@@ -1673,13 +1674,13 @@ stepper("rot", (svg) => {
 })();
 
 /* ---------- health checks ---------- */
-$("#hh").innerHTML = ["dom0 SSH (key, uptime)", "XAPI / host enabled", "Local storage SR attached", "SD backup mount", "drive write cache enabled", "management PIF (the bond)", "VM xo auto-start (running)", "XO API + agent token (host connected)", "Local storage space under 85 %", "XO backup disk under 85 %"].map((t, i) => `<li><span class="ok">PASS</span><span>${String(i + 1).padStart(2, "0")} · ${esc(t)}</span></li>`).join("");
+$("#hh").innerHTML = ["dom0 SSH (key, uptime)", "XAPI / host enabled", "Local storage SR attached", "SD backup mount", "drive write cache enabled", "management PIF (the bond)", "VM xo auto-start (running)", "XO API + agent token (host connected)", "XO verifies dom0's certificate (added later)", "Local storage space under 85 %", "SD config backup fresh (added later)", "XO backup disk under 85 %"].map((t, i) => `<li><span class="ok">PASS</span><span>${String(i + 1).padStart(2, "0")} · ${esc(t)}</span></li>`).join("");
 
 /* ---------- recovery ---------- */
 const REC = [
   { steps: ["Revert the VM's latest snapshot (patch runs keep theirs on failure).", "Or restore last night's XO backup as a new copy, without starting it: xo-backup.sh restore.", "Compare, then swap the copy in."], note: "The VM copies that were on the Mac for import-vm.sh were deleted on 2026.11.30; nightly backups on the host are the fallback until the NAS." },
   { steps: ["Through the iLO (Redfish), one-time boot to the SD card: target HD.SD.1.1.", "The default entry is a root shell on COM2 that installs nothing; reach it with vsp over iLO SSH.", "Inspect the array (the H240 volume), the disks and the boot entries from there."], note: "The firmware boots the SD card before the disks once it is bootable, so every other target uses a one-time boot." },
-  { steps: ["Reinstall from the SD card (entry 1 needs the Mac's HTTP server and a rendered answer file).", "Restore the pool database from SD p2: gunzip the latest dump from /mnt/sdbackup/pool-db/.", "xe pool-restore-database file-name=… dry-run=true, then again without dry-run.", "Restore the dom0 files you need from /mnt/sdbackup/dom0-files/."], note: "Only the dry run has been exercised (18:14, 'Dry-run backup restore successful'). The answer file used here is a FRESH install and would wipe the SR: choose upgrade, or keep the SR, to keep VM disks." },
+  { steps: ["Reinstall from the SD card. Since 2026.12.03 the unattended image carries its own answer file, so the Mac's HTTP server is no longer needed; a CHECK entry boots that image into a shell that installs nothing, and was tested on the host that day.", "Restore the pool database from SD p2: gunzip the latest dump from /mnt/sdbackup/pool-db/.", "xe pool-restore-database file-name=… dry-run=true, then again without dry-run.", "Restore the dom0 files you need from /mnt/sdbackup/dom0-files/."], note: "Only the dry run of the restore has been exercised (18:14, 'Dry-run backup restore successful'), and the CHECK entry of the new image (2026.12.03). The embedded answer file is a FRESH install and would wipe the SR: choose upgrade, or keep the SR, to keep VM disks." },
 ];
 function rec(i) {
   $$("[data-rec]").forEach((b) => { const on = Number(b.dataset.rec) === i; b.classList.toggle("active", on); b.setAttribute("aria-pressed", on); });

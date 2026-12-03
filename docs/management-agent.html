@@ -541,12 +541,12 @@ document.addEventListener("DOMContentLoaded", () => {
     </figure>
   </div>
   <dl class="meta-band">
-    <div class="meta-row"><dt>status</dt><dd>phases 2–8 live</dd></div>
-    <div class="meta-row"><dt>as of</dt><dd>2026.11.30</dd></div>
+    <div class="meta-row"><dt>status</dt><dd>phases 2–9 live</dd></div>
+    <div class="meta-row"><dt>as of</dt><dd>2026.12.03</dd></div>
     <div class="meta-row"><dt>model</dt><dd>qwen3.8 27b (mlx), set in model.conf</dd></div>
     <div class="meta-row"><dt>runtime</dt><dd>docker · launchd</dd></div>
     <div class="meta-row"><dt>framework</dt><dd>pi-durable 1.7.0</dd></div>
-    <div class="meta-row"><dt>broker self-test</dt><dd>159 checks pass</dd></div>
+    <div class="meta-row"><dt>broker self-test</dt><dd>579 checks pass</dd></div>
   </dl>
 </section>
 
@@ -568,9 +568,9 @@ document.addEventListener("DOMContentLoaded", () => {
     </div>
   </div>
   <div class="stats" style="margin-top:var(--sp-7)">
-    <div class="stat hot"><span class="label muted">broker self-test</span><span class="value">159</span><span class="delta">checks, all pass</span></div>
+    <div class="stat hot"><span class="label muted">broker self-test</span><span class="value">579</span><span class="delta">checks, all pass</span></div>
     <div class="stat"><span class="label muted">isolation gate</span><span class="value">21/21</span><span class="delta">run twice, 2026.11.30</span></div>
-    <div class="stat"><span class="label muted">standing duties</span><span class="value">8</span><span class="delta">durable, model-free</span></div>
+    <div class="stat"><span class="label muted">standing duties</span><span class="value">10</span><span class="delta">durable, model-free</span></div>
     <div class="stat"><span class="label muted">routine runbooks</span><span class="value">6</span><span class="delta">limits + breaker</span></div>
     <div class="stat"><span class="label muted">guard rules</span><span class="value">5</span><span class="delta">every 30 s</span></div>
     <div class="stat"><span class="label muted">containment</span><span class="value">16 s</span><span class="delta">probe → pause, live test</span></div>
@@ -653,7 +653,7 @@ document.addEventListener("DOMContentLoaded", () => {
             <tbody>
               <tr><td>agent</td><td class="mono">docker</td><td>Disposable, restartable, no host credentials; its state is one SQLite file on a named volume.</td></tr>
               <tr><td>broker</td><td class="mono">launchd, native</td><td>The proven scripts are macOS-bound (zsh, <code class="inline-code">security</code>, <code class="inline-code">hdiutil</code>, launchd); the Keychain stays the only store.</td></tr>
-              <tr><td>model</td><td class="mono">ollama, native</td><td>Docker Desktop's Linux VM has no Metal GPU; a dedicated Ollama on its own loopback port runs the model on the M2 Ultra. The model is configuration: <code>agent/model.conf</code>, switched with <code>set-model.sh</code>.</td></tr>
+              <tr><td>model</td><td class="mono">ollama, native</td><td>Docker Desktop's Linux VM has no Metal GPU; a dedicated Ollama with its own model store runs the model on the M2 Ultra, reachable only through a token proxy. The model is configuration: <code>agent/model.conf</code>, switched with <code>set-model.sh</code>, which pins its digest.</td></tr>
             </tbody>
           </table>
         </div>
@@ -661,7 +661,7 @@ document.addEventListener("DOMContentLoaded", () => {
       <ul class="list">
         <li><span><b>Non-root, no capabilities.</b> <code class="inline-code">USER node</code>, <code class="inline-code">cap_drop: [ALL]</code>, <code class="inline-code">no-new-privileges</code>, a 2 GiB memory limit and a tmpfs <code class="inline-code">/tmp</code>.</span></li>
         <li><span><b>Loopback only.</b> The console and MCP port is published on the Mac's loopback interface, never the LAN (decision D5).</span></li>
-        <li><span><b>Secrets as files, not variables.</b> <code class="inline-code">up.sh</code> reads three items from the Keychain into its own environment; Compose copies them to <code class="inline-code">/run/secrets/*</code> inside the container. They never land in a file in the home folder and <code class="inline-code">docker inspect</code> does not show them.</span></li>
+        <li><span><b>Secrets as files, not variables.</b> <code class="inline-code">up.sh</code> reads four items from the Keychain into its own environment; Compose copies them to <code class="inline-code">/run/secrets/*</code> inside the container. They never land in a file in the home folder and <code class="inline-code">docker inspect</code> does not show them.</span></li>
         <li><span><b>Pinned, script-free install.</b> <code class="inline-code">npm ci --omit=dev --ignore-scripts</code> against pinned 1.7.0 pi packages: nothing in the dependency tree runs an install script.</span></li>
         <li><span><b>Clean shutdown, self-healing start.</b> tini as PID 1 delivers SIGTERM so the Harness closes cleanly; <code class="inline-code">restart: unless-stopped</code> and a health check bring it back.</span></li>
         <li><span><b>State on a named volume.</b> <code class="inline-code">vmh000-agent-data</code> holds <code class="inline-code">agent.sqlite</code>; a rebuild or a recreated container keeps every conversation.</span></li>
@@ -683,7 +683,7 @@ document.addEventListener("DOMContentLoaded", () => {
       <span class="k">APPROVAL_TTL_S</span>: <span class="s">${APPROVAL_TTL_S:-86400}</span>
     <span class="k">volumes</span>:
       - agent-data:/data          <span class="c"># SQLite WAL: named volume, not a bind mount</span>
-    <span class="k">secrets</span>: [broker_token, agent_api_token, sandbox_ssh_key]
+    <span class="k">secrets</span>: [broker_token, agent_api_token, sandbox_ssh_key, llm_token]
     <span class="k">cap_drop</span>: [ALL]
     <span class="k">security_opt</span>: [<span class="s">"no-new-privileges:true"</span>]
     <span class="k">tmpfs</span>: [/tmp]
@@ -693,7 +693,8 @@ document.addEventListener("DOMContentLoaded", () => {
 <span class="k">secrets</span>:
   <span class="k">broker_token</span>:    { <span class="k">environment</span>: BROKER_TOKEN }
   <span class="k">agent_api_token</span>: { <span class="k">environment</span>: AGENT_API_TOKEN }
-  <span class="k">sandbox_ssh_key</span>: { <span class="k">environment</span>: SANDBOX_SSH_KEY }  <span class="c"># opens sandboxes only</span></pre>
+  <span class="k">sandbox_ssh_key</span>: { <span class="k">environment</span>: SANDBOX_SSH_KEY }  <span class="c"># opens sandboxes only</span>
+  <span class="k">llm_token</span>:       { <span class="k">environment</span>: AGENT_LLM_TOKEN }  <span class="c"># the model proxy, nothing else</span></pre>
       </div>
       <div>
         <div class="code-title"><span>agent/Dockerfile · abridged</span><button class="btn copy" data-copy="dkf">copy</button></div>
@@ -710,7 +711,7 @@ document.addEventListener("DOMContentLoaded", () => {
 <span class="k">ENTRYPOINT</span> [<span class="s">"/usr/bin/tini"</span>, <span class="s">"--"</span>]
 <span class="k">CMD</span> [<span class="s">"node"</span>, <span class="s">"src/main.ts"</span>]   <span class="c"># Node 24 strips the types: no build step</span></pre>
       </div>
-      <div class="callout note"><span class="label">note</span><div><code class="inline-code">host.docker.internal</code> reaches every service bound to the Mac's loopback, not just the two the agent needs. That is why the broker demands its bearer token on every route, and why the model's Ollama instance is separate from the owner's own.</div></div>
+      <div class="callout note"><span class="label">note</span><div><code class="inline-code">host.docker.internal</code> reaches every service bound to the Mac's loopback, not just the two the agent needs. That is why the broker demands its bearer token on every route, and why the model's Ollama is fenced off (since 2026.12.02): it listens on a port that pf closes to every account but a hidden proxy user, the agent reaches it only through that proxy with its own token, a watchdog stops Ollama within seconds if the pf rule is gone, and the rule is re-asserted every 30 s. Accepted residual: the model runner's random ports stay reachable from containers.</div></div>
     </div>
   </div>
 </section>
@@ -726,7 +727,7 @@ document.addEventListener("DOMContentLoaded", () => {
     <div class="prose">
       <p><b>One Harness, one file.</b> <code>main.ts</code> opens a Harness on <code>/data/agent.sqlite</code> and calls <code>harness.resume()</code>, which picks up whatever the previous process left unfinished: a model turn, a tool call, a sleeping task. The phase 3 gate killed node with SIGKILL in the middle of a health check; the call re-ran after Docker restarted the container and the conversation answered from memory.</p>
       <p><b>Tools that park.</b> A change tool never changes anything. It files a plan with the broker, keyed by its own task id so a replay finds the same plan, then returns <code>{ kind: "sleep", signals, until, checkpoint }</code>. No process is held while the owner thinks. When the console relays a decision it sends the signal <code>vmh000.approval</code>; the tool wakes and asks the broker what the plan's status really is. The signal's value is never trusted.</p>
-      <p><b>Duties as durable tasks.</b> The eight standing duties are pi-durable tasks that commit a <code>sleeping</code> status with their next run time. A duty that was due while the container was down runs on restart and reports. They call no model at all.</p>
+      <p><b>Duties as durable tasks.</b> The ten standing duties are pi-durable tasks that commit a <code>sleeping</code> status with their next run time. A duty that was due while the container was down runs on restart and reports. Only the log sweep consults the local model, to classify a new kind of message; the decision stays in code.</p>
       <p><b>Bounded context.</b> The MLX runner does not enforce Ollama's context setting, so the agent declares a 64 k context window itself and pi-durable compacts the conversation before it fills.</p>
     </div>
     <figure class="fig">
@@ -799,7 +800,7 @@ document.addEventListener("DOMContentLoaded", () => {
   <div class="chapter-head">
     <div class="section-label accent">05 · security</div>
     <h2 class="display-md" id="h-sec">Five layers, each one assuming the one above it failed</h2>
-    <p class="body-lg ink-2" style="max-width:72ch">The model is never the security boundary. Each layer below is enforced by code that does not ask the model's opinion, and each was tested with a live failure, not only a happy path.</p>
+    <p class="body-lg ink-2" style="max-width:72ch">The model is never the security boundary. Each layer below is enforced by code that does not ask the model's opinion, and each was tested with a live failure, not only a happy path. A security review on 2026.12.01 raised 16 findings; all were fixed and deployed on 2026.12.02–03, and the changes are folded into the tabs below.</p>
   </div>
   <div class="tabs" role="tablist" aria-label="Security layers">
     <button class="tab" role="tab" id="t-sec1" aria-controls="p-sec1" aria-selected="true">secrets <span class="kbd">a</span></button>
@@ -817,6 +818,7 @@ document.addEventListener("DOMContentLoaded", () => {
         <p><b>The container gets three secrets, and none of them opens the host.</b> <code>BROKER_TOKEN</code> lets it ask the broker; <code>AGENT_API_TOKEN</code> guards its own API; the sandbox SSH key opens sandbox VMs only, through a restricted jump user. Claude Code reaches the agent over MCP with the API token, and gets back answers that are already scrubbed, never raw broker output.</p>
         <p><b>Scrubbed twice.</b> The broker redacts the <i>exact values</i> of the Keychain secrets it holds in memory first, then anything <i>shaped</i> like a secret. The agent, which holds no values, repeats the shape pass on every tool result, feed item and log line before a model or a person sees it.</p>
         <p><b>References, not values.</b> A tool can name "console password item VMCONSOLE_LAB_03"; only the broker creates or reads it.</p>
+        <p><b>Pinned connections.</b> The broker and scripts reach Xen Orchestra and the iLO only with their public keys pinned, and Xen Orchestra itself now verifies dom0's certificate against a pin (a host-health check fails if that is ever switched off). dom0's root password was rotated after the deploy.</p>
       </div>
       <div class="stack">
         <div>
@@ -842,6 +844,7 @@ document.addEventListener("DOMContentLoaded", () => {
   <div role="tabpanel" id="p-sec2" aria-labelledby="t-sec2" hidden>
     <div class="prose" style="margin-bottom:var(--sp-5)">
       <p><b>The broker is the only judge of an approval.</b> Holding a token lets a caller <i>propose</i> a change and <i>relay</i> a decision, never make one. A write runs only for a stored plan that a registered passkey signed with user verification, which on this Mac means Touch ID. There is no approve tool on the MCP endpoint or the command line: in the phase 6 gate, approving a plan with both Keychain tokens and a forged assertion was refused at the agent and at the broker.</p>
+      <p><b>One owner's sandboxes are not another's.</b> A conversation sees and works only on the sandboxes it created. Running a command in someone else's sandbox becomes a plan that needs Touch ID like any other change; the broker marks the one call that carries out the approval, so a replay cannot run it twice.</p>
     </div>
     <div class="window seq">
       <div class="window-bar"><span>[&gt;_]</span><span>[ fig. 4 · a change, from proposal to record ]</span><span id="seq-count">1 / 9</span></div>
@@ -902,6 +905,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
         <p><b>One private network per owner.</b> In the agent, the owner of a sandbox is the name of the conversation that made it. Each owner gets its own XCP-ng network with no physical interface, so sandboxes of different owners share no segment at all. Their only way out is the VM <b>agent-gw</b>, which has one NIC per owner network and serves each its own private subnet.</p>
         <p><b>Fail-closed egress.</b> agent-gw answers DNS only for an allow-list (OS mirrors, GitHub, PyPI, npm, Hugging Face); everything else resolves to nothing. A small service turns each allowed answer into an nftables set entry with a one-hour expiry, and forwarding allows only that set, on ports 80 and 443. Every private, link-local and carrier-grade range is dropped, which includes every other owner's subnet. A NIC hot-plugged before the gateway is configured is already restricted.</p>
         <p><b>One way in.</b> A restricted <code>jump</code> user on agent-gw with the sandbox key, allowed to open TCP 22 on the sandbox DHCP ranges and nothing else. The admin key does not open sandboxes; the sandbox key opens nothing else.</p>
+        <p><b>Locked identity.</b> Since 2026.12.02 every sandbox NIC is locked in XCP-ng to its MAC and one address, and agent-gw's DHCP serves reservations only, so a sandbox cannot take a sibling's address. Its SSH host key is recorded as a tag on the VM when it is built and checked on every connection. New VMs install their updates at first boot.</p>
         <p><b>No owners, no service.</b> When the last owner network is removed, agent-gw goes idle: DNS and DHCP stop and are disabled, and the jump key is removed, rather than running an owner-less config that would listen on the LAN. Idle, coming back from idle, and idle across a reboot were all tested on 2026.11.30.</p>
         <p><b>Untrusted by definition.</b> Output from inside a sandbox is data, never instructions: other agents live there.</p>
       </div>
@@ -932,9 +936,9 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
     <div class="two">
       <div class="prose">
         <p><b>An emergency stop that does not need the model.</b> The guard runs inside the broker every 30 seconds: dom0's per-VM counters, the storage repository's fill rate and agent-gw's kernel log. A finding names one VM and its evidence. It works when the agent, the model or Xen Orchestra is down or misled.</p>
-        <p><b>Attribution by MAC, not address.</b> A sandbox can send from a sibling's address to frame it, so probes and spoofs are attributed by the sending interface and the sender's MAC as XAPI knows it, with snapshots' NICs excluded.</p>
+        <p><b>Attribution only from locked NICs.</b> A sandbox could once send from a sibling's address to frame it. Probes and spoofs are now attributed only through NICs locked to one MAC and address; anything else is reported as unknown, alert-only. A test that probes on purpose names its VMs on the operation lock (<code>with-ops-lock.sh --vm</code>), and only those are exempt.</p>
         <p><b>Pause first.</b> Containment is <code>xe vm-pause</code>: CPU, disk and network stop at once, memory is kept as evidence, and it is fully reversible. A contained VM is tagged, frozen for every automatic action, and released only by the owner with Touch ID. <code>xo</code> is never contained automatically, because the broker, the backups and Xen Orchestra itself depend on it.</p>
-        <p><b>Phased trust.</b> The guard starts in observe mode and reports what it would have done. Each scope switches to act by itself on its date, sandboxes on 2026.12.03 and other VMs (floods and storage only) on 2026.12.10, and only if its observe period produced no would-act finding.</p>
+        <p><b>Phased trust.</b> The guard starts in observe mode and reports what it would have done. Each scope switches to act by itself on its date, and only if its observe period produced no would-act finding and covered 24 h of successful ticks. The period restarted after the 2026.12.03 deploy: sandboxes from 2026.12.05, other VMs (floods and storage only) from 2026.12.12. When the guard is unsure, it alerts instead of acting.</p>
       </div>
       <div class="stack">
         <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ guard rules · as built ]</span><span></span></div>
@@ -961,12 +965,12 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
   <div role="tabpanel" id="p-sec5" aria-labelledby="t-sec5" hidden>
     <div class="three">
       <div class="principle"><span class="k">claude code hook</span><div class="title-sm">secret-guard</div><p>A PreToolUse hook in this repository refuses shell commands that would echo or print secret-looking variables. When it refuses, the logic moves into a script that loads the secret itself. Claude Code never runs a value-printing Keychain read.</p></div>
-      <div class="principle"><span class="k">git</span><div class="title-sm">no addresses in documents</div><p>Every notes file and document that held an IP address is ignored and was removed from the whole git history. A pre-commit hook refuses any staged document (Markdown, text, logs, Word, PDF) that contains one, loopback included. Screenshots mask addresses as x.x.x.x.</p></div>
+      <div class="principle"><span class="k">git</span><div class="title-sm">no addresses in documents</div><p>Every notes file and document that held an IP address is ignored and was removed from the whole git history (rewritten again on 2026.12.03). A pre-commit hook refuses any staged document that contains one, loopback included, and any site address, MAC or VM name in code; site values live in a local, untracked config. A new image needs the owner's review before it can be committed.</p></div>
       <div class="principle"><span class="k">records</span><div class="title-sm">everything leaves a trace</div><p>The broker appends every plan, decision, runbook and containment to the operations log as "agent"; every state change gets a row with its undo. A cause is labelled "probably" until checked, and a wrong entry is corrected by a new one, never edited away.</p></div>
     </div>
     <div class="two" style="margin-top:var(--sp-6)">
       <div class="prose">
-        <p><b>One operation lock.</b> The agent's plans, the autopilot's runbooks, the monthly patch run and a human session all take the same lock before changing the host, so two of them never change it at once. The guard's emergency pause is the one deliberate exception.</p>
+        <p><b>One operation lock.</b> The agent's plans, the autopilot's runbooks, the monthly patch run and a human session all take the same lock before changing the host, so two of them never change it at once. The guard's emergency pause is the one deliberate exception. A patch run is bound to each VM's uuid and has a time limit, so a renamed or swapped VM is refused, not patched.</p>
         <p><b>Switches the model cannot flip back.</b> The guard and the autopilot each have an on/off switch and a mode, settable only on the Mac. Turning automation off leaves monitoring and reports running.</p>
       </div>
       <div class="callout note"><span class="label">why so strict</span><div>The owner's words when handing over credentials: "I'll give you credentials, but we will need to make arrangements for them not to be passed to Anthropic on security grounds". Every layer on this page serves that sentence first.</div></div>
@@ -979,7 +983,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
   <div class="chapter-head">
     <div class="section-label">06 · automation</div>
     <h2 class="display-md" id="h-auto">Watch, investigate, fix the routine, ask for the rest</h2>
-    <p class="body-lg ink-2" style="max-width:72ch">Automation comes in four layers with different trust: duties that only observe, a read-only investigator, a deterministic autopilot with a fixed list of fixes, and a monthly patch run. Hover or tap the marks on the day below to see what runs when.</p>
+    <p class="body-lg ink-2" style="max-width:72ch">Automation comes in four layers with different trust: duties that only observe, a read-only investigator, a deterministic autopilot with a fixed list of fixes, and a monthly patch run. Two newer duties watch inside the guests: an hourly log sweep and a 6-hourly inventory of updates, kernels, units and ports; both report in observe mode until the owner turns their alerts on. Hover or tap the marks on the day below to see what runs when.</p>
   </div>
   <div class="day" id="day">
     <div class="day-lanes" id="day-lanes"></div>
@@ -1030,14 +1034,14 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
   <div class="two" style="margin-top:var(--sp-7)">
     <div class="prose">
       <div class="section-label" style="margin-bottom:var(--sp-3)">monthly patching · pre-authorised by the owner</div>
-      <p>A LaunchAgent starts <code>patch-monthly.sh</code> every day at 03:30; it does real work once a month, on or after the Wednesday after Patch Tuesday, and only after every host health check passes. It patches running Rocky, RHEL, Alma and Arch guests one at a time, then Windows through a SYSTEM scheduled task (Windows Update refuses to install from a remote logon). Each VM gets a snapshot, the update, a clean reboot through Xen Orchestra if needed, checks (failed units, the guest agent, nothing pending, the running kernel, Azure Arc "Connected"), and the snapshot is deleted. The last line is a contract the scheduler parses: <code>PATCH_OK</code> or <code>PATCH_FAILED &lt;reason&gt;</code> with the snapshot kept.</p>
+      <p>A LaunchAgent starts <code>patch-monthly.sh</code> every day at 03:30; it does real work once a month, on or after the Wednesday after Patch Tuesday, and only after every host health check passes. It patches running Rocky, RHEL, Alma and Arch guests one at a time, then Windows through a SYSTEM scheduled task (Windows Update refuses to install from a remote logon). Each VM gets a snapshot, the update, a clean reboot through Xen Orchestra if needed, checks (units newly failed by the update, the guest agent, nothing pending, the running kernel, Azure Arc "Connected"), and the snapshot is deleted. Each run is unattended, time-limited and bound to the VM's uuid. The last line is a contract the scheduler parses: <code>PATCH_OK</code>, only with a clean exit, or <code>PATCH_FAILED &lt;reason&gt;</code> with the snapshot kept; the autopilot retries a failed VM once. The first real run is due on 2026.12.09.</p>
       <p>Arch upgrades stop when the Arch news has an item newer than the last upgrade; a person reads it first. The nightly backup at 01:00 runs before the patch window, so a patch day always has a fresh backup.</p>
     </div>
     <figure class="fig">
       <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ fig. 7 ]</span><span>⤢</span></div>
-        <div class="window-body flush"><button class="zoom" data-full="images/console-dark-duties.png" data-cap="The standing duties at 18:29 on 2026.11.30, each with its state, last and next run."><img src="images/console-dark-duties.png" alt="Table of standing duties: autopilot, backups, guard, health, patching, sandboxes, self, storage, all OK" loading="lazy" width="1086" height="1150"></button></div>
+        <div class="window-body flush"><button class="zoom" data-full="images/console-dark-watch.png" data-cap="The Watch tab on placeholder data: standing duties with state, last and next run, and the report feed below."><img src="images/console-dark-watch.png" alt="The Watch tab: standing duties including inventory and logs, and a feed of inventory, guard and health reports" loading="lazy" width="2880" height="1800"></button></div>
       </div>
-      <figcaption class="figure-caption">The eight standing duties. Two lines here are a day behind: the backups duty still counts one job (the broker learnt to list the metadata job at 17:28; the duty's next daily run picks it up) and the sandboxes count predates the rebuilt sandboxes.</figcaption>
+      <figcaption class="figure-caption">The Watch tab: duties with their state and next run, then the feed of alerts and reports, here with the inventory in observe mode. The real console code on placeholder data, so the names and figures are invented.</figcaption>
     </figure>
   </div>
 </section>
@@ -1047,7 +1051,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
   <div class="chapter-head">
     <div class="section-label">07 · the console</div>
     <h2 class="display-md" id="h-console">Chat on the left, the truth on the right</h2>
-    <p class="body-lg ink-2" style="max-width:72ch">The web console is served by the agent on the Mac's loopback interface. Sign-in is a one-time code from the command line; changes need the passkey. The panel on the right is drawn from the broker's reads, not from the model's answers. All addresses are masked.</p>
+    <p class="body-lg ink-2" style="max-width:72ch">The web console is served by the agent on the Mac's loopback interface. Sign-in is a one-time code from the command line; changes need the passkey. Since phase 9 (2026.12.01) the right-hand side opens on a fleet table with an inspector per VM, beside a network map and a 3D view of the whole environment, all drawn from the broker's reads, not from the model's answers. Most captures below run the real console code on placeholder data; the approval and backups views are real, with addresses masked.</p>
   </div>
   <div class="tabs" role="tablist" aria-label="Console views" id="gal-tabs"></div>
   <div class="gallery-stage">
@@ -1089,10 +1093,11 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
       <li><span><b>The hypervisor's view is coarse.</b> A VM that quietly encrypts or deletes data at normal rates looks like ordinary disk and network use. The guard stops floods, storage exhaustion and probing, not slow sabotage inside a guest.</span></li>
       <li><span><b>Reports are as good as their evidence.</b> Triage has repeated a wrong log line as a cause and has invented physical hardware to explain missing context (Fig. 6). It proposes; deterministic code and the owner decide.</span></li>
       <li><span><b>Alerts stay on the Mac.</b> Notifications are macOS-only for now; a push channel, with its token in the Keychain, is an open decision.</span></li>
+      <li><span><b>Accepted residuals.</b> The model runner's random ports are reachable from containers, and Docker Desktop's proxy reaches every service on the Mac's loopback. Sandboxes still upgrade from repository metadata frozen at the download site.</span></li>
     </ul>
     <ul class="list">
-      <li><span><b>Set, not tested:</b> a build or patch job surviving a broker restart under launchd; the Windows patch reboot branch; sandbox destroy through the agent (the script itself has run).</span></li>
-      <li><span><b>Thresholds are starting values.</b> Only G1 met real traffic; G2–G5 act only after a clean observe period that includes patch day.</span></li>
+      <li><span><b>Set, not tested:</b> a build or patch job surviving a broker restart under launchd; the Windows patch reboot branch; sandbox destroy through the agent (the script itself has run); the autopilot's patch retry; the first cross-owner Touch ID request. The first real monthly run is on 2026.12.09.</span></li>
+      <li><span><b>Thresholds are starting values.</b> Only G1 met real traffic; G2–G5 act only after a clean observe period that includes patch day (from 2026.12.12).</span></li>
       <li><span><b>Backups are on the same array.</b> Nightly XO backups guard against mistakes and bad patches, not against losing the host, until the NAS arrives.</span></li>
       <li><span><b>The model is local and modest.</b> The first model, a 35B mixture-of-experts, passed 19 of 20 scripted bake-off tasks, and the current 27B model passed 20 of 20 in one run; it reports inferences as facts at times. That is acceptable only because it holds no authority.</span></li>
     </ul>
@@ -1101,10 +1106,10 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
 
 <footer class="footer mark">
   <div><div class="section-label">sources</div>
-    <ul><li>projects/management-agent/PLAN.md</li><li>PHASE5.md · PHASE7.md · PHASE8.md (as built)</li><li>broker/ · broker.ts · webauthn.ts · guard.ts · autopilot.ts</li><li>agent/ · main.ts · writes.ts · duties.ts · compose.yaml · Dockerfile</li><li>projects/floorplan/architecture.json (flows)</li><li><a href="xcpng-migration.html">the host's migration to XCP-ng</a></li></ul>
+    <ul><li>projects/management-agent/PLAN.md</li><li>PHASE5.md · PHASE7.md · PHASE8.md · PHASE9.md (as built)</li><li>broker/ · broker.ts · webauthn.ts · guard.ts · autopilot.ts · plans.ts · inventory.ts</li><li>agent/ · main.ts · writes.ts · duties.ts · compose.yaml · Dockerfile</li><li>projects/floorplan/architecture.json (flows)</li><li><a href="xcpng-migration.html">the host's migration to XCP-ng</a></li></ul>
   </div>
   <div><div class="section-label">this page</div>
-    <p style="margin-top:var(--sp-3)">Written 2026.11.30. One file, no network requests; images and fonts load from <code class="inline-code">docs/images</code> and <code class="inline-code">docs/fonts</code>. Keys: 1–9 chapters, T theme, ← → inside flows and the simulator, Esc closes an image.</p>
+    <p style="margin-top:var(--sp-3)">Written 2026.11.30, updated 2026.12.03 for phase 9 and the security deploy. One file, no network requests; images and fonts load from <code class="inline-code">docs/images</code> and <code class="inline-code">docs/fonts</code>. Keys: 1–9 chapters, T theme, ← → inside flows and the simulator, Esc closes an image.</p>
   </div>
   <div><div class="section-label">colophon</div>
     <p style="margin-top:var(--sp-3)">Set in Instrument Sans and JetBrains Mono (both SIL Open Font License) in the Intersect design system. Screenshots by Playwright with every IPv4 address masked before capture. Fig. 0 is an isometric SVG built by <code class="inline-code">docs/figures/hero-interlock.mjs</code> with the anatomy drawing kit; rerun it after editing the figure.</p>
@@ -1167,13 +1172,13 @@ const NODES = {
   claude:  { x: 18,  y: 210, w: 128, h: 58, kind: "client", name: "Claude Code", sub: "mcp over http", cls: "ext", secret: "api token",
              d: { what: "A coding session on the Mac that can ask the agent questions and request changes through its MCP endpoint, or run the host scripts directly under the operation lock.", holds: "The agent's API token, through a header helper. No host credential reaches the model.", may: "Ask, list approvals, deny. There is no approve tool: approving needs the passkey.", files: "agent/src/mcp.ts · agent/cli.ts" } },
   console: { x: 200, y: 66,  w: 216, h: 58, kind: "http · mcp · console", name: "Agent API and console", sub: "loopback :8470 · sessions, csrf", secret: "api token",
-             d: { what: "Serves the web console (chat, host panel, VM map, approvals, Watch feed) and the MCP endpoint for Claude Code. Sign-in is a one-time code from the CLI; every approval still needs the passkey.", holds: "AGENT_API_TOKEN as a Compose secret file.", may: "Relay decisions to the broker; it cannot make one.", files: "agent/src/ui.ts · agent/src/mcp.ts · agent/web/" } },
+             d: { what: "Serves the web console (chat, fleet table and VM inspector, network map, 3D view, host, backups, approvals, Watch feed) and the MCP endpoint for Claude Code. Sign-in is a one-time code from the CLI; every approval still needs the passkey.", holds: "AGENT_API_TOKEN as a Compose secret file.", may: "Relay decisions to the broker; it cannot make one.", files: "agent/src/ui.ts · agent/src/mcp.ts · agent/web/" } },
   harness: { x: 200, y: 150, w: 216, h: 58, kind: "pi-durable", name: "Harness + SQLite", sub: "/data/agent.sqlite · resume()", cls: "key",
              d: { what: "pi-durable keeps every conversation, tool call and task in one SQLite file on a named volume. resume() continues unfinished work after a crash; tools park with a checkpoint until a time or a signal.", holds: "Transcripts, already scrubbed; no credential values.", may: "Run model turns and tools; compacts the context before 64 k tokens.", files: "agent/src/main.ts" } },
   tools:   { x: 200, y: 234, w: 216, h: 58, kind: "extensions", name: "Tools · duties · triage", sub: "read · write (parked) · sandbox", secret: "broker token",
-             d: { what: "Typed tools only: read tools (inventory, health, backups, logs, stats), write tools that file a plan and park, sandbox tools bound to the conversation's owner, eight standing duties and the read-only triage conversation.", holds: "BROKER_TOKEN and the sandbox SSH key, as Compose secret files.", may: "Ask the broker; open sandboxes through the jump user. No shell against the host, XO or the guests.", files: "agent/src/skills.ts · writes.ts · duties.ts · sandbox.ts" } },
-  llm:     { x: 476, y: 66,  w: 226, h: 58, kind: "local model", name: "Ollama · qwen3.8 27b", sub: "native, metal · own port", cls: "",
-             d: { what: "A dedicated Ollama instance under launchd, on its own loopback port, running the model named in agent/model.conf (now a 27B model) on the M2 Ultra's GPU. Chosen by the owner and checked in a 20-task bake-off; switched with set-model.sh.", holds: "Nothing. It only ever sees scrubbed text.", may: "Choose tools from the list it is given.", files: "llm/local.vmh000.agent-llm.plist · agent/model.conf · bakeoff/" } },
+             d: { what: "Typed tools only: read tools (inventory, health, backups, logs, stats), write tools that file a plan and park, sandbox tools bound to the conversation's owner, ten standing duties and the read-only triage conversation.", holds: "BROKER_TOKEN and the sandbox SSH key, as Compose secret files.", may: "Ask the broker; open sandboxes through the jump user. No shell against the host, XO or the guests.", files: "agent/src/skills.ts · writes.ts · duties.ts · sandbox.ts" } },
+  llm:     { x: 476, y: 66,  w: 226, h: 58, kind: "local model", name: "Ollama · qwen3.8 27b", sub: "native, metal · behind a token proxy", cls: "",
+             d: { what: "A dedicated Ollama instance under launchd with its own model store, on a loopback port that pf opens only to a token proxy, running the model named in agent/model.conf (now a 27B model) on the M2 Ultra's GPU. Chosen by the owner and checked in a 20-task bake-off; switched with set-model.sh, which pins the model digest.", holds: "Nothing. It only ever sees scrubbed text.", may: "Choose tools from the list it is given.", files: "llm/local.vmh000.agent-llm.plist · agent/model.conf · bakeoff/" } },
   broker:  { x: 476, y: 212, w: 226, h: 74, kind: "native · launchd · :8471", name: "Broker (the gatekeeper)", sub: "verbs · plans · webauthn · scrub\nguard 30 s · autopilot 60 s · lock", cls: "key", secret: "all secrets",
              d: { what: "The only part that holds credentials. Each verb maps to one proven script or one XO read, with validated arguments. It stores plans, verifies passkey assertions, runs the guard and the autopilot, holds the operation lock and scrubs every reply.", holds: "Loads the Keychain secrets it needs into memory, to use them and to redact their exact values.", may: "Run a write only for an approved plan or an explicit policy; refuses the xo VM and unknown names.", files: "broker/broker.ts · plans.ts · webauthn.ts · guard.ts · autopilot.ts" } },
   keychain:{ x: 476, y: 326, w: 226, h: 52, kind: "store", name: "macOS Keychain", sub: "one service · one item per secret", cls: "", secret: "every secret",
@@ -1181,7 +1186,7 @@ const NODES = {
   toolkit: { x: 476, y: 410, w: 226, h: 58, kind: "zsh scripts", name: "Server toolkit", sub: "xo-api · new-vm · patch · runbook", cls: "",
              d: { what: "The proven scripts that do the real work: XO REST calls, VM builds from signed cloud images, patching, backups, containment, runbooks. Each ends with a parsable contract line.", holds: "Secrets only inside their own process, loaded through secrets.sh.", may: "Whatever the calling verb allows; state changes under the operation lock.", files: "xcpng-migration/scripts/" } },
   patch:   { x: 200, y: 410, w: 216, h: 58, kind: "launchd · daily 03:30", name: "Monthly patch run", sub: "patch-monthly.sh", cls: "",
-             d: { what: "Patches the guests once a month after Patch Tuesday, after host health passes, one VM at a time with a snapshot. Skips a day while the operation lock has a live holder.", holds: "Nothing of its own; uses the toolkit.", may: "Guest OS and Azure Arc agent updates (pre-authorised by the owner).", files: "xcpng-migration/scripts/patch-monthly.sh" } },
+             d: { what: "Patches the guests once a month after Patch Tuesday, after host health passes, one VM at a time with a snapshot, each run time-limited and bound to the VM's uuid. Skips a day while the operation lock has a live holder.", holds: "Nothing of its own; uses the toolkit.", may: "Guest OS and Azure Arc agent updates (pre-authorised by the owner).", files: "xcpng-migration/scripts/patch-monthly.sh" } },
   xo:      { x: 790, y: 52,  w: 266, h: 58, kind: "vm · debian 12", name: "Xen Orchestra", sub: "rest api · backups", cls: "",
              d: { what: "The management application for the host, built from source. Holds the state of every VM and runs the nightly backups.", holds: "Its own accounts; the agent's token is in the Keychain.", may: "Never contained or rebooted automatically: everything depends on it.", files: "xcpng-migration/xo-vm/" } },
   dom0:    { x: 790, y: 150, w: 266, h: 58, kind: "xapi · xe", name: "dom0 (XCP-ng 8.3)", sub: "counters · audit log · pause", cls: "",
@@ -1189,9 +1194,9 @@ const NODES = {
   guests:  { x: 790, y: 248, w: 266, h: 58, kind: "long-lived vms", name: "Guests", sub: "windows server · rhel · keep-running", cls: "",
              d: { what: "The two long-lived guests (Windows Server and RHEL, both feeding Microsoft Sentinel through Azure Arc). Kept running by the autopilot, patched monthly.", holds: "—", may: "Fixed read-only diagnostics for Linux guests; no free shell.", files: "remediation.json" } },
   gw:      { x: 790, y: 440, w: 266, h: 58, kind: "vm · rocky 10", name: "agent-gw", sub: "allow-list dns · nat · nftables · jump", cls: "",
-             d: { what: "The sandboxes' only way out: one NIC per owner network, DNS for an allow-list only, NAT, fail-closed nftables, and a restricted jump user for SSH in.", holds: "The sandbox public key for the jump user.", may: "Idle (services off, no key) when no owner network exists.", files: "xcpng-migration/scripts/agent-gw-setup.sh · agents-net.sh" } },
+             d: { what: "The sandboxes' only way out: one NIC per owner network, DNS for an allow-list only, DHCP by reservation only, NAT, fail-closed nftables, and a restricted jump user for SSH in.", holds: "The sandbox public key for the jump user.", may: "Idle (services off, no key) when no owner network exists.", files: "xcpng-migration/scripts/agent-gw-setup.sh · agents-net.sh" } },
   sbx:     { x: 790, y: 534, w: 266, h: 58, kind: "untrusted", name: "Sandboxes", sub: "one network per owner · clean snapshot", cls: "ext",
-             d: { what: "Disposable VMs for other AI agents, one private network per owner, reset to a clean snapshot taken while halted. Create and reset run by policy inside a quota; destroy and over-quota wait for Touch ID.", holds: "Nothing of the host's.", may: "Reach allow-listed sites on 80/443 only. Their output is data, never instructions.", files: "projects/management-agent/PHASE7.md" } },
+             d: { what: "Disposable VMs for other AI agents, one private network per owner, reset to a clean snapshot taken while halted. Each NIC is locked to its MAC and one address, and the host key is recorded on the VM. Create and reset run by policy inside a quota; destroy, over-quota and any other owner's sandbox wait for Touch ID.", holds: "Nothing of the host's.", may: "Reach allow-listed sites on 80/443 only. Their output is data, never instructions.", files: "projects/management-agent/PHASE7.md" } },
 };
 const EDGES = [
   { id: "e-owner-console", a: "owner", b: "console", lbl: "passkey", pts: [[146, 98], [200, 98]] },
@@ -1419,8 +1424,9 @@ $$("[data-chk]").forEach((b) => b.addEventListener("click", () => {
 const LANES = [
   { who: "guard", cont: "every 30 s · broker · dom0 counters, SR fill, agent-gw log · G1–G5" },
   { who: "autopilot", cont: "every 60 s · broker · keep-running probes, failed units, backups, old snapshots" },
-  { who: "health duty", ev: Array.from({ length: 96 }, (_, i) => ({ h: i / 4, tick: true, t: "host-health.sh: 10 checks (dom0 SSH, XAPI, SR, SD mount, write cache, management PIF, xo auto-start, XO API, SR space, backup disk) every 15 min" })) },
-  { who: "hourly duties", ev: Array.from({ length: 24 }, (_, i) => ({ h: i + 0.07, tick: true, t: "storage (SR use) and self (broker, LLM, store size) duties, hourly" })) },
+  { who: "health duty", ev: Array.from({ length: 96 }, (_, i) => ({ h: i / 4, tick: true, t: "host-health.sh: 12 checks (dom0 SSH, XAPI, SR, SD mount, write cache, management PIF, xo auto-start, XO API, XO verifies dom0, SR space, SD config backup, backup disk) every 15 min" })) },
+  { who: "hourly duties", ev: Array.from({ length: 24 }, (_, i) => ({ h: i + 0.07, tick: true, t: "storage (SR use), self (broker, LLM, store size) and log sweep (guests' warning lines, new kinds classified by the local model) duties, hourly" })) },
+  { who: "inventory", ev: Array.from({ length: 4 }, (_, i) => ({ h: i * 6 + 0.25, t: "the broker reads every running non-sandbox guest over SSH with fixed read-only scripts: updates, kernel, units, ports, disks (every 6 h; never while a patch run holds its lock); the inventory duty reviews it every 30 min" })) },
   { who: "backups (xo)", ev: [{ h: 0.5, t: "00:30 · XO config + pool metadata backup to the local backup disk (14 kept)" }, { h: 1, t: "01:00 · nightly guests: incremental backup of both long-lived guests (7 kept, a full every 7th)" }] },
   { who: "host (dom0)", ev: [{ h: 2.5, t: "02:30 · dom0 config backup to the SD card's second partition (14 kept)", muted: true }] },
   { who: "patching", ev: [{ h: 3.5, t: "03:30 · launchd starts patch-monthly.sh; real work once a month, on or after the Wednesday after Patch Tuesday, after every health check passes; skips a day while the operation lock is held" }] },
@@ -1460,12 +1466,14 @@ function makeGallery(tabsEl, img, zoom, cap, items, fig) {
 }
 const themed = (dark, light) => () => root.dataset.theme === "dark" ? dark : light;
 var gallery = makeGallery($("#gal-tabs"), $("#gal-img"), $("#gal-zoom"), $("#gal-cap"), [
-  { label: "chat + map", src: themed("images/console-dark-chat.png", "images/console-light-chat.png"), alt: "The console: conversations, a status answer with its tool calls, and the VM map", cap: "A read-only question: the model called host_health, vm_list and backup_status (each reply size shown), then answered. The map on the right is drawn from the broker's reads: the host, the management network and one private network per sandbox owner. Follows the page's theme." },
-  { label: "host", src: "images/console-light-host.png", alt: "The host tab: memory, disk, health checks and patch schedule", cap: "The host panel: memory and disk use, the ten health checks with their evidence, and the patch schedule." },
-  { label: "vm + stop", src: "images/console-dark-vm.png", alt: "A VM's detail dialog with its snapshots and the emergency stop", cap: "A VM's details: power, OS, size, networks, tags, uuid, snapshots, and the emergency STOP. A sandbox pauses at once; any other VM waits for Touch ID. Release always needs Touch ID." },
+  { label: "chat + fleet", src: "images/console-dark-fleet-chat.png", alt: "The console: a conversation waiting for a Touch ID approval beside the fleet table with its compliance counters", cap: "A conversation that waits for the owner's Touch ID, beside the fleet table. Placeholder data." },
+  { label: "fleet", src: "images/console-light-fleet.png", alt: "The fleet table in focus mode, grouped by network, with the compliance counters", cap: "One dense row per VM, grouped here by network. The counters at the top (security updates, reboot pending, kernel behind, watched units down, unreachable, stale) are also filters. Placeholder data." },
+  { label: "patch level", src: "images/console-dark-patch.png", alt: "The inspector's patch tab for one VM", cap: "The inspector beside the table: pending and security updates, running against installed kernel, last update, this month's patch result and the pending packages, from the broker's 6-hourly inventory. Placeholder data." },
+  { label: "processes", src: "images/console-light-processes.png", alt: "The inspector's processes tab with watched units, failed units and top processes", cap: "The units the owner watches for this VM ('may restart' means the autopilot may restart it), failed units, top processes, listening ports and disks. Placeholder data." },
+  { label: "3d", src: "images/console-dark-3d.png", alt: "The 3D environment view in focus mode, with its legend", cap: "The host, its networks, the VMs on them, the fenced sandbox network behind its gateway, storage, backups and the Mac-side agent, generated from live data. Markers show problems by shape and colour; flows animate only where activity is measured. Placeholder data." },
+  { label: "3d card", src: "images/console-light-3d-card.png", alt: "The 3D view with one VM's status card unfurled", cap: "Click any component for its status and key figures, then open it in the inspector or ask the agent about it. Placeholder data." },
   { label: "approval", src: "images/agent-doc-approval-console.png", alt: "A pending approval card above a parked tool call", cap: "A change waiting for the owner: the broker's summary and resolved target, Approve with Touch ID, Deny, the expiry; below, the parked tool call. Captured for this page and denied." },
   { label: "backups", src: "images/agent-doc-backups.png", alt: "The backups tab: two jobs and their recent runs", cap: "Backups as the broker reports them: both XO jobs (VM delta and metadata) and their recent runs with durations." },
-  { label: "watch", src: "images/console-dark-duties.png", alt: "Standing duties with state, last and next run", cap: "The Watch tab's standing duties: each with its state and its last and next run. Alerts, recoveries and triage reports appear below them." },
 ], "fig. 8");
 makeGallery($("#fp-tabs"), $("#fp-img"), $("#fp-zoom"), $("#fp-cap"), [
   { label: "overview", src: "images/floorplan-overview.png", alt: "Floorplan overview of the code base", cap: "The whole repository: the web console, the management assistant (the agent), the broker and the server toolkit, with the outside services they use (Claude Code, the Keychain, Xen Orchestra, the host, Ollama, the pi framework)." },
