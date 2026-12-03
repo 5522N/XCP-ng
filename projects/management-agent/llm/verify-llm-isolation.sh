@@ -15,6 +15,9 @@
 #      serves /v1/models with it (200). The container's token is read inside the container and never printed;
 #   4. the agent's Ollama uses its own model store (OLLAMA_MODELS is not the everyday ~/.ollama/models);
 #   5. (--other-account) the account nobody cannot connect to Ollama; the proxy's account can (the positive control).
+#   Ollama's runner ports (random, one per loaded model) are probed too and, when reachable from the container, listed as
+#   "ACCEPTED RESIDUAL (owner, 2026-12-03): runner reachable via Docker proxy — compute/DoS only", NOT counted as a FAIL
+#   (owner's decision on review finding B4); every other check must PASS.
 set -u
 here=${0:A:h}
 fails=0
@@ -67,8 +70,11 @@ if [[ ${pc[1]-} == 200 ]]; then
   # (zsh's {1..0} counts DOWN to 0, so iterate over indices only when there is at least one port.)
   (( ${#ports} )) && for i in {1..${#ports}}; do
     p=${ports[i]} s=${pc[i+1]-none}
-    [[ $s != 200 ]] && ok "from the container, Docker's HTTP proxy cannot CONNECT to the agent's Ollama port $p ($s)" \
-      || bad "from the container, Docker's HTTP proxy CONNECTed to the agent's Ollama port $p$([[ $p != 11436 ]] && print ' (a runner: review finding B4)')"
+    # Owner's decision (2026-12-03, review finding B4): a reachable RUNNER port is an accepted residual, reported but not
+    # counted as a failure. Ollama's own port 11436 must still be refused: that one carries the management API.
+    if [[ $s != 200 ]]; then ok "from the container, Docker's HTTP proxy cannot CONNECT to the agent's Ollama port $p ($s)"
+    elif [[ $p != 11436 ]]; then print "ACCEPTED RESIDUAL (owner, 2026-12-03): runner reachable via Docker proxy — compute/DoS only (port $p)"
+    else bad "from the container, Docker's HTTP proxy CONNECTed to the agent's Ollama port 11436: the pf anchor is not in force"; fi
   done
 else
   bad "positive control failed: Docker's HTTP proxy could not CONNECT to 127.0.0.1:11435 from the container (${pc[*]:-no output}); the 'unreachable' checks below prove nothing"

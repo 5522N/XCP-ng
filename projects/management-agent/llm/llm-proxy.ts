@@ -13,6 +13,10 @@
 //     lets ONLY this proxy's dedicated hidden account (_vmh000llm) open a connection to that port: Docker Desktop's
 //     process, every other container's route and every other program of any account are refused, whatever address
 //     they use. pf CAN tell this proxy apart: it is the only process running as that account.
+// ACCEPTED RESIDUAL (owner, 2026-12-03; review finding B4): Ollama's runner processes (one per loaded model, random
+// 127.0.0.1 ports, the owner's account, no authentication) are NOT behind this proxy or the pf anchor, and the agent
+// container can reach them through Docker Desktop's proxy: compute use and denial of service only, since a runner has no
+// create/delete/pull endpoints. The owner accepted this with no follow-up.
 //   - This proxy (LaunchDaemon local.vmh000.agent-llm-proxy, UserName _vmh000llm) listens where Ollama used to
 //     (127.0.0.1:11435, so the container's OLLAMA_URL is unchanged) and passes a call on only with a bearer token:
 //       agent token (Keychain AGENT_LLM_TOKEN; the agent container has it as the Compose secret llm_token): only the

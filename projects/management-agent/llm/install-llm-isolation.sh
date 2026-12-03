@@ -14,6 +14,14 @@
 # refuses every connection to the Ollama port (11436) that does not come from that account. Everything else reaches
 # Ollama only through the proxy, which needs a token (llm-proxy.ts).
 #
+# ACCEPTED RESIDUAL (owner's decision, 2026-12-03; review finding B4): this does NOT cover Ollama's RUNNER processes. Each
+# loaded model runs in a child process that listens on a random 127.0.0.1 port, as the owner's account, with no
+# authentication; Docker Desktop's proxy (also the owner's account) can reach it, so the agent container (or any
+# container) can send it inference requests directly. That gives compute use and denial of service only: the runner has
+# no create, delete, pull or copy endpoints, so the model store and the management API stay behind pf and the token
+# proxy. The owner accepted this residual with no follow-up (no separate account for Ollama, no other runtime);
+# verify-llm-isolation.sh lists the runner ports as ACCEPTED RESIDUAL, not as failures.
+#
 # What it installs (root-owned, outside the home folder, so the hidden account needs nothing from the owner's home and
 # the owner's account cannot change the files root runs at boot). n7 (review): the proxy itself runs on the Homebrew node
 # (/opt/homebrew/bin/node), which the owner's account CAN replace; that changes only what runs as _vmh000llm (never root),
