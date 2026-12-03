@@ -162,7 +162,12 @@ holds credentials. Its design is in `PLAN.md` and `PHASE5.md`–`PHASE8.md`, its
   `node projects/management-agent/agent/cli.ts status|ask|watch|approvals|deny`.
 - **Ask the agent when**:
   - the owner wants the change on the record with their Touch ID;
-  - the task is one of its own skills: start, clean shutdown, clean reboot, snapshot, patch one VM, build a VM;
+  - the task is one of its own skills: start, clean shutdown, clean reboot, snapshot, patch one VM, build a VM, and
+    (since 2026-12-03) set up the inside of a VM it built: `vm_setup` (users with sudo and a Keychain password
+    `VMUSER_<VM>_<USER>`, SSH keys, Rust, distro packages, npm -g, services) or `vm_exec` (one command, shown whole on
+    the card). Both only on running `agent-built` VMs that are not sandboxes, always Touch ID, snapshot first.
+    The job is `scripts/vm-guest-op.sh setup|exec <vm> <uuid> <spec.json>`; by hand, read what it would do first with
+    `VMGOP_DRYRUN=1` (no change, no Keychain write) and run it under `with-ops-lock.sh --vm <vm>`;
   - you want a status summary or the duty feed.
 
   A change you ask it for waits in the console until the owner approves: tell the owner so.
