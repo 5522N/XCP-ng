@@ -12,17 +12,32 @@
 # Setup hold (F19, 2026-12-02): a fresh install from xo-configure.sh answers on the XO VM's loopback only. Once
 # xo-setup.mjs has succeeded and the token is stored, xo-vm/xo-open-lan.sh runs on the VM (as root) and opens
 # xo-server to the LAN; where no hold is set (a token renewal) it changes nothing.
+#
+# dom0's certificate (security finding F2, 2026-12-02): before xo-setup.mjs can register dom0 (or touch an existing
+# entry), xo-dom0-trust.sh ensure-setup makes xo-server trust dom0's own certificate (pinned by SITE_DOM0_PIN in
+# site.conf) and sets the entry, if one exists, to verify it. xo-setup.mjs then registers dom0 with
+# allowUnauthorized: false and waits until it is connected. On a token renewal where both already hold, this reads
+# the XO VM's state only: no dom0 access and no xo-server restart. The first run after 2026-12-02 restarts
+# xo-server once (and takes the entry offline for that moment). A failure stops the run before any token is made.
+# Token renewal fails CLOSED on a disconnected host (review note n4): when the entry already verifies but is enabled
+# and NOT connected (dom0 down, a network fault, or dom0 showing a certificate XO does not trust), ensure-setup tries
+# to reconnect it, and if that fails the run stops here and NO new token is made. Find the cause with
+# xo-dom0-trust.sh check (and host-health.sh), fix it, re-run. Renew well before the old token expires for that
+# reason. An entry the owner disabled on purpose is left disabled and does not stop the renewal.
 set -u
 here=${0:A:h}
 source $here/site.sh || exit 1
 K=~/.ssh/vmh000_xcpng_ed25519; XO=xoadmin@$SITE_XO
 source $here/secrets.sh
 secret_load XO_ADMIN_EMAIL XO_ADMIN_PASSWORD XO_AGENT_EMAIL XO_AGENT_PASSWORD XCPNG_ROOT_PASSWORD || exit 1
-scp -q -o BatchMode=yes -i $K $here/../xo-vm/xo-setup.mjs $XO:/tmp/xo-setup.mjs || exit 1
+# F2: XO must verify dom0 before xo-setup.mjs hands it root's password (see the header).
+zsh $here/xo-dom0-trust.sh ensure-setup || { echo "XO_SETUP_FAILED: Xen Orchestra cannot verify dom0's certificate yet (see above); nothing registered, no token made"; exit 1; }
+# xo-setup.mjs runs from a private mktemp folder on the XO VM (xo-node.sh; review note n3 on F2, 2026-12-02).
+source $here/xo-node.sh
 out=$(jq -n --arg host "$SITE_DOM0" --arg label "$SITE_HOST_NAME" '{host: $host, label: $label, adminEmail: env.XO_ADMIN_EMAIL, adminPassword: env.XO_ADMIN_PASSWORD,
               agentEmail: env.XO_AGENT_EMAIL, agentPassword: env.XO_AGENT_PASSWORD,
               xcpPassword: env.XCPNG_ROOT_PASSWORD}' |
-      ssh -o BatchMode=yes -i $K $XO 'NODE_TLS_REJECT_UNAUTHORIZED=0 NODE_NO_WARNINGS=1 node /tmp/xo-setup.mjs; rc=$?; rm -f /tmp/xo-setup.mjs; exit $rc')
+      xo_node $here/../xo-vm/xo-setup.mjs)
 rc=$?
 # The token is the rest of the FIRST line that starts with "TOKEN " (E131, H18, 2026-12-01). The pattern used to be
 # applied to the whole output as one string, where "TOKEN *" matches across line breaks, so any output after the

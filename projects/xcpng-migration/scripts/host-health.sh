@@ -6,7 +6,11 @@
 #   3. SD backup partition mounted at /mnt/sdbackup (fstab entry with nofail)
 #   4. H240 drive write cache still "Enabled" (ssacli)
 #   5. bonds/PIFs: management PIF and its IP
-#   6. VM xo running (auto_poweron) and XO's REST API shows the host "connected" with the agent token
+#   6. VM xo running (auto_poweron) and XO's REST API shows the host "connected" with the agent token, and XO's
+#      server entry verifies dom0's TLS certificate (allowUnauthorized false; security finding F2, 2026-12-02).
+#      That last check is a FAIL everywhere (the agent's health duty raises it as an alert) EXCEPT in the monthly
+#      patch preflight, which runs this script with HOST_HEALTH_PREFLIGHT=1: there it is printed as INFO and not
+#      counted, because it is not a reason to leave guests unpatched.
 #   7. power state of the guests named in SITE_GUESTS (informational: they do not auto-start)
 #   8. Local storage SR below 85% used, and the XO backup disk (/mnt/xo-backups on the xo VM, on the same
 #      array since 2026-11-29) mounted and below 85% used
@@ -38,8 +42,28 @@ wc=$(sect wc); [[ $wc == *Enabled* ]] && check "drive write cache" PASS "${wc## 
 mg=$(sect mgmt); [[ $mg =~ '^[^ ]+ [0-9]{1,3}(\.[0-9]{1,3}){3}$' ]] && check "management PIF" PASS "$mg" || check "management PIF" FAIL "device and address expected, got '${mg:-nothing}'"
 vms=$(sect vms)
 [[ $vms == *"xo=running"* ]] && check "VM xo auto-start" PASS "running" || check "VM xo auto-start" FAIL "$(print -r -- "$vms" | grep '^xo=')"
-st=$(zsh $here/xo-api.sh 'servers?fields=status' 2>/dev/null | jq -r '.[0].status' 2>/dev/null)
+srv=$(zsh $here/xo-api.sh 'servers?fields=status,allowUnauthorized' 2>/dev/null)
+st=$(print -r -- "$srv" | jq -r '.[0].status' 2>/dev/null)
 [[ $st == connected ]] && check "XO API + agent token" PASS "host connected" || check "XO API + agent token" FAIL "status '${st:-no answer}'"
+# F2 (2026-12-02; review O1(b) and O2): XO must log in to dom0 only after verifying its certificate. The entry can turn
+# unverifying again without anyone running a script here (an XO config restore from a backup taken before the fix),
+# so this is a real check: FAIL, which the agent's health duty raises as an alert (and triage looks at), except in
+# the patch preflight (HOST_HEALTH_PREFLIGHT=1, set by patch-monthly.sh), where it is INFO and not counted.
+# Fails CLOSED: only an explicit `false` passes. XO's server model always gives the field as a boolean (read on the
+# XO VM, models/server.mjs _unserialize; the REST answer carried it on 2026-12-02), so an answer without it is
+# treated as unknown, not as verifying. When XO did not answer at all, the check above already fails; this one then
+# says it was not checked instead of failing a second time.
+au=$(print -r -- "$srv" | jq -r 'if type == "array" and length > 0 and (.[0] | has("allowUnauthorized"))
+                                  then (.[0].allowUnauthorized | tostring) else "absent" end' 2>/dev/null)
+if [[ $st != connected && -z $srv ]]; then
+  echo "INFO  XO verifies dom0 certificate: not checked (XO did not answer)"
+elif [[ $au == false ]]; then
+  check "XO verifies dom0 certificate" PASS "server entry has allowUnauthorized false"
+else
+  why="server entry: allowUnauthorized ${au:-unreadable}; XO would send root's password without checking dom0's certificate (scripts/xo-dom0-trust.sh check, then ensure)"
+  if [[ ${HOST_HEALTH_PREFLIGHT-} == 1 ]]; then echo "INFO  XO verifies dom0 certificate: NOT VERIFYING ($why); not counted in the patch preflight"
+  else check "XO verifies dom0 certificate" FAIL "$why"; fi
+fi
 srp=$(sect srpct); [[ $srp == <-> ]] && (( srp < 85 )) && check "Local storage space" PASS "${srp}% used" || check "Local storage space" FAIL "${srp:-?}% used"
 # The pool-db section sits before --uptime on purpose: sect() drops the last line of its range.
 pdb=$(sect pooldb); read -r pdb_age pdb_size pdb_gz <<< "$pdb"

@@ -9,7 +9,9 @@
 //   2. create the owner's admin account and the agent's admin account if missing;
 //   3. sign in as the owner and delete the default admin@admin.net account;
 //   4. sign in as the agent (before the host is registered; F19), then register the XCP-ng host cfg.host
-//      (SITE_DOM0 from site.conf; root, self-signed certificate allowed) if not registered. Before registering,
+//      (SITE_DOM0 from site.conf; root, with dom0's certificate VERIFIED: allowUnauthorized false, F2) if not
+//      registered, and wait until it is connected; an entry registered before 2026-12-02 with allowUnauthorized
+//      true is switched to verifying first (disable, set, read back, enable). Before registering,
 //      the owner's and the agent's accounts are proven by their sign-ins with the Keychain passwords (each
 //      session's account id must be the one account carrying that email), and any other XO account stops the
 //      run: an admin made while the factory login was live would otherwise get control of the host;
@@ -20,6 +22,11 @@
 // TLS: xo-server's certificate is the self-signed autoCert one, so certificate checks are turned
 // off for this process only (NODE_TLS_REJECT_UNAUTHORIZED, set by the caller); it only ever
 // connects to localhost.
+// dom0's TLS (security finding F2, 2026-12-02): XO used to be registered with allowUnauthorized: true, so it sent
+// root's password to whatever answered TLS on dom0's address at every (re)connection. Now the entry always verifies
+// dom0's certificate. xo-server trusts dom0's own self-signed certificate through NODE_EXTRA_CA_CERTS, which
+// scripts/xo-setup.sh installs (xo-dom0-trust.sh ensure-setup) BEFORE this script runs; without that trust the
+// connection fails at the TLS handshake and the password is not sent.
 import { readFileSync } from 'node:fs'
 
 const mod = await import('/opt/xo/xen-orchestra/packages/xo-lib/dist/index.js')
@@ -100,8 +107,40 @@ if (!agentXo) throw new Error('agent sign-in failed (checked before any host reg
 
 // Register the XCP-ng host.
 const servers = await xo.call('server.getAll')
-if (servers.some(s => s.host === cfg.host)) log(`server ${cfg.host} already registered`)
-else {
+const sleep = ms => new Promise(r => setTimeout(r, ms))
+// Wait until the entry for cfg.host is connected; returns its last state (F2).
+async function waitConnected(id, tries = 30) {
+  let s
+  for (let i = 0; i < tries; i++) {
+    await sleep(2000)
+    s = (await xo.call('server.getAll')).find(x => x.id === id)
+    if (s?.status === 'connected') break
+  }
+  return s
+}
+const known = servers.find(s => s.host === cfg.host)
+if (known && !known.allowUnauthorized) log(`server ${cfg.host} already registered, verifying dom0's certificate (${known.status})`)
+else if (known) {
+  // F2: an entry from before 2026-12-02 still logs in without checking dom0's certificate. Switch it to verifying
+  // BEFORE the token is created (step 5), so a failure here stops the run before anything is stored. XO refuses
+  // to change the setting on a connected entry: disable, set, read back (never enable it unverified), enable.
+  log(`server ${cfg.host} registered WITHOUT certificate checks: switching it to verify dom0's certificate`)
+  const wasEnabled = known.enabled !== false
+  // xo-server's disconnectXenServer throws on an entry that is already disabled and disconnected: skip it then.
+  if (wasEnabled || known.status !== 'disconnected') await xo.call('server.disable', { id: known.id })
+  await xo.call('server.set', { id: known.id, allowUnauthorized: false })
+  const back = (await xo.call('server.getAll')).find(x => x.id === known.id)
+  if (!back || back.allowUnauthorized) throw new Error(`server ${cfg.host}: allowUnauthorized still set; entry left DISABLED`)
+  if (wasEnabled) {
+    await xo.call('server.enable', { id: known.id })
+    const now = await waitConnected(known.id)
+    if (now?.status !== 'connected') {
+      throw new Error(`server ${cfg.host} verifies dom0 now but did not reconnect (status ${now?.status}): ` +
+        'check that xo-server trusts dom0 (scripts/xo-dom0-trust.sh check), then re-run')
+    }
+  }
+  log(`server ${cfg.host} now verifies dom0's certificate${wasEnabled ? ' and is connected' : ' (left disabled as it was)'}`)
+} else {
   // F19: hand the host only to an XO where every account is ours. Each of the two accounts is proven by its
   // sign-in above with the Keychain password, not by its email: the session's account id must be the ONE account
   // carrying that email. Any other account (made while the factory admin was live) stops the run. Only the count
@@ -130,10 +169,20 @@ else {
     host: cfg.host,
     username: 'root',
     password: cfg.xcpPassword,
-    allowUnauthorized: true, // XCP-ng's own self-signed certificate
+    // F2: verify dom0's certificate. It is self-signed; xo-server trusts exactly it via NODE_EXTRA_CA_CERTS
+    // (xo-trust-dom0.sh), and it names dom0's address, so the connection by address verifies.
+    allowUnauthorized: false,
     autoConnect: true,
   })
-  log(`server ${cfg.host} (${cfg.label}) registered`)
+  log(`server ${cfg.host} (${cfg.label}) registered, verifying dom0's certificate`)
+  // The run ends with the host connected, or fails here (before the token is created; a re-run finds the entry).
+  const added = (await xo.call('server.getAll')).find(x => x.host === cfg.host)
+  const now = added && (await waitConnected(added.id))
+  if (now?.status !== 'connected') {
+    throw new Error(`server ${cfg.host} registered but not connected (status ${now?.status}): check that xo-server ` +
+      'trusts dom0 (scripts/xo-dom0-trust.sh check), then re-run')
+  }
+  log(`server ${cfg.host} connected`)
 }
 await xo.close()
 

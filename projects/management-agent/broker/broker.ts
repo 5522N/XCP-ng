@@ -54,7 +54,18 @@ const SITE = loadSite(PROJECT);
 const STATE_DIR = join(homedir(), ".local/share/vmh000-xcpng");
 const PORT = Number(process.env.BROKER_PORT ?? 8471);
 // launchd starts with a bare PATH; the scripts need jq, curl, ssh and Homebrew tools.
-const ENV = { ...process.env, PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" };
+// Variables never passed on to the broker's children (security finding F2 review, 2026-12-02): HOST_HEALTH_PREFLIGHT
+// turns host-health.sh's "XO verifies dom0 certificate" FAIL into a not-counted INFO line for the patch preflight only
+// (patch-monthly.sh sets it itself). Inherited from the LaunchAgent environment it would hide that check from the
+// broker's /v1/health and so from the agent's health duty.
+const CHILD_ENV_DROP = ["HOST_HEALTH_PREFLIGHT"];
+/** The environment for the broker's child processes: `base` plus the fixed PATH, without CHILD_ENV_DROP. */
+export function childEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...base, PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" };
+	for (const k of CHILD_ENV_DROP) delete env[k];
+	return env;
+}
+const ENV = childEnv(process.env);
 
 // ---------------------------------------------------------------------------------------------------
 // Secrets: the broker loads the VALUES of the vmh000 Keychain items only to redact them from output.
@@ -1291,6 +1302,12 @@ async function selftest(): Promise<number> {
 	let fails = 0;
 	const check = (name: string, ok: boolean, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `: ${detail}` : ""}`); if (!ok) fails++; };
 	logToLogMd = false;
+	{
+		// F2 review: HOST_HEALTH_PREFLIGHT in the broker's own environment never reaches host-health.sh.
+		const e = childEnv({ HOST_HEALTH_PREFLIGHT: "1", KEEP_ME: "x", PATH: "/nowhere" });
+		check("child env: HOST_HEALTH_PREFLIGHT is not passed to scripts (the health duty sees the dom0 TLS check)",
+			!("HOST_HEALTH_PREFLIGHT" in e) && e.KEEP_ME === "x" && String(e.PATH).startsWith("/opt/homebrew/bin") && !("HOST_HEALTH_PREFLIGHT" in ENV));
+	}
 	wa = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`)); // never the live store
 	const k = await loadKnownSecrets();
 	check("real secrets registered for scrubbing (values held in memory only)", k.loaded > 0 && KNOWN.some((x) => x.name === "BROKER_TOKEN"), `${k.loaded} registered incl. BROKER_TOKEN, ${k.skipped} skipped`);
