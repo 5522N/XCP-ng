@@ -3,10 +3,15 @@
 # management agent's broker takes for owner-approved plans (projects/management-agent, PHASE5.md), so a Claude
 # Code session and the agent never change the host at the same moment.
 #
-# Usage: with-ops-lock.sh "<what, in a few words>" -- <command> [args...]
-#   e.g. with-ops-lock.sh "patch <vm> by hand" -- zsh scripts/patch-linux.sh <vm>
+# Usage: with-ops-lock.sh [--vm <name>]... "<what, in a few words>" -- <command> [args...]
+#   e.g. with-ops-lock.sh --vm <vm> "patch <vm> by hand" -- zsh scripts/patch-linux.sh <vm>
 #
-# The lock is the directory ~/.local/share/vmh000-xcpng/ops.lock with owner.json {holder, op, pid, since}.
+# --vm <name> (repeatable, F18 2026-12-02): a VM the command works on, by its exact name. The guard (broker
+# guard.ts) treats ONLY these VMs as legitimately busy while the lock is held: their floods, storage writes and CPU
+# (G2-G4) are not held against them. It no longer looks for VM names in "<what>", so name every VM the command will
+# load heavily (a by-hand sandbox build or reset, a patch run); without --vm no VM is exempt.
+#
+# The lock is the directory ~/.local/share/vmh000-xcpng/ops.lock with owner.json {holder, op, pid, since[, vms]}.
 # This script holds it under ITS OWN pid for as long as the command runs, then releases it (also on
 # Ctrl-C). The rule, the same as the broker's (broker.ts lockStatus/lockAcquire; keep the two identical):
 #   - a lock WITHOUT a readable owner.json is HELD while the directory is younger than 6 h (its owner is between
@@ -24,9 +29,17 @@
 # Exit: the command's exit code; 75 if the lock is held by someone else (nothing was run); 143/129/130 when a
 # TERM/HUP/INT arrived (the lock is released only after the command has ended).
 set -u
-op=${1:?usage: with-ops-lock.sh "<what>" -- <command...>}; shift
+usage='usage: with-ops-lock.sh [--vm <name>]... "<what>" -- <command...>'
+# --vm names: the same shape the broker accepts (lockTargets in broker.ts), so a typing mistake is refused here
+# rather than silently exempting nothing.
+vms=()
+while [[ ${1:-} == --vm ]]; do
+  [[ ${2:-} =~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' ]] || { echo "with-ops-lock.sh: --vm needs a VM name (letters, digits, . _ -)"; exit 2; }
+  vms+=($2); shift 2
+done
+op=${1:?$usage}; shift
 [[ ${1:-} == -- ]] && shift
-(( $# )) || { echo "usage: with-ops-lock.sh \"<what>\" -- <command...>"; exit 2; }
+(( $# )) || { echo $usage; exit 2; }
 S=~/.local/share/vmh000-xcpng; L=$S/ops.lock; P=$S/patch.lock
 mkdir -p $S
 source ${0:A:h}/patch-lock.sh
@@ -96,7 +109,8 @@ mine=$(zstat +inode $L 2>/dev/null)
 # based on an older stale judgement), and a third party may already hold a NEW lock under the same name, which must
 # not be deleted (H06: with-ops-lock.sh removed whatever was there; the broker compares the inode).
 tmpown=$L/.owner.json.tmp-$$-$RANDOM             # the same naming as the broker
-if ! /usr/bin/python3 -I -c 'import json,sys,datetime; json.dump({"holder":sys.argv[1],"op":sys.argv[2],"pid":int(sys.argv[3]),"since":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}, open(sys.argv[4],"w"))' $holder "$op" $$ $tmpown ||
+# vms (F18): written only when --vm was given, so a record without it reads exactly as before.
+if ! /usr/bin/python3 -I -c 'import json,sys,datetime; r={"holder":sys.argv[1],"op":sys.argv[2],"pid":int(sys.argv[3]),"since":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}; v=sys.argv[5:]; r.update({"vms":v} if v else {}); json.dump(r, open(sys.argv[4],"w"))' $holder "$op" $$ $tmpown "${vms[@]}" ||
    ! command mv -f $tmpown $L/owner.json; then
   [[ -n $mine && $(zstat +inode $L 2>/dev/null) == $mine ]] && command rm -rf $L
   echo "ops lock: could not write the owner record; nothing was run"; exit 75
@@ -106,7 +120,7 @@ release() { /usr/bin/python3 -I -c 'import json,sys; sys.exit(0 if json.load(ope
 trap release EXIT                                 # at the top level on purpose: in a function it would fire on return
 patch_lock_held $P && { echo "ops lock: the monthly patch run started at the same moment; nothing was run"; exit 75; }
 (( sig )) && { echo "ops lock: stopped by a signal before the command started; nothing was run"; exit $sig; }
-echo "ops lock taken ($holder): $op"
+echo "ops lock taken ($holder): $op${vms:+ (VMs: ${vms[*]})}"
 "$@"
 rc=$?
 (( sig )) && exit $sig                            # the command has ended; EXIT releases the lock now
