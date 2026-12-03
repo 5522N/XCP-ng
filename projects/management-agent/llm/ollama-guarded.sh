@@ -54,7 +54,7 @@ def once():
         s.connect(("127.0.0.1", port)); return 0, "accepted"
     except ConnectionRefusedError:
         return 2, "refused"
-    except TimeoutError:
+    except (TimeoutError, socket.timeout):  # socket.timeout is not TimeoutError before Python 3.10 (macOS /usr/bin/python3 is 3.9)
         # pf on lo0 (macOS, seen live 2026-12-03): `block return out` drops the SYN but its reset never reaches the
         # local socket, so a blocked connect TIMES OUT instead of being refused. With pf off the kernel completes the
         # handshake at once (before the listener even accepts), so a timeout means blocked; the one exception, a
