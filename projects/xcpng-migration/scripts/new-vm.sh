@@ -17,6 +17,8 @@
 #
 # What the new VM gets:
 #   - user `ops` with the agent's SSH key (~/.ssh/vmh000_xcpng_ed25519.pub) and passwordless sudo;
+#   - (not sandboxes; phase 10) the OWNER's account SITE_OWNER_USER from site.conf: wheel, sudo WITH a password kept in
+#     the Keychain as VMUSER_<NAME>_<USER>, the owner's key ~/.ssh/vmh000_owner_ed25519.pub, and an SSH entry on the Mac;
 #     SSH password logins off, root SSH login off;
 #   - a root password for the CONSOLE only, 40 random alphanumerics, stored in the Keychain as
 #     VMCONSOLE_<NAME> (upper case, '-' → '_'); only its SHA-512 crypt hash goes into the seed;
@@ -143,6 +145,40 @@ item=VMCONSOLE_${${name:u}//-/_}
 secret_get $item >/dev/null 2>&1 || { secret_new | secret_put $item || die "could not store $item"; log "stored console password as Keychain item $item"; }
 hash=$(secret_get $item | $OPENSSL passwd -6 -stdin) && [[ $hash == '$6$'* ]] || die "password hash"
 
+# 4b. Phase 10 (PHASE10.md, stage 1): the OWNER's own account on every non-sandbox VM (sandboxes host other agents and
+# stay untrusted): user $SITE_OWNER_USER (site.conf; never written in a tracked file), in wheel, sudo WITH its own
+# password (a Keychain item per VM, VMUSER_<VM>_<USER>, created once; only the hash goes into the seed), and the
+# owner's key ~/.ssh/vmh000_owner_ed25519.pub. scripts/owner-access.sh gives existing VMs the same.
+ouser= oitem= ousers= opw= owf=
+if (( ! sandbox )); then
+  ouser=${SITE_OWNER_USER:-}
+  [[ $ouser =~ '^[a-z_][a-z0-9_-]{0,31}$' && $ouser != ops && $ouser != root ]] || die "SITE_OWNER_USER in site.conf is missing or not a usable user name (phase 10)"
+  [[ -r ~/.ssh/vmh000_owner_ed25519.pub ]] || die "no owner key ~/.ssh/vmh000_owner_ed25519.pub (phase 10)"
+  opub=$(<~/.ssh/vmh000_owner_ed25519.pub)
+  [[ $opub =~ '^ssh-ed25519 [A-Za-z0-9+/]+=* ?[A-Za-z0-9_.@:+-]*$' ]] || die "the owner key is not one ssh-ed25519 line"
+  oitem=VMUSER_${${name:u}//-/_}_${${ouser:u}//-/_}
+  secret_get $oitem >/dev/null 2>&1 || { secret_new | secret_put $oitem || die "could not store $oitem"; log "stored the owner's sudo password as Keychain item $oitem"; }
+  ohash=$(secret_get $oitem | $OPENSSL passwd -6 -stdin) && [[ $ohash == '$6$'* ]] || die "owner password hash"
+  # Lines spliced into the user data below (YAML, indented to fit): the user, its password, and sudo for wheel WITH a
+  # password (Arch ships the wheel line commented out; Rocky has it on already: the drop-in is harmless there).
+  ousers="  - name: $ouser
+    gecos: The owner's own account
+    groups: [wheel]
+    shell: /bin/bash
+    lock_passwd: false
+    ssh_authorized_keys:
+      - $opub"
+  opw="    - name: $ouser
+      type: hash
+      password: '$ohash'"
+  owf="write_files:
+  - path: /etc/sudoers.d/20-wheel
+    permissions: '0440'
+    content: |
+      # vmh000 phase 10: members of wheel may run any command after giving their own password.
+      %wheel ALL=(ALL:ALL) ALL"
+fi
+
 # 5. Seed. Locally administered unicast MAC (02:…), so it can never clash with a vendor address.
 mac=02$(od -An -N5 -tx1 /dev/urandom | tr -s ' ' ':' | sed 's/:$//')
 seed=$(mktemp -d); chmod 700 $seed
@@ -232,12 +268,15 @@ users:
     lock_passwd: true
     ssh_authorized_keys:
       - $pub
+$ousers
 chpasswd:
   expire: false
   users:
     - name: root
       type: hash   # lower case: cloud-init's schema rejects HASH and then skips the whole entry
       password: '$hash'
+$opw
+$owf
 growpart:
   mode: auto
   devices: ["/"]
@@ -427,5 +466,10 @@ else
   done
   [[ $nip == $ip ]] || die "after the reboot the guest reports '${nip:-nothing}', not $ip"
   log "rebooted onto the upgraded system: $($SSHG 'uname -r')"
+  # Phase 10: the owner's account must be there, in wheel, with its key; then the owner's SSH entry on this Mac.
+  $SSHG "id -nG $ouser | tr ' ' '\\n' | grep -qx wheel && sudo -n grep -qF ${(qq)opub} /home/$ouser/.ssh/authorized_keys" ||
+    die "the owner's account $ouser is missing, not in wheel or without its key"
+  zsh $here/owner-access.sh ssh-entry $name $ip || log "WARNING: could not write the owner's SSH entry (owner-access.sh ssh-entry $name $ip)"
+  log "owner's account $ouser ready (sudo password: Keychain item $oitem)"
 fi
 echo "NEWVM_OK $name $vm $ip $mac $item"

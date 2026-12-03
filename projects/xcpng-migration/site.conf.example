@@ -99,3 +99,8 @@ SITE_WINDOWS_GUEST=win-01
 # host's NIC 1 (the installer's static network device). Leave them out if you never reinstall from these files.
 SITE_WORKSTATION=192.0.2.100
 SITE_HOST_MAC=02:00:00:00:00:01
+
+# Phase 10 (2026-12-03): the owner's own account, made by new-vm.sh on every NON-sandbox VM and added to existing ones
+# by scripts/owner-access.sh: member of wheel, sudo WITH its password (one per VM, Keychain item VMUSER_<VM>_<USER>),
+# the owner's key ~/.ssh/vmh000_owner_ed25519.pub. Optional: without it new-vm.sh refuses non-sandbox builds.
+SITE_OWNER_USER=owner
