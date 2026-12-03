@@ -1,0 +1,54 @@
+#!/bin/bash
+# vmh-agent-gate: the forced command of the management agent's key on a lab VM (phase 10, PHASE10.md stage 2).
+# Installed as /usr/local/sbin/vmh-agent-gate (root:root 0755) by new-vm.sh or scripts/agent-access.sh; the key's line
+# in ~vmh-agent/.ssh/authorized_keys is "restrict,[from=…,]command=\"/usr/local/sbin/vmh-agent-gate\" ssh-ed25519 …".
+#
+# Whatever the client asks for, sshd runs THIS script with the request in SSH_ORIGINAL_COMMAND. The only requests:
+#   run-root <ref> [<dir>]   run the bash script on stdin as root, in <dir> (default /root)
+#   run-user <ref> [<dir>]   run it as vmh-agent itself, in <dir> (default vmh-agent's home)
+# <ref> names the work (the broker's plan id, or "probe"): 1-64 of [A-Za-z0-9._:-]. <dir> is an absolute path.
+#
+# Before anything runs, the WHOLE stdin is read (at most 1 MiB) and the guest's journal gets, tagged vmh-agent: who
+# (the key's comment is not trusted; the account and the client address are), the ref, the payload's size and
+# SHA-256, and the payload itself (up to 8 KiB, line by line, then marked as cut). The broker keeps the same hash in its
+# activity log, so the two records can be matched. The payload then runs with stdin from /dev/null, so no line of it
+# can read (and swallow) the lines after it.
+#
+# Honest limit: this is tamper-EVIDENT, not tamper-proof. The account can become root, so a payload could rewrite this
+# script or clear the journal afterwards; the broker's own record (on the Mac) is the one the guest cannot reach.
+set -u
+umask 077
+die() { logger -t vmh-agent -p authpriv.warning -- "refused: $*"; echo "vmh-agent-gate: refused: $*" >&2; exit 126; }
+
+req=${SSH_ORIGINAL_COMMAND:-}
+read -r verb ref dir extra <<< "$req"
+[[ -z ${extra:-} ]] || die "too many words in the request"
+case ${verb:-} in run-root|run-user) ;; *) die "unknown request '${verb:-}'" ;; esac
+[[ ${ref:-} =~ ^[A-Za-z0-9._:-]{1,64}$ ]] || die "bad reference"
+if [[ -z ${dir:-} ]]; then [[ $verb == run-root ]] && dir=/root || dir=$HOME; fi
+[[ $dir == /* && $dir != *$'\n'* && ${#dir} -le 300 ]] || die "bad directory"
+
+tmp=$(mktemp /tmp/vmh-agent.XXXXXXXX) || die "no temporary file"
+trap 'rm -f -- "$tmp"' EXIT
+head -c 1048577 > "$tmp"
+size=$(stat -c %s "$tmp")
+(( size <= 1048576 )) || die "payload over 1 MiB (ref $ref)"
+sum=$(sha256sum "$tmp" | cut -d' ' -f1)
+from=${SSH_CLIENT%% *}
+logger -t vmh-agent -p authpriv.notice -- "ref=$ref verb=$verb dir=$dir bytes=$size sha256=$sum from=${from:-?}"
+# The payload, at most 8 KiB, one journal line per payload line (control characters shown as ?).
+head -c 8192 "$tmp" | tr -c '\n[:print:]' '?' | while IFS= read -r line || [[ -n $line ]]; do
+  logger -t vmh-agent -p authpriv.info -- "ref=$ref | $line"
+done
+(( size > 8192 )) && logger -t vmh-agent -p authpriv.info -- "ref=$ref | [payload cut in the journal at 8 KiB of $size bytes; sha256 above covers all of it]"
+
+# The directory is entered by the account that runs the payload: as root for run-root (vmh-agent itself cannot enter
+# /root; the first version did, and every root request failed, 2026-12-03 test build).
+if [[ $verb == run-root ]]; then
+  sudo -n /bin/bash -c 'cd -- "$1" || { echo "vmh-agent-gate: no such directory $1" >&2; exit 126; }; exec /bin/bash "$2" < /dev/null' _ "$dir" "$tmp"; rc=$?
+else
+  cd -- "$dir" 2>/dev/null || die "no such directory $dir (ref $ref)"
+  /bin/bash "$tmp" < /dev/null; rc=$?
+fi
+logger -t vmh-agent -p authpriv.notice -- "ref=$ref exit=$rc"
+exit $rc

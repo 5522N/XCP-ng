@@ -149,7 +149,7 @@ hash=$(secret_get $item | $OPENSSL passwd -6 -stdin) && [[ $hash == '$6$'* ]] ||
 # stay untrusted): user $SITE_OWNER_USER (site.conf; never written in a tracked file), in wheel, sudo WITH its own
 # password (a Keychain item per VM, VMUSER_<VM>_<USER>, created once; only the hash goes into the seed), and the
 # owner's key ~/.ssh/vmh000_owner_ed25519.pub. scripts/owner-access.sh gives existing VMs the same.
-ouser= oitem= ousers= opw= owf=
+ouser= oitem= ousers= owf=
 if (( ! sandbox )); then
   ouser=${SITE_OWNER_USER:-}
   [[ $ouser =~ '^[a-z_][a-z0-9_-]{0,31}$' && $ouser != ops && $ouser != root ]] || die "SITE_OWNER_USER in site.conf is missing or not a usable user name (phase 10)"
@@ -166,17 +166,40 @@ if (( ! sandbox )); then
     groups: [wheel]
     shell: /bin/bash
     lock_passwd: false
+    hashed_passwd: '$ohash'
     ssh_authorized_keys:
       - $opub"
-  opw="    - name: $ouser
-      type: hash
-      password: '$ohash'"
+  # (The hash goes on the user entry itself: cloud-init unlocks a password only when the entry carries it; set
+  # through chpasswd it left the build 'degraded', 2026-12-03 test build.)
   owf="write_files:
   - path: /etc/sudoers.d/20-wheel
     permissions: '0440'
     content: |
       # vmh000 phase 10: members of wheel may run any command after giving their own password.
       %wheel ALL=(ALL:ALL) ALL"
+  # Phase 10 stage 2: the management agent's OWN account vmh-agent, reachable only with the agent's key and only
+  # through the forced command /usr/local/sbin/vmh-agent-gate (guest/vmh-agent-gate: every request logged in the
+  # guest's journal with its SHA-256 before it runs). No password; passwordless sudo (it acts for the owner).
+  aline=$(zsh $here/agent-access.sh line) || die "no agent key (run: agent-access.sh key)"
+  [[ $aline != *\'* ]] || die "the agent key line holds a single quote"
+  ousers="$ousers
+  - name: vmh-agent
+    gecos: management agent (phase 10)
+    shell: /bin/bash
+    lock_passwd: true
+    ssh_authorized_keys:
+      - '$aline'"
+  owf="$owf
+  - path: /etc/sudoers.d/30-vmh-agent
+    permissions: '0440'
+    content: |
+      # vmh000 phase 10: the management agent acts for the owner (its key runs only through the gate).
+      Defaults:vmh-agent !requiretty
+      vmh-agent ALL=(ALL) NOPASSWD: ALL
+  - path: /usr/local/sbin/vmh-agent-gate
+    permissions: '0755'
+    encoding: b64
+    content: $(base64 < $here/../guest/vmh-agent-gate | tr -d '\n')"
 fi
 
 # 5. Seed. Locally administered unicast MAC (02:…), so it can never clash with a vendor address.
@@ -275,7 +298,6 @@ chpasswd:
     - name: root
       type: hash   # lower case: cloud-init's schema rejects HASH and then skips the whole entry
       password: '$hash'
-$opw
 $owf
 growpart:
   mode: auto
@@ -471,5 +493,11 @@ else
     die "the owner's account $ouser is missing, not in wheel or without its key"
   zsh $here/owner-access.sh ssh-entry $name $ip || log "WARNING: could not write the owner's SSH entry (owner-access.sh ssh-entry $name $ip)"
   log "owner's account $ouser ready (sudo password: Keychain item $oitem)"
+  # Stage 2: the agent's gate must answer as root and refuse anything else; then the tag tells vm-guest-op.sh to use it.
+  AG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -o IdentitiesOnly=yes -i ~/.ssh/vmh000_agent_ed25519 vmh-agent@$ip)
+  [[ $(print -r -- 'id -un' | $AG "run-root probe-build" 2>&1) == root ]] || die "the agent's gate did not answer as root"
+  [[ $(print -r -- 'id -un' | $AG "id -un" 2>&1) == *refused* ]] || die "the agent's key ran a request that is not the gate's"
+  $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=vmh-agent" || die "tag vmh-agent"
+  log "agent account vmh-agent ready (gate answers as root, other requests refused; tagged vmh-agent)"
 fi
 echo "NEWVM_OK $name $vm $ip $mac $item"

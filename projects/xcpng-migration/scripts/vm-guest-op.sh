@@ -19,7 +19,8 @@ emulate -L zsh
 setopt pipefail
 here=${0:A:h}
 mode=${1:?usage: vm-guest-op.sh setup|exec <vm-name> <vm-uuid> <spec.json> [plan-id]}
-vmname=${2:?vm name}; expect=${3:?vm uuid}; spec=${4:?spec file}; planid=${5:-by hand}
+vmname=${2:?vm name}; expect=${3:?vm uuid}; spec=${4:?spec file}; planid=${5:-by-hand}
+[[ $planid =~ '^[A-Za-z0-9._:-]{1,50}$' ]] || { print -r -- "bad plan id"; exit 2; }
 case $mode in setup) TOK=VMSETUP ;; exec) TOK=VMEXEC ;; *) print -r -- "unknown mode $mode"; exit 2 ;; esac
 log() { local m="$*"; print -r -- "$(date +%T) $vmname: ${m//[[:cntrl:]]/?}"; }
 die() { local m="$*"; print -r -- "${TOK}_FAILED $vmname: ${m//[[:cntrl:]]/?}"; exit 1; }
@@ -43,6 +44,18 @@ G=(ssh -o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=
    -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$ip)
 # R <seconds> <command>: run <command> on the guest as root through sudo, stopped after <seconds> (perl alarm: exit 142).
 R() { perl -e 'alarm shift; exec @ARGV' $1 $G "sudo -n sh -c $(printf %q "$2")"; }
+# Phase 10 (stage 2): a VM tagged vmh-agent is reached as the agent's OWN account through its forced command
+# (guest/vmh-agent-gate): every request is a bash script on stdin, logged in the guest's journal with its SHA-256 before
+# it runs. The admin key (ops) is the legacy route, used only for VMs not yet given the account (agent-access.sh).
+if jq -e '.[0].tags | index("vmh-agent")' <<< $vm >/dev/null; then
+  route=gate
+  G=(ssh -o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR
+     -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes
+     -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i ~/.ssh/vmh000_agent_ed25519 vmh-agent@$ip)
+  R() { print -r -- "$2" | perl -e 'alarm shift; exec @ARGV' $1 $G "run-root probe-$planid"; }
+else
+  route=legacy
+fi
 
 # --- identity: the host at $ip must report THIS VM's uuid (copied from patch-linux.sh, F28; keep the two alike) ----
 uuidre='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -62,7 +75,7 @@ done
 (( ${#seen} )) || die "could not read the system UUID of the host at $ip"
 (( same )) || die "the host at $ip is not this VM (its uuid ${seen[*]}, XO's $uuid): nothing done"
 osid=$(R 60 '. /etc/os-release; echo $ID') || die "could not read the guest's OS"
-log "identity checked (uuid $uuid, $osid); plan $planid"
+log "identity checked (uuid $uuid, $osid; route $route); plan $planid"
 
 # --- the second check of every value (the broker checked them first; this script trusts nothing it is given) --------
 USER_RE='^[a-z_][a-z0-9_-]{0,31}$'
@@ -158,7 +171,11 @@ fail() { die "$* (snapshot $snapid kept)"; }
 
 if [[ $mode == setup ]]; then
   # One bash run on the guest; its output goes to this job's log, flattened line by line (guest text).
-  out=$(print -r -- ${(F)gs} | perl -e 'alarm shift; exec @ARGV' 7200 $G 'sudo -n bash -s' 2>&1); rc=$?
+  # The payload's SHA-256, as the gate computes it on the guest (print adds one line feed: the gate hashes exactly that),
+  # so the broker's activity log and the guest's journal can be matched.
+  log "payload sha256 $(print -r -- ${(F)gs} | shasum -a 256 | cut -d' ' -f1)"
+  if [[ $route == gate ]]; then out=$(print -r -- ${(F)gs} | perl -e 'alarm shift; exec @ARGV' 7200 $G "run-root $planid" 2>&1); rc=$?
+  else out=$(print -r -- ${(F)gs} | perl -e 'alarm shift; exec @ARGV' 7200 $G 'sudo -n bash -s' 2>&1); rc=$?; fi
   for l in ${(f)out}; do log "guest: $l"; done
   (( rc == 0 )) && [[ $out == *GUEST_STEPS_DONE* ]] || fail "the set-up stopped (exit $rc)"
   # Checks: every user exists with its groups; every service is active; every package is installed.
@@ -199,7 +216,16 @@ else
   if [[ $as == root ]]; then remote="sudo -n bash -c '$inner' _ $(printf %q $cwd)"
   else remote="bash -c '$inner' _ $(printf %q $cwd)"; fi
   log "running as $as in $cwd, limit $tmin min"
-  out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G $remote 2>&1); rc=$?
+  if [[ $route == gate ]]; then
+    # The gate reads the whole command before running it with stdin from /dev/null; "as ops" means the agent's own
+    # account there (run-user), which can also become root: treat it as root, as the approval card says.
+    [[ $cwd != *[[:space:]]* ]] || fail "cwd with spaces cannot go through the gate"
+    [[ $as == root ]] && gv=run-root || gv=run-user
+    log "payload sha256 $(print -r -- $cmd | shasum -a 256 | cut -d' ' -f1)"
+    out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G "$gv $planid $cwd" 2>&1); rc=$?
+  else
+    out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G $remote 2>&1); rc=$?
+  fi
   for l in ${(f)out}; do log "out: $l"; done
   (( rc == 142 )) && fail "stopped by its time limit ($tmin min)"
   (( rc == 0 )) || fail "the command exited $rc"
