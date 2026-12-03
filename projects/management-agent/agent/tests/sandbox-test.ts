@@ -359,12 +359,12 @@ async function within(p: Promise<any>, ms: number) {
 	}) as any;
 	try {
 		// F17's isolation fields (seam review 2026-12-03): a cross-owner plan is proposed only for a reachable sandbox.
-		const reachable = { vif_locked: true, net_locked: true, host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItestkey" };
+		const reachable = { vif_locked: true, net_locked: true, host_key: KEY }; // a real-shaped ed25519 blob, as F17 records it
 		broker["lab-a"] = sandbox(reachable); // alice's
 		broker["lab-ops"] = sandbox({ name: "lab-ops", owner: "ops", ip: "10.99.0.9", uuid: UUID });
 		const made: any[] = [];
 		const ext: any = createSandboxTools({ url: "http://broker.invalid", token: "t" }, () => {}, async (id: any) => id ?? undefined, {
-			ssh: { key: join(scratch, "key"), config: join(scratch, "config"), wrapper: join(scratch, "ssh-unused") }, knownHosts: known, trust: async () => {},
+			ssh: { key: join(scratch, "key"), config: join(scratch, "config"), wrapper: join(scratch, "ssh-unused") }, knownHosts: known,
 			newEnv: () => { const env = fakeEnv(); made.push(env); return env; } });
 		const exec = ext.tools.find((t: any) => t.name === "sandbox_exec");
 		const api = (over: any = {}) => ({ conversationId: "ops", taskId: 11, now: () => 1_000_000, ...over });
@@ -421,7 +421,7 @@ async function within(p: Promise<any>, ms: number) {
 		execAnswer = (p) => ({ ...p, status: "done", decision: { kind: "approved", via: "passkey" }, authorised_now: true });
 		for (const [why, rec] of [["halted", sandbox({ ...reachable, power_state: "Halted" })], ["interfaces not locked", sandbox({ ...reachable, vif_locked: false })],
 			["network not locked", sandbox({ ...reachable, net_locked: "true" })], ["no host key", sandbox({ ...reachable, host_key: " " })],
-			["no F17 fields at all", sandbox()]] as const) {
+			["no F17 fields at all", sandbox({ vif_locked: undefined, net_locked: undefined, net_open: undefined, host_key: undefined })]] as const) {
 			broker["lab-a"] = rec;
 			const nBefore = posts.filter((p) => p.url === "plans").length;
 			const r = await exec.execute(args, api({ taskId: 70 + why.length }), ctx);
