@@ -16,7 +16,9 @@ services:
     ports:
       - "127.0.0.1:8470:8470"          # loopback only (decision D5)
     environment:
-      OLLAMA_URL: http://host.docker.internal:11435/v1     # the agent's own Ollama (decision D2)
+      # The agent's own Ollama (decision D2), through the token proxy on the Mac since F23 (2026-12-02; llm/llm-proxy.ts):
+      # the agent sends the llm_token secret below; Ollama itself (127.0.0.1:11436) accepts only the proxy's account (pf).
+      OLLAMA_URL: http://host.docker.internal:11435/v1
       # The model and its limits come from model.conf (loaded by up.sh through model.sh; change them with
       # `zsh set-model.sh <model>`). Required: `docker compose up` fails without them, so run it through up.sh.
       MODEL_ID: ${AGENT_MODEL:?run up.sh (model.conf)}
@@ -47,6 +49,7 @@ services:
       - broker_token
       - agent_api_token
       - sandbox_ssh_key                # phase 7: opens only sandboxes, through agent-gw's jump user
+      - llm_token                      # F23: the bearer token of the LLM proxy (Keychain item AGENT_LLM_TOKEN)
     # No `read_only: true`: Compose can only copy `environment:` secrets into a writable container
     # ("`file` is the sole supported option" otherwise), and a secrets FILE would put the tokens in a
     # plain file in the home folder. The process still runs as the unprivileged user `node`, with no
@@ -69,3 +72,5 @@ secrets:
     environment: AGENT_API_TOKEN
   sandbox_ssh_key:
     environment: SANDBOX_SSH_KEY       # base64 of ~/.ssh/vmh000_sandbox_ed25519 (Keychain item SANDBOX_SSH_KEY)
+  llm_token:
+    environment: AGENT_LLM_TOKEN       # F23: the LLM proxy's token (Keychain item AGENT_LLM_TOKEN; broker/make-token.sh)

@@ -95,7 +95,10 @@ button.tag { background: transparent; cursor: pointer; font-family: var(--font-m
 .plan > .label { color: var(--warning); }
 .plan .summary { font-size: var(--title-sm-size); line-height: 1.35; }
 .plan dl { display: grid; gap: 0; margin: 0; }
-.plan .meta-row dd { font-family: var(--font-mono); font-size: var(--mono-sm-size); }
+/* B2 (review of 2026-12-02): plan values are shown exactly as they will run: spaces and line breaks are kept, not
+   collapsed (a command padded with spaces or line feeds must look padded), and long values wrap. */
+.plan .meta-row dd { font-family: var(--font-mono); font-size: var(--mono-sm-size); white-space: pre-wrap; overflow-wrap: anywhere; }
+.plan .summary { white-space: pre-wrap; overflow-wrap: anywhere; }
 .plan .countdown { font-variant-numeric: tabular-nums; }
 .plan .row { gap: var(--sp-2); flex-wrap: wrap; align-items: center; }
 .plan .outcome { font-size: var(--body-sm-size); }

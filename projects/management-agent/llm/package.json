@@ -1,0 +1,6 @@
+{
+  "name": "vmh000-agent-llm",
+  "private": true,
+  "type": "module",
+  "description": "vmh000 agent LLM: LaunchAgent copies and the token proxy in front of the agent's Ollama (no dependencies)"
+}

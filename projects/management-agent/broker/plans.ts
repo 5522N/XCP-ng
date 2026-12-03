@@ -67,8 +67,25 @@ export const RUN_WINDOW_MS = 45 * 60_000;
 // Sandbox quotas (owner's decision S4, 2026-11-30): all sandboxes together, and per owning agent.
 export const QUOTA = { total: { vcpus: 16, memory_gib: 64, disk_gib: 600 }, owner: { vcpus: 8, memory_gib: 32, disk_gib: 300 } } as const;
 // Approval policy (S5): these run without the owner's Touch ID when inside the quota; everything else waits.
+// F16 (security scan 2026-12-02, owner's decision): ONLY for the caller's OWN sandboxes. The administrator ("ops")
+// creating for, or resetting, ANOTHER owner's sandbox waits for the owner's Touch ID: text planted by one owner's sandbox
+// (its guest agent's strings, its command output) must not be able to steer a model into wiping or growing another
+// owner's sandboxes without a person deciding. create() checks `resolved.by === resolved.owner`.
 const POLICY_APPROVED = new Set(["sandbox_create", "sandbox_reset"]);
+// F16: the most an administrator's cross-owner sandbox_exec plan may carry (the command and its working directory are
+// shown to the owner in full before Touch ID; the agent runs exactly these, once).
+// B2 (review of 2026-12-02): EXEC_COMMAND_MAX is also what the approval card shows: the whole command, never a cut one.
+const EXEC_COMMAND_MAX = 2000, EXEC_CWD_MAX = 300;
+/** B2: characters that can make the text the owner sees differ from what runs: control characters other than line feed
+ *  and tab (\p{Cc}), invisible format characters (\p{Cf}: bidi overrides and isolates U+202A-202E and U+2066-2069, zero
+ *  widths U+200B-200F, U+FEFF, …) and the Unicode line and paragraph separators. A command or cwd holding any is refused. */
+const EXEC_UNSHOWABLE = /[\u2028\u2029\p{Cf}]|(?![\n\t])\p{Cc}/u;
+export const execTextShowable = (t: string) => !EXEC_UNSHOWABLE.test(t);
 const OWNER_RE = /^[a-z][a-z0-9-]{0,30}$/;
+// n3 (review of 2026-12-02): the agent's own system conversations are named "triage" and "watch". Neither may own or act
+// on sandboxes: "triage" reads every owner's sandboxes (without their guest text), so an owner of that name would see
+// the others'; "watch" runs the duties. Refused as as_owner for sandbox work and as a new sandbox's owner.
+export const RESERVED_OWNERS: ReadonlySet<string> = new Set(["triage", "watch"]);
 // The administrator (owner's decision, 2026-11-30): the agent's main conversation "ops" may create sandboxes for any
 // owner and reset or destroy any owner's sandbox. No other conversation can be called "ops" (the name is the root's).
 export const ADMIN_OWNER = "ops";
@@ -233,6 +250,7 @@ export function createPlans(d: Deps) {
 		const actingOwner = () => {
 			const o = String(asOwner ?? "");
 			if (!OWNER_RE.test(o)) throw new d.VerbError(403, "sandbox work needs as_owner: the owner (lower-case letters, digits, dashes) the caller acts for");
+			if (RESERVED_OWNERS.has(o)) throw new d.VerbError(403, `${o} is one of the agent's system conversations: it does no sandbox work`);
 			return o;
 		};
 		const vmOf = async (name: unknown, ...allowed: string[]) => {
@@ -266,8 +284,11 @@ export function createPlans(d: Deps) {
 				const me = asOwner === undefined ? undefined : String(asOwner);
 				const owner = vm.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
 				const f = vm.name !== "xo" ? d.guardFinding?.(vm.uuid) : undefined;
+				// F16 (2026-12-02, owner's decision): policy only for the caller's OWN sandbox. The administrator's emergency stop
+				// of ANOTHER owner's sandbox waits for the owner's Touch ID, unless the guard (the broker's own evidence, not the
+				// model's) has a current finding for it: that path stays immediate for any VM but xo, as before.
 				const policy = vm.name === "xo" ? undefined
-					: vm.tags.includes("sandbox") && me && (me === owner || me === ADMIN_OWNER) ? `policy (PHASE8.md 8c: ${me === owner ? "own" : "administrator's"} sandbox)`
+					: vm.tags.includes("sandbox") && me && me === owner ? "policy (PHASE8.md 8c: own sandbox)"
 					: f ? `policy (PHASE8.md 8c: guard finding ${f.id}, ${f.rule}: ${f.evidence.slice(0, 80)})` : undefined;
 				return { resolved: { vm: vm.name, uuid: vm.uuid, mode, reason, by: me ?? null, owner, power_state: vm.power_state, ...(policy ? { policy } : {}) },
 					summary: `EMERGENCY ${mode === "pause" ? "PAUSE" : "FORCED SHUTDOWN"} of ${vm.name}${owner ? ` (owner ${owner})` : ""}: ${reason}` };
@@ -325,6 +346,7 @@ export function createPlans(d: Deps) {
 				// The administrator names the owner (default: itself); everyone else builds only for themselves.
 				const owner = me === ADMIN_OWNER && a?.owner !== undefined ? String(a.owner) : me;
 				if (!OWNER_RE.test(owner)) throw bad("owner: lower-case letters, digits or dashes, starting with a letter");
+				if (RESERVED_OWNERS.has(owner)) throw bad(`owner: ${owner} is reserved for the agent's system conversations`);
 				if (a?.owner !== undefined && a.owner !== owner) throw new d.VerbError(403, `a sandbox can only be created for the caller's own owner (${me}), not ${String(a.owner).slice(0, 40)}`);
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
 				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
@@ -346,6 +368,32 @@ export function createPlans(d: Deps) {
 				const contained = vm.tags.includes("contained");
 				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, by: me, ip: vm.ip, ...(contained ? { contained: true } : {}) },
 					summary: verb === "sandbox_reset" ? `Reset sandbox ${vm.name} (owner ${owner})${by} to its "clean" snapshot (everything since is lost)${contained ? " — it is CONTAINED: the reset wipes the evidence, so it needs the owner" : ""}` : `DESTROY sandbox ${vm.name} (owner ${owner})${by}: delete the VM, its disks and snapshots${contained ? " — it is CONTAINED: destroying it also destroys the evidence" : ""}` };
+			}
+			case "sandbox_exec": {
+				// F16 (2026-12-02, owner's decision): the administrator ("ops") running a command in ANOTHER owner's sandbox needs
+				// the owner's Touch ID. The broker holds no sandbox key, so it only AUTHORISES: the plan names the sandbox, the
+				// exact command and directory; once approved, execute() marks it done and the agent's sandbox_exec runs exactly
+				// that, once (agent/src/sandbox.ts). An owner's own sandboxes need no plan, and nobody else may ask.
+				const vm = await vmOf(a?.name);
+				if (!vm.tags.includes("sandbox")) throw new d.VerbError(403, `${vm.name} is not a sandbox (no tag "sandbox")`);
+				const owner = vm.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
+				const me = actingOwner();
+				if (!owner || !OWNER_RE.test(owner)) throw new d.VerbError(403, `${vm.name} has no valid owner tag; fix its tags by hand first`);
+				if (owner === me) throw bad(`${vm.name} is ${me}'s own sandbox: run the command directly, no plan is needed`);
+				if (me !== ADMIN_OWNER) throw new d.VerbError(403, `${vm.name} belongs to ${owner}, not ${me}: a conversation acts only on its own owner's sandboxes`);
+				if (vm.tags.includes("contained")) throw new d.VerbError(409, `${vm.name} is CONTAINED (emergency stop): only the owner can release it first (vm_release, Touch ID)`);
+				const command = a?.command, cwd = a?.cwd ?? "/home/ops";
+				if (typeof command !== "string" || !command.trim() || command.length > EXEC_COMMAND_MAX)
+					throw bad(`command: a shell command line of 1-${EXEC_COMMAND_MAX} characters`);
+				if (!execTextShowable(command) || (typeof cwd === "string" && !execTextShowable(cwd)))
+					throw bad("command and cwd may not hold control characters (other than line feed and tab), invisible format characters (bidi overrides, zero-width) or Unicode line separators: the owner must see exactly what runs");
+				if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.length > EXEC_CWD_MAX || /[\u0000-\u001f\u007f]/.test(cwd))
+					throw bad(`cwd: an absolute directory of at most ${EXEC_CWD_MAX} characters, no control characters`);
+				// The command is shown WHOLE with its line feeds and tabs as visible escapes (the only controls left), so what
+				// the owner approves is what runs; the card also shows the raw command in a pre-wrap row (approvals.js).
+				const shown = command.replace(/[\n\t]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, by: me, command, cwd },
+					summary: `Run a command in ANOTHER OWNER'S sandbox ${vm.name} (owner ${owner}) for the administrator (${me}), in ${cwd}: ${shown}` };
 			}
 			default: throw bad(`unknown verb ${verb}`);
 		}
@@ -378,8 +426,9 @@ export function createPlans(d: Deps) {
 		const ttl = Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb: String(body.verb), args: body.args ?? {},
 			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
-		// Policy approval (S5): sandbox create inside the quota, and sandbox reset, need no Touch ID.
-		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length) && !(resolved as any).contained) {
+		// Policy approval (S5): sandbox create inside the quota, and sandbox reset, need no Touch ID; since F16 (2026-12-02)
+		// only for the caller's own sandbox (`by` is the acting owner, `owner` the sandbox's).
+		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length) && !(resolved as any).contained && (resolved as any).by === (resolved as any).owner) {
 			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (PHASE7.md S5: sandbox within quota)", via: "policy" };
 			save(p);
 			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by policy (sandbox within quota, PHASE7.md S5).`);
@@ -534,6 +583,15 @@ export function createPlans(d: Deps) {
 		}
 		// Emergency containment and its release never wait for the operation lock (PHASE8.md 8c).
 		const r0 = p.resolved as any;
+		// F16: an approved cross-owner sandbox_exec changes nothing here: it is marked done (authorised) at once, without the
+		// operation lock, and the agent's sandbox_exec, which holds the sandbox key, runs the approved command once. A
+		// policy approval can never reach this (sandbox_exec is not in POLICY_APPROVED), but it is checked anyway.
+		if (p.verb === "sandbox_exec") {
+			if (approvedByPolicy(p)) throw new d.VerbError(409, `plan ${id}: a command in another owner's sandbox needs the owner's Touch ID`);
+			p.status = "done"; p.result = { authorised: true, vm: r0.vm, note: "the agent runs the approved command itself, once" }; save(p);
+			await d.logmd(`Plan done** \`${p.id}\`: ${p.summary} (authorised by the owner; the agent runs it).`);
+			return p;
+		}
 		if (p.verb === "vm_contain" || p.verb === "vm_release") {
 			// Start the job FIRST and write LOG.md afterwards, without waiting for it (E032): the log write is a python3
 			// process that can take seconds, and an emergency stop must not wait for it. The plan is in `inflight` from

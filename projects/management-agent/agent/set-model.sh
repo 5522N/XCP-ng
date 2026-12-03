@@ -6,7 +6,7 @@
 #   zsh set-model.sh <model> [context]   switch to <model> (and optionally a context window in tokens)
 #
 # What a switch does, in order (it stops at the first failure; a failure in steps 1-3 leaves model.conf as it was):
-#   1. checks that the agent's Ollama (127.0.0.1:11435) has <model> installed and that the model can call
+#   1. checks that the agent's Ollama (through its token proxy since F23) has <model> installed and that the model can call
 #      tools (the agent works only through tools), and that the context the agent will use (the one asked for,
 #      or else the one model.conf already sets) fits the model's maximum;
 #   2. loads the model in Ollama with a one-word request, so the first duty does not wait for a cold load
@@ -17,10 +17,17 @@
 #      message says so).
 # Since 2026-12-01 (E051) the load comes BEFORE model.conf is replaced: a model that did not load used to stay
 # in model.conf, and the next up.sh for any other reason switched the agent to it.
-# Installing a model is not done here: `OLLAMA_HOST=127.0.0.1:11435 ollama pull <model>` first.
+# Installing a model is not done here: `zsh ../llm/ollama-agent.sh pull <model>` first.
+# F23 (2026-12-02): the agent's Ollama is reachable only through its token proxy (llm/llm-proxy.ts, 127.0.0.1:11435);
+# this script uses the ADMIN token (Keychain AGENT_LLM_ADMIN_TOKEN), which the proxy lets through to /api/tags,
+# /api/show and the load. The token is loaded by secret_load and handed to curl as a config file through process
+# substitution (print is a zsh builtin: the value is on no command line and never printed), and unset before up.sh.
 set -eu
 here=${0:A:h}
 LLM=http://127.0.0.1:11435
+source $here/../../xcpng-migration/scripts/secrets.sh
+secret_load AGENT_LLM_ADMIN_TOKEN || { print -u2 "set-model: no AGENT_LLM_ADMIN_TOKEN in the Keychain (broker/make-token.sh AGENT_LLM_ADMIN_TOKEN)"; exit 1; }
+llm() { curl -K <(print -r -- "header = \"Authorization: Bearer $AGENT_LLM_ADMIN_TOKEN\"") "$@"; }
 conf=$here/model.conf
 # The model the RUNNING agent reports (its status route needs the API token, so ask through cli.ts, which
 # holds it; nothing is printed but the model name).
@@ -29,7 +36,7 @@ running_model() {
 }
 
 # The agent's Ollama must answer before anything else.
-tags=$(curl -fsS --max-time 10 $LLM/api/tags) || { print -u2 "set-model: the agent's Ollama ($LLM) does not answer"; exit 1; }
+tags=$(llm -fsS --max-time 10 $LLM/api/tags) || { print -u2 "set-model: the agent's Ollama ($LLM) does not answer"; exit 1; }
 installed=(${(f)"$(print -r -- $tags | /usr/bin/python3 -I -c 'import json,sys; [print(m["name"]) for m in json.load(sys.stdin)["models"]]')"})
 
 if (( $# == 0 )); then
@@ -41,11 +48,11 @@ if (( $# == 0 )); then
 fi
 
 model=$1 ctx=${2-}
-(( ${installed[(Ie)$model]} )) || { print -u2 "set-model: $model is not installed in the agent's Ollama (pull it with OLLAMA_HOST=127.0.0.1:11435 ollama pull $model)"; exit 1; }
+(( ${installed[(Ie)$model]} )) || { print -u2 "set-model: $model is not installed in the agent's Ollama (pull it with: zsh ${here:h}/llm/ollama-agent.sh pull $model)"; exit 1; }
 
 # Capabilities and maximum context, from Ollama's own description of the model (JSON built by python, so the
 # model name is never pasted into JSON by hand).
-info=$(/usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1]}))' $model | curl -fsS --max-time 30 $LLM/api/show -d @-) \
+info=$(/usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1]}))' $model | llm -fsS --max-time 30 $LLM/api/show -d @-) \
   || { print -u2 "set-model: Ollama could not describe $model"; exit 1; }
 # Two lines: the capabilities joined by "," (a name containing a space stays on line 1), then the maximum context
 # as a whole number (0 when Ollama gives none). Before 2026-12-01 (E050) both shared one space-separated line, so
@@ -102,14 +109,21 @@ fi
 # Load the model BEFORE model.conf changes (a short request; the first load of a large model can take minutes).
 print "set-model: loading $model in the agent's Ollama…"
 if ! /usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "prompt": "ok", "stream": False, "options": {"num_predict": 1}}))' $model \
-  | curl -fsS --max-time 600 $LLM/api/generate -d @- >/dev/null; then
+  | llm -fsS --max-time 600 $LLM/api/generate -d @- >/dev/null; then
   \rm -f -- $tmp; print -u2 "set-model: $model did not load; model.conf unchanged"; exit 1
+fi
+# F23 (rv-agent's answer, 2026-12-02): pin the model's files (the sha256 of its manifest in the agent's own store), so
+# that after a fail-closed stop ollama-guarded.sh serves again only if this model is still byte-for-byte the same.
+# OLLAMA_AGENT_MODELS overrides the store's location (default: the plist's OLLAMA_MODELS, ~/.ollama-agent/models).
+pin_models=${OLLAMA_AGENT_MODELS:-$HOME/.ollama-agent/models}
+if ! /usr/bin/python3 -I ${here:h}/llm/model-digest.py record $pin_models $model $HOME/.local/share/vmh000-xcpng/agent-llm-model.json; then
+  \rm -f -- $tmp; print -u2 "set-model: could not pin the digest of $model in $pin_models; model.conf unchanged"; exit 1
 fi
 \mv -f -- $tmp $conf
 print "set-model: model.conf now sets $model"
 
 # Restart the agent with the new setting (unset so model.conf, not this shell, decides).
-unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS AGENT_INVENTORY_ALERTS
+unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS AGENT_INVENTORY_ALERTS AGENT_LLM_ADMIN_TOKEN
 zsh $here/up.sh --force-recreate
 now=$(running_model || true)
 [[ $now == $model ]] || { print -u2 "set-model: the agent reports '$now', not $model (model.conf already names $model)"; exit 1; }

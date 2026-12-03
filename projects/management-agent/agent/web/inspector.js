@@ -175,7 +175,7 @@ async function tabSnapshots(r) {
 		hint("The agent's own snapshots are deleted after 14 days by the autopilot. Ask the agent to take one (it waits for your Touch ID).")];
 }
 
-const VERB = { vm_contain: "emergency stop", vm_release: "release", vm_start: "start", vm_clean_shutdown: "shut down", vm_clean_reboot: "reboot", snapshot_create: "snapshot", patch_vm: "patch", vm_build: "build", sandbox_create: "create sandbox", sandbox_reset: "reset sandbox", sandbox_destroy: "destroy sandbox" };
+const VERB = { vm_contain: "emergency stop", vm_release: "release", vm_start: "start", vm_clean_shutdown: "shut down", vm_clean_reboot: "reboot", snapshot_create: "snapshot", patch_vm: "patch", vm_build: "build", sandbox_create: "create sandbox", sandbox_reset: "reset sandbox", sandbox_destroy: "destroy sandbox", sandbox_exec: "command in sandbox (owner-approved)" };
 async function tabActivity(r) {
 	const a = await view("vm-activity", nameQ(r.name));
 	// One timeline: plans (created), Watch-feed items (at), LOG.md entries (day + the HH:MM their title starts with).
