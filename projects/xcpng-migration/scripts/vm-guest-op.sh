@@ -100,20 +100,30 @@ if [[ $mode == setup ]]; then
   fi
   (( ${#np} )) && gs+="npm install -g $(qa $np)"
   # 2. Users.
-  sudoers=0; pwitems=()
+  # Passwords (review 2026-12-03): a password is made only for a user that does NOT exist yet (password: true), or when
+  # reset_password is true. It is kept first as <item>_PENDING and moved to <item> only after the guest's shadow entry is
+  # proven to hold its hash, so a failed or partial run never leaves the Keychain holding a password the VM never got.
+  # A dry run makes no password at all and prints a placeholder instead of a hash.
+  sudoers=0; pwitems=(); typeset -A pwval pwhash
   for (( i = 0; i < nusers; i++ )); do
     u=$(jq -r ".users[$i].name" $spec)
     [[ $u =~ $USER_RE ]] || die "user name '$u' not allowed"; (( ${reserved[(Ie)$u]} )) && die "user name '$u' is reserved"
     # An existing account is only extended if it is an ordinary user (uid 1000 or more): never a system account.
     gs+="if id $(q $u) >/dev/null 2>&1; then [ \"\$(id -u $(q $u))\" -ge 1000 ] || { echo 'refusing: $u is a system account' >&2; exit 3; }; else useradd -m -s /bin/bash $(q $u); fi"
     if [[ $(jq -r ".users[$i].sudo" $spec) == true ]]; then gs+="usermod -aG wheel $(q $u)"; sudoers=1; fi
-    if [[ $(jq -r ".users[$i].password" $spec) == true ]]; then
-      # A fresh password, kept in the Keychain on the Mac; only its SHA-512 crypt hash goes to the guest (chpasswd -e).
+    existed=$(R 60 "id -u $(q $u) 2>/dev/null || true")
+    if [[ ( $(jq -r ".users[$i].password" $spec) == true && -z $existed ) || $(jq -r ".users[$i].reset_password" $spec) == true ]]; then
+      # A fresh password; only its SHA-512 crypt hash goes to the guest (chpasswd -e).
       item="VMUSER_${(U)vmname//-/_}_${(U)u//-/_}"
-      pw=$(secret_new); print -rn -- "$pw" | secret_put $item || die "could not store $item in the Keychain"
-      hash=$(print -r -- "$pw" | openssl passwd -6 -stdin); unset pw
-      [[ $hash == '$6$'* ]] || die "could not hash the password for $u"
+      if [[ ${VMGOP_DRYRUN:-} == 1 ]]; then hash='<hash made at the real run>'
+      else
+        pw=$(secret_new); print -rn -- "$pw" | secret_put ${item}_PENDING || die "could not store ${item}_PENDING in the Keychain"
+        hash=$(print -r -- "$pw" | openssl passwd -6 -stdin)
+        [[ $hash == '$6$'* ]] || die "could not hash the password for $u"
+        pwval[$item]=$pw pwhash[$item]=$u; unset pw
+      fi
       gs+="printf '%s:%s\\n' $(q $u) $(q $hash) | chpasswd -e"; pwitems+=$item
+    elif [[ -n $existed && $(jq -r ".users[$i].password" $spec) == true ]]; then log "user $u exists already: its password is left as it is (reset_password was not asked)"
     fi
     keys=()
     for k in ${(f)"$(jq -r ".users[$i].ssh_keys // [] | .[]" $spec)"}; do [[ $k =~ $KEY_RE && ${#k} -le 1300 ]] || die "an SSH key for $u is not allowed"; keys+=$k; done
@@ -132,7 +142,7 @@ if [[ $mode == setup ]]; then
 fi
 
 # VMGOP_DRYRUN=1 (by hand only; the broker never sets it): print what would run on the guest and stop here, after the
-# identity check and before any snapshot or change. A dry run of a set-up with passwords still stores new Keychain items.
+# identity check and before any snapshot or change. It stores nothing in the Keychain and prints no password hash.
 if [[ ${VMGOP_DRYRUN:-} == 1 ]]; then
   if [[ $mode == setup ]]; then print -rl -- "--- guest script (dry run) ---" $gs; else print -rl -- "--- command (dry run) ---" "$(jq -r .command $spec)"; fi
   print -r -- "DRYRUN $vmname"; exit 0
@@ -162,6 +172,15 @@ if [[ $mode == setup ]]; then
     if [[ $fam == pacman ]]; then R 120 "pacman -Q $(qa $pk) >/dev/null" || fail "a package is not installed"
     else R 120 "rpm -q --whatprovides $(qa $pk) >/dev/null" || fail "a package is not installed"; fi
   fi
+  # Promote each pending password only once the guest holds its hash.
+  for item in ${(k)pwval}; do
+    u=${pwhash[$item]}
+    h=$(R 60 "getent shadow $(q $u) | cut -d: -f2")
+    [[ -n $h && $(print -r -- "${pwval[$item]}" | openssl passwd -6 -salt "$(print -r -- $h | cut -d'$' -f3)" -stdin) == $h ]] || fail "the password for $u did not reach the guest (${item}_PENDING kept in the Keychain)"
+    print -rn -- "${pwval[$item]}" | secret_put $item || fail "could not store $item in the Keychain (${item}_PENDING kept)"
+    security delete-generic-password -s $VMH_SERVICE -a ${item}_PENDING >/dev/null 2>&1
+  done
+  unset pwval
   (( ${#pwitems} )) && log "passwords stored in the Keychain: ${pwitems[*]}"
   if [[ $fam == pacman ]]; then
     newk=$(R 60 "pacman -Q linux | awk '{print \$2}'"); runk=$(R 60 'uname -r | sed s/-arch/.arch/')
@@ -173,8 +192,12 @@ else
   [[ $tmin == <1-120> ]] || fail "timeout_min out of range"
   [[ $cwd == /* && $cwd != *[[:cntrl:]]* ]] || fail "cwd not allowed"
   # The command goes to the guest on STDIN, exactly as approved, never through another layer of quoting.
-  if [[ $as == root ]]; then remote="sudo -n bash -c 'cd \"\$1\" && exec bash -s' _ $(printf %q $cwd)"
-  else remote="bash -c 'cd \"\$1\" && exec bash -s' _ $(printf %q $cwd)"; fi
+  # The whole command is read from stdin FIRST, then run with stdin from /dev/null (review 2026-12-03): with `bash -s` a
+  # line that reads stdin (a prompt, read, a nested ssh) would swallow the lines after it, so what ran would differ from
+  # what was approved.
+  inner="cd \"\$1\" && c=\$(cat) && exec bash -c \"\$c\" </dev/null"
+  if [[ $as == root ]]; then remote="sudo -n bash -c '$inner' _ $(printf %q $cwd)"
+  else remote="bash -c '$inner' _ $(printf %q $cwd)"; fi
   log "running as $as in $cwd, limit $tmin min"
   out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G $remote 2>&1); rc=$?
   for l in ${(f)out}; do log "out: $l"; done

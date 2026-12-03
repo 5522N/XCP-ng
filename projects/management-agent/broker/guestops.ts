@@ -33,7 +33,9 @@ export const NPM_RE = /^(@[a-z0-9][a-z0-9._-]{0,50}\/)?[a-z0-9][a-z0-9._-]{0,100
 // A systemd unit to enable and start: a plain unit name (".service" added when there is no suffix).
 export const UNIT_RE = /^[A-Za-z0-9][A-Za-z0-9@._-]{0,80}$/;
 
-export type SetupUser = { name: string; sudo: boolean; password: boolean; ssh_keys: string[]; rust: boolean };
+// password: make a password for a NEW user (one that does not exist on the VM yet); reset_password: replace an existing
+// user's password too. The job script decides "new" on the guest and keeps a new value as <item>_PENDING until it is proven.
+export type SetupUser = { name: string; sudo: boolean; password: boolean; reset_password: boolean; ssh_keys: string[]; rust: boolean };
 export type SetupSpec = { users: SetupUser[]; packages: string[]; npm_global: string[]; services: string[] };
 
 /** The SHA-256 fingerprint of an OpenSSH public key, as `ssh-keygen -lf` prints it (for the approval card). */
@@ -65,7 +67,7 @@ export function checkSetup(a: any, bad: (m: string) => Error): SetupSpec {
 		// is made on the Mac and kept in the Keychain; only its hash reaches the VM.
 		const password = u?.password === undefined ? sudo : u.password === true;
 		const ssh_keys = list(u?.ssh_keys, `${name}'s ssh_keys`, SETUP_MAX.keys, SSH_KEY_RE, "one OpenSSH public key line, no options in front", bad);
-		return { name, sudo, password, ssh_keys, rust: u?.rust === true };
+		return { name, sudo, password, reset_password: u?.reset_password === true, ssh_keys, rust: u?.rust === true };
 	});
 	if (new Set(users.map((u) => u.name)).size !== users.length) throw bad("users: each name once");
 	const packages = list(a?.packages, "packages", SETUP_MAX.packages, PKG_RE, "plain package names from the distribution's repositories", bad);
@@ -79,7 +81,8 @@ export function checkSetup(a: any, bad: (m: string) => Error): SetupSpec {
 export function describeSetup(vm: string, s: SetupSpec): string {
 	const parts: string[] = [];
 	for (const u of s.users) {
-		const bits = [u.sudo ? "sudo (with password)" : "no sudo", u.password ? "password in the Keychain" : "no password",
+		const bits = [u.sudo ? "sudo (with password)" : "no sudo",
+			u.reset_password ? "NEW password, replacing the current one (kept in the Keychain)" : u.password ? "a password if the user is new (kept in the Keychain)" : "no new password",
 			u.ssh_keys.length ? `SSH keys ${u.ssh_keys.map((k) => `${k.split(" ")[0]} ${keyFingerprint(k)}${k.split(" ")[2] ? ` (${k.split(" ")[2]})` : ""}`).join(", ")}` : "no SSH key",
 			...(u.rust ? ["Rust toolchain"] : [])];
 		parts.push(`user ${u.name}: ${bits.join(", ")}`);

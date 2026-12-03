@@ -426,7 +426,7 @@ export function createPlans(d: Deps) {
 				// Shown WHOLE, line feeds and tabs as visible escapes, exactly as sandbox_exec's (B2): what is approved is what runs.
 				const shown = command.replace(/[\n\t]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 				return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, as: asRoot ? "root" : "ops", cwd, timeout_min: tmin, command },
-					summary: `Run a shell command on ${vm.name} AS ${asRoot ? "ROOT" : "ops"} in ${cwd} (limit ${tmin} min; snapshot first, deleted only if it exits 0): ${shown}` };
+					summary: `Run a shell command on ${vm.name} AS ${asRoot ? "ROOT" : "ops (ops has passwordless sudo: treat it as root)"} in ${cwd} (limit ${tmin} min; snapshot first, deleted only if it exits 0): ${shown}` };
 			}
 			default: throw bad(`unknown verb ${verb}`);
 		}

@@ -203,7 +203,8 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				users: opt(arr(obj({
 					name: str({ description: "user name: lower-case letters, digits, _ or -, starting with a letter; not root or ops" }),
 					sudo: opt(bool({ description: "member of wheel: sudo after giving the user's own password" })),
-					password: opt(bool({ description: "give the user a password, kept in the Mac's Keychain (default: yes when sudo)" })),
+					password: opt(bool({ description: "give a NEW user a password, kept in the Mac's Keychain (default: yes when sudo); an existing user's password is left alone" })),
+					reset_password: opt(bool({ description: "replace an EXISTING user's password with a new one (only when the owner asks)" })),
 					ssh_keys: opt(arr(str({ description: "one OpenSSH public key line exactly as the owner gave it (type, key, comment); never invent one" }), { maxItems: 5 })),
 					rust: opt(bool({ description: "install a stable Rust toolchain for this user" })),
 				}), { maxItems: 5 })),
