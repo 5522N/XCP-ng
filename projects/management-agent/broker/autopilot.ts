@@ -113,12 +113,44 @@ export function parseKr(text: string, now: number): KrVm[] {
  *  cannot be split out of it (the old parser returned "<vm>: <reason>" and never matched a VM).
  *  No result line (an older log) or a malformed one: no names, so nothing is retried. */
 export function failedVmsFromPatchLog(text: string): string[] {
-	const line = text.split("\n").filter((l) => /^=== .* result \{.*\}\s*$/.test(l)).at(-1);
-	if (!line) return [];
+	return failedTargetsFromPatchLog(text).map((t) => t.vm);
+}
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** The result line's form: the time stamp patch-monthly.sh writes, then " result " and the JSON (F37, 2026-12-02). It
+ *  used to be `^=== .* result \{.*\}`, which also took any "=== …" line that merely CONTAINED " result {" further on
+ *  (the "done." summary carries guest text). Shared with broker.ts patchResultAt(). */
+export const PATCH_RESULT_RE = /^=== \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} result (\{.*\})\s*$/;
+/** The failed VMs of the latest monthly run with the uuid the run patched (`failed_uuids`, the same order as `failed`,
+ *  written since 2026-12-02 for F37). A name without a well-formed uuid there (an older line, or a name two VMs shared)
+ *  has `uuid` undefined: the autopilot does not retry it. Names that are not non-empty strings are dropped, as before. */
+export function failedTargetsFromPatchLog(text: string): { vm: string; uuid?: string }[] {
+	const m = text.split("\n").filter((l) => PATCH_RESULT_RE.test(l)).at(-1)?.match(PATCH_RESULT_RE);
+	if (!m) return [];
 	try {
-		const failed = JSON.parse(line.slice(line.indexOf(" result ") + 8)).failed;
-		return Array.isArray(failed) ? failed.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+		const r = JSON.parse(m[1]);
+		if (!Array.isArray(r?.failed)) return [];
+		const uu: unknown[] = Array.isArray(r.failed_uuids) ? r.failed_uuids : [];
+		const out: { vm: string; uuid?: string }[] = [];
+		r.failed.forEach((x: unknown, i: number) => {
+			if (typeof x !== "string" || !x.length) return;
+			const u = uu[i];
+			out.push(typeof u === "string" && UUID_RE.test(u) ? { vm: x, uuid: u.toLowerCase() } : { vm: x });
+		});
+		return out;
 	} catch { return []; }
+}
+/** Why an unattended patch (the autopilot's retry, an rb_patch plan) must not run on this VM now, or undefined when it
+ *  may (F37, 2026-12-02). `vm` is the VM as XO shows it NOW; `uuid` the one the failed run patched. Refused: tagged
+ *  no-auto-patch (the owner excluded it), sandbox (never patched unattended) or contained (frozen); no uuid to compare
+ *  (fail closed); or another uuid (the name was given to another VM since the run: renamed, rebuilt, or a sandbox named
+ *  after a removed VM). Used by the autopilot before it makes a plan and by plans.ts execute() before the job starts. */
+export function unattendedPatchRefusal(vm: { uuid?: unknown; tags?: unknown }, uuid: unknown): string | undefined {
+	const tags = Array.isArray(vm?.tags) ? vm.tags : [];
+	const excl = ["no-auto-patch", "sandbox", "contained"].filter((t) => tags.includes(t));
+	if (excl.length) return `tagged ${excl.join(", ")}`;
+	if (typeof uuid !== "string" || !UUID_RE.test(uuid)) return "no uuid of the VM the run patched to compare with";
+	if (typeof vm?.uuid !== "string" || vm.uuid.toLowerCase() !== uuid.toLowerCase()) return `the name now belongs to another VM (uuid ${String(vm?.uuid).slice(0, 36)}, the run patched ${uuid})`;
+	return undefined;
 }
 
 export type AutopilotDeps = {
@@ -127,9 +159,16 @@ export type AutopilotDeps = {
 	probe: (ip: string, port: number) => Promise<boolean>;
 	failedUnits: (vm: KrVm, units: string[]) => Promise<string[]>;
 	backupState: () => Promise<{ job: string; schedule?: string; status: string; start: number }[]>; // latest run per job
-	patchFailed: () => Promise<{ month: string; vms: string[] }>; // broker: failedVmsFromPatchLog() of the latest monthly log
+	/** broker: failedTargetsFromPatchLog() of the latest monthly log: the names, and (F37) the uuid each failed VM had in
+	 *  the run (`uuids`, by name; a name without one is not retried). */
+	patchFailed: () => Promise<{ month: string; vms: string[]; uuids?: Record<string, string | undefined> }>;
 	agentSnapshots: () => Promise<{ uuid: string; name: string; vm: string; created: number }[]>;
-	osOf: (vm: string) => Promise<"windows" | "linux">;
+	/** The VM called `vm` as XO shows it now (cache dropped): its OS family, uuid and tags (F37: the retry checks all
+	 *  three). Throws with .status 404 (no such VM), 409 (several) or another status (XO unreachable). */
+	patchVmOf: (vm: string) => Promise<{ os: "windows" | "linux"; uuid: string; tags: string[] }>;
+	/** F37: deny every approved, not yet started rb_patch plan for `vm` (one left approved behind a busy lock), with the
+	 *  reason; returns how many. Optional: without it the plans lapse after their run window, and execute refuses them. */
+	withdrawPatchPlans?: (vm: string, reason: string) => Promise<number>;
 	/** Create an approved internal plan and execute it; throws with .status 423 when the operation lock is busy. */
 	runPlan: (verb: string, args: Record<string, unknown>, summary: string, key: string, by: string) => Promise<{ id: string; status: string }>;
 	planStatus: (id: string) => string | undefined;
@@ -468,11 +507,23 @@ export function createAutopilot(d: AutopilotDeps) {
 						// cycle, without a false "is not a VM now" note (REVIEW-2). M2 (autopilot REVIEW2): a name that matches several
 						// VMs (409 "more than one VM is called …") cannot be retried safely either, but unlike an outage it will not go
 						// away by itself, so the owner is told once a day instead of the retry being skipped silently every cycle.
-						const os = await d.osOf(vm).catch((e: any) => (e?.status === 404 ? null : e?.status === 409 ? "several" as const : undefined));
-						if (os === undefined) continue;
-						if (os === "several") { await once(`patchdup:${pf.month}:${vm}`, `patch retry: ${vm} matches several VMs; not retried`); continue; }
-						if (!os) { await once(`patchgone:${pf.month}:${vm}`, `patch retry: ${vm} failed in the ${pf.month} run but is not a VM now`); continue; }
-						await run("patch", vm, "rb_patch", { vm, script: os === "windows" ? "patch-windows.sh" : "patch-linux.sh" }, `Retry this month's failed patch of ${vm} (snapshot first)`, `failed in the ${pf.month} patch run`);
+						const v = await d.patchVmOf(vm).catch((e: any) => (e?.status === 404 ? null : e?.status === 409 ? "several" as const : undefined));
+						if (v === undefined) continue;
+						if (v === "several") { await once(`patchdup:${pf.month}:${vm}`, `patch retry: ${vm} matches several VMs; not retried`); continue; }
+						if (!v) { await once(`patchgone:${pf.month}:${vm}`, `patch retry: ${vm} failed in the ${pf.month} run but is not a VM now`); continue; }
+						// F37 (2026-12-02): an unattended patch only for the VM the run patched, and never for one the owner excluded
+						// since (no-auto-patch), a sandbox or a contained VM. Checked here, before a plan exists, so a refusal never
+						// counts against the breaker; plans.ts execute() checks the same again before the job starts, and the patch
+						// script once more (--unattended, --expect-uuid). An approved plan for this VM that is still waiting (left
+						// behind a busy lock) is withdrawn, so no route can run it. Said once a month per VM and reason.
+						const no = unattendedPatchRefusal(v, pf.uuids?.[vm]);
+						if (no) {
+							const n = await (d.withdrawPatchPlans?.(vm, `patch retry refused: ${vm} ${no}`) ?? Promise.resolve(0)).catch(() => 0);
+							await once(`patchno:${pf.month}:${vm}:${no.split(" ")[0]}`, `patch retry: ${vm} failed in the ${pf.month} run but is not retried: ${no}${n ? ` (${n} waiting plan${n > 1 ? "s" : ""} withdrawn)` : ""}`, pf.month);
+							continue;
+						}
+						const os = v.os;
+						await run("patch", vm, "rb_patch", { vm, uuid: v.uuid, script: os === "windows" ? "patch-windows.sh" : "patch-linux.sh" }, `Retry this month's failed patch of ${vm} (snapshot first)`, `failed in the ${pf.month} patch run`);
 					}
 				}
 			});

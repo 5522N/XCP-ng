@@ -60,7 +60,8 @@ trap 'patch_lock_release $lock' EXIT
 trap 'stop=143' TERM; trap 'stop=129' HUP; trap 'stop=130' INT
 # stop_if_told <what comes next>: leave now when a stop signal arrived. The month is NOT marked done, so the next
 # daily run starts again (VMs already patched then simply have nothing to do).
-stop_if_told() { (( stop )) || return 0; echo "=== $(date '+%F %T') stopped by a signal before $1; the month is not marked done, the next daily run starts again"; exit $stop; }
+# print -r (F20, 2026-12-02): $1 can be a VM name, so it is printed literally, never through echo (see "Guest text" below).
+stop_if_told() { (( stop )) || return 0; print -r -- "=== $(date '+%F %T') stopped by a signal before $1; the month is not marked done, the next daily run starts again"; exit $stop; }
 # <<< patch-lock: traps
 # The agent broker's operation lock (management-agent PHASE5.md): while an approved agent action runs (a VM
 # build, a patch, a reboot), skip today WITHOUT marking the month done; the next daily firing retries.
@@ -70,7 +71,7 @@ ops=$state_dir/ops.lock
 if [[ -d $ops ]] && [[ -z $(find $ops -maxdepth 0 -mmin +360 2>/dev/null) ]]; then
   opid=$(/usr/bin/python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["pid"])' $ops/owner.json 2>/dev/null)
   if [[ -z $opid ]] || kill -0 $opid 2>/dev/null; then
-    echo "$(date '+%F %T') ops.lock held ($(/usr/bin/python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["holder"], "for", d["op"])' $ops/owner.json 2>/dev/null)): skipping today, will retry" >> $state_dir/patch-monthly-skips.log
+    print -r -- "$(date '+%F %T') ops.lock held ($(/usr/bin/python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["holder"], "for", d["op"])' $ops/owner.json 2>/dev/null)): skipping today, will retry" >> $state_dir/patch-monthly-skips.log
     exit 0
   fi
 fi
@@ -79,7 +80,9 @@ log=$P/logs/patch-$month.log; mkdir -p $P/logs
 exec > >(tee -a $log) 2>&1
 echo "=== $(date '+%F %T') patch-monthly start (dry-run=$dry force=$force, run day $run_day)"
 
-notify() { osascript -e "display notification \"$1\" with title \"vmh000 patching\"" >/dev/null 2>&1; }
+# PATCH_MONTHLY_NO_NOTIFY=1: no macOS notification (for the stubbed test, scripts/patch-monthly-test.sh; never set by
+# the LaunchAgent).
+notify() { [[ ${PATCH_MONTHLY_NO_NOTIFY-} == 1 ]] && return 0; osascript -e "display notification \"$1\" with title \"vmh000 patching\"" >/dev/null 2>&1; }
 logmd() {   # add a summary entry to LOG.md at the end of today's entries (log-append.py knows the layout)
   print -r -- "$1" | /usr/bin/python3 -I $here/log-append.py $P/LOG.md $(date +%F)
 }
@@ -96,52 +99,119 @@ if (( hrc != 0 )); then
 fi
 
 stop_if_told "the VM list"
-vms=$(zsh $here/xo-api.sh 'vms?fields=name_label,power_state,tags,os_version' 2>/dev/null) || { echo "XO API unreadable"; exit 1; }
+vms=$(zsh $here/xo-api.sh 'vms?fields=uuid,name_label,power_state,tags,os_version' 2>/dev/null) || { echo "XO API unreadable"; exit 1; }
+# >>> guest text (F20/F37, 2026-12-02)
+# Guest text: every line this run writes goes to logs/patch-YYYY-MM.log, which the broker parses (the result line, the
+# "done." summary, the start lines) and acts on: the autopilot retries the VMs the LAST `=== … result {…}` line names.
+# Some of that text is not ours: os_version.distro is whatever the guest's own agent writes into xenstore (root in ANY
+# guest, a sandbox's agent included, controls it), the names are XO's, and a patch script's last line carries guest
+# output (uname -r, unit names). A line break in any of them, or a literal "\n" that zsh's echo turns into one, used to
+# start a forged line such as `=== <date> result {"failed":["db-01"]}` (security findings F20 and F37). So:
+#   - every line that carries such text is printed with `print -r --` (never echo, which decodes backslash escapes);
+#   - names lose control characters (C0, DEL, C1, U+2028/2029 become "?") and are cut to 64 characters for display; a
+#     VM whose real name HAS such a character is never a target (the name list is split at line breaks, so a name
+#     "a<LF>b" would have patched a VM called "b"): it is listed as "not handled automatically" instead;
+#   - the distribution is shown only when it is a plain token (letters, digits, . _ + -, at most 32 characters; the
+#     values XO's agent reports look like "rocky", "rhel", "almalinux", "arch", "debian"), otherwise as "unrecognised":
+#     no spaces, ";" or ":" can reach the summary, so text such as "PREFLIGHT FAILED done. failed: db-01;" cannot either.
+# The selection itself (test($d) below) still uses the raw distro, which must match the anchored list exactly.
+jqdefs='def clean: tostring | explode | map(if . < 32 or (. >= 127 and . < 160) or . == 8232 or . == 8233 then 63 else . end) | implode;
+  def safename: (.name_label // "") | clean | .[0:64];
+  def badname: ((.name_label // "") | clean) != (.name_label // "");
+  def safedistro: (.os_version.distro // null) | if . == null then "no agent data" elif (tostring | test("^[A-Za-z0-9._+-]{1,32}$")) then tostring else "unrecognised" end;'
 # The distributions patch-linux.sh can patch, as XO's guest agent names them: ONE list for both selections below. Keep
 # it in step with the `case $id in` line of patch-linux.sh, which has the last word. CentOS used to be listed here but
 # not there, so a CentOS guest was sent to patch-linux.sh and failed every month; it now shows under "not handled
 # automatically" (review item E039).
 linux_distros='^(rocky|rhel|almalinux|arch)$'
-targets=(${(f)"$(jq -r --arg d $linux_distros '.[] | select(.power_state == "Running") | select(.name_label != "xo")
-  | select((.tags // []) | index("no-auto-patch") | not)
-  | select((.os_version.distro // "") | test($d))
-  | .name_label' <<< $vms)"})
-wintargets=(${(f)"$(jq -r '.[] | select(.power_state == "Running") | select((.tags // []) | index("os:windows"))
-  | select((.tags // []) | index("no-auto-patch") | not) | .name_label' <<< $vms)"})
-skipped=$(jq -r --arg d $linux_distros '[.[] | select(.name_label != "xo") | select((.tags // []) | index("os:windows") | not) | select((.os_version.distro // "") | test($d) | not)
-  | "\(.name_label) (\(.power_state), \(.os_version.distro // "no agent data"))"] | join(", ")' <<< $vms)
-echo "targets: ${targets[*]:-none}; windows: ${wintargets[*]:-none}"
-echo "not handled automatically: ${skipped:-none}"
+# Sandboxes (tag sandbox) are never patched by this run, whatever other tags they carry (F37, 2026-12-02): they are
+# built with no-auto-patch as well (the xcp-ng skill), and this keeps them out even if that tag is removed. A VM is a
+# target only when its name is clean (above).
+# Each target is read as "<uuid> <name>" (F37, 2026-12-02): the uuid is the VM this run means. It goes to the patch
+# script (--expect-uuid: the script refuses if the name now belongs to another VM) and, for a VM that failed, into the
+# result line, where the autopilot's retry checks it against the VM that carries the name at retry time. A name given
+# to two VMs gets no uuid here (the patch script refuses such a name anyway: "expected exactly one VM").
+typeset -A uuidof
+picked=()
+# pick <jq selection>: the names of the VMs it selects (clean names only) into $picked, and their uuids into $uuidof.
+# Not called in $( ): the assignments must reach this shell.
+pick() {
+  local l u n out
+  picked=()
+  out=$(jq -r --arg d $linux_distros "$jqdefs"' .[] | '"$1"' | select(badname | not) | "\(.uuid // "-") \(.name_label)"' <<< $vms) || return 1
+  for l in ${(f)out}; do
+    u=${l%% *}; n=${l#* }
+    [[ $u =~ '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$' ]] || u=
+    if (( ${+uuidof[$n]} )) && [[ ${uuidof[$n]} != $u ]]; then uuidof[$n]=; else uuidof[$n]=$u; fi
+    picked+=$n
+  done
+}
+pick 'select(.power_state == "Running") | select(.name_label != "xo")
+  | select((.tags // []) | (index("no-auto-patch") or index("sandbox")) | not)
+  | select((.os_version.distro // "") | test($d))' || { echo "could not read the VM list"; exit 1; }
+targets=($picked)
+pick 'select(.power_state == "Running") | select((.tags // []) | index("os:windows"))
+  | select((.tags // []) | (index("no-auto-patch") or index("sandbox")) | not)' || { echo "could not read the VM list"; exit 1; }
+wintargets=($picked)
+# Sandboxes are left out of this list entirely, only counted (review B3 of F16/F37, 2026-12-02): they are never patch
+# targets, and their distro text is written by the sandbox's own root; even a plain token ("ops_order.reset_sbx-beta-1_now")
+# would reach LOG.md, and from there every conversation that reads it (log_recent, patch_status). No sandbox name or
+# guest text is printed by this run.
+skipped=$(jq -r --arg d $linux_distros "$jqdefs"' [.[] | select(.name_label != "xo") | select((.tags // []) | index("os:windows") | not)
+  | select((.tags // []) | index("sandbox") | not)
+  | select(((.os_version.distro // "") | test($d) | not) or badname)
+  | "\(safename) (\(.power_state | clean), \(if badname then "name has control characters" else safedistro end))"] | join(", ")' <<< $vms)
+nsbx=$(jq '[.[] | select((.tags // []) | index("sandbox"))] | length' <<< $vms 2>/dev/null)
+[[ $nsbx == <1-> ]] && skipped="${skipped:-none} (+$nsbx sandbox$( (( nsbx > 1 )) && print -r -- es), never patched by this run)"
+print -r -- "targets: ${targets[*]:-none}; windows: ${wintargets[*]:-none}"
+print -r -- "not handled automatically: ${skipped:-none}"
+# <<< guest text
 if (( dry )); then echo "=== dry run: nothing changed"; exit 0; fi
 
 # badvms: the bare names of the VMs in `bad`, for the machine-readable result line below.
 ok=() bad=() news=() badvms=()
 for vm in $targets; do
   stop_if_told $vm
-  echo "--- $(date +%T) $vm"
-  out=$(zsh $here/patch-linux.sh $vm 2>&1); print -r -- "$out" | sed 's/^/  /'
-  last=${out##*$'\n'}
-  case $last in
-    PATCH_OK*) ok+="$vm (${last##* })" ;;
-    *--news-read*) news+=$vm ;;
-    *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm ;;
-  esac
+  print -r -- "--- $(date +%T) $vm"
+  out=$(zsh $here/patch-linux.sh $vm --unattended --expect-uuid=${uuidof[$vm]-} 2>&1); prc=$?; print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
+  # The script's output is guest text (dnf messages, uname -r, unit names): it is copied indented by two spaces (so no
+  # line of it can pass for one of this run's own lines) and with control characters shown as "?" (a carriage return or
+  # an escape sequence must not rewrite what a terminal shows of the log; F20, 2026-12-02). The last line likewise.
+  last=${out##*$'\n'}; last=${last//[[:cntrl:]]/?}
+  # A VM counts as patched only when the script EXITED 0 and its last line is PATCH_OK (review of F20, 2026-12-02; as
+  # plans.ts does for a broker job): the last line alone could be guest text. The Arch news stop is recognised only by
+  # the script's exact wording, so guest text that merely contains "--news-read" is a failure, not a news wait.
+  newsline="PATCH_FAILED $vm: read the news above (and do any manual step) then re-run with --news-read"
+  if (( prc == 0 )) && [[ $last == "PATCH_OK $vm "* ]]; then ok+="$vm (${last##* })"
+  elif (( prc == 1 )) && [[ $last == $newsline ]]; then news+=$vm
+  else why="${last#PATCH_FAILED $vm: }"; bad+="$vm: ${why//;/,}$( (( prc == 0 )) || [[ $last == PATCH_FAILED* ]] || print -r -- " (exit $prc)")"; badvms+=$vm; fi
 done
 
 for vm in $wintargets; do
   stop_if_told "$vm (windows)"
-  echo "--- $(date +%T) $vm (windows)"
-  out=$(zsh $here/patch-windows.sh $vm 2>&1); print -r -- "$out" | sed 's/^/  /'
-  last=${out##*$'\n'}
-  case $last in PATCH_OK*) ok+="$vm (${last##* })" ;; *) bad+="$vm: ${last#PATCH_FAILED $vm: }"; badvms+=$vm ;; esac
+  print -r -- "--- $(date +%T) $vm (windows)"
+  out=$(zsh $here/patch-windows.sh $vm --unattended --expect-uuid=${uuidof[$vm]-} 2>&1); prc=$?; print -r -- "$out" | tr '\000-\010\013-\037\177' '?' | sed 's/^/  /'
+  last=${out##*$'\n'}; last=${last//[[:cntrl:]]/?}
+  if (( prc == 0 )) && [[ $last == "PATCH_OK $vm "* ]]; then ok+="$vm (${last##* })"   # exit 0 AND PATCH_OK, as above
+  else why="${last#PATCH_FAILED $vm: }"; bad+="$vm: ${why//;/,}$( (( prc == 0 )) || [[ $last == PATCH_FAILED* ]] || print -r -- " (exit $prc)")"; badvms+=$vm; fi
 done
 
-summary="ok: ${(j:, :)ok:-none}; failed: ${(j:; :)bad:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}"
-echo "=== $(date '+%F %T') done. $summary"
+# The summary's fields are read by the agent's patching duty (first "failed: " and first "waiting on Arch news review: ").
+# The failure reasons hold guest text, so (review of F20, 2026-12-02) "failed" comes LAST, after every field a reason
+# could imitate, and a ";" inside a reason becomes "," (";" separates the VMs and the fields): a reason such as
+# "x; waiting on Arch news review: db-01" can no longer be read as the news field or split the failed list.
+summary="ok: ${(j:, :)ok:-none}; waiting on Arch news review: ${(j:, :)news:-none}; manual: ${skipped:-none}; failed: ${(j:; :)bad:-none}"
+print -r -- "=== $(date '+%F %T') done. $summary"
 # The same outcome for programs: the broker's autopilot reads the failed VM names from THIS line to retry them
 # (broker/autopilot.ts failedVmsFromPatchLog). The summary above is for people: a failure reason may hold ";" and
 # ",", so names cannot be cut out of it. If jq fails, no line is written and nothing is retried.
-result=$(jq -cn '{failed: $ARGS.positional}' --args -- $badvms 2>/dev/null) && echo "=== $(date '+%F %T') result $result"
+# print -r: the JSON's own escapes (a "\n" inside a string) stay escapes; echo would turn them into a line break.
+# failed_uuids (F37, 2026-12-02): the uuid of each failed VM, in the same order ("" when the run had none for it): the
+# autopilot retries a name only while it still belongs to that VM. `failed` keeps the bare names for every other reader.
+# Quoted with (@) below: an unquoted array drops its empty elements, and an empty uuid would shift every later pair.
+badpairs=(); for vm in $badvms; do badpairs+=("$vm" "${uuidof[$vm]-}"); done
+result=$(jq -cn '$ARGS.positional as $a | {failed: [range(0; $a | length; 2) as $i | $a[$i]], failed_uuids: [range(1; $a | length; 2) as $i | $a[$i]]}' --args -- "${(@)badpairs}" 2>/dev/null) &&
+  print -r -- "=== $(date '+%F %T') result $result"
 logmd "**$(date +%H:%M) Automatic monthly patch run** (\`scripts/patch-monthly.sh\`, log \`logs/patch-$month.log\`): $summary."
 print -r -- $month > $state
 if (( ${#bad} || ${#news} )); then notify "Done with problems: ${#bad} failed, ${#news} need Arch news review. See LOG.md."

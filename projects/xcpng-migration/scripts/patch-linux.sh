@@ -3,7 +3,12 @@
 # pacman). Pre-authorised by the owner on 2026-11-29 for inventoried guests: OS packages and the
 # Azure Arc agent. Not for dom0, XO itself or firmware (those still need a go-ahead).
 #
-# Usage: patch-linux.sh <vm-name> [--news-read] [--keep-snapshot]
+# Usage: patch-linux.sh <vm-name> [--news-read] [--keep-snapshot] [--unattended] [--expect-uuid=<uuid>]
+#   --unattended     a run nobody approved for this VM (the monthly run, the autopilot's retry): refuse a VM tagged
+#                    no-auto-patch or sandbox, before any SSH or snapshot (F37, 2026-12-02). Without it (a patch the
+#                    owner approved with Touch ID, patch_vm) the tags are the owner's business, as before.
+#   --expect-uuid=<uuid>  the VM must be this one: refuse when the VM now called <vm-name> has another uuid (renamed,
+#                    rebuilt, or a new VM given the old name since the run that failed; F37, 2026-12-02).
 #   --news-read      Arch only: confirms the Arch news items printed by a previous run were read and
 #                    any manual step they ask for was done. Without it the run stops when there is
 #                    news newer than the VM's last upgrade (Arch's own rule for rolling upgrades).
@@ -25,14 +30,45 @@
 #      kernel is the newest installed, Arc agent "Connected" if installed;
 #   7. delete the snapshot when everything passed (unless --keep-snapshot); keep it on any failure.
 # Output: a log of what happened, last line PATCH_OK <vm> … or PATCH_FAILED <vm>: <reason>.
+#
+# Time limits (security finding F15, 2026-12-02). The run holds patch.lock (through patch-monthly.sh or the broker's job)
+# for as long as this script lives, and while it does the guard treats every VM as busy and the broker refuses plans. A
+# guest whose command never returned (root there replaces dnf or sudo with something that waits for ever; sshd keeps
+# answering the keep-alives) used to keep it alive for ever. Now EVERY guest command has its own limit, and every loop a
+# fixed number of rounds, so the script always ends; no step had its old allowance cut:
+#   T_SHORT    300 s  a quick guest command (cat, uname, systemctl, azcmagent show, find): seconds when healthy;
+#   T_DNF      900 s  dnf needs-restarting / check-update and pacman -Qu (may refresh repository metadata);
+#   T_UPGRADE 10800 s the upgrade itself (dnf upgrade --refresh / pacman -Syu); unbounded before;
+#   T_PROBE     30 s  one SSH probe inside the reboot wait (60 rounds as before; a cut probe is only a retry);
+#   XO calls keep xo-api.sh's own limits (300 s, 3600 s for sync=true actions: the snapshot and the clean reboot).
+# A command stopped by its limit exits 142 (perl's alarm, SIGALRM); it is noted in a marker file, and any such stop ends
+# the run with PATCH_FAILED (before the snapshot when nothing has changed yet; with the snapshot KEPT after it); it never
+# passes for an answer (a stopped "needs-restarting" is not "reboot needed", a stopped "pacman -Qu" is not "nothing
+# pending"). The script then exits, which ends its hold on patch.lock, and patch-monthly.sh goes on with the next VM.
+# Worst case for one VM, every step running into its limit: `patch-linux.sh --budget` prints it (about 8 h: see budget()).
+# The limits can be lowered for the stubbed test (PATCH_T_SHORT, PATCH_T_DNF, PATCH_T_UPGRADE, PATCH_T_PROBE).
 set -u
 here=${0:A:h}
-vmname=${1:?usage: patch-linux.sh <vm-name> [--news-read] [--keep-snapshot]}; shift
-newsread=0 keep=0
-for a in "$@"; do case $a in --news-read) newsread=1 ;; --keep-snapshot) keep=1 ;; *) echo "unknown option $a"; exit 2 ;; esac; done
+T_SHORT=${PATCH_T_SHORT:-300} T_DNF=${PATCH_T_DNF:-900} T_UPGRADE=${PATCH_T_UPGRADE:-10800} T_PROBE=${PATCH_T_PROBE:-30}
+for t in $T_SHORT $T_DNF $T_UPGRADE $T_PROBE; do [[ $t == <1-> ]] || { print -r -- "patch-linux.sh: a PATCH_T_* limit is not a whole number of seconds"; exit 2; }; done
+# budget: the most seconds one run can take when every step uses its whole limit, from the limits above and the most
+# calls of each kind on any path through this script (counted for the Arch path, the longer one: 18 quick commands;
+# the dnf path has 3 T_DNF commands): 2 XO calls of 300 s (list, snapshot delete), 2 of 3600 s (snapshot, reboot), the
+# upgrade, 60 reboot probes each after 5 s, the 10 s settle and the 20 s Arch news download. The stubbed test
+# (patch-scripts-test.sh) checks that the limits used on its longest path stay within it.
+budget() { print -r -- $(( 18 * T_SHORT + 3 * T_DNF + T_UPGRADE + 60 * (5 + T_PROBE) + 10 + 20 + 2 * 300 + 2 * 3600 )); }
+[[ ${1-} == --budget ]] && { budget; exit 0; }
+vmname=${1:?usage: patch-linux.sh <vm-name> [--news-read] [--keep-snapshot] [--unattended] [--expect-uuid=<uuid>]}; shift
+newsread=0 keep=0 unattended=0 expect=
+for a in "$@"; do case $a in --news-read) newsread=1 ;; --keep-snapshot) keep=1 ;; --unattended) unattended=1 ;; --expect-uuid=*) expect=${a#*=} ;; *) print -r -- "unknown option $a"; exit 2 ;; esac; done
 K=~/.ssh/vmh000_xcpng_ed25519
-log() { echo "$(date +%T) $vmname: $*"; }
-die() { echo "PATCH_FAILED $vmname: $*"; exit 1; }
+# print -r, never echo: the text can hold guest output (uname -r, unit names), and echo would turn a literal "\n" in it
+# into a line break, so a guest could write this run's last line itself (F20, 2026-12-02).
+# Each message is ONE line (review of F20, 2026-12-02): it can hold guest text with real line breaks (/etc/os-release's
+# ID, several "Agent Status" lines, update titles), and patch-monthly.sh reads this script's LAST line, so a break let a
+# guest end a failed run on a line of its own choosing ("PATCH_OK …"). Control characters, line breaks included, become "?".
+log() { local m="$*"; print -r -- "$(date +%T) $vmname: ${m//[[:cntrl:]]/?}"; }
+die() { local m="$*"; print -r -- "PATCH_FAILED $vmname: ${m//[[:cntrl:]]/?}"; exit 1; }
 xo() { zsh $here/xo-api.sh "$@"; }
 
 # All VMs are listed and the name is matched by jq alone: put raw into the URL filter, a name with spaces, brackets or
@@ -45,15 +81,39 @@ uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< 
 # read as a list refuse as well. The check is before any SSH or snapshot, and the refusal is an ordinary PATCH_FAILED.
 jq -e '.[0].tags | type == "array"' <<< $vm >/dev/null || die "could not read the VM's tags from XO: not patching it"
 jq -e '.[0].tags | index("contained")' <<< $vm >/dev/null && die "tagged contained (paused by the guard or by hand): not patching it"
+# >>> unattended checks (F37, 2026-12-02)
+# An unattended run (no Touch ID for this VM) never patches a VM the owner excluded or a sandbox, and only the VM it was
+# meant for: the autopilot's retry names the VM by the name in the monthly log, and that name can belong to another VM
+# by now. The broker checks the same before it starts the job (plans.ts execute); this is the last check, at the moment
+# of acting. Before any SSH or snapshot; a refusal is an ordinary PATCH_FAILED.
+if (( unattended )); then
+  jq -e '.[0].tags | (index("no-auto-patch") or index("sandbox"))' <<< $vm >/dev/null && die "tagged no-auto-patch or sandbox: an unattended run does not patch it"
+fi
+if [[ -n $expect && ${(L)uuid} != ${(L)expect} ]]; then die "the VM called $vmname is not the one this patch was meant for (uuid $uuid, expected $expect): not patching it"; fi
+# <<< unattended checks
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
 user=root; jq -e '.[0].tags | index("agent-built")' <<< $vm >/dev/null && user=ops
 # ServerAlive (E139, H12, 2026-12-01): a guest that stops answering (network loss, hung or paused VM) ends the ssh after
 # about 60 s (4 unanswered keep-alives, 15 s apart) instead of blocking the unattended monthly run for ever. A silent but
 # healthy command is not affected: the guest's sshd answers the keep-alives itself.
-G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $user@$ip)
+G=(ssh -o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K $user@$ip)
 # Legacy VMs (imported from ESXi, not agent-built) have their host key in the normal known_hosts file.
-[[ $user == root ]] && G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i $K $user@$ip)
-S() { $G "sudo -n sh -c $(printf %q "$1")"; }   # run as root on the guest (sudo is a no-op for root)
+[[ $user == root ]] && G=(ssh -o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i $K $user@$ip)
+# SX <seconds> <command>: run <command> as root on the guest (sudo is a no-op for root), stopped after <seconds> (F15).
+# perl's alarm survives the exec, so SIGALRM ends ssh itself (exit 142) and with it the session; it is noted in $tmark.
+# S <command>: the same with T_SHORT. SP <command>: a probe inside a retry loop, T_PROBE, NOT noted (a cut probe is a retry).
+tmark=$(mktemp "${TMPDIR:-/tmp}/patch-linux-limits.XXXXXX") || die "could not create a temporary file"
+trap 'command rm -f -- $tmark' EXIT
+SX() {
+  local n=$1 rc
+  perl -e 'alarm shift; exec @ARGV' $n $G "sudo -n sh -c $(printf %q "$2")"; rc=$?
+  if (( rc == 142 )); then print -r -- "$n" >> $tmark; print -u2 -r -- "$(date +%T) $vmname: a guest command was stopped by its time limit ($n s)"; fi
+  return $rc
+}
+S()  { SX $T_SHORT "$1"; }
+SP() { perl -e 'alarm shift; exec @ARGV' $T_PROBE $G "sudo -n sh -c $(printf %q "$1")"; }
+# limit_hit <what>: stop the run with PATCH_FAILED when any guest command so far was stopped by its time limit.
+limit_hit() { [[ -s $tmark ]] && die "a guest command did not finish within its time limit ($(sort -un $tmark | tr '\n' ' ' | sed 's/ $//') s) $1"; return 0; }
 
 # >>> identity check
 # The host that answers at $ip must be THIS VM before anything else runs on it (F28/F81, 2026-12-02). $ip is XO's
@@ -86,16 +146,18 @@ done
 (( same )) || die "the host at $ip is not this VM (its uuid ${seen[*]}, XO's $uuid; the address is the guest's own report): not patching it"
 # <<< identity check
 
-id=$(S '. /etc/os-release; echo $ID') || die "SSH to $user@$ip failed"
+id=$(S '. /etc/os-release; echo $ID') || { limit_hit "(nothing was changed)"; die "SSH to $user@$ip failed"; }
 # The supported distributions. patch-monthly.sh selects its targets with the same list (linux_distros there): change both.
 case $id in rocky|rhel|almalinux) fam=dnf ;; arch) fam=pacman ;; *) die "unsupported distribution '$id'" ;; esac
-arc=0; S 'command -v azcmagent' >/dev/null 2>&1 && arc=1
-log "before: $(S '. /etc/os-release; echo $PRETTY_NAME') kernel $(S 'uname -r')$( ((arc)) && echo ", Arc $(S 'azcmagent show 2>/dev/null' | awk -F': *' '/Agent Status/{print $2}')")"
+arc=0; S 'command -v azcmagent' >/dev/null && arc=1
+log "before: $(S '. /etc/os-release; echo $PRETTY_NAME') kernel $(S 'uname -r')$( ((arc)) && print -r -- ", Arc $(S 'azcmagent show 2>/dev/null' | awk -F': *' '/Agent Status/{print $2}')")"
 
 # Arch news gate: items published since the last full upgrade may need a manual step first.
 if [[ $fam == pacman ]]; then
   last=$(S "grep -E 'starting full system upgrade' /var/log/pacman.log | tail -1 | sed -E 's/^\[([^]]+)\].*/\1/'")
   [[ -n $last ]] || last=$(S "stat -c %w / 2>/dev/null")   # never upgraded: since install (birth time, with its offset)
+  # A read stopped by its limit must not pass for "time unknown" (which ends as a news wait, not a failure; F15).
+  limit_hit "(reading the time of the last upgrade; nothing was changed)"
   # The time is read WITH its UTC offset (pacman.log writes "2026-12-01T10:00:00+0200"; stat "… 10:00:00.123 +0200"); it
   # used to be cut to 19 characters and taken as UTC, so on a guest whose clock is not UTC news within the offset was
   # missed or shown twice. A time without an offset (the old pacman.log format) is still taken as UTC. When there is no
@@ -136,6 +198,7 @@ units_failed() { S 'u=$(systemctl --failed --no-legend --plain) || exit 1; print
 f0=$(units_failed)
 [[ ${f0##*$'\n'} == END ]] || die "could not read the failed units before the update (nothing was changed)"
 failed0=(${(f)f0}); failed0=(${failed0:#END})
+limit_hit "before the update (nothing was changed)"   # F15: every read so far answered within its limit
 (( ${#failed0} )) && log "already failed before the update: ${failed0[*]}"
 # <<< failed-units: before
 
@@ -148,27 +211,32 @@ snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: app
 log "snapshot '$snapname' $snapid"
 
 boot0=$(S 'cat /proc/sys/kernel/random/boot_id')
+# Without the boot id before the update, any later boot id would pass for "rebooted" (F15 review of the call sites).
+[[ -n $boot0 ]] || die "could not read the boot id before the update (snapshot $snapid kept)"
 if [[ $fam == dnf ]]; then
   # On failure the last lines of dnf's own output go into the log (the monthly log keeps all of this script's output),
   # so a failed upgrade says why; they used to be thrown away (review item E118).
-  upout=$(S 'dnf -y -q upgrade --refresh' 2>&1) || { print -r -- "$upout" | tail -n 20 | sed 's/^/    /'; die "dnf upgrade failed (snapshot $snapid kept)"; }
+  upout=$(SX $T_UPGRADE 'dnf -y -q upgrade --refresh' 2>&1) || { print -r -- "$upout" | tail -n 20 | sed 's/^/    /'; limit_hit "(the upgrade; snapshot $snapid kept)"; die "dnf upgrade failed (snapshot $snapid kept)"; }
   # needs-restarting -r: 0 = no reboot needed, 1 = reboot needed. Anything else (255 = ssh failed, a missing plugin, a
   # dnf error) is NOT taken for "reboot needed" any more: the run stops and says so, snapshot kept (review item E118).
-  S 'dnf -q needs-restarting -r >/dev/null 2>&1'; need=$?
+  SX $T_DNF 'dnf -q needs-restarting -r >/dev/null 2>&1'; need=$?
+  (( need == 0 || need == 1 )) || limit_hit "(asking whether a reboot is needed; snapshot $snapid kept)"
   (( need == 0 || need == 1 )) || die "could not tell whether a reboot is needed (dnf needs-restarting exit $need) (snapshot $snapid kept)"
 else
-  upout=$(S 'pacman -Sy --needed --noconfirm archlinux-keyring >/dev/null && pacman -Su --noconfirm >/dev/null' 2>&1) ||
-    { print -r -- "$upout" | tail -n 20 | sed 's/^/    /'; die "pacman upgrade failed (snapshot $snapid kept)"; }
+  upout=$(SX $T_UPGRADE 'pacman -Sy --needed --noconfirm archlinux-keyring >/dev/null && pacman -Su --noconfirm >/dev/null' 2>&1) ||
+    { print -r -- "$upout" | tail -n 20 | sed 's/^/    /'; limit_hit "(the upgrade; snapshot $snapid kept)"; die "pacman upgrade failed (snapshot $snapid kept)"; }
   # Reboot when the installed kernel's modules directory is not the running kernel's.
   S '[ -d /usr/lib/modules/$(uname -r) ]'; need=$?
   pacnew=$(S 'find /etc -name "*.pacnew" 2>/dev/null')
   [[ -n $pacnew ]] && log "configuration files to merge by hand (.pacnew): ${pacnew//$'\n'/ }"
 fi
-log "packages updated; reboot needed: $( ((need)) && echo yes || echo no)"
+# A stopped modules check (Arch) or pacnew search must not decide the reboot: stop here, snapshot kept (F15).
+limit_hit "(after the upgrade, before deciding on a reboot; snapshot $snapid kept)"
+log "packages updated; reboot needed: $( ((need)) && print yes || print no)"
 
 if (( need )); then
   xo "vms/$uuid/actions/clean_reboot?sync=true" -X POST -o /dev/null || die "clean_reboot failed (snapshot $snapid kept)"
-  for i in {1..60}; do sleep 5; b=$(S 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [[ -n $b && $b != $boot0 ]] && break; b=; done
+  for i in {1..60}; do sleep 5; b=$(SP 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [[ -n $b && $b != $boot0 ]] && break; b=; done
   [[ -n $b ]] || die "VM did not come back over SSH within 5 min (snapshot $snapid kept)"
   log "rebooted (new boot id) after ~$((i*5)) s"
   sleep 10   # let services settle before judging failed units
@@ -189,20 +257,23 @@ fi
 # <<< failed-units: after
 [[ $(S 'systemctl is-active xe-linux-distribution') == active ]] || fails+="guest agent not active"
 if [[ $fam == dnf ]]; then
-  S 'dnf -q check-update >/dev/null 2>&1' || fails+="updates still pending after the run"
-  S 'dnf -q needs-restarting -r >/dev/null 2>&1'; nr=$?          # 0 no, 1 yes, anything else: could not tell (E118)
+  SX $T_DNF 'dnf -q check-update >/dev/null 2>&1' || fails+="updates still pending after the run"
+  SX $T_DNF 'dnf -q needs-restarting -r >/dev/null 2>&1'; nr=$?          # 0 no, 1 yes, anything else: could not tell (E118)
   case $nr in 0) ;; 1) fails+="still needs a restart" ;; *) fails+="could not tell whether a restart is still needed (dnf needs-restarting exit $nr)" ;; esac
 else
-  [[ -z $(S 'pacman -Qu 2>/dev/null') ]] || fails+="updates still pending after the run"
+  [[ -z $(SX $T_DNF 'pacman -Qu 2>/dev/null') ]] || fails+="updates still pending after the run"
   S '[ -d /usr/lib/modules/$(uname -r) ]' || fails+="running kernel is not the installed one"
 fi
 if (( arc )); then
   st=$(S 'azcmagent show 2>/dev/null' | awk -F': *' '/Agent Status/{print $2}')
   [[ $st == Connected ]] || fails+="Azure Arc agent status '$st'"
 fi
-log "after: kernel $(S 'uname -r')$( ((arc)) && echo ", Arc $st")"
+log "after: kernel $(S 'uname -r')$( ((arc)) && print -r -- ", Arc $st")"
+# F15: an empty answer from a stopped check (pacman -Qu above) must not pass; any stop fails the run, snapshot kept.
+[[ -s $tmark ]] && fails+="a guest command did not finish within its time limit ($(sort -un $tmark | tr '\n' ' ' | sed 's/ $//') s)"
 (( ${#fails} == 0 )) || die "${(j:; :)fails} (snapshot $snapid kept)"
 
 if (( keep )); then log "snapshot kept on request: $snapid"
 else xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && log "snapshot deleted" || log "WARNING: could not delete snapshot $snapid"; fi
-echo "PATCH_OK $vmname $uuid kernel $(S 'uname -r')"
+kfinal=$(S 'uname -r')
+print -r -- "PATCH_OK $vmname $uuid kernel ${kfinal//[[:cntrl:]]/?}"
