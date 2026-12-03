@@ -6,19 +6,22 @@
 # Why a probe and not a configuration read: reading pf's state needs root, and this runs as the owner. The rule's EFFECT
 # is testable without root: the anchor (install-llm-isolation.sh) answers every connection to port 11436 that does not
 # come from the proxy's account with a reset (`block return`), so a connection from THIS process (the owner's account)
-# must fail with ECONNREFUSED.
+# must fail: refused, or (as pf on lo0 actually behaves) timed out, never accepted.
 #   0. After a fail-closed stop (marker file below), the agent model's files are checked against the digest pinned by
 #      set-model.sh (llm/model-digest.py) BEFORE Ollama may serve again: while pf was down, anyone could have replaced
 #      the model through Ollama's API. A mismatch, or no pin, refuses to start with one clear log line.
 #   1. Before Ollama starts, a throwaway listener of our own binds 127.0.0.1:11436 and writes "ready" once it LISTENS
 #      (rv-agent, 2026-12-02: never probe before that, or a probe could race an unbound port). No ready line in 3 s, or
 #      a failed bind (something else holds the port: a squatter or a stray Ollama), is fatal. Then one connection is
-#      tried: ONLY ECONNREFUSED proves the rule (a reset from pf; nothing else answers on a port we hold). Accepted
-#      means pf is not in force; a timeout or any other error proves nothing. Either way Ollama is NOT started (exit 1;
-#      launchd retries after ThrottleInterval).
-#   2. While Ollama runs, a watchdog (one python process) repeats the connection every 1 s. Any result other than
-#      ECONNREFUSED (accepted: pf disabled or the anchor flushed; a timeout: unproven) stops Ollama at once, writes the
-#      fail-closed marker, and the script exits 1. Exposure after pf goes away: about 1 s.
+#      tried: ECONNREFUSED or a TIMEOUT proves the rule (live deploy 2026-12-03: on lo0 pf's `block return out` drops the
+#      SYN but the reset never reaches the local socket, so a blocked connect times out; with pf off the kernel would
+#      complete the handshake with our idle listener at once). Accepted means pf is not in force; any other error proves
+#      nothing. Either way Ollama is NOT started (exit 1; launchd retries after ThrottleInterval).
+#   2. While Ollama runs, a watchdog (one python process) repeats the connection every 1 s (plus up to 2 s per probe).
+#      An ACCEPTED connection (pf disabled or the anchor flushed) or any error other than refused/timeout stops Ollama
+#      at once, writes the fail-closed marker, and the script exits 1. Exposure after pf goes away: about 1-3 s.
+#      Residual: with pf off, a connect also times out if Ollama's whole accept queue is full (Ollama hung with 128
+#      pending connections); the watchdog would then not notice until the queue drains.
 # With Ollama stopped the agent gets errors from its proxy (502), never open access to the model API. A stop or crash of
 # Ollama itself ends this script too, so launchd restarts the pair. The owner's everyday Ollama (port 11434) is not touched.
 # ACCEPTED RESIDUAL (owner, 2026-12-03; review finding B4): the agent Ollama's runner listens on random loopback ports
@@ -38,8 +41,8 @@ MODELS=${OLLAMA_MODELS:-$HOME/.ollama-agent/models}
 here=${0:A:h}
 log() { print -r -- "$(date '+%Y-%m-%dT%H:%M:%S') ollama-guarded: $*"; }
 
-# The probe, shared by step 1 (one try) and step 2 (every 1 s). Exit codes: 2 = ECONNREFUSED (the rule works),
-# 0 = accepted (pf NOT in force), 3 = anything else (a timeout or another error: not proof). In watch mode it loops
+# The probe, shared by step 1 (one try) and step 2 (every 1 s). Exit codes: 2 = ECONNREFUSED or a timeout (the rule
+# works; see step 1), 0 = accepted (pf NOT in force), 3 = any other error (not proof). In watch mode it loops
 # while the answer is ECONNREFUSED; on anything else it writes the marker, stops Ollama (SIGTERM to its pid) and exits
 # with that code, so the stop does not wait for this shell's loop.
 PROBE='
@@ -51,6 +54,12 @@ def once():
         s.connect(("127.0.0.1", port)); return 0, "accepted"
     except ConnectionRefusedError:
         return 2, "refused"
+    except TimeoutError:
+        # pf on lo0 (macOS, seen live 2026-12-03): `block return out` drops the SYN but its reset never reaches the
+        # local socket, so a blocked connect TIMES OUT instead of being refused. With pf off the kernel completes the
+        # handshake at once (before the listener even accepts), so a timeout means blocked; the one exception, a
+        # listener whose whole accept queue is full, is documented in the header.
+        return 2, "blocked (no answer within 2 s)"
     except OSError as e:
         return 3, (errno.errorcode.get(e.errno, "") or type(e).__name__)
     finally:
@@ -101,7 +110,7 @@ fi
 why=$(/usr/bin/python3 -I -c "$PROBE" $PORT once); rc=$?
 kill $lpid 2>/dev/null; wait $lpid 2>/dev/null
 case $rc in
-  2) log "pf rule in force (a connection from this account to port $PORT was refused); starting Ollama" ;;
+  2) log "pf rule in force (a connection from this account to port $PORT was $why); starting Ollama" ;;
   0) log "REFUSING TO START: this account could connect to port $PORT, so the pf anchor is not in force (sudo zsh llm/install-llm-isolation.sh; check pf is enabled)"; exit 1 ;;
   *) log "REFUSING TO START: the probe of port $PORT was not refused but failed otherwise ($why): not proof that pf is in force"; exit 1 ;;
 esac
