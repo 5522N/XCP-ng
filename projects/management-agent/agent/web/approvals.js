@@ -18,7 +18,9 @@ const left = (iso) => {
 const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_start: "start vm", vm_clean_shutdown: "shut down vm", vm_clean_reboot: "reboot vm", snapshot_create: "snapshot", patch_vm: "patch vm", vm_build: "build vm",
 	sandbox_create: "create sandbox", sandbox_reset: "reset sandbox", sandbox_destroy: "DESTROY sandbox",
 	// F16 (2026-12-02): the administrator's command in ANOTHER owner's sandbox; the card's rows show the exact command.
-	sandbox_exec: "RUN COMMAND in another owner's sandbox" };
+	sandbox_exec: "RUN COMMAND in another owner's sandbox",
+	// 2026-12-03: inside an agent-built VM (broker/guestops.ts). vm_exec's card shows the whole command in its rows.
+	vm_setup: "set up vm (users, packages)", vm_exec: "RUN COMMAND in vm" };
 
 async function decide(p, kind, card) {
 	const out = $(".outcome", card);

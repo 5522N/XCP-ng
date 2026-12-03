@@ -19,6 +19,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { unattendedPatchRefusal } from "./autopilot.ts";
+import { checkSetup, describeSetup, EXEC_TIMEOUT_MIN, SETUP_DISTROS } from "./guestops.ts";
 
 export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
 export type Plan = {
@@ -181,7 +182,8 @@ function cutWindow(text: string, keep: number, side: "head" | "tail", alreadyCut
 const INLINE_XO_VERBS = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot"]);
 // Seam review (2026-12-03): sandbox_exec too. A command approved before the sandbox was contained is denied at execute,
 // as creation refuses it on a contained sandbox.
-const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot", "patch_vm", "rb_patch", "sandbox_reset", "sandbox_exec"]);
+// vm_setup and vm_exec (2026-12-03) too: a set-up or command approved before the VM was contained is denied at execute.
+const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot", "patch_vm", "rb_patch", "sandbox_reset", "sandbox_exec", "vm_setup", "vm_exec"]);
 /** A process's start time as `ps -o lstart=` prints it (fixed at fork, unchanged by exec), or undefined when ps has no
  *  such process or cannot run. Recorded with a job's pid and compared in poll() (E033). Synchronous, but ps answers
  *  in milliseconds and it runs once per executing job per poll. */
@@ -396,6 +398,35 @@ export function createPlans(d: Deps) {
 				const shown = command.replace(/[\n\t]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
 				return { resolved: { vm: vm.name, uuid: vm.uuid, owner, by: me, command, cwd },
 					summary: `Run a command in ANOTHER OWNER'S sandbox ${vm.name} (owner ${owner}) for the administrator (${me}), in ${cwd}: ${shown}` };
+			}
+			case "vm_setup":
+			case "vm_exec": {
+				// Changes INSIDE an agent-built VM (guestops.ts; owner's decision 2026-12-03). Only a running VM tagged
+				// agent-built, not a sandbox (sandbox_exec is for those), not contained; never by policy (create() has no rule
+				// for these verbs, so they always wait for the owner's Touch ID).
+				const vm = notContained(await vmOf(a?.name, "Running"));
+				const tags: string[] = vm.tags ?? [];
+				if (!tags.includes("agent-built")) throw new d.VerbError(403, `${vm.name} is not an agent-built VM (no tag "agent-built"): the agent changes the inside of only the VMs it built`);
+				if (tags.includes("sandbox")) throw new d.VerbError(403, `${vm.name} is a sandbox: use sandbox_exec`);
+				if (!vm.ip) throw new d.VerbError(409, `${vm.name} reports no IP address: is its guest agent running?`);
+				if (verb === "vm_setup") {
+					if (!SETUP_DISTROS.test(String(vm.distro ?? ""))) throw new d.VerbError(409, `${vm.name}: set-up knows Rocky Linux and Arch Linux, not ${vm.distro ?? "this OS"}`);
+					const spec = checkSetup(a, bad);
+					return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, distro: vm.distro, spec }, summary: describeSetup(vm.name, spec) };
+				}
+				const command = a?.command, cwd = a?.cwd ?? "/home/ops", asRoot = a?.as_root === true;
+				const tmin = a?.timeout_min === undefined ? EXEC_TIMEOUT_MIN.default : Number(a.timeout_min);
+				if (typeof command !== "string" || !command.trim() || command.length > EXEC_COMMAND_MAX)
+					throw bad(`command: a shell command line of 1-${EXEC_COMMAND_MAX} characters`);
+				if (!execTextShowable(command) || (typeof cwd === "string" && !execTextShowable(cwd)))
+					throw bad("command and cwd may not hold control characters (other than line feed and tab), invisible format characters (bidi overrides, zero-width) or Unicode line separators: the owner must see exactly what runs");
+				if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.length > EXEC_CWD_MAX || /[\u0000-\u001f\u007f]/.test(cwd))
+					throw bad(`cwd: an absolute directory of at most ${EXEC_CWD_MAX} characters, no control characters`);
+				if (!Number.isInteger(tmin) || tmin < EXEC_TIMEOUT_MIN.min || tmin > EXEC_TIMEOUT_MIN.max) throw bad(`timeout_min: a whole number of minutes from ${EXEC_TIMEOUT_MIN.min} to ${EXEC_TIMEOUT_MIN.max}`);
+				// Shown WHOLE, line feeds and tabs as visible escapes, exactly as sandbox_exec's (B2): what is approved is what runs.
+				const shown = command.replace(/[\n\t]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+				return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, as: asRoot ? "root" : "ops", cwd, timeout_min: tmin, command },
+					summary: `Run a shell command on ${vm.name} AS ${asRoot ? "ROOT" : "ops"} in ${cwd} (limit ${tmin} min; snapshot first, deleted only if it exits 0): ${shown}` };
 			}
 			default: throw bad(`unknown verb ${verb}`);
 		}
@@ -656,6 +687,15 @@ export function createPlans(d: Deps) {
 					startJob(p, "new-vm.sh", args); save(p); return p;
 				}
 				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "sandbox", r.owner]); save(p); return p;
+				// vm_setup / vm_exec (guestops.ts): what was approved goes to the job as a JSON file next to the plan (mode 600),
+				// never through a shell string; vm-guest-op.sh checks every value again and the VM's identity before acting.
+				case "vm_setup":
+				case "vm_exec": {
+					const spec = join(dir, `${p.id}.spec.json`);
+					const fd = openSync(spec, "w", 0o600);
+					try { writeSync(fd, JSON.stringify(p.verb === "vm_setup" ? r.spec : { as: r.as, cwd: r.cwd, timeout_min: r.timeout_min, command: r.command })); fsyncSync(fd); } finally { closeSync(fd); }
+					startJob(p, "vm-guest-op.sh", [p.verb === "vm_setup" ? "setup" : "exec", r.vm, r.uuid, spec, p.id]); save(p); return p;
+				}
 				// sandbox-op.sh refuses a contained VM on dom0 unless told "allow-contained" (4th argument; package host-vm,
 				// 2026-12-01; an older script ignores it). It is passed only for what the owner approved with Touch ID: a
 				// reset or a destroy proposed while contained. Never for a policy approval.
@@ -722,7 +762,7 @@ export function createPlans(d: Deps) {
 					// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
 					// Read from a bounded window at the end of the log, never the whole log (scan-F14).
 					const tail = existsSync(j.log) ? lastLogLine(j.log) : "";
-					p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK)\b/.test(tail) ? "done" : "failed";
+					p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK|VMSETUP_OK|VMEXEC_OK)\b/.test(tail) ? "done" : "failed";
 					p.result = { last_line: scrubCut(tail, 300, "head", d.scrub) }; // cut BEFORE scrub (F05), edge dropped (REVIEW-2)
 				} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 				else continue;

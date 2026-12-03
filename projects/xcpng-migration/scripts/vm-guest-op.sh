@@ -1,0 +1,186 @@
+#!/bin/zsh
+# vm-guest-op.sh: change the INSIDE of one agent-built VM, as an owner-approved broker plan (2026-12-03).
+#
+# Usage: vm-guest-op.sh setup|exec <vm-name> <vm-uuid> <spec.json> [plan-id]
+#   setup  the typed set-up (broker/guestops.ts checkSetup): users (sudo, password kept in the Keychain as
+#          VMUSER_<VM>_<USER>, SSH keys, Rust), packages from the distribution's repositories, global npm packages,
+#          services to enable and start. Every value is checked AGAIN here with the same rules.
+#   exec   one shell command line, exactly as the owner approved it, as ops or root, in a directory, with a time limit.
+#
+# In order: the VM must be the one XO calls <vm-name> with <vm-uuid>, running, tagged agent-built, NOT sandbox or
+# contained; the host answering at its address must report that uuid (the same identity check as patch-linux.sh, F28);
+# then a snapshot through XO; then the work; then checks. The snapshot is deleted only when everything passed (the
+# last line is VMSETUP_OK / VMEXEC_OK <vm>); on any failure it is kept and the last line is VMSETUP_FAILED /
+# VMEXEC_FAILED <vm>: <reason>. Every message is one line, control characters as "?" (guest text cannot forge the
+# last line, as in patch-linux.sh F20). Run by the broker as a job under the operation lock; by hand, wrap it in
+# with-ops-lock.sh --vm <vm>.
+set -u
+emulate -L zsh
+setopt pipefail
+here=${0:A:h}
+mode=${1:?usage: vm-guest-op.sh setup|exec <vm-name> <vm-uuid> <spec.json> [plan-id]}
+vmname=${2:?vm name}; expect=${3:?vm uuid}; spec=${4:?spec file}; planid=${5:-by hand}
+case $mode in setup) TOK=VMSETUP ;; exec) TOK=VMEXEC ;; *) print -r -- "unknown mode $mode"; exit 2 ;; esac
+log() { local m="$*"; print -r -- "$(date +%T) $vmname: ${m//[[:cntrl:]]/?}"; }
+die() { local m="$*"; print -r -- "${TOK}_FAILED $vmname: ${m//[[:cntrl:]]/?}"; exit 1; }
+xo() { zsh $here/xo-api.sh "$@"; }
+[[ -r $spec ]] || die "spec file not readable"
+jq -e 'type == "object"' $spec >/dev/null 2>&1 || die "spec file is not a JSON object"
+
+# --- the VM: exactly one by this name, this uuid, running, agent-built, not a sandbox, not contained -----------------
+vm=$(xo "vms?fields=uuid,name_label,mainIpAddress,tags,power_state" | jq -c --arg n $vmname '[.[] | select(.name_label == $n)]') || die "could not list VMs in XO"
+[[ $(jq length <<< $vm) == 1 ]] || die "expected exactly one VM called $vmname in XO"
+uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< $vm)
+[[ ${(L)uuid} == ${(L)expect} ]] || die "the VM called $vmname is not the one this plan was approved for (uuid $uuid, expected $expect): nothing done"
+jq -e '.[0].tags | type == "array"' <<< $vm >/dev/null || die "could not read the VM's tags: nothing done"
+jq -e '.[0].tags | index("agent-built")' <<< $vm >/dev/null || die "not tagged agent-built: nothing done"
+jq -e '.[0].tags | (index("sandbox") or index("contained"))' <<< $vm >/dev/null && die "tagged sandbox or contained: nothing done"
+[[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
+
+K=~/.ssh/vmh000_xcpng_ed25519
+G=(ssh -o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR
+   -o ConnectTimeout=5 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes
+   -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$ip)
+# R <seconds> <command>: run <command> on the guest as root through sudo, stopped after <seconds> (perl alarm: exit 142).
+R() { perl -e 'alarm shift; exec @ARGV' $1 $G "sudo -n sh -c $(printf %q "$2")"; }
+
+# --- identity: the host at $ip must report THIS VM's uuid (copied from patch-linux.sh, F28; keep the two alike) ----
+uuidre='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+vu=${(L)uuid}
+[[ $vu =~ $uuidre ]] || die "XO gave no usable uuid for the VM"
+vu_le="${vu[7,8]}${vu[5,6]}${vu[3,4]}${vu[1,2]}-${vu[12,13]}${vu[10,11]}-${vu[17,18]}${vu[15,16]}-${vu[20,36]}"
+ids=$(R 60 'cat /sys/hypervisor/uuid /sys/class/dmi/id/product_uuid 2>/dev/null; true'); rc=$?
+(( rc == 255 )) && die "SSH to ops@$ip failed"
+(( rc == 0 )) || die "could not read the system UUID of the host at $ip (exit $rc)"
+seen=() same=0
+for l in ${(f)ids}; do
+  l=${(L)l//[[:space:]]/}
+  [[ $l =~ $uuidre ]] || continue
+  (( ${seen[(Ie)$l]} )) || seen+=$l
+  [[ $l == $vu || $l == $vu_le ]] && same=1
+done
+(( ${#seen} )) || die "could not read the system UUID of the host at $ip"
+(( same )) || die "the host at $ip is not this VM (its uuid ${seen[*]}, XO's $uuid): nothing done"
+osid=$(R 60 '. /etc/os-release; echo $ID') || die "could not read the guest's OS"
+log "identity checked (uuid $uuid, $osid); plan $planid"
+
+# --- the second check of every value (the broker checked them first; this script trusts nothing it is given) --------
+USER_RE='^[a-z_][a-z0-9_-]{0,31}$'
+KEY_RE='^(ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|sk-ssh-ed25519@openssh\.com|ssh-rsa) [A-Za-z0-9+/]{40,}={0,2}( [A-Za-z0-9_.@:+-]{1,80})?$'   # ERE bounds stop at 255: the length is capped below
+PKG_RE='^[a-z0-9][a-z0-9+._-]{0,99}$'
+NPM_RE='^(@[a-z0-9][a-z0-9._-]{0,50}/)?[a-z0-9][a-z0-9._-]{0,100}$'
+UNIT_RE='^[A-Za-z0-9][A-Za-z0-9@._-]{0,80}$'
+reserved=(root ops bin daemon nobody sshd systemd-network dbus polkitd jump)
+# q <value>: the value single-quoted for the guest's bash (the rules above allow no quote characters at all).
+q() { print -rn -- "'$1'"; }
+# qa <values…>: each value quoted with q, joined by spaces.
+qa() { local o=() x; for x in "$@"; do o+=("$(q $x)"); done; print -rn -- ${(j: :)o}; }
+
+if [[ $mode == setup ]]; then
+  case $osid in arch) fam=pacman ;; rocky) fam=dnf ;; *) die "set-up knows Rocky Linux and Arch Linux, not '$osid'" ;; esac
+  pk=() np=() sv=()
+  for x in ${(f)"$(jq -r '.packages // [] | .[]' $spec)"}; do [[ $x =~ $PKG_RE ]] || die "package '$x' not allowed"; pk+=$x; done
+  for x in ${(f)"$(jq -r '.npm_global // [] | .[]' $spec)"}; do [[ $x =~ $NPM_RE ]] || die "npm package '$x' not allowed"; np+=$x; done
+  for x in ${(f)"$(jq -r '.services // [] | .[]' $spec)"}; do [[ $x =~ $UNIT_RE ]] || die "unit '$x' not allowed"; sv+=$x; done
+  source $here/secrets.sh
+  nusers=$(jq '.users // [] | length' $spec)
+  (( nusers <= 5 && ${#pk} <= 50 && ${#np} <= 20 && ${#sv} <= 10 )) || die "spec over its limits"
+  anyrust=$(jq '[.users // [] | .[] | select(.rust == true)] | length' $spec)
+  # The guest script, built from checked values only. Run as root with bash -e: the first failing step stops it.
+  gs=(
+    'set -euo pipefail'
+    'export LC_ALL=C'
+  )
+  # 1. Packages first (users' Rust and npm need them). Arch: always a full -Syu (never a partial upgrade).
+  extra=(); (( anyrust )) && { [[ $fam == pacman ]] && extra+=(rustup base-devel) || extra+=(rust cargo); }
+  (( ${#np} )) && extra+=(nodejs npm)
+  allpk=(${(u)pk} ${(u)extra})
+  if (( ${#allpk} )); then
+    if [[ $fam == pacman ]]; then gs+="pacman -Syu --noconfirm --needed $(qa $allpk)"; else gs+="dnf -y install $(qa $allpk)"; fi
+  fi
+  (( ${#np} )) && gs+="npm install -g $(qa $np)"
+  # 2. Users.
+  sudoers=0; pwitems=()
+  for (( i = 0; i < nusers; i++ )); do
+    u=$(jq -r ".users[$i].name" $spec)
+    [[ $u =~ $USER_RE ]] || die "user name '$u' not allowed"; (( ${reserved[(Ie)$u]} )) && die "user name '$u' is reserved"
+    # An existing account is only extended if it is an ordinary user (uid 1000 or more): never a system account.
+    gs+="if id $(q $u) >/dev/null 2>&1; then [ \"\$(id -u $(q $u))\" -ge 1000 ] || { echo 'refusing: $u is a system account' >&2; exit 3; }; else useradd -m -s /bin/bash $(q $u); fi"
+    if [[ $(jq -r ".users[$i].sudo" $spec) == true ]]; then gs+="usermod -aG wheel $(q $u)"; sudoers=1; fi
+    if [[ $(jq -r ".users[$i].password" $spec) == true ]]; then
+      # A fresh password, kept in the Keychain on the Mac; only its SHA-512 crypt hash goes to the guest (chpasswd -e).
+      item="VMUSER_${(U)vmname//-/_}_${(U)u//-/_}"
+      pw=$(secret_new); print -rn -- "$pw" | secret_put $item || die "could not store $item in the Keychain"
+      hash=$(print -r -- "$pw" | openssl passwd -6 -stdin); unset pw
+      [[ $hash == '$6$'* ]] || die "could not hash the password for $u"
+      gs+="printf '%s:%s\\n' $(q $u) $(q $hash) | chpasswd -e"; pwitems+=$item
+    fi
+    keys=()
+    for k in ${(f)"$(jq -r ".users[$i].ssh_keys // [] | .[]" $spec)"}; do [[ $k =~ $KEY_RE && ${#k} -le 1300 ]] || die "an SSH key for $u is not allowed"; keys+=$k; done
+    if (( ${#keys} )); then
+      gs+="install -d -m 700 -o $(q $u) -g $(q $u) /home/$(q $u)/.ssh"
+      for k in $keys; do gs+="grep -qxF $(q $k) /home/$(q $u)/.ssh/authorized_keys 2>/dev/null || printf '%s\\n' $(q $k) >> /home/$(q $u)/.ssh/authorized_keys"; done
+      gs+="chown $(q $u):$(q $u) /home/$(q $u)/.ssh/authorized_keys; chmod 600 /home/$(q $u)/.ssh/authorized_keys"
+    fi
+    if [[ $(jq -r ".users[$i].rust" $spec) == true && $fam == pacman ]]; then gs+="sudo -u $(q $u) -H rustup default stable"; fi
+  done
+  # sudo for wheel WITH a password (Arch ships the wheel line commented out; Rocky has it on already: harmless there).
+  (( sudoers )) && gs+="printf '%s\\n' '# vmh000 vm_setup: members of wheel may run any command after giving their own password.' '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/20-wheel; chmod 440 /etc/sudoers.d/20-wheel; visudo -cf /etc/sudoers.d/20-wheel"
+  # 3. Services.
+  for x in $sv; do gs+="systemctl enable --now $(q $x)"; done
+  gs+='echo GUEST_STEPS_DONE'
+fi
+
+# VMGOP_DRYRUN=1 (by hand only; the broker never sets it): print what would run on the guest and stop here, after the
+# identity check and before any snapshot or change. A dry run of a set-up with passwords still stores new Keychain items.
+if [[ ${VMGOP_DRYRUN:-} == 1 ]]; then
+  if [[ $mode == setup ]]; then print -rl -- "--- guest script (dry run) ---" $gs; else print -rl -- "--- command (dry run) ---" "$(jq -r .command $spec)"; fi
+  print -r -- "DRYRUN $vmname"; exit 0
+fi
+
+# --- snapshot, then the work ----------------------------------------------------------------------------------------
+snapname="pre ${mode} ${planid} $(date +%F)"
+snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "$(jq -cn --arg n $snapname '{name_label: $n}')" |
+         jq -r 'if type == "object" then .id else . end' | sed 's#.*/##')
+[[ $snapid =~ '^[0-9a-f-]{36}$' ]] || die "snapshot failed: nothing done"
+log "snapshot '$snapname' $snapid"
+fail() { die "$* (snapshot $snapid kept)"; }
+
+if [[ $mode == setup ]]; then
+  # One bash run on the guest; its output goes to this job's log, flattened line by line (guest text).
+  out=$(print -r -- ${(F)gs} | perl -e 'alarm shift; exec @ARGV' 7200 $G 'sudo -n bash -s' 2>&1); rc=$?
+  for l in ${(f)out}; do log "guest: $l"; done
+  (( rc == 0 )) && [[ $out == *GUEST_STEPS_DONE* ]] || fail "the set-up stopped (exit $rc)"
+  # Checks: every user exists with its groups; every service is active; every package is installed.
+  for (( i = 0; i < nusers; i++ )); do
+    u=$(jq -r ".users[$i].name" $spec)
+    R 60 "id $(q $u)" >/dev/null || fail "user $u missing after the set-up"
+    if [[ $(jq -r ".users[$i].sudo" $spec) == true ]]; then R 60 "id -nG $(q $u) | tr ' ' '\\n' | grep -qx wheel" || fail "user $u is not in wheel"; fi
+  done
+  for x in $sv; do R 60 "systemctl is-active --quiet $(q $x)" || fail "service $x is not active"; done
+  if (( ${#pk} )); then
+    if [[ $fam == pacman ]]; then R 120 "pacman -Q $(qa $pk) >/dev/null" || fail "a package is not installed"
+    else R 120 "rpm -q --whatprovides $(qa $pk) >/dev/null" || fail "a package is not installed"; fi
+  fi
+  (( ${#pwitems} )) && log "passwords stored in the Keychain: ${pwitems[*]}"
+  if [[ $fam == pacman ]]; then
+    newk=$(R 60 "pacman -Q linux | awk '{print \$2}'"); runk=$(R 60 'uname -r | sed s/-arch/.arch/')
+    [[ $newk == $runk ]] || log "NOTE: the kernel was updated ($runk running, $newk installed): reboot it when convenient (vm_clean_reboot)"
+  fi
+else
+  as=$(jq -r '.as' $spec); cwd=$(jq -r '.cwd' $spec); tmin=$(jq -r '.timeout_min' $spec); cmd=$(jq -r '.command' $spec)
+  [[ $as == root || $as == ops ]] || fail "as: root or ops"
+  [[ $tmin == <1-120> ]] || fail "timeout_min out of range"
+  [[ $cwd == /* && $cwd != *[[:cntrl:]]* ]] || fail "cwd not allowed"
+  # The command goes to the guest on STDIN, exactly as approved, never through another layer of quoting.
+  if [[ $as == root ]]; then remote="sudo -n bash -c 'cd \"\$1\" && exec bash -s' _ $(printf %q $cwd)"
+  else remote="bash -c 'cd \"\$1\" && exec bash -s' _ $(printf %q $cwd)"; fi
+  log "running as $as in $cwd, limit $tmin min"
+  out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G $remote 2>&1); rc=$?
+  for l in ${(f)out}; do log "out: $l"; done
+  (( rc == 142 )) && fail "stopped by its time limit ($tmin min)"
+  (( rc == 0 )) || fail "the command exited $rc"
+fi
+
+xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && log "snapshot deleted" || log "WARNING: could not delete snapshot $snapid"
+print -r -- "${TOK}_OK $vmname"
