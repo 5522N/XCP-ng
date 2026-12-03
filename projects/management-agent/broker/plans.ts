@@ -751,7 +751,8 @@ export function createPlans(d: Deps) {
 				// never through a shell string; vm-guest-op.sh checks every value again and the VM's identity before acting.
 				case "vm_setup":
 				case "vm_exec": {
-					const spec = join(dir, `${p.id}.spec.json`);
+					// ".spec", not ".spec.json": the plan listing reads every p-*.json as a plan (it logged each spec file as damaged).
+					const spec = join(dir, `${p.id}.spec`);
 					const fd = openSync(spec, "w", 0o600);
 					try { writeSync(fd, JSON.stringify(p.verb === "vm_setup" ? r.spec : { as: r.as, cwd: r.cwd, timeout_min: r.timeout_min, command: r.command })); fsyncSync(fd); } finally { closeSync(fd); }
 					// Inside a window the window's own snapshot (taken when it opened) covers the action: none per action.
