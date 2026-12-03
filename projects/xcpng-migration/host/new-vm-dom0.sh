@@ -6,8 +6,16 @@
 #
 # Arguments (all required, positional):
 #   name template firmware(uefi|bios) secureboot(true|false|auto) vcpus memGiB diskGiB mac \
-#   image(path on dom0, qcow2) seed-iso(file name in the "Local ISOs" SR) network-uuid os-tag description
+#   image(path on dom0, qcow2) seed-iso(file name in the "Local ISOs" SR) network-uuid os-tag description \
+#   lock-ipv4(an address, or "-" for none)
 #
+# lock-ipv4 (security findings F17/F22, 2026-12-02; new-vm.sh passes it for every SANDBOX): the VIF is locked in XCP-ng
+# to its own MAC and that one IPv4 address (locking-mode=locked, ipv4-allowed) right after it is created, before the VM
+# has ever run, so a sandbox can never send a frame under another MAC or address (it cannot answer for a sibling's
+# address, and the guard's MAC attribution holds). Locked mode passes the VIF's own DHCP requests, ARP for its own
+# address and IPv4 from that address, and drops everything else, IPv6 included (dom0's setup-vif-rules). The lock is
+# read back; anything other than exactly that state fails the build here, before the VM can start (fail closed:
+# an unlocked sandbox is never left to run).
 # How the disk is filled: an empty VDI of diskGiB on "Local storage" (EXT, thin) is attached to dom0,
 # and `qemu-img convert -n --target-is-zero -O raw` writes the image into it. --target-is-zero tells
 # qemu-img the fresh VDI already reads as zeros, so zero clusters are skipped and the VHD stays thin.
@@ -18,7 +26,7 @@
 # left in place, halted, for a human look; the output says which uuids exist.
 # Output: progress lines, then a last line "DOM0_OK <vm-uuid> <vdi-uuid>" or "DOM0_FAILED <reason>".
 set -u
-name=$1 tmpl=$2 fw=$3 sb=$4 vcpus=$5 memg=$6 diskg=$7 mac=$8 img=$9 seed=${10} net=${11} ostag=${12} desc=${13}
+name=$1 tmpl=$2 fw=$3 sb=$4 vcpus=$5 memg=$6 diskg=$7 mac=$8 img=$9 seed=${10} net=${11} ostag=${12} desc=${13} lockip=${14:?lock-ipv4 (an address or -) is required}
 vbd= VM= VDI=
 fail() {
   [ -n "$vbd" ] && { xe vbd-unplug uuid=$vbd 2>/dev/null; xe vbd-destroy uuid=$vbd 2>/dev/null; }
@@ -29,6 +37,7 @@ ISOSR=$(xe sr-list name-label='Local ISOs' --minimal)
 [ -n "$SR" ] && [ -n "$ISOSR" ] || fail "storage repositories not found"
 [ -z "$(xe vm-list name-label="$name" --minimal)" ] || fail "a VM called $name already exists"
 [ -f "$img" ] || fail "image $img missing on dom0"
+case $lockip in -) ;; *) echo "$lockip" | grep -Eqx '[0-9]{1,3}(\.[0-9]{1,3}){3}' || fail "lock-ipv4 '$lockip' is not an IPv4 address" ;; esac
 xe sr-scan uuid=$ISOSR
 [ -n "$(xe vdi-list sr-uuid=$ISOSR name-label="$seed" --minimal)" ] || fail "seed ISO $seed not in Local ISOs"
 
@@ -43,7 +52,15 @@ xe vm-param-set uuid=$VM VCPUs-max=$vcpus && xe vm-param-set uuid=$VM VCPUs-at-s
 # Tags show in Xen Orchestra and let the agent find the VMs it built and maintains.
 xe vm-param-add uuid=$VM param-name=tags param-key=agent-built
 xe vm-param-add uuid=$VM param-name=tags param-key="$ostag"
-xe vif-create vm-uuid=$VM network-uuid=$net device=0 mac=$mac >/dev/null || fail "VIF"
+VIF=$(xe vif-create vm-uuid=$VM network-uuid=$net device=0 mac=$mac) || fail "VIF"
+if [ "$lockip" != - ]; then
+  xe vif-param-set uuid=$VIF locking-mode=locked ipv4-allowed=$lockip || fail "could not lock the VIF to $lockip"
+  # Read back: the effect, not the command's status. ipv4-allowed must be exactly the one address.
+  lm=$(xe vif-param-get uuid=$VIF param-name=locking-mode) a4=$(xe vif-param-get uuid=$VIF param-name=ipv4-allowed | tr -d ' ')
+  vm_mac=$(xe vif-param-get uuid=$VIF param-name=MAC)
+  [ "$lm" = locked ] && [ "$a4" = "$lockip" ] && [ "$vm_mac" = "$mac" ] || fail "VIF lock not in place (locking-mode '$lm', ipv4-allowed '$a4', MAC '$vm_mac')"
+  echo "VIF $VIF locked to $mac / $lockip"
+fi
 
 VDI=$(xe vdi-create sr-uuid=$SR name-label="$name disk 0" virtual-size=${diskg}GiB type=user) || fail "vdi-create"
 DOM0=$(xe vm-list is-control-domain=true --minimal)

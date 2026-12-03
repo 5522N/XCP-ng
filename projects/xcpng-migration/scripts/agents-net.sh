@@ -7,7 +7,11 @@
 # drops everything to private ranges, which includes every other owner's subnet.
 #
 # Usage: agents-net.sh ensure <owner>   create the network and agent-gw's NIC on it if missing, then re-run
-#                                       agent-gw-setup.sh so the gateway serves it; prints AGENTS_NET_OK <owner> <subnet>
+#                                       agent-gw-setup.sh so the gateway serves it; prints AGENTS_NET_OK <owner> <subnet>.
+#                                       It also sets the VIF locking defaults (F17/F22, 2026-12-02): agent-gw's NIC
+#                                       explicitly `unlocked` (it forwards for the sandboxes), and the network's
+#                                       default-locking-mode `disabled` once every VM's VIF on it is locked, so a VIF
+#                                       nobody locked passes no traffic at all (see the ensure branch)
 #        agents-net.sh remove <owner>   reclaim an owner's network once NO VM or snapshot uses it any more: unplug and
 #                                       delete agent-gw's NIC on it, delete the network, re-run agent-gw-setup.sh;
 #                                       when it was the LAST owner network, put agent-gw into IDLE instead (dnsmasq and
@@ -39,7 +43,7 @@ case $cmd in
   ensure)
     owner=${2:?usage: agents-net.sh ensure <owner>}
     [[ $owner =~ '^[a-z][a-z0-9-]{0,30}$' ]] || die "owner must be lower-case letters, digits and '-' (starting with a letter)"
-    out=$("${DOM0[@]}" bash -s -- "$owner" "$SITE_SBX_PREFIX" <<'DOM0' 2>&1 | grep -v '^\*\*'
+    out=$("${DOM0[@]}" bash -s -- ${(qq)owner} ${(qq)SITE_SBX_PREFIX} <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 owner=$1; sbx=$2; name="agents-$owner"
 gw=$(xe vm-list name-label=agent-gw --minimal)
@@ -61,6 +65,31 @@ if [ -z "$v" ]; then
   m=$(printf "02:%02x:%02x:%02x:%02x:%02x" $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256)))
   v=$(xe vif-create vm-uuid=$gw network-uuid=$net device=$dev mac=$m) && xe vif-plug uuid=$v || { echo "FAIL vif"; exit 1; }
   echo "agent-gw NIC $dev on $name ($m)"
+fi
+# VIF locking (F17/F22, 2026-12-02). Sandbox VIFs are locked to their MAC and address (new-vm.sh, sbx-vif-lock.sh).
+# agent-gw's own NIC must not be: it sends replies from internet addresses on behalf of the sandboxes, so it is set
+# EXPLICITLY to `unlocked` (read back), before anything else changes. Then the network's default becomes `disabled`:
+# a VIF left on network_default (one made by hand, or a snapshot VIF just reverted, before sandbox-op.sh re-locks it)
+# then passes nothing, instead of everything. The default is switched only once every VM's VIF on the network is
+# locked (or disabled), so an older, not yet locked sandbox is never cut off here; ensure says which ones still are
+# (sbx-vif-lock.sh runs ensure again after locking them). Undo: xe network-param-set uuid=<net> default-locking-mode=unlocked.
+[ "$(xe vif-param-get uuid=$v param-name=locking-mode)" = unlocked ] || xe vif-param-set uuid=$v locking-mode=unlocked
+[ "$(xe vif-param-get uuid=$v param-name=locking-mode)" = unlocked ] || { echo "FAIL could not set agent-gw's NIC on $name to unlocked"; exit 1; }
+dl=$(xe network-param-get uuid=$net param-name=default-locking-mode)
+if [ "$dl" != disabled ]; then
+  open=
+  for x in $(xe vif-list network-uuid=$net --minimal | tr , ' '); do
+    [ "$x" = "$v" ] && continue
+    xvm=$(xe vif-param-get uuid=$x param-name=vm-uuid)
+    [ "$(xe vm-param-get uuid=$xvm param-name=is-a-snapshot)" = true ] && continue
+    case $(xe vif-param-get uuid=$x param-name=locking-mode) in locked|disabled) ;; *) open="$open $(xe vm-param-get uuid=$xvm param-name=name-label)" ;; esac
+  done
+  if [ -z "$open" ]; then
+    xe network-param-set uuid=$net default-locking-mode=disabled || { echo "FAIL could not set default-locking-mode on $name"; exit 1; }
+    echo "network $name: default-locking-mode disabled (was $dl): a VIF nobody locked passes nothing"
+  else
+    echo "NOTE network $name keeps default-locking-mode $dl: the VIFs of$open are not locked (sbx-vif-lock.sh lock <vm>)"
+  fi
 fi
 d=$(xe vif-param-get uuid=$v param-name=device)
 echo "OK $owner $net $d $sbx.$((d-1)).0/24"
@@ -84,7 +113,7 @@ DOM0
   remove)
     owner=${2:?usage: agents-net.sh remove <owner>}
     [[ $owner =~ '^[a-z][a-z0-9-]{0,30}$' ]] || die "bad owner"
-    out=$("${DOM0[@]}" bash -s -- "$owner" <<'DOM0' 2>&1 | grep -v '^\*\*'
+    out=$("${DOM0[@]}" bash -s -- ${(qq)owner} <<'DOM0' 2>&1 | grep -v '^\*\*'
 set -u
 name="agents-$1"
 net=$(xe network-list name-label="$name" --minimal)

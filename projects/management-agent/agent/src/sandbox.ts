@@ -10,15 +10,21 @@
 // on agent-gw (SITE_AGW), with the SANDBOX key on both hops. That key opens nothing but TCP 22 on the sandboxes
 // (the jump user's authorized_keys), and the sandboxes trust only it. The key arrives as a Compose secret (base64,
 // from the Keychain item SANDBOX_SSH_KEY at up.sh time) and is written to /tmp (a tmpfs) at start, mode 600.
-// Host keys: agent-gw's comes from the Mac's known_hosts (env AGW_HOST_KEY, set by up.sh); a sandbox's is
-// accepted on first use under the alias sbx-<VM uuid> (a rebuilt sandbox has a new uuid, so a new alias, and a
-// CHANGED key for the same uuid is refused, never accepted).
+// Host keys: agent-gw's comes from the Mac's known_hosts (env AGW_HOST_KEY, set by up.sh). A sandbox's is the key
+// RECORDED for it (F17, 2026-12-02): new-vm.sh makes the host key on the Mac, puts it in through cloud-init and tags
+// the VM hostkey-ed25519:<blob>; the broker reports it as host_key; this file writes exactly that key under the alias
+// sbx-<VM uuid> before every connection, replacing any other key it had for the alias, and ssh checks it strictly
+// (ed25519 only). Nothing is trusted on first use any more: the old first-use scan could pin a SIBLING's key, because
+// a sibling on the same owner network could answer for the victim's address. A sandbox with no recorded key (built
+// before 2026-12-02 and not yet re-pinned: sbx-hostkey-repin.sh) is refused, and so is one whose network interface is
+// not locked in XCP-ng to its address (vif_locked; sbx-vif-lock.sh), or whose owner network holds any OTHER VM whose
+// interface is not locked (net_locked): it is the siblings' locks that stop a sibling answering for it.
 // Output from inside a sandbox is untrusted (another AI agent may live there): it is scrubbed, clipped, and handed
 // to the model labelled as data. It can only ever lead to changes the approval gates allow.
-import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { int, obj, opt, str } from "@earendil-works/pi-schema";
-import { acceptHostKey, RemoteExecutionEnv, scanHostKey, sshConnection, type SshTarget } from "@earendil-works/pi-env";
+import { RemoteExecutionEnv, sshConnection, type SshTarget } from "@earendil-works/pi-env";
 import { brokerGet, type BrokerConfig } from "./skills.ts";
 import type { OwnerOf } from "./writes.ts";
 /** The main conversation is the administrator over all owners (owner's decision, 2026-11-30); keep in step with the
@@ -107,6 +113,8 @@ function setup(log: (m: string) => void): { key: string; config: string; wrapper
 	writeFileSync(config, [
 		"# written by the agent at start (sandbox.ts): sandboxes on the agents-<owner> networks, through agent-gw's jump user",
 		`Host ${SITE.sbxPrefix}.*.*`,
+		// F17: a sandbox's recorded key is ed25519, and only that type is asked for (no other key the guest has is used).
+		"  HostKeyAlgorithms ssh-ed25519",
 		`  ProxyCommand ssh -F none -T -o BatchMode=yes -o IdentitiesOnly=yes -i ${key} -o UserKnownHostsFile=${gwKnown} -o GlobalKnownHostsFile=none -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -W %h:%p jump@${GW}`,
 		"",
 	].join("\n"), { mode: 0o600 });
@@ -125,9 +133,35 @@ function untilStopped<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
 	});
 }
 
+/** The recorded host key, as the broker reports it (host_key): the base64 blob of ONE ed25519 public key (51 bytes: the
+ *  length-prefixed name "ssh-ed25519" and a length-prefixed 32-byte key). Checked again here, by decoding, so nothing
+ *  but one plain key ever reaches the known_hosts line written below. The broker applies the same rule
+ *  (broker.ts sandboxHostKey). */
+export function recordedHostKey(v: unknown): string | undefined {
+	if (typeof v !== "string" || !/^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/.test(v)) return undefined;
+	const raw = Buffer.from(v, "base64");
+	return raw.length === 51 && raw.readUInt32BE(0) === 11 && raw.subarray(4, 15).toString("latin1") === "ssh-ed25519"
+		&& raw.readUInt32BE(15) === 32 && raw.toString("base64") === v ? v : undefined;
+}
+/** Make the known_hosts file hold exactly `sbx-<uuid> ssh-ed25519 <key>` for this alias: every other line for the alias
+ *  (an old first-use pin, another key type, an earlier record) is removed, other aliases are kept. Synchronous, so two
+ *  calls in this process cannot interleave; written to a temporary file and renamed, so ssh never reads half a file.
+ *  Returns what changed: "same" (already exactly that), "added" (no line for the alias), or "replaced". */
+export function pinHostKey(file: string, alias: string, key: string): "same" | "added" | "replaced" {
+	const want = `${alias} ssh-ed25519 ${key}`;
+	const lines = existsSync(file) ? readFileSync(file, "utf8").split("\n").filter((l) => l.trim() !== "") : [];
+	const mine = lines.filter((l) => l.trim().split(/\s+/)[0] === alias);
+	if (mine.length === 1 && mine[0].trim() === want) return "same";
+	const kept = lines.filter((l) => l.trim().split(/\s+/)[0] !== alias);
+	const tmp = `${file}.tmp-${process.pid}`;
+	writeFileSync(tmp, [...kept, want].join("\n") + "\n", { mode: 0o600 });
+	renameSync(tmp, file);
+	return mine.length ? "replaced" : "added";
+}
+
 /** Test seams for tests/sandbox-test.ts. Production (main.ts) passes none, so every default is the real thing: setup()'s
- *  files, the known_hosts file on the volume, pi-env over ssh, and trust on first use through scanHostKey. A test passes
- *  fakes here so it never writes under /tmp/sbx or /data and never starts a real ssh. */
+ *  files, the known_hosts file on the volume and pi-env over ssh. A test passes fakes here so it never writes under
+ *  /tmp/sbx or /data and never starts a real ssh. (The old `trust` seam, the first-use scan, is gone with F17.) */
 export interface SandboxDeps {
 	/** the key, ssh config and capped ssh program paths, instead of the files setup() writes */
 	ssh?: { key: string; config: string; wrapper: string };
@@ -135,8 +169,6 @@ export interface SandboxDeps {
 	knownHosts?: string;
 	/** builds the execution environment for one sandbox (default: pi-env's daemon over ssh) */
 	newEnv?: (target: SshTarget, name: string) => RemoteExecutionEnv;
-	/** trusts a new sandbox's host key on first use (default: scanHostKey + acceptHostKey, logged) */
-	trust?: (sb: any) => Promise<void>;
 }
 
 export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, ownerOf: OwnerOf, deps: SandboxDeps = {}) {
@@ -171,12 +203,29 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		// The address is the guest's own report: connect only when the broker confirmed (from XAPI) that the VM is on
 		// its owner's network and the address is inside that network's subnet.
 		if (sb.ip_ok !== true) throw new Error(`sandbox ${name} reports ${sb.ip}, which is not inside its owner's subnet ${sb.subnet ?? "(unknown)"}; not connecting`);
+		// F17/F22: connect only to a sandbox whose network interface XCP-ng has locked to that very address (no sibling
+		// can then answer for it), and whose host key was recorded out of band. Each refusal says what to run.
+		if (sb.vif_locked !== true) throw new Error(`sandbox ${name}'s network interface is not locked to its address ${sb.ip}, so another sandbox could answer for it; not connecting. On the Mac, the owner's assistant runs: zsh projects/xcpng-migration/scripts/sbx-vif-lock.sh lock ${name}`);
+		// The lock that matters most is the SIBLINGS' (F17/F22): a locked sandbox can still be impersonated by an
+		// unlocked VM on the same owner network. The broker names those VMs (net_open), checked here as data only.
+		if (sb.net_locked !== true) {
+			const open = Array.isArray(sb.net_open) ? sb.net_open.filter((n: unknown) => typeof n === "string" && /^[a-z][a-z0-9-]{0,40}$/.test(n)).slice(0, 10) : [];
+			throw new Error(`sandbox ${name}'s owner network has VMs whose network interface is not locked${open.length ? ` (${open.join(", ")})` : ""}, so one of them could answer for ${name}; not connecting. On the Mac, the owner's assistant runs: zsh projects/xcpng-migration/scripts/sbx-vif-lock.sh lock <vm> for each`);
+		}
+		const key = recordedHostKey(sb.host_key);
+		if (!key) throw new Error(`sandbox ${name} has no recorded SSH host key (built before 2026-12-02, or its record is missing or malformed); not connecting. On the Mac, after its interface is locked, the owner's assistant runs: zsh projects/xcpng-migration/scripts/sbx-hostkey-repin.sh ${name}`);
 		const target: SshTarget = { host: sb.ip, user: "ops", identityFile: ssh.key, configFile: ssh.config, knownHostsFile: known, hostKeyAlias: `sbx-${sb.uuid}`,
 			ssh: ssh.wrapper }; // every ssh pi-env runs for this sandbox goes through the capped program (finding 13)
-		// First use of this VM: trust its host key now (logged). Known already: ssh checks it strictly, so a CHANGED
-		// key fails the connection and is never accepted here.
+		// The recorded key, and only it, under this VM's alias (F17). ssh then checks it strictly, so a guest presenting
+		// any other key is refused. A pin that had to change (an old first-use pin, or a re-recorded key) also ends a
+		// cached connection to this VM, which was made under the old pin.
 		const alias = `sbx-${sb.uuid}`;
-		if (!(existsSync(known) && readFileSync(known, "utf8").split("\n").some((l) => l.startsWith(`${alias} `)))) await (deps.trust ?? trust)({ ...sb, target });
+		if (!/^[0-9a-f-]{36}$/.test(String(sb.uuid))) throw new Error(`sandbox ${name}: unexpected uuid from the broker`);
+		const pinned = pinHostKey(known, alias, key);
+		if (pinned !== "same") {
+			log(`sandbox: pinned the recorded host key of ${name} (${sb.uuid})${pinned === "replaced" ? ", replacing the key pinned before" : ""}`);
+			drop(sb.uuid, "its host key pin changed");
+		}
 		const had = envs.get(sb.uuid);
 		if (had && had.ip !== sb.ip) drop(sb.uuid, "its address changed");
 		// The same name under another uuid is a rebuilt sandbox: the old VM's environment is of no further use.
@@ -187,12 +236,6 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 			envs.set(sb.uuid, cached);
 		}
 		return { env: cached.env, sb: { ...sb, target } };
-	}
-	/** Trust a new sandbox's host key once (first use, logged); a changed key is never accepted. */
-	async function trust(sb: any) {
-		const { lines, fingerprints } = await scanHostKey(sb.target);
-		await acceptHostKey(sb.target, lines);
-		log(`sandbox: accepted host key of ${sb.name} (${sb.uuid}) on first use: ${fingerprints.join(", ")}`);
 	}
 
 	const sandboxList = defineTool({
@@ -230,9 +273,9 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 		execute: async (a: any, api: any, context: any) => {
 			const owner = await ownerOf(api?.conversationId);
 			if (!owner) return { output: [{ type: "text" as const, text: "Refused: this conversation has no owner name usable for sandboxes." }], isError: true };
-			// The stated limit (timeout_s) bounds the WHOLE call, not only the command: the broker look-up, a first-use
-			// host-key scan (which has no abort of its own and which the sandbox can hold for pi-env's 60 s), the daemon
-			// start and the command. The harness's own abort still ends it at any time.
+			// The stated limit (timeout_s) bounds the WHOLE call, not only the command: the broker look-up, the daemon
+			// start and the command. The harness's own abort still ends it at any time. (Before F17 it also covered a
+			// first-use host-key scan; host keys are now pinned from the broker's record, with no network step.)
 			const limitS = a.timeout_s ?? 120;
 			const started = Date.now();
 			const harness = [context?.abortSignal, api?.signal].filter((s): s is AbortSignal => s instanceof AbortSignal);

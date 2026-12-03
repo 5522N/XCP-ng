@@ -454,10 +454,17 @@ async function vms() {
 		// because they belong to snapshot objects, not to VMs in this list.
 		const [list, vifs, nets] = await Promise.all([
 			xo("vms?fields=uuid,name_label,power_state,mainIpAddress,os_version,CPUs,memory,tags,startTime"),
-			xo("vifs?fields=$VM,$network,device"), xo("networks?fields=uuid,name_label")]);
+			// lockingMode and allowedIpv4Addresses: the XCP-ng VIF lock of each NIC (F17/F22, 2026-12-02; sandboxes()).
+			xo("vifs?fields=$VM,$network,device,lockingMode,allowedIpv4Addresses"), xo("networks?fields=uuid,name_label,defaultIsLocked")]);
 		const netName = new Map((nets as any[]).map((n) => [n.uuid, n.name_label]));
+		// defaultIsLocked: the network's default-locking-mode is "disabled" (XO's name), so a NIC left on network_default
+		// there passes nothing (agents-net.sh sets it on owner networks once every VM NIC on them is locked).
+		const netLocked = new Map((nets as any[]).map((n) => [n.uuid, n.defaultIsLocked === true]));
 		const netsOf = (uuid: string) => (vifs as any[]).filter((f) => f.$VM === uuid).sort((a, b) => Number(a.device) - Number(b.device))
-			.map((f) => ({ device: Number(f.device), network: netName.get(f.$network) ?? f.$network, network_uuid: f.$network }));
+			.map((f) => ({ device: Number(f.device), network: netName.get(f.$network) ?? f.$network, network_uuid: f.$network,
+				locking_mode: typeof f.lockingMode === "string" ? f.lockingMode : null,
+				ipv4_allowed: Array.isArray(f.allowedIpv4Addresses) ? f.allowedIpv4Addresses.filter((a: unknown) => typeof a === "string") : [],
+				network_default_disabled: netLocked.get(f.$network) === true }));
 		return (list as any[]).map((v) => ({
 			networks: netsOf(v.uuid),
 			name: v.name_label, uuid: v.uuid, power_state: v.power_state, ip: v.mainIpAddress ?? null,
@@ -495,7 +502,9 @@ async function vmByName(name: string) {
  *  Per-owner isolation: `network` is the owner's network agents-<owner>, `subnet` comes from XAPI (agent-gw's NIC
  *  device d on that network serves <sbxPrefix>.(d-1).0/24, site.conf), and `ip_ok` says the VM's NICs are all on that network AND the
  *  address its guest agent reports is inside that subnet. The address is the guest's own claim: the agent connects
- *  only when ip_ok is true, so a sandbox cannot point it at another owner's sandbox. */
+ *  only when ip_ok is true, so a sandbox cannot point it at another owner's sandbox. Since 2026-12-02 (F17/F22) it also
+ *  needs `vif_locked` (the NIC is locked to that address, so no sibling on the same owner network can answer for it)
+ *  and `host_key` (the recorded ed25519 key it pins, instead of trusting the first key that answers). */
 /** Is `ip` (the guest's own claim) an address inside its owner's subnet `prefix` ("<sbxPrefix>.<n>.", from prefixOf in
  *  sandboxes())? F09/E003: the full-address shape test is built from the configured sandbox prefix (site.conf
  *  SITE_SBX_PREFIX). It used to be a regular-expression literal with this site's prefix typed in, which carried a site
@@ -503,6 +512,44 @@ async function vmByName(name: string) {
  *  the prefix ever changed. */
 export function sandboxAddressOk(ip: unknown, prefix: string | null, sbxPrefix: string): boolean {
 	return Boolean(prefix && typeof ip === "string" && ip.startsWith(prefix) && new RegExp(`^${escapeRe(sbxPrefix)}\\.\\d{1,3}\\.\\d{1,3}$`).test(ip));
+}
+/** F17 (2026-12-02): the sandbox's SSH host key as recorded at build time (new-vm.sh) or by sbx-hostkey-repin.sh, from
+ *  its VM tag "hostkey-ed25519:<blob>"; the agent pins exactly this key under sbx-<uuid> and trusts no other. The blob
+ *  must be ONE ed25519 public key: base64 of 51 bytes, the length-prefixed name "ssh-ed25519" and a length-prefixed
+ *  32-byte key (checked by decoding, not only by shape), so a tag can never put more than one plain key, or any other
+ *  text, into the agent's known_hosts. No tag, two tags, or a malformed one: null (the agent then refuses the sandbox
+ *  and says to run sbx-hostkey-repin.sh). Keep the prefix in step with scripts/sbx-lib.sh SBX_HOSTKEY_TAG. */
+export function sandboxHostKey(tags: unknown): string | null {
+	if (!Array.isArray(tags)) return null;
+	const keys = tags.filter((t): t is string => typeof t === "string" && t.startsWith("hostkey-ed25519:")).map((t) => t.slice("hostkey-ed25519:".length));
+	if (keys.length !== 1) return null;
+	const b64 = keys[0];
+	if (!/^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$/.test(b64)) return null;
+	const raw = Buffer.from(b64, "base64");
+	const name = Buffer.from("ssh-ed25519");
+	const ok = raw.length === 51 && raw.readUInt32BE(0) === 11 && raw.subarray(4, 15).equals(name) && raw.readUInt32BE(15) === 32
+		&& raw.toString("base64") === b64;
+	return ok ? b64 : null;
+}
+/** F17/F22 (2026-12-02): is every NIC of the VM locked in XCP-ng to exactly the address it reports (locking mode
+ *  "locked", ipv4-allowed = [ip])? Only then can no sibling answer for that address or send under its MAC, so only
+ *  then does the agent connect (and the guard's MAC attribution hold). A VM with no NIC, or no address, is not. */
+export function sandboxVifLocked(networks: unknown, ip: unknown): boolean {
+	return Array.isArray(networks) && networks.length > 0 && typeof ip === "string" && ip.length > 0
+		&& networks.every((n: any) => n?.locking_mode === "locked" && Array.isArray(n?.ipv4_allowed) && n.ipv4_allowed.length === 1 && n.ipv4_allowed[0] === ip);
+}
+/** F17/F22 (2026-12-02): a sandbox is safe from its siblings only when EVERY other VM's NIC on its owner network is
+ *  unable to send under another MAC or address: locked to exactly one address, set to "disabled", or left on the
+ *  network's default while that default is "disabled". A locked target alone is not enough: an unlocked sibling could
+ *  still answer for the target's address. agent-gw's own NIC (it forwards for the sandboxes) and the target itself
+ *  (sandboxVifLocked) are left out. Returns the names of the VMs that make the network unsafe (empty: safe). Halted VMs
+ *  count too (they can be started). */
+export function ownerNetworkOpen(all: unknown, network: string | null, self: string, gateway = "agent-gw"): string[] {
+	if (!network || !Array.isArray(all)) return ["(unknown network)"];
+	const safe = (n: any) => (n?.locking_mode === "locked" && Array.isArray(n?.ipv4_allowed) && n.ipv4_allowed.length === 1)
+		|| n?.locking_mode === "disabled" || (n?.locking_mode === "network_default" && n?.network_default_disabled === true);
+	return all.filter((v: any) => v?.uuid !== self && v?.name !== gateway && Array.isArray(v?.networks)
+		&& v.networks.some((n: any) => n?.network === network && !safe(n))).map((v: any) => String(v.name));
 }
 async function sandboxes() {
 	const everything = await vms();
@@ -521,6 +568,10 @@ async function sandboxes() {
 		const onHome = v.networks.length > 0 && v.networks.every((n: any) => n.network === network);
 		return { name: v.name, uuid: v.uuid, owner, network, subnet: prefix ? `${prefix}0/24` : null,
 		ip_ok: Boolean(onHome && sandboxAddressOk(v.ip, prefix, SITE.sbxPrefix)),
+		// F17/F22 (2026-12-02): the NIC lock and the recorded host key; the agent refuses a sandbox without either.
+		vif_locked: sandboxVifLocked(v.networks, v.ip), host_key: sandboxHostKey(v.tags),
+		// The other VMs on the owner network: all of them unable to send as another (ownerNetworkOpen above).
+		...((open) => ({ net_locked: open.length === 0, net_open: open }))(ownerNetworkOpen(everything, network, v.uuid)),
 		power_state: v.power_state, ip: v.ip,
 		os: v.distro ?? v.os, vcpus: v.vcpus ?? 0, memory_gib: v.memory_gib ?? 0,
 		disk_gib: GiB((vbds as any[]).filter((b) => b.VM === v.uuid && !b.is_cd_drive).reduce((n, b) => n + (size.get(b.VDI) ?? 0), 0)) };
@@ -2101,6 +2152,37 @@ async function selftest(): Promise<number> {
 		check("F09: a sandbox address is judged by the configured sandbox prefix", sandboxAddressOk("10.99.0.5", "10.99.0.", "10.99")
 			&& !sandboxAddressOk("10.99.1.5", "10.99.0.", "10.99") && !sandboxAddressOk("10.99.0.5x", "10.99.0.", "10.99") && !sandboxAddressOk(null, "10.99.0.", "10.99")
 			&& !sandboxAddressOk("10.99.0.5", null, "10.99") && !sandboxAddressOk("10.990.0.5", "10.99", "10.99"));
+		// F17 (2026-12-02): the recorded host key is one well-formed ed25519 key, or nothing.
+		{
+			// A made-up key of the real shape (32 bytes of 7s), an rsa-named blob, and malformed variants.
+			const good = Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from("ssh-ed25519"), Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, 7)]).toString("base64");
+			const rsa = Buffer.concat([Buffer.from([0, 0, 0, 7]), Buffer.from("ssh-rsa"), Buffer.alloc(40, 1)]).toString("base64");
+			check("F17: a recorded ed25519 host key is reported", sandboxHostKey(["sandbox", `hostkey-ed25519:${good}`]) === good);
+			// The answer the agent reads goes through the broker's scrub: a public key must come through unchanged.
+			check("F17: the host key and its tag pass the response scrub unchanged", (() => { const r = JSON.parse(responseText({ host_key: good, tags: [`hostkey-ed25519:${good}`] })); return r.host_key === good && r.tags[0] === `hostkey-ed25519:${good}`; })());
+			check("F17: no tag, two tags, another key type, a changed length or extra text give no host key (the agent refuses)",
+				sandboxHostKey(["sandbox"]) === null && sandboxHostKey([`hostkey-ed25519:${good}`, `hostkey-ed25519:${good}`]) === null
+				&& sandboxHostKey([`hostkey-ed25519:${rsa}`]) === null && sandboxHostKey([`hostkey-ed25519:${good}A`]) === null
+				&& sandboxHostKey([`hostkey-ed25519:${good.slice(0, -1)}`]) === null && sandboxHostKey([`hostkey-ed25519:${good} x`]) === null
+				&& sandboxHostKey([`hostkey-ed25519:${good}\nsbx-x ssh-ed25519 ${good}`]) === null && sandboxHostKey(null) === null);
+			const nic = (over: Record<string, unknown> = {}) => ({ device: 0, network: "agents-t", locking_mode: "locked", ipv4_allowed: ["10.99.0.150"], ...over });
+			check("F17/F22: a NIC locked to exactly the reported address counts as locked", sandboxVifLocked([nic()], "10.99.0.150"));
+			// The owner network as a whole: an unlocked SIBLING makes a locked target unsafe (it could answer for it).
+			const vm = (name: string, uuid: string, nics: any[]) => ({ name, uuid, networks: nics });
+			const fleet = [vm("sbx-a", "u-a", [nic()]), vm("sbx-b", "u-b", [nic({ ipv4_allowed: ["10.99.0.151"] })]), vm("agent-gw", "u-g", [nic({ locking_mode: "unlocked", ipv4_allowed: [] })]),
+				vm("lan-vm", "u-l", [nic({ network: "lan", locking_mode: "network_default", ipv4_allowed: [] })])];
+			check("F17/F22: an owner network whose other VMs are all locked is safe (agent-gw and other networks ignored)", ownerNetworkOpen(fleet, "agents-t", "u-a").length === 0);
+			const open1 = ownerNetworkOpen([...fleet, vm("sbx-c", "u-c", [nic({ locking_mode: "network_default", ipv4_allowed: [] })])], "agents-t", "u-a");
+			check("F17/F22: an unlocked sibling (even with the target locked) makes the network unsafe, by name", open1.length === 1 && open1[0] === "sbx-c", open1.join(","));
+			check("F17/F22: a sibling on network_default is safe only while the network's default is disabled; 'disabled' is safe",
+				ownerNetworkOpen([...fleet, vm("sbx-c", "u-c", [nic({ locking_mode: "network_default", ipv4_allowed: [], network_default_disabled: true })]), vm("sbx-d", "u-d", [nic({ locking_mode: "disabled", ipv4_allowed: [] })])], "agents-t", "u-a").length === 0
+				&& ownerNetworkOpen([...fleet, vm("sbx-c", "u-c", [nic({ ipv4_allowed: ["10.99.0.152", "10.99.0.153"] })])], "agents-t", "u-a").length === 1
+				&& ownerNetworkOpen(fleet, null, "u-a").length === 1);
+			check("F17/F22: unlocked, network_default, another or a second allowed address, no NIC or no address: not locked",
+				!sandboxVifLocked([nic({ locking_mode: "unlocked" })], "10.99.0.150") && !sandboxVifLocked([nic({ locking_mode: "network_default" })], "10.99.0.150")
+				&& !sandboxVifLocked([nic({ ipv4_allowed: ["10.99.0.151"] })], "10.99.0.150") && !sandboxVifLocked([nic({ ipv4_allowed: ["10.99.0.150", "10.99.0.151"] })], "10.99.0.150")
+				&& !sandboxVifLocked([], "10.99.0.150") && !sandboxVifLocked([nic()], null) && !sandboxVifLocked([nic(), nic({ locking_mode: "unlocked" })], "10.99.0.150"));
+		}
 		logsweepSelftest(check);
 		await guardSelftest(check);
 		await autopilotSelftest(check);

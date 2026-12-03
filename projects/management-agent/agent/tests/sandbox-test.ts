@@ -4,7 +4,7 @@
 // object or pi-env's real RemoteExecutionEnv over a fake connection (so its time-limit unit is the real one). Nothing
 // here starts ssh against a real address or writes under /tmp/sbx or /data: the seams are createSandboxTools' deps.
 // Site values are test values only (10.99.0.0/16 and the RFC 5737 ranges), never this site's.
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -13,7 +13,7 @@ Object.assign(process.env, {
 	SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.11", SITE_AGW: "192.0.2.12",
 	SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99",
 });
-const { createSandboxTools } = await import("../src/sandbox.ts");
+const { createSandboxTools, pinHostKey, recordedHostKey } = await import("../src/sandbox.ts");
 const { RemoteExecutionEnv, RemoteError } = await import("@earendil-works/pi-env");
 
 let fails = 0;
@@ -24,19 +24,25 @@ process.on("exit", () => rmSync(scratch, { recursive: true, force: true })); // 
 // The fake broker: GET /v1/sandboxes/<name> answers from this table; GET /v1/sandboxes lists it.
 const UUID = "11111111-2222-4333-8444-555555555555";
 const broker: Record<string, any> = {};
+/** A made-up ed25519 public key blob of the real shape (51 bytes: length-prefixed "ssh-ed25519", length-prefixed 32
+ *  bytes), as the broker reports a recorded host key (F17). KEY2 is a second one. */
+const blobOf = (fill: number) => Buffer.concat([Buffer.from([0, 0, 0, 11]), Buffer.from("ssh-ed25519"), Buffer.from([0, 0, 0, 32]), Buffer.alloc(32, fill)]).toString("base64");
+const KEY = blobOf(7), KEY2 = blobOf(8);
 const sandbox = (over: Record<string, unknown> = {}) => ({ name: "lab-a", uuid: UUID, owner: "alice", power_state: "Running",
-	ip: "10.99.3.7", ip_ok: true, subnet: "10.99.3.0/24", ...over });
-globalThis.fetch = (async (url: string) => {
+	ip: "10.99.3.7", ip_ok: true, subnet: "10.99.3.0/24", vif_locked: true, net_locked: true, net_open: [], host_key: KEY, ...over });
+globalThis.fetch = (async (url: string, init?: any) => {
 	const verb = decodeURIComponent(String(url).split("/v1/")[1] ?? "");
+	// A broker look-up that never answers (only ends when the caller aborts), for the whole-call time limit (F14).
+	if (verb === "sandboxes/lab-slow") return new Promise((_res, rej) => init?.signal?.addEventListener("abort", () => rej(new Error("aborted")), { once: true }));
 	if (verb === "sandboxes") return new Response(JSON.stringify({ quota: {}, use: {}, sandboxes: Object.values(broker) }));
 	const sb = broker[verb.replace(/^sandboxes\//, "")];
 	return sb ? new Response(JSON.stringify(sb)) : new Response(JSON.stringify({ error: "no such sandbox" }), { status: 404 });
 }) as any;
 
-// The host key is already known for the test uuid, so the default path never needs trust; trust is faked anyway.
+// The agent's sandbox known_hosts file. It starts with an OLD first-use pin for the test uuid (as the volume holds for
+// sandboxes pinned before F17): the recorded key must replace it.
 const known = join(scratch, "known_hosts");
 writeFileSync(known, `sbx-${UUID} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKeyOnly\n`);
-let trusted = 0;
 
 /** A fake pi-env environment: exec runs `behave` (default: exit 0, no output); close is counted. */
 type Behave = (cmd: string, opts: any, ctx: any) => Promise<any>;
@@ -50,7 +56,6 @@ function tools(behave?: Behave, extra: Record<string, unknown> = {}) {
 	const made: { target: any; env: any }[] = [];
 	const ext: any = createSandboxTools({ url: "http://broker.invalid", token: "t" }, () => {}, async (id: any) => id ?? undefined, {
 		ssh: { key: join(scratch, "key"), config: join(scratch, "config"), wrapper: join(scratch, "ssh-unused") }, knownHosts: known,
-		trust: async () => { trusted++; },
 		newEnv: (target: any) => { const env = fakeEnv(behave); made.push({ target, env }); return env; }, ...extra,
 	});
 	const exec = ext.tools.find((t: any) => t.name === "sandbox_exec");
@@ -75,8 +80,8 @@ const text = (r: any) => String(r?.output?.[0]?.text ?? "");
 	broker["lab-a"] = sandbox();
 }
 
-// 2. F14: the time limit reaches pi-env in SECONDS (its unit), and the whole call (broker look-up, first-use trust,
-//    start and command) ends near timeout_s even when the sandbox withholds every answer.
+// 2. F14: the time limit reaches pi-env in SECONDS (its unit), and the whole call (broker look-up, start and command)
+//    ends near timeout_s even when the sandbox or the broker withholds every answer.
 /** pi-env's real RemoteExecutionEnv over a fake connection whose daemon never answers an exec (it records the request). */
 function silentDaemonEnv(seen: any[]) {
 	const connection: any = {
@@ -112,15 +117,14 @@ async function within(p: Promise<any>, ms: number) {
 		r1.done && r1.v?.isError === true && r1.ms <= 3000 && /timed out|timeout/.test(text(r1.v)), r1.done ? `${r1.ms} ms: ${text(r1.v)}` : "still pending after 3.5 s");
 	ac1.abort(); // releases a call that ran on (red run only)
 
-	// First use of a sandbox (host key not known yet) whose host-key scan never ends: still bounded by timeout_s.
-	broker["lab-b"] = sandbox({ name: "lab-b", uuid: "99999999-2222-4333-8444-555555555555", ip: "10.99.3.8" });
-	const t2 = tools(undefined, { trust: () => new Promise(() => {}) });
+	// A broker look-up that never answers (before any connection step): still bounded by timeout_s. (Until F17 this
+	// was a first-use host-key scan; there is no network step before the connection any more.)
+	const t2 = tools();
 	const ac2 = new AbortController();
-	const r2 = await within(t2.run({ sandbox: "lab-b", command: "true", timeout_s: 1 }, { abortSignal: ac2.signal }), 3500);
-	check("time limit: a first-use host-key step that never ends is cut at timeout_s too",
+	const r2 = await within(t2.run({ sandbox: "lab-slow", command: "true", timeout_s: 1 }, { abortSignal: ac2.signal }), 3500);
+	check("time limit: a broker look-up that never ends is cut at timeout_s too",
 		r2.done && r2.v?.isError === true && r2.ms <= 3000 && /timed out/.test(text(r2.v)), r2.done ? `${r2.ms} ms: ${text(r2.v)}` : "still pending after 3.5 s");
 	ac2.abort();
-	delete broker["lab-b"];
 }
 
 // 3. E067: output gathered before a timeout, abort or lost connection is kept (labelled as untrusted data), and a
@@ -246,11 +250,76 @@ async function within(p: Promise<any>, ms: number) {
 //    first call to a sandbox (daemon start or upload) is not given a few seconds and then reported as timed out.
 {
 	const ext: any = createSandboxTools({ url: "http://broker.invalid", token: "t" }, () => {}, async () => "alice",
-		{ ssh: { key: "k", config: "c", wrapper: "w" }, knownHosts: known, newEnv: () => fakeEnv() as any, trust: async () => {} });
+		{ ssh: { key: "k", config: "c", wrapper: "w" }, knownHosts: known, newEnv: () => fakeEnv() as any });
 	const desc = String(JSON.stringify(ext.tools.find((t: any) => t.name === "sandbox_exec")?.parameters ?? {}));
 	check("time limit: the timeout_s description says it includes connecting and asks for 60 s or more on a first call", /connect/i.test(desc) && /60 s/.test(desc), desc.slice(0, 600));
 }
 
+// 8. F17 (2026-12-02): no trust on first use. The agent connects only to a sandbox whose NIC is locked to its address
+//    (vif_locked) and whose host key was recorded out of band (host_key), and pins exactly that key under sbx-<uuid>.
+{
+	const kh = (): string[] => readFileSync(known, "utf8").split("\n").filter(Boolean);
+	// (Section 1 already ran a sandbox through: the old first-use pin for UUID was replaced by the recorded key.)
+	check("F17: the old first-use pin was replaced by the recorded key (one line for the alias)",
+		kh().filter((l) => l.startsWith(`sbx-${UUID} `)).length === 1 && kh().includes(`sbx-${UUID} ssh-ed25519 ${KEY}`), kh().join(" | "));
+	check("F17: the known_hosts file is private (mode 600)", (statSync(known).mode & 0o777) === 0o600, (statSync(known).mode & 0o777).toString(8));
+	const logs: string[] = [];
+	const made: any[] = [];
+	const ext: any = createSandboxTools({ url: "http://broker.invalid", token: "t" }, (m: string) => logs.push(m), async (id: any) => id ?? undefined, {
+		ssh: { key: "k", config: "c", wrapper: "w" }, knownHosts: known, newEnv: (target: any) => { const env = fakeEnv(); made.push({ target, env }); return env as any; } });
+	const exec = ext.tools.find((t: any) => t.name === "sandbox_exec");
+	const run = (args: any) => exec.execute(args, { conversationId: "alice" }, { abortSignal: new AbortController().signal });
+
+	broker["lab-a"] = sandbox({ host_key: null });
+	let r = await run({ sandbox: "lab-a", command: "true" });
+	check("F17: a sandbox with no recorded host key is refused, naming the re-pin script", r.isError === true && /no recorded SSH host key/.test(text(r)) && /sbx-hostkey-repin\.sh lab-a/.test(text(r)) && made.length === 0, text(r));
+	for (const [what, bad] of [["an rsa key", Buffer.concat([Buffer.from([0, 0, 0, 7]), Buffer.from("ssh-rsa"), Buffer.alloc(44, 1)]).toString("base64")],
+		["extra text", `${KEY} x`], ["a second line", `${KEY}\nsbx-x ssh-ed25519 ${KEY}`], ["a cut key", KEY.slice(0, -1)], ["a number", 7]] as const) {
+		broker["lab-a"] = sandbox({ host_key: bad });
+		r = await run({ sandbox: "lab-a", command: "true" });
+		check(`F17: a malformed recorded key (${what}) is refused`, r.isError === true && /no recorded SSH host key/.test(text(r)) && made.length === 0, text(r));
+	}
+	broker["lab-a"] = sandbox({ vif_locked: false });
+	r = await run({ sandbox: "lab-a", command: "true" });
+	check("F17/F22: a sandbox whose NIC is not locked is refused, naming the lock script", r.isError === true && /not locked/.test(text(r)) && /sbx-vif-lock\.sh lock lab-a/.test(text(r)) && made.length === 0, text(r));
+	broker["lab-a"] = sandbox({ net_locked: false, net_open: ["lab-b", "Bad Name; rm"] });
+	r = await run({ sandbox: "lab-a", command: "true" });
+	check("F17/F22: a locked sandbox on a network with an UNLOCKED sibling is refused, naming the sibling (well-formed names only)",
+		r.isError === true && /lab-b/.test(text(r)) && !/Bad Name/.test(text(r)) && /sbx-vif-lock\.sh lock/.test(text(r)) && made.length === 0, text(r));
+	broker["lab-a"] = sandbox({ net_locked: undefined });
+	r = await run({ sandbox: "lab-a", command: "true" });
+	check("F17/F22: a broker answer without net_locked is refused (fail closed)", r.isError === true && /not locked/.test(text(r)) && made.length === 0, text(r));
+	broker["lab-a"] = sandbox({ vif_locked: "true" });
+	r = await run({ sandbox: "lab-a", command: "true" });
+	check("F17/F22: vif_locked must be the boolean true", r.isError === true && /not locked/.test(text(r)), text(r));
+	check("F17: no known_hosts line was written for a refused sandbox", kh().every((l) => !l.includes("ssh-rsa") && l.split(" ").length === 3), kh().join(" | "));
+
+	// A key recorded again (re-pinned) replaces the pin and ends the cached connection made under the old one; the
+	// other aliases in the file are kept.
+	writeFileSync(known, `sbx-other ssh-ed25519 ${KEY2}\nsbx-${UUID} ssh-ed25519 ${KEY}\n`, { mode: 0o600 });
+	broker["lab-a"] = sandbox();
+	await run({ sandbox: "lab-a", command: "true" });
+	check("F17: an unchanged record changes nothing (no log, one environment)", made.length === 1 && !logs.some((l) => /pinned/.test(l)), logs.join(" | "));
+	broker["lab-a"] = sandbox({ host_key: KEY2 });
+	await run({ sandbox: "lab-a", command: "true" });
+	check("F17: a changed record replaces the pin, is logged, and closes the old connection",
+		kh().includes(`sbx-${UUID} ssh-ed25519 ${KEY2}`) && !kh().includes(`sbx-${UUID} ssh-ed25519 ${KEY}`) && logs.some((l) => /replacing the key pinned before/.test(l))
+		&& made.length === 2 && made[0].env.closed === 1, `${made.length} env(s); ${logs.join(" | ")}`);
+	check("F17: other aliases in the file are kept", kh().includes(`sbx-other ssh-ed25519 ${KEY2}`), kh().join(" | "));
+	check("F17: the ssh target uses the alias the key is pinned under", made[1]?.target.hostKeyAlias === `sbx-${UUID}` && made[1]?.target.knownHostsFile === known);
+	broker["lab-a"] = sandbox({ uuid: "../../etc" });
+	r = await run({ sandbox: "lab-a", command: "true" });
+	check("F17: a malformed uuid from the broker is refused (it becomes the known_hosts alias)", r.isError === true && /unexpected uuid/.test(text(r)), text(r));
+	broker["lab-a"] = sandbox();
+
+	// The two helpers on their own.
+	check("F17: recordedHostKey accepts only one well-formed ed25519 blob", recordedHostKey(KEY) === KEY && recordedHostKey(`${KEY}=`) === undefined && recordedHostKey(undefined) === undefined);
+	const f2 = join(scratch, "kh2");
+	check("F17: pinHostKey adds, then reports the same, then replaces", pinHostKey(f2, "sbx-a", KEY) === "added" && pinHostKey(f2, "sbx-a", KEY) === "same"
+		&& pinHostKey(f2, "sbx-a", KEY2) === "replaced" && readFileSync(f2, "utf8") === `sbx-a ssh-ed25519 ${KEY2}\n`);
+	writeFileSync(f2, `sbx-a ssh-ed25519 ${KEY2}\nsbx-a ecdsa-sha2-nistp256 AAAAE2Vj\n`);
+	check("F17: pinHostKey removes every other line for the alias (another key type too)", pinHostKey(f2, "sbx-a", KEY2) === "replaced" && readFileSync(f2, "utf8") === `sbx-a ssh-ed25519 ${KEY2}\n`);
+}
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

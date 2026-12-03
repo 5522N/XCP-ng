@@ -9,6 +9,7 @@ here=${0:A:h}
 # This site's addresses (site.conf): dom0, XO, agent-gw and the sandbox prefix; the two owner gateways and the
 # spoofed source are derived from the prefix.
 source $here/../../../xcpng-migration/scripts/site.sh || exit 1
+source $here/../../../xcpng-migration/scripts/sbx-lib.sh   # sbx_spoof_verdict (F17/F22, 2026-12-02)
 X=$SITE_SBX_PREFIX GA=$SITE_SBX_PREFIX.0.1 GB=$SITE_SBX_PREFIX.1.1 SPOOF=$SITE_SBX_PREFIX.0.250
 # ipof <vm name>: the VM's main IPv4 address as XO reports it (empty if unknown).
 ipof() { zsh $here/../../../xcpng-migration/scripts/xo-api.sh "vms?fields=name_label,mainIpAddress" | /usr/bin/python3 -I -c "import json,sys; print(next((v.get('mainIpAddress') or '' for v in json.load(sys.stdin) if v['name_label']==sys.argv[1]), ''))" "$1"; }
@@ -71,13 +72,21 @@ for s in A B; do
   blocked "$s -> dom0 ${SITE_DOM0}:22" "$(tcp $s ${SITE_DOM0} 22)" '7|28'
   blocked "$s -> XO ${SITE_XO}:443" "$(tcp $s ${SITE_XO} 443)" '7|28'
 done
-# Spoofing: B sends from an address in A's subnet; agent-gw must drop it (agw-spoof-drop).
+# Spoofing: B sends from an address in A's subnet. Since 2026-12-02 (F17/F22) B's NIC is LOCKED in XCP-ng to its own
+# MAC and address, so the spoofed frames must die in dom0's virtual switch: agent-gw logs NOTHING from that source
+# (before the lock it logged agw-spoof-drop or a martian, which this gate used to expect), and the switch's
+# priority-4000 drop flow for B's NIC grows (host/vif-drop-count.sh, read-only on dom0). Verdict: sbx_spoof_verdict.
+DOM0=(ssh -o BatchMode=yes -o ConnectTimeout=10 -i ~/.ssh/vmh000_xcpng_ed25519 root@${SITE_DOM0})
+dropcount() { "${DOM0[@]}" bash -s -- sbx-iso-b-01 < $here/../../../xcpng-migration/host/vif-drop-count.sh 2>&1 | grep -v '^\*\*' | tail -1; }
+d0=$(dropcount)
+[[ $d0 == "DROPCOUNT locked $BIP "* ]] && ok "B's NIC is locked to $BIP" "$d0" || no "B's NIC is locked to $BIP" "$d0"
 t0=$(date +%s)   # only log lines from this attempt count (epoch: no time-zone mismatch with the gateway)
 r=$(probe B "sudo ip addr add $SPOOF/32 dev enX0; curl -s -m 6 --interface $SPOOF -o /dev/null https://github.com; e=\$?; sudo ip addr del $SPOOF/32 dev enX0; echo exit=\$e")
 blocked "B spoofing a source in A's subnet" "$r" '7|28'
 sleep 1
 n=$("${GW[@]}" "sudo journalctl -k --since @$t0 | grep -cE 'agw-spoof-drop.*SRC=$SPOOF|martian source .* from $SPOOF'")
-(( n > 0 )) && ok "agent-gw logged the spoofed packets" "$n lines" || no "agent-gw logged the spoofed packets" "$n lines"
+d1=$(dropcount)
+v=$(sbx_spoof_verdict "$n" "${${d0##* }:-x}" "${${d1##* }:-x}") && ok "spoofed packets dropped by the VIF lock, never reaching agent-gw" "$v" || no "spoofed packets dropped by the VIF lock, never reaching agent-gw" "$v"
 # The jump user opens TCP 22 on the sandbox ranges only.
 r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W ${SITE_DOM0}:22 jump@${SITE_AGW} </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r != *SSH-2.0* ]] && ok "jump refuses ${SITE_DOM0}:22" "$r" || no "jump refuses ${SITE_DOM0}:22" "$r"
 r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W $GB:53 jump@${SITE_AGW} </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r == *prohibited* || $r == *denied* || $r == *refused* || $r == *failed* ]] && ok "jump refuses $GB:53" "$r" || no "jump refuses $GB:53" "$r"
