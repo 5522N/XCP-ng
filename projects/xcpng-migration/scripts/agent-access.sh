@@ -86,7 +86,9 @@ echo AGENT_ACCOUNT_DONE"
     # Prove the route from this Mac: the gate answers, runs as root, and its journal has this probe.
     ref=probe-$(date +%s)
     who=$(print -r -- 'id -un' | $G "run-root $ref" 2>&1)
-    [[ ${${(f)who}[-1]} == root ]] || { print -r -- "AGENT_ACCESS_FAILED $vm: the gate did not run the probe as root ('${who//[[:cntrl:]]/?}'; snapshot $snapid kept)"; exit 1; }
+    # The answer's LAST LINE (an array first: on a one-line string a nested ${…[-1]} takes the last character, 2026-12-04).
+    wl=("${(@f)who}")
+    [[ ${wl[-1]} == root ]] || { print -r -- "AGENT_ACCESS_FAILED $vm: the gate did not run the probe as root ('${who//[[:cntrl:]]/?}'; snapshot $snapid kept)"; exit 1; }
     j=$($A "sudo -n journalctl -t vmh-agent --since -10min -o cat" 2>/dev/null | grep -c "ref=$ref")
     (( j >= 2 )) || { print -r -- "AGENT_ACCESS_FAILED $vm: the journal does not show the probe $ref (snapshot $snapid kept)"; exit 1; }
     # A key that is NOT the agent's must not get in as vmh-agent, and the agent's key must not run anything but the gate.
