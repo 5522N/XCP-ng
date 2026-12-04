@@ -68,7 +68,7 @@ XO is the source of truth. `xo-api.sh` already knows XO's address and the agent 
 |---|---|
 | All VMs, their state, address and tags | `zsh $P/scripts/xo-api.sh 'vms?fields=name_label,uuid,power_state,mainIpAddress,tags,os_version'` |
 | One VM by name | `xo-api.sh 'vms?fields=uuid,mainIpAddress&filter=name_label:<name>'` |
-| VMs by tag | `xo-api.sh 'vms?fields=name_label,mainIpAddress&filter=tags:<tag>'` (tags in use: `os:windows`, `os:<distro>`, `agent-built`, `sandbox`, `owner:<o>`, `infra`, `no-auto-patch`, `maintenance`, `contained`, `restore-test`) |
+| VMs by tag | `xo-api.sh 'vms?fields=name_label,mainIpAddress&filter=tags:<tag>'` (tags in use: `os:windows`, `os:<distro>`, `agent-built`, `sandbox`, `owner:<o>`, `infra`, `no-auto-patch`, `maintenance`, `contained`, `restore-test`, `vmh-agent` (has the agent's own logged account, phase 10)) |
 | The host's name, version and management address | `xo-api.sh 'hosts?fields=name_label,address,productBrand,version'` |
 | Storage repositories | `xo-api.sh 'srs?fields=name_label,uuid,SR_type,size,physical_usage'` |
 | Networks | `xo-api.sh 'networks?fields=name_label,uuid,bridge'` |
@@ -98,7 +98,8 @@ Agent-built VMs, sandboxes and Windows use the known-hosts file `~/.ssh/known_ho
 | XO REST API as the agent (preferred for VM work) | `$P/scripts/xo-api.sh '<path under /rest/v0>' [curl args]`; actions: `'vms/<uuid>/actions/clean_reboot?sync=true' -X POST` (also `clean_shutdown`, `start`, `snapshot`, `revert_snapshot`) |
 | dom0 shell, `xe` CLI | `ssh -o BatchMode=yes -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0 '<cmd>'` (after `source $P/scripts/site.sh`) |
 | XO VM (Debian 12) | `ssh -i ~/.ssh/vmh000_xcpng_ed25519 xoadmin@$SITE_XO` (passwordless sudo); service `xo-server`, config `/etc/xo-server/config.toml`, code `/opt/xo/xen-orchestra` (user `xo`, no login shell) |
-| Long-lived RHEL guest | `ssh -i ~/.ssh/vmh000_xcpng_ed25519 root@<ip>` |
+| Long-lived RHEL guest | `ssh -i ~/.ssh/vmh000_xcpng_ed25519 root@<ip>` (admin route; root and password SSH logins are still on there) |
+| As the OWNER, any VM given the owner's account (phase 10) | `ssh <vm-name>`: `~/.ssh/config` includes `~/.ssh/vmh000_hosts.conf`, one block per VM (user = `SITE_OWNER_USER`, key `~/.ssh/vmh000_owner_ed25519`, host keys in `known_hosts_vmh000`); sudo asks for the password kept in the Keychain as `VMUSER_<VM>_<USER>` (never read it yourself: prove it with a script that pipes it into `sudo -S`) |
 | Agent-built VMs (tag `agent-built`) | `ssh -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i ~/.ssh/vmh000_xcpng_ed25519 ops@<ip>` (passwordless sudo; root SSH off) |
 | Windows guests (tag `os:windows`) | `ssh -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i ~/.ssh/vmh000_xcpng_ed25519 Administrator@<ip>`: key only, LAN only, default shell PowerShell. Pipe longer scripts to `powershell -NoProfile -NonInteractive -Command -`. Windows Update cannot install from this remote logon: use `patch-windows.sh`. Use the console route below for anything SSH cannot do |
 | A VM's screen and keyboard | `$P/scripts/vnc-bridge.py <vm-name> <port> &`, then `~/.local/share/vmh000-xcpng/vncvenv/bin/vncdo -s ~/.local/share/vmh000-xcpng/vnc/<port>.sock capture shot.png` and Read the PNG (the bridge listens on that Unix socket, which only your own account can open; `<port>` only names it, there is no TCP port). Type with `printf '%s' '<text>' \| ~/.local/share/vmh000-xcpng/vncvenv/bin/python $P/scripts/vnc-type.py <port> --gb [--enter]`; type passwords with `$P/scripts/vnc-type-secret.sh <port> WIN_GUEST_PASSWORD enter` (UK layout for the Windows guest: once the credentials fix branch, which gives vnc-type-secret.sh a `gb` option, is merged, write `… WIN_GUEST_PASSWORD enter gb`; until then the script has no `gb` and types with the US mapping, so a password holding " @ # ~ \ \| £ comes out wrong) |
@@ -190,6 +191,38 @@ holds credentials. Its design is in `PLAN.md` and `PHASE5.md`–`PHASE8.md`, its
 - **Session start:** check `agent_watch` for open alerts, and read the latest patch summary in `$P/LOG.md`.
 - Restarting the broker (`launchctl kickstart -k gui/$(id -u)/local.vmh000.agent-broker`) while a build or patch job
   runs is not yet tested: check `ls ~/.local/share/vmh000-xcpng/ops.lock` first.
+
+## Accounts on the VMs and work inside them (phase 10, `projects/management-agent/PHASE10.md`)
+
+- **Two accounts per VM**, made at build time by `new-vm.sh` (non-sandbox builds) and added to existing VMs by hand:
+  - the **owner's** (`SITE_OWNER_USER` in site.conf): admin group (wheel; sudo on Debian) with a password in the
+    Keychain, the owner's key. Retrofit: `with-ops-lock.sh --vm <vm> "…" -- zsh $P/scripts/owner-access.sh retrofit <vm>`;
+    SSH shortcut alone: `owner-access.sh ssh-entry <vm> <address>`.
+  - the **agent's** (`vmh-agent`): key `~/.ssh/vmh000_agent_ed25519`, forced command `/usr/local/sbin/vmh-agent-gate`
+    (source `$P/guest/vmh-agent-gate`), passwordless sudo. Every request is a script on stdin, logged in the guest's
+    journal (`journalctl -t vmh-agent`: ref = plan id, bytes, sha256, then the payload up to 8 KiB, then the exit code)
+    before it runs; anything that is not `run-root`/`run-user` is refused (and logged as refused at warning level, which
+    the log sweep reports). Install: `with-ops-lock.sh --vm <vm> "…" -- zsh $P/scripts/agent-access.sh install <vm>`
+    (snapshot, account, gate proven, tag `vmh-agent`; it copies a migrated guest's verified host key into
+    `known_hosts_vmh000`). Done on 2026-12-04: both agent-built VMs, the RHEL guest and xo. Not yet: Windows (stage 6),
+    and the key's `from=` restriction (needs `SITE_MAC_ADDR` once the Mac's address is reserved on the router; then
+    re-run the install on every tagged VM).
+- **Work inside a VM goes through the agent**: plan verbs `vm_setup` (users, keys, packages, npm, services) and `vm_exec`
+  (one command, shown whole). Allowed on agent-built VMs and on VMs tagged `vmh-agent` (never `infra`, sandboxes or
+  Windows yet); always the owner's Touch ID. `$P/scripts/vm-guest-op.sh` does the work: identity check, snapshot (xo:
+  through dom0 `xe`), the gate, result checks (Azure Arc must stay Connected if it was; XO must answer within 5 min),
+  snapshot deleted only on success. RHEL: dnf (no Red Hat repos until the owner re-registers it); Debian: apt.
+- **xo**: vm_setup/vm_exec only, always Touch ID, never in a window, refused while an XO backup runs (or when that cannot
+  be read). Every other verb on xo (power, patch, snapshot) stays the owner's, by hand.
+- **Delegated windows** (verb `vm_delegate`, always Touch ID): for 1-480 min one named conversation's vm_setup/vm_exec on
+  named agent-built VMs run without asking (a snapshot per VM when it opens, cleaned up by the autopilot after 14 days).
+  Ends on time, on revoke (console, no Touch ID), at a broker restart or a containment. Never xo; long-lived guests
+  are not in windows yet (owner's call).
+- **Activity log**: one record per finished change on a VM, by uuid, in `~/.local/share/vmh000-xcpng/activity/<uuid>.jsonl`
+  (what ran, approver, asking conversation, exit, snapshot, payload sha256, scrubbed output tail). Read it in the
+  console (VM inspector → Activity, filter by approver), with `node projects/management-agent/agent/cli.ts activity <vm>`,
+  or MCP `agent_activity` (guest output withheld). Its sha256 equals the guest journal's line for the same ref.
+- **By-hand runs** of vm-guest-op.sh (owner-access retrofit) write no activity record: log them in LOG.md.
 
 ## Sandboxes for AI agents (one network per owner; PHASE7.md)
 
