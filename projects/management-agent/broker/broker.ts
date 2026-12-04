@@ -1075,9 +1075,15 @@ export function agentSnapshotsFrom(plans: any[], existing: Set<string>): { uuid:
 		const s = r && typeof r === "object" ? String((r as any).id ?? "") : typeof r === "string" ? r.trim().split("/").pop() ?? "" : "";
 		return /^[0-9a-f-]{36}$/.test(s) ? s : "";
 	};
-	return plans.filter((p: any) => p && p.verb === "snapshot_create" && p.status === "done" && idOf(p.result))
+	const own = plans.filter((p: any) => p && p.verb === "snapshot_create" && p.status === "done" && idOf(p.result))
 		.filter((p: any) => existing.has(idOf(p.result)))
 		.map((p: any) => ({ uuid: idOf(p.result), name: p.resolved.snapshot, vm: p.resolved.vm, created: Date.parse(p.created) }));
+	// Phase 10: the snapshot a delegated window takes of each VM when it opens (the undo for the whole window) is the
+	// agent's own too, so the same 14-day rule removes it (without this it was kept for ever).
+	const windows = plans.filter((p: any) => p && p.verb === "vm_delegate" && p.status === "done" && Array.isArray(p.result?.snapshots))
+		.flatMap((p: any) => p.result.snapshots.filter((s: any) => idOf(s?.id) && existing.has(idOf(s.id)))
+			.map((s: any) => ({ uuid: idOf(s.id), name: `window ${p.id}`, vm: String(s.vm), created: Date.parse(p.created) })));
+	return [...own, ...windows];
 }
 function autopilotDeps() {
 	const g = guardDeps();
@@ -2380,6 +2386,10 @@ async function selftest(): Promise<number> {
 			// offered for deletion again (it failed every day, then opened the circuit breaker).
 			const u1 = "11111111-1111-1111-1111-111111111111", u2 = "22222222-2222-2222-2222-222222222222";
 			const sp = (id: unknown) => ({ verb: "snapshot_create", status: "done", result: id, resolved: { snapshot: "s", vm: "lab-a" }, created: "2026-11-01T00:00:00Z" });
+			// Phase 10: a delegated window's snapshots count as the agent's own (and only those that still exist).
+			const winPlan = { verb: "vm_delegate", status: "done", id: "p-win1", created: "2026-11-01T00:00:00Z", result: { snapshots: [{ vm: "lab-a", id: "11111111-1111-1111-1111-111111111111" }, { vm: "lab-b", id: "22222222-2222-2222-2222-222222222222" }] } };
+			const ws = agentSnapshotsFrom([winPlan], new Set(["11111111-1111-1111-1111-111111111111"]));
+			check("phase 10: a window's snapshot is the agent's own for the 14-day clean-up (only one that still exists)", ws.length === 1 && ws[0].vm === "lab-a" && ws[0].name === "window p-win1", JSON.stringify(ws));
 			const left = agentSnapshotsFrom([sp({ id: u1 }), sp({ id: u2 }), undefined], new Set([u2]));
 			check("E007: only agent snapshots that still exist in XO are offered for deletion", left.length === 1 && left[0].uuid === u2, left.map((s) => s.uuid.slice(0, 1)).join(","));
 			// E095: some XO versions answer the snapshot action with an href string instead of {"id": …} (patch-linux.sh
