@@ -50,6 +50,15 @@ case ${1:-} in
     elif [[ $ip == $SITE_XO ]]; then auser=xoadmin
     else auser=root; fi
     A=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes $KH -i ~/.ssh/vmh000_xcpng_ed25519 $auser@$ip)
+    # Stage 5: the broker's guest jobs (vm-guest-op.sh) check host keys against known_hosts_vmh000 only. A migrated guest's
+    # or xo's key is in the default file (already verified there): copy its entry across once, never a key seen fresh.
+    if (( ! ${#KH} )); then
+      if ! ssh-keygen -F $ip -f ~/.ssh/known_hosts_vmh000 >/dev/null 2>&1; then
+        ent=$(ssh-keygen -F $ip 2>/dev/null | grep -v '^#')
+        [[ -n $ent ]] || { print -u2 "agent-access.sh: no verified host key for $ip in ~/.ssh/known_hosts: nothing done"; exit 1; }
+        print -r -- $ent >> ~/.ssh/known_hosts_vmh000 && print -r -- "$(date +%T) $vm: host key entry copied to known_hosts_vmh000"
+      fi
+    fi
     G=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes $KH -o IdentitiesOnly=yes -i $AKEY vmh-agent@$ip)
     snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "$(jq -cn --arg n "pre agent-access $(date +%F)" '{name_label: $n}')" | jq -r 'if type == "object" then .id else . end' | sed 's#.*/##')
     [[ $snapid =~ '^[0-9a-f-]{36}$' ]] || { print -u2 "agent-access.sh: snapshot failed: nothing done"; exit 1; }

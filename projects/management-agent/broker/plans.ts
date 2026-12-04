@@ -63,6 +63,9 @@ type Deps = {
 	xoAddr?: string;
 	/** Phase 10 stage 4: the per-VM activity log (activity.ts). Without it no record is written. */
 	activity?: Activity;
+	/** Phase 10 stage 5: is an XO backup job running now? A change on the Xen Orchestra VM never starts during one; an
+	 *  answer that cannot be had counts as "running" (fail closed). Without it a change on xo is refused at execute. */
+	backupRunning?: () => Promise<boolean>;
 };
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
@@ -416,15 +419,27 @@ export function createPlans(d: Deps) {
 				// for these verbs, so they always wait for the owner's Touch ID).
 				const vm = notContained(await vmOf(a?.name, "Running"));
 				const tags: string[] = vm.tags ?? [];
-				if (!tags.includes("agent-built")) throw new d.VerbError(403, `${vm.name} is not an agent-built VM (no tag "agent-built"): the agent changes the inside of only the VMs it built`);
 				if (tags.includes("sandbox")) throw new d.VerbError(403, `${vm.name} is a sandbox: use sandbox_exec`);
-				if (!vm.ip) throw new d.VerbError(409, `${vm.name} reports no IP address: is its guest agent running?`);
-				if (verb === "vm_setup") {
-					if (!SETUP_DISTROS.test(String(vm.distro ?? ""))) throw new d.VerbError(409, `${vm.name}: set-up knows Rocky Linux and Arch Linux, not ${vm.distro ?? "this OS"}`);
-					const spec = checkSetup(a, bad);
-					return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, distro: vm.distro, spec }, summary: describeSetup(vm.name, spec) };
+				// Stage 5: besides the VMs it built, the agent may change a long-lived guest once that guest has the agent's own
+				// logged account (agent-access.sh tags it vmh-agent): through the gate only, never the legacy root route. Never
+				// the sandbox gateway (infra) and not Windows yet (stage 6).
+				if (!tags.includes("agent-built")) {
+					if (!tags.includes("vmh-agent")) throw new d.VerbError(403, `${vm.name} is neither agent-built nor given the agent's logged account (tag "vmh-agent", scripts/agent-access.sh install): the agent cannot change its inside`);
+					if (tags.includes("infra")) throw new d.VerbError(403, `${vm.name} is infrastructure (tag infra): its inside is changed by its own setup script, not by vm_setup/vm_exec`);
+					if (tags.includes("os:windows")) throw new d.VerbError(409, `${vm.name} runs Windows: not supported yet (phase 10 stage 6)`);
 				}
-				const command = a?.command, cwd = a?.cwd ?? "/home/ops", asRoot = a?.as_root === true;
+				if (!vm.ip) throw new d.VerbError(409, `${vm.name} reports no IP address: is its guest agent running?`);
+				// The Xen Orchestra VM: always the owner's Touch ID, never a window, never during a backup (checked at execute).
+				const isXo = !!(d.xoAddr && vm.ip === d.xoAddr);
+				const xoNote = isXo ? " — this is XEN ORCHESTRA (the console and the agent depend on it; snapshot through dom0; it must answer again afterwards)" : "";
+				if (verb === "vm_setup") {
+					if (!SETUP_DISTROS.test(String(vm.distro ?? ""))) throw new d.VerbError(409, `${vm.name}: set-up knows Rocky Linux, RHEL, Debian and Arch Linux, not ${vm.distro ?? "this OS"}`);
+					const spec = checkSetup(a, bad);
+					return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, distro: vm.distro, spec, ...(isXo ? { xo: true } : {}) }, summary: describeSetup(vm.name, spec) + xoNote };
+				}
+				const asRoot = a?.as_root === true, built = tags.includes("agent-built");
+				// A long-lived guest has no ops account: "not as root" there means the agent's own account (through the gate).
+				const command = a?.command, cwd = a?.cwd ?? (built ? "/home/ops" : asRoot ? "/root" : "/home/vmh-agent");
 				const tmin = a?.timeout_min === undefined ? EXEC_TIMEOUT_MIN.default : Number(a.timeout_min);
 				if (typeof command !== "string" || !command.trim() || command.length > EXEC_COMMAND_MAX)
 					throw bad(`command: a shell command line of 1-${EXEC_COMMAND_MAX} characters`);
@@ -435,8 +450,8 @@ export function createPlans(d: Deps) {
 				if (!Number.isInteger(tmin) || tmin < EXEC_TIMEOUT_MIN.min || tmin > EXEC_TIMEOUT_MIN.max) throw bad(`timeout_min: a whole number of minutes from ${EXEC_TIMEOUT_MIN.min} to ${EXEC_TIMEOUT_MIN.max}`);
 				// Shown WHOLE, line feeds and tabs as visible escapes, exactly as sandbox_exec's (B2): what is approved is what runs.
 				const shown = command.replace(/[\n\t]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
-				return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, as: asRoot ? "root" : "ops", cwd, timeout_min: tmin, command },
-					summary: `Run a shell command on ${vm.name} AS ${asRoot ? "ROOT" : "ops (ops has passwordless sudo: treat it as root)"} in ${cwd} (limit ${tmin} min; snapshot first, deleted only if it exits 0): ${shown}` };
+				return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, as: asRoot ? "root" : "ops", cwd, timeout_min: tmin, command, ...(isXo ? { xo: true } : {}) },
+					summary: `Run a shell command on ${vm.name} AS ${asRoot ? "ROOT" : built ? "ops (ops has passwordless sudo: treat it as root)" : "the agent's account vmh-agent (it has passwordless sudo: treat it as root)"} in ${cwd} (limit ${tmin} min; snapshot first, deleted only if it exits 0)${xoNote}: ${shown}` };
 			}
 			case "vm_delegate": {
 				// Phase 10 stage 3: a delegated window (delegations.ts). Always the owner's Touch ID; never xo; one named
@@ -505,7 +520,7 @@ export function createPlans(d: Deps) {
 		}
 		// Phase 10 stage 3: a set-up or command from the conversation that holds an open window on this VM runs by policy.
 		// A window with a contained VM ends first (resolve() already refused a contained target).
-		if ((p.verb === "vm_setup" || p.verb === "vm_exec") && d.delegations && typeof body?.as_owner === "string") {
+		if ((p.verb === "vm_setup" || p.verb === "vm_exec") && d.delegations && typeof body?.as_owner === "string" && !(resolved as any).xo) {
 			const w = d.delegations.covering(body.as_owner, String((resolved as any).uuid));
 			if (w) {
 				const all = await d.vms();
@@ -717,6 +732,17 @@ export function createPlans(d: Deps) {
 				await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}.`);
 				return p;
 			}
+		}
+		// Stage 5: a change on the Xen Orchestra VM runs only with the owner's Touch ID and never while a backup job runs (the
+		// approval may come hours after the proposal, so this is checked now). The plan stays approved; run it again later.
+		if ((p.verb === "vm_setup" || p.verb === "vm_exec") && (p.resolved as any).xo) {
+			if (approvedByPolicy(p)) {
+				p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: "a change on Xen Orchestra needs the owner's Touch ID" }; save(p);
+				throw new d.VerbError(409, "a change on Xen Orchestra needs the owner's Touch ID: denied");
+			}
+			let busy = true;
+			try { busy = d.backupRunning ? await d.backupRunning() : true; } catch { busy = true; }
+			if (busy) throw new d.VerbError(409, "an XO backup job is running (or its state could not be read): a change on Xen Orchestra waits; execute the plan again later");
 		}
 		const lock = d.lockAcquire(holder(p), p.summary);
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);

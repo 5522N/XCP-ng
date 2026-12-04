@@ -15,7 +15,9 @@ import { createHash } from "node:crypto";
 
 export const GUEST_OP_VERBS = new Set(["vm_setup", "vm_exec"]);
 /** Distributions the job script knows how to set up (the `distro` XO reports for the guest). */
-export const SETUP_DISTROS = /^(rocky|arch)$/;
+// Stage 5 (2026-12-04): RHEL (dnf) and Debian (apt; the Xen Orchestra VM) as well. vm-guest-op.sh maps each to its
+// package manager and admin group (wheel; sudo on Debian).
+export const SETUP_DISTROS = /^(rocky|arch|rhel|debian)$/;
 
 // Limits: generous for real use, small enough that the whole plan fits on one approval card.
 export const SETUP_MAX = { users: 5, keys: 5, packages: 50, npm: 20, services: 10 } as const;

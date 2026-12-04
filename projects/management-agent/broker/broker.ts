@@ -1023,7 +1023,9 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	// Phase 10 stage 3: delegated windows, kept next to the plans (delegations.ts); xo can never be in one.
 	delegations: createDelegations(stateDir), xoAddr: SITE.xo,
 	// Phase 10 stage 4: the per-VM activity log (activity.ts), STATE_DIR/activity/<uuid>.jsonl, append-only.
-	activity: createActivity(stateDir) });
+	activity: createActivity(stateDir),
+	// Phase 10 stage 5: a change on xo never starts during an XO backup (a failed read throws: plans.ts treats it as running).
+	backupRunning: async () => backupRunning(((await backups()) as any).recent_runs, Date.now()) });
 let plans: ReturnType<typeof createPlans> | undefined;
 // The live broker's window store (main() ends every open window at start: none survives a restart).
 let windows: ReturnType<typeof createDelegations> | undefined;
@@ -2119,7 +2121,14 @@ async function selftest(): Promise<number> {
 			{ name: "lab-held", uuid: "u-lh", power_state: "Halted", ip: null, tags: ["contained"], distro: "rocky" },
 			// F16: the administrator's own sandbox (owner ops), for the own-versus-another-owner's policy checks.
 			{ name: "sbx-ops", uuid: "u-so", power_state: "Running", ip: "10.99.0.103", tags: ["sandbox", "owner:ops"], distro: "rocky" },
+			// Phase 10 stage 5: long-lived guests given the agent's account (vmh-agent), the gateway (infra), a Windows guest,
+			// and a Xen Orchestra VM at the test xoAddr.
+			{ name: "lab-long", uuid: "u-ll", power_state: "Running", ip: "192.0.2.22", tags: ["vmh-agent"], distro: "rhel" },
+			{ name: "lab-gw", uuid: "u-gw", power_state: "Running", ip: "192.0.2.9", tags: ["vmh-agent", "infra"], distro: "debian" },
+			{ name: "lab-win", uuid: "u-win", power_state: "Running", ip: "192.0.2.23", tags: ["vmh-agent", "os:windows"], distro: "windows" },
+			{ name: "lab-xo", uuid: "u-lxo", power_state: "Running", ip: "192.0.2.8", tags: ["vmh-agent"], distro: "debian" },
 		];
+		let fakeBackup: boolean | "throw" = false;
 		let fakeFinding: { id: string; rule: string; evidence: string } | undefined;
 		const fakeSandboxes = [{ name: "sbx-a", owner: "alpha", vcpus: 6, memory_gib: 24, disk_gib: 100 }];
 		const xoCalls: string[] = [];
@@ -2130,6 +2139,7 @@ async function selftest(): Promise<number> {
 			xoPost: async (rel: string) => { xoCalls.push(rel); return "ok"; },
 			sandboxes: async () => fakeSandboxes,
 			guardFinding: (u: string) => (u === "u-lab1" ? fakeFinding : undefined),
+			xoAddr: "192.0.2.8", backupRunning: async () => { if (fakeBackup === "throw") throw new Error("XO unreachable"); return fakeBackup; },
 			lockAcquire: (h: string, o: string) => lockAcquire(h, o, pld, ppl), lockRelease: (h: string) => lockRelease(h, pld),
 			lockSetPid: (h: string, pid: number) => { lockSetPid(h, pid, pld); },
 			verifyApproval: (a: any, purpose: string) => scratch.verifyAssertion(a, purpose), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose) });
@@ -2340,6 +2350,27 @@ async function selftest(): Promise<number> {
 		lab1.tags.splice(lab1.tags.indexOf("contained"), 1);
 		check("vm_exec: approved, then its VM contained: denied at execute (409), no job started", veCont === "409" && pp.get(vec.id).status === "denied" && !pp.get(vec.id).job, `${veCont} ${pp.get(vec.id).status}`);
 		check("vm_exec: an unapproved plan does not execute", (await tryP(() => pp.execute(ve.id))) === "409");
+		// Phase 10 stage 5: long-lived guests through the gate, and the Xen Orchestra VM's rules.
+		const ll = await pp.create({ verb: "vm_exec", args: { name: "lab-long", command: "azcmagent show" }, as_owner: "ops", key: "task-s5-ll" });
+		const llSetup = await pp.create({ verb: "vm_setup", args: { name: "lab-long", packages: ["tmux"] }, as_owner: "ops", key: "task-s5-lls" });
+		check("stage 5: a long-lived guest with the agent's account (vmh-agent) takes vm_exec and vm_setup (RHEL), waiting for Touch ID, not marked xo",
+			ll.status === "pending" && !(ll.resolved as any).xo && llSetup.status === "pending" && !/XEN ORCHESTRA/.test(ll.summary), `${ll.status} ${llSetup.status}`);
+		const s5bad = await Promise.all(["lab-gw", "lab-win", "lab-nobuild"].map((n, i) => tryP(() => pp.create({ verb: "vm_exec", args: { name: n, command: "id" }, as_owner: "ops", key: `task-s5-bad-${i}` }))));
+		check("stage 5: the gateway (infra) 403, a Windows guest 409 (stage 6), a guest without the agent's account 403", JSON.stringify(s5bad) === JSON.stringify(["403", "409", "403"]), JSON.stringify(s5bad));
+		const xe = await pp.create({ verb: "vm_exec", args: { name: "lab-xo", command: "systemctl status xo-server" }, as_owner: "ops", key: "task-s5-xo" });
+		check("stage 5: a change on Xen Orchestra is marked xo, its summary says so, and it waits for Touch ID",
+			xe.status === "pending" && (xe.resolved as any).xo === true && /XEN ORCHESTRA/.test(xe.summary), xe.summary);
+		await pp.approve(xe.id, signFor(xe.id));
+		fakeBackup = true;
+		const xeBusy = await tryP(() => pp.execute(xe.id));
+		fakeBackup = "throw";
+		const xeUnknown = await tryP(() => pp.execute(xe.id));
+		check("stage 5: an approved change on xo does not start while a backup runs, nor when that cannot be read (409; still approved, no job)",
+			xeBusy === "409" && xeUnknown === "409" && pp.get(xe.id).status === "approved" && !pp.get(xe.id).job, `${xeBusy} ${xeUnknown} ${pp.get(xe.id).status}`);
+		fakeBackup = false;
+		await pp.execute(xe.id);
+		const xeDone = await waitJob(xe.id);
+		check("stage 5: with no backup running it runs (owner-approved)", xeDone.status === "done", xeDone.status);
 		// Phase 10 stage 3: delegated windows (delegations.ts). Always Touch ID; one named conversation; never ops, triage,
 		// xo, a sandbox or a VM the agent did not build; inside an open window that conversation's set-ups and commands on
 		// the window's VMs run by policy; a closed window sends its unrun plans back to the owner.
@@ -2374,6 +2405,14 @@ async function selftest(): Promise<number> {
 			back.status === "pending" && !back.job && !(back.resolved as any).delegation && /WINDOW CLOSED/.test(back.summary), `${back.status}`);
 		const after = await pp.create({ verb: "vm_exec", args: { name: "lab-1", command: "id" }, as_owner: "dev-work", key: "task-dw-after" });
 		check("window: after revoking, the same conversation waits for Touch ID again", after.status === "pending");
+		{
+			// Stage 5: a window never approves a change on xo, even one that (wrongly) lists it: the create() branch skips xo.
+			const dl5 = createDelegations(pd);
+			dl5.add({ id: "w-s5xo01", plan: "p-x", conversation: "dev-xo", vms: [{ name: "lab-xo", uuid: "u-lxo" }], start: new Date().toISOString(), end: new Date(Date.now() + 3600_000).toISOString(), note: "", approved_by: "test", snapshots: [] });
+			const inXo = await pp.create({ verb: "vm_exec", args: { name: "lab-xo", command: "id" }, as_owner: "dev-xo", key: "task-s5-xowin" });
+			check("stage 5: a window that lists xo still does not approve a change there (waits for Touch ID)", inXo.status === "pending" && !(inXo.resolved as any).delegation, inXo.status);
+			dl5.end("w-s5xo01", "self-test");
+		}
 		// Phase 10 stage 4: the activity log. Run `after` (owner-approved) through the fake guest-op job and read its record.
 		await pp.approve(after.id, signFor(after.id));
 		await pp.execute(after.id);
