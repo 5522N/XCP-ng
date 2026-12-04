@@ -571,7 +571,9 @@ st=$($SSHG 'sudo cloud-init status --format json' 2>/dev/null | jq -r '.extended
 # offending section (e.g. the root password) was silently skipped. Gate on each effect itself.
 [[ $st == done ]] || die "cloud-init extended status '$st' (run 'sudo cloud-init schema --system --annotate')"
 $SSHG 'sudo cloud-init schema --system >/dev/null 2>&1' || die "cloud-init schema invalid"
-[[ "$($SSHG "sudo awk -F: '\$1==\"root\"{print substr(\$2,1,3)}' /etc/shadow")" == '$6$' ]] || die "root console password not set"
+# The EXACT hash from the seed (phase 11): a template clone already had a \$6\$ hash from the template's own build, so
+# "starts with \$6\$" no longer proved that cloud-init set this VM's console password.
+[[ "$($SSHG "sudo awk -F: '\$1==\"root\"{print \$2}' /etc/shadow")" == "$hash" ]] || die "root console password not set to this VM's own (Keychain $item)"
 [[ "$($SSHG 'systemctl is-active xe-linux-distribution')" == active ]] || die "guest agent not running"
 # F31: the first-boot upgrade must have finished (its marker is written only on success).
 $SSHG 'test -e /var/lib/vmh000-firstboot-upgrade.ok' || die "the first-boot package upgrade did not complete (see /var/log/cloud-init-output.log)"

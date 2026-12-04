@@ -107,18 +107,25 @@ print -r -- "$out" | sed 's/^/  dom0: /'
 last=${out##*$'\n'}
 [[ $last == OK* ]] || die "${last#FAIL }"
 if [[ $op == reset ]]; then
-  # Wait for the guest agent to report an address again (it was off after the revert).
+  # Back up when SSH answers on its LOCKED address with its RECORDED host key (phase 11, 2026-12-04): the strongest proof
+  # (only this VM's VIF can send from that address, and only the clean snapshot holds that key), and seconds after the
+  # guest is up, where XAPI's copy of the guest agent's report came 60-120 s later. Through agent-gw's jump user with
+  # the sandbox key, a throw-away known_hosts holding exactly the recorded key (the hostkey-ed25519 tag, put back above).
   uuid=${${last#OK reset }%% *}
-  for i in {1..30}; do
-    sleep 10
-    ip=$("${SSH[@]}" "xe vm-param-get uuid=$uuid param-name=networks 2>/dev/null" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
-    [[ -n $ip ]] && break
-  done
-  [[ -n ${ip:-} ]] || die "reverted and started, but no IPv4 from the guest agent after 5 min"
   lip=${last##* locked }
-  [[ $ip == $lip ]] || die "reverted and started, but the guest reports $ip, not its locked address $lip (it can send only from $lip)"
-  log "back up at $ip"
-  echo "SANDBOX_OK reset $vm $uuid $ip"
+  [[ $lip =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' ]] || die "unexpected locked address '$lip'"
+  hk=$("${SSH[@]}" "xe vm-param-get uuid=$uuid param-name=tags" | tr ',' '\n' | tr -d ' ' | sed -n 's/^hostkey-ed25519://p')
+  [[ $hk =~ '^AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$' ]] || die "reverted and started, but its recorded host key tag is missing or malformed"
+  kh=$(mktemp); print -r -- "$lip ssh-ed25519 $hk" > $kh
+  SK=~/.ssh/vmh000_sandbox_ed25519
+  G=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=$kh -o ConnectTimeout=8 -i $SK
+     -o "ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_vmh000 -o ConnectTimeout=8 -i $SK jump@$SITE_AGW" ops@$lip)
+  t=$SECONDS; up=0
+  while (( SECONDS - t < 300 )); do $G true 2>/dev/null && { up=1; break; }; sleep 3; done
+  \rm -f $kh
+  (( up )) || die "reverted and started, but no SSH on its locked address $lip with its recorded host key after 5 min"
+  log "back up at $lip (SSH with the recorded host key after $((SECONDS - t)) s)"
+  echo "SANDBOX_OK reset $vm $uuid $lip"
 else
   source $here/secrets.sh
   item=VMCONSOLE_${${vm:u}//-/_}

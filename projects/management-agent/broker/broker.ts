@@ -567,6 +567,17 @@ export function sandboxHostKey(tags: unknown): string | null {
 /** F17/F22 (2026-12-02): is every NIC of the VM locked in XCP-ng to exactly the address it reports (locking mode
  *  "locked", ipv4-allowed = [ip])? Only then can no sibling answer for that address or send under its MAC, so only
  *  then does the agent connect (and the guard's MAC attribution hold). A VM with no NIC, or no address, is not. */
+/** Phase 11: a sandbox's address. The guest agent's REPORT when there is one (and sandboxVifLocked then demands that it
+ *  equals the lock, as before); with no report yet, the address its single NIC is LOCKED to on dom0 (the only address
+ *  that NIC can send from, set before the VM ever ran). XAPI can show the report a minute or more after boot, and a harness
+ *  or the agent should not wait for it. Anything else (no NIC, several, unlocked, several addresses, a malformed one): null. */
+export function sandboxAddress(networks: unknown, reported: unknown): string | null {
+	if (typeof reported === "string" && reported.length > 0) return reported;
+	if (!Array.isArray(networks) || networks.length !== 1) return null;
+	const n: any = networks[0];
+	const a = n?.locking_mode === "locked" && Array.isArray(n?.ipv4_allowed) && n.ipv4_allowed.length === 1 ? String(n.ipv4_allowed[0]) : "";
+	return /^\d{1,3}(\.\d{1,3}){3}$/.test(a) ? a : null;
+}
 export function sandboxVifLocked(networks: unknown, ip: unknown): boolean {
 	return Array.isArray(networks) && networks.length > 0 && typeof ip === "string" && ip.length > 0
 		&& networks.every((n: any) => n?.locking_mode === "locked" && Array.isArray(n?.ipv4_allowed) && n.ipv4_allowed.length === 1 && n.ipv4_allowed[0] === ip);
@@ -599,13 +610,15 @@ async function sandboxes() {
 		const owner = v.tags.find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
 		const network = owner ? `agents-${owner}` : null, prefix = prefixOf(network);
 		const onHome = v.networks.length > 0 && v.networks.every((n: any) => n.network === network);
+		const addr = sandboxAddress(v.networks, v.ip);
 		return { name: v.name, uuid: v.uuid, owner, network, subnet: prefix ? `${prefix}0/24` : null,
-		ip_ok: Boolean(onHome && sandboxAddressOk(v.ip, prefix, SITE.sbxPrefix)),
+		ip_ok: Boolean(onHome && sandboxAddressOk(addr, prefix, SITE.sbxPrefix)),
 		// F17/F22 (2026-12-02): the NIC lock and the recorded host key; the agent refuses a sandbox without either.
-		vif_locked: sandboxVifLocked(v.networks, v.ip), host_key: sandboxHostKey(v.tags),
+		vif_locked: sandboxVifLocked(v.networks, addr), host_key: sandboxHostKey(v.tags),
 		// The other VMs on the owner network: all of them unable to send as another (ownerNetworkOpen above).
 		...((open) => ({ net_locked: open.length === 0, net_open: open }))(ownerNetworkOpen(everything, network, v.uuid)),
-		power_state: v.power_state, ip: v.ip,
+		// Phase 11: the address (the guest's report, or its VIF lock before the report arrives) and where it came from.
+		power_state: v.power_state, ip: addr, ip_source: v.ip ? "guest" : addr ? "lock" : null,
 		// Phase 11: lifetime, profile and template age from the build's tags; whether it trusts harness certificates
 		// (new-vm.sh tags sbx-ca when it wrote the CA trust); contained (the guard's tag).
 		...lifecycleFromTags(v.tags, Date.now()), ca_trusted: v.tags.includes("sbx-ca"), contained: v.tags.includes("contained"),
@@ -2690,6 +2703,16 @@ async function selftest(): Promise<number> {
 				!sandboxVifLocked([nic({ locking_mode: "unlocked" })], "10.99.0.150") && !sandboxVifLocked([nic({ locking_mode: "network_default" })], "10.99.0.150")
 				&& !sandboxVifLocked([nic({ ipv4_allowed: ["10.99.0.151"] })], "10.99.0.150") && !sandboxVifLocked([nic({ ipv4_allowed: ["10.99.0.150", "10.99.0.151"] })], "10.99.0.150")
 				&& !sandboxVifLocked([], "10.99.0.150") && !sandboxVifLocked([nic()], null) && !sandboxVifLocked([nic(), nic({ locking_mode: "unlocked" })], "10.99.0.150"));
+			// Phase 11: the address authority. Until the guest agent reports (XAPI can show it a minute or more after boot),
+			// a sandbox's address is its VIF lock (set on dom0 before it ever ran); a REPORTED address still wins, so a guest
+			// reporting another one stays refused (vif_locked false), exactly as before.
+			check("p11: no report yet: the address is the single locked one (source lock); a report wins; anything unclear: none",
+				sandboxAddress([nic()], null) === "10.99.0.150" && sandboxAddress([nic()], "") === "10.99.0.150" && sandboxAddress([nic()], "10.99.0.150") === "10.99.0.150"
+				&& sandboxAddress([nic()], "10.99.0.151") === "10.99.0.151" && !sandboxVifLocked([nic()], sandboxAddress([nic()], "10.99.0.151"))
+				&& sandboxVifLocked([nic()], sandboxAddress([nic()], null))
+				&& sandboxAddress([nic({ locking_mode: "unlocked" })], null) === null && sandboxAddress([nic({ ipv4_allowed: ["10.99.0.150", "10.99.0.151"] })], null) === null
+				&& sandboxAddress([nic(), nic({ device: 1 })], null) === null && sandboxAddress([], null) === null && sandboxAddress([nic({ ipv4_allowed: ["10.99.0.150; x"] })], null) === null
+				&& sandboxAddress("nope", null) === null);
 		}
 		logsweepSelftest(check);
 		{
