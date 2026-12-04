@@ -160,7 +160,7 @@ export function createMcp(d: Deps) {
 				const sname = String(a?.name ?? "");
 				if (!SBX_NAME.test(sname)) throw new RpcError(-32602, "name: 3-32 lower-case letters, digits or dashes, starting with a letter");
 				let args: Record<string, unknown>;
-				if (name === "sandbox_reset") args = { vm: sname };
+				if (name === "sandbox_reset") args = { name: sname };
 				else {
 					const profile = a?.profile === undefined ? "dev" : String(a.profile), distro = a?.distro === undefined ? "rocky10" : String(a.distro);
 					if (!["base", "dev", "harness"].includes(profile)) throw new RpcError(-32602, "profile: base, dev or harness");

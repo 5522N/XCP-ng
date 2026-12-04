@@ -469,7 +469,11 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const bad = await call("sandbox_create", { name: "sbx-x", profile: "dev;rm" });
 	check("p11 MCP: a profile that is not a plain name is refused before the broker", bad.error?.code === -32602 && seen.length === 1, JSON.stringify(bad));
 	await call("sandbox_reset", { name: "sbx-mine" });
-	check("p11 MCP: sandbox_reset becomes a plan (vm, owner claude-code)", seen[1]?.verb === "sandbox_reset" && seen[1]?.args.vm === "sbx-mine" && seen[1]?.owner === "claude-code", JSON.stringify(seen[1]));
+	// Contract (bug found by gate run 2): the MCP plan carries the SAME argument names as the agent's own sandbox_reset tool,
+	// which the broker's plans.ts accepts (it reads args.name; "vm" was refused with "a VM name is required").
+	const own = Object.keys((tool("ops", "sandbox_reset")?.parameters as any)?.properties ?? {});
+	check("p11 contract: MCP sandbox_reset sends exactly the agent tool's argument names", JSON.stringify(Object.keys(seen[1]?.args ?? {}).sort()) === JSON.stringify(own.sort()), `${Object.keys(seen[1]?.args ?? {})} vs ${own}`);
+	check("p11 MCP: sandbox_reset becomes a plan (name, owner claude-code)", seen[1]?.verb === "sandbox_reset" && seen[1]?.args.name === "sbx-mine" && seen[1]?.owner === "claude-code", JSON.stringify(seen[1]));
 }
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

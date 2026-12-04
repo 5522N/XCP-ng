@@ -180,8 +180,8 @@ async function main(): Promise<number> {
 		say(`ready: sbx ssh ${name}   (or: ssh -F ${CONFIG} sbx-${name})`);
 		return 0;
 	}
-	case "reset": { await plan("sandbox_reset", { vm: name0() }, Boolean(args.flags.wait)); return 0; }
-	case "destroy": { await plan("sandbox_destroy", { vm: name0() }, false); say("the owner approves a destroy with Touch ID in the console; nothing is deleted until then"); return 0; }
+	case "reset": { await plan("sandbox_reset", { name: name0() }, Boolean(args.flags.wait)); return 0; }
+	case "destroy": { await plan("sandbox_destroy", { name: name0() }, false); say("the owner approves a destroy with Touch ID in the console; nothing is deleted until then"); return 0; }
 	case "cert": { const st = await ensureCert(args.pos[0], Boolean(args.flags.force)); await writeSshFiles(st); console.log(`valid until ${st.valid_before}`); return 0; }
 	case "config": { const st = await ensureCert(args.pos[0]); console.log(await writeSshFiles(st)); return 0; }
 	case "ssh": {
