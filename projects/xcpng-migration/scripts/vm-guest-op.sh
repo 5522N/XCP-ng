@@ -228,8 +228,11 @@ else
     # account there (run-user), which can also become root: treat it as root, as the approval card says.
     [[ $cwd != *[[:space:]]* ]] || fail "cwd with spaces cannot go through the gate"
     [[ $as == root ]] && gv=run-root || gv=run-user
+    # "As ops" goes through the gate as the agent's own account, which cannot enter ops's home (mode 700): the default
+    # directory /home/ops then means the agent's own home (the gate's default). Seen live 2026-12-04: exit 126.
+    [[ $gv == run-user && $cwd == /home/ops ]] && cwd=
     log "payload sha256 $(print -r -- $cmd | shasum -a 256 | cut -d' ' -f1)"
-    out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G "$gv $planid $cwd" 2>&1); rc=$?
+    out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G "$gv $planid${cwd:+ $cwd}" 2>&1); rc=$?
   else
     out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G $remote 2>&1); rc=$?
   fi
