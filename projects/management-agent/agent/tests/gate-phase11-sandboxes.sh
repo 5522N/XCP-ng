@@ -25,8 +25,9 @@ SPAWN_BUDGET_S=${SPAWN_BUDGET_S:-180}
 SBX=(node $root/projects/management-agent/sbx/sbx.ts)
 GCTL=(zsh $root/projects/xcpng-migration/scripts/guard-ctl.sh)
 pass=0 fail=0
-ok()  { print -r -- "PASS $*"; (( pass++ )); }
-bad() { print -r -- "FAIL $*"; (( fail++ )); }
+# Both always return 0: `(( n++ ))` is false when n was 0, which sent the first PASS into the `||` branch (run 1).
+ok()  { print -r -- "PASS $*"; pass=$((pass + 1)); return 0; }
+bad() { print -r -- "FAIL $*"; fail=$((fail + 1)); return 0; }
 t0=$(date +%s)
 print -r -- "$(date +%T) gate 11: sandbox $name, profile $profile, owner $SBX_OWNER, fresh $fresh"
 
