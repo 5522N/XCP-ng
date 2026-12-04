@@ -270,13 +270,17 @@ export function createPlans(d: Deps) {
 			if (RESERVED_OWNERS.has(o)) throw new d.VerbError(403, `${o} is one of the agent's system conversations: it does no sandbox work`);
 			return o;
 		};
-		const vmOf = async (name: unknown, ...allowed: string[]) => {
+		// The Xen Orchestra VM ("xo") is refused by name for every verb except vm_setup / vm_exec (phase 10 stage 5, owner's
+		// decision 2026-12-03: changes inside xo through the agent's gate, always with Touch ID, never in a window, never
+		// during a backup). Power, patch and snapshot verbs on xo stay the owner's, by hand.
+		const vmOfInner = async (name: unknown, xoOk: boolean, allowed: string[]) => {
 			if (typeof name !== "string" || !name) throw bad("a VM name is required");
-			if (name === "xo") throw new d.VerbError(403, "the xo VM runs Xen Orchestra: only the owner changes it, by hand");
+			if (name === "xo" && !xoOk) throw new d.VerbError(403, "the xo VM runs Xen Orchestra: only the owner changes it, by hand (set-ups and commands inside it go through vm_setup / vm_exec with Touch ID)");
 			const vm = await d.vmByName(name);
 			if (allowed.length && !allowed.includes(vm.power_state)) throw new d.VerbError(409, `${name} is ${vm.power_state}; this needs ${allowed.join(" or ")}`);
 			return vm;
 		};
+		const vmOf = (name: unknown, ...allowed: string[]) => vmOfInner(name, false, allowed);
 		const num = (k: keyof typeof LIMITS) => {
 			const v = Number(a?.[k]);
 			if (!Number.isInteger(v) || v < LIMITS[k][0] || v > LIMITS[k][1]) throw bad(`${k} must be a whole number from ${LIMITS[k][0]} to ${LIMITS[k][1]}`);
@@ -417,7 +421,7 @@ export function createPlans(d: Deps) {
 				// Changes INSIDE an agent-built VM (guestops.ts; owner's decision 2026-12-03). Only a running VM tagged
 				// agent-built, not a sandbox (sandbox_exec is for those), not contained; never by policy (create() has no rule
 				// for these verbs, so they always wait for the owner's Touch ID).
-				const vm = notContained(await vmOf(a?.name, "Running"));
+				const vm = notContained(await vmOfInner(a?.name, true, ["Running"]));
 				const tags: string[] = vm.tags ?? [];
 				if (tags.includes("sandbox")) throw new d.VerbError(403, `${vm.name} is a sandbox: use sandbox_exec`);
 				// Stage 5: besides the VMs it built, the agent may change a long-lived guest once that guest has the agent's own

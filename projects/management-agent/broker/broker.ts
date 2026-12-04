@@ -2371,6 +2371,16 @@ async function selftest(): Promise<number> {
 		await pp.execute(xe.id);
 		const xeDone = await waitJob(xe.id);
 		check("stage 5: with no backup running it runs (owner-approved)", xeDone.status === "done", xeDone.status);
+		{
+			// The real Xen Orchestra VM is named "xo": vm_exec reaches it (by name) once it has the agent's account; every
+			// other verb on xo is still refused by name (2026-12-04: the name rule had blocked vm_exec too).
+			const xoVm = fakeVms.find((v) => v.name === "xo")!; const oldTags = xoVm.tags; xoVm.tags = ["vmh-agent"];
+			const byName = await pp.create({ verb: "vm_exec", args: { name: "xo", command: "id" }, as_owner: "ops", key: "task-s5-xoname" });
+			const other = await Promise.all(["vm_clean_reboot", "vm_start", "snapshot_create", "patch_vm"].map((v, i) => tryP(() => pp.create({ verb: v, args: v === "snapshot_create" ? { vm: "xo", name: "x" } : { name: "xo" }, key: `task-s5-xoverb-${i}` }))));
+			xoVm.tags = oldTags;
+			check("stage 5: vm_exec on the VM named xo (with the agent's account) waits for Touch ID marked xo; reboot, start, snapshot and patch on xo stay refused (403)",
+				byName.status === "pending" && (byName.resolved as any).xo === true && JSON.stringify(other) === JSON.stringify(["403", "403", "403", "403"]), `${byName.status} ${JSON.stringify(other)}`);
+		}
 		// Phase 10 stage 3: delegated windows (delegations.ts). Always Touch ID; one named conversation; never ops, triage,
 		// xo, a sandbox or a VM the agent did not build; inside an open window that conversation's set-ups and commands on
 		// the window's VMs run by policy; a closed window sends its unrun plans back to the owner.
