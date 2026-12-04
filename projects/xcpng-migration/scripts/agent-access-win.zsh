@@ -27,8 +27,12 @@ SSHO=(-o BatchMode=yes -o LogLevel=ERROR -o ConnectTimeout=10 -o StrictHostKeyCh
 A=(ssh $SSHO -i ~/.ssh/vmh000_xcpng_ed25519 Administrator@$ip 'powershell -NoProfile -NonInteractive -Command -')
 G=(ssh $SSHO -o IdentitiesOnly=yes -i $AKEY vmh-agent@$ip)
 # The key line: the forced command runs the gate; from= once the Mac's address is reserved (site.conf SITE_MAC_ADDR).
-opts='restrict,command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\vmh-agent\gate.ps1"'
-[[ -n ${SITE_MAC_ADDR:-} ]] && opts="restrict,from=\"$SITE_MAC_ADDR\",command=\"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\\ProgramData\\vmh-agent\\gate.ps1\""
+# sshd's DefaultShell here is Windows PowerShell, so sshd runs the forced command inside `powershell -c "…"`, and that
+# wrapper reports exit 1 for ANY failed native command (seen live 2026-12-04 16:49: the gate logged exit=7, ssh saw 1):
+# "; exit $LASTEXITCODE" hands the gate's own exit code through.
+fc='powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\vmh-agent\gate.ps1; exit $LASTEXITCODE'
+opts="restrict,command=\"$fc\""
+[[ -n ${SITE_MAC_ADDR:-} ]] && opts="restrict,from=\"$SITE_MAC_ADDR\",command=\"$fc\""
 pub=$(<$AKEY.pub); blob=${${(s: :)pub}[2]}
 [[ $blob =~ '^[A-Za-z0-9+/]{40,}={0,2}$' ]] || { print -r -- "AGENT_ACCESS_FAILED $vm: the agent key file is not an OpenSSH public key"; exit 1; }
 k64=$(print -rn -- "$opts $pub" | base64 | tr -d '\n'); b64=$(print -rn -- $blob | base64 | tr -d '\n'); g64=$(base64 < $GATE_PS | tr -d '\n')
@@ -69,7 +73,7 @@ if [[ $out != *AGENT_ACCOUNT_DONE* ]]; then
   # Did the edit happen? The task exists only if the steps reached it: then the file restores itself in 5 min.
   print -r -- "AGENT_ACCESS_FAILED $vm: the guest steps stopped (snapshot $snapid kept; if the keys file was already changed, the rollback task restores it within 5 min): ${${out//[[:cntrl:]]/?}[1,300]}"; exit 1
 fi
-print -r -- "$(date +%T) $vm: ${${(M)${(f)out}:#AGENT_ACCOUNT_DONE*}[1]}"
+dl=(${(M)${(f)out}:#AGENT_ACCOUNT_DONE*}); print -r -- "$(date +%T) $vm: ${dl[1]}"
 fail() { print -r -- "AGENT_ACCESS_FAILED $vm: $* (snapshot $snapid kept; the keys file RESTORES ITSELF within 5 min of the edit: the rollback task was not cancelled)"; exit 1; }
 
 # Proofs over NEW connections. a) the owner's Administrator route still works.

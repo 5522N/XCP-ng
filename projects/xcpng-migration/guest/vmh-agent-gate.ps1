@@ -2,7 +2,8 @@
 # the Linux twin is guest/vmh-agent-gate). Installed as C:\ProgramData\vmh-agent\gate.ps1 by scripts/agent-access.sh
 # (folder readable and writable by SYSTEM and Administrators only). The key's line in the shared
 # __PROGRAMDATA__/ssh/administrators_authorized_keys is
-#   restrict,command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\vmh-agent\gate.ps1" ssh-ed25519 …
+#   restrict,command="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\ProgramData\vmh-agent\gate.ps1; exit $LASTEXITCODE" ssh-ed25519 …
+# (sshd runs a forced command inside its DefaultShell, here powershell -c, which would turn every non-zero exit into 1)
 # so whatever the client asks for, sshd runs THIS script with the request in SSH_ORIGINAL_COMMAND. The only requests:
 #   run-root <ref> [<dir>]   run the PowerShell script on stdin in <dir> (default C:\ProgramData\vmh-agent\work)
 #   run-user <ref> [<dir>]   the same (on Windows the agent's account IS an administrator: there is no lesser user)
