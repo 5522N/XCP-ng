@@ -207,7 +207,18 @@ const LOG = [
 ];
 const mentions = (text, name) => new RegExp(`(^|[^A-Za-z0-9_-])${name.replace(/[-.]/g, "\\$&")}($|[^A-Za-z0-9_-])`).test(text);
 export function mockActivity(name) {
-	return { vm: name, plans: PLANS.filter((p) => p.vm === name).map(({ vm, ...p }) => p), log: LOG.filter((l) => mentions(l.text, name)), watch: WATCH_ITEMS.filter((w) => mentions(w.text, name)) };
+	// Phase 10 stage 4: two activity records (one in a window, one by Touch ID that failed) and the window. The window's
+	// command and output carry markup, which the console must show as text, never as elements.
+	const actions = [
+		{ at: iso(2), plan: "p-mockact0001", verb: "vm_exec", vm: name, uuid: "u-mock", status: "done", exit: 0, approval: { via: "policy", by: "delegation w-mock01", window: "w-mock01" },
+			asked_by: "dev-work", what: "as root in /root, limit 30 min:\ndnf -y install git <img src=x onerror=\"window.__xss=1\">", route: "gate", snapshot: "window", snapshot_deleted: null,
+			payload_sha256: ["ab".repeat(32)], output: "out: Complete!\nout: <b class=\"planted\">bold</b>", result: `VMEXEC_OK ${name}` },
+		{ at: iso(30), plan: "p-mockact0002", verb: "vm_setup", vm: name, uuid: "u-mock", status: "failed", exit: 1, approval: { via: "passkey", by: "owner passkey", window: null },
+			asked_by: "ops", what: `Set up ${name}: packages git, tmux`, route: "gate", snapshot: "00000000-0000-4000-8000-000000000001", snapshot_deleted: false,
+			payload_sha256: ["cd".repeat(32)], output: "guest: error: target not found: tmuxx", result: `VMSETUP_FAILED ${name}: the set-up stopped (exit 1) (snapshot kept)` },
+	];
+	const windows = [{ id: "w-mock01", plan: "p-mockwin001", conversation: "dev-work", start: iso(3), end: iso(1), ended: { at: iso(1), reason: "time up" }, note: "", approved_by: "owner passkey", snapshot: "00000000-0000-4000-8000-000000000002" }];
+	return { vm: name, uuid: "u-mock", plans: PLANS.filter((p) => p.vm === name).map(({ vm, ...p }) => p), log: LOG.filter((l) => mentions(l.text, name)), watch: WATCH_ITEMS.filter((w) => mentions(w.text, name)), actions, windows };
 }
 export function mockVm(name) {
 	const v = MOCK_VMS.find((x) => x.name === name);

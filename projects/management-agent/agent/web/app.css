@@ -310,6 +310,14 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .tl-head { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
 .tl-head .label { color: var(--muted); }
 .tl-item .md p { margin: 0; }
+/* Phase 10 stage 4: activity records (the command as approved, facts in mono, output folded away). */
+.tl-action::before { background: var(--ink); }
+.tl-window::before { border-style: dashed; }
+.act { display: grid; gap: 4px; }
+.act-what { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14em; overflow: auto; margin: 0; }
+.act-out pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20em; overflow: auto; }
+.act-bar { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; margin-bottom: var(--sp-3); }
+.hint.mono { font-family: var(--font-mono); overflow-wrap: anywhere; }
 @container insp (max-width: 520px) {
   .stat-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-2) var(--sp-4); }
   .perf-row { grid-template-columns: minmax(0, 1fr) auto auto; }

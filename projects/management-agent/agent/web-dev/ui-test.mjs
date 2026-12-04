@@ -133,6 +133,16 @@ await key("4"); await wait(700);
 check("performance section draws bars", (await ev(`document.querySelectorAll("#insp-body .perf-row").length`)) >= 5);
 await key("6"); await wait(700);
 check("activity section draws a timeline", (await ev(`document.querySelectorAll("#insp-body .tl-item").length`)) >= 3);
+// Phase 10 stage 4: activity records, the approver filter, and guest/agent text shown as text only.
+check("activity: action records and the window are drawn, with the approver and the payload hash",
+	(await ev(`document.querySelectorAll("#insp-body .tl-action").length`)) === 2 && (await ev(`document.querySelectorAll("#insp-body .tl-window").length`)) === 1
+	&& /window w-mock01/.test(await ev(`document.querySelector("#insp-body .tl-action").textContent`)) && /payload sha256 (ab){32}/.test(await ev(`document.querySelector("#insp-body").textContent`)));
+check("activity: markup in a command or the output stays text (no element, no script ran)",
+	(await ev(`!!document.querySelector("#insp-body img, #insp-body b.planted")`)) === false && (await ev(`window.__xss === undefined`)) === true);
+await ev(`(() => { const s = document.querySelector('#insp-body select[aria-label="approved by"]'); s.value = "owner"; s.dispatchEvent(new Event("change")); return true; })()`); await wait(100);
+check("activity: filtering by the owner's Touch ID keeps only that action",
+	(await ev(`document.querySelectorAll("#insp-body .tl-item").length`)) === 1 && /set up · owner \(touch id\) · exit 1/.test(await ev(`document.querySelector("#insp-body .tl-item").textContent`)));
+await ev(`(() => { const s = document.querySelector('#insp-body select[aria-label="approved by"]'); s.value = "all"; s.dispatchEvent(new Event("change")); return true; })()`);
 await key("5"); await wait(700);
 check("snapshots section lists snapshots", (await ev(`document.querySelectorAll("#insp-body tbody tr").length`)) >= 1);
 await ev(`document.querySelector('tr.vrow[data-vm="sbx-alpha-01"]').click(), true`); await wait(300); await key("2"); await wait(300);

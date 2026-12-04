@@ -24,6 +24,11 @@ vmname=${2:?vm name}; expect=${3:?vm uuid}; spec=${4:?spec file}; planid=${5:-by
 case $mode in setup) TOK=VMSETUP ;; exec) TOK=VMEXEC ;; *) print -r -- "unknown mode $mode"; exit 2 ;; esac
 log() { local m="$*"; print -r -- "$(date +%T) $vmname: ${m//[[:cntrl:]]/?}"; }
 die() { local m="$*"; print -r -- "${TOK}_FAILED $vmname: ${m//[[:cntrl:]]/?}"; exit 1; }
+# meta <line>: a fact about this run for the broker's activity log (phase 10 stage 4), written to the side file the broker
+# names in VMGOP_META (<plan>.meta, mode 600), NEVER read back from the job log: the job log also carries the guest's
+# output, which could imitate any line. Lines: "route gate|legacy", "snapshot <uuid>|window", "snapshot-deleted",
+# "snapshot-kept", "payload-sha256 <hex>". Without VMGOP_META (a run by hand) nothing is written.
+meta() { [[ -n ${VMGOP_META:-} ]] || return 0; (umask 077; print -r -- "$*" >> $VMGOP_META); }
 xo() { zsh $here/xo-api.sh "$@"; }
 [[ -r $spec ]] || die "spec file not readable"
 jq -e 'type == "object"' $spec >/dev/null 2>&1 || die "spec file is not a JSON object"
@@ -154,6 +159,8 @@ if [[ $mode == setup ]]; then
   gs+='echo GUEST_STEPS_DONE'
 fi
 
+meta "route $route"
+
 # VMGOP_DRYRUN=1 (by hand only; the broker never sets it): print what would run on the guest and stop here, after the
 # identity check and before any snapshot or change. It stores nothing in the Keychain and prints no password hash.
 if [[ ${VMGOP_DRYRUN:-} == 1 ]]; then
@@ -165,22 +172,22 @@ fi
 # Inside a delegated window (6th argument "no-snapshot", passed by the broker only for a plan the window approved) the
 # window's own snapshot, taken when it opened, is the undo for every action in it: none is taken per action.
 if [[ ${6:-} == no-snapshot ]]; then
-  snapid=; log "inside a delegated window: the window's snapshot covers this action"
+  snapid=; log "inside a delegated window: the window's snapshot covers this action"; meta "snapshot window"
   fail() { die "$* (inside a window: its snapshot is the undo)"; }
 else
   snapname="pre ${mode} ${planid} $(date +%F)"
   snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "$(jq -cn --arg n $snapname '{name_label: $n}')" |
            jq -r 'if type == "object" then .id else . end' | sed 's#.*/##')
   [[ $snapid =~ '^[0-9a-f-]{36}$' ]] || die "snapshot failed: nothing done"
-  log "snapshot '$snapname' $snapid"
-  fail() { die "$* (snapshot $snapid kept)"; }
+  log "snapshot '$snapname' $snapid"; meta "snapshot $snapid"
+  fail() { meta snapshot-kept; die "$* (snapshot $snapid kept)"; }
 fi
 
 if [[ $mode == setup ]]; then
   # One bash run on the guest; its output goes to this job's log, flattened line by line (guest text).
   # The payload's SHA-256, as the gate computes it on the guest (print adds one line feed: the gate hashes exactly that),
   # so the broker's activity log and the guest's journal can be matched.
-  log "payload sha256 $(print -r -- ${(F)gs} | shasum -a 256 | cut -d' ' -f1)"
+  psum=$(print -r -- ${(F)gs} | shasum -a 256 | cut -d' ' -f1); log "payload sha256 $psum"; meta "payload-sha256 $psum"
   if [[ $route == gate ]]; then out=$(print -r -- ${(F)gs} | perl -e 'alarm shift; exec @ARGV' 7200 $G "run-root $planid" 2>&1); rc=$?
   else out=$(print -r -- ${(F)gs} | perl -e 'alarm shift; exec @ARGV' 7200 $G 'sudo -n bash -s' 2>&1); rc=$?; fi
   for l in ${(f)out}; do log "guest: $l"; done
@@ -231,7 +238,7 @@ else
     # "As ops" goes through the gate as the agent's own account, which cannot enter ops's home (mode 700): the default
     # directory /home/ops then means the agent's own home (the gate's default). Seen live 2026-12-04: exit 126.
     [[ $gv == run-user && $cwd == /home/ops ]] && cwd=
-    log "payload sha256 $(print -r -- $cmd | shasum -a 256 | cut -d' ' -f1)"
+    psum=$(print -r -- $cmd | shasum -a 256 | cut -d' ' -f1); log "payload sha256 $psum"; meta "payload-sha256 $psum"
     out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G "$gv $planid${cwd:+ $cwd}" 2>&1); rc=$?
   else
     out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G $remote 2>&1); rc=$?
@@ -241,5 +248,5 @@ else
   (( rc == 0 )) || fail "the command exited $rc"
 fi
 
-[[ -z $snapid ]] || { xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && log "snapshot deleted" || log "WARNING: could not delete snapshot $snapid"; }
+[[ -z $snapid ]] || { xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && { log "snapshot deleted"; meta snapshot-deleted; } || { log "WARNING: could not delete snapshot $snapid"; meta snapshot-kept; }; }
 print -r -- "${TOK}_OK $vmname"

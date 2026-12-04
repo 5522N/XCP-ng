@@ -315,6 +315,7 @@ const mcp = createMcp({
 	approvals: approvalsList,
 	watch: watchFeed,
 	entries: entriesOf,
+	activity: (vm, n) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, `vms/${encodeURIComponent(vm)}/activity?n=${n}`),
 });
 
 // ---- Investigations (PHASE8.md 8a): every new alert in the Watch feed is investigated, unattended, in the "triage"

@@ -9,6 +9,7 @@
 //        node cli.ts ui        sign in to the web console (one-time code, opens the browser)
 //        node cli.ts watch [--items N]       standing duties' status and the newest reports (phase 4b)
 //        node cli.ts approvals             plans waiting for the owner, and recent decisions (phase 5)
+//        node cli.ts activity VM [--n N]   a VM's activity log: every change made on it, who approved it (phase 10)
 //        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in
 //                                          the web console; nothing on the command line can approve)
 // Env:   AGENT_URL (default http://localhost:8470)
@@ -85,6 +86,24 @@ export function formatApprovals(j: any): string[] {
 	const line = (p: any) => oneLine(`${p.id}  ${String(p.status).padEnd(11)} ${p.summary}${p.status === "pending" ? `  (expires ${p.expires})` : ""}`);
 	const lines = j.pending.length ? ["waiting for the owner:", ...j.pending.map(line)] : ["nothing waiting for the owner"];
 	if (j.recent.length) lines.push("recent:", ...j.recent.map(line));
+	return lines;
+}
+
+/** `activity`: one block per action, newest first (the broker's records; every field from the server goes through
+ *  oneLine, the guest's output through block lines, each escaped). Exported for tests. */
+export function formatActivity(j: any, withOutput = false): string[] {
+	const acts: any[] = Array.isArray(j?.actions) ? j.actions : [];
+	if (!acts.length) return [oneLine(`${j?.vm ?? "?"}: no recorded actions yet`)];
+	const lines: string[] = [];
+	for (const r of acts) {
+		const who = r.approval?.window ? `window ${r.approval.window}` : r.approval?.via === "passkey" ? "owner (Touch ID)" : String(r.approval?.via ?? "?");
+		lines.push(oneLine(`${r.at}  ${r.plan}  ${r.verb}  ${r.status}${r.exit === null || r.exit === undefined ? "" : ` (exit ${r.exit})`}  approved: ${who}${r.asked_by ? `  asked by: ${r.asked_by}` : ""}`));
+		for (const w of String(r.what ?? "").split("\n").slice(0, 20)) lines.push(oneLine(`    | ${w}`));
+		const facts = [r.route ? `route ${r.route}` : "", r.snapshot ? `snapshot ${r.snapshot}${r.snapshot_deleted === true ? " (deleted)" : r.snapshot === "window" ? "" : " (kept)"}` : "",
+			...(Array.isArray(r.payload_sha256) ? r.payload_sha256.map((h: string) => `sha256 ${h}`) : [])].filter(Boolean);
+		if (facts.length) lines.push(oneLine(`    ${facts.join("  ")}`));
+		if (withOutput && r.output) for (const o of String(r.output).split("\n").slice(-15)) lines.push(oneLine(`    > ${o}`));
+	}
 	return lines;
 }
 
@@ -170,11 +189,17 @@ async function main(args: string[]) {
 	} else if (cmd === "approvals") {
 		const j = await call("GET", "/api/approvals");
 		for (const line of formatApprovals(j)) out(line);
+	} else if (cmd === "activity") {
+		const n = Math.min(Number(count("--n", opt("n", "20"))), 200), withOut = args.includes("--output");
+		const vm = args.filter((x) => x !== "--output")[0] ?? "";
+		if (!vm || vm.length > 200 || vm.includes("/") || vm === "." || vm === "..") { err("usage: cli.ts activity VM [--n N] [--output]"); process.exit(2); }
+		const j = await call("GET", `/api/view/vm-activity?name=${encodeURIComponent(vm)}`);
+		for (const line of formatActivity({ ...j, actions: (j.actions ?? []).slice(0, n) }, withOut)) out(line);
 	} else if (cmd === "deny") {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
 		out(oneLine(`${j.plan.id}: ${j.plan.status} (${j.plan.summary})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | deny PLAN [reason]"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | deny PLAN [reason]"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

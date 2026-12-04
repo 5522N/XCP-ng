@@ -175,18 +175,52 @@ async function tabSnapshots(r) {
 		hint("The agent's own snapshots are deleted after 14 days by the autopilot. Ask the agent to take one (it waits for your Touch ID).")];
 }
 
-const VERB = { vm_contain: "emergency stop", vm_release: "release", vm_start: "start", vm_clean_shutdown: "shut down", vm_clean_reboot: "reboot", snapshot_create: "snapshot", patch_vm: "patch", vm_build: "build", sandbox_create: "create sandbox", sandbox_reset: "reset sandbox", sandbox_destroy: "destroy sandbox", sandbox_exec: "command in sandbox (owner-approved)", vm_setup: "set up", vm_exec: "command (owner-approved)" };
+const VERB = { vm_contain: "emergency stop", vm_release: "release", vm_start: "start", vm_clean_shutdown: "shut down", vm_clean_reboot: "reboot", snapshot_create: "snapshot", patch_vm: "patch", vm_build: "build", sandbox_create: "create sandbox", sandbox_reset: "reset sandbox", sandbox_destroy: "destroy sandbox", sandbox_exec: "command in sandbox (owner-approved)", vm_setup: "set up", vm_exec: "command", vm_delegate: "delegated window" };
+// Phase 10 stage 4: the activity log. `actions` are the broker's records (one per finished change, by VM uuid), `windows`
+// the delegated windows that covered the VM; plans that finished are shown through their action record, not twice.
+// Who approved, from FIELDS (never the text of `by`): a window id, else the via of the decision.
+const WHO = { all: "everyone", owner: "owner (touch id)", window: "delegated window", policy: "policy / autopilot" };
+let actFilter = "all";
+const whoOf = (a) => (a.approval?.window ? "window" : a.approval?.via === "passkey" ? "owner" : "policy");
+const whoText = (a) => (a.approval?.window ? `window ${a.approval.window}` : a.approval?.via === "passkey" ? "owner (touch id)" : a.approval?.via === "autopilot" ? "autopilot" : "policy");
+function actionBody(a) {
+	// Every field is set as TEXT: commands, results and output come from the agent and from inside the guest.
+	const facts = [a.asked_by ? `asked by ${a.asked_by}` : "", a.route ? `route ${a.route}` : "",
+		a.snapshot ? `snapshot ${a.snapshot === "window" ? "of the window" : a.snapshot}${a.snapshot_deleted === true ? " (deleted after success)" : a.snapshot === "window" ? "" : " (kept)"}` : "",
+		...(a.payload_sha256 ?? []).map((x) => `payload sha256 ${x}`)].filter(Boolean);
+	return h("div", { class: "act" },
+		h("pre", { class: "code act-what", text: a.what ?? "" }),
+		facts.length ? h("div", { class: "hint mono", text: facts.join(" · ") }) : null,
+		a.result ? h("div", { class: "hint", text: a.result }) : null,
+		a.output ? h("details", { class: "act-out" }, h("summary", { text: `output (last lines, scrubbed) · ${a.output.length} chars` }), h("pre", { class: "code", text: a.output })) : null);
+}
 async function tabActivity(r) {
 	const a = await view("vm-activity", nameQ(r.name));
-	// One timeline: plans (created), Watch-feed items (at), LOG.md entries (day + the HH:MM their title starts with).
+	const acted = new Set((a.actions ?? []).map((x) => x.plan));
+	// One timeline: actions (finished changes), windows, plans not yet finished (created), Watch-feed items (at), LOG.md entries.
 	const items = [
-		...(a.plans ?? []).map((p) => ({ at: p.created, kind: "plan", head: `plan · ${VERB[p.verb] ?? p.verb}`, tag: [p.status, p.status === "done" ? "" : p.status === "failed" || p.status === "interrupted" ? "bad" : "muted"], body: h("div", { text: `${p.summary}${p.finished ? ` (finished ${fmtDate(p.finished)})` : ""}` }) })),
-		...(a.watch ?? []).map((w) => ({ at: w.at, kind: "watch", head: `watch · ${w.duty}`, tag: [w.level, w.level === "alert" ? "bad" : "muted"], body: h("div", { text: w.text }) })),
-		...(a.log ?? []).map((l) => { const t = String(l.text).match(/^\*\*(\d\d:\d\d)/); return { at: `${l.day}T${t ? t[1] : "00:00"}`, kind: "log", head: "log", tag: null, body: h("div", { class: "md", html: md(l.text) }) }; }),
+		...(a.actions ?? []).map((x) => ({ at: x.at, kind: "action", who: whoOf(x), head: `${VERB[x.verb] ?? x.verb} · ${whoText(x)}${x.exit === null || x.exit === undefined ? "" : ` · exit ${x.exit}`}`,
+			tag: [x.status, x.status === "done" ? "" : "bad"], body: actionBody(x) })),
+		...(a.windows ?? []).map((w) => ({ at: w.start, kind: "window", who: "window", head: `window ${w.id} · conversation ${w.conversation}`,
+			tag: [w.ended ? "ended" : "open", w.ended ? "muted" : ""], body: h("div", { text: `${fmtDate(w.start)} to ${fmtDate(w.ended?.at ?? w.end)}${w.ended ? ` (${w.ended.reason})` : ""}${w.snapshot ? ` · snapshot ${w.snapshot}` : ""}${w.note ? ` · ${w.note}` : ""}` }) })),
+		...(a.plans ?? []).filter((p) => !acted.has(p.id)).map((p) => ({ at: p.created, kind: "plan", who: null, head: `plan · ${VERB[p.verb] ?? p.verb}`, tag: [p.status, p.status === "done" ? "" : p.status === "failed" || p.status === "interrupted" ? "bad" : "muted"], body: h("div", { text: `${p.summary}${p.finished ? ` (finished ${fmtDate(p.finished)})` : ""}` }) })),
+		...(a.watch ?? []).map((w) => ({ at: w.at, kind: "watch", who: null, head: `watch · ${w.duty}`, tag: [w.level, w.level === "alert" ? "bad" : "muted"], body: h("div", { text: w.text }) })),
+		...(a.log ?? []).map((l) => { const t = String(l.text).match(/^\*\*(\d\d:\d\d)/); return { at: `${l.day}T${t ? t[1] : "00:00"}`, kind: "log", who: null, head: "log", tag: null, body: h("div", { class: "md", html: md(l.text) }) }; }),
 	].sort((x, y) => String(y.at).localeCompare(String(x.at)));
-	if (!items.length) return [hint("No plans, Watch-feed items or log entries name this VM yet.")];
-	return [h("ol", { class: "timeline" }, items.map((i) => h("li", { class: `tl-item tl-${i.kind}` },
-		h("div", { class: "tl-head" }, h("span", { class: "label", text: `${fmtDate(i.at)} · ${i.head}` }), i.tag ? h("span", { class: `tag ${i.tag[1]}`, text: i.tag[0] }) : null), i.body)))];
+	if (!items.length) return [hint("No actions, plans, Watch-feed items or log entries name this VM yet.")];
+	const list = h("ol", { class: "timeline" });
+	const paint = () => {
+		// The filter keeps only actions and windows approved that way; "everyone" shows the whole timeline.
+		const shown = actFilter === "all" ? items : items.filter((i) => i.who === actFilter);
+		list.replaceChildren(...(shown.length ? shown.map((i) => h("li", { class: `tl-item tl-${i.kind}` },
+			h("div", { class: "tl-head" }, h("span", { class: "label", text: `${fmtDate(i.at)} · ${i.head}` }), i.tag ? h("span", { class: `tag ${i.tag[1]}`, text: i.tag[0] }) : null), i.body))
+			: [h("li", { class: "hint", text: "nothing approved this way" })]));
+	};
+	const sel = h("select", { class: "input sel", "aria-label": "approved by", onchange: (ev) => { actFilter = ev.target.value; paint(); } },
+		Object.entries(WHO).map(([k, text]) => h("option", { value: k, text })));
+	sel.value = actFilter; paint();
+	return [h("div", { class: "act-bar" }, h("span", { class: "section-label", text: `approved by` }), sel,
+		h("span", { class: "hint", text: `${(a.actions ?? []).length} recorded action(s) · the guest's own journal holds the same payload sha256 (tag vmh-agent)` })), list];
 }
 
 // ---- emergency STOP / RELEASE (phase 8c; moved here from the old VM dialog, logic unchanged) ------------------------

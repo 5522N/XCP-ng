@@ -15,7 +15,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { block, formatApprovals, formatEntries, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+import { block, formatActivity, formatApprovals, formatEntries, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -83,6 +83,16 @@ const appr = formatApprovals({
 	recent: [{ id: "p-klmnopqrst", status: "done", summary: "Reboot lab-b\r" }],
 });
 check("approvals: no control character, one line per plan plus two headers", controlsIn(appr.join("\n")) === 0 && appr.join("\n").split("\n").length === 4, JSON.stringify(appr));
+
+// Phase 10 stage 4: `activity` prints guest output only with --output, and every line is escaped.
+const actJ = { vm: "lab-a", actions: [{ at: "2026-12-04T01:00:00Z", plan: "p-abcdefghij", verb: "vm_exec", status: "done", exit: 0,
+	approval: { via: "policy", by: "delegation w-1", window: "w-1" }, asked_by: "dev-work", what: `as root in /root:\nsystemctl restart x${ESCS}`,
+	route: "gate", snapshot: "window", snapshot_deleted: null, payload_sha256: ["a".repeat(64)], output: `out: fine\n${FORGED}${ESCS}` }] };
+const act = formatActivity(actJ), actOut = formatActivity(actJ, true);
+check("activity: names the window as approver, shows the command and the hash, no control character, no output by default",
+	controlsIn(act.join("\n")) === 0 && /approved: window w-1/.test(act[0]) && act.some((l) => /systemctl restart x/.test(l)) && act.some((l) => /sha256 a{64}/.test(l)) && !act.some((l) => /out: fine/.test(l)), JSON.stringify(act));
+check("activity: --output adds the guest's lines, escaped", controlsIn(actOut.join("\n")) === 0 && actOut.some((l) => /> out: fine/.test(l)), JSON.stringify(actOut));
+check("activity: a VM with no records says so in one line", formatActivity({ vm: "lab-z", actions: [] }).length === 1);
 
 const reply = { model: "m\u009b\u007f", note: "x\u2028y\u001b", n: 3 };
 const shown = formatShow(reply);

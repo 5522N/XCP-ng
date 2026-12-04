@@ -16,11 +16,12 @@
 // vanished without an exit code as "interrupted". Plans and job logs live in STATE_DIR/plans/.
 import { spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, writeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { unattendedPatchRefusal } from "./autopilot.ts";
 import { checkSetup, describeSetup, EXEC_TIMEOUT_MIN, SETUP_DISTROS } from "./guestops.ts";
 import { WINDOW_MAX_VMS, WINDOW_MIN, type Delegations } from "./delegations.ts";
+import { parseGuestOpMeta, type Activity, type ActivityRecord } from "./activity.ts";
 
 export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
 export type Plan = {
@@ -32,6 +33,8 @@ export type Plan = {
 	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string };
 	lapsed?: string; // set when an approval was not used within RUN_WINDOW_MS (status becomes "expired")
 	// pidStart: the job process's start time as ps prints it (E033), so a pid reused after a restart is not the job.
+	// asked_by (phase 10 stage 4): the conversation that proposed the plan (the caller's as_owner), for the activity log.
+	asked_by?: string;
 	result?: unknown; job?: { pid: number; pidStart?: string; started: string; finished?: string; exit?: number; log: string; exitFile: string };
 };
 
@@ -58,6 +61,8 @@ type Deps = {
 	delegations?: Delegations;
 	/** The Xen Orchestra VM's address (site.conf): xo can never be put in a window. */
 	xoAddr?: string;
+	/** Phase 10 stage 4: the per-VM activity log (activity.ts). Without it no record is written. */
+	activity?: Activity;
 };
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
@@ -489,6 +494,7 @@ export function createPlans(d: Deps) {
 		const ttl = Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb: String(body.verb), args: body.args ?? {},
 			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
+		if (typeof body?.as_owner === "string" && OWNER_RE.test(body.as_owner)) p.asked_by = body.as_owner;
 		// Policy approval (S5): sandbox create inside the quota, and sandbox reset, need no Touch ID; since F16 (2026-12-02)
 		// only for the caller's own sandbox (`by` is the acting owner, `owner` the sandbox's).
 		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length) && !(resolved as any).contained && (resolved as any).by === (resolved as any).owner) {
@@ -756,7 +762,9 @@ export function createPlans(d: Deps) {
 					const fd = openSync(spec, "w", 0o600);
 					try { writeSync(fd, JSON.stringify(p.verb === "vm_setup" ? r.spec : { as: r.as, cwd: r.cwd, timeout_min: r.timeout_min, command: r.command })); fsyncSync(fd); } finally { closeSync(fd); }
 					// Inside a window the window's own snapshot (taken when it opened) covers the action: none per action.
-					startJob(p, "vm-guest-op.sh", [p.verb === "vm_setup" ? "setup" : "exec", r.vm, r.uuid, spec, p.id, ...(r.delegation ? ["no-snapshot"] : [])]); save(p); return p;
+					const meta = join(dir, `${p.id}.meta`);
+					if (existsSync(meta)) rmSync(meta, { force: true });
+					startJob(p, "vm-guest-op.sh", [p.verb === "vm_setup" ? "setup" : "exec", r.vm, r.uuid, spec, p.id, ...(r.delegation ? ["no-snapshot"] : [])], { VMGOP_META: meta }); save(p); return p;
 				}
 				case "vm_delegate": {
 					// Open the window: one snapshot per VM first (the undo for the whole window), then the record.
@@ -795,7 +803,7 @@ export function createPlans(d: Deps) {
 		} catch (e: any) {
 			p.status = "failed"; p.result = { error: d.scrub(String(e?.message ?? e)) };
 		} finally { inflight.delete(p.id); }
-		d.lockRelease(holder(p)); d.invalidate(); save(p);
+		d.lockRelease(holder(p)); d.invalidate(); save(p); record(p);
 		await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}.`);
 		return p;
 	}
@@ -845,11 +853,49 @@ export function createPlans(d: Deps) {
 					p.result = { last_line: scrubCut(tail, 300, "head", d.scrub) }; // cut BEFORE scrub (F05), edge dropped (REVIEW-2)
 				} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 				else continue;
-				d.lockRelease(holder(p)); d.invalidate(); save(p);
+				d.lockRelease(holder(p)); d.invalidate(); save(p); record(p);
 				await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. Exit ${j.exit ?? "none (process gone)"}; job log \`~/.local/share/vmh000-xcpng/plans/${p.id}.log\`.`);
 			} catch (e) { errors.push(e); }
 		}
 		if (errors.length) throw errors[0];
+	}
+	/** Phase 10 stage 4: append the finished plan to the activity log of each VM it acted on (activity.ts). Every free
+	 *  text is cut THEN scrubbed (F05); the guest-op facts come from the side file, never the job log. Never throws: a
+	 *  failed append is logged and the plan stays settled (the plan file is the fallback record). */
+	function record(p: Plan) {
+		if (!d.activity || !["done", "failed", "interrupted"].includes(p.status)) return;
+		try {
+			const r = p.resolved as any;
+			const targets: { name: string; uuid: string }[] = p.verb === "vm_delegate" && Array.isArray(r.vms) ? r.vms
+				: typeof r.uuid === "string" && typeof r.vm === "string" ? [{ name: r.vm, uuid: r.uuid }] : [];
+			if (!targets.length) return; // a plan with no VM yet (a build) or none at all (a backup job)
+			const cut = (t: unknown, n: number) => scrubCut(String(t ?? ""), n, "head", d.scrub);
+			let what = cut(p.summary, 2000);
+			if (p.verb === "vm_exec") what = `as ${r.as} in ${r.cwd}, limit ${r.timeout_min} min:\n${cut(r.command, 6000)}`;
+			let output = "", m = parseGuestOpMeta("");
+			if (p.job) {
+				if (existsSync(p.job.log)) {
+					const { text, whole } = readLogTail(p.job.log, JOB_VIEW_WINDOW);
+					const kept = text.trimEnd().split("\n").slice(-60);
+					output = scrubCut(kept.join("\n"), 4000, "tail", d.scrub, !whole);
+				}
+				const metaFile = join(dir, `${p.id}.meta`);
+				if ((p.verb === "vm_setup" || p.verb === "vm_exec") && existsSync(metaFile)) m = parseGuestOpMeta(readLogTail(metaFile, 8192).text);
+			}
+			const res: any = p.result;
+			const resultText = res && typeof res === "object" ? (typeof res.last_line === "string" ? res.last_line : typeof res.error === "string" ? res.error : res.window ? `window ${res.window} until ${res.until}` : null) : null;
+			for (const t of targets) {
+				const snap = p.verb === "vm_delegate" ? (res?.snapshots ?? []).find((s: any) => s?.vm === t.name)?.id ?? null : m.snapshot;
+				const rec: ActivityRecord = {
+					at: p.job?.finished ?? new Date().toISOString(), plan: p.id, verb: p.verb, vm: t.name, uuid: t.uuid, status: p.status,
+					exit: typeof p.job?.exit === "number" ? p.job.exit : null,
+					approval: { via: p.decision?.via ?? null, by: p.decision?.by ? cut(p.decision.by, 200) : null, window: typeof r.delegation === "string" ? r.delegation : null },
+					asked_by: p.asked_by ?? null, what, route: m.route, snapshot: snap, snapshot_deleted: m.snapshot_deleted,
+					payload_sha256: m.payload_sha256, output, result: resultText === null ? null : cut(resultText, 300),
+				};
+				d.activity.append(rec);
+			}
+		} catch (e: any) { console.error(`${new Date().toISOString()} plans: activity record for ${p.id} not written: ${d.scrub(String(e?.message ?? e)).slice(0, 200)}`); }
 	}
 	function jobView(id: string, lines = 40) {
 		const p = load(id);

@@ -20,6 +20,7 @@
 //
 // No npm dependencies: node:http, node:child_process, node:crypto only (Node 24+ runs this .ts directly).
 import { createDelegations } from "./delegations.ts";
+import { createActivity } from "./activity.ts";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -1020,7 +1021,9 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	// Static addresses for vm_build: the LAN prefix, and the addresses that are always taken (gateway, dom0, XO).
 	site: { lanPrefix: SITE.lanPrefix, reserved: [SITE.lanGw, SITE.dom0, SITE.xo] },
 	// Phase 10 stage 3: delegated windows, kept next to the plans (delegations.ts); xo can never be in one.
-	delegations: createDelegations(stateDir), xoAddr: SITE.xo });
+	delegations: createDelegations(stateDir), xoAddr: SITE.xo,
+	// Phase 10 stage 4: the per-VM activity log (activity.ts), STATE_DIR/activity/<uuid>.jsonl, append-only.
+	activity: createActivity(stateDir) });
 let plans: ReturnType<typeof createPlans> | undefined;
 // The live broker's window store (main() ends every open window at start: none survives a restart).
 let windows: ReturnType<typeof createDelegations> | undefined;
@@ -1180,13 +1183,20 @@ function inventoryDeps(stateDir: string) {
 	};
 }
 const INV = () => { if (!inventory) throw new VerbError(503, "the inventory is not available"); return inventory; };
-/** GET /v1/vms/<name>/activity: the VM's plans and the LOG.md entries naming it (inventory.ts activityFrom). */
-async function vmActivity(name: string) {
+/** GET /v1/vms/<name>/activity: the VM's plans and the LOG.md entries naming it (inventory.ts activityFrom), plus
+ *  (phase 10 stage 4) its activity log by uuid (`actions`, newest first, at most `n`, default 100) and the delegated
+ *  windows that covered it (`windows`, from the window history: opened, ended by time, revoke, restart or containment). */
+async function vmActivity(name: string, stateDir = STATE_DIR, n = 100) {
 	const vm = await vmByName(name);
 	const file = process.env.BROKER_LOG_FILE ?? join(PROJECT, "LOG.md");
 	const entries = existsSync(file) ? recentEntries(readFileSync(file, "utf8"), Number.MAX_SAFE_INTEGER) : [];
 	// Scrubbed and cut (cut-then-scrub, F05); line breaks kept: a LOG.md entry may span lines.
-	return activityFrom(vm.name, planRecords(), entries, (t, n, side) => scrubCut(t, n, side ?? "head"));
+	const base = activityFrom(vm.name, planRecords(), entries, (t, n, side) => scrubCut(t, n, side ?? "head"));
+	const actions = createActivity(stateDir).read(String(vm.uuid ?? ""), n);
+	const wins = createDelegations(stateDir).list().filter((w) => w.vms.some((v) => v.uuid === vm.uuid)).slice(0, 20)
+		.map((w) => ({ id: w.id, plan: w.plan, conversation: w.conversation, start: w.start, end: w.end, ended: w.ended ?? null,
+			note: scrubCut(w.note, 200, "head"), approved_by: scrubCut(w.approved_by, 200, "head"), snapshot: w.snapshots.find((s) => s.vm === vm.name)?.id ?? null }));
+	return { ...base, uuid: vm.uuid, actions, windows: wins };
 }
 /** The read-only script the guard's gateway fetch runs on agent-gw (bash -s), for events since `since` (epoch s;
  *  a number the guard keeps, never text from elsewhere). Three parts, all read-only:
@@ -1352,7 +1362,7 @@ const ROUTES: [RegExp, Route][] = [
 		if (!v) throw new VerbError(404, `no VM called ${name}`);
 		return v;
 	}],
-	[new RegExp(`^/v1/vms/${VM_NAME}/activity$`), (_q, m) => vmActivity(vmNameParam(m[1]))],
+	[new RegExp(`^/v1/vms/${VM_NAME}/activity$`), (q, m) => vmActivity(vmNameParam(m[1]), STATE_DIR, Math.min(500, Math.max(1, Number(q.get("n")) || 100)))],
 	[/^\/v1\/plans$/, (q) => P().list(q.get("status") ?? undefined)],
 	// Phase 10 stage 3: delegated windows, newest first (?open=1: only the open ones).
 	[/^\/v1\/delegations$/, (q) => (q.get("open") === "1" ? W().open() : W().list())],
@@ -2091,6 +2101,13 @@ async function selftest(): Promise<number> {
 		writeFileSync(join(pd, "scripts", "new-vm.sh"), 'print "building $2 ($1, $3 vCPU)"; sleep 1; print "NEWVM_OK $2 u-new 192.0.2.99 aa:bb VMCONSOLE_X"\n');
 		writeFileSync(join(pd, "scripts", "patch-linux.sh"), 'print "patching $1"; print "PATCH_FAILED $1: planted failure"; exit 1\n');
 		writeFileSync(join(pd, "scripts", "vm-contain.sh"), 'print "allow_xo=${VMC_ALLOW_XO:-0}"; print "CONTAIN_OK $1 $2 u-x paused"\n');
+		// Phase 10 stage 4: a fake guest-op job. Its facts go to the meta side file; its OUTPUT forges a payload line and a
+		// meta-looking line, which the activity record must ignore.
+		writeFileSync(join(pd, "scripts", "vm-guest-op.sh"), [
+			'print -r -- "route gate" >> $VMGOP_META', 'print -r -- "snapshot 11111111-2222-3333-4444-555555555555" >> $VMGOP_META',
+			`print -r -- "payload-sha256 ${"a".repeat(64)}" >> $VMGOP_META`, 'print -r -- snapshot-deleted >> $VMGOP_META',
+			`print -r -- "12:00:00 $2: out: payload sha256 ${"f".repeat(64)}"`, `print -r -- "payload-sha256 ${"e".repeat(64)}"`,
+			'print -r -- "VMEXEC_OK $2"', ""].join("\n"));
 		const fakeVms = [
 			{ name: "xo", uuid: "u-xo", power_state: "Running", ip: "192.0.2.8", tags: [], distro: "debian" },
 			{ name: "lab-1", uuid: "u-lab1", power_state: "Running", ip: "192.0.2.20", tags: ["agent-built"], distro: "rocky" },
@@ -2357,6 +2374,29 @@ async function selftest(): Promise<number> {
 			back.status === "pending" && !back.job && !(back.resolved as any).delegation && /WINDOW CLOSED/.test(back.summary), `${back.status}`);
 		const after = await pp.create({ verb: "vm_exec", args: { name: "lab-1", command: "id" }, as_owner: "dev-work", key: "task-dw-after" });
 		check("window: after revoking, the same conversation waits for Touch ID again", after.status === "pending");
+		// Phase 10 stage 4: the activity log. Run `after` (owner-approved) through the fake guest-op job and read its record.
+		await pp.approve(after.id, signFor(after.id));
+		await pp.execute(after.id);
+		const afterDone = await waitJob(after.id);
+		const acts = createActivity(pd).read("u-lab1");
+		const actRec = acts.find((x) => x.plan === after.id);
+		check("activity: a finished vm_exec is recorded under its VM's uuid with exit, approval (passkey), who asked and the command",
+			afterDone.status === "done" && !!actRec && actRec.status === "done" && actRec.exit === 0 && actRec.approval.via === "passkey" && actRec.approval.window === null
+			&& actRec.asked_by === "dev-work" && actRec.vm === "lab-1" && /as ops in \/home\/ops/.test(actRec.what) && /\nid$/.test(actRec.what), JSON.stringify(actRec ?? acts).slice(0, 400));
+		check("activity: route, snapshot and payload hash come from the job's side file, never from its output (forged lines ignored)",
+			!!actRec && actRec.route === "gate" && actRec.snapshot === "11111111-2222-3333-4444-555555555555" && actRec.snapshot_deleted === true
+			&& JSON.stringify(actRec.payload_sha256) === JSON.stringify(["a".repeat(64)]) && /out: payload sha256 f{64}/.test(actRec.output), JSON.stringify(actRec).slice(0, 400));
+		const dr = acts.find((x) => x.plan === dw.id);
+		check("activity: the delegation that opened a window is recorded on its VM (passkey)", !!dr && dr.verb === "vm_delegate" && dr.status === "done" && dr.approval.via === "passkey" && /window w-/.test(String(dr.result)));
+		check("activity: a plan that never ran (window closed, back to the owner) has no record", !acts.some((x) => x.plan === inWin.id));
+		{
+			const al = createActivity(pd);
+			al.append({ ...actRec!, output: "second copy" });
+			const again = al.read("u-lab1");
+			const badKey = (() => { try { al.append({ ...actRec!, uuid: "../evil" }); return false; } catch { return true; } })();
+			check("activity: a plan recorded twice is shown once (the later line); a VM key with a dot or slash is refused",
+				again.filter((x) => x.plan === after.id).length === 1 && again.find((x) => x.plan === after.id)?.output === "second copy" && badKey && al.read("../evil").length === 0);
+		}
 		const dl = createDelegations(pd);
 		dl.add({ id: "w-selftest01", plan: "p-x", conversation: "dev-work", vms: [{ name: "lab-1", uuid: "u-lab1" }], start: new Date().toISOString(), end: new Date(Date.now() + 3600_000).toISOString(), note: "", approved_by: "test", snapshots: [] });
 		check("window: no window survives a broker restart (endAll closes every open one)", dl.endAll("the broker restarted") === 1 && dl.open().length === 0);
