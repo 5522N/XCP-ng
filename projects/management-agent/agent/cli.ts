@@ -99,7 +99,7 @@ export function formatActivity(j: any, withOutput = false): string[] {
 		const who = r.approval?.window ? `window ${r.approval.window}` : r.approval?.via === "passkey" ? "owner (Touch ID)" : String(r.approval?.via ?? "?");
 		lines.push(oneLine(`${r.at}  ${r.plan}  ${r.verb}  ${r.status}${r.exit === null || r.exit === undefined ? "" : ` (exit ${r.exit})`}  approved: ${who}${r.asked_by ? `  asked by: ${r.asked_by}` : ""}`));
 		for (const w of String(r.what ?? "").split("\n").slice(0, 20)) lines.push(oneLine(`    | ${w}`));
-		const facts = [r.route ? `route ${r.route}` : "", r.snapshot ? `snapshot ${r.snapshot}${r.snapshot_deleted === true ? " (deleted)" : r.snapshot === "window" ? "" : " (kept)"}` : "",
+		const facts = [r.route ? `route ${r.route}` : "", r.snapshot ? `snapshot ${r.snapshot}${r.snapshot_deleted === true ? " (deleted)" : r.snapshot_deleted === false ? " (kept)" : ""}` : "",
 			...(Array.isArray(r.payload_sha256) ? r.payload_sha256.map((h: string) => `sha256 ${h}`) : [])].filter(Boolean);
 		if (facts.length) lines.push(oneLine(`    ${facts.join("  ")}`));
 		if (withOutput && r.output) for (const o of String(r.output).split("\n").slice(-15)) lines.push(oneLine(`    > ${o}`));

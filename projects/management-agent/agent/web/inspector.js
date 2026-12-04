@@ -186,7 +186,7 @@ const whoText = (a) => (a.approval?.window ? `window ${a.approval.window}` : a.a
 function actionBody(a) {
 	// Every field is set as TEXT: commands, results and output come from the agent and from inside the guest.
 	const facts = [a.asked_by ? `asked by ${a.asked_by}` : "", a.route ? `route ${a.route}` : "",
-		a.snapshot ? `snapshot ${a.snapshot === "window" ? "of the window" : a.snapshot}${a.snapshot_deleted === true ? " (deleted after success)" : a.snapshot === "window" ? "" : " (kept)"}` : "",
+		a.snapshot ? `snapshot ${a.snapshot === "window" ? "of the window" : a.snapshot}${a.snapshot_deleted === true ? " (deleted after success)" : a.snapshot_deleted === false ? " (kept)" : ""}` : "",
 		...(a.payload_sha256 ?? []).map((x) => `payload sha256 ${x}`)].filter(Boolean);
 	return h("div", { class: "act" },
 		h("pre", { class: "code act-what", text: a.what ?? "" }),
