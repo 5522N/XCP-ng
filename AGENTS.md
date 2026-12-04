@@ -73,6 +73,7 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
 | `agent/web/` | `node projects/management-agent/agent/web-dev/build-mockup.mjs <out.html>`, then `ui-test.mjs <out.html>`, `scene3d-test.mjs <out.html> <shots-dir>` and `scene3d-layout-test.mjs` |
 | `.githooks/` | `.githooks/pre-commit --selftest` |
 | `.claude/hooks/secret-guard.sh` | `bash .claude/hooks/secret-guard-test.sh` |
+| `guest/vmh-agent-gate.ps1` | `zsh projects/xcpng-migration/scripts/vmh-agent-gate-ps-test.sh` (needs `pwsh`) |
 | zsh, bash, TypeScript | parse every touched file with the real parser (`zsh -n`, `bash -n`, `module.stripTypeScriptTypes`); `node --check` does not parse TypeScript |
 
 Gates in `agent/tests/gate-*.sh` change real VMs: never run them without the owner's say-so.
