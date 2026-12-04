@@ -100,7 +100,7 @@ const WIN_CWD_RE = /^[A-Za-z]:\\[^\s"'*?<>|\u0000-\u001f\u007f]*$/;
  *  widths U+200B-200F, U+FEFF, …) and the Unicode line and paragraph separators. A command or cwd holding any is refused. */
 const EXEC_UNSHOWABLE = /[\u2028\u2029\p{Cf}]|(?![\n\t])\p{Cc}/u;
 export const execTextShowable = (t: string) => !EXEC_UNSHOWABLE.test(t);
-const OWNER_RE = /^[a-z][a-z0-9-]{0,30}$/;
+export const OWNER_RE = /^[a-z][a-z0-9-]{0,30}$/;
 // n3 (review of 2026-12-02): the agent's own system conversations are named "triage" and "watch". Neither may own or act
 // on sandboxes: "triage" reads every owner's sandboxes (without their guest text), so an owner of that name would see
 // the others'; "watch" runs the duties. Refused as as_owner for sandbox work and as a new sandbox's owner.

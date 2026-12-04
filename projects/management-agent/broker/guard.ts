@@ -494,7 +494,9 @@ export function hostRules(samples: HostSample[], th: GuardConfig["thresholds"], 
 export type GuardDeps = {
 	stateDir: string;
 	dom0: (script: string) => Promise<string>;           // bash on dom0, stdout
-	gwLog: (sinceSec: number) => Promise<string>;        // agent-gw: "ADDR|<iface>|<ip>" lines, then journalctl -k -o short-unix since
+	gwLog: (sinceSec: number) => Promise<string>;
+	/** Phase 11: called with each tick's NEW gateway events (each event once), for the sandbox egress counts. Optional. */
+	onGwEvents?: (events: GwEvent[]) => void;        // agent-gw: "ADDR|<iface>|<ip>" lines, then journalctl -k -o short-unix since
 	contain: (vm: string, reason: string) => Promise<{ ok: boolean; line: string }>; // scripts/vm-contain.sh pause
 	/** Legitimately busy. all: the monthly patch run or an XO backup runs (exempts only VMs positively known not to be
 	 *  sandboxes, F18); vms: the EXACT names of the operation lock holder's targets (a plan's VM, or with-ops-lock.sh
@@ -777,7 +779,10 @@ export function createGuard(d: GuardDeps) {
 				// whole seconds, so the lines of the cursor's own second come back on every tick.
 				const seenUpTo = st.gwLast ?? since * 1000;
 				let newest = seenUpTo;
-				for (const e of gw) { if (e.at > seenUpTo) { events.push(e); if (e.at > newest) newest = e.at; } }
+				const fresh: GwEvent[] = [];
+				for (const e of gw) { if (e.at > seenUpTo) { events.push(e); fresh.push(e); if (e.at > newest) newest = e.at; } }
+				// A failing consumer must never stop the guard's own work.
+				if (fresh.length && d.onGwEvents) { try { d.onGwEvents(fresh); } catch { /* ignored */ } }
 				if (newest > seenUpTo) { st.gwLast = newest; st.gwSince = Math.floor(newest / 1000); }
 			} catch (e) {
 				failed.push(`agent-gw: ${why(e)}`);

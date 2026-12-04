@@ -22,7 +22,7 @@
 import { createDelegations } from "./delegations.ts";
 import { createActivity } from "./activity.ts";
 import { createXoUpdates, FETCH_MAX_BYTES, xoUpdatesSelftest } from "./xoupdates.ts";
-import { execFile, spawnSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -34,8 +34,11 @@ import { fileURLToPath } from "node:url";
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
 export const BROKER_PHASE = 9;
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
-import { createPlans, QUOTA } from "./plans.ts";
-import { createGuard, parseGwLog } from "./guard.ts";
+import { ADMIN_OWNER, createPlans, OWNER_RE, QUOTA, RESERVED_OWNERS } from "./plans.ts";
+import { accessRecord, lastAccess, signCertificate, validateAccessBody } from "./sbxaccess.ts";
+import { EgressCounter, lifecycleFromTags, metricsFromStats, sandboxFindings, type TemplateInfo } from "./sbxmon.ts";
+import { sbxSelftest } from "./sbx-selftest.ts";
+import { createGuard, parseGwLog, type GwEvent } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
 import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, patchTriggerDue, remediationProblem, type KrVm } from "./autopilot.ts";
 import { patchLockHeld, psList } from "./patch-lock.ts";
@@ -603,10 +606,65 @@ async function sandboxes() {
 		// The other VMs on the owner network: all of them unable to send as another (ownerNetworkOpen above).
 		...((open) => ({ net_locked: open.length === 0, net_open: open }))(ownerNetworkOpen(everything, network, v.uuid)),
 		power_state: v.power_state, ip: v.ip,
+		// Phase 11: lifetime, profile and template age from the build's tags; whether it trusts harness certificates
+		// (new-vm.sh tags sbx-ca when it wrote the CA trust); contained (the guard's tag).
+		...lifecycleFromTags(v.tags, Date.now()), ca_trusted: v.tags.includes("sbx-ca"), contained: v.tags.includes("contained"),
 		os: v.distro ?? v.os, vcpus: v.vcpus ?? 0, memory_gib: v.memory_gib ?? 0,
 		disk_gib: GiB((vbds as any[]).filter((b) => b.VM === v.uuid && !b.is_cd_drive).reduce((n, b) => n + (size.get(b.VDI) ?? 0), 0)) };
 	});
 }
+// Phase 11 (PHASE11.md): monitoring and harness access for sandboxes (sbxmon.ts, sbxaccess.ts).
+/** agent-gw's logged connections per source address, fed by the guard's tick (guardDeps onGwEvents). */
+const egress = new EgressCounter();
+const SBX_ACCESS_FILE = join(STATE_DIR, "sbx-access.jsonl");
+const SBX_CA_PUB = join(homedir(), ".ssh/vmh000_sbx_ca.pub");
+/** Sandbox templates (sbx-template.sh), from XO: profile, distro and build time from their other-config. */
+async function sbxTemplates(): Promise<TemplateInfo[]> {
+	const t: any[] = await cached("sbx-templates", 60_000, () => xo("vm-templates?fields=uuid,name_label,other,tags&filter=tags:sbx-template"));
+	return t.filter((x) => x?.other?.["vmh000-sbx-template"] === "true").map((x) => ({ uuid: String(x.uuid), name: String(x.name_label ?? ""), profile: String(x.other["vmh000-sbx-profile"] ?? ""),
+		distro: String(x.other["vmh000-sbx-distro"] ?? ""), built: String(x.other["vmh000-sbx-built"] ?? "") })).filter((x) => /^[a-z][a-z0-9-]{1,30}$/.test(x.profile));
+}
+/** Every sandbox with its monitoring figures: dom0's stats (running ones, 15 s cache each), egress in the last hour by its
+ *  locked address, the last certificate issued for it; plus the templates and the duty's findings. */
+async function sandboxesDetail() {
+	const list = await sandboxes(), now = Date.now(), acc = lastAccess(SBX_ACCESS_FILE);
+	const detail = await Promise.all(list.map(async (s) => {
+		const stats = s.power_state === "Running" ? await cached(`sbx-stats-${s.uuid}`, 15_000, () => xo(`vms/${s.uuid}/stats?granularity=seconds`)).catch(() => null) : null;
+		const metrics = metricsFromStats(stats);
+		return { ...s, metrics, egress_1h: s.vif_locked ? egress.counts(s.ip, now) : null, last_access: acc[s.name]?.at ?? null, access_until: acc[s.name]?.valid_before ?? null };
+	}));
+	const templates = await sbxTemplates().catch(() => [] as TemplateInfo[]);
+	return { sandboxes: detail, templates: templates.map((t) => ({ ...t, age_days: Math.floor((now - Date.parse(t.built)) / 86_400_000) })), findings: sandboxFindings(detail, templates, now) };
+}
+/** POST /v1/sandboxes/<name>/access: a short-lived certificate for a harness's own key (sbxaccess.ts). The caller acts
+ *  for one owner (as_owner, as for plans); the administrator "ops" may ask for any owner's sandbox, and the certificate
+ *  is then for that sandbox's owner. Refused for a sandbox the agent itself would refuse (not locked, no recorded host
+ *  key, address outside its subnet, an unlocked neighbour), a contained one, and one built before phase 11 (no CA trust). */
+async function sandboxAccess(name: string, b: any) {
+	const me = String(b?.as_owner ?? "");
+	if (!OWNER_RE.test(me) || RESERVED_OWNERS.has(me)) throw new VerbError(403, "sandbox access needs as_owner: the owner (lower-case letters, digits, dashes) the caller acts for");
+	const s = (await sandboxes()).find((x) => x.name === name);
+	if (!s) throw new VerbError(404, `no sandbox called ${name} (only VMs tagged "sandbox")`);
+	if (s.owner !== me && me !== ADMIN_OWNER) throw new VerbError(403, `${name} belongs to ${s.owner}, not ${me}: a harness reaches only its own owner's sandboxes`);
+	const why = [!s.vif_locked && "its network interface is not locked", !s.host_key && "it has no recorded host key", !s.ip_ok && "its address is not inside its owner's subnet",
+		!s.net_locked && "another VM on its owner network is not locked", s.contained && "it is contained by the guard", !s.ca_trusted && "it was built before phase 11 and does not trust harness certificates (rebuild it)"].filter(Boolean);
+	if (why.length) throw new VerbError(409, `no access to ${name}: ${why.join("; ")}`);
+	let caPub = "";
+	try { caPub = readFileSync(SBX_CA_PUB, "utf8").trim(); } catch { throw new VerbError(503, "no sandbox CA yet (run scripts/sbx-ca.sh init)"); }
+	let req: { publicKey: string; ttlMin: number };
+	try { req = validateAccessBody(b, caPub); } catch (e) { throw new VerbError(400, (e as Error).message); }
+	const ca = await secretGet("SANDBOX_CA_KEY");
+	if (!ca) throw new VerbError(503, "the sandbox CA's private key is not in the Keychain (SANDBOX_CA_KEY; scripts/sbx-ca.sh init)");
+	const cert = await signCertificate(ca, { owner: s.owner!, sandbox: name, publicKey: req.publicKey, ttlMin: req.ttlMin, now: Date.now() });
+	let fingerprint = "";
+	try { fingerprint = execFileSync("ssh-keygen", ["-lf", "-"], { input: `${req.publicKey}\n`, encoding: "utf8", timeout: 5_000 }).split(" ")[1] ?? ""; } catch {}
+	accessRecord(SBX_ACCESS_FILE, { at: new Date().toISOString(), owner: s.owner!, sandbox: name, key_id: cert.key_id, valid_before: cert.valid_before, fingerprint });
+	// agent-gw's host key as pinned on this Mac (the jump hop), so the harness checks it strictly too.
+	let jumpKey: string | null = null;
+	try { jumpKey = execFileSync("ssh-keygen", ["-F", SITE.agw, "-f", join(homedir(), ".ssh/known_hosts_vmh000")], { encoding: "utf8", timeout: 5_000 }).split("\n").find((l) => / ssh-ed25519 /.test(l))?.split(" ").slice(1, 3).join(" ") ?? null; } catch {}
+	return { ...cert, sandbox: { name, owner: s.owner, ip: s.ip, user: "ops", host_key: s.host_key }, jump: { host: SITE.agw, user: "jump", host_key: jumpKey } };
+}
+
 /** Phase 8a: a VM's recent rates from XO stats (seconds granularity: the last ~10 min), summarised per metric as
  *  the average of the last minute and the peak of the window. */
 async function vmStats(name: string) {
@@ -1302,6 +1360,8 @@ export const GW_LOG_LIMIT: { perSec: number; kinds: ("lan-drop" | "in-drop" | "m
 function guardDeps() {
 	return {
 		stateDir: STATE_DIR,
+		// Phase 11: every new agent-gw event, once, for the per-sandbox egress counts (sbxmon.ts EgressCounter).
+		onGwEvents: (events: GwEvent[]) => egress.add(events, Date.now()),
 		dom0: async (script: string) => { const r = await run("/usr/bin/ssh", SSH_DOM0, { input: script, timeoutMs: 25_000 }); if (r.code !== 0 && !r.out) throw new Error(`dom0: ${r.err.trim().slice(0, 200)}`); return r.out; },
 		// `since` is a number the guard keeps (never text from elsewhere), so it is safe inside the script.
 		gwLog: async (since: number) => {
@@ -1349,6 +1409,8 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 		return { ok: await notifyMac(title, text) };
 	}],
 	[/^\/v1\/plans$/, (b) => P().create(b)],
+	// Phase 11: a short-lived per-owner certificate for a harness's own key (sandboxAccess; no Touch ID, owner's D11-2).
+	[new RegExp(`^/v1/sandboxes/${VM_NAME}/access$`), (b, m) => sandboxAccess(vmNameParam(m[1]), b)],
 	[new RegExp(`^/v1/plans/${PLAN}/approve-options$`), (_b, m) => P().approveOptions(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/approve$`), (b, m) => P().approve(m[1], b?.assertion)],
 	// pending_only (H19): deny only while pending; an approved plan is left approved. Strictly the JSON value true.
@@ -1387,7 +1449,9 @@ const ROUTES: [RegExp, Route][] = [
 		const list = await sandboxes();
 		const use = (l: typeof list) => ({ vcpus: l.reduce((n, s) => n + s.vcpus, 0), memory_gib: l.reduce((n, s) => n + s.memory_gib, 0), disk_gib: Math.round(l.reduce((n, s) => n + s.disk_gib, 0)) });
 		const owners = [...new Set(list.map((s) => s.owner ?? "none"))];
-		return { quota: QUOTA, use: { total: use(list), by_owner: Object.fromEntries(owners.map((o) => [o, use(list.filter((s) => (s.owner ?? "none") === o))])) }, sandboxes: list };
+		// Phase 11: each sandbox with its monitoring figures, the templates and the duty's findings (sandboxesDetail).
+		const det = await sandboxesDetail();
+		return { quota: QUOTA, use: { total: use(list), by_owner: Object.fromEntries(owners.map((o) => [o, use(list.filter((s) => (s.owner ?? "none") === o))])) }, ...det };
 	}],
 	[new RegExp(`^/v1/sandboxes/${VM_NAME}$`), async (_q, m) => {
 		const name = vmNameParam(m[1]);
@@ -1893,6 +1957,8 @@ async function selftest(): Promise<number> {
 	await inventorySelftest(check, { failedVms: failedVmsFromPatchLog, resultAt: patchResultAt, retriedOk: patchRetriedOk }, remediationProblem);
 	// Phase 11: sandbox profiles (sbxprofiles-selftest.ts: the tracked profiles file, inheritance, install and check scripts).
 	sbxProfilesSelftest(check, join(PROJECT, "scripts"));
+	// Phase 11: harness certificates and sandbox monitoring (sbx-selftest.ts).
+	await sbxSelftest(check);
 	{
 		// Housekeeping: the xo-updates module's own checks, then the attachment to the xo VM's inventory entry.
 		const xd = join(dir, "xo-updates"); mkdirSync(xd, { recursive: true });

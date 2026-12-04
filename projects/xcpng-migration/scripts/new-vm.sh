@@ -450,6 +450,7 @@ if (( sandbox )); then
   [[ -n $profile ]] && ptags+=("profile:$profile")
   [[ -n $tbuilt ]] && ptags+=("tpl-built:$tbuilt")
   [[ -n $expires ]] && ptags+=("expires:$expires")
+  [[ -n ${capub:-} ]] && ptags+=("sbx-ca")   # it trusts harness certificates (the broker's access route needs this)
   for t in $ptags; do $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=$t" || die "tag $t"; done
 fi
 # The host key's public half, recorded with the VM (F17): the broker reports it and the agent pins it (sandboxes).
