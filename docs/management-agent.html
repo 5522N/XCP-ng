@@ -455,9 +455,10 @@ dialog.lightbox .window-bar button{all:unset;cursor:pointer;color:var(--ink);fon
     <a class="nav-item" href="#durable"><span class="kbd">[4]</span> pi-durable</a>
     <a class="nav-item" href="#security"><span class="kbd">[5]</span> security</a>
     <a class="nav-item" href="#automation"><span class="kbd">[6]</span> automation</a>
-    <a class="nav-item" href="#console"><span class="kbd">[7]</span> console</a>
-    <a class="nav-item" href="#floorplan"><span class="kbd">[8]</span> floorplan</a>
-    <a class="nav-item" href="#limits"><span class="kbd">[9]</span> limits</a>
+    <a class="nav-item" href="#inside"><span class="kbd">[7]</span> inside</a>
+    <a class="nav-item" href="#console"><span class="kbd">[8]</span> console</a>
+    <a class="nav-item" href="#floorplan"><span class="kbd">[9]</span> floorplan</a>
+    <a class="nav-item" href="#limits"><span class="kbd">[10]</span> limits</a>
   </nav>
   <button class="btn ghost icon" id="theme-toggle" aria-label="Toggle light and dark theme" title="Toggle theme [T]">◐</button>
 </header>
@@ -541,12 +542,12 @@ document.addEventListener("DOMContentLoaded", () => {
     </figure>
   </div>
   <dl class="meta-band">
-    <div class="meta-row"><dt>status</dt><dd>phases 2–9 live</dd></div>
-    <div class="meta-row"><dt>as of</dt><dd>2026.12.03</dd></div>
+    <div class="meta-row"><dt>status</dt><dd>phases 2–10 live</dd></div>
+    <div class="meta-row"><dt>as of</dt><dd>2026.12.04</dd></div>
     <div class="meta-row"><dt>model</dt><dd>qwen3.8 27b (mlx), set in model.conf</dd></div>
     <div class="meta-row"><dt>runtime</dt><dd>docker · launchd</dd></div>
-    <div class="meta-row"><dt>framework</dt><dd>pi-durable 1.7.0</dd></div>
-    <div class="meta-row"><dt>broker self-test</dt><dd>579 checks pass</dd></div>
+    <div class="meta-row"><dt>framework</dt><dd>pi-durable 1.8.0</dd></div>
+    <div class="meta-row"><dt>broker self-test</dt><dd>626 checks pass</dd></div>
   </dl>
 </section>
 
@@ -1046,10 +1047,75 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
   </div>
 </section>
 
-<!-- ================= 7 CONSOLE ================= -->
+<!-- ================= 7 INSIDE THE VMS (phase 10) ================= -->
+<section class="chapter" id="inside" aria-labelledby="h-inside">
+  <div class="chapter-head">
+    <div class="section-label">07 · inside the VMs</div>
+    <h2 class="display-md" id="h-inside">Two doors per VM: the owner's, and a logged one for the agent</h2>
+    <p class="body-lg ink-2" style="max-width:72ch">Since phase 10 (2026.12.04) the agent can change the inside of every VM it is allowed into, on the owner's behalf, and every change leaves the same fingerprint in two places: the broker's record on the Mac and the guest's own log. The owner has a personal sudo account on every VM; the agent has a separate account that can only run what a forced command lets through.</p>
+  </div>
+  <div class="two">
+    <div class="stack">
+      <div class="section-label">the gate · the agent's key runs one program, never a shell</div>
+      <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ requests ]</span><span></span></div>
+        <div class="window-body flush">
+          <table class="table">
+            <thead><tr><th>guest</th><th>forced command</th><th>logged to</th></tr></thead>
+            <tbody>
+              <tr><td class="mono">linux</td><td><code>vmh-agent-gate</code>: <code>run-root</code> / <code>run-user &lt;ref&gt; [dir]</code>, a bash script on stdin</td><td>the journal, tag <code>vmh-agent</code></td></tr>
+              <tr><td class="mono">windows</td><td><code>gate.ps1</code>: the same two verbs, a PowerShell script on stdin</td><td>Application event log, source <code>vmh-agent</code>, events 1000–1003</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <ul class="list">
+        <li><span><b>Read whole, hash, then run.</b> The gate reads all of stdin first (1 MiB cap), logs its SHA-256, size, the plan id and the client address, then runs it with an empty stdin, so no line of the script can swallow the lines after it.</span></li>
+        <li><span><b>Anything else is refused.</b> A request that is not one of the two verbs is logged as a refusal and exits 126; the key carries <code>restrict</code>, so no port forwarding, agent forwarding or terminal.</span></li>
+        <li><span><b>Tamper-evident, not tamper-proof.</b> The account can become root (Linux) or is an administrator (Windows), so a script could clear the guest's log afterwards. The broker's own record on the Mac is the copy the guest cannot reach.</span></li>
+      </ul>
+    </div>
+    <div class="stack">
+      <div class="section-label">who may change what</div>
+      <div class="window"><div class="window-bar"><span>[&gt;_]</span><span>[ scope ]</span><span></span></div>
+        <div class="window-body flush">
+          <table class="table">
+            <thead><tr><th>VM</th><th>vm_setup</th><th>vm_exec</th><th>window</th></tr></thead>
+            <tbody>
+              <tr><td>agent-built (Rocky, Arch)</td><td class="mono">yes</td><td class="mono">yes</td><td class="mono">yes</td></tr>
+              <tr><td>long-lived Linux guest</td><td class="mono">yes</td><td class="mono">yes</td><td class="mono">no</td></tr>
+              <tr><td>Xen Orchestra</td><td class="mono">yes</td><td class="mono">yes</td><td class="mono">never</td></tr>
+              <tr><td>Windows guest</td><td class="mono">no</td><td class="mono">PowerShell</td><td class="mono">no</td></tr>
+              <tr><td>sandbox, gateway</td><td class="mono">no</td><td class="mono">no</td><td class="mono">no</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <ul class="list">
+        <li><span><b>Touch ID, or a window.</b> Each change waits for the owner's passkey, unless the owner has opened a <i>delegated window</i> (default 2 h, at most 8 h) for one named conversation on named agent-built VMs; each VM is snapshotted when the window opens, and the owner can revoke it at any time.</span></li>
+        <li><span><b>Xen Orchestra is special.</b> Always Touch ID, never in a window, refused while a backup runs (or when that cannot be read), snapshotted through dom0, and it must answer again within five minutes.</span></li>
+        <li><span><b>Azure Arc must stay connected.</b> On the guests that feed Sentinel the run fails, with the snapshot kept, if the agent was Connected before and is not after.</span></li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="two" style="margin-top:var(--sp-7)">
+    <div class="prose">
+      <div class="section-label" style="margin-bottom:var(--sp-3)">the activity log · one record per change, per VM</div>
+      <p>Every plan that touches a VM leaves a record keyed by the VM's uuid: who asked (the conversation), who approved it (the owner by Touch ID, a window, or policy), the route (gate or legacy), the snapshot and whether it was deleted, the payload's hash and the tail of its output. The facts come from a side file the job script writes, never from the job's log, which also carries guest output that could imitate any line. The console's Activity tab, the CLI (<code>activity VM</code>) and the MCP tool (output withheld, length only) read it.</p>
+      <p>Proven live on 2026.12.04: on an Arch VM, the RHEL guest, Xen Orchestra and the Windows guest, the hash in the broker's record equalled the hash in the guest's own log for the same plan.</p>
+    </div>
+    <div class="prose">
+      <div class="section-label" style="margin-bottom:var(--sp-3)">windows · a shared keys file and a dead-man switch</div>
+      <p>On Windows every administrator's key sits in one shared file, so a bad edit could lock out the owner's own route. The install backs the file up byte for byte, then schedules a task, as SYSTEM, that writes the backup back five minutes later. Only after the Mac has proved over fresh connections that the owner's login still works, the gate answers and logs the right hash, an exit code comes back intact and a stray request is refused, is the task cancelled, and both routes are proved once more.</p>
+      <p>The switch earned its place on the first day: the second install attempt failed one of those proofs (Windows' SSH server wraps a forced command in PowerShell, which turned exit code 7 into 1), and the keys file restored itself on schedule without anyone at the console.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ================= 8 CONSOLE ================= -->
 <section class="chapter" id="console" aria-labelledby="h-console">
   <div class="chapter-head">
-    <div class="section-label">07 · the console</div>
+    <div class="section-label">08 · the console</div>
     <h2 class="display-md" id="h-console">Chat on the left, the truth on the right</h2>
     <p class="body-lg ink-2" style="max-width:72ch">The web console is served by the agent on the Mac's loopback interface. Sign-in is a one-time code from the command line; changes need the passkey. Since phase 9 (2026.12.01) the right-hand side opens on a fleet table with an inspector per VM, beside a network map and a 3D view of the whole environment, all drawn from the broker's reads, not from the model's answers. Most captures below run the real console code on placeholder data; the approval and backups views are real, with addresses masked.</p>
   </div>
@@ -1064,10 +1130,10 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
   </div>
 </section>
 
-<!-- ================= 8 FLOORPLAN ================= -->
+<!-- ================= 9 FLOORPLAN ================= -->
 <section class="chapter" id="floorplan" aria-labelledby="h-fp">
   <div class="chapter-head">
-    <div class="section-label">08 · floorplan</div>
+    <div class="section-label">09 · floorplan</div>
     <h2 class="display-md" id="h-fp">The code base as a map</h2>
     <p class="body-lg ink-2" style="max-width:72ch">Floorplan is a generated, interactive map of the repository: every subsystem and module with a one-line description, joined by its imports and calls, with guided flows. About 96 files and 8.5 k lines across the console, the agent, the broker and the server toolkit. The map itself stays on the Mac; these are captures of it.</p>
     <p class="row" style="margin-top:var(--sp-2)"><a class="btn" href="../blueprints/vmh000-home-lab-and-its-management-agent-map.html">open the full interactive map ↗</a><span class="kbd-hint">the exported Floorplan map in blueprints/, addresses masked; works offline</span></p>
@@ -1081,10 +1147,10 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
   </figure>
 </section>
 
-<!-- ================= 9 LIMITS ================= -->
+<!-- ================= 10 LIMITS ================= -->
 <section class="chapter" id="limits" aria-labelledby="h-limits">
   <div class="chapter-head">
-    <div class="section-label">09 · honest limits</div>
+    <div class="section-label">10 · honest limits</div>
     <h2 class="display-md" id="h-limits">What it does not do, and what is not yet proven</h2>
   </div>
   <div class="two">
@@ -1096,7 +1162,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
       <li><span><b>Accepted residuals.</b> The model runner's random ports are reachable from containers, and Docker Desktop's proxy reaches every service on the Mac's loopback. Sandboxes still upgrade from repository metadata frozen at the download site.</span></li>
     </ul>
     <ul class="list">
-      <li><span><b>Set, not tested:</b> vm_setup and vm_exec end to end with Touch ID (added 2026.12.03; the job script itself ran live), and their Rocky branch; a build or patch job surviving a broker restart under launchd; the Windows patch reboot branch; sandbox destroy through the agent (the script itself has run); the autopilot's patch retry; the first cross-owner Touch ID request. The first real monthly run is on 2026.12.09.</span></li>
+      <li><span><b>Set, not tested:</b> a build or patch job surviving a broker restart under launchd; the Windows patch reboot branch; sandbox destroy through the agent (the script itself has run); the autopilot's patch retry; the first cross-owner Touch ID request. The first real monthly run is on 2026.12.09.</span></li>
       <li><span><b>Thresholds are starting values.</b> Only G1 met real traffic; G2–G5 act only after a clean observe period that includes patch day (from 2026.12.12).</span></li>
       <li><span><b>Backups are on the same array.</b> Nightly XO backups guard against mistakes and bad patches, not against losing the host, until the NAS arrives.</span></li>
       <li><span><b>The model is local and modest.</b> The first model, a 35B mixture-of-experts, passed 19 of 20 scripted bake-off tasks, and the current 27B model passed 20 of 20 in one run; it reports inferences as facts at times. That is acceptable only because it holds no authority.</span></li>
