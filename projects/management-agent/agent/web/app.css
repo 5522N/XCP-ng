@@ -28,6 +28,18 @@ body.console { height: 100vh; display: grid; overflow: hidden;
 .conv-list button.active { background: var(--ink); color: var(--on-ink); }
 .conv-list .n { color: var(--muted); }
 .conv-list button.active .n { color: inherit; opacity: .7; }
+/* Archiving: each row may carry a tick box in select mode; the tools row holds select / archive / restore / done. */
+.conv-row { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
+.conv-row > button { flex: 1; min-width: 0; }
+.conv-row > input[type=checkbox] { flex: none; margin: 0 0 0 var(--sp-2); accent-color: var(--accent); }
+.conv-tools { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-1); margin-top: var(--sp-2); }
+.conv-tools .btn { height: 26px; padding: 0 var(--sp-2); }
+.conv-tools .btn[disabled] { opacity: .45; cursor: default; }
+.conv-tools .hint { flex-basis: 100%; min-height: 0; }
+.conv-tools .hint:empty { display: none; }
+.conv-archived { margin-top: var(--sp-2); }
+.conv-archived > summary { cursor: pointer; font-family: var(--font-mono); text-transform: uppercase; letter-spacing: .04em; padding: var(--sp-1) 0; }
+.conv-archived .conv-list button { color: var(--muted); }
 .new-conv { display: grid; gap: var(--sp-1); margin-top: var(--sp-3); }
 .new-conv .input { min-width: 0; }
 

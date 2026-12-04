@@ -44,6 +44,7 @@ import { createSandboxTools } from "./sandbox.ts";
 import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
 import { printableLines, registerOwnSecret, scrubAll, scrubJson } from "./scrub.ts";
 import { createUi, startApprovedHarnessPlans } from "./ui.ts";
+import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, autoArchiveCandidates, conversationList, lastActivity, parseArchiveRequest, type ArchiveMap } from "./archive.ts";
 
 const context = BACKGROUND_CONTEXT;
 const env = (k: string, d: string) => process.env[k] ?? d;
@@ -182,6 +183,54 @@ async function ownerOfConversation(id: unknown): Promise<string | undefined> {
 	const name = Object.keys(map).find((k) => Number(map[k]) === n);
 	return name && /^[a-z][a-z0-9-]{0,30}$/.test(name) ? name : undefined;
 }
+// ---- archiving conversations (archive.ts; owner's request 2026-12-04) ----------------------------------------------
+// An archived conversation is only hidden from the console's list: its name, id and transcript stay. The map lives in
+// its own session document, beside Names, so the store keeps it across restarts. Writes are one commit each.
+const Archived = defineDoc<{ byName: ArchiveMap }>({
+	kind: "vmh000.conversation-archive", version: 1, scope: "session", history: "latest",
+	initial: () => ({ byName: {} }), checkpointWhen: () => true,
+} as any);
+async function archivedMap(): Promise<ArchiveMap> {
+	const doc = (await harness.snapshot(Archived as any, context)) as any;
+	return doc?.byName ?? {};
+}
+/** Last activity (ms) of each named conversation, from its newest few entries; a name whose entries cannot be read
+ *  gets undefined (the sweep then leaves it alone, and the console shows no time). Names are looked up through
+ *  conversationByName (own properties only), never created here. */
+async function lastActiveAll(names: string[]): Promise<Record<string, number | undefined>> {
+	const out: Record<string, number | undefined> = {};
+	for (const n of names) {
+		try {
+			const conv: any = await conversationByName(n, false);
+			const page: any = conv ? await conv.entries({ order: "descending" }, 8, undefined, context) : undefined;
+			out[n] = lastActivity(page?.items ?? []);
+		} catch { out[n] = undefined; }
+	}
+	return out;
+}
+/** Archive or restore names (already checked against the known names); returns those whose state changed. */
+async function setArchived(names: string[], action: "archive" | "restore", by: "owner" | "auto"): Promise<string[]> {
+	const last = action === "archive" ? await lastActiveAll(names) : {};
+	let changed: string[] = [];
+	await harness.commit(async (tx: any) => { changed = applyArchive(await tx.doc(Archived), names, action, by, Date.now(), last); }, context);
+	if (changed.length) log(`conversations ${action === "archive" ? "archived" : "restored"} (${by}): ${changed.join(", ")}`);
+	return changed;
+}
+/** A message to an archived conversation brings it back first (console, CLI, MCP agent_ask, the triage loop). */
+async function restoreOnUse(name: string) {
+	if (Object.hasOwn(await archivedMap(), name)) await setArchived([name], "restore", "owner");
+}
+/** The automatic sweep: archive every conversation unused for AUTO_ARCHIVE_DAYS days or more (archive.ts rules). One
+ *  log line per sweep that archives anything; a failure is logged and the next hourly sweep tries again. */
+async function archiveSweep() {
+	try {
+		const names = Object.keys(await namesMap()), archived = await archivedMap();
+		const open = names.filter((n) => !ARCHIVE_PROTECTED.includes(n) && !Object.hasOwn(archived, n));
+		const due = autoArchiveCandidates(open, await lastActiveAll(open), archived, Date.now());
+		if (due.length) await setArchived(due, "archive", "auto");
+	} catch (e: any) { log(`archive sweep failed: ${String(e?.message ?? e).slice(0, 200)}`); }
+}
+
 // Creating a named conversation is lookup-then-create; one in-process lock stops two first messages to
 // the same new name from making two conversations (this process is the store's only writer).
 let creating: Promise<unknown> = Promise.resolve();
@@ -292,6 +341,7 @@ const mcp = createMcp({
 		// Phase 10: a conversation holding a delegated window takes input only from the owner, in the console.
 		const w = await openWindowFor({ url: BROKER_URL, token: BROKER_TOKEN }, name);
 		if (w) throw new HttpError(403, `conversation ${name} holds a delegated window (${w.id}): only the owner writes to it, in the console`);
+		await restoreOnUse(name);
 		const conv = await conversationByName(name, true);
 		const sub = await conv!.submit({ type: "input", content: text, ...(requestId ? { requestId } : {}) } as any, context);
 		log(`mcp submit ${name} submission ${sub.id}`);
@@ -500,6 +550,7 @@ async function triageTick() {
 		// only after the submission now, so on a full or read-only volume each tick would otherwise submit the same
 		// alerts again, every minute; this way nothing is submitted until the state can be recorded.
 		saveTriageState(st);
+		await restoreOnUse("triage");
 		const conv = await conversationByName("triage", true);
 		const sub = await conv!.submit({ type: "input", content: prompt } as any, context);
 		// Saved only now that the investigation is submitted (E005): if the conversation or the submission failed, the
@@ -561,9 +612,23 @@ createServer(guarded(async (req, res) => {
 		if (req.method === "GET" && url.pathname === "/api/conversations") {
 			return send(res, 200, { ops: root.id, ...(await namesMap()) });
 		}
+		// Archiving (archive.ts): the console's list with last activity and archive state, and the owner's manual
+		// archive/restore of any ticked conversations. GET /api/conversations keeps its names → ids shape (CLI, MCP).
+		if (req.method === "GET" && url.pathname === "/api/conversations/list") {
+			const ids: Record<string, number> = { ops: Number(root.id), ...(await namesMap()) };
+			return send(res, 200, { auto_days: AUTO_ARCHIVE_DAYS, protected: ARCHIVE_PROTECTED, conversations: conversationList(ids, await archivedMap(), await lastActiveAll(Object.keys(ids))) });
+		}
+		if (req.method === "POST" && url.pathname === "/api/conversations/archive") {
+			const ids: Record<string, number> = { ops: Number(root.id), ...(await namesMap()) };
+			let r: { action: "archive" | "restore"; names: string[] };
+			try { r = parseArchiveRequest(await readBody(req), Object.keys(ids)); } catch (e: any) { throw e instanceof HttpError ? e : new HttpError(400, String(e?.message ?? e)); }
+			const changed = await setArchived(r.names, r.action, "owner");
+			return send(res, 200, { action: r.action, changed });
+		}
 		if (req.method === "POST" && (m = url.pathname.match(new RegExp(`^/api/conversations/${NAME}/messages$`)))) {
 			const body = await readBody(req);
 			if (typeof body.text !== "string" || !body.text.trim()) throw new HttpError(400, "text is required");
+			await restoreOnUse(m[1]);
 			const conv = await conversationByName(m[1], true);
 			const draft: any = { type: "input", content: body.text };
 			if (typeof body.request_id === "string") draft.requestId = body.request_id.slice(0, 120);
@@ -612,5 +677,8 @@ createServer(guarded(async (req, res) => {
 		if (url?.pathname !== "/healthz") log(`${req.method} ${url ? url.pathname : "(unparsable request target)"} ${shown} ${Date.now() - t0}ms`);
 	}
 })).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase ${AGENT_PHASE}: changes need the owner's passkey approval, sandbox work within quota runs by policy; TTL ${APPROVAL_TTL_S} s) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
+
+// The archive sweep: first 2 minutes after start (the store is settled by then), then hourly.
+setTimeout(() => { archiveSweep(); setInterval(archiveSweep, 60 * 60_000); }, 2 * 60_000);
 
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, async () => { log(`${sig}: closing`); await harness.close(context); process.exit(0); });

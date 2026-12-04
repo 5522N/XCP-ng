@@ -1,0 +1,82 @@
+// archive.ts: archiving named conversations (owner's request 2026-12-04). Pure functions only; main.ts keeps the
+// state in a session document and serves it, and tests/archive-test.ts covers every rule here.
+//
+// What "archived" means: the conversation is HIDDEN from the console's list, nothing more. Its transcript, its name and
+// its id stay in the store, so it can be opened, read and restored, and a message sent to it by name (console, CLI,
+// MCP agent_ask) restores it first (main.ts). Nothing is ever deleted here.
+//   - Automatic: a sweep in main.ts archives every conversation unused for AUTO_ARCHIVE_DAYS days or more ("unused" =
+//     the newest transcript entry with a model timestamp is that old). Conversations whose activity cannot be read are
+//     left alone, and ARCHIVE_PROTECTED ones (the main conversation and the two the agent itself uses) never are.
+//   - Manual: the owner ticks any conversations in the console and archives or restores them at once. Only "ops", the
+//     main conversation, refuses a manual archive (the console falls back to it, so it must always be listed).
+
+export const AUTO_ARCHIVE_DAYS = 3;
+/** Never archived by the sweep: "ops" is the root conversation; "watch" runs the standing duties and "triage" is
+ *  written to on every new alert, so they are in use whether or not anyone reads them. */
+export const ARCHIVE_PROTECTED: readonly string[] = ["ops", "watch", "triage"];
+/** Cap on one manual request (the console sends the ticked names; there are a few dozen conversations). */
+export const MAX_NAMES = 200;
+const NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/; // the console's and the CLI's conversation-name rule
+const DAY_MS = 86_400_000;
+
+export type ArchiveRecord = { at: string; by: "owner" | "auto"; last_active?: string | null };
+export type ArchiveMap = Record<string, ArchiveRecord>;
+
+/** The newest model timestamp (ms since the epoch) among transcript entries, or undefined when none carries one.
+ *  `entries` are raw pi-durable entries in any order; bookkeeping entries without a model message are skipped. */
+export function lastActivity(entries: any[]): number | undefined {
+	let best: number | undefined;
+	for (const e of entries ?? []) {
+		const t = e?.model?.[0]?.timestamp;
+		if (typeof t === "number" && Number.isFinite(t) && t > 0 && (best === undefined || t > best)) best = t;
+	}
+	return best;
+}
+
+/** Names the sweep should archive now: not protected, not archived already, activity known and at least `days` old. */
+export function autoArchiveCandidates(names: string[], last: Record<string, number | undefined>, archived: ArchiveMap, now: number, days = AUTO_ARCHIVE_DAYS): string[] {
+	return names.filter((n) => !ARCHIVE_PROTECTED.includes(n) && !Object.hasOwn(archived, n)
+		&& typeof last[n] === "number" && now - (last[n] as number) >= days * DAY_MS);
+}
+
+/** Check a manual request body {action: "archive"|"restore", names: string[]} against the known conversation names.
+ *  Throws an Error with a one-line reason (main.ts turns it into HTTP 400). Duplicates are dropped, order kept. */
+export function parseArchiveRequest(body: any, known: string[]): { action: "archive" | "restore"; names: string[] } {
+	const action = body?.action;
+	if (action !== "archive" && action !== "restore") throw new Error('action must be "archive" or "restore"');
+	const raw = body?.names;
+	if (!Array.isArray(raw) || !raw.length) throw new Error("names must be a non-empty list");
+	if (raw.length > MAX_NAMES) throw new Error(`at most ${MAX_NAMES} names at once`);
+	const names = [...new Set(raw)] as unknown[];
+	for (const n of names) {
+		if (typeof n !== "string" || !NAME_RE.test(n) || !known.includes(n)) throw new Error(`no conversation called ${String(n).slice(0, 60)}`);
+		if (action === "archive" && n === "ops") throw new Error("ops is the main conversation and cannot be archived");
+	}
+	return { action, names: names as string[] };
+}
+
+/** Archive or restore `names` in the document's map (mutated in place, inside the caller's commit). Returns the names
+ *  whose state really changed: archiving an archived one keeps its first record (who and when), restoring one that is
+ *  not archived does nothing. `last` gives each name's last activity, kept in the record for the console. */
+export function applyArchive(doc: { byName: ArchiveMap }, names: string[], action: "archive" | "restore", by: "owner" | "auto", now: number, last: Record<string, number | undefined>): string[] {
+	const changed: string[] = [];
+	for (const n of names) {
+		if (action === "archive") {
+			if (Object.hasOwn(doc.byName, n)) continue;
+			const la = last[n];
+			doc.byName[n] = { at: new Date(now).toISOString(), by, last_active: typeof la === "number" ? new Date(la).toISOString() : null };
+			changed.push(n);
+		} else if (Object.hasOwn(doc.byName, n)) { delete doc.byName[n]; changed.push(n); }
+	}
+	return changed;
+}
+
+export type ConversationRow = { name: string; id: number; last_active: string | null; archived: boolean; archived_at: string | null; archived_by: "owner" | "auto" | null; protected: boolean };
+/** The console's list: every conversation (ops first, then by name) with its last activity and archive state. */
+export function conversationList(ids: Record<string, number>, archived: ArchiveMap, last: Record<string, number | undefined>): ConversationRow[] {
+	return Object.keys(ids).sort((a, b) => (a === "ops" ? -1 : b === "ops" ? 1 : a.localeCompare(b))).map((name) => {
+		const a = Object.hasOwn(archived, name) ? archived[name] : undefined, la = last[name];
+		return { name, id: ids[name], last_active: typeof la === "number" ? new Date(la).toISOString() : (a?.last_active ?? null),
+			archived: !!a, archived_at: a?.at ?? null, archived_by: a?.by ?? null, protected: ARCHIVE_PROTECTED.includes(name) };
+	});
+}

@@ -33,6 +33,11 @@
   <section>
     <div class="section-label">conversations</div>
     <nav class="conv-list" id="conv-list" aria-label="Conversations"></nav>
+    <div class="conv-tools" id="conv-tools"></div>
+    <details class="conv-archived" id="conv-archived" hidden>
+      <summary class="hint">archived · 0</summary>
+      <nav class="conv-list" id="conv-archived-list" aria-label="Archived conversations"></nav>
+    </details>
     <form class="new-conv" id="new-conv">
       <label class="hint" for="new-conv-name">new conversation</label>
       <div class="row tight"><input class="input" id="new-conv-name" placeholder="lab-03-setup" pattern="[a-z0-9][a-z0-9\-]{0,40}" autocomplete="off"><button class="btn icon" aria-label="Create conversation">+</button></div>

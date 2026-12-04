@@ -27,7 +27,7 @@
 // B backups · L log · W watch · Z focus mode · / search the fleet · j/k move · Enter inspect · x tick · [ ] previous /
 // next VM in the inspector · 1-7 inspector sections · Esc closes the inspector.
 
-import { $, $$, h, api, md, openStream, hooks, oneOf } from "./core.js";
+import { $, $$, h, api, md, openStream, hooks, oneOf, ago } from "./core.js";
 import { renderFleet, fleetKey, fleetReady } from "./fleet.js";
 import { openInspector, closeInspector, inspectorKey, refreshInspector, inspectorOpen } from "./inspector.js";
 import { renderNetwork } from "./netmap.js";
@@ -46,13 +46,63 @@ const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return nu
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
 const state = { conv: lsGet("vmh-conv") ?? "ops", seen: new Set(), stream: null, lastId: 0, newConvPoll: 0, retryMs: 3000 };
 
-async function loadConversations() {
-	const map = await api("/api/conversations");
-	const list = $("#conv-list");
-	list.replaceChildren(...Object.entries(map).sort(([a], [b]) => (a === "ops" ? -1 : b === "ops" ? 1 : a.localeCompare(b))).map(([name, id]) =>
-		h("button", { class: name === state.conv ? "active" : "", onclick: () => openConversation(name), "aria-current": name === state.conv ? "true" : null }, h("span", { text: name }), h("span", { class: "n", text: `#${id}` }))));
-	// Object.hasOwn, not "in": "constructor" fits the name pattern and is inherited by every object (E079).
-	if (!Object.hasOwn(map, state.conv)) state.conv = "ops";
+// Archiving (agent src/archive.ts, owner's request 2026-12-04): archived conversations are hidden from the main list
+// and shown under a collapsed "archived · N" list; nothing is deleted. The agent archives conversations unused for 3 days
+// (not ops, watch, triage); "select" lets the owner tick any rows and archive or restore them at once. A message to an
+// archived conversation restores it (agent side; the rail is reloaded after every send). ops never gets a tick box.
+const conv = { rows: [], selecting: false, picked: new Set() };
+const lastUsed = (c) => (c.last_active ? `last used ${ago(c.last_active)}` : "last use unknown") + (c.archived ? ` · archived ${c.archived_by === "auto" ? "automatically" : "by you"} ${ago(c.archived_at)}` : "");
+function convRow(c) {
+	const btn = h("button", { class: `conv${c.name === state.conv ? " active" : ""}`, "data-conv": c.name, title: lastUsed(c), onclick: () => openConversation(c.name), "aria-current": c.name === state.conv ? "true" : null },
+		h("span", { text: c.name }), h("span", { class: "n", text: `#${c.id}` }));
+	const row = h("div", { class: "conv-row", "data-conv": c.name });
+	if (conv.selecting && c.name !== "ops") {
+		const box = h("input", { type: "checkbox", "aria-label": `select ${c.name}`, onchange: (ev) => { ev.target.checked ? conv.picked.add(c.name) : conv.picked.delete(c.name); renderConvTools(); } });
+		box.checked = conv.picked.has(c.name);
+		row.append(box);
+	}
+	row.append(btn);
+	return row;
+}
+function renderConvTools(note) {
+	const t = $("#conv-tools"), out = h("span", { class: "hint", id: "conv-out", role: "status", text: note ?? $("#conv-out")?.textContent ?? "" });
+	const picked = (archived) => [...conv.picked].filter((n) => conv.rows.some((r) => r.name === n && !!r.archived === archived));
+	const nOpen = picked(false).length, nArch = picked(true).length;
+	t.replaceChildren(...(conv.selecting ? [
+		h("button", { type: "button", class: "btn ghost", id: "conv-archive", disabled: !nOpen, onclick: () => archiveConversations("archive", picked(false)) }, `archive ${nOpen}`),
+		h("button", { type: "button", class: "btn ghost", id: "conv-restore", disabled: !nArch, onclick: () => archiveConversations("restore", picked(true)) }, `restore ${nArch}`),
+		h("button", { type: "button", class: "btn ghost", id: "conv-done", onclick: () => { conv.selecting = false; conv.picked.clear(); renderRail(""); } }, "done"),
+	] : [h("button", { type: "button", class: "btn ghost", id: "conv-select", title: "Tick conversations to archive or restore them", onclick: () => { conv.selecting = true; renderRail(); } }, "select")]), out);
+}
+async function archiveConversations(action, names) {
+	if (!names.length) return;
+	let note;
+	try {
+		const j = await api("/api/conversations/archive", { method: "POST", body: JSON.stringify({ action, names }) });
+		note = `${action === "archive" ? "archived" : "restored"} ${j.changed.length}`;
+		names.forEach((n) => conv.picked.delete(n));
+	} catch (e) { note = `not done: ${e.message}`; }
+	await loadConversations(note).catch(() => {});
+}
+async function loadConversations(note) {
+	let rows;
+	try { rows = (await api("/api/conversations/list")).conversations; }
+	catch { rows = Object.entries(await api("/api/conversations")).map(([name, id]) => ({ name, id, archived: false })); } // an agent without archiving
+	conv.rows = rows;
+	for (const n of [...conv.picked]) if (!rows.some((r) => r.name === n)) conv.picked.delete(n);
+	renderRail(note);
+	// Own names only (rows.some): "constructor" fits the name pattern and is inherited by every object (E079).
+	if (!rows.some((r) => r.name === state.conv)) state.conv = "ops";
+}
+/** Draw the rail from the rows last loaded (select mode and done redraw at once, without asking the agent). */
+function renderRail(note) {
+	const rows = conv.rows;
+	const open = rows.filter((c) => !c.archived), arch = rows.filter((c) => c.archived);
+	$("#conv-list").replaceChildren(...open.map(convRow));
+	$("#conv-archived-list").replaceChildren(...arch.map(convRow));
+	$("#conv-archived").hidden = !arch.length;
+	$("#conv-archived summary").textContent = `archived · ${arch.length}`;
+	renderConvTools(note);
 }
 
 function renderEntry(e) {
@@ -134,6 +184,8 @@ async function send(text) {
 	try { await api(`/api/conversations/${encodeURIComponent(state.conv)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: crypto.randomUUID() }) }); }
 	catch (e) { $("#transcript").append(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Not sent: ${e.message}` }))); }
 	finally { btn.disabled = false; }
+	// A message restores an archived conversation (agent side): reload the rail so it moves back to the main list.
+	if (conv.rows.some((r) => r.name === state.conv && r.archived)) loadConversations().catch(() => {});
 }
 
 /** Pre-fill the composer with a question about these VMs (fleet selection bar, inspector) and put the caret at the

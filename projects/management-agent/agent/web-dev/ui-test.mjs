@@ -251,6 +251,26 @@ check("a VM deleted while open closes the drawer with a note", (await inspTitle(
 await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(3500);
 await ev(`(() => { const d = document.querySelector("#approvals .recent-plans"); d.open = true; return true; })()`);
 check("the approved plan is listed under recent decisions", /Reboot db-01/.test(await ev(`document.querySelector("#approvals .recent-plans").textContent`)));
+// Archiving conversations: an auto-archived one is listed under "archived", not in the main list; select mode ticks
+// several and archives them at once; restore brings one back; ops can never be ticked; a message restores one.
+const railNames = (sel) => ev(`[...document.querySelectorAll("${sel} button.conv")].map((b) => b.dataset.conv)`);
+check("archive: an auto-archived conversation sits in the archived list, not the main one", !(await railNames("#conv-list")).includes("old-drill") && (await railNames("#conv-archived-list")).includes("old-drill") && /archived · 1/.test(await ev(`document.querySelector("#conv-archived summary").textContent`)));
+check("archive: rows say when each conversation was last used", /last used/.test(await ev(`document.querySelector('#conv-list button.conv[data-conv="triage"]').title`)));
+await ev(`document.querySelector("#conv-select").click(), true`); await wait(100);
+check("archive: select mode shows a tick box on every row except ops", (await ev(`document.querySelectorAll("#conv-list .conv-row input[type=checkbox]").length`)) === (await railNames("#conv-list")).length - 1 && (await ev(`!document.querySelector('#conv-list .conv-row[data-conv="ops"] input')`)) === true);
+await ev(`["triage", "lab-03-setup"].forEach((n) => document.querySelector('#conv-list .conv-row[data-conv="' + n + '"] input').click()), true`);
+check("archive: the archive button counts the ticked rows", /archive 2/i.test(await ev(`document.querySelector("#conv-archive").textContent`)));
+await ev(`document.querySelector("#conv-archive").click(), true`); await wait(600);
+check("archive: both moved to the archived list at once", (await railNames("#conv-archived-list")).join() === "lab-03-setup,old-drill,triage" && !(await railNames("#conv-list")).includes("triage") && /archived 2/.test(await ev(`document.querySelector("#conv-out").textContent`)));
+await ev(`document.querySelector("#conv-archived").open = true, true`);
+await ev(`document.querySelector('#conv-archived-list .conv-row[data-conv="triage"] input').click(), true`);
+await ev(`document.querySelector("#conv-restore").click(), true`); await wait(600);
+check("archive: restore brings a ticked one back", (await railNames("#conv-list")).includes("triage") && !(await railNames("#conv-archived-list")).includes("triage"));
+await ev(`document.querySelector("#conv-done").click(), true`); await wait(300);
+check("archive: done leaves select mode (no tick boxes)", (await ev(`document.querySelectorAll("#conv-list input[type=checkbox]").length`)) === 0);
+await ev(`document.querySelector('#conv-archived-list button.conv[data-conv="lab-03-setup"]').click(), true`); await wait(500);
+await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "back to work"; document.querySelector("#composer").requestSubmit(); return true; })()`); await wait(2600);
+check("archive: a message to an archived conversation restores it", (await railNames("#conv-list")).includes("lab-03-setup") && !(await railNames("#conv-archived-list")).includes("lab-03-setup"));
 await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("triage")).click(), true`); await wait(600);
 check("another conversation shows its own transcript", /Lead:/.test(await ev(`document.querySelector("#transcript").textContent`)) && !/Which VMs still need/.test(await ev(`document.querySelector("#transcript").textContent`)));
 await ev(`(() => { const i = document.querySelector("#new-conv-name"); i.value = "mock-new"; document.querySelector("#new-conv").requestSubmit(); return true; })()`); await wait(300);

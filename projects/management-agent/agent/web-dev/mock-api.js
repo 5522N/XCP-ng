@@ -10,7 +10,17 @@ import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mo
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
 const TRIAGE = [{ id: 1, role: "user", text: "Alert from guard: sbx-alpha-03 probed 14 ports on the backend network." }, { id: 2, role: "assistant", text: "**Lead:** the probes came from a port scanner started inside the sandbox at 18:51. It was contained (paused) at 18:52; nothing reached the backend VMs. Releasing it needs the owner's Touch ID." }];
-const transcripts = new Map([["ops", MOCK_TRANSCRIPT.slice()], ["triage", TRIAGE], ["lab-03-setup", []]]);
+const transcripts = new Map([["ops", MOCK_TRANSCRIPT.slice()], ["triage", TRIAGE], ["lab-03-setup", []], ["old-drill", [{ id: 1, role: "user", text: "Run the restore drill on test-arch-01." }]]]);
+// Archiving (agent src/archive.ts): "old-drill" starts archived by the automatic sweep; the rules mirror the agent's
+// (ops refused, unknown names refused, a message restores). lastUsed: hours since each conversation was used.
+const PROTECTED = ["ops", "watch", "triage"];
+const archived = new Map([["old-drill", { at: new Date(Date.now() - 2 * 86400_000).toISOString(), by: "auto" }]]);
+const lastUsedH = { ops: 0.2, triage: 5, "lab-03-setup": 30, "old-drill": 130 };
+const convRows = () => [...transcripts.keys()].sort((a, b) => (a === "ops" ? -1 : b === "ops" ? 1 : a.localeCompare(b))).map((k) => {
+	const a = archived.get(k);
+	return { name: k, id: MOCK_MISC.conversations[k] ?? transcripts.get(k).length, last_active: new Date(Date.now() - (lastUsedH[k] ?? 0) * 3600_000).toISOString(),
+		archived: !!a, archived_at: a?.at ?? null, archived_by: a?.by ?? null, protected: PROTECTED.includes(k) };
+});
 export const transcriptOf = (conv) => transcripts.get(conv) ?? [];
 const listeners = new Set();
 /** Subscribe to stream events: fn(type, data, conv). */
@@ -29,6 +39,7 @@ export async function mockApi(path, opts = {}) {
 	await delay(60 + Math.random() * 120);
 	if (method === "GET") {
 		if (p === "/api/conversations") return json(Object.fromEntries([...transcripts.keys()].map((k) => [k, MOCK_MISC.conversations[k] ?? transcripts.get(k).length])));
+		if (p === "/api/conversations/list") return json({ auto_days: 3, protected: PROTECTED, conversations: convRows() });
 		if (p === "/api/status") return json(MOCK_MISC.status);
 		if (p === "/api/approvals") return json(MOCK_MISC.approvals);
 		if (p === "/api/delegations") return json(MOCK_MISC.delegations.filter((w) => !w.ended));
@@ -75,9 +86,20 @@ export async function mockApi(path, opts = {}) {
 		MOCK_MISC.approvals.recent = [{ ...plan, status, decision: { at: new Date().toISOString() } }, ...MOCK_MISC.approvals.recent.filter((x) => x.id !== appr[1])];
 		return json({ plan: { status }, wake: "delivered" });
 	}
+	if (method === "POST" && p === "/api/conversations/archive") {
+		const { action, names } = body;
+		if (action !== "archive" && action !== "restore") return json({ error: 'action must be "archive" or "restore"' }, 400);
+		if (!Array.isArray(names) || !names.length) return json({ error: "names must be a non-empty list" }, 400);
+		const bad = names.find((n) => !transcripts.has(n)); if (bad) return json({ error: `no conversation called ${bad}` }, 400);
+		if (action === "archive" && names.includes("ops")) return json({ error: "ops is the main conversation and cannot be archived" }, 400);
+		const changed = names.filter((n) => (action === "archive" ? !archived.has(n) : archived.has(n)));
+		for (const n of changed) action === "archive" ? archived.set(n, { at: new Date().toISOString(), by: "owner" }) : archived.delete(n);
+		return json({ action, changed });
+	}
 	const msg = p.match(/^\/api\/conversations\/([^/]+)\/messages$/);
 	if (msg) {
 		const conv = decodeURIComponent(msg[1]);
+		archived.delete(conv); // a message to an archived conversation restores it (as the agent does)
 		if (!transcripts.has(conv)) transcripts.set(conv, []);
 		const t = transcripts.get(conv);
 		const user = { id: nextId++, role: "user", text: body.text };

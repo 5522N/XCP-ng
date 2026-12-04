@@ -15,7 +15,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { block, formatActivity, formatApprovals, formatEntries, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+import { block, formatActivity, formatApprovals, formatConversations, formatEntries, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -78,6 +78,13 @@ check("entries: only real entries start a line with '#'", entriesText.split("\n"
 	entriesText.split("\n").filter((l) => l.startsWith("#")).join(" | "));
 check("entries: a message keeps its line breaks, continuation lines indented", entries[1].split("\n").length === 3 && entries[1].split("\n").slice(1).every((l) => l.startsWith("  ")));
 
+// conversations: one line each, archived ones marked with who archived them; hostile names stay on one line.
+const convs = formatConversations({ auto_days: 3, conversations: [
+	{ name: "ops", id: 1, last_active: "2026-12-04T19:00:00.000Z", archived: false, protected: true },
+	{ name: "lab-1", id: 5, last_active: "2026-11-20T10:00:00.000Z", archived: true, archived_by: "auto", archived_at: "2026-11-23T10:05:00.000Z" },
+	{ name: "x\u001b[2Jy", id: 7, last_active: null, archived: false } ] });
+check("conversations: one line per conversation, archived marked with who and when, protected marked",
+	convs.length === 4 && /^ops\s+#1\s+2026-12-04 19:00Z\s+protected/.test(convs[0]) && /lab-1.*archived \(auto\) 2026-11-23 10:05Z/.test(convs[1]) && convs.every((l) => !/[\x00-\x1f]/.test(l)) && /archived automatically after 3 days/.test(convs[3]), JSON.stringify(convs));
 const appr = formatApprovals({
 	pending: [{ id: "p-abcdefghij", status: "pending", summary: `Start lab-a${ESCS}\n${FORGED}`, expires: "2026-12-01T11:00:00Z" }],
 	recent: [{ id: "p-klmnopqrst", status: "done", summary: "Reboot lab-b\r" }],

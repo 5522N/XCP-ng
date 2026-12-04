@@ -89,6 +89,16 @@ export function formatApprovals(j: any): string[] {
 	return lines;
 }
 
+/** `conversations`: one line per conversation (name, id, last activity, state), then the archive rule. Every value
+ *  from the server goes through oneLine. Exported for tests. */
+export function formatConversations(j: any): string[] {
+	const t = (v: any) => (typeof v === "string" && v.length >= 16 ? `${v.slice(0, 10)} ${v.slice(11, 16)}Z` : "-");
+	const rows: any[] = Array.isArray(j?.conversations) ? j.conversations : [];
+	const lines = rows.map((c) => oneLine(`${String(c.name).padEnd(22)} #${String(c.id).padEnd(6)} ${t(c.last_active).padEnd(18)} ${c.archived ? `archived (${c.archived_by ?? "?"}) ${t(c.archived_at)}` : c.protected ? "protected" : "open"}`));
+	lines.push(oneLine(`conversations unused for ${j?.auto_days ?? "?"} days or more are archived automatically after ${j?.auto_days ?? "?"} days (except ops, watch, triage); a message to one restores it`));
+	return lines;
+}
+
 /** `activity`: one block per action, newest first (the broker's records; every field from the server goes through
  *  oneLine, the guest's output through block lines, each escaped). Exported for tests. */
 export function formatActivity(j: any, withOutput = false): string[] {
@@ -195,11 +205,20 @@ async function main(args: string[]) {
 		if (!vm || vm.length > 200 || vm.includes("/") || vm === "." || vm === "..") { err("usage: cli.ts activity VM [--n N] [--output]"); process.exit(2); }
 		const j = await call("GET", `/api/view/vm-activity?name=${encodeURIComponent(vm)}`);
 		for (const line of formatActivity({ ...j, actions: (j.actions ?? []).slice(0, n) }, withOut)) out(line);
+	} else if (cmd === "conversations") {
+		for (const line of formatConversations(await call("GET", "/api/conversations/list"))) out(line);
+	} else if (cmd === "archive" || cmd === "restore") {
+		// Archive (hide) or restore named conversations at once; nothing is deleted. Names are checked here and again
+		// by the agent (it refuses an unknown name, and archiving ops).
+		const names = args.map((a) => convName(a));
+		if (!names.length) { err(`usage: cli.ts ${cmd} NAME [NAME…]`); process.exit(2); }
+		const j = await call("POST", "/api/conversations/archive", { action: cmd, names });
+		out(oneLine(j.changed.length ? `${cmd === "archive" ? "archived" : "restored"}: ${j.changed.join(", ")}` : `nothing to ${cmd} (already ${cmd === "archive" ? "archived" : "open"})`));
 	} else if (cmd === "deny") {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
 		out(oneLine(`${j.plan.id}: ${j.plan.status} (${j.plan.summary})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | deny PLAN [reason]"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | conversations | archive NAME… | restore NAME… | deny PLAN [reason]"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).
