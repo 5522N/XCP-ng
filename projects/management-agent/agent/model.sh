@@ -44,6 +44,7 @@
   [[ -n ${AGENT_MODEL_CONTEXT-} ]] || typeset -g AGENT_MODEL_CONTEXT=65536
   [[ -n ${AGENT_MODEL_MAX_TOKENS-} ]] || typeset -g AGENT_MODEL_MAX_TOKENS=8192
   [[ -n ${AGENT_LOGSWEEP_ALERTS-} ]] || typeset -g AGENT_LOGSWEEP_ALERTS=0
+  [[ -n ${AGENT_LOGSWEEP_WIN_ALERTS-} ]] || typeset -g AGENT_LOGSWEEP_WIN_ALERTS=0
   [[ -n ${AGENT_INVENTORY_ALERTS-} ]] || typeset -g AGENT_INVENTORY_ALERTS=0
 
   # An Ollama model name: name[:tag], optionally namespace/name; letters, digits, . _ - only.
@@ -65,6 +66,11 @@
   # Log sweep findings as alerts (1) or Watch-feed info only (0, observe mode: the default).
   if [[ $AGENT_LOGSWEEP_ALERTS != [01] ]]; then
     print -u2 "model.sh: AGENT_LOGSWEEP_ALERTS in $f must be 0 or 1: '$AGENT_LOGSWEEP_ALERTS'"
+    return 1
+  fi
+  # Windows guests' event-log findings as alerts too (1), or Watch-feed info only (0: the default, their own observe mode).
+  if [[ $AGENT_LOGSWEEP_WIN_ALERTS != [01] ]]; then
+    print -u2 "model.sh: AGENT_LOGSWEEP_WIN_ALERTS in $f must be 0 or 1: '$AGENT_LOGSWEEP_WIN_ALERTS'"
     return 1
   fi
   # Inventory duty findings (phase 9) as alerts (1) or Watch-feed info only (0, observe mode: the default).

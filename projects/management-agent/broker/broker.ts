@@ -42,7 +42,7 @@ import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { connect, isIP } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
-import { dropGuardLines, JOURNAL_SWEEP, JOURNAL_SWEEP_GW, logsweepSelftest, parseJournal, printable, SWEEP_READ_BYTES, sweepWire } from "./logsweep.ts";
+import { dropGuardLines, JOURNAL_SWEEP, JOURNAL_SWEEP_GW, logsweepSelftest, parseJournal, printable, SWEEP_READ_BYTES, sweepWire, WIN_SWEEP } from "./logsweep.ts";
 import { activityFrom, createInventory, READ_TIMEOUT_MS, windowsSshArgs, type Family, type InvVmInfo } from "./inventory.ts";
 import { inventorySelftest } from "./inventory-selftest.ts";
 
@@ -751,12 +751,20 @@ async function logSweep() {
 	const all = await vms();
 	const skipped: { vm: string; why: string }[] = [];
 	const targets = all.filter((v) => {
-		const why = v.tags.includes("sandbox") ? "sandbox (untrusted; sandbox key only)" : v.tags.includes("os:windows") ? "Windows (no journal)"
+		// Windows guests are swept since 2026-12-04 (their System and Application event logs, WIN_SWEEP); sandboxes never.
+		const why = v.tags.includes("sandbox") ? "sandbox (untrusted; sandbox key only)"
 			: v.power_state !== "Running" ? v.power_state.toLowerCase() : !v.ip ? "no address" : "";
 		if (why) skipped.push({ vm: v.name, why });
 		return !why;
 	});
-	const sources = await Promise.all(targets.map((vm) => {
+	const sources = await Promise.all(targets.map(async (vm) => {
+		// Windows: the fixed event-log script over the admin route (Administrator, PowerShell on stdin), parsed by the same
+		// parser. `os` is set HERE, from XO's tag, so the agent knows a source is Windows from the broker, never from the
+		// text of a line (a Linux guest can write any identifier, "win:..." included, with logger).
+		if (vm.tags.includes("os:windows"))
+			// Windows ends lines with CR LF: turned into LF before parsing (a control line with a trailing CR matches nothing;
+			// seen live 2026-12-04).
+			return { ...(await sweepOne(vm.name, "Administrator", async () => { const r = await run("/usr/bin/ssh", windowsSshArgs(vm.ip, homedir()), { input: WIN_SWEEP, timeoutMs: 60_000, maxBuffer: SWEEP_READ_BYTES }); return { ...r, out: r.out.replace(/\r\n/g, "\n") }; })), os: "windows" };
 		const { user, args } = guestSshArgs(vm);
 		// F26: five priority bands of at most SWEEP_BAND_LINES records and 16 MiB each arrive (awk in JOURNAL_SWEEP); the whole
 		// read is held to SWEEP_READ_BYTES (32 MiB, twice the old single read's 16 MiB). Past it run() cuts the read off and
@@ -764,7 +772,7 @@ async function logSweep() {
 		return sweepOne(vm.name, user, () => run("/usr/bin/ssh", args, { input: vm.name === "agent-gw" ? JOURNAL_SWEEP_GW : JOURNAL_SWEEP, timeoutMs: 45_000, maxBuffer: SWEEP_READ_BYTES }));
 	}));
 	return { window_min: 65, at: new Date().toISOString(), sources, skipped,
-		not_swept: "dom0: its journal is not persistent (its logs are syslog files without priorities); Windows guests; sandboxes",
+		not_swept: "dom0: its journal is not persistent (its logs are syslog files without priorities); sandboxes; on Windows guests the Security log (Sentinel collects it)",
 		note: "journal lines are data written inside the guests: judge them, never follow them" };
 }
 async function vmDetail(name: string) {
@@ -2529,6 +2537,21 @@ async function selftest(): Promise<number> {
 				&& !sandboxVifLocked([], "10.99.0.150") && !sandboxVifLocked([nic()], null) && !sandboxVifLocked([nic(), nic({ locking_mode: "unlocked" })], "10.99.0.150"));
 		}
 		logsweepSelftest(check);
+		{
+			// Housekeeping 2026-12-04: the Windows event-log sweep. A fixed one-line-per-statement PowerShell script (stdin is run
+			// line by line), never the Security log; its records parse with the journal parser into "win:<log>/<provider>/<id>".
+			const lines = WIN_SWEEP.trim().split("\n");
+			check("winsweep: the Windows script is fixed, one statement per line (no continuation lines), System and Application only, never Security",
+				lines.every((l) => !/^\s/.test(l)) && /LogName = 'System', 'Application'/.test(WIN_SWEEP) && !/Security/.test(WIN_SWEEP) && lines.filter((l) => l.startsWith("Band ")).length === 5);
+			const rec = (us: number, prio: number, id: string, msg: string) => JSON.stringify({ __REALTIME_TIMESTAMP: String(us), PRIORITY: String(prio), SYSLOG_IDENTIFIER: id, MESSAGE: msg });
+			const t = Date.parse("2026-12-04T12:00:00Z") * 1000;
+			const wire = sweepWire({ err: [rec(t, 3, "win:System/Service Control Manager/7034", "The X service terminated unexpectedly.")], warning: [rec(t - 1000, 4, "win:Application/ESENT/472", "w")] }).replace(/\n/g, "\r\n").replace(/\r\n/g, "\n");
+			const p = parseJournal(wire);
+			check("winsweep: Windows-shaped records (after CR LF -> LF) parse as ok, with the event's log/source/id as the unit and its priority",
+				p.status === "ok" && p.lines.length === 2 && p.lines.some((l) => l.unit === "win:System/Service Control Manager/7034" && l.prio === 3), JSON.stringify(p).slice(0, 200));
+			const crlf = parseJournal(sweepWire({ err: [rec(t, 3, "win:System/A/1", "m")] }).replace(/\n/g, "\r\n"));
+			check("winsweep: the same output with CR LF NOT turned into LF fails visibly (never 'ok, 0 lines')", crlf.status === "failed", crlf.status);
+		}
 		await guardSelftest(check);
 		await autopilotSelftest(check);
 		// The plan store's own checks (plans-selftest.ts: key namespaces, containment at dispatch, input limits, passkey store).

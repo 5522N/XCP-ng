@@ -25,13 +25,14 @@ import { createHash } from "node:crypto";
 export type JournalLine = { t: string; prio: number; unit: string; msg: string };
 /** One guest's read. F26 (2026-12-02): `cut` names the journal priority bands (broker/logsweep.ts SWEEP_BANDS) whose read
  *  was capped or did not finish; `incomplete` is set when the broker cut the whole read off at its time or output limit. */
-export type SweepSource = { vm: string; status: string; detail?: string; lines: JournalLine[]; bad?: number; truncated?: boolean; cut?: string[]; incomplete?: string };
+/** os: "windows" when the BROKER says the source is a Windows guest (set from XO's tag, never from line text). */
+export type SweepSource = { vm: string; status: string; detail?: string; lines: JournalLine[]; bad?: number; truncated?: boolean; cut?: string[]; incomplete?: string; os?: string };
 /** at: when the broker collected (its reply's `at`); window_min: how far back each guest was read (65). */
 export type Sweep = { sources: SweepSource[]; skipped: { vm: string; why: string }[]; not_swept?: string; at?: string; window_min?: number };
 export type Verdict = "routine" | "watch" | "act";
 export type Judged = Verdict | "unjudged";
 /** One kind of message on one VM in this sweep: lines that differ only in numbers, addresses and ids. */
-export type Group = { vm: string; unit: string; template: string; example: string; prio: number; count: number; last: string };
+export type Group = { vm: string; unit: string; template: string; example: string; prio: number; count: number; last: string; windows?: boolean };
 export type JudgeFn = (groups: Group[]) => Promise<Judged[]>;
 export type SweepState = {
 	/** line keys already seen (the 65-minute windows overlap by 5 minutes), key -> line time */
@@ -90,15 +91,18 @@ export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups
 			const lineKey = h(`${s.vm}|${l.t}|${l.unit}|${l.msg}`);
 			seenNow[lineKey] = l.t;
 			if (Object.hasOwn(seen, lineKey)) continue;
-			const template = normalise(l.msg);
-			// Numbered units (session-10.scope, user@1000.service) are one source: group them under one name.
-			const unit = l.unit.replace(/\d+/g, "#");
+			// Windows (the broker's os, never the line's text): the kind is the event's log, source and id, kept WHOLE (the
+			// event id is the kind, so its digits are not folded) and the message text is left out of the key, because event
+			// texts vary between repeats. Linux: numbered units (session-10.scope, user@1000.service) are one source.
+			const win = s.os === "windows";
+			const template = win ? "Windows event" : normalise(l.msg);
+			const unit = win ? l.unit : l.unit.replace(/\d+/g, "#");
 			const k = `${s.vm}|${unit}|${template}`;
 			const g = by.get(k);
 			// The example is taken from the most severe line (lowest priority number), the newest among those, so the
 			// text shown to the judge and in the feed is the line that gave the group its priority (E054); exT is the
 			// example's own time, kept apart from `last` (the newest line of any priority).
-			if (!g) { by.set(k, { vm: s.vm, unit, template, example: l.msg, prio: l.prio, count: 1, last: l.t }); exT.set(k, l.t); }
+			if (!g) { by.set(k, { vm: s.vm, unit, template, example: l.msg, prio: l.prio, count: 1, last: l.t, ...(win ? { windows: true } : {}) }); exT.set(k, l.t); }
 			else {
 				g.count++;
 				if (l.prio < g.prio || (l.prio === g.prio && l.t > exT.get(k)!)) { g.example = l.msg; exT.set(k, l.t); }
@@ -187,7 +191,9 @@ export function ollamaJudge(opts: { ollamaUrl: string; model: string; timeoutMs?
 
 /** One sweep: group the new lines, judge the kinds not yet judged (cache), decide, and build the feed events.
  *  Pure apart from the judge call, so the test script can drive it with a fake judge. */
-export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: JudgeFn, opts: { model: string; alerts: boolean; now?: number }) {
+/** winAlerts: Windows findings become alerts only when this is ALSO on (AGENT_LOGSWEEP_WIN_ALERTS=1): every kind is new
+ *  on the first Windows sweeps, so they start in observe mode of their own until the owner has read a few hours. */
+export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: JudgeFn, opts: { model: string; alerts: boolean; winAlerts?: boolean; now?: number }) {
 	const now = opts.now ?? Date.now(), nowIso = new Date(now).toISOString();
 	const st: SweepState = { seen: {}, verdicts: { ...(prev?.verdicts ?? {}) }, reported: { ...(prev?.reported ?? {}) } };
 	// E009: the broker reads a fixed window (65 min) back from `at`. If the previous successful sweep is older than
@@ -238,7 +244,7 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	const tally: Record<string, number> = { routine: 0, watch: 0, act: 0, unjudged: 0, "critical priority": 0, "already reported today": 0 };
 	for (const g of groups) {
 		const v = verdictOf.get(g) ?? null;
-		const d = decide(g.prio, v, opts.alerts);
+		const d = decide(g.prio, v, opts.alerts && (!g.windows || opts.winAlerts === true));
 		tally[d.why] = (tally[d.why] ?? 0) + 1;
 		if (!d.report) continue;
 		const rk = h(`${g.vm}|${g.unit}|${g.template}`);

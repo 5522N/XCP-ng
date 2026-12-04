@@ -118,7 +118,7 @@ registry.install(Skills);
 const APPROVAL_TTL_S = Math.min(Math.max(Number(env("APPROVAL_TTL_S", "86400")) || 86400, 60), 86400);
 registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: APPROVAL_TTL_S, ownerOf: ownerOfConversation }));
 // Phase 4b: standing duties (read-only checks on a schedule, reported to the watch feed; duties.ts).
-const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, ollamaToken: LLM_TOKEN, modelId: MODEL_ID, logAlerts: env("LOGSWEEP_ALERTS", "0") === "1",
+const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, ollamaToken: LLM_TOKEN, modelId: MODEL_ID, logAlerts: env("LOGSWEEP_ALERTS", "0") === "1", logWinAlerts: env("LOGSWEEP_WIN_ALERTS", "0") === "1",
 	// Phase 9: inventory findings as alerts only when the owner set AGENT_INVENTORY_ALERTS=1 in model.conf (observe mode by default).
 	inventoryAlerts: env("INVENTORY_ALERTS", "0") === "1", log: (m: string) => log(m), dbFile: DB,
 	statSize: (f) => { try { return statSync(f).size; } catch { return undefined; } } }, (m) => log(m));

@@ -45,7 +45,8 @@ type Result = { ok: boolean; summary: string; events: Event[]; state: any };
 type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
 	/** F23 (2026-12-02): the bearer token the LLM proxy in front of the agent's Ollama requires (Compose secret llm_token);
 	 *  undefined when none is mounted (then no Authorization header is sent). */ ollamaToken?: string;
-	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean; log: (m: string) => void;
+	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean;
+	/** log sweep, Windows guests: their findings are alerts only when this is ALSO true (AGENT_LOGSWEEP_WIN_ALERTS=1) */ logWinAlerts?: boolean; log: (m: string) => void;
 	/** inventory duty (phase 9): findings as alerts (true, AGENT_INVENTORY_ALERTS=1) or Watch-feed info only (observe mode,
 	 *  false, the default). Optional so older callers and tests keep observe mode. */ inventoryAlerts?: boolean;
 	/** when the agent process started (default: when this module was loaded); tests set it (REVIEW-3) */ startedAt?: number };
@@ -393,7 +394,7 @@ export const DUTIES: Record<string, Duty> = {
 		title: "log sweep", every: HOUR, quiet: true, fromStart: true,
 		async check(prev, d) {
 			const sweep: any = await brokerGet({ ...d.broker, timeoutMs: 120_000 }, "logs/sweep");
-			return runSweep(sweep, prev, ollamaJudge({ ollamaUrl: d.ollamaUrl, model: d.modelId, token: d.ollamaToken, log: d.log }), { model: d.modelId, alerts: d.logAlerts });
+			return runSweep(sweep, prev, ollamaJudge({ ollamaUrl: d.ollamaUrl, model: d.modelId, token: d.ollamaToken, log: d.log }), { model: d.modelId, alerts: d.logAlerts, winAlerts: d.logWinAlerts === true });
 		},
 	},
 	inventory: {

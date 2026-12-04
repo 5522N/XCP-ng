@@ -104,6 +104,30 @@ echo "SWEEP_RC|$b|\${rc:-?}|$err"
 }
 ${SWEEP_BANDS.map((x) => `band ${x.name} ${x.kernel} -p ${x.prio}${x.kernel === "only" ? " _TRANSPORT=kernel" : ""}`).join("\n")}
 `; }
+/** WINDOWS (housekeeping, owner's decision 2026-12-03 "all four"; 2026-12-04): the System and Application event logs of
+ *  a Windows guest, Critical, Error and Warning, for the last 65 minutes, in THE SAME WIRE FORMAT as the journal sweep,
+ *  so parseJournal reads it unchanged. A fixed PowerShell script on stdin (powershell -Command -), no arguments reach
+ *  the guest. The Security log is NOT read: Sentinel already collects it (Azure Arc), and this read is about the
+ *  machine's own health. Each event becomes one JSON record shaped like a journal record:
+ *    __REALTIME_TIMESTAMP  microseconds since 1970 (from TimeCreated)
+ *    PRIORITY              Critical -> 2 (band crit), Error -> 3 (band err), Warning -> 4 (band warning)
+ *    SYSLOG_IDENTIFIER     "win:<log>/<provider>/<event id>", the kind of event (the agent groups Windows events by it,
+ *                          never by message text: event texts vary from one repeat to the next)
+ *    MESSAGE               the event's text, whitespace folded, at most SWEEP_MAX_MSG characters (cut on the guest)
+ *  The kernel bands are sent empty (Windows has no such split). Each band reads at most SWEEP_BAND_LINES + 1 events
+ *  (newest first, as Get-WinEvent returns them) and marks itself cut past SWEEP_BAND_LINES. "No events found" is a
+ *  clean, empty band; any other error is the band's exit 1 with the first 200 characters of its message. Output is
+ *  UTF-8 (set first: Windows PowerShell 5.1 writes the console code page otherwise). powershell -Command - runs standard
+ *  input LINE BY LINE, so every statement, the function included, is on one line (as INV_WINDOWS). */
+export const WIN_SWEEP = String.raw`$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [Text.Encoding]::UTF8
+$since = (Get-Date).AddMinutes(-65); $n = ${SWEEP_BAND_LINES}; $max = ${SWEEP_MAX_MSG}
+function Band($b, $level, $prio) { "SWEEP_BAND|$b"; if ($level -eq 0) { "SWEEP_RC|$b|0|"; return }; $rc = 0; $err = ''; $ev = @(); try { $ev = @(Get-WinEvent -FilterHashtable @{ LogName = 'System', 'Application'; Level = $level; StartTime = $since } -MaxEvents ($n + 1)) } catch { if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { $rc = 1; $err = ($_.Exception.Message -replace '[\r\n|]', ' '); if ($err.Length -gt 200) { $err = $err.Substring(0, 200) } } }; $i = 0; foreach ($e in $ev) { if ($i -ge $n) { "SWEEP_CUT|$b"; break }; $i++; $m = [string]$e.Message; if (-not $m) { $m = "(no message text) event $($e.Id)" }; $m = ($m -replace '\s+', ' ').Trim(); if ($m.Length -gt $max) { $m = $m.Substring(0, $max) }; $us = [string]([DateTimeOffset]$e.TimeCreated).ToUnixTimeMilliseconds() + '000'; $o = [ordered]@{ '__REALTIME_TIMESTAMP' = $us; 'PRIORITY' = [string]$prio; 'SYSLOG_IDENTIFIER' = ('win:' + $e.LogName + '/' + $e.ProviderName + '/' + $e.Id); 'MESSAGE' = $m }; $o | ConvertTo-Json -Compress }; "SWEEP_RC|$b|$rc|$err" }
+Band kernel 0 0
+Band kernelwarn 0 0
+Band crit 1 2
+Band err 2 3
+Band warning 3 4
+`;
 /** The script every swept VM but agent-gw gets; JOURNAL_SWEEP_GW is agent-gw's. */
 export const JOURNAL_SWEEP = journalSweep(false);
 export const JOURNAL_SWEEP_GW = journalSweep(true);

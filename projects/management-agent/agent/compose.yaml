@@ -26,6 +26,8 @@ services:
       MODEL_MAX_TOKENS: ${AGENT_MODEL_MAX_TOKENS:?run up.sh (model.conf)}
       # Log sweep findings: "1" = alerts (notified to triage), "0" = Watch-feed info only (observe mode; model.conf).
       LOGSWEEP_ALERTS: ${AGENT_LOGSWEEP_ALERTS:-0}
+      # Windows guests' event-log findings as alerts too (0 = Watch-feed info only, their own observe mode).
+      LOGSWEEP_WIN_ALERTS: ${AGENT_LOGSWEEP_WIN_ALERTS:-0}
       # Inventory duty findings (phase 9): "1" = alerts (triage investigates them), "0" = Watch-feed info only (observe mode; model.conf).
       INVENTORY_ALERTS: ${AGENT_INVENTORY_ALERTS:-0}
       TZ: Europe/London                                    # standing duties' daily times are local (duties.ts)

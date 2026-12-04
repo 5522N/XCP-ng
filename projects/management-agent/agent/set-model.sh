@@ -97,7 +97,7 @@ PYEOF
 # The new setting is validated by model.sh in a subshell, which also gives the context the agent WILL use (the one
 # asked for, or the one model.conf already sets, or model.sh's default); that must fit the model's maximum too
 # (E051: without a context argument the existing one was never compared).
-if ! eff=$(unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS AGENT_INVENTORY_ALERTS; MODEL_CONF=$tmp source $here/model.sh && print -r -- $AGENT_MODEL_CONTEXT); then
+if ! eff=$(unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS AGENT_LOGSWEEP_WIN_ALERTS AGENT_INVENTORY_ALERTS; MODEL_CONF=$tmp source $here/model.sh && print -r -- $AGENT_MODEL_CONTEXT); then
   \rm -f -- $tmp; print -u2 "set-model: the new setting is not valid; model.conf unchanged"; exit 1
 fi
 if ! (( maxctx == 0 || eff <= maxctx )); then
@@ -133,7 +133,7 @@ fi
 print "set-model: model.conf now sets $model"
 
 # Restart the agent with the new setting (unset so model.conf, not this shell, decides).
-unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS AGENT_INVENTORY_ALERTS AGENT_LLM_ADMIN_TOKEN
+unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS AGENT_LOGSWEEP_WIN_ALERTS AGENT_INVENTORY_ALERTS AGENT_LLM_ADMIN_TOKEN
 zsh $here/up.sh --force-recreate
 now=$(running_model || true)
 [[ $now == $model ]] || { print -u2 "set-model: the agent reports '$now', not $model (model.conf already names $model)"; exit 1; }

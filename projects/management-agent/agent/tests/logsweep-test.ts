@@ -314,5 +314,30 @@ check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperat
 	check("F23: the judge sends Authorization: Bearer <token> to the LLM proxy, and none without a token", seenAuth[0] === `Bearer ${"k".repeat(48)}` && seenAuth[1] === null, JSON.stringify(seenAuth.map((a) => a?.slice(0, 12))));
 }
 
+// Housekeeping 2026-12-04: Windows event logs. The broker marks a source os "windows"; the kind is the event's
+// log/source/id (unit kept whole, message left out); a Linux line that NAMES itself "win:..." is still a Linux line;
+// Windows findings stay info until winAlerts is on, even when log alerts are on.
+{
+	const wl = (t: string, prio: number, unit: string, msg: string) => ({ t, prio, unit, msg });
+	const sweep: Sweep = { skipped: [], at: "2026-12-04T12:00:00Z", window_min: 65, sources: [
+		{ vm: "win1", status: "ok", os: "windows", lines: [wl("2026-12-04T11:10:00Z", 3, "win:System/Service Control Manager/7034", "The Alpha service terminated unexpectedly. It has done this 1 time(s)."),
+			wl("2026-12-04T11:20:00Z", 3, "win:System/Service Control Manager/7034", "The Beta service terminated unexpectedly. It has done this 3 time(s)."),
+			wl("2026-12-04T11:30:00Z", 3, "win:System/Service Control Manager/7036", "other"), wl("2026-12-04T11:40:00Z", 2, "win:System/Kernel-Power/41", "rebooted without cleanly shutting down")] },
+		{ vm: "lin1", status: "ok", lines: [wl("2026-12-04T11:10:00Z", 2, "win:System/Fake/1", "pretend"), wl("2026-12-04T11:11:00Z", 2, "win:System/Fake/2", "pretend")] },
+	] };
+	const { groups } = groupLines(sweep, {});
+	const w = groups.filter((g) => g.vm === "win1"), l = groups.filter((g) => g.vm === "lin1");
+	check("windows: events group by log/source/id whatever their text (7034 twice = one kind; 7034 and 7036 apart), marked windows",
+		w.length === 3 && w.every((g) => g.windows === true) && w.find((g) => g.unit.endsWith("/7034"))?.count === 2, JSON.stringify(w.map((g) => [g.unit, g.count])));
+	check("windows: a Linux line that names itself win:... is NOT treated as Windows (digits folded, not marked)", l.length === 1 && !l[0].windows && l[0].unit === "win:System/Fake/#", JSON.stringify(l));
+	const judge = async (gs: Group[]) => gs.map(() => "act" as Judged);
+	const off = await runSweep(sweep, null, judge, { model: "m", alerts: true, now: Date.parse("2026-12-04T12:00:00Z") });
+	const on = await runSweep(sweep, null, judge, { model: "m", alerts: true, winAlerts: true, now: Date.parse("2026-12-04T12:00:00Z") });
+	const lev = (r: any, vm: string) => (r.events as any[]).filter((e) => e.text.startsWith(`log ${vm}:`)).map((e) => e.level);
+	check("windows: with log alerts on but Windows alerts off, Windows findings are info (critical ones too) while Linux ones alert",
+		lev(off, "win1").length > 0 && lev(off, "win1").every((x) => x === "info") && lev(off, "lin1").every((x) => x === "alert") && lev(off, "lin1").length > 0, JSON.stringify([lev(off, "win1"), lev(off, "lin1")]));
+	check("windows: with Windows alerts on as well, a Windows act or critical finding alerts", lev(on, "win1").includes("alert"), JSON.stringify(lev(on, "win1")));
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);
