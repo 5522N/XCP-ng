@@ -54,3 +54,4 @@ floorplan/
 /projects/management-agent/remediation.json
 # The agent's LLM choice (set-model.sh writes it): local, like site.conf; agent/model.conf.example is the template.
 /projects/management-agent/agent/model.conf
+/projects/management-agent/PHASE10.md
