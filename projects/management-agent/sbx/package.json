@@ -1,0 +1,6 @@
+{
+  "name": "vmh000-sbx",
+  "private": true,
+  "type": "module",
+  "description": "sbx: sandboxes for harnesses (phase 11); no dependencies, Node 24+ runs the TypeScript directly"
+}
