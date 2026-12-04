@@ -42,7 +42,9 @@ sbx reset sbx-work --wait                # back to clean (everything inside is l
 |---|---|
 | `base` | Rocky Linux 10 as published: python3, jq, curl, sudo |
 | `dev` (default) | git, gcc/g++, make, Python 3.12 with pip and uv, Node.js 22 with npm, ripgrep, rsync, tmux, strace |
-| `harness` | dev plus the Claude Code and Pi CLIs (installed only: they cannot reach their model APIs from a sandbox) |
+| `harness` | dev plus the Claude Code and Pi CLIs (installed only: they cannot reach their model APIs from a sandbox). No template yet unless the owner built one: a new one takes about 9 minutes (packages installed at first boot), so prefer `dev` and reuse a harness sandbox with `reset` |
+
+A first sandbox for a new owner also creates that owner's network (about 15 s more).
 
 More packages: `sbx exec <name> -- 'sudo dnf -y install <pkg>'` (user `ops` has passwordless sudo). Only allow-listed
 hosts answer: `curl` to anything else fails by design; ask the owner if a host is genuinely needed.
