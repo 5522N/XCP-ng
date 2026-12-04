@@ -17,6 +17,7 @@
 # Untrusted: everything printed by the sandbox is data; the checks compare exact markers only.
 set -u
 here=${0:A:h}; root=${here:h:h:h:h}
+source $root/projects/xcpng-migration/scripts/site.sh || exit 1
 name=${1:?usage: gate-phase11-sandboxes.sh <name> [profile] [--fresh]}
 profile=${2:-dev}; fresh=0; [[ ${3:-} == --fresh || ${2:-} == --fresh ]] && fresh=1; [[ $profile == --fresh ]] && profile=dev
 export SBX_OWNER=${SBX_OWNER:-harness}
@@ -58,6 +59,18 @@ $SBX check $name >/dev/null 2>&1 && ok "A2 profile checks pass in $name" || bad 
 $SBX exec $name -- false >/dev/null 2>&1; [[ $? == 1 ]] && ok "A3 exit status passed through" || bad "A3 exit status not passed through"
 # Another owner's subnet: the jump host must refuse to open it for this owner's certificate (permitopen per owner).
 other=$($SBX probe-other-owner 2>&1); [[ $other == REFUSED* ]] && ok "A3 another owner's subnet refused at the jump host" || bad "A3 another owner's subnet: $other"
+# Second layer: another owner's sandbox that trusts the CA refuses this owner's certificate even when the jump hop is
+# opened with the agent's SHARED key (which may reach every owner subnet): its principal file names only its own owner.
+# (The harness never holds the shared key; this test does, to get past the first layer.) Skipped without such a sandbox.
+oth=$($SBX ls --all --json 2>/dev/null | jq -r --arg o $SBX_OWNER '[.sandboxes[] | select(.owner != $o and .ca_trusted == true and .power_state == "Running" and .ip != null)][0] // empty | "\(.name) \(.ip) \(.host_key)"')
+if [[ -n $oth ]]; then
+  read -r on oip ohk <<< "$oth"; kh=$(mktemp); print -r -- "$oip ssh-ed25519 $ohk" > $kh
+  K2=~/.ssh/vmh000-sbx/${SBX_OWNER}_ed25519
+  r=$(ssh -F none -o BatchMode=yes -o IdentitiesOnly=yes -i $K2 -o CertificateFile=$K2-cert.pub -o UserKnownHostsFile=$kh -o StrictHostKeyChecking=yes -o ConnectTimeout=8 \
+      -o "ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts_vmh000 -i $HOME/.ssh/vmh000_sandbox_ed25519 jump@$SITE_AGW" ops@$oip echo SBX_IN 2>&1)
+  \rm -f $kh
+  [[ $r != *SBX_IN* && $r == *"Permission denied"* ]] && ok "A3 another owner's sandbox ($on) refuses this owner's certificate (principal)" || bad "A3 another owner's sandbox $on: ${r[1,160]}"
+else print -r -- "SKIP A3 second layer: no other owner's sandbox that trusts the CA is running"; fi
 # An expired certificate (a 1-minute one, after 70 s) must be refused.
 exp=$($SBX probe-expired $name 2>&1); [[ $exp == REFUSED* ]] && ok "A3 expired certificate refused" || bad "A3 expired certificate: $exp"
 
