@@ -1180,7 +1180,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
   <div class="chapter-head">
     <div class="section-label">09 · the console</div>
     <h2 class="display-md" id="h-console">Chat on the left, the truth on the right</h2>
-    <p class="body-lg ink-2" style="max-width:72ch">The web console is served by the agent on the Mac's loopback interface. Sign-in is a one-time code from the command line; changes need the passkey. Since phase 9 (2026.12.01) the right-hand side opens on a fleet table with an inspector per VM, beside a network map and a 3D view of the whole environment, all drawn from the broker's reads, not from the model's answers. Most captures below run the real console code on placeholder data; the approval and backups views are real, with addresses masked.</p>
+    <p class="body-lg ink-2" style="max-width:72ch">The web console is served by the agent on the Mac's loopback interface. Sign-in is a one-time code from the command line; changes need the passkey. Since phase 9 (2026.12.01) the right-hand side opens on a fleet table with an inspector per VM, beside a network map and a 3D view of the whole environment, all drawn from the broker's reads, not from the model's answers. On the left, agent replies and the summaries the harness writes when a long conversation is compacted are rendered as markdown (escaped first, so text from a guest can never become markup), and conversations unused for three days are archived: hidden under a folded list, never deleted, and back as soon as anyone writes to them (the main, watch and triage conversations stay). Any conversation can also be ticked and archived or restored by hand. Most captures below run the real console code on placeholder data; the approval and backups views are real, with addresses masked.</p>
   </div>
   <div class="tabs" role="tablist" aria-label="Console views" id="gal-tabs"></div>
   <div class="gallery-stage">
@@ -1225,7 +1225,7 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
       <li><span><b>Accepted residuals.</b> The model runner's random ports are reachable from containers, and Docker Desktop's proxy reaches every service on the Mac's loopback. Sandboxes still upgrade from repository metadata frozen at the download site.</span></li>
     </ul>
     <ul class="list">
-      <li><span><b>Set, not tested:</b> a build or patch job surviving a broker restart under launchd; the Windows patch reboot branch; sandbox destroy through the agent (the script itself has run); the autopilot's patch retry; the first cross-owner Touch ID request. The first real monthly run is on 2026.12.09.</span></li>
+      <li><span><b>Set, not tested:</b> a build or patch job surviving a broker restart under launchd; the Windows patch reboot branch; the autopilot's patch retry; the first cross-owner Touch ID request. The first real monthly run is on 2026.12.09.</span></li>
       <li><span><b>Thresholds are starting values.</b> Only G1 met real traffic; G2–G5 act only after a clean observe period that includes patch day (from 2026.12.12).</span></li>
       <li><span><b>Backups are on the same array.</b> Nightly XO backups guard against mistakes and bad patches, not against losing the host, until the NAS arrives.</span></li>
       <li><span><b>The model is local and modest.</b> The first model, a 35B mixture-of-experts, passed 19 of 20 scripted bake-off tasks, and the current 27B model passed 20 of 20 in one run; it reports inferences as facts at times. That is acceptable only because it holds no authority.</span></li>
@@ -1235,10 +1235,10 @@ challenges.<span class="f">delete</span>(cd.challenge);          <span class="c"
 
 <footer class="footer mark">
   <div><div class="section-label">sources</div>
-    <ul><li>projects/management-agent/PLAN.md</li><li>PHASE5.md · PHASE7.md · PHASE8.md · PHASE9.md (as built)</li><li>broker/ · broker.ts · webauthn.ts · guard.ts · autopilot.ts · plans.ts · inventory.ts</li><li>agent/ · main.ts · writes.ts · duties.ts · compose.yaml · Dockerfile</li><li>projects/floorplan/architecture.json (flows)</li><li><a href="xcpng-migration.html">the host's migration to XCP-ng</a></li></ul>
+    <ul><li>projects/management-agent/PLAN.md</li><li>PHASE5.md · PHASE7.md · PHASE8.md · PHASE9.md · PHASE10.md · PHASE11.md (as built)</li><li>broker/ · broker.ts · webauthn.ts · guard.ts · autopilot.ts · plans.ts · inventory.ts</li><li>agent/ · main.ts · writes.ts · duties.ts · compose.yaml · Dockerfile</li><li>projects/floorplan/architecture.json (flows)</li><li><a href="xcpng-migration.html">the host's migration to XCP-ng</a></li></ul>
   </div>
   <div><div class="section-label">this page</div>
-    <p style="margin-top:var(--sp-3)">Written 2026.11.30, updated 2026.12.03 for phase 9 and the security deploy. One file, no network requests; images and fonts load from <code class="inline-code">docs/images</code> and <code class="inline-code">docs/fonts</code>. Keys: 1–9 chapters, T theme, ← → inside flows and the simulator, Esc closes an image.</p>
+    <p style="margin-top:var(--sp-3)">Written 2026.11.30, updated 2026.12.03 for phase 9 and the security deploy, and 2026.12.04 for phases 10 and 11 and conversation archiving. One file, no network requests; images and fonts load from <code class="inline-code">docs/images</code> and <code class="inline-code">docs/fonts</code>. Keys: 1–9 chapters, T theme, ← → inside flows and the simulator, Esc closes an image.</p>
   </div>
   <div><div class="section-label">colophon</div>
     <p style="margin-top:var(--sp-3)">Set in Instrument Sans and JetBrains Mono (both SIL Open Font License) in the Intersect design system. Screenshots by Playwright with every IPv4 address masked before capture. Fig. 0 is an isometric SVG built by <code class="inline-code">docs/figures/hero-interlock.mjs</code> with the anatomy drawing kit; rerun it after editing the figure.</p>

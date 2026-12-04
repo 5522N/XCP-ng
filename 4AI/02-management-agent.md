@@ -2,7 +2,7 @@
 
 A guide for an AI agent (or an LLM working with a person) that has to design, build and run a management agent
 for **its own user's** XCP-ng host. It is distilled from a reference implementation in this repository, built
-with Claude Code in gated phases on 30 November 2026 for a single-host home lab ("vmh000", XCP-ng 8.3 with
+with Claude Code in gated phases between 30 November and 4 December 2026 for a single-host home lab ("vmh000", XCP-ng 8.3 with
 Xen Orchestra). Your user's setup will differ in operating system, hardware, model, authenticator, network and
 appetite for risk. Treat everything labelled **Reference** as a worked example, not as the answer.
 
@@ -194,6 +194,9 @@ an accepted gap).
 Trust boundaries: the secret store is read only by the broker and the workstation-side scripts. The container
 holds three things: the broker token, its own API token and the sandbox SSH key (which opens only sandboxes).
 Approval state (passkeys, plans) lives with the broker, outside the container.
+Later phases add two more ways in, both through the broker: the agent's logged, forced-command account on each managed
+VM (phase 10), and harnesses on the workstation that reach their own sandboxes with short-lived certificates the
+broker signs (phase 11, the `sbx` command).
 
 ## 6. Phases and gates
 
@@ -450,7 +453,73 @@ figures are in brackets.
   [`gate-phase8-autopilot-service.sh`](../projects/management-agent/agent/tests/gate-phase8-autopilot-service.sh),
   [`gate-phase8-console.sh`](../projects/management-agent/agent/tests/gate-phase8-console.sh).]
 
-### Phase 9 (optional): move recurring patching into the agent
+### Phase 9: fleet console and VM inventory
+
+- **Build.** The broker reads every running non-sandbox guest over SSH on a schedule (every 6 h, and once after each
+  monthly patch run) with fixed read-only scripts: pending and security updates, reboot needed, running against
+  installed kernel, failed and watched units, top processes, ports, disks. It never runs while a patch run holds its
+  lock. A duty turns the findings into reports, in observe mode until the owner switches it to alerts. The console
+  gains a fleet table (one dense row per VM, counters that are also filters), an inspector per VM and a network view.
+- **Reference.** [`broker/inventory.ts`](../projects/management-agent/broker/inventory.ts) (and its self-test),
+  [`broker/xoupdates.ts`](../projects/management-agent/broker/xoupdates.ts) (reports when the management VM's software
+  or runtime falls behind; reports only), the console in [`agent/web/`](../projects/management-agent/agent/web/app.js).
+- **Gate.** A first live collection covers every running guest (sandboxes skipped), the console's browser tests pass on
+  placeholder data, and the duty stays in observe mode until the owner decides.
+
+### Phase 10: work inside VMs through a logged gate
+
+- **Build.** On every managed VM: the owner's own sudo account, and an agent account whose SSH key runs only a
+  forced command (a gate) that logs each request to the guest's own log (journal on Linux, the Application event log
+  on Windows) and runs only the request types the broker sends. Two tools, `vm_setup` (Linux) and `vm_exec`, each run
+  as a plan: approved with the owner's passkey, or inside a delegated window the owner opened for named VMs and a set
+  time. Every plan that touches a VM leaves an activity record whose hash must equal the line the guest logged.
+- **Reference.** [`guest/vmh-agent-gate`](../projects/xcpng-migration/guest/vmh-agent-gate) and
+  [`guest/vmh-agent-gate.ps1`](../projects/xcpng-migration/guest/vmh-agent-gate.ps1),
+  [`scripts/agent-access.sh`](../projects/xcpng-migration/scripts/agent-access.sh) (Linux) and
+  [`agent-access-win.zsh`](../projects/xcpng-migration/scripts/agent-access-win.zsh) (Windows, with a 5-minute
+  dead-man rollback of the shared keys file), [`broker/delegations.ts`](../projects/management-agent/broker/delegations.ts),
+  [`broker/activity.ts`](../projects/management-agent/broker/activity.ts).
+- **Elsewhere.** Commands through a gate run with a strict umask; anything installed for other users must set its own
+  permissions (see section 7).
+- **Gate.** On each kind of VM (agent-built Linux, a vendor Linux, the management VM, Windows): a request outside the
+  gate's list is refused and logged; an approved command runs and its activity record matches the guest's log line;
+  a window lets the named conversation work on the named VMs only, and ends on time.
+
+### Phase 11: sandboxes for coding agents (harnesses)
+
+- **Build.** Make sandboxes something Claude Code, Pi or another harness on the workstation can use directly and
+  safely:
+  1. **Tool profiles** (`base`, `dev`, `harness`): packages and pinned downloads, each download site checked against
+     the gateway's allow-list; the profile's own checks run in the sandbox before its clean snapshot.
+  2. **Templates**: a sandbox build with the profile installed, generalised and marked as a template; new sandboxes
+     clone its disk, then still run the full first-boot upgrade so a template never ships stale packages.
+  3. **Per-owner certificates**: a sandbox signing authority whose private half stays in the Keychain; the broker signs
+     a harness's OWN public key for one owner (principal `sbx-<owner>`, at most 8 hours, every certificate recorded).
+     The jump host trusts the authority per owner and lets a certificate through only to that owner's network; each
+     sandbox trusts it with a principals file naming only its owner. Two layers, each tested on its own.
+  4. **Monitoring**: per-sandbox CPU, memory, network and disk from the host, egress counted from the gateway's log,
+     lifetime tags (created, expires, profile, template age) and findings (expired, idle, template stale).
+  5. **A harness command** (`sbx`) and a skill that teaches the harness the loop: create, push, exec, pull, reset.
+- **Reference.** [`sandbox-profiles.json`](../projects/xcpng-migration/sandbox-profiles.json),
+  [`broker/sbxprofiles.ts`](../projects/management-agent/broker/sbxprofiles.ts),
+  [`broker/sbxaccess.ts`](../projects/management-agent/broker/sbxaccess.ts),
+  [`broker/sbxmon.ts`](../projects/management-agent/broker/sbxmon.ts),
+  [`scripts/sbx-ca.sh`](../projects/xcpng-migration/scripts/sbx-ca.sh),
+  [`scripts/sbx-template.sh`](../projects/xcpng-migration/scripts/sbx-template.sh),
+  [`sbx/sbx.ts`](../projects/management-agent/sbx/sbx.ts) and [`sbx/install.sh`](../projects/management-agent/sbx/install.sh),
+  [`skills/vmh-sandbox/SKILL.md`](../skills/vmh-sandbox/SKILL.md).
+- **Elsewhere.** Decide with the user whether a harness may call its model API from inside a sandbox (the reference
+  says no: the harness profile installs the CLIs only) and whether certificates need the passkey (the reference
+  says no: they are short, scoped and recorded). Measure the boot floor before setting a spawn budget.
+- **Gate.** Driven only through the harness command, as a harness would: spawn within budget, profile checks after
+  spawn and after reset, exec with the exit status passed through, another owner's network refused at the jump host,
+  another owner's sandbox refusing the certificate even with the jump hop opened, an expired certificate refused, a
+  push-test-pull loop, every monitoring field present, a reset that removes a marker. Three consecutive passes.
+  [25/25 three runs in a row for one owner, 26/26 and 27/27 for two more owners with the second layer run; dev
+  spawn 202 s from a template; script
+  [`gate-phase11-sandboxes.sh`](../projects/management-agent/agent/tests/gate-phase11-sandboxes.sh).]
+
+### Later (optional): move recurring patching into the agent
 
 - **Build.** A durable sleep in the agent that runs the monthly patch through a plan, then remove the old
   scheduled job in the same change.
@@ -552,6 +621,24 @@ Each rule is general; the reference instance follows it.
 - Allowed sites are outbound channels (a sandbox can push to a code host), and shared CDN addresses admit more than
   the allowed name.
 - The hypervisor cannot see quiet data destruction at normal rates; the guard is not malware detection.
+
+**Phases 10 and 11 (added 2026-12-04)**
+- *Run `cloud-init status --format json` as root.* On a current Rocky 10 image the unprivileged call crashes (the run
+  directory is unreadable), which failed a template build; every build waited on it.
+- *Do not wait for the hypervisor to report a sandbox's address.* The guest agent's report arrives one to two minutes
+  late; wait for SSH on the address the network card is locked to, with the pinned host key, and order the guest agent
+  after network-online.
+- *Measure the firmware floor before setting a spawn budget.* UEFI guests on the reference host spend 34-55 s per boot
+  before the kernel, and a sandbox build boots twice (first boot, then the halted clean baseline).
+- *A plan approved while another job holds the lock must be started again later.* Otherwise the approval is spent and
+  nothing runs; the reference agent retries approved harness plans every minute.
+- *Write a contract test between every client and the broker route it calls.* Two clients sent `vm` where the route
+  read `name`; only a live run found it.
+- *A durable timer sleeps until its stored time.* Shortening a duty's interval takes effect only after the old next run.
+- *A conversation summary may be stored as a user message.* The harness wraps it in a fixed sentence and tags; render
+  it as the agent's own text (escaped markdown), not as the owner's.
+- *Commands through a gate run with a strict umask.* Anything installed for other users must start with `umask 022`
+  or end with a `chmod`; an update once left a runtime unreadable to its own service user.
 
 ## 8. Variance reference
 
@@ -656,7 +743,14 @@ entry with a new correction entry, never by editing history.
 | [`../projects/management-agent/agent/src/ui.ts`](../projects/management-agent/agent/src/ui.ts) | Console routes, login, approvals relay |
 | [`../projects/management-agent/agent/src/mcp.ts`](../projects/management-agent/agent/src/mcp.ts) | MCP endpoint without an approve tool |
 | [`../projects/management-agent/agent/compose.yaml`](../projects/management-agent/agent/compose.yaml), [`Dockerfile`](../projects/management-agent/agent/Dockerfile), [`up.sh`](../projects/management-agent/agent/up.sh) | Container hardening and secret hand-over |
-| [`../projects/management-agent/agent/tests/`](../projects/management-agent/agent/tests/gate-phase3.sh) | Gate scripts for phases 3, 7 and 8 (they change real VMs) |
+| [`../projects/management-agent/agent/tests/`](../projects/management-agent/agent/tests/gate-phase3.sh) | Gate scripts for phases 3, 7, 8 and 11 (they change real VMs) |
+| [`../projects/management-agent/agent/src/archive.ts`](../projects/management-agent/agent/src/archive.ts) | Conversation archiving rules (hide after 3 unused days; never delete) |
+| [`../projects/management-agent/broker/inventory.ts`](../projects/management-agent/broker/inventory.ts) | Phase 9 VM inventory |
+| [`../projects/management-agent/broker/delegations.ts`](../projects/management-agent/broker/delegations.ts), [`activity.ts`](../projects/management-agent/broker/activity.ts) | Phase 10 delegated windows and per-VM activity records |
+| [`../projects/xcpng-migration/guest/`](../projects/xcpng-migration/guest/vmh-agent-gate) | Phase 10 forced-command gates (Linux and Windows) |
+| [`../projects/management-agent/broker/sbxprofiles.ts`](../projects/management-agent/broker/sbxprofiles.ts), [`sbxaccess.ts`](../projects/management-agent/broker/sbxaccess.ts), [`sbxmon.ts`](../projects/management-agent/broker/sbxmon.ts) | Phase 11 tool profiles, sandbox certificates, sandbox monitoring |
+| [`../projects/management-agent/sbx/sbx.ts`](../projects/management-agent/sbx/sbx.ts), [`../skills/vmh-sandbox/SKILL.md`](../skills/vmh-sandbox/SKILL.md) | Phase 11 harness command and its skill |
+| [`../projects/xcpng-migration/scripts/sbx-template.sh`](../projects/xcpng-migration/scripts/sbx-template.sh), [`sbx-ca.sh`](../projects/xcpng-migration/scripts/sbx-ca.sh) | Phase 11 templates and the signing authority |
 | [`../projects/xcpng-migration/scripts/secrets.sh`](../projects/xcpng-migration/scripts/secrets.sh) | The one secret loader |
 | [`../projects/xcpng-migration/scripts/with-ops-lock.sh`](../projects/xcpng-migration/scripts/with-ops-lock.sh) | The operation lock for people and assistants |
 | [`../projects/xcpng-migration/scripts/xo-api.sh`](../projects/xcpng-migration/scripts/xo-api.sh) | XO REST wrapper (token on stdin) |

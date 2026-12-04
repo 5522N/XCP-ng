@@ -242,7 +242,8 @@ holds credentials. Its design is in `PLAN.md` and `PHASE5.md`–`PHASE8.md`, its
   `jump` user has no key, and only NIC 0 remains. Removing the last owner network with `agents-net.sh remove` makes
   it idle; the next sandbox build brings it back. Tested 2026-11-30, including across an agent-gw reboot.
 - **Sandboxes** are VMs tagged `sandbox`, `owner:<name>` and `no-auto-patch`, with a snapshot `clean`.
-  - Build: `zsh $P/scripts/new-vm.sh <distro> <name> <vcpus> <memGiB> <diskGiB> sandbox <owner>`.
+  - Build: `zsh $P/scripts/new-vm.sh <distro> <name> <vcpus> <memGiB> <diskGiB> sandbox <owner> [profile]`
+    (env `NEWVM_EXPIRES` sets a lifetime tag). With a profile it clones the newest template of that profile and distro.
   - Reset or destroy: `zsh $P/scripts/sandbox-op.sh reset|destroy <name> <owner>` (it re-checks the owner tag and
     network on dom0). Run both under `with-ops-lock.sh`.
   - In the agent, the owner is the conversation's name: a named conversation sees and touches only its own owner's
@@ -250,6 +251,20 @@ holds credentials. Its design is in `PLAN.md` and `PHASE5.md`–`PHASE8.md`, its
   - Normally the agent does this. Create and reset run by policy inside the quota (16 vCPU / 64 GiB / 600 GiB in
     total; 8 / 32 / 300 per owner). Destroy and anything over quota wait for the owner's Touch ID.
   - Destroying a sandbox by hand still needs the owner's OK, as for any VM.
+- **Sandboxes for harnesses** (phase 11, PHASE11.md, since 2026-12-04). Claude Code and Pi use `sbx` (skill
+  `vmh-sandbox`), never the scripts above: `sbx new <name> --profile dev --wait`, `sbx exec|ssh|push|pull|reset`.
+  - Owners: `claude-code` (default), `pi` (`SBX_OWNER=pi`), `harness` (tests and template builds).
+  - Profiles in `$P/sandbox-profiles.json` (`base`, `dev`, `harness`); their download hosts must be on agent-gw's
+    allow-list (the broker self-test checks).
+  - Templates: `with-ops-lock.sh --vm <tpl> … -- zsh $P/scripts/sbx-template.sh build <profile> <distro>` (name it
+    with `SBX_TEMPLATE_NAME` so the lock and a guard hold can name it first). A dev spawn takes ~200 s; UEFI boots
+    are the floor (accepted by the owner).
+  - Access: the broker signs a harness's own key (`POST /v1/sandboxes/<name>/access`, principal `sbx-<owner>`,
+    ≤ 8 h, no Touch ID, recorded in `~/.local/share/vmh000-xcpng/sbx-access.jsonl`); the CA's private half is
+    Keychain `SANDBOX_CA_KEY` (`$P/scripts/sbx-ca.sh`). Sandboxes from before phase 11 do not trust it.
+  - Monitoring: `sbx status <name>` and the broker's `/v1/sandboxes` (dom0 figures, egress, lifetime, findings).
+  - Live gate: `projects/management-agent/agent/tests/gate-phase11-sandboxes.sh <name> [profile] [--fresh]` (changes
+    real VMs: tell the owner first; it holds the sandbox in the guard).
 - **Reaching one:** only with the sandbox key, through agent-gw's restricted `jump` user:
   `ssh -i ~/.ssh/vmh000_sandbox_ed25519 -o "ProxyCommand=ssh -W %h:%p -i ~/.ssh/vmh000_sandbox_ed25519 jump@$SITE_AGW" ops@<sandbox address>`.
   The admin key does not open sandboxes, and the sandbox key opens nothing else.
