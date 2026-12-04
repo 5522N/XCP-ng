@@ -59,7 +59,7 @@ $SBX check $name >/dev/null 2>&1 && ok "A2 profile checks pass in $name" || bad 
 [[ "$($SBX exec $name -- echo SBX_GATE_OK 2>/dev/null)" == SBX_GATE_OK ]] && ok "A3 exec through the owner's certificate" || bad "A3 exec through the owner's certificate"
 $SBX exec $name -- false >/dev/null 2>&1; [[ $? == 1 ]] && ok "A3 exit status passed through" || bad "A3 exit status not passed through"
 # Another owner's subnet: the jump host must refuse to open it for this owner's certificate (permitopen per owner).
-other=$($SBX probe-other-owner 2>&1); [[ $other == REFUSED* ]] && ok "A3 another owner's subnet refused at the jump host" || bad "A3 another owner's subnet: $other"
+other=$($SBX probe-other-owner 2>/dev/null | tail -1); [[ $other == REFUSED* ]] && ok "A3 another owner's subnet refused at the jump host" || bad "A3 another owner's subnet: $other"
 # Second layer: another owner's sandbox that trusts the CA refuses this owner's certificate even when the jump hop is
 # opened with the agent's SHARED key (which may reach every owner subnet): its principal file names only its own owner.
 # (The harness never holds the shared key; this test does, to get past the first layer.) Skipped without such a sandbox.
@@ -73,7 +73,7 @@ if [[ -n $oth ]]; then
   [[ $r != *SBX_IN* && $r == *"Permission denied"* ]] && ok "A3 another owner's sandbox ($on) refuses this owner's certificate (principal)" || bad "A3 another owner's sandbox $on: ${r[1,160]}"
 else print -r -- "SKIP A3 second layer: no other owner's sandbox that trusts the CA is running"; fi
 # An expired certificate (a 1-minute one, after 70 s) must be refused.
-exp=$($SBX probe-expired $name 2>&1); [[ $exp == REFUSED* ]] && ok "A3 expired certificate refused" || bad "A3 expired certificate: $exp"
+exp=$($SBX probe-expired $name 2>/dev/null | tail -1); [[ $exp == REFUSED* ]] && ok "A3 expired certificate refused" || bad "A3 expired certificate: $exp"
 
 # --- A4: the harness loop -------------------------------------------------------------------------------------------
 proj=$(mktemp -d)/gate11-proj; mkdir -p $proj
