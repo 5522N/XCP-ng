@@ -43,7 +43,7 @@ import { createMcp } from "./mcp.ts";
 import { createSandboxTools } from "./sandbox.ts";
 import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
 import { printableLines, registerOwnSecret, scrubAll, scrubJson } from "./scrub.ts";
-import { createUi } from "./ui.ts";
+import { createUi, startApprovedHarnessPlans } from "./ui.ts";
 
 const context = BACKGROUND_CONTEXT;
 const env = (k: string, d: string) => process.env[k] ?? d;
@@ -513,6 +513,8 @@ async function triageTick() {
 	} finally { triageBusy = false; }
 }
 setInterval(() => { triageTick().catch(() => {}); }, 60_000).unref();
+// Phase 11: approved plans with no waiting tool (console, sbx, MCP) that could not start at approval time (operation lock).
+setInterval(() => { startApprovedHarnessPlans({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(`harness plans: ${m}`)).catch(() => {}); }, 60_000).unref();
 
 // F02: a request listener must never let a rejection escape. node:http does not observe the promise an async listener
 // returns, so a throw outside the try below (once: `new URL()` of the raw request target, which rejects "GET //" and

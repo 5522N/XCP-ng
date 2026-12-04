@@ -483,5 +483,23 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 		runsAfterApproval("console-stop-1") && runsAfterApproval("sbx:sandbox_destroy:sbx-a:1796410000000") && runsAfterApproval("mcp:pi:sandbox_create:sbx-b:1")
 		&& !runsAfterApproval("t-123-abc") && !runsAfterApproval("sbxsandbox") && !runsAfterApproval(undefined) && !runsAfterApproval("x-sbx:"));
 }
+// Phase 11 (found live 19:00): an approved harness plan whose start met a held operation lock stayed approved and unrun.
+// The agent now starts approved harness/console plans every minute; a held lock (423) just waits for the next round.
+{
+	const { startApprovedHarnessPlans } = await import("../src/ui.ts");
+	brokerCalls.length = 0;
+	let lockHeld = true;
+	brokerReply = (m, u) => (m === "GET" && u.includes("/v1/plans?status=approved") ? { status: 200, body: [
+			{ id: "p-sbxaaaaaaaaa", status: "approved", key: "sbx:sandbox_destroy:sbx-a:1" }, { id: "p-agentaaaaaa", status: "approved", key: "t-12-abc" },
+			{ id: "p-mcpaaaaaaaa", status: "approved", key: "mcp:pi:sandbox_create:sbx-b:1" }] }
+		: m === "POST" && u.endsWith("/execute") ? (lockHeld ? { status: 423, body: { error: "operation lock: held" } } : { status: 200, body: { status: "executing" } }) : { status: 404, body: {} });
+	const logs: string[] = [];
+	const r1 = await startApprovedHarnessPlans({ url: "http://broker.invalid", token: "t" }, (m: string) => logs.push(m));
+	lockHeld = false;
+	const r2 = await startApprovedHarnessPlans({ url: "http://broker.invalid", token: "t" }, (m: string) => logs.push(m));
+	const ex = brokerCalls.filter((c) => c.url.endsWith("/execute")).map((c) => c.url.split("/").at(-2));
+	check("p11: approved sbx/MCP plans are started (lock held: retried next round); the agent's own plans are left to their tools",
+		r1.started === 0 && r1.waiting === 2 && r2.started === 2 && !ex.includes("p-agentaaaaaa") && ex.filter((x) => x === "p-sbxaaaaaaaaa").length === 2, JSON.stringify({ r1, r2, ex }));
+}
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

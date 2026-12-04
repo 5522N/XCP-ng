@@ -328,9 +328,16 @@ export function createUi(d: Deps) {
 				// A plan the console made (STOP / RELEASE), or a harness made (sbx, MCP; phase 11), has no waiting tool: the
 				// console executes it once approved.
 				if (runsAfterApproval(plan.key) && plan.status === "approved") {
-					const ran: any = await brokerPost(d.broker, `plans/${id}/execute`, {});
-					d.log(`ui: console plan ${id} approved and started (${ran.status})`);
-					json(res, 200, { plan: ran, wake: "delivered: started by the console" });
+					// The approval stands even when the start fails (a held operation lock, 423): the agent's minute loop
+					// (startApprovedHarnessPlans) starts it later. Before, that answer read as "approve refused".
+					try {
+						const ran: any = await brokerPost(d.broker, `plans/${id}/execute`, {});
+						d.log(`ui: console plan ${id} approved and started (${ran.status})`);
+						json(res, 200, { plan: ran, wake: "delivered: started by the console" });
+					} catch (e: any) {
+						d.log(`ui: plan ${id} approved; not started yet (${String(e?.message ?? e).slice(0, 120)}): the agent retries every minute`);
+						json(res, 200, { plan, wake: "approved: it starts as soon as the operation lock is free" });
+					}
 					return true;
 				}
 				const woke = taskId === undefined ? "no task" : await harness.signal(taskId, Approval, DECISION_KEY, { outcome: plan.status === "approved" ? "approved" : "denied" }, context).catch((e: any) => `error: ${e?.message ?? e}`);
@@ -438,4 +445,18 @@ export function createUi(d: Deps) {
  *  the console's own (console-…), and those a harness made through `sbx` (sbx:…) or MCP (mcp:…). */
 export function runsAfterApproval(key: unknown): boolean {
 	return typeof key === "string" && /^(console-|sbx:|mcp:)/.test(key);
+}
+
+/** Phase 11: start every APPROVED plan that has no tool waiting for it (runsAfterApproval: console, sbx, MCP), e.g. one
+ *  the owner approved while the operation lock was held. Called every minute by main.ts. A held lock (423) waits for the
+ *  next round; any other refusal is logged. Never touches the agent's own plans (their tools run them). */
+export async function startApprovedHarnessPlans(broker: BrokerConfig, log: (m: string) => void): Promise<{ started: number; waiting: number }> {
+	const list: any = await brokerGet(broker, "plans?status=approved");
+	let started = 0, waiting = 0;
+	for (const p of Array.isArray(list) ? list : []) {
+		if (p?.status !== "approved" || !runsAfterApproval(p.key) || !/^p-[a-z0-9]{6,40}$/.test(String(p.id))) continue;
+		try { await brokerPost(broker, `plans/${p.id}/execute`, {}); started++; log(`approved plan ${p.id} started`); }
+		catch (e: any) { waiting++; if (e?.status !== 423) log(`approved plan ${p.id} not started: ${String(e?.message ?? e).slice(0, 160)}`); }
+	}
+	return { started, waiting };
 }
