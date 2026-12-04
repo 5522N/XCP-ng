@@ -39,7 +39,10 @@ snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: app
 [[ $snapid =~ '^[0-9a-f-]{36}$' ]] || { print -r -- "AGENT_ACCESS_FAILED $vm: snapshot failed: nothing done"; exit 1; }
 print -r -- "$(date +%T) $vm: snapshot $snapid"
 
-# 1-4. The guest steps, one statement per line (powershell -Command - runs stdin line by line). Placeholders filled below.
+# 1-4. The guest steps. powershell -Command - runs stdin LINE BY LINE and carries on after a line that fails, even under
+# $ErrorActionPreference = 'Stop' (checked live 2026-12-04: a throw, then the next line still ran). So the payload is sent
+# as ONE script block (base64 of its UTF-8 text, on one line; a 15 KB line arrived whole in the same test): inside the
+# block the first error ends everything after it. Placeholders filled below.
 payload=$(cat <<'PSEOF'
 $ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue'
 $base = 'C:\ProgramData\vmh-agent'; $keys = Join-Path $env:ProgramData 'ssh\administrators_authorized_keys'; $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -53,13 +56,15 @@ $line = [Text.Encoding]::ASCII.GetString([Convert]::FromBase64String('__K64__'))
 $bak = "$keys.vmh-bak-$stamp"; [IO.File]::WriteAllBytes($bak, [IO.File]::ReadAllBytes($keys))
 $restore = "[IO.File]::WriteAllBytes('$keys', [IO.File]::ReadAllBytes('$bak'))"; $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($restore))
 Register-ScheduledTask -TaskName 'vmh-agent-keys-rollback' -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -EncodedCommand $enc") -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5)) -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+if (-not (Test-Path -LiteralPath $bak) -or -not (Get-ScheduledTask -TaskName 'vmh-agent-keys-rollback' -ErrorAction SilentlyContinue)) { throw 'no backup or no rollback task: the keys file was not touched' }
 $kept = @([IO.File]::ReadAllText($keys) -split "`r?`n" | Where-Object { $_.Trim() -ne '' -and $_ -notlike "*$blob*" })
 [IO.File]::WriteAllText($keys, ((@($kept) + $line) -join "`r`n") + "`r`n", (New-Object Text.UTF8Encoding($false)))
 "AGENT_ACCOUNT_DONE lines=$(@($kept).Count + 1) backup=$bak"
 PSEOF
 )
 payload=${payload//__G64__/$g64}; payload=${payload//__K64__/$k64}; payload=${payload//__B64__/$b64}
-out=$(print -r -- $payload | $A 2>&1 | tr -d '\r')
+pb=$(print -r -- $payload | base64 | tr -d '\n')
+out=$(print -r -- "\$ErrorActionPreference = 'Stop'; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$pb'))))" | $A 2>&1 | tr -d '\r')
 if [[ $out != *AGENT_ACCOUNT_DONE* ]]; then
   # Did the edit happen? The task exists only if the steps reached it: then the file restores itself in 5 min.
   print -r -- "AGENT_ACCESS_FAILED $vm: the guest steps stopped (snapshot $snapid kept; if the keys file was already changed, the rollback task restores it within 5 min): ${${out//[[:cntrl:]]/?}[1,300]}"; exit 1
@@ -77,12 +82,24 @@ who=$(print -r -- $probe | $G "run-root $ref" 2>&1 | tr -d '\r'); wl=("${(@f)who
 want=$(print -r -- $probe | shasum -a 256 | cut -d' ' -f1)
 ev=$(print -r -- "Get-EventLog -LogName Application -Source vmh-agent -Newest 20 | Where-Object { \$_.EventID -eq 1000 -and \$_.Message -like 'ref=$ref *' } | ForEach-Object { \$_.Message }" | $A 2>&1 | tr -d '\r')
 [[ $ev == *"sha256=$want"* ]] || fail "the event log does not show the probe $ref with the hash of what was sent ($want)"
-# c) the agent's key runs nothing but the gate.
+# c) through sshd and Windows PowerShell 5.1 (which the offline pwsh test cannot show): a payload that writes to stderr
+# and ends "exit 7" comes back with exit code 7, and the gate logs event 1002 exit=7.
+ref7=probe7-$(date +%s)
+print -r -- "[Console]::Error.WriteLine('PROBE_STDERR'); exit 7" | $G "run-root $ref7" >/dev/null 2>&1; rc7=$?
+(( rc7 == 7 )) || fail "the gate did not return the payload's exit code (7; got $rc7)"
+ev7=$(print -r -- "Get-EventLog -LogName Application -Source vmh-agent -Newest 20 | Where-Object { \$_.EventID -eq 1002 -and \$_.Message -eq 'ref=$ref7 exit=7' } | Measure-Object | ForEach-Object { 'N=' + \$_.Count }" | $A 2>&1 | tr -d '\r')
+[[ $ev7 == *N=1* ]] || fail "the event log does not show exit=7 for $ref7 ('${${ev7//[[:cntrl:]]/?}[1,120]}')"
+# d) the agent's key runs nothing but the gate.
 other=$(print -r -- '' | $G "whoami" 2>&1 | tr -d '\r')
 [[ $other == *refused* ]] || fail "the agent's key ran a request that is not the gate's ('${${other//[[:cntrl:]]/?}[1,200]}')"
 # All proven: cancel the rollback (the Administrator route, again over a new connection).
 [[ $(print -r -- "Unregister-ScheduledTask -TaskName 'vmh-agent-keys-rollback' -Confirm:\$false; 'ROLLBACK_CANCELLED'" | $A 2>&1 | tr -d '\r') == *ROLLBACK_CANCELLED* ]] || fail "could not cancel the rollback task (it will restore the keys file: re-run the install)"
-print -r -- "$(date +%T) $vm: Administrator route, gate (hash $want logged), refusal proven; rollback cancelled"
+# Proven again AFTER the cancel: had the task fired just before it, the keys file is back to the old one and the agent's
+# line is gone (then re-run the install).
+[[ $(print -r -- '"ADMIN_OK"' | $A 2>&1 | tr -d '\r') == *ADMIN_OK* ]] || { print -r -- "AGENT_ACCESS_FAILED $vm: the Administrator route does not answer after the cancel (snapshot $snapid kept): use the console"; exit 1; }
+who2=$(print -r -- $probe | $G "run-root probe2-$(date +%s)" 2>&1 | tr -d '\r'); wl2=("${(@f)who2}")
+[[ ${wl2[-1]} == vmh-agent ]] || { print -r -- "AGENT_ACCESS_FAILED $vm: the gate no longer answers after the cancel (the rollback may have fired first: re-run the install; snapshot $snapid kept)"; exit 1; }
+print -r -- "$(date +%T) $vm: Administrator route, gate (hash $want logged), exit code, refusal proven; rollback cancelled; both routes proven again"
 ssh -o BatchMode=yes -o LogLevel=ERROR -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0 "xe vm-param-add uuid=$uuid param-name=tags param-key=vmh-agent" || { print -r -- "AGENT_ACCESS_FAILED $vm: could not tag it vmh-agent (snapshot $snapid kept; the keys change stands)"; exit 1; }
 xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && print -r -- "$(date +%T) $vm: snapshot deleted"
 print -r -- "AGENT_ACCESS_OK $vm (Windows: Administrator route kept, gate answers as vmh-agent and logs to the Application event log, other requests refused; tagged vmh-agent)"
