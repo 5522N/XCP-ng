@@ -46,12 +46,15 @@ uuid=$(jq -r '.[0].uuid' <<< $vm); ip=$(jq -r '.[0].mainIpAddress // empty' <<< 
 [[ ${(L)uuid} == ${(L)expect} ]] || die "the VM called $vmname is not the one this plan was approved for (uuid $uuid, expected $expect): nothing done"
 jq -e '.[0].tags | type == "array"' <<< $vm >/dev/null || die "could not read the VM's tags: nothing done"
 jq -e '.[0].tags | (index("sandbox") or index("contained"))' <<< $vm >/dev/null && die "tagged sandbox or contained: nothing done"
-# Agent-built, or a long-lived guest given the agent's account (vmh-agent), never the gateway (infra) or Windows (stage 6).
+# Agent-built, or a long-lived guest given the agent's account (vmh-agent), never the gateway (infra). Windows (stage 6,
+# 2026-12-04): only with the agent's account (its gate, guest/vmh-agent-gate.ps1), only exec; the command is PowerShell.
 built=0; jq -e '.[0].tags | index("agent-built")' <<< $vm >/dev/null && built=1
+win=0; jq -e '.[0].tags | index("os:windows")' <<< $vm >/dev/null && { win=1; built=0; }
 if (( ! built )); then
   jq -e '.[0].tags | index("vmh-agent")' <<< $vm >/dev/null || die "neither agent-built nor given the agent's account (vmh-agent): nothing done"
-  jq -e '.[0].tags | (index("infra") or index("os:windows"))' <<< $vm >/dev/null && die "tagged infra or os:windows: nothing done"
+  jq -e '.[0].tags | index("infra")' <<< $vm >/dev/null && die "tagged infra: nothing done"
 fi
+(( win )) && [[ $mode == setup ]] && die "the typed set-up is for Linux; on Windows use exec with a PowerShell script: nothing done"
 [[ $(jq -r '.[0].power_state' <<< $vm) == Running && -n $ip ]] || die "VM not running or no IP reported"
 isxo=0; [[ $ip == $SITE_XO ]] && isxo=1
 
@@ -80,8 +83,11 @@ uuidre='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 vu=${(L)uuid}
 [[ $vu =~ $uuidre ]] || die "XO gave no usable uuid for the VM"
 vu_le="${vu[7,8]}${vu[5,6]}${vu[3,4]}${vu[1,2]}-${vu[12,13]}${vu[10,11]}-${vu[17,18]}${vu[15,16]}-${vu[20,36]}"
-ids=$(R 60 'cat /sys/hypervisor/uuid /sys/class/dmi/id/product_uuid 2>/dev/null; true'); rc=$?
-(( rc == 255 )) && die "SSH to ops@$ip failed"
+# Windows reports the SMBIOS UUID (Win32_ComputerSystemProduct), which Xen sets from the VM's uuid (either byte order
+# is accepted below, as on Linux). Its output ends lines with CR LF: the loop strips all white space.
+if (( win )); then ids=$(R 60 '(Get-CimInstance -ClassName Win32_ComputerSystemProduct).UUID'); rc=$?
+else ids=$(R 60 'cat /sys/hypervisor/uuid /sys/class/dmi/id/product_uuid 2>/dev/null; true'); rc=$?; fi
+(( rc == 255 )) && die "SSH to the guest at $ip failed"
 (( rc == 0 )) || die "could not read the system UUID of the host at $ip (exit $rc)"
 seen=() same=0
 for l in ${(f)ids}; do
@@ -92,11 +98,17 @@ for l in ${(f)ids}; do
 done
 (( ${#seen} )) || die "could not read the system UUID of the host at $ip"
 (( same )) || die "the host at $ip is not this VM (its uuid ${seen[*]}, XO's $uuid): nothing done"
-osid=$(R 60 '. /etc/os-release; echo $ID') || die "could not read the guest's OS"
+if (( win )); then osid=windows
+else osid=$(R 60 '. /etc/os-release; echo $ID') || die "could not read the guest's OS"; fi
 log "identity checked (uuid $uuid, $osid; route $route); plan $planid"
 # Azure Arc (the RHEL guest feeds Sentinel): its status before, compared after the work. An agent that was not Connected
 # before does not fail the run; one that WAS and is not afterwards does (snapshot kept).
-arc() { R 60 'command -v azcmagent >/dev/null 2>&1 || { echo none; exit 0; }; azcmagent show 2>/dev/null | sed -n "s/^Agent Status *: *//p" | head -1' 2>/dev/null; }
+if (( win )); then
+  # The Windows agent: azcmagent.exe in Program Files, the same "Agent Status : Connected" line (PowerShell through the gate).
+  arc() { R 60 '$a = Join-Path $env:ProgramFiles "AzureConnectedMachineAgent\azcmagent.exe"; if (-not (Test-Path -LiteralPath $a)) { "none"; exit 0 }; $m = & $a show 2>$null | Select-String -Pattern "^Agent Status\s*:\s*(.*)$" | Select-Object -First 1; if ($m) { $m.Matches[0].Groups[1].Value.Trim() }' 2>/dev/null; }
+else
+  arc() { R 60 'command -v azcmagent >/dev/null 2>&1 || { echo none; exit 0; }; azcmagent show 2>/dev/null | sed -n "s/^Agent Status *: *//p" | head -1' 2>/dev/null; }
+fi
 arc0=$(arc); arc0=${arc0//[[:space:]]/}
 [[ $arc0 == none || -z $arc0 ]] || log "Azure Arc agent before: $arc0"
 
@@ -255,7 +267,12 @@ else
   as=$(jq -r '.as' $spec); cwd=$(jq -r '.cwd' $spec); tmin=$(jq -r '.timeout_min' $spec); cmd=$(jq -r '.command' $spec)
   [[ $as == root || $as == ops ]] || fail "as: root or ops"
   [[ $tmin == <1-120> ]] || fail "timeout_min out of range"
-  [[ $cwd == /* && $cwd != *[[:cntrl:]]* ]] || fail "cwd not allowed"
+  if (( win )); then
+    # The same rule as the broker's WIN_CWD_RE: a drive path, no spaces, quotes, wildcards, redirection or control characters.
+    [[ $as == root && $cwd =~ '^[A-Za-z]:\\[^"*?<>|[:space:][:cntrl:]'"'"']*$' ]] || fail "Windows: as root, cwd a drive path without spaces or quotes"
+  else
+    [[ $cwd == /* && $cwd != *[[:cntrl:]]* ]] || fail "cwd not allowed"
+  fi
   # The command goes to the guest on STDIN, exactly as approved, never through another layer of quoting.
   # The whole command is read from stdin FIRST, then run with stdin from /dev/null (review 2026-12-03): with `bash -s` a
   # line that reads stdin (a prompt, read, a nested ssh) would swallow the lines after it, so what ran would differ from
@@ -272,6 +289,7 @@ else
     # "As ops" goes through the gate as the agent's own account, which cannot enter ops's home (mode 700): the default
     # directory /home/ops then means the agent's own home (the gate's default). Seen live 2026-12-04: exit 126.
     [[ $gv == run-user && $cwd == /home/ops ]] && cwd=
+    # Windows: the command is a PowerShell script, run by the gate in a new powershell.exe with an empty stdin.
     psum=$(print -r -- $cmd | shasum -a 256 | cut -d' ' -f1); log "payload sha256 $psum"; meta "payload-sha256 $psum"
     out=$(print -r -- $cmd | perl -e 'alarm shift; exec @ARGV' $(( tmin * 60 )) $G "$gv $planid${cwd:+ $cwd}" 2>&1); rc=$?
   else

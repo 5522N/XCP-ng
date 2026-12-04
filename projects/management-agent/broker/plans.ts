@@ -90,6 +90,11 @@ const POLICY_APPROVED = new Set(["sandbox_create", "sandbox_reset"]);
 // shown to the owner in full before Touch ID; the agent runs exactly these, once).
 // B2 (review of 2026-12-02): EXEC_COMMAND_MAX is also what the approval card shows: the whole command, never a cut one.
 const EXEC_COMMAND_MAX = 2000, EXEC_CWD_MAX = 300;
+/** Windows vm_exec (phase 10 stage 6): the default directory (the gate's work folder) and the rule for a given one: a
+ *  drive path, no spaces (the gate splits its request on them), no quotes, wildcards, redirection or control characters.
+ *  The gate on the guest checks the same shape again. */
+const WIN_EXEC_CWD = "C:\\ProgramData\\vmh-agent\\work";
+const WIN_CWD_RE = /^[A-Za-z]:\\[^\s"'*?<>|\u0000-\u001f\u007f]*$/;
 /** B2: characters that can make the text the owner sees differ from what runs: control characters other than line feed
  *  and tab (\p{Cc}), invisible format characters (\p{Cf}: bidi overrides and isolates U+202A-202E and U+2066-2069, zero
  *  widths U+200B-200F, U+FEFF, …) and the Unicode line and paragraph separators. A command or cwd holding any is refused. */
@@ -426,12 +431,14 @@ export function createPlans(d: Deps) {
 				if (tags.includes("sandbox")) throw new d.VerbError(403, `${vm.name} is a sandbox: use sandbox_exec`);
 				// Stage 5: besides the VMs it built, the agent may change a long-lived guest once that guest has the agent's own
 				// logged account (agent-access.sh tags it vmh-agent): through the gate only, never the legacy root route. Never
-				// the sandbox gateway (infra) and not Windows yet (stage 6).
-				if (!tags.includes("agent-built")) {
+				// the sandbox gateway (infra). Windows (stage 6, 2026-12-04): only with the agent's account (its gate,
+				// guest/vmh-agent-gate.ps1), only vm_exec, and the command is a PowerShell script.
+				const windows = tags.includes("os:windows");
+				if (!tags.includes("agent-built") || windows) {
 					if (!tags.includes("vmh-agent")) throw new d.VerbError(403, `${vm.name} is neither agent-built nor given the agent's logged account (tag "vmh-agent", scripts/agent-access.sh install): the agent cannot change its inside`);
 					if (tags.includes("infra")) throw new d.VerbError(403, `${vm.name} is infrastructure (tag infra): its inside is changed by its own setup script, not by vm_setup/vm_exec`);
-					if (tags.includes("os:windows")) throw new d.VerbError(409, `${vm.name} runs Windows: not supported yet (phase 10 stage 6)`);
 				}
+				if (windows && verb === "vm_setup") throw new d.VerbError(409, `${vm.name} runs Windows: the typed set-up is for Linux; use vm_exec with a PowerShell script`);
 				if (!vm.ip) throw new d.VerbError(409, `${vm.name} reports no IP address: is its guest agent running?`);
 				// The Xen Orchestra VM: always the owner's Touch ID, never a window, never during a backup (checked at execute).
 				const isXo = !!(d.xoAddr && vm.ip === d.xoAddr);
@@ -441,19 +448,28 @@ export function createPlans(d: Deps) {
 					const spec = checkSetup(a, bad);
 					return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, distro: vm.distro, spec, ...(isXo ? { xo: true } : {}) }, summary: describeSetup(vm.name, spec) + xoNote };
 				}
-				const asRoot = a?.as_root === true, built = tags.includes("agent-built");
+				// Windows: the agent's account IS an administrator (there is no lesser user), so it always runs "as root" (the gate's
+				// run-root), whatever as_root says; the default directory is the gate's own work folder.
+				const asRoot = a?.as_root === true || windows, built = tags.includes("agent-built") && !windows;
 				// A long-lived guest has no ops account: "not as root" there means the agent's own account (through the gate).
-				const command = a?.command, cwd = a?.cwd ?? (built ? "/home/ops" : asRoot ? "/root" : "/home/vmh-agent");
+				const command = a?.command, cwd = a?.cwd ?? (windows ? WIN_EXEC_CWD : built ? "/home/ops" : asRoot ? "/root" : "/home/vmh-agent");
 				const tmin = a?.timeout_min === undefined ? EXEC_TIMEOUT_MIN.default : Number(a.timeout_min);
 				if (typeof command !== "string" || !command.trim() || command.length > EXEC_COMMAND_MAX)
 					throw bad(`command: a shell command line of 1-${EXEC_COMMAND_MAX} characters`);
 				if (!execTextShowable(command) || (typeof cwd === "string" && !execTextShowable(cwd)))
 					throw bad("command and cwd may not hold control characters (other than line feed and tab), invisible format characters (bidi overrides, zero-width) or Unicode line separators: the owner must see exactly what runs");
-				if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.length > EXEC_CWD_MAX || /[\u0000-\u001f\u007f]/.test(cwd))
+				if (windows) {
+					// The gate splits its request on spaces and takes a drive path: no spaces, quotes or wildcard characters.
+					if (typeof cwd !== "string" || cwd.length > EXEC_CWD_MAX || !WIN_CWD_RE.test(cwd))
+						throw bad(`cwd: a Windows drive path (C:\\…) of at most ${EXEC_CWD_MAX} characters, without spaces, quotes, wildcards or control characters`);
+				} else if (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.length > EXEC_CWD_MAX || /[\u0000-\u001f\u007f]/.test(cwd))
 					throw bad(`cwd: an absolute directory of at most ${EXEC_CWD_MAX} characters, no control characters`);
 				if (!Number.isInteger(tmin) || tmin < EXEC_TIMEOUT_MIN.min || tmin > EXEC_TIMEOUT_MIN.max) throw bad(`timeout_min: a whole number of minutes from ${EXEC_TIMEOUT_MIN.min} to ${EXEC_TIMEOUT_MIN.max}`);
 				// Shown WHOLE, line feeds and tabs as visible escapes, exactly as sandbox_exec's (B2): what is approved is what runs.
 				const shown = command.replace(/[\n\t]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+				if (windows)
+					return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, as: "root", cwd, timeout_min: tmin, command, windows: true },
+						summary: `Run a POWERSHELL script on the WINDOWS guest ${vm.name} as the agent's administrator account vmh-agent (an administrator: treat it as full control) in ${cwd} (limit ${tmin} min; snapshot first, deleted only if it exits 0; logged in the guest's Application event log): ${shown}` };
 				return { resolved: { vm: vm.name, uuid: vm.uuid, ip: vm.ip, as: asRoot ? "root" : "ops", cwd, timeout_min: tmin, command, ...(isXo ? { xo: true } : {}) },
 					summary: `Run a shell command on ${vm.name} AS ${asRoot ? "ROOT" : built ? "ops (ops has passwordless sudo: treat it as root)" : "the agent's account vmh-agent (it has passwordless sudo: treat it as root)"} in ${cwd} (limit ${tmin} min; snapshot first, deleted only if it exits 0)${xoNote}: ${shown}` };
 			}

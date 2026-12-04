@@ -2369,8 +2369,39 @@ async function selftest(): Promise<number> {
 		const llSetup = await pp.create({ verb: "vm_setup", args: { name: "lab-long", packages: ["tmux"] }, as_owner: "ops", key: "task-s5-lls" });
 		check("stage 5: a long-lived guest with the agent's account (vmh-agent) takes vm_exec and vm_setup (RHEL), waiting for Touch ID, not marked xo",
 			ll.status === "pending" && !(ll.resolved as any).xo && llSetup.status === "pending" && !/XEN ORCHESTRA/.test(ll.summary), `${ll.status} ${llSetup.status}`);
-		const s5bad = await Promise.all(["lab-gw", "lab-win", "lab-nobuild"].map((n, i) => tryP(() => pp.create({ verb: "vm_exec", args: { name: n, command: "id" }, as_owner: "ops", key: `task-s5-bad-${i}` }))));
-		check("stage 5: the gateway (infra) 403, a Windows guest 409 (stage 6), a guest without the agent's account 403", JSON.stringify(s5bad) === JSON.stringify(["403", "409", "403"]), JSON.stringify(s5bad));
+		const s5bad = await Promise.all(["lab-gw", "lab-nobuild"].map((n, i) => tryP(() => pp.create({ verb: "vm_exec", args: { name: n, command: "id" }, as_owner: "ops", key: `task-s5-bad-${i}` }))));
+		check("stage 5: the gateway (infra) 403, a guest without the agent's account 403", JSON.stringify(s5bad) === JSON.stringify(["403", "403"]), JSON.stringify(s5bad));
+		{
+			// Phase 10 stage 6: a Windows guest with the agent's account takes vm_exec (a PowerShell script, always as the
+			// administrator account, default directory the gate's work folder); never vm_setup; a drive path only.
+			const w = await pp.create({ verb: "vm_exec", args: { name: "lab-win", command: "Get-Service sshd" }, as_owner: "ops", key: "task-s6-win" });
+			const wr = w.resolved as any;
+			check("stage 6: vm_exec on a Windows guest with the agent's account waits for Touch ID, runs as the administrator account in the gate's work folder, and says POWERSHELL and WINDOWS",
+				w.status === "pending" && wr.windows === true && wr.as === "root" && wr.cwd === "C:\\ProgramData\\vmh-agent\\work" && /POWERSHELL/.test(w.summary) && /WINDOWS/.test(w.summary) && !wr.xo,
+				`${w.status} ${JSON.stringify(wr)} ${w.summary}`);
+			const wc = await pp.create({ verb: "vm_exec", args: { name: "lab-win", command: "dir", cwd: "D:\\data\\logs", as_root: false }, as_owner: "ops", key: "task-s6-wincwd" });
+			check("stage 6: a given drive path is kept, and as_root false still runs as the administrator account (Windows has no lesser user)",
+				(wc.resolved as any).cwd === "D:\\data\\logs" && (wc.resolved as any).as === "root", JSON.stringify(wc.resolved));
+			const wbad = await Promise.all([
+				{ verb: "vm_setup", args: { name: "lab-win", packages: ["tmux"] } },
+				{ verb: "vm_exec", args: { name: "lab-win", command: "dir", cwd: "/tmp" } },
+				{ verb: "vm_exec", args: { name: "lab-win", command: "dir", cwd: "C:\\Program Files" } },
+				{ verb: "vm_exec", args: { name: "lab-win", command: "dir", cwd: "C:\\x\"y" } },
+				{ verb: "vm_exec", args: { name: "lab-win", command: "dir", cwd: "work" } },
+			].map((x, i) => tryP(() => pp.create({ ...x, as_owner: "ops", key: `task-s6-bad-${i}` }))));
+			check("stage 6: on Windows vm_setup is 409; a Unix path, a path with a space or a quote, and a relative path are 400",
+				JSON.stringify(wbad) === JSON.stringify(["409", "400", "400", "400", "400"]), JSON.stringify(wbad));
+			const winVm = fakeVms.find((v) => v.name === "lab-win")!; const wTags = winVm.tags;
+			winVm.tags = ["os:windows"]; const noAcct = await tryP(() => pp.create({ verb: "vm_exec", args: { name: "lab-win", command: "dir" }, as_owner: "ops", key: "task-s6-noacct" }));
+			winVm.tags = ["os:windows", "agent-built"]; const builtOnly = await tryP(() => pp.create({ verb: "vm_exec", args: { name: "lab-win", command: "dir" }, as_owner: "ops", key: "task-s6-built" }));
+			winVm.tags = wTags;
+			check("stage 6: a Windows guest without the agent's account is refused (403), even if tagged agent-built (Windows goes only through its gate)",
+				noAcct === "403" && builtOnly === "403", `${noAcct} ${builtOnly}`);
+			await pp.approve(w.id, signFor(w.id));
+			await pp.execute(w.id);
+			const wDone = await waitJob(w.id);
+			check("stage 6: approved, the Windows vm_exec runs as a job", wDone.status === "done", wDone.status);
+		}
 		const xe = await pp.create({ verb: "vm_exec", args: { name: "lab-xo", command: "systemctl status xo-server" }, as_owner: "ops", key: "task-s5-xo" });
 		check("stage 5: a change on Xen Orchestra is marked xo, its summary says so, and it waits for Touch ID",
 			xe.status === "pending" && (xe.resolved as any).xo === true && /XEN ORCHESTRA/.test(xe.summary), xe.summary);

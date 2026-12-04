@@ -13,7 +13,7 @@
 #                                  Under the ops lock: with-ops-lock.sh --vm <vm> "<what>" -- zsh agent-access.sh install <vm>
 #
 # Reaches an existing VM over the ADMIN route it already has: ops (agent-built), root (migrated Linux guests) or
-# xoadmin (xo), as the broker's guestSshArgs does. Windows has its own route (stage 6), not this script.
+# xoadmin (xo), as the broker's guestSshArgs does. Windows (stage 6) goes through agent-access-win.zsh (Administrator).
 set -u
 emulate -L zsh
 here=${0:A:h}
@@ -40,8 +40,10 @@ case ${1:-} in
     info=$(xo "vms?fields=uuid,name_label,mainIpAddress,tags,power_state" | jq -c --arg n $vm '[.[] | select(.name_label == $n)]')
     [[ $(jq length <<< $info) == 1 ]] || { print -u2 "agent-access.sh: expected exactly one VM called $vm"; exit 1; }
     uuid=$(jq -r '.[0].uuid' <<< $info); ip=$(jq -r '.[0].mainIpAddress // empty' <<< $info)
-    jq -e '.[0].tags | (index("sandbox") or index("os:windows") or index("contained"))' <<< $info >/dev/null && { print -u2 "agent-access.sh: $vm is a sandbox, Windows or contained: not this script"; exit 1; }
+    jq -e '.[0].tags | (index("sandbox") or index("contained"))' <<< $info >/dev/null && { print -u2 "agent-access.sh: $vm is a sandbox or contained: not this script"; exit 1; }
     [[ $(jq -r '.[0].power_state' <<< $info) == Running && -n $ip ]] || { print -u2 "agent-access.sh: $vm not running or no address"; exit 1; }
+    # Windows (stage 6, 2026-12-04): its own steps (shared admin keys file, PowerShell gate, dead-man rollback).
+    if jq -e '.[0].tags | index("os:windows")' <<< $info >/dev/null; then source $here/agent-access-win.zsh; fi
     kl=$(line) || exit 1
     # The admin route this VM already has (as broker.ts guestSshArgs).
     # KH: agent-built VMs have their host keys in known_hosts_vmh000; the migrated guests and xo in the default file.
