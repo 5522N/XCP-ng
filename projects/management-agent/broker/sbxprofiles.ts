@@ -1,0 +1,201 @@
+// sbxprofiles.ts: sandbox profiles (phase 11, PHASE11.md): what a sandbox has installed when it is spawned.
+//
+// The profiles live in projects/xcpng-migration/sandbox-profiles.json (tracked, no site values). This module is the
+// one reader of that file: it validates it (so nothing in it can break out of the generated shell scripts or fetch
+// from a host agent-gw does not allow), resolves inheritance, and writes the two scripts the rest of the system runs:
+//   - the INSTALL script (root, inside a template's sandbox; scripts/sbx-template.sh): distro packages, pinned
+//     downloads checked by SHA-256 before use, npm packages at exact versions, then a closing marker line;
+//   - the CHECK script (user ops, inside any sandbox; new-vm.sh after a clone, `sbx check`, the phase 11 gate): every
+//     check of the profile and its parents, one CHECK line each and one summary line.
+// The check result is reported by the guest itself, so it is a TOOLING check only (did the build give the sandbox what
+// it should have), never a security decision (AGENTS.md rule 4: nothing that matters is parsed from a guest stream).
+//
+// Command line (used by the zsh scripts, so the rules live in one place):
+//   node sbxprofiles.ts validate | list | install <profile> <distro> | check <profile> <distro>
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+/** The tracked profiles file and the gateway set-up script whose ALLOW list bounds every download. */
+export const PROFILES_FILE = join(HERE, "../../xcpng-migration/sandbox-profiles.json");
+export const AGW_SETUP = join(HERE, "../../xcpng-migration/scripts/agent-gw-setup.sh");
+
+export type Download = { name: string; kind: "wheel" | "tar-bin"; version: string; url: string; sha256: string; member?: string };
+export type NpmPkg = { name: string; version: string };
+export type Profile = { description?: string; inherits?: string; packages?: { rocky?: string[]; arch?: string[] }; downloads?: Download[]; npm?: NpmPkg[]; checks?: string[] };
+export type ProfilesFile = { version: number; download_hosts: string[]; profiles: Record<string, Profile> };
+/** A profile flattened for one distro family: its ancestors' items first, duplicates dropped (first one wins). */
+export type Resolved = { profile: string; family: "rocky" | "arch"; packages: string[]; downloads: Download[]; npm: NpmPkg[]; checks: string[] };
+
+// The shapes every value must have. They contain no quote, space, `$`, backtick or control character, so a value can
+// never end its quoting in the generated scripts (each is single-quoted there as well).
+const PROFILE_RE = /^[a-z][a-z0-9-]{1,30}$/;
+const PKG_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,80}$/;
+const DL_NAME_RE = /^[a-z][a-z0-9-]{0,30}$/;
+const VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z.+-]{0,39}$/;
+const URL_RE = /^https:\/\/([a-z0-9.-]+)\/[A-Za-z0-9._~%/+-]+$/;
+const SHA_RE = /^[0-9a-f]{64}$/;
+const MEMBER_RE = /^[A-Za-z0-9._+-]+(\/[A-Za-z0-9._+-]+)*$/;
+const NPM_RE = /^(@[a-z0-9~-][a-z0-9._~-]*\/)?[a-z0-9~-][a-z0-9._~-]*$/;
+const SEMVER_RE = /^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/;
+const HOST_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
+
+/** The distro family of a new-vm.sh distro name; null for one sandboxes do not support. */
+export function distroFamily(distro: string): "rocky" | "arch" | null {
+	return distro === "rocky9" || distro === "rocky10" ? "rocky" : distro === "arch" ? "arch" : null;
+}
+
+/** agent-gw's allow-list, read from the ALLOW=( … ) array in agent-gw-setup.sh (it may span lines). */
+export function allowListFrom(script: string): string[] {
+	const m = script.match(/^ALLOW=\(([^)]*)\)/m);
+	return m ? m[1].split(/\s+/).filter((x) => x && !x.startsWith("#")) : [];
+}
+/** dnsmasq's rule on agent-gw: a listed name allows itself and every subdomain, nothing else. */
+export function hostAllowed(host: string, allow: string[]): boolean {
+	return allow.some((a) => host === a || host.endsWith(`.${a}`));
+}
+function defaultAllow(): string[] {
+	try { return allowListFrom(readFileSync(AGW_SETUP, "utf8")); } catch { return []; }
+}
+
+/** Every problem with a parsed profiles file (empty: valid). `allow` is agent-gw's allow-list (default: read it). */
+export function validateProfiles(j: any, allow: string[] = defaultAllow()): string[] {
+	const errs: string[] = [];
+	if (!j || typeof j !== "object") return ["the file is not a JSON object"];
+	if (j.version !== 1) errs.push("version must be 1");
+	const hosts: unknown = j.download_hosts;
+	if (!Array.isArray(hosts) || !hosts.every((h) => typeof h === "string" && HOST_RE.test(h))) errs.push("download_hosts must be a list of host names");
+	const hostList = Array.isArray(hosts) ? hosts.filter((h): h is string => typeof h === "string") : [];
+	for (const h of hostList) if (!hostAllowed(h, allow)) errs.push(`download host ${h} is not on agent-gw's allow-list (agent-gw-setup.sh ALLOW)`);
+	const ps = j.profiles;
+	if (!ps || typeof ps !== "object") return [...errs, "profiles must be an object"];
+	for (const [name, p] of Object.entries<any>(ps)) {
+		const at = `profile ${name}`;
+		if (!PROFILE_RE.test(name)) errs.push(`profile name ${JSON.stringify(name)}: lower-case letters, digits, dashes, 2-31 characters`);
+		if (!p || typeof p !== "object") { errs.push(`${at}: not an object`); continue; }
+		if (p.description !== undefined && (typeof p.description !== "string" || p.description.length > 300)) errs.push(`${at}: description must be text up to 300 characters`);
+		if (p.inherits !== undefined && !(typeof p.inherits === "string" && p.inherits in ps)) errs.push(`${at}: inherits an unknown profile ${JSON.stringify(p.inherits)}`);
+		for (const fam of Object.keys(p.packages ?? {})) {
+			if (fam !== "rocky" && fam !== "arch") { errs.push(`${at}: packages for unknown distro family ${fam}`); continue; }
+			const list = p.packages[fam];
+			if (!Array.isArray(list)) { errs.push(`${at}: packages.${fam} must be a list`); continue; }
+			for (const x of list) if (typeof x !== "string" || !PKG_RE.test(x)) errs.push(`${at}: package ${JSON.stringify(x)} is not a plain package name`);
+		}
+		for (const d of p.downloads ?? []) {
+			const dn = `${at}: download ${JSON.stringify(d?.name)}`;
+			if (!d || typeof d.name !== "string" || !DL_NAME_RE.test(d.name)) errs.push(`${dn}: name must be lower-case letters, digits, dashes`);
+			if (d?.kind !== "wheel" && d?.kind !== "tar-bin") errs.push(`${dn}: kind must be wheel or tar-bin`);
+			if (typeof d?.version !== "string" || !VERSION_RE.test(d.version)) errs.push(`${dn}: version is not a plain version`);
+			if (typeof d?.url !== "string" || !d.url.startsWith("https://")) errs.push(`${dn}: url must be https`);
+			else {
+				const m = d.url.match(URL_RE);
+				if (!m) errs.push(`${dn}: url has characters outside the safe set (https only)`);
+				else if (!hostList.includes(m[1])) errs.push(`${dn}: host ${m[1]} is not in download_hosts`);
+			}
+			if (typeof d?.sha256 !== "string" || !SHA_RE.test(d.sha256)) errs.push(`${dn}: sha256 must be 64 lower-case hex digits`);
+			if (d?.kind === "tar-bin" && (typeof d.member !== "string" || !MEMBER_RE.test(d.member) || d.member.split("/").some((s: string) => s === ".." || s === "."))) errs.push(`${dn}: member must be a plain relative path inside the archive`);
+		}
+		for (const n of p.npm ?? []) {
+			if (!n || typeof n.name !== "string" || !NPM_RE.test(n.name)) errs.push(`${at}: npm package name ${JSON.stringify(n?.name)} is not valid`);
+			if (typeof n?.version !== "string" || !SEMVER_RE.test(n.version)) errs.push(`${at}: npm ${JSON.stringify(n?.name)} version must be an exact x.y.z`);
+		}
+		for (const c of p.checks ?? []) {
+			if (typeof c !== "string" || !c.trim() || c.length > 200 || /[\u0000-\u001f\u007f']/.test(c)) errs.push(`${at}: check ${JSON.stringify(c)} must be one line without single quotes`);
+		}
+	}
+	// Inheritance cycles (a profile whose chain of parents comes back to itself).
+	for (const name of Object.keys(ps)) {
+		const seen = new Set<string>();
+		for (let cur: string | undefined = name; cur && cur in ps; cur = ps[cur]?.inherits) {
+			if (seen.has(cur)) { errs.push(`profile ${name}: inheritance cycle through ${cur}`); break; }
+			seen.add(cur);
+		}
+	}
+	return errs;
+}
+
+/** The tracked profiles file, validated (a broken file throws with every problem named). */
+export function loadProfiles(file = PROFILES_FILE): ProfilesFile {
+	const j = JSON.parse(readFileSync(file, "utf8"));
+	const errs = validateProfiles(j);
+	if (errs.length) throw new Error(`sandbox profiles invalid: ${errs.join("; ")}`);
+	return j as ProfilesFile;
+}
+
+/** One profile flattened for a distro: the chain from the root ancestor down to the profile, first item wins. */
+export function resolveProfile(pf: ProfilesFile, profile: string, distro: string): Resolved {
+	const family = distroFamily(distro);
+	if (!family) throw new Error(`distro ${distro} is not supported for sandboxes (rocky9, rocky10, arch)`);
+	if (!(profile in pf.profiles)) throw new Error(`unknown profile ${profile} (known: ${Object.keys(pf.profiles).join(", ")})`);
+	const chain: Profile[] = [];
+	for (let cur: string | undefined = profile; cur; cur = pf.profiles[cur].inherits) chain.unshift(pf.profiles[cur]);
+	const uniq = <T,>(xs: T[], key: (x: T) => string) => { const s = new Set<string>(); return xs.filter((x) => (s.has(key(x)) ? false : (s.add(key(x)), true))); };
+	return {
+		profile, family,
+		packages: uniq(chain.flatMap((p) => p.packages?.[family] ?? []), (x) => x),
+		downloads: uniq(chain.flatMap((p) => p.downloads ?? []), (d) => d.name),
+		npm: uniq(chain.flatMap((p) => p.npm ?? []), (n) => n.name),
+		checks: uniq(chain.flatMap((p) => p.checks ?? []), (c) => c),
+	};
+}
+
+/** Single-quoted for bash. Validation already keeps quotes out of every value; this is the second layer. */
+const sq = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+
+/** The install script (run as root inside the sandbox). Every step fails the script (set -e); the last line printed
+ *  is PROFILE_INSTALL_OK <profile> only when everything before it succeeded. */
+export function installScript(r: Resolved, family: "rocky" | "arch" = r.family): string {
+	const L = ["#!/bin/bash", "set -euo pipefail", `# sandbox profile ${r.profile} (${family}), written by sbxprofiles.ts; runs as root inside the sandbox.`,
+		"export LANG=C.UTF-8", "umask 022"];
+	if (r.packages.length) L.push(family === "rocky" ? `dnf -y install ${r.packages.map(sq).join(" ")}` : `pacman -S --noconfirm --needed ${r.packages.map(sq).join(" ")}`);
+	if (r.downloads.length) {
+		L.push('tmp=$(mktemp -d)', 'trap \'rm -rf "$tmp"\' EXIT');
+		for (const d of r.downloads) {
+			const file = d.url.slice(d.url.lastIndexOf("/") + 1);
+			L.push(`# ${d.name} ${d.version}: fetched, then its SHA-256 checked before it is used`,
+				`curl -fsSL --proto '=https' --retry 3 -o "$tmp"/${sq(file)} ${sq(d.url)}`,
+				`(cd "$tmp" && echo ${sq(`${d.sha256}  ${file}`)} | sha256sum -c --quiet -)`);
+			if (d.kind === "wheel") L.push(`pip3 install --quiet --no-deps --no-index --break-system-packages --root-user-action=ignore --prefix /usr/local "$tmp"/${sq(file)}`);
+			else L.push(`tar -xzf "$tmp"/${sq(file)} -C "$tmp" ${sq(d.member!)}`, `install -m 0755 "$tmp"/${sq(d.member!)} /usr/local/bin/${sq(d.name)}`);
+		}
+	}
+	if (r.npm.length) L.push(`npm install -g --no-fund --no-audit ${r.npm.map((n) => sq(`${n.name}@${n.version}`)).join(" ")}`);
+	// The profile recorded in the sandbox itself (read by `sbx check` to know which checks to run; guest-reported).
+	L.push(`printf '%s\\n' ${sq(JSON.stringify({ profile: r.profile, downloads: r.downloads.map((d) => `${d.name} ${d.version}`), npm: r.npm.map((n) => `${n.name}@${n.version}`) }))} > /etc/vmh000-sandbox-profile.json`);
+	L.push(`echo PROFILE_INSTALL_OK ${r.profile}`);
+	return `${L.join("\n")}\n`;
+}
+
+/** The check script (run as user ops): one line per check, then "PROFILE_CHECKS <total> <failed>". */
+export function checkScript(r: Resolved): string {
+	const L = ["#!/bin/bash", `# sandbox profile ${r.profile}: checks, written by sbxprofiles.ts`, "export PATH=/usr/local/bin:$PATH", "f=0"];
+	r.checks.forEach((c, i) => L.push(`if bash -c ${sq(c)} >/dev/null 2>&1; then echo ${sq(`CHECK ${i} ok ${c}`)}; else echo ${sq(`CHECK ${i} FAIL ${c}`)}; f=$((f+1)); fi`));
+	L.push(`echo "PROFILE_CHECKS ${r.checks.length} $f"`);
+	return `${L.join("\n")}\n`;
+}
+
+/** Reads a check script's output. ok only with exactly ONE summary line, as the last line, whose counts match the CHECK
+ *  lines seen and say nothing failed. */
+export function parseChecks(text: string): { ok: boolean; total: number; failed: string[] } {
+	const lines = text.split("\n").map((l) => l.trimEnd()).filter(Boolean);
+	const checks = lines.filter((l) => /^CHECK \d+ (ok|FAIL) /.test(l));
+	const sums = lines.filter((l) => /^PROFILE_CHECKS \d+ \d+$/.test(l));
+	const failed = checks.filter((l) => / FAIL /.test(l)).map((l) => l.replace(/^CHECK \d+ FAIL /, ""));
+	if (sums.length !== 1 || lines.at(-1) !== sums[0]) return { ok: false, total: checks.length, failed: failed.length ? failed : ["no single summary line at the end"] };
+	const [, total, nf] = sums[0].split(" ").map(Number) as unknown as [string, number, number];
+	return { ok: nf === 0 && failed.length === 0 && total === checks.length, total, failed };
+}
+
+// Command line for the zsh scripts.
+if (import.meta.url === `file://${process.argv[1]}`) {
+	const [cmd, profile, distro] = process.argv.slice(2);
+	try {
+		if (cmd === "validate") { const e = validateProfiles(JSON.parse(readFileSync(PROFILES_FILE, "utf8"))); console.log(e.length ? e.join("\n") : "PROFILES_OK"); process.exit(e.length ? 1 : 0); }
+		const pf = loadProfiles();
+		if (cmd === "list") console.log(JSON.stringify(Object.fromEntries(Object.entries(pf.profiles).map(([n, p]) => [n, { inherits: p.inherits ?? null, description: p.description ?? "" }]))));
+		else if (cmd === "install" && profile && distro) process.stdout.write(installScript(resolveProfile(pf, profile, distro)));
+		else if (cmd === "check" && profile && distro) process.stdout.write(checkScript(resolveProfile(pf, profile, distro)));
+		else { console.error("usage: node sbxprofiles.ts validate | list | install <profile> <distro> | check <profile> <distro>"); process.exit(2); }
+	} catch (e) { console.error(`SBXPROFILES_FAILED ${(e as Error).message}`); process.exit(1); }
+}

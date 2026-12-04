@@ -6,7 +6,7 @@
 #
 # Arguments (all required, positional):
 #   name template firmware(uefi|bios) secureboot(true|false|auto) vcpus memGiB diskGiB mac \
-#   image(path on dom0, qcow2) seed-iso(file name in the "Local ISOs" SR) network-uuid os-tag description \
+#   image(path on dom0, qcow2; or vdi:<uuid> = clone that template disk, phase 11) seed-iso(file name in the "Local ISOs" SR) network-uuid os-tag description \
 #   lock-ipv4(an address, or "-" for none)
 #
 # lock-ipv4 (security findings F17/F22, 2026-12-02; new-vm.sh passes it for every SANDBOX): the VIF is locked in XCP-ng
@@ -36,7 +36,18 @@ SR=$(xe sr-list name-label='Local storage' --minimal)
 ISOSR=$(xe sr-list name-label='Local ISOs' --minimal)
 [ -n "$SR" ] && [ -n "$ISOSR" ] || fail "storage repositories not found"
 [ -z "$(xe vm-list name-label="$name" --minimal)" ] || fail "a VM called $name already exists"
-[ -f "$img" ] || fail "image $img missing on dom0"
+# Phase 11 (PHASE11.md): "vdi:<uuid>" names a sandbox TEMPLATE's disk; the new disk is a copy-on-write clone of it
+# (thin VHD on the EXT SR: seconds, not a full image write), grown to diskGiB. Anything else is an image file.
+src_vdi=
+case $img in
+  vdi:*) src_vdi=${img#vdi:}
+         echo "$src_vdi" | grep -Eqx '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' || fail "template disk '$src_vdi' is not a uuid"
+         [ "$(xe vdi-param-get uuid=$src_vdi param-name=sr-uuid 2>/dev/null)" = "$SR" ] || fail "template disk $src_vdi is not on Local storage"
+         # Only the disk of a VM marked as a sandbox template (sbx-template.sh) may be cloned this way.
+         tvm=$(xe vbd-list vdi-uuid=$src_vdi params=vm-uuid --minimal | cut -d, -f1)
+         [ "$(xe vm-param-get uuid=$tvm param-name=other-config param-key=vmh000-sbx-template 2>/dev/null)" = true ] || fail "disk $src_vdi does not belong to a sandbox template" ;;
+  *) [ -f "$img" ] || fail "image $img missing on dom0" ;;
+esac
 case $lockip in -) ;; *) echo "$lockip" | grep -Eqx '[0-9]{1,3}(\.[0-9]{1,3}){3}' || fail "lock-ipv4 '$lockip' is not an IPv4 address" ;; esac
 xe sr-scan uuid=$ISOSR
 [ -n "$(xe vdi-list sr-uuid=$ISOSR name-label="$seed" --minimal)" ] || fail "seed ISO $seed not in Local ISOs"
@@ -62,6 +73,14 @@ if [ "$lockip" != - ]; then
   echo "VIF $VIF locked to $mac / $lockip"
 fi
 
+if [ -n "$src_vdi" ]; then
+  VDI=$(xe vdi-clone uuid=$src_vdi new-name-label="$name disk 0") || fail "vdi-clone of template disk $src_vdi"
+  xe vdi-param-set uuid=$VDI name-description="$name: clone of sandbox template disk $src_vdi" || true
+  want=$((diskg*1024*1024*1024)); have=$(xe vdi-param-get uuid=$VDI param-name=virtual-size)
+  [ "$have" -le "$want" ] || fail "the template disk ($have bytes) is larger than ${diskg} GiB"
+  [ "$have" -eq "$want" ] || xe vdi-resize uuid=$VDI disk-size=${diskg}GiB || fail "vdi-resize to ${diskg} GiB"
+  echo "$(date +%T) disk cloned from template disk $src_vdi (${diskg} GiB, copy-on-write)"
+else
 VDI=$(xe vdi-create sr-uuid=$SR name-label="$name disk 0" virtual-size=${diskg}GiB type=user) || fail "vdi-create"
 DOM0=$(xe vm-list is-control-domain=true --minimal)
 vbd=$(xe vbd-create vm-uuid=$DOM0 vdi-uuid=$VDI device=autodetect) && xe vbd-plug uuid=$vbd || fail "attach VDI to dom0"
@@ -72,6 +91,7 @@ sync
 xe vbd-unplug uuid=$vbd && xe vbd-destroy uuid=$vbd || fail "detach VDI from dom0"
 vbd=
 echo "$(date +%T) disk written; physical use $(xe vdi-param-get uuid=$VDI param-name=physical-utilisation) bytes of $((diskg*1024*1024*1024))"
+fi
 vmvbd=$(xe vbd-create vm-uuid=$VM vdi-uuid=$VDI device=0 bootable=true mode=RW type=Disk) || fail "attach VDI to VM"
 # other-config:owner marks the disk as the VM's own, as template-made disks are: without it
 # `xe vm-uninstall` removes the VM but LEAVES the disk behind (found 2026-11-29).

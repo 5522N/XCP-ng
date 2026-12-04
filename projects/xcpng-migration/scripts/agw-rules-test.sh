@@ -83,5 +83,18 @@ check "reservations: an address reserved twice is refused" "$([[ $(ok agw_dhcp_h
 check "reservations: an upper-case or short MAC is refused" "$([[ $(ok agw_dhcp_hosts 02:00:00:00:00:AA,10.99.0.120) == 1 && $(ok agw_dhcp_hosts 02:00:00:00:00,10.99.0.120) == 1 ]]; echo $?)"
 check "reservations: a malformed address or extra field is refused" "$([[ $(ok agw_dhcp_hosts 02:00:00:00:00:11,10.99.0) == 1 && $(ok agw_dhcp_hosts '02:00:00:00:00:11,10.99.0.1,set:x') == 1 && $(ok agw_dhcp_hosts $'02:00:00:00:00:11,10.99.0.1\nx') == 1 ]]; echo $?)"
 
+# 8. The jump user's keys (phase 11): the shared sandbox key may open every owner subnet's .100-.199 on port 22; each
+#    owner's certificate line (principal sbx-<owner>) opens ONLY its own subnet; no CA = no certificate line.
+K="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIShared"; CA="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICa"
+jk=$(agw_jump_keys 10.99 "$K" "$CA" alpha:0 beta:3)
+nl() { wc -l | tr -d ' '; }; npo() { grep -o permitopen | wc -l | tr -d ' '; }   # (macOS wc pads with spaces)
+check "jump keys: three lines (shared key, two owners)" "$([[ $(nl <<< "$jk") == 3 ]]; echo $?)"
+l1=$(sed -n 1p <<< "$jk"); la=$(grep 'principals="sbx-alpha"' <<< "$jk"); lb=$(grep 'principals="sbx-beta"' <<< "$jk")
+check "jump keys: shared key line restricted, both subnets, ends with the key" "$([[ $l1 == 'restrict,port-forwarding,permitopen="10.99.0.100:22",'* && $l1 == *'permitopen="10.99.3.199:22" '"$K" && $(npo <<< "$l1") == 200 ]]; echo $?)"
+check "jump keys: alpha's certificate opens 10.99.0.100-199 only" "$([[ $la == 'cert-authority,principals="sbx-alpha",restrict,port-forwarding,'* && $la == *" $CA" && $(npo <<< "$la") == 100 && $la != *10.99.3.* && $la == *'"10.99.0.100:22"'* && $la == *'"10.99.0.199:22"'* ]]; echo $?)" 
+check "jump keys: beta's certificate opens 10.99.3.x only" "$([[ $(npo <<< "$lb") == 100 && $lb != *10.99.0.* ]]; echo $?)"
+check "jump keys: no CA, no certificate line" "$([[ $(agw_jump_keys 10.99 "$K" - alpha:0) != *cert-authority* && $(agw_jump_keys 10.99 "$K" - alpha:0 | nl) == 1 ]]; echo $?)"
+check "jump keys: a bad owner, subnet or key is refused" "$([[ $(ok agw_jump_keys 10.99 "$K" "$CA" 'Al pha:0') == 1 && $(ok agw_jump_keys 10.99 "$K" "$CA" alpha:300) == 1 && $(ok agw_jump_keys 10.99 'ssh-rsa AAAA x' "$CA" alpha:0) == 1 && $(ok agw_jump_keys 10.99 "$K" 'ssh-ed25519 AA"x' alpha:0) == 1 ]]; echo $?)"
+
 if (( fails )); then echo "agw-rules-test: $fails FAILED"; exit 1; fi
 echo "agw-rules-test: all passed"

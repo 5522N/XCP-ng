@@ -1,0 +1,49 @@
+{
+  "_comment": [
+    "Sandbox profiles (phase 11, PHASE11.md): what a sandbox has installed when it is spawned. Read by",
+    "projects/management-agent/broker/sbxprofiles.ts (validation, install and check scripts), by scripts/sbx-template.sh",
+    "(templates) and new-vm.sh (the checks of every clone). A profile inherits its parent's packages, downloads and checks.",
+    "Everything here is fetched THROUGH agent-gw's allow-list (agent-gw-setup.sh ALLOW): distro repositories, PyPI, npm and",
+    "github.com. download_hosts must stay a subset of that list (the broker self-test checks it). Downloads are pinned by",
+    "SHA-256 and checked before use; npm packages are pinned by version (npm checks each tarball against the registry's",
+    "integrity value). No credentials, addresses or site names belong in this file (it is tracked).",
+    "Changing a profile: edit, run the broker self-test, then rebuild its templates (sbx-template.sh build <profile> <distro>);",
+    "existing sandboxes keep what they were built with."
+  ],
+  "version": 1,
+  "download_hosts": ["github.com", "files.pythonhosted.org"],
+  "profiles": {
+    "base": {
+      "description": "The distro's cloud image as it is: python3, jq, curl, sudo. Smallest and fastest.",
+      "packages": { "rocky": ["jq", "tar"], "arch": ["jq", "tar"] },
+      "checks": ["python3 --version", "jq --version", "curl --version", "sudo -n true"]
+    },
+    "dev": {
+      "inherits": "base",
+      "description": "A general build box: git, C/C++ toolchain, make, Python with pip and uv, Node.js 22 with npm, ripgrep, rsync, tmux.",
+      "packages": {
+        "rocky": ["git", "gcc", "gcc-c++", "make", "python3-pip", "nodejs", "nodejs-npm", "rsync", "tmux", "unzip", "strace", "which", "procps-ng", "findutils", "diffutils", "patch"],
+        "arch": ["git", "base-devel", "python-pip", "nodejs", "npm", "rsync", "tmux", "unzip", "strace", "which"]
+      },
+      "downloads": [
+        { "name": "uv", "kind": "wheel", "version": "0.13.13",
+          "url": "https://files.pythonhosted.org/packages/98/42/8826fee580a06e9f8dff54ea832cd742f802f1d0e8e8472b3326b2b487ef/uv-0.13.13-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+          "sha256": "282acd989aab172885143c209d8ecf3b5cce1d38a8756f243567853039f26dde" },
+        { "name": "rg", "kind": "tar-bin", "version": "16.0.0",
+          "url": "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0",
+          "member": "ripgrep-16.0.0-x86_64-unknown-linux-musl/rg" }
+      ],
+      "checks": ["git --version", "gcc --version", "g++ --version", "make --version", "node --version", "npm --version", "pip3 --version", "uv --version", "rg --version", "rsync --version", "tmux -V"]
+    },
+    "harness": {
+      "inherits": "dev",
+      "description": "dev plus the Claude Code and Pi command-line harnesses (installed only: no login, and their model APIs are NOT on agent-gw's allow-list; owner decision D11-1).",
+      "npm": [
+        { "name": "@anthropic-ai/claude-code", "version": "2.1.336" },
+        { "name": "@earendil-works/pi-coding-agent", "version": "1.8.0" }
+      ],
+      "checks": ["claude --version", "pi --version"]
+    }
+  }
+}

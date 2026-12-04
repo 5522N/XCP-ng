@@ -46,6 +46,7 @@ import { loadSite, siteSelftest } from "./site.ts";
 import { dropGuardLines, JOURNAL_SWEEP, JOURNAL_SWEEP_GW, logsweepSelftest, parseJournal, printable, SWEEP_READ_BYTES, sweepWire, WIN_SWEEP } from "./logsweep.ts";
 import { activityFrom, createInventory, READ_TIMEOUT_MS, windowsSshArgs, type Family, type InvVmInfo } from "./inventory.ts";
 import { inventorySelftest } from "./inventory-selftest.ts";
+import { sbxProfilesSelftest } from "./sbxprofiles-selftest.ts";
 
 // The host project is the sibling folder of management-agent (projects/xcpng-migration), found from this file's own
 // location so the repository can move without edits (moved to ~/Development/AI/xcp-ng-manager on 2026-11-30).
@@ -1890,6 +1891,8 @@ async function selftest(): Promise<number> {
 	}
 	// The inventory's own checks (inventory-selftest.ts: parsers on captured text, watched units, monthly, schedule).
 	await inventorySelftest(check, { failedVms: failedVmsFromPatchLog, resultAt: patchResultAt, retriedOk: patchRetriedOk }, remediationProblem);
+	// Phase 11: sandbox profiles (sbxprofiles-selftest.ts: the tracked profiles file, inheritance, install and check scripts).
+	sbxProfilesSelftest(check, join(PROJECT, "scripts"));
 	{
 		// Housekeeping: the xo-updates module's own checks, then the attachment to the xo VM's inventory entry.
 		const xd = join(dir, "xo-updates"); mkdirSync(xd, { recursive: true });

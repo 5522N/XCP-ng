@@ -12,6 +12,18 @@
 #     "clean" at the end (sandbox_reset reverts to it). It is reached through the jump host:
 #     ssh -i ~/.ssh/vmh000_sandbox_ed25519 -J jump@<SITE_AGW> ops@<SITE_SBX_PREFIX>.N.x   (N: the owner's subnet)
 #     The older form `agents-lan <owner>` is still accepted and means the same.
+#   new-vm.sh <distro> <name> <vcpus> <memGiB> <diskGiB> sandbox <owner> <profile>   (phase 11, PHASE11.md)
+#     A sandbox with a PROFILE (projects/xcpng-migration/sandbox-profiles.json: base, dev, harness …). When a sandbox
+#     template exists for that profile and distro (scripts/sbx-template.sh), the disk is a copy-on-write clone of the
+#     newest one (host/new-vm-dom0.sh vdi:<uuid>) instead of a fresh image write, and everything else is unchanged:
+#     new Mac-made host key, VIF locked before first boot, cloud-init as a new instance, the F31 first-boot upgrade (now
+#     incremental: only what changed since the template was built), checks, the halted "clean" snapshot. Without a
+#     template the profile is installed over SSH after cloud-init (slower, same result). Either way the profile's checks
+#     must pass before "clean" is taken. Tags profile:<p> and, for a clone, tpl-built:<date> (template age, monitored).
+#     Every new sandbox also trusts the sandbox CA (~/.ssh/vmh000_sbx_ca.pub, sbx-ca.sh) for user ops, principal
+#     sbx-<owner> only: the per-owner certificates the broker signs for harnesses (`sbx` on the Mac).
+#     Environment: NEWVM_EXPIRES=<YYYY-MM-DDTHH:MMZ> tags the sandbox expires:<that> (the sandboxes duty reports it);
+#     NEWVM_TEMPLATE_BUILD=1 (sbx-template.sh only) builds the profile from the image and stops before "clean".
 #   e.g.  new-vm.sh rocky9 lab-rhel-02 2 4 40 <SITE_LAN_PREFIX>.20/24   (gateway defaults to SITE_LAN_GW; Rocky 9 if it must be in Azure Arc/Sentinel)
 #         new-vm.sh arch test-arch 1 2 20 dhcp
 #
@@ -73,6 +85,18 @@ if [[ $ipnet == sandbox || $ipnet == agents-lan ]]; then
   SK=~/.ssh/vmh000_sandbox_ed25519
   [[ -r $SK && -r $SK.pub ]] || { echo "NEWVM_FAILED $name: no sandbox key $SK"; exit 1; }
 fi
+# Phase 11: the sandbox's profile (8th argument; none = the image as it is, as before phase 11).
+profile=${8:-} tbuild=${NEWVM_TEMPLATE_BUILD:-0} expires=${NEWVM_EXPIRES:-}
+PROF=(node $here/../../management-agent/broker/sbxprofiles.ts)
+if [[ -n $profile ]]; then
+  (( sandbox )) || { echo "NEWVM_FAILED $name: a profile is for sandboxes only"; exit 1; }
+  [[ $profile =~ '^[a-z][a-z0-9-]{1,30}$' ]] && $PROF list | jq -e --arg p $profile 'has($p)' >/dev/null ||
+    { echo "NEWVM_FAILED $name: unknown sandbox profile '$profile' (sandbox-profiles.json)"; exit 1; }
+fi
+[[ $tbuild == 1 && -z $profile ]] && { echo "NEWVM_FAILED $name: a template build needs a profile"; exit 1; }
+[[ -z $expires || $expires =~ '^20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]Z$' ]] || { echo "NEWVM_FAILED $name: NEWVM_EXPIRES must be YYYY-MM-DDTHH:MMZ"; exit 1; }
+# The sandbox CA's public half (sbx-ca.sh init): new sandboxes trust certificates for principal sbx-<owner> (phase 11).
+CAPUB=~/.ssh/vmh000_sbx_ca.pub
 SSH=(ssh -o BatchMode=yes -i $K root@$SITE_DOM0)
 OPENSSL=/opt/homebrew/bin/openssl
 log() { echo "$(date +%T) $name: $*"; }
@@ -106,7 +130,31 @@ if (( sandbox )); then
   log "owner network agents-$owner ($subnet) ready"
 fi
 
-# 1. Image, verified (checksum; and for Arch the pinned arch-boxes signature).
+# 0b. Phase 11: the newest sandbox template for this profile and distro, if any (sbx-template.sh marks them in
+# other-config). A template build never clones (it is how a template is made).
+tvm= tvdi= tbuilt=
+if [[ -n $profile && $tbuild != 1 ]]; then
+  tline=$($SSH "$(sbx_remote_cmd $profile $distro)" <<'DOM0' 2>&1 | grep -v '^\*\*'
+set -u
+best= bestd=
+for t in $(xe template-list other-config:vmh000-sbx-template=true other-config:vmh000-sbx-profile=$1 other-config:vmh000-sbx-distro=$2 --minimal | tr , ' '); do
+  d=$(xe template-param-get uuid=$t param-name=other-config param-key=vmh000-sbx-built)
+  if [ -z "$best" ] || [ "$d" \> "$bestd" ]; then best=$t; bestd=$d; fi
+done
+if [ -n "$best" ]; then echo "TPL $best $bestd $(xe vbd-list vm-uuid=$best type=Disk params=vdi-uuid --minimal)"; else echo "TPL none"; fi
+DOM0
+)
+  tline=${tline##*$'\n'}
+  if [[ $tline == TPL\ none ]]; then log "no template for profile $profile on $distro: building from the image and installing the profile"
+  elif [[ $tline =~ '^TPL ([0-9a-f-]{36}) (20[0-9-]{8}T[0-9:]{5}Z) ([0-9a-f-]{36})$' ]]; then
+    tvm=$match[1] tbuilt=$match[2] tvdi=$match[3]; log "cloning template $tvm (profile $profile, built $tbuilt)"
+  else die "could not look up sandbox templates on dom0: ${tline[1,200]}"; fi
+fi
+
+# 1. Image, verified (checksum; and for Arch the pinned arch-boxes signature). Skipped for a template clone (the
+# template was built from a verified image; its description names it).
+if [[ -n $tvdi ]]; then dimg=vdi:$tvdi img=template sha=$tvm ver="template $tvm built $tbuilt"
+else
 out=$(zsh $here/vm-image.sh $distro) || { print -r -- "$out"; die "image verification failed"; }
 print -r -- "$out" | sed 's/^/  /'
 read -r _ img sha ver <<< "${out##*$'\n'}"
@@ -123,6 +171,7 @@ vsize=$($SSH "qemu-img info --output=json $dimg" | jq -r '."virtual-size"')
 # An unreadable image gave an empty size, and the comparison below then passed or blamed the disk size (E116).
 [[ $vsize == <-> ]] || die "could not read the image's virtual size on dom0 (qemu-img info $dimg)"
 (( diskg * 1073741824 >= vsize )) || die "disk ${diskg} GiB is smaller than the image ($vsize bytes)"
+fi
 
 # 3. Guest agent files from the host's guest-tools ISO (cached per ISO name).
 # The pipeline's status is tail's, so the result itself is checked (E116).
@@ -200,6 +249,32 @@ if (( ! sandbox )); then
     permissions: '0755'
     encoding: b64
     content: $(base64 < $here/../guest/vmh-agent-gate | tr -d '\n')"
+fi
+
+# 4c. Phase 11: a sandbox trusts the sandbox CA for user ops, for ONE principal: sbx-<its owner>. The broker signs
+# short-lived certificates for a harness's own key with that principal (POST /v1/sandboxes/<name>/access), and agent-gw's
+# jump user lets each owner's certificate open only that owner's subnet. Without the CA (sbx-ca.sh init not run yet) the
+# sandbox is built as before (the agent's sandbox key only).
+if (( sandbox )); then
+  if [[ -r $CAPUB ]]; then
+    capub=$(<$CAPUB)
+    [[ $capub =~ '^ssh-ed25519 [A-Za-z0-9+/]+=* ?[A-Za-z0-9_. -]*$' ]] || die "the sandbox CA key $CAPUB is not one ssh-ed25519 line"
+    owf="write_files:
+  - path: /etc/ssh/vmh000_sbx_ca.pub
+    permissions: '0644'
+    content: |
+      $capub
+  - path: /etc/ssh/vmh000_principals/ops
+    permissions: '0644'
+    content: |
+      sbx-$owner
+  - path: /etc/ssh/sshd_config.d/40-vmh000-sbx-ca.conf
+    permissions: '0600'
+    content: |
+      # vmh000 phase 11: harness certificates signed by the sandbox CA (the broker), principal sbx-$owner only.
+      TrustedUserCAKeys /etc/ssh/vmh000_sbx_ca.pub
+      AuthorizedPrincipalsFile /etc/ssh/vmh000_principals/%u"
+  else log "WARNING: no sandbox CA ($CAPUB; sbx-ca.sh init): harness certificates will not open this sandbox"; fi
 fi
 
 # 5. Seed. Locally administered unicast MAC (02:…), so it can never clash with a vendor address.
@@ -356,7 +431,8 @@ DOM0
   sip=$(sbx_pick_ip ${subnet%0/24} ${(f)used} ${(f)leases}) || die "no free address left in ${subnet%0/24}100-199"
   log "sandbox address $sip (locked to MAC $mac)"
 fi
-desc="$distro, built by new-vm.sh $(date +%F) from ${ver:-${img:t}} sha256 ${sha[1,16]}"
+if [[ -n $tvdi ]]; then desc="$distro sandbox (profile $profile), cloned by new-vm.sh $(date +%F) from sandbox template $tvm (built $tbuilt)"
+else desc="$distro, built by new-vm.sh $(date +%F) from ${ver:-${img:t}} sha256 ${sha[1,16]}${profile:+ (profile $profile)}"; fi
 # Every argument quoted for dom0's shell by sbx_remote_cmd (ssh joins them into one command line).
 out=$($SSH "$(sbx_remote_cmd "$name" "$tmpl" uefi $sb $vcpus $memg $diskg $mac $dimg $siso $net "os:$distro" "$desc" $sip)" < $here/../host/new-vm-dom0.sh)
 print -r -- "$out" | sed 's/^/  /'
@@ -369,6 +445,12 @@ if (( sandbox )); then
   # Joined with && (E116): with ";" only the last tag's failure was seen, and a sandbox without its sandbox or owner
   # tag is one sandbox-op.sh refuses to reset or destroy.
   $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=sandbox && xe vm-param-add uuid=$vm param-name=tags param-key=owner:$owner && xe vm-param-add uuid=$vm param-name=tags param-key=no-auto-patch" || die "tags"
+  # Phase 11 tags (read by the broker for monitoring): when it was made, its profile, its template's build time, expiry.
+  ptags=("created:$(date -u +%Y-%m-%dT%H:%MZ)")
+  [[ -n $profile ]] && ptags+=("profile:$profile")
+  [[ -n $tbuilt ]] && ptags+=("tpl-built:$tbuilt")
+  [[ -n $expires ]] && ptags+=("expires:$expires")
+  for t in $ptags; do $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=$t" || die "tag $t"; done
 fi
 # The host key's public half, recorded with the VM (F17): the broker reports it and the agent pins it (sandboxes).
 $SSH "xe vm-param-add uuid=$vm param-name=tags param-key=$SBX_HOSTKEY_TAG$hkblob" || die "host key tag"
@@ -453,6 +535,20 @@ $SSHG 'sudo cloud-init schema --system >/dev/null 2>&1' || die "cloud-init schem
 # F31: the first-boot upgrade must have finished (its marker is written only on success).
 $SSHG 'test -e /var/lib/vmh000-firstboot-upgrade.ok' || die "the first-boot package upgrade did not complete (see /var/log/cloud-init-output.log)"
 log "checks passed: cloud-init clean, schema valid, console password set, guest agent active, host key pinned, packages upgraded"
+# 8b. Phase 11: the profile. Installed now when there was no template (or for a template build), then its checks, which
+# must all pass before the baseline is taken. (Check output comes from the guest: a tooling check, not a security one.)
+if [[ -n $profile ]]; then
+  if [[ -z $tvdi ]]; then
+    log "installing profile $profile (no template)"
+    pout=$($PROF install $profile $distro | $SSHG 'sudo bash -s' 2>&1); prc=$?
+    print -r -- "$pout" | tail -3 | sed 's/^/  install: /'
+    (( prc == 0 )) && [[ ${pout##*$'\n'} == "PROFILE_INSTALL_OK $profile" ]] || die "profile $profile did not install (exit $prc)"
+  fi
+  cout=$($PROF check $profile $distro | $SSHG 'bash -s' 2>&1)
+  print -r -- "$cout" | grep -E ' FAIL |^PROFILE_CHECKS' | sed 's/^/  check: /'
+  [[ ${cout##*$'\n'} =~ '^PROFILE_CHECKS ([0-9]+) 0$' ]] || die "profile $profile checks failed (see above)"
+  log "profile $profile: all $match[1] checks pass"
+fi
 
 # 9. Remove the seed: eject, delete on dom0, rescan.
 # The seed holds the root password hash: the deletion is proved on dom0 (the command's status is the final test's)
@@ -461,7 +557,9 @@ $SSH "xe vm-cd-eject uuid=$vm; rm -f /var/opt/iso/$siso; xe sr-scan uuid=\$(xe s
   die "seed ISO /var/opt/iso/$siso is still on dom0 (it holds the root password hash): delete it by hand"
 seed_up=0
 log "seed ISO ejected and deleted"
-if (( sandbox )); then
+if [[ $tbuild == 1 ]]; then
+  log "template build: left running for sbx-template.sh to generalise (no clean snapshot)"
+elif (( sandbox )); then
   # The baseline is taken from a HALTED VM: a snapshot of a running guest is only crash-consistent, and XFS had
   # not yet written files changed seconds earlier, so the first sandbox's "clean" held 0-byte repo files (2026-11-30).
   $SSH "xe vm-shutdown uuid=$vm" || die "clean shutdown before the baseline snapshot"

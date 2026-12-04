@@ -51,6 +51,15 @@ GW=$SITE_AGW
 DOM0=(ssh -o BatchMode=yes -i $K root@$SITE_DOM0)
 G=(ssh -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$GW)
 SANDBOX_PUB=$(cat ~/.ssh/vmh000_sandbox_ed25519.pub) || { echo "no sandbox key (~/.ssh/vmh000_sandbox_ed25519.pub)"; exit 1; }
+# Phase 11 (PHASE11.md): the sandbox CA's public half (sbx-ca.sh init). With it, the jump user gets one
+# cert-authority line PER OWNER: a certificate for principal sbx-<owner> may open TCP 22 on that owner's subnet only.
+# "-" (no CA yet): only the shared sandbox key line, as before.
+CA_PUB=-
+if [[ -r ~/.ssh/vmh000_sbx_ca.pub ]]; then
+  CA_PUB=$(<~/.ssh/vmh000_sbx_ca.pub)
+  [[ $CA_PUB =~ '^ssh-ed25519 [A-Za-z0-9+/]+=* ?[A-Za-z0-9_. ()-]*$' ]] || { echo "the sandbox CA key is not one ssh-ed25519 line"; exit 1; }
+  CA_PUB=${CA_PUB%% *}' '${${CA_PUB#* }%% *}   # type and key only: the comment never reaches authorized_keys
+fi
 # The egress allow-list (owner's decision S3, 2026-11-30). A name also allows its subdomains (dnsmasq rule).
 ALLOW=(dl.rockylinux.org mirrors.rockylinux.org geo.mirror.pkgbuild.com archlinux.org
        github.com githubusercontent.com pypi.org files.pythonhosted.org registry.npmjs.org huggingface.co hf.co)
@@ -111,7 +120,7 @@ log "DHCP reservations: ${#hosts} locked sandbox VIF(s)"
 # The reservations travel as ONE argument ("-" when there are none), entries joined by ";".
 { cat $here/agw-rules.bash; cat <<'EOS'
 set -euo pipefail
-pub=$1; netlist=$2; sbx=$3; dns=$4; hostlist=$5; shift 5; allow=("$@")   # sbx: SITE_SBX_PREFIX; dns: SITE_DNS1 (upstream)
+pub=$1; netlist=$2; sbx=$3; dns=$4; hostlist=$5; capub=$6; shift 6; allow=("$@")   # capub: the sandbox CA or "-"   # sbx: SITE_SBX_PREFIX; dns: SITE_DNS1 (upstream)
 wan=$(ip -o -4 route show default | awk '{print $5; exit}')
 [[ -n $wan ]] || { echo "no default route (WAN interface not found)"; exit 1; }
 dnf -y -q install dnsmasq nftables chrony >/dev/null
@@ -120,7 +129,7 @@ systemctl disable --now firewalld 2>/dev/null || true
 put() { if [[ -f $1 ]] && cmp -s "$1" <(printf '%s' "$2"); then return 1; fi; printf '%s' "$2" > "$1"; return 0; }
 
 # Per owner network: interface (by MAC), subnet index, NetworkManager connection agents-<owner>.
-ifs=(); subs=(); cons=()
+ifs=(); subs=(); cons=(); owners=()
 IFS=, read -r -a entries <<< "$netlist"
 for e in "${entries[@]}"; do
   IFS=/ read -r owner dev mac <<< "$e"
@@ -136,7 +145,7 @@ for e in "${entries[@]}"; do
   nmcli -t -f NAME con show | grep -qx "$con" || nmcli con add type ethernet con-name "$con" ifname "$ifc" >/dev/null
   nmcli con mod "$con" connection.interface-name "$ifc" ipv4.method manual ipv4.addresses "$sbx.$n.1/24" ipv4.gateway "" ipv4.never-default yes ipv6.method disabled connection.autoconnect yes
   ip -4 -o addr show dev "$ifc" | grep -q " $sbx.$n.1/24 " || nmcli con up "$con" >/dev/null
-  ifs+=("$ifc"); subs+=("$n"); cons+=("$con")
+  ifs+=("$ifc"); subs+=("$n"); cons+=("$con"); owners+=("$owner")
   echo "agents-$owner: $ifc $sbx.$n.1/24"
 done
 # Connections of owner networks that no longer exist (agents-net.sh remove) are deleted.
@@ -262,9 +271,12 @@ if (( chrony_changed )); then systemctl restart chronyd; echo "chronyd restarted
 
 # The jump user: the sandbox key, and nothing but TCP 22 on the DHCP ranges of the subnets in use.
 id jump >/dev/null 2>&1 || useradd -m -s /sbin/nologin -c "ProxyJump into the agents networks (sandbox key only)" jump
-po=$(for n in "${subs[@]}"; do for i in $(seq 100 199); do printf 'permitopen="%s.%s.%s:22",' "$sbx" "$n" "$i"; done; done)
+# The keys come from agw_jump_keys (agw-rules.bash, tested by agw-rules-test.sh): the shared sandbox key for every owner
+# subnet, and (phase 11) one certificate line per owner for that owner's subnet only.
+jk=(); for k in "${!owners[@]}"; do jk+=("${owners[$k]}:${subs[$k]}"); done
+keys=$(agw_jump_keys "$sbx" "$(cut -d' ' -f1,2 <<< "$pub")" "$capub" "${jk[@]}") || { echo "could not build the jump user's keys"; exit 1; }
 install -d -m 700 -o jump -g jump /home/jump/.ssh
-put /home/jump/.ssh/authorized_keys "$(printf 'restrict,port-forwarding,%s %s\n' "${po%,}" "$pub")"$'\n' && echo "jump user: authorized_keys updated"
+put /home/jump/.ssh/authorized_keys "$keys"$'\n' && echo "jump user: authorized_keys updated ($(grep -c '^cert-authority' <<< "$keys" || true) owner certificate line(s))"
 chown jump:jump /home/jump/.ssh/authorized_keys; chmod 600 /home/jump/.ssh/authorized_keys
 restorecon -R /home/jump/.ssh 2>/dev/null || true
 
@@ -295,5 +307,5 @@ for s in "${AGW_METER_SETS[@]}"; do nft list set inet agw "$s" >/dev/null || { e
 echo "per-sender log meters present: ${AGW_METER_SETS[*]}"
 echo AGW_OK
 EOS
-} | "${G[@]}" "sudo bash -s -- ${(qq)SANDBOX_PUB} ${(qq)${(j:,:)nets}} ${(qq)SITE_SBX_PREFIX} ${(qq)SITE_DNS1} ${(qq)${${(j:;:)hosts}:--}} ${(qq)ALLOW[@]}" || die "guest configuration (see above)"
+} | "${G[@]}" "sudo bash -s -- ${(qq)SANDBOX_PUB} ${(qq)${(j:,:)nets}} ${(qq)SITE_SBX_PREFIX} ${(qq)SITE_DNS1} ${(qq)${${(j:;:)hosts}:--}} ${(qq)CA_PUB} ${(qq)ALLOW[@]}" || die "guest configuration (see above)"
 log "done"

@@ -129,3 +129,32 @@ agw_dhcp_hosts() {
 	(( ${#out[@]} )) && printf '%s\n' "${out[@]}" | sort
 	return 0
 }
+
+# agw_jump_keys <sbx-prefix> <shared-key> <ca-key|-> <owner:subnet>...: the jump user's authorized_keys (phase 11,
+# PHASE11.md), one entry per line, on stdout. Line 1: the shared sandbox key (the agent's), restricted to port
+# forwarding to TCP 22 on .100-.199 of EVERY owner subnet given. Then, when a CA key is given, one
+# `cert-authority,principals="sbx-<owner>"` line per owner whose permitopen covers ONLY that owner's subnet: a harness
+# certificate the broker signed for one owner opens that owner's sandboxes and nothing else. Keys are "<type> <blob>"
+# (no comment); anything malformed is refused (exit 1, nothing printed), as a bad line could widen what the jump allows.
+agw_jump_keys() {
+	local sbx=$1 pub=$2 ca=$3; shift 3
+	local keyre='^ssh-ed25519 [A-Za-z0-9+/]+=*$' e o n i po all=() out
+	[[ $pub =~ $keyre ]] || { echo "agw_jump_keys: the shared key must be '<ssh-ed25519> <blob>'" >&2; return 1; }
+	[[ $ca == - || $ca =~ $keyre ]] || { echo "agw_jump_keys: the CA key must be '<ssh-ed25519> <blob>' or -" >&2; return 1; }
+	[[ $sbx =~ ^[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "agw_jump_keys: bad sandbox prefix" >&2; return 1; }
+	for e in "$@"; do
+		o=${e%%:*} n=${e#*:}
+		[[ $o =~ ^[a-z][a-z0-9-]{0,30}$ && $n =~ ^[0-9]{1,3}$ ]] && (( n <= 254 )) || { echo "agw_jump_keys: bad owner:subnet '$e'" >&2; return 1; }
+		all+=("$n")
+	done
+	po=$(for n in "${all[@]}"; do for i in $(seq 100 199); do printf 'permitopen="%s.%s.%s:22",' "$sbx" "$n" "$i"; done; done)
+	out=$(printf 'restrict,port-forwarding,%s %s' "${po%,}" "$pub")
+	if [[ $ca != - ]]; then
+		for e in "$@"; do
+			o=${e%%:*} n=${e#*:}
+			po=$(for i in $(seq 100 199); do printf 'permitopen="%s.%s.%s:22",' "$sbx" "$n" "$i"; done)
+			out+=$'\n'$(printf 'cert-authority,principals="sbx-%s",restrict,port-forwarding,%s %s' "$o" "${po%,}" "$ca")
+		done
+	fi
+	printf '%s\n' "$out"
+}
