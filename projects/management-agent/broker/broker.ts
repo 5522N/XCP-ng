@@ -21,6 +21,7 @@
 // No npm dependencies: node:http, node:child_process, node:crypto only (Node 24+ runs this .ts directly).
 import { createDelegations } from "./delegations.ts";
 import { createActivity } from "./activity.ts";
+import { createXoUpdates, FETCH_MAX_BYTES, xoUpdatesSelftest } from "./xoupdates.ts";
 import { execFile, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -1199,6 +1200,40 @@ function inventoryDeps(stateDir: string) {
 	};
 }
 const INV = () => { if (!inventory) throw new VerbError(503, "the inventory is not available"); return inventory; };
+// Housekeeping (2026-12-04, "OS only, report XO"): is Xen Orchestra or Node.js on the xo VM behind (xoupdates.ts)? Read-only,
+// every 6 h; the result rides on the xo VM's inventory entry as `xo_updates` (the agent's inventory duty reports it).
+let xoUpdates: ReturnType<typeof createXoUpdates> | undefined;
+function xoUpdatesDeps(stateDir: string) {
+	return {
+		stateDir,
+		read: async (script: string) => {
+			const v = (await vms()).find((x) => x.ip !== null && x.ip === SITE.xo);
+			if (!v || !v.ip || v.power_state !== "Running") throw new Error("the Xen Orchestra VM is not running or has no address");
+			return run("/usr/bin/ssh", guestSshArgs({ ip: v.ip, tags: v.tags }).args, { input: script, timeoutMs: 60_000, maxBuffer: 64 * 1024 });
+		},
+		// From this Mac, a plain GET with a 20 s limit and a size cap; the caller checks every value's shape.
+		fetchText: async (url: string) => {
+			const r = await fetch(url, { signal: AbortSignal.timeout(20_000), redirect: "follow", headers: { "user-agent": "vmh000-broker" } });
+			if (!r.ok) throw new Error(`HTTP ${r.status}`);
+			const len = Number(r.headers.get("content-length") ?? 0);
+			if (len > FETCH_MAX_BYTES) throw new Error("too large");
+			const t = await r.text();
+			if (t.length > FETCH_MAX_BYTES) throw new Error("too large");
+			return t;
+		},
+		log: (l: string) => console.log(`${new Date().toISOString()} ${l}`),
+	};
+}
+/** The inventory, with the latest xo-updates result on the Xen Orchestra VM's entry (a copy: the stored entry is untouched). */
+async function withXoUpdates<T>(inv: T, one = false): Promise<T> {
+	const x = xoUpdates?.latest();
+	if (!x || !inv || typeof inv !== "object") return inv;
+	const xoName = (await vms().catch(() => [])).find((v) => v.ip !== null && v.ip === SITE.xo)?.name;
+	if (!xoName) return inv;
+	if (one) return (inv as any).vm === xoName ? { ...(inv as any), xo_updates: x } : inv;
+	const list = (inv as any).vms;
+	return Array.isArray(list) ? { ...(inv as any), vms: list.map((e: any) => (e && e.vm === xoName ? { ...e, xo_updates: x } : e)) } : inv;
+}
 /** GET /v1/vms/<name>/activity: the VM's plans and the LOG.md entries naming it (inventory.ts activityFrom), plus
  *  (phase 10 stage 4) its activity log by uuid (`actions`, newest first, at most `n`, default 100) and the delegated
  *  windows that covered it (`windows`, from the window history: opened, ended by time, revoke, restart or containment). */
@@ -1371,12 +1406,14 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/vms/${VM_NAME}/diag$`), (_q, m) => guestDiag(vmNameParam(m[1]))],
 	[/^\/v1\/logs\/sweep$/, () => logSweep()],
 	// Phase 9: the VM inventory (all VMs with a summary, or one), and one VM's recent plans and LOG.md entries.
-	[/^\/v1\/inventory$/, () => INV().status()],
+	[/^\/v1\/inventory$/, async () => withXoUpdates(await INV().status())],
+	// Housekeeping: the latest "is XO / Node behind" check on the xo VM (null before the first, 5 min after start).
+	[/^\/v1\/xo-updates$/, () => ({ latest: xoUpdates?.latest() ?? null, schedule: "every 6 h, first 5 min after start" })],
 	[new RegExp(`^/v1/vms/${VM_NAME}/inventory$`), async (_q, m) => {
 		const name = vmNameParam(m[1]);
 		const v = await INV().one(name);
 		if (!v) throw new VerbError(404, `no VM called ${name}`);
-		return v;
+		return withXoUpdates(v, true);
 	}],
 	[new RegExp(`^/v1/vms/${VM_NAME}/activity$`), (q, m) => vmActivity(vmNameParam(m[1]), STATE_DIR, Math.min(500, Math.max(1, Number(q.get("n")) || 100)))],
 	[/^\/v1\/plans$/, (q) => P().list(q.get("status") ?? undefined)],
@@ -1385,7 +1422,7 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/inventory"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/inventory", "/v1/xo-updates"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -1853,6 +1890,18 @@ async function selftest(): Promise<number> {
 	}
 	// The inventory's own checks (inventory-selftest.ts: parsers on captured text, watched units, monthly, schedule).
 	await inventorySelftest(check, { failedVms: failedVmsFromPatchLog, resultAt: patchResultAt, retriedOk: patchRetriedOk }, remediationProblem);
+	{
+		// Housekeeping: the xo-updates module's own checks, then the attachment to the xo VM's inventory entry.
+		const xd = join(dir, "xo-updates"); mkdirSync(xd, { recursive: true });
+		await xoUpdatesSelftest(check, xd);
+		const xoName = (await vms().catch(() => [])).find((v) => v.ip !== null && v.ip === SITE.xo)?.name;
+		xoUpdates = createXoUpdates({ stateDir: xd, read: async () => ({ code: 0, out: "== xo_server\n5.1.0\n== node\nv1.0.0\n== end\n", err: "" }), fetchText: async () => "{}" });
+		await xoUpdates.run();
+		const att = await withXoUpdates({ vms: [{ vm: xoName ?? "xo-missing" }, { vm: "other" }] });
+		check("xo-updates: the result rides on the xo VM's inventory entry only, as xo_updates",
+			!xoName || ((att as any).vms[0].xo_updates?.installed?.xo_server === "5.1.0" && (att as any).vms[1].xo_updates === undefined), JSON.stringify(att).slice(0, 200));
+		xoUpdates = undefined;
+	}
 	inventory = undefined;
 	// F02: a request target that Node's HTTP parser accepts but new URL() refuses ("GET //") used to reject the async
 	// listener before the try block and end the whole broker process. Sent over a raw socket so "//" really arrives.
@@ -2718,6 +2767,9 @@ if (process.argv.includes("--selftest")) {
 	// stored data without collecting).
 	inventory = createInventory(inventoryDeps(STATE_DIR));
 	if (process.env.INVENTORY_OFF !== "1") inventory.start();
+	// Housekeeping: is XO / Node behind on the xo VM (read-only; XO_UPDATES_OFF=1 turns the check off).
+	xoUpdates = createXoUpdates(xoUpdatesDeps(STATE_DIR));
+	if (process.env.XO_UPDATES_OFF !== "1") xoUpdates.start();
 	await startServer(token, PORT);
 	console.log(`${new Date().toISOString()} vmh000 broker (phase ${BROKER_PHASE}: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
 	// Re-read the Keychain hourly so a rotated credential is still scrubbed. Counts only are logged (never names or values);

@@ -89,6 +89,23 @@ const invAt = (vms: any[], now: number) => inventory(vms, iso(now - HOUR));
 	check("the summary names the mode", /observe mode$/.test(r3.summary) && /alerts on$/.test(inventoryFindings(inventory([]), null, T0, true).summary), r3.summary);
 }
 {
+	// Housekeeping 2026-12-04: XO / Node behind on the xo VM (the broker's xo_updates), reported at once; "cannot tell"
+	// (null) keeps the finding; current again resolves it; a text from the internet is clipped.
+	const xu = (xo: boolean | null, node: boolean | null) => entry("xo", { xo_updates: { status: "ok", installed: { xo_server: "5.214.1", node: "v26.13.1", commit_date: "2026-11-27" }, upstream: { xo_server: "5.215.0", node_lts: "v26.14.0" }, xo_behind: xo, node_behind: node } });
+	const a = inventoryFindings(inventory([xu(true, true)]), null, T0, false);
+	check("xo: XO and Node behind are two findings at once, naming both versions and the owner's Touch ID",
+		a.events.length === 2 && a.events.some((e) => /xo: Xen Orchestra is behind \(xo-server 5\.214\.1 installed, 5\.215\.0 on master; checkout of 2026-11-27\): updating it is the owner's decision, with Touch ID/.test(e.text))
+		&& a.events.some((e) => /xo: Node\.js is behind \(v26\.13\.1 installed, newest LTS v26\.14\.0\)/.test(e.text)), JSON.stringify(a.events));
+	const b = inventoryFindings(inventory([xu(null, null)]), frozen(a.state), T0 + HOUR, false);
+	check("xo: a check that cannot tell keeps both findings (no event)", b.events.length === 0 && Object.keys(b.state.problems).filter((k) => /^(xo|node):xo$/.test(k)).length === 2, JSON.stringify(b.state.problems));
+	const c = inventoryFindings(inventory([xu(false, true)]), frozen(b.state), T0 + 2 * HOUR, false);
+	check("xo: XO current again resolves its finding; Node's stands", c.events.length === 1 && /resolved: xo: Xen Orchestra is behind/.test(c.events[0].text) && !!c.state.problems["node:xo"], JSON.stringify(c.events));
+	const d = inventoryFindings(inventory([entry("web-01", { xo_updates: "junk" })]), null, T0, false);
+	check("xo: a malformed xo_updates is ignored", d.events.length === 0);
+	const long = entry("xo", { xo_updates: { xo_behind: true, installed: { xo_server: "1".repeat(500) }, upstream: { xo_server: "2" } } });
+	check("xo: a long version text is clipped", (inventoryFindings(inventory([long]), null, T0, false).events[0]?.text.length ?? 999) < 400);
+}
+{
 	// A Windows service state "Running" counts as up (the broker may not normalise it); "Stopped" does not.
 	const w = (active: string) => entry("win-app-01", { kind: "windows", units: { failed: [], watched: [{ unit: "W3SVC", active, sub: "", enabled: "auto", since: null, restartable: false }] } });
 	check("a Windows service reported as 'Running' counts as up", inventoryFindings(inventory([w("Running")]), null, T0, true).events.length === 0);

@@ -147,6 +147,19 @@ export function inventoryFindings(inv: any, prev: Partial<InvState> | null | und
 			const kAt = clock(`kernel:${vm}`, vm, kc === false ? true : kc === true ? false : null);
 			if (kAt && now - Date.parse(kAt) > INVENTORY_LIMITS.kernelDays * 24 * HOUR)
 				problems[`kernel:${vm}`] = { vm, text: `${vm} runs kernel ${clip(e.os?.kernel_running, 60) || "?"} but ${clip(e.os?.kernel_installed, 60) || "?"} is installed, for ${days(kAt)} days` };
+			// Housekeeping (2026-12-04, "OS only, report XO"): on the Xen Orchestra VM the broker attaches xo_updates (XO built
+			// from source and Node.js are not Debian packages, so apt never reports them). Reported at once when behind (a
+			// release is news, not a slow clock); a check that could not tell (null) keeps an earlier finding, like a unit's
+			// "unknown". Updating them is the owner's decision (Touch ID), never the agent's.
+			const xu = e.xo_updates;
+			if (xu && typeof xu === "object") {
+				const keep = (k: string) => { if (prevProblems[k]) problems[k] = prevProblems[k]; };
+				const v = (x: unknown) => clip(typeof x === "string" ? x : "?", 20) || "?";
+				if (xu.xo_behind === true) problems[`xo:${vm}`] = { vm, text: `${vm}: Xen Orchestra is behind (xo-server ${v(xu.installed?.xo_server)} installed, ${v(xu.upstream?.xo_server)} on master; checkout of ${v(xu.installed?.commit_date)}): updating it is the owner's decision, with Touch ID` };
+				else if (xu.xo_behind !== false) keep(`xo:${vm}`);
+				if (xu.node_behind === true) problems[`node:${vm}`] = { vm, text: `${vm}: Node.js is behind (${v(xu.installed?.node)} installed, newest LTS ${v(xu.upstream?.node_lts)}): updating it is the owner's decision, with Touch ID` };
+				else if (xu.node_behind !== false) keep(`node:${vm}`);
+			}
 			for (const u of Array.isArray(e.units?.watched) ? e.units.watched : []) {
 				if (!u || typeof u.unit !== "string" || unitUp(u.active)) continue;
 				// "unknown" = the broker has no data for the unit (it does not count it as watched_down): like a null, it neither
