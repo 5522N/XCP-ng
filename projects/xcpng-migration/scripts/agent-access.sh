@@ -49,7 +49,9 @@ case ${1:-} in
     if jq -e '.[0].tags | index("agent-built")' <<< $info >/dev/null; then KH=(-o UserKnownHostsFile=$HOME/.ssh/known_hosts_vmh000); auser=ops
     elif [[ $ip == $SITE_XO ]]; then auser=xoadmin
     else auser=root; fi
-    A=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes $KH -i ~/.ssh/vmh000_xcpng_ed25519 $auser@$ip)
+    # LogLevel=ERROR: an older guest sshd makes this client print a post-quantum key-exchange WARNING on stderr, which
+    # would be read as part of the answer (seen on the RHEL guest, 2026-12-04).
+    A=(ssh -o BatchMode=yes -o LogLevel=ERROR -o StrictHostKeyChecking=yes $KH -i ~/.ssh/vmh000_xcpng_ed25519 $auser@$ip)
     # Stage 5: the broker's guest jobs (vm-guest-op.sh) check host keys against known_hosts_vmh000 only. A migrated guest's
     # or xo's key is in the default file (already verified there): copy its entry across once, never a key seen fresh.
     if (( ! ${#KH} )); then
@@ -59,7 +61,7 @@ case ${1:-} in
         print -r -- $ent >> ~/.ssh/known_hosts_vmh000 && print -r -- "$(date +%T) $vm: host key entry copied to known_hosts_vmh000"
       fi
     fi
-    G=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes $KH -o IdentitiesOnly=yes -i $AKEY vmh-agent@$ip)
+    G=(ssh -o BatchMode=yes -o LogLevel=ERROR -o StrictHostKeyChecking=yes $KH -o IdentitiesOnly=yes -i $AKEY vmh-agent@$ip)
     snapid=$(xo "vms/$uuid/actions/snapshot?sync=true" -X POST -H 'Content-Type: application/json' -d "$(jq -cn --arg n "pre agent-access $(date +%F)" '{name_label: $n}')" | jq -r 'if type == "object" then .id else . end' | sed 's#.*/##')
     [[ $snapid =~ '^[0-9a-f-]{36}$' ]] || { print -u2 "agent-access.sh: snapshot failed: nothing done"; exit 1; }
     print -r -- "$(date +%T) $vm: snapshot $snapid"
@@ -84,7 +86,7 @@ echo AGENT_ACCOUNT_DONE"
     # Prove the route from this Mac: the gate answers, runs as root, and its journal has this probe.
     ref=probe-$(date +%s)
     who=$(print -r -- 'id -un' | $G "run-root $ref" 2>&1)
-    [[ $who == root ]] || { print -r -- "AGENT_ACCESS_FAILED $vm: the gate did not run the probe as root ('${who//[[:cntrl:]]/?}'; snapshot $snapid kept)"; exit 1; }
+    [[ ${${(f)who}[-1]} == root ]] || { print -r -- "AGENT_ACCESS_FAILED $vm: the gate did not run the probe as root ('${who//[[:cntrl:]]/?}'; snapshot $snapid kept)"; exit 1; }
     j=$($A "sudo -n journalctl -t vmh-agent --since -10min -o cat" 2>/dev/null | grep -c "ref=$ref")
     (( j >= 2 )) || { print -r -- "AGENT_ACCESS_FAILED $vm: the journal does not show the probe $ref (snapshot $snapid kept)"; exit 1; }
     # A key that is NOT the agent's must not get in as vmh-agent, and the agent's key must not run anything but the gate.
