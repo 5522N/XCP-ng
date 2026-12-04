@@ -52,6 +52,9 @@ hosts answer: `curl` to anything else fails by design; ask the owner if a host i
 - Defaults: 2 vCPU, 4 GiB RAM, 20 GiB disk (`--cpus`, `--mem`, `--disk`); `--ttl-h 24` marks it to expire.
 - Quota per owner: 8 vCPU, 32 GiB RAM, 300 GiB disk. Over the quota, the owner must approve.
 - One sandbox per task is usually enough; reuse it with `reset`.
+- The host's guard watches every sandbox from outside. Long CPU-heavy builds are fine (only reported). Probing the
+  LAN or other networks, spoofing addresses, or uploading faster than 40 MiB/s for two minutes looks like an attack:
+  the guard pauses the sandbox and only the owner can release it.
 
 ## Rules (security)
 
