@@ -20,6 +20,7 @@ import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readd
 import { join } from "node:path";
 import { unattendedPatchRefusal } from "./autopilot.ts";
 import { checkSetup, describeSetup, EXEC_TIMEOUT_MIN, SETUP_DISTROS } from "./guestops.ts";
+import { loadProfiles } from "./sbxprofiles.ts";
 import { WINDOW_MAX_VMS, WINDOW_MIN, type Delegations } from "./delegations.ts";
 import { parseGuestOpMeta, type Activity, type ActivityRecord } from "./activity.ts";
 
@@ -376,10 +377,24 @@ export function createPlans(d: Deps) {
 				if (a?.owner !== undefined && a.owner !== owner) throw new d.VerbError(403, `a sandbox can only be created for the caller's own owner (${me}), not ${String(a.owner).slice(0, 40)}`);
 				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
 				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
+				// Phase 11 (PHASE11.md): an optional profile (sandbox-profiles.json; new-vm.sh clones its newest template) and
+				// an optional lifetime in whole hours (the sandbox is tagged expires:<time>; the sandboxes duty reports it).
+				let profile: string | null = null, expires: string | null = null;
+				if (a?.profile !== undefined) {
+					profile = String(a.profile);
+					if (!/^[a-z][a-z0-9-]{1,30}$/.test(profile)) throw bad("profile: lower-case letters, digits and dashes (see sandbox-profiles.json)");
+					let known: string[];
+					try { known = Object.keys(loadProfiles().profiles); } catch (e) { throw new d.VerbError(500, `sandbox profiles unreadable: ${String((e as Error).message).slice(0, 200)}`); }
+					if (!known.includes(profile)) throw bad(`profile: unknown ${profile} (known: ${known.join(", ")})`);
+				}
+				if (a?.ttl_h !== undefined) {
+					if (!Number.isInteger(a.ttl_h) || a.ttl_h < 1 || a.ttl_h > 720) throw bad("ttl_h: the sandbox's lifetime in whole hours, 1-720");
+					expires = `${new Date(Date.now() + a.ttl_h * 3600_000).toISOString().slice(0, 16)}Z`;
+				}
 				// Quota: what all sandboxes (and builds in progress), and this owner's, would use with this one added.
 				const { total, owner: mine, over } = await quotaWith({ name, owner, vcpus, memory_gib, disk_gib });
-				return { resolved: { distro, name, owner, by: me, vcpus, memory_gib, disk_gib, network: `agents-${owner}`, quota_after: { total, owner: mine }, over_quota: over },
-					summary: `Create sandbox "${name}" for ${owner}${me !== owner ? ` (by the administrator, ${me})` : ""}: ${distro}, ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk on agents-${owner}${over.length ? ` (OVER QUOTA: ${over.join("; ")})` : ""}` };
+				return { resolved: { distro, name, owner, by: me, vcpus, memory_gib, disk_gib, network: `agents-${owner}`, profile, expires, quota_after: { total, owner: mine }, over_quota: over },
+					summary: `Create sandbox "${name}" for ${owner}${me !== owner ? ` (by the administrator, ${me})` : ""}: ${distro}, ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk on agents-${owner}${profile ? `, profile ${profile}` : ""}${expires ? `, expires ${expires}` : ""}${over.length ? ` (OVER QUOTA: ${over.join("; ")})` : ""}` };
 			}
 			case "sandbox_reset":
 			case "sandbox_destroy": {
@@ -798,7 +813,9 @@ export function createPlans(d: Deps) {
 					const args = [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), r.network];
 					startJob(p, "new-vm.sh", args); save(p); return p;
 				}
-				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "sandbox", r.owner]); save(p); return p;
+				// Phase 11: the profile is new-vm.sh's 8th argument; the expiry reaches it as NEWVM_EXPIRES (both checked above).
+				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "sandbox", r.owner, ...(r.profile ? [r.profile] : [])],
+					r.expires ? { NEWVM_EXPIRES: r.expires } : {}); save(p); return p;
 				// vm_setup / vm_exec (guestops.ts): what was approved goes to the job as a JSON file next to the plan (mode 600),
 				// never through a shell string; vm-guest-op.sh checks every value again and the VM's identity before acting.
 				case "vm_setup":

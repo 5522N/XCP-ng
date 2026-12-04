@@ -526,7 +526,9 @@ SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh
 (( sandbox )) && SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK
   -o "ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK jump@${SITE_AGW}" ops@$ip)
 $SSHG 'sudo cloud-init status --wait --long; echo "---"; . /etc/os-release; echo "$PRETTY_NAME"; uname -r; df -h / | tail -1; systemctl is-active xe-linux-distribution; sudo -n true && echo sudo-ok' | sed 's/^/  guest: /'
-st=$($SSHG 'cloud-init status --format json' 2>/dev/null | jq -r '.extended_status // .status')
+# As root (2026-12-04): Rocky 10's current image keeps /run/cloud-init unreadable for other users, and an unprivileged
+# `cloud-init status --format json` then dies with a traceback, which read as an empty status and failed a good build.
+st=$($SSHG 'sudo cloud-init status --format json' 2>/dev/null | jq -r '.extended_status // .status')
 # "done" alone is not enough: a schema error leaves status "done" but "degraded done", and the
 # offending section (e.g. the root password) was silently skipped. Gate on each effect itself.
 [[ $st == done ]] || die "cloud-init extended status '$st' (run 'sudo cloud-init schema --system --annotate')"

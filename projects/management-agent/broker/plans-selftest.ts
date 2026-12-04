@@ -175,6 +175,29 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const ri = await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", "autopilot-e031", "policy (autopilot test)");
 			check("E031: an autopilot plan is recorded as via autopilot", (ri.decision as any)?.via === "autopilot");
 		}
+		// Phase 11 (PHASE11.md): sandbox_create takes a profile (sandbox-profiles.json) and a lifetime (ttl_h, 1-720 hours);
+		// the job gets the profile as new-vm.sh's 8th argument and the expiry as NEWVM_EXPIRES (tag expires:<time>).
+		{
+			const { pp, waitJob, w } = world(root, "p11");
+			writeFileSync(join(root, "p11", "scripts", "new-vm.sh"), 'print "NEWVM_OK $2 u-new profile=${8:-none} expires=${NEWVM_EXPIRES:-none}"\n');
+			const t0 = Date.now();
+			const c = await pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11", vcpus: 2, memory_gib: 4, disk_gib: 20, profile: "dev", ttl_h: 24 }, as_owner: "alpha", key: "p11-1" });
+			const r: any = c.resolved;
+			const exp = Date.parse(String(r.expires));
+			check("p11: sandbox_create with profile and ttl_h: resolved, in the summary, still policy-approved", c.status === "approved" && r.profile === "dev" && /^20\d\d-\d\d-\d\dT\d\d:\d\dZ$/.test(String(r.expires))
+				&& Math.abs(exp - (t0 + 24 * 3600_000)) < 120_000 && /profile dev/.test(c.summary) && /expires/.test(c.summary), `${c.status} ${JSON.stringify(r)} ${c.summary}`);
+			await pp.execute(c.id);
+			const done = await waitJob(c.id);
+			check("p11: the job gets the profile (8th argument) and NEWVM_EXPIRES", done.status === "done" && JSON.stringify(done.result ?? done).includes("profile=dev") && JSON.stringify(done.result ?? done).includes(`expires=${r.expires}`), JSON.stringify(done.result));
+			const plain = await pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11b", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "p11-2" });
+			check("p11: without profile or ttl_h: as before (no profile, no expiry)", (plain.resolved as any).profile === null && (plain.resolved as any).expires === null);
+			check("p11: an unknown profile is refused", (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11c", vcpus: 1, memory_gib: 1, disk_gib: 10, profile: "nope" }, as_owner: "alpha", key: "p11-3" }))) === "400");
+			check("p11: a profile with shell characters is refused", (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11d", vcpus: 1, memory_gib: 1, disk_gib: 10, profile: "dev;id" }, as_owner: "alpha", key: "p11-4" }))) === "400");
+			check("p11: ttl_h outside 1-720 or fractional is refused", (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11e", vcpus: 1, memory_gib: 1, disk_gib: 10, ttl_h: 0 }, as_owner: "alpha", key: "p11-5" }))) === "400"
+				&& (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11f", vcpus: 1, memory_gib: 1, disk_gib: 10, ttl_h: 721 }, as_owner: "alpha", key: "p11-6" }))) === "400"
+				&& (await status(() => pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-p11g", vcpus: 1, memory_gib: 1, disk_gib: 10, ttl_h: 1.5 }, as_owner: "alpha", key: "p11-7" }))) === "400");
+			void w;
+		}
 		// E030: a job process that cannot be spawned fails its plan and frees the lock (no uncaught 'error', no pid undefined).
 		{
 			const { pp, signFor, w } = world(root, "e030", { deps: { jobShell: "/nonexistent/zsh-e030" } });
