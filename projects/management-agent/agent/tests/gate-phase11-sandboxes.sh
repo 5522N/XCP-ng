@@ -21,7 +21,7 @@ source $root/projects/xcpng-migration/scripts/site.sh || exit 1
 name=${1:?usage: gate-phase11-sandboxes.sh <name> [profile] [--fresh]}
 profile=${2:-dev}; fresh=0; [[ ${3:-} == --fresh || ${2:-} == --fresh ]] && fresh=1; [[ $profile == --fresh ]] && profile=dev
 export SBX_OWNER=${SBX_OWNER:-harness}
-SPAWN_BUDGET_S=${SPAWN_BUDGET_S:-180}
+SPAWN_BUDGET_S=${SPAWN_BUDGET_S:-210}   # PHASE11.md A1 (re-based from 180 s: Rocky UEFI firmware floor, D11-6)
 SBX=(node $root/projects/management-agent/sbx/sbx.ts)
 GCTL=(zsh $root/projects/xcpng-migration/scripts/guard-ctl.sh)
 pass=0 fail=0
