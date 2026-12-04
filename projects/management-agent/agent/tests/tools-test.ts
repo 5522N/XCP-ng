@@ -475,5 +475,13 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("p11 contract: MCP sandbox_reset sends exactly the agent tool's argument names", JSON.stringify(Object.keys(seen[1]?.args ?? {}).sort()) === JSON.stringify(own.sort()), `${Object.keys(seen[1]?.args ?? {})} vs ${own}`);
 	check("p11 MCP: sandbox_reset becomes a plan (name, owner claude-code)", seen[1]?.verb === "sandbox_reset" && seen[1]?.args.name === "sbx-mine" && seen[1]?.owner === "claude-code", JSON.stringify(seen[1]));
 }
+// Phase 11: a plan made by a harness (sbx on the Mac, or MCP) has no agent tool waiting for it, like the console's own
+// STOP/RELEASE plans: once the owner approves it (destroy, over quota), the console must start it. Agent plans are not.
+{
+	const { runsAfterApproval } = await import("../src/ui.ts");
+	check("p11: the console starts approved console, sbx and MCP plans; not the agent's (its tool runs them)",
+		runsAfterApproval("console-stop-1") && runsAfterApproval("sbx:sandbox_destroy:sbx-a:1796410000000") && runsAfterApproval("mcp:pi:sandbox_create:sbx-b:1")
+		&& !runsAfterApproval("t-123-abc") && !runsAfterApproval("sbxsandbox") && !runsAfterApproval(undefined) && !runsAfterApproval("x-sbx:"));
+}
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

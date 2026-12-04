@@ -325,8 +325,9 @@ export function createUi(d: Deps) {
 				// Wake the waiting tool call. Its task id comes from the plan's key (digits only, checked), never
 				// from the request. The tool ignores the value and asks the broker, so a lost or extra signal is harmless.
 				const taskId = taskIdOfKey(plan.key);
-				// A plan the console made (STOP / RELEASE) has no waiting tool: the console executes it once approved.
-				if (String(plan.key).startsWith("console-") && plan.status === "approved") {
+				// A plan the console made (STOP / RELEASE), or a harness made (sbx, MCP; phase 11), has no waiting tool: the
+				// console executes it once approved.
+				if (runsAfterApproval(plan.key) && plan.status === "approved") {
 					const ran: any = await brokerPost(d.broker, `plans/${id}/execute`, {});
 					d.log(`ui: console plan ${id} approved and started (${ran.status})`);
 					json(res, 200, { plan: ran, wake: "delivered: started by the console" });
@@ -431,4 +432,10 @@ export function createUi(d: Deps) {
 	}
 
 	return { handle, handleAuthed, hasSession, csrfOk };
+}
+
+/** Phase 11: plans with no agent tool waiting for them, which the console therefore starts once the owner approves:
+ *  the console's own (console-…), and those a harness made through `sbx` (sbx:…) or MCP (mcp:…). */
+export function runsAfterApproval(key: unknown): boolean {
+	return typeof key === "string" && /^(console-|sbx:|mcp:)/.test(key);
 }
