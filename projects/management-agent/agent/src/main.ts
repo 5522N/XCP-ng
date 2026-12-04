@@ -316,6 +316,16 @@ const mcp = createMcp({
 	watch: watchFeed,
 	entries: entriesOf,
 	activity: (vm, n) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, `vms/${encodeURIComponent(vm)}/activity?n=${n}`),
+	// Phase 11: sandbox tools for harnesses (mcp.ts sandboxView keeps guest text out). A policy-approved plan is executed at
+	// once, as the agent's own tools do; a held operation lock (423) leaves it approved for the harness to retry.
+	sandboxes: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "sandboxes"),
+	sandboxPlan: async (owner, verb, args) => {
+		const cfg = { url: BROKER_URL, token: BROKER_TOKEN };
+		const p: any = await brokerPost(cfg, "plans", { verb, args, as_owner: owner, key: `mcp:${owner}:${verb}:${String(args.name ?? args.vm)}:${Date.now()}` });
+		if (p?.status !== "approved") return p;
+		try { return await brokerPost(cfg, `plans/${p.id}/execute`, {}); }
+		catch (e: any) { return { ...p, summary: `${p.summary} (not started yet: ${String(e?.message ?? e).slice(0, 120)}; ask again with sandbox_reset or sbx)` }; }
+	},
 });
 
 // ---- Investigations (PHASE8.md 8a): every new alert in the Watch feed is investigated, unattended, in the "triage"
