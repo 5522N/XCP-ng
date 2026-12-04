@@ -32,7 +32,20 @@ type State = {
 	lapsed: Record<string, number>; // attempt key -> how many of its approved plans lapsed while the lock was busy (E086)
 	unknownSince: Record<string, number>; // plan id -> when its status first could not be read (E024)
 	lastServiceCheck?: number; lastBackupCheck?: number; // when those periodic checks last ran (E089)
+	// The monthly patch trigger (observe mode, 2026-12-04): this month, when the run first counted as due, and when the
+	// month marker was first seen set afterwards (the LaunchAgent's run finished).
+	patchTrigger?: { month: string; dueSince?: string; doneSeen?: string };
 };
+
+/** The MONTHLY PATCH TRIGGER's rule (housekeeping, owner's decision 2026-12-03 "move patching into the agent"). The run is
+ *  due when this month's marker is not set, the local date is on or after the run day (the Wednesday after Patch
+ *  Tuesday, the same rule as patch-monthly.sh), and it is 04:00 or later local time (after the LaunchAgent's 03:30 slot,
+ *  so in the side-by-side month the LaunchAgent always goes first). OBSERVE MODE ONLY: the autopilot reports when it
+ *  WOULD start the run and when the run was done, and starts nothing; patch-monthly.sh, the LaunchAgent and the month
+ *  marker are unchanged. Acting is a later step, after the first real run (2026-12-09) has been read. */
+export function patchTriggerDue(pm: { month: string; last: string | null; runDay: string }, local: { day: string; hour: number }): boolean {
+	return pm.last !== pm.month && local.day.slice(0, 7) === pm.month && local.day >= pm.runDay && local.hour >= 4;
+}
 export const LIMITS: Record<Rb, { n: number; per: "day" | "month" }> = {
 	start: { n: 3, per: "day" }, reboot: { n: 1, per: "day" }, service: { n: 3, per: "day" }, backup: { n: 1, per: "day" }, snapshot: { n: 50, per: "day" }, patch: { n: 1, per: "month" },
 };
@@ -169,6 +182,9 @@ export type AutopilotDeps = {
 	/** F37: deny every approved, not yet started rb_patch plan for `vm` (one left approved behind a busy lock), with the
 	 *  reason; returns how many. Optional: without it the plans lapse after their run window, and execute refuses them. */
 	withdrawPatchPlans?: (vm: string, reason: string) => Promise<number>;
+	/** The monthly patch run: this local month (YYYY-MM), the month marker (patch-last-month, or null) and this month's run
+	 *  day (YYYY-MM-DD). Optional: without it the trigger is not evaluated. */
+	patchMonth?: () => { month: string; last: string | null; runDay: string };
 	/** Create an approved internal plan and execute it; throws with .status 423 when the operation lock is busy. */
 	runPlan: (verb: string, args: Record<string, unknown>, summary: string, key: string, by: string) => Promise<{ id: string; status: string }>;
 	planStatus: (id: string) => string | undefined;
@@ -527,6 +543,22 @@ export function createAutopilot(d: AutopilotDeps) {
 					}
 				}
 			});
+			await part(async () => {
+				// The monthly patch trigger, OBSERVE MODE (patchTriggerDue above): it says when it would start the run, and when
+				// the run is done, once each per month. It starts nothing.
+				const pm = d.patchMonth?.();
+				if (!pm) return;
+				const x = new Date(t), local = { day: day(t), hour: x.getHours() };
+				if (st.patchTrigger?.month !== pm.month) st.patchTrigger = { month: pm.month };
+				const pt = st.patchTrigger!;
+				if (patchTriggerDue(pm, local)) {
+					pt.dueSince ??= new Date(t).toISOString();
+					await once(`patchtrigger:${pm.month}`, `monthly patch trigger (observe mode, starts nothing): the ${pm.month} run is due (run day ${pm.runDay}) and not done yet; the LaunchAgent starts it`, pm.month);
+				} else if (pm.last === pm.month && pt.dueSince && !pt.doneSeen) {
+					pt.doneSeen = new Date(t).toISOString();
+					await once(`patchtriggerdone:${pm.month}`, `monthly patch trigger (observe mode): the ${pm.month} run is done (month marker set); the trigger counted it due from ${pt.dueSince}`, pm.month);
+				}
+			});
 			st.ledger = st.ledger.slice(-500);
 			if (!failures.length) { errors = 0; return; }
 			errors++;
@@ -557,7 +589,8 @@ export function createAutopilot(d: AutopilotDeps) {
 	function status() {
 		return { enabled: switchState().on, config: cfg(), running: st.running, breaker: Object.fromEntries(Object.entries(st.breaker).filter(([, n]) => n > 0)),
 			liveness: st.live, halted_waiting: st.haltSeen, recent: st.ledger.slice(-30).reverse(),
-			last_run: lastRun, errors, last_error: lastError, last_error_at: lastErrorAt, save_error: saveError, config_error: cfgError, state_lost: stateLost, service_check_errors: svcErrors };
+			last_run: lastRun, errors, last_error: lastError, last_error_at: lastErrorAt, save_error: saveError, config_error: cfgError, state_lost: stateLost, service_check_errors: svcErrors,
+			patch_trigger: { mode: "observe (starts nothing; the LaunchAgent runs the monthly patch)", ...(st.patchTrigger ?? {}) } };
 	}
 	// A rejected tick is logged (H03: it used to be discarded without a trace); the count is in status().errors.
 	const go = () => { tick().catch((e: any) => console.error(`autopilot: tick failed: ${String(e?.message ?? e).slice(0, 300)}`)); };

@@ -36,7 +36,7 @@ import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { createPlans, QUOTA } from "./plans.ts";
 import { createGuard, parseGwLog } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
-import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, remediationProblem, type KrVm } from "./autopilot.ts";
+import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, patchTriggerDue, remediationProblem, type KrVm } from "./autopilot.ts";
 import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
@@ -1103,6 +1103,12 @@ function autopilotDeps() {
 	return {
 		stateDir: STATE_DIR, configFile: join(PROJECT, "..", "management-agent", "remediation.json"),
 		dom0: g.dom0, probe: tcpProbe, busy: g.busy, logmd, notify: g.notify,
+		// The monthly patch trigger (observe mode): the local month, the month marker patch-monthly.sh writes, the run day.
+		patchMonth: () => {
+			const now = new Date(), f = join(STATE_DIR, "patch-last-month");
+			const last = existsSync(f) ? readFileSync(f, "utf8").trim() : null;
+			return { month: `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`, last, runDay: patchRunDay(now.getFullYear(), now.getMonth()).toISOString().slice(0, 10) };
+		},
 		failedUnits: async (v: KrVm, units: string[]) => {
 			const { args } = failedUnitsLogin(v);
 			// Unit names were checked against a strict pattern; they go in as single-quoted words.
@@ -2537,6 +2543,14 @@ async function selftest(): Promise<number> {
 				&& !sandboxVifLocked([], "10.99.0.150") && !sandboxVifLocked([nic()], null) && !sandboxVifLocked([nic(), nic({ locking_mode: "unlocked" })], "10.99.0.150"));
 		}
 		logsweepSelftest(check);
+		{
+			// Housekeeping 2026-12-04: the monthly patch trigger's rule (observe mode): due only on or after the run day, from
+			// 04:00 local, in the marker's month, while the marker is not this month.
+			const pm = { month: "2026-12", last: "2026-11", runDay: "2026-12-09" };
+			const due = (day: string, hour: number, last = pm.last) => patchTriggerDue({ ...pm, last }, { day, hour });
+			check("patch trigger: due from 04:00 on the run day; not before, not at 03:30, not once the marker is set, not in another month",
+				due("2026-12-09", 4) && due("2026-12-20", 23) && !due("2026-12-08", 23) && !due("2026-12-09", 3) && !due("2026-12-10", 12, "2026-12") && !due("2027-01-05", 12) && patchRunDay(2026, 11).toISOString().slice(0, 10) === "2026-12-09");
+		}
 		{
 			// Housekeeping 2026-12-04: the Windows event-log sweep. A fixed one-line-per-statement PowerShell script (stdin is run
 			// line by line), never the Security log; its records parse with the journal parser into "win:<log>/<provider>/<id>".
