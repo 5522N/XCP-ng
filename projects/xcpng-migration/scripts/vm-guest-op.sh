@@ -285,7 +285,7 @@ fi
 # After the work: Xen Orchestra must answer again (up to 5 min: a change may restart xo-server), and an Azure Arc agent
 # that was Connected must still be (up to 2 min for it to reconnect).
 if (( isxo )); then
-  for (( t = 0; t < 30; t++ )); do xo 'hosts?fields=name_label' -o /dev/null -f 2>/dev/null && break; sleep 10; done
+  for (( t = 0; t < 30; t++ )); do xo 'hosts?fields=name_label' -o /dev/null 2>/dev/null && break; sleep 10; done
   (( t < 30 )) || fail "Xen Orchestra does not answer after the change"
   log "Xen Orchestra answers"
 fi
