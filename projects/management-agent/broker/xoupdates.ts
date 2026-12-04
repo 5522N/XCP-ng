@@ -20,10 +20,12 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-/** The fixed read, run as `bash -s` through the xo VM's admin login. No "${" (template interpolation) appears in it. */
+/** The fixed read, run as `bash -s` through the xo VM's admin login. No "${" (template interpolation) appears in it.
+ *  The checkout's files are read AS USER xo (sudo -n -u xo): an update made through the agent's gate (umask 077) leaves the
+ *  files it changed readable by xo only (seen 2026-12-04 17:39: package.json mode 600, xo_server came back null). */
 export const XO_READ = String.raw`export LC_ALL=C
 echo "== commit"; sudo -n -u xo git -C /opt/xo/xen-orchestra log -1 --format='%H %cs' 2>/dev/null | head -1
-echo "== xo_server"; sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' /opt/xo/xen-orchestra/packages/xo-server/package.json 2>/dev/null | head -1
+echo "== xo_server"; sudo -n -u xo sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' /opt/xo/xen-orchestra/packages/xo-server/package.json 2>/dev/null | head -1
 echo "== node"; /usr/local/bin/node --version 2>/dev/null | head -1
 echo "== end"
 `;
