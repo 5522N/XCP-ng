@@ -252,4 +252,8 @@ export const MOCK_TRANSCRIPT = [
 	{ id: 4, role: "assistant", text: "From the inventory collected 1 h ago:\n\n| VM | security | reboot |\n|---|---|---|\n| web-02 | 3 | no |\n| mail-01 | 5 | no |\n| win-app-01 | 2 | no |\n| db-02 | 1 | no |\n| db-01 | 0 | **yes** (kernel behind) |\n| win-dc-01 | 0 | **yes** |\n\n**mail-01** also failed this month's patch run (`dnf` conflict on postfix). I can ask to reboot **db-01**: that needs your Touch ID." },
 	{ id: 5, role: "user", text: "Yes, reboot db-01." },
 	{ id: 6, role: "assistant", text: "Plan p-7f31 is waiting for your approval above.", tool_calls: [{ name: "vm_clean_reboot", arguments: { name: "db-01" } }] },
+	// A compaction summary as pi-durable stores it (kind pi.compaction, role user, the summary wrapped in a fixed prefix
+	// and <summary> tags). The console shows it as a markdown block, not as the owner's own message. The <img> line checks
+	// that markdown is rendered from escaped text only (it must appear as text, never as an element).
+	{ id: 7, kind: "pi.compaction", role: "user", text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\n## Goal\n- Patch **db-01** and check `web-02`\n\n## Progress\n### Done\n- [x] Rebooted db-01 (approved with Touch ID)\n- [ ] Re-read the inventory\n\n> waiting for the 6-hourly collection\n\n<img src=x onerror=alert(1)>\n</summary>" },
 ];

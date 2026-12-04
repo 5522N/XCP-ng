@@ -56,7 +56,18 @@ body.console { height: 100vh; display: grid; overflow: hidden;
 .msg .body code { font-family: var(--font-mono); font-size: .92em; background: var(--chip); padding: 1px 4px; border-radius: var(--r-xs); }
 .msg .body pre { margin: 0; }
 .msg .body table { font-size: 13px; }
-.msg .body h3, .msg .body h4 { font-size: var(--title-sm-size); font-weight: 600; }
+.msg .body h3, .msg .body h4 { font-size: var(--title-sm-size); font-weight: 600; margin: var(--sp-2) 0 0; }
+.msg .body h4 { font-size: var(--body-sm-size); color: var(--ink-2); }
+.msg .body blockquote { margin: 0; padding-left: var(--sp-3); border-left: 2px solid var(--hairline); color: var(--ink-2); }
+.msg .body hr { border: 0; border-top: var(--rule); margin: var(--sp-1) 0; width: 100%; }
+/* Task items ("- [x]" / "- [ ]"): a fixed glyph, no form control. */
+.msg .body li:has(> .task) { list-style: none; margin-left: -1.1em; }
+.msg .body .task { display: inline-block; width: 1.1em; font-family: var(--font-mono); }
+.msg .body .task.done { color: var(--accent-text); }
+.msg .body .task.open { color: var(--muted); }
+/* A compaction summary: the agent's own record of earlier turns, set apart by a hairline on the left. */
+.msg.compaction { padding-left: var(--sp-3); border-left: var(--rule); }
+.msg.compaction > .label { font-family: var(--font-mono); text-transform: uppercase; letter-spacing: .04em; font-size: var(--mono-sm-size); }
 .calls { display: grid; gap: 2px; font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--muted); }
 .calls .name { color: var(--ink-2); }
 details.result { font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--muted); max-width: 78ch; }

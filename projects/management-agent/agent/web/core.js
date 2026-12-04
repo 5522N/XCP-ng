@@ -58,6 +58,8 @@ export function kv(k, v) { return h("div", { class: "kv" }, h("span", { text: k 
 export function md(src) {
 	const lines = esc(src).split("\n");
 	const out = [];
+	// A task item's marker, after escaping and the inline pass: "[x]" done, "[ ]" open. Fixed markup only.
+	const task = (t) => t.replace(/^\[([ xX])\] /, (_m, c) => c === " " ? '<span class="task open" aria-label="to do">○</span> ' : '<span class="task done" aria-label="done">✓</span> ');
 	const inline = (t) => t.replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>").replace(/(^|\W)\*([^*\s][^*]*)\*(?=\W|$)/g, "$1<em>$2</em>");
 	for (let i = 0; i < lines.length; ) {
 		const l = lines[i];
@@ -69,11 +71,17 @@ export function md(src) {
 			out.push(`<table class="table"><thead><tr>${head.map((c) => `<th>${c}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody></table>`);
 			continue;
 		}
-		if (/^\s*[-*] /.test(l)) { const items = []; while (i < lines.length && /^\s*[-*] /.test(lines[i])) items.push(inline(lines[i++].replace(/^\s*[-*] /, ""))); out.push(`<ul>${items.map((x) => `<li>${x}</li>`).join("")}</ul>`); continue; }
+		// A horizontal rule: a line of three or more dashes, stars or underscores on its own (tables were handled above).
+		if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(l)) { out.push("<hr>"); i++; continue; }
+		// Bullet lists; an item starting "[x] " or "[ ] " is a task and gets a fixed tick or circle (text, no input).
+		if (/^\s*[-*] /.test(l)) { const items = []; while (i < lines.length && /^\s*[-*] /.test(lines[i])) items.push(task(inline(lines[i++].replace(/^\s*[-*] /, "")))); out.push(`<ul>${items.map((x) => `<li>${x}</li>`).join("")}</ul>`); continue; }
+		// Block quotes ("> " arrives escaped as "&gt; ").
+		if (/^\s*&gt; ?/.test(l)) { const q = []; while (i < lines.length && /^\s*&gt; ?/.test(lines[i])) q.push(inline(lines[i++].replace(/^\s*&gt; ?/, ""))); out.push(`<blockquote>${q.join("<br>")}</blockquote>`); continue; }
 		if (/^\s*\d+[.)] /.test(l)) { const items = []; while (i < lines.length && /^\s*\d+[.)] /.test(lines[i])) items.push(inline(lines[i++].replace(/^\s*\d+[.)] /, ""))); out.push(`<ol>${items.map((x) => `<li>${x}</li>`).join("")}</ol>`); continue; }
-		if (/^#{1,6} /.test(l)) { out.push(`<h4>${inline(l.replace(/^#+ /, ""))}</h4>`); i++; continue; }
+		// Headings: # and ## become h3, deeper levels h4 (the transcript is a small column; h1/h2 would shout).
+		if (/^#{1,6} /.test(l)) { const tag = /^#{1,2} /.test(l) ? "h3" : "h4"; out.push(`<${tag}>${inline(l.replace(/^#+ /, ""))}</${tag}>`); i++; continue; }
 		if (!l.trim()) { i++; continue; }
-		const para = []; while (i < lines.length && lines[i].trim() && !/^(```|\s*[-*] |\s*\d+[.)] |#{1,6} |\s*\|)/.test(lines[i])) para.push(inline(lines[i++]));
+		const para = []; while (i < lines.length && lines[i].trim() && !/^(```|\s*[-*] |\s*\d+[.)] |#{1,6} |\s*\||\s*&gt; ?)/.test(lines[i])) para.push(inline(lines[i++]));
 		if (para.length) out.push(`<p>${para.join("<br>")}</p>`); else { out.push(`<p>${inline(l)}</p>`); i++; }
 	}
 	return out.join("");

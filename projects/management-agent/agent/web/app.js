@@ -60,7 +60,13 @@ function renderEntry(e) {
 	state.seen.add(e.id);
 	state.lastId = Math.max(state.lastId, e.id);
 	const t = $("#transcript");
-	if (e.role === "user") t.append(h("div", { class: "msg user" }, h("span", { class: "label", text: `you · #${e.id}` }), h("div", { class: "body", text: e.text ?? "" })));
+	// A compaction summary (pi-durable kind "pi.compaction") is stored as a USER message that wraps the model-written
+	// summary in a fixed sentence and <summary> tags. It is the agent's own text, not the owner's: show it as its own
+	// block, rendered as markdown like an agent reply (md() escapes first), without the wrapper.
+	if (e.kind === "pi.compaction") {
+		const body = String(e.text ?? "").replace(/^[^\n]*compacted into the following summary:\s*/, "").replace(/^\s*<summary>\s*/, "").replace(/\s*<\/summary>\s*$/, "");
+		t.append(h("div", { class: "msg compaction" }, h("span", { class: "label", text: `earlier conversation compacted · summary · #${e.id}` }), h("div", { class: "body", html: md(body) })));
+	} else if (e.role === "user") t.append(h("div", { class: "msg user" }, h("span", { class: "label", text: `you · #${e.id}` }), h("div", { class: "body", text: e.text ?? "" })));
 	else if (e.role === "assistant") {
 		const box = h("div", { class: "msg agent" }, h("span", { class: "label", text: `agent · #${e.id}` }));
 		if (e.text) box.append(h("div", { class: "body", html: md(e.text) }));

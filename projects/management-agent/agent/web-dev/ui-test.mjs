@@ -206,6 +206,12 @@ await ev(`(() => { const i = document.querySelector("#insp-body .stop-panel inpu
 await ev(`[...document.querySelectorAll("#insp-body .stop-panel button")][0].click(), true`); await wait(600);
 check("any other VM's stop waits for Touch ID", /Waiting for your Touch ID/.test(await ev(`document.querySelector("#insp-body .stop-panel .outcome").textContent`)));
 await key("Escape");
+// A compaction summary renders as markdown in its own block (not as a message from the owner), from escaped text only.
+const cmp = `document.querySelector("#transcript .msg.compaction")`;
+check("compaction summary: its own block, labelled, not shown as the owner's message", (await ev(`!!${cmp} && /compacted/.test(${cmp}.querySelector(".label").textContent) && !${cmp}.classList.contains("user")`)) === true);
+check("compaction summary: headings, lists, bold and code rendered", (await ev(`(() => { const b = ${cmp}.querySelector(".body"); return b.querySelectorAll("h3,h4").length >= 3 && b.querySelectorAll("li").length >= 3 && !!b.querySelector("strong") && !!b.querySelector("code") && !!b.querySelector("blockquote"); })()`)) === true);
+check("compaction summary: task boxes shown as ticks, no raw markdown or wrapper left", (await ev(`(() => { const b = ${cmp}.querySelector(".body"), t = b.textContent; return b.querySelectorAll(".task.done").length === 1 && b.querySelectorAll(".task.open").length === 1 && !/[#][#] |\\[x\\]|<summary>|compacted into the following/.test(t); })()`)) === true);
+check("compaction summary: HTML inside it stays text (no element made)", (await ev(`!${cmp}.querySelector("img") && /<img src=x/.test(${cmp}.textContent)`)) === true);
 const msgs = await ev(`document.querySelectorAll("#transcript .msg").length`);
 await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "hello from the test"; document.querySelector("#composer").requestSubmit(); return true; })()`); await wait(2600);
 check("send shows the message and the streamed reply", (await ev(`document.querySelectorAll("#transcript .msg").length`)) === msgs + 2 && /mock-up/.test(await ev(`[...document.querySelectorAll("#transcript .msg.agent")].at(-1).textContent`)));
