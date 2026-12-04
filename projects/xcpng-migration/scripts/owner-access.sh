@@ -23,10 +23,11 @@ HOSTS=~/.ssh/vmh000_hosts.conf
 [[ -n ${SITE_OWNER_USER:-} ]] || { print -u2 "owner-access.sh: SITE_OWNER_USER is not set in site.conf"; exit 1; }
 
 # ssh_entry <vm> <address>: write (or replace) one Host block. A VM name is 3-32 of [a-z0-9-] (new-vm.sh's rule), so
-# it is safe as a Host pattern; the address must be four dotted numbers.
+# it is safe as a Host pattern (no wildcards, no spaces); the address must be four dotted numbers.
 ssh_entry() {
   local vm=$1 ip=$2 tmp
-  [[ $vm =~ '^[a-z][a-z0-9-]{1,30}[a-z0-9]$' ]] || { print -u2 "owner-access.sh: bad VM name $vm"; return 1; }
+  # 1-32 of [a-z0-9-], starting with a letter, not ending with a dash (the Xen Orchestra VM's two-letter name included).
+  [[ $vm =~ '^[a-z]([a-z0-9-]{0,30}[a-z0-9])?$' ]] || { print -u2 "owner-access.sh: bad VM name $vm"; return 1; }
   [[ $ip =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' ]] || { print -u2 "owner-access.sh: bad address $ip"; return 1; }
   [[ -e $HOSTS ]] || { print -r -- "# vmh000_hosts.conf: the owner's SSH entries for the lab VMs (written by owner-access.sh)." > $HOSTS; chmod 600 $HOSTS; }
   tmp=$(mktemp "$HOSTS.XXXXXX") || return 1
