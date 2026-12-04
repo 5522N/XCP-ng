@@ -277,6 +277,20 @@ if (( sandbox )); then
   else log "WARNING: no sandbox CA ($CAPUB; sbx-ca.sh init): harness certificates will not open this sandbox"; fi
 fi
 
+# 4d. Every VM: the guest agent starts after the network is up (phase 11 timing, 2026-12-04). Started earlier, its first
+# report to XAPI had no address and the next came a minute later: XAPI showed a sandbox's address 124 s after start
+# although the guest had it at 20 s (58 s with this ordering). Appended to the same write_files list (a second
+# write_files key in the YAML would replace the first).
+[[ -n $owf ]] || owf="write_files:"
+owf="$owf
+  - path: /etc/systemd/system/xe-linux-distribution.service.d/10-after-network.conf
+    permissions: '0644'
+    content: |
+      # vmh000 (new-vm.sh): report the guest's address to XAPI only once the network is up.
+      [Unit]
+      After=network-online.target
+      Wants=network-online.target"
+
 # 5. Seed. Locally administered unicast MAC (02:…), so it can never clash with a vendor address.
 mac=02$(od -An -N5 -tx1 /dev/urandom | tr -s ' ' ':' | sed 's/:$//')
 seed=$(mktemp -d); chmod 700 $seed
@@ -490,10 +504,37 @@ if (( sandbox )); then
   [[ $gwout == *AGW_OK* ]] || die "agent-gw-setup.sh failed: no DHCP reservation for $sip (VM $vm halted)"
 fi
 
-# 7. Boot and wait for the guest agent to report an address (first boot: cloud-init, growpart, agent).
+# pin_key <address>: pin this VM's host key (made in step 5) for the address in the agent's known_hosts, replacing any
+# key an earlier VM had there (E037; see step 8).
+pin_key() {
+  if ssh-keygen -F "$1" -f ~/.ssh/known_hosts_vmh000 >/dev/null 2>&1; then
+    ssh-keygen -R "$1" -f ~/.ssh/known_hosts_vmh000 >/dev/null 2>&1 || die "could not drop the old known_hosts entry for $1"
+    log "dropped an old known_hosts entry for $1 (a VM that had this address before)"
+  fi
+  print -r -- "$1 ssh-ed25519 $hkblob" >> ~/.ssh/known_hosts_vmh000 || die "could not pin the host key for $1"
+}
+# wait_ssh <seconds>: until the sandbox answers SSH on its locked address with its own pinned host key.
+wait_ssh() {
+  local t=$SECONDS
+  until $SSHG true 2>/dev/null; do (( SECONDS - t < $1 )) || return 1; sleep 3; done
+  log "SSH answers on $sip with the pinned host key after $((SECONDS - t)) s"
+}
+
+# 7. Boot and wait (first boot: cloud-init, growpart, agent). A SANDBOX: its address is its VIF lock ($sip, set on dom0
+# before it ever ran) and its host key the one made in step 5, so the build waits for SSH on that address with that key
+# pinned: a stronger proof than the guest agent's own report, which XAPI can show a minute or more after the guest has
+# its address (phase 11 timing, 2026-12-04). Other VMs: wait for the guest agent's report, as before.
 start_locked
-log "started $vm; waiting for the guest agent to report an IPv4 (up to 10 min)"
 ip=
+if (( sandbox )); then
+  ip=$sip
+  pin_key $ip
+  SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -o ConnectTimeout=8 -i $SK
+    -o "ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -o ConnectTimeout=8 -i $SK jump@${SITE_AGW}" ops@$ip)
+  log "started $vm; waiting for SSH on its locked address $sip (up to 10 min)"
+  wait_ssh 600 || die "no SSH on $sip after 10 min (VM $vm running; check its console)"
+else
+log "started $vm; waiting for the guest agent to report an IPv4 (up to 10 min)"
 for i in {1..60}; do
   sleep 10
   ip=$($SSH "xe vm-param-get uuid=$vm param-name=networks 2>/dev/null" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
@@ -501,6 +542,7 @@ for i in {1..60}; do
 done
 [[ -n $ip ]] || die "no IPv4 from the guest agent after 10 min (VM $vm running; check its console)"
 log "guest agent reports $ip after ~$((i*10)) s"
+fi
 # A static VM that reports any other address fell back to DHCP: its network-config was ignored.
 # A sandbox must have an address in its owner's subnet (it is on that network, and agent-gw's DHCP serves it).
 (( sandbox )) && [[ $ip != $sip ]] && die "sandbox reports $ip, not its locked address $sip (VM $vm running, but its VIF can send only from $sip)"
@@ -516,15 +558,11 @@ log "guest agent reports $ip after ~$((i*10)) s"
 # because every other script (patch, runbook, gates, the broker) looks guests up by IP in this same file.
 [[ $ip =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' ]] || die "unexpected guest address '$ip'"
 # (-R exits 0 whether or not it found the address, so -F, which does not, decides whether there is one to drop.)
-if ssh-keygen -F "$ip" -f ~/.ssh/known_hosts_vmh000 >/dev/null 2>&1; then
-  ssh-keygen -R "$ip" -f ~/.ssh/known_hosts_vmh000 >/dev/null 2>&1 || die "could not drop the old known_hosts entry for $ip"
-  log "dropped an old known_hosts entry for $ip (a VM that had this address before)"
+# A sandbox was pinned and reached in step 7 (through agent-gw's jump user, with the sandbox key on both hops).
+if (( ! sandbox )); then
+  pin_key $ip
+  SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$ip)
 fi
-print -r -- "$ip ssh-ed25519 $hkblob" >> ~/.ssh/known_hosts_vmh000 || die "could not pin the host key for $ip"
-SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $K ops@$ip)
-# A sandbox is reached through agent-gw's jump user, with the sandbox key on both hops.
-(( sandbox )) && SSHG=(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK
-  -o "ProxyCommand=ssh -W %h:%p -o BatchMode=yes -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i $SK jump@${SITE_AGW}" ops@$ip)
 $SSHG 'sudo cloud-init status --wait --long; echo "---"; . /etc/os-release; echo "$PRETTY_NAME"; uname -r; df -h / | tail -1; systemctl is-active xe-linux-distribution; sudo -n true && echo sudo-ok' | sed 's/^/  guest: /'
 # As root (2026-12-04): Rocky 10's current image keeps /run/cloud-init unreadable for other users, and an unprivileged
 # `cloud-init status --format json` then dies with a traceback, which read as an empty status and failed a good build.
@@ -568,13 +606,8 @@ elif (( sandbox )); then
   $SSH "xe vm-shutdown uuid=$vm" || die "clean shutdown before the baseline snapshot"
   snap=$($SSH "xe vm-snapshot uuid=$vm new-name-label=clean new-name-description='sandbox baseline (taken halted): sandbox_reset reverts to this'") || die "clean snapshot"
   start_locked
-  for i in {1..30}; do
-    sleep 10
-    ip=$($SSH "xe vm-param-get uuid=$vm param-name=networks 2>/dev/null" | grep -o '0/ipv4/0: [0-9.]*' | awk '{print $2}')
-    [[ -n $ip ]] && break
-  done
-  [[ -n $ip ]] || die "no IPv4 after restarting from the baseline snapshot"
-  [[ $ip == $sip ]] || die "sandbox reports $ip after the restart, not its locked address $sip"
+  # Up again: SSH on the locked address with the pinned host key (as in step 7), then the lock read back on dom0.
+  wait_ssh 300 || die "no SSH on $sip within 5 min of restarting from the baseline snapshot (VM $vm running)"
   lock_ok || { $SSH "xe vm-shutdown uuid=$vm force=true"; die "the VIF lock was gone after the restart: VM $vm forced off"; }
   log "sandbox: tagged sandbox, owner:$owner, no-auto-patch at creation; snapshot clean $snap (VIF locked to $mac / $sip, host key pinned)"
 else

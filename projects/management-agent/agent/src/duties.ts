@@ -302,16 +302,27 @@ export const DUTIES: Record<string, Duty> = {
 		},
 	},
 	sandboxes: {
-		title: "sandboxes", dailyAt: [8, 0],
+		title: "sandboxes", every: HOUR,
 		// Quota use (PHASE7.md S4): alert when all sandboxes together, or one owner, reach 80 % of a limit.
+		// Phase 11 (PHASE11.md): hourly, and the broker's findings: an expired sandbox that is still running is an alert
+		// (once; recovered when it is reset to a new lifetime, halted or destroyed); idle sandboxes and stale templates are
+		// named in the summary only. The finding text is composed by the broker from build tags (names and times).
 		async check(prev, d) {
 			const s: any = await brokerGet(d.broker, "sandboxes");
 			const near: string[] = [];
 			const dims = ["vcpus", "memory_gib", "disk_gib"] as const;
 			for (const k of dims) if (s.use.total[k] >= 0.8 * s.quota.total[k]) near.push(`all sandboxes ${k} ${s.use.total[k]}/${s.quota.total[k]}`);
 			for (const [o, u] of Object.entries<any>(s.use.by_owner)) for (const k of dims) if (u[k] >= 0.8 * s.quota.owner[k]) near.push(`owner ${o} ${k} ${u[k]}/${s.quota.owner[k]}`);
-			return { ok: !near.length, summary: `${s.sandboxes.length} sandbox(es); use ${dims.map((k) => `${k} ${s.use.total[k]}/${s.quota.total[k]}`).join(", ")}`,
-				state: { near }, events: diff(prev?.near, near, (n) => `sandboxes: ${n} (80 % of the quota or more)`, (n) => `sandboxes: back under 80 %: ${n}`) };
+			const findings: any[] = Array.isArray(s.findings) ? s.findings : [];
+			const expired = findings.filter((f) => f?.kind === "expired" && f.level === "warn").map((f) => String(f.text).slice(0, 200));
+			const idle = findings.filter((f) => f?.kind === "idle").map((f) => String(f.subject).slice(0, 40));
+			const stale = findings.filter((f) => f?.kind === "template-stale").map((f) => String(f.subject).slice(0, 40));
+			const extra = [idle.length ? `idle: ${idle.join(", ")}` : "", ...stale.map((t) => `template ${t} is over two weeks old`)].filter(Boolean);
+			return { ok: !near.length && !expired.length,
+				summary: `${s.sandboxes.length} sandbox(es); use ${dims.map((k) => `${k} ${s.use.total[k]}/${s.quota.total[k]}`).join(", ")}${extra.length ? `; ${extra.join("; ")}` : ""}`,
+				state: { near, expired },
+				events: [...diff(prev?.near, near, (n) => `sandboxes: ${n} (80 % of the quota or more)`, (n) => `sandboxes: back under 80 %: ${n}`),
+					...diff(prev?.expired, expired, (n) => `sandboxes: ${n}`, (n) => `sandboxes: no longer an expired running sandbox: ${n.split(" ")[0]}`)] };
 		},
 	},
 	guard: {

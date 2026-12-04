@@ -245,5 +245,28 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	} finally { delete (DUTIES as any).h10test; globalThis.fetch = savedFetch; }
 }
 
+// Phase 11 (PHASE11.md): the sandboxes duty runs hourly and reports the broker's findings: an expired sandbox that still
+// runs is an alert (once, with a recovery when it is gone); idle sandboxes and stale templates are named in the summary
+// only (information, no alert); the quota rule is unchanged. Finding text is the broker's (built from tags), one line.
+{
+	const sd = DUTIES.sandboxes;
+	check("p11: the sandboxes duty runs every hour", sd.every === 60 * 60_000 && !sd.dailyAt, JSON.stringify({ every: sd.every, dailyAt: sd.dailyAt }));
+	const q = { quota: { total: { vcpus: 16, memory_gib: 64, disk_gib: 600 }, owner: { vcpus: 8, memory_gib: 32, disk_gib: 300 } },
+		use: { total: { vcpus: 4, memory_gib: 8, disk_gib: 40 }, by_owner: { a: { vcpus: 4, memory_gib: 8, disk_gib: 40 } } } };
+	const exp = { kind: "expired", subject: "sbx-old", level: "warn", text: "sbx-old (owner a) expired 2026-12-04T10:00Z and is still running: reset or destroy it" };
+	const idle = { kind: "idle", subject: "sbx-idle", level: "info", text: "sbx-idle (owner a) has been idle" };
+	const stale = { kind: "template-stale", subject: "dev/rocky10", level: "info", text: "template dev/rocky10 is 20 days old" };
+	replies = { sandboxes: { ...q, sandboxes: [{ name: "sbx-old" }, { name: "sbx-idle" }], findings: [exp, idle, stale] } };
+	const r1 = await sd.check(null, deps);
+	const r2 = await sd.check(deepFreeze(structuredClone(r1.state)), deps);
+	replies = { sandboxes: { ...q, sandboxes: [{ name: "sbx-idle" }], findings: [idle] } };
+	const r3 = await sd.check(deepFreeze(structuredClone(r2.state)), deps);
+	check("p11: an expired running sandbox is one alert, not repeated, and recovers when gone",
+		!r1.ok && r1.events.filter((e: any) => e.level === "alert").length === 1 && /sbx-old.*expired/.test(r1.events[0].text) && r2.events.length === 0
+		&& r3.ok && r3.events.length === 1 && r3.events[0].level === "recovered", JSON.stringify([r1.events, r2.events, r3.events]));
+	check("p11: idle sandboxes and a stale template are named in the summary, without an alert", /idle: sbx-idle/.test(r1.summary) && /template dev\/rocky10/.test(r1.summary) && r3.ok, r1.summary);
+	replies = { sandboxes: { ...q, sandboxes: [], findings: undefined } };
+	check("p11: a broker without findings (older version) still works", (await sd.check(null, deps)).ok);
+}
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);
