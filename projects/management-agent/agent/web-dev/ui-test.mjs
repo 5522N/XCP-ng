@@ -315,6 +315,16 @@ check("the CSP check is live (a planted inline style is reported)", problems.som
 	const missing = readdirSync(join(DEV, "../web")).filter((f) => f.endsWith(".js")).filter((f) => !re.test(`/${f}`));
 	console.log(missing.length ? `GATE agent/src/ui.ts STATIC does not serve: ${missing.join(", ")} (widen it before deploying)` : "GATE ok: STATIC serves every web/*.js module");
 }
+// Favicon: every console page links /favicon.svg, the agent serves it without sign-in (STATIC), and the file is a plain
+// SVG with no script, link or external reference (it is served to anyone who can reach the port).
+{
+	const ui = readFileSync(join(DEV, "../src/ui.ts"), "utf8");
+	const re = new RegExp(ui.match(/const STATIC = \/(.*)\/;/)[1]);
+	const pages = ["index.html", "login.html", "passkeys.html"].filter((f) => !/<link rel="icon" type="image\/svg\+xml" href="\/favicon\.svg">/.test(readFileSync(join(DEV, "../web", f), "utf8")));
+	const svg = existsSync(join(DEV, "../web/favicon.svg")) ? readFileSync(join(DEV, "../web/favicon.svg"), "utf8") : "";
+	check("favicon: every page links it, STATIC serves it, and it is inert SVG", !pages.length && re.test("/favicon.svg") && /^<svg [^>]*viewBox/.test(svg) && !/<script|href=|xlink|on[a-z]+=|url\(/i.test(svg), `pages without it: ${pages.join(", ") || "none"}`);
+	check("favicon: the mock-up carries it inline (data: URI, allowed by img-src)", /<link rel="icon" type="image\/svg\+xml" href="data:image\/svg\+xml/.test(readFileSync(MOCK, "utf8")));
+}
 server.kill(); ws.close(); chrome.kill(); await wait(300); rmSync(udd, { recursive: true, force: true });
 console.log(failures ? `${failures} FAILED` : "ALL PASS");
 process.exit(failures);

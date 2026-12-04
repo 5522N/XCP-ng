@@ -59,7 +59,7 @@ const SECURITY_HEADERS = {
 // vendored three.js files (MIT, web/vendor/r<release>/, loaded only when the 3D tab is first opened). The release is in
 // the path because these files are cached for a day (an upgrade gets a new folder, never a mix of old and new files).
 // Nothing else under vendor/ is served.
-const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|scene3d\.css|vendor\/r\d{1,4}\/three\.(?:core|module)\.min\.js|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
+const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|favicon\.svg|scene3d\.css|vendor\/r\d{1,4}\/three\.(?:core|module)\.min\.js|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
 // Passkey ceremonies are relayed to the broker unchanged: the broker issues the challenges, verifies the
 // responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
 const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);

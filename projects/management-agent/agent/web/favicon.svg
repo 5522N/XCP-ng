@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- vmh000 agent console favicon (Intersect: near-black canvas, one lime accent, radii <= 4).
+       Three stacked server slabs = the host and its VMs; the lime middle slab = the agent watching over them.
+       Each slab has a small status light on the right. Served without sign-in (ui.ts STATIC): nothing site-specific. -->
+  <rect x="0.5" y="0.5" width="31" height="31" rx="4" fill="#0A0A0A" stroke="#3A3A3A"/>
+  <rect x="5" y="5.5" width="22" height="5.5" rx="1" fill="#E6E6E6"/>
+  <rect x="5" y="13.25" width="22" height="5.5" rx="1" fill="#C4E817"/>
+  <rect x="5" y="21" width="22" height="5.5" rx="1" fill="#E6E6E6"/>
+  <rect x="21" y="7.5" width="3" height="1.5" fill="#0A0A0A"/>
+  <rect x="21" y="15.25" width="3" height="1.5" fill="#0A0A0A"/>
+  <rect x="21" y="23" width="3" height="1.5" fill="#0A0A0A"/>
+</svg>

@@ -74,6 +74,8 @@ globalThis.__vmhLoadThree = () => (p ??= (() => { const url = (t) => URL.createO
 // (a failed import is not cached: the 3D tab's "try again" really tries again)
 
 let html = readFileSync(join(WEB, "index.html"), "utf8");
+// The favicon goes in inline (a data: URI, allowed by the console's img-src), so the single-file mock-up keeps it.
+html = html.replace('href="/favicon.svg"', () => `href="data:image/svg+xml,${encodeURIComponent(readFileSync(join(WEB, "favicon.svg"), "utf8"))}"`);
 html = html.replace(/<link rel="stylesheet"[^>]*>\s*/g, "").replace(/<script type="module" src="\/app\.js"><\/script>/, () => `<style>\n${css}\n</style>\n${FOLDER ? "" : `<script>\n${threeLoader}\n</script>\n`}<script type="module">\n${js}\n</script>`)
 	.replace("<title>vmh000 agent</title>", "<title>Console mock-up</title>")
 	.replace('<a class="btn ghost" href="/passkeys">passkeys</a>', '<a class="btn ghost" href="#" title="Passkey management (not in the mock-up)">passkeys</a>');
