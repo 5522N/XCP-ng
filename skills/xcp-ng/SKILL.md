@@ -474,8 +474,8 @@ For systems that ship only as an installer ISO (first: Omarchy 4.6.0). The agent
   trips the storage duty's 14-day projection; removed after a successful build unless `ISOVM_KEEP_ISO=1`) → seed ISO
   labelled cidata (the installer's own `user_configuration.json`, `user_credentials.json`, `authorized_keys`) → UEFI VM
   from "Generic Linux UEFI", Secure Boot per catalogue, empty disk, installer CD in device 3, seed CD in device 1, LAN
-  DHCP (`host/iso-vm-dom0.sh`) → the installer reboots itself (new domain id) → both CDs ejected, seed deleted → disk
-  passphrase typed at the console (`vnc-type-secret.sh`, Keychain `VMLUKS_<NAME>`: 48 lower-case letters and digits)
+  DHCP (`host/iso-vm-dom0.sh`) → the installer reboots itself (new domain id; its own boot entry comes first, so the CD is not booted again) → disk
+  passphrase typed at the console (`vnc-type-secret.sh`, Keychain `VMLUKS_<NAME>`: 48 lower-case letters and digits; typed again only while the VM sends nothing) → both CDs ejected, seed deleted (only now: ejecting during the firmware probably hung it once)
   → address from the VM's own ARP/IP frames on dom0 (`host/vif-ipv4.sh`) → host key TRUSTED ON FIRST USE (the installer
   makes its own), then pinned and tagged → `ops` (agent key, passwordless sudo), sshd keys only, guest agent → clean
   reboot with a new boot id, unlocked again → console screenshot of the desktop in

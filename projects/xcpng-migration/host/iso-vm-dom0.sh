@@ -9,7 +9,7 @@
 #   (installer-iso and seed-iso are file names in the "Local ISOs" SR; os-tag e.g. os:omarchy; iso-key the catalogue key)
 #
 # Why two CD drives and not a seed disk: an empty CD drive can always be ejected from a running VM, so the seed (which
-# holds the disk passphrase) can be taken away the moment the installer has rebooted, whatever the guest is doing. The
+# holds the disk passphrase) can be taken away once the installed system has unlocked, whatever the guest is doing. The
 # installer ISO sits in device 3 (as the cloud-init seed does in new-vm-dom0.sh), the seed in device 1; both are emulated
 # IDE CD drives, which the Linux PV unplug leaves in place (it unplugs emulated DISKS only).
 # Boot order: the firmware tries the disk first; an empty disk has no boot entry, so the first boot falls through to the

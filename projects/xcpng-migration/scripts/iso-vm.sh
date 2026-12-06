@@ -21,8 +21,8 @@
 #                       unreliable and the keyboard layout must not matter: those characters are the same on uk and us);
 #       VMCONSOLE_<NAME> root password (console only), as for every agent-built VM;
 #       VMUSER_<NAME>_<OWNER> the owner's sudo password (the installer's desktop user is SITE_OWNER_USER).
-#     Only hashes and the passphrase go onto the seed ISO, which is ejected and deleted the moment the installer has
-#     rebooted, and on every exit (the trap), failure included; the local seed folder likewise.
+#     Only hashes and the passphrase go onto the seed ISO, which is ejected and deleted as soon as the installed disk
+#     has unlocked (not earlier: see step 6), and on every exit (the trap), failure included; the local seed folder likewise.
 #   - SSH host key: the installer makes its own and offers no hook to place one made here, so the FIRST connection
 #     trusts the key the VM offers (scanned once, on the LAN, minutes after the install). That key is then pinned in
 #     ~/.ssh/known_hosts_vmh000 and recorded as the VM tag hostkey-ed25519:<blob>, and every later connection is checked
@@ -202,7 +202,7 @@ seedname=$name-cidata-$(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom | head -c 8).iso
 hdiutil makehybrid -quiet -iso -joliet -default-volume-name cidata -o $seed/$seedname $seed/root || die "hdiutil"
 scp -q -o BatchMode=yes -i $K $seed/$seedname root@${SITE_DOM0}:/var/opt/iso/$seedname || die "upload seed"
 rm -rf $seed/root
-log "seed ISO on dom0 (removed again as soon as the installer has rebooted)"
+log "seed ISO on dom0 (removed again as soon as the installed disk has unlocked)"
 
 # 5. The VM, halted: empty disk, installer ISO and seed in two CD drives, LAN NIC.
 mac=02$(od -An -N5 -tx1 /dev/urandom | tr -s ' ' ':' | sed 's/:$//')
@@ -231,12 +231,12 @@ while (( SECONDS - t0 < 4500 )); do
 done
 [[ -n $d2 && $d2 != $d1 ]] || die "the installer did not reboot within 75 minutes"
 log "the installer rebooted the VM (domain $d2) after $(( (SECONDS - t0) / 60 )) min"
-# Both CDs out: the seed (passphrase) and the installer (the disk boots from now on). Then the seed ISO is deleted.
-$SSH "for b in \$(xe vbd-list vm-uuid=$vm type=CD --minimal | tr , ' '); do xe vbd-eject uuid=\$b 2>/dev/null; done
-      rm -f /var/opt/iso/$seedname; xe sr-scan uuid=\$(xe sr-list name-label='Local ISOs' --minimal); test ! -e /var/opt/iso/$seedname" ||
-  die "could not eject and delete the seed ISO"
-seedname=
-log "seed ejected and deleted"
+# The CDs stay in until the disk has unlocked (below). Ejecting them seconds after the installer's reboot, while the
+# firmware was still enumerating its boot devices (the VM's order puts CD first), probably hung the firmware: the VM sat
+# at the XCP-ng splash with a vCPU at 100 % and never reached the disk (the agent's first build, 2026-12-06 13:48; the
+# same step had passed once by timing). Leaving them in is safe: the installer writes its own boot entry FIRST in the
+# firmware's boot order (seen with efibootmgr on an installed VM), so the installer CD is not booted again; the seed
+# stays readable only by this VM, which is given the passphrase anyway, and the EXIT trap ejects it on any failure.
 
 # unlock <label>: type the disk passphrase at the boot prompt (the only console input this script ever sends), then
 # learn the address from the VM's own traffic. Up to three tries: a prompt that was not ready drops the keys.
@@ -261,6 +261,12 @@ unlock() {
   return 1
 }
 unlock firstboot || die "the disk did not unlock (see the screenshots in $outdir)"
+# Now the firmware is long finished: both CDs out, the seed ISO deleted.
+$SSH "for b in \$(xe vbd-list vm-uuid=$vm type=CD --minimal | tr , ' '); do xe vbd-eject uuid=\$b 2>/dev/null; done
+      rm -f /var/opt/iso/$seedname; xe sr-scan uuid=\$(xe sr-list name-label='Local ISOs' --minimal); test ! -e /var/opt/iso/$seedname" ||
+  die "could not eject and delete the seed ISO"
+seedname=
+log "seed ejected and deleted"
 [[ $ip =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' ]] || die "no usable address ($ip)"
 [[ $ip == $SITE_LAN_PREFIX.* ]] || die "the VM's address $ip is not on the LAN"
 
