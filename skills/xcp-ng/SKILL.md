@@ -461,6 +461,34 @@ and run `patch-linux.sh` on it at once (cloud images are weeks old).
 - **Consoles of Linux VMs:** `vnc-bridge.py` works the same. Log in as root with `vnc-type-secret.sh` after adding
   the item name to its allowlist (not yet tested).
 
+## Building a VM from an installer ISO (since 2026-12-06)
+
+For systems that ship only as an installer ISO (first: Omarchy 4.6.0). The agent's `vm_build_iso` (owner's Touch ID) runs
+`zsh $P/scripts/iso-vm.sh <catalogue-key> <name> <vcpus> <memGiB> <diskGiB>`; by hand, wrap it in
+`with-ops-lock.sh --vm <name>`. Tested end to end 2026-12-06 (omarchy-02: 12 min, install 5 min).
+- **Only catalogue entries** (`$P/iso-catalogue.json`): each pins the ISO's SHA-256 and the signing key's fingerprint
+  (key fetched from another origin at a pinned commit); `scripts/iso-image.sh <key>` checks both on the Mac (cache
+  `~/.local/share/vmh000-xcpng/isos/`), and dom0 re-hashes the copy. A new entry needs a recipe in iso-vm.sh (the
+  unattended method) and a reviewed commit.
+- **What it does:** ISO into the "Local ISOs" SR (dom0's ROOT filesystem, 17.5 GiB: one 6 GiB ISO takes it to ~60 % and
+  trips the storage duty's 14-day projection; removed after a successful build unless `ISOVM_KEEP_ISO=1`) → seed ISO
+  labelled cidata (the installer's own `user_configuration.json`, `user_credentials.json`, `authorized_keys`) → UEFI VM
+  from "Generic Linux UEFI", Secure Boot per catalogue, empty disk, installer CD in device 3, seed CD in device 1, LAN
+  DHCP (`host/iso-vm-dom0.sh`) → the installer reboots itself (new domain id) → both CDs ejected, seed deleted → disk
+  passphrase typed at the console (`vnc-type-secret.sh`, Keychain `VMLUKS_<NAME>`: 48 lower-case letters and digits)
+  → address from the VM's own ARP/IP frames on dom0 (`host/vif-ipv4.sh`) → host key TRUSTED ON FIRST USE (the installer
+  makes its own), then pinned and tagged → `ops` (agent key, passwordless sudo), sshd keys only, guest agent → clean
+  reboot with a new boot id, unlocked again → console screenshot of the desktop in
+  `~/.local/share/vmh000-xcpng/iso-builds/<name>/` → `NEWVM_OK`.
+- **Keychain per VM:** `VMLUKS_<NAME>` (disk), `VMCONSOLE_<NAME>` (root), `VMUSER_<NAME>_<OWNER>` (the owner's desktop
+  user, SITE_OWNER_USER, sudo with password).
+- **Every boot needs the passphrase** (Omarchy always encrypts): until the owner chooses passwordless login
+  (`ISOVM_PASSWORDLESS=1` at build, or `omarchy-setup-security-passwordless-login always` inside), a reboot by the
+  autopilot, patching or a host restart stops at the prompt; type it with
+  `vnc-bridge.py <vm> <port> &` then `vnc-type-secret.sh <port> VMLUKS_<NAME> enter`. Tagged `no-auto-patch`.
+- **Omarchy on XCP-ng:** disk `/dev/xvda`; the Hyprland desktop draws on the emulated display (software rendering, so
+  probably slow; seen in a screenshot only).
+
 ## Removing a VM (always the owner's explicit OK, per VM)
 
 1. Name the VMs, their UUIDs and anything that goes with them (detached VDIs, snapshots), and wait for the OK.
