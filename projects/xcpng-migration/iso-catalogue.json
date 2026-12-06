@@ -1,0 +1,32 @@
+{
+  "_comment": [
+    "Installer ISOs the agent may build a VM from (vm_build_iso; scripts/iso-vm.sh). The agent picks an entry by its key and",
+    "never supplies a URL, a hash or a key itself: only a reviewed commit adds or changes an entry here.",
+    "Every entry is pinned twice, and both checks must pass before the ISO reaches the host (scripts/iso-image.sh):",
+    "  sha256: the hash of the exact file, recorded when the entry was added;",
+    "  signature: a detached OpenPGP signature checked against a key fetched from a DIFFERENT origin at a pinned commit, whose",
+    "  fingerprint must equal the one recorded here (the .sha256 file at the ISO's own origin would prove nothing alone).",
+    "recipe names the unattended-install method iso-vm.sh knows for this ISO: an ISO without a recipe cannot be built, because",
+    "nothing may type into an installer's console except the build script, and the script only types the disk passphrase.",
+    "min: the smallest VM the installer is known to need; the broker refuses less. firmware/secure_boot/template: the VM's shape.",
+    "os_tag: the XO tag the VM gets (beside agent-built, iso:<key> and no-auto-patch)."
+  ],
+  "omarchy-4.6.0": {
+    "description": "Omarchy 4.6.0 (Arch Linux with the Hyprland desktop), x86_64 installer ISO",
+    "url": "https://iso.omarchy.org/omarchy-4.6.0-x86.iso",
+    "file": "omarchy-4.6.0-x86.iso",
+    "size": 6438563840,
+    "sha256": "84fcde71310d0e121099653788a5e36f7d46658fcbfbb94fa7fbf4462f1b1c55",
+    "signature": {
+      "url": "https://iso.omarchy.org/omarchy-4.6.0-x86.iso.sig",
+      "key_url": "https://raw.githubusercontent.com/omacom/omarchy-iso/b783bd1c8133c7e02718661ca087b0873f0ff759/builder/omarchy.gpg",
+      "fingerprint": "40DFB630FF42BCFFB047046CF0134EE680CAC571"
+    },
+    "firmware": "uefi",
+    "secure_boot": false,
+    "template": "Generic Linux UEFI",
+    "os_tag": "os:omarchy",
+    "recipe": "omarchy",
+    "min": { "vcpus": 2, "memory_gib": 4, "disk_gib": 40 }
+  }
+}

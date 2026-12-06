@@ -76,6 +76,7 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
 | `guest/vmh-agent-gate.ps1` | `zsh projects/xcpng-migration/scripts/vmh-agent-gate-ps-test.sh` (needs `pwsh`) |
 | `sbx/` (the harness command) | `node projects/management-agent/sbx/sbx-test.ts` |
 | `sandbox-profiles.json`, `broker/sbx*.ts` | the broker self-test (it validates the profiles file against agent-gw's allow-list) |
+| `iso-catalogue.json`, `broker/isocatalogue.ts`, `scripts/iso-*.sh` | the broker self-test (it validates the catalogue); `zsh scripts/iso-image.sh <key>` verifies an entry's ISO without touching the host |
 | `scripts/agw-rules.bash` (gateway rules, jump keys) | `bash projects/xcpng-migration/scripts/agw-rules-test.sh` |
 | zsh, bash, TypeScript | parse every touched file with the real parser (`zsh -n`, `bash -n`, `module.stripTypeScriptTypes`); `node --check` does not parse TypeScript |
 
@@ -84,6 +85,16 @@ Gates in `agent/tests/gate-*.sh` change real VMs: never run them without the own
 The isolation gate (`gate-phase7-isolation.sh [sandbox …]`, one sandbox per owner network; default the two gate sandboxes)
 proves every owner network against every other; `ISO_DRY=1` only looks the sandboxes up. Rerun it after changing
 `agent-gw-setup.sh` or `agw-rules.bash`, or when agent-gw gains an owner network.
+
+## VMs from installer ISOs
+
+Systems that ship only as an installer ISO are built by `scripts/iso-vm.sh <catalogue-key> <name> <vcpus> <memGiB> <diskGiB>`
+(the agent's `vm_build_iso`, always with the owner's Touch ID). Only entries of `projects/xcpng-migration/iso-catalogue.json`
+can be built: each pins the ISO's SHA-256 AND a signing key's fingerprint (`scripts/iso-image.sh` checks both before the
+ISO reaches the host) and names an unattended-install recipe. Nothing types into an installer's console except the build
+script, and it types only the disk passphrase from the Keychain (`VMLUKS_<NAME>`). Adding an entry is a reviewed commit:
+take the hash from the publisher, verify the signature against a key from a different origin, and record both. The
+installer makes its own SSH host key, so the first connection trusts it once (the build says so) before it is pinned.
 
 ## Sandboxes for harnesses (phase 11)
 

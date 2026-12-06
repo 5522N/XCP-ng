@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { unattendedPatchRefusal } from "./autopilot.ts";
 import { checkSetup, describeSetup, EXEC_TIMEOUT_MIN, SETUP_DISTROS } from "./guestops.ts";
 import { loadProfiles } from "./sbxprofiles.ts";
+import { ISO_KEY_RE, loadIsoCatalogue } from "./isocatalogue.ts";
 import { WINDOW_MAX_VMS, WINDOW_MIN, type Delegations } from "./delegations.ts";
 import { parseGuestOpMeta, type Activity, type ActivityRecord } from "./activity.ts";
 
@@ -70,7 +71,7 @@ type Deps = {
 };
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
-const LIMITS = { vcpus: [1, 8], memory_gib: [1, 32], disk_gib: [10, 200] } as const; // per-VM sanity caps; change here
+export const LIMITS = { vcpus: [1, 8], memory_gib: [1, 32], disk_gib: [10, 200] } as const; // per-VM sanity caps; change here
 // The same rule as scripts/new-vm.sh and scripts/sandbox-op.sh (3-32 characters, a letter first, a letter or digit
 // last): a wider rule here let a plan the owner approved with Touch ID fail in the script afterwards (E018).
 const NAME_RE = /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/;
@@ -363,6 +364,27 @@ export function createPlans(d: Deps) {
 				const net = ip ? `${ip}/24` : "dhcp";
 				return { resolved: { distro, name, vcpus, memory_gib, disk_gib, network: net },
 					summary: `Build a new ${distro} VM "${name}": ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, network ${net} (scripts/new-vm.sh, tagged agent-built)` };
+			}
+			case "vm_build_iso": {
+				// A VM installed UNATTENDED from an installer ISO in the reviewed catalogue (iso-catalogue.json, isocatalogue.ts;
+				// scripts/iso-vm.sh builds it). The model names a catalogue KEY only: URL, hashes, signing key, firmware and the
+				// install method all come from the file. LAN, DHCP only (the installer configures the network itself).
+				// Always the owner's Touch ID (never in POLICY_APPROVED).
+				const iso = String(a?.iso ?? "");
+				if (!ISO_KEY_RE.test(iso)) throw bad("iso: a key from the ISO catalogue (iso_catalogue lists them)");
+				let cat;
+				try { cat = loadIsoCatalogue(LIMITS); } catch (e) { throw new d.VerbError(500, `ISO catalogue unreadable: ${String((e as Error).message).slice(0, 300)}`); }
+				const e = cat[iso];
+				if (!e) throw bad(`iso: unknown ${iso} (known: ${Object.keys(cat).join(", ") || "none"})`);
+				const name = String(a?.name ?? "");
+				if (!NAME_RE.test(name)) throw bad(NAME_RULE);
+				if ((await d.vms()).some((v) => v.name.toLowerCase() === name.toLowerCase())) throw new d.VerbError(409, `a VM called ${name} already exists`);
+				const vcpus = num("vcpus"), memory_gib = num("memory_gib"), disk_gib = num("disk_gib");
+				const small = ([["vcpus", vcpus], ["memory_gib", memory_gib], ["disk_gib", disk_gib]] as const).filter(([k, v]) => v < e.min[k]);
+				if (small.length) throw bad(`${iso} needs at least ${small.map(([k]) => `${k} ${e.min[k]}`).join(", ")}`);
+				if (a?.network !== undefined && a.network !== "dhcp") throw bad("network: an ISO-built VM takes its LAN address by DHCP (only 'dhcp')");
+				return { resolved: { iso, file: e.file, sha256: e.sha256, recipe: e.recipe, name, vcpus, memory_gib, disk_gib, network: "dhcp" },
+					summary: `Build a new VM "${name}" from the installer ISO ${iso} (${e.description}): ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, LAN by DHCP, unattended install (scripts/iso-vm.sh: ISO verified by its pinned SHA-256 and signature; encrypted disk, passphrase in the Keychain; tagged agent-built, iso:${iso}, no-auto-patch)` };
 			}
 			case "sandbox_create": {
 				const distro = String(a?.distro ?? "");
@@ -813,6 +835,8 @@ export function createPlans(d: Deps) {
 					const args = [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), r.network];
 					startJob(p, "new-vm.sh", args); save(p); return p;
 				}
+				// The catalogue key and the sizes as checked above; iso-vm.sh reads the catalogue again and re-checks everything.
+				case "vm_build_iso": startJob(p, "iso-vm.sh", [r.iso, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib)]); save(p); return p;
 				// Phase 11: the profile is new-vm.sh's 8th argument; the expiry reaches it as NEWVM_EXPIRES (both checked above).
 				case "sandbox_create": startJob(p, "new-vm.sh", [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), "sandbox", r.owner, ...(r.profile ? [r.profile] : [])],
 					r.expires ? { NEWVM_EXPIRES: r.expires } : {}); save(p); return p;

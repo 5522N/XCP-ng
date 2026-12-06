@@ -188,6 +188,15 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				disk_gib: int({ minimum: 10, maximum: 200 }),
 				network: opt(str({ description: `'dhcp' (default) or a free static address ${SITE.lanPrefix}.x/24` })),
 			})),
+		// A VM installed unattended from an installer ISO of the reviewed catalogue (iso_catalogue); always the owner's Touch ID.
+		change("vm_build_iso", "Build a new VM by installing an operating system from an installer ISO in the reviewed catalogue (iso_catalogue lists the keys and minimum sizes), unattended: the ISO is verified by its pinned hash and signature, the VM gets a LAN address by DHCP, an encrypted disk (passphrase kept by the owner), user ops with the agent's SSH key and the guest agent; tagged agent-built, iso:<key> and no-auto-patch. Takes 20-60 minutes.",
+			obj({
+				iso: str({ description: "a catalogue key exactly as iso_catalogue shows it, e.g. omarchy-4.6.0" }),
+				name: str({ description: "new VM name: 3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash" }),
+				vcpus: int({ minimum: 1, maximum: 8 }),
+				memory_gib: int({ minimum: 1, maximum: 32 }),
+				disk_gib: int({ minimum: 10, maximum: 200 }),
+			})),
 		// Sandboxes (phase 7): VMs for AI agents and AI development, each owner on its own private network agents-<owner>.
 		// The owner is ALWAYS this conversation's name (set in code, not by the model): per-owner isolation, PHASE7.md.
 		change("sandbox_create", "Create a sandbox VM for THIS conversation's owner (the conversation's name), on that owner's own private network (internet only to the allow-list; no LAN, no other owner's sandboxes), with a 'clean' snapshot to reset to. Takes 2-5 minutes.",

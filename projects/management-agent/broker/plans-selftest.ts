@@ -115,6 +115,19 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("E018: names the scripts refuse (2 characters, leading digit, trailing dash) are refused at proposal (400)", bad.every((s) => s === "400"), bad.join(","));
 			check("E018: a name the scripts accept still resolves (lab-01, 3-character abc)", (await build("lab-01", "e018-5")) === "ok" && (await build("abc", "e018-6")) === "ok");
 		}
+		// ISO builds (2026-12-06): vm_build_iso takes only a key of the reviewed catalogue, the catalogue's minimum sizes, DHCP;
+		// what the plan carries (file, hash, recipe) comes from the catalogue, never from the request; never policy-approved.
+		{
+			const { pp } = world(root, "iso");
+			const iso = (args: any, key: string) => status(() => pp.create({ verb: "vm_build_iso", args: { iso: "omarchy-4.6.0", name: "lab-iso", vcpus: 4, memory_gib: 8, disk_gib: 60, ...args }, key }));
+			check("iso: an unknown catalogue key, a URL in place of a key, and a size under the entry's minimum are refused (400)",
+				[await iso({ iso: "nope-1.0" }, "iso-1"), await iso({ iso: "https://example.org/x.iso" }, "iso-2"), await iso({ disk_gib: 20 }, "iso-3"), await iso({ memory_gib: 2 }, "iso-4")].every((x) => x === "400"));
+			check("iso: a static address is refused (DHCP only), an existing name is refused (409)", (await iso({ network: "192.0.2.77/24" }, "iso-5")) === "400" && (await iso({ name: "lab-1" }, "iso-6")) === "409");
+			const p = await pp.create({ verb: "vm_build_iso", args: { iso: "omarchy-4.6.0", name: "lab-iso", vcpus: 4, memory_gib: 8, disk_gib: 60, file: "evil.iso", sha256: "0".repeat(64) }, key: "iso-7" });
+			const r = p.resolved as any;
+			check("iso: the plan's file, hash and recipe come from the catalogue (extra request fields ignored), and it waits for the owner",
+				r.file === "omarchy-4.6.0-x86.iso" && /^84fcde71/.test(r.sha256) && r.recipe === "omarchy" && r.network === "dhcp" && p.status === "pending", JSON.stringify(r) + " " + p.status);
+		}
 		// E105: a static address with a leading-zero octet is stored, shown and passed on in the normalised form that was checked.
 		{
 			const { pp } = world(root, "e105");

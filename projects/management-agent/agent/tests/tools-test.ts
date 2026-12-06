@@ -342,11 +342,22 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 {
 	// H11 (E018): the name rule the tools tell the model matches the broker's (plans.ts NAME_RE /^[a-z][a-z0-9-]{1,30}[a-z0-9]$/:
 	// 3-32 characters, starting with a letter, not ending in a dash). The old text "2-31" invited names the broker refuses.
-	for (const n of ["vm_build", "sandbox_create"]) {
+	for (const n of ["vm_build", "vm_build_iso", "sandbox_create"]) {
 		const d = JSON.stringify(tool("ops", n)?.parameters ?? {});
 		check(`H11: ${n}'s name description states the broker's rule (3-32, starting with a letter, not ending in a dash)`,
 			/3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash/.test(d) && !/2-31/.test(d), d.match(/new VM name[^"]*/)?.[0] ?? d.slice(0, 200));
 	}
+}
+
+{
+	// ISO builds (2026-12-06): vm_build_iso names a catalogue KEY only (no URL, hash or file), and iso_catalogue reads the
+	// broker's list; neither offers a way to type into a console.
+	const d = JSON.stringify(tool("ops", "vm_build_iso")?.parameters ?? {});
+	check("iso: vm_build_iso takes iso, name and sizes, and nothing like a URL, hash, file or network", /"iso"/.test(d) && /"name"/.test(d) && /"disk_gib"/.test(d) && !/"url"|"sha256"|"file"|"network"/.test(d), d.slice(0, 300));
+	const { createSkills: cs } = await import("../src/skills.ts");
+	const sk = (cs({ url: "http://broker.test", token: "t".repeat(40) }) as any).tools as any[];
+	check("iso: iso_catalogue is a read tool (skills), not a change tool", !!sk?.find((t: any) => t.name === "iso_catalogue") && !tool("ops", "iso_catalogue"));
+	check("iso: no tool types into a VM console", !tool("ops", "vm_console_type") && !tool("ops", "console_type"));
 }
 
 {

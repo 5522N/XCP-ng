@@ -175,7 +175,7 @@ async function tabSnapshots(r) {
 		hint("The agent's own snapshots are deleted after 14 days by the autopilot. Ask the agent to take one (it waits for your Touch ID).")];
 }
 
-const VERB = { vm_contain: "emergency stop", vm_release: "release", vm_start: "start", vm_clean_shutdown: "shut down", vm_clean_reboot: "reboot", snapshot_create: "snapshot", patch_vm: "patch", vm_build: "build", sandbox_create: "create sandbox", sandbox_reset: "reset sandbox", sandbox_destroy: "destroy sandbox", sandbox_exec: "command in sandbox (owner-approved)", vm_setup: "set up", vm_exec: "command", vm_delegate: "delegated window" };
+const VERB = { vm_contain: "emergency stop", vm_release: "release", vm_start: "start", vm_clean_shutdown: "shut down", vm_clean_reboot: "reboot", snapshot_create: "snapshot", patch_vm: "patch", vm_build: "build", vm_build_iso: "build from ISO", sandbox_create: "create sandbox", sandbox_reset: "reset sandbox", sandbox_destroy: "destroy sandbox", sandbox_exec: "command in sandbox (owner-approved)", vm_setup: "set up", vm_exec: "command", vm_delegate: "delegated window" };
 // Phase 10 stage 4: the activity log. `actions` are the broker's records (one per finished change, by VM uuid), `windows`
 // the delegated windows that covered the VM; plans that finished are shown through their action record, not twice.
 // Who approved, from FIELDS (never the text of `by`): a window id, else the via of the decision.

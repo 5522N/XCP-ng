@@ -34,7 +34,8 @@ import { fileURLToPath } from "node:url";
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
 export const BROKER_PHASE = 9;
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
-import { ADMIN_OWNER, createPlans, OWNER_RE, QUOTA, RESERVED_OWNERS } from "./plans.ts";
+import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, QUOTA, RESERVED_OWNERS } from "./plans.ts";
+import { loadIsoCatalogue } from "./isocatalogue.ts";
 import { accessRecord, lastAccess, signCertificate, validateAccessBody } from "./sbxaccess.ts";
 import { EgressCounter, lifecycleFromTags, metricsFromStats, sandboxFindings, type TemplateInfo } from "./sbxmon.ts";
 import { sbxSelftest } from "./sbx-selftest.ts";
@@ -50,6 +51,7 @@ import { dropGuardLines, JOURNAL_SWEEP, JOURNAL_SWEEP_GW, logsweepSelftest, pars
 import { activityFrom, createInventory, READ_TIMEOUT_MS, windowsSshArgs, type Family, type InvVmInfo } from "./inventory.ts";
 import { inventorySelftest } from "./inventory-selftest.ts";
 import { sbxProfilesSelftest } from "./sbxprofiles-selftest.ts";
+import { isoCatalogueSelftest } from "./isocatalogue-selftest.ts";
 
 // The host project is the sibling folder of management-agent (projects/xcpng-migration), found from this file's own
 // location so the repository can move without edits (moved to ~/Development/AI/xcp-ng-manager on 2026-11-30).
@@ -1351,7 +1353,7 @@ export function lockTargets(info: { holder?: unknown; vms?: unknown }, plansDir 
 	try {
 		const p = JSON.parse(readFileSync(join(plansDir, `${id}.json`), "utf8"));
 		const r = p?.resolved ?? {};
-		const n = p?.verb === "vm_build" || p?.verb === "sandbox_create" ? r.name : r.vm;
+		const n = p?.verb === "vm_build" || p?.verb === "vm_build_iso" || p?.verb === "sandbox_create" ? r.name : r.vm;
 		return ok(n) ? [n] : [];
 	} catch { return []; }
 }
@@ -1487,6 +1489,10 @@ const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/inventory$/, async () => withXoUpdates(await INV().status())],
 	// Housekeeping: the latest "is XO / Node behind" check on the xo VM (null before the first, 5 min after start).
 	[/^\/v1\/xo-updates$/, () => ({ latest: xoUpdates?.latest() ?? null, schedule: "every 6 h, first 5 min after start" })],
+	// The installer ISOs vm_build_iso may use (iso-catalogue.json, isocatalogue.ts): key, description, minimum size. The
+	// URLs, hashes and keys stay in the broker; the agent only ever names a key.
+	[/^\/v1\/iso-catalogue$/, () => ({ isos: Object.entries(loadIsoCatalogue(LIMITS)).map(([key, e]) => ({ key, description: e.description, min: e.min, size_gib: Math.round(e.size / 2 ** 30 * 10) / 10 })),
+		note: "vm_build_iso installs one of these unattended on a new LAN VM (DHCP); the disk is always encrypted, its passphrase in the owner's Keychain, so every boot needs it typed at the console unless the owner turns passwordless login on" })],
 	[new RegExp(`^/v1/vms/${VM_NAME}/inventory$`), async (_q, m) => {
 		const name = vmNameParam(m[1]);
 		const v = await INV().one(name);
@@ -1500,7 +1506,7 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/inventory", "/v1/xo-updates"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/inventory", "/v1/xo-updates", "/v1/iso-catalogue"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -1970,6 +1976,8 @@ async function selftest(): Promise<number> {
 	await inventorySelftest(check, { failedVms: failedVmsFromPatchLog, resultAt: patchResultAt, retriedOk: patchRetriedOk }, remediationProblem);
 	// Phase 11: sandbox profiles (sbxprofiles-selftest.ts: the tracked profiles file, inheritance, install and check scripts).
 	sbxProfilesSelftest(check, join(PROJECT, "scripts"));
+	// ISO builds: the installer ISO catalogue (isocatalogue-selftest.ts).
+	isoCatalogueSelftest(check);
 	// Phase 11: harness certificates and sandbox monitoring (sbx-selftest.ts).
 	await sbxSelftest(check);
 	{
