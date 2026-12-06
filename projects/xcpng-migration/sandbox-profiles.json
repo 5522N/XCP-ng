@@ -15,7 +15,7 @@
   "profiles": {
     "base": {
       "description": "The distro's cloud image as it is: python3, jq, curl, sudo. Smallest and fastest.",
-      "packages": { "rocky": ["jq", "tar"], "arch": ["jq", "tar"] },
+      "packages": { "rocky": ["jq", "tar"], "arch": ["jq", "tar", "inetutils"] },
       "checks": ["python3 --version", "jq --version", "curl --version", "sudo -n true"]
     },
     "dev": {

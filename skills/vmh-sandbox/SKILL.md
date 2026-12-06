@@ -5,7 +5,7 @@ description: "Run code, builds, tests, package installs or untrusted experiments
 
 # Sandboxes on vmh000 (`sbx`)
 
-A sandbox is a disposable Rocky Linux VM on the home lab, on its OWN private network: it reaches the internet only
+A sandbox is a disposable Linux VM (Rocky Linux 10 by default, or Arch Linux) on the home lab, on its OWN private network: it reaches the internet only
 through an allow-list (OS package mirrors, GitHub, PyPI, npm, Hugging Face), never the LAN, the Mac or anyone else's
 sandboxes. You reach it from this Mac with `sbx`, which keeps a key of its own and a short-lived certificate that opens
 ONLY your owner's sandboxes. Everything is reversible: `sbx reset` puts a sandbox back to its clean state in about a
@@ -40,13 +40,26 @@ sbx reset sbx-work --wait                # back to clean (everything inside is l
 
 | Profile | What it has |
 |---|---|
-| `base` | Rocky Linux 10 as published: python3, jq, curl, sudo |
+| `base` | The distro as published: python3, jq, curl, sudo (Arch also gets inetutils, for `hostname`) |
 | `dev` (default) | git, gcc/g++, make, Python 3.12 with pip and uv, Node.js 22 with npm, ripgrep, rsync, tmux, strace |
 | `harness` | dev plus the Claude Code and Pi CLIs (installed only: they cannot reach their model APIs from a sandbox). No template yet unless the owner built one: a new one takes about 9 minutes (packages installed at first boot), so prefer `dev` and reuse a harness sandbox with `reset` |
 
 A first sandbox for a new owner also creates that owner's network (about 15 s more).
 
-More packages: `sbx exec <name> -- 'sudo dnf -y install <pkg>'` (user `ops` has passwordless sudo). Only allow-listed
+## Distro: Rocky (default) or Arch
+
+Add `--distro arch` to `sbx new` for Arch Linux: `sbx new sbx-arch --distro arch --profile dev --wait`. Same profiles,
+same network, access and guard; Arch has a `dev` template (about 2½ minutes to a ready sandbox), and `base` installs
+from the image (about 4 minutes). Pick Arch when you need the newest kernel, compilers, Python or Node; pick Rocky
+(the default) for an enterprise-Linux target or when the result must match a RHEL-family machine.
+
+- Arch is a rolling release: a sandbox has the packages current on the day it was built (each one upgrades at first
+  boot). Its template is rebuilt every two months, Rocky's every two weeks.
+- Packages on Arch: `sbx exec <name> -- 'sudo pacman -S --noconfirm <pkg>'`. The AUR is not used by the profiles; do not
+  build AUR packages unless the user asks.
+- Secure Boot is off on Arch sandboxes (its image boots an unsigned loader); Rocky's is on.
+
+More packages: `sbx exec <name> -- 'sudo dnf -y install <pkg>'` (Arch: `sudo pacman -S --noconfirm <pkg>`) (user `ops` has passwordless sudo). Only allow-listed
 hosts answer: `curl` to anything else fails by design; ask the owner if a host is genuinely needed.
 
 ## Sizes and limits

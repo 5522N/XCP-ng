@@ -88,13 +88,19 @@ export function lifecycleFromTags(tags: string[], now: number): Lifecycle {
 }
 
 export const TEMPLATE_STALE_DAYS = 14;
+/** Per-distro exceptions to TEMPLATE_STALE_DAYS (owner's decision 2026-12-06): Arch templates are rebuilt every two months.
+ *  Arch is a rolling release, so a clone from an older template does a bigger first-boot upgrade; the owner chose fewer
+ *  rebuilds over that. Distros not listed use the default. */
+export const TEMPLATE_STALE_DAYS_BY_DISTRO: Readonly<Record<string, number>> = { arch: 60 };
+/** The age in days after which the newest template of <distro> is reported stale. */
+export const staleDays = (distro: string): number => TEMPLATE_STALE_DAYS_BY_DISTRO[distro] ?? TEMPLATE_STALE_DAYS;
 export const IDLE_HOURS = 24;
 export type SbxFinding = { kind: "template-stale" | "expired" | "idle"; subject: string; level: "info" | "warn"; text: string };
 export type TemplateInfo = { uuid: string; profile: string; distro: string; built: string };
 
 /** What the sandboxes duty reports. Idle: running for more than a day, CPU under 1 % and network under 1 KiB/s over the
  *  last minute, and no certificate issued for a day. Expired: past its expires: tag (a warning while it runs). Stale: the
- *  NEWEST template of a profile and distro is older than two weeks (clones still upgrade at first boot, but each one
+ *  NEWEST template of a profile and distro is older than staleDays(distro): two weeks, two months for Arch (clones still upgrade at first boot, but each one
  *  then downloads more: rebuild the template). */
 export function sandboxFindings(list: ({ name: string; owner: string | null; power_state: string; metrics: Partial<Metrics>; last_access: string | null } & Lifecycle)[],
 	templates: TemplateInfo[], now: number): SbxFinding[] {
@@ -103,7 +109,7 @@ export function sandboxFindings(list: ({ name: string; owner: string | null; pow
 	for (const t of templates) { const k = `${t.profile}/${t.distro}`; const cur = newest.get(k); if (!cur || cur.built < t.built) newest.set(k, t); }
 	for (const [k, t] of newest) {
 		const age = Math.floor((now - Date.parse(t.built)) / 86_400_000);
-		if (age > TEMPLATE_STALE_DAYS) out.push({ kind: "template-stale", subject: k, level: "info", text: `template ${k} is ${age} days old: rebuild it (sbx-template.sh build ${t.profile} ${t.distro})` });
+		if (age > staleDays(t.distro)) out.push({ kind: "template-stale", subject: k, level: "info", text: `template ${k} is ${age} days old: rebuild it (sbx-template.sh build ${t.profile} ${t.distro})` });
 	}
 	for (const s of list) {
 		const running = s.power_state === "Running";

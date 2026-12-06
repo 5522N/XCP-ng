@@ -9,7 +9,7 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { accessRecord, DEFAULT_TTL_MIN, lastAccess, MAX_TTL_MIN, principalFor, signCertificate, validateAccessBody } from "./sbxaccess.ts";
-import { EgressCounter, lifecycleFromTags, metricsFromStats, sandboxFindings, TEMPLATE_STALE_DAYS } from "./sbxmon.ts";
+import { EgressCounter, lifecycleFromTags, metricsFromStats, sandboxFindings, staleDays, TEMPLATE_STALE_DAYS } from "./sbxmon.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 const T0 = Date.parse("2026-12-04T18:00:00Z");
@@ -104,6 +104,11 @@ export async function sbxSelftest(check: Check): Promise<void> {
 			has("template-stale", "dev/rocky10") && has("expired", "s-exp") && has("idle", "s-idle") && !has("idle", "s-busy") && !has("idle", "s-old")
 			&& fl.find((x) => x.subject === "s-halted")?.level === "info" && fl.find((x) => x.subject === "s-exp")?.level === "warn", JSON.stringify(fl));
 		check("sbx monitor: stale threshold is two weeks", TEMPLATE_STALE_DAYS === 14);
+		check("sbx monitor: Arch templates are stale after two months, other distros after two weeks", staleDays("arch") === 60 && staleDays("rocky10") === 14 && staleDays("rocky9") === 14);
+		// The same ages for both distros: about 34 days (Rocky stale, Arch not) and about 65 days (both stale).
+		const tf = (built: string, distro: string) => sandboxFindings([], [{ uuid: "t", profile: "dev", distro, built }], T0).some((x) => x.kind === "template-stale");
+		check("sbx monitor: an Arch template of about a month is not stale, a Rocky one is", !tf("2026-11-01T09:00Z", "arch") && tf("2026-11-01T09:00Z", "rocky10"));
+		check("sbx monitor: an Arch template of over two months is stale", tf("2026-10-01T09:00Z", "arch"));
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
