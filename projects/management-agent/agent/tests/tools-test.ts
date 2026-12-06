@@ -156,6 +156,12 @@ check("E069: the instructions no longer say that every change waits for the owne
 check("E069: the instructions no longer say flatly that VMs cannot be deleted", !/You cannot delete VMs,/.test(INSTRUCTIONS));
 check("E069: the instructions name the immediate classes (sandbox quota, emergency stop)", /sandbox_create and sandbox_reset run at once/.test(INSTRUCTIONS) && /vm_contain/.test(INSTRUCTIONS.split("\n").slice(0, 4).join("\n")),
 	INSTRUCTIONS.split("\n").slice(2, 4).join(" | "));
+// Phase 10 stage 5 (owner's decision 2026-12-03): the broker lets vm_setup / vm_exec into xo with Touch ID and refuses
+// power, patch and snapshot verbs on it (plans.ts vmOfInner). The instructions must say the same, not the older
+// "never touch xo" / "xo stays read-only" wording, which made the local model refuse or contradict itself.
+check("xo: the instructions no longer forbid touching xo outright", !/touch the "xo" VM/.test(INSTRUCTIONS) && !/only the owner patches or changes it/.test(INSTRUCTIONS) && !/Other VMs \(xo/.test(INSTRUCTIONS));
+check("xo: the instructions allow vm_setup / vm_exec inside xo with Touch ID and keep power, patching and snapshots the owner's",
+	/Inside it, vm_setup and vm_exec are allowed, always with the owner's Touch ID/.test(INSTRUCTIONS) && /Its power \(start, shutdown, reboot\), patching and snapshots are the owner's/.test(INSTRUCTIONS));
 
 // ---- E070 / E071: console routes, with a fake Harness.
 function fakeHarness() {
