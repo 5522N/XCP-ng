@@ -4,7 +4,7 @@
 # Touch ID). new-vm.sh builds from cloud images; this is the path for systems that ship only as an installer ISO.
 #
 # Usage:  iso-vm.sh <catalogue-key> <name> <vcpus> <memGiB> <diskGiB>
-#   e.g.  iso-vm.sh omarchy-4.6.0 omarchy-01 4 8 60
+#   e.g.  iso-vm.sh omarchy-4.6.0 <name> 4 8 60
 # Network: the LAN (bond0), DHCP. Environment: ISOVM_KEEP_ISO=1 keeps the installer ISO in the "Local ISOs" SR afterwards
 # (default: removed, it is 6+ GiB on dom0's small root partition and can be fetched again: it is pinned);
 # ISOVM_PASSWORDLESS=1 (Omarchy) turns on "passwordless login" (a disk key in the boot image, so the VM boots without
@@ -253,6 +253,9 @@ unlock() {
     d=$(dom0id)
     out=$($SSH "bash -s -- $d 90" < $here/../host/vif-ipv4.sh 2>&1)
     if [[ ${out##*$'\n'} == IPV4\ * ]]; then ip=${${out##*$'\n'}#IPV4 }; log "unlocked; the VM speaks from $ip"; return 0; fi
+    # Frames without a usable address mean the disk IS open (there is no network at the prompt): never type again.
+    [[ ${out##*$'\n'} == "IPV4_NONE traffic" ]] && { log "the disk is open (the VM sends frames) but no address was seen: not typing again"; return 1; }
+    [[ ${out##*$'\n'} == "IPV4_NONE quiet" ]] || { log "address finder failed: ${out##*$'\n'}"; return 1; }
     log "no traffic from the VM after typing the passphrase (try $try)"
   done
   return 1

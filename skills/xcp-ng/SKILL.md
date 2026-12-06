@@ -465,7 +465,7 @@ and run `patch-linux.sh` on it at once (cloud images are weeks old).
 
 For systems that ship only as an installer ISO (first: Omarchy 4.6.0). The agent's `vm_build_iso` (owner's Touch ID) runs
 `zsh $P/scripts/iso-vm.sh <catalogue-key> <name> <vcpus> <memGiB> <diskGiB>`; by hand, wrap it in
-`with-ops-lock.sh --vm <name>`. Tested end to end 2026-12-06 (omarchy-02: 12 min, install 5 min).
+`with-ops-lock.sh --vm <name>`. Tested end to end 2026-12-06 (12 min, of which the install 5 min).
 - **Only catalogue entries** (`$P/iso-catalogue.json`): each pins the ISO's SHA-256 and the signing key's fingerprint
   (key fetched from another origin at a pinned commit); `scripts/iso-image.sh <key>` checks both on the Mac (cache
   `~/.local/share/vmh000-xcpng/isos/`), and dom0 re-hashes the copy. A new entry needs a recipe in iso-vm.sh (the
