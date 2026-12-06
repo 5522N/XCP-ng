@@ -81,6 +81,9 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
 
 Gates in `agent/tests/gate-*.sh` change real VMs: never run them without the owner's say-so. The phase 11 gate
 (`gate-phase11-sandboxes.sh <name> [profile] [--fresh]`) drives sandboxes only through `sbx`, as a harness would.
+The isolation gate (`gate-phase7-isolation.sh [sandbox …]`, one sandbox per owner network; default the two gate sandboxes)
+proves every owner network against every other; `ISO_DRY=1` only looks the sandboxes up. Rerun it after changing
+`agent-gw-setup.sh` or `agw-rules.bash`, or when agent-gw gains an owner network.
 
 ## Sandboxes for harnesses (phase 11)
 
