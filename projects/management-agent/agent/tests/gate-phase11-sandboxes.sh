@@ -4,7 +4,7 @@
 #
 #   zsh projects/management-agent/agent/tests/gate-phase11-sandboxes.sh <name> [profile] [--fresh]
 #
-# Acts as owner $SBX_OWNER (default "harness") through the Mac's `sbx` command only, as a harness (Claude Code, Pi) would.
+# Acts as owner $SBX_OWNER (default "harness"); a sandbox it builds is $SBX_DISTRO (default rocky10, or arch) through the Mac's `sbx` command only, as a harness (Claude Code, Pi) would.
 #   - <name> is reused when it already exists (a reset puts it back to its baseline); --fresh refuses an existing one so
 #     the spawn is timed (A1). Destroying is never done here: it needs the owner's Touch ID (queued in PHASE11.md).
 #   - The guard holds <name> for the whole run and 10 minutes past its end (the run only reaches allow-listed hosts and
@@ -21,6 +21,10 @@ source $root/projects/xcpng-migration/scripts/site.sh || exit 1
 name=${1:?usage: gate-phase11-sandboxes.sh <name> [profile] [--fresh]}
 profile=${2:-dev}; fresh=0; [[ ${3:-} == --fresh || ${2:-} == --fresh ]] && fresh=1; [[ $profile == --fresh ]] && profile=dev
 export SBX_OWNER=${SBX_OWNER:-harness}
+# The distro of a sandbox this run builds (SBX_DISTRO: rocky10 or arch; since 2026-12-06, for the first Arch run). A reused
+# sandbox keeps its own distro.
+distro=${SBX_DISTRO:-rocky10}
+[[ $distro == (rocky10|arch) ]] || { print -r -- "GATE11 FAIL SBX_DISTRO must be rocky10 or arch"; exit 1; }
 SPAWN_BUDGET_S=${SPAWN_BUDGET_S:-210}   # PHASE11.md A1 (re-based from 180 s: Rocky UEFI firmware floor, D11-6)
 SBX=(node $root/projects/management-agent/sbx/sbx.ts)
 GCTL=(zsh $root/projects/xcpng-migration/scripts/guard-ctl.sh)
@@ -29,7 +33,7 @@ pass=0 fail=0
 ok()  { print -r -- "PASS $*"; pass=$((pass + 1)); return 0; }
 bad() { print -r -- "FAIL $*"; fail=$((fail + 1)); return 0; }
 t0=$(date +%s)
-print -r -- "$(date +%T) gate 11: sandbox $name, profile $profile, owner $SBX_OWNER, fresh $fresh"
+print -r -- "$(date +%T) gate 11: sandbox $name, profile $profile, distro $distro, owner $SBX_OWNER, fresh $fresh"
 
 # The guard hold (120 min, the most guard-ctl allows); at exit it is re-set to 10 min so it ends 10 min after the run.
 $GCTL hold $name 120 >/dev/null || { print -r -- "GATE11 FAIL could not hold $name in the guard"; exit 1; }
@@ -44,7 +48,7 @@ if [[ $exists == 1 ]]; then
   $SBX reset $name --wait >/dev/null 2>&1 && ok "A6 reset of the existing sandbox finished" || bad "A6 reset of the existing sandbox"
 else
   s=$(date +%s)
-  out=$($SBX new $name --profile $profile --wait 2>&1); rc=$?
+  out=$($SBX new $name --profile $profile --distro $distro --wait 2>&1); rc=$?
   e=$(( $(date +%s) - s ))
   print -r -- "$out" | tail -3 | sed 's/^/  sbx: /'
   (( rc == 0 )) && ok "A1 sandbox $name built (profile $profile)" || { bad "A1 build of $name (exit $rc)"; print -r -- "GATE11 FAIL $fail of $((pass+fail)) (no sandbox)"; exit 1; }
