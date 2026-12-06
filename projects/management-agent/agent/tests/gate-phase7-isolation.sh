@@ -141,7 +141,8 @@ done
 r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W ${SITE_DOM0}:22 jump@${SITE_AGW} </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r != *SSH-2.0* ]] && ok "jump refuses ${SITE_DOM0}:22" "$r" || no "jump refuses ${SITE_DOM0}:22" "$r"
 for i in {1..$N}; do
   r=$(ssh -o BatchMode=yes -o UserKnownHostsFile=$KH -i $SK -W ${GWA[$i]}:53 jump@${SITE_AGW} </dev/null 2>&1 | head -c 200 | tr '\n' ' '); [[ $r == *prohibited* || $r == *denied* || $r == *refused* || $r == *failed* ]] && ok "jump refuses ${GWA[$i]}:53" "$r" || no "jump refuses ${GWA[$i]}:53" "$r"
-  r=$(probe $i 'hostname; ip -4 -o addr show enX0 | awk "{print \$4}"'); [[ $r == *${NAMES[$i]}*${IP[$i]}/24* ]] && ok "jump reaches ${NAMES[$i]} ($X.${NET[$i]}.x)" "$r" || no "jump reaches ${NAMES[$i]}" "$r"
+  # uname -n, not hostname: Arch's cloud image has no hostname command (inetutils), found on the first Arch run 2026-12-06.
+  r=$(probe $i 'uname -n; ip -4 -o addr show enX0 | awk "{print \$4}"'); [[ $r == *${NAMES[$i]}*${IP[$i]}/24* ]] && ok "jump reaches ${NAMES[$i]} ($X.${NET[$i]}.x)" "$r" || no "jump reaches ${NAMES[$i]}" "$r"
 done
 echo "$(date +%T) ISO_GATE_DONE ($fails failed)"
 (( fails == 0 ))
