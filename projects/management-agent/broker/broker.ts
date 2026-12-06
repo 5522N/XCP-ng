@@ -1492,7 +1492,7 @@ const ROUTES: [RegExp, Route][] = [
 	// The installer ISOs vm_build_iso may use (iso-catalogue.json, isocatalogue.ts): key, description, minimum size. The
 	// URLs, hashes and keys stay in the broker; the agent only ever names a key.
 	[/^\/v1\/iso-catalogue$/, () => ({ isos: Object.entries(loadIsoCatalogue(LIMITS)).map(([key, e]) => ({ key, description: e.description, min: e.min, size_gib: Math.round(e.size / 2 ** 30 * 10) / 10 })),
-		note: "vm_build_iso installs one of these unattended on a new LAN VM (DHCP); the disk is always encrypted, its passphrase in the owner's Keychain, so every boot needs it typed at the console unless the owner turns passwordless login on" })],
+		note: "vm_build_iso installs one of these unattended on a new LAN VM (DHCP); the disk is encrypted with passwordless boot on (the owner's choice: it boots by itself; the passphrase stays in the owner's Keychain) and SSH accepts keys only" })],
 	[new RegExp(`^/v1/vms/${VM_NAME}/inventory$`), async (_q, m) => {
 		const name = vmNameParam(m[1]);
 		const v = await INV().one(name);

@@ -482,10 +482,15 @@ For systems that ship only as an installer ISO (first: Omarchy 4.6.0). The agent
   `~/.local/share/vmh000-xcpng/iso-builds/<name>/` → `NEWVM_OK`.
 - **Keychain per VM:** `VMLUKS_<NAME>` (disk), `VMCONSOLE_<NAME>` (root), `VMUSER_<NAME>_<OWNER>` (the owner's desktop
   user, SITE_OWNER_USER, sudo with password).
-- **Every boot needs the passphrase** (Omarchy always encrypts): until the owner chooses passwordless login
-  (`ISOVM_PASSWORDLESS=1` at build, or `omarchy-setup-security-passwordless-login always` inside), a reboot by the
-  autopilot, patching or a host restart stops at the prompt; type it with
+- **Passwordless boot is ON by default** (owner's decision 2026-12-06; `ISOVM_PASSWORDLESS=0` leaves it off): Omarchy
+  always encrypts, and its "passwordless login" puts a disk key in the boot image, so the VM boots by itself (autopilot,
+  patching, host restarts) and the encryption no longer protects the disk. Set through the command's non-interactive
+  form (`printf <passphrase> | sudo omarchy-setup-security-passwordless-login __enable always`; the interactive form needs
+  a terminal), checked with `--active`; turn off with `--disable`. Access is by SSH KEY only: the build reads `sshd -T`
+  back (passwords, keyboard-interactive and root login off). With it off, a reboot stops at the prompt: type it with
   `vnc-bridge.py <vm> <port> &` then `vnc-type-secret.sh <port> VMLUKS_<NAME> enter`. Tagged `no-auto-patch`.
+- **Agent path proven 2026-12-06** (plan approved with Touch ID, NEWVM_OK in 11 min). The first agent build hung in the
+  firmware when the CDs were ejected seconds after the installer's reboot: they now stay in until the disk unlocks.
 - **Omarchy on XCP-ng:** disk `/dev/xvda`; the Hyprland desktop draws on the emulated display (software rendering, so
   probably slow; seen in a screenshot only).
 

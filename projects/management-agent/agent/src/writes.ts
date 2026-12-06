@@ -189,7 +189,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				network: opt(str({ description: `'dhcp' (default) or a free static address ${SITE.lanPrefix}.x/24` })),
 			})),
 		// A VM installed unattended from an installer ISO of the reviewed catalogue (iso_catalogue); always the owner's Touch ID.
-		change("vm_build_iso", "Build a new VM by installing an operating system from an installer ISO in the reviewed catalogue (iso_catalogue lists the keys and minimum sizes), unattended: the ISO is verified by its pinned hash and signature, the VM gets a LAN address by DHCP, an encrypted disk (passphrase kept by the owner), user ops with the agent's SSH key and the guest agent; tagged agent-built, iso:<key> and no-auto-patch. Takes 20-60 minutes.",
+		change("vm_build_iso", "Build a new VM by installing an operating system from an installer ISO in the reviewed catalogue (iso_catalogue lists the keys and minimum sizes), unattended: the ISO is verified by its pinned hash and signature, the VM gets a LAN address by DHCP, an encrypted disk that boots by itself (passwordless boot; passphrase kept by the owner), SSH by key only, user ops with the agent's SSH key and the guest agent; tagged agent-built, iso:<key> and no-auto-patch. Takes 20-60 minutes.",
 			obj({
 				iso: str({ description: "a catalogue key exactly as iso_catalogue shows it, e.g. omarchy-4.6.0" }),
 				name: str({ description: "new VM name: 3-32 lower-case letters, digits or dashes, starting with a letter and not ending in a dash" }),

@@ -384,7 +384,7 @@ export function createPlans(d: Deps) {
 				if (small.length) throw bad(`${iso} needs at least ${small.map(([k]) => `${k} ${e.min[k]}`).join(", ")}`);
 				if (a?.network !== undefined && a.network !== "dhcp") throw bad("network: an ISO-built VM takes its LAN address by DHCP (only 'dhcp')");
 				return { resolved: { iso, file: e.file, sha256: e.sha256, recipe: e.recipe, name, vcpus, memory_gib, disk_gib, network: "dhcp" },
-					summary: `Build a new VM "${name}" from the installer ISO ${iso} (${e.description}): ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, LAN by DHCP, unattended install (scripts/iso-vm.sh: ISO verified by its pinned SHA-256 and signature; encrypted disk, passphrase in the Keychain; tagged agent-built, iso:${iso}, no-auto-patch)` };
+					summary: `Build a new VM "${name}" from the installer ISO ${iso} (${e.description}): ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, LAN by DHCP, unattended install (scripts/iso-vm.sh: ISO verified by its pinned SHA-256 and signature; encrypted disk with passwordless boot, passphrase in the Keychain, SSH by key only; tagged agent-built, iso:${iso}, no-auto-patch)` };
 			}
 			case "sandbox_create": {
 				const distro = String(a?.distro ?? "");

@@ -5,10 +5,14 @@
 #
 # Usage:  iso-vm.sh <catalogue-key> <name> <vcpus> <memGiB> <diskGiB>
 #   e.g.  iso-vm.sh omarchy-4.6.0 <name> 4 8 60
-# Network: the LAN (bond0), DHCP. Environment: ISOVM_KEEP_ISO=1 keeps the installer ISO in the "Local ISOs" SR afterwards
-# (default: removed, it is 6+ GiB on dom0's small root partition and can be fetched again: it is pinned);
-# ISOVM_PASSWORDLESS=1 (Omarchy) turns on "passwordless login" (a disk key in the boot image, so the VM boots without
-# anyone typing the passphrase; the disk encryption then protects nothing) — off unless the owner asked for it.
+# Network: the LAN (bond0), DHCP. Environment: ISOVM_KEEP_ISO=1 keeps the installer ISO afterwards. By default (owner's
+# request 2026-12-06: "drop the ISO file when no longer needed") BOTH copies go on every exit, success or failure: the
+# one in the "Local ISOs" SR (6+ GiB on dom0's small root partition; kept only while a VM still has it in a drive) and
+# the Mac's cache (~/.local/share/vmh000-xcpng/isos). The next build fetches and verifies it again: it is pinned;
+# ISOVM_PASSWORDLESS=0 leaves Omarchy's "passwordless login" OFF. By default it is ON (owner's decision 2026-12-06): a
+# disk key in the boot image, so the VM boots by itself (autopilot, patching, host restarts) and the disk encryption then
+# protects nothing against someone holding the disk; access is by SSH KEY only (passwords, keyboard-interactive and
+# root login are off in sshd, checked below). The passphrase stays in the Keychain to turn it off again.
 #
 # Why each step is the way it is:
 #   - Only catalogue entries with a RECIPE can be built: the recipe is the unattended-install method for that ISO (for
@@ -100,6 +104,7 @@ shot() {
 
 # Cleanup on every exit: the seed (passphrase and hashes) never outlives the script, on the Mac or on dom0.
 vm= seedname= seed=
+drop_iso=0   # set once the ISO is on dom0 (step 2): from then on every exit drops it
 cleanup() {
   bridge_down
   [[ -n $seed ]] && rm -rf $seed
@@ -108,6 +113,14 @@ cleanup() {
             [ \"\$(xe vbd-param-get uuid=\$b param-name=vdi-name-label 2>/dev/null)\" = $seedname ] && xe vbd-eject uuid=\$b 2>/dev/null; done
           rm -f /var/opt/iso/$seedname; xe sr-scan uuid=\$(xe sr-list name-label='Local ISOs' --minimal); test ! -e /var/opt/iso/$seedname" ||
       echo "WARNING $name: the seed ISO $seedname may still be on dom0 (/var/opt/iso): remove it, it holds the disk passphrase"
+  fi
+  if [[ ${ISOVM_KEEP_ISO:-0} != 1 && $drop_iso == 1 ]]; then
+    $SSH "s=\$(xe sr-list name-label='Local ISOs' --minimal); v=\$(xe vdi-list sr-uuid=\$s name-label=$file --minimal)
+          if [ -n \"\$v\" ] && [ -n \"\$(xe vbd-list vdi-uuid=\$v --minimal)\" ]; then echo 'ISO_KEPT (still in a drive)'
+          else rm -f /var/opt/iso/$file /var/opt/iso/.$file.part; xe sr-scan uuid=\$s; echo ISO_DROPPED; fi" 2>/dev/null | grep -q ISO_DROPPED &&
+      echo "$(date +%T) $name: installer ISO removed from dom0" ||
+      echo "WARNING $name: the installer ISO stays on dom0 (/var/opt/iso/$file): a VM still has it in a drive, or dom0 did not answer"
+    rm -f ~/.local/share/vmh000-xcpng/isos/$file ~/.local/share/vmh000-xcpng/isos/$file.part && echo "$(date +%T) $name: the Mac's copy of the ISO removed"
   fi
 }
 trap cleanup EXIT
@@ -131,6 +144,7 @@ else
   log "installer ISO on dom0, hash checked"
 fi
 
+drop_iso=1
 # 3. Secrets (created once per VM name; a re-run reuses them).
 u=${${name:u}//-/_}
 litem=VMLUKS_$u citem=VMCONSOLE_$u oitem=VMUSER_${u}_${${ouser:u}//-/_}
@@ -315,22 +329,36 @@ install -d /etc/systemd/system/xe-linux-distribution.service.d
 printf '[Unit]\nAfter=network-online.target\nWants=network-online.target\n' > /etc/systemd/system/xe-linux-distribution.service.d/10-after-network.conf
 systemctl daemon-reload && systemctl enable --now xe-linux-distribution.service
 rm -f /tmp/xe-gu.tgz /tmp/xe-ld.service /tmp/vmh000_xcpng_ed25519.pub
-if [ "${PASSWORDLESS:-0}" = 1 ]; then omarchy-setup-security-passwordless-login always; fi
 echo POST_OK
 POST
 secret_load $oitem || die "could not read $oitem"
-pout=$({ print -r -- "${(P)oitem}"; print -r -- "PASSWORDLESS=${ISOVM_PASSWORDLESS:-0}"; cat $seed/post.sh } | ssh ${SO[@]} $ouser@$ip 'sudo -S -p "" bash -s' 2>&1)
+pout=$({ print -r -- "${(P)oitem}"; cat $seed/post.sh } | ssh ${SO[@]} $ouser@$ip 'sudo -S -p "" bash -s' 2>&1)
 unset $oitem
 print -r -- "$pout" | tail -5 | sed 's/^/  guest: /'
 SA=(ssh ${SO[@]} ops@$ip)
 [[ "$(${SA[@]} 'sudo -n true && systemctl is-active xe-linux-distribution' 2>/dev/null)" == active ]] || die "ops, sudo or the guest agent is not working"
 log "ops, passwordless sudo and the guest agent are in place"
+# Logins by key only: the effective sshd settings, read back (not the drop-in's text; sshd -T prints mixed-case names here).
+sshd_eff=$(${SA[@]} 'sudo -n sshd -T 2>/dev/null' | tr 'A-Z' 'a-z' | grep -E '^(passwordauthentication|kbdinteractiveauthentication|permitrootlogin|pubkeyauthentication) ' | sort | tr '\n' ' ')
+[[ $sshd_eff == "kbdinteractiveauthentication no passwordauthentication no permitrootlogin no pubkeyauthentication yes " ]] ||
+  die "sshd is not key-only: $sshd_eff"
+log "sshd accepts keys only (passwords, keyboard-interactive and root login off)"
+# Passwordless boot (default on): Omarchy's own command, through its non-interactive "__enable" (the interactive form
+# needs a terminal and refused over SSH, 2026-12-06), the passphrase on stdin from the Keychain, then --active must
+# confirm it. The reboot proof below then boots with nothing typed.
+if [[ ${ISOVM_PASSWORDLESS:-1} == 1 ]]; then
+  secret_load $litem || die "could not read $litem"
+  print -rn -- "${(P)litem}" | ${SA[@]} 'sudo -n omarchy-setup-security-passwordless-login __enable always >/dev/null 2>&1'
+  unset $litem
+  ${SA[@]} 'sudo -n omarchy-setup-security-passwordless-login --active >/dev/null 2>&1' || die "passwordless boot did not turn on"
+  log "passwordless boot on (always): the VM boots without the passphrase"
+fi
 
 # 9. Prove a reboot: a clean one through XAPI (the guest agent), a new boot id, the disk unlocked again (typed here
 # unless passwordless login is on), XAPI reporting the address itself.
 b1=$(${SA[@]} 'cat /proc/sys/kernel/random/boot_id') || die "could not read the boot id"
 $SSH "xe vm-reboot uuid=$vm" || die "clean reboot failed"
-if [[ ${ISOVM_PASSWORDLESS:-0} == 1 ]]; then sleep 60; else ip_was=$ip; unlock reboot || die "the disk did not unlock after the reboot"; [[ $ip == $ip_was ]] || die "the address changed across the reboot ($ip_was then $ip): pin it before use"; fi
+if [[ ${ISOVM_PASSWORDLESS:-1} == 1 ]]; then sleep 30; else ip_was=$ip; unlock reboot || die "the disk did not unlock after the reboot"; [[ $ip == $ip_was ]] || die "the address changed across the reboot ($ip_was then $ip): pin it before use"; fi
 b2=
 for i in {1..36}; do b2=$(${SA[@]} 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) && [[ -n $b2 ]] && break; sleep 5; done
 [[ -n $b2 && $b2 != $b1 ]] || die "no new boot id after the reboot"
@@ -343,10 +371,7 @@ log "rebooted cleanly (new boot id), XAPI reports $xip; $os"
 # 10. The desktop, for a person to judge (not a success criterion): one screenshot a minute after the boot.
 sleep 60; shot desktop
 
-# 11. The installer ISO leaves dom0 unless asked to stay (and never while another VM still has it in a drive).
-if [[ ${ISOVM_KEEP_ISO:-0} != 1 ]]; then
-  $SSH "s=\$(xe sr-list name-label='Local ISOs' --minimal); v=\$(xe vdi-list sr-uuid=\$s name-label=$file --minimal)
-        if [ -n \"\$v\" ] && [ -n \"\$(xe vbd-list vdi-uuid=\$v --minimal)\" ]; then echo 'ISO still in a drive: kept'; else rm -f /var/opt/iso/$file; xe sr-scan uuid=\$s; fi" &&
-    log "installer ISO removed from dom0 (fetched and verified again next time)"
-fi
+# 11. The installer ISO is dropped by cleanup, on success and failure alike. On success it runs HERE, before the last
+# line: the broker reads NEWVM_OK from the job's LAST line, so nothing may print after it (the trap then has nothing left).
+cleanup; drop_iso=0 seed= seedname=
 echo "NEWVM_OK $name $vm $ip $mac $citem"
