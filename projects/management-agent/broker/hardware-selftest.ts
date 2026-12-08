@@ -817,6 +817,38 @@ async function hardwareLoopSelftest(check: Check) {
 		}
 		check("withinMs: a promise that never settles is rejected at the limit; a quick one passes its value",
 			await withinMs(new Promise(() => {}), 20, "XO x").then(() => false, (err) => /no answer within/.test(String(err))) && (await withinMs(Promise.resolve(7), 1000, "y")) === 7);
+		// ---- task review round 3: heat returning with the guests already down; a failed run never counts as "down" ----
+		{
+			const e = newEnv({ overheat: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			setSlot(e, 45); await step(e, h, 62); // episode 1 closes; the guests stay down (nothing restarts them)
+			const firstAt = (h.status() as any).a1?.at;
+			const p2Before = e.pushes.filter((p) => p.prio === 2).length;
+			setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			const s: any = h.status();
+			check("loop A1: heat returns to critical with the guests already down -> a new episode opens (autopilot off again, new a1.at, an emergency push, no shutdown called)",
+				e.autopilotOff === 2 && s.a1?.at !== firstAt && s.a1?.phase === "down" && e.pushes.filter((p) => p.prio === 2).length > p2Before && pushed(e, 2, /already down/) === 1 && e.shutdowns.length === 4,
+				JSON.stringify({ ap: e.autopilotOff, a1: s.a1, p: e.pushes.filter((p) => p.prio === 2).map((p) => p.text) }));
+			setSlot(e, 96); await step(e, h, 2);
+			check("loop A1b: in that new episode two readings at 96 % press the power button", e.resets.map((r) => r.type).join() === "PushPowerButton", e.resets.map((r) => r.type).join());
+		}
+		{
+			const e = newEnv({ overheat: "act" }); e.lockVal = null; const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			setSlot(e, 45); await step(e, h, 62);
+			e.lockVal = { kind: "maintenance", holder: "owner-fw" };
+			setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 4);
+			check("loop A1: heat with the guests down under a maintenance lock: no new episode, exactly one 'during maintenance' push",
+				e.autopilotOff === 1 && pushed(e, 2, /during maintenance/) === 1, JSON.stringify({ ap: e.autopilotOff, p: e.pushes.filter((p) => p.prio === 2).map((p) => p.text) }));
+		}
+		{
+			const e = newEnv({ overheat: "act" }); e.refuse = ["u-lab"]; const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			e.vms = [] as Vm[]; // XO unreadable after a run that left one guest running
+			setSlot(e, 96); await step(e, h, 4);
+			check("loop A1b (ruling 7): the run ended with a failed guest and XO is unreadable -> no power button; one 'could NOT shut' push",
+				e.resets.length === 0 && pushed(e, 2, /could NOT shut/) === 1, JSON.stringify({ r: e.resets.map((r) => r.type), p: e.pushes.filter((p) => p.prio === 2).map((p) => p.text) }));
+		}
 		// ---- status shape (ruling 2) and the CHANGES.md row formatter ----
 		{
 			const e = newEnv(); const h = mk(e); await h.slowTick(); await step(e, h);

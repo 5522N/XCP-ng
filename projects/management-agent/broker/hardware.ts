@@ -313,7 +313,8 @@ export function createHardware(d: HardwareDeps) {
 				// Every run switches the autopilot off (idempotent): the owner may have switched it on between runs.
 				try { await d.autopilotOff(`hardware monitor A1 (overheat): ${cause}`); } catch (e) { once(`a1:apoff:${S.st.a1!.at}`, () => logmd(`could not switch the autopilot off: ${errText(e)}`)); }
 				if (first) {
-					push(2, `Overheat: ${cause}. Shutting down ${targets.length} guest(s), XO left running${extra}.`);
+					push(2, targets.length ? `Overheat: ${cause}. Shutting down ${targets.length} guest(s), XO left running${extra}.`
+						: `Overheat: ${cause}. The guests are already down (XO left running)${extra}; the power button follows at ${config().pct.powerbutton} % of a limit.`);
 					logmd(`A1 overheat (${cause}): autopilot off; clean shutdown through XO of ${targets.map((v) => v.name).join(", ") || "no guests"}; XO VM left running${extra}${holder ? `; ops lock held by ${holder} (not waited for)` : ""}.`);
 					changes(`Hardware monitor A1 (overheat: ${cause}): autopilot switched off; clean shutdown of ${targets.map((v) => v.name).join(", ") || "no guests"}${extra}`,
 						"host guests (through XO); STATE_DIR/autopilot.json",
@@ -583,11 +584,22 @@ export function createHardware(d: HardwareDeps) {
 				}
 				// "Guests down" without a VM list: only when THIS episode's shutdown run has finished. An old a1 record never
 				// stands in for a list (it could press the power button with guests running).
-				const runDone = a1Open() && S.st.a1!.phase !== "shutting" && S.a1LastRun !== null && Date.parse(S.a1LastRun) >= Date.parse(S.st.a1!.at);
+				// Controller ruling 7: a run that ended with a failed guest (a1Failed not "") never makes the guests "down".
+				const runDone = a1Open() && S.st.a1!.phase !== "shutting" && S.a1LastRun !== null && Date.parse(S.a1LastRun) >= Date.parse(S.st.a1!.at) && S.a1Failed === "";
 				const guestsDown = vmsNow ? candidates(vmsNow).length === 0 : runDone;
 				// decideOverheat sees a1 only while its episode is open (A1b's "A1 ran" guard).
 				const oh = decideOverheat(findings, a1Open() ? S.st : { ...S.st, a1: null }, cfg, lock, guestsDown, pctLow);
 				const cause = findings.find((f) => f.key.startsWith("temp:") && f.level === "critical")?.text ?? `${Math.round(pctLow * 100)} % of a critical limit`;
+				// Heat with the guests ALREADY down (a closed episode left them down; nothing restarts them) and no open episode:
+				// decideOverheat cannot open one (it answers "shutdown" only with guests up, and A1b needs an a1 of this episode).
+				// Open the episode here with an A1 run that has no targets (autopilot off, record, push), so A1b applies its own
+				// rule from the next readings.
+				const critical = findings.some((f) => f.key.startsWith("temp:") && f.level === "critical");
+				const reopen = critical && !a1Open() && vmsNow !== null && candidates(vmsNow).length === 0;
+				if (reopen && cfg.overheat === "act") {
+					if (lock?.kind === "maintenance") once("oh:maint", () => { push(2, `Overheat during maintenance: not acting (${cause}). Check the host now.`); logmd(`overheat during a maintenance lock (${lock?.holder ?? "?"}): not acting (${cause}).`); });
+					else startA1(vmsNow!, cause, lock?.holder);
+				} else {
 				if (oh === "none") clearMarks("wa:overheat:");
 				if (oh === "none") clearMarks("oh:");
 				else if (cfg.overheat === "observe") wouldAct("overheat", oh, oh === "shutdown" ? `shut down the guests (${cause})` : oh === "powerbutton" ? "press the power button" : `refuse: maintenance lock (${cause})`);
@@ -597,6 +609,7 @@ export function createHardware(d: HardwareDeps) {
 					if (!vmsNow) once("oh:no-xo", () => { push(2, "Overheat: could NOT shut the guests down (XO cannot be read). Check the host now."); logmd(`A1 due (${cause}) but XO's VM list cannot be read: no guest was shut down.`); });
 					else if (!a1Open() || !(t - lastRun < A1_RETRY_MS)) startA1(vmsNow, cause, lock?.holder);
 				} else if (oh === "powerbutton") await pressPowerButton(sys?.state, pctLow);
+				}
 			}
 
 			// ---- A2 ----
