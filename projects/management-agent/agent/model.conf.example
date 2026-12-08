@@ -28,6 +28,14 @@ AGENT_LOGSWEEP_ALERTS=0
 # Windows guests' event-log findings (System and Application logs) as alerts as well (1), or Watch-feed info only (0).
 AGENT_LOGSWEEP_WIN_ALERTS=0
 
+# Log sweep SHADOW judge (2026-12-08): a decision model (clef-flash) in the agent's Ollama, asked about the same new
+# kinds of journal message AFTER the main model; it never decides. Its agreement is counted in the sweep's summary and
+# every compared verdict is written to /data/logsweep-shadow.jsonl in the agent's volume. Mode: shadow or off (the
+# only modes built). The model must be in the agent's Ollama (llm/ollama-agent.sh pull <model>) and pinned
+# (llm/model-digest.py record ... agent-llm-judge.json). Empty = off. Needs up.sh.
+AGENT_LOGSWEEP_JUDGE=
+AGENT_LOGSWEEP_JUDGE_MODE=off
+
 # Optional (phase 9). The inventory duty (agent/src/duties.ts), which reads the broker's VM inventory every 30 minutes:
 # security updates pending over 14 days, a reboot pending over 3 days, a watched unit not active, the running kernel not
 # the installed one over 3 days, no collection for 13 h, a VM unreachable in two collections in a row.

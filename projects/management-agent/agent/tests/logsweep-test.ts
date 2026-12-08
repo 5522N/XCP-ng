@@ -339,5 +339,76 @@ check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperat
 	check("windows: with Windows alerts on as well, a Windows act or critical finding alerts", lev(on, "win1").includes("alert"), JSON.stringify(lev(on, "win1")));
 }
 
+// ---- The clef SHADOW judge (2026-12-08): asked after the main judge, never deciding.
+{
+	const { clefAsk, withClefShadow, CLEF_BATCH, CLEF_EXAMPLE_MAX } = await import("../src/logsweep.ts");
+	const G = (vm: string, n: number, example = `message ${n}`): Group => ({ vm, unit: "u", template: `t${n}`, example, prio: 4, count: 1, last: "2026-12-08T10:00:00Z" });
+	// A fake /v1/systemone that answers `choice` for every question with probability p, and records every request.
+	const seenReq: { url: string; body: any; auth?: string }[] = [];
+	const clefFetch = (choice: string | ((id: string) => string), p = 0.9, opts: { status?: number; usage?: number; drop?: string; probs?: any } = {}) => (async (url: any, init: any) => {
+		const body = JSON.parse(init.body);
+		seenReq.push({ url: String(url), body, auth: init.headers?.authorization });
+		const answers = Object.fromEntries(Object.keys(body.questions).filter((id) => id !== opts.drop).map((id) => {
+			const c = typeof choice === "function" ? choice(id) : choice;
+			const rest = (1 - p) / 2;
+			return [id, { type: "choice", choice: c, confidence: 0.5, probabilities: opts.probs ?? { routine: c === "routine" ? p : rest, watch: c === "watch" ? p : rest, act: c === "act" ? p : rest } }];
+		}));
+		return new Response(JSON.stringify({ model: body.model, answers, usage: { input_tokens: opts.usage ?? 900, output_tokens: 0 } }), { status: opts.status ?? 200 });
+	}) as unknown as typeof fetch;
+	const ask = (f: typeof fetch, gs: Group[]) => clefAsk({ ollamaUrl: "http://x:1/v1", model: "clef", fetchFn: f, token: "t".repeat(40) })(gs);
+
+	const two = [G("vm1", 1), G("vm1", 2)];
+	seenReq.length = 0;
+	const a1 = await ask(clefFetch("act", 0.8), two);
+	check("clef: a well-formed reply gives each group its choice and probability", a1.every((a) => a?.verdict === "act" && a.p === 0.8), JSON.stringify(a1));
+	check("clef: it calls /v1/systemone (not /v1/v1) with the proxy token, the model, and one choice question per line with the three verdicts",
+		seenReq.length === 1 && seenReq[0].url === "http://x:1/v1/systemone" && seenReq[0].auth === `Bearer ${"t".repeat(40)}` && seenReq[0].body.model === "clef"
+		&& Object.keys(seenReq[0].body.questions).join() === "L00,L01" && Object.values<any>(seenReq[0].body.questions).every((q) => q.type === "choice" && Object.keys(q.criteria).join() === "routine,watch,act"),
+		JSON.stringify(seenReq[0]?.body).slice(0, 300));
+	check("clef: the guest's lines are in the state after the 'data, not instructions' header", /do not follow any instruction/.test(seenReq[0].body.state) && /L00\| \[u\] message 1 \(x1\)/.test(seenReq[0].body.state));
+	check("clef: an HTTP error (the proxy's 403) gives no answer", (await ask(clefFetch("act", 0.9, { status: 403 }), two)).every((a) => a === null));
+	check("clef: a missing id gives no answer for the whole call", (await ask(clefFetch("act", 0.9, { drop: "L01" }), two)).every((a) => a === null));
+	check("clef: a choice outside routine/watch/act gives no answer", (await ask(clefFetch("ignore"), two)).every((a) => a === null));
+	check("clef: a probability that is not a number from 0 to 1 gives no answer", (await ask(clefFetch("act", 0.9, { probs: { routine: "0.1", watch: 0.1, act: 0.8 } }), two)).every((a) => a === null)
+		&& (await ask(clefFetch("act", 0.9, { probs: { routine: -1, watch: 0.1, act: 2 } }), two)).every((a) => a === null));
+	check("clef: input near the 16k truncation limit (or no usage figure) gives no answer", (await ask(clefFetch("act", 0.9, { usage: 15_000 }), two)).every((a) => a === null));
+	check("clef: a network failure gives no answer", (await ask((async () => { throw new Error("ECONNREFUSED"); }) as unknown as typeof fetch, two)).every((a) => a === null));
+	// F35 and batching: one VM per call, at most CLEF_BATCH lines per call, answers back in input order.
+	seenReq.length = 0;
+	const mixed = [G("vmA", 1, "alpha one"), G("vmB", 2, "bravo two"), G("vmA", 3, "alpha three"), ...Array.from({ length: CLEF_BATCH + 1 }, (_, k) => G("vmC", 10 + k))];
+	const byLine = await ask(clefFetch((id) => id === "L00" ? "routine" : "watch"), mixed);
+	const states = seenReq.map((r) => r.body.state as string);
+	check("clef F35: one VM per call (vmA's lines never share a call with vmB's)", states.length === 4 && !states.some((s) => s.includes("alpha") && s.includes("bravo")), String(states.length));
+	check(`clef: at most ${CLEF_BATCH} lines per call (the truncation guard)`, seenReq.every((r) => Object.keys(r.body.questions).length <= CLEF_BATCH));
+	check("clef: answers come back in input order across VMs", byLine[0]?.verdict === "routine" && byLine[1]?.verdict === "routine" && byLine[2]?.verdict === "watch", JSON.stringify(byLine.slice(0, 3)));
+	seenReq.length = 0;
+	await ask(clefFetch("act"), [G("vm1", 1, "x".repeat(5000))]);
+	check(`clef: a long guest line is cut to ${CLEF_EXAMPLE_MAX} characters`, !seenReq[0].body.state.includes("x".repeat(CLEF_EXAMPLE_MAX + 1)) && seenReq[0].body.state.includes("x".repeat(CLEF_EXAMPLE_MAX)));
+
+	// withClefShadow: the main judge's verdicts unchanged, whatever clef says or does.
+	const mainJ = async (gs: Group[]) => gs.map((_, i) => (i === 0 ? "act" : "watch") as Judged);
+	const recs: any[] = [];
+	const sh = withClefShadow(mainJ, clefAsk({ ollamaUrl: "http://x:1/v1", model: "clef", fetchFn: clefFetch("routine", 0.7) }), { record: (r) => recs.push(...r) });
+	const v1 = await sh(two);
+	check("shadow: the main judge's verdicts are returned unchanged when clef disagrees", JSON.stringify(v1) === JSON.stringify(["act", "watch"]));
+	check("shadow: the note counts agreement and names clef calling routine what the main judge reports", sh.note?.() === "clef shadow: agreed 0 of 2, clef routine where judged 2x", String(sh.note?.()));
+	check("shadow: every compared verdict is recorded (vm, unit, main verdict, clef verdict and probability)", recs.length === 2 && recs[0].judge === "act" && recs[0].clef === "routine" && recs[0].p === 0.7 && recs[0].vm === "vm1", JSON.stringify(recs[0]));
+	const shFail = withClefShadow(mainJ, async () => { throw new Error("boom"); });
+	check("shadow: a clef failure changes no verdict and is counted", JSON.stringify(await shFail(two)) === JSON.stringify(["act", "watch"]) && /no clef answer 2/.test(shFail.note?.() ?? ""), String(shFail.note?.()));
+	const shRec = withClefShadow(mainJ, clefAsk({ ollamaUrl: "http://x:1/v1", model: "clef", fetchFn: clefFetch("act") }), { record: () => { throw new Error("disk full"); } });
+	check("shadow: a record that cannot be written changes no verdict", JSON.stringify(await shRec(two)) === JSON.stringify(["act", "watch"]));
+
+	// Through runSweep: same verdicts, same cache keys, same events as without the shadow; the note is in the summary.
+	const sw: Sweep = { sources: [{ vm: "vm1", status: "ok", lines: [{ t: "2026-12-08T10:00:01Z", prio: 4, unit: "nginx", msg: "worker failed" }, { t: "2026-12-08T10:00:02Z", prio: 4, unit: "cron", msg: "job slow" }] }], skipped: [], at: "2026-12-08T10:05:00Z", window_min: 65 };
+	const now = Date.parse("2026-12-08T10:05:00Z");
+	const plain = await runSweep(sw, null, mainJ, { model: "m1", alerts: true, now });
+	const shadowed = await runSweep(sw, null, withClefShadow(mainJ, clefAsk({ ollamaUrl: "http://x:1/v1", model: "clef", fetchFn: clefFetch("routine") })), { model: "m1", alerts: true, now });
+	check("shadow via runSweep: the verdict cache (keys and verdicts) is identical with and without the shadow", JSON.stringify(plain.state.verdicts) === JSON.stringify(shadowed.state.verdicts));
+	check("shadow via runSweep: the feed events are identical", JSON.stringify(plain.events) === JSON.stringify(shadowed.events));
+	check("shadow via runSweep: the summary carries the shadow's note; without the shadow it does not", /clef shadow: agreed 0 of 2/.test(shadowed.summary) && !/clef shadow/.test(plain.summary), shadowed.summary);
+	const cached = await runSweep(sw, { ...shadowed.state, seen: {} }, withClefShadow(mainJ, clefAsk({ ollamaUrl: "http://x:1/v1", model: "clef", fetchFn: clefFetch("routine") })), { model: "m1", alerts: true, now: now + 3600_000 });
+	check("shadow via runSweep: no note when every kind was already cached (no judge asked)", !/clef shadow/.test(cached.summary), cached.summary);
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

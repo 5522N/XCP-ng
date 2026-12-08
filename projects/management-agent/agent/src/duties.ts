@@ -19,7 +19,7 @@
 import { defineDoc, defineExtension, defineTask } from "@earendil-works/pi-durable";
 import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
 import { printableLine, scrubShapes } from "./scrub.ts";
-import { ollamaJudge, runSweep } from "./logsweep.ts";
+import { clefAsk, ollamaJudge, runSweep, withClefShadow, type ShadowRecord } from "./logsweep.ts";
 
 export type FeedItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string };
 type DutyStatus = { last: string; ok: boolean; summary: string; next: string };
@@ -47,6 +47,9 @@ type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: 
 	 *  undefined when none is mounted (then no Authorization header is sent). */ ollamaToken?: string;
 	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean;
 	/** log sweep, Windows guests: their findings are alerts only when this is ALSO true (AGENT_LOGSWEEP_WIN_ALERTS=1) */ logWinAlerts?: boolean; log: (m: string) => void;
+	/** log sweep: a second judge in SHADOW (AGENT_LOGSWEEP_JUDGE + AGENT_LOGSWEEP_JUDGE_MODE=shadow, 2026-12-08): asked after the
+	 *  main judge, never deciding; `record` receives each sweep's compared verdicts. Undefined = off. */
+	shadowJudge?: { model: string; record?: (r: ShadowRecord[]) => void };
 	/** inventory duty (phase 9): findings as alerts (true, AGENT_INVENTORY_ALERTS=1) or Watch-feed info only (observe mode,
 	 *  false, the default). Optional so older callers and tests keep observe mode. */ inventoryAlerts?: boolean;
 	/** when the agent process started (default: when this module was loaded); tests set it (REVIEW-3) */ startedAt?: number };
@@ -418,7 +421,13 @@ export const DUTIES: Record<string, Duty> = {
 		title: "log sweep", every: HOUR, quiet: true, fromStart: true,
 		async check(prev, d) {
 			const sweep: any = await brokerGet({ ...d.broker, timeoutMs: 120_000 }, "logs/sweep");
-			return runSweep(sweep, prev, ollamaJudge({ ollamaUrl: d.ollamaUrl, model: d.modelId, token: d.ollamaToken, log: d.log }), { model: d.modelId, alerts: d.logAlerts, winAlerts: d.logWinAlerts === true });
+			// The main judge decides. With AGENT_LOGSWEEP_JUDGE set (model.conf; mode "shadow", the only mode so far), the clef
+			// decision model is asked too, AFTER the main judge, and only counted and recorded (withClefShadow): verdicts and
+			// the cache key stay the main judge's (the cache key is built from d.modelId alone).
+			const main = ollamaJudge({ ollamaUrl: d.ollamaUrl, model: d.modelId, token: d.ollamaToken, log: d.log });
+			const judge = d.shadowJudge ? withClefShadow(main, clefAsk({ ollamaUrl: d.ollamaUrl, model: d.shadowJudge.model, token: d.ollamaToken, log: d.log }),
+				{ record: d.shadowJudge.record, log: d.log }) : main;
+			return runSweep(sweep, prev, judge, { model: d.modelId, alerts: d.logAlerts, winAlerts: d.logWinAlerts === true });
 		},
 	},
 	inventory: {

@@ -28,7 +28,8 @@
                                              runner does NOT enforce it (a 113k-token prompt was accepted), so
                                              the agent bounds its own context; memory figures in LOG.md
     OLLAMA_KEEP_ALIVE       -1               never unload the agent's model (no cold start on a 3 a.m. duty)
-    OLLAMA_MAX_LOADED_MODELS 1               one model only: the bake-off switches models one at a time
+    OLLAMA_MAX_LOADED_MODELS 2               the agent's model AND the log sweep's shadow judge (clef-flash, 2026-12-08),
+                                             so asking the judge never unloads the agent's model (about 30 GB together)
     OLLAMA_NUM_PARALLEL     1                one request slot, so the whole context goes to that request
   Fail closed (team lead, 2026-12-02): the program is llm/ollama-guarded.sh, which starts Ollama only after proving the pf
   rule refuses this account's own connection to port 11436, re-proves it every 5 s and stops Ollama if it ever does not.
@@ -50,7 +51,7 @@
     <key>OLLAMA_MODELS</key><string>/Users/zombie.pilot/.ollama-agent/models</string>
     <key>OLLAMA_CONTEXT_LENGTH</key><string>65536</string>
     <key>OLLAMA_KEEP_ALIVE</key><string>-1</string>
-    <key>OLLAMA_MAX_LOADED_MODELS</key><string>1</string>
+    <key>OLLAMA_MAX_LOADED_MODELS</key><string>2</string>
     <key>OLLAMA_NUM_PARALLEL</key><string>1</string>
   </dict>
   <!-- Start at login and restart if it exits. -->

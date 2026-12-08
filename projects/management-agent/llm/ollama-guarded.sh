@@ -37,6 +37,10 @@ OLLAMA=${OLLAMA_BIN:-/Applications/Ollama.app/Contents/Resources/ollama}
 STATE=${GUARD_STATE:-$HOME/.local/share/vmh000-xcpng}
 MARK=$STATE/agent-llm-failclosed     # exists from a fail-closed stop until the model is verified again
 PIN=$STATE/agent-llm-model.json      # the pinned model digest (set-model.sh / model-digest.py record)
+# The log sweep's shadow judge (a decision model, 2026-12-08), pinned in its own file so set-model.sh, which rewrites PIN,
+# never drops it. Optional: checked only when the file exists. A replaced judge could call every line routine, so it is
+# held to the same rule as the agent's model.
+JUDGE_PIN=$STATE/agent-llm-judge.json
 MODELS=${OLLAMA_MODELS:-$HOME/.ollama-agent/models}
 here=${0:A:h}
 log() { print -r -- "$(date '+%Y-%m-%dT%H:%M:%S') ollama-guarded: $*"; }
@@ -81,10 +85,17 @@ while True:
 mkdir -p $STATE
 if [[ -e $MARK ]]; then
   log "a fail-closed stop happened ($(<$MARK)); checking the agent model's files against the pinned digest before serving"
-  if out=$(/usr/bin/python3 -I $here/model-digest.py verify $MODELS $PIN 2>&1); then
+  # The agent's model first, then (when pinned) the shadow judge: both must match before Ollama serves again.
+  vok=1
+  out=$(/usr/bin/python3 -I $here/model-digest.py verify $MODELS $PIN 2>&1) || vok=0
+  if (( vok )) && [[ -e $JUDGE_PIN ]]; then
+    if jout=$(/usr/bin/python3 -I $here/model-digest.py verify $MODELS $JUDGE_PIN 2>&1); then out="$out; judge: $jout"
+    else vok=0; out="judge model: $jout"; fi
+  fi
+  if (( vok )); then
     log "model verified: $out"; \rm -f -- $MARK
   else
-    log "REFUSING TO START: model check failed after a fail-closed stop: $out (inspect $MODELS; once the store is known good again, re-pin it by hand with: python3 -I $here/model-digest.py record $MODELS <model> $PIN; the next start then verifies and clears $MARK)"
+    log "REFUSING TO START: model check failed after a fail-closed stop: $out (inspect $MODELS; once the store is known good again, re-pin it by hand with: python3 -I $here/model-digest.py record $MODELS <model> $PIN (the judge: <judge-model> $JUDGE_PIN); the next start then verifies and clears $MARK)"
     exit 1
   fi
 fi

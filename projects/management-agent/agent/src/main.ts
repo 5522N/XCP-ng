@@ -28,7 +28,7 @@
 //     /api/conversations/<name>/stream (event stream).
 //   Bearer token only (a console session is refused): POST /mcp, the MCP endpoint for Claude Code (mcp.ts; no approve).
 // Conversation names: lower-case letters, digits and dashes. "ops" is the root conversation.
-import { readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -62,6 +62,27 @@ const envInt = (k: string, d: number, lo: number, hi: number) => {
 };
 const MODEL_CONTEXT = envInt("MODEL_CONTEXT", 65536, 4096, 1_048_576);
 const MODEL_MAX_TOKENS = envInt("MODEL_MAX_TOKENS", 8192, 256, Math.min(65536, MODEL_CONTEXT - 1));
+// The log sweep's SHADOW judge (owner's request 2026-12-08): AGENT_LOGSWEEP_JUDGE=<decision model> with
+// AGENT_LOGSWEEP_JUDGE_MODE=shadow in model.conf. It is asked after the main judge and never decides (logsweep.ts
+// withClefShadow). "shadow" is the only mode built; anything else but "off" stops the agent at start, so a typo cannot
+// quietly turn it into something else. Off when either key is empty.
+const SHADOW_JUDGE_MODEL = (() => {
+	const model = env("LOGSWEEP_JUDGE", "").trim(), mode = env("LOGSWEEP_JUDGE_MODE", "off").trim() || "off";
+	if (!model || mode === "off") return undefined;
+	if (mode !== "shadow") throw new Error(`LOGSWEEP_JUDGE_MODE must be "shadow" or "off" (model.conf AGENT_LOGSWEEP_JUDGE_MODE): "${mode}"`);
+	if (!/^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9._-]+)?(:[A-Za-z0-9._-]+)?$/.test(model) || model === MODEL_ID)
+		throw new Error(`LOGSWEEP_JUDGE must be an Ollama model name other than the main model (model.conf AGENT_LOGSWEEP_JUDGE): "${model}"`);
+	return model;
+})();
+/** The shadow judge's record: one JSON line per compared verdict, in the agent's volume, for the owner's comparison.
+ *  It holds guest log text (cut to 200 characters): data, never instructions. Kept under ~5 MiB: the file is moved to
+ *  .1 (replacing the older one) once it passes that. */
+const SHADOW_FILE = "/data/logsweep-shadow.jsonl";
+const recordShadow = (recs: { [k: string]: unknown }[]) => {
+	if ((statSync(SHADOW_FILE, { throwIfNoEntry: false })?.size ?? 0) > 5 * 1024 * 1024) renameSync(SHADOW_FILE, `${SHADOW_FILE}.1`);
+	const at = new Date().toISOString();
+	appendFileSync(SHADOW_FILE, recs.map((r) => JSON.stringify({ at, ...r })).join("\n") + "\n", { mode: 0o600 });
+};
 // The PLAN.md phase this build implements, reported by both status routes (the MCP/CLI `status` tool and
 // GET /api/status) and by the start-up log line. One constant so they cannot drift apart again: the routes said
 // 6 and 7, and the start-up line 7, while phase 8 ran.
@@ -122,8 +143,10 @@ registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: 
 const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, ollamaToken: LLM_TOKEN, modelId: MODEL_ID, logAlerts: env("LOGSWEEP_ALERTS", "0") === "1", logWinAlerts: env("LOGSWEEP_WIN_ALERTS", "0") === "1",
 	// Phase 9: inventory findings as alerts only when the owner set AGENT_INVENTORY_ALERTS=1 in model.conf (observe mode by default).
 	inventoryAlerts: env("INVENTORY_ALERTS", "0") === "1", log: (m: string) => log(m), dbFile: DB,
+	...(SHADOW_JUDGE_MODEL ? { shadowJudge: { model: SHADOW_JUDGE_MODEL, record: recordShadow } } : {}),
 	statSize: (f) => { try { return statSync(f).size; } catch { return undefined; } } }, (m) => log(m));
 registry.install(Duties.extension);
+log(SHADOW_JUDGE_MODEL ? `log sweep: shadow judge ${SHADOW_JUDGE_MODEL} on (asked after ${MODEL_ID}, never deciding; record ${SHADOW_FILE})` : "log sweep: no shadow judge");
 // Phase 7: sandbox_list and sandbox_exec (pi-env over SSH through agent-gw; sandbox.ts).
 registry.install(createSandboxTools({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(m), ownerOfConversation));
 const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: INSTRUCTIONS, maxTurns: 12 } as const;

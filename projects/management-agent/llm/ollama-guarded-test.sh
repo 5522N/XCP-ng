@@ -53,6 +53,21 @@ print -r -- "{\"config\":{\"digest\":\"sha256:$h\"},\"layers\":[{\"digest\":\"sh
 p=$(freeport); out=$(run $p); rc=$?
 [[ $out == *"model verified"* && ! -e $scratch/state/agent-llm-failclosed && $out == *"could connect"* ]] && ok "an intact pinned model is verified, the marker cleared, then the pf probe runs" || bad "intact model: rc $rc, $out"
 
+# 5b. The log sweep's shadow judge pinned in its own file (2026-12-08): intact = both verified; changed = refused.
+jb=$scratch/models/blobs/y; print -n judge-weights > $jb
+jh=$(/usr/bin/shasum -a 256 $jb | /usr/bin/awk '{ print $1 }'); \mv -f $jb $scratch/models/blobs/sha256-$jh
+mkdir -p $scratch/models/manifests/registry.ollama.ai/library/j
+print -r -- "{\"config\":{\"digest\":\"sha256:$jh\"},\"layers\":[{\"digest\":\"sha256:$jh\"}]}" > $scratch/models/manifests/registry.ollama.ai/library/j/t
+/usr/bin/python3 -I $here/model-digest.py record $scratch/models j:t $scratch/state/agent-llm-judge.json >/dev/null
+print -r -- "test stop" > $scratch/state/agent-llm-failclosed
+p=$(freeport); out=$(run $p); rc=$?
+[[ $out == *"model verified"*"judge: j:t"* && ! -e $scratch/state/agent-llm-failclosed ]] && ok "with a pinned shadow judge, both models are verified before serving" || bad "judge intact: rc $rc, $out"
+print -r -- "{\"config\":{\"digest\":\"sha256:$jh\"},\"layers\":[]}" > $scratch/models/manifests/registry.ollama.ai/library/j/t
+print -r -- "test stop" > $scratch/state/agent-llm-failclosed
+p=$(freeport); out=$(run $p); rc=$?
+[[ $rc == 1 && $out == *"REFUSING TO START"*"judge model: j:t: manifest CHANGED"* && -e $scratch/state/agent-llm-failclosed ]] && ok "a shadow judge changed since it was pinned is refused, though the agent's model is intact" || bad "judge changed: rc $rc, $out"
+\rm -f $scratch/state/agent-llm-judge.json $scratch/state/agent-llm-failclosed
+
 # 6. The watchdog itself: against an accepting port it writes the marker and stops the watched pid at once.
 probe=$(/usr/bin/awk "/^PROBE='\$/{f=1;next} f&&/^'\$/{exit} f" $G)
 p=$(freeport)

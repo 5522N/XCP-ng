@@ -12,7 +12,7 @@ cd ${0:A:h}
 source ../../xcpng-migration/scripts/site.sh || exit 1   # this site's addresses (site.conf), for compose.yaml
 export SITE_HOST_NAME SITE_DOM0 SITE_XO SITE_AGW SITE_LAN_PREFIX SITE_SBX_PREFIX
 source ./model.sh || exit 1   # the LLM to use (model.conf, or model.conf.example on a fresh clone; set-model.sh)
-export AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS AGENT_LOGSWEEP_WIN_ALERTS AGENT_INVENTORY_ALERTS
+export AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS AGENT_LOGSWEEP_WIN_ALERTS AGENT_LOGSWEEP_JUDGE AGENT_LOGSWEEP_JUDGE_MODE AGENT_INVENTORY_ALERTS
 print "up.sh: model $AGENT_MODEL (context $AGENT_MODEL_CONTEXT) from ${AGENT_MODEL_CONF_FILE:t}"
 source ../../xcpng-migration/scripts/secrets.sh
 # n7 (review): a missing token is named, with how to create it (AGENT_LLM_TOKEN is new since F23).

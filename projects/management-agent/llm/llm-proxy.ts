@@ -41,11 +41,14 @@ export const LISTEN = { host: "127.0.0.1", port: 11435 };
  *  that install-llm-isolation.sh writes). */
 export const UPSTREAM = { host: "127.0.0.1", port: 11436 };
 /** The calls passed on for the AGENT token: exactly what the agent makes (pi-ai's OpenAI-completions client, the log
- *  sweep's judge, the duty that checks the model list). Matched on the path without its query string; else 403. */
+ *  sweep's judge, the duty that checks the model list, and since 2026-12-08 the log sweep's SHADOW judge: a decision
+ *  model such as clef-flash, which Ollama serves only at /v1/systemone; it answers typed questions with probabilities and
+ *  cannot create, pull or delete anything). Matched on the path without its query string; else 403. */
 export const AGENT_ALLOWED: ReadonlyArray<{ method: string; path: string }> = [
 	{ method: "POST", path: "/v1/chat/completions" },
 	{ method: "GET", path: "/v1/models" },
 	{ method: "POST", path: "/api/chat" },
+	{ method: "POST", path: "/v1/systemone" },
 ];
 /** The largest request body passed on (a whole conversation in a 65k-token context is well under 1 MiB of JSON). */
 export const MAX_BODY = 16 * 1024 * 1024;
@@ -171,6 +174,11 @@ async function selftest(): Promise<boolean> {
 		check("the model list passes with the agent token", (await call("GET", "/v1/models", `Bearer ${token}`)).status === 200);
 		const chat = await call("POST", "/api/chat", `Bearer ${token}`, '{"model":"m"}');
 		check("a streamed /api/chat answer comes back whole (both chunks)", chat.status === 200 && chat.text === '{"part":1}\n{"part":2,"done":true}\n', JSON.stringify(chat.text));
+		const so = await call("POST", "/v1/systemone", `Bearer ${token}`, '{"model":"clef","state":"s","questions":{}}');
+		check("the decision endpoint /v1/systemone passes with the agent token (the log sweep's shadow judge), body unchanged",
+			so.status === 200 && seen[seen.length - 1]?.url === "/v1/systemone" && seen[seen.length - 1]?.body === '{"model":"clef","state":"s","questions":{}}');
+		const soGet = await call("GET", "/v1/systemone", `Bearer ${token}`);
+		check("only POST /v1/systemone is allowed (GET is 403)", soGet.status === 403);
 		const n0 = seen.length;
 		const adm = await Promise.all([["GET", "/api/tags"], ["POST", "/api/show"], ["POST", "/api/pull"], ["DELETE", "/api/delete"]].map(([m, p]) => call(m, p, `Bearer ${admin}`, m === "GET" ? undefined : "{}").then((r) => r.status)));
 		check("the ADMIN token passes model management (tags, show, pull, delete), each logged, the token never", adm.every((c) => c === 200) && seen.length === n0 + 4 && !seen.slice(n0).some((x) => "authorization" in x.headers)
