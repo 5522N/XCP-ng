@@ -304,3 +304,73 @@ export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev)
 	findings.sort((a, b) => RANK[b.level] - RANK[a.level]);
 	return { findings, prev: { hot, seenLog }, newLog };
 }
+
+// ---------------------------------------------------------------------------------------------------
+// Decisions for A1 (overheat: clean guest shutdown), A1b (power-button escalation) and A2 (hung host: NMI, then forced
+// restart). All pure: no clock is read (the caller passes nowMs), nothing is sent. The broker loop (Task 5) acts on
+// the answer and persists the state; observe mode only records what would have happened.
+// ---------------------------------------------------------------------------------------------------
+
+/** One round of reachability probes. keep = at least one keep-running VM answers; power/post are the iLO's words. */
+export type Probes = { dom0: boolean; xapi: boolean; xo: boolean; keep: boolean; router: boolean; ilo: boolean; power: string; post: string };
+/** What the actions have done so far; persisted by the caller so a broker restart resumes in the right phase. */
+export type HwState = {
+	silentSince: string | null;
+	a1: null | { at: string; stopped: string[]; phase: "shutting" | "down" | "powerbutton" };
+	a2: null | { phase: "nmi-sent" | "forced" | "booting" | "starting" | "done" | "failed"; at: string; running: string[] };
+	lastResetAt: string | null;
+	breaker: boolean;
+	observedTicks: { overheat: number; hung: number };
+	wouldAct: { at: string; scope: string; what: string }[];
+};
+
+/**
+ * A1 and A1b. `lock` is the ops lock record (null when none is held): only kind "maintenance" stops the action; an
+ * ordinary job lock is never waited for (a hot host cannot queue behind a job).
+ *
+ * pctOfCritical CONTRACT (ruling 1): the caller passes the LOWER of the last two readings' highest sensor-to-critical
+ * ratio (0..1+, see pctOfCritical(Readings)), so this one number already encodes "on two consecutive readings".
+ * Do not pass a single reading's value.
+ *
+ * Answers: "shutdown" (guests still up and a temp:* finding is critical; the caller stops only the guests that still
+ * run, so repeating it is harmless), "powerbutton" (guests are down and the ratio reached cfg.pct.powerbutton; once
+ * only: after phase "powerbutton" is recorded the answer is "none", so the monitor stops), "refuse-maintenance" (a
+ * trigger holds but the owner has the host in maintenance), else "none".
+ */
+export function decideOverheat(findings: Finding[], st: HwState, cfg: HwConfig, lock: { kind?: string } | null, guestsDown: boolean, pctOfCritical: number): "none" | "shutdown" | "powerbutton" | "refuse-maintenance" {
+	const critical = findings.some((f) => f.key.startsWith("temp:") && f.level === "critical");
+	const escalate = guestsDown && pctOfCritical >= cfg.pct.powerbutton / 100;
+	const act = guestsDown ? (escalate && st.a1?.phase !== "powerbutton") : critical;
+	if (!act) return "none";
+	if (lock?.kind === "maintenance") return "refuse-maintenance";
+	return guestsDown ? "powerbutton" : "shutdown";
+}
+
+/**
+ * A2. Returns what to do and the silence clock to store. The clock starts at the first tick on which EVERYTHING is
+ * silent while the Mac's network (router) and the iLO answer, power is On and POST has finished; any answer, a
+ * silent router or iLO, a host that is off or in POST clears it. So a Mac that lost its own network, or an iLO that
+ * cannot be read, can never lead to a reset (Review Focus 2 and 3).
+ * Answers: "clock" (silent, not yet cfg.silentMin), "nmi", "force" (an NMI went out cfg.nmiWaitMin ago and the host
+ * is still silent), "refuse-maintenance", "breaker" (a reset already happened within 24 h: do not reset again, tell
+ * the owner), "none".
+ */
+export function decideHung(p: Probes, st: HwState, cfg: HwConfig, lock: { kind?: string } | null, nowMs: number): { action: "none" | "clock" | "nmi" | "force" | "refuse-maintenance" | "breaker"; silentSince: string | null } {
+	// Not a hang: the monitor cannot see (router or iLO silent), the machine is not running normally, or something answers.
+	if (!p.router || !p.ilo || p.power !== "On" || p.post !== "FinishedPost" || p.dom0 || p.xapi || p.xo || p.keep) return { action: "none", silentSince: null };
+	let since = st.silentSince !== null ? Date.parse(st.silentSince) : NaN;
+	if (Number.isNaN(since)) since = nowMs; // no clock yet (or an unreadable one): it starts now
+	const silentSince = new Date(since).toISOString();
+	if (st.breaker) return { action: "none", silentSince };
+	const waiting = st.a2 !== null && st.a2.phase !== "done" && st.a2.phase !== "failed";
+	if (waiting) {
+		// A reset is under way: only the NMI's grace period can still lead to a step (the forced restart).
+		if (st.a2!.phase !== "nmi-sent" || nowMs - Date.parse(st.a2!.at) < cfg.nmiWaitMin * 60_000) return { action: "none", silentSince };
+		return { action: lock?.kind === "maintenance" ? "refuse-maintenance" : "force", silentSince };
+	}
+	if (nowMs - since < cfg.silentMin * 60_000) return { action: "clock", silentSince };
+	if (lock?.kind === "maintenance") return { action: "refuse-maintenance", silentSince };
+	// Never a second reset inside 24 h: a repeat hang means the cause is not found, and a person must look.
+	if (st.lastResetAt !== null && nowMs - Date.parse(st.lastResetAt) < 24 * 3600_000) return { action: "breaker", silentSince };
+	return { action: "nmi", silentSince };
+}

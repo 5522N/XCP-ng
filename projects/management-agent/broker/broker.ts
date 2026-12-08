@@ -320,7 +320,9 @@ const HEALTH_PLANT = join(STATE_DIR, "health-planted"); // see health(): a test-
 const PATCH_LOCK = join(STATE_DIR, "patch.lock");
 // vms (F18, 2026-12-02): optional, the exact names of the VMs the holder works on (with-ops-lock.sh --vm); the guard's
 // busy check reads it (lockTargets). It is part of the record only: the takeover rule compares the raw text as before.
-type LockInfo = { holder: string; op: string; pid: number; since: string; vms?: string[] };
+// kind (phase 12): "maintenance" when the holder started with with-ops-lock.sh --maintenance (hardware monitor: A1 refuses
+// and A2 waits while the owner works on the host by hand). Absent = an ordinary job lock. Part of the record only.
+type LockInfo = { holder: string; op: string; pid: number; since: string; vms?: string[]; kind?: "maintenance" };
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e.code === "EPERM"; } };
 
 type LockJudgement = { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean; raw?: string | null; ino?: number };
@@ -2051,6 +2053,19 @@ async function selftest(): Promise<number> {
 	check("lock: second holder refused", !lockAcquire("selftest-b", "test", ld, pl).ok);
 	check("lock: status shows the holder", lockStatus(ld, pl).info?.holder === "selftest-a");
 	check("lock: only the holder releases", !lockRelease("selftest-b", ld) && lockRelease("selftest-a", ld));
+	{
+		// kind (phase 12): with-ops-lock.sh --maintenance writes "kind":"maintenance"; lockStatus passes it through, and a
+		// record without it reads as before (a job lock). Scratch directory only: the real ops lock is never touched.
+		const kd = join(dir, "kind.lock");
+		mkdirSync(kd);
+		writeFileSync(join(kd, "owner.json"), JSON.stringify({ holder: "claude-code:1", op: "t4", pid: process.pid, since: "2026-12-08T18:00:00.000Z", kind: "maintenance" }));
+		check("lock: status passes the maintenance kind through", lockStatus(kd, pl, () => "").info?.kind === "maintenance");
+		writeFileSync(join(kd, "owner.json"), JSON.stringify({ holder: "claude-code:1", op: "t4", pid: process.pid, since: "2026-12-08T18:00:00.000Z" }));
+		check("lock: a record without kind has none (a job lock)", lockStatus(kd, pl, () => "").info?.kind === undefined && lockStatus(kd, pl, () => "").held);
+		rmSync(kd, { recursive: true, force: true });
+		const wol = readFileSync(join(PROJECT, "scripts", "with-ops-lock.sh"), "utf8");
+		check("lock: with-ops-lock.sh writes kind for --maintenance (the zsh side cannot be pointed at a scratch state directory)", /--maintenance/.test(wol) && /kind=maintenance/.test(wol) && /"kind":k/.test(wol));
+	}
 	{
 		// E093: a stale-lock takeover must take over only the lock it judged stale. Two parties that both judged it stale
 		// used to remove each other's fresh lock (remove, then create) and both go ahead.

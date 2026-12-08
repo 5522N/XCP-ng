@@ -3,7 +3,7 @@
 # management agent's broker takes for owner-approved plans (projects/management-agent, PHASE5.md), so a Claude
 # Code session and the agent never change the host at the same moment.
 #
-# Usage: with-ops-lock.sh [--vm <name>]... "<what, in a few words>" -- <command> [args...]
+# Usage: with-ops-lock.sh [--vm <name>]... [--maintenance] "<what, in a few words>" -- <command> [args...]
 #   e.g. with-ops-lock.sh --vm <vm> "patch <vm> by hand" -- zsh scripts/patch-linux.sh <vm>
 #
 # --vm <name> (repeatable, F18 2026-12-02): a VM the command works on, by its exact name. The guard (broker
@@ -11,7 +11,11 @@
 # (G2-G4) are not held against them. It no longer looks for VM names in "<what>", so name every VM the command will
 # load heavily (a by-hand sandbox build or reset, a patch run); without --vm no VM is exempt.
 #
-# The lock is the directory ~/.local/share/vmh000-xcpng/ops.lock with owner.json {holder, op, pid, since[, vms]}.
+# --maintenance (phase 12): marks the lock as the owner's hand work on the host ("kind":"maintenance" in owner.json).
+# The hardware monitor's emergency actions (overheat shutdown, hung-host reset) refuse to run while such a lock is held;
+# an ordinary lock never stops them. Use it for work that makes the host look silent or hot on purpose.
+#
+# The lock is the directory ~/.local/share/vmh000-xcpng/ops.lock with owner.json {holder, op, pid, since[, vms][, kind]}.
 # This script holds it under ITS OWN pid for as long as the command runs, then releases it (also on
 # Ctrl-C). The rule, the same as the broker's (broker.ts lockStatus/lockAcquire; keep the two identical):
 #   - a lock WITHOUT a readable owner.json is HELD while the directory is younger than 6 h (its owner is between
@@ -29,11 +33,13 @@
 # Exit: the command's exit code; 75 if the lock is held by someone else (nothing was run); 143/129/130 when a
 # TERM/HUP/INT arrived (the lock is released only after the command has ended).
 set -u
-usage='usage: with-ops-lock.sh [--vm <name>]... "<what>" -- <command...>'
+usage='usage: with-ops-lock.sh [--vm <name>]... [--maintenance] "<what>" -- <command...>'
 # --vm names: the same shape the broker accepts (lockTargets in broker.ts), so a typing mistake is refused here
 # rather than silently exempting nothing.
 vms=()
-while [[ ${1:-} == --vm ]]; do
+kind=                                              # "maintenance" when --maintenance was given
+while [[ ${1:-} == --vm || ${1:-} == --maintenance ]]; do
+  if [[ $1 == --maintenance ]]; then kind=maintenance; shift; continue; fi
   [[ ${2:-} =~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$' ]] || { echo "with-ops-lock.sh: --vm needs a VM name (letters, digits, . _ -)"; exit 2; }
   vms+=($2); shift 2
 done
@@ -109,8 +115,9 @@ mine=$(zstat +inode $L 2>/dev/null)
 # based on an older stale judgement), and a third party may already hold a NEW lock under the same name, which must
 # not be deleted (H06: with-ops-lock.sh removed whatever was there; the broker compares the inode).
 tmpown=$L/.owner.json.tmp-$$-$RANDOM             # the same naming as the broker
-# vms (F18): written only when --vm was given, so a record without it reads exactly as before.
-if ! /usr/bin/python3 -I -c 'import json,sys,datetime; r={"holder":sys.argv[1],"op":sys.argv[2],"pid":int(sys.argv[3]),"since":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}; v=sys.argv[5:]; r.update({"vms":v} if v else {}); json.dump(r, open(sys.argv[4],"w"))' $holder "$op" $$ $tmpown "${vms[@]}" ||
+# vms (F18) and kind (phase 12): written only when --vm / --maintenance was given, so a record without them reads
+# exactly as before. json.dump writes "kind": "maintenance" (with a space), the same JSON the broker parses.
+if ! /usr/bin/python3 -I -c 'import json,sys,datetime; r={"holder":sys.argv[1],"op":sys.argv[2],"pid":int(sys.argv[3]),"since":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")}; k=sys.argv[5]; r.update({"kind":k} if k else {}); v=sys.argv[6:]; r.update({"vms":v} if v else {}); json.dump(r, open(sys.argv[4],"w"))' $holder "$op" $$ $tmpown "$kind" "${vms[@]}" ||
    ! command mv -f $tmpown $L/owner.json; then
   [[ -n $mine && $(zstat +inode $L 2>/dev/null) == $mine ]] && command rm -rf $L
   echo "ops lock: could not write the owner record; nothing was run"; exit 75
