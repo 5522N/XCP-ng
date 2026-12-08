@@ -129,7 +129,10 @@ const OWNER_SHAPE = /^[a-z][a-z0-9-]{0,30}$/;
  *    uuid         when it is a plain uuid
  *    power_state  one of XAPI's four states, else "(other)"
  *    contained    true when the record or its tags say so
- *    vif_locked, net_locked   true only when the broker's record says exactly true (F17's isolation fields)
+ *    vif_locked, net_locked   true only when the broker's record says exactly true (F17's isolation fields); LEFT OUT
+ *                 when the record has no such field (vm_list reads /v1/vms, which carries none: only /v1/sandboxes,
+ *                 behind sandbox_list, does). Reporting them as false there told triage that locked sandboxes were
+ *                 unlocked (2026-12-07); now guest_fields says where to read them instead.
  *  Nothing else: no guest-reported fields, address, network or subnet names, host key, description, sizes or free tags.
  *  Pure; exported for tests and for sandbox_list (sandbox.ts). */
 const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -143,10 +146,14 @@ export function foreignSandbox(v: any): any {
 		...(typeof v?.uuid === "string" && UUID_SHAPE.test(v.uuid) ? { uuid: v.uuid } : {}),
 		power_state: POWER_STATES.has(v?.power_state) ? v.power_state : "(other)",
 		contained: v?.contained === true || tags.includes("contained"),
-		vif_locked: v?.vif_locked === true,
-		net_locked: v?.net_locked === true,
+		// Present in the record (sandbox_list) -> a boolean, true only for exactly true (anything odd counts as not locked);
+		// absent (vm_list) -> left out, so no reader takes "unknown here" for "not locked".
+		...(v?.vif_locked !== undefined ? { vif_locked: v.vif_locked === true } : {}),
+		...(v?.net_locked !== undefined ? { net_locked: v.net_locked === true } : {}),
 		sandbox: true,
-		guest_fields: "withheld: another owner's sandbox (only its name, owner, state and isolation flags are shown)",
+		guest_fields: v?.vif_locked !== undefined || v?.net_locked !== undefined
+			? "withheld: another owner's sandbox (only its name, owner, state and isolation flags are shown)"
+			: "withheld: another owner's sandbox (only its name, owner and state are shown; its isolation flags vif_locked and net_locked are not in this view: read them with sandbox_list)",
 	};
 }
 /** vm_list's answer for conversation `me` (pure; exported for tests). A list that is not an array is passed on as it is

@@ -415,6 +415,11 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const fromTag = foreignSandbox({ name: "sbx-bob", tags: ["sandbox", "owner:bob"], power_state: "Running" });
 	const plansSrc = (await import("node:fs")).readFileSync(new URL("../../broker/plans.ts", import.meta.url), "utf8");
 	const ALLOWED = ["name", "owner", "uuid", "power_state", "contained", "vif_locked", "net_locked", "sandbox", "guest_fields"];
+	// 2026-12-08: a record WITHOUT the isolation fields (vm_list's /v1/vms) must not report them as false.
+	check("foreignSandbox: no vif_locked/net_locked in the record -> left out (not false), and the note points to sandbox_list",
+		!("vif_locked" in fromTag) && !("net_locked" in fromTag) && /not in this view: read them with sandbox_list/.test(fromTag.guest_fields), JSON.stringify(fromTag));
+	check("foreignSandbox: with the fields present (sandbox_list) they are booleans, true only for exactly true",
+		good.vif_locked === true && good.net_locked === true && odd.vif_locked === false && odd.net_locked === false && /isolation flags are shown/.test(good.guest_fields));
 	check("F16 seam: a foreign sandbox is an ALLOWLIST: odd name/owner/state withheld, flags only when exactly true, no host key, network, subnet, net_open, sizes, tags or guest fields",
 		/withheld/.test(odd.name) && odd.owner === "(withheld)" && odd.power_state === "(other)" && odd.contained === true && odd.vif_locked === false && odd.net_locked === false && !("uuid" in odd)
 		&& Object.keys(odd).every((k) => ALLOWED.includes(k)) && Object.keys(good).every((k) => ALLOWED.includes(k))
