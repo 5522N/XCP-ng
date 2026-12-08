@@ -234,6 +234,26 @@ export const MOCK_MISC = {
 	srs: [{ name: "Local storage", uuid: "sr-0001", type: "lvm", size_gib: 3576, allocated_gib: 2410, physical_used_gib: 1980, physical_used_pct: 55.4 }],
 	health: { failures: 0, checked_at: iso(0.1), checks: [["PASS", "xo api", "answers in 120 ms"], ["PASS", "storage", "55 % used"], ["PASS", "raid", "logical drive OK"], ["PASS", "dom0 memory", "4.1 GiB free"], ["PASS", "backups", "last run succeeded"], ["INFO", "uptime", "23 d"]].map(([result, check, detail]) => ({ result, check, detail })) },
 	lock: { held: false },
+	// Phase 12: GET /v1/hardware as the broker serves it (hardware.ts status()). Placeholder values only. The controller reads
+	// 45 C against its fixed 80 C limit (56.25 %); Fan 6 reads nothing (missing) and Fan 7 is a known-missing bay.
+	hardware: {
+		running: true, enabled: true, config_error: null,
+		config: { enabled: true, overheat: "observe", hung: "observe", ctrl: { watch: 65, alert: 75, critical: 80 }, pct: { watch: 75, alert: 85, critical: 90, powerbutton: 95 } },
+		scopes: { overheat: { mode: "observe", observedTicks: 2880, observedHours: 24 }, hung: { mode: "act", observedTicks: 5760, observedHours: 48 } },
+		readings: {
+			at: iso(0.01), power: { state: "On", post: "FinishedPost", health: "OK" },
+			psus: [{ name: "PSU 1", present: true, health: "OK" }, { name: "PSU 2", present: true, health: "OK" }],
+			sensors: [["01-Inlet Ambient", 22, 42], ["02-CPU 1", 51, 70], ["04-P1 DIMM 1-3", 38, 87], ["07-PS 1 Inlet", 31, 100], ["12-HD Max", 40, 60], ["13-Chipset", 55, 105], ["14-Offline", null, 80]].map(([name, c, critical]) => ({ name, c, critical })),
+			fans: [["Fan 1", 32, "OK"], ["Fan 2", 32, "OK"], ["Fan 3", 33, "OK"], ["Fan 4", 33, "OK"], ["Fan 5", 31, "OK"], ["Fan 6", null, "OK"]].map(([name, pct, health]) => ({ name, pct, health })),
+			ctrl: { slot: 1, status: "OK", tempC: 45, firmware: "7.00", arrays: [{ name: "array A", status: "OK" }], disks: [["1I:1:1", "OK"], ["1I:1:2", "OK"], ["1I:1:3", "OK"], ["1I:1:4", "Failed"]].map(([bay, status]) => ({ bay, status })) },
+			iml: Array.from({ length: 7 }, (_, i) => ({ id: String(i + 1), created: iso(60 - i * 8), severity: i === 6 ? "Warning" : "OK", message: i === 6 ? "Fixture warning <b>not markup</b> " + "x".repeat(400) : `Fixture IML entry ${i + 1}`, updated: iso(60 - i * 8), number: i + 1, event: null })),
+			iel: [], xen: [], stale: [],
+		},
+		findings: [{ key: "fan-missing:Fan 7", level: "info", text: "Fan 7 is still missing (known since the first reading)" }],
+		baseline: { fansMissing: ["Fan 7"], psus: { "PSU 1": "OK", "PSU 2": "OK" }, health: "OK", firmware: "7.00", ctrlSlot: 1 },
+		a1: null, a2: null, lastResetAt: iso(24 * 9), breaker: false, silentSince: null, wouldAct: [{ at: iso(30), scope: "overheat", what: "would stop guests" }],
+		stale: [], pending: [], vm_names: {}, last_tick: iso(0.01), last_complete_tick: iso(0.01), state_lost: false,
+	},
 	"patch-status": { schedule: "second Tuesday, 03:30", launch_agent_loaded: true, patch_run_in_progress: false, latest_log: "logs/patch-2026-11.log", latest_log_summary: ["=== 2026-11-10 03:30 start", "ok: 21 VMs", "failed: dev-01, mail-01", "=== 2026-11-10 04:41 result {\"failed\":[\"dev-01\",\"mail-01\"]}"], next_run_day: "2026-12-09T03:30:00", overdue: false, last_month_done: "2026-11" },
 	backups: { jobs: [{ kind: "vm", name: "nightly-vms", mode: "delta" }, { kind: "metadata", name: "pool-metadata", mode: null }], recent_runs: [{ status: "success", job: "nightly-vms", started: iso(20), minutes: 41 }, { status: "success", job: "pool-metadata", started: iso(21), minutes: 1 }, { status: "failure", job: "nightly-vms", started: iso(44), minutes: 12 }] },
 	log: { file: "LOG.md", entries: LOG.slice().reverse() },
@@ -257,3 +277,14 @@ export const MOCK_TRANSCRIPT = [
 	// that markdown is rendered from escaped text only (it must appear as text, never as an element).
 	{ id: 7, kind: "pi.compaction", role: "user", text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\n## Goal\n- Patch **db-01** and check `web-02`\n\n## Progress\n### Done\n- [x] Rebooted db-01 (approved with Touch ID)\n- [ ] Re-read the inventory\n\n> waiting for the 6-hourly collection\n\n<img src=x onerror=alert(1)>\n</summary>" },
 ];
+
+/** The critical variant of the hardware fixture: the controller at 82 C (past its 80 C limit), an overheat action under way
+ *  and a critical finding, so the console shows its alert style. */
+export function mockHardwareCritical() {
+	const h = structuredClone(MOCK_MISC.hardware);
+	h.readings.ctrl.tempC = 82;
+	h.findings = [{ key: "temp:ctrl", level: "critical", text: "RAID controller at 82 C (limits 65/75/80 C)" }, ...h.findings];
+	h.a1 = { at: iso(0.05), stopped: ["vm-uuid-0001"], phase: "shutting" };
+	h.vm_names = { "vm-uuid-0001": "web-01" };
+	return h;
+}

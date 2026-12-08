@@ -5,7 +5,7 @@
 // mockApi(path, opts) → Promise<{ status, body }>. Conversation messages are pushed to subscribers registered with
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
-import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm } from "./fixtures.js";
+import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical } from "./fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
@@ -29,6 +29,8 @@ let nextId = 100;
 
 const json = (body, status = 200) => Promise.resolve({ status, body: structuredClone(body) });
 const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
+/** "ok" or "critical": which hardware fixture GET /api/view/hardware serves (the ui-test flips it). */
+export const hwVariant = { v: "ok" };
 const refresh = { runningUntil: 0, last: new Map() };
 
 export async function mockApi(path, opts = {}) {
@@ -50,6 +52,7 @@ export async function mockApi(path, opts = {}) {
 			case "vms": return json(MOCK_VMS);
 			case "inventory": return json({ ...MOCK_INVENTORY, running: Date.now() < refresh.runningUntil });
 			case "networks": return json(MOCK_NETWORKS);
+			case "hardware": return json(hwVariant.v === "critical" ? mockHardwareCritical() : MOCK_MISC.hardware);
 			case "vm": { const v = mockVm(name); return v ? json(v) : json({ error: `no VM called ${name}` }, 404); }
 			case "vm-inventory": { const e = MOCK_INVENTORY.vms.find((x) => x.vm === name); return e ? json(e) : json({ error: `no VM called ${name}` }, 404); }
 			case "vm-stats": { const s = mockStats(name); return s ? json(s) : json({ error: `no VM called ${name}` }, 404); }

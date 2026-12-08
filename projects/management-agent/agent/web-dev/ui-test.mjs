@@ -278,6 +278,20 @@ await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "first
 check("a new conversation appears in the rail after its first message", (await ev(`[...document.querySelectorAll("#conv-list button")].some((b) => b.textContent.startsWith("mock-new"))`)) === true);
 await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("ops")).click(), true`); await wait(400);
 
+// Phase 12: the hardware section of the host tab (GET /v1/hardware through the "hardware" view verb).
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(900);
+check("hardware: the section renders on the host tab", (await ev(`!!document.querySelector("#tab-host #hw")`)) === true && /hardware/.test(await ev(`document.querySelector("#tab-host").textContent`)));
+check("hardware: a missing fan is shown as missing (a dead reading and a known-missing bay)", (await ev(`[...document.querySelectorAll("#hw .hw-fan.missing")].map((e) => e.textContent).join("|")`)).split("|").length === 2 && (await ev(`document.querySelectorAll("#hw .hw-fan").length`)) === 7 && /Fan 7.*missing/.test(await ev(`document.querySelector("#hw").textContent`)));
+check("hardware: the controller bar is 45 of 80 C (56.25 % wide)", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "56.25%" && /45 C/.test(await ev(`document.querySelector("#hw .hw-ctrl").textContent`)) && /7\.00/.test(await ev(`document.querySelector("#hw .hw-ctrl").textContent`)));
+check("hardware: the five hottest sensors are bars against their limits, hottest first", (await ev(`document.querySelectorAll("#hw .hw-sensor").length`)) === 5 && (await ev(`document.querySelector("#hw .hw-sensor").textContent`)).includes("02-CPU 1") && !/Offline/.test(await ev(`document.querySelector("#hw").textContent`)));
+check("hardware: scopes show mode and observed hours; the last action is named", /overheat[^|]*observe[^|]*24 h/.test(await ev(`document.querySelector("#hw .hw-scopes").textContent`)) && /hung[^|]*act[^|]*48 h/.test(await ev(`document.querySelector("#hw .hw-scopes").textContent`)) && /no action under way/.test(await ev(`document.querySelector("#hw .hw-last").textContent`)));
+check("hardware: the last five IML entries are text, clipped, and markup stays text", (await ev(`document.querySelectorAll("#hw .hw-iml li").length`)) === 5 && (await ev(`document.querySelectorAll("#hw .hw-iml b, #hw b").length`)) === 0 && (await ev(`Math.max(...[...document.querySelectorAll("#hw .hw-iml li")].map((e) => e.textContent.length))`)) < 260 && /<b>not markup/.test(await ev(`document.querySelector("#hw .hw-iml").textContent`)));
+check("hardware: an all-clear fixture has no alert style", (await ev(`document.querySelector("#hw").classList.contains("hw-alert")`)) === false);
+await ev(`(window.__mock.hwVariant.v = "critical", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(500);
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(900);
+check("hardware: a critical fixture shows the alert style, a hot controller bar and the action", (await ev(`document.querySelector("#hw").classList.contains("hw-alert")`)) === true && (await ev(`document.querySelector("#hw .hw-ctrl-bar").classList.contains("hot")`)) === true && /critical/.test(await ev(`document.querySelector("#hw .hw-findings").textContent`)) && /web-01/.test(await ev(`document.querySelector("#hw .hw-last").textContent`)));
+await ev(`(window.__mock.hwVariant.v = "ok", true)`);
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================
@@ -302,6 +316,8 @@ check("served: a 3D card unfurls", (await ev(`document.querySelector("#s3-card:n
 await key("Escape");
 for (const k of ["h", "b", "l", "w", "f"]) { await key(k); await wait(500); }
 check("served: host, backups, log and watch tabs render", (await ev(`["host","backups","log","watch"].every((t) => document.querySelector("#tab-" + t).textContent.length > 40)`)) === true);
+await key("h"); await wait(700);
+check("served: the hardware section renders with its controller bar under the CSP", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "56.25%" && (await ev(`document.querySelectorAll("#hw .hw-fan").length`)) === 7);
 check("served under the production CSP (3D tab included): no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));
 // Sensitivity: a deliberate inline style attribute must be reported, or the check above proves nothing.
 await ev(`(document.body.setAttribute("style", "outline: 1px solid red"), true)`); await wait(400);

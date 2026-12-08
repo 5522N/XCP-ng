@@ -362,3 +362,12 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .vm-chip .pstate::before { margin-right: 0; }
 .vm-chip .mh { margin-left: 0; }
 @container panel (max-width: 560px) { .net-table thead th:nth-child(2), .net-table td.net-if { display: none; } }
+
+/* ---- phase 12: hardware section of the host tab (panels.js renderHardware) ---- */
+.hw { display: grid; gap: var(--sp-3); padding: var(--sp-3); border: var(--rule); border-radius: var(--r-md); }
+.hw.hw-alert { border-color: var(--error); border-left: 3px solid var(--error); }
+.hw-block, .hw-scopes, .hw-arrays, .hw-disks { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-3); font-family: var(--font-mono); font-size: 12px; }
+.hw-fan.missing, .hw-fan.bad, .hw-item.bad { color: var(--error); }
+.hw-sensors { display: grid; gap: var(--sp-2); }
+.hw-iml { margin: 0; padding-left: 1.2em; display: grid; gap: 2px; font-size: 12px; overflow-wrap: anywhere; }
+.hw-last { overflow-wrap: anywhere; }
