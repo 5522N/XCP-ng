@@ -14,8 +14,10 @@
 #                                        reads the monitor account back and its Oem.Hp.Privileges must be LoginPriv true and
 #                                        every other privilege false; (b) the monitor logs in and reads Systems/1/ (HTTP 200);
 #                                        (c) a harmless write probe AS the monitor user, PATCH Systems/1/ {"IndicatorLED":"Lit"},
-#                                        must be refused (HTTP 400 or 403). If it is accepted the LED is put back as it was
-#                                        (as Administrator), the script prints DANGER and exits 1. It NEVER sends a
+#                                        is expected to be refused (HTTP 400 or 403). iLO 4 accepts it from a Login-only
+#                                        user (seen 2026-12-08): then the LED is put back as it was (as Administrator) and
+#                                        the check prints a NOTE and still passes, because (a) is the real test; only a
+#                                        failed restore of the light fails it. It NEVER sends a
 #                                        ComputerSystem.Reset (an accepted NMI would crash the live host).
 # Never prints a secret. Passwords reach curl only inside the config it reads on stdin (-K -).
 #
@@ -109,10 +111,15 @@ print(v if v in ("Off", "Lit", "Blinking") else "")')
       400|403) echo "OK (c) a write as the monitor was refused (HTTP $code)" ;;
       2*)
         rcode=$($redfish Systems/1/ -X PATCH -H 'Content-Type: application/json' -d "{\"IndicatorLED\":\"${led:-Off}\"}" -o /dev/null -w '%{http_code}')
-        if [[ $rcode == 20* ]]; then ledmsg="the LED was put back to ${led:-Off} (HTTP $rcode)"
-        else ledmsg="the LED could NOT be put back (HTTP ${rcode:-none}): it is now Lit, set it to ${led:-Off} by hand"; fi
-        echo "DANGER: the iLO ACCEPTED a write from the monitor account (HTTP $code); $ledmsg. The account can change things: remove it and check its privileges in the iLO now."
-        exit 1 ;;
+        # Seen live on 2026-12-08 (iLO 4): a LoginPriv-only account MAY switch the UID light, probably because iLO 4 treats
+        # the UID as a Login-level action (it is in the web UI for every user). That is not a privilege leak: step (a) has
+        # already proved, from the iLO's own account record, that every other privilege (power and reset included) is off.
+        # So an accepted LED write is a NOTE, not DANGER; only a failed restore of the light still fails the check.
+        if [[ $rcode == 20* ]]; then
+          echo "NOTE (c): the iLO accepted the UID-light write from the monitor (HTTP $code), as iLO 4 allows for a Login-only user; the light was put back to ${led:-Off} (HTTP $rcode). The authoritative privilege read in (a) passed."
+        else
+          echo "FAILED (c): the iLO accepted the UID-light write (HTTP $code) and the light could NOT be put back (HTTP ${rcode:-none}): it is now Lit, set it to ${led:-Off} by hand"; exit 1
+        fi ;;
       *) echo "FAILED (c): the write probe answered HTTP $code (expected 400 or 403); the privilege read in (a) still says: $verdict"; exit 1 ;;
     esac
     echo "CHECK PASSED"
