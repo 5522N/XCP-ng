@@ -10,8 +10,8 @@
 //    never on a command line, never in a log line. A value with a line break is refused (it would end the config line).
 //  - Text: one line, no site value (addresses, MACs, VM names, host names: replaced by [host] / [vm]), no link, at most
 //    200 characters. The scrub takes the site values as an argument and makes no network call.
-//  - Priority 2 (emergency) adds retry=60 and expire=3600. Emergencies are never rate-limited; non-emergency pushes are
-//    limited to 6 per rolling hour (the excess goes to the Mac, result "limited").
+//  - Priority 2 (emergency) adds retry=60 and expire=3600. Emergencies and sends marked `unlimited` (would-act notices) are
+//    never rate-limited; the other pushes are limited to 6 per rolling hour (the excess goes to the Mac, result "limited").
 //  - End-to-end encryption, exactly as Pushover documents it (https://pushover.net/api#e2ee): with `encrypted=1` the
 //    fields message, title, url and url_title are each encrypted independently: gzip the plaintext, 16 random IV bytes,
 //    AES-256-CBC (PKCS7) with the 256-bit key, HMAC-SHA256 over IV + ciphertext with the SAME key, then base64 of
@@ -111,14 +111,17 @@ export function createPush(o: {
 		return Number.isInteger(status) ? status : 0;
 	}
 
-	async function send(prio: -1 | 0 | 1 | 2, rawTitle: string, rawText: string): Promise<PushResult> {
+	/** `opts.unlimited`: the push bypasses the hourly limit and is not counted in it (the monitor's would-act notices: the owner
+	 *  must see what the monitor WOULD have done). Priority 2 is always unlimited. */
+	async function send(prio: -1 | 0 | 1 | 2, rawTitle: string, rawText: string, opts: { unlimited?: boolean } = {}): Promise<PushResult> {
 		try {
 			const values = o.siteValues(), domains = o.siteDomains?.() ?? [];
 			const text = pushText(rawText, values, domains);
 			// "Host monitor" is neutral: the host's own name is a site value and must not leave the Mac.
 			const title = pushText(rawTitle, values, domains).slice(0, 60) || "Host monitor";
 			const emergency = prio === 2;
-			if (!emergency) {
+			const unlimited = emergency || opts.unlimited === true;
+			if (!unlimited) {
 				const t = now();
 				while (sentAt.length && t - sentAt[0] >= HOUR) sentAt.shift();
 				if (sentAt.length >= MAX_NORMAL_PER_HOUR) return await fallback("rate limit: 6 pushes in an hour", title, text, "limited");
@@ -142,7 +145,7 @@ export function createPush(o: {
 					if (status >= 200 && status < 300) await logOnce("e2e-emergency", "sent unencrypted (emergency); the API refused the encrypted priority-2 push");
 				}
 			} else status = await post(plain);
-			if (status >= 200 && status < 300) { if (!emergency) sentAt.push(now()); return "sent"; }
+			if (status >= 200 && status < 300) { if (!unlimited) sentAt.push(now()); return "sent"; }
 			return await fallback(status ? `Pushover answered HTTP ${status}` : "curl could not reach Pushover", title, text, "mac");
 		} catch (e) {
 			// Anything unexpected (a Keychain read throwing, ...): same fallback, with the error's message only.

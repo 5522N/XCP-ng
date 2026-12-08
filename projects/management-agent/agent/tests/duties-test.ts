@@ -18,7 +18,9 @@ globalThis.fetch = (async (url: string) => {
 	return Object.hasOwn(replies, verb) ? new Response(JSON.stringify(replies[verb]), { status: 200 }) : new Response(JSON.stringify({ error: "not found" }), { status: 404 });
 }) as unknown as typeof fetch;
 // startedAt an hour ago: the agent is not in its first minutes after a start (REVIEW-3), unless a test says otherwise.
-const deps: any = { broker: { url: "http://broker.invalid", token: "t" }, ollamaUrl: "http://llm.invalid/v1", modelId: "m", dbFile: "/nonexistent", statSize: () => undefined, logAlerts: false, log: () => {}, startedAt: Date.now() - 3600_000 };
+const deps: any = { broker: { url: "http://broker.invalid", token: "t" }, ollamaUrl: "http://llm.invalid/v1", modelId: "m", dbFile: "/nonexistent", statSize: () => undefined, logAlerts: false, log: () => {}, startedAt: Date.now() - 3600_000,
+	// The hardware duty's clock: one minute after the 10:00 readings its tests use (a monitor whose last tick is over 10 minutes old is stalled).
+	now: () => Date.parse("2026-12-08T10:01:00Z") };
 
 // F03: the feed-text choke point (every event text and status summary goes through feedText before the commit).
 check("F03: feedText shows controls as visible escapes and makes one line; ordinary text unchanged",
@@ -371,6 +373,27 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const seeded2 = await step(seeded, body([], { a1: { at: "2026-12-01T00:00:00Z", phase: "down", stopped: [] }, wouldAct: [{ at: "2026-12-03T00:00:00Z", scope: "hung", what: "reset" }, { at: "2026-12-08T11:00:00Z", scope: "hung", what: "nmi" }], lastResetAt: "2026-12-02T00:00:00Z" }));
 	check("fix3: a first run with no data does not use up the seeding: old records stay silent, a new would-act is reported",
 		seeded.events.filter((e: any) => e.level === "info").length === 0 && seeded2.events.length === 1 && /nmi/.test(seeded2.events[0].text), JSON.stringify([seeded.events, seeded2.events]));
+}
+// Final review fix 8: a monitor that is running and enabled but has not finished a tick for over 10 minutes is one alert.
+{
+	const hw = DUTIES.hardware;
+	const T = "2026-12-08T10:00:00Z";
+	const body = (extra: any = {}) => ({ hardware: { running: true, enabled: true, last_tick: T, last_complete_tick: T, pending: [], findings: [], wouldAct: [], a1: null, a2: null, breaker: false, ...extra } });
+	let clock = Date.parse("2026-12-08T10:09:00Z");
+	const d2 = { ...deps, now: () => clock };
+	const step = async (prev: any, reply: any) => { replies = reply; return hw.check(prev ? deepFreeze(structuredClone(prev.state)) : null, d2); };
+	const ok0 = await step(null, body());
+	check("stall: a tick finished 9 minutes ago is fine", ok0.ok && ok0.events.length === 0, JSON.stringify(ok0.events));
+	clock = Date.parse("2026-12-08T10:11:00Z");
+	const s1 = await step(ok0, body());
+	check("stall: 11 minutes without a finished tick (running, enabled) is one alert and not ok", !s1.ok && s1.events.length === 1 && s1.events[0].level === "alert" && /tick/.test(s1.events[0].text), JSON.stringify(s1.events));
+	clock = Date.parse("2026-12-08T10:25:00Z");
+	const s2 = await step(s1, body());
+	check("stall: the alert is not repeated as the silence grows", !s2.ok && s2.events.length === 0, JSON.stringify(s2.events));
+	const fresh = await step(s2, body({ last_tick: "2026-12-08T10:24:30Z", last_complete_tick: "2026-12-08T10:24:30Z" }));
+	check("stall: fresh ticks again: one 'recovered' event and ok", fresh.ok && fresh.events.length === 1 && fresh.events[0].level === "recovered", JSON.stringify(fresh.events));
+	const off = await step(null, body({ enabled: false }));
+	check("stall: a monitor switched off (enabled false) is not 'stalled'", off.ok && off.events.length === 0, JSON.stringify(off.events));
 }
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

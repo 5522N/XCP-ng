@@ -337,13 +337,15 @@ export type HwState = {
  * only: after phase "powerbutton" is recorded the answer is "none", so the monitor stops), "refuse-maintenance" (a
  * trigger holds but the owner has the host in maintenance), else "none".
  */
-export function decideOverheat(findings: Finding[], st: HwState, cfg: HwConfig, lock: { kind?: string } | null, guestsDown: boolean, pctOfCritical: number): "none" | "shutdown" | "powerbutton" | "refuse-maintenance" {
+export function decideOverheat(findings: Finding[], st: HwState, cfg: HwConfig, lock: { kind?: string; unreadable?: boolean } | null, guestsDown: boolean, pctOfCritical: number): "none" | "shutdown" | "powerbutton" | "refuse-maintenance" {
 	const critical = findings.some((f) => f.key.startsWith("temp:") && f.level === "critical");
 	// A1b is the escalation AFTER A1 shut the guests: it needs A1's record (st.a1), not merely guests that happen to be down.
 	const escalate = guestsDown && st.a1 !== null && pctOfCritical >= cfg.pct.powerbutton / 100;
 	const act = guestsDown ? (escalate && st.a1!.phase !== "powerbutton") : critical;
 	if (!act) return "none";
-	if (lock?.kind === "maintenance") return "refuse-maintenance";
+	// A lock directory whose record cannot be read is reported as maintenance with unreadable set: it holds back the power
+	// button (A1b) and A2, but never the clean guest shutdown (A1), which only stops guests and is safe to repeat.
+	if (lock?.kind === "maintenance" && !(lock.unreadable && !guestsDown)) return "refuse-maintenance";
 	return guestsDown ? "powerbutton" : "shutdown";
 }
 
@@ -356,7 +358,7 @@ export function decideOverheat(findings: Finding[], st: HwState, cfg: HwConfig, 
  * is still silent), "refuse-maintenance", "breaker" (a reset already happened within 24 h: do not reset again, tell
  * the owner), "none".
  */
-export function decideHung(p: Probes, st: HwState, cfg: HwConfig, lock: { kind?: string } | null, nowMs: number): { action: "none" | "clock" | "nmi" | "force" | "refuse-maintenance" | "breaker"; silentSince: string | null } {
+export function decideHung(p: Probes, st: HwState, cfg: HwConfig, lock: { kind?: string; unreadable?: boolean } | null, nowMs: number): { action: "none" | "clock" | "nmi" | "force" | "refuse-maintenance" | "breaker"; silentSince: string | null } {
 	// Not a hang: the monitor cannot see (router or iLO silent), the machine is not running normally, or something answers.
 	if (!p.router || !p.ilo || p.power !== "On" || p.post !== "FinishedPost" || p.dom0 || p.xapi || p.xo || p.keep) return { action: "none", silentSince: null };
 	const r = hungStep(st, cfg, nowMs);

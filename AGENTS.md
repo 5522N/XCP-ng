@@ -65,9 +65,10 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
   owner sets (`scripts/hardware-ctl.sh mode <overheat|hung> act`). Overheat scope: `PushPowerButton` (A1b), when the
   guests are already down and a sensor stands at 95 % of its critical limit on two readings. Hung scope: an NMI, then
   `ForceRestart` (A2), when the host has been silent for 15 minutes with every listed condition met, no reset has
-  happened in 24 hours and no maintenance lock is held. A human or a coding agent never issues these three; nor does the
-  agent's model. Owner hand work on firmware, BIOS or the array runs under `with-ops-lock.sh --maintenance`, which
-  makes the monitor refuse to act while it is held.
+  happened in 24 hours and no maintenance lock is held. No coding agent, Claude session or model issues these three; the
+  owner may, by hand. Owner hand work on firmware, BIOS or the array runs under `with-ops-lock.sh --maintenance`, which
+  makes the monitor refuse to act while it is held. A maintenance lock lasts only while its holder process runs, so for hand
+  work hold it with a command that outlasts the work, e.g. `with-ops-lock.sh --maintenance "<what>" -- sleep 3h`.
 - Never touch the host's management network, the Xen Orchestra VM's network, or the SD card's storage repository.
 - Test the effect itself (a new boot id, the probe port, the guest's own journal), not an API's reply.
 
@@ -84,7 +85,7 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
 | `sbx/` (the harness command) | `node projects/management-agent/sbx/sbx-test.ts` |
 | `sandbox-profiles.json`, `broker/sbx*.ts` | the broker self-test (it validates the profiles file against agent-gw's allow-list) |
 | `iso-catalogue.json`, `broker/isocatalogue.ts`, `scripts/iso-*.sh` | the broker self-test (it validates the catalogue); `zsh scripts/iso-image.sh <key>` verifies an entry's ISO without touching the host |
-| `broker/hardware*.ts`, `hw-rules.ts`, `ilo.ts`, `push.ts`, `host/hw-read.sh` (hardware monitor) | the broker self-test; `scripts/hardware-ctl.sh` and `scripts/ilo-monitor-account.sh`: `zsh -n` plus a stub run (`HARDWARE_STATE_DIR`, `BROKER_URL`, `BROKER_TOKEN` overrides; never against the live broker) |
+| `broker/hardware*.ts`, `hw-rules.ts`, `ilo.ts`, `push.ts`, `host/hw-read.sh` (hardware monitor) | the broker self-test; `scripts/hardware-ctl.sh` and `scripts/ilo-monitor-account.sh`: `zsh -n` plus a stub run (`HARDWARE_STATE_DIR`, `BROKER_URL`, `BROKER_TOKEN` overrides for hardware-ctl.sh; `ILO_REDFISH_CMD` stub command for ilo-monitor-account.sh; never against the live broker or iLO) |
 | `scripts/agw-rules.bash` (gateway rules, jump keys) | `bash projects/xcpng-migration/scripts/agw-rules-test.sh` |
 | zsh, bash, TypeScript | parse every touched file with the real parser (`zsh -n`, `bash -n`, `module.stripTypeScriptTypes`); `node --check` does not parse TypeScript |
 

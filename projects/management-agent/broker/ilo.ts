@@ -103,8 +103,12 @@ export function createIlo(o: {
 	async function getLogTail(kind: "IML" | "IEL"): Promise<LogEntry[]> {
 		const log = LOGS[kind];
 		const first = await get(log.path);
-		const count = Number(first?.["Members@odata.count"] ?? first?.Total ?? 0);
-		if (!Number.isFinite(count) || count <= 0) return [];
+		// An answer with no count at all is not an empty log: the monitor would read it as "no new entries" for ever.
+		const rawCount = first?.["Members@odata.count"] ?? first?.Total;
+		if (rawCount === undefined || rawCount === null) throw new IloError("parse", `the iLO's ${kind} answer carries no entry count`);
+		const count = Number(rawCount);
+		if (!Number.isFinite(count)) throw new IloError("parse", `the iLO's ${kind} entry count is not a number`);
+		if (count <= 0) return [];
 		const lastPage = Math.max(1, Math.ceil(count / PAGE));
 		const page = async (n: number): Promise<LogEntry[]> => (n === 1 ? parseLogPage(first) : parseLogPage(await get(`${log.path}?page=${n}`)));
 		// The page that holds the newest entries, and its neighbour towards the older ones.

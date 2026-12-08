@@ -9,7 +9,7 @@
 #   ### ssacli-config   `ssacli ctrl slot=<n> show config`  (arrays, logical and physical drives)
 #   ### xl-dmesg        Xen's ring buffer, only lines that mention machine checks or hardware errors
 #
-# Safety: every command runs under `timeout 20` so a hung RAID controller cannot hang the SSH session (a hung
+# Safety: every command runs under `timeout -k 5 20` so a hung RAID controller cannot hang the SSH session (a hung
 # ssacli is itself a finding: the section simply comes out empty or short). The script only reads: no writes, no
 # state change, no controller commands other than `show`. A section that fails prints nothing after its header;
 # the exit status is always 0 so the broker judges by the content, not by this script's status.
@@ -22,7 +22,9 @@ for p in /usr/sbin/ssacli /opt/smartstorageadmin/ssacli/bin/ssacli /opt/hp/hpssa
 done
 
 # run <timeout seconds> <command...>: one command under a time limit; its stderr is dropped (ssacli warns noisily).
-run() { timeout "$@" 2>/dev/null; }
+# `-k 5` sends SIGKILL five seconds after the SIGTERM at the limit: a controller that hangs in uninterruptible I/O ignores
+# SIGTERM, and without -k the session would hang with it. dom0 is CentOS-based with GNU coreutils, whose timeout takes -k.
+run() { timeout -k 5 "$@" 2>/dev/null; }
 
 echo "### ssacli-status"
 STATUS=""

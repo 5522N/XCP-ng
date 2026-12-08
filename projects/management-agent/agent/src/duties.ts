@@ -52,7 +52,8 @@ type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: 
 	shadowJudge?: { model: string; record?: (r: ShadowRecord[]) => void };
 	/** inventory duty (phase 9): findings as alerts (true, AGENT_INVENTORY_ALERTS=1) or Watch-feed info only (observe mode,
 	 *  false, the default). Optional so older callers and tests keep observe mode. */ inventoryAlerts?: boolean;
-	/** when the agent process started (default: when this module was loaded); tests set it (REVIEW-3) */ startedAt?: number };
+	/** when the agent process started (default: when this module was loaded); tests set it (REVIEW-3) */ startedAt?: number;
+	/** the clock the hardware duty judges a stalled monitor by (default Date.now); tests set it */ now?: () => number };
 /** When this module was loaded, i.e. when the agent process started. */
 const AGENT_STARTED = Date.now();
 /** quiet: the duty's events go to the Watch feed only (the broker already notified, e.g. the guard). */
@@ -446,7 +447,13 @@ export const DUTIES: Record<string, Duty> = {
 		async check(prev, d) {
 			const h: any = await brokerGet(d.broker, "hardware");
 			const isObj = !!h && typeof h === "object" && !Array.isArray(h);
-			const broken = !isObj ? ["the hardware monitor returned no data"] : h.running === false ? ["the hardware monitor is not running in the broker"] : [];
+			// A monitor that has stopped ticking while it is running and enabled (a hung loop, a dependency that never returns): its
+			// last finished tick is older than 10 minutes (it ticks every 30 s). One alert, recovered when the ticks are fresh again.
+			// The text carries no minute count, so the alert is not repeated as the silence grows.
+			const lastDone = isObj && typeof h.last_complete_tick === "string" ? Date.parse(h.last_complete_tick) : NaN;
+			const stalled = isObj && h.running !== false && h.enabled !== false && Number.isFinite(lastDone) && (d.now ? d.now() : Date.now()) - lastDone > 10 * MIN;
+			const broken = !isObj ? ["the hardware monitor returned no data"] : h.running === false ? ["the hardware monitor is not running in the broker"]
+				: stalled ? ["the hardware monitor has not completed a tick for over 10 minutes"] : [];
 			// "No data" also covers a monitor whose first tick has not FINISHED (last_complete_tick, set when a tick ends; last_tick
 			// is set when one starts, and a restarted monitor starts with empty findings), so an empty list is never read as "clear".
 			const noTick = isObj && h.running !== false && typeof h.last_complete_tick !== "string";

@@ -350,6 +350,25 @@ function lockJudge(dir: string, patchLock: string, ps: () => string | null): Loc
 	const stale = age > 6 * 3600_000 || (info !== undefined && !alive(info.pid));
 	return { held: !stale || patch_run, info, stale, patch_run, raw, ino: st.ino };
 }
+/** The ops lock as the hardware monitor needs it (phase 12). Not lockJudge's view: that one calls a lock stale after 6 h even
+ *  while its holder lives, which is right for taking a lock over but wrong here: an owner who holds
+ *  `with-ops-lock.sh --maintenance "<what>" -- sleep 86400` with the host in a firmware ISO must not find the monitor resetting it
+ *  after 6 h. So: a record of kind "maintenance" whose pid lives is maintenance WHATEVER its age; a lock directory whose record
+ *  cannot be read (unreadable, no valid pid) is maintenance too, marked `unreadable` so that A1's clean shutdown still goes ahead
+ *  (decideOverheat) while A1b and A2 hold back; anything else falls back to lockStatus (a job lock: kind absent). */
+export function hardwareLock(dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { kind?: string; holder?: string; unreadable?: boolean } | null {
+	let present = true;
+	try { statSync(dir); } catch { present = false; }
+	if (present) {
+		let rec: any = null;
+		try { rec = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8")); } catch {}
+		const valid = rec && typeof rec === "object" && Number.isInteger(rec.pid) && rec.pid > 0;
+		if (!valid) return { kind: "maintenance", holder: "unreadable lock record", unreadable: true };
+		if (rec.kind === "maintenance" && alive(rec.pid)) return { kind: "maintenance", holder: typeof rec.holder === "string" ? rec.holder : undefined };
+	}
+	const l = lockStatus(dir, patchLock, ps);
+	return l.held && l.info ? { kind: l.info.kind, holder: l.info.holder } : null;
+}
 export function lockStatus(dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { held: boolean; info?: LockInfo; stale?: boolean; patch_run?: boolean } {
 	const { raw: _raw, ino: _ino, ...shown } = lockJudge(dir, patchLock, ps);
 	return shown;
@@ -1535,13 +1554,26 @@ function hardwareDeps() {
 			const tmp = `${f}.tmp-${process.pid}`;
 			try { writeFileSync(tmp, JSON.stringify(next, null, 1), { mode: 0o600 }); renameSync(tmp, f); } catch (e) { try { unlinkSync(tmp); } catch {} throw e; }
 		},
+		// The autopilot's switch as it stands (true on, false off, null unreadable): A2 remembers it before switching the autopilot off.
+		autopilotEnabled: () => {
+			try { const j = JSON.parse(readFileSync(join(STATE_DIR, "autopilot.json"), "utf8")); return typeof j?.enabled === "boolean" ? j.enabled : null; } catch { return null; }
+		},
+		// Back on after A2's clean finish (the autopilot re-reads its switch every cycle): the other keys stay, the "off by" notes go.
+		autopilotOn: async (_why: string) => {
+			const f = join(STATE_DIR, "autopilot.json");
+			let cur: Record<string, unknown> = {};
+			try { const j = JSON.parse(readFileSync(f, "utf8")); if (j && typeof j === "object" && !Array.isArray(j)) cur = j; } catch {}
+			delete cur.off_by; delete cur.off_at; delete cur.off_why;
+			const tmp = `${f}.tmp-${process.pid}`;
+			try { writeFileSync(tmp, JSON.stringify({ ...cur, enabled: true }, null, 1), { mode: 0o600 }); renameSync(tmp, f); } catch (e) { try { unlinkSync(tmp); } catch {} throw e; }
+		},
 		// Run fresh (not health()'s 60 s cache and planted test failure): exit 0 and a complete run is a pass.
 		health: async () => {
 			const r = await run("/bin/zsh", [join(SCRIPTS, "host-health.sh")], { timeoutMs: 180_000 });
 			const fails = r.out.split("\n").filter((l) => l.startsWith("FAIL ")).map((l) => l.slice(5, 60));
 			return { pass: r.code === 0 && !r.incomplete, line: fails.length ? `FAIL ${fails.join("; ")}` : r.incomplete ? `host-health.sh ${r.incomplete}` : `exit ${r.code}` };
 		},
-		lock: () => { const l = lockStatus(); return l.held && l.info ? { kind: l.info.kind, holder: l.info.holder } : null; },
+		lock: () => hardwareLock(),
 		// The Pushover sender (push.ts): Keychain PUSHOVER_APP_TOKEN / PUSHOVER_USER_KEY / PUSHOVER_E2E_KEY; any failure falls
 		// back to the Mac's notification centre and one LOG.md line an hour. Site values (addresses, MACs, VM names of the
 		// last vms() read, the host's name) are scrubbed out of every text.
@@ -1552,7 +1584,7 @@ function hardwareDeps() {
 				siteValues: () => [SITE.dom0, SITE.xo, SITE.agw, SITE.lanGw, SITE.ilo, SITE.lanPrefix, SITE.sbxPrefix, SITE.hostName, ...vmNamesForScrub(lastVmNames, Object.keys(keepRunning()))],
 				siteDomains: () => (SITE.domain ? [SITE.domain] : []),
 			});
-			return async (prio: -1 | 0 | 1 | 2, title: string, text: string) => { await sender.send(prio, title, text); };
+			return async (prio: -1 | 0 | 1 | 2, title: string, text: string, opts?: { unlimited?: boolean }) => { await sender.send(prio, title, text, opts); };
 		})(),
 		logmd, changesmd,
 		notify: async (t: string, x: string) => { await notifyMac(t, x); },
@@ -2221,6 +2253,30 @@ async function selftest(): Promise<number> {
 		writeFileSync(join(kd, "owner.json"), JSON.stringify({ holder: "claude-code:1", op: "t4", pid: process.pid, since: "2026-12-08T18:00:00.000Z" }));
 		check("lock: a record without kind has none (a job lock)", lockStatus(kd, pl, () => "").info?.kind === undefined && lockStatus(kd, pl, () => "").held);
 		rmSync(kd, { recursive: true, force: true });
+		// hardwareLock (phase 12): the hardware monitor's view. A maintenance lock lasts while its holder lives, whatever its age.
+		const hd = join(dir, "hw.lock");
+		mkdirSync(hd);
+		const wr = (o: unknown) => writeFileSync(join(hd, "owner.json"), typeof o === "string" ? o : JSON.stringify(o));
+		const rec = (extra: object, pid = process.pid) => ({ holder: "owner:1", op: "array rebuild", pid, since: "2026-12-08T10:00:00.000Z", ...extra });
+		const aged = (h: number) => { const t = new Date(Date.now() - h * 3600_000); utimesSync(hd, t, t); };
+		const gone = spawnSync("/usr/bin/true").pid as number; // a pid that has just ended
+		wr(rec({ kind: "maintenance" })); aged(8);
+		check("hardware lock: lockStatus (the takeover rule) still calls an 8 h old lock stale", lockStatus(hd, pl, () => "").stale === true && !lockStatus(hd, pl, () => "").held);
+		check("hardware lock: a maintenance lock whose holder lives is maintenance whatever its age (8 h)", hardwareLock(hd, pl, () => "")?.kind === "maintenance" && hardwareLock(hd, pl, () => "")?.unreadable !== true);
+		wr(rec({ kind: "maintenance" }, gone));
+		check("hardware lock: a maintenance record whose holder is gone is no lock", hardwareLock(hd, pl, () => "") === null);
+		wr(rec({})); aged(8);
+		check("hardware lock: an old ordinary job lock is stale and does not count (the 6 h rule stays for job locks)", hardwareLock(hd, pl, () => "") === null);
+		aged(0.1);
+		check("hardware lock: a fresh ordinary job lock is reported without a kind", hardwareLock(hd, pl, () => "")?.kind === undefined && hardwareLock(hd, pl, () => "")?.holder === "owner:1");
+		wr("{ half a record");
+		check("hardware lock: a lock directory with an unreadable record is maintenance, marked unreadable (A1 may still shut down)", hardwareLock(hd, pl, () => "")?.kind === "maintenance" && hardwareLock(hd, pl, () => "")?.unreadable === true);
+		wr({ holder: "x", pid: 0 });
+		check("hardware lock: a record without a valid pid is the same", hardwareLock(hd, pl, () => "")?.unreadable === true);
+		rmSync(join(hd, "owner.json"));
+		check("hardware lock: a lock directory with no record yet is the same", hardwareLock(hd, pl, () => "")?.unreadable === true);
+		rmSync(hd, { recursive: true, force: true });
+		check("hardware lock: no lock directory means no lock", hardwareLock(hd, pl, () => "") === null);
 		// The zsh side for real, with HOME pointed at a scratch directory (the script's state dir is ~/.local/share/vmh000-xcpng):
 		// the wrapped command prints the owner record as it exists DURING the run. The real ops lock is never touched.
 		const home = join(dir, "t4-home"), sdir = join(home, ".local", "share", "vmh000-xcpng");

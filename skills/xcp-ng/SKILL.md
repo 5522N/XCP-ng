@@ -309,8 +309,9 @@ holds credentials. Its design is in `PLAN.md` and `PHASE5.md`–`PHASE8.md`, its
 
 ## Hardware monitor (phase 12)
 
-The broker watches the server's own health and may act on it. It reads the iLO (Redfish: temperatures, fans, power,
-array and the IML/IEL logs) and dom0 (`ssacli`, `xl`) every few minutes, applies fixed rules in code (no model decides),
+The broker watches the server's own health and may act on it. It reads the iLO's temperatures and System state every 30 s
+and its power and IML/IEL logs about every 5 min (Redfish); the array, the disks and the controller's own temperature come
+from `ssacli` (and `xl` for Xen errors) on dom0 about every 5 min, not from the iLO. It applies fixed rules in code (no model decides),
 and tells the owner by Pushover. Two scopes, each `observe` or `act`; **both start in observe**, where it only records
 and pushes "WOULD have acted". Only the owner switches a scope to act, after reading what it would have done.
 - **Overheat** (A1, A1b): a temperature at critical on two readings makes it shut the guests down cleanly (sandboxes
@@ -321,7 +322,9 @@ and pushes "WOULD have acted". Only the owner switches a scope to act, after rea
   host hangs again within 24 hours the breaker trips and only the owner resets it.
 - **The maintenance lock:** owner hand work on firmware, BIOS or the array runs under
   `with-ops-lock.sh --maintenance "<what>" -- <command>`; while it is held the monitor refuses to act and pushes instead.
-  A human or a coding agent never issues the three iLO power actions.
+  The lock lasts only while its holder process runs, so for hand work hold it with a command that outlasts the work, e.g.
+  `with-ops-lock.sh --maintenance "<what>" -- sleep 3h`. No coding agent, Claude session or model issues the three iLO power
+  actions (`PushPowerButton`, NMI, `ForceRestart`); the owner may, by hand.
 - **Controls** (Mac only, `zsh $P/scripts/hardware-ctl.sh ...`): `status` | `on` | `off` | `mode <overheat|hung>
   <observe|act>` | `reset [--close-a1] [--close-a2]` (clears the breaker; the hung scope stays in observe until
   `mode hung act`; the flags close the finished overheat or hung-host record) | `test-push`. Every change is logged in

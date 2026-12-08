@@ -295,6 +295,7 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 		JSON.stringify(pages(t305.calls).slice(-2)) === '["11","10"]' && e305.length === 35 && e305[34].id === "305" && t305.calls.every((c) => c.args[c.args.length - 1].includes("/Managers/1/LogServices/IEL/Entries/")), JSON.stringify(pages(t305.calls)));
 	check("ilo: getLogTail with 5 entries makes one request (the count read is page 1) and returns all 5",
 		await (async () => { const m = mk(pager(5)); const e = await m.ilo.getLogTail("IML"); return m.calls.length === 1 && e.length === 5; })());
+	check("ilo: getLogTail with NO count field in the answer is kind parse (a missing count must not read as an empty log)", await kindOf(mk(() => http(200, { Items: [{ Id: "1", Created: "2026-12-08T10:00:00Z", Severity: "OK", Message: "m" }] })).ilo.getLogTail("IML")) === "parse");
 	check("ilo: getLogTail with an empty log gives an empty list", (await mk(pager(0)).ilo.getLogTail("IEL")).length === 0);
 	check("ilo: getLogTail goes through parseLogPage (Updated wins over Created)", await (async () => {
 		const m = mk(() => http(200, { "Members@odata.count": 1, Items: [{ Id: "9", Created: "2020-01-01T00:00:00Z", Oem: { Hp: { Updated: "2026-01-01T00:00:00Z", EventNumber: 7 } }, Severity: "Critical", Message: "x" }] }));
@@ -420,8 +421,10 @@ async function hardwareLoopSelftest(check: Check) {
 			keep: ["keep-a"],
 			resets: [] as { type: string; disk: any }[], resetOk: true,
 			shutdowns: [] as string[], starts: [] as string[], autopilotOff: 0, changes: [] as string[], health: 0, healthPass: true,
-			pushes: [] as { prio: number; title: string; text: string }[], logs: [] as string[], notes: [] as string[],
-			lockVal: null as { kind?: string; holder?: string } | null, imlTail: [] as LogEntry[],
+			pushes: [] as { prio: number; title: string; text: string; unlimited: boolean }[], logs: [] as string[], notes: [] as string[],
+			// apEnabled: the autopilot's switch as the fake keeps it (autopilotOff clears it, autopilotOn sets it); apOn counts the switch-ons.
+			apEnabled: true as boolean | null, apOn: 0,
+			lockVal: null as { kind?: string; holder?: string; unreadable?: boolean } | null, lockThrows: false, imlTail: [] as LogEntry[],
 			refuse: [] as string[], hangUp: [] as string[],
 		};
 	};
@@ -452,10 +455,12 @@ async function hardwareLoopSelftest(check: Check) {
 				if (e.hangUp.includes(uuid)) throw new Error("XO clean_shutdown: no answer within 120 s");
 				const v = e.vms.find((x) => x.uuid === uuid); if (v) v.running = false; return true; },
 			startVm: async (uuid: string) => { e.starts.push(uuid); const v = e.vms.find((x) => x.uuid === uuid); if (v) v.running = true; return true; },
-			autopilotOff: async () => { e.autopilotOff++; },
+			autopilotOff: async () => { e.autopilotOff++; e.apEnabled = false; },
+			autopilotEnabled: () => e.apEnabled,
+			autopilotOn: async () => { e.apOn++; e.apEnabled = true; },
 			health: async () => { e.health++; return { pass: e.healthPass, line: e.healthPass ? "11 PASS" : "FAIL dom0 storage" }; },
-			lock: () => e.lockVal,
-			push: async (prio, title, t) => { e.pushes.push({ prio, title, text: t }); },
+			lock: () => { if (e.lockThrows) throw new Error("lock unreadable"); return e.lockVal; },
+			push: async (prio, title, t, o) => { e.pushes.push({ prio, title, text: t, unlimited: o?.unlimited === true }); },
 			logmd: async (t: string) => { e.logs.push(t); },
 			changesmd: async (what: string) => { e.changes.push(what); },
 			notify: async (_title: string, t: string) => { e.notes.push(t); },
@@ -936,6 +941,120 @@ async function hardwareLoopSelftest(check: Check) {
 			check("loop A1b (ruling 7): the run ended with a failed guest and XO is unreadable -> no power button; one 'could NOT shut' push",
 				e.resets.length === 0 && pushed(e, 2, /could NOT shut/) === 1, JSON.stringify({ r: e.resets.map((r) => r.type), p: e.pushes.filter((p) => p.prio === 2).map((p) => p.text) }));
 		}
+		// ---- final review fixes (2026-12-08): the maintenance lock view, the XO VM by uuid, the state-loss marker, push limits, A2 and the autopilot ----
+		// Item 1: a lock whose record cannot be read counts as maintenance for A2 and A1b, but never stops A1's clean shutdown.
+		{
+			const crit: Finding[] = [{ key: "temp:ctrl", level: "critical", text: "ctrl 82 C" }];
+			const st0: HwState = { silentSince: null, a1: null, a2: null, lastResetAt: null, breaker: false, observedTicks: { overheat: 0, hung: 0 }, wouldAct: [] };
+			const stA1: HwState = { ...st0, a1: { at: "2026-12-08T18:00:00Z", stopped: [], phase: "down" } };
+			const unread = { kind: "maintenance", unreadable: true };
+			check("lock rule: an unreadable lock record does not stop A1's shutdown (guests up)", decideOverheat(crit, st0, DEFAULT_HW_CONFIG, unread, false, 0) === "shutdown");
+			check("lock rule: ... but refuses A1b's power button (guests down)", decideOverheat(crit, stA1, DEFAULT_HW_CONFIG, unread, true, 0.96) === "refuse-maintenance");
+			check("lock rule: a real maintenance lock still refuses A1 and A1b", decideOverheat(crit, st0, DEFAULT_HW_CONFIG, { kind: "maintenance" }, false, 0) === "refuse-maintenance" && decideOverheat(crit, stA1, DEFAULT_HW_CONFIG, { kind: "maintenance" }, true, 0.96) === "refuse-maintenance");
+		}
+		{
+			const e = newEnv({ overheat: "act" }); e.lockVal = { kind: "maintenance", holder: "unreadable lock record", unreadable: true }; const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			check("loop A1: a lock directory with an unreadable record does not stop the clean shutdown", e.shutdowns.length === 4 && e.autopilotOff === 1, JSON.stringify(e.shutdowns));
+			setSlot(e, 96); await step(e, h, 3);
+			check("loop A1b: ... but the power button is refused while the record is unreadable, with one 'during maintenance' push", e.resets.length === 0 && pushed(e, 2, /during maintenance/) === 1, JSON.stringify(e.pushes.map((p) => p.text)));
+		}
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 30);
+			e.lockThrows = true; await step(e, h, 10);
+			check("loop A2: a lock dependency that throws counts as maintenance: no reset, one 'during maintenance' push", e.resets.length === 0 && pushed(e, 2, /during maintenance/) === 1, JSON.stringify({ r: e.resets.length, p: e.pushes.map((p) => p.text) }));
+		}
+		// Item 2: the XO VM is remembered by uuid; guests without an address never make "guests down"
+		{
+			const e = newEnv({ overheat: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			check("loop XO: the XO VM's uuid is remembered in the state once it is identified by address", stateOf(e.dir)?.xoUuid === "u-xo", String(stateOf(e.dir)?.xoUuid));
+			e.vms.find((v) => v.uuid === "u-xo")!.ip = "192.0.2.99"; // XO now reports another address
+			setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			check("loop A1: XO reporting a different address is still never a shutdown target (identified by uuid)", !e.shutdowns.includes("u-xo") && e.shutdowns.length === 4, JSON.stringify(e.shutdowns));
+			const e2 = newEnv({ overheat: "act" }); const h2 = mk(e2);
+			await h2.slowTick(); await step(e2, h2);
+			const h3 = mk(e2); // the broker restarts, and XO reports no address at all
+			e2.vms.find((v) => v.uuid === "u-xo")!.ip = null;
+			await h3.slowTick(); await step(e2, h3); setSlot(e2, 81); await step(e2, h3); setSlot(e2, 82); await step(e2, h3);
+			check("loop A1: after a restart XO with no address is still known by its remembered uuid (not shut down, the others are)", !e2.shutdowns.includes("u-xo") && e2.shutdowns.length === 4, JSON.stringify(e2.shutdowns));
+		}
+		{
+			// XO never identified; two running guests without an address (one of them could be XO): the guests are not "down".
+			const e = newEnv({ overheat: "act" });
+			e.vms = [{ uuid: "u-n1", name: "noaddr-1", ip: null, running: true, tags: [] }, { uuid: "u-n2", name: "noaddr-2", ip: null, running: true, tags: [] }, { uuid: "u-off", name: "off-a", ip: "192.0.2.30", running: false, tags: [] }] as Vm[];
+			const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 2); setSlot(e, 96); await step(e, h, 4);
+			check("loop A1: two running VMs without an address and XO unidentified: nothing is shut down, no 'already down' push, no power button",
+				e.shutdowns.length === 0 && e.resets.length === 0 && pushed(e, 2, /already down/) === 0 && e.pushes.some((p) => p.prio === 2 && /address/i.test(p.text)), JSON.stringify({ s: e.shutdowns, r: e.resets, p: e.pushes.map((p) => p.text) }));
+		}
+		{
+			// XO identified; a running guest with no address is a target (it is not XO) and keeps the guests from being "down".
+			const e = newEnv({ overheat: "act" });
+			e.vms.push({ uuid: "u-noip", name: "noaddr", ip: null, running: true, tags: [] });
+			const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			check("loop A1: with XO identified a running guest that reports no address IS shut down", e.shutdowns.includes("u-noip") && !e.shutdowns.includes("u-xo") && e.shutdowns.length === 5, JSON.stringify(e.shutdowns));
+		}
+		// Item 3: a missing state file after the monitor has run here is a state loss, not a first start
+		{
+			const e = newEnv({ hung: "act" });
+			check("loop: a first start (no state, no marker) is not a state loss", (mk(e).status() as any).state_lost === undefined);
+			const h = mk(e); await h.slowTick(); await step(e, h);
+			rmSync(join(e.dir, "hardware-state.json"));
+			const h2 = mk(e); await h2.settle();
+			const s: any = h2.status();
+			check("loop: a state file that is MISSING after earlier runs takes the state-loss path: breaker on, 24 h guard from now, owner told",
+				s.breaker === true && !!s.state_lost && !!s.last_reset_from_state_loss && s.lastResetAt === s.last_reset_from_state_loss && (e.notes.length + e.logs.filter((l) => /state/i.test(l)).length) >= 1, JSON.stringify({ b: s.breaker, l: s.state_lost, n: e.notes, g: e.logs }));
+			silentHost(e); await h2.slowTick(); await step(e, h2, 45);
+			check("loop: ... and no reset follows however long the host is silent", e.resets.length === 0);
+		}
+		// Item 4: critical findings are emergencies; would-act pushes and nothing else bypass the hourly limit; stale needs two ticks
+		{
+			const e = newEnv({ overheat: "observe" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 2);
+			check("loop: a critical finding is pushed at priority 2 (emergency)", e.pushes.filter((p) => p.prio === 2).length === 1 && e.pushes.filter((p) => p.prio === 1 && /ctrl|controller/i.test(p.text)).length === 1, JSON.stringify(e.pushes.map((p) => [p.prio, p.text])));
+			check("loop: the would-act push (priority 0) bypasses the hourly limit; the alert push does not", e.pushes.filter((p) => p.prio === 0).every((p) => p.unlimited) && e.pushes.filter((p) => p.prio === 0).length === 1 && e.pushes.filter((p) => p.prio === 1).every((p) => !p.unlimited), JSON.stringify(e.pushes));
+		}
+		{
+			const e = newEnv({ overheat: "observe" }); const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			e.iloFail = new IloError("timeout", "the iLO did not answer within 20 s"); await step(e, h);
+			check("loop: a stale finding is not pushed on its first tick", e.pushes.filter((p) => p.prio === 1).length === 0, JSON.stringify(e.pushes));
+			await step(e, h);
+			check("loop: ... and is pushed once on the second consecutive tick", e.pushes.filter((p) => p.prio === 1).length === 1, JSON.stringify(e.pushes));
+			await step(e, h, 3);
+			check("loop: ... and not again while it lasts", e.pushes.filter((p) => p.prio === 1).length === 1);
+			e.iloFail = null; await step(e, h); e.iloFail = new IloError("timeout", "x"); await step(e, h);
+			check("loop: a stale source that recovers in between starts its count again (one tick is not pushed)", e.pushes.filter((p) => p.prio === 1).length === 1, JSON.stringify(e.pushes));
+		}
+		// Item 5: A2's recovery switches the autopilot off while the host boots, and switches it on again only after a clean finish
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await toForce(e, h); await step(e, h, 2);
+			check("loop A2: the autopilot is switched off when the recovery starts (host booting)", e.autopilotOff === 1 && e.apEnabled === false && (h.status() as any).a2?.phase === "booting", JSON.stringify({ off: e.autopilotOff, a2: (h.status() as any).a2?.phase }));
+			for (const v of e.vms) v.running = v.uuid === "u-xo";
+			back(e); await step(e, h, 12);
+			check("loop A2: after every recorded VM started the autopilot is switched on again (it was on before), with a push", (h.status() as any).a2?.phase === "done" && e.apOn === 1 && e.apEnabled === true && pushed(e, 2, /autopilot.*on again/i) === 1, JSON.stringify({ on: e.apOn, p: e.pushes.map((p) => p.text).slice(-3) }));
+		}
+		{
+			const e = newEnv({ hung: "act" }); e.apEnabled = false; const h = mk(e);
+			await toForce(e, h); for (const v of e.vms) v.running = v.uuid === "u-xo"; back(e); await step(e, h, 14);
+			check("loop A2: an autopilot that was already off is left off at the end", (h.status() as any).a2?.phase === "done" && e.apOn === 0 && e.apEnabled === false);
+		}
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await toForce(e, h); for (const v of e.vms) v.running = v.uuid === "u-xo"; back(e);
+			for (const t of e.thermal.Temperatures) if (t.Name === "02-CPU 1") t.CurrentReading = 62; // alert: the starts stop
+			await step(e, h, 8);
+			check("loop A2: starts stopped at a hardware alert: the autopilot stays OFF and the owner is told so", (h.status() as any).a2?.phase === "done" && e.apOn === 0 && e.apEnabled === false && pushed(e, 2, /autopilot.*(left|stays).*off/i) >= 1, JSON.stringify(e.pushes.map((p) => p.text).slice(-3)));
+		}
+		{
+			const e = newEnv({ hung: "act" }); e.healthPass = false; const h = mk(e);
+			await toForce(e, h); for (const v of e.vms) v.running = v.uuid === "u-xo"; back(e); await step(e, h, 8);
+			check("loop A2: host-health failing after the restart: the autopilot stays OFF and the owner is told so", (h.status() as any).a2?.phase === "failed" && e.apOn === 0 && e.apEnabled === false && pushed(e, 2, /autopilot.*(left|stays).*off/i) >= 1, JSON.stringify(e.pushes.map((p) => p.text).slice(-3)));
+		}
 		// ---- status shape (ruling 2) and the CHANGES.md row formatter ----
 		{
 			const e = newEnv(); const h = mk(e); await h.slowTick(); await step(e, h);
@@ -1018,6 +1137,8 @@ async function pushSelftest(check: (name: string, ok: boolean, detail?: string) 
 		check("push: the seventh normal send in an hour is 'limited' and goes to the Mac", rs.slice(0, 6).every((x) => x === "sent") && rs[6] === "limited" && e.calls.length === n0 + 6 && e.macs.length === 1, rs.join(","));
 		const r2 = await e.p.send(2, "T", "still urgent");
 		check("push: a priority-2 send after the limit is still sent", r2 === "sent");
+		const rU = await e.p.send(0, "T", "would-act", { unlimited: true });
+		check("push: an 'unlimited' priority-0 send (a would-act) after the limit is still sent, not diverted to the Mac", rU === "sent" && e.macs.length === 1, rU);
 		check("push: the rate-limit LOG line is written once", e.logs.filter((l) => /rate limit/.test(l)).length === 1, JSON.stringify(e.logs));
 		e.tick(3_600_001);
 		check("push: normal sends work again after the hour", (await e.p.send(1, "T", "m")) === "sent");
