@@ -60,8 +60,10 @@ const MIN = 60_000;
 const TICK_MS = 30_000, SLOW_MS = 5 * MIN;
 /** No tick for longer than this and the next reading is not "consecutive" with the last (hot counts and the silence clock restart). */
 const GAP_MS = 2 * MIN;
-/** The previous temperature ratio pairs with the current one (ruling 1) only when it is at most this old. */
-const PAIR_MS = 90_000;
+/** The previous temperature ratio pairs with the current one (ruling 1) only when it is at most this old: the same window
+ *  as the gap rule, so a tick delayed by a slow dependency (ticks 90 s apart) still pairs, and anything older has
+ *  already been cleared by the gap rule. */
+const PAIR_MS = GAP_MS;
 /** IML/IEL findings appear in one evaluate only (the watermark moves on): status keeps them this long. */
 const LOG_KEEP_MS = 24 * 3600_000;
 /** Staged starts after a forced restart wait at most this long for temperatures below watch, then stop. */
@@ -364,7 +366,12 @@ export function createHardware(d: HardwareDeps) {
 		const a2 = S.st.a2;
 		if (!a2 || a2Busy) return;
 		const t = now();
-		if (a2.phase === "forced") { S.st.a2 = { ...a2, phase: "booting" }; save(); }
+		// "forced": the restart went out; "nmi-sent" with dom0, XAPI and XO all answering: the host came back after the NMI
+		// alone (Xen may write its crash dump and reboot by itself). Either way the same boot, health and start path follows.
+		if (a2.phase === "forced" || (a2.phase === "nmi-sent" && p && p.dom0 && p.xapi && p.xo)) {
+			if (a2.phase === "nmi-sent") logmd("A2: the host answers again after the NMI (no forced restart needed); checking its health.");
+			S.st.a2 = { ...a2, phase: "booting" }; save();
+		}
 		if (S.st.a2!.phase === "booting") {
 			const at = Date.parse(S.st.a2!.at);
 			if (p && p.dom0 && p.xapi && p.xo) {
@@ -466,8 +473,10 @@ export function createHardware(d: HardwareDeps) {
 			const why: Record<string, string> = {};
 			const thermal = th.status === "fulfilled" ? parseThermal(th.value) : (why.thermal = errText(th.reason), null);
 			const sys = sy.status === "fulfilled" ? parseSystem(sy.value) : (why.system = errText(sy.reason), null);
-			const vmsNow = vl.status === "fulfilled" && Array.isArray(vl.value) ? vl.value : null;
-			if (vmsNow && vmsNow.length > 0) S.known = vmsNow;
+			// An EMPTY list counts as unreadable: XO lists nothing while it is disconnected from the pool or still loading
+			// after a boot, and "no VMs" would read as "guests down" (A1 would do nothing) or "all started" (A2).
+			const vmsNow = vl.status === "fulfilled" && Array.isArray(vl.value) && vl.value.length > 0 ? vl.value : null;
+			if (vmsNow) S.known = vmsNow;
 			const stale: string[] = [];
 			if (!thermal && !sys) stale.push("ilo"); else { if (!thermal) stale.push("thermal"); if (!sys) stale.push("system"); }
 
@@ -503,7 +512,10 @@ export function createHardware(d: HardwareDeps) {
 			for (const f of findings) {
 				if (RANK[f.level] < RANK.alert) continue;
 				const was = S.active[f.key];
-				if (!was || RANK[was] < RANK[f.level]) push(1, f.text);
+				// IML/IEL messages are the iLO's free text (they can name accounts, hosts or MACs): their push says only which
+				// log has a new entry; the text stays in the console and LOG.md.
+				const text = /^(iml|iel):/.test(f.key) ? `New ${f.level === "alert" ? "critical" : f.level} entry in the iLO's ${f.key.slice(0, 3).toUpperCase()} (details in the console).` : f.text;
+				if (!was || RANK[was] < RANK[f.level]) push(1, text);
 				if (!/^(iml|iel):/.test(f.key)) next[f.key] = was && RANK[was] > RANK[f.level] ? was : f.level;
 			}
 			S.active = next;

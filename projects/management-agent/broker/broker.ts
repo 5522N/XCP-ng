@@ -1448,6 +1448,12 @@ function keepIpsWrite(m: Record<string, string>) {
 	const tmp = `${KEEP_IPS}.tmp-${process.pid}`;
 	try { writeFileSync(tmp, JSON.stringify(m, null, 1), { mode: 0o600 }); renameSync(tmp, KEEP_IPS); } catch { try { unlinkSync(tmp); } catch {} }
 }
+/** `p`, or a rejection after `ms`: the hardware tick runs every 30 s, and an XO read may take up to 60 s (xo()); a hung XO
+ *  must not stretch a tick until its readings stop being "consecutive" (hardware.ts GAP_MS). The read itself goes on. */
+const within = <T>(p: Promise<T>, ms: number, what: string) => new Promise<T>((resolve, reject) => {
+	const timer = setTimeout(() => reject(new Error(`${what}: no answer within ${ms / 1000} s`)), ms);
+	p.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+});
 /** A probe that answers on either of two tries (Wi-Fi and busy hosts can miss one; 3 s each). */
 const probe2 = async (ip: string, port: number) => (await tcpProbe(ip, port)) || (await tcpProbe(ip, port));
 /** The router (the Mac's own network): ICMP, two tries of 3 s. The router's open ports are unknown, so ping it is. */
@@ -1482,7 +1488,8 @@ function hardwareDeps() {
 				// A real ssh exchange: a TCP connect to port 22 can succeed on a dom0 whose storage has hung.
 				run("/usr/bin/ssh", SSH_DOM0, { input: "echo hw-probe-ok\n", timeoutMs: 20_000 }).then((r) => r.code === 0 && r.out.includes("hw-probe-ok")),
 				// XAPI through XO: XO's host record says Running (XO serves the pool from its XAPI connection).
-				xo("hosts?fields=power_state").then((h: any) => Array.isArray(h) && h.some((x: any) => x?.power_state === "Running")).catch(() => false),
+				// 10 s limit: no answer in time is "silent" for this probe only (the other probes still count).
+				within(xo("hosts?fields=power_state"), 10_000, "XO hosts").then((h: any) => Array.isArray(h) && h.some((x: any) => x?.power_state === "Running")).catch(() => false),
 				probe2(SITE.xo, 443),
 				// No keep-running VM with a known address: reported as answering (not silent), so A2 cannot fire on a guess.
 				targets.length === 0 ? Promise.resolve(true) : Promise.all(targets.map(([n, port]) => probe2(ips[n], port))).then((a) => a.some(Boolean)),
@@ -1492,7 +1499,7 @@ function hardwareDeps() {
 			return { dom0, xapi, xo, keep: keepOk, router, ilo };
 		},
 		vms: async (): Promise<HwVm[]> => {
-			const list = (await vms()) as any[];
+			const list = (await within(vms(), 10_000, "XO VM list")) as any[];
 			// Remember the keep-running VMs' addresses for the probes above.
 			const keep = keepRunning(), ips = keepIpsRead();
 			let changed = false;

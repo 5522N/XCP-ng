@@ -418,6 +418,7 @@ async function hardwareLoopSelftest(check: Check) {
 			resets: [] as { type: string; disk: any }[], resetOk: true,
 			shutdowns: [] as string[], starts: [] as string[], autopilotOff: 0, changes: [] as string[], health: 0, healthPass: true,
 			pushes: [] as { prio: number; title: string; text: string }[], logs: [] as string[], notes: [] as string[],
+			lockVal: null as { kind?: string; holder?: string } | null, imlTail: [] as LogEntry[],
 		};
 	};
 	const stateOf = (dir: string) => { try { return JSON.parse(readFileSync(join(dir, "hardware-state.json"), "utf8")); } catch { return null; } };
@@ -432,7 +433,7 @@ async function hardwareLoopSelftest(check: Check) {
 					if (rel.startsWith("Chassis/1/Power")) return structuredClone(e.power);
 					throw new IloError("http", `no fixture for ${rel}`);
 				},
-				getLogTail: async () => { if (e.iloFail) throw e.iloFail; return []; },
+				getLogTail: async (kind: "IML" | "IEL") => { if (e.iloFail) throw e.iloFail; return kind === "IML" ? e.imlTail.map((x) => ({ ...x })) : []; },
 				// The fake reset reads the state file at the moment of the call: what a broker restarted right now would see.
 				reset: async (type: "Nmi" | "ForceRestart" | "PushPowerButton") => { e.resets.push({ type, disk: stateOf(e.dir) }); return { ok: e.resetOk, detail: `${type} ${e.resetOk ? "accepted" : "refused"}` }; },
 			} as any,
@@ -444,7 +445,7 @@ async function hardwareLoopSelftest(check: Check) {
 			startVm: async (uuid: string) => { e.starts.push(uuid); const v = e.vms.find((x) => x.uuid === uuid); if (v) v.running = true; return true; },
 			autopilotOff: async () => { e.autopilotOff++; },
 			health: async () => { e.health++; return { pass: e.healthPass, line: e.healthPass ? "11 PASS" : "FAIL dom0 storage" }; },
-			lock: () => null,
+			lock: () => e.lockVal,
 			push: async (prio, title, t) => { e.pushes.push({ prio, title, text: t }); },
 			logmd: async (t: string) => { e.logs.push(t); },
 			changesmd: async (what: string) => { e.changes.push(what); },
@@ -647,6 +648,118 @@ async function hardwareLoopSelftest(check: Check) {
 			const h2 = mk(e); await step(e, h2, 14);
 			check("loop A2: breaker on while nmi-sent -> no ForceRestart, and exactly one priority-2 'forced restart skipped: breaker' push",
 				e.resets.length === 1 && e.pushes.filter((p) => p.prio === 2 && /skipped/i.test(p.text)).length === 1, JSON.stringify({ r: e.resets.map((r) => r.type), p: e.pushes.map((p) => p.text) }));
+		}
+		// ---- review round: half-hung states, slow ticks, every reset outcome, locks, the start gate ----
+		const pushed = (e: Env, prio: number, re: RegExp) => e.pushes.filter((p) => p.prio === prio && re.test(p.text)).length;
+		const toForce = async (e: Env, h: ReturnType<typeof createHardware>) => { await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 41); };
+		const back = (e: Env) => { e.probes = { dom0: true, xapi: true, xo: true, keep: false, router: true, ilo: true }; };
+		{
+			const e = newEnv({ overheat: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			e.vms = [] as Vm[]; // XO answers with an empty list (disconnected from the pool, or still loading)
+			setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 3);
+			check("loop A1: an EMPTY VM list is not 'guests down': no shutdown, no power button, one priority-2 'could NOT shut' push",
+				e.shutdowns.length === 0 && e.resets.length === 0 && pushed(e, 2, /could NOT shut/) === 1 && (h.status() as any).a1 === null, JSON.stringify(e.pushes.map((p) => p.text)));
+		}
+		{
+			const e = newEnv({ overheat: "act" }); const h = mk(e);
+			const slowStep = async (n: number) => { for (let i = 0; i < n; i++) { e.t += 90_500; await h.tick(); await h.settle(); } };
+			await h.slowTick(); await slowStep(1); setSlot(e, 81); await slowStep(1); setSlot(e, 82); await slowStep(1);
+			check("loop A1: ticks 90.5 s apart (a slow dependency) still pair: 81 then 82 C shuts the guests down", e.shutdowns.length === 4, `${e.shutdowns.length}`);
+			setSlot(e, 96); await slowStep(2);
+			check("loop A1b: 96 % on two ticks 90.5 s apart still presses the power button (pair window = gap window)", e.resets.map((r) => r.type).join() === "PushPowerButton", e.resets.map((r) => r.type).join());
+		}
+		{
+			const e = newEnv({ hung: "act" }); e.resetOk = false; const h = mk(e);
+			await toForce(e, h);
+			const s: any = h.status();
+			check("loop A2: NMI refused -> pushed (priority 2); ForceRestart refused 5 min later -> phase failed, breaker on, hung scope observe",
+				e.resets.map((r) => r.type).join() === "Nmi,ForceRestart" && pushed(e, 2, /NMI was NOT sent/) === 1 && s.a2?.phase === "failed" && s.breaker === true && s.scopes.hung.mode === "observe",
+				JSON.stringify({ r: e.resets.map((r) => r.type), a2: s.a2?.phase, b: s.breaker, p: e.pushes.map((p) => p.text) }));
+			await step(e, h, 40);
+			check("loop A2: after a refused ForceRestart nothing is reset again", e.resets.length === 2);
+		}
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await toForce(e, h);
+			await step(e, h, 39);
+			check("loop A2: 19.5 min after the ForceRestart and still silent: still waiting (booting, no breaker)", (h.status() as any).a2?.phase === "booting" && (h.status() as any).breaker === false);
+			await step(e, h, 3); // 21 min after the force, still silent
+			const s: any = h.status();
+			check("loop A2: the host does not come back within 20 min of the ForceRestart -> phase failed, breaker on, a priority-2 push, no further reset",
+				s.a2?.phase === "failed" && s.breaker === true && pushed(e, 2, /did not come back/) === 1 && e.resets.length === 2, JSON.stringify({ a2: s.a2?.phase, b: s.breaker, r: e.resets.length }));
+		}
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await toForce(e, h); await step(e, h, 2);
+			const h2 = mk(e); // the broker restarts while the host boots
+			for (const v of e.vms) v.running = v.uuid === "u-xo";
+			back(e); await step(e, h2, 10);
+			const s: any = h2.status();
+			check("loop A2: a broker restart during booting resumes: health, then the staged starts, no further reset",
+				e.health === 1 && e.starts.length === 4 && s.a2?.phase === "done" && e.resets.length === 2, JSON.stringify({ h: e.health, st: e.starts, a2: s.a2?.phase }));
+			silentHost(e); await step(e, h2, 31);
+			const s2: any = h2.status();
+			check("loop A2: silent again within 24 h of the reset -> breaker on, no second NMI, one priority-2 push",
+				s2.breaker === true && e.resets.length === 2 && pushed(e, 2, /again within 24 h/) === 1 && s2.scopes.hung.mode === "observe", JSON.stringify({ b: s2.breaker, r: e.resets.length, p: e.pushes.map((p) => p.text) }));
+		}
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 31);
+			for (const v of e.vms) v.running = v.uuid === "u-xo" || v.uuid === "u-lab"; // Xen dumped and rebooted by itself
+			back(e); await step(e, h, 8);
+			const s: any = h.status();
+			check("loop A2: the host answers after the NMI alone -> health, staged starts, done; no ForceRestart",
+				e.resets.map((r) => r.type).join() === "Nmi" && e.health === 1 && s.a2?.phase === "done" && e.starts.length === 3 && e.starts[0] === "u-keep", JSON.stringify({ r: e.resets.map((r) => r.type), a2: s.a2, st: e.starts }));
+		}
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await toForce(e, h);
+			for (const v of e.vms) v.running = v.uuid === "u-xo";
+			const all = e.vms; e.vms = [] as Vm[]; back(e); await step(e, h, 6);
+			const s: any = h.status();
+			check("loop A2: in the start phase an EMPTY VM list waits (never 'all started')", s.a2?.phase === "starting" && e.starts.length === 0, JSON.stringify({ a2: s.a2?.phase, st: e.starts }));
+			e.vms = all;
+			// the start gate: a sensor at watch pauses the starts, one at alert stops them
+			const cpu = (c: number) => { for (const t of e.thermal.Temperatures) if (t.Name === "02-CPU 1") t.CurrentReading = c; };
+			cpu(55); await step(e, h, 4);
+			const p: any = h.status();
+			check("loop A2: a temperature at watch (CPU 55 of 70) pauses the staged starts", e.starts.length === 0 && p.a2?.phase === "starting" && !!p.a2_starts?.pausedSince, JSON.stringify({ st: e.starts, a2: p.a2?.phase, x: p.a2_starts }));
+			cpu(40); await step(e, h); cpu(62); await step(e, h, 2);
+			const q: any = h.status();
+			check("loop A2: a temperature at alert (CPU 62 of 70) stops the staged starts (phase done, priority-2 push)",
+				q.a2?.phase === "done" && e.starts.length <= 1 && pushed(e, 2, /starts stopped/) === 1, JSON.stringify({ st: e.starts, a2: q.a2?.phase, p: e.pushes.map((x) => x.text) }));
+		}
+		{
+			const e = newEnv({ overheat: "act" }); e.lockVal = { kind: "maintenance", holder: "owner-fw" }; const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 4);
+			check("loop A1: under a maintenance lock: no shutdown, no autopilot change, exactly one priority-2 'during maintenance' push",
+				e.shutdowns.length === 0 && e.autopilotOff === 0 && pushed(e, 2, /during maintenance/) === 1, JSON.stringify(e.pushes.map((p) => p.text)));
+		}
+		{
+			const e = newEnv({ overheat: "act" }); e.lockVal = { holder: "patch-run" }; const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			check("loop A1: an ordinary job lock is not waited for (shutdown goes ahead, the holder is logged)", e.shutdowns.length === 4 && e.logs.some((l) => /patch-run/.test(l)));
+		}
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 30);
+			e.lockVal = { kind: "maintenance", holder: "owner-bios" }; await step(e, h, 10);
+			check("loop A2: a maintenance lock when the reset falls due: no reset, exactly one priority-2 'during maintenance' push",
+				e.resets.length === 0 && pushed(e, 2, /during maintenance/) === 1, JSON.stringify({ r: e.resets.length, p: e.pushes.map((p) => p.text) }));
+		}
+		{
+			const e = newEnv(); const h = mk(e);
+			const le = (id: string, number: number, severity: string, message: string): LogEntry => ({ id, created: "", updated: `2026-12-08T1${id}:00:00Z`, severity, message, number, event: null });
+			e.imlTail = [le("1", 1, "OK", "boot")];
+			await h.slowTick(); await step(e, h);
+			e.imlTail = [le("1", 1, "OK", "boot"), le("2", 1, "Critical", "Login failure: user backupadmin from 192.0.2.50 (host lab-gw.example.org, 02:00:00:00:00:09)")];
+			await h.slowTick(); await step(e, h);
+			const p1 = e.pushes.filter((p) => p.prio === 1);
+			check("loop: a new critical IML entry is pushed with a fixed text (no account, address, host or MAC from the iLO's message)",
+				p1.length === 1 && /IML/.test(p1[0].text) && !/backupadmin|192\.0\.2|lab-gw|02:00/.test(p1[0].text), JSON.stringify(p1));
+			await step(e, h, 2);
+			check("loop: the log finding stays in status after its tick (24 h)", (h.status() as any).findings.some((f: any) => f.key.startsWith("iml:2")));
 		}
 		// ---- status shape (ruling 2) and the CHANGES.md row formatter ----
 		{
