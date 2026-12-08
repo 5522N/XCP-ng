@@ -147,6 +147,8 @@ type Saved = {
 	a1CoolSince: string | null;
 	/** the failure set of the last A1 run (sorted names joined), so pushes and LOG lines repeat only when it changes */
 	a1Failed: string | null;
+	/** set when lastResetAt was not a real reset but the time the state file was lost (the conservative 24 h guard) */
+	lastResetFromLoss: string | null;
 };
 /** `p`, or a rejection after `ms` (real time). For the monitor's own XO actions: a guest that hangs in its clean
  *  shutdown must not hold the A1 run (and with it the overheat decision) for XO's own 10-minute limit. The action itself
@@ -177,10 +179,10 @@ export function createHardware(d: HardwareDeps) {
 		v: 1, st: { silentSince: null, a1: null, a2: null, lastResetAt: null, breaker: false, observedTicks: { overheat: 0, hung: 0 }, wouldAct: [] },
 		base: { fansMissing: [], psus: {}, health: "", firmware: "" }, baseHave: { thermal: false, system: false, power: false },
 		prev: { hot: {}, seenLog: { iml: "", iel: "" } }, lastTickAt: null, lastPct: null, readings: null, active: {}, logFindings: [], known: [],
-		marks: {}, a2x: { started: [], failed: [], pausedSince: null }, a1LastRun: null, a1Closed: false, a1CoolSince: null, a1Failed: null,
+		marks: {}, a2x: { started: [], failed: [], pausedSince: null }, a1LastRun: null, a1Closed: false, a1CoolSince: null, a1Failed: null, lastResetFromLoss: null,
 	});
 	let S = fresh();
-	let stateLost: string | undefined, saveError: string | undefined;
+	let stateLost: string | undefined, saveError: string | undefined, stateLostAck: string | undefined;
 	if (existsSync(stFile)) {
 		try {
 			const raw = JSON.parse(readFileSync(stFile, "utf8"));
@@ -198,7 +200,10 @@ export function createHardware(d: HardwareDeps) {
 			try { copyFileSync(stFile, keep); } catch {}
 			stateLost = when;
 			S.st.breaker = true;
-			const text = `hardware-state.json could not be read (${errText(e)}); a copy was kept as ${basename(keep)}. The breaker is on, so the monitor will not reset the host until the owner resets it (hardware-ctl.sh reset).`;
+			// The lost file may have held a reset made in the last 24 h. The breaker alone would be cleared by the owner's reset
+			// and then nothing would hold back a second reset, so the 24 h guard is set from the time of the loss (persisted below).
+			S.st.lastResetAt = when; S.lastResetFromLoss = when;
+			const text = `hardware-state.json could not be read (${errText(e)}); a copy was kept as ${basename(keep)}. The breaker is on, and the 24 h guard counts from now (the last reset time is unknown), so the monitor will not reset the host until the owner resets the breaker (hardware-ctl.sh reset) and, even then, not within 24 h of ${when}.`;
 			logmd(`state unreadable: ${text}`);
 			later(() => d.notify(TITLE, text.slice(0, 240)));
 		}
@@ -512,6 +517,7 @@ export function createHardware(d: HardwareDeps) {
 		}
 		const actor = String(typeof raw.actor === "string" ? raw.actor : "an unknown session").replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 60);
 		const done: string[] = [];
+		const before = { breaker: S.st.breaker, a1Closed: S.a1Closed, a2: S.st.a2, ack: stateLostAck };
 		if (S.st.breaker) done.push("breaker cleared");
 		S.st.breaker = false;
 		clearMarks("a2skip:"); clearMarks("hung:breaker");
@@ -522,7 +528,8 @@ export function createHardware(d: HardwareDeps) {
 			if (S.st.a2 && (S.st.a2.phase === "done" || S.st.a2.phase === "failed")) { S.st.a2 = null; done.push("hung-host record (a2) closed"); }
 			else done.push(S.st.a2 ? `a2 left as it is (phase ${S.st.a2.phase}: not finished)` : "a2: nothing to close");
 		}
-		if (!save()) { once("reset:nosave", () => logmd(`reset requested by ${actor} could not be saved; the request file is kept and tried again.`)); return; }
+		if (stateLost && !stateLostAck) { stateLostAck = iso(now()); done.push("state-loss notice acknowledged (the 24 h guard from the loss stays)"); }
+		if (!save()) { S.st.breaker = before.breaker; S.a1Closed = before.a1Closed; S.st.a2 = before.a2; stateLostAck = before.ack; once("reset:nosave", () => logmd(`reset requested by ${actor} could not be saved; the request file is kept and tried again.`)); return; }
 		drop();
 		clearMarks("reset:nosave");
 		logmd(`reset by ${actor} (hardware-ctl.sh): ${done.join("; ") || "nothing to clear"}.`);
@@ -681,6 +688,8 @@ export function createHardware(d: HardwareDeps) {
 		} finally { ticking = false; }
 	}
 
+	/** observed ticks as hours of successful ticks (the loop's own interval), one decimal */
+	const hours = (ticks: number) => Math.round((ticks * TICK_MS) / 360_000) / 10;
 	function status() {
 		const c = config(false);
 		const keys = new Set(lastFindings.map((f) => f.key));
@@ -689,11 +698,11 @@ export function createHardware(d: HardwareDeps) {
 		for (const u of [...(S.st.a1?.stopped ?? []), ...(S.st.a2?.running ?? [])]) vmNames[u] = nameOf(u);
 		return {
 			running: started, enabled: c.enabled, config: c, config_error: cfgError,
-			scopes: { overheat: { mode: c.overheat, observedTicks: S.st.observedTicks.overheat }, hung: { mode: c.hung, observedTicks: S.st.observedTicks.hung } },
+			scopes: { overheat: { mode: c.overheat, observedTicks: S.st.observedTicks.overheat, observedHours: hours(S.st.observedTicks.overheat) }, hung: { mode: c.hung, observedTicks: S.st.observedTicks.hung, observedHours: hours(S.st.observedTicks.hung) } },
 			readings: S.readings, findings: shown, baseline: S.base, a1: S.st.a1, a2: S.st.a2, lastResetAt: S.st.lastResetAt, breaker: S.st.breaker,
 			silentSince: S.st.silentSince, wouldAct: S.st.wouldAct.slice(-20),
 			stale: (S.readings?.stale ?? []).filter((s) => !pending.includes(s)), pending, stale_why: tickWhy,
-			vm_names: vmNames, a2_starts: S.a2x, last_tick: S.lastTickAt, last_slow: slow.at, state_lost: stateLost, save_error: saveError,
+			vm_names: vmNames, a2_starts: S.a2x, last_tick: S.lastTickAt, last_slow: slow.at, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
 		};
 	}
 

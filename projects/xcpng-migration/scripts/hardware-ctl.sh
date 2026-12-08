@@ -66,37 +66,45 @@ broker_call() {   # broker_call <GET|POST> <path>: prints the reply body
 if [[ $cmd != (status|test-push) && ! -f $CFG ]]; then echo "no $CFG yet: the broker writes it on its first start with the hardware monitor"; exit 1; fi
 case $cmd in
   status)
+    rc=0
     if [[ -f $CFG ]]; then
-      py 'import json,sys; c=json.load(open(sys.argv[1])); print("hardware monitor", "ON" if c.get("enabled", True) else "OFF", "| overheat:", c.get("overheat"), "| hung:", c.get("hung"))' $CFG
+      py 'import json,sys; c=json.load(open(sys.argv[1])); print("hardware monitor", "ON" if c.get("enabled", True) else "OFF", "| overheat:", c.get("overheat"), "| hung:", c.get("hung"))' $CFG 2>/dev/null || { echo "settings file $CFG is not readable JSON"; rc=1; }
     else echo "no $CFG yet"; fi
     [[ -f $RESET ]] && echo "a reset request is waiting for the broker's next tick"
-    broker_call GET /v1/hardware | py '
+    # One line and a non-zero exit when the broker is down, answers nothing or answers something that is not the status.
+    reply=$(broker_call GET /v1/hardware) || { echo "the broker did not answer at $BROKER (is it running?)"; exit 1; }
+    [[ -n $reply ]] || { echo "the broker answered with an empty reply (is it running, and is the token right?)"; exit 1; }
+    print -r -- "$reply" | py '
 import json,sys
 d=json.load(sys.stdin)
+if "running" not in d: sys.exit(1)
 if not d.get("running"): print("broker: the monitor is not running (HARDWARE_OFF=1, or the broker is down)"); sys.exit(0)
 print("breaker:", "ON (hung scope back in observe; hardware-ctl.sh reset)" if d.get("breaker") else "off", "| last reset:", d.get("lastResetAt"), "| last tick:", d.get("last_tick"))
+if d.get("last_reset_from_state_loss"): print("  the 24 h guard was set from a STATE LOSS at", d["last_reset_from_state_loss"], "(no real reset is known): the monitor will not reset the host before 24 h have passed")
 if d.get("config_error"): print("settings file problem:", d["config_error"])
-for k,v in (d.get("scopes") or {}).items(): print(" ", k, v.get("mode"), "| observed ticks:", v.get("observedTicks"))
+for k,v in (d.get("scopes") or {}).items(): print(" ", k, v.get("mode"), "| observed:", v.get("observedHours"), "h of successful ticks")
 a1=d.get("a1"); a2=d.get("a2")
 print("a1 (overheat shutdown):", ("none" if not a1 else "%s phase %s, stopped %d guest(s)" % (a1.get("at"), a1.get("phase"), len(a1.get("stopped", [])))))
 print("a2 (hung host):", ("none" if not a2 else "%s phase %s" % (a2.get("at"), a2.get("phase"))))
 if d.get("silentSince"): print("silent since:", d["silentSince"])
-if d.get("state_lost"): print("state file was unreadable at:", d["state_lost"])
+if d.get("state_lost"): print("state file was unreadable at:", d["state_lost"], "| acknowledged by a reset:", d.get("state_lost_acknowledged") or "no")
 if d.get("save_error"): print("state could not be saved:", d["save_error"])
-for f in (d.get("findings") or [])[:15]: print(" ", f.get("level"), f.get("key"), "-", str(f.get("text") or f.get("evidence") or "")[:110])
-for w in (d.get("wouldAct") or [])[-5:]: print("  would act:", w.get("at"), w.get("scope"), w.get("what"))'
+for f in (d.get("findings") or [])[:15]: print(" ", f.get("level"), f.get("key"), "-", str(f.get("text") or "")[:110])
+for w in (d.get("wouldAct") or [])[-5:]: print("  would act:", w.get("at"), w.get("scope"), w.get("what"))' 2>/dev/null || { echo "the broker's reply is not a hardware status (wrong address, or not the broker?)"; exit 1; }
+    exit $rc
     ;;
   test-push)
-    broker_call POST /v1/hardware/test-push | py 'import json,sys; d=json.load(sys.stdin); print("test push:", "sent" if d.get("ok") else d)'
+    reply=$(broker_call POST /v1/hardware/test-push) || { echo "the broker did not answer at $BROKER (is it running?)"; exit 1; }
+    print -r -- "$reply" | py 'import json,sys; d=json.load(sys.stdin); print("test push:", "sent" if d.get("ok") else "the broker refused it"); sys.exit(0 if d.get("ok") else 1)' 2>/dev/null || { echo "test push: not sent (empty or unexpected reply from the broker)"; exit 1; }
     ;;
   on|off)
-    py "$PUT"'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["enabled"]=sys.argv[2]=="on"; put(p, json.dumps(c,indent=1))' $CFG $cmd
+    py "$PUT"'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c["enabled"]=sys.argv[2]=="on"; put(p, json.dumps(c,indent=1))' $CFG $cmd 2>/dev/null || { echo "could not change $CFG (not readable JSON, or not writable)"; exit 1; }
     logit "hardware monitor turned ${(U)cmd}" ;;
   mode)
     scope=${2:?scope: overheat|hung} m=${3:?mode: observe|act}
     [[ $scope == (overheat|hung) && $m == (observe|act) ]] || { echo "usage: hardware-ctl.sh mode <overheat|hung> <observe|act>"; exit 2; }
     # Only the key the broker's checkConfig accepts is written; every other key in the file is kept.
-    py "$PUT"'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c[sys.argv[2]]=sys.argv[3]; put(p, json.dumps(c,indent=1))' $CFG $scope $m
+    py "$PUT"'import json,sys; p=sys.argv[1]; c=json.load(open(p)); c[sys.argv[2]]=sys.argv[3]; put(p, json.dumps(c,indent=1))' $CFG $scope $m 2>/dev/null || { echo "could not change $CFG (not readable JSON, or not writable)"; exit 1; }
     logit "$scope set to $m" ;;
   reset)
     close_a1=0 close_a2=0
@@ -108,6 +116,6 @@ for w in (d.get("wouldAct") or [])[-5:]: print("  would act:", w.get("at"), w.ge
 d={"actor":actor,"at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 if a1=="1": d["a1"]="close"
 if a2=="1": d["a2"]="close"
-put(p, json.dumps(d,indent=1))' $RESET $actor $close_a1 $close_a2
+put(p, json.dumps(d,indent=1))' $RESET $actor $close_a1 $close_a2 2>/dev/null || { echo "could not write $RESET"; exit 1; }
     logit "reset requested (breaker$( ((close_a1)) && print ', a1 close')$( ((close_a2)) && print ', a2 close')); the broker applies it at its next tick" ;;
 esac

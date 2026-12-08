@@ -55,6 +55,7 @@ print("data = \"" + json.dumps(b).replace("\\", "\\\\").replace("\"", "\\\"") + 
     if [[ $code != 20* ]]; then
       for n in $MON_PW_ITEM $MON_USER_ITEM; do security delete-generic-password -s $VMH_SERVICE -a $n $VMH_KEYCHAIN >/dev/null 2>&1; done
       ilo_pin_explain $rc
+      [[ $code == 000 ]] && echo "NO REPLY from the iLO: the account may exist on the iLO; check its user list before rerunning create (a rerun would fail on the name)."
       echo "FAILED: the iLO answered HTTP $code; the new Keychain items were removed again"; exit 1
     fi
     echo "CREATED the monitor account (HTTP $code); Keychain items $MON_USER_ITEM and $MON_PW_ITEM stored. Run: ilo-monitor-account.sh check"
@@ -107,8 +108,10 @@ print(v if v in ("Off", "Lit", "Blinking") else "")')
     case $code in
       400|403) echo "OK (c) a write as the monitor was refused (HTTP $code)" ;;
       2*)
-        $redfish Systems/1/ -X PATCH -H 'Content-Type: application/json' -d "{\"IndicatorLED\":\"${led:-Off}\"}" -o /dev/null
-        echo "DANGER: the iLO ACCEPTED a write from the monitor account (HTTP $code); the LED was put back to ${led:-Off}. The account can change things: remove it and check its privileges in the iLO now."
+        rcode=$($redfish Systems/1/ -X PATCH -H 'Content-Type: application/json' -d "{\"IndicatorLED\":\"${led:-Off}\"}" -o /dev/null -w '%{http_code}')
+        if [[ $rcode == 20* ]]; then ledmsg="the LED was put back to ${led:-Off} (HTTP $rcode)"
+        else ledmsg="the LED could NOT be put back (HTTP ${rcode:-none}): it is now Lit, set it to ${led:-Off} by hand"; fi
+        echo "DANGER: the iLO ACCEPTED a write from the monitor account (HTTP $code); $ledmsg. The account can change things: remove it and check its privileges in the iLO now."
         exit 1 ;;
       *) echo "FAILED (c): the write probe answered HTTP $code (expected 400 or 403); the privilege read in (a) still says: $verdict"; exit 1 ;;
     esac

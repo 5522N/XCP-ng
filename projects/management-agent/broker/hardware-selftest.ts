@@ -697,6 +697,34 @@ async function hardwareLoopSelftest(check: Check) {
 					!existsSync(resetFile(e)) && st.st.breaker === true && st.a1Closed === false && e.logs.some((l) => /hardware-reset\.json could not be read/.test(l)), JSON.stringify({ b: st.st.breaker, l: e.logs }));
 			}
 		}
+		// ---- reset after a lost state file keeps the 24 h guard (review fix 1) ----
+		{
+			const e = newEnv({ hung: "act" });
+			writeFileSync(join(e.dir, "hardware-state.json"), "{ half a file");
+			const h = mk(e); await h.settle(); await h.slowTick(); await step(e, h);
+			const s0: any = h.status();
+			check("loop: after a lost state file the 24 h guard counts from the loss, and status says so", !!s0.last_reset_from_state_loss && stateOf(e.dir).st.lastResetAt === s0.last_reset_from_state_loss && s0.state_lost_acknowledged === null, JSON.stringify({ l: s0.last_reset_from_state_loss, a: s0.state_lost_acknowledged }));
+			writeFileSync(join(e.dir, "hardware-reset.json"), JSON.stringify({ actor: "owner" }));
+			await step(e, h); silentHost(e); await step(e, h, 45);
+			const s1: any = h.status();
+			check("loop: owner's reset after the lost state, host silent within 24 h -> no NMI, no ForceRestart, breaker on again; the notice is acknowledged",
+				e.resets.length === 0 && s1.breaker === true && !!s1.state_lost_acknowledged && s1.last_reset_from_state_loss === s0.last_reset_from_state_loss, JSON.stringify({ r: e.resets.length, b: s1.breaker, ack: s1.state_lost_acknowledged }));
+			const h2 = mk(e); await h2.settle();
+			check("loop: the guard from the loss survives a broker restart", stateOf(e.dir).st.lastResetAt === s0.last_reset_from_state_loss && (h2.status() as any).last_reset_from_state_loss === s0.last_reset_from_state_loss);
+		}
+		// ---- a reset whose state cannot be saved puts the in-memory flags back (review fix 2) ----
+		{
+			const e = newEnv(); const h = mk(e);
+			const st0 = { v: 1, st: { silentSince: null, a1: { at: "2026-12-08T17:00:00.000Z", stopped: [], phase: "down" }, a2: null, lastResetAt: null, breaker: true, observedTicks: { overheat: 0, hung: 0 }, wouldAct: [] } };
+			writeFileSync(join(e.dir, "hardware-state.json"), JSON.stringify(st0));
+			const h2 = mk(e);
+			writeFileSync(join(e.dir, "hardware-reset.json"), JSON.stringify({ actor: "owner", a1: "close" }));
+			chmodSync(e.dir, 0o500);
+			try { await step(e, h2); } finally { chmodSync(e.dir, 0o700); }
+			const s: any = h2.status();
+			check("loop reset: a state that cannot be saved leaves the breaker on and the request file in place", s.breaker === true && existsSync(join(e.dir, "hardware-reset.json")) && stateOf(e.dir).st.breaker === true, JSON.stringify({ b: s.breaker, f: existsSync(join(e.dir, "hardware-reset.json")), d: stateOf(e.dir)?.st?.breaker }));
+			void h;
+		}
 		// ---- review round: half-hung states, slow ticks, every reset outcome, locks, the start gate ----
 		const pushed = (e: Env, prio: number, re: RegExp) => e.pushes.filter((p) => p.prio === prio && re.test(p.text)).length;
 		const toForce = async (e: Env, h: ReturnType<typeof createHardware>) => { await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 41); };
