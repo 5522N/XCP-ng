@@ -314,6 +314,7 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 	const critTemp: Finding[] = [{ key: "temp:Inlet Ambient", level: "critical", text: "hot" }];
 	const critCtrl: Finding[] = [{ key: "temp:ctrl", level: "critical", text: "hot" }];
 	const alertTemp: Finding[] = [{ key: "temp:Inlet Ambient", level: "alert", text: "warm" }];
+	const a1down = { at: "2026-12-08T18:00:00Z", stopped: ["vm"], phase: "down" as const };
 	check("A1: a critical temp:* finding -> shutdown", decideOverheat(critTemp, st0(), cfg, null, false, 0.9) === "shutdown");
 	check("A1: a critical controller finding -> shutdown", decideOverheat(critCtrl, st0(), cfg, null, false, 0.8) === "shutdown");
 	check("A1: only an alert -> none", decideOverheat(alertTemp, st0(), cfg, null, false, 0.86) === "none");
@@ -321,11 +322,12 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 	check("A1: under a maintenance lock -> refuse-maintenance", decideOverheat(critTemp, st0(), cfg, { kind: "maintenance" }, false, 0.9) === "refuse-maintenance");
 	check("A1: under a job lock (no kind) A1 does not wait -> shutdown", decideOverheat(critTemp, st0(), cfg, {}, false, 0.9) === "shutdown");
 	check("A1: guests already shut down and the shutdown recorded -> none while below 95 %", decideOverheat(critTemp, st0({ a1: { at: "2026-12-08T18:00:00Z", stopped: [], phase: "down" } }), cfg, null, true, 0.9) === "none");
-	check("A1b: guests down and 95 % on two readings -> powerbutton", decideOverheat(critTemp, st0(), cfg, null, true, 0.95) === "powerbutton");
-	check("A1b: guests down and 94 % -> none", decideOverheat(critTemp, st0(), cfg, null, true, 0.94) === "none");
+	check("A1b: guests down and 95 % on two readings -> powerbutton", decideOverheat(critTemp, st0({ a1: a1down }), cfg, null, true, 0.95) === "powerbutton");
+	check("A1b: guests down and 94 % -> none", decideOverheat(critTemp, st0({ a1: a1down }), cfg, null, true, 0.94) === "none");
+	check("A1b: guests down but A1 never ran (no a1 record) -> none, even at 99 %", decideOverheat(critTemp, st0(), cfg, null, true, 0.99) === "none");
 	check("A1b: 95 % with guests still up is a shutdown, not a power button", decideOverheat(critTemp, st0(), cfg, null, false, 0.97) === "shutdown");
 	check("A1b: already pressed once (phase powerbutton) -> none, then stop", decideOverheat(critTemp, st0({ a1: { at: "2026-12-08T18:00:00Z", stopped: [], phase: "powerbutton" } }), cfg, null, true, 0.99) === "none");
-	check("A1b: 95 % under a maintenance lock -> refuse-maintenance", decideOverheat(critTemp, st0(), cfg, { kind: "maintenance" }, true, 0.96) === "refuse-maintenance");
+	check("A1b: 95 % under a maintenance lock -> refuse-maintenance", decideOverheat(critTemp, st0({ a1: a1down }), cfg, { kind: "maintenance" }, true, 0.96) === "refuse-maintenance");
 
 	// ---- A2: decideHung ----
 	const NOW = Date.parse("2026-12-08T18:00:00Z");
@@ -362,4 +364,18 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 	check("A2: nmi-sent and the host answers again -> none, clock cleared", (() => { const r = h(silent({ dom0: true }), st0({ silentSince: ago(30), a2: { phase: "nmi-sent", at: ago(6), running: [] } })); return r.action === "none" && r.silentSince === null; })());
 	check("A2: nmi-sent but the router fell silent -> none", h(silent({ router: false }), st0({ silentSince: ago(30), a2: { phase: "nmi-sent", at: ago(6), running: [] } })).action === "none");
 	check("A2: no new nmi while a reset is in progress (phase forced)", h(silent(), st0({ silentSince: ago(60), a2: { phase: "forced", at: ago(1), running: [] } })).action === "none");
+	// review round: a stale nmi-sent must not allow an instant force; unparseable timestamps fail safe; maintenance clears the clock
+	const stale = h(silent(), st0({ silentSince: ago(1), a2: { phase: "nmi-sent", at: ago(60), running: [] }, lastResetAt: ago(60) }));
+	check("A2: answered after the NMI, silent again an hour later (clock restarted after a2.at) -> clock, never an instant force", stale.action === "clock", JSON.stringify(stale));
+	const stale2 = h(silent(), st0({ silentSince: ago(20), a2: { phase: "nmi-sent", at: ago(300), running: [] }, lastResetAt: ago(300) }));
+	check("A2: the same, silent 15+ min -> breaker (a hang again within 24 h), not force", stale2.action === "breaker", JSON.stringify(stale2));
+	check("A2: nmi-sent with no clock at all -> clock (the clock starts now), not force", h(silent(), st0({ silentSince: null, a2: { phase: "nmi-sent", at: ago(30), running: [] } })).action === "clock");
+	check("A2: nmi-sent with an unparseable at -> none, never force", h(silent(), st0({ silentSince: ago(60), a2: { phase: "nmi-sent", at: "", running: [] } })).action === "none");
+	check("A2: an unparseable lastResetAt counts as a recent reset -> breaker, never nmi", h(silent(), st0({ silentSince: ago(60), lastResetAt: "garbage" })).action === "breaker");
+	const mt = h(silent(), st0({ silentSince: ago(60) }), { kind: "maintenance" });
+	check("A2: a maintenance lock clears the silence clock (a fresh 15 min after the lock ends)", mt.silentSince === null && mt.action === "refuse-maintenance", JSON.stringify(mt));
+	const mt2 = h(silent(), st0({ silentSince: ago(5) }), { kind: "maintenance" });
+	check("A2: a maintenance lock before 15 min: no action, clock cleared", mt2.action === "none" && mt2.silentSince === null, JSON.stringify(mt2));
+	const after = h(silent(), st0({ silentSince: mt.silentSince }));
+	check("A2: the first tick after the lock ends starts a new clock", after.action === "clock" && after.silentSince === new Date(NOW).toISOString(), JSON.stringify(after));
 }

@@ -2063,8 +2063,20 @@ async function selftest(): Promise<number> {
 		writeFileSync(join(kd, "owner.json"), JSON.stringify({ holder: "claude-code:1", op: "t4", pid: process.pid, since: "2026-12-08T18:00:00.000Z" }));
 		check("lock: a record without kind has none (a job lock)", lockStatus(kd, pl, () => "").info?.kind === undefined && lockStatus(kd, pl, () => "").held);
 		rmSync(kd, { recursive: true, force: true });
-		const wol = readFileSync(join(PROJECT, "scripts", "with-ops-lock.sh"), "utf8");
-		check("lock: with-ops-lock.sh writes kind for --maintenance (the zsh side cannot be pointed at a scratch state directory)", /--maintenance/.test(wol) && /kind=maintenance/.test(wol) && /"kind":k/.test(wol));
+		// The zsh side for real, with HOME pointed at a scratch directory (the script's state dir is ~/.local/share/vmh000-xcpng):
+		// the wrapped command prints the owner record as it exists DURING the run. The real ops lock is never touched.
+		const home = join(dir, "t4-home"), sdir = join(home, ".local", "share", "vmh000-xcpng");
+		mkdirSync(sdir, { recursive: true });
+		const wol = join(PROJECT, "scripts", "with-ops-lock.sh");
+		const run = (args: string[]) => spawnSync("/bin/zsh", [wol, ...args, "--", "/bin/cat", join(sdir, "ops.lock", "owner.json")], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 30_000 });
+		const mr = run(["--vm", "x", "--maintenance", "t4 test"]);
+		let mo: any = null; try { mo = JSON.parse(mr.stdout.slice(mr.stdout.indexOf("{"))); } catch {}
+		check("lock: with-ops-lock.sh --maintenance writes kind maintenance (and the vms) into owner.json during the run", mr.status === 0 && mo?.kind === "maintenance" && JSON.stringify(mo?.vms) === '["x"]' && mo?.op === "t4 test", `${mr.status} ${mr.stdout.slice(0, 200)} ${mr.stderr.slice(0, 200)}`);
+		const pr = run(["t4 plain"]);
+		let po: any = null; try { po = JSON.parse(pr.stdout.slice(pr.stdout.indexOf("{"))); } catch {}
+		check("lock: without --maintenance the record has no kind", pr.status === 0 && po !== null && !("kind" in po), `${pr.status} ${pr.stdout.slice(0, 200)}`);
+		check("lock: the scratch lock was released and the real one untouched by the test", !existsSync(join(sdir, "ops.lock")));
+		rmSync(home, { recursive: true, force: true });
 	}
 	{
 		// E093: a stale-lock takeover must take over only the lock it judged stale. Two parties that both judged it stale

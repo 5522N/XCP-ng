@@ -339,8 +339,9 @@ export type HwState = {
  */
 export function decideOverheat(findings: Finding[], st: HwState, cfg: HwConfig, lock: { kind?: string } | null, guestsDown: boolean, pctOfCritical: number): "none" | "shutdown" | "powerbutton" | "refuse-maintenance" {
 	const critical = findings.some((f) => f.key.startsWith("temp:") && f.level === "critical");
-	const escalate = guestsDown && pctOfCritical >= cfg.pct.powerbutton / 100;
-	const act = guestsDown ? (escalate && st.a1?.phase !== "powerbutton") : critical;
+	// A1b is the escalation AFTER A1 shut the guests: it needs A1's record (st.a1), not merely guests that happen to be down.
+	const escalate = guestsDown && st.a1 !== null && pctOfCritical >= cfg.pct.powerbutton / 100;
+	const act = guestsDown ? (escalate && st.a1!.phase !== "powerbutton") : critical;
 	if (!act) return "none";
 	if (lock?.kind === "maintenance") return "refuse-maintenance";
 	return guestsDown ? "powerbutton" : "shutdown";
@@ -358,19 +359,31 @@ export function decideOverheat(findings: Finding[], st: HwState, cfg: HwConfig, 
 export function decideHung(p: Probes, st: HwState, cfg: HwConfig, lock: { kind?: string } | null, nowMs: number): { action: "none" | "clock" | "nmi" | "force" | "refuse-maintenance" | "breaker"; silentSince: string | null } {
 	// Not a hang: the monitor cannot see (router or iLO silent), the machine is not running normally, or something answers.
 	if (!p.router || !p.ilo || p.power !== "On" || p.post !== "FinishedPost" || p.dom0 || p.xapi || p.xo || p.keep) return { action: "none", silentSince: null };
+	const r = hungStep(st, cfg, nowMs);
+	// While the owner holds a maintenance lock nothing acts and the clock is cleared (not started), so the host gets a
+	// fresh silentMin after the lock ends; "refuse-maintenance" says an action was due, for the caller's record.
+	if (lock?.kind === "maintenance") return { action: r.action === "nmi" || r.action === "force" ? "refuse-maintenance" : "none", silentSince: null };
+	return r;
+}
+/** decideHung without the lock: everything is silent and the monitor can see. Unparseable timestamps fail safe. */
+function hungStep(st: HwState, cfg: HwConfig, nowMs: number): { action: "none" | "clock" | "nmi" | "force" | "breaker"; silentSince: string | null } {
 	let since = st.silentSince !== null ? Date.parse(st.silentSince) : NaN;
 	if (Number.isNaN(since)) since = nowMs; // no clock yet (or an unreadable one): it starts now
 	const silentSince = new Date(since).toISOString();
 	if (st.breaker) return { action: "none", silentSince };
 	const waiting = st.a2 !== null && st.a2.phase !== "done" && st.a2.phase !== "failed";
 	if (waiting) {
-		// A reset is under way: only the NMI's grace period can still lead to a step (the forced restart).
-		if (st.a2!.phase !== "nmi-sent" || nowMs - Date.parse(st.a2!.at) < cfg.nmiWaitMin * 60_000) return { action: "none", silentSince };
-		return { action: lock?.kind === "maintenance" ? "refuse-maintenance" : "force", silentSince };
+		const at = Date.parse(st.a2!.at);
+		// A reset is under way. Only the NMI's grace period can still lead to a step (the forced restart), and only if the
+		// host has been silent ever since the NMI: a clock that began after it means the host answered in between, so the
+		// normal path below (15-minute clock, 24 h breaker) applies again. An unreadable time is never a licence to force.
+		const silentSinceNmi = st.silentSince !== null && since <= at;
+		if (Number.isNaN(at)) return { action: "none", silentSince };
+		if (silentSinceNmi) return { action: st.a2!.phase === "nmi-sent" && nowMs - at >= cfg.nmiWaitMin * 60_000 ? "force" : "none", silentSince };
 	}
 	if (nowMs - since < cfg.silentMin * 60_000) return { action: "clock", silentSince };
-	if (lock?.kind === "maintenance") return { action: "refuse-maintenance", silentSince };
-	// Never a second reset inside 24 h: a repeat hang means the cause is not found, and a person must look.
-	if (st.lastResetAt !== null && nowMs - Date.parse(st.lastResetAt) < 24 * 3600_000) return { action: "breaker", silentSince };
+	// Never a second reset inside 24 h: a repeat hang means the cause is not found, and a person must look. A
+	// lastResetAt that cannot be read counts as recent.
+	if (st.lastResetAt !== null) { const lr = Date.parse(st.lastResetAt); if (Number.isNaN(lr) || nowMs - lr < 24 * 3600_000) return { action: "breaker", silentSince }; }
 	return { action: "nmi", silentSince };
 }
