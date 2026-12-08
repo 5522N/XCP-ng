@@ -42,7 +42,7 @@ import { sbxSelftest } from "./sbx-selftest.ts";
 import { createGuard, parseGwLog, type GwEvent } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
 import { hardwareSelftest } from "./hardware-selftest.ts";
-import { changesRow, createHardware, type HwVm } from "./hardware.ts";
+import { changesRow, createHardware, withinMs, type HwVm } from "./hardware.ts";
 import { createIlo } from "./ilo.ts";
 import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, patchTriggerDue, remediationProblem, type KrVm } from "./autopilot.ts";
 import { patchLockHeld, psList } from "./patch-lock.ts";
@@ -1510,11 +1510,15 @@ function hardwareDeps() {
 		keepNames: () => Object.keys(keepRunning()),
 		shutdown: async (uuid: string) => {
 			if (!uuidOk(uuid)) return false;
-			try { await xoPost(`vms/${uuid}/actions/clean_shutdown?sync=true`); return true; } catch { return false; } finally { cache.clear(); }
+			// 120 s (withinMs), not xoPost's 600 s: a guest hanging in its clean shutdown must not hold the monitor's run; it
+			// counts as failed and the next run retries it (XO's own task goes on).
+			try { await withinMs(xoPost(`vms/${uuid}/actions/clean_shutdown?sync=true`), 120_000, "XO clean_shutdown"); return true; } catch { return false; } finally { cache.clear(); }
 		},
 		startVm: async (uuid: string) => {
 			if (!uuidOk(uuid)) return false;
-			try { await xoPost(`vms/${uuid}/actions/start?sync=true`); return true; } catch { return false; } finally { cache.clear(); }
+			// 120 s (withinMs), not xoPost's 600 s: a guest hanging in its start must not hold the monitor's run; it
+			// counts as failed and the next run retries it (XO's own task goes on).
+			try { await withinMs(xoPost(`vms/${uuid}/actions/start?sync=true`), 120_000, "XO start"); return true; } catch { return false; } finally { cache.clear(); }
 		},
 		// The autopilot's own switch (it re-reads it every cycle). Other keys in the file are kept; an unreadable file is
 		// replaced (switching OFF is the safe side). Recorded who did it, for autopilot-ctl.sh status.

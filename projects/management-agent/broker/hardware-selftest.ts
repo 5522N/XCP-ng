@@ -10,7 +10,7 @@ import {
 	type Baseline, type Ctrl, type Finding, type HwState, type LogEntry, type Prev, type Probes, type Readings,
 } from "./hw-rules.ts";
 import { createIlo, IloError } from "./ilo.ts";
-import { changesRow, createHardware, type HardwareDeps } from "./hardware.ts";
+import { changesRow, createHardware, withinMs, type HardwareDeps } from "./hardware.ts";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "hardware");
 const json = (n: string) => JSON.parse(readFileSync(join(FIX, n), "utf8"));
@@ -419,6 +419,7 @@ async function hardwareLoopSelftest(check: Check) {
 			shutdowns: [] as string[], starts: [] as string[], autopilotOff: 0, changes: [] as string[], health: 0, healthPass: true,
 			pushes: [] as { prio: number; title: string; text: string }[], logs: [] as string[], notes: [] as string[],
 			lockVal: null as { kind?: string; holder?: string } | null, imlTail: [] as LogEntry[],
+			refuse: [] as string[], hangUp: [] as string[],
 		};
 	};
 	const stateOf = (dir: string) => { try { return JSON.parse(readFileSync(join(dir, "hardware-state.json"), "utf8")); } catch { return null; } };
@@ -441,7 +442,12 @@ async function hardwareLoopSelftest(check: Check) {
 			probes: async () => ({ ...e.probes }),
 			vms: async () => e.vms.map((v) => ({ ...v })),
 			keepNames: () => e.keep,
-			shutdown: async (uuid: string) => { e.shutdowns.push(uuid); const v = e.vms.find((x) => x.uuid === uuid); if (v) v.running = false; return true; },
+			shutdown: async (uuid: string) => {
+				e.shutdowns.push(uuid);
+				// refuse: XO reports the clean shutdown failed; hangUp: the deps' own time limit fired (withinMs rejects).
+				if (e.refuse.includes(uuid)) return false;
+				if (e.hangUp.includes(uuid)) throw new Error("XO clean_shutdown: no answer within 120 s");
+				const v = e.vms.find((x) => x.uuid === uuid); if (v) v.running = false; return true; },
 			startVm: async (uuid: string) => { e.starts.push(uuid); const v = e.vms.find((x) => x.uuid === uuid); if (v) v.running = true; return true; },
 			autopilotOff: async () => { e.autopilotOff++; },
 			health: async () => { e.health++; return { pass: e.healthPass, line: e.healthPass ? "11 PASS" : "FAIL dom0 storage" }; },
@@ -761,6 +767,56 @@ async function hardwareLoopSelftest(check: Check) {
 			await step(e, h, 2);
 			check("loop: the log finding stays in status after its tick (24 h)", (h.status() as any).findings.some((f: any) => f.key.startsWith("iml:2")));
 		}
+		// ---- task review round 2: A1 episodes, re-run pushes, timed-out shutdowns, the start gate on a hung controller ----
+		{
+			const e = newEnv({ overheat: "act" }); e.refuse = ["u-lab"]; const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 20); // 10 min hot
+			const runs = e.shutdowns.filter((u) => u === "u-lab").length;
+			check("loop A1: a guest that refuses its shutdown is retried every 2 min, but the result is pushed and logged ONCE while it stays the same",
+				runs >= 4 && pushed(e, 2, /guest\(s\) shut down/) === 1 && e.logs.filter((l) => /A1 shutdown run ended/.test(l)).length === 1 && e.autopilotOff === runs && e.changes.length === 1,
+				JSON.stringify({ runs, pushes: e.pushes.filter((p) => p.prio === 2).map((p) => p.text), ap: e.autopilotOff }));
+			e.refuse = []; await step(e, h, 5);
+			check("loop A1: when the failure set changes (the guest finally stops) one more push says so", pushed(e, 2, /guest\(s\) shut down/) === 2 && !(h.status() as any).a1.stopped.includes("u-xo"));
+		}
+		{
+			const e = newEnv({ overheat: "act" }); e.hangUp = ["u-lab"]; const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			const s1: any = h.status();
+			check("loop A1: a shutdown that hits its time limit counts as failed (not on the stopped list), the run still ends",
+				s1.a1?.phase === "down" && !s1.a1.stopped.includes("u-lab") && s1.a1.stopped.length === 3 && e.logs.some((l) => /no answer within 120 s/.test(l)), JSON.stringify(s1.a1));
+			e.hangUp = []; await step(e, h, 5);
+			check("loop A1: the next run retries the timed-out guest", e.shutdowns.filter((u) => u === "u-lab").length === 2 && (h.status() as any).a1.stopped.includes("u-lab"));
+		}
+		{
+			const e = newEnv({ overheat: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			const firstAt = (h.status() as any).a1?.at;
+			setSlot(e, 45); await step(e, h, 62); // 31 min cool
+			check("loop A1: 30 min without a temperature alert closes the episode (logged); the a1 record stays for the owner",
+				e.logs.some((l) => /episode .* closed/.test(l)) && (h.status() as any).a1?.at === firstAt && e.starts.length === 0, JSON.stringify(e.logs.slice(-2)));
+			// XO cannot be read now, and the controller climbs to 96 C: the old a1 must not count as "guests down".
+			const all = e.vms; for (const v of all) v.running = true; e.vms = [] as Vm[];
+			setSlot(e, 96); await step(e, h, 4);
+			check("loop A1b: an OLD a1 (closed episode) with XO unreadable never presses the power button; the 'could NOT shut' push goes out instead",
+				e.resets.length === 0 && pushed(e, 2, /could NOT shut/) === 1, JSON.stringify({ r: e.resets.map((r) => r.type), p: e.pushes.filter((p) => p.prio === 2).map((p) => p.text) }));
+			// XO answers again (the owner had started the guests): a new episode, handled as a first one.
+			e.vms = all; setSlot(e, 45); await step(e, h, 2); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			const s2: any = h.status();
+			check("loop A1: a second episode switches the autopilot off again, writes its own CHANGES row and gets a new a1.at",
+				e.autopilotOff === 2 && e.changes.length === 2 && s2.a1?.at !== firstAt && s2.a1?.phase === "down", JSON.stringify({ ap: e.autopilotOff, ch: e.changes.length, a1: s2.a1 }));
+		}
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await toForce(e, h);
+			for (const v of e.vms) v.running = v.uuid === "u-xo";
+			back(e); await step(e, h, 2); // booting -> health -> starting, one VM started
+			setSlot(e, 0); await step(e, h, 3); // the controller's slot sensor goes offline again (it hangs)
+			const s: any = h.status();
+			check("loop A2: a sensor-offline:ctrl alert after the restart stops the staged starts (phase done, priority-2 push)",
+				s.a2?.phase === "done" && e.starts.length <= 1 && pushed(e, 2, /starts stopped at a hardware alert/) === 1, JSON.stringify({ st: e.starts, a2: s.a2?.phase, p: e.pushes.map((x) => x.text).slice(-3) }));
+		}
+		check("withinMs: a promise that never settles is rejected at the limit; a quick one passes its value",
+			await withinMs(new Promise(() => {}), 20, "XO x").then(() => false, (err) => /no answer within/.test(String(err))) && (await withinMs(Promise.resolve(7), 1000, "y")) === 7);
 		// ---- status shape (ruling 2) and the CHANGES.md row formatter ----
 		{
 			const e = newEnv(); const h = mk(e); await h.slowTick(); await step(e, h);

@@ -70,6 +70,10 @@ const LOG_KEEP_MS = 24 * 3600_000;
 const PAUSE_MAX_MS = 30 * MIN;
 /** A1 re-runs (guests that did not stop) at most this often. */
 const A1_RETRY_MS = 2 * MIN;
+/** An overheat episode ends after this long with no temperature finding at alert or above (and a readable thermal
+ *  document): the next overheat is then a new episode (autopilot off again, a new CHANGES row, a new a1.at), and an old
+ *  a1 record no longer counts for A1b or for "guests are down" when XO cannot be read. Guests are never restarted. */
+const A1_EPISODE_COOL_MS = 30 * MIN;
 const RANK: Record<Level, number> = { info: 0, watch: 1, alert: 2, critical: 3 };
 const TITLE = "Hardware monitor";
 
@@ -137,7 +141,22 @@ type Saved = {
 	a2x: { started: string[]; failed: string[]; pausedSince: string | null };
 	/** when the last A1 shutdown run ended (re-runs for guests that did not stop wait A1_RETRY_MS) */
 	a1LastRun: string | null;
+	/** the current A1 episode has ended (cool for A1_EPISODE_COOL_MS); st.a1 stays as the owner's record of what stopped */
+	a1Closed: boolean;
+	/** since when no temperature finding at alert or above has been seen (null while one is) */
+	a1CoolSince: string | null;
+	/** the failure set of the last A1 run (sorted names joined), so pushes and LOG lines repeat only when it changes */
+	a1Failed: string | null;
 };
+/** `p`, or a rejection after `ms` (real time). For the monitor's own XO actions: a guest that hangs in its clean
+ *  shutdown must not hold the A1 run (and with it the overheat decision) for XO's own 10-minute limit. The action itself
+ *  goes on in XO; the caller counts it as failed and the next run retries it. */
+export function withinMs<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+	return new Promise<T>((resolve, reject) => {
+		const timer = setTimeout(() => reject(new Error(`${what}: no answer within ${Math.round(ms / 1000)} s`)), ms);
+		p.then((v) => { clearTimeout(timer); resolve(v); }, (e) => { clearTimeout(timer); reject(e); });
+	});
+}
 
 export function createHardware(d: HardwareDeps) {
 	const now = () => (d.now ? d.now() : Date.now());
@@ -158,7 +177,7 @@ export function createHardware(d: HardwareDeps) {
 		v: 1, st: { silentSince: null, a1: null, a2: null, lastResetAt: null, breaker: false, observedTicks: { overheat: 0, hung: 0 }, wouldAct: [] },
 		base: { fansMissing: [], psus: {}, health: "", firmware: "" }, baseHave: { thermal: false, system: false, power: false },
 		prev: { hot: {}, seenLog: { iml: "", iel: "" } }, lastTickAt: null, lastPct: null, readings: null, active: {}, logFindings: [], known: [],
-		marks: {}, a2x: { started: [], failed: [], pausedSince: null }, a1LastRun: null,
+		marks: {}, a2x: { started: [], failed: [], pausedSince: null }, a1LastRun: null, a1Closed: false, a1CoolSince: null, a1Failed: null,
 	});
 	let S = fresh();
 	let stateLost: string | undefined, saveError: string | undefined;
@@ -275,19 +294,25 @@ export function createHardware(d: HardwareDeps) {
 	};
 	const shutdownOrder = (list: HwVm[]) => [...list.filter((v) => v.tags.includes("sandbox")), ...list.filter((v) => !v.tags.includes("sandbox") && v.tags.includes("agent-built")),
 		...list.filter((v) => !v.tags.includes("sandbox") && !v.tags.includes("agent-built"))];
+	/** An A1 episode is open: a1 exists and has not been closed by a cool period. */
+	const a1Open = () => S.st.a1 !== null && !S.a1Closed;
 	function startA1(list: HwVm[], cause: string, holder: string | undefined) {
-		const first = S.st.a1 === null;
-		const before = S.st.a1;
-		S.st.a1 = first ? { at: iso(now()), stopped: [], phase: "shutting" } : { ...S.st.a1!, phase: "shutting" };
-		if (!save()) { S.st.a1 = before; once("a1:nosave", () => push(2, "Overheat: could NOT act (the monitor's state could not be saved). Check the host now.")); return; }
+		// First run of an EPISODE (none yet, or the last one closed): a new a1.at; the uuids stopped in earlier episodes
+		// stay on the owner's list (nothing restarts them).
+		const first = !a1Open();
+		const before = { a1: S.st.a1, closed: S.a1Closed, failedSet: S.a1Failed };
+		S.st.a1 = first ? { at: iso(now()), stopped: [...(S.st.a1?.stopped ?? [])], phase: "shutting" } : { ...S.st.a1!, phase: "shutting" };
+		if (first) { S.a1Closed = false; S.a1Failed = null; }
+		if (!save()) { S.st.a1 = before.a1; S.a1Closed = before.closed; S.a1Failed = before.failedSet; once("a1:nosave", () => push(2, "Overheat: could NOT act (the monitor's state could not be saved). Check the host now.")); return; }
 		a1Busy = true;
 		const targets = shutdownOrder(candidates(list));
 		const noAddr = list.some((v) => v.ip === d.xoVmIp) ? 0 : list.filter((v) => v.running && v.ip === null).length;
 		const extra = noAddr ? `; ${noAddr} VM(s) without an address left running (the XO VM could not be identified by its address)` : "";
 		later(async () => {
 			try {
+				// Every run switches the autopilot off (idempotent): the owner may have switched it on between runs.
+				try { await d.autopilotOff(`hardware monitor A1 (overheat): ${cause}`); } catch (e) { once(`a1:apoff:${S.st.a1!.at}`, () => logmd(`could not switch the autopilot off: ${errText(e)}`)); }
 				if (first) {
-					try { await d.autopilotOff(`hardware monitor A1 (overheat): ${cause}`); } catch (e) { logmd(`could not switch the autopilot off: ${errText(e)}`); }
 					push(2, `Overheat: ${cause}. Shutting down ${targets.length} guest(s), XO left running${extra}.`);
 					logmd(`A1 overheat (${cause}): autopilot off; clean shutdown through XO of ${targets.map((v) => v.name).join(", ") || "no guests"}; XO VM left running${extra}${holder ? `; ops lock held by ${holder} (not waited for)` : ""}.`);
 					changes(`Hardware monitor A1 (overheat: ${cause}): autopilot switched off; clean shutdown of ${targets.map((v) => v.name).join(", ") || "no guests"}${extra}`,
@@ -295,17 +320,25 @@ export function createHardware(d: HardwareDeps) {
 						"Once the cause is fixed: start the stopped VMs again (hardware-ctl.sh status lists them) and switch the autopilot on (autopilot-ctl.sh on)");
 				}
 				let ok = 0;
-				const failed: string[] = [];
+				const failed: string[] = [], errors: string[] = [];
 				for (const v of targets) {
 					let r = false;
-					try { r = await d.shutdown(v.uuid); } catch (e) { logmd(`clean shutdown of ${v.name} failed: ${errText(e)}`); }
+					// A throw (including the deps' own time limit) is a failed shutdown; the next run retries it.
+					try { r = await d.shutdown(v.uuid); } catch (e) { errors.push(`${v.name}: ${errText(e)}`); }
 					if (r) { ok++; if (!S.st.a1!.stopped.includes(v.uuid)) S.st.a1!.stopped.push(v.uuid); save(); } else failed.push(v.name);
 				}
 				S.st.a1 = { ...S.st.a1!, phase: "down" };
 				S.a1LastRun = iso(now());
+				// Re-runs (every A1_RETRY_MS while a guest refuses) push and log only when the outcome changes: the first run
+				// of an episode, or a different set of failed guests.
+				const failedSet = [...failed].sort().join(",");
+				const changed = first || failedSet !== S.a1Failed;
+				S.a1Failed = failedSet;
 				save();
-				logmd(`A1 shutdown run ended: ${ok} of ${targets.length} guest(s) shut down${failed.length ? `; failed: ${failed.join(", ")}` : ""}.`);
-				if (first || failed.length) push(2, `Overheat: ${ok} of ${targets.length} guest(s) shut down${failed.length ? `, ${failed.length} failed` : ""}. Nothing restarts by itself.`);
+				if (changed) {
+					logmd(`A1 shutdown run ended: ${ok} of ${targets.length} guest(s) shut down${failed.length ? `; failed: ${failed.join(", ")}` : ""}${errors.length ? ` (${errors.join("; ")})` : ""}.`);
+					push(2, `Overheat: ${ok} of ${targets.length} guest(s) shut down${failed.length ? `, ${failed.length} failed (retrying every ${A1_RETRY_MS / MIN} min)` : ""}. Nothing restarts by itself.`);
+				}
 			} finally { a1Busy = false; triggerSlow(); }
 		});
 	}
@@ -381,7 +414,7 @@ export function createHardware(d: HardwareDeps) {
 						let h: { pass: boolean; line: string };
 						try { h = await d.health(); } catch (e) { h = { pass: false, line: errText(e) }; }
 						if (!h.pass) { S.st.a2 = { ...S.st.a2!, phase: "failed" }; tripBreaker(`host-health failed after the forced restart (${h.line.slice(0, 80)})`); return; }
-						if (S.st.a1) {
+						if (a1Open()) {
 							S.st.a2 = { ...S.st.a2!, phase: "done" }; save();
 							logmd(`A2: host back after the forced restart and host-health passed; an overheat shutdown (A1) was in force, so no VM is started (the owner decides).`);
 							push(2, `Host back after a forced restart, health passed. An overheat shutdown was in force: nothing started.`);
@@ -413,9 +446,11 @@ export function createHardware(d: HardwareDeps) {
 		};
 		if (todo.length === 0) { finish("all recorded VMs started"); return; }
 		// Gate on temperatures only (temp:* findings): an IML entry from the reboot is not a reason to keep VMs down.
+		// Pause on a temperature at watch; stop on a temperature, an offline sensor (the controller's slot sensor vanishes
+		// when it hangs) or a vanished controller at alert or above (design: "stop starting if one reaches alert").
 		const temps = findings.filter((f) => f.key.startsWith("temp:"));
-		const hot = temps.find((f) => RANK[f.level] >= RANK.alert);
-		if (hot) { finish(`starts stopped at a temperature alert (${hot.text})`); return; }
+		const hot = findings.find((f) => (f.key.startsWith("temp:") || f.key.startsWith("sensor-offline:") || f.key === "ctrl:gone") && RANK[f.level] >= RANK.alert);
+		if (hot) { finish(`starts stopped at a hardware alert (${hot.text})`); return; }
 		if (!thermalOk || temps.some((f) => f.level === "watch")) {
 			S.a2x.pausedSince ??= iso(t);
 			if (t - Date.parse(S.a2x.pausedSince) > PAUSE_MAX_MS) finish(`starts stopped: temperatures not clear for ${PAUSE_MAX_MS / MIN} min`);
@@ -537,8 +572,21 @@ export function createHardware(d: HardwareDeps) {
 			// ---- A1 / A1b ----
 			if (thermal && cfg.overheat === "observe") S.st.observedTicks.overheat++;
 			if (!a1Busy) {
-				const guestsDown = vmsNow ? candidates(vmsNow).length === 0 : S.st.a1 !== null && S.st.a1.phase !== "shutting";
-				const oh = decideOverheat(findings, S.st, cfg, lock, guestsDown, pctLow);
+				// Episode bookkeeping: a cool period (no temperature finding at alert or above, thermal readable) of
+				// A1_EPISODE_COOL_MS closes the open episode. An unreadable thermal document is neither hot nor cool.
+				const heat = findings.some((f) => f.key.startsWith("temp:") && RANK[f.level] >= RANK.alert);
+				if (heat) S.a1CoolSince = null;
+				else if (thermal) S.a1CoolSince ??= at;
+				if (a1Open() && S.a1CoolSince && t - Date.parse(S.a1CoolSince) >= A1_EPISODE_COOL_MS) {
+					S.a1Closed = true;
+					logmd(`overheat episode of ${S.st.a1!.at} closed: no temperature alert for ${A1_EPISODE_COOL_MS / MIN} min. The guests it stopped stay down (the owner starts them); a new overheat starts a new episode.`);
+				}
+				// "Guests down" without a VM list: only when THIS episode's shutdown run has finished. An old a1 record never
+				// stands in for a list (it could press the power button with guests running).
+				const runDone = a1Open() && S.st.a1!.phase !== "shutting" && S.a1LastRun !== null && Date.parse(S.a1LastRun) >= Date.parse(S.st.a1!.at);
+				const guestsDown = vmsNow ? candidates(vmsNow).length === 0 : runDone;
+				// decideOverheat sees a1 only while its episode is open (A1b's "A1 ran" guard).
+				const oh = decideOverheat(findings, a1Open() ? S.st : { ...S.st, a1: null }, cfg, lock, guestsDown, pctLow);
 				const cause = findings.find((f) => f.key.startsWith("temp:") && f.level === "critical")?.text ?? `${Math.round(pctLow * 100)} % of a critical limit`;
 				if (oh === "none") clearMarks("wa:overheat:");
 				if (oh === "none") clearMarks("oh:");
@@ -547,7 +595,7 @@ export function createHardware(d: HardwareDeps) {
 				else if (oh === "shutdown") {
 					const lastRun = S.a1LastRun ? Date.parse(S.a1LastRun) : NaN;
 					if (!vmsNow) once("oh:no-xo", () => { push(2, "Overheat: could NOT shut the guests down (XO cannot be read). Check the host now."); logmd(`A1 due (${cause}) but XO's VM list cannot be read: no guest was shut down.`); });
-					else if (S.st.a1 === null || !(t - lastRun < A1_RETRY_MS)) startA1(vmsNow, cause, lock?.holder);
+					else if (!a1Open() || !(t - lastRun < A1_RETRY_MS)) startA1(vmsNow, cause, lock?.holder);
 				} else if (oh === "powerbutton") await pressPowerButton(sys?.state, pctLow);
 			}
 
