@@ -10,6 +10,9 @@ import {
 	type Baseline, type Ctrl, type Finding, type HwState, type LogEntry, type Prev, type Probes, type Readings,
 } from "./hw-rules.ts";
 import { createIlo, IloError } from "./ilo.ts";
+import { createDecipheriv, createHmac } from "node:crypto";
+import { gunzipSync } from "node:zlib";
+import { createPush, e2eEncrypt, pushText } from "./push.ts";
 import { changesRow, createHardware, withinMs, type HardwareDeps } from "./hardware.ts";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "hardware");
@@ -861,5 +864,109 @@ async function hardwareLoopSelftest(check: Check) {
 		check("changesmd: one table row, local date and time, pipes escaped, one line", row === "| 2026-12-08 09:05 | Overheat \\| shut guests | vmh host | start them again |", row);
 	} finally {
 		for (const d of dirs) { try { chmodSync(d, 0o700); } catch {} rmSync(d, { recursive: true, force: true }); }
+	}
+	await pushSelftest(check);
+}
+
+// ---- push.ts (task 6): the Pushover sender, with a fake curl; no network, no Keychain ----
+async function pushSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
+	const TOKEN = "tok-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", USER = "usr-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+	const KEY = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+	const sv = ["192.0.2.7", "vm-alpha", "host-01"];
+	const t = pushText("vm-alpha at 192.0.2.7 mac 02:00:00:00:00:01 see https://x.example/p now on host-01", sv);
+	check("push: pushText removes an address, a VM name, a MAC and a link", !/192\.0\.2|vm-alpha|02:00|x\.example|host-01/.test(t) && t.includes("[vm]") && t.includes("[host]"), t);
+	check("push: pushText clips 300 characters to 200 and drops line breaks", pushText("a".repeat(300), []).length === 200 && !/\n/.test(pushText("a\nb", [])));
+	check("push: a short VM name only matches as a whole word", pushText("xo and next", ["xo"]) === "[vm] and next", pushText("xo and next", ["xo"]));
+	type Call = { cmd: string; args: string[]; input: string };
+	const mkEnv = (items: Record<string, string>, curl: (c: Call) => { code: number; out: string } = () => ({ code: 0, out: "200" })) => {
+		const calls: Call[] = [], macs: string[] = [], logs: string[] = [];
+		let clock = 1_000_000;
+		const p = createPush({
+			secret: async (n) => items[n] ?? null,
+			run: async (cmd, args, opts) => { const c = { cmd, args, input: opts?.input ?? "" }; calls.push(c); const r = curl(c); return { code: r.code, out: r.out, err: "" }; },
+			mac: async (ti, x) => { macs.push(`${ti}|${x}`); }, logmd: async (x) => { logs.push(x); }, siteValues: () => sv, now: () => clock,
+		});
+		return { p, calls, macs, logs, tick: (ms: number) => { clock += ms; } };
+	};
+	const fields = (input: string) => Object.fromEntries([...input.matchAll(/^form-string = "(.*)"$/gm)].map((m) => { const i = m[1].indexOf("="); return [m[1].slice(0, i), m[1].slice(i + 1)]; }));
+	// 1. a normal push: fields on stdin, secrets never on the command line
+	{
+		const e = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER });
+		const r = await e.p.send(1, "Host monitor", "Fan 3 failed on vm-alpha");
+		const c = e.calls[0], f = fields(c?.input ?? "");
+		check("push: a good send is 'sent' with token, user, priority, title and scrubbed message on stdin", r === "sent" && f.token === TOKEN && f.user === USER && f.priority === "1" && f.message === "Fan 3 failed on [vm]" && !("encrypted" in f), JSON.stringify(f).replace(TOKEN, "T").replace(USER, "U"));
+		check("push: the curl argv never contains the token or the user key and uses -K -", !!c && !c.args.join(" ").includes(TOKEN) && !c.args.join(" ").includes(USER) && c.args.includes("-K") && c.args.includes("--max-time") && c.args.includes("https://api.pushover.net/1/messages.json"), c?.args.join(" "));
+		check("push: no E2E key means one LOG line (once an hour), not two", e.logs.length === 1 && /not configured/.test(e.logs[0]), JSON.stringify(e.logs));
+		await e.p.send(1, "Host monitor", "again");
+		check("push: the E2E-not-configured line is not repeated within the hour", e.logs.length === 1, JSON.stringify(e.logs));
+		e.tick(3_600_001); await e.p.send(1, "Host monitor", "later");
+		check("push: ... and comes again after an hour", e.logs.length === 2, JSON.stringify(e.logs));
+	}
+	// 2. quotes and backslashes are escaped, a line break in a secret is refused
+	{
+		const e = mkEnv({ PUSHOVER_APP_TOKEN: 'a"b\\c', PUSHOVER_USER_KEY: USER });
+		await e.p.send(0, "T", "x");
+		check("push: quote and backslash in a value are escaped for curl's config", /^form-string = "token=a\\"b\\\\c"$/m.test(e.calls[0]?.input ?? ""), e.calls[0]?.input.slice(0, 60));
+		const bad = mkEnv({ PUSHOVER_APP_TOKEN: "ab\ncd", PUSHOVER_USER_KEY: USER });
+		const r = await bad.p.send(0, "T", "x");
+		check("push: a token with a line break is refused, nothing is run, the Mac shows it", r === "mac" && bad.calls.length === 0 && bad.macs.length === 1);
+	}
+	// 3. priority 2 adds retry and expire; rate limit of 6 non-emergency per rolling hour
+	{
+		const e = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER });
+		const f2 = async () => { await e.p.send(2, "T", "emergency"); return fields(e.calls[e.calls.length - 1].input); };
+		const f = await f2();
+		check("push: priority 2 carries retry=60 and expire=3600", f.priority === "2" && f.retry === "60" && f.expire === "3600", JSON.stringify({ p: f.priority, r: f.retry, x: f.expire }));
+		const n0 = e.calls.length;
+		const rs: string[] = [];
+		for (let i = 0; i < 7; i++) rs.push(await e.p.send(1, "T", `m${i}`));
+		check("push: the seventh normal send in an hour is 'limited' and goes to the Mac", rs.slice(0, 6).every((x) => x === "sent") && rs[6] === "limited" && e.calls.length === n0 + 6 && e.macs.length === 1, rs.join(","));
+		const r2 = await e.p.send(2, "T", "still urgent");
+		check("push: a priority-2 send after the limit is still sent", r2 === "sent");
+		check("push: the rate-limit LOG line is written once", e.logs.filter((l) => /rate limit/.test(l)).length === 1, JSON.stringify(e.logs));
+		e.tick(3_600_001);
+		check("push: normal sends work again after the hour", (await e.p.send(1, "T", "m")) === "sent");
+	}
+	// 4. missing items, HTTP and curl failures: Mac fallback, LOG once an hour
+	{
+		const e = mkEnv({ PUSHOVER_USER_KEY: USER });
+		const a = await e.p.send(1, "T", "x"), b = await e.p.send(1, "T", "y");
+		check("push: missing PUSHOVER_APP_TOKEN gives 'mac', the Mac is told each time, LOG.md once across two calls", a === "mac" && b === "mac" && e.macs.length === 2 && e.logs.length === 1 && e.calls.length === 0, JSON.stringify(e.logs));
+		const e2 = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER }, () => ({ code: 7, out: "" }));
+		check("push: a failing curl gives 'mac'", (await e2.p.send(1, "T", "x")) === "mac" && e2.macs.length === 1);
+		const e3 = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER }, () => ({ code: 0, out: "500" }));
+		const rr = [await e3.p.send(1, "T", "x"), await e3.p.send(1, "T", "y")];
+		check("push: HTTP 500 gives 'mac' and one LOG line for the two ticks", rr.join() === "mac,mac" && e3.logs.filter((l) => /HTTP 500/.test(l)).length === 1, JSON.stringify(e3.logs));
+		const e4 = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER });
+		const thrower = createPush({ secret: async () => { throw new Error("keychain locked"); }, run: async () => ({ code: 0, out: "200", err: "" }), mac: async () => { throw new Error("no osascript"); }, logmd: async () => { throw new Error("disk"); }, siteValues: () => [] });
+		check("push: a throwing Keychain, Mac and log never throw out of send()", (await thrower.send(1, "T", "x")) === "mac" && !!e4);
+	}
+	// 5. end-to-end encryption: decrypt what was sent with the documented scheme
+	{
+		const decrypt = (b64: string) => {
+			const raw = Buffer.from(b64, "base64"), key = Buffer.from(KEY, "hex");
+			const iv = raw.subarray(0, 16), mac = raw.subarray(raw.length - 32), ct = raw.subarray(16, raw.length - 32);
+			const want = createHmac("sha256", key).update(Buffer.concat([iv, ct])).digest();
+			const d = createDecipheriv("aes-256-cbc", key, iv);
+			return { macOk: want.equals(mac), plain: gunzipSync(Buffer.concat([d.update(ct), d.final()])).toString("utf8") };
+		};
+		const e = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER, PUSHOVER_E2E_KEY: KEY });
+		const r = await e.p.send(1, "Host monitor", "Fan 3 failed on vm-alpha");
+		const f = fields(e.calls[0].input);
+		const dm = decrypt(f.message), dt = decrypt(f.title);
+		check("push: with a key, encrypted=1 and message and title decrypt (gzip, AES-256-CBC, HMAC-SHA256 over IV+ciphertext) to the scrubbed text",
+			r === "sent" && f.encrypted === "1" && dm.macOk && dt.macOk && dm.plain === "Fan 3 failed on [vm]" && dt.plain === "Host monitor" && f.priority === "1" && !("url" in f), JSON.stringify({ r, enc: f.encrypted, dm, dt }));
+		check("push: the key is not in the argv, the stdin or the LOG, and no 'not configured' line is written", !e.calls[0].args.join(" ").includes(KEY) && !e.calls[0].input.includes(KEY) && e.logs.length === 0, JSON.stringify(e.logs));
+		check("push: e2eEncrypt is random per call (IV) and refuses a short key", e2eEncrypt("a", KEY) !== e2eEncrypt("a", KEY) && (() => { try { e2eEncrypt("a", "abcd"); return false; } catch { return true; } })());
+		const bad = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER, PUSHOVER_E2E_KEY: "tooshort" });
+		await bad.p.send(1, "T", "x");
+		check("push: a malformed E2E key sends unencrypted and says so once", fields(bad.calls[0].input).encrypted === undefined && bad.logs.length === 1 && /not 64 hex/.test(bad.logs[0]) && !bad.logs[0].includes("tooshort"), JSON.stringify(bad.logs));
+		// emergency refused when encrypted: repeated unencrypted, logged; non-emergency refusal is NOT downgraded
+		const em = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER, PUSHOVER_E2E_KEY: KEY }, (c) => ({ code: 0, out: /encrypted=1/.test(c.input) ? "400" : "200" }));
+		const er = await em.p.send(2, "T", "Host hung");
+		check("push: an encrypted priority-2 push the API refuses is repeated unencrypted and logged",
+			er === "sent" && em.calls.length === 2 && fields(em.calls[1].input).encrypted === undefined && fields(em.calls[1].input).message === "Host hung" && em.logs.some((l) => /sent unencrypted \(emergency\)/.test(l)), JSON.stringify(em.logs));
+		const nr = await em.p.send(1, "T", "Fan");
+		check("push: a refused encrypted NORMAL push is not downgraded (Mac instead)", nr === "mac" && em.calls.length === 3 && em.macs.length === 1);
 	}
 }

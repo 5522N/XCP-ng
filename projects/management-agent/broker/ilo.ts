@@ -22,6 +22,10 @@ import { parseLogPage, type LogEntry } from "./hw-rules.ts";
 /** The shape of broker.ts's run() (not exported there): the injected command runner, so tests can fake curl. */
 export type RunFn = (cmd: string, args: string[], opts?: { timeoutMs?: number; input?: string; maxBuffer?: number }) => Promise<{ code: number; out: string; err: string; incomplete?: "time limit" | "output limit" }>;
 
+/** Escape a value for a double-quoted curl config string (-K): backslash and double quote get a backslash. The caller
+ *  refuses line breaks first (they would end the config line). Shared with push.ts. */
+export const curlCfgEscape = (v: string): string => v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+
 export type IloErrorKind = "timeout" | "pin" | "auth" | "http" | "parse";
 export class IloError extends Error {
 	kind: IloErrorKind;
@@ -62,8 +66,7 @@ export function createIlo(o: {
 		if (!c || !c.user || !c.pass) throw new IloError("auth", `no ${role} credentials for the iLO; no request was sent`);
 		// A line break would end the curl config line early and could add options: refuse instead of escaping.
 		if (/[\r\n\0]/.test(c.user + c.pass)) throw new IloError("auth", `the ${role} credentials hold a control character; no request was sent`);
-		// curl config strings: backslash and double quote are escaped with a backslash.
-		const esc = (v: string) => v.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+		const esc = curlCfgEscape;
 		const input = `user = "${esc(c.user)}:${esc(c.pass)}"\n`;
 		const url = `https://${o.host}/redfish/v1/${rel}`;
 		// -w appends the HTTP status after the body on its own line; -k as in ilo-redfish.sh (the pin does the proving).

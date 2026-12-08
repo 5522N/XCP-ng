@@ -42,6 +42,7 @@ import { sbxSelftest } from "./sbx-selftest.ts";
 import { createGuard, parseGwLog, type GwEvent } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
 import { hardwareSelftest } from "./hardware-selftest.ts";
+import { createPush } from "./push.ts";
 import { changesRow, createHardware, withinMs, type HwVm } from "./hardware.ts";
 import { createIlo } from "./ilo.ts";
 import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, patchTriggerDue, remediationProblem, type KrVm } from "./autopilot.ts";
@@ -479,7 +480,7 @@ async function vms() {
 				locking_mode: typeof f.lockingMode === "string" ? f.lockingMode : null,
 				ipv4_allowed: Array.isArray(f.allowedIpv4Addresses) ? f.allowedIpv4Addresses.filter((a: unknown) => typeof a === "string") : [],
 				network_default_disabled: netLocked.get(f.$network) === true }));
-		return (list as any[]).map((v) => ({
+		const result = (list as any[]).map((v) => ({
 			networks: netsOf(v.uuid),
 			// F16: ip, os, distro and kernel come from the guest agent (xenstore keys the guest's root writes): guestIp() and
 			// guestText() bound them (below). The agent's tools also filter them by owner and label them (agent/src/skills.ts).
@@ -492,8 +493,12 @@ async function vms() {
 			vcpus: v.CPUs?.number ?? null, memory_gib: v.memory?.size ? GiB(v.memory.size) : null, tags: v.tags ?? [],
 			...vmRuntimeFields(v),
 		})).sort((a, b) => a.name.localeCompare(b.name));
+		lastVmNames = result.map((v) => v.name); // push.ts scrubs these names out of pushes (no network call at push time)
+		return result;
 	});
 }
+/** Names of the VMs in the last vms() read (empty until the first read): input for the Pushover text scrub. */
+let lastVmNames: string[] = [];
 /** F16 (security scan 2026-12-02): a guest-agent text field (os_version name, distro, uname), as the broker passes it on.
  *  The guest's root writes these xenstore keys, so they are untrusted text, but the earlier attempts' character-class
  *  checks refused real values (a Windows Server caption, "Pop!_OS", distro ids with "_"), so nothing is refused for its
@@ -1537,8 +1542,16 @@ function hardwareDeps() {
 			return { pass: r.code === 0 && !r.incomplete, line: fails.length ? `FAIL ${fails.join("; ")}` : r.incomplete ? `host-health.sh ${r.incomplete}` : `exit ${r.code}` };
 		},
 		lock: () => { const l = lockStatus(); return l.held && l.info ? { kind: l.info.kind, holder: l.info.holder } : null; },
-		// Task 6 replaces this with the Pushover sender; for now the Mac's notification centre.
-		push: async (_prio: -1 | 0 | 1 | 2, title: string, text: string) => { await notifyMac(title, text); },
+		// The Pushover sender (push.ts): Keychain PUSHOVER_APP_TOKEN / PUSHOVER_USER_KEY / PUSHOVER_E2E_KEY; any failure falls
+		// back to the Mac's notification centre and one LOG.md line an hour. Site values (addresses, MACs, VM names of the
+		// last vms() read, the host's name) are scrubbed out of every text.
+		push: (() => {
+			const sender = createPush({
+				secret: async (n: string) => (await secretGet(n)) ?? null, run, mac: notifyMac, logmd,
+				siteValues: () => [SITE.dom0, SITE.xo, SITE.agw, SITE.lanGw, SITE.ilo, SITE.lanPrefix, SITE.sbxPrefix, SITE.hostName, ...lastVmNames],
+			});
+			return async (prio: -1 | 0 | 1 | 2, title: string, text: string) => { await sender.send(prio, title, text); };
+		})(),
 		logmd, changesmd,
 		notify: async (t: string, x: string) => { await notifyMac(t, x); },
 	};
