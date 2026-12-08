@@ -658,6 +658,45 @@ async function hardwareLoopSelftest(check: Check) {
 			check("loop A2: breaker on while nmi-sent -> no ForceRestart, and exactly one priority-2 'forced restart skipped: breaker' push",
 				e.resets.length === 1 && e.pushes.filter((p) => p.prio === 2 && /skipped/i.test(p.text)).length === 1, JSON.stringify({ r: e.resets.map((r) => r.type), p: e.pushes.map((p) => p.text) }));
 		}
+		// ---- hardware-reset.json (hardware-ctl.sh reset): the loop clears the breaker; a1 / a2 close only on request ----
+		{
+			const seed = (e: Env, extra: any = {}) => {
+				const h0 = mk(e); void h0; // a first start writes nothing; the state is seeded by hand below
+				writeFileSync(join(e.dir, "hardware-state.json"), JSON.stringify({ v: 1, st: { silentSince: null, a1: { at: "2026-12-08T17:00:00.000Z", stopped: ["u-lab"], phase: "down" }, a2: { phase: "failed", at: "2026-12-08T17:00:00.000Z", running: [] }, lastResetAt: null, breaker: true, observedTicks: { overheat: 0, hung: 0 }, wouldAct: [] }, ...extra }));
+			};
+			const resetFile = (e: Env) => join(e.dir, "hardware-reset.json");
+			// breaker only: a1 and a2 stay as they were
+			{
+				const e = newEnv(); seed(e); writeFileSync(resetFile(e), JSON.stringify({ actor: "owner" }));
+				const h = mk(e); await step(e, h);
+				const st = stateOf(e.dir), s: any = h.status();
+				check("loop reset: the breaker is cleared, a1 stays open and a2 stays recorded when the file does not ask to close them",
+					st.st.breaker === false && s.breaker === false && st.a1Closed === false && st.st.a1 !== null && st.st.a2?.phase === "failed", JSON.stringify({ b: st.st.breaker, c: st.a1Closed, a2: st.st.a2 }));
+				check("loop reset: the request file is deleted and a LOG line names the actor", !existsSync(resetFile(e)) && e.logs.some((l) => /reset by owner/.test(l) && /breaker cleared/.test(l)), JSON.stringify(e.logs));
+			}
+			// a1 and a2 closed on request
+			{
+				const e = newEnv(); seed(e); writeFileSync(resetFile(e), JSON.stringify({ actor: "owner", a1: "close", a2: "close" }));
+				const h = mk(e); await step(e, h);
+				const st = stateOf(e.dir);
+				check("loop reset: {a1:close, a2:close} closes the overheat episode (record kept) and the finished a2", st.st.breaker === false && st.a1Closed === true && st.st.a1 !== null && st.st.a2 === null, JSON.stringify({ c: st.a1Closed, a1: st.st.a1, a2: st.st.a2 }));
+			}
+			// a2 still under way is never closed
+			{
+				const e = newEnv(); seed(e); const st0 = stateOf(e.dir); st0.st.a2.phase = "nmi-sent"; st0.st.a2.at = new Date(T0).toISOString(); silentHost(e); writeFileSync(join(e.dir, "hardware-state.json"), JSON.stringify(st0));
+				writeFileSync(resetFile(e), JSON.stringify({ actor: "owner", a2: "close" }));
+				const h = mk(e); await step(e, h);
+				check("loop reset: an a2 that is not finished (nmi-sent) is not closed", stateOf(e.dir).st.a2?.phase === "nmi-sent" && stateOf(e.dir).st.breaker === false, JSON.stringify(stateOf(e.dir).st.a2)); // host silent and the NMI fresh: the recovery step leaves it, and the reset must too
+			}
+			// unreadable file: deleted, nothing cleared
+			{
+				const e = newEnv(); seed(e); writeFileSync(resetFile(e), "{ not json");
+				const h = mk(e); await step(e, h);
+				const st = stateOf(e.dir);
+				check("loop reset: an unreadable request file is deleted, logged, and clears nothing (breaker still on, a1 open)",
+					!existsSync(resetFile(e)) && st.st.breaker === true && st.a1Closed === false && e.logs.some((l) => /hardware-reset\.json could not be read/.test(l)), JSON.stringify({ b: st.st.breaker, l: e.logs }));
+			}
+		}
 		// ---- review round: half-hung states, slow ticks, every reset outcome, locks, the start gate ----
 		const pushed = (e: Env, prio: number, re: RegExp) => e.pushes.filter((p) => p.prio === prio && re.test(p.text)).length;
 		const toForce = async (e: Env, h: ReturnType<typeof createHardware>) => { await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 41); };

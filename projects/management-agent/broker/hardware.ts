@@ -492,10 +492,47 @@ export function createHardware(d: HardwareDeps) {
 		} finally { slowRunning = false; }
 	}
 
+	/** hardware-reset.json (written by hardware-ctl.sh reset, owner only): clears the breaker, and closes a1 / a2 only when the
+	 *  file says {"a1":"close"} / {"a2":"close"}. Read at the start of a tick (also while the monitor is disabled), applied,
+	 *  saved, then deleted. An unreadable file is deleted and logged, and nothing is cleared. A close of a1 only marks the
+	 *  episode as over (the record of what stopped stays); a2 is closed only when it is finished (done or failed), never
+	 *  while an NMI, restart or boot wait is under way. A state that cannot be saved keeps the file for the next tick. */
+	function consumeReset() {
+		const f = join(d.stateDir, "hardware-reset.json");
+		if (!existsSync(f)) return;
+		const drop = () => { try { unlinkSync(f); } catch (e) { console.error(`hardware: cannot delete ${basename(f)}: ${errText(e)}`); } };
+		let raw: any;
+		try {
+			raw = JSON.parse(readFileSync(f, "utf8"));
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not a JSON object");
+		} catch (e) {
+			drop();
+			logmd(`hardware-reset.json could not be read (${errText(e)}); it was deleted and nothing was cleared.`);
+			return;
+		}
+		const actor = String(typeof raw.actor === "string" ? raw.actor : "an unknown session").replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 60);
+		const done: string[] = [];
+		if (S.st.breaker) done.push("breaker cleared");
+		S.st.breaker = false;
+		clearMarks("a2skip:"); clearMarks("hung:breaker");
+		if (raw.a1 === "close") {
+			if (S.st.a1 !== null && !S.a1Closed) { S.a1Closed = true; done.push("overheat episode (a1) closed"); } else done.push("a1: nothing open to close");
+		}
+		if (raw.a2 === "close") {
+			if (S.st.a2 && (S.st.a2.phase === "done" || S.st.a2.phase === "failed")) { S.st.a2 = null; done.push("hung-host record (a2) closed"); }
+			else done.push(S.st.a2 ? `a2 left as it is (phase ${S.st.a2.phase}: not finished)` : "a2: nothing to close");
+		}
+		if (!save()) { once("reset:nosave", () => logmd(`reset requested by ${actor} could not be saved; the request file is kept and tried again.`)); return; }
+		drop();
+		clearMarks("reset:nosave");
+		logmd(`reset by ${actor} (hardware-ctl.sh): ${done.join("; ") || "nothing to clear"}.`);
+	}
+
 	async function tick() {
 		if (ticking) return;
 		ticking = true;
 		try {
+			consumeReset();
 			const cfg = config();
 			if (!cfg.enabled) return;
 			const t = now(), at = iso(t);
