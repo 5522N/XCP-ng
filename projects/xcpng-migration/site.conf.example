@@ -52,7 +52,10 @@ SITE_XO=192.0.2.8
 # a new self-signed one): until then every XO call fails, saying the key does not match. The value below is a
 # placeholder of the right shape that matches no key.
 SITE_XO_PINNEDPUBKEY=sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-# The server's out-of-band controller (HPE iLO).
+# The server's out-of-band controller (HPE iLO). The broker's hardware monitor (phase 12) reads SITE_ILO and
+# SITE_ILO_PIN through broker/site.ts, so both are required there (a malformed pin stops the broker at start).
+# The user name for the iLO is not a site value: ilo-redfish.sh takes it from the Keychain item named by the
+# ILO_USER_ITEM environment variable (default: the literal Administrator).
 SITE_ILO=192.0.2.3
 # The iLO's pinned TLS public key: required by ilo-redfish.sh and ilo-rotate.sh (other scripts do not read it).
 # They send the iLO Administrator password only to a server presenting this key, and refuse to run without a

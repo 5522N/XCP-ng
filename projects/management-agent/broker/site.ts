@@ -19,6 +19,8 @@ export type Site = {
 	/** the LAN's default gateway */ lanGw: string;
 	/** the sandbox networks' first two octets (owner network n = <sbxPrefix>.n.0/24) */ sbxPrefix: string;
 	/** the host's name (XAPI name-label) */ hostName: string;
+	/** the host's out-of-band controller (HPE iLO) */ ilo: string;
+	/** the iLO's pinned TLS public key(s): sha256//<base64>, several joined with ";" (phase 12 iLO client) */ iloPin: string;
 };
 
 const OCTET = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
@@ -27,10 +29,13 @@ const SHAPES: Record<string, RegExp> = {
 	p3: new RegExp(`^${OCTET}\\.${OCTET}\\.${OCTET}$`),
 	p2: new RegExp(`^${OCTET}\\.${OCTET}$`),
 	s: /./,
+	// A curl --pinnedpubkey value: one or more sha256//<44-char base64 ending "="> joined by ";" (same rule as ilo-pin.sh).
+	pin: /^sha256\/\/[A-Za-z0-9+/]{43}=(;sha256\/\/[A-Za-z0-9+/]{43}=)*$/,
 };
 // The keys the broker needs, with their shapes (a subset of site.sh's required keys).
 const NEED: Record<string, string> = {
 	SITE_DOM0: "a", SITE_XO: "a", SITE_AGW: "a", SITE_LAN_GW: "a", SITE_LAN_PREFIX: "p3", SITE_SBX_PREFIX: "p2", SITE_HOST_NAME: "s",
+	SITE_ILO: "a", SITE_ILO_PIN: "pin",
 };
 
 /** Parse site.conf text into a key → value map (no validation). Throws on a malformed line. */
@@ -56,7 +61,8 @@ export function siteFrom(kv: Record<string, string>, env: NodeJS.ProcessEnv, whe
 		return v;
 	};
 	return { dom0: get("SITE_DOM0"), xo: get("SITE_XO"), agw: get("SITE_AGW"), lanPrefix: get("SITE_LAN_PREFIX"),
-		lanGw: get("SITE_LAN_GW"), sbxPrefix: get("SITE_SBX_PREFIX"), hostName: get("SITE_HOST_NAME") };
+		lanGw: get("SITE_LAN_GW"), sbxPrefix: get("SITE_SBX_PREFIX"), hostName: get("SITE_HOST_NAME"),
+		ilo: get("SITE_ILO"), iloPin: get("SITE_ILO_PIN") };
 }
 
 /** Load and validate the site values the broker uses. `project` is the host project folder (projects/xcpng-migration). */
@@ -71,7 +77,9 @@ export function loadSite(project: string, env: NodeJS.ProcessEnv = process.env):
 
 /** Self-test of the reader (pure: text in, values or errors out). `check` is the broker self-test's recorder. */
 export function siteSelftest(check: (name: string, ok: boolean) => void) {
-	const good = "# c\nSITE_DOM0=192.0.2.7\nSITE_XO=192.0.2.8\nSITE_AGW=192.0.2.9\nSITE_LAN_GW=192.0.2.1\nSITE_LAN_PREFIX=192.0.2\nSITE_SBX_PREFIX=10.99\nSITE_HOST_NAME=\"host-01\"\n";
+	// Phase 12: the iLO address and its pinned TLS key (RFC 5737 address, made-up pin of the right shape).
+	const pin = "sha256//" + "A".repeat(43) + "=";
+	const good = `# c\nSITE_ILO=192.0.2.3\nSITE_ILO_PIN=${pin}\nSITE_DOM0=192.0.2.7\nSITE_XO=192.0.2.8\nSITE_AGW=192.0.2.9\nSITE_LAN_GW=192.0.2.1\nSITE_LAN_PREFIX=192.0.2\nSITE_SBX_PREFIX=10.99\nSITE_HOST_NAME=\"host-01\"\n`;
 	const load = (text: string, env: NodeJS.ProcessEnv = {}) => {
 		try { return { site: siteFrom(parseSiteConf(text, "test"), env, "test") }; } catch (e: any) { return { err: String(e?.message ?? e) }; }
 	};
@@ -81,6 +89,10 @@ export function siteSelftest(check: (name: string, ok: boolean) => void) {
 	check("site.conf: a missing key is refused", !!load(good.replace(/SITE_XO=.*\n/, "")).err);
 	check("site.conf: a malformed address is refused", !!load(good.replace("192.0.2.7", "192.0.2.700")).err);
 	check("site.conf: a malformed line is refused", !!load("SITE_DOM0 = 192.0.2.4\n").err);
+	check("site.conf: the iLO address is read into ilo", load(good).site?.ilo === "192.0.2.3" && load(good).site?.iloPin === pin);
+	check("site.conf: two joined pins are accepted", load(good.replace(pin, `${pin};${pin}`)).site?.iloPin === `${pin};${pin}`);
+	check("site.conf: a malformed iLO pin is refused naming SITE_ILO_PIN", /SITE_ILO_PIN/.test(load(good.replace(pin, "sha256//short=")).err ?? ""));
+	check("site.conf: a missing iLO pin is refused", /SITE_ILO_PIN/.test(load(good.replace(/SITE_ILO_PIN=.*\n/, "")).err ?? ""));
 	let missingFile = false;
 	try { loadSite("/nonexistent-project", { SITE_CONF: "/nonexistent-site-conf" }); } catch { missingFile = true; }
 	check("site.conf: a missing file is refused", missingFile);
