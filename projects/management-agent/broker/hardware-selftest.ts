@@ -1,7 +1,8 @@
 // hardware-selftest.ts: the hardware monitor's parsers and rules (hw-rules.ts, phase 12), tested on fixtures made from
 // read-only captures of the iLO and hand-built dom0 output, with every site value replaced (fixtures/hardware/).
 // Called from broker.ts --selftest; prints through its check(). Never touches the host, the iLO or the live state.
-import { readFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -9,6 +10,7 @@ import {
 	type Baseline, type Ctrl, type Finding, type HwState, type LogEntry, type Prev, type Probes, type Readings,
 } from "./hw-rules.ts";
 import { createIlo, IloError } from "./ilo.ts";
+import { changesRow, createHardware, type HardwareDeps } from "./hardware.ts";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "hardware");
 const json = (n: string) => JSON.parse(readFileSync(join(FIX, n), "utf8"));
@@ -378,4 +380,285 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 	check("A2: a maintenance lock before 15 min: no action, clock cleared", mt2.action === "none" && mt2.silentSince === null, JSON.stringify(mt2));
 	const after = h(silent(), st0({ silentSince: mt.silentSince }));
 	check("A2: the first tick after the lock ends starts a new clock", after.action === "clock" && after.silentSince === new Date(NOW).toISOString(), JSON.stringify(after));
+
+	await hardwareLoopSelftest(check);
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The loop (hardware.ts, phase 12 task 5): fake dependencies, a temporary state directory and an injected clock. No
+// host, no iLO, no XO, no Keychain: every action is a recorded call. Each environment `e` holds the documents the fake
+// iLO serves, the probes, the VM list and the call records; `mk(e)` builds a monitor on e.dir (a second call on the
+// same directory is "the broker restarted").
+// ---------------------------------------------------------------------------------------------------
+type Check = (name: string, ok: boolean, detail?: string) => void;
+async function hardwareLoopSelftest(check: Check) {
+	const T0 = Date.parse("2026-12-08T18:00:00Z");
+	const XO = "192.0.2.8";
+	const dirs: string[] = [];
+	type Vm = { uuid: string; name: string; ip: string | null; running: boolean; tags: string[] };
+	type Env = ReturnType<typeof newEnv>;
+	const newEnv = (o: { overheat?: "observe" | "act"; hung?: "observe" | "act" } = {}) => {
+		const dir = mkdtempSync(join(tmpdir(), "p12-t5-hw-"));
+		dirs.push(dir);
+		writeFileSync(join(dir, "hardware.json"), JSON.stringify({ ...DEFAULT_HW_CONFIG, overheat: o.overheat ?? "observe", hung: o.hung ?? "observe" }));
+		return {
+			dir, t: T0,
+			thermal: json("thermal-normal.json"), system: json("system-on.json"), power: json("power.json"),
+			dom0: text("dom0-ok.txt"), dom0Fail: false, dom0Calls: 0,
+			iloFail: null as IloError | null,
+			probes: { dom0: true, xapi: true, xo: true, keep: true, router: true, ilo: true },
+			vms: [
+				{ uuid: "u-lab", name: "lab-a", ip: "192.0.2.21", running: true, tags: [] },
+				{ uuid: "u-sbx", name: "sbx-a", ip: "192.0.2.22", running: true, tags: ["sandbox"] },
+				{ uuid: "u-built", name: "built-a", ip: "192.0.2.23", running: true, tags: ["agent-built"] },
+				{ uuid: "u-xo", name: "orch", ip: XO, running: true, tags: [] },
+				{ uuid: "u-keep", name: "keep-a", ip: "192.0.2.24", running: true, tags: [] },
+			] as Vm[],
+			keep: ["keep-a"],
+			resets: [] as { type: string; disk: any }[], resetOk: true,
+			shutdowns: [] as string[], starts: [] as string[], autopilotOff: 0, changes: [] as string[], health: 0, healthPass: true,
+			pushes: [] as { prio: number; title: string; text: string }[], logs: [] as string[], notes: [] as string[],
+		};
+	};
+	const stateOf = (dir: string) => { try { return JSON.parse(readFileSync(join(dir, "hardware-state.json"), "utf8")); } catch { return null; } };
+	const mk = (e: Env) => {
+		const d: HardwareDeps = {
+			stateDir: e.dir, xoVmIp: XO, now: () => e.t,
+			ilo: {
+				get: async (rel: string) => {
+					if (e.iloFail) throw e.iloFail;
+					if (rel.startsWith("Chassis/1/Thermal")) return structuredClone(e.thermal);
+					if (rel.startsWith("Systems/1")) return structuredClone(e.system);
+					if (rel.startsWith("Chassis/1/Power")) return structuredClone(e.power);
+					throw new IloError("http", `no fixture for ${rel}`);
+				},
+				getLogTail: async () => { if (e.iloFail) throw e.iloFail; return []; },
+				// The fake reset reads the state file at the moment of the call: what a broker restarted right now would see.
+				reset: async (type: "Nmi" | "ForceRestart" | "PushPowerButton") => { e.resets.push({ type, disk: stateOf(e.dir) }); return { ok: e.resetOk, detail: `${type} ${e.resetOk ? "accepted" : "refused"}` }; },
+			} as any,
+			dom0Read: async () => { if ((e as any).slowDom0) return (e as any).slowDom0(); e.dom0Calls++; if (e.dom0Fail) throw new Error("ssh: timed out"); return e.dom0; },
+			probes: async () => ({ ...e.probes }),
+			vms: async () => e.vms.map((v) => ({ ...v })),
+			keepNames: () => e.keep,
+			shutdown: async (uuid: string) => { e.shutdowns.push(uuid); const v = e.vms.find((x) => x.uuid === uuid); if (v) v.running = false; return true; },
+			startVm: async (uuid: string) => { e.starts.push(uuid); const v = e.vms.find((x) => x.uuid === uuid); if (v) v.running = true; return true; },
+			autopilotOff: async () => { e.autopilotOff++; },
+			health: async () => { e.health++; return { pass: e.healthPass, line: e.healthPass ? "11 PASS" : "FAIL dom0 storage" }; },
+			lock: () => null,
+			push: async (prio, title, t) => { e.pushes.push({ prio, title, text: t }); },
+			logmd: async (t: string) => { e.logs.push(t); },
+			changesmd: async (what: string) => { e.changes.push(what); },
+			notify: async (_title: string, t: string) => { e.notes.push(t); },
+		};
+		return createHardware(d);
+	};
+	/** n ticks 30 s apart (the clock moves first), each followed by settle() so background work finishes. */
+	const step = async (e: Env, h: ReturnType<typeof createHardware>, n = 1) => { for (let i = 0; i < n; i++) { e.t += 30_000; await h.tick(); await h.settle(); } };
+	const setSlot = (e: Env, c: number) => { for (const s of e.thermal.Temperatures) if (String(s.Name).endsWith("PCI 4")) s.CurrentReading = c; };
+	const silentHost = (e: Env) => { e.probes = { dom0: false, xapi: false, xo: false, keep: false, router: true, ilo: true }; };
+	const ctrlTemp = (c: number) => text("dom0-ok.txt").replace(/Controller Temperature \(C\): \d+/, `Controller Temperature (C): ${c}`);
+
+	try {
+		// ---- A1 in act: a hot controller on two readings -> shutdown in order, XO left running ----
+		{
+			const e = newEnv({ overheat: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			check("loop: normal readings take a baseline (Fan 2 missing, controller slot 4) and act on nothing",
+				JSON.stringify((h.status() as any).baseline?.fansMissing) === '["Fan 2"]' && (h.status() as any).baseline?.ctrlSlot === 4 && e.shutdowns.length === 0, JSON.stringify((h.status() as any).baseline));
+			setSlot(e, 81); await step(e, h);
+			check("loop: controller 81 C on ONE reading does not shut anything down", e.shutdowns.length === 0);
+			setSlot(e, 82); await step(e, h);
+			const order = e.shutdowns.join(",");
+			check("loop A1: 81 then 82 C in act shuts the guests down: sandboxes first, then agent-built, then the rest", order.startsWith("u-sbx,u-built,") && e.shutdowns.length === 4, order);
+			check("loop A1: the VM whose address is the XO VM's is never shut down", !e.shutdowns.includes("u-xo"), order);
+			check("loop A1: the autopilot is switched off once, and one CHANGES.md row is written", e.autopilotOff === 1 && e.changes.length === 1, `${e.autopilotOff} / ${e.changes.length}`);
+			check("loop A1: an emergency push (priority 2) without VM names or addresses", e.pushes.some((p) => p.prio === 2) && !e.pushes.some((p) => /lab-a|sbx-a|192\.0\.2\./.test(p.text)), JSON.stringify(e.pushes));
+			check("loop A1: a1 is recorded with phase down and the stopped VMs", (h.status() as any).a1?.phase === "down" && (h.status() as any).a1?.stopped.length === 4, JSON.stringify((h.status() as any).a1));
+			await step(e, h, 3);
+			check("loop A1: still hot with the guests down (82 % of the slot limit): no second shutdown run, no second CHANGES row", e.shutdowns.length === 4 && e.autopilotOff === 1 && e.changes.length === 1 && e.resets.length === 0);
+			// A1b: 96 C on the slot sensor (96 % of its 100 C limit) on two readings with the guests down -> power button, once.
+			setSlot(e, 96); await step(e, h);
+			check("loop A1b: 96 % on ONE reading does not press the power button", e.resets.length === 0);
+			await step(e, h);
+			check("loop A1b: 96 % on two readings with the guests down presses PushPowerButton once, phase powerbutton on disk BEFORE the call",
+				e.resets.length === 1 && e.resets[0].type === "PushPowerButton" && e.resets[0].disk?.st?.a1?.phase === "powerbutton", JSON.stringify(e.resets));
+			await step(e, h, 4);
+			check("loop A1b: never pressed a second time (the button toggles)", e.resets.length === 1);
+		}
+		// ---- A1b refuses when this tick's System read does not say On ----
+		{
+			const e = newEnv({ overheat: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			setSlot(e, 85); await step(e, h, 2);
+			e.system = { ...e.system, PowerState: "Off" };
+			setSlot(e, 97); await step(e, h, 3);
+			check("loop A1b: with the System read not saying On the power button is never pressed", e.resets.length === 0 && e.shutdowns.length === 4, JSON.stringify(e.resets));
+		}
+		// ---- A1 in observe: one would-act record and one priority-0 push per episode, no action ----
+		{
+			const e = newEnv({ overheat: "observe" }); const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 4);
+			const s: any = h.status();
+			check("loop observe A1: no shutdown, no autopilot change, no CHANGES row", e.shutdowns.length === 0 && e.autopilotOff === 0 && e.changes.length === 0);
+			check("loop observe A1: exactly one wouldAct record (scope overheat) over several hot ticks", s.wouldAct.filter((w: any) => w.scope === "overheat").length === 1, JSON.stringify(s.wouldAct));
+			check("loop observe A1: exactly one priority-0 WOULD push", e.pushes.filter((p) => p.prio === 0).length === 1 && /WOULD/i.test(e.pushes.find((p) => p.prio === 0)?.text ?? ""), JSON.stringify(e.pushes));
+			check("loop observe: observedTicks counts per scope", s.scopes.overheat.mode === "observe" && s.scopes.overheat.observedTicks >= 5 && s.scopes.hung.observedTicks >= 5, JSON.stringify(s.scopes));
+			check("loop observe: a1 stays null", s.a1 === null);
+		}
+		// ---- the XO VM cannot be identified by its address: VMs with no address are left running ----
+		{
+			const e = newEnv({ overheat: "act" });
+			e.vms = e.vms.filter((v) => v.uuid !== "u-xo").concat([{ uuid: "u-noip", name: "noaddr", ip: null, running: true, tags: [] }]);
+			const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
+			check("loop A1: no VM has the XO address -> a VM without an address is NOT shut down, and the push says so",
+				!e.shutdowns.includes("u-noip") && e.shutdowns.length === 4 && e.pushes.some((p) => /address/i.test(p.text)), JSON.stringify([e.shutdowns, e.pushes.map((p) => p.text)]));
+		}
+		// ---- a replayed ssacli sample is not a second reading ----
+		{
+			const e = newEnv({ overheat: "act" }); e.dom0 = ctrlTemp(85); const h = mk(e);
+			await h.slowTick();
+			e.dom0Fail = true; // every later dom0 read fails: the one 85 C sample must count once only
+			await step(e, h, 4);
+			check("loop: one ssacli sample at 85 C (dom0 unreadable afterwards) never becomes critical: no shutdown", e.shutdowns.length === 0 && !(h.status() as any).findings.some((f: any) => f.level === "critical"), JSON.stringify((h.status() as any).findings));
+			check("loop: the failed dom0 read is listed as stale", (h.status() as any).stale.includes("dom0"), JSON.stringify((h.status() as any).stale));
+		}
+		{
+			// The re-read is still running at the next ticks (a slow ssh): the old sample must not be counted again meanwhile.
+			const e = newEnv({ overheat: "act" }); e.dom0 = ctrlTemp(85); const h = mk(e);
+			await h.slowTick();
+			// From now on every dom0 read waits for release() (the fake's dom0Read uses e.slowDom0 when it is set).
+			let release = () => {};
+			const slowRead = new Promise<void>((res) => { release = res; });
+			let calls = 0;
+			(e as any).slowDom0 = async () => { calls++; await slowRead; return e.dom0; };
+			// tick() without settle(): settle would wait for the held read.
+			for (let i = 0; i < 4; i++) { e.t += 30_000; await h.tick(); }
+			const s: any = h.status();
+			check("loop: a re-read still running at the next ticks does not let the old 85 C sample count again (no critical, no A1)",
+				s.a1 === null && !s.findings.some((f: any) => f.level === "critical") && calls >= 1, JSON.stringify({ a1: s.a1, calls, f: s.findings.map((f: any) => `${f.key}:${f.level}`) }));
+			release(); await h.settle();
+		}
+		{
+			const e = newEnv({ overheat: "act" }); e.dom0 = ctrlTemp(85); const h = mk(e);
+			await h.slowTick(); await step(e, h, 2);
+			check("loop: ssacli at 85 C on two REAL reads 30 s apart (re-read while hot) is critical and shuts down", e.dom0Calls >= 2 && e.shutdowns.length === 4, `${e.dom0Calls} reads, ${e.shutdowns.length} shut`);
+		}
+		// ---- a gap between readings: a persisted count is not "consecutive" ----
+		{
+			const e = newEnv({ overheat: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h);
+			e.t += 5 * 60_000; // the broker was down 5 minutes
+			const h2 = mk(e); await h2.slowTick(); await step(e, h2);
+			check("loop: after a 5-minute gap a persisted hot count does not combine with a new reading (no shutdown)", e.shutdowns.length === 0, `${e.shutdowns.length}`);
+		}
+		// ---- A2 in act: 15 min silent -> NMI (state on disk first), restart resumes, 5 min later ForceRestart ----
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			silentHost(e);
+			await step(e, h, 29);
+			check("loop A2: 14.5 min silent -> no reset yet", e.resets.length === 0);
+			await step(e, h, 2);
+			check("loop A2: 15 min silent in act -> one NMI", e.resets.length === 1 && e.resets[0].type === "Nmi", JSON.stringify(e.resets.map((r) => r.type)));
+			const disk = e.resets[0]?.disk;
+			check("loop A2: lastResetAt and a2.phase nmi-sent are on disk BEFORE the NMI call", !!disk?.st?.lastResetAt && disk?.st?.a2?.phase === "nmi-sent", JSON.stringify(disk?.st));
+			check("loop A2: a2 records the VMs running at the last good read", JSON.stringify([...(disk?.st?.a2?.running ?? [])].sort()) === JSON.stringify(["u-built", "u-keep", "u-lab", "u-sbx", "u-xo"]), JSON.stringify(disk?.st?.a2));
+			check("loop A2: an emergency push and a CHANGES row for the NMI", e.pushes.some((p) => p.prio === 2 && /NMI/.test(p.text)) && e.changes.length === 1, JSON.stringify(e.pushes));
+			// the broker restarts
+			const h2 = mk(e); await step(e, h2);
+			check("loop A2: a restarted monitor after nmi-sent sends no second NMI", e.resets.length === 1);
+			await step(e, h2, 9);
+			check("loop A2: still silent 5 min after the NMI -> ForceRestart once, phase forced on disk before the call",
+				e.resets.length === 2 && e.resets[1].type === "ForceRestart" && e.resets[1].disk?.st?.a2?.phase === "forced", JSON.stringify(e.resets.map((r) => [r.type, r.disk?.st?.a2?.phase])));
+			await step(e, h2, 2);
+			check("loop A2: no further reset while it boots", e.resets.length === 2);
+			// it comes back, but host-health fails
+			e.probes = { dom0: true, xapi: true, xo: true, keep: false, router: true, ilo: true }; e.healthPass = false;
+			await step(e, h2, 2);
+			const s: any = h2.status();
+			check("loop A2: health fails after the restart -> breaker on, phase failed, priority-2 push, hung scope back to observe",
+				e.health >= 1 && s.breaker === true && s.a2?.phase === "failed" && e.pushes.some((p) => p.prio === 2 && /health/i.test(p.text)) && s.scopes.hung.mode === "observe", JSON.stringify({ b: s.breaker, a2: s.a2, mode: s.scopes.hung.mode }));
+			check("loop A2: nothing was started after a failed health check", e.starts.length === 0);
+		}
+		// ---- A2 recovery that passes: staged starts, keep-running first ----
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			silentHost(e); await step(e, h, 31 + 10);
+			check("loop A2 (pass): NMI then ForceRestart", e.resets.map((r) => r.type).join() === "Nmi,ForceRestart", e.resets.map((r) => r.type).join());
+			for (const v of e.vms) v.running = v.uuid === "u-xo"; // after the restart only XO came back by itself
+			e.probes = { dom0: true, xapi: true, xo: true, keep: false, router: true, ilo: true };
+			await step(e, h, 12);
+			const s: any = h.status();
+			check("loop A2 (pass): health passes -> the recorded VMs are started one at a time, keep-running first, XO not started again",
+				e.starts[0] === "u-keep" && e.starts.length === 4 && !e.starts.includes("u-xo") && s.a2?.phase === "done", JSON.stringify({ starts: e.starts, a2: s.a2 }));
+		}
+		// ---- A2 in observe ----
+		{
+			const e = newEnv({ hung: "observe" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 40);
+			const s: any = h.status();
+			check("loop observe A2: 20 min silent -> no reset, lastResetAt stays null, one wouldAct and one priority-0 push",
+				e.resets.length === 0 && s.lastResetAt === null && s.a2 === null && s.wouldAct.filter((w: any) => w.scope === "hung").length === 1 && e.pushes.filter((p) => p.prio === 0).length === 1, JSON.stringify({ w: s.wouldAct, p: e.pushes }));
+		}
+		// ---- the iLO times out: stale, never an action ----
+		{
+			const e = newEnv({ hung: "act", overheat: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			e.iloFail = new IloError("timeout", "the iLO did not answer within 20 s"); silentHost(e);
+			await step(e, h, 40);
+			const s: any = h.status();
+			check("loop: iLO get throwing timeout -> status().stale lists it, a cannot-read finding, no reset, no shutdown",
+				s.stale.includes("ilo") && s.findings.some((f: any) => f.key === "stale:ilo" && f.level === "alert") && e.resets.length === 0 && e.shutdowns.length === 0, JSON.stringify({ stale: s.stale, f: s.findings.map((f: any) => f.key) }));
+		}
+		// ---- a gap in the silence clock: a restart 10 min later starts the clock again ----
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 10);
+			e.t += 10 * 60_000;
+			const h2 = mk(e); await step(e, h2, 4);
+			check("loop A2: after a 10-minute gap the silence clock starts again (no NMI at 15 min from the first silent tick)", e.resets.length === 0);
+		}
+		// ---- the state file is unreadable at start: breaker on, nothing reset, owner told ----
+		{
+			const e = newEnv({ hung: "act" });
+			writeFileSync(join(e.dir, "hardware-state.json"), "{ half a file");
+			const h = mk(e); await h.settle();
+			await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 40);
+			const s: any = h.status();
+			check("loop: an unreadable state file -> breaker on, no reset however long the host is silent, the owner is told",
+				s.breaker === true && e.resets.length === 0 && (e.notes.length + e.logs.filter((l) => /unreadable/i.test(l)).length) >= 1 && existsSync(join(e.dir, "hardware-state.json")), JSON.stringify({ b: s.breaker, n: e.notes, r: e.resets.length }));
+		}
+		// ---- a state write that fails before an action: no action ----
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 29);
+			chmodSync(e.dir, 0o500); // the next save (before the NMI) cannot create its temporary file
+			try { await step(e, h, 3); } finally { chmodSync(e.dir, 0o700); }
+			check("loop A2: the state cannot be saved before the NMI -> the NMI is not sent", e.resets.length === 0, JSON.stringify(e.resets.map((r) => r.type)));
+		}
+		// ---- the breaker blocks a pending ForceRestart: one priority-2 push ----
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await h.slowTick(); await step(e, h); silentHost(e); await step(e, h, 31);
+			const st = stateOf(e.dir); st.st.breaker = true; writeFileSync(join(e.dir, "hardware-state.json"), JSON.stringify(st));
+			const h2 = mk(e); await step(e, h2, 14);
+			check("loop A2: breaker on while nmi-sent -> no ForceRestart, and exactly one priority-2 'forced restart skipped: breaker' push",
+				e.resets.length === 1 && e.pushes.filter((p) => p.prio === 2 && /skipped/i.test(p.text)).length === 1, JSON.stringify({ r: e.resets.map((r) => r.type), p: e.pushes.map((p) => p.text) }));
+		}
+		// ---- status shape (ruling 2) and the CHANGES.md row formatter ----
+		{
+			const e = newEnv(); const h = mk(e); await h.slowTick(); await step(e, h);
+			const s: any = h.status();
+			const keys = ["running", "config", "scopes", "readings", "findings", "baseline", "a1", "a2", "lastResetAt", "breaker", "wouldAct", "stale"];
+			check("loop: status() carries the ruling-2 fields", keys.every((k) => k in s) && Array.isArray(s.findings) && Array.isArray(s.stale) && typeof s.scopes.overheat.observedTicks === "number", keys.filter((k) => !(k in s)).join(","));
+			check("loop: the slow sources are not stale after a good slow read", s.stale.length === 0, JSON.stringify(s.stale));
+		}
+		const row = changesRow("Overheat | shut\nguests", "vmh host", "start them again", new Date(2026, 11, 8, 9, 5));
+		check("changesmd: one table row, local date and time, pipes escaped, one line", row === "| 2026-12-08 09:05 | Overheat \\| shut guests | vmh host | start them again |", row);
+	} finally {
+		for (const d of dirs) { try { chmodSync(d, 0o700); } catch {} rmSync(d, { recursive: true, force: true }); }
+	}
 }

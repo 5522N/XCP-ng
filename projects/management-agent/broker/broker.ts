@@ -24,7 +24,7 @@ import { createActivity } from "./activity.ts";
 import { createXoUpdates, FETCH_MAX_BYTES, xoUpdatesSelftest } from "./xoupdates.ts";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -42,6 +42,8 @@ import { sbxSelftest } from "./sbx-selftest.ts";
 import { createGuard, parseGwLog, type GwEvent } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
 import { hardwareSelftest } from "./hardware-selftest.ts";
+import { changesRow, createHardware, type HwVm } from "./hardware.ts";
+import { createIlo } from "./ilo.ts";
 import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, patchTriggerDue, remediationProblem, type KrVm } from "./autopilot.ts";
 import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
@@ -1079,6 +1081,22 @@ async function logmd(text: string) {
 	const { day, input } = logmdEntry(text);
 	await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), join(PROJECT, "LOG.md"), day], { input });
 }
+let changesToFile = true; // the self-test turns this off, as logToLogMd
+/** Append one row to the host project's CHANGES.md (local, git-ignored): `| YYYY-MM-DD HH:MM | what | where | undo |`
+ *  (hardware.ts changesRow: one line per cell, "|" escaped). Phase 12: every hardware-monitor action writes one. The file
+ *  is the owner's record and is never created here: when it is missing the row goes to the broker log instead. Never
+ *  throws (a record that cannot be written must not stop an action that is under way). */
+async function changesmd(what: string, where: string, undo: string) {
+	if (!changesToFile) return;
+	const row = changesRow(what, where, undo);
+	const f = join(PROJECT, "CHANGES.md");
+	try {
+		if (!existsSync(f)) throw new Error("CHANGES.md does not exist");
+		// A row starts on a line of its own even when the file does not end with a line break.
+		const raw = readFileSync(f, "utf8");
+		appendFileSync(f, `${raw.length && !raw.endsWith("\n") ? "\n" : ""}${row}\n`);
+	} catch (e: any) { console.error(`${new Date().toISOString()} changesmd: could not append to CHANGES.md (${String(e?.message ?? e).slice(0, 120)}): ${row}`); }
+}
 /** Read a POST route's JSON body of at most 64,000 characters. Past the limit the data listener is removed, so the rest of
  *  the body is dropped instead of concatenated, and the promise rejects with a 413 marked `close`: startServer's catch then
  *  answers 413 with "connection: close" and tears the request down once the answer is written (CWE-770, security scan
@@ -1406,6 +1424,115 @@ function guardDeps() {
 		logmd, notify: async (t: string, x: string) => { await notifyMac(t, x); },
 	};
 }
+// ---------------------------------------------------------------------------------------------------
+// Hardware monitor (phase 12, hardware.ts): iLO Redfish + dom0 ssacli readings, deterministic rules, A1 overheat guest
+// shutdown and A2 hung-host NMI/ForceRestart. Created in main only (HARDWARE_OFF=1 skips it); the self-test uses fakes.
+// ---------------------------------------------------------------------------------------------------
+let hardware: ReturnType<typeof createHardware> | undefined;
+const REMEDIATION = join(PROJECT, "..", "management-agent", "remediation.json");
+/** keep_running from remediation.json (name -> probe port); empty when unreadable (A2's "keep" probe then reports
+ *  "not silent", so an unreadable file can never help a reset along). */
+function keepRunning(): Record<string, number> {
+	try {
+		const j = JSON.parse(readFileSync(REMEDIATION, "utf8"));
+		const out: Record<string, number> = {};
+		for (const [n, k] of Object.entries(j?.keep_running ?? {})) { const port = (k as any)?.probe; if (Number.isInteger(port) && port > 0 && port < 65536) out[n] = port; }
+		return out;
+	} catch { return {}; }
+}
+/** The keep-running VMs' last known addresses (name -> ip), kept on disk: when XO is down (exactly when A2 needs them)
+ *  vms() gives none. Written atomically, mode 0600, under STATE_DIR. */
+const KEEP_IPS = join(STATE_DIR, "hardware-keep-ips.json");
+function keepIpsRead(): Record<string, string> { try { const j = JSON.parse(readFileSync(KEEP_IPS, "utf8")); return j && typeof j === "object" && !Array.isArray(j) ? j : {}; } catch { return {}; } }
+function keepIpsWrite(m: Record<string, string>) {
+	const tmp = `${KEEP_IPS}.tmp-${process.pid}`;
+	try { writeFileSync(tmp, JSON.stringify(m, null, 1), { mode: 0o600 }); renameSync(tmp, KEEP_IPS); } catch { try { unlinkSync(tmp); } catch {} }
+}
+/** A probe that answers on either of two tries (Wi-Fi and busy hosts can miss one; 3 s each). */
+const probe2 = async (ip: string, port: number) => (await tcpProbe(ip, port)) || (await tcpProbe(ip, port));
+/** The router (the Mac's own network): ICMP, two tries of 3 s. The router's open ports are unknown, so ping it is. */
+async function routerAnswers(): Promise<boolean> {
+	for (let i = 0; i < 2; i++) if ((await run("/sbin/ping", ["-c", "1", "-t", "3", SITE.lanGw], { timeoutMs: 6_000 })).code === 0) return true;
+	return false;
+}
+function hardwareDeps() {
+	const hwRead = join(PROJECT, "host", "hw-read.sh");
+	const uuidOk = (u: string) => /^[0-9a-f-]{36}$/.test(u);
+	return {
+		stateDir: STATE_DIR, xoVmIp: SITE.xo,
+		// Reads as the read-only monitor account; the three reset actions as Administrator (ILO_ADMIN_PASSWORD). Until the
+		// monitor account exists (Keychain items ILO_MONITOR_USER / ILO_MONITOR_PASSWORD), cred() gives null and every read
+		// is "auth" stale: there is deliberately no fallback to the administrator account for routine reads.
+		ilo: createIlo({ host: SITE.ilo, pin: SITE.iloPin, run, cred: async (role: "monitor" | "admin") => {
+			if (role === "admin") { const pass = await secretGet("ILO_ADMIN_PASSWORD"); return pass ? { user: "Administrator", pass } : null; }
+			const [user, pass] = await Promise.all([secretGet("ILO_MONITOR_USER"), secretGet("ILO_MONITOR_PASSWORD")]);
+			return user && pass ? { user, pass } : null;
+		} }),
+		// hw-read.sh travels on stdin (nothing installed on dom0). Its worst case is ~80 s (every ssacli call under
+		// `timeout 20`), so the limit is 120 s. A failed or cut-off ssh is an error (stale dom0), never partial readings.
+		dom0Read: async () => {
+			const r = await run("/usr/bin/ssh", SSH_DOM0, { input: readFileSync(hwRead, "utf8"), timeoutMs: 120_000, maxBuffer: 4 * 1024 * 1024 });
+			if (r.code !== 0 || r.incomplete) throw new Error(`dom0 read failed (exit ${r.code}${r.incomplete ? `, ${r.incomplete}` : ""})`);
+			return r.out;
+		},
+		probes: async () => {
+			const keep = keepRunning(), ips = keepIpsRead();
+			const targets = Object.entries(keep).filter(([n]) => typeof ips[n] === "string" && isIP(ips[n]) === 4);
+			const [dom0, xapi, xo, keepOk, router, ilo] = await Promise.all([
+				// A real ssh exchange: a TCP connect to port 22 can succeed on a dom0 whose storage has hung.
+				run("/usr/bin/ssh", SSH_DOM0, { input: "echo hw-probe-ok\n", timeoutMs: 20_000 }).then((r) => r.code === 0 && r.out.includes("hw-probe-ok")),
+				// XAPI through XO: XO's host record says Running (XO serves the pool from its XAPI connection).
+				xo("hosts?fields=power_state").then((h: any) => Array.isArray(h) && h.some((x: any) => x?.power_state === "Running")).catch(() => false),
+				probe2(SITE.xo, 443),
+				// No keep-running VM with a known address: reported as answering (not silent), so A2 cannot fire on a guess.
+				targets.length === 0 ? Promise.resolve(true) : Promise.all(targets.map(([n, port]) => probe2(ips[n], port))).then((a) => a.some(Boolean)),
+				routerAnswers(),
+				probe2(SITE.ilo, 443),
+			]);
+			return { dom0, xapi, xo, keep: keepOk, router, ilo };
+		},
+		vms: async (): Promise<HwVm[]> => {
+			const list = (await vms()) as any[];
+			// Remember the keep-running VMs' addresses for the probes above.
+			const keep = keepRunning(), ips = keepIpsRead();
+			let changed = false;
+			for (const v of list) if (v.name in keep && typeof v.ip === "string" && ips[v.name] !== v.ip) { ips[v.name] = v.ip; changed = true; }
+			if (changed) keepIpsWrite(ips);
+			return list.map((v) => ({ uuid: String(v.uuid), name: String(v.name), ip: typeof v.ip === "string" ? v.ip : null, running: v.power_state === "Running", tags: Array.isArray(v.tags) ? v.tags : [] }));
+		},
+		keepNames: () => Object.keys(keepRunning()),
+		shutdown: async (uuid: string) => {
+			if (!uuidOk(uuid)) return false;
+			try { await xoPost(`vms/${uuid}/actions/clean_shutdown?sync=true`); return true; } catch { return false; } finally { cache.clear(); }
+		},
+		startVm: async (uuid: string) => {
+			if (!uuidOk(uuid)) return false;
+			try { await xoPost(`vms/${uuid}/actions/start?sync=true`); return true; } catch { return false; } finally { cache.clear(); }
+		},
+		// The autopilot's own switch (it re-reads it every cycle). Other keys in the file are kept; an unreadable file is
+		// replaced (switching OFF is the safe side). Recorded who did it, for autopilot-ctl.sh status.
+		autopilotOff: async (why: string) => {
+			const f = join(STATE_DIR, "autopilot.json");
+			let cur: Record<string, unknown> = {};
+			try { const j = JSON.parse(readFileSync(f, "utf8")); if (j && typeof j === "object" && !Array.isArray(j)) cur = j; } catch {}
+			const next = { ...cur, enabled: false, off_by: "hardware monitor", off_at: new Date().toISOString(), off_why: why.slice(0, 200) };
+			const tmp = `${f}.tmp-${process.pid}`;
+			try { writeFileSync(tmp, JSON.stringify(next, null, 1), { mode: 0o600 }); renameSync(tmp, f); } catch (e) { try { unlinkSync(tmp); } catch {} throw e; }
+		},
+		// Run fresh (not health()'s 60 s cache and planted test failure): exit 0 and a complete run is a pass.
+		health: async () => {
+			const r = await run("/bin/zsh", [join(SCRIPTS, "host-health.sh")], { timeoutMs: 180_000 });
+			const fails = r.out.split("\n").filter((l) => l.startsWith("FAIL ")).map((l) => l.slice(5, 60));
+			return { pass: r.code === 0 && !r.incomplete, line: fails.length ? `FAIL ${fails.join("; ")}` : r.incomplete ? `host-health.sh ${r.incomplete}` : `exit ${r.code}` };
+		},
+		lock: () => { const l = lockStatus(); return l.held && l.info ? { kind: l.info.kind, holder: l.info.holder } : null; },
+		// Task 6 replaces this with the Pushover sender; for now the Mac's notification centre.
+		push: async (_prio: -1 | 0 | 1 | 2, title: string, text: string) => { await notifyMac(title, text); },
+		logmd, changesmd,
+		notify: async (t: string, x: string) => { await notifyMac(t, x); },
+	};
+}
+const HW = () => { if (!hardware) throw new VerbError(503, "the hardware monitor is not running (HARDWARE_OFF=1?)"); return hardware; };
 const P = () => { if (!plans) throw new VerbError(503, "plans are not available"); return plans; };
 const PLAN = "(p-[a-z0-9]{10,40})";
 type PostRoute = (body: any, m: RegExpMatchArray) => Promise<unknown> | unknown;
@@ -1444,6 +1571,8 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	// Phase 9: start an inventory collection now (all VMs, or {"vm": name}). Read-only on the guests: no plan, no approval.
 	// 409 while one runs or the monthly patch run holds patch.lock; 429 when the same scope started under 2 min ago.
 	[/^\/v1\/inventory\/refresh$/, (b) => INV().refresh(b?.vm)],
+	// Phase 12: one test push (priority 0, fixed text) to prove the push path end to end.
+	[/^\/v1\/hardware\/test-push$/, () => HW().testPush()],
 ];
 
 const ROUTES: [RegExp, Route][] = [
@@ -1485,6 +1614,8 @@ const ROUTES: [RegExp, Route][] = [
 	}],
 	// The autopilot's switch, liveness, running fixes and recent outcomes (PHASE8.md 8b). Read-only.
 	[/^\/v1\/autopilot$/, () => (autopilot ? autopilot.status() : { running: false })],
+	// Phase 12: the hardware monitor's readings, findings, scopes and actions. Read-only: modes change only on the Mac.
+	[/^\/v1\/hardware$/, () => (hardware ? hardware.status() : { running: false })],
 	[new RegExp(`^/v1/vms/${VM_NAME}/stats$`), (_q, m) => vmStats(vmNameParam(m[1]))],
 	[new RegExp(`^/v1/vms/${VM_NAME}/diag$`), (_q, m) => guestDiag(vmNameParam(m[1]))],
 	[/^\/v1\/logs\/sweep$/, () => logSweep()],
@@ -1509,7 +1640,7 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/inventory", "/v1/xo-updates", "/v1/iso-catalogue"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/iso-catalogue"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -1618,6 +1749,7 @@ async function selftest(): Promise<number> {
 	let fails = 0;
 	const check = (name: string, ok: boolean, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `: ${detail}` : ""}`); if (!ok) fails++; };
 	logToLogMd = false;
+	changesToFile = false;
 	{
 		// F2 review: HOST_HEALTH_PREFLIGHT in the broker's own environment never reaches host-health.sh.
 		const e = childEnv({ HOST_HEALTH_PREFLIGHT: "1", KEEP_ME: "x", PATH: "/nowhere" });
@@ -2893,6 +3025,8 @@ if (process.argv.includes("--selftest")) {
 	{ const n = windows.endAll("the broker restarted"); if (n) await logmd(`Windows ended** ${n} delegated window(s) closed: the broker restarted (no window survives a restart).`); }
 	if (process.env.GUARD_OFF !== "1") { guard = createGuard(guardDeps()); guard.start(30_000); }
 	if (process.env.AUTOPILOT_OFF !== "1") { autopilot = createAutopilot(autopilotDeps()); autopilot.start(60_000); }
+	// Phase 12: the hardware monitor (both scopes start in observe; HARDWARE_OFF=1 skips it, like GUARD_OFF).
+	if (process.env.HARDWARE_OFF !== "1") { hardware = createHardware(hardwareDeps()); hardware.start(); }
 	// Phase 9: the inventory (first check 3 min after start, then every 5 min; INVENTORY_OFF=1 keeps the routes on the
 	// stored data without collecting).
 	inventory = createInventory(inventoryDeps(STATE_DIR));

@@ -1,0 +1,609 @@
+// hardware.ts: the broker's hardware monitor loop (phase 12; design docs/superpowers/specs/2026-12-08-hardware-monitor-design.md).
+//
+// Every 30 s (tick): the iLO's Thermal and System documents, the reachability probes and XO's VM list. Every 5 min
+// (slowTick, and at once after an A1/A2 event): the iLO's Power document, the IML and IEL tails, and the fixed
+// read-only dom0 script (ssacli, xl dmesg). The pure rules in hw-rules.ts judge the readings (evaluate) and decide the
+// two actions (decideOverheat for A1/A1b, decideHung for A2); this file gathers, persists, acts and tells.
+//
+// Fail-safe rules this file keeps (Review Focus 1-4 and the task 5 review):
+//  - ONE evaluate per 30 s thermal read: evaluate's "two consecutive readings" count is a count of calls.
+//  - A ssacli sample counts once: the controller temperature from dom0 is passed to evaluate only on the first tick
+//    after a fresh dom0 read (afterwards tempC is null). While the controller is warm the tick starts a fresh dom0
+//    read every 30 s, so two REAL readings 30 s apart can still make it critical.
+//  - A gap (no tick for over 2 min: a broker restart, a stalled tick) breaks "consecutive": the hot counts, the
+//    previous temperature ratio and the A2 silence clock are cleared before anything is decided.
+//  - The state (lastResetAt, a1, a2) is written to disk BEFORE every iLO reset and before A1 starts; a write that
+//    fails means no action. A state file that is present but unreadable trips the breaker (no reset until the owner
+//    resets it): a lost lastResetAt must never allow a second reset within 24 h.
+//  - "The iLO answers" means this tick's System read succeeded; power and POST state come from that read only.
+//  - Observe mode records a would-act and pushes once per episode, and never writes a1, a2 or lastResetAt.
+//  - Long work (XO shutdowns, host-health.sh, VM starts) runs off the tick, so temperatures keep being read.
+//  - Push texts carry no VM names, no addresses and no links (pushText strips addresses and links as a backstop).
+import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import {
+	DEFAULT_HW_CONFIG, decideHung, decideOverheat, evaluate, parseDom0, parsePower, parseSystem, parseThermal, pctOfCritical,
+	type Baseline, type Ctrl, type Finding, type HwConfig, type HwState, type Level, type LogEntry, type Prev, type Probes, type Readings,
+} from "./hw-rules.ts";
+import type { createIlo } from "./ilo.ts";
+
+/** One VM as the monitor sees it (from the broker's XO list). ip is the guest-reported address (null when none). */
+export type HwVm = { uuid: string; name: string; ip: string | null; running: boolean; tags: string[] };
+export type HardwareDeps = {
+	stateDir: string;
+	ilo: Pick<ReturnType<typeof createIlo>, "get" | "getLogTail" | "reset">;
+	/** the dom0 read script's output (hw-read.sh over ssh); throws when ssh fails */
+	dom0Read: () => Promise<string>;
+	/** dom0 ssh, XAPI through XO, the XO port, any keep-running VM's probe, the router, the iLO port (power/post come from the iLO read) */
+	probes: () => Promise<Omit<Probes, "power" | "post">>;
+	vms: () => Promise<HwVm[]>;
+	/** the XO VM's address (SITE.xo): that VM is never shut down by A1 and never started again by A2 (it starts by itself) */
+	xoVmIp: string;
+	/** the keep-running VMs' names (remediation.json keep_running): A2 starts these first. Optional: none -> plain order */
+	keepNames?: () => string[];
+	shutdown: (uuid: string) => Promise<boolean>;
+	startVm: (uuid: string) => Promise<boolean>;
+	/** switch the autopilot off (STATE_DIR/autopilot.json enabled false), so it cannot restart what A1 stops */
+	autopilotOff: (why: string) => Promise<void>;
+	/** host-health.sh run fresh (no cache): pass = exit 0 and complete */
+	health: () => Promise<{ pass: boolean; line: string }>;
+	/** the ops lock's record while one is held, else null */
+	lock: () => { kind?: string; holder?: string } | null;
+	push: (prio: -1 | 0 | 1 | 2, title: string, text: string) => Promise<void>;
+	logmd: (text: string) => Promise<void>;
+	changesmd: (what: string, where: string, undo: string) => Promise<void>;
+	notify: (title: string, text: string) => Promise<void>;
+	now?: () => number;
+};
+
+const MIN = 60_000;
+const TICK_MS = 30_000, SLOW_MS = 5 * MIN;
+/** No tick for longer than this and the next reading is not "consecutive" with the last (hot counts and the silence clock restart). */
+const GAP_MS = 2 * MIN;
+/** The previous temperature ratio pairs with the current one (ruling 1) only when it is at most this old. */
+const PAIR_MS = 90_000;
+/** IML/IEL findings appear in one evaluate only (the watermark moves on): status keeps them this long. */
+const LOG_KEEP_MS = 24 * 3600_000;
+/** Staged starts after a forced restart wait at most this long for temperatures below watch, then stop. */
+const PAUSE_MAX_MS = 30 * MIN;
+/** A1 re-runs (guests that did not stop) at most this often. */
+const A1_RETRY_MS = 2 * MIN;
+const RANK: Record<Level, number> = { info: 0, watch: 1, alert: 2, critical: 3 };
+const TITLE = "Hardware monitor";
+
+/** Write a whole file atomically (a temporary file, then a rename), mode 0600: the guard's writeAtomic. */
+function writeAtomic(f: string, text: string) {
+	const tmp = `${f}.tmp-${process.pid}`;
+	try { writeFileSync(tmp, text, { mode: 0o600 }); renameSync(tmp, f); }
+	catch (e) { try { unlinkSync(tmp); } catch {} throw e; }
+}
+
+/** One CHANGES.md table row: `| YYYY-MM-DD HH:MM | what | where | undo |`, local time from ONE clock reading; each cell
+ *  one line (control characters and Unicode line breaks become a space) with "|" escaped, so a cell can never end the
+ *  row or add a column. Pure (the broker's changesmd appends it). */
+export function changesRow(what: string, where: string, undo: string, now = new Date()): string {
+	const cell = (s: string) => String(s ?? "").replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ").replace(/\|/g, "\\|").trim();
+	const p2 = (n: number) => String(n).padStart(2, "0");
+	const stamp = `${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())} ${p2(now.getHours())}:${p2(now.getMinutes())}`;
+	return `| ${stamp} | ${cell(what)} | ${cell(where)} | ${cell(undo)} |`;
+}
+
+/** A push text: one line, no IPv4 address, no link, at most 200 characters (the design's limit). The callers already
+ *  leave VM names and addresses out; this is the backstop for text that comes from the iLO (IML/IEL messages). */
+export function pushText(s: string): string {
+	return String(s ?? "").replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ")
+		.replace(/\b(?:https?|ftp):\/\/\S+/gi, "[link]").replace(/\b\d{1,3}(?:\.\d{1,3}){3}\b/g, "[address]").trim().slice(0, 200);
+}
+
+/** Why a parsed hardware.json cannot be used, or undefined when it can (only what hardware-ctl.sh writes is accepted). */
+function checkConfig(raw: any): string | undefined {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "not a JSON object";
+	for (const k of ["overheat", "hung"]) if (raw[k] !== undefined && raw[k] !== "observe" && raw[k] !== "act") return `${k} is "${String(raw[k]).slice(0, 20)}", not observe or act`;
+	if (raw.enabled !== undefined && typeof raw.enabled !== "boolean") return "enabled is not true or false";
+	const nums = (o: any) => o === undefined || (o && typeof o === "object" && !Array.isArray(o) && Object.values(o).every((v) => typeof v === "number" && Number.isFinite(v) && v > 0));
+	if (!nums(raw.ctrl)) return "ctrl limits are not positive numbers";
+	if (!nums(raw.pct)) return "pct limits are not positive numbers";
+	for (const k of ["silentMin", "nmiWaitMin", "bootWaitMin"]) if (raw[k] !== undefined && !(typeof raw[k] === "number" && Number.isFinite(raw[k]) && raw[k] > 0)) return `${k} is not a positive number`;
+	if (raw.baselineNoise !== undefined && !(Array.isArray(raw.baselineNoise) && raw.baselineNoise.every((x: unknown) => typeof x === "string" && x !== ""))) return "baselineNoise is not a list of texts";
+	return undefined;
+}
+
+const errText = (e: any) => String(e?.kind ? `${e.kind}: ${e.message}` : e?.message ?? e).replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 160);
+const hhmm = (ms: number) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+
+/** Everything kept in hardware-state.json. st is hw-rules' HwState; the rest is this loop's bookkeeping. */
+type Saved = {
+	v: 1;
+	st: HwState;
+	base: Baseline;
+	/** which parts of the baseline have been taken (each from its first good read) */
+	baseHave: { thermal: boolean; system: boolean; power: boolean };
+	prev: Prev;
+	/** when the last tick started: the gap rule compares against it */
+	lastTickAt: string | null;
+	/** the previous tick's worst temperature ratio (ruling 1: decideOverheat gets the lower of two readings) */
+	lastPct: { at: string; pct: number } | null;
+	readings: Readings | null;
+	/** alert/critical findings already pushed, by key, at the highest level pushed: a finding is pushed when it appears or rises */
+	active: Record<string, Level>;
+	logFindings: { at: string; f: Finding }[];
+	/** the last good VM list (A2 records the running VMs from it; names for the records) */
+	known: HwVm[];
+	/** once-per-episode notices: key -> when */
+	marks: Record<string, string>;
+	/** A2's staged starts: started and failed uuids, and since when the starts have been paused by temperature */
+	a2x: { started: string[]; failed: string[]; pausedSince: string | null };
+	/** when the last A1 shutdown run ended (re-runs for guests that did not stop wait A1_RETRY_MS) */
+	a1LastRun: string | null;
+};
+
+export function createHardware(d: HardwareDeps) {
+	const now = () => (d.now ? d.now() : Date.now());
+	const iso = (ms: number) => new Date(ms).toISOString();
+	const cfgFile = join(d.stateDir, "hardware.json"), stFile = join(d.stateDir, "hardware-state.json");
+	if (!existsSync(cfgFile)) { try { writeAtomic(cfgFile, JSON.stringify(DEFAULT_HW_CONFIG, null, 1)); } catch (e) { console.error(`hardware: cannot write ${basename(cfgFile)}: ${errText(e)}`); } }
+
+	// Background work (shutdowns, health, starts, pushes, LOG.md lines): tracked so settle() can wait for it (tests)
+	// and so nothing is fire-and-forget without a catch.
+	const bg = new Set<Promise<unknown>>();
+	const track = (p: Promise<unknown>) => { const q = p.catch((e) => console.error(`hardware: background step failed: ${errText(e)}`)).finally(() => bg.delete(q)); bg.add(q); return q; };
+	const later = (fn: () => Promise<unknown> | unknown) => track(Promise.resolve().then(fn));
+	const push = (prio: -1 | 0 | 1 | 2, text: string) => later(() => d.push(prio, TITLE, pushText(text)));
+	const logmd = (text: string) => later(() => d.logmd(`Hardware** ${text}`));
+	const changes = (what: string, where: string, undo: string) => later(() => d.changesmd(what, where, undo));
+
+	const fresh = (): Saved => ({
+		v: 1, st: { silentSince: null, a1: null, a2: null, lastResetAt: null, breaker: false, observedTicks: { overheat: 0, hung: 0 }, wouldAct: [] },
+		base: { fansMissing: [], psus: {}, health: "", firmware: "" }, baseHave: { thermal: false, system: false, power: false },
+		prev: { hot: {}, seenLog: { iml: "", iel: "" } }, lastTickAt: null, lastPct: null, readings: null, active: {}, logFindings: [], known: [],
+		marks: {}, a2x: { started: [], failed: [], pausedSince: null }, a1LastRun: null,
+	});
+	let S = fresh();
+	let stateLost: string | undefined, saveError: string | undefined;
+	if (existsSync(stFile)) {
+		try {
+			const raw = JSON.parse(readFileSync(stFile, "utf8"));
+			if (!raw || typeof raw !== "object" || Array.isArray(raw) || !raw.st || typeof raw.st !== "object") throw new Error("not a hardware state object");
+			const f = fresh();
+			S = { ...f, ...raw, st: { ...f.st, ...raw.st, observedTicks: { ...f.st.observedTicks, ...raw.st.observedTicks } }, base: { ...f.base, ...raw.base },
+				baseHave: { ...f.baseHave, ...raw.baseHave }, prev: { hot: { ...raw.prev?.hot }, seenLog: { ...f.prev.seenLog, ...raw.prev?.seenLog } },
+				a2x: { ...f.a2x, ...raw.a2x }, marks: { ...raw.marks }, active: { ...raw.active } };
+		} catch (e: any) {
+			// Present but unreadable: never start again as if nothing had happened. A lost lastResetAt or a2 must not allow
+			// a second reset, so the breaker goes on (only the owner resets it) and the owner is told. A1 (guest shutdown)
+			// stays possible: repeating it only stops guests that still run.
+			const when = iso(now());
+			const keep = `${stFile}.unreadable-${when.replace(/[:.]/g, "-")}`;
+			try { copyFileSync(stFile, keep); } catch {}
+			stateLost = when;
+			S.st.breaker = true;
+			const text = `hardware-state.json could not be read (${errText(e)}); a copy was kept as ${basename(keep)}. The breaker is on, so the monitor will not reset the host until the owner resets it (hardware-ctl.sh reset).`;
+			logmd(`state unreadable: ${text}`);
+			later(() => d.notify(TITLE, text.slice(0, 240)));
+		}
+	}
+	/** Write the state; false when it could not be written (the caller then does not act). */
+	const save = (): boolean => {
+		try { writeAtomic(stFile, JSON.stringify(S, null, 1)); saveError = undefined; return true; }
+		catch (e) { saveError = errText(e); console.error(`hardware: cannot save ${basename(stFile)}: ${saveError}`); return false; }
+	};
+	if (stateLost) save();
+
+	// hardware.json: an unreadable file keeps the last good settings (never the defaults over it), as the guard does.
+	let goodCfg: HwConfig | undefined, cfgError: string | undefined;
+	const config = (trackErr = true): HwConfig => {
+		try {
+			const raw = JSON.parse(readFileSync(cfgFile, "utf8"));
+			const bad = checkConfig(raw);
+			if (bad) throw new Error(bad);
+			const c: HwConfig = { ...DEFAULT_HW_CONFIG, ...raw, ctrl: { ...DEFAULT_HW_CONFIG.ctrl, ...raw.ctrl }, pct: { ...DEFAULT_HW_CONFIG.pct, ...raw.pct } };
+			if (trackErr) { goodCfg = c; cfgError = undefined; }
+			return c;
+		} catch (e) {
+			if (!existsSync(cfgFile)) return structuredClone(DEFAULT_HW_CONFIG);
+			if (trackErr) cfgError = errText(e);
+			return goodCfg ?? structuredClone(DEFAULT_HW_CONFIG); // the defaults are observe in both scopes
+		}
+	};
+	/** The breaker's "scope returns to observe": rewrite hardware.json with the scope in observe, keeping every other key. */
+	const scopeToObserve = (scope: "overheat" | "hung") => {
+		if (goodCfg) goodCfg = { ...goodCfg, [scope]: "observe" };
+		try {
+			const raw = existsSync(cfgFile) ? JSON.parse(readFileSync(cfgFile, "utf8")) : { ...DEFAULT_HW_CONFIG };
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not a JSON object");
+			raw[scope] = "observe";
+			writeAtomic(cfgFile, JSON.stringify(raw, null, 1));
+		} catch (e) { console.error(`hardware: could not set ${scope} to observe in ${basename(cfgFile)}: ${errText(e)}`); }
+	};
+
+	// The slow readings (in memory: after a restart they are "pending" until the first slow read).
+	// ok: null = not tried yet (pending: listed as stale to evaluate so nothing is judged from it, but no stale finding).
+	const slow = {
+		power: null as Readings["psus"] | null, powerOk: null as boolean | null,
+		imlNew: null as LogEntry[] | null, imlOk: null as boolean | null, ielNew: null as LogEntry[] | null, ielOk: null as boolean | null,
+		dom0: null as { ctrl: Ctrl | null; xen: string[] } | null, dom0Ok: null as boolean | null, ctrlFresh: false,
+		why: {} as Record<string, string>, at: null as string | null,
+	};
+	let dom0Inflight: Promise<void> | null = null;
+	const readDom0 = (): Promise<void> => {
+		if (dom0Inflight) return dom0Inflight;
+		const p = (async () => {
+			try {
+				const out = parseDom0(await d.dom0Read());
+				slow.dom0 = out; slow.dom0Ok = true; slow.ctrlFresh = true; delete slow.why.dom0;
+				// The controller's slot and firmware from the first ssacli read that has a controller (hw-rules keeps the
+				// fixed limits and the offline rule on that slot when ssacli later stops answering).
+				if (out.ctrl && S.base.ctrlSlot === undefined) S.base.ctrlSlot = out.ctrl.slot;
+				if (out.ctrl && S.base.firmware === "" && out.ctrl.firmware) S.base.firmware = out.ctrl.firmware;
+			} catch (e) {
+				slow.dom0 = null; slow.dom0Ok = false; slow.ctrlFresh = false; slow.why.dom0 = errText(e);
+			}
+		})().finally(() => { dom0Inflight = null; });
+		dom0Inflight = p;
+		track(p);
+		return p;
+	};
+
+	let ticking = false, slowRunning = false, started = false, a1Busy = false, a2Busy = false;
+	let lastFindings: Finding[] = [], tickWhy: Record<string, string> = {}, pending: string[] = [];
+
+	const once = (key: string, fn: () => void) => { if (S.marks[key]) return; S.marks[key] = iso(now()); fn(); };
+	const clearMarks = (prefix: string) => { for (const k of Object.keys(S.marks)) if (k.startsWith(prefix)) delete S.marks[k]; };
+	const wouldAct = (scope: "overheat" | "hung", what: string, text: string) => once(`wa:${scope}:${what}`, () => {
+		S.st.wouldAct = [...S.st.wouldAct, { at: iso(now()), scope, what }].slice(-100);
+		push(0, `WOULD have acted (${scope}, observe mode): ${text}`);
+		logmd(`would act (${scope} in observe mode): ${text}`);
+	});
+	const nameOf = (uuid: string) => S.known.find((v) => v.uuid === uuid)?.name ?? uuid;
+
+	/** The breaker: the hung scope stops acting until the owner resets it (hardware-ctl.sh reset); it returns to observe. */
+	const tripBreaker = (why: string) => {
+		S.st.breaker = true; save();
+		scopeToObserve("hung");
+		logmd(`breaker tripped: ${why}. The hung scope is back in observe; only the owner resets the breaker (hardware-ctl.sh reset).`);
+		push(2, `Host monitor stopped acting: ${why}. Owner reset needed.`);
+	};
+
+	// ---- A1: clean guest shutdown (off the tick: XO's clean shutdown can take minutes per VM) ----
+	const candidates = (list: HwVm[]) => {
+		// The XO VM is found by its address only. When no VM carries that address (its guest agent reports none), a VM
+		// with no address might be it: those are left running too.
+		const xoKnown = list.some((v) => v.ip === d.xoVmIp);
+		return list.filter((v) => v.running && v.ip !== d.xoVmIp && (xoKnown || v.ip !== null));
+	};
+	const shutdownOrder = (list: HwVm[]) => [...list.filter((v) => v.tags.includes("sandbox")), ...list.filter((v) => !v.tags.includes("sandbox") && v.tags.includes("agent-built")),
+		...list.filter((v) => !v.tags.includes("sandbox") && !v.tags.includes("agent-built"))];
+	function startA1(list: HwVm[], cause: string, holder: string | undefined) {
+		const first = S.st.a1 === null;
+		const before = S.st.a1;
+		S.st.a1 = first ? { at: iso(now()), stopped: [], phase: "shutting" } : { ...S.st.a1!, phase: "shutting" };
+		if (!save()) { S.st.a1 = before; once("a1:nosave", () => push(2, "Overheat: could NOT act (the monitor's state could not be saved). Check the host now.")); return; }
+		a1Busy = true;
+		const targets = shutdownOrder(candidates(list));
+		const noAddr = list.some((v) => v.ip === d.xoVmIp) ? 0 : list.filter((v) => v.running && v.ip === null).length;
+		const extra = noAddr ? `; ${noAddr} VM(s) without an address left running (the XO VM could not be identified by its address)` : "";
+		later(async () => {
+			try {
+				if (first) {
+					try { await d.autopilotOff(`hardware monitor A1 (overheat): ${cause}`); } catch (e) { logmd(`could not switch the autopilot off: ${errText(e)}`); }
+					push(2, `Overheat: ${cause}. Shutting down ${targets.length} guest(s), XO left running${extra}.`);
+					logmd(`A1 overheat (${cause}): autopilot off; clean shutdown through XO of ${targets.map((v) => v.name).join(", ") || "no guests"}; XO VM left running${extra}${holder ? `; ops lock held by ${holder} (not waited for)` : ""}.`);
+					changes(`Hardware monitor A1 (overheat: ${cause}): autopilot switched off; clean shutdown of ${targets.map((v) => v.name).join(", ") || "no guests"}${extra}`,
+						"host guests (through XO); STATE_DIR/autopilot.json",
+						"Once the cause is fixed: start the stopped VMs again (hardware-ctl.sh status lists them) and switch the autopilot on (autopilot-ctl.sh on)");
+				}
+				let ok = 0;
+				const failed: string[] = [];
+				for (const v of targets) {
+					let r = false;
+					try { r = await d.shutdown(v.uuid); } catch (e) { logmd(`clean shutdown of ${v.name} failed: ${errText(e)}`); }
+					if (r) { ok++; if (!S.st.a1!.stopped.includes(v.uuid)) S.st.a1!.stopped.push(v.uuid); save(); } else failed.push(v.name);
+				}
+				S.st.a1 = { ...S.st.a1!, phase: "down" };
+				S.a1LastRun = iso(now());
+				save();
+				logmd(`A1 shutdown run ended: ${ok} of ${targets.length} guest(s) shut down${failed.length ? `; failed: ${failed.join(", ")}` : ""}.`);
+				if (first || failed.length) push(2, `Overheat: ${ok} of ${targets.length} guest(s) shut down${failed.length ? `, ${failed.length} failed` : ""}. Nothing restarts by itself.`);
+			} finally { a1Busy = false; triggerSlow(); }
+		});
+	}
+	async function pressPowerButton(sysState: string | undefined, pct: number) {
+		// The button toggles: pressed on a host that is already off it would power it ON. So press only when this tick's
+		// System read says On, and record phase "powerbutton" first (decideOverheat answers "none" after that).
+		if (sysState !== "On") { once("oh:pb-not-on", () => logmd(`A1b due (${Math.round(pct * 100)} % of a critical limit, guests down) but the iLO does not report power On (${sysState || "no reading"}): the power button is not pressed.`)); return; }
+		const before = S.st.a1;
+		S.st.a1 = { ...S.st.a1!, phase: "powerbutton" };
+		if (!save()) { S.st.a1 = before; once("a1b:nosave", () => push(2, "Overheat with guests down: could NOT press the power button (state not saved). Check the host now.")); return; }
+		let res: { ok: boolean; detail: string };
+		try { res = await d.ilo.reset("PushPowerButton"); } catch (e) { res = { ok: false, detail: errText(e) }; }
+		logmd(`A1b: ${Math.round(pct * 100)} % of a critical limit on two readings with the guests down: power button ${res.ok ? "pressed" : "NOT pressed"} through the iLO (${res.detail}).`);
+		changes(`Hardware monitor A1b (overheat, guests down, ${Math.round(pct * 100)} % of a critical limit): iLO PushPowerButton (${res.detail})`, "host (iLO)",
+			"Fix the cause, then power the host on (iLO or the front button); start the VMs and switch the autopilot on by hand");
+		push(2, res.ok ? `Overheat with guests down at ${Math.round(pct * 100)} % of a critical limit: power button pressed (orderly host shutdown). Power on by hand once fixed.`
+			: `Overheat with guests down: power button NOT pressed (${res.detail}). Check the host now.`);
+		triggerSlow();
+	}
+
+	// ---- A2: NMI, ForceRestart, boot wait, health, staged starts ----
+	async function sendNmi(silentSince: string | null) {
+		const before = { lastResetAt: S.st.lastResetAt, a2: S.st.a2, a2x: S.a2x };
+		const t = now();
+		S.st.lastResetAt = iso(t);
+		S.st.a2 = { phase: "nmi-sent", at: iso(t), running: S.known.filter((v) => v.running).map((v) => v.uuid) };
+		S.a2x = { started: [], failed: [], pausedSince: null };
+		// Review Focus 4: on disk BEFORE the NMI, so a broker restarted from here on never resets twice within 24 h.
+		if (!save()) {
+			S.st.lastResetAt = before.lastResetAt; S.st.a2 = before.a2; S.a2x = before.a2x;
+			once(`a2:nosave:${silentSince}`, () => push(2, "Host hung: could NOT act (the monitor's state could not be saved). Check the host now."));
+			return;
+		}
+		const mins = silentSince ? Math.round((t - Date.parse(silentSince)) / MIN) : 0;
+		push(2, `Host silent ${mins} min while the iLO says it is on: sending NMI; forced restart in ${config().nmiWaitMin} min if still silent.`);
+		let res: { ok: boolean; detail: string };
+		try { res = await d.ilo.reset("Nmi"); } catch (e) { res = { ok: false, detail: errText(e) }; }
+		logmd(`A2 hung host: silent ${mins} min (dom0 SSH, XAPI, XO and every keep-running probe), router and iLO answering, power On, POST finished: NMI ${res.ok ? "sent" : "NOT sent"} (${res.detail}). VMs running at the last good read: ${S.st.a2.running.map(nameOf).join(", ") || "none"}.`);
+		changes(`Hardware monitor A2 (hung host, silent ${mins} min): NMI through the iLO (${res.detail})`, "host (iLO)", "None: an NMI asks Xen for a crash dump (see /var/crash on dom0); the monitor forces a restart if the host stays silent");
+		if (!res.ok) push(2, `Host hung: the NMI was NOT sent (${res.detail}).`);
+		triggerSlow();
+	}
+	async function sendForce() {
+		const before = S.st.a2;
+		const t = now();
+		S.st.a2 = { ...S.st.a2!, phase: "forced", at: iso(t) };
+		if (!save()) { S.st.a2 = before; once(`a2:nosave-force:${before?.at}`, () => push(2, "Host hung: could NOT force a restart (state not saved). Check the host now.")); return; }
+		let res: { ok: boolean; detail: string };
+		try { res = await d.ilo.reset("ForceRestart"); } catch (e) { res = { ok: false, detail: errText(e) }; }
+		logmd(`A2: host still silent ${config().nmiWaitMin} min after the NMI: ForceRestart ${res.ok ? "sent" : "NOT sent"} through the iLO (${res.detail}).`);
+		changes(`Hardware monitor A2 (hung host): ForceRestart through the iLO (${res.detail})`, "host (iLO)", "None: a forced restart cannot be undone; the monitor waits for the host, runs host-health.sh and starts the recorded VMs");
+		if (!res.ok) { S.st.a2 = { ...S.st.a2!, phase: "failed" }; tripBreaker(`the forced restart was not sent (${res.detail})`); return; }
+		push(2, `Host still silent after the NMI: forced restart sent at ${hhmm(t)}.`);
+		triggerSlow();
+	}
+	/** One step of the recovery after a forced restart, per tick (never a long wait inside one tick). */
+	function recoveryStep(p: Probes | null, vmsNow: HwVm[] | null, findings: Finding[], thermalOk: boolean, cfg: HwConfig) {
+		const a2 = S.st.a2;
+		if (!a2 || a2Busy) return;
+		const t = now();
+		if (a2.phase === "forced") { S.st.a2 = { ...a2, phase: "booting" }; save(); }
+		if (S.st.a2!.phase === "booting") {
+			const at = Date.parse(S.st.a2!.at);
+			if (p && p.dom0 && p.xapi && p.xo) {
+				a2Busy = true;
+				later(async () => {
+					try {
+						let h: { pass: boolean; line: string };
+						try { h = await d.health(); } catch (e) { h = { pass: false, line: errText(e) }; }
+						if (!h.pass) { S.st.a2 = { ...S.st.a2!, phase: "failed" }; tripBreaker(`host-health failed after the forced restart (${h.line.slice(0, 80)})`); return; }
+						if (S.st.a1) {
+							S.st.a2 = { ...S.st.a2!, phase: "done" }; save();
+							logmd(`A2: host back after the forced restart and host-health passed; an overheat shutdown (A1) was in force, so no VM is started (the owner decides).`);
+							push(2, `Host back after a forced restart, health passed. An overheat shutdown was in force: nothing started.`);
+							return;
+						}
+						S.st.a2 = { ...S.st.a2!, phase: "starting" }; save();
+						logmd(`A2: host back after the forced restart and host-health passed (${h.line.slice(0, 120)}); starting the recorded VMs one at a time.`);
+					} finally { a2Busy = false; }
+				});
+			} else if (!(t - at <= cfg.bootWaitMin * MIN)) {
+				// An unreadable time counts as expired: it ends in "failed" with the breaker on, never in a further reset.
+				S.st.a2 = { ...S.st.a2!, phase: "failed" };
+				tripBreaker(`the host did not come back within ${cfg.bootWaitMin} min of the forced restart`);
+			}
+			return;
+		}
+		if (S.st.a2!.phase !== "starting" || !vmsNow) return; // XO not readable: wait for it
+		const cur = S.st.a2!;
+		const running = new Set(vmsNow.filter((v) => v.running).map((v) => v.uuid));
+		const exists = new Set(vmsNow.map((v) => v.uuid));
+		const keep = new Set(d.keepNames?.() ?? []);
+		const todo = cur.running.filter((u) => exists.has(u) && !running.has(u) && !S.a2x.started.includes(u) && !S.a2x.failed.includes(u));
+		todo.sort((a, b) => Number(keep.has(nameOf(b))) - Number(keep.has(nameOf(a))));
+		const finish = (why: string) => {
+			S.st.a2 = { ...cur, phase: "done" }; S.a2x.pausedSince = null; save();
+			const up = cur.running.filter((u) => running.has(u)).length;
+			logmd(`A2 finished: ${why}; ${up} of ${cur.running.length} recorded VMs running${S.a2x.failed.length ? `; failed to start: ${S.a2x.failed.map(nameOf).join(", ")}` : ""}.`);
+			push(2, `Host restarted at ${hhmm(Date.parse(cur.at))}: ${why}; ${up}/${cur.running.length} VMs running.`);
+		};
+		if (todo.length === 0) { finish("all recorded VMs started"); return; }
+		// Gate on temperatures only (temp:* findings): an IML entry from the reboot is not a reason to keep VMs down.
+		const temps = findings.filter((f) => f.key.startsWith("temp:"));
+		const hot = temps.find((f) => RANK[f.level] >= RANK.alert);
+		if (hot) { finish(`starts stopped at a temperature alert (${hot.text})`); return; }
+		if (!thermalOk || temps.some((f) => f.level === "watch")) {
+			S.a2x.pausedSince ??= iso(t);
+			if (t - Date.parse(S.a2x.pausedSince) > PAUSE_MAX_MS) finish(`starts stopped: temperatures not clear for ${PAUSE_MAX_MS / MIN} min`);
+			else save();
+			return;
+		}
+		S.a2x.pausedSince = null;
+		const u = todo[0];
+		a2Busy = true;
+		later(async () => {
+			try {
+				let ok = false;
+				try { ok = await d.startVm(u); } catch (e) { logmd(`A2: start of ${nameOf(u)} failed: ${errText(e)}`); }
+				(ok ? S.a2x.started : S.a2x.failed).push(u);
+				save();
+			} finally { a2Busy = false; }
+		});
+	}
+
+	function triggerSlow() { later(() => slowTick()); }
+
+	async function slowTick() {
+		if (slowRunning) return;
+		slowRunning = true;
+		try {
+			const cfg = config();
+			if (!cfg.enabled) return;
+			const [pw, iml, iel] = await Promise.allSettled([d.ilo.get("Chassis/1/Power/"), d.ilo.getLogTail("IML"), d.ilo.getLogTail("IEL")]);
+			if (pw.status === "fulfilled") {
+				slow.power = parsePower(pw.value); slow.powerOk = true; delete slow.why.power;
+				if (!S.baseHave.power && slow.power.length > 0) { S.base.psus = Object.fromEntries(slow.power.map((p) => [p.name, p.present ? p.health : "Absent"])); S.baseHave.power = true; }
+			} else { slow.powerOk = false; slow.why.power = errText(pw.reason); }
+			if (iml.status === "fulfilled") { slow.imlNew = iml.value; slow.imlOk = true; delete slow.why.iml; } else { slow.imlOk = false; slow.why.iml = errText(iml.reason); }
+			if (iel.status === "fulfilled") { slow.ielNew = iel.value; slow.ielOk = true; delete slow.why.iel; } else { slow.ielOk = false; slow.why.iel = errText(iel.reason); }
+			await readDom0();
+			slow.at = iso(now());
+			save();
+		} finally { slowRunning = false; }
+	}
+
+	async function tick() {
+		if (ticking) return;
+		ticking = true;
+		try {
+			const cfg = config();
+			if (!cfg.enabled) return;
+			const t = now(), at = iso(t);
+			// The gap rule: no tick for over GAP_MS (or none recorded) and nothing carried over is "consecutive".
+			const last = S.lastTickAt ? Date.parse(S.lastTickAt) : NaN;
+			if (!(t - last <= GAP_MS)) { S.prev = { hot: {}, seenLog: S.prev.seenLog }; S.lastPct = null; S.st.silentSince = null; }
+			S.lastTickAt = at;
+
+			// The fast readings, the probes and the VM list, all at once (each failure is caught on its own).
+			const [th, sy, pr, vl] = await Promise.allSettled([d.ilo.get("Chassis/1/Thermal/"), d.ilo.get("Systems/1/"), d.probes(), d.vms()]);
+			const why: Record<string, string> = {};
+			const thermal = th.status === "fulfilled" ? parseThermal(th.value) : (why.thermal = errText(th.reason), null);
+			const sys = sy.status === "fulfilled" ? parseSystem(sy.value) : (why.system = errText(sy.reason), null);
+			const vmsNow = vl.status === "fulfilled" && Array.isArray(vl.value) ? vl.value : null;
+			if (vmsNow && vmsNow.length > 0) S.known = vmsNow;
+			const stale: string[] = [];
+			if (!thermal && !sys) stale.push("ilo"); else { if (!thermal) stale.push("thermal"); if (!sys) stale.push("system"); }
+
+			// Baseline parts from their first good read.
+			if (thermal && !S.baseHave.thermal) { S.base.fansMissing = thermal.fans.filter((f) => f.pct === null || f.pct === 0).map((f) => f.name); S.baseHave.thermal = true; }
+			if (sys && !S.baseHave.system && sys.health !== "") { S.base.health = sys.health; S.baseHave.system = true; }
+
+			// The slow sources: carried (power, controller status, Xen lines), or consumed once (log pages, ssacli temperature).
+			pending = [];
+			const slowState = (src: string, ok: boolean | null) => { if (ok === null) { pending.push(src); stale.push(src); } else if (!ok) { stale.push(src); if (slow.why[src]) why[src] = slow.why[src]; } };
+			slowState("power", slow.powerOk); slowState("iml", slow.imlOk); slowState("iel", slow.ielOk); slowState("dom0", slow.dom0Ok);
+			const iml = slow.imlOk ? slow.imlNew ?? [] : [], iel = slow.ielOk ? slow.ielNew ?? [] : [];
+			slow.imlNew = null; slow.ielNew = null;
+			let ctrl: Ctrl | null = null, xen: string[] = [];
+			if (slow.dom0Ok && slow.dom0) {
+				ctrl = slow.dom0.ctrl ? { ...slow.dom0.ctrl, tempC: slow.ctrlFresh ? slow.dom0.ctrl.tempC : null } : null;
+				xen = slow.dom0.xen;
+			}
+			slow.ctrlFresh = false;
+			const r: Readings = { at, sensors: thermal?.sensors ?? [], fans: thermal?.fans ?? [], power: sys ?? { state: "", post: "", health: "" },
+				psus: slow.powerOk ? slow.power ?? [] : [], iml, iel, ctrl, xen, stale };
+			const ev = evaluate(r, cfg, S.base, S.prev);
+			S.prev = ev.prev;
+			S.readings = r;
+			// A source not read yet since the start is "pending", not stale: no stale finding for it.
+			const findings = ev.findings.filter((f) => !(f.key.startsWith("stale:") && pending.includes(f.key.slice(6))));
+			lastFindings = findings;
+			tickWhy = why;
+			S.logFindings = [...S.logFindings.filter((x) => t - Date.parse(x.at) < LOG_KEEP_MS), ...findings.filter((f) => /^(iml|iel):/.test(f.key)).map((f) => ({ at, f }))].slice(-50);
+
+			// Push alert/critical findings when they appear or rise (priority 1); watch and info go to the Watch feed only.
+			const next: Record<string, Level> = {};
+			for (const f of findings) {
+				if (RANK[f.level] < RANK.alert) continue;
+				const was = S.active[f.key];
+				if (!was || RANK[was] < RANK[f.level]) push(1, f.text);
+				if (!/^(iml|iel):/.test(f.key)) next[f.key] = was && RANK[was] > RANK[f.level] ? was : f.level;
+			}
+			S.active = next;
+
+			// While the controller is warm (or the iLO cannot be read), re-read ssacli every tick: its temperature counts
+			// once per real reading, so only fresh reads 30 s apart can make two consecutive ones.
+			const slotC = S.base.ctrlSlot !== undefined ? thermal?.sensors.find((s) => s.name.endsWith(`PCI ${S.base.ctrlSlot}`))?.c ?? null : null;
+			const warm = (slow.dom0?.ctrl?.tempC ?? 0) >= cfg.ctrl.watch || (slotC ?? 0) >= cfg.ctrl.watch || (!thermal && S.base.ctrlSlot !== undefined);
+			if (warm && slow.dom0Ok !== null) readDom0();
+
+			// Ruling 1: the lower of this and the previous tick's worst ratio (0 when there is no previous one close enough).
+			const pct = pctOfCritical(r);
+			const pctLow = S.lastPct && t - Date.parse(S.lastPct.at) <= PAIR_MS ? Math.min(S.lastPct.pct, pct) : 0;
+			S.lastPct = { at, pct };
+
+			let lock: { kind?: string; holder?: string } | null = null, lockFailed = false;
+			try { lock = d.lock(); } catch { lockFailed = true; }
+
+			// ---- A1 / A1b ----
+			if (thermal && cfg.overheat === "observe") S.st.observedTicks.overheat++;
+			if (!a1Busy) {
+				const guestsDown = vmsNow ? candidates(vmsNow).length === 0 : S.st.a1 !== null && S.st.a1.phase !== "shutting";
+				const oh = decideOverheat(findings, S.st, cfg, lock, guestsDown, pctLow);
+				const cause = findings.find((f) => f.key.startsWith("temp:") && f.level === "critical")?.text ?? `${Math.round(pctLow * 100)} % of a critical limit`;
+				if (oh === "none") clearMarks("wa:overheat:");
+				if (oh === "none") clearMarks("oh:");
+				else if (cfg.overheat === "observe") wouldAct("overheat", oh, oh === "shutdown" ? `shut down the guests (${cause})` : oh === "powerbutton" ? "press the power button" : `refuse: maintenance lock (${cause})`);
+				else if (oh === "refuse-maintenance") once("oh:maint", () => { push(2, `Overheat during maintenance: not acting (${cause}). Check the host now.`); logmd(`overheat during a maintenance lock (${lock?.holder ?? "?"}): not acting (${cause}).`); });
+				else if (oh === "shutdown") {
+					const lastRun = S.a1LastRun ? Date.parse(S.a1LastRun) : NaN;
+					if (!vmsNow) once("oh:no-xo", () => { push(2, "Overheat: could NOT shut the guests down (XO cannot be read). Check the host now."); logmd(`A1 due (${cause}) but XO's VM list cannot be read: no guest was shut down.`); });
+					else if (S.st.a1 === null || !(t - lastRun < A1_RETRY_MS)) startA1(vmsNow, cause, lock?.holder);
+				} else if (oh === "powerbutton") await pressPowerButton(sys?.state, pctLow);
+			}
+
+			// ---- A2 ----
+			let probes: Probes | null = null;
+			if (pr.status === "fulfilled") probes = { ...pr.value, ilo: !!pr.value.ilo && sys !== null, power: sys?.state ?? "", post: sys?.post ?? "" };
+			else why.probes = errText(pr.reason);
+			if (!probes) S.st.silentSince = null; // nothing known: never let a clock run on missing evidence
+			else {
+				if (cfg.hung === "observe") S.st.observedTicks.hung++;
+				// A lock that cannot be read counts as maintenance for A2 (never reset on unknown).
+				const hl = lockFailed ? { kind: "maintenance" } : lock;
+				const h = decideHung(probes, S.st, cfg, hl, t);
+				S.st.silentSince = h.silentSince;
+				// A pending ForceRestart that only the breaker holds back: tell the owner once per NMI.
+				if (S.st.breaker && S.st.a2?.phase === "nmi-sent" && decideHung(probes, { ...S.st, breaker: false }, cfg, hl, t).action === "force") {
+					once(`a2skip:${S.st.a2.at}`, () => { push(2, "Host still silent after the NMI: forced restart skipped: breaker is on. Check the host now."); logmd("A2: a forced restart was due but the breaker is on: not sent."); });
+				}
+				if (h.action === "none" || h.action === "clock") clearMarks("wa:hung:");
+				if (h.action === "none" || h.action === "clock") clearMarks("hung:");
+				else if (cfg.hung === "observe") {
+					const mins = h.silentSince ? Math.round((t - Date.parse(h.silentSince)) / MIN) : 0;
+					wouldAct("hung", h.action, h.action === "nmi" ? `send an NMI (host silent ${mins} min)` : h.action === "force" ? "force a restart" : h.action === "breaker" ? "trip the breaker (silent again within 24 h of a reset)" : `refuse: maintenance lock (host silent ${mins} min)`);
+				} else if (!a2Busy) {
+					if (h.action === "nmi") await sendNmi(h.silentSince);
+					else if (h.action === "force") await sendForce();
+					else if (h.action === "breaker") once("hung:breaker", () => tripBreaker("the host went silent again within 24 h of a reset"));
+					else if (h.action === "refuse-maintenance") once("hung:maint", () => { push(2, "Host silent during maintenance: not resetting. Check the host now."); logmd(`host silent during a maintenance lock (${lock?.holder ?? "?"}): not resetting.`); });
+				}
+			}
+			recoveryStep(probes, vmsNow, findings, !!thermal, cfg);
+			save();
+		} finally { ticking = false; }
+	}
+
+	function status() {
+		const c = config(false);
+		const keys = new Set(lastFindings.map((f) => f.key));
+		const shown = [...lastFindings, ...S.logFindings.filter((x) => !keys.has(x.f.key)).map((x) => x.f)];
+		const vmNames: Record<string, string> = {};
+		for (const u of [...(S.st.a1?.stopped ?? []), ...(S.st.a2?.running ?? [])]) vmNames[u] = nameOf(u);
+		return {
+			running: started, enabled: c.enabled, config: c, config_error: cfgError,
+			scopes: { overheat: { mode: c.overheat, observedTicks: S.st.observedTicks.overheat }, hung: { mode: c.hung, observedTicks: S.st.observedTicks.hung } },
+			readings: S.readings, findings: shown, baseline: S.base, a1: S.st.a1, a2: S.st.a2, lastResetAt: S.st.lastResetAt, breaker: S.st.breaker,
+			silentSince: S.st.silentSince, wouldAct: S.st.wouldAct.slice(-20),
+			stale: (S.readings?.stale ?? []).filter((s) => !pending.includes(s)), pending, stale_why: tickWhy,
+			vm_names: vmNames, a2_starts: S.a2x, last_tick: S.lastTickAt, last_slow: slow.at, state_lost: stateLost, save_error: saveError,
+		};
+	}
+
+	/** A test push (POST /v1/hardware/test-push): priority 0, no site value. */
+	async function testPush() { await d.push(0, TITLE, "Test push from the hardware monitor."); return { ok: true }; }
+
+	/** Wait until every background step (shutdowns, health, starts, pushes, LOG.md lines) has finished. For tests. */
+	async function settle() { while (bg.size) await Promise.allSettled([...bg]); }
+
+	return {
+		tick, slowTick, status, settle, testPush,
+		start: () => {
+			started = true;
+			// The slow read first (in the background: it can take a minute), the first tick at once; the slow sources are
+			// "pending" until that read has finished.
+			triggerSlow();
+			const go = () => { tick().catch((e) => console.error(`hardware: tick failed: ${errText(e)}`)); };
+			go();
+			setInterval(go, TICK_MS).unref();
+			setInterval(() => { slowTick().catch((e) => console.error(`hardware: slow tick failed: ${errText(e)}`)); }, SLOW_MS).unref();
+		},
+	};
+}
