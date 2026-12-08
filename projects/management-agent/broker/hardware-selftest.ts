@@ -16,7 +16,7 @@ const text = (n: string) => readFileSync(join(FIX, n), "utf8");
 export async function hardwareSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const cfg = DEFAULT_HW_CONFIG;
 	const base: Baseline = { fansMissing: ["Fan 2"], psus: { "PSU 1": "OK" }, health: "Warning", firmware: "7.00" };
-	const fresh = (): Prev => ({ hot: {}, seenLog: { iml: "30", iel: "30" } });
+	const fresh = (): Prev => ({ hot: {}, seenLog: { iml: "u0", iel: "e0" } }); // old watermarks: every sample entry is "new"
 	const ctrlOf = (o: Partial<Ctrl> = {}): Ctrl => ({ slot: 4, status: "OK", tempC: 45, firmware: "7.00", arrays: [{ name: "logicaldrive 1", status: "OK" }], disks: [{ bay: "1I:2:1", status: "OK" }], ...o });
 	const reading = (thermal: string, o: Partial<Readings> = {}): Readings => ({
 		at: "2026-12-08T18:00:00Z", ...parseThermal(json(thermal)), power: parseSystem(json("system-on.json")), psus: parsePower(json("power.json")),
@@ -110,6 +110,30 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 		const a = evaluate(mk(), cfg, base, fresh()); return lvl(evaluate(mk(), cfg, base, a.prev).findings, "temp:ctrl") === "critical";
 	})());
 
+	// ---- controller gone (ssacli answers "no controllers" or fails): the baseline slot keeps the fixed limits and the offline rule ----
+	const baseSlot: Baseline = { ...base, ctrlSlot: 4 };
+	const nullCtrl = (c: number | null, stale: string[] = []) => {
+		const r = reading("thermal-2026-12-08-hot.json", { ctrl: null, stale });
+		r.sensors = r.sensors.map((s) => (s.name.endsWith("PCI 4") ? { ...s, c } : s));
+		return r;
+	};
+	const n0 = evaluate(nullCtrl(null), cfg, baseSlot, { ...fresh(), hot: { ctrl: 1 } });
+	check("hw: ssacli gone (ctrl null) with the slot sensor at 0: sensor-offline:ctrl and ctrl:gone are alerts, no critical, count reset",
+		lvl(n0.findings, "sensor-offline:ctrl") === "alert" && lvl(n0.findings, "ctrl:gone") === "alert" && !n0.findings.some((f) => f.level === "critical") && n0.prev.hot.ctrl === 0, show(n0.findings));
+	const n81a = evaluate(nullCtrl(81), cfg, baseSlot, fresh()), n81b = evaluate(nullCtrl(81), cfg, baseSlot, n81a.prev);
+	check("hw: ssacli gone with the slot sensor at 81 C twice: the 80 C override applies (alert, then critical), not the 90 % rule",
+		lvl(n81a.findings, "temp:ctrl") === "alert" && lvl(n81b.findings, "temp:ctrl") === "critical" && !n81b.findings.some((f) => f.key === "temp:27-PCI 4"), show(n81b.findings));
+	check("hw: without a baseline slot a null controller says nothing about it (no invented ctrl:gone)", !evaluate(nullCtrl(45), cfg, base, fresh()).findings.some((f) => f.key === "ctrl:gone"));
+	check("hw: a stale dom0 is reported as stale, not as ctrl:gone, and the slot sensor is still judged",
+		(() => { const e = evaluate(nullCtrl(null, ["dom0"]), cfg, baseSlot, fresh()); return !e.findings.some((f) => f.key === "ctrl:gone") && lvl(e.findings, "stale:dom0") === "alert" && lvl(e.findings, "sensor-offline:ctrl") === "alert"; })());
+	// ssacli is a separate path: with the iLO stale its reading still drives (and advances) the controller count.
+	const iloOut = (t: number, hot = 0) => evaluate(reading("thermal-normal.json", { sensors: [], fans: [], stale: ["ilo"], ctrl: ctrlOf({ tempC: t }) }), cfg, base, { ...fresh(), hot: { ctrl: hot } });
+	const i1 = iloOut(81), i2 = evaluate(reading("thermal-normal.json", { sensors: [], fans: [], stale: ["ilo"], ctrl: ctrlOf({ tempC: 81 }) }), cfg, base, i1.prev);
+	check("hw: iLO stale but ssacli at 81 C twice: critical from that source alone (alert, then critical), plus the stale alert",
+		lvl(i1.findings, "temp:ctrl") === "alert" && lvl(i2.findings, "temp:ctrl") === "critical" && lvl(i2.findings, "stale:ilo") === "alert" && !i2.findings.some((f) => f.key === "sensor-offline:ctrl"), show(i2.findings));
+	check("hw: iLO stale and ssacli cool (45 C) resets the controller count; no ssacli reading carries it", iloOut(45, 1).prev.hot.ctrl === 0
+		&& evaluate(reading("thermal-normal.json", { sensors: [], fans: [], stale: ["ilo"], ctrl: ctrlOf({ tempC: null }) }), cfg, base, { ...fresh(), hot: { ctrl: 1 } }).prev.hot.ctrl === 1);
+
 	// ---- generic sensors: percentage of the sensor's own limit ----
 	const gen = (c: number) => { const r = reading("thermal-normal.json"); r.sensors = r.sensors.map((s) => (s.name === "02-CPU 1" ? { ...s, c, critical: 100 } : s)); return r; };
 	const g91a = evaluate(gen(91), cfg, base, fresh()), g91b = evaluate(gen(91), cfg, base, g91a.prev);
@@ -123,30 +147,52 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 		Math.abs(pctOfCritical(hotR(85, 90)) - 0.9) < 1e-9 && pctOfCritical(reading("thermal-controller-gone.json", { ctrl: ctrlOf({ tempC: null }) })) < 0.9);
 
 	// ---- stale sources ----
-	const st = evaluate(reading("thermal-normal.json", { sensors: [], fans: [], stale: ["ilo"] }), cfg, base, { ...fresh(), hot: { ctrl: 1 } });
+	const st = evaluate(reading("thermal-normal.json", { sensors: [], fans: [], stale: ["ilo"], ctrl: null }), cfg, base, { ...fresh(), hot: { ctrl: 1 } });
 	check("hw: an unreadable iLO is an alert, never OK, and does not reset or invent temperatures",
 		lvl(st.findings, "stale:ilo") === "alert" && !st.findings.some((f) => f.key.startsWith("sensor-offline") || f.key.startsWith("temp:")) && st.prev.hot.ctrl === 1, show(st.findings));
 	check("hw: an unreadable dom0 is an alert", lvl(evaluate(reading("thermal-normal.json", { ctrl: null, stale: ["dom0"] }), cfg, base, fresh()).findings, "stale:dom0") === "alert");
 
-	// ---- logs ----
-	const newCrit: LogEntry = { id: "31", created: "2026-12-08T19:00:00Z", severity: "Critical", message: "Drive Array Controller Failure (Slot 4)" };
-	const noisy = iml.filter((e) => e.message.includes("Fan 2 Missing")).map((e, i) => ({ ...e, id: String(31 + i) }));
-	const page = [...iml.map((e) => ({ ...e, id: String(Number(e.id)) })), ...noisy.map((e, i) => ({ ...e, id: String(32 + i) })), newCrit];
-	const l1 = evaluate(reading("thermal-normal.json", { iml: page }), cfg, base, fresh());
-	const logAlerts = l1.findings.filter((f) => f.key.startsWith("iml:"));
-	check("hw: one new Critical IML entry with the Fan 2 baseline noise: exactly one new alert", logAlerts.length === 1 && logAlerts[0].level === "alert" && /Slot 4/.test(logAlerts[0].text), show(logAlerts));
-	check("hw: the monitor's seen id advances, and newLog lists the new entries (noise included, for display)", l1.prev.seenLog.iml === "33" && l1.newLog.length === 1 + noisy.length, `${l1.prev.seenLog.iml} ${l1.newLog.length}`);
-	const l2 = evaluate(reading("thermal-normal.json", { iml: page }), cfg, base, l1.prev);
-	check("hw: the same page again yields nothing new", l2.newLog.length === 0 && !l2.findings.some((f) => f.key.startsWith("iml:")) && l2.prev.seenLog.iml === "33");
-	check("hw: a new Warning (not noise) is watch; a new OK entry is no finding", (() => {
-		const w = evaluate(reading("thermal-normal.json", { iel: [{ id: "31", created: "", severity: "Warning", message: "Power supply redundancy lost" }, { id: "32", created: "", severity: "OK", message: "Browser login" }] }), cfg, base, fresh());
-		return lvl(w.findings, "iel:31") === "watch" && !w.findings.some((f) => f.key === "iel:32");
+	// ---- logs: watermark by (Updated, Number, Id) for IML and EventNumber for IEL, independent of order and of Id reuse ----
+	const ent = (o: Partial<LogEntry>): LogEntry => ({ id: "1", created: "", updated: "2026-12-08T10:00:00Z", severity: "OK", message: "m", number: 1, event: null, ...o });
+	const adopt = (kind: "iml" | "iel", entries: LogEntry[]): Prev => evaluate(reading("thermal-normal.json", { [kind]: entries }), cfg, base, { hot: {}, seenLog: { iml: "", iel: "" } }).prev;
+	const run = (kind: "iml" | "iel", entries: LogEntry[], p: Prev) => evaluate(reading("thermal-normal.json", { [kind]: entries }), cfg, base, p);
+	const logF = (f: Finding[], kind: string) => f.filter((x) => x.key.startsWith(`${kind}:`));
+	const history = iml.map((e) => ({ ...e }));
+	const p0 = adopt("iml", history);
+	check("hw: the first look at a log adopts it as history: no findings, nothing new", (() => {
+		const f = evaluate(reading("thermal-normal.json", { iml: history }), cfg, base, { hot: {}, seenLog: { iml: "", iel: "" } });
+		return logF(f.findings, "iml").length === 0 && f.newLog.length === 0 && f.prev.seenLog.iml !== "";
 	})());
-	check("hw: the first look at a log (no seen id) adopts it as history: no findings", (() => {
-		const f = evaluate(reading("thermal-normal.json", { iml: page }), cfg, base, { hot: {}, seenLog: { iml: "", iel: "" } });
-		return !f.findings.some((x) => x.key.startsWith("iml:")) && f.prev.seenLog.iml === "33" && f.newLog.length === 0;
+	const newCrit = ent({ id: "26", updated: "2026-12-09T19:00:00Z", number: 1, severity: "Critical", message: "Drive Array Controller Failure (Slot 4)" });
+	const noisy = ent({ id: "27", updated: "2026-12-09T19:00:05Z", number: 1, severity: "Warning", message: "POST Error: 308-Required Fan Not Installed- Fan 2 Missing." });
+	const page = [...history, newCrit, noisy];
+	const l1 = run("iml", page, p0);
+	const logAlerts = logF(l1.findings, "iml");
+	check("hw: one new Critical IML entry with Fan 2 baseline noise: exactly one new alert", logAlerts.length === 1 && logAlerts[0].level === "alert" && /Slot 4/.test(logAlerts[0].text), show(logAlerts));
+	check("hw: the watermark advances, and newLog lists the new entries (noise included, for display)", l1.prev.seenLog.iml > p0.seenLog.iml && l1.newLog.length === 2, `${l1.newLog.length}`);
+	const l2 = run("iml", page, l1.prev);
+	check("hw: the same page again yields nothing new", l2.newLog.length === 0 && logF(l2.findings, "iml").length === 0 && l2.prev.seenLog.iml === l1.prev.seenLog.iml);
+	check("hw: the page order does not matter (reversed page gives the same findings and watermark)", (() => {
+		const r = run("iml", [...page].reverse(), p0);
+		return r.prev.seenLog.iml === l1.prev.seenLog.iml && show(logF(r.findings, "iml")) === show(logAlerts) && r.newLog.length === 2;
 	})());
-	check("hw: the captured IML page's own Critical (id 25) is a finding when it is new", lvl(evaluate(reading("thermal-normal.json", { iml }), cfg, base, { ...fresh(), seenLog: { iml: "20", iel: "30" } }).findings, "iml:25") === "alert");
+	// The iLO folds a repeat into an existing entry: same Id, newer Updated, higher Number.
+	const rep1 = ent({ id: "3", updated: "2026-12-08T11:00:00Z", number: 78, severity: "Critical", message: "Server Critical Fault" });
+	const pr = adopt("iml", [rep1]);
+	const rep2 = { ...rep1, updated: "2026-12-08T12:00:00Z", number: 79 };
+	const fr = run("iml", [rep2], pr);
+	check("hw: a folded repeat (same Id, newer Updated, higher Number) is a NEW alert with its own key", logF(fr.findings, "iml").length === 1 && fr.findings[0].key !== `iml:${rep1.id}:${rep1.number}` && fr.newLog.length === 1, show(fr.findings));
+	check("hw: the unchanged folded entry is not reported again", run("iml", [rep2], fr.prev).newLog.length === 0);
+	// IEL: event numbers; Ids restart after a clear, so the Id is never the key.
+	const ev = (id: string, event: number, severity = "OK", message = "m") => ent({ id, event, number: null, severity, message });
+	const pe = adopt("iel", [ev("1", 1521), ev("2", 1522)]);
+	const e1 = run("iel", [ev("1", 1521), ev("2", 1522), ev("3", 1523, "Warning", "Power supply redundancy lost"), ev("4", 1524, "OK", "Browser login")], pe);
+	check("hw: a new IEL Warning (by event number) is watch; a new OK entry is no finding", logF(e1.findings, "iel").length === 1 && e1.findings.find((f) => f.key.startsWith("iel:3"))?.level === "watch" && e1.newLog.length === 2, show(e1.findings));
+	const ec = run("iel", [ev("1", 3), ev("2", 4, "Critical", "x")], e1.prev);
+	check("hw: a reset (nothing on the page as new as the watermark, e.g. after a clear) is reported at info, adopts the page and judges nothing",
+		ec.findings.find((f) => f.key === "log-reset:iel")?.level === "info" && logF(ec.findings, "iel").length === 0 && ec.newLog.length === 0 && run("iel", [ev("1", 3), ev("2", 4, "Critical", "x"), ev("3", 5, "Critical", "y")], ec.prev).findings.some((f) => f.key.startsWith("iel:3")));
+	check("hw: IEL entries reusing old Ids with newer event numbers are new (Id reuse after a clear)", run("iel", [ev("1", 1530, "Critical", "z")], pe).findings.some((f) => f.key.startsWith("iel:1:1530")));
+	check("hw: parseLogPage carries Updated, Number and EventNumber", iel[0].event !== null && iel[0].event > 1000 && iml[2].number !== null && iml[2].updated.startsWith("2026-12-08"), JSON.stringify([iel[0], iml[2]]).slice(0, 300));
 
 	// ---- controller, array, disks, Xen ----
 	const dOk = evaluate(reading("thermal-normal.json", { ctrl: ok.ctrl, xen: ok.xen }), cfg, base, fresh());

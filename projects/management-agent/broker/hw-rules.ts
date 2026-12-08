@@ -11,7 +11,12 @@ export type Level = "info" | "watch" | "alert" | "critical";
 /** One iLO temperature sensor. c is null when the sensor reads 0 (not a temperature: it is offline). */
 export type Sensor = { name: string; c: number | null; critical: number | null };
 export type Fan = { name: string; pct: number | null; health: string };
-export type LogEntry = { id: string; created: string; severity: string; message: string };
+/**
+ * One iLO log entry. The iLO folds a repeated event into an existing entry (same Id, newer Updated, higher Number) and
+ * restarts Ids after a clear, so an Id alone says nothing about newness: updated, number (IML) and event (IEL's
+ * Oem.Hp.EventNumber) are carried too. parseLogPage is the only place that maps Redfish fields to these.
+ */
+export type LogEntry = { id: string; created: string; severity: string; message: string; updated: string; number: number | null; event: number | null };
 export type Ctrl = { slot: number; status: string; tempC: number | null; firmware: string; arrays: { name: string; status: string }[]; disks: { bay: string; status: string }[] };
 export type Readings = {
 	/** when the readings were taken (ISO); evaluate never reads the clock itself */
@@ -43,11 +48,16 @@ export const DEFAULT_HW_CONFIG: HwConfig = {
 	baselineNoise: ["Fan 2 Missing", "could not be authenticated as genuine HPE Memory"],
 };
 /** What was true when the monitor first ran: known-missing fans, PSU health by name, aggregate health, controller firmware. */
-export type Baseline = { fansMissing: string[]; psus: Record<string, string>; health: string; firmware: string };
+export type Baseline = {
+	fansMissing: string[]; psus: Record<string, string>; health: string; firmware: string;
+	/** the RAID controller's PCI slot as ssacli first reported it: lets the fixed limits and the offline rule keep applying to its iLO sensor when ssacli no longer answers */
+	ctrlSlot?: number;
+};
 /**
  * State threaded between evaluate calls. hot: consecutive readings at critical level per sensor key ("ctrl" for the
- * RAID controller). seenLog: the highest log entry id already handled ("" = not yet looked: the first page is adopted
- * as history, so an old log never raises a storm of findings).
+ * RAID controller). seenLog: a watermark per log (see logKey; the highest entry already handled; "" = not yet looked:
+ * the first page is adopted as history, so an old log never raises a storm of findings). It is compared as text and
+ * never depends on the order the entries arrive in.
  */
 export type Prev = { hot: Record<string, number>; seenLog: { iml: string; iel: string } };
 
@@ -95,6 +105,9 @@ export function parseLogPage(j: any): LogEntry[] {
 	return list.map((e: any) => ({
 		id: String(e?.Id ?? ""), created: String(e?.Oem?.Hp?.Updated ?? e?.Created ?? ""),
 		severity: String(e?.Severity ?? ""), message: String(e?.Message ?? ""),
+		updated: String(e?.Oem?.Hp?.Updated ?? e?.Created ?? ""),
+		number: typeof e?.Number === "number" ? e.Number : null,
+		event: typeof e?.Oem?.Hp?.EventNumber === "number" ? e.Oem.Hp.EventNumber : null,
 	}));
 }
 
@@ -144,7 +157,16 @@ export function controllerSlotSensor(sensors: Sensor[], slot: number): Sensor | 
 
 const RANK: Record<Level, number> = { info: 0, watch: 1, alert: 2, critical: 3 };
 const noise = (cfg: HwConfig, msg: string) => cfg.baselineNoise.some((n) => msg.includes(n));
-const idNum = (s: string) => (/^\d+$/.test(s) ? Number(s) : NaN);
+const pad = (n: number | string, w: number) => String(n).padStart(w, "0");
+/**
+ * A sortable text key for "how new is this entry". IEL: its event number (the Ids restart after a clear, the event
+ * numbers do not). IML: Updated time, then the repeat number, then Id (a folded repeat keeps its Id but gains a newer
+ * Updated and a higher Number). Keys of one log compare as plain strings.
+ */
+function logKey(kind: "iml" | "iel", e: LogEntry): string {
+	if (kind === "iel" && e.event !== null) return `e${pad(e.event, 12)}`;
+	return `u${e.updated}|${pad(e.number ?? 0, 9)}|${pad(e.id, 9)}`;
+}
 
 /**
  * The worst temperature as a fraction (0..1+) of its critical limit, for A1b (95 % with the guests down). The RAID
@@ -175,7 +197,10 @@ export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev)
 	// ---- temperatures ----
 	// hot counts consecutive readings at critical level per key; only two in a row make `critical` (the A1 trigger).
 	const hot: Record<string, number> = thermalStale ? { ...prev.hot } : {};
-	const slotSensor = r.ctrl ? controllerSlotSensor(r.sensors, r.ctrl.slot) : null;
+	// The controller's slot comes from ssacli, or from the baseline when ssacli no longer answers: a hung or vanished
+	// controller must keep its fixed limits and its offline rule, never fall back to the 90 % rule.
+	const slot = r.ctrl?.slot ?? base.ctrlSlot ?? null;
+	const slotSensor = slot !== null ? controllerSlotSensor(r.sensors, slot) : null;
 	if (!thermalStale) {
 		for (const s of r.sensors) {
 			if (s === slotSensor || s.c === null || s.critical === null) continue; // offline or no limit: not a temperature
@@ -187,15 +212,19 @@ export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev)
 			add(`temp:${s.name}`, level, `${s.name} at ${s.c} C, ${Math.round(pct)} % of its ${s.critical} C limit`);
 		}
 	}
-	if (r.ctrl && !thermalStale) {
-		// The RAID controller has fixed limits and two sources (iLO slot sensor, ssacli); either one can trigger.
+	if (!r.stale.includes("dom0") && r.ctrl === null && base.ctrlSlot !== undefined) {
+		add("ctrl:gone", "alert", `ssacli reports no RAID controller (slot ${base.ctrlSlot} had one at the baseline)`);
+	}
+	if (slot !== null) {
+		// Two sources, either can trigger: the iLO slot sensor (only when the iLO answered) and ssacli (always, even
+		// while the iLO is stale: it is a separate path). A missing sensor or a 0 is "offline", never a temperature.
 		const reads: number[] = [];
-		if (slotSensor?.c != null) reads.push(slotSensor.c);
-		if (r.ctrl.tempC !== null) reads.push(r.ctrl.tempC);
-		if (slotSensor === null || slotSensor.c === null) {
-			add("sensor-offline:ctrl", "alert", `RAID controller slot ${r.ctrl.slot} temperature sensor is offline or gone (the controller may have hung)`);
+		if (!thermalStale && slotSensor?.c != null) reads.push(slotSensor.c);
+		if (r.ctrl?.tempC != null) reads.push(r.ctrl.tempC);
+		if (!thermalStale && (slotSensor === null || slotSensor.c === null)) {
+			add("sensor-offline:ctrl", "alert", `RAID controller slot ${slot} temperature sensor is offline or gone (the controller may have hung)`);
 		}
-		if (reads.length === 0) hot.ctrl = 0; // nothing to read: never counts as hot or cold
+		if (reads.length === 0) { if (!thermalStale) hot.ctrl = 0; } // nothing to read: never hot or cold (stale: count carried)
 		else {
 			const c = Math.max(...reads);
 			const raw: Level = c >= cfg.ctrl.critical ? "critical" : c >= cfg.ctrl.alert ? "alert" : c >= cfg.ctrl.watch ? "watch" : "info";
@@ -231,21 +260,31 @@ export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev)
 		}
 	}
 
-	// ---- iLO logs: entries above the highest id already seen ----
+	// ---- iLO logs: entries newer than the watermark (see logKey) ----
 	const seenLog = { ...prev.seenLog };
 	const newLog: LogEntry[] = [];
 	for (const [kind, entries] of [["iml", r.iml], ["iel", r.iel]] as const) {
 		if (r.stale.includes(kind) || iloStale || entries.length === 0) continue;
-		const top = entries.reduce((m, e) => (idNum(e.id) > m ? idNum(e.id) : m), 0);
-		const seen = idNum(prev.seenLog[kind]);
-		if (Number.isNaN(seen)) { seenLog[kind] = String(top); continue; } // first look: adopt as history
-		const fresh = entries.filter((e) => idNum(e.id) > seen);
+		const seen = prev.seenLog[kind];
+		const keyed = entries.map((e) => ({ e, k: logKey(kind, e) }));
+		const top = keyed.reduce((m, x) => (x.k > m ? x.k : m), "");
+		if (seen === "") { seenLog[kind] = top; continue; } // first look: adopt as history
+		if (top < seen) {
+			// Nothing on the page is as new as the watermark: the log was cleared (or restarted). Start again from here
+			// without judging entries we cannot place in time, and say so.
+			seenLog[kind] = top;
+			add(`log-reset:${kind}`, "info", `${kind.toUpperCase()} looks cleared or restarted; watching it again from here`);
+			continue;
+		}
+		const fresh = keyed.filter((x) => x.k > seen).sort((a, b) => (a.k < b.k ? -1 : 1)).map((x) => x.e);
 		newLog.push(...fresh);
-		if (top > seen) seenLog[kind] = String(top);
+		seenLog[kind] = top;
 		for (const e of fresh) {
 			if (noise(cfg, e.message)) continue;
-			if (e.severity === "Critical") add(`${kind}:${e.id}`, "alert", `${kind.toUpperCase()} critical: ${e.message.slice(0, 160)}`);
-			else if (e.severity === "Warning") add(`${kind}:${e.id}`, "watch", `${kind.toUpperCase()} warning: ${e.message.slice(0, 160)}`);
+			// The key includes the repeat number / event number so a folded repeat is a new finding, not a duplicate.
+			const key = `${kind}:${e.id}:${kind === "iel" ? e.event ?? "" : e.number ?? ""}`;
+			if (e.severity === "Critical") add(key, "alert", `${kind.toUpperCase()} critical: ${e.message.slice(0, 160)}`);
+			else if (e.severity === "Warning") add(key, "watch", `${kind.toUpperCase()} warning: ${e.message.slice(0, 160)}`);
 		}
 	}
 
