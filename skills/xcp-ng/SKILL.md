@@ -316,6 +316,48 @@ holds credentials. Its design is in `PLAN.md` and `PHASE5.md`–`PHASE8.md`, its
 - Known false reading: XO can show a Windows guest as `managementAgentDetected: false` while XAPI has
   `PV-drivers-detected true` and clean reboots work. Ignore it unless a clean shutdown fails.
 
+## Hardware: fans, the H240 and the iLO logs (lessons of 2026-12-08)
+
+The host froze on 2026-12-08 when its H240 RAID controller locked up from heat. The facts about this server's
+cooling (fans fitted, the BIOS setting in force, firmware level) are in "Site facts"; how to work on it is here.
+- **Fans racing while every temperature reads normal means something stopped answering, not heat.** HPE's iLO
+  raises the fans when the host or a component goes silent (a hung controller drops its temperature sensor). Check
+  reachability first (ping and SSH to dom0, the guests, the Mac's ARP table) while the iLO still answers.
+- **Read the iLO logs properly.** Redfish pages them 30 at a time with the NEWEST on the LAST page:
+  `ilo-redfish.sh 'Systems/1/LogServices/IML/Entries/?page=N'` (hardware log) and
+  `'Managers/1/LogServices/IEL/Entries/?page=N'` (iLO events); `Members@odata.count` gives the total. Read them
+  again a few minutes later: the controller-failure entry was stamped after the first read. A long-standing POST
+  warning (such as "308 Required Fan Not Installed") is not "old news" once the load grows.
+- **Temperatures and fans:** `ilo-redfish.sh 'Chassis/1/Thermal/'` (fan `CurrentReading` in %, each sensor with
+  `UpperThresholdCritical`). The H240 sits in slot 4: iLO sensor **"27-PCI 4"**, and on dom0
+  `ssacli ctrl slot=4 show detail | grep -E 'Status|Temperature|Firmware'`. With the fans low, the iLO did NOT
+  raise them for this sensor: its temperature followed the disk load.
+- **After a controller lock-up:** the next POST logs `1719 … (Previous lock up code = 0x…)`. Collect the controller's
+  own report on dom0 with `ssacli ctrl slot=4 diag file=/tmp/<name>.zip logs=on` (read-only; copy it off and remove
+  it). dom0's logs simply stop at the freeze (no panic, `/var/crash` empty), and the installed system has no login
+  on the COM2 serial console, so a silent console proves nothing.
+- **A tripwire while it runs hot:** a script that reads 27-PCI 4 every 30 s and, after TWO readings over the limit
+  the owner set, turns the autopilot off and clean-shuts the guests through XO under the ops lock (xo left running:
+  light on disk and the way back in). Reducing load works: shutting a few VMs down took about 10 C off.
+- **BIOS fan setting (ThermalConfig):** read `ilo-redfish.sh 'Systems/1/bios/'` (active) and `'Systems/1/bios/Settings/'`
+  (pending); change with `… 'Systems/1/bios/Settings/' -X PATCH -H 'Content-Type: application/json' -d '{"ThermalConfig":"IncreasedCooling"}'`
+  under the ops lock. Values (BIOS registry): `OptimalCooling`, `IncreasedCooling`, `MaxCooling`; nothing in between,
+  and iLO 4 has no fan curve. The iLO answers `SystemResetRequired`: it applies at the next reboot (a BIOS change and
+  a reboot both need the owner's OK). The registry itself is `ilo-redfish.sh '../../rest/v1/registrystore/registries/en/<registry>' | gunzip`
+  (name from `AttributeRegistry` in `Systems/1/bios/`).
+- **Controller firmware** (a firmware update: the owner's explicit OK each time). The Gen9 Smart Array package is
+  `firmware-smartarray-ea3138d8e8-<ver>.x86_64.rpm` in HPE's SDR `fwpp-gen9/<release>/` (7.00 is in 2022.03.0, not in
+  `current`). Copy it to dom0, `rpm -K` it (the HPE key is already imported for ssacli: expect `pgp md5 OK`), shut
+  every guest and xo down cleanly, `rpm -ivh` (it does NOT flash unless `FIRMWARE_FLASH_NOW=1`), then
+  `sh /usr/lib/x86_64-linux-gnu/firmware-smartarray-ea3138d8e8-<ver>/setup -s`. Exit codes: 0 done, 1 done + reboot
+  needed, 2 nothing to do, 3 failed (log in `/var/cpq/`). Remove the package (`rpm -e`), reboot only on 0 or 1
+  (`xe host-disable && xe host-reboot`), then check ssacli shows the new version, the array and every disk OK, the IML
+  holds no new 1719, run `host-health.sh`, start the guests and check Azure Arc. The H240 cannot activate firmware
+  online and keeps two ROM images, so a bad flash should fall back to the other image.
+- **Clean host reboot** (owner's OK): clean-shut the guests through XO, then from dom0
+  `xe vm-shutdown vm=xo && xe host-disable && xe host-reboot`; XO answers again about 6-7 minutes later. Start the
+  guests through XO afterwards (only xo auto-starts).
+
 ## Housekeeping dates
 
 - **The XO agent token expires around 2027-05-29.** Renew it before then: `zsh $P/scripts/xo-setup.sh` is
