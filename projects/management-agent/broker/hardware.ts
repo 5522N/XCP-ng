@@ -579,7 +579,7 @@ export function createHardware(d: HardwareDeps) {
 			const [pw, iml, iel] = await Promise.allSettled([d.ilo.get("Chassis/1/Power/"), d.ilo.getLogTail("IML"), d.ilo.getLogTail("IEL")]);
 			if (pw.status === "fulfilled") {
 				slow.power = parsePower(pw.value); slow.powerOk = true; delete slow.why.power;
-				if (!S.baseHave.power && slow.power.length > 0) { S.base.psus = Object.fromEntries(slow.power.map((p) => [p.name, p.present ? p.health : "Absent"])); S.baseHave.power = true; }
+				if (!S.baseHave.power && slow.power.length > 0) { S.base.psus = Object.fromEntries(slow.power.map((p) => [p.name, p.present ? p.health : "Absent"])); S.baseHave.power = true; tookBase("power"); }
 			} else { slow.powerOk = false; slow.why.power = errText(pw.reason); }
 			if (iml.status === "fulfilled") { slow.imlNew = iml.value; slow.imlOk = true; delete slow.why.iml; } else { slow.imlOk = false; slow.why.iml = errText(iml.reason); }
 			if (iel.status === "fulfilled") { slow.ielNew = iel.value; slow.ielOk = true; delete slow.why.iel; } else { slow.ielOk = false; slow.why.iel = errText(iel.reason); }
@@ -587,6 +587,57 @@ export function createHardware(d: HardwareDeps) {
 			slow.at = iso(now());
 			save();
 		} finally { slowRunning = false; }
+	}
+
+	/** Parts a re-baseline asked for whose new baseline has not been taken yet, with the old values for the LOG line. In memory only:
+	 *  a broker restart in between loses just the "new baseline" LOG line, never the retake itself (the flag is saved). */
+	const rebasePending = new Map<"fans" | "health" | "power", string>();
+	const baseText = (part: "fans" | "health" | "power", b: Baseline = S.base) =>
+		part === "fans" ? `missing fans ${b.fansMissing.join(", ") || "none"}` : part === "health" ? `system health ${b.health || "unknown"}` : `power supplies ${Object.entries(b.psus).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}`;
+	/** Called where a baseline part has just been taken: when that part was re-requested, LOG the new values once. */
+	const tookBase = (part: "fans" | "health" | "power") => { if (rebasePending.delete(part)) logmd(`new baseline taken (${part}): ${baseText(part)}.`); };
+
+	/** hardware-rebaseline.json (written by hardware-ctl.sh rebaseline, owner only): {parts: ["fans"|"health"|"power", ...], actor}.
+	 *  Read at the start of a tick (also while the monitor is disabled). Each requested part has its baseHave flag cleared, so the
+	 *  existing code retakes that part from the next good reading (fans = the thermal part, health = the system part, power =
+	 *  the PSUs); the controller slot and firmware stay. REFUSED while an overheat (a1) or hung-host (a2) episode is open: a
+	 *  new baseline during an incident could hide a real fault (the file is deleted and the reason logged). An unreadable file
+	 *  is deleted and logged, nothing changed. The state is saved BEFORE the file is deleted; when it cannot be saved the flags
+	 *  go back and the file stays for the next tick, as consumeReset does. */
+	function consumeRebaseline() {
+		const f = join(d.stateDir, "hardware-rebaseline.json");
+		if (!existsSync(f)) return;
+		const drop = () => { try { unlinkSync(f); } catch (e) { console.error(`hardware: cannot delete ${basename(f)}: ${errText(e)}`); } };
+		let raw: any, parts: ("fans" | "health" | "power")[];
+		try {
+			raw = JSON.parse(readFileSync(f, "utf8"));
+			if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not a JSON object");
+			if (!Array.isArray(raw.parts) || raw.parts.length === 0 || !raw.parts.every((p: any) => p === "fans" || p === "health" || p === "power")) throw new Error("parts must be a non-empty list of fans, health, power");
+			parts = [...new Set<"fans" | "health" | "power">(raw.parts)];
+		} catch (e) {
+			drop();
+			logmd(`hardware-rebaseline.json could not be read (${errText(e)}); it was deleted and the baseline was not changed.`);
+			return;
+		}
+		const actor = String(typeof raw.actor === "string" ? raw.actor : "an unknown session").replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 60);
+		const open: string[] = [];
+		if (a1Open()) open.push("overheat episode (a1)");
+		if (S.st.a2 && S.st.a2.phase !== "done") open.push(`hung-host record (a2, phase ${S.st.a2.phase})`);
+		if (open.length > 0) {
+			drop();
+			logmd(`rebaseline requested by ${actor} REFUSED: ${open.join(" and ")} still open (a new baseline during an incident could hide a real fault). Close it with hardware-ctl.sh reset, then ask again. The request was deleted; the baseline is unchanged.`);
+			return;
+		}
+		const flagOf = { fans: "thermal", health: "system", power: "power" } as const;
+		const beforeHave = { ...S.baseHave };
+		const olds = parts.map((p) => `${p}: ${baseText(p)}`);
+		for (const p of parts) S.baseHave[flagOf[p]] = false;
+		if (!save()) { S.baseHave = beforeHave; once("rebaseline:nosave", () => logmd(`rebaseline requested by ${actor} could not be saved; the request file is kept and tried again.`)); return; }
+		drop();
+		clearMarks("rebaseline:nosave");
+		for (const p of parts) rebasePending.set(p, olds.find((o) => o.startsWith(`${p}:`)) ?? p);
+		logmd(`rebaseline by ${actor} (hardware-ctl.sh): ${parts.join(", ")} will be retaken from the next good reading. Old baseline: ${olds.join("; ")}.`);
+		changes(`hardware monitor baseline retaken (${parts.join(", ")}) at ${actor}'s request`, "hardware-state.json (base, baseHave), on the Mac", `old values: ${olds.join("; ")}. To go back, stop the broker and edit "base" in hardware-state.json (or ask for another rebaseline once the hardware is as it was)`);
 	}
 
 	/** hardware-reset.json (written by hardware-ctl.sh reset, owner only): clears the breaker, and closes a1 / a2 only when the
@@ -631,6 +682,7 @@ export function createHardware(d: HardwareDeps) {
 		if (ticking) return;
 		ticking = true;
 		try {
+			consumeRebaseline();
 			consumeReset();
 			const cfg = config();
 			if (!cfg.enabled) return;
@@ -653,8 +705,8 @@ export function createHardware(d: HardwareDeps) {
 			if (!thermal && !sys) stale.push("ilo"); else { if (!thermal) stale.push("thermal"); if (!sys) stale.push("system"); }
 
 			// Baseline parts from their first good read.
-			if (thermal && !S.baseHave.thermal) { S.base.fansMissing = thermal.fans.filter((f) => f.pct === null || f.pct === 0).map((f) => f.name); S.baseHave.thermal = true; }
-			if (sys && !S.baseHave.system && sys.health !== "") { S.base.health = sys.health; S.baseHave.system = true; }
+			if (thermal && !S.baseHave.thermal) { S.base.fansMissing = thermal.fans.filter((f) => f.pct === null || f.pct === 0).map((f) => f.name); S.baseHave.thermal = true; tookBase("fans"); }
+			if (sys && !S.baseHave.system && sys.health !== "") { S.base.health = sys.health; S.baseHave.system = true; tookBase("health"); }
 
 			// The slow sources: carried (power, controller status, Xen lines), or consumed once (log pages, ssacli temperature).
 			pending = [];

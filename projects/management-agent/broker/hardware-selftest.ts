@@ -702,6 +702,91 @@ async function hardwareLoopSelftest(check: Check) {
 					!existsSync(resetFile(e)) && st.st.breaker === true && st.a1Closed === false && e.logs.some((l) => /hardware-reset\.json could not be read/.test(l)), JSON.stringify({ b: st.st.breaker, l: e.logs }));
 			}
 		}
+		// ---- hardware-rebaseline.json (hardware-ctl.sh rebaseline): the next good reading becomes the new baseline ----
+		{
+			const rbFile = (e: Env) => join(e.dir, "hardware-rebaseline.json");
+			// A monitor with its first baseline taken (Fan 2 missing, health Warning), then the new fan fitted and the system health back to OK.
+			const fitted = async () => {
+				const e = newEnv(); const h = mk(e);
+				await h.slowTick(); await step(e, h);
+				const b0: any = (h.status() as any).baseline;
+				e.thermal.Fans[1].CurrentReading = 40; e.thermal.Fans[1].Status.Health = "OK"; e.system.Status.Health = "OK";
+				await step(e, h);
+				return { e, h, b0 };
+			};
+			const keys = (h: ReturnType<typeof createHardware>) => ((h.status() as any).findings as Finding[]).map((f) => f.key);
+			{
+				const { e, h, b0 } = await fitted();
+				check("loop rebaseline: before the request the old baseline stands (Fan 2 missing, health Warning) and the standing findings show", JSON.stringify(b0.fansMissing) === '["Fan 2"]' && b0.health === "Warning" && keys(h).includes("health") && keys(h).includes("fan-back:Fan 2"), JSON.stringify({ b0, k: keys(h) }));
+				writeFileSync(rbFile(e), JSON.stringify({ parts: ["fans", "health", "power"], actor: "owner" }));
+				await step(e, h);
+				const b: any = (h.status() as any).baseline, st = stateOf(e.dir);
+				check("loop rebaseline all: the baseline retaken on the next good reading (no missing fan, health OK, ctrlSlot kept)",
+					b.fansMissing.length === 0 && b.health === "OK" && b.ctrlSlot === 4 && st.base.health === "OK" && st.baseHave.thermal === true && st.baseHave.system === true, JSON.stringify({ b, h: st.baseHave }));
+				check("loop rebaseline all: the health-vs-baseline finding and the fan-back info are gone", !keys(h).includes("health") && !keys(h).some((k) => k.startsWith("fan-back:") || k.startsWith("fan-missing:")), JSON.stringify(keys(h)));
+				check("loop rebaseline all: the request file is deleted, the LOG names the actor and the old baseline, a CHANGES row is written, and the new values are logged",
+					!existsSync(rbFile(e)) && e.logs.some((l) => /rebaseline by owner/.test(l) && /Fan 2/.test(l) && /Warning/.test(l)) && e.changes.some((c) => /baseline/i.test(c)) && e.logs.some((l) => /new baseline/i.test(l) && /OK/.test(l)), JSON.stringify({ l: e.logs, c: e.changes }));
+			}
+			// power: the PSU baseline is retaken at the next slow read
+			{
+				const { e, h } = await fitted();
+				const st0 = stateOf(e.dir); st0.base.psus = { "PSU 1": "Warning", "PSU 2": "Absent" }; writeFileSync(join(e.dir, "hardware-state.json"), JSON.stringify(st0));
+				const h2 = mk(e); await h2.settle(); void h;
+				writeFileSync(rbFile(e), JSON.stringify({ parts: ["power"], actor: "owner" }));
+				await step(e, h2); await h2.slowTick(); await step(e, h2);
+				const b: any = (h2.status() as any).baseline;
+				check("loop rebaseline power: the PSU baseline is retaken from the next power read", b.psus["PSU 1"] === "OK" && b.psus["PSU 2"] !== "Absent", JSON.stringify(b.psus));
+			}
+			// part only: the others are untouched
+			{
+				const { e, h } = await fitted();
+				writeFileSync(rbFile(e), JSON.stringify({ parts: ["fans"], actor: "owner" }));
+				await step(e, h);
+				const b: any = (h.status() as any).baseline, st = stateOf(e.dir);
+				check("loop rebaseline fans only: the fan list is retaken, the health baseline (Warning) and its finding stay", b.fansMissing.length === 0 && b.health === "Warning" && st.baseHave.system === true && keys(h).includes("health"), JSON.stringify({ b, k: keys(h) }));
+			}
+			// refused while an overheat (A1) episode is open
+			{
+				const { e } = await fitted();
+				const st = stateOf(e.dir); st.st.a1 = { at: "2026-12-08T17:00:00.000Z", stopped: ["u-lab"], phase: "down" }; writeFileSync(join(e.dir, "hardware-state.json"), JSON.stringify(st));
+				const h2 = mk(e); await h2.settle();
+				writeFileSync(rbFile(e), JSON.stringify({ parts: ["fans", "health", "power"], actor: "owner" }));
+				await step(e, h2);
+				const b: any = (h2.status() as any).baseline;
+				check("loop rebaseline: refused while an overheat episode (a1) is open: file deleted, reason logged, baseline unchanged",
+					!existsSync(rbFile(e)) && JSON.stringify(b.fansMissing) === '["Fan 2"]' && b.health === "Warning" && e.logs.some((l) => /rebaseline/i.test(l) && /refus/i.test(l) && /a1/.test(l)), JSON.stringify({ b, l: e.logs }));
+			}
+			// refused while a hung-host record (a2) is still open
+			{
+				const { e } = await fitted();
+				const st = stateOf(e.dir); st.st.a2 = { phase: "nmi-sent", at: new Date(T0).toISOString(), running: [] }; writeFileSync(join(e.dir, "hardware-state.json"), JSON.stringify(st));
+				silentHost(e); const h2 = mk(e); await h2.settle();
+				writeFileSync(rbFile(e), JSON.stringify({ parts: ["health"], actor: "owner" }));
+				await step(e, h2);
+				check("loop rebaseline: refused while a hung-host record (a2) is open", !existsSync(rbFile(e)) && (h2.status() as any).baseline.health === "Warning" && e.logs.some((l) => /rebaseline/i.test(l) && /refus/i.test(l) && /a2/.test(l)), JSON.stringify(e.logs));
+			}
+			// unreadable files
+			for (const body of ["{ not json", JSON.stringify({ parts: ["bogus"], actor: "owner" }), JSON.stringify({ actor: "owner" })]) {
+				const { e, h } = await fitted();
+				writeFileSync(rbFile(e), body);
+				await step(e, h);
+				const b: any = (h.status() as any).baseline;
+				check(`loop rebaseline: an unreadable request (${body.slice(0, 14)}) is deleted, logged, and changes nothing`,
+					!existsSync(rbFile(e)) && JSON.stringify(b.fansMissing) === '["Fan 2"]' && b.health === "Warning" && e.logs.some((l) => /hardware-rebaseline\.json could not be read/.test(l)), JSON.stringify({ b, l: e.logs }));
+			}
+			// a state that cannot be saved: the flags go back and the file stays; the next tick that can save finishes the job
+			{
+				const { e, h } = await fitted();
+				writeFileSync(rbFile(e), JSON.stringify({ parts: ["fans", "health"], actor: "owner" }));
+				chmodSync(e.dir, 0o500);
+				try { await step(e, h); } finally { chmodSync(e.dir, 0o700); }
+				const b: any = (h.status() as any).baseline, st = stateOf(e.dir);
+				check("loop rebaseline: a state that cannot be saved keeps the request file and the old baseline and flags",
+					existsSync(rbFile(e)) && JSON.stringify(b.fansMissing) === '["Fan 2"]' && b.health === "Warning" && st.baseHave.thermal === true && st.baseHave.system === true, JSON.stringify({ f: existsSync(rbFile(e)), b, h: st.baseHave }));
+				await step(e, h);
+				check("loop rebaseline: once the state saves again the kept request is applied", !existsSync(rbFile(e)) && (h.status() as any).baseline.health === "OK", JSON.stringify((h.status() as any).baseline));
+			}
+		}
 		// ---- reset after a lost state file keeps the 24 h guard (review fix 1) ----
 		{
 			const e = newEnv({ hung: "act" });

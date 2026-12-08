@@ -331,7 +331,9 @@ and pushes "WOULD have acted". Only the owner switches a scope to act, after rea
   actions (`PushPowerButton`, NMI, `ForceRestart`); the owner may, by hand.
 - **Controls** (Mac only, `zsh $P/scripts/hardware-ctl.sh ...`): `status` | `on` | `off` | `mode <overheat|hung>
   <observe|act>` | `reset [--close-a1] [--close-a2]` (clears the breaker; the hung scope stays in observe until
-  `mode hung act`; the flags close the finished overheat or hung-host record) | `test-push`. Every change is logged in
+  `mode hung act`; the flags close the finished overheat or hung-host record) | `rebaseline [fans|health|power|all]` (retakes the
+  baseline from the next good reading, e.g. after fitting a new fan; refused while an a1 or a2 record is open; `status`
+  shows the baseline) | `test-push`. Every change is logged in
   LOG.md with who ran it. Stop the monitor without a code change with `HARDWARE_OFF=1` in the broker LaunchAgent's
   environment.
 - **Keychain** (service `vmh000-xcpng`): `PUSHOVER_APP_TOKEN`, `PUSHOVER_USER_KEY`, `PUSHOVER_E2E_KEY` (pushes are

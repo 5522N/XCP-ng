@@ -73,6 +73,7 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
   but its overheat actions refuse to act and say why. "Guests down" (the power button's precondition) needs a fresh VM list
   with every VM but XO halted; with no list nothing is proven and the button is not pressed.
 - A configured `SITE_XO_UUID` that matches no VM in a fresh VM list is treated as missing (overheat actions refuse; status `xo_uuid_not_found`, one push).
+- `scripts/hardware-ctl.sh rebaseline [fans|health|power|all]` (owner) retakes the monitor's baseline from the next good reading; the broker refuses it while an A1 or A2 record is open.
 - A2 switches the autopilot off during its recovery and leaves it off (with a push) unless the recovery finishes cleanly (every recorded VM started).
 - Never touch the host's management network, the Xen Orchestra VM's network, or the SD card's storage repository.
 - Test the effect itself (a new boot id, the probe port, the guest's own journal), not an API's reply.
