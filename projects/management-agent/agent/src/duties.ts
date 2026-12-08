@@ -430,6 +430,48 @@ export const DUTIES: Record<string, Duty> = {
 			return runSweep(sweep, prev, judge, { model: d.modelId, alerts: d.logAlerts, winAlerts: d.logWinAlerts === true });
 		},
 	},
+	hardware: {
+		// Phase 12: the broker's hardware monitor (iLO Redfish + dom0 ssacli/xl readings, deterministic rules) runs on its own
+		// every 30 s and pushes alert/critical findings to the owner's phone itself; this duty only READS GET /v1/hardware and
+		// copies it into the Watch feed (and so into triage). Quiet: no second macOS notification. Items are keyed by the
+		// finding's key (never its text, which carries changing readings), so a finding standing for hours alerts once and its
+		// disappearance is reported as a recovery. alert/critical -> alert; watch -> info; the monitor's own actions (an
+		// overheat shutdown, a hung-host reset), would-acts (observe mode) and a tripped breaker -> info. iLO log lines and
+		// sensor names are host data: every text is clipped here and passes feedText (scrub + one printable line) in the runner.
+		title: "hardware", every: 2 * MIN, quiet: true,
+		async check(prev, d) {
+			const h: any = await brokerGet(d.broker, "hardware");
+			const findings: any[] = Array.isArray(h?.findings) ? h.findings.filter((f: any) => f && typeof f.key === "string") : [];
+			// Keep a stored list of {key, text}: an array, not an object keyed by broker text (no prototype-key surprises).
+			const alerts = findings.filter((f) => f.level === "alert" || f.level === "critical").map((f) => ({ key: clip(f.key, 80), level: String(f.level), text: clip(f.text, 160) }));
+			const watch = findings.filter((f) => f.level === "watch").map((f) => ({ key: clip(f.key, 80), text: clip(f.text, 160) }));
+			const prevAlerts: { key: string; level: string; text: string }[] = prev?.alerts ?? [];
+			const prevWatch: string[] = prev?.watch ?? [];
+			const broken = h?.running === false ? ["the hardware monitor is not running in the broker"] : [];
+			// Actions are remembered by their own timestamp so each is reported once; the lists are capped.
+			const seen: string[] = prev?.seen ?? [];
+			const acts: { id: string; text: string }[] = [];
+			if (h?.a1?.at) acts.push({ id: `a1:${clip(h.a1.at, 40)}:${clip(h.a1.phase, 20)}`, text: `hardware: overheat action (${clip(h.a1.phase, 20)}), ${Array.isArray(h.a1.stopped) ? h.a1.stopped.length : 0} guest(s) stopped since ${clip(h.a1.at, 30)}` });
+			if (h?.a2?.at) acts.push({ id: `a2:${clip(h.a2.at, 40)}:${clip(h.a2.phase, 20)}`, text: `hardware: hung-host action (${clip(h.a2.phase, 20)}) at ${clip(h.a2.at, 30)}` });
+			if (h?.lastResetAt) acts.push({ id: `reset:${clip(h.lastResetAt, 40)}`, text: `hardware: the monitor reset the host at ${clip(h.lastResetAt, 30)}` });
+			for (const w of Array.isArray(h?.wouldAct) ? h.wouldAct : []) acts.push({ id: `wa:${clip(w?.at, 40)}:${clip(w?.scope, 20)}:${clip(w?.what, 40)}`, text: `hardware (observe): would have acted, ${clip(w?.scope, 20)}: ${clip(w?.what, 60)} at ${clip(w?.at, 30)}` });
+			if (h?.breaker === true) acts.push({ id: "breaker", text: "hardware: the monitor's circuit breaker is tripped; only the owner resets it (hardware-ctl.sh reset)" });
+			const fresh = acts.filter((a) => !seen.includes(a.id));
+			// A cleared breaker is forgotten, so tripping again is reported again.
+			const keepSeen = [...seen.filter((s) => s !== "breaker" || h?.breaker === true), ...fresh.map((a) => a.id)].slice(-200);
+			const events: Event[] = [
+				...alerts.filter((a) => !prevAlerts.some((p) => p.key === a.key)).map((a) => ({ level: "alert" as const, text: `hardware ${a.level} ${a.key}: ${a.text}` })),
+				...prevAlerts.filter((p) => !alerts.some((a) => a.key === p.key)).map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is clear again (was: ${p.text})` })),
+				...watch.filter((w) => !prevWatch.includes(w.key)).map((w) => ({ level: "info" as const, text: `hardware watch ${w.key}: ${w.text}` })),
+				...fresh.map((a) => ({ level: "info" as const, text: a.text })),
+				...diff(prev?.broken, broken, (n) => n, () => "the hardware monitor runs again in the broker"),
+			];
+			const sc = h?.scopes ?? {};
+			return { ok: !alerts.length && !broken.length,
+				summary: `hardware monitor ${h?.running === false ? "NOT RUNNING" : h?.enabled === false ? "OFF" : "on"}; overheat ${clip(sc.overheat?.mode, 10) || "?"}, hung ${clip(sc.hung?.mode, 10) || "?"}; findings: ${alerts.length} alert/critical, ${watch.length} watch${h?.breaker === true ? "; BREAKER tripped" : ""}`,
+				state: { alerts, watch: watch.map((w) => w.key), seen: keepSeen, broken }, events };
+		},
+	},
 	inventory: {
 		// Phase 9: the broker collects each guest's inventory (patch level, processes, watched units) every 6 h; this duty
 		// only READS the latest result (GET /v1/inventory, never a refresh, so it cannot cause guest load) and judges it in

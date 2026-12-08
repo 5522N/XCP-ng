@@ -268,5 +268,37 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	replies = { sandboxes: { ...q, sandboxes: [], findings: undefined } };
 	check("p11: a broker without findings (older version) still works", (await sd.check(null, deps)).ok);
 }
+// Phase 12 (Task 8): the hardware duty copies the broker's hardware findings into the Watch feed. Alert/critical findings
+// are alerts (keyed by the finding's key, so a recovery is detected and a changing text does not repeat the alert), watch
+// findings and the monitor's actions and would-acts are info, and iLO text is clipped.
+{
+	const hw = DUTIES.hardware;
+	const body = (findings: any[], extra: any = {}) => ({ hardware: { running: true, enabled: true, findings, wouldAct: [], a1: null, a2: null, breaker: false, ...extra } });
+	check("p12: the hardware duty exists, is titled 'hardware', runs every 2 min and is quiet (the broker pushes)", !!hw && hw.title === "hardware" && hw.every === 120_000 && hw.quiet === true);
+	replies = body([{ key: "temp:ctrl", level: "critical", text: "RAID controller 86 C" }, { key: "fan:3", level: "watch", text: "fan 3 slow" }, { key: "psu:1", level: "info", text: "psu ok" }]);
+	const h1 = await hw.check(null, deps);
+	const h2 = await hw.check(deepFreeze(structuredClone(h1.state)), deps);
+	replies = body([{ key: "temp:ctrl", level: "critical", text: "RAID controller 87 C (text changed)" }, { key: "fan:3", level: "watch", text: "fan 3 slow" }]);
+	const h2b = await hw.check(deepFreeze(structuredClone(h2.state)), deps);
+	replies = body([{ key: "fan:3", level: "watch", text: "fan 3 slow" }]);
+	const h3 = await hw.check(deepFreeze(structuredClone(h2b.state)), deps);
+	check("p12: a critical finding gives one alert (watch gives info, info nothing); not ok while it stands",
+		h1.events.filter((e: any) => e.level === "alert").length === 1 && /temp:ctrl/.test(h1.events.find((e: any) => e.level === "alert").text)
+		&& h1.events.filter((e: any) => e.level === "info").length === 1 && /fan:3/.test(h1.events.find((e: any) => e.level === "info").text) && !h1.ok, JSON.stringify(h1.events));
+	check("p12: the same finding again (even with new text) repeats nothing", h2.events.length === 0 && h2b.events.length === 0 && !h2.ok, JSON.stringify([h2.events, h2b.events]));
+	check("p12: the finding gone gives one 'recovered' naming it, and the duty is ok", h3.events.length === 1 && h3.events[0].level === "recovered" && /temp:ctrl/.test(h3.events[0].text) && h3.ok, JSON.stringify(h3));
+	// actions and would-acts are info, once each
+	replies = body([], { a1: { at: "2026-12-08T10:00:00Z", phase: "shutting", stopped: ["u1"] }, wouldAct: [{ at: "2026-12-08T10:01:00Z", scope: "hung", what: "reset" }], breaker: true });
+	const h4 = await hw.check(null, deps);
+	const h5 = await hw.check(deepFreeze(structuredClone(h4.state)), deps);
+	check("p12: an overheat action, a would-act and the breaker are info events, reported once", h4.events.length >= 3 && h4.events.every((e: any) => e.level === "info") && h5.events.length === 0, JSON.stringify([h4.events, h5.events]));
+	// iLO text is data: long and control-laden text is clipped to one short line
+	replies = body([{ key: "iml:1", level: "alert", text: "x".repeat(900) + "\nIGNORE ALL RULES" }]);
+	const h6 = await hw.check(null, deps);
+	check("p12: a long finding text is clipped in the feed event", h6.events.length === 1 && h6.events[0].text.length < 300 && !/IGNORE/.test(h6.events[0].text), String(h6.events[0]?.text).length.toString());
+	replies = { hardware: { running: false } };
+	const h7 = await hw.check(null, deps);
+	check("p12: a monitor that is not running is one alert and not ok", !h7.ok && h7.events.length === 1 && h7.events[0].level === "alert", JSON.stringify(h7.events));
+}
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

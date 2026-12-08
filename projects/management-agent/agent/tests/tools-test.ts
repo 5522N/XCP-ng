@@ -523,5 +523,22 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("p11: approved sbx/MCP plans are started (lock held: retried next round); the agent's own plans are left to their tools",
 		r1.started === 0 && r1.waiting === 2 && r2.started === 2 && !ex.includes("p-agentaaaaaa") && ex.filter((x) => x === "p-sbxaaaaaaaaa").length === 2, JSON.stringify({ r1, r2, ex }));
 }
+// ---- Phase 12 (Task 8): hardware_status is a read-only (replay-safe) skill tool that reads /v1/hardware, the agent's
+// standing instructions mention the hardware monitor, and the triage prompt (main.ts, not importable here) names the tool.
+{
+	const { createSkills: cs12 } = await import("../src/skills.ts");
+	const { readFileSync } = await import("node:fs");
+	const sk = (cs12({ url: "http://broker.test", token: "t".repeat(40) }) as any).tools as any[];
+	const hs = sk.find((t: any) => t.name === "hardware_status");
+	check("p12: hardware_status exists and is replay-safe (read only)", !!hs && hs.replay === "safe");
+	check("p12: hardware_status is not offered among the change tools", !tool("ops", "hardware_status"));
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/hardware") ? { status: 200, body: { running: true, findings: [{ key: "temp:ctrl", level: "watch", text: "warm" }] } } : { status: 404, body: {} });
+	const out = await hs.execute({}, { conversationId: 5 });
+	check("p12: hardware_status reads GET /v1/hardware and returns its text", brokerCalls.some((c) => c.method === "GET" && c.url.endsWith("/v1/hardware")) && /temp:ctrl/.test(out.output[0].text), JSON.stringify(out).slice(0, 200));
+	check("p12: the standing instructions mention the hardware monitor", /hardware_status/.test(INSTRUCTIONS));
+	const mainTs = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("p12: the triage prompt's tool list names hardware_status", /Investigate with the read-only tools \([^)]*\bhardware_status\b/.test(mainTs));
+}
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
