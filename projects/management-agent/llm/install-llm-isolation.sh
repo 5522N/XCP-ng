@@ -202,9 +202,18 @@ done
 change "wrote $PFPLIST and $PXPLIST (LaunchDaemons) and the log $LOGF"
 
 # 5. Load (a rerun reloads both).
-for l in local.vmh000.llm-pf local.vmh000.agent-llm-proxy; do /bin/launchctl bootout system/$l 2>/dev/null || true; done
-/bin/launchctl bootstrap system $PFPLIST
-/bin/launchctl bootstrap system $PXPLIST
+# bootout returns before launchd has finished removing the service; a bootstrap straight after it then fails with
+# "Bootstrap failed: 5: Input/output error" and leaves the proxy NOT loaded (the agent loses its model: 2026-12-08). So
+# wait (up to 20 s) until each service is really gone, and retry a failed bootstrap a few times before giving up loudly.
+for l in local.vmh000.llm-pf local.vmh000.agent-llm-proxy; do
+  /bin/launchctl bootout system/$l 2>/dev/null || true
+  for i in {1..20}; do /bin/launchctl print system/$l >/dev/null 2>&1 || break; /bin/sleep 1; done
+done
+for pl in $PFPLIST $PXPLIST; do
+  for i in 1 2 3 4 5; do /bin/launchctl bootstrap system $pl && break; /bin/sleep 2; done
+  /bin/launchctl print system/${${pl:t}%.plist} >/dev/null 2>&1 \
+    || { print -u2 "install-llm-isolation: ${pl:t} did not load; load it by hand: sudo launchctl bootstrap system $pl"; exit 1; }
+done
 change "loaded local.vmh000.llm-pf (loads anchor $ANCHOR and enables pf with its own reference) and local.vmh000.agent-llm-proxy (127.0.0.1:11435, as $ACCT)"
 print "install-llm-isolation: installed; waiting 15 s for pf-load.sh …"
 /bin/sleep 15
