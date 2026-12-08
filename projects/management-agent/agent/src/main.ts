@@ -87,7 +87,7 @@ const recordShadow = (recs: { [k: string]: unknown }[]) => {
 // GET /api/status) and by the start-up log line. One constant so they cannot drift apart again: the routes said
 // 6 and 7, and the start-up line 7, while phase 8 ran.
 // Raise it when a later phase is built. Phase 9 (2026-12-01): VM inventory, the inventory duty and the fleet views.
-const AGENT_PHASE = 9;
+const AGENT_PHASE = 12;
 const BROKER_URL = env("BROKER_URL", "http://host.docker.internal:8471");
 const DB = env("AGENT_DB", "/data/agent.sqlite");
 const PORT = Number(env("PORT", "8470"));

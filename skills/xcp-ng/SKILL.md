@@ -307,6 +307,30 @@ holds credentials. Its design is in `PLAN.md` and `PHASE5.md`–`PHASE8.md`, its
 - **Triage:** the agent investigates every new alert in the Watch feed (conversation `triage`, read-only), and its
   report lands in the Watch feed. Read it before investigating the same thing yourself, and treat its cause as a lead.
 
+## Hardware monitor (phase 12)
+
+The broker watches the server's own health and may act on it. It reads the iLO (Redfish: temperatures, fans, power,
+array and the IML/IEL logs) and dom0 (`ssacli`, `xl`) every few minutes, applies fixed rules in code (no model decides),
+and tells the owner by Pushover. Two scopes, each `observe` or `act`; **both start in observe**, where it only records
+and pushes "WOULD have acted". Only the owner switches a scope to act, after reading what it would have done.
+- **Overheat** (A1, A1b): a temperature at critical on two readings makes it shut the guests down cleanly (sandboxes
+  first, the XO VM left running). If, with them down, a sensor reaches 95 % of critical on two readings, it presses the
+  power button through the iLO (orderly shutdown, never ForceOff). It restarts nothing; the owner does.
+- **Hung host** (A2): dom0, XAPI, XO and the probes silent for 15 minutes while the iLO says the host is on, no reset
+  in 24 hours: NMI, then ForceRestart, then it starts the recorded guests one at a time gated on temperature. If the
+  host hangs again within 24 hours the breaker trips and only the owner resets it.
+- **The maintenance lock:** owner hand work on firmware, BIOS or the array runs under
+  `with-ops-lock.sh --maintenance "<what>" -- <command>`; while it is held the monitor refuses to act and pushes instead.
+  A human or a coding agent never issues the three iLO power actions.
+- **Controls** (Mac only, `zsh $P/scripts/hardware-ctl.sh ...`): `status` | `on` | `off` | `mode <overheat|hung>
+  <observe|act>` | `reset [--close-a1] [--close-a2]` (clears the breaker; the hung scope stays in observe until
+  `mode hung act`; the flags close the finished overheat or hung-host record) | `test-push`. Every change is logged in
+  LOG.md with who ran it. Stop the monitor without a code change with `HARDWARE_OFF=1` in the broker LaunchAgent's
+  environment.
+- **Keychain** (service `vmh000-xcpng`): `PUSHOVER_APP_TOKEN`, `PUSHOVER_USER_KEY`, `PUSHOVER_E2E_KEY` (pushes are
+  end-to-end encrypted), `ILO_MONITOR_USER` and `ILO_MONITOR_PASSWORD` (a login-only iLO account made by
+  `zsh $P/scripts/ilo-monitor-account.sh create`, checked with `check`; it cannot reset or power the host). Never print them.
+
 ## Checking a change worked
 
 - Confirm the effect itself, not the API's reply. After a reboot:
