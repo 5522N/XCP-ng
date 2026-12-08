@@ -19,6 +19,7 @@ export type Site = {
 	/** the LAN's default gateway */ lanGw: string;
 	/** the sandbox networks' first two octets (owner network n = <sbxPrefix>.n.0/24) */ sbxPrefix: string;
 	/** the host's name (XAPI name-label) */ hostName: string;
+	/** the site's DNS domain ("" when SITE_DOMAIN is not set; only the push scrub uses it) */ domain: string;
 	/** the host's out-of-band controller (HPE iLO) */ ilo: string;
 	/** the iLO's pinned TLS public key(s): sha256//<base64>, several joined with ";" (phase 12 iLO client) */ iloPin: string;
 };
@@ -62,7 +63,9 @@ export function siteFrom(kv: Record<string, string>, env: NodeJS.ProcessEnv, whe
 	};
 	return { dom0: get("SITE_DOM0"), xo: get("SITE_XO"), agw: get("SITE_AGW"), lanPrefix: get("SITE_LAN_PREFIX"),
 		lanGw: get("SITE_LAN_GW"), sbxPrefix: get("SITE_SBX_PREFIX"), hostName: get("SITE_HOST_NAME"),
-		ilo: get("SITE_ILO"), iloPin: get("SITE_ILO_PIN") };
+		ilo: get("SITE_ILO"), iloPin: get("SITE_ILO_PIN"),
+		// Optional: absent means no domain to scrub (an old site.conf must still start the broker).
+		domain: (env.SITE_DOMAIN || kv.SITE_DOMAIN || "").trim().toLowerCase() };
 }
 
 /** Load and validate the site values the broker uses. `project` is the host project folder (projects/xcpng-migration). */
@@ -85,6 +88,7 @@ export function siteSelftest(check: (name: string, ok: boolean) => void) {
 	};
 	const a = load(good);
 	check("site.conf: parsed, quotes stripped", a.site?.dom0 === "192.0.2.7" && a.site?.hostName === "host-01" && a.site?.sbxPrefix === "10.99");
+	check("site.conf: SITE_DOMAIN is optional and lower-cased", a.site?.domain === "" && load(good + "SITE_DOMAIN=Lab.Example\n").site?.domain === "lab.example");
 	check("site.conf: the environment wins over the file", load(good, { SITE_DOM0: "198.51.100.7" }).site?.dom0 === "198.51.100.7");
 	check("site.conf: a missing key is refused", !!load(good.replace(/SITE_XO=.*\n/, "")).err);
 	check("site.conf: a malformed address is refused", !!load(good.replace("192.0.2.7", "192.0.2.700")).err);

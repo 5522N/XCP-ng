@@ -42,7 +42,7 @@ import { sbxSelftest } from "./sbx-selftest.ts";
 import { createGuard, parseGwLog, type GwEvent } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
 import { hardwareSelftest } from "./hardware-selftest.ts";
-import { createPush } from "./push.ts";
+import { createPush, vmNamesForScrub } from "./push.ts";
 import { changesRow, createHardware, withinMs, type HwVm } from "./hardware.ts";
 import { createIlo } from "./ilo.ts";
 import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, patchTriggerDue, remediationProblem, type KrVm } from "./autopilot.ts";
@@ -1548,7 +1548,9 @@ function hardwareDeps() {
 		push: (() => {
 			const sender = createPush({
 				secret: async (n: string) => (await secretGet(n)) ?? null, run, mac: notifyMac, logmd,
-				siteValues: () => [SITE.dom0, SITE.xo, SITE.agw, SITE.lanGw, SITE.ilo, SITE.lanPrefix, SITE.sbxPrefix, SITE.hostName, ...lastVmNames],
+				// keepRunning() seeds the VM names (read each time: a read error gives none), vms() names add to them.
+				siteValues: () => [SITE.dom0, SITE.xo, SITE.agw, SITE.lanGw, SITE.ilo, SITE.lanPrefix, SITE.sbxPrefix, SITE.hostName, ...vmNamesForScrub(lastVmNames, Object.keys(keepRunning()))],
+				siteDomains: () => (SITE.domain ? [SITE.domain] : []),
 			});
 			return async (prio: -1 | 0 | 1 | 2, title: string, text: string) => { await sender.send(prio, title, text); };
 		})(),

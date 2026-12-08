@@ -12,7 +12,7 @@ import {
 import { createIlo, IloError } from "./ilo.ts";
 import { createDecipheriv, createHmac } from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { createPush, e2eEncrypt, pushText } from "./push.ts";
+import { createPush, e2eEncrypt, pushText, vmNamesForScrub } from "./push.ts";
 import { changesRow, createHardware, withinMs, type HardwareDeps } from "./hardware.ts";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "hardware");
@@ -877,6 +877,17 @@ async function pushSelftest(check: (name: string, ok: boolean, detail?: string) 
 	check("push: pushText removes an address, a VM name, a MAC and a link", !/192\.0\.2|vm-alpha|02:00|x\.example|host-01/.test(t) && t.includes("[vm]") && t.includes("[host]"), t);
 	check("push: pushText clips 300 characters to 200 and drops line breaks", pushText("a".repeat(300), []).length === 200 && !/\n/.test(pushText("a\nb", [])));
 	check("push: a short VM name only matches as a whole word", pushText("xo and next", ["xo"]) === "[vm] and next", pushText("xo and next", ["xo"]));
+	check("push: the domain and any name under it become [host] (not '[vm].domain')", pushText("xo.lab.example down; lab.example; a.b.lab.example ok; notlab.example", ["xo"], ["lab.example"]) === "[host] down; [host]; [host] ok; notlab.example", pushText("xo.lab.example down; lab.example; a.b.lab.example ok; notlab.example", ["xo"], ["lab.example"]));
+	check("push: names seeded from keep_running are scrubbed before any vms() read, and merge with the vms() names",
+		pushText("vm-seed and vm-live down", vmNamesForScrub([], ["vm-seed", "vm-live"])) === "[vm] and [vm] down" && vmNamesForScrub(["a"], ["a", "b"]).join() === "a,b" && vmNamesForScrub([], []).length === 0);
+	{
+		const macs: string[] = [];
+		const p = createPush({ secret: async () => null, run: async () => ({ code: 0, out: "200", err: "" }), mac: async (ti, x) => { macs.push(`${ti}|${x}`); }, logmd: async () => {}, siteValues: () => ["host-01"], siteDomains: () => ["lab.example"], now: () => 1 });
+		await p.send(1, "host-01.lab.example", "xo.lab.example down");
+		await p.send(1, "", "x");
+		check("push: title and text lose the domain on the Mac fallback too", macs[0] === "[host]|[host] down", macs[0]);
+		check("push: an empty title is 'Host monitor', never the host name", macs[1] === "Host monitor|x", macs[1]);
+	}
 	type Call = { cmd: string; args: string[]; input: string };
 	const mkEnv = (items: Record<string, string>, curl: (c: Call) => { code: number; out: string } = () => ({ code: 0, out: "200" })) => {
 		const calls: Call[] = [], macs: string[] = [], logs: string[] = [];

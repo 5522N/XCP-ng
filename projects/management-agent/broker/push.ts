@@ -39,8 +39,12 @@ const URL_RE = /\b(?:https?|ftp):\/\/\S*/gi;
  *  names with a dot and MACs; [vm] for other names), clipped to 200 characters. Longest values first, so a value that
  *  contains another is replaced whole. Alphanumeric values only match as whole words (a VM named "xo" must not eat
  *  "next"). No network call: the caller passes the values in. */
-export function pushText(text: string, siteValues: string[]): string {
+export function pushText(text: string, siteValues: string[], domains: string[] = []): string {
 	let s = String(text ?? "").replace(/[\u0000-\u001f\u007f\u0085\u2028\u2029]+/g, " ").replace(URL_RE, "");
+	// The site's domain, and any name under it (xo.<domain>), goes whole to [host] before the single-value pass.
+	for (const d of domains.map((x) => String(x ?? "").trim().replace(/^\.+/, "")).filter(Boolean)) {
+		s = s.replace(new RegExp(`(?<![A-Za-z0-9-])(?:[A-Za-z0-9-]+\\.)*${d.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9-])`, "gi"), "[host]");
+	}
 	const values = [...new Set((siteValues ?? []).map((v) => String(v ?? "").trim()).filter((v) => v.length > 0))].sort((a, b) => b.length - a.length);
 	for (const v of values) {
 		const tag = /[.:]/.test(v) ? "[host]" : "[vm]"; // addresses, MACs and dotted host names vs plain VM names
@@ -61,12 +65,20 @@ export function e2eEncrypt(plain: string, keyHex: string, iv: Buffer = randomByt
 	return Buffer.concat([iv, ct, mac]).toString("base64");
 }
 
+/** The VM names to scrub: the names of the last vms() read plus the seed (remediation.json keep_running keys, read at
+ *  once so the names are covered before the first vms() read after a broker restart). Duplicates removed. */
+export function vmNamesForScrub(last: string[], seed: string[]): string[] {
+	return [...new Set([...(last ?? []), ...(seed ?? [])].filter((n) => typeof n === "string" && n))];
+}
+
 export function createPush(o: {
 	secret: (name: string) => Promise<string | null | undefined>;
 	run: RunFn;
 	mac: (title: string, text: string) => Promise<unknown>;
 	logmd: (text: string) => Promise<unknown>;
 	siteValues: () => string[];
+	/** the site's domain(s): the domain and every name under it is scrubbed to [host] */
+	siteDomains?: () => string[];
 	now?: () => number;
 }) {
 	const now = o.now ?? Date.now;
@@ -101,9 +113,10 @@ export function createPush(o: {
 
 	async function send(prio: -1 | 0 | 1 | 2, rawTitle: string, rawText: string): Promise<PushResult> {
 		try {
-			const values = o.siteValues();
-			const text = pushText(rawText, values);
-			const title = pushText(rawTitle, values).slice(0, 60) || "vmh000";
+			const values = o.siteValues(), domains = o.siteDomains?.() ?? [];
+			const text = pushText(rawText, values, domains);
+			// "Host monitor" is neutral: the host's own name is a site value and must not leave the Mac.
+			const title = pushText(rawTitle, values, domains).slice(0, 60) || "Host monitor";
 			const emergency = prio === 2;
 			if (!emergency) {
 				const t = now();
@@ -133,7 +146,7 @@ export function createPush(o: {
 			return await fallback(status ? `Pushover answered HTTP ${status}` : "curl could not reach Pushover", title, text, "mac");
 		} catch (e) {
 			// Anything unexpected (a Keychain read throwing, ...): same fallback, with the error's message only.
-			return await fallback(`error: ${String((e as Error)?.message ?? e).slice(0, 80)}`, "vmh000", pushText(rawText, []), "mac");
+			return await fallback(`error: ${String((e as Error)?.message ?? e).slice(0, 80)}`, "Host monitor", pushText(rawText, o.siteValues?.() ?? [], o.siteDomains?.() ?? []), "mac");
 		}
 	}
 	return { send };
