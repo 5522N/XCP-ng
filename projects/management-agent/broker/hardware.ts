@@ -37,8 +37,9 @@ export type HardwareDeps = {
 	/** dom0 ssh, XAPI through XO, the XO port, any keep-running VM's probe, the router, the iLO port (power/post come from the iLO read) */
 	probes: () => Promise<Omit<Probes, "power" | "post">>;
 	vms: () => Promise<HwVm[]>;
-	/** the XO VM's address (SITE.xo): that VM is never shut down by A1 and never started again by A2 (it starts by itself) */
-	xoVmIp: string;
+	/** the XO VM's XAPI uuid (SITE_XO_UUID, "" or null when not set): the ONLY way XO is identified. That VM is never shut down by A1
+	 *  and never started again by A2 (it starts by itself). Without it the overheat actions refuse to act (status says so). */
+	xoVmUuid: string | null;
 	/** the keep-running VMs' names (remediation.json keep_running): A2 starts these first. Optional: none -> plain order */
 	keepNames?: () => string[];
 	shutdown: (uuid: string) => Promise<boolean>;
@@ -48,7 +49,7 @@ export type HardwareDeps = {
 	/** the autopilot's switch as it stands now (true on, false off, null unreadable); A2 remembers it before switching the autopilot off */
 	autopilotEnabled: () => boolean | null;
 	/** switch the autopilot on again (only after A2's clean finish, and only when it was on before) */
-	autopilotOn: (why: string) => Promise<void>;
+	autopilotOn: (why: string) => Promise<boolean>;
 	/** host-health.sh run fresh (no cache): pass = exit 0 and complete */
 	health: () => Promise<{ pass: boolean; line: string }>;
 	/** the ops lock's record while one is held, else null. kind "maintenance" holds back A1b and A2; unreadable = the lock directory
@@ -75,12 +76,16 @@ const LOG_KEEP_MS = 24 * 3600_000;
 const PAUSE_MAX_MS = 30 * MIN;
 /** A1 re-runs (guests that did not stop) at most this often. */
 const A1_RETRY_MS = 2 * MIN;
+/** A2's staged starts wait at most this long for an unreadable VM list, then end failed. */
+const A2_LIST_MAX_MS = 30 * MIN;
 /** An overheat episode ends after this long with no temperature finding at alert or above (and a readable thermal
  *  document): the next overheat is then a new episode (autopilot off again, a new CHANGES row, a new a1.at), and an old
  *  a1 record no longer counts for A1b or for "guests are down" when XO cannot be read. Guests are never restarted. */
 const A1_EPISODE_COOL_MS = 30 * MIN;
 const RANK: Record<Level, number> = { info: 0, watch: 1, alert: 2, critical: 3 };
 const TITLE = "Hardware monitor";
+/** A finding's emergency push is repeated at most this often (unless its level rises). */
+const P2_KEY_MS = 30 * MIN;
 
 /** Write a whole file atomically (a temporary file, then a rename), mode 0600: the guard's writeAtomic. */
 function writeAtomic(f: string, text: string) {
@@ -143,7 +148,7 @@ type Saved = {
 	/** once-per-episode notices: key -> when */
 	marks: Record<string, string>;
 	/** A2's staged starts: started and failed uuids, and since when the starts have been paused by temperature */
-	a2x: { started: string[]; failed: string[]; pausedSince: string | null };
+	a2x: { started: string[]; failed: string[]; pausedSince: string | null; noListSince?: string | null };
 	/** when the last A1 shutdown run ended (re-runs for guests that did not stop wait A1_RETRY_MS) */
 	a1LastRun: string | null;
 	/** the current A1 episode has ended (cool for A1_EPISODE_COOL_MS); st.a1 stays as the owner's record of what stopped */
@@ -154,8 +159,6 @@ type Saved = {
 	a1Failed: string | null;
 	/** set when lastResetAt was not a real reset but the time the state file was lost (the conservative 24 h guard) */
 	lastResetFromLoss: string | null;
-	/** the XO VM's uuid, remembered once it was identified by address: identified by uuid from then on (its address may change or vanish) */
-	xoUuid: string | null;
 	/** A2's recovery switched the autopilot off at `at`; `prev` is its state before (true = on, so it is switched on again after a clean finish) */
 	a2ap: { at: string; prev: boolean | null } | null;
 };
@@ -192,7 +195,7 @@ export function createHardware(d: HardwareDeps) {
 		base: { fansMissing: [], psus: {}, health: "", firmware: "" }, baseHave: { thermal: false, system: false, power: false },
 		prev: { hot: {}, seenLog: { iml: "", iel: "" } }, lastTickAt: null, lastPct: null, readings: null, active: {}, logFindings: [], known: [],
 		marks: {}, a2x: { started: [], failed: [], pausedSince: null }, a1LastRun: null, a1Closed: false, a1CoolSince: null, a1Failed: null, lastResetFromLoss: null,
-		xoUuid: null, a2ap: null,
+		a2ap: null,
 	});
 	let S = fresh();
 	let stateLost: string | undefined, saveError: string | undefined, stateLostAck: string | undefined, markWritten = existsSync(markFile);
@@ -224,7 +227,6 @@ export function createHardware(d: HardwareDeps) {
 				// only iml:/iel: keys, a known level, text clipped), never trusted as a whole, so a damaged file cannot throw here.
 				logFindings: (Array.isArray(raw.logFindings) ? raw.logFindings : []).filter((x: any) => x && typeof x.at === "string" && x.f && typeof x.f.key === "string" && /^(iml|iel):/.test(x.f.key) && ["info", "watch", "alert", "critical"].includes(x.f.level))
 					.slice(-50).map((x: any) => ({ at: x.at, f: { key: String(x.f.key).slice(0, 80), level: x.f.level, text: String(x.f.text ?? "").slice(0, 240) } })),
-				xoUuid: typeof raw.xoUuid === "string" && raw.xoUuid ? raw.xoUuid.slice(0, 80) : null,
 				a2ap: raw.a2ap && typeof raw.a2ap.at === "string" ? { at: raw.a2ap.at.slice(0, 40), prev: typeof raw.a2ap.prev === "boolean" ? raw.a2ap.prev : null } : null };
 		} catch (e: any) { loseState(`could not be read (${errText(e)})`, true); }
 	} else if (existsSync(markFile)) {
@@ -303,6 +305,8 @@ export function createHardware(d: HardwareDeps) {
 	let lastCompleteTick: string | null = null;
 	/** consecutive ticks each stale:* finding has been present (in memory: after a restart it needs two ticks again) */
 	const staleRun: Record<string, number> = {};
+	/** the last priority-2 push per finding key (in memory): at most one per key per P2_KEY_MS unless its level rises */
+	const p2Last: Record<string, { at: number; level: Level }> = {};
 	let lastFindings: Finding[] = [], tickWhy: Record<string, string> = {}, pending: string[] = [];
 
 	const once = (key: string, fn: () => void) => { if (S.marks[key]) return; S.marks[key] = iso(now()); fn(); };
@@ -323,26 +327,16 @@ export function createHardware(d: HardwareDeps) {
 	};
 
 	// ---- A1: clean guest shutdown (off the tick: XO's clean shutdown can take minutes per VM) ----
-	/** The XO VM: by the uuid remembered from an earlier sighting (its address may change or vanish), else by its address
-	 *  (SITE.xo), which then becomes the remembered uuid (noteXo). undefined when it cannot be identified. */
-	const xoVm = (list: HwVm[]): HwVm | undefined => (S.xoUuid ? list.find((v) => v.uuid === S.xoUuid) : undefined) ?? list.find((v) => v.ip === d.xoVmIp);
-	/** Remember the XO VM's uuid the first time it is seen by address (or when the remembered one is no longer in the list). */
-	const noteXo = (list: HwVm[]) => { const x = list.find((v) => v.ip === d.xoVmIp); if (x && (!S.xoUuid || !list.some((v) => v.uuid === S.xoUuid)) && S.xoUuid !== x.uuid) S.xoUuid = x.uuid; };
-	/** The running VMs that may be shut down: never the XO VM. While XO is NOT identified, a VM with no address might be it,
-	 *  so those are left running too (and a VM with an address that is not XO's is a target). */
-	const candidates = (list: HwVm[]) => {
-		const xo = xoVm(list);
-		return list.filter((v) => v.running && v !== xo && (xo !== undefined || v.ip !== null));
-	};
-	/** Running VMs without an address that could be the XO VM (XO not identified): they are neither targets nor proof of "down". */
-	const unprovenXo = (list: HwVm[]) => (xoVm(list) ? [] : list.filter((v) => v.running && v.ip === null));
-	/** "The guests are down": no running VM other than XO. Never true while any running non-XO VM exists, whatever its address;
-	 *  with XO unidentified, ONE running VM without an address is taken for XO (XO is always running), two or more are not proof. */
-	const guestsAreDown = (list: HwVm[]) => {
-		const xo = xoVm(list);
-		const others = list.filter((v) => v.running && v !== xo);
-		return xo !== undefined ? others.length === 0 : others.every((v) => v.ip === null) && others.length <= 1;
-	};
+	/** XO is identified by SITE_XO_UUID alone (wave 2, owner's decision): never by address (a guest agent may report none or another
+	 *  one, and a rebuilt or spoofed VM may carry XO's), never by a remembered sighting. */
+	const xoUuid = (d.xoVmUuid ?? "").trim().toLowerCase();
+	const isXo = (v: HwVm) => xoUuid !== "" && v.uuid.toLowerCase() === xoUuid;
+	/** The running VMs A1 shuts down: every running VM except XO (a halted XO record is simply not a target). */
+	const candidates = (list: HwVm[]) => list.filter((v) => v.running && !isXo(v));
+	/** "The guests are down": a FRESH VM list in which every VM except XO is halted. Callers pass this tick's list only; with no
+	 *  list (vmsNow null: XO or its API cannot be reached) nothing is proven and the answer is "not down". Accepted trade-off: if XO
+	 *  itself is down there is no list, so A1b (the power button) never fires on that evidence. */
+	const guestsAreDown = (list: HwVm[]) => xoUuid !== "" && candidates(list).length === 0;
 	const shutdownOrder = (list: HwVm[]) => [...list.filter((v) => v.tags.includes("sandbox")), ...list.filter((v) => !v.tags.includes("sandbox") && v.tags.includes("agent-built")),
 		...list.filter((v) => !v.tags.includes("sandbox") && !v.tags.includes("agent-built"))];
 	/** An A1 episode is open: a1 exists and has not been closed by a cool period. */
@@ -357,16 +351,14 @@ export function createHardware(d: HardwareDeps) {
 		if (!save()) { S.st.a1 = before.a1; S.a1Closed = before.closed; S.a1Failed = before.failedSet; once("a1:nosave", () => push(2, "Overheat: could NOT act (the monitor's state could not be saved). Check the host now.")); return; }
 		a1Busy = true;
 		const targets = shutdownOrder(candidates(list));
-		const noAddr = unprovenXo(list).length;
-		const extra = noAddr ? `; ${noAddr} VM(s) without an address left running (the XO VM could not be identified by its address)` : "";
+		const extra = "";
 		later(async () => {
 			try {
 				// Every run switches the autopilot off (idempotent): the owner may have switched it on between runs.
 				try { await d.autopilotOff(`hardware monitor A1 (overheat): ${cause}`); } catch (e) { once(`a1:apoff:${S.st.a1!.at}`, () => logmd(`could not switch the autopilot off: ${errText(e)}`)); }
 				if (first) {
 					push(2, targets.length ? `Overheat: ${cause}. Shutting down ${targets.length} guest(s), XO left running${extra}.`
-						: !guestsAreDown(list) ? `Overheat: ${cause}. No guest could be shut down safely${extra}; the power button is held back until the guests are proven down.`
-							: `Overheat: ${cause}. The guests are already down (XO left running)${extra}; the power button follows at ${config().pct.powerbutton} % of a limit.`);
+						: `Overheat: ${cause}. The guests are already down (XO left running)${extra}; the power button follows at ${config().pct.powerbutton} % of a limit.`);
 					logmd(`A1 overheat (${cause}): autopilot off; clean shutdown through XO of ${targets.map((v) => v.name).join(", ") || "no guests"}; XO VM left running${extra}${holder ? `; ops lock held by ${holder} (not waited for)` : ""}.`);
 					changes(`Hardware monitor A1 (overheat: ${cause}): autopilot switched off; clean shutdown of ${targets.map((v) => v.name).join(", ") || "no guests"}${extra}`,
 						"host guests (through XO); STATE_DIR/autopilot.json",
@@ -467,9 +459,14 @@ export function createHardware(d: HardwareDeps) {
 		S.a2ap = null; save();
 		if (ap.prev !== true) { logmd(`A2: recovery over (${why}); the autopilot stays as it was before (${ap.prev === false ? "off" : "unreadable"}).`); return; }
 		if (restore && !a1Open()) {
-			later(async () => { try { await d.autopilotOn("hardware monitor A2 (hung host): recovery finished"); } catch (e) { logmd(`A2: could not switch the autopilot on again: ${errText(e)}`); push(2, "Autopilot could NOT be switched on again after the recovery. Switch it on by hand."); } });
-			logmd(`A2: recovery finished (${why}); the autopilot is switched on again.`);
-			push(2, "Autopilot switched on again after the host recovery.");
+			// Only when the switch still carries the monitor's own off_by note: if anyone else changed it meanwhile (the owner's
+			// autopilot-ctl.sh), their setting stands and nothing is switched on.
+			later(async () => {
+				try {
+					if (await d.autopilotOn("hardware monitor A2 (hung host): recovery finished")) { logmd(`A2: recovery finished (${why}); the autopilot is switched on again.`); push(2, "Autopilot switched on again after the host recovery."); }
+					else logmd(`A2: recovery finished (${why}); the autopilot's switch was changed by someone else meanwhile, so it is left as it is.`);
+				} catch (e) { logmd(`A2: could not switch the autopilot on again: ${errText(e)}`); push(2, "Autopilot could NOT be switched on again after the recovery. Switch it on by hand."); }
+			});
 		} else {
 			logmd(`A2: recovery ended (${why}); the autopilot is left OFF.`);
 			push(2, `Autopilot left OFF (${why}). Switch it on by hand (autopilot-ctl.sh on) once the host is checked.`);
@@ -516,7 +513,20 @@ export function createHardware(d: HardwareDeps) {
 			}
 			return;
 		}
-		if (S.st.a2!.phase !== "starting" || !vmsNow) return; // XO not readable: wait for it
+		if (S.st.a2!.phase !== "starting") return;
+		if (!vmsNow) {
+			// XO's VM list is not readable: wait for it, but not for ever. After A2_LIST_MAX_MS the recovery ends "failed" (the
+			// autopilot stays off) and the owner is told.
+			S.a2x.noListSince ??= iso(t);
+			if (t - Date.parse(S.a2x.noListSince) > A2_LIST_MAX_MS) {
+				S.st.a2 = { ...S.st.a2!, phase: "failed" }; S.a2x.noListSince = null; save();
+				logmd(`A2: XO's VM list stayed unreadable for ${A2_LIST_MAX_MS / MIN} min after the host came back; the staged starts end here.`);
+				push(2, `Host restarted but XO's VM list has been unreadable for ${A2_LIST_MAX_MS / MIN} min: no VM was started by the monitor. Check XO.`);
+				a2ApEnd(false, "XO's VM list stayed unreadable");
+			} else save();
+			return;
+		}
+		S.a2x.noListSince = null;
 		const cur = S.st.a2!;
 		const running = new Set(vmsNow.filter((v) => v.running).map((v) => v.uuid));
 		const exists = new Set(vmsNow.map((v) => v.uuid));
@@ -528,7 +538,7 @@ export function createHardware(d: HardwareDeps) {
 			const up = cur.running.filter((u) => running.has(u)).length;
 			logmd(`A2 finished: ${why}; ${up} of ${cur.running.length} recorded VMs running${S.a2x.failed.length ? `; failed to start: ${S.a2x.failed.map(nameOf).join(", ")}` : ""}.`);
 			push(2, `Host restarted at ${hhmm(Date.parse(cur.at))}: ${why}; ${up}/${cur.running.length} VMs running.`);
-			a2ApEnd(clean && S.a2x.failed.length === 0, clean ? "some VMs failed to start" : "the starts were stopped early");
+			{ const restore = clean && S.a2x.failed.length === 0; a2ApEnd(restore, restore ? "all recorded VMs started" : clean ? "some VMs failed to start" : "the starts were stopped early"); }
 		};
 		if (todo.length === 0) { finish("all recorded VMs started", true); return; }
 		// Gate on temperatures only (temp:* findings): an IML entry from the reboot is not a reason to keep VMs down.
@@ -636,7 +646,7 @@ export function createHardware(d: HardwareDeps) {
 			// An EMPTY list counts as unreadable: XO lists nothing while it is disconnected from the pool or still loading
 			// after a boot, and "no VMs" would read as "guests down" (A1 would do nothing) or "all started" (A2).
 			const vmsNow = vl.status === "fulfilled" && Array.isArray(vl.value) && vl.value.length > 0 ? vl.value : null;
-			if (vmsNow) { S.known = vmsNow; noteXo(vmsNow); }
+			if (vmsNow) S.known = vmsNow;
 			const stale: string[] = [];
 			if (!thermal && !sys) stale.push("ilo"); else { if (!thermal) stale.push("thermal"); if (!sys) stale.push("system"); }
 
@@ -681,9 +691,26 @@ export function createHardware(d: HardwareDeps) {
 				// log has a new entry; the text stays in the console and LOG.md.
 				const text = /^(iml|iel):/.test(f.key) ? `New ${f.level === "alert" ? "critical" : f.level} entry in the iLO's ${f.key.slice(0, 3).toUpperCase()} (details in the console).` : f.text;
 				// A critical finding is an emergency (priority 2: never rate-limited); alert is priority 1.
-				if (!was || RANK[was] < RANK[f.level]) push(f.level === "critical" ? 2 : 1, text);
+				if (!was || RANK[was] < RANK[f.level]) {
+					const prio = f.level === "critical" ? 2 : 1;
+					// At most one emergency per finding key per 30 min unless its level rises (a flapping source must not repeat it).
+					const last = p2Last[f.key];
+					if (prio === 2 && last && t - last.at < P2_KEY_MS && RANK[last.level] >= RANK[f.level]) { /* already told */ }
+					else { if (prio === 2) p2Last[f.key] = { at: t, level: f.level }; push(prio, text); }
+				}
 				if (!/^(iml|iel):/.test(f.key)) next[f.key] = was && RANK[was] > RANK[f.level] ? was : f.level;
 			}
+			// A finding whose source cannot be read this tick is not "gone": its entry is carried (no re-push when the source
+			// answers again) until a tick in which that source reads fine and the finding is absent.
+			const staleSrc = (k: string): boolean => {
+				if (k.startsWith("temp:ctrl") || k.startsWith("sensor-offline:")) return stale.some((x) => ["ilo", "thermal", "dom0"].includes(x));
+				if (k.startsWith("temp:") || k.startsWith("fan:")) return stale.some((x) => ["ilo", "thermal"].includes(x));
+				if (k === "health") return stale.some((x) => ["ilo", "system"].includes(x));
+				if (k.startsWith("psu:")) return stale.some((x) => ["ilo", "power"].includes(x));
+				if (/^(ctrl:|array:|disk:)/.test(k)) return stale.includes("dom0");
+				return false;
+			};
+			for (const [k, lv] of Object.entries(S.active)) if (!(k in next) && !findings.some((f) => f.key === k) && staleSrc(k)) next[k] = lv;
 			S.active = next;
 
 			// While the controller is warm (or the iLO cannot be read), re-read ssacli every tick: its temperature counts
@@ -714,11 +741,9 @@ export function createHardware(d: HardwareDeps) {
 					S.a1Closed = true;
 					logmd(`overheat episode of ${S.st.a1!.at} closed: no temperature alert for ${A1_EPISODE_COOL_MS / MIN} min. The guests it stopped stay down (the owner starts them); a new overheat starts a new episode.`);
 				}
-				// "Guests down" without a VM list: only when THIS episode's shutdown run has finished. An old a1 record never
-				// stands in for a list (it could press the power button with guests running).
-				// Controller ruling 7: a run that ended with a failed guest (a1Failed not "") never makes the guests "down".
-				const runDone = a1Open() && S.st.a1!.phase !== "shutting" && S.a1LastRun !== null && Date.parse(S.a1LastRun) >= Date.parse(S.st.a1!.at) && S.a1Failed === "";
-				const guestsDown = vmsNow ? guestsAreDown(vmsNow) : runDone;
+				// "Guests down" needs THIS tick's VM list with every VM but XO halted. No list (XO unreachable, or its list empty) is
+				// "not down", never an old record standing in: the power button is never pressed on an unproven state.
+				const guestsDown = vmsNow ? guestsAreDown(vmsNow) : false;
 				// decideOverheat sees a1 only while its episode is open (A1b's "A1 ran" guard).
 				const oh = decideOverheat(findings, a1Open() ? S.st : { ...S.st, a1: null }, cfg, lock, guestsDown, pctLow);
 				const cause = findings.find((f) => f.key.startsWith("temp:") && f.level === "critical")?.text ?? `${Math.round(pctLow * 100)} % of a critical limit`;
@@ -728,12 +753,24 @@ export function createHardware(d: HardwareDeps) {
 				// rule from the next readings.
 				const critical = findings.some((f) => f.key.startsWith("temp:") && f.level === "critical");
 				const reopen = critical && !a1Open() && vmsNow !== null && guestsAreDown(vmsNow);
-				if (reopen && cfg.overheat === "act") {
+				const xoMissing = xoUuid === "";
+				if (xoMissing) once("xo:uuid-missing", () => { push(1, "SITE_XO_UUID is not set: the monitor's overheat actions are disabled (it cannot tell which VM is XO). Set it in site.conf and restart the broker."); logmd("SITE_XO_UUID is not set: overheat actions (A1, A1b) refuse to act; observe-mode records and A2 are unaffected."); });
+				if (xoMissing && cfg.overheat === "act" && (oh !== "none" || reopen)) {
+					once("oh:no-xo-uuid", () => { push(2, `Overheat (${cause}): NOT acting, SITE_XO_UUID is not set so XO cannot be told from the guests. Check the host now.`); logmd(`overheat (${cause}) but SITE_XO_UUID is not set: no shutdown, no power button.`); });
+				} else if (reopen && cfg.overheat === "act") {
 					if (lock?.kind === "maintenance") once("oh:maint", () => { push(2, `Overheat during maintenance: not acting (${cause}). Check the host now.`); logmd(`overheat during a maintenance lock (${lock?.holder ?? "?"}): not acting (${cause}).`); });
 					else startA1(vmsNow!, cause, lock?.holder);
 				} else {
-				if (oh === "none") clearMarks("wa:overheat:");
-				if (oh === "none") clearMarks("oh:");
+				// The power button is due (A1 ran, the readings say so) but there is no fresh VM list to prove the guests down.
+				if (cfg.overheat === "act" && !vmsNow && !xoMissing && a1Open() && S.st.a1!.phase !== "powerbutton" && pctLow >= cfg.pct.powerbutton / 100) {
+					once(`a1bu:${S.st.a1!.at}`, () => { push(2, `Overheat at ${Math.round(pctLow * 100)} % of a critical limit: the power button would be pressed now, but XO's VM list cannot be read, so the guests cannot be proven down. Check the host now.`); logmd("A1b due but no fresh VM list: the power button is not pressed (guests not proven down)."); });
+				}
+				// An unreadable thermal or dom0 read says nothing about the heat: the would-act marks and notices stay (a flapping iLO
+				// must not repeat them every other tick).
+				const heatReadable = !!thermal && slow.dom0Ok !== false;
+				if (oh === "none" && heatReadable) clearMarks("wa:overheat:");
+				if (oh === "none" && heatReadable) clearMarks("oh:");
+				else if (oh === "none") { /* source stale: keep the marks */ }
 				else if (cfg.overheat === "observe") wouldAct("overheat", oh, oh === "shutdown" ? `shut down the guests (${cause})` : oh === "powerbutton" ? "press the power button" : `refuse: maintenance lock (${cause})`);
 				else if (oh === "refuse-maintenance") once("oh:maint", () => { push(2, `Overheat during maintenance: not acting (${cause}). Check the host now.`); logmd(`overheat during a maintenance lock (${lock?.holder ?? "?"}): not acting (${cause}).`); });
 				else if (oh === "shutdown") {
@@ -790,7 +827,7 @@ export function createHardware(d: HardwareDeps) {
 			readings: S.readings, findings: shown, baseline: S.base, a1: S.st.a1, a2: S.st.a2, lastResetAt: S.st.lastResetAt, breaker: S.st.breaker,
 			silentSince: S.st.silentSince, wouldAct: S.st.wouldAct.slice(-20),
 			stale: (S.readings?.stale ?? []).filter((s) => !pending.includes(s)), pending, stale_why: tickWhy,
-			vm_names: vmNames, a2_starts: S.a2x, last_tick: S.lastTickAt, last_complete_tick: lastCompleteTick, last_slow: slow.at, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
+			vm_names: vmNames, xo_uuid_missing: xoUuid === "", overheat_actions_disabled: xoUuid === "" ? "SITE_XO_UUID is not set: A1 and A1b refuse to act" : null, a2_starts: S.a2x, last_tick: S.lastTickAt, last_complete_tick: lastCompleteTick, last_slow: slow.at, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
 		};
 	}
 

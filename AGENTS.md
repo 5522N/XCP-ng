@@ -69,6 +69,9 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
   owner may, by hand. Owner hand work on firmware, BIOS or the array runs under `with-ops-lock.sh --maintenance`, which
   makes the monitor refuse to act while it is held. A maintenance lock lasts only while its holder process runs, so for hand
   work hold it with a command that outlasts the work, e.g. `with-ops-lock.sh --maintenance "<what>" -- sleep 3h`.
+- The hardware monitor identifies the XO VM by `SITE_XO_UUID` in site.conf alone (never by address). Without it the monitor runs
+  but its overheat actions refuse to act and say why. "Guests down" (the power button's precondition) needs a fresh VM list
+  with every VM but XO halted; with no list nothing is proven and the button is not pressed.
 - Never touch the host's management network, the Xen Orchestra VM's network, or the SD card's storage repository.
 - Test the effect itself (a new boot id, the probe port, the guest's own journal), not an API's reply.
 

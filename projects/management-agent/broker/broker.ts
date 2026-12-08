@@ -314,7 +314,10 @@ export function scrub(text: string, known: Known[] = KNOWN, opt: { head?: boolea
 
 // ---------------------------------------------------------------------------------------------------
 // Operation lock: one directory, created atomically with mkdir; owner.json says who holds it.
-// A lock whose holder process is gone, or older than 6 h, is stale and may be taken over.
+// A lock whose holder process is gone, or older than 6 h, is stale and may be taken over. EXCEPT a lock of kind "maintenance"
+// (with-ops-lock.sh --maintenance) whose holder is alive: it lasts as long as the holder runs, however old, so the owner's hand
+// work (firmware, the array) is never taken over or read as "no lock" by the hardware monitor after 6 h. with-ops-lock.sh's
+// ops_lock_stale follows the same rule: change both together.
 // The monthly patch run's own lock (patch.lock) counts as "held" too, so nothing else starts then; but only while
 // that run is alive (patch-lock.ts): a killed run's leftover directory no longer blocks anything.
 // ---------------------------------------------------------------------------------------------------
@@ -347,13 +350,14 @@ function lockJudge(dir: string, patchLock: string, ps: () => string | null): Loc
 		if (o && typeof o === "object" && Number.isInteger(o.pid) && o.pid > 0) info = o;
 	} catch {}
 	const age = Date.now() - st.mtimeMs;
-	const stale = age > 6 * 3600_000 || (info !== undefined && !alive(info.pid));
+	const keptMaintenance = info !== undefined && info.kind === "maintenance" && alive(info.pid);
+	const stale = (age > 6 * 3600_000 && !keptMaintenance) || (info !== undefined && !alive(info.pid));
 	return { held: !stale || patch_run, info, stale, patch_run, raw, ino: st.ino };
 }
-/** The ops lock as the hardware monitor needs it (phase 12). Not lockJudge's view: that one calls a lock stale after 6 h even
- *  while its holder lives, which is right for taking a lock over but wrong here: an owner who holds
- *  `with-ops-lock.sh --maintenance "<what>" -- sleep 86400` with the host in a firmware ISO must not find the monitor resetting it
- *  after 6 h. So: a record of kind "maintenance" whose pid lives is maintenance WHATEVER its age; a lock directory whose record
+/** The ops lock as the hardware monitor needs it (phase 12). lockJudge itself keeps a maintenance lock with a live holder past
+ *  6 h (wave 2: an owner who holds `with-ops-lock.sh --maintenance "<what>" -- sleep 86400` with the host in a firmware ISO must
+ *  not find the monitor resetting it after 6 h); this view adds the unreadable case. So: a record of kind "maintenance" whose
+ *  pid lives is maintenance WHATEVER its age; a lock directory whose record
  *  cannot be read (unreadable, no valid pid) is maintenance too, marked `unreadable` so that A1's clean shutdown still goes ahead
  *  (decideOverheat) while A1b and A2 hold back; anything else falls back to lockStatus (a job lock: kind absent). */
 export function hardwareLock(dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList): { kind?: string; holder?: string; unreadable?: boolean } | null {
@@ -1489,7 +1493,7 @@ function hardwareDeps() {
 	const hwRead = join(PROJECT, "host", "hw-read.sh");
 	const uuidOk = (u: string) => /^[0-9a-f-]{36}$/.test(u);
 	return {
-		stateDir: STATE_DIR, xoVmIp: SITE.xo,
+		stateDir: STATE_DIR, xoVmUuid: SITE.xoUuid || null,
 		// Reads as the read-only monitor account; the three reset actions as Administrator (ILO_ADMIN_PASSWORD). Until the
 		// monitor account exists (Keychain items ILO_MONITOR_USER / ILO_MONITOR_PASSWORD), cred() gives null and every read
 		// is "auth" stale: there is deliberately no fallback to the administrator account for routine reads.
@@ -1498,8 +1502,8 @@ function hardwareDeps() {
 			const [user, pass] = await Promise.all([secretGet("ILO_MONITOR_USER"), secretGet("ILO_MONITOR_PASSWORD")]);
 			return user && pass ? { user, pass } : null;
 		} }),
-		// hw-read.sh travels on stdin (nothing installed on dom0). Its worst case is ~80 s (every ssacli call under
-		// `timeout 20`), so the limit is 120 s. A failed or cut-off ssh is an error (stale dom0), never partial readings.
+		// hw-read.sh travels on stdin (nothing installed on dom0). Its worst case is ~100 s (four calls, each under
+		// `timeout -k 5 20`: up to 25 s apiece), so the limit is 120 s. A failed or cut-off ssh is an error (stale dom0), never partial readings.
 		dom0Read: async () => {
 			const r = await run("/usr/bin/ssh", SSH_DOM0, { input: readFileSync(hwRead, "utf8"), timeoutMs: 120_000, maxBuffer: 4 * 1024 * 1024 });
 			if (r.code !== 0 || r.incomplete) throw new Error(`dom0 read failed (exit ${r.code}${r.incomplete ? `, ${r.incomplete}` : ""})`);
@@ -1559,13 +1563,17 @@ function hardwareDeps() {
 			try { const j = JSON.parse(readFileSync(join(STATE_DIR, "autopilot.json"), "utf8")); return typeof j?.enabled === "boolean" ? j.enabled : null; } catch { return null; }
 		},
 		// Back on after A2's clean finish (the autopilot re-reads its switch every cycle): the other keys stay, the "off by" notes go.
-		autopilotOn: async (_why: string) => {
+		// Returns false (and changes nothing) unless the switch still carries the hardware monitor's own off_by note: if the owner
+		// (autopilot-ctl.sh rewrites the file without it) or anyone else changed it meanwhile, their setting stands.
+		autopilotOn: async (_why: string): Promise<boolean> => {
 			const f = join(STATE_DIR, "autopilot.json");
 			let cur: Record<string, unknown> = {};
-			try { const j = JSON.parse(readFileSync(f, "utf8")); if (j && typeof j === "object" && !Array.isArray(j)) cur = j; } catch {}
+			try { const j = JSON.parse(readFileSync(f, "utf8")); if (j && typeof j === "object" && !Array.isArray(j)) cur = j; } catch { return false; }
+			if (cur.off_by !== "hardware monitor") return false;
 			delete cur.off_by; delete cur.off_at; delete cur.off_why;
 			const tmp = `${f}.tmp-${process.pid}`;
 			try { writeFileSync(tmp, JSON.stringify({ ...cur, enabled: true }, null, 1), { mode: 0o600 }); renameSync(tmp, f); } catch (e) { try { unlinkSync(tmp); } catch {} throw e; }
+			return true;
 		},
 		// Run fresh (not health()'s 60 s cache and planted test failure): exit 0 and a complete run is a pass.
 		health: async () => {
@@ -2261,12 +2269,13 @@ async function selftest(): Promise<number> {
 		const aged = (h: number) => { const t = new Date(Date.now() - h * 3600_000); utimesSync(hd, t, t); };
 		const gone = spawnSync("/usr/bin/true").pid as number; // a pid that has just ended
 		wr(rec({ kind: "maintenance" })); aged(8);
-		check("hardware lock: lockStatus (the takeover rule) still calls an 8 h old lock stale", lockStatus(hd, pl, () => "").stale === true && !lockStatus(hd, pl, () => "").held);
+		check("hardware lock: lockStatus (the takeover rule, shared with with-ops-lock.sh) keeps an 8 h old maintenance lock with a live holder", lockStatus(hd, pl, () => "").stale === false && lockStatus(hd, pl, () => "").held === true);
+		check("hardware lock: ... and a takeover judgement never calls it stale", lockJudge(hd, pl, () => "").stale === false);
 		check("hardware lock: a maintenance lock whose holder lives is maintenance whatever its age (8 h)", hardwareLock(hd, pl, () => "")?.kind === "maintenance" && hardwareLock(hd, pl, () => "")?.unreadable !== true);
 		wr(rec({ kind: "maintenance" }, gone));
 		check("hardware lock: a maintenance record whose holder is gone is no lock", hardwareLock(hd, pl, () => "") === null);
 		wr(rec({})); aged(8);
-		check("hardware lock: an old ordinary job lock is stale and does not count (the 6 h rule stays for job locks)", hardwareLock(hd, pl, () => "") === null);
+		check("hardware lock: an old ordinary job lock is stale and does not count (the 6 h rule stays for job locks)", hardwareLock(hd, pl, () => "") === null && lockStatus(hd, pl, () => "").stale === true);
 		aged(0.1);
 		check("hardware lock: a fresh ordinary job lock is reported without a kind", hardwareLock(hd, pl, () => "")?.kind === undefined && hardwareLock(hd, pl, () => "")?.holder === "owner:1");
 		wr("{ half a record");
@@ -2285,6 +2294,19 @@ async function selftest(): Promise<number> {
 		const run = (args: string[]) => spawnSync("/bin/zsh", [wol, ...args, "--", "/bin/cat", join(sdir, "ops.lock", "owner.json")], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 30_000 });
 		const mr = run(["--vm", "x", "--maintenance", "t4 test"]);
 		let mo: any = null; try { mo = JSON.parse(mr.stdout.slice(mr.stdout.indexOf("{"))); } catch {}
+		// Wave 2 (E): the zsh side of the same rule. A maintenance lock whose holder lives (this process) and is 8 h old is HELD
+		// (exit 75, nothing run); the same age without the kind is stale and taken over.
+		{
+			const lk = join(sdir, "ops.lock");
+			const seed = (extra: object) => { rmSync(lk, { recursive: true, force: true }); mkdirSync(lk); writeFileSync(join(lk, "owner.json"), JSON.stringify({ holder: "owner:1", op: "fw", pid: process.pid, since: "2026-12-08T10:00:00.000Z", ...extra })); const t = new Date(Date.now() - 8 * 3600_000); utimesSync(lk, t, t); };
+			seed({ kind: "maintenance" });
+			const mh = spawnSync("/bin/zsh", [wol, "t5 try", "--", "/usr/bin/true"], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 30_000 });
+			check("lock: with-ops-lock.sh keeps an 8 h old maintenance lock with a live holder (exit 75, nothing run)", mh.status === 75 && /held by/.test(mh.stdout) && existsSync(lk), `${mh.status} ${mh.stdout.slice(0, 120)}`);
+			seed({});
+			const jh = spawnSync("/bin/zsh", [wol, "t5 try", "--", "/usr/bin/true"], { env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 30_000 });
+			check("lock: ... while an 8 h old ordinary lock is stale and taken over", jh.status === 0 && /taking over a stale lock/.test(jh.stdout), `${jh.status} ${jh.stdout.slice(0, 120)}`);
+			rmSync(lk, { recursive: true, force: true });
+		}
 		check("lock: with-ops-lock.sh --maintenance writes kind maintenance (and the vms) into owner.json during the run", mr.status === 0 && mo?.kind === "maintenance" && JSON.stringify(mo?.vms) === '["x"]' && mo?.op === "t4 test", `${mr.status} ${mr.stdout.slice(0, 200)} ${mr.stderr.slice(0, 200)}`);
 		const pr = run(["t4 plain"]);
 		let po: any = null; try { po = JSON.parse(pr.stdout.slice(pr.stdout.indexOf("{"))); } catch {}

@@ -54,7 +54,8 @@
     SITE_WINDOWS_GUEST s SITE_HOST_NAME s)
   # Optional keys: checked only when present (render-site-template.sh fails if a template needs a missing one).
   # SITE_OWNER_USER (phase 10): the owner's own account on every non-sandbox VM (u = a Linux user name).
-  local -A optional=(SITE_WORKSTATION a SITE_HOST_MAC m SITE_OWNER_USER u)
+  # SITE_XO_UUID (phase 12): the xo VM's XAPI uuid (x = a lower-case uuid); the hardware monitor identifies XO by it alone.
+  local -A optional=(SITE_WORKSTATION a SITE_HOST_MAC m SITE_OWNER_USER u SITE_XO_UUID x)
   local o='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])' re shape
   for k in ${(k)want} ${(k)optional}; do
     v=${(P)k-}
@@ -67,6 +68,7 @@
       p2) re="^$o\\.$o\$" ;;
       m)  re='^[0-9a-f]{2}(:[0-9a-f]{2}){5}$' ;;
       u)  re='^[a-z_][a-z0-9_-]{0,31}$' ;;
+      x)  re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' ;;
       *)  re='.' ;;
     esac
     if [[ ! $v =~ $re ]]; then print -u2 "site.sh: $k in $f is not a valid value: $v"; return 1; fi

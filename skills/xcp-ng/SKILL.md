@@ -320,9 +320,12 @@ and pushes "WOULD have acted". Only the owner switches a scope to act, after rea
 - **Hung host** (A2): dom0, XAPI, XO and the probes silent for 15 minutes while the iLO says the host is on, no reset
   in 24 hours: NMI, then ForceRestart, then it starts the recorded guests one at a time gated on temperature. If the
   host hangs again within 24 hours the breaker trips and only the owner resets it.
+- **XO identity:** the monitor knows the XO VM only by `SITE_XO_UUID` in site.conf (xe vm-list name-label=xo params=uuid). Without
+  it the overheat actions refuse to act (status `xo_uuid_missing`, one push). Guests count as down only on a fresh VM list with
+  every VM but XO halted; if XO itself is down there is no list, so the power button never fires on that evidence.
 - **The maintenance lock:** owner hand work on firmware, BIOS or the array runs under
   `with-ops-lock.sh --maintenance "<what>" -- <command>`; while it is held the monitor refuses to act and pushes instead.
-  The lock lasts only while its holder process runs, so for hand work hold it with a command that outlasts the work, e.g.
+  The lock lasts only while its holder process runs (however long, past 6 h too), so for hand work hold it with a command that outlasts the work, e.g.
   `with-ops-lock.sh --maintenance "<what>" -- sleep 3h`. No coding agent, Claude session or model issues the three iLO power
   actions (`PushPowerButton`, NMI, `ForceRestart`); the owner may, by hand.
 - **Controls** (Mac only, `zsh $P/scripts/hardware-ctl.sh ...`): `status` | `on` | `off` | `mode <overheat|hung>

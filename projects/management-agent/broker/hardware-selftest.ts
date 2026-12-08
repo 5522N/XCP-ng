@@ -423,7 +423,7 @@ async function hardwareLoopSelftest(check: Check) {
 			shutdowns: [] as string[], starts: [] as string[], autopilotOff: 0, changes: [] as string[], health: 0, healthPass: true,
 			pushes: [] as { prio: number; title: string; text: string; unlimited: boolean }[], logs: [] as string[], notes: [] as string[],
 			// apEnabled: the autopilot's switch as the fake keeps it (autopilotOff clears it, autopilotOn sets it); apOn counts the switch-ons.
-			apEnabled: true as boolean | null, apOn: 0,
+			apEnabled: true as boolean | null, apOn: 0, apTouched: false, xoUuid: "u-xo" as string | null, vmsFail: false,
 			lockVal: null as { kind?: string; holder?: string; unreadable?: boolean } | null, lockThrows: false, imlTail: [] as LogEntry[],
 			refuse: [] as string[], hangUp: [] as string[],
 		};
@@ -431,7 +431,7 @@ async function hardwareLoopSelftest(check: Check) {
 	const stateOf = (dir: string) => { try { return JSON.parse(readFileSync(join(dir, "hardware-state.json"), "utf8")); } catch { return null; } };
 	const mk = (e: Env) => {
 		const d: HardwareDeps = {
-			stateDir: e.dir, xoVmIp: XO, now: () => e.t,
+			stateDir: e.dir, xoVmUuid: e.xoUuid, now: () => e.t,
 			ilo: {
 				get: async (rel: string) => {
 					if (e.iloFail) throw e.iloFail;
@@ -446,7 +446,7 @@ async function hardwareLoopSelftest(check: Check) {
 			} as any,
 			dom0Read: async () => { if ((e as any).slowDom0) return (e as any).slowDom0(); e.dom0Calls++; if (e.dom0Fail) throw new Error("ssh: timed out"); return e.dom0; },
 			probes: async () => ({ ...e.probes }),
-			vms: async () => e.vms.map((v) => ({ ...v })),
+			vms: async () => { if (e.vmsFail) throw new Error("XO VM list: no answer"); return e.vms.map((v) => ({ ...v })); },
 			keepNames: () => e.keep,
 			shutdown: async (uuid: string) => {
 				e.shutdowns.push(uuid);
@@ -457,7 +457,8 @@ async function hardwareLoopSelftest(check: Check) {
 			startVm: async (uuid: string) => { e.starts.push(uuid); const v = e.vms.find((x) => x.uuid === uuid); if (v) v.running = true; return true; },
 			autopilotOff: async () => { e.autopilotOff++; e.apEnabled = false; },
 			autopilotEnabled: () => e.apEnabled,
-			autopilotOn: async () => { e.apOn++; e.apEnabled = true; },
+			// apTouched: someone else changed the switch meanwhile (the broker's autopilotOn then switches nothing on and says false).
+			autopilotOn: async () => { if (e.apTouched) return false; e.apOn++; e.apEnabled = true; return true; },
 			health: async () => { e.health++; return { pass: e.healthPass, line: e.healthPass ? "11 PASS" : "FAIL dom0 storage" }; },
 			lock: () => { if (e.lockThrows) throw new Error("lock unreadable"); return e.lockVal; },
 			push: async (prio, title, t, o) => { e.pushes.push({ prio, title, text: t, unlimited: o?.unlimited === true }); },
@@ -521,14 +522,13 @@ async function hardwareLoopSelftest(check: Check) {
 			check("loop observe: observedTicks counts per scope", s.scopes.overheat.mode === "observe" && s.scopes.overheat.observedTicks >= 5 && s.scopes.hung.observedTicks >= 5, JSON.stringify(s.scopes));
 			check("loop observe: a1 stays null", s.a1 === null);
 		}
-		// ---- the XO VM cannot be identified by its address: VMs with no address are left running ----
+		// ---- XO is identified by its uuid only: a VM with no address, or one carrying XO's address, is an ordinary guest ----
 		{
 			const e = newEnv({ overheat: "act" });
-			e.vms = e.vms.filter((v) => v.uuid !== "u-xo").concat([{ uuid: "u-noip", name: "noaddr", ip: null, running: true, tags: [] }]);
+			e.vms = e.vms.filter((v) => v.uuid !== "u-xo").concat([{ uuid: "u-xo", name: "orch", ip: null, running: true, tags: [] }, { uuid: "u-noip", name: "noaddr", ip: null, running: true, tags: [] }]);
 			const h = mk(e);
 			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
-			check("loop A1: no VM has the XO address -> a VM without an address is NOT shut down, and the push says so",
-				!e.shutdowns.includes("u-noip") && e.shutdowns.length === 4 && e.pushes.some((p) => /address/i.test(p.text)), JSON.stringify([e.shutdowns, e.pushes.map((p) => p.text)]));
+			check("loop A1: XO (by uuid, reporting no address) is not shut down; a running guest without an address IS", !e.shutdowns.includes("u-xo") && e.shutdowns.includes("u-noip") && e.shutdowns.length === 5, JSON.stringify(e.shutdowns));
 		}
 		// ---- a replayed ssacli sample is not a second reading ----
 		{
@@ -965,37 +965,94 @@ async function hardwareLoopSelftest(check: Check) {
 			e.lockThrows = true; await step(e, h, 10);
 			check("loop A2: a lock dependency that throws counts as maintenance: no reset, one 'during maintenance' push", e.resets.length === 0 && pushed(e, 2, /during maintenance/) === 1, JSON.stringify({ r: e.resets.length, p: e.pushes.map((p) => p.text) }));
 		}
-		// Item 2: the XO VM is remembered by uuid; guests without an address never make "guests down"
+		// Wave 2 (A-C): XO by SITE_XO_UUID only; "guests down" needs a fresh list with every VM but XO halted
 		{
-			const e = newEnv({ overheat: "act" }); const h = mk(e);
-			await h.slowTick(); await step(e, h);
-			check("loop XO: the XO VM's uuid is remembered in the state once it is identified by address", stateOf(e.dir)?.xoUuid === "u-xo", String(stateOf(e.dir)?.xoUuid));
-			e.vms.find((v) => v.uuid === "u-xo")!.ip = "192.0.2.99"; // XO now reports another address
-			setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
-			check("loop A1: XO reporting a different address is still never a shutdown target (identified by uuid)", !e.shutdowns.includes("u-xo") && e.shutdowns.length === 4, JSON.stringify(e.shutdowns));
-			const e2 = newEnv({ overheat: "act" }); const h2 = mk(e2);
-			await h2.slowTick(); await step(e2, h2);
-			const h3 = mk(e2); // the broker restarts, and XO reports no address at all
-			e2.vms.find((v) => v.uuid === "u-xo")!.ip = null;
-			await h3.slowTick(); await step(e2, h3); setSlot(e2, 81); await step(e2, h3); setSlot(e2, 82); await step(e2, h3);
-			check("loop A1: after a restart XO with no address is still known by its remembered uuid (not shut down, the others are)", !e2.shutdowns.includes("u-xo") && e2.shutdowns.length === 4, JSON.stringify(e2.shutdowns));
-		}
-		{
-			// XO never identified; two running guests without an address (one of them could be XO): the guests are not "down".
+			// probe A: XO reports no address, a Windows guest reports none either; the VM list becomes unreadable after A1 ran.
 			const e = newEnv({ overheat: "act" });
-			e.vms = [{ uuid: "u-n1", name: "noaddr-1", ip: null, running: true, tags: [] }, { uuid: "u-n2", name: "noaddr-2", ip: null, running: true, tags: [] }, { uuid: "u-off", name: "off-a", ip: "192.0.2.30", running: false, tags: [] }] as Vm[];
+			e.vms = [{ uuid: "u-xo", name: "orch", ip: null, running: true, tags: [] }, { uuid: "u-win", name: "win-a", ip: null, running: true, tags: [] }, { uuid: "u-lab", name: "lab-a", ip: "192.0.2.21", running: true, tags: [] }];
 			const h = mk(e);
-			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 2); setSlot(e, 96); await step(e, h, 4);
-			check("loop A1: two running VMs without an address and XO unidentified: nothing is shut down, no 'already down' push, no power button",
-				e.shutdowns.length === 0 && e.resets.length === 0 && pushed(e, 2, /already down/) === 0 && e.pushes.some((p) => p.prio === 2 && /address/i.test(p.text)), JSON.stringify({ s: e.shutdowns, r: e.resets, p: e.pushes.map((p) => p.text) }));
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 2);
+			check("loop A1: XO and a Windows guest both without an address: the guests (both) are shut down, XO is not", e.shutdowns.join() === "u-win,u-lab" || (e.shutdowns.length === 2 && !e.shutdowns.includes("u-xo")), JSON.stringify(e.shutdowns));
+			e.vmsFail = true; setSlot(e, 96); await step(e, h, 4);
+			check("loop A1b: the VM list unreadable (no proof the guests are down): the power button is NOT pressed, one emergency 'cannot be proven' push",
+				e.resets.length === 0 && pushed(e, 2, /cannot be proven down/) === 1, JSON.stringify({ r: e.resets.map((r) => r.type), p: e.pushes.map((p) => p.text).slice(-3) }));
+			e.vmsFail = false; await step(e, h, 2);
+			check("loop A1b: the list readable again with every guest halted: the button follows", e.resets.map((r) => r.type).join() === "PushPowerButton", JSON.stringify(e.resets.map((r) => r.type)));
 		}
 		{
-			// XO identified; a running guest with no address is a target (it is not XO) and keeps the guests from being "down".
+			// A1b never presses while any non-XO VM is running, whatever its address (a guest that refused to stop).
+			const e = newEnv({ overheat: "act" }); e.refuse = ["u-lab"];
+			e.vms.find((v) => v.uuid === "u-lab")!.ip = null;
+			const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h); setSlot(e, 96); await step(e, h, 4);
+			check("loop A1b: a running guest without an address keeps the guests 'not down': no power button", e.resets.length === 0, JSON.stringify(e.resets.map((r) => r.type)));
+		}
+		{
+			// probe C/D: XO's uuid is the only identity. A second VM carrying XO's ADDRESS is an ordinary guest; XO halted is no target.
 			const e = newEnv({ overheat: "act" });
-			e.vms.push({ uuid: "u-noip", name: "noaddr", ip: null, running: true, tags: [] });
+			e.vms.push({ uuid: "u-xo2", name: "orch-new", ip: XO, running: true, tags: [] });
 			const h = mk(e);
 			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
-			check("loop A1: with XO identified a running guest that reports no address IS shut down", e.shutdowns.includes("u-noip") && !e.shutdowns.includes("u-xo") && e.shutdowns.length === 5, JSON.stringify(e.shutdowns));
+			check("loop A1: a second VM carrying XO's address is shut down (only SITE_XO_UUID is XO), XO itself is not", e.shutdowns.includes("u-xo2") && !e.shutdowns.includes("u-xo") && e.shutdowns.length === 5, JSON.stringify(e.shutdowns));
+			const e2 = newEnv({ overheat: "act" });
+			const x = e2.vms.find((v) => v.uuid === "u-xo")!; x.running = false; x.ip = null;
+			e2.vms.push({ uuid: "u-xo2", name: "orch-new", ip: XO, running: true, tags: [] });
+			const h2 = mk(e2);
+			await h2.slowTick(); await step(e2, h2); setSlot(e2, 81); await step(e2, h2); setSlot(e2, 82); await step(e2, h2);
+			check("loop A1: XO halted: its record is no target, and the VM that took its address is shut down like any guest", !e2.shutdowns.includes("u-xo") && e2.shutdowns.includes("u-xo2"), JSON.stringify(e2.shutdowns));
+		}
+		{
+			// first start, XO reports an address that matches nothing configured: still known by its uuid
+			const e = newEnv({ overheat: "act" }); e.vms.find((v) => v.uuid === "u-xo")!.ip = "192.0.2.99";
+			const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h); setSlot(e, 96); await step(e, h, 3);
+			check("loop A1/A1b: XO reporting an unexpected address on a first start is never shut down; the button follows once the rest are halted", !e.shutdowns.includes("u-xo") && e.shutdowns.length === 4 && e.resets.map((r) => r.type).join() === "PushPowerButton", JSON.stringify({ s: e.shutdowns, r: e.resets.map((r) => r.type) }));
+		}
+		{
+			// no SITE_XO_UUID: the monitor runs, the overheat action refuses and says so (status and one push); observe still records
+			const e = newEnv({ overheat: "act" }); e.xoUuid = null; const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 3); setSlot(e, 96); await step(e, h, 3);
+			const s: any = h.status();
+			check("loop: without SITE_XO_UUID nothing is shut down and no button pressed; status says why; one push each for the notice and the refusal",
+				e.shutdowns.length === 0 && e.resets.length === 0 && s.xo_uuid_missing === true && /SITE_XO_UUID/.test(String(s.overheat_actions_disabled)) && pushed(e, 1, /SITE_XO_UUID is not set/) === 1 && pushed(e, 2, /NOT acting, SITE_XO_UUID/) === 1, JSON.stringify({ s: e.shutdowns, p: e.pushes.map((p) => p.text) }));
+			const eo = newEnv({ overheat: "observe" }); eo.xoUuid = null; const ho = mk(eo);
+			await ho.slowTick(); await step(eo, ho); setSlot(eo, 81); await step(eo, ho); setSlot(eo, 82); await step(eo, ho, 2);
+			check("loop: without SITE_XO_UUID observe mode still records its would-act", (ho.status() as any).wouldAct.length === 1);
+		}
+		// Wave 2 (D): a flapping iLO must not repeat emergencies or would-act records
+		{
+			const e = newEnv({ overheat: "observe" });
+			e.vms = [{ uuid: "u-xo", name: "orch", ip: XO, running: true, tags: [] }, { uuid: "u-lab", name: "lab-a", ip: "192.0.2.21", running: true, tags: [] }];
+			const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			for (const t of e.thermal.Temperatures) if (t.Name === "02-CPU 1") t.CurrentReading = 64; // 91 % of 70 C: critical
+			await step(e, h, 2);
+			for (let i = 0; i < 20; i++) { e.iloFail = i % 2 === 0 ? new IloError("timeout", "slow") : null; await step(e, h); }
+			check("loop: a CPU sensor critical with the iLO failing every other tick for 10 min gives exactly ONE emergency push", e.pushes.filter((p) => p.prio === 2).length === 1, JSON.stringify(e.pushes.filter((p) => p.prio === 2).map((p) => p.text)));
+			check("loop: ... and one would-act record, one would-act push, one would-act LOG line", (h.status() as any).wouldAct.length === 1 && e.pushes.filter((p) => p.prio === 0).length === 1 && e.logs.filter((l) => /would act/.test(l)).length === 1, JSON.stringify({ w: (h.status() as any).wouldAct.length, p0: e.pushes.filter((p) => p.prio === 0).length, l: e.logs.filter((l) => /would act/.test(l)).length }));
+		}
+		// Wave 2 minors
+		{
+			const e = newEnv({ hung: "act" }); e.apTouched = true; const h = mk(e);
+			await toForce(e, h); for (const v of e.vms) v.running = v.uuid === "u-xo"; back(e); await step(e, h, 14);
+			check("loop A2: an autopilot switch changed by someone else meanwhile is NOT switched on again, and no 'on again' push", (h.status() as any).a2?.phase === "done" && e.apOn === 0 && pushed(e, 2, /on again/) === 0, JSON.stringify(e.pushes.map((p) => p.text).slice(-2)));
+		}
+		{
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await toForce(e, h); for (const v of e.vms) v.running = v.uuid === "u-xo"; back(e); await step(e, h, 14);
+			check("loop A2: a clean finish logs 'all recorded VMs started', not a failure reason", e.logs.some((l) => /recovery finished \(all recorded VMs started\)/.test(l)) && !e.logs.some((l) => /some VMs failed/.test(l)), JSON.stringify(e.logs.slice(-3)));
+		}
+		{
+			// A2 in 'starting' with the list unreadable: bounded at 30 min, then failed with a push and the autopilot left off
+			const e = newEnv({ hung: "act" }); const h = mk(e);
+			await toForce(e, h); for (const v of e.vms) v.running = v.uuid === "u-xo"; back(e);
+			e.vmsFail = true; await step(e, h, 4);
+			check("loop A2: starting phase reached while the VM list is unreadable (nothing started yet)", (h.status() as any).a2?.phase === "starting" && e.starts.length === 0, String((h.status() as any).a2?.phase));
+			await step(e, h, 50); // 25 min
+			check("loop A2: still waiting after 25 min of an unreadable list", (h.status() as any).a2?.phase === "starting");
+			await step(e, h, 20);
+			const s: any = h.status();
+			check("loop A2: after 30 min of an unreadable list the recovery ends failed, one priority-2 push, the autopilot stays off", s.a2?.phase === "failed" && pushed(e, 2, /VM list has been unreadable/) === 1 && e.apEnabled === false && e.apOn === 0, JSON.stringify({ a2: s.a2?.phase, p: e.pushes.map((p) => p.text).slice(-2) }));
 		}
 		// Item 3: a missing state file after the monitor has run here is a state loss, not a first start
 		{

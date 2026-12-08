@@ -40,6 +40,10 @@ SITE_DOM0=192.0.2.7
 SITE_DOM0_PIN=sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 # The Xen Orchestra VM ("xo").
 SITE_XO=192.0.2.8
+# The xo VM's XAPI uuid (xe vm-list name-label=xo params=uuid). The hardware monitor (phase 12) identifies XO by this and
+# nothing else (never by address): XO is the one VM the overheat shutdown leaves running. Without it the monitor still
+# runs, but its overheat actions refuse to act and say why. The value below is a placeholder.
+SITE_XO_UUID=00000000-0000-4000-8000-000000000008
 # The pin of xo's TLS public key (since 2026-12-02). Only scripts/xo-api.sh reads it, and it REFUSES to call XO
 # without a valid one (the broker's XO reads and actions, host-health.sh and the patch runs all go through it),
 # because each call carries the agent's XO admin token. Form: sha256//<base64 of the SHA-256 of the DER public key>

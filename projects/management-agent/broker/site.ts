@@ -22,6 +22,8 @@ export type Site = {
 	/** the site's DNS domain ("" when SITE_DOMAIN is not set; only the push scrub uses it) */ domain: string;
 	/** the host's out-of-band controller (HPE iLO) */ ilo: string;
 	/** the iLO's pinned TLS public key(s): sha256//<base64>, several joined with ";" (phase 12 iLO client) */ iloPin: string;
+	/** the Xen Orchestra VM's XAPI uuid ("" when SITE_XO_UUID is not set). The hardware monitor identifies XO ONLY by this: it is
+	 *  never shut down by the overheat action, and without it the monitor's overheat actions refuse to act (observe is unaffected). */ xoUuid: string;
 };
 
 const OCTET = "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])";
@@ -31,6 +33,7 @@ const SHAPES: Record<string, RegExp> = {
 	p2: new RegExp(`^${OCTET}\\.${OCTET}$`),
 	s: /./,
 	// A curl --pinnedpubkey value: one or more sha256//<44-char base64 ending "="> joined by ";" (same rule as ilo-pin.sh).
+	uuid: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/,
 	pin: /^sha256\/\/[A-Za-z0-9+/]{43}=(;sha256\/\/[A-Za-z0-9+/]{43}=)*$/,
 };
 // The keys the broker needs, with their shapes (a subset of site.sh's required keys).
@@ -65,7 +68,10 @@ export function siteFrom(kv: Record<string, string>, env: NodeJS.ProcessEnv, whe
 		lanGw: get("SITE_LAN_GW"), sbxPrefix: get("SITE_SBX_PREFIX"), hostName: get("SITE_HOST_NAME"),
 		ilo: get("SITE_ILO"), iloPin: get("SITE_ILO_PIN"),
 		// Optional: absent means no domain to scrub (an old site.conf must still start the broker).
-		domain: (env.SITE_DOMAIN || kv.SITE_DOMAIN || "").trim().toLowerCase() };
+		domain: (env.SITE_DOMAIN || kv.SITE_DOMAIN || "").trim().toLowerCase(),
+		// Optional (an old site.conf must still start the broker), but checked when present: a malformed uuid refuses to start
+		// rather than silently leaving XO unidentified.
+		xoUuid: (() => { const v = (env.SITE_XO_UUID || kv.SITE_XO_UUID || "").trim().toLowerCase(); if (v && !SHAPES.uuid.test(v)) throw new Error(`site.conf: SITE_XO_UUID in ${where} is not a valid uuid: ${v}`); return v; })() };
 }
 
 /** Load and validate the site values the broker uses. `project` is the host project folder (projects/xcpng-migration). */
@@ -92,6 +98,8 @@ export function siteSelftest(check: (name: string, ok: boolean) => void) {
 	check("site.conf: the environment wins over the file", load(good, { SITE_DOM0: "198.51.100.7" }).site?.dom0 === "198.51.100.7");
 	check("site.conf: a missing key is refused", !!load(good.replace(/SITE_XO=.*\n/, "")).err);
 	check("site.conf: a malformed address is refused", !!load(good.replace("192.0.2.7", "192.0.2.700")).err);
+	check("site.conf: SITE_XO_UUID is optional (empty when absent) and read when present", a.site?.xoUuid === "" && load(good + "SITE_XO_UUID=00000000-0000-4000-8000-000000000001\n").site?.xoUuid === "00000000-0000-4000-8000-000000000001");
+	check("site.conf: a malformed SITE_XO_UUID is refused naming it", /SITE_XO_UUID/.test(load(good + "SITE_XO_UUID=not-a-uuid\n").err ?? ""));
 	check("site.conf: a malformed line is refused", !!load("SITE_DOM0 = 192.0.2.4\n").err);
 	check("site.conf: the iLO address is read into ilo", load(good).site?.ilo === "192.0.2.3" && load(good).site?.iloPin === pin);
 	check("site.conf: two joined pins are accepted", load(good.replace(pin, `${pin};${pin}`)).site?.iloPin === `${pin};${pin}`);

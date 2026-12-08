@@ -20,7 +20,10 @@
 # Ctrl-C). The rule, the same as the broker's (broker.ts lockStatus/lockAcquire; keep the two identical):
 #   - a lock WITHOUT a readable owner.json is HELD while the directory is younger than 6 h (its owner is between
 #     mkdir and writing the record, or was killed there), and stale after that;
-#   - a lock WITH an owner record is stale when its pid is no longer alive, or when it is older than 6 h;
+#   - a lock WITH an owner record is stale when its pid is no longer alive, or when it is older than 6 h; EXCEPT a record
+#     of kind "maintenance" (--maintenance) whose holder is alive: that lock lasts as long as its holder runs, however old
+#     (the owner's hand work on firmware or the array may take a day, and the hardware monitor reads the lock as maintenance
+#     for exactly that long: broker.ts lockJudge follows the same rule);
 #   - a stale lock is renamed aside to a unique name, checked to be still the very directory that was judged
 #     (same inode, same owner.json content), removed, and only then made again with mkdir; if another process
 #     took it in between, it is put back (or left aside when the name is taken again) and nothing is run;
@@ -64,7 +67,7 @@ zmodload -F zsh/stat b:zstat                      # zstat +inode: the identity o
 older6h() { [[ -n $(find $1 -maxdepth 0 -mmin +360 2>/dev/null) ]]; }
 # ops_lock_stale <lock dir>: exit 0 = stale (may be taken over), 1 = held. Changes nothing. The rule is in the header.
 ops_lock_stale() {
-  local d=$1 opid
+  local d=$1 opid okind
   # A record counts only when it is JSON with a positive whole-number pid (not a string, a fraction, a boolean or a
   # non-finite number); anything else is "no readable record", exactly as the broker reads it. A whole number written
   # with a zero fraction ("pid": 5.0) IS a record, as for the broker (JSON.parse gives 5, Number.isInteger is true);
@@ -84,6 +87,10 @@ try: os.kill(int(sys.argv[1]), 0)
 except PermissionError: pass
 except (OSError, OverflowError): sys.exit(3)' $opid 2>/dev/null
   (( $? == 3 )) && return 0                                     # only a clear "no such process" is gone
+  # A live holder of a maintenance lock keeps it past 6 h (same rule as the broker's lockJudge). The kind is read the same
+  # way as the pid; any failure to read it leaves "" and so the ordinary 6 h rule.
+  okind=$(/usr/bin/python3 -I -c 'import json,sys; k=json.load(open(sys.argv[1])).get("kind"); print(k if type(k) is str else "")' $d/owner.json 2>/dev/null)
+  [[ $okind == maintenance ]] && return 1
   older6h $d                                                    # alive, but older than 6 h
 }
 if ! mkdir $L 2>/dev/null; then
