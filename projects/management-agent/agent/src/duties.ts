@@ -435,41 +435,63 @@ export const DUTIES: Record<string, Duty> = {
 		// every 30 s and pushes alert/critical findings to the owner's phone itself; this duty only READS GET /v1/hardware and
 		// copies it into the Watch feed (and so into triage). Quiet: no second macOS notification. Items are keyed by the
 		// finding's key (never its text, which carries changing readings), so a finding standing for hours alerts once and its
-		// disappearance is reported as a recovery. alert/critical -> alert; watch -> info; the monitor's own actions (an
-		// overheat shutdown, a hung-host reset), would-acts (observe mode) and a tripped breaker -> info. iLO log lines and
-		// sensor names are host data: every text is clipped here and passes feedText (scrub + one printable line) in the runner.
+		// disappearance is reported as a recovery. alert/critical -> alert (a RISE to critical alerts again; a fall from critical
+		// to alert is quiet); a fall to watch -> one "recovered ... down to watch" item; new watch -> info; a tripped breaker ->
+		// alert (needs the owner), recovered when cleared; the monitor's own actions (overheat shutdown, a hung-host reset) and
+		// would-acts (observe mode) -> info, once each, with the records that exist on the FIRST run seeded silently.
+		// No data (monitor not running, a non-object body, or no tick completed yet): the findings are neither judged nor
+		// cleared; the previous state is carried forward unchanged, so nothing is reported as "recovered" by mistake.
+		// iLO log lines and sensor names are host data: every text is clipped here and passes feedText in the runner.
 		title: "hardware", every: 2 * MIN, quiet: true,
 		async check(prev, d) {
 			const h: any = await brokerGet(d.broker, "hardware");
-			const findings: any[] = Array.isArray(h?.findings) ? h.findings.filter((f: any) => f && typeof f.key === "string") : [];
-			// Keep a stored list of {key, text}: an array, not an object keyed by broker text (no prototype-key surprises).
-			const alerts = findings.filter((f) => f.level === "alert" || f.level === "critical").map((f) => ({ key: clip(f.key, 80), level: String(f.level), text: clip(f.text, 160) }));
-			const watch = findings.filter((f) => f.level === "watch").map((f) => ({ key: clip(f.key, 80), text: clip(f.text, 160) }));
+			const isObj = !!h && typeof h === "object" && !Array.isArray(h);
+			const broken = !isObj ? ["the hardware monitor returned no data"] : h.running === false ? ["the hardware monitor is not running in the broker"] : [];
+			const noTick = isObj && h.running !== false && (h.last_tick === null || h.last_tick === undefined);
+			const brokenEvents = diff(prev?.broken, broken, (n) => n, () => "the hardware monitor runs again in the broker");
 			const prevAlerts: { key: string; level: string; text: string }[] = prev?.alerts ?? [];
 			const prevWatch: string[] = prev?.watch ?? [];
-			const broken = h?.running === false ? ["the hardware monitor is not running in the broker"] : [];
+			if (broken.length || noTick) {
+				return { ok: !broken.length && !prevAlerts.length && !prev?.breaker,
+					summary: broken.length ? `hardware monitor: ${broken[0]}; findings as last seen: ${prevAlerts.length} alert/critical` : "hardware monitor started; waiting for its first completed tick",
+					state: { alerts: prevAlerts, watch: prevWatch, seen: prev?.seen ?? [], broken, breaker: prev?.breaker === true }, events: brokenEvents };
+			}
+			const findings: any[] = Array.isArray(h.findings) ? h.findings.filter((f: any) => f && typeof f.key === "string") : [];
+			// Stored as arrays of {key, ...}, not objects keyed by broker text (no prototype-key surprises).
+			const rank = (l: string) => (l === "critical" ? 2 : 1);
+			const alerts = findings.filter((f) => f.level === "alert" || f.level === "critical").map((f) => ({ key: clip(f.key, 80), level: String(f.level), text: clip(f.text, 160) }));
+			const watch = findings.filter((f) => f.level === "watch").map((f) => ({ key: clip(f.key, 80), text: clip(f.text, 160) }));
+			const droppedToWatch = prevAlerts.filter((p) => !alerts.some((a) => a.key === p.key) && watch.some((w) => w.key === p.key));
 			// Actions are remembered by their own timestamp so each is reported once; the lists are capped.
-			const seen: string[] = prev?.seen ?? [];
 			const acts: { id: string; text: string }[] = [];
-			if (h?.a1?.at) acts.push({ id: `a1:${clip(h.a1.at, 40)}:${clip(h.a1.phase, 20)}`, text: `hardware: overheat action (${clip(h.a1.phase, 20)}), ${Array.isArray(h.a1.stopped) ? h.a1.stopped.length : 0} guest(s) stopped since ${clip(h.a1.at, 30)}` });
-			if (h?.a2?.at) acts.push({ id: `a2:${clip(h.a2.at, 40)}:${clip(h.a2.phase, 20)}`, text: `hardware: hung-host action (${clip(h.a2.phase, 20)}) at ${clip(h.a2.at, 30)}` });
-			if (h?.lastResetAt) acts.push({ id: `reset:${clip(h.lastResetAt, 40)}`, text: `hardware: the monitor reset the host at ${clip(h.lastResetAt, 30)}` });
-			for (const w of Array.isArray(h?.wouldAct) ? h.wouldAct : []) acts.push({ id: `wa:${clip(w?.at, 40)}:${clip(w?.scope, 20)}:${clip(w?.what, 40)}`, text: `hardware (observe): would have acted, ${clip(w?.scope, 20)}: ${clip(w?.what, 60)} at ${clip(w?.at, 30)}` });
-			if (h?.breaker === true) acts.push({ id: "breaker", text: "hardware: the monitor's circuit breaker is tripped; only the owner resets it (hardware-ctl.sh reset)" });
-			const fresh = acts.filter((a) => !seen.includes(a.id));
-			// A cleared breaker is forgotten, so tripping again is reported again.
-			const keepSeen = [...seen.filter((s) => s !== "breaker" || h?.breaker === true), ...fresh.map((a) => a.id)].slice(-200);
+			if (h.a1?.at) acts.push({ id: `a1:${clip(h.a1.at, 40)}:${clip(h.a1.phase, 20)}`, text: `hardware: overheat action (${clip(h.a1.phase, 20)}), ${Array.isArray(h.a1.stopped) ? h.a1.stopped.length : 0} guest(s) stopped since ${clip(h.a1.at, 30)}` });
+			if (h.a2?.at) acts.push({ id: `a2:${clip(h.a2.at, 40)}:${clip(h.a2.phase, 20)}`, text: `hardware: hung-host action (${clip(h.a2.phase, 20)}) at ${clip(h.a2.at, 30)}` });
+			if (h.lastResetAt) {
+				// The broker sets the reset time itself after losing its state file (a guard against a second reset): not a reset.
+				const fromLoss = h.last_reset_from_state_loss && h.last_reset_from_state_loss === h.lastResetAt;
+				acts.push({ id: `reset:${clip(h.lastResetAt, 40)}`, text: fromLoss ? `hardware: after a state loss the monitor set its 24 h reset guard from ${clip(h.lastResetAt, 30)} (no reset happened then)` : `hardware: the monitor reset the host at ${clip(h.lastResetAt, 30)}` });
+			}
+			for (const w of Array.isArray(h.wouldAct) ? h.wouldAct : []) acts.push({ id: `wa:${clip(w?.at, 40)}:${clip(w?.scope, 20)}:${clip(w?.what, 40)}`, text: `hardware (observe): would have acted, ${clip(w?.scope, 20)}: ${clip(w?.what, 60)} at ${clip(w?.at, 30)}` });
+			const seen: string[] = prev?.seen ?? [];
+			// First run (no previous state): the records that exist already are marked seen, not reported.
+			const fresh = prev ? acts.filter((a) => !seen.includes(a.id)) : [];
+			const keepSeen = [...seen, ...acts.filter((a) => !seen.includes(a.id)).map((a) => a.id)].slice(-200);
+			const breaker = h.breaker === true;
 			const events: Event[] = [
 				...alerts.filter((a) => !prevAlerts.some((p) => p.key === a.key)).map((a) => ({ level: "alert" as const, text: `hardware ${a.level} ${a.key}: ${a.text}` })),
-				...prevAlerts.filter((p) => !alerts.some((a) => a.key === p.key)).map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is clear again (was: ${p.text})` })),
-				...watch.filter((w) => !prevWatch.includes(w.key)).map((w) => ({ level: "info" as const, text: `hardware watch ${w.key}: ${w.text}` })),
+				...alerts.filter((a) => prevAlerts.some((p) => p.key === a.key && rank(p.level) < rank(a.level))).map((a) => ({ level: "alert" as const, text: `hardware ${a.key} rose to ${a.level}: ${a.text}` })),
+				...droppedToWatch.map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is down to watch (was ${p.level})` })),
+				...prevAlerts.filter((p) => !alerts.some((a) => a.key === p.key) && !droppedToWatch.includes(p)).map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is clear again (was: ${p.text})` })),
+				...watch.filter((w) => !prevWatch.includes(w.key) && !droppedToWatch.some((p) => p.key === w.key)).map((w) => ({ level: "info" as const, text: `hardware watch ${w.key}: ${w.text}` })),
 				...fresh.map((a) => ({ level: "info" as const, text: a.text })),
-				...diff(prev?.broken, broken, (n) => n, () => "the hardware monitor runs again in the broker"),
+				...(breaker && !prev?.breaker ? [{ level: "alert" as const, text: "hardware: the monitor's circuit breaker is tripped; it will not act until the owner resets it (hardware-ctl.sh reset)" }] : []),
+				...(!breaker && prev?.breaker ? [{ level: "recovered" as const, text: "hardware: the monitor's circuit breaker was reset" }] : []),
+				...brokenEvents,
 			];
-			const sc = h?.scopes ?? {};
-			return { ok: !alerts.length && !broken.length,
-				summary: `hardware monitor ${h?.running === false ? "NOT RUNNING" : h?.enabled === false ? "OFF" : "on"}; overheat ${clip(sc.overheat?.mode, 10) || "?"}, hung ${clip(sc.hung?.mode, 10) || "?"}; findings: ${alerts.length} alert/critical, ${watch.length} watch${h?.breaker === true ? "; BREAKER tripped" : ""}`,
-				state: { alerts, watch: watch.map((w) => w.key), seen: keepSeen, broken }, events };
+			const sc = h.scopes ?? {};
+			return { ok: !alerts.length && !breaker,
+				summary: `hardware monitor ${h.enabled === false ? "OFF" : "on"}; overheat ${clip(sc.overheat?.mode, 10) || "?"}, hung ${clip(sc.hung?.mode, 10) || "?"}; findings: ${alerts.length} alert/critical, ${watch.length} watch${breaker ? "; BREAKER tripped" : ""}`,
+				state: { alerts, watch: watch.map((w) => w.key), seen: keepSeen, broken, breaker }, events };
 		},
 	},
 	inventory: {

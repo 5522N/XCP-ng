@@ -540,5 +540,18 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const mainTs = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
 	check("p12: the triage prompt's tool list names hardware_status", /Investigate with the read-only tools \([^)]*\bhardware_status\b/.test(mainTs));
 }
+// Phase 12 Task 8, fix 7: hardware_status keeps its reply small and clips host error text.
+{
+	const { createSkills: cs13 } = await import("../src/skills.ts");
+	const hs = ((cs13({ url: "http://broker.test", token: "t".repeat(40) }) as any).tools as any[]).find((t: any) => t.name === "hardware_status");
+	const big = { running: true, config: { baselineNoise: Array(500).fill("noise noise noise") }, last_tick: "t",
+		findings: [{ key: "iml:1", level: "alert", text: "y".repeat(5000) }],
+		stale_why: { ilo: "z".repeat(5000) }, save_error: "e".repeat(5000),
+		readings: { at: "t", sensors: Array(300).fill({ name: "s", c: 40 }), fans: [], iml: Array(100).fill({ msg: "m".repeat(500) }), iel: [], stale: ["ilo"], ctrl: null, xen: [], power: {}, psus: [] } };
+	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/hardware") ? { status: 200, body: big } : { status: 404, body: {} });
+	const out = await hs.execute({}, { conversationId: 5 });
+	const t = out.output[0].text, j = JSON.parse(t);
+	check("fix7: hardware_status reply is small, clips error and finding text, and drops the config", t.length < 9000 && !("config" in j) && j.findings[0].text.length < 300 && String(j.save_error).length < 300 && /ilo/.test(JSON.stringify(j.stale_why)) && !/z{300}/.test(t), String(t.length));
+}
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

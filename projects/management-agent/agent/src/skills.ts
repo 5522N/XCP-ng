@@ -165,6 +165,20 @@ export function vmListForOwner(list: unknown, me: string | undefined): unknown {
 	return { note: GUEST_NOTE, conversation_owner: me ?? "(none: no sandboxes shown)", vms, ...(hidden ? { not_shown: `${hidden} sandbox(es) of other owners` } : {}) };
 }
 
+/** hardware_status in a size that fits the model: the broker's reply carries the whole config, up to hundreds of sensors and log
+ *  entries, and iLO/dom0 error text. Findings keep key, level and a clipped text; readings keep their summary parts and the
+ *  newest few log entries; every string is cut to 200 characters (iLO log lines and error text are host data). Pure; exported for tests. */
+export function compactHardware(h: any): any {
+	if (!h || typeof h !== "object") return h;
+	const cut = (v: any, d = 0): any => (typeof v === "string" ? (v.length > 200 ? `${v.slice(0, 200)}...` : v) : d > 4 ? undefined : Array.isArray(v) ? v.slice(0, 40).map((x) => cut(x, d + 1)) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).slice(0, 40).map(([k, x]) => [k.slice(0, 80), cut(x, d + 1)])) : v);
+	const r = h.readings && typeof h.readings === "object" ? h.readings : null;
+	const { config: _config, baseline: _baseline, readings: _readings, findings, wouldAct, a2_starts: _a2s, vm_names: _names, ...rest } = h;
+	return cut({ ...rest,
+		findings: Array.isArray(findings) ? findings.slice(0, 60) : findings, wouldAct: Array.isArray(wouldAct) ? wouldAct.slice(-10) : wouldAct,
+		readings: r ? { at: r.at, power: r.power, psus: r.psus, ctrl: r.ctrl, stale: r.stale, sensors: Array.isArray(r.sensors) ? r.sensors.slice(0, 60) : r.sensors, fans: Array.isArray(r.fans) ? r.fans.slice(0, 30) : r.fans,
+			iml_newest: Array.isArray(r.iml) ? r.iml.slice(-5) : undefined, iel_newest: Array.isArray(r.iel) ? r.iel.slice(-5) : undefined, iml_count: Array.isArray(r.iml) ? r.iml.length : undefined, iel_count: Array.isArray(r.iel) ? r.iel.length : undefined } : null });
+}
+
 export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf } = {}) {
 	// F16: without an ownerOf (tests that build the tools alone) every conversation counts as having no owner name, so no
 	// sandbox is shown: the safe default.
@@ -173,13 +187,13 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf } = {}
 	// B3 (review 2026-12-02): `note`, when given, wraps the broker's reply as {note, data} so the label travels WITH the
 	// text in the tool result (a description alone is not seen next to the data it describes). Used where the reply
 	// quotes text that came from guests or from logs (patch summaries carry VM names and patch-log lines).
-	const read = (name: string, description: string, parameters: any, verb: (a: any) => string, note?: string) =>
+	const read = (name: string, description: string, parameters: any, verb: (a: any) => string, note?: string, shape?: (body: any) => any) =>
 		defineTool({
 			name, description, parameters,
 			replay: "safe",
 			execute: async (args: any, api: any) => {
 				const body = await brokerGet(cfg, verb(args), api?.signal);
-				const text = scrubShapes(JSON.stringify(note ? { note, data: body } : body, null, 1));
+				const text = scrubShapes(JSON.stringify(shape ? shape(body) : note ? { note, data: body } : body, null, 1));
 				return { output: [{ type: "text" as const, text }] };
 			},
 		});
@@ -230,7 +244,7 @@ export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf } = {}
 		read("autopilot_status", "The autopilot of routine fixes: keep-running VMs and their liveness, fixes running, circuit breakers, and recent fixes with their outcomes.", obj({}), () => "autopilot"),
 		// Phase 12: the broker's hardware monitor. Findings quote iLO log text and sensor names (host data): the result passes
 		// scrubShapes in read() like every read tool, and the standing instructions call it data.
-		read("hardware_status", "Hardware: fans, temperatures, RAID controller, disks, PSUs, iLO log, monitor scopes and last actions (read-only).", obj({}), () => "hardware"),
+		read("hardware_status", "Hardware: fans, temperatures, RAID controller, disks, PSUs, iLO log, monitor scopes and last actions (read-only).", obj({}), () => "hardware", undefined, compactHardware),
 		// Phase 9: the broker's VM inventory (collected every 6 h and after each monthly patch run; reading it never starts
 		// a collection). Without a name, a fleet summary (compactInventory); with one, that VM's full entry.
 		defineTool({
