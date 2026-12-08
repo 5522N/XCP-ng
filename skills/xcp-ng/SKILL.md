@@ -323,6 +323,7 @@ and pushes "WOULD have acted". Only the owner switches a scope to act, after rea
 - **XO identity:** the monitor knows the XO VM only by `SITE_XO_UUID` in site.conf (xe vm-list name-label=xo params=uuid). Without
   it the overheat actions refuse to act (status `xo_uuid_missing`, one push). Guests count as down only on a fresh VM list with
   every VM but XO halted; if XO itself is down there is no list, so the power button never fires on that evidence.
+- **Autopilot during A2:** A2 switches the autopilot off while the host recovers and leaves it off (with a push) unless the recovery finishes cleanly. A `SITE_XO_UUID` that matches no VM in a fresh list is treated as missing (`xo_uuid_not_found`).
 - **The maintenance lock:** owner hand work on firmware, BIOS or the array runs under
   `with-ops-lock.sh --maintenance "<what>" -- <command>`; while it is held the monitor refuses to act and pushes instead.
   The lock lasts only while its holder process runs (however long, past 6 h too), so for hand work hold it with a command that outlasts the work, e.g.

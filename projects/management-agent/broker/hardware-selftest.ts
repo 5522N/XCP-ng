@@ -1019,6 +1019,17 @@ async function hardwareLoopSelftest(check: Check) {
 			await ho.slowTick(); await step(eo, ho); setSlot(eo, 81); await step(eo, ho); setSlot(eo, 82); await step(eo, ho, 2);
 			check("loop: without SITE_XO_UUID observe mode still records its would-act", (ho.status() as any).wouldAct.length === 1);
 		}
+		{
+			// probe I: a well-formed SITE_XO_UUID that no VM in the fresh list carries (XO rebuilt, site.conf not updated): treated as missing
+			const e = newEnv({ overheat: "act" }); e.xoUuid = "00000000-0000-4000-8000-0000000000ff"; const h = mk(e);
+			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 3); setSlot(e, 96); await step(e, h, 3);
+			const s: any = h.status();
+			check("loop: a stale SITE_XO_UUID (not in the VM list): nothing is shut down (XO is not the first victim), no button; status xo_uuid_not_found; one notice push and one refusal push",
+				e.shutdowns.length === 0 && e.resets.length === 0 && s.xo_uuid_not_found === true && /matches no VM/.test(String(s.overheat_actions_disabled)) && pushed(e, 1, /matches no VM/) === 1 && pushed(e, 2, /NOT acting, SITE_XO_UUID is not found/) === 1, JSON.stringify({ s: e.shutdowns, st: s.xo_uuid_not_found, p: e.pushes.map((p) => p.text) }));
+			const e2 = newEnv({ overheat: "act" }); const h2 = mk(e2);
+			await h2.slowTick(); await step(e2, h2);
+			check("loop: a correct SITE_XO_UUID is not flagged", (h2.status() as any).xo_uuid_not_found === false);
+		}
 		// Wave 2 (D): a flapping iLO must not repeat emergencies or would-act records
 		{
 			const e = newEnv({ overheat: "observe" });

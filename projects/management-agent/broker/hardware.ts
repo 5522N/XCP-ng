@@ -305,6 +305,8 @@ export function createHardware(d: HardwareDeps) {
 	let lastCompleteTick: string | null = null;
 	/** consecutive ticks each stale:* finding has been present (in memory: after a restart it needs two ticks again) */
 	const staleRun: Record<string, number> = {};
+	/** the configured XO uuid was absent from the last fresh, non-empty VM list (set each tick that has a list) */
+	let xoNotFound = false;
 	/** the last priority-2 push per finding key (in memory): at most one per key per P2_KEY_MS unless its level rises */
 	const p2Last: Record<string, { at: number; level: Level }> = {};
 	let lastFindings: Finding[] = [], tickWhy: Record<string, string> = {}, pending: string[] = [];
@@ -753,10 +755,14 @@ export function createHardware(d: HardwareDeps) {
 				// rule from the next readings.
 				const critical = findings.some((f) => f.key.startsWith("temp:") && f.level === "critical");
 				const reopen = critical && !a1Open() && vmsNow !== null && guestsAreDown(vmsNow);
-				const xoMissing = xoUuid === "";
-				if (xoMissing) once("xo:uuid-missing", () => { push(1, "SITE_XO_UUID is not set: the monitor's overheat actions are disabled (it cannot tell which VM is XO). Set it in site.conf and restart the broker."); logmd("SITE_XO_UUID is not set: overheat actions (A1, A1b) refuse to act; observe-mode records and A2 are unaffected."); });
+				// A well-formed uuid that is not in a fresh, non-empty VM list is stale (XO rebuilt or restored with a new uuid): it
+				// would make the live XO the first VM to be shut down. Treated as missing: no A1/A1b, said in status and in one push.
+				if (vmsNow) xoNotFound = xoUuid !== "" && !vmsNow.some(isXo);
+				const xoMissing = xoUuid === "" || xoNotFound;
+				if (xoNotFound) once("xo:uuid-notfound", () => { push(1, "SITE_XO_UUID matches no VM in XO's list (XO rebuilt or restored with a new uuid?): the monitor's overheat actions are disabled. Correct it in site.conf and restart the broker."); logmd("SITE_XO_UUID is not in XO's VM list: overheat actions (A1, A1b) refuse to act until it is corrected."); });
+				if (xoUuid === "") once("xo:uuid-missing", () => { push(1, "SITE_XO_UUID is not set: the monitor's overheat actions are disabled (it cannot tell which VM is XO). Set it in site.conf and restart the broker."); logmd("SITE_XO_UUID is not set: overheat actions (A1, A1b) refuse to act; observe-mode records and A2 are unaffected."); });
 				if (xoMissing && cfg.overheat === "act" && (oh !== "none" || reopen)) {
-					once("oh:no-xo-uuid", () => { push(2, `Overheat (${cause}): NOT acting, SITE_XO_UUID is not set so XO cannot be told from the guests. Check the host now.`); logmd(`overheat (${cause}) but SITE_XO_UUID is not set: no shutdown, no power button.`); });
+					once("oh:no-xo-uuid", () => { push(2, `Overheat (${cause}): NOT acting, SITE_XO_UUID is ${xoNotFound ? "not found in XO's VM list" : "not set"} so XO cannot be told from the guests. Check the host now.`); logmd(`overheat (${cause}) but SITE_XO_UUID is ${xoNotFound ? "not found in the VM list" : "not set"}: no shutdown, no power button.`); });
 				} else if (reopen && cfg.overheat === "act") {
 					if (lock?.kind === "maintenance") once("oh:maint", () => { push(2, `Overheat during maintenance: not acting (${cause}). Check the host now.`); logmd(`overheat during a maintenance lock (${lock?.holder ?? "?"}): not acting (${cause}).`); });
 					else startA1(vmsNow!, cause, lock?.holder);
@@ -827,7 +833,7 @@ export function createHardware(d: HardwareDeps) {
 			readings: S.readings, findings: shown, baseline: S.base, a1: S.st.a1, a2: S.st.a2, lastResetAt: S.st.lastResetAt, breaker: S.st.breaker,
 			silentSince: S.st.silentSince, wouldAct: S.st.wouldAct.slice(-20),
 			stale: (S.readings?.stale ?? []).filter((s) => !pending.includes(s)), pending, stale_why: tickWhy,
-			vm_names: vmNames, xo_uuid_missing: xoUuid === "", overheat_actions_disabled: xoUuid === "" ? "SITE_XO_UUID is not set: A1 and A1b refuse to act" : null, a2_starts: S.a2x, last_tick: S.lastTickAt, last_complete_tick: lastCompleteTick, last_slow: slow.at, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
+			vm_names: vmNames, xo_uuid_missing: xoUuid === "", xo_uuid_not_found: xoNotFound, overheat_actions_disabled: xoUuid === "" ? "SITE_XO_UUID is not set: A1 and A1b refuse to act" : xoNotFound ? "SITE_XO_UUID matches no VM in XO's list: A1 and A1b refuse to act" : null, a2_starts: S.a2x, last_tick: S.lastTickAt, last_complete_tick: lastCompleteTick, last_slow: slow.at, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
 		};
 	}
 
