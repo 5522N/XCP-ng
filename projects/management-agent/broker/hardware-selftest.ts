@@ -836,6 +836,23 @@ async function hardwareLoopSelftest(check: Check) {
 				p1.length === 1 && /IML/.test(p1[0].text) && !/backupadmin|192\.0\.2|lab-gw|02:00/.test(p1[0].text), JSON.stringify(p1));
 			await step(e, h, 2);
 			check("loop: the log finding stays in status after its tick (24 h)", (h.status() as any).findings.some((f: any) => f.key.startsWith("iml:2")));
+			// Task 8 fix round 2: last_complete_tick is set when a tick has FINISHED (lastTickAt is set at its start), is empty
+			// after a restart, and the IML finding survives the restart from hardware-state.json (bounded and clipped on load).
+			const s0: any = h.status();
+			check("loop: status().last_complete_tick is set after a finished tick", typeof s0.last_complete_tick === "string" && !!s0.last_tick);
+			const fresh0 = mk(newEnv());
+			check("loop: before its first finished tick the monitor reports no last_complete_tick", (fresh0.status() as any).last_complete_tick === null);
+			const hr = mk(e); await hr.settle();
+			const sr: any = hr.status();
+			check("loop: after a broker restart the IML finding is still in status, and last_complete_tick is empty until a tick ends",
+				sr.findings.some((f: any) => f.key.startsWith("iml:2")) && sr.last_complete_tick === null, JSON.stringify([sr.findings.map((f: any) => f.key), sr.last_complete_tick]));
+			const sf = join(e.dir, "hardware-state.json"), saved = JSON.parse(readFileSync(sf, "utf8"));
+			saved.logFindings = [{ at: saved.logFindings[0].at, f: { key: "iml:evil", level: "alert", text: "t".repeat(5000) } }, { at: "x", f: { key: "temp:ctrl", level: "critical", text: "not a log key" } }, "junk", ...Array.from({ length: 80 }, (_, i) => ({ at: saved.logFindings[0].at, f: { key: `iml:b${i}`, level: "alert", text: "b" } }))];
+			writeFileSync(sf, JSON.stringify(saved));
+			const hb: any = mk(e); await hb.settle();
+			const lf = (hb.status() as any).findings;
+			check("loop: a state file's log findings are bounded (50), keep only iml/iel keys, and their text is clipped",
+				lf.length <= 50 && !lf.some((f: any) => f.key === "temp:ctrl") && lf.every((f: any) => f.text.length <= 300), JSON.stringify([lf.length, lf.map((f: any) => f.key).slice(0, 3)]));
 		}
 		// ---- task review round 2: A1 episodes, re-run pushes, timed-out shutdowns, the start gate on a hung controller ----
 		{

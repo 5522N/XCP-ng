@@ -447,14 +447,18 @@ export const DUTIES: Record<string, Duty> = {
 			const h: any = await brokerGet(d.broker, "hardware");
 			const isObj = !!h && typeof h === "object" && !Array.isArray(h);
 			const broken = !isObj ? ["the hardware monitor returned no data"] : h.running === false ? ["the hardware monitor is not running in the broker"] : [];
-			const noTick = isObj && h.running !== false && (h.last_tick === null || h.last_tick === undefined);
+			// "No data" also covers a monitor whose first tick has not FINISHED (last_complete_tick, set when a tick ends; last_tick
+			// is set when one starts, and a restarted monitor starts with empty findings), so an empty list is never read as "clear".
+			const noTick = isObj && h.running !== false && typeof h.last_complete_tick !== "string";
 			const brokenEvents = diff(prev?.broken, broken, (n) => n, () => "the hardware monitor runs again in the broker");
-			const prevAlerts: { key: string; level: string; text: string }[] = prev?.alerts ?? [];
+			// gone: judged polls in a row without the finding (hold-off: recovery needs two).
+			const prevAlerts: { key: string; level: string; text: string; gone?: number }[] = prev?.alerts ?? [];
 			const prevWatch: string[] = prev?.watch ?? [];
 			if (broken.length || noTick) {
 				return { ok: !broken.length && !prevAlerts.length && !prev?.breaker,
 					summary: broken.length ? `hardware monitor: ${broken[0]}; findings as last seen: ${prevAlerts.length} alert/critical` : "hardware monitor started; waiting for its first completed tick",
-					state: { alerts: prevAlerts, watch: prevWatch, seen: prev?.seen ?? [], broken, breaker: prev?.breaker === true }, events: brokenEvents };
+					// seen stays undefined until a judged run: the first judged run then seeds the existing records silently.
+					state: { alerts: prevAlerts, watch: prevWatch, seen: prev?.seen, broken, breaker: prev?.breaker === true }, events: brokenEvents };
 			}
 			const findings: any[] = Array.isArray(h.findings) ? h.findings.filter((f: any) => f && typeof f.key === "string") : [];
 			// Stored as arrays of {key, ...}, not objects keyed by broker text (no prototype-key surprises).
@@ -462,6 +466,13 @@ export const DUTIES: Record<string, Duty> = {
 			const alerts = findings.filter((f) => f.level === "alert" || f.level === "critical").map((f) => ({ key: clip(f.key, 80), level: String(f.level), text: clip(f.text, 160) }));
 			const watch = findings.filter((f) => f.level === "watch").map((f) => ({ key: clip(f.key, 80), text: clip(f.text, 160) }));
 			const droppedToWatch = prevAlerts.filter((p) => !alerts.some((a) => a.key === p.key) && watch.some((w) => w.key === p.key));
+			// A standing alert whose key is absent: carried while a slow source is still pending (power, dom0 controller, IML/IEL:
+			// the broker leaves their findings out until the first read), and otherwise held for one judged poll before it is
+			// recovered. Which source a key belongs to is not mapped here, so any pending source carries every absent key.
+			const pendingNow = Array.isArray(h.pending) && h.pending.length > 0;
+			const absent = prevAlerts.filter((p) => !alerts.some((a) => a.key === p.key) && !droppedToWatch.includes(p));
+			const carried = absent.filter((p) => pendingNow || (p.gone ?? 0) < 1).map((p) => ({ ...p, gone: pendingNow ? (p.gone ?? 0) : (p.gone ?? 0) + 1 }));
+			const cleared = absent.filter((p) => !pendingNow && (p.gone ?? 0) >= 1);
 			// Actions are remembered by their own timestamp so each is reported once; the lists are capped.
 			const acts: { id: string; text: string }[] = [];
 			if (h.a1?.at) acts.push({ id: `a1:${clip(h.a1.at, 40)}:${clip(h.a1.phase, 20)}`, text: `hardware: overheat action (${clip(h.a1.phase, 20)}), ${Array.isArray(h.a1.stopped) ? h.a1.stopped.length : 0} guest(s) stopped since ${clip(h.a1.at, 30)}` });
@@ -474,14 +485,15 @@ export const DUTIES: Record<string, Duty> = {
 			for (const w of Array.isArray(h.wouldAct) ? h.wouldAct : []) acts.push({ id: `wa:${clip(w?.at, 40)}:${clip(w?.scope, 20)}:${clip(w?.what, 40)}`, text: `hardware (observe): would have acted, ${clip(w?.scope, 20)}: ${clip(w?.what, 60)} at ${clip(w?.at, 30)}` });
 			const seen: string[] = prev?.seen ?? [];
 			// First run (no previous state): the records that exist already are marked seen, not reported.
-			const fresh = prev ? acts.filter((a) => !seen.includes(a.id)) : [];
+			// (Seeding happens when no judged run has stored `seen` yet, not when there is no previous state at all.)
+			const fresh = prev?.seen ? acts.filter((a) => !seen.includes(a.id)) : [];
 			const keepSeen = [...seen, ...acts.filter((a) => !seen.includes(a.id)).map((a) => a.id)].slice(-200);
 			const breaker = h.breaker === true;
 			const events: Event[] = [
 				...alerts.filter((a) => !prevAlerts.some((p) => p.key === a.key)).map((a) => ({ level: "alert" as const, text: `hardware ${a.level} ${a.key}: ${a.text}` })),
 				...alerts.filter((a) => prevAlerts.some((p) => p.key === a.key && rank(p.level) < rank(a.level))).map((a) => ({ level: "alert" as const, text: `hardware ${a.key} rose to ${a.level}: ${a.text}` })),
 				...droppedToWatch.map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is down to watch (was ${p.level})` })),
-				...prevAlerts.filter((p) => !alerts.some((a) => a.key === p.key) && !droppedToWatch.includes(p)).map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is clear again (was: ${p.text})` })),
+				...cleared.map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is clear again (was: ${p.text})` })),
 				...watch.filter((w) => !prevWatch.includes(w.key) && !droppedToWatch.some((p) => p.key === w.key)).map((w) => ({ level: "info" as const, text: `hardware watch ${w.key}: ${w.text}` })),
 				...fresh.map((a) => ({ level: "info" as const, text: a.text })),
 				...(breaker && !prev?.breaker ? [{ level: "alert" as const, text: "hardware: the monitor's circuit breaker is tripped; it will not act until the owner resets it (hardware-ctl.sh reset)" }] : []),
@@ -489,9 +501,10 @@ export const DUTIES: Record<string, Duty> = {
 				...brokenEvents,
 			];
 			const sc = h.scopes ?? {};
-			return { ok: !alerts.length && !breaker,
-				summary: `hardware monitor ${h.enabled === false ? "OFF" : "on"}; overheat ${clip(sc.overheat?.mode, 10) || "?"}, hung ${clip(sc.hung?.mode, 10) || "?"}; findings: ${alerts.length} alert/critical, ${watch.length} watch${breaker ? "; BREAKER tripped" : ""}`,
-				state: { alerts, watch: watch.map((w) => w.key), seen: keepSeen, broken, breaker }, events };
+			const standing = [...alerts.map((a) => ({ ...a, gone: 0 })), ...carried];
+			return { ok: !standing.length && !breaker,
+				summary: `hardware monitor ${h.enabled === false ? "OFF" : "on"}; overheat ${clip(sc.overheat?.mode, 10) || "?"}, hung ${clip(sc.hung?.mode, 10) || "?"}; findings: ${standing.length} alert/critical, ${watch.length} watch${breaker ? "; BREAKER tripped" : ""}`,
+				state: { alerts: standing, watch: watch.map((w) => w.key), seen: keepSeen, broken, breaker }, events };
 		},
 	},
 	inventory: {

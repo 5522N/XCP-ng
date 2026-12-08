@@ -190,7 +190,11 @@ export function createHardware(d: HardwareDeps) {
 			const f = fresh();
 			S = { ...f, ...raw, st: { ...f.st, ...raw.st, observedTicks: { ...f.st.observedTicks, ...raw.st.observedTicks } }, base: { ...f.base, ...raw.base },
 				baseHave: { ...f.baseHave, ...raw.baseHave }, prev: { hot: { ...raw.prev?.hot }, seenLog: { ...f.prev.seenLog, ...raw.prev?.seenLog } },
-				a2x: { ...f.a2x, ...raw.a2x }, marks: { ...raw.marks }, active: { ...raw.active } };
+				a2x: { ...f.a2x, ...raw.a2x }, marks: { ...raw.marks }, active: { ...raw.active },
+				// The iLO log findings (kept 24 h) survive a restart: they are rebuilt from the file entry by entry (bounded to 50,
+				// only iml:/iel: keys, a known level, text clipped), never trusted as a whole, so a damaged file cannot throw here.
+				logFindings: (Array.isArray(raw.logFindings) ? raw.logFindings : []).filter((x: any) => x && typeof x.at === "string" && x.f && typeof x.f.key === "string" && /^(iml|iel):/.test(x.f.key) && ["info", "watch", "alert", "critical"].includes(x.f.level))
+					.slice(-50).map((x: any) => ({ at: x.at, f: { key: String(x.f.key).slice(0, 80), level: x.f.level, text: String(x.f.text ?? "").slice(0, 240) } })) };
 		} catch (e: any) {
 			// Present but unreadable: never start again as if nothing had happened. A lost lastResetAt or a2 must not allow
 			// a second reset, so the breaker goes on (only the owner resets it) and the owner is told. A1 (guest shutdown)
@@ -271,6 +275,8 @@ export function createHardware(d: HardwareDeps) {
 	};
 
 	let ticking = false, slowRunning = false, started = false, a1Busy = false, a2Busy = false;
+	/** when a tick last FINISHED (not saved: empty after a restart). lastTickAt is set at a tick's START and keeps its gap-rule meaning. */
+	let lastCompleteTick: string | null = null;
 	let lastFindings: Finding[] = [], tickWhy: Record<string, string> = {}, pending: string[] = [];
 
 	const once = (key: string, fn: () => void) => { if (S.marks[key]) return; S.marks[key] = iso(now()); fn(); };
@@ -685,6 +691,7 @@ export function createHardware(d: HardwareDeps) {
 			}
 			recoveryStep(probes, vmsNow, findings, !!thermal, cfg);
 			save();
+			lastCompleteTick = at;
 		} finally { ticking = false; }
 	}
 
@@ -702,7 +709,7 @@ export function createHardware(d: HardwareDeps) {
 			readings: S.readings, findings: shown, baseline: S.base, a1: S.st.a1, a2: S.st.a2, lastResetAt: S.st.lastResetAt, breaker: S.st.breaker,
 			silentSince: S.st.silentSince, wouldAct: S.st.wouldAct.slice(-20),
 			stale: (S.readings?.stale ?? []).filter((s) => !pending.includes(s)), pending, stale_why: tickWhy,
-			vm_names: vmNames, a2_starts: S.a2x, last_tick: S.lastTickAt, last_slow: slow.at, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
+			vm_names: vmNames, a2_starts: S.a2x, last_tick: S.lastTickAt, last_complete_tick: lastCompleteTick, last_slow: slow.at, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
 		};
 	}
 

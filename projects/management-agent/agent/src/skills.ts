@@ -176,7 +176,7 @@ export function compactHardware(h: any): any {
 	return cut({ ...rest,
 		findings: Array.isArray(findings) ? findings.slice(0, 60) : findings, wouldAct: Array.isArray(wouldAct) ? wouldAct.slice(-10) : wouldAct,
 		readings: r ? { at: r.at, power: r.power, psus: r.psus, ctrl: r.ctrl, stale: r.stale, sensors: Array.isArray(r.sensors) ? r.sensors.slice(0, 60) : r.sensors, fans: Array.isArray(r.fans) ? r.fans.slice(0, 30) : r.fans,
-			iml_newest: Array.isArray(r.iml) ? r.iml.slice(-5) : undefined, iel_newest: Array.isArray(r.iel) ? r.iel.slice(-5) : undefined, iml_count: Array.isArray(r.iml) ? r.iml.length : undefined, iel_count: Array.isArray(r.iel) ? r.iel.length : undefined } : null });
+			xen: Array.isArray(r.xen) ? r.xen.slice(-8) : undefined, iml_newest: Array.isArray(r.iml) ? r.iml.slice(-5) : undefined, iel_newest: Array.isArray(r.iel) ? r.iel.slice(-5) : undefined, iml_count: Array.isArray(r.iml) ? r.iml.length : undefined, iel_count: Array.isArray(r.iel) ? r.iel.length : undefined } : null });
 }
 
 export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf } = {}) {

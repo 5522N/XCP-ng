@@ -273,7 +273,7 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 // findings and the monitor's actions and would-acts are info, and iLO text is clipped.
 {
 	const hw = DUTIES.hardware;
-	const body = (findings: any[], extra: any = {}) => ({ hardware: { running: true, enabled: true, last_tick: "2026-12-08T10:00:00Z", findings, wouldAct: [], a1: null, a2: null, breaker: false, ...extra } });
+	const body = (findings: any[], extra: any = {}) => ({ hardware: { running: true, enabled: true, last_tick: "2026-12-08T10:00:00Z", last_complete_tick: "2026-12-08T10:00:00Z", pending: [], findings, wouldAct: [], a1: null, a2: null, breaker: false, ...extra } });
 	check("p12: the hardware duty exists, is titled 'hardware', runs every 2 min and is quiet (the broker pushes)", !!hw && hw.title === "hardware" && hw.every === 120_000 && hw.quiet === true);
 	replies = body([{ key: "temp:ctrl", level: "critical", text: "RAID controller 86 C" }, { key: "fan:3", level: "watch", text: "fan 3 slow" }, { key: "psu:1", level: "info", text: "psu ok" }]);
 	const h1 = await hw.check(null, deps);
@@ -281,12 +281,13 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	replies = body([{ key: "temp:ctrl", level: "critical", text: "RAID controller 87 C (text changed)" }, { key: "fan:3", level: "watch", text: "fan 3 slow" }]);
 	const h2b = await hw.check(deepFreeze(structuredClone(h2.state)), deps);
 	replies = body([{ key: "fan:3", level: "watch", text: "fan 3 slow" }]);
-	const h3 = await hw.check(deepFreeze(structuredClone(h2b.state)), deps);
+	const h3a = await hw.check(deepFreeze(structuredClone(h2b.state)), deps);
+	const h3 = await hw.check(deepFreeze(structuredClone(h3a.state)), deps);
 	check("p12: a critical finding gives one alert (watch gives info, info nothing); not ok while it stands",
 		h1.events.filter((e: any) => e.level === "alert").length === 1 && /temp:ctrl/.test(h1.events.find((e: any) => e.level === "alert").text)
 		&& h1.events.filter((e: any) => e.level === "info").length === 1 && /fan:3/.test(h1.events.find((e: any) => e.level === "info").text) && !h1.ok, JSON.stringify(h1.events));
 	check("p12: the same finding again (even with new text) repeats nothing", h2.events.length === 0 && h2b.events.length === 0 && !h2.ok, JSON.stringify([h2.events, h2b.events]));
-	check("p12: the finding gone gives one 'recovered' naming it, and the duty is ok", h3.events.length === 1 && h3.events[0].level === "recovered" && /temp:ctrl/.test(h3.events[0].text) && h3.ok, JSON.stringify(h3));
+	check("p12: the finding gone gives one 'recovered' naming it (on the second absent poll), and the duty is ok", h3a.events.length === 0 && h3.events.length === 1 && h3.events[0].level === "recovered" && /temp:ctrl/.test(h3.events[0].text) && h3.ok, JSON.stringify(h3));
 	// actions and would-acts are info, once each (after the first run, which seeds old records silently: fix5); the breaker is an alert (fix4)
 	const seed = await hw.check(null, deps);
 	replies = body([], { a1: { at: "2026-12-08T10:00:00Z", phase: "shutting", stopped: ["u1"] }, wouldAct: [{ at: "2026-12-08T10:01:00Z", scope: "hung", what: "reset" }] });
@@ -304,12 +305,12 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 // Phase 12 Task 8, fix round 1.
 {
 	const hw = DUTIES.hardware;
-	const body = (findings: any[], extra: any = {}) => ({ hardware: { running: true, enabled: true, last_tick: "2026-12-08T10:00:00Z", findings, wouldAct: [], a1: null, a2: null, breaker: false, ...extra } });
+	const body = (findings: any[], extra: any = {}) => ({ hardware: { running: true, enabled: true, last_tick: "2026-12-08T10:00:00Z", last_complete_tick: "2026-12-08T10:00:00Z", pending: [], findings, wouldAct: [], a1: null, a2: null, breaker: false, ...extra } });
 	const step = async (prev: any, reply: any) => { replies = reply; return hw.check(prev ? deepFreeze(structuredClone(prev.state)) : null, deps); };
 	const hot = body([{ key: "temp:ctrl", level: "critical", text: "ctrl 86 C" }, { key: "fan:3", level: "watch", text: "slow" }]);
 	const f0 = await step(null, hot);
 	// 1: a monitor that is off, a non-object body, or no tick yet carry the state and report no recovery
-	for (const [label, reply] of [["running false", { hardware: { running: false } }], ["null body", { hardware: null }], ["no tick yet", { hardware: { running: true, enabled: true, last_tick: null, findings: [] } }]] as const) {
+	for (const [label, reply] of [["running false", { hardware: { running: false } }], ["null body", { hardware: null }], ["no tick yet", { hardware: { running: true, enabled: true, last_tick: "2026-12-08T10:00:00Z", last_complete_tick: null, findings: [] } }]] as const) {
 		const r = await step(f0, reply as any);
 		const back = await step(r, hot);
 		check(`fix1: ${label}: no 'recovered' flood, state carried, and no repeat when the monitor answers again`,
@@ -340,6 +341,36 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const rs = await step(f0, body([{ key: "temp:ctrl", level: "critical", text: "ctrl 86 C" }, { key: "fan:3", level: "watch", text: "slow" }], { lastResetAt: "2026-12-08T09:00:00Z", last_reset_from_state_loss: null }));
 	check("fix6: a state-loss reset time is worded as set from a state loss; a real reset as a reset",
 		sl.events.length === 1 && /state loss/.test(sl.events[0].text) && !/monitor reset the host/.test(sl.events[0].text) && rs.events.length === 1 && /monitor reset the host/.test(rs.events[0].text), JSON.stringify([sl.events, rs.events]));
+}
+// Phase 12 Task 8, fix round 2.
+{
+	const hw = DUTIES.hardware;
+	const T = "2026-12-08T10:00:00Z";
+	const body = (findings: any[], extra: any = {}) => ({ hardware: { running: true, enabled: true, last_tick: T, last_complete_tick: T, pending: [], findings, wouldAct: [], a1: null, a2: null, breaker: false, ...extra } });
+	const step = async (prev: any, reply: any) => { replies = reply; return hw.check(prev ? deepFreeze(structuredClone(prev.state)) : null, deps); };
+	const hot = body([{ key: "temp:ctrl", level: "critical", text: "ctrl 86 C" }]);
+	const f0 = await step(null, hot);
+	// 1a: a tick that has started but not finished (last_tick set, last_complete_tick null) is no data
+	const nd = await step(f0, body([], { last_complete_tick: null }));
+	check("fix2a: no finished tick yet (last_tick set): no recovery, state carried", nd.events.length === 0 && JSON.stringify(nd.state.alerts) === JSON.stringify(f0.state.alerts), JSON.stringify(nd.events));
+	// 1b: sources still pending: an absent alert is carried, not counted as gone, however many polls
+	let pend = f0;
+	for (let i = 0; i < 4; i++) pend = await step(pend, body([], { pending: ["dom0", "iml"] }));
+	const after = await step(pend, hot);
+	check("fix2b: absent alerts while a slow source is pending are carried (no recovery, no later re-alert)", pend.events.length === 0 && !pend.ok && after.events.length === 0 && after.state.alerts.length === 1, JSON.stringify([pend.events, after.events]));
+	// 1c: hold-off: one absent poll is not a recovery, a return resets the count, two in a row recover
+	const g1 = await step(f0, body([]));
+	const back = await step(g1, hot);
+	const g2 = await step(back, body([]));
+	const g3 = await step(g2, body([]));
+	check("fix2c: one absent poll is quiet and not ok; the finding returning is quiet; recovery only after two absent polls in a row",
+		g1.events.length === 0 && !g1.ok && back.events.length === 0 && g2.events.length === 0 && g3.events.length === 1 && g3.events[0].level === "recovered" && g3.ok, JSON.stringify([g1.events, back.events, g2.events, g3.events]));
+	// 2: seeding survives a first run with no data
+	const nodata = await step(null, { hardware: { running: false } });
+	const seeded = await step(nodata, body([], { a1: { at: "2026-12-01T00:00:00Z", phase: "down", stopped: [] }, wouldAct: [{ at: "2026-12-03T00:00:00Z", scope: "hung", what: "reset" }], lastResetAt: "2026-12-02T00:00:00Z" }));
+	const seeded2 = await step(seeded, body([], { a1: { at: "2026-12-01T00:00:00Z", phase: "down", stopped: [] }, wouldAct: [{ at: "2026-12-03T00:00:00Z", scope: "hung", what: "reset" }, { at: "2026-12-08T11:00:00Z", scope: "hung", what: "nmi" }], lastResetAt: "2026-12-02T00:00:00Z" }));
+	check("fix3: a first run with no data does not use up the seeding: old records stay silent, a new would-act is reported",
+		seeded.events.filter((e: any) => e.level === "info").length === 0 && seeded2.events.length === 1 && /nmi/.test(seeded2.events[0].text), JSON.stringify([seeded.events, seeded2.events]));
 }
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

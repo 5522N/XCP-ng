@@ -547,11 +547,12 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const big = { running: true, config: { baselineNoise: Array(500).fill("noise noise noise") }, last_tick: "t",
 		findings: [{ key: "iml:1", level: "alert", text: "y".repeat(5000) }],
 		stale_why: { ilo: "z".repeat(5000) }, save_error: "e".repeat(5000),
-		readings: { at: "t", sensors: Array(300).fill({ name: "s", c: 40 }), fans: [], iml: Array(100).fill({ msg: "m".repeat(500) }), iel: [], stale: ["ilo"], ctrl: null, xen: [], power: {}, psus: [] } };
+		readings: { at: "t", sensors: Array(300).fill({ name: "s", c: 40 }), fans: [], iml: Array(100).fill({ msg: "m".repeat(500) }), iel: [], stale: ["ilo"], ctrl: null, xen: Array(200).fill("xl: domain 0 line " + "q".repeat(500)), power: {}, psus: [] } };
 	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/hardware") ? { status: 200, body: big } : { status: 404, body: {} });
 	const out = await hs.execute({}, { conversationId: 5 });
 	const t = out.output[0].text, j = JSON.parse(t);
 	check("fix7: hardware_status reply is small, clips error and finding text, and drops the config", t.length < 9000 && !("config" in j) && j.findings[0].text.length < 300 && String(j.save_error).length < 300 && /ilo/.test(JSON.stringify(j.stale_why)) && !/z{300}/.test(t), String(t.length));
+	check("fix3: hardware_status keeps a few clipped dom0 (xen) lines", Array.isArray(j.readings.xen) && j.readings.xen.length > 0 && j.readings.xen.length <= 10 && j.readings.xen.every((x: string) => x.length <= 210), JSON.stringify(j.readings.xen).slice(0, 100));
 }
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
