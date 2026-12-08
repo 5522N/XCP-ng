@@ -19,7 +19,7 @@
 //  - Observe mode records a would-act and pushes once per episode, and never writes a1, a2 or lastResetAt.
 //  - Long work (XO shutdowns, host-health.sh, VM starts) runs off the tick, so temperatures keep being read.
 //  - Push texts carry no VM names, no addresses and no links (pushText strips addresses and links as a backstop).
-import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
 	DEFAULT_HW_CONFIG, decideHung, decideOverheat, evaluate, parseDom0, parsePower, parseSystem, parseThermal, pctOfCritical,
@@ -134,6 +134,9 @@ type Saved = {
 	base: Baseline;
 	/** which parts of the baseline have been taken (each from its first good read) */
 	baseHave: { thermal: boolean; system: boolean; power: boolean };
+	/** re-baseline parts waiting to be retaken (fans / health / power -> the old values, for the LOG), and the identities of the request files already applied (last 8) */
+	rebasePending: Partial<Record<"fans" | "health" | "power", string>>;
+	rebaseDone: string[];
 	prev: Prev;
 	/** when the last tick started: the gap rule compares against it */
 	lastTickAt: string | null;
@@ -192,7 +195,7 @@ export function createHardware(d: HardwareDeps) {
 
 	const fresh = (): Saved => ({
 		v: 1, st: { silentSince: null, a1: null, a2: null, lastResetAt: null, breaker: false, observedTicks: { overheat: 0, hung: 0 }, wouldAct: [] },
-		base: { fansMissing: [], psus: {}, health: "", firmware: "" }, baseHave: { thermal: false, system: false, power: false },
+		base: { fansMissing: [], psus: {}, health: "", firmware: "" }, baseHave: { thermal: false, system: false, power: false }, rebasePending: {}, rebaseDone: [],
 		prev: { hot: {}, seenLog: { iml: "", iel: "" } }, lastTickAt: null, lastPct: null, readings: null, active: {}, logFindings: [], known: [],
 		marks: {}, a2x: { started: [], failed: [], pausedSince: null }, a1LastRun: null, a1Closed: false, a1CoolSince: null, a1Failed: null, lastResetFromLoss: null,
 		a2ap: null,
@@ -222,7 +225,9 @@ export function createHardware(d: HardwareDeps) {
 			const f = fresh();
 			S = { ...f, ...raw, st: { ...f.st, ...raw.st, observedTicks: { ...f.st.observedTicks, ...raw.st.observedTicks } }, base: { ...f.base, ...raw.base },
 				baseHave: { ...f.baseHave, ...raw.baseHave }, prev: { hot: { ...raw.prev?.hot }, seenLog: { ...f.prev.seenLog, ...raw.prev?.seenLog } },
-				a2x: { ...f.a2x, ...raw.a2x }, marks: { ...raw.marks }, active: { ...raw.active },
+				a2x: { ...f.a2x, ...raw.a2x },
+				rebasePending: Object.fromEntries(Object.entries(raw.rebasePending && typeof raw.rebasePending === "object" ? raw.rebasePending : {}).filter(([k]) => k === "fans" || k === "health" || k === "power").map(([k, v]) => [k, String(v).slice(0, 200)])),
+				rebaseDone: (Array.isArray(raw.rebaseDone) ? raw.rebaseDone : []).filter((x: any) => typeof x === "string").slice(-8), marks: { ...raw.marks }, active: { ...raw.active },
 				// The iLO log findings (kept 24 h) survive a restart: they are rebuilt from the file entry by entry (bounded to 50,
 				// only iml:/iel: keys, a known level, text clipped), never trusted as a whole, so a damaged file cannot throw here.
 				logFindings: (Array.isArray(raw.logFindings) ? raw.logFindings : []).filter((x: any) => x && typeof x.at === "string" && x.f && typeof x.f.key === "string" && /^(iml|iel):/.test(x.f.key) && ["info", "watch", "alert", "critical"].includes(x.f.level))
@@ -579,7 +584,7 @@ export function createHardware(d: HardwareDeps) {
 			const [pw, iml, iel] = await Promise.allSettled([d.ilo.get("Chassis/1/Power/"), d.ilo.getLogTail("IML"), d.ilo.getLogTail("IEL")]);
 			if (pw.status === "fulfilled") {
 				slow.power = parsePower(pw.value); slow.powerOk = true; delete slow.why.power;
-				if (!S.baseHave.power && slow.power.length > 0) { S.base.psus = Object.fromEntries(slow.power.map((p) => [p.name, p.present ? p.health : "Absent"])); S.baseHave.power = true; tookBase("power"); }
+				if (!S.baseHave.power && slow.power.length > 0) { S.base.psus = Object.fromEntries(slow.power.map((p) => [p.name, p.present ? p.health : "Absent"])); S.baseHave.power = true; }
 			} else { slow.powerOk = false; slow.why.power = errText(pw.reason); }
 			if (iml.status === "fulfilled") { slow.imlNew = iml.value; slow.imlOk = true; delete slow.why.iml; } else { slow.imlOk = false; slow.why.iml = errText(iml.reason); }
 			if (iel.status === "fulfilled") { slow.ielNew = iel.value; slow.ielOk = true; delete slow.why.iel; } else { slow.ielOk = false; slow.why.iel = errText(iel.reason); }
@@ -589,55 +594,114 @@ export function createHardware(d: HardwareDeps) {
 		} finally { slowRunning = false; }
 	}
 
-	/** Parts a re-baseline asked for whose new baseline has not been taken yet, with the old values for the LOG line. In memory only:
-	 *  a broker restart in between loses just the "new baseline" LOG line, never the retake itself (the flag is saved). */
-	const rebasePending = new Map<"fans" | "health" | "power", string>();
-	const baseText = (part: "fans" | "health" | "power", b: Baseline = S.base) =>
+	type Part = "fans" | "health" | "power";
+	const PARTS: Part[] = ["fans", "health", "power"];
+	const baseText = (part: Part, b: Baseline = S.base) =>
 		part === "fans" ? `missing fans ${b.fansMissing.join(", ") || "none"}` : part === "health" ? `system health ${b.health || "unknown"}` : `power supplies ${Object.entries(b.psus).map(([k, v]) => `${k} ${v}`).join(", ") || "none"}`;
-	/** Called where a baseline part has just been taken: when that part was re-requested, LOG the new values once. */
-	const tookBase = (part: "fans" | "health" | "power") => { if (rebasePending.delete(part)) logmd(`new baseline taken (${part}): ${baseText(part)}.`); };
+	/** Is a re-baseline allowed to take effect right now? null = yes, else the reason. Episodes (a1 open, a2 not done), an
+	 *  unacknowledged state loss and a maintenance lock all defer it: a baseline taken then could hide a real fault. */
+	const rebaseBlock = (): string | null => {
+		if (a1Open()) return "an overheat episode (a1) is open";
+		if (S.st.a2 && S.st.a2.phase !== "done") return `a hung-host record (a2, phase ${S.st.a2.phase}) is open`;
+		if (stateLost && !stateLostAck) return "the monitor's state was lost and not yet acknowledged (hardware-ctl.sh reset)";
+		let lock: ReturnType<HardwareDeps["lock"]> = null;
+		try { lock = d.lock(); } catch { lock = { kind: "maintenance", holder: "unreadable lock" }; }
+		if (lock?.kind === "maintenance") return "a maintenance lock is held";
+		return null;
+	};
 
-	/** hardware-rebaseline.json (written by hardware-ctl.sh rebaseline, owner only): {parts: ["fans"|"health"|"power", ...], actor}.
-	 *  Read at the start of a tick (also while the monitor is disabled). Each requested part has its baseHave flag cleared, so the
-	 *  existing code retakes that part from the next good reading (fans = the thermal part, health = the system part, power =
-	 *  the PSUs); the controller slot and firmware stay. REFUSED while an overheat (a1) or hung-host (a2) episode is open: a
-	 *  new baseline during an incident could hide a real fault (the file is deleted and the reason logged). An unreadable file
-	 *  is deleted and logged, nothing changed. The state is saved BEFORE the file is deleted; when it cannot be saved the flags
-	 *  go back and the file stays for the next tick, as consumeReset does. */
+	/** hardware-rebaseline.json (written by hardware-ctl.sh rebaseline, owner only): {parts: ["fans"|"health"|"power", ...], actor, at}.
+	 *  Read at the start of a tick (also while the monitor is disabled), AFTER consumeReset. It does not touch the baseline: it
+	 *  records the request as PENDING in the saved state, together with the request's identity (its "at" and the file's mtime),
+	 *  in the same save; only then is the file deleted. A file whose identity is already recorded is never applied again (it is
+	 *  deleted again, logged once), so a file that cannot be deleted, or a broker that died between the save and the delete,
+	 *  cannot make the baseline follow live readings. REFUSED (file deleted, reason logged) while an a1 / a2 episode is open or
+	 *  the state loss is unacknowledged. An unreadable file is deleted and logged, nothing changed. A state that cannot be saved
+	 *  keeps the file and records nothing. The retake itself is retakePending, at the end of a tick. */
 	function consumeRebaseline() {
 		const f = join(d.stateDir, "hardware-rebaseline.json");
 		if (!existsSync(f)) return;
-		const drop = () => { try { unlinkSync(f); } catch (e) { console.error(`hardware: cannot delete ${basename(f)}: ${errText(e)}`); } };
-		let raw: any, parts: ("fans" | "health" | "power")[];
+		const drop = () => { try { unlinkSync(f); return true; } catch (e) { console.error(`hardware: cannot delete ${basename(f)}: ${errText(e)}`); return false; } };
+		let raw: any, parts: Part[], ident: string;
 		try {
 			raw = JSON.parse(readFileSync(f, "utf8"));
 			if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not a JSON object");
-			if (!Array.isArray(raw.parts) || raw.parts.length === 0 || !raw.parts.every((p: any) => p === "fans" || p === "health" || p === "power")) throw new Error("parts must be a non-empty list of fans, health, power");
-			parts = [...new Set<"fans" | "health" | "power">(raw.parts)];
+			if (!Array.isArray(raw.parts) || raw.parts.length === 0 || !raw.parts.every((p: any) => PARTS.includes(p))) throw new Error("parts must be a non-empty list of fans, health, power");
+			parts = [...new Set<Part>(raw.parts)];
+			ident = `${String(raw.at ?? "").slice(0, 40)}|${Math.round(statSync(f).mtimeMs)}`;
 		} catch (e) {
 			drop();
 			logmd(`hardware-rebaseline.json could not be read (${errText(e)}); it was deleted and the baseline was not changed.`);
 			return;
 		}
-		const actor = String(typeof raw.actor === "string" ? raw.actor : "an unknown session").replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 60);
-		const open: string[] = [];
-		if (a1Open()) open.push("overheat episode (a1)");
-		if (S.st.a2 && S.st.a2.phase !== "done") open.push(`hung-host record (a2, phase ${S.st.a2.phase})`);
-		if (open.length > 0) {
+		if (S.rebaseDone.includes(ident)) {
+			once(`rebaseline:dup:${ident}`, () => logmd("hardware-rebaseline.json was already applied (same request identity); it is deleted again and not applied twice."));
 			drop();
-			logmd(`rebaseline requested by ${actor} REFUSED: ${open.join(" and ")} still open (a new baseline during an incident could hide a real fault). Close it with hardware-ctl.sh reset, then ask again. The request was deleted; the baseline is unchanged.`);
 			return;
 		}
-		const flagOf = { fans: "thermal", health: "system", power: "power" } as const;
-		const beforeHave = { ...S.baseHave };
-		const olds = parts.map((p) => `${p}: ${baseText(p)}`);
-		for (const p of parts) S.baseHave[flagOf[p]] = false;
-		if (!save()) { S.baseHave = beforeHave; once("rebaseline:nosave", () => logmd(`rebaseline requested by ${actor} could not be saved; the request file is kept and tried again.`)); return; }
+		const actor = String(typeof raw.actor === "string" ? raw.actor : "an unknown session").replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 60);
+		const refuse = rebaseBlock();
+		if (refuse !== null && !/maintenance/.test(refuse)) {
+			// Episodes and a lost state refuse outright; a maintenance lock only defers (the request waits as pending).
+			S.rebaseDone = [...S.rebaseDone, ident].slice(-8);
+			save();
+			drop();
+			logmd(`rebaseline requested by ${actor} REFUSED: ${refuse} (a new baseline then could hide a real fault). Close it with hardware-ctl.sh reset, then ask again. The request was deleted; the baseline is unchanged.`);
+			return;
+		}
+		const before = { pending: { ...S.rebasePending }, done: S.rebaseDone };
+		const olds: string[] = [];
+		for (const p of parts) { if (S.rebasePending[p] === undefined) S.rebasePending[p] = baseText(p); olds.push(`${p}: ${S.rebasePending[p]}`); }
+		S.rebaseDone = [...S.rebaseDone, ident].slice(-8);
+		if (!save()) { S.rebasePending = before.pending; S.rebaseDone = before.done; once("rebaseline:nosave", () => logmd(`rebaseline requested by ${actor} could not be saved; the request file is kept and tried again.`)); return; }
 		drop();
 		clearMarks("rebaseline:nosave");
-		for (const p of parts) rebasePending.set(p, olds.find((o) => o.startsWith(`${p}:`)) ?? p);
-		logmd(`rebaseline by ${actor} (hardware-ctl.sh): ${parts.join(", ")} will be retaken from the next good reading. Old baseline: ${olds.join("; ")}.`);
-		changes(`hardware monitor baseline retaken (${parts.join(", ")}) at ${actor}'s request`, "hardware-state.json (base, baseHave), on the Mac", `old values: ${olds.join("; ")}. To go back, stop the broker and edit "base" in hardware-state.json (or ask for another rebaseline once the hardware is as it was)`);
+		logmd(`rebaseline by ${actor} (hardware-ctl.sh): ${parts.join(", ")} will be retaken from the next good reading, when no episode is open and no maintenance lock is held. Old baseline: ${olds.join("; ")}.`);
+		changes(`hardware monitor baseline retake requested (${parts.join(", ")}) by ${actor}`, "hardware-state.json (base), on the Mac", `old values: ${olds.join("; ")}. To go back, stop the broker and edit "base" in hardware-state.json`);
+	}
+
+	const RANK_PSU = (v: string) => (v === "OK" ? 0 : v === "Absent" ? 2 : 1);
+	/** Retake the pending baseline parts, at the END of a tick (after the tick's decisions), and only when nothing is going on:
+	 *  no episode, no unacknowledged state loss, no maintenance lock, no critical finding and no hot controller count this tick.
+	 *  A part whose source did not read well this tick stays pending. The retake is MONOTONIC (it can only forgive what has
+	 *  mended, never absorb a new fault): a fan leaves fansMissing only when it reads (> 0 %) with health OK, and a fan that is
+	 *  dead now is never added; health is accepted only when OK (or equal to the old one); a PSU only when no worse than before
+	 *  (OK, then Warning or other, then Absent). Whatever was not retaken is logged on one line. */
+	function retakePending(thermal: { fans: { name: string; pct: number | null; health: string }[] } | null, sys: { health: string } | null, findings: Finding[]) {
+		const want = PARTS.filter((p) => S.rebasePending[p] !== undefined);
+		if (want.length === 0) return;
+		const block = rebaseBlock() ?? (findings.some((f) => f.level === "critical") || Object.values(S.prev.hot).some((n) => n > 0) ? "a critical finding or a hot controller reading this tick" : null);
+		if (block !== null) { once("rebaseline:deferred", () => logmd(`rebaseline deferred: ${block}; it stays pending in the saved state and is taken when that is over.`)); return; }
+		const done: string[] = [], skipped: string[] = [];
+		for (const p of want) {
+			if (p === "fans") {
+				if (!thermal || thermal.fans.length === 0 || thermal.fans.every((f) => f.pct === null)) continue; // not a good read: stays pending
+				const keep: string[] = [];
+				for (const name of S.base.fansMissing) {
+					const f = thermal.fans.find((x) => x.name === name);
+					if (f && f.pct !== null && f.pct > 0 && f.health === "OK") continue; // mended: forgiven
+					keep.push(name); skipped.push(f ? `${name} is not reading` : `${name} was not in the reading`);
+				}
+				for (const f of thermal.fans) if ((f.pct === null || f.pct === 0) && !S.base.fansMissing.includes(f.name)) skipped.push(`${f.name} is not reading (not added: it stays an alert)`);
+				S.base.fansMissing = keep;
+			} else if (p === "health") {
+				if (!sys || sys.health === "") continue;
+				if (sys.health === "OK" || sys.health === S.base.health) S.base.health = sys.health; else skipped.push(`system health is ${sys.health}`);
+			} else {
+				if (!slow.powerOk || slow.power.length === 0) continue;
+				const next: Record<string, string> = { ...S.base.psus };
+				for (const q of slow.power) {
+					const now = q.present ? q.health : "Absent", old = S.base.psus[q.name] ?? "OK";
+					if (RANK_PSU(now) <= RANK_PSU(old)) next[q.name] = now; else skipped.push(`${q.name} is ${now}`);
+				}
+				S.base.psus = next;
+			}
+			done.push(`${p}: ${baseText(p)}`);
+			delete S.rebasePending[p];
+		}
+		if (done.length === 0 && skipped.length === 0) { once("rebaseline:deferred", () => logmd("rebaseline deferred: no good reading of the requested parts yet; it stays pending.")); return; }
+		clearMarks("rebaseline:deferred");
+		logmd(`${done.length ? `new baseline taken (${done.join("; ")})` : "baseline unchanged"}${skipped.length ? `; not retaken: ${skipped.join("; ")}` : ""}.`);
 	}
 
 	/** hardware-reset.json (written by hardware-ctl.sh reset, owner only): clears the breaker, and closes a1 / a2 only when the
@@ -682,8 +746,8 @@ export function createHardware(d: HardwareDeps) {
 		if (ticking) return;
 		ticking = true;
 		try {
-			consumeRebaseline();
 			consumeReset();
+			consumeRebaseline();
 			const cfg = config();
 			if (!cfg.enabled) return;
 			const t = now(), at = iso(t);
@@ -705,8 +769,8 @@ export function createHardware(d: HardwareDeps) {
 			if (!thermal && !sys) stale.push("ilo"); else { if (!thermal) stale.push("thermal"); if (!sys) stale.push("system"); }
 
 			// Baseline parts from their first good read.
-			if (thermal && !S.baseHave.thermal) { S.base.fansMissing = thermal.fans.filter((f) => f.pct === null || f.pct === 0).map((f) => f.name); S.baseHave.thermal = true; tookBase("fans"); }
-			if (sys && !S.baseHave.system && sys.health !== "") { S.base.health = sys.health; S.baseHave.system = true; tookBase("health"); }
+			if (thermal && !S.baseHave.thermal) { S.base.fansMissing = thermal.fans.filter((f) => f.pct === null || f.pct === 0).map((f) => f.name); S.baseHave.thermal = true; }
+			if (sys && !S.baseHave.system && sys.health !== "") { S.base.health = sys.health; S.baseHave.system = true; }
 
 			// The slow sources: carried (power, controller status, Xen lines), or consumed once (log pages, ssacli temperature).
 			pending = [];
@@ -866,6 +930,7 @@ export function createHardware(d: HardwareDeps) {
 				}
 			}
 			recoveryStep(probes, vmsNow, findings, !!thermal, cfg);
+			retakePending(thermal, sys, findings);
 			save();
 			lastCompleteTick = at;
 		} finally { ticking = false; }

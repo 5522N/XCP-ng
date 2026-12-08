@@ -24,7 +24,11 @@
 #                                                        stop. The controller slot and firmware are kept. The broker
 #                                                        REFUSES it while an overheat (a1) or hung-host (a2) record is open
 #                                                        (it could hide a real fault). `status` shows the baseline.
-#                                                        Writes hardware-rebaseline.json; applied at the next tick.
+#                                                        Writes hardware-rebaseline.json (a request still waiting is merged,
+#                                                        not overwritten). The broker keeps it pending and takes it only when
+#                                                        no episode is open and no maintenance lock is held; it only ever
+#                                                        forgives what has mended (a fan that now reads, health OK, a PSU no
+#                                                        worse), never a new fault, and logs what it did not retake.
 #        hardware-ctl.sh test-push                       one test push through the broker's Pushover sender
 # Every change is written to LOG.md, with who ran it (VMH000_ACTOR) and the parent process.
 #
@@ -110,9 +114,15 @@ for w in (d.get("wouldAct") or [])[-5:]: print("  would act:", w.get("at"), w.ge
     [[ $part == (fans|health|power|all) && $# -le 2 ]] || { echo "usage: hardware-ctl.sh rebaseline [fans|health|power|all]"; exit 2; }
     # The request file carries who asked; the broker applies it at its next tick, deletes it and writes its own LOG line.
     # (A request while an a1 or a2 record is open is refused by the broker, which says so in LOG.md.)
-    py "$PUT"'import json,sys,datetime; p,actor,part=sys.argv[1:4]
-d={"actor":actor,"at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-   "parts":["fans","health","power"] if part=="all" else [part]}
+    py "$PUT"'import json,sys,os,datetime; p,actor,part=sys.argv[1:4]
+want=["fans","health","power"] if part=="all" else [part]
+# A request still waiting is merged, never overwritten: its parts are kept (a second call must not lose the first).
+try:
+    old=json.load(open(p)).get("parts", []) if os.path.exists(p) else []
+except Exception:
+    old=[]
+parts=[x for x in ["fans","health","power"] if x in want or x in old]
+d={"actor":actor,"at":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),"parts":parts}
 put(p, json.dumps(d,indent=1))' $REBASE $actor $part 2>/dev/null || { echo "could not write $REBASE"; exit 1; }
     logit "rebaseline requested ($part); the next good reading takes the new baseline (the broker applies it at its next tick, and refuses while an a1 or a2 record is open)" ;;
   test-push)
