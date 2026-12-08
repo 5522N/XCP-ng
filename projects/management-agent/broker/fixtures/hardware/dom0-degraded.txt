@@ -1,0 +1,38 @@
+### ssacli-status
+Smart HBA H240 in Slot 4
+   Controller Status: OK
+
+### ssacli-detail
+Smart HBA H240 in Slot 4
+   Bus Interface: PCI
+   Slot: 4
+   Serial Number: SN000000
+   Controller Status: OK
+   Hardware Revision: B
+   Firmware Version: 7.00
+   Controller Temperature (C): 45
+   Driver Name: smartpqi
+   Driver Version: 1.2.10-025
+
+### ssacli-config
+Smart HBA H240 in Slot 4 (sn: SN000000)
+
+   Port Name: 1I
+   Port Name: 2I
+
+   Array A (SAS, Unused Space: 0 MB)
+
+      logicaldrive 1 (1.82 TB, RAID 1+0, Interim Recovery Mode)
+
+      physicaldrive 1I:2:1 (port 1I:box 2:bay 1, SAS HDD, 1 TB, OK)
+      physicaldrive 1I:2:2 (port 1I:box 2:bay 2, SAS HDD, 1 TB, Failed)
+      physicaldrive 1I:2:3 (port 1I:box 2:bay 3, SAS HDD, 1 TB, OK)
+      physicaldrive 1I:2:4 (port 1I:box 2:bay 4, SAS HDD, 1 TB, OK)
+
+### xl-dmesg
+(XEN) Xen version 4.17.5-xcpng (builder@example.invalid) (gcc) debug=n Tue Oct 1 00:00:00 UTC 2026
+(XEN) Command line: dom0_mem=4096M,max:4096M watchdog ucode=scan
+(XEN) mce_intel.c:733: MCA Capability: BCAST 1 SER 1 CMCI 1 firstbank 0 extended MCE MSR 0
+(XEN) Allocated console ring of 32 KiB.
+(XEN) Brought up 16 CPUs
+(XEN) *** Serial input to DOM0 (type 'CTRL-a' three times to switch input)

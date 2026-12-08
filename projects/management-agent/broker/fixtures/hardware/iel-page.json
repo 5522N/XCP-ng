@@ -1,0 +1,452 @@
+{
+ "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries",
+ "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/?page=1",
+ "@odata.type": "#LogEntryCollection.LogEntryCollection",
+ "Description": "iLO Event Logs view",
+ "Items": [
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/1/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:34:00Z",
+   "EntryType": "Oem",
+   "Id": "1",
+   "Message": "Browser login: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 1,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1521,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:34:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1521,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/1/"
+    }
+   }
+  },
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/2/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:34:00Z",
+   "EntryType": "Oem",
+   "Id": "2",
+   "Message": "Browser logout: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 1,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1522,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:34:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1522,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/2/"
+    }
+   }
+  },
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/3/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:36:00Z",
+   "EntryType": "Oem",
+   "Id": "3",
+   "Message": "Browser login: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 3,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1523,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:36:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1523,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/3/"
+    }
+   }
+  },
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/4/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:36:00Z",
+   "EntryType": "Oem",
+   "Id": "4",
+   "Message": "Browser logout: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 3,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1524,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:36:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1524,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/4/"
+    }
+   }
+  },
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/5/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:37:00Z",
+   "EntryType": "Oem",
+   "Id": "5",
+   "Message": "Browser login: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 2,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1525,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:37:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1525,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/5/"
+    }
+   }
+  },
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/6/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:37:00Z",
+   "EntryType": "Oem",
+   "Id": "6",
+   "Message": "Browser logout: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 2,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1526,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:37:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1526,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/6/"
+    }
+   }
+  }
+ ],
+ "MemberType": "LogEntry.1",
+ "Members": [
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/1/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:34:00Z",
+   "EntryType": "Oem",
+   "Id": "1",
+   "Message": "Browser login: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 1,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1521,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:34:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1521,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/1/"
+    }
+   }
+  },
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/2/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:34:00Z",
+   "EntryType": "Oem",
+   "Id": "2",
+   "Message": "Browser logout: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 1,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1522,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:34:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1522,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/2/"
+    }
+   }
+  },
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/3/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:36:00Z",
+   "EntryType": "Oem",
+   "Id": "3",
+   "Message": "Browser login: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 3,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1523,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:36:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1523,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/3/"
+    }
+   }
+  },
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/4/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:36:00Z",
+   "EntryType": "Oem",
+   "Id": "4",
+   "Message": "Browser logout: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 3,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1524,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:36:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1524,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/4/"
+    }
+   }
+  },
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/5/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:37:00Z",
+   "EntryType": "Oem",
+   "Id": "5",
+   "Message": "Browser login: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 2,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1525,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:37:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1525,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/5/"
+    }
+   }
+  },
+  {
+   "@odata.context": "/redfish/v1/$metadata#Managers/Members/1/LogServices/IEL/Entries/Members/$entity",
+   "@odata.id": "/redfish/v1/Managers/1/LogServices/IEL/Entries/6/",
+   "@odata.type": "#LogEntry.1.0.0.LogEntry",
+   "Created": "2026-12-08T18:37:00Z",
+   "EntryType": "Oem",
+   "Id": "6",
+   "Message": "Browser logout: Administrator - 192.0.2.10(DNS name not found).",
+   "Name": "iLO Event Log",
+   "Number": 2,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpLogEntry.1.0.0.HpLogEntry",
+     "EventNumber": 1526,
+     "Type": "HpLogEntry.1.0.0",
+     "Updated": "2026-12-08T18:37:00Z"
+    }
+   },
+   "OemRecordFormat": "Hp-iLOEventLog",
+   "RecordId": 1526,
+   "Severity": "OK",
+   "Type": "LogEntry.1.0.0",
+   "links": {
+    "self": {
+     "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/6/"
+    }
+   }
+  }
+ ],
+ "Members@odata.count": 305,
+ "Name": "iLO Event Logs",
+ "Total": 305,
+ "Type": "Collection.1.0.0",
+ "links": {
+  "Member": [
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/1/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/2/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/3/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/4/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/5/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/6/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/7/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/8/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/9/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/10/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/11/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/12/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/13/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/14/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/15/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/16/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/17/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/18/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/19/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/20/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/21/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/22/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/23/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/24/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/25/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/26/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/27/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/28/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/29/"
+   },
+   {
+    "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/30/"
+   }
+  ],
+  "NextPage": {
+   "count": 30,
+   "page": 2
+  },
+  "self": {
+   "href": "/redfish/v1/Managers/1/LogServices/IEL/Entries/?page=1"
+  }
+ }
+}

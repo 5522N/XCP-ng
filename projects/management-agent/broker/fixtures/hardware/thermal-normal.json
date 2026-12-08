@@ -1,0 +1,825 @@
+{
+ "@odata.context": "/redfish/v1/$metadata#Chassis/Members/1/Thermal$entity",
+ "@odata.id": "/redfish/v1/Chassis/1/Thermal/",
+ "@odata.type": "#Thermal.1.1.0.Thermal",
+ "Fans": [
+  {
+   "CurrentReading": 41,
+   "FanName": "Fan 1",
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpServerFan.1.0.0.HpServerFan",
+     "Location": "System",
+     "Type": "HpServerFan.1.0.0"
+    }
+   },
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Percent"
+  },
+  {
+   "CurrentReading": 0,
+   "FanName": "Fan 2",
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpServerFan.1.0.0.HpServerFan",
+     "Location": "System",
+     "Type": "HpServerFan.1.0.0"
+    }
+   },
+   "Status": {
+    "Health": "Critical",
+    "State": "Enabled"
+   },
+   "Units": "Percent"
+  },
+  {
+   "CurrentReading": 41,
+   "FanName": "Fan 3",
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpServerFan.1.0.0.HpServerFan",
+     "Location": "System",
+     "Type": "HpServerFan.1.0.0"
+    }
+   },
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Percent"
+  }
+ ],
+ "Id": "Thermal",
+ "Name": "Thermal",
+ "Temperatures": [
+  {
+   "CurrentReading": 23,
+   "Name": "01-Inlet Ambient",
+   "Number": 1,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 9,
+     "LocationYmm": 0,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "Intake",
+   "ReadingCelsius": 23,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 42,
+   "UpperThresholdFatal": 46
+  },
+  {
+   "CurrentReading": 40,
+   "Name": "02-CPU 1",
+   "Number": 2,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 8,
+     "LocationYmm": 9,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "CPU",
+   "ReadingCelsius": 40,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 70,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 40,
+   "Name": "03-CPU 2",
+   "Number": 3,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 9,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "CPU",
+   "ReadingCelsius": 40,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 70,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 28,
+   "Name": "04-P1 DIMM 1-4",
+   "Number": 4,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 6,
+     "LocationYmm": 9,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 28,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 87,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 30,
+   "Name": "05-P1 DIMM 5-8",
+   "Number": 5,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 10,
+     "LocationYmm": 9,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 30,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 87,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 29,
+   "Name": "06-P2 DIMM 1-4",
+   "Number": 6,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 7,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 29,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 87,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 0,
+   "Name": "07-P2 DIMM 5-8",
+   "Number": 7,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 11,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 0,
+   "Status": {
+    "State": "Absent"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 0,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 35,
+   "Name": "08-HD Max",
+   "Number": 8,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 7,
+     "LocationYmm": 3,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 35,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 60,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 28,
+   "Name": "09-Chipset",
+   "Number": 9,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 2,
+     "LocationYmm": 9,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 28,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 105,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 25,
+   "Name": "10-Chipset Zone",
+   "Number": 10,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 2,
+     "LocationYmm": 10,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 25,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 85,
+   "UpperThresholdFatal": 90
+  },
+  {
+   "CurrentReading": 0,
+   "Name": "11-P/S 1",
+   "Number": 11,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 15,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "PowerSupply",
+   "ReadingCelsius": 0,
+   "Status": {
+    "State": "Absent"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 0,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 0,
+   "Name": "12-P/S 2",
+   "Number": 12,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 14,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "PowerSupply",
+   "ReadingCelsius": 0,
+   "Status": {
+    "State": "Absent"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 0,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 33,
+   "Name": "13-VR P1",
+   "Number": 13,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 8,
+     "LocationYmm": 7,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 33,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 115,
+   "UpperThresholdFatal": 120
+  },
+  {
+   "CurrentReading": 34,
+   "Name": "14-VR P2",
+   "Number": 14,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 9,
+     "LocationYmm": 14,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 34,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 115,
+   "UpperThresholdFatal": 120
+  },
+  {
+   "CurrentReading": 30,
+   "Name": "15-VR P1 Mem",
+   "Number": 15,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 12,
+     "LocationYmm": 9,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 30,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 115,
+   "UpperThresholdFatal": 120
+  },
+  {
+   "CurrentReading": 26,
+   "Name": "16-VR P1 Mem",
+   "Number": 16,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 4,
+     "LocationYmm": 9,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 26,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 115,
+   "UpperThresholdFatal": 120
+  },
+  {
+   "CurrentReading": 25,
+   "Name": "17-VR P2 Mem",
+   "Number": 17,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 5,
+     "LocationYmm": 15,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 25,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 115,
+   "UpperThresholdFatal": 120
+  },
+  {
+   "CurrentReading": 28,
+   "Name": "18-VR P2 Mem",
+   "Number": 18,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 13,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 28,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 115,
+   "UpperThresholdFatal": 120
+  },
+  {
+   "CurrentReading": 32,
+   "Name": "19-VR 5V",
+   "Number": 19,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 12,
+     "LocationYmm": 10,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 32,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 115,
+   "UpperThresholdFatal": 120
+  },
+  {
+   "CurrentReading": 33,
+   "Name": "20-VR 3.3V",
+   "Number": 20,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 12,
+     "LocationYmm": 11,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 33,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 115,
+   "UpperThresholdFatal": 120
+  },
+  {
+   "CurrentReading": 0,
+   "Name": "21-Megacell Max",
+   "Number": 21,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 0,
+     "LocationYmm": 10,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 0,
+   "Status": {
+    "State": "Absent"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 0,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 0,
+   "Name": "22-LOM",
+   "Number": 22,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 3,
+     "LocationYmm": 15,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 0,
+   "Status": {
+    "State": "Absent"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 0,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 27,
+   "Name": "23-LOM Zone",
+   "Number": 23,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 2,
+     "LocationYmm": 15,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 27,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 85,
+   "UpperThresholdFatal": 90
+  },
+  {
+   "CurrentReading": 0,
+   "Name": "24-PCI 1",
+   "Number": 24,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 6,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 0,
+   "Status": {
+    "State": "Absent"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 0,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 0,
+   "Name": "25-PCI 2",
+   "Number": 25,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 5,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 0,
+   "Status": {
+    "State": "Absent"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 0,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 0,
+   "Name": "26-PCI 3",
+   "Number": 26,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 4,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 0,
+   "Status": {
+    "State": "Absent"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 0,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 45,
+   "Name": "27-PCI 4",
+   "Number": 27,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 3,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 45,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 100,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 0,
+   "Name": "28-PCI 5",
+   "Number": 28,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 2,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 0,
+   "Status": {
+    "State": "Absent"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 0,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 0,
+   "Name": "29-PCI 6",
+   "Number": 29,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 1,
+     "LocationYmm": 13,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 0,
+   "Status": {
+    "State": "Absent"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 0,
+   "UpperThresholdFatal": 0
+  },
+  {
+   "CurrentReading": 26,
+   "Name": "30-PCI 1 Zone",
+   "Number": 30,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 6,
+     "LocationYmm": 14,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 26,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 70,
+   "UpperThresholdFatal": 75
+  },
+  {
+   "CurrentReading": 26,
+   "Name": "31-PCI 2 Zone",
+   "Number": 31,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 5,
+     "LocationYmm": 14,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 26,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 70,
+   "UpperThresholdFatal": 75
+  },
+  {
+   "CurrentReading": 26,
+   "Name": "32-PCI 3 Zone",
+   "Number": 32,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 4,
+     "LocationYmm": 14,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 26,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 70,
+   "UpperThresholdFatal": 75
+  },
+  {
+   "CurrentReading": 26,
+   "Name": "33-PCI 4 Zone",
+   "Number": 33,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 3,
+     "LocationYmm": 14,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 26,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 70,
+   "UpperThresholdFatal": 75
+  },
+  {
+   "CurrentReading": 25,
+   "Name": "34-PCI 5 Zone",
+   "Number": 34,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 2,
+     "LocationYmm": 14,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 25,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 70,
+   "UpperThresholdFatal": 75
+  },
+  {
+   "CurrentReading": 24,
+   "Name": "35-PCI 6 Zone",
+   "Number": 35,
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpSeaOfSensors.1.0.0.HpSeaOfSensors",
+     "LocationXmm": 1,
+     "LocationYmm": 14,
+     "Type": "HpSeaOfSensors.1.0.0"
+    }
+   },
+   "PhysicalContext": "SystemBoard",
+   "ReadingCelsius": 24,
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   },
+   "Units": "Celsius",
+   "UpperThresholdCritical": 70,
+   "UpperThresholdFatal": 75
+  }
+ ],
+ "Type": "ThermalMetrics.0.10.0",
+ "links": {
+  "self": {
+   "href": "/redfish/v1/Chassis/1/Thermal/"
+  }
+ }
+}

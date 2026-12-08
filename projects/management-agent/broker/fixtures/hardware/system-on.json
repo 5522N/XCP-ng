@@ -1,0 +1,294 @@
+{
+ "@odata.context": "/redfish/v1/$metadata#Systems/Members/$entity",
+ "@odata.id": "/redfish/v1/Systems/1/",
+ "@odata.type": "#ComputerSystem.1.0.1.ComputerSystem",
+ "Actions": {
+  "#ComputerSystem.Reset": {
+   "ResetType@Redfish.AllowableValues": [
+    "On",
+    "ForceOff",
+    "ForceRestart",
+    "Nmi",
+    "PushPowerButton"
+   ],
+   "target": "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset/"
+  }
+ },
+ "AssetTag": "",
+ "AvailableActions": [
+  {
+   "Action": "Reset",
+   "Capabilities": [
+    {
+     "AllowableValues": [
+      "On",
+      "ForceOff",
+      "ForceRestart",
+      "Nmi",
+      "PushPowerButton"
+     ],
+     "PropertyName": "ResetType"
+    }
+   ]
+  }
+ ],
+ "Bios": {
+  "Current": {
+   "VersionString": "P95 v2.52 (10/25/2017)"
+  }
+ },
+ "BiosVersion": "P95 v2.52 (10/25/2017)",
+ "Boot": {
+  "BootSourceOverrideEnabled": "Disabled",
+  "BootSourceOverrideSupported": [
+   "None",
+   "Cd",
+   "Hdd",
+   "Usb",
+   "Utilities",
+   "Diags",
+   "BiosSetup",
+   "Pxe",
+   "UefiShell",
+   "UefiTarget"
+  ],
+  "BootSourceOverrideTarget": "None",
+  "UefiTargetBootSourceOverride": "None",
+  "UefiTargetBootSourceOverrideSupported": [
+   "HD.Slot.4.1",
+   "Unknown.Unknown.200.2",
+   "HD.SD.1.1",
+   "CD.Emb.9.1",
+   "Generic.USB.1.1",
+   "NIC.LOM.1.1.IPv4",
+   "NIC.LOM.1.1.IPv6",
+   "Unknown.Unknown.200.1",
+   "HD.Slot.4.2"
+  ]
+ },
+ "Description": "Computer System View",
+ "EthernetInterfaces": {
+  "@odata.id": "/redfish/v1/Systems/1/EthernetInterfaces/"
+ },
+ "HostCorrelation": {
+  "HostMACAddress": [
+   "02:00:00:00:00:xx",
+   "02:00:00:00:00:xx"
+  ],
+  "HostName": "host-01.example.invalid",
+  "IPAddress": [
+   "",
+   ""
+  ]
+ },
+ "HostName": "host-01.example.invalid",
+ "Id": "1",
+ "IndicatorLED": "Off",
+ "LogServices": {
+  "@odata.id": "/redfish/v1/Systems/1/LogServices/"
+ },
+ "Manufacturer": "HPE",
+ "Memory": {
+  "Status": {
+   "HealthRollUp": "OK"
+  },
+  "TotalSystemMemoryGB": 200
+ },
+ "MemorySummary": {
+  "Status": {
+   "HealthRollUp": "OK"
+  },
+  "TotalSystemMemoryGiB": 200
+ },
+ "Model": "ProLiant ML150 Gen9",
+ "Name": "Computer System",
+ "Oem": {
+  "Hp": {
+   "@odata.type": "#HpComputerSystemExt.1.2.2.HpComputerSystemExt",
+   "Actions": {
+    "#HpComputerSystemExt.PowerButton": {
+     "PushType@Redfish.AllowableValues": [
+      "Press",
+      "PressAndHold"
+     ],
+     "target": "/redfish/v1/Systems/1/Actions/Oem/Hp/ComputerSystemExt.PowerButton/"
+    },
+    "#HpComputerSystemExt.SystemReset": {
+     "ResetType@Redfish.AllowableValues": [
+      "ColdBoot",
+      "AuxCycle"
+     ],
+     "target": "/redfish/v1/Systems/1/Actions/Oem/Hp/ComputerSystemExt.SystemReset/"
+    }
+   },
+   "AvailableActions": [
+    {
+     "Action": "PowerButton",
+     "Capabilities": [
+      {
+       "AllowableValues": [
+        "Press",
+        "PressAndHold"
+       ],
+       "PropertyName": "PushType"
+      },
+      {
+       "AllowableValues": [
+        "/Oem/Hp"
+       ],
+       "PropertyName": "Target"
+      }
+     ]
+    },
+    {
+     "Action": "ServerSigRecompute",
+     "Capabilities": [
+      {
+       "AllowableValues": [
+        "/Oem/Hp"
+       ],
+       "PropertyName": "Target"
+      }
+     ]
+    },
+    {
+     "Action": "SystemReset",
+     "Capabilities": [
+      {
+       "AllowableValues": [
+        "ColdBoot",
+        "AuxCycle"
+       ],
+       "PropertyName": "ResetType"
+      },
+      {
+       "AllowableValues": [
+        "/Oem/Hp"
+       ],
+       "PropertyName": "Target"
+      }
+     ]
+    }
+   ],
+   "Bios": {
+    "Backup": {
+     "Date": "02/17/2017",
+     "Family": "P95",
+     "VersionString": "P95 v2.40 (02/17/2017)"
+    },
+    "Current": {
+     "Date": "10/25/2017",
+     "Family": "P95",
+     "VersionString": "P95 v2.52 (10/25/2017)"
+    },
+    "UefiClass": 2
+   },
+   "DeviceDiscoveryComplete": {
+    "AMSDeviceDiscovery": "NoAMS",
+    "DeviceDiscovery": "vMainDeviceDiscoveryComplete",
+    "SmartArrayDiscovery": "Complete"
+   },
+   "IntelligentProvisioningIndex": 3,
+   "IntelligentProvisioningLocation": "System Board",
+   "IntelligentProvisioningVersion": "2.61.8",
+   "PostState": "FinishedPost",
+   "PowerAutoOn": "PowerOn",
+   "PowerOnDelay": "RandomUpTo120Sec",
+   "PowerRegulatorMode": "Dynamic",
+   "PowerRegulatorModesSupported": [
+    "OSControl",
+    "Dynamic",
+    "Max",
+    "Min"
+   ],
+   "TrustedModules": [
+    {
+     "Status": "NotPresent"
+    }
+   ],
+   "Type": "HpComputerSystemExt.1.2.2",
+   "VirtualProfile": "Inactive",
+   "links": {
+    "BIOS": {
+     "href": "/redfish/v1/systems/1/bios/"
+    },
+    "EthernetInterfaces": {
+     "href": "/redfish/v1/Systems/1/EthernetInterfaces/"
+    },
+    "FirmwareInventory": {
+     "href": "/redfish/v1/Systems/1/FirmwareInventory/"
+    },
+    "Memory": {
+     "href": "/redfish/v1/Systems/1/Memory/"
+    },
+    "NetworkAdapters": {
+     "href": "/redfish/v1/Systems/1/NetworkAdapters/"
+    },
+    "PCIDevices": {
+     "href": "/redfish/v1/Systems/1/PCIDevices/"
+    },
+    "PCISlots": {
+     "href": "/redfish/v1/Systems/1/PCISlots/"
+    },
+    "SecureBoot": {
+     "href": "/redfish/v1/Systems/1/SecureBoot/"
+    },
+    "SmartStorage": {
+     "href": "/redfish/v1/Systems/1/SmartStorage/"
+    },
+    "SoftwareInventory": {
+     "href": "/redfish/v1/Systems/1/SoftwareInventory/"
+    }
+   }
+  }
+ },
+ "Power": "On",
+ "PowerState": "On",
+ "ProcessorSummary": {
+  "Count": 2,
+  "Model": "Intel(R) Xeon(R) CPU E5-2620 v4 @ 2.10GHz",
+  "Status": {
+   "HealthRollUp": "OK"
+  }
+ },
+ "Processors": {
+  "Count": 2,
+  "ProcessorFamily": "Intel(R) Xeon(R) CPU E5-2620 v4 @ 2.10GHz",
+  "Status": {
+   "HealthRollUp": "OK"
+  }
+ },
+ "SKU": "834613-035",
+ "SerialNumber": "SN000000",
+ "Status": {
+  "Health": "Warning",
+  "State": "Enabled"
+ },
+ "SystemType": "Physical",
+ "Type": "ComputerSystem.1.0.1",
+ "UUID": "00000000-0000-0000-0000-000000000000",
+ "links": {
+  "Chassis": [
+   {
+    "href": "/redfish/v1/Chassis/1/"
+   }
+  ],
+  "EthernetInterfaces": {
+   "href": "/redfish/v1/Systems/1/EthernetInterfaces/"
+  },
+  "Logs": {
+   "href": "/redfish/v1/Systems/1/LogServices/"
+  },
+  "ManagedBy": [
+   {
+    "href": "/redfish/v1/Managers/1/"
+   }
+  ],
+  "Processors": {
+   "href": "/redfish/v1/Systems/1/Processors/"
+  },
+  "self": {
+   "href": "/redfish/v1/Systems/1/"
+  }
+ }
+}

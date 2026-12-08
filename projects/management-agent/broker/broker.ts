@@ -41,6 +41,7 @@ import { EgressCounter, lifecycleFromTags, metricsFromStats, sandboxFindings, ty
 import { sbxSelftest } from "./sbx-selftest.ts";
 import { createGuard, parseGwLog, type GwEvent } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
+import { hardwareSelftest } from "./hardware-selftest.ts";
 import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, patchTriggerDue, remediationProblem, type KrVm } from "./autopilot.ts";
 import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
@@ -2747,6 +2748,8 @@ async function selftest(): Promise<number> {
 			check("winsweep: the same output with CR LF NOT turned into LF fails visibly (never 'ok, 0 lines')", crlf.status === "failed", crlf.status);
 		}
 		await guardSelftest(check);
+		// Phase 12: the hardware monitor's parsers and rules (hw-rules.ts) on fixtures.
+		await hardwareSelftest(check);
 		await autopilotSelftest(check);
 		// The plan store's own checks (plans-selftest.ts: key namespaces, containment at dispatch, input limits, passkey store).
 		await plansSelftest(check);
