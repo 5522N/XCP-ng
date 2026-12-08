@@ -113,6 +113,9 @@ export function parseLogPage(j: any): LogEntry[] {
 
 // Xen's ring buffer also holds harmless boot lines ("MCA Capability: ..."), so only lines that report an actual error count.
 const XEN_ERROR_RE = /machine check|hardware error|uncorrect|unrecoverable|\bfatal\b|\bpanic\b|\bMCE:/i;
+// Live capture 2026-12-08: a healthy boot also prints "Intel machine check reporting enabled", "Machine check polling timer
+// started" and "ACPI: MCEJ" (a table name); hw-read.sh's grep is broad on purpose, so these are dropped here.
+const XEN_BENIGN_RE = /reporting enabled|polling timer started|MCA Capability|ACPI: MCEJ/i;
 
 /**
  * The dom0 read script's output: sections start with a line "### <name>" and hold that command's raw output
@@ -144,7 +147,7 @@ export function parseDom0(text: string): { ctrl: Ctrl | null; xen: string[] } {
 		}
 		ctrl = { slot: Number(slotText), status, tempC: t === "" ? null : Number(t), firmware: field(detail, /^\s*Firmware Version:\s*(.+)$/), arrays, disks };
 	}
-	return { ctrl, xen: (sec["xl-dmesg"] ?? []).filter((l) => XEN_ERROR_RE.test(l)).map((l) => l.trim()) };
+	return { ctrl, xen: (sec["xl-dmesg"] ?? []).filter((l) => XEN_ERROR_RE.test(l) && !XEN_BENIGN_RE.test(l)).map((l) => l.trim()) };
 }
 
 /** The iLO sensor for the card in PCI slot N: its name ends "PCI N" ("27-PCI 4"; the "PCI 4 Zone" sensor is another). */

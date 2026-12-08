@@ -1,0 +1,87 @@
+### ssacli-status
+
+Smart HBA H240 in Slot 4 (RAID Mode)
+   Controller Status: OK
+
+### ssacli-detail
+
+Smart HBA H240 in Slot 4 (RAID Mode)
+   Bus Interface: PCI
+   Slot: 4
+   Serial Number: SN000000
+   Cache Serial Number: SN000000
+   Controller Status: OK
+   Hardware Revision: B
+   Firmware Version: 7.00
+   Firmware Supports Online Firmware Activation: False
+   Rebuild Priority: High
+   Expand Priority: Medium
+   Surface Scan Delay: 3 secs
+   Surface Scan Mode: Idle
+   Parallel Surface Scan Supported: Yes
+   Current Parallel Surface Scan Count: 1
+   Max Parallel Surface Scan Count: 16
+   Queue Depth: Automatic
+   Monitor and Performance Delay: 60  min
+   Elevator Sort: Enabled
+   Degraded Performance Optimization: Disabled
+   Wait for Cache Room: Disabled
+   Surface Analysis Inconsistency Notification: Disabled
+   Post Prompt Timeout: 15 secs
+   Cache Board Present: False
+   Drive Write Cache: Enabled
+   Controller Memory Size: 0.2
+   SATA NCQ Supported: True
+   Spare Activation Mode: Activate on physical drive failure (default)
+   Controller Temperature (C): 47
+   Number of Ports: 2 Internal only
+   Encryption: Not Set
+   Express Local Encryption: False
+   Driver Name: hpsa
+   Driver Version: 3.4.20
+   Driver Supports SSD Smart Path: True
+   PCI Address (Domain:Bus:Device.Function): 0000:03:00.0
+   Negotiated PCIe Data Rate: PCIe 3.0 x8 (7880 MB/s)
+   Controller Mode: RAID Mode
+   Pending Controller Mode: RAID
+   Port Max Phy Rate Limiting Supported: False
+   Latency Scheduler Setting: Disabled
+   Current Power Mode: MaxPerformance
+   Survival Mode: Enabled
+   Host Serial Number: SN000001
+   Sanitize Erase Supported: True
+   Primary Boot Volume: None
+   Secondary Boot Volume: None
+
+
+### ssacli-config
+
+Smart HBA H240 in Slot 4 (RAID Mode)      (sn: SN000000)
+
+
+
+   Internal Drive Cage at Port 1I, Box 2, OK
+
+
+
+   Internal Drive Cage at Port 2I, Box 0, OK
+
+
+   Port Name: 1I
+
+   Port Name: 2I
+
+   Array A (SAS, Unused Space: 1  MB)
+
+      logicaldrive 1 (1.82 TB, RAID 1+0, OK)
+
+      physicaldrive 1I:2:1 (port 1I:box 2:bay 1, SAS HDD, 1 TB, OK)
+      physicaldrive 1I:2:2 (port 1I:box 2:bay 2, SAS HDD, 1 TB, OK)
+      physicaldrive 1I:2:3 (port 1I:box 2:bay 3, SAS HDD, 1 TB, OK)
+      physicaldrive 1I:2:4 (port 1I:box 2:bay 4, SAS HDD, 1 TB, OK)
+
+
+### xl-dmesg
+(XEN) [0000000000000001] ACPI: MCEJ 7B7FC000, 0130 (r1 HP     ProLiant        1 INTL  100000D)
+(XEN) [0000000000000002] CPU0: Intel machine check reporting enabled
+(XEN) [   12.302150] mcheck_poll: Machine check polling timer started.

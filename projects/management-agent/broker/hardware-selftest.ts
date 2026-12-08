@@ -8,6 +8,7 @@ import {
 	controllerSlotSensor, DEFAULT_HW_CONFIG, evaluate, parseDom0, parseLogPage, parsePower, parseSystem, parseThermal, pctOfCritical,
 	type Baseline, type Ctrl, type Finding, type LogEntry, type Prev, type Readings,
 } from "./hw-rules.ts";
+import { createIlo, IloError } from "./ilo.ts";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "hardware");
 const json = (n: string) => JSON.parse(readFileSync(join(FIX, n), "utf8"));
@@ -216,4 +217,95 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 	const pin: Prev = { hot: { ctrl: 1 }, seenLog: { iml: "30", iel: "30" } };
 	evaluate(hotR(82), cfg, base, pin);
 	check("hw: evaluate does not modify the prev it is given", pin.hot.ctrl === 1 && pin.seenLog.iml === "30");
+
+	// ---- the real dom0 output (captured read-only 2026-12-08, serials replaced) ----
+	const live = parseDom0(text("dom0-live-2026-12-08.txt"));
+	check("hw: the live ssacli shapes ('in Slot 4 (RAID Mode)', blank lines, drive cages) parse to slot, status, 47 C, 1 array, 4 disks",
+		live.ctrl?.slot === 4 && live.ctrl.status === "OK" && live.ctrl.tempC === 47 && live.ctrl.firmware === "7.00" && live.ctrl.arrays.length === 1 && live.ctrl.disks.length === 4
+		&& live.ctrl.disks.every((d) => d.status === "OK"), JSON.stringify(live.ctrl));
+	check("hw: Xen's harmless boot lines ('machine check reporting enabled', 'polling timer started', 'ACPI: MCEJ') are not hardware errors",
+		live.xen.length === 0, JSON.stringify(live.xen));
+	check("hw: a real machine-check report is still a Xen error", parseDom0("### xl-dmesg\n(XEN) [1] CMCI: MCE: Hardware Error on CPU3\n(XEN) Machine check: uncorrectable error\n").xen.length === 2);
+
+	// ---- iLO client (phase 12 task 3), against a fake run: no host, no Keychain ----
+	const PIN = "sha256//" + "A".repeat(43) + "=";
+	type Call = { cmd: string; args: string[]; input?: string };
+	const mk = (reply: (c: Call) => { code: number; out: string; err?: string; incomplete?: "time limit" | "output limit" }, creds: any = { user: "mon", pass: "s3cr3t-pw" }) => {
+		const calls: Call[] = [], roles: string[] = [];
+		const run = async (cmd: string, args: string[], o: any = {}) => { const c = { cmd, args, input: o.input }; calls.push(c); const r = reply(c); return { err: "", ...r }; };
+		const ilo = createIlo({ host: "192.0.2.3", pin: PIN, cred: async (role) => { roles.push(role); return creds; }, run: run as any });
+		return { ilo, calls, roles };
+	};
+	const http = (status: number, body: unknown) => ({ code: 0, out: `${typeof body === "string" ? body : JSON.stringify(body)}\n${status}` });
+	const kindOf = async (p: Promise<any>) => { try { await p; return "none"; } catch (e) { return e instanceof IloError ? e.kind : "other:" + String(e); } };
+
+	const g = mk(() => http(200, { PowerState: "On" }));
+	const gv = await g.ilo.get("Systems/1/");
+	check("ilo: get returns the parsed JSON body", gv?.PowerState === "On");
+	const gc = g.calls[0];
+	check("ilo: get runs curl with the pin, a 20 s limit, -K - and the URL under /redfish/v1/",
+		gc.cmd === "curl" && gc.args.includes("--pinnedpubkey") && gc.args[gc.args.indexOf("--pinnedpubkey") + 1] === PIN && gc.args.includes("--max-time") && gc.args[gc.args.indexOf("--max-time") + 1] === "20"
+		&& gc.args.includes("-K") && gc.args[gc.args.indexOf("-K") + 1] === "-" && gc.args.some((a) => a === "https://192.0.2.3/redfish/v1/Systems/1/"), JSON.stringify(gc.args));
+	check("ilo: the credentials reach curl on stdin only, never in argv", gc.input === 'user = "mon:s3cr3t-pw"\n' && !gc.args.join(" ").includes("s3cr3t") && !gc.args.join(" ").includes("mon:"), JSON.stringify(gc.input));
+	check("ilo: get asks for the monitor role", JSON.stringify(g.roles) === '["monitor"]');
+	check("ilo: a quote or backslash in a password is escaped for the curl config", await (async () => { const m = mk(() => http(200, {}), { user: "mon", pass: 'a"b\\c' }); await m.ilo.get("x/"); return m.calls[0].input === 'user = "mon:a\\"b\\\\c"\n'; })());
+	check("ilo: a newline in the credentials is refused before curl runs", await (async () => { const m = mk(() => http(200, {}), { user: "mon", pass: "a\nb" }); const k = await kindOf(m.ilo.get("x/")); return k === "auth" && m.calls.length === 0; })());
+
+	const e90 = mk(() => ({ code: 90, out: "" }));
+	check("ilo: curl exit 90 is IloError kind pin", await kindOf(e90.ilo.get("Systems/1/")) === "pin");
+	check("ilo: curl exit 28 is kind timeout; a killed curl (time limit) too", await kindOf(mk(() => ({ code: 28, out: "" })).ilo.get("x/")) === "timeout" && await kindOf(mk(() => ({ code: 1, out: "", incomplete: "time limit" })).ilo.get("x/")) === "timeout");
+	check("ilo: other curl failures (refused, DNS) are kind http", await kindOf(mk(() => ({ code: 7, out: "" })).ilo.get("x/")) === "http");
+	check("ilo: HTTP 401 and 403 are kind auth", await kindOf(mk(() => http(401, { error: {} })).ilo.get("x/")) === "auth" && await kindOf(mk(() => http(403, "")).ilo.get("x/")) === "auth");
+	check("ilo: HTTP 404 and 500 are kind http", await kindOf(mk(() => http(404, { error: {} })).ilo.get("x/")) === "http" && await kindOf(mk(() => http(500, "")).ilo.get("x/")) === "http");
+	check("ilo: a 200 with a body that is not JSON is kind parse", await kindOf(mk(() => http(200, "<html>")).ilo.get("x/")) === "parse");
+	check("ilo: a bad pin is refused before run is called (kind pin)", await (async () => {
+		let n = 0; const run = async () => { n++; return { code: 0, out: "{}\n200", err: "" }; };
+		let all = true;
+		for (const pin of ["", "sha256//short=", "/etc/ssl/key.pem", PIN + ";bad", ";" + PIN]) {
+			const ilo = createIlo({ host: "192.0.2.3", pin, cred: async () => ({ user: "u", pass: "p" }), run: run as any });
+			all = all && (await kindOf(ilo.get("x/"))) === "pin";
+		}
+		const two = createIlo({ host: "192.0.2.3", pin: `${PIN};${PIN}`, cred: async () => ({ user: "u", pass: "p" }), run: run as any });
+		await two.get("x/");
+		return all && n === 1; // only the valid two-hash pin reached run
+	})());
+	check("ilo: cred returning null is refused (kind auth), no request is made", await (async () => { const m = mk(() => http(200, {}), null); const k = await kindOf(m.ilo.get("x/")); return k === "auth" && m.calls.length === 0; })());
+
+	// getLogTail: page size 30; IML and IEL both hold the OLDEST entries on page 1 (live check 2026-12-08: IML 82 entries, IEL 305),
+	// so the newest are on the last page. A short last page also reads the page before it.
+	const entry = (i: number) => ({ Id: String(i), Created: "2026-12-08T10:00:00Z", Severity: "OK", Message: "m" + i });
+	const pager = (count: number) => (c: Call) => {
+		const url = c.args[c.args.length - 1]; const page = Number(/page=(\d+)/.exec(url)?.[1] ?? 1);
+		const from = (page - 1) * 30 + 1, to = Math.min(count, page * 30);
+		return http(200, { "Members@odata.count": count, Items: Array.from({ length: Math.max(0, to - from + 1) }, (_, k) => entry(from + k)) });
+	};
+	const pages = (calls: Call[]) => calls.map((c) => /page=(\d+)/.exec(c.args[c.args.length - 1])?.[1] ?? (c.args[c.args.length - 1].includes("?") ? "?" : "none"));
+	const t80 = mk(pager(80)); const e80 = await t80.ilo.getLogTail("IML");
+	check("ilo: getLogTail IML with 80 entries requests only the first count read and page 3, and returns LogEntry objects",
+		JSON.stringify(pages(t80.calls.slice(-1))) === '["3"]' && e80.length === 20 && e80[0].id === "61" && e80[19].id === "80", JSON.stringify(pages(t80.calls)));
+	const t61 = mk(pager(61)); const e61 = await t61.ilo.getLogTail("IML");
+	check("ilo: getLogTail IML with 61 entries requests page 3 (1 entry) and page 2, in time order", JSON.stringify(pages(t61.calls).slice(-2)) === '["3","2"]' && e61.length === 31 && e61[0].id === "31" && e61[30].id === "61", JSON.stringify(pages(t61.calls)));
+	const t305 = mk(pager(305)); const e305 = await t305.ilo.getLogTail("IEL");
+	check("ilo: getLogTail IEL with 305 entries reads the last page 11 (5 entries) and page 10, from the Managers path",
+		JSON.stringify(pages(t305.calls).slice(-2)) === '["11","10"]' && e305.length === 35 && e305[34].id === "305" && t305.calls.every((c) => c.args[c.args.length - 1].includes("/Managers/1/LogServices/IEL/Entries/")), JSON.stringify(pages(t305.calls)));
+	check("ilo: getLogTail with 5 entries makes one request (the count read is page 1) and returns all 5",
+		await (async () => { const m = mk(pager(5)); const e = await m.ilo.getLogTail("IML"); return m.calls.length === 1 && e.length === 5; })());
+	check("ilo: getLogTail with an empty log gives an empty list", (await mk(pager(0)).ilo.getLogTail("IEL")).length === 0);
+	check("ilo: getLogTail goes through parseLogPage (Updated wins over Created)", await (async () => {
+		const m = mk(() => http(200, { "Members@odata.count": 1, Items: [{ Id: "9", Created: "2020-01-01T00:00:00Z", Oem: { Hp: { Updated: "2026-01-01T00:00:00Z", EventNumber: 7 } }, Severity: "Critical", Message: "x" }] }));
+		const e = await m.ilo.getLogTail("IML"); return e[0].created === "2026-01-01T00:00:00Z" && e[0].event === 7;
+	})());
+
+	// reset: POST with the admin role
+	const rs = mk(() => http(200, { error: { code: "iLO.0.10.ExtendedInfo", "@Message.ExtendedInfo": [{ MessageID: "iLO.2.0.Success" }] } }));
+	const rr = await rs.ilo.reset("Nmi");
+	const rc = rs.calls[0];
+	check("ilo: reset('Nmi') POSTs {\"ResetType\":\"Nmi\"} to Systems/1/Actions/ComputerSystem.Reset/ with the admin role",
+		JSON.stringify(rs.roles) === '["admin"]' && rc.args.includes("POST") && rc.args[rc.args.indexOf("-d") + 1] === '{"ResetType":"Nmi"}'
+		&& rc.args[rc.args.length - 1] === "https://192.0.2.3/redfish/v1/Systems/1/Actions/ComputerSystem.Reset/" && rc.args.some((a) => /Content-Type: application\/json/i.test(a)) && rr.ok === true, JSON.stringify([rc.args, rr]));
+	check("ilo: reset refuses an unknown type before any request", await (async () => { const m = mk(() => http(200, {})); const k = await kindOf((m.ilo.reset as any)("Delete")); return k !== "none" && m.calls.length === 0; })());
+	const rf = await mk(() => http(400, { error: { "@Message.ExtendedInfo": [{ MessageID: "Base.0.10.PropertyValueNotInList" }] } })).ilo.reset("ForceRestart");
+	check("ilo: reset reports a refusal as ok:false with the status, and never throws on an HTTP error", rf.ok === false && /400/.test(rf.detail), JSON.stringify(rf));
+	const rpin = await mk(() => ({ code: 90, out: "" })).ilo.reset("PushPowerButton");
+	check("ilo: reset on a pin mismatch reports ok:false (no request reached the iLO)", rpin.ok === false && /pin/i.test(rpin.detail), JSON.stringify(rpin));
 }
