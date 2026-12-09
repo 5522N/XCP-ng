@@ -278,6 +278,15 @@ export const MOCK_TRANSCRIPT = [
 	{ id: 7, kind: "pi.compaction", role: "user", text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\n## Goal\n- Patch **db-01** and check `web-02`\n\n## Progress\n### Done\n- [x] Rebooted db-01 (approved with Touch ID)\n- [ ] Re-read the inventory\n\n> waiting for the 6-hourly collection\n\n<img src=x onerror=alert(1)>\n</summary>" },
 ];
 
+/** The usual live case between fresh dom0 reads: no tempC on this tick, the last real ssacli sample (52 C) taken 3 minutes
+ *  ago in ctrl_last, which the panel shows with its age. */
+export function mockHardwareBetween() {
+	const h = structuredClone(MOCK_MISC.hardware);
+	h.readings.ctrl.tempC = null;
+	h.ctrl_last = { tempC: 52, at: new Date(Date.now() - 3 * 60_000).toISOString() };
+	return h;
+}
+
 /** The critical variant of the hardware fixture: the controller at 82 C (past its 80 C limit), an overheat action under way
  *  and a critical finding, so the console shows its alert style. */
 export function mockHardwareCritical() {

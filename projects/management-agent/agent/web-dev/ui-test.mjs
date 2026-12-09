@@ -290,6 +290,10 @@ check("hardware: an all-clear fixture has no alert style", (await ev(`document.q
 await ev(`(window.__mock.hwVariant.v = "critical", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(500);
 await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(900);
 check("hardware: a critical fixture shows the alert style, a hot controller bar and the action", (await ev(`document.querySelector("#hw").classList.contains("hw-alert")`)) === true && (await ev(`document.querySelector("#hw .hw-ctrl-bar").classList.contains("hot")`)) === true && /critical/.test(await ev(`document.querySelector("#hw .hw-findings").textContent`)) && /web-01/.test(await ev(`document.querySelector("#hw .hw-last").textContent`)));
+// Between fresh dom0 reads the tick has no controller temperature: the panel shows the last real sample with its age.
+await ev(`(window.__mock.hwVariant.v = "between", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(500);
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(900);
+check("hardware: between dom0 reads the controller shows its last real reading with its age (52 of 80 C, 3 min ago)", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "65%" && /52 C of 80 C · 3 min ago/.test(await ev(`document.querySelector("#hw .hw-ctrl").textContent`)) && !/no temperature/.test(await ev(`document.querySelector("#hw .hw-ctrl").textContent`)));
 await ev(`(window.__mock.hwVariant.v = "ok", true)`);
 
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));

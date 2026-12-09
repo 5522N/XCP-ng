@@ -283,6 +283,10 @@ export function createHardware(d: HardwareDeps) {
 		power: null as Readings["psus"] | null, powerOk: null as boolean | null,
 		imlNew: null as LogEntry[] | null, imlOk: null as boolean | null, ielNew: null as LogEntry[] | null, ielOk: null as boolean | null,
 		dom0: null as { ctrl: Ctrl | null; xen: string[] } | null, dom0Ok: null as boolean | null, ctrlFresh: false,
+		// The last REAL controller temperature and when ssacli gave it. For display only (status ctrl_last): the rules
+		// still see each sample once (readings.ctrl.tempC is null on the ticks between fresh reads), so a stale value
+		// shown here can never count as a second reading. Kept when a later read fails, so the age tells how old it is.
+		ctrlLast: null as { tempC: number; at: string } | null,
 		why: {} as Record<string, string>, at: null as string | null,
 	};
 	let dom0Inflight: Promise<void> | null = null;
@@ -292,6 +296,7 @@ export function createHardware(d: HardwareDeps) {
 			try {
 				const out = parseDom0(await d.dom0Read());
 				slow.dom0 = out; slow.dom0Ok = true; slow.ctrlFresh = true; delete slow.why.dom0;
+				if (out.ctrl && typeof out.ctrl.tempC === "number") slow.ctrlLast = { tempC: out.ctrl.tempC, at: iso(now()) };
 				// The controller's slot and firmware from the first ssacli read that has a controller (hw-rules keeps the
 				// fixed limits and the offline rule on that slot when ssacli later stops answering).
 				if (out.ctrl && S.base.ctrlSlot === undefined) S.base.ctrlSlot = out.ctrl.slot;
@@ -950,7 +955,7 @@ export function createHardware(d: HardwareDeps) {
 			readings: S.readings, findings: shown, baseline: S.base, a1: S.st.a1, a2: S.st.a2, lastResetAt: S.st.lastResetAt, breaker: S.st.breaker,
 			silentSince: S.st.silentSince, wouldAct: S.st.wouldAct.slice(-20),
 			stale: (S.readings?.stale ?? []).filter((s) => !pending.includes(s)), pending, stale_why: tickWhy,
-			vm_names: vmNames, xo_uuid_missing: xoUuid === "", xo_uuid_not_found: xoNotFound, overheat_actions_disabled: xoUuid === "" ? "SITE_XO_UUID is not set: A1 and A1b refuse to act" : xoNotFound ? "SITE_XO_UUID matches no VM in XO's list: A1 and A1b refuse to act" : null, a2_starts: S.a2x, last_tick: S.lastTickAt, last_complete_tick: lastCompleteTick, last_slow: slow.at, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
+			vm_names: vmNames, xo_uuid_missing: xoUuid === "", xo_uuid_not_found: xoNotFound, overheat_actions_disabled: xoUuid === "" ? "SITE_XO_UUID is not set: A1 and A1b refuse to act" : xoNotFound ? "SITE_XO_UUID matches no VM in XO's list: A1 and A1b refuse to act" : null, a2_starts: S.a2x, last_tick: S.lastTickAt, last_complete_tick: lastCompleteTick, last_slow: slow.at, ctrl_last: slow.ctrlLast, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
 		};
 	}
 

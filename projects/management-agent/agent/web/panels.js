@@ -100,10 +100,17 @@ export function renderHardware(hw) {
 	const ctrlLimit = cfg.ctrl?.critical ?? 80;
 	let ctrlEl = h("div", { class: "hint hw-ctrl", text: "RAID controller: no reading (ssacli did not answer)" });
 	if (c) {
-		const cb = bar(typeof c.tempC === "number" ? (c.tempC / ctrlLimit) * 100 : 0, ((cfg.ctrl?.alert ?? 75) / ctrlLimit) * 100);
+		// The broker passes ssacli's temperature to the rules only on the tick right after a fresh dom0 read (each sample
+		// counts once), so most ticks carry no tempC. Show the last real sample instead (hw.ctrl_last), with its age, so
+		// the panel is not blank nine ticks in ten. Display only: nothing here feeds a decision.
+		const last = hw.ctrl_last && typeof hw.ctrl_last.tempC === "number" ? hw.ctrl_last : null;
+		const tempC = typeof c.tempC === "number" ? c.tempC : last ? last.tempC : null;
+		const ageMin = typeof c.tempC !== "number" && last ? Math.max(0, Math.round((Date.now() - Date.parse(last.at)) / 60000)) : null;
+		const age = ageMin === null || Number.isNaN(ageMin) ? "" : ageMin < 1 ? " · just now" : ageMin < 120 ? ` · ${ageMin} min ago` : ` · ${Math.round(ageMin / 60)} h ago`;
+		const cb = bar(typeof tempC === "number" ? (tempC / ctrlLimit) * 100 : 0, ((cfg.ctrl?.alert ?? 75) / ctrlLimit) * 100);
 		cb.classList.add("hw-ctrl-bar");
 		ctrlEl = h("div", { class: "hw-ctrl" },
-			h("div", { class: "barline" }, h("span", { text: `RAID controller · ${hwOk(c.status) ? "OK" : clip(c.status, 30)} · firmware ${clip(c.firmware, 20) || "?"}` }), h("span", { class: "mono", text: typeof c.tempC === "number" ? `${c.tempC} C of ${ctrlLimit} C` : "no temperature" }), cb),
+			h("div", { class: "barline" }, h("span", { text: `RAID controller · ${hwOk(c.status) ? "OK" : clip(c.status, 30)} · firmware ${clip(c.firmware, 20) || "?"}` }), h("span", { class: "mono", text: typeof tempC === "number" ? `${tempC} C of ${ctrlLimit} C${age}` : "no temperature" }), cb),
 			h("div", { class: "hw-arrays" }, (Array.isArray(c.arrays) ? c.arrays : []).map((a) => h("span", { class: `hw-item${hwOk(a.status) ? "" : " bad"}`, text: `${clip(a.name, 30)} · ${clip(a.status, 40)}` }))),
 			h("div", { class: "hw-disks" }, (Array.isArray(c.disks) ? c.disks : []).map((d) => h("span", { class: `hw-item${hwOk(d.status) ? "" : " bad"}`, text: `disk ${clip(d.bay, 20)} · ${clip(d.status, 30)}` }))));
 	}

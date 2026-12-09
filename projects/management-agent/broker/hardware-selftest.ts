@@ -530,6 +530,15 @@ async function hardwareLoopSelftest(check: Check) {
 			await h.slowTick(); await step(e, h); setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h);
 			check("loop A1: XO (by uuid, reporting no address) is not shut down; a running guest without an address IS", !e.shutdowns.includes("u-xo") && e.shutdowns.includes("u-noip") && e.shutdowns.length === 5, JSON.stringify(e.shutdowns));
 		}
+		// ---- ctrl_last on a healthy host: the ticks between fresh dom0 reads carry no temperature, the display still has one ----
+		{
+			const e = newEnv({ overheat: "observe" }); e.dom0 = ctrlTemp(46); const h = mk(e);
+			await h.slowTick(); await step(e, h); await step(e, h);
+			const cs: any = h.status();
+			check("loop: a cool controller between fresh reads: readings.ctrl.tempC is null, ctrl_last shows 46 C with its time",
+				cs.readings?.ctrl?.status === "OK" && cs.readings.ctrl.tempC === null && cs.ctrl_last?.tempC === 46 && cs.ctrl_last.at === new Date(Date.parse(cs.last_slow)).toISOString(),
+				JSON.stringify({ last: cs.ctrl_last, ctrl: cs.readings?.ctrl?.tempC, slow: cs.last_slow }));
+		}
 		// ---- a replayed ssacli sample is not a second reading ----
 		{
 			const e = newEnv({ overheat: "act" }); e.dom0 = ctrlTemp(85); const h = mk(e);
@@ -538,6 +547,10 @@ async function hardwareLoopSelftest(check: Check) {
 			await step(e, h, 4);
 			check("loop: one ssacli sample at 85 C (dom0 unreadable afterwards) never becomes critical: no shutdown", e.shutdowns.length === 0 && !(h.status() as any).findings.some((f: any) => f.level === "critical"), JSON.stringify((h.status() as any).findings));
 			check("loop: the failed dom0 read is listed as stale", (h.status() as any).stale.includes("dom0"), JSON.stringify((h.status() as any).stale));
+			// The display keeps the last real sample (with its time) while the rules see none: ctrl_last is for people only.
+			const cs: any = h.status();
+			check("loop: ctrl_last keeps the last real ssacli sample (85 C, with its time) while readings.ctrl carries no temperature",
+				cs.ctrl_last?.tempC === 85 && typeof cs.ctrl_last?.at === "string" && !Number.isNaN(Date.parse(cs.ctrl_last.at)) && (cs.readings?.ctrl?.tempC ?? null) === null, JSON.stringify({ last: cs.ctrl_last, ctrl: cs.readings?.ctrl }));
 		}
 		{
 			// The re-read is still running at the next ticks (a slow ssh): the old sample must not be counted again meanwhile.
