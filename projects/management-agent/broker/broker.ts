@@ -1512,7 +1512,9 @@ function hardwareDeps() {
 		probes: async () => {
 			const keep = keepRunning(), ips = keepIpsRead();
 			const targets = Object.entries(keep).filter(([n]) => typeof ips[n] === "string" && isIP(ips[n]) === 4);
-			const [dom0, xapi, xo, keepOk, router, ilo] = await Promise.all([
+			// xoUp, not xo: a destructured `xo` would shadow the xo() API call inside its own initialiser (TDZ: "Cannot access 'xo' before
+			// initialization"), which made every probe round fail and kept the hung scope blind (found live 2026-12-09 00:05).
+			const [dom0, xapi, xoUp, keepOk, router, ilo] = await Promise.all([
 				// A real ssh exchange: a TCP connect to port 22 can succeed on a dom0 whose storage has hung.
 				run("/usr/bin/ssh", SSH_DOM0, { input: "echo hw-probe-ok\n", timeoutMs: 20_000 }).then((r) => r.code === 0 && r.out.includes("hw-probe-ok")),
 				// XAPI through XO: XO's host record says Running (XO serves the pool from its XAPI connection).
@@ -1524,7 +1526,7 @@ function hardwareDeps() {
 				routerAnswers(),
 				probe2(SITE.ilo, 443),
 			]);
-			return { dom0, xapi, xo, keep: keepOk, router, ilo };
+			return { dom0, xapi, xo: xoUp, keep: keepOk, router, ilo };
 		},
 		vms: async (): Promise<HwVm[]> => {
 			const list = (await within(vms(), 10_000, "XO VM list")) as any[];
