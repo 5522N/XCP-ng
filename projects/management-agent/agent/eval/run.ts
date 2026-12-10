@@ -20,7 +20,8 @@
 //
 // Never competes with the owner: before each case it asks the agent's GET /api/status and waits in 30 s steps while
 // `busy` is true. A status that is not HTTP 200 with a boolean `busy` (agent down, or older than the busy flag) stops
-// the run: it is never read as idle.
+// the run: it is never read as idle. Inputs (cases, labels) and the first status are checked before an earlier run's
+// results or summary are touched.
 //
 // Outcomes: a finished answer is scored; the turn limit (12, as live) and the 8-minute case limit are behaviours and
 // score as fails (verdictGot "none", with a note); any other failure (the proxy refusing the token, the model
@@ -193,6 +194,17 @@ async function main(): Promise<number> {
 	const contextWindow = envInt("MODEL_CONTEXT", 65536, 4096);
 	const maxTokens = Math.min(envInt("MODEL_MAX_TOKENS", 8192, 256), contextWindow - 1);
 
+	// Inputs are validated, and the agent asked once, BEFORE anything of an earlier run is touched: a labels typo, a
+	// wrong --cases path or a stopped agent must not wipe the previous results or summary.
+	let labels: Map<string, Label>, all: Case[];
+	try { labels = loadLabels(a.labels); all = loadCases(a.cases); }
+	catch (e: any) { say(`eval: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+	if (!all.length) { say(`eval: no cases in ${a.cases}`); return 65; }
+	const selected = a.only ? all.filter((c) => a.only!.has(c.id)) : all;
+	if (!selected.length) { say("eval: --only names no case in the cases folder"); return 65; }
+	try { await waitIdle(agentUrl, apiToken, stepMs); }
+	catch (e: any) { say(`eval: ${e.message}; nothing run, earlier results left as they were`); return 3; }
+
 	const pv = promptVersion();
 	fs.mkdirSync(a.out, { recursive: true, mode: 0o700 });
 	fs.chmodSync(a.out, 0o700);
@@ -201,9 +213,7 @@ async function main(): Promise<number> {
 	fs.rmSync(sumFile, { force: true });
 	if (!a.resume) write600(resFile, "");
 	const done = new Set(readResults(resFile).map((l) => l?.id));
-
-	const labels = loadLabels(a.labels);
-	let cases = loadCases(a.cases).filter((c) => (!a.only || a.only.has(c.id)) && !done.has(c.id));
+	let cases = selected.filter((c) => !done.has(c.id));
 	if (a.max) cases = cases.slice(0, a.max);
 
 	const model: Model<"openai-completions"> = {
@@ -254,4 +264,5 @@ function writeSummary(model: string, pv: string, resFile: string, sumFile: strin
 	return sum;
 }
 
-if (import.meta.main) process.exit(await main());
+// Any unexpected error ends the run with one line, never a stack trace (it could quote case data at length).
+if (import.meta.main) process.exit(await main().catch((e: any) => { say(`eval: failed: ${String(e?.message ?? e).slice(0, 200)}`); return 1; }));

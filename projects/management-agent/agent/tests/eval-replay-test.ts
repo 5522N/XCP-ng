@@ -103,7 +103,7 @@ const textOf = (r: any) => r.output.map((p: any) => p.text).join("");
 type Req = { body: any; auth: string };
 /** A fake OpenAI-compatible chat server. `mode` picks the behaviour: "ok" (a tool call, then the final report once the
  *  request holds a tool message), "hang" (never answers), "401" (refuses). Requests are recorded. */
-function fakeModel(mode: { m: "ok" | "hang" | "401" }) {
+function fakeModel(mode: { m: "ok" | "hang" | "401" | "unknown" }) {
 	const reqs: Req[] = [];
 	const srv = createServer((req, res) => {
 		let data = "";
@@ -117,9 +117,13 @@ function fakeModel(mode: { m: "ok" | "hang" | "401" }) {
 			res.writeHead(200, { "content-type": "text/event-stream" });
 			const chunk = (delta: any, finish: string | null) => res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
 			const hasTool = Array.isArray(body.messages) && body.messages.some((m: any) => m.role === "tool");
-			if (!hasTool) {
-				// Omits the optional argument the recording also lacks: validation must not add a default that breaks the match.
-				// metrics_query omits its optional `hours`, as the recording does.
+			if (!hasTool && mode.m === "unknown") {
+				// A tool the replay does not install (named in the triage prompt, but in sandbox.ts).
+				chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_9", type: "function", function: { name: "sandbox_list", arguments: "{}" } }] }, null);
+				chunk({}, "tool_calls");
+			} else if (!hasTool) {
+				// metrics_query omits its optional `hours`, as the recording does: validation must not add a default that
+				// breaks the match.
 				chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "vm_get", arguments: JSON.stringify({ name: "guest-a" }) } },
 					{ index: 1, id: "call_2", type: "function", function: { name: "metrics_query", arguments: JSON.stringify({ series: "hw.inlet" }) } }] }, null);
 				chunk({}, "tool_calls");
@@ -176,7 +180,7 @@ function runRunner(modelPort: number, agentPort: number, extra: string[] = [], e
 }
 const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 
-const mode = { m: "ok" as "ok" | "hang" | "401" };
+const mode = { m: "ok" as "ok" | "hang" | "401" | "unknown" };
 const model = fakeModel(mode);
 const agent = fakeAgent([false]);
 const mPort = await listen(model.srv);
@@ -232,8 +236,28 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	const oPort = await listen(old);
 	const before = model.reqs.length;
 	const r = await runRunner(mPort, oPort);
-	check("a status with no boolean busy stops the run before any model call", r.code !== 0 && model.reqs.length === before && r.err.trim().split("\n").length >= 1, JSON.stringify({ code: r.code, err: r.err.slice(0, 300) }));
+	check("a status with no boolean busy stops the run before any model call, leaving the earlier results and summary",
+		r.code === 3 && model.reqs.length === before && readLines(resFile).length === 1 && fs.existsSync(sumFile), JSON.stringify({ code: r.code, err: r.err.slice(0, 300) }));
 	old.close();
+}
+{
+	// Bad inputs are refused before anything of the earlier run is touched.
+	const goodLabels = fs.readFileSync(labelsFile, "utf8");
+	fs.writeFileSync(labelsFile, "[{ not json");
+	const r = await runRunner(mPort, aPort);
+	check("a malformed labels file stops the run with one line and leaves the earlier results and summary",
+		r.code === 65 && readLines(resFile).length === 1 && fs.existsSync(sumFile) && r.err.trim().split("\n").length === 1 && !/\n\s+at /.test(r.err), r.err.slice(0, 300));
+	fs.writeFileSync(labelsFile, goodLabels);
+	const before = model.reqs.length;
+	const w = await new Promise<{ code: number | null; err: string }>((ok) => {
+		const child = spawn(process.execPath, [new URL("../eval/run.ts", import.meta.url).pathname, "--cases", path.join(tmp, "no-such-folder"), "--labels", labelsFile, "--model", MODEL, "--out", outDir], {
+			env: { PATH: process.env.PATH ?? "", HOME: tmp, ...SITE_ENV, EVAL_LLM_URL: `http://127.0.0.1:${mPort}/v1`, AGENT_URL: `http://127.0.0.1:${aPort}`, AGENT_LLM_TOKEN: "dummy-llm-token", AGENT_API_TOKEN: "dummy-api-token" },
+			stdio: ["ignore", "ignore", "pipe"] });
+		let err = ""; child.stderr.on("data", (c) => { err += c; }); child.on("close", (code) => ok({ code, err }));
+	});
+	check("a cases folder with no cases is refused, the earlier summary kept", w.code === 65 && fs.existsSync(sumFile) && model.reqs.length === before, w.err.slice(0, 200));
+	const o = await runRunner(mPort, aPort, ["--only", "t-nope"]);
+	check("--only naming no case is refused", o.code === 65 && readLines(resFile).length === 1, o.err.slice(0, 200));
 }
 {
 	// The per-case limit: the fake model never answers; the case is scored as a fail with verdictGot "none" and a note.
@@ -252,6 +276,47 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	mode.m = "ok";
 	const again = await runRunner(mPort, aPort, ["--resume"]);
 	check("after a model error, --resume scores the case", again.code === 0 && readLines(resFile).length === 1 && readLines(resFile)[0].pass === true);
+}
+
+{
+	// The model calls a tool replay does not install: the harness answers it with an error and the run goes on; the case
+	// is scored (a line is written; here a fail, since the address it quotes was never shown), not left "not scored".
+	mode.m = "unknown";
+	const r = await runRunner(mPort, aPort);
+	const l = readLines(resFile)[0] ?? {};
+	const toolMsg = model.reqs.flatMap((q) => q.body.messages ?? []).find((m: any) => m.role === "tool" && m.tool_call_id === "call_9");
+	check("a call to a tool replay does not install is refused by the harness and the case is still scored",
+		r.code === 0 && readLines(resFile).length === 1 && l.verdictGot === "expected" && l.calls === 0 && /not available/.test(String(toolMsg?.content)), JSON.stringify({ code: r.code, l, tool: toolMsg, err: r.err.slice(0, 300) }));
+	mode.m = "ok";
+}
+
+{
+	// main.ts's busy = (await harness.inspect(context)).submissions.length > 0, checked on a real Harness (main.ts itself
+	// cannot be imported here): true while a submission is in flight, false once it has ended.
+	const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+	const { createModels, createProvider } = await import("@earendil-works/pi-ai");
+	const { openAICompletionsApi } = await import("@earendil-works/pi-ai/api/openai-completions.lazy");
+	const { createRegistry, Harness, MemoryStorage } = await import("@earendil-works/pi-durable");
+	const ctx = BACKGROUND_CONTEXT;
+	mode.m = "hang";
+	const baseUrl = `http://127.0.0.1:${mPort}/v1`;
+	const models = createModels();
+	models.setProvider(createProvider({ id: "ollama", name: "fake", baseUrl,
+		auth: { apiKey: { name: "fake", resolve: async () => ({ auth: { apiKey: "dummy-llm-token" } }) } },
+		models: [{ id: "m", name: "m", api: "openai-completions", provider: "ollama", baseUrl, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 65536, maxTokens: 8192 } as any],
+		api: openAICompletionsApi() }));
+	const h: any = await Harness.open(new MemoryStorage(), { models, registry: createRegistry() } as any, ctx);
+	const busy = async () => (await h.inspect(ctx)).submissions.length > 0;
+	const idleFirst = !(await busy());
+	const conv: any = await h.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "ollama", modelId: "m" }, instructions: "x", maxTurns: 2 } } as any, ctx);
+	await conv.submit({ type: "input", content: "hello" } as any, ctx);
+	const during = await busy();
+	await conv.abort(ctx);
+	let after = true;
+	for (let i = 0; i < 40 && after; i++) { after = await busy(); if (after) await new Promise((r) => setTimeout(r, 50)); }
+	check("busy (harness.inspect submissions) is false when idle, true while a submission is in flight, false after it ends", idleFirst && during && !after, JSON.stringify({ idleFirst, during, after }));
+	await Promise.race([h.close(ctx).catch(() => undefined), new Promise((r) => setTimeout(r, 5000))]);
+	mode.m = "ok";
 }
 
 model.srv.close();

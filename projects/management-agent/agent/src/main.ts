@@ -642,8 +642,9 @@ createServer(guarded(async (req, res) => {
 		if (await ui.handleAuthed(req, res, url)) return;
 		let m: RegExpMatchArray | null;
 		if (req.method === "GET" && url.pathname === "/api/status") {
-			// busy (Wave 1.4): a submission is queued or placed in ANY conversation (owner, triage, duties), from the
-			// harness's own records, so it survives restarts; the eval runner waits while it is true.
+			// busy (Wave 1.4): a submission is queued or placed in ANY conversation (owner messages, triage), from the
+			// harness's own records, so it survives restarts; the eval runner waits while it is true. The duties' own model
+			// calls (log sweep) are not submissions and are not counted.
 			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: AGENT_PHASE, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...(await namesMap()) }, busy: (await harness.inspect(context)).submissions.length > 0 });
 		}
 		if (req.method === "GET" && url.pathname === "/api/conversations") {
