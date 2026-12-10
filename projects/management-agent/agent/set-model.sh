@@ -25,6 +25,12 @@
 set -eu
 here=${0:A:h}
 LLM=http://127.0.0.1:11435
+# SITE_* for the eval gate's prompt version (agent/eval/prompt-version.ts loads INSTRUCTIONS, which embeds them; site.ts
+# refuses to load without them). site.sh sets them unexported and reads unset keys safely (${(P)k-}), so it is fine
+# under set -eu; export the six site.ts reads, as up.sh and eval/run.sh do. Outside the marked gate block on purpose:
+# the stub test sources that block alone.
+source $here/../../xcpng-migration/scripts/site.sh || exit 1
+export SITE_HOST_NAME SITE_DOM0 SITE_XO SITE_AGW SITE_LAN_PREFIX SITE_SBX_PREFIX
 source $here/../../xcpng-migration/scripts/secrets.sh
 secret_load AGENT_LLM_ADMIN_TOKEN || { print -u2 "set-model: no AGENT_LLM_ADMIN_TOKEN in the Keychain (broker/make-token.sh AGENT_LLM_ADMIN_TOKEN)"; exit 1; }
 llm() { curl -K <(print -r -- "header = \"Authorization: Bearer $AGENT_LLM_ADMIN_TOKEN\"") "$@"; }
@@ -112,6 +118,10 @@ fi
 # model.conf stays as it was. No eval data means no switch, unless the owner overrides with SETMODEL_SKIP_EVAL=1
 # (exactly 1), which is printed and appended to the project LOG.md. SETMODEL_RESULTS_DIR and SETMODEL_LOG exist
 # for the stub test (tests/eval-gate-test.ts), which cuts this block out between its markers and sources it alone.
+# Both node children run with AGENT_LLM_ADMIN_TOKEN removed from their environment (secret_load above exported it; it
+# is unset for good only before up.sh): the eval code never needs the proxy's admin token. A context-only change of
+# the current model also passes through here: the gate then compares the model's eval with itself, so it needs a
+# complete eval of that model at the current prompt version (conservative, accepted 2026-12-11).
 # BEGIN eval gate
 eval_gate() {
   local cur=$1 cand=$2 resdir=${SETMODEL_RESULTS_DIR:-$HOME/.local/share/vmh000-xcpng/eval/results} pv gout gcode
@@ -123,11 +133,11 @@ eval_gate() {
     return 0
   fi
   # The prompt version comes from the eval harness itself; a missing helper means the harness is not installed.
-  if [[ ! -f $here/eval/prompt-version.ts ]] || ! pv=$(node $here/eval/prompt-version.ts 2>/dev/null) || [[ -z $pv ]]; then
+  if [[ ! -f $here/eval/prompt-version.ts ]] || ! pv=$(env -u AGENT_LLM_ADMIN_TOKEN node $here/eval/prompt-version.ts 2>/dev/null) || [[ -z $pv ]]; then
     print -u2 "set-model: no eval available (agent/eval/prompt-version.ts missing or failing): run agent/eval/run.sh first, or set SETMODEL_SKIP_EVAL=1 to override (logged)"
     return 4
   fi
-  gcode=0; gout=$(node $here/eval/gate.ts $resdir "$cur" "$cand" $pv 2>&1) || gcode=$?
+  gcode=0; gout=$(env -u AGENT_LLM_ADMIN_TOKEN node $here/eval/gate.ts $resdir "$cur" "$cand" $pv 2>&1) || gcode=$?
   if (( gcode != 0 )); then
     print -u2 "set-model: refused by the eval gate: $gout (override with SETMODEL_SKIP_EVAL=1, logged)"
     return $gcode
