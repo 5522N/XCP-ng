@@ -13,8 +13,8 @@
 //  - Priority 2 (emergency) adds retry=60 and expire=3600. Emergencies and sends marked `unlimited` (would-act notices) are
 //    never rate-limited; the other pushes are limited to 6 per rolling hour (the excess goes to the Mac, result "limited").
 //  - W0.4 (merge): a normal push over the hourly limit is no longer lost to the Mac alone: its text is QUEUED (in memory, at
-//    most 50; a broker restart drops it, the Mac notice was shown at once). flush() (called by the broker every minute and
-//    before each send) turns the queue into ONE push "and N more: <first two>" (priority 0) as soon as a slot is free (the
+//    most 50; only TITLES are kept; a broker restart drops it, the Mac notice was shown at once). flush() (called by the broker every minute and
+//    before each send) turns the queue into ONE push "and N more: <first two titles>" (priority 0) as soon as a slot is free (the
 //    oldest counted push is over an hour old) or 15 minutes after the first queued item, whichever is first. At most one
 //    merged push per 15 minutes, and the 15-minute path may take the hour's count to 7 but never beyond (so the budget is
 //    exceeded by one push at most). Emergencies (priority 2) and `unlimited` sends never queue and are never delayed.
@@ -92,7 +92,7 @@ export function createPush(o: {
 	const now = o.now ?? Date.now;
 	const sentAt: number[] = []; // times of the non-emergency pushes that went out (rolling hour)
 	const loggedAt = new Map<string, number>(); // reason -> when it was last written to LOG.md
-	const queue: Array<{ label: string; at: number }> = []; // texts over the hourly limit, waiting to be merged
+	const queue: Array<{ label: string; at: number }> = []; // titles of pushes over the hourly limit, waiting to be merged
 	let queueDropped = 0; // texts beyond MAX_QUEUED: counted in "and N more", never listed
 	let lastMergedAt = -Infinity;
 	let flushing = false;
@@ -173,7 +173,11 @@ export function createPush(o: {
 			const n = queue.length + queueDropped;
 			const first = queue.slice(0, 2).map((x) => x.label).join("; ");
 			queue.length = 0; queueDropped = 0; lastMergedAt = t;
-			await deliver(0, "Host monitor", `and ${n} more: ${first}`.slice(0, 200), true);
+			// The slot is counted BEFORE the await: a send arriving while this delivery is in flight must see it (else the hour
+			// could pass 7). A delivery that fails (Mac fallback) gives the slot back.
+			sentAt.push(t);
+			const r = await deliver(0, "Host monitor", `and ${n} more: ${first}`.slice(0, 200), false);
+			if (r !== "sent") { const i = sentAt.lastIndexOf(t); if (i >= 0) sentAt.splice(i, 1); }
 			return true;
 		} catch { return false; } finally { flushing = false; }
 	}
@@ -193,7 +197,7 @@ export function createPush(o: {
 				await flush(); // a merged push that is due goes first (it takes the free slot, if any)
 				prune();
 				if (sentAt.length >= MAX_NORMAL_PER_HOUR) {
-					if (queue.length < MAX_QUEUED) queue.push({ label: text.slice(0, 60), at: now() }); else queueDropped++;
+					if (queue.length < MAX_QUEUED) queue.push({ label: title, at: now() }); else queueDropped++;
 					return await fallback("rate limit: 6 pushes in an hour", title, text, "limited");
 				}
 			}

@@ -1199,16 +1199,25 @@ async function notifyMac(title: string, text: string) {
 	const r = await run("/usr/bin/osascript", ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", clip(title, 60) || "vmh000", clip(text, 240)], { timeoutMs: 10_000 });
 	return r.code === 0;
 }
-/** W0.4: an alert raised by the agent's duties through /v1/notify reaches the owner's phone as well as the Mac: the Mac
- *  notification as before (title and text are plain text, passed to osascript as arguments, clipped), plus one Pushover push at
- *  priority 0 through the shared sender (push.ts: scrubbed of site values, 200 characters, the hourly limit with merging). The
- *  push is not awaited (the sender never throws; a slow Pushover must not hold the duty's request). */
-async function notifyAlert(rawTitle: unknown, rawText: unknown) {
+/** The duty names the agent's duties.ts defines (plus "diagnosis", main.ts's start-up diagnosis). Only these may appear in the
+ *  phone push; anything else is shown as "a duty". */
+const PUSH_DUTIES = new Set(["health", "backups", "storage", "patching", "sandboxes", "guard", "autopilot", "logs", "hardware", "firmware", "inventory", "self", "diagnosis"]);
+const PUSH_LEVELS = new Set(["alert", "warn", "info"]);
+/** W0.4: an alert raised by the agent's duties through /v1/notify. The Mac notification is as before (title and text are plain
+ *  text, passed to osascript as arguments, clipped). The phone gets FIXED text only: title "<level>: <duty>" (level from the
+ *  body's `level`, else from a title of the form "vmh000 · <level>"; only alert/warn/info, anything else is "alert"; duty from
+ *  the body's `duty`, only the names above, anything else "a duty") and the body "Open the Watch feed in the console." No
+ *  caller text reaches Pushover: it can derive from guest logs and the scrub only knows the listed site values. The push is
+ *  not awaited (the sender never throws; a slow Pushover must not hold the duty's request). */
+async function notifyAlert(rawTitle: unknown, rawText: unknown, rawDuty?: unknown, rawLevel?: unknown) {
 	const clip = (v: unknown, n: number) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, n);
 	const title = clip(rawTitle, 60) || "vmh000 agent", text = clip(rawText, 240);
 	if (!text) throw new VerbError(400, "text is required");
 	const ok = await notifyMac(title, text);
-	void pushSender().send(0, title, text).catch(() => {});
+	const lv = typeof rawLevel === "string" ? rawLevel : /^vmh000 · (\w+)$/.exec(title)?.[1] ?? "";
+	const level = PUSH_LEVELS.has(lv) ? lv : "alert";
+	const duty = typeof rawDuty === "string" && PUSH_DUTIES.has(rawDuty) ? rawDuty : "a duty";
+	void pushSender().send(0, `${level}: ${duty}`, "Open the Watch feed in the console.").catch(() => {});
 	return { ok };
 }
 // ---------------------------------------------------------------------------------------------------
@@ -1673,7 +1682,7 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	[/^\/v1\/webauthn\/test-options$/, () => wa.assertionOptions("assert-test")],
 	[/^\/v1\/webauthn\/test$/, (b) => { const c = wa.verifyAssertion(b, "assert-test"); return { ok: true, fingerprint: c.fingerprint, label: c.label }; }],
 	// An alert from the agent's standing duties (phase 4b): a macOS notification AND (W0.4) a Pushover push, see notifyAlert().
-	[/^\/v1\/notify$/, (b) => notifyAlert(b?.title, b?.text)],
+	[/^\/v1\/notify$/, (b) => notifyAlert(b?.title, b?.text, b?.duty, b?.level)],
 	[/^\/v1\/plans$/, (b) => P().create(b)],
 	// Phase 11: a short-lived per-owner certificate for a harness's own key (sandboxAccess; no Touch ID, owner's D11-2).
 	[new RegExp(`^/v1/sandboxes/${VM_NAME}/access$`), (b, m) => sandboxAccess(vmNameParam(m[1]), b)],
@@ -3104,10 +3113,16 @@ async function selftest(): Promise<number> {
 			const keep = pushSenderOne;
 			pushSenderOne = { send: async (prio: number, title: string, text: string) => { sent.push({ prio, title, text }); return "sent"; }, flush: async () => {} } as any;
 			try {
-				const r: any = await notifyAlert("vmh000 backups", "the nightly backup failed");
-				check("W0.4 notify: a duty alert is pushed once at priority 0 with its title and text (the Mac notice stays)", sent.length === 1 && sent[0].prio === 0 && sent[0].title === "vmh000 backups" && sent[0].text === "the nightly backup failed" && typeof r.ok === "boolean", JSON.stringify(sent));
+				const guest = "ERROR kernel: oom-killer on db-private-host.corp.example from 192.0.2.77 for user someone " + "x".repeat(300);
+				const r: any = await notifyAlert("vmh000 · warn", guest, "backups");
+				const all = JSON.stringify(sent);
+				check("W0.4 notify: a duty alert pushes ONE fixed text (priority 0): title '<level>: <duty>', fixed body; none of the caller's text (host name, address, long guest line) reaches the push",
+					sent.length === 1 && sent[0].prio === 0 && sent[0].title === "warn: backups" && sent[0].text === "Open the Watch feed in the console." && !/corp|192\.0\.2|oom|xxx|someone/.test(all) && typeof r.ok === "boolean", all);
+				await notifyAlert("vmh000 · recovered", "x", "not-a-duty-name");
+				await notifyAlert("vmh000 · alert", "x", "constructor", "bogus");
+				check("W0.4 notify: an unknown duty name becomes 'a duty' and an unknown level 'alert'", sent[1].title === "alert: a duty" && sent[2].title === "alert: a duty", JSON.stringify(sent.slice(1)));
 				const e = await notifyAlert("t", "").then(() => "ok", (x: any) => String(x?.status));
-				check("W0.4 notify: an empty text is refused (400) and pushes nothing", e === "400" && sent.length === 1, e);
+				check("W0.4 notify: an empty text is refused (400) and pushes nothing", e === "400" && sent.length === 3, e);
 			} finally { pushSenderOne = keep; }
 		}
 		await guardSelftest(check);

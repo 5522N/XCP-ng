@@ -310,7 +310,7 @@ esac; }
 		cfg({ sandboxes: "act", others: "observe", act_from: {} });
 		g = await warm(createGuard(deps)); await g.tick();
 		check("guard loop: act mode pauses the probing sandbox at once", contained.length === 1 && contained[0] === "sbx-a" && (g.status().findings as any[]).some((f) => f.uuid === "u-a" && f.rule === "G1" && f.mode === "act" && f.contained_at));
-		check("W0.4 guard: a containment pushes once at priority 1, unlimited; observe mode and a repeat tick push nothing", pushes.length === 1 && pushes[0].prio === 1 && pushes[0].unlimited && /paused/.test(pushes[0].title), JSON.stringify(pushes));
+		check("W0.4 guard: a containment pushes once at priority 1, unlimited, with fixed text (no VM name, rule or address)", pushes.length === 1 && pushes[0].prio === 1 && pushes[0].unlimited && pushes[0].title === "A VM was contained" && pushes[0].text === "Open the console" && !/sbx-a|G1|172\.16|10\.99/.test(JSON.stringify(pushes)), JSON.stringify(pushes));
 		await g.tick();
 		check("guard loop: the same finding is not contained twice", contained.length === 1);
 		// A failed containment is retried on the next cycles (the first live test failed once, 2026-11-30).
