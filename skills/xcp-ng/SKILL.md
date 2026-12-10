@@ -372,6 +372,10 @@ cooling (fans fitted, the BIOS setting in force, firmware level) are in "Site fa
 - **A tripwire while it runs hot:** a script that reads 27-PCI 4 every 30 s and, after TWO readings over the limit
   the owner set, turns the autopilot off and clean-shuts the guests through XO under the ops lock (xo left running:
   light on disk and the way back in). Reducing load works: shutting a few VMs down took about 10 C off.
+- **History (since 2026-12-10, Wave 1.1):** never sample temperatures by hand in a loop: the broker records them. Ask the
+  agent (`metrics_query`, e.g. series `hw.*`, hours 48) or open the console host tab's Trends chart; `GET /v1/metrics` for
+  scripts. Series: hw.inlet, hw.cpu1/2, hw.ctrl (ssacli), hw.ctrl.slot (iLO slot sensor), hw.pcizone.max, hw.fan.N, and
+  vm.<uuid>.* per non-sandbox VM; markers for plans, boots, firmware and BIOS ThermalConfig changes.
 - **BIOS fan setting (ThermalConfig):** read `ilo-redfish.sh 'Systems/1/bios/'` (active) and `'Systems/1/bios/Settings/'`
   (pending); change with `… 'Systems/1/bios/Settings/' -X PATCH -H 'Content-Type: application/json' -d '{"ThermalConfig":"IncreasedCooling"}'`
   under the ops lock. Values (BIOS registry): `OptimalCooling`, `IncreasedCooling`, `MaxCooling`; nothing in between,
