@@ -68,6 +68,15 @@ export async function firmwareSelftest(check: Check, tmpDir: string): Promise<vo
 	check("firmware: unmanaged text is cleaned and clipped; a bad id is skipped; no inventory gives null",
 		fwUnmanaged({ Current: { "X": [{ Name: "a\nb" + "c".repeat(100), VersionString: "1\u0007" }], "bad id;": [{ Name: "x" }] } })?.map((u) => `${u.name.length}|${u.running}`).join() === "60|1"
 		&& fwUnmanaged(null) === null && fwUnmanaged({ Current: [] }) === null);
+	const many = { Current: Object.fromEntries(Array.from({ length: 25 }, (_, i) => [`Item${i}`, [{ Name: `n${i}`, VersionString: "1" }]])) };
+	const mu = fwUnmanaged(many) as any;
+	const extra = fwUnmanaged({ Current: { SystemBMC: [{ Name: "iLO", VersionString: "2.82" }, { Name: "second BMC item", VersionString: "9" }] } });
+	check("firmware: unmanaged is capped at 20 and marked truncated; a second item under a managed id is listed, the first is not",
+		mu.length === 20 && mu.truncated === true && extra?.length === 1 && extra[0].name === "second BMC item", J(extra));
+	let calls = 0;
+	const rx = await mk(join(tmpDir, "run-extra-fail"), { ilo: { get: async () => { calls++; if (calls === 3) throw new Error("iLO busy"); return inventory; } } }).run();
+	check("firmware: a failing extra inventory read leaves unmanaged null and the managed results intact",
+		rx.unmanaged === null && by(rx, "ilo4")?.running === "2.70 May 07 2019" && by(rx, "system-rom")?.running === "P95 v2.52 (10/25/2017)", J({ calls, u: rx.unmanaged }));
 	check("firmware: the result is saved atomically and reloaded by a new instance",
 		existsSync(join(dir1, "firmware.json")) && !existsSync(join(dir1, "firmware.json.tmp")) && mk(dir1).latest()?.at === "2026-12-10T12:00:00.000Z");
 

@@ -47,7 +47,7 @@ export type FwComponent = { component: FwComponentName; running: string | null; 
  *  updated: it carries the management network), "rom-backup" (the redundant ROM image, not a separate part) or
  *  "not-managed" (no checker or installer). Names and versions are the iLO's text, cleaned and clipped. */
 export type FwUnmanaged = { id: string; name: string; running: string | null; why: "nic" | "rom-backup" | "not-managed" };
-export type FwResult = { at: string; components: FwComponent[]; unmanaged?: FwUnmanaged[] | null };
+export type FwResult = { at: string; components: FwComponent[]; unmanaged?: FwUnmanaged[] | null; unmanaged_truncated?: boolean };
 /** Inventory ids the three managed components come from (the H240 by its PCI id, as the iLO keys it). */
 export const FW_MANAGED_IDS = new Set(["SystemBMC", "SystemRomActive", "103c3239103c21c7"]);
 const invText = (v: unknown, n: number): string | null => (typeof v === "string" ? v.replace(/[^\x20-\x7e]+/g, " ").trim().slice(0, n) || null : null);
@@ -57,13 +57,16 @@ export function fwUnmanaged(inv: any): FwUnmanaged[] | null {
 	if (!cur || typeof cur !== "object" || Array.isArray(cur)) return null;
 	const out: FwUnmanaged[] = [];
 	for (const [id, list] of Object.entries(cur)) {
-		if (FW_MANAGED_IDS.has(id) || !/^[A-Za-z0-9]{1,40}$/.test(id)) continue;
-		const items = Array.isArray(list) ? list : [];
+		if (!/^[A-Za-z0-9]{1,40}$/.test(id)) continue;
+		// A managed id's FIRST item is the managed component (its version is read elsewhere); any further item under the
+		// same id is listed here, so nothing the iLO reports is hidden (review 2026-12-10).
+		const items = (Array.isArray(list) ? list : []).slice(FW_MANAGED_IDS.has(id) ? 1 : 0);
 		for (const it of items.slice(0, 4)) {
 			const name = invText((it as any)?.Name, 60) ?? id;
+			// "nic" is a heuristic on the iLO's own name text (labels only: nothing is updated either way).
 			const why = id === "SystemRomBackup" ? "rom-backup" : /\b(nic|ethernet|network)\b/i.test(name) ? "nic" : "not-managed";
 			out.push({ id, name, running: invText((it as any)?.VersionString, 40), why });
-			if (out.length >= 20) return out;
+			if (out.length >= 20) { (out as any).truncated = true; return out; }
 		}
 	}
 	return out;
@@ -191,7 +194,7 @@ export function createFirmware(d: FirmwareDeps) {
 		// Everything else the iLO lists, as "not checked" (one more read: the managed versions above are read fresh each).
 		let unmanaged: FwUnmanaged[] | null = null;
 		try { unmanaged = fwUnmanaged(await d.ilo.get("Systems/1/FirmwareInventory/")); } catch (e) { d.log?.(`firmware: could not list the other components: ${clean(e)}`); }
-		const r: FwResult = { at: new Date(now()).toISOString(), components, unmanaged };
+		const r: FwResult = { at: new Date(now()).toISOString(), components, unmanaged, ...((unmanaged as any)?.truncated ? { unmanaged_truncated: true } : {}) };
 		last = r;
 		try { save(r); } catch (e) { d.log?.(`firmware: could not save: ${clean(e)}`); }
 		return r;
