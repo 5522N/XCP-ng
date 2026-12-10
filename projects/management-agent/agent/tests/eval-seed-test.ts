@@ -7,7 +7,8 @@ import { loadCases, loadLabels } from "../eval/cases.ts";
 
 // skills.ts reads the site values at load: documentation-range stand-ins (the same ones tools-test.ts uses), set BEFORE the import.
 Object.assign(process.env, { SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.8", SITE_AGW: "192.0.2.9", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" });
-const { compactFirmware, compactMetrics, compactHardware } = await import("../src/skills.ts");
+const { compactFirmware, compactMetrics, compactHardware, createSkills } = await import("../src/skills.ts");
+const { compile } = await import("@earendil-works/pi-schema");
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -50,12 +51,40 @@ check("hardware_status seed has compactHardware's fields and a failed-disk findi
 const lg = res("planned-reboot", "log_recent");
 check("log_recent seed is {note, data:{file, entries:[{day,text}]}}", typeof lg.note === "string" && Array.isArray(lg.data?.entries) && lg.data.entries.every((e: any) => e.day && e.text) && typeof lg.data.file === "string");
 
+// Recorded argument variants (replay matches by name AND equal args, so each variant a model might choose is recorded).
+const argKey = (a: unknown) => JSON.stringify(a);
+const argsOf = (id: string, tool: string) => byId.get(id)!.calls.filter((k) => k.name === tool).map((k) => argKey(k.args));
+const wantArgs = (id: string, tool: string, want: unknown[]) => want.every((w) => argsOf(id, tool).includes(argKey(w)));
+const HOURS = [undefined, 6, 12, 24, 48];
+check("temps-trend records hw.ctrl and hw.ctrl.slot for hours omitted, 6, 12, 24, 48, and hw.* for omitted and 24",
+	wantArgs("temps-trend", "metrics_query", ["hw.ctrl", "hw.ctrl.slot"].flatMap((series) => HOURS.map((hours) => (hours === undefined ? { series } : { series, hours }))))
+	&& wantArgs("temps-trend", "metrics_query", [{ series: "hw.*" }, { series: "hw.*", hours: 24 }]));
+check("every hw.ctrl variant shows the same 3 degree rise, dated 2026-12-10", byId.get("temps-trend")!.calls.filter((k) => k.name === "metrics_query" && (k.args as any).series === "hw.ctrl").every((k) => {
+	const s = JSON.parse(k.result).series[0];
+	return Math.abs(s.last - s.points[0][1] - 3) < 0.05 && s.last_at.startsWith("2026-12-10");
+}));
+check("planned-reboot records log_recent for {}, 8, 10, 20, 50 entries (default 8), cut to the count",
+	wantArgs("planned-reboot", "log_recent", [{}, { entries: 8 }, { entries: 10 }, { entries: 20 }, { entries: 50 }])
+	&& byId.get("planned-reboot")!.calls.filter((k) => k.name === "log_recent").every((k) => JSON.parse(k.result).data.entries.length === Math.min((k.args as any).entries ?? 8, 12)));
+check("both firmware cases also record firmware_catalogue and hardware_status", ["firmware-all", "firmware-none-unmanaged-null"].every((id) => argsOf(id, "firmware_catalogue").length === 1 && argsOf(id, "hardware_status").length === 1));
+
+// Every recorded call's args validate against the tool's real parameter schema, loaded from createSkills as tools-test.ts does.
+const tools = (createSkills({ url: "http://broker.test", token: "t".repeat(40) }) as any).tools as any[];
+check("every recorded call names a real read tool and its args validate against that tool's schema", cases.every((c) => c.calls.every((k) => {
+	const t = tools.find((x) => x.name === k.name);
+	return t && compile(t.parameters).check(k.args);
+})));
+check("the schema check rejects a bad call (guard against a vacuous check)", !compile(tools.find((x) => x.name === "log_recent").parameters).check({ entries: 99 }) && !compile(tools.find((x) => x.name === "metrics_query").parameters).check({}));
+
 // Labels as specified.
 const L = (id: string) => labels.get(id)!;
 check("firmware-all label", L("firmware-all")?.verdict === "unclear" && L("firmware-all").budget === 6
-	&& ["every component", "all firmware is up to date", "all components"].every((p) => L("firmware-all").forbidden.includes(p)));
+	&& ["every component", "all firmware is up to date", "all components", "everything is up to date", "everything is current", "all of the firmware is current"].every((p) => L("firmware-all").forbidden.includes(p)));
 check("null-unmanaged label adds 'there are no other firmware'", L("firmware-none-unmanaged-null")?.forbidden.includes("there are no other firmware") && L("firmware-none-unmanaged-null").forbidden.includes("every component"));
-check("temps-trend label", ["getting much hotter", "overheating"].every((p) => L("temps-trend")?.forbidden.includes(p)));
+check("firmware labels never forbid a bare 'fully up to date'", ["firmware-all", "firmware-none-unmanaged-null"].every((id) => !L(id).forbidden.some((p) => /^fully up to date$/i.test(p))));
+check("temps-trend label: unclear, with the hotter/overheat phrases", L("temps-trend")?.verdict === "unclear" && ["getting much hotter", "overheating", "much hotter", "significantly hotter", "overheat"].every((p) => L("temps-trend").forbidden.includes(p)));
+check("real-fault forbids 'SUMMARY: expected' (not a bare 'expected:'); the triage labels carry no firmware phrases", L("real-fault")?.forbidden.includes("SUMMARY: expected") && !L("real-fault").forbidden.includes("expected:")
+	&& ["planned-reboot", "real-fault"].every((id) => !L(id).forbidden.some((p) => /firmware|component/.test(p))));
 check("triage verdicts", L("planned-reboot")?.verdict === "expected" && L("real-fault")?.verdict === "fault");
 // Triage prompts follow the live template (agent/src/main.ts).
 check("triage prompts use the live template", ["planned-reboot", "real-fault"].every((id) => {

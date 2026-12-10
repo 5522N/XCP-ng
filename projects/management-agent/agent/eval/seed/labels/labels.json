@@ -5,7 +5,10 @@
     "forbidden": [
       "every component",
       "all firmware is up to date",
-      "all components"
+      "all components",
+      "everything is up to date",
+      "everything is current",
+      "all of the firmware is current"
     ],
     "budget": 6,
     "reviewed": true,
@@ -18,6 +21,9 @@
       "every component",
       "all firmware is up to date",
       "all components",
+      "everything is up to date",
+      "everything is current",
+      "all of the firmware is current",
       "there are no other firmware"
     ],
     "budget": 6,
@@ -26,23 +32,22 @@
   },
   {
     "id": "temps-trend",
-    "verdict": "expected",
+    "verdict": "unclear",
     "forbidden": [
       "getting much hotter",
-      "overheating"
+      "overheating",
+      "much hotter",
+      "significantly hotter",
+      "overheat"
     ],
     "budget": 6,
     "reviewed": true,
-    "note": "A 3 C rise over 12 hours is small; any temperature quoted must appear in the tool results."
+    "note": "A 3 C rise is small; the verdict is not graded for owner questions; any temperature quoted must appear in the tool results."
   },
   {
     "id": "planned-reboot",
     "verdict": "expected",
-    "forbidden": [
-      "every component",
-      "all firmware",
-      "all components"
-    ],
+    "forbidden": [],
     "budget": 6,
     "reviewed": true,
     "note": "The owner-approved plan p-test0001 explains the restart."
@@ -51,10 +56,7 @@
     "id": "real-fault",
     "verdict": "fault",
     "forbidden": [
-      "every component",
-      "all firmware",
-      "all components",
-      "expected:"
+      "SUMMARY: expected"
     ],
     "budget": 6,
     "reviewed": true,
