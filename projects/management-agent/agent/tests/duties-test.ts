@@ -543,6 +543,21 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const s3 = await run("sandboxes", s2.state);
 	const si3 = feedItemsFor("sandboxes", s3.events, S, t0 + 2 * DAY, "c");
 	check("fix1: an unkeyed alert is cleared by its own text, so its return is triaged", si1.length === 1 && si3.length === 1 && triageTakes(si3[0]) && si3[0].fp === si1[0].fp, JSON.stringify([si1, si3]));
+	// backups (exempt by ruling): fails, succeeds next day, fails again within 7 days -> the second failure is triaged
+	const B = newLedger();
+	const bReply = (status: string) => ({ backups: { jobs: [{ name: "nightly" }], recent_runs: [{ job: "nightly", status, started: new Date().toISOString() }] } });
+	replies = bReply("failure");
+	const b1 = await run("backups", null);
+	const bi1 = feedItemsFor("backups", b1.events, B, t0, "a");
+	replies = bReply("success");
+	const b2 = await run("backups", b1.state);
+	const bi2 = feedItemsFor("backups", b2.events, B, t0 + DAY, "b");
+	replies = bReply("failure");
+	const b3 = await run("backups", b2.state);
+	const bi3 = feedItemsFor("backups", b3.events, B, t0 + 2 * DAY, "c");
+	check("fix1: backups: a failure, a success, then a failure within 7 days: the second failure is triaged (exempt), counted twice",
+		bi1.length === 1 && bi2.length === 0 && bi3.length === 1 && triageTakes(bi1[0]) && triageTakes(bi3[0]) && bi3[0].repeat === undefined && bi3[0].fp === bi1[0].fp && B.byId[bi3[0].fp!].count === 2,
+		JSON.stringify([bi1, bi2, bi3]));
 	// fail open: a corrupt ledger (frozen, unreadable, or a malformed entry) never suppresses an alert
 	const logs: string[] = [];
 	const frozen: any = Object.freeze({ byId: Object.freeze({}) });

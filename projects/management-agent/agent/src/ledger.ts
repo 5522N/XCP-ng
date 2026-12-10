@@ -39,8 +39,10 @@ import { defineDoc } from "@earendil-works/pi-durable";
 import { printableLine, scrubShapes } from "./scrub.ts";
 
 export type LedgerState = "open" | "acknowledged" | "fixed";
-/** Duties whose alerts are never suppressed as repeats (ruling 1): the guard's findings and containments. */
-export const EXEMPT_DUTIES: ReadonlySet<string> = new Set(["guard"]);
+/** Duties whose alerts are never suppressed as repeats: the guard's findings and containments (ruling 1), and the daily
+ *  backups duty (fix round 1 ruling: a repeated backup failure must never be hidden; it reports no recoveries, so ruling 2
+ *  could not reopen it). Still counted, for the recurring section. */
+export const EXEMPT_DUTIES: ReadonlySet<string> = new Set(["guard", "backups"]);
 export type LedgerEntry = {
 	id: string; duty: string; scope: string;
 	/** the normalised message (no counts or times), clipped: what the CLI and console show */
