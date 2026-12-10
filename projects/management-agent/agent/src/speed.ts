@@ -25,7 +25,10 @@ export type SpeedView = { window_hours: 24; owner: SpeedClass; triage: SpeedClas
 	queue: Record<CallClass, number>; errors: number };
 export type SpeedDay = { day: string; p90: number; n: number };
 /** The part of the self duty's state this module owns. */
-export type SpeedState = { speedDays?: SpeedDay[]; speedAlert?: boolean };
+export type SpeedState = { speedDays?: SpeedDay[]; speedAlert?: boolean;
+	/** epoch ms the standing alert was last confirmed (raised, or seen with >= SPEED_MIN_CALLS owner calls in 24 h) */ speedConfirmed?: number };
+/** A standing alert with fewer than SPEED_MIN_CALLS owner calls in 24 h for this long is cleared (no data, not recovery). */
+export const SPEED_STALE_MS = 48 * 3_600_000;
 
 const sec = (ms: number, n: number): number | null => (n > 0 ? Math.round(ms / 100) / 10 : null);
 
@@ -44,7 +47,7 @@ const fmt = (v: number | null) => (v === null ? "no calls" : `${v} s`);
 export function speedLine(v: SpeedView): string {
 	const owner = v.owner.n ? `owner p50 ${fmt(v.owner.p50_s)}, p90 ${fmt(v.owner.p90_s)}` : "owner no calls";
 	const triage = v.triage.n ? `triage p50 ${fmt(v.triage.p50_s)}` : "triage no calls";
-	const unc = v.uncached_p50_tokens === null ? "uncached p50 no calls" : `uncached p50 ${(v.uncached_p50_tokens / 1000).toFixed(1)}k`;
+	const unc = v.uncached_p50_tokens === null ? (v.owner.n + v.triage.n + v.background.n > 0 ? "uncached p50 no data" : "uncached p50 no calls") : `uncached p50 ${(v.uncached_p50_tokens / 1000).toFixed(1)}k`;
 	return `${owner}; ${triage}; ${unc}; queue ${v.queue.owner + v.queue.triage + v.queue.background}`;
 }
 
@@ -72,23 +75,39 @@ export function speedStep(s: Scheduler | undefined, prev: SpeedState | undefined
 	try { view = speedView(s, nowMs); st24 = s.stats(nowMs - DAY_MS); today = s.stats(localMidnight(nowMs)); }
 	catch { return { state: keep, alerting: was }; }
 	const key = dayKey(nowMs);
+	// Today's stored entry is replaced only by a live value built from MORE owner calls: after a restart the in-memory
+	// window is short, and must neither erase the day nor overwrite it with a low-count p90.
+	const stored = keep.speedDays!.find((d) => d.day === key);
 	let days = keep.speedDays!.filter((d) => d.day !== key);
-	if (today.n.owner >= SPEED_MIN_CALLS) days.push({ day: key, p90: today.p90.owner, n: today.n.owner });
+	if (today.n.owner >= SPEED_MIN_CALLS && today.n.owner >= (stored?.n ?? 0)) days.push({ day: key, p90: today.p90.owner, n: today.n.owner });
+	else if (stored) days.push(stored);
 	days = days.sort((a, b) => (a.day < b.day ? -1 : 1));
 	// SPEED_DAYS full days before today, then today's provisional entry (not part of the baseline).
 	const before = days.filter((d) => d.day !== key).slice(-SPEED_DAYS);
 	const todayEntry = days.filter((d) => d.day === key);
 	const state: SpeedState = { speedDays: [...before, ...todayEntry], speedAlert: was };
 	const out: SpeedStep = { line: speedLine(view), state, alerting: was };
+	// A standing alert needs fresh evidence: confirmed whenever the 24 h window has enough owner calls; with none for 48 h
+	// it is cleared as stale (the text says so: this is not a recovery).
+	if (was && st24.n.owner >= SPEED_MIN_CALLS) state.speedConfirmed = nowMs;
+	else if (was) {
+		const since = prev?.speedConfirmed ?? nowMs;
+		state.speedConfirmed = since;
+		if (nowMs - since >= SPEED_STALE_MS) {
+			state.speedAlert = false; state.speedConfirmed = undefined; out.alerting = false;
+			out.event = { level: "recovered", text: "self: the owner p90 alert cleared for lack of owner calls (under 10 in 48 h), not because speed recovered", clears: { subject: "speed" } };
+			return out;
+		}
+	}
 	if (before.length < SPEED_MIN_BASELINE_DAYS || st24.n.owner < SPEED_MIN_CALLS) return out;
 	const base = median(before.map((d) => d.p90));
 	if (!(base > 0)) return out;
 	const ratio = st24.p90.owner / base;
 	if (!was && ratio > SPEED_ALERT_RATIO) {
-		state.speedAlert = true; out.alerting = true;
+		state.speedAlert = true; state.speedConfirmed = nowMs; out.alerting = true;
 		out.event = { level: "alert", text: `self: owner p90 ${fmtS(st24.p90.owner)} s is more than twice the 7-day baseline ${fmtS(base)} s`, subject: "speed" };
 	} else if (was && ratio < SPEED_RECOVER_RATIO) {
-		state.speedAlert = false; out.alerting = false;
+		state.speedAlert = false; state.speedConfirmed = undefined; out.alerting = false;
 		out.event = { level: "recovered", text: `self: owner p90 ${fmtS(st24.p90.owner)} s is back under 1.5 times the 7-day baseline ${fmtS(base)} s`, clears: { subject: "speed" } };
 	}
 	return out;

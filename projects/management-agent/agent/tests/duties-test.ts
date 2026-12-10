@@ -751,6 +751,26 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	check("a day with 10 owner calls is recorded, and only the last 7 earlier days are kept", busy.state.speedDays.length === 8 && busy.state.speedDays.at(-1).day === "2026-12-10" && busy.state.speedDays[0].day === "2026-11-12" && busy.state.speedDays.at(-1).p90 === 5_000, JSON.stringify(busy.state.speedDays));
 	const todayInBaseline = await run(owner(12, 20_000), { down: [], speedDays: [...days(7_000, 8_000, 9_000), { day: "2026-12-10", p90: 40_000, n: 30 }] });
 	check("today's own stored value is not part of the baseline", /baseline 8 s/.test(todayInBaseline.events[0]?.text ?? ""), JSON.stringify(todayInBaseline.events));
+
+	// Fix round 1: a restart part-way through a day keeps the stored entry with the larger n; a stale alert clears; "no data".
+	const kept = await run(owner(10, 5_000), { down: [], speedDays: [{ day: "2026-12-10", p90: 9_000, n: 40 }] });
+	check("a stored today entry with more calls survives a short live window after a restart", kept.state.speedDays.length === 1 && kept.state.speedDays[0].p90 === 9_000 && kept.state.speedDays[0].n === 40, JSON.stringify(kept.state.speedDays));
+	const kept2 = await run([], { down: [], speedDays: [{ day: "2026-12-10", p90: 9_000, n: 40 }] });
+	check("a stored today entry survives an empty live window", kept2.state.speedDays.length === 1 && kept2.state.speedDays[0].n === 40, JSON.stringify(kept2.state.speedDays));
+	const grown = await run(owner(50, 5_000), { down: [], speedDays: [{ day: "2026-12-10", p90: 9_000, n: 40 }] });
+	check("a live window with more calls replaces today's entry", grown.state.speedDays[0].n === 50 && grown.state.speedDays[0].p90 === 5_000, JSON.stringify(grown.state.speedDays));
+	const st47 = await run(owner(3, 1_000), { down: [], speedAlert: true, speedConfirmed: NOW - 47 * H, speedDays: days(7_000, 8_000, 9_000) });
+	check("a standing alert with no owner calls for 47 h still stands", !st47.events.length && st47.state.speedAlert === true && st47.state.speedConfirmed === NOW - 47 * H, JSON.stringify(st47.events));
+	const st49 = await run(owner(3, 1_000), { down: [], speedAlert: true, speedConfirmed: NOW - 49 * H, speedDays: days(7_000, 8_000, 9_000) });
+	check("after 48 h without owner calls the alert clears as recovered, saying it was for lack of calls", st49.events.length === 1 && st49.events[0].level === "recovered" && st49.events[0].clears?.subject === "speed"
+		&& /lack of owner calls/.test(st49.events[0].text) && /not because speed recovered/.test(st49.events[0].text) && st49.state.speedAlert === false && st49.ok === true, JSON.stringify(st49.events));
+	const stFresh = await run(owner(12, 20_000), { down: [], speedAlert: true, speedConfirmed: NOW - 60 * H, speedDays: days(7_000, 8_000, 9_000) });
+	check("enough owner calls re-confirm a standing alert (the 48 h clock restarts)", !stFresh.events.length && stFresh.state.speedConfirmed === NOW, JSON.stringify(stFresh.events));
+	const stNew = await run(slow, { down: [], speedDays: days(7_000, 8_000, 9_000) });
+	check("a raised alert records when it was confirmed", stNew.state.speedConfirmed === NOW);
+	const noTok: any = { ...fakeSched(owner(10, 10_000), 0) };
+	const nd = await DUTIES.self.check(deepFreeze({ down: [] }), { ...deps, now: () => NOW, scheduler: noTok });
+	check("uncached p50 says 'no data' when calls exist but none carry token input", /uncached p50 no data/.test(nd.summary) && !/uncached p50 no calls/.test(nd.summary), nd.summary);
 }
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);
