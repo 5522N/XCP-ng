@@ -89,9 +89,12 @@ export function normaliseAlert(text: string): string {
 		.replace(/\bx\d+\b/g, "x<n>");
 	// Free-standing numbers (counts, sizes, percentages, durations) fold; digits that are PART OF A NAME are kept: a digit
 	// run right after a letter (tty1, sda1), or after "-", "_" or "@" that follows a letter or digit (guest-a1, vm-01).
+	// Status and exit codes are identities, not counts, so a number right after "HTTP", "exit", "status", "code", "errno"
+	// or "signal" is kept too ("HTTP 401" and "HTTP 502" are two problems).
 	s = s.replace(/\d+(?:\.\d+)*/g, (m, i: number, all: string) => {
 		const p1 = all[i - 1] ?? "", p2 = all[i - 2] ?? "";
 		if (/[A-Za-z]/.test(p1) || (/[-_@]/.test(p1) && /[A-Za-z0-9]/.test(p2))) return m;
+		if (/\b(?:HTTP|exit|status|code|errno|signal)[ =:]$/i.test(all.slice(Math.max(0, i - 8), i))) return m;
 		return "<n>";
 	});
 	return s.replace(/\s+/g, " ").trim();
@@ -100,10 +103,16 @@ export function normaliseAlert(text: string): string {
 /** The fingerprint id: 16 hex of a SHA-256 over the parts joined as JSON (a "|" inside a VM name or message cannot make
  *  two different tuples one key). `pattern`, when given, replaces the text as the message part. */
 export function fingerprint(duty: string, text: string, scope = "host", subject?: string, pattern?: string): string {
-	const msg = normaliseAlert(pattern ?? text);
+	const msg = patternOf(text, pattern);
 	return createHash("sha256").update(JSON.stringify([duty, scope || "host", subject ?? null, msg])).digest("hex").slice(0, 16);
 }
 
+/** The message part: a pattern the duty supplies is used AS GIVEN (white space folded only). It is the duty's own folded
+ *  template (the log sweep's, where a Windows event id is the kind and must stay whole), so normalising it again would
+ *  merge two kinds. Otherwise the text, normalised. */
+function patternOf(text: string, pattern?: string): string {
+	return pattern !== undefined ? String(pattern).replace(/\s+/g, " ").trim() : normaliseAlert(text);
+}
 const hourKey = (t: number) => new Date(t).toISOString().slice(0, 13);
 const iso = (t: number) => new Date(t).toISOString();
 const clean = (s: string) => printableLine(scrubShapes(s)).slice(0, PATTERN_MAX);
@@ -117,7 +126,7 @@ export function recordAlert(doc: LedgerDoc, duty: string, ev: LedgerEvent, now: 
 	const h = hourKey(now);
 	const prev = Object.hasOwn(doc.byId, id) ? doc.byId[id] : undefined;
 	if (!prev) {
-		doc.byId[id] = { id, duty, scope, pattern: clean(normaliseAlert(ev.pattern ?? ev.text)), first_seen: iso(now), last_seen: iso(now), count: 1, hours: { [h]: w }, base_rate: w, state: "open", triaged: 1 };
+		doc.byId[id] = { id, duty, scope, pattern: clean(patternOf(ev.text, ev.pattern)), first_seen: iso(now), last_seen: iso(now), count: 1, hours: { [h]: w }, base_rate: w, state: "open", triaged: 1 };
 		return { id, kind: "new", rate: w, base: w };
 	}
 	// A fresh object, never an in-place write into a value that may be frozen (the durable runtime freezes published state).

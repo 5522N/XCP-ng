@@ -26,6 +26,9 @@ const T0 = Date.parse("2026-12-10T15:10:00Z"), HOUR = 3600_000, DAY = 24 * HOUR;
 		normaliseAlert("guest-a1 does not answer") !== normaliseAlert("guest-a2 does not answer") && normaliseAlert("sda1 errors") !== normaliseAlert("sda2 errors"),
 		normaliseAlert("guest-a1 does not answer"));
 	check("normalise: ordinary text is unchanged", normaliseAlert("the guard works again") === "the guard works again");
+	check("normalise: status and exit codes are identities, kept (HTTP 401 vs HTTP 502, exit 1 vs exit 2)",
+		normaliseAlert("storage: could not check (HTTP 401)") !== normaliseAlert("storage: could not check (HTTP 502)") && normaliseAlert("x: exit 1") !== normaliseAlert("x: exit 2"),
+		normaliseAlert("storage: could not check (HTTP 401)"));
 }
 
 // ---- fingerprint: duty + normalised message + scope (+ an exact identity key where the duty has one); never counts or times
@@ -42,6 +45,9 @@ const T0 = Date.parse("2026-12-10T15:10:00Z"), HOUR = 3600_000, DAY = 24 * HOUR;
 	check("fingerprint: same hardware key with changing readings is one id",
 		fingerprint("hardware", "hardware alert temp:CPU 1: CPU 1 at 81 C, 90 % of its 90 C limit", "host", "temp:CPU 1") === fingerprint("hardware", "hardware alert temp:CPU 1: CPU 1 at 84 C, 93 % of its 90 C limit", "host", "temp:CPU 1"));
 	check("fingerprint: the parts cannot run into each other (JSON, not a separator)", fingerprint("a|b", "c") !== fingerprint("a", "b|c"));
+	// Review Focus 4: the log sweep's pattern is its own template; a Windows event id in it is the kind and must not fold.
+	check("fingerprint: a supplied pattern is used as given (two Windows event ids stay two fingerprints)",
+		fingerprint("logs", "x", "win-a", undefined, "[act] win:System/Service Control Manager/7031: Windows event") !== fingerprint("logs", "x", "win-a", undefined, "[act] win:System/Service Control Manager/7034: Windows event"));
 	check("fingerprint: an explicit pattern replaces the text",
 		fingerprint("logs", "log guest-a: [act] u: boom 7", "guest-a", undefined, "[act] u: boom #") === fingerprint("logs", "log guest-a: [act] u: boom 9", "guest-a", undefined, "[act] u: boom #"));
 }

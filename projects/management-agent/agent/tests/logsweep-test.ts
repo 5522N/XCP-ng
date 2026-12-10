@@ -473,7 +473,7 @@ check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperat
 	check("R1: paired cert-principal errors are routine by code: no event, the model not asked", rp.events.length === 0 && asked === 0 && /routine 1/.test(rp.summary), `${rp.summary} ${JSON.stringify(rp.events)}`);
 	check("R1: the rule's verdict is never written to the verdict cache", Object.keys(rp.state.verdicts).length === 0, JSON.stringify(rp.state.verdicts));
 	// unpaired: no Accepted for the pid -> watch (info), even when the model would say act and alerts are on
-	const ru = await runSweep(src([errLine(5151, 0), errLine(5151, 1)]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	const ru = await runSweep(src([errLine(5151, 0), errLine(5151, 1)], []), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
 	check("R1: unpaired cert-principal errors stay watch (info, not an alert), the model not asked",
 		ru.events.length === 1 && ru.events[0].level === "info" && /\[watch\]/.test(ru.events[0].text) && asked === 0, JSON.stringify(ru.events));
 	// the pairing needs the same pid, an Accepted AFTER the error, within 10 s
@@ -483,6 +483,11 @@ check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperat
 	const noPid = await runSweep(src([errLine(undefined, 0)], [{ pid: 6004, t: at(0.2) }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
 	check("R1: another pid, an Accepted 30 s later, an Accepted before the error, or a line without pid: all stay watch",
 		[wrongPid, tooLate, before, noPid].every((r) => r.events.length === 1 && /\[watch\]/.test(r.events[0].text) && r.events[0].level === "info"), JSON.stringify([wrongPid, tooLate, before, noPid].map((r) => r.events)));
+	// a source without the Accepted field (every guest but the gateway, or an older broker): the rule does not apply, the model decides
+	const noField = await runSweep(src([errLine(5152, 0)]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	check("R1: on a source that carries no Accepted records the rule does not apply: the model is asked, as before",
+		asked === 1 && noField.events.length === 1 && /\[act\]/.test(noField.events[0].text) && noField.events[0].level === "alert", JSON.stringify(noField.events));
+	asked = 0;
 	// mixed: one paired session and one unpaired session in the same hour are two groups, not one merged kind
 	const mixed = await runSweep(src([...paired, errLine(7000, 2)], [{ pid: 4242, t: at(0.4) }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
 	check("R1: paired and unpaired lines of the same message do not merge (the unpaired one is reported, x1)",

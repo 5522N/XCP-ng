@@ -98,12 +98,12 @@ const GW_DROP = ["IPv4: martian source ", "ll header: "].map((p) => ` -e '"_TRAN
  *      `logger -t sshd-session` cannot set), at priority info, in the same 65-minute window;
  *    - only those whose MESSAGE starts "Accepted publickey for jump from " and that name an ED25519-CERT key;
  *    - and it sends NO TEXT: one control line per login, SWEEP_ACCEPT|<pid>|<microseconds>, numbers only, at most
- *      SWEEP_ACCEPT_MAX (awk stops there; the parser enforces it again). A quoted '"' cannot occur inside a JSON value, so
+ *      SWEEP_ACCEPT_MAX, newest first like the bands (awk stops there; the parser enforces it again). A quoted '"' cannot occur inside a JSON value, so
  *      the "_PID" and "__REALTIME_TIMESTAMP" matches can only hit the real fields.
  *  No status line: an Accepted read that fails or is cut only leaves error lines unpaired, which the agent reports as watch
  *  (never routine), so a failure here can only make the sweep noisier, never quieter. */
 export const SWEEP_ACCEPT_MAX = 2000;
-export const ACCEPT_READ = `$j --since -65min -o json --no-pager --output-fields=MESSAGE,_PID -p 6..6 _COMM=sshd-session _COMM=sshd 2>/dev/null | grep -F '"MESSAGE":"Accepted publickey for jump from ' | grep -F ' ED25519-CERT ' | awk -v n=${SWEEP_ACCEPT_MAX} '{ p = ""; t = ""; if (match($0, /"_PID":"[0-9]+"/)) p = substr($0, RSTART + 8, RLENGTH - 9); if (match($0, /"__REALTIME_TIMESTAMP":"[0-9]+"/)) t = substr($0, RSTART + 24, RLENGTH - 25); if (p != "" && t != "") { if (++c > n) exit; print "SWEEP_ACCEPT|" p "|" t } }'
+export const ACCEPT_READ = `$j --since -65min -r -o json --no-pager --output-fields=MESSAGE,_PID -p 6..6 _COMM=sshd-session _COMM=sshd 2>/dev/null | grep -F '"MESSAGE":"Accepted publickey for jump from ' | grep -F ' ED25519-CERT ' | awk -v n=${SWEEP_ACCEPT_MAX} '{ p = ""; t = ""; if (match($0, /"_PID":"[0-9]+"/)) p = substr($0, RSTART + 8, RLENGTH - 9); if (match($0, /"__REALTIME_TIMESTAMP":"[0-9]+"/)) t = substr($0, RSTART + 24, RLENGTH - 25); if (p != "" && t != "") { if (++c > n) exit; print "SWEEP_ACCEPT|" p "|" t } }'
 `;
 /** The guest script for one VM: `gw` = agent-gw (also drops its martian lines, and reads its jump logins: ACCEPT_READ). */
 export function journalSweep(gw: boolean): string { return `j="journalctl"; [ "$(id -u)" = 0 ] || j="sudo -n journalctl"
@@ -246,11 +246,16 @@ export function parseJournal(out: string): ParsedJournal {
 		pos = end + 1;
 		if (!l.trim()) continue;
 		if (!open && l.length <= 40 && l.startsWith("SWEEP_ACCEPT|")) {
+			// The cap is checked BEFORE anything is kept, wherever the lines come (a guest may print them before or between the
+			// bands): past it, the rest is skipped to the next band marker (or the end) with one native search.
+			if (accepted.length >= SWEEP_ACCEPT_MAX) {
+				if (bands.length === SWEEP_BANDS.length) break;
+				const i = out.indexOf("\nSWEEP_BAND|", pos - 1); pos = i < 0 ? out.length : i + 1; continue;
+			}
 			const a = ACCEPT.exec(l);
 			const pid = a ? Number(a[1]) : NaN, when = a ? new Date(Math.floor(Number(a[2]) / 1000)) : new Date(NaN);
 			if (a && Number.isSafeInteger(pid) && pid > 0 && !Number.isNaN(when.getTime())) accepted.push({ pid, t: when.toISOString() });
-			else bad++;
-			if (accepted.length >= SWEEP_ACCEPT_MAX) { if (bands.length === SWEEP_BANDS.length) break; pos = skipToControl(pos); }
+			else { bad++; if (++outside >= OUTSIDE_MAX) pos = skipToControl(pos); }
 			continue;
 		}
 		const m = l.length <= CTL_MAX && l.startsWith("SWEEP_") ? CTL.exec(l) : null;
@@ -399,6 +404,11 @@ export function logsweepSelftest(check: (name: string, ok: boolean, detail?: str
 	const manyAcc = Array.from({ length: SWEEP_ACCEPT_MAX + 500 }, (_, i) => `SWEEP_ACCEPT|${i + 1}|1764540000500000`);
 	const pa = parseJournal(sweepWire({}, { trailer: manyAcc }));
 	check("0.5: at most SWEEP_ACCEPT_MAX logins are kept", pa.accepted.length === SWEEP_ACCEPT_MAX && pa.status === "ok", String(pa.accepted.length));
+	const t0a = Date.now();
+	const ahead = parseJournal(Array.from({ length: 200_000 }, (_, i) => `SWEEP_ACCEPT|${i + 1}|1764540000500000`).join("\n") + "\n" + sweepWire({ err: [rec({})] }));
+	const tAhead = Date.now() - t0a;
+	check("0.5: logins printed BEFORE the bands are capped too, quickly, and the bands after them are still read",
+		ahead.accepted.length === SWEEP_ACCEPT_MAX && ahead.lines.length === 1 && ahead.status === "ok" && tAhead < 1000, `${ahead.accepted.length} ${ahead.lines.length} ${ahead.status} ${tAhead} ms`);
 	// B1 (review): 32 MiB of in-band junk ("a" lines: every one fails JSON.parse) is bounded by lines EXAMINED, not records.
 	const junkBand = "SWEEP_BAND|kernel\n" + "a\n".repeat(16 * 1024 * 1024) + "SWEEP_RC|kernel|0|\n";
 	const tj0 = Date.now(); const pjb = parseJournal(junkBand + sweepWire({}).split("\n").slice(2).join("\n")); const tj = Date.now() - tj0;

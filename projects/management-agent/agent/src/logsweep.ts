@@ -89,10 +89,11 @@ export function normalise(msg: string): string {
 // ONE owner's CA, so sshd logs "error: Certificate does not contain an authorized principal" once for every other owner's
 // line it tries first (about 8), then "Accepted publickey for jump from ... ED25519-CERT ..." in the SAME sshd process. All
 // 1,128 such lines of 2026-12-10 came from one hour of sandbox work, and triage was run on the same alert three times in six
-// days. The rule: a cert-principal error line whose pid has an Accepted record from the broker (SweepSource.accepted)
-// within ACCEPT_WINDOW_MS AFTER it is a login that succeeded: routine. Every other such line (no pid, no Accepted for its
-// pid, an Accepted before it or too late, a broker that sends no Accepted records) is watch: reported as info, never an
-// alert and never routine. The model is not asked about either, and neither verdict is cached (the next hour's lines are
+// days. The rule applies only to a source that carries Accepted records (SweepSource.accepted: the broker sends them for
+// agent-gw alone; every other source is judged by the model as before). On such a source, a cert-principal error line
+// whose pid has an Accepted record within ACCEPT_WINDOW_MS AFTER it is a login that succeeded: routine. Every other such
+// line (no pid, no Accepted for its pid, an Accepted before it or too late) is watch: reported as info, never an alert
+// and never routine. The model is not asked about either, and neither verdict is cached (the next hour's lines are
 // paired afresh). Cost if wrong: a real probe classified routine only when it sits in a process that then logged a
 // successful certificate login within seconds, which the broker reads from sshd's own process (_COMM), not from the text.
 export type RuleName = "sshd-cert-paired" | "sshd-cert-unpaired";
@@ -131,7 +132,9 @@ export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups
 		// F26: "incomplete" (the broker cut the read off at its time or output limit) now carries the bands that arrived
 		// (most severe first): judged too, so a flood that overruns the limit no longer hides the crit lines read before it.
 		if (s.status !== "ok" && s.status !== "failed" && s.status !== "incomplete") continue;
-		const accepted = acceptedByPid(s);
+		// The rule applies only to a source that CARRIES the Accepted records (the broker attaches them for agent-gw alone).
+		// Any other source's cert-principal lines go to the model as before.
+		const accepted = Array.isArray(s.accepted) ? acceptedByPid(s) : undefined;
 		for (const l of s.lines) {
 			const lineKey = h(`${s.vm}|${l.t}|${l.unit}|${l.msg}`);
 			seenNow[lineKey] = l.t;
@@ -142,7 +145,7 @@ export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups
 			const win = s.os === "windows";
 			const template = win ? "Windows event" : normalise(l.msg);
 			const unit = win ? l.unit : l.unit.replace(/\d+/g, "#");
-			const rule = win ? undefined : lineRule(l, accepted);
+			const rule = win || !accepted ? undefined : lineRule(l, accepted);
 			const k = JSON.stringify([s.vm, unit, template, rule ?? null]);
 			const g = by.get(k);
 			// The example is taken from the most severe line (lowest priority number), the newest among those, so the
