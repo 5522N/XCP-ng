@@ -23,8 +23,10 @@ import { clefAsk, ollamaJudge, runSweep, withClefShadow, type ShadowRecord } fro
 import { Ledger, ledgerItemsOrPlain, type LedgerDoc, type LedgerFeedItem } from "./ledger.ts";
 
 /** fp and repeat (roadmap 0.5, ledger.ts): fp = the recurring-alert fingerprint of a ledgered alert; repeat = a repeat
- *  that triage leaves alone (it stays an alert in the feed). Items from before the ledger have neither. */
-export type FeedItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string; fp?: string; repeat?: boolean };
+ *  that triage leaves alone (it stays an alert in the feed). Items from before the ledger have neither.
+ *  scope (roadmap 1.2, incidents.ts): the VM the event concerned, or "host", copied from the duty's Event (scopeItems);
+ *  absent when the event named none (or on items from before), and then the item folds only into a host-wide window. */
+export type FeedItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string; fp?: string; repeat?: boolean; scope?: string };
 /** pending (W0.6): the duty has nothing to judge yet (the firmware duty before the broker's first check). `ok` stays true then,
  *  so nothing counts it as a problem; the readers (console, CLI, status) show "pending" instead of "ok". */
 type DutyStatus = { last: string; ok: boolean; summary: string; next: string; pending?: boolean };
@@ -652,7 +654,33 @@ export function nextAfter(duty: Duty, started: number, now: number): number {
  *  ledger (`ledger` is the commit's draft of the Ledger document, or a plain object in the tests). The runner does the
  *  same two steps inline, and notifies from the resulting items afterwards (dutyNotices). Exported for the tests. */
 export function feedItemsFor(duty: string, events: Event[], ledger: LedgerDoc | undefined, now: number, at: string, log: (m: string) => void = () => {}): LedgerFeedItem[] {
-	return ledgerItemsOrPlain(ledger, duty, events.map(cleanEvent), now, at, log);
+	const cleaned = events.map(cleanEvent);
+	return scopeItems(ledgerItemsOrPlain(ledger, duty, cleaned, now, at, log), cleaned);
+}
+/** Roadmap 1.2: copy each Event's scope onto the feed item(s) made from it, cleaned (feedText, 80 characters: the scope is
+ *  shown in the console and the guard's comes from a broker finding). The ledger (ledger.ts) makes one item per event, in
+ *  order, plus, after an alert whose rate doubled, one extra alert with the same fp whose text starts "recurring alert ":
+ *  that extra inherits the scope. The walk checks each item against its event (level and text); if they ever fall out of
+ *  step, the remaining items get no scope, which is the safe side (an unscoped alert folds only into a host window).
+ *  Returns new item objects; the ledger's are not changed. */
+export function scopeItems<T extends LedgerFeedItem>(items: T[], events: Event[]): (T & { scope?: string })[] {
+	const out: (T & { scope?: string })[] = items.map((i) => ({ ...i }));
+	const tag = (k: number, e: Event) => { if (typeof e.scope === "string" && e.scope) out[k].scope = feedText(e.scope).slice(0, 80); };
+	let j = 0;
+	for (let i = 0; i < events.length && j < out.length; i++) {
+		const e = events[i];
+		if (out[j].level !== e.level || out[j].text !== e.text) {
+			for (let k = 0; k < out.length; k++) delete out[k].scope; // out of step: no scope at all rather than a wrong one
+			return out;
+		}
+		tag(j, e);
+		const fp = out[j].fp;
+		j++;
+		const nextText = events[i + 1]?.text;
+		if (e.level === "alert" && j < out.length && out[j].level === "alert" && fp !== undefined && out[j].fp === fp
+			&& out[j].text.startsWith("recurring alert ") && out[j].text !== nextText) { tag(j, e); j++; }
+	}
+	return out;
 }
 /** feedText on the text, and on a `clears` text too (it is fingerprinted the way the cleaned alert text was). */
 function cleanEvent(e: Event): Event {
@@ -743,7 +771,8 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 					// Fail open (ruling 3): a ledger that cannot be read, or any error in the ledger step, gives the plain items.
 					let ledger: LedgerDoc | undefined;
 					try { ledger = await tx.doc(Ledger); } catch (e: any) { ledger = undefined; log(`ledger: cannot read its document: ${String(e?.message ?? e).slice(0, 160)}`); }
-					written = ledgerItemsOrPlain(ledger, task.input.duty, events, Date.parse(at), at, log);
+					// Roadmap 1.2: each item also carries its event's scope (scopeItems), for the incidents' folding.
+					written = scopeItems(ledgerItemsOrPlain(ledger, task.input.duty, events, Date.parse(at), at, log), events);
 					for (const item of written) f.items.push(item);
 					if (f.items.length > FEED_MAX) f.items.splice(0, f.items.length - FEED_MAX);
 					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: feedText(res.summary), next: new Date(next).toISOString(), ...(res.pending ? { pending: true } : {}) };

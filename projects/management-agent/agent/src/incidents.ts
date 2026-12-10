@@ -1,0 +1,224 @@
+// incidents.ts: maintenance-aware incidents (roadmap 1.2, Wave 1 Task 4a). While someone works on the host or a VM
+// (an operation lock is held, or a broker plan executes), the duties raise alerts that the work itself causes: a VM
+// rebooting for a patch "does not answer", a firmware flash takes every guest down. Each such operation is a WINDOW;
+// an alert inside a window's scope and time is FOLDED into it (one incident) instead of starting its own triage, and a
+// RECOVERY CHECK runs once, 10 minutes after the window ends, on whatever is still wrong.
+//
+// This module is pure logic plus the state file: every function takes `now`, none starts a timer, none changes its
+// inputs (the caller may hand over frozen state). The wiring (reading GET /v1/lock and /v1/plans, the triage
+// selection, the console block, AGENT_INCIDENTS=observe|on|off) is main.ts's job (Task 4b). State lives in
+// /data/incidents.json, written by the caller through saveState.
+//
+// Safety rules (constraints.md, "a real fault inside a maintenance window must still be investigated"):
+//   - only alerts fold; never hardware critical, the guard, a containment, the self check or triage's own lines;
+//   - an alert folds only when its scope is inside the window's scope (a VM window folds only its own VMs' alerts, an
+//     alert with no scope folds only into a host window);
+//   - when in doubt (an odd lock record, a plan with no target, items out of step) nothing folds: the alert is triaged
+//     as before. Folding less is always the safe direction.
+import { readFileSync, renameSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import type { FeedItem } from "./duties.ts";
+
+/** An alert at most this long after a window's end still folds into it (a duty sees the effect a little late). */
+export const GRACE_MS = 2 * 60_000;
+/** The recovery check runs this long after a window ends. */
+export const RECOVERY_DELAY_MS = 10 * 60_000;
+/** At most this many alerts are kept per window; any more go to triage (never dropped). */
+export const FOLD_CAP = 50;
+/** Closed windows that need nothing more (recovered, or nothing folded) are dropped this long after their end. */
+export const KEEP_MS = 7 * 24 * 3600_000;
+/** Plan statuses during which the plan's work is (or is about to be) under way (broker plans.ts PlanStatus). Every other
+ *  status (pending, done, failed, denied, expired, interrupted) is not a window. */
+const OPEN_PLAN = new Set(["executing", "approved"]);
+/** Plan verbs that act on the whole host (broker plans.ts): host scope whatever the plan's resolved VMs say. */
+export const HOST_VERBS: ReadonlySet<string> = new Set(["host_firmware"]);
+/** Plan verbs whose target is a NEW VM, named in resolved.name (for every other verb resolved.name is not a VM, e.g.
+ *  rb_snapshot's snapshot name). */
+const NAME_VERBS = new Set(["vm_build", "vm_build_iso", "sandbox_create"]);
+/** Duties whose alerts never fold: the guard (containment), the agent's own health, triage's own reports. */
+const NEVER_DUTIES = new Set(["guard", "self", "triage"]);
+
+/** GET /v1/lock as the broker answers it (broker.ts lockStatus). */
+export type LockStatus = { held?: boolean; stale?: boolean; patch_run?: boolean;
+	info?: { holder?: string; op?: string; pid?: number; since?: string; vms?: string[]; kind?: string } };
+/** One entry of GET /v1/plans (broker plans.ts view): only the fields this module reads. */
+export type PlanView = { id: string; verb: string; status: string; resolved?: Record<string, unknown>; created?: string;
+	job?: { started?: string; finished?: string; exit?: number } };
+/** A folded alert, as kept in the window (what 4b's recovery check and console need). */
+export type FoldedItem = { at: string; duty: string; text: string; scope?: string; fp?: string };
+/** One maintenance window. id: "lock:<since>" for a plain lock, "plan:<id>" for a plan (and for the lock a plan holds:
+ *  one window per operation). from/to: epoch ms, to null while open. scope: "host" or the VM names. why: the lock's op or
+ *  the plan's verb. recovered: when the recovery check was marked done (null until then). */
+export type Window = { id: string; from: number; to: number | null; scope: "host" | string[]; why: string; folded: FoldedItem[]; recovered: number | null };
+export type State = { version: 1; windows: Window[] };
+
+export function emptyState(): State { return { version: 1, windows: [] }; }
+
+const VM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/; // the broker's own VM-name shape (lockTargets)
+const vmName = (n: unknown): n is string => typeof n === "string" && VM_RE.test(n);
+/** A one-line, bounded copy of a broker string for the state file and the console (the op is free text). */
+const line = (v: unknown, n = 120) => String(v ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").slice(0, n);
+const parseTime = (v: unknown): number | undefined => { const t = typeof v === "string" ? Date.parse(v) : NaN; return Number.isFinite(t) ? t : undefined; };
+const planIdOf = (holder: unknown) => typeof holder === "string" ? holder.match(/^broker-plan:(p-[a-z0-9]{10,40})$/)?.[1] : undefined;
+const copyWindow = (w: Window): Window => ({ ...w, scope: w.scope === "host" ? "host" : [...w.scope], folded: w.folded.map((f) => ({ ...f })) });
+
+/** A plan's scope: host for a host verb, else its target VM(s); [] when it names none (such a window folds nothing). */
+function planScope(p: PlanView): "host" | string[] {
+	if (HOST_VERBS.has(p.verb)) return "host";
+	const r = p.resolved ?? {};
+	if (p.verb === "vm_delegate") return Array.isArray(r.vms) ? r.vms.map((v: any) => v?.name).filter(vmName).slice(0, 16) : [];
+	const n = NAME_VERBS.has(p.verb) ? r.name : r.vm;
+	return vmName(n) ? [n] : [];
+}
+const union = (a: "host" | string[], b: "host" | string[]): "host" | string[] => a === "host" || b === "host" ? "host" : [...new Set([...a, ...b])];
+
+/** What the latest read shows as open: window id → its candidate (start, scope, why). */
+function openNow(lock: LockStatus, plans: PlanView[], now: number): Map<string, { from: number; scope: "host" | string[]; why: string }> {
+	const out = new Map<string, { from: number; scope: "host" | string[]; why: string }>();
+	const clamp = (t: number | undefined) => (t === undefined || t > now ? now : t);
+	const byId = new Map(plans.filter((p) => p && typeof p.id === "string").map((p) => [p.id, p]));
+	for (const p of plans) {
+		if (!p || typeof p.id !== "string" || !OPEN_PLAN.has(p.status)) continue;
+		out.set(`plan:${p.id}`, { from: clamp(parseTime(p.job?.started) ?? parseTime(p.created)), scope: planScope(p), why: line(p.verb, 40) });
+	}
+	// A lock counts only when held, not stale, with a record whose since parses (broker lockJudge: held is also true for
+	// a patch run alone or a bare lock directory, with no record or a stale one; those name no scope, so no window).
+	const info = lock?.info;
+	const since = parseTime(info?.since);
+	if (lock?.held === true && lock.stale !== true && info && since !== undefined) {
+		const pid = planIdOf(info.holder);
+		const vms = Array.isArray(info.vms) ? info.vms.filter(vmName).slice(0, 16) : [];
+		// Maintenance is host scope whatever vms says (a host_firmware lock lists only the guests it shuts down).
+		const own: "host" | string[] | undefined = info.kind === "maintenance" ? "host" : vms.length ? vms : undefined;
+		if (pid) {
+			// The lock a plan holds and the plan itself are one operation: one window "plan:<id>", the union of both scopes.
+			const p = byId.get(pid);
+			const scope = union(own ?? [], p ? planScope(p) : []);
+			const prev = out.get(`plan:${pid}`);
+			out.set(`plan:${pid}`, { from: Math.min(prev?.from ?? now, clamp(since)), scope: prev ? union(prev.scope, scope) : scope, why: prev?.why ?? (p ? line(p.verb, 40) : line(info.op)) });
+		} else if (own) {
+			out.set(`lock:${new Date(since).toISOString()}`, { from: clamp(since), scope: own, why: line(info.op) });
+		} // a plain job lock with no vms names no scope: no window (its alerts are triaged as before)
+	}
+	return out;
+}
+
+/** The windows after one read of the lock and the plans. `lock` or `plans` undefined = that read failed: windows from that
+ *  source stay as they are (only a successful read without them closes them). A window closes (to = now) at the first
+ *  successful read where neither its lock nor its plan is open any more (Review Focus 3: a killed holder or an
+ *  interrupted plan closes it at once). An id already closed is never reopened (no second incident, no second recovery
+ *  check). Also prunes closed windows that need nothing more after KEEP_MS. */
+export function updateWindows(state: State, lock: LockStatus | undefined, plans: PlanView[] | undefined, now: number): State {
+	const seen = openNow(lock ?? { held: false }, Array.isArray(plans) ? plans : [], now);
+	const windows = state.windows.map(copyWindow);
+	for (const w of windows) {
+		if (w.to !== null) continue;
+		const cur = seen.get(w.id);
+		if (cur) { w.scope = union(w.scope, cur.scope); continue; }
+		// Not seen: close it only when the read that would show it succeeded. A plan window can also be kept by its lock,
+		// so a plan window needs both reads (its lock may be what kept it open).
+		const known = w.id.startsWith("plan:") ? lock !== undefined && plans !== undefined : lock !== undefined;
+		if (known) w.to = now;
+	}
+	for (const [id, c] of seen) if (!windows.some((w) => w.id === id)) windows.push({ id, from: c.from, to: null, scope: c.scope, why: c.why, folded: [], recovered: null });
+	windows.sort((a, b) => a.from - b.from || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+	return { version: 1, windows: windows.filter((w) => !(w.to !== null && now - w.to > KEEP_MS && (w.recovered !== null || w.folded.length === 0))) };
+}
+
+/** True when this feed item must be triaged on its own whatever window is open (Review Focus 4): anything that is not an
+ *  alert; the guard, self and triage duties; any text that mentions containment; hardware critical in every form the
+ *  hardware duty and the ledger write ("hardware critical <key>: …", "hardware <key> rose to critical: …", and the
+ *  ledger's "recurring alert …: <original text>"); and, to be safe, any hardware-duty alert that says "critical". */
+export function neverFolds(item: Pick<FeedItem, "duty" | "level" | "text">): boolean {
+	if (!item || item.level !== "alert") return true;
+	if (NEVER_DUTIES.has(String(item.duty))) return true;
+	const t = String(item.text ?? "");
+	if (/contain/i.test(t)) return true;
+	if (/hardware critical |hardware \S+ rose to critical/.test(t)) return true;
+	if (item.duty === "hardware" && /critical/i.test(t)) return true;
+	return false;
+}
+
+const inScope = (w: Window, scope: unknown) => w.scope === "host" || (typeof scope === "string" && scope !== "host" && w.scope.includes(scope));
+const sameItem = (f: FoldedItem, i: FeedItem) => f.at === i.at && f.duty === i.duty && f.text === i.text;
+
+/** Fold feed items into the windows. Returns the new state (items recorded in their window), `folded` (window id → the
+ *  items of THIS call that fold there, including ones already recorded by an earlier call: a rescan after a restart
+ *  reports them folded again but stores them once) and `pass` (everything else, in input order: to be triaged).
+ *  An item folds into exactly ONE window: the earliest opened that holds it (windows are kept in that order), so one
+ *  operation gives one recovery check. A window at FOLD_CAP passes further items. `now` is the time of the call; items
+ *  are placed by their own `at`. */
+export function fold(items: readonly FeedItem[], state: State, now: number): { state: State; folded: Map<string, FeedItem[]>; pass: FeedItem[] } {
+	void now; // kept in the signature: placement is by each item's own time, so the call's clock is not needed today
+	const windows = state.windows.map(copyWindow);
+	const folded = new Map<string, FeedItem[]>();
+	const pass: FeedItem[] = [];
+	for (const i of items) {
+		const t = parseTime(i?.at);
+		if (t === undefined || neverFolds(i)) { pass.push(i); continue; }
+		const scope = (i as any).scope;
+		const w = windows.find((w) => t >= w.from && (w.to === null || t <= w.to + GRACE_MS) && inScope(w, scope));
+		if (!w) { pass.push(i); continue; }
+		if (!w.folded.some((f) => sameItem(f, i))) {
+			if (w.folded.length >= FOLD_CAP) { pass.push(i); continue; }
+			w.folded.push({ at: i.at, duty: String(i.duty), text: String(i.text), ...(typeof scope === "string" ? { scope } : {}), ...(typeof i.fp === "string" ? { fp: i.fp } : {}) });
+		}
+		folded.set(w.id, [...(folded.get(w.id) ?? []), i]);
+	}
+	return { state: { version: 1, windows }, folded, pass };
+}
+
+/** Windows whose recovery check is due: closed at least RECOVERY_DELAY_MS ago, with folded alerts, not yet recovered.
+ *  The caller runs the check and then marks it (markRecovered), so each window is checked exactly once. */
+export function recoveryDue(state: State, now: number): Window[] {
+	return state.windows.filter((w) => w.to !== null && now - w.to >= RECOVERY_DELAY_MS && w.folded.length > 0 && w.recovered === null).map(copyWindow);
+}
+
+/** Record that the window's recovery check ran (at `now`, default the window's due time). Unknown ids change nothing. */
+export function markRecovered(state: State, windowId: string, now?: number): State {
+	return { version: 1, windows: state.windows.map((w) => {
+		if (w.id !== windowId || w.recovered !== null) return copyWindow(w);
+		return { ...copyWindow(w), recovered: now ?? (w.to ?? 0) + RECOVERY_DELAY_MS };
+	}) };
+}
+
+/** Which items triage takes: "on" only those that passed; "observe" (the default) and "off" every item, as before
+ *  incidents existed (observe still records the folding in the state for the console). Any other value counts as
+ *  observe: an unknown setting must never hide an alert. */
+export function selectForTriage(mode: "observe" | "on" | "off", items: readonly FeedItem[], res: { pass: FeedItem[] }): FeedItem[] {
+	return mode === "on" ? [...res.pass] : [...items];
+}
+
+// ---- State file (the caller keeps it at /data/incidents.json) ----
+
+function validWindow(w: any): w is Window {
+	return !!w && typeof w === "object" && typeof w.id === "string" && Number.isFinite(w.from) && (w.to === null || Number.isFinite(w.to))
+		&& (w.scope === "host" || (Array.isArray(w.scope) && w.scope.every((s: unknown) => typeof s === "string")))
+		&& typeof w.why === "string" && (w.recovered === null || Number.isFinite(w.recovered))
+		&& Array.isArray(w.folded) && w.folded.every((f: any) => f && typeof f.at === "string" && typeof f.duty === "string" && typeof f.text === "string");
+}
+
+/** Read the state. A missing file is an empty state (a first start), silently. A file that is not JSON or not a state of
+ *  this shape is an empty state with ONE log line (its windows and pending checks are lost; the alerts they held were
+ *  folded, not dropped, and the duties still report what is wrong). Any other read error (EIO, EACCES) is thrown, so the
+ *  caller can skip a tick and keep the file rather than overwrite it. */
+export function loadState(file: string, log: (m: string) => void): State {
+	let raw: string;
+	try { raw = readFileSync(file, "utf8"); }
+	catch (e: any) { if (e?.code === "ENOENT") return emptyState(); throw e; }
+	try {
+		const s = JSON.parse(raw);
+		if (s && typeof s === "object" && s.version === 1 && Array.isArray(s.windows) && s.windows.every(validWindow)) return s as State;
+	} catch {}
+	log("incidents: state file is empty or malformed; starting from an empty state (open windows and pending recovery checks are lost)");
+	return emptyState();
+}
+
+/** Write the state whole: a temporary file beside it (mode 600), then renamed over it, so a crash never leaves half a file. */
+export function saveState(file: string, s: State): void {
+	const tmp = `${file}.tmp-${process.pid}`;
+	try {
+		writeFileSync(tmp, JSON.stringify(s), { mode: 0o600 });
+		chmodSync(tmp, 0o600); // the mode above is masked by the umask; this makes it exact
+		renameSync(tmp, file);
+	} catch (e) { rmSync(tmp, { force: true }); throw e; }
+}
