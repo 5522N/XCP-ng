@@ -119,6 +119,18 @@ type Deps = {
 	/** R8: the broker's push sender (push.ts, as the hardware monitor uses it; it scrubs site values). Without it the PUSH
 	 *  lines of a firmware job are read and dropped (the offset still moves, so nothing is sent late). */
 	push?: (prio: 0 | 2, title: string, text: string) => Promise<void>;
+	/** W0.6: where a plan's intermediate steps are written (one scrubbed line each; default: the broker's stdout log).
+	 *  Only the self-test sets it, to read them back. */
+	note?: (line: string) => void;
+	/** W0.6 (snapshot_delete): XO's VM snapshots read FRESH (never the broker's 10 s cache): uuid, name and the VM each belongs
+	 *  to; throws when XO cannot be read. Without it, or without xoDelete, the verb is refused (fail closed). */
+	snapshots?: () => Promise<{ uuid: string; name_label?: unknown; $snapshot_of?: unknown }[]>;
+	/** W0.6: an XO REST DELETE (path built here from a checked snapshot uuid only). */
+	xoDelete?: (rel: string) => Promise<unknown>;
+	/** The Xen Orchestra VM's uuid (site.conf SITE_XO_UUID; "" when unset): no snapshot of it is deleted through a plan. */
+	xoUuid?: string;
+	/** W0.6: the wait between the re-reads that prove a deleted snapshot is gone (default 2000 ms; the self-test sets 0). */
+	snapshotGoneWaitMs?: number;
 };
 /** What host_firmware needs from the hardware monitor (broker.ts builds it from hardware.ts status() and openEpisodes()). */
 export type HwGate = { running: boolean; enabled: boolean; last_complete_tick: string | null; findings: { key: string; level: string; text?: string }[]; a1_open: boolean; a2_open: boolean };
@@ -282,6 +294,15 @@ function cutWindow(text: string, keep: number, side: "head" | "tail", alreadyCut
 // The plan verbs that act through an XO call inline (no job script on dom0 to refuse a contained VM): re-checked
 // once more right before the call (REVIEW-5).
 const INLINE_XO_VERBS = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_reboot"]);
+/** W0.6: snapshot_delete. A snapshot is named by its uuid (as vm_detail lists it); XO names a backup job's base snapshot
+ *  "[XO Backup <job>] <vm>": deleting it breaks the job's chain, so those are the owner's, by hand. The refusal texts are
+ *  the controller's rulings, used verbatim (the self-test matches them). */
+const SNAP_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const SNAP_NOT_THIS_VM = "snapshot does not belong to that VM";
+export const SNAP_BACKUP_BASE = "it is an XO backup job's base snapshot (named [XO Backup …]): deleting it breaks the backup chain; only the owner removes it, by hand";
+export const SNAP_XO_VM = "it is a snapshot of the Xen Orchestra VM: ask the owner to do it by hand";
+/** How many times the snapshot list is read again after the DELETE before the plan is failed as "still there". */
+const SNAP_GONE_READS = 5;
 // Seam review (2026-12-03): sandbox_exec too. A command approved before the sandbox was contained is denied at execute,
 // as creation refuses it on a contained sandbox.
 // vm_setup and vm_exec (2026-12-03) too: a set-up or command approved before the VM was contained is denied at execute.
@@ -321,6 +342,29 @@ export function createPlans(d: Deps) {
 	};
 	const bad = (m: string) => new d.VerbError(400, m);
 	const holder = (p: Plan) => `broker-plan:${p.id}`;
+	/** W0.6 (roadmap hygiene): LOG.md gets ONE line per plan, its final state (done, failed, denied, expired, lapsed or
+	 *  interrupted) with the summary and who approved it. The steps on the way (proposed, approved, executing, sent back to
+	 *  the owner, an autopilot plan made) are kept in the plan file and go to the broker's own log here: one line, scrubbed,
+	 *  control characters flattened. Never throws (a log line must not stop a plan). */
+	const note = (t: string) => {
+		try {
+			const line = d.scrub(String(t)).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").slice(0, 600);
+			if (d.note) d.note(line); else console.log(`${new Date().toISOString()} plans: ${line}`);
+		} catch { /* the broker log is best effort */ }
+	};
+	/** W0.6: the approval, for the plan's final LOG.md line (the "Owner approved" line it replaces held the passkey's
+	 *  fingerprint and the content digest). Only broker-made text: for a passkey, the fingerprint is taken from `by`
+	 *  (never its label, which is free text chosen at registration). Empty when the plan was never approved. */
+	const howApproved = (p: Plan): string => {
+		const dc = p.decision;
+		if (!dc || dc.kind !== "approved") return "";
+		const digest = typeof p.approved_digest === "string" ? `; content ${p.approved_digest.slice(0, 8)}` : "";
+		if (dc.via === "passkey") {
+			const fp = /\(([0-9a-f]{4}(?::[0-9a-f]{4}){3})\)$/.exec(String(dc.by ?? ""))?.[1];
+			return ` Approved by the owner (Touch ID${fp ? `, passkey ${fp}` : ""}${digest}).`;
+		}
+		return ` Approved by ${String(dc.by ?? dc.via ?? "?").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").slice(0, 160)}${digest}.`;
+	};
 	/** W0.3: every approval goes through here (passkey, policy, window, autopilot), so every approved plan carries the
 	 *  digest of its content as approved. Call it AFTER the last change to resolved or summary. */
 	const markApproved = (p: Plan, by: string, via: "passkey" | "policy" | "autopilot") => {
@@ -426,6 +470,24 @@ export function createPlans(d: Deps) {
 		} catch (x) { return no(`could not check: ${clip(x)}`); }
 	}
 
+	/** W0.6: is snapshot `sid` one that may be deleted for the VM `vmUuid`? The SAME function at proposal and again inside
+	 *  the operation lock just before the DELETE (then with the name that was approved: a snapshot renamed meanwhile is
+	 *  refused). Reads XO's snapshots fresh; a read that fails throws (the caller refuses: fail closed). The name is XO data
+	 *  (the owner's or a guest tool's text): flattened to one line and clipped before it reaches the card or LOG.md. */
+	async function snapshotCheck(vmUuid: string, sid: string, expectName?: string): Promise<{ ok: true; name: string } | { ok: false; status: number; why: string }> {
+		if (!d.snapshots) return { ok: false, status: 501, why: "snapshot deletion is not enabled in this broker" };
+		const list = await d.snapshots();
+		if (!Array.isArray(list)) return { ok: false, status: 502, why: "XO's snapshot list is not a list" };
+		const s = list.find((x) => x && String(x.uuid).toLowerCase() === sid);
+		if (!s) return { ok: false, status: 404, why: `no snapshot ${sid} in XO` };
+		if (String(s.$snapshot_of ?? "").toLowerCase() !== vmUuid.toLowerCase()) return { ok: false, status: 403, why: SNAP_NOT_THIS_VM };
+		const raw = typeof s.name_label === "string" ? s.name_label : "";
+		if (raw.trimStart().startsWith("[XO Backup")) return { ok: false, status: 403, why: SNAP_BACKUP_BASE };
+		const name = raw.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, 80);
+		if (expectName !== undefined && name !== expectName) return { ok: false, status: 409, why: "the snapshot's name changed since approval: propose it again" };
+		return { ok: true, name };
+	}
+
 	/** Validate and resolve a proposal into an exact, immutable plan. Throws 400/404/409 on anything doubtful. */
 	async function resolve(verb: string, a: any, asOwner?: unknown): Promise<{ resolved: Record<string, unknown>; summary: string }> {
 		// Per-owner isolation (PHASE7.md): sandbox verbs act for ONE owner, named by the caller in `as_owner` (the agent
@@ -496,6 +558,23 @@ export function createPlans(d: Deps) {
 				const name = String(a?.name ?? "").trim();
 				if (!/^[\w .:()-]{1,60}$/.test(name)) throw bad("snapshot name: 1-60 letters, digits, spaces or . : ( ) -");
 				return { resolved: { vm: vm.name, uuid: vm.uuid, snapshot: name }, summary: `Snapshot ${vm.name} as "${name}"` };
+			}
+			case "snapshot_delete": {
+				// W0.6: delete ONE snapshot of a VM, named by its uuid. Always the owner's Touch ID: not in POLICY_APPROVED, no window
+				// rule, not an autopilot verb, and execute() refuses any approval but a passkey. Never the XO VM's (by name in vmOf, and
+				// by SITE_XO_UUID here), never an XO backup's base snapshot, never a snapshot of another VM.
+				if (!d.snapshots || !d.xoDelete) throw new d.VerbError(501, "snapshot deletion is not enabled in this broker");
+				const extra = a && typeof a === "object" ? Object.keys(a).filter((k) => k !== "vm" && k !== "snapshot_uuid") : [];
+				if (extra.length) throw bad("snapshot_delete takes { vm, snapshot_uuid } only");
+				const vm = await vmOf(a?.vm);
+				if (d.xoUuid && String(vm.uuid).toLowerCase() === d.xoUuid.toLowerCase()) throw new d.VerbError(403, `snapshot_delete refused: ${SNAP_XO_VM}`);
+				const sid = String(a?.snapshot_uuid ?? "").trim().toLowerCase();
+				if (!SNAP_UUID_RE.test(sid)) throw bad("snapshot_uuid: the snapshot's uuid exactly as vm_detail lists it");
+				let c: Awaited<ReturnType<typeof snapshotCheck>>;
+				try { c = await snapshotCheck(String(vm.uuid), sid); } catch (x) { throw new d.VerbError(502, `XO's snapshots could not be read: ${clip(x)}`); }
+				if (!c.ok) throw new d.VerbError(c.status, `snapshot_delete refused: ${c.why}`);
+				return { resolved: { vm: vm.name, uuid: vm.uuid, snapshot_uuid: sid, snapshot: c.name },
+					summary: `DELETE the snapshot "${c.name}" (${sid}) of ${vm.name}: it cannot be undone` };
 			}
 			case "patch_vm": {
 				const vm = notContained(await vmOf(a?.name, "Running"));
@@ -734,7 +813,7 @@ export function createPlans(d: Deps) {
 	 *  awaited and never throws: a failing push must not stop a proposal. */
 	const PENDING_WORDS: Record<string, string> = {
 		vm_contain: "contain a VM", vm_release: "release a VM", vm_start: "start a VM", vm_clean_shutdown: "shut down a VM", vm_clean_reboot: "reboot a VM",
-		snapshot_create: "snapshot a VM", patch_vm: "patch a VM", vm_build: "build a VM", vm_build_iso: "build a VM from an ISO", host_firmware: "flash the host firmware",
+		snapshot_create: "snapshot a VM", snapshot_delete: "delete a snapshot", patch_vm: "patch a VM", vm_build: "build a VM", vm_build_iso: "build a VM from an ISO", host_firmware: "flash the host firmware",
 		sandbox_create: "create a sandbox", sandbox_reset: "reset a sandbox", sandbox_destroy: "destroy a sandbox", sandbox_exec: "run a command in a sandbox",
 		vm_setup: "set up a VM", vm_exec: "run a command in a VM", vm_delegate: "open a window on a VM",
 	};
@@ -765,7 +844,7 @@ export function createPlans(d: Deps) {
 		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length) && !(resolved as any).contained && (resolved as any).by === (resolved as any).owner) {
 			markApproved(p, "policy (PHASE7.md S5: sandbox within quota)", "policy");
 			save(p);
-			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by policy (sandbox within quota, PHASE7.md S5).`);
+			note(`plan ${p.id} approved by policy (sandbox within quota, PHASE7.md S5): ${summary}`);
 			return p;
 		}
 		// Phase 10 stage 3: a set-up or command from the conversation that holds an open window on this VM runs by policy.
@@ -781,7 +860,7 @@ export function createPlans(d: Deps) {
 					p.summary = `${summary} [inside window ${w.id} for "${w.conversation}", until ${w.end.slice(11, 16)} UTC]`;
 					markApproved(p, `delegation ${w.id} (window approved by the owner: ${w.approved_by})`, "policy"); // after resolved.delegation and summary
 					save(p);
-					await d.logmd(`Agent plan** \`${p.id}\`: ${p.summary}. Approved by the owner's window ${w.id}.`);
+					note(`plan ${p.id} approved by the owner's window ${w.id}: ${p.summary}`);
 					return p;
 				}
 			}
@@ -790,12 +869,12 @@ export function createPlans(d: Deps) {
 		if (p.verb === "vm_contain" && (resolved as any).policy) {
 			markApproved(p, String((resolved as any).policy), "policy");
 			save(p);
-			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by ${(resolved as any).policy}.`);
+			note(`plan ${p.id} approved by ${(resolved as any).policy}: ${summary}`);
 			return p;
 		}
 		save(p);
 		pushPending(p);
-		await d.logmd(`Agent proposed plan** \`${p.id}\`: ${summary}. Waiting for the owner's approval until ${p.expires.slice(0, 16).replace("T", " ")} UTC.`);
+		note(`plan ${p.id} proposed, waiting for the owner until ${p.expires.slice(0, 16).replace("T", " ")} UTC: ${summary}`);
 		return p;
 	}
 
@@ -812,7 +891,7 @@ export function createPlans(d: Deps) {
 			created: new Date().toISOString(), expires: new Date(Date.now() + 3600_000).toISOString(), status: "pending" };
 		markApproved(p, by, "autopilot");
 		save(p);
-		await d.logmd(`Autopilot plan** \`${p.id}\`: ${summary}. Approved by ${by}.`);
+		note(`autopilot plan ${p.id} approved by ${by}: ${summary}`);
 		return p;
 	}
 
@@ -832,7 +911,7 @@ export function createPlans(d: Deps) {
 		const digest = planDigest(p);
 		const c = d.verifyApproval(assertion, `approve:${p.id}:${digest}`); // throws on anything wrong
 		markApproved(p, `${c.label} (${c.fingerprint})`, "passkey"); save(p);
-		await d.logmd(`Owner approved plan** \`${p.id}\` with passkey ${c.fingerprint} (Touch ID; content ${digest.slice(0, 8)}): ${p.summary}.`);
+		note(`plan ${p.id} approved by the owner with passkey ${c.fingerprint} (Touch ID; content ${digest.slice(0, 8)}): ${p.summary}`);
 		return p;
 	}
 	/** `opts.pendingOnly` (H19, agent-tools REVIEW-4): a caller withdrawing its own proposal (the agent's triage contain)
@@ -937,7 +1016,7 @@ export function createPlans(d: Deps) {
 			inflight.delete(p.id); d.lockRelease(holder(p));
 			p.status = "failed"; p.result = { error: clip(x) };
 			try { save(p); } catch {}
-			d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The firmware job could not be started.`).catch(() => {});
+			d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The firmware job could not be started.${howApproved(p)}`).catch(() => {});
 			return p;
 		}
 		// The job RUNS now and holds the lock (lockSetPid). If its record cannot be saved, the lock is NOT released under it and
@@ -946,7 +1025,7 @@ export function createPlans(d: Deps) {
 		// then settles it as interrupted (the job's log is still in the plans directory).
 		try { save(p); } catch (x) { console.error(`${new Date().toISOString()} plans: firmware job ${p.id} started but its plan could not be saved: ${clip(x)}`); return p; }
 		inflight.delete(p.id);
-		d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (under a maintenance lock).`).catch(() => {});
+		note(`plan ${p.id} executing under a maintenance lock: ${p.summary}`);
 		return p;
 	}
 
@@ -960,6 +1039,13 @@ export function createPlans(d: Deps) {
 		{ const nb = bindingRefusal(p); if (nb) refuseBinding(p, nb, false); }
 		const bound = p.approved_digest as string;
 		if (p.verb === "host_firmware") return executeFirmware(p, bound);
+		// W0.6: snapshot_delete is the owner's alone. No policy, window or autopilot path creates an approved one, but a plan
+		// file says how it was approved, so anything but an explicit passkey approval is refused here as well (as host_firmware).
+		if (p.verb === "snapshot_delete" && (p.decision?.via !== "passkey" || approvedByPolicy(p))) {
+			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: "deleting a snapshot needs the owner's Touch ID" }; save(p);
+			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Not approved by the owner's passkey; nothing was changed.`).catch(() => {});
+			throw new d.VerbError(409, `plan ${p.id}: deleting a snapshot needs the owner's Touch ID`);
+		}
 		// Containment is re-checked NOW (F08), not only at proposal: a plan approved before its VM was contained must not
 		// run on the contained VM without the owner. The broker's VM list is cached (10 s) and a containment done by hand
 		// with vm-contain.sh does not clear it, so the cache is dropped first; a failed look-up stops the run (the plan
@@ -983,7 +1069,7 @@ export function createPlans(d: Deps) {
 					backToOwner(p); p.resolved = { ...rc, contained: true };
 					p.summary = `${p.summary} — CONTAINED since it was approved: the reset wipes the evidence, so it needs the owner`;
 					p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
-					await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}. Approval withdrawn at run time: ${rc.vm} is contained now.`);
+					note(`plan ${p.id} back to the owner (approval withdrawn at run time: ${rc.vm} is contained now): ${p.summary}`);
 					return p;
 				}
 				if (p.verb !== "sandbox_reset") {
@@ -1021,7 +1107,7 @@ export function createPlans(d: Deps) {
 			if (q.over.length) {
 				backToOwner(p); p.summary = `${p.summary} (OVER QUOTA at run time: ${q.over.join("; ")})`;
 				p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
-				await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}. Policy approval withdrawn: the quota no longer fits.`);
+				note(`plan ${p.id} back to the owner (policy approval withdrawn: the quota no longer fits): ${p.summary}`);
 				return p;
 			}
 		}
@@ -1039,7 +1125,7 @@ export function createPlans(d: Deps) {
 			// see "approved".
 			p.status = "done"; p.result = { authorised: true, vm: r0.vm, note: "the agent runs the approved command itself, once" }; save(p);
 			const reply = { ...p, authorised_now: true } as Plan & { authorised_now: true };
-			await d.logmd(`Plan done** \`${p.id}\`: ${p.summary} (authorised by the owner; the agent runs it).`);
+			await d.logmd(`Plan done** \`${p.id}\`: ${p.summary} (authorised by the owner; the agent runs it).${howApproved(p)}`);
 			return reply;
 		}
 		if (p.verb === "vm_contain" || p.verb === "vm_release") {
@@ -1057,10 +1143,10 @@ export function createPlans(d: Deps) {
 			} catch (e: any) {
 				// The job never started (E030): say so rather than leave the plan "executing" with no process.
 				p.status = "failed"; p.result = { error: d.scrub(String(e?.message ?? e)).slice(0, 300) }; save(p);
-				d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The containment job could not be started.`).catch(() => {});
+				d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The containment job could not be started.${howApproved(p)}`).catch(() => {});
 				return p;
 			} finally { inflight.delete(p.id); }
-			d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (no operation lock: emergency path).`).catch(() => {});
+			note(`plan ${p.id} executing (no operation lock: emergency path): ${p.summary}`);
 			return p;
 		}
 		// Phase 10: a plan approved by a window runs only while that window is still open (revoked, timed out, ended by a
@@ -1071,7 +1157,7 @@ export function createPlans(d: Deps) {
 				backToOwner(p); p.summary = `${p.summary} — its WINDOW CLOSED before it ran: it needs the owner now`;
 				delete (p.resolved as any).delegation;
 				p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
-				await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}.`);
+				note(`plan ${p.id} back to the owner (its window closed): ${p.summary}`);
 				return p;
 			}
 		}
@@ -1080,17 +1166,19 @@ export function createPlans(d: Deps) {
 		if ((p.verb === "vm_setup" || p.verb === "vm_exec") && (p.resolved as any).xo) {
 			if (approvedByPolicy(p)) {
 				p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: "a change on Xen Orchestra needs the owner's Touch ID" }; save(p);
+				d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. A change on Xen Orchestra needs the owner's Touch ID; nothing was changed.`).catch(() => {});
 				throw new d.VerbError(409, "a change on Xen Orchestra needs the owner's Touch ID: denied");
 			}
 			let busy = true;
 			try { busy = d.backupRunning ? await d.backupRunning() : true; } catch { busy = true; }
 			if (busy) throw new d.VerbError(409, "an XO backup job is running (or its state could not be read): a change on Xen Orchestra waits; execute the plan again later");
 		}
-		const lock = d.lockAcquire(holder(p), p.summary);
+		// W0.6: snapshot_delete names its VM in the lock (the guard then knows the VM is being worked on, as with-ops-lock.sh --vm).
+		const lock = d.lockAcquire(holder(p), p.summary, p.verb === "snapshot_delete" ? { vms: [String((p.resolved as any).vm)] } : undefined);
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
 		inflight.add(p.id); // before the status is saved, so poll() never mistakes it for a cut-off action
 		p.status = "executing"; save(p);
-		await d.logmd(`Executing plan** \`${p.id}\`: ${p.summary}.`);
+		note(`plan ${p.id} executing: ${p.summary}`);
 		const r = p.resolved as any;
 		// The LOG.md write above is awaited (a python3 process): a containment can land meanwhile. The inline XO actions
 		// have no second layer on dom0, so the VM is read once more right before XO is called (REVIEW-5); contained now,
@@ -1115,6 +1203,24 @@ export function createPlans(d: Deps) {
 				case "vm_clean_shutdown": p.result = await d.xoPost(`vms/${r.uuid}/actions/clean_shutdown?sync=true`); break;
 				case "vm_clean_reboot": p.result = await d.xoPost(`vms/${r.uuid}/actions/clean_reboot?sync=true`); break;
 				case "snapshot_create": p.result = await d.xoPost(`vms/${r.uuid}/actions/snapshot?sync=true`, { name_label: r.snapshot }); break;
+				case "snapshot_delete": {
+					// W0.6: inside the lock, the snapshot is checked again (still this VM's, not a backup base, the approved name),
+					// then deleted, then the list is read again until it is gone: "done" only on that re-read, never on XO's reply.
+					const sid = String(r.snapshot_uuid);
+					if (!SNAP_UUID_RE.test(sid) || !d.xoDelete) throw new Error("the plan's snapshot uuid is not valid, or deletion is not enabled");
+					const c = await snapshotCheck(String(r.uuid), sid, String(r.snapshot));
+					if (!c.ok) throw new Error(`refused inside the lock: ${c.why}; nothing was deleted`);
+					await d.xoDelete(`vm-snapshots/${sid}`);
+					let gone = false;
+					for (let i = 0; i < SNAP_GONE_READS && !gone; i++) {
+						if (i) await new Promise((res) => setTimeout(res, d.snapshotGoneWaitMs ?? 2000));
+						const list = await d.snapshots!();
+						gone = Array.isArray(list) && !list.some((x) => x && String(x.uuid).toLowerCase() === sid);
+					}
+					if (!gone) throw new Error(`XO accepted the delete, but snapshot ${sid} is still listed after ${SNAP_GONE_READS} reads: check it in XO`);
+					p.result = { deleted: sid, snapshot: r.snapshot, vm: r.vm };
+					break;
+				}
 				case "patch_vm": startJob(p, r.script, [r.vm]); save(p); return p;
 				case "vm_build": {
 					const args = [r.distro, r.name, String(r.vcpus), String(r.memory_gib), String(r.disk_gib), r.network];
@@ -1176,7 +1282,7 @@ export function createPlans(d: Deps) {
 			p.status = "failed"; p.result = { error: d.scrub(String(e?.message ?? e)) };
 		} finally { inflight.delete(p.id); }
 		d.lockRelease(holder(p)); d.invalidate(); save(p); record(p);
-		await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}.`);
+		await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}.${howApproved(p)}`);
 		return p;
 	}
 
@@ -1238,7 +1344,7 @@ export function createPlans(d: Deps) {
 		for (const p of all().filter((x) => x.status === "executing" && !x.job && !inflight.has(x.id))) {
 			p.status = "interrupted"; p.result = { error: "the broker restarted while this XO action ran; whether XO finished it is unknown: check the VM" };
 			d.lockRelease(holder(p)); d.invalidate(); save(p);
-			await d.logmd(`Plan interrupted** \`${p.id}\`: ${p.summary}. The broker restarted during the XO call; outcome unknown, check the VM.`);
+			await d.logmd(`Plan interrupted** \`${p.id}\`: ${p.summary}. The broker restarted during the XO call; outcome unknown, check the VM.${howApproved(p)}`);
 		}
 		// Each job is settled on its own (scan-F14): one that throws (its log unreadable, a failed save) no longer stops the
 		// jobs listed after it. The first error still fails this poll, so poll health and the broker log report it (E004).
@@ -1276,7 +1382,7 @@ export function createPlans(d: Deps) {
 				} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 				else continue;
 				d.lockRelease(holder(p)); d.invalidate(); save(p); record(p);
-				await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. Exit ${j.exit ?? "none (process gone)"}; job log \`~/.local/share/vmh000-xcpng/plans/${p.id}.log\`.`);
+				await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. Exit ${j.exit ?? "none (process gone)"}; job log \`~/.local/share/vmh000-xcpng/plans/${p.id}.log\`.${howApproved(p)}`);
 			} catch (e) { errors.push(e); }
 		}
 		if (errors.length) throw errors[0];

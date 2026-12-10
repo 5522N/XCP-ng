@@ -1,4 +1,4 @@
-// broker.ts: the vmh000 broker (PLAN.md decision D1). Built through phase 12 (BROKER_PHASE below; 12 = the hardware monitor): reads, plans that run
+// broker.ts: the vmh000 broker (PLAN.md decision D1). Built through phase 13 (BROKER_PHASE below; 12 = the hardware monitor, 13 = host firmware updates): reads, plans that run
 // only once approved (by the owner's passkey, by policy or by the broker's own autopilot), the guard and the autopilot.
 //
 // A small native-macOS HTTP service, bound to 127.0.0.1, that the management agent's container calls
@@ -32,7 +32,7 @@ import { fileURLToPath } from "node:url";
 
 /** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
-export const BROKER_PHASE = 12;
+export const BROKER_PHASE = 13;
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, QUOTA, RESERVED_OWNERS } from "./plans.ts";
 import { loadIsoCatalogue } from "./isocatalogue.ts";
@@ -494,6 +494,12 @@ async function xoPost(rel: string, body?: unknown): Promise<unknown> {
 	const r = await run("/bin/zsh", [join(SCRIPTS, "xo-api.sh"), rel, ...extra], { timeoutMs: 600_000 });
 	if (r.code !== 0) throw new VerbError(502, `XO action failed (exit ${r.code}): ${scrubCut(r.out, 300, "head")}`);
 	try { return JSON.parse(r.out); } catch { return r.out.trim().slice(0, 300) || "ok"; }
+}
+/** W0.6: an XO REST DELETE. Only plans.ts calls it (snapshot_delete), with a path it builds from a checked snapshot uuid. */
+async function xoDelete(rel: string): Promise<unknown> {
+	const r = await run("/bin/zsh", [join(SCRIPTS, "xo-api.sh"), rel, "-X", "DELETE"], { timeoutMs: 300_000 });
+	if (r.code !== 0) throw new VerbError(502, `XO delete failed (exit ${r.code}): ${scrubCut(r.out, 300, "head")}`);
+	return r.out.trim().slice(0, 300) || "ok";
 }
 const GiB = (b: number) => Math.round((b / 2 ** 30) * 10) / 10;
 
@@ -1186,6 +1192,15 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 		return { running: !!s.running, enabled: !!s.enabled, last_complete_tick: s.last_complete_tick ?? null, findings: Array.isArray(s.findings) ? s.findings : [], a1_open: o.a1_open, a2_open: o.a2_open };
 	},
 	backups: async () => (await backups()) as any,
+	// W0.6 (snapshot_delete): the snapshot list read fresh (the cached copy is dropped first, so the check inside the lock and
+	// the "is it gone" re-reads see XO now), the DELETE, and the XO VM's uuid (no snapshot of it is deleted through a plan).
+	snapshots: async () => {
+		cache.delete("snapshots");
+		const s = await cached("snapshots", 10_000, () => xo("vm-snapshots?fields=uuid,name_label,snapshot_time,$snapshot_of"));
+		if (!Array.isArray(s)) throw new VerbError(502, "XO vm-snapshots did not return a list");
+		return s as any[];
+	},
+	xoDelete, xoUuid: SITE.xoUuid,
 	// R8: a firmware job's PUSH lines go out through the same sender as the hardware monitor's (normal 0, emergency 2).
 	push: async (prio: 0 | 2, title: string, text: string) => { await pushSender().send(prio, title, text); },
 	lockHeld: () => { const l = lockStatus(); return !l.held ? null : l.patch_run ? "the monthly patch run is in progress" : `held by ${l.info?.holder ?? "unknown"} for ${String(l.info?.op ?? "?").slice(0, 80)}`; } });
@@ -2191,7 +2206,7 @@ async function selftest(): Promise<number> {
 		// Both now read BROKER_PHASE, so this check pins the number the agent's AGENT_PHASE also carries.
 		const ping = await get("/v1/ping");
 		let phase: unknown; try { phase = JSON.parse(ping.text).phase; } catch {}
-		check("H18: /v1/ping reports the phase the broker is built to (12, as the agent's AGENT_PHASE)", ping.status === 200 && phase === 12, `phase ${phase}`);
+		check("H18: /v1/ping reports the phase the broker is built to (13, as the agent's AGENT_PHASE)", ping.status === 200 && phase === 13, `phase ${phase}`);
 		// H26 (plans E004): the plan poll's health (last success, last error) is visible on a status route.
 		let poll: unknown; try { poll = JSON.parse(ping.text).plans_poll; } catch {}
 		check("H26: /v1/ping shows the plan poll's health (plans_poll)", !!poll && typeof poll === "object", JSON.stringify(poll) ?? "missing");

@@ -63,7 +63,7 @@ function world(root: string, name: string, opts: { label?: string; deps?: Record
 		{ name: "sbx-a", uuid: "u-sa", power_state: "Running", ip: "10.99.0.101", tags: ["sandbox", "owner:alpha"], distro: "rocky" },
 	];
 	let cache: any[] | undefined;
-	const w = { dir, src, xo: [] as string[], logs: [] as string[], scrubMax: 0, invalidations: 0, lookupMs: 0, hold: undefined as Promise<void> | undefined,
+	const w = { dir, src, xo: [] as string[], logs: [] as string[], notes: [] as string[], scrubMax: 0, invalidations: 0, lookupMs: 0, hold: undefined as Promise<void> | undefined,
 		lock: undefined as { holder: string; pid: number; opts?: { kind?: string; vms?: string[] } } | undefined,
 		sandboxes: [{ name: "sbx-a", owner: "alpha", vcpus: 6, memory_gib: 8, disk_gib: 40 }] };
 	const wa = createWebAuthn(join(dir, "passkeys.json"));
@@ -84,6 +84,7 @@ function world(root: string, name: string, opts: { label?: string; deps?: Record
 		verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
 		approvalOptions: (purpose: string) => wa.assertionOptions(purpose),
 		logmd: async (t: string) => { w.logs.push(t); if (w.hold) await w.hold; },
+		note: (t: string) => { w.notes.push(t); }, // W0.6: a plan's intermediate steps (the broker log)
 		// A stand-in for broker.ts scrub(): exact known value, then the PEM shape; records the largest input it was given.
 		scrub: (t: string) => { w.scrubMax = Math.max(w.scrubMax, t.length); return t.split(PLANTED).join("[REDACTED:K]").replace(pem, "[REDACTED:private-key]"); },
 		VerbError, pollMs: 0,
@@ -125,6 +126,99 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const q = await status(() => failing.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "w04-5" }));
 			check("W0.4 plans: a failing push never stops the proposal", q === "ok", q);
 			void w;
+		}
+		// W0.6 (hygiene): LOG.md gets ONE line per plan, its final state, naming the approval; the steps on the way (proposed,
+		// approved, executing) go to the broker's log (the `note` dep) only.
+		{
+			const { pp, w, signFor, waitJob } = world(root, "w06log");
+			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "w06-log-1" });
+			const atPending = w.logs.length;
+			await pp.approve(p.id, signFor(p.id));
+			const ran = await pp.execute(p.id);
+			check("W0.6 plans LOG: propose, approve and execute write NO LOG.md line before the end", atPending === 0 && w.notes.some((n) => n.includes(p.id) && /proposed/.test(n)) && w.notes.some((n) => n.includes(p.id) && /approved by the owner with passkey/.test(n)) && w.notes.some((n) => n.includes(p.id) && /executing/.test(n)), `${atPending} | ${w.notes.join(" / ")}`);
+			const mine = w.logs.filter((l) => l.includes(p.id));
+			check("W0.6 plans LOG: the done plan has exactly one LOG.md line: final state, summary, the owner's passkey fingerprint and the content digest",
+				ran.status === "done" && mine.length === 1 && /^Plan done\*\* /.test(mine[0]) && mine[0].includes("Start lab-off") && /Approved by the owner \(Touch ID, passkey [0-9a-f]{4}(:[0-9a-f]{4}){3}; content [0-9a-f]{8}\)\.$/.test(mine[0]), JSON.stringify(mine));
+			const sb = await pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-w06", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "w06-log-2" });
+			await pp.execute(sb.id); const sbDone = await waitJob(sb.id);
+			const sbLines = w.logs.filter((l) => l.includes(sb.id));
+			check("W0.6 plans LOG: a policy-approved job writes one line at its end, naming the policy", sbDone.status === "done" && sbLines.length === 1 && /^Plan done\*\* .*Approved by policy/.test(sbLines[0]), JSON.stringify(sbLines));
+			const dn = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "w06-log-3" });
+			await pp.deny(dn.id, "not now");
+			const dnLines = w.logs.filter((l) => l.includes(dn.id));
+			check("W0.6 plans LOG: a denied plan has exactly one line (denied), with no approval text", dnLines.length === 1 && /^Plan denied\*\* /.test(dnLines[0]) && !/Approved by/.test(dnLines[0]), JSON.stringify(dnLines));
+			check("W0.6 plans LOG: a note is one line, scrubbed", w.notes.every((n) => !/[\r\n]/.test(n)));
+		}
+		// W0.6: snapshot_delete (owner only). A fake XO snapshot list; the DELETE removes from it unless told to "stick".
+		{
+			const U = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
+			const snaps: { uuid: string; name_label: string; $snapshot_of: string }[] = [
+				{ uuid: U(1), name_label: "before upgrade", $snapshot_of: "u-lab1" },
+				{ uuid: U(2), name_label: "[XO Backup nightly] lab-1", $snapshot_of: "u-lab1" },
+				{ uuid: U(3), name_label: "other vm's", $snapshot_of: "u-off" },
+				{ uuid: U(4), name_label: "xo before update", $snapshot_of: "u-xo" },
+				{ uuid: U(5), name_label: "stuck one", $snapshot_of: "u-lab1" },
+				{ uuid: U(6), name_label: "renamed later", $snapshot_of: "u-lab1" },
+			];
+			const deleted: string[] = [];
+			let stick = false, onRead: (() => void) | undefined;
+			const deps = { snapshots: async () => { onRead?.(); return structuredClone(snaps); }, xoUuid: "u-xo", snapshotGoneWaitMs: 0,
+				xoDelete: async (rel: string) => { deleted.push(rel); const id = rel.split("/").pop(); const i = snaps.findIndex((x) => x.uuid === id); if (i >= 0 && !stick) snaps.splice(i, 1); return "ok"; } };
+			const { pp, w, signFor, edit, disk } = world(root, "w06snap", { deps });
+			w.src.push({ name: "xo-renamed", uuid: "u-xo", power_state: "Running", ip: "192.0.2.8", tags: [], distro: "debian" }); // before the first read fills the cache
+			const mk = (args: unknown, key: string) => status(() => pp.create({ verb: "snapshot_delete", args, key }));
+			const errOf = async (args: unknown, key: string) => { try { await pp.create({ verb: "snapshot_delete", args, key }); return "ok"; } catch (e: any) { return `${e?.status} ${e?.message}`; } };
+			const base = await errOf({ vm: "lab-1", snapshot_uuid: U(2) }, "w06s-1");
+			check("W0.6 snapshot_delete: an XO backup base snapshot ([XO Backup …]) is refused at proposal", /^403 /.test(base) && /XO backup job's base snapshot/.test(base), base);
+			const foreign = await errOf({ vm: "lab-1", snapshot_uuid: U(3) }, "w06s-2");
+			check("W0.6 snapshot_delete: a snapshot of another VM is refused: 'snapshot does not belong to that VM'", /^403 /.test(foreign) && foreign.includes("snapshot does not belong to that VM"), foreign);
+			const xoName = await errOf({ vm: "xo", snapshot_uuid: U(4) }, "w06s-3");
+			check("W0.6 snapshot_delete: the xo VM is refused (by name)", /^403 /.test(xoName), xoName);
+			const xoUuid = await errOf({ vm: "xo-renamed", snapshot_uuid: U(4) }, "w06s-4");
+			check("W0.6 snapshot_delete: the XO VM is refused by SITE_XO_UUID whatever its name: 'ask the owner to do it by hand'", /^403 /.test(xoUuid) && /ask the owner to do it by hand/.test(xoUuid), xoUuid);
+			const shapes = [await mk({ vm: "lab-1", snapshot_uuid: "not-a-uuid" }, "w06s-5"), await mk({ vm: "lab-1", snapshot_uuid: U(9) }, "w06s-6"), await mk({ vm: "lab-1", snapshot_uuid: U(1), extra: 1 }, "w06s-7")];
+			check("W0.6 snapshot_delete: a malformed uuid (400), an unknown snapshot (404) and an extra argument (400) are refused", shapes.join(",") === "400,404,400", shapes.join(","));
+			const off = world(root, "w06snap-off");
+			const noDeps = await status(() => off.pp.create({ verb: "snapshot_delete", args: { vm: "lab-1", snapshot_uuid: U(1) }, key: "w06s-8" }));
+			check("W0.6 snapshot_delete: a broker without the snapshot deps refuses the verb (501, fail closed)", noDeps === "501", noDeps);
+			// Owner only: the plan waits for Touch ID (never policy, even with as_owner), the autopilot cannot make one, and an
+			// approval that is not a passkey's is refused at execute.
+			const p = await pp.create({ verb: "snapshot_delete", args: { vm: "lab-1", snapshot_uuid: U(1) }, as_owner: "alpha", key: "w06s-9" });
+			const internal = await status(() => pp.createInternal("snapshot_delete", { vm: "lab-1", uuid: "u-lab1", snapshot_uuid: U(1), snapshot: "before upgrade" }, "x", "autopilot-w06", "autopilot"));
+			check("W0.6 snapshot_delete: owner-only: a proposal waits for the owner (not policy), and the autopilot cannot make one (400)", p.status === "pending" && internal === "400" && /DELETE the snapshot "before upgrade"/.test(p.summary), `${p.status} ${internal} ${p.summary}`);
+			const forged = await pp.create({ verb: "snapshot_delete", args: { vm: "lab-1", snapshot_uuid: U(6) }, key: "w06s-10" });
+			edit(forged.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "delegation w-x (window approved by the owner: owner)", via: "policy" }; j.approved_digest = planDigest(j); });
+			const fx = await status(() => pp.execute(forged.id));
+			check("W0.6 snapshot_delete: a plan approved by policy or a window (plan file says so, digest valid) is refused at execute: 409, denied, nothing deleted", fx === "409" && disk(forged.id).status === "denied" && deleted.length === 0, `${fx} ${disk(forged.id).status} ${deleted.join(",")}`);
+			edit(forged.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "autopilot", via: "autopilot" }; j.approved_digest = planDigest(j); });
+			const fa = await status(() => pp.execute(forged.id));
+			check("W0.6 snapshot_delete: an autopilot approval is refused the same way", fa === "409" && deleted.length === 0, fa);
+			// Success: approved by the passkey, the lock names the VM, deleted, done only once the re-read shows it gone.
+			await pp.approve(p.id, signFor(p.id));
+			const ran = await pp.execute(p.id);
+			const lockSeen = disk(p.id);
+			check("W0.6 snapshot_delete: the owner's approval deletes exactly that snapshot (one DELETE vm-snapshots/<uuid>) and the plan is done once it is gone",
+				ran.status === "done" && deleted.join(",") === `vm-snapshots/${U(1)}` && !snaps.some((x) => x.uuid === U(1)) && (lockSeen.result as any)?.deleted === U(1) && w.lock === undefined, `${ran.status} ${deleted.join(",")} ${JSON.stringify(lockSeen.result)}`);
+			// The lock names the VM: catch it while held.
+			const p2 = await pp.create({ verb: "snapshot_delete", args: { vm: "lab-1", snapshot_uuid: U(5) }, key: "w06s-11" });
+			await pp.approve(p2.id, signFor(p2.id));
+			stick = true; // XO answers but the snapshot stays listed
+			let vmsInLock: string[] | undefined;
+			onRead = () => { vmsInLock ??= w.lock?.opts?.vms; };
+			const ran2 = await pp.execute(p2.id);
+			onRead = undefined;
+			check("W0.6 snapshot_delete: the operation lock names the VM", JSON.stringify(vmsInLock) === JSON.stringify(["lab-1"]), JSON.stringify(vmsInLock));
+			check("W0.6 snapshot_delete: a snapshot still listed after the DELETE fails the plan (never done on XO's reply alone)", ran2.status === "failed" && /still listed/.test(JSON.stringify(ran2.result)), `${ran2.status} ${JSON.stringify(ran2.result)}`);
+			stick = false;
+			// Re-checked inside the lock: renamed (or moved to another VM) between approval and run: nothing is deleted.
+			const p3 = await pp.create({ verb: "snapshot_delete", args: { vm: "lab-1", snapshot_uuid: U(6) }, key: "w06s-12" });
+			await pp.approve(p3.id, signFor(p3.id));
+			snaps.find((x) => x.uuid === U(6))!.name_label = "[XO Backup nightly] lab-1";
+			const before = deleted.length;
+			const ran3 = await pp.execute(p3.id);
+			check("W0.6 snapshot_delete: inside the lock the snapshot is checked again (now a backup base): failed, nothing deleted", ran3.status === "failed" && deleted.length === before && /refused inside the lock/.test(JSON.stringify(ran3.result)), `${ran3.status} ${deleted.length - before} ${JSON.stringify(ran3.result)}`);
+			const lines = w.logs.filter((l) => l.includes(p.id));
+			check("W0.6 snapshot_delete: one LOG.md line for the done deletion", lines.length === 1 && /^Plan done\*\* .*DELETE the snapshot/.test(lines[0]), JSON.stringify(lines));
 		}
 		// E018: the broker's name rule is the scripts' rule (new-vm.sh, sandbox-op.sh): 3-32 characters, a letter first,
 		// not ending in a dash. A wider rule let an approved build fail in the script after the owner's Touch ID.
@@ -807,20 +901,22 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const fin = await waitJob(b.id);
 			check("REVIEW-4: a running job polled under another locale and time zone is still running (not interrupted)", mid === "executing" && fin.status === "done", `${mid} then ${fin.status}`);
 		}
-		// REVIEW-5 (F08): a containment that lands while execute() writes its "Executing plan" LOG.md entry still stops an
-		// inline XO action (start, clean shutdown, clean reboot) before XO is called.
+		// REVIEW-5 (F08): a containment that lands after execute()'s first containment check (before the lock) still stops an
+		// inline XO action (start, clean shutdown, clean reboot) before XO is called. W0.6: the awaited "Executing plan" LOG.md
+		// write that used to open this gap is gone (that step goes to the broker log now), so the gap is made by a slow VM
+		// look-up instead: the first read returns at about 300 ms, the VM is contained at 450 ms, the re-read before XO
+		// finishes at about 600 ms and must see it.
 		{
 			const { pp, w, signFor, contain } = world(root, "rv5");
 			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "rv5-1" });
 			await pp.approve(p.id, signFor(p.id));
-			let release = () => {};
-			w.hold = new Promise<void>((r) => { release = r; });
+			w.lookupMs = 300;
 			const ex = pp.execute(p.id).then((r) => r.status, (e: any) => `error ${e?.status}`);
-			await sleep(100); // execute() now waits for its LOG.md entry
+			await sleep(450);
 			contain("lab-off");
-			release(); w.hold = undefined;
 			const exs = await ex;
-			check("REVIEW-5: a VM contained during the LOG.md write is not started (409, denied, lock released, no XO call)", exs === "error 409" && pp.get(p.id).status === "denied" && w.xo.length === 0 && w.lock === undefined,
+			w.lookupMs = 0;
+			check("REVIEW-5: a VM contained after the first check is not started (409, denied, lock released, no XO call)", exs === "error 409" && pp.get(p.id).status === "denied" && w.xo.length === 0 && w.lock === undefined,
 				`execute=${exs} final=${pp.get(p.id).status} xo=${w.xo.length}`);
 		}
 		// REVIEW-6 (F08): sandbox-op.sh is told allow-contained for a destroy only when the owner approved a destroy that
