@@ -254,8 +254,11 @@ const invAt = (vms: any[], now: number) => inventory(vms, iso(now - HOUR));
 	const runtime = { snapshot: async () => deepFreeze(structuredClone(feed)), commit: async (fn: any) => { committed = await fn({ doc: async () => feed }); } };
 	calls.length = 0;
 	await taskDef.phases.run({ input: { duty: "inventory" }, state: { checkpoint: deepFreeze({ phase: "run", state: null }) } }, runtime, {});
-	check("run phase: the finding is in the Watch feed, the state is checkpointed, and NO notification was sent",
-		feed.items.length === 1 && feed.items[0].duty === "inventory" && feed.items[0].level === "alert" && !calls.some((c) => c.path === "notify")
+	// Final-review fix I1 (spec 0.4): the inventory duty is quiet, but a NEW alert-level finding is now notified once at level
+	// "alert" (the broker pushes it); its repeats, info and recoveries stay off the Mac and the phone (duties-test I1 checks).
+	const nf = calls.filter((c) => c.path === "notify");
+	check("run phase: the finding is in the Watch feed, the state is checkpointed, and exactly ONE notification (level alert) was sent",
+		feed.items.length === 1 && feed.items[0].duty === "inventory" && feed.items[0].level === "alert" && nf.length === 1 && nf[0].body?.level === "alert" && nf[0].body?.duty === "inventory"
 		&& committed?.checkpoint?.state?.problems?.["unit:web-01:nginx.service"] && feed.status.inventory?.ok === false /* alerts on */,
 		JSON.stringify({ items: feed.items, calls, cp: committed?.checkpoint }));
 	// The broker without the route yet (older broker): one "could not check" alert, as for every duty.

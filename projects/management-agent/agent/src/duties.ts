@@ -79,7 +79,8 @@ type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: 
 	/** the clock the hardware duty judges a stalled monitor by (default Date.now); tests set it */ now?: () => number };
 /** When this module was loaded, i.e. when the agent process started. */
 const AGENT_STARTED = Date.now();
-/** quiet: the duty's events go to the Watch feed only (the broker already notified, e.g. the guard). */
+/** quiet: the duty's info, recoveries and repeats go to the Watch feed only; its new alerts are still notified, and so pushed
+ *  (fix I1, dutyNotices), except for the duties in PUSHES_ITSELF (guard, hardware), whose events the broker already pushed. */
 /** fromStart: the next run is `every` after this run STARTED, not after it ended (the log sweep, E009). */
 /** observeMode: true while the duty is in observe mode (phase 9, the inventory duty): its "could not check" and "checking
  *  works again" events are then Watch-feed info lines, so a deploy gap (a broker without the route yet) starts no triage. */
@@ -649,7 +650,7 @@ export function nextAfter(duty: Duty, started: number, now: number): number {
 
 /** One duty run's events as Watch-feed items (roadmap 0.5): every text through feedText, then alerts counted in the
  *  ledger (`ledger` is the commit's draft of the Ledger document, or a plain object in the tests). The runner does the
- *  same two steps inline (it needs the feedText'd events for its notifications first). Exported for the tests. */
+ *  same two steps inline, and notifies from the resulting items afterwards (dutyNotices). Exported for the tests. */
 export function feedItemsFor(duty: string, events: Event[], ledger: LedgerDoc | undefined, now: number, at: string, log: (m: string) => void = () => {}): LedgerFeedItem[] {
 	return ledgerItemsOrPlain(ledger, duty, events.map(cleanEvent), now, at, log);
 }
@@ -658,9 +659,34 @@ function cleanEvent(e: Event): Event {
 	return { ...e, text: feedText(e.text), ...(e.clears?.text !== undefined ? { clears: { ...e.clears, text: feedText(e.clears.text) } } : {}) };
 }
 
+/** Duties that reach the phone by themselves through the broker (the guard's containments, the hardware monitor): the agent
+ *  never notifies for their events, as before. */
+export const PUSHES_ITSELF: ReadonlySet<string> = new Set(["guard", "hardware"]);
+/** Final-review fix I1 (spec 0.4 "every alert-level event pushed", 0.5 "push when a rate doubles"): what the runner notifies
+ *  for one duty run, decided from the LEDGERED feed items (the ledger step runs first). The broker pushes only level "alert"
+ *  (fix I3), so the level chosen here is the phone decision:
+ *    - an alert the ledger did NOT mark repeat (new, returned, an exempt duty's, the extra "rate doubled" item, or a plain item
+ *      after the ledger failed open): level alert, pushed;
+ *    - an alert the ledger marked repeat (also the original of a doubled rate: its extra item is the one pushed): level info,
+ *      Mac notification only;
+ *    - info and recovered events: their own level (Mac only).
+ *  A quiet duty (its events used to stay in the Watch feed) is notified for the pushed alerts only, so its info, recoveries and
+ *  repeats stay off the Mac as before. Each feed item gives at most one notification, so one event is never pushed twice (its
+ *  triage diagnosis, later, is a second and distinct push). Exported for the tests. */
+export function dutyNotices(duty: string, quiet: boolean | undefined, items: readonly LedgerFeedItem[]): { level: FeedItem["level"]; text: string }[] {
+	if (PUSHES_ITSELF.has(duty)) return [];
+	const out: { level: FeedItem["level"]; text: string }[] = [];
+	for (const it of items) {
+		const pushAlert = it.level === "alert" && it.repeat !== true;
+		if (quiet && !pushAlert) continue;
+		out.push({ level: it.level === "alert" && !pushAlert ? "info" : it.level, text: it.text });
+	}
+	return out;
+}
+
 type Checkpoint = { phase: "run"; state: any; erroring?: boolean };
 export function createDuties(deps: Deps, log: (m: string) => void) {
-	const notify = (duty: string, e: Event) => brokerPost(deps.broker, "notify", notifyBody(duty, e.level, `vmh000 · ${e.level}`, e.text)).catch(() => undefined);
+	const notify = (duty: string, e: { level: FeedItem["level"]; text: string }) => brokerPost(deps.broker, "notify", notifyBody(duty, e.level, `vmh000 · ${e.level}`, e.text)).catch(() => undefined);
 	const DutyTask = defineTask<{ duty: string }, Checkpoint, null>({
 		name: "vmh000.duty", version: 1,
 		initial: () => ({ phase: "run", state: null }),
@@ -701,8 +727,9 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 				}
 				const now = Date.now(), next = nextAfter(duty, started, now);
 				const events = res.events.map(cleanEvent);
-				// H10 (E002): titled with the event's own level; an "info" event was titled "recovered".
-				if (!duty.quiet) for (const e of events) await notify(task.input.duty, e);
+				// The feed items the commit writes (ledgered), kept for the notifications after it (fix I1). A commit that runs its
+				// callback again (a retried transaction) overwrites them, so the last, committed run's items are notified.
+				let written: LedgerFeedItem[] = [];
 				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);
 				await runtime.commit(async (tx: any) => {
 					const f = await tx.doc(Feed);
@@ -716,11 +743,16 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 					// Fail open (ruling 3): a ledger that cannot be read, or any error in the ledger step, gives the plain items.
 					let ledger: LedgerDoc | undefined;
 					try { ledger = await tx.doc(Ledger); } catch (e: any) { ledger = undefined; log(`ledger: cannot read its document: ${String(e?.message ?? e).slice(0, 160)}`); }
-					for (const item of ledgerItemsOrPlain(ledger, task.input.duty, events, Date.parse(at), at, log)) f.items.push(item);
+					written = ledgerItemsOrPlain(ledger, task.input.duty, events, Date.parse(at), at, log);
+					for (const item of written) f.items.push(item);
 					if (f.items.length > FEED_MAX) f.items.splice(0, f.items.length - FEED_MAX);
 					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: feedText(res.summary), next: new Date(next).toISOString(), ...(res.pending ? { pending: true } : {}) };
 					return { status: "sleeping", until: next, checkpoint: { phase: "run", state: res.state, erroring } };
 				}, context);
+				// Fix I1: notified AFTER the ledger step (it decides repeat), from the committed items; H10 (E002): each titled
+				// with its own level. Limit: an agent that stops between the commit and these posts loses this run's
+				// notifications (the events are in the Watch feed and triage still takes them); before, it could notify twice.
+				for (const n of dutyNotices(task.input.duty, duty.quiet, written)) await notify(task.input.duty, n);
 			},
 		},
 		abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),

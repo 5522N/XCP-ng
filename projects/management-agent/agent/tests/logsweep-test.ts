@@ -509,7 +509,23 @@ check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperat
 	// log sweep findings give the ledger their VM as scope, the kind (unit + template) as pattern and the line count as weight
 	const lf = await runSweep(src([{ t: at(1), prio: 3, unit: "x.service", msg: "boom 1" }, { t: at(2), prio: 3, unit: "x.service", msg: "boom 2" }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
 	check("0.5: a log finding carries scope (its VM), pattern (verdict, unit, template) and weight (lines in the hour)",
-		lf.events[0]?.scope === "gw-host" && lf.events[0]?.pattern === "[act] x.service: boom #" && lf.events[0]?.weight === 2, JSON.stringify(lf.events));
+		lf.events[0]?.scope === "gw-host" && lf.events[0]?.pattern === "[act] x.service: boom <n>" && lf.events[0]?.weight === 2, JSON.stringify(lf.events));
+	// Final-review fix I2 (Review Focus 4): on a Linux guest the ledger pattern is the example through normaliseAlert, so two
+	// devices whose names differ only by a digit are two fingerprints (the sweep's template folded them into one for 7 days),
+	// while two lines of one device differing only in a counter or a time still share one.
+	const { fingerprint } = await import("../src/ledger.ts");
+	const one = async (msg: string) => (await runSweep(src([{ t: at(1), prio: 3, unit: "kernel", msg }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) })).events[0];
+	const n0 = await one("nvme0n1: I/O error, dev nvme0n1, sector 123456 op 0x1 at 12:00:01");
+	const n1 = await one("nvme1n1: I/O error, dev nvme1n1, sector 123456 op 0x1 at 12:00:01");
+	const n0b = await one("nvme0n1: I/O error, dev nvme0n1, sector 987 op 0x0 at 13:41:09");
+	const fp = (e: any) => fingerprint("logs", e.text, e.scope, undefined, e.pattern);
+	check("I2: nvme0n1 and nvme1n1 errors on one VM are two ledger fingerprints", !!n0 && !!n1 && fp(n0) !== fp(n1), `${n0?.pattern} | ${n1?.pattern}`);
+	check("I2: two nvme0n1 errors differing only in sector, op code and time are one fingerprint", !!n0b && fp(n0) === fp(n0b), `${n0?.pattern} | ${n0b?.pattern}`);
+	const e0 = await one("eth0: link down"), e1 = await one("eth1: link down");
+	check("I2: eth0 and eth1 are two fingerprints", fp(e0) !== fp(e1), `${e0?.pattern} | ${e1?.pattern}`);
+	// A Windows guest keeps the sweep's template (its unit is the event id, the kind).
+	const win = await runSweep({ skipped: [], at: at(600), sources: [{ vm: "win-a", status: "ok", os: "windows", lines: [{ t: at(1), prio: 3, unit: "win:System/Service Control Manager/7034", msg: "The X service terminated unexpectedly. It has done this 3 time(s)." }] }] } as any, null, actJudge, { model: "m1", alerts: true, winAlerts: true, now: Date.parse(at(700)) });
+	check("I2: a Windows finding's pattern is still the sweep's template", win.events[0]?.pattern === "[act] win:System/Service Control Manager/7034: Windows event", JSON.stringify(win.events));
 }
 
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");

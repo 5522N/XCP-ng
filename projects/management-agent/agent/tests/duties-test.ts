@@ -614,5 +614,88 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	check("fix1: runner: a ledger document that fails to load still writes the alert, unmarked (triaged), and the duty's status",
 		feed2.items.length === 1 && feed2.items[0].level === "alert" && triageTakes(feed2.items[0]) && feed2.items[0].fp === undefined && !!feed2.status.health, JSON.stringify(feed2));
 }
+// Final-review fix I1 (spec 0.4 "100 % of alert-level events pushed", 0.5 "push when a rate doubles"): the runner notifies
+// AFTER the ledger step, from the ledgered items. The broker pushes only level "alert" (fix I3), so the level is the phone
+// decision: a new alert -> alert; a ledger repeat -> info (Mac only); the "rate doubled" item -> alert; quiet duties (logs,
+// inventory, autopilot, firmware) get their new alerts notified as alert too; guard and hardware push for themselves.
+{
+	const { createDuties, dutyNotices, PUSHES_ITSELF } = await import("../src/duties.ts");
+	const { newLedger, ledgerFeedItems } = await import("../src/ledger.ts");
+	const T = Date.parse("2026-12-10T10:00:00Z");
+	const ev = (w = 1) => [{ level: "alert" as const, text: "storage sr-a at 91 %", subject: "sr:sr-a", weight: w }];
+	// pure decision, non-quiet duty: new -> alert, repeat -> info
+	const L = newLedger();
+	const n1 = dutyNotices("storage", false, ledgerFeedItems(L, "storage", ev(), T, "a"));
+	// (a sighting in a later hour: two in one hour would be a doubled rate, 1/h -> 2/h)
+	const n2 = dutyNotices("storage", false, ledgerFeedItems(L, "storage", ev(), T + 2 * 3600_000, "b"));
+	check("I1: a new alert is notified as alert (pushed); its ledger repeat as info (Mac only, no push)",
+		JSON.stringify(n1.map((n) => n.level)) === "[\"alert\"]" && JSON.stringify(n2.map((n) => n.level)) === "[\"info\"]", JSON.stringify([n1, n2]));
+	// rate doubled: the original repeat is info, the extra "rate doubled" item is the ONE alert (one push, not two)
+	const R = newLedger();
+	ledgerFeedItems(R, "storage", ev(1), T, "a");
+	const rd = dutyNotices("storage", false, ledgerFeedItems(R, "storage", ev(3), T + 60_000, "b"));
+	check("I1: a doubled rate gives exactly one alert notification (the 'rate doubled' item) and the original as info",
+		rd.length === 2 && rd.filter((n) => n.level === "alert").length === 1 && /rate doubled/.test(rd.find((n) => n.level === "alert")!.text) && rd[0].level === "info", JSON.stringify(rd));
+	const Rq = newLedger();
+	ledgerFeedItems(Rq, "logs", ev(1), T, "a");
+	const rdq = dutyNotices("logs", true, ledgerFeedItems(Rq, "logs", ev(3), T + 60_000, "b"));
+	check("I1: a quiet duty's doubled rate is notified once, as alert", rdq.length === 1 && rdq[0].level === "alert" && /rate doubled/.test(rdq[0].text), JSON.stringify(rdq));
+	// quiet duties: new alert -> alert; repeat, info, recovered -> nothing (as before)
+	const Q = newLedger();
+	const q1 = dutyNotices("inventory", true, ledgerFeedItems(Q, "inventory", [...ev(), { level: "info", text: "an info" }, { level: "recovered", text: "back" }] as any, T, "a"));
+	const q2 = dutyNotices("inventory", true, ledgerFeedItems(Q, "inventory", ev(), T + 2 * 3600_000, "b"));
+	check("I1: a quiet duty's new alert is notified as alert; its info, recovery and repeat are not notified",
+		q1.length === 1 && q1[0].level === "alert" && q2.length === 0, JSON.stringify([q1, q2]));
+	for (const d of ["logs", "autopilot", "firmware"]) {
+		const x = dutyNotices(d, (DUTIES as any)[d].quiet, ledgerFeedItems(newLedger(), d, ev(), T, "a"));
+		check(`I1: the quiet duty ${d} notifies its new alert as alert`, (DUTIES as any)[d].quiet === true && x.length === 1 && x[0].level === "alert", JSON.stringify(x));
+	}
+	// guard and hardware push for themselves: never notified by the agent
+	const g = dutyNotices("guard", true, ledgerFeedItems(newLedger(), "guard", ev(), T, "a")), hw = dutyNotices("hardware", true, ledgerFeedItems(newLedger(), "hardware", ev(), T, "a"));
+	check("I1: guard and hardware events are never notified by the agent (the broker pushes them)", g.length === 0 && hw.length === 0 && PUSHES_ITSELF.has("guard") && PUSHES_ITSELF.has("hardware"), JSON.stringify([g, hw]));
+	// exempt duty (backups): a repeated failure is never suppressed, so it is pushed every time
+	const B = newLedger();
+	const b1 = dutyNotices("backups", false, ledgerFeedItems(B, "backups", ev(), T, "a")), b2 = dutyNotices("backups", false, ledgerFeedItems(B, "backups", ev(), T + 60_000, "b"));
+	check("I1: the exempt backups duty's repeated alert is notified as alert both times", b1[0]?.level === "alert" && b2[0]?.level === "alert" && b1.length === 1 && b2.length === 1, JSON.stringify([b1, b2]));
+	// fail open: plain items (the ledger step failed) are alerts, pushed
+	const fo = dutyNotices("logs", true, [{ at: "a", duty: "logs", level: "alert", text: "x" }]);
+	check("I1: a plain alert (ledger failed open) is notified as alert", fo.length === 1 && fo[0].level === "alert", JSON.stringify(fo));
+
+	// the runner end to end: notifications are posted after the commit, one per ledgered item, with the ledger's verdict
+	const notes: any[] = [];
+	const savedFetch = globalThis.fetch;
+	globalThis.fetch = (async (url: string, init: any) => {
+		if (String(url).endsWith("/v1/notify")) { notes.push(JSON.parse(init.body)); return new Response("{}", { status: 200 }); }
+		return savedFetch(url as any, init);
+	}) as unknown as typeof fetch;
+	(DUTIES as any).i1loud = { title: "i1 loud", every: 60_000, check: async () => ({ ok: false, summary: "s", state: {}, events: [{ level: "alert", text: "thing broke", subject: "thing" }] }) };
+	(DUTIES as any).i1quiet = { title: "i1 quiet", every: 60_000, quiet: true, check: async () => ({ ok: false, summary: "s", state: {}, events: [{ level: "alert", text: "quiet thing broke", subject: "qthing" }] }) };
+	try {
+		const def: any = (createDuties(deps, () => {}).extension as any).tasks?.[0]?.definition;
+		const feed: any = { items: [], status: {} }, ledger: any = newLedger();
+		let committed = false, notifiedBeforeCommit = false;
+		const rt = { snapshot: async () => feed, commit: async (fn: any) => { if (notes.length) notifiedBeforeCommit = true; const r = await fn({ doc: async (d: any) => d?.definition?.kind === "vmh000.alert-ledger" ? ledger : feed }); committed = true; return r; } };
+		const runOnce = (duty: string) => def.phases.run({ input: { duty }, state: { checkpoint: deepFreeze({ phase: "run", state: null }) } }, rt, {});
+		// The runner stamps with the real clock, so both runs fall in one hour: the stored base rate is raised after the first
+		// run so that the second sighting is a plain repeat, not a doubled rate.
+		const calm = () => { for (const [k, e] of Object.entries(ledger.byId)) ledger.byId[k] = { ...(e as any), base_rate: 100 }; };
+		await runOnce("i1loud");
+		const a1 = notes.splice(0);
+		calm();
+		await runOnce("i1loud");
+		const a2 = notes.splice(0);
+		check("I1 runner: notified after the commit (the ledger step) and not before", committed && !notifiedBeforeCommit, JSON.stringify(a1));
+		check("I1 runner: one event gives exactly one notification: alert the first time, info (no push) as a repeat",
+			a1.length === 1 && a1[0].level === "alert" && a1[0].duty === "i1loud" && a2.length === 1 && a2[0].level === "info" && a2[0].title === "vmh000 · info", JSON.stringify([a1, a2]));
+		await runOnce("i1quiet");
+		const q1r = notes.splice(0);
+		calm();
+		await runOnce("i1quiet");
+		const q2r = notes.splice(0);
+		check("I1 runner: a quiet duty's new alert is notified once as alert; its repeat is not notified",
+			q1r.length === 1 && q1r[0].level === "alert" && q2r.length === 0, JSON.stringify([q1r, q2r]));
+		check("I1 runner: the feed still carries both sightings of each, the repeats marked", feed.items.filter((i: any) => i.repeat === true).length === 2 && feed.items.length === 4, JSON.stringify(feed.items));
+	} finally { delete (DUTIES as any).i1loud; delete (DUTIES as any).i1quiet; globalThis.fetch = savedFetch; }
+}
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

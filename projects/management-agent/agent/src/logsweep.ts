@@ -21,6 +21,7 @@
 //     real verdicts, as the guard started in observe mode.
 //   - Nothing here changes anything; the duty only reports.
 import { createHash } from "node:crypto";
+import { normaliseAlert } from "./ledger.ts";
 
 /** pid: the journal's trusted _PID (journald sets it from the sending process), when the broker sent it (roadmap 0.5). */
 export type JournalLine = { t: string; prio: number; unit: string; msg: string; pid?: number };
@@ -434,10 +435,16 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 		if (last && now - Date.parse(last) < REPORT_AGAIN_MS && d.why !== "unjudged") { tally["already reported today"]++; continue; }
 		const rank = d.why === "critical priority" ? 0 : d.why === "act" ? 1 : d.why === "unjudged" ? 2 : 3;
 		// Unjudged findings are never marked (no rk): they are reported again until a judge has answered.
-		// pattern and weight feed the recurring-alert ledger (roadmap 0.5): the kind of message (this sweep's own template,
-		// numbers already folded) and how many lines it had this hour; the VM is the alert's scope.
+		// pattern and weight feed the recurring-alert ledger (roadmap 0.5): the kind of message and how many lines it had this
+		// hour; the VM is the alert's scope. Final-review fix I2 (Review Focus 4): for a Linux guest the kind is the example
+		// line through the ledger's normaliseAlert, which folds counters, times and addresses but KEEPS digits that are part
+		// of a name, so nvme0n1 and nvme1n1 (or eth0 and eth1) are two fingerprints; this sweep's own template folds every
+		// digit run and merged them for the ledger's 7 days. The cost: a counter glued to a name ("worker-17") splits too,
+		// i.e. an extra triage, the safe direction. A Windows guest keeps the template: its unit carries the event id (the
+		// kind), and the message text is the event's rendering. (The sweep's own once-a-day key `rk` is unchanged.)
+		const kind = g.windows ? g.template : normaliseAlert(g.example);
 		findings.push({ level: d.level, rank, vm: g.vm, ...(d.why !== "unjudged" ? { rk } : {}), text: `log ${g.vm}: [${d.why}] ${g.unit ? `${g.unit}: ` : ""}${g.example.slice(0, 180)}${g.count > 1 ? ` (x${g.count} in the hour)` : ""}`,
-			pattern: `[${d.why}] ${g.unit ? `${g.unit}: ` : ""}${g.template.slice(0, 180)}`, weight: g.count });
+			pattern: `[${d.why}] ${g.unit ? `${g.unit}: ` : ""}${kind.slice(0, 180)}`, weight: g.count });
 	}
 	for (const [k, at] of Object.entries(st.reported)) if (now - Date.parse(at) > 2 * REPORT_AGAIN_MS) delete st.reported[k];
 	findings.sort((a, b) => a.rank - b.rank); // stable: equal ranks keep the broker's VM order
