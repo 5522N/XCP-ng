@@ -4,7 +4,7 @@
 import { mkdirSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createFirmware, firmwareView, fwLess, fwVersionParts, newestPublished, parseSdrListing } from "./firmware.ts";
+import { createFirmware, firmwareView, fwLess, fwUnmanaged, fwVersionParts, newestPublished, parseSdrListing } from "./firmware.ts";
 import type { FwEntry } from "./firmwarecatalogue.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
@@ -60,6 +60,14 @@ export async function firmwareSelftest(check: Check, tmpDir: string): Promise<vo
 		by(r, "ilo4")?.state === "update-not-catalogued" && by(r, "ilo4")?.running === "2.70 May 07 2019" && by(r, "ilo4")?.published === "2.82" && by(r, "ilo4")?.catalogue_key === null, J(by(r, "ilo4")));
 	check("firmware: H240 7.00 vs published 7.00 is current", by(r, "h240")?.state === "current" && by(r, "h240")?.running === "7.00", J(by(r, "h240")));
 	check("firmware: the system ROM is not-published (HPE ships it outside the repository)", by(r, "system-rom")?.state === "not-published" && by(r, "system-rom")?.running === "P95 v2.52 (10/25/2017)", J(by(r, "system-rom")));
+	const un = r?.unmanaged ?? [];
+	const ids = un.map((u: any) => `${u.id}:${u.why}`).sort().join(",");
+	check("firmware: every other inventory item is listed as unmanaged, with its reason (NIC, ROM backup, not managed)",
+		ids === "14e41665103c22bd:nic,IntelligentProvisioning:not-managed,PlatformDefinitionTable:not-managed,SPSFirmwareVersionData:not-managed,SystemProgrammableLogicDevice:not-managed,SystemRomBackup:rom-backup"
+		&& un.find((u: any) => u.id === "SPSFirmwareVersionData")?.running === "3.1.3.21.8", ids);
+	check("firmware: unmanaged text is cleaned and clipped; a bad id is skipped; no inventory gives null",
+		fwUnmanaged({ Current: { "X": [{ Name: "a\nb" + "c".repeat(100), VersionString: "1\u0007" }], "bad id;": [{ Name: "x" }] } })?.map((u) => `${u.name.length}|${u.running}`).join() === "60|1"
+		&& fwUnmanaged(null) === null && fwUnmanaged({ Current: [] }) === null);
 	check("firmware: the result is saved atomically and reloaded by a new instance",
 		existsSync(join(dir1, "firmware.json")) && !existsSync(join(dir1, "firmware.json.tmp")) && mk(dir1).latest()?.at === "2026-12-10T12:00:00.000Z");
 

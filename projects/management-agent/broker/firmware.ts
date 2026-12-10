@@ -42,7 +42,32 @@ export type FwComponentName = "ilo4" | "h240" | "system-rom";
 export const FW_COMPONENTS: readonly FwComponentName[] = ["ilo4", "h240", "system-rom"];
 export type FwState = "current" | "update-catalogued" | "update-not-catalogued" | "not-published" | "unknown";
 export type FwComponent = { component: FwComponentName; running: string | null; published: string | null; catalogue_key: string | null; state: FwState };
-export type FwResult = { at: string; components: FwComponent[] };
+/** A firmware item the iLO reports that phase 13 does NOT check or update (2026-12-10, after the agent said it had
+ *  "checked every component"): listed so the agent and the owner see what is outside the check. why: "nic" (never
+ *  updated: it carries the management network), "rom-backup" (the redundant ROM image, not a separate part) or
+ *  "not-managed" (no checker or installer). Names and versions are the iLO's text, cleaned and clipped. */
+export type FwUnmanaged = { id: string; name: string; running: string | null; why: "nic" | "rom-backup" | "not-managed" };
+export type FwResult = { at: string; components: FwComponent[]; unmanaged?: FwUnmanaged[] | null };
+/** Inventory ids the three managed components come from (the H240 by its PCI id, as the iLO keys it). */
+export const FW_MANAGED_IDS = new Set(["SystemBMC", "SystemRomActive", "103c3239103c21c7"]);
+const invText = (v: unknown, n: number): string | null => (typeof v === "string" ? v.replace(/[^\x20-\x7e]+/g, " ").trim().slice(0, n) || null : null);
+/** The unmanaged list from a Redfish FirmwareInventory (null when it is not an object). At most 20 items. Pure. */
+export function fwUnmanaged(inv: any): FwUnmanaged[] | null {
+	const cur = inv?.Current;
+	if (!cur || typeof cur !== "object" || Array.isArray(cur)) return null;
+	const out: FwUnmanaged[] = [];
+	for (const [id, list] of Object.entries(cur)) {
+		if (FW_MANAGED_IDS.has(id) || !/^[A-Za-z0-9]{1,40}$/.test(id)) continue;
+		const items = Array.isArray(list) ? list : [];
+		for (const it of items.slice(0, 4)) {
+			const name = invText((it as any)?.Name, 60) ?? id;
+			const why = id === "SystemRomBackup" ? "rom-backup" : /\b(nic|ethernet|network)\b/i.test(name) ? "nic" : "not-managed";
+			out.push({ id, name, running: invText((it as any)?.VersionString, 40), why });
+			if (out.length >= 20) return out;
+		}
+	}
+	return out;
+}
 
 // Strict shapes. Running values (from Redfish):
 const RE_ILO = /^(?:iLO ?4 )?v?(\d{1,3})\.(\d{1,3})(?: [A-Za-z]{3} \d{1,2} \d{4})?$/;         // "2.70 May 07 2019", "iLO 4 v2.70"
@@ -163,7 +188,10 @@ export function createFirmware(d: FirmwareDeps) {
 			else { const less = fwLess(runningV, pub.version, c); state = less === null ? "unknown" : less ? "update-not-catalogued" : "current"; }
 			components.push({ component: c, running: runningV, published: pub?.version ?? null, catalogue_key: ck, state });
 		}
-		const r: FwResult = { at: new Date(now()).toISOString(), components };
+		// Everything else the iLO lists, as "not checked" (one more read: the managed versions above are read fresh each).
+		let unmanaged: FwUnmanaged[] | null = null;
+		try { unmanaged = fwUnmanaged(await d.ilo.get("Systems/1/FirmwareInventory/")); } catch (e) { d.log?.(`firmware: could not list the other components: ${clean(e)}`); }
+		const r: FwResult = { at: new Date(now()).toISOString(), components, unmanaged };
 		last = r;
 		try { save(r); } catch (e) { d.log?.(`firmware: could not save: ${clean(e)}`); }
 		return r;

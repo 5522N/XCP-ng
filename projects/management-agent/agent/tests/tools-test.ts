@@ -577,6 +577,16 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/firmware") ? { status: 200, body: { latest: null, schedule: "every 24 h, first 10 min after start" + "\u0007".repeat(2) + "x".repeat(300) } } : { status: 404, body: {} });
 	const sched: any = JSON.parse((await fs.execute({}, { conversationId: 5 })).output[0].text);
 	check("p13: firmware_status keeps the broker's schedule string (clipped, control characters removed)", typeof sched.schedule === "string" && sched.schedule.startsWith("every 24 h, first 10 min after start") && sched.schedule.length <= 80 && !/\u0007/.test(sched.schedule), JSON.stringify(sched.schedule));
+	// The unmanaged list (2026-12-10 re-test): passed on cleaned and clipped, so the agent can name what it did NOT check.
+	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/firmware") ? { status: 200, body: { latest: { at: "2026-12-10T17:00:00Z", components: [],
+		unmanaged: [{ id: "SPSFirmwareVersionData", name: "Server Platform Services (SPS) Firmware", running: "3.1.3.21.8", why: "not-managed", extra: "x".repeat(500) },
+			{ id: "nicid", name: "HPE Ethernet 1Gb 2-port 330i Adapter - NIC\u0007" + "z".repeat(200), running: "20.6.61", why: "nic" }] }, schedule: "s" } } : { status: 404, body: {} });
+	const um: any = JSON.parse((await fs.execute({}, { conversationId: 5 })).output[0].text);
+	check("p13: firmware_status passes the unmanaged items (name, running, why), cleaned and clipped, extra fields dropped",
+		um.latest.unmanaged.length === 2 && um.latest.unmanaged[0].running === "3.1.3.21.8" && um.latest.unmanaged[1].why === "nic"
+		&& um.latest.unmanaged[1].name.length <= 60 && !/\u0007/.test(um.latest.unmanaged[1].name) && !("extra" in um.latest.unmanaged[0]), JSON.stringify(um.latest.unmanaged));
+	check("p13: the standing instructions forbid claiming all firmware is up to date and ask for the unmanaged list",
+		/never say that all \(or every component of\) the firmware is up to date/.test(INSTRUCTIONS) && /"unmanaged" items/.test(INSTRUCTIONS));
 	const fc = sk.find((t: any) => t.name === "firmware_catalogue");
 	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/firmware-catalogue") ? { status: 200, body: { firmware: [{ key: "ilo4-2.80", component: "ilo4", version: "2.80", method: "ilo-uri", reboot: "none", description: "iLO 4 firmware", file: "ilo4_280.bin", sha256: "a".repeat(64) }] } } : { status: 404, body: {} });
 	const cat = (await fc.execute({}, { conversationId: 5 })).output[0].text;
