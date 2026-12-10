@@ -112,7 +112,7 @@ def main(argv):
             if not h.startswith("bytes=") or "," in h:
                 return None
             a, _, b = h[6:].partition("-")
-            if not a.isdigit() or (b and not b.isdigit()):
+            if not (a.isascii() and a.isdigit()) or (b and not (b.isascii() and b.isdigit())):
                 return None
             start = int(a)
             end = (int(b) + 1) if b else size
