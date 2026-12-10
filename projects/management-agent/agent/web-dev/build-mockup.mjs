@@ -30,7 +30,7 @@ const WEB = join(DEV, "../web");
 const FOLDER = process.argv[2] === "--folder" ? process.argv[3] : null;
 if (process.argv[2] === "--folder" && !FOLDER) throw new Error("--folder needs a directory");
 const OUT = FOLDER ? join(FOLDER, "index.html") : process.argv[2] ?? join(tmpdir(), "ui-mockup.html"); // pass a path to write elsewhere
-const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["layout", WEB], ["app", WEB]];
+const ORDER = [["core", WEB], ["fixtures", DEV], ["mock-api", DEV], ["mock-sim", DEV], ["mock-shim", DEV], ["model", WEB], ["approvals", WEB], ["metrics", WEB], ["panels", WEB], ["fleet", WEB], ["inspector", WEB], ["netmap", WEB], ["scene3d-layout", WEB], ["scene3d-gfx", WEB], ["scene3d", WEB], ["layout", WEB], ["app", WEB]];
 
 // Export names per module, filled as modules are transformed in ORDER: an import of a name the module does not export
 // is refused here (in the bundle it would silently be undefined; in the served console it is a SyntaxError that stops

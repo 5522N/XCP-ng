@@ -404,13 +404,14 @@ export function createUi(d: Deps) {
 				return mergeActivity(body, f.items, url.searchParams.get("name") ?? "");
 			};
 			const ttl = VIEW_TTL[m[1]] ?? 10_000;
-			const hit = viewCache.get(verb);
+			// Metrics views are never cached: their key carries from/to (which move on every call), so they would never hit,
+			// and each stored one only crowds the small cache that the fixed views share.
+			const cached = m[1] !== "metrics";
+			const hit = cached ? viewCache.get(verb) : undefined;
 			try {
 				if (hit && Date.now() - hit.at < ttl) { json(res, 200, await finish(hit.body)); return true; }
 				const body = await brokerGet(d.broker, verb);
-				// Metrics views carry a query string (from/to change every call), so keys are many: keep the cache bounded.
-				if (viewCache.size >= 200) viewCache.clear();
-				viewCache.set(verb, { at: Date.now(), body });
+				if (cached) viewCache.set(verb, { at: Date.now(), body });
 				json(res, 200, await finish(body));
 			}
 			// The broker's 400 (bad name) and 404 (unknown VM) pass through; anything else is the broker or XO being away.

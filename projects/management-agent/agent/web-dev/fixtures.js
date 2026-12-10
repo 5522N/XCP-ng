@@ -255,7 +255,7 @@ export const MOCK_MISC = {
 		readings: {
 			at: iso(0.01), power: { state: "On", post: "FinishedPost", health: "OK" },
 			psus: [{ name: "PSU 1", present: true, health: "OK" }, { name: "PSU 2", present: true, health: "OK" }],
-			sensors: [["01-Inlet Ambient", 22, 42], ["02-CPU 1", 51, 70], ["04-P1 DIMM 1-3", 38, 87], ["07-PS 1 Inlet", 31, 100], ["12-HD Max", 40, 60], ["13-Chipset", 55, 105], ["14-Offline", null, 80]].map(([name, c, critical]) => ({ name, c, critical })),
+			sensors: [["01-Inlet Ambient", 22, 42], ["02-CPU 1", 51, 70], ["04-P1 DIMM 1-3", 38, 87], ["07-PS 1 Inlet", 31, 100], ["08-PCI 1", 60, 100], ["09-PCI 2 Zone", 62, 100], ["12-HD Max", 40, 60], ["13-Chipset", 55, 105], ["14-Offline", null, 80]].map(([name, c, critical]) => ({ name, c, critical })),
 			fans: [["Fan 1", 32, "OK"], ["Fan 2", 32, "OK"], ["Fan 3", 33, "OK"], ["Fan 4", 33, "OK"], ["Fan 5", 31, "OK"], ["Fan 6", null, "OK"]].map(([name, pct, health]) => ({ name, pct, health })),
 			ctrl: { slot: 1, status: "OK", tempC: 45, firmware: "7.00", arrays: [{ name: "array A", status: "OK" }], disks: [["1I:1:1", "OK"], ["1I:1:2", "OK"], ["1I:1:3", "OK"], ["1I:1:4", "Failed"]].map(([bay, status]) => ({ bay, status })) },
 			iml: Array.from({ length: 7 }, (_, i) => ({ id: String(i + 1), created: iso(60 - i * 8), severity: i === 6 ? "Warning" : "OK", message: i === 6 ? "Fixture warning <b>not markup</b> " + "x".repeat(400) : `Fixture IML entry ${i + 1}`, updated: iso(60 - i * 8), number: i + 1, event: null })),
@@ -310,3 +310,12 @@ export function mockHardwareCritical() {
 	h.vm_names = { "vm-uuid-0001": "web-01" };
 	return h;
 }
+
+// Wave 1.1: the metrics store's series names for two placeholder VMs (uuid-keyed, as the broker keys them) and the hardware set.
+// The second VM's name carries markup, which the picker and the legend must show as plain text.
+export const MOCK_METRIC_UUIDS = ["00000011-0000-4000-8000-000000000011", "00000012-0000-4000-8000-000000000012"];
+export const MOCK_METRIC_VM_NAMES = ["web-01", "db-01 <i>x</i>"];
+export const MOCK_METRIC_NAMES = [
+	"hw.inlet", "hw.cpu1", "hw.cpu2", "hw.ctrl", "hw.ctrl.slot", "hw.pcizone.max", "hw.psu.watts", ...[1, 2, 3, 4, 5, 6].map((n) => `hw.fan.${n}`),
+	...MOCK_METRIC_UUIDS.flatMap((u) => ["cpu", "mem_used_mib", "disk_read_bps", "disk_write_bps", "net_rx_bps", "net_tx_bps"].map((m) => `vm.${u}.${m}`)),
+];

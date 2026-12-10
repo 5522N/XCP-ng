@@ -2,7 +2,8 @@
 // the status tags in the top bar, the host summary in the rail (the ONE compact place the host is shown outside the
 // host tab), and the host, backups, log and watch tabs.
 
-import { $, h, api, view, fmtDate, kv, bar, md, hooks } from "./core.js";
+import { $, $$, h, api, view, fmtDate, kv, bar, md, hooks } from "./core.js";
+import { sparkline, chart } from "./metrics.js";
 import { renderApprovals } from "./approvals.js";
 
 export const panelCache = {};
@@ -57,6 +58,8 @@ export async function renderHost() {
 		h("dl", {}, [["schedule", patch.schedule], ["launch agent", patch.launch_agent_loaded ? "loaded" : "NOT loaded"], ["in progress", patch.patch_run_in_progress ? "yes" : "no"], ["latest log", patch.latest_log ?? "—"]]
 			.map(([k, v]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: v })))),
 		h("pre", { class: "code", text: patch.latest_log_summary.join("\n") || "no runs yet" }));
+	// History sparklines (Wave 1.1) arrive after the section is in the page, from one metrics request.
+	const hwEl = $("#hw"); if (hwEl) fillSparklines(hwEl);
 }
 
 // ---- hardware (phase 12): the broker's hardware monitor, GET /v1/hardware through the "hardware" view verb --------------
@@ -88,13 +91,23 @@ export function renderHardware(hw) {
 	// Fans: a dead or absent-from-the-reading fan is "missing"; a bay the baseline already lists as missing is shown too.
 	const fans = (Array.isArray(r.fans) ? r.fans : []).map((f) => ({ name: clip(f.name, 40), missing: f.pct === null || f.pct === undefined || f.pct === 0, pct: f.pct, health: f.health }));
 	for (const n of Array.isArray(hw.baseline?.fansMissing) ? hw.baseline.fansMissing : []) if (!fans.some((f) => f.name === clip(n, 40))) fans.push({ name: clip(n, 40), missing: true, pct: null, health: "" });
-	const fanEls = fans.map((f) => h("span", { class: `hw-fan${f.missing ? " missing" : ""}${!f.missing && !hwOk(f.health) ? " bad" : ""}`, text: `${f.name} · ${f.missing ? "missing" : `${f.pct} %${hwOk(f.health) ? "" : ` · ${clip(f.health, 20) || "unknown"}`}`}` }));
+	// A sparkline slot (filled later by fillSparklines); null when the row has no stored series.
+	const spark = (series) => (series ? h("span", { class: "hw-spark", "data-series": series }) : null);
+	const fanSeries = (name) => { const n = /(\d+)/.exec(String(name))?.[1]; return n ? `hw.fan.${Number(n)}` : null; }; // "Fan 2" -> hw.fan.2, as the store keys it
+	const fanEls = fans.map((f) => h("span", { class: `hw-fan${f.missing ? " missing" : ""}${!f.missing && !hwOk(f.health) ? " bad" : ""}` }, `${f.name} · ${f.missing ? "missing" : `${f.pct} %${hwOk(f.health) ? "" : ` · ${clip(f.health, 20) || "unknown"}`}`}`, " ", spark(fanSeries(f.name))));
 
 	// Temperatures: the five with the highest share of their own critical limit (a sensor with no reading or no limit is skipped).
 	const alertPct = cfg.pct?.alert ?? 85;
 	const sensors = (Array.isArray(r.sensors) ? r.sensors : []).filter((s) => typeof s.c === "number" && typeof s.critical === "number" && s.critical > 0)
 		.map((s) => ({ ...s, pct: (s.c / s.critical) * 100 })).sort((a, b) => b.pct - a.pct).slice(0, 5);
-	const sensorEls = sensors.map((s) => h("div", { class: "barline hw-sensor" }, h("span", { text: clip(s.name, 40) }), h("span", { class: "mono", text: `${s.c} / ${s.critical} C` }), bar(s.pct, alertPct)));
+	// History (Wave 1.1): a sparkline slot on each row whose sensor has a stored series (names as the broker's metrics-wire.ts
+	// keys them); fillSparklines() draws them all from ONE metrics request after the section is in the page.
+	const slot = Number.isInteger(r.ctrl?.slot) ? r.ctrl.slot : Number.isInteger(hw.baseline?.ctrlSlot) ? hw.baseline.ctrlSlot : null;
+	const zones = (Array.isArray(r.sensors) ? r.sensors : []).filter((s) => typeof s.c === "number" && /PCI \d+ Zone/.test(String(s.name)));
+	const hottestZone = zones.length ? zones.reduce((a, b) => (b.c > a.c ? b : a)).name : null;
+	const seriesOfSensor = (name) => ({ "01-Inlet Ambient": "hw.inlet", "02-CPU 1": "hw.cpu1", "03-CPU 2": "hw.cpu2" })[name]
+		?? (slot !== null && new RegExp(`PCI ${slot}$`).test(String(name)) ? "hw.ctrl.slot" : name === hottestZone ? "hw.pcizone.max" : null);
+	const sensorEls = sensors.map((s) => h("div", { class: "barline hw-sensor" }, h("span", { text: clip(s.name, 40) }), h("span", { class: "mono", text: `${s.c} / ${s.critical} C` }), spark(seriesOfSensor(s.name)), bar(s.pct, alertPct)));
 
 	// The RAID controller: its fixed critical limit (config.ctrl.critical, 80 C by default), not a percentage of an iLO limit.
 	const c = r.ctrl && typeof r.ctrl === "object" ? r.ctrl : null;
@@ -136,8 +149,88 @@ export function renderHardware(hw) {
 		h("div", { class: "hw-block hw-psus" }, h("span", { class: "hw-item", text: `power ${clip(r.power?.state, 12) || "?"}` }), psus),
 		scopes,
 		h("div", { class: "hw-last hint", text: acts.join(" · ") }),
+		trendsSection(fans.map((f) => fanSeries(f.name)).filter(Boolean)),
 		h("div", { class: "section-label", text: "iLO integrated management log · newest 5" }),
 		iml.length ? h("ul", { class: "hw-iml" }, iml.map((e) => h("li", { text: `${fmtDate(e.created)} · ${clip(e.severity, 12)} · ${clip(e.message)}` }))) : h("div", { class: "hint", text: "no entries" }));
+}
+
+// ---- history (Wave 1.1): sparklines and the trends chart, from the "metrics" view (/api/view/metrics -> broker /v1/metrics) ----
+// The answer is { series: [{ name, step, points: [ms, value|null][] }], markers, labels: { "vm.<uuid>": name }, error?, off? }.
+// Series, VM names and marker labels are data (guests can name a VM anything): they only reach the page through textContent.
+const isoAt = (ms) => new Date(ms).toISOString();
+const metricsQuery = (names, from, to, points) => `?series=${encodeURIComponent(names.join(","))}&from=${encodeURIComponent(isoAt(from))}&to=${encodeURIComponent(isoAt(to))}&points=${points}`;
+/** A usable metrics answer, or null (the call failed, the store is unavailable, or metrics are switched off). */
+const goodAnswer = (a) => (a && typeof a === "object" && !a.error && !a.off && Array.isArray(a.series) ? a : null);
+
+/** Fill every .hw-spark slot under `root` with a sparkline of the last 6 hours (120 points). ONE request for all the series.
+ *  Fail-quiet: with no history the slots stay empty (the trends section says "no history" in words). */
+export async function fillSparklines(root) {
+	const slots = $$(".hw-spark[data-series]", root);
+	if (!slots.length) return;
+	const to = Date.now(), from = to - 6 * 3600_000;
+	let ans = null;
+	try { ans = goodAnswer(await view("metrics", metricsQuery([...new Set(slots.map((e) => e.dataset.series))], from, to, 120))); } catch { ans = null; }
+	if (!ans) return;
+	const by = new Map(ans.series.map((sr) => [sr.name, sr]));
+	for (const e of slots) e.replaceChildren(sparkline(by.get(e.dataset.series)?.points ?? [], { from, to, label: `${e.dataset.series}, last 6 hours` }));
+}
+
+const RANGES = [["6h", "6 h", 6 * 3600_000], ["48h", "48 h", 48 * 3600_000], ["30d", "30 d", 30 * 86_400_000], ["400d", "400 d", 400 * 86_400_000]];
+const trendState = { range: "6h", target: "hw", token: 0, labels: {} };
+const HW_TREND_SERIES = ["hw.inlet", "hw.ctrl.slot", "hw.ctrl", "hw.cpu1", "hw.cpu2", "hw.pcizone.max"];
+const vmSeries = (uuid) => [`vm.${uuid}.cpu`, `vm.${uuid}.mem_used_mib`];
+/** What a legend line says for a series: a VM series by the VM's current name and its metric, a hardware series as is. */
+function seriesText(name) {
+	const m = /^vm\.([^.]+)\.(.+)$/.exec(name);
+	return m ? `${clip(trendState.labels[`vm.${m[1]}`] ?? m[1].slice(0, 8), 40)} · ${m[2]}` : name;
+}
+
+/** The #hw-trends section: range buttons (6 h, 48 h, 30 d, 400 d), a picker (Hardware, or one VM) and the chart. The choice is
+ *  kept while the host tab is re-drawn. `fanSeriesNames` are the fans of the latest reading (hw.fan.<n>). */
+function trendsSection(fanSeriesNames) {
+	const head = h("div", { class: "section-label", text: "trends" });
+	const view_ = h("div", { class: "trend-view" });
+	const legend = h("ul", { class: "trend-legend" });
+	const note = h("div", { class: "hint trend-note" });
+	const picker = h("select", { class: "trend-pick", "aria-label": "series" }, h("option", { value: "hw", text: "Hardware" }));
+	const btns = RANGES.map(([k, label]) => h("button", { type: "button", class: "btn trend-range", "data-range": k, "aria-pressed": trendState.range === k ? "true" : "false", text: label }));
+	const sec = h("div", { id: "hw-trends", class: "hw-trends" }, head, h("div", { class: "trend-controls" }, btns, picker), view_, legend, note);
+
+	async function draw() {
+		const token = ++trendState.token;
+		const [, , ms] = RANGES.find(([k]) => k === trendState.range);
+		const to = Date.now(), from = to - ms;
+		const names = trendState.target === "hw" ? [...HW_TREND_SERIES, ...fanSeriesNames] : vmSeries(trendState.target);
+		let ans = null;
+		try { ans = goodAnswer(await view("metrics", metricsQuery(names, from, to, 300))); } catch { ans = null; }
+		if (token !== trendState.token) return; // a newer choice is on its way
+		legend.replaceChildren(); note.textContent = "";
+		const withData = ans ? ans.series.filter((sr) => (sr.points ?? []).some((p) => Array.isArray(p) && typeof p[1] === "number")) : [];
+		if (!ans || !withData.length) { view_.replaceChildren(h("div", { class: "hint trend-empty", text: !ans ? "no history" : "no history in this range" })); return; }
+		Object.assign(trendState.labels, ans.labels && typeof ans.labels === "object" ? ans.labels : {});
+		const res = chart(view_, withData, ans.markers, { from, to });
+		const shown = withData.filter((sr) => res.drawn.includes(sr.name));
+		legend.replaceChildren(...shown.map((sr, i) => h("li", { class: `d${(i % 6) + 1}` }, h("span", { class: "sw" }), " ", seriesText(sr.name), sr.step && sr.step !== "raw" ? h("span", { class: "hint", text: ` (${sr.step})` }) : null)));
+		const skippedSeries = withData.filter((sr) => !res.drawn.includes(sr.name)).map((sr) => seriesText(sr.name));
+		if (skippedSeries.length) note.textContent = `not drawn (at most two units per chart: ${res.skipped.map((u) => u || "value").join(", ")}): ${skippedSeries.join(", ")}`;
+	}
+	btns.forEach((b) => b.addEventListener("click", () => { trendState.range = b.dataset.range; btns.forEach((x) => x.setAttribute("aria-pressed", String(x === b))); draw(); }));
+	picker.addEventListener("change", () => { trendState.target = picker.value; draw(); });
+
+	// The VM entries: the series list, grouped by uuid; labelled from the answer's `labels` (one small query for the CPU series).
+	(async () => {
+		try {
+			const list = await view("metrics", "?list=1");
+			const uuids = [...new Set((Array.isArray(list?.names) ? list.names : []).map((n) => /^vm\.([^.]+)\./.exec(n)?.[1]).filter(Boolean))].slice(0, 60);
+			if (!uuids.length) return;
+			const to = Date.now();
+			try { Object.assign(trendState.labels, goodAnswer(await view("metrics", metricsQuery(uuids.map((u) => `vm.${u}.cpu`), to - 3600_000, to, 10)))?.labels ?? {}); } catch {}
+			picker.append(...uuids.map((u) => h("option", { value: u, text: clip(trendState.labels[`vm.${u}`] ?? u.slice(0, 8), 40) })));
+			if (uuids.includes(trendState.target)) picker.value = trendState.target; else trendState.target = "hw";
+		} catch {}
+	})();
+	draw();
+	return sec;
 }
 
 // ---- firmware (phase 13): GET /v1/firmware through the "firmware" view verb ------------------------------------------------
