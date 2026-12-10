@@ -164,7 +164,28 @@ const byPrefix = (o: any): CallClass => { const s = String(o?.sessionId ?? ""); 
 	await settle(); f2.started[1].finish(); await b; await settle();
 	check("retry: a call 8 s after the error is outside a 5 s window (retry false)", sch2.records().at(-1)?.retry === false);
 	const sch3 = createScheduler({ now, callsLog: join(dir, "f4c.jsonl"), retryWindowMs: 10_000 });
-	check("retry: the window is an option (retryWindowMs) and defaults to 5000", sch2.retryWindowMs === 5000 && sch3.retryWindowMs === 10_000 && createScheduler({ now, callsLog: join(dir, "x.jsonl") }).retryWindowMs === 5000);
+	check("retry: the window is an option (retryWindowMs) and defaults to 12000", sch2.retryWindowMs === 5000 && sch3.retryWindowMs === 10_000 && createScheduler({ now, callsLog: join(dir, "x.jsonl") }).retryWindowMs === 12_000);
+	// With the default window: pi-durable's three retries (2 s, 4 s, 8 s backoff, plus its commit and wake) all count as
+	// retries of the first call, keep its class, and the conversation counts ONE call.
+	const sch4 = createScheduler({ now, callsLog: join(dir, "f4d.jsonl") });
+	const f4 = fakeModel();
+	let flip4 = false;
+	const w4 = sch4.wrapStreams(f4.api, () => (flip4 ? "background" : "owner"));
+	const from4 = clock;
+	const c0 = w4.streamSimple(model, { messages: [] } as any, { sessionId: "conv-e" } as any).result();
+	await settle(); f4.started[0].fail(); await c0;
+	flip4 = true; // a classifier that would now say otherwise: the retry must keep owner
+	for (const [k, gap] of [[1, 2500], [2, 4500]] as const) {
+		clock += gap;
+		const c = w4.streamSimple(model, { messages: [] } as any, { sessionId: "conv-e" } as any).result();
+		await settle(); f4.started[k].fail(); await c;
+	}
+	clock += 8500; // the third retry, 8.5 s after the second retry's error
+	const c3 = w4.streamSimple(model, { messages: [] } as any, { sessionId: "conv-e" } as any).result();
+	await settle(); f4.started[3].finish(); await c3; await settle();
+	const r4 = sch4.records();
+	check("retry: the third retry 8.5 s after the error is retry true with its class kept (default window)", r4.length === 4 && r4[3].retry === true && r4[3].cls === "owner" && r4.slice(1).every((x) => x.retry && x.cls === "owner"), JSON.stringify(r4));
+	check("retry: the first call and its three retries count as one owner call", sch4.stats(from4).n.owner === 1 && sch4.stats(from4).n.background === 0 && sch4.stats(from4).errors === 3, JSON.stringify(sch4.stats(from4)));
 }
 
 // --- stats: p50/p90 per class and uncached p50 from usage ------------------------------------------------------------------
@@ -355,6 +376,16 @@ check("summariser: the prompt without cacheRetention none is not", !isSummariser
 	const broken = createConversationClassifier({ rootId: () => 1, names: async () => { throw new Error("store"); }, sessionOf: async () => undefined, compactionsOf: async () => undefined, now });
 	check("classifier: a reader that throws → owner", (await broken({ sessionId: "x" } as any, plain)) === "owner");
 	const odd = createConversationClassifier({ rootId: () => 1, names: async () => ({ bad: -3, worse: 1.5, triage: 2 } as any), sessionOf: async (id) => { if (!Number.isSafeInteger(id) || id < 1) throw new Error("unchecked id reached the store"); return id === 2 ? "s2" : undefined; }, compactionsOf: async () => undefined, now });
+	// register(): an incident conversation registered before its first call is triage at once, even though the names
+	// document does not list it yet and its session was seen (and cached as unknown) just before.
+	const names2: Record<string, number> = { "claude-code": 9 };
+	const sessions2: Record<number, string> = { 1: "s-root", 9: "s-cc", 12: "s-inc12" };
+	const reg = createConversationClassifier({ rootId: () => 1, names: async () => names2, now, sessionOf: async (id) => sessions2[id], compactionsOf: async () => undefined });
+	check("register: before registration the unregistered incident session is owner (unknown)", (await reg({ sessionId: "s-inc12" } as any, plain)) === "owner");
+	reg.register("incident-12", 12);
+	check("register: after register(name, id) its calls are triage at once (unknown cache cleared)", (await reg({ sessionId: "s-inc12" } as any, plain)) === "triage");
+	reg.register("incident-x", -1); reg.register("incident-y", 2.5);
+	check("register: an invalid id is ignored (never reaches the store)", (await reg({ sessionId: "s-cc" } as any, plain)) === "owner");
 	check("classifier: ids that are not positive integers never reach the store", (await odd({ sessionId: "s2" } as any, plain)) === "triage");
 }
 

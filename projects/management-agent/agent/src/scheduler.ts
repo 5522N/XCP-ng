@@ -6,6 +6,11 @@
 // itself, so it can choose the order: the OWNER first, then TRIAGE, then BACKGROUND work; first come, first served
 // within a class. A running call is never interrupted: an owner question waits for at most the one call in progress
 // (plus earlier owner calls), never for queued triage or background work. Triage and background may wait without limit.
+// A call's class is decided (classifier store reads) BEFORE it joins its queue, so FIFO within a class is by the end of
+// classification, not strictly by arrival, and waitMs includes the classification time.
+// Compaction summaries: only a non-blocking threshold compaction (nobody waits for it) is background; a BLOCKING one (the
+// generation waits on it) or a manual one keeps its conversation's class (ruling of fix round 1), or an owner answer
+// could wait behind every queued triage call.
 //
 // Two ways in:
 //   - wrapStreams(inner, classOf): wraps pi-ai's ProviderStreams (the OpenAI-completions API object) so every
@@ -21,10 +26,11 @@
 // A write failure is logged at most once an hour and never affects the call. The records hold no message text.
 //
 // Retries: pi-durable retries a failed call (maxRetries 3, backoff 2 s, 4 s, 8 s), and the retry re-enters streamSimple.
-// A call from the same provider session within retryWindowMs (default 5 s, the ruling's value) after that session's
-// error is a retry: it keeps the failed call's class and is recorded with retry true, and stats() does not count it as a
-// new call. LIMIT: the third backoff (8 s) falls outside the default 5 s window, so that retry is recorded as a new call
-// (its class is still the conversation's own, so its priority is unchanged).
+// A call from the same provider session within retryWindowMs (default 12 s: the largest backoff, 8 s, plus about 4 s for
+// pi-durable's failure commit, timer wake and request preparation, since its delay is timed from before that commit)
+// after that session's error is a retry: it keeps the failed call's class and is recorded with retry true, and stats()
+// does not count it as a new call. The cost of a false positive (a fresh question in the same session within 12 s of a
+// non-aborted error) is only in the statistics: the class is that conversation's either way.
 //
 // Limits: the scheduler sees only calls that pass through it. Anything else that talks to the same Ollama (the duties'
 // /v1/models probe, which does not generate) still goes straight to the runner.
@@ -62,7 +68,7 @@ export type SchedulerOptions = {
 	/** One-line log for the agent's log (write failures of the calls log). */ log?: (m: string) => void;
 	/** The calls log; default AGENT_CALLS_LOG, else /data/model-calls.jsonl (read when the scheduler is created). */ callsLog?: string;
 	/** Rotate the calls log past this many bytes (default 5 MB). */ rotateBytes?: number;
-	/** A call within this long after its session's error is a retry (default 5000 ms). */ retryWindowMs?: number;
+	/** A call within this long after its session's error is a retry (default 12000 ms). */ retryWindowMs?: number;
 };
 
 /** Records kept in memory. */
@@ -100,6 +106,10 @@ export type ClassifierReaders = {
 	/** The compactions listed in a conversation's LiveDoc (each with trigger and blocking). */ compactionsOf: (id: number) => Promise<{ trigger?: string; blocking?: boolean }[] | undefined>;
 	/** Clock in epoch ms. */ now?: () => number;
 };
+/** The classifier, plus register(): tell it about a conversation (name and id) as soon as it is created, so its first
+ *  model call is classed by name even before the names document has it (the incident-* conversations must be registered
+ *  before their first model call, or their first minute of calls would be classed owner). */
+export type ConversationClassifier = ClassOf & { register(name: string, id: number): void };
 /** How long a session id that matched no conversation is not looked up again. */
 export const UNKNOWN_SESSION_MS = 60_000;
 
@@ -112,17 +122,19 @@ export const UNKNOWN_SESSION_MS = 60_000;
  *  a non-blocking threshold one (pi-durable's conversation-owned compaction, which nobody waits for); a BLOCKING one (the
  *  generation waits on it) or a manual one takes the conversation's class, or an owner question could wait behind every
  *  queued triage call. Anything unknown, or a reader that throws: owner. */
-export function createConversationClassifier(r: ClassifierReaders): ClassOf {
+export function createConversationClassifier(r: ClassifierReaders): ConversationClassifier {
 	const now = r.now ?? (() => Date.now());
 	const sessionConversation = new Map<string, number>();
 	const unknownUntil = new Map<string, number>();
 	const okId = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1;
+	/** Conversations registered by register(): id → name (checked first; the names document may not have them yet). */
+	const registered = new Map<number, string>();
 	async function conversationOf(sid: string): Promise<number | undefined> {
 		const hit = sessionConversation.get(sid);
 		if (hit !== undefined) return hit;
 		if ((unknownUntil.get(sid) ?? 0) > now()) return undefined;
 		const map = await r.names();
-		const ids = [Number(r.rootId()), ...Object.keys(map).filter((k) => Object.hasOwn(map, k)).map((k) => Number(map[k]))];
+		const ids = [...new Set([Number(r.rootId()), ...registered.keys(), ...Object.keys(map).filter((k) => Object.hasOwn(map, k)).map((k) => Number(map[k]))])];
 		for (const id of ids) {
 			if (!okId(id)) continue;
 			const s = await r.sessionOf(id);
@@ -135,7 +147,7 @@ export function createConversationClassifier(r: ClassifierReaders): ClassOf {
 		}
 		return found;
 	}
-	return async (options, context) => {
+	const classify = async (options: SimpleStreamOptions | undefined, context?: { messages?: unknown[] }): Promise<CallClass> => {
 		try {
 			const sid = typeof options?.sessionId === "string" ? options.sessionId : undefined;
 			if (sid === undefined) return "owner";
@@ -143,6 +155,7 @@ export function createConversationClassifier(r: ClassifierReaders): ClassOf {
 			if (id === undefined) return "owner";
 			let name: string | undefined;
 			if (id === Number(r.rootId())) name = "ops";
+			else if (registered.has(id)) name = registered.get(id);
 			else { const map = await r.names(); name = Object.keys(map).find((k) => Object.hasOwn(map, k) && Number(map[k]) === id); }
 			const own = classForConversation(name);
 			if (isSummariserRequest(context, options as any)) {
@@ -152,6 +165,13 @@ export function createConversationClassifier(r: ClassifierReaders): ClassOf {
 			return own;
 		} catch { return "owner"; }
 	};
+	return Object.assign(classify, {
+		register(name: string, id: number) {
+			if (typeof name !== "string" || !okId(id)) return; // an unchecked id must never reach a Harness call
+			registered.set(id, name);
+			unknownUntil.clear(); // a session seen before the registration is looked up again at once
+		},
+	});
 }
 
 /** Nearest-rank percentile of a list of numbers (0 for an empty list). */
@@ -175,7 +195,7 @@ export function createScheduler(opts: SchedulerOptions = {}): Scheduler {
 	const log = opts.log ?? (() => undefined);
 	const callsLog = opts.callsLog ?? process.env.AGENT_CALLS_LOG ?? "/data/model-calls.jsonl";
 	const rotateBytes = opts.rotateBytes ?? 5 * 1024 * 1024;
-	const retryWindowMs = opts.retryWindowMs ?? 5000;
+	const retryWindowMs = opts.retryWindowMs ?? 12_000;
 
 	// ---- the slot and the queues
 	type Waiter = { grant: () => void };
