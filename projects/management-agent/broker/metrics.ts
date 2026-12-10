@@ -6,10 +6,21 @@
 //  - FAIL-OPEN: every public method catches its own errors, logs at most once an hour per method, and sets ok() to false.
 //    The hardware monitor must never stop or slow because the history is damaged, full or locked.
 //  - Series names are chosen by callers (VM uuid based, never a guest-supplied label as the key); labels are data.
-//  - Gaps: a null point is inserted where two consecutive stored points of a series are more than 3 x the series'
-//    median interval apart (raw) or more than 3 buckets apart (rollups), so a chart can break the line there.
-//  - Rollups are idempotent (INSERT OR REPLACE per series and bucket) and only cover COMPLETE buckets. Prune cuts raw rows
-//    on a bucket boundary so a rerun never recomputes a bucket from a partial set of samples.
+//  - Gaps: an uncapped answer gets a null point where two consecutive stored points of a series are more than 3 x the
+//    series' median interval apart (raw) or more than 3 buckets apart (rollups). A capped answer (more rows than maxPoints)
+//    is aggregated INSIDE SQLite into time buckets (only <= maxPoints rows leave the database) and every run of empty
+//    buckets between two filled ones becomes one null point, so a chart breaks its line there.
+//  - Size: series names live once in `series`; samples and rollups are WITHOUT ROWID tables keyed (sid, at) and
+//    (sid, bucket), where a rollup's `bucket` is the 5-minute bucket INDEX (at / 300000), not milliseconds.
+//  - Rollups are incremental and idempotent: a watermark in `meta` marks the buckets already rolled; each run redoes from one
+//    bucket before it up to the last COMPLETE bucket (INSERT OR REPLACE per series and bucket, so a rerun after a crash
+//    gives the same rows). A sample arriving more than one bucket late is never rolled up (limit). Prune cuts raw rows on a
+//    bucket boundary so a bucket is never recomputed from a partial set of samples.
+//  - Wide answers: reading ~115k 5-minute rollup rows per series costs ~20 ms in SQLite, so a capped query whose output
+//    bucket is an hour or more wide reads `rollups1h` instead (one weighted-average REAL per series and hour, rebuilt from
+//    `rollups` by the same incremental run; about 1 byte per 5-minute row on disk).
+//  - Recovery: after an open error the store tries to open again, at most once an hour; ok() is true again once a
+//    method succeeds. close() is for the broker's exit path (wired in Task 2).
 //  - Reads are clamped: from/to swapped when reversed, raw only within 48 h of now, at most 1000 points per series.
 import { DatabaseSync } from "node:sqlite";
 
@@ -32,6 +43,7 @@ export interface Metrics {
 export const RAW_KEEP_MS = 48 * 3600e3;
 export const ROLLUP_KEEP_MS = 400 * 86400e3;
 export const BUCKET_MS = 5 * 60e3;
+const HOUR_MS = 3600e3;
 export const MAX_POINTS = 1000;
 const GAP_FACTOR = 3;
 const LOG_EVERY_MS = 3600e3;
@@ -52,18 +64,17 @@ function withGaps(rows: [number, number][], limit: number, stepAt: number): [num
 	return out;
 }
 
-/** Average points into at most `max` time buckets across [from, to]; a bucket holding only gap nulls stays null. */
-function capPoints(points: [number, number | null][], from: number, to: number, max: number): [number, number | null][] {
-	if (points.length <= max) return points;
-	const width = Math.max(1, Math.ceil((to - from + 1) / max));
-	const acc = new Map<number, { sum: number; n: number }>();
-	for (const [at, v] of points) {
-		const b = Math.floor((at - from) / width);
-		const a = acc.get(b) ?? { sum: 0, n: 0 };
-		if (v !== null) { a.sum += v; a.n++; }
-		acc.set(b, a);
+/** Points from SQL time buckets (index b, value): one null for every run of empty buckets between two filled ones. */
+function bucketPoints(rows: { b: number; v: number }[], from: number, width: number): [number, number | null][] {
+	const out: [number, number | null][] = [];
+	let prev: number | null = null;
+	for (const r of rows) {
+		const b = Number(r.b);
+		if (prev !== null && b > prev + 1) out.push([from + (prev + 1) * width, null]);
+		out.push([from + b * width, Number(r.v)]);
+		prev = b;
 	}
-	return [...acc.entries()].sort((x, y) => x[0] - y[0]).map(([b, a]) => [from + b * width, a.n ? a.sum / a.n : null] as [number, number | null]);
+	return out;
 }
 
 export function openMetrics(file: string, opts: { now?: () => number; log?: (m: string) => void } = {}): Metrics {
@@ -71,7 +82,9 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 	const log = opts.log ?? (() => {});
 	let db: DatabaseSync | null = null;
 	let healthy = true;
+	let lastOpenTry = -Infinity;
 	const lastLog = new Map<string, number>();
+	const ids = new Map<string, number>(); // series name -> id cache
 
 	/** Record a failure: ok() goes false, and one log line per method per hour. */
 	const fail = (method: string, e: unknown) => {
@@ -83,100 +96,176 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 		try { log(`metrics: ${method} failed: ${String((e as Error)?.message ?? e).replace(/[\r\n\t]+/g, " ").slice(0, 200)}`); } catch { /* the logger must not break us */ }
 	};
 
-	try {
-		db = new DatabaseSync(file);
-		db.exec("PRAGMA journal_mode = WAL");
-		db.exec("PRAGMA busy_timeout = 2000");
-		db.exec(`CREATE TABLE IF NOT EXISTS samples(series TEXT NOT NULL, at INTEGER NOT NULL, value REAL NOT NULL);
-			CREATE INDEX IF NOT EXISTS samples_series_at ON samples(series, at);
-			CREATE TABLE IF NOT EXISTS rollups(series TEXT NOT NULL, bucket INTEGER NOT NULL, min REAL, max REAL, avg REAL, n INTEGER, PRIMARY KEY(series, bucket));
-			CREATE TABLE IF NOT EXISTS markers(at INTEGER NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL);
-			CREATE INDEX IF NOT EXISTS markers_at ON markers(at);`);
-	} catch (e) {
-		fail("open", e);
-		try { db?.close(); } catch { /* already unusable */ }
-		db = null;
-	}
+	const tryOpen = () => {
+		lastOpenTry = now();
+		try {
+			const d = new DatabaseSync(file);
+			try {
+				d.exec("PRAGMA journal_mode = WAL");
+				d.exec("PRAGMA busy_timeout = 2000");
+				d.exec(`CREATE TABLE IF NOT EXISTS series(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+					CREATE TABLE IF NOT EXISTS samples(sid INTEGER NOT NULL, at INTEGER NOT NULL, value REAL NOT NULL, PRIMARY KEY(sid, at)) WITHOUT ROWID;
+					CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
+					CREATE TABLE IF NOT EXISTS rollups(sid INTEGER NOT NULL, bucket INTEGER NOT NULL, min REAL, max REAL, avg REAL, n INTEGER, PRIMARY KEY(sid, bucket)) WITHOUT ROWID;
+					CREATE TABLE IF NOT EXISTS rollups1h(sid INTEGER NOT NULL, hour INTEGER NOT NULL, avg REAL NOT NULL, PRIMARY KEY(sid, hour)) WITHOUT ROWID;
+					CREATE TABLE IF NOT EXISTS markers(at INTEGER NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL);
+					CREATE INDEX IF NOT EXISTS markers_at ON markers(at);
+					CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v INTEGER) WITHOUT ROWID;`);
+			} catch (e) { try { d.close(); } catch { /* already unusable */ } throw e; }
+			db = d;
+			ids.clear();
+		} catch (e) { db = null; fail("open", e); }
+	};
+	tryOpen();
+
+	/** The open handle, or null; a store that failed to open is retried at most once an hour. */
+	const handle = (): DatabaseSync | null => {
+		if (!db && now() - lastOpenTry >= LOG_EVERY_MS) tryOpen();
+		return db;
+	};
+	/** A method succeeded on a live handle: the store is healthy again. */
+	const good = () => { if (db) healthy = true; };
+
+	const idOf = (d: DatabaseSync, name: string, create: boolean): number | undefined => {
+		let id = ids.get(name);
+		if (id !== undefined) return id;
+		if (create) d.prepare("INSERT OR IGNORE INTO series(name) VALUES (?)").run(name);
+		const r = d.prepare("SELECT id FROM series WHERE name = ?").get(name) as { id: number } | undefined;
+		if (r) { id = Number(r.id); ids.set(name, id); }
+		return id;
+	};
 
 	return {
 		add(samples) {
 			try {
-				if (!db) return;
-				const ins = db.prepare("INSERT INTO samples(series, at, value) VALUES (?, ?, ?)");
-				db.exec("BEGIN");
+				const d = handle();
+				if (!d) return;
+				const ins = d.prepare("INSERT OR REPLACE INTO samples(sid, at, value) VALUES (?, ?, ?)");
+				d.exec("BEGIN");
 				try {
 					// A null, NaN or infinite reading is never stored: it would look like a real zero.
-					for (const s of samples) if (typeof s.series === "string" && Number.isFinite(s.at) && Number.isFinite(s.value)) ins.run(s.series, Math.trunc(s.at), s.value);
-					db.exec("COMMIT");
-				} catch (e) { try { db.exec("ROLLBACK"); } catch { /* ignore */ } throw e; }
+					for (const s of samples) {
+						if (typeof s.series !== "string" || !Number.isFinite(s.at) || !Number.isFinite(s.value)) continue;
+						const id = idOf(d, s.series, true);
+						if (id !== undefined) ins.run(id, Math.trunc(s.at), s.value);
+					}
+					d.exec("COMMIT");
+				} catch (e) { try { d.exec("ROLLBACK"); } catch { /* ignore */ } throw e; }
+				good();
 			} catch (e) { fail("add", e); }
 		},
 		mark(m) {
 			try {
-				if (!db) return;
-				db.prepare("INSERT INTO markers(at, kind, label) VALUES (?, ?, ?)").run(Math.trunc(m.at), String(m.kind), String(m.label).slice(0, 200));
+				const d = handle();
+				if (!d) return;
+				d.prepare("INSERT INTO markers(at, kind, label) VALUES (?, ?, ?)").run(Math.trunc(m.at), String(m.kind), String(m.label).slice(0, 200));
+				good();
 			} catch (e) { fail("mark", e); }
 		},
 		rollup() {
 			try {
-				if (!db) return;
-				// Only complete buckets; INSERT OR REPLACE makes a rerun (after a crash) give the same rows.
-				const completeBefore = Math.floor(now() / BUCKET_MS) * BUCKET_MS;
-				db.prepare(`INSERT OR REPLACE INTO rollups(series, bucket, min, max, avg, n)
-					SELECT series, (at / ${BUCKET_MS}) * ${BUCKET_MS} AS b, MIN(value), MAX(value), AVG(value), COUNT(*)
-					FROM samples WHERE at < ? GROUP BY series, b`).run(completeBefore);
+				const d = handle();
+				if (!d) return;
+				// Only complete buckets (below the open one), from one bucket before the watermark: the watermark is the
+				// first bucket not yet rolled. The `at` index keeps this from scanning old raw rows.
+				const open = Math.floor(now() / BUCKET_MS);
+				const row = d.prepare("SELECT v FROM meta WHERE k = 'rolled'").get() as { v: number } | undefined;
+				const start = Math.max(0, (row ? Number(row.v) : 0) - 1);
+				if (open > start) {
+					d.prepare(`INSERT OR REPLACE INTO rollups(sid, bucket, min, max, avg, n)
+						SELECT sid, at / ${BUCKET_MS}, MIN(value), MAX(value), AVG(value), COUNT(*)
+						FROM samples WHERE at >= ? AND at < ? GROUP BY sid, at / ${BUCKET_MS}`).run(start * BUCKET_MS, open * BUCKET_MS);
+					// The hourly tier: recomputed from the rollups of every hour the run touched (a weighted average, so it equals the raw mean).
+					const per = HOUR_MS / BUCKET_MS;
+					d.prepare(`INSERT OR REPLACE INTO rollups1h(sid, hour, avg)
+						SELECT sid, bucket / ${per}, SUM(avg * n) / SUM(n) FROM rollups WHERE bucket >= ? AND bucket < ? GROUP BY sid, bucket / ${per}`)
+						.run(Math.floor(start / per) * per, open);
+				}
+				d.prepare("INSERT OR REPLACE INTO meta(k, v) VALUES ('rolled', ?)").run(Math.max(open, row ? Number(row.v) : 0));
+				good();
 			} catch (e) { fail("rollup", e); }
 		},
 		prune() {
 			try {
-				if (!db) return;
+				const d = handle();
+				if (!d) return;
 				// Raw cut on a bucket boundary so no rollup is ever recomputed from half a bucket.
 				const rawCut = Math.floor((now() - RAW_KEEP_MS) / BUCKET_MS) * BUCKET_MS;
-				db.prepare("DELETE FROM samples WHERE at < ?").run(rawCut);
-				db.prepare("DELETE FROM rollups WHERE bucket < ?").run(now() - ROLLUP_KEEP_MS);
-				db.prepare("DELETE FROM markers WHERE at < ?").run(now() - ROLLUP_KEEP_MS);
+				d.prepare("DELETE FROM samples WHERE at < ?").run(rawCut);
+				d.prepare("DELETE FROM rollups WHERE bucket < ?").run(Math.floor((now() - ROLLUP_KEEP_MS) / BUCKET_MS));
+				d.prepare("DELETE FROM rollups1h WHERE hour < ?").run(Math.floor((now() - ROLLUP_KEEP_MS) / HOUR_MS));
+				d.prepare("DELETE FROM markers WHERE at < ?").run(now() - ROLLUP_KEEP_MS);
+				// Series with no rows left (a destroyed VM) are forgotten; the cache is dropped with them.
+				d.exec("DELETE FROM series WHERE NOT EXISTS (SELECT 1 FROM samples WHERE sid = series.id) AND NOT EXISTS (SELECT 1 FROM rollups WHERE sid = series.id) AND NOT EXISTS (SELECT 1 FROM rollups1h WHERE sid = series.id)");
+				ids.clear();
+				good();
 			} catch (e) { fail("prune", e); }
 		},
 		query(q) {
 			try {
-				if (!db) return { series: [], markers: [], error: UNAVAILABLE };
-				let from = Number(q.from), to = Number(q.to);
+				const d = handle();
+				if (!d) return { series: [], markers: [], error: UNAVAILABLE };
+				let from = Math.trunc(Number(q.from)), to = Math.trunc(Number(q.to));
 				if (!Number.isFinite(from) || !Number.isFinite(to)) return { series: [], markers: [], error: "bad range" };
 				if (from > to) [from, to] = [to, from];
 				const t = now();
 				from = Math.max(from, t - ROLLUP_KEEP_MS);
 				const max = Math.min(MAX_POINTS, Math.max(1, Math.trunc(q.maxPoints ?? MAX_POINTS)));
 				const raw = from >= t - RAW_KEEP_MS;
+				const width = Math.max(1, Math.ceil((to - from + 1) / max)); // ms per output bucket when capped
+				const lo = Math.floor(from / BUCKET_MS), hi = Math.floor(to / BUCKET_MS);
 				const outSeries: SeriesOut[] = [];
-				for (const name of [...new Set(q.series)].slice(0, 50)) {
-					if (raw) {
-						const rows = (db.prepare("SELECT at, value FROM samples WHERE series = ? AND at >= ? AND at <= ? ORDER BY at").all(name, from, to) as { at: number; value: number }[])
-							.map((r) => [Number(r.at), Number(r.value)] as [number, number]);
-						const gaps: number[] = [];
-						for (let i = 1; i < rows.length; i++) gaps.push(rows[i][0] - rows[i - 1][0]);
-						const med = median(gaps);
-						outSeries.push({ name, step: "raw", points: capPoints(withGaps(rows, med * GAP_FACTOR, med), from, to, max) });
+				for (const name of [...new Set(q.series)].slice(0, 100)) {
+					const step = raw ? "raw" : "5m";
+					const sid = idOf(d, name, false);
+					if (sid === undefined) { outSeries.push({ name, step, points: [] }); continue; }
+					// How many rows would answer this? Stop counting at max + 1: that alone says "capped".
+					const cr = (raw
+						? d.prepare("SELECT COUNT(*) c FROM (SELECT 1 FROM samples WHERE sid = ? AND at >= ? AND at <= ? LIMIT ?)").get(sid, from, to, max + 1)
+						: d.prepare("SELECT COUNT(*) c FROM (SELECT 1 FROM rollups WHERE sid = ? AND bucket >= ? AND bucket <= ? LIMIT ?)").get(sid, lo, hi, max + 1)) as { c: number };
+					const cnt = Number(cr.c);
+					if (cnt <= max) {
+						const rows = (raw
+							? d.prepare("SELECT at AS x, value AS v FROM samples WHERE sid = ? AND at >= ? AND at <= ? ORDER BY at").all(sid, from, to)
+							: d.prepare(`SELECT bucket * ${BUCKET_MS} AS x, avg AS v FROM rollups WHERE sid = ? AND bucket >= ? AND bucket <= ? ORDER BY bucket`).all(sid, lo, hi)
+						) as { x: number; v: number }[];
+						const pairs = rows.map((r) => [Number(r.x), Number(r.v)] as [number, number]);
+						if (raw) {
+							const gaps: number[] = [];
+							for (let i = 1; i < pairs.length; i++) gaps.push(pairs[i][0] - pairs[i - 1][0]);
+							const med = median(gaps);
+							outSeries.push({ name, step, points: withGaps(pairs, med * GAP_FACTOR, med) });
+						} else outSeries.push({ name, step, points: withGaps(pairs, GAP_FACTOR * BUCKET_MS, BUCKET_MS) });
 					} else {
-						const rows = (db.prepare("SELECT bucket, avg FROM rollups WHERE series = ? AND bucket >= ? AND bucket <= ? ORDER BY bucket").all(name, from - BUCKET_MS + 1, to) as { bucket: number; avg: number }[])
-							.map((r) => [Number(r.bucket), Number(r.avg)] as [number, number]);
-						outSeries.push({ name, step: "5m", points: capPoints(withGaps(rows, GAP_FACTOR * BUCKET_MS, BUCKET_MS), from, to, max) });
+						// Capped: aggregate in SQL (integer division of the time offset by the bucket width), so at most `max` rows
+						// come back. CAST keeps the division integer whatever way the driver binds a JS number.
+						const rows = (raw
+							? d.prepare(`SELECT (at - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(value) AS v FROM samples WHERE sid = ? AND at >= ? AND at <= ? GROUP BY b ORDER BY b`).all(from, width, sid, from, to)
+							: width >= HOUR_MS
+								? d.prepare(`SELECT (hour * ${HOUR_MS} - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(avg) AS v FROM rollups1h WHERE sid = ? AND hour >= ? AND hour <= ? GROUP BY b ORDER BY b`).all(from, width, sid, Math.floor(from / HOUR_MS), Math.floor(to / HOUR_MS))
+								: d.prepare(`SELECT (bucket * ${BUCKET_MS} - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(avg) AS v FROM rollups WHERE sid = ? AND bucket >= ? AND bucket <= ? GROUP BY b ORDER BY b`).all(from, width, sid, lo, hi)
+						) as { b: number; v: number }[];
+						outSeries.push({ name, step, points: bucketPoints(rows, from, width) });
 					}
 				}
-				const markers = (db.prepare("SELECT at, kind, label FROM markers WHERE at >= ? AND at <= ? ORDER BY at LIMIT 500").all(from, to) as unknown as Marker[])
+				const markers = (d.prepare("SELECT at, kind, label FROM markers WHERE at >= ? AND at <= ? ORDER BY at LIMIT 500").all(from, to) as unknown as Marker[])
 					.map((m) => ({ at: Number(m.at), kind: m.kind, label: m.label }));
+				good();
 				return { series: outSeries, markers };
 			} catch (e) { fail("query", e); return { series: [], markers: [], error: UNAVAILABLE }; }
 		},
 		seriesNames(prefix = "") {
 			try {
-				if (!db) return [];
+				const d = handle();
+				if (!d) return [];
 				// Escape LIKE wildcards so a prefix is matched literally.
 				const like = prefix.replace(/[\\%_]/g, (c) => "\\" + c) + "%";
-				const rows = db.prepare(`SELECT series FROM samples WHERE series LIKE ? ESCAPE '\\' UNION SELECT series FROM rollups WHERE series LIKE ? ESCAPE '\\' ORDER BY 1`).all(like, like) as { series: string }[];
-				return rows.map((r) => r.series);
+				const rows = d.prepare("SELECT name FROM series WHERE name LIKE ? ESCAPE '\\' ORDER BY name").all(like) as { name: string }[];
+				good();
+				return rows.map((r) => r.name);
 			} catch (e) { fail("seriesNames", e); return []; }
 		},
 		ok() { return healthy; },
-		close() { try { db?.close(); } catch { /* ignore */ } db = null; },
+		close() { try { db?.close(); } catch { /* ignore */ } db = null; lastOpenTry = Infinity; },
 	};
 }

@@ -1,6 +1,6 @@
 // metrics-selftest.ts: the metrics store (metrics.ts, Wave 1.1) on a temporary SQLite file with an injected clock.
 // Called from broker.ts --selftest; prints through its check(). Never touches the live store (it uses os.tmpdir()).
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -41,7 +41,7 @@ export async function metricsSelftest(check: (name: string, ok: boolean, detail?
 		})());
 
 		// ---- rollup: min/max/avg/n per bucket, idempotent ----
-		const dump = () => { const d = new DatabaseSync(join(dir, "a.db")); try { return JSON.stringify(d.prepare("SELECT * FROM rollups WHERE series = 's1' ORDER BY bucket").all()); } finally { d.close(); } };
+		const dump = () => { const d = new DatabaseSync(join(dir, "a.db")); try { return JSON.stringify(d.prepare("SELECT 's1' AS series, r.bucket * 300000 AS bucket, r.min, r.max, r.avg, r.n FROM rollups r JOIN series s ON s.id = r.sid WHERE s.name = 's1' ORDER BY r.bucket").all()); } finally { d.close(); } };
 		m.rollup();
 		const first = dump();
 		const r0 = JSON.parse(first)[0];
@@ -97,6 +97,88 @@ export async function metricsSelftest(check: (name: string, ok: boolean, detail?
 			const t = Date.now(); const r = b.query({ series: ["b"], from: clock - 48 * H, to: clock }); const ms = Date.now() - t; b.close(); return { n: r.series[0].points.length, ms }; })();
 		check("metrics: a wide raw query is capped at 1,000 points and answers fast", big.n <= 1000 && big.ms < 1000, JSON.stringify(big));
 		w.close();
+
+
+		// ---- fix round 1: gaps survive capping, SQL aggregation speed, size, incremental rollup, recovery ----
+		clock = T0 + 400 * D;
+		const h = open("h.db");
+		const hs = [];
+		for (let i = 0; i < 400 * 24; i++) {
+			const at = T0 + i * H;
+			if (i >= 100 * 24 && i < 200 * 24) continue; // a 100-day hole
+			hs.push({ series: "hole", at, value: 1 }, { series: "full", at, value: 2 });
+		}
+		for (let i = 100 * 24; i < 200 * 24; i++) hs.push({ series: "full", at: T0 + i * H, value: 2 });
+		h.add(hs);
+		h.rollup();
+		const hq = h.query({ series: ["hole", "full"], from: T0, to: clock });
+		const nulls = (n: string) => hq.series.find((x) => x.name === n)!.points.filter((pt) => pt[1] === null).length;
+		check("metrics: a 100-day hole in a capped 400-day query comes back as a null; a series without gaps has none",
+			hq.series[0].step === "5m" && hq.series[0].points.length <= 1000 && nulls("hole") >= 1 && nulls("full") === 0, `hole=${nulls("hole")} full=${nulls("full")} n=${hq.series[0].points.length}`);
+		h.close();
+
+		// 78 series x 400 days of rollups, answered in under 1 s (SQL aggregation, at most 1,000 rows per series).
+		const tm = open("t.db");
+		const names = Array.from({ length: 78 }, (_, i) => `t${i}`);
+		tm.add(names.map((series) => ({ series, at: T0, value: 1 })));
+		tm.close();
+		const raw = new DatabaseSync(join(dir, "t.db"));
+		const base = Math.floor((clock - 399 * D) / BUCKET5), top = Math.floor(clock / BUCKET5);
+		raw.exec(`WITH RECURSIVE c(b) AS (SELECT ${base} UNION ALL SELECT b + 1 FROM c WHERE b < ${top}) INSERT INTO rollups SELECT s.id, c.b, 1.0, 3.0, 2.0, 10 FROM series s CROSS JOIN c`);
+		raw.exec(`WITH RECURSIVE c(b) AS (SELECT ${Math.floor(base / 12)} UNION ALL SELECT b + 1 FROM c WHERE b < ${Math.floor(top / 12)}) INSERT INTO rollups1h SELECT s.id, c.b, 2.0 FROM series s CROSS JOIN c`);
+		raw.close();
+		const tq = open("t.db");
+		const t0 = Date.now();
+		const tr = tq.query({ series: names, from: clock - 400 * D, to: clock });
+		const ms = Date.now() - t0;
+		check("metrics: 78 series x 400 days of rollups answer in under 1 s", tr.series.length === 78 && tr.series.every((x) => x.points.length > 900 && x.points.length <= 1000) && ms < 1000, `${ms} ms`);
+		tq.close();
+
+		// Size: bytes per rollup row from a synthetic fill (5 series x 100 days), after the raw rows are pruned and the file vacuumed.
+		clock = T0 + 100 * D;
+		const sz = open("sz.db");
+		const fill = [];
+		for (let k = 0; k < 5; k++) for (let i = 0; i < 100 * 288; i++) fill.push({ series: `size-${k}-${"x".repeat(30)}`, at: T0 + i * BUCKET5, value: 20 + ((i * 7 + k) % 100) / 10 });
+		sz.add(fill);
+		sz.rollup();
+		clock = T0 + 103 * D;
+		sz.prune();
+		sz.close();
+		const vac = new DatabaseSync(join(dir, "sz.db"));
+		const nRows = Number((vac.prepare("SELECT COUNT(*) c FROM rollups").get() as { c: number }).c);
+		vac.exec("PRAGMA wal_checkpoint(TRUNCATE)"); vac.exec("VACUUM"); vac.close();
+		const perRow = statSync(join(dir, "sz.db")).size / nRows;
+		check("metrics: a rollup row costs at most 40 bytes on disk (hourly tier included)", nRows >= 5 * 99 * 288 && perRow <= 40, `${perRow.toFixed(1)} bytes/row over ${nRows} rows`);
+
+		// Incremental rollup: a second run with no new data reads nothing and is quick; new buckets are picked up.
+		clock = T0 + 60 * H;
+		const inc = open("inc.db");
+		const incRows = [];
+		for (let k = 0; k < 3; k++) for (let i = 0; i < 48 * 360; i++) incRows.push({ series: `i${k}`, at: T0 + 12 * H + i * 10e3, value: i });
+		inc.add(incRows);
+		inc.rollup();
+		const w0 = Date.now(); inc.rollup(); const again = Date.now() - w0;
+		inc.add([{ series: "i0", at: clock + 60e3, value: 5 }]);
+		clock += 10 * 60e3; inc.rollup();
+		const lastB = inc.query({ series: ["i0"], from: clock - 20 * 60e3, to: clock }).series[0].points;
+		check("metrics: a second rollup with no new data takes under 20 ms and new buckets are rolled", again < 20 && lastB.some((pt) => pt[1] === 5), `${again} ms`);
+		inc.close();
+
+		// Recovery: an open error is retried at most once an hour; ok() is true again after a good call.
+		const rec = (() => {
+			writeFileSync(join(dir, "r.db"), Buffer.alloc(8192, 0x41));
+			const r = open("r.db");
+			const bad1 = !r.ok();
+			rmSync(join(dir, "r.db"), { force: true });
+			r.add([{ series: "r", at: 1, value: 1 }]); // inside the hour: no retry
+			const still = !r.ok();
+			clock += 61 * 60e3;
+			r.add([{ series: "r", at: clock, value: 1 }]);
+			const back = r.ok() && r.query({ series: ["r"], from: clock - 1, to: clock + 1 }).series[0].points.length === 1;
+			r.close();
+			return bad1 && still && back;
+		})();
+		check("metrics: after an open error the store reopens (at most hourly) and ok() recovers", rec);
 
 		// ---- corrupt file: fail-open ----
 		writeFileSync(join(dir, "bad.db"), Buffer.alloc(8192, 0x41));
