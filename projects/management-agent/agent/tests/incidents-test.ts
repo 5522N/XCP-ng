@@ -4,7 +4,7 @@
 import { mkdtempSync, readFileSync, statSync, writeFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { emptyState, fold, GRACE_MS, loadState, markRecovered, neverFolds, RECOVERY_DELAY_MS, recoveryDue, saveState, selectForTriage, updateWindows,
+import { emptyState, fold, GRACE_MS, loadState, markRecovered, MAX_WINDOWS, neverFolds, stillWrong, RECOVERY_DELAY_MS, recoveryDue, saveState, selectForTriage, updateWindows,
 	type LockStatus, type PlanView, type State } from "../src/incidents.ts";
 
 let fails = 0;
@@ -216,6 +216,59 @@ function HOURISH() { return 60 * MIN; }
 		c1.windows.length === 0 && c2.windows.length === 0 && logs.length === 2 && logs.every((l) => !l.includes("\n")), JSON.stringify(logs));
 	check("saveState: the temporary file is gone", existsSync(file) && readdirSync(dir).length === 1);
 	void readFileSync;
+}
+
+// ---- Fix round 1.
+{
+	// I1: restart order recoveryDue -> markRecovered -> fold of a backlog alert stamped inside the grace: it passes.
+	let s = updateWindows(emptyState(), vmLock(["guest-a"]), [], T0 + MIN);
+	s = fold([item(T0 + 2 * MIN, "inventory", "first", "guest-a")], s, T0 + 3 * MIN).state;
+	const end = T0 + 20 * MIN;
+	s = updateWindows(s, noLock, [], end);
+	const due = recoveryDue(frozen(s), end + 30 * MIN);
+	s = markRecovered(frozen(s), due[0].id, end + 30 * MIN);
+	const backlog = item(end + MIN, "inventory", "late in the grace", "guest-a");
+	const r = fold([backlog, item(T0 + 2 * MIN, "inventory", "first", "guest-a")], frozen(s), end + 31 * MIN);
+	check("I1: after the recovery check ran, a backlog alert inside the grace is NOT folded (it goes to triage); a recorded one stays folded",
+		r.pass.length === 1 && r.pass[0] === backlog && r.state.windows[0].folded.length === 1, JSON.stringify(r));
+	// M2: containment wording, word-bounded
+	check("containment: the guard's wording never folds; 'container' and 'contains' in an ordinary alert may",
+		neverFolds(item(T0, "autopilot", "guest-a is CONTAINED (paused by an emergency stop)")) && neverFolds(item(T0, "inventory", "guest-a released from containment"))
+		&& !neverFolds(item(T0, "inventory", "inventory: guest-a: container runtime unit failed")) && !neverFolds(item(T0, "logs", "log guest-a: disk contains errors")));
+	check("the hardware monitor's circuit breaker alert never folds", neverFolds(item(T0, "hardware", "hardware: the monitor's circuit breaker is tripped; it will not act until the owner resets it")));
+	// R3 cap: 230 closed windows, 30 of them still waiting for their check: the waiting ones are all kept
+	const ws: any[] = [];
+	for (let k = 0; k < 230; k++) ws.push({ id: `lock:${k}`, from: T0 + k * MIN, to: T0 + k * MIN + 30_000, scope: ["guest-a"], why: "w",
+		folded: [{ at: iso(T0 + k * MIN + 1), duty: "inventory", text: `t${k}` }], recovered: k < 200 ? T0 + k * MIN + 40_000 : null });
+	// make the 10 OLDEST waiting instead of recovered, so a naive "drop oldest" would lose them
+	for (let k = 0; k < 10; k++) ws[k].recovered = null;
+	const capped = updateWindows(deepFreeze({ version: 1, windows: ws }) as State, noLock, [], T0 + 240 * MIN);
+	const waiting = capped.windows.filter((w) => w.recovered === null).length;
+	check(`cap: at most ${MAX_WINDOWS} windows; the oldest recovered go first; none still waiting for its check is dropped`,
+		capped.windows.length === MAX_WINDOWS && waiting === 40 && capped.windows.some((w) => w.id === "lock:0") && !capped.windows.some((w) => w.id === "lock:10"), `${capped.windows.length} kept, ${waiting} waiting`);
+	const allWaiting = ws.map((w) => ({ ...w, recovered: null }));
+	check("cap: when every window waits for its check, none is dropped", updateWindows(deepFreeze({ version: 1, windows: allWaiting }) as State, noLock, [], T0 + 240 * MIN).windows.length === 230);
+	// M4: mistyped scope or fp of a folded item is dropped on load, one log line, the rest kept
+	const dir = mkdtempSync(join(tmpdir(), "incidents-test-m4-"));
+	const file = join(dir, "incidents.json");
+	writeFileSync(file, JSON.stringify({ version: 1, windows: [{ id: "lock:x", from: T0, to: T0 + MIN, scope: "host", why: "w", recovered: null,
+		folded: [{ at: iso(T0), duty: "d", text: "ok", scope: "guest-a", fp: "f" }, { at: iso(T0), duty: "d", text: "bad", scope: { x: 1 } }, { at: iso(T0), duty: "d", text: "bad2", fp: 7 }] }] }));
+	const logs: string[] = [];
+	const loaded = loadState(file, (m) => logs.push(m));
+	check("load: folded items with a mistyped scope or fp are dropped with one log line; the rest is kept",
+		loaded.windows.length === 1 && loaded.windows[0].folded.length === 1 && loaded.windows[0].folded[0].text === "ok" && logs.length === 1, JSON.stringify([loaded, logs]));
+	// R4: stillWrong
+	const w = { from: T0 };
+	const ledger = { byId: { fixedAfter: { state: "fixed", state_at: iso(T0 + 5 * MIN) }, fixedBefore: { state: "fixed", state_at: iso(T0 - MIN) }, open: { state: "open", state_at: iso(T0 + 5 * MIN) } } };
+	const okStatus = { inventory: { ok: true } }, badStatus = { inventory: { ok: false } };
+	check("stillWrong: fixed by the duty after the window opened and the duty ok: not still wrong", stillWrong({ duty: "inventory", fp: "fixedAfter" }, ledger, okStatus, w) === false);
+	check("stillWrong: no fp, an unknown fp, an open entry, or a fix from before the window: still wrong",
+		stillWrong({ duty: "inventory" }, ledger, okStatus, w) && stillWrong({ duty: "inventory", fp: "nope" }, ledger, okStatus, w)
+		&& stillWrong({ duty: "inventory", fp: "open" }, ledger, okStatus, w) && stillWrong({ duty: "inventory", fp: "fixedBefore" }, ledger, okStatus, w));
+	check("stillWrong: the duty's status not ok makes it still wrong even when fixed", stillWrong({ duty: "inventory", fp: "fixedAfter" }, ledger, badStatus, w));
+	check("stillWrong: no ledger at all counts as still wrong; a missing status alone does not decide",
+		stillWrong({ duty: "inventory", fp: "fixedAfter" }, undefined, okStatus, w) && stillWrong({ duty: "inventory", fp: "fixedAfter" }, ledger, undefined, w) === false);
+	check("stillWrong: a prototype key is no ledger entry", stillWrong({ duty: "inventory", fp: "constructor" }, { byId: {} }, okStatus, w));
 }
 
 // ---- observe mode: everything is triaged, the folding is still recorded.

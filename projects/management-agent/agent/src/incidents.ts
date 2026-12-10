@@ -30,6 +30,10 @@ export const KEEP_MS = 7 * 24 * 3600_000;
 /** Closed windows with nothing folded are dropped this long after their end (well past GRACE_MS): every executing plan,
  *  policy-approved sandbox commands included, makes one, so keeping them for KEEP_MS would bloat the state. */
 export const KEEP_EMPTY_MS = 3600_000;
+/** Hard cap on the windows kept (fix round 1, R3): above it the oldest closed windows that need nothing more (recovered,
+ *  or nothing folded) go first; an open window or one still waiting for its recovery check is never dropped, so the list
+ *  can exceed the cap only by those. */
+export const MAX_WINDOWS = 200;
 /** Plan statuses during which the plan's work is (or is about to be) under way (broker plans.ts PlanStatus). Every other
  *  status (pending, done, failed, denied, expired, interrupted) is not a window. */
 const OPEN_PLAN = new Set(["executing", "approved"]);
@@ -130,7 +134,15 @@ export function updateWindows(state: State, lock: LockStatus | undefined, plans:
 	windows.sort((a, b) => a.from - b.from || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 	// Prune: empty closed windows after KEEP_EMPTY_MS, recovered ones after KEEP_MS. A window awaiting its recovery check
 	// is never dropped (its incident would be lost).
-	return { version: 1, windows: windows.filter((w) => !(w.to !== null && ((w.folded.length === 0 && now - w.to > KEEP_EMPTY_MS) || (w.recovered !== null && now - w.to > KEEP_MS)))) };
+	const kept = windows.filter((w) => !(w.to !== null && ((w.folded.length === 0 && now - w.to > KEEP_EMPTY_MS) || (w.recovered !== null && now - w.to > KEEP_MS))));
+	return { version: 1, windows: capWindows(kept) };
+}
+/** MAX_WINDOWS: drop the oldest (by end) closed windows that need nothing more until the list fits; keeps the order. */
+function capWindows(ws: Window[]): Window[] {
+	if (ws.length <= MAX_WINDOWS) return ws;
+	const droppable = ws.filter((w) => w.to !== null && (w.recovered !== null || w.folded.length === 0)).sort((a, b) => (a.to as number) - (b.to as number));
+	const drop = new Set(droppable.slice(0, ws.length - MAX_WINDOWS));
+	return ws.filter((w) => !drop.has(w));
 }
 
 /** True when this feed item must be triaged on its own whatever window is open (Review Focus 4): anything that is not an
@@ -141,7 +153,11 @@ export function neverFolds(item: Pick<FeedItem, "duty" | "level" | "text">): boo
 	if (!item || item.level !== "alert") return true;
 	if (NEVER_DUTIES.has(String(item.duty))) return true;
 	const t = String(item.text ?? "");
-	if (/contain/i.test(t)) return true;
+	// Containment in the guard's own wording ("<vm> is CONTAINED (paused by an emergency stop)", "released from
+	// containment"): word-bounded, so "container" or "contains" in an ordinary alert does not count.
+	if (/\b(contained|containment)\b|emergency stop/i.test(t)) return true;
+	// The hardware monitor's circuit breaker is the monitor's own health, not a side effect of maintenance (review M1).
+	if (item.duty === "hardware" && /circuit breaker/i.test(t)) return true;
 	if (/hardware critical |hardware \S+ rose to critical/.test(t)) return true;
 	if (item.duty === "hardware" && /critical/i.test(t)) return true;
 	return false;
@@ -168,7 +184,10 @@ export function fold(items: readonly FeedItem[], state: State, now: number): { s
 		// An item recorded earlier stays in THAT window, even if a window with an earlier start has appeared since (a lock
 		// first seen late): one alert, one incident, one recovery check (Review Focus 5).
 		const w = windows.find((w) => w.folded.some((f) => sameItem(f, i)))
-			?? windows.find((w) => t >= w.from && (w.to === null || t <= w.to + GRACE_MS) && inScope(w, scope));
+			// A NEW placement never goes into a window whose recovery check has run (fix round 1, I1): after a restart the
+			// check can run before the backlog is folded, and an alert stamped in the grace would then be neither triaged
+			// nor checked again.
+			?? windows.find((w) => w.recovered === null && t >= w.from && (w.to === null || t <= w.to + GRACE_MS) && inScope(w, scope));
 		if (!w) { pass.push(i); continue; }
 		if (!w.folded.some((f) => sameItem(f, i))) {
 			if (w.folded.length >= FOLD_CAP) { pass.push(i); continue; }
@@ -193,6 +212,22 @@ export function markRecovered(state: State, windowId: string, now?: number): Sta
 	}) };
 }
 
+/** R4 (fix round 1): is a folded alert still wrong at its window's recovery check? Yes when it has no fingerprint (the
+ *  plain path: nothing tells), when its ledger entry is missing or was not marked fixed AFTER the window opened (the duty
+ *  reporting it cleared sets "fixed"; an older fix says nothing about this occurrence), or when its duty's latest status
+ *  is not ok. Log-sweep alerts never get a "recovered" event, so they always count as still wrong. `ledger` and `status`
+ *  are plain objects (the Ledger document's byId owner and the Watch feed's status table); undefined counts as unknown,
+ *  i.e. still wrong. */
+export function stillWrong(item: Pick<FoldedItem, "duty" | "fp">, ledger: { byId?: Record<string, { state?: unknown; state_at?: unknown }> } | undefined,
+	status: Record<string, { ok?: unknown }> | undefined, window: Pick<Window, "from">): boolean {
+	const st = status && Object.hasOwn(status, item.duty) ? status[item.duty] : undefined;
+	if (st && st.ok === false) return true;
+	if (typeof item.fp !== "string") return true;
+	const e = ledger?.byId && Object.hasOwn(ledger.byId, item.fp) ? ledger.byId[item.fp] : undefined;
+	const fixedAt = parseTime(e?.state_at);
+	return !(e && e.state === "fixed" && fixedAt !== undefined && fixedAt > window.from);
+}
+
 /** Which items triage takes: "on" only those that passed; "observe" (the default) and "off" every item, as before
  *  incidents existed (observe still records the folding in the state for the console). Any other value counts as
  *  observe: an unknown setting must never hide an alert. */
@@ -208,6 +243,9 @@ function validWindow(w: any): w is Window {
 		&& typeof w.why === "string" && (w.recovered === null || Number.isFinite(w.recovered))
 		&& Array.isArray(w.folded) && w.folded.every((f: any) => f && typeof f.at === "string" && typeof f.duty === "string" && typeof f.text === "string");
 }
+/** A folded item's optional fields have the right types (a hand-edited file could put an object in scope, which the
+ *  console would then show). */
+const goodFolded = (f: any) => (f.scope === undefined || typeof f.scope === "string") && (f.fp === undefined || typeof f.fp === "string");
 
 /** Read the state. A missing file is an empty state (a first start), silently. A file that is not JSON or not a state of
  *  this shape is an empty state with ONE log line (its windows and pending checks are lost; the alerts they held were
@@ -219,7 +257,13 @@ export function loadState(file: string, log: (m: string) => void): State {
 	catch (e: any) { if (e?.code === "ENOENT") return emptyState(); throw e; }
 	try {
 		const s = JSON.parse(raw);
-		if (s && typeof s === "object" && s.version === 1 && Array.isArray(s.windows) && s.windows.every(validWindow)) return s as State;
+		if (s && typeof s === "object" && s.version === 1 && Array.isArray(s.windows) && s.windows.every(validWindow)) {
+			// Folded items with a mistyped scope or fp are dropped (the rest of the state is kept), with one log line.
+			let bad = 0;
+			const windows = (s.windows as Window[]).map((w) => { const folded = w.folded.filter(goodFolded); bad += w.folded.length - folded.length; return { ...w, folded }; });
+			if (bad) log(`incidents: state file: ${bad} folded item(s) with a mistyped scope or fp dropped`);
+			return { version: 1, windows };
+		}
 	} catch {}
 	log("incidents: state file is empty or malformed; starting from an empty state (open windows and pending recovery checks are lost)");
 	return emptyState();
