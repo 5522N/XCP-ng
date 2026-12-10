@@ -41,7 +41,13 @@ const frozen = (s: State) => deepFreeze(structuredClone(s));
 	const r2 = fold([a, b, host, none], frozen(s2), T0 + 3 * MIN);
 	check("a maintenance lock is HOST scope whatever its vms say: VM, host and unscoped alerts fold", r2.pass.length === 0 && r2.state.windows[0].scope === "host" && r2.state.windows[0].folded.length === 4, JSON.stringify(r2));
 	check("a maintenance lock held by a plan names the plan's window (one window per operation)", r2.state.windows[0].id === "plan:p-fwtest000001" && r2.state.windows.length === 1);
-	check("updateWindows does not change its frozen input (no throw) and returns a new state", s1 !== s2);
+	const input = frozen(s1), before = JSON.stringify(input);
+	const out = updateWindows(input, noLock, [], T0 + 9 * MIN);
+	check("updateWindows does not change its (frozen) input and returns a new state", JSON.stringify(input) === before && out !== input && out.windows[0].to === T0 + 9 * MIN && input.windows[0].to === null);
+	// the owner's own `with-ops-lock.sh --maintenance` lock: not a plan holder, kind maintenance, no vms
+	const own = updateWindows(frozen(emptyState()), deepFreeze({ held: true, info: { holder: "owner", op: "BIOS update\x1b[2K by hand", pid: 99, since: iso(T0), kind: "maintenance" } }) as LockStatus, [], T0 + MIN);
+	check("the owner's maintenance lock (no plan, no vms) is a host window lock:<since>", own.windows.length === 1 && own.windows[0].id === `lock:${iso(T0)}` && own.windows[0].scope === "host", JSON.stringify(own));
+	check("a lock's free-text op is kept as one printable line (controls shown as escapes)", own.windows[0].why === "BIOS update\\x1b[2K by hand", own.windows[0].why);
 }
 
 // ---- Review Focus 4: never folded, whatever the window.
@@ -85,8 +91,8 @@ const frozen = (s: State) => deepFreeze(structuredClone(s));
 
 // ---- Lock edge shapes (broker lockJudge): no info, stale, unparsable since, plain job lock without vms.
 {
-	const shapes: LockStatus[] = [{ held: true, patch_run: true }, { held: true, stale: true, patch_run: true, info: { holder: "x", op: "y", pid: 1, since: iso(T0) } },
-		{ held: true, info: { holder: "x", op: "y", pid: 1, since: "not a time" } }, { held: true, info: { holder: "x", op: "y", pid: 1, since: iso(T0) } }];
+	const shapes: LockStatus[] = [{ held: true, patch_run: true }, { held: true, stale: true, patch_run: true, info: { holder: "x", op: "y", pid: 1, since: iso(T0), kind: "maintenance", vms: ["guest-a"] } },
+		{ held: true, info: { holder: "x", op: "y", pid: 1, since: "not a time", kind: "maintenance" } }, { held: true, info: { holder: "x", op: "y", pid: 1, since: iso(T0) } }];
 	const counts = shapes.map((l) => updateWindows(frozen(emptyState()), deepFreeze(l), [], T0 + MIN).windows.length);
 	check("lock shapes: patch run only, stale info, bad since and a job lock with no vms open no window", counts.every((n) => n === 0), JSON.stringify(counts));
 	const future = updateWindows(frozen(emptyState()), vmLock(["guest-a"], T0 + HOURISH()), [], T0);
@@ -118,6 +124,14 @@ function HOURISH() { return 60 * MIN; }
 		const t = updateWindows(frozen(s), noLock, deepFreeze([plan("p-aaaaaaaaaa", "vm_clean_reboot", fin, { vm: "guest-a" })]), T0 + 9 * MIN);
 		check(`Review Focus 3: a plan that ends ${fin} closes its window`, t.windows.find((w) => w.id === "plan:p-aaaaaaaaaa")?.to === T0 + 9 * MIN);
 	}
+	// an approved plan created 6 h ago and approved at T0 (no job yet): its window starts at the approval, not the creation
+	const ap = deepFreeze({ id: "p-jjjjjjjjjj", verb: "vm_clean_reboot", status: "approved", resolved: { vm: "guest-j" }, created: iso(T0 - 360 * MIN), decision: { kind: "approved", at: iso(T0) } }) as PlanView;
+	const sa = updateWindows(frozen(emptyState()), noLock, [ap], T0 + MIN);
+	const ra = fold([item(T0 - MIN, "inventory", "early", "guest-j"), item(T0 + 30_000, "inventory", "late", "guest-j")], frozen(sa), T0 + MIN);
+	check("a plan without a job starts at its approval, never at its creation: an alert before approval passes",
+		sa.windows[0].from === T0 && ra.pass.length === 1 && ra.pass[0].text === "early" && ra.state.windows[0].folded.length === 1, JSON.stringify(ra));
+	const nj = updateWindows(frozen(emptyState()), noLock, [deepFreeze({ id: "p-kkkkkkkkkk", verb: "vm_start", status: "executing", resolved: { vm: "guest-k" }, created: iso(T0 - 360 * MIN) }) as PlanView], T0 + MIN);
+	check("a plan with neither job start nor decision time starts now", nj.windows[0].from === T0 + MIN);
 	const gone = updateWindows(frozen(s), noLock, [], T0 + 9 * MIN);
 	check("a plan that drops off the list closes its window", gone.windows.every((w) => w.to === T0 + 9 * MIN));
 	// The plan's own lock and the executing plan are ONE window (one recovery check).
@@ -140,6 +154,11 @@ function HOURISH() { return 60 * MIN; }
 	check("an alert inside two windows folds into exactly one (the earliest opened)", counts.join(",") === "1,0" && r.state.windows[0].id === `lock:${iso(T0)}`, counts.join(","));
 	const r2 = fold([a], frozen(r.state), T0 + 5 * MIN);
 	check("idempotent: the same feed item twice is stored once and still reported folded (not triaged)", r2.state.windows[0].folded.length === 1 && r2.pass.length === 0 && r2.folded.get(r.state.windows[0].id)?.length === 1);
+	// a window with an EARLIER start that appears after the item was recorded does not take it a second time
+	const late = updateWindows(frozen(r.state), deepFreeze({ held: true, info: { holder: "owner", op: "o", pid: 5, since: iso(T0 - 30 * MIN), kind: "maintenance" } }) as LockStatus, deepFreeze([plan("p-iiiiiiiiii", "vm_clean_reboot", "executing", { vm: "guest-a" }, T0 + MIN)]), T0 + 6 * MIN);
+	const r3 = fold([a], frozen(late), T0 + 7 * MIN);
+	const total = r3.state.windows.reduce((n, w) => n + w.folded.length, 0);
+	check("an item already recorded stays in its window when an earlier window appears later (never in two)", total === 1 && r3.state.windows.find((w) => w.folded.length)?.id === `lock:${iso(T0)}` && r3.pass.length === 0, JSON.stringify(r3.state.windows.map((w) => [w.id, w.folded.length])));
 	let st: State = s;
 	const many = Array.from({ length: 60 }, (_, i) => item(T0 + 3 * MIN + i, "inventory", `m${i}`, "guest-a"));
 	const rm = fold(many, frozen(st), T0 + 4 * MIN);
@@ -168,6 +187,7 @@ function HOURISH() { return 60 * MIN; }
 	const pruned = updateWindows(frozen(done), noLock, [], end + 8 * 24 * 60 * MIN);
 	const pending = updateWindows(frozen(s), noLock, [], end + 8 * 24 * 60 * MIN);
 	check("prune: a recovered window goes after 7 days; one still awaiting its check is kept", pruned.windows.length === 0 && pending.windows.length === 1);
+	check("prune: an empty closed window goes an hour after its end, not before", updateWindows(frozen(empty), noLock, [], end + 59 * MIN).windows.length === 1 && updateWindows(frozen(empty), noLock, [], end + 61 * MIN).windows.length === 0);
 }
 
 // ---- Review Focus 5: restart. State round-trips through the file; pending checks and folded items are rebuilt.

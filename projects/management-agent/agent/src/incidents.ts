@@ -17,6 +17,7 @@
 //     as before. Folding less is always the safe direction.
 import { readFileSync, renameSync, writeFileSync, chmodSync, rmSync } from "node:fs";
 import type { FeedItem } from "./duties.ts";
+import { printableLine, scrubShapes } from "./scrub.ts";
 
 /** An alert at most this long after a window's end still folds into it (a duty sees the effect a little late). */
 export const GRACE_MS = 2 * 60_000;
@@ -24,8 +25,11 @@ export const GRACE_MS = 2 * 60_000;
 export const RECOVERY_DELAY_MS = 10 * 60_000;
 /** At most this many alerts are kept per window; any more go to triage (never dropped). */
 export const FOLD_CAP = 50;
-/** Closed windows that need nothing more (recovered, or nothing folded) are dropped this long after their end. */
+/** Recovered windows are dropped this long after their end (the console can show recent incidents). */
 export const KEEP_MS = 7 * 24 * 3600_000;
+/** Closed windows with nothing folded are dropped this long after their end (well past GRACE_MS): every executing plan,
+ *  policy-approved sandbox commands included, makes one, so keeping them for KEEP_MS would bloat the state. */
+export const KEEP_EMPTY_MS = 3600_000;
 /** Plan statuses during which the plan's work is (or is about to be) under way (broker plans.ts PlanStatus). Every other
  *  status (pending, done, failed, denied, expired, interrupted) is not a window. */
 const OPEN_PLAN = new Set(["executing", "approved"]);
@@ -42,7 +46,7 @@ export type LockStatus = { held?: boolean; stale?: boolean; patch_run?: boolean;
 	info?: { holder?: string; op?: string; pid?: number; since?: string; vms?: string[]; kind?: string } };
 /** One entry of GET /v1/plans (broker plans.ts view): only the fields this module reads. */
 export type PlanView = { id: string; verb: string; status: string; resolved?: Record<string, unknown>; created?: string;
-	job?: { started?: string; finished?: string; exit?: number } };
+	decision?: { kind?: string; at?: string }; job?: { started?: string; finished?: string; exit?: number } };
 /** A folded alert, as kept in the window (what 4b's recovery check and console need). */
 export type FoldedItem = { at: string; duty: string; text: string; scope?: string; fp?: string };
 /** One maintenance window. id: "lock:<since>" for a plain lock, "plan:<id>" for a plan (and for the lock a plan holds:
@@ -55,8 +59,9 @@ export function emptyState(): State { return { version: 1, windows: [] }; }
 
 const VM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/; // the broker's own VM-name shape (lockTargets)
 const vmName = (n: unknown): n is string => typeof n === "string" && VM_RE.test(n);
-/** A one-line, bounded copy of a broker string for the state file and the console (the op is free text). */
-const line = (v: unknown, n = 120) => String(v ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").slice(0, n);
+/** A one-line, bounded, scrubbed copy of a broker string for the state file and the console (a lock's op is free text
+ *  written by whoever took the lock): secret shapes redacted, controls shown as escapes (scrub.ts). */
+const line = (v: unknown, n = 120) => printableLine(scrubShapes(String(v ?? ""))).slice(0, n);
 const parseTime = (v: unknown): number | undefined => { const t = typeof v === "string" ? Date.parse(v) : NaN; return Number.isFinite(t) ? t : undefined; };
 const planIdOf = (holder: unknown) => typeof holder === "string" ? holder.match(/^broker-plan:(p-[a-z0-9]{10,40})$/)?.[1] : undefined;
 const copyWindow = (w: Window): Window => ({ ...w, scope: w.scope === "host" ? "host" : [...w.scope], folded: w.folded.map((f) => ({ ...f })) });
@@ -78,7 +83,9 @@ function openNow(lock: LockStatus, plans: PlanView[], now: number): Map<string, 
 	const byId = new Map(plans.filter((p) => p && typeof p.id === "string").map((p) => [p.id, p]));
 	for (const p of plans) {
 		if (!p || typeof p.id !== "string" || !OPEN_PLAN.has(p.status)) continue;
-		out.set(`plan:${p.id}`, { from: clamp(parseTime(p.job?.started) ?? parseTime(p.created)), scope: planScope(p), why: line(p.verb, 40) });
+		// Start: when its job started, else when it was approved, else now. Never `created`: a plan can wait up to 24 h for
+		// Touch ID, and a real alert raised in that wait must not fold into work that had not begun.
+		out.set(`plan:${p.id}`, { from: clamp(parseTime(p.job?.started) ?? parseTime(p.decision?.at) ?? now), scope: planScope(p), why: line(p.verb, 40) });
 	}
 	// A lock counts only when held, not stale, with a record whose since parses (broker lockJudge: held is also true for
 	// a patch run alone or a bare lock directory, with no record or a stale one; those name no scope, so no window).
@@ -121,7 +128,9 @@ export function updateWindows(state: State, lock: LockStatus | undefined, plans:
 	}
 	for (const [id, c] of seen) if (!windows.some((w) => w.id === id)) windows.push({ id, from: c.from, to: null, scope: c.scope, why: c.why, folded: [], recovered: null });
 	windows.sort((a, b) => a.from - b.from || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-	return { version: 1, windows: windows.filter((w) => !(w.to !== null && now - w.to > KEEP_MS && (w.recovered !== null || w.folded.length === 0))) };
+	// Prune: empty closed windows after KEEP_EMPTY_MS, recovered ones after KEEP_MS. A window awaiting its recovery check
+	// is never dropped (its incident would be lost).
+	return { version: 1, windows: windows.filter((w) => !(w.to !== null && ((w.folded.length === 0 && now - w.to > KEEP_EMPTY_MS) || (w.recovered !== null && now - w.to > KEEP_MS)))) };
 }
 
 /** True when this feed item must be triaged on its own whatever window is open (Review Focus 4): anything that is not an
@@ -156,7 +165,10 @@ export function fold(items: readonly FeedItem[], state: State, now: number): { s
 		const t = parseTime(i?.at);
 		if (t === undefined || neverFolds(i)) { pass.push(i); continue; }
 		const scope = (i as any).scope;
-		const w = windows.find((w) => t >= w.from && (w.to === null || t <= w.to + GRACE_MS) && inScope(w, scope));
+		// An item recorded earlier stays in THAT window, even if a window with an earlier start has appeared since (a lock
+		// first seen late): one alert, one incident, one recovery check (Review Focus 5).
+		const w = windows.find((w) => w.folded.some((f) => sameItem(f, i)))
+			?? windows.find((w) => t >= w.from && (w.to === null || t <= w.to + GRACE_MS) && inScope(w, scope));
 		if (!w) { pass.push(i); continue; }
 		if (!w.folded.some((f) => sameItem(f, i))) {
 			if (w.folded.length >= FOLD_CAP) { pass.push(i); continue; }
