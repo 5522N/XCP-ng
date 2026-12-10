@@ -20,7 +20,7 @@ import { defineDoc, defineExtension, defineTask } from "@earendil-works/pi-durab
 import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
 import { printableLine, scrubShapes } from "./scrub.ts";
 import { clefAsk, ollamaJudge, runSweep, withClefShadow, type ShadowRecord } from "./logsweep.ts";
-import { Ledger, ledgerFeedItems, type LedgerDoc, type LedgerFeedItem } from "./ledger.ts";
+import { Ledger, ledgerItemsOrPlain, type LedgerDoc, type LedgerFeedItem } from "./ledger.ts";
 
 /** fp and repeat (roadmap 0.5, ledger.ts): fp = the recurring-alert fingerprint of a ledgered alert; repeat = a repeat
  *  that triage leaves alone (it stays an alert in the feed). Items from before the ledger have neither. */
@@ -46,7 +46,9 @@ export function feedText(s: string): string { return printableLine(scrubShapes(s
 /** One thing a duty reports. For the recurring-alert ledger (roadmap 0.5) an alert may also say what it concerns: scope =
  *  the VM ("host" when absent), subject = an exact identity key (a finding's key, a check's name: never a count or a time),
  *  pattern = the message part to fingerprint instead of the text, weight = its weight in the hourly rate (log lines). */
-type Event = { level: FeedItem["level"]; text: string; scope?: string; subject?: string; pattern?: string; weight?: number };
+type Event = { level: FeedItem["level"]; text: string; scope?: string; subject?: string; pattern?: string; weight?: number;
+	/** on a "recovered" event: the alert it reports cleared (ledger ruling 2), by subject (+ scope) or by the alert's text */
+	clears?: { subject?: string; scope?: string; text?: string } };
 type Result = { ok: boolean; summary: string; events: Event[]; state: any };
 type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
 	/** F23 (2026-12-02): the bearer token the LLM proxy in front of the agent's Ollama requires (Compose secret llm_token);
@@ -79,7 +81,9 @@ const MIN = 60_000, HOUR = 60 * MIN;
  *  counts or dates (the sandboxes' quota texts, the patching problems): those are fingerprinted from their text alone. */
 function diff(prev: string[] = [], now: string[], what: (n: string) => string, back: (n: string) => string, key?: "subject" | "vm"): Event[] {
 	return [...now.filter((n) => !prev.includes(n)).map((n) => ({ level: "alert" as const, text: what(n), ...(key ? { subject: n } : {}), ...(key === "vm" ? { scope: n } : {}) })),
-		...prev.filter((n) => !now.includes(n)).map((n) => ({ level: "recovered" as const, text: back(n) }))];
+		// The recovery names the alert it clears (ledger ruling 2): by subject when keyed, else by the alert's own text.
+		...prev.filter((n) => !now.includes(n)).map((n) => ({ level: "recovered" as const, text: back(n),
+			clears: key ? { subject: n, ...(key === "vm" ? { scope: n } : {}) } : { text: what(n) } }))];
 }
 
 /** The inventory duty's thresholds (phase 9 contract). Clocks are this duty's own first-seen times, kept in its
@@ -215,7 +219,7 @@ export function inventoryFindings(inv: any, prev: Partial<InvState> | null | und
 	const events: Event[] = [
 		// The problem key ("security:<vm>", "unit:<vm>:<unit>" ...) is fixed per VM and condition, never a count: the ledger subject.
 		...Object.keys(problems).filter((k) => !Object.hasOwn(known, k)).map((k) => ({ level: (alerts ? "alert" : "info") as Event["level"], text: `inventory: ${problems[k].text}`, scope: problems[k].vm || "host", subject: k })),
-		...Object.keys(prevProblems).filter((k) => !Object.hasOwn(problems, k)).map((k) => ({ level: (alerts ? "recovered" : "info") as Event["level"], text: `inventory: resolved: ${prevProblems[k].text}` })),
+		...Object.keys(prevProblems).filter((k) => !Object.hasOwn(problems, k)).map((k) => ({ level: (alerts ? "recovered" : "info") as Event["level"], text: `inventory: resolved: ${prevProblems[k].text}`, clears: { subject: k, scope: prevProblems[k].vm || "host" } })),
 	];
 	const s = inv?.summary ?? {};
 	const n = (v: unknown) => (typeof v === "number" ? v : "?");
@@ -406,7 +410,7 @@ export const DUTIES: Record<string, Duty> = {
 			// E008: `down` is remembered in the state, so the alert is written once when the autopilot stops (before,
 			// nothing set it and the same alert, each starting a triage, came every 2 minutes) and a recovery once when it
 			// runs again. The rest of the state (seen, breakers ...) is kept for when it comes back.
-			if (a.running === false) return { ok: false, summary: "not running in the broker", state: { ...(prev ?? {}), down: true }, events: prev?.down ? [] : [{ level: "alert" as const, text: "the autopilot is not running in the broker" }] };
+			if (a.running === false) return { ok: false, summary: "not running in the broker", state: { ...(prev ?? {}), down: true }, events: prev?.down ? [] : [{ level: "alert" as const, text: "the autopilot is not running in the broker", subject: "down" }] };
 			const key = (r: any) => `${r.at}|${r.rb}|${r.target}|${r.outcome ?? "running"}`;
 			const seen: string[] = prev?.seen ?? [];
 			const fresh = (a.recent ?? []).filter((r: any) => !seen.includes(key(r))).reverse();
@@ -420,7 +424,7 @@ export const DUTIES: Record<string, Duty> = {
 				summary: `autopilot ${a.enabled ? "on" : "OFF"}; ${failing.length ? `NOT ANSWERING: ${failing.join(", ")}` : "keep-running VMs answer"}${breakers.length ? `; breakers open: ${breakers.join(", ")}` : ""}${apProblems.length ? `; problems: ${apProblems.join(", ")}` : ""}`,
 				state: { seen: [...seen, ...fresh.map(key)].slice(-400), breakers, waiting, failing },
 				events: [
-					...(prev?.down ? [{ level: "recovered" as const, text: "the autopilot runs again in the broker" }] : []),
+					...(prev?.down ? [{ level: "recovered" as const, text: "the autopilot runs again in the broker", clears: { subject: "down" } }] : []),
 					...fresh.map((r: any) => ({ level: (r.outcome === "failed" || r.outcome === "interrupted" ? "alert" : "info") as any,
 						text: `autopilot ${r.rb} ${r.target}: ${r.outcome ?? "started"} (${String(r.why).slice(0, 140)})`, scope: String(r.target ?? "host").slice(0, 80), subject: `${String(r.rb).slice(0, 40)}:${String(r.outcome ?? "started").slice(0, 20)}` })),
 					...diff(prev?.breakers, breakers, (n) => `autopilot stopped trying ${n} after 2 failures: needs the owner`, (n) => `autopilot breaker cleared: ${n}`, "subject"),
@@ -514,12 +518,12 @@ export const DUTIES: Record<string, Duty> = {
 			const events: Event[] = [
 				...alerts.filter((a) => !prevAlerts.some((p) => p.key === a.key)).map((a) => ({ level: "alert" as const, text: `hardware ${a.level} ${a.key}: ${a.text}`, subject: a.key })),
 				...alerts.filter((a) => prevAlerts.some((p) => p.key === a.key && rank(p.level) < rank(a.level))).map((a) => ({ level: "alert" as const, text: `hardware ${a.key} rose to ${a.level}: ${a.text}`, subject: a.key })),
-				...droppedToWatch.map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is down to watch (was ${p.level})` })),
-				...cleared.map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is clear again (was: ${p.text})` })),
+				...droppedToWatch.map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is down to watch (was ${p.level})`, clears: { subject: p.key } })),
+				...cleared.map((p) => ({ level: "recovered" as const, text: `hardware ${p.key} is clear again (was: ${p.text})`, clears: { subject: p.key } })),
 				...watch.filter((w) => !prevWatch.includes(w.key) && !droppedToWatch.some((p) => p.key === w.key)).map((w) => ({ level: "info" as const, text: `hardware watch ${w.key}: ${w.text}` })),
 				...fresh.map((a) => ({ level: "info" as const, text: a.text })),
 				...(breaker && !prev?.breaker ? [{ level: "alert" as const, text: "hardware: the monitor's circuit breaker is tripped; it will not act until the owner resets it (hardware-ctl.sh reset)", subject: "breaker" }] : []),
-				...(!breaker && prev?.breaker ? [{ level: "recovered" as const, text: "hardware: the monitor's circuit breaker was reset" }] : []),
+				...(!breaker && prev?.breaker ? [{ level: "recovered" as const, text: "hardware: the monitor's circuit breaker was reset", clears: { subject: "breaker" } }] : []),
 				...brokenEvents,
 			];
 			const sc = h.scopes ?? {};
@@ -629,8 +633,12 @@ export function nextAfter(duty: Duty, started: number, now: number): number {
 /** One duty run's events as Watch-feed items (roadmap 0.5): every text through feedText, then alerts counted in the
  *  ledger (`ledger` is the commit's draft of the Ledger document, or a plain object in the tests). The runner does the
  *  same two steps inline (it needs the feedText'd events for its notifications first). Exported for the tests. */
-export function feedItemsFor(duty: string, events: Event[], ledger: LedgerDoc, now: number, at: string): LedgerFeedItem[] {
-	return ledgerFeedItems(ledger, duty, events.map((e) => ({ ...e, text: feedText(e.text) })), now, at);
+export function feedItemsFor(duty: string, events: Event[], ledger: LedgerDoc | undefined, now: number, at: string, log: (m: string) => void = () => {}): LedgerFeedItem[] {
+	return ledgerItemsOrPlain(ledger, duty, events.map(cleanEvent), now, at, log);
+}
+/** feedText on the text, and on a `clears` text too (it is fingerprinted the way the cleaned alert text was). */
+function cleanEvent(e: Event): Event {
+	return { ...e, text: feedText(e.text), ...(e.clears?.text !== undefined ? { clears: { ...e.clears, text: feedText(e.clears.text) } } : {}) };
 }
 
 type Checkpoint = { phase: "run"; state: any; erroring?: boolean };
@@ -652,9 +660,9 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 					// the duty's own state is kept, so its comparisons carry on afterwards.
 					erroring = true;
 					res = { ok: false, summary: `could not check: ${String(e?.message ?? e).slice(0, 160)}`, state: cp.state,
-						events: cp.erroring ? [] : [{ level: duty.observeMode?.(deps) ? "info" : "alert", text: `${duty.title}: could not check (${String(e?.message ?? e).slice(0, 160)})` }] };
+						events: cp.erroring ? [] : [{ level: duty.observeMode?.(deps) ? "info" : "alert", text: `${duty.title}: could not check (${String(e?.message ?? e).slice(0, 160)})`, subject: "could-not-check" }] };
 				}
-				if (!erroring && cp.erroring) res.events.push({ level: duty.observeMode?.(deps) ? "info" : "recovered", text: `${duty.title}: checking works again` });
+				if (!erroring && cp.erroring) res.events.push({ level: duty.observeMode?.(deps) ? "info" : "recovered", text: `${duty.title}: checking works again`, clears: { subject: "could-not-check" } });
 				// E053: the 'self' duty also checks its siblings: one whose next run is more than one interval in the past
 				// (its task ended or is stuck) makes 'self' not ok, with one alert when that starts and one when it ends.
 				// Read from the Watch feed's status table, outside the commit (a read inside a commit may never resolve).
@@ -675,7 +683,7 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 					}
 				}
 				const now = Date.now(), next = nextAfter(duty, started, now);
-				const events = res.events.map((e) => ({ ...e, text: feedText(e.text) }));
+				const events = res.events.map(cleanEvent);
 				// H10 (E002): titled with the event's own level; an "info" event was titled "recovered".
 				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level}`, e.text);
 				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);
@@ -688,8 +696,10 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 					// Roadmap 0.5: alerts are counted in the recurring-alert ledger in the same commit; a repeat is still written
 					// to the feed (marked, so triage leaves it), and a doubled rate adds one alert that triage takes. The texts
 					// went through feedText above; scope, subject and pattern are only hashed (the stored pattern is cleaned there).
-					const ledger = await tx.doc(Ledger);
-					for (const item of ledgerFeedItems(ledger, task.input.duty, events, Date.parse(at), at)) f.items.push(item);
+					// Fail open (ruling 3): a ledger that cannot be read, or any error in the ledger step, gives the plain items.
+					let ledger: LedgerDoc | undefined;
+					try { ledger = await tx.doc(Ledger); } catch (e: any) { ledger = undefined; log(`ledger: cannot read its document: ${String(e?.message ?? e).slice(0, 160)}`); }
+					for (const item of ledgerItemsOrPlain(ledger, task.input.duty, events, Date.parse(at), at, log)) f.items.push(item);
 					if (f.items.length > FEED_MAX) f.items.splice(0, f.items.length - FEED_MAX);
 					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: feedText(res.summary), next: new Date(next).toISOString() };
 					return { status: "sleeping", until: next, checkpoint: { phase: "run", state: res.state, erroring } };
