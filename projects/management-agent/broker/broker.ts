@@ -43,6 +43,7 @@ import { sbxSelftest } from "./sbx-selftest.ts";
 import { createGuard, parseGwLog, type GwEvent } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
 import { hardwareSelftest } from "./hardware-selftest.ts";
+import { metricsSelftest } from "./metrics-selftest.ts";
 import { createPush, vmNamesForScrub } from "./push.ts";
 import { changesRow, createHardware, withinMs, type HwVm } from "./hardware.ts";
 import { createIlo } from "./ilo.ts";
@@ -3170,6 +3171,7 @@ async function selftest(): Promise<number> {
 		await guardSelftest(check);
 		// Phase 12: the hardware monitor's parsers and rules (hw-rules.ts) on fixtures.
 		await hardwareSelftest(check);
+		await metricsSelftest(check);
 		await autopilotSelftest(check);
 		// The plan store's own checks (plans-selftest.ts: key namespaces, containment at dispatch, input limits, passkey store).
 		await plansSelftest(check);
