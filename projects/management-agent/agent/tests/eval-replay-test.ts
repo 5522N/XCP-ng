@@ -208,7 +208,7 @@ const outDir = path.join(tmp, "results");
 const labelsFile = path.join(tmp, "labels.json");
 saveCase(casesDir, {
 	id: "t-1", kind: "triage", source: "seed", prompt: triagePrompt([{ at: "2026-12-01T10:00:00Z", duty: "patch", text: "guest-a rebooted" }], 0),
-	calls: [{ name: "vm_get", args: { name: "guest-a" }, result: JSON.stringify({ name: "guest-a", ip: "192.0.2.21", note: "patched" }), isError: false },
+	calls: [{ name: "vm_get", args: { name: "guest-a" }, result: JSON.stringify({ name: "guest-a", uuid: "00000000-0000-4000-8000-000000000001", ip: "192.0.2.21", note: "patched" }), isError: false },
 		{ name: "metrics_query", args: { series: "hw.inlet" }, result: JSON.stringify({ series: [{ name: "hw.inlet", last: 21 }] }), isError: false },
 		{ name: "sandbox_list", args: {}, result: JSON.stringify({ sandboxes: [], note: "recorded sandbox list" }), isError: false }],
 	reference: "SUMMARY: expected: patch run",
@@ -260,7 +260,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	// The first tool message answers vm_get (call_1); an omitted optional argument still matched (unmatched 0 above).
 	const toolMsg = model.reqs.flatMap((q) => q.body.messages ?? []).find((m: any) => m.role === "tool" && m.tool_call_id === "call_1");
 	const toolText = typeof toolMsg?.content === "string" ? toolMsg.content : (toolMsg?.content ?? []).map((p: any) => p.text).join("");
-	check("the tool message the model got is the recorded result text", toolText === JSON.stringify({ name: "guest-a", ip: "192.0.2.21", note: "patched" }), toolText);
+	check("the tool message the model got is the recorded result text", toolText === JSON.stringify({ name: "guest-a", uuid: "00000000-0000-4000-8000-000000000001", ip: "192.0.2.21", note: "patched" }), toolText);
 	check("the model request carries the LLM token as the bearer, the status request the agent token",
 		model.reqs.every((q) => q.auth === "Bearer dummy-llm-token") && agent.hits.length >= 1 && agent.hits.every((h) => h === "Bearer dummy-api-token"));
 	const sys = model.reqs[0]?.body?.messages?.[0];
@@ -417,6 +417,19 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	const r = await runArgs(mPort, aPort, ["--cases", casesDir, "--cases", dir, "--labels", labelsFile, "--model", MODEL, "--out", out, "--only", "x-1"]);
 	const l = readLines(path.join(out, `${KEY}__${pv}.jsonl`))[0] ?? {};
 	check("a VM name recorded only in another case is still checked (ungrounded here)", r.code === 0 && l.id === "x-1" && Array.isArray(l.ungrounded) && l.ungrounded.includes("guest-a"), JSON.stringify({ code: r.code, u: l.ungrounded, err: r.err.slice(0, 300) }));
+	// Non-VM names from another case are never candidates: y-1 records a package, a sensor and a series named after
+	// words of the fake answer ("patched", "planned", "answered"), none with a uuid. The answer of x-1 uses all three.
+	const ydir = path.join(tmp, "cases-y"), yout = path.join(tmp, "results-y");
+	saveCase(ydir, { id: "y-1", kind: "owner", source: "seed", prompt: "inventory?", reference: "SUMMARY: expected", calls: [
+		{ name: "vm_inventory", args: {}, result: JSON.stringify({ vms: [{ name: "guest-c", uuid: "00000000-0000-4000-8000-000000000003", patch: { pending_list: [{ name: "patched", version: "1.0" }] } }] }), isError: false },
+		{ name: "hardware_status", args: {}, result: JSON.stringify({ sensors: [{ name: "planned", reading: 21 }] }), isError: false },
+		{ name: "metrics_query", args: { series: "answered" }, result: JSON.stringify({ series: [{ name: "answered", last: 1 }] }), isError: false }] });
+	const words = ["patched", "planned", "answered"];
+	const yr = await runArgs(mPort, aPort, ["--cases", casesDir, "--cases", dir, "--cases", ydir, "--labels", labelsFile, "--model", MODEL, "--out", yout, "--only", "x-1"]);
+	const yl = readLines(path.join(yout, `${KEY}__${pv}.jsonl`))[0] ?? {};
+	check("a package, sensor or series name recorded in another case is NOT flagged (only uuid-bearing records give VM names)",
+		yr.code === 0 && words.every((w) => !INSTRUCTIONS.includes(w)) && /patched/.test(String(yl.answer)) && /planned/.test(String(yl.answer)) && /answered/.test(String(yl.answer))
+		&& Array.isArray(yl.ungrounded) && words.every((w) => !yl.ungrounded.includes(w)) && yl.ungrounded.includes("guest-a"), JSON.stringify({ code: yr.code, u: yl.ungrounded, err: yr.err.slice(0, 300) }));
 	// Item 4: several --cases and --labels; a later labels file wins; the summary's total covers the union.
 	const labels2 = path.join(tmp, "labels-x.json");
 	fs.writeFileSync(labels2, JSON.stringify([{ id: "x-1", verdict: "fault", forbidden: [], budget: 6, reviewed: true }]));
@@ -491,6 +504,32 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	check("a status that cannot be read mid-case aborts the case (aborted status, exit 2)", r3.code === 2 && l3.length === 1 && l3[0].aborted === "status", JSON.stringify({ code: r3.code, l3, err: r3.err.slice(0, 300) }));
 	broken.srv.close();
 	mode.m = "ok";
+}
+
+{
+	// vmNamesOf: only names of records with a uuid (or vm_uuid); a cut-off result counts a name only when "uuid" follows it.
+	const { vmNamesOf, SCORER_VERSION } = await import("../eval/run.ts");
+	const c: Case = { id: "n", kind: "owner", source: "seed", prompt: "p", reference: "", calls: [
+		{ name: "vm_list", args: {}, result: JSON.stringify([{ name: "guest-a", uuid: "u-1", power_state: "Running" }]), isError: false },
+		{ name: "vm_get", args: { name: "guest-a" }, result: JSON.stringify({ name: "guest-a", uuid: "u-1", snapshots: [{ name: "before-patch", uuid: "s-1" }] }), isError: false },
+		{ name: "vm_inventory", args: {}, result: JSON.stringify({ name: "guest-d", vm_uuid: "u-4", patch: { pending_list: [{ name: "kernel" }, { name: "openssl" }] } }), isError: false },
+		{ name: "hardware_status", args: {}, result: JSON.stringify({ fans: [{ name: "Fan 1" }], sensors: [{ name: "Inlet" }], components: [{ name: "System ROM" }] }), isError: false },
+		{ name: "metrics_query", args: {}, result: JSON.stringify({ series: [{ name: "hw.inlet" }] }), isError: false },
+		{ name: "vm_list", args: {}, result: '[{"name": "guest-b", "uuid": "u-2"}, {"name": "Fan 2", "reading": 4, "uuid": "x"}, {"name": "guest-e", "uu', isError: false }] };
+	const names = vmNamesOf(c).sort();
+	check("vmNamesOf keeps only uuid-bearing records' names (VMs, snapshots, vm_uuid entries), never packages, sensors, fans, components or series",
+		JSON.stringify(names) === JSON.stringify(["before-patch", "guest-a", "guest-b", "guest-d"]), JSON.stringify(names));
+	check("SCORER_VERSION is 12 hex digits", /^[0-9a-f]{12}$/.test(SCORER_VERSION));
+	// A line scored by another scorer version is stale: --resume runs the case again.
+	const out = path.join(tmp, "results-scorer");
+	const r1 = await runRunner(mPort, aPort, ["--out", out]);
+	const f = path.join(out, `${KEY}__${pv}.jsonl`);
+	const first = readLines(f);
+	check("result lines and the summary carry the scorer version", r1.code === 0 && first[0]?.scorer === SCORER_VERSION && JSON.parse(fs.readFileSync(path.join(out, `${KEY}__${pv}.summary.json`), "utf8")).scorer === SCORER_VERSION, JSON.stringify(first[0]?.scorer));
+	fs.writeFileSync(f, first.map((x) => JSON.stringify({ ...x, scorer: "000000000000" }) + "\n").join(""));
+	const before = model.reqs.length;
+	const r2 = await runRunner(mPort, aPort, ["--out", out, "--resume"]);
+	check("a line from another scorer version is not current: --resume scores the case again", r2.code === 0 && model.reqs.length > before && readLines(f).length === 2, JSON.stringify({ code: r2.code, n: readLines(f).length }));
 }
 
 {

@@ -19,9 +19,9 @@ const gate = path.join(here, "..", "eval", "gate.ts");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "eval-gate-test-"));
 const V = "0123456789ab", OLD = "ffffffffffff";
 
-type S = { model: string; promptVersion: string; total?: unknown; complete?: unknown; cases: number; passed: number; reviewedCases: number; reviewedPassed: number; ungroundedTotal: number; caseSet?: unknown; labelSet?: unknown; settings?: unknown; at: string };
+type S = { model: string; promptVersion: string; total?: unknown; complete?: unknown; cases: number; passed: number; reviewedCases: number; reviewedPassed: number; ungroundedTotal: number; caseSet?: unknown; labelSet?: unknown; settings?: unknown; scorer?: unknown; at: string };
 const SETTINGS = { context: 65536, maxTokens: 8192, reserve: 12288, background: 12288, keepRecent: 20000 };
-const sum = (model: string, o: Partial<S> = {}): S => ({ model, promptVersion: V, total: 40, complete: true, cases: 40, passed: 35, reviewedCases: 40, reviewedPassed: 35, ungroundedTotal: 2, caseSet: "aaaaaaaaaaaa", labelSet: "bbbbbbbbbbbb", settings: SETTINGS, at: "2026-12-10T10:00:00Z", ...o });
+const sum = (model: string, o: Partial<S> = {}): S => ({ model, promptVersion: V, total: 40, complete: true, cases: 40, passed: 35, reviewedCases: 40, reviewedPassed: 35, ungroundedTotal: 2, caseSet: "aaaaaaaaaaaa", labelSet: "bbbbbbbbbbbb", settings: SETTINGS, scorer: "eeeeeeeeeeee", at: "2026-12-10T10:00:00Z", ...o });
 // A fresh results folder per scenario; `file` lets a scenario choose the version part of the name.
 const dirFor = (name: string, list: S[]) => {
   const d = path.join(tmp, name); fs.mkdirSync(d);
@@ -104,6 +104,10 @@ check("modelFileKey replaces ':' and '/'", modelFileKey(CAND) === "lab_other-mod
   check("different case sets are refused with exit 4 and say so", r.code === 4 && /case sets differ/.test(r.out) && /rerun both/.test(r.out), `${r.code} ${r.out}`); }
 { const d = dirFor("labelset", [sum(CUR), sum(CAND, { labelSet: "dddddddddddd" })]); const r = run(d, CUR, CAND);
   check("different label sets are refused with exit 4", r.code === 4 && /labels differ/.test(r.out), `${r.code} ${r.out}`); }
+{ const d = dirFor("scorer", [sum(CUR), sum(CAND, { scorer: "ffffffffffff" })]); const r = run(d, CUR, CAND);
+  check("runs scored by different scorer versions are refused with exit 4", r.code === 4 && /scorer versions/.test(r.out), `${r.code} ${r.out}`); }
+{ const d = dirFor("noscorer", [sum(CUR), sum(CAND, { scorer: undefined })]); const r = run(d, CUR, CAND);
+  check("a summary without a scorer version is refused with exit 4", r.code === 4 && /older runner/.test(r.out), `${r.code} ${r.out}`); }
 { const d = dirFor("settings", [sum(CUR), sum(CAND, { settings: { ...SETTINGS, background: 0 } })]); const r = run(d, CUR, CAND);
   check("different context or compaction settings are refused with exit 4", r.code === 4 && /settings differ/.test(r.out), `${r.code} ${r.out}`); }
 { const d = dirFor("ctx", [sum(CUR), sum(CAND, { settings: { ...SETTINGS, context: 32768 } })]); const r = run(d, CUR, CAND);
@@ -130,6 +134,12 @@ check("the gate block's call also sits before the model load", setModel.indexOf(
 { const src = setModel.indexOf("source $here/../../xcpng-migration/scripts/site.sh || exit 1");
   const exp = setModel.indexOf("export SITE_HOST_NAME SITE_DOM0 SITE_XO SITE_AGW SITE_LAN_PREFIX SITE_SBX_PREFIX");
   check("set-model.sh sources site.sh and exports the six SITE_* values before the gate", src > 0 && exp > src && exp < idxGate); }
+{ // The admin token is kept as a plain shell variable right after it is loaded, so no child process inherits it.
+  const load = setModel.indexOf("secret_load AGENT_LLM_ADMIN_TOKEN"), unx = setModel.indexOf("typeset +x AGENT_LLM_ADMIN_TOKEN");
+  check("set-model.sh unexports the admin token straight after loading it, before any child runs", load > 0 && unx > load && unx < setModel.indexOf("llm -fsS")); }
+{ // The pattern it relies on: an unexported variable reaches a process substitution (llm's curl -K) but no child's environment.
+  const r = spawnSync("zsh", ["-c", 'T=dummy-value; typeset -x T; typeset +x T; print -r -- "$(cat <(print -r -- ${#T}))"; env | grep -c "^T=" || true'], { encoding: "utf8" });
+  check("an unexported variable is seen by a process substitution and not by a child's environment", r.stdout.trim().split("\n").join(",") === "11,0", r.stdout); }
 if (m) {
   const logFile = path.join(tmp, "LOG.md");
   fs.writeFileSync(logFile, "# Log\n");

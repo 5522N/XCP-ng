@@ -8,7 +8,7 @@
 //
 // Input is the runner's summary files: <dir>/<modelFileKey(model)>__<promptVersion>.summary.json, each
 //   { model, promptVersion, total, complete, cases, passed, reviewedCases, reviewedPassed, ungroundedTotal, caseSet,
-//     labelSet, settings: { context, maxTokens, reserve, background, keepRecent }, at, ... }.
+//     labelSet, settings: { context, maxTokens, reserve, background, keepRecent }, scorer, at, ... }.
 // Rules:
 //  - Only REVIEWED cases count (reviewedPassed / reviewedCases): the reference answers were wrong more than once,
 //    so an unreviewed label never gates a model change. A summary with no reviewed case is no evidence (exit 4).
@@ -18,8 +18,8 @@
 //    stray or hand-copied file is judged by what it says; among several for one model the newest `at` wins, and is
 //    THEN checked: a newer incomplete run is never masked by an older complete one.
 //  - Only a COMPLETE run counts (complete === true and a whole-number total): an --only or --max run is no evidence.
-//  - Both runs must cover the same cases (caseSet: ids and case contents), under the same labels (labelSet) and the
-//    same context and compaction settings; otherwise the scores are not comparable (exit 4, "rerun both").
+//  - Both runs must cover the same cases (caseSet: ids and case contents), under the same labels (labelSet), the same
+//    scorer version (scorer: score.ts and replay.ts) and the same context and compaction settings; otherwise the scores are not comparable (exit 4, "rerun both").
 //  - Scores compare as ratios (cross-multiplied, so no rounding), because the two runs may have reviewed a
 //    different number of cases. Ungrounded claims compare as totals, as the runner reports them.
 //  - A candidate equal to the current model (a context-only change through set-model.sh) is compared with itself:
@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url";
 
 /** The run settings that change behaviour besides the model and prompts: context window, longest reply, compaction. */
 export type RunSettings = { context: number; maxTokens: number; reserve: number; background: number; keepRecent: number };
-export type Summary = { model: string; promptVersion: string; total: number; complete: boolean; cases: number; passed: number; reviewedCases: number; reviewedPassed: number; ungroundedTotal: number; caseSet: string; labelSet: string; settings: RunSettings; at: string };
+export type Summary = { model: string; promptVersion: string; total: number; complete: boolean; cases: number; passed: number; reviewedCases: number; reviewedPassed: number; ungroundedTotal: number; caseSet: string; labelSet: string; settings: RunSettings; scorer: string; at: string };
 export type Verdict = { code: 0 | 3 | 4; line: string };
 
 /** File-name part for a model id: every character outside [A-Za-z0-9._-] becomes "_" ("qwen3.8:27b" -> "qwen3.8_27b"). */
@@ -78,12 +78,14 @@ export function decide(dir: string, current: string, candidate: string, version:
   // Only a complete run is evidence: every case of the run's case set scored (an --only or --max run is not).
   for (const [m, s] of [[candidate, cand], [current, cur]] as const) {
     if (s.complete !== true || !isCount(s.total) || !isCount(s.cases) || s.cases !== s.total) return missing(m, " (incomplete run)");
-    if (typeof s.caseSet !== "string" || !s.caseSet || typeof s.labelSet !== "string" || !s.labelSet || settingsKey(s.settings) === "")
-      return missing(m, " (summary from an older runner: no case set or settings)");
+    if (typeof s.caseSet !== "string" || !s.caseSet || typeof s.labelSet !== "string" || !s.labelSet || settingsKey(s.settings) === ""
+      || typeof s.scorer !== "string" || !s.scorer)
+      return missing(m, " (summary from an older runner: no case set, scorer or settings)");
   }
   // Comparable only over the same cases, labels and settings.
   if (cand.caseSet !== cur.caseSet) return { code: 4, line: `case sets differ between ${candidate} and ${current} (${cand.caseSet} against ${cur.caseSet}): rerun both on the same cases` };
   if (cand.labelSet !== cur.labelSet) return { code: 4, line: `labels differ between the two runs (${cand.labelSet} against ${cur.labelSet}): rerun both with the current labels` };
+  if (cand.scorer !== cur.scorer) return { code: 4, line: `the runs were scored by different scorer versions (${cand.scorer} against ${cur.scorer}): rerun both with --resume` };
   if (!sameSettings(cand.settings, cur.settings)) return { code: 4, line: `context or compaction settings differ between the two runs (${settingsKey(cand.settings)} against ${settingsKey(cur.settings)}): rerun both with the same model.conf values` };
   // Nothing reviewed means nothing the gate may rely on.
   if (cand.reviewedCases === 0) return missing(candidate, " (no reviewed case)");

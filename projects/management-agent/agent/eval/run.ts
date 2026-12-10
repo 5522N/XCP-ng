@@ -27,7 +27,7 @@
 // Each line carries what it was scored under: caseHash (the case's content), labelHash (the label used), settings
 // (context, longest reply, compaction) and prompt ("rendered": a triage case re-rendered through today's triagePrompt;
 // "recorded": the recorded text, for owner cases and triage prompts that do not parse). A line counts as CURRENT only
-// when model, prompt version, caseHash, labelHash and settings all match today's; --resume skips only cases with a
+// when model, prompt version, caseHash, labelHash, settings and the scorer version (SCORER_VERSION) all match today's; --resume skips only cases with a
 // current line, and the summary counts only current lines (the last one per id). So a corrected label or case, or a
 // changed model.conf, makes the affected cases run again instead of keeping a stale score.
 // Without --resume, the lines of the cases about to run (after --only and --max) are dropped for this model and prompt
@@ -81,6 +81,11 @@ const say = (m: string) => process.stderr.write(m.replace(/[\u0000-\u001f\u007f-
 
 const sha = (s: string) => createHash("sha256").update(s).digest("hex");
 
+/** The scorer version: 12 hex digits over the source of score.ts and replay.ts (what decides a line's score and what
+ *  the model was served). A change to either makes every earlier line stale for --resume and the summary, so a run
+ *  never mixes scores from two scorer versions; the summary carries it and the gate compares it like the settings. */
+export const SCORER_VERSION = sha(["./score.ts", "./replay.ts"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8")).join("\0")).slice(0, 12);
+
 /** The hash of a case's content (what it asks and what replay serves). Any edit to the case gives a new hash. */
 export function caseHash(c: Case): string { return sha(JSON.stringify(c)).slice(0, 16); }
 
@@ -95,15 +100,24 @@ export function setHash(hashes: Map<string, string>): string {
 	return sha([...hashes].map(([id, h]) => `${id}\t${h}`).sort().join("\n")).slice(0, 12);
 }
 
-/** Every string value of a `name` or `name_label` field in the case's recorded results (parsed as JSON when possible,
- *  otherwise found by pattern, since a result cut at 20,000 characters may no longer parse). For the scorer. */
+/** The VM names in the case's recorded results, for the scorer's ungrounded-name check (which fails a case, so only
+ *  real VM names may be candidates). A `name` or `name_label` counts only when the SAME record also carries a string
+ *  `uuid` or `vm_uuid`: vm_list's entries and vm_get's snapshots do (broker.ts), while sensors, fans, firmware
+ *  components, metric series and inventory package names (`patch.pending_list[].name`) do not. Templates and networks
+ *  carry uuids too; they are site names, so that is acceptable.
+ *  A result that no longer parses (cut at 20,000 characters) is searched by pattern, and a name counts only when a
+ *  `"uuid"` or `"vm_uuid"` key follows it directly (`"name": "...", "uuid"`). That depends on the broker's key order
+ *  (name, then uuid, in vm_list and snapshots); it can only miss names (never flag a sensor), so it errs towards not
+ *  flagging. */
 export function vmNamesOf(c: Case): string[] {
 	const out = new Set<string>();
 	const walk = (v: unknown) => {
 		if (Array.isArray(v)) { v.forEach(walk); return; }
 		if (v && typeof v === "object") {
-			for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
-				if ((k === "name" || k === "name_label") && typeof x === "string" && x) out.add(x);
+			const o = v as Record<string, unknown>;
+			const vmRecord = typeof o.uuid === "string" || typeof o.vm_uuid === "string";
+			for (const [k, x] of Object.entries(o)) {
+				if ((k === "name" || k === "name_label") && typeof x === "string") { if (vmRecord && x) out.add(x); }
 				else walk(x);
 			}
 		}
@@ -111,7 +125,7 @@ export function vmNamesOf(c: Case): string[] {
 	for (const call of c.calls) {
 		try { walk(JSON.parse(call.result)); }
 		catch {
-			for (const m of call.result.matchAll(/"(?:name|name_label)"\s*:\s*"((?:[^"\\]|\\.)*)"/g)) {
+			for (const m of call.result.matchAll(/"(?:name|name_label)"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"(?:uuid|vm_uuid)"/g)) {
 				try { const s = JSON.parse(`"${m[1]}"`); if (s) out.add(s); } catch { /* not a JSON string: skipped */ }
 			}
 		}
@@ -189,11 +203,11 @@ function readResults(file: string): any[] {
 /** What makes a result line count today: the ONE predicate both --resume and the summary use, so the two never drift.
  *  A line counts when it was scored (no `aborted`, a boolean `pass`) for this model and prompt version, against the
  *  case and label as they are now, under the settings of this run. */
-type Today = { model: string; pv: string; caseHashes: Map<string, string>; labelHashes: Map<string, string>; settings: string };
+type Today = { model: string; pv: string; caseHashes: Map<string, string>; labelHashes: Map<string, string>; settings: string; scorer: string };
 function isCurrent(l: any, t: Today): boolean {
 	return !!l && typeof l.id === "string" && l.model === t.model && l.promptVersion === t.pv && l.aborted === undefined
 		&& typeof l.pass === "boolean" && l.caseHash === t.caseHashes.get(l.id) && l.labelHash === t.labelHashes.get(l.id)
-		&& settingsKey(l.settings) === t.settings;
+		&& settingsKey(l.settings) === t.settings && l.scorer === t.scorer;
 }
 
 /** The busy wait gave up: the agent stayed busy longer than the limit (a submission stuck in `placed` would otherwise
@@ -357,7 +371,7 @@ async function main(): Promise<number> {
 	const pv = promptVersion();
 	const labelOf = (c: Case): Label => labels.get(c.id) ?? defaultLabel(c);
 	const today: Today = {
-		model: a.model, pv, settings: settingsKey(settings),
+		model: a.model, pv, settings: settingsKey(settings), scorer: SCORER_VERSION,
 		caseHashes: new Map(all.map((c) => [c.id, caseHash(c)])),
 		labelHashes: new Map(all.map((c) => [c.id, labelHash(labelOf(c))])),
 	};
@@ -409,7 +423,7 @@ async function main(): Promise<number> {
 		const r = await runCase(c, p.text, defs, a.model, models, compaction, limitMs, w);
 		const label = labelOf(c);
 		const stamp = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, at: new Date().toISOString(), ms: Date.now() - t0,
-			caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings, prompt: p.how };
+			caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings, scorer: SCORER_VERSION, prompt: p.how };
 		if (r.outcome.kind === "infra") { infra += 1; say(`eval: ${c.id}: not scored, model run failed: ${r.outcome.why}`); continue; }
 		if (r.outcome.kind === "aborted") {
 			// Left unscored: the line says why, never counts (isCurrent), and --resume runs the case again.
@@ -436,7 +450,7 @@ async function main(): Promise<number> {
 }
 
 /** The summary from the whole results file: the last CURRENT line per case id (isCurrent: this model, prompt version,
- *  case, label and settings), only ids of the loaded case set (`ids`). `total` = the size of that set; `complete` =
+ *  case, label, settings and scorer version), only ids of the loaded case set (`ids`). `total` = the size of that set; `complete` =
  *  every case of it has a current line. A run with --only or --max that leaves cases unscored, or one whose earlier
  *  lines went stale (a corrected label), is complete:false, and the gate refuses any summary whose complete is not
  *  true. caseSet and labelSet identify the case contents and labels; the gate compares two runs only when both match. */
@@ -449,7 +463,7 @@ function writeSummary(t: Today, resFile: string, sumFile: string, labels: Map<st
 	const sum = { model: t.model, promptVersion: t.pv, total: want.size, complete: rows.length === want.size, cases: rows.length, passed: rows.filter((l) => l.pass === true).length,
 		reviewedCases: reviewed.length, reviewedPassed: reviewed.filter((l) => l.pass === true).length,
 		ungroundedTotal: rows.reduce((n, l) => n + (Array.isArray(l.ungrounded) ? l.ungrounded.length : 0), 0),
-		caseSet: setHash(t.caseHashes), labelSet: setHash(t.labelHashes), settings,
+		caseSet: setHash(t.caseHashes), labelSet: setHash(t.labelHashes), settings, scorer: t.scorer,
 		// Triage prompts re-rendered through today's triagePrompt, and those kept as recorded (they did not parse).
 		triageRendered: rows.filter((l) => l.kind === "triage" && l.prompt === "rendered").length,
 		triageRecorded: rows.filter((l) => l.kind === "triage" && l.prompt !== "rendered").length,

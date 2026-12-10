@@ -33,6 +33,11 @@ source $here/../../xcpng-migration/scripts/site.sh || exit 1
 export SITE_HOST_NAME SITE_DOM0 SITE_XO SITE_AGW SITE_LAN_PREFIX SITE_SBX_PREFIX
 source $here/../../xcpng-migration/scripts/secrets.sh
 secret_load AGENT_LLM_ADMIN_TOKEN || { print -u2 "set-model: no AGENT_LLM_ADMIN_TOKEN in the Keychain (broker/make-token.sh AGENT_LLM_ADMIN_TOKEN)"; exit 1; }
+# secret_load exports what it loads; no child process needs the admin token in its environment (cli.ts, the python
+# helpers, log-append.py, model.sh's subshells, node), so keep it a plain shell variable. llm() still reads it: the
+# process substitution below is a subshell, which sees unexported variables, and curl gets it only through -K.
+# The eval gate's `env -u` stays as defence in depth.
+typeset +x AGENT_LLM_ADMIN_TOKEN
 llm() { curl -K <(print -r -- "header = \"Authorization: Bearer $AGENT_LLM_ADMIN_TOKEN\"") "$@"; }
 conf=$here/model.conf
 # The model the RUNNING agent reports (its status route needs the API token, so ask through cli.ts, which
