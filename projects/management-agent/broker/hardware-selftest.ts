@@ -13,7 +13,7 @@ import { createIlo, IloError } from "./ilo.ts";
 import { createDecipheriv, createHmac } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { createPush, e2eEncrypt, pushText, vmNamesForScrub } from "./push.ts";
-import { trendFindings } from "./trend-rules.ts";
+import { trendFindings, type TrendState } from "./trend-rules.ts";
 import { changesRow, createHardware, withinMs, type HardwareDeps } from "./hardware.ts";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "hardware");
@@ -1330,14 +1330,15 @@ async function hardwareLoopSelftest(check: Check) {
 			const got = (n: string) => e.metrics!.samples.filter((x) => x.series === n && x.at === at1).map((x) => x.value);
 			// thermal-normal: inlet 23, CPUs 40/40, PCI 4 slot sensor 45, PCI zones 24..26, fans 41/0/41; dom0-ok's ssacli says the controller's own temperature.
 			const ctrlFresh = parseDom0(e.dom0).ctrl?.tempC; // 47, apart from the slot sensor's 45
-			check("metrics wiring: a hardware tick fixture adds hw.inlet/cpu1/cpu2/ctrl/pcizone.max/fan.N",
+			check("metrics wiring: a hardware tick fixture adds hw.inlet/cpu1/cpu2/ctrl/ctrl.slot/pcizone.max/fan.N",
 				got("hw.inlet")[0] === 23 && got("hw.cpu1")[0] === 40 && got("hw.cpu2")[0] === 40 && got("hw.pcizone.max")[0] === 26
-				&& got("hw.fan.1")[0] === 41 && got("hw.fan.2")[0] === 0 && got("hw.fan.3")[0] === 41 && got("hw.ctrl").length === 1 && got("hw.ctrl")[0] === 47 && ctrlFresh === 47,
+				&& got("hw.fan.1")[0] === 41 && got("hw.fan.2")[0] === 0 && got("hw.fan.3")[0] === 41 && got("hw.ctrl").length === 1 && got("hw.ctrl")[0] === 47 && got("hw.ctrl.slot")[0] === 45 && ctrlFresh === 47,
 				JSON.stringify(e.metrics!.samples.filter((x) => x.at === at1)));
-			// The ssacli reading counted once: on the next tick hw.ctrl comes from the slot sensor (set apart from ssacli's value).
+			// The ssacli reading counted once: on the next tick only hw.ctrl.slot is written (set apart from ssacli's value).
 			setSlot(e, 51); await step(e, h);
-			const ctrl2 = e.metrics!.samples.filter((x) => x.series === "hw.ctrl" && x.at === e.t).map((x) => x.value);
-			check("metrics wiring: hw.ctrl is ssacli's FRESH temperature, otherwise the slot sensor, never both", ctrlFresh !== 51 && JSON.stringify(ctrl2) === "[51]", `${ctrlFresh} / ${JSON.stringify(ctrl2)}`);
+			const ctrl2 = e.metrics!.samples.filter((x) => x.series === "hw.ctrl.slot" && x.at === e.t).map((x) => x.value);
+			const ctrl2s = e.metrics!.samples.filter((x) => x.series === "hw.ctrl" && x.at === e.t).length;
+			check("metrics wiring: hw.ctrl is ssacli's FRESH temperature only, hw.ctrl.slot the slot sensor every tick (two sources, two series)", ctrlFresh !== 51 && JSON.stringify(ctrl2) === "[51]" && ctrl2s === 0, `${ctrlFresh} / ${JSON.stringify(ctrl2)} / ${ctrl2s}`);
 			const watts = e.metrics!.samples.filter((x) => x.series === "hw.psu.watts");
 			check("metrics wiring: parsePower's document keeps PowerConsumedWatts as hw.psu.watts (once per Power read; 0 is no reading)",
 				watts.length === 1 && watts[0].value === 142 && powerWatts(json("power.json")) === null && powerWatts(json("power-metered.json")) === 142, JSON.stringify(watts));
@@ -1417,19 +1418,45 @@ async function hardwareLoopSelftest(check: Check) {
 				inl.length === 1 && inl[0].key === "trend:inlet" && inl[0].level === "watch" && inl[0].text === "inlet +6 C in 12 min", JSON.stringify(inl));
 			check("trend: a trailing null (silent sensor now) gives nothing", trendFindings({ ctrl: [[T - 5 * MIN_, 40], [T, null]], inlet: [] }, T).length === 0);
 
+			// Fix round 1: two sources never mix, and hysteresis. Mixed fixture: ssacli 60 C every 10th tick (hw.ctrl, not read by
+			// the rule), slot sensor 45 C every tick (hw.ctrl.slot): the rule sees 45 flat and raises nothing.
+			{
+				const slotFlat = ser(Array(31).fill(45), 30_000);
+				check("trend: mixed sources (ssacli 60 C every 10th tick, slot sensor 45 C) raise no trend:ctrl", trendFindings({ ctrl: slotFlat, inlet: [] }, T, {}).length === 0);
+				const real = trendFindings({ ctrl: ser([48, 50, 52, 54, 56, 57, 58, 59], MIN_), inlet: [] }, T, {});
+				check("trend: a real slot rise of 48 to 59 C raises trend:ctrl", real.length === 1 && real[0].key === "trend:ctrl", JSON.stringify(real));
+				// Hovering between 9 and 11 C for 20 minutes, a tick every 30 s: one Watch item (always present, raised once).
+				const st: TrendState = {}; let raised = 0, present = 0, ticks = 0;
+				for (let k = 0; k <= 40; k++) {
+					const now = T + k * 30_000, wob = 9 + (k % 5) * 0.5; // 9 .. 11
+					const pts: [number, number | null][] = [[now - 10 * MIN_, 40], [now - 5 * MIN_, 40], [now, 40 + wob]];
+					const had = !!st["trend:ctrl"]; const f = trendFindings({ ctrl: pts, inlet: [] }, now, st);
+					if (k >= 1) { ticks++; if (f.length) present++; }
+					if (!had && f.length) raised++;
+				}
+				check("trend: a rise hovering between 9 and 11 C for 20 min gives the finding once, standing", raised === 1 && present === ticks, JSON.stringify({ raised, present, ticks }));
+				// Then a drop below 7 C: held for 5 min, cleared after.
+				let t0 = T + 40 * 30_000, held = true, gone = false;
+				for (let k = 1; k <= 12; k++) {
+					const now = t0 + k * 30_000, f = trendFindings({ ctrl: [[now - 10 * MIN_, 40], [now - 5 * MIN_, 40], [now, 45]], inlet: [] }, now, st);
+					if (k < 10 && !f.length) held = false; // 4.5 min in: still held
+					if (k >= 11 && !f.length) gone = true; // 5.5 min in: cleared
+				}
+				check("trend: after a drop below 7 C for 5 minutes the finding clears (and is held until then)", held && gone && !st["trend:ctrl"], JSON.stringify({ held, gone }));
+			}
 			// Wired into the tick: a history with a 11 C rise appears in the status findings, as watch, with no push; the store
 			// is asked for the two raw series only, 15 minutes back, at most 60 points.
 			const e = newEnv(); e.metrics = { samples: [], marks: [], throws: false }; const h = mk(e);
 			await h.slowTick(); await h.settle(); await step(e, h);
 			const tick = e.t + 30_000;
-			e.metrics.hist = { "hw.ctrl": ser([48, 55, 59], 4 * MIN_, tick - 30_000), "hw.inlet": ser([22, 22, 23], 4 * MIN_, tick - 30_000) };
+			e.metrics.hist = { "hw.ctrl.slot": ser([48, 55, 59], 4 * MIN_, tick - 30_000), "hw.inlet": ser([22, 22, 23], 4 * MIN_, tick - 30_000) };
 			const before = e.pushes.length; await step(e, h);
 			const f = (h.status() as any).findings.filter((x: any) => x.key.startsWith("trend:"));
 			const q = e.metrics.queries![e.metrics.queries!.length - 1];
 			check("trend: findings are watch only and never pushed (the sender records nothing for them)",
 				f.length === 1 && f[0].key === "trend:ctrl" && f[0].level === "watch" && /^controller \+11 C in 8 min$/.test(f[0].text) && e.pushes.length === before, JSON.stringify({ f, pushes: e.pushes.slice(before) }));
-			check("trend: the tick asks the store for hw.ctrl and hw.inlet only, 15 min raw, at most 60 points",
-				JSON.stringify(q.series) === JSON.stringify(["hw.ctrl", "hw.inlet"]) && q.to - q.from === 15 * MIN_ && q.maxPoints === 60, JSON.stringify(q));
+			check("trend: the tick asks the store for hw.ctrl.slot and hw.inlet only, 15 min raw, at most 60 points",
+				JSON.stringify(q.series) === JSON.stringify(["hw.ctrl.slot", "hw.inlet"]) && q.to - q.from === 15 * MIN_ && q.maxPoints === 60, JSON.stringify(q));
 			// Skipped quietly: store not ok, no store, a store without query, a throwing query.
 			const n = newEnv(); n.metrics = { samples: [], marks: [], throws: false, healthy: false, hist: e.metrics.hist }; const hn = mk(n);
 			await hn.slowTick(); await hn.settle(); await step(n, hn, 2);
@@ -1438,7 +1465,7 @@ async function hardwareLoopSelftest(check: Check) {
 			check("trend: no store at all gives no trend finding", !(hz.status() as any).findings.some((x: any) => x.key.startsWith("trend:")));
 			const w = newEnv(); w.metrics = { samples: [], marks: [], throws: false, hist: e.metrics.hist }; const hw_ = mk(w);
 			await hw_.slowTick(); await hw_.settle(); await step(w, hw_);
-			const bad = (w.metrics as any); w.metrics.hist = { "hw.ctrl": null as any };
+			const bad = (w.metrics as any); w.metrics.hist = { "hw.ctrl.slot": null as any };
 			let threw = false; try { await step(w, hw_); } catch { threw = true; }
 			check("trend: a query that fails inside the store never stops the tick", !threw && (hw_.status() as any).last_complete_tick === new Date(w.t).toISOString() && bad === w.metrics);
 		}

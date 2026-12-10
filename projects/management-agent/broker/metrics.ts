@@ -27,8 +27,9 @@
 //
 // Series names (fixed; written by metrics-wire.ts, read by GET /v1/metrics):
 //   hw.inlet, hw.cpu1, hw.cpu2   iLO sensors "01-Inlet Ambient", "02-CPU 1", "03-CPU 2" (deg C), every 30 s
-//   hw.ctrl                      the RAID controller (deg C): ssacli's temperature on the tick after a fresh dom0 read,
-//                                otherwise the iLO sensor of its PCI slot; never both in one tick
+//   hw.ctrl                      the RAID controller (deg C) as ssacli reports it, only on the tick after a fresh dom0 read
+//   hw.ctrl.slot                 the iLO sensor of the controller's PCI slot (deg C), every 30 s (two sources, two series:
+//                                their offset differs; the trend rule reads this one)
 //   hw.pcizone.max               the highest "PCI n Zone" sensor (deg C)
 //   hw.fan.<n>                   fan n's speed (%), n = the digits of the fan's name ("Fan 2" -> hw.fan.2)
 //   hw.psu.watts                 consumed watts (Redfish Power, PowerControl[0].PowerConsumedWatts), once per 5-min read;

@@ -36,8 +36,9 @@ const finite = (x: unknown): x is number => typeof x === "number" && Number.isFi
 
 /**
  * The hw.* samples of one tick. A sensor that reads null (offline, or the thermal document unreadable: no sensors at all)
- * adds nothing, so a gap stays a gap. hw.ctrl takes the ssacli temperature when this tick carries a FRESH one (tempC is
- * non-null only on the first tick after a dom0 read), otherwise the iLO sensor of the controller's PCI slot; never both.
+ * adds nothing, so a gap stays a gap. hw.ctrl is the ssacli temperature, written only on a tick that carries a FRESH one (tempC is
+ * non-null only on the first tick after a dom0 read); hw.ctrl.slot is the iLO sensor of the controller's PCI slot, every
+ * tick. Two sources, two series: they differ in offset, so mixing them would read as a rise (trend rules use the slot).
  * watts is passed only on the first tick after a fresh Power read (the caller's job), so a 5-minute reading is stored once.
  */
 export function hwSamples(r: Pick<Readings, "sensors" | "fans" | "ctrl">, o: { at: number; ctrlSlot?: number | null; watts?: number | null }): Sample[] {
@@ -46,10 +47,8 @@ export function hwSamples(r: Pick<Readings, "sensors" | "fans" | "ctrl">, o: { a
 	const add = (series: string, v: unknown) => { if (finite(v)) out.push({ series, at, value: v }); };
 	for (const [name, series] of HW_SENSORS) add(series, r.sensors.find((s) => s.name === name)?.c);
 	if (r.ctrl && finite(r.ctrl.tempC)) add("hw.ctrl", r.ctrl.tempC);
-	else {
-		const slot = r.ctrl?.slot ?? o.ctrlSlot;
-		if (Number.isInteger(slot)) add("hw.ctrl", r.sensors.find((s) => new RegExp(`PCI ${slot}$`).test(s.name))?.c);
-	}
+	const slot = r.ctrl?.slot ?? o.ctrlSlot;
+	if (Number.isInteger(slot)) add("hw.ctrl.slot", r.sensors.find((s) => new RegExp(`PCI ${slot}$`).test(s.name))?.c);
 	const zones = r.sensors.filter((s) => PCI_ZONE_RE.test(s.name) && finite(s.c)).map((s) => s.c as number);
 	if (zones.length) add("hw.pcizone.max", Math.max(...zones));
 	for (const f of r.fans) {

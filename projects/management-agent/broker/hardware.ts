@@ -28,7 +28,7 @@ import {
 import type { createIlo } from "./ilo.ts";
 import type { Marker, MetricsQuery, MetricsResult, Sample } from "./metrics.ts";
 import { biosThermal, createSeen, hwSamples, seenChange } from "./metrics-wire.ts";
-import { TREND_WINDOW_MS, trendFindings } from "./trend-rules.ts";
+import { TREND_WINDOW_MS, trendFindings, type TrendState } from "./trend-rules.ts";
 
 /** One VM as the monitor sees it (from the broker's XO list). ip is the guest-reported address (null when none). */
 export type HwVm = { uuid: string; name: string; ip: string | null; running: boolean; tags: string[] };
@@ -630,17 +630,18 @@ export function createHardware(d: HardwareDeps) {
 		if (!d.metrics) return;
 		try { d.metrics.mark({ at: now(), kind, label }); } catch (e) { metricFail("mark", e); }
 	};
-	/** The two trend findings from the last 15 minutes of raw hw.ctrl / hw.inlet. The query is synchronous SQLite, so it
+	/** The two trend findings from the last 15 minutes of raw hw.ctrl.slot / hw.inlet. The query is synchronous SQLite, so it
 	 *  asks for exactly these two series (at most 60 points each). The tick's own reading is stored after this runs, so
 	 *  the latest point is the previous tick's (30 s old at most). Skipped quietly when the store is missing, off or not ok. */
+	const trendState: TrendState = {}; // the rules' hysteresis, in memory only (a restart starts clean)
 	function trendNow(t: number): Finding[] {
 		const m = d.metrics;
 		if (!m || typeof m.query !== "function" || (typeof m.ok === "function" && !m.ok())) return [];
 		try {
-			const res = m.query({ series: ["hw.ctrl", "hw.inlet"], from: t - TREND_WINDOW_MS, to: t, maxPoints: 60 });
+			const res = m.query({ series: ["hw.ctrl.slot", "hw.inlet"], from: t - TREND_WINDOW_MS, to: t, maxPoints: 60 });
 			if (res.error) return [];
 			const pick = (n: string) => { const s = res.series.find((x) => x.name === n); return s && s.step === "raw" ? s.points : []; };
-			return trendFindings({ ctrl: pick("hw.ctrl"), inlet: pick("hw.inlet") }, t);
+			return trendFindings({ ctrl: pick("hw.ctrl.slot"), inlet: pick("hw.inlet") }, t, trendState);
 		} catch (e) { metricFail("trend", e); return []; }
 	}
 	const seen = createSeen(join(d.stateDir, "metrics-seen.json"));
