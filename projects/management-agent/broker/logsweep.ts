@@ -89,7 +89,23 @@ export type SweepBand = (typeof SWEEP_BANDS)[number]["name"];
  *  agw- lines; every other VM keeps them (there they are news). Still a FIXED script: the broker picks one of the two by
  *  the VM's name, and nothing from the request reaches the guest. */
 const GW_DROP = ["IPv4: martian source ", "ll header: "].map((p) => ` -e '"_TRANSPORT":"kernel".*"MESSAGE":"${p}' -e '"MESSAGE":"${p}.*"_TRANSPORT":"kernel"'`).join("");
-/** The guest script for one VM: `gw` = agent-gw (also drops its martian lines). */
+/** Roadmap 0.5 (ruling R1, 2026-12-10): on agent-gw every sandbox login as the jump user makes sshd log one "Certificate does
+ *  not contain an authorized principal" error per other owner's cert-authority line, then "Accepted publickey for jump ...
+ *  ED25519-CERT" in the SAME sshd process. The agent classifies an error line as routine only when its pid has such an
+ *  Accepted record seconds later (agent/src/logsweep.ts lineRule). The Accepted lines are priority info, outside every band,
+ *  so agent-gw's script reads them once more, after the bands:
+ *    - only records written BY an sshd process (_COMM=sshd-session or sshd: the journal's trusted field, which a local user's
+ *      `logger -t sshd-session` cannot set), at priority info, in the same 65-minute window;
+ *    - only those whose MESSAGE starts "Accepted publickey for jump from " and that name an ED25519-CERT key;
+ *    - and it sends NO TEXT: one control line per login, SWEEP_ACCEPT|<pid>|<microseconds>, numbers only, at most
+ *      SWEEP_ACCEPT_MAX, newest first like the bands (awk stops there; the parser enforces it again). A quoted '"' cannot occur inside a JSON value, so
+ *      the "_PID" and "__REALTIME_TIMESTAMP" matches can only hit the real fields.
+ *  No status line: an Accepted read that fails or is cut only leaves error lines unpaired, which the agent reports as watch
+ *  (never routine), so a failure here can only make the sweep noisier, never quieter. */
+export const SWEEP_ACCEPT_MAX = 2000;
+export const ACCEPT_READ = `$j --since -65min -r -o json --no-pager --output-fields=MESSAGE,_PID -p 6..6 _COMM=sshd-session _COMM=sshd 2>/dev/null | grep -F '"MESSAGE":"Accepted publickey for jump from ' | grep -F ' ED25519-CERT ' | awk -v n=${SWEEP_ACCEPT_MAX} '{ p = ""; t = ""; if (match($0, /"_PID":"[0-9]+"/)) p = substr($0, RSTART + 8, RLENGTH - 9); if (match($0, /"__REALTIME_TIMESTAMP":"[0-9]+"/)) t = substr($0, RSTART + 24, RLENGTH - 25); if (p != "" && t != "") { if (++c > n) exit; print "SWEEP_ACCEPT|" p "|" t } }'
+`;
+/** The guest script for one VM: `gw` = agent-gw (also drops its martian lines, and reads its jump logins: ACCEPT_READ). */
 export function journalSweep(gw: boolean): string { return `j="journalctl"; [ "$(id -u)" = 0 ] || j="sudo -n journalctl"
 export LC_ALL=C
 exec 3>&1
@@ -97,13 +113,13 @@ nok() { if [ "$1" = drop ]; then grep -v '"_TRANSPORT":"kernel"'; else cat; fi; 
 band() {
 b=$1 k=$2; shift 2
 echo "SWEEP_BAND|$b"
-e=$( { { $j "$@" --since -65min -r -o json --no-pager --output-fields=PRIORITY,MESSAGE,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_TRANSPORT 2>&4 4>&-; echo "rc=$?" >&4; } | grep -v -e '"_TRANSPORT":"kernel".*"MESSAGE":"agw-' -e '"MESSAGE":"agw-.*"_TRANSPORT":"kernel"'${gw ? GW_DROP : ""} | nok "$k" | awk -v n=${SWEEP_BAND_LINES} -v m=${SWEEP_BAND_BYTES} -v b="$b" '{ s += length($0) + 1; if (NR > n || s > m) { print "SWEEP_CUT|" b; exit } print }' >&3; } 4>&1 )
+e=$( { { $j "$@" --since -65min -r -o json --no-pager --output-fields=PRIORITY,MESSAGE,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_TRANSPORT,_PID 2>&4 4>&-; echo "rc=$?" >&4; } | grep -v -e '"_TRANSPORT":"kernel".*"MESSAGE":"agw-' -e '"MESSAGE":"agw-.*"_TRANSPORT":"kernel"'${gw ? GW_DROP : ""} | nok "$k" | awk -v n=${SWEEP_BAND_LINES} -v m=${SWEEP_BAND_BYTES} -v b="$b" '{ s += length($0) + 1; if (NR > n || s > m) { print "SWEEP_CUT|" b; exit } print }' >&3; } 4>&1 )
 rc=$(printf '%s\\n' "$e" | sed -n 's/^rc=//p' | tail -n 1)
 err=$(printf '%s\\n' "$e" | grep -v '^rc=' | grep . | tail -n 1 | cut -c1-200)
 echo "SWEEP_RC|$b|\${rc:-?}|$err"
 }
 ${SWEEP_BANDS.map((x) => `band ${x.name} ${x.kernel} -p ${x.prio}${x.kernel === "only" ? " _TRANSPORT=kernel" : ""}`).join("\n")}
-`; }
+${gw ? ACCEPT_READ : ""}`; }
 /** WINDOWS (housekeeping, owner's decision 2026-12-03 "all four"; 2026-12-04): the System and Application event logs of
  *  a Windows guest, Critical, Error and Warning, for the last 65 minutes, in THE SAME WIRE FORMAT as the journal sweep,
  *  so parseJournal reads it unchanged. A fixed PowerShell script on stdin (powershell -Command -), no arguments reach
@@ -135,7 +151,8 @@ export const JOURNAL_SWEEP_GW = journalSweep(true);
 const CTL = /^SWEEP_(BAND|CUT|RC)\|([a-z]{1,16})(?:\|([^|]*)\|(.*))?$/;
 const CTL_MAX = 600;
 
-export type JournalLine = { t: string; prio: number; unit: string; msg: string };
+/** pid: the journal's trusted _PID (journald sets it from the sending process), when the record has one (roadmap 0.5). */
+export type JournalLine = { t: string; prio: number; unit: string; msg: string; pid?: number };
 
 /** On the sandbox gateway, the kernel's martian-source drops (and the "ll header" dump printed with each) are sandbox
  *  traffic that the guard already counts (guard.ts, rule G1): left to the guard, as the agw- lines are, so the sweep
@@ -175,7 +192,10 @@ function record(l: string): JournalLine | undefined {
 	// toISOString() throws RangeError: one such record from one guest failed the whole sweep for every guest (F04).
 	const when = new Date(Math.floor(us / 1000));
 	if (Number.isNaN(when.getTime())) return undefined;
+	// _PID: digits only, a positive safe integer; anything else is left out (the line then cannot be paired: roadmap 0.5).
+	const pidText = typeof o?._PID === "string" && /^\d{1,10}$/.test(o._PID) ? Number(o._PID) : NaN;
 	return {
+		...(Number.isSafeInteger(pidText) && pidText > 0 ? { pid: pidText } : {}),
 		t: when.toISOString(),
 		prio: Math.min(Math.max(prio, 0), 7),
 		unit: printable(String(journalText(o?._SYSTEMD_UNIT) ?? journalText(o?.SYSLOG_IDENTIFIER) ?? "")).slice(0, 80),
@@ -192,6 +212,8 @@ export type ParsedJournal = {
 	/** the bands with no status line: the output ended (or was cut off) before them */
 	unfinished: SweepBand[];
 	status: "ok" | "failed"; detail?: string;
+	/** agent-gw's jump logins (ACCEPT_READ): sshd process id and time, numbers only, at most SWEEP_ACCEPT_MAX */
+	accepted: { pid: number; t: string }[];
 };
 
 /** Parse the guest's banded `journalctl -o json` output (JOURNAL_SWEEP) into bounded records, in journal order (oldest
@@ -213,12 +235,29 @@ export function parseJournal(out: string): ParsedJournal {
 	 *  counted in `bad`; the band is marked cut, so the skip is reported. */
 	const OUTSIDE_MAX = 1000;
 	const skipToControl = (from: number) => { const i = out.indexOf("\nSWEEP_", from - 1); return i < 0 ? out.length : i + 1; };
+	/** Roadmap 0.5: SWEEP_ACCEPT|<pid>|<microseconds> lines OUTSIDE any band (agent-gw's ACCEPT_READ). Short, numbers only; at
+	 *  most SWEEP_ACCEPT_MAX are kept. Past the cap, once every band is closed, the rest of the output is not walked. */
+	const accepted: { pid: number; t: string }[] = [];
+	const ACCEPT = /^SWEEP_ACCEPT\|(\d{1,10})\|(\d{1,19})$/;
 	for (let pos = 0; pos < out.length && !protocol;) {
 		let end = out.indexOf("\n", pos);
 		if (end < 0) end = out.length;
 		const l = out.slice(pos, end);
 		pos = end + 1;
 		if (!l.trim()) continue;
+		if (!open && l.length <= 40 && l.startsWith("SWEEP_ACCEPT|")) {
+			// The cap is checked BEFORE anything is kept, wherever the lines come (a guest may print them before or between the
+			// bands): past it, the rest is skipped to the next band marker (or the end) with one native search.
+			if (accepted.length >= SWEEP_ACCEPT_MAX) {
+				if (bands.length === SWEEP_BANDS.length) break;
+				const i = out.indexOf("\nSWEEP_BAND|", pos - 1); pos = i < 0 ? out.length : i + 1; continue;
+			}
+			const a = ACCEPT.exec(l);
+			const pid = a ? Number(a[1]) : NaN, when = a ? new Date(Math.floor(Number(a[2]) / 1000)) : new Date(NaN);
+			if (a && Number.isSafeInteger(pid) && pid > 0 && !Number.isNaN(when.getTime())) accepted.push({ pid, t: when.toISOString() });
+			else { bad++; if (++outside >= OUTSIDE_MAX) pos = skipToControl(pos); }
+			continue;
+		}
 		const m = l.length <= CTL_MAX && l.startsWith("SWEEP_") ? CTL.exec(l) : null;
 		if (m) {
 			const [, kind, name, rc, err] = m;
@@ -252,12 +291,13 @@ export function parseJournal(out: string): ParsedJournal {
 	// Journal order across bands: each band reversed to oldest first, then a STABLE sort by time, so records of one band
 	// with the same millisecond keep their journal order (sweepRedactKeys pairs a key's lines in this order).
 	const lines = bands.flatMap((b) => b.lines.reverse()).sort((x, y) => (x.t < y.t ? -1 : x.t > y.t ? 1 : 0));
-	return { lines, bad, truncated: cut.length > 0 || unfinished.length > 0, cut, unfinished, status: detail ? "failed" : "ok", ...(detail ? { detail } : {}) };
+	return { lines, bad, truncated: cut.length > 0 || unfinished.length > 0, cut, unfinished, status: detail ? "failed" : "ok", ...(detail ? { detail } : {}), accepted };
 }
 
 /** A complete, well-formed guest output for the self-tests: the given records per band (as the guest sends them, newest
  *  first), every band closed with exit 0 unless `rc` or `cut` says otherwise. Exported for the agent's unit tests. */
-export function sweepWire(records: Partial<Record<SweepBand, string[]>>, opts: { rc?: Partial<Record<SweepBand, string>>; cut?: SweepBand[]; stopAfter?: SweepBand } = {}): string {
+/** `trailer`: raw lines after the bands (agent-gw's SWEEP_ACCEPT lines, roadmap 0.5). */
+export function sweepWire(records: Partial<Record<SweepBand, string[]>>, opts: { rc?: Partial<Record<SweepBand, string>>; cut?: SweepBand[]; stopAfter?: SweepBand; trailer?: string[] } = {}): string {
 	const out: string[] = [];
 	for (const { name } of SWEEP_BANDS) {
 		out.push(`SWEEP_BAND|${name}`, ...(records[name] ?? []));
@@ -265,6 +305,7 @@ export function sweepWire(records: Partial<Record<SweepBand, string[]>>, opts: {
 		out.push(`SWEEP_RC|${name}|${opts.rc?.[name] ?? (opts.cut?.includes(name) ? "141" : "0")}|`);
 		if (opts.stopAfter === name) break;
 	}
+	out.push(...(opts.trailer ?? []));
 	return out.join("\n") + "\n";
 }
 
@@ -348,7 +389,26 @@ export function logsweepSelftest(check: (name: string, ok: boolean, detail?: str
 		`${ms} ms; ${pj.status}/${pj.lines.length}; ${pm.lines.length} ${pm.cut.join()}`);
 	check("n5: agent-gw's script drops kernel martian and ll header lines (either field order); other VMs' script keeps them",
 		JOURNAL_SWEEP_GW.includes(`"_TRANSPORT":"kernel".*"MESSAGE":"IPv4: martian source `) && JOURNAL_SWEEP_GW.includes(`"MESSAGE":"ll header: .*"_TRANSPORT":"kernel"`)
-		&& !JOURNAL_SWEEP.includes("martian") && JOURNAL_SWEEP_GW.replace(GW_DROP, "") === JOURNAL_SWEEP);
+		&& !JOURNAL_SWEEP.includes("martian") && JOURNAL_SWEEP_GW.replace(GW_DROP, "").replace(ACCEPT_READ, "") === JOURNAL_SWEEP);
+	// Roadmap 0.5: the trusted _PID on every record; agent-gw's jump logins as numbers only, outside the bands.
+	check("0.5: every band asks for the trusted _PID field; only agent-gw's script reads the jump logins, from sshd's own process, info only",
+		(JOURNAL_SWEEP.match(/--output-fields=PRIORITY,MESSAGE,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_TRANSPORT,_PID /g) ?? []).length === 1 && JOURNAL_SWEEP_GW.includes(ACCEPT_READ) && !JOURNAL_SWEEP.includes("SWEEP_ACCEPT")
+		&& ACCEPT_READ.includes("-p 6..6 _COMM=sshd-session _COMM=sshd ") && ACCEPT_READ.includes(`grep -F '"MESSAGE":"Accepted publickey for jump from '`) && ACCEPT_READ.includes(`print "SWEEP_ACCEPT|" p "|" t`));
+	const pidRec = parseJournal(sweepWire({ err: [rec({ _PID: "4242" }), rec({ _PID: "12x", __REALTIME_TIMESTAMP: "1764540000123457" }), rec({ _PID: 77, __REALTIME_TIMESTAMP: "1764540000123458" })] },
+		{ trailer: ["SWEEP_ACCEPT|4242|1764540000500000", "SWEEP_ACCEPT|0|1764540000500000", "SWEEP_ACCEPT|12|abc", "SWEEP_ACCEPT|4242|1764540000600000|extra"] }));
+	check("0.5: a record's _PID becomes its pid (digits only); SWEEP_ACCEPT lines give numbers only, malformed ones counted bad",
+		pidRec.status === "ok" && pidRec.lines.filter((l) => l.pid === 4242).length === 1 && pidRec.lines.filter((l) => l.pid === undefined).length === 2
+		&& pidRec.accepted.length === 1 && pidRec.accepted[0].pid === 4242 && pidRec.accepted[0].t === "2025-11-30T22:00:00.500Z" && pidRec.bad === 3, JSON.stringify(pidRec));
+	const inBand = parseJournal(`SWEEP_BAND|kernel\nSWEEP_ACCEPT|5|1764540000500000\nSWEEP_RC|kernel|0|\n` + sweepWire({}).split("\n").slice(2).join("\n"));
+	check("0.5: a SWEEP_ACCEPT line inside a band is junk, not a login", inBand.accepted.length === 0 && inBand.bad === 1 && inBand.status === "ok", JSON.stringify(inBand));
+	const manyAcc = Array.from({ length: SWEEP_ACCEPT_MAX + 500 }, (_, i) => `SWEEP_ACCEPT|${i + 1}|1764540000500000`);
+	const pa = parseJournal(sweepWire({}, { trailer: manyAcc }));
+	check("0.5: at most SWEEP_ACCEPT_MAX logins are kept", pa.accepted.length === SWEEP_ACCEPT_MAX && pa.status === "ok", String(pa.accepted.length));
+	const t0a = Date.now();
+	const ahead = parseJournal(Array.from({ length: 200_000 }, (_, i) => `SWEEP_ACCEPT|${i + 1}|1764540000500000`).join("\n") + "\n" + sweepWire({ err: [rec({})] }));
+	const tAhead = Date.now() - t0a;
+	check("0.5: logins printed BEFORE the bands are capped too, quickly, and the bands after them are still read",
+		ahead.accepted.length === SWEEP_ACCEPT_MAX && ahead.lines.length === 1 && ahead.status === "ok" && tAhead < 1000, `${ahead.accepted.length} ${ahead.lines.length} ${ahead.status} ${tAhead} ms`);
 	// B1 (review): 32 MiB of in-band junk ("a" lines: every one fails JSON.parse) is bounded by lines EXAMINED, not records.
 	const junkBand = "SWEEP_BAND|kernel\n" + "a\n".repeat(16 * 1024 * 1024) + "SWEEP_RC|kernel|0|\n";
 	const tj0 = Date.now(); const pjb = parseJournal(junkBand + sweepWire({}).split("\n").slice(2).join("\n")); const tj = Date.now() - tj0;

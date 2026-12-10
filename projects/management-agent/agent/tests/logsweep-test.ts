@@ -455,5 +455,62 @@ check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperat
 	}
 }
 
+// Roadmap 0.5 / ruling R1 (2026-12-10): on the sandbox gateway every sandbox login as the jump user logs one "Certificate
+// does not contain an authorized principal" error per non-matching per-owner cert-authority line, then "Accepted publickey
+// for jump ... ED25519-CERT" in the SAME sshd process. A code rule, before the model and never cached: an error line whose
+// pid has such an Accepted record within seconds after it is routine; any other such line (no pid, no Accepted for its pid,
+// Accepted too late or before it) is watch (info, never an alert, the model not asked).
+{
+	const CERT = "error: Certificate does not contain an authorized principal";
+	const at = (s: number) => new Date(Date.parse("2026-12-10T15:48:00Z") + s * 1000).toISOString();
+	const errLine = (pid: number | undefined, s: number) => ({ t: at(s), prio: 3, unit: "ssh.service", msg: CERT, ...(pid !== undefined ? { pid } : {}) });
+	let asked = 0;
+	const actJudge = async (gs: any[]) => { asked += gs.length; return gs.map(() => "act" as Judged); };
+	const src = (lines: any[], accepted?: { pid: number; t: string }[]) => ({ skipped: [], at: at(600), sources: [{ vm: "gw-host", status: "ok", lines, ...(accepted ? { accepted } : {}) }] }) as Sweep;
+	// paired: 8 errors in pid 4242, Accepted 0.3 s after the last
+	const paired = Array.from({ length: 8 }, (_, i) => errLine(4242, i * 0.01));
+	const rp = await runSweep(src(paired, [{ pid: 4242, t: at(0.4) }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	check("R1: paired cert-principal errors are routine by code: no event, the model not asked", rp.events.length === 0 && asked === 0 && /routine 1/.test(rp.summary), `${rp.summary} ${JSON.stringify(rp.events)}`);
+	check("R1: the rule's verdict is never written to the verdict cache", Object.keys(rp.state.verdicts).length === 0, JSON.stringify(rp.state.verdicts));
+	// unpaired: no Accepted for the pid -> watch (info), even when the model would say act and alerts are on
+	const ru = await runSweep(src([errLine(5151, 0), errLine(5151, 1)], []), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	check("R1: unpaired cert-principal errors stay watch (info, not an alert), the model not asked",
+		ru.events.length === 1 && ru.events[0].level === "info" && /\[watch\]/.test(ru.events[0].text) && asked === 0, JSON.stringify(ru.events));
+	// the pairing needs the same pid, an Accepted AFTER the error, within 10 s
+	const wrongPid = await runSweep(src([errLine(6000, 0)], [{ pid: 6001, t: at(0.2) }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	const tooLate = await runSweep(src([errLine(6002, 0)], [{ pid: 6002, t: at(30) }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	const before = await runSweep(src([errLine(6003, 5)], [{ pid: 6003, t: at(1) }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	const noPid = await runSweep(src([errLine(undefined, 0)], [{ pid: 6004, t: at(0.2) }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	check("R1: another pid, an Accepted 30 s later, an Accepted before the error, or a line without pid: all stay watch",
+		[wrongPid, tooLate, before, noPid].every((r) => r.events.length === 1 && /\[watch\]/.test(r.events[0].text) && r.events[0].level === "info"), JSON.stringify([wrongPid, tooLate, before, noPid].map((r) => r.events)));
+	// a source without the Accepted field (every guest but the gateway, or an older broker): the rule does not apply, the model decides
+	const noField = await runSweep(src([errLine(5152, 0)]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	check("R1: on a source that carries no Accepted records the rule does not apply: the model is asked, as before",
+		asked === 1 && noField.events.length === 1 && /\[act\]/.test(noField.events[0].text) && noField.events[0].level === "alert", JSON.stringify(noField.events));
+	asked = 0;
+	// mixed: one paired session and one unpaired session in the same hour are two groups, not one merged kind
+	const mixed = await runSweep(src([...paired, errLine(7000, 2)], [{ pid: 4242, t: at(0.4) }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	check("R1: paired and unpaired lines of the same message do not merge (the unpaired one is reported, x1)",
+		mixed.events.length === 1 && /\[watch\]/.test(mixed.events[0].text) && !/x9|x8/.test(mixed.events[0].text) && /routine 1, critical/.test(mixed.summary), `${mixed.summary} ${JSON.stringify(mixed.events)}`);
+	// other messages on the same source are judged as before
+	const other = await runSweep(src([...paired, { t: at(3), prio: 3, unit: "ssh.service", msg: "error: kex_exchange_identification: read: Connection reset by peer" }], [{ pid: 4242, t: at(0.4) }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	check("R1: other messages still go to the model", asked === 1 && other.events.length === 1 && /\[act\]/.test(other.events[0].text), JSON.stringify(other.events));
+	// end to end through the broker's parser: the trusted _PID becomes the line's pid; the gateway's Accepted records arrive as
+	// numbers only (SWEEP_ACCEPT|pid|microseconds), never as text
+	const us = (s: number) => String(Date.parse(at(s)) * 1000);
+	const rec = (pid: string, s: number) => JSON.stringify({ __REALTIME_TIMESTAMP: us(s), PRIORITY: "3", _SYSTEMD_UNIT: "ssh.service", _PID: pid, MESSAGE: CERT });
+	const wire = sweepWire({ err: [rec("4242", 0.02), rec("4242", 0.01), rec("9999", 0)] }, { trailer: [`SWEEP_ACCEPT|4242|${us(0.3)}`] });
+	const pj: any = parseJournal(wire);
+	check("R1: the broker parser keeps the pid and returns the Accepted records as numbers",
+		pj.status === "ok" && pj.lines.every((l: any) => typeof l.pid === "number") && pj.accepted?.length === 1 && pj.accepted[0].pid === 4242 && pj.accepted[0].t === at(0.3), JSON.stringify(pj));
+	const e2e = await runSweep({ skipped: [], at: at(600), sources: [{ vm: "gw-host", status: "ok", lines: pj.lines, accepted: pj.accepted }] }, null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	check("R1: end to end: the paired session is routine, the other pid is watch (x1, so no count in the text)",
+		e2e.events.length === 1 && /\[watch\]/.test(e2e.events[0].text) && !/\(x\d/.test(e2e.events[0].text) && /routine 1, critical/.test(e2e.summary), `${e2e.summary} ${JSON.stringify(e2e.events)}`);
+	// log sweep findings give the ledger their VM as scope, the kind (unit + template) as pattern and the line count as weight
+	const lf = await runSweep(src([{ t: at(1), prio: 3, unit: "x.service", msg: "boom 1" }, { t: at(2), prio: 3, unit: "x.service", msg: "boom 2" }]), null, actJudge, { model: "m1", alerts: true, now: Date.parse(at(700)) });
+	check("0.5: a log finding carries scope (its VM), pattern (verdict, unit, template) and weight (lines in the hour)",
+		lf.events[0]?.scope === "gw-host" && lf.events[0]?.pattern === "[act] x.service: boom #" && lf.events[0]?.weight === 2, JSON.stringify(lf.events));
+}
+
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

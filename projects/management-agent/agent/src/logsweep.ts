@@ -22,17 +22,23 @@
 //   - Nothing here changes anything; the duty only reports.
 import { createHash } from "node:crypto";
 
-export type JournalLine = { t: string; prio: number; unit: string; msg: string };
+/** pid: the journal's trusted _PID (journald sets it from the sending process), when the broker sent it (roadmap 0.5). */
+export type JournalLine = { t: string; prio: number; unit: string; msg: string; pid?: number };
 /** One guest's read. F26 (2026-12-02): `cut` names the journal priority bands (broker/logsweep.ts SWEEP_BANDS) whose read
  *  was capped or did not finish; `incomplete` is set when the broker cut the whole read off at its time or output limit. */
 /** os: "windows" when the BROKER says the source is a Windows guest (set from XO's tag, never from line text). */
-export type SweepSource = { vm: string; status: string; detail?: string; lines: JournalLine[]; bad?: number; truncated?: boolean; cut?: string[]; incomplete?: string; os?: string };
+/** accepted (roadmap 0.5, sandbox gateway only): sshd's "Accepted publickey for jump ... ED25519-CERT" logins of the window,
+ *  as the sshd process id and time only (the broker sends numbers, never the line's text); see SSHD_CERT_RULE. */
+export type SweepSource = { vm: string; status: string; detail?: string; lines: JournalLine[]; bad?: number; truncated?: boolean; cut?: string[]; incomplete?: string; os?: string;
+	accepted?: { pid: number; t: string }[] };
 /** at: when the broker collected (its reply's `at`); window_min: how far back each guest was read (65). */
 export type Sweep = { sources: SweepSource[]; skipped: { vm: string; why: string }[]; not_swept?: string; at?: string; window_min?: number };
 export type Verdict = "routine" | "watch" | "act";
 export type Judged = Verdict | "unjudged";
 /** One kind of message on one VM in this sweep: lines that differ only in numbers, addresses and ids. */
-export type Group = { vm: string; unit: string; template: string; example: string; prio: number; count: number; last: string; windows?: boolean };
+/** rule: the group was classified by a code rule before the model (SSHD_CERT_RULE); its verdict is RULE_VERDICT[rule],
+ *  never asked and never cached. */
+export type Group = { vm: string; unit: string; template: string; example: string; prio: number; count: number; last: string; windows?: boolean; rule?: RuleName };
 /** A judge returns one verdict per group (index-aligned). `note`, when present, is read after the call and added to the
  *  sweep's summary (the clef shadow judge reports its agreement there). */
 export type JudgeFn = ((groups: Group[]) => Promise<Judged[]>) & { note?: () => string | undefined };
@@ -78,7 +84,44 @@ export function normalise(msg: string): string {
 		.trim();
 }
 
-/** Group a sweep's NEW lines (not seen in the previous, overlapping window) by VM, unit and template. */
+// ---- Code rules that classify a line BEFORE the model (roadmap 0.5, ruling R1 of 2026-12-10).
+// The sandbox gateway's jump user trusts one cert-authority line per owner. A sandbox login presents a certificate signed by
+// ONE owner's CA, so sshd logs "error: Certificate does not contain an authorized principal" once for every other owner's
+// line it tries first (about 8), then "Accepted publickey for jump from ... ED25519-CERT ..." in the SAME sshd process. All
+// 1,128 such lines of 2026-12-10 came from one hour of sandbox work, and triage was run on the same alert three times in six
+// days. The rule applies only to a source that carries Accepted records (SweepSource.accepted: the broker sends them for
+// agent-gw alone; every other source is judged by the model as before). On such a source, a cert-principal error line
+// whose pid has an Accepted record within ACCEPT_WINDOW_MS AFTER it is a login that succeeded: routine. Every other such
+// line (no pid, no Accepted for its pid, an Accepted before it or too late) is watch: reported as info, never an alert
+// and never routine. The model is not asked about either, and neither verdict is cached (the next hour's lines are
+// paired afresh). Cost if wrong: a real probe classified routine only when it sits in a process that then logged a
+// successful certificate login within seconds, which the broker reads from sshd's own process (_COMM), not from the text.
+export type RuleName = "sshd-cert-paired" | "sshd-cert-unpaired";
+export const RULE_VERDICT: Record<RuleName, Verdict> = { "sshd-cert-paired": "routine", "sshd-cert-unpaired": "watch" };
+export const SSHD_CERT_RULE = /^(?:error: )?Certificate does not contain an authorized principal$/;
+/** An Accepted record pairs an error line only when it comes at most this long after it (one key exchange: well under a second). */
+export const ACCEPT_WINDOW_MS = 10_000;
+/** Which rule, if any, a line falls under. `accepted` is the source's Accepted records, by pid (times in ms). */
+export function lineRule(l: JournalLine, accepted: Map<number, number[]>): RuleName | undefined {
+	if (!SSHD_CERT_RULE.test(l.msg)) return undefined;
+	const t = Date.parse(l.t);
+	const times = typeof l.pid === "number" ? accepted.get(l.pid) : undefined;
+	return times && Number.isFinite(t) && times.some((a) => a >= t && a - t <= ACCEPT_WINDOW_MS) ? "sshd-cert-paired" : "sshd-cert-unpaired";
+}
+/** The source's Accepted records as pid -> times (ms); malformed entries are dropped (the broker sends numbers only). */
+function acceptedByPid(s: SweepSource): Map<number, number[]> {
+	const m = new Map<number, number[]>();
+	for (const a of Array.isArray(s.accepted) ? s.accepted : []) {
+		const t = Date.parse(String(a?.t));
+		if (!Number.isSafeInteger(a?.pid) || a.pid <= 0 || !Number.isFinite(t)) continue;
+		const list = m.get(a.pid);
+		if (list) list.push(t); else m.set(a.pid, [t]);
+	}
+	return m;
+}
+
+/** Group a sweep's NEW lines (not seen in the previous, overlapping window) by VM, unit and template; a line under a code
+ *  rule (lineRule) is grouped apart from lines of the same template under another rule or none. */
 export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups: Group[]; seenNow: Record<string, string> } {
 	const seenNow: Record<string, string> = {};
 	const by = new Map<string, Group>();
@@ -89,6 +132,9 @@ export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups
 		// F26: "incomplete" (the broker cut the read off at its time or output limit) now carries the bands that arrived
 		// (most severe first): judged too, so a flood that overruns the limit no longer hides the crit lines read before it.
 		if (s.status !== "ok" && s.status !== "failed" && s.status !== "incomplete") continue;
+		// The rule applies only to a source that CARRIES the Accepted records (the broker attaches them for agent-gw alone).
+		// Any other source's cert-principal lines go to the model as before.
+		const accepted = Array.isArray(s.accepted) ? acceptedByPid(s) : undefined;
 		for (const l of s.lines) {
 			const lineKey = h(`${s.vm}|${l.t}|${l.unit}|${l.msg}`);
 			seenNow[lineKey] = l.t;
@@ -99,12 +145,13 @@ export function groupLines(sweep: Sweep, seen: Record<string, string>): { groups
 			const win = s.os === "windows";
 			const template = win ? "Windows event" : normalise(l.msg);
 			const unit = win ? l.unit : l.unit.replace(/\d+/g, "#");
-			const k = `${s.vm}|${unit}|${template}`;
+			const rule = win || !accepted ? undefined : lineRule(l, accepted);
+			const k = JSON.stringify([s.vm, unit, template, rule ?? null]);
 			const g = by.get(k);
 			// The example is taken from the most severe line (lowest priority number), the newest among those, so the
 			// text shown to the judge and in the feed is the line that gave the group its priority (E054); exT is the
 			// example's own time, kept apart from `last` (the newest line of any priority).
-			if (!g) { by.set(k, { vm: s.vm, unit, template, example: l.msg, prio: l.prio, count: 1, last: l.t, ...(win ? { windows: true } : {}) }); exT.set(k, l.t); }
+			if (!g) { by.set(k, { vm: s.vm, unit, template, example: l.msg, prio: l.prio, count: 1, last: l.t, ...(win ? { windows: true } : {}), ...(rule ? { rule } : {}) }); exT.set(k, l.t); }
 			else {
 				g.count++;
 				if (l.prio < g.prio || (l.prio === g.prio && l.t > exT.get(k)!)) { g.example = l.msg; exT.set(k, l.t); }
@@ -352,6 +399,8 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	const ask: Group[] = [];
 	for (const g of groups) {
 		if (g.prio <= 2) continue;
+		// A code rule decides (roadmap 0.5): not asked, not cached, so a cached "routine" never covers unpaired lines later.
+		if (g.rule) { verdictOf.set(g, RULE_VERDICT[g.rule]); continue; }
 		const c = st.verdicts[cacheKey(g)];
 		// A fresh tuple, never `c[1] = nowIso`: `c` is the very array held in the previous checkpoint, which the durable
 		// runtime hands over deep-frozen, so an in-place write threw "Cannot assign to read only property '1'" and
@@ -373,7 +422,7 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	// F11 / E055: a finding is marked as reported only once it is chosen for the feed (below). Stamping every finding
 	// before the six-place cut lost the rest for 24 hours, and let one guest's burst of crit-priority lines (a priority
 	// the writer of the line chooses) keep every other guest's findings out of the feed.
-	const findings: { level: "alert" | "info"; text: string; rank: number; vm: string; rk?: string }[] = [];
+	const findings: { level: "alert" | "info"; text: string; rank: number; vm: string; rk?: string; pattern: string; weight: number }[] = [];
 	const tally: Record<string, number> = { routine: 0, watch: 0, act: 0, unjudged: 0, "critical priority": 0, "already reported today": 0 };
 	for (const g of groups) {
 		const v = verdictOf.get(g) ?? null;
@@ -385,7 +434,10 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 		if (last && now - Date.parse(last) < REPORT_AGAIN_MS && d.why !== "unjudged") { tally["already reported today"]++; continue; }
 		const rank = d.why === "critical priority" ? 0 : d.why === "act" ? 1 : d.why === "unjudged" ? 2 : 3;
 		// Unjudged findings are never marked (no rk): they are reported again until a judge has answered.
-		findings.push({ level: d.level, rank, vm: g.vm, ...(d.why !== "unjudged" ? { rk } : {}), text: `log ${g.vm}: [${d.why}] ${g.unit ? `${g.unit}: ` : ""}${g.example.slice(0, 180)}${g.count > 1 ? ` (x${g.count} in the hour)` : ""}` });
+		// pattern and weight feed the recurring-alert ledger (roadmap 0.5): the kind of message (this sweep's own template,
+		// numbers already folded) and how many lines it had this hour; the VM is the alert's scope.
+		findings.push({ level: d.level, rank, vm: g.vm, ...(d.why !== "unjudged" ? { rk } : {}), text: `log ${g.vm}: [${d.why}] ${g.unit ? `${g.unit}: ` : ""}${g.example.slice(0, 180)}${g.count > 1 ? ` (x${g.count} in the hour)` : ""}`,
+			pattern: `[${d.why}] ${g.unit ? `${g.unit}: ` : ""}${g.template.slice(0, 180)}`, weight: g.count });
 	}
 	for (const [k, at] of Object.entries(st.reported)) if (now - Date.parse(at) > 2 * REPORT_AGAIN_MS) delete st.reported[k];
 	findings.sort((a, b) => a.rank - b.rank); // stable: equal ranks keep the broker's VM order
@@ -397,7 +449,7 @@ export async function runSweep(sweep: Sweep, prev: SweepState | null, judge: Jud
 	for (const f of findings) if (chosen.size < MAX_EVENTS) chosen.add(f);
 	const shown = findings.filter((f) => chosen.has(f)), cut = findings.filter((f) => !chosen.has(f));
 	for (const f of shown) if (f.rk) st.reported[f.rk] = nowIso;
-	const events: { level: "alert" | "info"; text: string }[] = shown.map(({ level, text }) => ({ level, text }));
+	const events: { level: "alert" | "info"; text: string; scope?: string; pattern?: string; weight?: number }[] = shown.map(({ level, text, vm, pattern, weight }) => ({ level, text, scope: vm, pattern, weight }));
 	if (cut.length) events.push({ level: "info", text: `log sweep: ${cut.length} more finding(s) this hour on ${[...new Set(cut.map((f) => f.vm))].join(", ")}, not shown and not marked as reported: they come back when the message recurs (ask the agent to run guest_diag on the VM for detail)` });
 
 	const ok = sweep.sources.filter((s) => s.status === "ok");

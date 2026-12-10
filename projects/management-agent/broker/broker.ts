@@ -832,6 +832,13 @@ export function sweepRedactKeys<L extends { msg: string }>(lines: L[]): L[] {
 /** The log sweep's collection (logsweep.ts): the last 65 minutes of warning-and-worse journal lines from every
  *  running Linux guest that is not a sandbox, in parallel, each with its own status. Read-only, no arguments. */
 /** One guest's sweep result from its ssh read (pure, for the self-test). */
+/** accepted (roadmap 0.5): agent-gw's jump logins, numbers only (pid, time), for the agent's sshd pairing rule. Attached
+ *  for agent-gw ALONE (the only VM whose script reads them; the name check matches dropGuardLines and the script choice):
+ *  the agent applies its rule only to a source that carries the field, so every other guest's cert-principal lines stay
+ *  with the model, as before. */
+function acceptedFor(vm: string, p: { accepted: { pid: number; t: string }[] }) {
+	return vm === "agent-gw" ? { accepted: p.accepted } : {};
+}
 export function sweepSourceFrom(vm: string, user: string, r: { code: number; out: string; err: string; incomplete?: string }) {
 	if (r.code === 255 || (r.code !== 0 && !r.out.trim()))
 		// printable (H21): the ssh standard error tail is guest-controlled text; no raw control or line break goes on.
@@ -845,14 +852,14 @@ export function sweepSourceFrom(vm: string, user: string, r: { code: number; out
 	if (r.incomplete)
 		return { vm, user, status: "incomplete", incomplete: r.incomplete,
 			detail: `read cut off by the ${r.incomplete}${p.unfinished.length ? `; band(s) not read to the end: ${p.unfinished.join(", ")}` : ""}`,
-			lines: sweepRedactKeys(dropGuardLines(vm, p.lines)), bad: p.bad, truncated: true, cut: [...new Set([...p.cut, ...p.unfinished])] };
+			lines: sweepRedactKeys(dropGuardLines(vm, p.lines)), bad: p.bad, truncated: true, cut: [...new Set([...p.cut, ...p.unfinished])], ...acceptedFor(vm, p) };
 	// Every field written out (H23, logs E017): the parser's status ("failed" when journalctl failed or the script's
 	// status line is missing) and its detail must reach the agent. They used to win only because `...p` came after a
 	// default `status: "ok"`; a reordering would have reported an unreadable journal as swept and clean.
 	// F3: a key logged one line per record is redacted across this guest's lines (sweepRedactKeys), before the reply.
 	// F26: `cut` names the priority bands whose read was capped (or did not finish): the agent reports each in every sweep.
 	return { vm, user, status: p.status, ...(p.detail ? { detail: p.detail } : {}), lines: sweepRedactKeys(dropGuardLines(vm, p.lines)), bad: p.bad,
-		truncated: p.truncated, cut: [...new Set([...p.cut, ...p.unfinished])] };
+		truncated: p.truncated, cut: [...new Set([...p.cut, ...p.unfinished])], ...acceptedFor(vm, p) };
 }
 /** One guest's sweep: read it, then judge the read (sweepSourceFrom). Any error in either (H22, logs F04: a parser
  *  error; broker REVIEW2 N1: scrub() overflowing V8's regexp stack on a multi-megabyte secret-named JSON value in a
@@ -2171,6 +2178,11 @@ async function selftest(): Promise<number> {
 		const big = await sweepOne("lab-b", "root", async () => ({ code: 1, out: "", err: huge })).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
 		const fine = await sweepOne("lab-c", "root", async () => ({ code: 0, out: sweepWire({}), err: "" })).then((s: any) => s.status, (e: any) => `rejected: ${e?.message}`);
 		check("H22: a guest whose read or parse fails is reported as that guest's failure; the sweep goes on", thrown === "failed" && (big === "failed" || big === "unreachable") && fine === "ok", `${thrown} / ${big} / ${fine}`);
+		// Roadmap 0.5: the jump logins reach the agent for agent-gw only (another guest's output is not trusted to supply them).
+		const accWire = sweepWire({}, { trailer: ["SWEEP_ACCEPT|4242|1764540000500000"] });
+		const gwAcc: any = await sweepOne("agent-gw", "root", async () => ({ code: 0, out: accWire, err: "" }));
+		const otherAcc: any = await sweepOne("lab-c", "root", async () => ({ code: 0, out: accWire, err: "" }));
+		check("0.5: Accepted logins are attached for agent-gw alone", gwAcc.accepted?.length === 1 && gwAcc.accepted[0].pid === 4242 && !("accepted" in otherAcc), JSON.stringify([gwAcc.accepted, otherAcc.accepted]));
 	}
 	check("auth: no token refused", (await get("/v1/ping", null)).status === 401);
 	check("auth: wrong token refused", (await get("/v1/ping", "x".repeat(48))).status === 401);

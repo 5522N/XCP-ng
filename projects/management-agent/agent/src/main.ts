@@ -39,6 +39,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createSkills, INSTRUCTIONS } from "./skills.ts";
 import { createWrites } from "./writes.ts";
 import { createDuties, Feed } from "./duties.ts";
+import { Ledger, recurringForMcp, recurringSection, triageTakes } from "./ledger.ts";
 import { createMcp } from "./mcp.ts";
 import { createSandboxTools } from "./sandbox.ts";
 import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
@@ -370,7 +371,10 @@ async function approvalsList() {
 }
 async function watchFeed(n: number) {
 	const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [], status: {} };
-	return { status: f.status, items: f.items.slice(-n).reverse() };
+	// Roadmap 0.5: the recurring section (top 10 open fingerprints). MCP gets counts and fingerprint ids only (no pattern or
+	// scope: they can quote guest text); the CLI's `ledger` and the console's /api/watch carry the patterns.
+	const l = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
+	return { status: f.status, items: f.items.slice(-n).reverse(), recurring: recurringForMcp(recurringSection(l, Date.now())) };
 }
 const mcp = createMcp({
 	log,
@@ -481,7 +485,9 @@ function triagePlan(items: any[], st: TriageState, now: number) {
 	// re-scans items whose alerts are already in `seen`. Identical items from different runs cannot occur (new stamp).
 	if (c) for (let k = 0; k < items.length; k++) if (items[k]?.at === c.at && items[k]?.duty === c.duty && items[k]?.text === c.text) { from = k; break; }
 	const scan = from >= 0 ? items.slice(from + 1) : items.filter((i) => typeof i?.at === "string" && (c ? i.at >= st.lastAt : i.at > st.lastAt));
-	const fresh = scan.filter((i) => typeof i?.at === "string" && i.duty !== "triage" && i.level === "alert");
+	// Roadmap 0.5 (ledger.ts triageTakes): an alert the recurring-alert ledger marked as a repeat stays in the feed but is
+	// not investigated again (a doubled rate brings its own "rate doubled" alert, which is taken).
+	const fresh = scan.filter((i) => typeof i?.at === "string" && triageTakes(i));
 	const todo: any[] = [];
 	const left: any[] = [];
 	for (const i of fresh) {

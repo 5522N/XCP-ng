@@ -12,6 +12,9 @@
 //        node cli.ts activity VM [--n N]   a VM's activity log: every change made on it, who approved it (phase 10)
 //        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in
 //                                          the web console; nothing on the command line can approve)
+//        node cli.ts ledger [ack|fixed ID] the recurring-alert ledger (roadmap 0.5); ack/fixed are notes in the
+//                                          agent's store (a repeat stays quiet / a return is investigated again),
+//                                          never a change on the host
 // Env:   AGENT_URL (default http://localhost:8470)
 //
 // Terminal safety (audit finding F03, 2026-12-01): much of what this tool prints was written by someone else:
@@ -89,6 +92,16 @@ export function formatApprovals(j: any): string[] {
 	return lines;
 }
 
+/** `ledger`: one line per fingerprint (id, state, duty, scope, count, trend, last seen, pattern). The pattern and scope
+ *  are duty texts that can quote guest logs: every line goes through oneLine. Exported for tests. */
+export function formatLedger(j: any): string[] {
+	const rows: any[] = Array.isArray(j?.entries) ? j.entries : [];
+	if (!rows.length) return ["the recurring-alert ledger is empty"];
+	const t = (v: any) => (typeof v === "string" && v.length >= 16 ? `${v.slice(0, 10)} ${v.slice(11, 16)}Z` : "-");
+	return [oneLine("id                state        duty       count  trend    last seen          scope: pattern"),
+		...rows.map((r) => oneLine(`${String(r.id).padEnd(17)} ${String(r.state).padEnd(12)} ${String(r.duty).padEnd(10)} ${String(r.count).padStart(5)}  ${String(r.trend).padEnd(8)} ${t(r.last_seen).padEnd(18)} ${r.scope}: ${r.pattern}`))];
+}
+
 /** `conversations`: one line per conversation (name, id, last activity, state), then the archive rule. Every value
  *  from the server goes through oneLine. Exported for tests. */
 export function formatConversations(j: any): string[] {
@@ -144,7 +157,7 @@ async function call(method: string, path: string, body?: unknown, timeoutMs?: nu
 // E049: names and ids go into the request path, so they are checked against the agent's own route patterns
 // (main.ts NAME, the submission and plan routes) before any request: a typo with "/" or "?" can no longer reach
 // another route, and a missing argument is a usage error instead of a request for ".../undefined".
-const CONV_RE = /^[a-z0-9][a-z0-9-]{0,40}$/, SUBMISSION_RE = /^\d{1,15}$/, PLAN_RE = /^p-[a-z0-9]{10,40}$/, COUNT_RE = /^\d{1,9}$/;
+const LEDGER_ID_RE = /^[0-9a-f]{16}$/, CONV_RE = /^[a-z0-9][a-z0-9-]{0,40}$/, SUBMISSION_RE = /^\d{1,15}$/, PLAN_RE = /^p-[a-z0-9]{10,40}$/, COUNT_RE = /^\d{1,9}$/;
 function valid(what: string, v: string | undefined, re: RegExp, hint: string): string {
 	if (v !== undefined && re.test(v)) return v;
 	err(oneLine(`cli.ts: ${what} ${v === undefined ? "is missing" : `"${v}" is not valid`} (${hint})`)); process.exit(2);
@@ -242,11 +255,20 @@ async function main(args: string[]) {
 		if (!names.length) { err(`usage: cli.ts ${cmd} NAME [NAME…]`); process.exit(2); }
 		const j = await call("POST", "/api/conversations/archive", { action: cmd, names });
 		out(oneLine(j.changed.length ? `${cmd === "archive" ? "archived" : "restored"}: ${j.changed.join(", ")}` : `nothing to ${cmd} (already ${cmd === "archive" ? "archived" : "open"})`));
+	} else if (cmd === "ledger") {
+		// Roadmap 0.5: list the ledger, or note a fingerprint as acknowledged or fixed (in the agent's store only).
+		const act = args.shift();
+		if (act === undefined) for (const line of formatLedger(await call("GET", "/api/ledger"))) out(line);
+		else if (act === "ack" || act === "fixed") {
+			const id = valid("ledger id", args.shift(), LEDGER_ID_RE, "16 hex characters, from cli.ts ledger");
+			const j = await call("POST", `/api/ledger/${id}/${act}`);
+			out(oneLine(`${j.id}: ${j.state}`));
+		} else { err("usage: cli.ts ledger [ack ID | fixed ID]"); process.exit(2); }
 	} else if (cmd === "deny") {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
 		out(oneLine(`${j.plan.id}: ${j.plan.status} (${j.plan.summary})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | conversations | archive NAME… | restore NAME… | deny PLAN [reason]"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | deny PLAN [reason]"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).
