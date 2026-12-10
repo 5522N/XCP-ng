@@ -36,6 +36,7 @@ export const BROKER_PHASE = 12;
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, QUOTA, RESERVED_OWNERS } from "./plans.ts";
 import { loadIsoCatalogue } from "./isocatalogue.ts";
+import { loadFirmwareCatalogue } from "./firmwarecatalogue.ts";
 import { accessRecord, lastAccess, signCertificate, validateAccessBody } from "./sbxaccess.ts";
 import { EgressCounter, lifecycleFromTags, metricsFromStats, sandboxFindings, type TemplateInfo } from "./sbxmon.ts";
 import { sbxSelftest } from "./sbx-selftest.ts";
@@ -56,6 +57,7 @@ import { activityFrom, createInventory, READ_TIMEOUT_MS, windowsSshArgs, type Fa
 import { inventorySelftest } from "./inventory-selftest.ts";
 import { sbxProfilesSelftest } from "./sbxprofiles-selftest.ts";
 import { isoCatalogueSelftest } from "./isocatalogue-selftest.ts";
+import { firmwareCatalogueSelftest } from "./firmwarecatalogue-selftest.ts";
 
 // The host project is the sibling folder of management-agent (projects/xcpng-migration), found from this file's own
 // location so the repository can move without edits (moved to ~/Development/AI/xcp-ng-manager on 2026-11-30).
@@ -1695,6 +1697,9 @@ const ROUTES: [RegExp, Route][] = [
 	// URLs, hashes and keys stay in the broker; the agent only ever names a key.
 	[/^\/v1\/iso-catalogue$/, () => ({ isos: Object.entries(loadIsoCatalogue(LIMITS)).map(([key, e]) => ({ key, description: e.description, min: e.min, size_gib: Math.round(e.size / 2 ** 30 * 10) / 10 })),
 		note: "vm_build_iso installs one of these unattended on a new LAN VM (DHCP); the disk is encrypted with passwordless boot on (the owner's choice: it boots by itself; the passphrase stays in the owner's Keychain) and SSH accepts keys only" })],
+	// The firmware packages the agent may propose (firmware-catalogue.json, firmwarecatalogue.ts): what each is and how it
+	// is applied. Fingerprints and signature dates stay in the broker; the agent only ever names a key.
+	[/^\/v1\/firmware-catalogue$/, () => ({ firmware: Object.entries(loadFirmwareCatalogue()).map(([key, e]) => ({ key, component: e.component, version: e.version, method: e.method, reboot: e.reboot, description: e.description, file: e.package.file, sha256: e.package.sha256 })) })],
 	[new RegExp(`^/v1/vms/${VM_NAME}/inventory$`), async (_q, m) => {
 		const name = vmNameParam(m[1]);
 		const v = await INV().one(name);
@@ -1708,7 +1713,7 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/iso-catalogue"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/iso-catalogue", "/v1/firmware-catalogue"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -2181,6 +2186,8 @@ async function selftest(): Promise<number> {
 	sbxProfilesSelftest(check, join(PROJECT, "scripts"));
 	// ISO builds: the installer ISO catalogue (isocatalogue-selftest.ts).
 	isoCatalogueSelftest(check);
+	// Phase 13: the firmware catalogue (firmwarecatalogue-selftest.ts).
+	firmwareCatalogueSelftest(check, join(tmpdir(), `vmh000-fwcat-${process.pid}`));
 	// Phase 11: harness certificates and sandbox monitoring (sbx-selftest.ts).
 	await sbxSelftest(check);
 	{

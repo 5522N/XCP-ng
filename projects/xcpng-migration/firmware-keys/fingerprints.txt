@@ -1,0 +1,3 @@
+# Trusted firmware signing keys (GPG fingerprints), one per line: 40 hex digits, upper or lower case.
+# Lines starting with # are comments. A catalogue entry's "signer" must appear here (compared case-insensitively).
+# Ships empty on purpose: a key is added only after the owner has reviewed it (see README.md in this folder).
