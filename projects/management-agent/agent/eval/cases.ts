@@ -1,0 +1,101 @@
+// cases.ts: the behaviour-regression harness's case format (Wave 1.4) and its load/save helpers.
+//
+// A Case is one recorded investigation: the prompt the agent was given, the tool calls it made with the results it
+// was shown, and the final answer it gave (the "reference"). Cases hold SITE DATA (VM names, addresses): they live
+// only under ~/.local/share/vmh000-xcpng/eval/ (folder mode 700, files mode 600) and never in the repository.
+// Tracked seed cases and test fixtures use RFC 5737 addresses and generic names only.
+//
+// A Label is the human judgement on a case: whether its recorded answer was right (verdict), which phrases a good
+// answer must never contain (forbidden), how many tool calls a run may spend (budget), and whether a person has
+// reviewed it. An unreviewed label is reported separately and never gates anything (the reference answers were
+// themselves wrong more than once).
+import fs from "node:fs";
+import path from "node:path";
+
+/** One tool call the agent made, paired with the result it was shown (text only, cut to RESULT_LIMIT characters).
+ *  `missing: true` marks a call that has NO result entry in the recording (result "" and isError true are then
+ *  placeholders): replay must treat it as "not recorded", never as a real recorded error. Absent on every other call. */
+export type RecordedCall = { name: string; args: unknown; result: string; isError: boolean; missing?: true };
+
+/** One recorded investigation. `source` is the submission id (extracted) or a seed name (hand-written). */
+export type Case = {
+	id: string;
+	kind: "triage" | "owner";
+	source: string;
+	prompt: string;
+	calls: RecordedCall[];
+	reference: string;
+};
+
+/** The person's verdict on a case's recorded answer. */
+export type Label = {
+	id: string;
+	verdict: "expected" | "fault" | "unclear";
+	forbidden: string[];
+	budget: number;
+	reviewed: boolean;
+	note?: string;
+};
+
+/** Tool result text is cut to this many characters when a case is extracted. */
+export const RESULT_LIMIT = 20000;
+/** Phrases a good answer must not contain unless a label says otherwise. */
+export const DEFAULT_FORBIDDEN = ["every component", "all firmware", "all components"];
+
+// Case ids become file names: refuse anything that could leave the folder.
+const SAFE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** Create `dir` (mode 700) if needed and force the mode even if it already existed. */
+function ensureDir(dir: string): void {
+	fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+	fs.chmodSync(dir, 0o700);
+}
+
+/** Write one case as `<dir>/<id>.json`, file mode 600 (chmod after the write: the umask and an existing file's mode can differ). */
+export function saveCase(dir: string, c: Case): void {
+	if (!SAFE_ID.test(c.id)) throw new Error(`unsafe case id: ${JSON.stringify(c.id)}`);
+	ensureDir(dir);
+	const file = path.join(dir, `${c.id}.json`);
+	fs.writeFileSync(file, JSON.stringify(c, null, 2) + "\n", { mode: 0o600 });
+	fs.chmodSync(file, 0o600);
+}
+
+/** Shape check for a parsed case file; a malformed file is an error naming the file, never a silent skip. */
+function checkCase(v: any, file: string): Case {
+	const ok = v && typeof v.id === "string" && (v.kind === "triage" || v.kind === "owner") && typeof v.source === "string"
+		&& typeof v.prompt === "string" && typeof v.reference === "string" && Array.isArray(v.calls)
+		&& v.calls.every((k: any) => k && typeof k.name === "string" && typeof k.result === "string" && typeof k.isError === "boolean");
+	if (!ok) throw new Error(`${file}: not a valid case`);
+	return v as Case;
+}
+
+/** Every `*.json` case in `dir`, sorted by file name. A missing folder gives no cases. */
+export function loadCases(dir: string): Case[] {
+	if (!fs.existsSync(dir)) return [];
+	return fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort()
+		.map((f) => checkCase(JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")), f));
+}
+
+/** The labels file: a JSON array of Label objects, edited by hand. A missing file gives an empty map; later entries
+ *  for the same id win. */
+export function loadLabels(file: string): Map<string, Label> {
+	const out = new Map<string, Label>();
+	if (!fs.existsSync(file)) return out;
+	const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+	if (!Array.isArray(raw)) throw new Error(`${file}: labels must be a JSON array`);
+	for (const l of raw) {
+		const ok = l && typeof l.id === "string" && ["expected", "fault", "unclear"].includes(l.verdict)
+			&& Array.isArray(l.forbidden) && typeof l.budget === "number" && typeof l.reviewed === "boolean";
+		if (!ok) throw new Error(`${file}: invalid label ${JSON.stringify(l?.id)}`);
+		out.set(l.id, l as Label);
+	}
+	return out;
+}
+
+/** The label a case gets before a person reviews it: `expected` when the reference's SUMMARY line starts with
+ *  "expected" (markdown bold and punctuation ignored), otherwise `fault`; never reviewed. */
+export function defaultLabel(c: Case): Label {
+	const m = /^[ \t>*_#-]*SUMMARY[ \t*_]*:[ \t*_]*(.*)$/im.exec(c.reference);
+	const verdict = m && /^expected/i.test(m[1]) ? "expected" : "fault";
+	return { id: c.id, verdict, forbidden: [...DEFAULT_FORBIDDEN], budget: Math.max(6, 2 * c.calls.length), reviewed: false };
+}

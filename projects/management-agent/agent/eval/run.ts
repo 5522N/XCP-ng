@@ -1,0 +1,476 @@
+// run.ts: the behaviour-regression harness's runner (Wave 1.4 Task 3). Replays recorded cases against a candidate
+// model through the REAL agent stack (pi-durable Harness, pi-ai OpenAI-completions API, the agent's INSTRUCTIONS and
+// maxTurns, the shared triage prompt, the live compaction policy) with replay tools that answer only from the case, and
+// scores each answer.
+//
+// Usage: node agent/eval/run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir>
+//                               [--only id,id] [--resume] [--max N]
+//   (normally through run.sh, which loads SITE_*, model.conf's settings and the two tokens into this process's
+//   environment only, and always adds the tracked seed cases and their labels)
+//   --cases and --labels may be given more than once: the folders' cases are merged (a case id found twice is an error,
+//   nothing runs) and the labels files are merged in order (a later file wins for an id). Every folder and file named
+//   must exist.
+// Env:   EVAL_LLM_URL     the model endpoint (default http://127.0.0.1:11435/v1, the agent LLM's token proxy)
+//        AGENT_LLM_TOKEN  the proxy's token, sent as the OpenAI API key (never printed)
+//        AGENT_URL        the agent (default http://localhost:8470); AGENT_API_TOKEN its bearer token, as cli.ts sends it
+//        SITE_*           for INSTRUCTIONS (site.ts refuses to load without them)
+//        MODEL_CONTEXT, MODEL_MAX_TOKENS, COMPACT_RESERVE, COMPACT_BACKGROUND, COMPACT_KEEP_RECENT: as the live agent
+//                         gets them from model.conf through compose.yaml (run.sh maps them the same way); compaction is
+//                         resolved by src/compaction.ts exactly as main.ts does, and an invalid combination stops the run
+//        EVAL_BUSY_STEP_MS (default 30000), EVAL_BUSY_MAX_MS (default 2 h; then exit 5), EVAL_BUSY_POLL_MS (default
+//        5000: how often a running case asks whether the agent became busy) and EVAL_CASE_LIMIT_MS (default 480000):
+//        the defaults are the live values, the overrides are for the tests
+//
+// Output: one JSON line per case in <out>/<modelFileKey(model)>__<promptVersion>.jsonl, appended as each case ends
+// (an interrupted run loses at most the case in hand; Review Focus 5), and at the end a summary
+// <out>/<modelFileKey(model)>__<promptVersion>.summary.json computed from the WHOLE results file.
+// Each line carries what it was scored under: caseHash (the case's content), labelHash (the label used), settings
+// (context, longest reply, compaction) and prompt ("rendered": a triage case re-rendered through today's triagePrompt;
+// "recorded": the recorded text, for owner cases and triage prompts that do not parse). A line counts as CURRENT only
+// when model, prompt version, caseHash, labelHash, settings and the scorer version (SCORER_VERSION) all match today's; --resume skips only cases with a
+// current line, and the summary counts only current lines (the last one per id). So a corrected label or case, or a
+// changed model.conf, makes the affected cases run again instead of keeping a stale score.
+// Without --resume, the lines of the cases about to run (after --only and --max) are dropped for this model and prompt
+// version; every other line stays (a quick `--only x` rerun keeps the overnight baseline).
+// The summary is deleted when a run starts and written only when every case of the run was scored, so an interrupted
+// run (or one with unscored cases) never leaves a stale or partial one for set-model.sh's gate. It carries `total` and
+// `complete` over the whole loaded case set, caseSet and labelSet (12 hex digits each, over the sorted ids with their
+// case or label hashes) and the settings: the gate compares two runs only when all three match.
+//
+// Never competes with the owner: before each case it asks the agent's GET /api/status and waits in 30 s steps while
+// `busy` is true; while a case runs it asks again every 5 s, and when the agent becomes busy (an owner question or a
+// triage arrived) the case is aborted at once (a line with `aborted: "busy"`, never scored or counted; the run ends
+// without a summary and exit 2, so --resume runs it again). A status that is not HTTP 200 with a boolean `busy` (agent
+// down, or older than the busy flag) stops the run before a case, and aborts the case in hand (`aborted: "status"`):
+// it is never read as idle. Inputs (cases, labels, settings) and the first status are checked before an earlier run's
+// results or summary are touched.
+// Limit: `busy` covers submissions only, not the duties' own model calls (log sweep, judge); see the README on the
+// shared model slot.
+//
+// Outcomes: a finished answer is scored; the turn limit (12, as live) and the 8-minute case limit are behaviours and
+// score as fails (verdictGot "none", with a note); any other failure (the proxy refusing the token, the model
+// unreachable, a provider error) is not the model's behaviour: no line is written, the run goes on with the next case
+// and ends with exit code 2 and no summary, so a rerun with --resume tries those cases again.
+//
+// Limits: replay offers the read tools of createSkills plus sandbox_list (a plain-data definition, replay.ts); the
+// write tools and sandbox_exec are not installed. A call to a tool that is not installed is refused by the harness
+// ("Tool <name> is not available") and counts in `calls` and `unmatched`, read back from the transcript. Case data,
+// answers and tool results are data: written as JSON, never executed or rendered.
+import fs from "node:fs";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { createModels, createProvider, type Model } from "@earendil-works/pi-ai";
+import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completions.lazy";
+import { AssistantEntry, createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
+import { defaultLabel, loadCases, loadLabels, type Case, type Label } from "./cases.ts";
+import { score, type Score } from "./score.ts";
+// The file-name rule and the settings key are the gate's own (gate.ts runs its command line only when started
+// directly: importing it has no side effects).
+import { modelFileKey, settingsKey, type RunSettings } from "./gate.ts";
+import { promptFor, promptVersion, replayTools, SANDBOX_LIST_DEF, type ToolDef } from "./replay.ts";
+import { createSkills, INSTRUCTIONS } from "../src/skills.ts";
+import { resolveCompaction, type CompactionPolicy } from "../src/compaction.ts";
+
+const context = BACKGROUND_CONTEXT;
+const MAX_TURNS = 12; // as the live agent (main.ts AGENT)
+const ANSWER_LIMIT = 4000;
+
+/** One line on stderr, control characters replaced (case ids and errors may carry anything). */
+const say = (m: string) => process.stderr.write(m.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ") + "\n");
+
+const sha = (s: string) => createHash("sha256").update(s).digest("hex");
+
+/** The scorer version: 12 hex digits over the source of score.ts and replay.ts (what decides a line's score and what
+ *  the model was served). A change to either makes every earlier line stale for --resume and the summary, so a run
+ *  never mixes scores from two scorer versions; the summary carries it and the gate compares it like the settings. */
+export const SCORER_VERSION = sha(["./score.ts", "./replay.ts"].map((f) => fs.readFileSync(new URL(f, import.meta.url), "utf8")).join("\0")).slice(0, 12);
+
+/** The hash of a case's content (what it asks and what replay serves). Any edit to the case gives a new hash. */
+export function caseHash(c: Case): string { return sha(JSON.stringify(c)).slice(0, 16); }
+
+/** The hash of the label a case was scored against, in a fixed key order (a reformatted labels file keeps its hashes).
+ *  `note` is left out: it does not change a score. */
+export function labelHash(l: Label): string {
+	return sha(JSON.stringify([l.id, l.verdict, l.forbidden, l.budget, l.reviewed])).slice(0, 16);
+}
+
+/** 12 hex digits over the sorted "id<TAB>hash" lines: equal sets give equal values whatever the load order. */
+export function setHash(hashes: Map<string, string>): string {
+	return sha([...hashes].map(([id, h]) => `${id}\t${h}`).sort().join("\n")).slice(0, 12);
+}
+
+/** The VM names in the case's recorded results, for the scorer's ungrounded-name check (which fails a case, so only
+ *  real VM names may be candidates). A `name` or `name_label` counts only when the SAME record also carries a string
+ *  `uuid` or `vm_uuid`: vm_list's entries and vm_get's snapshots do (broker.ts), while sensors, fans, firmware
+ *  components, metric series and inventory package names (`patch.pending_list[].name`) do not. Templates and networks
+ *  carry uuids too; they are site names, so that is acceptable.
+ *  A result that no longer parses (cut at 20,000 characters) is searched by pattern, and a name counts only when a
+ *  `"uuid"` or `"vm_uuid"` key follows it directly (`"name": "...", "uuid"`). That depends on the broker's key order
+ *  (name, then uuid, in vm_list and snapshots); it can only miss names (never flag a sensor), so it errs towards not
+ *  flagging. */
+export function vmNamesOf(c: Case): string[] {
+	const out = new Set<string>();
+	const walk = (v: unknown) => {
+		if (Array.isArray(v)) { v.forEach(walk); return; }
+		if (v && typeof v === "object") {
+			const o = v as Record<string, unknown>;
+			const vmRecord = typeof o.uuid === "string" || typeof o.vm_uuid === "string";
+			for (const [k, x] of Object.entries(o)) {
+				if ((k === "name" || k === "name_label") && typeof x === "string") { if (vmRecord && x) out.add(x); }
+				else walk(x);
+			}
+		}
+	};
+	for (const call of c.calls) {
+		try { walk(JSON.parse(call.result)); }
+		catch {
+			for (const m of call.result.matchAll(/"(?:name|name_label)"\s*:\s*"((?:[^"\\]|\\.)*)"\s*,\s*"(?:uuid|vm_uuid)"/g)) {
+				try { const s = JSON.parse(`"${m[1]}"`); if (s) out.add(s); } catch { /* not a JSON string: skipped */ }
+			}
+		}
+	}
+	return [...out];
+}
+
+type Args = { cases: string[]; labels: string[]; model: string; out: string; only?: Set<string>; resume: boolean; max?: number };
+function parseArgs(argv: string[]): Args {
+	const a: any = { resume: false, cases: [], labels: [] };
+	for (let i = 0; i < argv.length; i++) {
+		const k = argv[i];
+		const next = () => { const v = argv[++i]; if (v === undefined) throw new Error(`${k} needs a value`); return v; };
+		if (k === "--cases") a.cases.push(next());
+		else if (k === "--labels") a.labels.push(next());
+		else if (k === "--model") a.model = next();
+		else if (k === "--out") a.out = next();
+		else if (k === "--only") a.only = new Set(next().split(",").map((s) => s.trim()).filter(Boolean));
+		else if (k === "--resume") a.resume = true;
+		else if (k === "--max") { const n = Number(next()); if (!Number.isSafeInteger(n) || n < 1) throw new Error("--max needs a whole number of 1 or more"); a.max = n; }
+		else throw new Error(`unknown argument ${k}`);
+	}
+	if (!a.cases.length) throw new Error("--cases is required");
+	if (!a.labels.length) throw new Error("--labels is required");
+	for (const k of ["model", "out"]) if (!a[k]) throw new Error(`--${k} is required`);
+	return a as Args;
+}
+
+/** Every case of every folder, in the order given (each folder sorted by file name). A folder that does not exist, or
+ *  a case id found twice (in one folder or across folders), is an error: nothing may run on an ambiguous case set. */
+export function loadCaseSet(dirs: string[]): Case[] {
+	const out: Case[] = [];
+	const from = new Map<string, string>();
+	for (const dir of dirs) {
+		if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) throw new Error(`no cases folder ${dir}`);
+		for (const c of loadCases(dir)) {
+			if (from.has(c.id)) throw new Error(`duplicate case id ${c.id} (case ids must be unique): in ${from.get(c.id)} and in ${dir}`);
+			from.set(c.id, dir);
+			out.push(c);
+		}
+	}
+	return out;
+}
+
+/** The labels files merged in order: a later file wins for an id. A file that does not exist is an error (a typo must
+ *  not quietly turn reviewed cases into unreviewed defaults). */
+export function loadLabelSet(files: string[]): Map<string, Label> {
+	const out = new Map<string, Label>();
+	for (const f of files) {
+		if (!fs.existsSync(f)) throw new Error(`no labels file ${f}`);
+		for (const [id, l] of loadLabels(f)) out.set(id, l);
+	}
+	return out;
+}
+
+const envInt = (name: string, dflt: number, min: number) => { const n = Number(process.env[name] ?? dflt); return Number.isFinite(n) && n >= min ? Math.floor(n) : dflt; };
+
+/** Write a file with mode 600 (chmod after: an existing file's mode is not changed by writeFile's mode option). */
+function write600(file: string, text: string, append = false): void {
+	if (append) fs.appendFileSync(file, text, { mode: 0o600 }); else fs.writeFileSync(file, text, { mode: 0o600 });
+	fs.chmodSync(file, 0o600);
+}
+
+/** Every result line of the file (unparseable lines are skipped with a note; a line cut by a crash must not stop a resume). */
+function readResults(file: string): any[] {
+	if (!fs.existsSync(file)) return [];
+	const out: any[] = [];
+	for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+		if (!line.trim()) continue;
+		try { out.push(JSON.parse(line)); } catch { say("eval: skipped an unreadable line in the results file"); }
+	}
+	return out;
+}
+
+/** What makes a result line count today: the ONE predicate both --resume and the summary use, so the two never drift.
+ *  A line counts when it was scored (no `aborted`, a boolean `pass`) for this model and prompt version, against the
+ *  case and label as they are now, under the settings of this run. */
+type Today = { model: string; pv: string; caseHashes: Map<string, string>; labelHashes: Map<string, string>; settings: string; scorer: string };
+function isCurrent(l: any, t: Today): boolean {
+	return !!l && typeof l.id === "string" && l.model === t.model && l.promptVersion === t.pv && l.aborted === undefined
+		&& typeof l.pass === "boolean" && l.caseHash === t.caseHashes.get(l.id) && l.labelHash === t.labelHashes.get(l.id)
+		&& settingsKey(l.settings) === t.settings && l.scorer === t.scorer;
+}
+
+/** The busy wait gave up: the agent stayed busy longer than the limit (a submission stuck in `placed` would otherwise
+ *  hold the runner for ever). */
+class BusyTooLong extends Error {}
+
+/** One status read: the boolean `busy`, or a plain Error when the answer is not HTTP 200 with a boolean `busy`. */
+async function readBusy(agentUrl: string, token: string): Promise<boolean> {
+	let busy: unknown;
+	try {
+		const r = await fetch(`${agentUrl}/api/status`, { headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) });
+		if (r.status !== 200) throw new Error(`HTTP ${r.status}`);
+		busy = ((await r.json()) as any)?.busy;
+	} catch (e: any) {
+		throw new Error(`agent status unavailable (${String(e?.message ?? e).slice(0, 80)}); not running while the agent may be busy`);
+	}
+	if (typeof busy !== "boolean") throw new Error("agent status has no busy flag (the agent predates it: deploy it first); not running while the agent may be busy");
+	return busy;
+}
+
+/** Ask the agent whether a submission is queued or placed anywhere; wait in steps while it is, at most `maxMs`.
+ *  Throws BusyTooLong past the limit, and a plain Error when the status cannot be read (readBusy). */
+async function waitIdle(agentUrl: string, token: string, stepMs: number, maxMs: number): Promise<void> {
+	let said = false;
+	const t0 = Date.now();
+	for (;;) {
+		if (!(await readBusy(agentUrl, token))) return;
+		if (Date.now() - t0 >= maxMs) throw new BusyTooLong(`the agent stayed busy for ${Math.round(maxMs / 60_000)} min; giving up`);
+		if (!said) { say(`eval: the agent is busy; waiting in ${Math.round(stepMs / 1000)} s steps`); said = true; }
+		await new Promise((r) => setTimeout(r, stepMs));
+	}
+}
+
+/** The read tools the live agent registers, by name, description and schema only (createSkills builds plain tool
+ *  objects; their execute, which would call the broker, is never called here). The broker address is a dummy. */
+function readToolDefs(): ToolDef[] {
+	const ext: any = createSkills({ url: "http://replay.invalid", token: "replay" });
+	const defs: ToolDef[] = (ext.tools ?? []).map((t: any) => ({ name: t.name, description: t.description, parameters: t.parameters }));
+	// sandbox_list lives in sandbox.ts, whose factory sets up ssh: its replay definition is plain data (replay.ts).
+	return [...defs, SANDBOX_LIST_DEF];
+}
+
+/** Tool calls in the conversation's transcript to tools replay did not install: the harness answers them with "Tool
+ *  <name> is not available" without reaching any tool, so replay's own stats never see them. Counted from the stored
+ *  assistant messages (pi-ai's toolCall parts). An unreadable transcript counts none. */
+async function uninstalledCalls(conv: any, installed: Set<string>): Promise<number> {
+	let n = 0, cursor: unknown;
+	try {
+		for (let pages = 0; pages < 100; pages++) {
+			const page: any = await conv.entries({ order: "ascending" }, 200, cursor, context);
+			for (const e of page?.items ?? []) for (const m of e?.model ?? []) {
+				if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
+				for (const part of m.content) if (part?.type === "toolCall" && typeof part.name === "string" && !installed.has(part.name)) n += 1;
+			}
+			cursor = page?.next;
+			if (!cursor || !(page?.items ?? []).length) break;
+		}
+	} catch { /* transcript unreadable: nothing added */ }
+	return n;
+}
+
+type Outcome = { kind: "answer"; answer: string } | { kind: "behaviour"; note: string } | { kind: "infra"; why: string } | { kind: "aborted"; why: "busy" | "status" };
+type Watch = { agentUrl: string; token: string; pollMs: number };
+
+/**
+ * Resolve to "busy" or "status" as soon as the agent reports a submission in flight, or its status cannot be read
+ * (fails closed, like the check before a case). Polls every `pollMs` until `stop()` is called; stop() also ends a
+ * wait in progress, so nothing of this outlives the case.
+ */
+function watchBusy(w: Watch): { hit: Promise<"busy" | "status">; stop: () => void } {
+	let stopped = false, timer: ReturnType<typeof setTimeout> | undefined, wake: (() => void) | undefined;
+	const hit = new Promise<"busy" | "status">((resolve) => {
+		const loop = async () => {
+			while (!stopped) {
+				await new Promise<void>((r) => { wake = r; timer = setTimeout(r, w.pollMs); });
+				if (stopped) return;
+				try { if (await readBusy(w.agentUrl, w.token)) { if (!stopped) resolve("busy"); return; } }
+				catch { if (!stopped) resolve("status"); return; }
+			}
+		};
+		void loop();
+	});
+	return { hit, stop: () => { stopped = true; if (timer) clearTimeout(timer); wake?.(); } };
+}
+
+/** Run one case in a fresh in-memory Harness with fresh replay tools, submitting `prompt` (see promptFor). */
+async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string, models: any, compaction: CompactionPolicy, limitMs: number, w: Watch) {
+	// The case as submitted: replay's `seen` (the scorer's grounding source) starts with the prompt the model really got.
+	const rt = replayTools({ ...c, prompt }, defs);
+	const registry = createRegistry();
+	registry.install(defineExtension({ name: "vmh000-replay", tools: rt.tools as any }));
+	// The live agent's settings (main.ts): stream timeout, retries and the compaction policy from model.conf.
+	const harness = await Harness.open(new MemoryStorage(), { models, registry, settings: { stream: { timeoutMs: 300_000 }, retry: { maxRetries: 3 }, compaction } } as any, context);
+	let outcome: Outcome;
+	let conv: any;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const watch = watchBusy(w);
+	try {
+		conv = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "ollama", modelId }, instructions: INSTRUCTIONS, maxTurns: MAX_TURNS } } as any, context);
+		const sub: any = await conv.submit({ type: "input", content: prompt } as any, context);
+		const limit = new Promise<"timeout">((ok) => { timer = setTimeout(() => ok("timeout"), limitMs); });
+		const settled: any = await Promise.race([sub.wait(context), limit, watch.hit]);
+		if (settled === "busy" || settled === "status") outcome = { kind: "aborted", why: settled };
+		else if (settled === "timeout") outcome = { kind: "behaviour", note: `timeout: no answer within ${Math.round(limitMs / 1000)} s` };
+		else if (settled.status === "done" && settled.answer !== undefined) {
+			const e: any = await conv.commit((tx: any) => tx.entry(AssistantEntry, settled.answer), context);
+			const content = e?.model?.[0]?.content;
+			const answer = typeof content === "string" ? content : Array.isArray(content) ? content.filter((p: any) => p.type === "text").map((p: any) => p.text).join("") : "";
+			outcome = { kind: "answer", answer };
+		} else if (settled.reason === "turn_limit") outcome = { kind: "behaviour", note: `turn_limit: no answer within ${MAX_TURNS} turns` };
+		else outcome = { kind: "infra", why: `${settled.status}${settled.reason ? ` (${settled.reason})` : ""}` };
+	} catch (e: any) {
+		outcome = { kind: "infra", why: String(e?.message ?? e).slice(0, 160) };
+	} finally {
+		if (timer) clearTimeout(timer);
+		watch.stop();
+	}
+	const stray = conv ? await uninstalledCalls(conv, new Set(defs.map((d) => d.name))) : 0;
+	// Stop whatever still runs (a timed-out or aborted model call keeps going otherwise, holding the model slot), then
+	// close; neither may hang the run.
+	const bounded = (p: Promise<unknown>) => Promise.race([p.catch(() => undefined), new Promise((r) => setTimeout(r, 10_000))]);
+	if (conv && outcome.kind !== "answer") await bounded(conv.abort(context));
+	await bounded(harness.close(context));
+	// Calls to tools that are not installed count as calls (budget) and as unmatched (no recording served).
+	const st = rt.stats();
+	return { outcome, seen: rt.seen, stats: { calls: st.calls + stray, unmatched: st.unmatched + stray } };
+}
+
+async function main(): Promise<number> {
+	const usage = "usage: run.ts --cases <dir> [--cases <dir>]... --labels <file> [--labels <file>]... --model <id> --out <dir> [--only id,id] [--resume] [--max N]";
+	let a: Args;
+	try { a = parseArgs(process.argv.slice(2)); }
+	catch (e: any) { say(`eval: ${e.message}; ${usage}`); return 64; }
+	const llmUrl = process.env.EVAL_LLM_URL ?? "http://127.0.0.1:11435/v1";
+	const agentUrl = (process.env.AGENT_URL ?? "http://localhost:8470").replace(/\/+$/, "");
+	const llmToken = process.env.AGENT_LLM_TOKEN ?? "";
+	const apiToken = process.env.AGENT_API_TOKEN ?? "";
+	if (!llmToken || !apiToken) { say("eval: AGENT_LLM_TOKEN and AGENT_API_TOKEN must be set (run through run.sh)"); return 64; }
+	const stepMs = envInt("EVAL_BUSY_STEP_MS", 30_000, 10);
+	const pollMs = envInt("EVAL_BUSY_POLL_MS", 5_000, 10);
+	const limitMs = envInt("EVAL_CASE_LIMIT_MS", 480_000, 100);
+	const busyMaxMs = envInt("EVAL_BUSY_MAX_MS", 2 * 3600_000, 10); // the longest the runner waits for an idle agent
+	const contextWindow = envInt("MODEL_CONTEXT", 65536, 4096);
+	const maxTokens = Math.min(envInt("MODEL_MAX_TOKENS", 8192, 256), contextWindow - 1);
+
+	// Inputs are validated, and the agent asked once, BEFORE anything of an earlier run is touched: a labels typo, a
+	// wrong --cases path, a bad compaction value or a stopped agent must not wipe the previous results or summary.
+	let compaction: CompactionPolicy;
+	try { compaction = resolveCompaction(contextWindow, maxTokens, { reserve: process.env.COMPACT_RESERVE, background: process.env.COMPACT_BACKGROUND, keepRecent: process.env.COMPACT_KEEP_RECENT }); }
+	catch (e: any) { say(`eval: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+	const settings: RunSettings = { context: contextWindow, maxTokens, reserve: compaction.reserveTokens, background: compaction.backgroundTokens, keepRecent: compaction.keepRecentTokens };
+	let labels: Map<string, Label>, all: Case[];
+	try { labels = loadLabelSet(a.labels); all = loadCaseSet(a.cases); }
+	catch (e: any) { say(`eval: ${String(e?.message ?? e).slice(0, 200)}`); return 65; }
+	if (!all.length) { say(`eval: no cases in ${a.cases.join(", ")}`); return 65; }
+	const selected = a.only ? all.filter((c) => a.only!.has(c.id)) : all;
+	if (!selected.length) { say("eval: --only names no case in the cases folders"); return 65; }
+	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
+	catch (e: any) { say(`eval: ${e.message}; nothing run, earlier results left as they were`); return e instanceof BusyTooLong ? 5 : 3; }
+
+	const pv = promptVersion();
+	const labelOf = (c: Case): Label => labels.get(c.id) ?? defaultLabel(c);
+	const today: Today = {
+		model: a.model, pv, settings: settingsKey(settings), scorer: SCORER_VERSION,
+		caseHashes: new Map(all.map((c) => [c.id, caseHash(c)])),
+		labelHashes: new Map(all.map((c) => [c.id, labelHash(labelOf(c))])),
+	};
+	fs.mkdirSync(a.out, { recursive: true, mode: 0o700 });
+	fs.chmodSync(a.out, 0o700);
+	const base = path.join(a.out, `${modelFileKey(a.model)}__${pv}`);
+	const resFile = `${base}.jsonl`, sumFile = `${base}.summary.json`;
+	fs.rmSync(sumFile, { force: true });
+	let cases: Case[];
+	let done = 0;
+	if (a.resume) {
+		// Skip only cases with a CURRENT line (same case, label and settings); stale ones run again.
+		const doneIds = new Set(readResults(resFile).filter((l) => isCurrent(l, today)).map((l) => l.id));
+		done = selected.filter((c) => doneIds.has(c.id)).length;
+		cases = selected.filter((c) => !doneIds.has(c.id));
+		if (a.max) cases = cases.slice(0, a.max);
+	} else {
+		// A fresh run of the cases about to run (after --only and --max): drop their lines for this model and prompt
+		// version, keep every other line. Without --only or --max that is the whole set, as before.
+		cases = a.max ? selected.slice(0, a.max) : selected;
+		const rerun = new Set(cases.map((c) => c.id));
+		const kept = readResults(resFile).filter((l) => !(l && rerun.has(l.id) && l.model === a.model && l.promptVersion === pv));
+		write600(resFile, kept.map((l) => JSON.stringify(l) + "\n").join(""));
+	}
+
+	const model: Model<"openai-completions"> = {
+		id: a.model, name: a.model, api: "openai-completions", provider: "ollama", baseUrl: llmUrl,
+		reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow, maxTokens,
+	};
+	const models = createModels();
+	models.setProvider(createProvider({
+		id: "ollama", name: "Ollama (eval)", baseUrl: llmUrl,
+		auth: { apiKey: { name: "Ollama", resolve: async () => ({ auth: { apiKey: llmToken } }) } },
+		models: [model], api: openAICompletionsApi(),
+	}));
+	const defs = readToolDefs();
+	// Grounding of VM names: the union over EVERY loaded case, so a site VM name the model invents is a candidate even
+	// when this case's own recordings never mention it.
+	const vmNames = [...new Set(all.flatMap(vmNamesOf))];
+	say(`eval: ${cases.length} case(s) to run for ${a.model}, prompt version ${pv}${done ? `, ${done} already scored` : ""}`);
+
+	let infra = 0, aborted = 0;
+	const w: Watch = { agentUrl, token: apiToken, pollMs };
+	for (const c of cases) {
+		try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
+		catch (e: any) { say(`eval: ${e.message}; no summary written`); return e instanceof BusyTooLong ? 5 : 3; }
+		const t0 = Date.now();
+		const p = promptFor(c);
+		const r = await runCase(c, p.text, defs, a.model, models, compaction, limitMs, w);
+		const label = labelOf(c);
+		const stamp = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, at: new Date().toISOString(), ms: Date.now() - t0,
+			caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings, scorer: SCORER_VERSION, prompt: p.how };
+		if (r.outcome.kind === "infra") { infra += 1; say(`eval: ${c.id}: not scored, model run failed: ${r.outcome.why}`); continue; }
+		if (r.outcome.kind === "aborted") {
+			// Left unscored: the line says why, never counts (isCurrent), and --resume runs the case again.
+			aborted += 1;
+			write600(resFile, JSON.stringify({ ...stamp, aborted: r.outcome.why }) + "\n", true);
+			say(`eval: ${c.id}: aborted, ${r.outcome.why === "busy" ? "the agent became busy" : "the agent status could not be read"}; not scored`);
+			continue;
+		}
+		const answer = r.outcome.kind === "answer" ? r.outcome.answer : "";
+		// The model was shown the instructions too: what it quotes from them (the XO address) is grounded.
+		const s: Score = score(c, label, answer, [INSTRUCTIONS, ...r.seen], r.stats.calls, r.stats.unmatched, vmNames);
+		const line = { ...stamp, answer: answer.slice(0, ANSWER_LIMIT), ...s, ...(r.outcome.kind === "behaviour" ? { note: r.outcome.note } : {}) };
+		write600(resFile, JSON.stringify(line) + "\n", true);
+		say(`eval: ${c.id}: ${s.pass ? "pass" : "FAIL"} (${s.verdictGot}, ${s.calls} calls, ${s.unmatched} unmatched, ${s.ungrounded.length} ungrounded${r.outcome.kind === "behaviour" ? `; ${r.outcome.note}` : ""})`);
+	}
+	// A summary only for a run in which every case was scored: the gate must never read a run with holes as complete.
+	if (infra || aborted) {
+		say(`eval: ${infra + aborted} case(s) not scored (${infra} model run failed, ${aborted} aborted); no summary written: rerun with --resume`);
+		return 2;
+	}
+	const sum = writeSummary(today, resFile, sumFile, labels, all.map((c) => c.id), settings);
+	say(`eval: ${sum.passed}/${sum.cases} passed (${sum.reviewedPassed}/${sum.reviewedCases} reviewed)${sum.complete ? "" : `; incomplete: ${sum.cases} of ${sum.total} cases scored`}`);
+	return 0;
+}
+
+/** The summary from the whole results file: the last CURRENT line per case id (isCurrent: this model, prompt version,
+ *  case, label, settings and scorer version), only ids of the loaded case set (`ids`). `total` = the size of that set; `complete` =
+ *  every case of it has a current line. A run with --only or --max that leaves cases unscored, or one whose earlier
+ *  lines went stale (a corrected label), is complete:false, and the gate refuses any summary whose complete is not
+ *  true. caseSet and labelSet identify the case contents and labels; the gate compares two runs only when both match. */
+function writeSummary(t: Today, resFile: string, sumFile: string, labels: Map<string, Label>, ids: string[], settings: RunSettings) {
+	const want = new Set(ids);
+	const last = new Map<string, any>();
+	for (const l of readResults(resFile)) if (want.has(l?.id) && isCurrent(l, t)) last.set(l.id, l);
+	const rows = [...last.values()];
+	const reviewed = rows.filter((l) => labels.get(l.id)?.reviewed === true);
+	const sum = { model: t.model, promptVersion: t.pv, total: want.size, complete: rows.length === want.size, cases: rows.length, passed: rows.filter((l) => l.pass === true).length,
+		reviewedCases: reviewed.length, reviewedPassed: reviewed.filter((l) => l.pass === true).length,
+		ungroundedTotal: rows.reduce((n, l) => n + (Array.isArray(l.ungrounded) ? l.ungrounded.length : 0), 0),
+		caseSet: setHash(t.caseHashes), labelSet: setHash(t.labelHashes), settings, scorer: t.scorer,
+		// Triage prompts re-rendered through today's triagePrompt, and those kept as recorded (they did not parse).
+		triageRendered: rows.filter((l) => l.kind === "triage" && l.prompt === "rendered").length,
+		triageRecorded: rows.filter((l) => l.kind === "triage" && l.prompt !== "rendered").length,
+		at: new Date().toISOString() };
+	write600(sumFile, JSON.stringify(sum, null, 2) + "\n");
+	return sum;
+}
+
+// Any unexpected error ends the run with one line, never a stack trace (it could quote case data at length).
+if (import.meta.main) process.exit(await main().catch((e: any) => { say(`eval: failed: ${String(e?.message ?? e).slice(0, 200)}`); return 1; }));

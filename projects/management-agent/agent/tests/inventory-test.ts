@@ -474,7 +474,9 @@ function fakeRes() {
 
 	const here = fileURLToPath(new URL(".", import.meta.url));
 	const mainTs = readFileSync(join(here, "../src/main.ts"), "utf8");
-	check("main.ts: vm_inventory is in the triage prompt's tool list", /Investigate with the read-only tools \([^)]*\bvm_inventory\b/.test(mainTs));
+	// Since Wave 1.4 the triage prompt's text lives in src/triage-prompt.ts (shared with the eval harness).
+	const triageTs = readFileSync(join(here, "../src/triage-prompt.ts"), "utf8");
+	check("triage-prompt.ts: vm_inventory is in the triage prompt's tool list", /Investigate with the read-only tools \([^)]*\bvm_inventory\b/.test(triageTs));
 	check("main.ts: AGENT_PHASE is 13 (W0.6: phase 13 reported, as the broker's BROKER_PHASE)", /const AGENT_PHASE = 13;/.test(mainTs));
 	check("main.ts: the duties get inventoryAlerts from INVENTORY_ALERTS", /inventoryAlerts: env\("INVENTORY_ALERTS", "0"\) === "1"/.test(mainTs));
 	// F23 (2026-12-02): the LLM proxy's token reaches the model client and the duties, and Compose/up.sh mount it.

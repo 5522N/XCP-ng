@@ -92,7 +92,7 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
 | Changed | Run |
 |---|---|
 | `broker/` | `cd projects/management-agent/broker && node broker.ts --selftest` (must end `SELFTEST PASS`) |
-| `agent/src/`, `agent/cli.ts` | `node projects/management-agent/agent/tests/<name>-test.ts` for archive, cli, duties, logsweep, sandbox, scrub, tools, inventory, window, ledger |
+| `agent/src/`, `agent/cli.ts`, `agent/eval/`, `agent/set-model.sh` | `node projects/management-agent/agent/tests/<name>-test.ts` for archive, cli, duties, logsweep, sandbox, scrub, tools, inventory, window, ledger, compaction, eval-extract, eval-seed, eval-score, eval-replay, eval-gate |
 | `agent/web/` | `node projects/management-agent/agent/web-dev/build-mockup.mjs <out.html>`, then `ui-test.mjs <out.html>`, `scene3d-test.mjs <out.html> <shots-dir>` and `scene3d-layout-test.mjs` |
 | `.githooks/` | `.githooks/pre-commit --selftest` |
 | `.claude/hooks/secret-guard.sh` | `bash .claude/hooks/secret-guard-test.sh` |
