@@ -234,6 +234,16 @@ export const MOCK_MISC = {
 	srs: [{ name: "Local storage", uuid: "sr-0001", type: "lvm", size_gib: 3576, allocated_gib: 2410, physical_used_gib: 1980, physical_used_pct: 55.4 }],
 	health: { failures: 0, checked_at: iso(0.1), checks: [["PASS", "xo api", "answers in 120 ms"], ["PASS", "storage", "55 % used"], ["PASS", "raid", "logical drive OK"], ["PASS", "dom0 memory", "4.1 GiB free"], ["PASS", "backups", "last run succeeded"], ["INFO", "uptime", "23 d"]].map(([result, check, detail]) => ({ result, check, detail })) },
 	lock: { held: false },
+	// Phase 13: GET /v1/firmware as the broker serves it. Placeholder versions only. The third row has no published
+	// version and a running version carrying markup, which the console must show as plain text.
+	firmware: {
+		latest: { at: iso(2), components: [
+			{ component: "ilo4", running: "2.82", published: "2.99", catalogue_key: "ilo4-2.99", state: "update-catalogued" },
+			{ component: "h240", running: "7.00", published: "7.00", catalogue_key: null, state: "current" },
+			{ component: "system-rom", running: "U19 2.84 <b>not markup</b>", published: null, catalogue_key: null, state: "not-published" },
+		] },
+		schedule: null,
+	},
 	// Phase 12: GET /v1/hardware as the broker serves it (hardware.ts status()). Placeholder values only. The controller reads
 	// 45 C against its fixed 80 C limit (56.25 %); Fan 6 reads nothing (missing) and Fan 7 is a known-missing bay.
 	hardware: {

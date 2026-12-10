@@ -296,6 +296,16 @@ await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); awa
 check("hardware: between dom0 reads the controller shows its last real reading with its age (52 of 80 C, 3 min ago)", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "65%" && /52 C of 80 C · 3 min ago/.test(await ev(`document.querySelector("#hw .hw-ctrl").textContent`)) && !/no temperature/.test(await ev(`document.querySelector("#hw .hw-ctrl").textContent`)));
 await ev(`(window.__mock.hwVariant.v = "ok", true)`);
 
+// Phase 13: firmware rows under the hardware section (GET /v1/firmware through the "firmware" view verb).
+check("firmware: three rows (iLO, array controller, system ROM) with running and published versions", (await ev(`document.querySelectorAll("#hw-firmware .fw-row").length`)) === 3 && /ilo4[^|]*2\.82/.test(await ev(`document.querySelector("#hw-firmware .fw-row").textContent`)));
+check("firmware: an update-catalogued row shows its target version and a state word", /update catalogued/.test(await ev(`document.querySelector("#hw-firmware .fw-row").textContent`)) && /2\.99/.test(await ev(`document.querySelector("#hw-firmware .fw-row").textContent`)) && (await ev(`[...document.querySelectorAll("#hw-firmware .fw-row .tag")].every((e) => e.textContent.trim().length > 0)`)) === true);
+check("firmware: a current row and a not-published row each carry their own state word; a null version reads as unknown", /current/.test(await ev(`document.querySelectorAll("#hw-firmware .fw-row")[1].textContent`)) && /not published/.test(await ev(`document.querySelectorAll("#hw-firmware .fw-row")[2].textContent`)) && /unknown|none published/.test(await ev(`document.querySelectorAll("#hw-firmware .fw-row")[2].textContent`)));
+check("firmware: text only (markup in a version stays text, no elements inside rows besides the tag)", (await ev(`document.querySelectorAll("#hw-firmware b, #hw-firmware img").length`)) === 0 && /<b>not markup/.test(await ev(`document.querySelector("#hw-firmware").textContent`)));
+await ev(`(window.__mock.fwVariant.v = "none", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(500);
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(900);
+check("firmware: before any check the section says not checked yet and shows no rows", /not checked yet/.test(await ev(`document.querySelector("#hw-firmware").textContent`)) && (await ev(`document.querySelectorAll("#hw-firmware .fw-row").length`)) === 0);
+await ev(`(window.__mock.fwVariant.v = "ok", true)`);
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================

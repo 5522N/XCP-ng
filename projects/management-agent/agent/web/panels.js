@@ -37,7 +37,7 @@ export async function renderHostMini() {
 
 export async function renderHost() {
 	// The hardware monitor is optional (an older broker has no /v1/hardware): its section is left out when the read fails.
-	const [host, srs, health, patch, hw] = await Promise.all([view("host"), view("srs"), panelCache.health ? Promise.resolve(panelCache.health) : view("health"), view("patch-status"), view("hardware").catch(() => null)]);
+	const [host, srs, health, patch, hw, fw] = await Promise.all([view("host"), view("srs"), panelCache.health ? Promise.resolve(panelCache.health) : view("health"), view("patch-status"), view("hardware").catch(() => null), view("firmware").catch(() => null)]);
 	const sr = srs.find((s) => s.name === "Local storage") ?? srs[0];
 	const stat = (label, value, delta, accent) => h("div", { class: `stat${accent ? " accent-rule" : ""}` }, h("div", { class: "label muted", text: label }), h("div", { class: "value num", text: value }), h("div", { class: "delta", text: delta }));
 	const checks = health.checks;
@@ -49,6 +49,7 @@ export async function renderHost() {
 			stat("health checks", `${checks.filter((c) => c.result === "PASS").length}/${checks.filter((c) => c.result !== "INFO").length}`, `checked ${fmtDate(health.checked_at)}`, true),
 			stat("next patch day", fmtDate(patch.next_run_day).slice(0, 10), patch.overdue ? "overdue" : `last done ${patch.last_month_done ?? "never"}`)),
 		hw && typeof hw === "object" && !hw.error ? renderHardware(hw) : null,
+		fw && typeof fw === "object" && !fw.error ? renderFirmware(fw) : null,
 		h("div", { class: "section-label", text: "health checks" }),
 		h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "result" }), h("th", { text: "check" }), h("th", { text: "detail" }))),
 			h("tbody", {}, checks.map((c) => h("tr", {}, h("td", {}, h("span", { class: `status ${c.result === "PASS" ? "ok" : c.result === "FAIL" ? "fail" : "info"}`, text: c.result })), h("td", { text: c.check }), h("td", { class: "mono", text: c.detail.trim() }))))),
@@ -137,6 +138,33 @@ export function renderHardware(hw) {
 		h("div", { class: "hw-last hint", text: acts.join(" · ") }),
 		h("div", { class: "section-label", text: "iLO integrated management log · newest 5" }),
 		iml.length ? h("ul", { class: "hw-iml" }, iml.map((e) => h("li", { text: `${fmtDate(e.created)} · ${clip(e.severity, 12)} · ${clip(e.message)}` }))) : h("div", { class: "hint", text: "no entries" }));
+}
+
+// ---- firmware (phase 13): GET /v1/firmware through the "firmware" view verb ------------------------------------------------
+/** State words shown on each row (the word carries the meaning; the tag colour only echoes it). An unlisted state is shown
+ *  clipped as received, never hidden. */
+const FW_STATES = { "current": ["current", "muted"], "update-catalogued": ["update catalogued", "warn"], "update-not-catalogued": ["update published, not catalogued", "warn"], "not-published": ["not published", "muted"], "unknown": ["unknown", "muted"] };
+
+/** One row per component of the latest check: component, running version, published version (the target of an update),
+ *  state word. Every value is host or HPE data, so it goes in through textContent only and is clipped. Read-only: a
+ *  firmware change is proposed through the agent and approved with Touch ID, never from this page. */
+export function renderFirmware(fw) {
+	const latest = fw.latest && typeof fw.latest === "object" ? fw.latest : null;
+	const comps = latest && Array.isArray(latest.components) ? latest.components : [];
+	const head = h("div", { class: "section-label", text: "firmware" });
+	if (!latest) return h("div", { id: "hw-firmware", class: "hw-firmware" }, head, h("div", { class: "hint", text: "not checked yet" }));
+	const rows = comps.slice(0, 8).map((c) => {
+		const [word, tone] = FW_STATES[c.state] ?? [clip(c.state, 40) || "unknown", "muted"];
+		const ver = (v, none) => (typeof v === "string" && v ? clip(v, 40) : none);
+		return h("div", { class: "fw-row hw-block" },
+			h("span", { class: "hw-item", text: clip(c.component, 20) || "?" }),
+			h("span", { class: "mono", text: `running ${ver(c.running, "unknown")}` }),
+			h("span", { class: "mono", text: `published ${ver(c.published, "none published")}` }),
+			h("span", { class: `tag ${tone}`, text: word }));
+	});
+	return h("div", { id: "hw-firmware", class: "hw-firmware" }, head,
+		h("div", { class: "hint", text: `checked ${fmtDate(latest.at)}` }),
+		rows.length ? rows : h("div", { class: "hint", text: "no components reported" }));
 }
 
 export async function renderBackups() {

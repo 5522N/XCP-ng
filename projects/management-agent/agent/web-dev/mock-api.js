@@ -31,6 +31,8 @@ const json = (body, status = 200) => Promise.resolve({ status, body: structuredC
 const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
 /** "ok" or "critical": which hardware fixture GET /api/view/hardware serves (the ui-test flips it). */
 export const hwVariant = { v: "ok" };
+/** "ok" or "none": which firmware fixture GET /api/view/firmware serves ("none" = no check has run yet, latest null). */
+export const fwVariant = { v: "ok" };
 const refresh = { runningUntil: 0, last: new Map() };
 
 export async function mockApi(path, opts = {}) {
@@ -53,6 +55,7 @@ export async function mockApi(path, opts = {}) {
 			case "inventory": return json({ ...MOCK_INVENTORY, running: Date.now() < refresh.runningUntil });
 			case "networks": return json(MOCK_NETWORKS);
 			case "hardware": return json(hwVariant.v === "critical" ? mockHardwareCritical() : hwVariant.v === "between" ? mockHardwareBetween() : MOCK_MISC.hardware);
+			case "firmware": return json(fwVariant.v === "none" ? { latest: null, schedule: null } : MOCK_MISC.firmware);
 			case "vm": { const v = mockVm(name); return v ? json(v) : json({ error: `no VM called ${name}` }, 404); }
 			case "vm-inventory": { const e = MOCK_INVENTORY.vms.find((x) => x.vm === name); return e ? json(e) : json({ error: `no VM called ${name}` }, 404); }
 			case "vm-stats": { const s = mockStats(name); return s ? json(s) : json({ error: `no VM called ${name}` }, 404); }
