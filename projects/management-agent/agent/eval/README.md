@@ -40,3 +40,23 @@ The labels file is a JSON array, edited by hand, one object per case:
 
 `defaultLabel` proposes a starting label: `expected` when the reference's SUMMARY line starts with "expected",
 otherwise `fault`; the default forbidden phrases; budget `max(6, 2 x recorded calls)`; `reviewed: false`.
+
+## Gate (set-model.sh)
+
+    node projects/management-agent/agent/eval/gate.ts <results dir> <current model> <candidate model> <prompt version>
+
+Reads the runner's `<model key>__<prompt version>.summary.json` files (`modelFileKey` in `gate.ts` is the file-name
+rule: every character outside `[A-Za-z0-9._-]` becomes `_`). Only REVIEWED cases count, and only summaries for the
+current prompt version. Exit codes: 0 the candidate may replace the current model (its reviewed pass ratio is not
+lower and its ungrounded total is not higher); 3 refused (one line, for example
+`candidate scores 31/40, current 35/40: refused`); 4 no usable eval (`no eval for <model> at prompt <v>: run
+agent/eval/run.sh first`, also when a summary has no reviewed case); 2 wrong arguments.
+
+`set-model.sh <model>` runs the gate after validating the new setting and before it loads or pins the model, so a
+refused model leaves `model.conf` and the loaded model untouched. The prompt version comes from
+`node agent/eval/prompt-version.ts`; when that file is missing or fails, the result is "no eval available" (refused).
+The results folder is `~/.local/share/vmh000-xcpng/eval/results`.
+
+`SETMODEL_SKIP_EVAL=1` (exactly 1) is the owner's override: `set-model.sh` prints "eval gate skipped by
+SETMODEL_SKIP_EVAL=1" and appends that line to `projects/xcpng-migration/LOG.md` through `log-append.py`. Needed
+until the first eval results exist.

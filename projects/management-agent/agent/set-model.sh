@@ -106,6 +106,38 @@ if ! (( maxctx == 0 || eff <= maxctx )); then
   exit 1
 fi
 
+# Eval gate (Wave 1.4, Task 5): the candidate must not score below the current model on the agent's own recorded
+# investigations (reviewed cases only, at the CURRENT prompt version) nor make more ungrounded claims; see
+# agent/eval/gate.ts. It runs BEFORE the model is loaded, so a refused model is never loaded or pinned, and
+# model.conf stays as it was. No eval data means no switch, unless the owner overrides with SETMODEL_SKIP_EVAL=1
+# (exactly 1), which is printed and appended to the project LOG.md. SETMODEL_RESULTS_DIR and SETMODEL_LOG exist
+# for the stub test (tests/eval-gate-test.ts), which cuts this block out between its markers and sources it alone.
+# BEGIN eval gate
+eval_gate() {
+  local cur=$1 cand=$2 resdir=${SETMODEL_RESULTS_DIR:-$HOME/.local/share/vmh000-xcpng/eval/results} pv gout gcode
+  if [[ ${SETMODEL_SKIP_EVAL-} == 1 ]]; then
+    print -u2 "set-model: eval gate skipped by SETMODEL_SKIP_EVAL=1"
+    print -r -- "**$(date +%H:%M) Eval gate skipped** (set-model.sh): eval gate skipped by SETMODEL_SKIP_EVAL=1 (switching ${cur:-?} to ${cand//[^[:print:]]/ })" \
+      | /usr/bin/python3 -I $here/../../xcpng-migration/scripts/log-append.py ${SETMODEL_LOG:-$here/../../xcpng-migration/LOG.md} $(date +%F) \
+      || print -u2 "set-model: could not append the skip to LOG.md (carrying on: the override was explicit)"
+    return 0
+  fi
+  # The prompt version comes from the eval harness itself; a missing helper means the harness is not installed.
+  if [[ ! -f $here/eval/prompt-version.ts ]] || ! pv=$(node $here/eval/prompt-version.ts 2>/dev/null) || [[ -z $pv ]]; then
+    print -u2 "set-model: no eval available (agent/eval/prompt-version.ts missing or failing): run agent/eval/run.sh first, or set SETMODEL_SKIP_EVAL=1 to override (logged)"
+    return 4
+  fi
+  gcode=0; gout=$(node $here/eval/gate.ts $resdir "$cur" "$cand" $pv 2>&1) || gcode=$?
+  if (( gcode != 0 )); then
+    print -u2 "set-model: refused by the eval gate: $gout (override with SETMODEL_SKIP_EVAL=1, logged)"
+    return $gcode
+  fi
+  print "set-model: $gout"
+}
+# END eval gate
+cur_model=$(unset AGENT_MODEL AGENT_MODEL_CONTEXT AGENT_MODEL_MAX_TOKENS AGENT_LOGSWEEP_ALERTS AGENT_LOGSWEEP_WIN_ALERTS AGENT_INVENTORY_ALERTS; source $here/model.sh >/dev/null 2>&1 && print -r -- $AGENT_MODEL) || cur_model=
+eval_gate "$cur_model" $model || { \rm -f -- $tmp; exit 1; }
+
 # Load the model BEFORE model.conf changes (a short request; the first load of a large model can take minutes).
 print "set-model: loading $model in the agent's Ollama…"
 if ! /usr/bin/python3 -I -c 'import json,sys; print(json.dumps({"model": sys.argv[1], "prompt": "ok", "stream": False, "options": {"num_predict": 1}}))' $model \
