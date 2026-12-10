@@ -200,6 +200,8 @@ print -r -- "$out" | grep '^PUSH' | grep -qE '192\.0\.2|127\.0\.0|guest-|agent-g
 # B. a guest that never halts: no flash, no reboot, the halted ones back, autopilot back
 run_scn test-h240-9.99 rc=1 stuck-$GB
 [[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 guest-halt: guest-b did not halt"* ]] && ok "stuck guest: FIRMWARE_FAILED guest-halt" || bad "stuck guest: rc $rc last '$last'"
+# R8: a failure is pushed at emergency priority ("PUSH! "), and the normal start push stays "PUSH ".
+[[ $out == *$'\n'"PUSH! Firmware h240 FAILED (guest-halt): see the plan"* && $out == *$'\n'"PUSH Firmware update started: h240"* ]] && ok "stuck guest: the failure push is an emergency line (PUSH!), the start push a normal one" || bad "stuck guest: PUSH!/PUSH lines wrong"
 ! has "'install'" && ! has "host-reboot" && ok "stuck guest: no flash, no reboot" || bad "stuck guest: flashed or rebooted"
 has "xe vm-start uuid=$GA" && ! has "xe vm-shutdown uuid=$XO" && ok "stuck guest: the halted guest started again; XO never shut down" || bad "stuck guest: restart wrong"
 has "'cleanup'" && ok "stuck guest: package removed from dom0" || bad "stuck guest: no cleanup"

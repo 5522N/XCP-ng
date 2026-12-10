@@ -26,6 +26,7 @@ import { WINDOW_MAX_VMS, WINDOW_MIN, type Delegations } from "./delegations.ts";
 import { parseGuestOpMeta, type Activity, type ActivityRecord } from "./activity.ts";
 import { FW_KEY_RE, type FwEntry } from "./firmwarecatalogue.ts";
 import { fwLess, type FwComponentName } from "./firmware.ts";
+import { pushText } from "./hardware.ts";
 
 export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
 export type Plan = {
@@ -40,6 +41,8 @@ export type Plan = {
 	// asked_by (phase 10 stage 4): the conversation that proposed the plan (the caller's as_owner), for the activity log.
 	asked_by?: string;
 	result?: unknown; job?: { pid: number; pidStart?: string; started: string; finished?: string; exit?: number; log: string; exitFile: string };
+	/** R8 (host_firmware only): how far the job log has been read for PUSH lines (bytes) and how many pushes were sent. */
+	pushes?: { offset: number; sent: number };
 };
 
 type Deps = {
@@ -84,6 +87,9 @@ type Deps = {
 	backups?: () => Promise<{ jobs: { name: string; kind: string }[]; recent_runs: { job: string; status: string; started: string }[] }>;
 	/** Why the ops lock is held now (another plan, a script under with-ops-lock.sh, the monthly patch run), or null when free. */
 	lockHeld?: () => string | null;
+	/** R8: the broker's push sender (push.ts, as the hardware monitor uses it; it scrubs site values). Without it the PUSH
+	 *  lines of a firmware job are read and dropped (the offset still moves, so nothing is sent late). */
+	push?: (prio: 0 | 2, title: string, text: string) => Promise<void>;
 };
 /** What host_firmware needs from the hardware monitor (broker.ts builds it from hardware.ts status() and openEpisodes()). */
 export type HwGate = { running: boolean; enabled: boolean; last_complete_tick: string | null; findings: { key: string; level: string; text?: string }[]; a1_open: boolean; a2_open: boolean };
@@ -94,6 +100,11 @@ export const FW_BACKUP_MAX_AGE_MS = 26 * 3600_000;
 export const FW_HW_FRESH_MS = 10 * 60_000;
 /** Phase 13: the card text for a host reboot (the owner's words in the design, verbatim). */
 export const FW_HOST_REBOOT_TEXT = "host reboot: every running guest is shut down and restarted (about 25 min; Sentinel heartbeat gaps)";
+/** R8: a firmware job's pushes. firmware-apply.sh's push() prints "PUSH <text>" (normal priority) or "PUSH! <text>"
+ *  (emergency: a failure, or a host that did not come back); only lines that START that way count. At most FW_PUSH_MAX per
+ *  job (a runaway loop must not flood the owner's phone), at most FW_PUSH_READ bytes of new log read per pass. */
+export const FW_PUSH_MAX = 10, FW_PUSH_READ = 1024 * 1024, FW_PUSH_TITLE = "Firmware update";
+const FW_PUSH_RE = /^PUSH(!?) (.+)$/;
 /** Why the latest VM backup does not allow a host reboot, or null when it does: the newest run of any job of kind "vm"
  *  (XO's backup log, newest first in /v1/backups but sorted again here) must be exactly "success" and have started within
  *  FW_BACKUP_MAX_AGE_MS. A run still pending or running is not a success (a reboot would cut it off). Pure, for the self-test. */
@@ -1093,6 +1104,45 @@ export function createPlans(d: Deps) {
 		if (m !== lastLogged) { lastLogged = m; console.error(`${new Date().toISOString()} plans: poll failed: ${m}`); }
 	};
 	let lastLogged = "";
+	/** R8: forward the new PUSH lines of a host_firmware job's log, from the offset kept in the plan record. Only COMPLETE
+	 *  lines are read while the job runs; when it has ended (`final`), the unterminated last line counts too. The new offset
+	 *  and count are SAVED BEFORE any push is sent, so a line is pushed at most once, also across a broker restart (a crash
+	 *  in between loses that push rather than repeating it). Sending does not block the poll; a failed send is logged.
+	 *  Text: hardware.ts pushText (one line, no link, no address, 200 characters), then push.ts scrubs site values. */
+	function forwardPushes(p: Plan, final: boolean) {
+		const j = p.job;
+		if (p.verb !== "host_firmware" || !j || !existsSync(j.log)) return;
+		const st = p.pushes ?? { offset: 0, sent: 0 };
+		let buf: Buffer;
+		const fd = openSync(j.log, "r");
+		try {
+			const size = fstatSync(fd).size;
+			if (size <= st.offset) return;
+			buf = Buffer.alloc(Math.min(size - st.offset, FW_PUSH_READ));
+			let n = 0;
+			while (n < buf.length) { const r = readSync(fd, buf, n, buf.length - n, st.offset + n); if (r === 0) break; n += r; }
+			buf = buf.subarray(0, n);
+			// A whole read window without a line break (one huge line) is skipped, so the reader never stalls on it.
+			const nl = buf.lastIndexOf(0x0a);
+			const atEnd = st.offset + n >= size;
+			const take = final && atEnd ? n : nl >= 0 ? nl + 1 : n === FW_PUSH_READ ? n : 0;
+			if (take === 0) return;
+			buf = buf.subarray(0, take);
+		} finally { closeSync(fd); }
+		const out: { prio: 0 | 2; text: string }[] = [];
+		for (const line of buf.toString("utf8").split("\n")) {
+			const m = FW_PUSH_RE.exec(line.replace(/\r$/, ""));
+			if (!m || st.sent + out.length >= FW_PUSH_MAX) continue;
+			const text = pushText(m[2]);
+			if (text) out.push({ prio: m[1] === "!" ? 2 : 0, text });
+		}
+		p.pushes = { offset: st.offset + buf.length, sent: st.sent + out.length };
+		save(p);
+		for (const x of out) {
+			if (!d.push) { console.error(`${new Date().toISOString()} plans: firmware job ${p.id}: no push sender; dropped a push`); continue; }
+			d.push(x.prio, FW_PUSH_TITLE, x.text).catch((e) => console.error(`${new Date().toISOString()} plans: firmware job ${p.id}: push failed: ${clip(e)}`));
+		}
+	}
 	/** Settle jobs: finished (exit file) → done/failed; process gone without an exit code → interrupted.
 	 *  Also settles an INLINE action that a broker restart cut off (executing, no job, not running in this
 	 *  process) as interrupted: XO may or may not have done it, so the result says to check the VM. */
@@ -1115,6 +1165,12 @@ export function createPlans(d: Deps) {
 				// "executing" and the lock held. A ps that cannot answer leaves the old reading (alive).
 				if (alive && j.pidStart) { const now = processStart(j.pid); if (now !== undefined && now !== j.pidStart) alive = false; }
 				const code = existsSync(j.exitFile) ? readFileSync(j.exitFile, "utf8").trim() : "";
+				// R8: a firmware job's PUSH lines, while it runs and once more at its end (the whole rest, the last line too).
+				if (p.verb === "host_firmware") {
+					const ended = /^\d+$/.test(code) || !alive;
+					try { for (let i = 0; i < 64; i++) { const before = p.pushes?.offset ?? 0; forwardPushes(p, ended); if (!ended || (p.pushes?.offset ?? 0) === before) break; } }
+					catch (e) { console.error(`${new Date().toISOString()} plans: firmware job ${p.id}: PUSH lines not read: ${clip(e)}`); }
+				}
 				// Only a complete, numeric exit code counts as finished; an empty file (a job started before the rename was
 				// introduced, caught mid-write) is "not finished yet" while the process lives.
 				if (/^\d+$/.test(code)) {

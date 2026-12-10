@@ -323,6 +323,47 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("host_firmware: exit 0 without FIRMWARE_OK, with another version, another key, extra text or another token, and exit 1 with the line: failed; exit 0 with the exact line: done",
 				s.join(",") === "failed,failed,failed,failed,failed,failed,done", s.join(","));
 		}
+		// R8: firmware-apply.sh prints "PUSH <text>" (normal) and "PUSH! <text>" (emergency) lines; the broker forwards them for
+		// host_firmware jobs only, while the job runs and once more when it ends: one push per line, sanitised (hardware.ts
+		// pushText), never again after a restart (offset in the plan record), at most FW_PUSH_MAX per job.
+		{
+			const sent: { prio: number; title: string; text: string }[] = [];
+			const cat = { "ilo4-2.82": { component: "ilo4", match: { redfish_id: "SystemBMC" }, version: "2.82", package: { file: "firmware-ilo4-2.82-1.1.i386.rpm", folder: "fwpp-gen9/current", sha256: "a".repeat(64), size: 1000 }, signer: "b".repeat(40), signature_checked: "2026-12-10", method: "ilo-uri", reboot: "none", image: "ilo4_282.bin", description: "iLO 4 2.82" } };
+			const deps = {
+				firmware: { catalogue: () => cat, runningVersion: async () => "2.70" },
+				hardwareStatus: () => ({ running: true, enabled: true, last_complete_tick: new Date().toISOString(), findings: [], a1_open: false, a2_open: false }),
+				backups: async () => ({ jobs: [], recent_runs: [] }),
+				push: async (prio: number, title: string, text: string) => { sent.push({ prio, title, text }); },
+			};
+			const A = world(root, "fw-push", { deps });
+			const p = await A.pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "fwp-1" });
+			const log = join(A.w.dir, "plans", `${p.id}.log`), exitFile = join(A.w.dir, "plans", `${p.id}.exit`);
+			writeFileSync(log, "flashing\nPUSH Firmware update started: iLO 4 to 2.82 at http://192.0.2.5/x\n  PUSH indented is not a push\nnoise PUSH not at the start\nPUSHED is not a push\nPUSH! Firmware ilo4 FAILED (pin): see the plan\nPUSH partial");
+			A.edit(p.id, (j) => { j.status = "executing"; j.job = { pid: process.pid, started: new Date().toISOString(), log, exitFile }; });
+			await A.pp.poll();
+			check("R8: while the job runs, a PUSH line goes out at normal priority, sanitised (no link, no address), titled",
+				sent.length === 2 && sent[0].prio === 0 && sent[0].text.startsWith("Firmware update started: iLO 4 to 2.82") && !/192\.0\.2|http/.test(sent[0].text) && sent[0].title.length > 0, JSON.stringify(sent));
+			check("R8: a PUSH! line goes out at emergency priority (2)", sent[1]?.prio === 2 && sent[1]?.text === "Firmware ilo4 FAILED (pin): see the plan", JSON.stringify(sent[1]));
+			check("R8: lines not starting with 'PUSH ' or 'PUSH! ' are ignored, and an unfinished last line waits", sent.length === 2 && !sent.some((x) => /indented|not at the start|PUSHED|partial/.test(x.text)));
+			await A.pp.poll();
+			rmSync(join(A.w.dir, "passkeys.json")); // world() registers a fresh test passkey; the plans directory is kept
+			const B = world(root, "fw-push", { deps }); // the broker restarted: a new plans store over the same directory
+			await B.pp.poll();
+			check("R8: polling again, and after a restart, sends nothing twice (offset kept in the plan record)", sent.length === 2 && typeof (B.disk(p.id) as any).pushes?.offset === "number", JSON.stringify(sent.map((x) => x.text)));
+			appendFileSync(log, "\n" + Array.from({ length: 12 }, (_, i) => `PUSH step ${i}`).join("\n") + "\nFIRMWARE_OK ilo4-2.82 2.82\n");
+			writeFileSync(exitFile, "0\n");
+			await B.pp.poll();
+			const d = B.disk(p.id) as any;
+			check("R8: at the job's end the rest is read once more (the finished partial line too); at most 10 pushes per job; the plan settles done",
+				sent.length === 10 && sent[2].text === "partial" && sent[9].text === "step 6" && d.status === "done" && d.pushes?.sent === 10, `${sent.length} ${JSON.stringify(sent.slice(2).map((x) => x.text))} ${d.status} ${JSON.stringify(d.pushes)}`);
+			// Other verbs: their job logs are never read for PUSH lines.
+			const q = await A.pp.create({ verb: "patch_vm", args: { name: "lab-1" }, key: "fwp-2" });
+			const ql = join(A.w.dir, "plans", `${q.id}.log`), qe = join(A.w.dir, "plans", `${q.id}.exit`);
+			writeFileSync(ql, "PUSH from a guest\nPATCH_OK lab-1\n"); writeFileSync(qe, "0\n");
+			A.edit(q.id, (j) => { j.status = "executing"; j.job = { pid: process.pid, started: new Date().toISOString(), log: ql, exitFile: qe }; });
+			await A.pp.poll();
+			check("R8: PUSH lines in another verb's job log are never forwarded", sent.length === 10 && A.disk(q.id).status === "done", String(sent.length));
+		}
 		// E105: a static address with a leading-zero octet is stored, shown and passed on in the normalised form that was checked.
 		{
 			const { pp } = world(root, "e105");

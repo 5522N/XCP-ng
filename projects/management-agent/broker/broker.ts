@@ -1179,6 +1179,8 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 		return { running: !!s.running, enabled: !!s.enabled, last_complete_tick: s.last_complete_tick ?? null, findings: Array.isArray(s.findings) ? s.findings : [], a1_open: o.a1_open, a2_open: o.a2_open };
 	},
 	backups: async () => (await backups()) as any,
+	// R8: a firmware job's PUSH lines go out through the same sender as the hardware monitor's (normal 0, emergency 2).
+	push: async (prio: 0 | 2, title: string, text: string) => { await pushSender().send(prio, title, text); },
 	lockHeld: () => { const l = lockStatus(); return !l.held ? null : l.patch_run ? "the monthly patch run is in progress" : `held by ${l.info?.holder ?? "unknown"} for ${String(l.info?.op ?? "?").slice(0, 80)}`; } });
 let plans: ReturnType<typeof createPlans> | undefined;
 // The live broker's window store (main() ends every open window at start: none survives a restart).
@@ -1533,6 +1535,17 @@ function monitorIlo() {
 		return user && pass ? { user, pass } : null;
 	} });
 }
+// The Pushover sender (push.ts), one per broker: the hardware monitor and (R8) firmware plan jobs share it, so they share its
+// rolling-hour limit for normal pushes. Made on first use (secrets are read per send).
+let pushSenderOne: ReturnType<typeof createPush> | undefined;
+function pushSender() {
+	return pushSenderOne ??= createPush({
+		secret: async (n: string) => (await secretGet(n)) ?? null, run, mac: notifyMac, logmd,
+		// keepRunning() seeds the VM names (read each time: a read error gives none), vms() names add to them.
+		siteValues: () => [SITE.dom0, SITE.xo, SITE.agw, SITE.lanGw, SITE.ilo, SITE.lanPrefix, SITE.sbxPrefix, SITE.hostName, ...vmNamesForScrub(lastVmNames, Object.keys(keepRunning()))],
+		siteDomains: () => (SITE.domain ? [SITE.domain] : []),
+	});
+}
 function hardwareDeps() {
 	const hwRead = join(PROJECT, "host", "hw-read.sh");
 	const uuidOk = (u: string) => /^[0-9a-f-]{36}$/.test(u);
@@ -1627,15 +1640,7 @@ function hardwareDeps() {
 		// The Pushover sender (push.ts): Keychain PUSHOVER_APP_TOKEN / PUSHOVER_USER_KEY / PUSHOVER_E2E_KEY; any failure falls
 		// back to the Mac's notification centre and one LOG.md line an hour. Site values (addresses, MACs, VM names of the
 		// last vms() read, the host's name) are scrubbed out of every text.
-		push: (() => {
-			const sender = createPush({
-				secret: async (n: string) => (await secretGet(n)) ?? null, run, mac: notifyMac, logmd,
-				// keepRunning() seeds the VM names (read each time: a read error gives none), vms() names add to them.
-				siteValues: () => [SITE.dom0, SITE.xo, SITE.agw, SITE.lanGw, SITE.ilo, SITE.lanPrefix, SITE.sbxPrefix, SITE.hostName, ...vmNamesForScrub(lastVmNames, Object.keys(keepRunning()))],
-				siteDomains: () => (SITE.domain ? [SITE.domain] : []),
-			});
-			return async (prio: -1 | 0 | 1 | 2, title: string, text: string, opts?: { unlimited?: boolean }) => { await sender.send(prio, title, text, opts); };
-		})(),
+		push: async (prio: -1 | 0 | 1 | 2, title: string, text: string, opts?: { unlimited?: boolean }) => { await pushSender().send(prio, title, text, opts); },
 		logmd, changesmd,
 		notify: async (t: string, x: string) => { await notifyMac(t, x); },
 	};

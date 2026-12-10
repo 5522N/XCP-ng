@@ -63,7 +63,9 @@
 # firmware IS applied; the detail says so. An Arc failure is named alone only when it is the only failure.
 #
 # Pushes: no script-side push sender exists (the broker's push.ts is not reachable from a script), so the job prints
-# lines "PUSH <text>" for the broker to forward (not wired yet: see the task report). Push texts carry no site values:
+# lines for the broker to forward (plans.ts forwardPushes, R8; host_firmware jobs only, at most 10 per job): "PUSH <text>"
+# at normal priority, "PUSH! <text>" at emergency priority (push -e: a failure, a host that did not come back). Only lines
+# that START that way are pushes. Push texts carry no site values:
 # component, versions, counts and the failure code only.
 #
 # Time limits (R7: a hung job would hold a maintenance lock that silences the hardware monitor). Every external call is
@@ -102,8 +104,13 @@ key_safe=${${key//[^a-z0-9.-]/?}[1,41]}
 
 # say <text…>: one progress line with the time, control characters replaced.
 say() { local m="$*"; print -r -- "$(date +%T) ${m//[[:cntrl:]]/ }"; }
-# push <text>: a line for the owner's phone (the broker forwards it; see the header). No site values in <text>.
-push() { (( DRY )) && return 0; local m="$*"; print -r -- "PUSH ${m//[[:cntrl:]]/ }"; }   # none in a dry run
+# push [-e] <text>: a line for the owner's phone (the broker forwards it; see the header); -e = emergency ("PUSH! ").
+# No site values in <text>. None in a dry run.
+push() {
+  (( DRY )) && return 0
+  local tag=PUSH; [[ $1 == -e ]] && { tag='PUSH!'; shift; }
+  local m="$*"; print -r -- "$tag ${m//[[:cntrl:]]/ }"
+}
 
 # lim <seconds> <command…>: run a command, end its WHOLE process group after <seconds> (TERM, then KILL 2 s later) and
 # return 142 then; otherwise its own status. The process group matters: ending only a zsh helper would leave its ssh or
@@ -172,7 +179,7 @@ finish() {
   fi
   detail=${detail//[[:cntrl:]]/ }
   records failed "${code}: ${detail}"
-  push "Firmware ${component:-update} FAILED (${code}): see the plan"
+  push -e "Firmware ${component:-update} FAILED (${code}): see the plan"
   final_done=1
   print -r -- "FIRMWARE_FAILED ${key_safe} ${code}: ${detail[1,400]}"
   exit 1
@@ -730,7 +737,7 @@ dom0_rpm() {
       undo_and_fail reboot "the host did not reboot (same dom0 boot id after ${T_DOM0_BACK} s); host enabled again; the firmware is flashed and activates at the next reboot"
     fi
     if [[ -z $boot1 ]]; then
-      push "Firmware ${component}: host did not come back after the reboot; check the iLO"
+      push -e "Firmware ${component}: host did not come back after the reboot; check the iLO"
       fail dom0-timeout "dom0 did not come back with a new boot id within ${T_DOM0_BACK} s (firmware applied; guests NOT started; check the host from the iLO)"
     fi
     rebooting=0
