@@ -764,6 +764,11 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const st49 = await run(owner(3, 1_000), { down: [], speedAlert: true, speedConfirmed: NOW - 49 * H, speedDays: days(7_000, 8_000, 9_000) });
 	check("after 48 h without owner calls the alert clears as recovered, saying it was for lack of calls", st49.events.length === 1 && st49.events[0].level === "recovered" && st49.events[0].clears?.subject === "speed"
 		&& /lack of owner calls/.test(st49.events[0].text) && /not because speed recovered/.test(st49.events[0].text) && st49.state.speedAlert === false && st49.ok === true, JSON.stringify(st49.events));
+	const nsch = await run(undefined, { down: [], speedAlert: true, speedConfirmed: NOW - 30 * H, speedDays: days(7_000, 8_000, 9_000) });
+	check("a tick without a scheduler keeps speedConfirmed (the 48 h clock does not restart)", nsch.state.speedConfirmed === NOW - 30 * H && nsch.state.speedAlert === true, JSON.stringify(nsch.state));
+	const thr: any = { stats: () => { throw new Error("x"); }, queueDepth: () => ({ owner: 0, triage: 0, background: 0 }) };
+	const tr = await DUTIES.self.check(deepFreeze({ down: [], speedAlert: true, speedConfirmed: NOW - 30 * H, speedDays: [] }), { ...deps, now: () => NOW, scheduler: thr });
+	check("a throwing stats() keeps speedConfirmed too", tr.state.speedConfirmed === NOW - 30 * H && tr.state.speedAlert === true, JSON.stringify(tr.state));
 	const stFresh = await run(owner(12, 20_000), { down: [], speedAlert: true, speedConfirmed: NOW - 60 * H, speedDays: days(7_000, 8_000, 9_000) });
 	check("enough owner calls re-confirm a standing alert (the 48 h clock restarts)", !stFresh.events.length && stFresh.state.speedConfirmed === NOW, JSON.stringify(stFresh.events));
 	const stNew = await run(slow, { down: [], speedDays: days(7_000, 8_000, 9_000) });

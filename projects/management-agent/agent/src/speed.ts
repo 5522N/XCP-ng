@@ -69,7 +69,7 @@ export type SpeedStep = { line?: string; state: SpeedState; alerting: boolean;
  *  the 24 h); cleared when it is back under 1.5 times. With too few calls or days the previous verdict stands. */
 export function speedStep(s: Scheduler | undefined, prev: SpeedState | undefined, nowMs: number): SpeedStep {
 	const was = prev?.speedAlert === true;
-	const keep: SpeedState = { speedDays: (prev?.speedDays ?? []).map((d) => ({ ...d })), speedAlert: was };
+	const keep: SpeedState = { speedDays: (prev?.speedDays ?? []).map((d) => ({ ...d })), speedAlert: was, ...(prev?.speedConfirmed !== undefined ? { speedConfirmed: prev.speedConfirmed } : {}) };
 	if (!s) return { state: keep, alerting: was };
 	let view: SpeedView, st24: ReturnType<Scheduler["stats"]>, today: ReturnType<Scheduler["stats"]>;
 	try { view = speedView(s, nowMs); st24 = s.stats(nowMs - DAY_MS); today = s.stats(localMidnight(nowMs)); }
@@ -95,7 +95,7 @@ export function speedStep(s: Scheduler | undefined, prev: SpeedState | undefined
 		state.speedConfirmed = since;
 		if (nowMs - since >= SPEED_STALE_MS) {
 			state.speedAlert = false; state.speedConfirmed = undefined; out.alerting = false;
-			out.event = { level: "recovered", text: "self: the owner p90 alert cleared for lack of owner calls (under 10 in 48 h), not because speed recovered", clears: { subject: "speed" } };
+			out.event = { level: "recovered", text: `self: the owner p90 alert cleared for lack of owner calls (under ${SPEED_MIN_CALLS} in 48 h), not because speed recovered`, clears: { subject: "speed" } };
 			return out;
 		}
 	}
