@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-# fw-serve-once.py: serve ONE file ONCE over plain HTTP, for the iLO's InstallFromURI fetch (phase 13, firmware-apply.sh).
+# fw-serve-once.py: serve ONE file over plain HTTP for one short window (a few GETs at most), for the iLO's InstallFromURI fetch (phase 13, firmware-apply.sh).
 #
 # Usage: /usr/bin/python3 -I fw-serve-once.py <file> <bind-address> <port> [<allowed-client-address>]
 #   <port> 0 lets the system pick a free port.
@@ -7,18 +7,24 @@
 #   (the URL path is random: 128 bits from the system's random source, so nobody on the LAN can guess it).
 #
 # Behaviour (each rule is part of the contract firmware-apply.sh relies on):
-#   - Exactly one GET of the random path, from the allowed client when one is given, is answered with the file's bytes;
-#     the server then exits. Any other request (wrong path, wrong client, other methods) gets an error status and does
-#     NOT count. A HEAD of the right path is answered with the headers only and does not count either (some clients
-#     probe first; probably not the iLO, but harmless).
+#   - Up to MAX_GETS (5) GETs of the random path, from the allowed client when one is given, are answered; the server
+#     exits as soon as the bytes it has sent cover the whole file. Changed 2026-12-10 after the first live run: the iLO
+#     opened the download, closed it after 131072 bytes and reported "Firmware upgrade via web page failed"; with one
+#     GET only, a second request (probably the iLO reading the header first and then fetching again) found nothing.
+#     That cause is unproven: every request is now logged (Range, User-Agent, bytes sent) so the next run shows it.
+#   - A single byte range (`Range: bytes=a-b` or `bytes=a-`) is answered 206 with Content-Range; several ranges, or a
+#     range outside the file, get 416 (and count as a GET). Coverage of the file is the union of the bytes actually sent.
+#   - Any other request (wrong path, wrong client, other methods) gets an error status and does NOT count. A HEAD of
+#     the right path is answered with the headers only and does not count either.
 #   - It exits after 600 s whatever happens (FW_SERVE_LIMIT, in seconds, may only shorten it; used by the tests), so a
 #     fetch that never comes cannot leave a server running on the LAN.
 #   - One request at a time, each connection limited to 120 s of silence. On top of that a hard alarm ends the process
 #     at the deadline even in the middle of a transfer (a client trickling bytes would otherwise keep it alive): exit 2
-#     if the GET had started, 3 if not.
-#   - Exit status: 0 = the file was sent whole; 2 = the one GET started but the transfer broke (the iLO then has a
-#     partial image: its own signature check refuses it, and firmware-apply.sh fails the job); 3 = the deadline passed
-#     without the GET; 1 = usage or file error. Log lines go to stderr, one per event, control characters removed.
+#     if a GET had started, 3 if not.
+#   - Exit status: 0 = every byte of the file was sent (in one GET or several); 2 = a GET started but the file was not
+#     covered when the GETs ran out or the deadline passed (the iLO then has at most a partial image: its own signature
+#     check refuses it, and firmware-apply.sh fails the job); 3 = the deadline passed without a GET; 1 = usage or file
+#     error. Log lines go to stderr, one per event, control characters removed.
 # Run it with -I (isolated mode) so nothing from the current directory or the environment is imported.
 import http.server
 import os
@@ -29,6 +35,7 @@ import sys
 import time
 
 LIMIT_MAX = 600
+MAX_GETS = 5          # GETs of the right path from the allowed client before the server gives up
 
 
 def say(msg):
@@ -63,7 +70,7 @@ def main(argv):
         limit = int(env_limit)
     deadline = time.monotonic() + limit
     url_path = "/%s/%s" % (secrets.token_hex(16), os.path.basename(fname))
-    state = {"served": False, "broken": False}
+    state = {"served": False, "gets": 0, "covered": [], "done": False}
 
     class Handler(http.server.BaseHTTPRequestHandler):
         timeout = 120                      # seconds of silence before a connection is dropped
@@ -87,33 +94,80 @@ def main(argv):
             self.send_header("Content-Length", str(size))
             self.end_headers()
 
+        def _covered_all(self):
+            """True when the union of the byte intervals sent so far is the whole file [0, size)."""
+            end = 0
+            for a, b in sorted(state["covered"]):
+                if a > end:
+                    return False
+                end = max(end, b)
+            return end >= size
+
+        def _range(self):
+            """(start, end_exclusive, partial) from a single 'bytes=a-b' or 'bytes=a-' Range header; None if unusable."""
+            h = self.headers.get("Range")
+            if h is None:
+                return (0, size, False)
+            h = h.strip()
+            if not h.startswith("bytes=") or "," in h:
+                return None
+            a, _, b = h[6:].partition("-")
+            if not a.isdigit() or (b and not b.isdigit()):
+                return None
+            start = int(a)
+            end = (int(b) + 1) if b else size
+            end = min(end, size)
+            if start >= size or end <= start:
+                return None
+            return (start, end, True)
+
         def do_GET(self):
             if self.path != url_path:
                 return self._refuse(404)
             if not self._allowed():
                 return self._refuse(403)
-            state["served"] = True          # this GET is the one: whatever happens next, the server stops after it
-            self.send_response(200)
+            if state["gets"] >= MAX_GETS:
+                say("GET refused: %d GETs already served" % MAX_GETS)
+                return self._refuse(429)
+            state["gets"] += 1
+            state["served"] = True
+            ua = self.headers.get("User-Agent", "")
+            say("GET %d of %d: Range %s, User-Agent %s" % (state["gets"], MAX_GETS, self.headers.get("Range", "none"), ua[:80] or "none"))
+            r = self._range()
+            if r is None:
+                say("GET %d: unusable Range header, answered 416" % state["gets"])
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % size)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            start, end, partial = r
+            self.send_response(206 if partial else 200)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
+            self.send_header("Content-Length", str(end - start))
+            self.send_header("Accept-Ranges", "bytes")
+            if partial:
+                self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end - 1, size))
             self.end_headers()
             sent = 0
             try:
                 with open(fname, "rb") as f:
-                    while True:
-                        chunk = f.read(65536)
+                    f.seek(start)
+                    while start + sent < end:
+                        chunk = f.read(min(65536, end - start - sent))
                         if not chunk:
                             break
                         self.wfile.write(chunk)
                         sent += len(chunk)
                 self.wfile.flush()
             except OSError as e:
-                state["broken"] = True
-                say("transfer broke after %d of %d bytes: %s" % (sent, size, e))
-                return
-            if sent != size:
-                state["broken"] = True
-            say("sent %d of %d bytes" % (sent, size))
+                say("GET %d: transfer broke after %d of %d bytes: %s" % (state["gets"], sent, end - start, e))
+            if sent:
+                state["covered"].append((start, start + sent))
+            if sent == end - start:
+                say("GET %d: sent bytes %d-%d (%d bytes)" % (state["gets"], start, end - 1, sent))
+            if self._covered_all():
+                state["done"] = True
 
         # Every other method is refused by BaseHTTPRequestHandler itself (501).
 
@@ -130,17 +184,21 @@ def main(argv):
     srv.timeout = 1                         # handle_request() returns every second so the deadline is checked
     print("READY %d %s" % (srv.server_address[1], url_path), flush=True)
     try:
-        while not state["served"]:
+        while not state["done"] and state["gets"] < MAX_GETS:
             if time.monotonic() >= deadline:
-                say("deadline of %d s passed without the fetch" % limit)
-                return 3
+                say("deadline of %d s passed %s" % (limit, "with the file not fully sent" if state["served"] else "without the fetch"))
+                return 2 if state["served"] else 3
             try:
                 srv.handle_request()
             except (OSError, socket.timeout) as e:
                 say("request error: %s" % e)
     finally:
         srv.server_close()
-    return 2 if state["broken"] else 0
+    if state["done"]:
+        say("the whole file was sent (%d GET(s))" % state["gets"])
+        return 0
+    say("%d GETs served and the file was never fully sent" % state["gets"])
+    return 2
 
 
 if __name__ == "__main__":

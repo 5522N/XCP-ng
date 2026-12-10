@@ -180,6 +180,42 @@ else
   bad "server (allowed client) did not start"
 fi
 
+# Since 2026-12-10 (first live run: the iLO closed its first download after 128 KiB): a broken GET does not end the
+# server; a later whole GET does (exit 0). Ranges are served 206 and their union counts. After 5 GETs it gives up (2).
+unset FW_SERVE_LIMIT
+head -c 4000000 /dev/urandom > $t/file.bin
+if serve; then
+  curl -s --max-time 10 http://127.0.0.1:$sport$spath | head -c 1000 > /dev/null
+  sleep 0.5
+  kill -0 $spid 2>/dev/null && ok "a broken GET leaves the server running" || bad "server ended after a broken GET"
+  curl -s --fail --max-time 10 -o $t/got.bin http://127.0.0.1:$sport$spath && cmp -s $t/file.bin $t/got.bin &&
+    ok "a second, whole GET: bytes equal" || bad "second GET failed or bytes differ"
+  wait $spid; src=$?
+  [[ $src == 0 ]] && ok "server exited 0 once the whole file was sent" || bad "server exit $src after broken + whole"
+  grep -q 'GET 1 of 5: Range none' $t/s.err && grep -q 'the whole file was sent (2 GET' $t/s.err &&
+    ok "each GET is logged" || bad "GET log lines missing: $(tr '\n' '|' < $t/s.err | head -c 300)"
+else
+  bad "server did not start (broken + whole)"
+fi
+if serve; then
+  curl -s --fail --max-time 10 -r 0-1999999 -o $t/p1 http://127.0.0.1:$sport$spath
+  c=$(curl -s --max-time 10 -r 1999999-1999999,5-6 -o /dev/null -w '%{http_code}' http://127.0.0.1:$sport$spath)
+  [[ $c == 416 ]] && ok "two ranges in one request: 416" || bad "multi-range gave $c"
+  curl -s --fail --max-time 10 -r 2000000- -o $t/p2 http://127.0.0.1:$sport$spath
+  cat $t/p1 $t/p2 > $t/got.bin
+  wait $spid; src=$?
+  cmp -s $t/file.bin $t/got.bin && [[ $src == 0 ]] && ok "two ranges covering the file: bytes equal, exit 0" || bad "ranges: exit $src, cmp $(cmp $t/file.bin $t/got.bin 2>&1 | head -c 80)"
+else
+  bad "server did not start (ranges)"
+fi
+if serve; then
+  for i in 1 2 3 4 5; do curl -s --max-time 10 http://127.0.0.1:$sport$spath | head -c 100 > /dev/null; sleep 0.2; done
+  wait $spid; src=$?
+  [[ $src == 2 ]] && ok "five broken GETs: exit 2" || bad "five broken GETs: exit $src"
+else
+  bad "server did not start (five broken)"
+fi
+
 unset FW_SERVE_LIMIT
 print -r -- "$((n-fails))/$n passed"
 exit $fails

@@ -414,7 +414,7 @@ print(v if isinstance(v, str) else "")' $1 2>/dev/null; }
   ap_off || fail autopilot "the autopilot switch could not be read or switched off; nothing was changed"
   push "Firmware update started: iLO 4 to ${version} (the iLO restarts; the host keeps running)"
 
-  # 5. serve once, POST. Only SITE_ILO may fetch: the iLO PROBABLY fetches from its own management address (it has no
+  # 5. serve (a few GETs at most), POST. Only SITE_ILO may fetch: the iLO PROBABLY fetches from its own management address (it has no
   # other on this host); if the first live run shows a 403 in the server's log, that assumption was wrong.
   /usr/bin/python3 -I $here/fw-serve-once.py $img $SITE_MAC_LAN 0 $SITE_ILO > $tmp/serve.out 2> $tmp/serve.err &
   serve_pid=$!
@@ -438,15 +438,17 @@ print(v if isinstance(v, str) else "")' $1 2>/dev/null; }
   fi
   say "InstallFromURI accepted (HTTP $code); waiting for the iLO to fetch the image"
 
-  # 6. the fetch (the server ends itself after the one GET or its 600 s), then the iLO's restart and new version
+  # 6. the fetch (the server ends itself once the whole file is sent, after 5 GETs, or after its 600 s), then the iLO's restart and new version
   t0=$SECONDS
   while kill -0 $serve_pid 2>/dev/null && (( SECONDS - t0 < T_SERVE + 30 )); do sleep 2; done
   kill $serve_pid 2>/dev/null
   wait $serve_pid 2>/dev/null; rc=$?
   serve_pid=""
-  say "server: $(tail -1 $tmp/serve.err 2>/dev/null | tr -cd '[:print:]')"
+  # Every server line goes to the job log (since 2026-12-10: the first live run failed with only the last line shown).
+  local sl
+  while IFS= read -r sl; do say "server: ${sl//[^[:print:]]/?}"; done < <(tail -20 $tmp/serve.err 2>/dev/null)
   (( rc == 0 )) && flashed=1   # the iLO has the whole image: from here the firmware may change
-  (( rc == 0 )) || fail not-fetched "the iLO did not fetch the whole image within ${T_SERVE} s (server exit $rc); the iLO probably keeps its old firmware"
+  (( rc == 0 )) || fail not-fetched "the iLO did not fetch the whole image (server exit $rc; see the server lines above); the iLO probably keeps its old firmware"
   say "image fetched; waiting up to ${T_ILO_BACK} s for the iLO to flash, restart and report ${version}"
   local gone=0 last_admin=$(( SECONDS - 30 )) now_v=""   # the first admin read may come at once
   t0=$SECONDS
