@@ -110,7 +110,7 @@ export function chooseUnits(series) {
  *  (the first on the left axis, the second on the right); markers are vertical lines with a short label and the class
  *  mk-<kind>. */
 export function chart(container, series, markers, range) {
-	const W = 640, H = 240, L = 58, R = 58, T = 18, B = 26;
+	const W = 640, H = 274, L = 58, R = 58, T = 48, B = 26; // T: room above the frame for two rows of marker labels and the unit titles
 	const { drawn: units, skipped } = chooseUnits(series);
 	const shown = series.filter((sr) => units.includes(unitOf(sr.name)));
 	const svg = s("svg", { class: "trend-svg", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "history chart", preserveAspectRatio: "xMidYMid meet" });
@@ -146,15 +146,22 @@ export function chart(container, series, markers, range) {
 		const sc = scales.find((q) => q.u === unitOf(sr.name));
 		svg.append(s("path", { class: `ch-line d${(i % 6) + 1}`, "data-series": sr.name, d: pathData(sr.points, x, sc.y) }));
 	});
-	// Markers: a vertical line and a short label; the label heights rotate over three rows so close markers do not overlap.
-	(Array.isArray(markers) ? markers : []).filter((m) => m && fin(m.at) && m.at >= from && m.at <= to).slice(0, 60).forEach((m, i) => {
-		const kind = MARKER_KINDS.has(m.kind) ? m.kind : "other", px = x(m.at);
+	// Markers: a vertical line through the plot; the label sits ABOVE the frame (never over the curves), clipped to 12 characters,
+	// the full text in an SVG <title> child. Labels are staggered over two rows; a label that would touch another on both rows is
+	// left out (its line and <title> stay). `halo` (CSS) paints the canvas colour round the glyphs.
+	const CH = 6.8, MAXC = 12, GAP = 6, rowEnd = [-Infinity, -Infinity];
+	(Array.isArray(markers) ? markers : []).filter((m) => m && fin(m.at) && m.at >= from && m.at <= to).sort((a, b) => a.at - b.at).slice(0, 60).forEach((m) => {
+		const kind = MARKER_KINDS.has(m.kind) ? m.kind : "other", px = x(m.at), full = String(m.label ?? kind), txt = clipText(full, MAXC);
+		const w = txt.length * CH, end = px + 3 + w > W - 4, x0 = end ? px - 3 - w : px + 3; // right-aligned near the right edge
+		const row = rowEnd.findIndex((e) => x0 >= e + GAP);
+		if (row >= 0) rowEnd[row] = x0 + w;
 		svg.append(s("g", { class: `ch-marker mk-${kind}` },
-			s("line", { x1: px, x2: px, y1: T, y2: H - B }),
-			s("text", { class: "ch-mk-label", x: px + 3, y: T + 9 + (i % 3) * 10, "text-anchor": px > W - R - 70 ? "end" : "start", text: clipText(m.label ?? kind, 18) })));
+			s("title", { text: full }),
+			s("line", { x1: px, x2: px, y1: row >= 0 ? 14 + row * 13 : T, y2: H - B }),
+			row >= 0 ? s("text", { class: "ch-mk-label", x: end ? px - 3 : px + 3, y: 11 + row * 13, "text-anchor": end ? "end" : "start", text: txt }) : null));
 	});
 	// The unit names above the axes.
-	units.forEach((u, ui) => svg.append(s("text", { class: "ch-unit", x: ui === 0 ? L : W - R, y: T - 6, "text-anchor": ui === 0 ? "start" : "end", text: u || "value" })));
+	units.forEach((u, ui) => svg.append(s("text", { class: "ch-unit", x: ui === 0 ? L : W - R, y: T - 8, "text-anchor": ui === 0 ? "start" : "end", text: u || "value" })));
 	container.replaceChildren(svg);
 	return { drawn: shown.map((sr) => sr.name), skipped };
 }

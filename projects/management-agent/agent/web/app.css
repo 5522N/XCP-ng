@@ -395,10 +395,12 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .ch-line.d4 { stroke: var(--data-4); } .ch-line.d5 { stroke: var(--data-5); } .ch-line.d6 { stroke: var(--data-6); }
 .ch-marker line { stroke: var(--data-muted-3); stroke-width: 1; stroke-dasharray: 3 3; }
 .ch-marker .ch-mk-label { fill: var(--ink-2); }
+/* halo: the canvas colour round each marker label's glyphs, so a label stays legible over a gridline or a curve */
+.ch-mk-label { paint-order: stroke; stroke: var(--canvas); stroke-width: 3px; stroke-linejoin: round; }
 .ch-marker.mk-plan line { stroke: var(--info); } .ch-marker.mk-boot line, .ch-marker.mk-hardware line { stroke: var(--warning); }
 .ch-marker.mk-firmware line, .ch-marker.mk-bios line { stroke: var(--error); } .ch-marker.mk-broker line { stroke: var(--data-muted-3); }
 .trend-legend { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); margin: 0; padding: 0; list-style: none; font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); }
 .trend-legend .sw { display: inline-block; width: 10px; height: 2px; vertical-align: middle; background: var(--data-1); }
 .trend-legend .d2 .sw { background: var(--data-2); } .trend-legend .d3 .sw { background: var(--data-3); } .trend-legend .d4 .sw { background: var(--data-4); }
 .trend-legend .d5 .sw { background: var(--data-5); } .trend-legend .d6 .sw { background: var(--data-6); }
-.trend-note { overflow-wrap: anywhere; }
+.trend-note, .trend-steps { overflow-wrap: anywhere; }

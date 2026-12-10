@@ -107,7 +107,10 @@ export function renderHardware(hw) {
 	const hottestZone = zones.length ? zones.reduce((a, b) => (b.c > a.c ? b : a)).name : null;
 	const seriesOfSensor = (name) => ({ "01-Inlet Ambient": "hw.inlet", "02-CPU 1": "hw.cpu1", "03-CPU 2": "hw.cpu2" })[name]
 		?? (slot !== null && new RegExp(`PCI ${slot}$`).test(String(name)) ? "hw.ctrl.slot" : name === hottestZone ? "hw.pcizone.max" : null);
-	const sensorEls = sensors.map((s) => h("div", { class: "barline hw-sensor" }, h("span", { text: clip(s.name, 40) }), h("span", { class: "mono", text: `${s.c} / ${s.critical} C` }), spark(seriesOfSensor(s.name)), bar(s.pct, alertPct)));
+	// The controller's slot sensor always gets its row (and so its sparkline), even when it is not among the five hottest.
+	const slotSensor = slot !== null ? (Array.isArray(r.sensors) ? r.sensors : []).find((s) => typeof s.c === "number" && new RegExp(`PCI ${slot}$`).test(String(s.name))) : null;
+	if (slotSensor && !sensors.some((s) => s.name === slotSensor.name)) sensors.push({ ...slotSensor, pct: typeof slotSensor.critical === "number" && slotSensor.critical > 0 ? (slotSensor.c / slotSensor.critical) * 100 : 0 });
+	const sensorEls = sensors.map((s) => h("div", { class: "barline hw-sensor" }, h("span", { text: clip(s.name, 40) }), h("span", { class: "mono", text: typeof s.critical === "number" ? `${s.c} / ${s.critical} C` : `${s.c} C` }), spark(seriesOfSensor(s.name)), bar(s.pct, alertPct)));
 
 	// The RAID controller: its fixed critical limit (config.ctrl.critical, 80 C by default), not a percentage of an iLO limit.
 	const c = r.ctrl && typeof r.ctrl === "object" ? r.ctrl : null;
@@ -177,12 +180,31 @@ export async function fillSparklines(root) {
 
 const RANGES = [["6h", "6 h", 6 * 3600_000], ["48h", "48 h", 48 * 3600_000], ["30d", "30 d", 30 * 86_400_000], ["400d", "400 d", 400 * 86_400_000]];
 const trendState = { range: "6h", target: "hw", token: 0, labels: {} };
-const HW_TREND_SERIES = ["hw.inlet", "hw.ctrl.slot", "hw.ctrl", "hw.cpu1", "hw.cpu2", "hw.pcizone.max"];
+// The Hardware chart draws four lines only (Inlet, Controller slot, Controller, Fans average): CPU, PCI zone and the single fans
+// stay sparklines. The fans are fetched in the same request and averaged here (FAN_AVG is a console-only series name).
+const HW_TREND_SERIES = ["hw.inlet", "hw.ctrl.slot", "hw.ctrl"];
+const FAN_AVG = "hw.fan.avg";
 const vmSeries = (uuid) => [`vm.${uuid}.cpu`, `vm.${uuid}.mem_used_mib`];
-/** What a legend line says for a series: a VM series by the VM's current name and its metric, a hardware series as is. */
-function seriesText(name) {
+const HW_NAMES = { "hw.inlet": "Inlet", "hw.ctrl.slot": "Controller slot", "hw.ctrl": "Controller", [FAN_AVG]: "Fans (average)", "hw.cpu1": "CPU 1", "hw.cpu2": "CPU 2", "hw.pcizone.max": "Hottest PCI zone", "hw.psu.watts": "PSU watts" };
+const VM_METRICS = { cpu: "CPU %", mem_used_mib: "Memory used", disk_read_bps: "Disk read", disk_write_bps: "Disk write", net_rx_bps: "Net in", net_tx_bps: "Net out" };
+const STEP_WORDS = { raw: "30-second readings", "5m": "5-minute averages", "1h": "hourly averages" };
+/** What a legend line says for a series: a friendly name, never the raw id (a VM series by the VM's current name and its metric). */
+export function seriesText(name) {
 	const m = /^vm\.([^.]+)\.(.+)$/.exec(name);
-	return m ? `${clip(trendState.labels[`vm.${m[1]}`] ?? m[1].slice(0, 8), 40)} · ${m[2]}` : name;
+	if (m) return `${clip(trendState.labels[`vm.${m[1]}`] ?? m[1].slice(0, 8), 40)} · ${VM_METRICS[m[2]] ?? "metric"}`;
+	const f = /^hw\.fan\.(\d+)$/.exec(name);
+	return HW_NAMES[name] ?? (f ? `Fan ${f[1]}` : "series");
+}
+/** The mean of the PRESENT fan values at each timestamp, null where no fan has a value there (so the line breaks, as a gap does). */
+export function fanAverage(fans) {
+	const by = new Map();
+	for (const sr of fans) for (const p of Array.isArray(sr.points) ? sr.points : []) {
+		if (!Array.isArray(p) || !Number.isFinite(p[0])) continue;
+		const a = by.get(p[0]) ?? { sum: 0, n: 0 };
+		if (typeof p[1] === "number" && Number.isFinite(p[1])) { a.sum += p[1]; a.n++; }
+		by.set(p[0], a);
+	}
+	return [...by.entries()].sort((a, b) => a[0] - b[0]).map(([at, a]) => [at, a.n ? Math.round((a.sum / a.n) * 100) / 100 : null]);
 }
 
 /** The #hw-trends section: range buttons (6 h, 48 h, 30 d, 400 d), a picker (Hardware, or one VM) and the chart. The choice is
@@ -192,9 +214,10 @@ function trendsSection(fanSeriesNames) {
 	const view_ = h("div", { class: "trend-view" });
 	const legend = h("ul", { class: "trend-legend" });
 	const note = h("div", { class: "hint trend-note" });
+	const steps = h("div", { class: "hint trend-steps" });
 	const picker = h("select", { class: "trend-pick", "aria-label": "series" }, h("option", { value: "hw", text: "Hardware" }));
 	const btns = RANGES.map(([k, label]) => h("button", { type: "button", class: "btn trend-range", "data-range": k, "aria-pressed": trendState.range === k ? "true" : "false", text: label }));
-	const sec = h("div", { id: "hw-trends", class: "hw-trends" }, head, h("div", { class: "trend-controls" }, btns, picker), view_, legend, note);
+	const sec = h("div", { id: "hw-trends", class: "hw-trends" }, head, h("div", { class: "trend-controls" }, btns, picker), view_, legend, steps, note);
 
 	async function draw() {
 		const token = ++trendState.token;
@@ -204,13 +227,23 @@ function trendsSection(fanSeriesNames) {
 		let ans = null;
 		try { ans = goodAnswer(await view("metrics", metricsQuery(names, from, to, 300))); } catch { ans = null; }
 		if (token !== trendState.token) return; // a newer choice is on its way
-		legend.replaceChildren(); note.textContent = "";
-		const withData = ans ? ans.series.filter((sr) => (sr.points ?? []).some((p) => Array.isArray(p) && typeof p[1] === "number")) : [];
+		legend.replaceChildren(); note.textContent = ""; steps.textContent = "";
+		// The Hardware view: the three temperature lines, then the average of the fans that are present (null where none is).
+		let all = ans ? ans.series : [];
+		if (ans && trendState.target === "hw") {
+			const fans = ans.series.filter((sr) => /^hw\.fan\.\d+$/.test(sr.name));
+			all = [...HW_TREND_SERIES.map((n) => ans.series.find((sr) => sr.name === n)).filter(Boolean), ...(fans.length ? [{ name: FAN_AVG, step: fans[0].step, points: fanAverage(fans) }] : [])];
+		}
+		const withData = all.filter((sr) => (sr.points ?? []).some((p) => Array.isArray(p) && typeof p[1] === "number"));
 		if (!ans || !withData.length) { view_.replaceChildren(h("div", { class: "hint trend-empty", text: !ans ? "no history" : "no history in this range" })); return; }
 		Object.assign(trendState.labels, ans.labels && typeof ans.labels === "object" ? ans.labels : {});
 		const res = chart(view_, withData, ans.markers, { from, to });
 		const shown = withData.filter((sr) => res.drawn.includes(sr.name));
-		legend.replaceChildren(...shown.map((sr, i) => h("li", { class: `d${(i % 6) + 1}` }, h("span", { class: "sw" }), " ", seriesText(sr.name), sr.step && sr.step !== "raw" ? h("span", { class: "hint", text: ` (${sr.step})` }) : null)));
+		legend.replaceChildren(...shown.map((sr, i) => h("li", { class: `d${(i % 6) + 1}` }, h("span", { class: "sw" }), " ", seriesText(sr.name))));
+		// One note on the step: a single sentence when every series has the same, otherwise each series with its own.
+		const stepOf = (sr) => STEP_WORDS[sr.step] ?? "readings";
+		const kinds = new Set(shown.map(stepOf));
+		steps.textContent = kinds.size === 1 ? `${[...kinds][0]}` : shown.map((sr) => `${seriesText(sr.name)}: ${stepOf(sr)}`).join(" · ");
 		const skippedSeries = withData.filter((sr) => !res.drawn.includes(sr.name)).map((sr) => seriesText(sr.name));
 		if (skippedSeries.length) note.textContent = `not drawn (at most two units per chart: ${res.skipped.map((u) => u || "value").join(", ")}): ${skippedSeries.join(", ")}`;
 	}

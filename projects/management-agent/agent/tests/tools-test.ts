@@ -710,5 +710,18 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("the instruction text tells the model to quote values only from metrics_query, never estimate",
 		INSTRUCTIONS.includes("For temperatures, fan speeds, power or VM load over time use metrics_query and quote its numbers; never estimate a trend from one reading."));
 }
+// Wave 1.1 Task 5 fix round: metrics views are never cached (their key carries from/to), the fixed views still are.
+{
+	const realFetch = globalThis.fetch;
+	const urls: string[] = [];
+	(globalThis as any).fetch = async (u: any) => { urls.push(String(u)); return new Response(JSON.stringify({ series: [], markers: [], labels: {} }), { status: 200 }); };
+	try {
+		const ui = createUi(uiDeps(fakeHarness(), undefined) as any);
+		for (let i = 0; i < 2; i++) { const r = fakeRes(); await ui.handleAuthed(fakeReq("GET"), r, new URL("http://agent/api/view/metrics?series=hw.inlet&points=120")); }
+		check("view cache: two identical metrics views reach the broker twice (never cached)", urls.filter((u) => /\/v1\/metrics/.test(u)).length === 2, urls.join(" "));
+		for (let i = 0; i < 2; i++) { const r = fakeRes(); await ui.handleAuthed(fakeReq("GET"), r, new URL("http://agent/api/view/hardware")); }
+		check("view cache: a fixed view (hardware) is still cached (one broker call for two reads)", urls.filter((u) => /\/v1\/hardware/.test(u)).length === 1, urls.join(" "));
+	} finally { globalThis.fetch = realFetch; }
+}
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

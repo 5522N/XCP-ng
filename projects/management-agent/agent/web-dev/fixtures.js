@@ -313,8 +313,9 @@ export function mockHardwareCritical() {
 
 // Wave 1.1: the metrics store's series names for two placeholder VMs (uuid-keyed, as the broker keys them) and the hardware set.
 // The second VM's name carries markup, which the picker and the legend must show as plain text.
-export const MOCK_METRIC_UUIDS = ["00000011-0000-4000-8000-000000000011", "00000012-0000-4000-8000-000000000012"];
-export const MOCK_METRIC_VM_NAMES = ["web-01", "db-01 <i>x</i>"];
+// The third VM ("wide-01") is answered with a THIRD unit (net_rx_bps beside cpu and memory), to show the two-unit note.
+export const MOCK_METRIC_UUIDS = ["00000011-0000-4000-8000-000000000011", "00000012-0000-4000-8000-000000000012", "00000013-0000-4000-8000-000000000013"];
+export const MOCK_METRIC_VM_NAMES = ["web-01", "db-01 <i>x</i>", "wide-01"];
 export const MOCK_METRIC_NAMES = [
 	"hw.inlet", "hw.cpu1", "hw.cpu2", "hw.ctrl", "hw.ctrl.slot", "hw.pcizone.max", "hw.psu.watts", ...[1, 2, 3, 4, 5, 6].map((n) => `hw.fan.${n}`),
 	...MOCK_METRIC_UUIDS.flatMap((u) => ["cpu", "mem_used_mib", "disk_read_bps", "disk_write_bps", "net_rx_bps", "net_tx_bps"].map((m) => `vm.${u}.${m}`)),

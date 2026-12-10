@@ -35,6 +35,12 @@ export const hwVariant = { v: "ok" };
 export const fwVariant = { v: "ok" };
 /** W0.3 test hook: while on, approve-options answers a digest other than the card's (the plan changed after the card was drawn). */
 export const digestDrift = { on: false };
+/** The hardware fixture with the controller's slot sensor (08-PCI 1) cool, so it falls out of the five hottest rows. */
+function mockHardwareSlotCold() {
+	const hw = structuredClone(MOCK_MISC.hardware);
+	hw.readings.sensors.find((s) => s.name === "08-PCI 1").c = 20;
+	return hw;
+}
 /** Wave 1.1 metrics view: "ok", "error" (the broker's { error: "metrics store unavailable" }) or "empty" (no series). `log` keeps the
  *  query strings of the calls (the ui-test reads from/to/series back). */
 export const metricsVariant = { v: "ok" };
@@ -52,9 +58,12 @@ function mockMetrics(url) {
 	const series = metricsVariant.v === "empty" ? [] : names.map((name, k) => ({ name, step: to - from > 48 * 3600_000 ? "1h" : to - from > 6 * 3600_000 ? "5m" : "raw",
 		points: Array.from({ length: n }, (_, i) => {
 			if (name === "hw.inlet" && i >= Math.floor(n * 0.45) && i < Math.floor(n * 0.55)) return [Math.round(from + (i / (n - 1)) * (to - from)), null]; // the gap
+			if (name.startsWith("hw.fan.") && i >= Math.floor(n * 0.3) && i < Math.floor(n * 0.4)) return [Math.round(from + (i / (n - 1)) * (to - from)), null]; // every fan unread here: the average is null
 			const base = name.startsWith("hw.fan.") ? 32 : name.endsWith(".mem_used_mib") ? 2048 : name.endsWith(".cpu") ? 12 : 30 + k * 3;
 			return [Math.round(from + (i / (n - 1)) * (to - from)), +(base + Math.sin(i / 9 + k) * (name.endsWith(".mem_used_mib") ? 200 : 3)).toFixed(2)];
 		}) }));
+	// A VM with a third unit: net_rx_bps is returned beside cpu and memory for the last placeholder VM.
+	if (names.includes(`vm.${MOCK_METRIC_UUIDS[2]}.cpu`) && metricsVariant.v !== "empty") series.push({ name: `vm.${MOCK_METRIC_UUIDS[2]}.net_rx_bps`, step: "raw", points: Array.from({ length: n }, (_, i) => [Math.round(from + (i / (n - 1)) * (to - from)), 1500 + i * 40]) });
 	const at = (f) => Math.round(from + f * (to - from));
 	const markers = [{ at: at(0.2), kind: "plan", label: "plan p-41" }, { at: at(0.35), kind: "boot", label: "web-01 boot" }, { at: at(0.5), kind: "firmware", label: "iLO 2.99 <b>x</b>" }, { at: at(0.65), kind: "bios", label: "BIOS" }, { at: at(0.8), kind: "broker", label: "broker start" }, { at: at(0.9), kind: "hardware", label: "fan 6" }];
 	return json({ series, markers, labels: Object.fromEntries(MOCK_METRIC_UUIDS.map((u, i) => [`vm.${u}`, MOCK_METRIC_VM_NAMES[i]])) });
@@ -80,7 +89,7 @@ export async function mockApi(path, opts = {}) {
 			case "vms": return json(MOCK_VMS);
 			case "inventory": return json({ ...MOCK_INVENTORY, running: Date.now() < refresh.runningUntil });
 			case "networks": return json(MOCK_NETWORKS);
-			case "hardware": return json(hwVariant.v === "critical" ? mockHardwareCritical() : hwVariant.v === "between" ? mockHardwareBetween() : MOCK_MISC.hardware);
+			case "hardware": return json(hwVariant.v === "slotcold" ? mockHardwareSlotCold() : hwVariant.v === "critical" ? mockHardwareCritical() : hwVariant.v === "between" ? mockHardwareBetween() : MOCK_MISC.hardware);
 			case "metrics": return mockMetrics(url);
 			case "firmware": return json(fwVariant.v === "none" ? { latest: null, schedule: null } : MOCK_MISC.firmware);
 			case "vm": { const v = mockVm(name); return v ? json(v) : json({ error: `no VM called ${name}` }, 404); }
