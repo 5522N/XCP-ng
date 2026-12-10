@@ -13,10 +13,10 @@ const alerts = [{ at: "2026-12-10T10:00:00Z", duty: "inventory", text: "guest-a:
 const prev = { key: "inventory:guest-a", summary: "guest-a needed a reboot; routine" };
 const H = ["OPERATION LOCK", "PLANS", "RECENT LOG", "HARDWARE FINDINGS", "PREVIOUS VERDICT"].map((h) => `== ${h} ==`);
 
-const plan = (i: number, status: string) => ({ id: `p-${i}`, verb: "vm_patch", status, summary: `plan ${i}`, decision: { kind: "approved", at: "2026-12-10T09:00:00Z", by: "owner", via: "passkey" }, created: `2026-12-10T08:${String(i % 60).padStart(2, "0")}:00Z`, job: { started: "2026-12-10T09:01:00Z", finished: status === "running" ? undefined : "2026-12-10T09:05:00Z", exit: 0 } });
+const plan = (i: number, status: string) => ({ id: `p-${i}`, verb: "vm_patch", status, summary: `plan ${i}`, decision: { kind: "approved", at: "2026-12-10T09:00:00Z", by: "owner", via: "passkey" }, created: `2026-12-10T08:${String(i % 60).padStart(2, "0")}:00Z`, job: { started: "2026-12-10T09:01:00Z", finished: status === "executing" ? undefined : "2026-12-10T09:05:00Z", exit: 0 } });
 const good: Record<string, any> = {
 	lock: { held: true, info: { holder: "owner", op: "patch guest-a", pid: 4242, since: "2026-12-10T09:00:00Z", vms: ["guest-a"], kind: "maintenance" } },
-	plans: [plan(1, "running"), ...[2, 3, 4, 5, 6, 7, 8].map((i) => plan(i, "done"))],
+	plans: [plan(1, "executing"), ...[2, 3, 4, 5, 6, 7, 8].map((i) => plan(i, "done"))],
 	"log?entries=20": { file: "LOG.md", entries: Array.from({ length: 30 }, (_, i) => ({ day: "2026-12-10", text: `entry ${i} ${"x".repeat(i === 29 ? 900 : 10)}\u0007\nsecond line` })) },
 	hardware: { findings: [{ key: "fan1", level: "alert", text: "fan 1 slow" }, { key: "t1", level: "info", text: "inlet fine" }, { key: "psu", level: "critical", text: "psu 2 lost" }] },
 };
@@ -35,7 +35,7 @@ check("the five sections in order", pos.every((p, i) => p >= 0 && (i === 0 || p 
 check("lock shows holder, op, kind, vms, since", /owner/.test(section(s, 0)) && /patch guest-a/.test(section(s, 0)) && /maintenance/.test(section(s, 0)) && /guest-a/.test(section(s, 0)) && /2026-12-10T09:00:00Z/.test(section(s, 0)));
 const pl = section(s, 1);
 check("plans: the running one and only the last 5 final ones", /p-1\b/.test(pl) && (pl.match(/p-\d/g) ?? []).length === 6, pl);
-check("plans show verb, status, decided by and times", /vm_patch/.test(pl) && /running/.test(pl) && /owner/.test(pl) && /09:05:00Z/.test(pl));
+check("plans show verb, status, decided by and times", /vm_patch/.test(pl) && /running: .*executing/.test(pl) && /owner/.test(pl) && /09:05:00Z/.test(pl));
 const lg = section(s, 2);
 const logLines = lg.split("\n").filter((l) => l.startsWith("| "));
 check("log: 20 entries, each prefixed '| ', control characters replaced, cut to 300", logLines.length === 20 && logLines.every((l) => l.length <= 302 && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(l)), String(logLines.length));
@@ -57,7 +57,7 @@ check("a malformed reply is 'unavailable' too", /unavailable/.test(section(await
 // Oversized input: log cut first (oldest dropped), then plans; total under the limit.
 const big = "y".repeat(5000);
 const hugeLog = { file: "LOG.md", entries: Array.from({ length: 100 }, (_, i) => ({ day: "d", text: `E${i} ${big}` })) };
-const hugePlans = Array.from({ length: 50 }, (_, i) => ({ ...plan(i, i < 3 ? "running" : "done"), summary: big, verb: big }));
+const hugePlans = Array.from({ length: 50 }, (_, i) => ({ ...plan(i, i < 3 ? "executing" : "done"), summary: big, verb: big }));
 const hugeHw = { findings: Array.from({ length: 200 }, (_, i) => ({ key: `k${i}`, level: "alert", text: big })) };
 const t = await triageContext(cfg, alerts, { key: "k", summary: big }, getter({ "log?entries=20": hugeLog, plans: hugePlans, hardware: hugeHw }));
 check("oversized inputs stay within 24,000 characters", t.length <= TRIAGE_CONTEXT_MAX && TRIAGE_CONTEXT_MAX === 24_000, String(t.length));
@@ -65,7 +65,7 @@ check("oversized inputs keep all five headings", H.every((h) => t.includes(h)));
 // Moderately large log with ordinary plans: the log gives way first, newest entries kept.
 const midLog = { file: "LOG.md", entries: Array.from({ length: 20 }, (_, i) => ({ day: "d", text: `E${String(i).padStart(2, "0")} ${"z".repeat(290)}` })) };
 const midHw = { findings: Array.from({ length: 30 }, (_, i) => ({ key: `k${i}`, level: "alert", text: "h".repeat(600) })) };
-const midPlans = Array.from({ length: 12 }, (_, i) => ({ ...plan(i + 1, i === 0 ? "running" : "done"), summary: "s".repeat(250), verb: "v".repeat(70), id: `p-${i + 1}${"i".repeat(50)}` }));
+const midPlans = Array.from({ length: 12 }, (_, i) => ({ ...plan(i + 1, i === 0 ? "executing" : "done"), summary: "s".repeat(250), verb: "v".repeat(70), id: `p-${i + 1}${"i".repeat(50)}` }));
 const midLock = { held: true, info: { holder: "h".repeat(90), op: "o".repeat(300), kind: "k", since: "t", vms: Array.from({ length: 30 }, () => "m".repeat(100)) } };
 const t2 = await triageContext(cfg, alerts, { key: "k", summary: "w".repeat(600) }, getter({ "log?entries=20": midLog, hardware: midHw, plans: midPlans, lock: midLock }), 14_000);
 check("log is cut before plans (oldest log entries dropped, all plans kept)", t2.length <= 14_000 && !t2.includes("E00 ") && t2.includes("E19 ") && (section(t2, 1).match(/p-\d/g) ?? []).length === 6, String(t2.length));
@@ -79,6 +79,21 @@ const p2 = composeTriagePrompt(constant, t, "ALERT b: fan slow");
 const cut = constant.length;
 check("two prompts for different alerts share an identical prefix through the constant part", p1.slice(0, cut) === p2.slice(0, cut) && p1.startsWith(constant) && p1 !== p2);
 check("prompt = constant, blank line, context, blank line, alert lines", p1 === `${constant}\n\n${s}\n\nALERT a: guest-a down`);
+// Real PlanStatus names (broker/plans.ts): an executing plan older than five final ones is still listed, first and labelled running.
+const old = [plan(99, "executing"), ...[1, 2, 3, 4, 5, 6, 7].map((i) => plan(i, "done")), ...[11, 12, 13, 14].map((i) => plan(i, "pending"))];
+old.splice(1, 0, plan(98, "approved")); old.push(plan(60, "weird"));
+const op = section(await triageContext(cfg, alerts, null, getter({ plans: [...old.slice(1, 6), old[0], ...old.slice(6)] })), 1);
+check("an executing plan behind five newer final ones is still listed", /running: p-99\b/.test(op), op);
+check("approved counts as running, listed before final ones", /running: p-98\b/.test(op) && op.indexOf("p-98") < op.indexOf("p-1 "), op);
+check("only the newest 5 final plans are shown", (op.match(/^p-\d+ vm_patch done/gm) ?? []).length === 5, op);
+check("pending plans are 'waiting for approval', at most 3", (op.match(/waiting for approval: /g) ?? []).length === 3 && /waiting for approval: p-11\b/.test(op), op);
+check("an unknown status is shown under its own name", /p-60 vm_patch weird/.test(op), op);
+// Multi-byte text: a cut never leaves a lone surrogate.
+const emoji = "\u{1F600}".repeat(400);
+const mb = await triageContext(cfg, alerts, { key: "k", summary: emoji }, getter({ "log?entries=20": { entries: [{ day: "d", text: emoji }] } }));
+check("cuts are by code points: no lone surrogate", !/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(mb) && mb.includes("\u{1F600}"));
+const mbHard = await triageContext(cfg, alerts, null, getter({ "log?entries=20": { entries: [{ day: "d", text: emoji }] } }), 1001);
+check("the hard cut is by code points too", mbHard.length <= 1001 && !/[\ud800-\udbff]$/.test(mbHard) && !/(?<![\ud800-\udbff])[\udc00-\udfff]/.test(mbHard));
 const logAt = p1.indexOf("== RECENT LOG ==");
 check("LOG text is quoted under its heading and never before the instructions", logAt > constant.length && p1.indexOf("entry 29") > logAt);
 

@@ -13,7 +13,8 @@ const LOG_ENTRIES = 20, LOG_CUT = 300, FINAL_PLANS = 5, FIELD_CUT = 200, HW_CUT 
 
 type Getter = (b: BrokerConfig, verb: string) => Promise<unknown>;
 /** Control characters (and newlines) replaced by a space, then cut: one line of quoted data. */
-const oneLine = (v: unknown, n: number): string => (typeof v === "string" || typeof v === "number" ? String(v) : "").replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim().slice(0, n);
+const cutPoints = (t: string, n: number): string => (t.length <= n ? t : Array.from(t).slice(0, n).join(""));  // by code points: never a lone surrogate
+const oneLine = (v: unknown, n: number): string => cutPoints((typeof v === "string" || typeof v === "number" ? String(v) : "").replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").trim(), n);
 const section = (name: string, lines: string[]): string => [`== ${name} ==`, ...lines].join("\n");
 const UNAVAILABLE = ["unavailable"];
 
@@ -21,6 +22,7 @@ const UNAVAILABLE = ["unavailable"];
 function lockLines(r: any): string[] {
 	if (!r || typeof r !== "object" || typeof r.held !== "boolean") return UNAVAILABLE;
 	if (!r.held) return ["not held"];
+	if (!r.info && r.patch_run) return ["held by the monthly patch run"];
 	const i = r.info && typeof r.info === "object" ? r.info : {};
 	const vms = Array.isArray(i.vms) ? i.vms.slice(0, 20).map((v: unknown) => oneLine(v, 80)).join(", ") : "";
 	return [`held by ${oneLine(i.holder, 80) || "unknown"}: ${oneLine(i.op, FIELD_CUT) || "unknown"} (kind ${oneLine(i.kind, 40) || "unknown"}, vms ${vms || "none named"}, since ${oneLine(i.since, 40) || "unknown"})${r.stale ? " [stale]" : ""}`];
@@ -31,11 +33,20 @@ function planLine(p: any): string {
 	const d = p?.decision && typeof p.decision === "object" ? p.decision : {}, j = p?.job && typeof p.job === "object" ? p.job : {};
 	return `${oneLine(p?.id, 60)} ${oneLine(p?.verb, 60)} ${oneLine(p?.status, 30)}: ${oneLine(p?.summary, FIELD_CUT)} (decided ${oneLine(d.kind, 30) || "no"} by ${oneLine(d.by, 40) || "nobody"} at ${oneLine(d.at, 40) || "n/a"}; created ${oneLine(p?.created, 40)}; job ${oneLine(j.started, 40) || "not started"} to ${oneLine(j.finished, 40) || "not finished"}${j.exit !== undefined ? ` exit ${oneLine(j.exit, 10)}` : ""})`;
 }
-/** Plans: every running one, then the newest `finalCount` final ones (the broker lists newest first). */
+/** Plans, by the broker's PlanStatus (broker/plans.ts): executing and approved are "running" (listed first, never dropped),
+ *  pending ones wait for the owner (at most 3), the newest `finalCount` of done/failed/denied/expired/interrupted follow
+ *  (the broker lists newest first), and any other value is shown under its own name rather than hidden. */
+const ACTIVE = ["executing", "approved"], FINAL = ["done", "failed", "denied", "expired", "interrupted"], WAITING_MAX = 3;
 function planLines(list: any, finalCount: number): string[] {
 	if (!Array.isArray(list)) return UNAVAILABLE;
-	const running = list.filter((p) => p?.status === "running"), final = list.filter((p) => p?.status !== "running" && p?.status !== "pending" && p?.status !== "approved");
-	const out = [...running.map(planLine), ...final.slice(0, finalCount).map(planLine)];
+	const st = (p: any) => p?.status;
+	const other = list.filter((p) => !ACTIVE.includes(st(p)) && st(p) !== "pending" && !FINAL.includes(st(p)));
+	const out = [
+		...list.filter((p) => ACTIVE.includes(st(p))).map((p) => `running: ${planLine(p)}`),
+		...list.filter((p) => st(p) === "pending").slice(0, WAITING_MAX).map((p) => `waiting for approval: ${planLine(p)}`),
+		...list.filter((p) => FINAL.includes(st(p))).slice(0, finalCount).map(planLine),
+		...other.slice(0, 5).map(planLine),
+	];
 	return out.length ? out : ["none"];
 }
 
@@ -78,7 +89,7 @@ export async function triageContext(b: BrokerConfig, _alerts: { at: string; duty
 	for (let k = LOG_ENTRIES - 1; text.length > max && k >= 0; k--) text = build(FINAL_PLANS, k);
 	for (let f = FINAL_PLANS - 1; text.length > max && f >= 0; f--) text = build(f, 0);
 	// Last resort (huge hardware or lock text): a hard cut keeps the limit; the later sections may be lost, never the order.
-	return text.length > max ? text.slice(0, max) : text;
+	return text.length > max ? text.slice(0, max).replace(/[\ud800-\udbff]$/, "") : text;
 }
 
 /** The triage prompt: the constant instructions FIRST (byte-identical across incidents, so a prefix cache can reuse them),
