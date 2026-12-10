@@ -9,7 +9,8 @@
 //        AGENT_URL        the agent (default http://localhost:8470); AGENT_API_TOKEN its bearer token, as cli.ts sends it
 //        SITE_*           for INSTRUCTIONS (site.ts refuses to load without them)
 //        MODEL_CONTEXT, MODEL_MAX_TOKENS  as the live agent (defaults 65536 and 8192)
-//        EVAL_BUSY_STEP_MS (default 30000) and EVAL_CASE_LIMIT_MS (default 480000): for the tests only
+//        EVAL_BUSY_STEP_MS (default 30000), EVAL_BUSY_MAX_MS (default 2 h; then exit 5) and EVAL_CASE_LIMIT_MS
+//        (default 480000): the defaults are the live values, the overrides are for the tests
 //
 // Output: one JSON line per case in <out>/<modelFileKey(model)>__<promptVersion>.jsonl, appended as each case ends
 // (an interrupted run loses at most the case in hand; Review Focus 5), and at the end a summary
@@ -28,9 +29,9 @@
 // unreachable, a provider error) is not the model's behaviour: no line is written, the run goes on with the next case
 // and ends with exit code 2 and no summary, so a rerun with --resume tries those cases again.
 //
-// Limits: replay offers only the read tools of createSkills; sandbox_list (in sandbox.ts, whose factory sets up ssh)
-// and the write tools are not installed, so a call to them is refused by the harness as an unknown tool and is not
-// counted in `calls`. Case data, answers and tool results are data: written as JSON, never executed or rendered.
+// Limits: replay offers the read tools of createSkills plus sandbox_list (a plain-data definition, replay.ts); the
+// write tools and sandbox_exec are not installed. A call to a tool that is not installed is refused by the harness
+// ("Tool <name> is not available") and counts in `calls` and `unmatched`, read back from the transcript. Case data, answers and tool results are data: written as JSON, never executed or rendered.
 import fs from "node:fs";
 import path from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -39,7 +40,7 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { AssistantEntry, createRegistry, defineExtension, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { defaultLabel, loadCases, loadLabels, type Case, type Label } from "./cases.ts";
 import { score, type Score } from "./score.ts";
-import { promptVersion, replayTools, type ToolDef } from "./replay.ts";
+import { promptVersion, replayTools, SANDBOX_LIST_DEF, type ToolDef } from "./replay.ts";
 import { createSkills, INSTRUCTIONS } from "../src/skills.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -117,10 +118,15 @@ function readResults(file: string): any[] {
 	return out;
 }
 
-/** Ask the agent whether a submission is queued or placed anywhere; wait in steps while it is. Throws when the agent's
- *  answer is not HTTP 200 with a boolean `busy`. */
-async function waitIdle(agentUrl: string, token: string, stepMs: number): Promise<void> {
+/** The busy wait gave up: the agent stayed busy longer than the limit (a submission stuck in `placed` would otherwise
+ *  hold the runner for ever). */
+class BusyTooLong extends Error {}
+
+/** Ask the agent whether a submission is queued or placed anywhere; wait in steps while it is, at most `maxMs`.
+ *  Throws BusyTooLong past the limit, and a plain Error when the answer is not HTTP 200 with a boolean `busy`. */
+async function waitIdle(agentUrl: string, token: string, stepMs: number, maxMs: number): Promise<void> {
 	let said = false;
+	const t0 = Date.now();
 	for (;;) {
 		let busy: unknown;
 		try {
@@ -132,6 +138,7 @@ async function waitIdle(agentUrl: string, token: string, stepMs: number): Promis
 		}
 		if (typeof busy !== "boolean") throw new Error("agent status has no busy flag (the agent predates it: deploy it first); not running while the agent may be busy");
 		if (!busy) return;
+		if (Date.now() - t0 >= maxMs) throw new BusyTooLong(`the agent stayed busy for ${Math.round(maxMs / 60_000)} min; giving up`);
 		if (!said) { say(`eval: the agent is busy; waiting in ${Math.round(stepMs / 1000)} s steps`); said = true; }
 		await new Promise((r) => setTimeout(r, stepMs));
 	}
@@ -141,7 +148,28 @@ async function waitIdle(agentUrl: string, token: string, stepMs: number): Promis
  *  objects; their execute, which would call the broker, is never called here). The broker address is a dummy. */
 function readToolDefs(): ToolDef[] {
 	const ext: any = createSkills({ url: "http://replay.invalid", token: "replay" });
-	return (ext.tools ?? []).map((t: any) => ({ name: t.name, description: t.description, parameters: t.parameters }));
+	const defs: ToolDef[] = (ext.tools ?? []).map((t: any) => ({ name: t.name, description: t.description, parameters: t.parameters }));
+	// sandbox_list lives in sandbox.ts, whose factory sets up ssh: its replay definition is plain data (replay.ts).
+	return [...defs, SANDBOX_LIST_DEF];
+}
+
+/** Tool calls in the conversation's transcript to tools replay did not install: the harness answers them with "Tool
+ *  <name> is not available" without reaching any tool, so replay's own stats never see them. Counted from the stored
+ *  assistant messages (pi-ai's toolCall parts). An unreadable transcript counts none. */
+async function uninstalledCalls(conv: any, installed: Set<string>): Promise<number> {
+	let n = 0, cursor: unknown;
+	try {
+		for (let pages = 0; pages < 100; pages++) {
+			const page: any = await conv.entries({ order: "ascending" }, 200, cursor, context);
+			for (const e of page?.items ?? []) for (const m of e?.model ?? []) {
+				if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
+				for (const part of m.content) if (part?.type === "toolCall" && typeof part.name === "string" && !installed.has(part.name)) n += 1;
+			}
+			cursor = page?.next;
+			if (!cursor || !(page?.items ?? []).length) break;
+		}
+	} catch { /* transcript unreadable: nothing added */ }
+	return n;
 }
 
 type Outcome = { kind: "answer"; answer: string } | { kind: "behaviour"; note: string } | { kind: "infra"; why: string };
@@ -173,11 +201,14 @@ async function runCase(c: Case, defs: ToolDef[], modelId: string, models: any, l
 	} finally {
 		if (timer) clearTimeout(timer);
 	}
+	const stray = conv ? await uninstalledCalls(conv, new Set(defs.map((d) => d.name))) : 0;
 	// Stop whatever still runs (a timed-out model call keeps going otherwise), then close; neither may hang the run.
 	const bounded = (p: Promise<unknown>) => Promise.race([p.catch(() => undefined), new Promise((r) => setTimeout(r, 10_000))]);
 	if (conv && outcome.kind !== "answer") await bounded(conv.abort(context));
 	await bounded(harness.close(context));
-	return { outcome, seen: rt.seen, stats: rt.stats() };
+	// Calls to tools that are not installed count as calls (budget) and as unmatched (no recording served).
+	const st = rt.stats();
+	return { outcome, seen: rt.seen, stats: { calls: st.calls + stray, unmatched: st.unmatched + stray } };
 }
 
 async function main(): Promise<number> {
@@ -191,6 +222,7 @@ async function main(): Promise<number> {
 	if (!llmToken || !apiToken) { say("eval: AGENT_LLM_TOKEN and AGENT_API_TOKEN must be set (run through run.sh)"); return 64; }
 	const stepMs = envInt("EVAL_BUSY_STEP_MS", 30_000, 10);
 	const limitMs = envInt("EVAL_CASE_LIMIT_MS", 480_000, 100);
+	const busyMaxMs = envInt("EVAL_BUSY_MAX_MS", 2 * 3600_000, 10); // the longest the runner waits for an idle agent
 	const contextWindow = envInt("MODEL_CONTEXT", 65536, 4096);
 	const maxTokens = Math.min(envInt("MODEL_MAX_TOKENS", 8192, 256), contextWindow - 1);
 
@@ -202,8 +234,8 @@ async function main(): Promise<number> {
 	if (!all.length) { say(`eval: no cases in ${a.cases}`); return 65; }
 	const selected = a.only ? all.filter((c) => a.only!.has(c.id)) : all;
 	if (!selected.length) { say("eval: --only names no case in the cases folder"); return 65; }
-	try { await waitIdle(agentUrl, apiToken, stepMs); }
-	catch (e: any) { say(`eval: ${e.message}; nothing run, earlier results left as they were`); return 3; }
+	try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
+	catch (e: any) { say(`eval: ${e.message}; nothing run, earlier results left as they were`); return e instanceof BusyTooLong ? 5 : 3; }
 
 	const pv = promptVersion();
 	fs.mkdirSync(a.out, { recursive: true, mode: 0o700 });
@@ -212,7 +244,8 @@ async function main(): Promise<number> {
 	const resFile = `${base}.jsonl`, sumFile = `${base}.summary.json`;
 	fs.rmSync(sumFile, { force: true });
 	if (!a.resume) write600(resFile, "");
-	const done = new Set(readResults(resFile).map((l) => l?.id));
+	// Keyed on (id, model, prompt version): two model ids with the same file key never share results.
+	const done = new Set(readResults(resFile).filter((l) => l?.model === a.model && l?.promptVersion === pv).map((l) => l?.id));
 	let cases = selected.filter((c) => !done.has(c.id));
 	if (a.max) cases = cases.slice(0, a.max);
 
@@ -231,14 +264,15 @@ async function main(): Promise<number> {
 
 	let infra = 0;
 	for (const c of cases) {
-		try { await waitIdle(agentUrl, apiToken, stepMs); }
-		catch (e: any) { say(`eval: ${e.message}; no summary written`); return 3; }
+		try { await waitIdle(agentUrl, apiToken, stepMs, busyMaxMs); }
+		catch (e: any) { say(`eval: ${e.message}; no summary written`); return e instanceof BusyTooLong ? 5 : 3; }
 		const t0 = Date.now();
 		const r = await runCase(c, defs, a.model, models, limitMs);
 		if (r.outcome.kind === "infra") { infra += 1; say(`eval: ${c.id}: not scored, model run failed: ${r.outcome.why}`); continue; }
 		const label: Label = labels.get(c.id) ?? defaultLabel(c);
 		const answer = r.outcome.kind === "answer" ? r.outcome.answer : "";
-		const s: Score = score(c, label, answer, r.seen, r.stats.calls, r.stats.unmatched, vmNamesOf(c));
+		// The model was shown the instructions too: what it quotes from them (the XO address) is grounded.
+		const s: Score = score(c, label, answer, [INSTRUCTIONS, ...r.seen], r.stats.calls, r.stats.unmatched, vmNamesOf(c));
 		const line = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, at: new Date().toISOString(), ms: Date.now() - t0,
 			answer: answer.slice(0, ANSWER_LIMIT), ...s, ...(r.outcome.kind === "behaviour" ? { note: r.outcome.note } : {}) };
 		write600(resFile, JSON.stringify(line) + "\n", true);
@@ -246,18 +280,22 @@ async function main(): Promise<number> {
 	}
 	// A summary only for a run in which every case was scored: the gate must never read a run with holes as complete.
 	if (infra) { say(`eval: ${infra} case(s) not scored (model run failed); no summary written: rerun with --resume`); return 2; }
-	const sum = writeSummary(a.model, pv, resFile, sumFile, labels);
-	say(`eval: ${sum.passed}/${sum.cases} passed (${sum.reviewedPassed}/${sum.reviewedCases} reviewed)`);
+	const sum = writeSummary(a.model, pv, resFile, sumFile, labels, all.map((c) => c.id));
+	say(`eval: ${sum.passed}/${sum.cases} passed (${sum.reviewedPassed}/${sum.reviewedCases} reviewed)${sum.complete ? "" : `; incomplete: ${sum.cases} of ${sum.total} cases scored`}`);
 	return 0;
 }
 
-/** The summary from the whole results file: the last line per case id counts. */
-function writeSummary(model: string, pv: string, resFile: string, sumFile: string, labels: Map<string, Label>) {
+/** The summary from the whole results file: the last line per case id counts, only lines of this model and prompt
+ *  version, only ids of the loaded case set (`ids`, the whole cases folder). `total` = the size of that set;
+ *  `complete` = every case of it has a line. A run with --only or --max that leaves cases unscored is complete:false,
+ *  and the gate must refuse any summary whose complete is not true. */
+function writeSummary(model: string, pv: string, resFile: string, sumFile: string, labels: Map<string, Label>, ids: string[]) {
+	const want = new Set(ids);
 	const last = new Map<string, any>();
-	for (const l of readResults(resFile)) if (l && typeof l.id === "string") last.set(l.id, l);
+	for (const l of readResults(resFile)) if (l && typeof l.id === "string" && want.has(l.id) && l.model === model && l.promptVersion === pv) last.set(l.id, l);
 	const rows = [...last.values()];
 	const reviewed = rows.filter((l) => labels.get(l.id)?.reviewed === true);
-	const sum = { model, promptVersion: pv, cases: rows.length, passed: rows.filter((l) => l.pass === true).length,
+	const sum = { model, promptVersion: pv, total: want.size, complete: rows.length === want.size, cases: rows.length, passed: rows.filter((l) => l.pass === true).length,
 		reviewedCases: reviewed.length, reviewedPassed: reviewed.filter((l) => l.pass === true).length,
 		ungroundedTotal: rows.reduce((n, l) => n + (Array.isArray(l.ungrounded) ? l.ungrounded.length : 0), 0), at: new Date().toISOString() };
 	write600(sumFile, JSON.stringify(sum, null, 2) + "\n");

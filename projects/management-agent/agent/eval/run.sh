@@ -38,5 +38,7 @@ args=("$@")
 source $agent_dir/../../xcpng-migration/scripts/secrets.sh
 secret_load AGENT_LLM_TOKEN AGENT_API_TOKEN || exit 1
 
+# The model proxy's ADMIN token (exported by set-model.sh, which calls this script) must not reach the runner.
+unset AGENT_LLM_ADMIN_TOKEN
 umask 077
 exec node $here/run.ts "${args[@]}"

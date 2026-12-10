@@ -41,18 +41,21 @@ into the runner's environment only, refuses when `~/.local/share/vmh000-xcpng/ev
 `~/.local/share/vmh000-xcpng/eval/results` unless `--out` says otherwise.
 
 - Each case runs in a fresh in-memory agent (the agent's own instructions, 12 turns at most, the shared triage prompt)
-  against the model behind the token proxy. Only the read tools are offered. Replay answers each call with the first
+  against the model behind the token proxy. Only the read tools are offered (sandbox_list included). A call to a
+  tool that is not offered counts as a call and as unmatched. Replay answers each call with the first
   unused recording of the same tool with equal arguments, otherwise with the fixed text "no recorded result for this
   call (replay)", counted as unmatched. It never reaches the broker, XO, the host or a guest.
 - Before each case the runner asks the agent whether a submission is queued or placed anywhere (`busy` in
-  `GET /api/status`) and waits in 30-second steps while it is. An agent that cannot answer, or answers without
-  `busy`, stops the run.
+  `GET /api/status`) and waits in 30-second steps while it is, for two hours at most (then exit 5). An agent that
+  cannot answer, or answers without `busy`, stops the run.
 - One line per case in `<model>__<prompt version>.jsonl` as soon as it ends (the model id with every character
   outside letters, digits, `.`, `_` and `-` replaced by `_`). `--resume` skips cases already in that file; without
   it the file starts afresh. A case with no answer within 8 minutes, or none within 12 turns, scores as a fail.
   A model error (proxy refusing the token, model unreachable) writes no line: rerun with `--resume`.
-- At the end, if every case of the run was scored, `<model>__<prompt version>.summary.json` sums up the whole
-  results file. The prompt version (`node eval/prompt-version.ts`, needs SITE_*) is 12 hex digits over the agent's
+- At the end, if every case of the run was scored, `<model>__<prompt version>.summary.json` sums up the results of
+  this model and prompt version for the cases in the folder: `total` is the number of cases in the folder, and
+  `complete` is true only when every one of them has a result. A run with `--only` or `--max` that leaves cases
+  unscored writes `complete: false`; the gate refuses any summary that is not complete. The prompt version (`node eval/prompt-version.ts`, needs SITE_*) is 12 hex digits over the agent's
   instructions and the triage prompt: changing either starts a new results file.
 
 ## Labels

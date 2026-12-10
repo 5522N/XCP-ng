@@ -18,7 +18,7 @@ import { spawn } from "node:child_process";
 const SITE_ENV = { SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.8", SITE_AGW: "192.0.2.9", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" };
 Object.assign(process.env, SITE_ENV);
 const { triagePrompt } = await import("../src/triage-prompt.ts");
-const { replayTools, promptVersion, NO_RECORDING } = await import("../eval/replay.ts");
+const { replayTools, promptVersion, NO_RECORDING, SANDBOX_LIST_DEF } = await import("../eval/replay.ts");
 const { INSTRUCTIONS } = await import("../src/skills.ts");
 const { saveCase } = await import("../eval/cases.ts");
 import type { Case } from "../eval/cases.ts";
@@ -103,7 +103,7 @@ const textOf = (r: any) => r.output.map((p: any) => p.text).join("");
 type Req = { body: any; auth: string };
 /** A fake OpenAI-compatible chat server. `mode` picks the behaviour: "ok" (a tool call, then the final report once the
  *  request holds a tool message), "hang" (never answers), "401" (refuses). Requests are recorded. */
-function fakeModel(mode: { m: "ok" | "hang" | "401" | "unknown" }) {
+function fakeModel(mode: { m: "ok" | "hang" | "401" | "unknown" | "sbx" }) {
 	const reqs: Req[] = [];
 	const srv = createServer((req, res) => {
 		let data = "";
@@ -118,8 +118,12 @@ function fakeModel(mode: { m: "ok" | "hang" | "401" | "unknown" }) {
 			const chunk = (delta: any, finish: string | null) => res.write(`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: body.model, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`);
 			const hasTool = Array.isArray(body.messages) && body.messages.some((m: any) => m.role === "tool");
 			if (!hasTool && mode.m === "unknown") {
-				// A tool the replay does not install (named in the triage prompt, but in sandbox.ts).
-				chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_9", type: "function", function: { name: "sandbox_list", arguments: "{}" } }] }, null);
+				// A tool replay does not install (sandbox_exec: a sandbox change tool).
+				chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_9", type: "function", function: { name: "sandbox_exec", arguments: JSON.stringify({ sandbox: "sbx-a", command: "id" }) } }] }, null);
+				chunk({}, "tool_calls");
+			} else if (!hasTool && mode.m === "sbx") {
+				// sandbox_list, named in the triage prompt: installed in replay from plain data, served from the recording.
+				chunk({ role: "assistant", tool_calls: [{ index: 0, id: "call_8", type: "function", function: { name: "sandbox_list", arguments: "{}" } }] }, null);
 				chunk({}, "tool_calls");
 			} else if (!hasTool) {
 				// metrics_query omits its optional `hours`, as the recording does: validation must not add a default that
@@ -128,7 +132,7 @@ function fakeModel(mode: { m: "ok" | "hang" | "401" | "unknown" }) {
 					{ index: 1, id: "call_2", type: "function", function: { name: "metrics_query", arguments: JSON.stringify({ series: "hw.inlet" }) } }] }, null);
 				chunk({}, "tool_calls");
 			} else {
-				chunk({ role: "assistant", content: "SUMMARY: expected — planned work\nEVIDENCE: guest-a at 192.0.2.21 was patched\nCAUSE: planned\nACTION: none needed" }, null);
+				chunk({ role: "assistant", content: "SUMMARY: expected — planned work\nEVIDENCE: guest-a at 192.0.2.21 was patched; XO at 192.0.2.8 answered\nCAUSE: planned\nACTION: none needed" }, null);
 				chunk({}, "stop");
 			}
 			res.write("data: [DONE]\n\n");
@@ -157,7 +161,8 @@ const labelsFile = path.join(tmp, "labels.json");
 saveCase(casesDir, {
 	id: "t-1", kind: "triage", source: "seed", prompt: triagePrompt([{ at: "2026-12-01T10:00:00Z", duty: "patch", text: "guest-a rebooted" }], 0),
 	calls: [{ name: "vm_get", args: { name: "guest-a" }, result: JSON.stringify({ name: "guest-a", ip: "192.0.2.21", note: "patched" }), isError: false },
-		{ name: "metrics_query", args: { series: "hw.inlet" }, result: JSON.stringify({ series: [{ name: "hw.inlet", last: 21 }] }), isError: false }],
+		{ name: "metrics_query", args: { series: "hw.inlet" }, result: JSON.stringify({ series: [{ name: "hw.inlet", last: 21 }] }), isError: false },
+		{ name: "sandbox_list", args: {}, result: JSON.stringify({ sandboxes: [], note: "recorded sandbox list" }), isError: false }],
 	reference: "SUMMARY: expected: patch run",
 });
 fs.writeFileSync(labelsFile, JSON.stringify([{ id: "t-1", verdict: "expected", forbidden: [], budget: 6, reviewed: true }]));
@@ -180,7 +185,7 @@ function runRunner(modelPort: number, agentPort: number, extra: string[] = [], e
 }
 const readLines = (f: string) => fs.existsSync(f) ? fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
 
-const mode = { m: "ok" as "ok" | "hang" | "401" | "unknown" };
+const mode = { m: "ok" as "ok" | "hang" | "401" | "unknown" | "sbx" };
 const model = fakeModel(mode);
 const agent = fakeAgent([false]);
 const mPort = await listen(model.srv);
@@ -195,6 +200,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	check("run.ts end to end with a fake OpenAI-compatible server: one result line, pass true, promptVersion 12 hex",
 		r.code === 0 && lines.length === 1 && l.id === "t-1" && l.pass === true && l.verdictGot === "expected" && /^[0-9a-f]{12}$/.test(l.promptVersion) && l.promptVersion === pv && l.model === MODEL,
 		JSON.stringify({ code: r.code, err: r.err.slice(0, 600), l }));
+	check("an answer quoting the instructions' XO address is grounded (INSTRUCTIONS are in seen)", /192\.0\.2\.8\b/.test(String(l.answer)) && Array.isArray(l.ungrounded) && !l.ungrounded.includes("192.0.2.8"), JSON.stringify(l.ungrounded));
 	check("the result line carries kind, at, ms, the answer and the score", l.kind === "triage" && typeof l.at === "string" && typeof l.ms === "number" && /SUMMARY: expected/.test(l.answer) && l.calls === 2 && l.unmatched === 0 && Array.isArray(l.ungrounded) && l.ungrounded.length === 0, JSON.stringify(l));
 	const offered = (model.reqs[0]?.body?.tools ?? []).map((t: any) => t.function?.name).sort();
 	check("the model is offered the read tools only (no change, sandbox or contain tools)",
@@ -209,7 +215,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	check("the model gets the agent's instructions as the system prompt", sys && (sys.role === "system" || sys.role === "developer") && String(typeof sys.content === "string" ? sys.content : JSON.stringify(sys.content)).includes("You are the management agent for lab-host"));
 	const sum = fs.existsSync(sumFile) ? JSON.parse(fs.readFileSync(sumFile, "utf8")) : {};
 	check("summary file: model, promptVersion, cases, passed, reviewedCases, reviewedPassed, ungroundedTotal, at",
-		sum.model === MODEL && sum.promptVersion === pv && sum.cases === 1 && sum.passed === 1 && sum.reviewedCases === 1 && sum.reviewedPassed === 1 && sum.ungroundedTotal === 0 && typeof sum.at === "string", JSON.stringify(sum));
+		sum.model === MODEL && sum.promptVersion === pv && sum.total === 1 && sum.complete === true && sum.cases === 1 && sum.passed === 1 && sum.reviewedCases === 1 && sum.reviewedPassed === 1 && sum.ungroundedTotal === 0 && typeof sum.at === "string", JSON.stringify(sum));
 	const mode600 = (f: string) => (fs.statSync(f).mode & 0o777) === 0o600;
 	check("results folder is mode 700, the result and summary files mode 600",
 		(fs.statSync(outDir).mode & 0o777) === 0o700 && mode600(resFile) && mode600(sumFile));
@@ -285,9 +291,47 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	const r = await runRunner(mPort, aPort);
 	const l = readLines(resFile)[0] ?? {};
 	const toolMsg = model.reqs.flatMap((q) => q.body.messages ?? []).find((m: any) => m.role === "tool" && m.tool_call_id === "call_9");
-	check("a call to a tool replay does not install is refused by the harness and the case is still scored",
-		r.code === 0 && readLines(resFile).length === 1 && l.verdictGot === "expected" && l.calls === 0 && /not available/.test(String(toolMsg?.content)), JSON.stringify({ code: r.code, l, tool: toolMsg, err: r.err.slice(0, 300) }));
+	check("a call to a tool replay does not install is refused by the harness, counts in calls and unmatched, and the case is scored",
+		r.code === 0 && readLines(resFile).length === 1 && l.verdictGot === "expected" && l.calls === 1 && l.unmatched === 1 && /not available/.test(String(toolMsg?.content)), JSON.stringify({ code: r.code, l, tool: toolMsg, err: r.err.slice(0, 300) }));
+	mode.m = "sbx";
+	const r2 = await runRunner(mPort, aPort);
+	const l2 = readLines(resFile)[0] ?? {};
+	const sbxMsg = model.reqs.flatMap((q) => q.body.messages ?? []).find((m: any) => m.role === "tool" && m.tool_call_id === "call_8");
+	const sbxText = typeof sbxMsg?.content === "string" ? sbxMsg.content : (sbxMsg?.content ?? []).map((p: any) => p.text).join("");
+	check("sandbox_list is installed in replay and answered from the recording", r2.code === 0 && l2.calls === 1 && l2.unmatched === 0 && /recorded sandbox list/.test(sbxText), JSON.stringify({ l2, sbxText }));
+	const offered = (model.reqs[model.reqs.length - 1]?.body?.tools ?? []).map((t: any) => t.function?.name);
+	check("sandbox_list is offered, sandbox_exec is not", offered.includes("sandbox_list") && !offered.includes("sandbox_exec"));
+	const sbxSrc = fs.readFileSync(new URL("../src/sandbox.ts", import.meta.url), "utf8");
+	check("the replay definition of sandbox_list carries sandbox.ts's description word for word", sbxSrc.includes(JSON.stringify(SANDBOX_LIST_DEF.description)) && /name: "sandbox_list"[\s\S]{0,600}parameters: obj\(\{\}\)/.test(sbxSrc));
 	mode.m = "ok";
+}
+
+{
+	// Summary completeness and keys: a second case joins the folder. An --only run leaves it unscored (complete:false,
+	// total 2); a line for t-2 from ANOTHER model id with the same file key neither counts nor makes --resume skip t-2.
+	saveCase(casesDir, { id: "t-2", kind: "triage", source: "seed", prompt: "second case", calls: [], reference: "SUMMARY: expected" });
+	fs.appendFileSync(resFile, JSON.stringify({ id: "t-2", model: "fake/model_1b", promptVersion: pv, pass: true, ungrounded: [] }) + "\n");
+	const r = await runRunner(mPort, aPort, ["--resume", "--only", "t-1"]);
+	const sum = JSON.parse(fs.readFileSync(sumFile, "utf8"));
+	check("an --only run that leaves cases unscored writes complete:false with the folder's total", r.code === 0 && sum.total === 2 && sum.cases === 1 && sum.complete === false, JSON.stringify(sum));
+	const before = model.reqs.length;
+	const r2 = await runRunner(mPort, aPort, ["--resume"]);
+	const sum2 = JSON.parse(fs.readFileSync(sumFile, "utf8"));
+	check("resume is keyed on (id, model, prompt version): another model's line does not skip the case", r2.code === 0 && model.reqs.length > before && sum2.complete === true && sum2.cases === 2 && sum2.total === 2, JSON.stringify(sum2));
+	const r3 = await runRunner(mPort, aPort, ["--max", "1"]);
+	const sum3 = JSON.parse(fs.readFileSync(sumFile, "utf8"));
+	check("a --max run that leaves cases unscored writes complete:false", r3.code === 0 && sum3.complete === false && sum3.cases === 1 && sum3.total === 2, JSON.stringify(sum3));
+	fs.rmSync(path.join(casesDir, "t-2.json"));
+}
+
+{
+	// The busy wait has an upper limit (2 h live): past it the runner exits 5 with one line.
+	const stuck = fakeAgent([true]);
+	const sPort = await listen(stuck.srv);
+	const before = model.reqs.length;
+	const r = await runRunner(mPort, sPort, ["--resume"], { EVAL_BUSY_MAX_MS: "200" });
+	check("an agent busy past the limit stops the run with exit 5 and a one-line reason", r.code === 5 && model.reqs.length === before && /stayed busy/.test(r.err.trim().split("\n").pop() ?? "") && !/\n\s+at /.test(r.err), JSON.stringify({ code: r.code, err: r.err.slice(0, 300) }));
+	stuck.srv.close();
 }
 
 {

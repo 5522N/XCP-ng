@@ -13,6 +13,7 @@
 // with different spelling ("Guest-A" for "guest-a") is unmatched; that is deliberate (no guessing which result fits).
 import { createHash } from "node:crypto";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
+import { obj } from "@earendil-works/pi-schema";
 import type { Case, RecordedCall } from "./cases.ts";
 import { INSTRUCTIONS } from "../src/skills.ts";
 import { triagePrompt } from "../src/triage-prompt.ts";
@@ -22,6 +23,15 @@ export const NO_RECORDING = "no recorded result for this call (replay)";
 
 /** A tool's public face: what the model is offered. Taken from createSkills(...).tools; their execute is never called. */
 export type ToolDef = { name: string; description: string; parameters: unknown };
+
+/** sandbox_list as the live agent offers it (src/sandbox.ts), copied as plain data: that module's factory sets up ssh,
+ *  so it is never imported here. The triage prompt names this tool, so replay must offer it. Keep the description in
+ *  step with sandbox.ts (tests/eval-replay-test.ts compares them). */
+export const SANDBOX_LIST_DEF: ToolDef = {
+	name: "sandbox_list",
+	description: "List THIS conversation's owner's sandbox VMs (name, owner, state, address, size) and the quota use against the limits (all owners' totals included). In the main conversation (ops, the administrator) it lists every owner's sandboxes.",
+	parameters: obj({}),
+};
 
 /**
  * The prompt version: the first 12 hex digits of SHA-256 over the agent's INSTRUCTIONS followed by the empty triage
