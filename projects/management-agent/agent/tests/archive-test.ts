@@ -2,7 +2,7 @@
 // archives, how a manual archive or restore request is checked, and what the console's list looks like.
 // Run: node projects/management-agent/agent/tests/archive-test.ts   (PASS/FAIL per check; exit 1 on a failure)
 import { CompactionEntry } from "@earendil-works/pi-durable";
-import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, COMPACTION_ENTRY_KIND, applyArchive, autoArchiveCandidates, conversationList, lastActivity, lastCompaction, parseArchiveRequest } from "../src/archive.ts";
+import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, INCIDENT_ARCHIVE_HOURS, COMPACTION_ENTRY_KIND, applyArchive, autoArchiveCandidates, conversationList, lastActivity, lastCompaction, parseArchiveRequest } from "../src/archive.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -57,6 +57,19 @@ check("apply restore: removes the record; a name not archived is not reported", 
 const list = conversationList({ ops: 1, "lab-1": 5, "lab-2": 9 }, doc.byName, { "lab-1": now - DAY, "lab-2": now - 3600_000 });
 check("list: every conversation with id, last activity and archive state; ops first, then by name",
 	list.map((c) => c.name).join() === "ops,lab-1,lab-2" && list[1].archived === true && list[1].archived_by === "owner" && list[2].archived === false && list[2].last_active === new Date(now - 3600_000).toISOString() && list[0].protected === true, JSON.stringify(list));
+
+// ---- task 3b: per-incident triage conversations are archived after 24 h unused, never deleted; "triage" stays protected.
+{
+	const HOUR = 3_600_000;
+	const inc = ["incident-guard-guest-a-1", "incident-guard-guest-a-2", "incident-hw-host-1", "incident-old-1", "lab-day"];
+	const lastInc: Record<string, number | undefined> = { "incident-guard-guest-a-1": now - 25 * HOUR, "incident-guard-guest-a-2": now - 23 * HOUR, "incident-hw-host-1": now - 24 * HOUR, "incident-old-1": undefined, "lab-day": now - 25 * HOUR };
+	const due = autoArchiveCandidates(inc, lastInc, {}, now);
+	check("incident conversations: archived at 24 h unused (exactly 24 h included), not before", INCIDENT_ARCHIVE_HOURS === 24 && due.includes("incident-guard-guest-a-1") && due.includes("incident-hw-host-1") && !due.includes("incident-guard-guest-a-2"), due.join());
+	check("incident conversations: unknown activity is left alone; other names keep the 3-day rule", !due.includes("incident-old-1") && !due.includes("lab-day"));
+	check("the old triage conversation is still never archived automatically", ARCHIVE_PROTECTED.includes("triage") && !autoArchiveCandidates(["triage"], { triage: now - 30 * DAY }, {}, now).length);
+	const d2 = { byName: {} as any };
+	check("archiving an incident conversation only marks it (the map gains a record; nothing is removed)", applyArchive(d2, ["incident-hw-host-1"], "archive", "auto", now, { "incident-hw-host-1": now - 25 * HOUR }).join() === "incident-hw-host-1" && d2.byName["incident-hw-host-1"]?.by === "auto");
+}
 
 if (fails) { console.log(`archive-test: ${fails} FAILED`); process.exit(1); }
 console.log("archive-test: all passed");

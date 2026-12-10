@@ -4,7 +4,8 @@
 // skills.ts (the default getter) loads site.ts, which refuses to load without these (up.sh sets them in the container).
 // Documentation values only, set BEFORE the module loads: static imports are hoisted, so it is imported dynamically.
 Object.assign(process.env, { SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.8", SITE_AGW: "192.0.2.9", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" });
-const { composeTriagePrompt, triageContext, TRIAGE_CONTEXT_MAX } = await import("../src/triage-context.ts");
+const { composeTriagePrompt, triageContext, TRIAGE_CONTEXT_MAX, unavailableContext, CONTEXT_SECTIONS, CONTEXT_HEADLINE, incidentKey, incidentName, INCIDENT_PREFIX, INCIDENT_KEY_MAX, INCIDENT_N_MAX } = await import("../src/triage-context.ts");
+const { INCIDENT_NAME_PREFIX } = await import("../src/archive.ts");
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -96,6 +97,28 @@ const mbHard = await triageContext(cfg, alerts, null, getter({ "log?entries=20":
 check("the hard cut is by code points too", mbHard.length <= 1001 && !/[\ud800-\udbff]$/.test(mbHard) && !/(?<![\ud800-\udbff])[\udc00-\udfff]/.test(mbHard));
 const logAt = p1.indexOf("== RECENT LOG ==");
 check("LOG text is quoted under its heading and never before the instructions", logAt > constant.length && p1.indexOf("entry 29") > logAt);
+
+// ---- task 3b: the all-"unavailable" block (R7 and the eval placeholder) and the per-incident names (R3) -------------
+{
+	const u = unavailableContext(), real = await triageContext(cfg, alerts, prev, getter());
+	const heads = (t: string) => t.split("\n").filter((l) => /^== .+ ==$/.test(l) || l === CONTEXT_HEADLINE);
+	check("unavailableContext has the same headline and headings, in the same order, as a real block", JSON.stringify(heads(u)) === JSON.stringify(heads(real)) && heads(u).length === 6, JSON.stringify(heads(u)));
+	check("unavailableContext: every section reads 'unavailable' (R7)", CONTEXT_SECTIONS.every((n: string) => u.includes(`== ${n} ==\nunavailable`)) && u.split("\n").length === 11);
+	check("unavailableContext takes the word (eval placeholder)", unavailableContext("unavailable (replay)").split("\n").filter((l: string) => l === "unavailable (replay)").length === 5);
+	const thrown = await triageContext(cfg, alerts, prev, async () => { throw new Error("broker down"); });
+	check("every read failing gives 'unavailable' in the four read sections (the verdict is not a read)", CONTEXT_SECTIONS.slice(0, 4).every((n: string) => thrown.includes(`== ${n} ==\nunavailable`)) && thrown.includes("inventory:guest-a: guest-a needed"));
+}
+{
+	const NAME_RULE = /^[a-z0-9][a-z0-9-]{0,40}$/; // the console's, CLI's and MCP's conversation-name rule
+	check("incidentKey: duty and scope, lower case, [a-z0-9-]", incidentKey({ duty: "inventory", scope: "Guest-A" }) === "inventory-guest-a" && incidentKey({ duty: "trend:ctrl" }) === "trend-ctrl-host");
+	check("incidentKey: no scope counts as host; nothing usable gives 'alert-host'", incidentKey({ duty: "hardware", scope: "" }) === "hardware-host" && incidentKey({}) === "alert-host" && incidentKey(undefined) === "alert-host" && incidentKey({ duty: "!!!", scope: "???" }) === "alert");
+	const long = incidentKey({ duty: "a-very-long-duty-name-indeed", scope: "an-extremely-long-virtual-machine-name-0123456789" });
+	check("incidentKey: at most INCIDENT_KEY_MAX characters, no dash at either end", long.length <= INCIDENT_KEY_MAX && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(long), long);
+	check("incidentKey is stable: the alert text and time do not change it", incidentKey({ duty: "guard", scope: "guest-a", text: "probe 1", at: "x" } as any) === incidentKey({ duty: "guard", scope: "guest-a", text: "probe 2", at: "y" } as any));
+	check("incidentName: incident-<key>-<n>, and the longest one still fits the 41-character name rule",
+		incidentName("guard-guest-a", 3) === "incident-guard-guest-a-3" && NAME_RULE.test(incidentName(long, INCIDENT_N_MAX)) && incidentName(long, INCIDENT_N_MAX).length <= 41 && incidentName("x", 1).startsWith(INCIDENT_PREFIX));
+	check("archive.ts and triage-context.ts use the same incident prefix", INCIDENT_NAME_PREFIX === INCIDENT_PREFIX);
+}
 
 if (fails) { console.log(`${fails} FAILED`); process.exit(1); }
 console.log("ALL PASS");

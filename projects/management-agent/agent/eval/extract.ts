@@ -1,6 +1,7 @@
 // extract.ts: turn the management agent's own pi-durable SQLite store into eval cases (Wave 1.4).
 //   node agent/eval/extract.ts <store copy> <out dir> [--conv <name>]...
-// Prints one line: "cases N, skipped compacted M, skipped unfinished K". The default conversation is `triage`.
+// Prints one line: "cases N, skipped compacted M, skipped unfinished K". The default conversations are `triage` and every
+// `incident-*` one (per-incident triage, Wave 1.3 task 3b).
 //
 // Safety and limits:
 //   - Works on a COPY of the store (never the live file) and opens it read-only: it cannot write to it.
@@ -61,7 +62,7 @@ function buildCase(convName: string, sub: any, entries: any[]): Case | "compacte
 		}
 	}
 	return {
-		id: `t-${sub.id}`, kind: convName === "triage" ? "triage" : "owner", source: String(sub.id),
+		id: `t-${sub.id}`, kind: isTriageName(convName) ? "triage" : "owner", source: String(sub.id),
 		prompt: textOf(user.model?.[0]?.content), calls, reference: textOf(answer.model?.[0]?.content),
 	};
 }
@@ -76,15 +77,22 @@ export function walWarning(storeFile: string): string | undefined {
 	return `store is in WAL mode but ${storeFile}-wal is missing: recent investigations may be absent`;
 }
 
-/** Extract the cases of the named conversations from a store file into `outDir`; returns the three counts. */
-export function extract(storeFile: string, outDir: string, convs: string[] = ["triage"]): { cases: number; compacted: number; unfinished: number } {
+/** The automatic investigations: the old shared "triage" conversation and, since Wave 1.3 task 3b, one "incident-*"
+ *  conversation per investigated batch. Their cases are kind "triage"; every other conversation's are "owner". */
+export const isTriageName = (n: string): boolean => n === "triage" || n.startsWith("incident-");
+
+/** Extract the cases of the named conversations from a store file into `outDir`; returns the three counts. With no
+ *  names given: "triage" and every "incident-*" conversation in the store (an error when there is none of them). */
+export function extract(storeFile: string, outDir: string, convs?: string[]): { cases: number; compacted: number; unfinished: number } {
 	const warn = walWarning(storeFile);
 	if (warn) console.warn(warn.replace(/[\u0000-\u001f]/g, " "));
 	const db = new DatabaseSync(storeFile, { readOnly: true });
 	const out = { cases: 0, compacted: 0, unfinished: 0 };
 	try {
 		const names = readNames(db);
-		for (const name of convs) {
+		const wanted = convs && convs.length ? convs : Object.keys(names).filter(isTriageName).sort();
+		if (!wanted.length) throw new Error(`no conversation named "triage" (or "incident-*") in the store`);
+		for (const name of wanted) {
 			if (!Object.hasOwn(names, name)) throw new Error(`no conversation named ${JSON.stringify(name)} in the store`);
 			const convId = names[name];
 			const subs = (db.prepare("SELECT status, record FROM submissions WHERE conversation_id = ? ORDER BY id").all(convId) as any[])
@@ -108,7 +116,7 @@ if (import.meta.main) {
 	for (let i = 0; i < args.length; i++) { if (args[i] === "--conv" && args[i + 1]) convs.push(args[++i]); else pos.push(args[i]); }
 	if (pos.length !== 2) { console.error("usage: node agent/eval/extract.ts <store copy> <out dir> [--conv <name>]..."); process.exit(2); }
 	try {
-		const r = extract(pos[0], pos[1], convs.length ? convs : ["triage"]);
+		const r = extract(pos[0], pos[1], convs.length ? convs : undefined);
 		console.log(`cases ${r.cases}, skipped compacted ${r.compacted}, skipped unfinished ${r.unfinished}`);
 	} catch (e: any) { console.error(`extract failed: ${String(e?.message ?? e).replace(/[\u0000-\u001f]/g, " ")}`); process.exit(1); }
 }

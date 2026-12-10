@@ -22,6 +22,12 @@ import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import type { Case, RecordedCall } from "./cases.ts";
 import { INSTRUCTIONS } from "../src/skills.ts";
 import { triagePrompt, type TriageAlert } from "../src/triage-prompt.ts";
+import { unavailableContext } from "../src/triage-context.ts";
+
+/** The context block a triage case is replayed with when its recording has none (recorded before Wave 1.3 task 3b, or
+ *  one whose block does not parse): every section reads "unavailable (replay)", so the model is told plainly that the
+ *  facts were not read and must come from the (recorded) tools. */
+export const REPLAY_CONTEXT = unavailableContext("unavailable (replay)");
 
 /** The fixed answer to a call no recording matches. */
 export const NO_RECORDING = "no recorded result for this call (replay)";
@@ -39,12 +45,13 @@ export const SANDBOX_LIST_DEF: ToolDef = {
 };
 
 /**
- * The prompt version: the first 12 hex digits of SHA-256 over the agent's INSTRUCTIONS followed by the empty triage
- * prompt. A change to either wording gives a new version, so results scored under the old text no longer count.
+ * The prompt version: the first 12 hex digits of SHA-256 over the agent's INSTRUCTIONS followed by the triage prompt
+ * with no alerts and the fixed REPLAY_CONTEXT (never a live block). A change to the instructions, the triage wording or
+ * the context block's headline and headings gives a new version, so results scored under the old text no longer count.
  * INSTRUCTIONS embeds this site's SITE_* values, so the version is per site (stable on one Mac).
  */
 export function promptVersion(): string {
-	return createHash("sha256").update(INSTRUCTIONS + triagePrompt([], 0)).digest("hex").slice(0, 12);
+	return createHash("sha256").update(INSTRUCTIONS + triagePrompt([], 0, REPLAY_CONTEXT)).digest("hex").slice(0, 12);
 }
 
 // One alert line of a triage prompt ("- 2026-12-01 10:15Z guard: text") and the optional "(N more ...)" line. The
@@ -52,13 +59,46 @@ export function promptVersion(): string {
 const ALERT_LINE = /^- (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2})Z (\S+?): (.*)$/;
 const MORE_LINE = /^\((\d+) more\b/;
 
+/** A parsed triage prompt: its alerts, the waiting count and the recorded context block (null when it had none). */
+export type ParsedTriage = { alerts: TriageAlert[]; more: number; context: string | null };
+
 /**
- * The alerts of a recorded triage prompt, read from its STRUCTURE only (not its wording, so a prompt recorded under an
- * older template still parses after the template changes): a first line that is not an alert, then one or more alert
- * lines, then at most one "(N more ...)" line, then a blank line. Anything else in that block (a multi-line alert text,
- * an unknown line) gives null: the caller keeps the recorded text.
+ * The alerts (and, since Wave 1.3 task 3b, the context block) of a recorded triage prompt, read from its STRUCTURE only
+ * (not its wording, so a prompt recorded under an older template still parses after the template changes). Two shapes:
+ *   - since task 3b, alerts LAST: ..., a blank line, the context paragraph (its first line starts with "CONTEXT" and it
+ *     has at least one "== NAME ==" heading), a blank line, a heading line that is not an alert, one or more alert lines,
+ *     at most one "(N more ...)" line, end of text. A paragraph before the alerts that is not a context block gives
+ *     context null (the caller uses REPLAY_CONTEXT);
+ *   - before task 3b, alerts FIRST: a first line that is not an alert, then one or more alert lines, then at most one
+ *     "(N more ...)" line, then a blank line; context null.
+ * Anything else (a multi-line alert text, an unknown line) gives null: the caller keeps the recorded text.
  */
-export function parseTriagePrompt(text: string): { alerts: TriageAlert[]; more: number } | null {
+export function parseTriagePrompt(text: string): ParsedTriage | null {
+	return parseAlertsLast(text) ?? parseAlertsFirst(text);
+}
+
+/** The alerts-last shape (task 3b), parsed from the end of the text. */
+function parseAlertsLast(text: string): ParsedTriage | null {
+	const lines = text.split("\n");
+	let end = lines.length, more = 0;
+	const k = MORE_LINE.exec(lines[end - 1] ?? "");
+	if (k && Number(k[1]) > 0) { more = Number(k[1]); end--; }
+	let start = end;
+	while (start > 0 && ALERT_LINE.test(lines[start - 1])) start--;
+	if (start === end) return null; // no alert line at the end
+	const head = start - 1; // the heading line above the alerts
+	if (head < 2 || !lines[head].trim() || lines[head - 1] !== "") return null;
+	const alerts: TriageAlert[] = lines.slice(start, end).map((l) => { const a = ALERT_LINE.exec(l)!; return { at: `${a[1]}T${a[2]}:00.000Z`, duty: a[3], text: a[4] }; });
+	// The paragraph above the heading's blank line: the context block when it looks like one.
+	let top = head - 1;
+	while (top > 0 && lines[top - 1] !== "") top--;
+	const para = lines.slice(top, head - 1);
+	const isContext = top > 0 && para.length > 1 && para[0].startsWith("CONTEXT") && para.some((l) => /^== .+ ==$/.test(l));
+	return { alerts, more, context: isContext ? para.join("\n") : null };
+}
+
+/** The alerts-first shape (before task 3b). */
+function parseAlertsFirst(text: string): ParsedTriage | null {
 	const lines = text.split("\n");
 	if (lines.length < 3 || !lines[0].trim() || ALERT_LINE.test(lines[0])) return null;
 	const alerts: TriageAlert[] = [];
@@ -72,19 +112,22 @@ export function parseTriagePrompt(text: string): { alerts: TriageAlert[]; more: 
 		return null;
 	}
 	if (i >= lines.length || !alerts.length) return null; // no blank line after the block: not the known structure
-	return { alerts, more };
+	return { alerts, more, context: null };
 }
 
 /**
  * The prompt a case is replayed with. Triage cases are re-rendered through today's triagePrompt from the alerts parsed
  * out of the recorded prompt, so a change to the triage wording (which moves the prompt version) is really tested;
- * `how` says "rendered". A triage prompt that does not parse, and every owner case (the owner's own words: nothing to
- * render), keep the recorded text: `how` "recorded".
+ * `how` says "rendered". The context block is the recorded one when the recording has one (`context` "recorded"),
+ * otherwise REPLAY_CONTEXT (`context` "placeholder": the case was recorded before the block existed, so the model sees
+ * every section "unavailable (replay)"). A triage prompt that does not parse, and every owner case (the owner's own
+ * words: nothing to render), keep the recorded text: `how` "recorded", no `context`.
  */
-export function promptFor(c: Case): { text: string; how: "rendered" | "recorded" } {
+export function promptFor(c: Case): { text: string; how: "rendered" | "recorded"; context?: "recorded" | "placeholder" } {
 	if (c.kind !== "triage") return { text: c.prompt, how: "recorded" };
 	const p = parseTriagePrompt(c.prompt);
-	return p ? { text: triagePrompt(p.alerts, p.more), how: "rendered" } : { text: c.prompt, how: "recorded" };
+	if (!p) return { text: c.prompt, how: "recorded" };
+	return { text: triagePrompt(p.alerts, p.more, p.context ?? REPLAY_CONTEXT), how: "rendered", context: p.context !== null ? "recorded" : "placeholder" };
 }
 
 /** Drop undefined values (in objects; in arrays they become null, as JSON would send them), recursively. */

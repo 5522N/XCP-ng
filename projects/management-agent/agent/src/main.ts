@@ -37,7 +37,8 @@ import { openAICompletionsApi } from "@earendil-works/pi-ai/api/openai-completio
 import { AgentDoc, AssistantEntry, createRegistry, defineDoc, Harness } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createSkills, INSTRUCTIONS } from "./skills.ts";
-import { triagePrompt } from "./triage-prompt.ts";
+import { triagePrompt, type TriageAlert } from "./triage-prompt.ts";
+import { INCIDENT_N_MAX, INCIDENT_PREFIX, incidentKey, incidentName, triageContext, unavailableContext } from "./triage-context.ts";
 import { compactionLine, resolveCompaction } from "./compaction.ts";
 import { createWrites } from "./writes.ts";
 import { createDuties, Feed, notifyBody } from "./duties.ts";
@@ -45,7 +46,7 @@ import { Ledger, recurringForMcp, recurringSection, triageTakes } from "./ledger
 import { createMcp } from "./mcp.ts";
 import { createSandboxTools } from "./sandbox.ts";
 import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
-import { printableLines, registerOwnSecret, scrubAll, scrubJson } from "./scrub.ts";
+import { printableLines, registerOwnSecret, scrubAll, scrubJson, scrubShapes } from "./scrub.ts";
 import { createUi, startApprovedHarnessPlans } from "./ui.ts";
 import { speedView } from "./speed.ts";
 import { createConversationClassifier, createScheduler, setSharedScheduler } from "./scheduler.ts";
@@ -200,6 +201,12 @@ log(SHADOW_JUDGE_MODEL ? `log sweep: shadow judge ${SHADOW_JUDGE_MODEL} on (aske
 // Phase 7: sandbox_list and sandbox_exec (pi-env over SSH through agent-gw; sandbox.ts).
 registry.install(createSandboxTools({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(m), ownerOfConversation));
 const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: INSTRUCTIONS, maxTurns: 12 } as const;
+// Wave 1.3 (task 3b): a per-incident triage conversation ("incident-*") gets at most 8 turns. It starts with the context
+// block (lock, plans, LOG, hardware, previous verdict), so it needs fewer reads than the old shared "triage" conversation.
+// Same tools (the registry is shared) and the same instructions; only the turn limit differs.
+const INCIDENT_AGENT = { ...AGENT, maxTurns: 8 } as const;
+/** The agent settings a conversation of this name is created and re-configured with. */
+const agentFor = (name: string | undefined) => (typeof name === "string" && name.startsWith(INCIDENT_PREFIX) ? INCIDENT_AGENT : AGENT);
 
 log(compactionLine(MODEL_CONTEXT, COMPACTION));
 const harness = await Harness.open(await openNodeSqliteStorage(DB), {
@@ -214,15 +221,17 @@ const root = await harness.root(context, { agent: AGENT } as any);
 // conversation at start-up; configure() is one commit each and changes nothing when already current.
 {
 	const doc = (await harness.snapshot(Names as any, context)) as any;
-	const ids = [root.id, ...Object.values(doc?.byName ?? {})];
+	const byName: Record<string, unknown> = doc?.byName ?? {};
+	// Name-aware (task 3b): an "incident-*" conversation keeps its own turn limit (INCIDENT_AGENT) across restarts.
+	const targets: [string | undefined, unknown][] = [[undefined, root.id], ...Object.keys(byName).filter((k) => Object.hasOwn(byName, k)).map((k) => [k, byName[k]] as [string, unknown])];
 	// Evidence for the claim above: is the root's STORED instruction text the current one?
 	const current = async () => { const st = (await harness.snapshot(AgentDoc as any, root.id, context)) as any; return st?.instructions === INSTRUCTIONS; };
 	log(`root instructions current before re-apply: ${await current()}`);
-	for (const id of ids) {
+	for (const [name, id] of targets) {
 		const conv: any = id === root.id ? root : await harness.conversation(id as any, context);
-		if (conv) await conv.configure(AGENT, context);
+		if (conv) await conv.configure(agentFor(name), context);
 	}
-	log(`agent settings applied to ${ids.length} conversation(s); root instructions current after: ${await current()}`);
+	log(`agent settings applied to ${targets.length} conversation(s); root instructions current after: ${await current()}`);
 }
 harness.resume(); // continue whatever the last process left unfinished (the phase 3 gate)
 harness.closed.then((end: any) => { log(`harness closed: ${end.kind}`); process.exit(end.kind === "failed" ? 1 : 0); });
@@ -255,6 +264,9 @@ async function ownerOfConversation(id: unknown): Promise<string | undefined> {
 	if (n === Number(root.id)) return "ops";
 	const map = await namesMap();
 	const name = Object.keys(map).find((k) => Number(map[k]) === n);
+	// Per-incident triage conversations (task 3b) act as the owner "triage", exactly as the shared "triage" conversation
+	// did before them: same view in vm_list/vm_get/sandbox_list, and a long incident name is not refused for its length.
+	if (name?.startsWith(INCIDENT_PREFIX)) return "triage";
 	return name && /^[a-z][a-z0-9-]{0,30}$/.test(name) ? name : undefined;
 }
 // ---- archiving conversations (archive.ts; owner's request 2026-12-04) ----------------------------------------------
@@ -320,7 +332,7 @@ async function conversationByName(name: string, create: boolean) {
 		// or a storage failure can no longer leave a conversation with no name (never configured, never visible, and
 		// replaced by a second one on the next request). pi-durable allows document access in `init`; only table reads
 		// are refused there, and none is made.
-		return harness.createConversation({ ownership: { kind: "ownerless" }, agent: AGENT,
+		return harness.createConversation({ ownership: { kind: "ownerless" }, agent: agentFor(name),
 			init: async (tx: any, id: any) => { (await tx.doc(Names)).byName[name] = id; } } as any, context);
 	});
 	creating = made.catch(() => undefined);
@@ -458,17 +470,36 @@ const mcp = createMcp({
 	},
 });
 
-// ---- Investigations (PHASE8.md 8a): every new alert in the Watch feed is investigated, unattended, in the "triage"
-// conversation with read-only tools; the report goes back into the Watch feed (duty "triage") and a notification.
+// ---- Investigations (PHASE8.md 8a): every new alert in the Watch feed is investigated, unattended, with read-only tools;
+// the report goes back into the Watch feed (duty "triage") and a notification.
 // One investigation at a time; alerts arriving meanwhile are batched into the next. The same alert text is not
 // investigated again within 6 hours. State in /data/triage-state.json (the agent's volume).
+// Wave 1.3 (task 3b): each batch is investigated in a FRESH conversation "incident-<key>-<n>" (investigateBatch), whose
+// prompt carries a small fixed context block read by code (triage-context.ts) between the constant instructions and the
+// alert lines. The old shared "triage" conversation is kept (never archived automatically) but gets no new work.
 const TRIAGE_STATE = "/data/triage-state.json";
 const TRIAGE_WAIT_S = 15 * 60;
 let triageBusy = false;
 // cursor: the Watch-feed item the last plan stopped at (E060); lastAt: its time, used when that item is gone.
 type TriageCursor = { at: string; duty: string; text: string };
-// open: the investigation submitted and not yet reported (E061), so a restart can still post its report.
-type TriageState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor; open?: { id: number; n: number } };
+// open: the investigation submitted and not yet reported (E061), so a restart can still post its report. n is its number of
+// alerts; key and conv (task 3b) name its incident key and conversation, so a report posted after a restart still becomes
+// that key's previous verdict.
+type TriageOpen = { id: number; n: number; key?: string; conv?: string };
+// incidents (task 3b, rulings R3/R4): per incident key, the last conversation number used (n), when (at), and the SUMMARY
+// line of the last report that had one (last): the "previous verdict" of the next incident with the same key.
+type IncidentRecord = { n: number; at: string; last?: string };
+type TriageState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor; open?: TriageOpen; incidents?: Record<string, IncidentRecord> };
+/** At most this many incident keys are kept in the state (the oldest by `at` go first). */
+const INCIDENT_KEYS_MAX = 500;
+const INCIDENT_KEY_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
+/** The incidents map with `key` set to `rec`, bounded to INCIDENT_KEYS_MAX keys (oldest dropped; `key` itself always kept). */
+function withIncident(map: Record<string, IncidentRecord> | undefined, key: string, rec: IncidentRecord): Record<string, IncidentRecord> {
+	const out: Record<string, IncidentRecord> = { ...(map ?? {}), [key]: rec };
+	const keys = Object.keys(out);
+	if (keys.length > INCIDENT_KEYS_MAX) for (const k of keys.filter((x) => x !== key).sort((a, b) => out[a].at.localeCompare(out[b].at)).slice(0, keys.length - INCIDENT_KEYS_MAX)) delete out[k];
+	return out;
+}
 /** The state file's text as a state, or undefined when it is not one (empty, truncated, or the wrong shape: E059). */
 function parseTriageState(raw: string): TriageState | undefined {
 	let v: any;
@@ -483,9 +514,23 @@ function parseTriageState(raw: string): TriageState | undefined {
 	// rule: an unchecked id can close the Harness). Anything else is dropped, with a log line, and triage carries on.
 	const o = v.open;
 	if (o !== undefined) {
-		if (o && Number.isSafeInteger(o.id) && o.id >= 1) st.open = { id: o.id, n: Number.isSafeInteger(o.n) && o.n >= 0 ? o.n : 0 };
+		if (o && Number.isSafeInteger(o.id) && o.id >= 1) st.open = { id: o.id, n: Number.isSafeInteger(o.n) && o.n >= 0 ? o.n : 0,
+			...(typeof o.key === "string" && INCIDENT_KEY_RE.test(o.key) ? { key: o.key } : {}),
+			...(typeof o.conv === "string" && o.conv.startsWith(INCIDENT_PREFIX) && o.conv.length <= 41 ? { conv: o.conv } : {}) };
 		// Rewritten at once without the record (REVIEW-2), or the same line was logged on every tick until the cursor moved.
 		else { log("triage: state file names an open investigation that is not a valid submission id; dropped"); saveTriageState(st); }
+	}
+	// Incident records (task 3b): only well-formed ones are kept (a bad entry is dropped, never the whole state: losing the
+	// cursor and the seen list would be worse than losing one key's counter). A file written before task 3b has none.
+	const inc = v.incidents;
+	if (inc && typeof inc === "object" && !Array.isArray(inc)) {
+		const keep: Record<string, IncidentRecord> = {};
+		for (const k of Object.keys(inc)) {
+			const r = inc[k];
+			if (!INCIDENT_KEY_RE.test(k) || !r || typeof r !== "object" || !Number.isSafeInteger(r.n) || r.n < 1 || r.n > INCIDENT_N_MAX || typeof r.at !== "string") continue;
+			keep[k] = { n: r.n, at: r.at.slice(0, 40), ...(typeof r.last === "string" ? { last: r.last.slice(0, 300) } : {}) };
+		}
+		if (Object.keys(keep).length) st.incidents = keep;
 	}
 	return st;
 }
@@ -564,8 +609,10 @@ function triageState(): TriageState {
 	saveTriageState(replaced);
 	return replaced;
 }
-/** Post an investigation's outcome (settle()'s result) to the Watch feed (duty "triage") and as a notification. */
-async function postTriageReport(r: any, subId: unknown) {
+/** Post an investigation's outcome (settle()'s result) to the Watch feed (duty "triage") and as a notification.
+ *  Returns the report's SUMMARY line (one line, at most 200 characters) when it finished with one, else undefined: the
+ *  caller keeps it as the incident key's previous verdict (R4). */
+async function postTriageReport(r: any, subId: unknown): Promise<string | undefined> {
 	const report = r.status === "done" && r.answer ? String(r.answer) : `investigation did not finish (${r.status}${r.reason ? `: ${r.reason}` : ""}; submission ${subId})`;
 	// H01 (F03): the report is model text that can quote guest output, and it is the only Watch-feed item not written by
 	// a duty (duties.ts passes all of theirs through feedText). Controls are made visible here too, but its lines are
@@ -580,6 +627,63 @@ async function postTriageReport(r: any, subId: unknown) {
 	// W0.6: duty "diagnosis" and level info ride along, so the phone's push is titled "info: diagnosis" (broker allow-list).
 	await brokerPost({ url: BROKER_URL, token: BROKER_TOKEN }, "notify", notifyBody("diagnosis", "info", "vmh000 diagnosis", first)).catch(() => undefined);
 	log(`triage: report posted (${r.status}): ${first}`);
+	const summary = r.status === "done" && r.answer ? clean.match(/SUMMARY:\s*(.+)/)?.[1]?.trim().slice(0, 200) : undefined;
+	return summary || undefined;
+}
+/** The state with `key`'s previous verdict set to `summary` (unchanged when there is no key or no summary). */
+function withVerdict(st: TriageState, key: string | undefined, summary: string | undefined): TriageState {
+	if (!key || !summary) return st;
+	const cur = st.incidents?.[key];
+	return { ...st, incidents: withIncident(st.incidents, key, { n: cur?.n ?? 1, at: new Date().toISOString(), last: summary }) };
+}
+
+/**
+ * THE SEAM (task 3b; task 4b calls it for its own batches, e.g. a recovery check): investigate one batch of Watch-feed
+ * items in a fresh per-incident conversation and post the report. Call it only from inside triageTick (triageBusy held:
+ * one investigation at a time). It never touches the cursor or the seen list: those are in `after`, which the caller
+ * computes (triagePlan's `next` for new alerts; the unchanged state for a batch that did not come from triagePlan).
+ *
+ * @param batch the items to investigate (at, duty, text; scope is read for the incident key), oldest first, at least one
+ * @param waiting how many further alerts wait for a later investigation (shown as one line; 0 leaves it out)
+ * @param current the state as read this tick: rewritten unchanged first, to prove the file can be written (nothing is
+ *   submitted until it can be: otherwise each tick would submit the same alerts again)
+ * @param after the state to keep once the batch is submitted (the incident counter and the open record are added to it)
+ * Side effects: creates the conversation (registered with the scheduler's classifier before its first call), submits,
+ * saves the state with `open` set, waits up to TRIAGE_WAIT_S, posts the report, saves the state with the key's verdict.
+ * Throws when the conversation cannot be made or the submission fails (the state is then still `current`).
+ */
+async function investigateBatch(batch: any[], waiting: number, current: TriageState, after: TriageState): Promise<void> {
+	if (!batch.length) return;
+	saveTriageState(current);
+	const key = incidentKey(batch[0]);
+	const rec = after.incidents?.[key];
+	// R4: the previous verdict for this key, or none. The context block quotes it as one line.
+	const prev = rec?.last ? { key, summary: rec.last } : null;
+	// R3: the next free number for this key. Names already in the store are skipped (a state file replaced after
+	// corruption restarts the counter; an old transcript must never receive a new incident).
+	const names = await namesMap();
+	let n = (rec?.n ?? 0) + 1;
+	while (n <= INCIDENT_N_MAX && Object.hasOwn(names, incidentName(key, n))) n++;
+	if (n > INCIDENT_N_MAX) throw new Error(`incident numbers for ${key} are used up`);
+	const name = incidentName(key, n);
+	const alerts: TriageAlert[] = batch.map((i) => ({ at: String(i.at), duty: String(i.duty), text: String(i.text) }));
+	// The context block (triage-context.ts): each failed read is "unavailable" there; if the whole call throws, every
+	// section reads "unavailable" (R7) rather than triage being skipped. scrubShapes as every read tool's output is.
+	let ctx: string;
+	try { ctx = await triageContext({ url: BROKER_URL, token: BROKER_TOKEN }, alerts, prev); }
+	catch (e: any) { log(`triage: context block failed, submitting with every section unavailable: ${String(e?.message ?? e).slice(0, 160)}`); ctx = unavailableContext(); }
+	const prompt = triagePrompt(alerts, waiting, scrubShapes(ctx));
+	const conv: any = await conversationByName(name, true);
+	// Before the first model call, or its calls are classed "owner" until the classifier's names cache refreshes.
+	classOfCall.register(name, Number(conv.id));
+	const sub = await conv.submit({ type: "input", content: prompt } as any, context);
+	// Saved only now that the investigation is submitted (E005): if the conversation or the submission failed, the
+	// same alerts are taken again at the next tick instead of being marked seen and lost.
+	const submitted: TriageState = { ...after, incidents: withIncident(after.incidents, key, { n, at: new Date().toISOString(), ...(rec?.last ? { last: rec.last } : {}) }) };
+	saveTriageState({ ...submitted, open: { id: Number(sub.id), n: batch.length, key, conv: name } });
+	log(`triage: investigating ${batch.length} alert(s)${waiting ? ` (${waiting} more waiting)` : ""} in ${name}, submission ${sub.id}`);
+	const summary = await postTriageReport(await settle(conv, sub, TRIAGE_WAIT_S), sub.id);
+	saveTriageState(withVerdict(submitted, key, summary)); // reported: the investigation is no longer open
 }
 async function triageTick() {
 	if (triageBusy || process.env.TRIAGE_OFF === "1") return;
@@ -593,6 +697,7 @@ async function triageTick() {
 		// that is gone, or an error), so a bad record cannot block triage on every tick.
 		if (st.open) {
 			const { id, n } = st.open;
+			let verdict: string | undefined;
 			// Prove the state file can be written first: if clearing the record afterwards failed, every tick would post
 			// the same report and notification again. Until it can be written, nothing is posted.
 			saveTriageState(st);
@@ -603,34 +708,22 @@ async function triageTick() {
 				if (!sub || !conv) log(`triage: open investigation (submission ${id}) not found after a restart; its report is lost`);
 				else {
 					log(`triage: finishing investigation ${id} (${n} alert(s)) left open by a restart`);
-					await postTriageReport(await settle(conv, sub, TRIAGE_WAIT_S), id);
+					if (st.open.conv) classOfCall.register(st.open.conv, Number(conv.id));
+					verdict = await postTriageReport(await settle(conv, sub, TRIAGE_WAIT_S), id);
 				}
 			} catch (e: any) {
 				log(`triage: open investigation (submission ${id}) could not be finished: ${String(e?.message ?? e).slice(0, 200)}`);
 			}
 			const { open: _done, ...rest } = st;
-			saveTriageState(rest);
+			saveTriageState(withVerdict(rest, st.open.key, verdict));
 			return;
 		}
 		const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [] };
 		const plan = triagePlan(f.items as any[], st, Date.now());
 		const todo = plan.todo;
 		if (!todo.length) { if (plan.changed) saveTriageState(plan.next); return; }
-		// The text lives in triage-prompt.ts, shared with the eval harness (Wave 1.4), which replays it word for word.
-		const prompt = triagePrompt(todo, plan.waiting);
-		// Prove the state file can still be written BEFORE submitting (it rewrites the unchanged state). The state is saved
-		// only after the submission now, so on a full or read-only volume each tick would otherwise submit the same
-		// alerts again, every minute; this way nothing is submitted until the state can be recorded.
-		saveTriageState(st);
-		await restoreOnUse("triage");
-		const conv = await conversationByName("triage", true);
-		const sub = await conv!.submit({ type: "input", content: prompt } as any, context);
-		// Saved only now that the investigation is submitted (E005): if the conversation or the submission failed, the
-		// same alerts are taken again at the next tick instead of being marked seen and lost.
-		saveTriageState({ ...plan.next, open: { id: Number(sub.id), n: todo.length } });
-		log(`triage: investigating ${todo.length} alert(s)${plan.waiting ? ` (${plan.waiting} more waiting)` : ""}, submission ${sub.id}`);
-		await postTriageReport(await settle(conv, sub, TRIAGE_WAIT_S), sub.id);
-		saveTriageState(plan.next); // reported: the investigation is no longer open
+		// The prompt text lives in triage-prompt.ts, shared with the eval harness (Wave 1.4), which re-renders it.
+		await investigateBatch(todo, plan.waiting, st, plan.next);
 	} catch (e: any) {
 		log(`triage: ${String(e?.message ?? e).slice(0, 200)}`);
 	} finally { triageBusy = false; }

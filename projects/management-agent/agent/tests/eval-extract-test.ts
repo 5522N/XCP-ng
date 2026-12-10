@@ -153,5 +153,27 @@ const w2 = path.join(tmp, "w2.sqlite"); fs.copyFileSync(storeFile, w2); { const 
 const wr = spawnSync("node", [path.join(import.meta.dirname, "../eval/extract.ts"), w2, path.join(tmp, "cases5")], { encoding: "utf8" });
 check("CLI warns on stderr, still prints the summary line", wr.stderr.includes(`${w2}-wal is missing`) && wr.stdout === "cases 1, skipped compacted 1, skipped unfinished 1\n", wr.stderr + wr.stdout);
 
+// Task 3b: per-incident triage conversations ("incident-*") are triage cases too, and are taken by default.
+{
+	const incFile = path.join(tmp, "inc.sqlite");
+	fs.copyFileSync(storeFile, incFile);
+	const d2 = new DatabaseSync(incFile);
+	const INC = 30;
+	d2.prepare("INSERT INTO document_revisions VALUES (1, 6, 'delta', 1, ?)").run(JSON.stringify([["s", ["byName", "incident-guard-guest-a-1"], INC]]));
+	let s2 = 1000;
+	const e2 = (id: number, kind: string, model: any[]) => d2.prepare("INSERT INTO entries VALUES (?, ?, NULL, ?, ?)").run(id, INC, ++s2, JSON.stringify({ id, conversationId: INC, kind, model }));
+	e2(501, "pi.user", [user("AUTOMATIC INVESTIGATION. instructions\n\nCONTEXT\n== PLANS ==\nnone\n\nNEW ALERTS:\n- 2026-12-10 10:00Z guard: guest-a probe")]);
+	e2(502, "pi.assistant", [asst({ type: "text", text: "SUMMARY: expected: a test" })]);
+	d2.prepare("INSERT INTO submissions VALUES (?, ?, NULL, ?, ?)").run(500, INC, "done", JSON.stringify({ id: 500, conversationId: INC, type: "input", status: "done", entry: 501, answer: 502 }));
+	d2.close();
+	const outI = path.join(tmp, "casesi");
+	const ri = extract(incFile, outI);
+	const ci = loadCases(outI);
+	check("3b: by default, triage and every incident-* conversation are read", ri.cases === 2 && ci.map((c) => c.id).sort().join() === "t-100,t-500", JSON.stringify(ri));
+	check("3b: an incident-* conversation's case is kind triage", ci.find((c) => c.id === "t-500")?.kind === "triage");
+	const ro = extract(incFile, path.join(tmp, "casesi2"), ["incident-guard-guest-a-1"]);
+	check("3b: --conv incident-<key>-<n> reads that conversation alone, as triage", ro.cases === 1 && loadCases(path.join(tmp, "casesi2"))[0]?.kind === "triage");
+}
+
 fs.rmSync(tmp, { recursive: true, force: true });
 process.exit(fails ? 1 : 0);

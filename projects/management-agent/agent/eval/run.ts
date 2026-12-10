@@ -26,7 +26,9 @@
 // <out>/<modelFileKey(model)>__<promptVersion>.summary.json computed from the WHOLE results file.
 // Each line carries what it was scored under: caseHash (the case's content), labelHash (the label used), settings
 // (context, longest reply, compaction) and prompt ("rendered": a triage case re-rendered through today's triagePrompt;
-// "recorded": the recorded text, for owner cases and triage prompts that do not parse). A line counts as CURRENT only
+// "recorded": the recorded text, for owner cases and triage prompts that do not parse); a rendered triage line also says
+// which context block it got (context "recorded": the one in the recording; "placeholder": REPLAY_CONTEXT, every section
+// "unavailable (replay)", for recordings made before the block existed). Triage cases run with 8 turns, as live. A line counts as CURRENT only
 // when model, prompt version, caseHash, labelHash, settings and the scorer version (SCORER_VERSION) all match today's; --resume skips only cases with a
 // current line, and the summary counts only current lines (the last one per id). So a corrected label or case, or a
 // changed model.conf, makes the affected cases run again instead of keeping a stale score.
@@ -74,6 +76,7 @@ import { resolveCompaction, type CompactionPolicy } from "../src/compaction.ts";
 
 const context = BACKGROUND_CONTEXT;
 const MAX_TURNS = 12; // as the live agent (main.ts AGENT)
+const TRIAGE_MAX_TURNS = 8; // as a live per-incident triage conversation (main.ts INCIDENT_AGENT, Wave 1.3 task 3b)
 const ANSWER_LIMIT = 4000;
 
 /** One line on stderr, control characters replaced (case ids and errors may carry anything). */
@@ -295,6 +298,8 @@ function watchBusy(w: Watch): { hit: Promise<"busy" | "status">; stop: () => voi
 
 /** Run one case in a fresh in-memory Harness with fresh replay tools, submitting `prompt` (see promptFor). */
 async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string, models: any, compaction: CompactionPolicy, limitMs: number, w: Watch) {
+	// Triage cases get the per-incident conversation's turn limit, owner cases the main agent's.
+	const maxTurns = c.kind === "triage" ? TRIAGE_MAX_TURNS : MAX_TURNS;
 	// The case as submitted: replay's `seen` (the scorer's grounding source) starts with the prompt the model really got.
 	const rt = replayTools({ ...c, prompt }, defs);
 	const registry = createRegistry();
@@ -306,7 +311,7 @@ async function runCase(c: Case, prompt: string, defs: ToolDef[], modelId: string
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const watch = watchBusy(w);
 	try {
-		conv = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "ollama", modelId }, instructions: INSTRUCTIONS, maxTurns: MAX_TURNS } } as any, context);
+		conv = await harness.createConversation({ ownership: { kind: "ownerless" }, agent: { model: { provider: "ollama", modelId }, instructions: INSTRUCTIONS, maxTurns } } as any, context);
 		const sub: any = await conv.submit({ type: "input", content: prompt } as any, context);
 		const limit = new Promise<"timeout">((ok) => { timer = setTimeout(() => ok("timeout"), limitMs); });
 		const settled: any = await Promise.race([sub.wait(context), limit, watch.hit]);
@@ -423,7 +428,7 @@ async function main(): Promise<number> {
 		const r = await runCase(c, p.text, defs, a.model, models, compaction, limitMs, w);
 		const label = labelOf(c);
 		const stamp = { id: c.id, kind: c.kind, model: a.model, promptVersion: pv, at: new Date().toISOString(), ms: Date.now() - t0,
-			caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings, scorer: SCORER_VERSION, prompt: p.how };
+			caseHash: today.caseHashes.get(c.id), labelHash: today.labelHashes.get(c.id), settings, scorer: SCORER_VERSION, prompt: p.how, ...(p.context ? { context: p.context } : {}) };
 		if (r.outcome.kind === "infra") { infra += 1; say(`eval: ${c.id}: not scored, model run failed: ${r.outcome.why}`); continue; }
 		if (r.outcome.kind === "aborted") {
 			// Left unscored: the line says why, never counts (isCurrent), and --resume runs the case again.
@@ -464,9 +469,11 @@ function writeSummary(t: Today, resFile: string, sumFile: string, labels: Map<st
 		reviewedCases: reviewed.length, reviewedPassed: reviewed.filter((l) => l.pass === true).length,
 		ungroundedTotal: rows.reduce((n, l) => n + (Array.isArray(l.ungrounded) ? l.ungrounded.length : 0), 0),
 		caseSet: setHash(t.caseHashes), labelSet: setHash(t.labelHashes), settings, scorer: t.scorer,
-		// Triage prompts re-rendered through today's triagePrompt, and those kept as recorded (they did not parse).
+		// Triage prompts re-rendered through today's triagePrompt, and those kept as recorded (they did not parse); of the
+		// rendered ones, how many had no recorded context block and were replayed with the placeholder (task 3b).
 		triageRendered: rows.filter((l) => l.kind === "triage" && l.prompt === "rendered").length,
 		triageRecorded: rows.filter((l) => l.kind === "triage" && l.prompt !== "rendered").length,
+		triagePlaceholderContext: rows.filter((l) => l.kind === "triage" && l.prompt === "rendered" && l.context === "placeholder").length,
 		at: new Date().toISOString() };
 	write600(sumFile, JSON.stringify(sum, null, 2) + "\n");
 	return sum;

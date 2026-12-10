@@ -7,10 +7,18 @@
 //   - Automatic: a sweep in main.ts archives every conversation unused for AUTO_ARCHIVE_DAYS days or more ("unused" =
 //     the newest transcript entry with a model timestamp is that old). Conversations whose activity cannot be read are
 //     left alone, and ARCHIVE_PROTECTED ones (the main conversation and the two the agent itself uses) never are.
+//   - Per-incident triage conversations ("incident-*", task 3b) are archived after INCIDENT_ARCHIVE_HOURS unused instead:
+//     each serves one investigation and is not written to again. Archived, never deleted (their transcripts are the eval
+//     harness's cases, and the owner may open one from a report). The old "triage" conversation stays protected.
 //   - Manual: the owner ticks any conversations in the console and archives or restores them at once. Only "ops", the
 //     main conversation, refuses a manual archive (the console falls back to it, so it must always be listed).
 
 export const AUTO_ARCHIVE_DAYS = 3;
+/** Per-incident triage conversations ("incident-*") are archived after this many hours unused. */
+export const INCIDENT_ARCHIVE_HOURS = 24;
+/** The name prefix of per-incident triage conversations (same value as triage-context.ts INCIDENT_PREFIX; kept here as a
+ *  literal so this module stays free of imports, tests/archive-test.ts checks the two agree). */
+export const INCIDENT_NAME_PREFIX = "incident-";
 /** Never archived by the sweep: "ops" is the root conversation; "watch" runs the standing duties and "triage" is
  *  written to on every new alert, so they are in use whether or not anyone reads them. */
 export const ARCHIVE_PROTECTED: readonly string[] = ["ops", "watch", "triage"];
@@ -51,10 +59,12 @@ export function lastCompaction(entries: any[]): number | undefined {
 	return best;
 }
 
-/** Names the sweep should archive now: not protected, not archived already, activity known and at least `days` old. */
+/** Names the sweep should archive now: not protected, not archived already, activity known and at least `days` old
+ *  (an "incident-*" conversation: at least INCIDENT_ARCHIVE_HOURS old, whatever `days` says). */
 export function autoArchiveCandidates(names: string[], last: Record<string, number | undefined>, archived: ArchiveMap, now: number, days = AUTO_ARCHIVE_DAYS): string[] {
+	const limit = (n: string) => (n.startsWith(INCIDENT_NAME_PREFIX) ? INCIDENT_ARCHIVE_HOURS * 3_600_000 : days * DAY_MS);
 	return names.filter((n) => !ARCHIVE_PROTECTED.includes(n) && !Object.hasOwn(archived, n)
-		&& typeof last[n] === "number" && now - (last[n] as number) >= days * DAY_MS);
+		&& typeof last[n] === "number" && now - (last[n] as number) >= limit(n));
 }
 
 /** Check a manual request body {action: "archive"|"restore", names: string[]} against the known conversation names.

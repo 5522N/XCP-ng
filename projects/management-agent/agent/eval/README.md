@@ -23,7 +23,8 @@ absent" and carries on. Then:
     node projects/management-agent/agent/eval/extract.ts <store copy> <out dir> [--conv <name>]...
 
 It opens the copy read-only and writes one `t-<submission id>.json` per finished submission of the `triage`
-conversation (and of each conversation named with `--conv`). It prints one line:
+conversation and of every per-incident `incident-*` conversation (since Wave 1.3, each investigation has its own),
+all as triage cases; with `--conv` it reads only the conversations named (`incident-*` ones still count as triage). It prints one line:
 `cases N, skipped compacted M, skipped unfinished K`.
 
 - Compacted: the investigation's raw entries were replaced by a summary, so its tool results are gone. Skipped, counted.
@@ -54,11 +55,18 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   coerces a live call (`"6"` for a number becomes 6, a `null` optional is dropped), so the same call matches. It never
   reaches the broker, XO, the host or a guest.
 - Triage cases are re-rendered through today's triage prompt (`src/triage-prompt.ts`) from the alerts read out of the
-  recorded prompt, so a change of the triage wording is really tested. The alerts are read by structure only (alert
-  lines, an optional "(N more ...)" line, a blank line), so prompts recorded under an older wording still parse. A
-  prompt that does not parse (an alert text over several lines) keeps its recorded text. Each result line says
-  `prompt: "rendered"` or `"recorded"`; the summary counts both for triage cases (`triageRendered`,
-  `triageRecorded`). Owner cases always keep the owner's recorded question.
+  recorded prompt, so a change of the triage wording is really tested. The alerts are read by structure only, so
+  prompts recorded under an older wording still parse. Two shapes are known: since Wave 1.3 the alerts come LAST
+  (instructions, the CONTEXT block, a heading, the alert lines, an optional "(N more ...)" line), before it they came
+  first (a header line, the alert lines, the optional line, a blank line). A prompt that does not parse (an alert text
+  over several lines) keeps its recorded text. Each result line says `prompt: "rendered"` or `"recorded"`; the summary
+  counts both for triage cases (`triageRendered`, `triageRecorded`). Owner cases always keep the owner's recorded
+  question.
+- The CONTEXT block (lock, plans, LOG, hardware, previous verdict, read by code before the investigation): a recording
+  that has one is replayed with that same block (`context: "recorded"` on the result line); a recording made before the
+  block existed, the seeds included, gets a placeholder block whose every section reads "unavailable (replay)"
+  (`context: "placeholder"`; counted in the summary as `triagePlaceholderContext`). Triage cases run with 8 turns, as a
+  live per-incident conversation does; owner cases with 12.
 - Before each case the runner asks the agent whether a submission is queued or placed anywhere (`busy` in
   `GET /api/status`) and waits in 30-second steps while it is, for two hours at most (then exit 5). While a case runs
   it asks again every 5 seconds: when the agent becomes busy the case is aborted at once and written with
@@ -79,7 +87,8 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   or `--max` that leaves cases unscored writes `complete: false`; the gate refuses any summary that is not complete.
   The summary also carries `caseSet` and `labelSet` (12 hex digits over the sorted case ids with the hash of each
   case, or of each label) and the `settings`. The prompt version (`node eval/prompt-version.ts`, needs SITE_*) is 12
-  hex digits over the agent's instructions and the triage prompt: changing either starts a new results file.
+  hex digits over the agent's instructions and the triage prompt (with the placeholder block, so the block's headings
+count too): changing either starts a new results file.
 
 ### The shared model slot
 
