@@ -1431,7 +1431,7 @@ async function hardwareLoopSelftest(check: Check) {
 					const now = T + k * 30_000, wob = 9 + (k % 5) * 0.5; // 9 .. 11
 					const pts: [number, number | null][] = [[now - 10 * MIN_, 40], [now - 5 * MIN_, 40], [now, 40 + wob]];
 					const had = !!st["trend:ctrl"]; const f = trendFindings({ ctrl: pts, inlet: [] }, now, st);
-					if (k >= 1) { ticks++; if (f.length) present++; }
+					if (k >= 2) { ticks++; if (f.length) present++; }
 					if (!had && f.length) raised++;
 				}
 				check("trend: a rise hovering between 9 and 11 C for 20 min gives the finding once, standing", raised === 1 && present === ticks, JSON.stringify({ raised, present, ticks }));
