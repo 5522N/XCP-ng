@@ -34,9 +34,26 @@ A case holds the prompt, the tool calls with the results the agent saw, and the 
 
 ## Run
 
-The scoring, replay and gate steps (`eval-score`, `eval-replay`, `eval-gate`) are added by later tasks of the
-plan; this README gains their usage as they land. Replay answers every tool call from the case or with the fixed
-text "no recorded result for this call (replay)"; it never reaches the broker, XO, the host or a guest.
+    zsh projects/management-agent/agent/eval/run.sh --cases <dir> --labels <file> --model <id> [--out <dir>] [--only id,id] [--resume] [--max N]
+
+`run.sh` loads this site's SITE_* values and the two tokens (`AGENT_LLM_TOKEN`, `AGENT_API_TOKEN`) from the Keychain
+into the runner's environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 700, and writes to
+`~/.local/share/vmh000-xcpng/eval/results` unless `--out` says otherwise.
+
+- Each case runs in a fresh in-memory agent (the agent's own instructions, 12 turns at most, the shared triage prompt)
+  against the model behind the token proxy. Only the read tools are offered. Replay answers each call with the first
+  unused recording of the same tool with equal arguments, otherwise with the fixed text "no recorded result for this
+  call (replay)", counted as unmatched. It never reaches the broker, XO, the host or a guest.
+- Before each case the runner asks the agent whether a submission is queued or placed anywhere (`busy` in
+  `GET /api/status`) and waits in 30-second steps while it is. An agent that cannot answer, or answers without
+  `busy`, stops the run.
+- One line per case in `<model>__<prompt version>.jsonl` as soon as it ends (the model id with every character
+  outside letters, digits, `.`, `_` and `-` replaced by `_`). `--resume` skips cases already in that file; without
+  it the file starts afresh. A case with no answer within 8 minutes, or none within 12 turns, scores as a fail.
+  A model error (proxy refusing the token, model unreachable) writes no line: rerun with `--resume`.
+- At the end, if every case of the run was scored, `<model>__<prompt version>.summary.json` sums up the whole
+  results file. The prompt version (`node eval/prompt-version.ts`, needs SITE_*) is 12 hex digits over the agent's
+  instructions and the triage prompt: changing either starts a new results file.
 
 ## Labels
 

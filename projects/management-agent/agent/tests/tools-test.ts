@@ -573,8 +573,9 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const out = await hs.execute({}, { conversationId: 5 });
 	check("p12: hardware_status reads GET /v1/hardware and returns its text", brokerCalls.some((c) => c.method === "GET" && c.url.endsWith("/v1/hardware")) && /temp:ctrl/.test(out.output[0].text), JSON.stringify(out).slice(0, 200));
 	check("p12: the standing instructions mention the hardware monitor", /hardware_status/.test(INSTRUCTIONS));
-	const mainTs = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
-	check("p12: the triage prompt's tool list names hardware_status", /Investigate with the read-only tools \([^)]*\bhardware_status\b/.test(mainTs));
+	// Since Wave 1.4 the triage prompt's text lives in src/triage-prompt.ts (shared with the eval harness).
+	const triageTs = readFileSync(new URL("../src/triage-prompt.ts", import.meta.url), "utf8");
+	check("p12: the triage prompt's tool list names hardware_status", /Investigate with the read-only tools \([^)]*\bhardware_status\b/.test(triageTs));
 }
 // Phase 12 Task 8, fix 7: hardware_status keeps its reply small and clips host error text.
 {
