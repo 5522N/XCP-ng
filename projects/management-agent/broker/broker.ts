@@ -1880,14 +1880,21 @@ export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v
  *  no END after it in its string loses its marker alone (noKeyHeader). Object keys get the same key treatment (pairing,
  *  then lone markers): the encoded pass used to cover them (a plan's args are stored as received) and no longer pairs
  *  markers; the other patterns still reach them there. */
-export function deepScrub(v: unknown, known: Known[] = KNOWN): unknown {
+export function deepScrub(v: unknown, known: Known[] = KNOWN, digits: Map<string, string> = digitValues(known)): unknown {
 	if (typeof v === "string") return noKeyHeader(scrub(v, known));
-	// Final-review I1: a NUMBER equal to an all-digit known value becomes the marker as a string here, so the encoded pass
-	// never has to put an unquoted marker into the JSON (the reply stays valid JSON).
-	if (typeof v === "number") { const hit = known.find((k) => /^[0-9]+$/.test(k.value) && String(v) === k.value); return hit ? `[REDACTED:${hit.name}]` : v; }
-	if (Array.isArray(v)) return v.map((x) => deepScrub(x, known));
-	if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [noKeyHeader(redactPem(k)), deepScrub(x, known)]));
+	// Final-review I1: a NUMBER equal to an all-digit known value (or its negative) becomes the marker as a string here, so
+	// the encoded pass never has to put an unquoted marker into the JSON (the reply stays valid JSON). `digits` is built once
+	// per reply: a wide /v1/metrics reply holds ~160,000 numbers, and with no all-digit value this is one size check each.
+	if (typeof v === "number") { if (digits.size === 0) return v; const hit = digits.get(String(Math.abs(v))); return hit ? `[REDACTED:${hit}]` : v; }
+	if (Array.isArray(v)) return v.map((x) => deepScrub(x, known, digits));
+	if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [noKeyHeader(redactPem(k)), deepScrub(x, known, digits)]));
 	return v;
+}
+/** The all-digit known values (value -> name), for deepScrub's number check. */
+function digitValues(known: Known[]): Map<string, string> {
+	const m = new Map<string, string>();
+	for (const k of known) if (/^[0-9]+$/.test(k.value) && !m.has(k.value)) m.set(k.value, k.name);
+	return m;
 }
 /** The text of a reply. Two passes: raw strings first (deepScrub), then the encoded text, for what only the encoding
  *  shows (an object field whose NAME says secret, such as "password", around a value that looks like nothing alone;
@@ -2052,8 +2059,8 @@ async function selftest(): Promise<number> {
 		check("I1 scrub: the same value standing alone in a string (and before a sentence's full stop) is replaced",
 			parsed?.note === "org [REDACTED:FAKE_DIGITS] registered" && parsed?.end === "id [REDACTED:FAKE_DIGITS].", txt.slice(0, 200));
 		// A whole JSON number equal to the value is replaced too, as a string (deepScrub), so the reply still parses.
-		const whole = responseText({ n: 48151623, m: 481516230 }, digits);
-		check("I1 scrub: the value as a whole JSON number is replaced (as a string: the reply still parses); a longer number is not", whole === '{"n":"[REDACTED:FAKE_DIGITS]","m":481516230}', whole);
+		const whole = responseText({ n: 48151623, neg: -48151623, m: 481516230 }, digits);
+		check("I1 scrub: the value as a whole JSON number (or its negative) is replaced (as a string: the reply still parses); a longer number is not", whole === '{"n":"[REDACTED:FAKE_DIGITS]","neg":"[REDACTED:FAKE_DIGITS]","m":481516230}', whole);
 		const nd = [{ name: "FAKE_MIXED", value: "ab12cd34ef" }];
 		check("I1 scrub: a value that is not all digits is still replaced anywhere, inside a word too", scrub("xxab12cd34efyy", nd) === "xx[REDACTED:FAKE_MIXED]yy");
 	}
