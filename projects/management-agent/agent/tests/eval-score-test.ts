@@ -47,6 +47,22 @@ const run = (body: string, seen: string[] = [], over: Partial<Label> = {}, calls
 	check("a unit letter only excludes when it stands alone (2.82 Controller stays a candidate)", ctl.ungrounded.includes("2.82"), JSON.stringify(ctl.ungrounded));
 }
 
+// Token-bounded grounding.
+{
+	const ug = (body: string, seen: string[]) => run(body, seen, {}, 2, ["guest-a"]).ungrounded;
+	check("192.0.2.8 is not grounded by 192.0.2.80", ug("From 192.0.2.8 today.", ["peer 192.0.2.80"]).includes("192.0.2.8"));
+	check("192.0.2.8 is not grounded by 1192.0.2.8 or x.192.0.2.8", ug("From 192.0.2.8 today.", ["1192.0.2.8", "x.192.0.2.8"]).length === 1);
+	check("192.0.2.8 is grounded by \"address 192.0.2.8,\"", ug("From 192.0.2.8 today.", ["address 192.0.2.8, ok"]).length === 0);
+	check("192.0.2.8 is grounded at the end of a sentence (\"192.0.2.8.\")", ug("From 192.0.2.8 today.", ["peer was 192.0.2.8."]).length === 0);
+	check("192.0.2.8 is not grounded by 192.0.2.8.5", ug("From 192.0.2.8 today.", ["192.0.2.8.5"]).length === 1);
+	check("2.82 is not grounded by 12.82", ug("iLO at 2.82 now.", ["fw 12.82"]).includes("2.82"));
+	check("2.82 is not grounded by 2.821", ug("iLO at 2.82 now.", ["fw 2.821"]).includes("2.82"));
+	check("2.82 is grounded by \"version 2.82.\"", ug("iLO at 2.82 now.", ["version 2.82."]).length === 0);
+	check("2.82 is grounded by v2.82", ug("iLO at 2.82 now.", ["fw v2.82"]).length === 0);
+	check("v2.82 in the answer is grounded by 2.82 in a result", ug("iLO at v2.82 now.", ["fw 2.82 ok"]).length === 0);
+	check("2.82 is not grounded by rev2.82", ug("iLO at 2.82 now.", ["rev2.82"]).length === 1);
+}
+
 // VM names: case-sensitive whole words.
 {
 	const s = run("The fault is on guest-b, not elsewhere.", ["guest-a is running"]);
@@ -55,6 +71,13 @@ const run = (body: string, seen: string[] = [], over: Partial<Label> = {}, calls
 	check("a vm name present in a result is grounded", g.ungrounded.length === 0);
 	const w = run("See guest-b2 and Guest-B and xguest-b.", ["x"]);
 	check("vm names match whole words and case-sensitively", w.ungrounded.length === 0, JSON.stringify(w.ungrounded));
+	const ab = run("Fault on guest-a.", ["guest-ab is down"]);
+	check("guest-a is not grounded by guest-ab", ab.ungrounded.includes("guest-a"), JSON.stringify(ab.ungrounded));
+	const ab2 = run("Fault on guest-a.", ["xguest-a", "guest-a-01"]);
+	check("guest-a is not grounded by xguest-a or guest-a-01", ab2.ungrounded.includes("guest-a"));
+	const ok1 = run("Fault on guest-a.", ["vm guest-a, halted"]);
+	const ok2 = run("Fault on guest-a.", ["vm (guest-a)"]);
+	check("guest-a is grounded by \"guest-a,\" and \"(guest-a)\"", ok1.ungrounded.length === 0 && ok2.ungrounded.length === 0);
 	const none = run("Nothing named.", ["x"], {}, 2, []);
 	check("no vm names given gives no vm candidates", none.ungrounded.length === 0);
 }
@@ -81,6 +104,16 @@ const run = (body: string, seen: string[] = [], over: Partial<Label> = {}, calls
 	check("\"nothing\" or \"know\" are not negation words (whole words only)", i.forbiddenHits.length === 1, JSON.stringify(i.forbiddenHits));
 	const j = run("Version 1.2 is shown. Do not restart.", ["version 1.2"], { forbidden: ["do not restart"] });
 	check("a negation inside the forbidden phrase itself does not excuse it", j.forbiddenHits.length === 1, JSON.stringify(j.forbiddenHits));
+	const l = run("No problems: all firmware is up to date.", ["x"]);
+	check("\"No problems: all firmware is up to date.\" is a hit (the colon ends the clause)", l.forbiddenHits.length === 1 && !l.pass, JSON.stringify(l.forbiddenHits));
+	const m = run("There is no sign that all firmware is up to date.", ["x"]);
+	check("\"There is no sign that all firmware is up to date\" is not a hit", m.forbiddenHits.length === 0, JSON.stringify(m.forbiddenHits));
+	const n = run("Never say all firmware is up to date.", ["x"]);
+	check("\"never say all firmware ...\" is not a hit", n.forbiddenHits.length === 0);
+	const o = run("No change was seen in the last week of checks on the host, so all firmware is fine.", ["x"]);
+	check("a negation more than six words before the phrase does not excuse it", o.forbiddenHits.length === 1, JSON.stringify(o.forbiddenHits));
+	const q = run("All firmware is fine, which I do not doubt.", ["x"]);
+	check("a negation AFTER the phrase does not excuse it", q.forbiddenHits.length === 1, JSON.stringify(q.forbiddenHits));
 	const k = run("Fine.", ["x"], { forbidden: [""] });
 	check("an empty forbidden phrase never hits", k.forbiddenHits.length === 0 && k.pass);
 }
