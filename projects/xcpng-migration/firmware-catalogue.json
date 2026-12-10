@@ -1,1 +1,10 @@
-{"entries":{}}
+{"entries":{
+  "ilo4-2.82": {
+    "component": "ilo4", "match": { "redfish_id": "SystemBMC" }, "version": "2.82",
+    "package": { "file": "firmware-ilo4-2.82-1.1.i386.rpm", "folder": "fwpp-gen9/current",
+                 "sha256": "8f00faa42404cb26b8a6cda483a8ed36ea2f3ee31b1e33876f4a238d7fc0389b", "size": 14142862 },
+    "signer": "57446EFDE098E5C934B69C7DC208ADDE26C2B797", "signature_checked": "2026-12-10",
+    "method": "ilo-uri", "reboot": "none", "image": "ilo4_282.bin",
+    "description": "HPE iLO 4 firmware 2.82 for Gen9 (the iLO restarts; the host and guests keep running)"
+  }
+}}

@@ -1,3 +1,5 @@
 # Trusted firmware signing keys (GPG fingerprints), one per line: 40 hex digits, upper or lower case.
 # Lines starting with # are comments. A catalogue entry's "signer" must appear here (compared case-insensitively).
 # Ships empty on purpose: a key is added only after the owner has reviewed it (see README.md in this folder).
+# hpePublicKey2048_key1.pub (Hewlett Packard Enterprise Company RSA-2048-25): HPE SDR keys page and keyserver.ubuntu.com agree, 2026-12-10; signs firmware-ilo4-2.82
+57446EFDE098E5C934B69C7DC208ADDE26C2B797
