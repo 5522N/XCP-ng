@@ -99,6 +99,25 @@ entriesReply = { conversation: "lab", entries: [
 	check("REVIEW-2: the server instructions name the changes that run at once", /at once/.test(instr) && /sandbox/.test(instr), instr);
 }
 
+// ---- Roadmap 0.1: agent_ask is asynchronous by default (45 s, so a client's 60 s timeout is never reached).
+{
+	const seen: any[] = [], subs: any[] = [];
+	const m2 = createMcp({ log: () => {}, ask: async (...a: any[]) => { seen.push(a); return { submission_id: 5, status: "done", answer: "quick" }; },
+		submission: async (...a: any[]) => { subs.push(a); return {}; }, status: async () => ({}), approvals: async () => ({}),
+		watch: async () => ({}), entries: async () => ({}), activity: async () => ({}) } as any);
+	const rpc = async (body: unknown) => { const req = fakeReq("POST"), res = fakeRes(); const done = m2.handle(req, res); req.emit("data", JSON.stringify(body)); req.emit("end"); await done; return JSON.parse(res.body); };
+	const r1 = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agent_ask", arguments: { text: "hi" } } });
+	check("0.1: agent_ask without wait_s waits 45 s", seen[0]?.[2] === 45, JSON.stringify(seen));
+	check("0.1: a quick answer still comes back inline", JSON.stringify(r1).includes("quick"), JSON.stringify(r1));
+	await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agent_ask", arguments: { text: "hi", wait_s: 600 } } });
+	check("0.1: wait_s 600 is still accepted (the maximum is unchanged)", seen[1]?.[2] === 600, JSON.stringify(seen));
+	const l2 = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/list" });
+	const t = l2.result.tools.find((x: any) => x.name === "agent_ask");
+	check("0.1: the schema says default 45", /default 45/.test(JSON.stringify(t.inputSchema)) && !/default 120/.test(JSON.stringify(t.inputSchema)), JSON.stringify(t.inputSchema));
+	check("0.1: the description says a submission id means still working: poll agent_submission with wait_s 50 or less",
+		/still working/i.test(t.description) && /agent_submission/.test(t.description) && /50/.test(t.description), t.description);
+}
+
 // ---- E020: agent_watch's description names every standing duty (duties.ts) and the triage reports, and warns
 // that the feed may quote guest logs.
 {

@@ -158,10 +158,13 @@ cp.execFileSync = (file, args, opts) => {
 syncBuiltinESMExports();
 // fetch answers from the scenario; "none" means no request may be made.
 globalThis.fetch = async (url, init) => {
-	writeSync(2, "STUB fetch " + (init?.method ?? "GET") + " " + url + "\\n");
+	writeSync(2, "STUB fetch " + (init?.method ?? "GET") + " " + url + (init?.body ? " BODY " + init.body : "") + "\\n");
 	const sc = JSON.parse(process.env.CLI_TEST_REPLY ?? '"none"');
 	if (sc === "none") { writeSync(2, "STUB unexpected-fetch\\n"); process.exit(97); }
 	if (sc === "refuse") throw new TypeError("fetch failed");
+	// A scenario {seq: [reply, …]} answers the n-th request with the n-th reply (the last one repeats): a long wait
+	// polls the submission in several short requests.
+	if (Array.isArray(sc.seq)) { globalThis.__n = (globalThis.__n ?? 0) + 1; const r = sc.seq[Math.min(globalThis.__n, sc.seq.length) - 1]; return new Response(r.body, { status: r.status, headers: { "content-type": "application/json" } }); }
 	return new Response(sc.body, { status: sc.status, headers: { "content-type": sc.type ?? "application/json" } });
 };
 `);
@@ -211,6 +214,30 @@ try {
 		check(`e2e E049: ${JSON.stringify(a)} is refused (exit 2, one line, no request, no Keychain)`,
 			x.code === 2 && errLines(x.stderr).length === 1 && !x.stderr.includes("STUB"), JSON.stringify(x));
 	}
+	// Roadmap 0.1: a long wait is polled in requests of at most 50 s (never one HTTP request near 60 s).
+	const work = { status: 200, body: JSON.stringify({ submission_id: 7, conversation_id: 1, status: "working" }) };
+	const fin = { status: 200, body: JSON.stringify({ submission_id: 7, conversation_id: 1, status: "done", answer: "all fine" }) };
+	const fetchesOf = (x: { stderr: string }) => x.stderr.split("\n").filter((l) => l.startsWith("STUB fetch "));
+	const waitsOf = (x: { stderr: string }) => fetchesOf(x).map((l) => Number(/wait_s(?:=|":)(\d+)/.exec(l)?.[1] ?? "0"));
+	const quick = run(["ask", "--wait", "300", "hi"], { seq: [fin] });
+	check("e2e 0.1: a quick answer to a 300 s wait comes back after ONE request, printed inline",
+		quick.code === 0 && fetchesOf(quick).length === 1 && quick.stdout === "all fine\n", JSON.stringify(quick));
+	const long = run(["ask", "--wait", "120", "hi"], { seq: [work, work, fin] });
+	const longBody = long.stderr.split("\n").filter((l) => l.startsWith("STUB fetch POST"));
+	check("e2e 0.1: a 120 s wait makes several short requests: POST then GET /api/submissions/7?wait_s=50 until done, and prints the answer",
+		long.code === 0 && fetchesOf(long).length === 3 && longBody.length === 1 && fetchesOf(long)[1].includes("GET http://agent.invalid:8470/api/submissions/7?wait_s=50")
+			&& long.stdout === "all fine\n", JSON.stringify(long));
+	check("e2e 0.1: one progress line per poll on stderr, in the agreed form, with no tool name invented",
+		long.stderr.split("\n").filter((l) => /^… still working \(\d+ s\): thinking$/.test(l)).length === 2, JSON.stringify(long.stderr));
+	const never = run(["ask", "--wait", "120", "hi"], { seq: [work] });
+	check("e2e 0.1: no request asks for more than 50 s, and the budget ends the loop (the POST asks 50, then 50 and 20: 120 s) with the working reply",
+		never.code === 0 && JSON.stringify(waitsOf(never)) === JSON.stringify([50, 50, 20]) && never.stdout.includes('"status": "working"') && never.stdout.includes('"submission_id": 7'), JSON.stringify(never));
+	const sub = run(["sub", "7", "--wait", "120"], { seq: [work, fin] });
+	check("e2e 0.1: sub --wait 120 polls in requests of at most 50 s too",
+		sub.code === 0 && JSON.stringify(waitsOf(sub)) === JSON.stringify([50, 50]) && sub.stdout === "all fine\n", JSON.stringify(sub));
+	const short = run(["ask", "--wait", "30", "hi"], { seq: [work] });
+	check("e2e 0.1: a wait of 50 s or less is a single request (no polling, no progress line)",
+		short.code === 0 && fetchesOf(short).length === 1 && !short.stderr.includes("still working"), JSON.stringify(short));
 	const okReply = { status: 200, body: JSON.stringify({ submission_id: 12, status: "done", answer: "ok", entries: [], status: {}, items: [], plan: { id: "p-abcdefghij12", status: "denied", summary: "s" } }) };
 	const accepted: [string[], string][] = [[["sub", "12", "--wait", "5"], "GET http://agent.invalid:8470/api/submissions/12?wait_s=5"],
 		[["deny", "p-abcdefghij12", "not", "now"], "POST http://agent.invalid:8470/api/approvals/p-abcdefghij12/deny"],

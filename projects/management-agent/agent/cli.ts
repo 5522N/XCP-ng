@@ -119,12 +119,14 @@ export function formatActivity(j: any, withOutput = false): string[] {
 
 // E048: the reply is read as text and parsed here, so a reply that is not JSON (the agent still starting, a proxy's
 // HTML error page) and a connection that fails end with one line on stderr and exit 1, not a stack trace.
-async function call(method: string, path: string, body?: unknown) {
+async function call(method: string, path: string, body?: unknown, timeoutMs?: number) {
 	// The token is read outside the try: a Keychain failure is not a connection failure and keeps its own error.
 	const auth = `Bearer ${token()}`;
 	let r: Response, text: string;
 	try {
-		r = await fetch(`${URL_BASE}${path}`, { method, headers: { authorization: auth, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+		r = await fetch(`${URL_BASE}${path}`, { method, headers: { authorization: auth, "content-type": "application/json" }, body: body ? JSON.stringify(body) : undefined,
+			// Polling requests only: a request that outlives its own wait (a hung agent or proxy) ends instead of hanging.
+			...(timeoutMs ? { signal: AbortSignal.timeout(timeoutMs) } : {}) });
 		text = await r.text(); // inside the try: a reply cut off mid-body is a connection failure too
 	} catch (e: any) {
 		// fetch reports a refused or unresolvable connection as "fetch failed"; the useful part is in its cause.
@@ -149,6 +151,29 @@ function valid(what: string, v: string | undefined, re: RegExp, hint: string): s
 }
 const convName = (v: string | undefined) => valid("conversation name", v, CONV_RE, "lower-case letters, digits and dashes, up to 41");
 const count = (what: string, v: string | undefined) => valid(what, v, COUNT_RE, "a whole number");
+/** Longest wait handed to the agent in ONE request (seconds), and the longest the CLI lets any request run. A reply
+ *  slower than ~60 s is cut by proxies and clients (the MCP client gave up at ~60 s on 2026-12-10), so a longer
+ *  --wait is spent in several requests of at most MAX_POLL_S each. */
+export const MAX_POLL_S = 50, REQUEST_LIMIT_MS = 60_000;
+/** Wait up to `total` seconds for a submission: `first` is the reply to the request that started it (or undefined for
+ *  `sub`, which has none yet). While the status is "working" the submission is polled with GET requests that wait at
+ *  most MAX_POLL_S each; one progress line on stderr per poll. The budget is counted in the waits asked for (a poll
+ *  returns early only when the submission settles), so it ends after `total` seconds without a clock. The agent's
+ *  reply carries no tool name (id, status, answer or reason only), so the progress line says "thinking". Returns
+ *  the last reply: the answer, or the still-working record when the budget ran out. */
+export async function pollSubmission(first: any, total: number, id: string | undefined, get: (id: string, waitS: number) => Promise<any>, progress: (line: string) => void, spent = 0): Promise<any> {
+	let j = first, used = spent;
+	// With no first reply (`sub`) one request is always made, even for a wait of 0 (a plain status look).
+	while (j === undefined || (j.status === "working" && used < total)) {
+		const subId = id ?? (j?.submission_id !== undefined ? String(j.submission_id) : undefined);
+		if (subId === undefined || !SUBMISSION_RE.test(subId)) return j;
+		const w = Math.min(MAX_POLL_S, total - used);
+		if (j !== undefined) progress(oneLine(`… still working (${used} s): thinking`));
+		j = await get(subId, w);
+		used += w;
+	}
+	return j;
+}
 const show = (j: any) => { const f = formatShow(j); out(f.stdout); if (f.stderr !== undefined) err(f.stderr); };
 /** `ui`: the AppleScript that opens `href` in the default browser, for osascript to read on its STANDARD INPUT.
  *  F30: the console URL carries the one-time login code, so it must stay off every command line: any local
@@ -166,7 +191,10 @@ async function main(args: string[]) {
 	if (cmd === "status") show(await call("GET", "/api/status"));
 	else if (cmd === "ask") {
 		const conv = convName(opt("conv", "ops")), wait = Number(count("--wait", opt("wait", "300"))), id = opt("id");
-		show(await call("POST", `/api/conversations/${conv}/messages`, { text: args.join(" "), wait_s: wait, ...(id ? { request_id: id } : {}) }));
+		// Roadmap 0.1: the first request waits at most MAX_POLL_S; a longer --wait is polled (pollSubmission).
+		const first = Math.min(wait, MAX_POLL_S);
+		const j = await call("POST", `/api/conversations/${conv}/messages`, { text: args.join(" "), wait_s: first, ...(id ? { request_id: id } : {}) }, REQUEST_LIMIT_MS);
+		show(await pollSubmission(j, wait, undefined, (sid, w) => call("GET", `/api/submissions/${sid}?wait_s=${w}`, undefined, REQUEST_LIMIT_MS), err, first));
 	} else if (cmd === "ui") {
 		// Ask for a one-time login code (valid 2 min) and open the console in the default browser. F30: the code
 		// never goes on a command line (single use does not help when another local user reads it from ps and
@@ -187,7 +215,7 @@ async function main(args: string[]) {
 		out(oneLine(`opened ${URL_BASE}/ in the browser (one-time code, valid ${j.expires_in_s} s)`));
 	} else if (cmd === "sub") {
 		const id = valid("submission id", args.shift(), SUBMISSION_RE, "digits"), wait = count("--wait", opt("wait", "0"));
-		show(await call("GET", `/api/submissions/${id}?wait_s=${wait}`));
+		show(await pollSubmission(undefined, Number(wait), id, (sid, w) => call("GET", `/api/submissions/${sid}?wait_s=${w}`, undefined, REQUEST_LIMIT_MS), err));
 	}
 	else if (cmd === "entries") {
 		const conv = convName(opt("conv", "ops")), after = count("--after", opt("after", "0")), limit = count("--limit", opt("limit", "50"));
