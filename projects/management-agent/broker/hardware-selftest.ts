@@ -13,6 +13,7 @@ import { createIlo, IloError } from "./ilo.ts";
 import { createDecipheriv, createHmac } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { createPush, e2eEncrypt, pushText, vmNamesForScrub } from "./push.ts";
+import { trendFindings } from "./trend-rules.ts";
 import { changesRow, createHardware, withinMs, type HardwareDeps } from "./hardware.ts";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "hardware");
@@ -428,7 +429,9 @@ async function hardwareLoopSelftest(check: Check) {
 			refuse: [] as string[], hangUp: [] as string[],
 			// Wave 1.1: the BIOS settings document (undefined: the fake iLO answers 404) and a recording history store.
 			bios: undefined as unknown, biosReads: 0,
-			metrics: undefined as undefined | { samples: { series: string; at: number; value: number }[]; marks: { at: number; kind: string; label: string }[]; throws: boolean },
+			metrics: undefined as undefined | { samples: { series: string; at: number; value: number }[]; marks: { at: number; kind: string; label: string }[]; throws: boolean;
+				/** the fake history for the trend rules: raw points by series, the queries asked, and the store's health */
+				hist?: Record<string, [number, number | null][]>; queries?: any[]; healthy?: boolean },
 		};
 	};
 	const stateOf = (dir: string) => { try { return JSON.parse(readFileSync(join(dir, "hardware-state.json"), "utf8")); } catch { return null; } };
@@ -472,6 +475,8 @@ async function hardwareLoopSelftest(check: Check) {
 			...(e.metrics ? { metrics: {
 				add: (xs: { series: string; at: number; value: number }[]) => { if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.samples.push(...xs); },
 				mark: (m: { at: number; kind: string; label: string }) => { if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.marks.push(m); },
+				query: (q: any) => { (e.metrics!.queries ??= []).push(q); return { series: Object.entries(e.metrics!.hist ?? {}).filter(([n]) => q.series.includes(n)).map(([name, points]) => ({ name, step: "raw" as const, points })), markers: [] }; },
+				ok: () => e.metrics!.healthy !== false,
 			} } : {}),
 		};
 		return createHardware(d);
@@ -1387,6 +1392,55 @@ async function hardwareLoopSelftest(check: Check) {
 			await h.slowTick(); await h.settle(); await step(e, h);
 			setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 3);
 			check("metrics wiring: observe mode adds no hardware marker", !e.metrics!.marks.some((m) => m.kind === "hardware"), JSON.stringify(e.metrics!.marks));
+		}
+		// ---- Wave 1.1 task 3: trend rules (observe only: watch findings, never pushed) ----
+		{
+			const MIN_ = 60_000, T = 1_000_000_000_000;
+			const ser = (vals: (number | null)[], everyMs: number, last = T): [number, number | null][] => vals.map((v, i) => [last - (vals.length - 1 - i) * everyMs, v]);
+			// 48 -> 59 C over 12 minutes (13 points a minute apart)
+			const up = ser([48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 58, 59], MIN_);
+			const a = trendFindings({ ctrl: up, inlet: [] }, T);
+			check("trend: controller 48 -> 59 C in 12 min gives trend:ctrl watch", a.length === 1 && a[0].key === "trend:ctrl" && a[0].level === "watch" && a[0].text === "controller +11 C in 12 min", JSON.stringify(a));
+			const b = trendFindings({ ctrl: ser([48, 49, 50, 51, 52, 53, 54, 55], 2 * MIN_), inlet: [] }, T);
+			check("trend: 48 -> 55 C gives nothing", b.length === 0, JSON.stringify(b));
+			const gapSer: [number, number | null][] = [[T - 14 * MIN_, 48], [T - 13 * MIN_, 48], [T - 3 * MIN_, 58], [T - 2 * MIN_, 59], [T, 59]];
+			check("trend: a rise across a gap (no samples for 10 min) gives nothing", trendFindings({ ctrl: gapSer, inlet: [] }, T).length === 0);
+			const nullGap: [number, number | null][] = [[T - 12 * MIN_, 48], [T - 6 * MIN_, null], [T - 5 * MIN_, 57], [T, 59]];
+			check("trend: a null (break) between the minimum and the latest point gives nothing; the run after it counts alone", trendFindings({ ctrl: nullGap, inlet: [] }, T).length === 0);
+			const afterNull: [number, number | null][] = [[T - 12 * MIN_, 40], [T - 8 * MIN_, null], [T - 7 * MIN_, 48], [T - 3 * MIN_, 55], [T, 59]];
+			const an = trendFindings({ ctrl: afterNull, inlet: [] }, T);
+			check("trend: the minimum is taken inside the contiguous run after the last break (+11 C in 7 min)", an.length === 1 && an[0].text === "controller +11 C in 7 min", JSON.stringify(an));
+			const old = ser([40, 60], 20 * MIN_);
+			check("trend: points older than 15 min are outside the window", trendFindings({ ctrl: old, inlet: [] }, T).length === 0);
+			const inl = trendFindings({ ctrl: [], inlet: ser([22, 24, 26, 27.6], 4 * MIN_) }, T);
+			check("trend: inlet +5 C or more in 15 min gives trend:inlet watch with whole numbers and the minutes rounded up",
+				inl.length === 1 && inl[0].key === "trend:inlet" && inl[0].level === "watch" && inl[0].text === "inlet +6 C in 12 min", JSON.stringify(inl));
+			check("trend: a trailing null (silent sensor now) gives nothing", trendFindings({ ctrl: [[T - 5 * MIN_, 40], [T, null]], inlet: [] }, T).length === 0);
+
+			// Wired into the tick: a history with a 11 C rise appears in the status findings, as watch, with no push; the store
+			// is asked for the two raw series only, 15 minutes back, at most 60 points.
+			const e = newEnv(); e.metrics = { samples: [], marks: [], throws: false }; const h = mk(e);
+			await h.slowTick(); await h.settle(); await step(e, h);
+			const tick = e.t + 30_000;
+			e.metrics.hist = { "hw.ctrl": ser([48, 55, 59], 4 * MIN_, tick - 30_000), "hw.inlet": ser([22, 22, 23], 4 * MIN_, tick - 30_000) };
+			const before = e.pushes.length; await step(e, h);
+			const f = (h.status() as any).findings.filter((x: any) => x.key.startsWith("trend:"));
+			const q = e.metrics.queries![e.metrics.queries!.length - 1];
+			check("trend: findings are watch only and never pushed (the sender records nothing for them)",
+				f.length === 1 && f[0].key === "trend:ctrl" && f[0].level === "watch" && /^controller \+11 C in 8 min$/.test(f[0].text) && e.pushes.length === before, JSON.stringify({ f, pushes: e.pushes.slice(before) }));
+			check("trend: the tick asks the store for hw.ctrl and hw.inlet only, 15 min raw, at most 60 points",
+				JSON.stringify(q.series) === JSON.stringify(["hw.ctrl", "hw.inlet"]) && q.to - q.from === 15 * MIN_ && q.maxPoints === 60, JSON.stringify(q));
+			// Skipped quietly: store not ok, no store, a store without query, a throwing query.
+			const n = newEnv(); n.metrics = { samples: [], marks: [], throws: false, healthy: false, hist: e.metrics.hist }; const hn = mk(n);
+			await hn.slowTick(); await hn.settle(); await step(n, hn, 2);
+			check("trend: a store that is not ok is skipped quietly (no query, no finding)", !(n.metrics.queries?.length) && !(hn.status() as any).findings.some((x: any) => x.key.startsWith("trend:")));
+			const z = newEnv(); const hz = mk(z); await hz.slowTick(); await hz.settle(); await step(z, hz, 2);
+			check("trend: no store at all gives no trend finding", !(hz.status() as any).findings.some((x: any) => x.key.startsWith("trend:")));
+			const w = newEnv(); w.metrics = { samples: [], marks: [], throws: false, hist: e.metrics.hist }; const hw_ = mk(w);
+			await hw_.slowTick(); await hw_.settle(); await step(w, hw_);
+			const bad = (w.metrics as any); w.metrics.hist = { "hw.ctrl": null as any };
+			let threw = false; try { await step(w, hw_); } catch { threw = true; }
+			check("trend: a query that fails inside the store never stops the tick", !threw && (hw_.status() as any).last_complete_tick === new Date(w.t).toISOString() && bad === w.metrics);
 		}
 		// ---- status shape (ruling 2) and the CHANGES.md row formatter ----
 		{

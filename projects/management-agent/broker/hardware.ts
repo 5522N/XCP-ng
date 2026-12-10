@@ -26,8 +26,9 @@ import {
 	type Baseline, type Ctrl, type Finding, type HwConfig, type HwState, type Level, type LogEntry, type Prev, type Probes, type Readings,
 } from "./hw-rules.ts";
 import type { createIlo } from "./ilo.ts";
-import type { Marker, Sample } from "./metrics.ts";
+import type { Marker, MetricsQuery, MetricsResult, Sample } from "./metrics.ts";
 import { biosThermal, createSeen, hwSamples, seenChange } from "./metrics-wire.ts";
+import { TREND_WINDOW_MS, trendFindings } from "./trend-rules.ts";
 
 /** One VM as the monitor sees it (from the broker's XO list). ip is the guest-reported address (null when none). */
 export type HwVm = { uuid: string; name: string; ip: string | null; running: boolean; tags: string[] };
@@ -63,7 +64,7 @@ export type HardwareDeps = {
 	notify: (title: string, text: string) => Promise<void>;
 	/** Wave 1.1: the history store (metrics.ts), or undefined (METRICS_OFF=1, self-tests): then nothing is recorded and the
 	 *  BIOS setting is never read. Every call is wrapped here too: a throwing store never stops a tick. */
-	metrics?: { add: (samples: Sample[]) => void; mark: (m: Marker) => void };
+	metrics?: { add: (samples: Sample[]) => void; mark: (m: Marker) => void; query?: (q: MetricsQuery) => MetricsResult; ok?: () => boolean };
 	now?: () => number;
 };
 
@@ -629,6 +630,19 @@ export function createHardware(d: HardwareDeps) {
 		if (!d.metrics) return;
 		try { d.metrics.mark({ at: now(), kind, label }); } catch (e) { metricFail("mark", e); }
 	};
+	/** The two trend findings from the last 15 minutes of raw hw.ctrl / hw.inlet. The query is synchronous SQLite, so it
+	 *  asks for exactly these two series (at most 60 points each). The tick's own reading is stored after this runs, so
+	 *  the latest point is the previous tick's (30 s old at most). Skipped quietly when the store is missing, off or not ok. */
+	function trendNow(t: number): Finding[] {
+		const m = d.metrics;
+		if (!m || typeof m.query !== "function" || (typeof m.ok === "function" && !m.ok())) return [];
+		try {
+			const res = m.query({ series: ["hw.ctrl", "hw.inlet"], from: t - TREND_WINDOW_MS, to: t, maxPoints: 60 });
+			if (res.error) return [];
+			const pick = (n: string) => { const s = res.series.find((x) => x.name === n); return s && s.step === "raw" ? s.points : []; };
+			return trendFindings({ ctrl: pick("hw.ctrl"), inlet: pick("hw.inlet") }, t);
+		} catch (e) { metricFail("trend", e); return []; }
+	}
 	const seen = createSeen(join(d.stateDir, "metrics-seen.json"));
 	let biosAt = -Infinity, biosWarned = false, biosBusy = false;
 	/** The BIOS ThermalConfig (iLO Systems/1/Bios/, read-only, the monitor account), at most every 30 min. A change against the
@@ -847,6 +861,9 @@ export function createHardware(d: HardwareDeps) {
 			S.readings = r;
 			// A source not read yet since the start is "pending", not stale: no stale finding for it.
 			const findings = ev.findings.filter((f) => !(f.key.startsWith("stale:") && pending.includes(f.key.slice(6))));
+			// Wave 1.1 trend rules (observe): watch findings from the history, so the Watch feed shows them like any other.
+			// Never pushed (the push loop below skips everything under alert) and fail-open (a store error adds nothing).
+			findings.push(...trendNow(t));
 			lastFindings = findings;
 			tickWhy = why;
 			S.logFindings = [...S.logFindings.filter((x) => t - Date.parse(x.at) < LOG_KEEP_MS), ...findings.filter((f) => /^(iml|iel):/.test(f.key)).map((f) => ({ at, f }))].slice(-50);
