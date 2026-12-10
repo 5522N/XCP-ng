@@ -443,6 +443,65 @@ check("summariser: the prompt without cacheRetention none is not", !isSummariser
 	setSharedScheduler(undefined);
 }
 
+// --- idleFor (task 2, ruling R-b): how long no call of the given classes has been queued or running --------------------
+{
+	const f = fakeModel();
+	const sch = createScheduler({ now, callsLog: join(dir, "f-idle.jsonl") });
+	const w = sch.wrapStreams(f.api, byPrefix);
+	clock += 5000;
+	check("idleFor: counted from the scheduler's creation when no call has been seen", sch.idleFor(["owner", "triage"]) === 5000, String(sch.idleFor(["owner", "triage"])));
+	const r = w.streamSimple(model, { messages: [] } as any, { sessionId: "o-idle" } as any).result();
+	await settle();
+	check("idleFor: 0 while an owner call runs", sch.idleFor(["owner", "triage"]) === 0 && sch.idleFor(["owner"]) === 0);
+	check("idleFor: a class with nothing running or queued is idle meanwhile", sch.idleFor(["triage"]) === 5000);
+	const ac = new AbortController();
+	const qt = w.streamSimple(model, { messages: [] } as any, { sessionId: "t-idle", signal: ac.signal } as any).result();
+	await settle();
+	check("idleFor: 0 while a triage call waits in the queue", sch.idleFor(["triage"]) === 0);
+	clock += 1000;
+	ac.abort(); await qt.catch(() => undefined); await settle();
+	check("idleFor: a call that leaves its queue (aborted while waiting) restarts the period", sch.idleFor(["triage"]) === 0);
+	clock += 3000;
+	check("idleFor: and counts from then", sch.idleFor(["triage"]) === 3000, String(sch.idleFor(["triage"])));
+	f.started[0].finish(); await r; await settle();
+	clock += 7000;
+	check("idleFor: after the owner call ended, the time since its end", sch.idleFor(["owner"]) === 7000 && sch.idleFor(["owner", "triage"]) === 7000, String(sch.idleFor(["owner"])));
+	let release!: () => void;
+	const bg = sch.run("background", () => new Promise<void>((res) => { release = res; }));
+	await settle();
+	check("idleFor: background work does not count against owner and triage", sch.idleFor(["owner", "triage"]) === 7000 && sch.idleFor(["background"]) === 0);
+	release(); await bg;
+	check("idleFor: an empty list of classes is never idle", sch.idleFor([]) === 0);
+}
+
+// --- ruling R-a: the idle compactor's (manual) summary request is recorded as background, through the real path ----------
+{
+	const names: Record<string, number> = { "lab-1": 9 };
+	const sessions: Record<number, string> = { 1: "s-root", 9: "s-lab" };
+	const compactions: Record<number, { trigger?: string; blocking?: boolean }[]> = { 9: [{ trigger: "manual", blocking: false }] };
+	const marked = new Set<number>();
+	const cls = createConversationClassifier({
+		rootId: () => 1, names: async () => names, now,
+		sessionOf: async (id) => sessions[id], compactionsOf: async (id) => compactions[id], idleCompacting: (id) => marked.has(id),
+	});
+	const f = fakeModel();
+	const sch = createScheduler({ now, callsLog: join(dir, "f-idlecompact.jsonl") });
+	const w = sch.wrapStreams(f.api, cls);
+	const summary = async () => { const r = w.streamSimple(model, summ as any, { sessionId: "s-lab", cacheRetention: "none" } as any).result(); await settle(); f.started.at(-1)!.finish(); await r; await settle(); return sch.records().at(-1)?.cls; };
+	check("R-a: an owner conversation's manual summary NOT from the compactor stays owner", (await summary()) === "owner");
+	marked.add(9);
+	check("R-a: the compactor-triggered summary request is recorded with cls background", (await summary()) === "background");
+	compactions[9] = [{ trigger: "manual", blocking: false }, { trigger: "threshold", blocking: true }];
+	check("R-a: while a blocking compaction is listed too, the summary keeps the conversation's class", (await summary()) === "owner");
+	compactions[9] = [{ trigger: "manual", blocking: false }];
+	marked.delete(9);
+	const plainCall = async () => { const r = w.streamSimple(model, { messages: [{ role: "system", content: "You are the agent" }] } as any, { sessionId: "s-lab" } as any).result(); await settle(); f.started.at(-1)!.finish(); await r; await settle(); return sch.records().at(-1)?.cls; };
+	marked.add(9);
+	check("R-a: an ordinary generation of a marked conversation is still owner (only summaries move)", (await plainCall()) === "owner");
+	marked.delete(9);
+	check("R-a: once the compaction ended (marker cleared), its summaries are owner again", (await summary()) === "owner");
+}
+
 rmSync(dir, { recursive: true, force: true });
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASSED");
 process.exit(fails ? 1 : 0);

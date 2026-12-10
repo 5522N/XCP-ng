@@ -69,6 +69,19 @@ try {
 		const r = sh([`AGENT_COMPACT_${k}=${v}`]);
 		check(`model.sh: refuses a non-integer ${k} "${v}"`, !r.ok && new RegExp(`AGENT_COMPACT_${k}.*whole number`).test(r.err), r.err);
 	}
+	// AGENT_IDLE_COMPACT (Wave 1 speed task 2, src/compactor.ts): accepted by the line rule, default 1, only 0 or 1.
+	const idle = (lines: string[], env: Record<string, string> = {}) => {
+		const f = join(dir, `m${n++}.conf`);
+		writeFileSync(f, ["AGENT_MODEL=test:1", ...lines].join("\n") + "\n");
+		const r = spawnSync("zsh", ["-c", 'source "$1" || exit 1; print -r -- "$AGENT_IDLE_COMPACT"', "x", join(here, "../model.sh")],
+			{ env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", MODEL_CONF: f, ...env }, encoding: "utf8" });
+		return { ok: r.status === 0, out: r.stdout.trim(), err: r.stderr };
+	};
+	check("model.sh: AGENT_IDLE_COMPACT defaults to 1 (on)", idle([]).out === "1");
+	check("model.sh: an AGENT_IDLE_COMPACT=0 line is accepted and passed through", idle(["AGENT_IDLE_COMPACT=0"]).ok && idle(["AGENT_IDLE_COMPACT=0"]).out === "0");
+	const ri = idle(["AGENT_IDLE_COMPACT=yes"]);
+	check("model.sh: refuses an AGENT_IDLE_COMPACT other than 0 or 1", !ri.ok && /AGENT_IDLE_COMPACT.*0 or 1/.test(ri.err), ri.err);
+	check("model.sh: the example file passes (it lists AGENT_IDLE_COMPACT)", spawnSync("zsh", ["-c", 'source "$1"', "x", join(here, "../model.sh")], { env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", MODEL_CONF: join(here, "../model.conf.example") } }).status === 0);
 	const r4 = sh(["AGENT_COMPACT_RESERVE=010000"]);
 	check("model.sh: a leading zero is read as base ten, not octal", r4.ok && r4.out.startsWith("010000"), r4.err);
 	// The same combinations must agree between the shell and the TypeScript rules.

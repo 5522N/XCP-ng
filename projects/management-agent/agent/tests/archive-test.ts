@@ -1,7 +1,7 @@
 // archive-test.ts: unit tests for archiving conversations (src/archive.ts): which conversations the automatic sweep
 // archives, how a manual archive or restore request is checked, and what the console's list looks like.
 // Run: node projects/management-agent/agent/tests/archive-test.ts   (PASS/FAIL per check; exit 1 on a failure)
-import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, autoArchiveCandidates, conversationList, lastActivity, parseArchiveRequest } from "../src/archive.ts";
+import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, COMPACTION_ENTRY_KIND, applyArchive, autoArchiveCandidates, conversationList, lastActivity, lastCompaction, parseArchiveRequest } from "../src/archive.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -14,6 +14,12 @@ check("the default is 3 days; ops, watch and triage are never archived automatic
 check("last activity from the newest timestamped entry", lastActivity([{ model: [{ timestamp: now - 5 }] }, { model: [{ timestamp: now - 9 }] }]) === now - 5);
 check("last activity skips bookkeeping entries with no model and bad timestamps", lastActivity([{ kind: "x" }, { model: [{ timestamp: "soon" }] }, { model: [{ timestamp: now - 7 }] }]) === now - 7);
 check("last activity unknown when no entry has a timestamp", lastActivity([{ kind: "x" }]) === undefined && lastActivity([]) === undefined);
+// Wave 1 speed task 2: a compaction summary carries a model timestamp but is housekeeping, not use (the idle compactor
+// would otherwise reset the 10-minute and 3-day clocks it and the sweep read).
+const summaryEntry = { kind: COMPACTION_ENTRY_KIND, model: [{ timestamp: now - 1 }] };
+check("the compaction entry kind is pi-durable's", COMPACTION_ENTRY_KIND === "pi.compaction");
+check("last activity ignores compaction summaries", lastActivity([summaryEntry, { model: [{ timestamp: now - 9 }] }]) === now - 9 && lastActivity([summaryEntry]) === undefined);
+check("last compaction: the newest summary's timestamp; none gives undefined", lastCompaction([{ model: [{ timestamp: now - 2 }] }, summaryEntry, { kind: COMPACTION_ENTRY_KIND, model: [{ timestamp: now - 50 }] }]) === now - 1 && lastCompaction([{ model: [{ timestamp: now }] }]) === undefined);
 
 // --- automatic sweep ---
 const names = ["ops", "watch", "triage", "old-a", "old-b", "fresh", "exact", "unknown", "gone"];
