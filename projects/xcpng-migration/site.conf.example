@@ -111,3 +111,9 @@ SITE_HOST_MAC=02:00:00:00:00:01
 # by scripts/owner-access.sh: member of wheel, sudo WITH its password (one per VM, Keychain item VMUSER_<VM>_<USER>),
 # the owner's key ~/.ssh/vmh000_owner_ed25519.pub. Optional: without it new-vm.sh refuses non-sandbox builds.
 SITE_OWNER_USER=owner
+
+# OPTIONAL (phase 13): this Mac's WIRED LAN address (the Ethernet interface, not Wi-Fi). scripts/firmware-apply.sh serves
+# an iLO firmware image once, over plain HTTP on a random path, bound to this address only, for the iLO's InstallFromURI
+# fetch. The ilo-uri method refuses to run when it is unset or when no interface of this Mac holds it (ifconfig). The
+# value below is a documentation placeholder.
+SITE_MAC_LAN=192.0.2.50

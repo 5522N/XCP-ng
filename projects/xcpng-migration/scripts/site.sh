@@ -55,7 +55,9 @@
   # Optional keys: checked only when present (render-site-template.sh fails if a template needs a missing one).
   # SITE_OWNER_USER (phase 10): the owner's own account on every non-sandbox VM (u = a Linux user name).
   # SITE_XO_UUID (phase 12): the xo VM's XAPI uuid (x = a lower-case uuid); the hardware monitor identifies XO by it alone.
-  local -A optional=(SITE_WORKSTATION a SITE_HOST_MAC m SITE_OWNER_USER u SITE_XO_UUID x)
+  # SITE_MAC_LAN (phase 13): this Mac's wired LAN address; firmware-apply.sh serves the iLO image from it (and refuses
+  # the ilo-uri method when it is unset or not assigned to one of the Mac's interfaces).
+  local -A optional=(SITE_WORKSTATION a SITE_HOST_MAC m SITE_OWNER_USER u SITE_XO_UUID x SITE_MAC_LAN a)
   local o='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])' re shape
   for k in ${(k)want} ${(k)optional}; do
     v=${(P)k-}

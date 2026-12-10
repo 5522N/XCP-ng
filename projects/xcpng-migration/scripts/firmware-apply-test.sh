@@ -1,0 +1,138 @@
+#!/bin/zsh
+# firmware-apply-test.sh: local tests for firmware-apply.sh (dry runs only), host/fw-dom0.sh (parse) and
+# fw-serve-once.py (loopback). Touches nothing on the iLO, dom0, XO or any guest, and nothing under
+# ~/.local/share/vmh000-xcpng: every run uses fixture catalogues, a fixture key list and a temporary package cache.
+# The fixture packages are tar archives named .rpm: bsdtar reads them like an RPM payload (the real-RPM case was
+# checked by hand on HPE's firmware-ilo4-2.82 package, see the phase 13 task 4 report).
+# Usage: zsh firmware-apply-test.sh          (prints PASS/FAIL per check; exit status = number of failures)
+set -u
+here=${0:A:h}
+P=${here:h}
+S=$here/firmware-apply.sh
+fails=0 n=0
+ok()  { n=$((n+1)); print -r -- "PASS  $1"; return 0; }
+bad() { n=$((n+1)); fails=$((fails+1)); print -r -- "FAIL  $1"; return 0; }
+t=$(mktemp -d "${TMPDIR:-/tmp}/fwapply-test.XXXXXX") || exit 1
+trap 'command rm -rf -- $t' EXIT
+
+# ---- parse checks ----
+zsh -n $S && ok "zsh -n firmware-apply.sh" || bad "zsh -n firmware-apply.sh"
+zsh -n $0 && ok "zsh -n firmware-apply-test.sh" || bad "zsh -n firmware-apply-test.sh"
+bash -n $P/host/fw-dom0.sh && ok "bash -n host/fw-dom0.sh" || bad "bash -n host/fw-dom0.sh"
+/usr/bin/python3 -I -c 'import py_compile,sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' $here/fw-serve-once.py $t/serve.pyc &&
+  ok "py_compile fw-serve-once.py" || bad "py_compile fw-serve-once.py"
+
+# ---- fixtures ----
+FPR=0123456789ABCDEF0123456789ABCDEF01234567
+print -r -- "# fixture key list" > $t/fpr.txt
+print -r -- $FPR >> $t/fpr.txt
+mkdir -p $t/cache $t/pkg/usr/lib/i386-linux-gnu/firmware-testilo-9.99-1.1
+print -r -- "fake iLO image bytes" > $t/pkg/usr/lib/i386-linux-gnu/firmware-testilo-9.99-1.1/ilo4_999.bin
+print -r -- "#!/bin/sh" > $t/pkg/usr/lib/i386-linux-gnu/firmware-testilo-9.99-1.1/setup
+( cd $t/pkg && bsdtar -cf $t/cache/firmware-testilo-9.99-1.1.i386.rpm ./usr )
+RPM=$t/cache/firmware-testilo-9.99-1.1.i386.rpm
+SHA=$(shasum -a 256 $RPM | awk '{print $1}') SIZE=$(stat -f %z $RPM)
+WRONG=$(print -r -- other | shasum -a 256 | awk '{print $1}')
+# cat_file <file> <key> <method> <sha> : write a one-entry catalogue (owner-supplied package, so nothing is downloaded)
+cat_file() {
+  local comp=ilo4 reb=none img=',"image":"ilo4_999.bin"'
+  [[ $3 == dom0-rpm ]] && { comp=h240; reb=host; img=""; }
+  print -r -- "{\"entries\":{\"$2\":{\"component\":\"$comp\",\"match\":{\"redfish_id\":\"SystemBMC\"},\"version\":\"9.99\",\"package\":{\"file\":\"firmware-testilo-9.99-1.1.i386.rpm\",\"folder\":\"owner-supplied\",\"sha256\":\"$4\",\"size\":$SIZE},\"signer\":\"$FPR\",\"signature_checked\":\"2026-12-10\",\"method\":\"$3\",\"reboot\":\"$reb\"$img,\"description\":\"test fixture\"}}}" > $1
+}
+# run_dry <label> <catalogue> <key> <sha> [VAR=value…]: a dry run with the fixtures; sets out, last, rc
+run_dry() {
+  local cat=$2 k=$3 s=$4; shift 4
+  out=$(env FWAPPLY_DRYRUN=1 FW_CATALOGUE=$cat FW_FINGERPRINTS=$t/fpr.txt FW_CACHE=$t/cache "$@" zsh $S $k $s 2>&1); rc=$?
+  local -a lines=("${(@f)out}"); last=$lines[-1]   # an array: a one-line value would otherwise index characters
+}
+
+# 1. shipped (empty) catalogue: one-line refusal
+out=$(FWAPPLY_DRYRUN=1 FW_CACHE=$t/cache zsh $S ilo4-2.82 $SHA 2>&1); rc=$?
+lines=("${(@f)out}")
+[[ $rc == 1 && $out == "FIRMWARE_FAILED ilo4-2.82 catalogue: no catalogue entry for this key"* && ${#lines} == 1 ]] &&
+  ok "empty catalogue: refused in one line ($out)" || bad "empty catalogue: rc $rc, output: $out"
+
+# 2. wrong hash in the catalogue entry for the local package: refused at the hash step
+cat_file $t/cat-wrong.json test-ilo-9.99 ilo-uri $WRONG
+run_dry x $t/cat-wrong.json test-ilo-9.99 $WRONG
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-ilo-9.99 hash: "* ]] && ok "wrong package hash: refused at the hash step" || bad "wrong hash: rc $rc, last: $last"
+
+# 3. R5: the approved SHA-256 differs from the entry's: refused before any download
+cat_file $t/cat-good.json test-ilo-9.99 ilo-uri $SHA
+run_dry x $t/cat-good.json test-ilo-9.99 $WRONG
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-ilo-9.99 changed: "* ]] && ok "R5: approved SHA-256 differs: refused (changed)" || bad "R5: rc $rc, last: $last"
+
+# 4. ilo-uri dry run, SITE_MAC_LAN on loopback (held by lo0): verified, extracted, every step printed, DRYRUN line, exit 0
+run_dry x $t/cat-good.json test-ilo-9.99 $SHA SITE_MAC_LAN=127.0.0.1
+[[ $rc == 0 && $last == "FIRMWARE_DRYRUN test-ilo-9.99 9.99 package verified; nothing changed" && $out == *"image extracted: ilo4_999.bin"* && $out == *"DRY would POST"* ]] &&
+  ok "ilo-uri dry run: verified, image extracted, steps printed, ends FIRMWARE_DRYRUN (never FIRMWARE_OK)" || bad "ilo-uri dry run: rc $rc, out: ${out//$'\n'/ | }"
+[[ $out != *PUSH* && $out != *FIRMWARE_OK* ]] && ok "dry run prints no PUSH and no FIRMWARE_OK line" || bad "dry run printed PUSH or FIRMWARE_OK"
+
+# 5. ilo-uri: SITE_MAC_LAN not held by this Mac -> refused (network)
+run_dry x $t/cat-good.json test-ilo-9.99 $SHA SITE_MAC_LAN=192.0.2.250
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-ilo-9.99 network: "* ]] && ok "SITE_MAC_LAN not on an interface: refused" || bad "SITE_MAC_LAN check: rc $rc, last: $last"
+
+# 6. dom0-rpm dry run: every step printed, DRYRUN line
+cat_file $t/cat-dom0.json test-h240-9.99 dom0-rpm $SHA
+run_dry x $t/cat-dom0.json test-h240-9.99 $SHA
+[[ $rc == 0 && $last == "FIRMWARE_DRYRUN test-h240-9.99 9.99 package verified; nothing changed" && $out == *"host-disable"* ]] &&
+  ok "dom0-rpm dry run: steps printed, ends FIRMWARE_DRYRUN" || bad "dom0-rpm dry run: rc $rc, out: ${out//$'\n'/ | }"
+
+# 7. a NIC entry, an ilo4 entry with dom0-rpm, a signer not in the key list: refused by the script's own validation
+sed 's/"test fixture"/"nic firmware"/' $t/cat-good.json > $t/cat-nic.json
+run_dry x $t/cat-nic.json test-ilo-9.99 $SHA
+[[ $rc == 1 && $last == *"catalogue: catalogue entry invalid: NIC firmware is refused"* ]] && ok "NIC entry refused" || bad "NIC: $last"
+sed 's/"method":"ilo-uri","reboot":"none"/"method":"dom0-rpm","reboot":"host"/' $t/cat-good.json > $t/cat-ilodom0.json
+run_dry x $t/cat-ilodom0.json test-ilo-9.99 $SHA
+[[ $rc == 1 && $last == *"ilo4 needs ilo-uri"* ]] && ok "ilo4 with dom0-rpm refused" || bad "ilo4/dom0-rpm: $last"
+print -r -- "# empty" > $t/fpr-empty.txt
+out=$(FWAPPLY_DRYRUN=1 FW_CATALOGUE=$t/cat-good.json FW_FINGERPRINTS=$t/fpr-empty.txt FW_CACHE=$t/cache zsh $S test-ilo-9.99 $SHA 2>&1); rc=$?
+[[ $rc == 1 && $out == *"signer not in the trusted key list"* ]] && ok "signer not in the key list refused" || bad "signer: $out"
+
+# 8. malformed arguments
+out=$(FWAPPLY_DRYRUN=1 zsh $S 'bad key!' $SHA 2>&1); rc=$?
+[[ $rc == 1 && $out == "FIRMWARE_FAILED "*" args: "* ]] && ok "malformed key refused" || bad "malformed key: $out"
+out=$(FWAPPLY_DRYRUN=1 zsh $S test-ilo-9.99 2>&1); rc=$?
+[[ $rc == 1 && $out == "FIRMWARE_FAILED test-ilo-9.99 args: "* ]] && ok "missing SHA-256 argument refused" || bad "missing sha: $out"
+
+# ---- fw-serve-once.py ----
+print -r -- "payload $(date +%s) for the one-shot server" > $t/file.bin
+serve() {  # serve [allowed] : start the server on loopback, wait for READY, set spid/sport/spath
+  # The old output files go first: the background job truncates them only after the fork, so a check in that instant
+  # read the previous run's READY line.
+  command rm -f -- $t/s.out $t/s.err
+  /usr/bin/python3 -I $here/fw-serve-once.py $t/file.bin 127.0.0.1 0 "$@" > $t/s.out 2> $t/s.err &
+  spid=$!
+  local i
+  for i in {1..50}; do grep -q '^READY ' $t/s.out 2>/dev/null && break; sleep 0.1; done
+  local r=$(head -1 $t/s.out)
+  [[ $r =~ '^READY ([0-9]+) (/[0-9a-f]{32}/file\.bin)$' ]] && { sport=$match[1] spath=$match[2]; return 0; }
+  return 1
+}
+if serve; then
+  ok "server READY line: port and 32-hex path"
+  c404=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:$sport/nothing/file.bin)
+  [[ $c404 == 404 ]] && ok "wrong path: 404, not counted" || bad "wrong path gave $c404"
+  curl -s --fail --max-time 10 -o $t/got.bin http://127.0.0.1:$sport$spath && cmp -s $t/file.bin $t/got.bin &&
+    ok "one GET: bytes equal" || bad "first GET failed or bytes differ"
+  wait $spid; src=$?
+  [[ $src == 0 ]] && ok "server exited 0 after the one GET" || bad "server exit $src"
+  curl -s --fail --max-time 5 -o /dev/null http://127.0.0.1:$sport$spath && bad "second GET succeeded" || ok "second GET fails"
+  kill -0 $spid 2>/dev/null && bad "server process still there" || ok "server process gone"
+else
+  bad "server did not print READY: $(cat $t/s.err)"
+fi
+# A client that is not the allowed one gets 403 and the file is not served; the deadline then ends it (exit 3).
+export FW_SERVE_LIMIT=3
+if serve 192.0.2.1; then
+  c403=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:$sport$spath)
+  [[ $c403 == 403 ]] && ok "other client: 403" || bad "other client gave $c403"
+  wait $spid; src=$?
+  [[ $src == 3 ]] && ok "deadline without the fetch: exit 3" || bad "deadline exit $src"
+else
+  bad "server (allowed client) did not start"
+fi
+
+unset FW_SERVE_LIMIT
+print -r -- "$((n-fails))/$n passed"
+exit $fails
