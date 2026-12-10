@@ -49,7 +49,7 @@ import { createUi, startApprovedHarnessPlans } from "./ui.ts";
 import { createConversationClassifier, createScheduler, setSharedScheduler } from "./scheduler.ts";
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, autoArchiveCandidates, conversationList, lastActivity, lastCompaction, parseArchiveRequest, type ArchiveMap } from "./archive.ts";
-import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, startIdleCompactor, type IdleCandidate } from "./compactor.ts";
+import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
 
 const context = BACKGROUND_CONTEXT;
 const env = (k: string, d: string) => process.env[k] ?? d;
@@ -74,6 +74,9 @@ const COMPACTION = resolveCompaction(MODEL_CONTEXT, MODEL_MAX_TOKENS, { reserve:
 // longer lands on an owner question. On by default; model.conf AGENT_IDLE_COMPACT=0 (IDLE_COMPACT here) turns it off
 // without a code change. Anything but 0 or 1 stops the agent at start.
 const IDLE_COMPACT = idleCompactEnabled(process.env.IDLE_COMPACT);
+// Its threshold and idle period (model.conf AGENT_IDLE_COMPACT_THRESHOLD / _IDLE_S; defaults 32768 tokens, 300 s). The
+// threshold is never below the resolved keep-recent + 4096 (raised, and the start-up line says so).
+const IDLE_COMPACT_SETTINGS = resolveIdleCompact({ threshold: process.env.IDLE_COMPACT_THRESHOLD, idleS: process.env.IDLE_COMPACT_IDLE_S }, COMPACTION.keepRecentTokens);
 /** Conversations the idle compactor is compacting now (ids): the classifier classes their summary requests background. */
 const idleCompactingIds = new Set<number>();
 // The log sweep's SHADOW judge (owner's request 2026-12-08): AGENT_LOGSWEEP_JUDGE=<decision model> with
@@ -760,16 +763,18 @@ setTimeout(() => { archiveSweep(); setInterval(archiveSweep, 60 * 60_000); }, 2 
 
 // The idle compactor (compactor.ts; Wave 1 speed task 2). Candidates: "ops" and the named conversations that are the
 // owner's (isIdleCompactName: never watch, triage or incident-*) and not archived, with their last use and newest summary
-// from the newest 8 entries (a summary older than that has newer use after it anyway) and their context size from the
-// committed context. compact() is pi-durable's public Conversation.compact() (a manual compaction task), awaited to its
-// end with harness.waitForTask; the id is marked meanwhile so its summary request takes the background class.
-log(idleCompactLine(IDLE_COMPACT, IDLE_COMPACT_DEFAULTS));
+// from the newest 8 entries (a summary older than that has newer use after it anyway); the context size (the committed
+// context, an expensive read) is asked by the compactor only for conversations that pass every other rule. compact() is
+// pi-durable's public Conversation.compact() (a manual compaction task), awaited to its end with harness.waitForTask for
+// at most 10 minutes (then one log line, the marker cleared, the task left running); the id is marked meanwhile so its
+// summary request takes the background class.
+log(idleCompactLine(IDLE_COMPACT, IDLE_COMPACT_SETTINGS));
 if (IDLE_COMPACT) startIdleCompactor({
 	conversations: async () => {
 		const map = await namesMap(), archived = await archivedMap();
 		const names = ["ops", ...Object.keys(map).filter((n) => Object.hasOwn(map, n) && n !== "ops")]
 			.filter((n) => isIdleCompactName(n) && !Object.hasOwn(archived, n));
-		const out: IdleCandidate[] = [];
+		const out: IdleListing[] = [];
 		for (const n of names) {
 			try {
 				const conv: any = await conversationByName(n, false);
@@ -778,11 +783,16 @@ if (IDLE_COMPACT) startIdleCompactor({
 				const lastUsedAt = lastActivity(page?.items ?? []);
 				if (lastUsedAt === undefined) continue; // unknown last use: never compacted on a guess
 				const lastCompactedAt = lastCompaction(page?.items ?? []);
-				const view: any = await conv.context(context);
-				out.push({ id: String(conv.id), name: n, contextTokens: contextTokens(view?.messages ?? []), lastUsedAt, ...(lastCompactedAt === undefined ? {} : { lastCompactedAt }) });
+				out.push({ id: String(conv.id), name: n, lastUsedAt, ...(lastCompactedAt === undefined ? {} : { lastCompactedAt }) });
 			} catch { /* one unreadable conversation is skipped; the others are still candidates */ }
 		}
 		return out;
+	},
+	contextTokens: async (idText) => {
+		const id = posInt(idText, "conversation id");
+		const conv: any = id === Number(root.id) ? root : await harness.conversation(id as any, context);
+		if (!conv) throw new Error("no such conversation");
+		return contextTokens(((await conv.context(context)) as any)?.messages ?? []);
 	},
 	compact: async (idText) => {
 		const id = posInt(idText, "conversation id");
@@ -791,7 +801,7 @@ if (IDLE_COMPACT) startIdleCompactor({
 		idleCompactingIds.add(id);
 		try {
 			const task = await conv.compact(undefined, context);
-			const settled: any = await harness.waitForTask(task, context);
+			const settled: any = await withTimeLimit(harness.waitForTask(task, context), IDLE_COMPACT_DEFAULTS.waitMs, `compaction task ${String(task)}`);
 			const o = settled?.state?.outcome;
 			if (o?.status !== "completed") throw new Error(`compaction ${String(o?.status ?? "ended")}${o?.error?.message ? `: ${o.error.message}` : o?.reason ? `: ${o.reason}` : ""}`);
 			return { compacted: o.result?.submissionId !== undefined || o.result?.entryId !== undefined };
@@ -800,6 +810,6 @@ if (IDLE_COMPACT) startIdleCompactor({
 	// An owner submission still open (its run may sit in a tool call, invisible to the scheduler) or a triage investigation
 	// in progress holds the compactor back as well.
 	ownerBusy: () => openOwnerSubs.size > 0 || triageBusy,
-}, scheduler, { ...IDLE_COMPACT_DEFAULTS, log: (m) => log(m) });
+}, scheduler, { ...IDLE_COMPACT_DEFAULTS, ...IDLE_COMPACT_SETTINGS, log: (m) => log(m) });
 
 for (const sig of ["SIGTERM", "SIGINT"] as const) process.on(sig, async () => { log(`${sig}: closing`); await harness.close(context); process.exit(0); });

@@ -34,12 +34,16 @@ AGENT_COMPACT_BACKGROUND=12288
 AGENT_COMPACT_KEEP_RECENT=20000
 
 # Optional. Idle compaction (agent/src/compactor.ts; Wave 1 speed plan task 2): 1 = on (the default), 0 = off.
-# When no owner or triage call has been queued or running for 120 s, the agent compacts the owner conversation with the
-# largest context above 12000 tokens that has not been used for 10 minutes, one at a time, in the background slot of the
-# model scheduler, so a compaction no longer lands on an owner question. Triage, incident-* and watch are never
-# compacted this way. A conversation within AGENT_COMPACT_KEEP_RECENT tokens has nothing to cut and is left alone (the
-# agent tries once, then waits until it is used again). Needs up.sh.
+# When no owner or triage call has been queued or running for AGENT_IDLE_COMPACT_IDLE_S seconds (default 300, from 30 to
+# 86400), the agent compacts the owner conversation with the largest context above AGENT_IDLE_COMPACT_THRESHOLD tokens
+# (default 32768) that has not been used for 10 minutes, one at a time, in the background slot of the model scheduler,
+# so a compaction no longer lands on an owner question. Triage, incident-* and watch are never compacted this way. The
+# threshold is never below AGENT_COMPACT_KEEP_RECENT + 4096 (under it a summary has little or nothing to cut): a lower
+# value is raised, and the agent's start-up line says so. A conversation is tried once, then not again until it is used
+# again. Needs up.sh.
 AGENT_IDLE_COMPACT=1
+AGENT_IDLE_COMPACT_THRESHOLD=32768
+AGENT_IDLE_COMPACT_IDLE_S=300
 
 # Optional. The hourly log sweep (agent/src/logsweep.ts), in which this model classifies new kinds of journal
 # message: 0 = findings go to the Watch feed as info only (observe mode, the default); 1 = "act" and critical findings

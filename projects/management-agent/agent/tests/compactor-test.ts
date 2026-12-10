@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createScheduler } from "../src/scheduler.ts";
-import { IDLE_COMPACT_DEFAULTS, contextTokens, createIdleCompactor, idleCompactEnabled, idleCompactLine, isIdleCompactName, pickIdleCandidate, startIdleCompactor, type IdleCandidate } from "../src/compactor.ts";
+import { IDLE_COMPACT_DEFAULTS, contextTokens, createIdleCompactor, idleCompactEnabled, idleCompactLine, isIdleCompactName, pickIdleCandidate, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleCandidate, type IdleListing } from "../src/compactor.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -41,11 +41,37 @@ const conv = (id: string, name: string, contextTokens: number, unusedMin: number
 	({ id, name, contextTokens, lastUsedAt: clock - unusedMin * MIN, ...extra });
 
 // --- defaults and switches ---------------------------------------------------------------------------------------------
-check("defaults: threshold 12,000 tokens, idle 120 s, not used for 10 minutes", IDLE_COMPACT_DEFAULTS.thresholdTokens === 12_000 && IDLE_COMPACT_DEFAULTS.idleMs === 120_000 && IDLE_COMPACT_DEFAULTS.recentMs === 10 * MIN);
+check("defaults (fix round 1): threshold 32,768 tokens, idle 300 s, not used for 10 minutes, wait 10 minutes", IDLE_COMPACT_DEFAULTS.thresholdTokens === 32_768 && IDLE_COMPACT_DEFAULTS.idleMs === 300_000 && IDLE_COMPACT_DEFAULTS.recentMs === 10 * MIN && IDLE_COMPACT_DEFAULTS.waitMs === 10 * MIN);
+{
+	const d = resolveIdleCompact({}, 20_000);
+	check("settings: unset gives the defaults, nothing raised", d.thresholdTokens === 32_768 && d.idleMs === 300_000 && d.raisedFrom === undefined, JSON.stringify(d));
+	const e = resolveIdleCompact({ threshold: "40000", idleS: "600" }, 20_000);
+	check("settings: configured values are used", e.thresholdTokens === 40_000 && e.idleMs === 600_000 && e.raisedFrom === undefined, JSON.stringify(e));
+	const r = resolveIdleCompact({ threshold: "12000" }, 20_000);
+	check("settings: a threshold below keep-recent + 4096 is raised to it and says from what", r.thresholdTokens === 24_096 && r.raisedFrom === 12_000, JSON.stringify(r));
+	check("settings: the floor follows the resolved keep-recent, not a constant", resolveIdleCompact({}, 30_000).thresholdTokens === 34_096 && resolveIdleCompact({ threshold: "24096" }, 20_000).raisedFrom === undefined);
+	check("start line: a raised threshold is named in the start-up line", /above 24096 tokens \(raised from the configured 12000/.test(idleCompactLine(true, { ...r, recentMs: 10 * MIN })), idleCompactLine(true, r));
+	const bad = (raw: { threshold?: string; idleS?: string }) => { try { resolveIdleCompact(raw, 20_000); return false; } catch { return true; } };
+	check("settings: refuses a non-integer threshold or idle period, and an idle period outside 30 s to 1 day", bad({ threshold: "3e4" }) && bad({ threshold: "-1" }) && bad({ idleS: "1.5" }) && bad({ idleS: "29" }) && bad({ idleS: "86401" }) && !bad({ idleS: "30" }) && !bad({ idleS: "86400" }));
+}
+{
+	let threwT = false, msg = "";
+	let resolveLate!: (v: string) => void;
+	const late = new Promise<string>((r) => { resolveLate = r; });
+	try { await withTimeLimit(late, 20, "compaction task 7"); } catch (e: any) { threwT = true; msg = e.message; }
+	check("time limit: a wait past the limit rejects with one line naming what", threwT && /compaction task 7 did not end within .* left running/.test(msg), msg);
+	resolveLate("x");
+	check("time limit: a result within the limit is passed through", (await withTimeLimit(Promise.resolve(5), 1000, "x")) === 5);
+	let unhandled = false; const onU = () => { unhandled = true; }; process.on("unhandledRejection", onU);
+	try { await withTimeLimit(new Promise((_, rej) => setTimeout(() => rej(new Error("late")), 40)), 10, "y"); } catch { /* expected */ }
+	await new Promise((r) => setTimeout(r, 60));
+	process.off("unhandledRejection", onU);
+	check("time limit: the abandoned wait's later failure is not an unhandled rejection", !unhandled);
+}
 check("switch: unset, empty and 1 mean on; 0 means off", idleCompactEnabled(undefined) && idleCompactEnabled("") && idleCompactEnabled("1") && !idleCompactEnabled("0"));
 let threw = false; try { idleCompactEnabled("yes"); } catch { threw = true; }
 check("switch: anything else stops the agent at start", threw);
-check("start line: on, with threshold and idle values", /idle compaction: on.*12000 tokens.*120 s.*10 min/.test(idleCompactLine(true, IDLE_COMPACT_DEFAULTS)), idleCompactLine(true, IDLE_COMPACT_DEFAULTS));
+check("start line: on, with threshold and idle values", /idle compaction: on.*32768 tokens.*300 s.*10 min/.test(idleCompactLine(true, IDLE_COMPACT_DEFAULTS)), idleCompactLine(true, IDLE_COMPACT_DEFAULTS));
 check("start line: off names the switch", /idle compaction: off \(AGENT_IDLE_COMPACT=0\)/.test(idleCompactLine(false, IDLE_COMPACT_DEFAULTS)));
 
 // --- names (R-e): only the owner's conversations ----------------------------------------------------------------------
@@ -152,6 +178,40 @@ check("names: triage, incident-* and the duties' watch conversation never are", 
 	const stop = startIdleCompactor(f.host, s, { ...opts, log: () => undefined });
 	check("start: startIdleCompactor returns a stop function", typeof stop === "function");
 	stop();
+}
+
+// --- fix round 1, I2: the context (the expensive read) only for conversations that pass every other rule ---------------
+{
+	const s = createScheduler({ now, callsLog: join(dir, "c3.jsonl") });
+	clock += 400_000;
+	const reads: string[] = [];
+	const listing: IdleListing[] = [
+		{ id: "1", name: "ops", lastUsedAt: clock - 30 * MIN },
+		{ id: "2", name: "lab-1", lastUsedAt: clock - 2 * MIN },                         // used recently
+		{ id: "3", name: "watch", lastUsedAt: clock - 60 * MIN },                        // not the owner's
+		{ id: "4", name: "triage", lastUsedAt: clock - 60 * MIN },                       // not the owner's
+		{ id: "5", name: "incident-4", lastUsedAt: clock - 60 * MIN },                   // not the owner's
+		{ id: "6", name: "lab-2", lastUsedAt: clock - 60 * MIN, lastCompactedAt: clock - 30 * MIN }, // compacted since last use
+		{ id: "7", name: "lab-3", lastUsedAt: Number.NaN },                              // unknown last use
+	];
+	const calls: string[] = [];
+	let finish!: () => void;
+	const host = {
+		conversations: async () => listing,
+		contextTokens: async (id: string) => { reads.push(id); return 50_000; },
+		compact: (id: string) => { calls.push(id); return new Promise<void>((r) => { finish = r; }); },
+	};
+	const c = createIdleCompactor(host, s, { thresholdTokens: 32_768, idleMs: 300_000, now, log: () => undefined });
+	const t = c.tick(); await settle();
+	check("I2: the context is read only for the conversation that passed every other rule", reads.join() === "1", reads.join());
+	check("I2: a recently used, non-owner, compacted-since-use or unknown-use conversation's context is never read", !["2", "3", "4", "5", "6", "7"].some((id) => reads.includes(id)));
+	check("I2: and that conversation is compacted", calls.join() === "1", calls.join());
+	finish(); await t;
+	await c.tick();
+	check("I2: once attempted, its context is not read again until it is used again", reads.join() === "1", reads.join());
+	const throwing = createIdleCompactor({ ...host, conversations: async () => [{ id: "8", name: "lab-9", lastUsedAt: clock - 30 * MIN }], contextTokens: async () => { throw new Error("store"); } }, s, { thresholdTokens: 32_768, idleMs: 300_000, now, log: () => undefined });
+	let threwC = false; try { await throwing.tick(); } catch { threwC = true; }
+	check("I2: an unreadable context skips that conversation and never throws", !threwC && calls.join() === "1");
 }
 
 rmSync(dir, { recursive: true, force: true });

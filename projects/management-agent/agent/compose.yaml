@@ -32,6 +32,9 @@ services:
       # Idle compaction (model.conf AGENT_IDLE_COMPACT; src/compactor.ts): "1" = the owner's idle conversations are compacted
       # in the background slot (the default), "0" = off.
       IDLE_COMPACT: ${AGENT_IDLE_COMPACT:-1}
+      # Its threshold (tokens; never below keep-recent + 4096) and idle period (seconds, 30 to 86400).
+      IDLE_COMPACT_THRESHOLD: ${AGENT_IDLE_COMPACT_THRESHOLD:-32768}
+      IDLE_COMPACT_IDLE_S: ${AGENT_IDLE_COMPACT_IDLE_S:-300}
       # Log sweep findings: "1" = alerts (notified to triage), "0" = Watch-feed info only (observe mode; model.conf).
       LOGSWEEP_ALERTS: ${AGENT_LOGSWEEP_ALERTS:-0}
       # Windows guests' event-log findings as alerts too (0 = Watch-feed info only, their own observe mode).
