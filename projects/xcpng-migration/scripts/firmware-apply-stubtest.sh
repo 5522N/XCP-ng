@@ -136,13 +136,17 @@ case $cmd in
         esac ;;
       cleanup) print CLEANED ;;
       ctrl-version) [[ -e $S/active ]] && print "VERSION 9.99" || print "VERSION 7.00" ;;
-      bootid) [[ -e $S/rebooted ]] && print "BOOTID 22222222-2222-2222-2222-222222222222" || print "BOOTID 11111111-1111-1111-1111-111111111111" ;;
+      bootid)
+        # "dies": after host-reboot dom0 answers ONCE more with the old id, then never again (ssh fails).
+        if [[ -e $S/dead ]]; then [[ -e $S/answered ]] && exit 255; touch $S/answered; print "BOOTID 11111111-1111-1111-1111-111111111111"
+        elif [[ -e $S/rebooted ]]; then print "BOOTID 22222222-2222-2222-2222-222222222222"
+        else print "BOOTID 11111111-1111-1111-1111-111111111111"; fi ;;
     esac ;;
   "xe vm-param-get uuid="*) u=${${cmd#xe vm-param-get uuid=}%% *}; cat $S/pw/$u ;;
   "xe vm-shutdown uuid="*) u=${cmd#xe vm-shutdown uuid=}; print halted > $S/pw/$u ;;
   "xe vm-start uuid="*) u=${cmd#xe vm-start uuid=}; print running > $S/pw/$u ;;
   "xe vm-list power-state=running"*) l=""; for f in $S/pw/*(N); do [[ $(<$f) == running ]] && l+="${f:t},"; done; print -r -- "${l%,}" ;;
-  *host-reboot*) [[ -e $S/noreboot ]] && exit 1; touch $S/rebooted; [[ $(<$S/rc) == 1 ]] && touch $S/active; print running > $S/pw/$FWT_XO ;;
+  *host-reboot*) [[ -e $S/noreboot ]] && exit 1; [[ -e $S/dies ]] && { touch $S/dead; exit 0; }; touch $S/rebooted; [[ $(<$S/rc) == 1 ]] && touch $S/active; print running > $S/pw/$FWT_XO ;;
   *host-enable*) : ;;
   "azcmagent show"*) print "Agent Status   : Connected" ;;
   powershell*) cat > /dev/null; print "Connected" ;;
@@ -173,7 +177,12 @@ $XO xo" > $S/vms
   local f; for f in "$@"; do [[ $f == rc=* ]] && print -r -- ${f#rc=} > $S/rc || touch $S/$f; done
   print '{"enabled": true}' > $t/home/.local/share/vmh000-xcpng/autopilot.json
   out=$(env -u FWAPPLY_DRYRUN -u FW_CATALOGUE -u FW_FINGERPRINTS -u FW_CACHE HOME=$t/home PATH=$B:$PATH FWT_STATE=$S FWT_XO=$XO \
-        zsh $X/scripts/firmware-apply.sh $k ${${k:#test-ilo*}:+$HS}${${(M)k:#test-ilo*}:+$IS} 2>&1); rc=$?
+        zsh -c '
+          # as the broker: the lock (kind maintenance, holder broker-plan:…) records THIS wrapper pid, and the job is a
+          # child of the wrapper (not its last command, so not exec'"'"'d)
+          L=~/.local/share/vmh000-xcpng/ops.lock; rm -rf $L; mkdir -p $L
+          print -r -- "{\"holder\":\"broker-plan:p-stubtest0001\",\"op\":\"x\",\"pid\":$$,\"since\":\"2026-12-10T00:00:00Z\",\"kind\":\"maintenance\"}" > $L/owner.json
+          zsh "$@" 2>&1; r=$?; exit $r' job $X/scripts/firmware-apply.sh $k ${${k:#test-ilo*}:+$HS}${${(M)k:#test-ilo*}:+$IS} 2>&1); rc=$?
   local -a lines=("${(@f)out}"); last=$lines[-1]
   calls=$(<$S/calls)
 }
@@ -226,6 +235,14 @@ run_scn test-h240-9.99 rc=0
 run_scn test-h240-9.99 rc=1 noreboot
 [[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 reboot: "* ]] && has "host-enable" && has "xe vm-start uuid=$GA" &&
   ok "reboot never happened: host enabled again, guests back, FAILED reboot" || bad "no reboot: rc $rc last '$last'"
+
+# H2. dom0 answers once more with its OLD boot id after host-reboot, then never again: the host went down and did not
+# come back. dom0-timeout with the emergency push; NOT read as "never rebooted": no host-enable, no guest started.
+run_scn test-h240-9.99 rc=1 dies
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 dom0-timeout: "* ]] && ok "host down after the reboot: FIRMWARE_FAILED dom0-timeout" || bad "dies: rc $rc last '$last'"
+[[ $out == *$'\n'"PUSH! Firmware h240: host did not come back after the reboot; check the iLO"* ]] && ok "host down: emergency push 'check the iLO'" || bad "dies: no PUSH! check the iLO"
+! has "host-enable" && ! has "xe vm-start" && ok "host down: no host-enable and no guest start against a dead host" || bad "dies: touched the dead host"
+ap_restored && ok "host down: autopilot restored" || bad "dies: autopilot not restored"
 
 # I. iLO: happy path; account per read; the fetched bytes are the image
 run_scn test-ilo-9.99

@@ -46,11 +46,21 @@ run_dry() {
   local -a lines=("${(@f)out}"); last=$lines[-1]   # an array: a one-line value would otherwise index characters
 }
 
-# 1. shipped (empty) catalogue: one-line refusal
-out=$(FWAPPLY_DRYRUN=1 FW_CACHE=$t/cache zsh $S ilo4-2.82 $SHA 2>&1); rc=$?
+# 1. a key the catalogue does not hold: one-line refusal (an empty fixture catalogue, so the shipped one does not matter)
+print -r -- '{"entries":{}}' > $t/cat-empty.json
+out=$(FWAPPLY_DRYRUN=1 FW_CATALOGUE=$t/cat-empty.json FW_FINGERPRINTS=$t/fpr.txt FW_CACHE=$t/cache zsh $S ilo4-2.82 $SHA 2>&1); rc=$?
 lines=("${(@f)out}")
-[[ $rc == 1 && $out == "FIRMWARE_FAILED ilo4-2.82 catalogue: no catalogue entry for this key"* && ${#lines} == 1 ]] &&
-  ok "empty catalogue: refused in one line ($out)" || bad "empty catalogue: rc $rc, output: $out"
+[[ $rc == 1 && $out == "FIRMWARE_FAILED ilo4-2.82 catalogue: no catalogue entry for this key (known: none)" && ${#lines} == 1 ]] &&
+  ok "key not in the catalogue: refused in one line ($out)" || bad "key not in the catalogue: rc $rc, output: $out"
+
+# 1b. the SHIPPED catalogue and key list validate in the script's own reader: every entry, with a deliberately wrong
+# approved SHA-256, gets as far as R5 ("changed"), which comes only after the entry passed validation. Nothing is downloaded.
+shipped=(${(f)"$(/usr/bin/python3 -I -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["entries"]))' $P/firmware-catalogue.json)"})
+for k in $shipped; do
+  out=$(FWAPPLY_DRYRUN=1 FW_CACHE=$t/cache zsh $S $k $WRONG 2>&1); rc=$?
+  [[ $rc == 1 && $out == "FIRMWARE_FAILED $k changed: "* ]] && ok "shipped catalogue entry $k validates (reaches the R5 check)" || bad "shipped entry $k: rc $rc, output: $out"
+done
+(( ${#shipped} )) || ok "shipped catalogue holds no entries (nothing to validate)"
 
 # 2. wrong hash in the catalogue entry for the local package: refused at the hash step
 cat_file $t/cat-wrong.json test-ilo-9.99 ilo-uri $WRONG
@@ -94,6 +104,43 @@ out=$(FWAPPLY_DRYRUN=1 zsh $S 'bad key!' $SHA 2>&1); rc=$?
 [[ $rc == 1 && $out == "FIRMWARE_FAILED "*" args: "* ]] && ok "malformed key refused" || bad "malformed key: $out"
 out=$(FWAPPLY_DRYRUN=1 zsh $S test-ilo-9.99 2>&1); rc=$?
 [[ $rc == 1 && $out == "FIRMWARE_FAILED test-ilo-9.99 args: "* ]] && ok "missing SHA-256 argument refused" || bad "missing sha: $out"
+
+# 9. a live run refuses unless the broker started it (ops lock kind maintenance, holder broker-plan:…, pid = this
+# script's parent, the broker's zsh -c wrapper), and FWAPPLY_DRYRUN takes only "1". HOME is a temporary folder, so the
+# real lock is never read or written. live <lock json or ""> : run the script live from a wrapper like the broker's
+# (zsh -c, the script NOT the last command, so it is a child of the wrapper, not exec'd); @PID@ = the wrapper's pid.
+mkdir -p $t/home/.local/share/vmh000-xcpng
+# A copy of the script tree, so a live run that gets past the lock check writes its LOG.md record into the copy, never
+# into this checkout's LOG.md (site.conf, catalogue and key list are copied as they are).
+LT=$t/tree/xcpng-migration
+mkdir -p $LT/scripts
+command cp -f $S $here/site.sh $here/log-append.py $LT/scripts/
+command cp -f $P/site.conf $P/firmware-catalogue.json $LT/
+command cp -R $P/firmware-keys $LT/
+print -r -- "# test LOG" > $LT/LOG.md
+live() {
+  local L=$t/home/.local/share/vmh000-xcpng/ops.lock
+  command rm -rf -- $L
+  out=$(env -u FWAPPLY_DRYRUN HOME=$t/home FWT_LOCK=$1 FWT_LOCKDIR=$L zsh -c '
+    if [[ -n $FWT_LOCK ]]; then mkdir -p $FWT_LOCKDIR; print -r -- ${FWT_LOCK//@PID@/$$} > $FWT_LOCKDIR/owner.json; fi
+    zsh "$@" 2>&1; r=$?; exit $r' job $LT/scripts/firmware-apply.sh ilo4-2.82 $WRONG); rc=$?
+  local -a lines=("${(@f)out}"); last=$lines[-1]
+}
+live ""
+[[ $rc == 1 && $last == "FIRMWARE_FAILED ilo4-2.82 lock: "* ]] && ok "live run without the ops lock: refused ($last)" || bad "no lock: rc $rc, last: $last"
+live '{"holder":"broker-plan:p-abcdefghij","op":"x","pid":@PID@,"since":"2026-12-10T00:00:00Z"}'
+[[ $rc == 1 && $last == "FIRMWARE_FAILED ilo4-2.82 lock: "* ]] && ok "live run under a lock that is not kind maintenance: refused" || bad "wrong kind: rc $rc, last: $last"
+live '{"holder":"broker-plan:p-abcdefghij","op":"x","pid":1,"since":"2026-12-10T00:00:00Z","kind":"maintenance"}'
+[[ $rc == 1 && $last == "FIRMWARE_FAILED ilo4-2.82 lock: "* ]] && ok "live run under a maintenance lock held by another pid: refused" || bad "wrong pid: rc $rc, last: $last"
+live '{"holder":"owner-hand-work","op":"x","pid":@PID@,"since":"2026-12-10T00:00:00Z","kind":"maintenance"}'
+[[ $rc == 1 && $last == "FIRMWARE_FAILED ilo4-2.82 lock: "* ]] && ok "live run under a maintenance lock not held by a broker plan: refused" || bad "wrong holder: rc $rc, last: $last"
+live '{"holder":"broker-plan:p-abcdefghij","op":"x","pid":@PID@,"since":"2026-12-10T00:00:00Z","kind":"maintenance"}'
+[[ $rc == 1 && $last == "FIRMWARE_FAILED ilo4-2.82 changed: "* ]] && ok "live run under the broker's own maintenance lock: passes the lock check (stops at R5 here)" || bad "right lock: rc $rc, last: $last"
+for v in true yes 0 2 " 1"; do
+  out=$(env FWAPPLY_DRYRUN=$v HOME=$t/home zsh $S ilo4-2.82 $WRONG 2>&1); rc=$?
+  lines=("${(@f)out}")
+  [[ $rc == 1 && $out == "FIRMWARE_FAILED ilo4-2.82 args: FWAPPLY_DRYRUN"* && ${#lines} == 1 ]] && ok "FWAPPLY_DRYRUN='$v': refused in one line, nothing run" || bad "FWAPPLY_DRYRUN='$v': rc $rc, out: $out"
+done
 
 # ---- fw-serve-once.py ----
 print -r -- "payload $(date +%s) for the one-shot server" > $t/file.bin

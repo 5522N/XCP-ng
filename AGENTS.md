@@ -82,6 +82,8 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
   checked). The NIC is never handled (it carries the management bond). Adding an entry is a reviewed commit: download from
   HPE's SDR, `rpm -K` against a key whose fingerprint is in `firmware-keys/fingerprints.txt` (cross-checked at a second
   origin), record SHA-256, size and `signature_checked`. The broker's check (`GET /v1/firmware`, daily) only reports.
+  Never run `firmware-apply.sh` live by hand: only `FWAPPLY_DRYRUN=1` (exactly 1) runs it outside the broker, and a live
+  run refuses unless the ops lock is the broker plan's maintenance lock held by its own parent process.
 - Never touch the host's management network, the Xen Orchestra VM's network, or the SD card's storage repository.
 - Test the effect itself (a new boot id, the probe port, the guest's own journal), not an API's reply.
 
@@ -100,7 +102,7 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
 | `iso-catalogue.json`, `broker/isocatalogue.ts`, `scripts/iso-*.sh` | the broker self-test (it validates the catalogue); `zsh scripts/iso-image.sh <key>` verifies an entry's ISO without touching the host |
 | `broker/hardware*.ts`, `hw-rules.ts`, `ilo.ts`, `push.ts`, `host/hw-read.sh` (hardware monitor) | the broker self-test; `scripts/hardware-ctl.sh` and `scripts/ilo-monitor-account.sh`: `zsh -n` plus a stub run (`HARDWARE_STATE_DIR`, `BROKER_URL`, `BROKER_TOKEN` overrides for hardware-ctl.sh; `ILO_REDFISH_CMD` stub command for ilo-monitor-account.sh; never against the live broker or iLO) |
 | `firmware-catalogue.json`, `firmware-keys/`, `broker/firmware*.ts` | the broker self-test (validates the catalogue, the check and the `host_firmware` gate) |
-| `scripts/firmware-apply.sh`, `fw-serve-once.py`, `host/fw-dom0.sh` | `zsh projects/xcpng-migration/scripts/firmware-apply-test.sh`, `firmware-apply-stubtest.sh`; `FWAPPLY_DRYRUN=1 zsh scripts/firmware-apply.sh <key> <sha256>` verifies a package and touches nothing; `fw-dom0-sbxtest.sh <sandbox>` drives fw-dom0.sh in an `sbx` sandbox |
+| `scripts/firmware-apply.sh`, `fw-serve-once.py`, `host/fw-dom0.sh` | `zsh projects/xcpng-migration/scripts/firmware-apply-test.sh`, `firmware-apply-stubtest.sh`; `FWAPPLY_DRYRUN=1 zsh scripts/firmware-apply.sh <key> <sha256>` verifies a package and touches nothing (dry runs only: a live run refuses unless the broker started it for an approved `host_firmware` plan); `fw-dom0-sbxtest.sh <sandbox>` drives fw-dom0.sh in an `sbx` sandbox |
 | `scripts/agw-rules.bash` (gateway rules, jump keys) | `bash projects/xcpng-migration/scripts/agw-rules-test.sh` |
 | zsh, bash, TypeScript | parse every touched file with the real parser (`zsh -n`, `bash -n`, `module.stripTypeScriptTypes`); `node --check` does not parse TypeScript |
 

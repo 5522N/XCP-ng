@@ -45,6 +45,14 @@ export function firmwareCatalogueSelftest(check: Check, tmpDir: string): void {
 	const missed = bad.filter(([, v]) => probs(v).length === 0).map(([n]) => n);
 	check("firmware catalogue: invalid entries are refused (NIC, hash, method, pairing, signature date, signer, paths, image, match, size)", missed.length === 0, missed.join(", "));
 	check("firmware catalogue: a malformed key is refused", !FW_KEY_RE.test("../x") && !FW_KEY_RE.test("Ilo4") && probs(good, "../x").length > 0 && probs(good, "Ilo4").length > 0);
+	// A version the check's parser cannot read for its component would make every plan refuse "cannot be compared": caught
+	// when the catalogue is validated instead (final review, minor 5).
+	check("firmware catalogue: a version the parser cannot read for its component is refused (h240 7.20a)",
+		fwEntryProblems("h240-7.20a", { ...good, component: "h240", method: "dom0-rpm", reboot: "host", image: undefined, match: { ssacli: true }, version: "7.20a" }, known).some((x) => /version/.test(x)));
+	check("firmware catalogue: readable versions pass (ilo4 2.82, h240 7.00, system-rom v2.80)",
+		fwEntryProblems("ilo4-2.82", { ...good, version: "2.82" }, known).length === 0
+		&& fwEntryProblems("h240-7.00", { ...good, component: "h240", method: "dom0-rpm", reboot: "host", image: undefined, match: { ssacli: true }, version: "7.00" }, known).length === 0
+		&& fwEntryProblems("rom-2.80", { ...good, component: "system-rom", method: "dom0-rpm", reboot: "host", image: undefined, match: { redfish_id: "SystemRomActive" }, version: "v2.80" }, known).length === 0);
 	check("firmware catalogue: the signer is matched case-insensitively", fwEntryProblems("ilo4-2.99", { ...good, signer: FPR.toLowerCase() }, known).length === 0);
 
 	// Loader: temp files only. The fingerprints file takes comments and either case.

@@ -175,7 +175,8 @@ export function compactFirmware(f: any): any {
 	const l = f.latest && typeof f.latest === "object" ? f.latest : null;
 	return { latest: l ? { at: fwText(l.at), components: (Array.isArray(l.components) ? l.components : []).slice(0, 10).map((c: any) => ({
 		component: fwText(c?.component), running: fwText(c?.running), published: fwText(c?.published), catalogue_key: fwText(c?.catalogue_key), state: fwText(c?.state) })) } : null,
-		schedule: f.schedule && typeof f.schedule === "object" ? Object.fromEntries(Object.entries(f.schedule).slice(0, 6).map(([k, v]) => [fwText(k, 30), typeof v === "number" || typeof v === "boolean" ? v : fwText(v)])) : null,
+		// The broker serves a string (FW_SCHEDULE); an object form is kept for older brokers.
+		schedule: typeof f.schedule === "string" ? fwText(f.schedule, 80) : f.schedule && typeof f.schedule === "object" ? Object.fromEntries(Object.entries(f.schedule).slice(0, 6).map(([k, v]) => [fwText(k, 30), typeof v === "number" || typeof v === "boolean" ? v : fwText(v)])) : null,
 		...(typeof f.refresh_refused === "string" ? { refresh_refused: fwText(f.refresh_refused, 120) } : {}) };
 }
 export function compactFirmwareCatalogue(c: any): any {

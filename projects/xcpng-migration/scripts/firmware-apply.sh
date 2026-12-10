@@ -59,6 +59,9 @@
 # the target), autopilot, pin, ilo-post, not-fetched, ilo-timeout, ilo-version, monitor-read, xo, guests-state,
 # prepare, guest-halt, running-vm, install, nothing-applied, reboot, dom0-timeout, version, health, addresses, arc,
 # stopped (TERM/HUP/INT), aborted (unexpected exit). Codes after the flash say "firmware applied" in their detail.
+# After dom0-timeout the job exits and the broker releases the maintenance lock; the hardware monitor's hung-host clock
+# (A2) starts only then. If the hung scope is in "act" and dom0 stays silent, A2 may send an NMI and then a ForceRestart
+# about 15 min later (probably the wanted recovery; the owner should know it can follow a failed flash; final review, minor 7).
 # Arc ruling (controller, 2026-12-10): an Arc guest not Connected after 10 min fails the plan ("arc") even though the
 # firmware IS applied; the detail says so. An Arc failure is named alone only when it is the only failure.
 #
@@ -224,8 +227,41 @@ ver_same() {
 }
 
 # ================= 1. arguments and the catalogue entry =================
-[[ $key =~ '^[a-z0-9][a-z0-9.-]{1,40}$' ]] || fail args "the catalogue key is missing or malformed"
-[[ $want_sha =~ '^[0-9a-f]{64}$' ]] || fail args "the approved SHA-256 (second argument) is missing or malformed"
+# refuse <code> <detail>: the final line and nothing else (no record, no push, no autopilot change), for refusals that
+# come before anything is read or changed: a hand run, a bad argument, a dry-run switch that is not exactly "1".
+refuse() { final_done=1; local d=${2//[[:cntrl:]]/ }; print -r -- "FIRMWARE_FAILED ${key_safe} $1: ${d[1,300]}"; exit 1; }
+# Only the exact value 1 means a dry run; any OTHER non-empty value is refused, never taken as a live run ("true", "yes"
+# and " 1" were all live flashes before this check).
+[[ -z ${FWAPPLY_DRYRUN-} || $FWAPPLY_DRYRUN == 1 ]] || refuse args "FWAPPLY_DRYRUN must be exactly 1 (a dry run) or unset; nothing was run"
+[[ $key =~ '^[a-z0-9][a-z0-9.-]{1,40}$' ]] || refuse args "the catalogue key is missing or malformed"
+[[ $want_sha =~ '^[0-9a-f]{64}$' ]] || refuse args "the approved SHA-256 (second argument) is missing or malformed"
+
+# A LIVE run happens only as the broker's job for an approved host_firmware plan (owner's Touch ID). Proof: the ops lock
+# record (~/.local/share/vmh000-xcpng/ops.lock/owner.json; the broker and with-ops-lock.sh use that path, HOME being the
+# only override) is a broker plan's ("holder" broker-plan:…), of kind "maintenance", and its pid is THIS script's
+# parent: plans.ts startJob runs `zsh -c '…; zsh <script> …; …'` and lockSetPid records that wrapper's pid (the script
+# is not the wrapper's last command, so it is a child, never exec'd). lockSetPid runs just after the spawn, so the
+# record may still carry the broker's own pid for a moment: it is read again for up to 5 s. A hand run, from any session,
+# is refused here before anything is read, downloaded or changed; a dry run (FWAPPLY_DRYRUN=1) needs no lock.
+if (( ! DRY )); then
+  lock_ok=0 lock_why="no ops lock record"
+  t_lock=$SECONDS
+  while (( SECONDS - t_lock < 5 )); do
+    lock_why=$(/usr/bin/python3 -I -c 'import json,sys
+try:
+    r = json.load(open(sys.argv[1]))
+except Exception:
+    print("no readable ops lock record"); sys.exit()
+pid = r.get("pid")
+if not str(r.get("holder", "")).startswith("broker-plan:"): print("the ops lock is not held by a broker plan")
+elif r.get("kind") != "maintenance": print("the ops lock is not a maintenance lock")
+elif type(pid) is not int or str(pid) != sys.argv[2]: print("the ops lock belongs to another process")
+else: print("ok")' ~/.local/share/vmh000-xcpng/ops.lock/owner.json $PPID 2>/dev/null)
+    [[ $lock_why == ok ]] && { lock_ok=1; break; }
+    sleep 0.5
+  done
+  (( lock_ok )) || refuse lock "${lock_why:-ops lock unreadable}: a live firmware update runs only as the broker's job of an owner-approved host_firmware plan (use FWAPPLY_DRYRUN=1 for a dry run); nothing was changed"
+fi
 source $here/site.sh >/dev/null 2>&1 || fail args "site.conf could not be read (scripts/site.sh)"
 CAT=$P/firmware-catalogue.json FPR=$P/firmware-keys/fingerprints.txt CACHE=$HOME/.local/share/vmh000-xcpng/firmware
 # The test overrides count in a dry run ONLY: a live run always reads the reviewed catalogue and key list beside this
@@ -718,19 +754,24 @@ dom0_rpm() {
     dom0 120 'h=$(xe host-list --minimal) && xe host-disable uuid=$h && xe host-reboot uuid=$h' >/dev/null 2>&1
     say "host-reboot sent (ssh exit $?); waiting for a new dom0 boot id (at most ${T_DOM0_BACK} s)"
     t0=$SECONDS
-    local boot1="" seen=""
+    # Progress is read from the boot id alone, over the FULL limit: a NEW id = rebooted and back. "Never rebooted" is
+    # concluded only when dom0 answered with the OLD id on every read of the window, the last one included, and was never
+    # silent: a single silent read (dom0 going down) means the host is rebooting, and if no new id appears by the
+    # deadline the job ends dom0-timeout without touching the host or the guests (a host that went down and stayed down
+    # must not be "re-enabled" or have guests started against it; final review, Important 2).
+    local boot1="" went_away=0 last_read=""
     sleep 60
     while (( SECONDS - t0 < T_DOM0_BACK )); do
       o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID ')
       boot1=${o#BOOTID }
-      [[ $boot1 =~ '^[0-9a-f-]{36}$' ]] && seen=$boot1
-      [[ $boot1 =~ '^[0-9a-f-]{36}$' && $boot1 != $boot0 ]] && break
+      if [[ $boot1 =~ '^[0-9a-f-]{36}$' ]]; then last_read=$boot1; else last_read=""; went_away=1; fi
+      [[ -n $last_read && $last_read != $boot0 ]] && break
       boot1=""
       sleep 15
     done
-    if [[ -z $boot1 && $seen == $boot0 ]]; then
-      # dom0 still answers with the OLD boot id: the reboot never happened (host-disable or host-reboot refused). Enable
-      # the host again and bring the guests back; the flashed firmware activates at the next reboot.
+    if [[ -z $boot1 ]] && (( ! went_away )) && [[ $last_read == $boot0 ]]; then
+      # dom0 answered with the OLD boot id throughout: the reboot never happened (host-disable or host-reboot refused).
+      # Enable the host again and bring the guests back; the flashed firmware activates at the next reboot.
       rebooting=0
       say "dom0 never rebooted (same boot id after ${T_DOM0_BACK} s): enabling the host again"
       dom0 $T_CALL 'h=$(xe host-list --minimal) && xe host-enable uuid=$h' >/dev/null 2>&1 || say "WARNING xe host-enable failed"

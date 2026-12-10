@@ -393,10 +393,11 @@ cooling (fans fitted, the BIOS setting in force, firmware level) are in "Site fa
   `projects/xcpng-migration/firmware-catalogue.json`: the card waits for the owner's Touch ID, and approval starts
   `scripts/firmware-apply.sh <key> <sha256>` at once under a maintenance ops lock. iLO (`ilo-uri`): the iLO fetches the
   image from a one-shot server on `SITE_MAC_LAN` and restarts itself; guests keep running. H240/ROM (`dom0-rpm`): the
-  procedure above, scripted (guests down, flash, reboot only on rc 0/1, health, guests up, Arc). The NIC is never
+  procedure above, scripted (guests down, flash, reboot only on rc 1 (rc 0 = done without a reboot; 2 and above = failed, no reboot), health, guests up, Arc). The NIC is never
   flashed. A new version is reported at once but installable only after Claude Code adds a catalogue entry: download,
   `rpm -K` on dom0 (key in `firmware-keys/fingerprints.txt`, cross-checked at a second origin), pin SHA-256 and size,
-  then dry-run `FWAPPLY_DRYRUN=1 zsh $P/scripts/firmware-apply.sh <key> <sha256>`. Gen9 System ROMs are not public:
+  then dry-run `FWAPPLY_DRYRUN=1 zsh $P/scripts/firmware-apply.sh <key> <sha256>` (the ONLY way to run it by hand: a
+  live run refuses unless the broker started it under its maintenance lock for an approved plan). Gen9 System ROMs are not public:
   the owner downloads one and drops it in `~/.local/share/vmh000-xcpng/firmware/` (folder `owner-supplied`).
 - **Clean host reboot** (owner's OK): clean-shut the guests through XO, then from dom0
   `xe vm-shutdown vm=xo && xe host-disable && xe host-reboot`; XO answers again about 6-7 minutes later. Start the

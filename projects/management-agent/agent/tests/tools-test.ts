@@ -573,6 +573,10 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/firmware") ? { status: 200, body: { latest: null, schedule: { every_h: 24 } } } : { status: 404, body: {} });
 	const none: any = JSON.parse((await fs.execute({}, { conversationId: 5 })).output[0].text);
 	check("p13: firmware_status with no check yet says so (latest null)", none.latest === null);
+	// The broker serves schedule as a STRING (FW_SCHEDULE): it must reach the model, not turn into null (final review, minor 2).
+	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/firmware") ? { status: 200, body: { latest: null, schedule: "every 24 h, first 10 min after start" + "\u0007".repeat(2) + "x".repeat(300) } } : { status: 404, body: {} });
+	const sched: any = JSON.parse((await fs.execute({}, { conversationId: 5 })).output[0].text);
+	check("p13: firmware_status keeps the broker's schedule string (clipped, control characters removed)", typeof sched.schedule === "string" && sched.schedule.startsWith("every 24 h, first 10 min after start") && sched.schedule.length <= 80 && !/\u0007/.test(sched.schedule), JSON.stringify(sched.schedule));
 	const fc = sk.find((t: any) => t.name === "firmware_catalogue");
 	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/firmware-catalogue") ? { status: 200, body: { firmware: [{ key: "ilo4-2.80", component: "ilo4", version: "2.80", method: "ilo-uri", reboot: "none", description: "iLO 4 firmware", file: "ilo4_280.bin", sha256: "a".repeat(64) }] } } : { status: 404, body: {} });
 	const cat = (await fc.execute({}, { conversationId: 5 })).output[0].text;

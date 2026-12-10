@@ -30,6 +30,14 @@ export const FW_REFRESH_MIN_MS = 10 * 60_000;
 export const FW_CTRL_MAX_AGE_MS = 15 * 60_000;
 export const FW_SCHEDULE = "every 24 h, first 10 min after start";
 
+/** GET /v1/firmware's answer. `refresh` = ?refresh=1; `off` = FIRMWARE_OFF=1, which holds for the manual refresh too: no
+ *  check runs (it would fetch HPE's listings and read the iLO) and refresh_refused says why (final review, minor 1). */
+export async function firmwareView(fw: { latest(): FwResult | null; refresh(): Promise<{ refused?: string }> } | null, refresh: boolean, off: boolean) {
+	let refused: string | undefined;
+	if (refresh) refused = off ? "firmware check is off" : !fw ? "the firmware check is not running" : (await fw.refresh()).refused;
+	return { latest: fw?.latest() ?? null, schedule: FW_SCHEDULE, ...(refused ? { refresh_refused: refused } : {}) };
+}
+
 export type FwComponentName = "ilo4" | "h240" | "system-rom";
 export const FW_COMPONENTS: readonly FwComponentName[] = ["ilo4", "h240", "system-rom"];
 export type FwState = "current" | "update-catalogued" | "update-not-catalogued" | "not-published" | "unknown";

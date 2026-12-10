@@ -22,6 +22,8 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+// firmware.ts imports only a TYPE from this module, so this runtime import makes no cycle.
+import { fwVersionParts } from "./firmware.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const FW_CATALOGUE_FILE = join(HERE, "../../xcpng-migration/firmware-catalogue.json");
@@ -65,6 +67,10 @@ export function fwEntryProblems(key: string, e: any, known?: ReadonlySet<string>
 	if (typeof e.component !== "string" || !COMPONENTS.has(e.component)) p.push(`component: one of ${[...COMPONENTS].join(", ")}`);
 	if (typeof e.description !== "string" || !e.description || e.description.length > 200 || /[\u0000-\u001f]/.test(e.description)) p.push("description: 1-200 printable characters");
 	if (typeof e.version !== "string" || !VERSION_RE.test(e.version)) p.push("version: plain text, up to 30 characters");
+	// The check compares versions with fwVersionParts: one it cannot read would make every plan for this entry refuse
+	// "cannot be compared", so it is refused here, when the entry is added (final review, minor 5).
+	else if (typeof e.component === "string" && COMPONENTS.has(e.component) && fwVersionParts(e.version, e.component) === null)
+		p.push(`version: not a version the firmware check can compare for ${e.component}`);
 	const m = e.match;
 	if (typeof m !== "object" || m === null || Array.isArray(m)) p.push("match: an object");
 	else {
@@ -108,9 +114,11 @@ function loadFingerprints(file: string): Set<string> {
 	return out;
 }
 
-/** Read and validate the catalogue. `file` defaults to env FW_CATALOGUE, else the tracked file. Throws, naming every
- * problem, when any entry is invalid or a file cannot be read (fail closed). */
-export function loadFirmwareCatalogue(file: string = process.env.FW_CATALOGUE || FW_CATALOGUE_FILE,
+/** Read and validate the catalogue. `file` defaults to the tracked file (no environment override: a variable leaking into
+ * the broker must not resolve plans from another file; the self-test passes its fixtures as arguments, and
+ * firmware-apply.sh honours FW_CATALOGUE in dry runs only). Throws, naming every problem, when any entry is invalid or a
+ * file cannot be read (fail closed). */
+export function loadFirmwareCatalogue(file: string = FW_CATALOGUE_FILE,
 	fingerprintsFile: string = FW_FINGERPRINTS_FILE): Record<string, FwEntry> {
 	const raw = JSON.parse(readFileSync(file, "utf8"));
 	if (typeof raw !== "object" || raw === null || Array.isArray(raw) || typeof raw.entries !== "object" || raw.entries === null || Array.isArray(raw.entries))

@@ -4,7 +4,7 @@
 import { mkdirSync, readFileSync, existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createFirmware, fwLess, fwVersionParts, newestPublished, parseSdrListing } from "./firmware.ts";
+import { createFirmware, firmwareView, fwLess, fwVersionParts, newestPublished, parseSdrListing } from "./firmware.ts";
 import type { FwEntry } from "./firmwarecatalogue.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
@@ -94,4 +94,16 @@ export async function firmwareSelftest(check: Check, tmpDir: string): Promise<vo
 	T += 11 * 60_000;
 	const c = await fw7.refresh();
 	check("firmware: ?refresh runs at most once per 10 minutes", a.refused === undefined && typeof b.refused === "string" && c.refused === undefined, J([a, b, c]));
+
+	// GET /v1/firmware (final review, minor 1): with FIRMWARE_OFF=1 a ?refresh=1 runs NO check (the off switch holds for the
+	// manual refresh too) and says so; with the switch on, it runs one; without ?refresh nothing runs either way.
+	let runs = 0;
+	const stub = { latest: () => null, refresh: async () => { runs++; return {}; } };
+	const off = await firmwareView(stub, true, true), offPlain = await firmwareView(stub, false, true);
+	const runsOff = runs;
+	const on = await firmwareView(stub, true, false);
+	const none = await firmwareView(null, true, false);
+	check("firmware: ?refresh=1 with FIRMWARE_OFF=1 runs no check and answers refresh_refused 'firmware check is off'",
+		runsOff === 0 && off.refresh_refused === "firmware check is off" && offPlain.refresh_refused === undefined && runs === 1 && on.refresh_refused === undefined
+		&& none.refresh_refused === "the firmware check is not running" && typeof off.schedule === "string", J({ runs, off, offPlain, on, none }));
 }

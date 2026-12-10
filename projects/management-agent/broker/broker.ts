@@ -58,7 +58,7 @@ import { inventorySelftest } from "./inventory-selftest.ts";
 import { sbxProfilesSelftest } from "./sbxprofiles-selftest.ts";
 import { isoCatalogueSelftest } from "./isocatalogue-selftest.ts";
 import { firmwareCatalogueSelftest } from "./firmwarecatalogue-selftest.ts";
-import { createFirmware, FW_SCHEDULE } from "./firmware.ts";
+import { createFirmware, firmwareView } from "./firmware.ts";
 import { firmwareSelftest } from "./firmware-selftest.ts";
 
 // The host project is the sibling folder of management-agent (projects/xcpng-migration), found from this file's own
@@ -1735,11 +1735,8 @@ const ROUTES: [RegExp, Route][] = [
 	// Phase 9: the VM inventory (all VMs with a summary, or one), and one VM's recent plans and LOG.md entries.
 	[/^\/v1\/inventory$/, async () => withXoUpdates(await INV().status())],
 	// Phase 13: the latest firmware check. ?refresh=1 runs one now, at most once per 10 minutes (else refresh_refused says why).
-	[/^\/v1\/firmware$/, async (q) => {
-		let refused: string | undefined;
-		if (q.get("refresh") === "1") { if (!firmware) refused = "the firmware check is not running"; else refused = (await firmware.refresh()).refused; }
-		return { latest: firmware?.latest() ?? null, schedule: FW_SCHEDULE, ...(refused ? { refresh_refused: refused } : {}) };
-	}],
+	// FIRMWARE_OFF=1 refuses the manual refresh too (firmwareView).
+	[/^\/v1\/firmware$/, (q) => firmwareView(firmware, q.get("refresh") === "1", process.env.FIRMWARE_OFF === "1")],
 	// Housekeeping: the latest "is XO / Node behind" check on the xo VM (null before the first, 5 min after start).
 	[/^\/v1\/xo-updates$/, () => ({ latest: xoUpdates?.latest() ?? null, schedule: "every 6 h, first 5 min after start" })],
 	// The installer ISOs vm_build_iso may use (iso-catalogue.json, isocatalogue.ts): key, description, minimum size. The
