@@ -1,0 +1,299 @@
+// scheduler.ts: one slot in front of the agent's local model (Wave 1 speed plan, task 1; roadmap 1.6).
+//
+// Why: the agent's Ollama runner serves one request at a time. Without this, an owner question queued inside Ollama behind
+// whatever arrived first (a 100-plus-second triage call, a log sweep batch, a compaction summary): the 2026-12-10
+// re-measurement found about 70 s of every owner call's time was waiting, not computing. Here the agent keeps the queue
+// itself, so it can choose the order: the OWNER first, then TRIAGE, then BACKGROUND work; first come, first served
+// within a class. A running call is never interrupted: an owner question waits for at most the one call in progress
+// (plus earlier owner calls), never for queued triage or background work. Triage and background may wait without limit.
+//
+// Two ways in:
+//   - wrapStreams(inner, classOf): wraps pi-ai's ProviderStreams (the OpenAI-completions API object) so every
+//     conversation's model call, compaction summaries included, takes the slot. It returns the caller's stream at once
+//     (pi-ai's lazyStream) and starts the inner stream only when the slot is granted; the slot is held until the inner
+//     stream's done or error event (or its end, or a throw), then passed on.
+//   - run(cls, fn): for direct HTTP calls to Ollama (the log sweep's judge and unload): fn starts when the slot is granted
+//     and the slot is held until its promise settles. fn must create its own time limit INSIDE itself, so queue time
+//     does not count against it.
+//
+// Metrics: one CallRecord per call (queue wait, run time, token usage from the final message), the last 2,000 kept in
+// memory and appended to a JSON-lines file (AGENT_CALLS_LOG, default /data/model-calls.jsonl; moved to .1 past 5 MB).
+// A write failure is logged at most once an hour and never affects the call. The records hold no message text.
+//
+// Retries: pi-durable retries a failed call (maxRetries 3, backoff 2 s, 4 s, 8 s), and the retry re-enters streamSimple.
+// A call from the same provider session within retryWindowMs (default 5 s, the ruling's value) after that session's
+// error is a retry: it keeps the failed call's class and is recorded with retry true, and stats() does not count it as a
+// new call. LIMIT: the third backoff (8 s) falls outside the default 5 s window, so that retry is recorded as a new call
+// (its class is still the conversation's own, so its priority is unchanged).
+//
+// Limits: the scheduler sees only calls that pass through it. Anything else that talks to the same Ollama (the duties'
+// /v1/models probe, which does not generate) still goes straight to the runner.
+import { appendFileSync, renameSync, statSync } from "node:fs";
+import { lazyStream } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEvent, Model, ProviderStreams, SimpleStreamOptions, StreamOptions } from "@earendil-works/pi-ai";
+
+export type CallClass = "owner" | "triage" | "background";
+/** Waiting order: the first class with a waiting call gets the slot. */
+const ORDER: readonly CallClass[] = ["owner", "triage", "background"];
+/** One finished (or failed) model call. `at` is when the call arrived (epoch ms); waitMs is arrival to slot grant, runMs
+ *  slot grant to the end. Token counts come from the final message's usage (0 for run() calls, which carry none). */
+export type CallRecord = { at: number; cls: CallClass; waitMs: number; runMs: number; input: number; cacheRead: number; output: number; ok: boolean; retry: boolean;
+	/** "run" for a direct call through run() (no usage); absent for a model stream. */ via?: "run" };
+/** Summary over the records since a time. n, p50 and p90 leave retries out (a retry is the same call again);
+ *  p50/p90 are of waitMs + runMs, what the caller felt, by nearest rank; uncachedP50 is over model streams only (run()
+ *  calls carry no usage); errors counts every record that ended not ok, retries included. Empty sets give 0. */
+export type CallStats = { n: Record<CallClass, number>; p50: Record<CallClass, number>; p90: Record<CallClass, number>; uncachedP50: number; waitP90Owner: number; errors: number };
+
+/** Decides a call's class from what the provider receives. May answer asynchronously (a look-up in the store). */
+export type ClassOf = (options: SimpleStreamOptions | undefined, context?: { messages?: unknown[] }) => CallClass | Promise<CallClass>;
+
+export interface Scheduler {
+	wrapStreams(inner: ProviderStreams, classOf: ClassOf): ProviderStreams;
+	run<T>(cls: CallClass, fn: () => Promise<T>): Promise<T>;
+	stats(sinceMs: number): CallStats;
+	queueDepth(): Record<CallClass, number>;
+	/** The records kept in memory, oldest first (a copy). */
+	records(): CallRecord[];
+	readonly retryWindowMs: number;
+}
+
+export type SchedulerOptions = {
+	/** Clock in epoch ms (tests inject one). */ now?: () => number;
+	/** One-line log for the agent's log (write failures of the calls log). */ log?: (m: string) => void;
+	/** The calls log; default AGENT_CALLS_LOG, else /data/model-calls.jsonl (read when the scheduler is created). */ callsLog?: string;
+	/** Rotate the calls log past this many bytes (default 5 MB). */ rotateBytes?: number;
+	/** A call within this long after its session's error is a retry (default 5000 ms). */ retryWindowMs?: number;
+};
+
+/** Records kept in memory. */
+const KEEP = 2000;
+const HOUR = 3_600_000;
+
+/** The class of a conversation from its NAME: the automatic investigations ("triage", and the per-incident
+ *  conversations "incident-*") are triage; every other conversation (console, CLI, MCP, "ops") is the owner's. An
+ *  unknown conversation is the owner's too: putting an owner call too low would starve the owner, the reverse only
+ *  costs some ordering. */
+export function classForConversation(name: string | undefined): CallClass {
+	if (name === "triage" || (typeof name === "string" && name.startsWith("incident-"))) return "triage";
+	return "owner";
+}
+
+/** The first words of pi-durable's compaction summariser system prompt (harness/compaction.js SUMMARIZATION_SYSTEM_PROMPT;
+ *  scheduler-test checks it against the installed package, so an upgrade that changes it fails the test). */
+export const SUMMARISER_PROMPT_START = "You are a context summarization assistant.";
+/** Is this provider request pi-durable's compaction summary? It is the only request sent with cacheRetention "none" and
+ *  its fixed system prompt first. */
+export function isSummariserRequest(context: { messages?: unknown[] } | undefined, options: { cacheRetention?: unknown } | undefined): boolean {
+	if (options?.cacheRetention !== "none") return false;
+	const first: any = context?.messages?.[0];
+	if (!first || first.role !== "system") return false;
+	const text = typeof first.content === "string" ? first.content
+		: Array.isArray(first.content) ? first.content.map((p: any) => (p?.type === "text" ? String(p.text ?? "") : "")).join("") : "";
+	return text.startsWith(SUMMARISER_PROMPT_START);
+}
+
+/** Nearest-rank percentile of a list of numbers (0 for an empty list). */
+function pct(xs: number[], p: number): number {
+	if (!xs.length) return 0;
+	const s = [...xs].sort((a, b) => a - b);
+	return s[Math.min(s.length, Math.max(1, Math.ceil(p * s.length))) - 1];
+}
+
+/** The error message a caller's stream ends with when the inner stream could not give one (same shape as pi-ai's). */
+function errorMessage(model: Model<Api>, text: string, stopReason: "error" | "aborted", timestamp: number): AssistantMessage {
+	return {
+		role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+		stopReason, errorMessage: text, timestamp,
+	} as AssistantMessage;
+}
+
+export function createScheduler(opts: SchedulerOptions = {}): Scheduler {
+	const now = opts.now ?? (() => Date.now());
+	const log = opts.log ?? (() => undefined);
+	const callsLog = opts.callsLog ?? process.env.AGENT_CALLS_LOG ?? "/data/model-calls.jsonl";
+	const rotateBytes = opts.rotateBytes ?? 5 * 1024 * 1024;
+	const retryWindowMs = opts.retryWindowMs ?? 5000;
+
+	// ---- the slot and the queues
+	type Waiter = { grant: () => void };
+	const queues: Record<CallClass, Waiter[]> = { owner: [], triage: [], background: [] };
+	let busy = false;
+	/** Give the free slot to the first waiter of the highest class. */
+	function pump() {
+		if (busy) return;
+		for (const c of ORDER) {
+			const w = queues[c].shift();
+			if (w) { busy = true; w.grant(); return; }
+		}
+	}
+	/** Wait for the slot. Resolves with a release function (safe to call more than once). A signal that aborts while
+	 *  waiting takes the call out of its queue and rejects; once granted, the signal is the inner call's business. */
+	function acquire(cls: CallClass, signal?: AbortSignal): Promise<() => void> {
+		return new Promise((resolve, reject) => {
+			if (signal?.aborted) { reject(signal.reason ?? new Error("aborted")); return; }
+			let released = false;
+			const release = () => { if (released) return; released = true; busy = false; pump(); };
+			const waiter: Waiter = { grant: () => { signal?.removeEventListener("abort", onAbort); resolve(release); } };
+			const onAbort = () => {
+				const q = queues[cls], i = q.indexOf(waiter);
+				if (i >= 0) { q.splice(i, 1); reject(signal?.reason ?? new Error("aborted")); }
+			};
+			signal?.addEventListener("abort", onAbort, { once: true });
+			queues[cls].push(waiter);
+			pump();
+		});
+	}
+
+	// ---- records
+	const mem: CallRecord[] = [];
+	let lastWriteFailure = -Infinity;
+	function record(r: CallRecord) {
+		mem.push(r);
+		if (mem.length > KEEP) mem.splice(0, mem.length - KEEP);
+		try {
+			if ((statSync(callsLog, { throwIfNoEntry: false })?.size ?? 0) > rotateBytes) renameSync(callsLog, `${callsLog}.1`);
+			appendFileSync(callsLog, JSON.stringify(r) + "\n", { mode: 0o600 });
+		} catch (e: any) {
+			// Never affects the call; logged at most once an hour so a full or missing volume cannot flood the log.
+			const t = now();
+			if (t - lastWriteFailure >= HOUR) {
+				lastWriteFailure = t;
+				log(`scheduler: calls log ${callsLog} not written: ${String(e?.code ?? e?.message ?? e).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 120)}`);
+			}
+		}
+	}
+
+	// ---- retry detection: the time of each provider session's last error, keyed by session (and class, so a failed
+	// compaction summary does not mark the conversation's next generation call as a retry).
+	const lastError = new Map<string, { at: number; cls: CallClass }>();
+
+	async function classify(classOf: ClassOf, options: SimpleStreamOptions | undefined, context: any): Promise<CallClass> {
+		try {
+			const c = await classOf(options, context);
+			return ORDER.includes(c) ? c : "owner";
+		} catch { return "owner"; }
+	}
+
+	/** Wrap one stream method (streamSimple or stream) of the inner API. */
+	function wrapMethod(call: (m: Model<Api>, c: any, o: any) => AsyncIterable<AssistantMessageEvent>, classOf: ClassOf) {
+		return (model: Model<Api>, context: any, options?: any) => {
+			const arrived = now();
+			return lazyStream(model, async () => {
+				let cls = await classify(classOf, options, context);
+				const sid = typeof options?.sessionId === "string" ? options.sessionId : undefined;
+				let retry = false;
+				// A retry keeps the failed call's class. The key is the session plus the KIND of request (a compaction summary
+				// or a generation), so a failed summary does not mark the conversation's next generation call as a retry.
+				const key = sid === undefined ? undefined : `${sid}\u0000${isSummariserRequest(context, options) ? "summary" : "generation"}`;
+				if (key !== undefined) {
+					const prev = lastError.get(key);
+					if (prev && arrived - prev.at <= retryWindowMs) { retry = true; cls = prev.cls; }
+					lastError.delete(key);
+				}
+				const release = await acquire(cls, options?.signal);
+				const granted = now();
+				let done = false;
+				let inner: AsyncIterable<AssistantMessageEvent>;
+				try { inner = call(model, context, options); } catch (e) {
+					finish(undefined, false);
+					throw e;
+				}
+				function finish(final: AssistantMessage | undefined, ok: boolean) {
+					if (done) return;
+					done = true;
+					release();
+					const end = now();
+					if (!ok && key !== undefined) lastError.set(key, { at: end, cls });
+					const u: any = final?.usage ?? {};
+					record({ at: arrived, cls, waitMs: granted - arrived, runMs: end - granted,
+						input: Number(u.input) || 0, cacheRead: Number(u.cacheRead) || 0, output: Number(u.output) || 0, ok, retry });
+				}
+				// The caller's view of the inner stream: forwards every event; holds the slot until a terminal event (or the
+				// end, or a throw); makes sure the caller always gets a terminal event, so the harness's loop cannot hang.
+				return (async function* () {
+					let terminal = false;
+					try {
+						for await (const ev of inner) {
+							if (ev.type === "done" || ev.type === "error") {
+								const msg: any = ev.type === "done" ? ev.message : ev.error;
+								// durationMs on the stored message: the inner stream measured its own run; add the queue wait so the
+								// figure stays what the caller felt, comparable with records from before the scheduler.
+								if (msg && typeof msg.durationMs === "number") msg.durationMs += granted - arrived;
+								terminal = true;
+								finish(msg, ev.type === "done");
+							}
+							yield ev;
+						}
+						if (!terminal) {
+							const msg = errorMessage(model, "model stream ended without a final message", "error", Date.now());
+							finish(msg, false);
+							yield { type: "error", reason: "error", error: msg } as AssistantMessageEvent;
+						}
+					} catch (e) {
+						finish(undefined, false);
+						throw e;
+					} finally {
+						finish(undefined, terminal);
+					}
+				})();
+			}, undefined, options?.signal);
+		};
+	}
+
+	return {
+		retryWindowMs,
+		wrapStreams(inner, classOf) {
+			const wrapped: ProviderStreams = {
+				stream: wrapMethod((m, c, o) => inner.stream(m, c, o as StreamOptions), classOf),
+				streamSimple: wrapMethod((m, c, o) => inner.streamSimple(m, c, o as SimpleStreamOptions), classOf),
+			};
+			// Deferred responses are not used by the local model; passed through untouched when the inner API has them.
+			if (inner.fetchDeferred) wrapped.fetchDeferred = inner.fetchDeferred.bind(inner);
+			if (inner.cancelDeferred) wrapped.cancelDeferred = inner.cancelDeferred.bind(inner);
+			return wrapped;
+		},
+		async run<T>(cls: CallClass, fn: () => Promise<T>): Promise<T> {
+			const c = ORDER.includes(cls) ? cls : "owner";
+			const arrived = now();
+			const release = await acquire(c);
+			const granted = now();
+			let ok = false;
+			try {
+				const v = await fn();
+				ok = true;
+				return v;
+			} finally {
+				release();
+				const end = now();
+				record({ at: arrived, cls: c, waitMs: granted - arrived, runMs: end - granted, input: 0, cacheRead: 0, output: 0, ok, retry: false, via: "run" });
+			}
+		},
+		stats(sinceMs) {
+			const rs = mem.filter((r) => r.at >= sinceMs);
+			const fresh = rs.filter((r) => !r.retry);
+			const per = (c: CallClass) => fresh.filter((r) => r.cls === c);
+			const lat = (c: CallClass) => per(c).map((r) => r.waitMs + r.runMs);
+			const map = (f: (c: CallClass) => number) => ({ owner: f("owner"), triage: f("triage"), background: f("background") });
+			return {
+				n: map((c) => per(c).length),
+				p50: map((c) => pct(lat(c), 0.5)),
+				p90: map((c) => pct(lat(c), 0.9)),
+				uncachedP50: pct(rs.filter((r) => r.via !== "run" && r.ok).map((r) => r.input), 0.5),
+				waitP90Owner: pct(per("owner").map((r) => r.waitMs), 0.9),
+				errors: rs.filter((r) => !r.ok).length,
+			};
+		},
+		queueDepth: () => ({ owner: queues.owner.length, triage: queues.triage.length, background: queues.background.length }),
+		records: () => mem.slice(),
+	};
+}
+
+// ---- the agent's one scheduler, for modules that reach the model without going through main.ts's provider (the log
+// sweep's direct fetches). main.ts sets it at start; with none set (unit tests), runBackground runs the call directly.
+let shared: Scheduler | undefined;
+export function setSharedScheduler(s: Scheduler | undefined) { shared = s; }
+/** Run a direct model call in the background class of the shared scheduler, or directly when there is none. */
+export function runBackground<T>(fn: () => Promise<T>): Promise<T> {
+	return shared ? shared.run("background", fn) : fn();
+}

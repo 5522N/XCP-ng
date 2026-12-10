@@ -1,0 +1,351 @@
+// scheduler-test.ts: unit tests for the model-call scheduler (src/scheduler.ts): one slot in front of the agent's local
+// model, owner first, then triage, then background, FIFO within a class; per-call timing and token records.
+// A fake ProviderStreams stands in for Ollama: each inner stream waits until the test finishes or fails it, so the
+// order in which calls reach the "model" is exact. The clock is injected (a variable the test moves).
+// No broker, no model, no host, no Docker. The calls log goes to a temporary directory.
+// Run: node projects/management-agent/agent/tests/scheduler-test.ts   (PASS/FAIL per check; exit 1 on a failure)
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AssistantMessageEventStream, type ProviderStreams } from "@earendil-works/pi-ai";
+import { SUMMARISER_PROMPT_START, classForConversation, createScheduler, isSummariserRequest, setSharedScheduler, type CallClass } from "../src/scheduler.ts";
+import { clefAsk, ollamaJudge } from "../src/logsweep.ts";
+
+let fails = 0;
+const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
+/** Let promise chains and the wrapper's async set-up run (several turns of the event loop). */
+const settle = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)); };
+
+const dir = mkdtempSync(join(tmpdir(), "sched-test-"));
+let clock = 1_000_000;
+const now = () => clock;
+const logs: string[] = [];
+
+const model: any = { id: "m", name: "m", api: "openai-completions", provider: "ollama", baseUrl: "http://192.0.2.1/v1", contextWindow: 65536, maxTokens: 8192 };
+const usage = (input: number, cacheRead: number, output: number) => ({ input, output, cacheRead, cacheWrite: 0, totalTokens: input + cacheRead + output, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+const message = (u: ReturnType<typeof usage>, stopReason = "stop"): any => ({ role: "assistant", content: [{ type: "text", text: "ok" }], api: "openai-completions", provider: "ollama", model: "m", usage: u, stopReason, timestamp: Date.now() });
+
+/** The fake model: `started` lists the calls in the order they reached it; each can be finished, failed or ended bare. */
+type Started = { sid: string; finish: (u?: ReturnType<typeof usage>) => void; fail: () => void; endBare: () => void };
+function fakeModel(opts: { throwFor?: string } = {}) {
+	const started: Started[] = [];
+	const api: ProviderStreams = {
+		stream: (m, c, o) => api.streamSimple(m, c, o as any),
+		streamSimple: (_m, _c, o) => {
+			const sid = String((o as any)?.sessionId ?? "");
+			if (opts.throwFor && sid === opts.throwFor) throw new Error("inner set-up failed");
+			const s = new AssistantMessageEventStream();
+			started.push({
+				sid,
+				finish: (u = usage(100, 0, 10)) => { const msg = message(u); s.push({ type: "done", reason: "stop", message: msg } as any); s.end(); },
+				fail: () => { const msg = message(usage(0, 0, 0), "error"); msg.errorMessage = "boom"; s.push({ type: "error", reason: "error", error: msg } as any); s.end(); },
+				endBare: () => s.end(),
+			});
+			return s;
+		},
+	};
+	return { api, started };
+}
+const sids = (st: Started[]) => st.map((s) => s.sid).join(",");
+/** Class by session id prefix: "o…" owner, "t…" triage, "b…" background. */
+const byPrefix = (o: any): CallClass => { const s = String(o?.sessionId ?? ""); return s.startsWith("t") ? "triage" : s.startsWith("b") ? "background" : "owner"; };
+
+// --- Review Focus 1: an owner question arriving while a triage call runs starts as soon as that one call ends -------------
+{
+	const f = fakeModel();
+	const sch = createScheduler({ now, log: (m) => logs.push(m), callsLog: join(dir, "f1.jsonl") });
+	const w = sch.wrapStreams(f.api, byPrefix);
+	const r1 = w.streamSimple(model, { messages: [] } as any, { sessionId: "t1" } as any).result();
+	await settle();
+	w.streamSimple(model, { messages: [] } as any, { sessionId: "t2" } as any);
+	w.streamSimple(model, { messages: [] } as any, { sessionId: "t3" } as any);
+	await settle();
+	clock += 1000;
+	const ro = w.streamSimple(model, { messages: [] } as any, { sessionId: "o1" } as any).result();
+	await settle();
+	check("focus 1: only the running triage call has started; owner and two triage calls wait", sids(f.started) === "t1", sids(f.started));
+	check("focus 1: queue depth shows 1 owner and 2 triage waiting", JSON.stringify(sch.queueDepth()) === JSON.stringify({ owner: 1, triage: 2, background: 0 }), JSON.stringify(sch.queueDepth()));
+	clock += 99_000;
+	f.started[0].finish();
+	await r1; await settle();
+	check("focus 1: the owner call starts next, before the two queued triage calls", sids(f.started) === "t1,o1", sids(f.started));
+	clock += 5000;
+	f.started[1].finish();
+	await ro; await settle();
+	check("focus 1: then the triage calls in arrival order (FIFO within a class)", sids(f.started) === "t1,o1,t2", sids(f.started));
+	f.started[2].finish(); await settle();
+	check("focus 1: and the last triage call", sids(f.started) === "t1,o1,t2,t3", sids(f.started));
+	f.started[3].finish(); await settle();
+	const owner = sch.records().find((r) => r.cls === "owner");
+	check("focus 1: the owner's wait is the running call's remainder only (99 s), recorded with its run time (5 s)", owner?.waitMs === 99_000 && owner?.runMs === 5000, JSON.stringify(owner));
+}
+
+// --- background never runs while owner or triage wait ---------------------------------------------------------------------
+{
+	const f = fakeModel();
+	const sch = createScheduler({ now, callsLog: join(dir, "f2.jsonl") });
+	const w = sch.wrapStreams(f.api, byPrefix);
+	w.streamSimple(model, { messages: [] } as any, { sessionId: "t1" } as any);
+	await settle();
+	w.streamSimple(model, { messages: [] } as any, { sessionId: "b1" } as any);
+	await settle();
+	w.streamSimple(model, { messages: [] } as any, { sessionId: "t2" } as any);
+	w.streamSimple(model, { messages: [] } as any, { sessionId: "o1" } as any);
+	await settle();
+	f.started[0].finish(); await settle();
+	f.started[1].finish(); await settle();
+	check("background: the earlier background call waits while an owner and a triage call wait (o1 then t2)", sids(f.started) === "t1,o1,t2", sids(f.started));
+	f.started[2].finish(); await settle();
+	check("background: it runs once nobody else waits", sids(f.started) === "t1,o1,t2,b1", sids(f.started));
+	f.started[3].finish(); await settle();
+}
+
+// --- run() (the log sweep's direct fetch) obeys the same order ------------------------------------------------------------
+{
+	const f = fakeModel();
+	const sch = createScheduler({ now, callsLog: join(dir, "f3.jsonl") });
+	const w = sch.wrapStreams(f.api, byPrefix);
+	const order: string[] = [];
+	w.streamSimple(model, { messages: [] } as any, { sessionId: "t1" } as any);
+	await settle();
+	const bg = sch.run("background", async () => { order.push("sweep"); return 42; });
+	w.streamSimple(model, { messages: [] } as any, { sessionId: "o1" } as any);
+	await settle();
+	check("run: the background fetch does not start while a call runs and an owner call waits", order.length === 0 && sids(f.started) === "t1");
+	f.started[0].finish(); await settle();
+	check("run: the owner call goes first", sids(f.started) === "t1,o1" && order.length === 0, `${sids(f.started)} ${order}`);
+	f.started[1].finish(); await settle();
+	check("run: the background fetch then runs and returns its value", order.join() === "sweep" && (await bg) === 42);
+	const rec = sch.records().at(-1);
+	check("run: recorded as background with no token usage", rec?.cls === "background" && rec.input === 0 && rec.output === 0 && rec.ok === true, JSON.stringify(rec));
+	const failing = sch.run("background", async () => { throw new Error("HTTP 500"); });
+	let threw = false; try { await failing; } catch { threw = true; }
+	check("run: a failing function rethrows, is recorded not ok and releases the slot", threw && sch.records().at(-1)?.ok === false && JSON.stringify(sch.queueDepth()) === JSON.stringify({ owner: 0, triage: 0, background: 0 }));
+	check("run: the slot is free again afterwards", (await sch.run("owner", async () => "x")) === "x");
+}
+
+// --- Review Focus 2: a retry keeps its class and is marked retry; it is not counted as a new call -------------------------
+{
+	const f = fakeModel();
+	const sch = createScheduler({ now, callsLog: join(dir, "f4.jsonl") });
+	// The class of the FIRST call is owner; the retry's classifier would say triage, but a retry keeps the original class.
+	let flip = false;
+	const w = sch.wrapStreams(f.api, () => (flip ? "triage" : "owner"));
+	const start = clock;
+	const r1 = w.streamSimple(model, { messages: [] } as any, { sessionId: "conv-a" } as any).result();
+	await settle();
+	clock += 2000;
+	f.started[0].fail();
+	const m1: any = await r1;
+	check("retry: the first call's error reaches the caller", m1?.stopReason === "error");
+	flip = true;
+	clock += 4000; // 4 s after the error: inside the 5 s window
+	const r2 = w.streamSimple(model, { messages: [] } as any, { sessionId: "conv-a" } as any).result();
+	await settle();
+	clock += 3000;
+	f.started[1].finish(usage(500, 1000, 50));
+	await r2; await settle();
+	const recs = sch.records();
+	check("retry: recorded with retry true and the original class owner", recs.length === 2 && recs[1].retry === true && recs[1].cls === "owner", JSON.stringify(recs));
+	const st = sch.stats(start);
+	check("retry: counted once (n.owner 1), the error still counted", st.n.owner === 1 && st.errors === 1, JSON.stringify(st));
+	clock += 60_000;
+	const r3 = w.streamSimple(model, { messages: [] } as any, { sessionId: "conv-a" } as any).result();
+	await settle(); f.started[2].finish(); await r3; await settle();
+	check("retry: a later call after a success is a new call with its own class", sch.records().at(-1)?.retry === false && sch.records().at(-1)?.cls === "triage");
+	// an error, then a call more than retryWindowMs later: not a retry
+	const sch2 = createScheduler({ now, callsLog: join(dir, "f4b.jsonl"), retryWindowMs: 5000 });
+	const f2 = fakeModel();
+	const w2 = sch2.wrapStreams(f2.api, () => "owner");
+	const a = w2.streamSimple(model, { messages: [] } as any, { sessionId: "conv-b" } as any).result();
+	await settle(); f2.started[0].fail(); await a;
+	clock += 8000; // pi-durable's third backoff (8 s) falls outside a 5 s window
+	const b = w2.streamSimple(model, { messages: [] } as any, { sessionId: "conv-b" } as any).result();
+	await settle(); f2.started[1].finish(); await b; await settle();
+	check("retry: a call 8 s after the error is outside a 5 s window (retry false)", sch2.records().at(-1)?.retry === false);
+	const sch3 = createScheduler({ now, callsLog: join(dir, "f4c.jsonl"), retryWindowMs: 10_000 });
+	check("retry: the window is an option (retryWindowMs) and defaults to 5000", sch2.retryWindowMs === 5000 && sch3.retryWindowMs === 10_000 && createScheduler({ now, callsLog: join(dir, "x.jsonl") }).retryWindowMs === 5000);
+}
+
+// --- stats: p50/p90 per class and uncached p50 from usage ------------------------------------------------------------------
+{
+	const f = fakeModel();
+	const sch = createScheduler({ now, callsLog: join(dir, "f5.jsonl") });
+	const w = sch.wrapStreams(f.api, byPrefix);
+	const from = clock;
+	// ten owner calls of 1..10 s, uncached input 100..1000
+	for (let i = 1; i <= 10; i++) {
+		const r = w.streamSimple(model, { messages: [] } as any, { sessionId: `o${i}` } as any).result();
+		await settle(); clock += i * 1000; f.started.at(-1)!.finish(usage(i * 100, 5000, 20)); await r; await settle();
+	}
+	// two triage calls of 30 s and 50 s
+	for (const s of [30, 50]) {
+		const r = w.streamSimple(model, { messages: [] } as any, { sessionId: `t${s}` } as any).result();
+		await settle(); clock += s * 1000; f.started.at(-1)!.finish(usage(20_000, 0, 500)); await r; await settle();
+	}
+	const st = sch.stats(from);
+	check("stats: counts per class", st.n.owner === 10 && st.n.triage === 2 && st.n.background === 0, JSON.stringify(st.n));
+	check("stats: owner p50 5 s and p90 9 s (nearest rank)", st.p50.owner === 5000 && st.p90.owner === 9000, JSON.stringify([st.p50, st.p90]));
+	check("stats: triage p50 30 s and p90 50 s", st.p50.triage === 30_000 && st.p90.triage === 50_000);
+	check("stats: an empty class reports 0", st.p50.background === 0 && st.p90.background === 0);
+	check("stats: uncached p50 is the median uncached input over all stream calls (12 calls: 600)", st.uncachedP50 === 600, String(st.uncachedP50));
+	check("stats: owner wait p90 is 0 when owners never waited", st.waitP90Owner === 0 && st.errors === 0);
+	check("stats: sinceMs filters out older calls", sch.stats(clock + 1).n.owner === 0);
+	const rec = sch.records()[0];
+	check("stats: the record carries input, cacheRead and output from the final message", rec.input === 100 && rec.cacheRead === 5000 && rec.output === 20 && rec.ok === true && rec.retry === false);
+	// the calls log: one JSON line per call
+	const lines = readFileSync(join(dir, "f5.jsonl"), "utf8").trim().split("\n");
+	const first = JSON.parse(lines[0]);
+	check("log: one JSON line per call with the record's fields", lines.length === 12 && first.cls === "owner" && first.input === 100 && typeof first.waitMs === "number" && typeof first.at === "number", lines[0]);
+}
+
+// --- an inner stream error, a throwing inner, a bare end, and an abort while queued all release the slot -----------------
+{
+	const f = fakeModel({ throwFor: "o-throw" });
+	const sch = createScheduler({ now, callsLog: join(dir, "f6.jsonl") });
+	const w = sch.wrapStreams(f.api, byPrefix);
+	const r1 = w.streamSimple(model, { messages: [] } as any, { sessionId: "t1" } as any).result();
+	await settle();
+	w.streamSimple(model, { messages: [] } as any, { sessionId: "t2" } as any);
+	await settle();
+	f.started[0].fail();
+	const m1: any = await r1; await settle();
+	check("error: an inner error event reaches the caller and the next call starts", m1?.stopReason === "error" && sids(f.started) === "t1,t2", sids(f.started));
+	f.started[1].finish(); await settle();
+	const r2: any = await w.streamSimple(model, { messages: [] } as any, { sessionId: "o-throw" } as any).result();
+	check("error: an inner streamSimple that throws gives the caller an error result", r2?.stopReason === "error" && /inner set-up failed/.test(String(r2?.errorMessage)), JSON.stringify(r2));
+	const r3p = w.streamSimple(model, { messages: [] } as any, { sessionId: "o3" } as any).result();
+	await settle();
+	check("error: the slot is free after the throw (the next call starts at once)", f.started.at(-1)?.sid === "o3");
+	f.started.at(-1)!.endBare();
+	const r3: any = await r3p;
+	check("error: an inner stream that ends with no done or error still ends the caller's stream with an error", r3?.stopReason === "error", JSON.stringify(r3));
+	// abort while waiting
+	const r4p = w.streamSimple(model, { messages: [] } as any, { sessionId: "o4" } as any).result();
+	await settle();
+	const ac = new AbortController();
+	const r5p = w.streamSimple(model, { messages: [] } as any, { sessionId: "t5", signal: ac.signal } as any).result();
+	await settle();
+	check("abort: the waiting call is queued", sch.queueDepth().triage === 1);
+	ac.abort();
+	const r5: any = await r5p; await settle();
+	check("abort: an aborted waiting call leaves the queue and ends with reason aborted", sch.queueDepth().triage === 0 && r5?.stopReason === "aborted", JSON.stringify(r5?.stopReason));
+	f.started.at(-1)!.finish(); await r4p; await settle();
+	check("abort: the aborted call never reached the model", !f.started.some((s) => s.sid === "t5"));
+	// a classifier that throws or answers nonsense: the call is the owner's (never starved)
+	const sch2 = createScheduler({ now, callsLog: join(dir, "f6b.jsonl") });
+	const f2 = fakeModel();
+	const w2 = sch2.wrapStreams(f2.api, () => { throw new Error("no"); });
+	const r6 = w2.streamSimple(model, { messages: [] } as any, { sessionId: "x" } as any).result();
+	await settle(); f2.started[0].finish(); await r6; await settle();
+	check("class: a classifier that throws makes the call owner", sch2.records()[0]?.cls === "owner");
+	const w3 = sch2.wrapStreams(f2.api, async () => "triage");
+	const r7 = w3.streamSimple(model, { messages: [] } as any, { sessionId: "y" } as any).result();
+	await settle(); f2.started[1].finish(); await r7; await settle();
+	check("class: an async classifier is awaited", sch2.records()[1]?.cls === "triage");
+}
+
+// --- durationMs on the final message includes the queue wait (comparable with the records before the scheduler) ----------
+{
+	const f = fakeModel();
+	const sch = createScheduler({ now, callsLog: join(dir, "f7.jsonl") });
+	const w = sch.wrapStreams(f.api, byPrefix);
+	const r1 = w.streamSimple(model, { messages: [] } as any, { sessionId: "t1" } as any).result();
+	await settle();
+	const r2 = w.streamSimple(model, { messages: [] } as any, { sessionId: "o1" } as any).result();
+	await settle();
+	clock += 7000; f.started[0].finish(); await r1; await settle();
+	clock += 2000; f.started[1].finish();
+	const m: any = await r2;
+	check("duration: the owner message's durationMs is at least its 7 s wait", typeof m.durationMs === "number" && m.durationMs >= 7000, String(m.durationMs));
+}
+
+// --- the calls log rotates past its size limit, and a write failure never affects the call --------------------------------
+{
+	const file = join(dir, "rot.jsonl");
+	writeFileSync(file, "x".repeat(200));
+	const sch = createScheduler({ now, callsLog: file, rotateBytes: 100 });
+	await sch.run("background", async () => 1);
+	check("rotate: the full file moved to .1 and a new file holds the new line", existsSync(`${file}.1`) && readFileSync(`${file}.1`, "utf8").length === 200 && readFileSync(file, "utf8").trim().split("\n").length === 1);
+	const bad: string[] = [];
+	const sch2 = createScheduler({ now, callsLog: join(dir, "no-such-dir", "calls.jsonl"), log: (m) => bad.push(m) });
+	const v = await sch2.run("background", async () => "fine");
+	await sch2.run("background", async () => "fine");
+	check("log failure: the call still returns, and the failure is logged once (not per call)", v === "fine" && bad.length === 1 && /calls log/.test(bad[0]), JSON.stringify(bad));
+	check("log failure: the record is still kept in memory", sch2.records().length === 2);
+	const prev = process.env.AGENT_CALLS_LOG;
+	process.env.AGENT_CALLS_LOG = join(dir, "env.jsonl");
+	const sch3 = createScheduler({ now });
+	await sch3.run("owner", async () => 1);
+	check("log: the path comes from AGENT_CALLS_LOG when not given", existsSync(join(dir, "env.jsonl")));
+	if (prev === undefined) delete process.env.AGENT_CALLS_LOG; else process.env.AGENT_CALLS_LOG = prev;
+}
+
+// --- memory keeps the last 2,000 records ------------------------------------------------------------------------------------
+{
+	const sch = createScheduler({ now, callsLog: join(dir, "mem.jsonl") });
+	for (let i = 0; i < 2005; i++) await sch.run("background", async () => i);
+	check("memory: only the last 2,000 records are kept", sch.records().length === 2000);
+}
+
+// --- conversation names to classes, and the summariser request -------------------------------------------------------------
+check("names: triage is triage", classForConversation("triage") === "triage");
+check("names: incident-* is triage", classForConversation("incident-42") === "triage" && classForConversation("incident-") === "triage");
+check("names: everything else is owner", ["ops", "claude-code", "watch", "triage-old", "my-incident-1", ""].every((n) => classForConversation(n) === "owner"));
+check("names: undefined (unknown conversation) is owner", classForConversation(undefined) === "owner");
+const summ = { messages: [{ role: "system", content: `${SUMMARISER_PROMPT_START} Your task is ...` }, { role: "user", content: [{ type: "text", text: "x" }] }] };
+check("summariser: pi-durable's compaction request is recognised", isSummariserRequest(summ as any, { cacheRetention: "none" } as any));
+check("summariser: also with the system prompt as text parts", isSummariserRequest({ messages: [{ role: "system", content: [{ type: "text", text: SUMMARISER_PROMPT_START }] }] } as any, { cacheRetention: "none" } as any));
+check("summariser: an ordinary request is not", !isSummariserRequest({ messages: [{ role: "system", content: "You are the vmh000 agent" }] } as any, {} as any));
+{
+	// The installed pi-durable's summariser prompt must still start with the words the scheduler looks for.
+	const here = new URL("..", import.meta.url).pathname;
+	const src = readFileSync(join(here, "node_modules/@earendil-works/pi-durable/dist/harness/compaction.js"), "utf8");
+	check("summariser: the installed pi-durable's SUMMARIZATION_SYSTEM_PROMPT starts with SUMMARISER_PROMPT_START", src.includes("const SUMMARIZATION_SYSTEM_PROMPT = `" + SUMMARISER_PROMPT_START) && /cacheRetention: "none"/.test(src));
+}
+{
+	// A failed compaction summary does not make the conversation's next generation call a retry (and vice versa).
+	const f = fakeModel();
+	const sch = createScheduler({ now, callsLog: join(dir, "f8.jsonl") });
+	const w = sch.wrapStreams(f.api, (o, c) => (isSummariserRequest(c as any, o as any) ? "background" : "owner"));
+	const a = w.streamSimple(model, summ as any, { sessionId: "conv-c", cacheRetention: "none" } as any).result();
+	await settle(); f.started[0].fail(); await a;
+	clock += 1000;
+	const b = w.streamSimple(model, { messages: [] } as any, { sessionId: "conv-c" } as any).result();
+	await settle(); f.started[1].finish(); await b; await settle();
+	check("retry: a generation after a failed summary of the same session is not a retry, and is owner", sch.records()[1]?.retry === false && sch.records()[1]?.cls === "owner" && sch.records()[0]?.cls === "background", JSON.stringify(sch.records()));
+}
+check("summariser: the prompt without cacheRetention none is not", !isSummariserRequest(summ as any, {} as any));
+
+// --- the log sweep's direct calls (judge, clef, unload) wait for the slot as background work ------------------------------
+{
+	const sch = createScheduler({ now, callsLog: join(dir, "sweep.jsonl") });
+	setSharedScheduler(sch);
+	const hits: string[] = [];
+	const fetchFn = (async (url: any, init: any) => {
+		hits.push(String(url).replace(/^.*\/\/[^/]+/, ""));
+		const body = JSON.parse(String(init?.body ?? "{}"));
+		if (String(url).endsWith("/v1/systemone")) {
+			const answers = Object.fromEntries(Object.keys(body.questions).map((id) => [id, { choice: "routine", probabilities: { routine: 0.9, watch: 0.05, act: 0.05 } }]));
+			return new Response(JSON.stringify({ answers, usage: { input_tokens: 10 } }), { status: 200 });
+		}
+		if (body.keep_alive === 0) return new Response("{}", { status: 200 });
+		return new Response(JSON.stringify({ message: { content: JSON.stringify({ L00: "watch" }) } }), { status: 200 });
+	}) as typeof fetch;
+	const groups = [{ vm: "guest-a", unit: "u", template: "t", example: "line", prio: 4, count: 1, last: "" }];
+	let release!: () => void;
+	const owner = sch.run("owner", () => new Promise<void>((r) => { release = r; }));
+	const judged = ollamaJudge({ ollamaUrl: "http://192.0.2.1/v1", model: "m", fetchFn })(groups as any);
+	const clef = clefAsk({ ollamaUrl: "http://192.0.2.1/v1", model: "c", fetchFn })(groups as any);
+	await settle();
+	check("sweep: no judge call reaches the model while an owner call holds the slot", hits.length === 0 && sch.queueDepth().background === 2, JSON.stringify([hits, sch.queueDepth()]));
+	release(); await owner;
+	const v = await judged, c = await clef;
+	check("sweep: once free, the judge and clef calls run and answer as before", v[0] === "watch" && c[0]?.verdict === "routine", JSON.stringify([v, c]));
+	check("sweep: judge, clef and the unload each took the slot as background", hits.join() === "/api/chat,/v1/systemone,/api/chat" && sch.records().filter((r) => r.cls === "background").length === 3, hits.join());
+	setSharedScheduler(undefined);
+}
+
+rmSync(dir, { recursive: true, force: true });
+console.log(fails ? `\n${fails} FAILED` : "\nALL PASSED");
+process.exit(fails ? 1 : 0);

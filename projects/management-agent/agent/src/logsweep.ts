@@ -22,6 +22,10 @@
 //   - Nothing here changes anything; the duty only reports.
 import { createHash } from "node:crypto";
 import { normaliseAlert } from "./ledger.ts";
+// Wave 1 speed plan task 1: every direct model call here takes the agent's one model slot as BACKGROUND work, so an owner
+// question never queues behind a sweep batch. The time limit (AbortSignal.timeout) is created inside the scheduled function,
+// so time spent waiting for the slot does not count against it. With no shared scheduler (unit tests) the call runs directly.
+import { runBackground } from "./scheduler.ts";
 
 /** pid: the journal's trusted _PID (journald sets it from the sending process), when the broker sent it (roadmap 0.5). */
 export type JournalLine = { t: string; prio: number; unit: string; msg: string; pid?: number };
@@ -220,13 +224,17 @@ export function ollamaJudge(opts: { ollamaUrl: string; model: string; timeoutMs?
 			const schema = { type: "object", properties: Object.fromEntries(ids.map((id) => [id, { type: "string", enum: ["routine", "watch", "act"] }])), required: ids };
 			let verdicts: Judged[] = batch.map(() => "unjudged");
 			try {
-				const r = await f(`${base}/api/chat`, {
-					method: "POST", headers: { "content-type": "application/json", ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}) }, signal: AbortSignal.timeout(opts.timeoutMs ?? 180_000),
-					body: JSON.stringify({ model: opts.model, stream: false, think: false, format: schema, options: { temperature: 0 },
-						messages: [{ role: "user", content: `${JUDGE_QUESTION}\n\n${state}` }] }),
+				// The slot is held until the reply's body is read (Ollama answers a non-streamed chat only when it is done).
+				const body = await runBackground(async () => {
+					const r = await f(`${base}/api/chat`, {
+						method: "POST", headers: { "content-type": "application/json", ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}) }, signal: AbortSignal.timeout(opts.timeoutMs ?? 180_000),
+						body: JSON.stringify({ model: opts.model, stream: false, think: false, format: schema, options: { temperature: 0 },
+							messages: [{ role: "user", content: `${JUDGE_QUESTION}\n\n${state}` }] }),
+					});
+					if (!r.ok) throw new Error(`HTTP ${r.status}`);
+					return (await r.json()) as any;
 				});
-				if (!r.ok) throw new Error(`HTTP ${r.status}`);
-				const ans = JSON.parse(String(((await r.json()) as any)?.message?.content ?? ""));
+				const ans = JSON.parse(String(body?.message?.content ?? ""));
 				const ok = ans && typeof ans === "object" && ids.every((id) => ["routine", "watch", "act"].includes(ans[id]));
 				if (!ok) throw new Error("reply is not one allowed verdict per line");
 				verdicts = ids.map((id) => ans[id] as Verdict);
@@ -288,12 +296,14 @@ export function clefAsk(opts: { ollamaUrl: string; model: string; token?: string
 			const lines = batch.map((g, j) => `${ids[j]}| [${g.unit || "?"}] ${g.example.slice(0, CLEF_EXAMPLE_MAX)} (x${g.count})`).join("\n");
 			const questions = Object.fromEntries(ids.map((id) => [id, { type: "choice", instructions: `How much does line ${id} matter to the administrator?`, criteria: CLEF_CRITERIA }]));
 			try {
-				const r = await f(`${base}/v1/systemone`, {
-					method: "POST", headers: { "content-type": "application/json", ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}) }, signal: AbortSignal.timeout(opts.timeoutMs ?? 60_000),
-					body: JSON.stringify({ model: opts.model, state: `${CLEF_STATE_HEAD}\n\n${lines}`, questions }),
+				const j: any = await runBackground(async () => {
+					const r = await f(`${base}/v1/systemone`, {
+						method: "POST", headers: { "content-type": "application/json", ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}) }, signal: AbortSignal.timeout(opts.timeoutMs ?? 60_000),
+						body: JSON.stringify({ model: opts.model, state: `${CLEF_STATE_HEAD}\n\n${lines}`, questions }),
+					});
+					if (!r.ok) throw new Error(`HTTP ${r.status}`);
+					return await r.json();
 				});
-				if (!r.ok) throw new Error(`HTTP ${r.status}`);
-				const j: any = await r.json();
 				const used = Number(j?.usage?.input_tokens);
 				if (!Number.isFinite(used) || used >= CLEF_INPUT_MAX) throw new Error(`input tokens ${j?.usage?.input_tokens} (missing, or near the truncation limit)`);
 				const answers = ids.map((id): ClefAnswer => {
@@ -320,11 +330,14 @@ export function clefAsk(opts: { ollamaUrl: string; model: string; token?: string
 	 *  batch. Best effort: a failure is logged and changes nothing (the model then unloads on Ollama's own idle timer). */
 	async function unloadModel() {
 		try {
-			const r = await f(`${base}/api/chat`, {
-				method: "POST", headers: { "content-type": "application/json", ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}) }, signal: AbortSignal.timeout(15_000),
-				body: JSON.stringify({ model: opts.model, keep_alive: 0 }),
+			// Background too: the unload request goes to the same single-file runner queue.
+			await runBackground(async () => {
+				const r = await f(`${base}/api/chat`, {
+					method: "POST", headers: { "content-type": "application/json", ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}) }, signal: AbortSignal.timeout(15_000),
+					body: JSON.stringify({ model: opts.model, keep_alive: 0 }),
+				});
+				if (!r.ok) throw new Error(`HTTP ${r.status}`);
 			});
-			if (!r.ok) throw new Error(`HTTP ${r.status}`);
 		} catch (e: any) {
 			opts.log?.(`log sweep: clef shadow judge could not be unloaded: ${String(e?.message ?? e).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 120)}`);
 		}

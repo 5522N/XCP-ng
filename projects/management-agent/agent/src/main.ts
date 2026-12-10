@@ -46,6 +46,8 @@ import { createSandboxTools } from "./sandbox.ts";
 import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
 import { printableLines, registerOwnSecret, scrubAll, scrubJson } from "./scrub.ts";
 import { createUi, startApprovedHarnessPlans } from "./ui.ts";
+import { classForConversation, createScheduler, isSummariserRequest, setSharedScheduler, type CallClass } from "./scheduler.ts";
+import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, autoArchiveCandidates, conversationList, lastActivity, parseArchiveRequest, type ArchiveMap } from "./archive.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -134,12 +136,56 @@ const model: Model<"openai-completions"> = {
 	contextWindow: MODEL_CONTEXT, maxTokens: MODEL_MAX_TOKENS,
 };
 const models = createModels();
+// Wave 1 speed plan task 1 (scheduler.ts): one model slot. The runner serves one request at a time, so the agent keeps the
+// queue itself: owner conversations first, then triage ("triage", "incident-*"), then background work (the log sweep's
+// direct calls, and compaction summaries that the conversation does not wait for). Per-call timing and token usage go to
+// AGENT_CALLS_LOG (default /data/model-calls.jsonl). setSharedScheduler lets logsweep.ts reach the same slot without a
+// change to the duties' wiring.
+const scheduler = createScheduler({ log: (m) => log(m) });
+setSharedScheduler(scheduler);
+// Provider session id (pi-durable's per-conversation uuid in ProviderDoc, sent as options.sessionId; NOT the conversation
+// id) → conversation id. Filled on a miss by reading ProviderDoc of the root and every named conversation; a session still
+// unknown after that is not looked up again for a minute (it is then treated as the owner's).
+const sessionConversation = new Map<string, number>();
+const sessionUnknownUntil = new Map<string, number>();
+async function conversationOfSession(sid: string): Promise<number | undefined> {
+	const hit = sessionConversation.get(sid);
+	if (hit !== undefined) return hit;
+	if ((sessionUnknownUntil.get(sid) ?? 0) > Date.now()) return undefined;
+	const map = await namesMap();
+	for (const id of [Number(root.id), ...Object.keys(map).filter((k) => Object.hasOwn(map, k)).map((k) => Number(map[k]))]) {
+		if (!Number.isSafeInteger(id) || id < 1) continue; // posInt rule: never pass an unchecked id into a Harness call
+		const doc = (await harness.snapshot(ProviderDoc as any, id as any, context)) as any;
+		if (typeof doc?.sessionId === "string") sessionConversation.set(doc.sessionId, id);
+	}
+	const found = sessionConversation.get(sid);
+	if (found === undefined) sessionUnknownUntil.set(sid, Date.now() + 60_000);
+	return found;
+}
+/** The class of one provider request. A compaction summary is background when the conversation does not wait for it
+ *  (pi-durable's conversation-owned, threshold "background" compaction); a BLOCKING one (the generation waits on it) takes
+ *  its conversation's class, or an owner question would wait behind every queued triage call. Anything unknown: owner. */
+async function classOfCall(options: any, ctx: any): Promise<CallClass> {
+	const sid = typeof options?.sessionId === "string" ? options.sessionId : undefined;
+	if (sid === undefined) return "owner";
+	const id = await conversationOfSession(sid);
+	if (id === undefined) return "owner";
+	const name = id === Number(root.id) ? "ops" : Object.entries(await namesMap()).find(([, v]) => Number(v) === id)?.[0];
+	const own = classForConversation(name);
+	if (isSummariserRequest(ctx, options)) {
+		const live = (await harness.snapshot(LiveDoc as any, id as any, context)) as any;
+		const listed: any[] = Array.isArray(live?.compactions) ? live.compactions : [];
+		// Only when every listed compaction is non-blocking is this summary certainly one nobody waits for.
+		if (listed.length > 0 && listed.every((c) => c?.blocking === false)) return "background";
+	}
+	return own;
+}
 models.setProvider(createProvider({
 	id: "ollama", name: "Ollama (agent instance)", baseUrl: OLLAMA_URL,
 	// The LLM proxy's token (F23); without one, a dummy key: the OpenAI-completions API refuses an empty one, and a bare
 	// Ollama ignores it.
 	auth: { apiKey: { name: "Ollama", resolve: async () => ({ auth: { apiKey: LLM_TOKEN ?? "ollama" } }) } },
-	models: [model], api: openAICompletionsApi(),
+	models: [model], api: scheduler.wrapStreams(openAICompletionsApi(), classOfCall),
 }));
 
 // ---- named conversations: a Session-scoped document maps names to conversation ids, so names
