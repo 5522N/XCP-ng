@@ -38,6 +38,7 @@ import { AgentDoc, AssistantEntry, createRegistry, defineDoc, Harness } from "@e
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createSkills, INSTRUCTIONS } from "./skills.ts";
 import { triagePrompt } from "./triage-prompt.ts";
+import { compactionLine, resolveCompaction } from "./compaction.ts";
 import { createWrites } from "./writes.ts";
 import { createDuties, Feed, notifyBody } from "./duties.ts";
 import { Ledger, recurringForMcp, recurringSection, triageTakes } from "./ledger.ts";
@@ -64,6 +65,9 @@ const envInt = (k: string, d: number, lo: number, hi: number) => {
 };
 const MODEL_CONTEXT = envInt("MODEL_CONTEXT", 65536, 4096, 1_048_576);
 const MODEL_MAX_TOKENS = envInt("MODEL_MAX_TOKENS", 8192, 256, Math.min(65536, MODEL_CONTEXT - 1));
+// Compaction thresholds (model.conf AGENT_COMPACT_*; compaction.ts holds the arithmetic and the limits). An invalid
+// combination stops the agent at start, like the values above.
+const COMPACTION = resolveCompaction(MODEL_CONTEXT, MODEL_MAX_TOKENS, { reserve: process.env.COMPACT_RESERVE, background: process.env.COMPACT_BACKGROUND, keepRecent: process.env.COMPACT_KEEP_RECENT });
 // The log sweep's SHADOW judge (owner's request 2026-12-08): AGENT_LOGSWEEP_JUDGE=<decision model> with
 // AGENT_LOGSWEEP_JUDGE_MODE=shadow in model.conf. It is asked after the main judge and never decides (logsweep.ts
 // withClefShadow). "shadow" is the only mode built; anything else but "off" stops the agent at start, so a typo cannot
@@ -167,9 +171,10 @@ log(SHADOW_JUDGE_MODEL ? `log sweep: shadow judge ${SHADOW_JUDGE_MODEL} on (aske
 registry.install(createSandboxTools({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(m), ownerOfConversation));
 const AGENT = { model: { provider: "ollama", modelId: MODEL_ID }, instructions: INSTRUCTIONS, maxTurns: 12 } as const;
 
+log(compactionLine(MODEL_CONTEXT, COMPACTION));
 const harness = await Harness.open(await openNodeSqliteStorage(DB), {
 	models, registry,
-	settings: { stream: { timeoutMs: 300_000 }, retry: { maxRetries: 3 } },
+	settings: { stream: { timeoutMs: 300_000 }, retry: { maxRetries: 3 }, compaction: COMPACTION },
 	onReport: (r: any) => log(`report ${r.kind}${r.reason ? ` (${r.reason})` : ""}${r.task ? ` task ${r.task.kind}` : ""}: ${String(r.error?.message ?? "")}`),
 } as any, context);
 const root = await harness.root(context, { agent: AGENT } as any);

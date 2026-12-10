@@ -24,6 +24,11 @@ services:
       MODEL_ID: ${AGENT_MODEL:?run up.sh (model.conf)}
       MODEL_CONTEXT: ${AGENT_MODEL_CONTEXT:?run up.sh (model.conf)}
       MODEL_MAX_TOKENS: ${AGENT_MODEL_MAX_TOKENS:?run up.sh (model.conf)}
+      # Compaction thresholds (model.conf AGENT_COMPACT_*; src/compaction.ts): tokens kept free for the reply, tokens
+      # below that where background compaction starts (0 = off), and tokens of recent history kept verbatim.
+      COMPACT_RESERVE: ${AGENT_COMPACT_RESERVE:-12288}
+      COMPACT_BACKGROUND: ${AGENT_COMPACT_BACKGROUND:-12288}
+      COMPACT_KEEP_RECENT: ${AGENT_COMPACT_KEEP_RECENT:-20000}
       # Log sweep findings: "1" = alerts (notified to triage), "0" = Watch-feed info only (observe mode; model.conf).
       LOGSWEEP_ALERTS: ${AGENT_LOGSWEEP_ALERTS:-0}
       # Windows guests' event-log findings as alerts too (0 = Watch-feed info only, their own observe mode).

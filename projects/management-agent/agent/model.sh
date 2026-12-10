@@ -28,8 +28,8 @@
   fi
   while IFS= read -r line || [[ -n $line ]]; do
     [[ $line =~ '^[[:space:]]*(#|$)' ]] && continue          # comment or blank line
-    # Keys: AGENT_MODEL*, AGENT_LOGSWEEP* and (phase 9) AGENT_INVENTORY*; any other line is refused.
-    if [[ ! $line =~ '^(AGENT_(MODEL|LOGSWEEP|INVENTORY)[A-Z0-9_]*)=(.*)$' ]]; then
+    # Keys: AGENT_MODEL*, AGENT_COMPACT*, AGENT_LOGSWEEP* and (phase 9) AGENT_INVENTORY*; any other line is refused.
+    if [[ ! $line =~ '^(AGENT_(MODEL|COMPACT|LOGSWEEP|INVENTORY)[A-Z0-9_]*)=(.*)$' ]]; then
       print -u2 "model.sh: malformed line in $f (want AGENT_MODEL...=value, AGENT_LOGSWEEP...=value or AGENT_INVENTORY...=value): ${line[1,60]}"
       return 1
     fi
@@ -43,6 +43,9 @@
   # agent's previous built-in values).
   [[ -n ${AGENT_MODEL_CONTEXT-} ]] || typeset -g AGENT_MODEL_CONTEXT=65536
   [[ -n ${AGENT_MODEL_MAX_TOKENS-} ]] || typeset -g AGENT_MODEL_MAX_TOKENS=8192
+  [[ -n ${AGENT_COMPACT_RESERVE-} ]] || typeset -g AGENT_COMPACT_RESERVE=12288
+  [[ -n ${AGENT_COMPACT_BACKGROUND-} ]] || typeset -g AGENT_COMPACT_BACKGROUND=12288
+  [[ -n ${AGENT_COMPACT_KEEP_RECENT-} ]] || typeset -g AGENT_COMPACT_KEEP_RECENT=20000
   [[ -n ${AGENT_LOGSWEEP_ALERTS-} ]] || typeset -g AGENT_LOGSWEEP_ALERTS=0
   [[ -n ${AGENT_LOGSWEEP_WIN_ALERTS-} ]] || typeset -g AGENT_LOGSWEEP_WIN_ALERTS=0
   [[ -n ${AGENT_INVENTORY_ALERTS-} ]] || typeset -g AGENT_INVENTORY_ALERTS=0
@@ -61,6 +64,33 @@
   # Longest single reply. 256 to 65536 tokens, and below the context window.
   if [[ ! $AGENT_MODEL_MAX_TOKENS =~ '^[0-9]{3,5}$' ]] || (( AGENT_MODEL_MAX_TOKENS < 256 || AGENT_MODEL_MAX_TOKENS > 65536 || AGENT_MODEL_MAX_TOKENS >= AGENT_MODEL_CONTEXT )); then
     print -u2 "model.sh: AGENT_MODEL_MAX_TOKENS in $f must be 256 to 65536 and below the context window: '$AGENT_MODEL_MAX_TOKENS'"
+    return 1
+  fi
+  # Compaction thresholds (src/compaction.ts holds the same rules): whole numbers; reserve >= the longest reply so an
+  # answer always fits; background >= 0 (0 = off); reserve + background below the context; keep-recent below the
+  # blocking line (context - reserve). 10# forces base ten, so a leading zero is never read as octal.
+  if [[ ! $AGENT_COMPACT_RESERVE =~ '^[0-9]{1,9}$' ]]; then
+    print -u2 "model.sh: AGENT_COMPACT_RESERVE in $f must be a whole number of tokens: '$AGENT_COMPACT_RESERVE'"
+    return 1
+  fi
+  if [[ ! $AGENT_COMPACT_BACKGROUND =~ '^[0-9]{1,9}$' ]]; then
+    print -u2 "model.sh: AGENT_COMPACT_BACKGROUND in $f must be a whole number of tokens: '$AGENT_COMPACT_BACKGROUND'"
+    return 1
+  fi
+  if [[ ! $AGENT_COMPACT_KEEP_RECENT =~ '^[0-9]{1,9}$' ]]; then
+    print -u2 "model.sh: AGENT_COMPACT_KEEP_RECENT in $f must be a whole number of tokens: '$AGENT_COMPACT_KEEP_RECENT'"
+    return 1
+  fi
+  if (( 10#$AGENT_COMPACT_RESERVE < AGENT_MODEL_MAX_TOKENS )); then
+    print -u2 "model.sh: AGENT_COMPACT_RESERVE in $f ($AGENT_COMPACT_RESERVE) must be at least AGENT_MODEL_MAX_TOKENS ($AGENT_MODEL_MAX_TOKENS) so an answer always fits"
+    return 1
+  fi
+  if (( 10#$AGENT_COMPACT_RESERVE + 10#$AGENT_COMPACT_BACKGROUND >= AGENT_MODEL_CONTEXT )); then
+    print -u2 "model.sh: AGENT_COMPACT_RESERVE + AGENT_COMPACT_BACKGROUND in $f must be below AGENT_MODEL_CONTEXT ($AGENT_MODEL_CONTEXT)"
+    return 1
+  fi
+  if (( 10#$AGENT_COMPACT_KEEP_RECENT >= AGENT_MODEL_CONTEXT - 10#$AGENT_COMPACT_RESERVE )); then
+    print -u2 "model.sh: AGENT_COMPACT_KEEP_RECENT in $f must be below the blocking line (context - reserve)"
     return 1
   fi
   # Log sweep findings as alerts (1) or Watch-feed info only (0, observe mode: the default).

@@ -21,6 +21,18 @@ AGENT_MODEL_CONTEXT=65536
 # Optional. The longest single reply (tokens; default 8192).
 AGENT_MODEL_MAX_TOKENS=8192
 
+# Optional. Compaction thresholds (tokens; agent/src/compaction.ts). pi-durable compacts a conversation by two lines:
+#   blocking   = context - AGENT_COMPACT_RESERVE            above it a run waits for a compaction
+#   background = blocking - AGENT_COMPACT_BACKGROUND        above it a compaction starts in the background
+# The defaults below give 53248 and 40960 for a 65536 context (pi-durable's own defaults, 16384 and 32768, started
+# background compaction at 16384 tokens, so conversations compacted very often). AGENT_COMPACT_BACKGROUND=0 turns
+# background compaction off. Rules (model.sh checks them): RESERVE at least AGENT_MODEL_MAX_TOKENS so an answer always
+# fits; RESERVE + BACKGROUND below the context; KEEP_RECENT (tokens of recent history kept word for word after a
+# compaction) below the blocking line. Needs up.sh.
+AGENT_COMPACT_RESERVE=12288
+AGENT_COMPACT_BACKGROUND=12288
+AGENT_COMPACT_KEEP_RECENT=20000
+
 # Optional. The hourly log sweep (agent/src/logsweep.ts), in which this model classifies new kinds of journal
 # message: 0 = findings go to the Watch feed as info only (observe mode, the default); 1 = "act" and critical findings
 # become alerts, which triage investigates. Switch to 1 after reading some real verdicts.
