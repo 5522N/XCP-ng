@@ -319,7 +319,10 @@ export function createAutopilot(d: AutopilotDeps) {
 			// failure as before, so the breaker stops it after the second denial instead of asking again each minute.
 			// A lapse means the lock was busy for the whole run window: report it as busy too, so a caller that waits for
 			// a free lock (the snapshot part) tries again next cycle instead of ending its day (REVIEW-3).
-			if (e?.status === 409 && /\bis expired\b/.test(String(e?.message ?? ""))) { st.lapsed[base] = (st.lapsed[base] ?? 0) + 1; lockWasBusy = true; return false; }
+			// W0.3: a plan approved before content-bound approvals (one waiting behind the lock when the broker was upgraded)
+			// is refused at execute with plans.ts BINDING_OLD and denied; nothing ran, so it is remade like a lapse. The text
+			// is matched here rather than imported (plans.ts imports this module); autopilot-selftest.ts uses the constant.
+			if (e?.status === 409 && /\bis expired\b|approved under the old binding/.test(String(e?.message ?? ""))) { st.lapsed[base] = (st.lapsed[base] ?? 0) + 1; lockWasBusy = true; return false; }
 			st.ledger.push({ rb, target, at: new Date(t).toISOString(), outcome: "failed", why: `could not start: ${String(e?.message ?? e).slice(0, 160)}` });
 			st.breaker[`${rb}:${target}`] = (st.breaker[`${rb}:${target}`] ?? 0) + 1;
 			return false;

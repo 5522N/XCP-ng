@@ -9,7 +9,7 @@ import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } fr
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createPlans, LAST_LINE_UNREAD, LAST_LINE_WINDOW, scrubCut } from "./plans.ts";
+import { canonicalJson, createPlans, LAST_LINE_UNREAD, LAST_LINE_WINDOW, planDigest, scrubCut } from "./plans.ts";
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 
 /** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
@@ -231,9 +231,10 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 				} as Record<string, any>,
 				hw: { running: true, enabled: true, last_complete_tick: ago(60_000), findings: [] as any[], a1_open: false, a2_open: false } as any,
 				bk: { jobs: [{ name: "vm-nightly", kind: "vm" }], recent_runs: [{ job: "vm-nightly", status: "success", started: ago(5 * H) }] } as any,
+				gate: undefined as Promise<void> | undefined, // W0.3: while set, runningVersion waits for it (execute() is then inside the lock)
 			};
 			const { pp, w, signFor, edit, disk, waitJob } = world(root, "fw-run", { deps: {
-				firmware: { catalogue: () => st.cat, runningVersion: async (c: string) => st.run[c] ?? null },
+				firmware: { catalogue: () => st.cat, runningVersion: async (c: string) => { if (st.gate) await st.gate; return st.run[c] ?? null; } },
 				hardwareStatus: () => st.hw, backups: async () => st.bk } });
 			writeFileSync(join(w.dir, "scripts", "firmware-apply.sh"), 'case $1 in ilo4-2.82) v=2.82;; h240-7.20) v=7.20;; *) v=0;; esac\nprint "args $# $1 $2"\nprint "flashing $1"\nprint "FIRMWARE_OK $1 $v"\n');
 			let n = 0;
@@ -260,6 +261,20 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			st.hw = { ...st.hw, findings: [{ key: "psu:2", level: "alert", text: "PSU 2 failed" }] };
 			check("host_firmware (host reboot): an alert finding after approval: refused inside the lock", (await refusedInLock(id)) === "refused");
 			st.hw = { ...st.hw, findings: [] };
+			// W0.3: the plan file rewritten while execute() is inside the lock (content AND its approved_digest, as one who can
+			// write the plans directory could): the copy read inside the lock no longer matches what was checked before the lock.
+			id = await approved("ilo4-2.82");
+			{
+				let open!: () => void;
+				st.gate = new Promise<void>((r) => { open = r; });
+				const fx = status(() => pp.execute(id));
+				await sleep(50);
+				edit(id, (j) => { j.resolved.sha256 = "d".repeat(64); j.approved_digest = planDigest(j); });
+				st.gate = undefined; open();
+				const fr = await fx, fg = pp.get(id) as any;
+				check("W0.3 (review focus 2): host_firmware edited inside the lock (with a recomputed approved_digest): 409 'plan changed after approval', denied, lock released, nothing started",
+					fr === "409" && fg.status === "denied" && /plan changed after approval/.test(fg.decision?.reason ?? "") && !fg.job && w.lock === undefined && !existsSync(join(w.dir, "plans", `${id}.exit`)), `${fr} ${fg.status} ${fg.decision?.reason} lock=${w.lock?.holder ?? "-"}`);
+			}
 			id = await approved("h240-7.20");
 			st.bk = { ...st.bk, recent_runs: [{ job: "vm-nightly", status: "failure", started: ago(1 * H) }] };
 			check("host_firmware (host reboot): the VM backup failed after approval: refused inside the lock", (await refusedInLock(id)) === "refused");
@@ -274,12 +289,12 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			w.src.find((v) => v.name === "lab-off").power_state = "Halted";
 			// Owner-only, defence in depth: a plan whose approval is not the owner's passkey is refused at execute.
 			const pol = await pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "fwr-pol" });
-			edit(pol.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (forged)", via: "policy" }; });
+			edit(pol.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (forged)", via: "policy" }; j.approved_digest = planDigest(j); });
 			const pr = await status(() => pp.execute(pol.id));
 			check("host_firmware: a plan approved other than by the owner's passkey is refused at execute and nothing starts", pr === "409" && pp.get(pol.id).status === "denied" && !(pp.get(pol.id) as any).job && w.lock === undefined, `${pr} ${pp.get(pol.id).status}`);
 			// An approval without `via` whose text looks like a passkey's (what approvedByPolicy() accepts for old plans) is refused too.
 			const old = await pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "fwr-novia" });
-			edit(old.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "owner (abcd:abcd:abcd:abcd)" }; });
+			edit(old.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "owner (abcd:abcd:abcd:abcd)" }; j.approved_digest = planDigest(j); });
 			const or = await status(() => pp.execute(old.id));
 			check("host_firmware: an approval without via (a passkey-looking text only) is refused at execute and nothing starts", or === "409" && pp.get(old.id).status === "denied" && !(pp.get(old.id) as any).job && w.lock === undefined, `${or} ${pp.get(old.id).status}`);
 			// The ops lock held by someone else at run time: 423, the plan stays approved, nothing starts.
@@ -861,6 +876,76 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const states = ids.map((id) => `${id === first ? "*" : ""}${pp.get(id).status}`).join(",");
 			check("scan-F14: an unreadable job log no longer stops the plans listed after it from settling; the poll still reports the error",
 				r.startsWith("crash") && ids.every((id) => pp.get(id).status === (id === first ? "executing" : "done")) && !!pp.pollHealth().last_error, `${r} ${states}`);
+		}
+		// W0.3 (roadmap 0.3, 2026-12-10): the owner's Touch ID approves this plan's CONTENT, not just its id. The challenge
+		// purpose is approve:<id>:<digest>, digest = SHA-256 of the canonical JSON of {id, verb, resolved, summary}; the
+		// digest is stored as approved_digest at every approval (passkey, policy, window, autopilot) and checked at execute.
+		{
+			const { pp, w, key, signFor, edit, disk, waitJob } = world(root, "w03");
+			const want = createHash("sha256").update('{"id":"p-x","resolved":{"a":{"c":null,"d":[2,{"y":2,"z":1}]},"b":1},"summary":"s","verb":"v"}').digest("hex");
+			check("W0.3: planDigest = SHA-256 hex of the canonical JSON (keys sorted at every depth, no whitespace) of {id, verb, resolved, summary}; other fields do not count",
+				planDigest({ id: "p-x", verb: "v", resolved: { b: 1, a: { d: [2, { z: 1, y: 2 }], c: null } }, summary: "s" } as any) === want
+				&& planDigest({ summary: "s", resolved: { a: { c: null, d: [2, { y: 2, z: 1 }] }, b: 1 }, verb: "v", id: "p-x", status: "approved", args: { q: 1 }, key: "k" } as any) === want);
+			check("W0.3: canonicalJson reads values as the plan file does (undefined keys dropped, undefined in a list is null)", canonicalJson({ b: 1, a: undefined, c: [undefined] }) === '{"b":1,"c":[null]}');
+			const a = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "w03-1" });
+			const o: any = pp.approveOptions(a.id);
+			check("W0.3: approve-options carries the digest of the plan as it stands; the listing (card) shows the same digest",
+				/^[0-9a-f]{64}$/.test(String(o.digest)) && o.digest === planDigest(disk(a.id)) && (pp.get(a.id) as any).digest === o.digest && (pp.list("pending")[0] as any)?.digest === o.digest);
+			edit(a.id, (j) => { j.resolved.uuid = "u-off"; });
+			const t1 = await status(() => pp.approve(a.id, assertWith(key, o.publicKey.challenge)));
+			check("W0.3: a plan edited between approve-options and the Touch ID is not approved (the challenge was issued for other content)", t1 === "passkey" && pp.get(a.id).status === "pending", t1);
+			edit(a.id, (j) => { j.resolved.uuid = "u-lab1"; });
+			const ap: any = await pp.approve(a.id, signFor(a.id));
+			check("W0.3: the passkey approval stores approved_digest = the digest that was signed", ap.status === "approved" && ap.approved_digest === o.digest && disk(a.id).approved_digest === o.digest);
+			edit(a.id, (j) => { j.resolved.uuid = "u-off"; });
+			const t2 = await status(() => pp.execute(a.id)), g2 = pp.get(a.id) as any;
+			check("W0.3 (review focus 2): resolved edited after approval: 409, plan denied 'plan changed after approval', XO not called, lock free",
+				t2 === "409" && g2.status === "denied" && /plan changed after approval/.test(g2.decision?.reason ?? "") && w.xo.length === 0 && w.lock === undefined, `${t2} ${g2.status} ${g2.decision?.reason}`);
+			const b = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "w03-2" });
+			await pp.approve(b.id, signFor(b.id));
+			edit(b.id, (j) => { j.summary = `${j.summary} (and nothing else)`; });
+			const t3 = await status(() => pp.execute(b.id));
+			check("W0.3: summary edited after approval: 409, denied, XO not called", t3 === "409" && pp.get(b.id).status === "denied" && w.xo.length === 0, t3);
+			// Review focus 1: a plan proposed before the change is pending with no digest at all: approve-options binds it now.
+			const c = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "w03-3" });
+			await pp.approve(c.id, signFor(c.id));
+			edit(c.id, (j) => { j.resolved = Object.fromEntries(Object.entries(j.resolved).reverse()); }); // same content, other key order
+			const ec = await pp.execute(c.id);
+			check("W0.3: an untampered plan runs (key order in the file does not matter)", ec.status === "done" && w.xo.join() === "vms/u-off/actions/start?sync=true", `${ec.status} ${w.xo.join()}`);
+			const l = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "w03-4" });
+			await pp.approve(l.id, signFor(l.id));
+			edit(l.id, (j) => { delete j.approved_digest; });
+			const t4 = await status(() => pp.execute(l.id)), g4 = pp.get(l.id) as any;
+			check("W0.3 (review focus 1): a plan approved before the change (no approved_digest) never runs: 409, denied 'approved under the old binding: propose again'",
+				t4 === "409" && g4.status === "denied" && /approved under the old binding: propose again/.test(g4.decision?.reason ?? "") && w.xo.length === 1 && w.lock === undefined, `${t4} ${g4.status} ${g4.decision?.reason}`);
+			// The re-read after execute()'s XO look-up (containment re-check): the file rewritten meanwhile, approved_digest included.
+			const r = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "w03-5" });
+			await pp.approve(r.id, signFor(r.id));
+			w.lookupMs = 300;
+			const rx = status(() => pp.execute(r.id));
+			await sleep(100);
+			edit(r.id, (j) => { j.resolved.uuid = "u-off"; j.approved_digest = planDigest(j); });
+			const t5 = await rx; w.lookupMs = 0;
+			check("W0.3: a plan rewritten during execute()'s re-read (approved_digest recomputed too) is refused: what is acted on is what was checked",
+				t5 === "409" && pp.get(r.id).status === "denied" && w.xo.length === 1 && w.lock === undefined, `${t5} ${pp.get(r.id).status} ${w.xo.join()}`);
+			// Policy approvals and the autopilot are bound too, from the plan as it is SAVED (undefined fields dropped).
+			const sp = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-w03", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "w03-6" });
+			check("W0.3: a policy approval records approved_digest of the saved plan", sp.status === "approved" && (sp.decision as any)?.via === "policy" && disk(sp.id).approved_digest === planDigest(disk(sp.id)));
+			const es = await pp.execute(sp.id);
+			check("W0.3: an untampered policy-approved plan runs", es.status === "executing" && (await waitJob(sp.id)).status === "done", es.status);
+			const sq = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-w03b", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "w03-7" });
+			edit(sq.id, (j) => { j.resolved.vcpus = 8; });
+			const t7 = await status(() => pp.execute(sq.id));
+			check("W0.3: a policy-approved plan edited afterwards is refused (409, denied)", t7 === "409" && pp.get(sq.id).status === "denied", t7);
+			const ri = await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", "autopilot-w03", "policy (autopilot test)");
+			check("W0.3: an autopilot plan records approved_digest and runs", disk(ri.id).approved_digest === planDigest(disk(ri.id)) && (await pp.execute(ri.id)).status === "executing" && (await waitJob(ri.id)).status === "done");
+			// A policy approval sent back to the owner (over quota at run time) loses its digest; the owner's approval binds anew.
+			const sb = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-w03c", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "beta", key: "w03-8" });
+			w.sandboxes.push({ name: "sbx-beta-w03", owner: "beta", vcpus: 8, memory_gib: 1, disk_gib: 10 });
+			const back = await pp.execute(sb.id);
+			check("W0.3: a policy approval sent back to the owner keeps no approved_digest", back.status === "pending" && disk(sb.id).approved_digest === undefined, back.status);
+			const ab: any = await pp.approve(sb.id, signFor(sb.id));
+			check("W0.3: the owner's later approval binds the changed card (its new summary) and it runs", ab.approved_digest === planDigest(disk(sb.id)) && (await pp.execute(sb.id)).status === "executing" && (await waitJob(sb.id)).status === "done");
 		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

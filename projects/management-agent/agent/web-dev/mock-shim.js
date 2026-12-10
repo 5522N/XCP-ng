@@ -12,7 +12,7 @@
 // them, then opens the VM and ticks rows once the page has started. Without a hash the mock-up opens like the console.
 
 import { setTransport, hooks, $ } from "./core.js";
-import { mockApi, onEvent, transcriptOf, setPending, removeVm, hwVariant, fwVariant } from "./mock-api.js";
+import { mockApi, onEvent, transcriptOf, setPending, removeVm, hwVariant, fwVariant, digestDrift } from "./mock-api.js";
 const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
 
 const hash = new URLSearchParams(location.hash.slice(1));
@@ -52,7 +52,8 @@ document.addEventListener("click", (ev) => { if (ev.target.closest?.("#logout"))
 { const realFetch = window.fetch.bind(window); window.fetch = (u, o) => (String(u).startsWith("/api/") ? Promise.resolve(new Response("{}", { status: 200, headers: { "content-type": "application/json" } })) : realFetch(u, o)); }
 // Test hook for the dev interaction test (web-dev/ui-test.mjs): change one VM's fixture so the next refresh has a real
 // difference to apply (in-place update of exactly that row).
-window.__mock = { setPending, removeVm, hwVariant, fwVariant };
+// digestDrift(on) (W0.3): approve-options then answers a digest other than the card's.
+window.__mock = { setPending, removeVm, hwVariant, fwVariant, digestDrift: (on) => { digestDrift.on = !!on; return true; } };
 
 // A visible marker in the top bar, and the scripted view once the console has started.
 setTimeout(() => {

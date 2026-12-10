@@ -33,6 +33,8 @@ const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
 export const hwVariant = { v: "ok" };
 /** "ok" or "none": which firmware fixture GET /api/view/firmware serves ("none" = no check has run yet, latest null). */
 export const fwVariant = { v: "ok" };
+/** W0.3 test hook: while on, approve-options answers a digest other than the card's (the plan changed after the card was drawn). */
+export const digestDrift = { on: false };
 const refresh = { runningUntil: 0, last: new Map() };
 
 export async function mockApi(path, opts = {}) {
@@ -84,7 +86,11 @@ export async function mockApi(path, opts = {}) {
 	}
 	const appr = p.match(/^\/api\/approvals\/([^/]+)\/(approve-options|approve|deny)$/);
 	if (appr) {
-		if (appr[2] === "approve-options") return json({ publicKey: { challenge: "AAAA", allowCredentials: [{ type: "public-key", id: "AAAA" }], timeout: 60000, rpId: "localhost" } });
+		// W0.3: the reply carries the digest of the plan as the broker holds it now (the card's own, unless the drift hook is on).
+		if (appr[2] === "approve-options") {
+			const shown = MOCK_MISC.approvals.pending.find((x) => x.id === appr[1])?.digest ?? "";
+			return json({ digest: digestDrift.on ? "0bad" + "0".repeat(60) : shown, publicKey: { challenge: "AAAA", allowCredentials: [{ type: "public-key", id: "AAAA" }], timeout: 60000, rpId: "localhost" } });
+		}
 		// The decided plan leaves "pending" and shows under "recent decisions" (approved plans can still be withdrawn there).
 		const plan = MOCK_MISC.approvals.pending.find((x) => x.id === appr[1]) ?? MOCK_MISC.approvals.recent.find((x) => x.id === appr[1]);
 		const status = appr[2] === "deny" ? "denied" : "approved";

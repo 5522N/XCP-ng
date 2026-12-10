@@ -5,6 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAutopilot, failedTargetsFromPatchLog, failedVmsFromPatchLog, krScript, parseKr, unattendedPatchRefusal } from "./autopilot.ts";
+import { BINDING_OLD } from "./plans.ts";
 
 export async function autopilotSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const NOW = Date.parse("2026-12-02T11:00:00Z");
@@ -44,6 +45,8 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		// plan lapses (status expired, execute answers 409) once it has waited more than 45 min (RUN_WINDOW_MS).
 		let xoDown = false;
 		let waiting: Record<string, number> = {}, dom0Down = false, lockFollowsPlans = false, failUuids: string[] = [];
+		// W0.3: keys whose approved plan dates from before content-bound approvals: execute refuses it as plans.ts does.
+		let oldBinding: string[] = [];
 		const deps = {
 			stateDir: dir, configFile: cfgFile, now: () => now,
 			dom0: async () => { if (dom0Down) throw new Error("dom0: ssh: connect timed out"); return Object.entries(host).map(([n, h]) => `KR|${n}|u-${n}|${h.power}|${h.tags ?? ""}|${h.ip ?? ""}|${h.audit ?? ""}|${h.started ?? ""}`).join("\n"); },
@@ -55,6 +58,7 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 				return { os: "linux" as const, uuid: vmNow[vm]?.uuid ?? fakeUuid(vm), tags: vmNow[vm]?.tags ?? [] }; },
 			withdrawPatchPlans: async (vm: string) => { withdrawn.push(vm); return 1; },
 			runPlan: async (verb: string, args: any, _s: string, key: string, by: string) => {
+				if (oldBinding.includes(key)) { const e: any = new Error(`plan p-old refused: ${BINDING_OLD}`); e.status = 409; throw e; }
 				if (waiting[key] !== undefined && now - waiting[key] > 45 * 60_000) { const e: any = new Error("plan p-lapsed is expired; only an approved plan runs"); e.status = 409; throw e; }
 				if (lockBusy || (lockFollowsPlans && Object.values(statusOf).includes("executing"))) { waiting[key] ??= now; const e: any = new Error("operation lock: busy"); e.status = 423; throw e; }
 				delete waiting[key];
@@ -130,6 +134,15 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		lockBusy = false; await ap.tick();
 		const brk = (ap.status() as any).breaker, failedLedger = (ap.status() as any).recent.filter((l: any) => l.outcome === "failed").length;
 		check("autopilot: a plan that lapsed behind a lock busy for 100 min is remade, not counted (breaker shut, VM started)", verbs().join() === "rb_start:a" && !Object.keys(brk).length && failedLedger === 0, `${verbs().join()} ${JSON.stringify(brk)} failed=${failedLedger}`);
+		// W0.3: a runbook plan approved before content-bound approvals (waiting behind the lock at deploy) is refused at
+		// execute; nothing ran, so it is remade under a fresh key, as a lapse is, and the breaker is not touched.
+		ap = fresh(); now = NOW;
+		await ap.tick(); now += 11 * 60_000;
+		{ const x = new Date(now), two = (n: number) => String(n).padStart(2, "0"); oldBinding = [`autopilot-start-a-${x.getFullYear()}-${two(x.getMonth() + 1)}-${two(x.getDate())}-0`]; } // autopilot.ts day(): local date
+		await ap.tick(); now += 60_000; await ap.tick(); oldBinding = [];
+		const brk3 = (ap.status() as any).breaker, failed3 = (ap.status() as any).recent.filter((l: any) => l.outcome === "failed").length;
+		check("autopilot (W0.3): a plan refused as 'approved under the old binding' is remade under a fresh key, not counted (breaker shut, VM started)",
+			verbs().join() === "rb_start:a" && /-r1$/.test(plans[0]?.key ?? "") && !Object.keys(brk3).length && failed3 === 0, `${verbs().join()} ${plans[0]?.key} ${JSON.stringify(brk3)} failed=${failed3}`);
 		// breaker: two failed starts in a row, then it stops.
 		ap = fresh(); now = NOW;
 		for (let k = 0; k < 3; k++) {

@@ -3,7 +3,8 @@
 //   create   POST /v1/plans {verb, args, key, ttl_s}  validated and resolved against XO now (VM uuid,
 //            power state, exact spec); the `xo` VM and unknown names are refused; same key → same plan
 //   approve  POST /v1/plans/<id>/approve-options, then /approve {assertion}: a registered passkey with
-//            user verification (Touch ID) must sign a challenge issued for exactly this plan
+//            user verification (Touch ID) must sign a challenge issued for exactly this plan's CONTENT
+//            (W0.3: purpose approve:<id>:<planDigest>; the digest is kept as approved_digest and checked at execute)
 //   deny     POST /v1/plans/<id>/deny: no passkey needed (denying is always safe)
 //   expire   a pending plan past its expiry is expired, lazily, wherever it is read
 //   execute  POST /v1/plans/<id>/execute: only an approved, unexecuted plan; takes the operation lock;
@@ -15,7 +16,7 @@
 // (every 5 s, and once at start) settles finished jobs, releases the lock, and marks jobs whose process
 // vanished without an exit code as "interrupted". Plans and job logs live in STATE_DIR/plans/.
 import { spawn, spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { unattendedPatchRefusal } from "./autopilot.ts";
@@ -43,7 +44,35 @@ export type Plan = {
 	result?: unknown; job?: { pid: number; pidStart?: string; started: string; finished?: string; exit?: number; log: string; exitFile: string };
 	/** R8 (host_firmware only): how far the job log has been read for PUSH lines (bytes) and how many pushes were sent. */
 	pushes?: { offset: number; sent: number };
+	/** W0.3: planDigest() of the plan at the moment it was approved (by any route: passkey, policy, window, autopilot).
+	 *  execute() refuses a plan whose content no longer has this digest, and one approved before the field existed. Plan
+	 *  files written before W0.3 simply lack it (still readable). */
+	approved_digest?: string;
 };
+
+/** W0.3: canonical JSON of a value as the plan FILE holds it: first a JSON round trip (undefined object fields dropped,
+ *  undefined in a list becomes null, exactly as save() and load() do, so a digest taken in memory at a policy approval
+ *  equals one taken from the file at execute), then keys sorted at every depth (code-unit order), lists kept in order,
+ *  no whitespace. */
+export function canonicalJson(v: unknown): string {
+	const canon = (x: unknown): string => {
+		if (x === null || typeof x !== "object") return JSON.stringify(x);
+		if (Array.isArray(x)) return `[${x.map(canon).join(",")}]`;
+		const o = x as Record<string, unknown>;
+		return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canon(o[k])}`).join(",")}}`;
+	};
+	const text = JSON.stringify(v);
+	return text === undefined ? "null" : canon(JSON.parse(text));
+}
+/** W0.3: what the owner's approval is bound to: SHA-256 (hex) of the canonical JSON of the plan's id, verb, resolved
+ *  arguments and summary (the card's text). Status, decision, key, args, job and the other bookkeeping fields are
+ *  outside it: they change during a plan's life without changing what it does (execute() acts on `resolved` only). */
+export function planDigest(p: Pick<Plan, "id" | "verb" | "resolved" | "summary">): string {
+	return createHash("sha256").update(canonicalJson({ id: p.id, verb: p.verb, resolved: p.resolved, summary: p.summary })).digest("hex");
+}
+/** W0.3: the refusal texts (the brief's words; the self-test and the autopilot match them). */
+export const BINDING_CHANGED = "plan changed after approval";
+export const BINDING_OLD = "approved under the old binding: propose again";
 
 type Deps = {
 	stateDir: string; scripts: string; env: NodeJS.ProcessEnv;
@@ -292,6 +321,30 @@ export function createPlans(d: Deps) {
 	};
 	const bad = (m: string) => new d.VerbError(400, m);
 	const holder = (p: Plan) => `broker-plan:${p.id}`;
+	/** W0.3: every approval goes through here (passkey, policy, window, autopilot), so every approved plan carries the
+	 *  digest of its content as approved. Call it AFTER the last change to resolved or summary. */
+	const markApproved = (p: Plan, by: string, via: "passkey" | "policy" | "autopilot") => {
+		p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by, via };
+		p.approved_digest = planDigest(p);
+	};
+	/** W0.3: an approval withdrawn at run time (contained, over quota, window closed): the plan waits for the owner again
+	 *  and its old digest goes with the approval; the owner's next approval binds the changed card. */
+	const backToOwner = (p: Plan) => { p.status = "pending"; p.decision = undefined; delete p.approved_digest; };
+	/** W0.3: why this approved plan must not run, or null. `expect` is the digest checked earlier in the same execute():
+	 *  a copy read again later (after an await) must be the SAME content, not merely self-consistent, since whoever can
+	 *  rewrite a plan file can rewrite its approved_digest too. */
+	const bindingRefusal = (p: Plan, expect?: string): string | null => {
+		if (typeof p.approved_digest !== "string" || !/^[0-9a-f]{64}$/.test(p.approved_digest)) return BINDING_OLD;
+		const now = planDigest(p);
+		return now !== p.approved_digest || (expect !== undefined && now !== expect) ? BINDING_CHANGED : null;
+	};
+	/** W0.3: refuse a plan whose binding failed: lock released (when this plan holds it), plan denied, 409. Never returns. */
+	const refuseBinding = (p: Plan, why: string, lockHeld: boolean): never => {
+		if (lockHeld) d.lockRelease(holder(p));
+		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
+		d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${why}; nothing was changed.`).catch(() => {});
+		throw new d.VerbError(409, `plan ${p.id} refused: ${why}`);
+	};
 
 	function load(id: string): Plan {
 		if (!/^p-[a-z0-9]{10,40}$/.test(id) || !existsSync(file(id))) throw new d.VerbError(404, `no plan ${id}`);
@@ -693,7 +746,7 @@ export function createPlans(d: Deps) {
 		// Policy approval (S5): sandbox create inside the quota, and sandbox reset, need no Touch ID; since F16 (2026-12-02)
 		// only for the caller's own sandbox (`by` is the acting owner, `owner` the sandbox's).
 		if (POLICY_APPROVED.has(p.verb) && !((resolved as any).over_quota?.length) && !(resolved as any).contained && (resolved as any).by === (resolved as any).owner) {
-			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (PHASE7.md S5: sandbox within quota)", via: "policy" };
+			markApproved(p, "policy (PHASE7.md S5: sandbox within quota)", "policy");
 			save(p);
 			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by policy (sandbox within quota, PHASE7.md S5).`);
 			return p;
@@ -709,7 +762,7 @@ export function createPlans(d: Deps) {
 				else {
 					(p.resolved as any).delegation = w.id;
 					p.summary = `${summary} [inside window ${w.id} for "${w.conversation}", until ${w.end.slice(11, 16)} UTC]`;
-					p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: `delegation ${w.id} (window approved by the owner: ${w.approved_by})`, via: "policy" };
+					markApproved(p, `delegation ${w.id} (window approved by the owner: ${w.approved_by})`, "policy"); // after resolved.delegation and summary
 					save(p);
 					await d.logmd(`Agent plan** \`${p.id}\`: ${p.summary}. Approved by the owner's window ${w.id}.`);
 					return p;
@@ -718,7 +771,7 @@ export function createPlans(d: Deps) {
 		}
 		// Phase 8: an emergency containment the policy allows runs at once.
 		if (p.verb === "vm_contain" && (resolved as any).policy) {
-			p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: String((resolved as any).policy), via: "policy" };
+			markApproved(p, String((resolved as any).policy), "policy");
 			save(p);
 			await d.logmd(`Agent plan** \`${p.id}\`: ${summary}. Approved by ${(resolved as any).policy}.`);
 			return p;
@@ -738,24 +791,30 @@ export function createPlans(d: Deps) {
 		const same = all().find((p) => p.key === key && p.verb === verb && isInternal(p));
 		if (same) return same;
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb, args, resolved: args, summary,
-			created: new Date().toISOString(), expires: new Date(Date.now() + 3600_000).toISOString(), status: "approved",
-			decision: { kind: "approved", at: new Date().toISOString(), by, via: "autopilot" } };
+			created: new Date().toISOString(), expires: new Date(Date.now() + 3600_000).toISOString(), status: "pending" };
+		markApproved(p, by, "autopilot");
 		save(p);
 		await d.logmd(`Autopilot plan** \`${p.id}\`: ${summary}. Approved by ${by}.`);
 		return p;
 	}
 
+	/** W0.3: the challenge is issued for this plan's CONTENT as it stands now (purpose approve:<id>:<digest>), and the reply
+	 *  carries the digest, so the console can check it is the content its card shows before asking for Touch ID. */
 	function approveOptions(id: string) {
 		const p = load(id);
 		if (p.status !== "pending") throw new d.VerbError(409, `plan ${id} is ${p.status}`);
-		return { plan: p, ...(d.approvalOptions(`approve:${p.id}`) as object) };
+		const digest = planDigest(p);
+		return { plan: p, digest, ...(d.approvalOptions(`approve:${p.id}:${digest}`) as object) };
 	}
+	/** The digest is recomputed from the plan file read NOW (never taken from the request): a plan edited after
+	 *  approve-options no longer matches the challenge's purpose, and the assertion is refused. */
 	async function approve(id: string, assertion: any): Promise<Plan> {
 		const p = load(id);
 		if (p.status !== "pending") throw new d.VerbError(409, `plan ${id} is ${p.status}`);
-		const c = d.verifyApproval(assertion, `approve:${p.id}`); // throws on anything wrong
-		p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by: `${c.label} (${c.fingerprint})`, via: "passkey" }; save(p);
-		await d.logmd(`Owner approved plan** \`${p.id}\` with passkey ${c.fingerprint} (Touch ID): ${p.summary}.`);
+		const digest = planDigest(p);
+		const c = d.verifyApproval(assertion, `approve:${p.id}:${digest}`); // throws on anything wrong
+		markApproved(p, `${c.label} (${c.fingerprint})`, "passkey"); save(p);
+		await d.logmd(`Owner approved plan** \`${p.id}\` with passkey ${c.fingerprint} (Touch ID; content ${digest.slice(0, 8)}): ${p.summary}.`);
 		return p;
 	}
 	/** `opts.pendingOnly` (H19, agent-tools REVIEW-4): a caller withdrawing its own proposal (the agent's triage contain)
@@ -803,7 +862,7 @@ export function createPlans(d: Deps) {
 	 *  Otherwise firmware-apply.sh <key> <sha256> starts at once as a job; settle() calls it done only on exit 0 AND a last line of
 	 *  exactly "FIRMWARE_OK <key> <to>". The job reads the catalogue again by key after this check; the approved SHA-256
 	 *  it is given (R5) lets it refuse an entry changed in that instant. */
-	async function executeFirmware(p0: Plan): Promise<Plan> {
+	async function executeFirmware(p0: Plan, bound: string): Promise<Plan> {
 		let p = p0;
 		const r = p.resolved as any;
 		// Stricter than approvedByPolicy(), which reads a decision without `via` (a plan from before `via` existed) by its text:
@@ -839,6 +898,10 @@ export function createPlans(d: Deps) {
 		try { again = load(p.id); } catch (x) { d.lockRelease(holder(p)); throw x; }
 		if (again.status !== "approved") { d.lockRelease(holder(p)); return again; }
 		p = again;
+		// W0.3: the copy read inside the lock must be the content checked before it (`bound`); `r` (the job's arguments) is
+		// from that first copy, so equal digests mean the job gets exactly what the owner approved.
+		const nb = bindingRefusal(p, bound);
+		if (nb) refuseBinding(p, nb, true);
 		if (why) {
 			d.lockRelease(holder(p));
 			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
@@ -873,7 +936,12 @@ export function createPlans(d: Deps) {
 		let p = load(id);
 		if (["executing", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
 		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
-		if (p.verb === "host_firmware") return executeFirmware(p);
+		// W0.3: whoever approved it (passkey, policy, window, autopilot), the plan runs only with the content it was approved
+		// with. A plan approved before approved_digest existed is never run: it is denied and must be proposed again.
+		// `bound` is checked again on every later re-read of the file in this call.
+		{ const nb = bindingRefusal(p); if (nb) refuseBinding(p, nb, false); }
+		const bound = p.approved_digest as string;
+		if (p.verb === "host_firmware") return executeFirmware(p, bound);
 		// Containment is re-checked NOW (F08), not only at proposal: a plan approved before its VM was contained must not
 		// run on the contained VM without the owner. The broker's VM list is cached (10 s) and a containment done by hand
 		// with vm-contain.sh does not clear it, so the cache is dropped first; a failed look-up stops the run (the plan
@@ -888,12 +956,13 @@ export function createPlans(d: Deps) {
 			const again = load(id);
 			if (again.status !== "approved") return again;
 			p = again;
+			{ const nb = bindingRefusal(p, bound); if (nb) refuseBinding(p, nb, false); } // W0.3: the same content after the await
 			if ((vmNow.tags ?? []).includes("contained")) {
 				if (p.verb === "sandbox_reset" && (!rc.contained || approvedByPolicy(p))) {
 					// A reset proposed while the sandbox was free (approved by policy, or by the owner not knowing it would be
 					// contained) loses its approval and goes back to the owner, flagged contained, exactly as a reset
 					// proposed after the containment does: the owner approves it knowingly with Touch ID, or not at all.
-					p.status = "pending"; p.decision = undefined; p.resolved = { ...rc, contained: true };
+					backToOwner(p); p.resolved = { ...rc, contained: true };
 					p.summary = `${p.summary} — CONTAINED since it was approved: the reset wipes the evidence, so it needs the owner`;
 					p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
 					await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}. Approval withdrawn at run time: ${rc.vm} is contained now.`);
@@ -930,8 +999,9 @@ export function createPlans(d: Deps) {
 			const again = load(id); // the same after this await (REVIEW-1)
 			if (again.status !== "approved") return again;
 			p = again;
+			{ const nb = bindingRefusal(p, bound); if (nb) refuseBinding(p, nb, false); } // W0.3
 			if (q.over.length) {
-				p.status = "pending"; p.decision = undefined; p.summary = `${p.summary} (OVER QUOTA at run time: ${q.over.join("; ")})`;
+				backToOwner(p); p.summary = `${p.summary} (OVER QUOTA at run time: ${q.over.join("; ")})`;
 				p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
 				await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}. Policy approval withdrawn: the quota no longer fits.`);
 				return p;
@@ -980,7 +1050,7 @@ export function createPlans(d: Deps) {
 		if ((p.verb === "vm_setup" || p.verb === "vm_exec") && (p.resolved as any).delegation) {
 			const w = d.delegations?.get(String((p.resolved as any).delegation));
 			if (!w || w.ended || Date.parse(w.end) <= Date.now()) {
-				p.status = "pending"; p.decision = undefined; p.summary = `${p.summary} — its WINDOW CLOSED before it ran: it needs the owner now`;
+				backToOwner(p); p.summary = `${p.summary} — its WINDOW CLOSED before it ran: it needs the owner now`;
 				delete (p.resolved as any).delegation;
 				p.expires = new Date(Date.now() + 86400_000).toISOString(); save(p);
 				await d.logmd(`Plan back to the owner** \`${p.id}\`: ${p.summary}.`);
@@ -1246,7 +1316,8 @@ export function createPlans(d: Deps) {
 		return { id: p.id, status: p.status, summary: p.summary, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : null, result: p.result,
 			output: scrubCut(out, JOB_VIEW_MAX, "tail", d.scrub, cutAtStart) };
 	}
-	const view = (p: Plan) => ({ ...p, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined });
+	// `digest` (W0.3) is computed for the reader (the console's card shows its first 8 hex), never saved.
+	const view = (p: Plan) => ({ ...p, digest: planDigest(p), job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined });
 
 	// Settle at once (jobs that ended or died while the broker was down), then every few seconds.
 	poll().catch(pollLogged);

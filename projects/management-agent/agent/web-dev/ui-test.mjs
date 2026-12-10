@@ -191,6 +191,19 @@ check("inspector from a cold network tab has its place in the fleet order", (awa
 await key("]"); check("and ] steps to the next VM", (await inspTitle()) !== "db-01");
 await key("Escape");
 
+// W0.3: the card shows the first 8 hex of the plan's content digest; when approve-options answers another digest (the plan
+// changed after the card was drawn) nothing is signed: no Touch ID, a refusal naming both, the buttons stay disabled until
+// the card is redrawn from the broker's list.
+const cardDigest = () => ev(`(() => { const r = [...document.querySelectorAll("#approvals .plan .meta-row")].find((x) => x.querySelector("dt")?.textContent === "digest"); return r ? r.querySelector("dd").textContent : ""; })()`);
+check("W0.3: the approval card shows 'digest' with the first 8 hex of the plan's content digest", (await cardDigest()) === "5e0d2c7a", await cardDigest());
+await ev(`window.__mock.digestDrift(true)`);
+await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(400);
+const driftText = await ev(`document.querySelector("#approvals .plan .outcome")?.textContent ?? ""`);
+check("W0.3: a digest from approve-options other than the card's stops before Touch ID: nothing approved, buttons disabled",
+	/changed since this card was drawn/.test(driftText) && /5e0d2c7a/.test(driftText) && /0bad0000/.test(driftText) && !/Approved/.test(driftText)
+	&& (await ev(`[...document.querySelectorAll("#approvals .plan[data-plan] button")].every((b) => b.disabled)`)) === true, driftText); // not the window card
+await ev(`window.__mock.digestDrift(false)`); await wait(6500); // the card is redrawn from the list
+check("W0.3: after the refusal the card is redrawn and can be approved again", (await ev(`[...document.querySelectorAll("#approvals .plan button")].some((b) => /approve/.test(b.textContent) && !b.disabled)`)) === true);
 // Moved features: approvals (fake Touch ID in the mock-up), emergency stop, send and the streamed reply, theme, density.
 await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(1500);
 check("approve with Touch ID runs the ceremony and reports", /Approved/.test(await ev(`document.querySelector("#approvals .plan .outcome")?.textContent ?? ""`)));

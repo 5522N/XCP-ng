@@ -3,6 +3,10 @@
 //
 // The broker issues the challenge (bound to this plan), verifies the signature and records the decision; this page only
 // runs navigator.credentials and relays. Deny needs no passkey. The summary shown is the broker's own text.
+//
+// W0.3 (2026-12-10): the broker binds the challenge to the plan's CONTENT (a SHA-256 digest of its id, verb, resolved
+// arguments and summary). The card shows the first 8 hex of the digest it was drawn with, and approve stops before Touch
+// ID when approve-options answers a different digest: the owner never signs content the card does not show.
 
 import { $, $$, h, api, fmtDate } from "./core.js";
 
@@ -24,15 +28,24 @@ const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_
 	// Phase 10 stage 3: a delegated window (changes on the named VMs without asking, for the named conversation).
 	vm_delegate: "OPEN A WINDOW (changes without asking)" };
 
+/** W0.3: how long a card refused for a changed digest stays as it is (buttons disabled, the refusal readable) before it
+ *  is redrawn from the broker's list with the plan as it is now. */
+const STALE_HOLD_MS = 6000;
+class DigestChanged extends Error {}
+
 async function decide(p, kind, card) {
 	const out = $(".outcome", card);
+	let stale = false;
 	approvals.busy.add(p.id);
 	$$("button", card).forEach((b) => { b.disabled = true; });
 	try {
 		if (kind === "approve") {
 			if (!window.PublicKeyCredential) throw new Error("this browser has no WebAuthn; use Chrome or Safari on this Mac at http://localhost:8470");
 			const o = await api(`/api/approvals/${p.id}/approve-options`, { method: "POST", body: "{}" });
-			out.className = "outcome"; out.textContent = "Touch ID…";
+			// The challenge is for the content the broker holds NOW; sign only if that is the content this card shows.
+			const shown = String(p.digest ?? ""), now = String(o.digest ?? "");
+			if (!/^[0-9a-f]{64}$/.test(now) || now !== shown) throw new DigestChanged(`the plan changed since this card was drawn (card ${shown.slice(0, 8) || "none"}, now ${now.slice(0, 8) || "none"}): nothing was approved; the card is redrawn with the plan as it is now, read it again`);
+			out.className = "outcome"; out.textContent = `Touch ID… (content ${now.slice(0, 8)})`;
 			const pk = o.publicKey;
 			const cred = await navigator.credentials.get({ publicKey: { ...pk, challenge: b64uToBuf(pk.challenge), allowCredentials: pk.allowCredentials.map((c) => ({ ...c, id: b64uToBuf(c.id) })) } });
 			const assertion = { id: cred.id, clientDataJSON: bufToB64u(cred.response.clientDataJSON), authenticatorData: bufToB64u(cred.response.authenticatorData), signature: bufToB64u(cred.response.signature) };
@@ -50,18 +63,26 @@ async function decide(p, kind, card) {
 		// (plain fetch, as before phase 9: api() would send the page to the login page on a 401 and hide the message below)
 		fetch("/api/ui/client-error", { method: "POST", headers: { "x-requested-with": "vmh000-ui", "content-type": "application/json" }, body: JSON.stringify({ what: `${kind} ${p.id}`, name: e.name, message: e.message }) }).catch(() => {});
 		out.className = "outcome error";
+		if (e instanceof DigestChanged) {
+			// Keep this card (busy) with its buttons disabled for a moment, then redraw the list: the new card shows the new content.
+			stale = true; out.textContent = `Not done: ${e.message}`;
+			setTimeout(() => { approvals.busy.delete(p.id); renderApprovals(); }, STALE_HOLD_MS);
+			return;
+		}
 		// Only a WebAuthn origin error (SecurityError) is the address's fault; any other error says what it is.
 		out.textContent = e.name === "SecurityError" && location.hostname !== "localhost" ? `Passkeys only work at http://localhost:8470 (this page is ${location.host}). Open the console there and approve again.`
 			: e.name === "NotAllowedError" ? `Touch ID was cancelled, timed out or not allowed (${e.message}): nothing was approved. Try again, or deny.` : `Not done: ${e.name}: ${e.message}`;
 		$$("button", card).forEach((b) => { b.disabled = false; });
-	} finally { approvals.busy.delete(p.id); }
+	} finally { if (!stale) approvals.busy.delete(p.id); }
 }
 
 function planCard(p) {
 	// Nested values (sandbox_create's quota_after object, over_quota array) are shown as JSON: String() would print
 	// "[object Object]" and hide the quota figures (E082). Plain values and null print as before.
 	const rows = [["action", VERB_LABEL[p.verb] ?? p.verb], ...Object.entries(p.resolved ?? {}).map(([k, v]) => [k, v !== null && typeof v === "object" ? JSON.stringify(v) : String(v)]),
-		["requested", fmtDate(p.created)], ["plan", p.id]];
+		["requested", fmtDate(p.created)], ["plan", p.id],
+		// W0.3: the first 8 hex of the content digest the owner's Touch ID will be bound to (textContent, like every row).
+		["digest", /^[0-9a-f]{64}$/.test(String(p.digest ?? "")) ? p.digest.slice(0, 8) : "unknown (cannot be approved)"]];
 	const card = h("article", { class: "plan", "data-plan": p.id },
 		h("span", { class: "label", text: "| approval needed" }),
 		h("div", { class: "summary", text: p.summary }),
