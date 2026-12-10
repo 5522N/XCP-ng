@@ -12,6 +12,7 @@
 //     current value is the newest base revision plus the deltas after it, rebuilt here with chord's `apply`,
 //     exactly as pi-durable's storage.materializeDocument does.
 //   - Everything read is data (guest text may be in tool results): it is stored as text, never executed.
+import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { apply } from "@earendil-works/chord/delta";
 import { saveCase, RESULT_LIMIT, type Case, type RecordedCall } from "./cases.ts";
@@ -55,6 +56,7 @@ function buildCase(convName: string, sub: any, entries: any[]): Case | "compacte
 				name: String(part.name), args: part.arguments ?? {},
 				result: r ? textOf(r.content).slice(0, RESULT_LIMIT) : "",
 				isError: r ? r.isError === true : true,
+				...(r ? {} : { missing: true as const }),
 			});
 		}
 	}
@@ -64,8 +66,20 @@ function buildCase(convName: string, sub: any, entries: any[]): Case | "compacte
 	};
 }
 
+/** One warning line when the store file's header says WAL mode (bytes 18 and 19 are both 2) but no `-wal` file sits
+ *  beside it: such a copy opens without error and silently shows OLDER data, so recent investigations would be missing.
+ *  Returns the line, or undefined when there is nothing to warn about (a missing or short file is left to SQLite). */
+export function walWarning(storeFile: string): string | undefined {
+	let head = Buffer.alloc(20);
+	try { const fd = fs.openSync(storeFile, "r"); try { fs.readSync(fd, head, 0, 20, 0); } finally { fs.closeSync(fd); } } catch { return undefined; }
+	if (head[18] !== 2 || head[19] !== 2 || fs.existsSync(`${storeFile}-wal`)) return undefined;
+	return `store is in WAL mode but ${storeFile}-wal is missing: recent investigations may be absent`;
+}
+
 /** Extract the cases of the named conversations from a store file into `outDir`; returns the three counts. */
 export function extract(storeFile: string, outDir: string, convs: string[] = ["triage"]): { cases: number; compacted: number; unfinished: number } {
+	const warn = walWarning(storeFile);
+	if (warn) console.warn(warn.replace(/[\u0000-\u001f]/g, " "));
 	const db = new DatabaseSync(storeFile, { readOnly: true });
 	const out = { cases: 0, compacted: 0, unfinished: 0 };
 	try {

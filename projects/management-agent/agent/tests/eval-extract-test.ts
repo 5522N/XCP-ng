@@ -9,10 +9,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { saveCase, loadCases, loadLabels, defaultLabel, type Case } from "../eval/cases.ts";
-import { extract } from "../eval/extract.ts";
+import { extract, walWarning } from "../eval/extract.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -20,13 +20,14 @@ const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; co
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "eval-extract-test-"));
 const storeFile = path.join(tmp, "store.sqlite");
 const db = new DatabaseSync(storeFile);
-db.exec(`
+function db0schema() { return `
 CREATE TABLE conversations (id INTEGER PRIMARY KEY, owner_conversation_id INTEGER, owner_task_id INTEGER, record TEXT NOT NULL CHECK (json_valid(record))) STRICT;
 CREATE TABLE entries (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, head INTEGER, commit_seq INTEGER NOT NULL, record TEXT NOT NULL CHECK (json_valid(record))) STRICT;
 CREATE TABLE submissions (id INTEGER PRIMARY KEY, conversation_id INTEGER NOT NULL, request_id TEXT, status TEXT NOT NULL CHECK (status IN ('queued','placed','done','unanswered')), record TEXT NOT NULL CHECK (json_valid(record))) STRICT;
 CREATE TABLE documents (id INTEGER PRIMARY KEY, kind TEXT NOT NULL, family INTEGER NOT NULL, key_value TEXT NOT NULL, scope_kind TEXT NOT NULL, owner_id INTEGER NOT NULL, created_at INTEGER NOT NULL, retired_at INTEGER, record TEXT NOT NULL CHECK (json_valid(record))) STRICT;
 CREATE TABLE document_revisions (document_id INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, version INTEGER NOT NULL, content TEXT NOT NULL CHECK (json_valid(content)), PRIMARY KEY (document_id, seq)) STRICT;
-`);
+`; }
+db.exec(db0schema());
 
 const TRIAGE = 10, OTHER = 20;
 // Names document: base revision names only "triage"; a later delta (chord op "s": set path) adds "chat".
@@ -119,6 +120,38 @@ check("loadLabels reads a reviewed label by id", lm.get("t-100")?.reviewed === t
 // CLI line, run as a child process on the same store.
 const cli = execFileSync("node", [path.join(import.meta.dirname, "../eval/extract.ts"), storeFile, path.join(tmp, "cases4")], { encoding: "utf8" });
 check("CLI prints the one-line summary", cli === "cases 1, skipped compacted 1, skipped unfinished 1\n", JSON.stringify(cli));
+
+// missing: set only for a call with no result entry (here: a fresh store with one orphan call).
+check("missing is absent on calls that have a result", c.calls.every((k) => k.missing === undefined));
+const mdb = new DatabaseSync(path.join(tmp, "m.sqlite"));
+mdb.exec(db0schema());
+mdb.prepare("INSERT INTO documents VALUES (1, 'vmh000.conversation-names', 0, '', 'session', 0, 1, NULL, '{}')").run();
+mdb.prepare("INSERT INTO document_revisions VALUES (1, 1, 'base', 1, ?)").run(JSON.stringify({ byName: { triage: 1 } }));
+const ins = (id: number, kind: string, model: any[]) => mdb.prepare("INSERT INTO entries VALUES (?, 1, NULL, ?, ?)").run(id, id, JSON.stringify({ id, conversationId: 1, kind, model }));
+ins(1, "pi.user", [user("q")]);
+ins(2, "pi.assistant", [asst({ type: "toolCall", id: "a", name: "vm_get", arguments: {} }, { type: "toolCall", id: "b", name: "vm_list", arguments: {} })]);
+ins(3, "pi.tool-result", [result("a", "vm_get", "ok")]);
+ins(4, "pi.assistant", [asst({ type: "text", text: "done" })]);
+mdb.prepare("INSERT INTO submissions VALUES (1, 1, NULL, 'done', ?)").run(JSON.stringify({ id: 1, conversationId: 1, type: "input", entry: 1, answer: 4 }));
+mdb.close();
+extract(path.join(tmp, "m.sqlite"), path.join(tmp, "casesm"));
+const mc = loadCases(path.join(tmp, "casesm"))[0];
+check("missing: true only on the call without a result entry", mc?.calls[0].missing === undefined && mc?.calls[1].missing === true && mc?.calls[1].result === "" && mc?.calls[1].isError === true, JSON.stringify(mc?.calls));
+
+// WAL warning: header bytes 18-19 are 2 in WAL mode. A real WAL-mode file with and without its -wal beside it.
+const walFile = path.join(tmp, "w.sqlite");
+const wdb = new DatabaseSync(walFile);
+wdb.exec("PRAGMA journal_mode=WAL; CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (1);");
+const hdr = Buffer.alloc(20); { const fd = fs.openSync(walFile, "r"); fs.readSync(fd, hdr, 0, 20, 0); fs.closeSync(fd); }
+check("fixture header says WAL (bytes 18-19 = 2)", hdr[18] === 2 && hdr[19] === 2);
+check("-wal file present: no warning", fs.existsSync(`${walFile}-wal`) && walWarning(walFile) === undefined);
+wdb.close(); // closing the last connection checkpoints and removes the -wal file; the header stays WAL
+check("WAL-mode store with no -wal file: one warning line", fs.existsSync(`${walFile}-wal`) === false && walWarning(walFile) === `store is in WAL mode but ${walFile}-wal is missing: recent investigations may be absent`, String(walWarning(walFile)));
+check("rollback-journal store (the main fixture): no warning", walWarning(storeFile) === undefined);
+// And the CLI really prints it on stderr and carries on.
+const w2 = path.join(tmp, "w2.sqlite"); fs.copyFileSync(storeFile, w2); { const fd = fs.openSync(w2, "r+"); fs.writeSync(fd, Buffer.from([2, 2]), 0, 2, 18); fs.closeSync(fd); }
+const wr = spawnSync("node", [path.join(import.meta.dirname, "../eval/extract.ts"), w2, path.join(tmp, "cases5")], { encoding: "utf8" });
+check("CLI warns on stderr, still prints the summary line", wr.stderr.includes(`${w2}-wal is missing`) && wr.stdout === "cases 1, skipped compacted 1, skipped unfinished 1\n", wr.stderr + wr.stdout);
 
 fs.rmSync(tmp, { recursive: true, force: true });
 process.exit(fails ? 1 : 0);

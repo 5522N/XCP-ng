@@ -6,7 +6,19 @@ under `~/.local/share/vmh000-xcpng/eval/` (folder mode 700, files mode 600), nev
 
 ## Extract
 
-Copy the agent's store first (never point the tool at the live file), then:
+Copy the agent's store first (never point the tool at the live file). The store is a SQLite file in write-ahead-log
+mode: recent work sits in the `-wal` file until a checkpoint, and a copy of the main file alone opens without any
+error but shows OLDER data, so recent investigations silently vanish. Copy the main file and the log together:
+
+    mkdir -p -m 700 ~/.local/share/vmh000-xcpng/eval/store
+    docker cp vmh000-agent:/data/agent.sqlite ~/.local/share/vmh000-xcpng/eval/store/
+    docker cp vmh000-agent:/data/agent.sqlite-wal ~/.local/share/vmh000-xcpng/eval/store/
+    docker cp vmh000-agent:/data/agent.sqlite-shm ~/.local/share/vmh000-xcpng/eval/store/   # if present
+
+(`docker cp` only reads from the container.) Do NOT use `VACUUM INTO` or `.backup` inside the container: that
+writes in the live container, which this tool must never do. If the extractor finds a WAL-mode store with no
+`-wal` file beside it, it prints "store is in WAL mode but <file>-wal is missing: recent investigations may be
+absent" and carries on. Then:
 
     node projects/management-agent/agent/eval/extract.ts <store copy> <out dir> [--conv <name>]...
 

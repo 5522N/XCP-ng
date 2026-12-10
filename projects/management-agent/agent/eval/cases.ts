@@ -12,8 +12,10 @@
 import fs from "node:fs";
 import path from "node:path";
 
-/** One tool call the agent made, paired with the result it was shown (text only, cut to RESULT_LIMIT characters). */
-export type RecordedCall = { name: string; args: unknown; result: string; isError: boolean };
+/** One tool call the agent made, paired with the result it was shown (text only, cut to RESULT_LIMIT characters).
+ *  `missing: true` marks a call that has NO result entry in the recording (result "" and isError true are then
+ *  placeholders): replay must treat it as "not recorded", never as a real recorded error. Absent on every other call. */
+export type RecordedCall = { name: string; args: unknown; result: string; isError: boolean; missing?: true };
 
 /** One recorded investigation. `source` is the submission id (extracted) or a seed name (hand-written). */
 export type Case = {
