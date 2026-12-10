@@ -35,6 +35,7 @@ import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
 import { scrubJson } from "./scrub.ts";
 import { Approval, DECISION_KEY, taskIdOfKey } from "./writes.ts";
 import { Feed } from "./duties.ts";
+import { Ledger, ledgerList, recurringSection, setLedgerState } from "./ledger.ts";
 
 const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
 const SESSION_DAYS = 30;
@@ -270,7 +271,26 @@ export function createUi(d: Deps) {
 		if (req.method === "GET" && p === "/api/watch") {
 			const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [], status: {} };
 			const n = Math.min(Math.max(Number(url.searchParams.get("items") ?? 50) || 50, 1), 300);
-			json(res, 200, { status: f.status, items: f.items.slice(-n).reverse() });
+			// Roadmap 0.5: the recurring section (top 10 open fingerprints, with their cleaned patterns; the console renders
+			// them as text, like the feed items).
+			const l = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
+			json(res, 200, { status: f.status, items: f.items.slice(-n).reverse(), recurring: recurringSection(l, Date.now()) });
+			return true;
+		}
+		// ---- the recurring-alert ledger (roadmap 0.5): every fingerprint; ack / fixed are notes in the agent's store only
+		// (nothing on the host changes), so they need no Touch ID: a bearer token or a console session with its CSRF header.
+		if (req.method === "GET" && p === "/api/ledger") {
+			const l = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
+			json(res, 200, { entries: ledgerList(l, Date.now()) });
+			return true;
+		}
+		if (req.method === "POST" && (m = p.match(/^\/api\/ledger\/([0-9a-f]{16})\/(ack|fixed)$/))) {
+			const id = m[1], state = m[2] === "ack" ? "acknowledged" : "fixed";
+			let ok = false;
+			await harness.commit(async (tx: any) => { ok = setLedgerState(await tx.doc(Ledger), id, state, Date.now()); }, context);
+			if (!ok) { json(res, 404, { error: `no ledger entry ${id}` }); return true; }
+			d.log(`ui: ledger ${id} marked ${state}`);
+			json(res, 200, { id, state });
 			return true;
 		}
 		// ---- approvals (phase 5)

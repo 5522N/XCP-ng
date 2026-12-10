@@ -93,7 +93,9 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const nowIso = (ms: number) => new Date(Date.now() + ms).toISOString();
 	const feed: any = { items: [], status: { health: { last: "x", ok: true, summary: "", next: nowIso(-2 * 3600_000) }, self: { last: "x", ok: true, summary: "", next: nowIso(-60_000) } } };
 	let committed: any = null;
-	const runtime = { snapshot: async () => deepFreeze(structuredClone(feed)), commit: async (fn: any) => { committed = await fn({ doc: async () => feed }); } };
+	// tx.doc gives the Watch feed, or the recurring-alert ledger (roadmap 0.5) for its own document.
+	const ledgerDoc: any = { byId: {} };
+	const runtime = { snapshot: async () => deepFreeze(structuredClone(feed)), commit: async (fn: any) => { committed = await fn({ doc: async (d: any) => (d?.definition?.kind === "vmh000.alert-ledger" ? ledgerDoc : feed) }); } };
 	replies = { ping: { ok: true }, models: { data: [{ id: "m" }] } };
 	await taskDef.phases.run({ input: { duty: "self" }, state: { checkpoint: deepFreeze({ phase: "run", state: { down: [], overdue: [] } }) } }, runtime, {});
 	const selfStatus = feed.status.self;
@@ -432,6 +434,49 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	replies = body([comp("ilo4", "update-catalogued", { running: "x\ny".repeat(200), catalogue_key: "k".repeat(300) })]);
 	const long = await fw.check(null, dd);
 	check("p13: versions and keys are clipped (data from outside)", long.events.every((e: any) => e.text.length < 260 && !/\n/.test(e.text)), JSON.stringify(long.events).slice(0, 200));
+}
+
+// Roadmap 0.5 (recurring-alert ledger): duties give each alert its scope (a VM, or "host" by default) and, where they have
+// one, an exact identity key (subject), so the ledger's fingerprint never merges two problems; the runner's feed step
+// (feedItemsFor) ledgers the alerts, and a repeat stays an alert in the feed but is not taken by triage.
+{
+	const { feedItemsFor } = await import("../src/duties.ts");
+	const { newLedger, triageTakes } = await import("../src/ledger.ts");
+	// hardware: the finding's key is the subject; host scope
+	replies = { hardware: { running: true, enabled: true, last_tick: "2026-12-08T10:00:00Z", last_complete_tick: "2026-12-08T10:00:00Z", pending: [], findings: [{ key: "fan:Fan 3", level: "alert", text: "Fan 3 health Degraded" }, { key: "fan:Fan 4", level: "alert", text: "Fan 4 health Degraded" }], wouldAct: [], a1: null, a2: null, breaker: false } };
+	const hw = await DUTIES.hardware.check(null, deps);
+	const hwAlerts = hw.events.filter((e: any) => e.level === "alert");
+	check("0.5: hardware alerts carry the finding's key as subject", hwAlerts.length === 2 && hwAlerts.map((e: any) => e.subject).sort().join(",") === "fan:Fan 3,fan:Fan 4", JSON.stringify(hwAlerts));
+	const L = newLedger();
+	const hwItems = feedItemsFor("hardware", hw.events, L, Date.parse("2026-12-08T10:01:00Z"), "2026-12-08T10:01:00.000Z");
+	check("0.5: two fans differing by one digit are two fingerprints, both triaged", Object.keys(L.byId).length === 2 && hwItems.filter((i: any) => i.level === "alert").every((i: any) => triageTakes(i)), JSON.stringify(hwItems));
+	// guard: the VM is the scope and the rule the subject
+	replies = { guard: { config: { enabled: true, sandboxes: "observe", others: "observe" }, errors: 0, findings: [{ id: "f1", rule: "G1", vm: "guest-a", action: "would pause", evidence: "probe" }], contained: [] } };
+	const gd = await DUTIES.guard.check(null, deps);
+	const ga = gd.events.find((e: any) => e.level === "alert");
+	check("0.5: a guard finding is scoped to its VM with the rule as subject", ga?.scope === "guest-a" && ga?.subject === "G1", JSON.stringify(ga));
+	// health: the failing check's name is the subject (diff keyed); the runner step feeds texts through feedText
+	replies = { health: { checks: [{ check: "dom0-disk", result: "FAIL", detail: "92 %\n\x1b[2Kfake" }] } };
+	const h1 = await DUTIES.health.check(null, deps);
+	check("0.5: a failing health check's name is its subject", h1.events[0]?.subject === "dom0-disk", JSON.stringify(h1.events));
+	const H = newLedger();
+	const t0 = Date.parse("2026-12-10T10:00:00Z");
+	const first = feedItemsFor("health", h1.events, H, t0, "2026-12-10T10:00:00.000Z");
+	check("0.5: feedItemsFor passes the text through feedText (one printable line) and stamps duty and time",
+		first.length === 1 && !/[\x00-\x1f]/.test(first[0].text) && first[0].duty === "health" && first[0].at === "2026-12-10T10:00:00.000Z" && triageTakes(first[0]), JSON.stringify(first));
+	// the same check failing again two days later (after a recovery): a repeat, kept in the feed, not taken by triage
+	replies = { health: { checks: [{ check: "dom0-disk", result: "FAIL", detail: "93 %\n\x1b[2Kfake" }] } };
+	const h2 = await DUTIES.health.check(null, deps);
+	const again = feedItemsFor("health", h2.events, H, t0 + 2 * 86_400_000, "2026-12-12T10:00:00.000Z");
+	check("0.5: repeat suppresses triage: the second sighting is in the feed as an alert, marked repeat, not taken",
+		again.length === 1 && again[0].level === "alert" && again[0].repeat === true && !triageTakes(again[0]) && H.byId[again[0].fp!].count === 2, JSON.stringify(again));
+	// a burst: the third sighting within one hour doubles the hourly rate against the baseline -> one extra triage item
+	const burst1 = feedItemsFor("health", h2.events, H, t0 + 2 * 86_400_000 + 60_000, "x");
+	check("0.5: rate doubling re-triages once ('rate doubled' alert beside the repeat)",
+		burst1.length === 2 && burst1[0].repeat === true && burst1[1].level === "alert" && /rate doubled/.test(burst1[1].text) && triageTakes(burst1[1]), JSON.stringify(burst1));
+	// info and recovered events are not ledgered
+	const rec = feedItemsFor("health", [{ level: "recovered", text: "dom0-disk passes again" }], H, t0 + 3 * 86_400_000, "y");
+	check("0.5: recoveries are not ledgered and carry no ledger fields", rec.length === 1 && rec[0].fp === undefined && rec[0].repeat === undefined && Object.keys(H.byId).length === 1);
 }
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);
