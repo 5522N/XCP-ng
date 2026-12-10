@@ -66,8 +66,11 @@ export function idleCompactLine(enabled: boolean, o: { thresholdTokens: number; 
 export function isIdleCompactName(name: string): boolean {
 	return typeof name === "string" && name !== "watch" && classForConversation(name) === "owner";
 }
-/** The estimated size in tokens of a request over these model messages (pi-ai's estimator: the newest assistant usage
- *  plus estimates of the messages after it, as pi-durable's own threshold check does). */
+/** The approximate size in tokens of a request over these model messages (pi-ai's estimator: the newest assistant usage
+ *  plus estimates of the messages after it). Close to pi-durable's own threshold check (compaction.js estimateContext, not
+ *  exported), except that pi-durable ignores usage recorded before the newest summary: right after a compaction a kept
+ *  assistant message still carries its old, larger usage, so this overestimates until the next reply. Harmless here: a
+ *  conversation compacted since its last use is not a candidate (pickIdleCandidate). */
 export function contextTokens(messages: readonly unknown[]): number {
 	return estimateContextTokens(messages as any).tokens;
 }
