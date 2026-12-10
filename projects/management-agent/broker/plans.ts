@@ -351,7 +351,12 @@ export function createPlans(d: Deps) {
 				try { b = await d.backups(); } catch (x) { return no(`the backup state could not be read: ${clip(x)}`); }
 				const why = vmBackupRefusal(b as any, Date.now());
 				if (why) return no(why);
-				guests = (await d.vms()).filter((v) => v && v.power_state === "Running" && typeof v.name === "string").map((v) => String(v.name)).sort();
+				const all = await d.vms();
+				// R6 (controller, 2026-12-10): a Paused or Suspended VM would be cut off by the host reboot (a CONTAINED VM is paused:
+				// the reboot would also discard its frozen evidence). The owner deals with it first; the job only handles running guests.
+				const frozen = all.filter((v) => v && (v.power_state === "Paused" || v.power_state === "Suspended"));
+				if (frozen.length) return no(`a host reboot would cut off ${frozen.length} paused or suspended VM(s) (${frozen.slice(0, 8).map((v) => `${clip(v.name).slice(0, 40)} ${v.power_state}`).join(", ")}): resume, shut down or release them first`);
+				guests = all.filter((v) => v && v.power_state === "Running" && typeof v.name === "string").map((v) => String(v.name)).sort();
 			}
 			return { ok: true, e, from: running, guests };
 		} catch (x) { return no(`could not check: ${clip(x)}`); }
@@ -784,9 +789,9 @@ export function createPlans(d: Deps) {
 	 *  monitor then refuses to act, as for the owner's hand work) and the approved guests (the guard's busy list), then
 	 *  every refusal is checked again inside it, plus: the catalogue entry still names the bytes that were approved, and
 	 *  no guest runs now that is not on the approved list. Any refusal: lock released, plan denied, nothing started (409).
-	 *  Otherwise firmware-apply.sh <key> starts at once as a job; settle() calls it done only on exit 0 AND a last line of
-	 *  exactly "FIRMWARE_OK <key> <to>". Residual: the job reads the catalogue again by key after this check (a change in
-	 *  that instant is not caught here; the entry file is a reviewed commit). */
+	 *  Otherwise firmware-apply.sh <key> <sha256> starts at once as a job; settle() calls it done only on exit 0 AND a last line of
+	 *  exactly "FIRMWARE_OK <key> <to>". The job reads the catalogue again by key after this check; the approved SHA-256
+	 *  it is given (R5) lets it refuse an entry changed in that instant. */
 	async function executeFirmware(p0: Plan): Promise<Plan> {
 		let p = p0;
 		const r = p.resolved as any;
@@ -832,7 +837,9 @@ export function createPlans(d: Deps) {
 		inflight.add(p.id); // before the status is saved, so poll() never mistakes it for a cut-off action
 		try { p.status = "executing"; save(p); }
 		catch (x) { inflight.delete(p.id); d.lockRelease(holder(p)); throw x; } // nothing started; the plan file still says approved
-		try { startJob(p, "firmware-apply.sh", [String(r.key)]); }
+		// R5 (controller, 2026-12-10): the approved package SHA-256 goes along as the 2nd argument; firmware-apply.sh refuses
+		// when the catalogue entry it reads by key names other bytes (closes the race after the in-lock check).
+		try { startJob(p, "firmware-apply.sh", [String(r.key), String(r.sha256)]); }
 		catch (x) {
 			// The job never started (E030): release the lock rather than hold it for ever.
 			inflight.delete(p.id); d.lockRelease(holder(p));

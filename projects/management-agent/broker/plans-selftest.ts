@@ -158,7 +158,7 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 					hardwareStatus: () => st.hw,
 					backups: async () => { if (st.bkThrow) throw new Error("XO unreachable"); return st.bk; },
 				} });
-				writeFileSync(join(x.w.dir, "scripts", "firmware-apply.sh"), 'case $1 in ilo4-2.82) v=2.82;; h240-7.20) v=7.20;; *) v=0;; esac\nprint "flashing $1"\nprint "FIRMWARE_OK $1 $v"\n');
+				writeFileSync(join(x.w.dir, "scripts", "firmware-apply.sh"), 'case $1 in ilo4-2.82) v=2.82;; h240-7.20) v=7.20;; *) v=0;; esac\nprint "args $# $1 $2"\nprint "flashing $1"\nprint "FIRMWARE_OK $1 $v"\n');
 				return { ...x, st };
 			};
 			let n = 0;
@@ -196,6 +196,16 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 				gate.every((g) => g === "409/ok"), gate.join(" "));
 			const w1 = await both(() => { A.st.hw = { ...hw0, findings: [{ key: "temp:cpu1", level: "watch", text: "warm" }] }; }, () => { A.st.hw = hw0; });
 			check("host_firmware (host reboot): a watch finding does not refuse", w1 === "ok/ok", w1);
+			// R6: a Paused or Suspended VM would be cut off by the host reboot (a contained VM is paused): refused for host entries only.
+			for (const ps of ["Paused", "Suspended"]) {
+				const P = fwWorld(`fw-${ps.toLowerCase()}`);
+				P.w.src.find((v: any) => v.name === "lab-off").power_state = ps;
+				let rp = "";
+				try { await P.pp.create({ verb: "host_firmware", args: { key: "h240-7.20" }, key: "fw-ps-1" }); rp = "ok"; } catch (e: any) { rp = `${e.status} ${e.message}`; }
+				const ri2 = await fw(P.pp, { key: "ilo4-2.82" });
+				check(`host_firmware (R6): a ${ps} VM refuses a host-reboot update at proposal (409, naming it); the iLO path is not held`,
+					rp.startsWith("409 ") && rp.includes("lab-off") && rp.includes(ps) && ri2 === "ok", `${rp} / ${ri2}`);
+			}
 			// resolved contents, summary, 24 h expiry whatever ttl_s says, always pending for the owner (also for "ops").
 			const pi = await A.pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "fw-res-1", ttl_s: 60, as_owner: "ops" });
 			const ph = await A.pp.create({ verb: "host_firmware", args: { key: "h240-7.20" }, key: "fw-res-2" });
@@ -225,7 +235,7 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const { pp, w, signFor, edit, disk, waitJob } = world(root, "fw-run", { deps: {
 				firmware: { catalogue: () => st.cat, runningVersion: async (c: string) => st.run[c] ?? null },
 				hardwareStatus: () => st.hw, backups: async () => st.bk } });
-			writeFileSync(join(w.dir, "scripts", "firmware-apply.sh"), 'case $1 in ilo4-2.82) v=2.82;; h240-7.20) v=7.20;; *) v=0;; esac\nprint "flashing $1"\nprint "FIRMWARE_OK $1 $v"\n');
+			writeFileSync(join(w.dir, "scripts", "firmware-apply.sh"), 'case $1 in ilo4-2.82) v=2.82;; h240-7.20) v=7.20;; *) v=0;; esac\nprint "args $# $1 $2"\nprint "flashing $1"\nprint "FIRMWARE_OK $1 $v"\n');
 			let n = 0;
 			const approved = async (key: string) => { const p = await pp.create({ verb: "host_firmware", args: { key }, key: `fwr-${++n}` }); await pp.approve(p.id, signFor(p.id)); return p.id; };
 			const refusedInLock = async (id: string) => {
@@ -258,6 +268,10 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			w.src.find((v) => v.name === "lab-off").power_state = "Running";
 			check("host_firmware (host reboot): a guest started since approval (not on the approved list): refused inside the lock", (await refusedInLock(id)) === "refused");
 			w.src.find((v) => v.name === "lab-off").power_state = "Halted";
+			id = await approved("h240-7.20");
+			w.src.find((v) => v.name === "lab-off").power_state = "Suspended";
+			check("host_firmware (R6, host reboot): a VM suspended since approval: refused inside the lock", (await refusedInLock(id)) === "refused");
+			w.src.find((v) => v.name === "lab-off").power_state = "Halted";
 			// Owner-only, defence in depth: a plan whose approval is not the owner's passkey is refused at execute.
 			const pol = await pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "fwr-pol" });
 			edit(pol.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (forged)", via: "policy" }; });
@@ -285,6 +299,8 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			await pp.execute(id);
 			const lockH = structuredClone(w.lock);
 			const dh = await waitJob(id);
+			const jl = readFileSync(join(w.dir, "plans", `${id}.log`), "utf8");
+			check("host_firmware (R5): the job is started with two arguments, the key and the approved package SHA-256", jl.split("\n")[0] === `args 2 h240-7.20 ${"c".repeat(64)}`, jl.split("\n")[0]);
 			check("host_firmware (host reboot): the lock names kind maintenance and every approved guest; done on FIRMWARE_OK",
 				lockH?.opts?.kind === "maintenance" && JSON.stringify(lockH?.opts?.vms) === '["lab-1","sbx-a","xo"]' && dh.status === "done", `${JSON.stringify(lockH)} ${dh.status}`);
 			// Settling: done ONLY on exit 0 AND the last line exactly FIRMWARE_OK <this key> <this target>.
