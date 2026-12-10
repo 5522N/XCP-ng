@@ -202,14 +202,14 @@ export function compactHardware(h: any): any {
 }
 
 /** metrics_query in a size that fits the model (Wave 1.1): per series the count of real readings, min, max, last, first and last
- *  time and at most 24 evenly spaced readings (values to one decimal); at most 20 markers with their label cut to 80
- *  characters. Series and marker names can quote iLO or guest text, so control characters are removed and ONLY these fixed
+ *  time and at most 24 evenly spaced readings (values to one decimal); at most 20 markers (non-plan kinds first, then plans,
+ *  newest first in each) with their label cut to 80 characters; `truncated: true` when the broker cut the series list. Series and marker names can quote iLO or guest text, so control characters are removed and ONLY these fixed
  *  fields survive: nothing else of the broker's reply is passed on. null readings (gaps) are not counted or shown. An
  *  `off` or `error` reply becomes a one-line note. Pure; exported for tests. */
 const mxClean = (v: unknown, n: number): string => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").slice(0, n) : "");
 const mxIso = (ms: unknown): string | null => (typeof ms === "number" && Number.isFinite(ms) && Math.abs(ms) < 8.64e15 ? new Date(ms).toISOString() : null);
 const mxRound = (x: number): number => Math.round(x * 10) / 10;
-export function compactMetrics(raw: any): { series: any[]; markers: any[]; note?: string } {
+export function compactMetrics(raw: any): { series: any[]; markers: any[]; truncated?: true; note?: string } {
 	const b = raw && typeof raw === "object" ? raw : {};
 	const labels = b.labels && typeof b.labels === "object" ? b.labels : {};
 	const series = (Array.isArray(b.series) ? b.series : []).slice(0, 80).map((s: any) => {
@@ -223,9 +223,16 @@ export function compactMetrics(raw: any): { series: any[]; markers: any[]; note?
 			first_at: m ? mxIso(real[0][0]) : null, last_at: m ? mxIso(real[m - 1][0]) : null,
 			points: picked.map((p) => [mxIso(p[0]), mxRound(p[1])]) };
 	});
-	const markers = (Array.isArray(b.markers) ? b.markers : []).slice(0, 20).map((k: any) => ({ at: typeof k?.at === "number" ? mxIso(k.at) : mxClean(k?.at, 40), kind: mxClean(k?.kind, 20), label: mxClean(k?.label, 80) }));
+	// Final-review I2: every non-plan marker first (bios, firmware, boot, hardware, broker), then plan markers, newest first in
+	// each group, 20 in all: a long run of plans must not push out the BIOS change a cooling question is about.
+	const all = (Array.isArray(b.markers) ? b.markers : []).filter((k: any) => k && typeof k === "object");
+	const newest = (xs: any[]) => [...xs].sort((p: any, q: any) => (typeof q.at === "number" ? q.at : -Infinity) - (typeof p.at === "number" ? p.at : -Infinity));
+	const ranked = [...newest(all.filter((k: any) => k.kind !== "plan")), ...newest(all.filter((k: any) => k.kind === "plan"))];
+	const markers = ranked.slice(0, 20).map((k: any) => ({ at: typeof k?.at === "number" ? mxIso(k.at) : mxClean(k?.at, 40), kind: mxClean(k?.kind, 20), label: mxClean(k?.label, 80) }));
 	const note = b.off === true ? "the metrics store is switched off (METRICS_OFF)" : typeof b.error === "string" ? mxClean(b.error, 120) : undefined;
-	return { series, markers, ...(note ? { note } : {}) };
+	// Final-review M6: the broker's `truncated` (more series matched than it returned) is passed on, so the model never reads
+	// a cut list as "all VMs".
+	return { series, markers, ...(b.truncated === true ? { truncated: true } : {}), ...(note ? { note } : {}) };
 }
 
 export function createSkills(cfg: BrokerConfig, opts: { ownerOf?: OwnerOf } = {}) {

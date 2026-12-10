@@ -308,6 +308,15 @@ function redactOpenSecretFieldAtEnd(t: string): string {
 export function scrub(text: string, known: Known[] = KNOWN, opt: { head?: boolean; encoded?: boolean } = {}): string {
 	let t = text;
 	for (const k of known) {
+		// Final-review I1: an all-digit value (an org id, say) is replaced only where it stands as a whole number token:
+		// never inside a longer run of digits or next to a decimal point followed or preceded by a digit. Matched inside a
+		// 13-digit timestamp or a float it broke the encoded JSON (an unquoted marker inside a number) and, on a fixed time
+		// grid, left the missing digits recomputable. A trailing sentence full stop ("id 12345678.") still counts as a
+		// boundary, so the value is still replaced there. Every other value is replaced anywhere, as before.
+		if (/^[0-9]+$/.test(k.value)) {
+			t = t.replace(new RegExp(`(?<![0-9]|[0-9]\\.)${k.value}(?![0-9]|\\.[0-9])`, "g"), `[REDACTED:${k.name}]`);
+			continue;
+		}
 		// The raw value and its JSON-escaped form (a value with quotes or backslashes is stored escaped).
 		for (const form of new Set([k.value, JSON.stringify(k.value).slice(1, -1)])) {
 			t = t.replace(new RegExp(escapeRe(form), "g"), `[REDACTED:${k.name}]`);
@@ -1581,7 +1590,7 @@ function startMetrics() {
 	const seen = createSeen(join(STATE_DIR, "metrics-seen.json"));
 	createVmCollector({
 		metrics: store, log,
-		vms: async () => ((await within(vms(), 10_000, "XO VM list")) as any[]).map((v) => ({ uuid: String(v.uuid), running: v.power_state === "Running" })),
+		vms: async () => ((await within(vms(), 10_000, "XO VM list")) as any[]).map((v) => ({ uuid: String(v.uuid), running: v.power_state === "Running", tags: Array.isArray(v.tags) ? v.tags.map(String) : [] })),
 		stats: (uuid: string) => xo(`vms/${uuid}/stats?granularity=seconds`),
 		patchHeld: () => patchLockHeld(PATCH_LOCK),
 		every5: async () => { const h = await within(host(), 10_000, "XO host"); bootCheck(seen, h.up_since, (m) => store.mark(m)); },
@@ -1873,6 +1882,9 @@ export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v
  *  markers; the other patterns still reach them there. */
 export function deepScrub(v: unknown, known: Known[] = KNOWN): unknown {
 	if (typeof v === "string") return noKeyHeader(scrub(v, known));
+	// Final-review I1: a NUMBER equal to an all-digit known value becomes the marker as a string here, so the encoded pass
+	// never has to put an unquoted marker into the JSON (the reply stays valid JSON).
+	if (typeof v === "number") { const hit = known.find((k) => /^[0-9]+$/.test(k.value) && String(v) === k.value); return hit ? `[REDACTED:${hit.name}]` : v; }
 	if (Array.isArray(v)) return v.map((x) => deepScrub(x, known));
 	if (v && typeof v === "object") return Object.fromEntries(Object.entries(v).map(([k, x]) => [noKeyHeader(redactPem(k)), deepScrub(x, known)]));
 	return v;
@@ -2027,6 +2039,23 @@ async function selftest(): Promise<number> {
 	for (const [name, input] of cases) {
 		const out = scrub(input, fakeKnown);
 		check(`scrub: ${name}`, !out.includes(PLANT) && !/Unregistered-(Value|Token|Env)/.test(out));
+	}
+	{
+		// Final-review I1: an all-digit known value (made up here, never a real one) is replaced only as a whole token.
+		const digits = [{ name: "FAKE_DIGITS", value: "48151623" }];
+		const ts = 1748151623042, fl = 41.48151623;
+		const body = { at: ts, avg: fl, note: "org 48151623 registered", end: "id 48151623.", pts: [[ts, 1], [ts + 30000, 2]] };
+		const txt = responseText(body, digits);
+		let parsed: any = null; try { parsed = JSON.parse(txt); } catch { /* checked below */ }
+		check("I1 scrub: an 8-digit value inside a 13-digit timestamp and a float is left alone and the reply still parses",
+			parsed !== null && parsed.at === ts && parsed.avg === fl && parsed.pts[0][0] === ts, txt.slice(0, 200));
+		check("I1 scrub: the same value standing alone in a string (and before a sentence's full stop) is replaced",
+			parsed?.note === "org [REDACTED:FAKE_DIGITS] registered" && parsed?.end === "id [REDACTED:FAKE_DIGITS].", txt.slice(0, 200));
+		// A whole JSON number equal to the value is replaced too, as a string (deepScrub), so the reply still parses.
+		const whole = responseText({ n: 48151623, m: 481516230 }, digits);
+		check("I1 scrub: the value as a whole JSON number is replaced (as a string: the reply still parses); a longer number is not", whole === '{"n":"[REDACTED:FAKE_DIGITS]","m":481516230}', whole);
+		const nd = [{ name: "FAKE_MIXED", value: "ab12cd34ef" }];
+		check("I1 scrub: a value that is not all digits is still replaced anywhere, inside a word too", scrub("xxab12cd34efyy", nd) === "xx[REDACTED:FAKE_MIXED]yy");
 	}
 	check("scrub keeps JSON valid", (() => { try { JSON.parse(scrub(JSON.stringify({ key: pem, password: "x1234567", n: 1 }), fakeKnown)); return true; } catch { return false; } })());
 	const plain = "VM lab-rhel at 192.0.2.17 uuid 3f2a9c41-0b7d-4e55-9a6e-1c2d3e4f5a6b, 40% used; XO API + agent token: host connected";

@@ -375,7 +375,9 @@ export function createHardware(d: HardwareDeps) {
 		S.st.a1 = first ? { at: iso(now()), stopped: [...(S.st.a1?.stopped ?? [])], phase: "shutting" } : { ...S.st.a1!, phase: "shutting" };
 		if (first) { S.a1Closed = false; S.a1Failed = null; }
 		if (!save()) { S.st.a1 = before.a1; S.a1Closed = before.closed; S.a1Failed = before.failedSet; once("a1:nosave", () => push(2, "Overheat: could NOT act (the monitor's state could not be saved). Check the host now.")); return; }
-		if (first) metricMark("hardware", "overheat episode opened (A1)");
+		// Final-review I3: the marker is written AFTER the shutdown run (inside later(), below), never before it, so a store
+		// that blocks or throws cannot delay the first clean shutdown; it carries the episode's own time.
+		const markAt = now();
 		a1Busy = true;
 		const targets = shutdownOrder(candidates(list));
 		const extra = "";
@@ -399,6 +401,7 @@ export function createHardware(d: HardwareDeps) {
 					try { r = await d.shutdown(v.uuid); } catch (e) { errors.push(`${v.name}: ${errText(e)}`); }
 					if (r) { ok++; if (!S.st.a1!.stopped.includes(v.uuid)) S.st.a1!.stopped.push(v.uuid); save(); } else failed.push(v.name);
 				}
+				if (first) metricMark("hardware", "overheat episode opened (A1)", markAt);
 				S.st.a1 = { ...S.st.a1!, phase: "down" };
 				S.a1LastRun = iso(now());
 				// Re-runs (every A1_RETRY_MS while a guest refuses) push and log only when the outcome changes: the first run
@@ -444,11 +447,12 @@ export function createHardware(d: HardwareDeps) {
 			once(`a2:nosave:${silentSince}`, () => push(2, "Host hung: could NOT act (the monitor's state could not be saved). Check the host now."));
 			return;
 		}
-		metricMark("hardware", "hung host record opened (A2 NMI)");
 		const mins = silentSince ? Math.round((t - Date.parse(silentSince)) / MIN) : 0;
 		push(2, `Host silent ${mins} min while the iLO says it is on: sending NMI; forced restart in ${config().nmiWaitMin} min if still silent.`);
 		let res: { ok: boolean; detail: string };
 		try { res = await d.ilo.reset("Nmi"); } catch (e) { res = { ok: false, detail: errText(e) }; }
+		// Final-review I3: the marker only after the NMI request has returned (a blocking store cannot delay it), at the record's time.
+		metricMark("hardware", "hung host record opened (A2 NMI)", t);
 		logmd(`A2 hung host: silent ${mins} min (dom0 SSH, XAPI, XO and every keep-running probe), router and iLO answering, power On, POST finished: NMI ${res.ok ? "sent" : "NOT sent"} (${res.detail}). VMs running at the last good read: ${S.st.a2.running.map(nameOf).join(", ") || "none"}.`);
 		changes(`Hardware monitor A2 (hung host, silent ${mins} min): NMI through the iLO (${res.detail})`, "host (iLO)", "None: an NMI asks Xen for a crash dump (see /var/crash on dom0); the monitor forces a restart if the host stays silent");
 		if (!res.ok) push(2, `Host hung: the NMI was NOT sent (${res.detail}).`);
@@ -626,9 +630,10 @@ export function createHardware(d: HardwareDeps) {
 		metricLog[what] = t;
 		console.error(`hardware: metrics ${what} failed: ${errText(e)}`);
 	};
-	const metricMark = (kind: Marker["kind"], label: string) => {
+	/** One marker; `at` defaults to now. Never throws (the act paths call it after their action has started). */
+	const metricMark = (kind: Marker["kind"], label: string, at: number = now()) => {
 		if (!d.metrics) return;
-		try { d.metrics.mark({ at: now(), kind, label }); } catch (e) { metricFail("mark", e); }
+		try { d.metrics.mark({ at, kind, label }); } catch (e) { metricFail("mark", e); }
 	};
 	/** The two trend findings from the last 15 minutes of raw hw.ctrl.slot / hw.inlet. The query is synchronous SQLite, so it
 	 *  asks for exactly these two series (at most 60 points each). The tick's own reading is stored after this runs, so

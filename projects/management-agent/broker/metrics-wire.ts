@@ -54,7 +54,11 @@ export function hwSamples(r: Pick<Readings, "sensors" | "fans" | "ctrl">, o: { a
 	for (const f of r.fans) {
 		// "Fan 2" -> hw.fan.2; a name without digits has no stable number and is skipped.
 		const n = /(\d+)/.exec(f.name)?.[1];
-		if (n) add(`hw.fan.${Number(n)}`, f.pct);
+		// Final-review M4: a fan with no reading stores nothing (a gap), never 0 %: pct null or 0 (hw-rules' "dead" rule:
+		// the iLO reads a missing or stopped fan as 0) or health saying missing/absent. A 0 would drag the console's
+		// "Fans (average)" down; the fan finding itself reports the dead fan.
+		if (!n || f.pct === null || f.pct === 0 || /missing|absent/i.test(f.health ?? "")) continue;
+		add(`hw.fan.${Number(n)}`, f.pct);
 	}
 	if (finite(o.watts) && o.watts > 0) add("hw.psu.watts", o.watts);
 	return out;
@@ -82,8 +86,8 @@ function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 
 export type CollectorDeps = {
 	metrics: Pick<Metrics, "add" | "rollup" | "prune">;
-	/** the VM list the hardware monitor reads (uuid, running) */
-	vms: () => Promise<{ uuid: string; running: boolean }[]>;
+	/** the VM list the hardware monitor reads (uuid, running, tags); sandbox-tagged VMs are left out (final-review M5) */
+	vms: () => Promise<{ uuid: string; running: boolean; tags?: string[] }[]>;
 	/** XO's `vms/<uuid>/stats?granularity=seconds` answer ({stats, interval}); the uuid is checked before the call */
 	stats: (uuid: string) => Promise<any>;
 	/** the monthly patch run holds patch.lock: no XO stats requests then (rollup and prune still run) */
@@ -117,9 +121,10 @@ export function createVmCollector(d: CollectorDeps) {
 			let held = true;
 			try { held = d.patchHeld(); } catch { held = true; } // unreadable lock: when in doubt, leave XO alone
 			if (held) return { vms: 0, samples: 0, skipped: "patch.lock is held" };
-			let list: { uuid: string; running: boolean }[];
+			let list: { uuid: string; running: boolean; tags?: string[] }[];
 			try { list = await d.vms(); } catch (e) { log("vms", `metrics: VM list unreadable, no per-VM samples this minute: ${err(e)}`); return { vms: 0, samples: 0, error: "vm list" }; }
-			const todo = (Array.isArray(list) ? list : []).filter((v) => v && v.running).map((v) => String(v.uuid).toLowerCase()).filter((u) => UUID_RE.test(u));
+			// Final-review M5: sandboxes (tag "sandbox") are short-lived harness machines: no per-VM history for them.
+			const todo = (Array.isArray(list) ? list : []).filter((v) => v && v.running && !(Array.isArray(v.tags) && v.tags.includes("sandbox"))).map((v) => String(v.uuid).toLowerCase()).filter((u) => UUID_RE.test(u));
 			let next = 0, fails = 0, stop: string | undefined, lastErr = "", samples = 0;
 			const worker = async () => {
 				while (stop === undefined && next < todo.length) {
@@ -209,6 +214,8 @@ export const UNAVAILABLE = "metrics store unavailable";
 export const MAX_SERIES = 80;
 export const DEFAULT_SPAN_MS = 6 * 3600e3;
 const NAME_RE = /^[a-z0-9._-]+\*?$/;
+/** Strict ISO-8601 (the same pattern as agent/src/ui.ts): date, time to the minute, optional seconds and ms, a zone. */
+const ISO_8601 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
 /** A bad query string (HTTP 400 in the broker). */
 export class MetricsQueryError extends Error {}
 
@@ -217,9 +224,10 @@ export class MetricsQueryError extends Error {}
  * ok() is false, answers {error:"metrics store unavailable"}. ?list=1 lists the series names. Otherwise:
  * series = a comma list of names made of [a-z0-9._-], each optionally ending in * (a prefix, expanded from the store);
  * at most 80 series after expansion (truncated:true says more matched); points clamped to 10..1000 (default 500);
- * from/to ISO times (default: the last 6 h; reversed ranges are swapped by the store). labels maps each vm.<uuid> in the
+ * from/to strict ISO-8601 times (default: the last 6 h; a value that is not strict ISO is dropped and the default used;
+ * reversed ranges are swapped by the store). labels maps each vm.<uuid> in the
  * answer to the VM's current name, or to the uuid itself when the VM is not in the list (destroyed) or the list cannot
- * be read. Throws MetricsQueryError for a malformed query.
+ * be read. Throws MetricsQueryError for a malformed series list (bad times are dropped, not refused).
  */
 export async function metricsView(q: URLSearchParams, o: { metrics: Metrics | null; off: boolean; vmNames: () => Promise<Map<string, string>>; now?: () => number; namesTimeoutMs?: number }) {
 	if (o.off) return { off: true };
@@ -240,11 +248,12 @@ export async function metricsView(q: URLSearchParams, o: { metrics: Metrics | nu
 	const series = uniq.slice(0, MAX_SERIES);
 	const t = (o.now ?? Date.now)();
 	const time = (k: string, dflt: number) => {
+		// Final-review M7: only a strict ISO-8601 time counts; anything else (Date.parse's loose forms included) is dropped
+		// and the default used, so the broker does not depend on its caller's own check.
 		const v = q.get(k);
-		if (v === null || v === "") return dflt;
+		if (v === null || !ISO_8601.test(v)) return dflt;
 		const ms = Date.parse(v);
-		if (!Number.isFinite(ms)) throw new MetricsQueryError(`${k} is not an ISO time`);
-		return ms;
+		return Number.isFinite(ms) ? ms : dflt;
 	};
 	const to = time("to", t), from = time("from", to - DEFAULT_SPAN_MS);
 	const pn = Number(q.get("points") ?? 500);

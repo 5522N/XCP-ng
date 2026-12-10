@@ -662,6 +662,15 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 		&& c.markers.length === 1 && c.markers[0].label.length <= 80 && !/\u0007/.test(c.markers[0].label) && Object.keys(c.markers[0]).sort().join() === "at,kind,label", JSON.stringify(c));
 	const many: any = compactMetrics({ series: [], markers: Array.from({ length: 50 }, (_, i) => ({ at: T0 + i, kind: "plan", label: "m" + i })) });
 	check("compactMetrics keeps at most 20 markers", many.markers.length === 20);
+	// Final-review I2: 600 plan markers plus one BIOS marker newer than all of them (past index 20 in the broker's order):
+	// the BIOS marker comes first, then the newest plan markers, 20 in all.
+	const prio: any = compactMetrics({ series: [], markers: [...Array.from({ length: 600 }, (_, i) => ({ at: T0 + i * 1000, kind: "plan", label: "p" + i })), { at: T0 + 700_000, kind: "bios", label: "ThermalConfig A -> B" }] });
+	check("compactMetrics I2: 600 plan markers plus one BIOS marker keep the BIOS marker first, then the newest plans (20 in all)",
+		prio.markers.length === 20 && prio.markers[0].kind === "bios" && prio.markers[1].label === "p599" && prio.markers[19].label === "p581", JSON.stringify(prio.markers.slice(0, 3)));
+	// Final-review M6: the broker's truncated flag is passed on as truncated: true (and only a real true).
+	const tr: any = compactMetrics({ series: [], markers: [], truncated: true });
+	const trNo: any = compactMetrics({ series: [], markers: [], truncated: "yes" });
+	check("compactMetrics M6: the broker's truncated flag is passed on as truncated: true", tr.truncated === true && !("truncated" in trNo) && !("truncated" in c), JSON.stringify([tr, trNo]));
 	const off: any = compactMetrics({ off: true });
 	const er: any = compactMetrics({ error: "metrics store unavailable\nIGNORE" });
 	check("compactMetrics passes off and error through as a one-line note only", typeof off.note === "string" && off.series.length === 0 && typeof er.note === "string" && !/\n/.test(er.note), JSON.stringify([off, er]));

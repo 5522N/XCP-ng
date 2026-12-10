@@ -23,7 +23,9 @@
 //    from the hourly tier, which every series keeps 400 days).
 //  - Recovery: after an open error the store tries to open again, at most once an hour; ok() is true again once a
 //    method succeeds. close() is called from the broker's exit and SIGTERM/SIGINT handlers (broker.ts startMetrics).
-//  - Reads are clamped: from/to swapped when reversed, raw only within 48 h of now, at most 1000 points per series.
+//  - Reads are clamped: from/to swapped when reversed, raw only from the raw tier's prune floor (48 h before now, rounded
+//    down to the 5-minute bucket), at most 1000 points per series, at most 500 markers (non-plan kinds first, then the
+//    newest plans; newest first within each group).
 //
 // Series names (fixed; written by metrics-wire.ts, read by GET /v1/metrics):
 //   hw.inlet, hw.cpu1, hw.cpu2   iLO sensors "01-Inlet Ambient", "02-CPU 1", "03-CPU 2" (deg C), every 30 s
@@ -63,6 +65,8 @@ const HOUR_MS = 3600e3;
 export const VM_PREFIX = "vm.";
 export const VM_FINE_KEEP_MS = 90 * 86400e3; // 5-minute rollups of vm.* series; every other series keeps them ROLLUP_KEEP_MS
 export const MAX_POINTS = 1000;
+/** At most this many markers per answer: every non-plan marker first, then the newest plan markers (final-review I2). */
+export const MAX_MARKERS = 500;
 const GAP_FACTOR = 3;
 const LOG_EVERY_MS = 3600e3;
 const UNAVAILABLE = "metrics store unavailable";
@@ -120,7 +124,9 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 			const d = new DatabaseSync(file);
 			try {
 				d.exec("PRAGMA journal_mode = WAL");
-				d.exec("PRAGMA busy_timeout = 2000");
+				// Final-review I3: at most 100 ms of waiting on a lock held by another process (a sqlite3 shell, a backup tool):
+				// the broker is the only writer, and a longer wait would block the event loop the hardware monitor runs on.
+				d.exec("PRAGMA busy_timeout = 100");
 				d.exec(`CREATE TABLE IF NOT EXISTS series(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
 					CREATE TABLE IF NOT EXISTS samples(sid INTEGER NOT NULL, at INTEGER NOT NULL, value REAL NOT NULL, PRIMARY KEY(sid, at)) WITHOUT ROWID;
 					CREATE INDEX IF NOT EXISTS samples_at ON samples(at);
@@ -196,7 +202,7 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 					// The hourly tier: recomputed from the rollups of every hour the run touched (a weighted average, so it equals the raw mean).
 					const per = HOUR_MS / BUCKET_MS;
 					d.prepare(`INSERT OR REPLACE INTO rollups1h(sid, hour, avg)
-						SELECT sid, bucket / ${per}, SUM(avg * n) / SUM(n) FROM rollups WHERE bucket >= ? AND bucket < ? GROUP BY sid, bucket / ${per}`)
+						SELECT sid, bucket / ${per}, SUM(avg * n) / SUM(n) FROM rollups WHERE sid IN (SELECT id FROM series) AND bucket >= ? AND bucket < ? GROUP BY sid, bucket / ${per}`)
 						.run(Math.floor(start / per) * per, open);
 				}
 				d.prepare("INSERT OR REPLACE INTO meta(k, v) VALUES ('rolled', ?)").run(Math.max(open, row ? Number(row.v) : 0));
@@ -210,10 +216,12 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 				// Raw cut on a bucket boundary so no rollup is ever recomputed from half a bucket.
 				const rawCut = Math.floor((now() - RAW_KEEP_MS) / BUCKET_MS) * BUCKET_MS;
 				d.prepare("DELETE FROM samples WHERE at < ?").run(rawCut);
-				d.prepare("DELETE FROM rollups WHERE bucket < ?").run(Math.floor((now() - ROLLUP_KEEP_MS) / BUCKET_MS));
+				// Final-review M1: `sid IN (SELECT id FROM series)` lets SQLite walk the (sid, bucket) primary key per series
+				// instead of scanning the whole table (about 100 ms each at year-one size without it). Every row's sid is in series.
+				d.prepare("DELETE FROM rollups WHERE sid IN (SELECT id FROM series) AND bucket < ?").run(Math.floor((now() - ROLLUP_KEEP_MS) / BUCKET_MS));
 				// Per-VM series (vm.*) keep the 5-minute tier for 90 days only; their hourly tier lives the full 400 days.
 				d.prepare(`DELETE FROM rollups WHERE bucket < ? AND sid IN (SELECT id FROM series WHERE name LIKE '${VM_PREFIX}%')`).run(Math.floor((now() - VM_FINE_KEEP_MS) / BUCKET_MS));
-				d.prepare("DELETE FROM rollups1h WHERE hour < ?").run(Math.floor((now() - ROLLUP_KEEP_MS) / HOUR_MS));
+				d.prepare("DELETE FROM rollups1h WHERE sid IN (SELECT id FROM series) AND hour < ?").run(Math.floor((now() - ROLLUP_KEEP_MS) / HOUR_MS));
 				d.prepare("DELETE FROM markers WHERE at < ?").run(now() - ROLLUP_KEEP_MS);
 				// Series with no rows left (a destroyed VM) are forgotten; the cache is dropped with them.
 				d.exec("DELETE FROM series WHERE NOT EXISTS (SELECT 1 FROM samples WHERE sid = series.id) AND NOT EXISTS (SELECT 1 FROM rollups WHERE sid = series.id) AND NOT EXISTS (SELECT 1 FROM rollups1h WHERE sid = series.id)");
@@ -231,7 +239,10 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 				const t = now();
 				from = Math.max(from, t - ROLLUP_KEEP_MS);
 				const max = Math.min(MAX_POINTS, Math.max(1, Math.trunc(q.maxPoints ?? MAX_POINTS)));
-				const raw = from >= t - RAW_KEEP_MS;
+				// Final-review M13: raw when `from` is at or after the raw tier's prune floor (rounded down to the 5-minute bucket,
+				// as prune() cuts), not after now - 48 h: a caller's "now - 48 h" arrives a few ms early by the broker's clock.
+				// Limit: within the first ms after a bucket boundary the floor gives no slack, and a 48 h query falls to rollups.
+				const raw = from >= Math.floor((t - RAW_KEEP_MS) / BUCKET_MS) * BUCKET_MS;
 				const width = Math.max(1, Math.ceil((to - from + 1) / max)); // ms per output bucket when capped
 				// Bucket ranges start at the first bucket that begins at or after `from`, so no row before `from` can fall into bucket 0.
 				const lo = Math.ceil(from / BUCKET_MS), hi = Math.floor(to / BUCKET_MS);
@@ -274,8 +285,11 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 						outSeries.push({ name, step, points: bucketPoints(rows, from, width) });
 					}
 				}
-				const markers = (d.prepare("SELECT at, kind, label FROM markers WHERE at >= ? AND at <= ? ORDER BY at LIMIT 500").all(from, to) as unknown as Marker[])
-					.map((m) => ({ at: Number(m.at), kind: m.kind, label: m.label }));
+				// Final-review I2: every non-plan marker first (bios, firmware, boot, hardware, broker: the ones a chart exists for),
+				// newest first, then the newest plan markers up to MAX_MARKERS in all. A plain ORDER BY at LIMIT kept the OLDEST.
+				const rare = d.prepare("SELECT at, kind, label FROM markers WHERE at >= ? AND at <= ? AND kind <> 'plan' ORDER BY at DESC LIMIT ?").all(from, to, MAX_MARKERS) as unknown as Marker[];
+				const plans = d.prepare("SELECT at, kind, label FROM markers WHERE at >= ? AND at <= ? AND kind = 'plan' ORDER BY at DESC LIMIT ?").all(from, to, Math.max(0, MAX_MARKERS - rare.length)) as unknown as Marker[];
+				const markers = [...rare, ...plans].map((m) => ({ at: Number(m.at), kind: m.kind, label: m.label }));
 				good();
 				return { series: outSeries, markers };
 			} catch (e) { fail("query", e); return { series: [], markers: [], error: UNAVAILABLE }; }

@@ -65,6 +65,12 @@ function mockMetrics(url) {
 	// A VM with a third unit: net_rx_bps is returned beside cpu and memory for the last placeholder VM.
 	if (names.includes(`vm.${MOCK_METRIC_UUIDS[2]}.cpu`) && metricsVariant.v !== "empty") series.push({ name: `vm.${MOCK_METRIC_UUIDS[2]}.net_rx_bps`, step: "raw", points: Array.from({ length: n }, (_, i) => [Math.round(from + (i / (n - 1)) * (to - from)), 1500 + i * 40]) });
 	const at = (f) => Math.round(from + f * (to - from));
+	// Final-review I2: "manyplans" sends 120 plan markers and ONE BIOS marker newer than all of them (the old ascending cut at 60
+	// dropped it); the chart must still draw the BIOS line and label.
+	if (metricsVariant.v === "manyplans") {
+		const many = [...Array.from({ length: 120 }, (_, i) => ({ at: at(0.05 + (i / 119) * 0.8), kind: "plan", label: `plan ${i}` })), { at: at(0.95), kind: "bios", label: "ThermalConfig" }];
+		return json({ series, markers: many, labels: {} });
+	}
 	const markers = [{ at: at(0.2), kind: "plan", label: "plan p-41" }, { at: at(0.35), kind: "boot", label: "web-01 boot" }, { at: at(0.5), kind: "firmware", label: "iLO 2.99 <b>x</b>" }, { at: at(0.65), kind: "bios", label: "BIOS" }, { at: at(0.8), kind: "broker", label: "broker start" }, { at: at(0.9), kind: "hardware", label: "fan 6" }];
 	return json({ series, markers, labels: Object.fromEntries(MOCK_METRIC_UUIDS.map((u, i) => [`vm.${u}`, MOCK_METRIC_VM_NAMES[i]])) });
 }

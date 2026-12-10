@@ -360,6 +360,11 @@ check("metrics: an error answer shows \"no history\", not an empty section (no c
 await ev(`(window.__mock.metricsVariant.v = "empty", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(1200);
 check("metrics: an answer with no series says so in words too", /^no history/.test(await ev(`document.querySelector("#hw-trends .trend-empty")?.textContent ?? ""`)));
+// Final-review I2: with 120 plan markers and one newer BIOS marker, the chart still draws the BIOS line AND its label, at most 60 markers.
+await ev(`(window.__mock.metricsVariant.v = "manyplans", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(1200);
+check("metrics I2: with many plan markers the BIOS marker keeps its line and label (at most 60 markers drawn)", (await ev(`(() => { const g = [...document.querySelectorAll("#hw-trends .ch-marker")]; const b = g.find((e) => e.classList.contains("mk-bios")); return g.length === 60 && !!b?.querySelector("line") && b?.querySelector("text.ch-mk-label")?.textContent === "ThermalConfig".slice(0, 12) + "\u2026" && b.querySelector("title").textContent === "ThermalConfig"; })()`)) === true);
+check("metrics I2: no marker label's box overlaps another's with many markers (labels placed in priority order)", (await ev(`(() => { const b = [...document.querySelectorAll("#hw-trends .ch-mk-label")].map((e) => e.getBBox()); for (let i = 0; i < b.length; i++) for (let j = i + 1; j < b.length; j++) if (b[i].x < b[j].x + b[j].width && b[j].x < b[i].x + b[i].width && b[i].y < b[j].y + b[j].height && b[j].y < b[i].y + b[i].height) return false; return b.length >= 2; })()`)) === true);
 await ev(`(window.__mock.metricsVariant.v = "ok", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(900);
 

@@ -149,12 +149,18 @@ export function chart(container, series, markers, range) {
 	// Markers: a vertical line through the plot; the label sits ABOVE the frame (never over the curves), clipped to 12 characters,
 	// the full text in an SVG <title> child. Labels are staggered over two rows; a label that would touch another on both rows is
 	// left out (its line and <title> stay). `halo` (CSS) paints the canvas colour round the glyphs.
-	const CH = 6.8, MAXC = 12, GAP = 6, rowEnd = [-Infinity, -Infinity];
-	(Array.isArray(markers) ? markers : []).filter((m) => m && fin(m.at) && m.at >= from && m.at <= to).sort((a, b) => a.at - b.at).slice(0, 60).forEach((m) => {
+	// Final-review I2: at most 60 markers, chosen and labelled in priority order: every non-plan marker (bios, firmware, boot,
+	// hardware, broker) first, then plan markers, newest first in each group. So a week of plans can no longer push the BIOS
+	// change out of the chart, and the rare kinds get the label rows first. Since labels are no longer placed left to right,
+	// each row keeps the list of spans it has given out and a label takes the first row where it touches none of them.
+	const CH = 6.8, MAXC = 12, GAP = 6, rows = [[], []];
+	const inRange = (Array.isArray(markers) ? markers : []).filter((m) => m && fin(m.at) && m.at >= from && m.at <= to);
+	const newest = (xs) => xs.sort((a, b) => b.at - a.at);
+	[...newest(inRange.filter((m) => m.kind !== "plan")), ...newest(inRange.filter((m) => m.kind === "plan"))].slice(0, 60).forEach((m) => {
 		const kind = MARKER_KINDS.has(m.kind) ? m.kind : "other", px = x(m.at), full = String(m.label ?? kind), txt = clipText(full, MAXC);
 		const w = txt.length * CH, end = px + 3 + w > W - 4, x0 = end ? px - 3 - w : px + 3; // right-aligned near the right edge
-		const row = rowEnd.findIndex((e) => x0 >= e + GAP);
-		if (row >= 0) rowEnd[row] = x0 + w;
+		const row = rows.findIndex((spans) => spans.every(([a, b]) => x0 + w + GAP <= a || x0 >= b + GAP));
+		if (row >= 0) rows[row].push([x0, x0 + w]);
 		svg.append(s("g", { class: `ch-marker mk-${kind}` },
 			s("title", { text: full }),
 			s("line", { x1: px, x2: px, y1: row >= 0 ? 14 + row * 13 : T, y2: H - B }),

@@ -474,7 +474,7 @@ async function hardwareLoopSelftest(check: Check) {
 			notify: async (_title: string, t: string) => { e.notes.push(t); },
 			...(e.metrics ? { metrics: {
 				add: (xs: { series: string; at: number; value: number }[]) => { if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.samples.push(...xs); },
-				mark: (m: { at: number; kind: string; label: string }) => { if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.marks.push(m); },
+				mark: (m: { at: number; kind: string; label: string }) => { if ((e as any).markHook) return (e as any).markHook(m); if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.marks.push(m); },
 				query: (q: any) => { (e.metrics!.queries ??= []).push(q); return { series: Object.entries(e.metrics!.hist ?? {}).filter(([n]) => q.series.includes(n)).map(([name, points]) => ({ name, step: "raw" as const, points })), markers: [] }; },
 				ok: () => e.metrics!.healthy !== false,
 			} } : {}),
@@ -1330,9 +1330,10 @@ async function hardwareLoopSelftest(check: Check) {
 			const got = (n: string) => e.metrics!.samples.filter((x) => x.series === n && x.at === at1).map((x) => x.value);
 			// thermal-normal: inlet 23, CPUs 40/40, PCI 4 slot sensor 45, PCI zones 24..26, fans 41/0/41; dom0-ok's ssacli says the controller's own temperature.
 			const ctrlFresh = parseDom0(e.dom0).ctrl?.tempC; // 47, apart from the slot sensor's 45
-			check("metrics wiring: a hardware tick fixture adds hw.inlet/cpu1/cpu2/ctrl/ctrl.slot/pcizone.max/fan.N",
+			// Final-review M4: the missing fan (Fan 2, reading 0, health Critical) adds NO hw.fan.2 sample (it was stored as 0 %).
+			check("metrics wiring: a hardware tick fixture adds hw.inlet/cpu1/cpu2/ctrl/ctrl.slot/pcizone.max/fan.N, and nothing for the missing fan",
 				got("hw.inlet")[0] === 23 && got("hw.cpu1")[0] === 40 && got("hw.cpu2")[0] === 40 && got("hw.pcizone.max")[0] === 26
-				&& got("hw.fan.1")[0] === 41 && got("hw.fan.2")[0] === 0 && got("hw.fan.3")[0] === 41 && got("hw.ctrl").length === 1 && got("hw.ctrl")[0] === 47 && got("hw.ctrl.slot")[0] === 45 && ctrlFresh === 47,
+				&& got("hw.fan.1")[0] === 41 && got("hw.fan.2").length === 0 && !e.metrics!.samples.some((x) => x.series === "hw.fan.2") && got("hw.fan.3")[0] === 41 && got("hw.ctrl").length === 1 && got("hw.ctrl")[0] === 47 && got("hw.ctrl.slot")[0] === 45 && ctrlFresh === 47,
 				JSON.stringify(e.metrics!.samples.filter((x) => x.at === at1)));
 			// The ssacli reading counted once: on the next tick only hw.ctrl.slot is written (set apart from ssacli's value).
 			setSlot(e, 51); await step(e, h);
@@ -1386,6 +1387,43 @@ async function hardwareLoopSelftest(check: Check) {
 			await ho.slowTick(); await ho.settle(); await step(o, ho); silentHost(o); await step(o, ho, 31);
 			check("metrics wiring: an A2 record opened (NMI) adds one hardware marker; observe adds none",
 				e.resets.length === 1 && hw.length === 1 && /A2/.test(hw[0].label) && !o.metrics!.marks.some((m) => m.kind === "hardware"), JSON.stringify({ hw, o: o.metrics!.marks }));
+		}
+		{
+			// Final-review I3: the A1 and A2 markers are written only AFTER the action has started (first clean shutdown, the NMI
+			// request), in try/catch: a store whose mark() blocks (busy-waits 200 ms here) or throws neither delays nor prevents it.
+			// One shared order log records the stubs' calls.
+			const run = async (scope: "overheat" | "hung", markMode: "slow" | "throws") => {
+				const e = newEnv(scope === "overheat" ? { overheat: "act" } : { hung: "act" });
+				e.metrics = { samples: [], marks: [], throws: false };
+				const order: string[] = [];
+				const realMark = (m: { at: number; kind: string; label: string }) => {
+					if (m.kind !== "hardware") return;
+					order.push("mark");
+					if (markMode === "throws") throw new Error("store locked");
+					const until = Date.now() + 200; while (Date.now() < until) { /* a store blocked on a lock */ }
+					e.metrics!.marks.push(m);
+				};
+				const origShutdowns = e.shutdowns, origResets = e.resets;
+				e.shutdowns = new Proxy(origShutdowns, { get: (t, k) => (k === "push" ? (...a: string[]) => { order.push("shutdown"); return t.push(...a); } : (t as any)[k]) });
+				e.resets = new Proxy(origResets, { get: (t, k) => (k === "push" ? (...a: any[]) => { order.push(`reset:${a[0]?.type}`); return t.push(...a); } : (t as any)[k]) });
+				(e as any).markHook = realMark;
+				const h = mk(e);
+				await h.slowTick(); await h.settle(); await step(e, h);
+				if (scope === "overheat") { setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h); await step(e, h, 2); }
+				else { silentHost(e); await step(e, h, 31); }
+				return { e, order };
+			};
+			const a1s = await run("overheat", "slow"), a1t = await run("overheat", "throws");
+			const firstShut = (o: string[]) => o.indexOf("shutdown"), markAt = (o: string[]) => o.indexOf("mark");
+			check("I3: the A1 marker is written after the clean shutdowns started (slow mark): order shutdown first, then mark, at the episode's open time",
+				firstShut(a1s.order) === 0 && markAt(a1s.order) > firstShut(a1s.order) && a1s.e.shutdowns.length === 4 && a1s.e.metrics!.marks.filter((m) => m.kind === "hardware").length === 1
+				&& a1s.e.metrics!.marks.find((m) => m.kind === "hardware")!.at < a1s.e.t, JSON.stringify(a1s.order));
+			check("I3: a throwing mark() does not prevent the A1 shutdowns (all four guests, marker attempted after them)",
+				a1t.e.shutdowns.length === 4 && firstShut(a1t.order) === 0 && markAt(a1t.order) > firstShut(a1t.order), JSON.stringify(a1t.order));
+			const a2s = await run("hung", "slow"), a2t = await run("hung", "throws");
+			check("I3: the A2 marker is written after the NMI request (slow or throwing mark): the NMI is sent either way",
+				a2s.order.indexOf("reset:Nmi") === 0 && a2s.order.indexOf("mark") > 0 && a2t.order.indexOf("reset:Nmi") === 0 && a2t.order.indexOf("mark") > 0 && a2t.e.resets.length >= 1,
+				JSON.stringify({ slow: a2s.order, throws: a2t.order }));
 		}
 		{
 			// Observe mode never opens an A1 record, so it adds no hardware marker.

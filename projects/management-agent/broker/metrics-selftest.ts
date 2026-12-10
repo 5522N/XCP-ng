@@ -136,6 +136,28 @@ export async function metricsSelftest(check: (name: string, ok: boolean, detail?
 		check("metrics: 78 series x 400 days of rollups answer in under 1 s", tr.series.length === 78 && tr.series.every((x) => x.points.length > 900 && x.points.length <= 1000) && ms < 1000, `${ms} ms`);
 		tq.close();
 
+		// Final-review M1: rollup plus prune on the same year-size store (78 series x 400 days of 5-minute and hourly rollups,
+		// plus 48 h of one-minute raw samples per series), timed on a steady-state cycle: the watermark is set as a running
+		// store would have it, one untimed cycle runs first, then a new bucket of samples arrives and the next cycle is timed.
+		{
+			const rawDb = new DatabaseSync(join(dir, "t.db"));
+			const rawFrom = clock - 48 * H;
+			rawDb.exec(`WITH RECURSIVE c(a) AS (SELECT ${rawFrom} UNION ALL SELECT a + 60000 FROM c WHERE a + 60000 < ${clock}) INSERT OR REPLACE INTO samples SELECT s.id, c.a, 2.0 FROM series s CROSS JOIN c`);
+			rawDb.prepare("INSERT OR REPLACE INTO meta(k, v) VALUES ('rolled', ?)").run(Math.floor(clock / BUCKET5));
+			rawDb.close();
+			const mt = open("t.db");
+			mt.rollup(); mt.prune();
+			clock += BUCKET5;
+			mt.add(names.map((series) => ({ series, at: clock - 60_000, value: 3 })));
+			const tm0 = performance.now(); mt.rollup(); const tRoll = performance.now() - tm0;
+			const tm1 = performance.now(); mt.prune(); const tPrune = performance.now() - tm1;
+			const okRolled = mt.query({ series: [names[0]], from: clock - 15 * 60_000, to: clock }).series[0].points.some((pt) => pt[1] === 3);
+			const nRaw = (() => { const c = new DatabaseSync(join(dir, "t.db")); try { return Number((c.prepare("SELECT COUNT(*) c FROM samples").get() as { c: number }).c); } finally { c.close(); } })();
+			mt.close();
+			check("metrics M1: rollup plus prune on a year-size store take under 50 ms (index-friendly predicates)", tRoll + tPrune < 50 && okRolled,
+				`rollup ${tRoll.toFixed(1)} ms + prune ${tPrune.toFixed(1)} ms = ${(tRoll + tPrune).toFixed(1)} ms; 78 series x 400 d rollups, ${nRaw} raw rows`);
+		}
+
 		// Size: bytes per rollup row from a synthetic fill (5 series x 100 days), after the raw rows are pruned and the file vacuumed.
 		clock = T0 + 100 * D;
 		const sz = open("sz.db");
@@ -259,6 +281,35 @@ export async function metricsSelftest(check: (name: string, ok: boolean, detail?
 		const x = open("x.db");
 		x.close();
 		check("metrics: a closed store is fail-open too", (() => { x.add([{ series: "z", at: 1, value: 1 }]); return x.query({ series: ["z"], from: 0, to: 9 }).error !== undefined; })());
+		// Final-review I2: 600 plan markers and one BIOS marker newer than all of them: the BIOS marker comes back (first),
+		// then the NEWEST plan markers up to 500 in all. The old ORDER BY at LIMIT 500 kept the 500 oldest and lost it.
+		{
+			clock = T0 + 10 * D;
+			const mk = open("mk.db");
+			const base = clock - 2 * H;
+			for (let i = 0; i < 600; i++) mk.mark({ at: base + i * 1000, kind: "plan", label: `p${i}` });
+			mk.mark({ at: base + 700_000, kind: "bios", label: "ThermalConfig A -> B" });
+			const r = mk.query({ series: [], from: clock - 3 * H, to: clock });
+			check("metrics I2: 600 plan markers plus one BIOS marker still return the BIOS marker, then the newest plan markers (500 in all)",
+				r.markers.length === 500 && r.markers[0].kind === "bios" && r.markers[1].label === "p599" && r.markers[499].label === "p101" && !r.markers.some((x) => x.label === "p100"),
+				JSON.stringify({ n: r.markers.length, first: r.markers.slice(0, 2), last: r.markers[499] }));
+			mk.close();
+		}
+		// Final-review M13: a caller's "now - 48 h" arrives a few ms before the broker's now - 48 h; it must still read raw.
+		// The clock sits mid-bucket (90 s past a 5-minute boundary): on a boundary the prune floor gives no slack (a known limit).
+		{
+			clock = T0 + 20 * D + 90_000;
+			const rq = open("rq.db");
+			const xs = [];
+			for (let a = clock - 49 * H; a <= clock; a += 30_000) xs.push({ series: "r", at: a, value: 1 });
+			rq.add(xs); rq.rollup();
+			const stepOf = (from: number) => rq.query({ series: ["r"], from, to: clock }).series[0].step;
+			const minus = stepOf(clock - 48 * H - 5), plus = stepOf(clock - 48 * H + 5), older = stepOf(clock - 48 * H - 10 * 60_000);
+			check("metrics M13: a query from now - 48 h - 5 ms (and + 5 ms) reads raw; one from beyond the prune floor reads rollups",
+				minus === "raw" && plus === "raw" && older === "5m", JSON.stringify({ minus, plus, older }));
+			rq.close();
+		}
+
 		await wiringSelftest(check, dir);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -312,6 +363,19 @@ async function wiringSelftest(check: (name: string, ok: boolean, detail?: string
 		r3.failed === 1 && r3.samples === 8 * 6 && !r3.error && r4.error === "stats" && allBadCalls < 9 && allBadCalls >= 3 && r5.error === "stats" && calls <= 4,
 		JSON.stringify({ r3, r4, allBadCalls, r5, hungCalls: calls }));
 
+	// Final-review M5: a running sandbox-tagged VM is left out of the per-VM collector (no XO stats call, no vm.<uuid>.* series).
+	{
+		const sbxStore = openMetrics(join(dir, "wire-sbx.db"), { now: () => clock });
+		const sbxAsked: string[] = [];
+		const sbxCol = createVmCollector({ metrics: sbxStore, vms: async () => [{ uuid: U(4), running: true, tags: ["sandbox", "sbx-ca"] }, { uuid: U(5), running: true, tags: ["agent-built"] }, { uuid: U(6), running: true }],
+			stats: async (u) => { sbxAsked.push(u); return stats(7); }, patchHeld: () => false, now: () => clock, log: () => {} });
+		const rs = await sbxCol.run();
+		const sn = sbxStore.seriesNames("vm.");
+		check("metrics M5: a sandbox in the VM list gets no XO stats call and no vm.<uuid>.* series; other VMs (tagged or not) do",
+			rs.vms === 2 && !sbxAsked.includes(U(4)) && !sn.some((n) => n.includes(U(4))) && sn.some((n) => n.includes(U(5))) && sn.some((n) => n.includes(U(6))), JSON.stringify({ rs, sbxAsked, sn: sn.length }));
+		sbxStore.close();
+	}
+
 	// ---- the route ----
 	const names2 = new Map([[U(2), "guest-b"]]); // U(1) was destroyed: not in the VM list any more
 	const view = (qs: string, o: Partial<Parameters<typeof metricsView>[1]> = {}) =>
@@ -340,12 +404,27 @@ async function wiringSelftest(check: (name: string, ok: boolean, detail?: string
 	const throws = async (qs: string) => { try { await view(qs); return false; } catch (e) { return e instanceof MetricsQueryError; } };
 	check("metrics wiring: ?list=1 lists names; a prefix* expands; malformed names, times and an empty list are refused",
 		listed.names.length === 12 && pref.series.length === 6 && pref.series.every((x: any) => x.name.startsWith(`vm.${U(2)}.`))
-		&& await throws("series=VM.x") && await throws("series=a;b") && await throws("series=a*b") && await throws("series=") && await throws("series=hw.inlet&from=yesterday"),
+		&& await throws("series=VM.x") && await throws("series=a;b") && await throws("series=a*b") && await throws("series="),
 		JSON.stringify({ n: listed.names.length, p: pref.series.length }));
 	const wide = openMetrics(join(dir, "wire-wide.db"), { now: () => clock });
 	wide.add(Array.from({ length: 100 }, (_, i) => ({ series: `w.s${String(i).padStart(3, "0")}`, at: clock - 1000, value: i })));
 	const capped: any = await view("series=w.*", { metrics: wide });
 	check("metrics wiring: at most 80 series per answer (truncated says more matched)", capped.series.length === 80 && capped.truncated === true, `${capped.series.length}`);
+	// Final-review M7: only strict ISO-8601 from/to are used; loose forms Date.parse would accept are dropped (the default applies).
+	{
+		const asked: { from: number; to: number }[] = [];
+		const stub = { ok: () => true, seriesNames: () => [], query: (q: any) => { asked.push({ from: q.from, to: q.to }); return { series: [], markers: [] }; } } as unknown as Metrics;
+		const sv = (qs: string) => metricsView(new URLSearchParams(qs), { metrics: stub, off: false, vmNames: async () => new Map(), now: () => clock });
+		const loose = ["yesterday", "2026-12-10", "Dec 10 2026 10:00", "2026-12-10 10:00", "2026-12-10T10:00", "1765360800000", "2026-12-10T10:00:00.123456Z"];
+		let threw = false;
+		for (const v of loose) { try { await sv(`series=hw.inlet&from=${encodeURIComponent(v)}&to=${encodeURIComponent(v)}`); } catch { threw = true; } }
+		const dflt = asked.every((a) => a.to === clock && a.from === clock - 6 * 3600e3);
+		asked.length = 0;
+		const isoFrom = "2026-12-10T08:00:00Z", isoTo = "2026-12-10T10:30:00.500+01:00";
+		await sv(`series=hw.inlet&from=${encodeURIComponent(isoFrom)}&to=${encodeURIComponent(isoTo)}`);
+		check("metrics M7: from/to accept strict ISO-8601 only; loose forms are dropped and the default range used (no error)",
+			!threw && dflt && asked[0]?.from === Date.parse(isoFrom) && asked[0]?.to === Date.parse(isoTo), JSON.stringify({ threw, dflt, asked }));
+	}
 	wide.close();
 
 	// ---- markers: host boot and firmware ----
