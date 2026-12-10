@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-	controllerSlotSensor, DEFAULT_HW_CONFIG, decideHung, decideOverheat, evaluate, parseDom0, parseLogPage, parsePower, parseSystem, parseThermal, pctOfCritical,
+	controllerSlotSensor, DEFAULT_HW_CONFIG, decideHung, decideOverheat, evaluate, parseDom0, parseLogPage, parsePower, parseSystem, parseThermal, pctOfCritical, powerWatts,
 	type Baseline, type Ctrl, type Finding, type HwState, type LogEntry, type Prev, type Probes, type Readings,
 } from "./hw-rules.ts";
 import { createIlo, IloError } from "./ilo.ts";
@@ -426,6 +426,9 @@ async function hardwareLoopSelftest(check: Check) {
 			apEnabled: true as boolean | null, apOn: 0, apTouched: false, xoUuid: "u-xo" as string | null, vmsFail: false,
 			lockVal: null as { kind?: string; holder?: string; unreadable?: boolean } | null, lockThrows: false, imlTail: [] as LogEntry[],
 			refuse: [] as string[], hangUp: [] as string[],
+			// Wave 1.1: the BIOS settings document (undefined: the fake iLO answers 404) and a recording history store.
+			bios: undefined as unknown, biosReads: 0,
+			metrics: undefined as undefined | { samples: { series: string; at: number; value: number }[]; marks: { at: number; kind: string; label: string }[]; throws: boolean },
 		};
 	};
 	const stateOf = (dir: string) => { try { return JSON.parse(readFileSync(join(dir, "hardware-state.json"), "utf8")); } catch { return null; } };
@@ -436,6 +439,7 @@ async function hardwareLoopSelftest(check: Check) {
 				get: async (rel: string) => {
 					if (e.iloFail) throw e.iloFail;
 					if (rel.startsWith("Chassis/1/Thermal")) return structuredClone(e.thermal);
+					if (rel.startsWith("Systems/1/Bios")) { e.biosReads++; if (e.bios === undefined) throw new IloError("http", "the iLO answered HTTP 404 for Systems/1/Bios/"); return structuredClone(e.bios); }
 					if (rel.startsWith("Systems/1")) return structuredClone(e.system);
 					if (rel.startsWith("Chassis/1/Power")) return structuredClone(e.power);
 					throw new IloError("http", `no fixture for ${rel}`);
@@ -465,6 +469,10 @@ async function hardwareLoopSelftest(check: Check) {
 			logmd: async (t: string) => { e.logs.push(t); },
 			changesmd: async (what: string) => { e.changes.push(what); },
 			notify: async (_title: string, t: string) => { e.notes.push(t); },
+			...(e.metrics ? { metrics: {
+				add: (xs: { series: string; at: number; value: number }[]) => { if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.samples.push(...xs); },
+				mark: (m: { at: number; kind: string; label: string }) => { if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.marks.push(m); },
+			} } : {}),
 		};
 		return createHardware(d);
 	};
@@ -1308,6 +1316,67 @@ async function hardwareLoopSelftest(check: Check) {
 			const e = newEnv({ hung: "act" }); e.healthPass = false; const h = mk(e);
 			await toForce(e, h); for (const v of e.vms) v.running = v.uuid === "u-xo"; back(e); await step(e, h, 8);
 			check("loop A2: host-health failing after the restart: the autopilot stays OFF and the owner is told so", (h.status() as any).a2?.phase === "failed" && e.apOn === 0 && e.apEnabled === false && pushed(e, 2, /autopilot.*(left|stays).*off/i) >= 1, JSON.stringify(e.pushes.map((p) => p.text).slice(-3)));
+		}
+		// ---- Wave 1.1: the history store (metrics-wire.ts hwSamples; Review Focus 1 and 2) ----
+		{
+			const e = newEnv(); e.metrics = { samples: [], marks: [], throws: false }; e.power = json("power-metered.json"); e.dom0 = ctrlTemp(47);
+			const h = mk(e); await h.slowTick(); await h.settle(); await step(e, h);
+			const at1 = e.t;
+			const got = (n: string) => e.metrics!.samples.filter((x) => x.series === n && x.at === at1).map((x) => x.value);
+			// thermal-normal: inlet 23, CPUs 40/40, PCI 4 slot sensor 45, PCI zones 24..26, fans 41/0/41; dom0-ok's ssacli says the controller's own temperature.
+			const ctrlFresh = parseDom0(e.dom0).ctrl?.tempC; // 47, apart from the slot sensor's 45
+			check("metrics wiring: a hardware tick fixture adds hw.inlet/cpu1/cpu2/ctrl/pcizone.max/fan.N",
+				got("hw.inlet")[0] === 23 && got("hw.cpu1")[0] === 40 && got("hw.cpu2")[0] === 40 && got("hw.pcizone.max")[0] === 26
+				&& got("hw.fan.1")[0] === 41 && got("hw.fan.2")[0] === 0 && got("hw.fan.3")[0] === 41 && got("hw.ctrl").length === 1 && got("hw.ctrl")[0] === 47 && ctrlFresh === 47,
+				JSON.stringify(e.metrics!.samples.filter((x) => x.at === at1)));
+			// The ssacli reading counted once: on the next tick hw.ctrl comes from the slot sensor (set apart from ssacli's value).
+			setSlot(e, 51); await step(e, h);
+			const ctrl2 = e.metrics!.samples.filter((x) => x.series === "hw.ctrl" && x.at === e.t).map((x) => x.value);
+			check("metrics wiring: hw.ctrl is ssacli's FRESH temperature, otherwise the slot sensor, never both", ctrlFresh !== 51 && JSON.stringify(ctrl2) === "[51]", `${ctrlFresh} / ${JSON.stringify(ctrl2)}`);
+			const watts = e.metrics!.samples.filter((x) => x.series === "hw.psu.watts");
+			check("metrics wiring: parsePower's document keeps PowerConsumedWatts as hw.psu.watts (once per Power read; 0 is no reading)",
+				watts.length === 1 && watts[0].value === 142 && powerWatts(json("power.json")) === null && powerWatts(json("power-metered.json")) === 142, JSON.stringify(watts));
+			for (const t of e.thermal.Temperatures) if (t.Name === "02-CPU 1") t.CurrentReading = 0; // offline: parseThermal gives c null
+			await step(e, h);
+			const at3 = e.t;
+			check("metrics wiring: a stale sensor (c:null) adds nothing for it", !e.metrics!.samples.some((x) => x.series === "hw.cpu1" && x.at === at3) && e.metrics!.samples.some((x) => x.series === "hw.cpu2" && x.at === at3));
+			e.iloFail = new IloError("timeout", "the iLO did not answer within 20 s"); await step(e, h); e.iloFail = null;
+			check("metrics wiring: a tick with the iLO unreadable stores no hw.* temperature (a gap stays a gap)", !e.metrics!.samples.some((x) => x.at === e.t && /^hw\.(inlet|cpu|pcizone|fan)/.test(x.series)));
+			check("metrics wiring: the BIOS read answering 404 makes no marker (and is tried at most every 30 min)", e.metrics!.marks.length === 0 && e.biosReads === 1, `${e.biosReads}`);
+		}
+		{
+			// The store throws on every call: the tick's findings still come out, its state is saved, nothing escapes.
+			const e = newEnv({ overheat: "act" }); e.metrics = { samples: [], marks: [], throws: true }; const h = mk(e);
+			await h.slowTick(); await h.settle(); await step(e, h);
+			setSlot(e, 81); await step(e, h); setSlot(e, 82);
+			let threw = false; try { await step(e, h); } catch { threw = true; }
+			const s: any = h.status();
+			check("metrics wiring: a throwing store never stops the hardware tick", !threw && s.findings.some((f: any) => f.key.startsWith("temp:") && f.level === "critical") && e.shutdowns.length === 4 && s.last_complete_tick === new Date(e.t).toISOString(), JSON.stringify(s.findings.map((f: any) => f.key)));
+		}
+		{
+			// Markers from the monitor: an A1 episode opened (act), a BIOS ThermalConfig change (first sighting none, unchanged none).
+			const e = newEnv({ overheat: "act" }); e.metrics = { samples: [], marks: [], throws: false }; e.bios = { ThermalConfig: "OptimalCooling", Other: 1 };
+			const h = mk(e); await h.slowTick(); await h.settle(); await step(e, h);
+			const first = e.metrics!.marks.length;
+			e.t += 31 * 60_000; await h.slowTick(); await h.settle();
+			const same = e.metrics!.marks.length;
+			e.bios = { ThermalConfig: "Increased\u0007Cooling" + "x".repeat(60) };
+			e.t += 10 * 60_000; await h.slowTick(); await h.settle();
+			const early = e.metrics!.marks.length;
+			e.t += 21 * 60_000; await h.slowTick(); await h.settle();
+			const bios = e.metrics!.marks.filter((m) => m.kind === "bios");
+			check("metrics wiring: a BIOS ThermalConfig change adds one bios marker; the first sighting, an unchanged value and a read within 30 min add none",
+				first === 0 && same === 0 && early === 0 && bios.length === 1 && bios[0].label === `ThermalConfig OptimalCooling -> IncreasedCooling${"x".repeat(40 - 16)}`, JSON.stringify(e.metrics!.marks));
+			setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h); await step(e, h, 2);
+			const hw = e.metrics!.marks.filter((m) => m.kind === "hardware");
+			check("metrics wiring: an A1 record opened adds one hardware marker", hw.length === 1 && /A1/.test(hw[0].label), JSON.stringify(hw));
+		}
+		{
+			// Observe mode never opens an A1 record, so it adds no hardware marker.
+			const e = newEnv(); e.metrics = { samples: [], marks: [], throws: false }; const h = mk(e);
+			await h.slowTick(); await h.settle(); await step(e, h);
+			setSlot(e, 81); await step(e, h); setSlot(e, 82); await step(e, h, 3);
+			check("metrics wiring: observe mode adds no hardware marker", !e.metrics!.marks.some((m) => m.kind === "hardware"), JSON.stringify(e.metrics!.marks));
 		}
 		// ---- status shape (ruling 2) and the CHANGES.md row formatter ----
 		{

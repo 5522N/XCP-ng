@@ -22,10 +22,12 @@
 import { copyFileSync, existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
-	DEFAULT_HW_CONFIG, decideHung, decideOverheat, evaluate, parseDom0, parsePower, parseSystem, parseThermal, pctOfCritical,
+	DEFAULT_HW_CONFIG, decideHung, decideOverheat, evaluate, parseDom0, parsePower, parseSystem, parseThermal, pctOfCritical, powerWatts,
 	type Baseline, type Ctrl, type Finding, type HwConfig, type HwState, type Level, type LogEntry, type Prev, type Probes, type Readings,
 } from "./hw-rules.ts";
 import type { createIlo } from "./ilo.ts";
+import type { Marker, Sample } from "./metrics.ts";
+import { biosThermal, createSeen, hwSamples, seenChange } from "./metrics-wire.ts";
 
 /** One VM as the monitor sees it (from the broker's XO list). ip is the guest-reported address (null when none). */
 export type HwVm = { uuid: string; name: string; ip: string | null; running: boolean; tags: string[] };
@@ -59,11 +61,16 @@ export type HardwareDeps = {
 	logmd: (text: string) => Promise<void>;
 	changesmd: (what: string, where: string, undo: string) => Promise<void>;
 	notify: (title: string, text: string) => Promise<void>;
+	/** Wave 1.1: the history store (metrics.ts), or undefined (METRICS_OFF=1, self-tests): then nothing is recorded and the
+	 *  BIOS setting is never read. Every call is wrapped here too: a throwing store never stops a tick. */
+	metrics?: { add: (samples: Sample[]) => void; mark: (m: Marker) => void };
 	now?: () => number;
 };
 
 const MIN = 60_000;
 const TICK_MS = 30_000, SLOW_MS = 5 * MIN;
+/** The BIOS settings document (only ThermalConfig is used, for bios markers) is read at most this often, failures included. */
+const BIOS_EVERY_MS = 30 * MIN;
 /** No tick for longer than this and the next reading is not "consecutive" with the last (hot counts and the silence clock restart). */
 const GAP_MS = 2 * MIN;
 /** The previous temperature ratio pairs with the current one (ruling 1) only when it is at most this old: the same window
@@ -281,6 +288,8 @@ export function createHardware(d: HardwareDeps) {
 	// ok: null = not tried yet (pending: listed as stale to evaluate so nothing is judged from it, but no stale finding).
 	const slow = {
 		power: null as Readings["psus"] | null, powerOk: null as boolean | null,
+		// Wave 1.1: the consumed watts of the last Power read; wattsFresh is true until the next tick has stored it once.
+		watts: null as number | null, wattsFresh: false,
 		imlNew: null as LogEntry[] | null, imlOk: null as boolean | null, ielNew: null as LogEntry[] | null, ielOk: null as boolean | null,
 		dom0: null as { ctrl: Ctrl | null; xen: string[] } | null, dom0Ok: null as boolean | null, ctrlFresh: false,
 		// The last REAL controller temperature and when ssacli gave it. For display only (status ctrl_last): the rules
@@ -365,6 +374,7 @@ export function createHardware(d: HardwareDeps) {
 		S.st.a1 = first ? { at: iso(now()), stopped: [...(S.st.a1?.stopped ?? [])], phase: "shutting" } : { ...S.st.a1!, phase: "shutting" };
 		if (first) { S.a1Closed = false; S.a1Failed = null; }
 		if (!save()) { S.st.a1 = before.a1; S.a1Closed = before.closed; S.a1Failed = before.failedSet; once("a1:nosave", () => push(2, "Overheat: could NOT act (the monitor's state could not be saved). Check the host now.")); return; }
+		if (first) metricMark("hardware", "overheat episode opened (A1)");
 		a1Busy = true;
 		const targets = shutdownOrder(candidates(list));
 		const extra = "";
@@ -433,6 +443,7 @@ export function createHardware(d: HardwareDeps) {
 			once(`a2:nosave:${silentSince}`, () => push(2, "Host hung: could NOT act (the monitor's state could not be saved). Check the host now."));
 			return;
 		}
+		metricMark("hardware", "hung host record opened (A2 NMI)");
 		const mins = silentSince ? Math.round((t - Date.parse(silentSince)) / MIN) : 0;
 		push(2, `Host silent ${mins} min while the iLO says it is on: sending NMI; forced restart in ${config().nmiWaitMin} min if still silent.`);
 		let res: { ok: boolean; detail: string };
@@ -593,6 +604,7 @@ export function createHardware(d: HardwareDeps) {
 			const [pw, iml, iel] = await Promise.allSettled([d.ilo.get("Chassis/1/Power/"), d.ilo.getLogTail("IML"), d.ilo.getLogTail("IEL")]);
 			if (pw.status === "fulfilled") {
 				slow.power = parsePower(pw.value); slow.powerOk = true; delete slow.why.power;
+				slow.watts = powerWatts(pw.value); slow.wattsFresh = true;
 				if (!S.baseHave.power && slow.power.length > 0) { S.base.psus = Object.fromEntries(slow.power.map((p) => [p.name, p.present ? p.health : "Absent"])); S.baseHave.power = true; }
 			} else { slow.powerOk = false; slow.why.power = errText(pw.reason); }
 			if (iml.status === "fulfilled") { slow.imlNew = iml.value; slow.imlOk = true; delete slow.why.iml; } else { slow.imlOk = false; slow.why.iml = errText(iml.reason); }
@@ -600,7 +612,42 @@ export function createHardware(d: HardwareDeps) {
 			await readDom0();
 			slow.at = iso(now());
 			save();
+			// Off this run's busy window (slowRunning would drop a triggerSlow from A1/A2 meanwhile): tracked in the background.
+			if (d.metrics) later(() => readBios());
 		} finally { slowRunning = false; }
+	}
+
+	// ---- Wave 1.1: history store hooks (all fail-open: one console line an hour at most per kind) ----
+	const metricLog: Record<string, number> = {};
+	const metricFail = (what: string, e: unknown) => {
+		const t = now();
+		if (metricLog[what] !== undefined && t - metricLog[what] < 60 * MIN) return;
+		metricLog[what] = t;
+		console.error(`hardware: metrics ${what} failed: ${errText(e)}`);
+	};
+	const metricMark = (kind: Marker["kind"], label: string) => {
+		if (!d.metrics) return;
+		try { d.metrics.mark({ at: now(), kind, label }); } catch (e) { metricFail("mark", e); }
+	};
+	const seen = createSeen(join(d.stateDir, "metrics-seen.json"));
+	let biosAt = -Infinity, biosWarned = false, biosBusy = false;
+	/** The BIOS ThermalConfig (iLO Systems/1/Bios/, read-only, the monitor account), at most every 30 min. A change against the
+	 *  last value seen (kept in metrics-seen.json) is one bios marker; the first sighting is none. Any other answer (an error,
+	 *  a 404, not an object, no ThermalConfig) is logged once per broker run and makes no marker. The path is not yet proven
+	 *  on this iLO 4 (the deploy step checks it live). */
+	async function readBios() {
+		if (!d.metrics || biosBusy || now() - biosAt < BIOS_EVERY_MS) return;
+		biosBusy = true; biosAt = now();
+		try {
+			let v: string | null = null, why = "";
+			try { v = biosThermal(await d.ilo.get("Systems/1/Bios/")); if (v === null) why = "the answer holds no ThermalConfig text"; } catch (e) { why = errText(e); }
+			if (v === null) {
+				if (!biosWarned) { biosWarned = true; console.error(`hardware: BIOS ThermalConfig not readable (Systems/1/Bios/: ${why}); no bios markers until it is`); }
+				return;
+			}
+			const old = seenChange(seen, "bios_thermal", v);
+			if (old !== null) metricMark("bios", `ThermalConfig ${old} -> ${v}`);
+		} catch (e) { metricFail("bios", e); } finally { biosBusy = false; }
 	}
 
 	type Part = "fans" | "health" | "power";
@@ -942,6 +989,13 @@ export function createHardware(d: HardwareDeps) {
 			retakePending(thermal, sys, findings);
 			save();
 			lastCompleteTick = at;
+			// Wave 1.1: the history, LAST and fail-open (Review Focus 2): this tick's own readings only (no thermal read, no
+			// sensors), the watts once per fresh Power read. A throwing store is logged at most hourly and changes nothing above.
+			if (d.metrics) {
+				const watts = slow.wattsFresh ? slow.watts : null;
+				slow.wattsFresh = false;
+				try { d.metrics.add(hwSamples(r, { at: t, ctrlSlot: S.base.ctrlSlot ?? null, watts })); } catch (e) { metricFail("add", e); }
+			}
 		} finally { ticking = false; }
 	}
 

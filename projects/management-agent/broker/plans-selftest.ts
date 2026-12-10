@@ -149,6 +149,20 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("W0.6 plans LOG: a denied plan has exactly one line (denied), with no approval text", dnLines.length === 1 && /^Plan denied\*\* /.test(dnLines[0]) && !/Approved by/.test(dnLines[0]), JSON.stringify(dnLines));
 			check("W0.6 plans LOG: a note is one line, scrubbed", w.notes.every((n) => !/[\r\n]/.test(n)));
 		}
+		// Wave 1.1: a plan reaching a final state adds ONE history marker "<verb> <status>", whatever re-saves follow.
+		{
+			const marks: string[] = [];
+			const { pp, signFor } = world(root, "w11mark", { deps: { mark: (l: string) => { marks.push(l); } } });
+			const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "w11-1" });
+			const atPending = marks.length;
+			await pp.approve(p.id, signFor(p.id));
+			const ran = await pp.execute(p.id);
+			await pp.execute(p.id); await pp.poll(); // idempotent re-runs and a poll: no second marker
+			const dn = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "w11-2" });
+			await pp.deny(dn.id, "not now");
+			check("metrics wiring: a plan done and a plan denied each add one marker '<verb> <status>' (none while pending or approved, none on re-saves)",
+				atPending === 0 && ran.status === "done" && JSON.stringify(marks) === JSON.stringify(["vm_start done", "vm_clean_reboot denied"]), JSON.stringify(marks));
+		}
 		// W0.6: snapshot_delete (owner only). A fake XO snapshot list; the DELETE removes from it unless told to "stick".
 		{
 			const U = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;

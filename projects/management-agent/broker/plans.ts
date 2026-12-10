@@ -131,6 +131,9 @@ type Deps = {
 	xoUuid?: string;
 	/** W0.6: the wait between the re-reads that prove a deleted snapshot is gone (default 2000 ms; the self-test sets 0). */
 	snapshotGoneWaitMs?: number;
+	/** Wave 1.1: one history marker (metrics.ts, kind "plan") when a plan reaches a final state; the label is
+	 *  "<verb> <status>" only (never the summary: it can hold VM names and guest text). Without it nothing is marked. */
+	mark?: (label: string) => void;
 };
 /** What host_firmware needs from the hardware monitor (broker.ts builds it from hardware.ts status() and openEpisodes()). */
 export type HwGate = { running: boolean; enabled: boolean; last_complete_tick: string | null; findings: { key: string; level: string; text?: string }[]; a1_open: boolean; a2_open: boolean };
@@ -334,11 +337,20 @@ export function createPlans(d: Deps) {
 	// Atomic write (E004): a plain writeFileSync truncates first, so a power cut, a kill or a full disk left an empty or
 	// partial plan file, and one unreadable file stopped every listing, proposal, autopilot run and poll. The text goes
 	// to <id>.json.tmp (not matched by the p-*.json listing), is flushed to disk, then renamed over the plan.
+	// Wave 1.1: save() is the one place every status change passes through (about twenty sites set a final status), so the
+	// history marker is made here: when the status being written is final and the file on disk held another status (or no
+	// file), exactly once per transition, after the rename. A marker failure never stops a save.
+	const FINAL = new Set<string>(["done", "failed", "denied", "expired", "interrupted"]);
 	const save = (p: Plan) => {
 		const target = file(p.id), tmp = `${target}.tmp`;
+		let was: unknown;
+		if (d.mark && FINAL.has(p.status)) { try { was = JSON.parse(readFileSync(target, "utf8"))?.status; } catch { was = undefined; } }
 		const fd = openSync(tmp, "w", 0o600);
 		try { writeSync(fd, JSON.stringify(p, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
 		renameSync(tmp, target);
+		if (d.mark && FINAL.has(p.status) && was !== p.status) {
+			try { d.mark(`${String(p.verb).replace(/[^a-z0-9_-]/g, "").slice(0, 40)} ${p.status}`); } catch { /* the history is best effort */ }
+		}
 	};
 	const bad = (m: string) => new d.VerbError(400, m);
 	const holder = (p: Plan) => `broker-plan:${p.id}`;

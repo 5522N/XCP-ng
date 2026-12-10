@@ -1,10 +1,12 @@
 // metrics-selftest.ts: the metrics store (metrics.ts, Wave 1.1) on a temporary SQLite file with an injected clock.
 // Called from broker.ts --selftest; prints through its check(). Never touches the live store (it uses os.tmpdir()).
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { openMetrics, type Metrics } from "./metrics.ts";
+import { openMetrics, type Marker, type Metrics } from "./metrics.ts";
+import { bootCheck, createSeen, createVmCollector, metricsView, MetricsQueryError } from "./metrics-wire.ts";
+import { createFirmware } from "./firmware.ts";
 
 export async function metricsSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const dir = mkdtempSync(join(tmpdir(), "vmh000-metrics-"));
@@ -257,8 +259,100 @@ export async function metricsSelftest(check: (name: string, ok: boolean, detail?
 		const x = open("x.db");
 		x.close();
 		check("metrics: a closed store is fail-open too", (() => { x.add([{ series: "z", at: 1, value: 1 }]); return x.query({ series: ["z"], from: 0, to: 9 }).error !== undefined; })());
+		await wiringSelftest(check, dir);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
 const BUCKET5 = 300e3;
+
+/** Wave 1.1 Task 2: the collection and the route (metrics-wire.ts), the boot and firmware markers, on temporary stores. */
+async function wiringSelftest(check: (name: string, ok: boolean, detail?: string) => void, dir: string) {
+	const T = Date.UTC(2026, 11, 10, 12, 0, 0);
+	let clock = T;
+	const U = (n: number) => `0000000${n}-0000-4000-8000-00000000000${n}`;
+	// XO's seconds-granularity stats shape (one figure per 5 s; cpus per vCPU, devices per key; memory in bytes).
+	const stats = (cpu: number) => ({ interval: 5, stats: {
+		cpus: { 0: Array(12).fill(cpu), 1: Array(12).fill(cpu) }, memory: Array(12).fill(4 * 2 ** 30), memoryFree: Array(12).fill(3 * 2 ** 30),
+		vifs: { rx: { 0: Array(12).fill(1000) }, tx: { 0: Array(12).fill(2000) } }, xvds: { r: { xvda: Array(12).fill(300) }, w: { xvda: Array(12).fill(400) } } } });
+	const store = openMetrics(join(dir, "wire.db"), { now: () => clock });
+	const asked: string[] = [];
+	let held = false, rolled = 0, boots = 0;
+	const list = [{ uuid: U(1), running: true }, { uuid: U(2).toUpperCase(), running: true }, { uuid: U(3), running: false }, { uuid: "not-a-uuid", running: true }];
+	const col = createVmCollector({
+		metrics: { add: (x) => store.add(x), rollup: () => { rolled++; store.rollup(); }, prune: () => store.prune() },
+		vms: async () => list, stats: async (u) => { asked.push(u); return stats(u === U(1) ? 10 : 30); },
+		patchHeld: () => held, every5: async () => { boots++; }, now: () => clock, log: () => {},
+	});
+	const r1 = await col.run();
+	const names = store.seriesNames("vm.");
+	const cpu1 = store.query({ series: [`vm.${U(1)}.cpu`], from: T - 1, to: T + 1 }).series[0].points;
+	check("metrics wiring: the per-VM collector turns an XO stats fixture into vm.<uuid>.* samples for every running VM, and skips halted ones",
+		r1.vms === 2 && asked.length === 2 && !asked.includes(U(3)) && names.length === 12 && names.includes(`vm.${U(2)}.net_tx_bps`) && !names.some((n) => n.includes(U(3)))
+		&& cpu1[0]?.[1] === 10 && store.query({ series: [`vm.${U(1)}.mem_used_mib`], from: T - 1, to: T + 1 }).series[0].points[0]?.[1] === 1024, JSON.stringify({ r1, asked, names }));
+	held = true; asked.length = 0; clock += 60_000;
+	const r2 = await col.run();
+	await col.tick();
+	check("metrics wiring: no XO stats request while patch.lock is held; rollup, prune and the boot check still run", r2.skipped === "patch.lock is held" && asked.length === 0 && rolled === 1 && boots === 1, JSON.stringify(r2));
+	held = false;
+	// The first failure stops the run (XO is probably down): no more requests are made after it.
+	const many = Array.from({ length: 9 }, (_, i) => ({ uuid: `00000000-0000-4000-8000-0000000001${String(i).padStart(2, "0")}`, running: true }));
+	let calls = 0;
+	const failing = createVmCollector({ metrics: store, vms: async () => many, stats: async () => { calls++; throw new Error("XO down"); }, patchHeld: () => false, now: () => clock, log: () => {} });
+	const r3 = await failing.run();
+	check("metrics wiring: the first failing stats request stops the run (at most 4 in flight)", r3.error === "stats" && calls <= 4, `${calls} calls`);
+
+	// ---- the route ----
+	const names2 = new Map([[U(2), "guest-b"]]); // U(1) was destroyed: not in the VM list any more
+	const view = (qs: string, o: Partial<Parameters<typeof metricsView>[1]> = {}) =>
+		metricsView(new URLSearchParams(qs), { metrics: store, off: false, vmNames: async () => names2, now: () => clock, ...o });
+	const v1: any = await view(`series=vm.${U(1)}.cpu,vm.${U(2)}.cpu&from=${new Date(T - 3600e3).toISOString()}`);
+	check("metrics wiring: a destroyed VM's series keeps its uuid and is labelled by uuid, never by another VM's name",
+		v1.series.length === 2 && v1.labels[`vm.${U(1)}`] === U(1) && v1.labels[`vm.${U(2)}`] === "guest-b" && Object.keys(v1.labels).length === 2, JSON.stringify(v1.labels));
+	const vDown: any = await view(`series=vm.${U(2)}.cpu`, { vmNames: async () => { throw new Error("XO down"); } });
+	check("metrics wiring: with the VM list unreadable the labels fall back to uuids", vDown.labels[`vm.${U(2)}`] === U(2), JSON.stringify(vDown));
+	const off: any = await view("series=hw.inlet", { off: true });
+	writeFileSync(join(dir, "wire-corrupt.db"), Buffer.alloc(8192, 0x41));
+	const corrupt = openMetrics(join(dir, "wire-corrupt.db"), { now: () => clock, log: () => {} });
+	const err: any = await view("series=hw.inlet", { metrics: corrupt });
+	const none: any = await view("series=hw.inlet", { metrics: null });
+	check("metrics wiring: /v1/metrics answers {off:true} with METRICS_OFF=1 and {error} when ok() is false",
+		JSON.stringify(off) === '{"off":true}' && corrupt.ok() === false && JSON.stringify(err) === '{"error":"metrics store unavailable"}' && none.error === "metrics store unavailable", JSON.stringify({ off, err, none }));
+	corrupt.close();
+	const listed: any = await view("list=1");
+	const pref: any = await view(`series=vm.${U(2)}.*&points=3`);
+	const throws = async (qs: string) => { try { await view(qs); return false; } catch (e) { return e instanceof MetricsQueryError; } };
+	check("metrics wiring: ?list=1 lists names; a prefix* expands; malformed names, times and an empty list are refused",
+		listed.names.length === 12 && pref.series.length === 6 && pref.series.every((x: any) => x.name.startsWith(`vm.${U(2)}.`))
+		&& await throws("series=VM.x") && await throws("series=a;b") && await throws("series=a*b") && await throws("series=") && await throws("series=hw.inlet&from=yesterday"),
+		JSON.stringify({ n: listed.names.length, p: pref.series.length }));
+	const wide = openMetrics(join(dir, "wire-wide.db"), { now: () => clock });
+	wide.add(Array.from({ length: 100 }, (_, i) => ({ series: `w.s${String(i).padStart(3, "0")}`, at: clock - 1000, value: i })));
+	const capped: any = await view("series=w.*", { metrics: wide });
+	check("metrics wiring: at most 80 series per answer (truncated says more matched)", capped.series.length === 80 && capped.truncated === true, `${capped.series.length}`);
+	wide.close();
+
+	// ---- markers: host boot and firmware ----
+	const seen = createSeen(join(dir, "seen.json"));
+	const bm: Marker[] = [];
+	const b1 = bootCheck(seen, "2026-12-01T08:00:00.000Z", (m) => bm.push(m), () => clock);
+	const b2 = bootCheck(seen, "2026-12-01T08:00:00.000Z", (m) => bm.push(m), () => clock);
+	const b3 = bootCheck(createSeen(join(dir, "seen.json")), "2026-12-10T11:00:00.000Z", (m) => bm.push(m), () => clock); // after a "restart"
+	const b4 = bootCheck(seen, "not a time", (m) => bm.push(m), () => clock);
+	check("metrics wiring: host up_since: the first sighting and an unchanged value add no marker; a change adds one boot marker at the boot time",
+		!b1 && !b2 && b3 && !b4 && bm.length === 1 && bm[0].kind === "boot" && bm[0].label === "host booted" && bm[0].at === Date.parse("2026-12-10T11:00:00.000Z"), JSON.stringify(bm));
+	const fwDir = join(dir, "fw"); mkdirSync(fwDir);
+	let ilo = "2.70", h240: string | null = "7.00";
+	const fmarks: string[] = [];
+	const fw = () => createFirmware({ stateDir: fwDir, catalogue: () => ({}), fetchText: async () => "", now: () => clock, mark: (l) => fmarks.push(l), ctrlFirmware: () => h240,
+		ilo: { get: async () => ({ Current: { SystemBMC: [{ VersionString: ilo }], SystemRomActive: [{ VersionString: "P95 v2.52 (10/25/2017)" }] } }) } });
+	const f1 = fw();
+	await f1.run(); await f1.run();
+	const firstTwo = fmarks.length;
+	ilo = "2.82"; h240 = null; await f1.run();   // the controller reading is stale: skipped, not a change
+	h240 = "7.20"; await f1.run();
+	await fw().run();                              // a restart with nothing changed
+	check("metrics wiring: a firmware change adds one marker per component change (old -> null -> new counts once); an unchanged value or a restart adds none",
+		firstTwo === 0 && JSON.stringify(fmarks) === JSON.stringify(["ilo4 2.70 -> 2.82", "h240 7.00 -> 7.20"]), JSON.stringify(fmarks));
+	store.close();
+}

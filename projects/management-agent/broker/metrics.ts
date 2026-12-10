@@ -22,8 +22,21 @@
 //  - Retention by class: raw 48 h for all; 5-minute rollups 400 days, except vm.* series (90 days; older ranges answer
 //    from the hourly tier, which every series keeps 400 days).
 //  - Recovery: after an open error the store tries to open again, at most once an hour; ok() is true again once a
-//    method succeeds. close() is for the broker's exit path (wired in Task 2).
+//    method succeeds. close() is called from the broker's exit and SIGTERM/SIGINT handlers (broker.ts startMetrics).
 //  - Reads are clamped: from/to swapped when reversed, raw only within 48 h of now, at most 1000 points per series.
+//
+// Series names (fixed; written by metrics-wire.ts, read by GET /v1/metrics):
+//   hw.inlet, hw.cpu1, hw.cpu2   iLO sensors "01-Inlet Ambient", "02-CPU 1", "03-CPU 2" (deg C), every 30 s
+//   hw.ctrl                      the RAID controller (deg C): ssacli's temperature on the tick after a fresh dom0 read,
+//                                otherwise the iLO sensor of its PCI slot; never both in one tick
+//   hw.pcizone.max               the highest "PCI n Zone" sensor (deg C)
+//   hw.fan.<n>                   fan n's speed (%), n = the digits of the fan's name ("Fan 2" -> hw.fan.2)
+//   hw.psu.watts                 consumed watts (Redfish Power, PowerControl[0].PowerConsumedWatts), once per 5-min read;
+//                                0 is "no reading" and is not stored
+//   vm.<uuid>.cpu, .mem_used_mib, .disk_read_bps, .disk_write_bps, .net_rx_bps, .net_tx_bps
+//                                XO's per-VM stats averaged over the last minute, every 60 s, running VMs only
+// Marker kinds: plan ("<verb> <final status>"), boot ("host booted"), firmware ("<component> <old> -> <new>"),
+// bios ("ThermalConfig <old> -> <new>"), broker ("broker started"), hardware (A1 / A2 record opened).
 import { DatabaseSync } from "node:sqlite";
 
 export type Sample = { series: string; at: number; value: number };

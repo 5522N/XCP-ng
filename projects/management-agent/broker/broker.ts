@@ -44,6 +44,8 @@ import { createGuard, parseGwLog, type GwEvent } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
 import { hardwareSelftest } from "./hardware-selftest.ts";
 import { metricsSelftest } from "./metrics-selftest.ts";
+import { openMetrics, type Metrics } from "./metrics.ts";
+import { bootCheck, createSeen, createVmCollector, metricsView, MetricsQueryError } from "./metrics-wire.ts";
 import { createPush, vmNamesForScrub } from "./push.ts";
 import { changesRow, createHardware, withinMs, type HwVm } from "./hardware.ts";
 import { createIlo } from "./ilo.ts";
@@ -1178,6 +1180,8 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	guardFinding: (uuid: string) => guard?.activeFinding(uuid),
 	// Static addresses for vm_build: the LAN prefix, and the addresses that are always taken (gateway, dom0, XO).
 	site: { lanPrefix: SITE.lanPrefix, reserved: [SITE.lanGw, SITE.dom0, SITE.xo] },
+	// Wave 1.1: a plan's final state is one history marker (no store in the self-test: nothing is marked).
+	mark: (label: string) => metricsStore?.mark({ at: Date.now(), kind: "plan", label }),
 	// Phase 10 stage 3: delegated windows, kept next to the plans (delegations.ts); xo can never be in one.
 	delegations: createDelegations(stateDir), xoAddr: SITE.xo,
 	// Phase 10 stage 4: the per-VM activity log (activity.ts), STATE_DIR/activity/<uuid>.jsonl, append-only.
@@ -1443,6 +1447,8 @@ function firmwareDeps(stateDir: string) {
 		ilo: monitorIlo(),
 		// The H240's running version comes from the hardware monitor's ssacli reading while it is under 15 minutes old.
 		ctrlFirmware: () => hardware?.ctrlFirmware() ?? null,
+		// Wave 1.1: a running version that changed is one history marker.
+		mark: (label: string) => metricsStore?.mark({ at: Date.now(), kind: "firmware", label }),
 	};
 }
 /** GET /v1/vms/<name>/activity: the VM's plans and the LOG.md entries naming it (inventory.ts activityFrom), plus
@@ -1542,6 +1548,48 @@ function guardDeps() {
 		push: async (prio: 1, title: string, text: string, opts: { unlimited: true }) => { await pushSender().send(prio, title, text, opts); },
 	};
 }
+// ---------------------------------------------------------------------------------------------------
+// History store (Wave 1.1, metrics.ts + metrics-wire.ts): hardware readings every 30 s (from the hardware monitor's tick),
+// per-VM load every 60 s, markers (plans, boots, firmware, BIOS, broker start, A1/A2). Opened in main only, unless
+// METRICS_OFF=1; the self-test never opens the live store (/v1/metrics then answers "unavailable").
+// ---------------------------------------------------------------------------------------------------
+let metricsStore: Metrics | null = null;
+const METRICS_FILE = join(STATE_DIR, "metrics.db");
+const metricsOff = () => process.env.METRICS_OFF === "1";
+/** GET /v1/metrics (metrics-wire.ts metricsView): labels from the VM list (uuid -> current name; uuids when XO is down). */
+async function metricsRoute(q: URLSearchParams) {
+	try {
+		return await metricsView(q, { metrics: metricsStore, off: metricsOff(), vmNames: async () => {
+			const list = (await within(vms(), 10_000, "XO VM list")) as any[];
+			return new Map(list.map((v) => [String(v.uuid).toLowerCase(), String(v.name)]));
+		} });
+	} catch (e) {
+		if (e instanceof MetricsQueryError) throw new VerbError(400, e.message);
+		throw e;
+	}
+}
+/** Open the store, mark the start, start the per-VM collector (60 s; rollup, prune and the boot check every 5 min) and close
+ *  the store on the way out. A failed open is fail-open: the store retries hourly and the route answers "unavailable". */
+function startMetrics() {
+	const log = (m: string) => console.error(`${new Date().toISOString()} ${m}`);
+	const store = openMetrics(METRICS_FILE, { log });
+	metricsStore = store;
+	store.mark({ at: Date.now(), kind: "broker", label: "broker started" });
+	const seen = createSeen(join(STATE_DIR, "metrics-seen.json"));
+	createVmCollector({
+		metrics: store, log,
+		vms: async () => ((await within(vms(), 10_000, "XO VM list")) as any[]).map((v) => ({ uuid: String(v.uuid), running: v.power_state === "Running" })),
+		stats: (uuid: string) => xo(`vms/${uuid}/stats?granularity=seconds`),
+		patchHeld: () => patchLockHeld(PATCH_LOCK),
+		every5: async () => { const h = await within(host(), 10_000, "XO host"); bootCheck(seen, h.up_since, (m) => store.mark(m)); },
+	}).start();
+	// close() checkpoints and releases the SQLite file. There were no signal handlers before: a handler replaces Node's
+	// default exit, so it exits itself with the conventional 128 + signal number (launchd's KeepAlive restarts it as before).
+	process.on("exit", () => { try { store.close(); } catch {} });
+	process.on("SIGTERM", () => { try { store.close(); } catch {} process.exit(143); });
+	process.on("SIGINT", () => { try { store.close(); } catch {} process.exit(130); });
+}
+
 // ---------------------------------------------------------------------------------------------------
 // Hardware monitor (phase 12, hardware.ts): iLO Redfish + dom0 ssacli readings, deterministic rules, A1 overheat guest
 // shutdown and A2 hung-host NMI/ForceRestart. Created in main only (HARDWARE_OFF=1 skips it); the self-test uses fakes.
@@ -1696,6 +1744,8 @@ function hardwareDeps() {
 		push: async (prio: -1 | 0 | 1 | 2, title: string, text: string, opts?: { unlimited?: boolean }) => { await pushSender().send(prio, title, text, opts); },
 		logmd, changesmd,
 		notify: async (t: string, x: string) => { await notifyMac(t, x); },
+		// Wave 1.1: the history store (absent with METRICS_OFF=1). Opened in main before the monitor is created.
+		...(metricsStore ? { metrics: metricsStore } : {}),
 	};
 }
 const HW = () => { if (!hardware) throw new VerbError(503, "the hardware monitor is not running (HARDWARE_OFF=1?)"); return hardware; };
@@ -1777,6 +1827,8 @@ const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/autopilot$/, () => (autopilot ? autopilot.status() : { running: false })],
 	// Phase 12: the hardware monitor's readings, findings, scopes and actions. Read-only: modes change only on the Mac.
 	[/^\/v1\/hardware$/, () => (hardware ? hardware.status() : { running: false })],
+	// Wave 1.1: the history (?series=<names or prefix*>&from&to&points, ?list=1); {off:true} with METRICS_OFF=1.
+	[/^\/v1\/metrics$/, (q) => metricsRoute(q)],
 	[new RegExp(`^/v1/vms/${VM_NAME}/stats$`), (_q, m) => vmStats(vmNameParam(m[1]))],
 	[new RegExp(`^/v1/vms/${VM_NAME}/diag$`), (_q, m) => guestDiag(vmNameParam(m[1]))],
 	[/^\/v1\/logs\/sweep$/, () => logSweep()],
@@ -1807,7 +1859,7 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -3283,6 +3335,8 @@ if (process.argv.includes("--selftest")) {
 	});
 	const token = await secretGet("BROKER_TOKEN");
 	if (!token || token.length < 32) { console.error("BROKER_TOKEN missing from the Keychain (service vmh000-xcpng); run broker/make-token.sh"); process.exit(1); }
+	// Wave 1.1: the history store first, so the plans, the hardware monitor and the firmware check are created with it.
+	if (!metricsOff()) startMetrics();
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
 	windows = createDelegations(STATE_DIR);
 	{ const n = windows.endAll("the broker restarted"); if (n) await logmd(`Windows ended** ${n} delegated window(s) closed: the broker restarted (no window survives a restart).`); }

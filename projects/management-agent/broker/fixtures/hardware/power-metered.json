@@ -1,0 +1,88 @@
+{
+ "@odata.context": "/redfish/v1/$metadata#Chassis/Members/1/Power$entity",
+ "@odata.id": "/redfish/v1/Chassis/1/Power/",
+ "@odata.type": "#Power.1.0.1.Power",
+ "Id": "Power",
+ "Name": "PowerMetrics",
+ "Oem": {
+  "Hp": {
+   "@odata.type": "#HpPowerMetricsExt.1.2.0.HpPowerMetricsExt",
+   "SNMPPowerThresholdAlert": {
+    "DurationInMin": 0,
+    "ThresholdWatts": 0,
+    "Trigger": "Disabled"
+   },
+   "Type": "HpPowerMetricsExt.1.2.0",
+   "links": {
+    "FastPowerMeter": {
+     "href": "/redfish/v1/Chassis/1/Power/FastPowerMeter/"
+    },
+    "FederatedGroupCapping": {
+     "href": "/redfish/v1/Chassis/1/Power/FederatedGroupCapping/"
+    },
+    "PowerMeter": {
+     "href": "/redfish/v1/Chassis/1/Power/PowerMeter/"
+    }
+   }
+  }
+ },
+ "PowerCapacityWatts": 0,
+ "PowerConsumedWatts": 142,
+ "PowerControl": [
+  {
+   "PowerCapacityWatts": 0,
+   "PowerConsumedWatts": 142,
+   "PowerMetrics": {
+    "AverageConsumedWatts": 140,
+    "IntervalInMin": 20,
+    "MaxConsumedWatts": 0,
+    "MinConsumedWatts": 0
+   }
+  }
+ ],
+ "PowerMetrics": {
+  "AverageConsumedWatts": 0,
+  "IntervalInMin": 20,
+  "MaxConsumedWatts": 0,
+  "MinConsumedWatts": 0
+ },
+ "PowerSupplies": [
+  {
+   "FirmwareVersion": "0.00",
+   "LastPowerOutputWatts": 0,
+   "LineInputVoltage": 0,
+   "LineInputVoltageType": "Unknown",
+   "Model": null,
+   "Name": "HpServerPowerSupply",
+   "Oem": {
+    "Hp": {
+     "@odata.type": "#HpServerPowerSupply.1.0.0.HpServerPowerSupply",
+     "AveragePowerOutputWatts": 0,
+     "BayNumber": 1,
+     "HotplugCapable": false,
+     "MaxPowerOutputWatts": 0,
+     "Mismatched": false,
+     "PowerSupplyStatus": {
+      "State": "Ok"
+     },
+     "Type": "HpServerPowerSupply.1.0.0",
+     "iPDUCapable": false
+    }
+   },
+   "PowerCapacityWatts": 0,
+   "PowerSupplyType": "AC",
+   "SerialNumber": null,
+   "SparePartNumber": "",
+   "Status": {
+    "Health": "OK",
+    "State": "Enabled"
+   }
+  }
+ ],
+ "Type": "PowerMetrics.0.11.0",
+ "links": {
+  "self": {
+   "href": "/redfish/v1/Chassis/1/Power/"
+  }
+ }
+}

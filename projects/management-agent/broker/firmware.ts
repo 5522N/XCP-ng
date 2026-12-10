@@ -132,6 +132,9 @@ export type FirmwareDeps = {
 	ctrlFirmware: () => string | null;
 	now?: () => number;
 	log?: (line: string) => void;
+	/** Wave 1.1: one history marker (kind "firmware") when a component's running version changes, label
+	 *  "<component> <old> -> <new>". Without it nothing is marked. */
+	mark?: (label: string) => void;
 };
 
 export function createFirmware(d: FirmwareDeps) {
@@ -139,6 +142,13 @@ export function createFirmware(d: FirmwareDeps) {
 	const now = d.now ?? Date.now;
 	let last: FwResult | null = null;
 	try { if (existsSync(file)) last = JSON.parse(readFileSync(file, "utf8")); } catch { last = null; }
+	// The last NON-NULL running version per component (seeded from the saved result, so a broker restart neither loses nor
+	// invents a change): a reading that comes back null (iLO restarting, the controller reading over 15 min old) is skipped,
+	// so old -> null -> new still gives one marker. A component seen for the first time gives none.
+	const seenRunning: Partial<Record<FwComponentName, string>> = {};
+	for (const c of Array.isArray(last?.components) ? last!.components : []) {
+		if (c && FW_COMPONENTS.includes(c.component) && typeof c.running === "string" && fwVersionParts(c.running, c.component)) seenRunning[c.component] = c.running;
+	}
 	let running = false, lastRefreshAt = -Infinity, timer: ReturnType<typeof setTimeout> | undefined;
 	const save = (r: FwResult) => { const t = `${file}.tmp`; writeFileSync(t, JSON.stringify(r, null, 1), { mode: 0o600 }); renameSync(t, file); };
 	const clean = (e: unknown) => String((e as Error)?.message ?? e).replace(/[\x00-\x1f\x7f]/g, "?").slice(0, 120);
@@ -195,6 +205,13 @@ export function createFirmware(d: FirmwareDeps) {
 		let unmanaged: FwUnmanaged[] | null = null;
 		try { unmanaged = fwUnmanaged(await d.ilo.get("Systems/1/FirmwareInventory/")); } catch (e) { d.log?.(`firmware: could not list the other components: ${clean(e)}`); }
 		const r: FwResult = { at: new Date(now()).toISOString(), components, unmanaged, ...((unmanaged as any)?.truncated ? { unmanaged_truncated: true } : {}) };
+		// Running values already passed fwVersionParts (a strict shape, at most 40 characters), so the label holds no free text.
+		for (const c of components) {
+			if (c.running === null) continue;
+			const old = seenRunning[c.component];
+			seenRunning[c.component] = c.running;
+			if (old !== undefined && old !== c.running && d.mark) { try { d.mark(`${c.component} ${old} -> ${c.running}`); } catch { /* best effort */ } }
+		}
 		last = r;
 		try { save(r); } catch (e) { d.log?.(`firmware: could not save: ${clean(e)}`); }
 		return r;

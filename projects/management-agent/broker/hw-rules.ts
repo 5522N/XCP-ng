@@ -98,6 +98,15 @@ export function parsePower(j: any): Readings["psus"] {
 	});
 	return out;
 }
+/** The same Power document's consumed watts (PowerControl[0].PowerConsumedWatts, else the top-level PowerConsumedWatts),
+ *  kept beside parsePower's supply list for the history store (hw.psu.watts). 0 is not a reading: the live capture of
+ *  2026-12-08 shows 0 throughout (an iLO 4 without a power meter reading, or a host that is off), so 0, a negative or a
+ *  non-number gives null and nothing is stored. Never judged by a rule. */
+export function powerWatts(j: any): number | null {
+	const pc = Array.isArray(j?.PowerControl) ? j.PowerControl[0]?.PowerConsumedWatts : undefined;
+	const w = typeof pc === "number" ? pc : j?.PowerConsumedWatts;
+	return typeof w === "number" && Number.isFinite(w) && w > 0 ? w : null;
+}
 
 /** One page of IML or IEL entries (Items, or Members on other firmware). created prefers the OEM "Updated" time. */
 export function parseLogPage(j: any): LogEntry[] {
