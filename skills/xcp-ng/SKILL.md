@@ -387,6 +387,17 @@ cooling (fans fitted, the BIOS setting in force, firmware level) are in "Site fa
   (`xe host-disable && xe host-reboot`), then check ssacli shows the new version, the array and every disk OK, the IML
   holds no new 1719, run `host-health.sh`, start the guests and check Azure Arc. The H240 cannot activate firmware
   online and keeps two ROM images, so a bad flash should fall back to the other image.
+- **Firmware through the agent** (phase 13, since 2026-12-10; design `docs/superpowers/specs/2026-12-10-firmware-updates-design.md`):
+  the broker checks iLO 4, H240 and System ROM daily against HPE's public SDR (`GET /v1/firmware`; agent tool
+  `firmware_status`; console host tab). To install, ask the agent for `host_firmware` with a key of
+  `projects/xcpng-migration/firmware-catalogue.json`: the card waits for the owner's Touch ID, and approval starts
+  `scripts/firmware-apply.sh <key> <sha256>` at once under a maintenance ops lock. iLO (`ilo-uri`): the iLO fetches the
+  image from a one-shot server on `SITE_MAC_LAN` and restarts itself; guests keep running. H240/ROM (`dom0-rpm`): the
+  procedure above, scripted (guests down, flash, reboot only on rc 0/1, health, guests up, Arc). The NIC is never
+  flashed. A new version is reported at once but installable only after Claude Code adds a catalogue entry: download,
+  `rpm -K` on dom0 (key in `firmware-keys/fingerprints.txt`, cross-checked at a second origin), pin SHA-256 and size,
+  then dry-run `FWAPPLY_DRYRUN=1 zsh $P/scripts/firmware-apply.sh <key> <sha256>`. Gen9 System ROMs are not public:
+  the owner downloads one and drops it in `~/.local/share/vmh000-xcpng/firmware/` (folder `owner-supplied`).
 - **Clean host reboot** (owner's OK): clean-shut the guests through XO, then from dom0
   `xe vm-shutdown vm=xo && xe host-disable && xe host-reboot`; XO answers again about 6-7 minutes later. Start the
   guests through XO afterwards (only xo auto-starts).

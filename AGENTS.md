@@ -75,6 +75,13 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
 - A configured `SITE_XO_UUID` that matches no VM in a fresh VM list is treated as missing (overheat actions refuse; status `xo_uuid_not_found`, one push).
 - `scripts/hardware-ctl.sh rebaseline [fans|health|power|all]` (owner) retakes the monitor's baseline from the next good reading; the broker refuses it while an A1 or A2 record is open.
 - A2 switches the autopilot off during its recovery and leaves it off (with a push) unless the recovery finishes cleanly (every recorded VM started).
+- **Firmware updates** (phase 13): only entries of `projects/xcpng-migration/firmware-catalogue.json` can be flashed, one per
+  `host_firmware` plan (args `{ key }`), always with the owner's Touch ID; approval starts the job at once. Components: iLO 4
+  (`ilo-uri`: the iLO fetches the image from a one-shot server on `SITE_MAC_LAN` and flashes itself; the host keeps running),
+  H240 and System ROM (`dom0-rpm`: every guest clean-shut, HPE smart component on dom0, host reboot, guests back, Azure Arc
+  checked). The NIC is never handled (it carries the management bond). Adding an entry is a reviewed commit: download from
+  HPE's SDR, `rpm -K` against a key whose fingerprint is in `firmware-keys/fingerprints.txt` (cross-checked at a second
+  origin), record SHA-256, size and `signature_checked`. The broker's check (`GET /v1/firmware`, daily) only reports.
 - Never touch the host's management network, the Xen Orchestra VM's network, or the SD card's storage repository.
 - Test the effect itself (a new boot id, the probe port, the guest's own journal), not an API's reply.
 
@@ -92,6 +99,8 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
 | `sandbox-profiles.json`, `broker/sbx*.ts` | the broker self-test (it validates the profiles file against agent-gw's allow-list) |
 | `iso-catalogue.json`, `broker/isocatalogue.ts`, `scripts/iso-*.sh` | the broker self-test (it validates the catalogue); `zsh scripts/iso-image.sh <key>` verifies an entry's ISO without touching the host |
 | `broker/hardware*.ts`, `hw-rules.ts`, `ilo.ts`, `push.ts`, `host/hw-read.sh` (hardware monitor) | the broker self-test; `scripts/hardware-ctl.sh` and `scripts/ilo-monitor-account.sh`: `zsh -n` plus a stub run (`HARDWARE_STATE_DIR`, `BROKER_URL`, `BROKER_TOKEN` overrides for hardware-ctl.sh; `ILO_REDFISH_CMD` stub command for ilo-monitor-account.sh; never against the live broker or iLO) |
+| `firmware-catalogue.json`, `firmware-keys/`, `broker/firmware*.ts` | the broker self-test (validates the catalogue, the check and the `host_firmware` gate) |
+| `scripts/firmware-apply.sh`, `fw-serve-once.py`, `host/fw-dom0.sh` | `zsh projects/xcpng-migration/scripts/firmware-apply-test.sh`, `firmware-apply-stubtest.sh`; `FWAPPLY_DRYRUN=1 zsh scripts/firmware-apply.sh <key> <sha256>` verifies a package and touches nothing; `fw-dom0-sbxtest.sh <sandbox>` drives fw-dom0.sh in an `sbx` sandbox |
 | `scripts/agw-rules.bash` (gateway rules, jump keys) | `bash projects/xcpng-migration/scripts/agw-rules-test.sh` |
 | zsh, bash, TypeScript | parse every touched file with the real parser (`zsh -n`, `bash -n`, `module.stripTypeScriptTypes`); `node --check` does not parse TypeScript |
 
