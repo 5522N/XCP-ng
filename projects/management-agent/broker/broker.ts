@@ -412,7 +412,12 @@ function writeOwner(dir: string, info: LockInfo) {
 	writeFileSync(tmp, JSON.stringify(info));
 	renameSync(tmp, join(dir, "owner.json"));
 }
-export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList, beforeOwnerWrite?: () => void): { ok: boolean; reason?: string } {
+/** `opts` (phase 13, ruling R3): a host_firmware plan's lock carries kind "maintenance" (the hardware monitor refuses to act
+ *  while it is held, as for the owner's with-ops-lock.sh --maintenance) and the VMs it may shut down (--vm; the guard's busy
+ *  list). Written in with-ops-lock.sh's field order, each only when given (an empty VM list writes none). Record only: the
+ *  takeover rule (lockJudge) is unchanged. */
+export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLock = PATCH_LOCK, ps = psList, beforeOwnerWrite?: () => void,
+	opts?: { kind?: "maintenance"; vms?: string[] }): { ok: boolean; reason?: string } {
 	mkdirSync(join(dir, ".."), { recursive: true });
 	if (patchLockHeld(patchLock, ps)) return { ok: false, reason: "the monthly patch run is in progress" };
 	try { mkdirSync(dir); } catch {
@@ -424,7 +429,9 @@ export function lockAcquire(holder: string, op: string, dir = LOCK_DIR, patchLoc
 	let mine: number | undefined;
 	try { mine = statSync(dir).ino; } catch {}
 	beforeOwnerWrite?.(); // self-test only (REVIEW-2): stands for another party acting between the mkdir and the record
-	try { writeOwner(dir, { holder, op, pid: process.pid, since: new Date().toISOString() }); } catch (e: any) {
+	const vms = Array.isArray(opts?.vms) ? opts!.vms.filter((v) => typeof v === "string" && v !== "") : [];
+	const rec: LockInfo = { holder, op, pid: process.pid, since: new Date().toISOString(), ...(opts?.kind === "maintenance" ? { kind: "maintenance" as const } : {}), ...(vms.length ? { vms } : {}) };
+	try { writeOwner(dir, rec); } catch (e: any) {
 		// Another party moved or changed the fresh lock (a stale-lock takeover based on an older judgement). Give up as
 		// with-ops-lock.sh does, removing the directory only if it is still the one created here. Residual: if the other
 		// party puts the moved copy back after this, that copy (with at most a temporary record file) reads as held for 6 h.
@@ -1148,7 +1155,8 @@ const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) =>
 // Plans (the write path, PHASE5.md and plans.ts). Created in main / the self-test, never at import,
 // so a self-test run cannot touch the live plans directory.
 const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stateDir, scripts, env: ENV, vmByName, vms, xoPost,
-	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string) => lockAcquire(h, o), lockRelease: (h: string) => lockRelease(h),
+	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, undefined, undefined, undefined, undefined, opts),
+	lockRelease: (h: string) => lockRelease(h),
 	lockSetPid: (h: string, p: number) => { lockSetPid(h, p); }, verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
 	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
 	// F05: cut-then-scrub for job-log lines and other long lower-trust text (for plans.ts's call sites; its package wires them).
@@ -1161,7 +1169,17 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	// Phase 10 stage 4: the per-VM activity log (activity.ts), STATE_DIR/activity/<uuid>.jsonl, append-only.
 	activity: createActivity(stateDir),
 	// Phase 10 stage 5: a change on xo never starts during an XO backup (a failed read throws: plans.ts treats it as running).
-	backupRunning: async () => backupRunning(((await backups()) as any).recent_runs, Date.now()) });
+	backupRunning: async () => backupRunning(((await backups()) as any).recent_runs, Date.now()),
+	// Phase 13 (host_firmware): read lazily at call time (firmware and hardware are created after the plans in main(); when
+	// one is missing, as with HARDWARE_OFF=1, plans.ts refuses the verb). The catalogue is read and validated on every call.
+	firmware: { catalogue: () => loadFirmwareCatalogue(), runningVersion: async (c: "ilo4" | "h240" | "system-rom") => (firmware ? firmware.runningVersion(c) : null) },
+	hardwareStatus: () => {
+		if (!hardware) return null;
+		const s: any = hardware.status(), o = hardware.openEpisodes();
+		return { running: !!s.running, enabled: !!s.enabled, last_complete_tick: s.last_complete_tick ?? null, findings: Array.isArray(s.findings) ? s.findings : [], a1_open: o.a1_open, a2_open: o.a2_open };
+	},
+	backups: async () => (await backups()) as any,
+	lockHeld: () => { const l = lockStatus(); return !l.held ? null : l.patch_run ? "the monthly patch run is in progress" : `held by ${l.info?.holder ?? "unknown"} for ${String(l.info?.op ?? "?").slice(0, 80)}`; } });
 let plans: ReturnType<typeof createPlans> | undefined;
 // The live broker's window store (main() ends every open window at start: none survives a restart).
 let windows: ReturnType<typeof createDelegations> | undefined;
@@ -2298,6 +2316,28 @@ async function selftest(): Promise<number> {
 		writeFileSync(join(kd, "owner.json"), JSON.stringify({ holder: "claude-code:1", op: "t4", pid: process.pid, since: "2026-12-08T18:00:00.000Z" }));
 		check("lock: a record without kind has none (a job lock)", lockStatus(kd, pl, () => "").info?.kind === undefined && lockStatus(kd, pl, () => "").held);
 		rmSync(kd, { recursive: true, force: true });
+	}
+	{
+		// Phase 13 (ruling R3): a host_firmware plan takes the broker's own lock with kind "maintenance" and the guests it may shut
+		// down, in with-ops-lock.sh's record format ({holder, op, pid, since[, kind][, vms]}); lockSetPid keeps both; the hardware
+		// monitor reads it as maintenance; the takeover rule is unchanged; a call without options writes neither field.
+		const fd = join(dir, "fw.lock");
+		const ok = lockAcquire("broker-plan:p-fwselftest01", "firmware", fd, pl, () => "", undefined, { kind: "maintenance", vms: ["guest-a", "guest-b"] }).ok;
+		const rec = JSON.parse(readFileSync(join(fd, "owner.json"), "utf8"));
+		check("lock (phase 13): opts write kind maintenance and the VMs in with-ops-lock.sh's field order",
+			ok && JSON.stringify(Object.keys(rec)) === JSON.stringify(["holder", "op", "pid", "since", "kind", "vms"]) && rec.kind === "maintenance" && JSON.stringify(rec.vms) === '["guest-a","guest-b"]', JSON.stringify(rec));
+		lockSetPid("broker-plan:p-fwselftest01", process.pid, fd);
+		const rec2 = JSON.parse(readFileSync(join(fd, "owner.json"), "utf8"));
+		check("lock (phase 13): lockSetPid keeps kind and VMs; the hardware monitor reads the lock as maintenance; lockTargets names the VMs",
+			rec2.kind === "maintenance" && rec2.vms?.length === 2 && hardwareLock(fd, pl, () => "")?.kind === "maintenance" && lockTargets(rec2).join(",") === "guest-a,guest-b");
+		check("lock (phase 13): a second holder is still refused", !lockAcquire("other", "x", fd, pl, () => "").ok);
+		check("lock (phase 13): released by its holder", lockRelease("broker-plan:p-fwselftest01", fd) && !existsSync(fd));
+		lockAcquire("plain", "x", fd, pl, () => "", undefined, { vms: [] });
+		const rec3 = JSON.parse(readFileSync(join(fd, "owner.json"), "utf8"));
+		check("lock (phase 13): no kind and an empty VM list write neither field (a job lock, as before)", !("kind" in rec3) && !("vms" in rec3), JSON.stringify(rec3));
+		lockRelease("plain", fd);
+	}
+	{
 		// hardwareLock (phase 12): the hardware monitor's view. A maintenance lock lasts while its holder lives, whatever its age.
 		const hd = join(dir, "hw.lock");
 		mkdirSync(hd);
@@ -2594,7 +2634,7 @@ async function selftest(): Promise<number> {
 			sandboxes: async () => fakeSandboxes,
 			guardFinding: (u: string) => (u === "u-lab1" ? fakeFinding : undefined),
 			xoAddr: "192.0.2.8", backupRunning: async () => { if (fakeBackup === "throw") throw new Error("XO unreachable"); return fakeBackup; },
-			lockAcquire: (h: string, o: string) => lockAcquire(h, o, pld, ppl), lockRelease: (h: string) => lockRelease(h, pld),
+			lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, pld, ppl, undefined, undefined, opts), lockRelease: (h: string) => lockRelease(h, pld),
 			lockSetPid: (h: string, pid: number) => { lockSetPid(h, pid, pld); },
 			verifyApproval: (a: any, purpose: string) => scratch.verifyAssertion(a, purpose), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose) });
 		const tryP = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e}`; } };

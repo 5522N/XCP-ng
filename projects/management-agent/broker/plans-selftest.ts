@@ -64,7 +64,7 @@ function world(root: string, name: string, opts: { label?: string; deps?: Record
 	];
 	let cache: any[] | undefined;
 	const w = { dir, src, xo: [] as string[], logs: [] as string[], scrubMax: 0, invalidations: 0, lookupMs: 0, hold: undefined as Promise<void> | undefined,
-		lock: undefined as { holder: string; pid: number } | undefined,
+		lock: undefined as { holder: string; pid: number; opts?: { kind?: string; vms?: string[] } } | undefined,
 		sandboxes: [{ name: "sbx-a", owner: "alpha", vcpus: 6, memory_gib: 8, disk_gib: 40 }] };
 	const wa = createWebAuthn(join(dir, "passkeys.json"));
 	const key = softKey();
@@ -76,7 +76,9 @@ function world(root: string, name: string, opts: { label?: string; deps?: Record
 		vmByName: async (n: string) => { if (w.lookupMs) await sleep(w.lookupMs); const v = (cache ??= structuredClone(src)).find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
 		xoPost: async (rel: string) => { w.xo.push(rel); return "ok"; },
 		invalidate: () => { cache = undefined; w.invalidations++; },
-		lockAcquire: (h: string) => (w.lock ? { ok: false, reason: `held by ${w.lock.holder}` } : ((w.lock = { holder: h, pid: process.pid }), { ok: true })),
+		// The third argument (phase 13: kind "maintenance" and the VMs, written into owner.json by broker.ts) is recorded.
+		lockAcquire: (h: string, _o: string, lo?: { kind?: string; vms?: string[] }) => (w.lock ? { ok: false, reason: `held by ${w.lock.holder}` } : ((w.lock = { holder: h, pid: process.pid, ...(lo ? { opts: lo } : {}) }), { ok: true })),
+		lockHeld: () => (w.lock ? `held by ${w.lock.holder}` : null),
 		lockRelease: (h: string) => { if (w.lock?.holder !== h) return false; w.lock = undefined; return true; },
 		lockSetPid: (h: string, pid: number) => { if (w.lock?.holder === h) w.lock.pid = pid; },
 		verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
@@ -127,6 +129,178 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const r = p.resolved as any;
 			check("iso: the plan's file, hash and recipe come from the catalogue (extra request fields ignored), and it waits for the owner",
 				r.file === "omarchy-4.6.0-x86.iso" && /^84fcde71/.test(r.sha256) && r.recipe === "omarchy" && r.network === "dhcp" && p.status === "pending", JSON.stringify(r) + " " + p.status);
+		}
+		// Phase 13: host_firmware (the owner's firmware update; docs/superpowers/specs/2026-12-10-firmware-updates-design.md).
+		// Takes a catalogue KEY only; refuses at proposal AND again inside the lock: key not catalogued, running version
+		// unreadable or not older, ops lock held, A1/A2 open; for a host reboot also an alert/critical finding, stale monitor
+		// readings, or no successful VM backup within 26 h. Never policy, never a window; done only on FIRMWARE_OK <key> <to>.
+		{
+			const H = 3600_000, ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+			const FWCAT: Record<string, any> = {
+				"ilo4-2.82": { component: "ilo4", match: { redfish_id: "SystemBMC" }, version: "2.82",
+					package: { file: "firmware-ilo4-2.82-1.1.i386.rpm", folder: "fwpp-gen9/current", sha256: "a".repeat(64), size: 1000 },
+					signer: "b".repeat(40), signature_checked: "2026-12-10", method: "ilo-uri", reboot: "none", image: "ilo4_282.bin", description: "iLO 4 2.82" },
+				"h240-7.20": { component: "h240", match: { pci_id: "103c3239103c21c7", ssacli: true }, version: "7.20",
+					package: { file: "firmware-smartarray-ea3138d8e8-7.20-1.1.x86_64.rpm", folder: "fwpp-gen9/current", sha256: "c".repeat(64), size: 2000 },
+					signer: "b".repeat(40), signature_checked: "2026-12-10", method: "dom0-rpm", reboot: "host", description: "Smart Array H240 7.20" },
+			};
+			const fwWorld = (name: string) => {
+				const st = {
+					run: { ilo4: "2.70 May 07 2019", h240: "7.00", "system-rom": null } as Record<string, string | null>,
+					cat: structuredClone(FWCAT),
+					hw: { running: true, enabled: true, last_complete_tick: ago(60_000), findings: [] as any[], a1_open: false, a2_open: false } as any,
+					bk: { jobs: [{ name: "vm-nightly", kind: "vm" }, { name: "meta", kind: "metadata" }],
+						recent_runs: [{ job: "meta", status: "failure", started: ago(1 * H) }, { job: "vm-nightly", status: "success", started: ago(5 * H) }] } as any,
+					bkThrow: false, catThrow: false,
+				};
+				const x = world(root, name, { deps: {
+					firmware: { catalogue: () => { if (st.catThrow) throw new Error("bad catalogue"); return st.cat; }, runningVersion: async (c: string) => st.run[c] ?? null },
+					hardwareStatus: () => st.hw,
+					backups: async () => { if (st.bkThrow) throw new Error("XO unreachable"); return st.bk; },
+				} });
+				writeFileSync(join(x.w.dir, "scripts", "firmware-apply.sh"), 'case $1 in ilo4-2.82) v=2.82;; h240-7.20) v=7.20;; *) v=0;; esac\nprint "flashing $1"\nprint "FIRMWARE_OK $1 $v"\n');
+				return { ...x, st };
+			};
+			let n = 0;
+			const fw = (pp: any, args: any, extra: any = {}) => status(() => pp.create({ verb: "host_firmware", args, key: `fw-${++n}`, ...extra }));
+			const A = fwWorld("fw-a");
+			check("host_firmware: a malformed key and extra arguments are refused (400); a key not in the catalogue is refused (409)",
+				(await fw(A.pp, { key: "../x" })) === "400" && (await fw(A.pp, { key: "ilo4-2.82", sha256: "0".repeat(64) })) === "400" && (await fw(A.pp, { key: "ilo4-9.99" })) === "409");
+			const runs: string[] = [];
+			for (const v of [null, "2.82", "2.90 Jan 01 2027", "iLO five"]) { A.st.run.ilo4 = v; runs.push(await fw(A.pp, { key: "ilo4-2.82" })); }
+			A.st.run.ilo4 = "2.70 May 07 2019";
+			check("host_firmware: running version unreadable, equal, newer or malformed is refused (409)", runs.every((s) => s === "409"), runs.join(","));
+			A.st.catThrow = true; const catBad = await fw(A.pp, { key: "ilo4-2.82" }); A.st.catThrow = false;
+			check("host_firmware: an unreadable catalogue refuses (no plan)", catBad !== "ok", catBad);
+			A.w.lock = { holder: "someone-else", pid: process.pid };
+			const held = await fw(A.pp, { key: "ilo4-2.82" }); A.w.lock = undefined;
+			check("host_firmware: refused while the ops lock is held (409)", held === "409", held);
+			const hwr: string[] = [];
+			for (const h of [null, { ...A.st.hw, a1_open: true }, { ...A.st.hw, a2_open: true }]) { const keep = A.st.hw; A.st.hw = h; hwr.push(await fw(A.pp, { key: "ilo4-2.82" })); A.st.hw = keep; }
+			check("host_firmware: refused with no hardware monitor status, an open A1 or an open A2 (409)", hwr.every((s) => s === "409"), hwr.join(","));
+			// Host-reboot-only gates: an alert or critical finding, stale readings, a bad or old VM backup. The iLO path ignores them.
+			const both = async (setup: () => void, undo: () => void) => { setup(); const r = [await fw(A.pp, { key: "h240-7.20" }), await fw(A.pp, { key: "ilo4-2.82" })]; undo(); return r.join("/"); };
+			const hw0 = A.st.hw, bk0 = A.st.bk;
+			const gate = [
+				await both(() => { A.st.hw = { ...hw0, findings: [{ key: "temp:cpu1", level: "alert", text: "hot" }] }; }, () => { A.st.hw = hw0; }),
+				await both(() => { A.st.hw = { ...hw0, findings: [{ key: "iml:12", level: "critical", text: "x" }] }; }, () => { A.st.hw = hw0; }),
+				await both(() => { A.st.hw = { ...hw0, last_complete_tick: ago(20 * 60_000) }; }, () => { A.st.hw = hw0; }),
+				await both(() => { A.st.hw = { ...hw0, enabled: false }; }, () => { A.st.hw = hw0; }),
+				await both(() => { A.st.bk = { ...bk0, recent_runs: [{ job: "vm-nightly", status: "failure", started: ago(1 * H) }, ...bk0.recent_runs] }; }, () => { A.st.bk = bk0; }),
+				await both(() => { A.st.bk = { ...bk0, recent_runs: [{ job: "vm-nightly", status: "pending", started: ago(0.5 * H) }, ...bk0.recent_runs] }; }, () => { A.st.bk = bk0; }),
+				await both(() => { A.st.bk = { ...bk0, recent_runs: [{ job: "vm-nightly", status: "success", started: ago(27 * H) }] }; }, () => { A.st.bk = bk0; }),
+				await both(() => { A.st.bk = { ...bk0, recent_runs: [{ job: "meta", status: "success", started: ago(1 * H) }] }; }, () => { A.st.bk = bk0; }),
+				await both(() => { A.st.bkThrow = true; }, () => { A.st.bkThrow = false; }),
+			];
+			check("host_firmware (host reboot): alert or critical finding, readings older than 10 min, monitor disabled, latest VM backup failed, still running, older than 26 h, none, or unreadable: each refused (409); the iLO path is not held by them",
+				gate.every((g) => g === "409/ok"), gate.join(" "));
+			const w1 = await both(() => { A.st.hw = { ...hw0, findings: [{ key: "temp:cpu1", level: "watch", text: "warm" }] }; }, () => { A.st.hw = hw0; });
+			check("host_firmware (host reboot): a watch finding does not refuse", w1 === "ok/ok", w1);
+			// resolved contents, summary, 24 h expiry whatever ttl_s says, always pending for the owner (also for "ops").
+			const pi = await A.pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "fw-res-1", ttl_s: 60, as_owner: "ops" });
+			const ph = await A.pp.create({ verb: "host_firmware", args: { key: "h240-7.20" }, key: "fw-res-2" });
+			const ri = pi.resolved as any, rh = ph.resolved as any;
+			check("host_firmware: resolved = {key, component, from, to, method, reboot, sha256, file, guests} from the catalogue and the running version; no guests for the iLO",
+				JSON.stringify(ri) === JSON.stringify({ key: "ilo4-2.82", component: "ilo4", from: "2.70 May 07 2019", to: "2.82", method: "ilo-uri", reboot: "none", sha256: "a".repeat(64), file: "firmware-ilo4-2.82-1.1.i386.rpm", guests: [] }), JSON.stringify(ri));
+			check("host_firmware: a host-reboot plan lists every running guest, sorted (the XO VM included), and its card says what goes down",
+				JSON.stringify(rh.guests) === '["lab-1","sbx-a","xo"]' && rh.reboot === "host" && rh.from === "7.00" && rh.to === "7.20"
+				&& ph.summary.includes("host reboot: every running guest is shut down and restarted (about 25 min; Sentinel heartbeat gaps)") && ph.summary.includes("lab-1, sbx-a, xo") && ph.summary.includes("c".repeat(64)), ph.summary);
+			const life = (p: any) => Date.parse(p.expires) - Date.parse(p.created);
+			check("host_firmware: always pending for the owner (no policy, no window, not even for ops) and the card lives 24 h whatever ttl_s says",
+				pi.status === "pending" && !pi.decision && ph.status === "pending" && Math.abs(life(pi) - 86400_000) < 5000 && Math.abs(life(ph) - 86400_000) < 5000, `${pi.status} ${life(pi)}`);
+		}
+		// host_firmware at run time: every refusal is checked again INSIDE the lock; a refusal denies the plan, releases the
+		// lock and starts nothing. The lock carries kind "maintenance" and the approved guests.
+		{
+			const H = 3600_000, ago = (ms: number) => new Date(Date.now() - ms).toISOString();
+			const st = {
+				run: { ilo4: "2.70", h240: "7.00" } as Record<string, string | null>,
+				cat: {
+					"ilo4-2.82": { component: "ilo4", match: { redfish_id: "SystemBMC" }, version: "2.82", package: { file: "firmware-ilo4-2.82-1.1.i386.rpm", folder: "fwpp-gen9/current", sha256: "a".repeat(64), size: 1000 }, signer: "b".repeat(40), signature_checked: "2026-12-10", method: "ilo-uri", reboot: "none", image: "ilo4_282.bin", description: "iLO 4 2.82" },
+					"h240-7.20": { component: "h240", match: { pci_id: "103c3239103c21c7", ssacli: true }, version: "7.20", package: { file: "firmware-smartarray-ea3138d8e8-7.20-1.1.x86_64.rpm", folder: "fwpp-gen9/current", sha256: "c".repeat(64), size: 2000 }, signer: "b".repeat(40), signature_checked: "2026-12-10", method: "dom0-rpm", reboot: "host", description: "Smart Array H240 7.20" },
+				} as Record<string, any>,
+				hw: { running: true, enabled: true, last_complete_tick: ago(60_000), findings: [] as any[], a1_open: false, a2_open: false } as any,
+				bk: { jobs: [{ name: "vm-nightly", kind: "vm" }], recent_runs: [{ job: "vm-nightly", status: "success", started: ago(5 * H) }] } as any,
+			};
+			const { pp, w, signFor, edit, disk, waitJob } = world(root, "fw-run", { deps: {
+				firmware: { catalogue: () => st.cat, runningVersion: async (c: string) => st.run[c] ?? null },
+				hardwareStatus: () => st.hw, backups: async () => st.bk } });
+			writeFileSync(join(w.dir, "scripts", "firmware-apply.sh"), 'case $1 in ilo4-2.82) v=2.82;; h240-7.20) v=7.20;; *) v=0;; esac\nprint "flashing $1"\nprint "FIRMWARE_OK $1 $v"\n');
+			let n = 0;
+			const approved = async (key: string) => { const p = await pp.create({ verb: "host_firmware", args: { key }, key: `fwr-${++n}` }); await pp.approve(p.id, signFor(p.id)); return p.id; };
+			const refusedInLock = async (id: string) => {
+				const r = await status(() => pp.execute(id)), g = pp.get(id) as any;
+				const ok = r === "409" && g.status === "denied" && /refused at run time/.test(g.decision?.reason ?? "") && !g.job && w.lock === undefined && !existsSync(join(w.dir, "plans", `${id}.exit`));
+				return ok ? "refused" : `${r}/${g.status}/lock=${w.lock?.holder ?? "-"}/${g.decision?.reason ?? ""}`;
+			};
+			// Review focus 2: approved, then the component updated by hand before it runs: running == target.
+			let id = await approved("ilo4-2.82");
+			st.run.ilo4 = "2.82";
+			check("host_firmware: approved, then the running version became the target: refused inside the lock, denied, lock released, nothing started", (await refusedInLock(id)) === "refused");
+			st.run.ilo4 = "2.70";
+			id = await approved("ilo4-2.82");
+			st.cat["ilo4-2.82"].package.sha256 = "d".repeat(64);
+			check("host_firmware: the catalogue entry changed after approval (other bytes): refused inside the lock", (await refusedInLock(id)) === "refused");
+			st.cat["ilo4-2.82"].package.sha256 = "a".repeat(64);
+			id = await approved("ilo4-2.82");
+			st.hw = { ...st.hw, a1_open: true };
+			check("host_firmware: an A1 episode opened after approval: refused inside the lock", (await refusedInLock(id)) === "refused");
+			st.hw = { ...st.hw, a1_open: false };
+			id = await approved("h240-7.20");
+			st.hw = { ...st.hw, findings: [{ key: "psu:2", level: "alert", text: "PSU 2 failed" }] };
+			check("host_firmware (host reboot): an alert finding after approval: refused inside the lock", (await refusedInLock(id)) === "refused");
+			st.hw = { ...st.hw, findings: [] };
+			id = await approved("h240-7.20");
+			st.bk = { ...st.bk, recent_runs: [{ job: "vm-nightly", status: "failure", started: ago(1 * H) }] };
+			check("host_firmware (host reboot): the VM backup failed after approval: refused inside the lock", (await refusedInLock(id)) === "refused");
+			st.bk = { ...st.bk, recent_runs: [{ job: "vm-nightly", status: "success", started: ago(5 * H) }] };
+			id = await approved("h240-7.20");
+			w.src.find((v) => v.name === "lab-off").power_state = "Running";
+			check("host_firmware (host reboot): a guest started since approval (not on the approved list): refused inside the lock", (await refusedInLock(id)) === "refused");
+			w.src.find((v) => v.name === "lab-off").power_state = "Halted";
+			// Owner-only, defence in depth: a plan whose approval is not the owner's passkey is refused at execute.
+			const pol = await pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "fwr-pol" });
+			edit(pol.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (forged)", via: "policy" }; });
+			const pr = await status(() => pp.execute(pol.id));
+			check("host_firmware: a plan approved other than by the owner's passkey is refused at execute and nothing starts", pr === "409" && pp.get(pol.id).status === "denied" && !(pp.get(pol.id) as any).job && w.lock === undefined, `${pr} ${pp.get(pol.id).status}`);
+			// The ops lock held by someone else at run time: 423, the plan stays approved, nothing starts.
+			id = await approved("ilo4-2.82");
+			w.lock = { holder: "someone-else", pid: process.pid };
+			const lr = await status(() => pp.execute(id));
+			check("host_firmware: the ops lock held at run time: 423, plan still approved, nothing started", lr === "423" && pp.get(id).status === "approved" && !(pp.get(id) as any).job, `${lr} ${pp.get(id).status}`);
+			w.lock = undefined;
+			// Happy paths: the lock record (kind, VMs), the job named with the key only, done on FIRMWARE_OK <key> <to>.
+			const ex = await pp.execute(id);
+			const lockI = structuredClone(w.lock);
+			const di = await waitJob(id);
+			check("host_firmware (iLO): runs under a maintenance lock with no VMs, job firmware-apply.sh <key>, done on FIRMWARE_OK, lock released",
+				ex.status === "executing" && lockI?.opts?.kind === "maintenance" && !lockI?.opts?.vms && di.status === "done" && (di.result as any)?.last_line === "FIRMWARE_OK ilo4-2.82 2.82" && w.lock === undefined,
+				`${ex.status} ${JSON.stringify(lockI)} ${di.status} ${JSON.stringify(di.result)}`);
+			id = await approved("h240-7.20");
+			await pp.execute(id);
+			const lockH = structuredClone(w.lock);
+			const dh = await waitJob(id);
+			check("host_firmware (host reboot): the lock names kind maintenance and every approved guest; done on FIRMWARE_OK",
+				lockH?.opts?.kind === "maintenance" && JSON.stringify(lockH?.opts?.vms) === '["lab-1","sbx-a","xo"]' && dh.status === "done", `${JSON.stringify(lockH)} ${dh.status}`);
+			// Settling: done ONLY on exit 0 AND the last line exactly FIRMWARE_OK <this key> <this target>.
+			const settled = async (lines: string, exit: string) => {
+				const p = await pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: `fwr-s-${++n}` });
+				const log = join(w.dir, "plans", `${p.id}.log`), exitFile = join(w.dir, "plans", `${p.id}.exit`);
+				writeFileSync(log, lines); writeFileSync(exitFile, exit);
+				edit(p.id, (j) => { j.status = "executing"; j.job = { pid: process.pid, started: new Date().toISOString(), log, exitFile }; });
+				await pp.poll(); return disk(p.id).status;
+			};
+			const s = [
+				await settled("flashing ilo4-2.82\nall went well\n", "0\n"),
+				await settled("flashing\nFIRMWARE_OK ilo4-2.82 2.81\n", "0\n"),
+				await settled("flashing\nFIRMWARE_OK h240-7.20 7.20\n", "0\n"),
+				await settled("flashing\nFIRMWARE_OK ilo4-2.82 2.82\n", "1\n"),
+				await settled("flashing\nPATCH_OK lab-1\n", "0\n"),
+				await settled("flashing\nFIRMWARE_OK ilo4-2.82 2.82 extra\n", "0\n"),
+				await settled("flashing\nFIRMWARE_OK ilo4-2.82 2.82\n", "0\n"),
+			];
+			check("host_firmware: exit 0 without FIRMWARE_OK, with another version, another key, extra text or another token, and exit 1 with the line: failed; exit 0 with the exact line: done",
+				s.join(",") === "failed,failed,failed,failed,failed,failed,done", s.join(","));
 		}
 		// E105: a static address with a leading-zero octet is stored, shown and passed on in the normalised form that was checked.
 		{

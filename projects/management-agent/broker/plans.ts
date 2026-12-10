@@ -24,6 +24,8 @@ import { loadProfiles } from "./sbxprofiles.ts";
 import { ISO_KEY_RE, loadIsoCatalogue } from "./isocatalogue.ts";
 import { WINDOW_MAX_VMS, WINDOW_MIN, type Delegations } from "./delegations.ts";
 import { parseGuestOpMeta, type Activity, type ActivityRecord } from "./activity.ts";
+import { FW_KEY_RE, type FwEntry } from "./firmwarecatalogue.ts";
+import { fwLess, type FwComponentName } from "./firmware.ts";
 
 export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
 export type Plan = {
@@ -44,7 +46,9 @@ type Deps = {
 	stateDir: string; scripts: string; env: NodeJS.ProcessEnv;
 	vmByName: (name: string) => Promise<any>; vms: () => Promise<any[]>;
 	xoPost: (rel: string, body?: unknown) => Promise<any>; invalidate: () => void;
-	lockAcquire: (holder: string, op: string) => { ok: boolean; reason?: string };
+	/** `opts` (phase 13, ruling R3): written into owner.json as with-ops-lock.sh --maintenance / --vm would; only
+	 *  host_firmware passes it. The takeover rule does not read it. */
+	lockAcquire: (holder: string, op: string, opts?: { kind?: "maintenance"; vms?: string[] }) => { ok: boolean; reason?: string };
 	lockRelease: (holder: string) => boolean; lockSetPid: (holder: string, pid: number) => void;
 	verifyApproval: (assertion: any, purpose: string) => { fingerprint: string; label: string };
 	approvalOptions: (purpose: string) => unknown;
@@ -68,7 +72,45 @@ type Deps = {
 	/** Phase 10 stage 5: is an XO backup job running now? A change on the Xen Orchestra VM never starts during one; an
 	 *  answer that cannot be had counts as "running" (fail closed). Without it a change on xo is refused at execute. */
 	backupRunning?: () => Promise<boolean>;
+	/** Phase 13 (host_firmware). Every one is optional: without it the verb refuses (fail closed). */
+	/** The firmware catalogue (firmwarecatalogue.ts; throws when invalid) and a component's running version read FRESH
+	 *  (firmware.ts runningVersion; null when it cannot be read, the H240's when the monitor's reading is over 15 min old). */
+	firmware?: { catalogue: () => Record<string, FwEntry>; runningVersion: (c: FwComponentName) => Promise<string | null> };
+	/** The hardware monitor (hardware.ts): its findings, open episodes and when its last complete tick was; null when the
+	 *  monitor does not run in this broker. */
+	hardwareStatus?: () => HwGate | null;
+	/** The data behind GET /v1/backups: XO's backup jobs (kind "vm" for VM jobs) and the newest runs (any job). Throws when
+	 *  XO cannot be read. */
+	backups?: () => Promise<{ jobs: { name: string; kind: string }[]; recent_runs: { job: string; status: string; started: string }[] }>;
+	/** Why the ops lock is held now (another plan, a script under with-ops-lock.sh, the monthly patch run), or null when free. */
+	lockHeld?: () => string | null;
 };
+/** What host_firmware needs from the hardware monitor (broker.ts builds it from hardware.ts status() and openEpisodes()). */
+export type HwGate = { running: boolean; enabled: boolean; last_complete_tick: string | null; findings: { key: string; level: string; text?: string }[]; a1_open: boolean; a2_open: boolean };
+/** Phase 13: a host-reboot firmware update needs a successful VM backup this recent (owner's design, 26 h: a nightly job plus slack). */
+export const FW_BACKUP_MAX_AGE_MS = 26 * 3600_000;
+/** Phase 13: the hardware monitor's readings count as "latest" for a host reboot only when its last complete tick is this recent
+ *  (it ticks every 30 s; a stalled or disabled monitor shows no findings, which must not read as "nothing wrong"). */
+export const FW_HW_FRESH_MS = 10 * 60_000;
+/** Phase 13: the card text for a host reboot (the owner's words in the design, verbatim). */
+export const FW_HOST_REBOOT_TEXT = "host reboot: every running guest is shut down and restarted (about 25 min; Sentinel heartbeat gaps)";
+/** Why the latest VM backup does not allow a host reboot, or null when it does: the newest run of any job of kind "vm"
+ *  (XO's backup log, newest first in /v1/backups but sorted again here) must be exactly "success" and have started within
+ *  FW_BACKUP_MAX_AGE_MS. A run still pending or running is not a success (a reboot would cut it off). Pure, for the self-test. */
+export function vmBackupRefusal(b: { jobs?: unknown; recent_runs?: unknown } | null | undefined, now: number): string | null {
+	const jobs = Array.isArray(b?.jobs) ? (b!.jobs as any[]) : null, runs = Array.isArray(b?.recent_runs) ? (b!.recent_runs as any[]) : null;
+	if (!jobs || !runs) return "the backup data could not be read";
+	const vmJobs = new Set(jobs.filter((j) => j && j.kind === "vm" && typeof j.name === "string").map((j) => j.name));
+	if (!vmJobs.size) return "XO lists no VM backup job";
+	const vmRuns = runs.filter((r) => r && vmJobs.has(r.job) && Number.isFinite(Date.parse(String(r.started))))
+		.sort((x, y) => Date.parse(String(y.started)) - Date.parse(String(x.started)));
+	const last = vmRuns[0];
+	if (!last) return "no VM backup run is in XO's recent backup log";
+	const age = now - Date.parse(String(last.started)), when = String(last.started).slice(0, 16).replace("T", " ");
+	if (String(last.status) !== "success") return `the latest VM backup run (${when} UTC) is ${String(last.status).slice(0, 20) || "of unknown status"}, not a success`;
+	if (age > FW_BACKUP_MAX_AGE_MS) return `the latest successful VM backup run started ${when} UTC, more than ${FW_BACKUP_MAX_AGE_MS / 3600_000} h ago`;
+	return null;
+}
 
 const DISTROS = new Set(["rocky9", "rocky10", "arch"]);
 export const LIMITS = { vcpus: [1, 8], memory_gib: [1, 32], disk_gib: [10, 200] } as const; // per-VM sanity caps; change here
@@ -267,6 +309,54 @@ export function createPlans(d: Deps) {
 		}
 	});
 
+	/** Error text for a refusal reason: scrubbed, one line, short. */
+	const clip = (x: unknown) => d.scrub(String((x as Error)?.message ?? x)).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").slice(0, 200);
+	/** Phase 13: every refusal of a host_firmware plan, the SAME function at proposal (inLock false) and again inside the
+	 *  lock just before the job starts (inLock true: this plan then holds the ops lock itself, so that one check is
+	 *  skipped; lockAcquire was the check). Returns the catalogue entry, the running version (read fresh) and, for a host
+	 *  reboot, the running guests (sorted; the XO VM included: the job shuts it down last), or the reason it is refused.
+	 *  Never throws: a dependency that is missing or a read that fails is a refusal (fail closed). */
+	async function firmwareGate(key: string, inLock: boolean): Promise<{ ok: true; e: FwEntry; from: string; guests: string[] } | { ok: false; why: string }> {
+		const no = (why: string) => ({ ok: false as const, why });
+		try {
+			if (!d.firmware) return no("firmware updates are not enabled in this broker");
+			let cat: Record<string, FwEntry>;
+			try { cat = d.firmware.catalogue(); } catch (x) { return no(`the firmware catalogue is unreadable: ${clip(x)}`); }
+			const e = Object.prototype.hasOwnProperty.call(cat, key) ? cat[key] : undefined;
+			if (!e) return no(`${key} is not in the firmware catalogue (known: ${Object.keys(cat).join(", ") || "none"})`);
+			if (!inLock) {
+				const held = d.lockHeld ? d.lockHeld() : "its state is not available";
+				if (held) return no(`the operation lock is held: ${clip(held)}`);
+			}
+			const hw = d.hardwareStatus ? d.hardwareStatus() : null;
+			if (!hw) return no("the hardware monitor's status is not available (is the monitor running in this broker?)");
+			if (hw.a1_open) return no("an overheat episode (A1) is open in the hardware monitor");
+			if (hw.a2_open) return no("a hung-host record (A2) is open in the hardware monitor");
+			const running = await d.firmware.runningVersion(e.component);
+			if (running === null) return no(`the running ${e.component} version could not be read${e.component === "h240" ? " (the hardware monitor's controller reading must be under 15 min old)" : ""}`);
+			const older = fwLess(running, e.version, e.component);
+			if (older === null) return no(`the running ${e.component} version and the entry's ${e.version} cannot be compared`);
+			if (!older) return no(`the running ${e.component} version ${clip(running)} is not older than ${e.version}`);
+			let guests: string[] = [];
+			if (e.reboot === "host") {
+				// "The latest readings show no alert or critical finding": a monitor that is off, disabled or stalled shows no
+				// findings at all, which must not read as "nothing wrong".
+				if (!hw.running || !hw.enabled) return no("the hardware monitor is not running or is disabled: no recent readings to clear a host reboot");
+				const t = Date.parse(String(hw.last_complete_tick ?? ""));
+				if (!Number.isFinite(t) || Date.now() - t > FW_HW_FRESH_MS) return no(`the hardware monitor has no complete reading in the last ${FW_HW_FRESH_MS / 60_000} min`);
+				const bad = (Array.isArray(hw.findings) ? hw.findings : []).filter((f) => f && (f.level === "alert" || f.level === "critical"));
+				if (bad.length) return no(`the hardware monitor shows ${bad.length} alert or critical finding(s) (${bad.slice(0, 5).map((f) => `${clip(f.key).slice(0, 40)} ${f.level}`).join(", ")}): no host reboot on a host in trouble`);
+				if (!d.backups) return no("the backup state is not available in this broker");
+				let b: unknown;
+				try { b = await d.backups(); } catch (x) { return no(`the backup state could not be read: ${clip(x)}`); }
+				const why = vmBackupRefusal(b as any, Date.now());
+				if (why) return no(why);
+				guests = (await d.vms()).filter((v) => v && v.power_state === "Running" && typeof v.name === "string").map((v) => String(v.name)).sort();
+			}
+			return { ok: true, e, from: running, guests };
+		} catch (x) { return no(`could not check: ${clip(x)}`); }
+	}
+
 	/** Validate and resolve a proposal into an exact, immutable plan. Throws 400/404/409 on anything doubtful. */
 	async function resolve(verb: string, a: any, asOwner?: unknown): Promise<{ resolved: Record<string, unknown>; summary: string }> {
 		// Per-owner isolation (PHASE7.md): sandbox verbs act for ONE owner, named by the caller in `as_owner` (the agent
@@ -385,6 +475,22 @@ export function createPlans(d: Deps) {
 				if (a?.network !== undefined && a.network !== "dhcp") throw bad("network: an ISO-built VM takes its LAN address by DHCP (only 'dhcp')");
 				return { resolved: { iso, file: e.file, sha256: e.sha256, recipe: e.recipe, name, vcpus, memory_gib, disk_gib, network: "dhcp" },
 					summary: `Build a new VM "${name}" from the installer ISO ${iso} (${e.description}): ${vcpus} vCPU, ${memory_gib} GiB RAM, ${disk_gib} GiB disk, LAN by DHCP, unattended install (scripts/iso-vm.sh: ISO verified by its pinned SHA-256 and signature; encrypted disk with passwordless boot, passphrase in the Keychain, SSH by key only; tagged agent-built, iso:${iso}, no-auto-patch)` };
+			}
+			case "host_firmware": {
+				// Phase 13: a firmware update of the HOST (iLO 4, Smart Array H240, system ROM) from the reviewed firmware catalogue
+				// (firmwarecatalogue.ts; scripts/firmware-apply.sh flashes). The caller names a catalogue KEY and nothing else:
+				// package, hash, method and target version all come from the file. Always the owner's Touch ID: not in
+				// POLICY_APPROVED, no window rule (create() has one only for vm_setup/vm_exec), refused at execute if approved
+				// otherwise. Every refusal is checked again inside the lock (firmwareGate), and the card lives 24 h (create()).
+				const key = String(a?.key ?? "");
+				const extra = a && typeof a === "object" ? Object.keys(a).filter((k) => k !== "key") : [];
+				if (!FW_KEY_RE.test(key) || extra.length) throw bad("host_firmware takes { key } only: a key from the firmware catalogue (GET /v1/firmware names the one that installs an update)");
+				const g = await firmwareGate(key, false);
+				if (!g.ok) throw new d.VerbError(409, `host_firmware ${key} refused: ${g.why}`);
+				const e = g.e, host = e.reboot === "host";
+				const label = e.component === "ilo4" ? "iLO 4" : e.component === "h240" ? "Smart Array H240 controller" : "system ROM";
+				return { resolved: { key, component: e.component, from: g.from, to: e.version, method: e.method, reboot: e.reboot, sha256: e.package.sha256, file: e.package.file, guests: g.guests },
+					summary: `FIRMWARE UPDATE of the host's ${label}: ${g.from} → ${e.version} (catalogue ${key}: ${e.package.file}, SHA-256 ${e.package.sha256}; method ${e.method}). Approval starts it at once. ${host ? `${FW_HOST_REBOOT_TEXT}. Guests that go down: ${g.guests.join(", ") || "none"}` : "No host reboot: the iLO restarts itself (the console and the hardware monitor lose it for a few minutes)"}` };
 			}
 			case "sandbox_create": {
 				const distro = String(a?.distro ?? "");
@@ -563,7 +669,8 @@ export function createPlans(d: Deps) {
 		const same = all().find((p) => p.key === key && !isInternal(p));
 		if (same) return same; // the same tool call asking again (replay, wake) gets the same plan
 		const { resolved, summary } = await resolve(String(body?.verb ?? ""), body?.args ?? {}, body?.as_owner);
-		const ttl = Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
+		// host_firmware (phase 13, owner's decision): an unapproved card expires after 24 h, whatever ttl_s asks.
+		const ttl = String(body?.verb) === "host_firmware" ? 86400 : Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb: String(body.verb), args: body.args ?? {},
 			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
 		if (typeof body?.as_owner === "string" && OWNER_RE.test(body.as_owner)) p.asked_by = body.as_owner;
@@ -673,10 +780,75 @@ export function createPlans(d: Deps) {
 		d.lockSetPid(holder(p), child.pid!);
 	}
 
+	/** Phase 13: run an approved host_firmware plan. The ops lock is taken FIRST, with kind "maintenance" (the hardware
+	 *  monitor then refuses to act, as for the owner's hand work) and the approved guests (the guard's busy list), then
+	 *  every refusal is checked again inside it, plus: the catalogue entry still names the bytes that were approved, and
+	 *  no guest runs now that is not on the approved list. Any refusal: lock released, plan denied, nothing started (409).
+	 *  Otherwise firmware-apply.sh <key> starts at once as a job; settle() calls it done only on exit 0 AND a last line of
+	 *  exactly "FIRMWARE_OK <key> <to>". Residual: the job reads the catalogue again by key after this check (a change in
+	 *  that instant is not caught here; the entry file is a reviewed commit). */
+	async function executeFirmware(p0: Plan): Promise<Plan> {
+		let p = p0;
+		const r = p.resolved as any;
+		if (approvedByPolicy(p)) {
+			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: "a firmware update needs the owner's Touch ID" }; save(p);
+			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Not approved by the owner's passkey; nothing was changed.`).catch(() => {});
+			throw new d.VerbError(409, `plan ${p.id}: a firmware update needs the owner's Touch ID`);
+		}
+		const guests: string[] = Array.isArray(r.guests) ? r.guests.map((x: unknown) => String(x)) : [];
+		const lock = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
+		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
+		// From here every path that does not start the job releases the lock: a maintenance lock held by the broker's own
+		// (living) pid never goes stale and would keep the hardware monitor from acting.
+		let why: string | null = null;
+		try {
+			d.invalidate(); // the VM list fresh, not the 10 s cache
+			const g = await firmwareGate(String(r.key ?? ""), true);
+			if (!g.ok) why = g.why;
+			else {
+				const e = g.e, changed: string[] = [];
+				for (const [k, now, then] of [["component", e.component, r.component], ["version", e.version, r.to], ["method", e.method, r.method], ["reboot", e.reboot, r.reboot],
+					["sha256", e.package.sha256, r.sha256], ["file", e.package.file, r.file]] as const) if (now !== then) changed.push(k);
+				if (changed.length) why = `the catalogue entry ${r.key} changed since approval (${changed.join(", ")}): propose it again`;
+				else if (e.reboot === "host") {
+					const extra = g.guests.filter((n) => !guests.includes(n));
+					if (extra.length) why = `running now but not on the approved list of guests: ${extra.join(", ")}: propose it again`;
+				}
+			}
+		} catch (x) { why = `could not check again: ${clip(x)}`; }
+		// The checks awaited the iLO and XO: the owner may have withdrawn the approval meanwhile, or it lapsed (REVIEW-1).
+		let again: Plan;
+		try { again = load(p.id); } catch (x) { d.lockRelease(holder(p)); throw x; }
+		if (again.status !== "approved") { d.lockRelease(holder(p)); return again; }
+		p = again;
+		if (why) {
+			d.lockRelease(holder(p));
+			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
+			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${why}; nothing was changed.`).catch(() => {});
+			throw new d.VerbError(409, `host_firmware ${r.key} refused at run time: ${why}`);
+		}
+		inflight.add(p.id); // before the status is saved, so poll() never mistakes it for a cut-off action
+		try {
+			p.status = "executing"; save(p);
+			startJob(p, "firmware-apply.sh", [String(r.key)]);
+			save(p);
+		} catch (x) {
+			// The job never started (E030), or its plan could not be saved: release the lock rather than hold it for ever.
+			d.lockRelease(holder(p));
+			p.status = "failed"; p.result = { error: clip(x) };
+			try { save(p); } catch {}
+			d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The firmware job could not be started.`).catch(() => {});
+			return p;
+		} finally { inflight.delete(p.id); }
+		d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (under a maintenance lock).`).catch(() => {});
+		return p;
+	}
+
 	async function execute(id: string): Promise<Plan> {
 		let p = load(id);
 		if (["executing", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
 		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
+		if (p.verb === "host_firmware") return executeFirmware(p);
 		// Containment is re-checked NOW (F08), not only at proposal: a plan approved before its VM was contained must not
 		// run on the contained VM without the owner. The broker's VM list is cached (10 s) and a containment done by hand
 		// with vm-contain.sh does not clear it, so the cache is dropped first; a failed look-up stops the run (the plan
@@ -936,7 +1108,12 @@ export function createPlans(d: Deps) {
 					// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
 					// Read from a bounded window at the end of the log, never the whole log (scan-F14).
 					const tail = existsSync(j.log) ? lastLogLine(j.log) : "";
-					p.status = j.exit === 0 && /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK|VMSETUP_OK|VMEXEC_OK)\b/.test(tail) ? "done" : "failed";
+					// host_firmware (phase 13): done only on the WHOLE line "FIRMWARE_OK <this plan's key> <its target version>".
+					const rf = p.resolved as any;
+					const okLine = p.verb === "host_firmware"
+						? typeof rf?.key === "string" && typeof rf?.to === "string" && tail === `FIRMWARE_OK ${rf.key} ${rf.to}`
+						: /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK|VMSETUP_OK|VMEXEC_OK)\b/.test(tail);
+					p.status = j.exit === 0 && okLine ? "done" : "failed";
 					p.result = { last_line: scrubCut(tail, 300, "head", d.scrub) }; // cut BEFORE scrub (F05), edge dropped (REVIEW-2)
 				} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 				else continue;

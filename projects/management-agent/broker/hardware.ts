@@ -975,8 +975,15 @@ export function createHardware(d: HardwareDeps) {
 		return slow.ctrlFw && now() - slow.ctrlFw.at < maxAgeMs ? slow.ctrlFw.firmware : null;
 	}
 
+	/** Phase 13 (host_firmware plans): is an overheat episode (A1) or a hung-host record (A2) open? The same rules as
+	 *  rebaseBlock: A1 is open until closed (status() shows `a1` but not whether it was closed, so a1 !== null is NOT the
+	 *  test); A2 is open in every phase but "done" ("failed" stays open until hardware-ctl.sh reset closes it). Read-only. */
+	function openEpisodes(): { a1_open: boolean; a2_open: boolean } {
+		return { a1_open: a1Open(), a2_open: S.st.a2 !== null && S.st.a2.phase !== "done" };
+	}
+
 	return {
-		tick, slowTick, status, settle, testPush, ctrlFirmware,
+		tick, slowTick, status, settle, testPush, ctrlFirmware, openEpisodes,
 		start: () => {
 			started = true;
 			// The slow read first (in the background: it can take a minute), the first tick at once; the slow sources are
