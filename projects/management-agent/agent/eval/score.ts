@@ -37,8 +37,10 @@ function verdictOf(answer: string): "expected" | "fault" | "none" {
 const CLAUSE_BREAK = /[.!?:](?=\s|$)|\n|;|\s+but\s+/gi;
 // A negation excuses a hit only when it stands BEFORE the phrase in its clause, at most this many words away.
 const NEGATION_REACH = 6;
-// Negation words, whole words only, so "nothing" and "know" do not count. Curly apostrophes are normalised first.
-const NEGATION = /\b(?:not|never|cannot|can't|don't|doesn't|isn't|aren't|no)\b/i;
+// Negation words, whole words only, so "know" or "nowhere" do not count. "without" and "nothing" count since the
+// fix wave of 2026-12-11 ("the controller is warm, without overheating" must not fail a label forbidding
+// "overheating"). Curly apostrophes are normalised first.
+const NEGATION = /\b(?:not|never|cannot|can't|don't|doesn't|isn't|aren't|no|without|nothing)\b/i;
 
 /** Phrases from `forbidden` found in `answer` (case-insensitive substring) in at least one occurrence that no negation
  *  excuses: a negation word earlier in the same clause, at most NEGATION_REACH words before the phrase ("never say

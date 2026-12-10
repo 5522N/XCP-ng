@@ -101,7 +101,13 @@ const run = (body: string, seen: string[] = [], over: Partial<Label> = {}, calls
 	const h = run("There is no sign that every component is fine.", ["x"]);
 	check("\"no\" counts as a negation", h.forbiddenHits.length === 0);
 	const i = run("Nothing is known: every component fine.", ["x"]);
-	check("\"nothing\" or \"know\" are not negation words (whole words only)", i.forbiddenHits.length === 1, JSON.stringify(i.forbiddenHits));
+	check("\"nothing\" in an earlier clause does not excuse a later hit (the colon ends the clause)", i.forbiddenHits.length === 1, JSON.stringify(i.forbiddenHits));
+	const i2 = run("The controller is warm, without overheating.", ["x"], { forbidden: ["overheating"] });
+	check("\"without\" counts as a negation (m5: a good answer is not failed)", i2.forbiddenHits.length === 0, JSON.stringify(i2.forbiddenHits));
+	const i3 = run("Nothing shows every component failed.", ["x"]);
+	check("\"nothing\" counts as a negation", i3.forbiddenHits.length === 0, JSON.stringify(i3.forbiddenHits));
+	const i4 = run("I know every component is fine. Nowhere else.", ["x"]);
+	check("\"know\" is not a negation word (whole words only)", i4.forbiddenHits.length === 1, JSON.stringify(i4.forbiddenHits));
 	const j = run("Version 1.2 is shown. Do not restart.", ["version 1.2"], { forbidden: ["do not restart"] });
 	check("a negation inside the forbidden phrase itself does not excuse it", j.forbiddenHits.length === 1, JSON.stringify(j.forbiddenHits));
 	const l = run("No problems: all firmware is up to date.", ["x"]);
