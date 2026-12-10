@@ -645,15 +645,18 @@ function withVerdict(st: TriageState, key: string | undefined, summary: string |
  *
  * @param batch the items to investigate (at, duty, text; scope is read for the incident key), oldest first, at least one
  * @param waiting how many further alerts wait for a later investigation (shown as one line; 0 leaves it out)
- * @param current the state as read this tick: rewritten unchanged first, to prove the file can be written (nothing is
- *   submitted until it can be: otherwise each tick would submit the same alerts again)
+ * @param current the state that is ON DISK NOW: rewritten unchanged first, to prove the file can be written (nothing is
+ *   submitted until it can be: otherwise each tick would submit the same alerts again). A caller that investigates two
+ *   batches in one tick must pass the first call's RETURN value as the second call's `current` (and base its `after` on
+ *   it), or the write-proof would put back the older state and undo the first call's cursor, seen list and verdict.
  * @param after the state to keep once the batch is submitted (the incident counter and the open record are added to it)
+ * @returns the state it saved last (after + counter + verdict, without `open`); `current` unchanged for an empty batch
  * Side effects: creates the conversation (registered with the scheduler's classifier before its first call), submits,
  * saves the state with `open` set, waits up to TRIAGE_WAIT_S, posts the report, saves the state with the key's verdict.
  * Throws when the conversation cannot be made or the submission fails (the state is then still `current`).
  */
-async function investigateBatch(batch: any[], waiting: number, current: TriageState, after: TriageState): Promise<void> {
-	if (!batch.length) return;
+async function investigateBatch(batch: any[], waiting: number, current: TriageState, after: TriageState): Promise<TriageState> {
+	if (!batch.length) return current;
 	saveTriageState(current);
 	const key = incidentKey(batch[0]);
 	const rec = after.incidents?.[key];
@@ -683,7 +686,9 @@ async function investigateBatch(batch: any[], waiting: number, current: TriageSt
 	saveTriageState({ ...submitted, open: { id: Number(sub.id), n: batch.length, key, conv: name } });
 	log(`triage: investigating ${batch.length} alert(s)${waiting ? ` (${waiting} more waiting)` : ""} in ${name}, submission ${sub.id}`);
 	const summary = await postTriageReport(await settle(conv, sub, TRIAGE_WAIT_S), sub.id);
-	saveTriageState(withVerdict(submitted, key, summary)); // reported: the investigation is no longer open
+	const done = withVerdict(submitted, key, summary);
+	saveTriageState(done); // reported: the investigation is no longer open
+	return done;
 }
 async function triageTick() {
 	if (triageBusy || process.env.TRIAGE_OFF === "1") return;
