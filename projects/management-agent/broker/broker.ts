@@ -1556,13 +1556,16 @@ function guardDeps() {
 let metricsStore: Metrics | null = null;
 const METRICS_FILE = join(STATE_DIR, "metrics.db");
 const metricsOff = () => process.env.METRICS_OFF === "1";
+/** uuid -> current VM name for the route's labels, from the broker's cached VM list. A variable only so the self-test can
+ *  put a fake list in (its server must not read XO for this). */
+let metricsVmNames = async (): Promise<Map<string, string>> => {
+	const list = (await within(vms(), 10_000, "XO VM list")) as any[];
+	return new Map(list.map((v) => [String(v.uuid).toLowerCase(), String(v.name)]));
+};
 /** GET /v1/metrics (metrics-wire.ts metricsView): labels from the VM list (uuid -> current name; uuids when XO is down). */
 async function metricsRoute(q: URLSearchParams) {
 	try {
-		return await metricsView(q, { metrics: metricsStore, off: metricsOff(), vmNames: async () => {
-			const list = (await within(vms(), 10_000, "XO VM list")) as any[];
-			return new Map(list.map((v) => [String(v.uuid).toLowerCase(), String(v.name)]));
-		} });
+		return await metricsView(q, { metrics: metricsStore, off: metricsOff(), vmNames: () => metricsVmNames() });
 	} catch (e) {
 		if (e instanceof MetricsQueryError) throw new VerbError(400, e.message);
 		throw e;
@@ -2281,6 +2284,37 @@ async function selftest(): Promise<number> {
 		let json = true, jsonErr = "";
 		try { JSON.parse(r.text); } catch (e: any) { json = false; jsonErr = leaked.length ? "" : `, not JSON: ${String(e.message).slice(0, 160)}`; }
 		check(`verb ${p} (scrubbing wired on this route)`, r.status === 200 && json && leaked.length === 0, `HTTP ${r.status}, ${r.text.length} bytes${leaked.length ? `, LEAK of ${leaked.join(", ")}` : ""}${jsonErr}`);
+	}
+	{
+		// Wave 1.1: GET /v1/metrics end to end (the real route, send() and its scrubbing) on a scratch store with a fake VM list:
+		// labels, a 400 for a bad name, the numbers intact after scrubbing, and the widest answer (80 series x 1,000 points)
+		// in under 1 s. The live store is never opened here; metricsStore is put back to null afterwards.
+		const wantNames = metricsVmNames;
+		const mdir = join(dir, "metrics"); mkdirSync(mdir, { recursive: true });
+		const ms = openMetrics(join(mdir, "m.db"));
+		const t0 = Date.now(), U1 = "0000000a-0000-4000-8000-00000000000a", U2 = "0000000b-0000-4000-8000-00000000000b";
+		const rows: { series: string; at: number; value: number }[] = [];
+		for (let k = 0; k < 80; k++) for (let i = 0; i < 1200; i++) rows.push({ series: `hw.t${String(k).padStart(2, "0")}`, at: t0 - 6 * 3600e3 + i * 18e3, value: 20 + (i % 50) / 10 });
+		for (const u of [U1, U2]) rows.push({ series: `vm.${u}.cpu`, at: t0 - 60e3, value: 12.5 });
+		ms.add(rows);
+		metricsStore = ms;
+		metricsVmNames = async () => new Map([[U2, "guest-b"]]);
+		try {
+			const lab = await get("/v1/metrics?series=vm.*");
+			let lj: any; try { lj = JSON.parse(lab.text); } catch {}
+			check("metrics route: vm.* through the real server is labelled by current name, a gone VM by its uuid, values intact",
+				lab.status === 200 && lj?.series?.length === 2 && lj.labels?.[`vm.${U2}`] === "guest-b" && lj.labels?.[`vm.${U1}`] === U1 && lj.series[0].points[0][1] === 12.5, lab.text.slice(0, 300));
+			const bad = await get("/v1/metrics?series=VM.x");
+			check("metrics route: a malformed series name is HTTP 400", bad.status === 400 && /series name/.test(bad.text), `${bad.status} ${bad.text.slice(0, 120)}`);
+			const tw = Date.now();
+			const wide = await get("/v1/metrics?series=hw.*&points=1000"); // the default range: the last 6 h, all of it filled
+			const wideMs = Date.now() - tw;
+			let wj: any; try { wj = JSON.parse(wide.text); } catch {}
+			const pts = (wj?.series ?? []).reduce((n: number, x: any) => n + x.points.length, 0);
+			const intact = (wj?.series ?? []).every((x: any) => x.points.every((p: any) => typeof p[0] === "number" && (p[1] === null || typeof p[1] === "number")));
+			check("metrics route: 80 series x 1,000 points answer end to end (query, scrubbing, JSON) in under 1 s, every number intact",
+				wide.status === 200 && wj?.series?.length === 80 && pts >= 80 * 900 && intact && wideMs < 1000, `${wideMs} ms, ${wide.text.length} bytes, ${pts} points`);
+		} finally { metricsStore = null; metricsVmNames = wantNames; ms.close(); }
 	}
 	const unknown = await get("/v1/vms/before-iis");
 	check("unknown VM name is a 404, not a guess", unknown.status === 404 && unknown.text.includes("no VM called before-iis"));

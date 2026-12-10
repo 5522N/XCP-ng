@@ -295,12 +295,22 @@ async function wiringSelftest(check: (name: string, ok: boolean, detail?: string
 	await col.tick();
 	check("metrics wiring: no XO stats request while patch.lock is held; rollup, prune and the boot check still run", r2.skipped === "patch.lock is held" && asked.length === 0 && rolled === 1 && boots === 1, JSON.stringify(r2));
 	held = false;
-	// The first failure stops the run (XO is probably down): no more requests are made after it.
+	// One VM whose stats fail (destroyed inside the list's cache) is skipped and the rest are still read; three failures in
+	// a run, or one timeout, end it (XO is then probably down or hung).
 	const many = Array.from({ length: 9 }, (_, i) => ({ uuid: `00000000-0000-4000-8000-0000000001${String(i).padStart(2, "0")}`, running: true }));
 	let calls = 0;
-	const failing = createVmCollector({ metrics: store, vms: async () => many, stats: async () => { calls++; throw new Error("XO down"); }, patchHeld: () => false, now: () => clock, log: () => {} });
-	const r3 = await failing.run();
-	check("metrics wiring: the first failing stats request stops the run (at most 4 in flight)", r3.error === "stats" && calls <= 4, `${calls} calls`);
+	const sink = { add: () => {}, rollup: () => {}, prune: () => {} }; // these runs count samples; the store stays as above
+	const oneBad = createVmCollector({ metrics: sink, vms: async () => many, stats: async (u) => { calls++; if (u === many[0].uuid) throw new Error("no such VM"); return stats(5); }, patchHeld: () => false, now: () => clock, log: () => {} });
+	const r3 = await oneBad.run();
+	calls = 0;
+	const allBad = createVmCollector({ metrics: sink, vms: async () => many, stats: async () => { calls++; throw new Error("XO down"); }, patchHeld: () => false, now: () => clock, log: () => {} });
+	const r4 = await allBad.run();
+	const allBadCalls = calls; calls = 0;
+	const hung = createVmCollector({ metrics: sink, vms: async () => many, stats: () => { calls++; return new Promise(() => {}); }, patchHeld: () => false, now: () => clock, log: () => {}, timeoutMs: 20 });
+	const r5 = await hung.run();
+	check("metrics wiring: a failing VM is skipped and the others are read; three failures or one timeout end the run",
+		r3.failed === 1 && r3.samples === 8 * 6 && !r3.error && r4.error === "stats" && allBadCalls < 9 && allBadCalls >= 3 && r5.error === "stats" && calls <= 4,
+		JSON.stringify({ r3, r4, allBadCalls, r5, hungCalls: calls }));
 
 	// ---- the route ----
 	const names2 = new Map([[U(2), "guest-b"]]); // U(1) was destroyed: not in the VM list any more
@@ -310,7 +320,13 @@ async function wiringSelftest(check: (name: string, ok: boolean, detail?: string
 	check("metrics wiring: a destroyed VM's series keeps its uuid and is labelled by uuid, never by another VM's name",
 		v1.series.length === 2 && v1.labels[`vm.${U(1)}`] === U(1) && v1.labels[`vm.${U(2)}`] === "guest-b" && Object.keys(v1.labels).length === 2, JSON.stringify(v1.labels));
 	const vDown: any = await view(`series=vm.${U(2)}.cpu`, { vmNames: async () => { throw new Error("XO down"); } });
-	check("metrics wiring: with the VM list unreadable the labels fall back to uuids", vDown.labels[`vm.${U(2)}`] === U(2), JSON.stringify(vDown));
+	const tSlow = Date.now();
+	const vSlow: any = await view(`series=vm.${U(2)}.cpu`, { vmNames: () => new Promise(() => {}), namesTimeoutMs: 30 });
+	const slowMs = Date.now() - tSlow;
+	let asks = 0;
+	const vHw: any = await view("series=hw.inlet", { vmNames: async () => { asks++; return names2; } });
+	check("metrics wiring: with the VM list unreadable or hung the labels fall back to uuids; an hw-only query never asks for it",
+		vDown.labels[`vm.${U(2)}`] === U(2) && vSlow.labels[`vm.${U(2)}`] === U(2) && slowMs < 1000 && asks === 0 && JSON.stringify(vHw.labels) === "{}", JSON.stringify({ vDown: vDown.labels, slowMs, asks }));
 	const off: any = await view("series=hw.inlet", { off: true });
 	writeFileSync(join(dir, "wire-corrupt.db"), Buffer.alloc(8192, 0x41));
 	const corrupt = openMetrics(join(dir, "wire-corrupt.db"), { now: () => clock, log: () => {} });

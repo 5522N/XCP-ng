@@ -1372,6 +1372,16 @@ async function hardwareLoopSelftest(check: Check) {
 			check("metrics wiring: an A1 record opened adds one hardware marker", hw.length === 1 && /A1/.test(hw[0].label), JSON.stringify(hw));
 		}
 		{
+			// An A2 record (NMI sent, act) adds one hardware marker; the hung scope in observe adds none.
+			const e = newEnv({ hung: "act" }); e.metrics = { samples: [], marks: [], throws: false }; const h = mk(e);
+			await h.slowTick(); await h.settle(); await step(e, h); silentHost(e); await step(e, h, 31);
+			const hw = e.metrics!.marks.filter((m) => m.kind === "hardware");
+			const o = newEnv(); o.metrics = { samples: [], marks: [], throws: false }; const ho = mk(o);
+			await ho.slowTick(); await ho.settle(); await step(o, ho); silentHost(o); await step(o, ho, 31);
+			check("metrics wiring: an A2 record opened (NMI) adds one hardware marker; observe adds none",
+				e.resets.length === 1 && hw.length === 1 && /A2/.test(hw[0].label) && !o.metrics!.marks.some((m) => m.kind === "hardware"), JSON.stringify({ hw, o: o.metrics!.marks }));
+		}
+		{
 			// Observe mode never opens an A1 record, so it adds no hardware marker.
 			const e = newEnv(); e.metrics = { samples: [], marks: [], throws: false }; const h = mk(e);
 			await h.slowTick(); await h.settle(); await step(e, h);

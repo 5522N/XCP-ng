@@ -21,8 +21,13 @@ import { metricsFromStats, type Metrics as VmMetrics } from "./sbxmon.ts";
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 export const COLLECT_MS = 60_000;
 export const MAINTAIN_MS = 5 * 60_000;
-/** One XO stats request may take at most this long; the run is abandoned at the first failure (XO is then probably down). */
+/** One XO stats request may take at most this long. A timeout ends the run (XO is then probably hung); any other failure
+ *  skips that VM only (one destroyed or halted inside the VM list's 10 s cache must not starve the rest), until
+ *  STATS_MAX_FAILS failures in one run end it. */
 export const STATS_TIMEOUT_MS = 10_000;
+export const STATS_MAX_FAILS = 3;
+/** The VM list for labels may take at most this long: an hw.* query never asks for it, a vm.* one falls back to uuids. */
+export const NAMES_TIMEOUT_MS = 3_000;
 export const STATS_CONCURRENCY = 4;
 /** The fixed sensor names of the HPE ML150 Gen9's iLO 4 (live capture 2026-12-08) and their series. */
 const HW_SENSORS: [string, string][] = [["01-Inlet Ambient", "hw.inlet"], ["02-CPU 1", "hw.cpu1"], ["03-CPU 2", "hw.cpu2"]];
@@ -66,10 +71,12 @@ export function vmSamples(uuid: string, m: VmMetrics, at: number): Sample[] {
 	return out;
 }
 
-/** `p`, or a rejection after `ms` (the request itself goes on; its answer is then ignored). */
+/** A time limit that fired (within()): the caller can tell it from the request's own failure. */
+class StatsTimeout extends Error {}
+/** `p`, or a StatsTimeout rejection after `ms` (the request itself goes on; its answer is then ignored). */
 function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
 	return new Promise<T>((resolve, reject) => {
-		const t = setTimeout(() => reject(new Error(`${what}: no answer within ${ms / 1000} s`)), ms);
+		const t = setTimeout(() => reject(new StatsTimeout(`${what}: no answer within ${ms / 1000} s`)), ms);
 		p.then((v) => { clearTimeout(t); resolve(v); }, (e) => { clearTimeout(t); reject(e); });
 	});
 }
@@ -88,7 +95,7 @@ export type CollectorDeps = {
 	log?: (line: string) => void;
 	timeoutMs?: number;
 };
-export type CollectResult = { vms: number; samples: number; skipped?: string; error?: string };
+export type CollectResult = { vms: number; samples: number; skipped?: string; error?: string; failed?: number };
 
 /** The per-VM collector: run() reads every running VM's last minute (at most 4 requests at once) and stores it; maintain()
  *  rolls up and prunes; start() runs both on their own unref'd timer (60 s; maintenance when 5 min have passed). */
@@ -114,20 +121,26 @@ export function createVmCollector(d: CollectorDeps) {
 			let list: { uuid: string; running: boolean }[];
 			try { list = await d.vms(); } catch (e) { log("vms", `metrics: VM list unreadable, no per-VM samples this minute: ${err(e)}`); return { vms: 0, samples: 0, error: "vm list" }; }
 			const todo = (Array.isArray(list) ? list : []).filter((v) => v && v.running).map((v) => String(v.uuid).toLowerCase()).filter((u) => UUID_RE.test(u));
-			let next = 0, failed: string | undefined, samples = 0;
+			let next = 0, fails = 0, stop: string | undefined, lastErr = "", samples = 0;
 			const worker = async () => {
-				while (failed === undefined && next < todo.length) {
+				while (stop === undefined && next < todo.length) {
 					const uuid = todo[next++];
-					try {
-						const s = await within(Promise.resolve().then(() => d.stats(uuid)), d.timeoutMs ?? STATS_TIMEOUT_MS, "XO stats");
-						const xs = vmSamples(uuid, metricsFromStats(s, 12), now());
-						if (xs.length) { d.metrics.add(xs); samples += xs.length; }
-					} catch (e) { failed = err(e); }
+					let s: any;
+					try { s = await within(Promise.resolve().then(() => d.stats(uuid)), d.timeoutMs ?? STATS_TIMEOUT_MS, "XO stats"); }
+					catch (e) {
+						lastErr = err(e); fails++;
+						if (e instanceof StatsTimeout) stop = "a stats request timed out";
+						else if (fails >= STATS_MAX_FAILS) stop = `${fails} stats requests failed`;
+						continue;
+					}
+					const xs = vmSamples(uuid, metricsFromStats(s, 12), now());
+					if (xs.length) { d.metrics.add(xs); samples += xs.length; } // the store is fail-open: add never throws
 				}
 			};
 			await Promise.all(Array.from({ length: Math.min(STATS_CONCURRENCY, todo.length) }, worker));
-			if (failed !== undefined) { log("stats", `metrics: per-VM stats run stopped at the first failure: ${failed}`); return { vms: todo.length, samples, error: "stats" }; }
-			return { vms: todo.length, samples };
+			if (stop !== undefined) { log("stats", `metrics: per-VM stats run stopped (${stop}): ${lastErr}`); return { vms: todo.length, samples, error: "stats" }; }
+			if (fails) log("stats-skip", `metrics: ${fails} VM(s) skipped this minute (stats failed): ${lastErr}`);
+			return { vms: todo.length, samples, ...(fails ? { failed: fails } : {}) };
 		} finally { inflight = false; }
 	}
 	/** Rollup and prune (the store is fail-open), then the 5-minute hook. Runs whatever the patch lock or XO say. */
@@ -209,7 +222,7 @@ export class MetricsQueryError extends Error {}
  * answer to the VM's current name, or to the uuid itself when the VM is not in the list (destroyed) or the list cannot
  * be read. Throws MetricsQueryError for a malformed query.
  */
-export async function metricsView(q: URLSearchParams, o: { metrics: Metrics | null; off: boolean; vmNames: () => Promise<Map<string, string>>; now?: () => number }) {
+export async function metricsView(q: URLSearchParams, o: { metrics: Metrics | null; off: boolean; vmNames: () => Promise<Map<string, string>>; now?: () => number; namesTimeoutMs?: number }) {
 	if (o.off) return { off: true };
 	const m = o.metrics;
 	if (!m || !m.ok()) return { error: UNAVAILABLE };
@@ -239,12 +252,13 @@ export async function metricsView(q: URLSearchParams, o: { metrics: Metrics | nu
 	const points = Math.min(1000, Math.max(10, Number.isFinite(pn) ? Math.trunc(pn) : 500));
 	const res = m.query({ series, from, to, maxPoints: points });
 	if (res.error) return { series: [], markers: [], labels: {}, error: res.error === "bad range" ? res.error : UNAVAILABLE };
-	let byUuid = new Map<string, string>();
-	try { byUuid = await o.vmNames(); } catch { /* XO down: label by uuid (history matters most then) */ }
 	const labels: Record<string, string> = {};
-	for (const s of res.series) {
-		const u = /^vm\.([0-9a-f-]{36})\./.exec(s.name)?.[1];
-		if (u) labels[`vm.${u}`] = byUuid.get(u) ?? u;
+	const uuids = [...new Set(res.series.map((s) => /^vm\.([0-9a-f-]{36})\./.exec(s.name)?.[1]).filter((u): u is string => !!u))];
+	if (uuids.length) {
+		// Only an answer holding vm.* series asks for names, with a short limit: XO down must not slow the history down.
+		let byUuid = new Map<string, string>();
+		try { byUuid = await within(Promise.resolve().then(() => o.vmNames()), o.namesTimeoutMs ?? NAMES_TIMEOUT_MS, "XO VM list"); } catch { /* label by uuid (history matters most then) */ }
+		for (const u of uuids) labels[`vm.${u}`] = byUuid.get(u) ?? u;
 	}
 	return { series: res.series, markers: res.markers as Marker[], labels, ...(uniq.length > MAX_SERIES ? { truncated: true } : {}) };
 }
