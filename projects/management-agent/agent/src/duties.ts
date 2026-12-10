@@ -25,7 +25,9 @@ import { Ledger, ledgerItemsOrPlain, type LedgerDoc, type LedgerFeedItem } from 
 /** fp and repeat (roadmap 0.5, ledger.ts): fp = the recurring-alert fingerprint of a ledgered alert; repeat = a repeat
  *  that triage leaves alone (it stays an alert in the feed). Items from before the ledger have neither. */
 export type FeedItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string; fp?: string; repeat?: boolean };
-type DutyStatus = { last: string; ok: boolean; summary: string; next: string };
+/** pending (W0.6): the duty has nothing to judge yet (the firmware duty before the broker's first check). `ok` stays true then,
+ *  so nothing counts it as a problem; the readers (console, CLI, status) show "pending" instead of "ok". */
+type DutyStatus = { last: string; ok: boolean; summary: string; next: string; pending?: boolean };
 /** The watch feed: newest items last, capped at FEED_MAX; plus each duty's latest status. */
 export const Feed = defineDoc<{ items: FeedItem[]; status: Record<string, DutyStatus> }>({
 	kind: "vmh000.watch-feed", version: 1, scope: "session", history: "latest",
@@ -43,13 +45,22 @@ const FEED_MAX = 300;
  *  ESC could drive the terminal and an embedded line break could print as a forged feed item. */
 export function feedText(s: string): string { return printableLine(scrubShapes(s)); }
 
+/** W0.6 (carried over from W0.4): the body of POST /v1/notify. Title and text as before (the Mac notification); `duty` (the
+ *  duty's identifier, or "diagnosis" for the triage report) and `level` let the broker title the phone's push "<level>: <duty>"
+ *  with fixed text (it keeps its own allow-list of duty names). The broker's push levels are alert, warn and info: a
+ *  "recovered" event goes as info, anything unknown as alert (the broker's own default). Both call sites use this. */
+export function notifyBody(duty: string, level: FeedItem["level"] | "warn", title: string, text: string): { title: string; text: string; duty: string; level: "alert" | "warn" | "info" } {
+	const push = level === "recovered" || level === "info" ? "info" : level === "warn" ? "warn" : "alert";
+	return { title, text, duty, level: push };
+}
+
 /** One thing a duty reports. For the recurring-alert ledger (roadmap 0.5) an alert may also say what it concerns: scope =
  *  the VM ("host" when absent), subject = an exact identity key (a finding's key, a check's name: never a count or a time),
  *  pattern = the message part to fingerprint instead of the text, weight = its weight in the hourly rate (log lines). */
 type Event = { level: FeedItem["level"]; text: string; scope?: string; subject?: string; pattern?: string; weight?: number;
 	/** on a "recovered" event: the alert it reports cleared (ledger ruling 2), by subject (+ scope) or by the alert's text */
 	clears?: { subject?: string; scope?: string; text?: string } };
-type Result = { ok: boolean; summary: string; events: Event[]; state: any };
+type Result = { ok: boolean; summary: string; events: Event[]; state: any; pending?: boolean };
 type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
 	/** F23 (2026-12-02): the bearer token the LLM proxy in front of the agent's Ollama requires (Compose secret llm_token);
 	 *  undefined when none is mounted (then no Authorization header is sent). */ ollamaToken?: string;
@@ -547,7 +558,13 @@ export const DUTIES: Record<string, Duty> = {
 			const f: any = await brokerGet(d.broker, "firmware");
 			const comps: any[] | undefined = f?.latest && Array.isArray(f.latest.components) ? f.latest.components : undefined;
 			const prevUpdates: string[] = prev?.updates ?? [];
-			if (!comps) return { ok: true, summary: "no firmware check has completed yet", state: { updates: prevUpdates, rom_day: prev?.rom_day }, events: [] };
+			// W0.6: before the broker's first check there is nothing to judge: "pending", never "ok" (ok stays true so nothing counts
+			// it as a problem; the readers show pending).
+			if (!comps) return { ok: true, pending: true, summary: "no firmware check has completed yet", state: { updates: prevUpdates, rom_day: prev?.rom_day }, events: [] };
+			// W0.6: when the broker last checked, from its result's `at`; only a well-formed ISO time is copied (it is the broker's,
+			// but the summary is shown everywhere), shown as "YYYY-MM-DD HH:MMZ".
+			const at = typeof f.latest.at === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z$/.test(f.latest.at) && Number.isFinite(Date.parse(f.latest.at))
+				? `checked ${f.latest.at.slice(0, 10)} ${f.latest.at.slice(11, 16)}Z` : "checked at an unknown time";
 			const ver = (v: unknown) => clip(v, 40).replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");
 			const behind = comps.filter((c) => c && (c.state === "update-catalogued" || c.state === "update-not-catalogued"));
 			// Keyed by component and published version, so a newer publication is reported again but a standing one is not.
@@ -564,7 +581,7 @@ export const DUTIES: Record<string, Duty> = {
 			let romDay: string | undefined = prev?.rom_day;
 			if (rom && romDay !== today) { events.push({ level: "info", text: "firmware: the System ROM has no public package; supply one to have it checked and updated" }); romDay = today; }
 			else if (!rom) romDay = undefined;
-			return { ok: true, summary: updates.length ? `firmware behind: ${updates.join(", ")}` : "firmware up to date", state: { updates, rom_day: romDay }, events };
+			return { ok: true, summary: `${updates.length ? `firmware behind: ${updates.join(", ")}` : "firmware up to date"} (${at})`, state: { updates, rom_day: romDay }, events };
 		},
 	},
 	inventory: {
@@ -643,7 +660,7 @@ function cleanEvent(e: Event): Event {
 
 type Checkpoint = { phase: "run"; state: any; erroring?: boolean };
 export function createDuties(deps: Deps, log: (m: string) => void) {
-	const notify = (title: string, text: string) => brokerPost(deps.broker, "notify", { title, text }).catch(() => undefined);
+	const notify = (duty: string, e: Event) => brokerPost(deps.broker, "notify", notifyBody(duty, e.level, `vmh000 · ${e.level}`, e.text)).catch(() => undefined);
 	const DutyTask = defineTask<{ duty: string }, Checkpoint, null>({
 		name: "vmh000.duty", version: 1,
 		initial: () => ({ phase: "run", state: null }),
@@ -685,7 +702,7 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 				const now = Date.now(), next = nextAfter(duty, started, now);
 				const events = res.events.map(cleanEvent);
 				// H10 (E002): titled with the event's own level; an "info" event was titled "recovered".
-				if (!duty.quiet) for (const e of events) await notify(`vmh000 · ${e.level}`, e.text);
+				if (!duty.quiet) for (const e of events) await notify(task.input.duty, e);
 				if (events.length) log(`duty ${task.input.duty}: ${events.map((e) => `${e.level}: ${e.text}`).join(" | ")}`);
 				await runtime.commit(async (tx: any) => {
 					const f = await tx.doc(Feed);
@@ -701,7 +718,7 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 					try { ledger = await tx.doc(Ledger); } catch (e: any) { ledger = undefined; log(`ledger: cannot read its document: ${String(e?.message ?? e).slice(0, 160)}`); }
 					for (const item of ledgerItemsOrPlain(ledger, task.input.duty, events, Date.parse(at), at, log)) f.items.push(item);
 					if (f.items.length > FEED_MAX) f.items.splice(0, f.items.length - FEED_MAX);
-					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: feedText(res.summary), next: new Date(next).toISOString() };
+					f.status[task.input.duty] = { last: new Date(now).toISOString(), ok: res.ok, summary: feedText(res.summary), next: new Date(next).toISOString(), ...(res.pending ? { pending: true } : {}) };
 					return { status: "sleeping", until: next, checkpoint: { phase: "run", state: res.state, erroring } };
 				}, context);
 			},

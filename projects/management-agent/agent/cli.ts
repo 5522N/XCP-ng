@@ -77,11 +77,21 @@ export function formatEntries(entries: any[]): string[] {
 		return oneLine(head);
 	});
 }
-/** `watch`: one line per duty, then one line per feed item (an item can never print as two lines). */
+/** `watch`: one line per duty, then one record line per feed item (a duty's item can never print as two lines). W0.6: the
+ *  one exception is a triage report, whose SUMMARY / EVIDENCE / CAUSE / ACTION lines are kept as real lines (oneLine showed
+ *  them as a literal \u000a): its first line is the record line, every further line is INDENTED (so it can never pass for a
+ *  feed item, which starts with a date) and escaped by block() (TAB kept, every other control shown as \uXXXX). A status
+ *  row marked pending (a duty with nothing to judge yet) shows "pending", not ok. */
 export function formatWatch(j: any): string[] {
 	const lines = Object.entries<any>(j.status).sort().map(([n, s]) =>
-		oneLine(`${n.padEnd(9)} ${s.ok ? "ok       " : "ATTENTION"} last ${String(s.last ?? "").slice(11, 16)}Z next ${String(s.next ?? "").slice(0, 16).replace("T", " ")}Z  ${s.summary}`));
-	if (j.items.length) lines.push("reports (newest first):", ...j.items.map((i: any) => oneLine(`${String(i.at ?? "").slice(0, 16).replace("T", " ")}Z ${i.duty} ${i.level}: ${i.text}`)));
+		oneLine(`${n.padEnd(9)} ${s.pending ? "pending  " : s.ok ? "ok       " : "ATTENTION"} last ${String(s.last ?? "").slice(11, 16)}Z next ${String(s.next ?? "").slice(0, 16).replace("T", " ")}Z  ${s.summary}`));
+	const item = (i: any) => {
+		const head = `${String(i.at ?? "").slice(0, 16).replace("T", " ")}Z ${i.duty} ${i.level}: `;
+		if (i.duty !== "triage") return oneLine(`${head}${i.text}`);
+		const [first, ...rest] = String(i.text ?? "").split("\n");
+		return [oneLine(`${head}${first}`), ...rest.map((l) => `    ${block(l)}`)].join("\n");
+	};
+	if (j.items.length) lines.push("reports (newest first):", ...j.items.map(item));
 	return lines;
 }
 /** `approvals`: one line per plan (the summary is the broker's text, which quotes agent-supplied arguments). */

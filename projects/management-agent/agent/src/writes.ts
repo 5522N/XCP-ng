@@ -177,6 +177,11 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 		change("vm_clean_shutdown", "Shut a running VM down cleanly (through its guest agent).", obj({ name: vmName })),
 		change("vm_clean_reboot", "Reboot a running VM cleanly (through its guest agent).", obj({ name: vmName })),
 		change("snapshot_create", "Take a snapshot of a VM.", obj({ vm: vmName, name: str({ description: "snapshot name: 1-60 letters, digits, spaces or . : ( ) -" }) })),
+		// W0.6: delete ONE snapshot, named by its uuid (vm_detail lists each VM's snapshots with uuid and name). Always the owner's
+		// Touch ID (the broker refuses any other approval); the broker refuses an XO backup's base snapshot ("[XO Backup …]"), a
+		// snapshot of another VM and any snapshot of the Xen Orchestra VM, and checks it all again just before deleting.
+		change("snapshot_delete", "Delete ONE snapshot of a VM, named by its uuid exactly as vm_detail lists it. Only when the owner asked to delete that snapshot. The broker refuses an XO backup job's base snapshot (named [XO Backup ...]), a snapshot that belongs to another VM, and snapshots of the xo VM. It cannot be undone.",
+			obj({ vm: vmName, snapshot_uuid: str({ description: "the snapshot's uuid exactly as vm_detail lists it (8-4-4-4-12 hexadecimal)" }) })),
 		change("patch_vm", "Patch one running VM now with the routine patch script (snapshot first, reboot if needed, checks; the snapshot is kept on failure). Takes 5-60 minutes.", obj({ name: vmName })),
 		change("vm_build", "Build a new VM from the distribution's cloud image (Rocky Linux 9 or 10, or Arch Linux), tagged agent-built, with user ops and the agent's SSH key. Takes 5-20 minutes.",
 			obj({

@@ -246,7 +246,23 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 		await def.phases.run({ input: { duty: "h10test" }, state: { checkpoint: deepFreeze({ phase: "run", state: null }) } }, { snapshot: async () => feed, commit: async (fn: any) => fn({ doc: async () => feed }) }, {});
 		check("H10: notification titles follow the event level (info, alert, recovered)",
 			JSON.stringify(notes.map((n) => n.title)) === JSON.stringify(["vmh000 · info", "vmh000 · alert", "vmh000 · recovered"]), JSON.stringify(notes));
+		// W0.6 (carried over from W0.4): the body names the duty and a push level, so the phone's title is "<level>: <duty>";
+		// "recovered" is not one of the broker's push levels (alert, warn, info) and goes as info.
+		check("W0.6 notify: each duty notification carries duty (the duty's identifier) and level (alert/warn/info; recovered -> info)",
+			JSON.stringify(notes.map((n) => [n.duty, n.level])) === JSON.stringify([["h10test", "info"], ["h10test", "alert"], ["h10test", "info"]]), JSON.stringify(notes));
 	} finally { delete (DUTIES as any).h10test; globalThis.fetch = savedFetch; }
+}
+// W0.6: the notify body builder both call sites use (the duty runner, and main.ts's triage diagnosis).
+{
+	const { notifyBody } = await import("../src/duties.ts");
+	const a = notifyBody("backups", "alert", "vmh000 · alert", "x"), r = notifyBody("guard", "recovered", "t", "y"), w = notifyBody("diagnosis", "info", "vmh000 diagnosis", "z");
+	check("W0.6 notifyBody: title and text as before, plus duty and level", a.title === "vmh000 · alert" && a.text === "x" && a.duty === "backups" && a.level === "alert"
+		&& r.level === "info" && r.duty === "guard" && w.duty === "diagnosis" && w.level === "info", JSON.stringify([a, r, w]));
+	const odd = notifyBody("logs", "bogus" as any, "t", "u");
+	check("W0.6 notifyBody: an unknown level goes as alert (the broker's own default)", odd.level === "alert", JSON.stringify(odd));
+	const mainTs = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("W0.6 notify: main.ts's triage diagnosis notification is built by notifyBody with duty 'diagnosis' and level info",
+		/brokerPost\([^)]*"notify", notifyBody\("diagnosis", "info", "vmh000 diagnosis", first\)\)/.test(mainTs));
 }
 
 // Phase 11 (PHASE11.md): the sandboxes duty runs hourly and reports the broker's findings: an expired sandbox that still
@@ -431,6 +447,24 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	replies = { firmware: { latest: null, schedule: {} } };
 	const nd = await fw.check(deepFreeze(structuredClone(f1.state)), dd);
 	check("p13: no check yet (latest null) judges nothing and carries the state forward", nd.events.length === 0 && JSON.stringify(nd.state.updates) === JSON.stringify(f1.state.updates), JSON.stringify(nd));
+	// W0.6: before the first check the status is "pending", not "ok" beside "no check yet" (ok stays true so the console's
+	// attention count does not count it; pending is the third state the readers show); after a check it names the time.
+	check("W0.6 firmware: before the first check the status is pending (no 'ok' claim) and says no check has completed", nd.pending === true && nd.ok === true && nd.summary === "no firmware check has completed yet", JSON.stringify(nd));
+	check("W0.6 firmware: after a check the summary names when it ran (the broker's latest.at), and it is not pending",
+		!f1.pending && /\(checked 2026-12-10 05:00Z\)$/.test(f1.summary) && /\(checked 2026-12-10 05:00Z\)$/.test(none.summary), `${f1.summary} | ${none.summary}`);
+	replies = { firmware: { latest: { at: "not a time\nforged", components: [comp("ilo4", "current")] }, schedule: {} } };
+	const badAt = await fw.check(null, dd);
+	{
+		// Through the runner: the Watch feed's status row carries pending (and ok true), so readers can show "pending".
+		const { createDuties } = await import("../src/duties.ts");
+		replies = { firmware: { latest: null, schedule: {} } };
+		const def: any = (createDuties(deps, () => {}).extension as any).tasks?.[0]?.definition;
+		const feed: any = { items: [], status: {} };
+		await def.phases.run({ input: { duty: "firmware" }, state: { checkpoint: deepFreeze({ phase: "run", state: null }) } }, { snapshot: async () => feed, commit: async (fn: any) => fn({ doc: async () => feed }) }, {});
+		check("W0.6 firmware: the runner stores pending in the duty's status row", feed.status.firmware?.pending === true && feed.status.firmware?.ok === true, JSON.stringify(feed.status));
+		replies = { firmware: { latest: { at: "not a time\nforged", components: [comp("ilo4", "current")] }, schedule: {} } };
+	}
+	check("W0.6 firmware: a latest.at that is not a time is not copied into the summary", /\(checked at an unknown time\)$/.test(badAt.summary) && !/forged/.test(badAt.summary), badAt.summary);
 	replies = body([comp("ilo4", "update-catalogued", { running: "x\ny".repeat(200), catalogue_key: "k".repeat(300) })]);
 	const long = await fw.check(null, dd);
 	check("p13: versions and keys are clipped (data from outside)", long.events.every((e: any) => e.text.length < 260 && !/\n/.test(e.text)), JSON.stringify(long.events).slice(0, 200));

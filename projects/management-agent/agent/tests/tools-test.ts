@@ -237,6 +237,23 @@ const toolsFor = (owner: string) => (createWrites({ url: "http://broker.test", t
 const tool = (owner: string, name: string) => toolsFor(owner).find((t) => t.name === name);
 const fakeApi = (checkpoint?: any) => ({ checkpoint, taskId: 7, conversationId: 42, now: () => 1_000_000, details: async () => {}, signal: undefined });
 const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status, summary: "pause lab-a", expires: new Date(Date.now() + 86400_000).toISOString(), key: "agent-task-7", ...extra });
+// W0.6: snapshot_delete proposes { vm, snapshot_uuid } to the broker as an owner plan and waits for the Touch ID; the triage
+// conversation cannot ask for it.
+{
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: plan("pending", { summary: "DELETE the snapshot" }) } : { status: 404, body: {} });
+	const sd = tool("ops", "snapshot_delete");
+	const uuid = "00000000-0000-4000-8000-000000000001";
+	const out = await sd?.execute({ vm: "lab-a", snapshot_uuid: uuid }, fakeApi(), {});
+	const post = brokerCalls.find((c) => c.method === "POST" && c.url.endsWith("/v1/plans"));
+	check("W0.6 snapshot_delete: the tool exists, says it needs the owner, and proposes verb snapshot_delete with { vm, snapshot_uuid }",
+		!!sd && /NEEDS THE OWNER'S APPROVAL/.test(sd.description) && /\[XO Backup/.test(sd.description) && post?.body?.verb === "snapshot_delete"
+		&& JSON.stringify(post?.body?.args) === JSON.stringify({ vm: "lab-a", snapshot_uuid: uuid }) && post?.body?.as_owner === undefined && out?.kind === "sleep" && out?.checkpoint?.phase === "approval",
+		JSON.stringify({ post: post?.body, out }).slice(0, 300));
+	brokerCalls.length = 0;
+	const tri = await tool("triage", "snapshot_delete").execute({ vm: "lab-a", snapshot_uuid: uuid }, fakeApi(), {});
+	check("W0.6 snapshot_delete: the triage conversation is refused without asking the broker", tri?.isError === true && brokerCalls.length === 0, JSON.stringify(tri).slice(0, 200));
+}
 {
 	// A triage vm_contain that policy does not allow comes back pending: it must not park the triage conversation.
 	brokerCalls.length = 0;

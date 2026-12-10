@@ -472,7 +472,7 @@ function fakeRes() {
 	const here = fileURLToPath(new URL(".", import.meta.url));
 	const mainTs = readFileSync(join(here, "../src/main.ts"), "utf8");
 	check("main.ts: vm_inventory is in the triage prompt's tool list", /Investigate with the read-only tools \([^)]*\bvm_inventory\b/.test(mainTs));
-	check("main.ts: AGENT_PHASE is 12", /const AGENT_PHASE = 12;/.test(mainTs));
+	check("main.ts: AGENT_PHASE is 13 (W0.6: phase 13 reported, as the broker's BROKER_PHASE)", /const AGENT_PHASE = 13;/.test(mainTs));
 	check("main.ts: the duties get inventoryAlerts from INVENTORY_ALERTS", /inventoryAlerts: env\("INVENTORY_ALERTS", "0"\) === "1"/.test(mainTs));
 	// F23 (2026-12-02): the LLM proxy's token reaches the model client and the duties, and Compose/up.sh mount it.
 	const composeY = readFileSync(join(here, "../compose.yaml"), "utf8"), upSh = readFileSync(join(here, "../up.sh"), "utf8");

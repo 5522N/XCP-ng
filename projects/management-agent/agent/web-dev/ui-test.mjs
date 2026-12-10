@@ -343,6 +343,10 @@ check("served: a 3D card unfurls", (await ev(`document.querySelector("#s3-card:n
 await key("Escape");
 for (const k of ["h", "b", "l", "w", "f"]) { await key(k); await wait(500); }
 check("served: host, backups, log and watch tabs render", (await ev(`["host","backups","log","watch"].every((t) => document.querySelector("#tab-" + t).textContent.length > 40)`)) === true);
+// W0.6: the Watch tab shows a pending duty as "pending" (not ok, not counted as attention) and a triage report with its lines.
+await key("w"); await wait(600);
+check("served: a pending duty reads 'pending' in the Watch tab", (await ev(`[...document.querySelectorAll("#tab-watch tbody tr")].find((r) => r.firstChild?.textContent === "firmware")?.querySelector(".status")?.textContent ?? null`)) === "pending");
+check("served: a triage report keeps its lines (text with real newlines, white-space pre-wrap, no markup)", (await ev(`(() => { const e = document.querySelector("#tab-watch .feed-lines"); return !!e && e.textContent.split("\\n").length === 4 && getComputedStyle(e).whiteSpace === "pre-wrap" && e.children.length === 0; })()`)) === true);
 await key("h"); await wait(700);
 check("served: the hardware section renders with its controller bar under the CSP", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "56.25%" && (await ev(`document.querySelectorAll("#hw .hw-fan").length`)) === 7);
 check("served under the production CSP (3D tab included): no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));

@@ -38,7 +38,7 @@ import { AgentDoc, AssistantEntry, createRegistry, defineDoc, Harness } from "@e
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { createSkills, INSTRUCTIONS } from "./skills.ts";
 import { createWrites } from "./writes.ts";
-import { createDuties, Feed } from "./duties.ts";
+import { createDuties, Feed, notifyBody } from "./duties.ts";
 import { Ledger, recurringForMcp, recurringSection, triageTakes } from "./ledger.ts";
 import { createMcp } from "./mcp.ts";
 import { createSandboxTools } from "./sandbox.ts";
@@ -101,7 +101,7 @@ const recordShadow = (recs: { [k: string]: unknown }[]) => {
 // GET /api/status) and by the start-up log line. One constant so they cannot drift apart again: the routes said
 // 6 and 7, and the start-up line 7, while phase 8 ran.
 // Raise it when a later phase is built. Phase 9 (2026-12-01): VM inventory, the inventory duty and the fleet views.
-const AGENT_PHASE = 12;
+const AGENT_PHASE = 13;
 const BROKER_URL = env("BROKER_URL", "http://host.docker.internal:8471");
 const DB = env("AGENT_DB", "/data/agent.sqlite");
 const PORT = Number(env("PORT", "8470"));
@@ -402,7 +402,7 @@ const mcp = createMcp({
 		const a = await approvalsList().catch(() => undefined);
 		const w = await watchFeed(0);
 		return { model: MODEL_ID, phase: AGENT_PHASE, conversations: { ops: root.id, ...(await namesMap()) }, pending_approvals: a ? a.pending.length : "broker unreachable",
-			duties: Object.fromEntries(Object.entries<any>(w.status).map(([k, v]) => [k, `${v.ok ? "ok" : "ATTENTION"}: ${v.summary}`])) };
+			duties: Object.fromEntries(Object.entries<any>(w.status).map(([k, v]) => [k, `${v.pending ? "pending" : v.ok ? "ok" : "ATTENTION"}: ${v.summary}`])) };
 	},
 	approvals: approvalsList,
 	watch: watchFeed,
@@ -539,7 +539,8 @@ async function postTriageReport(r: any, subId: unknown) {
 		if (feed.items.length > 300) feed.items.splice(0, feed.items.length - 300);
 	}, context);
 	const first = (clean.match(/SUMMARY:\s*(.+)/)?.[1] ?? clean.split("\n")[0]).slice(0, 200);
-	await brokerPost({ url: BROKER_URL, token: BROKER_TOKEN }, "notify", { title: "vmh000 diagnosis", text: first }).catch(() => undefined);
+	// W0.6: duty "diagnosis" and level info ride along, so the phone's push is titled "info: diagnosis" (broker allow-list).
+	await brokerPost({ url: BROKER_URL, token: BROKER_TOKEN }, "notify", notifyBody("diagnosis", "info", "vmh000 diagnosis", first)).catch(() => undefined);
 	log(`triage: report posted (${r.status}): ${first}`);
 }
 async function triageTick() {

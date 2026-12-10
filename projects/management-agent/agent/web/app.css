@@ -337,6 +337,8 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .tl-action::before { background: var(--ink); }
 .tl-window::before { border-style: dashed; }
 .act { display: grid; gap: 4px; }
+/* W0.6: a triage report in the Watch feed keeps its SUMMARY / EVIDENCE / CAUSE / ACTION lines. */
+.feed-lines { white-space: pre-wrap; overflow-wrap: anywhere; }
 .act-what { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14em; overflow: auto; margin: 0; }
 .act-out pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20em; overflow: auto; }
 .act-bar { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; margin-bottom: var(--sp-3); }

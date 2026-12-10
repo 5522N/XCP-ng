@@ -191,11 +191,13 @@ export async function renderWatch() {
 		h("div", { class: "section-label", text: "standing duties" }),
 		names.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "duty" }), h("th", { text: "state" }), h("th", { text: "last" }), h("th", { text: "next" }))),
 			h("tbody", {}, names.map((n) => { const s = w.status[n]; return h("tr", { title: s.summary }, h("td", { text: n }),
-				h("td", {}, h("span", { class: `status ${s.ok ? "ok" : "fail"}`, text: s.ok ? "ok" : "attention" }), " ", h("span", { class: "hint", text: s.summary })),
+				// W0.6: a duty with nothing to judge yet (pending) is neither ok nor a problem.
+				h("td", {}, h("span", { class: `status ${s.pending ? "info" : s.ok ? "ok" : "fail"}`, text: s.pending ? "pending" : s.ok ? "ok" : "attention" }), " ", h("span", { class: "hint", text: s.summary })),
 				h("td", { class: "mono", text: fmtDate(s.last).slice(11) }), h("td", { class: "mono", text: fmtDate(s.next) })); }))) : h("div", { class: "hint", text: "no duty has run yet" }),
 		h("div", { class: "section-label", text: `reports · ${w.items.length}` }),
 		w.items.length ? h("div", { class: "stack" }, w.items.map((i) => h("div", { class: "log-entry" },
-			h("span", { class: "label", text: `${fmtDate(i.at)} · ${i.duty}` }), h("div", {}, h("span", { class: `tag ${i.level === "alert" ? "bad" : "muted"}`, text: i.level }), " ", h("span", { text: i.text }))))) :
+			// W0.6: a triage report keeps its lines (class feed-lines: pre-wrap); still set as text, never as HTML.
+			h("span", { class: "label", text: `${fmtDate(i.at)} · ${i.duty}` }), h("div", {}, h("span", { class: `tag ${i.level === "alert" ? "bad" : "muted"}`, text: i.level }), " ", h("span", { ...(i.duty === "triage" ? { class: "feed-lines" } : {}), text: i.text }))))) :
 			h("div", { class: "hint", text: "Nothing to report yet. Alerts and recoveries appear here and as macOS notifications." }));
 	const bad = names.filter((n) => !w.status[n].ok).length;
 	const tag = $("#watch-tag");
