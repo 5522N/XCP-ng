@@ -19,6 +19,8 @@
 //  - Wide answers: reading ~115k 5-minute rollup rows per series costs ~20 ms in SQLite, so a capped query whose output
 //    bucket is an hour or more wide reads `rollups1h` instead (one weighted-average REAL per series and hour, rebuilt from
 //    `rollups` by the same incremental run; about 1 byte per 5-minute row on disk).
+//  - Retention by class: raw 48 h for all; 5-minute rollups 400 days, except vm.* series (90 days; older ranges answer
+//    from the hourly tier, which every series keeps 400 days).
 //  - Recovery: after an open error the store tries to open again, at most once an hour; ok() is true again once a
 //    method succeeds. close() is for the broker's exit path (wired in Task 2).
 //  - Reads are clamped: from/to swapped when reversed, raw only within 48 h of now, at most 1000 points per series.
@@ -26,7 +28,7 @@ import { DatabaseSync } from "node:sqlite";
 
 export type Sample = { series: string; at: number; value: number };
 export type Marker = { at: number; kind: "plan" | "boot" | "firmware" | "bios" | "broker" | "hardware"; label: string };
-export type SeriesOut = { name: string; step: "raw" | "5m"; points: [number, number | null][] };
+export type SeriesOut = { name: string; step: "raw" | "5m" | "1h"; points: [number, number | null][] };
 export type MetricsQuery = { series: string[]; from: number; to: number; maxPoints?: number };
 export type MetricsResult = { series: SeriesOut[]; markers: Marker[]; error?: string };
 export interface Metrics {
@@ -44,6 +46,8 @@ export const RAW_KEEP_MS = 48 * 3600e3;
 export const ROLLUP_KEEP_MS = 400 * 86400e3;
 export const BUCKET_MS = 5 * 60e3;
 const HOUR_MS = 3600e3;
+export const VM_PREFIX = "vm.";
+export const VM_FINE_KEEP_MS = 90 * 86400e3; // 5-minute rollups of vm.* series; every other series keeps them ROLLUP_KEEP_MS
 export const MAX_POINTS = 1000;
 const GAP_FACTOR = 3;
 const LOG_EVERY_MS = 3600e3;
@@ -150,7 +154,7 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 						if (id !== undefined) ins.run(id, Math.trunc(s.at), s.value);
 					}
 					d.exec("COMMIT");
-				} catch (e) { try { d.exec("ROLLBACK"); } catch { /* ignore */ } throw e; }
+				} catch (e) { try { d.exec("ROLLBACK"); } catch { /* ignore */ } ids.clear(); /* rolled-back ids may be reissued to another name */ throw e; }
 				good();
 			} catch (e) { fail("add", e); }
 		},
@@ -193,6 +197,8 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 				const rawCut = Math.floor((now() - RAW_KEEP_MS) / BUCKET_MS) * BUCKET_MS;
 				d.prepare("DELETE FROM samples WHERE at < ?").run(rawCut);
 				d.prepare("DELETE FROM rollups WHERE bucket < ?").run(Math.floor((now() - ROLLUP_KEEP_MS) / BUCKET_MS));
+				// Per-VM series (vm.*) keep the 5-minute tier for 90 days only; their hourly tier lives the full 400 days.
+				d.prepare(`DELETE FROM rollups WHERE bucket < ? AND sid IN (SELECT id FROM series WHERE name LIKE '${VM_PREFIX}%')`).run(Math.floor((now() - VM_FINE_KEEP_MS) / BUCKET_MS));
 				d.prepare("DELETE FROM rollups1h WHERE hour < ?").run(Math.floor((now() - ROLLUP_KEEP_MS) / HOUR_MS));
 				d.prepare("DELETE FROM markers WHERE at < ?").run(now() - ROLLUP_KEEP_MS);
 				// Series with no rows left (a destroyed VM) are forgotten; the cache is dropped with them.
@@ -213,37 +219,43 @@ export function openMetrics(file: string, opts: { now?: () => number; log?: (m: 
 				const max = Math.min(MAX_POINTS, Math.max(1, Math.trunc(q.maxPoints ?? MAX_POINTS)));
 				const raw = from >= t - RAW_KEEP_MS;
 				const width = Math.max(1, Math.ceil((to - from + 1) / max)); // ms per output bucket when capped
-				const lo = Math.floor(from / BUCKET_MS), hi = Math.floor(to / BUCKET_MS);
+				// Bucket ranges start at the first bucket that begins at or after `from`, so no row before `from` can fall into bucket 0.
+				const lo = Math.ceil(from / BUCKET_MS), hi = Math.floor(to / BUCKET_MS);
+				const loH = Math.ceil(from / HOUR_MS), hiH = Math.floor(to / HOUR_MS);
 				const outSeries: SeriesOut[] = [];
 				for (const name of [...new Set(q.series)].slice(0, 100)) {
-					const step = raw ? "raw" : "5m";
+					// vm.* series keep 5-minute rollups for 90 days only: older ranges (and any hour-wide output) use the hourly tier.
+					const old = !raw && name.startsWith(VM_PREFIX) && from < t - VM_FINE_KEEP_MS;
+					const tier: "raw" | "5m" | "1h" = raw ? "raw" : (old || width >= HOUR_MS) ? "1h" : "5m";
+					const step = tier === "1h" ? "1h" : tier;
 					const sid = idOf(d, name, false);
 					if (sid === undefined) { outSeries.push({ name, step, points: [] }); continue; }
+					const unit = tier === "1h" ? HOUR_MS : BUCKET_MS;
+					const tbl = tier === "1h" ? "rollups1h" : "rollups", key = tier === "1h" ? "hour" : "bucket";
+					const a0 = tier === "1h" ? loH : lo, a1 = tier === "1h" ? hiH : hi;
 					// How many rows would answer this? Stop counting at max + 1: that alone says "capped".
-					const cr = (raw
+					const cr = (tier === "raw"
 						? d.prepare("SELECT COUNT(*) c FROM (SELECT 1 FROM samples WHERE sid = ? AND at >= ? AND at <= ? LIMIT ?)").get(sid, from, to, max + 1)
-						: d.prepare("SELECT COUNT(*) c FROM (SELECT 1 FROM rollups WHERE sid = ? AND bucket >= ? AND bucket <= ? LIMIT ?)").get(sid, lo, hi, max + 1)) as { c: number };
+						: d.prepare(`SELECT COUNT(*) c FROM (SELECT 1 FROM ${tbl} WHERE sid = ? AND ${key} >= ? AND ${key} <= ? LIMIT ?)`).get(sid, a0, a1, max + 1)) as { c: number };
 					const cnt = Number(cr.c);
 					if (cnt <= max) {
-						const rows = (raw
+						const rows = (tier === "raw"
 							? d.prepare("SELECT at AS x, value AS v FROM samples WHERE sid = ? AND at >= ? AND at <= ? ORDER BY at").all(sid, from, to)
-							: d.prepare(`SELECT bucket * ${BUCKET_MS} AS x, avg AS v FROM rollups WHERE sid = ? AND bucket >= ? AND bucket <= ? ORDER BY bucket`).all(sid, lo, hi)
+							: d.prepare(`SELECT ${key} * ${unit} AS x, avg AS v FROM ${tbl} WHERE sid = ? AND ${key} >= ? AND ${key} <= ? ORDER BY ${key}`).all(sid, a0, a1)
 						) as { x: number; v: number }[];
 						const pairs = rows.map((r) => [Number(r.x), Number(r.v)] as [number, number]);
-						if (raw) {
+						if (tier === "raw") {
 							const gaps: number[] = [];
 							for (let i = 1; i < pairs.length; i++) gaps.push(pairs[i][0] - pairs[i - 1][0]);
 							const med = median(gaps);
 							outSeries.push({ name, step, points: withGaps(pairs, med * GAP_FACTOR, med) });
-						} else outSeries.push({ name, step, points: withGaps(pairs, GAP_FACTOR * BUCKET_MS, BUCKET_MS) });
+						} else outSeries.push({ name, step, points: withGaps(pairs, GAP_FACTOR * unit, unit) });
 					} else {
 						// Capped: aggregate in SQL (integer division of the time offset by the bucket width), so at most `max` rows
 						// come back. CAST keeps the division integer whatever way the driver binds a JS number.
-						const rows = (raw
+						const rows = (tier === "raw"
 							? d.prepare(`SELECT (at - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(value) AS v FROM samples WHERE sid = ? AND at >= ? AND at <= ? GROUP BY b ORDER BY b`).all(from, width, sid, from, to)
-							: width >= HOUR_MS
-								? d.prepare(`SELECT (hour * ${HOUR_MS} - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(avg) AS v FROM rollups1h WHERE sid = ? AND hour >= ? AND hour <= ? GROUP BY b ORDER BY b`).all(from, width, sid, Math.floor(from / HOUR_MS), Math.floor(to / HOUR_MS))
-								: d.prepare(`SELECT (bucket * ${BUCKET_MS} - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(avg) AS v FROM rollups WHERE sid = ? AND bucket >= ? AND bucket <= ? GROUP BY b ORDER BY b`).all(from, width, sid, lo, hi)
+							: d.prepare(`SELECT (${key} * ${unit} - CAST(? AS INTEGER)) / CAST(? AS INTEGER) AS b, AVG(avg) AS v FROM ${tbl} WHERE sid = ? AND ${key} >= ? AND ${key} <= ? GROUP BY b ORDER BY b`).all(from, width, sid, a0, a1)
 						) as { b: number; v: number }[];
 						outSeries.push({ name, step, points: bucketPoints(rows, from, width) });
 					}

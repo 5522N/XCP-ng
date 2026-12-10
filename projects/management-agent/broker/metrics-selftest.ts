@@ -114,7 +114,7 @@ export async function metricsSelftest(check: (name: string, ok: boolean, detail?
 		const hq = h.query({ series: ["hole", "full"], from: T0, to: clock });
 		const nulls = (n: string) => hq.series.find((x) => x.name === n)!.points.filter((pt) => pt[1] === null).length;
 		check("metrics: a 100-day hole in a capped 400-day query comes back as a null; a series without gaps has none",
-			hq.series[0].step === "5m" && hq.series[0].points.length <= 1000 && nulls("hole") >= 1 && nulls("full") === 0, `hole=${nulls("hole")} full=${nulls("full")} n=${hq.series[0].points.length}`);
+			hq.series[0].step !== "raw" && hq.series[0].points.length <= 1000 && nulls("hole") >= 1 && nulls("full") === 0, `hole=${nulls("hole")} full=${nulls("full")} n=${hq.series[0].points.length}`);
 		h.close();
 
 		// 78 series x 400 days of rollups, answered in under 1 s (SQL aggregation, at most 1,000 rows per series).
@@ -179,6 +179,65 @@ export async function metricsSelftest(check: (name: string, ok: boolean, detail?
 			return bad1 && still && back;
 		})();
 		check("metrics: after an open error the store reopens (at most hourly) and ok() recovers", rec);
+
+		// ---- fix round 2: retention by class, id cache after a rolled-back add, no rows before `from` in bucket 0 ----
+		clock = T0 + H;
+		const rt = open("rt.db");
+		const rtRows = [];
+		for (let i = 0; i < 12; i++) for (const series of ["vm.a", "hw.a"]) rtRows.push({ series, at: T0 + i * BUCKET5, value: 1 });
+		rtRows.push({ series: "vm.a", at: T0 + 10 * H, value: 3 }); // a later hour: a gap in the hourly tier
+		clock = T0 + 11 * H;
+		rt.add(rtRows);
+		rt.rollup();
+		const tiers = () => { const d = new DatabaseSync(join(dir, "rt.db")); try {
+			const c = (tbl: string, nm: string) => Number((d.prepare(`SELECT COUNT(*) c FROM ${tbl} r JOIN series s ON s.id = r.sid WHERE s.name = ?`).get(nm) as { c: number }).c);
+			return { vm5: c("rollups", "vm.a"), vm1: c("rollups1h", "vm.a"), hw5: c("rollups", "hw.a") };
+		} finally { d.close(); } };
+		clock = T0 + 91 * D; rt.prune();
+		const at91 = tiers();
+		clock = T0 + 300 * D; rt.prune();
+		const at300 = tiers();
+		const old = rt.query({ series: ["vm.a"], from: T0 - H, to: T0 + 12 * H }).series[0];
+		clock = T0 + 399 * D; rt.prune();
+		const at399 = tiers();
+		check("metrics: a vm. series is pruned at 91 days in the 5-minute tier but answers from the hourly tier at 300 days, gaps kept",
+			at91.vm5 === 0 && at91.hw5 > 0 && at300.vm1 > 0 && old.step === "1h" && old.points.length >= 2 && old.points.some((pt) => pt[1] === null), JSON.stringify({ at91, at300, step: old.step, n: old.points.length }));
+		check("metrics: an hw. series keeps its 5-minute rollups at 399 days", at399.hw5 === 12, JSON.stringify(at399));
+		rt.close();
+
+		// Projection for the full set: 78 series, 66 of them vm.*, from measured bytes per row.
+		const hb = open("hb.db");
+		hb.add([{ series: "h", at: T0, value: 1 }]); hb.close();
+		const hd = new DatabaseSync(join(dir, "hb.db"));
+		hd.exec("WITH RECURSIVE c(b) AS (SELECT 1 UNION ALL SELECT b + 1 FROM c WHERE b < 100000) INSERT INTO rollups1h SELECT 1, c.b, 20.5 + c.b * 0.001 FROM c");
+		hd.exec("PRAGMA wal_checkpoint(TRUNCATE)"); hd.exec("VACUUM"); hd.close();
+		const hourlyRow = statSync(join(dir, "hb.db")).size / 100000;
+		const fineRow = perRow - hourlyRow / 12; // perRow counted the hourly tier too
+		const rows5 = 66 * 90 * 288 + 12 * 400 * 288, rowsH = 78 * 400 * 24;
+		const projMB = (rows5 * fineRow + rowsH * hourlyRow) / 1e6;
+		check("metrics: the full set (78 series, 66 of them vm.*) projects under 250 MB for 400 days", projMB < 250, `${projMB.toFixed(0)} MB (${fineRow.toFixed(1)} B per 5-min row, ${hourlyRow.toFixed(1)} B per hourly row)`);
+
+		// An add that throws mid-transaction must not leave cached ids for rolled-back series.
+		clock = T0 + 5 * D;
+		const rb = open("rb.db");
+		const boom = { at: 5, value: 1, get series(): string { throw new Error("boom"); } };
+		rb.add([{ series: "ghost", at: 1, value: 1 }, boom as unknown as { series: string; at: number; value: number }]);
+		rb.add([{ series: "n2", at: clock - 1000, value: 22 }]);
+		rb.add([{ series: "n3", at: clock - 1000, value: 33 }]);
+		const rr = rb.query({ series: ["n2", "n3", "ghost"], from: clock - H, to: clock });
+		check("metrics: an add that throws mid-transaction, then two new names, gives each its own id and values",
+			rr.series[0].points[0]?.[1] === 22 && rr.series[1].points[0]?.[1] === 33 && rr.series[2].points.length === 0 && !rb.seriesNames().includes("ghost"), JSON.stringify(rr.series.map((x) => x.points)));
+		rb.close();
+
+		// Rollup rows that start before `from` are left out: they must not be dragged into bucket 0 of a capped answer.
+		clock = T0 + 20 * D;
+		const eb = open("eb.db");
+		const ebRows = [];
+		for (let i = 0; i < 3000; i++) ebRows.push({ series: "e", at: T0 + 5 * D + i * BUCKET5, value: i < 5 ? 1000 : 1 });
+		eb.add(ebRows); eb.rollup();
+		const eq = eb.query({ series: ["e"], from: T0 + 5 * D + 2 * BUCKET5 + 1000, to: T0 + 5 * D + 3000 * BUCKET5, maxPoints: 100 }).series[0].points;
+		check("metrics: rollup rows before `from` do not fall into bucket 0", eq.length > 0 && eq[0][1] === 1 && eq[0][0] >= T0 + 5 * D + 2 * BUCKET5 + 1000, JSON.stringify(eq.slice(0, 2)));
+		eb.close();
 
 		// ---- corrupt file: fail-open ----
 		writeFileSync(join(dir, "bad.db"), Buffer.alloc(8192, 0x41));
