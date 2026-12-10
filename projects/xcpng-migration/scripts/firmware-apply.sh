@@ -16,8 +16,8 @@
 #   the iLO, dom0 or any guest, never calls XO, the broker, the Keychain or autopilot-ctl.sh, and writes no records.
 #   That last line is deliberately NOT FIRMWARE_OK, so a dry run can never complete a plan.
 #
-# Test overrides (environment): FW_CATALOGUE (catalogue file), FW_FINGERPRINTS (trusted key list), FW_CACHE (package
-# cache folder). Defaults: ../firmware-catalogue.json, ../firmware-keys/fingerprints.txt, ~/.local/share/vmh000-xcpng/firmware.
+# Test overrides (environment, honoured in a DRY RUN ONLY): FW_CATALOGUE (catalogue file), FW_FINGERPRINTS (trusted key
+# list), FW_CACHE (package cache folder). Defaults (always used by a live run): ../firmware-catalogue.json, ../firmware-keys/fingerprints.txt, ~/.local/share/vmh000-xcpng/firmware.
 #
 # Common start (both methods), on the Mac:
 #   1. argument shapes; the catalogue entry by key, re-validated here (two layers, as for the ISO catalogue); R5: the
@@ -92,7 +92,10 @@ T_CALL=60          # one ordinary ssh or XO call
 
 key=${1:-} want_sha=${2:-}
 DRY=0; [[ ${FWAPPLY_DRYRUN:-} == 1 ]] && DRY=1   # only the exact value 1 means a dry run
-final_done=0 stop_req=0 ap_prior="" ap_changed=0 ap_restore_failed=0 flashed=0
+final_done=0 stop_req=0 rebooting=0
+typeset -a run_uuids down_uuids   # guests running at the start; guests this job shut down (declared early: the EXIT trap reads them)
+typeset -A vname                  # uuid -> name (for messages only)
+xo_uuid="" agw_uuid="" ap_prior="" ap_changed=0 ap_restore_failed=0 flashed=0
 tmp="" serve_pid="" up_dir="" pkg_name="" component="" version=""
 # A printable copy of the key for messages (the real one is checked against FW_KEY_RE before any use).
 key_safe=${${key//[^a-z0-9.-]/?}[1,41]}
@@ -182,10 +185,17 @@ on_exit() {
   local rc=$?
   (( final_done )) && return
   [[ -n $serve_pid ]] && kill $serve_pid 2>/dev/null
+  # Guests this job shut down come back (bounded: bring_back's own limits) unless the host is mid-reboot, where they
+  # cannot; the line says which.
+  local gnote=""
+  if (( ${#down_uuids} )); then
+    if (( rebooting )); then gnote="; guests NOT started (the host was rebooting)"
+    else bring_back; gnote="; guests started again${back_missing:+, not back: $back_missing}"; fi
+  fi
   ap_restore
   [[ -n $tmp && -d $tmp ]] && command rm -rf -- $tmp
   final_done=1
-  print -r -- "FIRMWARE_FAILED ${key_safe} aborted: the script stopped unexpectedly (exit $rc)$( (( flashed )) && print -r -- '; firmware may be applied' )"
+  print -r -- "FIRMWARE_FAILED ${key_safe} aborted: the script stopped unexpectedly (exit $rc)$( (( flashed )) && print -r -- '; firmware may be applied' )${gnote}"
   exit 1
 }
 trap on_exit EXIT
@@ -210,9 +220,10 @@ ver_same() {
 [[ $key =~ '^[a-z0-9][a-z0-9.-]{1,40}$' ]] || fail args "the catalogue key is missing or malformed"
 [[ $want_sha =~ '^[0-9a-f]{64}$' ]] || fail args "the approved SHA-256 (second argument) is missing or malformed"
 source $here/site.sh >/dev/null 2>&1 || fail args "site.conf could not be read (scripts/site.sh)"
-CAT=${FW_CATALOGUE:-$P/firmware-catalogue.json}
-FPR=${FW_FINGERPRINTS:-$P/firmware-keys/fingerprints.txt}
-CACHE=${FW_CACHE:-$HOME/.local/share/vmh000-xcpng/firmware}
+CAT=$P/firmware-catalogue.json FPR=$P/firmware-keys/fingerprints.txt CACHE=$HOME/.local/share/vmh000-xcpng/firmware
+# The test overrides count in a dry run ONLY: a live run always reads the reviewed catalogue and key list beside this
+# script (an environment variable leaking into the broker must not be able to point the flash at another trust list).
+if (( DRY )); then CAT=${FW_CATALOGUE:-$CAT} FPR=${FW_FINGERPRINTS:-$FPR} CACHE=${FW_CACHE:-$CACHE}; fi
 
 # The entry, re-validated with the broker's rules (firmwarecatalogue.ts); printed as KEY=value lines whose values
 # already passed strict shapes, so nothing in them can be read as shell syntax.
@@ -382,7 +393,6 @@ print(v if isinstance(v, str) else "")' $1 2>/dev/null; }
   if (( rc != 0 )) || [[ $code != 2[0-9][0-9] ]]; then
     fail ilo-post "InstallFromURI refused (curl exit $rc, HTTP ${code:-none}): $(head -c 200 $tmp/post.json 2>/dev/null | tr -cd '[:print:]')"
   fi
-  flashed=1
   say "InstallFromURI accepted (HTTP $code); waiting for the iLO to fetch the image"
 
   # 6. the fetch (the server ends itself after the one GET or its 600 s), then the iLO's restart and new version
@@ -392,9 +402,10 @@ print(v if isinstance(v, str) else "")' $1 2>/dev/null; }
   wait $serve_pid 2>/dev/null; rc=$?
   serve_pid=""
   say "server: $(tail -1 $tmp/serve.err 2>/dev/null | tr -cd '[:print:]')"
+  (( rc == 0 )) && flashed=1   # the iLO has the whole image: from here the firmware may change
   (( rc == 0 )) || fail not-fetched "the iLO did not fetch the whole image within ${T_SERVE} s (server exit $rc); the iLO probably keeps its old firmware"
   say "image fetched; waiting up to ${T_ILO_BACK} s for the iLO to flash, restart and report ${version}"
-  local gone=0 last_admin=0 now_v=""
+  local gone=0 last_admin=$(( SECONDS - 30 )) now_v=""   # the first admin read may come at once
   t0=$SECONDS
   while (( SECONDS - t0 < T_ILO_BACK )); do
     # The service root needs no credentials: it shows the iLO going away and coming back without sending a password.
@@ -434,13 +445,17 @@ print(v if isinstance(v, str) else "")' $1 2>/dev/null; }
 # =====================================================================================================================
 # Method dom0-rpm
 # =====================================================================================================================
-DSSH=(ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -i ~/.ssh/vmh000_xcpng_ed25519)
+# One option set for every ssh and scp (as patch-windows.sh): no ProxyCommand/ProxyJump or connection sharing from
+# ~/.ssh/config, so no background ssh master can escape lim()'s process group and hold this script's output pipe.
+SSHO=(-o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR
+      -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+DSSH=(ssh -n $SSHO -o StrictHostKeyChecking=yes -i ~/.ssh/vmh000_xcpng_ed25519)
 # dom0 <seconds> <remote command>: one bounded ssh call to dom0 (the command is fixed text built here, never guest data)
 dom0() { local n=$1; shift; lim $n $DSSH root@$SITE_DOM0 "$@"; }
 # fwd <seconds> <fw-dom0.sh command> <args…>: run host/fw-dom0.sh on dom0 (sent on stdin, arguments quoted with (qq))
 fwd() {
   local n=$1; shift
-  lim $n ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+  lim $n ssh $SSHO -o StrictHostKeyChecking=yes \
     -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0 "bash -s -- ${(j: :)${(qq)@}}" < $P/host/fw-dom0.sh
 }
 # xo <path> [curl args]: one bounded XO REST call (xo-api.sh pins XO's key; --max-time here overrides its 3600 s default)
@@ -448,9 +463,6 @@ xo() { local r=$1; shift; XO_API_MAX_TIME=$T_CALL lim $(( T_CALL + 15 )) zsh $he
 power_state() { dom0 $T_CALL "xe vm-param-get uuid=$1 param-name=power-state" 2>/dev/null | tr -cd 'a-z'; }
 UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 
-typeset -a run_uuids down_uuids
-typeset -A vname
-xo_uuid="" agw_uuid=""
 
 # xo_wait <seconds>: wait until XO's REST API lists VMs; status 1 when it did not within the limit
 xo_wait() {
@@ -511,11 +523,11 @@ undo_and_fail() {
 
 # arc_check: Azure Arc "Connected" on the Arc guests that were running. Prints the names not Connected (empty = all).
 # Output from a guest is data: only the exact word Connected counts.
-arc_linux()   { lim $T_CALL ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+arc_linux()   { lim $T_CALL ssh -n $SSHO -o StrictHostKeyChecking=yes \
                   -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_LINUX_GUEST_ADDR 'azcmagent show 2>/dev/null' 2>/dev/null | awk -F': *' '/Agent Status/{print $2; exit}' | tr -cd 'A-Za-z'; }
 arc_windows() {
   local ip=$1
-  lim $T_CALL ssh -o BatchMode=yes -o ProxyCommand=none -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+  lim $T_CALL ssh $SSHO \
     -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i ~/.ssh/vmh000_xcpng_ed25519 Administrator@$ip 'powershell -NoProfile -NonInteractive -Command -' \
     <<< '$a = "$env:ProgramFiles\AzureConnectedMachineAgent\azcmagent.exe"; if (Test-Path $a) { (& $a show | Select-String "Agent Status") -replace ".*:\s*", "" } else { "none" }' 2>/dev/null | tr -cd 'A-Za-z'
 }
@@ -616,7 +628,7 @@ dom0_rpm() {
   o=$(fwd $T_CALL mkdir 2>/dev/null | grep -m1 '^DIR ')
   up_dir=${o#DIR }
   [[ $up_dir =~ '^/tmp/fwapply\.[A-Za-z0-9]+$' ]] || fail prepare "no private folder on dom0; nothing was changed"
-  lim 600 scp -q -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+  lim 600 scp -q $SSHO -o StrictHostKeyChecking=yes \
     -i ~/.ssh/vmh000_xcpng_ed25519 -- $pkg "root@$SITE_DOM0:$up_dir/$E[E_FILE]" 2>/dev/null ||
     { fwd $T_CALL cleanup "" "$up_dir" >/dev/null 2>&1; fail prepare "copying the package to dom0 failed; nothing was changed"; }
   o=$(fwd 300 prepare "$up_dir/$E[E_FILE]" "$E[E_KEYID]" 2>&1)
@@ -674,7 +686,7 @@ dom0_rpm() {
   elif [[ $hrc == 2 ]]; then
     undo_and_fail nothing-applied "the smart component applied nothing (exit 2: not attempted, probably already current); no reboot"
   elif [[ -n $hrc ]]; then
-    undo_and_fail install "the smart component failed (exit $hrc); no reboot (its log is in the upload folder on dom0)"
+    undo_and_fail install "the smart component failed (exit $hrc); no reboot (its last log lines are above in this job's log)"
   elif [[ $l == "RC timeout" ]]; then
     # The flasher is NOT killed (a half-written firmware is worse) and the host is not rebooted. The guests come back:
     # HPE flashes the controller online and activates at the next reboot, so running guests are probably safe. The package
@@ -688,24 +700,40 @@ dom0_rpm() {
   # 7. reboot (only on a cleanly read RC 1)
   if [[ $hrc == 1 ]]; then
     (( stop_req )) && undo_and_fail stopped "stop requested after the flash (exit 1, reboot needed): the host was NOT rebooted; the new firmware activates at the next reboot"
-    say "smart component exit 1: done, reboot needed; xe host-disable + host-reboot"
+    say "smart component exit 1: done, reboot needed"
+    # Up to 30 min passed since the last check: nothing but the control domain may run now either.
+    o=$(dom0 $T_CALL 'xe vm-list power-state=running is-control-domain=false --minimal' 2>/dev/null); rc=$?
+    (( rc == 0 )) && [[ -z ${o//[[:space:]]/} ]] ||
+      undo_and_fail running-vm "a VM is running (or the list failed) after the flash: the host was NOT rebooted; the firmware is flashed and activates at the next reboot"
+    say "xe host-disable + host-reboot"
     push "Firmware ${component} flashed; the host is rebooting"
+    rebooting=1
     dom0 120 'h=$(xe host-list --minimal) && xe host-disable uuid=$h && xe host-reboot uuid=$h' >/dev/null 2>&1
     say "host-reboot sent (ssh exit $?); waiting for a new dom0 boot id (at most ${T_DOM0_BACK} s)"
     t0=$SECONDS
-    local boot1=""
+    local boot1="" seen=""
     sleep 60
     while (( SECONDS - t0 < T_DOM0_BACK )); do
       o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID ')
       boot1=${o#BOOTID }
+      [[ $boot1 =~ '^[0-9a-f-]{36}$' ]] && seen=$boot1
       [[ $boot1 =~ '^[0-9a-f-]{36}$' && $boot1 != $boot0 ]] && break
       boot1=""
       sleep 15
     done
+    if [[ -z $boot1 && $seen == $boot0 ]]; then
+      # dom0 still answers with the OLD boot id: the reboot never happened (host-disable or host-reboot refused). Enable
+      # the host again and bring the guests back; the flashed firmware activates at the next reboot.
+      rebooting=0
+      say "dom0 never rebooted (same boot id after ${T_DOM0_BACK} s): enabling the host again"
+      dom0 $T_CALL 'h=$(xe host-list --minimal) && xe host-enable uuid=$h' >/dev/null 2>&1 || say "WARNING xe host-enable failed"
+      undo_and_fail reboot "the host did not reboot (same dom0 boot id after ${T_DOM0_BACK} s); host enabled again; the firmware is flashed and activates at the next reboot"
+    fi
     if [[ -z $boot1 ]]; then
       push "Firmware ${component}: host did not come back after the reboot; check the iLO"
       fail dom0-timeout "dom0 did not come back with a new boot id within ${T_DOM0_BACK} s (firmware applied; guests NOT started; check the host from the iLO)"
     fi
+    rebooting=0
     say "dom0 back (new boot id)"
     # XO starts by itself (auto_poweron); start it from dom0 if it is still halted after the first check.
     if [[ $(power_state $xo_uuid) != running ]]; then
