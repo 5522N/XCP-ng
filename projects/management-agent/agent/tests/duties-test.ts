@@ -697,5 +697,60 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 		check("I1 runner: the feed still carries both sightings of each, the repeats marked", feed.items.filter((i: any) => i.repeat === true).length === 2 && feed.items.length === 4, JSON.stringify(feed.items));
 	} finally { delete (DUTIES as any).i1loud; delete (DUTIES as any).i1quiet; globalThis.fetch = savedFetch; }
 }
+// Wave 1.6 (Task 5): the self duty reports the agent's speed and alerts when the owner's p90 doubles.
+{
+	const NOW = new Date(2026, 11, 10, 12, 0, 0).getTime(); // local noon, so "today" has a morning to hold calls
+	const H = 3_600_000;
+	const rank = (xs: number[], q: number) => { if (!xs.length) return 0; const a = [...xs].sort((p, r) => p - r); return a[Math.min(a.length - 1, Math.ceil(q * a.length) - 1)]; };
+	/** A fake scheduler over (at, class, ms) calls: the same nearest-rank maths as Scheduler.stats, in ms. */
+	const fakeSched = (calls: { at: number; cls: "owner" | "triage" | "background"; ms: number }[], input = 8000): any => ({
+		stats: (since: number) => {
+			const rs = calls.filter((c) => c.at >= since);
+			const per = (c: string) => rs.filter((r) => r.cls === c).map((r) => r.ms);
+			const m = (f: (x: number[]) => number) => ({ owner: f(per("owner")), triage: f(per("triage")), background: f(per("background")) });
+			return { n: m((x) => x.length), p50: m((x) => rank(x, 0.5)), p90: m((x) => rank(x, 0.9)), uncachedP50: rs.length ? input : 0, waitP90Owner: 0, errors: 0 };
+		},
+		queueDepth: () => ({ owner: 0, triage: 1, background: 2 }),
+	});
+	const owner = (n: number, ms: number, at = NOW - 2 * H) => Array.from({ length: n }, (_, i) => ({ at: at - i * 1000, cls: "owner" as const, ms }));
+	const days = (...p90s: number[]) => p90s.map((p90, i) => ({ day: `2026-12-0${i + 1}`, p90, n: 20 }));
+	const sdeps = (calls: any[] | undefined, extra: any = {}) => ({ ...deps, now: () => NOW, ...(calls ? { scheduler: fakeSched(calls) } : {}), ...extra });
+	replies = { ping: {}, models: { data: [{ id: "m" }] } }; // broker and LLM both answer, so only the speed events remain
+	const run = (calls: any[] | undefined, prev: any) => DUTIES.self.check(prev === null ? null : deepFreeze(structuredClone(prev)), sdeps(calls));
+
+	const r1 = await run([...owner(10, 10_000), { at: NOW - H, cls: "triage" as const, ms: 40_000 }], { down: [] });
+	check("self reports the speed line from stats", /owner p50 10 s, p90 10 s; triage p50 40 s; uncached p50 8\.0k; queue 3/.test(r1.summary), r1.summary);
+	const r2 = await run([], { down: [] });
+	check("self says 'no calls' rather than 0 s for an empty window", /owner no calls; triage no calls; uncached p50 no calls; queue 3/.test(r2.summary) && !/ 0 s/.test(r2.summary), r2.summary);
+	const r3 = await run(undefined, { down: [] });
+	check("self omits the speed line without a scheduler, and does not fail", !/owner|queue/.test(r3.summary) && Array.isArray(r3.state.down), r3.summary);
+
+	// the alert: owner p90 20 s against a 3-day baseline of 8 s (median)
+	const slow = owner(12, 20_000);
+	const a1 = await run(slow, { down: [], speedDays: days(7_000, 8_000, 9_000) });
+	check("the doubling alert fires with the brief's wording", a1.events.some((e: any) => e.level === "alert" && e.text === "self: owner p90 20 s is more than twice the 7-day baseline 8 s") && a1.state.speedAlert === true && a1.ok === false, JSON.stringify(a1.events));
+	const a2 = await run(slow, { down: [], speedDays: days(7_000, 8_000) });
+	check("the doubling alert needs 3 days of baseline", !a2.events.some((e: any) => /baseline/.test(e.text)) && a2.state.speedAlert === false, JSON.stringify(a2.events));
+	const a3 = await run(owner(9, 20_000), { down: [], speedDays: days(7_000, 8_000, 9_000) });
+	check("the doubling alert needs 10 owner calls in the last 24 h", !a3.events.some((e: any) => /baseline/.test(e.text)), JSON.stringify(a3.events));
+	const a4 = await run(slow, { down: [], speedAlert: true, speedDays: days(7_000, 8_000, 9_000) });
+	check("a standing alert is not raised again", !a4.events.some((e: any) => e.level === "alert" && /baseline/.test(e.text)) && a4.state.speedAlert === true, JSON.stringify(a4.events));
+
+	// recovery
+	const b1 = await run(owner(12, 11_000), { down: [], speedAlert: true, speedDays: days(7_000, 8_000, 9_000) });
+	check("it recovers under 1.5x, clearing the alert by subject", b1.events.some((e: any) => e.level === "recovered" && e.clears?.subject === "speed") && b1.state.speedAlert === false && b1.ok === true, JSON.stringify(b1.events));
+	const b2 = await run(owner(12, 14_000), { down: [], speedAlert: true, speedDays: days(7_000, 8_000, 9_000) });
+	check("between 1.5x and 2x the alert stands without a new event", !b2.events.length && b2.state.speedAlert === true, JSON.stringify(b2.events));
+	const b3 = await run(owner(3, 1_000), { down: [], speedAlert: true, speedDays: days(7_000, 8_000, 9_000) });
+	check("too few calls keeps the previous verdict (no false recovery)", !b3.events.length && b3.state.speedAlert === true, JSON.stringify(b3.events));
+
+	// daily values: a quiet day is not stored, a busy one is; the last 7 earlier days are kept, today's value is provisional
+	const quiet = await run(owner(9, 5_000), { down: [], speedDays: days(7_000) });
+	check("a day with under 10 owner calls is not recorded", quiet.state.speedDays.length === 1, JSON.stringify(quiet.state.speedDays));
+	const busy = await run(owner(10, 5_000), { down: [], speedDays: [...Array.from({ length: 9 }, (_, i) => ({ day: `2026-11-${String(10 + i)}`, p90: 6_000, n: 20 }))] });
+	check("a day with 10 owner calls is recorded, and only the last 7 earlier days are kept", busy.state.speedDays.length === 8 && busy.state.speedDays.at(-1).day === "2026-12-10" && busy.state.speedDays[0].day === "2026-11-12" && busy.state.speedDays.at(-1).p90 === 5_000, JSON.stringify(busy.state.speedDays));
+	const todayInBaseline = await run(owner(12, 20_000), { down: [], speedDays: [...days(7_000, 8_000, 9_000), { day: "2026-12-10", p90: 40_000, n: 30 }] });
+	check("today's own stored value is not part of the baseline", /baseline 8 s/.test(todayInBaseline.events[0]?.text ?? ""), JSON.stringify(todayInBaseline.events));
+}
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

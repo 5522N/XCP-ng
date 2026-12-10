@@ -20,6 +20,8 @@ import { defineDoc, defineExtension, defineTask } from "@earendil-works/pi-durab
 import { brokerGet, brokerPost, type BrokerConfig } from "./skills.ts";
 import { printableLine, scrubShapes } from "./scrub.ts";
 import { clefAsk, ollamaJudge, runSweep, withClefShadow, type ShadowRecord } from "./logsweep.ts";
+import { speedStep } from "./speed.ts";
+import type { Scheduler } from "./scheduler.ts";
 import { Ledger, ledgerItemsOrPlain, type LedgerDoc, type LedgerFeedItem } from "./ledger.ts";
 
 /** fp and repeat (roadmap 0.5, ledger.ts): fp = the recurring-alert fingerprint of a ledgered alert; repeat = a repeat
@@ -63,7 +65,8 @@ type Event = { level: FeedItem["level"]; text: string; scope?: string; subject?:
 	/** on a "recovered" event: the alert it reports cleared (ledger ruling 2), by subject (+ scope) or by the alert's text */
 	clears?: { subject?: string; scope?: string; text?: string } };
 type Result = { ok: boolean; summary: string; events: Event[]; state: any; pending?: boolean };
-type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
+type Deps = { /** Wave 1.6: the agent's scheduler; the self duty reads its speed from it (absent in older tests: no speed line) */ scheduler?: Scheduler;
+	broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: string; statSize: (f: string) => number | undefined;
 	/** F23 (2026-12-02): the bearer token the LLM proxy in front of the agent's Ollama requires (Compose secret llm_token);
 	 *  undefined when none is mounted (then no Authorization header is sent). */ ollamaToken?: string;
 	/** log sweep: report findings as alerts (true) or Watch-feed info only (observe mode, false) */ logAlerts: boolean;
@@ -615,8 +618,10 @@ export const DUTIES: Record<string, Duty> = {
 			const size = d.statSize(d.dbFile);
 			const mb = size === undefined ? "?" : (size / 2 ** 20).toFixed(1);
 			if (size !== undefined && size > 2 * 2 ** 30) down.push("store over 2 GiB");
-			return { ok: !down.length, summary: `broker ${down.includes("broker") ? "DOWN" : "ok"}, LLM ${down.includes("LLM") ? "DOWN" : down.includes(`model ${d.modelId}`) ? `up, but ${d.modelId} is MISSING` : `ok (${d.modelId})`}, store ${mb} MiB`,
-				state: { down }, events: diff(prev?.down, down, (n) => `agent: ${n} is down or unreachable`, (n) => `agent: ${n} is back`, "subject") };
+			// Wave 1.6: the agent's speed (speed.ts). Omitted without a scheduler; the owner-p90 alert is an ordinary alert of this duty.
+			const sp = speedStep(d.scheduler, prev, (d.now ?? Date.now)());
+			return { ok: !down.length && !sp.alerting, summary: `broker ${down.includes("broker") ? "DOWN" : "ok"}, LLM ${down.includes("LLM") ? "DOWN" : down.includes(`model ${d.modelId}`) ? `up, but ${d.modelId} is MISSING` : `ok (${d.modelId})`}, store ${mb} MiB${sp.line ? `, ${sp.line}` : ""}`,
+				state: { down, ...sp.state }, events: [...diff(prev?.down, down, (n) => `agent: ${n} is down or unreachable`, (n) => `agent: ${n} is back`, "subject"), ...(sp.event ? [sp.event] : [])] };
 		},
 	},
 };

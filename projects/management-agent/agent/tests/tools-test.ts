@@ -732,5 +732,24 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 		check("view cache: a fixed view (hardware) is still cached (one broker call for two reads)", urls.filter((u) => /\/v1\/hardware/.test(u)).length === 1, urls.join(" "));
 	} finally { globalThis.fetch = realFetch; }
 }
+// Wave 1.6 (Task 5): agent_speed is a read-only tool of numbers and class names; agent_status carries the same block.
+{
+	const { createSkills: csS } = await import("../src/skills.ts");
+	const stats = { n: { owner: 12, triage: 0, background: 3 }, p50: { owner: 9000, triage: 0, background: 30000 }, p90: { owner: 21000, triage: 0, background: 50000 }, uncachedP50: 7500, waitP90Owner: 1500, errors: 1 };
+	const sched: any = { stats: () => stats, queueDepth: () => ({ owner: 0, triage: 1, background: 0 }) };
+	const sp = ((csS({ url: "http://broker.test", token: "t".repeat(40) }, { scheduler: sched }) as any).tools as any[]).find((t: any) => t.name === "agent_speed");
+	check("agent_speed exists and is replay-safe (read only)", !!sp && sp.replay === "safe");
+	check("agent_speed is not offered among the change tools", !tool("ops", "agent_speed"));
+	const out = JSON.parse((await sp.execute({}, {})).output[0].text);
+	check("agent_speed returns numbers and class names only", out.owner.p90_s === 21 && out.owner.p50_s === 9 && out.triage.p50_s === null && out.background.n === 3 && out.uncached_p50_tokens === 7500
+		&& out.queue.triage === 1 && out.errors === 1 && out.window_hours === 24
+		&& (function walk(v: any): boolean { return v === null || typeof v === "number" || (typeof v === "object" && Object.entries(v).every(([k, x]) => /^[a-z0-9_]+$/.test(k) && walk(x))); })(out), JSON.stringify(out));
+	const spNone = ((csS({ url: "http://broker.test", token: "t".repeat(40) }) as any).tools as any[]).find((t: any) => t.name === "agent_speed");
+	let failed = false; try { await spNone.execute({}, {}); } catch { failed = true; }
+	check("agent_speed without a scheduler fails with a message instead of inventing numbers", failed);
+	const mainSrc = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("agent_status over MCP gains a speed block; the triage prompt names agent_speed", /speed: speedView\(scheduler, Date\.now\(\)\)/.test(mainSrc) && /Investigate with the read-only tools \([^)]*\bagent_speed\b/.test(mainSrc));
+	check("the instruction text points the model at agent_speed", /agent_speed/.test(INSTRUCTIONS) && !INSTRUCTIONS.includes("`agent_speed`"));
+}
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
