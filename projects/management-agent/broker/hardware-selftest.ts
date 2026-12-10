@@ -691,6 +691,9 @@ async function hardwareLoopSelftest(check: Check) {
 				check("loop reset: the breaker is cleared, a1 stays open and a2 stays recorded when the file does not ask to close them",
 					st.st.breaker === false && s.breaker === false && st.a1Closed === false && st.st.a1 !== null && st.st.a2?.phase === "failed", JSON.stringify({ b: st.st.breaker, c: st.a1Closed, a2: st.st.a2 }));
 				check("loop reset: the request file is deleted and a LOG line names the actor", !existsSync(resetFile(e)) && e.logs.some((l) => /reset by owner/.test(l) && /breaker cleared/.test(l)), JSON.stringify(e.logs));
+				// Phase 13 (host_firmware refuses while either is open): an a1 not closed is open; an a2 in phase "failed" stays open.
+				const o = h.openEpisodes();
+				check("openEpisodes (phase 13): a1 not closed and a2 in phase failed both read open", o.a1_open === true && o.a2_open === true, JSON.stringify(o));
 			}
 			// a1 and a2 closed on request
 			{
@@ -698,6 +701,16 @@ async function hardwareLoopSelftest(check: Check) {
 				const h = mk(e); await step(e, h);
 				const st = stateOf(e.dir);
 				check("loop reset: {a1:close, a2:close} closes the overheat episode (record kept) and the finished a2", st.st.breaker === false && st.a1Closed === true && st.st.a1 !== null && st.st.a2 === null, JSON.stringify({ c: st.a1Closed, a1: st.st.a1, a2: st.st.a2 }));
+				const o = h.openEpisodes();
+				check("openEpisodes (phase 13): a closed a1 whose record is still present reads closed (status().a1 is not null), and a closed a2 reads closed",
+					o.a1_open === false && o.a2_open === false && (h.status() as any).a1 !== null, JSON.stringify(o));
+			}
+			// openEpisodes: an a2 in phase "done" reads closed, as rebaseBlock judges it
+			{
+				const e = newEnv(); seed(e); const st0 = stateOf(e.dir); st0.st.a2.phase = "done"; writeFileSync(join(e.dir, "hardware-state.json"), JSON.stringify(st0));
+				const h = mk(e); await step(e, h);
+				const o = h.openEpisodes(), a2 = stateOf(e.dir).st.a2;
+				check("openEpisodes (phase 13): an a2 in phase done reads closed", o.a2_open === false && (a2 === null || a2.phase === "done"), JSON.stringify({ o, a2 }));
 			}
 			// a2 still under way is never closed
 			{

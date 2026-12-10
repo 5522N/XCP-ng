@@ -263,6 +263,11 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			edit(pol.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (forged)", via: "policy" }; });
 			const pr = await status(() => pp.execute(pol.id));
 			check("host_firmware: a plan approved other than by the owner's passkey is refused at execute and nothing starts", pr === "409" && pp.get(pol.id).status === "denied" && !(pp.get(pol.id) as any).job && w.lock === undefined, `${pr} ${pp.get(pol.id).status}`);
+			// An approval without `via` whose text looks like a passkey's (what approvedByPolicy() accepts for old plans) is refused too.
+			const old = await pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "fwr-novia" });
+			edit(old.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "owner (abcd:abcd:abcd:abcd)" }; });
+			const or = await status(() => pp.execute(old.id));
+			check("host_firmware: an approval without via (a passkey-looking text only) is refused at execute and nothing starts", or === "409" && pp.get(old.id).status === "denied" && !(pp.get(old.id) as any).job && w.lock === undefined, `${or} ${pp.get(old.id).status}`);
 			// The ops lock held by someone else at run time: 423, the plan stays approved, nothing starts.
 			id = await approved("ilo4-2.82");
 			w.lock = { holder: "someone-else", pid: process.pid };

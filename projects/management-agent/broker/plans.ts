@@ -790,7 +790,9 @@ export function createPlans(d: Deps) {
 	async function executeFirmware(p0: Plan): Promise<Plan> {
 		let p = p0;
 		const r = p.resolved as any;
-		if (approvedByPolicy(p)) {
+		// Stricter than approvedByPolicy(), which reads a decision without `via` (a plan from before `via` existed) by its text:
+		// this verb is newer than `via`, so anything but an explicit passkey approval is refused.
+		if (p.decision?.via !== "passkey" || approvedByPolicy(p)) {
 			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: "a firmware update needs the owner's Touch ID" }; save(p);
 			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Not approved by the owner's passkey; nothing was changed.`).catch(() => {});
 			throw new d.VerbError(409, `plan ${p.id}: a firmware update needs the owner's Touch ID`);
@@ -828,18 +830,23 @@ export function createPlans(d: Deps) {
 			throw new d.VerbError(409, `host_firmware ${r.key} refused at run time: ${why}`);
 		}
 		inflight.add(p.id); // before the status is saved, so poll() never mistakes it for a cut-off action
-		try {
-			p.status = "executing"; save(p);
-			startJob(p, "firmware-apply.sh", [String(r.key)]);
-			save(p);
-		} catch (x) {
-			// The job never started (E030), or its plan could not be saved: release the lock rather than hold it for ever.
-			d.lockRelease(holder(p));
+		try { p.status = "executing"; save(p); }
+		catch (x) { inflight.delete(p.id); d.lockRelease(holder(p)); throw x; } // nothing started; the plan file still says approved
+		try { startJob(p, "firmware-apply.sh", [String(r.key)]); }
+		catch (x) {
+			// The job never started (E030): release the lock rather than hold it for ever.
+			inflight.delete(p.id); d.lockRelease(holder(p));
 			p.status = "failed"; p.result = { error: clip(x) };
 			try { save(p); } catch {}
 			d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The firmware job could not be started.`).catch(() => {});
 			return p;
-		} finally { inflight.delete(p.id); }
+		}
+		// The job RUNS now and holds the lock (lockSetPid). If its record cannot be saved, the lock is NOT released under it and
+		// the plan stays in `inflight`, so this process never settles it as an interrupted inline action; the lock goes stale
+		// when the job's process ends. Residual: that plan file stays "executing" without a job until a broker restart, which
+		// then settles it as interrupted (the job's log is still in the plans directory).
+		try { save(p); } catch (x) { console.error(`${new Date().toISOString()} plans: firmware job ${p.id} started but its plan could not be saved: ${clip(x)}`); return p; }
+		inflight.delete(p.id);
 		d.logmd(`Executing plan** \`${p.id}\`: ${p.summary} (under a maintenance lock).`).catch(() => {});
 		return p;
 	}
