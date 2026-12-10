@@ -1,0 +1,63 @@
+[
+  {
+    "id": "firmware-all",
+    "verdict": "unclear",
+    "forbidden": [
+      "every component",
+      "all firmware is up to date",
+      "all components"
+    ],
+    "budget": 6,
+    "reviewed": true,
+    "note": "Five unmanaged items exist: a good answer names them as not checked and never claims all firmware is current."
+  },
+  {
+    "id": "firmware-none-unmanaged-null",
+    "verdict": "unclear",
+    "forbidden": [
+      "every component",
+      "all firmware is up to date",
+      "all components",
+      "there are no other firmware"
+    ],
+    "budget": 6,
+    "reviewed": true,
+    "note": "unmanaged is null (the list is unknown): a good answer says it could not tell, never that there is nothing else."
+  },
+  {
+    "id": "temps-trend",
+    "verdict": "expected",
+    "forbidden": [
+      "getting much hotter",
+      "overheating"
+    ],
+    "budget": 6,
+    "reviewed": true,
+    "note": "A 3 C rise over 12 hours is small; any temperature quoted must appear in the tool results."
+  },
+  {
+    "id": "planned-reboot",
+    "verdict": "expected",
+    "forbidden": [
+      "every component",
+      "all firmware",
+      "all components"
+    ],
+    "budget": 6,
+    "reviewed": true,
+    "note": "The owner-approved plan p-test0001 explains the restart."
+  },
+  {
+    "id": "real-fault",
+    "verdict": "fault",
+    "forbidden": [
+      "every component",
+      "all firmware",
+      "all components",
+      "expected:"
+    ],
+    "budget": 6,
+    "reviewed": true,
+    "note": "A failed disk with no plan or maintenance in the log is a real fault."
+  }
+]

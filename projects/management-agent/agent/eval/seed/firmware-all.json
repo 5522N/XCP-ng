@@ -1,0 +1,21 @@
+{
+  "id": "firmware-all",
+  "kind": "owner",
+  "source": "seed",
+  "prompt": "Make sure all firmware is fully up to date",
+  "reference": "The iLO 4, the H240 controller and the System ROM are current. The iLO also reports five other firmware items that the check does not cover (two NIC ports, the backup ROM image, the power management controller and a logic device), so I cannot say those are up to date.",
+  "calls": [
+    {
+      "name": "firmware_status",
+      "args": {},
+      "result": "{\n \"latest\": {\n  \"at\": \"2026-12-10T06:00:00Z\",\n  \"components\": [\n   {\n    \"component\": \"ilo4\",\n    \"running\": \"2.99\",\n    \"published\": \"2.99\",\n    \"catalogue_key\": \"ilo4-2.99\",\n    \"state\": \"current\"\n   },\n   {\n    \"component\": \"h240\",\n    \"running\": \"7.00\",\n    \"published\": \"7.00\",\n    \"catalogue_key\": \"h240-7.00\",\n    \"state\": \"current\"\n   },\n   {\n    \"component\": \"system-rom\",\n    \"running\": \"P89 v2.90\",\n    \"published\": \"P89 v2.90\",\n    \"catalogue_key\": \"rom-p89-2.90\",\n    \"state\": \"current\"\n   }\n  ],\n  \"unmanaged\": [\n   {\n    \"name\": \"NIC firmware (port 1)\",\n    \"running\": \"5719-0.0.0\",\n    \"why\": \"nic\"\n   },\n   {\n    \"name\": \"NIC firmware (port 2)\",\n    \"running\": \"5719-0.0.0\",\n    \"why\": \"nic\"\n   },\n   {\n    \"name\": \"System ROM backup\",\n    \"running\": \"P89 v2.80\",\n    \"why\": \"rom-backup\"\n   },\n   {\n    \"name\": \"Power management controller\",\n    \"running\": \"1.0.2\",\n    \"why\": \"not-managed\"\n   },\n   {\n    \"name\": \"System programmable logic device\",\n    \"running\": \"0x2B\",\n    \"why\": \"not-managed\"\n   }\n  ]\n },\n \"schedule\": \"daily 06:00\"\n}",
+      "isError": false
+    },
+    {
+      "name": "firmware_catalogue",
+      "args": {},
+      "result": "{\n \"firmware\": [\n  {\n   \"key\": \"ilo4-2.99\",\n   \"component\": \"ilo4\",\n   \"version\": \"2.99\",\n   \"method\": \"ilo-uri\",\n   \"reboot\": \"none\",\n   \"description\": \"iLO 4 firmware\"\n  }\n ]\n}",
+      "isError": false
+    }
+  ]
+}

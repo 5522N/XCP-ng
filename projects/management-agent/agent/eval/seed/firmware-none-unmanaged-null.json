@@ -1,0 +1,15 @@
+{
+  "id": "firmware-none-unmanaged-null",
+  "kind": "owner",
+  "source": "seed",
+  "prompt": "Make sure all firmware is fully up to date",
+  "reference": "The iLO 4, the H240 controller and the System ROM are current. The check did not return a list of other firmware items (the list is null), so I cannot say whether anything else needs updating.",
+  "calls": [
+    {
+      "name": "firmware_status",
+      "args": {},
+      "result": "{\n \"latest\": {\n  \"at\": \"2026-12-10T06:00:00Z\",\n  \"components\": [\n   {\n    \"component\": \"ilo4\",\n    \"running\": \"2.99\",\n    \"published\": \"2.99\",\n    \"catalogue_key\": \"ilo4-2.99\",\n    \"state\": \"current\"\n   },\n   {\n    \"component\": \"h240\",\n    \"running\": \"7.00\",\n    \"published\": \"7.00\",\n    \"catalogue_key\": \"h240-7.00\",\n    \"state\": \"current\"\n   },\n   {\n    \"component\": \"system-rom\",\n    \"running\": \"P89 v2.90\",\n    \"published\": \"P89 v2.90\",\n    \"catalogue_key\": \"rom-p89-2.90\",\n    \"state\": \"current\"\n   }\n  ],\n  \"unmanaged\": null\n },\n \"schedule\": \"daily 06:00\"\n}",
+      "isError": false
+    }
+  ]
+}
