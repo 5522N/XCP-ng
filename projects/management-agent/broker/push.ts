@@ -12,6 +12,12 @@
 //    200 characters. The scrub takes the site values as an argument and makes no network call.
 //  - Priority 2 (emergency) adds retry=60 and expire=3600. Emergencies and sends marked `unlimited` (would-act notices) are
 //    never rate-limited; the other pushes are limited to 6 per rolling hour (the excess goes to the Mac, result "limited").
+//  - W0.4 (merge): a normal push over the hourly limit is no longer lost to the Mac alone: its text is QUEUED (in memory, at
+//    most 50; a broker restart drops it, the Mac notice was shown at once). flush() (called by the broker every minute and
+//    before each send) turns the queue into ONE push "and N more: <first two>" (priority 0) as soon as a slot is free (the
+//    oldest counted push is over an hour old) or 15 minutes after the first queued item, whichever is first. At most one
+//    merged push per 15 minutes, and the 15-minute path may take the hour's count to 7 but never beyond (so the budget is
+//    exceeded by one push at most). Emergencies (priority 2) and `unlimited` sends never queue and are never delayed.
 //  - End-to-end encryption, exactly as Pushover documents it (https://pushover.net/api#e2ee): with `encrypted=1` the
 //    fields message, title, url and url_title are each encrypted independently: gzip the plaintext, 16 random IV bytes,
 //    AES-256-CBC (PKCS7) with the 256-bit key, HMAC-SHA256 over IV + ciphertext with the SAME key, then base64 of
@@ -30,6 +36,8 @@ export type PushResult = "sent" | "mac" | "limited";
 const API = "https://api.pushover.net/1/messages.json";
 const HOUR = 3_600_000;
 const MAX_NORMAL_PER_HOUR = 6;
+const MERGE_AFTER_MS = 15 * 60_000; // the longest a queued text waits for a free slot; also the gap between merged pushes
+const MAX_QUEUED = 50;
 const E2E_KEY_RE = /^[0-9a-fA-F]{64}$/;
 const MAC_RE = /\b[0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5}\b/g;
 const IPV4_RE = /\b\d{1,3}(?:\.\d{1,3}){3}\b/g;
@@ -84,6 +92,10 @@ export function createPush(o: {
 	const now = o.now ?? Date.now;
 	const sentAt: number[] = []; // times of the non-emergency pushes that went out (rolling hour)
 	const loggedAt = new Map<string, number>(); // reason -> when it was last written to LOG.md
+	const queue: Array<{ label: string; at: number }> = []; // texts over the hourly limit, waiting to be merged
+	let queueDropped = 0; // texts beyond MAX_QUEUED: counted in "and N more", never listed
+	let lastMergedAt = -Infinity;
+	let flushing = false;
 
 	/** One LOG.md line per reason per hour. Never throws. */
 	async function logOnce(reason: string, text: string) {
@@ -111,21 +123,11 @@ export function createPush(o: {
 		return Number.isInteger(status) ? status : 0;
 	}
 
-	/** `opts.unlimited`: the push bypasses the hourly limit and is not counted in it (the monitor's would-act notices: the owner
-	 *  must see what the monitor WOULD have done). Priority 2 is always unlimited. */
-	async function send(prio: -1 | 0 | 1 | 2, rawTitle: string, rawText: string, opts: { unlimited?: boolean } = {}): Promise<PushResult> {
+	/** The part of a send after the limit check: secrets, optional encryption, one curl call. `count`: it enters the rolling
+	 *  hour's tally. Never throws. */
+	async function deliver(prio: -1 | 0 | 1 | 2, title: string, text: string, count: boolean): Promise<PushResult> {
 		try {
-			const values = o.siteValues(), domains = o.siteDomains?.() ?? [];
-			const text = pushText(rawText, values, domains);
-			// "Host monitor" is neutral: the host's own name is a site value and must not leave the Mac.
-			const title = pushText(rawTitle, values, domains).slice(0, 60) || "Host monitor";
 			const emergency = prio === 2;
-			const unlimited = emergency || opts.unlimited === true;
-			if (!unlimited) {
-				const t = now();
-				while (sentAt.length && t - sentAt[0] >= HOUR) sentAt.shift();
-				if (sentAt.length >= MAX_NORMAL_PER_HOUR) return await fallback("rate limit: 6 pushes in an hour", title, text, "limited");
-			}
 			const [token, user] = await Promise.all([o.secret("PUSHOVER_APP_TOKEN"), o.secret("PUSHOVER_USER_KEY")]);
 			if (!token) return await fallback("Keychain item PUSHOVER_APP_TOKEN is missing", title, text, "mac");
 			if (!user) return await fallback("Keychain item PUSHOVER_USER_KEY is missing", title, text, "mac");
@@ -145,12 +147,60 @@ export function createPush(o: {
 					if (status >= 200 && status < 300) await logOnce("e2e-emergency", "sent unencrypted (emergency); the API refused the encrypted priority-2 push");
 				}
 			} else status = await post(plain);
-			if (status >= 200 && status < 300) { if (!unlimited) sentAt.push(now()); return "sent"; }
+			if (status >= 200 && status < 300) { if (count) sentAt.push(now()); return "sent"; }
 			return await fallback(status ? `Pushover answered HTTP ${status}` : "curl could not reach Pushover", title, text, "mac");
 		} catch (e) {
 			// Anything unexpected (a Keychain read throwing, ...): same fallback, with the error's message only.
+			return await fallback(`error: ${String((e as Error)?.message ?? e).slice(0, 80)}`, "Host monitor", text, "mac");
+		}
+	}
+
+	const prune = () => { const t = now(); while (sentAt.length && t - sentAt[0] >= HOUR) sentAt.shift(); };
+
+	/** W0.4: sends the ONE merged push when one is due (see the header). Safe to call as often as wanted, never throws, and
+	 *  never runs twice at once. Returns true when a merged push was attempted. */
+	async function flush(): Promise<boolean> {
+		if (flushing || queue.length === 0) return false;
+		flushing = true;
+		try {
+			const t = now();
+			if (t - lastMergedAt < MERGE_AFTER_MS) return false; // at most one merged push per 15 minutes
+			prune();
+			const slotFree = sentAt.length < MAX_NORMAL_PER_HOUR;
+			// The 15-minute path may exceed the limit by one push, never by more.
+			const overdue = t - queue[0].at >= MERGE_AFTER_MS && sentAt.length < MAX_NORMAL_PER_HOUR + 1;
+			if (!slotFree && !overdue) return false;
+			const n = queue.length + queueDropped;
+			const first = queue.slice(0, 2).map((x) => x.label).join("; ");
+			queue.length = 0; queueDropped = 0; lastMergedAt = t;
+			await deliver(0, "Host monitor", `and ${n} more: ${first}`.slice(0, 200), true);
+			return true;
+		} catch { return false; } finally { flushing = false; }
+	}
+
+	/** `opts.unlimited`: the push bypasses the hourly limit and is not counted in it (the monitor's would-act notices: the owner
+	 *  must see what the monitor WOULD have done; the guard's containment notices). Priority 2 is always unlimited and never
+	 *  queued. A normal push over the limit goes to the Mac now and is queued for the merged push (see flush()). */
+	async function send(prio: -1 | 0 | 1 | 2, rawTitle: string, rawText: string, opts: { unlimited?: boolean } = {}): Promise<PushResult> {
+		try {
+			const values = o.siteValues(), domains = o.siteDomains?.() ?? [];
+			const text = pushText(rawText, values, domains);
+			// "Host monitor" is neutral: the host's own name is a site value and must not leave the Mac.
+			const title = pushText(rawTitle, values, domains).slice(0, 60) || "Host monitor";
+			const unlimited = prio === 2 || opts.unlimited === true;
+			if (!unlimited) {
+				prune();
+				await flush(); // a merged push that is due goes first (it takes the free slot, if any)
+				prune();
+				if (sentAt.length >= MAX_NORMAL_PER_HOUR) {
+					if (queue.length < MAX_QUEUED) queue.push({ label: text.slice(0, 60), at: now() }); else queueDropped++;
+					return await fallback("rate limit: 6 pushes in an hour", title, text, "limited");
+				}
+			}
+			return await deliver(prio, title, text, !unlimited);
+		} catch (e) {
 			return await fallback(`error: ${String((e as Error)?.message ?? e).slice(0, 80)}`, "Host monitor", pushText(rawText, o.siteValues?.() ?? [], o.siteDomains?.() ?? []), "mac");
 		}
 	}
-	return { send };
+	return { send, flush };
 }

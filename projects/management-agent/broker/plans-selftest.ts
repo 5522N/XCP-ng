@@ -107,6 +107,25 @@ const status = async (f: () => unknown) => { try { await f(); return "ok"; } cat
 export async function plansSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const root = mkdtempSync(join(tmpdir(), "vmh000-plans-fix-selftest-"));
 	try {
+		// W0.4: a plan that enters "pending" for the owner pushes "Touch ID needed: <verb> <role word>" once per plan id (priority 0),
+		// with no VM name, address or argument; plans approved by policy push nothing.
+		{
+			const sent: { prio: number; title: string; text: string }[] = [];
+			const { pp, w } = world(root, "w04", { deps: { push: async (prio: number, title: string, text: string) => { sent.push({ prio, title, text }); } } });
+			const p1 = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "w04-1" });
+			await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "w04-1" }); // the same call again: the same plan
+			check("W0.4 plans: a pending plan pushes once (priority 0) and asking again pushes nothing more", p1.status === "pending" && sent.length === 1 && sent[0].prio === 0 && sent[0].text === "Touch ID needed: start a VM", JSON.stringify(sent));
+			const p2 = await pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-w04", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "w04-2" });
+			check("W0.4 plans: a plan approved by policy (sandbox within quota) pushes nothing", p2.status === "approved" && sent.length === 1, `${p2.status} ${sent.length}`);
+			await pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "w04-3" }).catch(() => {});
+			await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "w04-4" });
+			const all = sent.map((x) => x.text).join("|");
+			check("W0.4 plans: the push text holds the verb and a role word only: no VM name, address or argument", /^Touch ID needed: reboot a VM$/.test(sent[sent.length - 1].text) && !/lab-|192\.0\.2|sbx|xo\b/.test(all), all);
+			const failing = world(root, "w04b", { deps: { push: async () => { throw new Error("push down"); } } });
+			const q = await status(() => failing.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "w04-5" }));
+			check("W0.4 plans: a failing push never stops the proposal", q === "ok", q);
+			void w;
+		}
 		// E018: the broker's name rule is the scripts' rule (new-vm.sh, sandbox-op.sh): 3-32 characters, a letter first,
 		// not ending in a dash. A wider rule let an approved build fail in the script after the owner's Touch ID.
 		{
@@ -348,7 +367,8 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 				firmware: { catalogue: () => cat, runningVersion: async () => "2.70" },
 				hardwareStatus: () => ({ running: true, enabled: true, last_complete_tick: new Date().toISOString(), findings: [], a1_open: false, a2_open: false }),
 				backups: async () => ({ jobs: [], recent_runs: [] }),
-				push: async (prio: number, title: string, text: string) => { sent.push({ prio, title, text }); },
+				// W0.4: the "Touch ID needed" push of the pending plan is not a job push: these checks are about the job's PUSH lines.
+				push: async (prio: number, title: string, text: string) => { if (title !== "Touch ID needed") sent.push({ prio, title, text }); },
 			};
 			const A = world(root, "fw-push", { deps });
 			const p = await A.pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "fwp-1" });

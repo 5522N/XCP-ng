@@ -507,6 +507,8 @@ export type GuardDeps = {
 	gwLogLimit?: { perSec: number; kinds: GwEvent["kind"][] };
 	logmd: (t: string) => Promise<void>;
 	notify: (title: string, text: string) => Promise<void>;
+	/** W0.4: the phone. Containment notices (a VM paused, or a pause that failed) go here at priority 1, outside the hourly limit. Optional: without it only the Mac is told. */
+	push?: (prio: 1, title: string, text: string, opts: { unlimited: true }) => Promise<void>;
 	now?: () => number;
 	/** Successful ticks a scope must have spent in observe before its act_from date may switch it to act.
 	 *  Default MIN_OBSERVE_TICKS (24 h of 30 s ticks); the self-test sets a small number. */
@@ -571,6 +573,11 @@ export function createGuard(d: GuardDeps) {
 		}
 	}
 	const minObserve = d.minObserveTicks ?? MIN_OBSERVE_TICKS;
+	/** A containment notice: the Mac as before, and the phone (priority 1, unlimited). A failing push never stops the guard. */
+	const notifyContain = async (title: string, text: string) => {
+		await d.notify(title, text);
+		try { await d.push?.(1, title, text, { unlimited: true }); } catch { /* the Mac notice was shown; the guard goes on */ }
+	};
 	const save = () => writeAtomic(stFile, JSON.stringify(st, null, 1));
 	// E027: an unreadable guard.json (half written by guard-ctl.sh, a typing mistake) no longer becomes the built-in
 	// defaults: the last good settings stay in force, nothing is written over the file, and the guard does not
@@ -915,13 +922,13 @@ export function createGuard(d: GuardDeps) {
 						if (r.ok) {
 							f.contained_at = iso; f.gw_cut = pauseCut();
 							await d.logmd(`GUARD CONTAINED** ${h.vm} (${h.rule}, finding \`${f.id}\`, attempt ${f.attempts}${raised}): ${h.evidence}.`);
-							await d.notify("vmh000 GUARD: VM paused", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
+							await notifyContain("vmh000 GUARD: VM paused", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
 						} else if (raised) {
 							await d.logmd(`GUARD CONTAINMENT FAILED** ${h.vm} (${h.rule}, finding \`${f.id}\`${raised}): ${h.evidence}. ${f.action}`);
-							await d.notify("vmh000 GUARD: pause FAILED, retrying", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
+							await notifyContain("vmh000 GUARD: pause FAILED, retrying", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
 						} else if (f.attempts === 5) {
 							await d.logmd(`GUARD COULD NOT CONTAIN** ${h.vm} (${h.rule}, \`${f.id}\`) after 5 attempts: ${f.action}. The owner must stop it by hand.`);
-							await d.notify("vmh000 GUARD FAILED", `could not pause ${h.vm} (${h.rule}); stop it by hand`);
+							await notifyContain("vmh000 GUARD FAILED", `could not pause ${h.vm} (${h.rule}); stop it by hand`);
 						}
 					}
 					continue;
@@ -937,7 +944,7 @@ export function createGuard(d: GuardDeps) {
 					f.action = r.ok ? "paused" : `pause FAILED (attempt 1, retried every 30 s): ${r.line.slice(0, 160)}`; if (r.ok) { f.contained_at = iso; f.gw_cut = pauseCut(); }
 					await d.logmd(r.ok ? `GUARD CONTAINED** ${h.vm} (${h.rule}, finding \`${f.id}\`): ${h.evidence}. Paused. Only the owner releases it (Touch ID, or scripts/vm-contain.sh release).`
 						: `GUARD CONTAINMENT FAILED** ${h.vm} (${h.rule}, finding \`${f.id}\`): ${h.evidence}. ${f.action}`);
-					await d.notify(r.ok ? "vmh000 GUARD: VM paused" : "vmh000 GUARD: pause FAILED, retrying", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
+					await notifyContain(r.ok ? "vmh000 GUARD: VM paused" : "vmh000 GUARD: pause FAILED, retrying", `${h.vm}: ${h.rule} ${h.evidence}`.slice(0, 240));
 				} else if (dec.mode === "observe") {
 					st.wouldAct[scope] = (st.wouldAct[scope] ?? 0) + 1;
 					f.action = "would pause (observe mode)";

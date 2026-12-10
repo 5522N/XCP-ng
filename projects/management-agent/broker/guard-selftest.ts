@@ -280,7 +280,7 @@ esac; }
 	const dir = mkdtempSync(join(tmpdir(), "vmh000-guard-selftest-"));
 	const UX = "aaaaaaaa-0000-0000-0000-0000000000a1", UL = "aaaaaaaa-0000-0000-0000-0000000000a3";
 	try {
-		let now = (T0 + 30) * 1000, gwText = "", contained: string[] = [], notes: string[] = [], busy = { all: false, vms: [] as string[] };
+		let now = (T0 + 30) * 1000, gwText = "", pushes: { prio: number; title: string; text: string; unlimited: boolean }[] = [], contained: string[] = [], notes: string[] = [], busy = { all: false, vms: [] as string[] };
 		let tx = 0, gwTags = "";
 		const deps = {
 			stateDir: dir, now: () => now,
@@ -291,6 +291,8 @@ esac; }
 			contain: async (vm: string) => { contained.push(vm); return { ok: true, line: `CONTAIN_OK pause ${vm}` }; },
 			busy: async () => busy,
 			logmd: async () => {}, notify: async (_t: string, x: string) => { notes.push(x); },
+			// W0.4: a containment also goes to the phone (priority 1, outside the hourly limit); the stub records it.
+			push: async (prio: number, title: string, text: string, o?: { unlimited?: boolean }) => { pushes.push({ prio, title, text, unlimited: o?.unlimited === true }); },
 		};
 		const cfg = (c: object) => writeFileSync(join(dir, "guard.json"), JSON.stringify({ ...DEFAULT_CONFIG, ...c }));
 		// F22: a guard only trusts a MAC once it has seen the network fully locked in an inventory read from before the
@@ -308,6 +310,7 @@ esac; }
 		cfg({ sandboxes: "act", others: "observe", act_from: {} });
 		g = await warm(createGuard(deps)); await g.tick();
 		check("guard loop: act mode pauses the probing sandbox at once", contained.length === 1 && contained[0] === "sbx-a" && (g.status().findings as any[]).some((f) => f.uuid === "u-a" && f.rule === "G1" && f.mode === "act" && f.contained_at));
+		check("W0.4 guard: a containment pushes once at priority 1, unlimited; observe mode and a repeat tick push nothing", pushes.length === 1 && pushes[0].prio === 1 && pushes[0].unlimited && /paused/.test(pushes[0].title), JSON.stringify(pushes));
 		await g.tick();
 		check("guard loop: the same finding is not contained twice", contained.length === 1);
 		// A failed containment is retried on the next cycles (the first live test failed once, 2026-11-30).

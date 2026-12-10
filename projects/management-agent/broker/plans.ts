@@ -728,6 +728,23 @@ export function createPlans(d: Deps) {
 		return { total, owner: mine, over };
 	}
 
+	/** W0.4: the phone learns that a plan waits for Touch ID. Text: the verb and a role word only (never a VM name, address or
+	 *  argument: the card in the console has those). Called once, when create() makes the plan: a repeat of the same key returns
+	 *  the stored plan earlier and never reaches it, and a plan sent back to the owner (backToOwner) does not push again. Not
+	 *  awaited and never throws: a failing push must not stop a proposal. */
+	const PENDING_WORDS: Record<string, string> = {
+		vm_contain: "contain a VM", vm_release: "release a VM", vm_start: "start a VM", vm_clean_shutdown: "shut down a VM", vm_clean_reboot: "reboot a VM",
+		snapshot_create: "snapshot a VM", patch_vm: "patch a VM", vm_build: "build a VM", vm_build_iso: "build a VM from an ISO", host_firmware: "flash the host firmware",
+		sandbox_create: "create a sandbox", sandbox_reset: "reset a sandbox", sandbox_destroy: "destroy a sandbox", sandbox_exec: "run a command in a sandbox",
+		vm_setup: "set up a VM", vm_exec: "run a command in a VM", vm_delegate: "open a window on a VM",
+	};
+	const pushPending = (p: Plan) => {
+		try {
+			if (!d.push) return;
+			void Promise.resolve(d.push(0, "Touch ID needed", `Touch ID needed: ${PENDING_WORDS[p.verb] ?? "approve a change"}`)).catch(() => {});
+		} catch { /* never stops the proposal */ }
+	};
+
 	async function create(body: any): Promise<Plan> {
 		const key = String(body?.key ?? "");
 		if (!/^[\w:.-]{1,120}$/.test(key)) throw bad("key is required (the caller's idempotency key)");
@@ -777,6 +794,7 @@ export function createPlans(d: Deps) {
 			return p;
 		}
 		save(p);
+		pushPending(p);
 		await d.logmd(`Agent proposed plan** \`${p.id}\`: ${summary}. Waiting for the owner's approval until ${p.expires.slice(0, 16).replace("T", " ")} UTC.`);
 		return p;
 	}

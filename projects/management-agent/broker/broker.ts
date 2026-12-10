@@ -1199,6 +1199,18 @@ async function notifyMac(title: string, text: string) {
 	const r = await run("/usr/bin/osascript", ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run", clip(title, 60) || "vmh000", clip(text, 240)], { timeoutMs: 10_000 });
 	return r.code === 0;
 }
+/** W0.4: an alert raised by the agent's duties through /v1/notify reaches the owner's phone as well as the Mac: the Mac
+ *  notification as before (title and text are plain text, passed to osascript as arguments, clipped), plus one Pushover push at
+ *  priority 0 through the shared sender (push.ts: scrubbed of site values, 200 characters, the hourly limit with merging). The
+ *  push is not awaited (the sender never throws; a slow Pushover must not hold the duty's request). */
+async function notifyAlert(rawTitle: unknown, rawText: unknown) {
+	const clip = (v: unknown, n: number) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, n);
+	const title = clip(rawTitle, 60) || "vmh000 agent", text = clip(rawText, 240);
+	if (!text) throw new VerbError(400, "text is required");
+	const ok = await notifyMac(title, text);
+	void pushSender().send(0, title, text).catch(() => {});
+	return { ok };
+}
 // ---------------------------------------------------------------------------------------------------
 // Autopilot (PHASE8.md 8b): routine fixes by policy, decided deterministically from the host's own state.
 // ---------------------------------------------------------------------------------------------------
@@ -1487,6 +1499,8 @@ function guardDeps() {
 		},
 		gwLogLimit: GW_LOG_LIMIT,
 		logmd, notify: async (t: string, x: string) => { await notifyMac(t, x); },
+		// W0.4: containment notices also go to the phone (priority 1, outside the hourly limit); the guard decides which.
+		push: async (prio: 1, title: string, text: string, opts: { unlimited: true }) => { await pushSender().send(prio, title, text, opts); },
 	};
 }
 // ---------------------------------------------------------------------------------------------------
@@ -1658,14 +1672,8 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	}],
 	[/^\/v1\/webauthn\/test-options$/, () => wa.assertionOptions("assert-test")],
 	[/^\/v1\/webauthn\/test$/, (b) => { const c = wa.verifyAssertion(b, "assert-test"); return { ok: true, fingerprint: c.fingerprint, label: c.label }; }],
-	// A macOS notification for the agent's standing duties (phase 4b). Title and text are plain text, passed
-	// to osascript as arguments (never spliced into the script), and clipped.
-	[/^\/v1\/notify$/, async (b) => {
-		const clip = (v: unknown, n: number) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, n);
-		const title = clip(b?.title, 60) || "vmh000 agent", text = clip(b?.text, 240);
-		if (!text) throw new VerbError(400, "text is required");
-		return { ok: await notifyMac(title, text) };
-	}],
+	// An alert from the agent's standing duties (phase 4b): a macOS notification AND (W0.4) a Pushover push, see notifyAlert().
+	[/^\/v1\/notify$/, (b) => notifyAlert(b?.title, b?.text)],
 	[/^\/v1\/plans$/, (b) => P().create(b)],
 	// Phase 11: a short-lived per-owner certificate for a harness's own key (sandboxAccess; no Touch ID, owner's D11-2).
 	[new RegExp(`^/v1/sandboxes/${VM_NAME}/access$`), (b, m) => sandboxAccess(vmNameParam(m[1]), b)],
@@ -3089,6 +3097,19 @@ async function selftest(): Promise<number> {
 			const crlf = parseJournal(sweepWire({ err: [rec(t, 3, "win:System/A/1", "m")] }).replace(/\n/g, "\r\n"));
 			check("winsweep: the same output with CR LF NOT turned into LF fails visibly (never 'ok, 0 lines')", crlf.status === "failed", crlf.status);
 		}
+		// W0.4: /v1/notify reaches the Pushover sender (priority 0, normal limit) as well as the Mac, through a stub sender: the
+		// self-test never reaches Pushover or the Keychain.
+		{
+			const sent: { prio: number; title: string; text: string }[] = [];
+			const keep = pushSenderOne;
+			pushSenderOne = { send: async (prio: number, title: string, text: string) => { sent.push({ prio, title, text }); return "sent"; }, flush: async () => {} } as any;
+			try {
+				const r: any = await notifyAlert("vmh000 backups", "the nightly backup failed");
+				check("W0.4 notify: a duty alert is pushed once at priority 0 with its title and text (the Mac notice stays)", sent.length === 1 && sent[0].prio === 0 && sent[0].title === "vmh000 backups" && sent[0].text === "the nightly backup failed" && typeof r.ok === "boolean", JSON.stringify(sent));
+				const e = await notifyAlert("t", "").then(() => "ok", (x: any) => String(x?.status));
+				check("W0.4 notify: an empty text is refused (400) and pushes nothing", e === "400" && sent.length === 1, e);
+			} finally { pushSenderOne = keep; }
+		}
 		await guardSelftest(check);
 		// Phase 12: the hardware monitor's parsers and rules (hw-rules.ts) on fixtures.
 		await hardwareSelftest(check);
@@ -3225,6 +3246,8 @@ if (process.argv.includes("--selftest")) {
 	// Re-read the Keychain hourly so a rotated credential is still scrubbed. Counts only are logged (never names or values);
 	// a failed listing or fewer items read than last time is logged as an error and notified once (E025), and the values
 	// already held stay in use either way.
+	// W0.4: queued pushes over the hourly limit are merged into one push when a slot opens or after 15 minutes: check each minute.
+	setInterval(() => { pushSenderOne?.flush().catch(() => {}); }, 60_000).unref();
 	let lastLoaded = k.loaded, refreshFailing = false;
 	setInterval(() => {
 		loadKnownSecrets().then((r) => {

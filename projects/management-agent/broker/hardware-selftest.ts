@@ -1397,6 +1397,42 @@ async function pushSelftest(check: (name: string, ok: boolean, detail?: string) 
 		e.tick(3_600_001);
 		check("push: normal sends work again after the hour", (await e.p.send(1, "T", "m")) === "sent");
 	}
+	// 3b. W0.4: over the hourly limit the text is queued, and ONE merged push "and N more: <first two>" follows at the next
+	// slot or 15 minutes after the first queued item (whichever is first), at most one per 15 minutes, never counted as
+	// more than one over the limit, never touching emergencies. The clock is injected: no real waiting.
+	{
+		const e = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER });
+		const rs: string[] = [];
+		for (let i = 0; i < 9; i++) rs.push(await e.p.send(0, "T", `alert number ${i}`));
+		const sentNow = e.calls.length;
+		check("merge: 9 normal pushes in an hour give 6 sent now and 3 queued ('limited', still shown on the Mac)", rs.slice(0, 6).every((x) => x === "sent") && rs.slice(6).every((x) => x === "limited") && sentNow === 6 && e.macs.length === 3, rs.join(","));
+	e.tick(14 * 60_000);
+	await e.p.flush();
+	check("merge: nothing merged before the 15 minutes are up", e.calls.length === 6);
+	e.tick(61_000); await e.p.flush();
+	const m = e.calls.length === 7 ? fields(e.calls[6].input) : {};
+	check("merge: after 15 minutes ONE push 'and 3 more: <first two>' (priority 0)", e.calls.length === 7 && m.priority === "0" && m.message === "and 3 more: alert number 6; alert number 7", JSON.stringify(m.message));
+	await e.p.flush(); e.tick(60_000); await e.p.flush();
+	check("merge: the queue is empty afterwards: no second merged push", e.calls.length === 7);
+	// one merged push per 15 minutes, and at most one over the six-an-hour limit
+	await e.p.send(0, "T", "late a"); await e.p.send(0, "T", "late b"); e.tick(16 * 60_000); await e.p.flush();
+	check("merge: a second merged push within the same hour would be a second push over the limit: it waits for a free slot", e.calls.length === 7);
+	e.tick(3_600_001); await e.p.flush();
+	check("merge: once the hour has passed the waiting items go out merged", e.calls.length === 8 && fields(e.calls[7].input).message === "and 2 more: late a; late b", JSON.stringify(e.calls.length));
+	// emergencies and unlimited sends are untouched and never queued
+	const e2 = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER });
+	for (let i = 0; i < 8; i++) await e2.p.send(0, "T", `n${i}`);
+	const r2 = await e2.p.send(2, "T", "urgent"), rU = await e2.p.send(1, "T", "contain", { unlimited: true });
+	e2.tick(16 * 60_000); await e2.p.flush();
+	const prios = e2.calls.map((c) => fields(c.input).priority);
+	check("merge: an emergency and an unlimited send go out at once and are not part of the merge", r2 === "sent" && rU === "sent" && prios.slice(6, 8).join() === "2,1" && fields(e2.calls[8].input).message === "and 2 more: n6; n7" && e2.calls.length === 9, prios.join());
+	// when the slot opens before the 15 minutes (the oldest push ages out), the merge goes then
+	const e3 = mkEnv({ PUSHOVER_APP_TOKEN: TOKEN, PUSHOVER_USER_KEY: USER });
+	for (let i = 0; i < 6; i++) { await e3.p.send(0, "T", `s${i}`); e3.tick(9 * 60_000); }
+	await e3.p.send(0, "T", "queued one"); // 54 minutes after the first
+	e3.tick(7 * 60_000); await e3.p.flush(); // the first push is now over an hour old: a slot is free
+	check("merge: a free slot sends the merge at once, not after 15 minutes", e3.calls.length === 7 && fields(e3.calls[6].input).message === "and 1 more: queued one", JSON.stringify(e3.calls.length));
+	}
 	// 4. missing items, HTTP and curl failures: Mac fallback, LOG once an hour
 	{
 		const e = mkEnv({ PUSHOVER_USER_KEY: USER });
