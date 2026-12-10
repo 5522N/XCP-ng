@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AssistantMessageEventStream, type ProviderStreams } from "@earendil-works/pi-ai";
-import { SUMMARISER_PROMPT_START, classForConversation, createScheduler, isSummariserRequest, setSharedScheduler, type CallClass } from "../src/scheduler.ts";
+import { SUMMARISER_PROMPT_START, UNKNOWN_SESSION_MS, classForConversation, createConversationClassifier, createScheduler, isSummariserRequest, setSharedScheduler, type CallClass } from "../src/scheduler.ts";
 import { clefAsk, ollamaJudge } from "../src/logsweep.ts";
 
 let fails = 0;
@@ -316,6 +316,72 @@ check("summariser: an ordinary request is not", !isSummariserRequest({ messages:
 	check("retry: a generation after a failed summary of the same session is not a retry, and is owner", sch.records()[1]?.retry === false && sch.records()[1]?.cls === "owner" && sch.records()[0]?.cls === "background", JSON.stringify(sch.records()));
 }
 check("summariser: the prompt without cacheRetention none is not", !isSummariserRequest(summ as any, {} as any));
+
+// --- the conversation classifier main.ts uses (session id → conversation → name → class; summaries by LiveDoc) ----------
+{
+	const names: Record<string, number> = { triage: 5, "incident-7": 7, "claude-code": 9 };
+	const sessions: Record<number, string> = { 1: "s-root", 5: "s-tri", 7: "s-inc", 9: "s-cc" };
+	const compactions: Record<number, { trigger?: string; blocking?: boolean }[]> = {};
+	let reads = 0;
+	const cls = createConversationClassifier({
+		rootId: () => 1, names: async () => names, now,
+		sessionOf: async (id) => { reads++; return sessions[id]; },
+		compactionsOf: async (id) => compactions[id],
+	});
+	const plain = { messages: [{ role: "system", content: "You are the agent" }] };
+	const ask = (sid: string | undefined, ctx: any = plain, o: any = {}) => cls({ ...(sid === undefined ? {} : { sessionId: sid }), ...o } as any, ctx);
+	check("classifier: triage conversation → triage (map filled on the first miss)", (await ask("s-tri")) === "triage" && reads === 4, String(reads));
+	check("classifier: incident-* → triage, claude-code and the root (ops) → owner, from the filled map without re-reading", (await ask("s-inc")) === "triage" && (await ask("s-cc")) === "owner" && (await ask("s-root")) === "owner" && reads === 4, String(reads));
+	check("classifier: no session id → owner", (await ask(undefined)) === "owner");
+	check("classifier: an unknown session → owner after one scan", (await ask("s-new")) === "owner" && reads === 8, String(reads));
+	check("classifier: the unknown session is not rescanned within a minute", (await ask("s-new")) === "owner" && reads === 8, String(reads));
+	// a conversation created after the scan: found once the minute is over (for a new id at once)
+	names["incident-8"] = 8; sessions[8] = "s-inc8";
+	check("classifier: a new session id triggers a fresh scan and is found", (await ask("s-inc8")) === "triage" && reads === 13, String(reads));
+	clock += UNKNOWN_SESSION_MS + 1;
+	sessions[10] = "s-new"; names["late"] = 10;
+	check("classifier: after a minute the unknown session is looked up again", (await ask("s-new")) === "owner" && reads > 13);
+	const sum = summ;
+	compactions[9] = [{ trigger: "threshold", blocking: false }];
+	check("classifier: a summary with only a non-blocking threshold compaction listed → background", (await ask("s-cc", sum, { cacheRetention: "none" })) === "background");
+	compactions[9] = [{ trigger: "threshold", blocking: false }, { trigger: "threshold", blocking: true }];
+	check("classifier: a summary while a blocking compaction is listed → the conversation's class (owner)", (await ask("s-cc", sum, { cacheRetention: "none" })) === "owner");
+	compactions[5] = [{ trigger: "threshold", blocking: true }];
+	check("classifier: a blocking summary of the triage conversation → triage", (await ask("s-tri", sum, { cacheRetention: "none" })) === "triage");
+	compactions[9] = [{ trigger: "manual", blocking: false }];
+	check("classifier: a manual compaction's summary → the conversation's class", (await ask("s-cc", sum, { cacheRetention: "none" })) === "owner");
+	compactions[9] = [];
+	check("classifier: a summary with no compaction listed → the conversation's class", (await ask("s-cc", sum, { cacheRetention: "none" })) === "owner");
+	const broken = createConversationClassifier({ rootId: () => 1, names: async () => { throw new Error("store"); }, sessionOf: async () => undefined, compactionsOf: async () => undefined, now });
+	check("classifier: a reader that throws → owner", (await broken({ sessionId: "x" } as any, plain)) === "owner");
+	const odd = createConversationClassifier({ rootId: () => 1, names: async () => ({ bad: -3, worse: 1.5, triage: 2 } as any), sessionOf: async (id) => { if (!Number.isSafeInteger(id) || id < 1) throw new Error("unchecked id reached the store"); return id === 2 ? "s2" : undefined; }, compactionsOf: async () => undefined, now });
+	check("classifier: ids that are not positive integers never reach the store", (await odd({ sessionId: "s2" } as any, plain)) === "triage");
+}
+
+// --- an aborted call does not arm the retry window -------------------------------------------------------------------------
+{
+	const f = fakeModel();
+	const sch = createScheduler({ now, callsLog: join(dir, "f9.jsonl") });
+	const w = sch.wrapStreams(f.api, () => "owner");
+	const ac = new AbortController();
+	const a = w.streamSimple(model, { messages: [] } as any, { sessionId: "conv-d", signal: ac.signal } as any).result();
+	await settle();
+	ac.abort();
+	f.started[0].fail(); await a;
+	clock += 1000;
+	const b = w.streamSimple(model, { messages: [] } as any, { sessionId: "conv-d" } as any).result();
+	await settle(); f.started[1].finish(); await b; await settle();
+	check("abort: a new question right after a cancelled one is not a retry (counted as a new call)", sch.records()[1]?.retry === false && sch.stats(0).n.owner === 2, JSON.stringify(sch.records()));
+}
+
+// --- wiring in main.ts (another branch edits main.ts: this guards the merge) -----------------------------------------------
+{
+	const main = readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("wiring: main.ts wraps the OpenAI-completions API with the scheduler and the conversation classifier", main.includes("api: scheduler.wrapStreams(openAICompletionsApi(), classOfCall)") && main.includes("createConversationClassifier({"));
+	check("wiring: main.ts shares the scheduler with the log sweep", main.includes("setSharedScheduler(scheduler)"));
+	const sweep = readFileSync(new URL("../src/logsweep.ts", import.meta.url), "utf8");
+	check("wiring: logsweep.ts has no model fetch outside runBackground (3 calls, 3 wrappers)", (sweep.match(/await runBackground\(/g) ?? []).length === 3 && (sweep.match(/await f\(`/g) ?? []).length === 3);
+}
 
 // --- the log sweep's direct calls (judge, clef, unload) wait for the slot as background work ------------------------------
 {

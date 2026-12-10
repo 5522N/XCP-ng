@@ -92,6 +92,68 @@ export function isSummariserRequest(context: { messages?: unknown[] } | undefine
 	return text.startsWith(SUMMARISER_PROMPT_START);
 }
 
+/** What the conversation classifier reads from the agent's store (main.ts gives closures over the Harness). */
+export type ClassifierReaders = {
+	/** The root conversation's id (its name is "ops"). */ rootId: () => number;
+	/** The names document: conversation name → id. */ names: () => Promise<Record<string, number>>;
+	/** pi-durable's provider session id of a conversation (ProviderDoc), undefined when it has none yet. */ sessionOf: (id: number) => Promise<string | undefined>;
+	/** The compactions listed in a conversation's LiveDoc (each with trigger and blocking). */ compactionsOf: (id: number) => Promise<{ trigger?: string; blocking?: boolean }[] | undefined>;
+	/** Clock in epoch ms. */ now?: () => number;
+};
+/** How long a session id that matched no conversation is not looked up again. */
+export const UNKNOWN_SESSION_MS = 60_000;
+
+/** The ClassOf for the agent's conversations.
+ *  pi-durable sends options.sessionId = the conversation's provider session id (a uuid kept in ProviderDoc, NOT the
+ *  conversation id). It is mapped to the conversation by reading ProviderDoc of the root and every named conversation on a
+ *  miss (ids checked as safe positive integers first: an unchecked id must never reach a Harness call); a session still
+ *  unknown after that is not looked up again for UNKNOWN_SESSION_MS. The conversation's NAME gives the class
+ *  (classForConversation). A compaction summary is background only when every compaction listed for the conversation is
+ *  a non-blocking threshold one (pi-durable's conversation-owned compaction, which nobody waits for); a BLOCKING one (the
+ *  generation waits on it) or a manual one takes the conversation's class, or an owner question could wait behind every
+ *  queued triage call. Anything unknown, or a reader that throws: owner. */
+export function createConversationClassifier(r: ClassifierReaders): ClassOf {
+	const now = r.now ?? (() => Date.now());
+	const sessionConversation = new Map<string, number>();
+	const unknownUntil = new Map<string, number>();
+	const okId = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1;
+	async function conversationOf(sid: string): Promise<number | undefined> {
+		const hit = sessionConversation.get(sid);
+		if (hit !== undefined) return hit;
+		if ((unknownUntil.get(sid) ?? 0) > now()) return undefined;
+		const map = await r.names();
+		const ids = [Number(r.rootId()), ...Object.keys(map).filter((k) => Object.hasOwn(map, k)).map((k) => Number(map[k]))];
+		for (const id of ids) {
+			if (!okId(id)) continue;
+			const s = await r.sessionOf(id);
+			if (typeof s === "string") sessionConversation.set(s, id);
+		}
+		const found = sessionConversation.get(sid);
+		if (found === undefined) {
+			unknownUntil.set(sid, now() + UNKNOWN_SESSION_MS);
+			if (unknownUntil.size > 1000) unknownUntil.clear(); // bounded: a stream of new unknown ids cannot grow it without limit
+		}
+		return found;
+	}
+	return async (options, context) => {
+		try {
+			const sid = typeof options?.sessionId === "string" ? options.sessionId : undefined;
+			if (sid === undefined) return "owner";
+			const id = await conversationOf(sid);
+			if (id === undefined) return "owner";
+			let name: string | undefined;
+			if (id === Number(r.rootId())) name = "ops";
+			else { const map = await r.names(); name = Object.keys(map).find((k) => Object.hasOwn(map, k) && Number(map[k]) === id); }
+			const own = classForConversation(name);
+			if (isSummariserRequest(context, options as any)) {
+				const listed = (await r.compactionsOf(id)) ?? [];
+				if (listed.length > 0 && listed.every((c) => c?.blocking === false && c?.trigger !== "manual")) return "background";
+			}
+			return own;
+		} catch { return "owner"; }
+	};
+}
+
 /** Nearest-rank percentile of a list of numbers (0 for an empty list). */
 function pct(xs: number[], p: number): number {
 	if (!xs.length) return 0;
@@ -204,7 +266,8 @@ export function createScheduler(opts: SchedulerOptions = {}): Scheduler {
 					done = true;
 					release();
 					const end = now();
-					if (!ok && key !== undefined) lastError.set(key, { at: end, cls });
+					// An abort (owner cancelled, or the agent stopping) is not retried by pi-durable: it does not arm the retry window.
+					if (!ok && key !== undefined && final?.stopReason !== "aborted" && !options?.signal?.aborted) lastError.set(key, { at: end, cls });
 					const u: any = final?.usage ?? {};
 					record({ at: arrived, cls, waitMs: granted - arrived, runMs: end - granted,
 						input: Number(u.input) || 0, cacheRead: Number(u.cacheRead) || 0, output: Number(u.output) || 0, ok, retry });
