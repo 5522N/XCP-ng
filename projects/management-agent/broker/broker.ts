@@ -845,14 +845,15 @@ export function sweepSourceFrom(vm: string, user: string, r: { code: number; out
 	if (r.incomplete)
 		return { vm, user, status: "incomplete", incomplete: r.incomplete,
 			detail: `read cut off by the ${r.incomplete}${p.unfinished.length ? `; band(s) not read to the end: ${p.unfinished.join(", ")}` : ""}`,
-			lines: sweepRedactKeys(dropGuardLines(vm, p.lines)), bad: p.bad, truncated: true, cut: [...new Set([...p.cut, ...p.unfinished])] };
+			lines: sweepRedactKeys(dropGuardLines(vm, p.lines)), bad: p.bad, truncated: true, cut: [...new Set([...p.cut, ...p.unfinished])], accepted: p.accepted };
 	// Every field written out (H23, logs E017): the parser's status ("failed" when journalctl failed or the script's
 	// status line is missing) and its detail must reach the agent. They used to win only because `...p` came after a
 	// default `status: "ok"`; a reordering would have reported an unreadable journal as swept and clean.
 	// F3: a key logged one line per record is redacted across this guest's lines (sweepRedactKeys), before the reply.
 	// F26: `cut` names the priority bands whose read was capped (or did not finish): the agent reports each in every sweep.
+	// accepted (roadmap 0.5): agent-gw's jump logins, numbers only (pid, time), for the agent's sshd pairing rule.
 	return { vm, user, status: p.status, ...(p.detail ? { detail: p.detail } : {}), lines: sweepRedactKeys(dropGuardLines(vm, p.lines)), bad: p.bad,
-		truncated: p.truncated, cut: [...new Set([...p.cut, ...p.unfinished])] };
+		truncated: p.truncated, cut: [...new Set([...p.cut, ...p.unfinished])], accepted: p.accepted };
 }
 /** One guest's sweep: read it, then judge the read (sweepSourceFrom). Any error in either (H22, logs F04: a parser
  *  error; broker REVIEW2 N1: scrub() overflowing V8's regexp stack on a multi-megabyte secret-named JSON value in a
