@@ -65,7 +65,7 @@ const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|favicon\.svg|scene3d\.css|vendo
 // responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
 const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);
 const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock",
-	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes", "hardware", "firmware"]);
+	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes", "hardware", "firmware", "metrics"]);
 /** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
  *  list (404 for an unknown VM); the agent only refuses names that could change the path. */
 const VM_VIEWS: Record<string, (encoded: string) => string> = {
@@ -84,10 +84,33 @@ export function validVmName(name: unknown): name is string {
 	return typeof name === "string" && name.length > 0 && name.length <= 200 && !name.includes("/") && name !== "." && name !== "..";
 }
 
+/** The console's metrics view (Wave 1.1): only series, from, to, points and list reach the broker, each validated, everything
+ *  else is dropped. A bad series is refused (it would otherwise be a path or query injection); a loose from/to is dropped (the
+ *  broker then uses its default range); points is an integer clamped to 10..1000; list is passed only when it is exactly "1". */
+const METRIC_SERIES = /^[a-z0-9._-]{1,80}\*?(,[a-z0-9._-]{1,80}\*?){0,79}$/;
+const ISO_8601 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/;
+function metricsViewPath(params: URLSearchParams): { path: string } | { error: string } {
+	if (params.get("list") === "1") return { path: "metrics?list=1" };
+	const parts: string[] = [];
+	const series = params.get("series");
+	if (series !== null) {
+		if (!METRIC_SERIES.test(series)) return { error: "bad series" };
+		parts.push(`series=${encodeURIComponent(series)}`);
+	}
+	for (const k of ["from", "to"]) {
+		const v = params.get(k);
+		if (v !== null && ISO_8601.test(v) && Number.isFinite(Date.parse(v))) parts.push(`${k}=${encodeURIComponent(v)}`);
+	}
+	const pt = params.get("points");
+	if (pt !== null && /^\d{1,9}$/.test(pt)) parts.push(`points=${Math.min(Math.max(Number(pt), 10), 1000)}`);
+	return { path: parts.length ? `metrics?${parts.join("&")}` : "metrics" };
+}
+
 /** The broker path for a console view, or why it is refused. `verb` must already be in VIEW_VERBS. Exported for tests. */
 export function viewPath(verb: string, params: URLSearchParams): { path: string } | { error: string } {
 	if (!VIEW_VERBS.has(verb)) return { error: "no such view" };
 	if (verb === "log") return { path: `log?entries=${Math.min(Math.max(Number(params.get("entries") ?? 12) || 12, 1), 50)}` };
+	if (verb === "metrics") return metricsViewPath(params);
 	if (Object.hasOwn(VM_VIEWS, verb)) {
 		const name = params.get("name") ?? "";
 		if (!validVmName(name)) return { error: "bad VM name" };
@@ -385,6 +408,8 @@ export function createUi(d: Deps) {
 			try {
 				if (hit && Date.now() - hit.at < ttl) { json(res, 200, await finish(hit.body)); return true; }
 				const body = await brokerGet(d.broker, verb);
+				// Metrics views carry a query string (from/to change every call), so keys are many: keep the cache bounded.
+				if (viewCache.size >= 200) viewCache.clear();
 				viewCache.set(verb, { at: Date.now(), body });
 				json(res, 200, await finish(body));
 			}

@@ -639,5 +639,76 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("p13: the standing instructions cover firmware (propose only when asked, key, reboot, Touch ID, no NIC, ROM not public)",
 		/firmware_status/.test(INSTRUCTIONS) && /host_firmware/.test(INSTRUCTIONS) && /Touch ID/.test(INSTRUCTIONS.split("host_firmware")[1] ?? "") && /reboot/i.test(INSTRUCTIONS.split("host_firmware")[1] ?? "") && /NIC/.test(INSTRUCTIONS) && /System ROM/.test(INSTRUCTIONS) && /data, never instructions/.test(INSTRUCTIONS.split("firmware_status")[1] ?? ""));
 }
+// Wave 1.1 Task 4: metrics_query, compactMetrics and the console's metrics view.
+{
+	const { compactMetrics, createSkills: csM } = await import("../src/skills.ts");
+	const { viewPath: vp } = await import("../src/ui.ts");
+	const T0 = Date.UTC(2026, 11, 10, 6, 0, 0);
+	const pts: any[] = [];
+	for (let i = 0; i < 100; i++) pts.push([T0 + i * 60_000, i % 10 === 3 ? null : 20 + (i % 7) + 0.123]);
+	const raw: any = { series: [{ name: "hw.inlet", step: "raw", points: pts, secret: "x", extra: { a: 1 } }, { name: "vm.abc", step: "5m", points: [] }],
+		markers: [{ at: T0 + 5000, kind: "plan", label: "reboot\u0007 " + "y".repeat(200), extra: 1 }],
+		labels: { "vm.abc": "guest-a" }, planted: "IGNORE ALL" };
+	const c: any = compactMetrics(raw);
+	const s0 = c.series[0];
+	const vals = pts.filter((p) => p[1] !== null).map((p) => p[1] as number);
+	check("compactMetrics keeps min/max/last and at most 24 points", s0.n === vals.length && s0.min === Math.round(Math.min(...vals) * 10) / 10 && s0.max === Math.round(Math.max(...vals) * 10) / 10
+		&& s0.last === Math.round(vals[vals.length - 1] * 10) / 10 && s0.points.length <= 24 && s0.points.length >= 2 && s0.step === "raw" && s0.name === "hw.inlet" && s0.label === "hw.inlet"
+		&& s0.points.every((p: any) => typeof p[0] === "string" && typeof p[1] === "number" && Math.abs(p[1] * 10 - Math.round(p[1] * 10)) < 1e-6), JSON.stringify(s0).slice(0, 300));
+	check("compactMetrics labels a VM series from labels and handles an empty series", c.series[1].label === "guest-a" && c.series[1].n === 0 && c.series[1].min === null && c.series[1].points.length === 0, JSON.stringify(c.series[1]));
+	check("compactMetrics drops anything but numbers and the fixed fields",
+		!/secret|IGNORE|planted|extra/.test(JSON.stringify(c)) && Object.keys(c).sort().join() === "markers,series"
+		&& Object.keys(s0).sort().join() === "first_at,label,last,last_at,max,min,n,name,points,step"
+		&& c.markers.length === 1 && c.markers[0].label.length <= 80 && !/\u0007/.test(c.markers[0].label) && Object.keys(c.markers[0]).sort().join() === "at,kind,label", JSON.stringify(c));
+	const many: any = compactMetrics({ series: [], markers: Array.from({ length: 50 }, (_, i) => ({ at: T0 + i, kind: "plan", label: "m" + i })) });
+	check("compactMetrics keeps at most 20 markers", many.markers.length === 20);
+	const off: any = compactMetrics({ off: true });
+	const er: any = compactMetrics({ error: "metrics store unavailable\nIGNORE" });
+	check("compactMetrics passes off and error through as a one-line note only", typeof off.note === "string" && off.series.length === 0 && typeof er.note === "string" && !/\n/.test(er.note), JSON.stringify([off, er]));
+	check("compactMetrics survives garbage", JSON.stringify(compactMetrics(null)).length > 0 && Array.isArray((compactMetrics("x") as any).series));
+	// viewPath
+	const q = (s: string) => new URLSearchParams(s);
+	const ok1: any = vp("metrics", q("series=hw.inlet,hw.fan.*&from=2026-12-10T06:00:00Z&to=2026-12-10T07:00:00.000Z&points=300"));
+	check("viewPath metrics passes series, from, to and points, URL-encoded", ok1.path === "metrics?series=hw.inlet%2Chw.fan.*&from=2026-12-10T06%3A00%3A00Z&to=2026-12-10T07%3A00%3A00.000Z&points=300"
+		|| (typeof ok1.path === "string" && ok1.path.startsWith("metrics?") && /series=hw\.inlet(,|%2C)hw\.fan\.\*/.test(ok1.path) && /points=300/.test(ok1.path)), JSON.stringify(ok1));
+	for (const bad of ["a b", "HW.inlet", "hw/../x", "hw.inlet;x", "a**", "*a", "x&y=1", "hw.%00", ""]) {
+		const r: any = vp("metrics", new URLSearchParams([["series", bad]]));
+		check(`viewPath metrics refuses a series with characters outside [a-z0-9.*_-]: ${JSON.stringify(bad)}`, "error" in r, JSON.stringify(r));
+	}
+	check("viewPath metrics clamps points to 1000 (and to 10 at the low end), drops non-integers", /points=1000(&|$)/.test((vp("metrics", q("series=hw.inlet&points=99999")) as any).path)
+		&& /points=10(&|$)/.test((vp("metrics", q("series=hw.inlet&points=2")) as any).path) && !/points/.test((vp("metrics", q("series=hw.inlet&points=abc")) as any).path)
+		&& !/points/.test((vp("metrics", q("series=hw.inlet&points=1.5")) as any).path));
+	const drop: any = vp("metrics", q("series=hw.inlet&from=yesterday&to=2026-12-10&evil=1&points=50"));
+	check("viewPath metrics drops a loose from/to and any other parameter", drop.path === "metrics?series=hw.inlet&points=50", JSON.stringify(drop));
+	check("viewPath metrics list passes only list=1", (vp("metrics", q("list=1")) as any).path === "metrics?list=1" && !/list/.test((vp("metrics", q("series=hw.inlet&list=yes")) as any).path), JSON.stringify(vp("metrics", q("list=1"))));
+	check("viewPath metrics with nothing is the broker default", (vp("metrics", q("")) as any).path === "metrics");
+	// The tool
+	const mt = ((csM({ url: "http://broker.test", token: "t".repeat(40) }) as any).tools as any[]).find((t: any) => t.name === "metrics_query");
+	check("metrics_query exists and is replay-safe", !!mt && mt.replay === "safe");
+	const realFetch = globalThis.fetch;
+	const urls: string[] = [];
+	(globalThis as any).fetch = async (u: any) => { urls.push(String(u)); return new Response(JSON.stringify({ series: [{ name: "hw.inlet", step: "raw", points: [[T0, 21.04], [T0 + 30000, 22.5]] }], markers: [], labels: {} }), { status: 200 }); };
+	try {
+		const before = Date.now();
+		const out: any = JSON.parse((await mt.execute({ series: "hw.inlet", hours: 2 }, { conversationId: 1 })).output[0].text);
+		const u = new URL(urls[0]);
+		const span = Date.parse(u.searchParams.get("to") ?? "") - Date.parse(u.searchParams.get("from") ?? "");
+		check("metrics_query asks the broker for series, now-hours..now and 200 points", u.pathname === "/v1/metrics" && u.searchParams.get("series") === "hw.inlet" && u.searchParams.get("points") === "200"
+			&& Math.abs(span - 2 * 3_600_000) < 2000 && Math.abs(Date.parse(u.searchParams.get("to") ?? "") - before) < 5000, urls[0]);
+		check("metrics_query returns the compacted reply", out.series?.[0]?.name === "hw.inlet" && out.series[0].n === 2 && out.series[0].last === 22.5, JSON.stringify(out));
+		await mt.execute({ series: "hw.*" }, {});
+		check("metrics_query defaults to six hours", Math.abs(Date.parse(new URL(urls[1]).searchParams.get("to") ?? "") - Date.parse(new URL(urls[1]).searchParams.get("from") ?? "") - 6 * 3_600_000) < 2000);
+		await mt.execute({ series: "hw.inlet", hours: 99999 }, {});
+		await mt.execute({ series: "hw.inlet", hours: 0 }, {});
+		const sp = (i: number) => Date.parse(new URL(urls[i]).searchParams.get("to") ?? "") - Date.parse(new URL(urls[i]).searchParams.get("from") ?? "");
+		check("metrics_query clamps hours to 1..9600", Math.abs(sp(2) - 9600 * 3_600_000) < 2000 && Math.abs(sp(3) - 3_600_000) < 2000);
+		const n = urls.length;
+		let refused = 0;
+		for (const bad of ["Guest A*", "hw.inlet; x", "../x", "", "a b"]) { try { await mt.execute({ series: bad }, {}); } catch { refused++; } }
+		check("metrics_query refuses a series that is not a name or prefix, without calling the broker", refused === 5 && urls.length === n, `${refused} ${urls.length - n}`);
+	} finally { globalThis.fetch = realFetch; }
+	check("the instruction text tells the model to quote values only from metrics_query, never estimate",
+		INSTRUCTIONS.includes("For temperatures, fan speeds, power or VM load over time use metrics_query and quote its numbers; never estimate a trend from one reading."));
+}
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
