@@ -395,5 +395,43 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const off = await step(null, body({ enabled: false }));
 	check("stall: a monitor switched off (enabled false) is not 'stalled'", off.ok && off.events.length === 0, JSON.stringify(off.events));
 }
+// Phase 13 (Task 5): the firmware duty reads GET /v1/firmware (the broker checks HPE's pages itself, daily). Quiet: Watch-feed
+// info only, never an alert (an update being available is not a fault). One info per updatable component and published version,
+// a "recovered" when it is current again, and one info a day while the System ROM has no public package.
+{
+	const fw = DUTIES.firmware;
+	let clock = Date.parse("2026-12-10T06:00:00Z");
+	const dd: any = { ...deps, now: () => clock };
+	const comp = (component: string, state: string, extra: any = {}) => ({ component, running: "1.0", published: "2.0", catalogue_key: state === "update-catalogued" ? `${component}-2.0` : null, state, ...extra });
+	const body = (components: any[]) => ({ firmware: { latest: { at: "2026-12-10T05:00:00Z", components }, schedule: {} } });
+	check("p13: the firmware duty exists, runs every 6 h and is quiet", !!fw && fw.title === "firmware" && fw.every === 6 * 3_600_000 && fw.quiet === true);
+	replies = body([comp("ilo4", "update-catalogued"), comp("h240", "update-not-catalogued"), comp("system-rom", "current")]);
+	const f1 = await fw.check(null, dd);
+	check("p13: one info per updatable component (catalogued or not), none for current", f1.events.length === 2 && f1.events.every((e: any) => e.level === "info") && /ilo4/.test(f1.events[0].text) && /h240/.test(f1.events[1].text) && f1.ok, JSON.stringify(f1.events));
+	const f2 = await fw.check(deepFreeze(structuredClone(f1.state)), dd);
+	check("p13: the same updates on the next run repeat nothing", f2.events.length === 0, JSON.stringify(f2.events));
+	replies = body([comp("ilo4", "current"), comp("h240", "update-not-catalogued"), comp("system-rom", "current")]);
+	const f3 = await fw.check(deepFreeze(structuredClone(f2.state)), dd);
+	check("p13: a component that is current again gives one 'recovered'", f3.events.length === 1 && f3.events[0].level === "recovered" && /ilo4/.test(f3.events[0].text), JSON.stringify(f3.events));
+	replies = body([comp("ilo4", "current"), comp("h240", "update-not-catalogued", { published: "3.0" }), comp("system-rom", "current")]);
+	const f3b = await fw.check(deepFreeze(structuredClone(f3.state)), dd);
+	check("p13: a newer published version of a still-behind component is reported again", f3b.events.length === 1 && f3b.events[0].level === "info" && /3\.0/.test(f3b.events[0].text), JSON.stringify(f3b.events));
+	replies = body([comp("ilo4", "current"), comp("h240", "current"), comp("system-rom", "current")]);
+	const none = await fw.check(null, dd);
+	check("p13: all current gives no events and ok", none.events.length === 0 && none.ok, JSON.stringify(none.events));
+	replies = body([comp("ilo4", "current"), comp("h240", "current"), comp("system-rom", "not-published", { published: null })]);
+	const r1 = await fw.check(null, dd);
+	clock += 6 * 3_600_000;
+	const r2 = await fw.check(deepFreeze(structuredClone(r1.state)), dd);
+	clock += 20 * 3_600_000;
+	const r3 = await fw.check(deepFreeze(structuredClone(r2.state)), dd);
+	check("p13: a not-published System ROM gives one info a day (not each run)", r1.events.length === 1 && r1.events[0].level === "info" && /System ROM/.test(r1.events[0].text) && r2.events.length === 0 && r3.events.length === 1, JSON.stringify([r1.events, r2.events, r3.events]));
+	replies = { firmware: { latest: null, schedule: {} } };
+	const nd = await fw.check(deepFreeze(structuredClone(f1.state)), dd);
+	check("p13: no check yet (latest null) judges nothing and carries the state forward", nd.events.length === 0 && JSON.stringify(nd.state.updates) === JSON.stringify(f1.state.updates), JSON.stringify(nd));
+	replies = body([comp("ilo4", "update-catalogued", { running: "x\ny".repeat(200), catalogue_key: "k".repeat(300) })]);
+	const long = await fw.check(null, dd);
+	check("p13: versions and keys are clipped (data from outside)", long.events.every((e: any) => e.text.length < 260 && !/\n/.test(e.text)), JSON.stringify(long.events).slice(0, 200));
+}
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

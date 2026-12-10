@@ -197,6 +197,11 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				memory_gib: int({ minimum: 1, maximum: 32 }),
 				disk_gib: int({ minimum: 10, maximum: 200 }),
 			})),
+		// Phase 13: one firmware component of the host, by catalogue KEY only (firmware_catalogue lists the keys). No URL, file, hash
+		// or version can be given: the broker takes everything else from the reviewed catalogue. Always the owner's Touch ID; the
+		// approval starts the job at once, and a host-reboot entry takes every guest down for about 25 minutes.
+		change("host_firmware", "Update ONE firmware component of the host (iLO 4, the H240 controller or the System ROM) to a reviewed catalogue entry (firmware_catalogue lists the keys, components, versions and whether the host reboots). Only when the owner asked for this update. The broker refuses if the running version is not older, another job holds the lock, the hardware monitor has an open episode, or (host reboot entries) there are open alerts, a stale backup or paused VMs. Approval starts the job at once; an entry with reboot: host shuts every guest down for about 25 minutes. The NIC is never updated.",
+			obj({ key: str({ description: "a catalogue key exactly as firmware_catalogue shows it, e.g. ilo4-2.80 (lower-case letters, digits, dots and dashes)", minLength: 2, maxLength: 41 }) })),
 		// Sandboxes (phase 7): VMs for AI agents and AI development, each owner on its own private network agents-<owner>.
 		// The owner is ALWAYS this conversation's name (set in code, not by the model): per-owner isolation, PHASE7.md.
 		change("sandbox_create", "Create a sandbox VM for THIS conversation's owner (the conversation's name), on that owner's own private network (internet only to the allow-list; no LAN, no other owner's sandboxes), with a 'clean' snapshot to reset to. Takes 2-5 minutes.",

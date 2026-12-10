@@ -64,7 +64,7 @@ const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|favicon\.svg|scene3d\.css|vendo
 // responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
 const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);
 const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock",
-	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes", "hardware"]);
+	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes", "hardware", "firmware"]);
 /** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
  *  list (404 for an unknown VM); the agent only refuses names that could change the path. */
 const VM_VIEWS: Record<string, (encoded: string) => string> = {

@@ -514,6 +514,40 @@ export const DUTIES: Record<string, Duty> = {
 				state: { alerts: standing, watch: watch.map((w) => w.key), seen: keepSeen, broken, breaker }, events };
 		},
 	},
+	firmware: {
+		// Phase 13: the broker compares the running iLO 4, H240 and System ROM versions with HPE's published ones every 24 h itself;
+		// this duty only READS GET /v1/firmware (never ?refresh=1) and copies the result into the Watch feed. Quiet and info only: an
+		// update being available is not a fault, so it never raises an alert (and starts no triage), and the agent never proposes
+		// an update by itself (the owner asks; host_firmware always waits for the owner's Touch ID). One info per updatable
+		// component and published version (update-catalogued or update-not-catalogued), a "recovered" when the component is current
+		// again; a System ROM with no public package (not-published) is mentioned once a day (UTC), as the owner has to supply one.
+		// No check yet (latest null): nothing is judged and the previous state is carried forward. Versions are data from HPE's pages
+		// and are clipped here and pass feedText in the runner.
+		title: "firmware", every: 6 * HOUR, quiet: true,
+		async check(prev, d) {
+			const f: any = await brokerGet(d.broker, "firmware");
+			const comps: any[] | undefined = f?.latest && Array.isArray(f.latest.components) ? f.latest.components : undefined;
+			const prevUpdates: string[] = prev?.updates ?? [];
+			if (!comps) return { ok: true, summary: "no firmware check has completed yet", state: { updates: prevUpdates, rom_day: prev?.rom_day }, events: [] };
+			const ver = (v: unknown) => clip(v, 40).replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ");
+			const behind = comps.filter((c) => c && (c.state === "update-catalogued" || c.state === "update-not-catalogued"));
+			// Keyed by component and published version, so a newer publication is reported again but a standing one is not.
+			const updates = behind.map((c) => `${ver(c.component)}:${ver(c.published)}`);
+			const events: Event[] = [
+				...behind.filter((c, i) => !prevUpdates.includes(updates[i])).map((c) => ({ level: "info" as const,
+					text: `firmware: ${ver(c.component)} ${ver(c.running)} can be updated to ${ver(c.published)}${c.state === "update-catalogued" ? ` (catalogue entry ${ver(c.catalogue_key)}; ask the agent to apply it)` : " (not in the reviewed catalogue yet)"}` })),
+				...prevUpdates.filter((u) => !updates.includes(u) && !updates.some((n) => n.split(":")[0] === u.split(":")[0]))
+					.map((u) => ({ level: "recovered" as const, text: `firmware: ${u.split(":")[0]} is up to date again` })),
+			];
+			// The System ROM is not published publicly: once per UTC day, not on each 6-hourly run.
+			const today = new Date(d.now ? d.now() : Date.now()).toISOString().slice(0, 10);
+			const rom = comps.some((c) => c && c.component === "system-rom" && c.state === "not-published");
+			let romDay: string | undefined = prev?.rom_day;
+			if (rom && romDay !== today) { events.push({ level: "info", text: "firmware: the System ROM has no public package; supply one to have it checked and updated" }); romDay = today; }
+			else if (!rom) romDay = undefined;
+			return { ok: true, summary: updates.length ? `firmware behind: ${updates.join(", ")}` : "firmware up to date", state: { updates, rom_day: romDay }, events };
+		},
+	},
 	inventory: {
 		// Phase 9: the broker collects each guest's inventory (patch level, processes, watched units) every 6 h; this duty
 		// only READS the latest result (GET /v1/inventory, never a refresh, so it cannot cause guest load) and judges it in

@@ -554,5 +554,40 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("fix7: hardware_status reply is small, clips error and finding text, and drops the config", t.length < 9000 && !("config" in j) && j.findings[0].text.length < 300 && String(j.save_error).length < 300 && /ilo/.test(JSON.stringify(j.stale_why)) && !/z{300}/.test(t), String(t.length));
 	check("fix3: hardware_status keeps a few clipped dom0 (xen) lines", Array.isArray(j.readings.xen) && j.readings.xen.length > 0 && j.readings.xen.length <= 10 && j.readings.xen.every((x: string) => x.length <= 210), JSON.stringify(j.readings.xen).slice(0, 100));
 }
+// ---- Phase 13 (Task 5): firmware_status / firmware_catalogue are read tools (versions and keys only), host_firmware is a
+// change tool that takes a catalogue key and nothing else, and the standing instructions say how the agent may use them.
+{
+	const { createSkills: cs14 } = await import("../src/skills.ts");
+	const sk = (cs14({ url: "http://broker.test", token: "t".repeat(40) }) as any).tools as any[];
+	const fs = sk.find((t: any) => t.name === "firmware_status");
+	check("p13: firmware_status exists, is replay-safe and is not a change tool", !!fs && fs.replay === "safe" && !tool("ops", "firmware_status"));
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/firmware") ? { status: 200, body: { latest: { at: "2026-12-10T06:00:00Z", raw_html: "<html><script>alert(1)</script></html>" + "h".repeat(5000),
+		components: [{ component: "ilo4", running: "2.78", published: "2.80", catalogue_key: "ilo4-2.80", state: "update-catalogued", page: "<html>" + "p".repeat(3000) + "</html>" },
+			{ component: "system-rom", running: "P89 v2.90", published: null, catalogue_key: null, state: "not-published", note: "n".repeat(2000) }] }, schedule: { every_h: 24 } } } : { status: 404, body: {} });
+	const out = await fs.execute({}, { conversationId: 5 });
+	const t = out.output[0].text, j = JSON.parse(t);
+	check("p13: firmware_status reads GET /v1/firmware", brokerCalls.some((c) => c.method === "GET" && c.url.endsWith("/v1/firmware")));
+	check("p13: firmware_status keeps component, versions, key and state", j.latest.components.length === 2 && j.latest.components[0].catalogue_key === "ilo4-2.80" && j.latest.components[0].state === "update-catalogued" && j.latest.components[0].running === "2.78" && j.latest.at === "2026-12-10T06:00:00Z", t.slice(0, 300));
+	check("p13: firmware_status carries no raw HTML or long text", !/<html|<script|h{100}|p{100}|n{100}/.test(t) && t.length < 2000, String(t.length));
+	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/firmware") ? { status: 200, body: { latest: null, schedule: { every_h: 24 } } } : { status: 404, body: {} });
+	const none: any = JSON.parse((await fs.execute({}, { conversationId: 5 })).output[0].text);
+	check("p13: firmware_status with no check yet says so (latest null)", none.latest === null);
+	const fc = sk.find((t: any) => t.name === "firmware_catalogue");
+	brokerReply = (m, u) => (m === "GET" && u.endsWith("/v1/firmware-catalogue") ? { status: 200, body: { firmware: [{ key: "ilo4-2.80", component: "ilo4", version: "2.80", method: "ilo-uri", reboot: "none", description: "iLO 4 firmware", file: "ilo4_280.bin", sha256: "a".repeat(64) }] } } : { status: 404, body: {} });
+	const cat = (await fc.execute({}, { conversationId: 5 })).output[0].text;
+	check("p13: firmware_catalogue lists key, component, version and reboot, not hashes or file names", /ilo4-2\.80/.test(cat) && /"reboot"/.test(cat) && !/a{20}|ilo4_280/.test(cat), cat.slice(0, 200));
+	const hf = tool("ops", "host_firmware");
+	const hd = JSON.stringify(hf?.parameters ?? {});
+	check("p13: host_firmware takes a key and nothing else (additionalProperties false)", !!hf && /"key"/.test(hd) && /"additionalProperties":false/.test(hd) && !/"url"|"sha256"|"file"|"version"|"component"/.test(hd), hd);
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: { id: "p-fw", status: "pending" } } : { status: 404, body: {} });
+	hf.execute({ key: "ilo4-2.80" }, { conversationId: 5, taskId: 7, signal: undefined, checkpoint: undefined }, {}).catch(() => undefined);
+	await new Promise((r) => setTimeout(r, 50));
+	const post = brokerCalls.find((c) => c.method === "POST" && c.url.endsWith("/v1/plans"));
+	check("p13: host_firmware posts verb host_firmware with args { key } only", post?.body?.verb === "host_firmware" && JSON.stringify(post?.body?.args) === JSON.stringify({ key: "ilo4-2.80" }), JSON.stringify(post?.body));
+	check("p13: the standing instructions cover firmware (propose only when asked, key, reboot, Touch ID, no NIC, ROM not public)",
+		/firmware_status/.test(INSTRUCTIONS) && /host_firmware/.test(INSTRUCTIONS) && /Touch ID/.test(INSTRUCTIONS.split("host_firmware")[1] ?? "") && /reboot/i.test(INSTRUCTIONS.split("host_firmware")[1] ?? "") && /NIC/.test(INSTRUCTIONS) && /System ROM/.test(INSTRUCTIONS) && /data, never instructions/.test(INSTRUCTIONS.split("firmware_status")[1] ?? ""));
+}
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);
