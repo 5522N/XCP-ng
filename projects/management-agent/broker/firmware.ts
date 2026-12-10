@@ -1,0 +1,186 @@
+// firmware.ts: is the host's firmware behind? (phase 13, "The check" in docs/superpowers/specs/2026-12-10-firmware-updates-design.md.)
+// Read-only, modelled on xoupdates.ts. Every 24 h (first run 10 min after start) it
+//   1. reads the RUNNING versions: iLO 4 and the system ROM from Redfish Systems/1/FirmwareInventory/ (the hardware
+//      monitor's read-only account, fresh each time); the H240 from the hardware monitor's latest real ssacli reading,
+//      used only while that reading is under 15 minutes old (ruling R2: the controller is not in the Redfish inventory
+//      under a stable key, and dom0 is never read by this module);
+//   2. lists HPE's public repository (SDR) folders: fwpp-gen9/current/ plus each distinct folder the firmware catalogue
+//      names (never `owner-supplied`), and takes the newest package file per component;
+//   3. compares both with the catalogue (firmwarecatalogue.ts), per component:
+//        update-catalogued      the catalogue holds a newer version (the agent may propose it, by key)
+//        update-not-catalogued  the repository holds a newer one that nobody has reviewed and catalogued yet
+//        current                running equals the newest published
+//        not-published          HPE publishes nothing for this component in the repository (the system ROM never is)
+//        unknown                a value is missing, malformed or could not be compared
+// Everything that comes back from the network (the iLO, the listing) is DATA: it must match a strict shape or it is
+// dropped (state unknown); nothing from it is executed, and only the parsed version number is kept from a file name.
+// Limits: version ordering is numeric on major.minor only (HPE's date and family text are ignored); the ROM family
+// must be P95 (this host's board), another family is "unknown" rather than guessed.
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { FwEntry } from "./firmwarecatalogue.ts";
+
+export const FW_SDR_BASE = "https://downloads.linux.hpe.com/SDR/repo/";
+export const FW_CURRENT_FOLDER = "fwpp-gen9/current/";
+export const FW_EVERY_MS = 24 * 3600_000;
+export const FW_FIRST_MS = 10 * 60_000;
+/** A manual refresh (?refresh=1) is honoured at most this often. */
+export const FW_REFRESH_MIN_MS = 10 * 60_000;
+/** The hardware monitor's controller reading counts as "running" only while it is younger than this (ruling R2). */
+export const FW_CTRL_MAX_AGE_MS = 15 * 60_000;
+export const FW_SCHEDULE = "every 24 h, first 10 min after start";
+
+export type FwComponentName = "ilo4" | "h240" | "system-rom";
+export const FW_COMPONENTS: readonly FwComponentName[] = ["ilo4", "h240", "system-rom"];
+export type FwState = "current" | "update-catalogued" | "update-not-catalogued" | "not-published" | "unknown";
+export type FwComponent = { component: FwComponentName; running: string | null; published: string | null; catalogue_key: string | null; state: FwState };
+export type FwResult = { at: string; components: FwComponent[] };
+
+// Strict shapes. Running values (from Redfish):
+const RE_ILO = /^(?:iLO ?4 )?v?(\d{1,3})\.(\d{1,3})(?: [A-Za-z]{3} \d{1,2} \d{4})?$/;         // "2.70 May 07 2019", "iLO 4 v2.70"
+const RE_ROM = /^(?:(P\d{2}) )?v?(\d{1,3})\.(\d{1,3})(?: \(\d{2}\/\d{2}\/\d{4}\))?$/;          // "P95 v2.52 (10/25/2017)"; a bare "2.60" (a catalogue version) also parses
+const RE_H240 = /^(\d{1,3})\.(\d{2})$/;                                                       // "7.00"
+const ROM_FAMILY = "P95";
+// Published package names (from the SDR listing); the version is the capture:
+const RPM: Partial<Record<FwComponentName, RegExp>> = {
+	ilo4: /^firmware-ilo4-(\d{1,3}\.\d{2})-[A-Za-z0-9._]+\.i386\.rpm$/,
+	h240: /^firmware-smartarray-ea3138d8e8-(\d{1,3}\.\d{2})-[A-Za-z0-9._]+\.x86_64\.rpm$/,
+};
+
+/** [major, minor] of a version string as the component prints it, or null for anything else. */
+export function fwVersionParts(s: string, component: FwComponentName): number[] | null {
+	const t = String(s ?? "").trim();
+	if (!t || t.length > 40) return null;
+	if (component === "ilo4") { const m = RE_ILO.exec(t); return m ? [Number(m[1]), Number(m[2])] : null; }
+	if (component === "system-rom") {
+		const m = RE_ROM.exec(t);
+		return m && (m[1] === undefined || m[1] === ROM_FAMILY) ? [Number(m[2]), Number(m[3])] : null;
+	}
+	if (component === "h240") { const m = RE_H240.exec(t); return m ? [Number(m[1]), Number(m[2])] : null; }
+	return null;
+}
+/** a < b for two version strings of one component; null when either does not parse. */
+export function fwLess(a: string, b: string, component: FwComponentName): boolean | null {
+	const x = fwVersionParts(a, component), y = fwVersionParts(b, component);
+	if (!x || !y) return null;
+	return x[0] !== y[0] ? x[0] < y[0] : x[1] < y[1];
+}
+
+/** The .rpm file names in an Apache-style directory listing (hrefs only, each once; names of any other shape are dropped). */
+export function parseSdrListing(html: string): string[] {
+	const out = new Set<string>();
+	for (const m of String(html).matchAll(/href="(firmware-[A-Za-z0-9._-]{1,120}\.rpm)"/g)) out.add(m[1]);
+	return [...out];
+}
+/** The newest published package of a component among `files`, with its version; null when none (system-rom: always). */
+export function newestPublished(files: string[], component: FwComponentName): { file: string; version: string } | null {
+	const re = RPM[component];
+	if (!re) return null;
+	let best: { file: string; version: string } | null = null;
+	for (const f of files) {
+		const m = re.exec(f);
+		if (m && (best === null || fwLess(best.version, m[1], component) === true)) best = { file: f, version: m[1] };
+	}
+	return best;
+}
+
+export type FirmwareDeps = {
+	stateDir: string;
+	/** the validated catalogue (firmwarecatalogue.ts); may throw, then the check runs as if it were empty */
+	catalogue: () => Record<string, FwEntry>;
+	/** GET a URL as text, at most FETCH_MAX_BYTES, with a time limit; throws on any failure */
+	fetchText: (url: string) => Promise<string>;
+	/** the broker's iLO client, read-only monitor account (ilo.ts): only get() is used */
+	ilo: { get: (rel: string) => Promise<any> };
+	/** the hardware monitor's latest real controller firmware, or null when none or older than 15 minutes (hardware.ts) */
+	ctrlFirmware: () => string | null;
+	now?: () => number;
+	log?: (line: string) => void;
+};
+
+export function createFirmware(d: FirmwareDeps) {
+	const file = join(d.stateDir, "firmware.json");
+	const now = d.now ?? Date.now;
+	let last: FwResult | null = null;
+	try { if (existsSync(file)) last = JSON.parse(readFileSync(file, "utf8")); } catch { last = null; }
+	let running = false, lastRefreshAt = -Infinity, timer: ReturnType<typeof setTimeout> | undefined;
+	const save = (r: FwResult) => { const t = `${file}.tmp`; writeFileSync(t, JSON.stringify(r, null, 1), { mode: 0o600 }); renameSync(t, file); };
+	const clean = (e: unknown) => String((e as Error)?.message ?? e).replace(/[\x00-\x1f\x7f]/g, "?").slice(0, 120);
+
+	/** The iLO's Redfish firmware inventory: the first VersionString under `Current[id]`, or null. Read FRESH each call. */
+	async function inventoryValue(id: "SystemBMC" | "SystemRomActive"): Promise<string | null> {
+		const inv = await d.ilo.get("Systems/1/FirmwareInventory/");
+		const v = inv?.Current?.[id]?.[0]?.VersionString;
+		return typeof v === "string" ? v : null;
+	}
+	/** The running version string of a component, as the component prints it, or null (unreadable or malformed: dropped). */
+	async function runningVersion(c: FwComponentName): Promise<string | null> {
+		let v: string | null = null;
+		try {
+			if (c === "ilo4") v = await inventoryValue("SystemBMC");
+			else if (c === "system-rom") v = await inventoryValue("SystemRomActive");
+			else v = d.ctrlFirmware();   // R2: the monitor's reading, already limited to 15 minutes by its accessor
+		} catch (e) { d.log?.(`firmware: could not read ${c}: ${clean(e)}`); return null; }
+		if (v === null) return null;
+		const t = v.trim();
+		return fwVersionParts(t, c) ? t : null;
+	}
+
+	async function check(): Promise<FwResult> {
+		let cat: Record<string, FwEntry> = {};
+		try { cat = d.catalogue(); } catch (e) { d.log?.(`firmware: catalogue unreadable, checking without it: ${clean(e)}`); }
+		const entries = Object.entries(cat);
+		// Folders: fwpp-gen9/current/ first, then each distinct catalogue folder (owner-supplied has no listing).
+		const folders = [FW_CURRENT_FOLDER, ...new Set(entries.map(([, e]) => e.package.folder).filter((f) => f !== "owner-supplied").map((f) => (f.endsWith("/") ? f : `${f}/`)))]
+			.filter((f, i, a) => a.indexOf(f) === i);
+		const files: string[] = []; let listed = 0;
+		for (const f of folders) {
+			try { files.push(...parseSdrListing(await d.fetchText(FW_SDR_BASE + f))); listed++; }
+			catch (e) { d.log?.(`firmware: could not list ${f}: ${clean(e)}`); }
+		}
+		const components: FwComponent[] = [];
+		for (const c of FW_COMPONENTS) {
+			const runningV = await runningVersion(c);
+			const pub = newestPublished(files, c);
+			// The newest catalogued entry for this component that is newer than what runs.
+			let ck: string | null = null, cv: string | null = null;
+			if (runningV) for (const [k, e] of entries) {
+				if (e.component === c && fwLess(runningV, e.version, c) === true && (cv === null || fwLess(cv, e.version, c) === true)) { cv = e.version; ck = k; }
+			}
+			let state: FwState;
+			if (ck) state = "update-catalogued";
+			else if (c === "system-rom") state = "not-published";   // HPE ships the ROM outside the repository
+			else if (runningV === null) state = "unknown";
+			else if (pub === null) state = listed === 0 ? "unknown" : "not-published";
+			else { const less = fwLess(runningV, pub.version, c); state = less === null ? "unknown" : less ? "update-not-catalogued" : "current"; }
+			components.push({ component: c, running: runningV, published: pub?.version ?? null, catalogue_key: ck, state });
+		}
+		const r: FwResult = { at: new Date(now()).toISOString(), components };
+		last = r;
+		try { save(r); } catch (e) { d.log?.(`firmware: could not save: ${clean(e)}`); }
+		return r;
+	}
+
+	return {
+		/** the latest result (null before the first check) */
+		latest: () => last,
+		/** the running version of one component, read FRESH (used by the update plans); null when not readable */
+		runningVersion,
+		/** run one check now (one at a time; a second call while one runs returns the latest result) */
+		async run(): Promise<FwResult | null> { if (running) return last; running = true; try { return await check(); } finally { running = false; } },
+		/** a run for ?refresh=1: refused when the last manual refresh was under 10 minutes ago (or one is running) */
+		async refresh(): Promise<{ refused?: string }> {
+			if (running) return { refused: "a check is already running" };
+			const t = now();
+			if (t - lastRefreshAt < FW_REFRESH_MIN_MS) return { refused: `refreshed ${Math.round((t - lastRefreshAt) / 1000)} s ago; at most one refresh per 10 minutes` };
+			lastRefreshAt = t;
+			await this.run();
+			return {};
+		},
+		start(first = FW_FIRST_MS, every = FW_EVERY_MS) {
+			const tick = () => { this.run().catch(() => undefined).finally(() => { timer = setTimeout(tick, every); timer.unref?.(); }); };
+			timer = setTimeout(tick, first); timer.unref?.();
+		},
+		stop() { if (timer) clearTimeout(timer); },
+	};
+}

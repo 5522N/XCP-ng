@@ -58,6 +58,8 @@ import { inventorySelftest } from "./inventory-selftest.ts";
 import { sbxProfilesSelftest } from "./sbxprofiles-selftest.ts";
 import { isoCatalogueSelftest } from "./isocatalogue-selftest.ts";
 import { firmwareCatalogueSelftest } from "./firmwarecatalogue-selftest.ts";
+import { createFirmware, FW_SCHEDULE } from "./firmware.ts";
+import { firmwareSelftest } from "./firmware-selftest.ts";
 
 // The host project is the sibling folder of management-agent (projects/xcpng-migration), found from this file's own
 // location so the repository can move without edits (moved to ~/Development/AI/xcp-ng-manager on 2026-11-30).
@@ -1359,6 +1361,19 @@ async function withXoUpdates<T>(inv: T, one = false): Promise<T> {
 	const list = (inv as any).vms;
 	return Array.isArray(list) ? { ...(inv as any), vms: list.map((e: any) => (e && e.vm === xoName ? { ...e, xo_updates: x } : e)) } : inv;
 }
+// Phase 13: is the host's firmware behind (firmware.ts)? Read-only, every 24 h; GET /v1/firmware (?refresh=1 at most once per 10 min).
+// FIRMWARE_OFF=1 keeps the route on the stored result without checking.
+let firmware: ReturnType<typeof createFirmware> | undefined;
+function firmwareDeps(stateDir: string) {
+	const x = xoUpdatesDeps(stateDir);   // the same capped GET and logger as the XO check
+	return {
+		stateDir, fetchText: x.fetchText, log: x.log,
+		catalogue: () => loadFirmwareCatalogue(),
+		ilo: monitorIlo(),
+		// The H240's running version comes from the hardware monitor's ssacli reading while it is under 15 minutes old.
+		ctrlFirmware: () => hardware?.ctrlFirmware() ?? null,
+	};
+}
 /** GET /v1/vms/<name>/activity: the VM's plans and the LOG.md entries naming it (inventory.ts activityFrom), plus
  *  (phase 10 stage 4) its activity log by uuid (`actions`, newest first, at most `n`, default 100) and the delegated
  *  windows that covered it (`windows`, from the window history: opened, ended by time, revoke, restart or containment). */
@@ -1491,6 +1506,15 @@ async function routerAnswers(): Promise<boolean> {
 	for (let i = 0; i < 2; i++) if ((await run("/sbin/ping", ["-c", "1", "-t", "3", SITE.lanGw], { timeoutMs: 6_000 })).code === 0) return true;
 	return false;
 }
+/** The iLO client (ilo.ts) with the Keychain-backed accounts. Shared by the hardware monitor and the firmware check (phase 13):
+ *  reads use the read-only monitor account; the administrator account is only for the monitor's reset actions. */
+function monitorIlo() {
+	return createIlo({ host: SITE.ilo, pin: SITE.iloPin, run, cred: async (role: "monitor" | "admin") => {
+		if (role === "admin") { const pass = await secretGet("ILO_ADMIN_PASSWORD"); return pass ? { user: "Administrator", pass } : null; }
+		const [user, pass] = await Promise.all([secretGet("ILO_MONITOR_USER"), secretGet("ILO_MONITOR_PASSWORD")]);
+		return user && pass ? { user, pass } : null;
+	} });
+}
 function hardwareDeps() {
 	const hwRead = join(PROJECT, "host", "hw-read.sh");
 	const uuidOk = (u: string) => /^[0-9a-f-]{36}$/.test(u);
@@ -1499,11 +1523,7 @@ function hardwareDeps() {
 		// Reads as the read-only monitor account; the three reset actions as Administrator (ILO_ADMIN_PASSWORD). Until the
 		// monitor account exists (Keychain items ILO_MONITOR_USER / ILO_MONITOR_PASSWORD), cred() gives null and every read
 		// is "auth" stale: there is deliberately no fallback to the administrator account for routine reads.
-		ilo: createIlo({ host: SITE.ilo, pin: SITE.iloPin, run, cred: async (role: "monitor" | "admin") => {
-			if (role === "admin") { const pass = await secretGet("ILO_ADMIN_PASSWORD"); return pass ? { user: "Administrator", pass } : null; }
-			const [user, pass] = await Promise.all([secretGet("ILO_MONITOR_USER"), secretGet("ILO_MONITOR_PASSWORD")]);
-			return user && pass ? { user, pass } : null;
-		} }),
+		ilo: monitorIlo(),
 		// hw-read.sh travels on stdin (nothing installed on dom0). Its worst case is ~100 s (four calls, each under
 		// `timeout -k 5 20`: up to 25 s apiece), so the limit is 120 s. A failed or cut-off ssh is an error (stale dom0), never partial readings.
 		dom0Read: async () => {
@@ -1691,6 +1711,12 @@ const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/logs\/sweep$/, () => logSweep()],
 	// Phase 9: the VM inventory (all VMs with a summary, or one), and one VM's recent plans and LOG.md entries.
 	[/^\/v1\/inventory$/, async () => withXoUpdates(await INV().status())],
+	// Phase 13: the latest firmware check. ?refresh=1 runs one now, at most once per 10 minutes (else refresh_refused says why).
+	[/^\/v1\/firmware$/, async (q) => {
+		let refused: string | undefined;
+		if (q.get("refresh") === "1") { if (!firmware) refused = "the firmware check is not running"; else refused = (await firmware.refresh()).refused; }
+		return { latest: firmware?.latest() ?? null, schedule: FW_SCHEDULE, ...(refused ? { refresh_refused: refused } : {}) };
+	}],
 	// Housekeeping: the latest "is XO / Node behind" check on the xo VM (null before the first, 5 min after start).
 	[/^\/v1\/xo-updates$/, () => ({ latest: xoUpdates?.latest() ?? null, schedule: "every 6 h, first 5 min after start" })],
 	// The installer ISOs vm_build_iso may use (iso-catalogue.json, isocatalogue.ts): key, description, minimum size. The
@@ -1713,7 +1739,7 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/iso-catalogue", "/v1/firmware-catalogue"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -2188,6 +2214,8 @@ async function selftest(): Promise<number> {
 	isoCatalogueSelftest(check);
 	// Phase 13: the firmware catalogue (firmwarecatalogue-selftest.ts).
 	firmwareCatalogueSelftest(check, join(tmpdir(), `vmh000-fwcat-${process.pid}`));
+	// Phase 13: the firmware check (firmware-selftest.ts; stubs and fixtures, no network, no iLO).
+	await firmwareSelftest(check, join(tmpdir(), `vmh000-fw-${process.pid}`));
 	// Phase 11: harness certificates and sandbox monitoring (sbx-selftest.ts).
 	await sbxSelftest(check);
 	{
@@ -3147,6 +3175,9 @@ if (process.argv.includes("--selftest")) {
 	// Housekeeping: is XO / Node behind on the xo VM (read-only; XO_UPDATES_OFF=1 turns the check off).
 	xoUpdates = createXoUpdates(xoUpdatesDeps(STATE_DIR));
 	if (process.env.XO_UPDATES_OFF !== "1") xoUpdates.start();
+	// Phase 13: the firmware check (read-only; FIRMWARE_OFF=1 turns it off).
+	firmware = createFirmware(firmwareDeps(STATE_DIR));
+	if (process.env.FIRMWARE_OFF !== "1") firmware.start();
 	await startServer(token, PORT);
 	console.log(`${new Date().toISOString()} vmh000 broker (phase ${BROKER_PHASE}: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
 	// Re-read the Keychain hourly so a rotated credential is still scrubbed. Counts only are logged (never names or values);

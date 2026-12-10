@@ -1,0 +1,9 @@
+{
+ "Current": {
+  "SystemBMC": [ { "Name": "iLO 4", "VersionString": "2.70 May 07 2019", "Location": "System Board" } ],
+  "SystemRomActive": [ { "Name": "System ROM", "VersionString": "P95 v2.52 (10/25/2017)", "Location": "System Board" } ],
+  "SystemRomBackup": [ { "Name": "Backup System ROM", "VersionString": "P95 v2.40 (02/17/2017)", "Location": "System Board" } ],
+  "103c3239103c21c7": [ { "Name": "HPE Smart Array H240 Controller", "VersionString": "7.00", "Location": "Slot 4" } ],
+  "14e41665103c22bd": [ { "Name": "HPE Ethernet 1Gb 4-port 331i Adapter", "VersionString": "20.6.61", "Location": "Embedded" } ]
+ }
+}

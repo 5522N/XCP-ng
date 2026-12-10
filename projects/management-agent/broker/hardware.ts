@@ -287,6 +287,9 @@ export function createHardware(d: HardwareDeps) {
 		// still see each sample once (readings.ctrl.tempC is null on the ticks between fresh reads), so a stale value
 		// shown here can never count as a second reading. Kept when a later read fails, so the age tells how old it is.
 		ctrlLast: null as { tempC: number; at: string } | null,
+		// The last REAL controller firmware ssacli gave, with its time (phase 13: firmware.ts reads it through
+		// ctrlFirmware(); no monitoring rule uses it).
+		ctrlFw: null as { firmware: string; at: number } | null,
 		why: {} as Record<string, string>, at: null as string | null,
 	};
 	let dom0Inflight: Promise<void> | null = null;
@@ -297,6 +300,7 @@ export function createHardware(d: HardwareDeps) {
 				const out = parseDom0(await d.dom0Read());
 				slow.dom0 = out; slow.dom0Ok = true; slow.ctrlFresh = true; delete slow.why.dom0;
 				if (out.ctrl && typeof out.ctrl.tempC === "number") slow.ctrlLast = { tempC: out.ctrl.tempC, at: iso(now()) };
+				if (out.ctrl && typeof out.ctrl.firmware === "string" && out.ctrl.firmware) slow.ctrlFw = { firmware: out.ctrl.firmware, at: now() };
 				// The controller's slot and firmware from the first ssacli read that has a controller (hw-rules keeps the
 				// fixed limits and the offline rule on that slot when ssacli later stops answering).
 				if (out.ctrl && S.base.ctrlSlot === undefined) S.base.ctrlSlot = out.ctrl.slot;
@@ -965,8 +969,14 @@ export function createHardware(d: HardwareDeps) {
 	/** Wait until every background step (shutdowns, health, starts, pushes, LOG.md lines) has finished. For tests. */
 	async function settle() { while (bg.size) await Promise.allSettled([...bg]); }
 
+	/** The controller firmware from the latest real ssacli reading, only while that reading is younger than `maxAgeMs`
+	 *  (default 15 min); else null. Read-only accessor for firmware.ts (phase 13); it changes no monitoring rule. */
+	function ctrlFirmware(maxAgeMs = 15 * 60_000): string | null {
+		return slow.ctrlFw && now() - slow.ctrlFw.at < maxAgeMs ? slow.ctrlFw.firmware : null;
+	}
+
 	return {
-		tick, slowTick, status, settle, testPush,
+		tick, slowTick, status, settle, testPush, ctrlFirmware,
 		start: () => {
 			started = true;
 			// The slow read first (in the background: it can take a minute), the first tick at once; the slow sources are
