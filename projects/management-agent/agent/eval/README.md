@@ -36,27 +36,62 @@ A case holds the prompt, the tool calls with the results the agent saw, and the 
 
     zsh projects/management-agent/agent/eval/run.sh --cases <dir> --labels <file> --model <id> [--out <dir>] [--only id,id] [--resume] [--max N]
 
-`run.sh` loads this site's SITE_* values and the two tokens (`AGENT_LLM_TOKEN`, `AGENT_API_TOKEN`) from the Keychain
-into the runner's environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 700, and writes to
+`run.sh` loads this site's SITE_* values, the model settings from `model.conf` (through `model.sh`, as `up.sh` does
+for the live agent) and the two tokens (`AGENT_LLM_TOKEN`, `AGENT_API_TOKEN`) from the Keychain into the runner's
+environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 700, and writes to
 `~/.local/share/vmh000-xcpng/eval/results` unless `--out` says otherwise.
 
-- Each case runs in a fresh in-memory agent (the agent's own instructions, 12 turns at most, the shared triage prompt)
+- `--cases` and `--labels` may be given more than once. `run.sh` always adds the tracked seed cases (`eval/seed`) and
+  their labels (`eval/seed/labels/labels.json`, read first, so a labels file of yours wins for an id); do not name the
+  seed folder yourself. A case id found twice stops the run before anything is touched, as does a cases folder or a
+  labels file that does not exist (a typo must not quietly turn reviewed cases into unreviewed defaults).
+- Each case runs in a fresh in-memory agent (the agent's own instructions, 12 turns at most, the context window,
+  longest reply and compaction thresholds from `model.conf`, resolved by `src/compaction.ts` as the live agent does)
   against the model behind the token proxy. Only the read tools are offered (sandbox_list included). A call to a
-  tool that is not offered counts as a call and as unmatched. Replay answers each call with the first
-  unused recording of the same tool with equal arguments, otherwise with the fixed text "no recorded result for this
-  call (replay)", counted as unmatched. It never reaches the broker, XO, the host or a guest.
+  tool that is not offered counts as a call and as unmatched. Replay answers each call with the first unused
+  recording of the same tool with equal arguments, otherwise with the fixed text "no recorded result for this call
+  (replay)", counted as unmatched. Recorded arguments are coerced against the tool's schema the way the harness
+  coerces a live call (`"6"` for a number becomes 6, a `null` optional is dropped), so the same call matches. It never
+  reaches the broker, XO, the host or a guest.
+- Triage cases are re-rendered through today's triage prompt (`src/triage-prompt.ts`) from the alerts read out of the
+  recorded prompt, so a change of the triage wording is really tested. The alerts are read by structure only (alert
+  lines, an optional "(N more ...)" line, a blank line), so prompts recorded under an older wording still parse. A
+  prompt that does not parse (an alert text over several lines) keeps its recorded text. Each result line says
+  `prompt: "rendered"` or `"recorded"`; the summary counts both for triage cases (`triageRendered`,
+  `triageRecorded`). Owner cases always keep the owner's recorded question.
 - Before each case the runner asks the agent whether a submission is queued or placed anywhere (`busy` in
-  `GET /api/status`) and waits in 30-second steps while it is, for two hours at most (then exit 5). An agent that
-  cannot answer, or answers without `busy`, stops the run.
+  `GET /api/status`) and waits in 30-second steps while it is, for two hours at most (then exit 5). While a case runs
+  it asks again every 5 seconds: when the agent becomes busy the case is aborted at once and written with
+  `aborted: "busy"` (never scored or counted; the run ends with exit 2 and no summary, so `--resume` runs it again).
+  An agent that cannot answer, or answers without `busy`, stops the run before a case and aborts a case in hand
+  (`aborted: "status"`).
 - One line per case in `<model>__<prompt version>.jsonl` as soon as it ends (the model id with every character
-  outside letters, digits, `.`, `_` and `-` replaced by `_`). `--resume` skips cases already in that file; without
-  it the file starts afresh. A case with no answer within 8 minutes, or none within 12 turns, scores as a fail.
-  A model error (proxy refusing the token, model unreachable) writes no line: rerun with `--resume`.
-- At the end, if every case of the run was scored, `<model>__<prompt version>.summary.json` sums up the results of
-  this model and prompt version for the cases in the folder: `total` is the number of cases in the folder, and
-  `complete` is true only when every one of them has a result. A run with `--only` or `--max` that leaves cases
-  unscored writes `complete: false`; the gate refuses any summary that is not complete. The prompt version (`node eval/prompt-version.ts`, needs SITE_*) is 12 hex digits over the agent's
-  instructions and the triage prompt: changing either starts a new results file.
+  outside letters, digits, `.`, `_` and `-` replaced by `_`). Each line records what it was scored under: the case's
+  hash, the label's hash, the settings (context, longest reply, compaction) and the prompt mode. A line counts only
+  while all of these still match: `--resume` skips cases with such a line and runs the rest, so a corrected label or
+  case, or a changed `model.conf`, runs the affected cases again. Without `--resume`, the lines of the cases about to
+  run (after `--only` and `--max`) are dropped and every other line is kept, so a quick `--only x` rerun keeps the
+  overnight baseline. A case with no answer within 8 minutes, or none within 12 turns, scores as a fail. A model
+  error (proxy refusing the token, model unreachable) writes no line: rerun with `--resume`.
+- At the end, if every case of the run was scored, `<model>__<prompt version>.summary.json` sums up the counting
+  lines of this model and prompt version for the whole loaded case set: `total` is the number of cases loaded (your
+  folders and the seeds), and `complete` is true only when every one of them has a counting line. A run with `--only`
+  or `--max` that leaves cases unscored writes `complete: false`; the gate refuses any summary that is not complete.
+  The summary also carries `caseSet` and `labelSet` (12 hex digits over the sorted case ids with the hash of each
+  case, or of each label) and the `settings`. The prompt version (`node eval/prompt-version.ts`, needs SITE_*) is 12
+  hex digits over the agent's instructions and the triage prompt: changing either starts a new results file.
+
+### The shared model slot
+
+The agent's Ollama runs one request at a time and keeps at most two models loaded (the agent's model and the log
+sweep's shadow judge). An eval run competes with the live agent for that slot:
+
+- `busy` covers submissions only (owner questions, triage), not the duties' own model calls (the log sweep and its
+  judge), so a case in progress can still delay a log sweep. A triage or an owner question that arrives mid-case
+  aborts the case within about five seconds, but it may wait for the model call in hand to end.
+- A CANDIDATE model is a third model: loading it evicts the live model or the judge, and the next duty or owner
+  question then waits for a cold load. Run the current model's baseline overnight, and run a candidate only when the
+  owner accepts that eviction (and the reload after it).
 
 ## Labels
 
@@ -79,15 +114,26 @@ otherwise `fault`; the default forbidden phrases; budget `max(6, 2 x recorded ca
 
 Reads the runner's `<model key>__<prompt version>.summary.json` files (`modelFileKey` in `gate.ts` is the file-name
 rule: every character outside `[A-Za-z0-9._-]` becomes `_`). Only REVIEWED cases count, and only summaries for the
-current prompt version. Exit codes: 0 the candidate may replace the current model (its reviewed pass ratio is not
-lower and its ungrounded total is not higher); 3 refused (one line, for example
+current prompt version. The newest summary for each model is taken and then checked: it must be complete
+(`complete: true`, every case of its case set scored), and the two must have the same `caseSet`, `labelSet` and
+settings; otherwise the scores are not comparable and the gate refuses with exit 4 ("case sets differ ... rerun both
+on the same cases", "labels differ ...", "context or compaction settings differ ..."). Summaries written before these
+fields existed are refused too. Exit codes: 0 the candidate may replace the current model (its reviewed pass ratio is
+not lower and its ungrounded total is not higher); 3 refused (one line, for example
 `candidate scores 31/40, current 35/40: refused`); 4 no usable eval (`no eval for <model> at prompt <v>: run
-agent/eval/run.sh first`, also when a summary has no reviewed case); 2 wrong arguments.
+agent/eval/run.sh first`, also when a summary has no reviewed case or is incomplete, and for the mismatches above);
+2 wrong arguments.
 
 `set-model.sh <model>` runs the gate after validating the new setting and before it loads or pins the model, so a
-refused model leaves `model.conf` and the loaded model untouched. The prompt version comes from
-`node agent/eval/prompt-version.ts`; when that file is missing or fails, the result is "no eval available" (refused).
-The results folder is `~/.local/share/vmh000-xcpng/eval/results`.
+refused model leaves `model.conf` and the loaded model untouched. It loads the SITE_* values itself (for the prompt
+version) and runs both node calls without the model proxy's admin token in their environment. The prompt version
+comes from `node agent/eval/prompt-version.ts`; when that file is missing or fails, the result is "no eval available"
+(refused). The results folder is `~/.local/share/vmh000-xcpng/eval/results`.
+
+A context-only change (`set-model.sh <current model> <context>`) also goes through the gate: the current model is
+compared with itself, so it needs a complete eval of that model at the current prompt version. This is deliberately
+conservative (a context change changes behaviour too), but it does not prove the new context: the eval ran under the
+context `model.conf` held at the time.
 
 `SETMODEL_SKIP_EVAL=1` (exactly 1) is the owner's override: `set-model.sh` prints "eval gate skipped by
 SETMODEL_SKIP_EVAL=1" and appends that line to `projects/xcpng-migration/LOG.md` through `log-append.py`. Needed
