@@ -649,8 +649,12 @@ createServer(guarded(async (req, res) => {
 		if (req.method === "GET" && url.pathname === "/api/status") {
 			// busy (Wave 1.4): a submission is queued or placed in ANY conversation (owner messages, triage), from the
 			// harness's own records, so it survives restarts; the eval runner waits while it is true. The duties' own model
-			// calls (log sweep) are not submissions and are not counted.
-			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: AGENT_PHASE, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...(await namesMap()) }, busy: (await harness.inspect(context)).submissions.length > 0 });
+			// calls (log sweep) are not submissions and are not counted. If the harness cannot be inspected (storage offline)
+			// `busy` is left out rather than failing the whole route (cli.ts status and set-model.sh read it too); the
+			// runner stops on a missing flag, so an unknown state is never read as idle.
+			let busy: boolean | undefined;
+			try { busy = (await harness.inspect(context)).submissions.length > 0; } catch { busy = undefined; }
+			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: AGENT_PHASE, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...(await namesMap()) }, ...(busy === undefined ? {} : { busy }) });
 		}
 		if (req.method === "GET" && url.pathname === "/api/conversations") {
 			return send(res, 200, { ops: root.id, ...(await namesMap()) });
