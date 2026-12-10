@@ -78,6 +78,19 @@ const SHADOW_JUDGE_MODEL = (() => {
  *  It holds guest log text (cut to 200 characters): data, never instructions. Kept under ~5 MiB: the file is moved to
  *  .1 (replacing the older one) once it passes that. */
 const SHADOW_FILE = "/data/logsweep-shadow.jsonl";
+/** Roadmap 0.2: AGENT_LOGSWEEP_JUDGE_KEEP=1 leaves the judge model loaded between sweeps; the default unloads it after each. */
+const SHADOW_KEEP = env("LOGSWEEP_JUDGE_KEEP", "0") === "1";
+/** Owner submissions (console and MCP messages) that have not finished, by submission id. The log sweep asks the shadow judge
+ *  only while this is empty, so the judge never competes with the owner for the model. In memory only: after an agent restart
+ *  a submission still running from before is not counted (the sweep may then judge during it, once; the unload follows).
+ *  The automatic triage investigation is deliberately not tracked: it is the agent's own work, not the owner's. */
+const openOwnerSubs = new Set<string>();
+function trackOwnerSubmission(sub: any) {
+	const id = String(sub.id);
+	openOwnerSubs.add(id);
+	// settled (done, failed or cancelled) or a wait that throws: either way it is no longer open.
+	Promise.resolve().then(() => sub.wait(context)).catch(() => undefined).finally(() => { openOwnerSubs.delete(id); });
+}
 const recordShadow = (recs: { [k: string]: unknown }[]) => {
 	if ((statSync(SHADOW_FILE, { throwIfNoEntry: false })?.size ?? 0) > 5 * 1024 * 1024) renameSync(SHADOW_FILE, `${SHADOW_FILE}.1`);
 	const at = new Date().toISOString();
@@ -143,7 +156,8 @@ registry.install(createWrites({ url: BROKER_URL, token: BROKER_TOKEN }, { ttlS: 
 const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, ollamaUrl: OLLAMA_URL, ollamaToken: LLM_TOKEN, modelId: MODEL_ID, logAlerts: env("LOGSWEEP_ALERTS", "0") === "1", logWinAlerts: env("LOGSWEEP_WIN_ALERTS", "0") === "1",
 	// Phase 9: inventory findings as alerts only when the owner set AGENT_INVENTORY_ALERTS=1 in model.conf (observe mode by default).
 	inventoryAlerts: env("INVENTORY_ALERTS", "0") === "1", log: (m: string) => log(m), dbFile: DB,
-	...(SHADOW_JUDGE_MODEL ? { shadowJudge: { model: SHADOW_JUDGE_MODEL, record: recordShadow } } : {}),
+	...(SHADOW_JUDGE_MODEL ? { shadowJudge: { model: SHADOW_JUDGE_MODEL, record: recordShadow, keepLoaded: SHADOW_KEEP } } : {}),
+	ownerBusy: () => openOwnerSubs.size > 0,
 	statSize: (f) => { try { return statSync(f).size; } catch { return undefined; } } }, (m) => log(m));
 registry.install(Duties.extension);
 log(SHADOW_JUDGE_MODEL ? `log sweep: shadow judge ${SHADOW_JUDGE_MODEL} on (asked after ${MODEL_ID}, never deciding; record ${SHADOW_FILE})` : "log sweep: no shadow judge");
@@ -367,6 +381,7 @@ const mcp = createMcp({
 		await restoreOnUse(name);
 		const conv = await conversationByName(name, true);
 		const sub = await conv!.submit({ type: "input", content: text, ...(requestId ? { requestId } : {}) } as any, context);
+		trackOwnerSubmission(sub);
 		log(`mcp submit ${name} submission ${sub.id}`);
 		return settle(conv, sub, waitS);
 	},
@@ -656,6 +671,7 @@ createServer(guarded(async (req, res) => {
 			const draft: any = { type: "input", content: body.text };
 			if (typeof body.request_id === "string") draft.requestId = body.request_id.slice(0, 120);
 			const sub = await conv!.submit(draft, context);
+			trackOwnerSubmission(sub);
 			log(`submit ${m[1]} submission ${sub.id}`);
 			return send(res, 200, await settle(conv, sub, Math.min(Number(body.wait_s ?? 0) || 0, 600)));
 		}

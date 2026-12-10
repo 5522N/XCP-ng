@@ -49,7 +49,11 @@ type Deps = { broker: BrokerConfig; ollamaUrl: string; modelId: string; dbFile: 
 	/** log sweep, Windows guests: their findings are alerts only when this is ALSO true (AGENT_LOGSWEEP_WIN_ALERTS=1) */ logWinAlerts?: boolean; log: (m: string) => void;
 	/** log sweep: a second judge in SHADOW (AGENT_LOGSWEEP_JUDGE + AGENT_LOGSWEEP_JUDGE_MODE=shadow, 2026-12-08): asked after the
 	 *  main judge, never deciding; `record` receives each sweep's compared verdicts. Undefined = off. */
-	shadowJudge?: { model: string; record?: (r: ShadowRecord[]) => void };
+	shadowJudge?: { model: string; record?: (r: ShadowRecord[]) => void;
+		/** AGENT_LOGSWEEP_JUDGE_KEEP=1: leave the judge model loaded after each sweep (default: unload it, roadmap 0.2) */ keepLoaded?: boolean };
+	/** Roadmap 0.2: true while an owner submission (console or MCP) waits or runs. The shadow judge is asked only when this
+	 *  answers false; when it is missing (or throws) the judge is skipped and counted as skipped_busy. */
+	ownerBusy?: () => boolean;
 	/** inventory duty (phase 9): findings as alerts (true, AGENT_INVENTORY_ALERTS=1) or Watch-feed info only (observe mode,
 	 *  false, the default). Optional so older callers and tests keep observe mode. */ inventoryAlerts?: boolean;
 	/** when the agent process started (default: when this module was loaded); tests set it (REVIEW-3) */ startedAt?: number;
@@ -426,8 +430,8 @@ export const DUTIES: Record<string, Duty> = {
 			// decision model is asked too, AFTER the main judge, and only counted and recorded (withClefShadow): verdicts and
 			// the cache key stay the main judge's (the cache key is built from d.modelId alone).
 			const main = ollamaJudge({ ollamaUrl: d.ollamaUrl, model: d.modelId, token: d.ollamaToken, log: d.log });
-			const judge = d.shadowJudge ? withClefShadow(main, clefAsk({ ollamaUrl: d.ollamaUrl, model: d.shadowJudge.model, token: d.ollamaToken, log: d.log }),
-				{ record: d.shadowJudge.record, log: d.log }) : main;
+			const judge = d.shadowJudge ? withClefShadow(main, clefAsk({ ollamaUrl: d.ollamaUrl, model: d.shadowJudge.model, token: d.ollamaToken, log: d.log, keepLoaded: d.shadowJudge.keepLoaded }),
+				{ record: d.shadowJudge.record, log: d.log, busy: d.ownerBusy ?? (() => true) }) : main;
 			return runSweep(sweep, prev, judge, { model: d.modelId, alerts: d.logAlerts, winAlerts: d.logWinAlerts === true });
 		},
 	},

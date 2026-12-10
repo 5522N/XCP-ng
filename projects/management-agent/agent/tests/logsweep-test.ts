@@ -346,6 +346,8 @@ check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperat
 	// A fake /v1/systemone that answers `choice` for every question with probability p, and records every request.
 	const seenReq: { url: string; body: any; auth?: string }[] = [];
 	const clefFetch = (choice: string | ((id: string) => string), p = 0.9, opts: { status?: number; usage?: number; drop?: string; probs?: any } = {}) => (async (url: any, init: any) => {
+		// The unload call after the judging (roadmap 0.2) is not a decision request: answered and not recorded here (its own block below checks it).
+		if (String(url).endsWith("/api/chat")) return new Response("{}", { status: 200 });
 		const body = JSON.parse(init.body);
 		seenReq.push({ url: String(url), body, auth: init.headers?.authorization });
 		const answers = Object.fromEntries(Object.keys(body.questions).filter((id) => id !== opts.drop).map((id) => {
@@ -408,6 +410,49 @@ check("ollamaJudge: native /api/chat, schema-constrained, thinking off, temperat
 	check("shadow via runSweep: the summary carries the shadow's note; without the shadow it does not", /clef shadow: agreed 0 of 2/.test(shadowed.summary) && !/clef shadow/.test(plain.summary), shadowed.summary);
 	const cached = await runSweep(sw, { ...shadowed.state, seen: {} }, withClefShadow(mainJ, clefAsk({ ollamaUrl: "http://x:1/v1", model: "clef", fetchFn: clefFetch("routine") })), { model: "m1", alerts: true, now: now + 3600_000 });
 	check("shadow via runSweep: no note when every kind was already cached (no judge asked)", !/clef shadow/.test(cached.summary), cached.summary);
+
+	// Roadmap 0.2 (2026-12-10): keep the shadow judge out of the owner's way. After a sweep's judging the judge model is
+	// unloaded (keep_alive 0 on Ollama's documented unload call, POST /api/chat with no messages: the proxy allows it);
+	// the judge is skipped while an owner submission waits or runs, and that is counted as skipped_busy.
+	{
+		const unloads: any[] = [];
+		const wrapFetch = (inner: typeof fetch) => (async (url: any, init: any) => {
+			if (String(url).endsWith("/api/chat")) { unloads.push({ url: String(url), body: JSON.parse(init.body), auth: init.headers?.authorization }); return new Response("{}", { status: 200 }); }
+			return inner(url, init);
+		}) as unknown as typeof fetch;
+		unloads.length = 0;
+		await clefAsk({ ollamaUrl: "http://x:1/v1", model: "clef", fetchFn: wrapFetch(clefFetch("act")), token: "t".repeat(40) })(two);
+		check("keep_alive: after the judging the judge model is unloaded once (POST /api/chat, keep_alive 0, no messages, proxy token)",
+			unloads.length === 1 && unloads[0].url === "http://x:1/api/chat" && unloads[0].body.model === "clef" && unloads[0].body.keep_alive === 0
+			&& unloads[0].body.messages === undefined && unloads[0].auth === `Bearer ${"t".repeat(40)}`, JSON.stringify(unloads));
+		unloads.length = 0;
+		await clefAsk({ ollamaUrl: "http://x:1/v1", model: "clef", fetchFn: wrapFetch(clefFetch("act")), keepLoaded: true })(two);
+		check("keep_alive: AGENT_LOGSWEEP_JUDGE_KEEP (keepLoaded) sends no unload", unloads.length === 0);
+		unloads.length = 0;
+		const lines = Array.from({ length: CLEF_BATCH + 1 }, (_, i) => G("vm1", i));
+		await clefAsk({ ollamaUrl: "http://x:1/v1", model: "clef", fetchFn: wrapFetch(clefFetch("act")) })(lines);
+		check("keep_alive: several batches in one sweep are unloaded once, at the end (no reload between batches)", unloads.length === 1);
+		const logs: string[] = [];
+		const failing = (async (url: any, init: any) => (String(url).endsWith("/api/chat") ? new Response("no", { status: 500 }) : clefFetch("act")(url, init))) as unknown as typeof fetch;
+		const ans = await clefAsk({ ollamaUrl: "http://x:1/v1", model: "clef", fetchFn: failing, log: (m) => logs.push(m) })(two);
+		check("keep_alive: a failed unload changes no answer and is logged on one line", ans.every((a) => a?.verdict === "act") && logs.some((l) => /unload/.test(l) && !l.includes("\n")), JSON.stringify(logs));
+
+		// Busy queue: the judge is not asked, the verdicts are the main judge's, and the skip is counted.
+		let asked = 0;
+		const countAsk = async (gs: Group[]) => { asked++; return gs.map(() => ({ verdict: "act" as const, p: 0.9, probs: { routine: 0.05, watch: 0.05, act: 0.9 } })); };
+		const busyJ = withClefShadow(mainJ, countAsk, { busy: () => true });
+		const vb = await busyJ(two);
+		check("skipped_busy: with an owner submission open the judge is not asked, the verdicts stay the main judge's", asked === 0 && JSON.stringify(vb) === JSON.stringify(["act", "watch"]));
+		check("skipped_busy: the note counts it", /skipped_busy 1/.test(busyJ.note?.() ?? ""), String(busyJ.note?.()));
+		const throwJ = withClefShadow(mainJ, countAsk, { busy: () => { throw new Error("queue unreadable"); } });
+		await throwJ(two);
+		check("skipped_busy: an unreadable queue counts as busy (skip, never judge blind)", asked === 0 && /skipped_busy 1/.test(throwJ.note?.() ?? ""));
+		const freeJ = withClefShadow(mainJ, countAsk, { busy: () => false });
+		await freeJ(two);
+		check("skipped_busy: with a free queue the judge is asked as before", asked === 1 && /clef shadow: agreed/.test(freeJ.note?.() ?? "") && !/skipped_busy/.test(freeJ.note?.() ?? ""));
+		const busySweep = await runSweep(sw, null, busyJ, { model: "m1", alerts: true, now });
+		check("skipped_busy: it shows in the sweep summary and the events equal an unshadowed sweep's", /skipped_busy 1/.test(busySweep.summary) && JSON.stringify(busySweep.events) === JSON.stringify(plain.events), busySweep.summary);
+	}
 }
 
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");

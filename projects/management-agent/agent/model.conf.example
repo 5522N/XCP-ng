@@ -35,6 +35,10 @@ AGENT_LOGSWEEP_WIN_ALERTS=0
 # (llm/model-digest.py record ... agent-llm-judge.json). Empty = off. Needs up.sh.
 AGENT_LOGSWEEP_JUDGE=
 AGENT_LOGSWEEP_JUDGE_MODE=off
+# 1 = leave the judge model loaded between sweeps (opt-out). Default (unset or 0): it is unloaded after each sweep's judging,
+# and the judge is skipped (counted as skipped_busy in the sweep summary) while an owner submission is waiting or running,
+# so it never competes with the owner's questions for memory or the GPU (roadmap 0.2, 2026-12-10). Needs up.sh.
+AGENT_LOGSWEEP_JUDGE_KEEP=0
 
 # Optional (phase 9). The inventory duty (agent/src/duties.ts), which reads the broker's VM inventory every 30 minutes:
 # security updates pending over 14 days, a reboot pending over 3 days, a watched unit not active, the running kernel not

@@ -225,7 +225,8 @@ export const CLEF_STATE_HEAD = "Each numbered line below is one kind of message 
 /** Ask clef about each group. Returns one ClefAnswer per group (index-aligned), null for every group of a call that
  *  failed or answered out of shape: HTTP error (the LLM proxy's 403 included), a missing id, a choice outside the three
  *  verdicts, a probability that is not a number from 0 to 1, or input that came near the truncation limit. */
-export function clefAsk(opts: { ollamaUrl: string; model: string; token?: string; timeoutMs?: number; fetchFn?: typeof fetch; log?: (m: string) => void }) {
+export function clefAsk(opts: { ollamaUrl: string; model: string; token?: string; timeoutMs?: number; fetchFn?: typeof fetch; log?: (m: string) => void;
+	/** AGENT_LOGSWEEP_JUDGE_KEEP (model.conf): leave the judge model loaded after the judging (the pre-2026-12-10 behaviour). */ keepLoaded?: boolean }) {
 	const base = opts.ollamaUrl.replace(/\/v1\/?$/, "");
 	const f = opts.fetchFn ?? fetch;
 	return async (groups: Group[]): Promise<ClefAnswer[]> => {
@@ -259,8 +260,27 @@ export function clefAsk(opts: { ollamaUrl: string; model: string; token?: string
 				opts.log?.(`log sweep: clef shadow judge gave no answer for ${batch.length} message kind(s): ${String(e?.message ?? e).slice(0, 160)}`);
 			}
 		}
+		if (groups.length && !opts.keepLoaded) await unloadModel();
 		return out;
 	};
+
+	/** Roadmap 0.2 (2026-12-10): unload the judge once all batches are answered, so it does not sit in memory beside the
+	 *  main model between sweeps (interactive model calls slowed from a median of 19 s to 110 s from the day it was loaded;
+	 *  probably memory contention, not proven). Ollama's documented unload is keep_alive 0 on a call with no prompt or
+	 *  messages; it is sent to /api/chat, which the LLM proxy lets the agent token reach. NOT on the /v1/systemone batches:
+	 *  whether that decision endpoint honours keep_alive is unverified, and a per-batch 0 would reload the model for every
+	 *  batch. Best effort: a failure is logged and changes nothing (the model then unloads on Ollama's own idle timer). */
+	async function unloadModel() {
+		try {
+			const r = await f(`${base}/api/chat`, {
+				method: "POST", headers: { "content-type": "application/json", ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}) }, signal: AbortSignal.timeout(15_000),
+				body: JSON.stringify({ model: opts.model, keep_alive: 0 }),
+			});
+			if (!r.ok) throw new Error(`HTTP ${r.status}`);
+		} catch (e: any) {
+			opts.log?.(`log sweep: clef shadow judge could not be unloaded: ${String(e?.message ?? e).replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 120)}`);
+		}
+	}
 }
 
 /** One compared verdict, for the record file (the guest's line cut short: it is guest text, kept as data). */
@@ -269,11 +289,19 @@ export type ShadowRecord = { vm: string; unit: string; example: string; prio: nu
 /** Wrap the main judge with clef in shadow: the main judge's verdicts are returned UNCHANGED; clef is asked afterwards
  *  and only counted (note()) and recorded. Nothing clef does (an error, a hang up to its time limit, a wrong shape)
  *  can change a verdict. */
-export function withClefShadow(judge: JudgeFn, ask: (groups: Group[]) => Promise<ClefAnswer[]>, opts: { record?: (r: ShadowRecord[]) => void; log?: (m: string) => void } = {}): JudgeFn {
+export function withClefShadow(judge: JudgeFn, ask: (groups: Group[]) => Promise<ClefAnswer[]>, opts: { record?: (r: ShadowRecord[]) => void; log?: (m: string) => void;
+	/** Roadmap 0.2: true while an owner submission waits or runs. Then the judge is NOT asked (counted as skipped_busy), so the
+	 *  shadow never competes with the owner for the model. A throw counts as busy: an unreadable queue never lets it judge blind.
+	 *  Undefined = never busy (the pure function, as before). */ busy?: () => boolean } = {}): JudgeFn {
 	let note: string | undefined;
 	const fn = (async (groups: Group[]) => {
 		const verdicts = await judge(groups);
 		note = undefined;
+		if (groups.length && opts.busy) {
+			let busy = true;
+			try { busy = opts.busy(); } catch (e: any) { opts.log?.(`log sweep: clef shadow judge skipped, queue unreadable: ${String(e?.message ?? e).slice(0, 120)}`); }
+			if (busy) { note = "clef shadow: skipped_busy 1 (an owner submission was open)"; return verdicts; }
+		}
 		let answers: ClefAnswer[] = groups.map(() => null);
 		try { answers = await ask(groups); } catch (e: any) { opts.log?.(`log sweep: clef shadow judge failed: ${String(e?.message ?? e).slice(0, 160)}`); }
 		const recs: ShadowRecord[] = groups.map((g, i) => {

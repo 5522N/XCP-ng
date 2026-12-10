@@ -31,6 +31,7 @@ services:
       # Log sweep shadow judge (2026-12-08): a decision model asked after the main judge, never deciding (model.conf).
       LOGSWEEP_JUDGE: ${AGENT_LOGSWEEP_JUDGE:-}
       LOGSWEEP_JUDGE_MODE: ${AGENT_LOGSWEEP_JUDGE_MODE:-off}
+      LOGSWEEP_JUDGE_KEEP: ${AGENT_LOGSWEEP_JUDGE_KEEP:-0}
       # Inventory duty findings (phase 9): "1" = alerts (triage investigates them), "0" = Watch-feed info only (observe mode; model.conf).
       INVENTORY_ALERTS: ${AGENT_INVENTORY_ALERTS:-0}
       TZ: Europe/London                                    # standing duties' daily times are local (duties.ts)
