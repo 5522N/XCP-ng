@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULT_BACKGROUND, DEFAULT_KEEP_RECENT, DEFAULT_RESERVE, compactionLine, compactionThresholds, resolveCompaction } from "../src/compaction.ts";
+import { resolveIdleCompact } from "../src/compactor.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -69,6 +70,38 @@ try {
 		const r = sh([`AGENT_COMPACT_${k}=${v}`]);
 		check(`model.sh: refuses a non-integer ${k} "${v}"`, !r.ok && new RegExp(`AGENT_COMPACT_${k}.*whole number`).test(r.err), r.err);
 	}
+	// AGENT_IDLE_COMPACT (Wave 1 speed task 2, src/compactor.ts): accepted by the line rule, default 1, only 0 or 1.
+	const idle = (lines: string[], env: Record<string, string> = {}) => {
+		const f = join(dir, `m${n++}.conf`);
+		writeFileSync(f, ["AGENT_MODEL=test:1", ...lines].join("\n") + "\n");
+		const r = spawnSync("zsh", ["-c", 'source "$1" || exit 1; print -r -- "$AGENT_IDLE_COMPACT"', "x", join(here, "../model.sh")],
+			{ env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", MODEL_CONF: f, ...env }, encoding: "utf8" });
+		return { ok: r.status === 0, out: r.stdout.trim(), err: r.stderr };
+	};
+	check("model.sh: AGENT_IDLE_COMPACT defaults to 1 (on)", idle([]).out === "1");
+	check("model.sh: an AGENT_IDLE_COMPACT=0 line is accepted and passed through", idle(["AGENT_IDLE_COMPACT=0"]).ok && idle(["AGENT_IDLE_COMPACT=0"]).out === "0");
+	const ri = idle(["AGENT_IDLE_COMPACT=yes"]);
+	check("model.sh: refuses an AGENT_IDLE_COMPACT other than 0 or 1", !ri.ok && /AGENT_IDLE_COMPACT.*0 or 1/.test(ri.err), ri.err);
+	const both = (lines: string[]) => {
+		const f = join(dir, `m${n++}.conf`);
+		writeFileSync(f, ["AGENT_MODEL=test:1", ...lines].join("\n") + "\n");
+		const r = spawnSync("zsh", ["-c", 'source "$1" || exit 1; print -r -- "$AGENT_IDLE_COMPACT_THRESHOLD $AGENT_IDLE_COMPACT_IDLE_S"', "x", join(here, "../model.sh")],
+			{ env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", MODEL_CONF: f }, encoding: "utf8" });
+		return { ok: r.status === 0, out: r.stdout.trim(), err: r.stderr };
+	};
+	check("model.sh: AGENT_IDLE_COMPACT_THRESHOLD and _IDLE_S default to 32768 and 300", both([]).out === "32768 300");
+	check("model.sh: configured values are passed through", both(["AGENT_IDLE_COMPACT_THRESHOLD=40000", "AGENT_IDLE_COMPACT_IDLE_S=600"]).out === "40000 600");
+	for (const [k, v, re] of [["THRESHOLD", "3e4", /THRESHOLD.*whole number/], ["THRESHOLD", "-5", /THRESHOLD.*whole number/], ["IDLE_S", "1.5", /IDLE_S.*30 to 86400/], ["IDLE_S", "29", /IDLE_S.*30 to 86400/], ["IDLE_S", "86401", /IDLE_S.*30 to 86400/]] as const) {
+		const r = both([`AGENT_IDLE_COMPACT_${k}=${v}`]);
+		check(`model.sh: refuses AGENT_IDLE_COMPACT_${k}=${v}`, !r.ok && re.test(r.err), r.err);
+	}
+	// The same values must agree between the shell and the TypeScript rules (resolveIdleCompact).
+	for (const [t, i] of [["32768", "300"], ["1", "30"], ["0", "86400"], ["3e4", "300"], ["32768", "29"], ["32768", "86401"], ["032768", "0300"]]) {
+		let ts = true; try { resolveIdleCompact({ threshold: t, idleS: i }, 20000); } catch { ts = false; }
+		const sh2 = both([`AGENT_IDLE_COMPACT_THRESHOLD=${t}`, `AGENT_IDLE_COMPACT_IDLE_S=${i}`]).ok;
+		check(`idle settings: shell and TypeScript agree on threshold ${t}, idle ${i}`, ts === sh2, `ts ${ts}, sh ${sh2}`);
+	}
+	check("model.sh: the example file passes (it lists AGENT_IDLE_COMPACT)", spawnSync("zsh", ["-c", 'source "$1"', "x", join(here, "../model.sh")], { env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", MODEL_CONF: join(here, "../model.conf.example") } }).status === 0);
 	const r4 = sh(["AGENT_COMPACT_RESERVE=010000"]);
 	check("model.sh: a leading zero is read as base ten, not octal", r4.ok && r4.out.startsWith("010000"), r4.err);
 	// The same combinations must agree between the shell and the TypeScript rules.

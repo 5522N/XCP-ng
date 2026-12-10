@@ -28,9 +28,10 @@
   fi
   while IFS= read -r line || [[ -n $line ]]; do
     [[ $line =~ '^[[:space:]]*(#|$)' ]] && continue          # comment or blank line
-    # Keys: AGENT_MODEL*, AGENT_COMPACT*, AGENT_LOGSWEEP* and (phase 9) AGENT_INVENTORY*; any other line is refused.
-    if [[ ! $line =~ '^(AGENT_(MODEL|COMPACT|LOGSWEEP|INVENTORY)[A-Z0-9_]*)=(.*)$' ]]; then
-      print -u2 "model.sh: malformed line in $f (want AGENT_MODEL...=value, AGENT_LOGSWEEP...=value or AGENT_INVENTORY...=value): ${line[1,60]}"
+    # Keys: AGENT_MODEL*, AGENT_COMPACT*, AGENT_LOGSWEEP*, (phase 9) AGENT_INVENTORY* and (Wave 1 speed task 2)
+    # AGENT_IDLE_COMPACT*; any other line is refused.
+    if [[ ! $line =~ '^(AGENT_(MODEL|COMPACT|LOGSWEEP|INVENTORY|IDLE_COMPACT)[A-Z0-9_]*)=(.*)$' ]]; then
+      print -u2 "model.sh: malformed line in $f (want AGENT_MODEL...=value, AGENT_COMPACT...=value, AGENT_LOGSWEEP...=value, AGENT_INVENTORY...=value or AGENT_IDLE_COMPACT=value): ${line[1,60]}"
       return 1
     fi
     k=$match[1] v=$match[3]
@@ -49,6 +50,9 @@
   [[ -n ${AGENT_LOGSWEEP_ALERTS-} ]] || typeset -g AGENT_LOGSWEEP_ALERTS=0
   [[ -n ${AGENT_LOGSWEEP_WIN_ALERTS-} ]] || typeset -g AGENT_LOGSWEEP_WIN_ALERTS=0
   [[ -n ${AGENT_INVENTORY_ALERTS-} ]] || typeset -g AGENT_INVENTORY_ALERTS=0
+  [[ -n ${AGENT_IDLE_COMPACT-} ]] || typeset -g AGENT_IDLE_COMPACT=1
+  [[ -n ${AGENT_IDLE_COMPACT_THRESHOLD-} ]] || typeset -g AGENT_IDLE_COMPACT_THRESHOLD=32768
+  [[ -n ${AGENT_IDLE_COMPACT_IDLE_S-} ]] || typeset -g AGENT_IDLE_COMPACT_IDLE_S=300
 
   # An Ollama model name: name[:tag], optionally namespace/name; letters, digits, . _ - only.
   if [[ ! ${AGENT_MODEL-} =~ '^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)?(:[A-Za-z0-9._-]+)?$' ]]; then
@@ -106,6 +110,21 @@
   # Inventory duty findings (phase 9) as alerts (1) or Watch-feed info only (0, observe mode: the default).
   if [[ $AGENT_INVENTORY_ALERTS != [01] ]]; then
     print -u2 "model.sh: AGENT_INVENTORY_ALERTS in $f must be 0 or 1: '$AGENT_INVENTORY_ALERTS'"
+    return 1
+  fi
+  # Idle compaction (Wave 1 speed task 2; agent/src/compactor.ts): 1 = on (the default), 0 = off.
+  if [[ $AGENT_IDLE_COMPACT != [01] ]]; then
+    print -u2 "model.sh: AGENT_IDLE_COMPACT in $f must be 0 or 1: '$AGENT_IDLE_COMPACT'"
+    return 1
+  fi
+  # Its threshold in tokens (the agent raises it to keep-recent + 4096 when lower, and says so) and its idle period in
+  # seconds, 30 to 86400 (agent/src/compactor.ts resolveIdleCompact holds the same rules).
+  if [[ ! $AGENT_IDLE_COMPACT_THRESHOLD =~ '^[0-9]{1,9}$' ]]; then
+    print -u2 "model.sh: AGENT_IDLE_COMPACT_THRESHOLD in $f must be a whole number of tokens: '$AGENT_IDLE_COMPACT_THRESHOLD'"
+    return 1
+  fi
+  if [[ ! $AGENT_IDLE_COMPACT_IDLE_S =~ '^[0-9]{1,9}$' ]] || (( 10#$AGENT_IDLE_COMPACT_IDLE_S < 30 || 10#$AGENT_IDLE_COMPACT_IDLE_S > 86400 )); then
+    print -u2 "model.sh: AGENT_IDLE_COMPACT_IDLE_S in $f must be a whole number of seconds from 30 to 86400: '$AGENT_IDLE_COMPACT_IDLE_S'"
     return 1
   fi
   return 0

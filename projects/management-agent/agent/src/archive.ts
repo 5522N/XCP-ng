@@ -22,11 +22,29 @@ const DAY_MS = 86_400_000;
 export type ArchiveRecord = { at: string; by: "owner" | "auto"; last_active?: string | null };
 export type ArchiveMap = Record<string, ArchiveRecord>;
 
+/** pi-durable's compaction summary entry kind (CompactionEntry in pi-durable's entries.js). */
+export const COMPACTION_ENTRY_KIND = "pi.compaction";
+
 /** The newest model timestamp (ms since the epoch) among transcript entries, or undefined when none carries one.
- *  `entries` are raw pi-durable entries in any order; bookkeeping entries without a model message are skipped. */
+ *  `entries` are raw pi-durable entries in any order; bookkeeping entries without a model message are skipped, and so
+ *  are compaction summaries (since Wave 1 speed task 2): a summary carries a model timestamp, but it is the agent's own
+ *  housekeeping, not use. Without this the idle compactor (compactor.ts) would reset the very clocks it and the archive
+ *  sweep read. */
 export function lastActivity(entries: any[]): number | undefined {
 	let best: number | undefined;
 	for (const e of entries ?? []) {
+		if (e?.kind === COMPACTION_ENTRY_KIND) continue;
+		const t = e?.model?.[0]?.timestamp;
+		if (typeof t === "number" && Number.isFinite(t) && t > 0 && (best === undefined || t > best)) best = t;
+	}
+	return best;
+}
+
+/** The newest compaction summary's model timestamp among the entries, or undefined when none is among them. */
+export function lastCompaction(entries: any[]): number | undefined {
+	let best: number | undefined;
+	for (const e of entries ?? []) {
+		if (e?.kind !== COMPACTION_ENTRY_KIND) continue;
 		const t = e?.model?.[0]?.timestamp;
 		if (typeof t === "number" && Number.isFinite(t) && t > 0 && (best === undefined || t > best)) best = t;
 	}

@@ -10,7 +10,8 @@
 // classification, not strictly by arrival, and waitMs includes the classification time.
 // Compaction summaries: only a non-blocking threshold compaction (nobody waits for it) is background; a BLOCKING one (the
 // generation waits on it) or a manual one keeps its conversation's class (ruling of fix round 1), or an owner answer
-// could wait behind every queued triage call.
+// could wait behind every queued triage call. Exception (task 2): the idle compactor's manual compaction, which nobody
+// waits for, is background (ClassifierReaders.idleCompacting).
 //
 // Two ways in:
 //   - wrapStreams(inner, classOf): wraps pi-ai's ProviderStreams (the OpenAI-completions API object) so every
@@ -60,6 +61,11 @@ export interface Scheduler {
 	queueDepth(): Record<CallClass, number>;
 	/** The records kept in memory, oldest first (a copy). */
 	records(): CallRecord[];
+	/** How long (ms) no call of any of `classes` has been queued or running: 0 while one waits or runs, otherwise the time
+	 *  since the last such call ended (or left its queue), counted from the scheduler's creation when none has been seen,
+	 *  so a fresh start waits the full period. Calls still being classified (before they join a queue) are not seen.
+	 *  Used by the idle compactor (compactor.ts; Wave 1 speed plan task 2) to stay off the owner's and triage's way. */
+	idleFor(classes: readonly CallClass[]): number;
 	readonly retryWindowMs: number;
 }
 
@@ -104,6 +110,9 @@ export type ClassifierReaders = {
 	/** The names document: conversation name → id. */ names: () => Promise<Record<string, number>>;
 	/** pi-durable's provider session id of a conversation (ProviderDoc), undefined when it has none yet. */ sessionOf: (id: number) => Promise<string | undefined>;
 	/** The compactions listed in a conversation's LiveDoc (each with trigger and blocking). */ compactionsOf: (id: number) => Promise<{ trigger?: string; blocking?: boolean }[] | undefined>;
+	/** Is the idle compactor (compactor.ts) compacting this conversation now? Its compaction is pi-durable's MANUAL one
+	 *  (Conversation.compact()), which would otherwise keep the conversation's class: an idle compaction of an owner
+	 *  conversation must not jump ahead of triage or count as an owner call. Optional (absent: never). */ idleCompacting?: (id: number) => boolean;
 	/** Clock in epoch ms. */ now?: () => number;
 };
 /** The classifier, plus register(): tell it about a conversation (name and id) as soon as it is created, so its first
@@ -161,6 +170,9 @@ export function createConversationClassifier(r: ClassifierReaders): Conversation
 			if (isSummariserRequest(context, options as any)) {
 				const listed = (await r.compactionsOf(id)) ?? [];
 				if (listed.length > 0 && listed.every((c) => c?.blocking === false && c?.trigger !== "manual")) return "background";
+				// The idle compactor's own (manual) compaction: background, unless a BLOCKING compaction is listed too (an owner
+				// generation that crossed the blocking line meanwhile waits on it, so it keeps the conversation's class).
+				if (listed.length > 0 && r.idleCompacting?.(id) === true && listed.every((c) => c?.blocking === false)) return "background";
 			}
 			return own;
 		} catch { return "owner"; }
@@ -201,12 +213,17 @@ export function createScheduler(opts: SchedulerOptions = {}): Scheduler {
 	type Waiter = { grant: () => void };
 	const queues: Record<CallClass, Waiter[]> = { owner: [], triage: [], background: [] };
 	let busy = false;
+	/** The class of the call holding the slot (undefined while the slot is free). */
+	let running: CallClass | undefined;
+	/** When a call of each class last ended or left its queue; the scheduler's creation time until then (idleFor). */
+	const created = now();
+	const lastEnd: Record<CallClass, number> = { owner: created, triage: created, background: created };
 	/** Give the free slot to the first waiter of the highest class. */
 	function pump() {
 		if (busy) return;
 		for (const c of ORDER) {
 			const w = queues[c].shift();
-			if (w) { busy = true; w.grant(); return; }
+			if (w) { busy = true; running = c; w.grant(); return; }
 		}
 	}
 	/** Wait for the slot. Resolves with a release function (safe to call more than once). A signal that aborts while
@@ -215,11 +232,11 @@ export function createScheduler(opts: SchedulerOptions = {}): Scheduler {
 		return new Promise((resolve, reject) => {
 			if (signal?.aborted) { reject(signal.reason ?? new Error("aborted")); return; }
 			let released = false;
-			const release = () => { if (released) return; released = true; busy = false; pump(); };
+			const release = () => { if (released) return; released = true; busy = false; running = undefined; lastEnd[cls] = now(); pump(); };
 			const waiter: Waiter = { grant: () => { signal?.removeEventListener("abort", onAbort); resolve(release); } };
 			const onAbort = () => {
 				const q = queues[cls], i = q.indexOf(waiter);
-				if (i >= 0) { q.splice(i, 1); reject(signal?.reason ?? new Error("aborted")); }
+				if (i >= 0) { q.splice(i, 1); lastEnd[cls] = now(); reject(signal?.reason ?? new Error("aborted")); }
 			};
 			signal?.addEventListener("abort", onAbort, { once: true });
 			queues[cls].push(waiter);
@@ -369,6 +386,15 @@ export function createScheduler(opts: SchedulerOptions = {}): Scheduler {
 		},
 		queueDepth: () => ({ owner: queues.owner.length, triage: queues.triage.length, background: queues.background.length }),
 		records: () => mem.slice(),
+		idleFor(classes) {
+			let last = -Infinity;
+			for (const c of classes) {
+				if (!ORDER.includes(c)) continue;
+				if (queues[c].length > 0 || running === c) return 0;
+				if (lastEnd[c] > last) last = lastEnd[c];
+			}
+			return last === -Infinity ? 0 : Math.max(0, now() - last);
+		},
 	};
 }
 
