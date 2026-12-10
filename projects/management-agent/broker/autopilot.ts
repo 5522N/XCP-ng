@@ -334,6 +334,26 @@ export function createAutopilot(d: AutopilotDeps) {
 		st.announced[key] = period;
 		await d.logmd(`Autopilot** ${text}`); await d.notify("vmh000 autopilot", text.slice(0, 240));
 	}
+	/** W0.6: true the first time `key` comes up in a period (default: per day), and marks it announced; the caller then
+	 *  says it in a combined line (see the keep-running loop) instead of once() saying it in a line of its own. */
+	function firstToday(key: string, period = day(now())): boolean {
+		if (st.announced[key] === period) return false;
+		st.announced[key] = period;
+		return true;
+	}
+	/** W0.6 (roadmap hygiene): the per-VM "does not exist" and "halted by itself" notes of ONE tick as ONE LOG.md line and one
+	 *  notification (a host restart made one line per keep-running VM). Each VM is still named once a day at most
+	 *  (firstToday); `total` is the number of keep-running VMs, so "all of them absent" can say what it probably means. */
+	async function sayKeepRunning(absent: string[], halted: string[], total: number) {
+		const list = (l: string[]) => `${l.slice(0, 8).join(", ")}${l.length > 8 ? ` and ${l.length - 8} more` : ""}`;
+		const vms = (n: number) => `${n} keep-running VM${n === 1 ? "" : "s"}`;
+		const parts: string[] = [];
+		if (absent.length) parts.push(`${vms(absent.length)} absent (${list(absent)})${absent.length === total && total > 1 ? ": probably the host restarting, or remediation.json names VMs that do not exist" : ": not found on the host (remediation.json)"}`);
+		if (halted.length) parts.push(`${vms(halted.length)} halted by itself, with no shutdown through XO/xe (${list(halted)}): started when the grace time ends unless tagged maintenance`);
+		if (!parts.length) return;
+		const text = parts.join("; ");
+		await d.logmd(`Autopilot** ${text}`); await d.notify("vmh000 autopilot", text.slice(0, 240));
+	}
 	/** Settle the outcomes of runbook plans started earlier. */
 	async function settle() {
 		for (const [key, id] of Object.entries(st.running)) {
@@ -431,9 +451,10 @@ export function createAutopilot(d: AutopilotDeps) {
 				// (2026-12-01): the fix is on branch fix/autopilot, commit a33d539 (this line with "> 0.5", plus its check).
 				const netSuspect = probed >= 2 && failing / probed >= 0.5;
 				if (netSuspect) await once("net-suspect", `${failing} of ${probed} keep-running VMs do not answer: probably the Mac's network or the host, so no VM is rebooted`);
+				const absent: string[] = [], halted: string[] = []; // W0.6: said in one line after the loop
 				for (const v of vms) {
 					const hold = v.tags.includes("maintenance") ? "maintenance" : v.tags.includes("contained") ? "contained" : undefined;
-					if (v.power === "missing") { await once(`missing:${v.name}`, `keep-running VM ${v.name} does not exist (remediation.json)`); continue; }
+					if (v.power === "missing") { if (firstToday(`missing:${v.name}`)) absent.push(v.name); continue; }
 					// start
 					if (v.power === "halted") {
 						if (hold) { delete st.haltSeen[v.name]; continue; }
@@ -445,7 +466,7 @@ export function createAutopilot(d: AutopilotDeps) {
 						}
 						st.haltSeen[v.name] ??= t;
 						const due = st.haltSeen[v.name] + c.start_grace_min * MIN;
-						if (t < due) { await once(`halt:${v.name}`, `${v.name} halted by itself (no shutdown through XO/xe): starting it at ${new Date(due).toTimeString().slice(0, 5)} unless you tag it maintenance`); continue; }
+						if (t < due) { if (firstToday(`halt:${v.name}`)) halted.push(`${v.name} at ${new Date(due).toTimeString().slice(0, 5)}`); continue; }
 						// The grace clock restarts only once a start actually ran (a busy lock retries next cycle).
 						if (await run("start", v.name, "rb_start", { vm: v.name, uuid: v.uuid, probe: c.keep_running[v.name].probe }, `Start ${v.name} (keep-running; it halted by itself)`, "halted without a shutdown through XO/xe"))
 							delete st.haltSeen[v.name];
@@ -474,6 +495,7 @@ export function createAutopilot(d: AutopilotDeps) {
 							if (units.includes(u)) await run("service", `${v.name}/${u}`, "rb_service", { vm: v.name, unit: u }, `Restart ${u} on ${v.name} (failed)`, "unit failed, on the allow-list");
 					}
 				}
+				await sayKeepRunning(absent, halted, names.length);
 				if (serviceDue) st.lastServiceCheck = t;
 			});
 			await part(async () => {

@@ -93,6 +93,28 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
 		check("autopilot start: a contained VM is never started", plans.length === 0);
 
+		// W0.6 (hygiene): the per-VM "does not exist" / "halted by itself" notes of one tick are ONE LOG.md line with a count,
+		// each VM still at most once a day: a host restart no longer writes one line per keep-running VM.
+		{
+			host = { a: { power: "missing" }, b: { power: "missing" }, c: { power: "missing" } }; up = {}; // as krScript prints a name xe does not find
+			ap = fresh(); now = NOW; logs = [];
+			await ap.tick();
+			const first = logs.filter((l) => /keep-running VM/.test(l));
+			now += 60_000; await ap.tick(); now += 60_000; await ap.tick();
+			const later = logs.filter((l) => /keep-running VM/.test(l));
+			check("W0.6 autopilot: three absent keep-running VMs in one tick give ONE LOG.md line with the count, and the next ticks none",
+				first.length === 1 && /^Autopilot\*\* 3 keep-running VMs absent \(a, b, c\): probably the host restarting/.test(first[0]) && later.length === 1, JSON.stringify(later));
+			host = { a: { power: "halted" }, b: { power: "halted" }, c: { power: "running", ip: "198.51.100.3" } }; up = { "198.51.100.3": true };
+			ap = fresh(); now = NOW; logs = [];
+			await ap.tick(); now += 60_000; await ap.tick();
+			const h = logs.filter((l) => /halted by itself/.test(l));
+			check("W0.6 autopilot: two VMs halted by themselves in one tick give one line naming both, said once", h.length === 1 && /2 keep-running VMs halted by itself.*\(a at \d\d:\d\d, b at \d\d:\d\d\)/.test(h[0]), JSON.stringify(h));
+			host = { a: { power: "halted" }, b: { power: "missing" }, c: { power: "running", ip: "198.51.100.3" } };
+			ap = fresh(); now = NOW; logs = [];
+			await ap.tick();
+			const mix = logs.filter((l) => /keep-running VM/.test(l));
+			check("W0.6 autopilot: one absent and one halted in the same tick share one line", mix.length === 1 && /1 keep-running VM absent \(b\): not found on the host/.test(mix[0]) && /1 keep-running VM halted by itself/.test(mix[0]), JSON.stringify(mix));
+		}
 		// reboot: silent for 15 min after passing before; not when most probes fail (the Mac's network).
 		host = { a: { power: "running", ip: "198.51.100.1" }, b: { power: "running", ip: "198.51.100.2" }, c: { power: "running", ip: "198.51.100.3" } };
 		up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true };
