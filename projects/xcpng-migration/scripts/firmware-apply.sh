@@ -68,7 +68,9 @@
 #
 # Time limits (R7: a hung job would hold a maintenance lock that silences the hardware monitor). Every external call is
 # bounded: curl by --max-time, ssh by ConnectTimeout/ServerAlive AND lim() below, which ends the whole process group;
-# every wait loop by SECONDS. The values are the T_* constants below; the worst case of the dom0 path is about 3.5 h.
+# every wait loop by SECONDS. The values are the T_* constants below. The dom0 path's theoretical worst case is
+# about 3 h plus up to 27 min per guest (shutdown call, halt wait, start call; typical total about 25 min): long, but
+# finite, and each limit is a point where the job fails rather than hangs.
 set -u
 umask 077
 here=${0:A:h}
