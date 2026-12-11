@@ -51,7 +51,7 @@ export const MASKED_LEVEL = "folded";
 export const ALL_CLEAR = (why: string) => `maintenance ${whyText(why)} ended; all clear`;
 /** Incon N1: the Watch-feed line (instead of ALL_CLEAR) when the only alerts still wrong were suppressed ledger repeats:
  *  code-written plus the why and a count, never alert text. */
-export const REPEATS_LINE = (why: string, n: number) => `maintenance ${whyText(why)} ended; ${n} repeat alert(s) still wrong, investigated before and not again`;
+export const REPEATS_LINE = (why: string, n: number) => `maintenance ${whyText(why)} ended; ${n} repeat alert(s) still wrong (suppressed by the recurring-alert ledger)`;
 /** WHY_MAX: the longest `why` shown (console, all-clear line). whyText strips control characters (C0, DEL, C1) and cuts,
  *  whatever the state file holds (fix round 1, M6: a hand-edited or older file may carry anything there). */
 export const WHY_MAX = 80;
@@ -85,7 +85,12 @@ export function incidentStep(state: State, lock: LockStatus | undefined, plans: 
 		const masked = folded.some((f) => f.on === true);
 		return { ...w, folded, ...(masked || w.withheld === true ? { withheld: true as const } : {}) };
 	});
-	return { state: { version: 1, windows }, triageItems: items.map((i) => (foldedSet.has(i) ? { ...i, level: MASKED_LEVEL } : i)), folded: foldedSet.size };
+	// Incon fix round 1 (I1): mask ONLY items whose record carries the `on` mark (first recorded under "on"). An item
+	// recorded under observe was meant to be triaged then; if it was not yet (a backlog at the switch), masking it now would
+	// leave it neither triaged nor checked (its window carries no mark, and may already be checked). Handed to nextBatch
+	// unmasked, it is taken now, or skipped by the cursor and `seen` if it was investigated already.
+	const onMarked = (i: FeedItem) => windows.some((w) => w.folded.some((f) => f.on === true && sameItem(f, i)));
+	return { state: { version: 1, windows }, triageItems: items.map((i) => (foldedSet.has(i) && onMarked(i) ? { ...i, level: MASKED_LEVEL } : i)), folded: foldedSet.size };
 }
 
 /** fold, but only for items ALREADY recorded in a window (fix round 1, I1): while the lock or plan reads keep failing the
@@ -238,7 +243,8 @@ export async function runRecovery(state: State, mode: IncidentMode, ledger: Para
 			s = markRecovered(withOutcome(s, w.id, { kind: "reinvestigated", still: still.length, at: now, mode }), w.id, now);
 			continue;
 		}
-		const eff: IncidentMode = w.withheld === true ? "on" : mode;
+		// A masked (on-marked) item makes the check real even if the window lost its withheld mark (review m6).
+		const eff: IncidentMode = w.withheld === true || w.folded.some((f) => f.on === true) ? "on" : mode;
 		if (eff === "off") { s = markRecovered(withOutcome(s, w.id, { kind: "off", still: 0, at: now, mode }), w.id, now); continue; }
 		if (eff === "observe") { s = markRecovered(withOutcome(s, w.id, { kind: "observe", still: still.length, ...rep, at: now, mode }), w.id, now); continue; }
 		const why = w.id.startsWith("plan:") ? planWhy(w.why) : w.why;
@@ -281,7 +287,7 @@ function outcomeLabel(w: Window, mode: IncidentMode): string {
 		if (o.kind === "reinvestigated") return `re-investigated (${o.still})`;
 		if (o.kind === "off") return "not checked (off)";
 		if (o.kind === "repeats") return `repeats still wrong (${o.repeats ?? 0}), not re-investigated`;
-		return `would have folded (observe); ${o.still ? `${o.still} still wrong, would re-investigate` : o.repeats ? `${o.repeats} repeat(s) still wrong, would post no all clear` : "would post all clear"}`;
+		return `would have folded (observe); ${o.still ? `${o.still} still wrong, would re-investigate` : o.repeats ? `would post the repeats line (${o.repeats})` : "would post all clear"}`;
 	}
 	if (w.to === null && !w.folded.length) return "open";
 	if (!w.folded.length) return "nothing folded";

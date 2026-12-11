@@ -482,7 +482,7 @@ const fixedLedger = (fps: string[], at = T0 + 6 * MIN) => ({ byId: Object.fromEn
 	const r3 = await runRecovery(dueState("on", [orig, rpt2] as any), "on", undefined, { health: { ok: false } }, DUE, w3.deps);
 	check("N1: original plus its repeat, still wrong: one batch with the original, no repeats count", w3.batches.length === 1 && w3.batches[0].length === 1 && w3.batches[0][0].text === orig.text && r3.state.windows[0].outcome?.repeats === undefined);
 	const r4 = await runRecovery(dueState("observe", [orig, rpt] as any), "observe", fixedLedger(["aaaaaaaaaaaaaaaa"]), { health: { ok: true }, inventory: { ok: false } }, DUE, seam().deps);
-	check("N1: observe records it and the console says it would post no all clear", r4.posts.length === 0 && incidentsView(r4.state, "observe", DUE).windows[0].outcome === "would have folded (observe); 1 repeat(s) still wrong, would post no all clear");
+	check("N1: observe records it and the console says it would post the repeats line", r4.posts.length === 0 && incidentsView(r4.state, "observe", DUE).windows[0].outcome === "would have folded (observe); would post the repeats line (1)");
 	const p = join(mkdtempSync(join(tmpdir(), "incon-n1-")), "incidents.json");
 	try { saveState(p, r.state); const back = loadState(p, () => undefined); check("N1: the 'repeats' outcome survives the state file", back.windows[0].outcome?.kind === "repeats" && back.windows[0].outcome?.repeats === 1); }
 	finally { rmSync(dirname(p), { recursive: true, force: true }); }
@@ -563,6 +563,44 @@ const fixedLedger = (fps: string[], at = T0 + 6 * MIN) => ({ byId: Object.fromEn
 	const o = incidentStep(emptyState(), vmLock(["guest-a"]), [], [a], "observe", T0 + 3 * MIN);
 	const n = incidentStep(o.state, vmLock(["guest-a"]), [], [a], "on", T0 + 4 * MIN);
 	check("8/m2: an observe-recorded item carries no 'on' mark and its window stays unmarked after the switch", o.state.windows[0].folded[0].on === undefined && n.state.windows[0].withheld !== true && n.state.windows[0].folded[0].on === undefined);
+}
+
+// ==== Incon fix round 1 =============================================================================================
+
+// ---- I1: an alert recorded under observe and not yet triaged is never masked after a switch to "on"
+{
+	const a = alert(T0 + 2 * MIN, "inventory", "inventory: guest-a needs a reboot", "guest-a", "aaaaaaaaaaaaaaaa");
+	// Scenario A: recorded under observe (the triage lane busy with a burst, so not taken yet), the window closes and its
+	// check runs under observe; then the switch to "on".
+	const s1 = incidentStep(emptyState(), vmLock(["guest-a"]), [], [a], "observe", T0 + 3 * MIN).state;
+	const s2 = incidentStep(s1, noLock, [], [a], "observe", T0 + 5 * MIN).state;
+	const checked = (await runRecovery(s2, "observe", undefined, { inventory: { ok: false } }, DUE, seam().deps)).state;
+	const A = incidentStep(checked, noLock, [], [a], "on", DUE + MIN);
+	const pickA = nextBatch(A.triageItems, triageSt(), DUE + MIN);
+	check("I1 (A): window checked under observe, then 'on': the untriaged alert is handed to triage unmasked and taken", checked.windows[0].recovered !== null && A.triageItems[0].level === "alert" && pickA.lane === "ordinary" && pickA.plan?.todo[0]?.text === a.text);
+	// Scenario B: recorded under observe, the switch to "on" while the window is still open, then back before its check.
+	const b1 = incidentStep(emptyState(), vmLock(["guest-a"]), [], [a], "observe", T0 + 3 * MIN).state;
+	const B = incidentStep(b1, vmLock(["guest-a"]), [], [a], "on", T0 + 4 * MIN);
+	const pickB = nextBatch(B.triageItems, triageSt(), T0 + 4 * MIN);
+	check("I1 (B): 'on' with the window open: the observe-recorded alert is not masked and triage takes it", B.triageItems[0].level === "alert" && pickB.plan?.todo[0]?.text === a.text && B.state.windows[0].withheld !== true);
+	for (const back of ["observe", "off"] as const) {
+		const closed = incidentStep(B.state, noLock, [], [a], back, T0 + 5 * MIN);
+		check(`I1 (B): ... back to ${back} before the check: the alert still reaches triage`, closed.triageItems[0].level === "alert" && nextBatch(closed.triageItems, triageSt(), T0 + 5 * MIN).plan?.todo[0]?.text === a.text);
+	}
+	// An alert first recorded under "on" stays masked (the folding still works).
+	const c = alert(T0 + 4 * MIN, "health", "health: guest-a does not answer", "guest-a");
+	const C = incidentStep(B.state, vmLock(["guest-a"]), [], [a, c], "on", T0 + 4 * MIN + 30_000);
+	check("I1: an alert first recorded under 'on' is masked, the observe-recorded one beside it is not", C.triageItems[0].level === "alert" && C.triageItems[1].level === "folded" && C.state.windows[0].withheld === true);
+}
+
+// ---- m6 companion: a window holding an on-marked item gets the real check even after the mode left "on"
+{
+	const a = alert(T0 + 2 * MIN, "health", "health: guest-a does not answer", "guest-a");
+	const on = dueState("on", [a] as any);
+	const lost: State = { version: 1, windows: on.windows.map(({ withheld: _w, ...w }) => w) };
+	const w = seam();
+	const r = await runRecovery(lost, "observe", undefined, { health: { ok: false } }, DUE, w.deps);
+	check("m6: an on-marked item without its window's withheld mark still gets the real check under observe", r.submitted && w.batches.length === 1);
 }
 
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
