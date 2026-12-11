@@ -700,6 +700,20 @@ PRESTATE=$t/r11.json run_scn r11b resume "pw/$GA=halted" "pw/$GB=halted" ap-keep
   ok "R11 the resume starts exactly the two halted guests and ends resumed" || bad "R11b: rc $rc last '$last'"
 has "autopilot on" && ok "R11 the switch file as the first run left it (its own off, then its recorded line) passes the gate: autopilot on" || bad "R11 autopilot not restored with the real switch file"
 
+# ---------------- final review I2: a Stop pending across a Mac restart, before the power action ----------------
+# The broker no longer blocks such a resume: it starts it and re-sends the Stop (USR1) once the resumed run's own run
+# line is in the file (delivered here at the resume's first dom0 read). The resume backs out (never a power action) and
+# ends stopped, with the guests started again and the autopilot restored.
+PRESTATE=$(fx r12 reboot on guests_down) run_scn r12 resume all-halted usr1-at=bootid ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED reboot stopped: stop requested while the resumed job backed out"* ]] && has "SIGNAL USR1 " &&
+  ok "R12 Stop re-sent to a resume from guests_down: MAINT_FAILED reboot stopped" || bad "R12: rc $rc last '$last'"
+(( $(starts_of $GA) == 1 && $(starts_of $XO) == 1 )) && no_power && [[ ${steps##*,} == stopped && $final_held == false ]] && has "autopilot on" &&
+  ok "R12 guests started again, no power action, final stopped guests_held false, autopilot restored" || bad "R12 steps $steps held $final_held"
+[[ "$(pushes)" == "PUSH maintenance stopped before the host went down: guests restarted" ]] && ok "R12 the one push: 'maintenance stopped before the host went down: guests restarted'" || bad "R12 pushes: $(pushes | tr '\n' '|')"
+PRESTATE=$(fx r12b reboot on) run_scn r12b resume "pw/$GA=halted" usr1-at=bootid ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED reboot stopped: "* && ${steps##*,} == stopped ]] && (( $(starts_of $GA) == 1 )) && no_power &&
+  ok "R12b the same from recorded: the halted guest started, MAINT_FAILED reboot stopped" || bad "R12b: rc $rc last '$last' steps $steps"
+
 # ---------------- fix round 1 (review I1): a resume from guests_down whose power action may be in flight ------------
 # R2c poweroff, dom0 silent, the iLO reads Off: the power-off landed before its marker: host_off, the wait, health
 PRESTATE=$(fx r2c poweroff on guests_down) run_scn r2c resume all-halted off off-reads=2 ap=off
