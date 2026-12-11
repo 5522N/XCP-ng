@@ -39,7 +39,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createSkills, INSTRUCTIONS } from "./skills.ts";
 import { triagePrompt, type TriageAlert } from "./triage-prompt.ts";
 import { INCIDENT_N_MAX, INCIDENT_PREFIX, incidentKey, incidentName, triageContext, unavailableContext } from "./triage-context.ts";
-import { checkOpen, LATE_LINE, laneField, nextBatch, type Lane, type OpenRecord, type TriageCursor } from "./triage-open.ts";
+import { checkOpen, LATE_LINE, laneField, mergeOnDisk, nextBatch, parseOpen, stampOpen, type Lane, type OpenRecord, type TriageCursor } from "./triage-open.ts";
 import { compactionLine, resolveCompaction } from "./compaction.ts";
 import { createWrites } from "./writes.ts";
 import { createDuties, Feed, notifyBody } from "./duties.ts";
@@ -546,13 +546,11 @@ function parseTriageState(raw: string): TriageState | undefined {
 	for (const field of ["open", "openUrgent"] as const) {
 		const o = v[field];
 		if (o === undefined) continue;
-		if (o && Number.isSafeInteger(o.id) && o.id >= 1) st[field] = { id: o.id, n: Number.isSafeInteger(o.n) && o.n >= 0 ? o.n : 0,
-			...(typeof o.key === "string" && INCIDENT_KEY_RE.test(o.key) ? { key: o.key } : {}),
-			...(typeof o.conv === "string" && o.conv.startsWith(INCIDENT_PREFIX) && o.conv.length <= 41 ? { conv: o.conv } : {}),
-			...(typeof o.since === "string" && Number.isFinite(Date.parse(o.since)) ? { since: o.since.slice(0, 40) } : {}),
-			...(o.late === true ? { late: true } : {}) };
+		// triage-open.ts parseOpen (fix round 3): the same checks as before, and watchFrom is read back (the persisted
+		// give-up clock, I-A).
+		const rec = parseOpen(o);
+		if (rec) st[field] = rec;
 		// Rewritten at once without the record (REVIEW-2), or the same line was logged on every tick until the cursor moved.
-		// (watchFrom is not read back: each process starts its own give-up clock, so time the agent was down does not count.)
 		else { log("triage: state file names an open investigation that is not a valid submission id; dropped"); saveTriageState(st); }
 	}
 	// Incident records (task 3b): only well-formed ones are kept (a bad entry is dropped, never the whole state: losing the
@@ -639,14 +637,21 @@ function withVerdict(st: TriageState, key: string | undefined, summary: string |
  * the run is recorded as the lane's open investigation, and later ticks post its report through checkOpen (marked late
  * when it settles more than 15 min after submission). Call it only from inside triageTick (triageBusy held). It never
  * touches the cursor or the seen list: those are in `after`, which the caller computes (nextBatch's plan.next for new
- * alerts; the unchanged state for a batch that did not come from the plan).
+ * alerts; `after = current` for a batch that did not come from the plan, e.g. 4b's recovery check).
+ *
+ * TWO CALLS IN ONE TICK: pass the first call's RETURN value as the second call's `current`, and base its `after` on it
+ * (triageTick keeps `st = await investigateBatch(...)` for that). A stale `current` is made harmless anyway (fix round 3,
+ * I-B): the seam re-reads the state file, refuses a lane the FILE says is busy, and merges what the file holds into what
+ * it writes (mergeOnDisk: open records of either lane, seen entries and incident counters survive), so one caller cannot
+ * erase another lane's open record. The cursor cannot be merged: a stale `after` may move it back (alerts are then
+ * looked at again, and found in `seen`).
  *
  * @param batch the items to investigate (at, duty, text; scope is read for the incident key), oldest first, at least one
  * @param waiting how many further alerts wait for a later investigation (shown as one line; 0 leaves it out)
- * @param current the state that is ON DISK NOW: rewritten unchanged first, to prove the file can be written (nothing is
- *   submitted until it can be: otherwise each tick would submit the same alerts again). Its `lane` must be free.
+ * @param current the state that is ON DISK NOW: rewritten (merged with the file) first, to prove the file can be written
+ *   (nothing is submitted until it can be: otherwise each tick would submit the same alerts again). Its `lane` must be free.
  * @param after the state to keep once the batch is submitted (the incident counter and the lane's open record are added)
- * @param lane "urgent" (guard and containment alerts: triage-open.ts laneOf) or "ordinary"; one open run per lane
+ * @param lane "urgent" (the guard duty's alerts: triage-open.ts laneOf) or "ordinary"; one open run per lane
  * @returns the state it saved: after + counter + the lane's open record; `current` unchanged for an empty batch
  * Throws when the lane already holds an open investigation (N4: a second run would overwrite the record and its report
  * would be lost), or when the conversation cannot be made or the submission fails (the state is then still `current`).
@@ -654,7 +659,12 @@ function withVerdict(st: TriageState, key: string | undefined, summary: string |
 async function investigateBatch(batch: any[], waiting: number, current: TriageState, after: TriageState, lane: Lane = "ordinary"): Promise<TriageState> {
 	if (!batch.length) return current;
 	const field = laneField(lane);
-	if (current[field] || after[field]) throw new Error(`an investigation is still open in the ${lane} lane`);
+	// I-B: the file is the truth, not the caller's objects (which may be stale).
+	let disk: TriageState | undefined;
+	try { disk = parseTriageState(readFileSync(TRIAGE_STATE, "utf8")); } catch { disk = undefined; }
+	if (current[field] || after[field] || disk?.[field]) throw new Error(`an investigation is still open in the ${lane} lane`);
+	current = mergeOnDisk(current, disk);
+	after = mergeOnDisk(after, disk);
 	saveTriageState(current);
 	const key = incidentKey(batch[0]);
 	const rec = after.incidents?.[key];
@@ -688,8 +698,9 @@ async function investigateBatch(batch: any[], waiting: number, current: TriageSt
 	log(`triage: investigating ${batch.length} alert(s)${waiting ? ` (${waiting} more waiting)` : ""} in ${name} (${lane} lane), submission ${sub.id}`);
 	return saved;
 }
-/** Give-up clocks (watchFrom) stamped by this process, failed status reads, and "waiting" lines logged, by submission id
- *  (N1, N2, N6). In memory on purpose: a restart starts each open run's give-up clock afresh. */
+/** Open records this process has seen (its first sight re-stamps the give-up clock: stampOpen), failed status reads in a
+ *  row, and "waiting" lines logged, by submission id (N1, N2, N6). The clock itself (watchFrom) is persisted in the state
+ *  file (I-A); only "seen by this process" is in memory, so a restart gives a resumed run its full 45 minutes. */
 const openSeen = new Set<number>(), openReadFailures = new Map<number, number>(), openBusyLogged = new Set<number>();
 async function triageTick() {
 	if (triageBusy || process.env.TRIAGE_OFF === "1") return;
@@ -704,9 +715,11 @@ async function triageTick() {
 			const field = laneField(lane);
 			let open = st[field];
 			if (!open) continue;
-			// N1/N2: the give-up clock starts when THIS process first sees the record (downtime does not count, and a record
-			// without a start time from an older state file still gets one), saved before anything else.
-			if (!openSeen.has(open.id)) { openSeen.add(open.id); open = { ...open, watchFrom: new Date().toISOString() }; st = { ...st, [field]: open }; }
+			// I-A/N1/N2: the give-up clock is (re)set when THIS process first sees the record, or when it has none; it is saved
+			// below and read back from the file on later ticks, so it holds for as long as the run is open.
+			const stamped = stampOpen(open, !openSeen.has(open.id), Date.now());
+			openSeen.add(open.id);
+			if (stamped.changed) { open = stamped.open; st = { ...st, [field]: open }; }
 			// Prove the state file can be written first: if clearing the record afterwards failed, every tick would post
 			// the same report and notification again. Until it can be written, nothing is posted.
 			saveTriageState(st);
@@ -734,13 +747,14 @@ async function triageTick() {
 					catch { return "abort requested (not idle within 60 s)"; }
 				},
 				failedRead: (id) => { const n = (openReadFailures.get(id) ?? 0) + 1; openReadFailures.set(id, n); return n; },
+				readOk: (id) => { openReadFailures.delete(id); },
 				log, now: () => Date.now(),
 			});
 			if (outcome.kind === "busy") {
 				if (!openBusyLogged.has(rec.id)) { openBusyLogged.add(rec.id); log(`triage: ${rec.conv ?? `submission ${rec.id}`} still running; the ${lane} lane waits for it`); }
 				continue;
 			}
-			openReadFailures.delete(rec.id); openBusyLogged.delete(rec.id);
+			openReadFailures.delete(rec.id); openBusyLogged.delete(rec.id); openSeen.delete(rec.id);
 			const { [field]: _done, ...rest } = st;
 			st = withVerdict(rest as TriageState, rec.key, outcome.verdict);
 			saveTriageState(st);
@@ -750,7 +764,8 @@ async function triageTick() {
 		const pick = nextBatch(f.items as any[], st, Date.now());
 		if (!pick.lane || !pick.plan) { if (pick.plan?.changed) saveTriageState(pick.plan.next); return; }
 		// The prompt text lives in triage-prompt.ts, shared with the eval harness (Wave 1.4), which re-renders it.
-		await investigateBatch(pick.plan.todo, pick.plan.waiting, st, pick.plan.next, pick.lane);
+		// The return value is the state now on disk: a later seam call in this tick (4b) must build on it (I-B).
+		st = await investigateBatch(pick.plan.todo, pick.plan.waiting, st, pick.plan.next, pick.lane);
 	} catch (e: any) {
 		log(`triage: ${String(e?.message ?? e).slice(0, 200)}`);
 	} finally { triageBusy = false; }

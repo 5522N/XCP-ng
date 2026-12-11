@@ -148,12 +148,13 @@ function capWindows(ws: Window[]): Window[] {
 /** Containment in the guard's own wording ("<vm> is CONTAINED (paused by an emergency stop)", "released from
  *  containment"): word-bounded, so "container" or "contains" in an ordinary alert does not count. */
 const CONTAINMENT_RE = /\b(contained|containment)\b|emergency stop/i;
-/** A guard alert (duty "guard") or a containment alert (CONTAINMENT_RE in its text). One test for two rules, so they
- *  cannot drift: such an item never folds into a window (neverFolds), and triage investigates it at once in its own
- *  "urgent" lane, even while an ordinary investigation is unsettled (triage-open.ts laneOf; owner's decision, task 3b
- *  fix round 2). */
-export function skipsQueue(item: Pick<FeedItem, "duty" | "text">): boolean {
-	return !!item && (String(item.duty) === "guard" || CONTAINMENT_RE.test(String(item.text ?? "")));
+/** An alert of the guard duty (containment alerts are written by the guard duty too, duties.ts). Decided by the DUTY
+ *  alone, never by text: other duties quote guest text (the log sweep quotes journal lines), and a guest must not be able
+ *  to choose the priority lane by writing "contained" (AGENTS.md rule 4). Such an item never folds into a window
+ *  (neverFolds, which ALSO refuses to fold any text matching CONTAINMENT_RE, for folding only) and triage investigates it
+ *  at once in its own "urgent" lane (triage-open.ts laneOf; owner's decision, task 3b fix rounds 2 and 3). */
+export function skipsQueue(item: Pick<FeedItem, "duty">): boolean {
+	return !!item && String(item.duty) === "guard";
 }
 
 /** True when this feed item must be triaged on its own whatever window is open (Review Focus 4): anything that is not an
@@ -165,6 +166,9 @@ export function neverFolds(item: Pick<FeedItem, "duty" | "level" | "text">): boo
 	if (NEVER_DUTIES.has(String(item.duty))) return true;
 	const t = String(item.text ?? "");
 	if (skipsQueue(item)) return true;
+	// Containment in the guard's own wording, in ANY duty's text: kept here for folding only (refusing to fold is the safe
+	// side), never shared with the triage lane (skipsQueue), where guest text quoted by another duty must not set priority.
+	if (CONTAINMENT_RE.test(t)) return true;
 	// The hardware monitor's circuit breaker is the monitor's own health, not a side effect of maintenance (review M1).
 	if (item.duty === "hardware" && /circuit breaker/i.test(t)) return true;
 	if (/hardware critical |hardware \S+ rose to critical/.test(t)) return true;

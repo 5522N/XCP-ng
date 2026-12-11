@@ -11,9 +11,10 @@
 // late) and its SUMMARY becomes the previous verdict of its key. A run unsettled for OPEN_GIVE_UP_MS (counted from when
 // this process first saw it, so time the agent was down does not count) is aborted and reported as not finished.
 //
-// Lanes (fix round 2, owner's decision): guard and containment alerts (incidents.ts skipsQueue, the same test the
-// never-fold rule uses) take the "urgent" lane and are investigated at once even while an ordinary run is unsettled;
-// every other alert (backups and hardware critical included) takes the "ordinary" lane. Each lane holds one run at a
+// Lanes (fix round 2, owner's decision; fix round 3: by duty alone): alerts of the guard duty (incidents.ts skipsQueue;
+// containment alerts are written by the guard duty too) take the "urgent" lane and are investigated at once even while
+// an ordinary run is unsettled; every other alert (backups and hardware critical included) takes the "ordinary" lane.
+// Never by text: a log-sweep alert quotes guest journal lines, and guest text must not choose the priority lane. Each lane holds one run at a
 // time: a second guard batch waits for the first guard run. At most one new submission per tick, urgent first.
 
 import { triageTakes } from "./ledger.ts";
@@ -25,8 +26,9 @@ export type TriageCursor = { at: string; duty: string; text: string };
 export type PlanState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor };
 
 /** The open-investigation record kept in the triage state (main.ts TriageState.open / openUrgent). n is the number of
- *  alerts. since: when it was submitted (lateness). watchFrom: when this process first saw it (the give-up clock; main.ts
- *  stamps it at the first sight after a start, so downtime does not count). late: a report must be marked late. */
+ *  alerts. since: when it was submitted (lateness). watchFrom: the give-up clock (stampOpen): set when this process first
+ *  sees the record and PERSISTED in the state file, so it holds for as long as the run is open; a restart re-stamps it,
+ *  so a resumed run gets its full OPEN_GIVE_UP_MS from the restart and downtime does not count. late: mark it late. */
 export type OpenRecord = { id: number; n: number; key?: string; conv?: string; since?: string; late?: boolean; watchFrom?: string };
 
 /** How long an open run may stay unsettled (since watchFrom) before triage aborts it and starts new work in its lane. */
@@ -50,6 +52,8 @@ export type OpenDeps = {
 	abort?(open: OpenRecord): Promise<string>;
 	/** Count one more failed status read for this submission and return the count (main.ts keeps it in memory). */
 	failedRead?(id: number): number;
+	/** A status read succeeded: the failure count starts again (N6: READ_FAILURES_MAX failures IN A ROW drop a record). */
+	readOk?(id: number): void;
 	log(m: string): void;
 	now(): number;
 };
@@ -73,6 +77,7 @@ export async function checkOpen(open: OpenRecord, deps: OpenDeps): Promise<OpenO
 		deps.log(`triage: open investigation (submission ${open.id}) could not be read ${n} times: ${why}; record cleared`);
 		return { kind: "done" };
 	}
+	deps.readOk?.(open.id);
 	if (status === undefined) { deps.log(`triage: open investigation (submission ${open.id}) not found; its report is lost`); return { kind: "done" }; }
 	if (status === "queued" || status === "placed") {
 		const from = Date.parse(open.watchFrom ?? open.since ?? "");
@@ -94,6 +99,48 @@ export async function checkOpen(open: OpenRecord, deps: OpenDeps): Promise<OpenO
 		deps.log(`triage: open investigation (submission ${open.id}) could not be finished: ${String(e?.message ?? e).slice(0, 160)}`);
 		return { kind: "done" };
 	}
+}
+
+/** An open record from the state file, checked field by field, or undefined when it is not one (its id reaches the
+ *  Harness, so only a positive safe integer is kept: the phase 3 rule). Moved here from main.ts parseTriageState in fix
+ *  round 3, so the give-up clock's round trip through the file can be tested; watchFrom is now read back. */
+export function parseOpen(o: any): OpenRecord | undefined {
+	if (!o || !Number.isSafeInteger(o.id) || o.id < 1) return undefined;
+	const date = (v: unknown) => typeof v === "string" && Number.isFinite(Date.parse(v)) ? v.slice(0, 40) : undefined;
+	const since = date(o.since), watchFrom = date(o.watchFrom);
+	return { id: o.id, n: Number.isSafeInteger(o.n) && o.n >= 0 ? o.n : 0,
+		...(typeof o.key === "string" && /^[a-z0-9][a-z0-9-]{0,23}$/.test(o.key) ? { key: o.key } : {}),
+		...(typeof o.conv === "string" && /^incident-[a-z0-9-]{1,32}$/.test(o.conv) ? { conv: o.conv } : {}),
+		...(since ? { since } : {}), ...(watchFrom ? { watchFrom } : {}), ...(o.late === true ? { late: true } : {}) };
+}
+
+/**
+ * The give-up clock (I-A, N1, N2). `firstSight`: this process has not seen this record before (main.ts keeps the ids
+ * it has seen in memory). Then, or when the record has no clock at all, watchFrom is set to `now`; otherwise the
+ * persisted watchFrom is kept. The caller saves the result, so from the second tick on the clock comes from the file.
+ * Returns the record and whether it changed (to be saved).
+ */
+export function stampOpen(open: OpenRecord, firstSight: boolean, now: number): { open: OpenRecord; changed: boolean } {
+	if (!firstSight && open.watchFrom && Number.isFinite(Date.parse(open.watchFrom))) return { open, changed: false };
+	return { open: { ...open, watchFrom: new Date(now).toISOString() }, changed: true };
+}
+
+/**
+ * I-B: make a stale `target` harmless before it is written. An open record (either lane) that is on disk and missing from
+ * `target` is kept (a second seam call in one tick handed the tick's old state cannot erase the first call's record);
+ * `seen` is the union (alerts already taken stay taken); incident counters keep the higher n. The cursor and lastAt are
+ * the target's (they cannot be merged; a caller passing the first call's return value keeps them right).
+ */
+export function mergeOnDisk<S extends PlanState & LaneState & { incidents?: Record<string, { n: number; at: string; last?: string }> }>(target: S, disk: S | undefined): S {
+	if (!disk) return target;
+	const out: S = { ...target, seen: { ...disk.seen, ...target.seen } };
+	for (const f of ["open", "openUrgent"] as const) if (!out[f] && disk[f]) out[f] = disk[f];
+	if (disk.incidents) {
+		const inc = { ...disk.incidents, ...(target.incidents ?? {}) };
+		for (const k of Object.keys(disk.incidents)) if (target.incidents?.[k] && disk.incidents[k].n > target.incidents[k].n) inc[k] = { ...target.incidents[k], n: disk.incidents[k].n };
+		out.incidents = inc;
+	}
+	return out;
 }
 
 // ---- the feed selection and the two lanes ---------------------------------------------------------------------------
@@ -152,7 +199,8 @@ export function triagePlan<S extends PlanState>(items: any[], st: S, now: number
 export type Lane = "urgent" | "ordinary";
 export type LaneState = { open?: OpenRecord; openUrgent?: OpenRecord };
 export const laneField = (l: Lane): "open" | "openUrgent" => (l === "urgent" ? "openUrgent" : "open");
-/** The lane an alert takes: urgent for guard and containment alerts (incidents.ts skipsQueue), ordinary otherwise. */
+/** The lane an alert takes: urgent for the guard duty's alerts, containment ones included (incidents.ts skipsQueue,
+ *  duty alone), ordinary otherwise. */
 export const laneOf = (i: any): Lane => (skipsQueue(i) ? "urgent" : "ordinary");
 
 /**
