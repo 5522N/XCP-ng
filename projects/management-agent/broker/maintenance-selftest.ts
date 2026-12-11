@@ -663,6 +663,9 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 			resumeStub(H);
 			const id = await propose(H);
 			orphan(H, id);
+			// with a live owner pid, the job's wrapper pid is reused too (this process, another start time): the realistic
+			// case after a Mac restart
+			if (live) H.edit(id, (j: any) => { j.job.pid = process.pid; });
 			// the plan's own old record: its dead wrapper's pid, or a pid now reused by a live process (this one)
 			H.w.lock = { holder: holderOf(id), pid: live ? process.pid : deadPid(), opts: { kind: "maintenance" } };
 			writeState(H, id, "m-host_off.json");
@@ -809,6 +812,22 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 		const d = H.disk(id);
 		check("stop: wrapper gone → the state file's live run pid gets the TERM; by defaults to 'owner'; the next poll ends it interrupted",
 			spid > 0 && v.status === "executing" && got && d.stop?.by === "owner" && d.status === "interrupted" && !existsSync(r1(H, id).log), J({ spid, got, stop: d.stop, s: d.status }));
+	});
+
+	await guarded("t7 stop retry", async () => {
+		const H = hostWorld("hm7-stop-retry");
+		termStub(H);
+		const id = await runCycle(H);
+		const up = await waitText(join(plansDir(H), `${id}.log`), /started/);
+		// A Stop recorded while no script could be found yet (no pid): the next poll finds the script and sends the TERM once.
+		H.edit(id, (j: any) => { j.stop = { at: new Date().toISOString(), by: "owner" }; });
+		await H.pp.poll();
+		const pid1 = H.disk(id).stop?.pid;
+		const got = await waitFor(mark(H, id), 5000);
+		await H.pp.poll();
+		const pid2 = H.disk(id).stop?.pid;
+		check("stop: a Stop recorded before any script was found is sent by the next poll, once (stop.pid set and kept)",
+			up && typeof pid1 === "number" && pid1 !== H.disk(id).job?.pid && got && pid2 === pid1, J({ up, pid1, pid2, got }));
 	});
 
 	await guarded("t7 stop refused", async () => {
