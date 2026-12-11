@@ -86,15 +86,17 @@ ap_restored && ok "abort after guests down: autopilot restored" || bad "abort-fl
 
 # C3. unexpected exit just after host-reboot was sent: aborted, NO guest started (the host is rebooting)
 run_scn test-h240-9.99 rc=1 abort-reboot
-[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 aborted: the script stopped unexpectedly (exit 3); firmware may be applied; guests NOT started (the host was rebooting)" ]] &&
-  ok "abort after host-reboot: FIRMWARE_FAILED aborted …; guests NOT started (the host was rebooting)" || bad "abort-reboot: rc $rc last '$last'"
+# Final review I4 (controller's ruling): the last line gains "; autopilot left off" and the autopilot is no longer
+# restored (changed deliberately from "autopilot restored": the guests are held down).
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 aborted: the script stopped unexpectedly (exit 3); firmware may be applied; guests NOT started (the host was rebooting); autopilot left off" ]] &&
+  ok "abort after host-reboot: FIRMWARE_FAILED aborted …; guests NOT started (the host was rebooting); autopilot left off" || bad "abort-reboot: rc $rc last '$last'"
 has "xe vm-start" && bad "abort-reboot: a guest was started" || ok "abort after host-reboot: no guest started"
-ap_restored && ok "abort after host-reboot: autopilot restored" || bad "abort-reboot: autopilot not restored"
+has "autopilot off" && ! has "autopilot on" && ok "abort after host-reboot: autopilot left off (guests held)" || bad "abort-reboot: autopilot switched back on"
 
 # C4. unexpected exit inside a redirected function call (dom0 … host-reboot >/dev/null 2>&1): the final line still
 # reaches the job's output and is the last line; no guest started (the host may be rebooting)
 run_scn test-h240-9.99 rc=1 abort-dom0
-[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 aborted: the script stopped unexpectedly (exit 3); firmware may be applied; guests NOT started (the host was rebooting)" ]] &&
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 aborted: the script stopped unexpectedly (exit 3); firmware may be applied; guests NOT started (the host was rebooting); autopilot left off" ]] &&
   ok "exit inside a redirected call: the aborted final line is not lost and is the last line" || bad "abort-dom0: rc $rc last '$last'"
 has "xe vm-start" && bad "abort-dom0: a guest was started" || ok "exit inside a redirected call: no guest started"
 

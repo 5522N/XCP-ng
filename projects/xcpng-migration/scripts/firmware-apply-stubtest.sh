@@ -243,7 +243,9 @@ run_scn test-h240-9.99 rc=1 dies
 [[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 dom0-timeout: "* ]] && ok "host down after the reboot: FIRMWARE_FAILED dom0-timeout" || bad "dies: rc $rc last '$last'"
 [[ $out == *$'\n'"PUSH! Firmware h240: host did not come back after the reboot; check the iLO"* ]] && ok "host down: emergency push 'check the iLO'" || bad "dies: no PUSH! check the iLO"
 ! has "host-enable" && ! has "xe vm-start" && ok "host down: no host-enable and no guest start against a dead host" || bad "dies: touched the dead host"
-ap_restored && ok "host down: autopilot restored" || bad "dies: autopilot not restored"
+# Final review I4 (controller's ruling, changed deliberately from phase 13's "autopilot restored"): guests are held
+# down, so the autopilot stays off and the final line says so.
+has "autopilot off" && ! has "autopilot on" && [[ $last == *"; autopilot left off" ]] && ok "host down: autopilot left off (guests held), said in the last line" || bad "dies: autopilot switched back on or not said: '$last'"
 
 # I. iLO: happy path; account per read; the fetched bytes are the image
 run_scn test-ilo-9.99

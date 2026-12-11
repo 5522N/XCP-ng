@@ -84,6 +84,14 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
   origin), record SHA-256, size and `signature_checked`. The broker's check (`GET /v1/firmware`, daily) only reports.
   Never run `firmware-apply.sh` live by hand: only `FWAPPLY_DRYRUN=1` (exactly 1) runs it outside the broker, and a live
   run refuses unless the ops lock is the broker plan's maintenance lock held by its own parent process.
+- **Host cycles** (`host_maintenance`, `host_firmware`, `host_guests_up`): one at a time (a second, `host_guests_up`
+  included, gets 423 while another runs or is resuming). A job that ends with guests held down (the host did not come
+  back, or failed host-health after a power-off) leaves the autopilot OFF and its last line says so; the owner's 'start
+  guests' plan switches it back on. The broker offers that card while the cycle's guests stay held (at most 7 cards, 24 h
+  apart; a failed or interrupted card is offered again, a denied one is not). A power-off refuses (`prepare`) unless the
+  iLO reads On first, and its wait also ends on a new dom0 boot id. A process is signalled (the owner's Stop) or named in
+  the lock only once an answering `ps` proves it: its pid with the recorded start time, or (no usable run line) the
+  plan's exact script command line; a `ps` that cannot answer means "try again at the next poll".
 - Never touch the host's management network, the Xen Orchestra VM's network, or the SD card's storage repository.
 - Test the effect itself (a new boot id, the probe port, the guest's own journal), not an API's reply.
 

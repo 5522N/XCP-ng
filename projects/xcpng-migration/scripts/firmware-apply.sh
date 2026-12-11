@@ -74,7 +74,9 @@
 #      package from dom0; start the guests that were running (XO first if it is not up, then the gateway, then the rest
 #      in recorded order), wait for their addresses (10 min); check Azure Arc "Connected" on the Arc guests
 #      (SITE_LINUX_GUEST and SITE_WINDOWS_GUEST, the site's Arc list) that were running (10 min).
-# Common end: autopilot back on if it was on (also on every unexpected exit: the EXIT trap), a LOG.md entry and, when
+# Common end: autopilot back on if it was on (also on every unexpected exit: the EXIT trap), EXCEPT while guests are
+# held down because the host went down and did not come back (dom0-timeout, an exit during the reboot: final review I4),
+# where it stays off and the final line ends "; autopilot left off"; a LOG.md entry and, when
 # firmware was written, a CHANGES.md row; PUSH lines (see below); the final line.
 #
 # Final-line codes: args, catalogue, changed (R5), package, hash, extract, network (SITE_MAC_LAN), current (already at
@@ -177,6 +179,26 @@ cs_end() {
 # id): the host is rebooting. A failed write only warns: the state then stays at flashed, which is never resumed.
 cycle_on_gone() { cycle_state_step host_rebooting; return 0; }
 
+# ap_end: the autopilot at an ending. Final review I4 (controller's ruling; phase 13 behaviour changed to match
+# host-maintenance.sh's keep rule): while guests this job shut down are held down because the host went down and did not
+# come back (the same test as cs_end's guests_held: dom0-timeout, an exit during the reboot), the autopilot is NOT
+# switched back on, or it would start its keep-running guests on a host nobody has checked when it returns. ap_changed
+# is cleared so nothing later switches it either; ap_sfx (the final line's "; autopilot left off") is set when this job
+# had switched it off. Otherwise cycle_autopilot_restore as before. The owner's 'start guests' plan (host_guests_up)
+# restores it from the recorded prior state, or the owner by hand (autopilot-ctl.sh on).
+ap_sfx=""
+ap_end() {
+  if (( ${#down_uuids} && rebooting )); then
+    if (( ap_changed )); then
+      ap_sfx="; autopilot left off"
+      say "autopilot left off: guests are held down (the owner's 'start guests' plan, or autopilot-ctl.sh on, switches it back on)"
+    fi
+    ap_changed=0
+    return 0
+  fi
+  cycle_autopilot_restore
+}
+
 # finish <ok|failed> [<code> <detail>]: restore, record, push, then the final line, then exit. Never call it inside $( ).
 finish() {
   local st=$1 code=${2:-} detail=${3:-}
@@ -184,7 +206,7 @@ finish() {
   # function call whose output is redirected.
   exec 1>&${job_out:-1} 2>&1
   [[ -n $serve_pid ]] && { kill $serve_pid 2>/dev/null; serve_pid=""; }
-  cycle_autopilot_restore
+  ap_end
   if [[ $st == ok ]] && (( ap_restore_failed )); then st=failed code=autopilot detail="firmware applied, but the autopilot could not be switched back on"; fi
   [[ -n $tmp && -d $tmp ]] && command rm -rf -- $tmp
   tmp=""
@@ -196,7 +218,8 @@ finish() {
     print -r -- "FIRMWARE_OK ${key} ${version}"
     exit 0
   fi
-  detail=${detail//[[:cntrl:]]/ }
+  # The "autopilot left off" suffix (I4) is kept whole: the detail is cut to make room for it.
+  detail="${${detail//[[:cntrl:]]/ }[1,$(( 400 - ${#ap_sfx} ))]}$ap_sfx"
   cs_end failed
   records failed "${code}: ${detail}"
   push -e "Firmware ${component:-update} FAILED (${code}): see the plan"
@@ -226,7 +249,8 @@ on_exit() {
     if (( rebooting )); then gnote="; guests NOT started (the host was rebooting)"
     else cycle_bring_back; gnote="; guests started again${back_missing:+, not back: $back_missing}"; fi
   fi
-  cycle_autopilot_restore
+  ap_end
+  gnote+=$ap_sfx
   [[ -n $tmp && -d $tmp ]] && command rm -rf -- $tmp
   cs_end failed
   final_done=1
