@@ -193,7 +193,7 @@ async function send(text) {
 	const btn = $("#send"); btn.disabled = true;
 	try { await api(`/api/conversations/${encodeURIComponent(state.conv)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: crypto.randomUUID() }) }); }
 	catch (e) { $("#transcript").append(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Not sent: ${e.message}` }))); }
-	finally { btn.disabled = false; }
+	finally { btn.disabled = false; setComposerFor(state.conv); } // N7: the view may have changed to an incident meanwhile
 	// A message restores an archived conversation (agent side): reload the rail so it moves back to the main list.
 	if (conv.rows.some((r) => r.name === state.conv && r.archived)) loadConversations().catch(() => {});
 }

@@ -39,7 +39,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createSkills, INSTRUCTIONS } from "./skills.ts";
 import { triagePrompt, type TriageAlert } from "./triage-prompt.ts";
 import { INCIDENT_N_MAX, INCIDENT_PREFIX, incidentKey, incidentName, triageContext, unavailableContext } from "./triage-context.ts";
-import { checkOpen, LATE_LINE, type OpenRecord } from "./triage-open.ts";
+import { checkOpen, LATE_LINE, laneField, nextBatch, type Lane, type OpenRecord, type TriageCursor } from "./triage-open.ts";
 import { compactionLine, resolveCompaction } from "./compaction.ts";
 import { createWrites } from "./writes.ts";
 import { createDuties, Feed, notifyBody } from "./duties.ts";
@@ -227,14 +227,14 @@ const root = await harness.root(context, { agent: AGENT } as any);
 // change to INSTRUCTIONS or MODEL_ID would otherwise never reach existing conversations (for example "ops"
 // would keep saying "read only" after write tools arrive). Re-apply the current settings to every known
 // conversation at start-up; configure() is one commit each and changes nothing when already current.
-// Archived conversations are skipped (fix round 1, I2: incident-* ones accumulate by the thousand): each is configured
-// when it is restored instead (setArchived), before anything can be sent to it.
+// Archived incident-* conversations are skipped (fix round 1, I2: they accumulate by the thousand; N5: only those, so a
+// hand-archived owner conversation still gets current settings): each is configured when it is restored (setArchived).
 {
 	const doc = (await harness.snapshot(Names as any, context)) as any;
 	const byName: Record<string, unknown> = doc?.byName ?? {};
 	const archivedAtStart: Record<string, unknown> = ((await harness.snapshot(Archived as any, context)) as any)?.byName ?? {};
 	// Name-aware (task 3b): an "incident-*" conversation keeps its own turn limit (INCIDENT_AGENT) across restarts.
-	const targets: [string | undefined, unknown][] = [[undefined, root.id], ...Object.keys(byName).filter((k) => Object.hasOwn(byName, k) && !Object.hasOwn(archivedAtStart, k)).map((k) => [k, byName[k]] as [string, unknown])];
+	const targets: [string | undefined, unknown][] = [[undefined, root.id], ...Object.keys(byName).filter((k) => Object.hasOwn(byName, k) && !(k.startsWith(INCIDENT_PREFIX) && Object.hasOwn(archivedAtStart, k))).map((k) => [k, byName[k]] as [string, unknown])];
 	// Evidence for the claim above: is the root's STORED instruction text the current one?
 	const current = async () => { const st = (await harness.snapshot(AgentDoc as any, root.id, context)) as any; return st?.instructions === INSTRUCTIONS; };
 	log(`root instructions current before re-apply: ${await current()}`);
@@ -499,28 +499,28 @@ const mcp = createMcp({
 
 // ---- Investigations (PHASE8.md 8a): every new alert in the Watch feed is investigated, unattended, with read-only tools;
 // the report goes back into the Watch feed (duty "triage") and a notification.
-// One investigation IN FLIGHT at a time (fix round 1, I1): triageTick starts nothing new while the open investigation's
-// submission is still queued or placed, including one the 15-minute wait gave up on (its run is not cancelled and keeps
-// going); alerts arriving meanwhile stay pending and are batched into the next (triage-open.ts checkOpen). The same alert text is not
+// One investigation IN FLIGHT PER LANE (fix rounds 1 and 2, triage-open.ts): investigateBatch submits and returns; the
+// run is the lane's open investigation until it settles, and that lane starts nothing new meanwhile (its alerts stay
+// pending and are batched into the next). Guard and containment alerts have their own "urgent" lane, so they are
+// investigated at once even while an ordinary run is unsettled (owner's decision). A run unsettled for 45 min is aborted
+// (Conversation.abort()) and reported as not finished. The same alert text is not
 // investigated again within 6 hours. State in /data/triage-state.json (the agent's volume).
 // Wave 1.3 (task 3b): each batch is investigated in a FRESH conversation "incident-<key>-<n>" (investigateBatch), whose
 // prompt carries a small fixed context block read by code (triage-context.ts) between the constant instructions and the
 // alert lines. The old shared "triage" conversation is kept (never archived automatically) but gets no new work.
 const TRIAGE_STATE = "/data/triage-state.json";
-const TRIAGE_WAIT_S = 15 * 60;
 let triageBusy = false;
-// cursor: the Watch-feed item the last plan stopped at (E060); lastAt: its time, used when that item is gone.
-type TriageCursor = { at: string; duty: string; text: string };
-// open: the investigation submitted and not yet reported (E061), so a restart can still post its report. n is its number of
-// alerts; key and conv (task 3b) name its incident key and conversation, so a report posted after a restart still becomes
-// that key's previous verdict.
-// since: when it was submitted (an open run older than triage-open.ts OPEN_GIVE_UP_MS is no longer waited for); late: the
-// 15-minute wait gave up on it, so its report, once it settles, starts with LATE_LINE.
+// cursor (TriageCursor, triage-open.ts): the Watch-feed item the last plan stopped at (E060); lastAt: its time, used
+// when that item is gone.
+// open / openUrgent: the investigation submitted in the ordinary / urgent lane and not yet reported (E061; lanes since fix
+// round 2, triage-open.ts), so a restart can still post its report. n is its number of alerts; key and conv (task 3b) name
+// its incident key and conversation, so its report still becomes that key's previous verdict. since: when it was
+// submitted (lateness); watchFrom: when this process first saw it (the give-up clock); late: mark its report late.
 type TriageOpen = OpenRecord;
 // incidents (task 3b, rulings R3/R4): per incident key, the last conversation number used (n), when (at), and the SUMMARY
 // line of the last report that had one (last): the "previous verdict" of the next incident with the same key.
 type IncidentRecord = { n: number; at: string; last?: string };
-type TriageState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor; open?: TriageOpen; incidents?: Record<string, IncidentRecord> };
+type TriageState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor; open?: TriageOpen; openUrgent?: TriageOpen; incidents?: Record<string, IncidentRecord> };
 /** At most this many incident keys are kept in the state (the oldest by `at` go first). */
 const INCIDENT_KEYS_MAX = 500;
 const INCIDENT_KEY_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
@@ -543,14 +543,16 @@ function parseTriageState(raw: string): TriageState | undefined {
 	if (c && typeof c === "object" && typeof c.at === "string" && typeof c.duty === "string" && typeof c.text === "string") st.cursor = { at: c.at, duty: c.duty, text: c.text };
 	// The open submission id reaches the Harness after a restart, so only a positive safe integer is kept (the phase 3
 	// rule: an unchecked id can close the Harness). Anything else is dropped, with a log line, and triage carries on.
-	const o = v.open;
-	if (o !== undefined) {
-		if (o && Number.isSafeInteger(o.id) && o.id >= 1) st.open = { id: o.id, n: Number.isSafeInteger(o.n) && o.n >= 0 ? o.n : 0,
+	for (const field of ["open", "openUrgent"] as const) {
+		const o = v[field];
+		if (o === undefined) continue;
+		if (o && Number.isSafeInteger(o.id) && o.id >= 1) st[field] = { id: o.id, n: Number.isSafeInteger(o.n) && o.n >= 0 ? o.n : 0,
 			...(typeof o.key === "string" && INCIDENT_KEY_RE.test(o.key) ? { key: o.key } : {}),
 			...(typeof o.conv === "string" && o.conv.startsWith(INCIDENT_PREFIX) && o.conv.length <= 41 ? { conv: o.conv } : {}),
 			...(typeof o.since === "string" && Number.isFinite(Date.parse(o.since)) ? { since: o.since.slice(0, 40) } : {}),
 			...(o.late === true ? { late: true } : {}) };
 		// Rewritten at once without the record (REVIEW-2), or the same line was logged on every tick until the cursor moved.
+		// (watchFrom is not read back: each process starts its own give-up clock, so time the agent was down does not count.)
 		else { log("triage: state file names an open investigation that is not a valid submission id; dropped"); saveTriageState(st); }
 	}
 	// Incident records (task 3b): only well-formed ones are kept (a bad entry is dropped, never the whole state: losing the
@@ -574,51 +576,8 @@ function saveTriageState(st: TriageState) {
 	writeFileSync(tmp, JSON.stringify(st));
 	renameSync(tmp, TRIAGE_STATE);
 }
-// Alerts per investigation. More new alerts than this wait for the next investigation (E005): they used to be dropped,
-// because only the newest 8 were taken while the cursor moved past all of them.
-const TRIAGE_BATCH = 8;
-/** What the next investigation takes from the Watch feed `items` (oldest first), and the state to save once it has
- *  been submitted. Pure: reads nothing, writes nothing. `waiting` counts new alerts left for a later investigation. */
-function triagePlan(items: any[], st: TriageState, now: number) {
-	const seen: Record<string, string> = {};
-	for (const [k, at] of Object.entries(st.seen)) if (!(Date.parse(at) < now - 6 * 3600_000)) seen[k] = at;
-	// Where to start (E060): just after the feed item the last plan stopped at, found again by its identity. The feed is
-	// appended in commit order, but a duty stamps its items BEFORE it awaits its notifications and commits (duties.ts),
-	// so stamp order can differ from feed order, and a time cursor skipped an alert that was committed after a later-
-	// stamped one. (Since H16 duties stamp inside the commit, so this probably no longer happens: it holds if pi-durable
-	// applies commits one at a time, which was not checked. The identity cursor stays either way.) Only when that item has been trimmed
-	// from the feed (it keeps 300) does the time cursor decide:
-	// ">=", not ">", because all events of one duty run carry the same stamp. Alerts already investigated are
-	// recognised by their text in `seen` (as before, the same text is not investigated twice within 6 hours).
-	// With no cursor at all (a first start, or a state file written before the cursor existed, whose lastAt is the stamp
-	// of the last alert it took) the comparison stays ">", as before: ">=" would take that alert again once its seen
-	// entry had expired.
-	const c = st.cursor;
-	let from = -1;
-	// The FIRST match, not the last (REVIEW-1): one duty run can write two identical items (same stamp, duty and text),
-	// and when alerts are left waiting the cursor is the last alert taken, so a later identical copy may follow it with
-	// waiting alerts in between. Starting after that copy skipped them for good; starting after the first copy only
-	// re-scans items whose alerts are already in `seen`. Identical items from different runs cannot occur (new stamp).
-	if (c) for (let k = 0; k < items.length; k++) if (items[k]?.at === c.at && items[k]?.duty === c.duty && items[k]?.text === c.text) { from = k; break; }
-	const scan = from >= 0 ? items.slice(from + 1) : items.filter((i) => typeof i?.at === "string" && (c ? i.at >= st.lastAt : i.at > st.lastAt));
-	// Roadmap 0.5 (ledger.ts triageTakes): an alert the recurring-alert ledger marked as a repeat stays in the feed but is
-	// not investigated again (a doubled rate brings its own "rate doubled" alert, which is taken).
-	const fresh = scan.filter((i) => typeof i?.at === "string" && triageTakes(i));
-	const todo: any[] = [];
-	const left: any[] = [];
-	for (const i of fresh) {
-		if (Object.hasOwn(seen, i.text) || todo.some((t) => t.text === i.text) || left.some((t) => t.text === i.text)) continue;
-		(todo.length < TRIAGE_BATCH ? todo : left).push(i);
-	}
-	for (const i of todo) seen[i.text] = i.at;
-	// The cursor never moves past an alert left waiting (it stops at the last alert taken, which comes before them in
-	// the feed); otherwise it moves past everything looked at. lastAt, the fallback, is kept no later than any of them.
-	const stop = left.length ? todo.at(-1) : scan.at(-1);
-	const cursor: TriageCursor | undefined = stop && typeof stop.at === "string" ? { at: stop.at, duty: String(stop.duty), text: String(stop.text) } : st.cursor;
-	const lastAt = [cursor?.at ?? st.lastAt, ...left.map((i) => i.at)].sort()[0];
-	const next: TriageState = { ...st, lastAt, seen, ...(cursor ? { cursor } : {}) };
-	return { todo, waiting: left.length, next, changed: JSON.stringify(next) !== JSON.stringify(st) };
-}
+// triagePlan (what the next investigation takes, and the state to save) and TRIAGE_BATCH live in triage-open.ts since
+// fix round 2, beside the lane rule that chooses between them, so both can be tested without a Harness.
 /** Read the state. A missing file is a first start: a fresh state, saved at once. A file that cannot be read or is
  *  not a valid state used to give a fresh "now" on EVERY tick without being rewritten, so no alert was ever newer
  *  and triage stayed off, silently, until someone deleted the file (E059). Now it is logged and replaced, and the
@@ -675,31 +634,27 @@ function withVerdict(st: TriageState, key: string | undefined, summary: string |
 }
 
 /**
- * THE SEAM (task 3b; task 4b calls it for its own batches, e.g. a recovery check): investigate one batch of Watch-feed
- * items in a fresh per-incident conversation and post the report. Call it only from inside triageTick (triageBusy held)
- * and only when the state has NO open investigation (checkOpen said "done", or there was none): ONE investigation is in
- * flight at a time, and a run that outlives the 15-minute wait keeps running (it is not cancelled). It never touches the
- * cursor or the seen list: those are in `after`, which the caller computes (triagePlan's `next` for new alerts; the
- * unchanged state for a batch that did not come from triagePlan).
+ * THE SEAM (task 3b; task 4b calls it for its own batches, e.g. a recovery check): submit one batch of Watch-feed items to
+ * a fresh per-incident conversation in `lane`, and return at once. It does NOT wait for the answer (since fix round 2):
+ * the run is recorded as the lane's open investigation, and later ticks post its report through checkOpen (marked late
+ * when it settles more than 15 min after submission). Call it only from inside triageTick (triageBusy held). It never
+ * touches the cursor or the seen list: those are in `after`, which the caller computes (nextBatch's plan.next for new
+ * alerts; the unchanged state for a batch that did not come from the plan).
  *
  * @param batch the items to investigate (at, duty, text; scope is read for the incident key), oldest first, at least one
  * @param waiting how many further alerts wait for a later investigation (shown as one line; 0 leaves it out)
  * @param current the state that is ON DISK NOW: rewritten unchanged first, to prove the file can be written (nothing is
- *   submitted until it can be: otherwise each tick would submit the same alerts again). A caller that investigates two
- *   batches in one tick must pass the first call's RETURN value as the second call's `current` (and base its `after` on
- *   it), or the write-proof would put back the older state and undo the first call's cursor, seen list and verdict.
- * @param after the state to keep once the batch is submitted (the incident counter and the open record are added to it)
- * @returns the state it saved last: after + counter + verdict without `open` when the run settled within TRIAGE_WAIT_S;
- *   WITH `open` (late: true) when it did not. In that case nothing is posted yet; the next ticks wait for the run
- *   (checkOpen), post its report marked late and record its verdict. A second batch must not be started while the
- *   returned state has `open`. `current` unchanged for an empty batch.
- * Side effects: creates the conversation (registered with the scheduler's classifier before its first call), submits,
- * saves the state with `open` set, waits up to TRIAGE_WAIT_S, then either posts the report and saves the state with the
- * key's verdict, or (still running) saves `open` marked late.
- * Throws when the conversation cannot be made or the submission fails (the state is then still `current`).
+ *   submitted until it can be: otherwise each tick would submit the same alerts again). Its `lane` must be free.
+ * @param after the state to keep once the batch is submitted (the incident counter and the lane's open record are added)
+ * @param lane "urgent" (guard and containment alerts: triage-open.ts laneOf) or "ordinary"; one open run per lane
+ * @returns the state it saved: after + counter + the lane's open record; `current` unchanged for an empty batch
+ * Throws when the lane already holds an open investigation (N4: a second run would overwrite the record and its report
+ * would be lost), or when the conversation cannot be made or the submission fails (the state is then still `current`).
  */
-async function investigateBatch(batch: any[], waiting: number, current: TriageState, after: TriageState): Promise<TriageState> {
+async function investigateBatch(batch: any[], waiting: number, current: TriageState, after: TriageState, lane: Lane = "ordinary"): Promise<TriageState> {
 	if (!batch.length) return current;
+	const field = laneField(lane);
+	if (current[field] || after[field]) throw new Error(`an investigation is still open in the ${lane} lane`);
 	saveTriageState(current);
 	const key = incidentKey(batch[0]);
 	const rec = after.incidents?.[key];
@@ -715,8 +670,9 @@ async function investigateBatch(batch: any[], waiting: number, current: TriageSt
 	const alerts: TriageAlert[] = batch.map((i) => ({ at: String(i.at), duty: String(i.duty), text: String(i.text) }));
 	// The context block (triage-context.ts): each failed read is "unavailable" there; if the whole call throws, every
 	// section reads "unavailable" (R7) rather than triage being skipped. scrubShapes as every read tool's output is.
+	// timeoutMs (M7): a hung broker read becomes "unavailable" after 15 s instead of holding the tick for 4 minutes.
 	let ctx: string;
-	try { ctx = await triageContext({ url: BROKER_URL, token: BROKER_TOKEN }, alerts, prev); }
+	try { ctx = await triageContext({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, alerts, prev); }
 	catch (e: any) { log(`triage: context block failed, submitting with every section unavailable: ${String(e?.message ?? e).slice(0, 160)}`); ctx = unavailableContext(); }
 	const prompt = triagePrompt(alerts, waiting, scrubShapes(ctx));
 	const conv: any = await conversationByName(name, true);
@@ -725,40 +681,37 @@ async function investigateBatch(batch: any[], waiting: number, current: TriageSt
 	const sub = await conv.submit({ type: "input", content: prompt } as any, context);
 	// Saved only now that the investigation is submitted (E005): if the conversation or the submission failed, the
 	// same alerts are taken again at the next tick instead of being marked seen and lost.
-	const submitted: TriageState = { ...after, incidents: withIncident(after.incidents, key, { n, at: new Date().toISOString(), ...(rec?.last ? { last: rec.last } : {}) }) };
-	const open: TriageOpen = { id: Number(sub.id), n: batch.length, key, conv: name, since: new Date().toISOString() };
-	saveTriageState({ ...submitted, open });
-	log(`triage: investigating ${batch.length} alert(s)${waiting ? ` (${waiting} more waiting)` : ""} in ${name}, submission ${sub.id}`);
-	const r = await settle(conv, sub, TRIAGE_WAIT_S);
-	if (r.status === "working") {
-		// I1: still running after the wait. Not cancelled, so it stays the one investigation in flight: no report now,
-		// and nothing new starts until it settles (or OPEN_GIVE_UP_MS passes); its report will be marked late.
-		const still: TriageState = { ...submitted, open: { ...open, late: true } };
-		saveTriageState(still);
-		log(`triage: ${name} still running after ${TRIAGE_WAIT_S / 60} min; its report will be posted, marked late, when it settles`);
-		return still;
-	}
-	const summary = await postTriageReport(r, sub.id, { conv: name });
-	const done = withVerdict(submitted, key, summary);
-	saveTriageState(done); // reported: the investigation is no longer open
-	return done;
+	const now = new Date().toISOString();
+	const open: TriageOpen = { id: Number(sub.id), n: batch.length, key, conv: name, since: now, watchFrom: now };
+	const saved: TriageState = { ...after, incidents: withIncident(after.incidents, key, { n, at: now, ...(rec?.last ? { last: rec.last } : {}) }), [field]: open };
+	saveTriageState(saved);
+	log(`triage: investigating ${batch.length} alert(s)${waiting ? ` (${waiting} more waiting)` : ""} in ${name} (${lane} lane), submission ${sub.id}`);
+	return saved;
 }
+/** Give-up clocks (watchFrom) stamped by this process, failed status reads, and "waiting" lines logged, by submission id
+ *  (N1, N2, N6). In memory on purpose: a restart starts each open run's give-up clock afresh. */
+const openSeen = new Set<number>(), openReadFailures = new Map<number, number>(), openBusyLogged = new Set<number>();
 async function triageTick() {
 	if (triageBusy || process.env.TRIAGE_OFF === "1") return;
 	triageBusy = true;
 	try {
-		const st = triageState();
-		// An open investigation: one left by a restart (E061: pi-durable resumes its run, but its report was posted only by
-		// the tick that awaited it) or one the 15-minute wait gave up on (I1: its run keeps going). While its submission
-		// is queued or placed, nothing new starts this tick (new alerts stay pending: the cursor does not move). Once it has
-		// settled, its report is posted (marked late if the wait gave up on it) and its SUMMARY becomes its key's verdict;
-		// the record is then cleared whatever happened, so a bad record cannot block triage on every tick (triage-open.ts).
-		if (st.open) {
-			const open = st.open;
+		let st = triageState();
+		// Open investigations, one per lane (fix round 2): one left by a restart (E061) or one still running. While a
+		// lane's run is queued or placed, that lane starts nothing new (its alerts stay pending). Once it has settled, its
+		// report is posted (marked late when it took more than 15 min) and its SUMMARY becomes its key's verdict; after
+		// OPEN_GIVE_UP_MS it is aborted and reported as not finished (triage-open.ts checkOpen).
+		for (const lane of ["urgent", "ordinary"] as Lane[]) {
+			const field = laneField(lane);
+			let open = st[field];
+			if (!open) continue;
+			// N1/N2: the give-up clock starts when THIS process first sees the record (downtime does not count, and a record
+			// without a start time from an older state file still gets one), saved before anything else.
+			if (!openSeen.has(open.id)) { openSeen.add(open.id); open = { ...open, watchFrom: new Date().toISOString() }; st = { ...st, [field]: open }; }
 			// Prove the state file can be written first: if clearing the record afterwards failed, every tick would post
 			// the same report and notification again. Until it can be written, nothing is posted.
 			saveTriageState(st);
-			const outcome = await checkOpen(open, {
+			const rec = open;
+			const outcome = await checkOpen(rec, {
 				status: async (id) => {
 					const sub: any = await harness.submission(posInt(id, "triage submission id") as any, context);
 					return sub ? String(((await sub.status(context)) as any)?.status ?? "") || undefined : undefined;
@@ -768,23 +721,36 @@ async function triageTick() {
 					const record: any = await sub.status(context);
 					const conv = await harness.conversation(posInt(record.conversationId, "conversation id") as any, context);
 					if (!conv) throw new Error("its conversation is gone");
-					log(`triage: finishing investigation ${id} (${open.n} alert(s))${open.late ? ", late" : ""}`);
+					log(`triage: finishing investigation ${id} (${rec.n} alert(s), ${lane} lane)`);
 					return settle(conv, sub, 5);
 				},
 				post: (r, id, o) => postTriageReport(r, id, o),
+				// pi-durable's public Conversation.abort() (harness/types.d.ts): withdraws queued inputs and aborts the
+				// conversation's ordinary tasks, then waits until it is idle; bounded here so a slow abort cannot hold the tick.
+				abort: async (o) => {
+					const conv: any = o.conv ? await conversationByName(o.conv, false) : undefined;
+					if (!conv) return "not stopped (its conversation is unknown)";
+					try { return await withTimeLimit(conv.abort(context).then(() => "aborted"), 60_000, "abort"); }
+					catch { return "abort requested (not idle within 60 s)"; }
+				},
+				failedRead: (id) => { const n = (openReadFailures.get(id) ?? 0) + 1; openReadFailures.set(id, n); return n; },
 				log, now: () => Date.now(),
 			});
-			if (outcome.kind === "busy") return;
-			const { open: _done, ...rest } = st;
-			saveTriageState(withVerdict(rest, open.key, outcome.verdict));
-			return;
+			if (outcome.kind === "busy") {
+				if (!openBusyLogged.has(rec.id)) { openBusyLogged.add(rec.id); log(`triage: ${rec.conv ?? `submission ${rec.id}`} still running; the ${lane} lane waits for it`); }
+				continue;
+			}
+			openReadFailures.delete(rec.id); openBusyLogged.delete(rec.id);
+			const { [field]: _done, ...rest } = st;
+			st = withVerdict(rest as TriageState, rec.key, outcome.verdict);
+			saveTriageState(st);
 		}
 		const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [] };
-		const plan = triagePlan(f.items as any[], st, Date.now());
-		const todo = plan.todo;
-		if (!todo.length) { if (plan.changed) saveTriageState(plan.next); return; }
+		// One new submission per tick: the urgent lane (guard, containment) first when it is free, then the ordinary lane.
+		const pick = nextBatch(f.items as any[], st, Date.now());
+		if (!pick.lane || !pick.plan) { if (pick.plan?.changed) saveTriageState(pick.plan.next); return; }
 		// The prompt text lives in triage-prompt.ts, shared with the eval harness (Wave 1.4), which re-renders it.
-		await investigateBatch(todo, plan.waiting, st, plan.next);
+		await investigateBatch(pick.plan.todo, pick.plan.waiting, st, pick.plan.next, pick.lane);
 	} catch (e: any) {
 		log(`triage: ${String(e?.message ?? e).slice(0, 200)}`);
 	} finally { triageBusy = false; }

@@ -145,6 +145,17 @@ function capWindows(ws: Window[]): Window[] {
 	return ws.filter((w) => !drop.has(w));
 }
 
+/** Containment in the guard's own wording ("<vm> is CONTAINED (paused by an emergency stop)", "released from
+ *  containment"): word-bounded, so "container" or "contains" in an ordinary alert does not count. */
+const CONTAINMENT_RE = /\b(contained|containment)\b|emergency stop/i;
+/** A guard alert (duty "guard") or a containment alert (CONTAINMENT_RE in its text). One test for two rules, so they
+ *  cannot drift: such an item never folds into a window (neverFolds), and triage investigates it at once in its own
+ *  "urgent" lane, even while an ordinary investigation is unsettled (triage-open.ts laneOf; owner's decision, task 3b
+ *  fix round 2). */
+export function skipsQueue(item: Pick<FeedItem, "duty" | "text">): boolean {
+	return !!item && (String(item.duty) === "guard" || CONTAINMENT_RE.test(String(item.text ?? "")));
+}
+
 /** True when this feed item must be triaged on its own whatever window is open (Review Focus 4): anything that is not an
  *  alert; the guard, self and triage duties; any text that mentions containment; hardware critical in every form the
  *  hardware duty and the ledger write ("hardware critical <key>: …", "hardware <key> rose to critical: …", and the
@@ -153,9 +164,7 @@ export function neverFolds(item: Pick<FeedItem, "duty" | "level" | "text">): boo
 	if (!item || item.level !== "alert") return true;
 	if (NEVER_DUTIES.has(String(item.duty))) return true;
 	const t = String(item.text ?? "");
-	// Containment in the guard's own wording ("<vm> is CONTAINED (paused by an emergency stop)", "released from
-	// containment"): word-bounded, so "container" or "contains" in an ordinary alert does not count.
-	if (/\b(contained|containment)\b|emergency stop/i.test(t)) return true;
+	if (skipsQueue(item)) return true;
 	// The hardware monitor's circuit breaker is the monitor's own health, not a side effect of maintenance (review M1).
 	if (item.duty === "hardware" && /circuit breaker/i.test(t)) return true;
 	if (/hardware critical |hardware \S+ rose to critical/.test(t)) return true;

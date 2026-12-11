@@ -86,7 +86,7 @@ check("list: every conversation with id, last activity and archive state; ops fi
 	check("I2 wiring: both status routes (MCP agent_status, GET /api/status) use statusNames", (src.match(/\.\.\.statusNames\(await namesMap\(\), await archivedMap\(\)\)/g) ?? []).length === 2);
 	check("I2 wiring: the console list reads entries only for names that are not archived", /lastActiveAll\(Object\.keys\(ids\)\.filter\(\(n\) => !Object\.hasOwn\(arch, n\)\)\)/.test(src));
 	check("I2 wiring: start-up configures only names that are not archived, and a restore configures the restored ones",
-		/!Object\.hasOwn\(archivedAtStart, k\)/.test(src) && /if \(action === "restore"\) for \(const n of changed\)[\s\S]{0,200}conv\.configure\(agentFor\(n\), context\)/.test(src));
+		/!\(k\.startsWith\(INCIDENT_PREFIX\) && Object\.hasOwn\(archivedAtStart, k\)\)/.test(src) && /if \(action === "restore"\) for \(const n of changed\)[\s\S]{0,200}conv\.configure\(agentFor\(n\), context\)/.test(src));
 	check("M5 wiring: the sweep falls back to the key's record time for an incident conversation with no activity", /incidentKeyOfName\(n\)/.test(src) && /last\[n\] = t;/.test(src));
 	check("M5: an empty incident conversation with a fallback time 25 h old is archived", autoArchiveCandidates(["incident-x-y-1"], { "incident-x-y-1": now - 25 * HOUR }, {}, now).join() === "incident-x-y-1");
 }

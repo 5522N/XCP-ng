@@ -5,18 +5,37 @@
 // Why: every batch now runs in its OWN conversation. Before task 3b a second batch was submitted to the same "triage"
 // conversation and pi-durable queued it behind the running one; now two conversations would probably run at the same
 // time and share the single model slot, so a slow model could cascade into overlapping, timed-out investigations. The
-// rule is therefore: ONE investigation in flight. While the open one has not settled (queued or placed), no new
-// conversation is started and new alerts stay pending (the cursor does not move). When it settles, its report is posted
-// (with LATE_LINE first when the 15-minute wait had already given up on it) and its SUMMARY becomes the previous verdict
-// of its key. An open run older than OPEN_GIVE_UP_MS is given up (one "did not finish" report), so a stuck submission
-// cannot stop triage for ever.
+// rule is therefore: ONE investigation in flight PER LANE. While a lane's open run has not settled (queued or placed), no
+// new conversation is started in that lane and its alerts stay pending (the cursor stays before them). When it settles,
+// its report is posted (with LATE_LINE first when it came more than TRIAGE_WAIT_MS after submission, or the record says
+// late) and its SUMMARY becomes the previous verdict of its key. A run unsettled for OPEN_GIVE_UP_MS (counted from when
+// this process first saw it, so time the agent was down does not count) is aborted and reported as not finished.
+//
+// Lanes (fix round 2, owner's decision): guard and containment alerts (incidents.ts skipsQueue, the same test the
+// never-fold rule uses) take the "urgent" lane and are investigated at once even while an ordinary run is unsettled;
+// every other alert (backups and hardware critical included) takes the "ordinary" lane. Each lane holds one run at a
+// time: a second guard batch waits for the first guard run. At most one new submission per tick, urgent first.
 
-/** The open-investigation record kept in the triage state (main.ts TriageState.open). n is the number of alerts. */
-export type OpenRecord = { id: number; n: number; key?: string; conv?: string; since?: string; late?: boolean };
+import { triageTakes } from "./ledger.ts";
+import { skipsQueue } from "./incidents.ts";
 
-/** How long an open run may stay unsettled before triage stops waiting for it and starts new work again. */
-export const OPEN_GIVE_UP_MS = 2 * 3600_000;
-/** The plain line put first in a report that arrives after the 15-minute wait gave up on it. */
+// cursor: the Watch-feed item the last plan stopped at (E060); lastAt: its time, used when that item is gone.
+export type TriageCursor = { at: string; duty: string; text: string };
+/** The part of main.ts's TriageState that triagePlan reads and writes. */
+export type PlanState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor };
+
+/** The open-investigation record kept in the triage state (main.ts TriageState.open / openUrgent). n is the number of
+ *  alerts. since: when it was submitted (lateness). watchFrom: when this process first saw it (the give-up clock; main.ts
+ *  stamps it at the first sight after a start, so downtime does not count). late: a report must be marked late. */
+export type OpenRecord = { id: number; n: number; key?: string; conv?: string; since?: string; late?: boolean; watchFrom?: string };
+
+/** How long an open run may stay unsettled (since watchFrom) before triage aborts it and starts new work in its lane. */
+export const OPEN_GIVE_UP_MS = 45 * 60_000;
+/** A report that settles later than this after submission is marked late. */
+export const TRIAGE_WAIT_MS = 15 * 60_000;
+/** Consecutive failed status reads after which an open record is dropped (one transient store error keeps it, N6). */
+export const READ_FAILURES_MAX = 5;
+/** The plain line put first in a report that settles more than TRIAGE_WAIT_MS after it was submitted. */
 export const LATE_LINE = "LATE REPORT: this investigation ran past the 15-minute wait; what it describes may have changed since.";
 
 export type OpenDeps = {
@@ -26,6 +45,11 @@ export type OpenDeps = {
 	finish(id: number): Promise<any>;
 	/** Post the report (main.ts postTriageReport); returns its SUMMARY line, if any. */
 	post(r: any, id: number, opts: { late: boolean; conv?: string }): Promise<string | undefined>;
+	/** Stop the run at give-up (main.ts: pi-durable's public Conversation.abort() on the incident conversation). Returns a
+	 *  short phrase for the log and the report ("aborted", "abort timed out", …). Absent: nothing is stopped. */
+	abort?(open: OpenRecord): Promise<string>;
+	/** Count one more failed status read for this submission and return the count (main.ts keeps it in memory). */
+	failedRead?(id: number): number;
 	log(m: string): void;
 	now(): number;
 };
@@ -41,21 +65,109 @@ export type OpenOutcome = { kind: "busy" } | { kind: "done"; verdict?: string };
 export async function checkOpen(open: OpenRecord, deps: OpenDeps): Promise<OpenOutcome> {
 	let status: string | undefined;
 	try { status = await deps.status(open.id); }
-	catch (e: any) { deps.log(`triage: open investigation (submission ${open.id}) could not be read: ${String(e?.message ?? e).slice(0, 160)}; record cleared`); return { kind: "done" }; }
+	catch (e: any) {
+		// N6: one failed read keeps the record (the run may still be going); READ_FAILURES_MAX in a row drop it.
+		const n = deps.failedRead ? deps.failedRead(open.id) : READ_FAILURES_MAX;
+		const why = String(e?.message ?? e).slice(0, 160);
+		if (n < READ_FAILURES_MAX) { deps.log(`triage: open investigation (submission ${open.id}) could not be read (${n} of ${READ_FAILURES_MAX}): ${why}; kept`); return { kind: "busy" }; }
+		deps.log(`triage: open investigation (submission ${open.id}) could not be read ${n} times: ${why}; record cleared`);
+		return { kind: "done" };
+	}
 	if (status === undefined) { deps.log(`triage: open investigation (submission ${open.id}) not found; its report is lost`); return { kind: "done" }; }
 	if (status === "queued" || status === "placed") {
-		const since = open.since ? Date.parse(open.since) : NaN;
-		if (!(Number.isFinite(since) && deps.now() - since > OPEN_GIVE_UP_MS)) return { kind: "busy" };
-		deps.log(`triage: open investigation (submission ${open.id}) still running after ${Math.round(OPEN_GIVE_UP_MS / 60_000)} min; no longer waited for`);
-		try { await deps.post({ submission_id: open.id, status: "working", reason: "still running after 2 hours; triage no longer waits for it" }, open.id, { late: !!open.late, conv: open.conv }); } catch { /* logged by post */ }
+		const from = Date.parse(open.watchFrom ?? open.since ?? "");
+		if (!(Number.isFinite(from) && deps.now() - from >= OPEN_GIVE_UP_MS)) return { kind: "busy" };
+		let stopped = "not stopped (no abort available)";
+		if (deps.abort) { try { stopped = await deps.abort(open); } catch (e: any) { stopped = `abort failed: ${String(e?.message ?? e).slice(0, 80)}`; } }
+		deps.log(`triage: open investigation (submission ${open.id}) still running after ${OPEN_GIVE_UP_MS / 60_000} min; ${stopped}`);
+		try { await deps.post({ submission_id: open.id, status: "working", reason: `still running after ${OPEN_GIVE_UP_MS / 60_000} minutes; ${stopped}` }, open.id, { late: true, conv: open.conv }); } catch { /* logged by post */ }
 		return { kind: "done" };
 	}
 	try {
 		const r = await deps.finish(open.id);
-		const verdict = await deps.post(r, open.id, { late: !!open.late, conv: open.conv });
+		// N3: late by elapsed time as well as by the flag (a restart mid-run no longer hides it).
+		const since = Date.parse(open.since ?? "");
+		const late = !!open.late || (Number.isFinite(since) && deps.now() - since > TRIAGE_WAIT_MS);
+		const verdict = await deps.post(r, open.id, { late, conv: open.conv });
 		return { kind: "done", verdict };
 	} catch (e: any) {
 		deps.log(`triage: open investigation (submission ${open.id}) could not be finished: ${String(e?.message ?? e).slice(0, 160)}`);
 		return { kind: "done" };
 	}
+}
+
+// ---- the feed selection and the two lanes ---------------------------------------------------------------------------
+// Alerts per investigation. More new alerts than this wait for the next investigation (E005): they used to be dropped,
+// because only the newest 8 were taken while the cursor moved past all of them.
+export const TRIAGE_BATCH = 8;
+/** What the next investigation takes from the Watch feed `items` (oldest first), and the state to save once it has
+ *  been submitted. Pure: reads nothing, writes nothing. `waiting` counts new alerts left for a later investigation.
+ *  `canTake` (fix round 2): an alert it refuses is left waiting like one over TRIAGE_BATCH (its lane is busy), never
+ *  marked seen, and the cursor stays before it. Moved here from main.ts unchanged apart from canTake and the cursor rule. */
+export function triagePlan<S extends PlanState>(items: any[], st: S, now: number, canTake: (i: any) => boolean = () => true) {
+	const seen: Record<string, string> = {};
+	for (const [k, at] of Object.entries(st.seen)) if (!(Date.parse(at) < now - 6 * 3600_000)) seen[k] = at;
+	// Where to start (E060): just after the feed item the last plan stopped at, found again by its identity. The feed is
+	// appended in commit order, but a duty stamps its items BEFORE it awaits its notifications and commits (duties.ts),
+	// so stamp order can differ from feed order, and a time cursor skipped an alert that was committed after a later-
+	// stamped one. (Since H16 duties stamp inside the commit, so this probably no longer happens: it holds if pi-durable
+	// applies commits one at a time, which was not checked. The identity cursor stays either way.) Only when that item has been trimmed
+	// from the feed (it keeps 300) does the time cursor decide:
+	// ">=", not ">", because all events of one duty run carry the same stamp. Alerts already investigated are
+	// recognised by their text in `seen` (as before, the same text is not investigated twice within 6 hours).
+	// With no cursor at all (a first start, or a state file written before the cursor existed, whose lastAt is the stamp
+	// of the last alert it took) the comparison stays ">", as before: ">=" would take that alert again once its seen
+	// entry had expired.
+	const c = st.cursor;
+	let from = -1;
+	// The FIRST match, not the last (REVIEW-1): one duty run can write two identical items (same stamp, duty and text),
+	// and when alerts are left waiting the cursor is the last alert taken, so a later identical copy may follow it with
+	// waiting alerts in between. Starting after that copy skipped them for good; starting after the first copy only
+	// re-scans items whose alerts are already in `seen`. Identical items from different runs cannot occur (new stamp).
+	if (c) for (let k = 0; k < items.length; k++) if (items[k]?.at === c.at && items[k]?.duty === c.duty && items[k]?.text === c.text) { from = k; break; }
+	const scan = from >= 0 ? items.slice(from + 1) : items.filter((i) => typeof i?.at === "string" && (c ? i.at >= st.lastAt : i.at > st.lastAt));
+	// Roadmap 0.5 (ledger.ts triageTakes): an alert the recurring-alert ledger marked as a repeat stays in the feed but is
+	// not investigated again (a doubled rate brings its own "rate doubled" alert, which is taken).
+	const fresh = scan.filter((i) => typeof i?.at === "string" && triageTakes(i));
+	const todo: any[] = [];
+	const left: any[] = [];
+	for (const i of fresh) {
+		if (Object.hasOwn(seen, i.text) || todo.some((t) => t.text === i.text) || left.some((t) => t.text === i.text)) continue;
+		(todo.length < TRIAGE_BATCH && canTake(i) ? todo : left).push(i);
+	}
+	for (const i of todo) seen[i.text] = i.at;
+	// The cursor never moves past an alert left waiting: it stops at the item just before the FIRST one left (since fix
+	// round 2 a refused alert can come before alerts that are taken, so "the last alert taken" no longer works); the
+	// alerts taken after it are found in `seen` next time. With nothing left it moves past everything looked at.
+	// lastAt, the fallback, is kept no later than any alert left.
+	const firstLeft = left.length ? scan.indexOf(left[0]) : -1;
+	const stop = left.length ? (firstLeft > 0 ? scan[firstLeft - 1] : undefined) : scan.at(-1);
+	const cursor: TriageCursor | undefined = stop && typeof stop.at === "string" ? { at: stop.at, duty: String(stop.duty), text: String(stop.text) } : st.cursor;
+	const lastAt = [cursor?.at ?? st.lastAt, ...left.map((i) => i.at)].sort()[0];
+	const next: S = { ...st, lastAt, seen, ...(cursor ? { cursor } : {}) };
+	return { todo, waiting: left.length, next, changed: JSON.stringify(next) !== JSON.stringify(st) };
+}
+
+/** The two lanes and the state field each one's open record lives in. */
+export type Lane = "urgent" | "ordinary";
+export type LaneState = { open?: OpenRecord; openUrgent?: OpenRecord };
+export const laneField = (l: Lane): "open" | "openUrgent" => (l === "urgent" ? "openUrgent" : "open");
+/** The lane an alert takes: urgent for guard and containment alerts (incidents.ts skipsQueue), ordinary otherwise. */
+export const laneOf = (i: any): Lane => (skipsQueue(i) ? "urgent" : "ordinary");
+
+/**
+ * The next submission (at most one per tick): the urgent lane first, when it is free and has alerts, then the ordinary
+ * lane, when it is free. Each pass takes only its own lane's alerts; the others stay waiting (cursor before them).
+ * Returns the lane and its plan, or lane null with the last plan computed (to save when it changed; null when no lane
+ * is free, and then nothing is saved).
+ */
+export function nextBatch<S extends PlanState & LaneState>(items: any[], st: S, now: number) {
+	let last: ReturnType<typeof triagePlan<S>> | null = null;
+	for (const lane of ["urgent", "ordinary"] as Lane[]) {
+		if (st[laneField(lane)]) continue;
+		const plan = triagePlan(items, st, now, (i) => laneOf(i) === lane);
+		if (plan.todo.length) return { lane: lane as Lane | null, plan };
+		last = plan;
+	}
+	return { lane: null as Lane | null, plan: last };
 }
