@@ -114,6 +114,23 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 			&& res.key === "invalid" && res.runkey === "invalid" && res.plan === "invalid" && res.fwkeys === "invalid" && res.badid === "invalid"
 			&& res.big === "invalid" && res.link === "unreadable", J(res));
 
+		// ---- what the writer may legitimately write and the reader must accept (fail closed only on real damage) ----
+		{
+			// Python's isoformat() writes "+00:00" for UTC; a cycle without an agent gateway records agw_uuid ""; a zero-width
+			// space in an XO name label survives the writer (it strips only C0, DEL and C1). A newline in a name must not.
+			const ZWSP = String.fromCharCode(0x200b), NL = String.fromCharCode(10);
+			const r0 = JSON.parse(lines[0]);
+			const ok1 = readCycleState(custom("offset", [J({ ...r0, at: "2026-12-11T10:00:00.123456+00:00" }), ...lines.slice(1).map((l) => l.replace(/Z"/, '+00:00"'))].join("\n") + "\n"), PLAN);
+			const ok2 = readCycleState(custom("noagw", [J({ ...r0, agw_uuid: "" }), ...lines.slice(1)].join("\n") + "\n"), PLAN);
+			const ok3 = readCycleState(custom("zwsp", [J({ ...r0, guests: [{ ...r0.guests[0], name: `guest${ZWSP}-zeta` }, ...r0.guests.slice(1)] }), ...lines.slice(1)].join("\n") + "\n"), PLAN);
+			const no1 = readCycleState(custom("nlname", [J({ ...r0, guests: [{ ...r0.guests[0], name: `guest${NL}-zeta` }, ...r0.guests.slice(1)] }), ...lines.slice(1)].join("\n") + "\n"), PLAN);
+			const no2 = readCycleState(custom("badtz", [J({ ...r0, at: "2026-12-11T10:00:00+01:00" }), ...lines.slice(1)].join("\n") + "\n"), PLAN);
+			const sumZw = ok3.ok ? guestsUpSummary(PLAN, ok3.st) : "";
+			check("maintenance: the reader accepts +00:00 stamps, an empty agw_uuid and a zero-width character in a name; refuses a newline in a name and a non-UTC offset",
+				ok1.ok && ok1.st.last === "guests_down" && ok2.ok && ok3.ok && ok3.st.guests[0].name === `guest${ZWSP}-zeta` && !sumZw.includes(ZWSP)
+				&& !no1.ok && no1.why === "invalid" && !no2.ok && no2.why === "invalid", J({ ok1: ok1.ok || ok1.detail, ok2: ok2.ok || ok2.detail, ok3: ok3.ok || ok3.detail, no1: no1.ok, no2: no2.ok }));
+		}
+
 		// ---- resumeDecision: every step × both jobs × the three verbs (and an unknown verb) ----
 		const steps = [...MAINT_STEPS, ...MAINT_FINAL];
 		const mk = (job: "maintenance" | "firmware", last: string | null): CycleState => ({

@@ -39,8 +39,13 @@ const PLAN_RE = /^p-[a-z0-9]{10,40}$/;
 /** XAPI uuids as xe prints them (lower case). boot0 uses the writer's looser shape (dom0's boot id file). */
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const BOOT_RE = /^[0-9a-f-]{36}$/;
-/** ISO 8601 UTC as the writer stamps `at` (seconds, optional fraction, Z). */
-const AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?Z$/;
+/** ISO 8601 UTC as the writer stamps `at` (seconds, optional fraction). Both UTC spellings are accepted: "Z", and
+ *  "+00:00", which Python's isoformat() prints for an aware UTC datetime (the writer is Python). */
+const AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|\+00:00)$/;
+/** What the writer strips from guest names (C0, DEL, C1). Format characters and U+2028/9 are NOT refused in a stored
+ *  name (a stray zero-width character in an XO name label must not invalidate a whole cycle); the card functions
+ *  flatten them for display. */
+const NAME_BAD = /[\u0000-\u001f\u007f-\u009f]/;
 /** Control characters (C0, DEL, C1), Unicode line and paragraph separators and invisible format characters (bidi
  *  overrides, zero-width): anything that can break a line or make shown text differ from stored text. */
 const UNSHOWABLE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\p{Cf}]+/gu;
@@ -134,7 +139,7 @@ export function parseCycleState(text: string, planId: string): ReadResult {
 	for (const g of r.guests) {
 		if (!isObj(g) || Object.keys(g).length !== 2 || typeof g.uuid !== "string" || typeof g.name !== "string") return bad("line 1: a guest entry");
 		// The writer strips control characters and cuts names to 60: anything else here was not written by it.
-		if (!UUID_RE.test(g.uuid) || g.name.length > 60 || HAS_UNSHOWABLE.test(g.name)) return bad("line 1: a guest uuid or name");
+		if (!UUID_RE.test(g.uuid) || g.name.length > 60 || NAME_BAD.test(g.name)) return bad("line 1: a guest uuid or name");
 		guests.push({ uuid: g.uuid, name: g.name });
 	}
 	if (job === "firmware") for (const k of FW_KEYS) if (!printableStr(r[k], 200)) return bad(`line 1: ${k}`);
