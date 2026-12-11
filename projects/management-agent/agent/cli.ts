@@ -283,7 +283,13 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
 		out(oneLine(`${j.plan.id}: ${j.plan.status} (${j.plan.summary})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | deny PLAN [reason]"); process.exit(2); }
+	} else if (cmd === "stop") {
+		// Ends a running host_maintenance cycle at the next safe point (no Touch ID: it only stops, it changes nothing by itself).
+		// Console and CLI only: there is no MCP or model tool for it, by design.
+		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
+		const j = await call("POST", `/api/plans/${id}/stop`);
+		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

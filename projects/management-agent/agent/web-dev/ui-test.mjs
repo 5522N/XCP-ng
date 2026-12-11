@@ -201,12 +201,27 @@ await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => 
 const driftText = await ev(`document.querySelector("#approvals .plan .outcome")?.textContent ?? ""`);
 check("W0.3: a digest from approve-options other than the card's stops before Touch ID: nothing approved, buttons disabled",
 	/changed since this card was drawn/.test(driftText) && /5e0d2c7a/.test(driftText) && /0bad0000/.test(driftText) && !/Approved/.test(driftText)
-	&& (await ev(`[...document.querySelectorAll("#approvals .plan[data-plan] button")].every((b) => b.disabled)`)) === true, driftText); // not the window card
+	&& (await ev(`[...document.querySelectorAll("#approvals .plan[data-plan]:not(.running) button")].every((b) => b.disabled)`)) === true, driftText); // not the window card, not a running card (its Stop is not part of the ceremony)
 await ev(`window.__mock.digestDrift(false)`); await wait(6500); // the card is redrawn from the list
 check("W0.3: after the refusal the card is redrawn and can be approved again", (await ev(`[...document.querySelectorAll("#approvals .plan button")].some((b) => /approve/.test(b.textContent) && !b.disabled)`)) === true);
 // Moved features: approvals (fake Touch ID in the mock-up), emergency stop, send and the streamed reply, theme, density.
 await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(1500);
 check("approve with Touch ID runs the ceremony and reports", /Approved/.test(await ev(`document.querySelector("#approvals .plan .outcome")?.textContent ?? ""`)));
+// Task 9: running host plans. The fixture has 10 recent decisions, all newer than the executing host_maintenance plan.
+await wait(800); // the card was just rebuilt by the refresh after the approval; its job lines load a moment later
+const runCard = (id) => `document.querySelector('#approvals article.plan.running[data-plan="${id}"]')`;
+check("running host_maintenance card shows Stop even with 10 newer decisions",
+	(await ev(`!!${runCard("p-hm9run0001")} && !!${runCard("p-hm9run0001")}.querySelector("button.btn.stop") && /recent decisions · 1\\d/.test(document.querySelector("#approvals .recent-plans summary")?.textContent ?? "") && /\\| running/.test(${runCard("p-hm9run0001")}.querySelector(".label").textContent)`)) === true);
+check("a running host_firmware card has no Stop", (await ev(`!!${runCard("p-hm9run0002")} && !${runCard("p-hm9run0002")}.querySelector("button")`)) === true);
+check("job lines render as text (an <img> in the fixture output stays text)",
+	(await ev(`(() => { const c = ${runCard("p-hm9run0001")}; const pre = c.querySelector("pre"); return !!pre && /<img src=x/.test(pre.textContent) && !c.querySelector("img") && !window.__xss; })()`)) === true);
+await ev(`(window.__confirms = [], window.confirm = (m) => { window.__confirms.push(m); return false; }, window.__mock.stopLog.length = 0, true)`);
+await ev(`${runCard("p-hm9run0001")}.querySelector("button.btn.stop").click(), true`); await wait(300);
+check("Stop asks confirm first and POSTs nothing when it is declined", (await ev(`window.__confirms.length === 1 && window.__mock.stopLog.length === 0`)) === true);
+await ev(`(window.confirm = (m) => { window.__confirms.push(m); return true; }, true)`);
+await ev(`${runCard("p-hm9run0001")}.querySelector("button.btn.stop").click(), true`); await wait(500);
+check("Stop asks confirm, then POSTs /api/plans/<id>/stop",
+	(await ev(`window.__confirms.length === 2 && window.__mock.stopLog.length === 1 && window.__mock.stopLog[0].path === "/api/plans/p-hm9run0001/stop" && /Stop requested/.test(${runCard("p-hm9run0001")}.querySelector(".stop-outcome").textContent)`)) === true);
 await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(600);
 await ev(`document.querySelector('tr.vrow[data-vm="sbx-alpha-01"]').click(), true`); await wait(400); await key("7"); await wait(300);
 await ev(`[...document.querySelectorAll("#insp-body .stop-panel button")][0].click(), true`); await wait(200);

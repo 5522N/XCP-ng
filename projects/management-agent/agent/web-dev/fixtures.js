@@ -189,6 +189,12 @@ const PLANS = [
 	{ id: "p-7b55", verb: "vm_clean_shutdown", status: "denied", summary: "Shut down legacy-app-01.", created: iso(120), finished: iso(119), vm: "legacy-app-01" },
 	{ id: "p-7a90", verb: "vm_clean_reboot", status: "failed", summary: "Reboot dev-01 after the monthly patch run.", created: iso(160), finished: iso(159.8), vm: "dev-01" },
 ];
+// Task 9: running host plans (placeholder text only). The firmware card has no Stop.
+const HOST_RUNNING = [
+	{ id: "p-hm9run0001", verb: "host_maintenance", status: "executing", summary: "Host maintenance: power off, all guests clean-shut first.", created: iso(2000), finished: null, key: "agent-ops-90" },
+	{ id: "p-hm9run0002", verb: "host_firmware", status: "executing", summary: "Firmware: System ROM update.", created: iso(1990), finished: null, key: "agent-ops-91" },
+];
+export const MOCK_JOB_OUTPUT = { "p-hm9run0001": "host_off at 2026-12-11T10:00:00Z\nwaiting for the iLO to read On <img src=x onerror=\"window.__xss=1\"> power-on needed", "p-hm9run0002": "flashing component" };
 const WATCH_ITEMS = [
 	{ at: iso(0.4), duty: "inventory", level: "info", text: "observe: db-01 has a reboot pending for 2 d; would alert after 3 d" },
 	{ at: iso(1.1), duty: "inventory", level: "info", text: "observe: web-03 watched unit nginx.service is failed" },
@@ -281,7 +287,11 @@ export const MOCK_MISC = {
 	watch: { status: { autopilot: { ok: true, summary: "4 VMs kept running", last: iso(0.02), next: iso(-0.02) }, backups: { ok: true, summary: "2 jobs ok", last: iso(5), next: iso(-19) }, guard: { ok: false, summary: "sbx-alpha-03 contained", last: iso(0.01), next: iso(-0.01) }, health: { ok: true, summary: "11/11", last: iso(0.5), next: iso(-0.5) }, inventory: { ok: true, summary: "observe mode: 4 findings", last: iso(0.4), next: iso(-0.1) }, logs: { ok: true, summary: "no new kinds", last: iso(0.7), next: iso(-0.3) }, firmware: { ok: true, pending: true, summary: "no firmware check has completed yet", last: iso(0.2), next: iso(-5.8) } }, items: WATCH_ITEMS, incidents: INCIDENTS },
 	// `digest` (W0.3): the broker's planDigest of the plan's content, shown on the card (first 8 hex); a placeholder here.
 	approvals: { pending: PLANS.filter((p) => p.status === "pending").map((p) => ({ ...p, key: "agent-ops-41", expires: new Date(NOW + 38 * 60_000).toISOString(), resolved: { vm: p.vm, uuid: MOCK_VMS.find((v) => v.name === p.vm).uuid, power_state: "Running" }, digest: "5e0d2c7a" + "41b9".repeat(14) })),
-		recent: PLANS.filter((p) => p.status !== "pending").map((p) => ({ ...p, decision: { at: p.finished } })) },
+		// 12 decisions: the broker lists the 10 newest only, and a running host plan must still show (a power-off can wait days).
+		recent: [...PLANS.filter((p) => p.status !== "pending"), ...Array.from({ length: 7 }, (_, i) => ({ id: `p-8a0${i}`, verb: "snapshot_create", status: "done", summary: `Snapshot web-0${i + 1} before patching.`, created: iso(10 + i), finished: iso(9.9 + i), vm: "web-02" }))]
+			.map((p) => ({ ...p, decision: { at: p.finished } })).slice(0, 10),
+		// Executing host plans, created EARLIER than every decision above. The job output holds markup on purpose: it must stay text.
+		running: HOST_RUNNING },
 	conversations: { ops: 41, "lab-03-setup": 7, triage: 12 },
 	// Phase 10 stage 3: one open delegated window (placeholder names), so the console's window card and Revoke are exercised.
 	delegations: [{ id: "w-mock0001", plan: "p-mockwindow01", conversation: "lab-03-setup", vms: [{ name: "web-01", uuid: "00000000-0000-4000-8000-000000000001" }],

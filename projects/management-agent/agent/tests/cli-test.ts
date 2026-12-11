@@ -220,7 +220,7 @@ try {
 		jsonErr.code === 1 && errLines(jsonErr.stderr).join("|") === "HTTP 404: no such submission\\u001b[2K", JSON.stringify(jsonErr));
 	// E049: names and ids are checked against the agent's own patterns before any request (and before the Keychain).
 	const refusedArgs: string[][] = [["entries", "--conv", "a/b"], ["ask", "--conv", "x?y", "hello"], ["ask", "--conv"], ["sub"], ["sub", "../status"],
-		["sub", "12", "--wait", "5&x=1"], ["deny"], ["deny", "p-abcdefghij/../x"], ["entries", "--after", "1&limit=999"], ["entries", "--limit", "-1"],
+		["sub", "12", "--wait", "5&x=1"], ["deny"], ["deny", "p-abcdefghij/../x"], ["stop"], ["stop", "p-abcdefghij/../x"], ["stop", "nonsense"], ["entries", "--after", "1&limit=999"], ["entries", "--limit", "-1"],
 		["watch", "--items", "abc"], ["ask", "--wait", "soon", "hi"], ["entries", "--conv", "constructor/../ops"]];
 	for (const a of refusedArgs) {
 		const x = run(a);
@@ -265,6 +265,7 @@ try {
 	const okReply = { status: 200, body: JSON.stringify({ submission_id: 12, status: "done", answer: "ok", entries: [], status: {}, items: [], plan: { id: "p-abcdefghij12", status: "denied", summary: "s" } }) };
 	const accepted: [string[], string][] = [[["sub", "12", "--wait", "5"], "GET http://agent.invalid:8470/api/submissions/12?wait_s=5"],
 		[["deny", "p-abcdefghij12", "not", "now"], "POST http://agent.invalid:8470/api/approvals/p-abcdefghij12/deny"],
+		[["stop", "p-abcdefghij12"], "POST http://agent.invalid:8470/api/plans/p-abcdefghij12/stop"],
 		[["entries", "--conv", "lab-a", "--after", "3", "--limit", "10"], "GET http://agent.invalid:8470/api/conversations/lab-a/entries?after=3&limit=10"],
 		[["ask", "--conv", "claude-code", "how", "are", "things"], "POST http://agent.invalid:8470/api/conversations/claude-code/messages"],
 		[["watch", "--items", "30"], "GET http://agent.invalid:8470/api/watch?items=30"]];
@@ -272,6 +273,14 @@ try {
 		const x = run(a, okReply);
 		check(`e2e E049: ${JSON.stringify(a)} is accepted and requests ${want.split(" ")[1].replace("http://agent.invalid:8470", "")}`, x.code === 0 && x.stderr.includes(`STUB fetch ${want}`), JSON.stringify(x));
 	}
+	// Task 9: stop prints ONE line, "<id>: stop requested (<status>)"; the usage line lists it.
+	const stopped = run(["stop", "p-abcdefghij12"], { status: 200, body: JSON.stringify({ id: "p-abcdefghij12", status: "executing" }) });
+	check("task 9: `stop p-\u2026` posts to /api/plans/<id>/stop and prints one line",
+		stopped.code === 0 && stopped.stdout === "p-abcdefghij12: stop requested (executing)\n" && stopped.stderr.includes("STUB fetch POST http://agent.invalid:8470/api/plans/p-abcdefghij12/stop"), JSON.stringify(stopped));
+	const noStop = run(["stop", "../etc"]);
+	check("task 9: `stop` with a bad id exits 2 without a request", noStop.code === 2 && !noStop.stderr.includes("STUB fetch") && errLines(noStop.stderr).length === 1, JSON.stringify(noStop));
+	const usage = run(["nosuchcommand"]);
+	check("task 9: the usage line lists stop", usage.code === 2 && /\| stop PLAN/.test(usage.stderr), JSON.stringify(usage));
 	// H06: `ui` opens the browser only on a path of the agent's own origin: the server-supplied url must start with "/"
 	// and not "//". A value such as "@203.0.113.5/" would turn ${URL_BASE}${j.url} into a URL whose host is another site.
 	const uiReply = (url: unknown) => ({ status: 200, body: JSON.stringify({ code: "c", expires_in_s: 120, ...(url === undefined ? {} : { url }) }) });

@@ -64,6 +64,8 @@ const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|favicon\.svg|scene3d\.css|vendo
 // Passkey ceremonies are relayed to the broker unchanged: the broker issues the challenges, verifies the
 // responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
 const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);
+/** The verbs of the host plans that run for minutes to days: the console shows them as a running card (GET /api/approvals `running`). */
+const HOST_PLAN_VERBS = new Set(["host_maintenance", "host_guests_up", "host_firmware"]);
 const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock",
 	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes", "hardware", "firmware", "metrics"]);
 /** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
@@ -324,7 +326,10 @@ export function createUi(d: Deps) {
 			try {
 				const all = (await brokerGet(d.broker, "plans")) as any[];
 				const pending = all.filter((x) => x.status === "pending" && Date.parse(x.expires) > Date.now());
-				json(res, 200, { pending, recent: all.filter((x) => !pending.includes(x)).slice(0, 10) });
+				// A host plan can run for days (a power-off waits for the owner), so it must not fall off the 10 newest
+				// decisions: `running` lists every executing or resuming host plan whatever its age, and `recent` leaves them out.
+				const running = all.filter((x) => (x.status === "executing" || x.status === "resuming") && HOST_PLAN_VERBS.has(x.verb));
+				json(res, 200, { pending, recent: all.filter((x) => !pending.includes(x) && !running.includes(x)).slice(0, 10), running });
 			} catch (e: any) { json(res, 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
@@ -393,6 +398,26 @@ export function createUi(d: Deps) {
 				d.log(`ui: plan ${id} ${op} refused: ${String(e?.message ?? e)}`);
 				json(res, [400, 404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) });
 			}
+			return true;
+		}
+		// ---- a running host plan (host_maintenance, host_guests_up, host_firmware): its last job lines, and the owner's Stop.
+		// Stop needs no Touch ID (it only ends a cycle early at the next safe point, never changes the host by itself) and is
+		// NEVER an MCP or model tool: only this console route and the CLI reach it. The broker refuses a Stop of any other
+		// verb (409) and says when the plan is unknown (404); both are passed through.
+		if (req.method === "GET" && (m = p.match(/^\/api\/plans\/(p-[a-z0-9]{10,40})\/job$/))) {
+			// lines: whole number, clamped to 1..40 (a bad value means the default 15). The broker's output may quote guest
+			// or iLO text: it goes to the console as JSON and is shown there with textContent only.
+			const n = Math.min(40, Math.max(1, Number.parseInt(url.searchParams.get("lines") ?? "", 10) || 15));
+			try { json(res, 200, await brokerGet(d.broker, `plans/${m[1]}/job?lines=${n}`)); }
+			catch (e: any) { json(res, [404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
+		if (req.method === "POST" && (m = p.match(/^\/api\/plans\/(p-[a-z0-9]{10,40})\/stop$/))) {
+			try {
+				const r: any = await brokerPost(d.broker, `plans/${m[1]}/stop`, { by: "owner (console)" });
+				d.log(`ui: plan ${m[1]} stop requested in the console`);
+				json(res, 200, r);
+			} catch (e: any) { json(res, [404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
 		if (req.method === "GET" && (m = p.match(/^\/api\/view\/([a-z-]+)$/))) {
