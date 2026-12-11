@@ -200,6 +200,15 @@ const WATCH_ITEMS = [
 	{ at: iso(8), duty: "autopilot", level: "info", text: "cache-01 redis.service is inactive; not in services list, so not restarted" },
 	{ at: iso(30), duty: "backups", level: "info", text: "2 jobs: last runs succeeded" },
 ];
+// Task 4b: the Watch tab's Incidents block (agent src/incidents-wire.ts incidentsView), placeholder names only. Four
+// windows: open (observe), checked in observe, re-investigated (on) and all clear (on). The "why" of the third carries
+// markup, which the console must show as text.
+const INCIDENTS = { mode: "observe", counts: { open: 1, pending: 0, checked: 3 }, windows: [
+	{ id: "plan:p-7f31aa00bb", scope: "db-01", why: "vm_clean_reboot", from: iso(0.1), to: null, folded: 1, duties: { health: 1 }, mode: "observe", outcome: "would have folded (observe); check after the window" },
+	{ id: "plan:p-7e02aa00bb", scope: "web-02", why: "patch_vm", from: iso(26), to: iso(25.8), folded: 2, duties: { health: 1, inventory: 1 }, mode: "observe", outcome: "would have folded (observe); would post all clear" },
+	{ id: "lock:2026-12-09T03:30:00.000Z", scope: "web-02, dev-01", why: "<b>kernel</b> work", from: iso(50), to: iso(49), folded: 3, duties: { health: 2, autopilot: 1 }, mode: "on", outcome: "re-investigated (1)" },
+	{ id: "lock:2026-12-08T22:00:00.000Z", scope: "host", why: "BIOS update", from: iso(70), to: iso(69), folded: 4, duties: { health: 3, backups: 1 }, mode: "on", outcome: "all clear" },
+] };
 const LOG = [
 	{ day: iso(0).slice(0, 10), text: "**" + new Date(NOW - 0.2 * 3600_000).toTimeString().slice(0, 5) + " Reboot requested for db-01** (agent): plan p-7f31 waits for the owner's Touch ID." },
 	{ day: iso(3).slice(0, 10), text: "**" + new Date(NOW - 3.1 * 3600_000).toTimeString().slice(0, 5) + " Guard contained sbx-alpha-03** (broker): port probing on the backend network; paused, memory kept." },
@@ -269,7 +278,7 @@ export const MOCK_MISC = {
 	"patch-status": { schedule: "second Tuesday, 03:30", launch_agent_loaded: true, patch_run_in_progress: false, latest_log: "logs/patch-2026-11.log", latest_log_summary: ["=== 2026-11-10 03:30 start", "ok: 21 VMs", "failed: dev-01, mail-01", "=== 2026-11-10 04:41 result {\"failed\":[\"dev-01\",\"mail-01\"]}"], next_run_day: "2026-12-09T03:30:00", overdue: false, last_month_done: "2026-11" },
 	backups: { jobs: [{ kind: "vm", name: "nightly-vms", mode: "delta" }, { kind: "metadata", name: "pool-metadata", mode: null }], recent_runs: [{ status: "success", job: "nightly-vms", started: iso(20), minutes: 41 }, { status: "success", job: "pool-metadata", started: iso(21), minutes: 1 }, { status: "failure", job: "nightly-vms", started: iso(44), minutes: 12 }] },
 	log: { file: "LOG.md", entries: LOG.slice().reverse() },
-	watch: { status: { autopilot: { ok: true, summary: "4 VMs kept running", last: iso(0.02), next: iso(-0.02) }, backups: { ok: true, summary: "2 jobs ok", last: iso(5), next: iso(-19) }, guard: { ok: false, summary: "sbx-alpha-03 contained", last: iso(0.01), next: iso(-0.01) }, health: { ok: true, summary: "11/11", last: iso(0.5), next: iso(-0.5) }, inventory: { ok: true, summary: "observe mode: 4 findings", last: iso(0.4), next: iso(-0.1) }, logs: { ok: true, summary: "no new kinds", last: iso(0.7), next: iso(-0.3) }, firmware: { ok: true, pending: true, summary: "no firmware check has completed yet", last: iso(0.2), next: iso(-5.8) } }, items: WATCH_ITEMS },
+	watch: { status: { autopilot: { ok: true, summary: "4 VMs kept running", last: iso(0.02), next: iso(-0.02) }, backups: { ok: true, summary: "2 jobs ok", last: iso(5), next: iso(-19) }, guard: { ok: false, summary: "sbx-alpha-03 contained", last: iso(0.01), next: iso(-0.01) }, health: { ok: true, summary: "11/11", last: iso(0.5), next: iso(-0.5) }, inventory: { ok: true, summary: "observe mode: 4 findings", last: iso(0.4), next: iso(-0.1) }, logs: { ok: true, summary: "no new kinds", last: iso(0.7), next: iso(-0.3) }, firmware: { ok: true, pending: true, summary: "no firmware check has completed yet", last: iso(0.2), next: iso(-5.8) } }, items: WATCH_ITEMS, incidents: INCIDENTS },
 	// `digest` (W0.3): the broker's planDigest of the plan's content, shown on the card (first 8 hex); a placeholder here.
 	approvals: { pending: PLANS.filter((p) => p.status === "pending").map((p) => ({ ...p, key: "agent-ops-41", expires: new Date(NOW + 38 * 60_000).toISOString(), resolved: { vm: p.vm, uuid: MOCK_VMS.find((v) => v.name === p.vm).uuid, power_state: "Running" }, digest: "5e0d2c7a" + "41b9".repeat(14) })),
 		recent: PLANS.filter((p) => p.status !== "pending").map((p) => ({ ...p, decision: { at: p.finished } })) },

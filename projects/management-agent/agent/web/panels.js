@@ -309,6 +309,27 @@ export async function renderLog() {
 		...l.entries.slice().reverse().map((e) => h("div", { class: "log-entry" }, h("span", { class: "label", text: e.day ? e.day.replace(/-/g, ".") : "" }), h("div", { html: md(e.text) }))));
 }
 
+// Maintenance-aware incidents (Wave 1 speed task 4b; agent src/incidents-wire.ts incidentsView): one row per window
+// (lock or plan), newest first: window id, scope, why, from/to, alerts folded (with a per-duty count as the row's title),
+// the mode it ran in and the outcome. The agent sends no alert text here, and every value is set as text (h's `text`,
+// i.e. textContent), never as HTML. Absent (an older agent) → nothing is drawn.
+function incidentsBlock(inc) {
+	if (!inc || typeof inc !== "object") return null;
+	const rows = Array.isArray(inc.windows) ? inc.windows : [];
+	const label = h("div", { id: "incidents-label", class: "section-label", text: `incidents · ${inc.mode ?? "?"} · ${rows.length}` });
+	if (inc.error) return h("div", { id: "incidents" }, label, h("div", { class: "hint", text: String(inc.error) }));
+	if (!rows.length) return h("div", { id: "incidents" }, label, h("div", { class: "hint", text: "No maintenance window seen yet. A lock that names VMs, a maintenance lock or a running plan opens one." }));
+	// Existing status classes only (app.css): all clear is ok; everything else (pending, re-investigated, observe) is info.
+	const tone = (o) => (/^all clear/.test(o) ? "ok" : "info");
+	return h("div", { id: "incidents" }, label,
+		h("table", { class: "table" }, h("thead", {}, h("tr", {}, ...["window", "scope", "why", "from", "to", "folded", "mode", "outcome"].map((t) => h("th", { ...(t === "folded" ? { class: "n" } : {}), text: t })))),
+			h("tbody", {}, rows.map((r) => h("tr", { class: "inc-row", title: Object.entries(r.duties ?? {}).map(([d, n]) => `${d} ${n}`).join(", ") },
+				h("td", { class: "mono", text: String(r.id ?? "") }), h("td", { text: String(r.scope ?? "") }), h("td", { text: String(r.why ?? "") }),
+				h("td", { class: "mono", text: fmtDate(r.from) }), h("td", { class: "mono", text: r.to ? fmtDate(r.to) : "open" }),
+				h("td", { class: "n", text: String(r.folded ?? 0) }), h("td", { text: String(r.mode ?? "") }),
+				h("td", {}, h("span", { class: `status ${tone(String(r.outcome ?? ""))}`, text: String(r.outcome ?? "") })))))));
+}
+
 // Standing duties (phase 4b): each duty's latest status, then the feed of alerts and recoveries, newest first.
 export async function renderWatch() {
 	const w = await api("/api/watch?items=60");
@@ -320,6 +341,7 @@ export async function renderWatch() {
 				// W0.6: a duty with nothing to judge yet (pending) is neither ok nor a problem.
 				h("td", {}, h("span", { class: `status ${s.pending ? "info" : s.ok ? "ok" : "fail"}`, text: s.pending ? "pending" : s.ok ? "ok" : "attention" }), " ", h("span", { class: "hint", text: s.summary })),
 				h("td", { class: "mono", text: fmtDate(s.last).slice(11) }), h("td", { class: "mono", text: fmtDate(s.next) })); }))) : h("div", { class: "hint", text: "no duty has run yet" }),
+		incidentsBlock(w.incidents),
 		h("div", { class: "section-label", text: `reports · ${w.items.length}` }),
 		w.items.length ? h("div", { class: "stack" }, w.items.map((i) => h("div", { class: "log-entry" },
 			// W0.6: a triage report keeps its lines (class feed-lines: pre-wrap); still set as text, never as HTML.
