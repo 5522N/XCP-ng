@@ -17,6 +17,10 @@
 #   9. the nightly dom0 configuration backup (host/vmh000-config-backup.sh) is fresh: the newest pool-db dump on
 #      /mnt/sdbackup is younger than 36 h, at least 1 KiB and passes gzip -t (E108, 2026-12-01; that script reports
 #      failures only to dom0's syslog). Like every check here, a FAIL stops the monthly patch preflight.
+#      HOST_HEALTH_OFF_S=<seconds> (host_maintenance, plan ruling 16): dom0 makes no backup while the host is powered
+#      off, so host-maintenance.sh passes the time between the host going off and coming back, and this check's age
+#      limit becomes 129600 + that many seconds. Digits only (1 to 7), at most 2592000 (30 days); any other non-empty
+#      value is ignored (the plain 129600 s limit applies) and said in one INFO line. Every other check is unchanged.
 # Exit code = number of FAILs.
 set -u
 here=${0:A:h}
@@ -67,9 +71,19 @@ fi
 srp=$(sect srpct); [[ $srp == <-> ]] && (( srp < 85 )) && check "Local storage space" PASS "${srp}% used" || check "Local storage space" FAIL "${srp:-?}% used"
 # The pool-db section sits before --uptime on purpose: sect() drops the last line of its range.
 pdb=$(sect pooldb); read -r pdb_age pdb_size pdb_gz <<< "$pdb"
-[[ $pdb_age == <-> && $pdb_size == <-> && $pdb_gz == gzip-ok ]] && (( pdb_age < 129600 && pdb_size >= 1024 )) &&
+# The age limit: 36 h, plus the time the host was powered off when host-maintenance.sh says so (see the header). The
+# value is never printed (it comes from the environment): only whether it was used.
+pdb_lim=129600
+if [[ -n ${HOST_HEALTH_OFF_S-} ]]; then
+  if [[ $HOST_HEALTH_OFF_S =~ '^[0-9]{1,7}$' ]] && (( 10#$HOST_HEALTH_OFF_S <= 2592000 )); then
+    pdb_lim=$(( 129600 + 10#$HOST_HEALTH_OFF_S ))
+  else
+    echo "INFO  HOST_HEALTH_OFF_S ignored: not 1 to 7 digits or above 2592000; the SD config backup limit stays 129600 s"
+  fi
+fi
+[[ $pdb_age == <-> && $pdb_size == <-> && $pdb_gz == gzip-ok ]] && (( pdb_age < pdb_lim && pdb_size >= 1024 )) &&
   check "SD config backup" PASS "newest pool-db dump $(( pdb_age / 3600 )) h old, $pdb_size bytes" ||
-  check "SD config backup" FAIL "${pdb:-no pool-db dump on /mnt/sdbackup} (want age in s under 129600, size at least 1024, gzip-ok)"
+  check "SD config backup" FAIL "${pdb:-no pool-db dump on /mnt/sdbackup} (want age in s under $pdb_lim, size at least 1024, gzip-ok)"
 bk=$(ssh -o BatchMode=yes -o ConnectTimeout=10 -o LogLevel=ERROR -i ~/.ssh/vmh000_xcpng_ed25519 xoadmin@$SITE_XO 'findmnt -n /mnt/xo-backups >/dev/null && df --output=pcent /mnt/xo-backups | tail -1 | tr -dc 0-9' 2>/dev/null)
 [[ $bk == <-> ]] && (( bk < 85 )) && check "XO backup disk" PASS "/mnt/xo-backups ${bk}% used" || check "XO backup disk" FAIL "${bk:-not mounted} (want mounted, below 85%)"
 echo "INFO  guests: $(print -r -- "$vms" | grep -v '^xo=' | tr '\n' ' ')"
