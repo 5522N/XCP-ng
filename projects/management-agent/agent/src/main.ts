@@ -54,7 +54,7 @@ import { createConversationClassifier, createScheduler, setSharedScheduler } fro
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, askRefusal, autoArchiveCandidates, conversationList, incidentKeyOfName, lastActivity, lastCompaction, parseArchiveRequest, statusNames, type ArchiveMap } from "./archive.ts";
 import { loadState as loadIncidents, recoveryDue, saveState as saveIncidents, type State as IncidentsState } from "./incidents.ts";
-import { freshReadHealth, incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, recoveryMayTake, runRecovery, type ReadHealth } from "./incidents-wire.ts";
+import { freshReadHealth, incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, parseRecoveryIds, recoveryMayTake, runRecovery, withRecoveryId, type ReadHealth } from "./incidents-wire.ts";
 import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -463,7 +463,8 @@ function incidentsNow() {
 	let st: IncidentsState | undefined;
 	// Silent reader: the triage tick logs a malformed file once per tick already; a watch or status call adds nothing.
 	try { st = loadIncidents(INCIDENTS_STATE, () => undefined); } catch { st = undefined; }
-	return incidentsView(st, INCIDENTS, Date.now());
+	// readHealth (in memory, the triage tick's): the block says while lock/plan reads fail (incon item 7).
+	return incidentsView(st, INCIDENTS, Date.now(), 20, readHealth);
 }
 const mcp = createMcp({
 	log,
@@ -536,7 +537,10 @@ type TriageOpen = OpenRecord;
 // incidents (task 3b, rulings R3/R4): per incident key, the last conversation number used (n), when (at), and the SUMMARY
 // line of the last report that had one (last): the "previous verdict" of the next incident with the same key.
 type IncidentRecord = { n: number; at: string; last?: string };
-type TriageState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor; open?: TriageOpen; openUrgent?: TriageOpen; incidents?: Record<string, IncidentRecord> };
+// recoveries (incon M3): the ids of the maintenance windows whose recovery batch was submitted, newest last, bounded
+// (incidents-wire.ts RECOVERY_IDS_MAX). Written by the seam in the SAME save as the batch's open record, so a restart
+// between that save and the incidents state's own save cannot submit the same recovery twice.
+type TriageState = { lastAt: string; seen: Record<string, string>; cursor?: TriageCursor; open?: TriageOpen; openUrgent?: TriageOpen; incidents?: Record<string, IncidentRecord>; recoveries?: string[] };
 /** At most this many incident keys are kept in the state (the oldest by `at` go first). */
 const INCIDENT_KEYS_MAX = 500;
 const INCIDENT_KEY_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
@@ -581,6 +585,8 @@ function parseTriageState(raw: string): TriageState | undefined {
 		}
 		if (Object.keys(keep).length) st.incidents = keep;
 	}
+	const rids = parseRecoveryIds(v.recoveries); // incon M3: window-id-shaped strings only, bounded
+	if (rids.length) st.recoveries = rids;
 	return st;
 }
 /** Write the state through a temporary file and a rename (atomic on one file system), so a killed container or a
@@ -791,24 +797,32 @@ async function triageTick() {
 		// that picked nothing else (recoveryMayTake), so a fresh hardware-critical alert (ordinary lane) is never kept
 		// waiting behind it; once it has been passed over RECOVERY_PASS_MAX ticks in a row it goes ahead of new ordinary
 		// alerts, but still never ahead of an alert that never folds. Observe/off/all-clear outcomes need no lane.
+		let recoveryWaiting = false; // a due recovery check waits for the ordinary lane this tick (N2's pass-over count)
 		if (inc && recoveryDue(inc, Date.now()).length) {
 			const l = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
-			const ordinaryOpen = !!st.open;
 			const rec = await runRecovery(inc, INCIDENTS, l, f.status ?? {}, Date.now(), {
-				laneFree: () => recoveryMayTake({ ordinaryOpen: !!st.open, pickLane: pick.lane, pickTodo: pick.plan?.todo ?? [], passed: recoveryPassed }),
-				// The seam (task 3b): after = current, built on the state as it is now (TWO CALLS IN ONE TICK rule).
-				investigate: async (batch) => { st = await investigateBatch(batch, 0, st, st, "ordinary"); },
+				// N3: the alerts the pick left waiting count too (a hardware-critical alert over the batch size).
+				laneFree: () => recoveryMayTake({ ordinaryOpen: !!st.open, pickLane: pick.lane, pickTodo: pick.plan?.todo ?? [], pickWaiting: pick.plan?.left ?? [], passed: recoveryPassed }),
+				// The seam (task 3b): current = the state as it is now (TWO CALLS IN ONE TICK rule); after = the same plus this
+				// window's id in `recoveries` (M3), so the open record and the id are written in ONE save after the submission.
+				investigate: async (batch, w) => { st = await investigateBatch(batch, 0, st, { ...st, recoveries: withRecoveryId(st.recoveries, w.id) }, "ordinary"); },
+				// M3: a window whose batch is already recorded (a restart after the seam's save, before the incidents save).
+				submittedBefore: (w) => !!st.recoveries?.includes(w.id),
 				log,
 			});
-			recoveryPassed = nextPassed(recoveryPassed, { waiting: rec.waiting, submitted: rec.submitted, ordinaryOpen });
 			saveIncidents(INCIDENTS_STATE, rec.state);
 			for (const text of rec.posts) await postIncidentLine(text);
-			if (rec.submitted) return; // one submission per tick: new ordinary alerts wait for the next one
+			if (rec.submitted) { recoveryPassed = 0; return; } // one submission per tick: new ordinary alerts wait for the next one
+			recoveryWaiting = rec.waiting;
+			if (!recoveryWaiting) recoveryPassed = 0;
 		} else recoveryPassed = 0;
 		if (!pick.lane || !pick.plan) { if (pick.plan?.changed) saveTriageState(pick.plan.next); return; }
 		// The prompt text lives in triage-prompt.ts, shared with the eval harness (Wave 1.4), which re-renders it.
 		// The return value is the state now on disk: a later seam call in this tick (4b) must build on it (I-B).
 		st = await investigateBatch(pick.plan.todo, pick.plan.waiting, st, pick.plan.next, pick.lane);
+		// N2: a waiting recovery was passed over only now that the ordinary lane really went to another batch (a throw above
+		// skips this: the count holds). An urgent pick or a busy run is not a pass-over.
+		recoveryPassed = nextPassed(recoveryPassed, { waiting: recoveryWaiting, submitted: false, otherTook: pick.lane === "ordinary" });
 	} catch (e: any) {
 		log(`triage: ${String(e?.message ?? e).slice(0, 200)}`);
 	} finally { triageBusy = false; }

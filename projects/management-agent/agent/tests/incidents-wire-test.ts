@@ -10,9 +10,9 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { emptyState, loadState, RECOVERY_DELAY_MS, recoveryDue, saveState, type LockStatus, type PlanView, type State } from "../src/incidents.ts";
-import { ALL_CLEAR, freshReadHealth, incidentMode, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, READ_FAIL_MAX, READ_LOG_EVERY_MS, RECOVERY_LINE_MAX, RECOVERY_PASS_MAX, recoveryMayTake, runRecovery, WHY_MAX, type ReadHealth, type RecoveryDeps } from "../src/incidents-wire.ts";
-import { nextBatch } from "../src/triage-open.ts";
+import { emptyState, HOST_FOLD_MAX_MS, loadState, RECOVERY_DELAY_MS, recoveryDue, saveState, type LockStatus, type PlanView, type State } from "../src/incidents.ts";
+import { ALL_CLEAR, freshReadHealth, incidentMode, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, parseRecoveryIds, READ_FAIL_MAX, READ_LOG_EVERY_MS, READ_LOG_FROM, RECOVERY_IDS_MAX, RECOVERY_LINE_MAX, RECOVERY_PASS_MAX, recoveryMayTake, REPEATS_LINE, runRecovery, WHY_MAX, withRecoveryId, type ReadHealth, type RecoveryDeps } from "../src/incidents-wire.ts";
+import { mergeOnDisk, nextBatch, TRIAGE_BATCH } from "../src/triage-open.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -302,7 +302,8 @@ const fixedLedger = (fps: string[], at = T0 + 6 * MIN) => ({ byId: Object.fromEn
 	for (let k = 0; k < READ_FAIL_MAX - 1; k++) st4 = tick(k, false, [a1, a2]);
 	check(`I1: ${READ_FAIL_MAX - 1} failed reads in a row: a new in-scope alert still folds`, st4.triageItems[1].level === "folded" && s.windows[0].folded.length === 2);
 	check("I1: the window stays open while reads fail (only a good read closes it)", s.windows[0].to === null);
-	check("I1: a failing streak is logged once at its start (not on every tick)", logs.length === 1 && /lock and plans read failed \(1 tick/.test(logs[0]), JSON.stringify(logs));
+	// Incon N4: the streak's first line comes at its SECOND failed tick (a single failed tick is a blip, logged by nobody).
+	check("I1: a failing streak is logged once, at its second tick (not on every tick)", logs.length === 1 && /lock and plans read failed \(2 tick/.test(logs[0]), JSON.stringify(logs));
 	// The fifth failed tick: new alerts are no longer folded; the ones already folded stay folded (masked).
 	const a3 = alert(T0 + 8 * MIN, "backups", "backup of guest-a failed", "guest-a");
 	const st5 = tick(READ_FAIL_MAX - 1, false, [a1, a2, a3]);
@@ -313,7 +314,7 @@ const fixedLedger = (fps: string[], at = T0 + 6 * MIN) => ({ byId: Object.fromEn
 	// More failing ticks within 10 minutes: no further log line; one after 10 minutes.
 	for (let k = READ_FAIL_MAX; k < 9; k++) tick(k, false, [a1, a2, a3]);
 	check("I1: no further line within 10 minutes of the last", logs.length === 1, JSON.stringify(logs));
-	tick(10, false, [a1, a2, a3]);
+	tick(11, false, [a1, a2, a3]); // 10 minutes after the first line (logged at k = 1)
 	check("I1: one more line once 10 minutes have passed, saying new alerts are not folded", logs.length === 2 && /not folded until reads work again/.test(logs[1]), JSON.stringify(logs));
 	check("I1: the rate limit is 10 minutes and the limit 5 ticks", READ_LOG_EVERY_MS === 10 * MIN && READ_FAIL_MAX === 5);
 	// Reads work again: one line, folding resumes.
@@ -324,7 +325,8 @@ const fixedLedger = (fps: string[], at = T0 + 6 * MIN) => ({ byId: Object.fromEn
 	// inside it), so the recovery check may look at it a second time: duplicate work, never a lost alert.
 	check("I1: an alert triaged during the failures is recorded once reads work again (checked again at recovery, not lost)", back.triageItems[2].level === "folded" && s.windows[0].folded.some((f) => f.text === a3.text));
 	check("I1: a single good read with no failures before logs nothing", noteReads(freshReadHealth(), true, true, T0).log === undefined);
-	check("I1: a lock read failing alone counts (and names the lock)", /^incidents: lock read failed/.test(noteReads(freshReadHealth(), false, true, T0).log ?? ""));
+	const once = noteReads(freshReadHealth(), false, true, T0);
+	check("I1: a lock read failing alone counts (and names the lock, from its second tick)", once.health.fails === 1 && /^incidents: lock read failed/.test(noteReads(once.health, false, true, T0 + MIN).log ?? ""));
 }
 
 // ---- I2: the recovery check goes only on a tick that picked nothing, unless passed over 3 times; never before hardware critical
@@ -340,7 +342,7 @@ const fixedLedger = (fps: string[], at = T0 + 6 * MIN) => ({ byId: Object.fromEn
 	const w = seam();
 	const r = await runRecovery(s, "on", undefined, { inventory: { ok: false } }, DUE, { ...w.deps, laneFree: () => take(pick, passed) });
 	check("I2: hardware critical and a due recovery in one tick: the alert goes first, the recovery stays due", !r.submitted && w.batches.length === 0 && r.waiting && recoveryDue(r.state, DUE + MIN).length === 1);
-	passed = nextPassed(passed, { waiting: r.waiting, submitted: r.submitted, ordinaryOpen: false });
+	passed = nextPassed(passed, { waiting: r.waiting, submitted: r.submitted, otherTook: pick.lane === "ordinary" });
 	check("I2: being passed over counts 1", passed === 1);
 	// Even after many passes a hardware-critical pick keeps its place.
 	check(`I2: after ${RECOVERY_PASS_MAX}+ passes a hardware-critical pick still goes ahead`, take(pick, 10) === false);
@@ -351,12 +353,12 @@ const fixedLedger = (fps: string[], at = T0 + 6 * MIN) => ({ byId: Object.fromEn
 		const w2 = seam();
 		const rr = await runRecovery(s, "on", undefined, { inventory: { ok: false } }, DUE + (k + 1) * MIN, { ...w2.deps, laneFree: () => take(pickOrd, passed) });
 		goes.push(rr.submitted);
-		passed = nextPassed(passed, { waiting: rr.waiting, submitted: rr.submitted, ordinaryOpen: false });
+		passed = nextPassed(passed, { waiting: rr.waiting, submitted: rr.submitted, otherTook: pickOrd.lane === "ordinary" });
 	}
 	check(`I2: passed over ${RECOVERY_PASS_MAX} ticks in a row (1 by hardware, 2 by ordinary alerts), the recovery goes first over an ordinary alert on the next`, goes.join() === "false,false,true" && passed === 0, goes.join());
 	check("I2: with no pick at all the recovery may take a free ordinary lane at once", take({ lane: null, plan: null } as any, 0) === true);
 	check("I2: never while an ordinary run is open or the urgent lane was picked", !recoveryMayTake({ ordinaryOpen: true, pickLane: null, pickTodo: [], passed: 9 }) && !recoveryMayTake({ ordinaryOpen: false, pickLane: "urgent", pickTodo: [], passed: 9 }));
-	check("I2: a busy ordinary run is not 'passed over' (the count holds)", nextPassed(2, { waiting: true, submitted: false, ordinaryOpen: true }) === 2 && nextPassed(2, { waiting: false, submitted: false, ordinaryOpen: false }) === 0);
+	check("I2: a busy ordinary run is not 'passed over' (the count holds)", nextPassed(2, { waiting: true, submitted: false, otherTook: false }) === 2 && nextPassed(2, { waiting: false, submitted: false, otherTook: false }) === 0);
 }
 
 // ---- M1: recovery batch: duplicates out, suppressed repeats out, lines cut and scrubbed
@@ -379,7 +381,8 @@ const fixedLedger = (fps: string[], at = T0 + 6 * MIN) => ({ byId: Object.fromEn
 	const onlyRepeat = dueState("on", [{ ...alert(T0 + 2 * MIN, "inventory", "inventory: guest-a repeat", "guest-a", "dddddddddddddddd"), repeat: true }] as any);
 	const w2 = seam();
 	const r2 = await runRecovery(onlyRepeat, "on", undefined, { inventory: { ok: false } }, DUE, w2.deps);
-	check("M1: a window holding only suppressed repeats starts no triage (all clear for this check)", w2.batches.length === 0 && r2.posts.length === 1);
+	// Incon N1: no triage for a repeat (the ledger's rule), but no all clear either while it is still wrong.
+	check("M1/N1: a window holding only suppressed repeats, still wrong, starts no triage and posts the repeats line, not all clear", w2.batches.length === 0 && r2.posts.length === 1 && !/all clear/.test(r2.posts[0]) && /1 repeat alert\(s\) still wrong/.test(r2.posts[0]) && r2.state.windows[0].outcome?.kind === "repeats", JSON.stringify(r2.posts));
 }
 
 // ---- M6: a window's why is a verb or a lock's op label, never a plan summary; cut and without control characters
@@ -402,6 +405,164 @@ const fixedLedger = (fps: string[], at = T0 + 6 * MIN) => ({ byId: Object.fromEn
 	check("M6: the console shows 'plan' for a plan window whose why is not a verb", byId[`plan:${pid}`] === "plan");
 	check(`M6: a lock's op reaches the console without control characters and cut to ${WHY_MAX}`, !/[\u0000-\u001f\u007f-\u009f]/.test(byId[`lock:${iso(T0)}`]) && byId[`lock:${iso(T0)}`].length === WHY_MAX && byId[`lock:${iso(T0)}`].startsWith("BIOS update[2K"));
 	check("M6: the all-clear line strips controls and cuts the why", ALL_CLEAR("BIOS\u0007 update\u001b[2K") === "maintenance BIOS update[2K ended; all clear" && ALL_CLEAR("z".repeat(300)).length === "maintenance  ended; all clear".length + WHY_MAX);
+}
+
+// ==== Incon fixes (before AGENT_INCIDENTS=on) ========================================================================
+
+// ---- M3: a restart between the seam's save and the incidents save never submits the same recovery twice
+{
+	const s = dueState("on");
+	const wid = s.windows[0].id;
+	// The triage state as the seam writes it: the open record and the window id in ONE save (main.ts investigateBatch's
+	// `after`), merged with the file (mergeOnDisk). It goes through JSON as the file does.
+	let triage: any = { lastAt: iso(T0), seen: {} };
+	const fromFile = () => parseRecoveryIds(JSON.parse(JSON.stringify(triage)).recoveries);
+	const w1 = seam();
+	const r1 = await runRecovery(s, "on", undefined, { health: { ok: false }, inventory: { ok: false } }, DUE, { ...w1.deps,
+		investigate: async (batch, w) => { w1.batches.push(batch); triage = mergeOnDisk({ ...triage, open: { id: 41, n: batch.length }, recoveries: withRecoveryId(triage.recoveries, w.id) }, triage); },
+		submittedBefore: (w) => fromFile().includes(w.id) });
+	check("M3: the first check submits one batch and the triage state records the window id with the open record", r1.submitted && w1.batches.length === 1 && triage.open?.id === 41 && fromFile().includes(wid));
+	// Crash: r1.state is never saved, so the incidents file still holds `s` (the window due). Restart, same tick logic.
+	const w2 = seam();
+	const r2 = await runRecovery(s, "on", undefined, { health: { ok: false }, inventory: { ok: false } }, DUE + MIN, { ...w2.deps, submittedBefore: (w) => fromFile().includes(w.id) });
+	check("M3: after the restart the due window is NOT submitted again, and is marked re-investigated", !r2.submitted && w2.batches.length === 0 && r2.state.windows[0].recovered !== null && r2.state.windows[0].outcome?.kind === "reinvestigated" && recoveryDue(r2.state, DUE + 2 * MIN).length === 0);
+	check("M3: ... with one log line saying so", w2.logs.some((l) => /already submitted before a restart; not submitted again/.test(l)), JSON.stringify(w2.logs));
+	// The open run settles first (its record is cleared, as the open-run loop does before the incidents step): the id stays.
+	delete triage.open;
+	const w3 = seam();
+	const r3 = await runRecovery(s, "on", undefined, { health: { ok: false } }, DUE + 2 * MIN, { ...w3.deps, submittedBefore: (w) => fromFile().includes(w.id) });
+	check("M3: the id outlives the open record (the run settled before the restart's first incidents step)", !r3.submitted && w3.batches.length === 0);
+	// Without the record (the seam's submission never happened) the window is checked as normal.
+	const w4 = seam();
+	const r4 = await runRecovery(s, "on", undefined, { health: { ok: false } }, DUE, { ...w4.deps, submittedBefore: () => false });
+	check("M3: a window with no recorded submission is checked as normal", r4.submitted && w4.batches.length === 1);
+	// The list: union through a stale target, bounded, only window-id-shaped strings read back.
+	const base = { lastAt: iso(T0), seen: {} };
+	check("M3: mergeOnDisk keeps the ids on disk when the caller's state is stale", (mergeOnDisk({ ...base } as any, { ...base, recoveries: [wid] } as any) as any).recoveries?.includes(wid));
+	let many: string[] = [];
+	for (let k = 0; k < RECOVERY_IDS_MAX + 50; k++) many = withRecoveryId(many, `plan:p-${String(k).padStart(10, "0")}`);
+	check(`M3: the list is bounded to ${RECOVERY_IDS_MAX}, newest kept, no duplicates`, many.length === RECOVERY_IDS_MAX && many.at(-1) === `plan:p-${String(RECOVERY_IDS_MAX + 49).padStart(10, "0")}` && withRecoveryId(["lock:a"], "lock:a").length === 1);
+	check("M3: parseRecoveryIds keeps only window ids", JSON.stringify(parseRecoveryIds(["plan:p-abcdefghij", 5, "<b>x</b>", wid, { id: 1 }])) === JSON.stringify(["plan:p-abcdefghij", wid]) && parseRecoveryIds("plan:x").length === 0);
+}
+
+// ---- M4: a host window folds new alerts for at most 4 hours after it opened
+{
+	const H = 3600_000;
+	const early = alert(T0 + 3.5 * H, "health", "health: guest-a does not answer", "guest-a");
+	const late = alert(T0 + 4 * H + MIN, "health", "health: guest-b does not answer", "guest-b");
+	const r = incidentStep(emptyState(), hostLock(T0), [], [early, late], "on", T0 + 4 * H + 2 * MIN);
+	check("M4: the cap is 4 hours", HOST_FOLD_MAX_MS === 4 * H);
+	check("M4: inside 4 hours a host-window alert folds (masked)", r.triageItems[0].level === "folded" && r.state.windows[0].folded.length === 1);
+	check("M4: after 4 hours a new alert is not folded and goes to triage as normal, though the lock is still held", r.triageItems[1].level === "alert" && r.state.windows[0].to === null);
+	const p = nextBatch(r.triageItems, triageSt(), T0 + 4 * H + 3 * MIN);
+	check("M4: ... triage takes exactly the late alert", p.lane === "ordinary" && p.plan?.todo.length === 1 && p.plan.todo[0].text === late.text);
+	const r2 = incidentStep(r.state, hostLock(T0), [], [early, late], "on", T0 + 5 * H);
+	check("M4: an alert folded before the cap stays folded after it (one alert, one incident)", r2.triageItems[0].level === "folded" && r2.triageItems[1].level === "alert");
+	const v = incidentStep(emptyState(), vmLock(["guest-a"]), [], [alert(T0 + 5 * H, "health", "health: guest-a slow", "guest-a")], "on", T0 + 5 * H + MIN);
+	check("M4: a VM window is not capped", v.triageItems[0].level === "folded");
+	const src = (await import("node:fs")).readFileSync(join(here, "../model.conf.example"), "utf8").replace(/\n#\s*/g, " "); // comment lines joined
+	check("M4: model.conf.example tells the owner a window lasts as long as its lock", /lasts as long as its lock/.test(src) && /end the sleep/.test(src) && /4 hours/.test(src));
+}
+
+// ---- N1: no all-clear while any folded subject is still wrong, repeats included
+{
+	const orig = alert(T0 + 2 * MIN, "health", "health: guest-a does not answer", "guest-a", "aaaaaaaaaaaaaaaa");
+	const rpt = { ...alert(T0 + 3 * MIN, "inventory", "inventory: guest-a disk full", "guest-a", "bbbbbbbbbbbbbbbb"), repeat: true };
+	const s = dueState("on", [orig, rpt] as any);
+	const w = seam();
+	const r = await runRecovery(s, "on", fixedLedger(["aaaaaaaaaaaaaaaa"]), { health: { ok: true }, inventory: { ok: false } }, DUE, w.deps);
+	check("N1: the original fixed, a repeat still failing: no batch, no all clear, the repeats line instead", w.batches.length === 0 && r.posts.length === 1 && !/all clear/.test(r.posts[0]) && r.posts[0] === REPEATS_LINE("kernel work", 1), JSON.stringify(r.posts));
+	check("N1: ... outcome 'repeats' with the count, and the console says so", r.state.windows[0].outcome?.kind === "repeats" && r.state.windows[0].outcome?.repeats === 1 && incidentsView(r.state, "on", DUE).windows[0].outcome === "repeats still wrong (1), not re-investigated");
+	const w2 = seam();
+	const r2 = await runRecovery(s, "on", fixedLedger(["aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"]), { health: { ok: true }, inventory: { ok: true } }, DUE, w2.deps);
+	check("N1: once the repeat's subject is fixed too, the all-clear line is posted", w2.batches.length === 0 && r2.posts.length === 1 && r2.posts[0] === ALL_CLEAR("kernel work"));
+	// A subject folded both as the original and as a repeat: the original goes in the batch; it is not counted as a repeat.
+	const rpt2 = { ...alert(T0 + 3 * MIN, "health", "health: guest-a does not answer (repeat)", "guest-a", "aaaaaaaaaaaaaaaa"), repeat: true };
+	const w3 = seam();
+	const r3 = await runRecovery(dueState("on", [orig, rpt2] as any), "on", undefined, { health: { ok: false } }, DUE, w3.deps);
+	check("N1: original plus its repeat, still wrong: one batch with the original, no repeats count", w3.batches.length === 1 && w3.batches[0].length === 1 && w3.batches[0][0].text === orig.text && r3.state.windows[0].outcome?.repeats === undefined);
+	const r4 = await runRecovery(dueState("observe", [orig, rpt] as any), "observe", fixedLedger(["aaaaaaaaaaaaaaaa"]), { health: { ok: true }, inventory: { ok: false } }, DUE, seam().deps);
+	check("N1: observe records it and the console says it would post no all clear", r4.posts.length === 0 && incidentsView(r4.state, "observe", DUE).windows[0].outcome === "would have folded (observe); 1 repeat(s) still wrong, would post no all clear");
+	const p = join(mkdtempSync(join(tmpdir(), "incon-n1-")), "incidents.json");
+	try { saveState(p, r.state); const back = loadState(p, () => undefined); check("N1: the 'repeats' outcome survives the state file", back.windows[0].outcome?.kind === "repeats" && back.windows[0].outcome?.repeats === 1); }
+	finally { rmSync(dirname(p), { recursive: true, force: true }); }
+}
+
+// ---- N2: only a batch that really took the ordinary lane counts as a pass-over
+{
+	check("N2: a deferral no other batch caused holds the count (neither +1 nor reset)", nextPassed(2, { waiting: true, submitted: false, otherTook: false }) === 2);
+	check("N2: a fresh ordinary batch submitted while the recovery waits counts +1", nextPassed(2, { waiting: true, submitted: false, otherTook: true }) === 3);
+	// The scenario of the re-review: the seam refuses (busy) on a tick with no pick: waiting, but nothing passed it over.
+	const s = dueState("on");
+	let passed = 0;
+	for (let k = 0; k < 5; k++) {
+		const w = seam({ throws: true });
+		const r = await runRecovery(s, "on", undefined, { health: { ok: false } }, DUE + k * MIN, { ...w.deps, laneFree: () => recoveryMayTake({ ordinaryOpen: false, pickLane: null, pickTodo: [], passed }) });
+		passed = nextPassed(passed, { waiting: r.waiting, submitted: r.submitted, otherTook: false }); // no pick this tick
+	}
+	check("N2: five refused deferrals with no pick leave the pass-over count at 0", passed === 0);
+}
+
+// ---- N3: a hardware-critical alert left waiting (the batch was full) also keeps the recovery back
+{
+	const ords = Array.from({ length: TRIAGE_BATCH }, (_, k) => alert(DUE - 60_000, "inventory", `inventory: guest-${k} needs a reboot`, `guest-${k}`));
+	const hw = alert(DUE - 30_000, "hardware", "hardware critical ctrl: controller at 81 C", "host");
+	const pick = nextBatch([...ords, hw], triageSt(), DUE);
+	check("N3: a full batch leaves the hardware-critical alert waiting", pick.lane === "ordinary" && pick.plan?.todo.length === TRIAGE_BATCH && pick.plan.left.some((i: any) => i.duty === "hardware"));
+	check("N3: after 3+ passes the recovery still does not go ahead of the waiting hardware-critical alert", recoveryMayTake({ ordinaryOpen: false, pickLane: pick.lane, pickTodo: pick.plan?.todo ?? [], pickWaiting: pick.plan?.left ?? [], passed: 9 }) === false);
+	check("N3: ... (without the waiting list it would have, as before)", recoveryMayTake({ ordinaryOpen: false, pickLane: pick.lane, pickTodo: pick.plan?.todo ?? [], passed: 9 }) === true);
+	// A guard alert waiting behind a busy urgent run is on the other lane: it must not hold the recovery back.
+	const guard = alert(DUE - 30_000, "guard", "sbx-a probed 14 ports; contained (paused)", "sbx-a");
+	const pickG = nextBatch([ords[0], guard], { ...triageSt(), openUrgent: { id: 7, n: 1 } } as any, DUE);
+	check("N3: a guard alert waiting on the busy urgent lane does not keep the recovery back", pickG.lane === "ordinary" && pickG.plan?.left.some((i: any) => i.duty === "guard") === true
+		&& recoveryMayTake({ ordinaryOpen: false, pickLane: pickG.lane, pickTodo: pickG.plan?.todo ?? [], pickWaiting: pickG.plan?.left ?? [], passed: 3 }) === true);
+}
+
+// ---- N4: a single failed tick logs nothing, and no "work again" line follows a failure nobody logged
+{
+	const a = noteReads(freshReadHealth(), false, false, T0);
+	const b = noteReads(a.health, true, true, T0 + MIN);
+	check("N4: one failed tick then a good one: no line at all", a.log === undefined && b.log === undefined && b.health.fails === 0, JSON.stringify([a.log, b.log]));
+	const c = noteReads(a.health, false, false, T0 + MIN);
+	const d = noteReads(c.health, true, true, T0 + 2 * MIN);
+	check(`N4: from the ${READ_LOG_FROM}nd failed tick in a row the failure is logged, and then the 'work again' line follows`, READ_LOG_FROM === 2 && /read failed \(2 tick/.test(c.log ?? "") && /work again after 2 failed tick/.test(d.log ?? ""), JSON.stringify([c.log, d.log]));
+}
+
+// ---- item 7: the read failures reach the console view (time and count), never the MCP summary
+{
+	const s = dueState("on");
+	const v = incidentsView(s, "on", T0, 20, { fails: 3, since: T0, lastLog: null });
+	check("7: while reads fail the view carries since and the count", v.reads?.since === iso(T0) && v.reads?.fails === 3);
+	check("7: healthy reads add nothing", incidentsView(s, "on", T0, 20, freshReadHealth()).reads === undefined && incidentsView(s, "on", T0).reads === undefined);
+	check("7: an unreadable state still shows the read failures", incidentsView(undefined, "on", T0, 20, { fails: 1, since: T0, lastLog: null }).reads?.fails === 1);
+	check("7: the MCP summary stays counts and ids (no reads field)", !("reads" in incidentsSummary(v)));
+}
+
+// ---- item 8: a masked alert always makes its window withheld, whatever the file lost
+{
+	const a = alert(T0 + 2 * MIN, "inventory", "inventory: guest-a needs a reboot", "guest-a");
+	// The literal scenario: the state was saved with the window open but before the fold; the fold's write was lost.
+	const opened = incidentStep(emptyState(), vmLock(["guest-a"]), [], [], "on", T0 + MIN).state;
+	const after = incidentStep(opened, vmLock(["guest-a"]), [], [a], "on", T0 + 3 * MIN);
+	check("8: a fold whose write was lost is folded again as new after the restart and marks the window withheld", after.state.windows[0].withheld === true && after.state.windows[0].folded[0].on === true && after.triageItems[0].level === "folded");
+	// A file holding a masked (on-marked) item but no withheld mark on its window: the first 'on' step marks it.
+	const lost: State = { version: 1, windows: after.state.windows.map(({ withheld: _w, ...w }) => w) };
+	const dir = mkdtempSync(join(tmpdir(), "incon-8-"));
+	try {
+		const p = join(dir, "incidents.json");
+		saveState(p, lost);
+		const back = loadState(p, () => undefined);
+		check("8: the per-item 'on' mark survives the state file", back.windows[0].folded[0].on === true && back.windows[0].withheld !== true);
+		const healed = incidentStep(back, vmLock(["guest-a"]), [], [a], "on", T0 + 4 * MIN);
+		check("8: loaded in 'on', a window holding a masked alert without its withheld mark is marked withheld", healed.state.windows[0].withheld === true);
+		writeFileSync(p, JSON.stringify({ version: 1, windows: [{ ...lost.windows[0], folded: [{ ...lost.windows[0].folded[0], on: "yes" }] }] }));
+		const logs: string[] = [];
+		check("8: a mistyped 'on' mark is dropped with its item (one log line)", loadState(p, (m) => logs.push(m)).windows[0].folded.length === 0 && logs.length === 1);
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+	// m2 still holds: items recorded under observe carry no mark, so the first 'on' tick does not withhold their window.
+	const o = incidentStep(emptyState(), vmLock(["guest-a"]), [], [a], "observe", T0 + 3 * MIN);
+	const n = incidentStep(o.state, vmLock(["guest-a"]), [], [a], "on", T0 + 4 * MIN);
+	check("8/m2: an observe-recorded item carries no 'on' mark and its window stays unmarked after the switch", o.state.windows[0].folded[0].on === undefined && n.state.windows[0].withheld !== true && n.state.windows[0].folded[0].on === undefined);
 }
 
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");

@@ -15,6 +15,11 @@
 //     alert with no scope folds only into a host window);
 //   - when in doubt (an odd lock record, a plan with no target, items out of step) nothing folds: the alert is triaged
 //     as before. Folding less is always the safe direction.
+//
+// How long a window lasts (incon M4): exactly as long as its lock or plan. There is no other end signal, so a
+// maintenance lock held by `with-ops-lock.sh --maintenance "..." -- sleep 3h` keeps its window open for the whole 3 hours
+// even when the hand work ended after 20 minutes: release the lock (end the sleep) when the work is done. As a backstop a
+// HOST window folds new alerts only for HOST_FOLD_MAX_MS after it opened; later alerts are triaged as normal.
 import { readFileSync, renameSync, writeFileSync, chmodSync, rmSync } from "node:fs";
 import type { FeedItem } from "./duties.ts";
 import { printableLine, scrubShapes } from "./scrub.ts";
@@ -25,6 +30,11 @@ export const GRACE_MS = 2 * 60_000;
 export const RECOVERY_DELAY_MS = 10 * 60_000;
 /** At most this many alerts are kept per window; any more go to triage (never dropped). */
 export const FOLD_CAP = 50;
+/** A host-scope window folds NEW alerts only this long after it opened (incon M4): a forgotten `sleep 3h` maintenance
+ *  lock, or a stuck plan, must not keep every alert on the host out of triage for longer. Alerts stamped later are
+ *  triaged as normal; alerts already folded stay in the window (one alert, one incident). VM windows are not capped:
+ *  their scope is a few named VMs. The folded alerts' recovery check still waits for the window to END (the lock). */
+export const HOST_FOLD_MAX_MS = 4 * 3600_000;
 /** Recovered windows are dropped this long after their end (the console can show recent incidents). */
 export const KEEP_MS = 7 * 24 * 3600_000;
 /** Closed windows with nothing folded are dropped this long after their end (well past GRACE_MS): every executing plan,
@@ -54,7 +64,10 @@ export type PlanView = { id: string; verb: string; status: string; resolved?: Re
 /** A folded alert, as kept in the window (what 4b's recovery check and console need). */
 /** repeat (fix round 1, M1): the feed item was a suppressed repeat of the recurring-alert ledger (ledger.ts triageTakes
  *  would not have taken it), so the recovery check leaves it out too. */
-export type FoldedItem = { at: string; duty: string; text: string; scope?: string; fp?: string; repeat?: true };
+/** on (incon item 8): the item was first recorded while AGENT_INCIDENTS was "on", i.e. it was masked (kept out of triage)
+ *  from that tick on. Persisted per item so that "this window withheld an alert" can always be re-derived from the file
+ *  (incidents-wire.ts incidentStep), whatever happened to the window's own `withheld` mark. */
+export type FoldedItem = { at: string; duty: string; text: string; scope?: string; fp?: string; repeat?: true; on?: true };
 /** A plan verb as the broker names it (plans.ts verbs are snake_case words). Fix round 1 (M6): a window's `why` comes
  *  only from such a verb or from a lock's op label, never from a plan's (model-written) summary. */
 export const VERB_RE = /^[a-z][a-z0-9_]{0,39}$/;
@@ -69,13 +82,17 @@ export type Window = { id: string; from: number; to: number | null; scope: "host
 	withheld?: true;
 	/** Task 4b: what the recovery check did (or, in observe, would have done), for the console. */
 	outcome?: Outcome };
-/** kind: "all-clear" (line posted), "reinvestigated" (one batch through the triage seam), "observe" (recorded only),
- *  "off" (not checked). still: folded alerts still wrong at the check. at: epoch ms. mode: the mode the check ran in. */
-export type Outcome = { kind: "all-clear" | "reinvestigated" | "observe" | "off"; still: number; at: number; mode: "observe" | "on" | "off" };
-const OUTCOME_KINDS = new Set(["all-clear", "reinvestigated", "observe", "off"]), OUTCOME_MODES = new Set(["observe", "on", "off"]);
+/** kind: "all-clear" (line posted), "reinvestigated" (one batch through the triage seam), "repeats" (incon N1: only
+ *  suppressed ledger repeats were still wrong: no all clear and no batch, because the ledger already decided those are not
+ *  investigated again), "observe" (recorded only), "off" (not checked). still: folded alerts in the batch (still wrong,
+ *  repeats left out). repeats: subjects still wrong that were folded only as repeats (absent = 0). at: epoch ms. mode:
+ *  the mode the check ran in. */
+export type Outcome = { kind: "all-clear" | "reinvestigated" | "repeats" | "observe" | "off"; still: number; repeats?: number; at: number; mode: "observe" | "on" | "off" };
+const OUTCOME_KINDS = new Set(["all-clear", "reinvestigated", "repeats", "observe", "off"]), OUTCOME_MODES = new Set(["observe", "on", "off"]);
+const isCount = (n: unknown) => Number.isSafeInteger(n) && (n as number) >= 0;
 /** A stored outcome of the right shape (a hand-edited file could put anything there, and the console shows it). */
 export const validOutcome = (o: any): o is Outcome => !!o && typeof o === "object" && OUTCOME_KINDS.has(o.kind) && OUTCOME_MODES.has(o.mode)
-	&& Number.isSafeInteger(o.still) && o.still >= 0 && Number.isFinite(o.at);
+	&& isCount(o.still) && (o.repeats === undefined || isCount(o.repeats)) && Number.isFinite(o.at);
 export type State = { version: 1; windows: Window[] };
 
 export function emptyState(): State { return { version: 1, windows: [] }; }
@@ -222,7 +239,9 @@ export function fold(items: readonly FeedItem[], state: State, now: number): { s
 			// A NEW placement never goes into a window whose recovery check has run (fix round 1, I1): after a restart the
 			// check can run before the backlog is folded, and an alert stamped in the grace would then be neither triaged
 			// nor checked again.
-			?? windows.find((w) => w.recovered === null && t >= w.from && (w.to === null || t <= w.to + GRACE_MS) && inScope(w, scope));
+			?? windows.find((w) => w.recovered === null && t >= w.from && (w.to === null || t <= w.to + GRACE_MS) && inScope(w, scope)
+				// M4: a host window stops taking NEW alerts HOST_FOLD_MAX_MS after it opened (by the item's own time).
+				&& (w.scope !== "host" || t <= w.from + HOST_FOLD_MAX_MS));
 		if (!w) { pass.push(i); continue; }
 		if (!w.folded.some((f) => sameItem(f, i))) {
 			if (w.folded.length >= FOLD_CAP) { pass.push(i); continue; }
@@ -280,7 +299,8 @@ function validWindow(w: any): w is Window {
 }
 /** A folded item's optional fields have the right types (a hand-edited file could put an object in scope, which the
  *  console would then show). */
-const goodFolded = (f: any) => (f.scope === undefined || typeof f.scope === "string") && (f.fp === undefined || typeof f.fp === "string") && (f.repeat === undefined || f.repeat === true);
+const goodFolded = (f: any) => (f.scope === undefined || typeof f.scope === "string") && (f.fp === undefined || typeof f.fp === "string") && (f.repeat === undefined || f.repeat === true)
+	&& (f.on === undefined || f.on === true);
 
 /** Read the state. A missing file is an empty state (a first start), silently. A file that is not JSON or not a state of
  *  this shape is an empty state with ONE log line (its windows and pending checks are lost; the alerts they held were
@@ -299,7 +319,7 @@ export function loadState(file: string, log: (m: string) => void): State {
 				const folded = w.folded.filter(goodFolded); bad += w.folded.length - folded.length;
 				// Task 4b's optional fields: kept only in their exact shapes (a bad one is dropped, the window kept).
 				const { withheld, outcome, ...rest } = w as any;
-				return { ...rest, folded, ...(withheld === true ? { withheld: true as const } : {}), ...(validOutcome(outcome) ? { outcome: { kind: outcome.kind, still: outcome.still, at: outcome.at, mode: outcome.mode } } : {}) };
+				return { ...rest, folded, ...(withheld === true ? { withheld: true as const } : {}), ...(validOutcome(outcome) ? { outcome: { kind: outcome.kind, still: outcome.still, ...(outcome.repeats ? { repeats: outcome.repeats } : {}), at: outcome.at, mode: outcome.mode } } : {}) };
 			});
 			if (bad) log(`incidents: state file: ${bad} folded item(s) with a mistyped scope or fp dropped`);
 			return { version: 1, windows };

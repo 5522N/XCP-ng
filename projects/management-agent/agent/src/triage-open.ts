@@ -19,6 +19,7 @@
 
 import { triageTakes } from "./ledger.ts";
 import { skipsQueue } from "./incidents.ts";
+import { RECOVERY_IDS_MAX } from "./incidents-wire.ts";
 
 // cursor: the Watch-feed item the last plan stopped at (E060); lastAt: its time, used when that item is gone.
 export type TriageCursor = { at: string; duty: string; text: string };
@@ -144,12 +145,16 @@ export function stampOpen(open: OpenRecord, firstSight: boolean, now: number): {
 /**
  * I-B: make a stale `target` harmless before it is written. An open record (either lane) that is on disk and missing from
  * `target` is kept (a second seam call in one tick handed the tick's old state cannot erase the first call's record);
- * `seen` is the union (alerts already taken stay taken); incident counters keep the higher n. The cursor and lastAt are
+ * `seen` is the union (alerts already taken stay taken); incident counters keep the higher n; `recoveries` (incon M3) is
+ * the union. The cursor and lastAt are
  * the target's (they cannot be merged; a caller passing the first call's return value keeps them right).
  */
-export function mergeOnDisk<S extends PlanState & LaneState & { incidents?: Record<string, { n: number; at: string; last?: string }> }>(target: S, disk: S | undefined): S {
+export function mergeOnDisk<S extends PlanState & LaneState & { incidents?: Record<string, { n: number; at: string; last?: string }>; recoveries?: string[] }>(target: S, disk: S | undefined): S {
 	if (!disk) return target;
 	const out: S = { ...target, seen: { ...disk.seen, ...target.seen } };
+	// Incon M3: the recovery submissions recorded on disk survive a stale target (the union, disk order first, bounded by
+	// RECOVERY_IDS_MAX, newest kept).
+	if (disk.recoveries?.length) out.recoveries = [...new Set([...disk.recoveries, ...(target.recoveries ?? [])])].slice(-RECOVERY_IDS_MAX);
 	for (const f of ["open", "openUrgent"] as const) if (!out[f] && disk[f]) out[f] = disk[f];
 	if (disk.incidents) {
 		const inc = { ...disk.incidents, ...(target.incidents ?? {}) };
@@ -208,7 +213,8 @@ export function triagePlan<S extends PlanState>(items: any[], st: S, now: number
 	const cursor: TriageCursor | undefined = stop && typeof stop.at === "string" ? { at: stop.at, duty: String(stop.duty), text: String(stop.text) } : st.cursor;
 	const lastAt = [cursor?.at ?? st.lastAt, ...left.map((i) => i.at)].sort()[0];
 	const next: S = { ...st, lastAt, seen, ...(cursor ? { cursor } : {}) };
-	return { todo, waiting: left.length, next, changed: JSON.stringify(next) !== JSON.stringify(st) };
+	// left (incon N3): the alerts left waiting, so the recovery check can see a never-fold alert that did not fit the batch.
+	return { todo, waiting: left.length, left, next, changed: JSON.stringify(next) !== JSON.stringify(st) };
 }
 
 /** The two lanes and the state field each one's open record lives in. */
