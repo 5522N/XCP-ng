@@ -39,7 +39,7 @@ export type IdleCompactorHost = {
 	 *  when conversations() leaves contextTokens out. */ contextTokens?(id: string): Promise<number>;
 	/** Compact one conversation and resolve when its compaction task has ended; { compacted: false } when there was
 	 *  nothing to compact. Throws when the compaction failed. */ compact(id: string): Promise<void | { compacted: boolean }>;
-	/** True while an owner submission is open (a run can sit in a tool call, invisible to the scheduler). Optional. */ ownerBusy?: () => boolean;
+	/** Extra guard: true while an owner submission is open (its run can sit in a tool call longer than the idle window, which the scheduler's idle check cannot see). The main protection, for owner and triage runs alike, is the scheduler's idle check: a run's own model calls keep idleFor(owner, triage) under idleMs. Optional. */ ownerBusy?: () => boolean;
 };
 export type IdleCompactorOptions = {
 	/** Only conversations whose context is above this many tokens (default 32,768; see resolveIdleCompact). */ thresholdTokens: number;

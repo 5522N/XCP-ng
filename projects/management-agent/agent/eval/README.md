@@ -46,7 +46,7 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   their labels (`eval/seed/labels/labels.json`, read first, so a labels file of yours wins for an id); do not name the
   seed folder yourself. A case id found twice stops the run before anything is touched, as does a cases folder or a
   labels file that does not exist (a typo must not quietly turn reviewed cases into unreviewed defaults).
-- Each case runs in a fresh in-memory agent (the agent's own instructions, 12 turns at most, the context window,
+- Each case runs in a fresh in-memory agent (the agent's own instructions, 8 turns at most for a triage case and 12 for any other, the context window,
   longest reply and compaction thresholds from `model.conf`, resolved by `src/compaction.ts` as the live agent does)
   against the model behind the token proxy. Only the read tools are offered (sandbox_list included). A call to a
   tool that is not offered counts as a call and as unmatched. Replay answers each call with the first unused
@@ -66,7 +66,8 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   that has one is replayed with that same block (`context: "recorded"` on the result line); a recording made before the
   block existed, the seeds included, gets a placeholder block whose every section reads "unavailable (replay)"
   (`context: "placeholder"`; counted in the summary as `triagePlaceholderContext`). Triage cases run with 8 turns, as a
-  live per-incident conversation does; owner cases with 12.
+  live per-incident conversation does; owner cases with 12. A triage replay that uses the "unavailable (replay)"
+  placeholder context may hit the 8-turn limit on old-format cases (the seeds included).
 - Before each case the runner asks the agent whether a submission is queued or placed anywhere (`busy` in
   `GET /api/status`) and waits in 30-second steps while it is, for two hours at most (then exit 5). While a case runs
   it asks again every 5 seconds: when the agent becomes busy the case is aborted at once and written with
@@ -79,7 +80,7 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   while all of these still match: `--resume` skips cases with such a line and runs the rest, so a corrected label or
   case, or a changed `model.conf`, runs the affected cases again. Without `--resume`, the lines of the cases about to
   run (after `--only` and `--max`) are dropped and every other line is kept, so a quick `--only x` rerun keeps the
-  overnight baseline. A case with no answer within 8 minutes, or none within 12 turns, scores as a fail. A model
+  overnight baseline. A case with no answer within 8 minutes, or none within its turn limit (8 for triage, 12 otherwise), scores as a fail. A model
   error (proxy refusing the token, model unreachable) writes no line: rerun with `--resume`.
 - At the end, if every case of the run was scored, `<model>__<prompt version>.summary.json` sums up the counting
   lines of this model and prompt version for the whole loaded case set: `total` is the number of cases loaded (your
@@ -88,7 +89,7 @@ environment only, refuses when `~/.local/share/vmh000-xcpng/eval` is not mode 70
   The summary also carries `caseSet` and `labelSet` (12 hex digits over the sorted case ids with the hash of each
   case, or of each label) and the `settings`. The prompt version (`node eval/prompt-version.ts`, needs SITE_*) is 12
   hex digits over the agent's instructions and the triage prompt (with the placeholder block, so the block's headings
-count too): changing either starts a new results file.
+  count too): changing either starts a new results file.
 
 ### The shared model slot
 

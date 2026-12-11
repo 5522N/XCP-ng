@@ -67,7 +67,13 @@ export function incidentStep(state: State, lock: LockStatus | undefined, plans: 
 	for (const list of r.folded.values()) for (const i of list) foldedSet.add(i);
 	if (mode !== "on") return { state: r.state, triageItems: [...items], folded: foldedSet.size };
 	// "on": the windows that hold a masked alert are marked withheld (see the header: they always get the real check).
-	const withheldIds = new Set([...r.folded.entries()].filter(([, l]) => l.length > 0).map(([id]) => id));
+	// Only a window that folded an alert NOW (one not yet recorded in it before this call) is withheld: a window recorded
+	// under "observe" had its alerts triaged then, so the first tick after a switch to "on" must not mark it (m2).
+	const sameItem = (a: { at?: unknown; duty?: unknown; text?: unknown }, b: { at?: unknown; duty?: unknown; text?: unknown }) => a.at === b.at && a.duty === b.duty && a.text === b.text;
+	const withheldIds = new Set([...r.folded.entries()].filter(([id, l]) => {
+		const before = s.windows.find((w) => w.id === id)?.folded ?? [];
+		return l.some((i) => !before.some((f) => sameItem(f, i)));
+	}).map(([id]) => id));
 	const windows = r.state.windows.map((w) => (withheldIds.has(w.id) && w.withheld !== true ? { ...w, withheld: true as const } : w));
 	return { state: { version: 1, windows }, triageItems: items.map((i) => (foldedSet.has(i) ? { ...i, level: MASKED_LEVEL } : i)), folded: foldedSet.size };
 }

@@ -64,6 +64,17 @@ for (const bad of ["ON", "1", "yes", "observe ", " on", "  ", "of"]) {
 	check("observe: nothing is marked withheld", r.state.windows[0].withheld !== true);
 }
 
+// ---- m2: a window recorded under observe is not withheld on the first tick after the switch to "on"
+{
+	const a = alert(T0 + 2 * MIN, "inventory", "inventory: guest-a needs a reboot", "guest-a");
+	const o = incidentStep(emptyState(), vmLock(["guest-a"]), [], [a], "observe", T0 + 3 * MIN);
+	const n = incidentStep(o.state, vmLock(["guest-a"]), [], [a], "on", T0 + 4 * MIN);
+	check("m2: first 'on' tick keeps the observe-recorded window unmarked (its alert was triaged under observe)", n.state.windows.length === 1 && n.state.windows[0].withheld !== true, JSON.stringify(n.state.windows[0]?.withheld));
+	const b = alert(T0 + 4 * MIN, "inventory", "inventory: guest-a disk is filling", "guest-a");
+	const n2 = incidentStep(n.state, vmLock(["guest-a"]), [], [a, b], "on", T0 + 5 * MIN);
+	check("m2: an alert folded while 'on' marks that window withheld", n2.state.windows[0].withheld === true);
+}
+
 // ---- mode on: a folded alert is kept out of the batch and starts no triage
 {
 	const a = alert(T0 + 2 * MIN, "inventory", "inventory: guest-a needs a reboot", "guest-a");

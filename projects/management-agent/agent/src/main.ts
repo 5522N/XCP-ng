@@ -1026,8 +1026,10 @@ if (IDLE_COMPACT) startIdleCompactor({
 			return { compacted: o.result?.submissionId !== undefined || o.result?.entryId !== undefined };
 		} finally { idleCompactingIds.delete(id); }
 	},
-	// An owner submission still open (its run may sit in a tool call, invisible to the scheduler) or a triage investigation
-	// in progress holds the compactor back as well.
+	// Extra guard only. What really protects an open owner or triage run is the scheduler's idle check (the run's own model
+	// calls keep idleFor(owner, triage) under the idle limit); it fails only if one tool call lasts longer than that limit,
+	// which an open owner submission covers here. triageBusy is true only for the seconds of a triage tick (the triage
+	// investigation no longer blocks inside it), so that term guards a tick, not a running investigation.
 	ownerBusy: () => openOwnerSubs.size > 0 || triageBusy,
 }, scheduler, { ...IDLE_COMPACT_DEFAULTS, ...IDLE_COMPACT_SETTINGS, log: (m) => log(m) });
 
