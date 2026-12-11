@@ -143,6 +143,31 @@ for v in true yes 0 2 " 1"; do
   [[ $rc == 1 && $out == "FIRMWARE_FAILED ilo4-2.82 args: FWAPPLY_DRYRUN"* && ${#lines} == 1 ]] && ok "FWAPPLY_DRYRUN='$v': refused in one line, nothing run" || bad "FWAPPLY_DRYRUN='$v': rc $rc, out: $out"
 done
 
+# 10. (roadmap 2.1, Task 4) FWAPPLY_PLAN_ID and FWAPPLY_RESUME, the broker's resume switches: a bad shape or a bad
+# combination is refused as "args" in one line BEFORE the lock check (so a live run says args, not lock); with a plan
+# id, the lock must be held by exactly that plan. HOME stays the temporary folder, so no real lock or state is touched.
+out=$(env FWAPPLY_DRYRUN=1 FWAPPLY_RESUME=1 FWAPPLY_PLAN_ID=p-abcdefghij HOME=$t/home zsh $S ilo4-2.82 $WRONG 2>&1); rc=$?
+lines=("${(@f)out}")
+[[ $rc == 1 && $out == "FIRMWARE_FAILED ilo4-2.82 args: "* && ${#lines} == 1 ]] && ok "FWAPPLY_RESUME=1 with FWAPPLY_DRYRUN=1: refused (args) in one line" || bad "resume+dry: rc $rc, out: $out"
+out=$(env -u FWAPPLY_DRYRUN FWAPPLY_RESUME=yes FWAPPLY_PLAN_ID=p-abcdefghij HOME=$t/home zsh $S ilo4-2.82 $WRONG 2>&1); rc=$?
+lines=("${(@f)out}")
+[[ $rc == 1 && $out == "FIRMWARE_FAILED ilo4-2.82 args: FWAPPLY_RESUME"* && ${#lines} == 1 ]] && ok "FWAPPLY_RESUME=yes: refused (args, not lock) in one line" || bad "resume=yes: rc $rc, out: $out"
+out=$(env -u FWAPPLY_DRYRUN -u FWAPPLY_PLAN_ID FWAPPLY_RESUME=1 HOME=$t/home zsh $S ilo4-2.82 $WRONG 2>&1); rc=$?
+lines=("${(@f)out}")
+[[ $rc == 1 && $out == "FIRMWARE_FAILED ilo4-2.82 args: "* && ${#lines} == 1 ]] && ok "FWAPPLY_RESUME=1 without FWAPPLY_PLAN_ID: refused (args)" || bad "resume without plan: rc $rc, out: $out"
+for v in P-ABCDEFGHIJ p-short p-abcdefghij/../x 'p-abcdefghij ' p-abc_defghij; do
+  out=$(env FWAPPLY_DRYRUN=1 FWAPPLY_PLAN_ID=$v HOME=$t/home zsh $S ilo4-2.82 $WRONG 2>&1); rc=$?
+  lines=("${(@f)out}")
+  [[ $rc == 1 && $out == "FIRMWARE_FAILED ilo4-2.82 args: FWAPPLY_PLAN_ID"* && ${#lines} == 1 ]] && ok "malformed FWAPPLY_PLAN_ID '$v': refused (args)" || bad "plan id '$v': rc $rc, out: $out"
+done
+export FWAPPLY_PLAN_ID=p-abcdefghij
+live '{"holder":"broker-plan:p-otherplan01","op":"x","pid":@PID@,"since":"2026-12-10T00:00:00Z","kind":"maintenance"}'
+[[ $rc == 1 && $last == "FIRMWARE_FAILED ilo4-2.82 lock: "* ]] && ok "FWAPPLY_PLAN_ID set, the lock held by another plan's job: refused (lock)" || bad "other plan's lock: rc $rc, last: $last"
+live '{"holder":"broker-plan:p-abcdefghij","op":"x","pid":@PID@,"since":"2026-12-10T00:00:00Z","kind":"maintenance"}'
+[[ $rc == 1 && $last == "FIRMWARE_FAILED ilo4-2.82 changed: "* ]] && ok "FWAPPLY_PLAN_ID set, the lock held by that plan's job: passes the lock check (stops at R5)" || bad "own plan's lock: rc $rc, last: $last"
+unset FWAPPLY_PLAN_ID
+[[ ! -e $t/home/.local/share/vmh000-xcpng/maintenance ]] && ok "no run above made a maintenance state folder" || bad "a maintenance folder was made by a refused run"
+
 # ---- fw-serve-once.py ----
 print -r -- "payload $(date +%s) for the one-shot server" > $t/file.bin
 serve() {  # serve [allowed] : start the server on loopback, wait for READY, set spid/sport/spath

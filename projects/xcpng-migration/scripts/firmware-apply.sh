@@ -16,6 +16,28 @@
 #   the iLO, dom0 or any guest, never calls XO, the broker, the Keychain or autopilot-ctl.sh, and writes no records.
 #   That last line is deliberately NOT FIRMWARE_OK, so a dry run can never complete a plan.
 #
+# FWAPPLY_PLAN_ID=<plan id> (roadmap 2.1; set by the broker for a host_firmware plan): the plan this job runs for, shape
+#   ^p-[a-z0-9]{10,40}$ (anything else is refused, "args"). With it, a live run also requires the ops lock's holder to be
+#   exactly broker-plan:<plan id>, and the dom0-rpm method keeps the cycle's state file
+#   ~/.local/share/vmh000-xcpng/maintenance/<plan id>.json (JSON Lines, written only by lib/cycle-state.py; folder 700,
+#   file 600). Steps: recorded (after the autopilot is off; with key, component, version, pkg_name, up_dir), a run line,
+#   guests_down, flashed rc=<n> (only after a cleanly read RC 0 or 1), host_rebooting (the host seen going down),
+#   host_back (XO answering after the reboot, or at once after flashed when RC is 0), guests_up, checks_ok, and last
+#   done or failed (with guests_held). Nothing is ever written after that final line. The iLO method writes no state.
+#   WITHOUT FWAPPLY_PLAN_ID nothing of this happens: no state file, no folder, exactly the phase 13 behaviour.
+# FWAPPLY_RESUME=1 (with FWAPPLY_PLAN_ID; never with FWAPPLY_DRYRUN=1; any other value is refused, "args"): the broker
+#   restarts the job after a Mac restart, with the same two arguments. After the catalogue entry and the R5 check it
+#   skips the package step and reads the state file, which must name this key and version, never have ended (no final
+#   line anywhere in it) and be whole. Then, by the last step:
+#     recorded                      the guests were going down and nothing was flashed: back out (guests started again,
+#                                   package removed from dom0, autopilot restored), FIRMWARE_FAILED <key> resumed: …;
+#     host_back, guests_up, checks_ok  the firmware is flashed and the host is back: host-health, the version read back,
+#                                   package removed, guests started, Arc checked: the same ending as step 8 below;
+#     anything else (guests_down, flashed, host_rebooting)  the flash state is unknown: FIRMWARE_FAILED <key> resume: …
+#                                   with no host, guest, XO or autopilot call and nothing appended (plan ruling 8: a
+#                                   firmware cycle is never resumed through a flash; the owner looks).
+#   Every refusal of a resume (no file, torn, ended, another update, unknown flash state) is inert in the same way.
+#
 # Test overrides (environment, honoured in a DRY RUN ONLY): FW_CATALOGUE (catalogue file), FW_FINGERPRINTS (trusted key
 # list), FW_CACHE (package cache folder). Defaults (always used by a live run): ../firmware-catalogue.json, ../firmware-keys/fingerprints.txt, ~/.local/share/vmh000-xcpng/firmware.
 #
@@ -58,7 +80,9 @@
 # Final-line codes: args, catalogue, changed (R5), package, hash, extract, network (SITE_MAC_LAN), current (already at
 # the target), autopilot, pin, ilo-post, not-fetched, ilo-timeout, ilo-version, monitor-read, xo, guests-state,
 # prepare, guest-halt, running-vm, install, nothing-applied, reboot, dom0-timeout, version, health, addresses, arc,
-# stopped (TERM/HUP/INT), aborted (unexpected exit). Codes after the flash say "firmware applied" in their detail.
+# stopped (TERM/HUP/INT), aborted (unexpected exit), state (the state file could not be written before the flash),
+# resume (a resume refused, nothing done), resumed (a resume that backed out). Codes after the flash say "firmware
+# applied" in their detail.
 # After dom0-timeout the job exits and the broker releases the maintenance lock; the hardware monitor's hung-host clock
 # (A2) starts only then. If the hung scope is in "act" and dom0 stays silent, A2 may send an NMI and then a ForceRestart
 # about 15 min later (probably the wanted recovery; the owner should know it can follow a failed flash; final review, minor 7).
@@ -105,6 +129,10 @@ T_CALL=60          # one ordinary ssh or XO call
 key=${1:-} want_sha=${2:-}
 DRY=0; [[ ${FWAPPLY_DRYRUN:-} == 1 ]] && DRY=1   # only the exact value 1 means a dry run
 final_done=0 stop_req=0 flashed=0
+# The broker's resume switches (header). Their shapes are checked in section 1, before anything else is read.
+PLAN_ID=${FWAPPLY_PLAN_ID-}
+RESUME=0; [[ ${FWAPPLY_RESUME-} == 1 ]] && RESUME=1
+cs_end_done=0   # 1 once the state file's final step (done/failed) was written or tried: never a second one
 # run_uuids, down_uuids, vname, xo_uuid, agw_uuid, ap_prior, ap_changed, ap_restore_failed, rebooting: declared by the
 # library (lib/host-cycle.zsh), early, because the EXIT trap reads them.
 tmp="" serve_pid="" up_dir="" pkg_name="" component="" version=""
@@ -129,6 +157,26 @@ records() {   # records <ok|failed> <text>
   fi
 }
 
+# cs_end <done|failed>: the state file's final step (roadmap 2.1), at most once per run (cs_end_done) and only when this
+# run has a state file (CYCLE_STATE; a refused resume clears it, so nothing is ever written after an earlier final line).
+# guests_held = guests this job shut down are still down because the host went down and did not come back (rebooting
+# still set: dom0-timeout, or an exit during the reboot). A failed write is only the writer's warning line: the job's
+# own final line still follows. Controller ruling (Task 7 review): after a TERM/HUP/INT (stop_req) NO final step is
+# written, done included: a clean Mac shutdown TERMs every process, and the broker resumes a firmware cycle on restart
+# only while the file has no final line (and only from host_back onwards, never through a flash).
+cs_end() {
+  [[ -n $CYCLE_STATE ]] && (( ! cs_end_done )) || return 0
+  cs_end_done=1
+  if (( stop_req )); then say "stop signal received: the state file is left without a final step (the broker decides on restart)"; return 0; fi
+  local held=0
+  (( ${#down_uuids} && rebooting )) && held=1
+  cycle_state_step $1 guests_held=$held
+  return 0
+}
+# cycle_on_gone (the library's hook, called once by cycle_wait_boot when dom0 is first seen silent or with a new boot
+# id): the host is rebooting. A failed write only warns: the state then stays at flashed, which is never resumed.
+cycle_on_gone() { cycle_state_step host_rebooting; return 0; }
+
 # finish <ok|failed> [<code> <detail>]: restore, record, push, then the final line, then exit. Never call it inside $( ).
 finish() {
   local st=$1 code=${2:-} detail=${3:-}
@@ -138,6 +186,7 @@ finish() {
   [[ -n $tmp && -d $tmp ]] && command rm -rf -- $tmp
   tmp=""
   if [[ $st == ok ]]; then
+    cs_end done
     records ok "now ${version}; ${detail:-verified}"
     push "Firmware ${component} now ${version}: update finished"
     final_done=1
@@ -145,6 +194,7 @@ finish() {
     exit 0
   fi
   detail=${detail//[[:cntrl:]]/ }
+  cs_end failed
   records failed "${code}: ${detail}"
   push -e "Firmware ${component:-update} FAILED (${code}): see the plan"
   final_done=1
@@ -168,6 +218,7 @@ on_exit() {
   fi
   cycle_autopilot_restore
   [[ -n $tmp && -d $tmp ]] && command rm -rf -- $tmp
+  cs_end failed
   final_done=1
   print -r -- "FIRMWARE_FAILED ${key_safe} aborted: the script stopped unexpectedly (exit $rc)$( (( flashed )) && print -r -- '; firmware may be applied' )${gnote}"
   exit 1
@@ -198,6 +249,12 @@ refuse() { final_done=1; local d=${2//[[:cntrl:]]/ }; print -r -- "FIRMWARE_FAIL
 # Only the exact value 1 means a dry run; any OTHER non-empty value is refused, never taken as a live run ("true", "yes"
 # and " 1" were all live flashes before this check).
 [[ -z ${FWAPPLY_DRYRUN-} || $FWAPPLY_DRYRUN == 1 ]] || refuse args "FWAPPLY_DRYRUN must be exactly 1 (a dry run) or unset; nothing was run"
+# The resume switches (roadmap 2.1), checked here, before the lock check, so a bad value is always "args" (a live
+# FWAPPLY_RESUME=yes must not get as far as the lock and read as a lock problem). Empty counts as unset, as above.
+[[ -z ${FWAPPLY_RESUME-} || $FWAPPLY_RESUME == 1 ]] || refuse args "FWAPPLY_RESUME must be exactly 1 (a resume) or unset; nothing was run"
+[[ -z $PLAN_ID || $PLAN_ID =~ '^p-[a-z0-9]{10,40}$' ]] || refuse args "FWAPPLY_PLAN_ID is malformed (p- then 10 to 40 lower-case letters or digits); nothing was run"
+(( RESUME && DRY )) && refuse args "FWAPPLY_RESUME=1 cannot be combined with FWAPPLY_DRYRUN=1; nothing was run"
+(( RESUME )) && [[ -z $PLAN_ID ]] && refuse args "FWAPPLY_RESUME=1 needs FWAPPLY_PLAN_ID; nothing was run"
 [[ $key =~ '^[a-z0-9][a-z0-9.-]{1,40}$' ]] || refuse args "the catalogue key is missing or malformed"
 [[ $want_sha =~ '^[0-9a-f]{64}$' ]] || refuse args "the approved SHA-256 (second argument) is missing or malformed"
 
@@ -218,10 +275,12 @@ try:
 except Exception:
     print("no readable ops lock record"); sys.exit()
 pid = r.get("pid")
-if not str(r.get("holder", "")).startswith("broker-plan:"): print("the ops lock is not held by a broker plan")
+holder = str(r.get("holder", ""))
+if not holder.startswith("broker-plan:"): print("the ops lock is not held by a broker plan")
+elif sys.argv[3] and holder != "broker-plan:" + sys.argv[3]: print("the ops lock is held by another plan than FWAPPLY_PLAN_ID")
 elif r.get("kind") != "maintenance": print("the ops lock is not a maintenance lock")
 elif type(pid) is not int or str(pid) != sys.argv[2]: print("the ops lock belongs to another process")
-else: print("ok")' ~/.local/share/vmh000-xcpng/ops.lock/owner.json $PPID 2>/dev/null)
+else: print("ok")' ~/.local/share/vmh000-xcpng/ops.lock/owner.json $PPID "$PLAN_ID" 2>/dev/null)
     [[ $lock_why == ok ]] && { lock_ok=1; break; }
     sleep 0.5
   done
@@ -288,7 +347,40 @@ component=$E[E_COMPONENT] version=$E[E_VERSION]
 [[ $E[E_SHA] == $want_sha ]] || fail changed "the catalogue entry names other bytes (SHA-256) than the approved plan: propose it again"
 say "firmware ${component} -> ${version} (catalogue ${key}, method $E[E_METHOD], host reboot $E[E_REBOOT])$( (( DRY )) && print ' DRY RUN' )"
 
+# ================= 1b. a resume (FWAPPLY_RESUME=1; roadmap 2.1, plan ruling 8): the checks, all inert =================
+# resume_refuse <detail>: the resume ends here with no host, guest, XO or autopilot call and nothing appended to the
+# state file. cycle_state_load has filled the cycle's working state (CYCLE_STATE, down_uuids, ap_changed=1 when the
+# autopilot was on before, rebooting); all of it is cleared first, so finish() and the EXIT trap neither switch the
+# autopilot on (it would start keep-running guests while the flash state is unknown) nor start guests nor write a step.
+resume_refuse() {
+  CYCLE_STATE="" ap_changed=0 down_uuids=() rebooting=0
+  fail resume "$1"
+}
+if (( RESUME )); then
+  say "resume of plan $PLAN_ID requested (FWAPPLY_RESUME=1)"
+  [[ $E[E_METHOD] == dom0-rpm ]] || resume_refuse "only a host-rebooting (dom0-rpm) update keeps a state to resume from; not resumed"
+  sf=$(cycle_state_path $PLAN_ID) || resume_refuse "the state folder could not be made private; not resumed"
+  [[ -f $sf ]] || resume_refuse "no state file for this plan; not resumed"
+  cycle_state_load $sf || resume_refuse "the state file is unreadable, torn or malformed; not resumed"
+  # A cycle that has EVER written a final line is never resumed, even if later lines follow it (the broker's reader
+  # treats such a file as ended too: maintenance.ts "ended"). cycle-state.py's FINAL looks at the last step only.
+  n_final=$(jq -rs '[.[] | .step // empty | select(. == "done" or . == "failed" or . == "stopped" or . == "held_unhealthy")] | length' $sf 2>/dev/null)
+  [[ $n_final == 0 ]] || resume_refuse "the cycle has already ended (last step ${cs_last}); not resumed"
+  [[ $cs_job == firmware && $cs_plan == $PLAN_ID && $cs_fw_key == $key && $cs_fw_version == $version && $cs_fw_component == $component ]] ||
+    resume_refuse "the state file names another update than this catalogue entry; not resumed"
+  case $cs_last in
+    recorded|host_back|guests_up|checks_ok) ;;
+    *) resume_refuse "the flash state is unknown (${cs_last}); not resumed" ;;
+  esac
+  # This run's own line next, before any host or guest call: the broker proves a job dead by the last run line's pid.
+  cycle_state_run || resume_refuse "the state file could not record this run; not resumed"
+  pkg_name=$cs_pkg_name up_dir=$cs_up_dir
+  say "resuming from step ${cs_last}"
+fi
+
 # ================= 2. the package: cache, download, size and SHA-256 =================
+# Skipped by a resume (the package is on dom0 already, or never needed again): the whole section sits in this if.
+if (( ! RESUME )); then
 mkdir -p $CACHE && chmod 700 $CACHE || fail package "the package cache folder could not be made private"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fwapply.XXXXXX") || fail package "no private temporary folder"
 pkg=$CACHE/$E[E_FILE]
@@ -316,6 +408,7 @@ fi
 [[ $(size_of $pkg) == $E[E_SIZE] ]] || fail hash "the package $E[E_FILE] has the wrong size; nothing was changed"
 [[ $(sha_of $pkg) == $E[E_SHA] ]] || fail hash "the package $E[E_FILE] does not match the catalogue SHA-256; nothing was changed"
 say "package verified: size $E[E_SIZE], SHA-256 matches the catalogue (HPE signature checked when the entry was added)"
+fi   # (( ! RESUME )), section 2
 
 # =====================================================================================================================
 # Method ilo-uri
@@ -533,6 +626,20 @@ dom0_rpm() {
   # VM but the control domain). Its failures have already brought the halted guests back: only the package and the
   # final line are left (fw_cleanup_and_fail; the autopilot comes back in finish).
   cycle_autopilot_off || { fwd $T_CALL cleanup "$pkg_name" "$up_dir" >/dev/null 2>&1; fail autopilot "the autopilot switch could not be read or switched off; nothing was shut down"; }
+  # The cycle's state file (roadmap 2.1), only for a broker plan (FWAPPLY_PLAN_ID): line 1 "recorded" (the guests, boot
+  # id, autopilot's prior state, the firmware fields), then at once this job's run line (the broker's proof of a live
+  # job), both before any guest goes down. Without them a Mac restart would leave the guests down with nothing to
+  # resume from, so a failed write stops the job here. An existing file (the same plan run before) is never appended
+  # to: init refuses it, and CYCLE_STATE is cleared so finish() writes nothing into it.
+  if [[ -n $PLAN_ID ]]; then
+    CYCLE_STATE=$(cycle_state_path $PLAN_ID) || CYCLE_STATE=""
+    if [[ -z $CYCLE_STATE ]] || ! cycle_state_init firmware firmware $PLAN_ID $key $component $version $pkg_name $up_dir; then
+      CYCLE_STATE=""
+      fwd $T_CALL cleanup "$pkg_name" "$up_dir" >/dev/null 2>&1
+      fail state "the cycle state file could not be created; nothing was shut down"
+    fi
+    cycle_state_run || { fwd $T_CALL cleanup "$pkg_name" "$up_dir" >/dev/null 2>&1; fail state "the state file could not record this run; nothing was shut down"; }
+  fi
   push "Firmware update started: ${component} to ${version}; every guest goes down and the host reboots (about 25 min)"
   cycle_guests_down; rc=$?
   case $rc in
@@ -541,6 +648,9 @@ dom0_rpm() {
     2) fw_cleanup_and_fail stopped "$CYCLE_DETAIL; nothing was flashed" ;;
     *) fw_cleanup_and_fail running-vm "$CYCLE_DETAIL; nothing was flashed" ;;
   esac
+  # guests_down must be on disk BEFORE the flash: otherwise a restart mid-flash would read "recorded" and back out
+  # (start guests, remove the package) under a running flasher. So a failed write backs out here, nothing flashed.
+  cycle_state_step guests_down || undo_and_fail state "the state file could not record guests_down; nothing was flashed"
 
   # 6. then flash
   (( stop_req )) && undo_and_fail stopped "stop requested before the flash; nothing was flashed"
@@ -568,6 +678,11 @@ dom0_rpm() {
   else
     undo_and_fail install "no exit code from the smart component (ssh exit $rc: ${${l#ERROR }:-no answer}); the host was NOT rebooted"
   fi
+  # Only a cleanly read RC 0 or 1 gets here: flashed rc=<n>; with RC 0 the host never goes down, so host_back follows at
+  # once. A failed write only warns (the writer's line): the state then stops at an earlier step, which the broker never
+  # resumes through (the owner looks), the safe side.
+  cycle_state_step flashed rc=$hrc
+  [[ $hrc == 0 ]] && cycle_state_step host_back
 
   # 7. reboot (only on a cleanly read RC 1)
   if [[ $hrc == 1 ]]; then
@@ -591,17 +706,26 @@ dom0_rpm() {
       fail dom0-timeout "dom0 did not come back with a new boot id within ${T_DOM0_BACK} s (firmware applied; guests NOT started; check the host from the iLO)"
     fi
     cycle_wait_xo || undo_and_fail xo "$CYCLE_DETAIL (firmware applied)"
+    cycle_state_step host_back
     say "XO API answering; host-health until all PASS (at most ${T_HEALTH} s)"
   fi
+  fw_after_back $(( hrc == 1 ))
+}
+
+# fw_after_back <run host-health: 0|1>: the end of step 7 (host-health until all PASS) and step 8, shared by the first
+# run (health only after a reboot, as before) and a resume from host_back onwards (health always runs again). Writes
+# guests_up once the guests were started and checks_ok when every check passed; finish() then writes done or failed.
+fw_after_back() {
   local health_ok=1
-  if [[ $hrc == 1 ]]; then cycle_health_wait || health_ok=0; fi
-  (( health_ok )) && [[ $hrc == 1 ]] && say "host-health: all PASS"
+  if (( $1 )); then cycle_health_wait || health_ok=0; fi
+  (( health_ok )) && (( $1 )) && say "host-health: all PASS"
 
   # 8. version back, package removed, guests back, Arc
   local now_v=$(read_version)
   fwd $T_CALL cleanup "$pkg_name" "$up_dir" 2>/dev/null | grep -q '^CLEANED' && say "package removed from dom0" || say "WARNING the package could not be removed from dom0"
   pkg_name="" up_dir=""
   cycle_bring_back
+  cycle_state_step guests_up
   local -a fails=()
   ver_same "$now_v" "$version" || fails+="version: the ${component} reports '${now_v:-nothing}', not ${version}"
   (( health_ok )) || fails+="health: host-health.sh did not pass within ${T_HEALTH} s"
@@ -612,9 +736,27 @@ dom0_rpm() {
     (( ${#fails} > 1 )) && code=${code}+
     fail $code "firmware applied (${component} ${version} written); ${(j:; :)fails}"
   fi
+  cycle_state_step checks_ok
   finish ok "" "${component} reports ${now_v}; host-health PASS; ${#down_uuids} guests back; Arc Connected"
 }
 
+# fw_resume: the resumed job after the section 1b checks passed (state loaded, last step recorded, host_back, guests_up
+# or checks_ok; this run's line written). Never calls fw-dom0.sh install, prepare or a host reboot.
+fw_resume() {
+  if [[ $cs_last == recorded ]]; then
+    # The old job died while the guests were going down (or just before): nothing was flashed, the host was not touched.
+    # cycle_bring_back starts every recorded guest that is not running (XO first), then the package goes and the
+    # autopilot comes back (finish; ap_changed from the state's prior state).
+    say "resume from recorded: nothing was flashed; backing out"
+    undo_and_fail resumed "the job was interrupted while the guests were going down (Mac restart); nothing was flashed, the host was not rebooted; guests started again"
+  fi
+  # host_back, guests_up or checks_ok: the firmware is flashed and the host has been back; finish the cycle as step 8.
+  flashed=1
+  say "resume from ${cs_last}: the firmware is flashed and the host is back; host-health, version, guests, Arc"
+  fw_after_back 1
+}
+
+(( RESUME )) && { fw_resume; fail aborted "the resume returned without a result"; }
 case $E[E_METHOD] in
   ilo-uri)  ilo_uri ;;
   dom0-rpm) dom0_rpm ;;

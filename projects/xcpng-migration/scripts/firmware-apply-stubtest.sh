@@ -260,5 +260,171 @@ run_scn test-ilo-9.99 ilo-never
 pgrep -f "$X/scripts/fw-serve-once.py" >/dev/null && bad "iLO never: one-shot server still running" || ok "iLO never: one-shot server gone"
 ap_restored && ok "iLO never: autopilot restored" || bad "iLO never: autopilot not restored"
 
+# =====================================================================================================================
+# Roadmap 2.1, Task 4: the cycle state file (FWAPPLY_PLAN_ID) and the resume after a Mac restart (FWAPPLY_RESUME=1).
+# Appended after the phase 13 cases, which stay as they were. The plan id is the one the wrapper's lock record names.
+# =====================================================================================================================
+PID_T=p-stubtest0001
+SD=$t/home/.local/share/vmh000-xcpng/maintenance
+SF=$SD/$PID_T.json
+CSW=$X/scripts/lib/cycle-state.py
+# steps_of: the step names of the state file, comma-joined (run lines skipped)
+steps_of() { jq -r 'select(.step) | .step' $SF 2>/dev/null | paste -sd, -; }
+# l1 <field>: a field of the state file's line 1 (the recorded record)
+l1() { head -1 $SF | jq -r --arg k $1 '.[$k] | tostring' 2>/dev/null; }
+# stepf <step> <field>: a field of the LAST line with that step
+stepf() { jq -r --arg s $1 --arg k $2 'select(.step == $s) | .[$k] | tostring' $SF 2>/dev/null | tail -1; }
+# run_plan <key> [flags…]: run_scn with FWAPPLY_PLAN_ID set (exported for the one call), from an empty state folder
+run_plan() { command rm -rf -- $SD; export FWAPPLY_PLAN_ID=$PID_T; run_scn "$@"; unset FWAPPLY_PLAN_ID; }
+# seed_state <step[ k=v…]>…: the state file a first run would have left, written by the real writer (init, a run line
+# for a live pid, then the steps in order)
+seed_state() {
+  command rm -rf -- $SD; mkdir -p -m 700 $SD
+  local js s
+  js=$(jq -cn --arg plan $PID_T --arg xo $XO --arg agw $AGW --arg ga $GA --arg gb $GB --arg gw $GW '
+    {job: "firmware", mode: "firmware", plan: $plan, boot0: "11111111-1111-1111-1111-111111111111", xo_uuid: $xo,
+     agw_uuid: $agw, ap_prior: "on",
+     guests: [{uuid: $ga, name: "guest-a"}, {uuid: $agw, name: "agent-gw"}, {uuid: $gb, name: "guest-b"},
+              {uuid: $gw, name: "guest-w"}, {uuid: $xo, name: "xo"}],
+     key: "test-h240-9.99", component: "h240", version: "9.99", pkg_name: "firmware-testctl", up_dir: "/tmp/fwapply.Ab12Cd"}')
+  /usr/bin/python3 -I $CSW init $SF "$js" >/dev/null && /usr/bin/python3 -I $CSW run $SF $$ >/dev/null || return 1
+  for s in "$@"; do /usr/bin/python3 -I $CSW step $SF ${=s} >/dev/null || return 1; done
+}
+# run_res <halted uuids> [flags…]: the fake host as run_scn makes it, but the listed guests halted and the autopilot
+# off (the first run switched it off), then the LIVE script with FWAPPLY_RESUME=1 and the plan id, under the same lock
+# wrapper as run_scn. Sets out, rc, last, calls.
+run_res() {
+  local h=$1; shift
+  command rm -rf -- $S; mkdir -p $S/pw; : > $S/calls
+  print -r -- "$GA guest-a
+$AGW agent-gw
+$GB guest-b
+$GW guest-w
+$XO xo" > $S/vms
+  local u; for u in $GA $AGW $GB $GW $XO; do print running > $S/pw/$u; done
+  for u in ${=h}; do print halted > $S/pw/$u; done
+  print 1 > $S/rc
+  local f; for f in "$@"; do touch $S/$f; done
+  print '{"enabled": false}' > $t/home/.local/share/vmh000-xcpng/autopilot.json
+  out=$(env -u FWAPPLY_DRYRUN -u FW_CATALOGUE -u FW_FINGERPRINTS -u FW_CACHE HOME=$t/home PATH=$B:$PATH FWT_STATE=$S FWT_XO=$XO \
+        FWAPPLY_RESUME=1 FWAPPLY_PLAN_ID=$PID_T \
+        zsh -c '
+          L=~/.local/share/vmh000-xcpng/ops.lock; rm -rf $L; mkdir -p $L
+          print -r -- "{\"holder\":\"broker-plan:p-stubtest0001\",\"op\":\"x\",\"pid\":$$,\"since\":\"2026-12-10T00:00:00Z\",\"kind\":\"maintenance\"}" > $L/owner.json
+          zsh "$@" 2>&1; r=$?; exit $r' job $X/scripts/firmware-apply.sh test-h240-9.99 $HS 2>&1); rc=$?
+  local -a lines=("${(@f)out}"); last=$lines[-1]
+  calls=$(<$S/calls)
+}
+NOTXO="$GA $AGW $GB $GW"
+
+# F7. without FWAPPLY_PLAN_ID nothing new: no maintenance folder under HOME
+command rm -rf -- $SD
+run_scn test-h240-9.99 rc=1
+[[ $rc == 0 && ! -e $SD ]] && ok "F7 without FWAPPLY_PLAN_ID: FIRMWARE_OK and no maintenance folder under HOME" || bad "F7: rc $rc, folder exists: $( [[ -e $SD ]] && print yes || print no)"
+
+# F2. FWAPPLY_PLAN_ID set, rc 1: every step in order, the firmware fields on line 1, the file and folder private
+run_plan test-h240-9.99 rc=1
+[[ $rc == 0 && $last == "FIRMWARE_OK test-h240-9.99 9.99" ]] && ok "F2 rc 1 with a plan id: FIRMWARE_OK as before" || bad "F2: rc $rc last '$last'"
+[[ $(steps_of) == recorded,guests_down,flashed,host_rebooting,host_back,guests_up,checks_ok,done ]] &&
+  ok "F2 state steps recorded,guests_down,flashed,host_rebooting,host_back,guests_up,checks_ok,done" || bad "F2 steps: $(steps_of)"
+[[ $(l1 job) == firmware && $(l1 mode) == firmware && $(l1 plan) == $PID_T && $(l1 key) == test-h240-9.99 && $(l1 component) == h240 &&
+   $(l1 version) == 9.99 && $(l1 pkg_name) == firmware-testctl && $(l1 up_dir) == /tmp/fwapply.Ab12Cd && $(l1 ap_prior) == on ]] &&
+  ok "F2 line 1: job firmware; key, component, version, pkg_name, up_dir set" || bad "F2 line 1: $(head -1 $SF)"
+[[ $(stepf flashed rc) == 1 && $(stepf done guests_held) == false ]] && ok "F2 flashed rc=1; done guests_held=false" || bad "F2 flashed rc '$(stepf flashed rc)' done held '$(stepf done guests_held)'"
+[[ $(jq -r 'select(.run) | .run.pid' $SF | wc -l | tr -d ' ') == 1 ]] && ok "F2 one run line" || bad "F2 run lines: $(jq -c 'select(.run)' $SF)"
+[[ $(stat -f %Lp $SF) == 600 && $(stat -f %Lp $SD) == 700 ]] && ok "F2 state file mode 600, folder 700" || bad "F2 modes $(stat -f %Lp $SF) $(stat -f %Lp $SD)"
+/usr/bin/python3 -I $CSW load $SF | grep -qx 'LAST done' && ok "F2 the writer's own reader accepts the file (LAST done)" || bad "F2 load: $(/usr/bin/python3 -I $CSW load $SF | head -1)"
+
+# F3. rc 0: no reboot, so no host_rebooting; host_back written right after flashed
+run_plan test-h240-9.99 rc=0
+[[ $rc == 0 && $(steps_of) == recorded,guests_down,flashed,host_back,guests_up,checks_ok,done && $(stepf flashed rc) == 0 ]] &&
+  ok "F3 rc 0: steps …,flashed,host_back,guests_up,…; no host_rebooting; flashed rc=0" || bad "F3: rc $rc steps $(steps_of) rc $(stepf flashed rc)"
+
+# F2b. a guest that never halts (with a plan id): nothing past recorded, then failed, guests not held
+run_plan test-h240-9.99 rc=1 stuck-$GB
+[[ $rc == 1 && $(steps_of) == recorded,failed && $(stepf failed guests_held) == false ]] && ok "F2b stuck guest: steps recorded,failed (guests_held false)" || bad "F2b: rc $rc steps $(steps_of) held $(stepf failed guests_held)"
+# F2c. the host went down after the reboot and never came back: failed with guests_held true, nothing after it
+run_plan test-h240-9.99 rc=1 dies
+[[ $rc == 1 && $(steps_of) == recorded,guests_down,flashed,host_rebooting,failed && $(stepf failed guests_held) == true ]] &&
+  ok "F2c dom0 never back: steps …,host_rebooting,failed with guests_held true" || bad "F2c: rc $rc steps $(steps_of) held $(stepf failed guests_held)"
+[[ $(tail -1 $SF | jq -r .step) == failed ]] && ok "F2c the final step is the file's last line" || bad "F2c last line: $(tail -1 $SF)"
+
+# F4. resume from host_back: nothing prepared, flashed or rebooted; version read; package removed; guests started; OK
+seed_state guests_down "flashed rc=1" host_rebooting host_back || bad "F4 seed failed"
+run_res $NOTXO rebooted active
+[[ $rc == 0 && $last == "FIRMWARE_OK test-h240-9.99 9.99" ]] && ok "F4 resume from host_back: FIRMWARE_OK test-h240-9.99 9.99" || bad "F4: rc $rc last '$last'"
+has "'prepare'" || has "'install'" || has "host-reboot" || has "'mkdir'" || has "scp " && bad "F4: a prepare, install, upload or host-reboot call" || ok "F4 no prepare, upload, install or host-reboot call"
+has "'ctrl-version'" && has "'cleanup' 'firmware-testctl' '/tmp/fwapply.Ab12Cd'" && ok "F4 version read back; the recorded package removed" || bad "F4: no version read or cleanup: ${calls//$'\n'/ | }"
+has "xe vm-start uuid=$AGW" && has "xe vm-start uuid=$GA" && has "xe vm-start uuid=$GB" && has "xe vm-start uuid=$GW" && ok "F4 the halted guests started" || bad "F4: guests not started"
+has "host-health" && has "autopilot on" && ok "F4 host-health run again; autopilot back on" || bad "F4: no host-health or no autopilot on"
+[[ $(steps_of) == recorded,guests_down,flashed,host_rebooting,host_back,guests_up,checks_ok,done ]] && ok "F4 steps continue guests_up,checks_ok,done" || bad "F4 steps $(steps_of)"
+[[ $(jq -r 'select(.run) | .run.pid' $SF | wc -l | tr -d ' ') == 2 ]] && ok "F4 the resumed job wrote its own run line" || bad "F4 run lines: $(jq -c 'select(.run)' $SF)"
+[[ $out != *"PUSH Firmware update started"* ]] && ok "F4 no second 'update started' push" || bad "F4: start push repeated"
+
+# F5. resume from guests_down, flashed, host_rebooting: refused, no host or guest call, no autopilot change, file unchanged
+for st in guests_down "flashed rc=1" host_rebooting; do
+  case $st in guests_down) sl=(guests_down) ;; flashed*) sl=(guests_down "flashed rc=1") ;; *) sl=(guests_down "flashed rc=1" host_rebooting) ;; esac
+  seed_state $sl || bad "F5 seed failed"
+  c0=$(cksum < $SF)
+  run_res $NOTXO
+  [[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 resume: the flash state is unknown (${st%% *}); not resumed" ]] &&
+    ok "F5 resume from ${st%% *}: FIRMWARE_FAILED test-h240-9.99 resume: the flash state is unknown" || bad "F5 ${st%% *}: rc $rc last '$last'"
+  has "ssh " || has "xo " || has "autopilot" && bad "F5 ${st%% *}: a host, guest, XO or autopilot call: ${calls//$'\n'/ | }" || ok "F5 ${st%% *}: no ssh, xe, XO or autopilot call"
+  [[ $(cksum < $SF) == $c0 ]] && ok "F5 ${st%% *}: state file unchanged (nothing appended)" || bad "F5 ${st%% *}: state file changed: $(tail -1 $SF)"
+done
+
+# F5b. resume of a cycle that already ended, of one that ended once and went on, of a torn file, of another entry:
+# refused (resume:), no call, nothing appended (never a step after a final line)
+seed_state guests_down "flashed rc=1" host_rebooting host_back guests_up checks_ok "done guests_held=0" || bad "F5b seed failed"
+c0=$(cksum < $SF); run_res ""
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 resume: "* && -z $calls && $(cksum < $SF) == $c0 ]] && ok "F5b a cycle already done: resume refused, no call, nothing appended" || bad "F5b done: rc $rc last '$last' calls '$calls'"
+seed_state guests_down "failed guests_held=1" guests_up || bad "F5b seed failed"
+c0=$(cksum < $SF); run_res $NOTXO
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 resume: "* && -z $calls && $(cksum < $SF) == $c0 ]] && ok "F5b a cycle with a final line before its last step: resume refused" || bad "F5b ended: rc $rc last '$last' calls '$calls'"
+seed_state guests_down "flashed rc=1" host_rebooting host_back || bad "F5b seed failed"
+print -n '{"step":"guests_up","at":"2026-12-11T10:0' >> $SF
+c0=$(cksum < $SF); run_res $NOTXO
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 resume: "* && -z $calls && $(cksum < $SF) == $c0 ]] && ok "F5b a torn state file: resume refused, no call, nothing appended" || bad "F5b torn: rc $rc last '$last' calls '$calls'"
+command rm -rf -- $SD
+run_res $NOTXO
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 resume: "* && -z $calls && ! -e $SF ]] && ok "F5b no state file: resume refused, no call, no file made" || bad "F5b none: rc $rc last '$last' calls '$calls'"
+seed_state guests_down "flashed rc=1" host_rebooting host_back || bad "F5b seed failed"
+sed -i '' -e '1s/"version":"9.99"/"version":"9.98"/' $SF
+c0=$(cksum < $SF); run_res $NOTXO
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 resume: "* && -z $calls && $(cksum < $SF) == $c0 ]] && ok "F5b a state file for another version: resume refused" || bad "F5b version: rc $rc last '$last' calls '$calls'"
+
+# F6. resume from recorded (guests going down, nothing flashed): back out
+seed_state || bad "F6 seed failed"
+run_res "$GA $AGW"
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 resumed: "* ]] && ok "F6 resume from recorded: FIRMWARE_FAILED … resumed:" || bad "F6: rc $rc last '$last'"
+has "xe vm-start uuid=$GA" && has "xe vm-start uuid=$AGW" && ok "F6 the halted guests started" || bad "F6: halted guests not started"
+has "xe vm-start uuid=$GB" && bad "F6: a running guest was started again" || ok "F6 a running guest left alone"
+has "'cleanup' 'firmware-testctl' '/tmp/fwapply.Ab12Cd'" && ok "F6 the package removed from dom0" || bad "F6: no cleanup"
+has "'install'" || has "host-reboot" || has "'prepare'" && bad "F6: prepare, install or reboot called" || ok "F6 no prepare, install or reboot"
+has "autopilot on" && ok "F6 autopilot back on" || bad "F6: autopilot not restored"
+[[ $(steps_of) == recorded,failed && $(stepf failed guests_held) == false ]] && ok "F6 steps recorded,failed (guests_held false)" || bad "F6 steps $(steps_of)"
+
+
+# F8 (controller ruling, Task 7 review). FWAPPLY_PLAN_ID set, TERM while the job waits for the host to be back (after
+# host-reboot, at the XO VM's power-state read): no final line in the state file, so the broker can still decide on
+# restart (a clean Mac shutdown TERMs every process). The job still ends with its own final printed line. An ssh wrapper
+# sends the TERM once, to the pid of the state file's last run line (the job itself, not a command-substitution
+# subshell); then it runs the fixture's own shim.
+command mv -f $B/ssh $B/ssh-fixture-t4
+print -r -- '#!/bin/zsh
+sf=$HOME/.local/share/vmh000-xcpng/maintenance/p-stubtest0001.json
+if [[ -e $FWT_STATE/termback && -e $FWT_STATE/rebooted && ! -e $FWT_STATE/termsent && ${@[-1]} == "xe vm-param-get uuid="* ]]; then
+  j=$(jq -r "select(.run) | .run.pid" $sf 2>/dev/null | tail -1)
+  [[ $j == <-> ]] && kill -TERM $j && touch $FWT_STATE/termsent && print -r -- "TERM sent to the job" >> $FWT_STATE/calls
+fi
+exec ${0:h}/ssh-fixture-t4 "$@"' > $B/ssh
+chmod +x $B/ssh
+run_plan test-h240-9.99 rc=1 termback
+has "TERM sent to the job" && ok "F8 the job received TERM while waiting for the host to be back" || bad "F8: no TERM sent: ${calls//$'\n'/ | }"
+[[ $last == FIRMWARE_OK\ * || $last == FIRMWARE_FAILED\ * ]] && ok "F8 a final line is still the last printed line ($last)" || bad "F8: last '$last'"
+nf=$(jq -r 'select(.step) | .step' $SF 2>/dev/null | grep -cxE 'done|failed|stopped|held_unhealthy')
+[[ -s $SF && $nf == 0 ]] && ok "F8 TERM at the host_back wait: no final line in the state file (steps $(steps_of))" || bad "F8: final lines $nf, steps $(steps_of)"
+command mv -f $B/ssh-fixture-t4 $B/ssh
+
 print -r -- "$((n-fails))/$n passed"
 exit $fails
