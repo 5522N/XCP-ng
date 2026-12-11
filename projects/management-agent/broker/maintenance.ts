@@ -174,6 +174,10 @@ export function parseCycleState(text: string, planId: string): ReadResult {
 		seen.add(g.uuid);
 		guests.push({ uuid: g.uuid, name: g.name });
 	}
+	// Final review m7: the writer's load refuses a record whose XO VM is not among the recorded guests (the job records
+	// only while the XO VM runs); the reader does too, so the broker never resumes a file the resumed script then
+	// refuses (MAINT_FAILED state), which would waste a resume slot with the guests still down.
+	if (!seen.has(r.xo_uuid as string)) return bad("line 1: the XO VM is not among the recorded guests");
 	if (job === "firmware") {
 		// I1 (fix round 1): exactly the writer's shapes; pkg_name and up_dir may be "" (package not on dom0 yet).
 		if (!full(FW_KEY_RE, r.key)) return bad("line 1: key");
@@ -320,8 +324,23 @@ export function maintenanceSummary(mode: "reboot" | "poweroff", reason: string, 
 	return `${body} Approval starts it at once. Reason: ${reasonText(reason)}. Guests that go down: ${names(guests)}`;
 }
 
+/** Steps after which the host may have gone down and come back with nobody running host-health since (final review m3;
+ *  the start-guests job runs no host-health itself). Firmware's guests_down and flashed are also mid-flash: the flash
+ *  may not have finished (the T6 deferred minor). */
+const UNCHECKED_AFTER = ["guests_down", "flashed", "host_off", "host_rebooting", "host_back"];
+/** The card's warning, or "": held_unhealthy = host-health ran and failed; otherwise the cycle's last step before its
+ *  ending (or its last step, for an interrupted cycle with no final line) in UNCHECKED_AFTER = never checked. Fixed text
+ *  plus a step name from the reader's fixed list. */
+function guestsUpWarning(st: CycleState): string {
+	if (st.last === "held_unhealthy") return " WARNING: host-health did NOT pass when the host came back: look at the host before approving.";
+	const at = [...st.steps].reverse().find((s) => !MAINT_FINAL.includes(s)) ?? "";
+	if (!UNCHECKED_AFTER.includes(at)) return "";
+	const flash = st.job === "firmware" && (at === "guests_down" || at === "flashed") ? " and the firmware flash may not have finished" : "";
+	return ` WARNING: host health has not been checked since the host went down (the cycle stopped at ${at})${flash}: look at the host before approving.`;
+}
+
 /** The host_guests_up plan card: starts the recorded guests of one held cycle; touches nothing else. */
 export function guestsUpSummary(cyclePlanId: string, st: CycleState): string {
 	const what = st.job === "firmware" ? `firmware update${st.key ? ` ${flat(st.key, 60)}` : ""}` : `host maintenance (${st.mode === "poweroff" ? "power off" : "reboot"})`;
-	return `START GUESTS after ${what}, plan ${flat(cyclePlanId, 50)} (last step: ${flat(st.last ?? "none", 20)}): every recorded guest that is not running is started (the XO VM first, then the agent gateway, then the others), then their addresses and Azure Arc are checked and the autopilot is put back as it was before the cycle. Nothing is shut down and the host is not touched. Approval starts it at once. Guests: ${names(st.guests.map((g) => g.name))}`;
+	return `START GUESTS after ${what}, plan ${flat(cyclePlanId, 50)} (last step: ${flat(st.last ?? "none", 20)}): every recorded guest that is not running is started (the XO VM first, then the agent gateway, then the others), then their addresses and Azure Arc are checked and the autopilot is put back as it was before the cycle. Nothing is shut down and the host is not touched; no host-health check is run.${guestsUpWarning(st)} Approval starts it at once. Guests: ${names(st.guests.map((g) => g.name))}`;
 }

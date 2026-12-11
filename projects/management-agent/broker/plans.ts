@@ -110,6 +110,8 @@ type Deps = {
 	site: { lanPrefix: string; reserved: string[] };
 	/** The shell that runs job wrappers (default /bin/zsh). Only the self-test changes it, to make a spawn fail (E030). */
 	jobShell?: string;
+	/** The ps program (default /bin/ps). Only the self-test changes it, to a stub that cannot answer (final review I1). */
+	psCmd?: string;
 	/** Phase 10 stage 3: delegated windows (delegations.ts). Without it vm_delegate is refused and no window applies. */
 	delegations?: Delegations;
 	/** The Xen Orchestra VM's address (site.conf): xo can never be put in a window. */
@@ -345,21 +347,24 @@ const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_re
 /** A process's start time as `ps -o lstart=` prints it (fixed at fork, unchanged by exec), or undefined when ps has no
  *  such process or cannot run. Recorded with a job's pid and compared in poll() (E033). Synchronous, but ps answers
  *  in milliseconds and it runs once per executing job per poll. */
-export function processStart(pid: number): string | undefined {
+export function processStart(pid: number, ps = "/bin/ps"): string | undefined {
 	// A fixed locale and time zone (REVIEW-4): lstart is printed text, and a broker started from a Terminal (another
 	// LANG) or after a time-zone change would otherwise read a live job as a different process.
-	const r = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
+	const r = spawnSync(ps, ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
 	const s = r.status === 0 ? String(r.stdout ?? "").trim() : "";
 	return s || undefined;
 }
-/** Task 7: is `pid` still the process that started at `start` (ps lstart text, as processStart prints it)? Fails closed
- *  towards "alive": EPERM (a process of another user) and a ps that cannot answer count as alive, so a doubtful reading
- *  never starts a second job beside a live one. Without `start` (a plan from before pidStart existed) only kill(0) decides. */
-function pidIs(pid: unknown, start: string | undefined): boolean {
-	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1) return false;
-	try { process.kill(pid, 0); } catch (e: any) { if (e?.code !== "EPERM") return false; }
-	if (start) { const now = processStart(pid); if (now !== undefined && now !== start) return false; }
-	return true;
+/** Final review I1: what can be said of `pid` as the process that started at `start` (ps lstart text, as processStart
+ *  prints it). "same": kill(0) reaches it (or EPERM) AND ps answered with exactly `start`, the only positive proof;
+ *  "gone": no such pid, or ps answered with another start (a reused pid); "unknown": ps could not answer (non-zero exit,
+ *  its 5 s timeout, or the process ended between the two reads), or no start was recorded to compare with. */
+export function pidState(pid: unknown, start: string | undefined, ps = "/bin/ps"): "same" | "gone" | "unknown" {
+	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1) return "gone";
+	try { process.kill(pid, 0); } catch (e: any) { if (e?.code !== "EPERM") return "gone"; }
+	if (!start) return "unknown";
+	const now = processStart(pid, ps);
+	if (now === undefined) return "unknown";
+	return now === start ? "same" : "gone";
 }
 /** True when nobody's passkey approved this plan (policy or autopilot). A plan saved before `via` existed (it can
  *  still be approved and unstarted for RUN_WINDOW_MS after an upgrade) is read from its text as before, except that
@@ -372,6 +377,17 @@ function approvedByPolicy(p: Plan): boolean {
 }
 
 export function createPlans(d: Deps) {
+	const PS = d.psCmd ?? "/bin/ps";
+	/** Task 7: is `pid` still the process that started at `start`? Fails OPEN towards "alive": a ps that cannot answer
+	 *  (or a plan from before pidStart existed, where only kill(0) decides) counts as alive, so a doubtful reading never
+	 *  starts a second job beside a live one. Final review I1: use it ONLY where "alive" blocks something (a resume, a
+	 *  start-guests proposal); never to pick a process to signal or to point the lock at (pidProven). */
+	const pidIs = (pid: unknown, start: string | undefined): boolean => pidState(pid, start, PS) !== "gone";
+	/** Final review I1: positive proof that `pid` is the process that started at `start`: ps must answer with that exact
+	 *  start. Every signal target (the owner's Stop is SIGUSR1, whose default action ENDS a process that does not trap it)
+	 *  and every lock re-point uses this; a ps that cannot answer proves nothing, so nothing is sent and the next poll
+	 *  tries again (a reused pid after a Mac restart is then never hit). */
+	const pidProven = (pid: unknown, start: string | undefined): boolean => pidState(pid, start, PS) === "same";
 	const dir = join(d.stateDir, "plans");
 	mkdirSync(dir, { recursive: true, mode: 0o700 });
 	const file = (id: string) => join(dir, `${id}.json`);
@@ -1083,7 +1099,7 @@ export function createPlans(d: Deps) {
 		child.once("error", (e) => { console.error(`${new Date().toISOString()} plans: job ${p.id} (${script}) could not run: ${d.scrub(String(e?.message ?? e)).slice(0, 300)}`); });
 		if (child.pid === undefined) throw new Error(`could not start the job process for ${script}`);
 		child.unref();
-		p.job = { pid: child.pid, pidStart: processStart(child.pid), started: new Date().toISOString(), log, exitFile };
+		p.job = { pid: child.pid, pidStart: processStart(child.pid, PS), started: new Date().toISOString(), log, exitFile };
 		if (run > 0) p.pushes = { offset: 0, sent: p.pushes?.sent ?? 0 };
 		d.lockSetPid(holder(p), child.pid!);
 	}
@@ -1108,10 +1124,8 @@ export function createPlans(d: Deps) {
 		const guests: string[] = Array.isArray(r.guests) ? r.guests.map((x: unknown) => String(x)) : [];
 		// Fix round 1 (M4): one host cycle at a time. A cycle waiting in "resuming" for someone else's lock holds no lock
 		// itself, so the lock alone would let a second cycle start when it frees. The plan stays approved (as for 423).
-		if (p.verb !== "host_guests_up") {
-			const busy = all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb) && (x.status === "executing" || x.status === "resuming"));
-			if (busy) throw new d.VerbError(423, `another host plan is running (${busy.id}, ${busy.verb}, ${busy.status}): execute this one after it has ended`);
-		}
+		const busy = all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb) && (x.status === "executing" || x.status === "resuming"));
+		if (busy) throw new d.VerbError(423, `another host plan is running (${busy.id}, ${busy.verb}, ${busy.status}): execute this one after it has ended`);
 		const lock = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
 		// From here every path that does not start the job releases the lock: a maintenance lock held by the broker's own
@@ -1194,10 +1208,11 @@ export function createPlans(d: Deps) {
 		const guests: string[] = Array.isArray(r.guests) ? r.guests.map((x: unknown) => String(x)) : [];
 		// Fix round 1 (M4): one host cycle at a time. A cycle waiting in "resuming" for someone else's lock holds no lock
 		// itself, so the lock alone would let a second cycle start when it frees. The plan stays approved (as for 423).
-		if (p.verb !== "host_guests_up") {
-			const busy = all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb) && (x.status === "executing" || x.status === "resuming"));
-			if (busy) throw new d.VerbError(423, `another host plan is running (${busy.id}, ${busy.verb}, ${busy.status}): execute this one after it has ended`);
-		}
+		// Final review I5: host_guests_up too. guestsUpEligible proves only that ITS OWN cycle has ended; another cycle
+		// may be resuming (say from host_back after a power-off, health not yet run), and starting guests beside it would
+		// put them on a host nobody has checked.
+		const busy = all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb) && (x.status === "executing" || x.status === "resuming"));
+		if (busy) throw new d.VerbError(423, `another host plan is running (${busy.id}, ${busy.verb}, ${busy.status}): execute this one after it has ended`);
 		const lock = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
 		let why: string | null = null;
@@ -1604,15 +1619,19 @@ export function createPlans(d: Deps) {
 				// A live pid is the job only if it started when the job did (E033): after the Mac restarts (it does so by
 				// itself after a power cut) the recorded pid can belong to any other process, which kept the plan
 				// "executing" and the lock held. A ps that cannot answer leaves the old reading (alive).
-				if (alive && j.pidStart) { const now = processStart(j.pid); if (now !== undefined && now !== j.pidStart) alive = false; }
+				if (alive && j.pidStart) { const now = processStart(j.pid, PS); if (now !== undefined && now !== j.pidStart) alive = false; }
 				const code = existsSync(j.exitFile) ? readFileSync(j.exitFile, "utf8").trim() : "";
 				// Task 7: a Stop that found no script to signal (pressed in the job's first instant) is tried again while it runs.
 				if (alive && !/^\d+$/.test(code) && p.verb === "host_maintenance" && p.stop && p.stop.pid === undefined) { if (sendStop(p)) save(p); }
 				// R8: a firmware or maintenance job's PUSH lines (pushSpec), while it runs and once more at its end (the whole
 				// rest, the last line too).
 				if (pushSpec(p.verb)) {
-					const ended = /^\d+$/.test(code) || !alive;
-					try { for (let i = 0; i < 64; i++) { const before = p.pushes?.offset ?? 0; forwardPushes(p, ended); if (!ended || (p.pushes?.offset ?? 0) === before) break; } }
+					// Final review m6: an unterminated last line is read as a whole line only once the job WROTE its exit code.
+					// A dead wrapper alone (no code) may leave its script running and still writing that line, so only complete
+					// lines are forwarded then (a line cut by a real death is lost, never pushed half-written).
+					const hasCode = /^\d+$/.test(code);
+					const ended = hasCode || !alive;
+					try { for (let i = 0; i < 64; i++) { const before = p.pushes?.offset ?? 0; forwardPushes(p, hasCode); if (!ended || (p.pushes?.offset ?? 0) === before) break; } }
 					catch (e) { console.error(`${new Date().toISOString()} plans: ${p.verb} job ${p.id}: PUSH lines not read: ${clip(e)}`); }
 				}
 				// Fix round 2 (M-C, ruling I3): a host cycle's script that ended on an EXTERNAL signal (SIGHUP 129, SIGINT 130,
@@ -1727,10 +1746,14 @@ export function createPlans(d: Deps) {
 	 *  so no later poll re-evaluates that plan from its stale file (which still names the dead wrapper) and starts a second
 	 *  job beside the first; settle() writes the in-memory job back as soon as a save succeeds. */
 	const resumeInflight = new Map<string, { job: NonNullable<Plan["job"]>; resumes: number; pushes?: Plan["pushes"] }>();
-	/** Fix round 1 (M1): the steps a cycle writes once its power action has been taken (or the flash read back): a Stop
-	 *  recorded before the Mac restarted blocks a resume only while none of these is in the state file (ruling 6: after the
-	 *  power action the script finishes the cycle even on a late Stop). */
-	const PAST_POWER_ACTION = new Set(["flashed", "host_off", "host_rebooting", "host_back", "guests_up", "checks_ok"]);
+	// Final review I2 (controller's ruling, supersedes fix round 1's M1): a Stop recorded before the Mac restarted no longer
+	// blocks a resume before the power action. A resume from recorded or guests_down never sends a power action (it backs
+	// out: the guests are started again), and the pending Stop is re-sent to the resumed script (I-B), which then ends
+	// `stopped`. Blocking it instead left the guests half down with the autopilot off, no push and sometimes no card.
+	/** Final review m10: fixed text pushed when a host cycle's job died before its script recorded itself (no state file,
+	 *  or a recorded line with no run line): no guest had gone down, but the job may already have switched the autopilot
+	 *  off, and nothing else would say so. */
+	const EARLY_DEATH_TEXT = "host cycle interrupted before any guest went down: the autopilot may be off";
 	/** Fixed text (no guest names, no addresses) for a cycle whose state file exists but cannot be read (fix round 1, M3). */
 	const STATE_BAD_TEXT = "host cycle interrupted and its state file is unreadable: look at the host";
 	/** ps lstart text as a time. ps runs with LC_ALL=C TZ=UTC everywhere here (processStart, the writer's run line), so the
@@ -1747,7 +1770,7 @@ export function createPlans(d: Deps) {
 	 *  script's parent is the new, living wrapper, and requiring launchd as parent would miss exactly that script (M-B).
 	 *  Returns a pid, null (no such process) or "unknown" (ps did not answer). */
 	function scriptSearch(p: Plan, notBefore: string | undefined): number | null | "unknown" {
-		const r = spawnSync("/bin/ps", ["-A", "-o", "pid=,lstart=,command="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
+		const r = spawnSync(PS, ["-A", "-o", "pid=,lstart=,command="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
 		if (r.status !== 0) return "unknown";
 		const rv = p.resolved as any;
 		const nb = lstartMs(notBefore);
@@ -1775,9 +1798,16 @@ export function createPlans(d: Deps) {
 	 *     the plan file may still name an older, dead wrapper while a newer job lives (a resume whose second save failed
 	 *     and whose in-memory record was lost with a broker restart: M-B). Searching every time is the cheap guard for both:
 	 *     a run line is never taken as proof that THIS plan has no live script.
-	 *  Returns a pid, null (proven gone) or "unknown" (ps did not answer: fail closed, nothing is resumed). */
+	 *  Returns a pid, null (proven gone) or "unknown" (ps did not answer: fail closed, nothing is resumed). A returned pid is
+	 *  always PROVEN (final review I1: the run line's pid only when ps answered with its recorded start, a scriptSearch match
+	 *  only from a ps that answered), because the caller signals it (a pending Stop) and points the lock at it; a run line
+	 *  whose process ps cannot vouch for gives "unknown": neither resumed nor signalled. */
 	function liveScript(p: Plan, st: CycleState | null): number | null | "unknown" {
-		if (st?.run && pidIs(st.run.pid, st.run.start)) return st.run.pid;
+		if (st?.run) {
+			const s = pidState(st.run.pid, st.run.start, PS);
+			if (s === "same") return st.run.pid;
+			if (s === "unknown") return "unknown";
+		}
 		return scriptSearch(p, p.job?.pidStart);
 	}
 	/** The guests the plan recorded when it was approved (resolved.guests of host_maintenance and host_firmware), as the
@@ -1815,7 +1845,7 @@ export function createPlans(d: Deps) {
 	 *      pid (I1) so the patch run, the autopilot and the hardware monitor still see a live maintenance lock; a ps that
 	 *      cannot answer also leaves it (fail closed);
 	 *   3. no run line at all → interrupted: nothing proves the script is dead (ruling 12, fail closed; M2);
-	 *   4. the owner pressed Stop and the cycle has not passed its power action → interrupted, never resumed (M1);
+	 *   4. (removed by final review I2: a pending Stop no longer blocks the resume; it is re-sent to the resumed script)
 	 *   5. resumeDecision: none → interrupted; look → interrupted and an emergency push asking the owner to look;
 	 *      resume after MAINT_RESUME_MAX resumes → interrupted and an emergency push; otherwise "resuming": the plan's own old
 	 *      lock record is released by holder name (its pid may be dead or reused), the maintenance lock is taken again
@@ -1838,6 +1868,7 @@ export function createPlans(d: Deps) {
 			// recorded at approval (resolved.guests), as executeHostCycle/executeFirmware did, so the guard keeps its list.
 			if (live !== null) return keepForLiveScript(p, live, planGuests(p));
 			if (rs.why !== "missing") brokerPush(p, 2, pushSpec(p.verb)?.title ?? MAINT_PUSH_TITLE, STATE_BAD_TEXT);
+			else brokerPush(p, 0, pushSpec(p.verb)?.title ?? MAINT_PUSH_TITLE, EARLY_DEATH_TEXT); // m10
 			return interrupted();
 		}
 		const st = rs.st;
@@ -1847,8 +1878,14 @@ export function createPlans(d: Deps) {
 			return "kept";
 		}
 		if (live !== null) return keepForLiveScript(p, live, st.guests.map((g) => g.name));
-		if (!st.run) return interrupted("the job died before its script recorded itself: nothing proves it stopped, so it is not resumed");
-		if (p.stop && !st.steps.some((s) => PAST_POWER_ACTION.has(s))) return interrupted("stopped by the owner before it resumed");
+		if (!st.run) {
+			// Final review m10: the writer puts the run line right after `recorded`, so a file that stops at recorded is a job
+			// that died in that instant (nothing down, the autopilot maybe off). Any later step without a run line is not
+			// the writer's order: guests may be down, so the owner is told at emergency priority.
+			if (st.last === "recorded") brokerPush(p, 0, pushSpec(p.verb)?.title ?? MAINT_PUSH_TITLE, EARLY_DEATH_TEXT);
+			else brokerPush(p, 2, pushSpec(p.verb)?.title ?? MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT);
+			return interrupted("the job died before its script recorded itself: nothing proves it stopped, so it is not resumed");
+		}
 		const decision = resumeDecision(p.verb, st);
 		if (decision === "none") return interrupted();
 		if (decision === "look") { brokerPush(p, 2, FW_PUSH_TITLE, FW_RESUME_LOOK_TEXT); return interrupted(); }
@@ -1896,7 +1933,9 @@ export function createPlans(d: Deps) {
 	/** The process a Stop must signal: (a) while the job's wrapper lives (same pid and start time), its child running
 	 *  host-maintenance.sh, found by parent pid (the wrapper's own command line names the script too, so only ppid counts);
 	 *  this works from the job's first instant, before any state file exists; (b) otherwise the state file's run pid when
-	 *  that process is alive with the recorded start time. null when neither is found. Never the wrapper itself: a signal
+	 *  that process is alive with the recorded start time. null when neither is found. Final review I1: both the wrapper
+	 *  (a) and the run pid (b) must be PROVEN (pidProven: ps answered with the recorded start); a ps that cannot answer, or
+	 *  a wrapper whose start was not recorded, gives null, and settle() tries again at the next poll. Never the wrapper itself: a signal
 	 *  to the wrapper would end it without an exit file while the script ran on. (M11: in the instant between the child's
 	 *  fork and its exec, the child's command line is still the wrapper's, which names the script too; a Stop then ends
 	 *  that subshell before the script starts, the job exits non-zero and the plan settles failed with nothing changed.) */
@@ -1910,10 +1949,10 @@ export function createPlans(d: Deps) {
 			const rs = readCycleState(d.stateDir, p.id);
 			const run = rs.ok ? rs.st.run : null;
 			if (!run || !j || !(lstartMs(run.start) >= lstartMs(j.pidStart))) return null;
-			return pidIs(run.pid, run.start) ? run.pid : null;
+			return pidProven(run.pid, run.start) ? run.pid : null;
 		}
-		if (j && pidIs(j.pid, j.pidStart)) {
-			const r = spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
+		if (j && pidProven(j.pid, j.pidStart)) {
+			const r = spawnSync(PS, ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
 			if (r.status === 0) {
 				for (const line of String(r.stdout ?? "").split("\n")) {
 					const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
@@ -1922,7 +1961,7 @@ export function createPlans(d: Deps) {
 			}
 		}
 		const rs = readCycleState(d.stateDir, p.id);
-		if (rs.ok && rs.st.run && pidIs(rs.st.run.pid, rs.st.run.start)) return rs.st.run.pid;
+		if (rs.ok && rs.st.run && pidProven(rs.st.run.pid, rs.st.run.start)) return rs.st.run.pid;
 		return null;
 	}
 	/** Fixed text on a Stop that can never be sent (N2): shown in the plan's stop record. */
@@ -1946,7 +1985,8 @@ export function createPlans(d: Deps) {
 			return false;
 		}
 		try { process.kill(pid, "SIGUSR1"); }
-		catch (e: any) { note(`plan ${p.id}: Stop could not signal pid ${pid}: ${clip(e)}`); return false; }
+		// Final review m8 (T10 M2): said once per plan and pid, not at every poll while the signal keeps failing.
+		catch (e: any) { noteOnce(`stop-fail:${p.id}:${pid}`, `plan ${p.id}: Stop could not signal pid ${pid}: ${clip(e)}`); return false; }
 		p.stop.pid = pid;
 		delete p.stop.unsent;
 		stopRequests.set(p.id, p.stop);
@@ -1957,7 +1997,7 @@ export function createPlans(d: Deps) {
 	 *  No passkey: it only asks the job to end at its next safe point (the script decides what that means at each step).
 	 *  409 for any other verb and any status but executing or resuming. The Stop is recorded first and saved, then SIGUSR1
 	 *  goes to the script (stopTarget); when no script is found it stays recorded and settle() tries again while the job
-	 *  runs. A plan whose job is dead is not resumed after it while the cycle has not passed its power action (M1). A second
+	 *  runs. A plan whose job dies is still resumed (final review I2), and the Stop is re-sent to the resumed script. A second
 	 *  call never signals again (stop.pid is set). Returns the plan's view. */
 	function stop(id: string, by: unknown): ReturnType<typeof view> {
 		const p = load(id);
@@ -1976,27 +2016,31 @@ export function createPlans(d: Deps) {
 
 	/** At the end of each poll: propose the "start guests" card (host_guests_up, key console-guests-up-<id>[-n], so the
 	 *  console runs it once approved) for a host_maintenance cycle that ended with its guests held down. Which cycles: final
-	 *  plan, finished within 7 days, readable maintenance state, guestsUpEligible, and the guests held: the last final line's
+	 *  plan (however long ago it ended: final review I6, controller's ruling; a host off for a week or more for a part on
+	 *  order must still get the card the Stop push promised once it is back), readable maintenance state, guestsUpEligible, and the guests held: the last final line's
 	 *  guests_held when the job wrote one; when it wrote none (the broker ended the plan interrupted, Task 5's M6), any cycle
 	 *  that reached guests_down; never while a run line names a live script. Firmware cycles never. The proposal goes
 	 *  through create(), so its gate (lock, A1/A2, host reachable) applies: a refusal is quiet and retried at the next
-	 *  poll. A card that expires unapproved is proposed again (suffix -2 … -7), at most once per 24 h; a denied card is the
-	 *  owner's answer and is not. Never throws. */
-	const GUESTS_UP_WINDOW_MS = 7 * 86400_000, GUESTS_UP_EVERY_MS = 86400_000, GUESTS_UP_MAX = 7;
+	 *  poll. A card that expires unapproved, or that ran and failed or was interrupted (final review m4), is proposed again
+	 *  (suffix -2 … -7), at most once per 24 h; a denied card is the owner's answer and is not. Never throws. */
+	// No end date (final review I6): the cards stop when the guests are no longer held (guestsUpEligible: the state reaches
+	// done once a start-guests job has run), when the owner denies one, or after GUESTS_UP_MAX cards 24 h apart.
+	const GUESTS_UP_EVERY_MS = 86400_000, GUESTS_UP_MAX = 7;
 	async function proposeHeldGuests(): Promise<void> {
 		let cycles: Plan[];
 		try { cycles = all().filter((x) => x.verb === "host_maintenance" && ["done", "failed", "interrupted"].includes(x.status)); } catch { return; }
 		for (const c of cycles) {
 			try {
-				const fin = Date.parse(c.job?.finished ?? "");
-				if (!(fin > Date.now() - GUESTS_UP_WINDOW_MS)) continue;
 				const base = `console-guests-up-${c.id}`;
 				let n = 1; // the card number this proposal would be
 				if (c.guests_up_plan) {
 					let prev: Plan;
 					try { prev = load(c.guests_up_plan); }
 					catch { noteOnce(`gu-missing:${c.id}`, `plan ${c.id}: its start-guests card ${c.guests_up_plan} cannot be read; no new card is proposed for this cycle`); continue; }
-					if (prev.status !== "expired") continue;
+					// Final review m4: a card that ran and failed (host still off, addresses, Arc) or was interrupted (the Mac
+					// died under it) is proposed again too, as an expired one is, while the cycle's guests stay held; a denied
+					// card is the owner's answer, and a pending, approved or executing one is still in hand.
+					if (!["expired", "failed", "interrupted"].includes(prev.status)) continue;
 					if (!(Date.now() - Date.parse(c.guests_up_at ?? "") >= GUESTS_UP_EVERY_MS)) continue;
 					const m = new RegExp(`^${base}(?:-(\\d+))?$`).exec(prev.key);
 					n = (m?.[1] ? Number(m[1]) : 1) + 1;
