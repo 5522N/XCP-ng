@@ -4,8 +4,8 @@
 # or powered off, the host back, the guests back, the checks. Built on the shared library lib/host-cycle.zsh.
 #
 # Usage: host-maintenance.sh <reboot|poweroff> <plan id>
-#        host-maintenance.sh resume <plan id>                      (Task 3: parsed here, answers "not implemented yet")
-#        host-maintenance.sh guests-up <cycle plan id> <plan id>   (Task 3: parsed here, answers "not implemented yet")
+#        host-maintenance.sh resume <plan id>                      (the broker, after the job died: see "Resume" below)
+#        host-maintenance.sh guests-up <cycle plan id> <plan id>   (the owner's 'start guests' plan: see "guests-up")
 #   Run by the broker as the job of an approved host_maintenance plan (owner's Touch ID only). The broker holds the
 #   operation lock with kind "maintenance" for the job's whole life (the hardware monitor then refuses to act and does
 #   not count the host's silence) and releases it when this script exits: this script never takes a lock itself.
@@ -52,21 +52,61 @@
 #
 # Stop (SIGUSR1 from the broker's Stop; controller ruling: TERM is the Mac's shutdown, see below; noted by the trap,
 # acted on at the next safe point, by phase):
-#   before   (until the power action is sent): stop_req; guests already shut are started again, the autopilot is
-#            restored, final "stopped"; no push if no guest had gone down, else "maintenance stopped before the host
-#            went down: guests restarted" (plan ruling 3);
-#   off_wait (power-off sent until the iLO reads On): stop_off; the wait ends at once, final "stopped" with
-#            guests_held true, the autopilot stays off, push "maintenance stopped: host is off, guests are down; power on
-#            and approve 'start guests' when ready";
+#   before   (until the power action is sent; for a power-off that includes the library's LAST running-VM check: the
+#            hook cycle_pre_power looks at stop_req after it and only then moves to off_wait): stop_req; guests already
+#            shut are started again, the autopilot is restored, final "stopped"; no push if no guest had gone down, else
+#            "maintenance stopped before the host went down: guests restarted" (plan ruling 3);
+#   off_wait (power-off sent until the iLO reads On): stop_off; the wait ends at its next check (within about 5 s), final
+#            "stopped" with guests_held true, the autopilot stays off, push "maintenance stopped: host is off, guests are
+#            down; power on and approve 'start guests' when ready". A Stop that lands during the iLO read that returns On
+#            finishes the cycle instead ("stop requested after the host came back: finishing the cycle"; ruling 6);
 #   finishing (a reboot sent, or the iLO read On, and everything after): stop_late; says "stop requested after the host
 #            went down: finishing the cycle" and changes nothing (plan ruling 6).
+#   A resumed run honours a Stop exactly as a first run does, by the phase of the step it resumes from (the broker sends
+#   a pending Stop as one USR1 once the resumed run's own run line is in the file; the phase is set before that line).
 # TERM, HUP or INT (the Mac shutting down, the broker gone): the job exits at once with status 143 and the last line
 #   "MAINT_FAILED <mode> aborted: terminated; the cycle stays resumable"; it writes no final state line, brings no guest
 #   back, leaves the autopilot as it is and pushes nothing, so the broker resumes the cycle from the state file (whose
-#   run line is written right after the recorded line, before any guest or host action).
+#   run line is written right after the recorded line, before any guest or host action). A TERM during the back-out
+#   that follows an unexpected exit is only noted: the back-out finishes and the usual "aborted" last line is printed
+#   (zsh does not let a trap's exit end the EXIT handler; stub case S8).
+#
+# Resume (host-maintenance.sh resume <plan id>; the broker, after the job's process died, e.g. the Mac restarted): the
+#   lock as above (holder broker-plan:<plan id>); the plan's state file must exist, read cleanly, be a maintenance cycle
+#   and not be final; otherwise MAINT_FAILED <mode> state (<mode> from the file, "resume" when it cannot be read) with no
+#   host, guest or autopilot call and the file untouched. Then this run's own run line (before anything acts), and by
+#   the last step (whatever step a TERM left it at):
+#     recorded, guests_down: never a power action. Wait (T_DOM0_BACK) for dom0 to answer with a boot id. None: nothing
+#       is started, final failed with guests_held true, PUSH! "maintenance FAILED: resumed", "MAINT_FAILED <mode>
+#       resumed: dom0 did not answer; guests not started" (probably a power-off that landed before its marker). The
+#       OLD boot id: xe host-enable, every recorded guest that is halted started (XO first, the gateway, the rest), the
+#       autopilot restored, push "maintenance stopped before the host went down: guests restarted", MAINT_FAILED <mode>
+#       resumed (or "stopped" when a Stop came meanwhile). A NEW boot id (the power action did land, the host came back,
+#       and nothing checked it): the cycle goes on as from host_back (XO, host-health with the power-off hold, the
+#       guests, the checks) instead of starting guests on an unchecked host;
+#     host_rebooting: wait again (a fresh T_DOM0_BACK) for a new boot id, then as host_back;
+#     host_off: the power-off wait, reminders timed from the file's host_off time (overdue slots are skipped), then as
+#       host_back with HOST_HEALTH_OFF_S from that time;
+#     host_back: XO, host-health (after a power-off a failure holds the guests), the guests, the checks;
+#     guests_up: the guests again (a running guest is not started again), the checks;
+#     checks_ok: the autopilot, then done.
+#   Steps already in the file are not written again (no second host_rebooting, host_back or guests_up, no second "host
+#   rebooting" push). The autopilot is restored from the recorded prior state only at an ending with guests_held false,
+#   only if it reads off now AND its switch file (AP_FILE) was not changed after the recorded line was written (the
+#   first run switched it off BEFORE that line): a later change is the owner's, left as it is and said in one line.
+#
+# guests-up (host-maintenance.sh guests-up <cycle plan id> <plan id>; the owner's 'start guests' plan, host_guests_up):
+#   the lock for <plan id>; the CYCLE's state file readable and its last step not done (else state); dom0 answering with
+#   a boot id (else host-off); both refusals touch nothing. Then a run line and the steps go to the CYCLE's state file:
+#   the recorded guests started (cycle_guests_up: XO first if halted, the gateway, the rest; a running guest is not
+#   started again), addresses and Azure Arc checked (no host-health), guests_up, checks_ok, done (or failed), the
+#   autopilot switched on when the recorded prior state was on. Pushes "maintenance done: all guests up" or PUSH!
+#   "maintenance FAILED: <code>". Last line MAINT_OK guests-up / MAINT_FAILED guests-up <code>: … . No Stop handling
+#   (the broker refuses a Stop of this verb); a TERM exits 143 with no final state line.
 #
 # Final-line codes: args lock site xo guests-state prepare autopilot guest-halt running-vm stopped reboot dom0-timeout
-#   not-off health addresses arc state resumed host-off aborted (resumed and host-off belong to Task 3's resume). Several
+#   not-off health addresses arc state resumed host-off aborted (resumed: a resume that backed out or could not reach
+#   dom0; host-off: guests-up with dom0 not answering). Several
 #   check failures are named by the first one with a "+" (as firmware-apply.sh). After a power-off, a health or XO
 #   failure ends MAINT_FAILED poweroff health|xo with the guests HELD (final state held_unhealthy).
 #
@@ -85,10 +125,11 @@
 #   "autopilot left off": it would start the held keep-running guests; the owner's 'start guests' plan
 #   (host_guests_up) restores it from the recorded prior state.
 #
-# For Task 3 (resume, guests-up): globals mode plan_id CYCLE_STATE cyc_phase (before | off_wait | finishing) stop_req
-#   stop_off stop_late g_down (1 = guests are down and not brought back) reached_down (1 = guests_down written); functions
-#   maint_finish, maint_back <host-off epoch or "">, maint_poweroff_wait, maint_reboot_wait (the boot id only: XO is
-#   maint_back's first step, so a resume from host_back also checks XO), maint_step, maint_remind_init.
+# Structure: the wait and back functions (maint_reboot_wait, maint_poweroff_wait, maint_back, maint_up_checks) and the
+#   resume and guests-up flows (maint_resume, maint_guests_up) are defined before the argument parsing; the first run
+#   (reboot, poweroff) is the top-level code after it. Globals: mode plan_id kind (first | resume | guests-up) cycle_id
+#   CYCLE_STATE cyc_phase (before | off_wait | finishing) stop_req stop_off stop_late g_down (1 = guests are down and
+#   not brought back) reached_down (1 = guests_down written, or a resume or guests-up acted on guests).
 #
 # Time limits (a hung job would hold a maintenance lock that silences the hardware monitor): every external call is
 # bounded (lim() ends the whole process group; ssh ConnectTimeout/ServerAlive), every wait loop by SECONDS, except the
@@ -126,6 +167,12 @@ st_final=0              # a final state line was written: nothing may be appende
 g_down=0                # 1 = guests are down and this job has not brought them back (= guests_held at the end)
 reached_down=0          # 1 = the guests_down step was written (a CHANGES.md row at the end)
 rem_next=0 rem_sent=0   # the next reminder slot (epoch) and the reminders sent or skipped so far
+kind=first              # first (reboot | poweroff) | resume | guests-up
+cycle_id=""             # guests-up: the cycle plan whose state file is read and appended to
+resumed=0               # 1 = this run resumes a cycle (the autopilot gate of resume_ap_gate applies)
+rec_epoch=""            # resume: the recorded line's time (seconds since 1970 UTC), for the autopilot gate
+in_exit=0               # on_exit has begun (a TERM in its back-out still prints a last line)
+fin_push=""             # a failed ending's push text instead of "maintenance FAILED: <code>" (the resume back-out)
 DRY=0; [[ ${HOSTMAINT_DRYRUN:-} == 1 ]] && DRY=1   # only the exact value 1 means a dry run
 # A printable copy of the first argument for every final line (the real one is matched against fixed words).
 mode_safe=${${${1-}//[^a-z-]/?}[1,12]}
@@ -135,9 +182,20 @@ mode_safe=${${${1-}//[^a-z-]/?}[1,12]}
 # marker. Defined BEFORE sourcing so the library keeps it (it defines a no-op only when none exists).
 cycle_on_gone() {
   [[ $mode == reboot ]] || return 0
+  # A resume from host_rebooting already has the marker (and its push and LOG line): never twice.
+  (( resumed )) && [[ $cs_last == host_rebooting ]] && return 0
   maint_step host_rebooting || say "WARNING the host_rebooting step could not be written (the cycle goes on)"
   push "host rebooting"
   maint_log "HOST REBOOTING" "dom0 went down after host-reboot; waiting for a new boot id"
+  return 0
+}
+# The library's pre-power hook (cycle_host_poweroff, after its LAST running-VM check, just before host-shutdown is
+# sent; Task 2 review m1): the phase stays "before" through that check, so a Stop during it sets stop_req and the
+# shutdown is not sent (status 1: the library returns 2, the caller backs out). Otherwise the phase becomes off_wait
+# here, at the last moment, and a Stop from now on ends the power-off wait instead.
+cycle_pre_power() {
+  (( stop_req )) && return 1
+  cyc_phase=off_wait
   return 0
 }
 
@@ -193,18 +251,21 @@ maint_finish() {
   # it never starts the held keep-running guests; host_guests_up restores it from the recorded prior state. A stopped
   # ending whose guests were started again (the back-out) restores it, as the spec's Stop list says.
   (( held )) && keep=1
+  local sfx=""
   if (( keep )); then
     [[ $ap_prior == on ]] && say "autopilot left off: guests are held down (the owner's 'start guests' plan switches it back on)"
     ap_changed=0
   else
+    (( resumed )) && resume_ap_gate
     cycle_autopilot_restore
   fi
   if [[ $st == ok ]] && (( ap_restore_failed )); then st=failed fstate=failed code=autopilot detail="the cycle finished, but the autopilot could not be switched back on"; fi
-  # The last line says so whenever the autopilot stays off for held guests (the push texts are fixed).
-  (( keep )) && [[ $ap_prior == on ]] && detail+="; autopilot left off"
+  # The last line says so whenever the autopilot stays off for held guests (the push texts are fixed). The suffix is
+  # kept whole: the detail is cut to make room for it (Task 2 review m7).
+  (( keep )) && [[ $ap_prior == on ]] && sfx="; autopilot left off"
   maint_step $fstate guests_held=$held || say "WARNING the final state line could not be written"
   st_final=1
-  detail=${detail//[[:cntrl:]]/ }
+  detail="${${detail//[[:cntrl:]]/ }[1,$(( 400 - ${#sfx} ))]}$sfx"
   case $st in
     ok)
       maint_log OK "${detail:-all guests back, checks passed}"
@@ -225,7 +286,8 @@ maint_finish() {
     *)
       maint_log FAILED "$code: $detail"
       maint_changes "FAILED $code: $detail"
-      push -e "maintenance FAILED: $code" ;;
+      # A resume that backed out sends the back-out's own text only (plan ruling 3), never the generic FAILED push.
+      if [[ -n $fin_push ]]; then push "$fin_push"; else push -e "maintenance FAILED: $code"; fi ;;
   esac
   final_done=1
   print -r -- "MAINT_FAILED $mode $code: ${detail[1,400]}"
@@ -233,8 +295,32 @@ maint_finish() {
 }
 
 # back_out: start every guest this job shut down (the library's cycle_bring_back) while the host is still up. stop_req
-# is cleared first, so XO gets its full wait (xo_wait gives up at once on a stop).
+# is cleared first, so XO gets its full wait (xo_wait gives up at once on a stop). A Stop DURING the back-out sets it
+# again and cuts XO's wait short; the guests are still started from dom0 (Task 2 review m8: accepted).
 back_out() { stop_req=0; cycle_bring_back; g_down=0; }
+
+# resume_ap_gate: on a resume, ap_changed comes from the file (prior state on, cycle not done), not from this run. The
+# autopilot is switched on again only if it reads off now AND its switch file was not modified after the recorded line
+# was written (the first run switched it off BEFORE writing that line, so a later modification is someone else's: the
+# owner by hand, or the hardware monitor). Otherwise ap_changed=0 and one line says why. Never fails.
+resume_ap_gate() {
+  (( ap_changed )) || return 0
+  local now mt
+  now=$(ap_read)
+  case $now in
+    on) ap_changed=0; say "autopilot already on: left as it is" ;;
+    off)
+      mt=$(/usr/bin/stat -f %m $AP_FILE 2>/dev/null)
+      if [[ $mt == <-> && $rec_epoch == <-> ]] && (( mt <= rec_epoch )); then
+        :   # unchanged since the cycle switched it off: cycle_autopilot_restore switches it back on
+      elif [[ $mt == <-> && $rec_epoch == <-> ]]; then
+        ap_changed=0; say "autopilot left off: its switch was changed after the cycle was recorded (taken as the owner's choice)"
+      else
+        ap_changed=0; say "autopilot left off: the time of its switch or of the cycle's record could not be read"
+      fi ;;
+    *) ap_changed=0; say "autopilot left as it is: its switch could not be read" ;;
+  esac
+}
 
 # The EXIT trap (top level, per the zsh rule): an exit that did not go through maint_finish. Before the power action
 # the guests come back and the autopilot is restored; after it, guests left down are recorded as held (and the
@@ -242,6 +328,7 @@ back_out() { stop_req=0; cycle_bring_back; g_down=0; }
 on_exit() {
   local rc=$?
   (( final_done )) && return
+  in_exit=1
   # This exit may come from inside a function whose output is redirected (a TERM during dom0 … >/dev/null): the
   # ending's lines go to the job's real stdout.
   exec 1>&${job_out:-1} 2>&1
@@ -256,8 +343,13 @@ on_exit() {
       exit 143
     fi
     # Terminated from outside: the state file (with its run line, whose pid is now gone) stays as it is, so the broker
-    # can prove this run dead and resume the cycle from its last step.
-    print -r -- "MAINT_FAILED ${mode:-$mode_safe} aborted: terminated; the cycle stays resumable"
+    # can prove this run dead and resume the cycle from its last step. A guests-up run is not resumed: the owner
+    # approves 'start guests' again (it starts only what is not running).
+    if [[ $kind == guests-up ]]; then
+      print -r -- "MAINT_FAILED guests-up aborted: terminated; no final state line written (approve 'start guests' again)"
+    else
+      print -r -- "MAINT_FAILED ${mode:-$mode_safe} aborted: terminated; the cycle stays resumable"
+    fi
     exit 143
   fi
   local gnote=""
@@ -280,7 +372,9 @@ maint_trap() {
   (( final_done )) && return 0
   case $cyc_phase in
     before)   stop_req=1; say "stop requested ($1): stopping at the next safe point (guests already down are started again)" >&$job_out ;;
-    off_wait) stop_off=1; say "stop requested ($1) while the host is off: ending the wait now; the guests stay down" >&$job_out ;;
+    # Worded neutrally: the read in hand may be the one that returns On, and then the cycle finishes (Task 2 review m2);
+    # maint_poweroff_wait says which it is.
+    off_wait) stop_off=1; say "stop requested ($1) during the power-off wait: acted on at the next check" >&$job_out ;;
     *)        stop_late=1; say "stop requested after the host went down: finishing the cycle" >&$job_out ;;
   esac
   return 0
@@ -292,7 +386,18 @@ TRAPUSR1() { maint_trap USR1; return 0; }
 # the cycle exactly as it is for the broker's resume: on_exit then writes no final state line, starts no guest, leaves
 # the autopilot alone and sends no push (only the last line).
 ext_term=0
-maint_ext() { (( final_done || ending )) && return 0; ext_term=1; exit 143; }
+maint_ext() {
+  (( final_done || ending )) && return 0
+  if (( in_exit )); then
+    # Inside on_exit (the back-out after an unexpected exit; Task 2 review m3). Measured with zsh 5.9 (stub case S8):
+    # an "exit" from a trap that runs while the EXIT handler runs does NOT end the handler, which runs on to its own
+    # last line. So the TERM is only noted here: the back-out finishes and maint_finish prints the last line (the
+    # cycle then ends "failed" with its final state line, as an unexpected exit does).
+    say "terminated during the back-out after an unexpected exit: finishing the back-out and the last line first" >&$job_out
+    return 0
+  fi
+  ext_term=1; exit 143
+}
 TRAPTERM() { maint_ext; return 0; }
 TRAPHUP()  { maint_ext; return 0; }
 TRAPINT()  { maint_ext; return 0; }
@@ -350,7 +455,10 @@ maint_poweroff_wait() {
   local p o b warned=0 t_on i
   maint_remind_init
   while :; do
-    (( stop_off )) && maint_finish stopped stopped "stop requested while the host was off: the job ended at once; the host is off and the guests are down (power on, then approve 'start guests')"
+    if (( stop_off )); then
+      say "stop: ending the power-off wait now; the guests stay down"
+      maint_finish stopped stopped "stop requested while the host was off: the job ended at once; the host is off and the guests are down (power on, then approve 'start guests')"
+    fi
     p=$(cycle_ilo_power)
     [[ $p == On ]] && break
     maint_remind
@@ -358,6 +466,8 @@ maint_poweroff_wait() {
     for (( i = 0; i < T_POLL; i += 5 )); do (( stop_off )) && break; sleep 5; done
   done
   cyc_phase=finishing
+  # A Stop that landed during the read that returned On: the host is coming back, so the cycle finishes (ruling 6).
+  (( stop_off )) && { stop_off=0 stop_late=1; say "stop requested after the host came back: finishing the cycle"; }
   say "the iLO reads the power On: waiting for dom0 with a new boot id (no time limit)"
   t_on=$SECONDS
   while :; do
@@ -377,13 +487,12 @@ maint_poweroff_wait() {
   return 0
 }
 
-# maint_back <host-off epoch or "">: from a host whose dom0 is back with a new boot id: XO's API (T_XO); host_back;
-# host-health (after a power-off, HOST_HEALTH_OFF_S = the seconds off, at most 2592000); poweroff: a failure holds the
-# guests down; push "host back: starting guests"; cycle_guests_up; guests_up; the checks; checks_ok; maint_finish ok.
-# Ends the job itself on every path.
+# maint_back <host-off epoch or "">: from a host whose dom0 is back with a new boot id: XO's API (T_XO); host_back (not
+# written again on a resume from host_back); host-health (after a power-off, HOST_HEALTH_OFF_S = the seconds off, at
+# most 2592000); poweroff: a failure holds the guests down; push "host back: starting guests"; then maint_up_checks
+# (the guests, guests_up, the checks, checks_ok, maint_finish ok). Ends the job itself on every path.
 maint_back() {
-  local off_epoch=${1:-} off_s m health_ok=1
-  local -a fails=()
+  local off_epoch=${1:-} off_s health_ok=1
   if ! cycle_wait_xo; then
     # After a power-off XO not answering is a failed health check too: the guests stay held for the owner. After a
     # reboot the guests are started from dom0 as the firmware job does.
@@ -391,7 +500,8 @@ maint_back() {
     back_out
     maint_finish failed xo "$CYCLE_DETAIL; the guests were started from dom0${back_missing:+; not back: $back_missing}"
   fi
-  maint_step host_back || say "WARNING the host_back step could not be written (the cycle goes on)"
+  if (( resumed )) && [[ $cs_last == host_back ]]; then :
+  else maint_step host_back || say "WARNING the host_back step could not be written (the cycle goes on)"; fi
   maint_log "HOST BACK" "dom0 answers with a new boot id and XO's API answers; host-health next"
   say "XO API answering; host-health until all PASS (at most ${T_HEALTH} s)"
   if [[ -n $off_epoch ]]; then
@@ -407,9 +517,20 @@ maint_back() {
     maint_finish held health "host-health.sh did not pass within ${T_HEALTH} s after the power-off; the guests are held down: look at the host, then approve 'start guests'"
   fi
   push "host back: starting guests"
+  maint_up_checks $health_ok "host-health PASS; ${#down_uuids} guests back with addresses; Arc Connected"
+}
+
+# maint_up_checks <health_ok 0|1> <ok detail>: start the recorded guests (cycle_guests_up: a running guest is not started
+# again), the step guests_up (not written again on a resume from guests_up), then addresses and Arc (with a health
+# failure carried in from a reboot), the step checks_ok and maint_finish. Ends the job itself on every path. The caller
+# sends any push before it (the first run's "host back: starting guests").
+maint_up_checks() {
+  local health_ok=$1 okdetail=$2 m
+  local -a fails=()
   cycle_guests_up; m=$?
   g_down=0
-  maint_step guests_up || say "WARNING the guests_up step could not be written (the cycle goes on)"
+  if (( resumed )) && [[ $cs_last == guests_up ]]; then :
+  else maint_step guests_up || say "WARNING the guests_up step could not be written (the cycle goes on)"; fi
   (( health_ok )) || fails+="health: host-health.sh did not pass within ${T_HEALTH} s (the guests were started)"
   (( m & 1 )) && fails+="addresses: not back with an address: $back_missing"
   (( m & 2 )) && fails+="arc: Azure Arc not Connected after ${T_ARC} s on $arc_bad"
@@ -419,8 +540,137 @@ maint_back() {
     maint_finish failed $code "${(j:; :)fails}"
   fi
   maint_step checks_ok || say "WARNING the checks_ok step could not be written"
-  maint_finish ok "" "host-health PASS; ${#down_uuids} guests back with addresses; Arc Connected$( (( stop_late )) && print '; a stop requested after the host went down was not acted on')"
+  maint_finish ok "" "$okdetail$( (( stop_late )) && print '; a stop requested after the host went down was not acted on')"
 }
+
+# state_peek <file>: classify a state file WITHOUT loading it into this shell (a load sets ap_prior, ap_changed,
+# down_uuids and CYCLE_STATE, which a refusal must never act on). Prints "ok <job> <mode> <last> <final 0|1>", or
+# "bad" when cycle-state.py refuses the file. Run in a subshell: nothing it sets survives.
+state_peek() {
+  ( cycle_state_load $1 >/dev/null 2>&1 || { print bad; exit 0; }; print -r -- "ok $cs_job $cs_mode $cs_last $cs_final" )
+}
+
+# rec_epoch_of <file>: the recorded line's time (line 1's "at", UTC) in seconds since 1970; empty when it cannot be read.
+rec_epoch_of() {
+  /usr/bin/python3 -I -c 'import calendar,json,sys,time
+try:
+    with open(sys.argv[1], encoding="utf-8") as h: at = json.loads(h.readline())["at"]
+    print(calendar.timegm(time.strptime(at, "%Y-%m-%dT%H:%M:%SZ")))
+except Exception:
+    pass' $1 2>/dev/null
+}
+
+# maint_resume: "resume <plan id>" (see the header's "Resume"). Ends the job itself on every path.
+maint_resume() {
+  local f=$HOME/.local/share/vmh000-xcpng/maintenance/$plan_id.json pk
+  local -a w
+  # Refusals first, from a subshell's look at the file: nothing is loaded here until the cycle is known to go on, so a
+  # refusal calls no host, guest or autopilot and appends nothing.
+  [[ -e $f || -L $f ]] || maint_finish failed state "no state file for this plan: nothing to resume; nothing was changed"
+  pk=$(state_peek $f); w=(${=pk})
+  [[ $w[1] == ok && ${#w} == 5 ]] || maint_finish failed state "the state file cannot be read (cut or damaged): not continuing blind; nothing was changed"
+  [[ $w[3] == (reboot|poweroff) ]] && mode=$w[3]
+  [[ $w[2] == maintenance ]] || maint_finish failed state "the state file is not a host maintenance cycle's ($w[2]): not resumed here; nothing was changed"
+  [[ $w[5] == 1 ]] && maint_finish failed state "the cycle already ended ($w[4]); nothing to resume"
+  [[ $w[4] == (recorded|guests_down|host_rebooting|host_off|host_back|guests_up|checks_ok) ]] ||
+    maint_finish failed state "the last step ($w[4]) is not one a host maintenance cycle resumes from; nothing was changed"
+  # From here the cycle goes on. recorded_ok and resumed BEFORE the load: a TERM from now on leaves the file resumable
+  # (never on_exit's "nothing to resume" branch, which would switch the autopilot on with guests down).
+  recorded_ok=1 resumed=1
+  cycle_state_load $f || { CYCLE_STATE=""; ap_changed=0; down_uuids=(); maint_finish failed state "the state file could not be loaded a second time; nothing was changed"; }
+  mode=$cs_mode
+  rec_epoch=$(rec_epoch_of $f)
+  # Guests may be down at every resumable step (recorded: a TERM can land half-way through the shutdowns); the phase is
+  # set from the step BEFORE the run line is written, because the broker sends a pending Stop once that line is there.
+  g_down=1
+  [[ $cs_reached_down == 1 ]] && reached_down=1
+  case $cs_last in
+    recorded|guests_down) cyc_phase=before; rebooting=1 ;;   # rebooting: no back-out in on_exit until dom0 is proven up
+    host_off)             cyc_phase=off_wait ;;
+    *)                    cyc_phase=finishing ;;
+  esac
+  cycle_state_run || { CYCLE_STATE=""; ap_changed=0; maint_finish failed state "this run's line could not be written to the state file; the cycle was left as it was"; }
+  maint_log RESUMED "the job was resumed from the step $cs_last (its earlier run is gone)"
+  say "resuming the $mode cycle of plan $plan_id from the step $cs_last"
+  # A Stop already noted under another phase's flag (none expected: the phase was set before the run line) is folded
+  # into the flag this phase reads.
+  if (( stop_req || stop_off || stop_late )); then
+    case $cyc_phase in before) stop_req=1 ;; off_wait) stop_off=1 ;; *) stop_late=1 ;; esac
+  fi
+  case $cs_last in
+    recorded|guests_down) maint_resume_backout ;;
+    host_rebooting)
+      maint_reboot_wait
+      maint_back "" ;;
+    host_off)
+      maint_poweroff_wait
+      maint_back $cs_host_off_epoch ;;
+    host_back)
+      rebooting=0
+      maint_back $( [[ $mode == poweroff ]] && print -r -- "$cs_host_off_epoch" ) ;;
+    guests_up)
+      rebooting=0
+      maint_up_checks 1 "resumed after the guests were started; ${#down_uuids} guests back with addresses; Arc Connected" ;;
+    checks_ok)
+      rebooting=0 g_down=0
+      maint_finish ok "" "resumed after the checks had passed" ;;
+  esac
+  maint_finish failed aborted "the resume returned without a result"
+}
+
+# maint_resume_backout: the cycle died before its power action was proven (last step recorded or guests_down). Never a
+# power action. dom0 must answer first (T_DOM0_BACK): with no answer nothing is started and the guests stay held. With
+# the OLD boot id the host never went down: back out. With a NEW boot id the power action did land and the host came
+# back unchecked: the cycle goes on as from host_back (deviation from the brief, see the header).
+maint_resume_backout() {
+  local o b t0=$SECONDS
+  say "the cycle stopped before its power action was proven: waiting for dom0 (at most ${T_DOM0_BACK} s), then the guests come back"
+  while :; do
+    o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID ')
+    b=${o#BOOTID }
+    [[ $b =~ '^[0-9a-f-]{36}$' ]] && break
+    (( SECONDS - t0 >= T_DOM0_BACK )) && maint_finish failed resumed "dom0 did not answer; guests not started"
+    sleep 15
+  done
+  if [[ $b != $boot0 ]]; then
+    say "dom0 answers with a NEW boot id: the host went down and came back without being checked; going on as after host_back"
+    cyc_phase=finishing rebooting=0
+    (( stop_req )) && { stop_late=1; say "stop requested after the host went down: finishing the cycle"; }
+    maint_back $( [[ $mode == poweroff ]] && print -r -- "${cs_host_off_epoch:-$rec_epoch}" )
+  fi
+  rebooting=0
+  dom0 $T_CALL 'h=$(xe host-list --minimal) && xe host-enable uuid=$h' >/dev/null 2>&1 || say "WARNING xe host-enable failed"
+  down_uuids=($run_uuids)
+  reached_down=1
+  local stopped=$stop_req
+  back_out
+  (( stopped || stop_req )) && maint_finish stopped stopped "stop requested while the resumed job backed out; the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}"
+  fin_push="maintenance stopped before the host went down: guests restarted"
+  maint_finish failed resumed "the job was interrupted before the host went down; the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}"
+}
+
+# maint_guests_up: "guests-up <cycle plan id> <plan id>" (see the header's "guests-up"). Ends the job itself on every path.
+maint_guests_up() {
+  local f=$HOME/.local/share/vmh000-xcpng/maintenance/$cycle_id.json pk o b
+  local -a w
+  [[ -e $f || -L $f ]] || maint_finish failed state "no state file for the cycle $cycle_id: nothing to start"
+  pk=$(state_peek $f); w=(${=pk})
+  [[ $w[1] == ok && ${#w} == 5 ]] || maint_finish failed state "the cycle's state file cannot be read (cut or damaged): nothing was started"
+  [[ $w[4] == done ]] && maint_finish failed state "the cycle already ended done (its guests are up): nothing to start"
+  o=$(fwd $T_CALL bootid 2>/dev/null | grep -m1 '^BOOTID ')
+  b=${o#BOOTID }
+  [[ $b =~ '^[0-9a-f-]{36}$' ]] || maint_finish failed host-off "dom0 does not answer: the host is off or not back yet; power it on, then approve 'start guests' again; nothing was started"
+  recorded_ok=1
+  cycle_state_load $f || { CYCLE_STATE=""; ap_changed=0; down_uuids=(); maint_finish failed state "the cycle's state file could not be loaded a second time; nothing was started"; }
+  # The autopilot comes back from the recorded prior state (it was left off while the guests were held).
+  ap_changed=0; [[ $ap_prior == on ]] && ap_changed=1
+  cyc_phase=finishing rebooting=0 g_down=1 reached_down=1
+  cycle_state_run || say "WARNING this run's line could not be written to the cycle's state file (going on)"
+  maint_log STARTED "start guests of the cycle $cycle_id (its last step $cs_last): ${#run_uuids} recorded guests, a running one is not started again"
+  say "starting the recorded guests of the cycle $cycle_id (last step $cs_last)"
+  maint_up_checks 1 "${#down_uuids} recorded guests running with addresses; Arc Connected"
+}
+
 
 # ================= 1. HOSTMAINT_DRYRUN, the arguments =================
 (( hc_missing )) && refuse args "lib/host-cycle.zsh is missing or did not load"
@@ -432,16 +682,40 @@ case ${1-} in
     mode=$1 plan_id=$2 ;;
   resume)
     (( $# == 2 )) && [[ $2 =~ $PLAN_RE ]] || refuse args "usage: host-maintenance.sh resume <plan id>"
-    refuse args "not implemented yet" ;;
+    # mode stays "resume" until the state file names the cycle's own mode (reboot or poweroff)
+    kind=resume mode=resume plan_id=$2 ;;
   guests-up)
     (( $# == 3 )) && [[ $2 =~ $PLAN_RE && $3 =~ $PLAN_RE ]] || refuse args "usage: host-maintenance.sh guests-up <cycle plan id> <plan id>"
-    refuse args "not implemented yet" ;;
+    [[ $2 != $3 ]] || refuse args "the cycle plan id and this plan's id must differ"
+    kind=guests-up mode=guests-up cycle_id=$2 plan_id=$3 ;;
   *) refuse args "unknown mode (want reboot, poweroff, resume or guests-up)" ;;
 esac
 # What the library's autopilot calls say: the actor named in the autopilot's records, and "switched off for the <what>".
 CYCLE_ACTOR="host-maintenance.sh (broker job, $plan_id)" CYCLE_WHAT="host maintenance"
 
 # ================= the dry run =================
+if (( DRY )) && [[ $kind == resume ]]; then
+  say "DRY host maintenance resume for plan $plan_id: nothing below is done, nothing is read"
+  say "DRY would check the operation lock: the broker's, kind maintenance, holder broker-plan:$plan_id, held by this job's parent"
+  say "DRY would read the plan's state file and refuse a missing, unreadable or final one; then write this run's line"
+  say "DRY would go on from the last step: recorded or guests_down: wait for dom0 (${T_DOM0_BACK} s), never a power action; the old boot id: start the halted guests again and fail 'resumed'; no answer: start nothing"
+  say "DRY would, from host_rebooting, wait for a new dom0 boot id (${T_DOM0_BACK} s); from host_off, wait for the iLO to read On (reminders from the recorded power-off time, overdue ones skipped)"
+  say "DRY would then wait for XO's API (${T_XO} s) and host-health.sh (${T_HEALTH} s; after a power-off a failure holds the guests), start the guests and check addresses (${T_ADDR} s) and Azure Arc (${T_ARC} s)"
+  say "DRY would switch the autopilot back on only if it reads off and its switch was not changed since the cycle was recorded"
+  final_done=1
+  print -r -- "MAINT_DRYRUN resume nothing changed"
+  exit 0
+fi
+if (( DRY )) && [[ $kind == guests-up ]]; then
+  say "DRY start guests of cycle $cycle_id for plan $plan_id: nothing below is done, nothing is read"
+  say "DRY would check the operation lock: the broker's, kind maintenance, holder broker-plan:$plan_id, held by this job's parent"
+  say "DRY would read the cycle's state file (refused if unreadable or done) and ask dom0 for its boot id (refused if it does not answer)"
+  say "DRY would start the recorded guests (XO first if halted, then the agent gateway, then the rest; a running one is not started again), wait for their addresses (${T_ADDR} s) and check Azure Arc (${T_ARC} s); no host-health"
+  say "DRY would switch the autopilot back on if it was on before the cycle, and append guests_up, checks_ok, done to the cycle's state file"
+  final_done=1
+  print -r -- "MAINT_DRYRUN guests-up nothing changed"
+  exit 0
+fi
 if (( DRY )); then
   say "DRY host maintenance $mode for plan $plan_id: nothing below is done, nothing is read"
   say "DRY would check the operation lock: the broker's, kind maintenance, holder broker-plan:$plan_id, held by this job's parent"
@@ -491,6 +765,9 @@ done
 
 # ================= 2. site.conf; an existing state file =================
 source $here/site.sh >/dev/null 2>&1 || maint_finish failed site "site.conf could not be read (scripts/site.sh); nothing was changed"
+# Resume and guests-up have their own flows (defined above); each ends the job itself.
+[[ $kind == resume ]] && maint_resume
+[[ $kind == guests-up ]] && maint_guests_up
 (( stop_req )) && maint_finish stopped stopped "stop requested before anything changed; nothing was changed"
 # R-b: a state file for this plan means a run already began (and may have ended): a fresh run must neither repeat the
 # cycle nor append to that file. It is read in a SUBSHELL only to word the refusal: a load in this shell would set
@@ -539,8 +816,8 @@ maint_log "GUESTS DOWN" "${#down_uuids} guests halted cleanly (XO VM last); dom0
 
 # ================= 6. the power action =================
 if [[ $mode == reboot ]]; then
-  # The phase changes FIRST, then the last before-check: a TERM from here on means "finish the cycle" (stop_late), and a
-  # stop_req left from before still backs out (the reboot is not sent).
+  # The phase changes FIRST, then the last before-check: a Stop (USR1) from here on means "finish the cycle"
+  # (stop_late), and a stop_req left from before still backs out (the reboot is not sent).
   cyc_phase=finishing
   if (( stop_req )); then
     cyc_phase=before; back_out
@@ -550,9 +827,10 @@ if [[ $mode == reboot ]]; then
   maint_reboot_wait
   maint_back ""
 else
-  cyc_phase=off_wait
+  # The phase stays "before" through the library's last running-VM check: cycle_pre_power (above) moves it to off_wait
+  # only once it has seen no Stop, just before host-shutdown is sent (Task 2 review m1).
   if (( stop_req )); then
-    cyc_phase=before; back_out
+    back_out
     maint_finish stopped stopped "stop requested before the host went down; the guests were started again${back_missing:+; not back: $back_missing}"
   fi
   cycle_host_poweroff; rc=$?
@@ -560,6 +838,8 @@ else
     0)  ;;
     1)  cyc_phase=before; back_out
         maint_finish failed running-vm "$CYCLE_DETAIL; nothing was sent; the guests were started again${back_missing:+; not back: $back_missing}" ;;
+    2)  cyc_phase=before; back_out
+        maint_finish stopped stopped "stop requested during the last check before the power-off; nothing was sent; the guests were started again${back_missing:+; not back: $back_missing}" ;;
     20) cyc_phase=before; back_out
         maint_finish failed not-off "$CYCLE_DETAIL; the guests were started again${back_missing:+; not back: $back_missing}" ;;
     *)  maint_finish failed not-off "$CYCLE_DETAIL; the guests were NOT started; check the host from the iLO" ;;
