@@ -35,6 +35,10 @@ services:
       # Its threshold (tokens; never below keep-recent + 4096) and idle period (seconds, 30 to 86400).
       IDLE_COMPACT_THRESHOLD: ${AGENT_IDLE_COMPACT_THRESHOLD:-32768}
       IDLE_COMPACT_IDLE_S: ${AGENT_IDLE_COMPACT_IDLE_S:-300}
+      # Maintenance-aware incidents (model.conf AGENT_INCIDENTS; src/incidents-wire.ts): "observe" (the default: folding
+      # recorded and shown, every alert triaged), "on" (alerts inside a lock or plan window fold into one recovery check)
+      # or "off". Anything else stops the agent at start.
+      INCIDENTS: ${AGENT_INCIDENTS:-observe}
       # Log sweep findings: "1" = alerts (notified to triage), "0" = Watch-feed info only (observe mode; model.conf).
       LOGSWEEP_ALERTS: ${AGENT_LOGSWEEP_ALERTS:-0}
       # Windows guests' event-log findings as alerts too (0 = Watch-feed info only, their own observe mode).

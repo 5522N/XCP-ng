@@ -45,6 +45,16 @@ AGENT_IDLE_COMPACT=1
 AGENT_IDLE_COMPACT_THRESHOLD=32768
 AGENT_IDLE_COMPACT_IDLE_S=300
 
+# Optional. Maintenance-aware incidents (agent/src/incidents.ts and incidents-wire.ts; Wave 1 speed plan task 4):
+# observe (the default), on or off. While an operation lock that names VMs (or a maintenance lock) is held, or a broker
+# plan executes, the alerts its work causes (a VM rebooting for a patch "does not answer") fall inside a WINDOW. With
+# "on" such alerts are folded into the window instead of being triaged one by one, and 10 minutes after the window ends
+# one recovery check runs: the alerts still wrong then are investigated as one batch, or one info line "maintenance
+# <why> ended; all clear" goes to the Watch feed. Guard, containment, hardware-critical and the agent's own alerts are
+# never folded. With "observe" every alert is triaged as before and the folding is only recorded and shown (Watch tab,
+# Incidents block); "off" turns it off. Patch-run locks and locks that name no VMs open no window. Needs up.sh.
+AGENT_INCIDENTS=observe
+
 # Optional. The hourly log sweep (agent/src/logsweep.ts), in which this model classifies new kinds of journal
 # message: 0 = findings go to the Watch feed as info only (observe mode, the default); 1 = "act" and critical findings
 # become alerts, which triage investigates. Switch to 1 after reading some real verdicts.
