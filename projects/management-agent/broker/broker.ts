@@ -1183,7 +1183,8 @@ const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) =>
 const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stateDir, scripts, env: ENV, vmByName, vms, xoPost,
 	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, undefined, undefined, undefined, undefined, opts),
 	lockRelease: (h: string) => lockRelease(h),
-	lockSetPid: (h: string, p: number) => { lockSetPid(h, p); }, verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
+	// Task 7 fix round 2 (I-A): the result is passed on: true only when OUR record was re-pointed (plans.ts relies on it).
+	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
 	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
 	// F05: cut-then-scrub for job-log lines and other long lower-trust text (for plans.ts's call sites; its package wires them).
 	scrubCut: (t: string, keep: number, side: "head" | "tail") => scrubCut(t, keep, side),
@@ -2819,7 +2820,7 @@ async function selftest(): Promise<number> {
 			guardFinding: (u: string) => (u === "u-lab1" ? fakeFinding : undefined),
 			xoAddr: "192.0.2.8", backupRunning: async () => { if (fakeBackup === "throw") throw new Error("XO unreachable"); return fakeBackup; },
 			lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, pld, ppl, undefined, undefined, opts), lockRelease: (h: string) => lockRelease(h, pld),
-			lockSetPid: (h: string, pid: number) => { lockSetPid(h, pid, pld); },
+			lockSetPid: (h: string, pid: number) => lockSetPid(h, pid, pld),
 			verifyApproval: (a: any, purpose: string) => scratch.verifyAssertion(a, purpose), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose) });
 		const tryP = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e}`; } };
 		const signFor = (id: string) => assertion({ challenge: (pp.approveOptions(id) as any).publicKey.challenge });

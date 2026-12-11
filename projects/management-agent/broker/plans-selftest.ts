@@ -80,7 +80,8 @@ export function world(root: string, name: string, opts: { label?: string; deps?:
 		lockAcquire: (h: string, _o: string, lo?: { kind?: string; vms?: string[] }) => (w.lock ? { ok: false, reason: `held by ${w.lock.holder}` } : ((w.lock = { holder: h, pid: process.pid, ...(lo ? { opts: lo } : {}) }), { ok: true })),
 		lockHeld: () => (w.lock ? `held by ${w.lock.holder}` : null),
 		lockRelease: (h: string) => { if (w.lock?.holder !== h) return false; w.lock = undefined; return true; },
-		lockSetPid: (h: string, pid: number) => { if (w.lock?.holder === h) w.lock.pid = pid; },
+		// As broker.ts lockSetPid: true only when the holder matched and the record was re-pointed.
+		lockSetPid: (h: string, pid: number) => { if (w.lock?.holder !== h) return false; w.lock.pid = pid; return true; },
 		verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
 		approvalOptions: (purpose: string) => wa.assertionOptions(purpose),
 		logmd: async (t: string) => { w.logs.push(t); if (w.hold) await w.hold; },

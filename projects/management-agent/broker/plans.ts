@@ -94,7 +94,9 @@ type Deps = {
 	/** `opts` (phase 13, ruling R3): written into owner.json as with-ops-lock.sh --maintenance / --vm would; only
 	 *  host_firmware passes it. The takeover rule does not read it. */
 	lockAcquire: (holder: string, op: string, opts?: { kind?: "maintenance"; vms?: string[] }) => { ok: boolean; reason?: string };
-	lockRelease: (holder: string) => boolean; lockSetPid: (holder: string, pid: number) => void;
+	lockRelease: (holder: string) => boolean;
+	/** Points this holder's lock record at `pid`; true only when the record was this holder's and was rewritten (fix round 2, I-A). */
+	lockSetPid: (holder: string, pid: number) => boolean;
 	verifyApproval: (assertion: any, purpose: string) => { fingerprint: string; label: string };
 	approvalOptions: (purpose: string) => unknown;
 	logmd: (text: string) => Promise<void>; scrub: (s: string) => string;
@@ -1595,7 +1597,7 @@ export function createPlans(d: Deps) {
 				if (rj && p.job?.log !== rj.job.log) {
 					p.job = rj.job; p.resumes = rj.resumes; p.pushes = rj.pushes; p.status = "resuming";
 					try { save(p); resumeInflight.delete(p.id); } catch { continue; }
-				}
+				} else if (rj) resumeInflight.delete(p.id); // M-H: the file already names the new job
 				const j = p.job!;
 				let alive = true;
 				try { process.kill(j.pid, 0); } catch (e: any) { alive = e.code === "EPERM"; }
@@ -1613,9 +1615,17 @@ export function createPlans(d: Deps) {
 					try { for (let i = 0; i < 64; i++) { const before = p.pushes?.offset ?? 0; forwardPushes(p, ended); if (!ended || (p.pushes?.offset ?? 0) === before) break; } }
 					catch (e) { console.error(`${new Date().toISOString()} plans: ${p.verb} job ${p.id}: PUSH lines not read: ${clip(e)}`); }
 				}
+				// Fix round 2 (M-C, ruling I3): a host cycle's script that ended on an EXTERNAL signal (SIGHUP 129, SIGINT 130,
+				// SIGTERM 143: a clean Mac shutdown) writes no final state line and stays resumable, even when its wrapper lived
+				// long enough to write the exit code. It is settled through resumeOrInterrupt like a dead wrapper, not as failed.
+				let external = false;
+				if (RESUME_VERBS.has(p.verb) && ["129", "130", "143"].includes(code)) {
+					const rs = readCycleState(d.stateDir, p.id);
+					external = rs.ok && !rs.st.ended;
+				}
 				// Only a complete, numeric exit code counts as finished; an empty file (a job started before the rename was
 				// introduced, caught mid-write) is "not finished yet" while the process lives.
-				if (/^\d+$/.test(code)) {
+				if (/^\d+$/.test(code) && !external) {
 					j.exit = Number(code); j.finished = new Date().toISOString();
 					// The scripts' own contract: the last line is NEWVM_OK / PATCH_OK on success, *_FAILED otherwise.
 					// Read from a bounded window at the end of the log, never the whole log (scan-F14).
@@ -1632,9 +1642,10 @@ export function createPlans(d: Deps) {
 						: /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK|VMSETUP_OK|VMEXEC_OK)\b/.test(tail);
 					p.status = j.exit === 0 && okLine ? "done" : "failed";
 					p.result = { last_line: scrubCut(tail, 300, "head", d.scrub) }; // cut BEFORE scrub (F05), edge dropped (REVIEW-2)
-				} else if (!alive) {
+				} else if (external || !alive) {
 					// Task 7: a host cycle whose job died with the Mac may be resumed (or wait for the lock, or be left to a
 					// script that still runs); only an "interrupted" outcome falls through to the release below.
+					if (external) j.exit = Number(code);
 					if (RESUME_VERBS.has(p.verb)) { if (resumeOrInterrupt(p) !== "interrupted") continue; }
 					else { p.status = "interrupted"; j.finished = new Date().toISOString(); }
 				}
@@ -1716,45 +1727,82 @@ export function createPlans(d: Deps) {
 	 *  so no later poll re-evaluates that plan from its stale file (which still names the dead wrapper) and starts a second
 	 *  job beside the first; settle() writes the in-memory job back as soon as a save succeeds. */
 	const resumeInflight = new Map<string, { job: NonNullable<Plan["job"]>; resumes: number; pushes?: Plan["pushes"] }>();
-	/** Fix round 1 (M2): the steps a cycle writes once its power action has been taken (or the flash read back): a Stop
+	/** Fix round 1 (M1): the steps a cycle writes once its power action has been taken (or the flash read back): a Stop
 	 *  recorded before the Mac restarted blocks a resume only while none of these is in the state file (ruling 6: after the
 	 *  power action the script finishes the cycle even on a late Stop). */
 	const PAST_POWER_ACTION = new Set(["flashed", "host_off", "host_rebooting", "host_back", "guests_up", "checks_ok"]);
 	/** Fixed text (no guest names, no addresses) for a cycle whose state file exists but cannot be read (fix round 1, M3). */
 	const STATE_BAD_TEXT = "host cycle interrupted and its state file is unreadable: look at the host";
-	/** ps lstart text (LC_ALL=C TZ=UTC, e.g. "Fri Dec 11 10:00:00 2026") as a number for comparing two such texts with each
-	 *  other only (both parsed the same way, so the time zone the parser assumes does not matter). NaN when unparsable. */
-	const lstartMs = (s: string | undefined) => (s ? Date.parse(s.replace(/\s+/g, " ").trim()) : NaN);
-	/** Is the script of the plan's CURRENT job still running, now that its wrapper is gone? (fix round 1: I1, M2)
-	 *  - The state's run line is the proof when it belongs to the current job: the script is the wrapper's child, so its
-	 *    start time is never before the wrapper's (both ps lstart texts). Then the run pid alive with its start → that pid.
-	 *  - Otherwise (no run line yet, or the line of an earlier run: the window right after a job starts, before its script
-	 *    appends its own line) the process list is searched for the job's script by its command line: host-maintenance.sh
-	 *    with this plan's id among its arguments, or firmware-apply.sh with this plan's key and SHA-256 (only one host
-	 *    cycle runs at a time, M4). Found → its pid.
-	 *  Returns a pid, null (proven gone), or "unknown" (ps did not answer: fail closed, nothing is resumed). */
-	function liveScript(p: Plan, st: CycleState): number | null | "unknown" {
-		const j = p.job!;
-		const current = !!st.run && lstartMs(st.run.start) >= lstartMs(j.pidStart);
-		if (current) return pidIs(st.run!.pid, st.run!.start) ? st.run!.pid : null;
-		const r = spawnSync("/bin/ps", ["-A", "-o", "pid=,command="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
+	/** ps lstart text as a time. ps runs with LC_ALL=C TZ=UTC everywhere here (processStart, the writer's run line), so the
+	 *  text is UTC and is parsed as UTC (fix round 2, M-F: parsed as local time, the spring-forward hour inverted the order).
+	 *  Whole seconds only; NaN when unparsable. */
+	const lstartMs = (s: string | undefined) => (s ? Date.parse(`${s.replace(/\s+/g, " ").trim()} GMT`) : NaN);
+	/** Fix round 2 (M-E): the plan's script in the process list, matched by EXACT argument tokens, not substrings:
+	 *  `zsh <…>/host-maintenance.sh <reboot|poweroff|resume> <plan id>` or `zsh <…>/firmware-apply.sh <key> <sha256>` (the
+	 *  wrapper's `zsh -c …` line, a grep or a shell naming the script has other tokens), started no earlier than `notBefore`
+	 *  (the start of the job's wrapper as the plan file records it; when unparsable no time filter applies, which can only
+	 *  keep a plan, never resume one). The LOWEST matching pid is taken: forked subshells of the script repeat its command
+	 *  line and are younger. Parent pid 1 is NOT required: while a resumed job's record is held only in memory (I2), its
+	 *  script's parent is the new, living wrapper, and requiring launchd as parent would miss exactly that script (M-B).
+	 *  Returns a pid, null (no such process) or "unknown" (ps did not answer). */
+	function scriptSearch(p: Plan, notBefore: string | undefined): number | null | "unknown" {
+		const r = spawnSync("/bin/ps", ["-A", "-o", "pid=,lstart=,command="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
 		if (r.status !== 0) return "unknown";
 		const rv = p.resolved as any;
-		const marks = p.verb === "host_maintenance" ? ["host-maintenance.sh", p.id] : ["firmware-apply.sh", String(rv?.key ?? "\u0000"), String(rv?.sha256 ?? "\u0000")];
+		const nb = lstartMs(notBefore);
+		let best: number | null = null;
 		for (const line of String(r.stdout ?? "").split("\n")) {
-			const m = /^\s*(\d+)\s+(.*)$/.exec(line);
-			if (!m || Number(m[1]) === j.pid || Number(m[1]) === process.pid) continue;
-			// The wrapper's own command line names the script too, but the wrapper is dead here; a `zsh -c` line of ANOTHER
-			// live wrapper for this plan cannot exist (one job per plan).
-			if (marks.every((k) => m[2].includes(k))) return Number(m[1]);
+			const m = /^\s*(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/.exec(line);
+			if (!m) continue;
+			const pid = Number(m[1]);
+			if (pid === process.pid || pid === p.job?.pid) continue;
+			const t = m[3].trim().split(/\s+/);
+			if (t.length !== 4 || basename(t[0]) !== "zsh") continue;
+			const ok = p.verb === "host_maintenance"
+				? basename(t[1]) === "host-maintenance.sh" && ["reboot", "poweroff", "resume"].includes(t[2]) && t[3] === p.id
+				: basename(t[1]) === "firmware-apply.sh" && t[2] === String(rv?.key) && t[3] === String(rv?.sha256);
+			if (!ok) continue;
+			if (!Number.isNaN(nb) && !(lstartMs(m[2]) >= nb)) continue;
+			if (best === null || pid < best) best = pid;
 		}
-		return null;
+		return best;
+	}
+	/** Is a script of this plan still running, now that the job's wrapper is gone? (fix rounds 1 and 2: I1, M2, M-B)
+	 *  1. The state's run line names a live process with the recorded start (pid AND start time must match: pidIs) → it.
+	 *  2. Otherwise the process list is ALWAYS searched as well (scriptSearch): a dead run line proves only that run dead.
+	 *     It may be an earlier run's line (the window right after a job starts, before its script appends its own), or
+	 *     the plan file may still name an older, dead wrapper while a newer job lives (a resume whose second save failed
+	 *     and whose in-memory record was lost with a broker restart: M-B). Searching every time is the cheap guard for both:
+	 *     a run line is never taken as proof that THIS plan has no live script.
+	 *  Returns a pid, null (proven gone) or "unknown" (ps did not answer: fail closed, nothing is resumed). */
+	function liveScript(p: Plan, st: CycleState | null): number | null | "unknown" {
+		if (st?.run && pidIs(st.run.pid, st.run.start)) return st.run.pid;
+		return scriptSearch(p, p.job?.pidStart);
+	}
+	/** Fix round 2 (I-A): point this plan's lock record at a live script `pid` (the wrapper that held it is gone). When the
+	 *  record is gone or someone else's, take the lock again if it is free, then point it; if that pointing fails, the
+	 *  broker's own record (on its own live pid, never stale) is released again. True when the lock now names the script. */
+	function holdLockFor(p: Plan, pid: number, guests: string[]): boolean {
+		if (d.lockSetPid(holder(p), pid)) return true;
+		const a = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
+		if (!a.ok) return false;
+		if (d.lockSetPid(holder(p), pid)) return true;
+		d.lockRelease(holder(p));
+		return false;
+	}
+	/** Kept for a live script: re-point the lock (tried at every poll) and say so once; the "names the script" note only on
+	 *  success, the "unprotected" one once while it fails. */
+	function keepForLiveScript(p: Plan, pid: number, guests: string[]): "kept" {
+		if (holdLockFor(p, pid, guests)) noteOnce(`live-ok:${p.id}:${pid}`, `plan ${p.id}: the job wrapper is gone but its script still runs (pid ${pid}); not resumed, left as it is; the lock now names the script`);
+		else noteOnce(`live-unprotected:${p.id}:${pid}`, `plan ${p.id}: the job wrapper is gone but its script still runs (pid ${pid}); not resumed; the operation lock could NOT be moved to it: the cycle runs unprotected (tried again at every poll)`);
+		return "kept";
 	}
 
 	/** A host_maintenance or host_firmware job with no exit code whose wrapper is gone (the Mac restarted, or someone killed
 	 *  it). Decides from the cycle's state file (maintenance.ts readCycleState / resumeDecision), in this order:
-	 *   1. no readable state → interrupted (as before Task 7); when the file exists but is invalid or unreadable (a torn
-	 *      line after a power cut) one emergency push asks the owner to look (M3);
+	 *   1. no readable state → interrupted (as before Task 7), unless a live script of the plan is found (M-D: kept, lock
+	 *      re-pointed); when the file exists but is invalid or unreadable (a torn line after a power cut) one emergency push
+	 *      asks the owner to look (M3);
 	 *   2. the CURRENT job's script still runs (liveScript) → left as it is, and the lock record is pointed at the script's
 	 *      pid (I1) so the patch run, the autopilot and the hardware monitor still see a live maintenance lock; a ps that
 	 *      cannot answer also leaves it (fail closed);
@@ -1774,6 +1822,11 @@ export function createPlans(d: Deps) {
 		const interrupted = (error?: string): "interrupted" => { p.status = "interrupted"; j.finished = new Date().toISOString(); if (error) p.result = { error }; return "interrupted"; };
 		const rs = readCycleState(d.stateDir, p.id);
 		if (!rs.ok) {
+			// Fix round 2 (M-D): before ending the plan (and releasing its lock), look for a live script: a wrapper killed
+			// before its script wrote `recorded`, or a state folder whose mode changed while the script runs.
+			const live = liveScript(p, null);
+			if (live === "unknown") { noteOnce(`ps:${p.id}`, `plan ${p.id}: the job wrapper is gone and the process list could not be read; not resumed, tried again at the next poll`); return "kept"; }
+			if (live !== null) return keepForLiveScript(p, live, []);
 			if (rs.why !== "missing") brokerPush(p, 2, pushSpec(p.verb)?.title ?? MAINT_PUSH_TITLE, STATE_BAD_TEXT);
 			return interrupted();
 		}
@@ -1783,16 +1836,7 @@ export function createPlans(d: Deps) {
 			noteOnce(`ps:${p.id}`, `plan ${p.id}: the job wrapper is gone and the process list could not be read; not resumed, tried again at the next poll`);
 			return "kept";
 		}
-		if (live !== null) {
-			// I1: the record still names the dead wrapper, so the lock would read as stale; hand it to the script itself. If the
-			// record is gone or someone else's (taken over meanwhile), take it again when free; otherwise say once that the
-			// cycle runs without the lock's protection.
-			const moved = (d.lockSetPid(holder(p), live) as unknown) !== false
-				|| (d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(st.guests.length ? { vms: st.guests.map((g) => g.name) } : {}) }).ok
-					&& (d.lockSetPid(holder(p), live) as unknown) !== false);
-			noteOnce(`live:${p.id}`, `plan ${p.id}: the job wrapper is gone but its script still runs (pid ${live}); not resumed, left as it is${moved ? "; the lock now names the script" : "; the operation lock could NOT be moved to it: the cycle runs unprotected"}`);
-			return "kept";
-		}
+		if (live !== null) return keepForLiveScript(p, live, st.guests.map((g) => g.name));
 		if (!st.run) return interrupted("the job died before its script recorded itself: nothing proves it stopped, so it is not resumed");
 		if (p.stop && !st.steps.some((s) => PAST_POWER_ACTION.has(s))) return interrupted("stopped by the owner before it resumed");
 		const decision = resumeDecision(p.verb, st);
@@ -1814,6 +1858,10 @@ export function createPlans(d: Deps) {
 		}
 		notedOnce.delete(`lock:${p.id}`);
 		p.resumes = (p.resumes ?? 0) + 1;
+		// Fix round 2 (I-B, controller's ruling): a Stop recorded before the restart survives the resume. Its pid named the
+		// dead script, so it is cleared (the request, who and when are kept) and settle() sends SIGUSR1 once to the NEW
+		// script, after that script's own run line appears (stopTarget). The script then decides by its step (ruling 6).
+		if (p.stop) { p.stop = { at: p.stop.at, by: p.stop.by }; stopRequests.set(p.id, p.stop); }
 		// I2: the attempt reaches the disk BEFORE anything starts; a failed save releases the lock just taken and starts
 		// nothing (the error fails this plan's settling, so the poll reports it; the next poll tries again).
 		try { save(p); } catch (x) { d.lockRelease(holder(p)); throw x; }
@@ -1844,6 +1892,16 @@ export function createPlans(d: Deps) {
 	 *  that subshell before the script starts, the job exits non-zero and the plan settles failed with nothing changed.) */
 	function stopTarget(p: Plan): number | null {
 		const j = p.job;
+		// Fix round 2 (I-B): a resumed job's Stop goes only to the script named by its OWN run line: a line that started no
+		// earlier than the current wrapper (parsed as UTC) and whose pid is alive with that start time. Never the wrapper,
+		// never an earlier run's pid (dead, or reused by another process). Until that line appears, nothing is sent and
+		// settle() tries again at the next poll.
+		if ((p.resumes ?? 0) > 0) {
+			const rs = readCycleState(d.stateDir, p.id);
+			const run = rs.ok ? rs.st.run : null;
+			if (!run || !j || !(lstartMs(run.start) >= lstartMs(j.pidStart))) return null;
+			return pidIs(run.pid, run.start) ? run.pid : null;
+		}
 		if (j && pidIs(j.pid, j.pidStart)) {
 			const r = spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
 			if (r.status === 0) {

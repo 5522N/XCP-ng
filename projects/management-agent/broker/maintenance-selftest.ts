@@ -3,7 +3,7 @@
 // scripts/lib/cycle-state.py; task 10 cross-checks them against the writer), copied into a temporary folder of this
 // process with mode 600 (git checks them out 644, which the reader refuses). Nothing here reads the live state folder.
 // Called from broker.ts --selftest with the self-test's check().
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -993,6 +993,94 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 		await H.pp.poll();
 		check("fix round 1 (M10): a second stop() records nothing new and does not signal again",
 			typeof v1.stop?.pid === "number" && v2.stop?.pid === v1.stop?.pid && v2.stop?.by === "owner (console)" && sent === 1, J({ v1: v1.stop, v2: v2.stop, sent }));
+	});
+
+	// ---- fix round 2 ----
+	await guarded("t7f2 lock taken over", async () => {
+		const H = hostWorld("hm7f2-takeover");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json", { pid: process.pid, start: lstart(process.pid) }); // the script lives
+		H.w.lock = { holder: "someone-else", pid: process.pid }; // took the stale record over before the poll
+		await H.pp.poll(); await H.pp.poll();
+		const lk1 = structuredClone(H.w.lock);
+		const unprot = H.w.notes.filter((n: string) => n.includes(id) && n.includes("could NOT be moved")).length;
+		const okBefore = H.w.notes.filter((n: string) => n.includes(id) && n.includes("the lock now names the script")).length;
+		H.w.lock = undefined; // the other holder finished
+		await H.pp.poll();
+		const lk2 = structuredClone(H.w.lock);
+		const okAfter = H.w.notes.filter((n: string) => n.includes(id) && n.includes("the lock now names the script")).length;
+		check("fix round 2 (I-A): a lock record taken over before the poll → 'unprotected' noted once, no success note; once free the lock is re-taken and names the script",
+			lk1?.holder === "someone-else" && unprot === 1 && okBefore === 0 && lk2?.holder === holderOf(id) && lk2?.pid === process.pid && okAfter === 1 && H.disk(id).status === "executing",
+			J({ lk1, unprot, okBefore, lk2, okAfter }));
+	});
+
+	await guarded("t7f2 stop survives resume", async () => {
+		const H = hostWorld("hm7f2-stop-resume");
+		// the resumed script records its own run line, counts every SIGUSR1 and runs ~3 s
+		writeFileSync(join(H.w.dir, "scripts", "host-maintenance.sh"), [
+			'cnt=${0:A:h}/usr1-$2.count; f=${0:A:h}/../maintenance/$2.json',
+			'if [[ $1 == resume ]]; then',
+			"  trap 'print -r -- usr1 >> $cnt' USR1",
+			"  s=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$ | /usr/bin/sed 's/^ *//;s/ *$//')",
+			'  print -r -- "{\\"run\\":{\\"pid\\":$$,\\"start\\":\\"$s\\"},\\"at\\":\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\"}" >> $f',
+			'  integer i=0; while (( i < 30 )); do sleep 0.1; i=i+1; done',
+			'fi', 'print -r -- "MAINT_OK poweroff"', ''].join("\n"));
+		const id = await propose(H);
+		orphan(H, id, { stop: { at: "2026-12-11T10:00:00.000Z", by: "owner (console)", pid: 12345 } });
+		writeState(H, id, "m-host_off.json");
+		await H.pp.poll();
+		const d1 = H.disk(id);
+		let sentTo: number | undefined;
+		for (let i = 0; i < 40 && sentTo === undefined; i++) { await sleep(100); await H.pp.poll(); sentTo = H.disk(id).stop?.pid; }
+		const rs = readCycleState(H.w.dir, id);
+		await waitFor(r1(H, id).exit, 8000);
+		await H.pp.poll();
+		const cntFile = join(H.w.dir, "scripts", `usr1-${id}.count`);
+		const n = existsSync(cntFile) ? readFileSync(cntFile, "utf8").trim().split("\n").length : 0;
+		check("fix round 2 (I-B): a Stop recorded before the Mac restarted survives a resume past the power action: stop.pid cleared at resume (request kept), then exactly one SIGUSR1 to the NEW script, after its run line appears",
+			d1.status === "resuming" && d1.stop?.pid === undefined && d1.stop?.by === "owner (console)" && rs.ok && sentTo === rs.st.run?.pid && n === 1,
+			J({ d1: [d1.status, d1.stop], sentTo, run: rs.ok ? rs.st.run : null, n }));
+	});
+
+	await guarded("t7f2 exit 143", async () => {
+		const H = hostWorld("hm7f2-143");
+		resumeStub(H);
+		const out: string[] = [];
+		for (const fx of ["m-host_off.json", "m-failed.json"]) {
+			const id = await propose(H);
+			orphan(H, id, {}, false);
+			writeFileSync(join(plansDir(H), `${id}.exit`), "143\n"); // the wrapper lived to write the code of a TERMed script
+			writeState(H, id, fx);
+			await H.pp.poll();
+			await waitFor(r1(H, id).exit, fx === "m-failed.json" ? 300 : 10_000);
+			await H.pp.poll();
+			out.push(`${fx}:${H.disk(id).status}:${H.disk(id).resumes ?? 0}`);
+			H.w.lock = undefined;
+		}
+		check("fix round 2 (M-C): exit 143 with no final state line → resumed (not failed); exit 143 after a final line → failed",
+			out.join(" ") === "m-host_off.json:done:1 m-failed.json:failed:0", out.join(" "));
+	});
+
+	await guarded("t7f2 missing state, live script", async () => {
+		const H = hostWorld("hm7f2-missing-live");
+		writeFileSync(join(H.w.dir, "scripts", "host-maintenance.sh"), 'integer i=0; while (( i < 50 )); do sleep 0.1; i=i+1; done\n');
+		const id = await propose(H);
+		orphan(H, id);
+		// a decoy naming the script and the id with other tokens (a shell line), and the real script with exact tokens
+		const decoy = spawn("/bin/zsh", ["-c", "sleep 5", "host-maintenance.sh", "resume", id], { stdio: "ignore" });
+		await H.pp.poll();
+		const onlyDecoy = H.disk(id).status;
+		const id2 = await propose(H);
+		orphan(H, id2);
+		const real = spawn("/bin/zsh", [join(H.w.dir, "scripts", "host-maintenance.sh"), "resume", id2], { stdio: "ignore" });
+		await sleep(300);
+		await H.pp.poll();
+		const d2 = H.disk(id2), lk = structuredClone(H.w.lock);
+		try { decoy.kill("SIGKILL"); } catch {} try { real.kill("SIGKILL"); } catch {}
+		check("fix round 2 (M-D, M-E): no state file and only a decoy process (same words, other tokens) → interrupted; no state file but the plan's script running (exact tokens) → kept, lock pointed at it",
+			onlyDecoy === "interrupted" && d2.status === "executing" && lk?.holder === holderOf(id2) && lk?.pid === real.pid, J({ onlyDecoy, d2: d2.status, lk, real: real.pid }));
 	});
 
 	// ---- the auto-proposed "start guests" card ----
