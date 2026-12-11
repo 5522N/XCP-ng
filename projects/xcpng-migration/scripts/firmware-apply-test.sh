@@ -113,8 +113,9 @@ mkdir -p $t/home/.local/share/vmh000-xcpng
 # A copy of the script tree, so a live run that gets past the lock check writes its LOG.md record into the copy, never
 # into this checkout's LOG.md (site.conf, catalogue and key list are copied as they are).
 LT=$t/tree/xcpng-migration
-mkdir -p $LT/scripts
+mkdir -p $LT/scripts $LT/scripts/lib
 command cp -f $S $here/site.sh $here/log-append.py $LT/scripts/
+command cp -f $here/lib/host-cycle.zsh $here/lib/cycle-state.py $LT/scripts/lib/
 command cp -f $P/site.conf $P/firmware-catalogue.json $LT/
 command cp -R $P/firmware-keys $LT/
 print -r -- "# test LOG" > $LT/LOG.md

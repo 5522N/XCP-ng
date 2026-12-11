@@ -80,6 +80,13 @@ set -u
 umask 077
 here=${0:A:h}
 P=${here:h}
+# The host cycle (guests down, reboot, guests up, Arc) lives in the shared library since roadmap 2.1; sourcing it only
+# defines functions and declares its globals (run_uuids, down_uuids, vname, xo_uuid, rebooting, back_missing, …).
+# If it is missing, or does not load whole (a cut copy stops part-way), the job is refused below, once refuse() exists
+# (nothing has been read or changed by then).
+hc_missing=0
+if [[ -r $here/lib/host-cycle.zsh ]]; then source $here/lib/host-cycle.zsh || hc_missing=1; else hc_missing=1; fi
+(( $+functions[cycle_state_load] && $+functions[cycle_bring_back] && $+functions[cycle_autopilot_restore] )) || hc_missing=1
 
 # ----- time limits (seconds) -----
 T_DL=1800          # package download
@@ -97,60 +104,17 @@ T_CALL=60          # one ordinary ssh or XO call
 
 key=${1:-} want_sha=${2:-}
 DRY=0; [[ ${FWAPPLY_DRYRUN:-} == 1 ]] && DRY=1   # only the exact value 1 means a dry run
-final_done=0 stop_req=0 rebooting=0
-typeset -a run_uuids down_uuids   # guests running at the start; guests this job shut down (declared early: the EXIT trap reads them)
-typeset -A vname                  # uuid -> name (for messages only)
-xo_uuid="" agw_uuid="" ap_prior="" ap_changed=0 ap_restore_failed=0 flashed=0
+final_done=0 stop_req=0 flashed=0
+# run_uuids, down_uuids, vname, xo_uuid, agw_uuid, ap_prior, ap_changed, ap_restore_failed, rebooting: declared by the
+# library (lib/host-cycle.zsh), early, because the EXIT trap reads them.
 tmp="" serve_pid="" up_dir="" pkg_name="" component="" version=""
 # A printable copy of the key for messages (the real one is checked against FW_KEY_RE before any use).
 key_safe=${${key//[^a-z0-9.-]/?}[1,41]}
+# What the library's autopilot calls say: the actor named in the autopilot's records, and "switched off for the update".
+CYCLE_ACTOR="firmware-apply.sh (broker job, $key_safe)" CYCLE_WHAT=update
 
-# say <text…>: one progress line with the time, control characters replaced.
-say() { local m="$*"; print -r -- "$(date +%T) ${m//[[:cntrl:]]/ }"; }
-# push [-e] <text>: a line for the owner's phone (the broker forwards it; see the header); -e = emergency ("PUSH! ").
-# No site values in <text>. None in a dry run.
-push() {
-  (( DRY )) && return 0
-  local tag=PUSH; [[ $1 == -e ]] && { tag='PUSH!'; shift; }
-  local m="$*"; print -r -- "$tag ${m//[[:cntrl:]]/ }"
-}
-
-# lim <seconds> <command…>: run a command, end its WHOLE process group after <seconds> (TERM, then KILL 2 s later) and
-# return 142 then; otherwise its own status. The process group matters: ending only a zsh helper would leave its ssh or
-# curl child holding this script's output pipe (patch-windows.sh GX, found in review 2026-12-02).
-lim() {
-  perl -e 'my $n = shift; my $pid = fork; die "fork: $!\n" unless defined $pid;
-    if (!$pid) { setpgrp(0, 0); exec { $ARGV[0] } @ARGV; exit 127 }
-    $SIG{ALRM} = sub { kill "TERM", -$pid; sleep 2; kill "KILL", -$pid; waitpid($pid, 0); exit 142 };
-    alarm $n; waitpid($pid, 0); exit($? & 127 ? 128 + ($? & 127) : $? >> 8)' "$@"
-}
-
-# ----- autopilot (the switch file is read directly: autopilot-ctl.sh status needs the live broker) -----
-AP_FILE=~/.local/share/vmh000-xcpng/autopilot.json
-ap_read() {   # prints on | off | unreadable
-  /usr/bin/python3 -I -c 'import json,sys
-try:
-    v = json.load(open(sys.argv[1])).get("enabled")
-except Exception:
-    v = None
-print("on" if v is True else "off" if v is False else "unreadable")' $AP_FILE 2>/dev/null || print unreadable
-}
-ap_off() {
-  ap_prior=$(ap_read)
-  [[ $ap_prior == unreadable ]] && return 1
-  [[ $ap_prior == on ]] || { say "autopilot was already off: left off"; return 0; }
-  VMH000_ACTOR="firmware-apply.sh (broker job, $key_safe)" lim $T_CALL zsh $here/autopilot-ctl.sh off >/dev/null 2>&1 || return 1
-  ap_changed=1
-  say "autopilot switched off for the update"
-}
-ap_restore() {
-  (( ap_changed )) || return 0
-  if VMH000_ACTOR="firmware-apply.sh (broker job, $key_safe)" lim $T_CALL zsh $here/autopilot-ctl.sh on >/dev/null 2>&1; then
-    ap_changed=0; say "autopilot switched back on"
-  else
-    ap_restore_failed=1; say "WARNING could not switch the autopilot back on: switch it on by hand (autopilot-ctl.sh on)"
-  fi
-}
+# say, push [-e], lim, ap_read, cycle_autopilot_off and cycle_autopilot_restore: lib/host-cycle.zsh (lifted from here
+# unchanged; push prints nothing in a dry run, the autopilot calls name CYCLE_ACTOR).
 
 # ----- records -----
 records() {   # records <ok|failed> <text>
@@ -169,7 +133,7 @@ records() {   # records <ok|failed> <text>
 finish() {
   local st=$1 code=${2:-} detail=${3:-}
   [[ -n $serve_pid ]] && { kill $serve_pid 2>/dev/null; serve_pid=""; }
-  ap_restore
+  cycle_autopilot_restore
   if [[ $st == ok ]] && (( ap_restore_failed )); then st=failed code=autopilot detail="firmware applied, but the autopilot could not be switched back on"; fi
   [[ -n $tmp && -d $tmp ]] && command rm -rf -- $tmp
   tmp=""
@@ -195,14 +159,14 @@ on_exit() {
   local rc=$?
   (( final_done )) && return
   [[ -n $serve_pid ]] && kill $serve_pid 2>/dev/null
-  # Guests this job shut down come back (bounded: bring_back's own limits) unless the host is mid-reboot, where they
+  # Guests this job shut down come back (bounded: cycle_bring_back's own limits) unless the host is mid-reboot, where they
   # cannot; the line says which.
   local gnote=""
   if (( ${#down_uuids} )); then
     if (( rebooting )); then gnote="; guests NOT started (the host was rebooting)"
-    else bring_back; gnote="; guests started again${back_missing:+, not back: $back_missing}"; fi
+    else cycle_bring_back; gnote="; guests started again${back_missing:+, not back: $back_missing}"; fi
   fi
-  ap_restore
+  cycle_autopilot_restore
   [[ -n $tmp && -d $tmp ]] && command rm -rf -- $tmp
   final_done=1
   print -r -- "FIRMWARE_FAILED ${key_safe} aborted: the script stopped unexpectedly (exit $rc)$( (( flashed )) && print -r -- '; firmware may be applied' )${gnote}"
@@ -230,6 +194,7 @@ ver_same() {
 # refuse <code> <detail>: the final line and nothing else (no record, no push, no autopilot change), for refusals that
 # come before anything is read or changed: a hand run, a bad argument, a dry-run switch that is not exactly "1".
 refuse() { final_done=1; local d=${2//[[:cntrl:]]/ }; print -r -- "FIRMWARE_FAILED ${key_safe} $1: ${d[1,300]}"; exit 1; }
+(( hc_missing )) && refuse args "lib/host-cycle.zsh is missing"
 # Only the exact value 1 means a dry run; any OTHER non-empty value is refused, never taken as a live run ("true", "yes"
 # and " 1" were all live flashes before this check).
 [[ -z ${FWAPPLY_DRYRUN-} || $FWAPPLY_DRYRUN == 1 ]] || refuse args "FWAPPLY_DRYRUN must be exactly 1 (a dry run) or unset; nothing was run"
@@ -411,7 +376,7 @@ print(v if isinstance(v, str) else "")' $1 2>/dev/null; }
   say "iLO running ${cur//[^A-Za-z0-9. -]/?}"
   (( stop_req )) && fail stopped "stop requested before any change"
 
-  ap_off || fail autopilot "the autopilot switch could not be read or switched off; nothing was changed"
+  cycle_autopilot_off || fail autopilot "the autopilot switch could not be read or switched off; nothing was changed"
   push "Firmware update started: iLO 4 to ${version} (the iLO restarts; the host keeps running)"
 
   # 5. serve (a few GETs at most), POST. Only SITE_ILO may fetch: the iLO PROBABLY fetches from its own management address (it has no
@@ -490,126 +455,20 @@ print(v if isinstance(v, str) else "")' $1 2>/dev/null; }
 # =====================================================================================================================
 # Method dom0-rpm
 # =====================================================================================================================
-# One option set for every ssh and scp (as patch-windows.sh): no ProxyCommand/ProxyJump or connection sharing from
-# ~/.ssh/config, so no background ssh master can escape lim()'s process group and hold this script's output pipe.
-SSHO=(-o BatchMode=yes -o ProxyCommand=none -o ProxyJump=none -o ControlMaster=no -o ControlPath=none -o LogLevel=ERROR
-      -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
-DSSH=(ssh -n $SSHO -o StrictHostKeyChecking=yes -i ~/.ssh/vmh000_xcpng_ed25519)
-# dom0 <seconds> <remote command>: one bounded ssh call to dom0 (the command is fixed text built here, never guest data)
-dom0() { local n=$1; shift; lim $n $DSSH root@$SITE_DOM0 "$@"; }
-# fwd <seconds> <fw-dom0.sh command> <args…>: run host/fw-dom0.sh on dom0 (sent on stdin, arguments quoted with (qq))
-fwd() {
-  local n=$1; shift
-  lim $n ssh $SSHO -o StrictHostKeyChecking=yes \
-    -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_DOM0 "bash -s -- ${(j: :)${(qq)@}}" < $P/host/fw-dom0.sh
-}
-# xo <path> [curl args]: one bounded XO REST call (xo-api.sh pins XO's key; --max-time here overrides its 3600 s default)
-xo() { local r=$1; shift; XO_API_MAX_TIME=$T_CALL lim $(( T_CALL + 15 )) zsh $here/xo-api.sh $r "$@" 2>/dev/null; }
-power_state() { dom0 $T_CALL "xe vm-param-get uuid=$1 param-name=power-state" 2>/dev/null | tr -cd 'a-z'; }
-UUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+# SSHO, DSSH, dom0, fwd, xo, power_state, UUID_RE, xo_wait, cycle_bring_back (was bring_back), cycle_arc_check (was
+# arc_check), arc_linux, arc_windows and cycle_health_wait (was health_wait): lib/host-cycle.zsh, lifted unchanged.
 
-
-# xo_wait <seconds>: wait until XO's REST API lists VMs; status 1 when it did not within the limit
-xo_wait() {
-  local t0=$SECONDS o
-  while (( SECONDS - t0 < $1 )); do
-    o=$(xo 'vms?fields=uuid,power_state')
-    [[ $o == \[* ]] && return 0
-    (( stop_req )) && return 1
-    sleep 15
-  done
-  return 1
-}
-
-# bring_back: start every guest this job shut down (XO first if it is not running, then the agent gateway, then the rest
-# in recorded order) and wait for them to run with an address. Sets back_missing (names). Never fails the job by itself.
-back_missing=""
-bring_back() {
-  local u st t0 o
-  if [[ -n $xo_uuid ]] && (( ${down_uuids[(Ie)$xo_uuid]} )); then
-    st=$(power_state $xo_uuid)
-    if [[ $st != running ]]; then
-      say "starting the XO VM from dom0"
-      dom0 $T_SHUT "xe vm-start uuid=$xo_uuid" >/dev/null 2>&1 || say "WARNING xe vm-start of the XO VM failed"
-    fi
-    xo_wait $T_XO && say "XO API answering" || say "WARNING XO API not answering after ${T_XO} s"
-  fi
-  local -a order=()
-  [[ -n $agw_uuid ]] && (( ${down_uuids[(Ie)$agw_uuid]} )) && order+=$agw_uuid
-  for u in $run_uuids; do [[ $u == $xo_uuid || $u == $agw_uuid ]] || { (( ${down_uuids[(Ie)$u]} )) && order+=$u; }; done
-  for u in $order; do
-    st=$(power_state $u)
-    [[ $st == running ]] && { say "already running: $vname[$u]"; continue; }
-    dom0 $T_SHUT "xe vm-start uuid=$u" >/dev/null 2>&1 && say "started $vname[$u]" || say "WARNING could not start $vname[$u]"
-  done
-  # Addresses: every guest this job brought down must be Running with an address in XO.
-  t0=$SECONDS
-  while :; do
-    o=$(xo 'vms?fields=uuid,power_state,mainIpAddress')
-    back_missing=""
-    for u in $down_uuids; do
-      [[ $u == $xo_uuid ]] && continue
-      print -r -- "$o" | jq -e --arg u $u 'any(.[]; .uuid == $u and .power_state == "Running" and ((.mainIpAddress // "") != ""))' >/dev/null 2>&1 ||
-        back_missing+="${back_missing:+, }$vname[$u]"
-    done
-    [[ -z $back_missing ]] && break
-    (( SECONDS - t0 >= T_ADDR )) && break
-    sleep 15
-  done
-  [[ -z $back_missing ]] && say "every guest is running with an address" || say "WARNING without address or not running after ${T_ADDR} s: $back_missing"
-}
-
-# undo_and_fail <code> <detail>: the failure path before or instead of a reboot: guests back, package removed, fail.
-undo_and_fail() {
-  bring_back
+# fw_cleanup_and_fail <code> <detail>: the package removed from dom0, then fail, the guests NOT brought back again (for a
+# failure after which the library has already done that: cycle_guests_down's back-out). Adds back_missing as before.
+fw_cleanup_and_fail() {
   [[ -n $pkg_name || -n $up_dir ]] && { fwd $T_CALL cleanup "$pkg_name" "$up_dir" 2>/dev/null | grep -q '^CLEANED' || say "WARNING the package could not be removed from dom0"; }
   fail $1 "$2${back_missing:+; not back: $back_missing}"
 }
 
-# arc_check: Azure Arc "Connected" on the Arc guests that were running. Prints the names not Connected (empty = all).
-# Output from a guest is data: only the exact word Connected counts.
-arc_linux()   { lim $T_CALL ssh -n $SSHO -o StrictHostKeyChecking=yes \
-                  -i ~/.ssh/vmh000_xcpng_ed25519 root@$SITE_LINUX_GUEST_ADDR 'azcmagent show 2>/dev/null' 2>/dev/null | awk -F': *' '/Agent Status/{print $2; exit}' | tr -cd 'A-Za-z'; }
-arc_windows() {
-  local ip=$1
-  lim $T_CALL ssh $SSHO \
-    -o UserKnownHostsFile=~/.ssh/known_hosts_vmh000 -i ~/.ssh/vmh000_xcpng_ed25519 Administrator@$ip 'powershell -NoProfile -NonInteractive -Command -' \
-    <<< '$a = "$env:ProgramFiles\AzureConnectedMachineAgent\azcmagent.exe"; if (Test-Path $a) { (& $a show | Select-String "Agent Status") -replace ".*:\s*", "" } else { "none" }' 2>/dev/null | tr -cd 'A-Za-z'
-}
-arc_check() {
-  local -a want=() bad=()
-  local u n t0 o ip
-  for u in $run_uuids; do
-    [[ $vname[$u] == "${SITE_LINUX_GUEST-}" || $vname[$u] == "${SITE_WINDOWS_GUEST-}" ]] && want+=$vname[$u]
-  done
-  (( ${#want} )) || return 0
-  t0=$SECONDS
-  while :; do
-    bad=()
-    o=$(xo 'vms?fields=name_label,mainIpAddress')
-    for n in $want; do
-      if [[ $n == "$SITE_LINUX_GUEST" ]]; then
-        [[ $(arc_linux) == Connected ]] || bad+=$n
-      else
-        ip=$(print -r -- "$o" | jq -r --arg n $n '[.[] | select(.name_label == $n)][0].mainIpAddress // ""' 2>/dev/null)
-        [[ $ip =~ '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' ]] && [[ $(arc_windows $ip) == Connected ]] || bad+=$n
-      fi
-    done
-    (( ${#bad} == 0 )) && return 0
-    (( SECONDS - t0 >= T_ARC )) && { print -r -- "${(j:, :)bad}"; return 1; }
-    sleep 30
-  done
-}
-
-# health_wait: host-health.sh (each run limited, process group ended) until it exits 0; status 1 after T_HEALTH.
-health_wait() {
-  local t0=$SECONDS rc
-  while :; do
-    lim 300 zsh $here/host-health.sh > $tmp/health.out 2>&1; rc=$?
-    (( rc == 0 )) && return 0
-    (( SECONDS - t0 >= T_HEALTH )) && { say "host-health: last run exit $rc: $(grep -m3 '^FAIL' $tmp/health.out | tr '\n' ';' | tr -cd '[:print:]')"; return 1; }
-    sleep 30
-  done
+# undo_and_fail <code> <detail>: the failure path before or instead of a reboot: guests back, package removed, fail.
+undo_and_fail() {
+  cycle_bring_back
+  fw_cleanup_and_fail "$1" "$2"
 }
 
 # read_version: the component's running version from the hardware
@@ -644,26 +503,9 @@ dom0_rpm() {
     exit 0
   fi
 
-  # 3. what runs now, and the checks that need no change
-  [[ ${SITE_XO_UUID-} =~ $UUID_RE ]] || fail xo "SITE_XO_UUID is not set in site.conf: the XO VM cannot be told apart; nothing was changed"
-  xo_uuid=$SITE_XO_UUID
+  # 3. what runs now (cycle_record_guests: guests, the XO VM, dom0's boot id), and the checks that need no change
+  cycle_record_guests || fail $CYCLE_CODE "$CYCLE_DETAIL; nothing was changed"
   local o rc l u st n
-  o=$(xo 'vms?fields=uuid,name_label,power_state')
-  [[ $o == \[* ]] || fail xo "XO did not answer with the VM list; nothing was changed"
-  for l in ${(f)"$(print -r -- "$o" | jq -r '.[] | [.uuid, .power_state, .name_label] | @tsv' 2>/dev/null)"}; do
-    u=${(L)${l%%$'\t'*}} st=${${l#*$'\t'}%%$'\t'*} n=${l#*$'\t'*$'\t'}
-    [[ $u =~ $UUID_RE ]] || continue
-    [[ $st == (Paused|Suspended) ]] && fail guests-state "a VM is $st (${n//[[:cntrl:]]/ }): a host reboot with it is not a clean path; nothing was changed"
-    [[ $st == Running ]] || continue
-    run_uuids+=$u
-    vname[$u]=${${n//[[:cntrl:]]/ }[1,60]}
-    [[ $n == agent-gw ]] && agw_uuid=$u
-  done
-  (( ${run_uuids[(Ie)$xo_uuid]} )) || fail xo "the XO VM (SITE_XO_UUID) is not in XO's running list; nothing was changed"
-  say "running guests recorded: ${#run_uuids} (XO VM included)"
-  o=$(fwd $T_CALL bootid 2>/dev/null | grep -m1 '^BOOTID ')
-  local boot0=${o#BOOTID }
-  [[ $boot0 =~ '^[0-9a-f-]{36}$' ]] || fail prepare "dom0 did not give its boot id; nothing was changed"
   local cur=$(read_version)
   [[ -n $cur ]] || fail prepare "the running ${component} version could not be read; nothing was changed"
   ver_same "$cur" "$version" && fail current "the ${component} already runs ${version}; nothing was changed"
@@ -687,35 +529,20 @@ dom0_rpm() {
   say "dom0: signature checked (key id $E[E_KEYID]), smart component installed at $scdir (not flashed)"
   (( stop_req )) && { fwd $T_CALL cleanup "$pkg_name" "$up_dir" >/dev/null 2>&1; fail stopped "stop requested before any guest went down"; }
 
-  # 5. autopilot off, guests down (the gateway last but one, XO last from dom0)
-  ap_off || { fwd $T_CALL cleanup "$pkg_name" "$up_dir" >/dev/null 2>&1; fail autopilot "the autopilot switch could not be read or switched off; nothing was shut down"; }
+  # 5. autopilot off, guests down (cycle_guests_down: the gateway last but one, XO last from dom0; then dom0 must run no
+  # VM but the control domain). Its failures have already brought the halted guests back: only the package and the
+  # final line are left (fw_cleanup_and_fail; the autopilot comes back in finish).
+  cycle_autopilot_off || { fwd $T_CALL cleanup "$pkg_name" "$up_dir" >/dev/null 2>&1; fail autopilot "the autopilot switch could not be read or switched off; nothing was shut down"; }
   push "Firmware update started: ${component} to ${version}; every guest goes down and the host reboots (about 25 min)"
-  local -a order=()
-  for u in $run_uuids; do [[ $u == $xo_uuid || $u == $agw_uuid ]] || order+=$u; done
-  [[ -n $agw_uuid ]] && order+=$agw_uuid
-  local t0
-  for u in $order $xo_uuid; do
-    (( stop_req )) && undo_and_fail stopped "stop requested while shutting the guests down; nothing was flashed"
-    down_uuids+=$u     # counted as ours from the moment its shutdown is sent (bring_back starts only what is not running)
-    if [[ $u == $xo_uuid ]]; then
-      dom0 $T_SHUT "xe vm-shutdown uuid=$u" >/dev/null 2>&1
-    else
-      XO_API_MAX_TIME=$(( T_SHUT - 30 )) lim $T_SHUT zsh $here/xo-api.sh "vms/$u/actions/clean_shutdown?sync=true" -X POST >/dev/null 2>&1
-    fi
-    t0=$SECONDS st=""
-    while (( SECONDS - t0 < T_HALT )); do
-      st=$(power_state $u)
-      [[ $st == halted ]] && break
-      sleep 10
-    done
-    [[ $st == halted ]] || undo_and_fail guest-halt "${vname[$u]} did not halt cleanly (state '${st:-unknown}'); nothing was flashed, the host was not rebooted"
-    say "halted ${vname[$u]}"
-  done
+  cycle_guests_down; rc=$?
+  case $rc in
+    0) ;;
+    1) fw_cleanup_and_fail guest-halt "$CYCLE_DETAIL; nothing was flashed, the host was not rebooted" ;;
+    2) fw_cleanup_and_fail stopped "$CYCLE_DETAIL; nothing was flashed" ;;
+    *) fw_cleanup_and_fail running-vm "$CYCLE_DETAIL; nothing was flashed" ;;
+  esac
 
-  # 6. nothing but the control domain may run; then flash
-  o=$(dom0 $T_CALL 'xe vm-list power-state=running is-control-domain=false --minimal' 2>/dev/null); rc=$?
-  (( rc == 0 )) || undo_and_fail running-vm "could not list running VMs on dom0 (exit $rc); nothing was flashed"
-  [[ -z ${o//[[:space:]]/} ]] || undo_and_fail running-vm "a VM is still running on the host; nothing was flashed"
+  # 6. then flash
   (( stop_req )) && undo_and_fail stopped "stop requested before the flash; nothing was flashed"
   say "flashing: setup -s on dom0 (at most ${T_INSTALL} s)"
   o=$(fwd $(( T_INSTALL + 120 )) install "$scdir" "$up_dir" "$T_INSTALL" 2>&1); rc=$?
@@ -747,67 +574,39 @@ dom0_rpm() {
     (( stop_req )) && undo_and_fail stopped "stop requested after the flash (exit 1, reboot needed): the host was NOT rebooted; the new firmware activates at the next reboot"
     say "smart component exit 1: done, reboot needed"
     # Up to 30 min passed since the last check: nothing but the control domain may run now either.
-    o=$(dom0 $T_CALL 'xe vm-list power-state=running is-control-domain=false --minimal' 2>/dev/null); rc=$?
-    (( rc == 0 )) && [[ -z ${o//[[:space:]]/} ]] ||
+    cycle_assert_none_running ||
       undo_and_fail running-vm "a VM is running (or the list failed) after the flash: the host was NOT rebooted; the firmware is flashed and activates at the next reboot"
     say "xe host-disable + host-reboot"
     push "Firmware ${component} flashed; the host is rebooting"
-    rebooting=1
-    dom0 120 'h=$(xe host-list --minimal) && xe host-disable uuid=$h && xe host-reboot uuid=$h' >/dev/null 2>&1
-    say "host-reboot sent (ssh exit $?); waiting for a new dom0 boot id (at most ${T_DOM0_BACK} s)"
-    t0=$SECONDS
-    # Progress is read from the boot id alone, over the FULL limit: a NEW id = rebooted and back. "Never rebooted" is
-    # concluded only when dom0 answered with the OLD id on every read of the window, the last one included, and was never
-    # silent: a single silent read (dom0 going down) means the host is rebooting, and if no new id appears by the
-    # deadline the job ends dom0-timeout without touching the host or the guests (a host that went down and stayed down
-    # must not be "re-enabled" or have guests started against it; final review, Important 2).
-    local boot1="" went_away=0 last_read=""
-    sleep 60
-    while (( SECONDS - t0 < T_DOM0_BACK )); do
-      o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID ')
-      boot1=${o#BOOTID }
-      if [[ $boot1 =~ '^[0-9a-f-]{36}$' ]]; then last_read=$boot1; else last_read=""; went_away=1; fi
-      [[ -n $last_read && $last_read != $boot0 ]] && break
-      boot1=""
-      sleep 15
-    done
-    if [[ -z $boot1 ]] && (( ! went_away )) && [[ $last_read == $boot0 ]]; then
-      # dom0 answered with the OLD boot id throughout: the reboot never happened (host-disable or host-reboot refused).
-      # Enable the host again and bring the guests back; the flashed firmware activates at the next reboot.
-      rebooting=0
-      say "dom0 never rebooted (same boot id after ${T_DOM0_BACK} s): enabling the host again"
-      dom0 $T_CALL 'h=$(xe host-list --minimal) && xe host-enable uuid=$h' >/dev/null 2>&1 || say "WARNING xe host-enable failed"
+    cycle_host_reboot_send
+    # cycle_wait_boot: 0 = a new boot id; 10 = dom0 answered with the OLD id throughout (the reboot never happened; the
+    # host is enabled again); 11 = dom0 went away and no new id came (nothing touched: no host-enable, no guest start).
+    cycle_wait_boot $boot0 $T_DOM0_BACK; rc=$?
+    if (( rc == 10 )); then
+      # Bring the guests back; the flashed firmware activates at the next reboot.
       undo_and_fail reboot "the host did not reboot (same dom0 boot id after ${T_DOM0_BACK} s); host enabled again; the firmware is flashed and activates at the next reboot"
     fi
-    if [[ -z $boot1 ]]; then
+    if (( rc != 0 )); then
       push -e "Firmware ${component}: host did not come back after the reboot; check the iLO"
       fail dom0-timeout "dom0 did not come back with a new boot id within ${T_DOM0_BACK} s (firmware applied; guests NOT started; check the host from the iLO)"
     fi
-    rebooting=0
-    say "dom0 back (new boot id)"
-    # XO starts by itself (auto_poweron); start it from dom0 if it is still halted after the first check.
-    if [[ $(power_state $xo_uuid) != running ]]; then
-      sleep 60
-      [[ $(power_state $xo_uuid) == running ]] || dom0 $T_SHUT "xe vm-start uuid=$xo_uuid" >/dev/null 2>&1
-    fi
-    xo_wait $T_XO || undo_and_fail xo "XO's API did not answer within ${T_XO} s after the reboot (firmware applied)"
+    cycle_wait_xo || undo_and_fail xo "$CYCLE_DETAIL (firmware applied)"
     say "XO API answering; host-health until all PASS (at most ${T_HEALTH} s)"
   fi
   local health_ok=1
-  if [[ $hrc == 1 ]]; then health_wait || health_ok=0; fi
+  if [[ $hrc == 1 ]]; then cycle_health_wait || health_ok=0; fi
   (( health_ok )) && [[ $hrc == 1 ]] && say "host-health: all PASS"
 
   # 8. version back, package removed, guests back, Arc
   local now_v=$(read_version)
   fwd $T_CALL cleanup "$pkg_name" "$up_dir" 2>/dev/null | grep -q '^CLEANED' && say "package removed from dom0" || say "WARNING the package could not be removed from dom0"
   pkg_name="" up_dir=""
-  bring_back
+  cycle_bring_back
   local -a fails=()
   ver_same "$now_v" "$version" || fails+="version: the ${component} reports '${now_v:-nothing}', not ${version}"
   (( health_ok )) || fails+="health: host-health.sh did not pass within ${T_HEALTH} s"
   [[ -z $back_missing ]] || fails+="addresses: not back with an address: $back_missing"
-  local arc_bad
-  arc_bad=$(arc_check) || fails+="arc: Azure Arc not Connected after ${T_ARC} s on $arc_bad"
+  arc_bad=$(cycle_arc_check) || fails+="arc: Azure Arc not Connected after ${T_ARC} s on $arc_bad"
   if (( ${#fails} )); then
     local code=${fails[1]%%:*}
     (( ${#fails} > 1 )) && code=${code}+
