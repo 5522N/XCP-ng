@@ -312,9 +312,20 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 			const hs = { hw: { running: true, enabled: true, last_complete_tick: new Date().toISOString(), findings: [] as any[], a1_open: false, a2_open: false, host_reachable: true as boolean | null } as any, patch: false };
 			const sent: { prio: number; title: string; text: string }[] = [];
 			const ref: { w?: any } = {};
+			// Task 7 fix round 1 (review I1/M10): the fake lock judges staleness by its pid, as broker.ts lockJudge does: a
+			// record whose pid is dead is free (taken over by the next claimant), so a plan that leaves its lock on a dead pid
+			// is caught. lockSetPid answers whether the holder matched, as the real one does.
+			const lockAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e?.code === "EPERM"; } };
 			const x = world(root, name, { deps: {
 				hardwareStatus: () => hs.hw, xoUuid: "u-xo",
-				lockHeld: () => (hs.patch ? "the monthly patch run is in progress" : ref.w?.lock ? `held by ${ref.w.lock.holder}` : null),
+				lockHeld: () => (hs.patch ? "the monthly patch run is in progress" : ref.w?.lock && lockAlive(ref.w.lock.pid) ? `held by ${ref.w.lock.holder}` : null),
+				lockAcquire: (h: string, _o: string, lo?: { kind?: string; vms?: string[] }) => {
+					const cur = ref.w.lock;
+					if (cur && lockAlive(cur.pid)) return { ok: false, reason: `held by ${cur.holder}` };
+					ref.w.lock = { holder: h, pid: process.pid, ...(lo ? { opts: lo } : {}) };
+					return { ok: true };
+				},
+				lockSetPid: (h: string, pid: number) => { if (ref.w.lock?.holder !== h) return false; ref.w.lock.pid = pid; return true; },
 				push: async (prio: number, title: string, text: string) => { sent.push({ prio, title, text }); },
 				...extra } });
 			ref.w = x.w;
@@ -615,8 +626,10 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 		await H.pp.poll();
 		await sleep(300);
 		const out = Object.entries(ids).map(([k, id]) => { const d = H.disk(id); return `${k}:${d.status}:${existsSync(r1(H, id).log) ? "r1" : "-"}:${d.result === undefined ? "noresult" : "result"}:${d.job?.finished ? "fin" : "-"}`; });
-		check("resume: final state, missing state, invalid state → interrupted (as before)",
+		const look = H.sent.filter((x: any) => x.prio === 2);
+		check("resume: final state, missing state, invalid state → interrupted (as before); fix round 1 (M3): only the invalid file sends one priority-2 look push, fixed text",
 			out.every((o) => o.endsWith(":interrupted:-:noresult:fin")) && H.w.lock === undefined
+			&& look.length === 1 && look[0].text === "host cycle interrupted and its state file is unreadable: look at the host" && look[0].title === MAINT_PUSH_TITLE
 			&& Object.values(ids).every((id) => H.w.logs.some((l: string) => l.startsWith(`Plan interrupted** \`${id}\``) && l.includes("Exit none (process gone)"))), J(out));
 	});
 
@@ -630,8 +643,9 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 		await sleep(200);
 		const d = H.disk(id);
 		const said = H.w.notes.filter((n: string) => n.includes(id) && n.includes("the job wrapper is gone but its script still runs")).length;
-		check("Review Focus 4: a live run pid in the state file blocks the resume (status stays executing, no job started)",
-			d.status === "executing" && !existsSync(r1(H, id).log) && !d.resumes && H.w.lock?.holder === holderOf(id) && said === 1, J({ s: d.status, lock: H.w.lock, said }));
+		// Fix round 1 (I1): the lock record is pointed at the live script, so with the liveness rule it stays held.
+		check("Review Focus 4: a live run pid in the state file blocks the resume (status stays executing, no job started); the lock now names the script's pid",
+			d.status === "executing" && !existsSync(r1(H, id).log) && !d.resumes && H.w.lock?.holder === holderOf(id) && H.w.lock?.pid === process.pid && said === 1, J({ s: d.status, lock: H.w.lock, said }));
 	});
 
 	await guarded("t7 lock held", async () => {
@@ -748,9 +762,10 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 	});
 
 	// ---- Stop ----
-	/** host-maintenance.sh for Stop tests: traps TERM (writes a marker next to itself and exits 7), else runs for ~30 s. */
+	/** host-maintenance.sh for Stop tests: traps USR1, the owner's Stop (fix round 1, I3: writes a marker next to itself and
+	 *  exits 7), else runs for ~30 s. */
 	const termStub = (x: any) => writeFileSync(join(x.w.dir, "scripts", "host-maintenance.sh"),
-		'trap \'print -r -- term > ${0:A:h}/term-$2.mark; exit 7\' TERM\nprint -r -- "started"\ninteger i=0\nwhile (( i < 300 )); do sleep 0.1; i=i+1; done\nprint -r -- "MAINT_OK $1"\n');
+		'trap \'print -r -- usr1 > ${0:A:h}/term-$2.mark; exit 7\' USR1\nprint -r -- "started"\ninteger i=0\nwhile (( i < 300 )); do sleep 0.1; i=i+1; done\nprint -r -- "MAINT_OK $1"\n');
 	const runCycle = async (x: any, mode = "reboot") => {
 		const id = await propose(x, mode);
 		await x.pp.approve(id, x.signFor(id));
@@ -850,7 +865,7 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 		resumeStub(H);
 		const id = await propose(H);
 		orphan(H, id, {}, false);
-		writeState(H, id, "m-host_off.json");
+		writeState(H, id, "m-guests_down.json"); // fix round 1 (M1): a Stop blocks the resume only before the power action
 		H.w.lock = { holder: "someone-else", pid: process.pid };
 		await H.pp.poll();
 		const before = H.disk(id).status;
@@ -859,9 +874,125 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 		await H.pp.poll();
 		await sleep(200);
 		const d = H.disk(id);
-		check("stop: a resuming plan waiting for the lock → the next poll ends it interrupted, not resumed",
+		check("stop: a resuming plan waiting for the lock (state before the power action) → the next poll ends it interrupted, not resumed",
 			before === "resuming" && v.status === "resuming" && d.status === "interrupted" && d.result?.error === "stopped by the owner before it resumed" && !existsSync(r1(H, id).log) && H.w.lock === undefined,
 			J({ before, v: v.status, s: d.status, r: d.result }));
+	});
+
+	// ---- fix round 1 ----
+	await guarded("t7f1 stop after power action", async () => {
+		const H = hostWorld("hm7f1-stop-late");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id, { stop: { at: new Date().toISOString(), by: "owner", pid: 12345 } });
+		writeState(H, id, "m-host_off.json");
+		await H.pp.poll();
+		const d = H.disk(id);
+		await waitFor(r1(H, id).exit); await H.pp.poll();
+		check("fix round 1 (M1): a Stop recorded before the Mac restarted does not block the resume once the cycle has passed its power action (host_off)",
+			d.status === "resuming" && d.resumes === 1 && H.disk(id).status === "done", J({ s: d.status, r: d.resumes, fin: H.disk(id).status }));
+	});
+
+	await guarded("t7f1 no run line", async () => {
+		const H = hostWorld("hm7f1-norun");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-guests_down.json");
+		const f = cycleStatePath(H.w.dir, id);
+		writeFileSync(f, readFileSync(f, "utf8").split("\n").filter((l) => !l.startsWith('{"run"')).join("\n")); chmodSync(f, 0o600);
+		await H.pp.poll();
+		await sleep(200);
+		const d = H.disk(id);
+		check("fix round 1 (M2): no run line in the state file → interrupted, never resumed (nothing proves the script dead)",
+			d.status === "interrupted" && !existsSync(r1(H, id).log) && /recorded itself/.test(d.result?.error ?? "") && H.w.lock === undefined, J({ s: d.status, r: d.result }));
+	});
+
+	await guarded("t7f1 resume window", async () => {
+		const H = hostWorld("hm7f1-window");
+		// a resume that runs for a while without writing its own run line (the window right after a resume starts)
+		writeFileSync(join(H.w.dir, "scripts", "host-maintenance.sh"), 'print -r -- "args $#  $*"\nif [[ $1 == resume ]]; then integer i=0; while (( i < 300 )); do sleep 0.1; i=i+1; done; fi\nprint -r -- "MAINT_OK poweroff"\n');
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json");
+		await H.pp.poll();
+		const up = await waitText(r1(H, id).log, /args/);
+		const wrapper = H.disk(id).job.pid as number;
+		const ps = String(spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", env: { LC_ALL: "C" } }).stdout ?? "");
+		const m = ps.split("\n").map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).find((x) => x && Number(x[2]) === wrapper && x[3].includes("host-maintenance.sh"));
+		const spid = m ? Number(m[1]) : 0;
+		process.kill(wrapper, "SIGKILL"); // the resumed job's wrapper dies; its script runs on and has written no run line yet
+		await sleep(200);
+		await H.pp.poll(); await H.pp.poll();
+		const d = H.disk(id), lk = structuredClone(H.w.lock);
+		if (spid) { try { process.kill(spid, "SIGKILL"); } catch { /* already gone */ } }
+		check("fix round 1 (M2): right after a resume starts (the state's run line is still the dead earlier run), a killed wrapper with a live script → no second resume; the lock names the script",
+			up && spid > 0 && d.status === "resuming" && d.resumes === 1 && !existsSync(r1(H, id, 2).log) && lk?.holder === holderOf(id) && lk?.pid === spid, J({ up, spid, s: d.status, r: d.resumes, lk }));
+	});
+
+	await guarded("t7f1 save before start", async () => {
+		const H = hostWorld("hm7f1-savefirst");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json");
+		chmodSync(plansDir(H), 0o500); // the plan record cannot be written
+		let threw = false;
+		try { await H.pp.poll(); } catch { threw = true; }
+		chmodSync(plansDir(H), 0o700);
+		await sleep(200);
+		const d1 = H.disk(id), lock1 = H.w.lock, noJob = !existsSync(r1(H, id).log);
+		await H.pp.poll();
+		const d2 = H.disk(id);
+		await waitFor(r1(H, id).exit); await H.pp.poll();
+		check("fix round 1 (I2): a resume whose attempt cannot be saved starts nothing and releases the lock; the next poll (save works) resumes once",
+			threw && noJob && d1.status === "executing" && !d1.resumes && lock1 === undefined && d2.status === "resuming" && d2.resumes === 1 && H.disk(id).status === "done",
+			J({ threw, noJob, d1: [d1.status, d1.resumes], lock1, d2: [d2.status, d2.resumes], fin: H.disk(id).status }));
+	});
+
+	await guarded("t7f1 concurrent polls", async () => {
+		const H = hostWorld("hm7f1-concurrent");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json");
+		await Promise.all([H.pp.poll(), H.pp.poll(), H.pp.poll()]);
+		const d = H.disk(id);
+		await waitFor(r1(H, id).exit); await H.pp.poll();
+		check("fix round 1 (M10): three concurrent poll() calls with a resumable plan start exactly one job",
+			d.resumes === 1 && existsSync(r1(H, id).log) && !existsSync(r1(H, id, 2).log) && H.disk(id).status === "done", J({ r: d.resumes, fin: H.disk(id).status }));
+	});
+
+	await guarded("t7f1 one cycle at a time", async () => {
+		const H = hostWorld("hm7f1-onecycle");
+		resumeStub(H);
+		const a = await propose(H);
+		orphan(H, a, {}, false);
+		writeState(H, a, "m-host_off.json");
+		const b = await propose(H, "reboot");
+		await H.pp.approve(b, H.signFor(b));
+		H.w.lock = { holder: "someone-else", pid: process.pid };
+		await H.pp.poll(); // a waits in resuming
+		H.w.lock = undefined; // the lock frees before a's next poll
+		const got = await status(() => H.pp.execute(b));
+		const db = H.disk(b);
+		check("fix round 1 (M4): a host_maintenance plan cannot start while another host plan is resuming (423, stays approved, no job)",
+			H.disk(a).status === "resuming" && got === "423" && db.status === "approved" && !db.job, J({ a: H.disk(a).status, got, b: db.status }));
+	});
+
+	await guarded("t7f1 second stop", async () => {
+		const H = hostWorld("hm7f1-stop2");
+		termStub(H);
+		const id = await runCycle(H);
+		await waitText(join(plansDir(H), `${id}.log`), /started/);
+		const v1 = H.pp.stop(id, "owner (console)");
+		const v2 = H.pp.stop(id, "owner (CLI)");
+		const sent = H.w.notes.filter((n: string) => n.includes(id) && n.includes("SIGUSR1")).length;
+		await waitFor(mark(H, id), 5000);
+		await waitText(join(plansDir(H), `${id}.exit`), /^7\s*$/, 5000);
+		await H.pp.poll();
+		check("fix round 1 (M10): a second stop() records nothing new and does not signal again",
+			typeof v1.stop?.pid === "number" && v2.stop?.pid === v1.stop?.pid && v2.stop?.by === "owner (console)" && sent === 1, J({ v1: v1.stop, v2: v2.stop, sent }));
 	});
 
 	// ---- the auto-proposed "start guests" card ----
