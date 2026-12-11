@@ -52,7 +52,10 @@ AGENT_IDLE_COMPACT_IDLE_S=300
 # one recovery check runs: the alerts still wrong then are investigated as one batch, or one info line "maintenance
 # <why> ended; all clear" goes to the Watch feed. Guard, containment, hardware-critical and the agent's own alerts are
 # never folded. With "observe" every alert is triaged as before and the folding is only recorded and shown (Watch tab,
-# Incidents block); "off" turns it off. Patch-run locks and locks that name no VMs open no window. Needs up.sh.
+# Incidents block); "off" turns it off. Patch-run locks and locks that name no VMs open no window. A window lasts as
+# long as its lock: a maintenance lock held by `with-ops-lock.sh --maintenance "..." -- sleep 3h` keeps its window open
+# for the full 3 hours even if the work took 20 minutes, so release the lock (end the sleep) when the hand work is done.
+# A host window folds new alerts for at most 4 hours after it opened; later alerts are triaged as normal. Needs up.sh.
 AGENT_INCIDENTS=observe
 
 # Optional. The hourly log sweep (agent/src/logsweep.ts), in which this model classifies new kinds of journal
