@@ -447,7 +447,7 @@ cycle_state_path() {
 cycle_cs() {
   local o
   o=$(/usr/bin/python3 -I $here/lib/cycle-state.py "$@" 2>&1) && return 0
-  say "state file: ${${(f)o}[1]:-cycle-state.py failed}"
+  say "state file: ${${o%%$'\n'*}:-cycle-state.py failed}"
   return 1
 }
 
@@ -487,10 +487,14 @@ cycle_state_run() {
 # host_off step) and, for firmware, cs_fw_key cs_fw_component cs_fw_version cs_pkg_name cs_up_dir ("" for "-").
 # On success CYCLE_STATE is set to the file. Returns 1 (nothing set) when cycle-state.py refuses the file; a no-op
 # returning 0 when DRY is 1 or neither a file nor CYCLE_STATE is given.
+# NOT set by a load (the brief's list): down_uuids stays as it was (empty in a fresh process) and ap_changed stays 0. So
+# straight after a load cycle_bring_back / cycle_guests_up start and check NOTHING, and cycle_autopilot_restore does
+# nothing: a resuming caller must set down_uuids (e.g. to run_uuids once the guests went down) and ap_changed (from
+# ap_prior) itself, or this function must learn to (open question for the controller, Task 1 report).
 cycle_state_load() {
   local f=${1:-$CYCLE_STATE} o l
   [[ -z $f ]] || (( DRY )) && return 0
-  o=$(/usr/bin/python3 -I $here/lib/cycle-state.py load $f 2>&1) || { say "state file: ${${(f)o}[1]:-unreadable}"; return 1; }
+  o=$(/usr/bin/python3 -I $here/lib/cycle-state.py load $f 2>&1) || { say "state file: ${${o%%$'\n'*}:-unreadable}"; return 1; }
   local -a ru=() k=()
   local -A vn=() kv=()
   for l in ${(f)o}; do

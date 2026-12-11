@@ -151,11 +151,13 @@ T_HALT=2 T_SHUT=20 T_DOM0_BACK=3 T_XO=3 T_HEALTH=2 T_ADDR=2 T_ARC=2 T_CALL=20 T_
 DRY=${HC_DRY:-0} stop_req=0
 CYCLE_ACTOR="host-cycle-test (driver)" CYCLE_WHAT=test
 source $here/site.sh >/dev/null 2>&1 || { print "site.sh failed"; exit 99; }
-source $here/lib/host-cycle.zsh
-XO=$FWT_XO GA=$HC_GA GB=$HC_GB AGW=$HC_AGW
 gone_n=0 back_n=0
+# The gone hook is defined BEFORE the library is sourced: sourcing must not replace it with the default no-op (the
+# wait_boot and cycle_host_reboot cases count its calls). The back hook is defined after sourcing.
 cycle_on_gone() { gone_n=$((gone_n+1)); return 0; }
+source $here/lib/host-cycle.zsh
 cycle_on_back() { back_n=$((back_n+1)); return 0; }
+XO=$FWT_XO GA=$HC_GA GB=$HC_GB AGW=$HC_AGW
 report() {
   print -r -- "RC $1"; print -r -- "CODE $CYCLE_CODE"; print -r -- "DETAIL $CYCLE_DETAIL"
   print -r -- "DOWN ${(j:,:)down_uuids}"; print -r -- "REBOOTING $rebooting"; print -r -- "GONE $gone_n"; print -r -- "BACK $back_n"
@@ -260,7 +262,8 @@ MD=$t/home/.local/share/vmh000-xcpng/maintenance
 # ---------------- state file ----------------
 run_d state-init
 F=$(v FILE)
-[[ $(v I1) == 0 && -f $F && $(stat -f %Lp $F) == 600 && $(stat -f %Lp $MD) == 700 && $(v I2) == 1 ]] &&
+[[ $(v I1) == 0 && -f $F && $(stat -f %Lp $F) == 600 && $(stat -f %Lp $MD) == 700 && $(v I2) == 1 &&
+   $out == *"state file: ERROR init: the state file already exists"* ]] &&
   ok "cycle-state: init writes mode 600 in a 700 folder; a second init refuses" ||
   bad "cycle-state: init: I1 $(v I1) I2 $(v I2) file $(stat -f %Lp $F 2>&1) folder $(stat -f %Lp $MD 2>&1)"
 
