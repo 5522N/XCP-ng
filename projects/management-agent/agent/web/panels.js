@@ -317,11 +317,16 @@ function incidentsBlock(inc) {
 	if (!inc || typeof inc !== "object") return null;
 	const rows = Array.isArray(inc.windows) ? inc.windows : [];
 	const label = h("div", { id: "incidents-label", class: "section-label", text: `incidents · ${inc.mode ?? "?"} · ${rows.length}` });
-	if (inc.error) return h("div", { id: "incidents" }, label, h("div", { class: "hint", text: String(inc.error) }));
-	if (!rows.length) return h("div", { id: "incidents" }, label, h("div", { class: "hint", text: "No maintenance window seen yet. A lock that names VMs, a maintenance lock or a running plan opens one." }));
+	// Incon item 7: while the agent's lock/plan reads fail, one short line (built here from a time and a count, set as
+	// text). It shows in every branch below, the error and empty ones included. Not a section label, not a row: the
+	// ui-test counts both.
+	const r = inc.reads && typeof inc.reads === "object" ? inc.reads : null;
+	const reads = r ? [h("div", { id: "incidents-reads", class: "hint", text: `lock/plan reads failing since ${fmtDate(r.since).slice(11)} (${Number(r.fails) || 0})` })] : [];
+	if (inc.error) return h("div", { id: "incidents" }, label, ...reads, h("div", { class: "hint", text: String(inc.error) }));
+	if (!rows.length) return h("div", { id: "incidents" }, label, ...reads, h("div", { class: "hint", text: "No maintenance window seen yet. A lock that names VMs, a maintenance lock or a running plan opens one." }));
 	// Existing status classes only (app.css): all clear is ok; everything else (pending, re-investigated, observe) is info.
 	const tone = (o) => (/^all clear/.test(o) ? "ok" : "info");
-	return h("div", { id: "incidents" }, label,
+	return h("div", { id: "incidents" }, label, ...reads,
 		h("table", { class: "table" }, h("thead", {}, h("tr", {}, ...["window", "scope", "why", "from", "to", "folded", "mode", "outcome"].map((t) => h("th", { ...(t === "folded" ? { class: "n" } : {}), text: t })))),
 			h("tbody", {}, rows.map((r) => h("tr", { class: "inc-row", title: Object.entries(r.duties ?? {}).map(([d, n]) => `${d} ${n}`).join(", ") },
 				h("td", { class: "mono", text: String(r.id ?? "") }), h("td", { text: String(r.scope ?? "") }), h("td", { text: String(r.why ?? "") }),

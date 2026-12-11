@@ -202,8 +202,8 @@ const WATCH_ITEMS = [
 ];
 // Task 4b: the Watch tab's Incidents block (agent src/incidents-wire.ts incidentsView), placeholder names only. Four
 // windows: open (observe), checked in observe, re-investigated (on) and all clear (on). The "why" of the third carries
-// markup, which the console must show as text.
-const INCIDENTS = { mode: "observe", counts: { open: 1, pending: 0, checked: 3 }, windows: [
+// markup, which the console must show as text. Incon item 7: the agent's lock/plan reads have failed for 15 ticks.
+const INCIDENTS = { mode: "observe", counts: { open: 1, pending: 0, checked: 3 }, reads: { since: iso(0.25), fails: 15 }, windows: [
 	{ id: "plan:p-7f31aa00bb", scope: "db-01", why: "vm_clean_reboot", from: iso(0.1), to: null, folded: 1, duties: { health: 1 }, mode: "observe", outcome: "would have folded (observe); check after the window" },
 	{ id: "plan:p-7e02aa00bb", scope: "web-02", why: "patch_vm", from: iso(26), to: iso(25.8), folded: 2, duties: { health: 1, inventory: 1 }, mode: "observe", outcome: "would have folded (observe); would post all clear" },
 	{ id: "lock:2026-12-09T03:30:00.000Z", scope: "web-02, dev-01", why: "<b>kernel</b> work", from: iso(50), to: iso(49), folded: 3, duties: { health: 2, autopilot: 1 }, mode: "on", outcome: "re-investigated (1)" },
