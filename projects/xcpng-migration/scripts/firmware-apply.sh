@@ -180,6 +180,9 @@ cycle_on_gone() { cycle_state_step host_rebooting; return 0; }
 # finish <ok|failed> [<code> <detail>]: restore, record, push, then the final line, then exit. Never call it inside $( ).
 finish() {
   local st=$1 code=${2:-} detail=${3:-}
+  # The ending's lines go to the job's real stdout (job_out, see on_exit), even if finish was reached from inside a
+  # function call whose output is redirected.
+  exec 1>&${job_out:-1} 2>&1
   [[ -n $serve_pid ]] && { kill $serve_pid 2>/dev/null; serve_pid=""; }
   cycle_autopilot_restore
   if [[ $st == ok ]] && (( ap_restore_failed )); then st=failed code=autopilot detail="firmware applied, but the autopilot could not be switched back on"; fi
@@ -210,6 +213,11 @@ on_exit() {
   # The library's health output file, if a trap's exit ended the job inside cycle_health_wait (silent; every ending).
   (( $+functions[cycle_tmp_cleanup] )) && cycle_tmp_cleanup
   (( final_done )) && return
+  # Task 10 (as host-maintenance.sh, Task 2): the ending's lines go to the job's real stdout (job_out). A plain exit
+  # inside a redirected function call is safe without this (zsh 5.9 undoes the call's redirection while unwinding;
+  # exittest C4), but an exit made by a TRAP that runs inside such a call is not (host-maintenance.sh lost its last line
+  # that way). This script's traps do not exit today; the line keeps that from silently breaking if one ever does.
+  exec 1>&${job_out:-1} 2>&1
   [[ -n $serve_pid ]] && kill $serve_pid 2>/dev/null
   # Guests this job shut down come back (bounded: cycle_bring_back's own limits) unless the host is mid-reboot, where they
   # cannot; the line says which.
@@ -225,12 +233,17 @@ on_exit() {
   print -r -- "FIRMWARE_FAILED ${key_safe} aborted: the script stopped unexpectedly (exit $rc)$( (( flashed )) && print -r -- '; firmware may be applied' )${gnote}"
   exit 1
 }
+# job_out: a copy of the job's real stdout, taken before the EXIT trap is set. The traps, on_exit and finish write there,
+# never to wherever the current command's output goes (see the TERM traps below).
+job_out=1; exec {job_out}>&1
 trap on_exit EXIT
 # TERM/HUP/INT: noted, and acted on at the next checkpoint (between steps and inside every wait), never in the middle of
 # a step: a flash or a shutdown cut half-way is worse than finishing it. Returning 0 makes zsh carry on.
-TRAPTERM() { stop_req=1; say "stop requested (TERM): stopping at the next safe point"; return 0; }
-TRAPHUP()  { stop_req=1; say "stop requested (HUP): stopping at the next safe point"; return 0; }
-TRAPINT()  { stop_req=1; say "stop requested (INT): stopping at the next safe point"; return 0; }
+# The trap can run while a FUNCTION's redirection is in force (dom0 … >/dev/null 2>&1 around host-reboot, lim … >/dev/null
+# around the autopilot switch): its line then went to /dev/null (Task 10; exittest C1 now asserts it), so it goes to job_out.
+TRAPTERM() { stop_req=1; say "stop requested (TERM): stopping at the next safe point" >&$job_out; return 0; }
+TRAPHUP()  { stop_req=1; say "stop requested (HUP): stopping at the next safe point" >&$job_out; return 0; }
+TRAPINT()  { stop_req=1; say "stop requested (INT): stopping at the next safe point" >&$job_out; return 0; }
 
 # ----- version compare: the first dotted number in each text, field by field (2.82 = "iLO 4 v2.82" = "2.82 Feb 06 2023") -----
 vnum() { [[ $1 =~ '[0-9]+(\.[0-9]+)+' ]] && print -r -- $MATCH; }
