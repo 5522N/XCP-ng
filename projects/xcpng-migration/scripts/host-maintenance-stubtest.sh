@@ -10,7 +10,12 @@
 # every call; the checks read that log, the job's output and the state file. The time limits are shortened in the copy
 # with sed (reminders every loop, at most 3). The harness follows host-cycle-test.sh (whose iLO stub logs EVERY
 # argument, so a POST or an Actions/ path would show) and firmware-apply-stubtest.sh (the broker-like wrapper).
-# A Stop is delivered deterministically: a stub sends TERM to the pid in the state file's run line at a chosen call.
+# A Stop (USR1, the broker's) or an external TERM is delivered deterministically: a stub signals the job's pid (written
+# by the broker-like wrapper to the state folder's jobpid) at a chosen call: the older flags (term-on-shutdown,
+# term-at-read, term-on-reboot; USR1 unless the flag file "sig" says TERM) or usr1-at=<text> / term-at=<text> (the
+# usr1-at-n-th / term-at-n-th call whose log line contains <text>; default the first).
+# Task 3 adds resume (state fixtures written by lib/cycle-state.py itself, their run line naming a process that is gone)
+# and guests-up (the cycle's state file, the lock held for the guests-up plan's own id).
 # Usage: zsh host-maintenance-stubtest.sh     (PASS/FAIL per check; exit status = number of failures)
 set -u
 here=${0:A:h}
@@ -48,7 +53,7 @@ inj '# T_POLL in 5 s pieces' i abort-off || { print -r -- "FAIL  injection abort
 
 XO=00000000-0000-4000-8000-000000000008 AGW=00000000-0000-4000-8000-000000000001
 GA=00000000-0000-4000-8000-000000000002 GW=00000000-0000-4000-8000-000000000003 GB=00000000-0000-4000-8000-000000000004
-PLAN=p-stubmaint0001
+PLAN=p-stubmaint0001 GPLAN=p-stubguests001
 SF=$H/.local/share/vmh000-xcpng/maintenance/$PLAN.json
 # The fixture site.conf of firmware-apply-stubtest.sh, as it is.
 SITECONF="SITE_HOST_NAME=host-01
@@ -76,11 +81,27 @@ print -r -- "$SITECONF" > $X/site.conf
 # job_term (shared by the stubs): a signal to the job, found by the pid in the state file's run line: USR1 (the broker's
 # Stop, controller ruling) unless the flag file "sig" names another (TERM = the Mac shutting down).
 cat > $S.term.zsh <<'HMEOF'
+# The pid comes from the wrapper (jobpid), never from the state file: a resume fixture's file holds an older run line.
 job_term() {
-  local f=$HOME/.local/share/vmh000-xcpng/maintenance/$HMT_PLAN.json p
-  p=$(grep -o '"run":{"pid":[0-9]*' $f 2>/dev/null | head -1 | grep -o '[0-9]*$')
+  local p; p=$(<$FWT_STATE/jobpid) 2>/dev/null
   local sg=USR1; [[ -e $FWT_STATE/sig ]] && sg=$(<$FWT_STATE/sig)
   [[ -n $p ]] && { print -r -- "SIGNAL $sg $p" >> $FWT_STATE/calls; kill -$sg $p; }
+}
+# sig_at <logged call line>: the usr1-at / term-at flags. Each counts the calls whose line contains its text and, at the
+# count in <flag>-n (default 1), signals the job once (USR1 = the broker's Stop, TERM = the Mac shutting down).
+sig_at() {
+  local k sg f c want p
+  for k sg in usr1-at USR1 term-at TERM; do
+    f=$FWT_STATE/$k
+    [[ -e $f && ! -e $f.done ]] || continue
+    [[ $1 == *"$(<$f)"* ]] || continue
+    c=$(( $(cat $f.count 2>/dev/null || print 0) + 1 )); print $c > $f.count
+    want=1; [[ -e $f-n ]] && want=$(<$f-n)
+    (( c == want )) || continue
+    touch $f.done
+    p=$(<$FWT_STATE/jobpid) 2>/dev/null
+    [[ -n $p ]] && { print -r -- "SIGNAL $sg $p" >> $FWT_STATE/calls; kill -$sg $p; }
+  done
 }
 HMEOF
 # xo-api.sh: the VM list from the fake host (paused-<uuid> = Paused); clean_shutdown halts the VM unless stuck-<uuid>;
@@ -90,9 +111,12 @@ cat > $X/scripts/xo-api.sh <<'HMEOF'
 S=$FWT_STATE r=$1
 source $S.term.zsh
 print -r -- "xo $r" >> $S/calls
+sig_at "xo $r"
 [[ $(<$S/pw/$FWT_XO) == running ]] || exit 7
 # xo-silent: XO's API never answers once the host has rebooted or been powered on again
 [[ -e $S/xo-silent && -e $S/rebooted ]] && exit 7
+# xo-fail-once: the first call after the host came back fails (XO still booting)
+[[ -e $S/xo-fail-once && -e $S/rebooted && ! -e $S/xo-failed ]] && { touch $S/xo-failed; exit 7; }
 case $r in
   vms\?fields=*)
     print -n "["; sep="" i=20
@@ -118,8 +142,15 @@ cat > $X/scripts/ilo-redfish.sh <<'HMEOF'
 S=$FWT_STATE
 source $S.term.zsh
 print -r -- "ilo ${ILO_USER_ITEM:-admin} ${ILO_PW_ITEM:-ILO_ADMIN_PASSWORD} $*" >> $S/calls
+sig_at "ilo $*"
+[[ -e $S/ilo-dead ]] && exit 0   # ilo-dead: the iLO gives no answer at all
 case $1 in
   Systems/1/)
+    # on-reads=N: a shutdown already in flight: N reads On, then the host goes off by itself (dom0 silent from then)
+    if [[ ! -e $S/off && -e $S/on-reads ]]; then
+      oc=$(( $(cat $S/oncount 2>/dev/null || print 0) + 1 )); print $oc > $S/oncount
+      (( oc > $(<$S/on-reads) )) && { touch $S/off; print '{"PowerState":"Off"}'; exit 0; }
+    fi
     if [[ -e $S/off ]]; then
       c=$(( $(cat $S/offcount 2>/dev/null || print 0) + 1 )); print $c > $S/offcount
       [[ -e $S/term-at-read && $(<$S/term-at-read) == $c ]] && job_term
@@ -136,7 +167,9 @@ esac
 HMEOF
 cat > $X/scripts/autopilot-ctl.sh <<'HMEOF'
 #!/bin/zsh
+source $FWT_STATE.term.zsh
 print -r -- "autopilot $1 actor=${VMH000_ACTOR-}" >> $FWT_STATE/calls
+sig_at "autopilot $1"
 print -r -- "{\"enabled\": $([[ $1 == on ]] && print true || print false)}" > ~/.local/share/vmh000-xcpng/autopilot.json
 # term-on-autopilot: the first switch-off also sends TERM to the job (this stub <- lim's perl <- the job), before the
 # job has written its recorded line
@@ -148,7 +181,9 @@ HMEOF
 # host-health.sh: logs HOST_HEALTH_OFF_S; unhealthy = FAIL (exit 1)
 cat > $X/scripts/host-health.sh <<'HMEOF'
 #!/bin/zsh
+source $FWT_STATE.term.zsh
 print -r -- "host-health off_s=${HOST_HEALTH_OFF_S-unset}" >> $FWT_STATE/calls
+sig_at "host-health"
 [[ -e $FWT_STATE/unhealthy ]] && { print "FAIL  SD config backup: fixture"; exit 1; }
 print "PASS  all"; exit 0
 HMEOF
@@ -165,6 +200,7 @@ cat > $B/ssh <<'HMEOF'
 S=$FWT_STATE cmd=${@[-1]}
 source $S.term.zsh
 print -r -- "ssh $cmd" >> $S/calls
+sig_at "ssh $cmd"
 case $cmd in
   "bash -s -- "*)
     cat > /dev/null
@@ -172,6 +208,12 @@ case $cmd in
     case $a[1] in
       bootid)
         [[ -e $S/off ]] && exit 255
+        # silent-reads=N: dom0 silent for N bootid reads (rebooting), then back with the new id
+        if [[ -e $S/silent-reads ]]; then
+          sc=$(( $(cat $S/silentcount 2>/dev/null || print 0) + 1 )); print $sc > $S/silentcount
+          (( sc <= $(<$S/silent-reads) )) && exit 255
+          touch $S/rebooted; print running > $S/pw/$FWT_XO
+        fi
         if [[ -e $S/dead ]]; then [[ -e $S/answered ]] && exit 255; touch $S/answered; print "BOOTID 11111111-1111-1111-1111-111111111111"
         elif [[ -e $S/rebooted ]]; then print "BOOTID 22222222-2222-2222-2222-222222222222"
         else print "BOOTID 11111111-1111-1111-1111-111111111111"; fi ;;
@@ -182,6 +224,7 @@ case $cmd in
   "xe vm-list power-state=running"*)
     l=""; [[ -e $S/ghost ]] && l="99999999-9999-4999-8999-999999999999,"
     for f in $S/pw/*(N); do [[ $(<$f) == running ]] && l+="${f:t},"; done; print -r -- "${l%,}" ;;
+  *host-param-get*enabled*) [[ -e $S/disabled ]] && print false || print true ;;   # disabled: host-disable was sent
   *host-reboot*)
     [[ -e $S/noreboot ]] && exit 1
     [[ -e $S/dies ]] && { touch $S/dead; exit 0; }
@@ -204,8 +247,16 @@ chmod +x $B/* $X/scripts/*.sh
 # script under a broker-like wrapper holding the maintenance lock for broker-plan:p-stubmaint0001. A flag k=v writes v
 # into the flag file k; a bare flag creates it. Sets out rc last calls steps final_held; keeps a copy of the state
 # file (with its folder mode) under $t/saved/<case name> for the broker reader check at the end.
+#   <mode> resume runs "resume p-stubmaint0001"; guests-up runs "guests-up p-stubmaint0001 p-stubguests001" with the lock
+#   held for the guests-up plan (the state file read is still the cycle's). LOCKPLAN=<id> holds the lock for another
+#   plan instead; HMS=<file name> runs another copy of the script from the same folder.
+#   Extra flags read here: all-halted (every VM halted), ap=off (the autopilot switch reads off), ap-new (the switch file
+#   is dated one hour AFTER now, i.e. changed since any fixture's recorded line; otherwise it is dated one hour before).
 run_scn() {
   local name=$1 mode=$2; shift 2
+  local -a jargs=($mode $PLAN); local lp=$PLAN
+  [[ $mode == guests-up ]] && { jargs=(guests-up $PLAN $GPLAN); lp=$GPLAN; }
+  [[ -n ${LOCKPLAN-} ]] && lp=$LOCKPLAN
   command rm -rf -- $S $H/.local/share/vmh000-xcpng/maintenance; mkdir -p $S/pw
   print -r -- "$GA guest-a
 $AGW agent-gw
@@ -215,17 +266,26 @@ $XO xo" > $S/vms
   local u; for u in $GA $AGW $GB $GW $XO; do print running > $S/pw/$u; done
   : > $S/calls
   local f; for f in "$@"; do [[ $f == *=* ]] && print -r -- ${f#*=} > $S/${f%%=*} || touch $S/$f; done
-  print '{"enabled": true}' > $H/.local/share/vmh000-xcpng/autopilot.json
+  [[ -e $S/all-halted ]] && for u in $GA $AGW $GB $GW $XO; do print halted > $S/pw/$u; done
+  local apf=$H/.local/share/vmh000-xcpng/autopilot.json
+  # ap-keep: the switch file exactly as the previous run left it (content and time: the real ordering, R11)
+  if [[ ! -e $S/ap-keep ]]; then
+    [[ -e $S/ap && $(<$S/ap) == off ]] && print '{"enabled": false}' > $apf || print '{"enabled": true}' > $apf
+    # The switch file's time, set explicitly (a resume compares it with the recorded line's time; never a second boundary)
+    if [[ -e $S/ap-new ]]; then touch -t $(date -v+1H +%Y%m%d%H%M.%S) $apf; else touch -t $(date -v-1H +%Y%m%d%H%M.%S) $apf; fi
+  fi
   print -r -- "# LOG" > $X/LOG.md
   print -r -- "| When | Where | What | Undo |" > $X/CHANGES.md
   [[ -n ${PRESTATE-} ]] && { mkdir -p -m 700 ${SF:h}; command cp -f $PRESTATE $SF; chmod 600 $SF; }
-  out=$(env -u HOSTMAINT_DRYRUN HOME=$H PATH=$B:$PATH FWT_STATE=$S FWT_XO=$XO HMT_PLAN=$PLAN \
+  out=$(env -u HOSTMAINT_DRYRUN HOME=$H PATH=$B:$PATH FWT_STATE=$S FWT_XO=$XO HMT_PLAN=$lp \
         zsh -c '
           # as the broker: the lock (kind maintenance, holder broker-plan:<plan id>) records THIS wrapper pid, and the
-          # job is a child of the wrapper (not its last command, so not exec'"'"'d)
+          # job is a child of the wrapper (not its last command, so not exec'"'"'d); its pid goes to jobpid for the stubs
           L=~/.local/share/vmh000-xcpng/ops.lock; rm -rf $L; mkdir -p $L
           print -r -- "{\"holder\":\"broker-plan:$HMT_PLAN\",\"op\":\"x\",\"pid\":$$,\"since\":\"2026-12-11T00:00:00Z\",\"kind\":\"maintenance\"}" > $L/owner.json
-          zsh "$@" 2>&1; r=$?; exit $r' job $X/scripts/host-maintenance.sh $mode $PLAN 2>&1); rc=$?
+          zsh "$@" 2>&1 &
+          print $! > $FWT_STATE/jobpid
+          wait $!; r=$?; exit $r' job $X/scripts/${HMS:-host-maintenance.sh} $jargs 2>&1); rc=$?
   local -a lines=("${(@f)out}"); last=$lines[-1]
   calls=$(<$S/calls)
   steps="" final_held=""
@@ -443,12 +503,266 @@ for k in final torn open; do
   ! has "autopilot " && ! has "clean_shutdown" && ! has "xe vm-start" && ok "M14 $k: no autopilot call, no shutdown, no start" || bad "M14 $k: something changed"
 done
 
+# ================= Task 3: Stop at every step (first runs) =================
+# ---------------- S1 Stop while the running guests are being recorded ----------------
+run_scn s1 reboot "usr1-at=vms?fields=uuid,name_label"
+[[ $rc == 1 && $last == "MAINT_FAILED reboot stopped: "* ]] && ok "S1 Stop during recording: MAINT_FAILED reboot stopped" || bad "S1: rc $rc last '$last'"
+has "SIGNAL USR1 " && ! has "clean_shutdown" && ! has "vm-shutdown" && ! has "autopilot " && ok "S1 nothing shut down, the autopilot never switched" || bad "S1 something changed"
+# The recorded line comes after the recording, so a Stop there leaves no state file at all (nothing to resume).
+[[ ! -e $SF && -z "$(pushes)" ]] && ok "S1 no state file (the Stop came before the recorded line), no push" || bad "S1 state file or push: $(pushes | tr '\n' '|')"
+
+# ---------------- S2 Stop during guests down ----------------
+run_scn s2 reboot usr1-at=clean_shutdown
+[[ $rc == 1 && $last == "MAINT_FAILED reboot stopped: "* ]] && ok "S2 Stop during guests down: MAINT_FAILED reboot stopped" || bad "S2: rc $rc last '$last'"
+! has "host-disable" && has "xe vm-start uuid=$GA" && ok "S2 the halted guest started again, no host-disable" || bad "S2 back-out wrong"
+[[ ${steps##*,} == stopped && $final_held == false ]] && ap_restored && ok "S2 final stopped guests_held false, autopilot restored" || bad "S2 steps $steps held $final_held"
+[[ "$(pushes)" == "PUSH maintenance: guests shutting down
+PUSH maintenance stopped before the host went down: guests restarted" ]] && ok "S2 push 'maintenance stopped before the host went down: guests restarted'" || bad "S2 pushes: $(pushes | tr '\n' '|')"
+
+# ---------------- S3 Stop during the reboot ----------------
+run_scn s3 reboot usr1-at=host-reboot
+[[ $rc == 0 && $last == "MAINT_OK reboot" && $out == *"stop requested after the host went down: finishing the cycle"* ]] && ok "S3 Stop at host-reboot: the cycle finishes MAINT_OK reboot, 'finishing the cycle' logged" || bad "S3: rc $rc last '$last'"
+[[ ${steps##*,} == done ]] && ok "S3 final done" || bad "S3 steps $steps"
+
+# ---------------- S4 Stop in the power-off wait (the first iLO read after host_off) ----------------
+run_scn s4 poweroff off-reads=50 term-at-read=2
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff stopped: "* ]] && ok "S4 Stop in the power-off wait: MAINT_FAILED poweroff stopped" || bad "S4: rc $rc last '$last'"
+[[ ${steps##*,} == stopped && $final_held == true ]] && ok "S4 final stopped guests_held true" || bad "S4 steps $steps held $final_held"
+[[ $out == *$'\n'"PUSH maintenance stopped: host is off, guests are down; power on and approve 'start guests' when ready"* ]] && ! has "xe vm-start" && ap_left_off &&
+  ok "S4 the 'stopped: host is off' push, no vm-start, autopilot not switched on" || bad "S4 pushes or calls wrong: $(pushes | tr '\n' '|')"
+(( $(cat $S/offcount) <= 3 )) && ok "S4 ended at once ($(cat $S/offcount) iLO reads)" || bad "S4 the wait went on ($(cat $S/offcount) reads)"
+
+# ---------------- S5 Stop during guests up ----------------
+run_scn s5 reboot "usr1-at=xe vm-start"
+[[ $rc == 0 && $last == "MAINT_OK reboot" ]] && ok "S5 Stop during guests up: MAINT_OK reboot" || bad "S5: rc $rc last '$last'"
+(( $(starts_of $AGW) == 1 && $(starts_of $GA) == 1 && $(starts_of $GB) == 1 && $(starts_of $GW) == 1 )) && has "azcmagent show" && ok "S5 every guest started, the checks ran" || bad "S5 guests or checks missing"
+
+# ---------------- S6 (Task 2 review m1) Stop during the LAST running-VM check before host-shutdown ----------------
+run_scn s6 poweroff "usr1-at=xe vm-list power-state=running" usr1-at-n=2
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff stopped: "* ]] && ok "S6 Stop during the last running-VM check: MAINT_FAILED poweroff stopped" || bad "S6: rc $rc last '$last'"
+[[ $(print -r -- "$calls" | grep -c 'xe vm-list power-state=running') == 2 ]] && ! has "host-shutdown" && ! has "host-disable" && ok "S6 the Stop came in the second (last) check and no host-disable/host-shutdown was sent" || bad "S6 power action sent or wrong check"
+has "xe vm-start uuid=$XO" && has "xe vm-start uuid=$GA" && [[ ${steps##*,} == stopped && $final_held == false ]] && ap_restored && ok "S6 guests started again, final stopped guests_held false, autopilot restored" || bad "S6 steps $steps held $final_held"
+[[ $out == *$'\n'"PUSH maintenance stopped before the host went down: guests restarted"* ]] && ok "S6 push 'stopped before the host went down: guests restarted'" || bad "S6 pushes: $(pushes | tr '\n' '|')"
+
+# ---------------- S7 (m2) Stop during the iLO read that returns On: the cycle finishes ----------------
+run_scn s7 poweroff off-reads=2 term-at-read=3
+[[ $rc == 0 && $last == "MAINT_OK poweroff" ]] && ok "S7 Stop during the iLO read that reads On: MAINT_OK poweroff" || bad "S7: rc $rc last '$last'"
+[[ $out == *"stop requested after the host came back: finishing the cycle"* && $out != *"ending the wait"* ]] && ok "S7 says 'stop requested after the host came back: finishing the cycle', never 'ending the wait'" || bad "S7 wording: $(print -r -- "$out" | grep -i stop | tr '\n' '|')"
+
+# ---------------- S8 (m3) TERM during the back-out after an unexpected exit: a last line is still printed ----------
+# zsh runs the EXIT handler on to its end even when a trap inside it exits, so the TERM is noted, the back-out finishes
+# and the usual aborted line is the last one (the review's "no last line at all" does not happen).
+run_scn s8 reboot abort-down "term-at=xe vm-start"
+has "SIGNAL TERM " && [[ $out == *"terminated during the back-out after an unexpected exit: finishing the back-out"* ]] && ok "S8 the TERM reached the job during the error back-out and was noted" || bad "S8 TERM not delivered or not noted"
+[[ $last == "MAINT_FAILED reboot aborted: the script stopped unexpectedly (exit 3); guests started again"* ]] && (( $(starts_of $GA) == 1 && $(starts_of $GW) == 1 )) &&
+  ok "S8 the back-out finished (every guest started) and the aborted line is the last line" || bad "S8: rc $rc last '$last'"
+[[ ${steps##*,} == failed && $final_held == false ]] && ok "S8 final failed guests_held false" || bad "S8 steps $steps held $final_held"
+
+# ================= Task 3: resume =================
+# fx <name> <mode> <ap_prior> [step[:k=v…]…]: a state fixture written by lib/cycle-state.py itself: the recorded line (the
+# five guests in the fake host's order, boot0 = the fake host's first boot id), a run line naming a process that is
+# already gone (the dead first run), then each step. Prints the file's path.
+fx() {
+  local name=$1 m=$2 ap=$3; shift 3
+  local d=$t/fx/$name CS=$X/scripts/lib/cycle-state.py f st sp
+  mkdir -p -m 700 $d; f=$d/$PLAN.json
+  /usr/bin/python3 -I $CS init $f "$(jq -cn --arg m $m --arg ap $ap --arg p $PLAN --arg xo $XO --arg agw $AGW --arg ga $GA --arg gb $GB --arg gw $GW \
+    '{job:"maintenance",mode:$m,plan:$p,boot0:"11111111-1111-1111-1111-111111111111",xo_uuid:$xo,agw_uuid:$agw,ap_prior:$ap,
+      guests:[{uuid:$ga,name:"guest-a"},{uuid:$agw,name:"agent-gw"},{uuid:$gb,name:"guest-b"},{uuid:$gw,name:"guest-w"},{uuid:$xo,name:"xo"}]}')" >/dev/null || return 1
+  /bin/sleep 30 >/dev/null 2>&1 & sp=$!
+  /usr/bin/python3 -I $CS run $f $sp >/dev/null; kill $sp 2>/dev/null; wait $sp 2>/dev/null
+  for st in "$@"; do /usr/bin/python3 -I $CS step $f ${(s.:.)st} >/dev/null || return 1; done
+  print -r -- $f
+}
+# fx_age <file> <step> <hours>: date that step's line <hours> back (the only hand edit of a fixture; it stays valid)
+fx_age() { sed -i '' -E "s/(\"step\":\"$2\",\"at\":\")[^\"]+/\\1$(date -u -v-$3H +%Y-%m-%dT%H:%M:%SZ)/" $1; }
+runs_in() { grep -c '"run":{' $SF; }
+none_started() { ! has "xe vm-start"; }
+no_power() { ! has "host-disable" && ! has "host-reboot" && ! has "host-shutdown"; }
+# A copy with the REAL reminder values (every other limit still shortened), for R4b
+command cp -f $X/scripts/host-maintenance.sh $X/scripts/hm-realremind.sh
+sed -i '' -e 's/^T_REMIND_FIRST=0$/T_REMIND_FIRST=7200/' -e 's/^T_REMIND_EVERY=0$/T_REMIND_EVERY=21600/' -e 's/^T_REMIND_MAX=3$/T_REMIND_MAX=20/' $X/scripts/hm-realremind.sh
+grep -q '^T_REMIND_EVERY=21600$' $X/scripts/hm-realremind.sh || bad "R4b the real reminder copy could not be made"
+
+# ---------------- R1 resume "recorded" with one guest halted (a TERM during guests down, before guests_down) -------
+PRESTATE=$(fx r1 reboot on) run_scn r1 resume "pw/$GA=halted" ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED reboot resumed: "* ]] && ok "R1 resume recorded: MAINT_FAILED reboot resumed" || bad "R1: rc $rc last '$last'"
+(( $(starts_of $GA) == 1 && $(starts_of $AGW) + $(starts_of $GB) + $(starts_of $GW) + $(starts_of $XO) == 0 )) && ok "R1 only the halted guest was started" || bad "R1 starts wrong"
+no_power && ok "R1 no host-disable, host-reboot or host-shutdown" || bad "R1 a power call was sent"
+has "autopilot on" && ok "R1 autopilot switched back on" || bad "R1 autopilot not restored"
+[[ "$(pushes)" == "PUSH maintenance stopped before the host went down: guests restarted" ]] && ok "R1 the only push: 'maintenance stopped before the host went down: guests restarted'" || bad "R1 pushes: $(pushes | tr '\n' '|')"
+[[ $steps == "recorded,failed" && $final_held == false && $(runs_in) == 2 ]] && ok "R1 steps recorded,failed guests_held false; the resume wrote its own run line" || bad "R1 steps $steps held $final_held runs $(runs_in)"
+
+# ---------------- R2 resume "guests_down" (all halted, host up, old boot id) ----------------
+PRESTATE=$(fx r2 reboot on guests_down) run_scn r2 resume all-halted ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED reboot resumed: "* ]] && ok "R2 resume guests_down: MAINT_FAILED reboot resumed" || bad "R2: rc $rc last '$last'"
+has "host-enable" && no_power && ok "R2 xe host-enable sent, no power action" || bad "R2 host calls wrong"
+(( $(starts_of $XO) == 1 && $(first_line_no "xe vm-start uuid=$XO") < $(first_line_no "xe vm-start uuid=$AGW") && $(first_line_no "xe vm-start uuid=$AGW") < $(first_line_no "xe vm-start uuid=$GA") )) &&
+  (( $(starts_of $GB) == 1 && $(starts_of $GW) == 1 )) && ok "R2 every guest started: XO first, then the gateway, then the rest" || bad "R2 start order wrong"
+[[ "$(pushes)" == "PUSH maintenance stopped before the host went down: guests restarted" ]] && has "autopilot on" && [[ ${steps##*,} == failed && $final_held == false ]] &&
+  ok "R2 the 'guests restarted' push, autopilot on, final failed guests_held false" || bad "R2 steps $steps held $final_held pushes $(pushes | tr '\n' '|')"
+
+# ---------------- R2b resume "guests_down" with dom0 silent and the iLO unreadable: fail closed ----------------
+PRESTATE=$(fx r2b poweroff on guests_down) run_scn r2b resume all-halted off ilo-dead ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff resumed: dom0 did not answer; guests not started"* ]] && ok "R2b dom0 silent: MAINT_FAILED poweroff resumed: dom0 did not answer; guests not started" || bad "R2b: rc $rc last '$last'"
+none_started && no_power && ! has "host-enable" && ok "R2b no vm-start, no host call" || bad "R2b host or guests touched"
+[[ $out == *$'\n'"PUSH! maintenance FAILED: resumed"* && $out != *"guests restarted"* ]] && ok "R2b PUSH! maintenance FAILED: resumed, no 'guests restarted' push" || bad "R2b pushes: $(pushes | tr '\n' '|')"
+[[ ${steps##*,} == failed && $final_held == true ]] && ! has "autopilot on" && [[ $last == *"; autopilot left off" ]] && ok "R2b final failed guests_held true, autopilot left off (said)" || bad "R2b steps $steps held $final_held"
+
+# ---------------- R2n resume "guests_down" but dom0 answers with a NEW boot id (the power action landed) -----------
+# Deviation (report): no blind back-out onto a host that went down unchecked: XO, host-health and the hold, as host_back.
+PRESTATE=$(fx r2n poweroff on guests_down) run_scn r2n resume all-halted rebooted unhealthy ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff health: "* ]] && ok "R2n poweroff, new boot id, unhealthy: MAINT_FAILED poweroff health (held)" || bad "R2n: rc $rc last '$last'"
+(( $(starts_of $GA) + $(starts_of $GB) + $(starts_of $GW) + $(starts_of $AGW) == 0 )) && [[ ${steps##*,} == held_unhealthy && $final_held == true && $out != *"guests restarted"* ]] &&
+  ok "R2n no guest started but XO, held_unhealthy, no 'guests restarted' push" || bad "R2n steps $steps held $final_held"
+PRESTATE=$(fx r2m reboot on guests_down) run_scn r2m resume all-halted rebooted ap=off
+[[ $rc == 0 && $last == "MAINT_OK reboot" && $steps == "recorded,guests_down,host_back,guests_up,checks_ok,done" ]] && no_power &&
+  ok "R2m reboot, new boot id, healthy: the cycle finishes MAINT_OK reboot through host_back" || bad "R2m: rc $rc last '$last' steps $steps"
+
+# ---------------- R3 resume "host_rebooting" (the host is already back on a new boot id) ----------------
+PRESTATE=$(fx r3 reboot on guests_down host_rebooting) run_scn r3 resume all-halted rebooted ap=off
+[[ $rc == 0 && $last == "MAINT_OK reboot" ]] && ok "R3 resume host_rebooting: MAINT_OK reboot" || bad "R3: rc $rc last '$last'"
+no_power && (( $(starts_of $GA) == 1 && $(starts_of $AGW) == 1 )) && ok "R3 no reboot call, guests started" || bad "R3 calls wrong"
+[[ $steps == "recorded,guests_down,host_rebooting,host_back,guests_up,checks_ok,done" && $out != *"PUSH host rebooting"* ]] && ok "R3 steps …,host_rebooting,host_back,…,done (no second host_rebooting, no second 'host rebooting' push)" || bad "R3 steps $steps"
+
+# ---------------- R4 resume "host_off" (the owner powers on after two reads); host_off from the file ---------------
+F=$(fx r4 poweroff on guests_down host_off); fx_age $F host_off 3
+PRESTATE=$F run_scn r4 resume all-halted off off-reads=2 ap=off
+[[ $rc == 0 && $last == "MAINT_OK poweroff" ]] && ok "R4 resume host_off: MAINT_OK poweroff" || bad "R4: rc $rc last '$last'"
+offs=$(print -r -- "$calls" | grep -m1 '^host-health off_s=' | grep -o '[0-9]*$')
+(( ${offs:-0} >= 10800 )) && ok "R4 the file's host_off time (3 h ago) drives the wait: HOST_HEALTH_OFF_S=$offs" || bad "R4 off_s '$offs'"
+nr=$(pushes | grep -c '^PUSH host still off: guests are down$')
+(( nr >= 1 && nr <= 3 )) && [[ $steps == "recorded,guests_down,host_off,host_back,guests_up,checks_ok,done" ]] && ok "R4 reminders $nr (at most 3), steps …,host_off,host_back,…,done" || bad "R4 reminders $nr steps $steps"
+no_power && ok "R4 no power action sent" || bad "R4 a power call was sent"
+
+# ---------------- R4b resume "host_off" 20 h old, real reminder values: no reminder burst ----------------
+F=$(fx r4b poweroff on guests_down host_off); fx_age $F host_off 20
+# The 2/8/14/20 h slots are all overdue and skipped; the next is at 26 h, so NO reminder at all (a naive start, with the
+# next slot at the host_off time or 2 h after it, would send one at the first check).
+PRESTATE=$F HMS=hm-realremind.sh run_scn r4b resume all-halted off off-reads=3 ap=off
+nr=$(pushes | grep -c '^PUSH host still off: guests are down$')
+[[ $rc == 0 && $last == "MAINT_OK poweroff" ]] && (( nr == 0 )) && ok "R4b 20 h off, real reminder slots: no reminder (overdue slots skipped), MAINT_OK poweroff" || bad "R4b: rc $rc last '$last' reminders $nr"
+
+# ---------------- R4s a resumed power-off wait honours the Stop (USR1) ----------------
+PRESTATE=$(fx r4s poweroff on guests_down host_off) run_scn r4s resume all-halted off off-reads=50 usr1-at=Systems/1/
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff stopped: "* && ${steps##*,} == stopped && $final_held == true ]] && none_started && ! has "autopilot on" &&
+  ok "R4s Stop in a resumed power-off wait: stopped, guests held, no start, autopilot left off" || bad "R4s: rc $rc last '$last' steps $steps"
+
+# ---------------- R5 resume "host_back" after a power-off, host unhealthy: held ----------------
+PRESTATE=$(fx r5 poweroff on guests_down host_off host_back) run_scn r5 resume all-halted rebooted unhealthy ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff health: "* ]] && ok "R5 resume host_back, unhealthy: MAINT_FAILED poweroff health" || bad "R5: rc $rc last '$last'"
+(( $(starts_of $GA) + $(starts_of $GB) + $(starts_of $GW) + $(starts_of $AGW) == 0 )) && [[ $steps == "recorded,guests_down,host_off,host_back,held_unhealthy" && $final_held == true ]] && ! has "autopilot on" &&
+  ok "R5 held_unhealthy (no second host_back), no guest started, autopilot left off" || bad "R5 steps $steps held $final_held"
+
+# ---------------- R6 resume "guests_up" with every guest running ----------------
+PRESTATE=$(fx r6 reboot on guests_down host_rebooting host_back guests_up) run_scn r6 resume rebooted ap=off
+[[ $rc == 0 && $last == "MAINT_OK reboot" ]] && none_started && ok "R6 resume guests_up: no xe vm-start at all, MAINT_OK reboot" || bad "R6: rc $rc last '$last'"
+[[ $steps == "recorded,guests_down,host_rebooting,host_back,guests_up,checks_ok,done" ]] && has "azcmagent show" && ok "R6 the checks ran; steps end guests_up,checks_ok,done" || bad "R6 steps $steps"
+
+# ---------------- R7 resume "checks_ok": only the autopilot ----------------
+R7F=$(fx r7 reboot on guests_down host_rebooting host_back guests_up checks_ok)
+PRESTATE=$R7F run_scn r7 resume rebooted ap=off
+[[ $rc == 0 && $last == "MAINT_OK reboot" ]] && ok "R7 resume checks_ok: MAINT_OK reboot" || bad "R7: rc $rc last '$last'"
+[[ $calls == "autopilot on actor="* && $(print -r -- "$calls" | wc -l | tr -d ' ') == 1 ]] && ok "R7 the only call is the autopilot's" || bad "R7 calls: $(print -r -- "$calls" | tr '\n' '|')"
+[[ ${steps##*,} == done ]] && ok "R7 final done" || bad "R7 steps $steps"
+PRESTATE=$R7F run_scn r7b resume rebooted ap=off ap-new
+[[ $rc == 0 && $last == "MAINT_OK reboot" && -z $calls && $out == *"changed after the cycle was recorded"* ]] && ok "R7b the switch file changed since the recorded line: autopilot left alone, said in one line" || bad "R7b: rc $rc calls '$calls'"
+PRESTATE=$R7F run_scn r7c resume rebooted
+[[ $rc == 0 && $last == "MAINT_OK reboot" && -z $calls ]] && ok "R7c the autopilot already on: no autopilot call" || bad "R7c: rc $rc calls '$calls'"
+
+# ---------------- R8 a final cycle is never resumed ----------------
+for fs in done failed:guests_held=0 stopped:guests_held=1 held_unhealthy:guests_held=1; do
+  F=$(fx r8-${fs%%:*} reboot on guests_down host_rebooting host_back $fs); command cp -f $F $t/r8-before.json
+  PRESTATE=$F run_scn r8-${fs%%:*} resume rebooted ap=off
+  [[ $rc == 1 && $last == "MAINT_FAILED reboot state: "*"already ended (${fs%%:*}); nothing to resume" && -z $calls ]] && cmp -s $SF $t/r8-before.json &&
+    ok "R8 ${fs%%:*}: MAINT_FAILED reboot state: already ended, no call, file unchanged" || bad "R8 ${fs%%:*}: rc $rc last '$last' calls '$calls'"
+done
+
+# ---------------- R9 a hand-corrupted state file ----------------
+F=$(fx r9 reboot on guests_down); print -r -- '{"step":"host_off","at":"yesterday"}' >> $F; command cp -f $F $t/r9-before.json
+PRESTATE=$F run_scn r9 resume ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED "*" state: "* && -z $calls ]] && cmp -s $SF $t/r9-before.json && ok "R9 corrupted file: MAINT_FAILED … state:, no call, file unchanged" || bad "R9: rc $rc last '$last' calls '$calls'"
+
+# ---------------- R10 resume under a lock held for another plan ----------------
+F=$(fx r10 reboot on guests_down); command cp -f $F $t/r10-before.json
+PRESTATE=$F LOCKPLAN=p-otherplan0001 run_scn r10 resume all-halted ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED resume lock: "* && -z $calls ]] && cmp -s $SF $t/r10-before.json && ok "R10 lock held for another plan: MAINT_FAILED resume lock, nothing touched" || bad "R10: rc $rc last '$last'"
+
+# ---------------- R11 a TERM during guests down, then the broker's resume: the halted guests come back -------------
+run_scn r11a reboot "term-at=clean_shutdown" term-at-n=2
+[[ $rc == 143 && $steps == recorded ]] && ok "R11 TERM at the second shutdown: exit 143, last step recorded" || bad "R11a: rc $rc steps $steps"
+command cp -f $SF $t/r11.json
+PRESTATE=$t/r11.json run_scn r11b resume "pw/$GA=halted" "pw/$GB=halted" ap-keep
+[[ $rc == 1 && $last == "MAINT_FAILED reboot resumed: "* ]] && (( $(starts_of $GA) == 1 && $(starts_of $GB) == 1 && $(starts_of $GW) + $(starts_of $AGW) + $(starts_of $XO) == 0 )) && no_power &&
+  ok "R11 the resume starts exactly the two halted guests and ends resumed" || bad "R11b: rc $rc last '$last'"
+has "autopilot on" && ok "R11 the switch file as the first run left it (its own off, then its recorded line) passes the gate: autopilot on" || bad "R11 autopilot not restored with the real switch file"
+
+# ---------------- fix round 1 (review I1): a resume from guests_down whose power action may be in flight ------------
+# R2c poweroff, dom0 silent, the iLO reads Off: the power-off landed before its marker: host_off, the wait, health
+PRESTATE=$(fx r2c poweroff on guests_down) run_scn r2c resume all-halted off off-reads=2 ap=off
+[[ $rc == 0 && $last == "MAINT_OK poweroff" && $steps == "recorded,guests_down,host_off,host_back,guests_up,checks_ok,done" ]] &&
+  ok "R2c dom0 silent, iLO Off: host_off written, the owner's wait, MAINT_OK poweroff" || bad "R2c: rc $rc last '$last' steps $steps"
+! has "host-enable" && has "host-health off_s=" && [[ $out == *$'\n'"PUSH host is off: safe to work on it"* ]] && ok "R2c no host-enable, health with HOST_HEALTH_OFF_S, the 'host is off' push" || bad "R2c calls or pushes wrong"
+# R2d poweroff, old boot id, host DISABLED, the iLO On for two reads then Off by itself
+PRESTATE=$(fx r2d poweroff on guests_down) run_scn r2d resume all-halted disabled on-reads=2 off-reads=2 ap=off
+[[ $rc == 0 && $last == "MAINT_OK poweroff" && $steps == "recorded,guests_down,host_off,host_back,guests_up,checks_ok,done" ]] &&
+  ok "R2d host disabled on its old boot id, iLO going Off: host_off, wait, MAINT_OK poweroff" || bad "R2d: rc $rc last '$last' steps $steps"
+! has "host-enable" && has "host-health off_s=" && (( $(first_line_no "xe vm-start") == 0 || $(first_line_no "xe vm-start") > $(first_line_no "host-health") )) &&
+  ok "R2d no host-enable at all, no guest started before host-health" || bad "R2d host-enable or an early start"
+# R2e reboot, dom0 silent for three reads, then the new boot id
+PRESTATE=$(fx r2e reboot on guests_down) run_scn r2e resume all-halted silent-reads=3 ap=off
+[[ $rc == 0 && $last == "MAINT_OK reboot" && $steps == "recorded,guests_down,host_rebooting,host_back,guests_up,checks_ok,done" ]] &&
+  ok "R2e reboot in flight (dom0 silent, then a new id): the reboot wait, MAINT_OK reboot" || bad "R2e: rc $rc last '$last' steps $steps"
+! has "host-enable" && no_power && ok "R2e no host-enable, no power action sent" || bad "R2e host calls wrong"
+# R2f poweroff, old boot id, host enabled, iLO On: proven not sent: the back-out as before
+PRESTATE=$(fx r2f poweroff on guests_down) run_scn r2f resume all-halted ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff resumed: "* ]] && has "host-enable" && (( $(starts_of $GA) == 1 && $(starts_of $XO) == 1 )) && no_power &&
+  ok "R2f old id, enabled, iLO On: back-out, MAINT_FAILED poweroff resumed" || bad "R2f: rc $rc last '$last'"
+# R2g poweroff, old boot id, host disabled, the iLO never reads Off: Task 2's not-off (enable, guests back)
+PRESTATE=$(fx r2g poweroff on guests_down) run_scn r2g resume all-halted disabled on-reads=100000 ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff not-off: "* ]] && has "host-enable" && has "xe vm-start uuid=$GA" && [[ $final_held == false ]] &&
+  ok "R2g never Off on the old id: MAINT_FAILED poweroff not-off, host enabled, guests back" || bad "R2g: rc $rc last '$last' held $final_held"
+(( $(first_line_no "host-enable") > $(first_line_no "host-param-get") )) && ok "R2g host-enable only after the T_OFF wait" || bad "R2g order"
+# R2s (review m1) a Stop during the resume's dom0 read, then a NEW boot id: the cycle finishes (XO still booting)
+PRESTATE=$(fx r2s reboot on guests_down) run_scn r2s resume all-halted rebooted xo-fail-once usr1-at=bootid ap=off
+[[ $rc == 0 && $last == "MAINT_OK reboot" && $out == *"finishing the cycle"* ]] && has "SIGNAL USR1 " && ok "R2s Stop then a new boot id: the cycle finishes MAINT_OK reboot (XO's slow start waited for)" || bad "R2s: rc $rc last '$last'"
+
+# ================= Task 3: guests-up =================
+# ---------------- G1 after held_unhealthy: XO first, the gateway, the rest; Arc; autopilot ----------------
+PRESTATE=$(fx g1 poweroff on guests_down host_off host_back held_unhealthy:guests_held=1) run_scn g1 guests-up all-halted rebooted ap=off
+[[ $rc == 0 && $last == "MAINT_OK guests-up" ]] && ok "G1 guests-up: MAINT_OK guests-up" || bad "G1: rc $rc last '$last'"
+(( $(first_line_no "xe vm-start uuid=$XO") > 0 && $(first_line_no "xe vm-start uuid=$XO") < $(first_line_no "xe vm-start uuid=$AGW") && $(first_line_no "xe vm-start uuid=$AGW") < $(first_line_no "xe vm-start uuid=$GA") &&
+   $(starts_of $GB) == 1 && $(starts_of $GW) == 1 )) && ok "G1 XO first, then the gateway, then the rest" || bad "G1 start order wrong"
+has "azcmagent show" && has "autopilot on" && ! has "host-health" && no_power && ok "G1 Arc checked, autopilot on, no host-health, no power call" || bad "G1 calls wrong"
+[[ $steps == "recorded,guests_down,host_off,host_back,held_unhealthy,guests_up,checks_ok,done" ]] && ok "G1 the cycle's state ends …,held_unhealthy,guests_up,checks_ok,done" || bad "G1 steps $steps"
+[[ "$(pushes)" == "PUSH maintenance done: all guests up" ]] && ok "G1 push 'maintenance done: all guests up'" || bad "G1 pushes: $(pushes | tr '\n' '|')"
+
+# ---------------- G2 guests-up refused ----------------
+F=$(fx g2a reboot on guests_down host_rebooting host_back guests_up checks_ok done); command cp -f $F $t/g2a-before.json
+PRESTATE=$F run_scn g2a guests-up ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED guests-up state: "* && -z $calls ]] && cmp -s $SF $t/g2a-before.json && ok "G2 a done cycle: MAINT_FAILED guests-up state, no call, file unchanged" || bad "G2a: rc $rc last '$last' calls '$calls'"
+F=$(fx g2b poweroff on guests_down host_off stopped:guests_held=1); command cp -f $F $t/g2b-before.json
+PRESTATE=$F run_scn g2b guests-up all-halted off ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED guests-up host-off: "* ]] && none_started && ! has "autopilot " && cmp -s $SF $t/g2b-before.json && ok "G2 dom0 silent: MAINT_FAILED guests-up host-off, nothing started, file unchanged" || bad "G2b: rc $rc last '$last'"
+PRESTATE=$F LOCKPLAN=$PLAN run_scn g2c guests-up all-halted rebooted ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED guests-up lock: "* && -z $calls ]] && ok "G2 lock held for the cycle's id, not this plan's: lock" || bad "G2c: rc $rc last '$last'"
+
+# ---------------- G4 TERM during guests-up: exit 143, no final line ----------------
+PRESTATE=$(fx g4 poweroff on guests_down host_off host_back held_unhealthy:guests_held=1) run_scn g4 guests-up all-halted rebooted "term-at=xe vm-start" ap=off
+[[ $rc == 143 && $last == "MAINT_FAILED guests-up aborted: terminated"* && ${steps##*,} == held_unhealthy ]] && ok "G4 TERM during guests-up: exit 143, no step appended" || bad "G4: rc $rc last '$last' steps $steps"
+
+# ---------------- G3 a cycle that never reached guests_down: nothing to start ----------------
+PRESTATE=$(fx g3 reboot on failed:guests_held=0) run_scn g3 guests-up
+[[ $rc == 0 && $last == "MAINT_OK guests-up" ]] && none_started && ok "G3 never went down: no vm-start, MAINT_OK guests-up" || bad "G3: rc $rc last '$last'"
+
 # ---------------- the broker's reader accepts what the job wrote ----------------
-# maintenance.ts readCycleState (Task 5) on the state files of M1, M2, M5, M8, M12b and M12: each must read ok, with
-# the final step and guests_held the job meant.
+# maintenance.ts readCycleState (Task 5) on the state files of M1, M2, M5, M8, M12b and M12, and Task 3's resumed R1,
+# R2b, R4 (two run lines) and G1 (steps after a final line): each must read ok, with the final step and guests_held
+# the job meant.
 MTS=${here:h:h}/management-agent/broker/maintenance.ts
 if [[ -r $MTS ]] && command -v node >/dev/null; then
-  for want in "m1 done false" "m2 done false" "m5 held_unhealthy true" "m8 failed true" "m12b stopped false" "m12 stopped true"; do
+  for want in "m1 done false" "m2 done false" "m5 held_unhealthy true" "m8 failed true" "m12b stopped false" "m12 stopped true" \
+              "r1 failed false" "r4 done false" "r2b failed true" "g1 done false"; do
     w=(${=want})
     r=$(node --input-type=module -e '
       const [mts, dir, plan] = process.argv.slice(1);

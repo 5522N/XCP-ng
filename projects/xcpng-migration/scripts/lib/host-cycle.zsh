@@ -9,10 +9,11 @@
 # UUID_RE) and declares the globals below. Before calling ANY function the caller sets:
 #   here (the scripts folder), P (its parent, the project folder), the time limits T_HALT T_SHUT T_DOM0_BACK T_XO
 #   T_HEALTH T_ADDR T_ARC T_CALL (plus T_OFF for cycle_host_poweroff), DRY (1 = dry run), stop_req (1 = a stop was
-#   requested; set by the caller's TERM/HUP/INT traps), CYCLE_ACTOR (autopilot-ctl.sh's VMH000_ACTOR text), CYCLE_WHAT
-#   (the word in "autopilot switched off for the <what>"), and site.conf loaded through scripts/site.sh.
+#   requested; set by the caller's Stop trap: USR1 in host-maintenance.sh, TERM/HUP/INT in firmware-apply.sh),
+#   CYCLE_ACTOR (autopilot-ctl.sh's VMH000_ACTOR text), CYCLE_WHAT (the word in "autopilot switched off for the <what>"), and site.conf loaded through scripts/site.sh.
 # Optional hooks the caller may define (before or after sourcing): cycle_on_gone (cycle_wait_boot: the host was seen
-# going down or back, called once), cycle_on_back (cycle_host_reboot: dom0 and XO are back, before host-health).
+# going down or back, called once), cycle_on_back (cycle_host_reboot: dom0 and XO are back, before host-health),
+# cycle_pre_power (cycle_host_poweroff: the last word before the shutdown is sent; non-zero = do not send it).
 # Every message is one line through say(), control characters replaced; a PUSH line carries no site value.
 
 # ----- globals owned by the library (typeset -g: the caller's EXIT handler reads them, and the library may be sourced
@@ -301,6 +302,9 @@ cycle_assert_none_running() {
 # Default hooks: no-ops, defined only when the caller has not defined its own (sourcing must not replace a caller's).
 (( $+functions[cycle_on_gone] )) || cycle_on_gone() { return 0; }
 (( $+functions[cycle_on_back] )) || cycle_on_back() { return 0; }
+# cycle_pre_power (cycle_host_poweroff, after its running-VM check, just before the shutdown is sent): status 0 = send it,
+# anything else = do not (return 2 "stopped"). The default always sends.
+(( $+functions[cycle_pre_power] )) || cycle_pre_power() { return 0; }
 
 # cycle_host_reboot_send: xe host-disable + host-reboot on dom0 (the caller has checked that no VM runs).
 #   sets rebooting=1 (an EXIT handler must not start guests against a rebooting host); returns 0 (the ssh status is only
@@ -406,6 +410,8 @@ print(v if v in ("On", "Off") else "")' 2>/dev/null
 #   EXIT handler never starts guests against a host that is off or going off; back to 0 only on return 20
 #   returns 0 (the iLO reads Off), or with CYCLE_CODE/CYCLE_DETAIL set:
 #     1  running-vm: the running-VM check failed (nothing was sent)
+#     2  stopped: the caller's hook cycle_pre_power refused after that check (a Stop arrived during it; nothing was
+#        sent, rebooting stays 0; host_maintenance Task 3, Task 2 review m1)
 #     20 not-off: the iLO never read Off and dom0 still answers with boot0 (the shutdown did not happen): it has run
 #        xe host-enable; the caller brings the guests back (plan ruling 5)
 #     21 not-off: the iLO never read Off and dom0 does not answer, or answers with ANOTHER boot id (the host restarted;
@@ -413,6 +419,9 @@ print(v if v in ("On", "Off") else "")' 2>/dev/null
 cycle_host_poweroff() {
   local t0 o b
   cycle_assert_none_running || { CYCLE_CODE=running-vm; return 1; }
+  # The LAST look before the power action: the check above is one ssh call, and a Stop that arrives during it must
+  # still keep the shutdown from being sent. The hook (default: always go on) decides; nothing has been sent yet.
+  cycle_pre_power || { cycle_fail stopped "stop requested before the power action was sent" 2; return; }
   rebooting=1
   dom0 120 'h=$(xe host-list --minimal) && xe host-disable uuid=$h && xe host-shutdown uuid=$h' >/dev/null 2>&1
   say "host-shutdown sent (ssh exit $?); waiting for the iLO to read the power Off (at most ${T_OFF} s)"

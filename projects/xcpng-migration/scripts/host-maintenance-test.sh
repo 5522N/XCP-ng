@@ -52,6 +52,16 @@ dry poweroff
 print -r -- "$out" | grep -q '^PUSH' && bad "dry run poweroff: a PUSH line was printed" || ok "dry run poweroff: no PUSH line"
 [[ -z $(find $t/home -type f 2>/dev/null) ]] && ok "dry run poweroff: no file written under HOME" || bad "dry run poweroff: files under HOME"
 
+# resume and guests-up dry runs (Task 3): their own last line, nothing read or written, no PUSH
+for dm in "resume p-drytest00001" "guests-up p-drytest00001 p-drytest00002"; do
+  w=(${=dm})
+  out=$(env -u HOSTMAINT_DRYRUN HOSTMAINT_DRYRUN=1 HOME=$t/home zsh $S $w 2>&1); rc=$?
+  lines=("${(@f)out}")
+  [[ $rc == 0 && $lines[-1] == "MAINT_DRYRUN $w[1] nothing changed" ]] && ok "dry run $w[1]: exit 0, last line MAINT_DRYRUN $w[1] nothing changed" || bad "dry run $w[1]: rc $rc last '$lines[-1]'"
+  print -r -- "$out" | grep -q '^PUSH' && bad "dry run $w[1]: a PUSH line" || ok "dry run $w[1]: no PUSH line"
+  [[ -z $(find $t/home -type f 2>/dev/null) ]] && ok "dry run $w[1]: no file written under HOME" || bad "dry run $w[1]: files under HOME"
+done
+
 # ---- HOSTMAINT_DRYRUN takes only "1" ----
 for v in true yes 0 2 " 1"; do
   for m in reboot poweroff; do
@@ -75,8 +85,10 @@ argcase "reboot without a plan id" "MAINT_FAILED reboot args: " reboot
 argcase "poweroff with a malformed plan id" "MAINT_FAILED poweroff args: " poweroff P-UPPER00001
 argcase "plan id too short" "MAINT_FAILED reboot args: " reboot p-short
 argcase "an extra argument" "MAINT_FAILED reboot args: " reboot p-drytest00001 extra
-argcase "resume (Task 3)" "MAINT_FAILED resume args: not implemented yet" resume p-drytest00001
-argcase "guests-up (Task 3)" "MAINT_FAILED guests-up args: not implemented yet" guests-up p-drytest00001 p-drytest00002
+# Task 3: resume and guests-up are implemented; run live with no ops lock they stop at the lock check, in one line
+argcase "resume with no lock" "MAINT_FAILED resume lock: " resume p-drytest00001
+argcase "guests-up with no lock" "MAINT_FAILED guests-up lock: " guests-up p-drytest00001 p-drytest00002
+argcase "guests-up with the same id twice" "MAINT_FAILED guests-up args: " guests-up p-drytest00001 p-drytest00001
 argcase "resume with a malformed plan id" "MAINT_FAILED resume args: " resume nope
 argcase "guests-up with one plan id" "MAINT_FAILED guests-up args: " guests-up p-drytest00001
 
