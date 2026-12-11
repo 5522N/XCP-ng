@@ -96,6 +96,21 @@ for (const st of ["queued", "placed"]) {
 	delete (noAbort.deps as any).abort;
 	await checkOpen(from, noAbort.deps);
 	check("without an abort the give-up still reports, saying the run was not stopped", /not stopped/.test(noAbort.posted[0]?.r.reason ?? ""));
+	// m1 (3b review): the run finished while it was being stopped. The status is read again after abort(); "done" posts the
+	// real answer (marked late) and keeps its verdict, instead of "did not finish ... aborted".
+	const raced = world("placed", "SUMMARY: expected: reboot for the patch\nEVIDENCE: y", T0 + OPEN_GIVE_UP_MS);
+	let reads = 0;
+	raced.deps.status = async () => (reads++ === 0 ? "placed" : "done");
+	const ro = await checkOpen(from, raced.deps);
+	check("m1: a run that is done when re-read after abort() posts its real answer as a late report, once",
+		raced.aborted.join() === "42" && raced.posted.length === 1 && raced.posted[0].r.status === "done" && raced.posted[0].opts.late === true && raced.posted[0].opts.conv === late.conv && raced.finished() === 1, JSON.stringify(raced.posted));
+	check("m1: ... and its SUMMARY comes back as the verdict", ro.kind === "done" && (ro as any).verdict === "expected: reboot for the patch", JSON.stringify(ro));
+	// A re-read that fails after abort() keeps today's report.
+	const failedReread = world("placed", "", T0 + OPEN_GIVE_UP_MS);
+	let reads2 = 0;
+	failedReread.deps.status = async () => { if (reads2++ === 0) return "placed"; throw new Error("store busy"); };
+	await checkOpen(from, failedReread.deps);
+	check("m1: a failed re-read after abort() still posts the 'did not finish' report", failedReread.posted.length === 1 && failedReread.posted[0].r.status === "working" && failedReread.finished() === 0);
 }
 // ---- lanes (fix round 2, owner's decision): guard and containment alerts skip the ordinary queue -------------------
 {

@@ -84,6 +84,18 @@ export async function checkOpen(open: OpenRecord, deps: OpenDeps): Promise<OpenO
 		if (!(Number.isFinite(from) && deps.now() - from >= OPEN_GIVE_UP_MS)) return { kind: "busy" };
 		let stopped = "not stopped (no abort available)";
 		if (deps.abort) { try { stopped = await deps.abort(open); } catch (e: any) { stopped = `abort failed: ${String(e?.message ?? e).slice(0, 80)}`; } }
+		// m1 (3b review): the run may have finished while it was being stopped (abort waits until the conversation is idle).
+		// Read the status again; if it is done, post the real answer (late) and keep its verdict. A failed re-read or any
+		// other status keeps the "did not finish" report below.
+		let after: string | undefined;
+		try { after = await deps.status(open.id); } catch { after = undefined; }
+		if (after === "done") {
+			try {
+				const verdict = await deps.post(await deps.finish(open.id), open.id, { late: true, conv: open.conv });
+				deps.log(`triage: open investigation (submission ${open.id}) finished while it was being stopped; its report is posted late`);
+				return { kind: "done", verdict };
+			} catch (e: any) { deps.log(`triage: open investigation (submission ${open.id}) finished but could not be posted: ${String(e?.message ?? e).slice(0, 120)}`); }
+		}
 		deps.log(`triage: open investigation (submission ${open.id}) still running after ${OPEN_GIVE_UP_MS / 60_000} min; ${stopped}`);
 		try { await deps.post({ submission_id: open.id, status: "working", reason: `still running after ${OPEN_GIVE_UP_MS / 60_000} minutes; ${stopped}` }, open.id, { late: true, conv: open.conv }); } catch { /* logged by post */ }
 		return { kind: "done" };
