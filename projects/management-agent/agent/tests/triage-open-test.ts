@@ -219,6 +219,13 @@ check("the late line is one plain line", !LATE_LINE.includes("\n") && /^LATE REP
 	check("main.ts: the seam refuses a lane that the caller OR the state file says is busy (N4, I-B), before any write, and merges the file into what it writes",
 		/if \(current\[field\] \|\| after\[field\] \|\| disk\?\.\[field\]\) throw new Error/.test(seam) && seam.indexOf("throw new Error(`an investigation is still open") < seam.indexOf("saveTriageState(current)")
 		&& /current = mergeOnDisk\(current, disk\);/.test(seam) && /after = mergeOnDisk\(after, disk\);/.test(seam));
+	// Incon M3: the recovery window id rides in the seam's `after` (one save with the open record), is read back from the
+	// file, and a window already recorded is never submitted again; N2/N3 glue.
+	check("main.ts: the recovery's window id is saved by the seam with its open record, read back, and consulted (M3)",
+		/investigate: async \(batch, w\) => \{ st = await investigateBatch\(batch, 0, st, \{ \.\.\.st, recoveries: withRecoveryId\(st\.recoveries, w\.id\) \}, "ordinary"\); \}/.test(tick)
+		&& /submittedBefore: \(w\) => !!st\.recoveries\?\.includes\(w\.id\)/.test(tick) && /const rids = parseRecoveryIds\(v\.recoveries\);/.test(src));
+	check("main.ts: the pass-over count moves only after the pick's batch was submitted (N2), and the waiting alerts reach recoveryMayTake (N3)",
+		tick.indexOf("st = await investigateBatch(pick.plan.todo") < tick.indexOf('otherTook: pick.lane === "ordinary"') && /pickWaiting: pick\.plan\?\.left \?\? \[\]/.test(tick));
 	check("main.ts: the seam doc keeps the two-calls-in-one-tick rule", /TWO CALLS IN ONE TICK: pass the first call's RETURN value as the second call's `current`/.test(src));
 	check("main.ts: the seam submits and returns without waiting (no settle in it); the open record carries since and watchFrom",
 		!/settle\(/.test(seam) && /\[field\]: open/.test(seam) && /since: now, watchFrom: now/.test(seam));
