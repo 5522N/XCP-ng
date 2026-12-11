@@ -1,0 +1,96 @@
+// hostplans-ui-test.ts: offline tests for the console side of host maintenance (roadmap 2.1, task 9): the agent's
+// /api/approvals `running` list, the Stop route and the job-lines route in src/ui.ts, and a pin that MCP offers no Stop.
+// No broker, no model, no host, no Docker: the broker is a stub of globalThis.fetch that records every call.
+// Run: node projects/management-agent/agent/tests/hostplans-ui-test.ts   (PASS/FAIL per check; exit 1 on a failure)
+// Fixtures use placeholder plan ids only (the pre-commit hook refuses site values in tracked files).
+import { EventEmitter } from "node:events";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+// site.ts refuses to load without these: documentation values only, set before the dynamic imports.
+for (const [k, v] of Object.entries({ SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.11", SITE_AGW: "192.0.2.12", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" }))
+	process.env[k] ??= v;
+const { createUi } = await import("../src/ui.ts");
+
+let fails = 0;
+const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
+
+// ---- stub broker: replies by path (after /v1/), { status, body }; every call recorded.
+let replies: Record<string, { status: number; body: unknown }> = {};
+const calls: { path: string; method: string; body: any }[] = [];
+globalThis.fetch = (async (url: string, init: any = {}) => {
+	const path = String(url).replace(/^.*?\/v1\//, "");
+	calls.push({ path, method: init.method ?? "GET", body: init.body ? JSON.parse(init.body) : undefined });
+	const r = Object.hasOwn(replies, path) ? replies[path] : { status: 404, body: { error: `no route ${path}` } };
+	return new Response(JSON.stringify(r.body), { status: r.status });
+}) as unknown as typeof fetch;
+
+const fakeReq = (method: string) => { const r: any = new EventEmitter(); Object.assign(r, { method, headers: { "x-requested-with": "vmh000-ui" }, destroyed: false, destroy() { r.destroyed = true; } }); return r; };
+const fakeRes = () => { const r: any = { status: 0, body: "", headersSent: false, writeHead(s: number) { r.status = s; r.headersSent = true; return r; }, write(c: any) { r.body += String(c); return true; }, end(c?: any) { if (c !== undefined) r.body += String(c); return r; } }; return r; };
+const harness = { snapshot: async () => ({ byId: {}, items: [], status: {} }), commit: async () => {}, signal: async () => ({ kind: "delivered" }) };
+const ui = createUi({ harness, context: {}, broker: { url: "http://broker.invalid", token: "t".repeat(40) }, log: () => {}, conversationByName: async () => undefined, simplify: (e: any) => e, textOf: () => "" } as any);
+const send = async (method: string, path: string) => {
+	const req = fakeReq(method), res = fakeRes();
+	const done = ui.handleAuthed(req, res, new URL(`http://agent${path}`));
+	if (method === "POST") { req.emit("data", "{}"); }
+	req.emit("end");
+	const handled = await done;
+	return { handled, status: res.status, json: res.body ? JSON.parse(res.body) : undefined };
+};
+
+const ID = "p-hm9test0001";
+const plan = (id: string, verb: string, status: string, age: number, extra: any = {}) => ({ id, verb, status, summary: `s ${id}`, created: new Date(Date.UTC(2026, 11, 11) - age * 60_000).toISOString(), expires: new Date(Date.UTC(2026, 11, 11)).toISOString(), ...extra });
+
+// 1. The stop route forwards to the broker with by "owner (console)"; 404 and 409 pass through; other failures are 502.
+{
+	replies = { [`plans/${ID}/stop`]: { status: 200, body: { id: ID, status: "executing" } } };
+	calls.length = 0;
+	const r = await send("POST", `/api/plans/${ID}/stop`);
+	check("the stop route forwards to the broker with by 'owner (console)'",
+		r.handled && r.status === 200 && calls.length === 1 && calls[0].method === "POST" && calls[0].path === `plans/${ID}/stop` && JSON.stringify(calls[0].body) === JSON.stringify({ by: "owner (console)" }), JSON.stringify({ r, calls }));
+	for (const [code, want] of [[404, 404], [409, 409], [500, 502]] as const) {
+		replies = { [`plans/${ID}/stop`]: { status: code, body: { error: `x${code}` } } };
+		const e = await send("POST", `/api/plans/${ID}/stop`);
+		check(`the stop route passes broker ${code} through as ${want}`, e.status === want && /x\d+/.test(e.json?.error ?? ""), JSON.stringify(e));
+	}
+	calls.length = 0;
+	const bad = await send("POST", "/api/plans/p-abc/stop");
+	check("a stop for a malformed plan id is not routed to the broker", calls.length === 0 && bad.status !== 200, JSON.stringify(bad));
+}
+
+// 2. The job route: lines clamped to 1..40 (default 15), output passed on as data.
+{
+	replies = { [`plans/${ID}/job?lines=15`]: { status: 200, body: { output: "a" } }, [`plans/${ID}/job?lines=40`]: { status: 200, body: { output: "b" } }, [`plans/${ID}/job?lines=1`]: { status: 200, body: { output: "c" } } };
+	const got: string[] = [];
+	for (const q of ["", "?lines=9999", "?lines=0", "?lines=-5", "?lines=abc", "?lines=40"]) { calls.length = 0; const r = await send("GET", `/api/plans/${ID}/job${q}`); got.push(`${r.status}:${calls[0]?.path.split("=")[1]}`); }
+	check("the job route clamps lines to 1..40 (default 15)", got.join(" ") === "200:15 200:40 200:1 200:1 200:15 200:40", got.join(" "));
+}
+
+// 3. `running` lists executing and resuming host plans beyond the 10 recent, whatever their age; `recent` keeps its 10.
+{
+	const decided = Array.from({ length: 12 }, (_, i) => plan(`p-dec${String(i).padStart(7, "0")}`, "snapshot_create", "done", i + 1));
+	const all = [...decided, plan("p-hm9old0001", "host_maintenance", "executing", 6000), plan("p-hm9old0002", "host_guests_up", "resuming", 5000),
+		plan("p-hm9old0003", "host_firmware", "executing", 4000), plan("p-hm9old0004", "patch_vm", "executing", 100), plan("p-hm9old0005", "host_maintenance", "done", 3000),
+		plan("p-hm9pend001", "vm_clean_reboot", "pending", 0, { expires: new Date(Date.now() + 600_000).toISOString() })];
+	replies = { plans: { status: 200, body: all } };
+	const r = await send("GET", "/api/approvals");
+	const ids = (r.json?.running ?? []).map((x: any) => x.id).sort();
+	check("running lists executing and resuming host plans beyond the 10 recent",
+		r.status === 200 && JSON.stringify(ids) === JSON.stringify(["p-hm9old0001", "p-hm9old0002", "p-hm9old0003"]), JSON.stringify(ids));
+	check("running leaves out other verbs and finished host plans; pending is unchanged",
+		!ids.includes("p-hm9old0004") && !ids.includes("p-hm9old0005") && (r.json?.pending ?? []).length === 1 && r.json.pending[0].id === "p-hm9pend001");
+	check("recent keeps its 10 and holds no running plan", r.json.recent.length === 10 && r.json.recent.every((x: any) => !ids.includes(x.id)), String(r.json.recent.length));
+}
+
+// 4. MCP offers no Stop: no tool whose name contains stop, and no /stop path in its source.
+{
+	const src = readFileSync(fileURLToPath(new URL("../src/mcp.ts", import.meta.url)), "utf8");
+	const names = [...src.matchAll(/\{\s*name:\s*"([a-z_]+)"/g)].map((m) => m[1]);
+	check("mcp.ts offers no tool whose name contains stop, and its source holds no /stop path",
+		names.length > 5 && !names.some((n) => /stop/i.test(n)) && !/\/stop\b/.test(src) && !/plans\/\$\{[^}]*\}\/stop/.test(src), names.join(","));
+	const tools = readFileSync(fileURLToPath(new URL("../src/skills.ts", import.meta.url)), "utf8");
+	check("the model's tools (skills.ts) have no /stop path to the broker either", !/\/stop\b/.test(tools));
+}
+
+console.log(fails ? `${fails} check(s) FAILED` : "all checks passed");
+process.exit(fails ? 1 : 0);

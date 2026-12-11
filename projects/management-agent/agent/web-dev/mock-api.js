@@ -5,7 +5,7 @@
 // mockApi(path, opts) → Promise<{ status, body }>. Conversation messages are pushed to subscribers registered with
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
-import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES } from "./fixtures.js";
+import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT } from "./fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
@@ -37,6 +37,16 @@ export const hwVariant = { v: "ok" };
 export const fwVariant = { v: "ok" };
 /** W0.3 test hook: while on, approve-options answers a digest other than the card's (the plan changed after the card was drawn). */
 export const digestDrift = { on: false };
+// Task 9: every Stop the console POSTed (path and body), read back by the UI test through window.__mock.stopLog.
+export const stopLog = [];
+// Task 9 fix round 1: test hooks. delegationsDelay slows /api/delegations (the await between building a running card and
+// attaching it); addRunning adds a running host plan with the given job text; setJob changes a plan's job text.
+export const delegationsDelay = { ms: 0 };
+export function addRunning(id, text) {
+	MOCK_MISC.approvals.running.push({ id, verb: "host_maintenance", status: "executing", summary: `Host maintenance ${id}`, created: new Date().toISOString(), finished: null, key: "agent-ops-92" });
+	MOCK_JOB_OUTPUT[id] = text; return true;
+}
+export function setJob(id, text) { MOCK_JOB_OUTPUT[id] = text; return true; }
 /** The hardware fixture with the controller's slot sensor (08-PCI 1) cool, so it falls out of the five hottest rows. */
 function mockHardwareSlotCold() {
 	const hw = structuredClone(MOCK_MISC.hardware);
@@ -89,8 +99,10 @@ export async function mockApi(path, opts = {}) {
 		if (p === "/api/conversations/list") return json({ auto_days: 3, protected: PROTECTED, conversations: convRows() });
 		if (p === "/api/status") return json(MOCK_MISC.status);
 		if (p === "/api/approvals") return json(MOCK_MISC.approvals);
-		if (p === "/api/delegations") return json(MOCK_MISC.delegations.filter((w) => !w.ended));
+		if (p === "/api/delegations") { if (delegationsDelay.ms) await delay(delegationsDelay.ms); return json(MOCK_MISC.delegations.filter((w) => !w.ended)); }
 		if (p === "/api/watch") return json(MOCK_MISC.watch);
+		const job = p.match(/^\/api\/plans\/(p-[a-z0-9]+)\/job$/);
+		if (job) return MOCK_JOB_OUTPUT[job[1]] === undefined ? json({ error: `no plan ${job[1]}` }, 404) : json({ id: job[1], status: "executing", output: MOCK_JOB_OUTPUT[job[1]] });
 		const verb = p.match(/^\/api\/view\/([a-z-]+)$/)?.[1];
 		if (simFailing.has(verb)) return json({ error: `mock: /api/view/${verb} failing on purpose (test)` }, 502);
 		switch (verb) {
@@ -125,6 +137,12 @@ export async function mockApi(path, opts = {}) {
 		if (!w) return json({ error: `no window ${rev[1]}` }, 404);
 		w.ended = { at: new Date().toISOString(), reason: body.reason ?? "revoked" };
 		return json(w);
+	}
+	const stop = p.match(/^\/api\/plans\/(p-[a-z0-9]+)\/stop$/);
+	if (stop && method === "POST") {
+		stopLog.push({ path: p, body });
+		const plan = MOCK_MISC.approvals.running.find((x) => x.id === stop[1]);
+		return plan?.verb === "host_maintenance" ? json({ id: plan.id, status: plan.status }) : json({ error: "only host_maintenance can be stopped" }, 409);
 	}
 	const appr = p.match(/^\/api\/approvals\/([^/]+)\/(approve-options|approve|deny)$/);
 	if (appr) {

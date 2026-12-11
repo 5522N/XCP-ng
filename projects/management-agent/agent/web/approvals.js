@@ -26,7 +26,9 @@ const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_
 	// 2026-12-03: inside an agent-built VM (broker/guestops.ts). vm_exec's card shows the whole command in its rows.
 	vm_setup: "set up vm (users, packages)", vm_exec: "RUN COMMAND in vm",
 	// Phase 10 stage 3: a delegated window (changes on the named VMs without asking, for the named conversation).
-	vm_delegate: "OPEN A WINDOW (changes without asking)" };
+	vm_delegate: "OPEN A WINDOW (changes without asking)",
+	// Host maintenance (roadmap 2.1): every guest goes down, so the label says so.
+	host_maintenance: "HOST MAINTENANCE (all guests go down)", host_guests_up: "start guests after maintenance" };
 
 /** W0.3: how long a card refused for a changed digest stays as it is (buttons disabled, the refusal readable) before it
  *  is redrawn from the broker's list with the plan as it is now. */
@@ -95,6 +97,49 @@ function planCard(p) {
 	return card;
 }
 
+/** How many job lines a running card shows, and how often they are refreshed (the job's own log, read through the agent). */
+const JOB_LINES = 15, JOB_REFRESH_MS = 5000;
+
+/** The card of a running host plan: label, summary, status, the last job lines and, for host_maintenance only, Stop.
+ *  Job lines may quote guest or iLO text: they are set with textContent only, never as markup. */
+function runningCard(p) {
+	const pre = h("pre", { class: "job-lines", text: "reading the job log…" });
+	// Not class "outcome": the approval cards' own outcome lines are found by that class (and by the tests), and this one is Stop's.
+	const out = h("div", { class: "stop-outcome", role: "status" });
+	const stopBtn = p.verb === "host_maintenance" ? h("button", { class: "btn stop", onclick: async (ev) => {
+		// A plain confirm: Stop is not destructive, but a mis-click would end a cycle the owner has planned.
+		if (!window.confirm("Stop this maintenance cycle at the next safe point?")) return;
+		ev.target.disabled = true;
+		try {
+			const r = await api(`/api/plans/${p.id}/stop`, { method: "POST", body: "{}" });
+			out.className = "stop-outcome"; out.textContent = `Stop requested (${r.status ?? "ok"}). The job ends at the next safe point.`;
+		} catch (e) { out.className = "stop-outcome error"; out.textContent = `Stop not done: ${e.message}`; ev.target.disabled = false; }
+	} }, "stop") : null;
+	const card = h("article", { class: "plan running", "data-plan": p.id },
+		h("span", { class: "label", text: "| running" }),
+		h("div", { class: "summary", text: p.summary }),
+		h("div", { class: "row" }, h("span", { class: "tag muted status", text: p.status }), h("span", { class: "hint mono", text: `${p.id} · since ${fmtDate(p.created)}` })),
+		pre,
+		...(stopBtn ? [h("div", { class: "row" }, stopBtn, h("span", { class: "hint" }, "stops at the next safe point; once the host has gone down for a reboot it finishes the cycle"))] : []),
+		out);
+	// `load(first)`: the very first read runs before the card is on the page (renderApprovals attaches it after one more
+	// await), so only later reads are skipped for a detached card; a hidden tab does not poll (as the list's own refresh).
+	const load = async (first) => {
+		if (!first && (!card.isConnected || document.hidden)) return;
+		try {
+			const j = await api(`/api/plans/${p.id}/job?lines=${JOB_LINES}`);
+			// The broker's jobView answers { output: "<last lines>" } (already scrubbed and cut there); show the tail as text.
+			pre.textContent = String(j.output ?? "").trimEnd().split("\n").slice(-JOB_LINES).join("\n") || "(no output yet)";
+		} catch (e) { pre.textContent = `(job log not available: ${e.message})`; }
+	};
+	load(true);
+	// The timer ends only once the card has been on the page at least once and is gone again: a slow list read between
+	// building and attaching the card must not kill it (it would then stay frozen for the whole wait).
+	let seen = false;
+	const timer = setInterval(() => { if (card.isConnected) { seen = true; load(false); } else if (seen) clearInterval(timer); }, JOB_REFRESH_MS);
+	return card;
+}
+
 export async function renderApprovals() {
 	let a;
 	try { a = await api("/api/approvals"); } catch { return; }
@@ -103,6 +148,10 @@ export async function renderApprovals() {
 	// Keep cards that are mid-ceremony; rebuild the rest from the broker's list.
 	const keep = new Map($$(".plan", box).filter((c) => approvals.busy.has(c.dataset.plan)).map((c) => [c.dataset.plan, c]));
 	const cards = a.pending.map((p) => keep.get(p.id) ?? planCard(p));
+	// Running host plans come after the approval cards.
+	// A card already on the page is kept (its job lines, timer and any Stop answer stay); only its status tag is refreshed.
+	const keptRun = new Map($$(".plan.running", box).map((c) => [c.dataset.plan, c]));
+	const runCards = (a.running ?? []).map((p) => { const c = keptRun.get(p.id); if (!c) return runningCard(p); $(".status", c).textContent = p.status; return c; });
 	const statusTag = (s) => h("span", { class: `tag ${s === "done" ? "" : s === "failed" || s === "interrupted" ? "bad" : "muted"}`, text: s });
 	const recent = a.recent.length ? h("details", { class: "recent-plans" }, h("summary", { text: `recent decisions · ${a.recent.length}` }),
 		h("table", { class: "table" }, h("tbody", {}, a.recent.map((p) => h("tr", {}, h("td", {}, statusTag(p.status)), h("td", { text: p.summary }), h("td", { class: "mono", text: fmtDate(p.decision?.at ?? p.created) }),
@@ -119,9 +168,9 @@ export async function renderApprovals() {
 			h("button", { class: "btn", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/delegations/${w.id}/revoke`, { method: "POST", body: JSON.stringify({ reason: "revoked in the console" }) }).catch(() => {}); renderApprovals(); } }, "revoke now"),
 			h("span", { class: "hint" }, "ends in ", h("span", { class: "countdown", "data-expires": w.end, text: left(w.end) }), ` · ${w.id} · snapshots taken when it opened`))));
 	const open = $(".recent-plans", box)?.open;
-	box.replaceChildren(...winCards, ...cards, ...(recent ? [recent] : []));
+	box.replaceChildren(...winCards, ...cards, ...runCards, ...(recent ? [recent] : []));
 	if (open && recent) recent.open = true;
-	box.hidden = !winCards.length && !cards.length && !recent;
+	box.hidden = !winCards.length && !cards.length && !runCards.length && !recent;
 	const tag = $("#approval-tag");
 	if (a.pending.length) {
 		const t = tag ?? h("button", { id: "approval-tag", class: "tag warn", onclick: () => $("#approvals").scrollIntoView() });

@@ -124,8 +124,11 @@ button.tag { background: transparent; cursor: pointer; font-family: var(--font-m
 .plan .summary { white-space: pre-wrap; overflow-wrap: anywhere; }
 .plan .countdown { font-variant-numeric: tabular-nums; }
 .plan .row { gap: var(--sp-2); flex-wrap: wrap; align-items: center; }
-.plan .outcome { font-size: var(--body-sm-size); }
-.plan .outcome.error { color: var(--error); }
+.plan .outcome, .plan .stop-outcome { font-size: var(--body-sm-size); }
+.plan .outcome.error, .plan .stop-outcome.error { color: var(--error); }
+/* A running host plan: its label is the live-indicator colour, and the last job lines sit in a bounded, wrapped block. */
+.plan.running > .label { color: var(--live, var(--warning)); }
+.plan .job-lines { margin: 0; padding: var(--sp-2); max-height: 280px; overflow: auto; background: var(--inset, var(--surface)); border: var(--rule); font-family: var(--font-mono); font-size: var(--mono-sm-size); white-space: pre-wrap; overflow-wrap: anywhere; }
 .recent-plans summary { cursor: pointer; font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--muted); list-style: none; }
 .recent-plans table { margin-top: var(--sp-2); font-size: 13px; }
 .gap { border-bottom: var(--rule-soft); padding-bottom: var(--sp-2); }
