@@ -73,6 +73,9 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 			["f-stopped.json", "firmware", "firmware", "stopped", true, false, false, null],
 			// I1 (fix round 1): pkg_name and up_dir are "" until the package is on dom0; the record still reads.
 			["f-host_back-nopkg.json", "firmware", "firmware", "host_back", false, true, false, null],
+			// Task 4 review m1: what firmware-apply.sh really writes after a smart component's exit 0 (nothing to reboot):
+			// "flashed" rc 0, then host_back at once, no host_rebooting. The other f-* fixtures past "flashed" carry rc 1.
+			["f-host_back-rc0.json", "firmware", "firmware", "host_back", false, true, false, null],
 		];
 		const wrong: string[] = [];
 		for (const [f, job, mode, last, final, down, held, offAt] of table) {
@@ -88,7 +91,16 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 		const rl = read("run-line.json");
 		const runOk = rl.ok && rl.st.run?.pid === 5151 && rl.st.last === "host_off";
 		check("maintenance: each fixture step reads with the right last, final, reached_down, guests_held, guests order, run",
-			wrong.length === 0 && runOk && table.length === 23, wrong.join(" | ") || (rl.ok ? J(rl.st.run) : rl.why));
+			wrong.length === 0 && runOk && table.length === 24, wrong.join(" | ") || (rl.ok ? J(rl.st.run) : rl.why));
+
+		// The rc-0 sequence on its own: the steps as the writer lays them down, and a broker restart there resumes the job
+		// (ruling 8: from host_back a resumed firmware job reads the version back, starts the guests and checks).
+		const rc0 = st("f-host_back-rc0.json");
+		const fwRcRaw = readdirSync(FIX).filter((f) => f.startsWith("f-") && f !== "f-flashed.json" && f !== "f-host_back-rc0.json")
+			.filter((f) => /"step":"flashed"[^\n]*"rc":0/.test(readFileSync(join(FIX, f), "utf8")));
+		check("maintenance: a firmware rc-0 flash reads flashed -> host_back (no host_rebooting) and resumes; no other fixture shows rc 0 before a reboot",
+			J(rc0.steps) === J(["recorded", "guests_down", "flashed", "host_back"]) && resumeDecision("host_firmware", rc0) === "resume" && fwRcRaw.length === 0,
+			`${J(rc0.steps)} ${resumeDecision("host_firmware", rc0)} ${fwRcRaw.join()}`);
 
 		// ---- refusals of the reader ----
 		const why = (r: ReturnType<typeof readCycleState>) => (r.ok ? "ok" : r.why);
