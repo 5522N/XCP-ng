@@ -461,7 +461,8 @@ async function watchFeed(n: number) {
  *  unreadable file gives the mode and an error line, never a failed Watch tab. */
 function incidentsNow() {
 	let st: IncidentsState | undefined;
-	try { st = loadIncidents(INCIDENTS_STATE, log); } catch { st = undefined; }
+	// Silent reader: the triage tick logs a malformed file once per tick already; a watch or status call adds nothing.
+	try { st = loadIncidents(INCIDENTS_STATE, () => undefined); } catch { st = undefined; }
 	return incidentsView(st, INCIDENTS, Date.now());
 }
 const mcp = createMcp({
