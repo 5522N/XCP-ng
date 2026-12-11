@@ -13,7 +13,7 @@ import { canonicalJson, createPlans, LAST_LINE_UNREAD, LAST_LINE_WINDOW, planDig
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 
 /** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
-class VerbError extends Error {
+export class VerbError extends Error {
 	status: number;
 	constructor(status: number, message: string) { super(message); this.status = status; }
 }
@@ -46,7 +46,7 @@ const assertWith = (k: Soft, challenge: string, cd?: Buffer) => {
 const outcome = (f: () => unknown) => { try { f(); return "ok"; } catch (e: any) { return e instanceof WebAuthnError ? "refused" : `crash: ${e?.constructor?.name}: ${e?.message}`; } };
 
 /** One isolated plans store with fake XO, fake lock, stand-in scripts and an owner passkey (label `label`). */
-function world(root: string, name: string, opts: { label?: string; deps?: Record<string, unknown> } = {}) {
+export function world(root: string, name: string, opts: { label?: string; deps?: Record<string, unknown> } = {}) {
 	const dir = join(root, name);
 	mkdirSync(join(dir, "scripts"), { recursive: true });
 	const stub = (f: string, body: string) => writeFileSync(join(dir, "scripts", f), body + "\n");
@@ -103,7 +103,7 @@ function world(root: string, name: string, opts: { label?: string; deps?: Record
 	const contain = (vm: string) => { src.find((v) => v.name === vm).tags.push("contained"); }; // as vm-contain.sh does, behind the cache
 	return { w, pp, wa, key, signFor, file, disk, edit, waitJob, contain };
 }
-const status = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e?.message}`; } };
+export const status = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e?.message}`; } };
 
 export async function plansSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
 	const root = mkdtempSync(join(tmpdir(), "vmh000-plans-fix-selftest-"));

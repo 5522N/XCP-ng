@@ -4,7 +4,7 @@
 // process with mode 600 (git checks them out 644, which the reader refuses). Nothing here reads the live state folder.
 // Called from broker.ts --selftest with the self-test's check().
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -13,6 +13,8 @@ import {
 	MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, MAINT_STEPS, maintenanceRefusal, maintenanceSummary,
 	readCycleState, resumeDecision, type CycleState, type MaintGateInput,
 } from "./maintenance.ts";
+import { pushSpec } from "./plans.ts";
+import { status, world } from "./plans-selftest.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -302,6 +304,224 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 			&& rb.startsWith("HOST MAINTENANCE (reboot): ") && !rb.includes(MAINT_POWEROFF_TEXT) && rb.includes("the XO VM last") && rb.includes("agent gateway last but one")
 			&& rb.includes("Approval starts it at once.") && rb.includes("Reason: kernel update.") && rb.endsWith("Guests that go down: guest-a, guest-b")
 			&& gs.includes(PLAN) && gs.endsWith(`Guests: ${ORDER.join(", ")}`) && gf.includes("fixture-h240-9.99"), J({ po, rb, gs }));
+		// ---- Task 6 (roadmap 2.1): the broker verbs host_maintenance and host_guests_up, through plans.ts with world() ----
+		// hostWorld: plans-selftest.ts world() plus the hardware monitor's flags (hs.hw), the XO VM's uuid "u-xo", a lock
+		// reader that can report the monthly patch run, a recording push sender, and a stub host-maintenance.sh that prints
+		// its arguments and then MAINT_OK <mode> (or MAINT_OK guests-up). Nothing here reaches a host or the live state.
+		const hostWorld = (name: string, extra: Record<string, unknown> = {}) => {
+			const hs = { hw: { running: true, enabled: true, last_complete_tick: new Date().toISOString(), findings: [] as any[], a1_open: false, a2_open: false, host_reachable: true as boolean | null } as any, patch: false };
+			const sent: { prio: number; title: string; text: string }[] = [];
+			const ref: { w?: any } = {};
+			const x = world(root, name, { deps: {
+				hardwareStatus: () => hs.hw, xoUuid: "u-xo",
+				lockHeld: () => (hs.patch ? "the monthly patch run is in progress" : ref.w?.lock ? `held by ${ref.w.lock.holder}` : null),
+				push: async (prio: number, title: string, text: string) => { sent.push({ prio, title, text }); },
+				...extra } });
+			ref.w = x.w;
+			writeFileSync(join(x.w.dir, "scripts", "host-maintenance.sh"), 'print -r -- "args $#  $*"\nif [[ $1 == guests-up ]]; then print -r -- "MAINT_OK guests-up"; else print -r -- "MAINT_OK $1"; fi\n');
+			return { ...x, hs, sent };
+		};
+		/** A cycle plan file (hand-written, id PLAN) and, optionally, its state file from a fixture (600 in a 700 folder). */
+		const cycle = (x: ReturnType<typeof hostWorld>, planStatus: string, fixture: string | null, verb = "host_maintenance") => {
+			writeFileSync(join(x.w.dir, "plans", `${PLAN}.json`), J({ id: PLAN, key: "hm6-cycle", verb, args: {}, resolved: { mode: "poweroff", reason: "fixture", guests: [] }, summary: "fixture cycle",
+				created: new Date().toISOString(), expires: new Date(Date.now() + 86400_000).toISOString(), status: planStatus }));
+			const md = join(x.w.dir, "maintenance");
+			mkdirSync(md, { recursive: true, mode: 0o700 }); chmodSync(md, 0o700);
+			rmSync(cycleStatePath(x.w.dir, PLAN), { force: true });
+			if (fixture) { copyFileSync(join(FIX, fixture), cycleStatePath(x.w.dir, PLAN)); chmodSync(cycleStatePath(x.w.dir, PLAN), 0o600); }
+		};
+		const guarded = async (name: string, f: () => Promise<void>) => { try { await f(); } catch (e: any) { check(`${name}: crashed`, false, String(e?.stack ?? e).slice(0, 400)); } };
+		const created = (x: { pp: any; w: any }) => readdirOf(join(x.w.dir, "plans")).filter((f) => /^p-.*\.json$/.test(f) && f !== `${PLAN}.json`).length;
+		const readdirOf = (d: string) => { try { return readdirSync(d); } catch { return [] as string[]; } };
+		let hk = 0;
+		const propose = (x: { pp: any }, args: unknown, extra: Record<string, unknown> = {}) => status(() => x.pp.create({ verb: "host_maintenance", args, key: `hm6-${++hk}`, ...extra }));
+
+		await guarded("host_maintenance args", async () => {
+			const H = hostWorld("hm6-args");
+			const bad = [
+				{ mode: "shutdown", reason: "fit a fan" }, { mode: ["reboot"], reason: "fit a fan" }, { mode: "Reboot", reason: "fit a fan" }, { reason: "fit a fan" },
+				{ mode: "reboot" }, { mode: "reboot", reason: "ab" }, { mode: "reboot", reason: " \n\u0007 " }, { mode: "reboot", reason: "x".repeat(201) }, { mode: "reboot", reason: 42 },
+				{ mode: "reboot", reason: "fit a fan", key: "x" }, ["reboot", "fit a fan"],
+			];
+			const got: string[] = [];
+			for (const a of bad) got.push(await propose(H, a));
+			check("host_maintenance: a bad mode, a missing/short/long reason and an extra key → 400", got.every((s) => s === "400") && created(H) === 0, got.join(","));
+		});
+
+		await guarded("host_maintenance refusals", async () => {
+			const out: Record<string, string> = {};
+			const ok = { mode: "reboot", reason: "fit a fan" };
+			const H = hostWorld("hm6-ref");
+			H.w.lock = { holder: "someone-else", pid: process.pid }; out.lock = await propose(H, ok); H.w.lock = undefined;
+			H.hs.patch = true; out.patch = await propose(H, ok); H.hs.patch = false;
+			const hw0 = H.hs.hw;
+			H.hs.hw = null; out.nohw = await propose(H, ok);
+			H.hs.hw = { ...hw0, a1_open: true }; out.a1 = await propose(H, ok);
+			H.hs.hw = { ...hw0, a2_open: true }; out.a2 = await propose(H, ok);
+			H.hs.hw = { ...hw0, host_reachable: false }; out.unreach = await propose(H, ok);
+			H.hs.hw = { ...hw0, host_reachable: null }; out.off = await propose(H, ok);
+			H.hs.hw = { ...hw0 }; delete H.hs.hw.host_reachable; out.noflag = await propose(H, ok);
+			H.hs.hw = { ...hw0 }; delete H.hs.hw.a1_open; out.noA1 = await propose(H, ok);
+			H.hs.hw = hw0;
+			const n0 = created(H);
+			// VM states and the XO VM: each in a fresh world (the world's VM list is cached until an execute invalidates it).
+			for (const ps of ["Paused", "Suspended"]) { const P = hostWorld(`hm6-ref-${ps}`); P.w.src.find((v: any) => v.name === "lab-off").power_state = ps; out[ps] = await propose(P, ok); }
+			const E = hostWorld("hm6-ref-noxouuid", { xoUuid: "" }); out.xoEmpty = await propose(E, ok);
+			const N = hostWorld("hm6-ref-noxo"); N.w.src.splice(N.w.src.findIndex((v: any) => v.name === "xo"), 1); out.xoMissing = await propose(N, ok);
+			const X = hostWorld("hm6-ref-xofail", { vms: async () => { throw new Error("XO down"); } }); out.xoDown = await propose(X, ok);
+			check("host_maintenance: refused (409) for: lock held, patch run, no hardware status, A1, A2, host_reachable false, host_reachable null (a powered-off host), a Paused VM, a Suspended VM, xoUuid empty, XO VM not listed",
+				Object.values(out).every((s) => s === "409") && n0 === 0, J(out));
+		});
+
+		await guarded("host_maintenance no firmware rules", async () => {
+			const H = hostWorld("hm6-nofw", { backups: async () => { throw new Error("backups unreadable"); } });
+			H.hs.hw = { ...H.hs.hw, findings: [{ key: "temp:ctrl", level: "alert" }, { key: "psu:1", level: "critical" }], last_complete_tick: "2026-01-01T00:00:00Z" };
+			const s1 = await propose(H, { mode: "reboot", reason: "fit a fan" });
+			check("host_maintenance: NOT refused for an alert finding or a stale backup (no firmware-only rules)", s1 === "ok", s1);
+		});
+
+		await guarded("host_maintenance resolved", async () => {
+			const H = hostWorld("hm6-res");
+			const pr = await H.pp.create({ verb: "host_maintenance", args: { mode: "reboot", reason: "  BIOS\ncooling  " }, key: "hm6-res-1", ttl_s: 60, as_owner: "ops" });
+			const po = await H.pp.create({ verb: "host_maintenance", args: { mode: "poweroff", reason: "replace fan 2" }, key: "hm6-res-2", ttl_s: 999999 });
+			const life = (p: any) => Date.parse(p.expires) - Date.parse(p.created);
+			check("host_maintenance: resolved {mode, reason, guests}; always pending; ttl 24 h whatever ttl_s; the poweroff card holds the press-the-button sentence",
+				J(pr.resolved) === J({ mode: "reboot", reason: "BIOS cooling", guests: ["lab-1", "sbx-a", "xo"] }) && pr.status === "pending" && po.status === "pending"
+				&& Math.abs(life(pr) - 86400_000) < 5000 && Math.abs(life(po) - 86400_000) < 5000
+				&& po.summary.includes(MAINT_POWEROFF_TEXT) && po.summary.includes("you press the power button when done; the agent then brings everything back")
+				&& !pr.summary.includes(MAINT_POWEROFF_TEXT) && po.summary === maintenanceSummary("poweroff", "replace fan 2", ["lab-1", "sbx-a", "xo"]),
+				J({ pr: pr.resolved, s: [pr.status, po.status], l: [life(pr), life(po)], po: po.summary }));
+			const pend = H.sent.filter((x) => x.title === "Touch ID needed").map((x) => x.text);
+			check("pending pushes: 'Touch ID needed: maintain the host (all guests go down)'",
+				pend.length === 2 && pend.every((t) => t === "Touch ID needed: maintain the host (all guests go down)") && H.sent.filter((x) => x.title === "Touch ID needed").every((x) => x.prio === 0), J(H.sent));
+		});
+
+		await guarded("host_maintenance via", async () => {
+			const H = hostWorld("hm6-via");
+			const out: string[] = [];
+			for (const how of ["policy", "none"]) {
+				const p = await H.pp.create({ verb: "host_maintenance", args: { mode: "reboot", reason: "fit a fan" }, key: `hm6-via-${how}` });
+				await H.pp.approve(p.id, H.signFor(p.id));
+				H.edit(p.id, (j: any) => { if (how === "policy") j.decision.via = "policy"; else delete j.decision.via; });
+				const s = await status(() => H.pp.execute(p.id));
+				out.push(`${s} ${H.disk(p.id).status} ${H.disk(p.id).job ? "job" : "nojob"} ${H.w.lock ? "locked" : "free"}`);
+			}
+			check("host_maintenance: policy or no-via approval → denied at execute, nothing started", out.every((s) => s === "409 denied nojob free"), J(out));
+		});
+
+		await guarded("host_maintenance in-lock", async () => {
+			const H = hostWorld("hm6-inlock");
+			const approved = async (k: string) => { const p = await H.pp.create({ verb: "host_maintenance", args: { mode: "reboot", reason: "fit a fan" }, key: k }); await H.pp.approve(p.id, H.signFor(p.id)); return p.id; };
+			const run = async (id: string) => { const s = await status(() => H.pp.execute(id)); return `${s} ${H.disk(id).status} ${H.disk(id).job ? "job" : "nojob"} ${H.w.lock ? "locked" : "free"}`; };
+			const out: Record<string, string> = {};
+			let id = await approved("hm6-il-1"); H.hs.hw = { ...H.hs.hw, a1_open: true }; out.a1 = await run(id); H.hs.hw = { ...H.hs.hw, a1_open: false };
+			id = await approved("hm6-il-2"); H.hs.hw = { ...H.hs.hw, host_reachable: false }; out.unreach = await run(id); H.hs.hw = { ...H.hs.hw, host_reachable: true };
+			id = await approved("hm6-il-3"); H.w.src.find((v: any) => v.name === "lab-off").power_state = "Running"; out.started = await run(id);
+			H.w.src.find((v: any) => v.name === "lab-off").power_state = "Halted";
+			id = await approved("hm6-il-4"); H.w.lock = { holder: "someone-else", pid: process.pid }; const l = await status(() => H.pp.execute(id)); out.held = `${l} ${H.disk(id).status}`; H.w.lock = undefined;
+			check("host_maintenance: in-lock refusals (A1 opened, host_reachable turned false, a guest started) → denied, lock released, no job",
+				out.a1 === "409 denied nojob free" && out.unreach === "409 denied nojob free" && out.started === "409 denied nojob free" && out.held === "423 approved", J(out));
+		});
+
+		await guarded("host_maintenance run", async () => {
+			const H = hostWorld("hm6-run");
+			const p = await H.pp.create({ verb: "host_maintenance", args: { mode: "reboot", reason: "fit a fan" }, key: "hm6-run-1" });
+			await H.pp.approve(p.id, H.signFor(p.id));
+			const ex = await H.pp.execute(p.id);
+			const lk = structuredClone(H.w.lock);
+			const dn = await H.waitJob(p.id);
+			const first = readFileSync(join(H.w.dir, "plans", `${p.id}.log`), "utf8").split("\n")[0];
+			// Settling: done ONLY on exit 0 AND the last line exactly MAINT_OK <this plan's mode>.
+			let n = 0;
+			const settled = async (mode: string, lines: string, exit: string) => {
+				const q = await H.pp.create({ verb: "host_maintenance", args: { mode, reason: "fit a fan" }, key: `hm6-set-${++n}` });
+				const log = join(H.w.dir, "plans", `${q.id}.log`), exitFile = join(H.w.dir, "plans", `${q.id}.exit`);
+				writeFileSync(log, lines); writeFileSync(exitFile, exit);
+				H.edit(q.id, (j: any) => { j.status = "executing"; j.job = { pid: process.pid, started: new Date().toISOString(), log, exitFile }; });
+				await H.pp.poll(); return H.disk(q.id).status;
+			};
+			const s = [
+				await settled("reboot", "steps\nMAINT_OK poweroff\n", "0\n"),
+				await settled("reboot", "steps\nMAINT_OK reboot extra\n", "0\n"),
+				await settled("reboot", "steps\nMAINT_FAILED reboot health: host-health did not pass\n", "0\n"),
+				await settled("reboot", "steps\nMAINT_OK reboot\n", "1\n"),
+				await settled("reboot", "steps\nMAINT_DRYRUN reboot nothing changed\n", "0\n"),
+				await settled("reboot", "steps\nMAINT_OK guests-up\n", "0\n"),
+				await settled("reboot", "steps\nMAINT_OK reboot\n", "0\n"),
+				await settled("poweroff", "steps\nMAINT_OK poweroff\n", "0\n"),
+			];
+			check("host_maintenance: runs under a maintenance lock naming the guests; job args `reboot <id>`; done only on exactly `MAINT_OK reboot`",
+				ex.status === "executing" && lk?.opts?.kind === "maintenance" && J(lk?.opts?.vms) === J(["lab-1", "sbx-a", "xo"]) && first === `args 2  reboot ${p.id}`
+				&& dn.status === "done" && (dn.result as any)?.last_line === "MAINT_OK reboot" && H.w.lock === undefined
+				&& s.join(",") === "failed,failed,failed,failed,failed,failed,done,done",
+				J({ ex: ex.status, lk, first, dn: dn.status, r: dn.result, s }));
+		});
+
+		await guarded("host_guests_up", async () => {
+			const out: Record<string, string> = {};
+			const G = hostWorld("hm6-gu");
+			const gu = (x: { pp: any }, args: unknown, k: string) => status(() => x.pp.create({ verb: "host_guests_up", args, key: k }));
+			cycle(G, "failed", "m-held_unhealthy.json");
+			out.badArgs = [await gu(G, {}, "g1"), await gu(G, { plan: PLAN, x: 1 }, "g2"), await gu(G, { plan: 5 }, "g3"), await gu(G, { plan: "bad" }, "g4"), await gu(G, [PLAN], "g4b")].join("/");
+			out.noPlan = await gu(G, { plan: "p-hmfixture0009" }, "g5");
+			cycle(G, "failed", null); out.missing = await gu(G, { plan: PLAN }, "g6");
+			cycle(G, "executing", "m-held_unhealthy.json"); out.executing = await gu(G, { plan: PLAN }, "g7");
+			cycle(G, "failed", "m-done.json"); out.done = await gu(G, { plan: PLAN }, "g8");
+			cycle(G, "failed", "m-held_unhealthy.json", "host_firmware"); out.jobMismatch = await gu(G, { plan: PLAN }, "g8b");
+			cycle(G, "failed", "m-held_unhealthy.json");
+			G.hs.hw = { ...G.hs.hw, host_reachable: false }; out.unreach = await gu(G, { plan: PLAN }, "g9"); G.hs.hw = { ...G.hs.hw, host_reachable: true };
+			G.w.lock = { holder: "someone-else", pid: process.pid }; out.lock = await gu(G, { plan: PLAN }, "g10"); G.w.lock = undefined;
+			const refusedOk = out.badArgs === "400/400/400/400/400" && out.noPlan === "404" && ["missing", "executing", "done", "jobMismatch", "unreach", "lock"].every((k) => out[k] === "409");
+			// XO down (its VM list throws) and a paused VM: the gate never reads XO's list.
+			const X = hostWorld("hm6-gu-xo", { vms: async () => { throw new Error("XO down"); } });
+			X.w.src.find((v: any) => v.name === "lab-off").power_state = "Paused";
+			cycle(X, "failed", "m-held_unhealthy.json");
+			const p = await X.pp.create({ verb: "host_guests_up", args: { plan: PLAN }, key: "hm6-gu-run" });
+			await X.pp.approve(p.id, X.signFor(p.id));
+			const ex = await X.pp.execute(p.id);
+			const lk = structuredClone(X.w.lock);
+			const dn = await X.waitJob(p.id);
+			const first = readFileSync(join(X.w.dir, "plans", `${p.id}.log`), "utf8").split("\n")[0];
+			// Settling: only MAINT_OK guests-up (never the cycle's mode).
+			const settled = async (lines: string) => {
+				const q = await X.pp.create({ verb: "host_guests_up", args: { plan: PLAN }, key: `hm6-gus-${++hk}` });
+				const log = join(X.w.dir, "plans", `${q.id}.log`), exitFile = join(X.w.dir, "plans", `${q.id}.exit`);
+				writeFileSync(log, lines); writeFileSync(exitFile, "0\n");
+				X.edit(q.id, (j: any) => { j.status = "executing"; j.job = { pid: process.pid, started: new Date().toISOString(), log, exitFile }; });
+				await X.pp.poll(); return X.disk(q.id).status;
+			};
+			const s = [await settled("MAINT_OK poweroff\n"), await settled("MAINT_OK guests-up extra\n"), await settled("MAINT_OK guests-up\n")];
+			// Owner only, as host_maintenance: a policy approval is denied at execute and nothing starts.
+			const q = await X.pp.create({ verb: "host_guests_up", args: { plan: PLAN }, key: "hm6-gu-pol" });
+			await X.pp.approve(q.id, X.signFor(q.id)); X.edit(q.id, (j: any) => { j.decision.via = "policy"; });
+			const pol = `${await status(() => X.pp.execute(q.id))} ${X.disk(q.id).status} ${X.disk(q.id).job ? "job" : "nojob"}`;
+			const pend = X.sent.filter((x) => x.title === "Touch ID needed").map((x) => x.text);
+			check("host_guests_up: args {plan} only; refused for a missing state, a cycle still executing, a done state, host_reachable false; NOT refused when XO is down or a VM is paused (its gate ignores XO's list); guests taken from the state file; job args `guests-up <cycle> <id>`; done only on `MAINT_OK guests-up`",
+				refusedOk && p.status === "pending" && Math.abs(Date.parse(p.expires) - Date.parse(p.created) - 86400_000) < 5000
+				&& J(p.resolved) === J({ plan: PLAN, job: "maintenance", mode: "poweroff", guests: ORDER }) && p.summary === guestsUpSummary(PLAN, st("m-held_unhealthy.json"))
+				&& ex.status === "executing" && lk?.opts?.kind === "maintenance" && J(lk?.opts?.vms) === J(ORDER)
+				&& first === `args 3  guests-up ${PLAN} ${p.id}` && dn.status === "done" && X.w.lock === undefined
+				&& s.join(",") === "failed,failed,done" && pol === "409 denied nojob" && pend[0] === "Touch ID needed: start the guests after maintenance",
+				J({ out, r: p.resolved, ex: ex.status, lk, first, dn: dn.status, s, pol, pend: pend[0] }));
+		});
+
+		await guarded("maintenance pushes", async () => {
+			const H = hostWorld("hm6-push");
+			const p = await H.pp.create({ verb: "host_maintenance", args: { mode: "reboot", reason: "fit a fan" }, key: "hm6-push-1" });
+			H.sent.length = 0;
+			const log = join(H.w.dir, "plans", `${p.id}.log`), exitFile = join(H.w.dir, "plans", `${p.id}.exit`);
+			writeFileSync(log, "PUSH maintenance: guests shutting down\nPUSH! maintenance FAILED: health\n" + Array.from({ length: 45 }, (_, i) => `PUSH host still off: guests are down ${i}`).join("\n") + "\nMAINT_OK reboot\n");
+			writeFileSync(exitFile, "0\n");
+			H.edit(p.id, (j: any) => { j.status = "executing"; j.job = { pid: process.pid, started: new Date().toISOString(), log, exitFile }; });
+			await H.pp.poll();
+			const d = H.disk(p.id);
+			check("pushes: host_maintenance PUSH lines go out titled 'Host maintenance', PUSH! at priority 2; at most 40 per plan; host_firmware's title and cap unchanged",
+				H.sent.length === 40 && H.sent.every((x) => x.title === "Host maintenance") && H.sent[0].prio === 0 && H.sent[0].text === "maintenance: guests shutting down"
+				&& H.sent[1].prio === 2 && H.sent[1].text === "maintenance FAILED: health" && d.pushes?.sent === 40 && d.status === "done"
+				&& J(pushSpec("host_firmware")) === J({ title: "Firmware update", max: 10 }) && J(pushSpec("host_guests_up")) === J({ title: MAINT_PUSH_TITLE, max: MAINT_PUSH_MAX })
+				&& pushSpec("patch_vm") === null && pushSpec("vm_exec") === null,
+				J({ n: H.sent.length, first: H.sent.slice(0, 2), pushes: d.pushes, status: d.status }));
+		});
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

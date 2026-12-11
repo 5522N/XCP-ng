@@ -488,6 +488,31 @@ async function hardwareLoopSelftest(check: Check) {
 	const ctrlTemp = (c: number) => text("dom0-ok.txt").replace(/Controller Temperature \(C\): \d+/, `Controller Temperature (C): ${c}`);
 
 	try {
+		// ---- Roadmap 2.1: hostReachable (the host_maintenance gates' "host reachable", ruling 14), read-only ----
+		{
+			const e = newEnv(); const h = mk(e);
+			const none = h.hostReachable();
+			await step(e, h);
+			const on = h.hostReachable();
+			e.probes = { ...e.probes, dom0: false }; await step(e, h);
+			const xapiOnly = h.hostReachable();
+			silentHost(e); await step(e, h);
+			const silent = h.hostReachable();
+			e.probes = { dom0: true, xapi: true, xo: true, keep: true, router: true, ilo: true };
+			e.system = { ...e.system, PowerState: "Off" }; await step(e, h);
+			const off = h.hostReachable();
+			e.t += 2 * 60_000 + 1;
+			const old = h.hostReachable();
+			const e2 = newEnv(); const h2 = mk(e2); await step(e2, h2);
+			Object.defineProperty(e2, "probes", { get() { throw new Error("probes: no answer"); } }); // that tick's probes call rejects
+			const before = h2.hostReachable().reachable; await step(e2, h2);
+			const failed = h2.hostReachable();
+			check("hostReachable: fresh On + dom0 → true; fresh Off → false; no tick or older than 2 min → null",
+				none.reachable === null && none.at === null && on.reachable === true && on.at === new Date(T0 + 30_000).toISOString()
+				&& xapiOnly.reachable === true && silent.reachable === false && off.reachable === false && old.reachable === null && old.at !== null
+				&& before === true && failed.reachable === null && failed.at === null,
+				JSON.stringify({ none, on, xapiOnly, silent, off, old, before, failed }));
+		}
 		// ---- A1 in act: a hot controller on two readings -> shutdown in order, XO left running ----
 		{
 			const e = newEnv({ overheat: "act" }); const h = mk(e);
