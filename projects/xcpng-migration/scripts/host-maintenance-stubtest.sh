@@ -314,7 +314,7 @@ run_scn m5 poweroff off-reads=1 unhealthy
 [[ ${steps##*,} == held_unhealthy && $final_held == true ]] && ok "M5 final state held_unhealthy, guests_held true" || bad "M5 steps $steps held $final_held"
 [[ $steps == "recorded,guests_down,host_off,host_back,held_unhealthy" ]] && ok "M5 steps …,host_off,host_back,held_unhealthy" || bad "M5 steps $steps"
 [[ $out == *$'\n'"PUSH! host back but unhealthy: guests held down"* && $out != *"maintenance FAILED"* ]] && ok "M5 PUSH! host back but unhealthy: guests held down, no 'maintenance FAILED' push" || bad "M5 pushes: $(pushes | tr '\n' '|')"
-ap_left_off && ok "M5 autopilot left off" || bad "M5 autopilot switched back on"
+ap_left_off && [[ $last == *"; autopilot left off" ]] && ok "M5 autopilot left off, said in the last line" || bad "M5 autopilot switched back on or not said"
 grep -q 'Host maintenance poweroff HELD\*\*' $X/LOG.md && grep -q "Host maintenance poweroff: " $X/CHANGES.md && ok "M5 LOG.md HELD and a CHANGES.md row" || bad "M5 records"
 
 # ---------------- M6 reboot, then host-health fails: guests still started ----------------
@@ -336,6 +336,7 @@ run_scn m8 reboot dies
 [[ $out == *$'\n'"PUSH! maintenance FAILED: dom0-timeout"* ]] && ok "M8 PUSH! maintenance FAILED: dom0-timeout" || bad "M8 push: $(pushes | tr '\n' '|')"
 ! has "host-enable" && ! has "xe vm-start" && ok "M8 no host-enable and no vm-start" || bad "M8 touched the dead host"
 [[ $steps == "recorded,guests_down,host_rebooting,failed" && $final_held == true ]] && ok "M8 state host_rebooting then failed guests_held true" || bad "M8 steps $steps held $final_held"
+ap_left_off && [[ $last == *"; autopilot left off" ]] && ok "M8 autopilot left off with the guests held, and the last line says so" || bad "M8 autopilot switched back on or not said: '$last'"
 
 # ---------------- M9 the host never powers off, dom0 still answers ----------------
 run_scn m9 poweroff never-off
@@ -383,7 +384,7 @@ run_scn m12 poweroff off-reads=50 term-at-read=3
 [[ $out == *$'\n'"PUSH maintenance stopped: host is off, guests are down; power on and approve 'start guests' when ready"* && $out != *"maintenance FAILED"* ]] &&
   ok "M12 push 'maintenance stopped: host is off, guests are down; …' (no FAILED push)" || bad "M12 pushes: $(pushes | tr '\n' '|')"
 ! has "xe vm-start" && ok "M12 no guest started" || bad "M12 a guest was started"
-ap_left_off && ok "M12 autopilot left off (R-a: stopped after guests_down with the guests held)" || bad "M12 autopilot switched back on"
+ap_left_off && [[ $last == *"; autopilot left off" ]] && ok "M12 autopilot left off (R-a: stopped with the guests held), said in the last line" || bad "M12 autopilot switched back on or not said"
 [[ $steps == "recorded,guests_down,host_off,stopped" && $final_held == true ]] && ok "M12 steps …,host_off,stopped guests_held true" || bad "M12 steps $steps held $final_held"
 (( $(cat $S/offcount) <= 4 )) && ok "M12 the wait ended at once (iLO read $(cat $S/offcount) times)" || bad "M12 the wait went on after the Stop ($(cat $S/offcount) reads)"
 
@@ -417,6 +418,7 @@ run_scn m16b poweroff off-reads=50 abort-off
 [[ $rc == 1 && $last == "MAINT_FAILED poweroff aborted: "* ]] && ok "M16b error in the power-off wait: MAINT_FAILED poweroff aborted" || bad "M16b: rc $rc last '$last'"
 ! has "xe vm-start" && ! has "host-enable" && ap_left_off && ok "M16b no guest started, no host-enable, autopilot left off" || bad "M16b touched something"
 [[ $steps == "recorded,guests_down,host_off,failed" && $final_held == true ]] && ok "M16b final failed guests_held true" || bad "M16b steps $steps held $final_held"
+[[ $last == *"; autopilot left off" ]] && ok "M16b the last line says autopilot left off" || bad "M16b last '$last'"
 
 # ---------------- M17 TERM before the recorded line: nothing to resume, autopilot back ----------------
 run_scn m17 reboot term-on-autopilot

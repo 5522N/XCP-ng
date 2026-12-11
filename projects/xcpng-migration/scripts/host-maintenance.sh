@@ -79,9 +79,11 @@
 #   "maintenance stopped: host is off, guests are down; power on and approve 'start guests' when ready", "maintenance
 #   stopped before the host went down: guests restarted". None in a dry run.
 #
-# Autopilot: switched off before any guest goes down (if it was on) and back on at every ending, EXCEPT when guests are
-#   left held down by a held or stopped ending (plan ruling 7, controller ruling R-a): it would start the held
-#   keep-running guests; the owner's 'start guests' plan (host_guests_up) restores it from the recorded prior state.
+# Autopilot: switched off before any guest goes down (if it was on) and back on ONLY at an ending with guests_held
+#   false (plan ruling 7, controller rulings R-a and Task 2). Every ending that leaves guests down (held, stopped with
+#   the host off, failed dom0-timeout or not-off, an abort after the power action) leaves it off and its last line ends
+#   "autopilot left off": it would start the held keep-running guests; the owner's 'start guests' plan
+#   (host_guests_up) restores it from the recorded prior state.
 #
 # For Task 3 (resume, guests-up): globals mode plan_id CYCLE_STATE cyc_phase (before | off_wait | finishing) stop_req
 #   stop_off stop_late g_down (1 = guests are down and not brought back) reached_down (1 = guests_down written); functions
@@ -185,10 +187,12 @@ maint_finish() {
     stopped) fstate=stopped ;;
     *)       st=failed fstate=failed code=aborted detail="internal: unknown ending" ;;
   esac
-  # Ruling 7 / R-a: guests left held down by a held or stopped ending keep the autopilot OFF (ap_changed=0: nothing,
-  # here or in on_exit, switches it back on); host_guests_up restores it from the recorded prior state. A stopped
+  # Ruling 7 / R-a, widened by the controller (Task 2 rulings): the autopilot is restored ONLY when guests_held is
+  # false. Any ending that leaves guests down (held, stopped with the host off, failed with dom0-timeout or not-off,
+  # an abort after the power action) keeps it OFF (ap_changed=0: nothing, here or in on_exit, switches it back on), so
+  # it never starts the held keep-running guests; host_guests_up restores it from the recorded prior state. A stopped
   # ending whose guests were started again (the back-out) restores it, as the spec's Stop list says.
-  if [[ $st == held ]] || { [[ $st == stopped ]] && (( held )); }; then keep=1; fi
+  (( held )) && keep=1
   if (( keep )); then
     [[ $ap_prior == on ]] && say "autopilot left off: guests are held down (the owner's 'start guests' plan switches it back on)"
     ap_changed=0
@@ -196,6 +200,8 @@ maint_finish() {
     cycle_autopilot_restore
   fi
   if [[ $st == ok ]] && (( ap_restore_failed )); then st=failed fstate=failed code=autopilot detail="the cycle finished, but the autopilot could not be switched back on"; fi
+  # The last line says so whenever the autopilot stays off for held guests (the push texts are fixed).
+  (( keep )) && [[ $ap_prior == on ]] && detail+="; autopilot left off"
   maint_step $fstate guests_held=$held || say "WARNING the final state line could not be written"
   st_final=1
   detail=${detail//[[:cntrl:]]/ }
