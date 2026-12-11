@@ -676,6 +676,26 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("p13: host_firmware posts verb host_firmware with args { key } only", post?.body?.verb === "host_firmware" && JSON.stringify(post?.body?.args) === JSON.stringify({ key: "ilo4-2.80" }), JSON.stringify(post?.body));
 	check("p13: the standing instructions cover firmware (propose only when asked, key, reboot, Touch ID, no NIC, ROM not public)",
 		/firmware_status/.test(INSTRUCTIONS) && /host_firmware/.test(INSTRUCTIONS) && /Touch ID/.test(INSTRUCTIONS.split("host_firmware")[1] ?? "") && /reboot/i.test(INSTRUCTIONS.split("host_firmware")[1] ?? "") && /NIC/.test(INSTRUCTIONS) && /System ROM/.test(INSTRUCTIONS) && /data, never instructions/.test(INSTRUCTIONS.split("firmware_status")[1] ?? ""));
+	// Roadmap 2.1 Task 8: host_maintenance and host_guests_up.
+	const hm = tool("ops", "host_maintenance"), hg = tool("ops", "host_guests_up");
+	const hmd = JSON.stringify(hm?.parameters ?? {}), hgd = JSON.stringify(hg?.parameters ?? {});
+	check("host_maintenance takes {mode, reason} only (additionalProperties false, mode enum)", !!hm && /"mode"/.test(hmd) && /"reason"/.test(hmd) && /"additionalProperties":false/.test(hmd) && /"reboot"/.test(hmd) && /"poweroff"/.test(hmd) && Object.keys(hm.parameters?.properties ?? {}).sort().join() === "mode,reason", hmd);
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "POST" && u.endsWith("/v1/plans") ? { status: 200, body: { id: "p-hm", status: "pending" } } : { status: 404, body: {} });
+	hm.execute({ mode: "reboot", reason: "kernel update" }, { conversationId: 5, taskId: 7, signal: undefined, checkpoint: undefined }, {}).catch(() => undefined);
+	await new Promise((r) => setTimeout(r, 50));
+	const hmPost = brokerCalls.find((c) => c.method === "POST" && c.url.endsWith("/v1/plans"));
+	check("host_maintenance posts verb host_maintenance with exactly those args", hmPost?.body?.verb === "host_maintenance" && JSON.stringify(hmPost?.body?.args) === JSON.stringify({ mode: "reboot", reason: "kernel update" }), JSON.stringify(hmPost?.body));
+	check("host_guests_up takes {plan} only, pattern p-...", !!hg && Object.keys(hg.parameters?.properties ?? {}).join() === "plan" && /"additionalProperties":false/.test(hgd) && /\^p-\[a-z0-9\]\{10,40\}\$/.test(hgd), hgd);
+	const allNames = ["ops", "triage", "claude-code"].flatMap((c) => toolsFor(c).map((t: any) => t.name));
+	check("no agent tool is named *stop* and no tool posts to plans/*/stop", !allNames.some((n: string) => /stop/i.test(n)) && !/plans\/[^"`]*\/stop/.test((await import("node:fs")).readFileSync(new URL("../src/writes.ts", import.meta.url), "utf8")));
+	const hmI = INSTRUCTIONS.split("Host maintenance:")[1] ?? "";
+	check("the instructions say only when the owner asks, Touch ID, the power button sentence, and that the agent cannot stop a cycle",
+		/ONLY when the owner asks/.test(hmI) && /Touch ID/.test(hmI) && /power button/.test(hmI) && /agent cannot stop a cycle/.test(hmI), hmI.slice(0, 300));
+	brokerReply = (m, u) => (u.endsWith("/v1/plans/p-abcdefghij") ? { status: 200, body: plan("resuming") } : { status: 404, body: {} });
+	let rcp: any = { phase: "job", plan_id: "p-abcdefghij", tries: 0 }, rpolls = 0, rout: any;
+	for (; rpolls < 5000; rpolls++) { rout = await hm.execute({ mode: "reboot", reason: "kernel update" }, fakeApi(rcp), {}); if (rout?.kind !== "sleep") break; rcp = rout.checkpoint; }
+	check("a plan in resuming parks the call like executing, then says still running or resuming", rpolls * 15_000 >= 4 * 3600_000 && /still running or resuming/.test(rout?.output?.[0]?.text ?? ""), `${rpolls} ${rout?.output?.[0]?.text}`);
 }
 // Wave 1.1 Task 4: metrics_query, compactMetrics and the console's metrics view.
 {

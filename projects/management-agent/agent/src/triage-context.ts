@@ -40,7 +40,7 @@ function planLine(p: any): string {
 /** Plans, by the broker's PlanStatus (broker/plans.ts): executing and approved are "running" (listed first, never dropped),
  *  pending ones wait for the owner (at most 3), the newest `finalCount` of done/failed/denied/expired/interrupted follow
  *  (the broker lists newest first), and any other value is shown under its own name rather than hidden. */
-const ACTIVE = ["executing", "approved"], FINAL = ["done", "failed", "denied", "expired", "interrupted"], WAITING_MAX = 3;
+const ACTIVE = ["executing", "approved", "resuming"], FINAL = ["done", "failed", "denied", "expired", "interrupted"], WAITING_MAX = 3;
 function planLines(list: any, finalCount: number): string[] {
 	if (!Array.isArray(list)) return UNAVAILABLE;
 	const st = (p: any) => p?.status;

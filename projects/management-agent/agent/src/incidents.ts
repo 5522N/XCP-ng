@@ -47,9 +47,9 @@ export const KEEP_EMPTY_MS = 3600_000;
 export const MAX_WINDOWS = 200;
 /** Plan statuses during which the plan's work is (or is about to be) under way (broker plans.ts PlanStatus). Every other
  *  status (pending, done, failed, denied, expired, interrupted) is not a window. */
-const OPEN_PLAN = new Set(["executing", "approved"]);
+const OPEN_PLAN = new Set(["executing", "approved", "resuming"]);
 /** Plan verbs that act on the whole host (broker plans.ts): host scope whatever the plan's resolved VMs say. */
-export const HOST_VERBS: ReadonlySet<string> = new Set(["host_firmware"]);
+export const HOST_VERBS: ReadonlySet<string> = new Set(["host_firmware", "host_maintenance", "host_guests_up"]);
 /** Plan verbs whose target is a NEW VM, named in resolved.name (for every other verb resolved.name is not a VM, e.g.
  *  rb_snapshot's snapshot name). */
 const NAME_VERBS = new Set(["vm_build", "vm_build_iso", "sandbox_create"]);

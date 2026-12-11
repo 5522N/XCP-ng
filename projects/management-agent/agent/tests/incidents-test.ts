@@ -120,6 +120,13 @@ function HOURISH() { return 60 * MIN; }
 	check("plans: host_firmware is host scope; rb_snapshot's name (a snapshot) is no target (empty scope)",
 		by["plan:p-dddddddddd"].scope === "host" && JSON.stringify(by["plan:p-eeeeeeeeee"].scope) === "[]");
 	check("plans: a window opens at the job's start", by["plan:p-aaaaaaaaaa"].from === T0 && by["plan:p-aaaaaaaaaa"].why === "vm_clean_reboot");
+	{
+		const hp = [plan("p-hhhhhhhh01", "host_maintenance", "executing", { mode: "reboot" }), plan("p-hhhhhhhh02", "host_guests_up", "approved", { plan: "p-hhhhhhhh01" }), plan("p-hhhhhhhh03", "host_maintenance", "resuming", { mode: "poweroff" })];
+		const hs = updateWindows(frozen(emptyState()), noLock, deepFreeze(hp), T0 + MIN);
+		const hb = Object.fromEntries(hs.windows.map((w) => [w.id, w]));
+		check("host_maintenance and host_guests_up plans are host scope", hb["plan:p-hhhhhhhh01"]?.scope === "host" && hb["plan:p-hhhhhhhh02"]?.scope === "host", JSON.stringify(hs.windows.map((w) => [w.id, w.scope])));
+		check("a resuming plan opens a window", hb["plan:p-hhhhhhhh03"]?.scope === "host" && hb["plan:p-hhhhhhhh03"]?.from === T0, JSON.stringify(hb["plan:p-hhhhhhhh03"]));
+	}
 	for (const fin of ["done", "failed", "denied", "expired", "interrupted"]) {
 		const t = updateWindows(frozen(s), noLock, deepFreeze([plan("p-aaaaaaaaaa", "vm_clean_reboot", fin, { vm: "guest-a" })]), T0 + 9 * MIN);
 		check(`Review Focus 3: a plan that ends ${fin} closes its window`, t.windows.find((w) => w.id === "plan:p-aaaaaaaaaa")?.to === T0 + 9 * MIN);

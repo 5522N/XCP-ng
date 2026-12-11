@@ -37,6 +37,11 @@ check("lock shows holder, op, kind, vms, since", /owner/.test(section(s, 0)) && 
 const pl = section(s, 1);
 check("plans: the running one and only the last 5 final ones", /p-1\b/.test(pl) && (pl.match(/p-\d/g) ?? []).length === 6, pl);
 check("plans show verb, status, decided by and times", /vm_patch/.test(pl) && /running: .*executing/.test(pl) && /owner/.test(pl) && /09:05:00Z/.test(pl));
+{
+	// Roadmap 2.1: a plan the broker is resuming after a Mac restart is still running, so it is listed first, as running.
+	const rs = await triageContext(cfg, alerts, prev, getter({ plans: [plan(50, "resuming"), ...[2, 3].map((i) => plan(i, "done"))] }));
+	check("a resuming plan is listed as active", /running: p-50\b.*resuming/.test(section(rs, 1)), section(rs, 1));
+}
 const lg = section(s, 2);
 const logLines = lg.split("\n").filter((l) => l.startsWith("| "));
 check("log: 20 entries, each prefixed '| ', control characters replaced, cut to 300", logLines.length === 20 && logLines.every((l) => l.length <= 302 && !/[\u0000-\u0008\u000b-\u001f\u007f]/.test(l)), String(logLines.length));

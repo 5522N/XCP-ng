@@ -302,7 +302,7 @@ const sumFile = path.join(outDir, `${KEY}__${pv}.summary.json`);
 	check("the result line carries kind, at, ms, the answer and the score", l.kind === "triage" && typeof l.at === "string" && typeof l.ms === "number" && /SUMMARY: expected/.test(l.answer) && l.calls === 2 && l.unmatched === 0 && Array.isArray(l.ungrounded) && l.ungrounded.length === 0, JSON.stringify(l));
 	const offered = (model.reqs[0]?.body?.tools ?? []).map((t: any) => t.function?.name).sort();
 	check("the model is offered the read tools only (no change, sandbox or contain tools)",
-		offered.includes("vm_get") && offered.includes("hardware_status") && !offered.some((n: string) => /vm_contain|vm_start|snapshot_create|sandbox_exec|sandbox_create|vm_exec|host_firmware/.test(n)), offered.join(","));
+		offered.includes("vm_get") && offered.includes("hardware_status") && !offered.some((n: string) => /vm_contain|vm_start|snapshot_create|sandbox_exec|sandbox_create|vm_exec|host_firmware|host_maintenance|host_guests_up/.test(n)), offered.join(","));
 	// The first tool message answers vm_get (call_1); an omitted optional argument still matched (unmatched 0 above).
 	const toolMsg = model.reqs.flatMap((q) => q.body.messages ?? []).find((m: any) => m.role === "tool" && m.tool_call_id === "call_1");
 	const toolText = typeof toolMsg?.content === "string" ? toolMsg.content : (toolMsg?.content ?? []).map((p: any) => p.text).join("");

@@ -80,13 +80,16 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				}
 				return react(after, false, undefined, api, context);
 			}
+			// "resuming" (host_maintenance, roadmap 2.1): the broker is re-attaching to a job after a Mac restart, so the plan is
+			// still running from the call's point of view and is polled exactly like "executing".
+			case "resuming":
 			case "executing": {
 				// Count the polls of a running job, so a plan the broker never settles cannot park this call (and its
 				// conversation) for ever (finding E073). Only the "job" phase counts: the lock retries of "approved" have
 				// their own limit. Giving up does not touch the plan: the job runs on and the broker still settles it.
 				const polls = cp?.phase === "job" ? (cp.tries ?? 0) + 1 : 1;
 				if (polls > JOB_MAX_POLLS)
-					return text(`Still running after about ${Math.round(JOB_MAX_POLLS * POLL_JOB_MS / 3_600_000)} hours: ${plan.summary} (plan ${plan.id} is still executing at the broker). It has not been cancelled or stopped; this call only stops waiting for it. Do not retry it; tell the owner, who can check the job log and the operations log.`, true);
+					return text(`Still running after about ${Math.round(JOB_MAX_POLLS * POLL_JOB_MS / 3_600_000)} hours: ${plan.summary} (plan ${plan.id} is still running or resuming at the broker). It has not been cancelled or stopped; this call only stops waiting for it. Do not retry it; tell the owner, who can check the job log and the operations log.`, true);
 				return sleep(POLL_JOB_MS, "job", polls);
 			}
 			case "done": {
@@ -207,6 +210,13 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 		// approval starts the job at once, and a host-reboot entry takes every guest down for about 25 minutes.
 		change("host_firmware", "Update ONE firmware component of the host (iLO 4, the H240 controller or the System ROM) to a reviewed catalogue entry (firmware_catalogue lists the keys, components, versions and whether the host reboots). Only when the owner asked for this update. The broker refuses if the running version is not older, another job holds the lock, the hardware monitor has an open episode, or (host reboot entries) there are open alerts, a stale backup or paused VMs. Approval starts the job at once; an entry with reboot: host shuts every guest down for about 25 minutes. The NIC is never updated.",
 			obj({ key: str({ description: "a catalogue key exactly as firmware_catalogue shows it, e.g. ilo4-2.80 (lower-case letters, digits, dots and dashes)", minLength: 2, maxLength: 41 }) })),
+		// Host maintenance (roadmap 2.1): ONE Touch ID for a whole cycle (guests down, host reboot or power-off, guests back). The
+		// broker's gate and job do the work; the model names only the mode and a reason. There is NO stop tool by design: Stop is
+		// the owner's, in the console or `cli.ts stop`.
+		change("host_maintenance", "Run a whole host maintenance cycle with ONE owner approval: every running guest is shut down cleanly (the agent gateway last but one, the XO VM last), then the host reboots (mode reboot, about 25 minutes) or powers off (mode poweroff: the owner gets a push when it is safe to work on the host, presses the power button when done, and the agent then brings everything back by itself; if the host is unhealthy when it returns, the guests stay down until the owner approves 'start guests'). Only when the owner asked for it. The broker refuses while another job holds the lock, a hardware episode is open, the host is unreachable, a patch run is going, a VM is paused or suspended, or the XO VM cannot be identified. The owner can stop a running cycle in the console.",
+			obj({ mode: oneOf(["reboot", "poweroff"]), reason: str({ description: "why the owner wants this cycle, in a few words", minLength: 3, maxLength: 200 }) })),
+		change("host_guests_up", "Start the guests that a host maintenance or firmware cycle left down (after a health hold, a Stop while the host was off, or a failure), by the cycle's plan id. Starts the XO VM first if needed, then the agent gateway, then the rest; waits for addresses; checks Azure Arc; switches the autopilot back on if it was on. Only when the owner asks.",
+			obj({ plan: str({ description: "the plan id of the maintenance or firmware cycle that left the guests down", pattern: "^p-[a-z0-9]{10,40}$" }) })),
 		// Sandboxes (phase 7): VMs for AI agents and AI development, each owner on its own private network agents-<owner>.
 		// The owner is ALWAYS this conversation's name (set in code, not by the model): per-owner isolation, PHASE7.md.
 		change("sandbox_create", "Create a sandbox VM for THIS conversation's owner (the conversation's name), on that owner's own private network (internet only to the allow-list; no LAN, no other owner's sandboxes), with a 'clean' snapshot to reset to. Takes 2-5 minutes.",
