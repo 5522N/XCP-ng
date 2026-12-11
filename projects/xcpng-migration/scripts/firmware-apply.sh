@@ -207,6 +207,8 @@ fail() { finish failed "$1" "$2"; }
 # removes the private folder and prints a final line. After finish() it prints NOTHING (the final line must stay last).
 on_exit() {
   local rc=$?
+  # The library's health output file, if a trap's exit ended the job inside cycle_health_wait (silent; every ending).
+  (( $+functions[cycle_tmp_cleanup] )) && cycle_tmp_cleanup
   (( final_done )) && return
   [[ -n $serve_pid ]] && kill $serve_pid 2>/dev/null
   # Guests this job shut down come back (bounded: cycle_bring_back's own limits) unless the host is mid-reboot, where they

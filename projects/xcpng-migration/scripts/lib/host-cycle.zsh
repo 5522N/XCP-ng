@@ -27,6 +27,7 @@ typeset -g CYCLE_CODE="" CYCLE_DETAIL=""   # set by every failing function: a co
 typeset -g CYCLE_STATE=""                  # the state file of this cycle ("" = no state file: helpers do nothing)
 typeset -g cs_last="" cs_job="" cs_mode="" cs_plan="" cs_final=0 cs_reached_down=0 cs_host_off_epoch=""
 typeset -g cs_fw_key="" cs_fw_component="" cs_fw_version="" cs_pkg_name="" cs_up_dir=""
+typeset -g CYCLE_HEALTH_OUT=""             # cycle_health_wait's private output file while it runs ("" = none)
 
 # ----- output -----
 # say <text…>: one progress line with the time, control characters replaced.
@@ -204,18 +205,35 @@ cycle_guests_up() {
 # T_HEALTH. The assignments, if any, reach host-health.sh through env (e.g. HOST_HEALTH_OFF_S=<s>, plan ruling 16); an
 # argument that is not NAME=value is refused (status 1) before anything runs. The output of each run goes to a private
 # temporary file of its own (firmware-apply.sh used its $tmp; the library depends on no caller folder).
+# That file is removed on every way out (Task 1 review M7) by the "always" block: zsh 5.9 runs it for every return
+# and also while the function unwinds from an "exit", including an exit made by a signal trap (measured; host-cycle-test
+# case health-tmp with healthterm). As a second line, in case a later zsh behaves as its manual's narrower wording
+# suggests, the name is kept in the global CYCLE_HEALTH_OUT and each caller's EXIT handler calls cycle_tmp_cleanup.
 cycle_health_wait() {
   local t0=$SECONDS rc a out
   local -a pre=()
   for a in "$@"; do [[ $a =~ '^[A-Z_][A-Z0-9_]*=[A-Za-z0-9._/-]*$' ]] || { say "host-health: refused a malformed setting"; return 1; }; done
   (( $# )) && pre=(env "$@")
-  out=$(mktemp "${TMPDIR:-/tmp}/hostcycle-health.XXXXXX") || { say "host-health: no private temporary file"; return 1; }
-  while :; do
-    lim 300 $pre zsh $here/host-health.sh > $out 2>&1; rc=$?
-    (( rc == 0 )) && { command rm -f -- $out; return 0; }
-    (( SECONDS - t0 >= T_HEALTH )) && { say "host-health: last run exit $rc: $(grep -m3 '^FAIL' $out | tr '\n' ';' | tr -cd '[:print:]')"; command rm -f -- $out; return 1; }
-    sleep 30
-  done
+  cycle_tmp_cleanup   # one left by an earlier call that never returned (none today; cheap)
+  CYCLE_HEALTH_OUT=$(mktemp "${TMPDIR:-/tmp}/hostcycle-health.XXXXXX") || { CYCLE_HEALTH_OUT=""; say "host-health: no private temporary file"; return 1; }
+  out=$CYCLE_HEALTH_OUT
+  {
+    while :; do
+      lim 300 $pre zsh $here/host-health.sh > $out 2>&1; rc=$?
+      (( rc == 0 )) && return 0
+      (( SECONDS - t0 >= T_HEALTH )) && { say "host-health: last run exit $rc: $(grep -m3 '^FAIL' $out | tr '\n' ';' | tr -cd '[:print:]')"; return 1; }
+      sleep 30
+    done
+  } always {
+    cycle_tmp_cleanup
+  }
+}
+# cycle_tmp_cleanup: remove cycle_health_wait's output file if one is left (a signal trap's exit ended the job inside
+# it). Prints nothing, always returns 0, safe to call twice; the callers' EXIT handlers call it first.
+cycle_tmp_cleanup() {
+  [[ -n ${CYCLE_HEALTH_OUT-} ]] && command rm -f -- $CYCLE_HEALTH_OUT
+  CYCLE_HEALTH_OUT=""
+  return 0
 }
 
 # ----- the cycle -----
