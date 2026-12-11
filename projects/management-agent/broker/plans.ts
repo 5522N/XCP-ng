@@ -18,7 +18,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { unattendedPatchRefusal } from "./autopilot.ts";
 import { checkSetup, describeSetup, EXEC_TIMEOUT_MIN, SETUP_DISTROS } from "./guestops.ts";
 import { loadProfiles } from "./sbxprofiles.ts";
@@ -28,9 +28,12 @@ import { parseGuestOpMeta, type Activity, type ActivityRecord } from "./activity
 import { FW_KEY_RE, type FwEntry } from "./firmwarecatalogue.ts";
 import { fwLess, type FwComponentName } from "./firmware.ts";
 import { pushText } from "./hardware.ts";
-import { cleanReason, guestsUpRefusal, guestsUpSummary, MAINT_PUSH_MAX, MAINT_PUSH_TITLE, maintenanceRefusal, maintenanceSummary, readCycleState, type CycleState, type MaintHw } from "./maintenance.ts";
+import { cleanReason, FW_RESUME_LOOK_TEXT, guestsUpEligible, guestsUpRefusal, guestsUpSummary, MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, maintenanceRefusal, maintenanceSummary, readCycleState, resumeDecision, type CycleState, type MaintHw } from "./maintenance.ts";
 
-export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
+// "resuming" (roadmap 2.1, Task 7): a host_maintenance or host_firmware plan whose job died with the Mac (no exit code) and
+// whose cycle state says it may go on: the broker re-takes the lock and starts the job's resume (see resumeOrInterrupt).
+// It is NOT final; it settles exactly as "executing" when the resumed job ends.
+export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "resuming" | "done" | "failed" | "interrupted";
 export type Plan = {
 	id: string; key: string; verb: string; args: Record<string, unknown>;
 	resolved: Record<string, unknown>; summary: string; created: string; expires: string; status: PlanStatus;
@@ -50,6 +53,13 @@ export type Plan = {
 	 *  execute() refuses a plan whose content no longer has this digest, and one approved before the field existed. Plan
 	 *  files written before W0.3 simply lack it (still readable). */
 	approved_digest?: string;
+	/** Task 7: how many times the broker resumed this plan's job after it died with the Mac (at most MAINT_RESUME_MAX). */
+	resumes?: number;
+	/** Task 7: the owner's Stop of a host_maintenance cycle (who: one line, at most 60 characters). `pid` is the process
+	 *  the TERM went to, once one was found; while unset, settle() tries again (a Stop in the job's first instant). */
+	stop?: { at: string; by: string; pid?: number };
+	/** Task 7: the "start guests" card (host_guests_up) the broker proposed by itself for this cycle, and when. */
+	guests_up_plan?: string; guests_up_at?: string;
 };
 
 /** W0.3: canonical JSON of a value as the plan FILE holds it: first a JSON round trip (undefined object fields dropped,
@@ -335,6 +345,15 @@ function processStart(pid: number): string | undefined {
 	const r = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
 	const s = r.status === 0 ? String(r.stdout ?? "").trim() : "";
 	return s || undefined;
+}
+/** Task 7: is `pid` still the process that started at `start` (ps lstart text, as processStart prints it)? Fails closed
+ *  towards "alive": EPERM (a process of another user) and a ps that cannot answer count as alive, so a doubtful reading
+ *  never starts a second job beside a live one. Without `start` (a plan from before pidStart existed) only kill(0) decides. */
+function pidIs(pid: unknown, start: string | undefined): boolean {
+	if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1) return false;
+	try { process.kill(pid, 0); } catch (e: any) { if (e?.code !== "EPERM") return false; }
+	if (start) { const now = processStart(pid); if (now !== undefined && now !== start) return false; }
+	return true;
 }
 /** True when nobody's passkey approved this plan (policy or autopilot). A plan saved before `via` existed (it can
  *  still be approved and unstarted for RUN_WINDOW_MS after an upgrade) is read from its text as before, except that
@@ -1039,9 +1058,15 @@ export function createPlans(d: Deps) {
 	}
 
 	/** Start a detached job: zsh runs the script with its arguments as positional parameters (no shell
-	 *  string is built from the arguments) and writes the exit code to a file when it ends. */
-	function startJob(p: Plan, script: string, args: string[], extraEnv: Record<string, string> = {}) {
-		const log = join(dir, `${p.id}.log`), exitFile = join(dir, `${p.id}.exit`);
+	 *  string is built from the arguments) and writes the exit code to a file when it ends.
+	 *  `run` (Task 7): 0 for the first run; n > 0 for the broker's n-th resume of a host cycle, which logs to <id>.r<n>.log
+	 *  with exit file <id>.r<n>.exit (the first run's log is kept as it was) and starts reading PUSH lines from the new log's
+	 *  start while the count of pushes already sent carries over (the per-plan cap counts every run). */
+	function startJob(p: Plan, script: string, args: string[], extraEnv: Record<string, string> = {}, run = 0) {
+		const base = run > 0 ? `${p.id}.r${run}` : p.id;
+		const log = join(dir, `${base}.log`), exitFile = join(dir, `${base}.exit`);
+		// A left-over exit file of the same name would settle the new run at once with an old code.
+		if (run > 0) { rmSync(exitFile, { force: true }); rmSync(`${exitFile}.tmp`, { force: true }); }
 		// The exit code goes to a temporary name and is renamed into place (E033): the redirection creates the file before
 		// the code is written, and a poll in that instant read an empty file as exit 0.
 		const child = spawn(d.jobShell ?? "/bin/zsh", ["-c", 's=$1; shift; zsh "$s" "$@" > "$JOB_LOG" 2>&1; print -r -- $? > "$JOB_EXIT.tmp"; /bin/mv -f "$JOB_EXIT.tmp" "$JOB_EXIT"', "job", join(d.scripts, script), ...args],
@@ -1053,6 +1078,7 @@ export function createPlans(d: Deps) {
 		if (child.pid === undefined) throw new Error(`could not start the job process for ${script}`);
 		child.unref();
 		p.job = { pid: child.pid, pidStart: processStart(child.pid), started: new Date().toISOString(), log, exitFile };
+		if (run > 0) p.pushes = { offset: 0, sent: p.pushes?.sent ?? 0 };
 		d.lockSetPid(holder(p), child.pid!);
 	}
 
@@ -1114,7 +1140,8 @@ export function createPlans(d: Deps) {
 		catch (x) { inflight.delete(p.id); d.lockRelease(holder(p)); throw x; } // nothing started; the plan file still says approved
 		// R5 (controller, 2026-12-10): the approved package SHA-256 goes along as the 2nd argument; firmware-apply.sh refuses
 		// when the catalogue entry it reads by key names other bytes (closes the race after the in-lock check).
-		try { startJob(p, "firmware-apply.sh", [String(r.key), String(r.sha256)]); }
+		// Task 7 (ruling 9): FWAPPLY_PLAN_ID names the cycle's state file; the arguments are unchanged (phase 13's two).
+		try { startJob(p, "firmware-apply.sh", [String(r.key), String(r.sha256)], { FWAPPLY_PLAN_ID: p.id }); }
 		catch (x) {
 			// The job never started (E030): release the lock rather than hold it for ever.
 			inflight.delete(p.id); d.lockRelease(holder(p));
@@ -1207,7 +1234,7 @@ export function createPlans(d: Deps) {
 
 	async function execute(id: string): Promise<Plan> {
 		let p = load(id);
-		if (["executing", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
+		if (["executing", "resuming", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
 		if (p.status !== "approved") throw new d.VerbError(409, `plan ${id} is ${p.status}; only an approved plan runs`);
 		// W0.3: whoever approved it (passkey, policy, window, autopilot), the plan runs only with the content it was approved
 		// with. A plan approved before approved_digest existed is never run: it is denied and must be proposed again.
@@ -1465,9 +1492,20 @@ export function createPlans(d: Deps) {
 
 	// When the poll last succeeded, and its last error (E004: errors were swallowed, so a stuck poll was invisible).
 	const health: { last_ok?: string; last_error?: string; last_error_at?: string } = {};
-	async function poll() {
+	async function pollOnce() {
 		try { await settle(); health.last_ok = new Date().toISOString(); }
 		catch (e: any) { health.last_error = d.scrub(String(e?.message ?? e)).slice(0, 300); health.last_error_at = new Date().toISOString(); throw e; }
+		finally { await proposeHeldGuests(); } // never throws; runs after a failed settle too (another plan's fault)
+	}
+	// Task 7: polls never overlap. A resume releases the plan's OWN lock record by holder name and starts a job, so two
+	// settles working from copies read at different moments could release the lock the first had just re-taken and start
+	// a second job. A poll asked for while one runs waits for it and then runs once more (several callers in that time
+	// share that one further run), so "await poll()" still means "settled after this call".
+	let pollRunning: Promise<void> | null = null, pollQueued: Promise<void> | null = null;
+	function poll(): Promise<void> {
+		if (!pollRunning) { pollRunning = pollOnce().finally(() => { pollRunning = null; }); return pollRunning; }
+		pollQueued ??= pollRunning.catch(() => {}).then(() => { pollQueued = null; return poll(); });
+		return pollQueued;
 	}
 	const pollLogged = (e: any) => {
 		// Log a failing poll, but only when its message changes (it runs every few seconds).
@@ -1527,8 +1565,13 @@ export function createPlans(d: Deps) {
 		// Each job is settled on its own (scan-F14): one that throws (its log unreadable, a failed save) no longer stops the
 		// jobs listed after it. The first error still fails this poll, so poll health and the broker log report it (E004).
 		const errors: unknown[] = [];
-		for (const p of all().filter((x) => x.status === "executing" && x.job)) {
+		for (const p0 of all().filter((x) => (x.status === "executing" || x.status === "resuming") && x.job)) {
 			try {
+				// Read again (Task 7): an earlier plan's settling awaited LOG.md, and a Stop may have been saved meanwhile.
+				const p = load(p0.id);
+				if (!((p.status === "executing" || p.status === "resuming") && p.job)) continue;
+				const asked = stopRequests.get(p.id);
+				if (asked && !p.stop) p.stop = asked;
 				const j = p.job!;
 				let alive = true;
 				try { process.kill(j.pid, 0); } catch (e: any) { alive = e.code === "EPERM"; }
@@ -1537,6 +1580,8 @@ export function createPlans(d: Deps) {
 				// "executing" and the lock held. A ps that cannot answer leaves the old reading (alive).
 				if (alive && j.pidStart) { const now = processStart(j.pid); if (now !== undefined && now !== j.pidStart) alive = false; }
 				const code = existsSync(j.exitFile) ? readFileSync(j.exitFile, "utf8").trim() : "";
+				// Task 7: a Stop that found no script to signal (pressed in the job's first instant) is tried again while it runs.
+				if (alive && !/^\d+$/.test(code) && p.verb === "host_maintenance" && p.stop && p.stop.pid === undefined) { if (sendStop(p)) save(p); }
 				// R8: a firmware or maintenance job's PUSH lines (pushSpec), while it runs and once more at its end (the whole
 				// rest, the last line too).
 				if (pushSpec(p.verb)) {
@@ -1563,10 +1608,16 @@ export function createPlans(d: Deps) {
 						: /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK|VMSETUP_OK|VMEXEC_OK)\b/.test(tail);
 					p.status = j.exit === 0 && okLine ? "done" : "failed";
 					p.result = { last_line: scrubCut(tail, 300, "head", d.scrub) }; // cut BEFORE scrub (F05), edge dropped (REVIEW-2)
-				} else if (!alive) { p.status = "interrupted"; j.finished = new Date().toISOString(); }
+				} else if (!alive) {
+					// Task 7: a host cycle whose job died with the Mac may be resumed (or wait for the lock, or be left to a
+					// script that still runs); only an "interrupted" outcome falls through to the release below.
+					if (RESUME_VERBS.has(p.verb)) { if (resumeOrInterrupt(p) !== "interrupted") continue; }
+					else { p.status = "interrupted"; j.finished = new Date().toISOString(); }
+				}
 				else continue;
 				d.lockRelease(holder(p)); d.invalidate(); save(p); record(p);
-				await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. Exit ${j.exit ?? "none (process gone)"}; job log \`~/.local/share/vmh000-xcpng/plans/${p.id}.log\`.${howApproved(p)}`);
+				const stopped = p.stop ? ` Stop requested by ${p.stop.by} at ${p.stop.at}.` : "";
+				await d.logmd(`Plan ${p.status}** \`${p.id}\`: ${p.summary}. Exit ${j.exit ?? "none (process gone)"}; job log \`~/.local/share/vmh000-xcpng/plans/${basename(j.log)}\`.${stopped}${howApproved(p)}`);
 			} catch (e) { errors.push(e); }
 		}
 		if (errors.length) throw errors[0];
@@ -1609,6 +1660,178 @@ export function createPlans(d: Deps) {
 			}
 		} catch (e: any) { console.error(`${new Date().toISOString()} plans: activity record for ${p.id} not written: ${d.scrub(String(e?.message ?? e)).slice(0, 200)}`); }
 	}
+	// ---- Task 7 (roadmap 2.1): resume after a Mac restart, the owner's Stop, the auto-proposed "start guests" card ----
+	/** Verbs whose dead job may be resumed from the cycle's state file (host_guests_up never is: one tap again is the owner's). */
+	const RESUME_VERBS = new Set(["host_maintenance", "host_firmware"]);
+	/** Stops asked for in this process, by plan id: merged into a copy of the plan that settle() read before the Stop was
+	 *  saved, so a save of that older copy can never drop it. */
+	const stopRequests = new Map<string, NonNullable<Plan["stop"]>>();
+	/** Broker-log lines already written once per plan (a live script left alone, a resume waiting for the lock): the poll
+	 *  runs every 5 s and must not repeat them. */
+	const notedOnce = new Set<string>();
+	const noteOnce = (k: string, t: string) => { if (!notedOnce.has(k)) { notedOnce.add(k); note(t); } };
+	/** A push the broker makes itself (not a job's PUSH line). It counts in the plan's push total (the caller saves the plan);
+	 *  it is sent even past the cap, since each is a one-off ending that the owner must see. */
+	const brokerPush = (p: Plan, prio: 0 | 2, title: string, text: string) => {
+		p.pushes = { offset: p.pushes?.offset ?? 0, sent: (p.pushes?.sent ?? 0) + 1 };
+		if (!d.push) { console.error(`${new Date().toISOString()} plans: ${p.verb} ${p.id}: no push sender; dropped a push`); return; }
+		d.push(prio, title, text).catch((e) => console.error(`${new Date().toISOString()} plans: ${p.verb} ${p.id}: push failed: ${clip(e)}`));
+	};
+
+	/** A host_maintenance or host_firmware job with no exit code whose wrapper is gone (the Mac restarted, or someone killed
+	 *  it). Decides from the cycle's state file (maintenance.ts readCycleState / resumeDecision), in this order:
+	 *   1. no readable state → interrupted (as before Task 7);
+	 *   2. the state's run line names a LIVE script (same pid and start time) → left as it is: only the wrapper died, and a
+	 *      resume beside it would bring the guests up twice (Review Focus 4);
+	 *   3. the owner pressed Stop → interrupted, never resumed;
+	 *   4. resumeDecision: none → interrupted; look → interrupted and an emergency push asking the owner to look;
+	 *      resume after MAINT_RESUME_MAX resumes → interrupted and an emergency push; otherwise "resuming": the plan's own old
+	 *      lock record is released by holder name (its pid may be dead or reused), the maintenance lock is taken again
+	 *      naming the recorded guests, and the resume starts as run n (host-maintenance.sh resume <id>, or firmware-apply.sh
+	 *      with FWAPPLY_RESUME=1 and its arguments unchanged). While someone else holds the lock the plan stays "resuming"
+	 *      and the next poll tries again (Review Focus 5).
+	 *  Returns "interrupted" (status and finish time set; the caller releases the lock, saves and logs) or "kept" (saved
+	 *  here when changed). Synchronous from the lock to the save, so no other settle can act in between. */
+	function resumeOrInterrupt(p: Plan): "interrupted" | "kept" {
+		const j = p.job!;
+		const interrupted = (error?: string): "interrupted" => { p.status = "interrupted"; j.finished = new Date().toISOString(); if (error) p.result = { error }; return "interrupted"; };
+		const rs = readCycleState(d.stateDir, p.id);
+		if (!rs.ok) return interrupted();
+		const st = rs.st;
+		if (st.run && pidIs(st.run.pid, st.run.start)) {
+			noteOnce(`live:${p.id}`, `plan ${p.id}: the job wrapper is gone but its script still runs (pid ${st.run.pid}); not resumed, left as it is`);
+			return "kept";
+		}
+		if (p.stop) return interrupted("stopped by the owner before it resumed");
+		const decision = resumeDecision(p.verb, st);
+		if (decision === "none") return interrupted();
+		if (decision === "look") { brokerPush(p, 2, FW_PUSH_TITLE, FW_RESUME_LOOK_TEXT); return interrupted(); }
+		if ((p.resumes ?? 0) >= MAINT_RESUME_MAX) {
+			brokerPush(p, 2, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT);
+			return interrupted(`the job died again after ${MAINT_RESUME_MAX} resumes: not resumed again; the guests may be down`);
+		}
+		const was = p.status;
+		p.status = "resuming";
+		d.lockRelease(holder(p)); // its OWN old record only (by holder name): a dead or reused wrapper pid never keeps it
+		const guests = st.guests.map((g) => g.name);
+		const lock = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
+		if (!lock.ok) {
+			if (was !== "resuming") save(p);
+			noteOnce(`lock:${p.id}`, `plan ${p.id} resuming: waiting for the operation lock (${clip(lock.reason)}); tried again at every poll`);
+			return "kept";
+		}
+		notedOnce.delete(`lock:${p.id}`);
+		p.resumes = (p.resumes ?? 0) + 1;
+		const r = p.resolved as any;
+		try {
+			if (p.verb === "host_maintenance") startJob(p, "host-maintenance.sh", ["resume", p.id], {}, p.resumes);
+			else startJob(p, "firmware-apply.sh", [String(r.key), String(r.sha256)], { FWAPPLY_PLAN_ID: p.id, FWAPPLY_RESUME: "1" }, p.resumes);
+		} catch (x) {
+			// The lock record holds the broker's own live pid now: release it, or it would never go stale.
+			d.lockRelease(holder(p));
+			brokerPush(p, 2, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT);
+			return interrupted(`the resumed job could not be started: ${clip(x)}`);
+		}
+		save(p);
+		note(`plan ${p.id} resuming (run ${p.resumes} of at most ${MAINT_RESUME_MAX}) from step ${st.last}: ${p.summary}`);
+		d.logmd(`Plan resuming** \`${p.id}\`: ${p.summary}. The job died with no exit code (the Mac restarted?); resumed from step ${st.last} (run ${p.resumes} of at most ${MAINT_RESUME_MAX}) under the maintenance lock; job log \`~/.local/share/vmh000-xcpng/plans/${basename(p.job!.log)}\`.`).catch(() => {});
+		return "kept";
+	}
+
+	/** The process a Stop must signal: (a) while the job's wrapper lives (same pid and start time), its child running
+	 *  host-maintenance.sh, found by parent pid (the wrapper's own command line names the script too, so only ppid counts);
+	 *  this works from the job's first instant, before any state file exists; (b) otherwise the state file's run pid when
+	 *  that process is alive with the recorded start time. null when neither is found. Never the wrapper itself: TERM to
+	 *  the wrapper would end it without an exit file while the script ran on. */
+	function stopTarget(p: Plan): number | null {
+		const j = p.job;
+		if (j && pidIs(j.pid, j.pidStart)) {
+			const r = spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
+			if (r.status === 0) {
+				for (const line of String(r.stdout ?? "").split("\n")) {
+					const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+					if (m && Number(m[2]) === j.pid && Number(m[1]) !== j.pid && m[3].includes("host-maintenance.sh")) return Number(m[1]);
+				}
+			}
+		}
+		const rs = readCycleState(d.stateDir, p.id);
+		if (rs.ok && rs.st.run && pidIs(rs.st.run.pid, rs.st.run.start)) return rs.st.run.pid;
+		return null;
+	}
+	/** Send the Stop's TERM if a target is found; records its pid in p.stop (the caller saves). True when sent. */
+	function sendStop(p: Plan): boolean {
+		const pid = stopTarget(p);
+		if (pid === null || !p.stop) return false;
+		try { process.kill(pid, "SIGTERM"); }
+		catch (e: any) { note(`plan ${p.id}: Stop could not signal pid ${pid}: ${clip(e)}`); return false; }
+		p.stop.pid = pid;
+		stopRequests.set(p.id, p.stop);
+		note(`plan ${p.id}: Stop requested by ${p.stop.by}; TERM sent to the cycle's script (pid ${pid})`);
+		return true;
+	}
+	/** The owner's Stop of a running host_maintenance cycle (console or CLI through the agent; never MCP or a model tool).
+	 *  No passkey: it only asks the job to end at its next safe point (the script decides what that means at each step).
+	 *  409 for any other verb and any status but executing or resuming. The Stop is recorded first and saved, then TERM goes
+	 *  to the script (stopTarget); when no script is found it stays recorded, settle() tries again while the job runs, and a
+	 *  plan whose job is dead is never resumed after it. Returns the plan's view. */
+	function stop(id: string, by: unknown): ReturnType<typeof view> {
+		const p = load(id);
+		if (p.verb !== "host_maintenance") throw new d.VerbError(409, `plan ${id} is ${clip(p.verb)}: only a host_maintenance cycle can be stopped`);
+		if (p.status !== "executing" && p.status !== "resuming") throw new d.VerbError(409, `plan ${id} is ${p.status}: only a running cycle can be stopped`);
+		if (!p.stop) {
+			const who = (typeof by === "string" ? by : "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 60).trim() || "owner";
+			p.stop = { at: new Date().toISOString(), by: who };
+			stopRequests.set(p.id, p.stop);
+			save(p);
+			note(`plan ${p.id}: Stop requested by ${who} (${p.status})`);
+		}
+		if (p.stop.pid === undefined && sendStop(p)) save(p);
+		return view(p);
+	}
+
+	/** At the end of each poll: propose the "start guests" card (host_guests_up, key console-guests-up-<id>[-n], so the
+	 *  console runs it once approved) for a host_maintenance cycle that ended with its guests held down. Which cycles: final
+	 *  plan, finished within 7 days, readable maintenance state, guestsUpEligible, and the guests held: the last final line's
+	 *  guests_held when the job wrote one; when it wrote none (the broker ended the plan interrupted, Task 5's M6), any cycle
+	 *  that reached guests_down; never while a run line names a live script. Firmware cycles never. The proposal goes
+	 *  through create(), so its gate (lock, A1/A2, host reachable) applies: a refusal is quiet and retried at the next
+	 *  poll. A card that expires unapproved is proposed again (suffix -2 … -7), at most once per 24 h; a denied card is the
+	 *  owner's answer and is not. Never throws. */
+	const GUESTS_UP_WINDOW_MS = 7 * 86400_000, GUESTS_UP_EVERY_MS = 86400_000, GUESTS_UP_MAX = 7;
+	async function proposeHeldGuests(): Promise<void> {
+		let cycles: Plan[];
+		try { cycles = all().filter((x) => x.verb === "host_maintenance" && ["done", "failed", "interrupted"].includes(x.status)); } catch { return; }
+		for (const c of cycles) {
+			try {
+				const fin = Date.parse(c.job?.finished ?? "");
+				if (!(fin > Date.now() - GUESTS_UP_WINDOW_MS)) continue;
+				const base = `console-guests-up-${c.id}`;
+				let n = 1; // the card number this proposal would be
+				if (c.guests_up_plan) {
+					let prev: Plan;
+					try { prev = load(c.guests_up_plan); } catch { continue; }
+					if (prev.status !== "expired") continue;
+					if (!(Date.now() - Date.parse(c.guests_up_at ?? "") >= GUESTS_UP_EVERY_MS)) continue;
+					const m = new RegExp(`^${base}(?:-(\\d+))?$`).exec(prev.key);
+					n = (m?.[1] ? Number(m[1]) : 1) + 1;
+					if (n > GUESTS_UP_MAX) continue;
+				}
+				const rs = readCycleState(d.stateDir, c.id);
+				if (!rs.ok) continue;
+				const st = rs.st;
+				if (st.job !== "maintenance" || guestsUpEligible(st, c.status) !== null) continue;
+				if (!(st.ended ? st.guests_held : st.reached_down)) continue;
+				if (st.run && pidIs(st.run.pid, st.run.start)) continue;
+				let card: Plan;
+				try { card = await create({ verb: "host_guests_up", args: { plan: c.id }, key: n === 1 ? base : `${base}-${n}` }); } catch { continue; }
+				if (card.verb !== "host_guests_up") continue;
+				const fresh = load(c.id); // read again: create() awaited
+				if (fresh.guests_up_plan === card.id) continue;
+				fresh.guests_up_plan = card.id; fresh.guests_up_at = new Date().toISOString(); save(fresh);
+				note(`plan ${c.id}: guests held down after the cycle; proposed "start guests" ${card.id} (card ${n} of at most ${GUESTS_UP_MAX})`);
+			} catch (e) { console.error(`${new Date().toISOString()} plans: start-guests proposal for ${c.id} skipped: ${clip(e)}`); }
+		}
+	}
 	function jobView(id: string, lines = 40) {
 		const p = load(id);
 		// Only the final JOB_VIEW_WINDOW bytes of the log are read (scan-F14). When that is not the whole log and the kept lines
@@ -1621,7 +1844,8 @@ export function createPlans(d: Deps) {
 			out = kept.join("\n"); cutAtStart = !whole && kept.length === inWindow.length;
 		}
 		// The last lines, but at most JOB_VIEW_MAX characters of them, cut BEFORE scrubbing (F05): one guest line can be megabytes.
-		return { id: p.id, status: p.status, summary: p.summary, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : null, result: p.result,
+		// `verb` (Task 7, task 9 review M2): the agent's console route serves host plans' lines only and checks it.
+		return { id: p.id, verb: p.verb, status: p.status, summary: p.summary, job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : null, result: p.result,
 			output: scrubCut(out, JOB_VIEW_MAX, "tail", d.scrub, cutAtStart) };
 	}
 	// `digest` (W0.3) is computed for the reader (the console's card shows its first 8 hex), never saved.
@@ -1630,6 +1854,6 @@ export function createPlans(d: Deps) {
 	// Settle at once (jobs that ended or died while the broker was down), then every few seconds.
 	poll().catch(pollLogged);
 	if (d.pollMs !== 0) setInterval(() => { poll().catch(pollLogged); }, d.pollMs ?? 5000).unref();
-	return { create, createInternal, approveOptions, approve, deny, execute, poll, jobView, pollHealth: () => ({ ...health }), get: (id: string) => view(load(id)),
+	return { create, createInternal, approveOptions, approve, deny, execute, stop, poll, jobView, pollHealth: () => ({ ...health }), get: (id: string) => view(load(id)),
 		list: (status?: string) => all().filter((p) => !status || p.status === status).map(view).sort((a, b) => b.created.localeCompare(a.created)).slice(0, 50) };
 }

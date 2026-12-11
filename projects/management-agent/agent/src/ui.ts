@@ -281,8 +281,10 @@ export function createUi(d: Deps) {
 		return false;
 	}
 
-	/** Routes that need an authenticated caller (bearer or session); returns true when handled. */
-	async function handleAuthed(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+	/** Routes that need an authenticated caller (bearer or session); returns true when handled. `viaBearer` (task 9 review
+	 *  M1): main.ts says the caller came with the bearer token (the CLI on the Mac) rather than a console session; only the
+	 *  Stop record uses it, to name who stopped a cycle. */
+	async function handleAuthed(req: IncomingMessage, res: ServerResponse, url: URL, viaBearer = false): Promise<boolean> {
 		const p = url.pathname;
 		let m: RegExpMatchArray | null;
 		if (req.method === "GET" && p === "/api/passkeys") {
@@ -409,14 +411,20 @@ export function createUi(d: Deps) {
 			// or iLO text: it goes to the console as JSON and is shown there with textContent only.
 			const asked = Number.parseInt(url.searchParams.get("lines") ?? "", 10);
 			const n = Number.isFinite(asked) ? Math.min(40, Math.max(1, asked)) : 15;
-			try { json(res, 200, await brokerGet(d.broker, `plans/${m[1]}/job?lines=${n}`)); }
+			// Task 9 review M2: this route exists for the running host plans' cards only, so a plan of any other verb (a
+			// vm_exec's guest output, say) is 404 here; the broker names the verb in its reply, and a reply without one is 404 too.
+			try {
+				const body: any = await brokerGet(d.broker, `plans/${m[1]}/job?lines=${n}`);
+				if (!HOST_PLAN_VERBS.has(String(body?.verb))) { json(res, 404, { error: `plan ${m[1]} is not a host plan` }); return true; }
+				json(res, 200, body);
+			}
 			catch (e: any) { json(res, [404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
 		if (req.method === "POST" && (m = p.match(/^\/api\/plans\/(p-[a-z0-9]{10,40})\/stop$/))) {
 			try {
-				const r: any = await brokerPost(d.broker, `plans/${m[1]}/stop`, { by: "owner (console)" });
-				d.log(`ui: plan ${m[1]} stop requested in the console`);
+				const r: any = await brokerPost(d.broker, `plans/${m[1]}/stop`, { by: viaBearer ? "owner (CLI)" : "owner (console)" });
+				d.log(`ui: plan ${m[1]} stop requested ${viaBearer ? "from the CLI" : "in the console"}`);
 				json(res, 200, r);
 			} catch (e: any) { json(res, [404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
 			return true;
