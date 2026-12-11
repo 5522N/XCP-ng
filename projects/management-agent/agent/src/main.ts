@@ -817,7 +817,9 @@ async function incidentsTick(items: any[]): Promise<{ state: IncidentsState; tri
 	const cfg = { url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 };
 	const [lock, plans] = await Promise.all([brokerGet(cfg, "lock").catch(() => undefined), brokerGet(cfg, "plans").catch(() => undefined)]);
 	const step = incidentStep(prev, lock as any, Array.isArray(plans) ? plans : undefined, items, INCIDENTS, Date.now());
-	if (JSON.stringify(step.state) !== JSON.stringify(prev)) saveIncidents(INCIDENTS_STATE, step.state);
+	// Saved every tick (the file is small): a malformed file read as empty is replaced at once instead of being logged
+	// on every tick until a window opens.
+	saveIncidents(INCIDENTS_STATE, step.state);
 	return { state: step.state, triageItems: step.triageItems };
 }
 /** The all-clear line of a recovery check (incidents-wire.ts ALL_CLEAR): one info item in the Watch feed, duty

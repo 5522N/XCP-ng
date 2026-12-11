@@ -341,7 +341,8 @@ export async function renderWatch() {
 				// W0.6: a duty with nothing to judge yet (pending) is neither ok nor a problem.
 				h("td", {}, h("span", { class: `status ${s.pending ? "info" : s.ok ? "ok" : "fail"}`, text: s.pending ? "pending" : s.ok ? "ok" : "attention" }), " ", h("span", { class: "hint", text: s.summary })),
 				h("td", { class: "mono", text: fmtDate(s.last).slice(11) }), h("td", { class: "mono", text: fmtDate(s.next) })); }))) : h("div", { class: "hint", text: "no duty has run yet" }),
-		incidentsBlock(w.incidents),
+		// An older agent sends no incidents field: incidentsBlock gives null, which replaceChildren would draw as "null".
+		...[incidentsBlock(w.incidents)].filter(Boolean),
 		h("div", { class: "section-label", text: `reports · ${w.items.length}` }),
 		w.items.length ? h("div", { class: "stack" }, w.items.map((i) => h("div", { class: "log-entry" },
 			// W0.6: a triage report keeps its lines (class feed-lines: pre-wrap); still set as text, never as HTML.

@@ -105,6 +105,12 @@ for (const st of ["queued", "placed"]) {
 	check("m1: a run that is done when re-read after abort() posts its real answer as a late report, once",
 		raced.aborted.join() === "42" && raced.posted.length === 1 && raced.posted[0].r.status === "done" && raced.posted[0].opts.late === true && raced.posted[0].opts.conv === late.conv && raced.finished() === 1, JSON.stringify(raced.posted));
 	check("m1: ... and its SUMMARY comes back as the verdict", ro.kind === "done" && (ro as any).verdict === "expected: reboot for the patch", JSON.stringify(ro));
+	// A re-read that says done but whose result carries no answer (e.g. an aborted run stored as done) keeps the aborted report.
+	const noAnswer = world("placed", "", T0 + OPEN_GIVE_UP_MS);
+	let reads3 = 0;
+	noAnswer.deps.status = async () => (reads3++ === 0 ? "placed" : "done");
+	await checkOpen(from, noAnswer.deps);
+	check("m1: a 'done' re-read whose result has no answer keeps the 'did not finish ... aborted' report", noAnswer.posted.length === 1 && noAnswer.posted[0].r.status === "working" && /45 minutes; aborted/.test(noAnswer.posted[0].r.reason));
 	// A re-read that fails after abort() keeps today's report.
 	const failedReread = world("placed", "", T0 + OPEN_GIVE_UP_MS);
 	let reads2 = 0;

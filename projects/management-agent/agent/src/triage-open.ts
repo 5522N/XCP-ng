@@ -86,14 +86,18 @@ export async function checkOpen(open: OpenRecord, deps: OpenDeps): Promise<OpenO
 		if (deps.abort) { try { stopped = await deps.abort(open); } catch (e: any) { stopped = `abort failed: ${String(e?.message ?? e).slice(0, 80)}`; } }
 		// m1 (3b review): the run may have finished while it was being stopped (abort waits until the conversation is idle).
 		// Read the status again; if it is done, post the real answer (late) and keep its verdict. A failed re-read or any
-		// other status keeps the "did not finish" report below.
+		// other status keeps the "did not finish" report below. Only a settled result that is "done" WITH an answer counts:
+		// what status an aborted submission is stored with was not checked, so anything less keeps the aborted report.
 		let after: string | undefined;
 		try { after = await deps.status(open.id); } catch { after = undefined; }
 		if (after === "done") {
 			try {
-				const verdict = await deps.post(await deps.finish(open.id), open.id, { late: true, conv: open.conv });
-				deps.log(`triage: open investigation (submission ${open.id}) finished while it was being stopped; its report is posted late`);
-				return { kind: "done", verdict };
+				const r = await deps.finish(open.id);
+				if (r?.status === "done" && typeof r.answer === "string" && r.answer.trim()) {
+					const verdict = await deps.post(r, open.id, { late: true, conv: open.conv });
+					deps.log(`triage: open investigation (submission ${open.id}) finished while it was being stopped; its report is posted late`);
+					return { kind: "done", verdict };
+				}
 			} catch (e: any) { deps.log(`triage: open investigation (submission ${open.id}) finished but could not be posted: ${String(e?.message ?? e).slice(0, 120)}`); }
 		}
 		deps.log(`triage: open investigation (submission ${open.id}) still running after ${OPEN_GIVE_UP_MS / 60_000} min; ${stopped}`);
