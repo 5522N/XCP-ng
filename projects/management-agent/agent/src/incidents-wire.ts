@@ -18,15 +18,17 @@
 // `withheld` and always gets the real ("on") recovery, whatever the mode is when it falls due; otherwise a restart into
 // observe or off after a maintenance window would lose those alerts (never triaged, never checked).
 import type { FeedItem } from "./duties.ts";
-import { fold, markRecovered, recoveryDue, stillWrong, updateWindows, type FoldedItem, type LockStatus, type Outcome, type PlanView, type State, type Window } from "./incidents.ts";
+import { fold, markRecovered, neverFolds, planWhy, recoveryDue, stillWrong, updateWindows, type FoldedItem, type LockStatus, type Outcome, type PlanView, type State, type Window } from "./incidents.ts";
+import { scrubShapes } from "./scrub.ts";
 
 export type IncidentMode = "observe" | "on" | "off";
 
 /** AGENT_INCIDENTS (model.conf; INCIDENTS in the container): "observe" (also when unset or empty: the default), "on" or
  *  "off". Anything else throws, so a typo stops the agent at start (the AGENT_IDLE_COMPACT pattern; model.sh refuses the
- *  same values at up.sh). */
+ *  same values at up.sh). Whitespace is NOT trimmed (fix round 1, M7): " on" is refused here exactly as model.sh refuses
+ *  it, so the shell and the container agree on every value. */
 export function incidentMode(v: string | undefined): IncidentMode {
-	const s = (v ?? "").trim();
+	const s = v ?? "";
 	if (s === "") return "observe";
 	if (s === "observe" || s === "on" || s === "off") return s;
 	throw new Error(`AGENT_INCIDENTS must be observe, on or off: "${s.slice(0, 20)}"`);
@@ -45,7 +47,11 @@ export const MASKED_LEVEL = "folded";
 
 /** The Watch-feed line for a recovery check that found nothing still wrong. `why` is the lock's op or the plan's verb,
  *  already a scrubbed one-line copy (incidents.ts line()); never alert text. */
-export const ALL_CLEAR = (why: string) => `maintenance ${why} ended; all clear`;
+export const ALL_CLEAR = (why: string) => `maintenance ${whyText(why)} ended; all clear`;
+/** WHY_MAX: the longest `why` shown (console, all-clear line). whyText strips control characters (C0, DEL, C1) and cuts,
+ *  whatever the state file holds (fix round 1, M6: a hand-edited or older file may carry anything there). */
+export const WHY_MAX = 80;
+export const whyText = (why: unknown) => String(why ?? "").replace(/[\u0000-\u001f\u007f-\u009f]/g, "").slice(0, WHY_MAX);
 
 /**
  * Step 1 of a tick. `lock`/`plans` undefined = that read failed (the windows from it stay as they are). `items` is the
@@ -53,10 +59,10 @@ export const ALL_CLEAR = (why: string) => `maintenance ${why} ended; all clear`;
  * recorded before it is kept out of triage), the list for nextBatch, and how many items are folded now.
  * Pure: never changes its inputs.
  */
-export function incidentStep(state: State, lock: LockStatus | undefined, plans: PlanView[] | undefined, items: readonly FeedItem[], mode: IncidentMode, now: number): { state: State; triageItems: any[]; folded: number } {
+export function incidentStep(state: State, lock: LockStatus | undefined, plans: PlanView[] | undefined, items: readonly FeedItem[], mode: IncidentMode, now: number, opts: { foldNew?: boolean } = {}): { state: State; triageItems: any[]; folded: number } {
 	const s = updateWindows(state, lock, plans, now);
 	if (mode === "off") return { state: s, triageItems: [...items], folded: 0 };
-	const r = fold(items, s, now);
+	const r = opts.foldNew === false ? foldKnownOnly(items, s, now) : fold(items, s, now);
 	const foldedSet = new Set<FeedItem>();
 	for (const list of r.folded.values()) for (const i of list) foldedSet.add(i);
 	if (mode !== "on") return { state: r.state, triageItems: [...items], folded: foldedSet.size };
@@ -64,6 +70,63 @@ export function incidentStep(state: State, lock: LockStatus | undefined, plans: 
 	const withheldIds = new Set([...r.folded.entries()].filter(([, l]) => l.length > 0).map(([id]) => id));
 	const windows = r.state.windows.map((w) => (withheldIds.has(w.id) && w.withheld !== true ? { ...w, withheld: true as const } : w));
 	return { state: { version: 1, windows }, triageItems: items.map((i) => (foldedSet.has(i) ? { ...i, level: MASKED_LEVEL } : i)), folded: foldedSet.size };
+}
+
+/** fold, but only for items ALREADY recorded in a window (fix round 1, I1): while the lock or plan reads keep failing the
+ *  windows cannot be trusted, so no NEW alert is placed (it goes to triage as normal); alerts folded before stay folded
+ *  (and masked under "on"), so the triage cursor is unaffected. */
+function foldKnownOnly(items: readonly FeedItem[], s: State, now: number): ReturnType<typeof fold> {
+	const known = (i: FeedItem) => s.windows.some((w) => w.folded.some((f) => f.at === i.at && f.duty === i.duty && f.text === i.text));
+	const r = fold(items.filter(known), s, now);
+	const keep = new Set(r.pass);
+	return { state: r.state, folded: r.folded, pass: items.filter((i) => !known(i) || keep.has(i)) };
+}
+
+// ---- I1: failing lock/plan reads ------------------------------------------------------------------------------------
+/** After this many ticks IN A ROW with a failed lock or plans read, no new alert is folded (about 5 minutes). */
+export const READ_FAIL_MAX = 5;
+/** A failing-read log line at most this often while the failures continue. */
+export const READ_LOG_EVERY_MS = 10 * 60_000;
+/** In-memory read health (main.ts keeps one; a restart starts again at 0, which only delays the stop by 5 ticks). */
+export type ReadHealth = { fails: number; lastLog: number | null; since: number | null };
+export const freshReadHealth = (): ReadHealth => ({ fails: 0, lastLog: null, since: null });
+/**
+ * Record one tick's reads. Returns the new health, the line to log (or undefined) and whether new alerts may fold.
+ * A failing tick logs at its first failure and then at most every READ_LOG_EVERY_MS; the first good tick after failures
+ * logs once that reads work again (and folding resumes).
+ */
+export function noteReads(h: ReadHealth, lockOk: boolean, plansOk: boolean, now: number): { health: ReadHealth; log?: string; foldNew: boolean } {
+	if (lockOk && plansOk) {
+		const log = h.fails ? `incidents: lock and plan reads work again after ${h.fails} failed tick(s)${h.fails >= READ_FAIL_MAX ? "; folding resumes" : ""}` : undefined;
+		return { health: freshReadHealth(), log, foldNew: true };
+	}
+	const fails = h.fails + 1, since = h.since ?? now;
+	const what = [lockOk ? "" : "lock", plansOk ? "" : "plans"].filter(Boolean).join(" and ");
+	const due = h.lastLog === null || now - h.lastLog >= READ_LOG_EVERY_MS;
+	const foldNew = fails < READ_FAIL_MAX;
+	const log = due ? `incidents: ${what} read failed (${fails} tick(s) in a row since ${new Date(since).toISOString()})${foldNew ? "" : "; new alerts are not folded until reads work again"}` : undefined;
+	return { health: { fails, since, lastLog: due ? now : h.lastLog }, log, foldNew };
+}
+
+// ---- I2: when the recovery check may take the ordinary lane ---------------------------------------------------------
+/** After being passed over on this many ticks in a row, a due recovery goes ahead of new ordinary alerts. */
+export const RECOVERY_PASS_MAX = 3;
+/**
+ * May a recovery batch take the ordinary lane this tick? Not while an ordinary run is open or the urgent lane was picked
+ * (one submission per tick). With a fresh ordinary pick: only once the recovery has been passed over RECOVERY_PASS_MAX
+ * ticks in a row, and never ahead of an alert that never folds (hardware critical rides the ordinary lane). With no
+ * pick at all: yes.
+ */
+export function recoveryMayTake(o: { ordinaryOpen: boolean; pickLane: "urgent" | "ordinary" | null; pickTodo: readonly any[]; passed: number }): boolean {
+	if (o.ordinaryOpen || o.pickLane === "urgent") return false;
+	if (o.pickLane === null) return true;
+	return o.passed >= RECOVERY_PASS_MAX && !o.pickTodo.some((i) => neverFolds(i));
+}
+/** The passed-over count for the next tick: +1 when a recovery waited although the ordinary lane itself was free (a fresh
+ *  pick took it), 0 when no recovery waits or the lane was busy with a run (that is not being passed over). */
+export function nextPassed(passed: number, o: { waiting: boolean; submitted: boolean; ordinaryOpen: boolean }): number {
+	if (o.submitted || !o.waiting) return 0;
+	return o.ordinaryOpen ? passed : passed + 1;
 }
 
 /** What runRecovery needs from main.ts. */
@@ -77,8 +140,24 @@ export type RecoveryDeps = {
 };
 
 const withOutcome = (s: State, id: string, o: Outcome): State => ({ version: 1, windows: s.windows.map((w) => (w.id === id ? { ...w, outcome: o } : w)) });
-/** A folded alert back as a feed item for the seam (it keys the incident on duty and scope). */
-const asItem = (f: FoldedItem): FeedItem => ({ at: f.at, duty: f.duty, level: "alert", text: f.text, ...(f.scope !== undefined ? { scope: f.scope } : {}), ...(f.fp !== undefined ? { fp: f.fp } : {}) });
+/** The longest alert line a recovery batch carries (fix round 1, M1). The ordinary batch has no central cut (each duty
+ *  bounds its own pieces; the longest seen are about 250-400 characters), so this caps the recovery batch at the top of
+ *  that range: cut first, then scrubbed (AGENTS.md rule 4: cut before scrubbing). */
+export const RECOVERY_LINE_MAX = 400;
+/** A folded alert back as a feed item for the seam (it keys the incident on duty and scope), its text cut and scrubbed. */
+const asItem = (f: FoldedItem): FeedItem => ({ at: f.at, duty: f.duty, level: "alert", text: scrubShapes(f.text.slice(0, RECOVERY_LINE_MAX)), ...(f.scope !== undefined ? { scope: f.scope } : {}), ...(f.fp !== undefined ? { fp: f.fp } : {}) });
+/** The recovery batch (M1): suppressed ledger repeats left out, one item per fingerprint (or per duty and text when there
+ *  is none), the newest kept, in time order. */
+export function recoveryBatch(still: readonly FoldedItem[]): FeedItem[] {
+	const byKey = new Map<string, FoldedItem>();
+	for (const f of still) {
+		if (f.repeat === true) continue;
+		const k = typeof f.fp === "string" ? `fp:${f.fp}` : `t:${f.duty}\n${f.text}`;
+		const cur = byKey.get(k);
+		if (!cur || f.at >= cur.at) byKey.set(k, f);
+	}
+	return [...byKey.values()].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0)).map(asItem);
+}
 
 /**
  * Step 2 of a tick: the recovery checks that are due, oldest window first. At most ONE submission per call (one per
@@ -86,29 +165,31 @@ const asItem = (f: FoldedItem): FeedItem => ({ at: f.at, duty: f.duty, level: "a
  * before posting), the info lines to post to the Watch feed, and whether a batch was submitted (then the tick starts
  * nothing else). `ledger` and `status` are the Ledger document and the Feed's status table (stillWrong reads them).
  */
-export async function runRecovery(state: State, mode: IncidentMode, ledger: Parameters<typeof stillWrong>[1], status: Parameters<typeof stillWrong>[2], now: number, deps: RecoveryDeps): Promise<{ state: State; posts: string[]; submitted: boolean }> {
+export async function runRecovery(state: State, mode: IncidentMode, ledger: Parameters<typeof stillWrong>[1], status: Parameters<typeof stillWrong>[2], now: number, deps: RecoveryDeps): Promise<{ state: State; posts: string[]; submitted: boolean; waiting: boolean }> {
 	let s = state;
 	const posts: string[] = [];
-	let submitted = false;
+	let submitted = false, waiting = false;
 	for (const w of recoveryDue(state, now)) {
 		const eff: IncidentMode = w.withheld === true ? "on" : mode;
 		if (eff === "off") { s = markRecovered(withOutcome(s, w.id, { kind: "off", still: 0, at: now, mode }), w.id, now); continue; }
-		const still = w.folded.filter((f) => stillWrong(f, ledger, status, w));
+		// Still wrong (R4), then the batch rules (M1): repeats out, one per fingerprint. A window left with only repeats is
+		// all clear for this check (the ledger's repeat rule already decided those are not investigated again).
+		const still = recoveryBatch(w.folded.filter((f) => stillWrong(f, ledger, status, w)));
 		if (eff === "observe") { s = markRecovered(withOutcome(s, w.id, { kind: "observe", still: still.length, at: now, mode }), w.id, now); continue; }
 		if (!still.length) {
 			s = markRecovered(withOutcome(s, w.id, { kind: "all-clear", still: 0, at: now, mode }), w.id, now);
-			posts.push(ALL_CLEAR(w.why));
+			posts.push(ALL_CLEAR(w.id.startsWith("plan:") ? planWhy(w.why) : w.why));
 			continue;
 		}
 		// The ordinary lane holds one run at a time: busy (or already used this tick) → stay due, retried next tick.
-		if (submitted || !deps.laneFree()) continue;
-		try { await deps.investigate(still.map(asItem), w); }
-		catch (e: any) { deps.log(`incidents: recovery check of ${w.id} deferred: ${String(e?.message ?? e).slice(0, 160)}`); continue; }
+		if (submitted || !deps.laneFree()) { waiting = true; continue; }
+		try { await deps.investigate(still, w); }
+		catch (e: any) { waiting = true; deps.log(`incidents: recovery check of ${w.id} deferred: ${String(e?.message ?? e).slice(0, 160)}`); continue; }
 		submitted = true;
 		deps.log(`incidents: recovery check of ${w.id}: ${still.length} alert(s) still wrong, investigated as one batch`);
 		s = markRecovered(withOutcome(s, w.id, { kind: "reinvestigated", still: still.length, at: now, mode }), w.id, now);
 	}
-	return { state: s, posts, submitted };
+	return { state: s, posts, submitted, waiting };
 }
 
 // ---- views (console block, MCP summary): counts, duties, VM names from scope; never alert text --------------------
@@ -144,7 +225,10 @@ export function incidentsView(state: State | undefined, mode: IncidentMode, now:
 	return { mode, counts, windows: ws.slice(0, max).map((w) => {
 		const duties: Record<string, number> = {};
 		for (const f of w.folded) { const d = DUTY_RE.test(f.duty) ? f.duty : "other"; duties[d] = (duties[d] ?? 0) + 1; }
-		return { id: w.id.slice(0, 80), scope: w.scope === "host" ? "host" : w.scope.filter((n) => VM_RE.test(n)).join(", "), why: w.why.slice(0, 120),
+		// M6: a plan window's why is its verb or "plan" (an older state may hold a summary there); a lock's op is shown cut and
+		// without control characters.
+		const why = w.id.startsWith("plan:") ? planWhy(w.why) : whyText(w.why);
+		return { id: w.id.slice(0, 80), scope: w.scope === "host" ? "host" : w.scope.filter((n) => VM_RE.test(n)).join(", "), why,
 			from: isoOf(w.from), to: w.to === null ? null : isoOf(w.to), folded: w.folded.length, duties, mode: w.outcome?.mode ?? mode, outcome: outcomeLabel(w, mode) };
 	}) };
 }

@@ -54,7 +54,7 @@ import { createConversationClassifier, createScheduler, setSharedScheduler } fro
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, askRefusal, autoArchiveCandidates, conversationList, incidentKeyOfName, lastActivity, lastCompaction, parseArchiveRequest, statusNames, type ArchiveMap } from "./archive.ts";
 import { loadState as loadIncidents, recoveryDue, saveState as saveIncidents, type State as IncidentsState } from "./incidents.ts";
-import { incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, runRecovery } from "./incidents-wire.ts";
+import { freshReadHealth, incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, recoveryMayTake, runRecovery, type ReadHealth } from "./incidents-wire.ts";
 import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -786,21 +786,25 @@ async function triageTick() {
 		catch (e: any) { inc = undefined; triageItems = f.items as any[]; log(`incidents: step failed, every alert is triaged this tick: ${String(e?.message ?? e).slice(0, 160)}`); }
 		// One new submission per tick: the urgent lane (guard, containment) first when it is free, then the ordinary lane.
 		const pick = nextBatch(triageItems, st, Date.now());
-		// Recovery checks that are due (incidents-wire.ts runRecovery): before the early return below (no new alerts is the
-		// normal state 10 minutes after a window), after the urgent lane (an urgent pick keeps the ordinary lane for the
-		// next tick) and BEFORE new ordinary alerts, so a steady stream of alerts cannot starve a recovery check.
+		// Recovery checks that are due (incidents-wire.ts runRecovery), before the early return below (no new alerts is the
+		// normal state 10 minutes after a window). Fix round 1 (I2): a recovery batch takes the ordinary lane only on a tick
+		// that picked nothing else (recoveryMayTake), so a fresh hardware-critical alert (ordinary lane) is never kept
+		// waiting behind it; once it has been passed over RECOVERY_PASS_MAX ticks in a row it goes ahead of new ordinary
+		// alerts, but still never ahead of an alert that never folds. Observe/off/all-clear outcomes need no lane.
 		if (inc && recoveryDue(inc, Date.now()).length) {
 			const l = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
+			const ordinaryOpen = !!st.open;
 			const rec = await runRecovery(inc, INCIDENTS, l, f.status ?? {}, Date.now(), {
-				laneFree: () => !st.open && pick.lane !== "urgent",
+				laneFree: () => recoveryMayTake({ ordinaryOpen: !!st.open, pickLane: pick.lane, pickTodo: pick.plan?.todo ?? [], passed: recoveryPassed }),
 				// The seam (task 3b): after = current, built on the state as it is now (TWO CALLS IN ONE TICK rule).
 				investigate: async (batch) => { st = await investigateBatch(batch, 0, st, st, "ordinary"); },
 				log,
 			});
+			recoveryPassed = nextPassed(recoveryPassed, { waiting: rec.waiting, submitted: rec.submitted, ordinaryOpen });
 			saveIncidents(INCIDENTS_STATE, rec.state);
 			for (const text of rec.posts) await postIncidentLine(text);
 			if (rec.submitted) return; // one submission per tick: new ordinary alerts wait for the next one
-		}
+		} else recoveryPassed = 0;
 		if (!pick.lane || !pick.plan) { if (pick.plan?.changed) saveTriageState(pick.plan.next); return; }
 		// The prompt text lives in triage-prompt.ts, shared with the eval harness (Wave 1.4), which re-renders it.
 		// The return value is the state now on disk: a later seam call in this tick (4b) must build on it (I-B).
@@ -812,11 +816,20 @@ async function triageTick() {
 /** Step 1 of the incidents (task 4b): read the lock and the plans (15 s each; a failed read is undefined, never
  *  "not held", which would close the windows), update the windows, fold the feed, save the state. Returns the saved
  *  state and the list for nextBatch (masked under "on"); throws when the state cannot be read or written. */
+/** In memory (fix round 1): the lock/plan read health (I1: after READ_FAIL_MAX failed ticks in a row no new alert folds;
+ *  failures logged at most every 10 min) and how many ticks in a row a due recovery was passed over by a fresh pick (I2).
+ *  A restart starts both at zero: the read stop then comes 5 ticks later, the recovery waits up to 3 more ticks. */
+let readHealth: ReadHealth = freshReadHealth();
+let recoveryPassed = 0;
 async function incidentsTick(items: any[]): Promise<{ state: IncidentsState; triageItems: any[] }> {
 	const prev = loadIncidents(INCIDENTS_STATE, log);
 	const cfg = { url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 };
 	const [lock, plans] = await Promise.all([brokerGet(cfg, "lock").catch(() => undefined), brokerGet(cfg, "plans").catch(() => undefined)]);
-	const step = incidentStep(prev, lock as any, Array.isArray(plans) ? plans : undefined, items, INCIDENTS, Date.now());
+	const plansOk = Array.isArray(plans);
+	const health = noteReads(readHealth, lock !== undefined, plansOk, Date.now());
+	readHealth = health.health;
+	if (health.log) log(health.log);
+	const step = incidentStep(prev, lock as any, plansOk ? plans as any[] : undefined, items, INCIDENTS, Date.now(), { foldNew: health.foldNew });
 	// Saved every tick (the file is small): a malformed file read as empty is replaced at once instead of being logged
 	// on every tick until a window opens.
 	saveIncidents(INCIDENTS_STATE, step.state);

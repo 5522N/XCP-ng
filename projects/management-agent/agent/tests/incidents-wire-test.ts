@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { emptyState, loadState, RECOVERY_DELAY_MS, recoveryDue, saveState, type LockStatus, type PlanView, type State } from "../src/incidents.ts";
-import { ALL_CLEAR, incidentMode, incidentStep, incidentsSummary, incidentsView, runRecovery, type RecoveryDeps } from "../src/incidents-wire.ts";
+import { ALL_CLEAR, freshReadHealth, incidentMode, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, READ_FAIL_MAX, READ_LOG_EVERY_MS, RECOVERY_LINE_MAX, RECOVERY_PASS_MAX, recoveryMayTake, runRecovery, WHY_MAX, type ReadHealth, type RecoveryDeps } from "../src/incidents-wire.ts";
 import { nextBatch } from "../src/triage-open.ts";
 
 let fails = 0;
@@ -37,10 +37,11 @@ function seam(opts: { busy?: boolean; throws?: boolean } = {}) {
 }
 
 // ---- config: the mode parser (the container's half of the rule; model.sh is tested below)
-check("mode: unset or empty is observe (the default)", incidentMode(undefined) === "observe" && incidentMode("") === "observe" && incidentMode("  ") === "observe");
+check("mode: unset or empty is observe (the default)", incidentMode(undefined) === "observe" && incidentMode("") === "observe");
 check("mode: observe, on and off are accepted", incidentMode("observe") === "observe" && incidentMode("on") === "on" && incidentMode("off") === "off");
-for (const bad of ["ON", "1", "yes", "observe ", "of"]) {
-	let msg = ""; try { incidentMode(bad === "observe " ? "observe x" : bad); } catch (e: any) { msg = String(e?.message); }
+// Fix round 1 (M7): whitespace is refused, not trimmed, exactly as model.sh refuses it.
+for (const bad of ["ON", "1", "yes", "observe ", " on", "  ", "of"]) {
+	let msg = ""; try { incidentMode(bad); } catch (e: any) { msg = String(e?.message); }
 	check(`mode: refuses "${bad}" loudly (the agent stops at start, as AGENT_IDLE_COMPACT does)`, /AGENT_INCIDENTS must be observe, on or off/.test(msg), msg);
 }
 
@@ -260,12 +261,136 @@ const fixedLedger = (fps: string[], at = T0 + 6 * MIN) => ({ byId: Object.fromEn
 			check(`model.sh: refuses AGENT_INCIDENTS=${v} loudly`, !r.ok && /AGENT_INCIDENTS.*observe, on or off/.test(r.err), r.err);
 		}
 		// The shell and the TypeScript rule agree on every value tried.
-		for (const v of ["observe", "on", "off", "ON", "1", ""]) {
+		for (const v of ["observe", "on", "off", "ON", "1", "", " on", "observe "]) {
 			let ts = true; try { incidentMode(v); } catch { ts = false; }
 			const shOk = v === "" ? sh([]).ok : sh([`AGENT_INCIDENTS=${v}`]).ok;
 			check(`model.sh and incidentMode agree on "${v}"`, ts === shOk);
 		}
 	} finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+// ==== Fix round 1 ===================================================================================================
+
+// ---- I1: failing lock/plan reads. Drive the same loop main.ts does: noteReads, then incidentStep with its foldNew.
+{
+	const a1 = alert(T0 + 2 * MIN, "inventory", "inventory: guest-a needs a reboot", "guest-a");
+	let s = incidentStep(emptyState(), vmLock(["guest-a"]), [], [a1], "on", T0 + 3 * MIN).state; // a window open, a1 folded
+	let h: ReadHealth = freshReadHealth();
+	const logs: string[] = [];
+	const tick = (k: number, ok: boolean, items: any[]) => {
+		const now = T0 + (4 + k) * MIN;
+		const r = noteReads(h, ok, ok, now);
+		h = r.health; if (r.log) logs.push(r.log);
+		const step = incidentStep(s, ok ? vmLock(["guest-a"]) : undefined, ok ? [] : undefined, items, "on", now, { foldNew: r.foldNew });
+		s = step.state;
+		return step;
+	};
+	// Four failed ticks: below the limit, a new in-scope alert still folds.
+	const a2 = alert(T0 + 6 * MIN, "health", "health: guest-a does not answer", "guest-a");
+	let st4: any;
+	for (let k = 0; k < READ_FAIL_MAX - 1; k++) st4 = tick(k, false, [a1, a2]);
+	check(`I1: ${READ_FAIL_MAX - 1} failed reads in a row: a new in-scope alert still folds`, st4.triageItems[1].level === "folded" && s.windows[0].folded.length === 2);
+	check("I1: the window stays open while reads fail (only a good read closes it)", s.windows[0].to === null);
+	check("I1: a failing streak is logged once at its start (not on every tick)", logs.length === 1 && /lock and plans read failed \(1 tick/.test(logs[0]), JSON.stringify(logs));
+	// The fifth failed tick: new alerts are no longer folded; the ones already folded stay folded (masked).
+	const a3 = alert(T0 + 8 * MIN, "backups", "backup of guest-a failed", "guest-a");
+	const st5 = tick(READ_FAIL_MAX - 1, false, [a1, a2, a3]);
+	check(`I1: at ${READ_FAIL_MAX} failed reads a NEW in-scope alert is not folded and goes to triage`, st5.triageItems[2].level === "alert" && !s.windows[0].folded.some((f) => f.text === a3.text) && st5.folded === 2);
+	check("I1: ... the alerts folded before stay folded and masked", st5.triageItems[0].level === "folded" && st5.triageItems[1].level === "folded" && s.windows[0].folded.length === 2);
+	const p = nextBatch(st5.triageItems, triageSt(), T0 + 9 * MIN);
+	check("I1: ... so triage takes exactly the new alert", p.lane === "ordinary" && p.plan?.todo.length === 1 && p.plan.todo[0].text === a3.text);
+	// More failing ticks within 10 minutes: no further log line; one after 10 minutes.
+	for (let k = READ_FAIL_MAX; k < 9; k++) tick(k, false, [a1, a2, a3]);
+	check("I1: no further line within 10 minutes of the last", logs.length === 1, JSON.stringify(logs));
+	tick(10, false, [a1, a2, a3]);
+	check("I1: one more line once 10 minutes have passed, saying new alerts are not folded", logs.length === 2 && /not folded until reads work again/.test(logs[1]), JSON.stringify(logs));
+	check("I1: the rate limit is 10 minutes and the limit 5 ticks", READ_LOG_EVERY_MS === 10 * MIN && READ_FAIL_MAX === 5);
+	// Reads work again: one line, folding resumes.
+	const a4 = alert(T0 + 16 * MIN, "health", "health: guest-a slow to answer", "guest-a");
+	const back = tick(12, true, [a1, a2, a3, a4]);
+	check("I1: reads work again: one line saying so, and folding resumes for new alerts", logs.length === 3 && /work again.*folding resumes/.test(logs[2]) && back.triageItems[3].level === "folded" && h.fails === 0);
+	// Known and accepted: an alert triage took during the failures is recorded in the window once reads work again (it is
+	// inside it), so the recovery check may look at it a second time: duplicate work, never a lost alert.
+	check("I1: an alert triaged during the failures is recorded once reads work again (checked again at recovery, not lost)", back.triageItems[2].level === "folded" && s.windows[0].folded.some((f) => f.text === a3.text));
+	check("I1: a single good read with no failures before logs nothing", noteReads(freshReadHealth(), true, true, T0).log === undefined);
+	check("I1: a lock read failing alone counts (and names the lock)", /^incidents: lock read failed/.test(noteReads(freshReadHealth(), false, true, T0).log ?? ""));
+}
+
+// ---- I2: the recovery check goes only on a tick that picked nothing, unless passed over 3 times; never before hardware critical
+{
+	const s = dueState("on");
+	const hw = alert(DUE - 30_000, "hardware", "hardware critical ctrl: controller at 81 C", "host");
+	const ord = alert(DUE - 30_000, "inventory", "inventory: guest-b needs a reboot", "guest-b");
+	// Tick 1: a hardware-critical alert and a due recovery in the same tick.
+	const pick = nextBatch(incidentStep(s, noLock, [], [hw], "on", DUE).triageItems, triageSt(), DUE);
+	check("I2: the hardware-critical alert is picked on the ordinary lane", pick.lane === "ordinary" && pick.plan?.todo[0].duty === "hardware");
+	let passed = 0;
+	const take = (p: typeof pick, pass: number) => recoveryMayTake({ ordinaryOpen: false, pickLane: p.lane, pickTodo: p.plan?.todo ?? [], passed: pass });
+	const w = seam();
+	const r = await runRecovery(s, "on", undefined, { inventory: { ok: false } }, DUE, { ...w.deps, laneFree: () => take(pick, passed) });
+	check("I2: hardware critical and a due recovery in one tick: the alert goes first, the recovery stays due", !r.submitted && w.batches.length === 0 && r.waiting && recoveryDue(r.state, DUE + MIN).length === 1);
+	passed = nextPassed(passed, { waiting: r.waiting, submitted: r.submitted, ordinaryOpen: false });
+	check("I2: being passed over counts 1", passed === 1);
+	// Even after many passes a hardware-critical pick keeps its place.
+	check(`I2: after ${RECOVERY_PASS_MAX}+ passes a hardware-critical pick still goes ahead`, take(pick, 10) === false);
+	// Ordinary alerts on the next ticks: passed over twice more, then the recovery goes first.
+	const pickOrd = nextBatch([ord], triageSt(), DUE);
+	let goes: boolean[] = [];
+	for (let k = 0; k < 3; k++) {
+		const w2 = seam();
+		const rr = await runRecovery(s, "on", undefined, { inventory: { ok: false } }, DUE + (k + 1) * MIN, { ...w2.deps, laneFree: () => take(pickOrd, passed) });
+		goes.push(rr.submitted);
+		passed = nextPassed(passed, { waiting: rr.waiting, submitted: rr.submitted, ordinaryOpen: false });
+	}
+	check(`I2: passed over ${RECOVERY_PASS_MAX} ticks in a row (1 by hardware, 2 by ordinary alerts), the recovery goes first over an ordinary alert on the next`, goes.join() === "false,false,true" && passed === 0, goes.join());
+	check("I2: with no pick at all the recovery may take a free ordinary lane at once", take({ lane: null, plan: null } as any, 0) === true);
+	check("I2: never while an ordinary run is open or the urgent lane was picked", !recoveryMayTake({ ordinaryOpen: true, pickLane: null, pickTodo: [], passed: 9 }) && !recoveryMayTake({ ordinaryOpen: false, pickLane: "urgent", pickTodo: [], passed: 9 }));
+	check("I2: a busy ordinary run is not 'passed over' (the count holds)", nextPassed(2, { waiting: true, submitted: false, ordinaryOpen: true }) === 2 && nextPassed(2, { waiting: false, submitted: false, ordinaryOpen: false }) === 0);
+}
+
+// ---- M1: recovery batch: duplicates out, suppressed repeats out, lines cut and scrubbed
+{
+	const long = "x".repeat(RECOVERY_LINE_MAX + 200);
+	const items = [
+		alert(T0 + 2 * MIN, "health", "health: guest-a does not answer", "guest-a", "aaaaaaaaaaaaaaaa"),
+		alert(T0 + 3 * MIN, "health", "health: guest-a does not answer (2)", "guest-a", "aaaaaaaaaaaaaaaa"), // same fingerprint, newer
+		alert(T0 + 3 * MIN, "logs", "journal: same line", "guest-a"), alert(T0 + 4 * MIN, "logs", "journal: same line", "guest-a"), // same text, no fp
+		{ ...alert(T0 + 3 * MIN, "inventory", "inventory: guest-a repeat", "guest-a", "cccccccccccccccc"), repeat: true },
+		alert(T0 + 4 * MIN, "backups", long + " token=abcdefghijklmnopqrstuvwxyz0123456789", "guest-a"),
+	];
+	const s = dueState("on", items as any);
+	check("M1: the repeat flag is kept on the folded item", s.windows[0].folded.some((f) => f.repeat === true));
+	const w = seam();
+	await runRecovery(s, "on", undefined, { health: { ok: false }, logs: { ok: false }, inventory: { ok: false }, backups: { ok: false } }, DUE, w.deps);
+	const b = w.batches[0] ?? [];
+	check("M1: one item per fingerprint (the newest), one per duty+text without one, repeats left out", b.length === 3 && b.some((i) => i.text === "health: guest-a does not answer (2)") && b.filter((i) => i.duty === "logs").length === 1 && !b.some((i) => i.duty === "inventory"), JSON.stringify(b.map((i) => i.text.slice(0, 40))));
+	check(`M1: every line is cut to ${RECOVERY_LINE_MAX} characters before scrubbing (the secret after the cut never reaches the batch)`, b.every((i) => i.text.length <= RECOVERY_LINE_MAX) && !b.some((i) => /abcdefghij/.test(i.text)));
+	const onlyRepeat = dueState("on", [{ ...alert(T0 + 2 * MIN, "inventory", "inventory: guest-a repeat", "guest-a", "dddddddddddddddd"), repeat: true }] as any);
+	const w2 = seam();
+	const r2 = await runRecovery(onlyRepeat, "on", undefined, { inventory: { ok: false } }, DUE, w2.deps);
+	check("M1: a window holding only suppressed repeats starts no triage (all clear for this check)", w2.batches.length === 0 && r2.posts.length === 1);
+}
+
+// ---- M6: a window's why is a verb or a lock's op label, never a plan summary; cut and without control characters
+{
+	const pid = "p-abcdefghij01";
+	const lockOfPlan: LockStatus = { held: true, info: { holder: `broker-plan:${pid}`, op: "Reboot guest-a because the model said so", pid: 5, since: iso(T0), vms: ["guest-a"] } };
+	const s1 = incidentStep(emptyState(), lockOfPlan, undefined, [], "on", T0 + MIN).state; // plans read failed
+	check("M6: a plan's lock seen without its plan is called 'plan', never the lock's op (the plan summary)", s1.windows[0].id === `plan:${pid}` && s1.windows[0].why === "plan", s1.windows[0].why);
+	const s2 = incidentStep(s1, lockOfPlan, [{ id: pid, verb: "vm_clean_reboot", status: "executing", resolved: { vm: "guest-a" } } as PlanView], [], "on", T0 + 2 * MIN).state;
+	check("M6: ... and takes the plan's verb once a read shows the plan", s2.windows[0].why === "vm_clean_reboot");
+	const bad = incidentStep(emptyState(), noLock, [{ id: pid, verb: "Reboot NOW <b>", status: "executing", resolved: { vm: "guest-a" } } as PlanView], [], "on", T0).state;
+	check("M6: a verb that is not verb-shaped becomes 'plan'", bad.windows[0].why === "plan");
+	// An older or hand-edited state: a plan window holding a summary, a lock window holding controls and a long op.
+	const odd: State = { version: 1, windows: [
+		{ id: `plan:${pid}`, from: T0, to: T0 + MIN, scope: ["guest-a"], why: "Reboot guest-a: summary text", folded: [alert(T0, "health", "h", "guest-a")], recovered: null },
+		{ id: `lock:${iso(T0)}`, from: T0 + 1, to: T0 + MIN, scope: "host", why: "BIOS\u0007 update\u001b[2K" + "y".repeat(200), folded: [alert(T0, "health", "h2", "guest-b")], recovered: null },
+	] };
+	const v = incidentsView(odd, "on", T0);
+	const byId = Object.fromEntries(v.windows.map((w) => [w.id, w.why]));
+	check("M6: the console shows 'plan' for a plan window whose why is not a verb", byId[`plan:${pid}`] === "plan");
+	check(`M6: a lock's op reaches the console without control characters and cut to ${WHY_MAX}`, !/[\u0000-\u001f\u007f-\u009f]/.test(byId[`lock:${iso(T0)}`]) && byId[`lock:${iso(T0)}`].length === WHY_MAX && byId[`lock:${iso(T0)}`].startsWith("BIOS update[2K"));
+	check("M6: the all-clear line strips controls and cuts the why", ALL_CLEAR("BIOS\u0007 update\u001b[2K") === "maintenance BIOS update[2K ended; all clear" && ALL_CLEAR("z".repeat(300)).length === "maintenance  ended; all clear".length + WHY_MAX);
 }
 
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");

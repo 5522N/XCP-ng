@@ -52,7 +52,14 @@ export type LockStatus = { held?: boolean; stale?: boolean; patch_run?: boolean;
 export type PlanView = { id: string; verb: string; status: string; resolved?: Record<string, unknown>; created?: string;
 	decision?: { kind?: string; at?: string }; job?: { started?: string; finished?: string; exit?: number } };
 /** A folded alert, as kept in the window (what 4b's recovery check and console need). */
-export type FoldedItem = { at: string; duty: string; text: string; scope?: string; fp?: string };
+/** repeat (fix round 1, M1): the feed item was a suppressed repeat of the recurring-alert ledger (ledger.ts triageTakes
+ *  would not have taken it), so the recovery check leaves it out too. */
+export type FoldedItem = { at: string; duty: string; text: string; scope?: string; fp?: string; repeat?: true };
+/** A plan verb as the broker names it (plans.ts verbs are snake_case words). Fix round 1 (M6): a window's `why` comes
+ *  only from such a verb or from a lock's op label, never from a plan's (model-written) summary. */
+export const VERB_RE = /^[a-z][a-z0-9_]{0,39}$/;
+/** The `why` for a plan: its verb when it has the verb shape, else the fixed word "plan". */
+export const planWhy = (verb: unknown) => (typeof verb === "string" && VERB_RE.test(verb) ? verb : "plan");
 /** One maintenance window. id: "lock:<since>" for a plain lock, "plan:<id>" for a plan (and for the lock a plan holds:
  *  one window per operation). from/to: epoch ms, to null while open. scope: "host" or the VM names. why: the lock's op or
  *  the plan's verb. recovered: when the recovery check was marked done (null until then). */
@@ -101,7 +108,7 @@ function openNow(lock: LockStatus, plans: PlanView[], now: number): Map<string, 
 		if (!p || typeof p.id !== "string" || !OPEN_PLAN.has(p.status)) continue;
 		// Start: when its job started, else when it was approved, else now. Never `created`: a plan can wait up to 24 h for
 		// Touch ID, and a real alert raised in that wait must not fold into work that had not begun.
-		out.set(`plan:${p.id}`, { from: clamp(parseTime(p.job?.started) ?? parseTime(p.decision?.at) ?? now), scope: planScope(p), why: line(p.verb, 40) });
+		out.set(`plan:${p.id}`, { from: clamp(parseTime(p.job?.started) ?? parseTime(p.decision?.at) ?? now), scope: planScope(p), why: planWhy(p.verb) });
 	}
 	// A lock counts only when held, not stale, with a record whose since parses (broker lockJudge: held is also true for
 	// a patch run alone or a bare lock directory, with no record or a stale one; those name no scope, so no window).
@@ -117,7 +124,9 @@ function openNow(lock: LockStatus, plans: PlanView[], now: number): Map<string, 
 			const p = byId.get(pid);
 			const scope = union(own ?? [], p ? planScope(p) : []);
 			const prev = out.get(`plan:${pid}`);
-			out.set(`plan:${pid}`, { from: Math.min(prev?.from ?? now, clamp(since)), scope: prev ? union(prev.scope, scope) : scope, why: prev?.why ?? (p ? line(p.verb, 40) : line(info.op)) });
+			out.set(`plan:${pid}`, { from: Math.min(prev?.from ?? now, clamp(since)), scope: prev ? union(prev.scope, scope) : scope, why: prev?.why ?? planWhy(p?.verb) });
+			// Fix round 1 (M6): a plan's lock carries the plan's SUMMARY as its op (plans.ts), which the model may have written;
+			// when the plan itself is not in this read, the window is called "plan" and gets its verb at a later read.
 		} else if (own) {
 			out.set(`lock:${new Date(since).toISOString()}`, { from: clamp(since), scope: own, why: line(info.op) });
 		} // a plain job lock with no vms names no scope: no window (its alerts are triaged as before)
@@ -136,7 +145,8 @@ export function updateWindows(state: State, lock: LockStatus | undefined, plans:
 	for (const w of windows) {
 		if (w.to !== null) continue;
 		const cur = seen.get(w.id);
-		if (cur) { w.scope = union(w.scope, cur.scope); continue; }
+		// A plan window first named "plan" (its plan missing from that read) takes the verb once a read shows it (M6).
+		if (cur) { w.scope = union(w.scope, cur.scope); if (w.id.startsWith("plan:") && cur.why !== "plan") w.why = cur.why; continue; }
 		// Not seen: close it only when the read that would show it succeeded. A plan window can also be kept by its lock,
 		// so a plan window needs both reads (its lock may be what kept it open).
 		const known = w.id.startsWith("plan:") ? lock !== undefined && plans !== undefined : lock !== undefined;
@@ -216,7 +226,7 @@ export function fold(items: readonly FeedItem[], state: State, now: number): { s
 		if (!w) { pass.push(i); continue; }
 		if (!w.folded.some((f) => sameItem(f, i))) {
 			if (w.folded.length >= FOLD_CAP) { pass.push(i); continue; }
-			w.folded.push({ at: i.at, duty: String(i.duty), text: String(i.text), ...(typeof scope === "string" ? { scope } : {}), ...(typeof i.fp === "string" ? { fp: i.fp } : {}) });
+			w.folded.push({ at: i.at, duty: String(i.duty), text: String(i.text), ...(typeof scope === "string" ? { scope } : {}), ...(typeof i.fp === "string" ? { fp: i.fp } : {}), ...((i as any).repeat === true ? { repeat: true as const } : {}) });
 		}
 		folded.set(w.id, [...(folded.get(w.id) ?? []), i]);
 	}
@@ -270,7 +280,7 @@ function validWindow(w: any): w is Window {
 }
 /** A folded item's optional fields have the right types (a hand-edited file could put an object in scope, which the
  *  console would then show). */
-const goodFolded = (f: any) => (f.scope === undefined || typeof f.scope === "string") && (f.fp === undefined || typeof f.fp === "string");
+const goodFolded = (f: any) => (f.scope === undefined || typeof f.scope === "string") && (f.fp === undefined || typeof f.fp === "string") && (f.repeat === undefined || f.repeat === true);
 
 /** Read the state. A missing file is an empty state (a first start), silently. A file that is not JSON or not a state of
  *  this shape is an empty state with ONE log line (its windows and pending checks are lost; the alerts they held were
