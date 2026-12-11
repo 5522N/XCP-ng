@@ -19,8 +19,9 @@ t=$(mktemp -d "${TMPDIR:-/tmp}/fwapply-stub.XXXXXX") || exit 1
 trap 'command rm -rf -- $t' EXIT
 
 X=$t/proj/xcpng-migration S=$t/state B=$t/bin
-mkdir -p $X/scripts $X/host $X/firmware-keys $S $B $t/home
+mkdir -p $X/scripts $X/scripts/lib $X/host $X/firmware-keys $S $B $t/home
 for f in firmware-apply.sh fw-serve-once.py log-append.py site.sh; do command cp -f $here/$f $X/scripts/; done
+command cp -f $here/lib/host-cycle.zsh $here/lib/cycle-state.py $X/scripts/lib/
 command cp -f $here/../host/fw-dom0.sh $X/host/
 # Short limits (seconds) so every wait runs out quickly; the logic is unchanged.
 sed -i '' -e 's/^T_ILO_BACK=[0-9]*/T_ILO_BACK=4/' -e 's/^T_HALT=[0-9]*/T_HALT=2/' -e 's/^T_INSTALL=[0-9]*/T_INSTALL=5/' \
