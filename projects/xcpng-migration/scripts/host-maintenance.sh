@@ -27,6 +27,8 @@
 #      parent: plans.ts startJob's zsh -c wrapper); then site.conf (scripts/site.sh);
 #   2. refuse if a state file for this plan already exists (a second run would repeat the cycle; a resume is the
 #      broker's "resume <plan id>", below);
+#   2b. poweroff only (final review I3): the iLO must read PowerState On with the monitor account before anything
+#      changes, else MAINT_FAILED poweroff prepare (nothing changed): the power-off wait depends on that read;
 #   3. cycle_record_guests: the running guests from XO (refuse if any VM is Paused or Suspended, or the XO VM,
 #      SITE_XO_UUID, is not running) and dom0's boot id;
 #   4. cycle_autopilot_off; then the state file's "recorded" line (guests, boot id, the autopilot's prior state) and a
@@ -39,7 +41,9 @@
 #                account; the job NEVER sends an iLO power action); step "host_off"; push "host is off: safe to work on
 #                it"; then wait with NO time limit for the owner to power the host on: the iLO is read every T_POLL,
 #                reminders "host still off: guests are down" after T_REMIND_FIRST and every T_REMIND_EVERY after that
-#                (at most T_REMIND_MAX, counted from the host_off time); once the iLO reads On, a new dom0 boot id is
+#                (at most T_REMIND_MAX, counted from the host_off time); every OFFWAIT_DOM0_EVERY-th poll dom0's boot id
+#                is read too, and a NEW boot id counts as On (final review I3: an iLO read path that breaks after
+#                host_off must not keep the guests down for ever); once the iLO reads On, a new dom0 boot id is
 #                awaited, again with no time limit (one emergency push if none within T_DOM0_BACK; plan ruling 4);
 #   7. (maint_back) XO's API answering (T_XO); step "host_back"; host-health.sh all PASS (T_HEALTH; after a power-off
 #      with HOST_HEALTH_OFF_S = the seconds the host was off, so the SD config backup's age limit allows for it);
@@ -156,6 +160,7 @@ T_ARC=600          # Azure Arc Connected
 T_CALL=60          # one ordinary ssh or XO call
 T_OFF=600          # the iLO reading PowerState Off after host-shutdown (plan ruling 5)
 T_POLL=60          # the power-off wait: one iLO read per minute
+OFFWAIT_DOM0_EVERY=5   # the power-off wait: dom0's boot id is also read every 5th poll (final review I3; a count, not seconds)
 T_REMIND_FIRST=7200
 T_REMIND_EVERY=21600
 T_REMIND_MAX=20
@@ -466,7 +471,7 @@ maint_remind() {
 # for a new dom0 boot id, with no time limit and one emergency push after T_DOM0_BACK (ruling 4). Returns 0 with dom0
 # back; rebooting is then 0 (the host-down guard of the library: the host is proven up).
 maint_poweroff_wait() {
-  local p o b warned=0 t_on i
+  local p o b warned=0 t_on i polls=0
   maint_remind_init
   while :; do
     if (( stop_off )); then
@@ -475,6 +480,19 @@ maint_poweroff_wait() {
     fi
     p=$(cycle_ilo_power)
     [[ $p == On ]] && break
+    # Final review I3 (controller's ruling): the iLO read is the only thing that ends this wait, and it can break while
+    # the host is off (a rotated monitor password, a pin mismatch, an iLO wedged by the hardware work). So every
+    # OFFWAIT_DOM0_EVERY-th poll dom0 is asked too: a NEW boot id proves the host was powered on and booted, and counts
+    # as On. The old boot id (never expected here: the iLO read Off) or no answer changes nothing.
+    polls=$(( polls + 1 ))
+    if (( polls % OFFWAIT_DOM0_EVERY == 0 )); then
+      o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID ')
+      b=${o#BOOTID }
+      if [[ $b =~ '^[0-9a-f-]{36}$' && $b != $boot0 ]]; then
+        say "dom0 answers with a new boot id while the iLO reads ${p:-nothing}: the host is back on"
+        break
+      fi
+    fi
     maint_remind
     # T_POLL in 5 s pieces: zsh runs the Stop's trap only once the foreground sleep ends, so this bounds its delay.
     for (( i = 0; i < T_POLL; i += 5 )); do (( stop_off )) && break; sleep 5; done
@@ -482,7 +500,7 @@ maint_poweroff_wait() {
   cyc_phase=finishing
   # A Stop that landed during the read that returned On: the host is coming back, so the cycle finishes (ruling 6).
   (( stop_off )) && { stop_off=0 stop_late=1; say "stop requested after the host came back: finishing the cycle"; }
-  say "the iLO reads the power On: waiting for dom0 with a new boot id (no time limit)"
+  [[ $p == On ]] && say "the iLO reads the power On: waiting for dom0 with a new boot id (no time limit)"
   t_on=$SECONDS
   while :; do
     o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID ')
@@ -809,6 +827,7 @@ if (( DRY )); then
   say "DRY host maintenance $mode for plan $plan_id: nothing below is done, nothing is read"
   say "DRY would check the operation lock: the broker's, kind maintenance, holder broker-plan:$plan_id, held by this job's parent"
   say "DRY would refuse if a state file for this plan already exists"
+  [[ $mode == poweroff ]] && say "DRY would read the iLO PowerState (read-only monitor account) and refuse (prepare) unless it reads On"
   say "DRY would record the running guests from XO and dom0's boot id; refuse if any VM is Paused or Suspended, or the XO VM (SITE_XO_UUID) is not running"
   say "DRY would switch the autopilot off (if on) and write the state file (mode 600)"
   say "DRY would clean-shut every running guest through XO (the agent gateway last but one, each within ${T_HALT} s), the XO VM last from dom0; any that does not halt: the guests are started again and nothing else is done"
@@ -817,7 +836,7 @@ if (( DRY )); then
     say "DRY would send xe host-disable + host-reboot on dom0 and wait for a new dom0 boot id (${T_DOM0_BACK} s); a host that never rebooted is enabled again and the guests restarted"
   else
     say "DRY would send xe host-disable + host-shutdown on dom0, then read the iLO PowerState (read-only monitor account, a read only) until it is Off (${T_OFF} s); the job itself never presses the power button"
-    say "DRY would then wait with no time limit: you press the power button when done; the iLO PowerState is read every ${T_POLL} s"
+    say "DRY would then wait with no time limit: you press the power button when done; the iLO PowerState is read every ${T_POLL} s, and dom0's boot id every ${OFFWAIT_DOM0_EVERY}th read (a new boot id counts as On)"
     say "DRY would push a reminder after $(( T_REMIND_FIRST / 3600 )) h and every $(( T_REMIND_EVERY / 3600 )) h after that (at most ${T_REMIND_MAX}); a Stop while the host is off ends the job and leaves the guests down"
     say "DRY would, once the iLO reads On, wait for a new dom0 boot id (one push if none within ${T_DOM0_BACK} s, then waiting on)"
   fi
@@ -870,6 +889,15 @@ if [[ -e $sfile || -L $sfile ]]; then
     open\ *)  maint_finish failed state "a state file for this plan already exists (last step ${sw#open }): a second run would repeat the cycle (a resume is the broker's); nothing was changed" ;;
     *)        maint_finish failed state "a state file for this plan exists but cannot be read (cut or damaged): not continuing blind; nothing was changed" ;;
   esac
+fi
+
+# ================= 2b. poweroff: the iLO read must work before anything changes =================
+# Final review I3 (controller's ruling): the power-off wait sees the host go Off, and come back On, only through the
+# monitor account's iLO read (cycle_ilo_power; the hardware monitor reads the iLO by another path, so its health proves
+# nothing here). A read path that is already broken must refuse now, with nothing changed, not after host_off.
+if [[ $mode == poweroff ]]; then
+  ilo0=$(cycle_ilo_power)
+  [[ $ilo0 == On ]] || maint_finish failed prepare "the iLO did not read the power On with the monitor account (read: ${ilo0:-nothing}); a power-off needs that read to see the host go off and come back; nothing was changed"
 fi
 
 # ================= 3. what runs now =================

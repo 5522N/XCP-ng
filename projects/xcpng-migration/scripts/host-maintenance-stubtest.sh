@@ -136,7 +136,8 @@ HMEOF
 # ilo-redfish.sh: logs the account items and EVERY argument; Systems/1/ gives the fake host's power. While the host is
 # off (host-shutdown took effect) each read is counted: off-reads (a number) keeps it Off for that many reads, then the
 # "owner presses the button": On, a new boot id, the XO VM running (auto_poweron). term-at-read (a number): the read
-# with that count also sends the job TERM.
+# with that count also sends the job TERM. ilo-mute-on (final review I3): the iLO read path breaks when the host comes
+# back on: that read and every later one give no answer (dom0's new boot id is then the only sign).
 cat > $X/scripts/ilo-redfish.sh <<'HMEOF'
 #!/bin/zsh
 S=$FWT_STATE
@@ -144,6 +145,7 @@ source $S.term.zsh
 print -r -- "ilo ${ILO_USER_ITEM:-admin} ${ILO_PW_ITEM:-ILO_ADMIN_PASSWORD} $*" >> $S/calls
 sig_at "ilo $*"
 [[ -e $S/ilo-dead ]] && exit 0   # ilo-dead: the iLO gives no answer at all
+[[ -e $S/ilo-mute-on && -e $S/rebooted ]] && exit 0
 case $1 in
   Systems/1/)
     # on-reads=N: a shutdown already in flight: N reads On, then the host goes off by itself (dom0 silent from then)
@@ -156,6 +158,7 @@ case $1 in
       [[ -e $S/term-at-read && $(<$S/term-at-read) == $c ]] && job_term
       if [[ -e $S/off-reads ]] && (( c > $(<$S/off-reads) )); then
         command rm -f $S/off; touch $S/rebooted; print running > $S/pw/$FWT_XO
+        [[ -e $S/ilo-mute-on ]] && exit 0
         print '{"PowerState":"On"}'
       else
         print '{"PowerState":"Off"}'
@@ -726,6 +729,35 @@ PRESTATE=$(fx r2g poweroff on guests_down) run_scn r2g resume all-halted disable
 # R2s (review m1) a Stop during the resume's dom0 read, then a NEW boot id: the cycle finishes (XO still booting)
 PRESTATE=$(fx r2s reboot on guests_down) run_scn r2s resume all-halted rebooted xo-fail-once usr1-at=bootid ap=off
 [[ $rc == 0 && $last == "MAINT_OK reboot" && $out == *"finishing the cycle"* ]] && has "SIGNAL USR1 " && ok "R2s Stop then a new boot id: the cycle finishes MAINT_OK reboot (XO's slow start waited for)" || bad "R2s: rc $rc last '$last'"
+
+# ================= final review I3: the power-off's iLO read path =================
+# P1 the iLO gives no answer before anything changes: refused (prepare), nothing changed
+run_scn p1 poweroff ilo-dead
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff prepare: "* ]] && ok "P1 iLO silent at the start: MAINT_FAILED poweroff prepare" || bad "P1: rc $rc last '$last'"
+! has "xo vms" && ! has "clean_shutdown" && ! has "vm-shutdown" && ! has "autopilot " && ! has "host-disable" && [[ ! -e $SF ]] &&
+  ok "P1 no XO read, no shutdown, no autopilot change, no state file" || bad "P1 something changed"
+[[ "$(pushes)" == "PUSH! maintenance FAILED: prepare" ]] && push_clean && ok "P1 PUSH! maintenance FAILED: prepare" || bad "P1 pushes: $(pushes | tr '\n' '|')"
+# P1b the iLO reads Off at the start (wrong host, or a read that lies): refused the same way
+run_scn p1b poweroff off
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff prepare: "*"read: Off"* ]] && ! has "clean_shutdown" && ! has "autopilot " && [[ ! -e $SF ]] &&
+  ok "P1b iLO reads Off at the start: MAINT_FAILED poweroff prepare, nothing changed" || bad "P1b: rc $rc last '$last'"
+# P1c a reboot never reads the iLO at the start (its cycle does not depend on it)
+run_scn p1c reboot ilo-dead
+[[ $rc == 0 && $last == "MAINT_OK reboot" ]] && ! has "ilo " && ok "P1c reboot with the iLO silent: no iLO read, MAINT_OK reboot" || bad "P1c: rc $rc last '$last'"
+# P2 the iLO read breaks while the host is off; the owner powers on: dom0's NEW boot id ends the wait
+run_scn p2 poweroff off-reads=2 ilo-mute-on
+[[ $rc == 0 && $last == "MAINT_OK poweroff" && $steps == "recorded,guests_down,host_off,host_back,guests_up,checks_ok,done" ]] &&
+  ok "P2 iLO silent after power-on, dom0 back with a new boot id: the wait ends, MAINT_OK poweroff" || bad "P2: rc $rc last '$last' steps $steps"
+[[ $out == *"dom0 answers with a new boot id while the iLO reads nothing: the host is back on"* ]] && has "host-health off_s=" &&
+  ok "P2 said why the wait ended; host-health with HOST_HEALTH_OFF_S" || bad "P2 no reason line or no health"
+# P2b while the host stays off, the dom0 reads every 5th poll (no answer) do not end the wait: twelve Off reads give
+# exactly two more dom0 reads than three Off reads (P2c), and the iLO's On still ends the wait
+run_scn p2c poweroff off-reads=3
+nc=$(print -r -- "$calls" | grep -c "bash -s -- 'bootid'")
+run_scn p2b poweroff off-reads=12
+nb=$(print -r -- "$calls" | grep -c "bash -s -- 'bootid'")
+[[ $rc == 0 && $last == "MAINT_OK poweroff" && $out != *"while the iLO reads"* ]] && (( nb == nc + 2 )) &&
+  ok "P2b two dom0 reads in twelve off polls ($nb against $nc), unanswered: the wait goes on until the iLO reads On" || bad "P2b: rc $rc last '$last' bootid reads $nb against $nc"
 
 # ================= Task 3: guests-up =================
 # ---------------- G1 after held_unhealthy: XO first, the gateway, the rest; Arc; autopilot ----------------
