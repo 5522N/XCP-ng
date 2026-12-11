@@ -53,6 +53,7 @@ import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATC
 import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
+import { maintenanceSelftest } from "./maintenance-selftest.ts";
 import { connect, isIP } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
 import { dropGuardLines, JOURNAL_SWEEP, JOURNAL_SWEEP_GW, logsweepSelftest, parseJournal, printable, SWEEP_READ_BYTES, sweepWire, WIN_SWEEP } from "./logsweep.ts";
@@ -3297,6 +3298,8 @@ async function selftest(): Promise<number> {
 		await autopilotSelftest(check);
 		// The plan store's own checks (plans-selftest.ts: key namespaces, containment at dispatch, input limits, passkey store).
 		await plansSelftest(check);
+		// Roadmap 2.1: host maintenance cycles (maintenance-selftest.ts: state-file reader, resume decision, gates, card texts).
+		await maintenanceSelftest(check);
 		mkdirSync(ppl);
 		check("lock: acquire refused when patch.lock appears (set-then-check)", !lockAcquire("x", "y", pld, ppl).ok && !existsSync(pld));
 		rmSync(pd, { recursive: true, force: true });
