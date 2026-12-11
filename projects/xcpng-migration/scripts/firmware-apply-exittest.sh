@@ -41,6 +41,15 @@ inj 'undo_and_fail stopped "stop requested before the flash; nothing was flashed
 inj '^    cycle_host_reboot_send$' a abort-reboot &&
   ok "injection: unexpected exit just after host-reboot was sent" || bad "injection abort-reboot failed"
 zsh -n $F && ok "zsh -n of the injected copy" || bad "the injected copy does not parse"
+# Task 10: an unexpected exit INSIDE a function call whose output is redirected (the library copy's dom0(), when it is
+# asked for host-reboot: cycle_host_reboot_send calls it with >/dev/null 2>&1). This case passed before the Task 10
+# change too (zsh undoes the call's redirection while an exit unwinds); it pins that the final line stays last there.
+# What Task 10 fixed is the TRAP's line inside such a call (C1's assertion, which failed before).
+L=$X/scripts/lib/host-cycle.zsh
+lb=$(cksum < $L)
+sed -i '' -e 's/^dom0() { local n=\$1; shift; /dom0() { local n=$1; shift; [[ -e $FWT_STATE\/abort-dom0 \&\& $* == *host-reboot* ]] \&\& exit 3; /' $L
+[[ $(cksum < $L) != $lb && $(grep -c 'FWT_STATE/abort-dom0' $L) == 1 ]] && zsh -n $L &&
+  ok "injection: unexpected exit inside dom0 … >/dev/null (host-reboot), library copy" || bad "injection abort-dom0 failed"
 
 # ssh wrapper: TERM to the job when host-reboot is sent (flag termreboot), then the fixture's own shim
 command mv -f $B/ssh $B/ssh-fixture
@@ -57,8 +66,10 @@ chmod +x $B/ssh
 run_scn test-h240-9.99 rc=1 termreboot
 r=$(first_line_no "host-reboot") s=$(first_line_no "xe vm-start")
 nb=$(print -r -- "$calls" | sed -n "$((r+1)),\$p" | grep -nF "'bootid'" | head -1 | cut -d: -f1)
-# (The trap's own "stop requested" line is not asserted: TRAPTERM runs when the ssh call returns, still inside that
-# call's >/dev/null redirection, so the line is lost there. Unchanged from before the library; recorded in the report.)
+# TRAPTERM runs when the ssh call returns, still inside that call's >/dev/null redirection: its "stop requested" line
+# must still reach the job's output (Task 10: the traps write to job_out, a copy of the real stdout).
+[[ $out == *"stop requested (TERM): stopping at the next safe point"* ]] &&
+  ok "TERM during the reboot: the trap's line reaches the job's output despite the call's >/dev/null" || bad "TERM reboot: the trap's line was lost"
 has "TERM sent to the job" && ok "TERM during the reboot: the job received TERM as host-reboot was sent" || bad "TERM reboot: no TERM sent: ${calls//$'\n'/ | }"
 [[ -n $nb ]] && (( s > r + nb )) && ok "TERM during the reboot: no guest started before dom0's new boot id was read" || bad "TERM reboot: start order r=$r bootid+$nb start=$s"
 [[ $last == FIRMWARE_OK\ * || $last == FIRMWARE_FAILED\ * ]] && ok "TERM during the reboot: a final line is the last line ($last)" || bad "TERM reboot: last '$last'"
@@ -79,6 +90,13 @@ run_scn test-h240-9.99 rc=1 abort-reboot
   ok "abort after host-reboot: FIRMWARE_FAILED aborted …; guests NOT started (the host was rebooting)" || bad "abort-reboot: rc $rc last '$last'"
 has "xe vm-start" && bad "abort-reboot: a guest was started" || ok "abort after host-reboot: no guest started"
 ap_restored && ok "abort after host-reboot: autopilot restored" || bad "abort-reboot: autopilot not restored"
+
+# C4. unexpected exit inside a redirected function call (dom0 … host-reboot >/dev/null 2>&1): the final line still
+# reaches the job's output and is the last line; no guest started (the host may be rebooting)
+run_scn test-h240-9.99 rc=1 abort-dom0
+[[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 aborted: the script stopped unexpectedly (exit 3); firmware may be applied; guests NOT started (the host was rebooting)" ]] &&
+  ok "exit inside a redirected call: the aborted final line is not lost and is the last line" || bad "abort-dom0: rc $rc last '$last'"
+has "xe vm-start" && bad "abort-dom0: a guest was started" || ok "exit inside a redirected call: no guest started"
 
 print -r -- "$((n-fails))/$n passed"
 exit $fails

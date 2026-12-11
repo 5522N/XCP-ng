@@ -13,7 +13,7 @@ import {
 	MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, MAINT_STEPS, maintenanceRefusal, maintenanceSummary,
 	readCycleState, resumeDecision, type CycleState, type MaintGateInput,
 } from "./maintenance.ts";
-import { FW_PUSH_TITLE, pushSpec } from "./plans.ts";
+import { FW_PUSH_TITLE, processStart, pushSpec } from "./plans.ts";
 import { status, world } from "./plans-selftest.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
@@ -73,6 +73,9 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 			["f-stopped.json", "firmware", "firmware", "stopped", true, false, false, null],
 			// I1 (fix round 1): pkg_name and up_dir are "" until the package is on dom0; the record still reads.
 			["f-host_back-nopkg.json", "firmware", "firmware", "host_back", false, true, false, null],
+			// Task 4 review m1: what firmware-apply.sh really writes after a smart component's exit 0 (nothing to reboot):
+			// "flashed" rc 0, then host_back at once, no host_rebooting. The other f-* fixtures past "flashed" carry rc 1.
+			["f-host_back-rc0.json", "firmware", "firmware", "host_back", false, true, false, null],
 		];
 		const wrong: string[] = [];
 		for (const [f, job, mode, last, final, down, held, offAt] of table) {
@@ -88,7 +91,67 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 		const rl = read("run-line.json");
 		const runOk = rl.ok && rl.st.run?.pid === 5151 && rl.st.last === "host_off";
 		check("maintenance: each fixture step reads with the right last, final, reached_down, guests_held, guests order, run",
-			wrong.length === 0 && runOk && table.length === 23, wrong.join(" | ") || (rl.ok ? J(rl.st.run) : rl.why));
+			wrong.length === 0 && runOk && table.length === 24, wrong.join(" | ") || (rl.ok ? J(rl.st.run) : rl.why));
+
+		// The rc-0 sequence on its own: the steps as the writer lays them down, and a broker restart there resumes the job
+		// (ruling 8: from host_back a resumed firmware job reads the version back, starts the guests and checks).
+		const rc0 = st("f-host_back-rc0.json");
+		const fwRcRaw = readdirSync(FIX).filter((f) => f.startsWith("f-") && f !== "f-flashed.json" && f !== "f-host_back-rc0.json")
+			.filter((f) => /"step":"flashed"[^\n]*"rc":0/.test(readFileSync(join(FIX, f), "utf8")));
+		check("maintenance: a firmware rc-0 flash reads flashed -> host_back (no host_rebooting) and resumes; no other fixture shows rc 0 before a reboot",
+			J(rc0.steps) === J(["recorded", "guests_down", "flashed", "host_back"]) && resumeDecision("host_firmware", rc0) === "resume" && fwRcRaw.length === 0,
+			`${J(rc0.steps)} ${resumeDecision("host_firmware", rc0)} ${fwRcRaw.join()}`);
+
+		// ---- Task 10: the writer and the reader agree ----
+		// cycle-state.py (the scripts' only writer) lays a state file down with init, run and step; readCycleState must
+		// read back the same steps, guests (order and names), run pid and start text (as processStart gives it, which the
+		// broker compares against), and the firmware fields. A missing writer FAILS the check: the fixtures above are
+		// hand-written, so without this the two sides could drift apart unnoticed.
+		{
+			const writer = join(HERE, "../../xcpng-migration/scripts/lib/cycle-state.py");
+			const got: Record<string, unknown> = {};
+			let ok = existsSync(writer);
+			if (!ok) got.why = `missing: ${writer}`;
+			const lay = (name: string, plan: string, rec: Record<string, unknown>, steps: string[][]) => {
+				const sd = join(root, `xc_${name}`);
+				mkdirSync(join(sd, "maintenance"), { recursive: true, mode: 0o700 });
+				const f = cycleStatePath(sd, plan);
+				const cs = (...a: string[]) => execFileSync("/usr/bin/python3", ["-I", writer, ...a], { encoding: "utf8", timeout: 15_000 });
+				cs("init", f, J(rec));
+				cs("run", f, String(process.pid));
+				for (const s of steps) cs("step", f, ...s);
+				return { sd, f };
+			};
+			const G = [
+				{ uuid: "0a1b2c3d-0000-4000-8000-00000000000c", name: "guest zeta" },
+				{ uuid: "0a1b2c3d-0000-4000-8000-00000000000a", name: "guest-alpha" },
+				{ uuid: XO, name: "guest-xo" },
+			];
+			const base = { boot0: "11111111-2222-4333-8444-555555555555", xo_uuid: XO, agw_uuid: "", ap_prior: "on", guests: G };
+			if (ok) {
+				try {
+					const pm = "p-hmcrosscheck01", pf = "p-hmcrosscheck02";
+					const m = lay("m", pm, { job: "maintenance", mode: "poweroff", plan: pm, ...base }, [["guests_down"], ["host_off"], ["host_back"]]);
+					const f = lay("f", pf, { job: "firmware", mode: "firmware", plan: pf, ...base, key: "fixture-h240-9.99", component: "h240", version: "9.99", pkg_name: "", up_dir: "" },
+						[["guests_down"], ["flashed", "rc=1"], ["host_rebooting"], ["host_back"], ["guests_up"], ["checks_ok"], ["done", "guests_held=0"]]);
+					const rm = readCycleState(m.sd, pm), rf = readCycleState(f.sd, pf);
+					const want = processStart(process.pid);
+					// host_off_at: the "at" the writer put on the host_off line
+					const offAt = readFileSync(m.f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((o) => o.step === "host_off")?.at;
+					got.m = rm.ok ? { steps: rm.st.steps, last: rm.st.last, final: rm.st.final, down: rm.st.reached_down, guests: rm.st.guests, run: rm.st.run, off: rm.st.host_off_at } : rm.why;
+					got.f = rf.ok ? { steps: rf.st.steps, final: rf.st.final, held: rf.st.guests_held, key: rf.st.key, version: rf.st.version, run: rf.st.run?.pid } : rf.why;
+					ok = rm.ok && rf.ok && typeof want === "string" && want.length > 0
+						&& J(rm.st.steps) === J(["recorded", "guests_down", "host_off", "host_back"]) && rm.st.last === "host_back" && !rm.st.final && rm.st.reached_down
+						&& rm.st.job === "maintenance" && rm.st.mode === "poweroff" && rm.st.plan === pm && J(rm.st.guests) === J(G)
+						&& rm.st.run?.pid === process.pid && rm.st.run?.start === want && typeof offAt === "string" && rm.st.host_off_at === offAt
+						&& J(rf.st.steps) === J(["recorded", "guests_down", "flashed", "host_rebooting", "host_back", "guests_up", "checks_ok", "done"])
+						&& rf.st.final && !rf.st.guests_held && rf.st.key === "fixture-h240-9.99" && rf.st.version === "9.99" && rf.st.run?.pid === process.pid
+						&& resumeDecision("host_maintenance", rm.st) === "resume" && resumeDecision("host_firmware", rf.st) === "none";
+					got.want = want;
+				} catch (e: any) { ok = false; got.why = String(e?.stdout ?? e?.message ?? e).slice(0, 300); }
+			}
+			check("maintenance: cycle-state.py and readCycleState agree (steps, guests, run pid and start text as processStart gives, firmware fields)", ok, J(got));
+		}
 
 		// ---- refusals of the reader ----
 		const why = (r: ReturnType<typeof readCycleState>) => (r.ok ? "ok" : r.why);
@@ -1081,6 +1144,65 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 		try { decoy.kill("SIGKILL"); } catch {} try { real.kill("SIGKILL"); } catch {}
 		check("fix round 2 (M-D, M-E): no state file and only a decoy process (same words, other tokens) → interrupted; no state file but the plan's script running (exact tokens) → kept, lock pointed at it",
 			onlyDecoy === "interrupted" && d2.status === "executing" && lk?.holder === holderOf(id2) && lk?.pid === real.pid, J({ onlyDecoy, d2: d2.status, lk, real: real.pid }));
+	});
+
+	// ---- Task 10: deferred Task 7 review items N1, N2, N3 ----
+	await guarded("t10 stop pending, wrapper gone", async () => {
+		const H = hostWorld("hm10-stop-orphan");
+		termStub(H);
+		const id = await runCycle(H);
+		await waitText(join(plansDir(H), `${id}.log`), /started/);
+		const wrapper = H.disk(id).job.pid as number;
+		const ps = String(spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", env: { LC_ALL: "C" } }).stdout ?? "");
+		const script = ps.split("\n").map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).find((m) => m && Number(m[2]) === wrapper && m[3].includes("host-maintenance.sh"));
+		const spid = script ? Number(script[1]) : 0;
+		writeState(H, id, "m-guests_down.json", { pid: spid, start: lstart(spid) });
+		process.kill(wrapper, "SIGKILL"); // the wrapper dies; the script runs on
+		await sleep(200);
+		// A Stop recorded but never delivered (stop.pid unset), as after a resume or a Stop pressed when no script was found.
+		H.edit(id, (j: any) => { j.stop = { at: new Date().toISOString(), by: "owner (console)" }; });
+		await H.pp.poll();
+		const got = await waitFor(mark(H, id), 5000);
+		const d = H.disk(id);
+		check("N1: a pending Stop reaches the live script when the wrapper is dead (kept for a live script → SIGUSR1 to it; stop.pid saved)",
+			spid > 0 && got && d.stop?.pid === spid && H.w.notes.some((n: string) => n.includes(id) && n.includes("SIGUSR1")), J({ spid, got, stop: d.stop, s: d.status }));
+	});
+
+	await guarded("t10 stop unsendable", async () => {
+		const H = hostWorld("hm10-stop-unsent");
+		// the resumed job runs ~3 s and never writes its own run line
+		writeFileSync(join(H.w.dir, "scripts", "host-maintenance.sh"), 'if [[ $1 == resume ]]; then integer i=0; while (( i < 30 )); do sleep 0.1; i=i+1; done; fi\nprint -r -- "MAINT_OK poweroff"\n');
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json");
+		await H.pp.poll(); // resumed: run 1, a live wrapper
+		const d1 = H.disk(id);
+		// ps did not answer when the resumed job started: no pidStart. Then the owner presses Stop.
+		H.edit(id, (j: any) => { delete j.job.pidStart; });
+		const v = H.pp.stop(id, "owner (console)");
+		await H.pp.poll(); await H.pp.poll();
+		const d2 = H.disk(id);
+		const notes = H.w.notes.filter((n: string) => n.includes(id) && n.includes("cannot be sent")).length;
+		await waitFor(r1(H, id).exit, 8000); await H.pp.poll();
+		check("N2: a resumed job with no recorded wrapper start → the Stop is never sent; said once in the broker log and on the plan (stop.unsent)",
+			d1.status === "resuming" && d1.resumes === 1 && v.stop?.pid === undefined && d2.stop?.pid === undefined && typeof d2.stop?.unsent === "string" && /cannot be sent/.test(d2.stop.unsent) && notes === 1,
+			J({ d1: [d1.status, d1.resumes], v: v.stop, d2: d2.stop, notes }));
+	});
+
+	await guarded("t10 missing state re-take", async () => {
+		const H = hostWorld("hm10-missing-retake");
+		writeFileSync(join(H.w.dir, "scripts", "host-maintenance.sh"), 'integer i=0; while (( i < 50 )); do sleep 0.1; i=i+1; done\n');
+		const id = await propose(H);
+		orphan(H, id);
+		H.w.lock = undefined; // the plan's lock record is gone (released or taken over and freed): it must be taken again
+		const real = spawn("/bin/zsh", [join(H.w.dir, "scripts", "host-maintenance.sh"), "resume", id], { stdio: "ignore" });
+		await sleep(300);
+		await H.pp.poll();
+		const d = H.disk(id), lk = structuredClone(H.w.lock);
+		try { real.kill("SIGKILL"); } catch {}
+		const want = d.resolved?.guests ?? [];
+		check("N3: no state file, live script, lock taken again → the lock names the plan's recorded guests (resolved.guests), not an empty list",
+			d.status === "executing" && lk?.holder === holderOf(id) && lk?.pid === real.pid && want.length > 0 && J(lk?.opts?.vms) === J(want), J({ s: d.status, lk, want }));
 	});
 
 	// ---- the auto-proposed "start guests" card ----

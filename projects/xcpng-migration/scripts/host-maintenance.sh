@@ -334,6 +334,8 @@ resume_ap_gate() {
 # autopilot then stays off, as in maint_finish's held rule). Ends through maint_finish: "aborted".
 on_exit() {
   local rc=$?
+  # The library's health output file, if a trap's exit ended the job inside cycle_health_wait (silent; every ending).
+  (( $+functions[cycle_tmp_cleanup] )) && cycle_tmp_cleanup
   (( final_done )) && return
   in_exit=1
   # This exit may come from inside a function whose output is redirected (a TERM during dom0 … >/dev/null): the

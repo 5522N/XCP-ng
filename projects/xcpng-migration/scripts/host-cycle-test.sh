@@ -91,6 +91,8 @@ HCEOF
 cat > $X/scripts/host-health.sh <<'HCEOF'
 #!/bin/zsh
 print -r -- "host-health off_s=${HOST_HEALTH_OFF_S-unset}" >> $FWT_STATE/calls
+# flag healthterm: the job is terminated while host-health runs (the driver exports its pid; health-tmp case)
+[[ -e $FWT_STATE/healthterm && -n ${HC_DRIVER_PID-} ]] && kill -TERM $HC_DRIVER_PID
 [[ -e $FWT_STATE/healthfail ]] && { print "FAIL  9 fixture"; exit 1; }
 print "PASS  all"; exit 0
 HCEOF
@@ -190,6 +192,28 @@ case $1 in
   health-env)
     cycle_health_wait HOST_HEALTH_OFF_S=7200; print -r -- "H1 $?"
     cycle_health_wait 'BAD VALUE'; print -r -- "H2 $?" ;;
+  health-tmp)
+    # Task 1 review M7: the private output file must go on every way out. TMPDIR is a folder of the case's own, so
+    # the check can count what is left in it. A pass, a failure after T_HEALTH, then (flag healthterm) a TERM whose
+    # trap exits, as host-maintenance.sh's does: only the EXIT handler runs then, and it calls cycle_tmp_cleanup.
+    export TMPDIR=$HOME/hc-tmp; mkdir -p $TMPDIR
+    if [[ -e $FWT_STATE/healthterm ]]; then
+      export HC_DRIVER_PID=$$
+      # LEFT counts what is left when the EXIT handler runs, BEFORE it calls cycle_tmp_cleanup: the library alone
+      # must have removed the file ("always" runs while the function unwinds from the trap's exit). Then the
+      # handler's own call (the second line of defence the scripts use) must be harmless with nothing to remove.
+      # The trap leaves a marker file: its own output would land in the health output file (lim's redirection).
+      trap 'print -r -- "LEFT $(ls $TMPDIR | wc -l | tr -d " ")"; cycle_tmp_cleanup; print -r -- "CLEAN $? ${CYCLE_HEALTH_OUT:-none}"' EXIT
+      TRAPTERM() { touch $FWT_STATE/termed; exit 143; }
+      cycle_health_wait; print -r -- "NOT REACHED $?"
+    else
+      cycle_health_wait; print -r -- "P $? $(ls $TMPDIR | wc -l | tr -d ' ') ${CYCLE_HEALTH_OUT:-none}"
+      touch $FWT_STATE/healthfail
+      cycle_health_wait; print -r -- "F $? $(ls $TMPDIR | wc -l | tr -d ' ') ${CYCLE_HEALTH_OUT:-none}"
+      # cycle_tmp_cleanup on its own: removes the named file and forgets the name
+      CYCLE_HEALTH_OUT=$(mktemp "$TMPDIR/hostcycle-health.XXXXXX"); cycle_tmp_cleanup
+      print -r -- "C $? $(ls $TMPDIR | wc -l | tr -d ' ') ${CYCLE_HEALTH_OUT:-none}"
+    fi ;;
   autopilot) cycle_autopilot_off; print -r -- "A1 $? $ap_prior $ap_changed"; cycle_autopilot_restore; print -r -- "A2 $? $ap_changed" ;;
   state-init)
     fake_rec
@@ -477,6 +501,12 @@ x=$(first_line_no "xe vm-start uuid=$XO") g=$(first_line_no "xe vm-start uuid=$A
 run_d health-env
 [[ $(v H1) == 0 && $(v H2) == 1 ]] && has "host-health off_s=7200" && [[ $(print -r -- "$calls" | grep -c '^host-health') == 1 ]] &&
   ok "health_wait: NAME=value reaches host-health.sh through env; a malformed setting is refused before any run" || bad "health env: ${out//$'\n'/ | } ${calls//$'\n'/ | }"
+run_d health-tmp
+[[ $(v P) == "0 0 none" && $(v F) == "1 0 none" && $(v C) == "0 0 none" ]] &&
+  ok "health_wait: its output file is removed after a pass and after a failure; cycle_tmp_cleanup removes a named one" || bad "health tmp: ${out//$'\n'/ | }"
+run_d health-tmp healthterm
+[[ -e $S/termed && $(v LEFT) == 0 && $(v CLEAN) == "0 none" && $out != *"NOT REACHED"* ]] &&
+  ok "health_wait: a trap's exit inside it leaves no output file (the always block; the EXIT handler's cleanup is then a no-op)" || bad "health tmp term: ${out//$'\n'/ | }"
 run_d autopilot
 [[ $(v A1) == "0 on 1" && $(v A2) == "0 0" ]] && has "autopilot off actor=host-cycle-test (driver)" && has "autopilot on actor=host-cycle-test (driver)" &&
   [[ $out == *"autopilot switched off for the test"* ]] &&
