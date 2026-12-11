@@ -301,121 +301,6 @@ TRAPINT()  { maint_ext; return 0; }
 # come before anything is read or changed: a bad argument, a dry-run switch that is not exactly "1", no lock.
 refuse() { final_done=1; local d=${2//[[:cntrl:]]/ }; print -r -- "MAINT_FAILED ${mode_safe} $1: ${d[1,400]}"; exit 1; }
 
-# ================= 1. HOSTMAINT_DRYRUN, the arguments =================
-(( hc_missing )) && refuse args "lib/host-cycle.zsh is missing or did not load"
-[[ -z ${HOSTMAINT_DRYRUN-} || $HOSTMAINT_DRYRUN == 1 ]] || refuse args "HOSTMAINT_DRYRUN must be exactly 1 (a dry run) or unset; nothing was run"
-PLAN_RE='^p-[a-z0-9]{10,40}$'   # the plan id shape of plans.ts and cycle-state.py
-case ${1-} in
-  reboot|poweroff)
-    (( $# == 2 )) && [[ $2 =~ $PLAN_RE ]] || refuse args "usage: host-maintenance.sh <reboot|poweroff> <plan id> (plan id p-<10 to 40 lower-case letters or digits>)"
-    mode=$1 plan_id=$2 ;;
-  resume)
-    (( $# == 2 )) && [[ $2 =~ $PLAN_RE ]] || refuse args "usage: host-maintenance.sh resume <plan id>"
-    refuse args "not implemented yet" ;;
-  guests-up)
-    (( $# == 3 )) && [[ $2 =~ $PLAN_RE && $3 =~ $PLAN_RE ]] || refuse args "usage: host-maintenance.sh guests-up <cycle plan id> <plan id>"
-    refuse args "not implemented yet" ;;
-  *) refuse args "unknown mode (want reboot, poweroff, resume or guests-up)" ;;
-esac
-# What the library's autopilot calls say: the actor named in the autopilot's records, and "switched off for the <what>".
-CYCLE_ACTOR="host-maintenance.sh (broker job, $plan_id)" CYCLE_WHAT="host maintenance"
-
-# ================= the dry run =================
-if (( DRY )); then
-  say "DRY host maintenance $mode for plan $plan_id: nothing below is done, nothing is read"
-  say "DRY would check the operation lock: the broker's, kind maintenance, holder broker-plan:$plan_id, held by this job's parent"
-  say "DRY would refuse if a state file for this plan already exists"
-  say "DRY would record the running guests from XO and dom0's boot id; refuse if any VM is Paused or Suspended, or the XO VM (SITE_XO_UUID) is not running"
-  say "DRY would switch the autopilot off (if on) and write the state file (mode 600)"
-  say "DRY would clean-shut every running guest through XO (the agent gateway last but one, each within ${T_HALT} s), the XO VM last from dom0; any that does not halt: the guests are started again and nothing else is done"
-  say "DRY would check that dom0 runs no VM but the control domain"
-  if [[ $mode == reboot ]]; then
-    say "DRY would send xe host-disable + host-reboot on dom0 and wait for a new dom0 boot id (${T_DOM0_BACK} s); a host that never rebooted is enabled again and the guests restarted"
-  else
-    say "DRY would send xe host-disable + host-shutdown on dom0, then read the iLO PowerState (read-only monitor account, a read only) until it is Off (${T_OFF} s); the job itself never presses the power button"
-    say "DRY would then wait with no time limit: you press the power button when done; the iLO PowerState is read every ${T_POLL} s"
-    say "DRY would push a reminder after $(( T_REMIND_FIRST / 3600 )) h and every $(( T_REMIND_EVERY / 3600 )) h after that (at most ${T_REMIND_MAX}); a Stop while the host is off ends the job and leaves the guests down"
-    say "DRY would, once the iLO reads On, wait for a new dom0 boot id (one push if none within ${T_DOM0_BACK} s, then waiting on)"
-  fi
-  say "DRY would wait for XO's API (${T_XO} s), then host-health.sh all PASS (${T_HEALTH} s)$( [[ $mode == poweroff ]] && print ' with HOST_HEALTH_OFF_S = the time the host was off; if it fails the guests are held down for the owner')"
-  say "DRY would start the guests (XO first if needed, then the agent gateway, then the rest), wait for their addresses (${T_ADDR} s) and check Azure Arc (${T_ARC} s)"
-  say "DRY would switch the autopilot back on (if it was on), write LOG.md and a CHANGES.md row"
-  final_done=1
-  print -r -- "MAINT_DRYRUN $mode nothing changed"
-  exit 0
-fi
-
-# ================= the lock =================
-# A LIVE run happens only as the broker's job for THIS approved host_maintenance plan. Proof, as firmware-apply.sh: the
-# ops lock record (~/.local/share/vmh000-xcpng/ops.lock/owner.json) has holder exactly broker-plan:<plan id>, kind
-# "maintenance", and its pid is THIS script's parent (plans.ts startJob's zsh -c wrapper; lockSetPid runs just after
-# the spawn, so the record is read again for up to 5 s).
-lock_ok=0 lock_why="no ops lock record"
-t_lock=$SECONDS
-while (( SECONDS - t_lock < 5 )); do
-  lock_why=$(/usr/bin/python3 -I -c 'import json,sys
-try:
-    r = json.load(open(sys.argv[1]))
-except Exception:
-    print("no readable ops lock record"); sys.exit()
-pid = r.get("pid")
-if r.get("holder") != "broker-plan:" + sys.argv[3]: print("the ops lock is not held by the broker for this plan")
-elif r.get("kind") != "maintenance": print("the ops lock is not a maintenance lock")
-elif type(pid) is not int or str(pid) != sys.argv[2]: print("the ops lock belongs to another process")
-else: print("ok")' ~/.local/share/vmh000-xcpng/ops.lock/owner.json $PPID $plan_id 2>/dev/null)
-  [[ $lock_why == ok ]] && { lock_ok=1; break; }
-  sleep 0.5
-done
-(( lock_ok )) || refuse lock "${lock_why:-ops lock unreadable}: a live host maintenance runs only as the broker's job of an owner-approved host_maintenance plan (use HOSTMAINT_DRYRUN=1 for a dry run); nothing was changed"
-
-# ================= 2. site.conf; an existing state file =================
-source $here/site.sh >/dev/null 2>&1 || maint_finish failed site "site.conf could not be read (scripts/site.sh); nothing was changed"
-(( stop_req )) && maint_finish stopped stopped "stop requested before anything changed; nothing was changed"
-# R-b: a state file for this plan means a run already began (and may have ended): a fresh run must neither repeat the
-# cycle nor append to that file. It is read in a SUBSHELL only to word the refusal: a load in this shell would set
-# CYCLE_STATE, down_uuids and ap_changed, and the ending would then write to the file, switch the autopilot or start
-# guests.
-sfile=$HOME/.local/share/vmh000-xcpng/maintenance/$plan_id.json
-if [[ -e $sfile || -L $sfile ]]; then
-  sw=$(cycle_state_load $sfile >/dev/null 2>&1 || { print torn; exit 0; }; (( cs_final )) && print "final $cs_last" || print "open $cs_last")
-  case $sw in
-    final\ *) maint_finish failed state "the state file of this plan is already final (${sw#final }): it is never run again; nothing was changed" ;;
-    open\ *)  maint_finish failed state "a state file for this plan already exists (last step ${sw#open }): a second run would repeat the cycle (a resume is the broker's); nothing was changed" ;;
-    *)        maint_finish failed state "a state file for this plan exists but cannot be read (cut or damaged): not continuing blind; nothing was changed" ;;
-  esac
-fi
-
-# ================= 3. what runs now =================
-cycle_record_guests || maint_finish failed $CYCLE_CODE "$CYCLE_DETAIL; nothing was changed"
-(( stop_req )) && maint_finish stopped stopped "stop requested before anything changed; nothing was changed"
-
-# ================= 4. autopilot off, the state file =================
-cycle_autopilot_off || maint_finish failed autopilot "the autopilot switch could not be read or switched off; nothing was changed"
-CYCLE_STATE=$(cycle_state_path $plan_id) || { CYCLE_STATE=""; maint_finish failed state "the state folder could not be made private; nothing was shut down"; }
-# init refuses an existing file (O_EXCL): then this run must not write to it at all.
-cycle_state_init maintenance $mode $plan_id || { CYCLE_STATE=""; maint_finish failed state "the state file could not be created; nothing was shut down"; }
-recorded_ok=1
-cycle_state_run || maint_finish failed state "the run line could not be written to the state file; nothing was shut down"
-maint_log STARTED "${#run_uuids} running guests recorded (XO VM included); autopilot $ap_prior before; every guest goes down, then the host $( [[ $mode == reboot ]] && print 'reboots' || print 'powers off for the owner')"
-(( stop_req )) && maint_finish stopped stopped "stop requested before any guest went down; nothing was shut down"
-
-# ================= 5. guests down =================
-push "maintenance: guests shutting down"
-g_down=1
-cycle_guests_down; rc=$?
-case $rc in
-  0) ;;
-  # The library has already started the halted guests again (its back-out) in each case below.
-  1) g_down=0; maint_finish failed guest-halt "$CYCLE_DETAIL; the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}" ;;
-  2) g_down=0; maint_finish stopped stopped "stop requested while shutting the guests down; the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}" ;;
-  *) g_down=0; maint_finish failed running-vm "$CYCLE_DETAIL; the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}" ;;
-esac
-# Never send a power action with guests_down unwritten: a resume would then read "recorded" and back out against a host
-# that is going down.
-maint_step guests_down || { back_out; maint_finish failed state "the guests_down step could not be written: the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}"; }
-reached_down=1
-maint_log "GUESTS DOWN" "${#down_uuids} guests halted cleanly (XO VM last); dom0 runs no VM but the control domain"
-
 # ----- the waits (Task 3 reuses these) -----
 # maint_reboot_wait: the new dom0 boot id after host-reboot (cycle_wait_boot over T_DOM0_BACK; cycle_on_gone writes
 # host_rebooting). Returns 0 with dom0 back; ends the job itself otherwise: the host never rebooted (it is enabled again
@@ -536,6 +421,121 @@ maint_back() {
   maint_step checks_ok || say "WARNING the checks_ok step could not be written"
   maint_finish ok "" "host-health PASS; ${#down_uuids} guests back with addresses; Arc Connected$( (( stop_late )) && print '; a stop requested after the host went down was not acted on')"
 }
+
+# ================= 1. HOSTMAINT_DRYRUN, the arguments =================
+(( hc_missing )) && refuse args "lib/host-cycle.zsh is missing or did not load"
+[[ -z ${HOSTMAINT_DRYRUN-} || $HOSTMAINT_DRYRUN == 1 ]] || refuse args "HOSTMAINT_DRYRUN must be exactly 1 (a dry run) or unset; nothing was run"
+PLAN_RE='^p-[a-z0-9]{10,40}$'   # the plan id shape of plans.ts and cycle-state.py
+case ${1-} in
+  reboot|poweroff)
+    (( $# == 2 )) && [[ $2 =~ $PLAN_RE ]] || refuse args "usage: host-maintenance.sh <reboot|poweroff> <plan id> (plan id p-<10 to 40 lower-case letters or digits>)"
+    mode=$1 plan_id=$2 ;;
+  resume)
+    (( $# == 2 )) && [[ $2 =~ $PLAN_RE ]] || refuse args "usage: host-maintenance.sh resume <plan id>"
+    refuse args "not implemented yet" ;;
+  guests-up)
+    (( $# == 3 )) && [[ $2 =~ $PLAN_RE && $3 =~ $PLAN_RE ]] || refuse args "usage: host-maintenance.sh guests-up <cycle plan id> <plan id>"
+    refuse args "not implemented yet" ;;
+  *) refuse args "unknown mode (want reboot, poweroff, resume or guests-up)" ;;
+esac
+# What the library's autopilot calls say: the actor named in the autopilot's records, and "switched off for the <what>".
+CYCLE_ACTOR="host-maintenance.sh (broker job, $plan_id)" CYCLE_WHAT="host maintenance"
+
+# ================= the dry run =================
+if (( DRY )); then
+  say "DRY host maintenance $mode for plan $plan_id: nothing below is done, nothing is read"
+  say "DRY would check the operation lock: the broker's, kind maintenance, holder broker-plan:$plan_id, held by this job's parent"
+  say "DRY would refuse if a state file for this plan already exists"
+  say "DRY would record the running guests from XO and dom0's boot id; refuse if any VM is Paused or Suspended, or the XO VM (SITE_XO_UUID) is not running"
+  say "DRY would switch the autopilot off (if on) and write the state file (mode 600)"
+  say "DRY would clean-shut every running guest through XO (the agent gateway last but one, each within ${T_HALT} s), the XO VM last from dom0; any that does not halt: the guests are started again and nothing else is done"
+  say "DRY would check that dom0 runs no VM but the control domain"
+  if [[ $mode == reboot ]]; then
+    say "DRY would send xe host-disable + host-reboot on dom0 and wait for a new dom0 boot id (${T_DOM0_BACK} s); a host that never rebooted is enabled again and the guests restarted"
+  else
+    say "DRY would send xe host-disable + host-shutdown on dom0, then read the iLO PowerState (read-only monitor account, a read only) until it is Off (${T_OFF} s); the job itself never presses the power button"
+    say "DRY would then wait with no time limit: you press the power button when done; the iLO PowerState is read every ${T_POLL} s"
+    say "DRY would push a reminder after $(( T_REMIND_FIRST / 3600 )) h and every $(( T_REMIND_EVERY / 3600 )) h after that (at most ${T_REMIND_MAX}); a Stop while the host is off ends the job and leaves the guests down"
+    say "DRY would, once the iLO reads On, wait for a new dom0 boot id (one push if none within ${T_DOM0_BACK} s, then waiting on)"
+  fi
+  say "DRY would wait for XO's API (${T_XO} s), then host-health.sh all PASS (${T_HEALTH} s)$( [[ $mode == poweroff ]] && print ' with HOST_HEALTH_OFF_S = the time the host was off; if it fails the guests are held down for the owner')"
+  say "DRY would start the guests (XO first if needed, then the agent gateway, then the rest), wait for their addresses (${T_ADDR} s) and check Azure Arc (${T_ARC} s)"
+  say "DRY would switch the autopilot back on (if it was on), write LOG.md and a CHANGES.md row"
+  final_done=1
+  print -r -- "MAINT_DRYRUN $mode nothing changed"
+  exit 0
+fi
+
+# ================= the lock =================
+# A LIVE run happens only as the broker's job for THIS approved host_maintenance plan. Proof, as firmware-apply.sh: the
+# ops lock record (~/.local/share/vmh000-xcpng/ops.lock/owner.json) has holder exactly broker-plan:<plan id>, kind
+# "maintenance", and its pid is THIS script's parent (plans.ts startJob's zsh -c wrapper; lockSetPid runs just after
+# the spawn, so the record is read again for up to 5 s).
+lock_ok=0 lock_why="no ops lock record"
+t_lock=$SECONDS
+while (( SECONDS - t_lock < 5 )); do
+  lock_why=$(/usr/bin/python3 -I -c 'import json,sys
+try:
+    r = json.load(open(sys.argv[1]))
+except Exception:
+    print("no readable ops lock record"); sys.exit()
+pid = r.get("pid")
+if r.get("holder") != "broker-plan:" + sys.argv[3]: print("the ops lock is not held by the broker for this plan")
+elif r.get("kind") != "maintenance": print("the ops lock is not a maintenance lock")
+elif type(pid) is not int or str(pid) != sys.argv[2]: print("the ops lock belongs to another process")
+else: print("ok")' ~/.local/share/vmh000-xcpng/ops.lock/owner.json $PPID $plan_id 2>/dev/null)
+  [[ $lock_why == ok ]] && { lock_ok=1; break; }
+  sleep 0.5
+done
+(( lock_ok )) || refuse lock "${lock_why:-ops lock unreadable}: a live host maintenance runs only as the broker's job of an owner-approved host_maintenance plan (use HOSTMAINT_DRYRUN=1 for a dry run); nothing was changed"
+
+# ================= 2. site.conf; an existing state file =================
+source $here/site.sh >/dev/null 2>&1 || maint_finish failed site "site.conf could not be read (scripts/site.sh); nothing was changed"
+(( stop_req )) && maint_finish stopped stopped "stop requested before anything changed; nothing was changed"
+# R-b: a state file for this plan means a run already began (and may have ended): a fresh run must neither repeat the
+# cycle nor append to that file. It is read in a SUBSHELL only to word the refusal: a load in this shell would set
+# CYCLE_STATE, down_uuids and ap_changed, and the ending would then write to the file, switch the autopilot or start
+# guests.
+sfile=$HOME/.local/share/vmh000-xcpng/maintenance/$plan_id.json
+if [[ -e $sfile || -L $sfile ]]; then
+  sw=$(cycle_state_load $sfile >/dev/null 2>&1 || { print torn; exit 0; }; (( cs_final )) && print "final $cs_last" || print "open $cs_last")
+  case $sw in
+    final\ *) maint_finish failed state "the state file of this plan is already final (${sw#final }): it is never run again; nothing was changed" ;;
+    open\ *)  maint_finish failed state "a state file for this plan already exists (last step ${sw#open }): a second run would repeat the cycle (a resume is the broker's); nothing was changed" ;;
+    *)        maint_finish failed state "a state file for this plan exists but cannot be read (cut or damaged): not continuing blind; nothing was changed" ;;
+  esac
+fi
+
+# ================= 3. what runs now =================
+cycle_record_guests || maint_finish failed $CYCLE_CODE "$CYCLE_DETAIL; nothing was changed"
+(( stop_req )) && maint_finish stopped stopped "stop requested before anything changed; nothing was changed"
+
+# ================= 4. autopilot off, the state file =================
+cycle_autopilot_off || maint_finish failed autopilot "the autopilot switch could not be read or switched off; nothing was changed"
+CYCLE_STATE=$(cycle_state_path $plan_id) || { CYCLE_STATE=""; maint_finish failed state "the state folder could not be made private; nothing was shut down"; }
+# init refuses an existing file (O_EXCL): then this run must not write to it at all.
+cycle_state_init maintenance $mode $plan_id || { CYCLE_STATE=""; maint_finish failed state "the state file could not be created; nothing was shut down"; }
+recorded_ok=1
+cycle_state_run || maint_finish failed state "the run line could not be written to the state file; nothing was shut down"
+maint_log STARTED "${#run_uuids} running guests recorded (XO VM included); autopilot $ap_prior before; every guest goes down, then the host $( [[ $mode == reboot ]] && print 'reboots' || print 'powers off for the owner')"
+(( stop_req )) && maint_finish stopped stopped "stop requested before any guest went down; nothing was shut down"
+
+# ================= 5. guests down =================
+push "maintenance: guests shutting down"
+g_down=1
+cycle_guests_down; rc=$?
+case $rc in
+  0) ;;
+  # The library has already started the halted guests again (its back-out) in each case below.
+  1) g_down=0; maint_finish failed guest-halt "$CYCLE_DETAIL; the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}" ;;
+  2) g_down=0; maint_finish stopped stopped "stop requested while shutting the guests down; the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}" ;;
+  *) g_down=0; maint_finish failed running-vm "$CYCLE_DETAIL; the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}" ;;
+esac
+# Never send a power action with guests_down unwritten: a resume would then read "recorded" and back out against a host
+# that is going down.
+maint_step guests_down || { back_out; maint_finish failed state "the guests_down step could not be written: the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}"; }
+reached_down=1
+maint_log "GUESTS DOWN" "${#down_uuids} guests halted cleanly (XO VM last); dom0 runs no VM but the control domain"
 
 # ================= 6. the power action =================
 if [[ $mode == reboot ]]; then
