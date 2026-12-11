@@ -3,8 +3,8 @@
 // scripts/lib/cycle-state.py; task 10 cross-checks them against the writer), copied into a temporary folder of this
 // process with mode 600 (git checks them out 644, which the reader refuses). Nothing here reads the live state folder.
 // Called from broker.ts --selftest with the self-test's check().
-import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -13,7 +13,7 @@ import {
 	MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, MAINT_STEPS, maintenanceRefusal, maintenanceSummary,
 	readCycleState, resumeDecision, type CycleState, type MaintGateInput,
 } from "./maintenance.ts";
-import { pushSpec } from "./plans.ts";
+import { FW_PUSH_TITLE, pushSpec } from "./plans.ts";
 import { status, world } from "./plans-selftest.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
@@ -312,9 +312,20 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 			const hs = { hw: { running: true, enabled: true, last_complete_tick: new Date().toISOString(), findings: [] as any[], a1_open: false, a2_open: false, host_reachable: true as boolean | null } as any, patch: false };
 			const sent: { prio: number; title: string; text: string }[] = [];
 			const ref: { w?: any } = {};
+			// Task 7 fix round 1 (review I1/M10): the fake lock judges staleness by its pid, as broker.ts lockJudge does: a
+			// record whose pid is dead is free (taken over by the next claimant), so a plan that leaves its lock on a dead pid
+			// is caught. lockSetPid answers whether the holder matched, as the real one does.
+			const lockAlive = (pid: number) => { try { process.kill(pid, 0); return true; } catch (e: any) { return e?.code === "EPERM"; } };
 			const x = world(root, name, { deps: {
 				hardwareStatus: () => hs.hw, xoUuid: "u-xo",
-				lockHeld: () => (hs.patch ? "the monthly patch run is in progress" : ref.w?.lock ? `held by ${ref.w.lock.holder}` : null),
+				lockHeld: () => (hs.patch ? "the monthly patch run is in progress" : ref.w?.lock && lockAlive(ref.w.lock.pid) ? `held by ${ref.w.lock.holder}` : null),
+				lockAcquire: (h: string, _o: string, lo?: { kind?: string; vms?: string[] }) => {
+					const cur = ref.w.lock;
+					if (cur && lockAlive(cur.pid)) return { ok: false, reason: `held by ${cur.holder}` };
+					ref.w.lock = { holder: h, pid: process.pid, ...(lo ? { opts: lo } : {}) };
+					return { ok: true };
+				},
+				lockSetPid: (h: string, pid: number) => { if (ref.w.lock?.holder !== h) return false; ref.w.lock.pid = pid; return true; },
 				push: async (prio: number, title: string, text: string) => { sent.push({ prio, title, text }); },
 				...extra } });
 			ref.w = x.w;
@@ -522,7 +533,609 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 				&& pushSpec("patch_vm") === null && pushSpec("vm_exec") === null,
 				J({ n: H.sent.length, first: H.sent.slice(0, 2), pushes: d.pushes, status: d.status }));
 		});
+
+		// ---- Task 7 (roadmap 2.1): resume after a Mac restart, Stop, the auto-proposed "start guests" card, firmware resume ----
+		await task7Checks(check, { root, hostWorld, guarded });
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
+}
+
+/** Task 7 (roadmap 2.1): the broker's side of a Mac restart (resume), Stop, the auto-proposed "start guests" card and the
+ *  firmware resume, through plans.ts with the Task 6 hostWorld(). Every job is a stub script in the world's own folder; a
+ *  "dead wrapper" is the pid of a child that has already exited; a "live run pid" is this process (with its real start
+ *  time). Nothing here reaches a host, the live state folder or the live lock. */
+async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: string, extra?: Record<string, unknown>) => any; guarded: (name: string, f: () => Promise<void>) => Promise<void> }) {
+	const { hostWorld, guarded } = ctx;
+	const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+	/** A pid that no longer runs: a child that has exited and been reaped. */
+	const deadPid = () => spawnSync("/usr/bin/true").pid as number;
+	/** A process's start time exactly as plans.ts processStart and cycle-state.py read it. */
+	const lstart = (pid: number) => String(spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", env: { LC_ALL: "C", TZ: "UTC" } }).stdout ?? "").trim();
+	/** The writer's stamp: whole seconds, Z (the reader refuses a fraction). */
+	const stamp = (ms = Date.now()) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+	const holderOf = (id: string) => `broker-plan:${id}`;
+	const FIX_RUN = '"pid":4242,"start":"Fri Dec 11 10:00:00 2026"';
+	/** The cycle state file of plan `id`: a fixture with its plan id replaced, its run line pointing at `run` (default: a dead
+	 *  pid), plus extra lines; mode 600 in a 700 folder, as the writer leaves it. */
+	const writeState = (x: any, id: string, fixture: string, run?: { pid: number; start: string }, extra: string[] = []) => {
+		const r = run ?? { pid: deadPid(), start: "Thu Jan  1 00:00:00 1970" };
+		let text = readFileSync(join(FIX, fixture), "utf8").split(PLAN).join(id).split(FIX_RUN).join(`"pid":${r.pid},"start":${J(r.start)}`);
+		for (const l of extra) text += `${l}\n`;
+		const md = join(x.w.dir, "maintenance");
+		mkdirSync(md, { recursive: true, mode: 0o700 }); chmodSync(md, 0o700);
+		const f = cycleStatePath(x.w.dir, id);
+		writeFileSync(f, text); chmodSync(f, 0o600);
+	};
+	/** A plan file written by hand (verb, status and extra fields as given). */
+	const planFile = (x: any, id: string, verb: string, planStatus: string, extra: Record<string, unknown> = {}) => {
+		writeFileSync(join(x.w.dir, "plans", `${id}.json`), J({ id, key: `hm7-${id}`, verb, args: {}, resolved: { mode: "poweroff", reason: "fixture", guests: [] }, summary: `fixture ${verb}`,
+			created: new Date().toISOString(), expires: new Date(Date.now() + 86400_000).toISOString(), status: planStatus, ...extra }));
+	};
+	/** Turn a proposed plan into one the broker ran before a Mac restart: executing (or `st`), approved by passkey, its job
+	 *  wrapper dead, no exit file, and the plan's own old lock record left behind (unless `lock` is false). */
+	const orphan = (x: any, id: string, more: Record<string, unknown> = {}, lock = true) => {
+		const log = join(x.w.dir, "plans", `${id}.log`), exitFile = join(x.w.dir, "plans", `${id}.exit`);
+		writeFileSync(log, "the first run's lines\n");
+		x.edit(id, (j: any) => {
+			j.status = "executing"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "owner (abcd:abcd:abcd:abcd)", via: "passkey" };
+			j.job = { pid: deadPid(), pidStart: "Thu Jan  1 00:00:00 1970", started: new Date().toISOString(), log, exitFile }; Object.assign(j, more);
+		});
+		if (lock) x.w.lock = { holder: holderOf(id), pid: deadPid(), opts: { kind: "maintenance" } };
+	};
+	const waitFor = async (f: string, ms = 10_000) => { for (let i = 0; i < ms / 50 && !existsSync(f); i++) await sleep(50); return existsSync(f); };
+	const waitText = async (f: string, re: RegExp, ms = 10_000) => { for (let i = 0; i < ms / 50; i++) { if (existsSync(f) && re.test(readFileSync(f, "utf8"))) return true; await sleep(50); } return false; };
+	const plansDir = (x: any) => join(x.w.dir, "plans");
+	const r1 = (x: any, id: string, n = 1) => ({ log: join(plansDir(x), `${id}.r${n}.log`), exit: join(plansDir(x), `${id}.r${n}.exit`) });
+	/** host-maintenance.sh for resume tests: prints its arguments; a resume ends MAINT_OK poweroff after one PUSH line. */
+	const resumeStub = (x: any) => writeFileSync(join(x.w.dir, "scripts", "host-maintenance.sh"),
+		'print -r -- "args $#  $*"\nif [[ $1 == resume ]]; then print -r -- "PUSH host back: starting guests"; print -r -- "MAINT_OK poweroff"; else print -r -- "MAINT_OK $1"; fi\n');
+	const propose = async (x: any, mode = "poweroff") => (await x.pp.create({ verb: "host_maintenance", args: { mode, reason: "fit a fan" }, key: `hm7-${mode}-${Math.random().toString(36).slice(2, 10)}` })).id as string;
+
+	await guarded("t7 resume", async () => {
+		const H = hostWorld("hm7-resume");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id, { pushes: { offset: 999, sent: 5 } });
+		writeState(H, id, "m-host_off.json");
+		await H.pp.poll();
+		const d1 = H.disk(id), lk = structuredClone(H.w.lock);
+		const ended = await waitFor(r1(H, id).exit);
+		await H.pp.poll();
+		const d2 = H.disk(id);
+		const first = existsSync(r1(H, id).log) ? readFileSync(r1(H, id).log, "utf8").split("\n")[0] : "";
+		check("resume: executing host_maintenance, wrapper pid dead, state host_off → resuming, lock re-taken kind maintenance, job `resume <id>` logging to <id>.r1.log, pushes offset 0 sent kept; settles done on `MAINT_OK poweroff`",
+			d1.status === "resuming" && d1.resumes === 1 && String(d1.job?.log).endsWith(`${id}.r1.log`) && String(d1.job?.exitFile).endsWith(`${id}.r1.exit`)
+			&& J(d1.pushes) === J({ offset: 0, sent: 5 }) && lk?.holder === holderOf(id) && lk?.opts?.kind === "maintenance" && J(lk?.opts?.vms) === J(ORDER)
+			&& ended && first === `args 2  resume ${id}` && d2.status === "done" && d2.result?.last_line === "MAINT_OK poweroff" && H.w.lock === undefined
+			&& d2.pushes?.sent === 6 && H.sent.some((s: any) => s.text === "host back: starting guests" && s.title === MAINT_PUSH_TITLE)
+			&& H.w.logs.some((l: string) => l.startsWith("Plan resuming**") && l.includes(id)),
+			J({ d1: { s: d1.status, r: d1.resumes, log: d1.job?.log, pushes: d1.pushes }, lk, first, d2: { s: d2.status, r: d2.result, pushes: d2.pushes } }));
+	});
+
+	await guarded("t7 not resumable", async () => {
+		const H = hostWorld("hm7-noresume");
+		resumeStub(H);
+		const ids: Record<string, string> = {};
+		for (const [k, fx] of [["done", "m-done.json"], ["failed", "m-failed.json"], ["missing", null], ["invalid", "bad-json.json"], ["stoppedThenMore", "m-stopped-then-more.json"]] as const) {
+			ids[k] = await propose(H);
+			orphan(H, ids[k], {}, false);
+			if (fx) writeState(H, ids[k], fx);
+		}
+		H.w.lock = undefined;
+		await H.pp.poll();
+		await sleep(300);
+		const out = Object.entries(ids).map(([k, id]) => { const d = H.disk(id); return `${k}:${d.status}:${existsSync(r1(H, id).log) ? "r1" : "-"}:${d.result === undefined ? "noresult" : "result"}:${d.job?.finished ? "fin" : "-"}`; });
+		const look = H.sent.filter((x: any) => x.prio === 2);
+		check("resume: final state, missing state, invalid state → interrupted (as before); fix round 1 (M3): only the invalid file sends one priority-2 look push, fixed text",
+			out.every((o) => o.endsWith(":interrupted:-:noresult:fin")) && H.w.lock === undefined
+			&& look.length === 1 && look[0].text === "host cycle interrupted and its state file is unreadable: look at the host" && look[0].title === MAINT_PUSH_TITLE
+			&& Object.values(ids).every((id) => H.w.logs.some((l: string) => l.startsWith(`Plan interrupted** \`${id}\``) && l.includes("Exit none (process gone)"))), J(out));
+	});
+
+	await guarded("t7 live run pid", async () => {
+		const H = hostWorld("hm7-live");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json", { pid: process.pid, start: lstart(process.pid) });
+		await H.pp.poll(); await H.pp.poll();
+		await sleep(200);
+		const d = H.disk(id);
+		const said = H.w.notes.filter((n: string) => n.includes(id) && n.includes("the job wrapper is gone but its script still runs")).length;
+		// Fix round 1 (I1): the lock record is pointed at the live script, so with the liveness rule it stays held.
+		check("Review Focus 4: a live run pid in the state file blocks the resume (status stays executing, no job started); the lock now names the script's pid",
+			d.status === "executing" && !existsSync(r1(H, id).log) && !d.resumes && H.w.lock?.holder === holderOf(id) && H.w.lock?.pid === process.pid && said === 1, J({ s: d.status, lock: H.w.lock, said }));
+	});
+
+	await guarded("t7 lock held", async () => {
+		const H = hostWorld("hm7-lockheld");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id, {}, false);
+		writeState(H, id, "m-host_off.json");
+		H.w.lock = { holder: "someone-else", pid: process.pid };
+		await H.pp.poll(); await H.pp.poll();
+		await sleep(200);
+		const held = H.disk(id), lockThen = H.w.lock?.holder, noJob = !existsSync(r1(H, id).log);
+		H.w.lock = undefined;
+		await H.pp.poll();
+		const started = H.disk(id), lk = structuredClone(H.w.lock);
+		await waitFor(r1(H, id).exit);
+		await H.pp.poll();
+		const fin = H.disk(id);
+		check("Review Focus 5: lock held at resume (by a DIFFERENT holder): stays resuming, no job; released → next poll starts it",
+			held.status === "resuming" && !held.resumes && noJob && String(held.job?.log).endsWith(`${id}.log`) && lockThen === "someone-else"
+			&& started.status === "resuming" && started.resumes === 1 && lk?.holder === holderOf(id) && fin.status === "done",
+			J({ held: [held.status, held.resumes, held.job?.log], lockThen, started: [started.status, started.resumes], lk, fin: fin.status }));
+	});
+
+	await guarded("t7 own lock", async () => {
+		const out: string[] = [];
+		for (const live of [false, true]) {
+			const H = hostWorld(`hm7-ownlock-${live}`);
+			resumeStub(H);
+			const id = await propose(H);
+			orphan(H, id);
+			// with a live owner pid, the job's wrapper pid is reused too (this process, another start time): the realistic
+			// case after a Mac restart
+			if (live) H.edit(id, (j: any) => { j.job.pid = process.pid; });
+			// the plan's own old record: its dead wrapper's pid, or a pid now reused by a live process (this one)
+			H.w.lock = { holder: holderOf(id), pid: live ? process.pid : deadPid(), opts: { kind: "maintenance" } };
+			writeState(H, id, "m-host_off.json");
+			await H.pp.poll();
+			const d = H.disk(id), lk = structuredClone(H.w.lock);
+			await waitFor(r1(H, id).exit); await H.pp.poll();
+			out.push(`${d.status}:${d.resumes}:${lk?.holder === holderOf(id) ? "own" : "other"}:${lk?.pid === d.job?.pid ? "newpid" : "oldpid"}:${H.disk(id).status}`);
+		}
+		check("resume: the plan's own old lock record (dead wrapper pid, or a pid now reused by a live process) is released, then re-taken",
+			out.every((o) => o === "resuming:1:own:newpid:done"), J(out));
+	});
+
+	await guarded("t7 resume max", async () => {
+		const H = hostWorld("hm7-max");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id, { resumes: 3 });
+		writeState(H, id, "m-host_off.json");
+		H.sent.length = 0;
+		await H.pp.poll(); await H.pp.poll();
+		await sleep(100);
+		const d = H.disk(id);
+		const pushes = H.sent.filter((s: any) => s.text === MAINT_RESUME_GIVEUP_TEXT);
+		// The plan ends interrupted with the guests possibly down, so the "start guests" card follows (its Touch ID push is
+		// the only other one).
+		check("resume: after 3 resumes → interrupted and one priority-2 push MAINT_RESUME_GIVEUP_TEXT",
+			d.status === "interrupted" && !existsSync(r1(H, id, 4).log) && pushes.length === 1 && pushes[0].prio === 2 && pushes[0].title === MAINT_PUSH_TITLE
+			&& H.sent.filter((s: any) => s.prio === 2).length === 1 && H.sent.filter((s: any) => s.title !== "Touch ID needed").length === 1 && H.w.lock === undefined,
+			J({ s: d.status, sent: H.sent }));
+	});
+
+	// ---- firmware ----
+	const FWCAT = {
+		"ilo4-2.82": { component: "ilo4", match: { redfish_id: "SystemBMC" }, version: "2.82", package: { file: "firmware-ilo4-2.82-1.1.i386.rpm", folder: "fwpp-gen9/current", sha256: "a".repeat(64), size: 1000 },
+			signer: "b".repeat(40), signature_checked: "2026-12-10", method: "ilo-uri", reboot: "none", image: "ilo4_282.bin", description: "iLO 4 2.82" },
+	};
+	const fwWorld = (name: string) => {
+		const x = hostWorld(name, { firmware: { catalogue: () => structuredClone(FWCAT), runningVersion: async () => "2.70 May 07 2019" },
+			backups: async () => ({ jobs: [{ name: "vm-nightly", kind: "vm" }], recent_runs: [{ job: "vm-nightly", status: "success", started: new Date(Date.now() - 3600_000).toISOString() }] }) });
+		writeFileSync(join(x.w.dir, "scripts", "firmware-apply.sh"), 'print -r -- "args $# $1 $2"\nprint -r -- "env ${FWAPPLY_PLAN_ID:-none} ${FWAPPLY_RESUME:-none}"\nprint -r -- "FIRMWARE_OK $1 2.82"\n');
+		return x;
+	};
+	const proposeFw = async (x: any) => (await x.pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: `hm7-fw-${Math.random().toString(36).slice(2, 10)}` })).id as string;
+
+	await guarded("t7 firmware env", async () => {
+		const F = fwWorld("hm7-fw-env");
+		const id = await proposeFw(F);
+		await F.pp.approve(id, F.signFor(id));
+		await F.pp.execute(id);
+		const d = await F.waitJob(id);
+		const lines = readFileSync(join(plansDir(F), `${id}.log`), "utf8").split("\n");
+		check("firmware: executeFirmware passes FWAPPLY_PLAN_ID; the stub's first line is still `args 2 <key> <sha>`",
+			lines[0] === `args 2 ilo4-2.82 ${"a".repeat(64)}` && lines[1] === `env ${id} none` && d.status === "done", J({ lines: lines.slice(0, 3), s: d.status }));
+	});
+
+	await guarded("t7 firmware resume", async () => {
+		const out: Record<string, string> = {};
+		const sent: Record<string, any[]> = {};
+		for (const [k, fx] of [["host_back", "f-host_back.json"], ["flashed", "f-flashed.json"], ["recorded", "f-recorded.json"]] as const) {
+			const F = fwWorld(`hm7-fw-${k}`);
+			const id = await proposeFw(F);
+			orphan(F, id);
+			writeState(F, id, fx);
+			F.sent.length = 0;
+			await F.pp.poll();
+			const d1 = F.disk(id), lk = structuredClone(F.w.lock);
+			const ran = await waitFor(r1(F, id).exit, k === "flashed" ? 300 : 10_000);
+			await F.pp.poll();
+			const d2 = F.disk(id);
+			const lines = ran ? readFileSync(r1(F, id).log, "utf8").split("\n") : [];
+			out[k] = `${d1.status}:${lk?.opts?.kind ?? "-"}:${J(lk?.opts?.vms ?? null)}:${lines[0] ?? "-"}:${lines[1] ?? "-"}:${d2.status}:${d2.result?.last_line ?? "-"}`.split(id).join("ID");
+			sent[k] = F.sent;
+		}
+		const sha = "a".repeat(64);
+		const resumed = (k: string) => out[k] === `resuming:maintenance:${J(ORDER)}:args 2 ilo4-2.82 ${sha}:env ID 1:done:FIRMWARE_OK ilo4-2.82 2.82`;
+		check("firmware resume: state host_back → resuming with env FWAPPLY_RESUME=1 and FWAPPLY_PLAN_ID (the stub prints them), done on FIRMWARE_OK; state flashed → interrupted + priority-2 push FW_RESUME_LOOK_TEXT; state recorded → resumed",
+			resumed("host_back") && resumed("recorded") && out.flashed === "interrupted:-:null:-:-:interrupted:-"
+			&& sent.flashed.length === 1 && sent.flashed[0].prio === 2 && sent.flashed[0].title === FW_PUSH_TITLE && sent.flashed[0].text === FW_RESUME_LOOK_TEXT,
+			J({ out, sent: sent.flashed }));
+	});
+
+	// ---- Stop ----
+	/** host-maintenance.sh for Stop tests: traps USR1, the owner's Stop (fix round 1, I3: writes a marker next to itself and
+	 *  exits 7), else runs for ~30 s. */
+	const termStub = (x: any) => writeFileSync(join(x.w.dir, "scripts", "host-maintenance.sh"),
+		'trap \'print -r -- usr1 > ${0:A:h}/term-$2.mark; exit 7\' USR1\nprint -r -- "started"\ninteger i=0\nwhile (( i < 300 )); do sleep 0.1; i=i+1; done\nprint -r -- "MAINT_OK $1"\n');
+	const runCycle = async (x: any, mode = "reboot") => {
+		const id = await propose(x, mode);
+		await x.pp.approve(id, x.signFor(id));
+		await x.pp.execute(id);
+		return id;
+	};
+	const mark = (x: any, id: string) => join(x.w.dir, "scripts", `term-${id}.mark`);
+
+	await guarded("t7 stop", async () => {
+		const H = hostWorld("hm7-stop");
+		termStub(H);
+		const id = await runCycle(H);
+		writeState(H, id, "m-guests_down.json"); // a state file whose run pid is dead: the target must be the wrapper's child
+		const up = await waitText(join(plansDir(H), `${id}.log`), /started/);
+		const v = H.pp.stop(id, "owner (console)");
+		const got = await waitFor(mark(H, id), 5000);
+		const exitOk = await waitText(join(plansDir(H), `${id}.exit`), /^7\s*$/, 5000);
+		const d = H.disk(id);
+		await H.pp.poll();
+		const fin = H.disk(id);
+		check("stop: host_maintenance executing → SIGTERM reaches the script (the stub traps TERM and writes a marker); the wrapper is not signalled; p.stop recorded; no passkey asked",
+			up && v.status === "executing" && got && exitOk && d.stop?.by === "owner (console)" && typeof d.stop?.at === "string" && fin.status === "failed" && H.w.lock === undefined
+			&& H.w.logs.some((l: string) => l.includes(id) && l.includes("Stop requested by owner (console)")),
+			J({ up, v: v.status, got, exitOk, stop: d.stop, fin: fin.status }));
+	});
+
+	await guarded("t7 stop before recorded", async () => {
+		const H = hostWorld("hm7-stop-early");
+		termStub(H);
+		const id = await runCycle(H);
+		const up = await waitText(join(plansDir(H), `${id}.log`), /started/);
+		const noState = !existsSync(cycleStatePath(H.w.dir, id));
+		const v = H.pp.stop(id, "a\nlong\u0085name " + "x".repeat(80));
+		const got = await waitFor(mark(H, id), 5000);
+		const exitOk = await waitText(join(plansDir(H), `${id}.exit`), /^7\s*$/, 5000);
+		const d = H.disk(id);
+		await H.pp.poll();
+		check("Stop before recorded reaches the script: a stub that traps TERM and has written no state file yet still gets the TERM (found as the wrapper's child)",
+			up && noState && v.status === "executing" && got && exitOk && d.stop?.by.length === 60 && !/[\u0000-\u001f\u007f-\u009f]/.test(d.stop?.by) && H.disk(id).status === "failed",
+			J({ up, noState, got, exitOk, stop: d.stop }));
+	});
+
+	await guarded("t7 stop wrapper gone", async () => {
+		const H = hostWorld("hm7-stop-orphan");
+		termStub(H);
+		const id = await runCycle(H);
+		await waitText(join(plansDir(H), `${id}.log`), /started/);
+		const wrapper = H.disk(id).job.pid as number;
+		const ps = String(spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", env: { LC_ALL: "C" } }).stdout ?? "");
+		const script = ps.split("\n").map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).find((m) => m && Number(m[2]) === wrapper && m[3].includes("host-maintenance.sh"));
+		const spid = script ? Number(script[1]) : 0;
+		writeState(H, id, "m-guests_down.json", { pid: spid, start: lstart(spid) });
+		process.kill(wrapper, "SIGKILL"); // someone killed the wrapper: the script runs on
+		await sleep(200);
+		const v = H.pp.stop(id);
+		const got = await waitFor(mark(H, id), 5000);
+		await sleep(200);
+		await H.pp.poll();
+		const d = H.disk(id);
+		check("stop: wrapper gone → the state file's live run pid gets the TERM; by defaults to 'owner'; the next poll ends it interrupted",
+			spid > 0 && v.status === "executing" && got && d.stop?.by === "owner" && d.status === "interrupted" && !existsSync(r1(H, id).log), J({ spid, got, stop: d.stop, s: d.status }));
+	});
+
+	await guarded("t7 stop retry", async () => {
+		const H = hostWorld("hm7-stop-retry");
+		termStub(H);
+		const id = await runCycle(H);
+		const up = await waitText(join(plansDir(H), `${id}.log`), /started/);
+		// A Stop recorded while no script could be found yet (no pid): the next poll finds the script and sends the TERM once.
+		H.edit(id, (j: any) => { j.stop = { at: new Date().toISOString(), by: "owner" }; });
+		await H.pp.poll();
+		const pid1 = H.disk(id).stop?.pid;
+		const got = await waitFor(mark(H, id), 5000);
+		await H.pp.poll();
+		const pid2 = H.disk(id).stop?.pid;
+		check("stop: a Stop recorded before any script was found is sent by the next poll, once (stop.pid set and kept)",
+			up && typeof pid1 === "number" && pid1 !== H.disk(id).job?.pid && got && pid2 === pid1, J({ up, pid1, pid2, got }));
+	});
+
+	await guarded("t7 stop refused", async () => {
+		const H = hostWorld("hm7-stop-409");
+		planFile(H, "p-hm7stopfw001", "host_firmware", "executing");
+		planFile(H, "p-hm7stopgu001", "host_guests_up", "executing");
+		planFile(H, "p-hm7stopdone1", "host_maintenance", "done");
+		planFile(H, "p-hm7stoppend1", "host_maintenance", "pending");
+		const got = [
+			await status(() => H.pp.stop("p-hm7stopfw001", "owner")), await status(() => H.pp.stop("p-hm7stopgu001", "owner")),
+			await status(() => H.pp.stop("p-hm7stopdone1", "owner")), await status(() => H.pp.stop("p-hm7stoppend1", "owner")),
+			await status(() => H.pp.stop("p-hm7nosuchone", "owner")),
+		];
+		const untouched = ["p-hm7stopfw001", "p-hm7stopgu001", "p-hm7stopdone1", "p-hm7stoppend1"].every((id) => H.disk(id).stop === undefined);
+		check("stop: host_firmware, host_guests_up, a done plan → 409", got.join(",") === "409,409,409,409,404" && untouched, got.join(","));
+	});
+
+	await guarded("t7 stop resuming", async () => {
+		const H = hostWorld("hm7-stop-resuming");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id, {}, false);
+		writeState(H, id, "m-guests_down.json"); // fix round 1 (M1): a Stop blocks the resume only before the power action
+		H.w.lock = { holder: "someone-else", pid: process.pid };
+		await H.pp.poll();
+		const before = H.disk(id).status;
+		const v = H.pp.stop(id, "owner (console)");
+		H.w.lock = undefined;
+		await H.pp.poll();
+		await sleep(200);
+		const d = H.disk(id);
+		check("stop: a resuming plan waiting for the lock (state before the power action) → the next poll ends it interrupted, not resumed",
+			before === "resuming" && v.status === "resuming" && d.status === "interrupted" && d.result?.error === "stopped by the owner before it resumed" && !existsSync(r1(H, id).log) && H.w.lock === undefined,
+			J({ before, v: v.status, s: d.status, r: d.result }));
+	});
+
+	// ---- fix round 1 ----
+	await guarded("t7f1 stop after power action", async () => {
+		const H = hostWorld("hm7f1-stop-late");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id, { stop: { at: new Date().toISOString(), by: "owner", pid: 12345 } });
+		writeState(H, id, "m-host_off.json");
+		await H.pp.poll();
+		const d = H.disk(id);
+		await waitFor(r1(H, id).exit); await H.pp.poll();
+		check("fix round 1 (M1): a Stop recorded before the Mac restarted does not block the resume once the cycle has passed its power action (host_off)",
+			d.status === "resuming" && d.resumes === 1 && H.disk(id).status === "done", J({ s: d.status, r: d.resumes, fin: H.disk(id).status }));
+	});
+
+	await guarded("t7f1 no run line", async () => {
+		const H = hostWorld("hm7f1-norun");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-guests_down.json");
+		const f = cycleStatePath(H.w.dir, id);
+		writeFileSync(f, readFileSync(f, "utf8").split("\n").filter((l) => !l.startsWith('{"run"')).join("\n")); chmodSync(f, 0o600);
+		await H.pp.poll();
+		await sleep(200);
+		const d = H.disk(id);
+		check("fix round 1 (M2): no run line in the state file → interrupted, never resumed (nothing proves the script dead)",
+			d.status === "interrupted" && !existsSync(r1(H, id).log) && /recorded itself/.test(d.result?.error ?? "") && H.w.lock === undefined, J({ s: d.status, r: d.result }));
+	});
+
+	await guarded("t7f1 resume window", async () => {
+		const H = hostWorld("hm7f1-window");
+		// a resume that runs for a while without writing its own run line (the window right after a resume starts)
+		writeFileSync(join(H.w.dir, "scripts", "host-maintenance.sh"), 'print -r -- "args $#  $*"\nif [[ $1 == resume ]]; then integer i=0; while (( i < 300 )); do sleep 0.1; i=i+1; done; fi\nprint -r -- "MAINT_OK poweroff"\n');
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json");
+		await H.pp.poll();
+		const up = await waitText(r1(H, id).log, /args/);
+		const wrapper = H.disk(id).job.pid as number;
+		const ps = String(spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", env: { LC_ALL: "C" } }).stdout ?? "");
+		const m = ps.split("\n").map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).find((x) => x && Number(x[2]) === wrapper && x[3].includes("host-maintenance.sh"));
+		const spid = m ? Number(m[1]) : 0;
+		process.kill(wrapper, "SIGKILL"); // the resumed job's wrapper dies; its script runs on and has written no run line yet
+		await sleep(200);
+		await H.pp.poll(); await H.pp.poll();
+		const d = H.disk(id), lk = structuredClone(H.w.lock);
+		if (spid) { try { process.kill(spid, "SIGKILL"); } catch { /* already gone */ } }
+		check("fix round 1 (M2): right after a resume starts (the state's run line is still the dead earlier run), a killed wrapper with a live script → no second resume; the lock names the script",
+			up && spid > 0 && d.status === "resuming" && d.resumes === 1 && !existsSync(r1(H, id, 2).log) && lk?.holder === holderOf(id) && lk?.pid === spid, J({ up, spid, s: d.status, r: d.resumes, lk }));
+	});
+
+	await guarded("t7f1 save before start", async () => {
+		const H = hostWorld("hm7f1-savefirst");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json");
+		chmodSync(plansDir(H), 0o500); // the plan record cannot be written
+		let threw = false;
+		try { await H.pp.poll(); } catch { threw = true; }
+		chmodSync(plansDir(H), 0o700);
+		await sleep(200);
+		const d1 = H.disk(id), lock1 = H.w.lock, noJob = !existsSync(r1(H, id).log);
+		await H.pp.poll();
+		const d2 = H.disk(id);
+		await waitFor(r1(H, id).exit); await H.pp.poll();
+		check("fix round 1 (I2): a resume whose attempt cannot be saved starts nothing and releases the lock; the next poll (save works) resumes once",
+			threw && noJob && d1.status === "executing" && !d1.resumes && lock1 === undefined && d2.status === "resuming" && d2.resumes === 1 && H.disk(id).status === "done",
+			J({ threw, noJob, d1: [d1.status, d1.resumes], lock1, d2: [d2.status, d2.resumes], fin: H.disk(id).status }));
+	});
+
+	await guarded("t7f1 concurrent polls", async () => {
+		const H = hostWorld("hm7f1-concurrent");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json");
+		await Promise.all([H.pp.poll(), H.pp.poll(), H.pp.poll()]);
+		const d = H.disk(id);
+		await waitFor(r1(H, id).exit); await H.pp.poll();
+		check("fix round 1 (M10): three concurrent poll() calls with a resumable plan start exactly one job",
+			d.resumes === 1 && existsSync(r1(H, id).log) && !existsSync(r1(H, id, 2).log) && H.disk(id).status === "done", J({ r: d.resumes, fin: H.disk(id).status }));
+	});
+
+	await guarded("t7f1 one cycle at a time", async () => {
+		const H = hostWorld("hm7f1-onecycle");
+		resumeStub(H);
+		const a = await propose(H);
+		orphan(H, a, {}, false);
+		writeState(H, a, "m-host_off.json");
+		const b = await propose(H, "reboot");
+		await H.pp.approve(b, H.signFor(b));
+		H.w.lock = { holder: "someone-else", pid: process.pid };
+		await H.pp.poll(); // a waits in resuming
+		H.w.lock = undefined; // the lock frees before a's next poll
+		const got = await status(() => H.pp.execute(b));
+		const db = H.disk(b);
+		check("fix round 1 (M4): a host_maintenance plan cannot start while another host plan is resuming (423, stays approved, no job)",
+			H.disk(a).status === "resuming" && got === "423" && db.status === "approved" && !db.job, J({ a: H.disk(a).status, got, b: db.status }));
+	});
+
+	await guarded("t7f1 second stop", async () => {
+		const H = hostWorld("hm7f1-stop2");
+		termStub(H);
+		const id = await runCycle(H);
+		await waitText(join(plansDir(H), `${id}.log`), /started/);
+		const v1 = H.pp.stop(id, "owner (console)");
+		const v2 = H.pp.stop(id, "owner (CLI)");
+		const sent = H.w.notes.filter((n: string) => n.includes(id) && n.includes("SIGUSR1")).length;
+		await waitFor(mark(H, id), 5000);
+		await waitText(join(plansDir(H), `${id}.exit`), /^7\s*$/, 5000);
+		await H.pp.poll();
+		check("fix round 1 (M10): a second stop() records nothing new and does not signal again",
+			typeof v1.stop?.pid === "number" && v2.stop?.pid === v1.stop?.pid && v2.stop?.by === "owner (console)" && sent === 1, J({ v1: v1.stop, v2: v2.stop, sent }));
+	});
+
+	// ---- fix round 2 ----
+	await guarded("t7f2 lock taken over", async () => {
+		const H = hostWorld("hm7f2-takeover");
+		resumeStub(H);
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json", { pid: process.pid, start: lstart(process.pid) }); // the script lives
+		H.w.lock = { holder: "someone-else", pid: process.pid }; // took the stale record over before the poll
+		await H.pp.poll(); await H.pp.poll();
+		const lk1 = structuredClone(H.w.lock);
+		const unprot = H.w.notes.filter((n: string) => n.includes(id) && n.includes("could NOT be moved")).length;
+		const okBefore = H.w.notes.filter((n: string) => n.includes(id) && n.includes("the lock now names the script")).length;
+		H.w.lock = undefined; // the other holder finished
+		await H.pp.poll();
+		const lk2 = structuredClone(H.w.lock);
+		const okAfter = H.w.notes.filter((n: string) => n.includes(id) && n.includes("the lock now names the script")).length;
+		check("fix round 2 (I-A): a lock record taken over before the poll → 'unprotected' noted once, no success note; once free the lock is re-taken and names the script",
+			lk1?.holder === "someone-else" && unprot === 1 && okBefore === 0 && lk2?.holder === holderOf(id) && lk2?.pid === process.pid && okAfter === 1 && H.disk(id).status === "executing",
+			J({ lk1, unprot, okBefore, lk2, okAfter }));
+	});
+
+	await guarded("t7f2 stop survives resume", async () => {
+		const H = hostWorld("hm7f2-stop-resume");
+		// the resumed script records its own run line, counts every SIGUSR1 and runs ~3 s
+		writeFileSync(join(H.w.dir, "scripts", "host-maintenance.sh"), [
+			'cnt=${0:A:h}/usr1-$2.count; f=${0:A:h}/../maintenance/$2.json',
+			'if [[ $1 == resume ]]; then',
+			"  trap 'print -r -- usr1 >> $cnt' USR1",
+			"  s=$(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$ | /usr/bin/sed 's/^ *//;s/ *$//')",
+			'  print -r -- "{\\"run\\":{\\"pid\\":$$,\\"start\\":\\"$s\\"},\\"at\\":\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\"}" >> $f',
+			'  integer i=0; while (( i < 30 )); do sleep 0.1; i=i+1; done',
+			'fi', 'print -r -- "MAINT_OK poweroff"', ''].join("\n"));
+		const id = await propose(H);
+		orphan(H, id, { stop: { at: "2026-12-11T10:00:00.000Z", by: "owner (console)", pid: 12345 } });
+		writeState(H, id, "m-host_off.json");
+		await H.pp.poll();
+		const d1 = H.disk(id);
+		let sentTo: number | undefined;
+		for (let i = 0; i < 40 && sentTo === undefined; i++) { await sleep(100); await H.pp.poll(); sentTo = H.disk(id).stop?.pid; }
+		const rs = readCycleState(H.w.dir, id);
+		await waitFor(r1(H, id).exit, 8000);
+		await H.pp.poll();
+		const cntFile = join(H.w.dir, "scripts", `usr1-${id}.count`);
+		const n = existsSync(cntFile) ? readFileSync(cntFile, "utf8").trim().split("\n").length : 0;
+		check("fix round 2 (I-B): a Stop recorded before the Mac restarted survives a resume past the power action: stop.pid cleared at resume (request kept), then exactly one SIGUSR1 to the NEW script, after its run line appears",
+			d1.status === "resuming" && d1.stop?.pid === undefined && d1.stop?.by === "owner (console)" && rs.ok && sentTo === rs.st.run?.pid && n === 1,
+			J({ d1: [d1.status, d1.stop], sentTo, run: rs.ok ? rs.st.run : null, n }));
+	});
+
+	await guarded("t7f2 exit 143", async () => {
+		const H = hostWorld("hm7f2-143");
+		resumeStub(H);
+		const out: string[] = [];
+		for (const fx of ["m-host_off.json", "m-failed.json"]) {
+			const id = await propose(H);
+			orphan(H, id, {}, false);
+			writeFileSync(join(plansDir(H), `${id}.exit`), "143\n"); // the wrapper lived to write the code of a TERMed script
+			writeState(H, id, fx);
+			await H.pp.poll();
+			await waitFor(r1(H, id).exit, fx === "m-failed.json" ? 300 : 10_000);
+			await H.pp.poll();
+			out.push(`${fx}:${H.disk(id).status}:${H.disk(id).resumes ?? 0}`);
+			H.w.lock = undefined;
+		}
+		check("fix round 2 (M-C): exit 143 with no final state line → resumed (not failed); exit 143 after a final line → failed",
+			out.join(" ") === "m-host_off.json:done:1 m-failed.json:failed:0", out.join(" "));
+	});
+
+	await guarded("t7f2 missing state, live script", async () => {
+		const H = hostWorld("hm7f2-missing-live");
+		writeFileSync(join(H.w.dir, "scripts", "host-maintenance.sh"), 'integer i=0; while (( i < 50 )); do sleep 0.1; i=i+1; done\n');
+		const id = await propose(H);
+		orphan(H, id);
+		// a decoy naming the script and the id with other tokens (a shell line), and the real script with exact tokens
+		const decoy = spawn("/bin/zsh", ["-c", "sleep 5", "host-maintenance.sh", "resume", id], { stdio: "ignore" });
+		await H.pp.poll();
+		const onlyDecoy = H.disk(id).status;
+		const id2 = await propose(H);
+		orphan(H, id2);
+		const real = spawn("/bin/zsh", [join(H.w.dir, "scripts", "host-maintenance.sh"), "resume", id2], { stdio: "ignore" });
+		await sleep(300);
+		await H.pp.poll();
+		const d2 = H.disk(id2), lk = structuredClone(H.w.lock);
+		try { decoy.kill("SIGKILL"); } catch {} try { real.kill("SIGKILL"); } catch {}
+		check("fix round 2 (M-D, M-E): no state file and only a decoy process (same words, other tokens) → interrupted; no state file but the plan's script running (exact tokens) → kept, lock pointed at it",
+			onlyDecoy === "interrupted" && d2.status === "executing" && lk?.holder === holderOf(id2) && lk?.pid === real.pid, J({ onlyDecoy, d2: d2.status, lk, real: real.pid }));
+	});
+
+	// ---- the auto-proposed "start guests" card ----
+	const cards = (x: any) => readdirSync(plansDir(x)).filter((f) => /^p-.*\.json$/.test(f)).map((f) => x.disk(f.slice(0, -5))).filter((p: any) => p.verb === "host_guests_up");
+	const ended = (x: any, id: string, planStatus: string) => x.edit(id, (j: any) => {
+		const now = new Date().toISOString();
+		j.status = planStatus; j.job = { pid: deadPid(), started: now, finished: now, exit: planStatus === "failed" ? 1 : undefined, log: join(plansDir(x), `${id}.log`), exitFile: join(plansDir(x), `${id}.exit`) };
+	});
+
+	await guarded("t7 auto-proposal", async () => {
+		const H = hostWorld("hm7-auto");
+		const id = await propose(H);
+		ended(H, id, "failed");
+		writeState(H, id, "m-held_unhealthy.json");
+		H.hs.hw = { ...H.hs.hw, host_reachable: false };
+		await H.pp.poll();
+		const whileDown = cards(H).length;
+		H.hs.hw = { ...H.hs.hw, host_reachable: true };
+		await H.pp.poll();
+		const one = cards(H);
+		await H.pp.poll();
+		const stillOne = cards(H).length;
+		const c1 = H.disk(id);
+		// the card expires unapproved (and 24 h have passed since it was made): a second one, suffix -2
+		H.edit(one[0].id, (j: any) => { j.expires = new Date(Date.now() - 1000).toISOString(); });
+		H.edit(id, (j: any) => { j.guests_up_at = new Date(Date.now() - 25 * 3600_000).toISOString(); });
+		await H.pp.poll();
+		const two = cards(H), c2 = H.disk(id);
+		const second = two.find((p: any) => p.id !== one[0]?.id);
+		check("auto-proposal: a failed host_maintenance with held_unhealthy → one pending host_guests_up with key console-guests-up-<id>; a second poll adds none; while host_reachable is false none is made, and one is made after; when the card expires, a second one (suffix -2) is made",
+			whileDown === 0 && one.length === 1 && one[0].status === "pending" && one[0].key === `console-guests-up-${id}` && J(one[0].args) === J({ plan: id })
+			&& stillOne === 1 && c1.guests_up_plan === one[0].id && typeof c1.guests_up_at === "string"
+			&& two.length === 2 && second?.key === `console-guests-up-${id}-2` && second?.status === "pending" && c2.guests_up_plan === second?.id,
+			J({ whileDown, one: one.map((p: any) => [p.key, p.status]), stillOne, two: two.map((p: any) => [p.key, p.status]), c2: [c2.guests_up_plan, c2.guests_up_at] }));
+	});
+
+	await guarded("t7 auto-proposal scope", async () => {
+		const H = hostWorld("hm7-auto-scope");
+		const out: Record<string, number> = {};
+		// a back-out that restarted the guests (final failed line, guests_held false): no card
+		const backout = await propose(H); ended(H, backout, "failed");
+		writeState(H, backout, "m-guests_down.json", undefined, [J({ step: "failed", at: stamp(), guests_held: false })]);
+		// a cycle that ended done: no card
+		const done = await propose(H); ended(H, done, "done"); writeState(H, done, "m-done.json");
+		// a firmware cycle held down: never auto-proposed
+		planFile(H, "p-hm7autofw001", "host_firmware", "failed", { job: { pid: deadPid(), started: stamp(), finished: new Date().toISOString(), log: "x", exitFile: "y" } });
+		writeState(H, "p-hm7autofw001", "f-host_back.json", undefined, [J({ step: "failed", at: stamp(), guests_held: true })]);
+		// finished 8 days ago: no card
+		const old = await propose(H); ended(H, old, "failed"); writeState(H, old, "m-held_unhealthy.json");
+		H.edit(old, (j: any) => { j.job.finished = new Date(Date.now() - 8 * 86400_000).toISOString(); });
+		// an interrupted plan (the broker gave up: no final line) that reached guests_down: a card (Task 5's M6)
+		const intr = await propose(H); ended(H, intr, "interrupted"); writeState(H, intr, "m-host_off.json");
+		await H.pp.poll(); await H.pp.poll();
+		for (const p of cards(H)) { const k = String((p.args as any).plan); out[k] = (out[k] ?? 0) + 1; }
+		check("auto-proposal: none for a back-out that restarted the guests, a done cycle, a firmware cycle or one finished over 7 days ago; one for an interrupted cycle with no final line that reached guests_down",
+			J(out) === J({ [intr]: 1 }), J({ out, intr }));
+	});
 }

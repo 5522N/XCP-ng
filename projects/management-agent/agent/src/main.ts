@@ -905,7 +905,7 @@ createServer(guarded(async (req, res) => {
 			if (!bearer) { status = 401; return send(res, 401, { error: "bearer token required" }); }
 			return await mcp.handle(req, res);
 		}
-		if (await ui.handleAuthed(req, res, url)) return;
+		if (await ui.handleAuthed(req, res, url, !!bearer)) return;
 		let m: RegExpMatchArray | null;
 		if (req.method === "GET" && url.pathname === "/api/status") {
 			// busy (Wave 1.4): a submission is queued or placed in ANY conversation (owner messages, triage), from the

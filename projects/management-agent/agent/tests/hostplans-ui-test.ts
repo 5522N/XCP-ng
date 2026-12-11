@@ -29,9 +29,9 @@ const fakeReq = (method: string) => { const r: any = new EventEmitter(); Object.
 const fakeRes = () => { const r: any = { status: 0, body: "", headersSent: false, writeHead(s: number) { r.status = s; r.headersSent = true; return r; }, write(c: any) { r.body += String(c); return true; }, end(c?: any) { if (c !== undefined) r.body += String(c); return r; } }; return r; };
 const harness = { snapshot: async () => ({ byId: {}, items: [], status: {} }), commit: async () => {}, signal: async () => ({ kind: "delivered" }) };
 const ui = createUi({ harness, context: {}, broker: { url: "http://broker.invalid", token: "t".repeat(40) }, log: () => {}, conversationByName: async () => undefined, simplify: (e: any) => e, textOf: () => "" } as any);
-const send = async (method: string, path: string) => {
+const send = async (method: string, path: string, viaBearer = false) => {
 	const req = fakeReq(method), res = fakeRes();
-	const done = ui.handleAuthed(req, res, new URL(`http://agent${path}`));
+	const done = ui.handleAuthed(req, res, new URL(`http://agent${path}`), viaBearer);
 	if (method === "POST") { req.emit("data", "{}"); }
 	req.emit("end");
 	const handled = await done;
@@ -56,14 +56,27 @@ const plan = (id: string, verb: string, status: string, age: number, extra: any 
 	calls.length = 0;
 	const bad = await send("POST", "/api/plans/p-abc/stop");
 	check("a stop for a malformed plan id is not routed to the broker", calls.length === 0 && bad.status !== 200, JSON.stringify(bad));
+	// Task 7 (task 9 review M1): a caller with the bearer token (the CLI) is recorded as such, not as the console.
+	replies = { [`plans/${ID}/stop`]: { status: 200, body: { id: ID, status: "executing" } } };
+	calls.length = 0;
+	const cli = await send("POST", `/api/plans/${ID}/stop`, true);
+	check("task 7: a bearer caller's stop is forwarded with by 'owner (CLI)'", cli.status === 200 && JSON.stringify(calls[0]?.body) === JSON.stringify({ by: "owner (CLI)" }), JSON.stringify(calls));
 }
 
 // 2. The job route: lines clamped to 1..40 (default 15), output passed on as data.
 {
-	replies = { [`plans/${ID}/job?lines=15`]: { status: 200, body: { output: "a" } }, [`plans/${ID}/job?lines=40`]: { status: 200, body: { output: "b" } }, [`plans/${ID}/job?lines=1`]: { status: 200, body: { output: "c" } } };
+	replies = { [`plans/${ID}/job?lines=15`]: { status: 200, body: { verb: "host_maintenance", output: "a" } }, [`plans/${ID}/job?lines=40`]: { status: 200, body: { verb: "host_maintenance", output: "b" } }, [`plans/${ID}/job?lines=1`]: { status: 200, body: { verb: "host_maintenance", output: "c" } } };
 	const got: string[] = [];
 	for (const q of ["", "?lines=9999", "?lines=0", "?lines=-5", "?lines=abc", "?lines=40"]) { calls.length = 0; const r = await send("GET", `/api/plans/${ID}/job${q}`); got.push(`${r.status}:${calls[0]?.path.split("=")[1]}`); }
 	check("the job route clamps lines to 1..40 (default 15)", got.join(" ") === "200:15 200:40 200:1 200:1 200:15 200:40", got.join(" "));
+	// Task 7 (task 9 review M2): only host plans' lines; another verb, or a reply naming no verb, is 404 and its output is not passed on.
+	const other: string[] = [];
+	for (const body of [{ verb: "vm_exec", output: "guest text" }, { output: "no verb" }, { verb: "host_firmware", output: "fw" }, { verb: "host_guests_up", output: "gu" }]) {
+		replies = { [`plans/${ID}/job?lines=15`]: { status: 200, body } };
+		const r = await send("GET", `/api/plans/${ID}/job`);
+		other.push(`${r.status}:${r.json?.output ?? "-"}`);
+	}
+	check("task 7: the job route answers 404 unless the broker names a host verb", other.join(" ") === "404:- 404:- 200:fw 200:gu", other.join(" "));
 }
 
 // 3. `running` lists executing and resuming host plans beyond the 10 recent, whatever their age; `recent` keeps its 10.

@@ -1183,7 +1183,8 @@ const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) =>
 const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stateDir, scripts, env: ENV, vmByName, vms, xoPost,
 	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, undefined, undefined, undefined, undefined, opts),
 	lockRelease: (h: string) => lockRelease(h),
-	lockSetPid: (h: string, p: number) => { lockSetPid(h, p); }, verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
+	// Task 7 fix round 2 (I-A): the result is passed on: true only when OUR record was re-pointed (plans.ts relies on it).
+	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
 	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
 	// F05: cut-then-scrub for job-log lines and other long lower-trust text (for plans.ts's call sites; its package wires them).
 	scrubCut: (t: string, keep: number, side: "head" | "tail") => scrubCut(t, keep, side),
@@ -1787,6 +1788,10 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	// pending_only (H19): deny only while pending; an approved plan is left approved. Strictly the JSON value true.
 	[new RegExp(`^/v1/plans/${PLAN}/deny$`), (b, m) => P().deny(m[1], b?.reason, { pendingOnly: b?.pending_only === true })],
 	[new RegExp(`^/v1/plans/${PLAN}/execute$`), (_b, m) => P().execute(m[1])],
+	// Roadmap 2.1 (Task 7): the owner's Stop of a running host_maintenance cycle (no passkey: it only ends a cycle at its next
+	// safe point). Reached through the agent's console route and `cli.ts stop`; never an MCP or model tool. 409 for any other
+	// verb or a plan that is not running. `by` (who pressed it) is cut to one line of 60 characters.
+	[new RegExp(`^/v1/plans/${PLAN}/stop$`), (b, m) => P().stop(m[1], b?.by)],
 	// Phase 10 stage 3: the owner revokes a delegated window at once (no passkey: closing is always safe, like a denial).
 	[/^\/v1\/delegations\/(w-[a-z0-9]{6,30})\/revoke$/, async (b, m) => {
 		const w = W().end(m[1], typeof b?.reason === "string" && b.reason.trim() ? b.reason : "revoked by the owner");
@@ -2815,7 +2820,7 @@ async function selftest(): Promise<number> {
 			guardFinding: (u: string) => (u === "u-lab1" ? fakeFinding : undefined),
 			xoAddr: "192.0.2.8", backupRunning: async () => { if (fakeBackup === "throw") throw new Error("XO unreachable"); return fakeBackup; },
 			lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, pld, ppl, undefined, undefined, opts), lockRelease: (h: string) => lockRelease(h, pld),
-			lockSetPid: (h: string, pid: number) => { lockSetPid(h, pid, pld); },
+			lockSetPid: (h: string, pid: number) => lockSetPid(h, pid, pld),
 			verifyApproval: (a: any, purpose: string) => scratch.verifyAssertion(a, purpose), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose) });
 		const tryP = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e}`; } };
 		const signFor = (id: string) => assertion({ challenge: (pp.approveOptions(id) as any).publicKey.challenge });
@@ -3302,6 +3307,9 @@ async function selftest(): Promise<number> {
 		await plansSelftest(check);
 		// Roadmap 2.1: host maintenance cycles (maintenance-selftest.ts: state-file reader, resume decision, gates, card texts).
 		await maintenanceSelftest(check);
+		// Task 7: the owner's Stop (console and CLI through the agent; never MCP) is a POST route of its own.
+		check("route: the broker's POST route table matches /v1/plans/p-…/stop",
+			POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abcdefghij12/stop")) && !POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abc/stop")));
 		mkdirSync(ppl);
 		check("lock: acquire refused when patch.lock appears (set-then-check)", !lockAcquire("x", "y", pld, ppl).ok && !existsSync(pld));
 		rmSync(pd, { recursive: true, force: true });
