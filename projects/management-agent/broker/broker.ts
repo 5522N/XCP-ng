@@ -1204,7 +1204,9 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	hardwareStatus: () => {
 		if (!hardware) return null;
 		const s: any = hardware.status(), o = hardware.openEpisodes();
-		return { running: !!s.running, enabled: !!s.enabled, last_complete_tick: s.last_complete_tick ?? null, findings: Array.isArray(s.findings) ? s.findings : [], a1_open: o.a1_open, a2_open: o.a2_open };
+		// Roadmap 2.1: host_reachable passed through untouched (true, false or null: the host_maintenance gates refuse unless true).
+		return { running: !!s.running, enabled: !!s.enabled, last_complete_tick: s.last_complete_tick ?? null, findings: Array.isArray(s.findings) ? s.findings : [], a1_open: o.a1_open, a2_open: o.a2_open,
+			host_reachable: hardware.hostReachable().reachable };
 	},
 	backups: async () => (await backups()) as any,
 	// W0.6 (snapshot_delete): the snapshot list read fresh (the cached copy is dropped first, so the check inside the lock and

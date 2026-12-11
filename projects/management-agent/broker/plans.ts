@@ -28,6 +28,7 @@ import { parseGuestOpMeta, type Activity, type ActivityRecord } from "./activity
 import { FW_KEY_RE, type FwEntry } from "./firmwarecatalogue.ts";
 import { fwLess, type FwComponentName } from "./firmware.ts";
 import { pushText } from "./hardware.ts";
+import { cleanReason, guestsUpRefusal, guestsUpSummary, MAINT_PUSH_MAX, MAINT_PUSH_TITLE, maintenanceRefusal, maintenanceSummary, readCycleState, type CycleState, type MaintHw } from "./maintenance.ts";
 
 export type PlanStatus = "pending" | "approved" | "denied" | "expired" | "executing" | "done" | "failed" | "interrupted";
 export type Plan = {
@@ -42,7 +43,8 @@ export type Plan = {
 	// asked_by (phase 10 stage 4): the conversation that proposed the plan (the caller's as_owner), for the activity log.
 	asked_by?: string;
 	result?: unknown; job?: { pid: number; pidStart?: string; started: string; finished?: string; exit?: number; log: string; exitFile: string };
-	/** R8 (host_firmware only): how far the job log has been read for PUSH lines (bytes) and how many pushes were sent. */
+	/** R8 (the verbs pushSpec() names: host_firmware, host_maintenance, host_guests_up): how far the job log has been read
+	 *  for PUSH lines (bytes) and how many pushes were sent. */
 	pushes?: { offset: number; sent: number };
 	/** W0.3: planDigest() of the plan at the moment it was approved (by any route: passkey, policy, window, autopilot).
 	 *  execute() refuses a plan whose content no longer has this digest, and one approved before the field existed. Plan
@@ -135,8 +137,11 @@ type Deps = {
 	 *  "<verb> <status>" only (never the summary: it can hold VM names and guest text). Without it nothing is marked. */
 	mark?: (label: string) => void;
 };
-/** What host_firmware needs from the hardware monitor (broker.ts builds it from hardware.ts status() and openEpisodes()). */
-export type HwGate = { running: boolean; enabled: boolean; last_complete_tick: string | null; findings: { key: string; level: string; text?: string }[]; a1_open: boolean; a2_open: boolean };
+/** What host_firmware needs from the hardware monitor (broker.ts builds it from hardware.ts status() and openEpisodes()).
+ *  host_reachable (roadmap 2.1, ruling 14): hardware.ts hostReachable(): true only when the last tick's probes are fresh,
+ *  the power is On and dom0 or XAPI answered; false when fresh and not; null when there is no fresh reading. Only the
+ *  host_maintenance and host_guests_up gates read it (they refuse unless it is true); firmwareGate does not. */
+export type HwGate = { running: boolean; enabled: boolean; last_complete_tick: string | null; findings: { key: string; level: string; text?: string }[]; a1_open: boolean; a2_open: boolean; host_reachable: boolean | null };
 /** Phase 13: a host-reboot firmware update needs a successful VM backup this recent (owner's design, 26 h: a nightly job plus slack). */
 export const FW_BACKUP_MAX_AGE_MS = 26 * 3600_000;
 /** Phase 13: the hardware monitor's readings count as "latest" for a host reboot only when its last complete tick is this recent
@@ -149,6 +154,15 @@ export const FW_HOST_REBOOT_TEXT = "host reboot: every running guest is shut dow
  *  job (a runaway loop must not flood the owner's phone), at most FW_PUSH_READ bytes of new log read per pass. */
 export const FW_PUSH_MAX = 10, FW_PUSH_READ = 1024 * 1024, FW_PUSH_TITLE = "Firmware update";
 const FW_PUSH_RE = /^PUSH(!?) (.+)$/;
+/** Which plans' job logs are read for PUSH lines, with the push title and the cap per plan (ruling 13): host_firmware as in
+ *  phase 13 (FW_PUSH_TITLE, FW_PUSH_MAX); host_maintenance and host_guests_up as maintenance (MAINT_PUSH_TITLE,
+ *  MAINT_PUSH_MAX: a multi-day power-off sends reminders). Every other verb: null, its log is never read for pushes (a
+ *  guest's output could otherwise reach the owner's phone). */
+export function pushSpec(verb: string): { title: string; max: number } | null {
+	if (verb === "host_firmware") return { title: FW_PUSH_TITLE, max: FW_PUSH_MAX };
+	if (verb === "host_maintenance" || verb === "host_guests_up") return { title: MAINT_PUSH_TITLE, max: MAINT_PUSH_MAX };
+	return null;
+}
 /** Why the latest VM backup does not allow a host reboot, or null when it does: the newest run of any job of kind "vm"
  *  (XO's backup log, newest first in /v1/backups but sorted again here) must be exactly "success" and have started within
  *  FW_BACKUP_MAX_AGE_MS. A run still pending or running is not a success (a reboot would cut it off). Pure, for the self-test. */
@@ -185,6 +199,8 @@ export const QUOTA = { total: { vcpus: 16, memory_gib: 64, disk_gib: 600 }, owne
 // (its guest agent's strings, its command output) must not be able to steer a model into wiping or growing another
 // owner's sandboxes without a person deciding. create() checks `resolved.by === resolved.owner`.
 const POLICY_APPROVED = new Set(["sandbox_create", "sandbox_reset"]);
+/** Host-wide owner verbs whose unapproved card always lives 24 h (create()), whatever ttl_s asks. */
+const OWNER_DAY_VERBS = new Set(["host_firmware", "host_maintenance", "host_guests_up"]);
 // F16: the most an administrator's cross-owner sandbox_exec plan may carry (the command and its working directory are
 // shown to the owner in full before Touch ID; the agent runs exactly these, once).
 // B2 (review of 2026-12-02): EXEC_COMMAND_MAX is also what the approval card shows: the whole command, never a cut one.
@@ -482,6 +498,54 @@ export function createPlans(d: Deps) {
 		} catch (x) { return no(`could not check: ${clip(x)}`); }
 	}
 
+	/** Roadmap 2.1: the hardware monitor's flags as the maintenance gates read them, passed through UNTOUCHED: maintenance.ts
+	 *  refuses anything but explicit booleans for A1/A2 and an explicit true for host_reachable, so no default is filled in
+	 *  here. null when the monitor does not run in this broker (also a refusal). */
+	const maintHw = (): MaintHw | null => {
+		const hw = d.hardwareStatus ? d.hardwareStatus() : null;
+		if (!hw || typeof hw !== "object") return null;
+		return { a1_open: hw.a1_open, a2_open: hw.a2_open, host_reachable: hw.host_reachable };
+	};
+	/** Why the ops lock is held now, or null; a broker without the reader counts as held (fail closed). */
+	const lockHeldNow = (): string | null => (d.lockHeld ? d.lockHeld() : "its state is not available in this broker");
+	/** Roadmap 2.1: host_maintenance's gate (maintenance.ts maintenanceRefusal: lock, patch run through the lock text, A1, A2,
+	 *  host reachable, paused or suspended VMs, the XO VM identified and listed), the SAME at proposal (inLock false) and again
+	 *  inside the plan's own lock (inLock true: only the lock refusal is skipped). Reads XO's VM list; a read that fails is a
+	 *  refusal. Returns the running guests by name, sorted, the XO VM included (the job shuts it down last, from dom0).
+	 *  Deliberately NOT firmwareGate's host-reboot rules (alert findings, 26 h backup): ruling 14. Never throws. */
+	async function maintGate(inLock: boolean): Promise<{ ok: true; guests: string[] } | { ok: false; why: string }> {
+		const no = (why: string) => ({ ok: false as const, why });
+		try {
+			const lockHeld = inLock ? null : lockHeldNow();
+			const hw = maintHw();
+			let all: any[];
+			try { all = await d.vms(); } catch (x) { return no(`XO's VM list could not be read: ${clip(x)}`); }
+			if (!Array.isArray(all)) return no("XO's VM list is not a list");
+			const why = maintenanceRefusal({ lockHeld, hw, vms: all, xoUuid: String(d.xoUuid ?? "") }, inLock);
+			if (why) return no(clip(why));
+			return { ok: true, guests: all.filter((v) => v && v.power_state === "Running" && typeof v.name === "string").map((v) => String(v.name)).sort() };
+		} catch (x) { return no(`could not check: ${clip(x)}`); }
+	}
+	/** Roadmap 2.1: host_guests_up's gate for the cycle plan `cyc` (ruling 11: NOT maintenanceRefusal; XO's list is not read,
+	 *  since XO may be the VM that is down): the cycle plan exists and is a host cycle (host_maintenance or host_firmware), its
+	 *  state file is readable and of the matching job, then maintenance.ts guestsUpRefusal (lock unless inLock, A1, A2, host
+	 *  reachable, the cycle's plan ended and its state is not done). Returns the state and its guests by name in RECORDED
+	 *  order (the job starts them in its own order from the same file). Never throws. */
+	function guestsUpCheck(cyc: string, inLock: boolean): { ok: true; st: CycleState; guests: string[] } | { ok: false; status: number; why: string } {
+		try {
+			let cp: Plan;
+			try { cp = load(cyc); } catch (x: any) { return { ok: false, status: typeof x?.status === "number" ? x.status : 404, why: clip(x) }; }
+			if (cp.verb !== "host_maintenance" && cp.verb !== "host_firmware") return { ok: false, status: 409, why: `plan ${cyc} is not a host maintenance or firmware cycle` };
+			const r = readCycleState(d.stateDir, cyc);
+			if (!r.ok) return { ok: false, status: 409, why: `the cycle's state file is ${r.why}${r.detail ? ` (${clip(r.detail)})` : ""}: nothing proves which guests it took down` };
+			const st = r.st, job = cp.verb === "host_maintenance" ? "maintenance" : "firmware";
+			if (st.job !== job) return { ok: false, status: 409, why: `the cycle's state file is a ${st.job} cycle, its plan a ${cp.verb}` };
+			const why = guestsUpRefusal({ lockHeld: inLock ? null : lockHeldNow(), hw: maintHw() }, st, cp.status, inLock);
+			if (why) return { ok: false, status: 409, why: clip(why) };
+			return { ok: true, st, guests: st.guests.map((g) => g.name) };
+		} catch (x) { return { ok: false, status: 409, why: `could not check: ${clip(x)}` }; }
+	}
+
 	/** W0.6: is snapshot `sid` one that may be deleted for the VM `vmUuid`? The SAME function at proposal and again inside
 	 *  the operation lock just before the DELETE (then with the name that was approved: a snapshot renamed meanwhile is
 	 *  refused). Reads XO's snapshots fresh; a read that fails throws (the caller refuses: fail closed). The name is XO data
@@ -651,6 +715,32 @@ export function createPlans(d: Deps) {
 				const label = e.component === "ilo4" ? "iLO 4" : e.component === "h240" ? "Smart Array H240 controller" : "system ROM";
 				return { resolved: { key, component: e.component, from: g.from, to: e.version, method: e.method, reboot: e.reboot, sha256: e.package.sha256, file: e.package.file, guests: g.guests },
 					summary: `FIRMWARE UPDATE of the host's ${label}: ${g.from} → ${e.version} (catalogue ${key}: ${e.package.file}, SHA-256 ${e.package.sha256}; method ${e.method}). Approval starts it at once. ${host ? `${FW_HOST_REBOOT_TEXT}. Guests that go down: ${g.guests.join(", ") || "none"}` : "No host reboot: the iLO restarts itself (the console and the hardware monitor lose it for a few minutes)"}` };
+			}
+			case "host_maintenance": {
+				// Roadmap 2.1: a whole host maintenance cycle (scripts/host-maintenance.sh): every running guest down, the host
+				// reboots or powers off, everything back. Args exactly { mode, reason }; mode compared strictly (a list holding
+				// "reboot" must not pass as one); reason cleaned by maintenance.ts cleanReason (control characters to spaces,
+				// 3..200 characters, else refused). Always the owner's Touch ID (not in POLICY_APPROVED, no window rule, refused
+				// at execute otherwise); the card lives 24 h (create()); the gate is checked again inside the lock.
+				const extra = a && typeof a === "object" && !Array.isArray(a) ? Object.keys(a).filter((k) => k !== "mode" && k !== "reason") : ["(not an object)"];
+				const mode = a?.mode;
+				if (extra.length || (mode !== "reboot" && mode !== "poweroff")) throw bad("host_maintenance takes { mode, reason } only: mode \"reboot\" or \"poweroff\"");
+				const reason = cleanReason(a.reason);
+				if (reason === null) throw bad("host_maintenance: reason is required, 3 to 200 characters (why the host goes down)");
+				const g = await maintGate(false);
+				if (!g.ok) throw new d.VerbError(409, `host_maintenance refused: ${g.why}`);
+				return { resolved: { mode, reason, guests: g.guests }, summary: maintenanceSummary(mode, reason, g.guests) };
+			}
+			case "host_guests_up": {
+				// Roadmap 2.1: start the recorded guests of one ended, unfinished cycle (a health hold, a Stop while the host was
+				// off, a failure after the guests went down). Args exactly { plan: <cycle plan id> }; the guests come from that
+				// cycle's state file, never from the caller. Always the owner's Touch ID, card 24 h, checked again in the lock.
+				const extra = a && typeof a === "object" && !Array.isArray(a) ? Object.keys(a).filter((k) => k !== "plan") : ["(not an object)"];
+				const cyc = a?.plan;
+				if (extra.length || typeof cyc !== "string" || !/^p-[a-z0-9]{10,40}$/.test(cyc)) throw bad("host_guests_up takes { plan } only: the id of the host_maintenance (or host_firmware) plan whose guests are down");
+				const c = guestsUpCheck(cyc, false);
+				if (!c.ok) throw new d.VerbError(c.status, `host_guests_up refused: ${c.why}`);
+				return { resolved: { plan: cyc, job: c.st.job, mode: c.st.mode, guests: c.guests }, summary: guestsUpSummary(cyc, c.st) };
 			}
 			case "sandbox_create": {
 				const distro = String(a?.distro ?? "");
@@ -826,6 +916,7 @@ export function createPlans(d: Deps) {
 	const PENDING_WORDS: Record<string, string> = {
 		vm_contain: "contain a VM", vm_release: "release a VM", vm_start: "start a VM", vm_clean_shutdown: "shut down a VM", vm_clean_reboot: "reboot a VM",
 		snapshot_create: "snapshot a VM", snapshot_delete: "delete a snapshot", patch_vm: "patch a VM", vm_build: "build a VM", vm_build_iso: "build a VM from an ISO", host_firmware: "flash the host firmware",
+		host_maintenance: "maintain the host (all guests go down)", host_guests_up: "start the guests after maintenance",
 		sandbox_create: "create a sandbox", sandbox_reset: "reset a sandbox", sandbox_destroy: "destroy a sandbox", sandbox_exec: "run a command in a sandbox",
 		vm_setup: "set up a VM", vm_exec: "run a command in a VM", vm_delegate: "open a window on a VM",
 	};
@@ -846,8 +937,9 @@ export function createPlans(d: Deps) {
 		const same = all().find((p) => p.key === key && !isInternal(p));
 		if (same) return same; // the same tool call asking again (replay, wake) gets the same plan
 		const { resolved, summary } = await resolve(String(body?.verb ?? ""), body?.args ?? {}, body?.as_owner);
-		// host_firmware (phase 13, owner's decision): an unapproved card expires after 24 h, whatever ttl_s asks.
-		const ttl = String(body?.verb) === "host_firmware" ? 86400 : Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
+		// host_firmware (phase 13, owner's decision), host_maintenance and host_guests_up (roadmap 2.1): an unapproved card
+		// expires after 24 h, whatever ttl_s asks.
+		const ttl = OWNER_DAY_VERBS.has(String(body?.verb)) ? 86400 : Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb: String(body.verb), args: body.args ?? {},
 			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
 		if (typeof body?.as_owner === "string" && OWNER_RE.test(body.as_owner)) p.asked_by = body.as_owner;
@@ -1041,6 +1133,78 @@ export function createPlans(d: Deps) {
 		return p;
 	}
 
+	/** Roadmap 2.1: run an approved host_maintenance or host_guests_up plan, shaped like executeFirmware. Only an explicit
+	 *  passkey approval runs (anything else: denied, 409, nothing taken). The ops lock is taken FIRST with kind "maintenance"
+	 *  (the hardware monitor refuses to act and does not count the host's silence) naming the approved guests (the guard's
+	 *  busy list); 423 leaves the plan approved. Inside the lock the gate runs again (maintGate / guestsUpCheck with inLock),
+	 *  plus: for host_maintenance no guest runs now that is not on the approved list; for host_guests_up the cycle's state
+	 *  still names the approved job and guests. Then the plan is re-read and its binding checked (W0.3). Any refusal: lock
+	 *  released, plan denied, nothing started (409). Otherwise host-maintenance.sh starts at once as a job:
+	 *  `<mode> <plan id>` or `guests-up <cycle plan id> <plan id>`; settle() calls it done only on exit 0 AND a last line of
+	 *  exactly `MAINT_OK <mode>` / `MAINT_OK guests-up`. Every path that does not start the job releases the lock. */
+	async function executeHostCycle(p0: Plan, bound: string): Promise<Plan> {
+		let p = p0;
+		const r = p.resolved as any;
+		const maint = p.verb === "host_maintenance";
+		const what = maint ? "a host maintenance cycle" : "starting the guests after maintenance";
+		if (p.decision?.via !== "passkey" || approvedByPolicy(p)) {
+			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `${what} needs the owner's Touch ID` }; save(p);
+			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Not approved by the owner's passkey; nothing was changed.`).catch(() => {});
+			throw new d.VerbError(409, `plan ${p.id}: ${what} needs the owner's Touch ID`);
+		}
+		const guests: string[] = Array.isArray(r.guests) ? r.guests.map((x: unknown) => String(x)) : [];
+		const lock = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
+		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
+		let why: string | null = null;
+		try {
+			d.invalidate(); // the VM list fresh, not the 10 s cache
+			if (maint) {
+				if (r.mode !== "reboot" && r.mode !== "poweroff") why = "the plan's mode is neither reboot nor poweroff";
+				else {
+					const g = await maintGate(true);
+					if (!g.ok) why = g.why;
+					else {
+						const extra = g.guests.filter((n) => !guests.includes(n));
+						if (extra.length) why = `running now but not on the approved list of guests: ${clip(extra.join(", "))}: propose it again`;
+					}
+				}
+			} else {
+				const c = guestsUpCheck(String(r.plan ?? ""), true);
+				if (!c.ok) why = c.why;
+				else if (c.st.job !== r.job || c.st.mode !== r.mode || JSON.stringify(c.guests) !== JSON.stringify(guests)) why = "the cycle's recorded guests changed since approval: propose it again";
+			}
+		} catch (x) { why = `could not check again: ${clip(x)}`; }
+		// The checks awaited XO: the owner may have withdrawn the approval meanwhile, or it lapsed (as executeFirmware).
+		let again: Plan;
+		try { again = load(p.id); } catch (x) { d.lockRelease(holder(p)); throw x; }
+		if (again.status !== "approved") { d.lockRelease(holder(p)); return again; }
+		p = again;
+		const nb = bindingRefusal(p, bound);
+		if (nb) refuseBinding(p, nb, true);
+		if (why) {
+			d.lockRelease(holder(p));
+			p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${why}` }; save(p);
+			d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${why}; nothing was changed.`).catch(() => {});
+			throw new d.VerbError(409, `${p.verb} refused at run time: ${why}`);
+		}
+		inflight.add(p.id); // before the status is saved, so poll() never mistakes it for a cut-off action
+		try { p.status = "executing"; save(p); }
+		catch (x) { inflight.delete(p.id); d.lockRelease(holder(p)); throw x; }
+		try { startJob(p, "host-maintenance.sh", maint ? [String(r.mode), p.id] : ["guests-up", String(r.plan), p.id]); }
+		catch (x) {
+			inflight.delete(p.id); d.lockRelease(holder(p));
+			p.status = "failed"; p.result = { error: clip(x) };
+			try { save(p); } catch {}
+			d.logmd(`Plan failed** \`${p.id}\`: ${p.summary}. The maintenance job could not be started.${howApproved(p)}`).catch(() => {});
+			return p;
+		}
+		// As executeFirmware: the job runs and holds the lock; an unsaved record keeps the plan in `inflight`.
+		try { save(p); } catch (x) { console.error(`${new Date().toISOString()} plans: maintenance job ${p.id} started but its plan could not be saved: ${clip(x)}`); return p; }
+		inflight.delete(p.id);
+		note(`plan ${p.id} executing under a maintenance lock: ${p.summary}`);
+		return p;
+	}
+
 	async function execute(id: string): Promise<Plan> {
 		let p = load(id);
 		if (["executing", "done", "failed", "interrupted"].includes(p.status)) return p; // idempotent: never a second run
@@ -1051,6 +1215,7 @@ export function createPlans(d: Deps) {
 		{ const nb = bindingRefusal(p); if (nb) refuseBinding(p, nb, false); }
 		const bound = p.approved_digest as string;
 		if (p.verb === "host_firmware") return executeFirmware(p, bound);
+		if (p.verb === "host_maintenance" || p.verb === "host_guests_up") return executeHostCycle(p, bound);
 		// W0.6: snapshot_delete is the owner's alone. No policy, window or autopilot path creates an approved one, but a plan
 		// file says how it was approved, so anything but an explicit passkey approval is refused here as well (as host_firmware).
 		if (p.verb === "snapshot_delete" && (p.decision?.via !== "passkey" || approvedByPolicy(p))) {
@@ -1310,14 +1475,15 @@ export function createPlans(d: Deps) {
 		if (m !== lastLogged) { lastLogged = m; console.error(`${new Date().toISOString()} plans: poll failed: ${m}`); }
 	};
 	let lastLogged = "";
-	/** R8: forward the new PUSH lines of a host_firmware job's log, from the offset kept in the plan record. Only COMPLETE
+	/** R8: forward the new PUSH lines of a job's log (the verbs pushSpec() names; title and cap from it), from the offset kept in the plan record. Only COMPLETE
 	 *  lines are read while the job runs; when it has ended (`final`), the unterminated last line counts too. The new offset
 	 *  and count are SAVED BEFORE any push is sent, so a line is pushed at most once, also across a broker restart (a crash
 	 *  in between loses that push rather than repeating it). Sending does not block the poll; a failed send is logged.
 	 *  Text: hardware.ts pushText (one line, no link, no address, 200 characters), then push.ts scrubs site values. */
 	function forwardPushes(p: Plan, final: boolean) {
 		const j = p.job;
-		if (p.verb !== "host_firmware" || !j || !existsSync(j.log)) return;
+		const spec = pushSpec(p.verb);
+		if (!spec || !j || !existsSync(j.log)) return;
 		const st = p.pushes ?? { offset: 0, sent: 0 };
 		let buf: Buffer;
 		const fd = openSync(j.log, "r");
@@ -1338,15 +1504,15 @@ export function createPlans(d: Deps) {
 		const out: { prio: 0 | 2; text: string }[] = [];
 		for (const line of buf.toString("utf8").split("\n")) {
 			const m = FW_PUSH_RE.exec(line.replace(/\r$/, ""));
-			if (!m || st.sent + out.length >= FW_PUSH_MAX) continue;
+			if (!m || st.sent + out.length >= spec.max) continue;
 			const text = pushText(m[2]);
 			if (text) out.push({ prio: m[1] === "!" ? 2 : 0, text });
 		}
 		p.pushes = { offset: st.offset + buf.length, sent: st.sent + out.length };
 		save(p);
 		for (const x of out) {
-			if (!d.push) { console.error(`${new Date().toISOString()} plans: firmware job ${p.id}: no push sender; dropped a push`); continue; }
-			d.push(x.prio, FW_PUSH_TITLE, x.text).catch((e) => console.error(`${new Date().toISOString()} plans: firmware job ${p.id}: push failed: ${clip(e)}`));
+			if (!d.push) { console.error(`${new Date().toISOString()} plans: ${p.verb} job ${p.id}: no push sender; dropped a push`); continue; }
+			d.push(x.prio, spec.title, x.text).catch((e) => console.error(`${new Date().toISOString()} plans: ${p.verb} job ${p.id}: push failed: ${clip(e)}`));
 		}
 	}
 	/** Settle jobs: finished (exit file) → done/failed; process gone without an exit code → interrupted.
@@ -1371,11 +1537,12 @@ export function createPlans(d: Deps) {
 				// "executing" and the lock held. A ps that cannot answer leaves the old reading (alive).
 				if (alive && j.pidStart) { const now = processStart(j.pid); if (now !== undefined && now !== j.pidStart) alive = false; }
 				const code = existsSync(j.exitFile) ? readFileSync(j.exitFile, "utf8").trim() : "";
-				// R8: a firmware job's PUSH lines, while it runs and once more at its end (the whole rest, the last line too).
-				if (p.verb === "host_firmware") {
+				// R8: a firmware or maintenance job's PUSH lines (pushSpec), while it runs and once more at its end (the whole
+				// rest, the last line too).
+				if (pushSpec(p.verb)) {
 					const ended = /^\d+$/.test(code) || !alive;
 					try { for (let i = 0; i < 64; i++) { const before = p.pushes?.offset ?? 0; forwardPushes(p, ended); if (!ended || (p.pushes?.offset ?? 0) === before) break; } }
-					catch (e) { console.error(`${new Date().toISOString()} plans: firmware job ${p.id}: PUSH lines not read: ${clip(e)}`); }
+					catch (e) { console.error(`${new Date().toISOString()} plans: ${p.verb} job ${p.id}: PUSH lines not read: ${clip(e)}`); }
 				}
 				// Only a complete, numeric exit code counts as finished; an empty file (a job started before the rename was
 				// introduced, caught mid-write) is "not finished yet" while the process lives.
@@ -1386,8 +1553,13 @@ export function createPlans(d: Deps) {
 					const tail = existsSync(j.log) ? lastLogLine(j.log) : "";
 					// host_firmware (phase 13): done only on the WHOLE line "FIRMWARE_OK <this plan's key> <its target version>".
 					const rf = p.resolved as any;
+					// host_maintenance (roadmap 2.1): only the WHOLE line "MAINT_OK <this plan's mode>"; host_guests_up only
+					// "MAINT_OK guests-up" (its resolved.mode is the CYCLE's, so it is never used here). A dry run's
+					// MAINT_DRYRUN line never settles done.
 					const okLine = p.verb === "host_firmware"
 						? typeof rf?.key === "string" && typeof rf?.to === "string" && tail === `FIRMWARE_OK ${rf.key} ${rf.to}`
+						: p.verb === "host_maintenance" ? (rf?.mode === "reboot" || rf?.mode === "poweroff") && tail === `MAINT_OK ${rf.mode}`
+						: p.verb === "host_guests_up" ? tail === "MAINT_OK guests-up"
 						: /^(NEWVM_OK|PATCH_OK|SANDBOX_OK|CONTAIN_OK|RUNBOOK_OK|VMSETUP_OK|VMEXEC_OK)\b/.test(tail);
 					p.status = j.exit === 0 && okLine ? "done" : "failed";
 					p.result = { last_line: scrubCut(tail, 300, "head", d.scrub) }; // cut BEFORE scrub (F05), edge dropped (REVIEW-2)

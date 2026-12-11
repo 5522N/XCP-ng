@@ -183,6 +183,8 @@ export function withinMs<T>(p: Promise<T>, ms: number, what: string): Promise<T>
 	});
 }
 
+/** Roadmap 2.1: how old the last tick's probes may be for hostReachable() to answer true or false (four 30 s ticks). */
+export const HOST_REACHABLE_FRESH_MS = 2 * 60_000;
 export function createHardware(d: HardwareDeps) {
 	const now = () => (d.now ? d.now() : Date.now());
 	const iso = (ms: number) => new Date(ms).toISOString();
@@ -327,6 +329,10 @@ export function createHardware(d: HardwareDeps) {
 	let ticking = false, slowRunning = false, started = false, a1Busy = false, a2Busy = false;
 	/** when a tick last FINISHED (not saved: empty after a restart). lastTickAt is set at a tick's START and keeps its gap-rule meaning. */
 	let lastCompleteTick: string | null = null;
+	/** Roadmap 2.1 (host_maintenance gates, ruling 14): the last tick's reachability probes, kept read-only for
+	 *  hostReachable(). silentSince cannot answer "is the host reachable": decideHung clears it whenever the iLO power is
+	 *  not On, so a powered-off host reads null there. In memory only: after a restart there is none until the first tick. */
+	let lastProbes: { at: number; dom0: boolean; xapi: boolean; power: string } | null = null;
 	/** consecutive ticks each stale:* finding has been present (in memory: after a restart it needs two ticks again) */
 	const staleRun: Record<string, number> = {};
 	/** the configured XO uuid was absent from the last fresh, non-empty VM list (set each tick that has a list) */
@@ -986,6 +992,8 @@ export function createHardware(d: HardwareDeps) {
 			let probes: Probes | null = null;
 			if (pr.status === "fulfilled") probes = { ...pr.value, ilo: !!pr.value.ilo && sys !== null, power: sys?.state ?? "", post: sys?.post ?? "" };
 			else why.probes = errText(pr.reason);
+			// Roadmap 2.1: a tick whose probes failed CLEARS the kept reading (fail closed: nothing known is never "reachable").
+			lastProbes = probes ? { at: t, dom0: probes.dom0 === true, xapi: probes.xapi === true, power: probes.power } : null;
 			if (!probes) S.st.silentSince = null; // nothing known: never let a clock run on missing evidence
 			else {
 				if (cfg.hung === "observe") S.st.observedTicks.hung++;
@@ -1059,8 +1067,20 @@ export function createHardware(d: HardwareDeps) {
 		return { a1_open: a1Open(), a2_open: S.st.a2 !== null && S.st.a2.phase !== "done" };
 	}
 
+	/** Roadmap 2.1 (host_maintenance and host_guests_up gates, ruling 14): is the host reachable now? true when the last
+	 *  tick's probes are at most HOST_REACHABLE_FRESH_MS old, the iLO reads PowerState On and dom0 or XAPI answered; false when
+	 *  they are fresh and not (a powered-off host, or one that does not answer); null when there is no fresh reading (no tick
+	 *  yet, the probes failed, the monitor is disabled or stalled, or the clock went backwards). `at` is when that reading was
+	 *  taken (null when there is none). Read-only: no monitoring rule reads or changes it. */
+	function hostReachable(): { reachable: boolean | null; at: string | null } {
+		if (!lastProbes) return { reachable: null, at: null };
+		const age = now() - lastProbes.at, at = iso(lastProbes.at);
+		if (!(age >= 0 && age <= HOST_REACHABLE_FRESH_MS)) return { reachable: null, at };
+		return { reachable: lastProbes.power === "On" && (lastProbes.dom0 || lastProbes.xapi), at };
+	}
+
 	return {
-		tick, slowTick, status, settle, testPush, ctrlFirmware, openEpisodes,
+		tick, slowTick, status, settle, testPush, ctrlFirmware, openEpisodes, hostReachable,
 		start: () => {
 			started = true;
 			// The slow read first (in the background: it can take a minute), the first tick at once; the slow sources are
