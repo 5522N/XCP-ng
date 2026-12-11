@@ -345,7 +345,7 @@ const RECHECK_CONTAINED = new Set(["vm_start", "vm_clean_shutdown", "vm_clean_re
 /** A process's start time as `ps -o lstart=` prints it (fixed at fork, unchanged by exec), or undefined when ps has no
  *  such process or cannot run. Recorded with a job's pid and compared in poll() (E033). Synchronous, but ps answers
  *  in milliseconds and it runs once per executing job per poll. */
-function processStart(pid: number): string | undefined {
+export function processStart(pid: number): string | undefined {
 	// A fixed locale and time zone (REVIEW-4): lstart is printed text, and a broker started from a Terminal (another
 	// LANG) or after a time-zone change would otherwise read a live job as a different process.
 	const r = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], { encoding: "utf8", timeout: 5000, env: { LC_ALL: "C", TZ: "UTC" } });
@@ -1741,7 +1741,8 @@ export function createPlans(d: Deps) {
 	 *  `zsh <…>/host-maintenance.sh <reboot|poweroff|resume> <plan id>` or `zsh <…>/firmware-apply.sh <key> <sha256>` (the
 	 *  wrapper's `zsh -c …` line, a grep or a shell naming the script has other tokens), started no earlier than `notBefore`
 	 *  (the start of the job's wrapper as the plan file records it; when unparsable no time filter applies, which can only
-	 *  keep a plan, never resume one). The LOWEST matching pid is taken: forked subshells of the script repeat its command
+	 *  keep a plan, never resume one). Since Task 10 (N1) a match is also a Stop's target (keepForLiveScript): still safe
+	 *  without the time filter, because the plan's own id (or its firmware key and sha256) is one of the exact tokens. The LOWEST matching pid is taken: forked subshells of the script repeat its command
 	 *  line and are younger. Parent pid 1 is NOT required: while a resumed job's record is held only in memory (I2), its
 	 *  script's parent is the new, living wrapper, and requiring launchd as parent would miss exactly that script (M-B).
 	 *  Returns a pid, null (no such process) or "unknown" (ps did not answer). */
@@ -1925,7 +1926,7 @@ export function createPlans(d: Deps) {
 		return null;
 	}
 	/** Fixed text on a Stop that can never be sent (N2): shown in the plan's stop record. */
-	const STOP_UNSENT_TEXT = "the Stop cannot be sent: the resumed job's start time was not recorded, so its script cannot be identified; stop it by hand";
+	const STOP_UNSENT_TEXT = "the Stop cannot be sent: the resumed job's start time was not recorded, so its script cannot be identified; to stop it by hand send SIGUSR1 to the script's pid (TERM would only end it for a resume)";
 	/** Send the owner's Stop if a target is found (or to `known`, a pid the caller has proven to be this plan's script);
 	 *  records its pid in p.stop (the caller saves). True when sent, or when the plan changed (N2: marked unsendable).
 	 *  Fix round 1 (I3, controller's ruling): the owner's Stop is SIGUSR1. SIGTERM, SIGHUP and SIGINT to the script mean
@@ -1939,7 +1940,7 @@ export function createPlans(d: Deps) {
 			// never prove its run line current (stopTarget compares with that start), so the Stop could never go out while
 			// the wrapper lives. Said once in the broker log and on the plan (stop.unsent; true = changed, the caller saves).
 			if ((p.resumes ?? 0) > 0 && p.job && !p.job.pidStart) {
-				noteOnce(`stop-unsent:${p.id}`, `plan ${p.id}: Stop requested by ${p.stop.by} but it cannot be sent: the resumed job's start time was not recorded, so its script cannot be told from another process; stop it by hand`);
+				noteOnce(`stop-unsent:${p.id}`, `plan ${p.id}: Stop requested by ${p.stop.by} but it cannot be sent: the resumed job's start time was not recorded, so its script cannot be told from another process; to stop it by hand send SIGUSR1 to the script's pid (TERM would only end it for a resume)`);
 				if (p.stop.unsent !== STOP_UNSENT_TEXT) { p.stop.unsent = STOP_UNSENT_TEXT; stopRequests.set(p.id, p.stop); return true; }
 			}
 			return false;
