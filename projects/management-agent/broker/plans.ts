@@ -1553,7 +1553,8 @@ export function createPlans(d: Deps) {
 			d.push(x.prio, spec.title, x.text).catch((e) => console.error(`${new Date().toISOString()} plans: ${p.verb} job ${p.id}: push failed: ${clip(e)}`));
 		}
 	}
-	/** Settle jobs: finished (exit file) → done/failed; process gone without an exit code → interrupted.
+	/** Settle jobs: finished (exit file) → done/failed; process gone without an exit code → interrupted, except a
+	 *  host_maintenance or host_firmware cycle, which resumeOrInterrupt() may resume ("resuming") from its state file (Task 7).
 	 *  Also settles an INLINE action that a broker restart cut off (executing, no job, not running in this
 	 *  process) as interrupted: XO may or may not have done it, so the result says to check the VM. */
 	async function settle() {
