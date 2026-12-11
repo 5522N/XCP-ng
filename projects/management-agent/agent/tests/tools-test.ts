@@ -59,6 +59,8 @@ async function post(body: string | string[]) {
 }
 const callTool = async (name: string, args: unknown) => (await post(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }))).json;
 const toolText = (j: any) => String(j?.result?.content?.[0]?.text ?? "");
+// A second name for post(): later blocks declare their own local `post` (a broker call), which shadows this one.
+const mcpPost = post;
 
 // ---- F16 / E062: agent_entries never hands stored tool-result text to the MCP client.
 entriesReply = { conversation: "lab", entries: [
@@ -689,6 +691,12 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("host_guests_up takes {plan} only, pattern p-...", !!hg && Object.keys(hg.parameters?.properties ?? {}).join() === "plan" && /"additionalProperties":false/.test(hgd) && /\^p-\[a-z0-9\]\{10,40\}\$/.test(hgd), hgd);
 	const allNames = ["ops", "triage", "claude-code"].flatMap((c) => toolsFor(c).map((t: any) => t.name));
 	check("no agent tool is named *stop* and no tool posts to plans/*/stop", !allNames.some((n: string) => /stop/i.test(n)) && !/plans\/[^"`]*\/stop/.test((await import("node:fs")).readFileSync(new URL("../src/writes.ts", import.meta.url), "utf8")));
+	// The owner's Stop is a console button only (Global Constraints): the MCP server Claude Code talks to must not offer
+	// one either. Checked twice: the live tools/list (no tool named *stop*) and the source (nothing builds a
+	// plans/<id>/stop URL or a bare "/stop" path), so a tool added under another name that posts a Stop still fails.
+	const mcpNames: string[] = ((await mcpPost(JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }))).json?.result?.tools ?? []).map((t: any) => String(t.name));
+	const mcpSrc = (await import("node:fs")).readFileSync(new URL("../src/mcp.ts", import.meta.url), "utf8");
+	check("no MCP tool is named *stop* and mcp.ts never posts to plans/*/stop", mcpNames.length > 5 && !mcpNames.some((n) => /stop/i.test(n)) && !/plans\/[^"`]*\/stop/.test(mcpSrc) && !/["'`]\/stop\b/.test(mcpSrc), mcpNames.join());
 	const hmI = INSTRUCTIONS.split("Host maintenance:")[1] ?? "";
 	check("the instructions say only when the owner asks, Touch ID, the power button sentence, and that the agent cannot stop a cycle",
 		/ONLY when the owner asks/.test(hmI) && /Touch ID/.test(hmI) && /power button/.test(hmI) && /agent cannot stop a cycle/.test(hmI), hmI.slice(0, 300));
