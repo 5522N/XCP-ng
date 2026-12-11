@@ -354,14 +354,16 @@ check("summariser: the prompt without cacheRetention none is not", !isSummariser
 	check("classifier: triage conversation → triage (map filled on the first miss)", (await ask("s-tri")) === "triage" && reads === 4, String(reads));
 	check("classifier: incident-* → triage, claude-code and the root (ops) → owner, from the filled map without re-reading", (await ask("s-inc")) === "triage" && (await ask("s-cc")) === "owner" && (await ask("s-root")) === "owner" && reads === 4, String(reads));
 	check("classifier: no session id → owner", (await ask(undefined)) === "owner");
-	check("classifier: an unknown session → owner after one scan", (await ask("s-new")) === "owner" && reads === 8, String(reads));
-	check("classifier: the unknown session is not rescanned within a minute", (await ask("s-new")) === "owner" && reads === 8, String(reads));
+	// Fix round 1 (I2): a scan reads only conversations whose session is not known yet, so after the first fill an unknown
+	// session costs no store read at all (it used to re-read every conversation).
+	check("classifier: an unknown session → owner after one scan that re-reads no known conversation", (await ask("s-new")) === "owner" && reads === 4, String(reads));
+	check("classifier: the unknown session is not rescanned within a minute", (await ask("s-new")) === "owner" && reads === 4, String(reads));
 	// a conversation created after the scan: found once the minute is over (for a new id at once)
 	names["incident-8"] = 8; sessions[8] = "s-inc8";
-	check("classifier: a new session id triggers a fresh scan and is found", (await ask("s-inc8")) === "triage" && reads === 13, String(reads));
+	check("classifier: a new session id triggers a fresh scan that reads only the new conversation, and is found", (await ask("s-inc8")) === "triage" && reads === 5, String(reads));
 	clock += UNKNOWN_SESSION_MS + 1;
 	sessions[10] = "s-new"; names["late"] = 10;
-	check("classifier: after a minute the unknown session is looked up again", (await ask("s-new")) === "owner" && reads > 13);
+	check("classifier: after a minute the unknown session is looked up again (the new conversation is read)", (await ask("s-new")) === "owner" && reads === 6, String(reads));
 	const sum = summ;
 	compactions[9] = [{ trigger: "threshold", blocking: false }];
 	check("classifier: a summary with only a non-blocking threshold compaction listed → background", (await ask("s-cc", sum, { cacheRetention: "none" })) === "background");
@@ -387,6 +389,12 @@ check("summariser: the prompt without cacheRetention none is not", !isSummariser
 	reg.register("incident-x", -1); reg.register("incident-y", 2.5);
 	check("register: an invalid id is ignored (never reaches the store)", (await reg({ sessionId: "s-cc" } as any, plain)) === "owner");
 	check("classifier: ids that are not positive integers never reach the store", (await odd({ sessionId: "s2" } as any, plain)) === "triage");
+	// Fix round 1 (M9/I2): register() keeps at most 500 names; the oldest drops out (by then the names document lists it).
+	const sessions3: Record<number, string> = {};
+	for (let i = 0; i < 501; i++) sessions3[100 + i] = `s-b${i}`;
+	const bounded = createConversationClassifier({ rootId: () => 1, names: async () => ({}), now, sessionOf: async (id) => sessions3[id], compactionsOf: async () => undefined });
+	for (let i = 0; i < 501; i++) bounded.register(`incident-b-${i}`, 100 + i);
+	check("register: bounded to 500 (the oldest registration is gone, the newest kept)", (await bounded({ sessionId: "s-b0" } as any, plain)) === "owner" && (await bounded({ sessionId: "s-b500" } as any, plain)) === "triage");
 }
 
 // --- an aborted call does not arm the retry window -------------------------------------------------------------------------

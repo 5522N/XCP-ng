@@ -172,6 +172,9 @@ function valid(what: string, v: string | undefined, re: RegExp, hint: string): s
 	if (v !== undefined && re.test(v)) return v;
 	err(oneLine(`cli.ts: ${what} ${v === undefined ? "is missing" : `"${v}" is not valid`} (${hint})`)); process.exit(2);
 }
+/** The same line as the agent's archive.ts INCIDENT_READ_ONLY (tests/cli-test.ts checks they agree). Kept as a literal:
+ *  the CLI imports nothing from src/. */
+export const INCIDENT_READ_ONLY_LINE = "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)";
 const convName = (v: string | undefined) => valid("conversation name", v, CONV_RE, "lower-case letters, digits and dashes, up to 41");
 const count = (what: string, v: string | undefined) => valid(what, v, COUNT_RE, "a whole number");
 /** Longest wait handed to the agent in ONE request (seconds), and the longest the CLI lets any request run. A reply
@@ -214,6 +217,8 @@ async function main(args: string[]) {
 	if (cmd === "status") show(await call("GET", "/api/status"));
 	else if (cmd === "ask") {
 		const conv = convName(opt("conv", "ops")), wait = Number(count("--wait", opt("wait", "300"))), id = opt("id");
+		// I3: incident-* conversations are read-only (the agent refuses too); say so before sending anything.
+		if (conv.startsWith("incident-")) { err(INCIDENT_READ_ONLY_LINE); process.exit(2); }
 		// Roadmap 0.1: the first request waits at most MAX_POLL_S; a longer --wait is polled (pollSubmission).
 		const first = Math.min(wait, MAX_POLL_S);
 		const j = await call("POST", `/api/conversations/${conv}/messages`, { text: args.join(" "), wait_s: first, ...(id ? { request_id: id } : {}) }, REQUEST_LIMIT_MS);

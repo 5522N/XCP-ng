@@ -20,6 +20,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { scrubAll, scrubJson } from "./scrub.ts";
 import { withholdTriageContext } from "./triage-prompt.ts";
+import { askRefusal } from "./archive.ts";
 
 type Deps = {
 	ask: (conv: string, text: string, waitS: number, requestId?: string) => Promise<any>;
@@ -153,6 +154,9 @@ export function createMcp(d: Deps) {
 		switch (name) {
 			case "agent_ask": {
 				if (typeof a?.text !== "string" || !a.text.trim()) throw new RpcError(-32602, "text is required");
+				// I3: incident-* conversations belong to the automatic investigation (read-only to every caller).
+				const refused = askRefusal(convName(a.conversation));
+				if (refused) throw new RpcError(-32602, refused);
 				return d.ask(convName(a.conversation), a.text, int(a.wait_s, 45, 0, 600), typeof a.request_id === "string" ? a.request_id.slice(0, 120) : undefined);
 			}
 			case "agent_submission": return d.submission(int(a?.submission_id, 0, 1, 1e15), int(a?.wait_s, 0, 0, 600));

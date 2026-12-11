@@ -136,8 +136,14 @@ export function createConversationClassifier(r: ClassifierReaders): Conversation
 	const sessionConversation = new Map<string, number>();
 	const unknownUntil = new Map<string, number>();
 	const okId = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 1;
-	/** Conversations registered by register(): id → name (checked first; the names document may not have them yet). */
+	/** Conversations registered by register(): id → name (checked first; the names document may not have them yet).
+	 *  Bounded to REGISTERED_MAX (oldest first out): by then the names document has long listed them. */
 	const registered = new Map<number, string>();
+	const REGISTERED_MAX = 500;
+	/** Conversations whose session id is already in sessionConversation: a later walk does not read them again (fix
+	 *  round 1, I2). A conversation's provider session id does not change, and one with none yet is read again. So a walk
+	 *  costs one read per NEW conversation, not one per conversation in the store (which grows with every incident). */
+	const resolved = new Set<number>();
 	async function conversationOf(sid: string): Promise<number | undefined> {
 		const hit = sessionConversation.get(sid);
 		if (hit !== undefined) return hit;
@@ -145,9 +151,9 @@ export function createConversationClassifier(r: ClassifierReaders): Conversation
 		const map = await r.names();
 		const ids = [...new Set([Number(r.rootId()), ...registered.keys(), ...Object.keys(map).filter((k) => Object.hasOwn(map, k)).map((k) => Number(map[k]))])];
 		for (const id of ids) {
-			if (!okId(id)) continue;
+			if (!okId(id) || resolved.has(id)) continue;
 			const s = await r.sessionOf(id);
-			if (typeof s === "string") sessionConversation.set(s, id);
+			if (typeof s === "string") { sessionConversation.set(s, id); resolved.add(id); }
 		}
 		const found = sessionConversation.get(sid);
 		if (found === undefined) {
@@ -181,6 +187,7 @@ export function createConversationClassifier(r: ClassifierReaders): Conversation
 		register(name: string, id: number) {
 			if (typeof name !== "string" || !okId(id)) return; // an unchecked id must never reach a Harness call
 			registered.set(id, name);
+			if (registered.size > REGISTERED_MAX) registered.delete(registered.keys().next().value as number);
 			unknownUntil.clear(); // a session seen before the registration is looked up again at once
 		},
 	});

@@ -2,7 +2,7 @@
 // archives, how a manual archive or restore request is checked, and what the console's list looks like.
 // Run: node projects/management-agent/agent/tests/archive-test.ts   (PASS/FAIL per check; exit 1 on a failure)
 import { CompactionEntry } from "@earendil-works/pi-durable";
-import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, INCIDENT_ARCHIVE_HOURS, COMPACTION_ENTRY_KIND, applyArchive, autoArchiveCandidates, conversationList, lastActivity, lastCompaction, parseArchiveRequest } from "../src/archive.ts";
+import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, INCIDENT_ARCHIVE_HOURS, INCIDENT_READ_ONLY, askRefusal, statusNames, incidentKeyOfName, COMPACTION_ENTRY_KIND, applyArchive, autoArchiveCandidates, conversationList, lastActivity, lastCompaction, parseArchiveRequest } from "../src/archive.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -69,6 +69,26 @@ check("list: every conversation with id, last activity and archive state; ops fi
 	check("the old triage conversation is still never archived automatically", ARCHIVE_PROTECTED.includes("triage") && !autoArchiveCandidates(["triage"], { triage: now - 30 * DAY }, {}, now).length);
 	const d2 = { byName: {} as any };
 	check("archiving an incident conversation only marks it (the map gains a record; nothing is removed)", applyArchive(d2, ["incident-hw-host-1"], "archive", "auto", now, { "incident-hw-host-1": now - 25 * HOUR }).join() === "incident-hw-host-1" && d2.byName["incident-hw-host-1"]?.by === "auto");
+}
+
+// ---- task 3b fix round 1: status names (I2), the reserved prefix (I3), the key of an incident name (M5).
+{
+	const map = { triage: 2, "lab-1": 5, "incident-guard-guest-a-1": 7, "incident-guard-guest-a-2": 8, "old-lab": 9 };
+	const arch: any = { "incident-guard-guest-a-1": { at: "x", by: "auto" }, "old-lab": { at: "x", by: "owner" } };
+	check("I2: status names leave out archived incident-* names only (archived owner conversations stay, open incidents stay)",
+		JSON.stringify(Object.keys(statusNames(map, arch))) === JSON.stringify(["triage", "lab-1", "incident-guard-guest-a-2", "old-lab"]));
+	check("I3: askRefusal refuses incident-* with the one read-only line, allows other names", askRefusal("incident-hw-host-3") === INCIDENT_READ_ONLY && !INCIDENT_READ_ONLY.includes("\n") && askRefusal("ops") === undefined && askRefusal("incidental") === undefined);
+	check("M5: incidentKeyOfName reads the key of incident-<key>-<n>, nothing else", incidentKeyOfName("incident-guard-guest-a-12") === "guard-guest-a" && incidentKeyOfName("incident-x") === undefined && incidentKeyOfName("lab-1") === undefined && incidentKeyOfName("triage") === undefined);
+	const HOUR = 3_600_000;
+	// M5 wiring: main.ts fills an empty incident conversation's activity from its key's record time before this call.
+	// main.ts wiring (it cannot run outside the container): read from the source.
+	const src = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("I2 wiring: both status routes (MCP agent_status, GET /api/status) use statusNames", (src.match(/\.\.\.statusNames\(await namesMap\(\), await archivedMap\(\)\)/g) ?? []).length === 2);
+	check("I2 wiring: the console list reads entries only for names that are not archived", /lastActiveAll\(Object\.keys\(ids\)\.filter\(\(n\) => !Object\.hasOwn\(arch, n\)\)\)/.test(src));
+	check("I2 wiring: start-up configures only names that are not archived, and a restore configures the restored ones",
+		/!Object\.hasOwn\(archivedAtStart, k\)/.test(src) && /if \(action === "restore"\) for \(const n of changed\)[\s\S]{0,200}conv\.configure\(agentFor\(n\), context\)/.test(src));
+	check("M5 wiring: the sweep falls back to the key's record time for an incident conversation with no activity", /incidentKeyOfName\(n\)/.test(src) && /last\[n\] = t;/.test(src));
+	check("M5: an empty incident conversation with a fallback time 25 h old is archived", autoArchiveCandidates(["incident-x-y-1"], { "incident-x-y-1": now - 25 * HOUR }, {}, now).join() === "incident-x-y-1");
 }
 
 if (fails) { console.log(`archive-test: ${fails} FAILED`); process.exit(1); }

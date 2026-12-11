@@ -149,9 +149,18 @@ function renderLive(live) {
 	box.replaceChildren(...kids);
 }
 
+/** I3 (task 3b fix round 1): incident-* conversations belong to the automatic investigation and are read-only here; the
+ *  agent refuses a message to them too (same line). The composer is disabled with that line as its placeholder. */
+const INCIDENT_READ_ONLY = "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)";
+const PROMPT_PLACEHOLDER = $("#prompt").placeholder;
+function setComposerFor(name) {
+	const ro = name.startsWith("incident-");
+	$("#prompt").disabled = ro; $("#send").disabled = ro;
+	$("#prompt").placeholder = ro ? INCIDENT_READ_ONLY : PROMPT_PLACEHOLDER;
+}
 function openConversation(name) {
 	clearInterval(state.newConvPoll); // opening any conversation ends the wait for a new one (E021)
-	state.conv = name; lsSet("vmh-conv", name);
+	state.conv = name; lsSet("vmh-conv", name); setComposerFor(name);
 	state.seen.clear(); state.lastId = 0; state.retryMs = 3000;
 	$("#transcript").replaceChildren(); $("#conv-title").textContent = name;
 	state.stream?.close();
@@ -180,6 +189,7 @@ function connect() {
 }
 
 async function send(text) {
+	if (state.conv.startsWith("incident-")) return; // read-only (I3); the composer is disabled anyway
 	const btn = $("#send"); btn.disabled = true;
 	try { await api(`/api/conversations/${encodeURIComponent(state.conv)}/messages`, { method: "POST", body: JSON.stringify({ text, wait_s: 0, request_id: crypto.randomUUID() }) }); }
 	catch (e) { $("#transcript").append(h("div", { class: "callout error" }, h("span", { class: "label", text: "error" }), h("div", { text: `Not sent: ${e.message}` }))); }
@@ -253,9 +263,10 @@ $("#new-conv").addEventListener("submit", async (ev) => {
 	ev.preventDefault();
 	const name = $("#new-conv-name").value.trim().toLowerCase();
 	if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(name)) { $("#new-conv-name").setCustomValidity("lower-case letters, digits and dashes"); $("#new-conv-name").reportValidity(); return; }
+	if (name.startsWith("incident-")) { $("#new-conv-name").setCustomValidity(INCIDENT_READ_ONLY); $("#new-conv-name").reportValidity(); return; }
 	$("#new-conv-name").value = "";
 	// A conversation is created by its first message; open it empty and let the first send create it.
-	state.conv = name; lsSet("vmh-conv", name); state.seen.clear(); state.lastId = 0; state.stream?.close();
+	state.conv = name; lsSet("vmh-conv", name); setComposerFor(name); state.seen.clear(); state.lastId = 0; state.stream?.close();
 	// Forget the closed stream and its back-off: a reconnect timer still pending for it checks state.stream, and must
 	// not open a stream for this name before the first message has created it (review finding 1, E080).
 	state.stream = null; state.retryMs = 3000;

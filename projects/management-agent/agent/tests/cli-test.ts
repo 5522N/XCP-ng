@@ -227,6 +227,17 @@ try {
 		check(`e2e E049: ${JSON.stringify(a)} is refused (exit 2, one line, no request, no Keychain)`,
 			x.code === 2 && errLines(x.stderr).length === 1 && !x.stderr.includes("STUB"), JSON.stringify(x));
 	}
+	// Task 3b fix round 1 (I3): asking in an incident-* conversation is refused before any request, with the agent's line.
+	{
+		const x = run(["ask", "--conv", "incident-guard-guest-a-1", "is it fixed?"]);
+		const { INCIDENT_READ_ONLY } = await import("../src/archive.ts");
+		const { INCIDENT_READ_ONLY_LINE } = await import("../cli.ts");
+		check("3b: cli ask --conv incident-* is refused (exit 2, one line, no request, no Keychain) with the read-only line",
+			x.code === 2 && errLines(x.stderr).length === 1 && errLines(x.stderr)[0] === INCIDENT_READ_ONLY && !x.stderr.includes("STUB"), JSON.stringify(x));
+		check("3b: the CLI's read-only line is the agent's (archive.ts)", INCIDENT_READ_ONLY_LINE === INCIDENT_READ_ONLY);
+		const e = run(["entries", "--conv", "incident-guard-guest-a-1"], { status: 200, body: JSON.stringify({ conversation: "incident-guard-guest-a-1", entries: [] }) });
+		check("3b: reading an incident conversation's entries is still allowed", e.code === 0 && e.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/conversations/incident-guard-guest-a-1/entries"), JSON.stringify(e));
+	}
 	// Roadmap 0.1: a long wait is polled in requests of at most 50 s (never one HTTP request near 60 s).
 	const work = { status: 200, body: JSON.stringify({ submission_id: 7, conversation_id: 1, status: "working" }) };
 	const fin = { status: 200, body: JSON.stringify({ submission_id: 7, conversation_id: 1, status: "done", answer: "all fine" }) };

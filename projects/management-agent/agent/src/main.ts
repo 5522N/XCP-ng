@@ -39,6 +39,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import { createSkills, INSTRUCTIONS } from "./skills.ts";
 import { triagePrompt, type TriageAlert } from "./triage-prompt.ts";
 import { INCIDENT_N_MAX, INCIDENT_PREFIX, incidentKey, incidentName, triageContext, unavailableContext } from "./triage-context.ts";
+import { checkOpen, LATE_LINE, type OpenRecord } from "./triage-open.ts";
 import { compactionLine, resolveCompaction } from "./compaction.ts";
 import { createWrites } from "./writes.ts";
 import { createDuties, Feed, notifyBody } from "./duties.ts";
@@ -51,7 +52,7 @@ import { createUi, startApprovedHarnessPlans } from "./ui.ts";
 import { speedView } from "./speed.ts";
 import { createConversationClassifier, createScheduler, setSharedScheduler } from "./scheduler.ts";
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
-import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, autoArchiveCandidates, conversationList, lastActivity, lastCompaction, parseArchiveRequest, type ArchiveMap } from "./archive.ts";
+import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, askRefusal, autoArchiveCandidates, conversationList, incidentKeyOfName, lastActivity, lastCompaction, parseArchiveRequest, statusNames, type ArchiveMap } from "./archive.ts";
 import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -181,6 +182,13 @@ const Names = defineDoc<{ byName: Record<string, number> }>({
 	initial: () => ({ byName: {} }), checkpointWhen: () => true,
 } as any);
 
+/** Archived conversations (archive.ts): see "archiving conversations" below. Defined here, before the start-up configure
+ *  loop, which skips archived names (fix round 1, I2). */
+const Archived = defineDoc<{ byName: ArchiveMap }>({
+	kind: "vmh000.conversation-archive", version: 1, scope: "session", history: "latest",
+	initial: () => ({ byName: {} }), checkpointWhen: () => true,
+} as any);
+
 const registry = createRegistry();
 // F16: vm_list and vm_get show each conversation only its own owner's sandboxes (and the shared VMs), from its name.
 const Skills = createSkills({ url: BROKER_URL, token: BROKER_TOKEN }, { ownerOf: ownerOfConversation, scheduler });
@@ -219,11 +227,14 @@ const root = await harness.root(context, { agent: AGENT } as any);
 // change to INSTRUCTIONS or MODEL_ID would otherwise never reach existing conversations (for example "ops"
 // would keep saying "read only" after write tools arrive). Re-apply the current settings to every known
 // conversation at start-up; configure() is one commit each and changes nothing when already current.
+// Archived conversations are skipped (fix round 1, I2: incident-* ones accumulate by the thousand): each is configured
+// when it is restored instead (setArchived), before anything can be sent to it.
 {
 	const doc = (await harness.snapshot(Names as any, context)) as any;
 	const byName: Record<string, unknown> = doc?.byName ?? {};
+	const archivedAtStart: Record<string, unknown> = ((await harness.snapshot(Archived as any, context)) as any)?.byName ?? {};
 	// Name-aware (task 3b): an "incident-*" conversation keeps its own turn limit (INCIDENT_AGENT) across restarts.
-	const targets: [string | undefined, unknown][] = [[undefined, root.id], ...Object.keys(byName).filter((k) => Object.hasOwn(byName, k)).map((k) => [k, byName[k]] as [string, unknown])];
+	const targets: [string | undefined, unknown][] = [[undefined, root.id], ...Object.keys(byName).filter((k) => Object.hasOwn(byName, k) && !Object.hasOwn(archivedAtStart, k)).map((k) => [k, byName[k]] as [string, unknown])];
 	// Evidence for the claim above: is the root's STORED instruction text the current one?
 	const current = async () => { const st = (await harness.snapshot(AgentDoc as any, root.id, context)) as any; return st?.instructions === INSTRUCTIONS; };
 	log(`root instructions current before re-apply: ${await current()}`);
@@ -271,11 +282,8 @@ async function ownerOfConversation(id: unknown): Promise<string | undefined> {
 }
 // ---- archiving conversations (archive.ts; owner's request 2026-12-04) ----------------------------------------------
 // An archived conversation is only hidden from the console's list: its name, id and transcript stay. The map lives in
-// its own session document, beside Names, so the store keeps it across restarts. Writes are one commit each.
-const Archived = defineDoc<{ byName: ArchiveMap }>({
-	kind: "vmh000.conversation-archive", version: 1, scope: "session", history: "latest",
-	initial: () => ({ byName: {} }), checkpointWhen: () => true,
-} as any);
+// its own session document, beside Names, so the store keeps it across restarts. Writes are one commit each. (The document,
+// Archived, is defined beside Names above: the start-up configure loop already reads it.)
 async function archivedMap(): Promise<ArchiveMap> {
 	const doc = (await harness.snapshot(Archived as any, context)) as any;
 	return doc?.byName ?? {};
@@ -300,6 +308,11 @@ async function setArchived(names: string[], action: "archive" | "restore", by: "
 	let changed: string[] = [];
 	await harness.commit(async (tx: any) => { changed = applyArchive(await tx.doc(Archived), names, action, by, Date.now(), last); }, context);
 	if (changed.length) log(`conversations ${action === "archive" ? "archived" : "restored"} (${by}): ${changed.join(", ")}`);
+	// I2: start-up skips archived conversations, so a restored one gets the current settings (and its turn limit) here.
+	if (action === "restore") for (const n of changed) {
+		try { const conv: any = await conversationByName(n, false); if (conv) await conv.configure(agentFor(n), context); }
+		catch (e: any) { log(`configure after restore failed for ${n}: ${String(e?.message ?? e).slice(0, 160)}`); }
+	}
 	return changed;
 }
 /** A message to an archived conversation brings it back first (console, CLI, MCP agent_ask, the triage loop). */
@@ -312,7 +325,19 @@ async function archiveSweep() {
 	try {
 		const names = Object.keys(await namesMap()), archived = await archivedMap();
 		const open = names.filter((n) => !ARCHIVE_PROTECTED.includes(n) && !Object.hasOwn(archived, n));
-		const due = autoArchiveCandidates(open, await lastActiveAll(open), archived, Date.now());
+		const last = await lastActiveAll(open);
+		// M5: an incident conversation with no entries (its submission failed after it was created) has no activity; fall
+		// back to its key's last incident time in the triage state, so it is archived 24 h after that instead of never.
+		// Read only (parseTriageState may rewrite the file, which is triageTick's job): the bare JSON, each field checked.
+		let incidents: any;
+		try { incidents = JSON.parse(readFileSync(TRIAGE_STATE, "utf8"))?.incidents; } catch { incidents = undefined; }
+		for (const n of open) {
+			const k = last[n] === undefined ? incidentKeyOfName(n) : undefined;
+			const at = k && incidents && typeof incidents === "object" && Object.hasOwn(incidents, k) ? incidents[k]?.at : undefined;
+			const t = typeof at === "string" ? Date.parse(at) : NaN;
+			if (Number.isFinite(t)) last[n] = t;
+		}
+		const due = autoArchiveCandidates(open, last, archived, Date.now());
 		if (due.length) await setArchived(due, "archive", "auto");
 	} catch (e: any) { log(`archive sweep failed: ${String(e?.message ?? e).slice(0, 200)}`); }
 }
@@ -430,6 +455,8 @@ const mcp = createMcp({
 		// Phase 10: a conversation holding a delegated window takes input only from the owner, in the console.
 		const w = await openWindowFor({ url: BROKER_URL, token: BROKER_TOKEN }, name);
 		if (w) throw new HttpError(403, `conversation ${name} holds a delegated window (${w.id}): only the owner writes to it, in the console`);
+		const refused = askRefusal(name); // I3: incident-* is reserved for the automatic investigation
+		if (refused) throw new HttpError(403, refused);
 		await restoreOnUse(name);
 		const conv = await conversationByName(name, true);
 		const sub = await conv!.submit({ type: "input", content: text, ...(requestId ? { requestId } : {}) } as any, context);
@@ -449,7 +476,7 @@ const mcp = createMcp({
 	status: async () => {
 		const a = await approvalsList().catch(() => undefined);
 		const w = await watchFeed(0);
-		return { model: MODEL_ID, phase: AGENT_PHASE, conversations: { ops: root.id, ...(await namesMap()) }, pending_approvals: a ? a.pending.length : "broker unreachable",
+		return { model: MODEL_ID, phase: AGENT_PHASE, conversations: { ops: root.id, ...statusNames(await namesMap(), await archivedMap()) }, pending_approvals: a ? a.pending.length : "broker unreachable",
 			duties: Object.fromEntries(Object.entries<any>(w.status).map(([k, v]) => [k, `${v.pending ? "pending" : v.ok ? "ok" : "ATTENTION"}: ${v.summary}`])),
 			// Wave 1.6: the same numbers as the agent_speed tool (speed.ts); numbers and class names only.
 			speed: speedView(scheduler, Date.now()) };
@@ -472,7 +499,9 @@ const mcp = createMcp({
 
 // ---- Investigations (PHASE8.md 8a): every new alert in the Watch feed is investigated, unattended, with read-only tools;
 // the report goes back into the Watch feed (duty "triage") and a notification.
-// One investigation at a time; alerts arriving meanwhile are batched into the next. The same alert text is not
+// One investigation IN FLIGHT at a time (fix round 1, I1): triageTick starts nothing new while the open investigation's
+// submission is still queued or placed, including one the 15-minute wait gave up on (its run is not cancelled and keeps
+// going); alerts arriving meanwhile stay pending and are batched into the next (triage-open.ts checkOpen). The same alert text is not
 // investigated again within 6 hours. State in /data/triage-state.json (the agent's volume).
 // Wave 1.3 (task 3b): each batch is investigated in a FRESH conversation "incident-<key>-<n>" (investigateBatch), whose
 // prompt carries a small fixed context block read by code (triage-context.ts) between the constant instructions and the
@@ -485,7 +514,9 @@ type TriageCursor = { at: string; duty: string; text: string };
 // open: the investigation submitted and not yet reported (E061), so a restart can still post its report. n is its number of
 // alerts; key and conv (task 3b) name its incident key and conversation, so a report posted after a restart still becomes
 // that key's previous verdict.
-type TriageOpen = { id: number; n: number; key?: string; conv?: string };
+// since: when it was submitted (an open run older than triage-open.ts OPEN_GIVE_UP_MS is no longer waited for); late: the
+// 15-minute wait gave up on it, so its report, once it settles, starts with LATE_LINE.
+type TriageOpen = OpenRecord;
 // incidents (task 3b, rulings R3/R4): per incident key, the last conversation number used (n), when (at), and the SUMMARY
 // line of the last report that had one (last): the "previous verdict" of the next incident with the same key.
 type IncidentRecord = { n: number; at: string; last?: string };
@@ -516,7 +547,9 @@ function parseTriageState(raw: string): TriageState | undefined {
 	if (o !== undefined) {
 		if (o && Number.isSafeInteger(o.id) && o.id >= 1) st.open = { id: o.id, n: Number.isSafeInteger(o.n) && o.n >= 0 ? o.n : 0,
 			...(typeof o.key === "string" && INCIDENT_KEY_RE.test(o.key) ? { key: o.key } : {}),
-			...(typeof o.conv === "string" && o.conv.startsWith(INCIDENT_PREFIX) && o.conv.length <= 41 ? { conv: o.conv } : {}) };
+			...(typeof o.conv === "string" && o.conv.startsWith(INCIDENT_PREFIX) && o.conv.length <= 41 ? { conv: o.conv } : {}),
+			...(typeof o.since === "string" && Number.isFinite(Date.parse(o.since)) ? { since: o.since.slice(0, 40) } : {}),
+			...(o.late === true ? { late: true } : {}) };
 		// Rewritten at once without the record (REVIEW-2), or the same line was logged on every tick until the cursor moved.
 		else { log("triage: state file names an open investigation that is not a valid submission id; dropped"); saveTriageState(st); }
 	}
@@ -612,15 +645,19 @@ function triageState(): TriageState {
 /** Post an investigation's outcome (settle()'s result) to the Watch feed (duty "triage") and as a notification.
  *  Returns the report's SUMMARY line (one line, at most 200 characters) when it finished with one, else undefined: the
  *  caller keeps it as the incident key's previous verdict (R4). */
-async function postTriageReport(r: any, subId: unknown): Promise<string | undefined> {
-	const report = r.status === "done" && r.answer ? String(r.answer) : `investigation did not finish (${r.status}${r.reason ? `: ${r.reason}` : ""}; submission ${subId})`;
+async function postTriageReport(r: any, subId: unknown, opts: { late?: boolean; conv?: string } = {}): Promise<string | undefined> {
+	const body = r.status === "done" && r.answer ? String(r.answer) : `investigation did not finish (${r.status}${r.reason ? `: ${r.reason}` : ""}; submission ${subId})`;
+	// I1: a report that arrives after the 15-minute wait gave up says so first, in one plain line.
+	const report = opts.late ? `${LATE_LINE}\n${body}` : body;
 	// H01 (F03): the report is model text that can quote guest output, and it is the only Watch-feed item not written by
 	// a duty (duties.ts passes all of theirs through feedText). Controls are made visible here too, but its lines are
 	// kept (printableLines keeps LF), so the SUMMARY line below and the readers still see the report's structure.
-	const clean = printableLines(scrubAll(report)).slice(0, 2400);
+	// M6: the last line names the conversation, so the owner can go from the report to its transcript (code-written name).
+	const conv = typeof opts.conv === "string" && /^[a-z0-9][a-z0-9-]{0,40}$/.test(opts.conv) ? opts.conv : undefined;
+	const clean = printableLines(scrubAll(report)).slice(0, 2400) + (conv ? `\nConversation: ${conv}` : "");
 	await harness.commit(async (tx: any) => {
 		const feed = await tx.doc(Feed);
-		feed.items.push({ at: new Date().toISOString(), duty: "triage", level: "info", text: clean });
+		feed.items.push({ at: new Date().toISOString(), duty: "triage", level: "info", text: clean, ...(conv ? { conv } : {}) });
 		if (feed.items.length > 300) feed.items.splice(0, feed.items.length - 300);
 	}, context);
 	const first = (clean.match(/SUMMARY:\s*(.+)/)?.[1] ?? clean.split("\n")[0]).slice(0, 200);
@@ -639,9 +676,11 @@ function withVerdict(st: TriageState, key: string | undefined, summary: string |
 
 /**
  * THE SEAM (task 3b; task 4b calls it for its own batches, e.g. a recovery check): investigate one batch of Watch-feed
- * items in a fresh per-incident conversation and post the report. Call it only from inside triageTick (triageBusy held:
- * one investigation at a time). It never touches the cursor or the seen list: those are in `after`, which the caller
- * computes (triagePlan's `next` for new alerts; the unchanged state for a batch that did not come from triagePlan).
+ * items in a fresh per-incident conversation and post the report. Call it only from inside triageTick (triageBusy held)
+ * and only when the state has NO open investigation (checkOpen said "done", or there was none): ONE investigation is in
+ * flight at a time, and a run that outlives the 15-minute wait keeps running (it is not cancelled). It never touches the
+ * cursor or the seen list: those are in `after`, which the caller computes (triagePlan's `next` for new alerts; the
+ * unchanged state for a batch that did not come from triagePlan).
  *
  * @param batch the items to investigate (at, duty, text; scope is read for the incident key), oldest first, at least one
  * @param waiting how many further alerts wait for a later investigation (shown as one line; 0 leaves it out)
@@ -650,9 +689,13 @@ function withVerdict(st: TriageState, key: string | undefined, summary: string |
  *   batches in one tick must pass the first call's RETURN value as the second call's `current` (and base its `after` on
  *   it), or the write-proof would put back the older state and undo the first call's cursor, seen list and verdict.
  * @param after the state to keep once the batch is submitted (the incident counter and the open record are added to it)
- * @returns the state it saved last (after + counter + verdict, without `open`); `current` unchanged for an empty batch
+ * @returns the state it saved last: after + counter + verdict without `open` when the run settled within TRIAGE_WAIT_S;
+ *   WITH `open` (late: true) when it did not. In that case nothing is posted yet; the next ticks wait for the run
+ *   (checkOpen), post its report marked late and record its verdict. A second batch must not be started while the
+ *   returned state has `open`. `current` unchanged for an empty batch.
  * Side effects: creates the conversation (registered with the scheduler's classifier before its first call), submits,
- * saves the state with `open` set, waits up to TRIAGE_WAIT_S, posts the report, saves the state with the key's verdict.
+ * saves the state with `open` set, waits up to TRIAGE_WAIT_S, then either posts the report and saves the state with the
+ * key's verdict, or (still running) saves `open` marked late.
  * Throws when the conversation cannot be made or the submission fails (the state is then still `current`).
  */
 async function investigateBatch(batch: any[], waiting: number, current: TriageState, after: TriageState): Promise<TriageState> {
@@ -683,9 +726,19 @@ async function investigateBatch(batch: any[], waiting: number, current: TriageSt
 	// Saved only now that the investigation is submitted (E005): if the conversation or the submission failed, the
 	// same alerts are taken again at the next tick instead of being marked seen and lost.
 	const submitted: TriageState = { ...after, incidents: withIncident(after.incidents, key, { n, at: new Date().toISOString(), ...(rec?.last ? { last: rec.last } : {}) }) };
-	saveTriageState({ ...submitted, open: { id: Number(sub.id), n: batch.length, key, conv: name } });
+	const open: TriageOpen = { id: Number(sub.id), n: batch.length, key, conv: name, since: new Date().toISOString() };
+	saveTriageState({ ...submitted, open });
 	log(`triage: investigating ${batch.length} alert(s)${waiting ? ` (${waiting} more waiting)` : ""} in ${name}, submission ${sub.id}`);
-	const summary = await postTriageReport(await settle(conv, sub, TRIAGE_WAIT_S), sub.id);
+	const r = await settle(conv, sub, TRIAGE_WAIT_S);
+	if (r.status === "working") {
+		// I1: still running after the wait. Not cancelled, so it stays the one investigation in flight: no report now,
+		// and nothing new starts until it settles (or OPEN_GIVE_UP_MS passes); its report will be marked late.
+		const still: TriageState = { ...submitted, open: { ...open, late: true } };
+		saveTriageState(still);
+		log(`triage: ${name} still running after ${TRIAGE_WAIT_S / 60} min; its report will be posted, marked late, when it settles`);
+		return still;
+	}
+	const summary = await postTriageReport(r, sub.id, { conv: name });
 	const done = withVerdict(submitted, key, summary);
 	saveTriageState(done); // reported: the investigation is no longer open
 	return done;
@@ -695,32 +748,35 @@ async function triageTick() {
 	triageBusy = true;
 	try {
 		const st = triageState();
-		// E061: an investigation submitted before a restart. pi-durable resumes its run, but its report used to be posted
-		// only by the tick that awaited it, which died with the old process: the answer stayed in the triage transcript,
-		// never reached the Watch feed or a notification, and its alerts were already marked seen. Settle and post it
-		// first; new alerts wait for the next tick. The record is cleared whatever happens (a submission or conversation
-		// that is gone, or an error), so a bad record cannot block triage on every tick.
+		// An open investigation: one left by a restart (E061: pi-durable resumes its run, but its report was posted only by
+		// the tick that awaited it) or one the 15-minute wait gave up on (I1: its run keeps going). While its submission
+		// is queued or placed, nothing new starts this tick (new alerts stay pending: the cursor does not move). Once it has
+		// settled, its report is posted (marked late if the wait gave up on it) and its SUMMARY becomes its key's verdict;
+		// the record is then cleared whatever happened, so a bad record cannot block triage on every tick (triage-open.ts).
 		if (st.open) {
-			const { id, n } = st.open;
-			let verdict: string | undefined;
+			const open = st.open;
 			// Prove the state file can be written first: if clearing the record afterwards failed, every tick would post
 			// the same report and notification again. Until it can be written, nothing is posted.
 			saveTriageState(st);
-			try {
-				const sub: any = await harness.submission(posInt(id, "triage submission id") as any, context);
-				const record: any = sub ? await sub.status(context) : undefined;
-				const conv = record ? await harness.conversation(posInt(record.conversationId, "conversation id") as any, context) : undefined;
-				if (!sub || !conv) log(`triage: open investigation (submission ${id}) not found after a restart; its report is lost`);
-				else {
-					log(`triage: finishing investigation ${id} (${n} alert(s)) left open by a restart`);
-					if (st.open.conv) classOfCall.register(st.open.conv, Number(conv.id));
-					verdict = await postTriageReport(await settle(conv, sub, TRIAGE_WAIT_S), id);
-				}
-			} catch (e: any) {
-				log(`triage: open investigation (submission ${id}) could not be finished: ${String(e?.message ?? e).slice(0, 200)}`);
-			}
+			const outcome = await checkOpen(open, {
+				status: async (id) => {
+					const sub: any = await harness.submission(posInt(id, "triage submission id") as any, context);
+					return sub ? String(((await sub.status(context)) as any)?.status ?? "") || undefined : undefined;
+				},
+				finish: async (id) => {
+					const sub: any = await harness.submission(posInt(id, "triage submission id") as any, context);
+					const record: any = await sub.status(context);
+					const conv = await harness.conversation(posInt(record.conversationId, "conversation id") as any, context);
+					if (!conv) throw new Error("its conversation is gone");
+					log(`triage: finishing investigation ${id} (${open.n} alert(s))${open.late ? ", late" : ""}`);
+					return settle(conv, sub, 5);
+				},
+				post: (r, id, o) => postTriageReport(r, id, o),
+				log, now: () => Date.now(),
+			});
+			if (outcome.kind === "busy") return;
 			const { open: _done, ...rest } = st;
-			saveTriageState(withVerdict(rest, st.open.key, verdict));
+			saveTriageState(withVerdict(rest, open.key, outcome.verdict));
 			return;
 		}
 		const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [] };
@@ -784,7 +840,7 @@ createServer(guarded(async (req, res) => {
 			// runner stops on a missing flag, so an unknown state is never read as idle.
 			let busy: boolean | undefined;
 			try { busy = (await harness.inspect(context)).submissions.length > 0; } catch { busy = undefined; }
-			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: AGENT_PHASE, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...(await namesMap()) }, ...(busy === undefined ? {} : { busy }) });
+			return send(res, 200, { model: MODEL_ID, llm: OLLAMA_URL, broker: BROKER_URL, phase: AGENT_PHASE, read_only: false, writes: "owner-approved plans only", approval_ttl_s: APPROVAL_TTL_S, conversations: { ops: root.id, ...statusNames(await namesMap(), await archivedMap()) }, ...(busy === undefined ? {} : { busy }) });
 		}
 		if (req.method === "GET" && url.pathname === "/api/conversations") {
 			return send(res, 200, { ops: root.id, ...(await namesMap()) });
@@ -793,7 +849,10 @@ createServer(guarded(async (req, res) => {
 		// archive/restore of any ticked conversations. GET /api/conversations keeps its names → ids shape (CLI, MCP).
 		if (req.method === "GET" && url.pathname === "/api/conversations/list") {
 			const ids: Record<string, number> = { ops: Number(root.id), ...(await namesMap()) };
-			return send(res, 200, { auto_days: AUTO_ARCHIVE_DAYS, protected: ARCHIVE_PROTECTED, conversations: conversationList(ids, await archivedMap(), await lastActiveAll(Object.keys(ids))) });
+			// I2: archived conversations show their stored last_active (conversationList falls back to it); only the others'
+			// entries are read, so the list's cost does not grow with archived incident conversations.
+			const arch = await archivedMap();
+			return send(res, 200, { auto_days: AUTO_ARCHIVE_DAYS, protected: ARCHIVE_PROTECTED, conversations: conversationList(ids, arch, await lastActiveAll(Object.keys(ids).filter((n) => !Object.hasOwn(arch, n)))) });
 		}
 		if (req.method === "POST" && url.pathname === "/api/conversations/archive") {
 			const ids: Record<string, number> = { ops: Number(root.id), ...(await namesMap()) };
@@ -805,6 +864,8 @@ createServer(guarded(async (req, res) => {
 		if (req.method === "POST" && (m = url.pathname.match(new RegExp(`^/api/conversations/${NAME}/messages$`)))) {
 			const body = await readBody(req);
 			if (typeof body.text !== "string" || !body.text.trim()) throw new HttpError(400, "text is required");
+			const refused = askRefusal(m[1]); // I3: the console and the CLI cannot write to an incident-* conversation
+			if (refused) throw new HttpError(403, refused);
 			await restoreOnUse(m[1]);
 			const conv = await conversationByName(m[1], true);
 			const draft: any = { type: "input", content: body.text };

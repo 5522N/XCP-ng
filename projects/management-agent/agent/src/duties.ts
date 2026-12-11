@@ -28,7 +28,8 @@ import { Ledger, ledgerItemsOrPlain, type LedgerDoc, type LedgerFeedItem } from 
  *  that triage leaves alone (it stays an alert in the feed). Items from before the ledger have neither.
  *  scope (roadmap 1.2, incidents.ts): the VM the event concerned, or "host", copied from the duty's Event (scopeItems);
  *  absent when the event named none (or on items from before), and then the item folds only into a host-wide window. */
-export type FeedItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string; fp?: string; repeat?: boolean; scope?: string };
+/** conv (task 3b, M6): on a triage report, the per-incident conversation it came from (a code-written name). */
+export type FeedItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string; fp?: string; repeat?: boolean; scope?: string; conv?: string };
 /** pending (W0.6): the duty has nothing to judge yet (the firmware duty before the broker's first check). `ok` stays true then,
  *  so nothing counts it as a problem; the readers (console, CLI, status) show "pending" instead of "ok". */
 type DutyStatus = { last: string; ok: boolean; summary: string; next: string; pending?: boolean };

@@ -138,6 +138,22 @@ entriesReply = { conversation: "lab", entries: [
 	check("0.1: the description says a submission id means still working: poll agent_submission with wait_s 50 or less",
 		/still working/i.test(t.description) && /agent_submission/.test(t.description) && /50/.test(t.description), t.description);
 }
+// Task 3b fix round 1 (I3): agent_ask refuses an incident-* conversation (read-only: the automatic investigation's).
+{
+	const seen: any[] = [];
+	const m3 = createMcp({ log: () => {}, ask: async (...a: any[]) => { seen.push(a); return { submission_id: 5, status: "done", answer: "x" }; },
+		submission: async () => ({}), status: async () => ({}), approvals: async () => ({}), watch: async () => ({}), entries: async () => ({}), activity: async () => ({}) } as any);
+	const rpc = async (body: unknown) => { const req = fakeReq("POST"), res = fakeRes(); const done = m3.handle(req, res); req.emit("data", JSON.stringify(body)); req.emit("end"); await done; return JSON.parse(res.body); };
+	const { INCIDENT_READ_ONLY, askRefusal } = await import("../src/archive.ts");
+	const r = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agent_ask", arguments: { text: "is the fan fixed?", conversation: "incident-hardware-host-3" } } });
+	check("3b: agent_ask to incident-* is refused with the read-only line, and nothing is submitted", seen.length === 0 && JSON.stringify(r).includes(INCIDENT_READ_ONLY), JSON.stringify(r).slice(0, 300));
+	await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "agent_ask", arguments: { text: "hi", conversation: "incidental" } } });
+	check("3b: only the incident- prefix is reserved (incidental is asked as usual)", seen.length === 1 && seen[0][0] === "incidental");
+	check("3b: askRefusal: incident-* refused, every other name allowed", askRefusal("incident-x-1") === INCIDENT_READ_ONLY && askRefusal("ops") === undefined && askRefusal("triage") === undefined);
+	const src = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("3b: main.ts refuses incident-* on the MCP ask and on POST /api/conversations/<name>/messages (console, CLI)",
+		(src.match(/const refused = askRefusal\((name|m\[1\])\);[^\n]*\n\t*if \(refused\) throw new HttpError\(403, refused\);/g) ?? []).length === 2);
+}
 
 // ---- E020: agent_watch's description names every standing duty (duties.ts) and the triage reports, and warns
 // that the feed may quote guest logs.

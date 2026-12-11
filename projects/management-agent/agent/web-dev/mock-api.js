@@ -10,12 +10,14 @@ import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mo
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
 const TRIAGE = [{ id: 1, role: "user", text: "Alert from guard: sbx-alpha-03 probed 14 ports on the backend network." }, { id: 2, role: "assistant", text: "**Lead:** the probes came from a port scanner started inside the sandbox at 18:51. It was contained (paused) at 18:52; nothing reached the backend VMs. Releasing it needs the owner's Touch ID." }];
-const transcripts = new Map([["ops", MOCK_TRANSCRIPT.slice()], ["triage", TRIAGE], ["lab-03-setup", []], ["old-drill", [{ id: 1, role: "user", text: "Run the restore drill on test-arch-01." }]]]);
+const transcripts = new Map([["ops", MOCK_TRANSCRIPT.slice()], ["triage", TRIAGE], ["lab-03-setup", []], ["old-drill", [{ id: 1, role: "user", text: "Run the restore drill on test-arch-01." }]],
+	// Task 3b: a per-incident triage conversation (read-only in the console; the agent refuses messages to it).
+	["incident-guard-web-01-1", [{ id: 1, role: "assistant", text: "SUMMARY: expected: a planned scan of web-01." }]]]);
 // Archiving (agent src/archive.ts): "old-drill" starts archived by the automatic sweep; the rules mirror the agent's
 // (ops refused, unknown names refused, a message restores). lastUsed: hours since each conversation was used.
 const PROTECTED = ["ops", "watch", "triage"];
 const archived = new Map([["old-drill", { at: new Date(Date.now() - 2 * 86400_000).toISOString(), by: "auto" }]]);
-const lastUsedH = { ops: 0.2, triage: 5, "lab-03-setup": 30, "old-drill": 130 };
+const lastUsedH = { ops: 0.2, triage: 5, "lab-03-setup": 30, "old-drill": 130, "incident-guard-web-01-1": 2 };
 const convRows = () => [...transcripts.keys()].sort((a, b) => (a === "ops" ? -1 : b === "ops" ? 1 : a.localeCompare(b))).map((k) => {
 	const a = archived.get(k);
 	return { name: k, id: MOCK_MISC.conversations[k] ?? transcripts.get(k).length, last_active: new Date(Date.now() - (lastUsedH[k] ?? 0) * 3600_000).toISOString(),
@@ -151,6 +153,8 @@ export async function mockApi(path, opts = {}) {
 	const msg = p.match(/^\/api\/conversations\/([^/]+)\/messages$/);
 	if (msg) {
 		const conv = decodeURIComponent(msg[1]);
+		// As the agent (archive.ts askRefusal, fix round 1 I3): incident-* is reserved for the automatic investigation.
+		if (conv.startsWith("incident-")) return { status: 403, body: { error: "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)" } };
 		archived.delete(conv); // a message to an archived conversation restores it (as the agent does)
 		if (!transcripts.has(conv)) transcripts.set(conv, []);
 		const t = transcripts.get(conv);

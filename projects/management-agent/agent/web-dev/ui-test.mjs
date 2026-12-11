@@ -290,6 +290,15 @@ await ev(`(() => { const i = document.querySelector("#new-conv-name"); i.value =
 await ev(`(() => { const p = document.querySelector("#prompt"); p.value = "first message"; document.querySelector("#composer").requestSubmit(); return true; })()`); await wait(2500);
 check("a new conversation appears in the rail after its first message", (await ev(`[...document.querySelectorAll("#conv-list button")].some((b) => b.textContent.startsWith("mock-new"))`)) === true);
 await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("ops")).click(), true`); await wait(400);
+// Task 3b fix round 1 (I3): incident-* conversations are read-only in the console.
+await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("incident-guard-web-01-1")).click(), true`); await wait(500);
+check("3b: an incident conversation opens with the composer disabled and the read-only line as its placeholder",
+	(await ev(`document.querySelector("#prompt").disabled && document.querySelector("#send").disabled`)) === true && /read-only: they belong to the automatic investigation/.test(await ev(`document.querySelector("#prompt").placeholder`)));
+await ev(`[...document.querySelectorAll("#conv-list button")].find((b) => b.textContent.startsWith("ops")).click(), true`); await wait(400);
+check("3b: back in ops the composer is enabled with its usual placeholder", (await ev(`!document.querySelector("#prompt").disabled && !document.querySelector("#send").disabled`)) === true && /Ask about vmh000/.test(await ev(`document.querySelector("#prompt").placeholder`)));
+await ev(`(() => { const i = document.querySelector("#new-conv-name"); i.value = "incident-mine-1"; document.querySelector("#new-conv").requestSubmit(); return true; })()`); await wait(300);
+check("3b: a new conversation named incident-* is refused (the rail stays on ops)", /read-only/.test(await ev(`document.querySelector("#new-conv-name").validationMessage`)) && (await ev(`document.querySelector("#conv-title").textContent`)) === "ops");
+await ev(`(document.querySelector("#new-conv-name").value = "", document.querySelector("#new-conv-name").setCustomValidity(""), true)`);
 
 // Phase 12: the hardware section of the host tab (GET /v1/hardware through the "hardware" view verb).
 await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(900);

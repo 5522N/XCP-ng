@@ -19,6 +19,27 @@ export const INCIDENT_ARCHIVE_HOURS = 24;
 /** The name prefix of per-incident triage conversations (same value as triage-context.ts INCIDENT_PREFIX; kept here as a
  *  literal so this module stays free of imports, tests/archive-test.ts checks the two agree). */
 export const INCIDENT_NAME_PREFIX = "incident-";
+/** The one line every owner ask path gives for an "incident-*" name (fix round 1, I3): the prefix is reserved for the
+ *  automatic investigation, whose conversations are read-only to everyone else (a question there would be classed triage,
+ *  get 8 turns and no change tools). */
+export const INCIDENT_READ_ONLY = "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)";
+/** The refusal for an owner message to `name`, or undefined when it may be sent. */
+export function askRefusal(name: string): string | undefined {
+	return typeof name === "string" && name.startsWith(INCIDENT_NAME_PREFIX) ? INCIDENT_READ_ONLY : undefined;
+}
+/** The names → ids map the status routes return (fix round 1, I2): archived "incident-*" names are left out, so the reply
+ *  (which an MCP client reads into its context) does not grow with every investigation. Other names are kept. */
+export function statusNames(map: Record<string, number>, archived: ArchiveMap): Record<string, number> {
+	const out: Record<string, number> = {};
+	for (const k of Object.keys(map)) if (Object.hasOwn(map, k) && !(k.startsWith(INCIDENT_NAME_PREFIX) && Object.hasOwn(archived, k))) out[k] = map[k];
+	return out;
+}
+/** The incident key in an "incident-<key>-<n>" name, or undefined for any other name (M5: the archive sweep falls back to
+ *  the key's record time for an incident conversation with no entries). */
+export function incidentKeyOfName(name: string): string | undefined {
+	const m = /^incident-([a-z0-9][a-z0-9-]*)-\d+$/.exec(name);
+	return m ? m[1] : undefined;
+}
 /** Never archived by the sweep: "ops" is the root conversation; "watch" runs the standing duties and "triage" is
  *  written to on every new alert, so they are in use whether or not anyone reads them. */
 export const ARCHIVE_PROTECTED: readonly string[] = ["ops", "watch", "triage"];
