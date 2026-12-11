@@ -3,10 +3,11 @@
 // scripts/lib/cycle-state.py; task 10 cross-checks them against the writer), copied into a temporary folder of this
 // process with mode 600 (git checks them out 644, which the reader refuses). Nothing here reads the live state folder.
 // Called from broker.ts --selftest with the self-test's check().
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
 	cleanReason, cycleStatePath, FW_RESUME_LOOK_TEXT, guestsUpEligible, guestsUpRefusal, guestsUpSummary, MAINT_FINAL, MAINT_POWEROFF_TEXT,
 	MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, MAINT_STEPS, maintenanceRefusal, maintenanceSummary,
@@ -68,6 +69,8 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 			["f-done.json", "firmware", "firmware", "done", true, true, false, null],
 			["f-failed.json", "firmware", "firmware", "failed", true, true, false, null],
 			["f-stopped.json", "firmware", "firmware", "stopped", true, false, false, null],
+			// I1 (fix round 1): pkg_name and up_dir are "" until the package is on dom0; the record still reads.
+			["f-host_back-nopkg.json", "firmware", "firmware", "host_back", false, true, false, null],
 		];
 		const wrong: string[] = [];
 		for (const [f, job, mode, last, final, down, held, offAt] of table) {
@@ -83,7 +86,7 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 		const rl = read("run-line.json");
 		const runOk = rl.ok && rl.st.run?.pid === 5151 && rl.st.last === "host_off";
 		check("maintenance: each fixture step reads with the right last, final, reached_down, guests_held, guests order, run",
-			wrong.length === 0 && runOk && table.length === 22, wrong.join(" | ") || (rl.ok ? J(rl.st.run) : rl.why));
+			wrong.length === 0 && runOk && table.length === 23, wrong.join(" | ") || (rl.ok ? J(rl.st.run) : rl.why));
 
 		// ---- refusals of the reader ----
 		const why = (r: ReturnType<typeof readCycleState>) => (r.ok ? "ok" : r.why);
@@ -93,7 +96,7 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 		};
 		// More shapes the writer never makes: an unknown key on a step line, a run line with an extra key, a plan id
 		// that differs from the file name, a firmware record without its fields, a bad id argument, a symlink, > 1 MiB.
-		const custom = (name: string, text: string) => { const sd = join(root, `c_${name}`); mkdirSync(join(sd, "maintenance"), { recursive: true }); const f = cycleStatePath(sd, PLAN); writeFileSync(f, text, { mode: 0o600 }); return sd; };
+		const custom = (name: string, text: string) => { const sd = join(root, `c_${name}`); mkdirSync(join(sd, "maintenance"), { recursive: true, mode: 0o700 }); const f = cycleStatePath(sd, PLAN); writeFileSync(f, text, { mode: 0o600 }); return sd; };
 		const base = readFileSync(join(FIX, "m-guests_down.json"), "utf8");
 		const lines = base.trimEnd().split("\n");
 		res.key = why(readCycleState(custom("key", [...lines, J({ step: "host_rebooting", at: "2026-12-11T11:00:00Z", note: "x" })].join("\n") + "\n"), PLAN));
@@ -105,7 +108,7 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 		res.badid = why(readCycleState(root, "../../etc/passwd"));
 		res.big = why(readCycleState(custom("big", base + "\n".repeat(1024 * 1024)), PLAN));
 		{
-			const sd = join(root, "c_link"); mkdirSync(join(sd, "maintenance"), { recursive: true });
+			const sd = join(root, "c_link"); mkdirSync(join(sd, "maintenance"), { recursive: true, mode: 0o700 });
 			symlinkSync(cycleStatePath(place("m-done.json"), PLAN), cycleStatePath(sd, PLAN));
 			res.link = why(readCycleState(sd, PLAN));
 		}
@@ -114,28 +117,73 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 			&& res.key === "invalid" && res.runkey === "invalid" && res.plan === "invalid" && res.fwkeys === "invalid" && res.badid === "invalid"
 			&& res.big === "invalid" && res.link === "unreadable", J(res));
 
+		// ---- fix round 1: the reader mirrors the writer's load rules and refuses what is not a plain state file ----
+		{
+			const fr: Record<string, string> = {};
+			const r0 = JSON.parse(lines[0]);
+			const rest = lines.slice(1);
+			const doc = (first: unknown, more: string[] = rest) => [J(first), ...more].join("\n") + "\n";
+			fr.torn = why(readCycleState(custom("torn", base.trimEnd()), PLAN)); // whole JSON, but no final newline: a cut write
+			{
+				// A 0xff byte inside a guest name: a lenient decode would read it as U+FFFD, a valid name, so only a fatal
+				// UTF-8 decode refuses this file.
+				const sd = custom("utf8", base), b = Buffer.from(base, "utf8"), i = b.indexOf("guest-zeta") + 6;
+				writeFileSync(cycleStatePath(sd, PLAN), Buffer.concat([b.subarray(0, i), Buffer.from([0xff]), b.subarray(i)]), { mode: 0o600 });
+				fr.utf8 = why(readCycleState(sd, PLAN));
+			}
+			fr.dupuuid = why(readCycleState(custom("dupuuid", doc({ ...r0, guests: [r0.guests[0], { ...r0.guests[1], uuid: r0.guests[0].uuid }] })), PLAN));
+			fr.blank = why(readCycleState(custom("blank", doc({ ...r0, guests: [{ ...r0.guests[0], name: "   " }] })), PLAN));
+			fr.empty = why(readCycleState(custom("emptyname", doc({ ...r0, guests: [{ ...r0.guests[0], name: "" }] })), PLAN));
+			fr.rcstr = why(readCycleState(custom("rcstr", base + J({ step: "failed", at: "2026-12-11T11:00:00Z", rc: "1" }) + "\n"), PLAN));
+			fr.start = why(readCycleState(custom("start", base + J({ run: { pid: 9, start: "Fri; rm" }, at: "2026-12-11T11:00:00Z" }) + "\n"), PLAN));
+			fr.mflash = why(readCycleState(custom("mflash", base + J({ step: "flashed", at: "2026-12-11T11:00:00Z" }) + "\n"), PLAN));
+			const f0 = JSON.parse(fwBase[0]), fdoc = (first: unknown, more: string[] = fwBase.slice(1)) => [J(first), ...more].join("\n") + "\n";
+			fr.fhostoff = why(readCycleState(custom("fhostoff", fdoc(f0, [...fwBase.slice(1), J({ step: "host_off", at: "2026-12-11T11:00:00Z" })])), PLAN));
+			fr.fcomp = why(readCycleState(custom("fcomp", fdoc({ ...f0, component: "nic" })), PLAN));
+			fr.fupdir = why(readCycleState(custom("fupdir", fdoc({ ...f0, up_dir: "/etc" })), PLAN));
+			fr.fpkg = why(readCycleState(custom("fpkg", fdoc({ ...f0, pkg_name: "evil.rpm" })), PLAN));
+			fr.fkey = why(readCycleState(custom("fkey", fdoc({ ...f0, key: "Bad Key" })), PLAN));
+			// The maintenance folder: a symlink to a good folder, and a folder with group/other bits, are both refused.
+			{ const sd = join(root, "c_dirlink"); mkdirSync(sd, { recursive: true, mode: 0o700 }); symlinkSync(join(place("m-done.json"), "maintenance"), join(sd, "maintenance")); fr.dirlink = why(readCycleState(sd, PLAN)); }
+			{ const sd = place("m-host_back.json"); chmodSync(join(sd, "maintenance"), 0o755); fr.dir755 = why(readCycleState(sd, PLAN)); chmodSync(join(sd, "maintenance"), 0o700); fr.dir700 = why(readCycleState(sd, PLAN)); }
+			// I2: a FIFO at the state path. Read in a child process with a hard 10 s limit, so a regression shows as a FAIL
+			// here instead of hanging the whole self-test (the broker's event loop in real life).
+			{
+				const sd = join(root, "c_fifo"); mkdirSync(join(sd, "maintenance"), { recursive: true, mode: 0o700 });
+				execFileSync("/usr/bin/mkfifo", ["-m", "600", cycleStatePath(sd, PLAN)]);
+				const mod = pathToFileURL(join(HERE, "maintenance.ts")).href;
+				const code = `const m = await import(${J(mod)}); const r = m.readCycleState(${J(sd)}, ${J(PLAN)}); process.stdout.write(r.ok ? "ok" : r.why);`;
+				const c = spawnSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", code], { encoding: "utf8", timeout: 10_000 });
+				fr.fifo = c.error || c.signal ? `hung or killed (${c.signal ?? c.error?.message})` : String(c.stdout).trim() || `no output (exit ${c.status})`;
+			}
+			const inv = ["torn", "utf8", "dupuuid", "blank", "empty", "rcstr", "start", "mflash", "fhostoff", "fcomp", "fupdir", "fpkg", "fkey"];
+			check("maintenance: fix round 1: cut write, bad UTF-8, repeated uuid, blank name, string rc, bad run start, a step the job never writes and bad firmware fields → invalid; a symlinked or 755 maintenance folder and a FIFO → unreadable without hanging",
+				inv.every((k) => fr[k] === "invalid") && fr.dirlink === "unreadable" && fr.dir755 === "unreadable" && fr.dir700 === "ok" && fr.fifo === "unreadable", J(fr));
+		}
+
 		// ---- what the writer may legitimately write and the reader must accept (fail closed only on real damage) ----
 		{
 			// Python's isoformat() writes "+00:00" for UTC; a cycle without an agent gateway records agw_uuid ""; a zero-width
 			// space in an XO name label survives the writer (it strips only C0, DEL and C1). A newline in a name must not.
 			const ZWSP = String.fromCharCode(0x200b), NL = String.fromCharCode(10);
 			const r0 = JSON.parse(lines[0]);
-			const ok1 = readCycleState(custom("offset", [J({ ...r0, at: "2026-12-11T10:00:00.123456+00:00" }), ...lines.slice(1).map((l) => l.replace(/Z"/, '+00:00"'))].join("\n") + "\n"), PLAN);
+			const no3 = readCycleState(custom("offset", [J({ ...r0, at: "2026-12-11T10:00:00+00:00" }), ...lines.slice(1)].join("\n") + "\n"), PLAN);
+			const no4 = readCycleState(custom("fraction", [J({ ...r0, at: "2026-12-11T10:00:00.5Z" }), ...lines.slice(1)].join("\n") + "\n"), PLAN);
 			const ok2 = readCycleState(custom("noagw", [J({ ...r0, agw_uuid: "" }), ...lines.slice(1)].join("\n") + "\n"), PLAN);
 			const ok3 = readCycleState(custom("zwsp", [J({ ...r0, guests: [{ ...r0.guests[0], name: `guest${ZWSP}-zeta` }, ...r0.guests.slice(1)] }), ...lines.slice(1)].join("\n") + "\n"), PLAN);
 			const no1 = readCycleState(custom("nlname", [J({ ...r0, guests: [{ ...r0.guests[0], name: `guest${NL}-zeta` }, ...r0.guests.slice(1)] }), ...lines.slice(1)].join("\n") + "\n"), PLAN);
 			const no2 = readCycleState(custom("badtz", [J({ ...r0, at: "2026-12-11T10:00:00+01:00" }), ...lines.slice(1)].join("\n") + "\n"), PLAN);
 			const sumZw = ok3.ok ? guestsUpSummary(PLAN, ok3.st) : "";
-			check("maintenance: the reader accepts +00:00 stamps, an empty agw_uuid and a zero-width character in a name; refuses a newline in a name and a non-UTC offset",
-				ok1.ok && ok1.st.last === "guests_down" && ok2.ok && ok3.ok && ok3.st.guests[0].name === `guest${ZWSP}-zeta` && !sumZw.includes(ZWSP)
-				&& !no1.ok && no1.why === "invalid" && !no2.ok && no2.why === "invalid", J({ ok1: ok1.ok || ok1.detail, ok2: ok2.ok || ok2.detail, ok3: ok3.ok || ok3.detail, no1: no1.ok, no2: no2.ok }));
+			check("maintenance: the reader accepts an empty agw_uuid and a zero-width character in a name; refuses a newline in a name, any offset but Z and a fraction (the writer's stamp)",
+				!no3.ok && !no4.ok && ok2.ok && ok3.ok && ok3.st.guests[0].name === `guest${ZWSP}-zeta` && !sumZw.includes(ZWSP)
+				&& !no1.ok && no1.why === "invalid" && !no2.ok && no2.why === "invalid", J({ no3: no3.ok, no4: no4.ok, ok2: ok2.ok || ok2.detail, ok3: ok3.ok || ok3.detail, no1: no1.ok, no2: no2.ok }));
 		}
 
 		// ---- resumeDecision: every step × both jobs × the three verbs (and an unknown verb) ----
 		const steps = [...MAINT_STEPS, ...MAINT_FINAL];
 		const mk = (job: "maintenance" | "firmware", last: string | null): CycleState => ({
 			job, mode: job === "firmware" ? "firmware" : "reboot", plan: PLAN, steps: last ? ["recorded", last] : [], last,
-			final: last !== null && MAINT_FINAL.includes(last), reached_down: false, guests_held: false, guests: [], run: null, host_off_at: null });
+			final: last !== null && MAINT_FINAL.includes(last), ended: last !== null && MAINT_FINAL.includes(last), reached_down: false, guests_held: false, guests: [], run: null, host_off_at: null });
 		const expect = (verb: string, job: string, last: string | null): string => {
 			if (verb === "host_guests_up" || last === null || MAINT_FINAL.includes(last)) return "none";
 			if (!((verb === "host_maintenance" && job === "maintenance") || (verb === "host_firmware" && job === "firmware"))) return "look"; // mismatch: owner looks
@@ -155,7 +203,11 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 			&& resumeDecision("host_firmware", mk("firmware", "recorded")) === "resume" && resumeDecision("host_maintenance", mk("maintenance", "host_off")) === "resume"
 			&& resumeDecision("host_maintenance", mk("maintenance", "guests_down")) === "resume" && resumeDecision("host_maintenance", mk("maintenance", "stopped")) === "none"
 			&& resumeDecision("host_guests_up", mk("maintenance", "host_back")) === "none" && resumeDecision("host_maintenance", st("m-host_off.json")) === "resume"
-			&& resumeDecision("host_firmware", st("f-flashed.json")) === "look" && resumeDecision("host_maintenance", st("m-held_unhealthy.json")) === "none";
+			&& resumeDecision("host_firmware", st("f-flashed.json")) === "look" && resumeDecision("host_maintenance", st("m-held_unhealthy.json")) === "none"
+			// I1: an empty-package firmware record at host_back resumes. M1: a stopped line followed by more lines never does.
+			&& resumeDecision("host_firmware", st("f-host_back-nopkg.json")) === "resume"
+			&& st("m-stopped-then-more.json").last === "guests_up" && st("m-stopped-then-more.json").ended === true
+			&& resumeDecision("host_maintenance", st("m-stopped-then-more.json")) === "none" && resumeDecision("host_firmware", st("m-stopped-then-more.json")) === "none";
 		check("maintenance: resumeDecision table", bad.length === 0 && pinned && cells === 4 * 2 * 13, bad.slice(0, 6).join(" | "));
 
 		// ---- guestsUpEligible ----
@@ -202,11 +254,32 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 		seq.push(maintenanceRefusal(x, false)); x = { ...x, vms };
 		seq.push(maintenanceRefusal(x, false));
 		const want = [/^the operation lock is held: patch run \(patch\.lock\) second line$/, /not available/, /A1/, /A2/, /^the hardware monitor reports the host unreachable$/,
-			/^the hardware monitor has no fresh reading of the host$/, /^10 VM\(s\) are paused or suspended \(frozen-0 x Suspended, .*frozen-7 x Paused\)/, /^SITE_XO_UUID is not set/, /not in XO's list/];
+			/^the hardware monitor has no fresh reading of the host$/, /^10 VM\(s\) are paused, suspended or in an unknown power state \(frozen-0 x Suspended, .*frozen-7 x Paused\)/, /^SITE_XO_UUID is not set/, /not in XO's list/];
 		const orderOk = want.every((re, i) => re.test(seq[i] ?? "")) && seq[9] === null && !(seq[6] ?? "").includes("frozen-8");
 		const inLockOnly = maintenanceRefusal({ ...clean, lockHeld: "someone" }, true) === null && maintenanceRefusal({ ...clean, lockHeld: "someone", hw: null }, true) !== null;
 		check("maintenance: maintenanceRefusal names each refusal in order; inLock skips only the lock; a clean input → null",
 			orderOk && inLockOnly && maintenanceRefusal(clean, false) === null && seq.every((s) => s === null || !CTRL.test(s)), J(seq));
+		// M4 (fix round 1): fail closed on types. Missing A1/A2 flags, a lower-case "paused", a power state the gate does
+		// not know, a VM with none, a non-object entry and an empty lock text all refuse; lower-case "running" passes.
+		{
+			const g4 = {
+				noflags: maintenanceRefusal({ ...clean, hw: { host_reachable: true } as any }, false),
+				a1str: maintenanceRefusal({ ...clean, hw: { ...hwOk, a1_open: "no" as any } }, false),
+				lower: maintenanceRefusal({ ...clean, vms: [...vms, { uuid: "0a1b2c3d-0000-4000-8000-000000000201", name: "guest-p", power_state: "paused" }] }, false),
+				unknown: maintenanceRefusal({ ...clean, vms: [...vms, { uuid: "0a1b2c3d-0000-4000-8000-000000000202", name: "guest-u", power_state: "Migrating" }] }, false),
+				nostate: maintenanceRefusal({ ...clean, vms: [...vms, { uuid: "0a1b2c3d-0000-4000-8000-000000000203", name: "guest-n" } as any] }, false),
+				notobj: maintenanceRefusal({ ...clean, vms: [...vms, null as any] }, false),
+				emptylock: maintenanceRefusal({ ...clean, lockHeld: "" }, false),
+				gEmptyLock: guestsUpRefusal({ lockHeld: "", hw: hwOk }, held, "failed", false),
+				gNoFlags: guestsUpRefusal({ lockHeld: null, hw: { host_reachable: true } as any }, held, "failed", false),
+				lowerOk: maintenanceRefusal({ ...clean, vms: vms.map((v) => ({ ...v, power_state: v.power_state.toLowerCase() })) }, false),
+				halted: maintenanceRefusal({ ...clean, vms: [...vms, { uuid: "0a1b2c3d-0000-4000-8000-000000000204", name: "guest-h", power_state: "Halted" }] }, false),
+			};
+			check("maintenance: fix round 1: the gates fail closed on missing or unknown hardware flags, power states and an empty lock text",
+				/A1/.test(g4.noflags ?? "") && /A1/.test(g4.a1str ?? "") && /guest-p paused/.test(g4.lower ?? "") && /guest-u Migrating/.test(g4.unknown ?? "")
+				&& /guest-n no state/.test(g4.nostate ?? "") && /1 VM\(s\)/.test(g4.notobj ?? "") && /^the operation lock is held: \(no holder text\)$/.test(g4.emptylock ?? "")
+				&& /^the operation lock is held/.test(g4.gEmptyLock ?? "") && /A1/.test(g4.gNoFlags ?? "") && g4.lowerOk === null && g4.halted === null, J(g4));
+		}
 
 		// ---- cleanReason ----
 		const cr = {
