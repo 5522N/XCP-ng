@@ -44,6 +44,9 @@ DOWN_OR_LATER = ("guests_down", "flashed", "host_off", "host_rebooting", "host_b
 REC_KEYS = {"v", "step", "at", "job", "mode", "plan", "boot0", "xo_uuid", "agw_uuid", "ap_prior", "guests"}
 FW_KEYS = {"key", "component", "version", "pkg_name", "up_dir"}
 NAME_MAX = 60
+# A guest whose name is empty or only control characters is stored under this placeholder, never dropped (a VM with no
+# name must neither vanish from the list nor block every cycle).
+UNNAMED = "(unnamed)"
 
 
 class Bad(Exception):
@@ -59,11 +62,14 @@ def full(rx, v):
 
 
 def clean_name(n):
-    """init: a guest name with control characters replaced by spaces, cut to NAME_MAX (as firmware-apply.sh did)."""
+    """init: a guest name with control characters replaced by spaces, cut to NAME_MAX (as firmware-apply.sh did); a
+    name that is then blank becomes UNNAMED."""
+    if n is None:
+        n = ""
     if not isinstance(n, str):
         raise Bad("a guest name is not a string")
-    n = "".join(" " if (ord(c) < 32 or ord(c) == 127 or 0x80 <= ord(c) < 0xA0) else c for c in n)
-    return n[:NAME_MAX]
+    n = "".join(" " if (ord(c) < 32 or ord(c) == 127 or 0x80 <= ord(c) < 0xA0) else c for c in n)[:NAME_MAX]
+    return n if n.strip() else UNNAMED
 
 
 def name_ok(n):
@@ -110,6 +116,10 @@ def check_recorded(r):
         seen.add(e["uuid"])
         if not name_ok(e["name"]):
             raise Bad("line 1: a guest name is empty, too long or holds a control character")
+    # cycle_record_guests refuses unless the XO VM is running, so it is always among the recorded guests: a record
+    # without it is a broken or shifted guest list.
+    if r["xo_uuid"] not in seen:
+        raise Bad("line 1: the XO VM is not among the recorded guests")
     if job == "firmware":
         if not full(FW_KEY, r["key"]):
             raise Bad("line 1: key")
@@ -152,9 +162,14 @@ def check_later(r, i):
 
 
 def read_all(f):
-    """Every line of <f> parsed and validated; refuses a missing, unreadable or malformed file."""
+    """Every line of <f> parsed and validated; refuses a missing, unreadable or malformed file, one not owned by this
+    user or readable by others, and one whose name (p-<id>.json) names another plan than its record."""
     try:
         fd = os.open(f, os.O_RDONLY | os.O_NOFOLLOW)
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            os.close(fd)
+            raise Bad("state file is not private to this user (owner or mode)")
         with os.fdopen(fd, "r", encoding="utf-8") as h:
             raw = h.read()
     except OSError as e:
@@ -172,6 +187,9 @@ def read_all(f):
             raise Bad("line %d is not JSON" % i)
         if i == 1:
             check_recorded(r)
+            m = re.fullmatch(r"(p-[a-z0-9]{10,40})\.json", os.path.basename(f))
+            if m and m.group(1) != r["plan"]:
+                raise Bad("the state file's name names another plan than its record")
         else:
             check_later(r, i)
         out.append(r)
@@ -187,10 +205,31 @@ def append(f, obj):
     except OSError as e:
         raise Bad("state file cannot be opened for appending: %s" % type(e).__name__)
     try:
-        os.write(fd, data)
+        write_all(fd, data)
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def write_all(fd, data):
+    """os.write until every byte is written (a short write is otherwise silent)."""
+    while data:
+        n = os.write(fd, data)
+        if n <= 0:
+            raise Bad("short write to the state file")
+        data = data[n:]
+
+
+def fsync_dir(f):
+    """fsync the folder holding <f>, so a newly created file's directory entry survives a power cut."""
+    try:
+        d = os.open(os.path.dirname(os.path.abspath(f)), os.O_RDONLY)
+        try:
+            os.fsync(d)
+        finally:
+            os.close(d)
+    except OSError:
+        pass  # best effort: the file itself is already fsynced
 
 
 def cmd_init(f, js):
@@ -223,10 +262,11 @@ def cmd_init(f, js):
         raise Bad("init: cannot create the state file: %s" % type(e).__name__)
     try:
         os.fchmod(fd, 0o600)  # whatever the umask
-        os.write(fd, data)
+        write_all(fd, data)
         os.fsync(fd)
     finally:
         os.close(fd)
+    fsync_dir(f)
 
 
 def cmd_step(f, step, kvs):

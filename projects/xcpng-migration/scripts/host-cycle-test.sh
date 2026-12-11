@@ -101,7 +101,8 @@ HCEOF
 #   noreboot      host-reboot is refused (dom0 keeps its old id)
 #   dies          after host-reboot dom0 answers once more with the old id, then never again
 #   ghost         a VM that is not a guest stays running (xe vm-list)
-#   nooff         host-shutdown has no effect (the iLO keeps reading On); with offsilent dom0 goes silent anyway
+#   nooff         host-shutdown has no effect (the iLO keeps reading On); with offsilent dom0 goes silent anyway, with
+#                 newid dom0 comes back with a new boot id (the host restarted instead of powering off)
 #   arcbad        the Linux Arc guest reports Disconnected
 cat > $B/ssh <<'HCEOF'
 #!/bin/zsh
@@ -125,7 +126,7 @@ case $cmd in
     l=""; [[ -e $S/ghost ]] && l="99999999-9999-4999-8999-999999999999,"
     for f in $S/pw/*(N); do [[ $(<$f) == running ]] && l+="${f:t},"; done; print -r -- "${l%,}" ;;
   *host-reboot*) [[ -e $S/noreboot ]] && exit 1; [[ -e $S/dies ]] && { touch $S/dead; exit 0; }; touch $S/rebooted; print running > $S/pw/$FWT_XO ;;
-  *host-shutdown*) if [[ -e $S/nooff ]]; then [[ -e $S/offsilent ]] && touch $S/silent; else touch $S/off; fi ;;
+  *host-shutdown*) if [[ -e $S/nooff ]]; then [[ -e $S/offsilent ]] && touch $S/silent; [[ -e $S/newid ]] && touch $S/rebooted; else touch $S/off; fi ;;
   *host-enable*) : ;;
   "azcmagent show"*) [[ -e $S/arcbad ]] && print "Agent Status   : Disconnected" || print "Agent Status   : Connected" ;;
   powershell*) cat > /dev/null; print "Connected" ;;
@@ -180,7 +181,7 @@ case $1 in
     boot0=11111111-1111-1111-1111-111111111111
     cycle_host_reboot_send; cycle_wait_boot $boot0 $T_DOM0_BACK; report $?; print -r -- "BOOT1 $boot1" ;;
   reboot-full) cycle_record_guests || exit 98; cycle_host_reboot; report $? ;;
-  poweroff) cycle_record_guests && cycle_guests_down || exit 98; : > $FWT_STATE/calls; cycle_host_poweroff; report $? ;;
+  poweroff) cycle_record_guests && cycle_guests_down || exit 98; : > $FWT_STATE/calls; rebooting=0; cycle_host_poweroff; report $? ;;
   poweroff-running) cycle_record_guests || exit 98; cycle_host_poweroff; report $? ;;
   up)
     run_uuids=($GA $AGW $GB $HC_GW $XO) vname=($GA guest-a $AGW agent-gw $GB guest-b $HC_GW guest-w $XO xo)
@@ -220,6 +221,43 @@ case $1 in
     cycle_state_init maintenance reboot p-testplan0004 || exit 96
     cycle_state_run; print -r -- "R $?"
     print -r -- "PID $$"; print -r -- "PS $(LC_ALL=C TZ=UTC /bin/ps -o lstart= -p $$ | sed -e 's/^ *//' -e 's/ *$//')" ;;
+  state-steps)
+    # HC_STEPS: the steps after "recorded"; HC_AP: the recorded prior autopilot state. Prints what a load restores.
+    fake_rec; ap_prior=${HC_AP:-on}
+    CYCLE_STATE=$(cycle_state_path $HC_PLAN) || exit 97
+    cycle_state_init maintenance reboot $HC_PLAN || exit 96
+    for s in ${=HC_STEPS}; do cycle_state_step $s || exit 95; done
+    down_uuids=() rebooting=7 ap_changed=7
+    cycle_state_load; print -r -- "L $?"
+    print -r -- "LD ${(j:,:)down_uuids}"; print -r -- "LR $rebooting"; print -r -- "LA $ap_changed"; print -r -- "LL $cs_last" ;;
+  load-bringback)
+    fake_rec
+    CYCLE_STATE=$(cycle_state_path p-testbring001) || exit 97
+    cycle_state_init maintenance reboot p-testbring001 || exit 96
+    down_uuids=() run_uuids=() CYCLE_STATE=""
+    cycle_state_load $HOME/.local/share/vmh000-xcpng/maintenance/p-testbring001.json; print -r -- "L $?"
+    cycle_bring_back ;;
+  load-exit)
+    # A firmware-style EXIT handler after a load: guests come back only when the host-down guard is clear.
+    fake_rec
+    CYCLE_STATE=$(cycle_state_path $HC_PLAN) || exit 97
+    cycle_state_init maintenance poweroff $HC_PLAN || exit 96
+    for s in ${=HC_STEPS}; do cycle_state_step $s || exit 95; done
+    cycle_state_load; print -r -- "L $? R $rebooting"
+    hc_exit() { if (( ${#down_uuids} )) && (( ! rebooting )); then cycle_bring_back; print -r -- "BROUGHT"; else print -r -- "HELD"; fi; }
+    trap hc_exit EXIT
+    exit 3 ;;
+  state-blank)
+    run_uuids=($GA $XO) vname=($GA "" $XO $'\t') xo_uuid=$XO agw_uuid="" boot0=11111111-1111-1111-1111-111111111111 ap_prior=on
+    CYCLE_STATE=$(cycle_state_path p-testblank001) || exit 97
+    cycle_state_init maintenance reboot p-testblank001; print -r -- "I $?"
+    run_uuids=() vname=()
+    cycle_state_load; print -r -- "L $?"
+    typeset -a nm=(); for u in $run_uuids; do nm+=("${vname[$u]-?}"); done
+    print -r -- "RUN ${(j:,:)run_uuids}"; print -r -- "NAMES ${(j:|:)nm}"
+    run_uuids=($GA) vname=($GA guest-a)
+    CYCLE_STATE=$(cycle_state_path p-testblank002) || exit 97
+    cycle_state_init maintenance reboot p-testblank002; print -r -- "N $?" ;;
   state-noop)
     fake_rec
     CYCLE_STATE=""
@@ -244,6 +282,7 @@ $XO xo" > $S/vms
   local u; for u in $GA $AGW $GB $GW $XO; do print running > $S/pw/$u; done
   local f; for f in "$@"; do touch $S/$f; done
   [[ -e $S/allhalted ]] && for u in $GA $AGW $GB $GW $XO; do print halted > $S/pw/$u; done   # flag: every VM halted
+  for u in $GA $AGW $GB $GW $XO; do [[ -e $S/halted-$u ]] && print halted > $S/pw/$u; done     # flag: one VM halted
   : > $S/calls
   print '{"enabled": true}' > $t/home/.local/share/vmh000-xcpng/autopilot.json
   out=$(env HOME=$t/home PATH=$B:$PATH FWT_STATE=$S FWT_XO=$XO HC_GA=$GA HC_GB=$GB HC_AGW=$AGW HC_GW=$GW \
@@ -289,6 +328,7 @@ run_d state-fw
 # Hand edits: a bad uuid, and a newline (JSON \n) in a name. Each copy must be refused by load with one ERROR line.
 sed -e "1s/\"uuid\":\"$GA\"/\"uuid\":\"not-a-uuid\"/" $F2 > $t/bad1.json
 sed -e '1s/"name":"guest a"/"name":"guest\\na"/' $F2 > $t/bad2.json
+chmod 600 $t/bad1.json $t/bad2.json   # private, so it is the content that is refused
 o1=$(/usr/bin/python3 -I $CS load $t/bad1.json 2>&1); r1=$?
 o2=$(/usr/bin/python3 -I $CS load $t/bad2.json 2>&1); r2=$?
 ! cmp -s $F2 $t/bad1.json && ! cmp -s $F2 $t/bad2.json && [[ $r1 == 1 && $o1 == "ERROR "* && $o1 != *$'\n'* && $r2 == 1 && $o2 == "ERROR "* && $o2 != *$'\n'* ]] &&
@@ -305,6 +345,49 @@ run_d state-noop
 [[ $(v E) == "0 0 0" && $(v D) == "0 0 0" && ! -e $MD/p-testplan0005.json && ! -e $MD/p-testplan0006.json ]] &&
   ok "state helpers are no-ops when CYCLE_STATE is empty" || bad "state no-ops: E '$(v E)' D '$(v D)'"
 [[ $(v D) == "0 0 0" && ! -e $MD/p-testplan0006.json ]] && ok "state helpers write nothing in a dry run (DRY=1)" || bad "state helpers wrote in a dry run"
+
+# ---------------- what a load restores (fix round 1, I1) ----------------
+# expected per last step: rebooting (host-down guard) and ap_changed with a prior state "on"; down_uuids is always
+# every recorded guest.
+lr_fail=""
+i=0
+for steps er ea in "-" 0 1  "guests_down" 0 1  "guests_down flashed" 1 1  "guests_down host_off" 1 1  "guests_down host_rebooting" 1 1 \
+    "guests_down host_rebooting host_back" 0 1  "guests_down host_back guests_up" 0 1  "guests_down host_back guests_up checks_ok" 0 1 \
+    "guests_down host_back guests_up checks_ok done" 0 0  "guests_down failed" 0 1  "guests_down host_off stopped" 0 1 \
+    "guests_down host_back held_unhealthy" 0 1; do
+  i=$((i+1))
+  HC_STEPS=${steps#-} HC_PLAN=p-teststep$(printf %04d $i) HC_AP=on run_d state-steps
+  [[ $(v L) == 0 && $(v LD) == "$GA,$GB,$XO" && $(v LR) == $er && $(v LA) == $ea ]] || lr_fail+="[$steps: L $(v L) D $(v LD) R $(v LR) A $(v LA)] "
+done
+HC_STEPS="guests_down host_off" HC_PLAN=p-teststepoff1 HC_AP=off run_d state-steps
+[[ $(v LA) == 0 && $(v LR) == 1 ]] || lr_fail+="[prior off: A $(v LA) R $(v LR)]"
+[[ -z $lr_fail ]] && ok "load at every step: down_uuids = all recorded guests; rebooting 1 only at host_off/host_rebooting/flashed; ap_changed 1 only for prior on and not done" ||
+  bad "load at every step: $lr_fail"
+
+run_d load-bringback halted-$GA
+[[ $(v L) == 0 ]] && has "xe vm-start uuid=$GA" && ! has "xe vm-start uuid=$GB" && ! has "xe vm-start uuid=$XO" &&
+  ok "load at recorded (a guest halted mid-shutdown), then cycle_bring_back: the halted guest is started, the running ones are not" || bad "load bring-back: ${out//$'\n'/ | } ${calls//$'\n'/ | }"
+
+HC_STEPS="guests_down host_off" HC_PLAN=p-testexit0001 run_d load-exit allhalted
+[[ $(v L) == "0 R 1" && $out == *HELD* ]] && ! has "xe vm-start" && ! has "xe vm-param-get" &&
+  ok "an EXIT after a load at host_off starts nothing (host-down guard restored)" || bad "load exit host_off: ${out//$'\n'/ | } ${calls//$'\n'/ | }"
+HC_STEPS="guests_down" HC_PLAN=p-testexit0002 run_d load-exit allhalted
+[[ $(v L) == "0 R 0" && $out == *BROUGHT* ]] && has "xe vm-start uuid=$XO" && has "xe vm-start uuid=$GA" &&
+  ok "control: an EXIT after a load at guests_down does start the guests" || bad "load exit guests_down: ${out//$'\n'/ | }"
+
+# ---------------- blank names and the XO VM (fix round 1, I2) ----------------
+run_d state-blank
+[[ $(v I) == 0 && $(v L) == 0 && $(v RUN) == "$GA,$XO" && $(v NAMES) == "(unnamed)|(unnamed)" && $(v N) == 1 ]] &&
+  [[ $out == *"state file: ERROR line 1: the XO VM is not among the recorded guests"* ]] &&
+  ok "init: two blank-named guests (one the XO VM) are both kept as (unnamed); a record without the XO VM is refused" || bad "blank names: ${out//$'\n'/ | }"
+
+# ---------------- the reader trusts only a private file of its own plan (M3) ----------------
+command cp -f $F2 $MD/p-otherplan0001.json && chmod 600 $MD/p-otherplan0001.json
+o1=$(/usr/bin/python3 -I $CS load $MD/p-otherplan0001.json 2>&1); r1=$?
+command cp -f $F2 $t/open.json && chmod 644 $t/open.json
+o2=$(/usr/bin/python3 -I $CS load $t/open.json 2>&1); r2=$?
+[[ $r1 == 1 && $o1 == *"names another plan"* && $r2 == 1 && $o2 == *"not private"* ]] &&
+  ok "cycle-state: load refuses a file named for another plan, and one readable by others" || bad "reader trust: '$o1' ($r1) '$o2' ($r2)"
 
 # ---------------- record ----------------
 run_d record
@@ -370,11 +453,19 @@ run_d poweroff-running
 
 run_d poweroff nooff
 r1=$(v RC) c1=$(v CODE) e1=0; has host-enable && e1=1
+g1=$(v REBOOTING)
 run_d poweroff nooff offsilent
-r2=$(v RC) c2=$(v CODE) e2=0; has host-enable && e2=1
+r2=$(v RC) c2=$(v CODE) e2=0; has host-enable && e2=1; g2=$(v REBOOTING)
 [[ $r1 == 20 && $c1 == not-off && $e1 == 1 && $r2 == 21 && $c2 == not-off && $e2 == 0 ]] &&
   ok "poweroff: iLO stays On and dom0 answers boot0 → 20, host-enable sent; iLO stays On and dom0 silent → 21, no host-enable" ||
   bad "poweroff not-off: $r1/$c1/enable $e1; $r2/$c2/enable $e2"
+run_d poweroff
+g0=$(v REBOOTING)
+[[ $g0 == 1 && $g1 == 0 && $g2 == 1 ]] && ok "poweroff: sets the host-down guard (rebooting=1); clears it only when the host was enabled again (20)" ||
+  bad "poweroff guard: off $g0, not-off/old id $g1, not-off/silent $g2"
+run_d poweroff nooff newid
+[[ $(v RC) == 21 && $(v DETAIL) == *"answers with a NEW boot id"* ]] && ! has host-enable &&
+  ok "poweroff: iLO stays On and dom0 has a new boot id → 21 with its own detail, no host-enable" || bad "poweroff newid: ${out//$'\n'/ | }"
 
 # ---------------- guests up ----------------
 run_d up allhalted arcbad

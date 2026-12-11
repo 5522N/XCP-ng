@@ -402,14 +402,18 @@ print(v if v in ("On", "Off") else "")' 2>/dev/null
 # cycle_host_poweroff: dom0 must run no VM but the control domain; then xe host-disable + host-shutdown; then the iLO
 # is read every 15 s for up to T_OFF s until PowerState reads Off.
 #   reads boot0, T_OFF T_CALL
+#   sets rebooting=1 (the host-down guard, as cycle_host_reboot_send does) once the shutdown is about to be sent, so an
+#   EXIT handler never starts guests against a host that is off or going off; back to 0 only on return 20
 #   returns 0 (the iLO reads Off), or with CYCLE_CODE/CYCLE_DETAIL set:
 #     1  running-vm: the running-VM check failed (nothing was sent)
 #     20 not-off: the iLO never read Off and dom0 still answers with boot0 (the shutdown did not happen): it has run
 #        xe host-enable; the caller brings the guests back (plan ruling 5)
-#     21 not-off: the iLO never read Off and dom0 does not answer (or answers with another id): it touches nothing more
+#     21 not-off: the iLO never read Off and dom0 does not answer, or answers with ANOTHER boot id (the host restarted;
+#        the detail says which): it touches nothing more
 cycle_host_poweroff() {
   local t0 o b
   cycle_assert_none_running || { CYCLE_CODE=running-vm; return 1; }
+  rebooting=1
   dom0 120 'h=$(xe host-list --minimal) && xe host-disable uuid=$h && xe host-shutdown uuid=$h' >/dev/null 2>&1
   say "host-shutdown sent (ssh exit $?); waiting for the iLO to read the power Off (at most ${T_OFF} s)"
   t0=$SECONDS
@@ -420,9 +424,14 @@ cycle_host_poweroff() {
   o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID ')
   b=${o#BOOTID }
   if [[ $b =~ '^[0-9a-f-]{36}$' && $b == $boot0 ]]; then
+    rebooting=0
     say "the host did not power off (same dom0 boot id after ${T_OFF} s): enabling the host again"
     dom0 $T_CALL 'h=$(xe host-list --minimal) && xe host-enable uuid=$h' >/dev/null 2>&1 || say "WARNING xe host-enable failed"
     cycle_fail not-off "the iLO did not read the power Off within ${T_OFF} s and dom0 still answers with its old boot id; host enabled again" 20
+    return
+  fi
+  if [[ $b =~ '^[0-9a-f-]{36}$' ]]; then
+    cycle_fail not-off "the iLO did not read the power Off within ${T_OFF} s and dom0 answers with a NEW boot id (the host restarted instead); guests not started" 21
     return
   fi
   cycle_fail not-off "the iLO did not read the power Off within ${T_OFF} s and dom0 does not answer" 21
@@ -466,7 +475,7 @@ cycle_state_init() {
     {job: $job, mode: $mode, plan: $plan, boot0: $boot0, xo_uuid: $xo, agw_uuid: $agw, ap_prior: $ap,
      guests: ($ARGS.positional as $p | [range(0; $p | length; 2) as $i | {uuid: $p[$i], name: $p[$i + 1]}])}
     + (if $job == "firmware" then {key: $key, component: $comp, version: $ver, pkg_name: $pkg, up_dir: $up} else {} end)' \
-       --args -- $g 2>/dev/null) || { say "state file: the recorded line could not be built"; return 1; }
+       --args -- "${g[@]}" 2>/dev/null) || { say "state file: the recorded line could not be built"; return 1; }
   cycle_cs init $CYCLE_STATE "$js"
 }
 
@@ -487,10 +496,16 @@ cycle_state_run() {
 # host_off step) and, for firmware, cs_fw_key cs_fw_component cs_fw_version cs_pkg_name cs_up_dir ("" for "-").
 # On success CYCLE_STATE is set to the file. Returns 1 (nothing set) when cycle-state.py refuses the file; a no-op
 # returning 0 when DRY is 1 or neither a file nor CYCLE_STATE is given.
-# NOT set by a load (the brief's list): down_uuids stays as it was (empty in a fresh process) and ap_changed stays 0. So
-# straight after a load cycle_bring_back / cycle_guests_up start and check NOTHING, and cycle_autopilot_restore does
-# nothing: a resuming caller must set down_uuids (e.g. to run_uuids once the guests went down) and ap_changed (from
-# ap_prior) itself, or this function must learn to (open question for the controller, Task 1 report).
+# A load also restores the cycle's working state (controller's ruling, Task 1 fix round 1):
+#   down_uuids = every recorded guest, on EVERY load (not only once guests_down is written: a job can die half-way
+#     through the shutdown loop with some guests already halted; cycle_bring_back skips the ones that run);
+#   rebooting = 1 when the last step is host_off, host_rebooting or flashed (the host is off, rebooting or not yet
+#     checked: no EXIT handler may start guests against it; the caller clears it once host_back is proven), else 0;
+#   ap_changed = 1 when the recorded prior state was on and the last step is not done (the old run may have ended
+#     without restoring it), else 0. A caller that ends held_unhealthy or stopped (with the host off) must set
+#     ap_changed=0 before it exits (plan ruling 7), first run or resumed alike. Residual: the file does not record
+#     whether a restore already happened, so a resume of a "failed" cycle switches the autopilot on again even if the
+#     owner switched it off by hand since.
 cycle_state_load() {
   local f=${1:-$CYCLE_STATE} o l
   [[ -z $f ]] || (( DRY )) && return 0
@@ -508,12 +523,14 @@ cycle_state_load() {
     [[ -n ${kv[$n]-} ]] || { say "state file: the reader gave no $n"; return 1; }
   done
   [[ ${kv[JOB]} != firmware ]] || (( ${#k} == 5 )) || { say "state file: the reader gave no FW line"; return 1; }
-  run_uuids=($ru) vname=("${(@kv)vn}")
+  run_uuids=($ru) vname=("${(@kv)vn}") down_uuids=($ru)
   xo_uuid=${kv[XO]} agw_uuid=${kv[AGW]#-} boot0=${kv[BOOT0]} ap_prior=${kv[AP]}
   cs_last=${kv[LAST]} cs_job=${kv[JOB]} cs_mode=${kv[MODE]} cs_plan=${kv[PLAN]} cs_final=${kv[FINAL]}
   cs_reached_down=${kv[REACHED_DOWN]} cs_host_off_epoch=${kv[HOSTOFF]#-}
   cs_fw_key="" cs_fw_component="" cs_fw_version="" cs_pkg_name="" cs_up_dir=""
   (( ${#k} == 5 )) && cs_fw_key=$k[1] cs_fw_component=$k[2] cs_fw_version=$k[3] cs_pkg_name=${k[4]#-} cs_up_dir=${k[5]#-}
+  rebooting=0; [[ $cs_last == (host_off|host_rebooting|flashed) ]] && rebooting=1
+  ap_changed=0; [[ $ap_prior == on && $cs_last != done ]] && ap_changed=1
   CYCLE_STATE=$f
   return 0
 }

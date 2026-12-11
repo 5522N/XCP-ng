@@ -82,9 +82,11 @@ here=${0:A:h}
 P=${here:h}
 # The host cycle (guests down, reboot, guests up, Arc) lives in the shared library since roadmap 2.1; sourcing it only
 # defines functions and declares its globals (run_uuids, down_uuids, vname, xo_uuid, rebooting, back_missing, …).
-# If it is missing the job is refused below, once refuse() exists (nothing has been read or changed by then).
+# If it is missing, or does not load whole (a cut copy stops part-way), the job is refused below, once refuse() exists
+# (nothing has been read or changed by then).
 hc_missing=0
-if [[ -r $here/lib/host-cycle.zsh ]]; then source $here/lib/host-cycle.zsh; else hc_missing=1; fi
+if [[ -r $here/lib/host-cycle.zsh ]]; then source $here/lib/host-cycle.zsh || hc_missing=1; else hc_missing=1; fi
+(( $+functions[cycle_state_load] && $+functions[cycle_bring_back] && $+functions[cycle_autopilot_restore] )) || hc_missing=1
 
 # ----- time limits (seconds) -----
 T_DL=1800          # package download
