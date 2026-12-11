@@ -58,7 +58,7 @@ export type Plan = {
 	/** Task 7: the owner's Stop of a host_maintenance cycle (who: one line, at most 60 characters). `pid` is the process
 	 *  the Stop signal (SIGUSR1) went to, once one was found; while unset, settle() tries again (a Stop in the job's first
 	 *  instant). */
-	stop?: { at: string; by: string; pid?: number };
+	stop?: { at: string; by: string; pid?: number; unsent?: string };
 	/** Task 7: the "start guests" card (host_guests_up) the broker proposed by itself for this cycle, and when. */
 	guests_up_plan?: string; guests_up_at?: string;
 };
@@ -1779,6 +1779,9 @@ export function createPlans(d: Deps) {
 		if (st?.run && pidIs(st.run.pid, st.run.start)) return st.run.pid;
 		return scriptSearch(p, p.job?.pidStart);
 	}
+	/** The guests the plan recorded when it was approved (resolved.guests of host_maintenance and host_firmware), as the
+	 *  lock first named them; [] when absent. */
+	const planGuests = (p: Plan): string[] => { const g = (p.resolved as any)?.guests; return Array.isArray(g) ? g.map((x: unknown) => String(x)) : []; };
 	/** Fix round 2 (I-A): point this plan's lock record at a live script `pid` (the wrapper that held it is gone). When the
 	 *  record is gone or someone else's, take the lock again if it is free, then point it; if that pointing fails, the
 	 *  broker's own record (on its own live pid, never stale) is released again. True when the lock now names the script. */
@@ -1791,8 +1794,12 @@ export function createPlans(d: Deps) {
 		return false;
 	}
 	/** Kept for a live script: re-point the lock (tried at every poll) and say so once; the "names the script" note only on
-	 *  success, the "unprotected" one once while it fails. */
+	 *  success, the "unprotected" one once while it fails. Task 10 (T7 review N1): a recorded Stop not yet delivered
+	 *  (stop.pid unset) goes to that script here, since settle()'s own re-send runs only while the wrapper lives. `pid` is
+	 *  proven to be this plan's script (liveScript: the run line's pid with its start time, or an exact-token process match
+	 *  started after the wrapper), never a wrapper; the plan is saved when the Stop was sent. */
 	function keepForLiveScript(p: Plan, pid: number, guests: string[]): "kept" {
+		if (p.verb === "host_maintenance" && p.stop && p.stop.pid === undefined && sendStop(p, pid)) save(p);
 		if (holdLockFor(p, pid, guests)) noteOnce(`live-ok:${p.id}:${pid}`, `plan ${p.id}: the job wrapper is gone but its script still runs (pid ${pid}); not resumed, left as it is; the lock now names the script`);
 		else noteOnce(`live-unprotected:${p.id}:${pid}`, `plan ${p.id}: the job wrapper is gone but its script still runs (pid ${pid}); not resumed; the operation lock could NOT be moved to it: the cycle runs unprotected (tried again at every poll)`);
 		return "kept";
@@ -1826,7 +1833,9 @@ export function createPlans(d: Deps) {
 			// before its script wrote `recorded`, or a state folder whose mode changed while the script runs.
 			const live = liveScript(p, null);
 			if (live === "unknown") { noteOnce(`ps:${p.id}`, `plan ${p.id}: the job wrapper is gone and the process list could not be read; not resumed, tried again at the next poll`); return "kept"; }
-			if (live !== null) return keepForLiveScript(p, live, []);
+			// Task 10 (T7 review N3): with no state file the lock, if it must be taken again, names the guests the plan
+			// recorded at approval (resolved.guests), as executeHostCycle/executeFirmware did, so the guard keeps its list.
+			if (live !== null) return keepForLiveScript(p, live, planGuests(p));
 			if (rs.why !== "missing") brokerPush(p, 2, pushSpec(p.verb)?.title ?? MAINT_PUSH_TITLE, STATE_BAD_TEXT);
 			return interrupted();
 		}
@@ -1915,16 +1924,30 @@ export function createPlans(d: Deps) {
 		if (rs.ok && rs.st.run && pidIs(rs.st.run.pid, rs.st.run.start)) return rs.st.run.pid;
 		return null;
 	}
-	/** Send the owner's Stop if a target is found; records its pid in p.stop (the caller saves). True when sent.
+	/** Fixed text on a Stop that can never be sent (N2): shown in the plan's stop record. */
+	const STOP_UNSENT_TEXT = "the Stop cannot be sent: the resumed job's start time was not recorded, so its script cannot be identified; stop it by hand";
+	/** Send the owner's Stop if a target is found (or to `known`, a pid the caller has proven to be this plan's script);
+	 *  records its pid in p.stop (the caller saves). True when sent, or when the plan changed (N2: marked unsendable).
 	 *  Fix round 1 (I3, controller's ruling): the owner's Stop is SIGUSR1. SIGTERM, SIGHUP and SIGINT to the script mean
 	 *  an EXTERNAL ending (a clean Mac shutdown sends SIGTERM to every process): the script then exits 143 with no final
 	 *  state line, so the broker resumes it after the restart instead of reading it as the owner's Stop. */
-	function sendStop(p: Plan): boolean {
-		const pid = stopTarget(p);
-		if (pid === null || !p.stop) return false;
+	function sendStop(p: Plan, known?: number): boolean {
+		if (!p.stop) return false;
+		const pid = known ?? stopTarget(p);
+		if (pid === null) {
+			// Task 10 (T7 review N2): a resumed job whose wrapper start was not recorded (ps did not answer at startJob) can
+			// never prove its run line current (stopTarget compares with that start), so the Stop could never go out while
+			// the wrapper lives. Said once in the broker log and on the plan (stop.unsent; true = changed, the caller saves).
+			if ((p.resumes ?? 0) > 0 && p.job && !p.job.pidStart) {
+				noteOnce(`stop-unsent:${p.id}`, `plan ${p.id}: Stop requested by ${p.stop.by} but it cannot be sent: the resumed job's start time was not recorded, so its script cannot be told from another process; stop it by hand`);
+				if (p.stop.unsent !== STOP_UNSENT_TEXT) { p.stop.unsent = STOP_UNSENT_TEXT; stopRequests.set(p.id, p.stop); return true; }
+			}
+			return false;
+		}
 		try { process.kill(pid, "SIGUSR1"); }
 		catch (e: any) { note(`plan ${p.id}: Stop could not signal pid ${pid}: ${clip(e)}`); return false; }
 		p.stop.pid = pid;
+		delete p.stop.unsent;
 		stopRequests.set(p.id, p.stop);
 		note(`plan ${p.id}: Stop requested by ${p.stop.by}; SIGUSR1 (the owner's Stop) sent to the cycle's script (pid ${pid})`);
 		return true;

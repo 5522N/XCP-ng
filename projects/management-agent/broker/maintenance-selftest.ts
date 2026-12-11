@@ -1095,6 +1095,65 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 			onlyDecoy === "interrupted" && d2.status === "executing" && lk?.holder === holderOf(id2) && lk?.pid === real.pid, J({ onlyDecoy, d2: d2.status, lk, real: real.pid }));
 	});
 
+	// ---- Task 10: deferred Task 7 review items N1, N2, N3 ----
+	await guarded("t10 stop pending, wrapper gone", async () => {
+		const H = hostWorld("hm10-stop-orphan");
+		termStub(H);
+		const id = await runCycle(H);
+		await waitText(join(plansDir(H), `${id}.log`), /started/);
+		const wrapper = H.disk(id).job.pid as number;
+		const ps = String(spawnSync("/bin/ps", ["-A", "-o", "pid=,ppid=,command="], { encoding: "utf8", env: { LC_ALL: "C" } }).stdout ?? "");
+		const script = ps.split("\n").map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).find((m) => m && Number(m[2]) === wrapper && m[3].includes("host-maintenance.sh"));
+		const spid = script ? Number(script[1]) : 0;
+		writeState(H, id, "m-guests_down.json", { pid: spid, start: lstart(spid) });
+		process.kill(wrapper, "SIGKILL"); // the wrapper dies; the script runs on
+		await sleep(200);
+		// A Stop recorded but never delivered (stop.pid unset), as after a resume or a Stop pressed when no script was found.
+		H.edit(id, (j: any) => { j.stop = { at: new Date().toISOString(), by: "owner (console)" }; });
+		await H.pp.poll();
+		const got = await waitFor(mark(H, id), 5000);
+		const d = H.disk(id);
+		check("N1: a pending Stop reaches the live script when the wrapper is dead (kept for a live script → SIGUSR1 to it; stop.pid saved)",
+			spid > 0 && got && d.stop?.pid === spid && H.w.notes.some((n: string) => n.includes(id) && n.includes("SIGUSR1")), J({ spid, got, stop: d.stop, s: d.status }));
+	});
+
+	await guarded("t10 stop unsendable", async () => {
+		const H = hostWorld("hm10-stop-unsent");
+		// the resumed job runs ~3 s and never writes its own run line
+		writeFileSync(join(H.w.dir, "scripts", "host-maintenance.sh"), 'if [[ $1 == resume ]]; then integer i=0; while (( i < 30 )); do sleep 0.1; i=i+1; done; fi\nprint -r -- "MAINT_OK poweroff"\n');
+		const id = await propose(H);
+		orphan(H, id);
+		writeState(H, id, "m-host_off.json");
+		await H.pp.poll(); // resumed: run 1, a live wrapper
+		const d1 = H.disk(id);
+		// ps did not answer when the resumed job started: no pidStart. Then the owner presses Stop.
+		H.edit(id, (j: any) => { delete j.job.pidStart; });
+		const v = H.pp.stop(id, "owner (console)");
+		await H.pp.poll(); await H.pp.poll();
+		const d2 = H.disk(id);
+		const notes = H.w.notes.filter((n: string) => n.includes(id) && n.includes("cannot be sent")).length;
+		await waitFor(r1(H, id).exit, 8000); await H.pp.poll();
+		check("N2: a resumed job with no recorded wrapper start → the Stop is never sent; said once in the broker log and on the plan (stop.unsent)",
+			d1.status === "resuming" && d1.resumes === 1 && v.stop?.pid === undefined && d2.stop?.pid === undefined && typeof d2.stop?.unsent === "string" && /cannot be sent/.test(d2.stop.unsent) && notes === 1,
+			J({ d1: [d1.status, d1.resumes], v: v.stop, d2: d2.stop, notes }));
+	});
+
+	await guarded("t10 missing state re-take", async () => {
+		const H = hostWorld("hm10-missing-retake");
+		writeFileSync(join(H.w.dir, "scripts", "host-maintenance.sh"), 'integer i=0; while (( i < 50 )); do sleep 0.1; i=i+1; done\n');
+		const id = await propose(H);
+		orphan(H, id);
+		H.w.lock = undefined; // the plan's lock record is gone (released or taken over and freed): it must be taken again
+		const real = spawn("/bin/zsh", [join(H.w.dir, "scripts", "host-maintenance.sh"), "resume", id], { stdio: "ignore" });
+		await sleep(300);
+		await H.pp.poll();
+		const d = H.disk(id), lk = structuredClone(H.w.lock);
+		try { real.kill("SIGKILL"); } catch {}
+		const want = d.resolved?.guests ?? [];
+		check("N3: no state file, live script, lock taken again → the lock names the plan's recorded guests (resolved.guests), not an empty list",
+			d.status === "executing" && lk?.holder === holderOf(id) && lk?.pid === real.pid && want.length > 0 && J(lk?.opts?.vms) === J(want), J({ s: d.status, lk, want }));
+	});
+
 	// ---- the auto-proposed "start guests" card ----
 	const cards = (x: any) => readdirSync(plansDir(x)).filter((f) => /^p-.*\.json$/.test(f)).map((f) => x.disk(f.slice(0, -5))).filter((p: any) => p.verb === "host_guests_up");
 	const ended = (x: any, id: string, planStatus: string) => x.edit(id, (j: any) => {
