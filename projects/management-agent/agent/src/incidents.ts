@@ -56,7 +56,19 @@ export type FoldedItem = { at: string; duty: string; text: string; scope?: strin
 /** One maintenance window. id: "lock:<since>" for a plain lock, "plan:<id>" for a plan (and for the lock a plan holds:
  *  one window per operation). from/to: epoch ms, to null while open. scope: "host" or the VM names. why: the lock's op or
  *  the plan's verb. recovered: when the recovery check was marked done (null until then). */
-export type Window = { id: string; from: number; to: number | null; scope: "host" | string[]; why: string; folded: FoldedItem[]; recovered: number | null };
+export type Window = { id: string; from: number; to: number | null; scope: "host" | string[]; why: string; folded: FoldedItem[]; recovered: number | null;
+	/** Task 4b (incidents-wire.ts): set when an alert of this window was kept out of triage (mode "on"); such a window
+	 *  always gets the real recovery check, whatever the mode is by then, so a withheld alert is never lost. */
+	withheld?: true;
+	/** Task 4b: what the recovery check did (or, in observe, would have done), for the console. */
+	outcome?: Outcome };
+/** kind: "all-clear" (line posted), "reinvestigated" (one batch through the triage seam), "observe" (recorded only),
+ *  "off" (not checked). still: folded alerts still wrong at the check. at: epoch ms. mode: the mode the check ran in. */
+export type Outcome = { kind: "all-clear" | "reinvestigated" | "observe" | "off"; still: number; at: number; mode: "observe" | "on" | "off" };
+const OUTCOME_KINDS = new Set(["all-clear", "reinvestigated", "observe", "off"]), OUTCOME_MODES = new Set(["observe", "on", "off"]);
+/** A stored outcome of the right shape (a hand-edited file could put anything there, and the console shows it). */
+export const validOutcome = (o: any): o is Outcome => !!o && typeof o === "object" && OUTCOME_KINDS.has(o.kind) && OUTCOME_MODES.has(o.mode)
+	&& Number.isSafeInteger(o.still) && o.still >= 0 && Number.isFinite(o.at);
 export type State = { version: 1; windows: Window[] };
 
 export function emptyState(): State { return { version: 1, windows: [] }; }
@@ -273,7 +285,12 @@ export function loadState(file: string, log: (m: string) => void): State {
 		if (s && typeof s === "object" && s.version === 1 && Array.isArray(s.windows) && s.windows.every(validWindow)) {
 			// Folded items with a mistyped scope or fp are dropped (the rest of the state is kept), with one log line.
 			let bad = 0;
-			const windows = (s.windows as Window[]).map((w) => { const folded = w.folded.filter(goodFolded); bad += w.folded.length - folded.length; return { ...w, folded }; });
+			const windows = (s.windows as Window[]).map((w) => {
+				const folded = w.folded.filter(goodFolded); bad += w.folded.length - folded.length;
+				// Task 4b's optional fields: kept only in their exact shapes (a bad one is dropped, the window kept).
+				const { withheld, outcome, ...rest } = w as any;
+				return { ...rest, folded, ...(withheld === true ? { withheld: true as const } : {}), ...(validOutcome(outcome) ? { outcome: { kind: outcome.kind, still: outcome.still, at: outcome.at, mode: outcome.mode } } : {}) };
+			});
 			if (bad) log(`incidents: state file: ${bad} folded item(s) with a mistyped scope or fp dropped`);
 			return { version: 1, windows };
 		}

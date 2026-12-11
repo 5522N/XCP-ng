@@ -144,6 +144,9 @@ type Deps = {
 	harness: any; context: any; broker: BrokerConfig; log: (m: string) => void;
 	conversationByName: (name: string, create: boolean) => Promise<any>;
 	simplify: (e: any) => any; textOf: (c: any) => string;
+	/** Task 4b: the Incidents block for /api/watch (incidents-wire.ts incidentsView: counts, duties, VM names from scope;
+	 *  never alert text). Optional so tests can build the UI without it. */
+	incidents?: () => unknown;
 };
 
 export function createUi(d: Deps) {
@@ -297,7 +300,7 @@ export function createUi(d: Deps) {
 			// Roadmap 0.5: the recurring section (top 10 open fingerprints, with their cleaned patterns; the console renders
 			// them as text, like the feed items).
 			const l = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
-			json(res, 200, { status: f.status, items: f.items.slice(-n).reverse(), recurring: recurringSection(l, Date.now()) });
+			json(res, 200, { status: f.status, items: f.items.slice(-n).reverse(), recurring: recurringSection(l, Date.now()), ...(d.incidents ? { incidents: d.incidents() } : {}) });
 			return true;
 		}
 		// ---- the recurring-alert ledger (roadmap 0.5): every fingerprint; ack / fixed are notes in the agent's store only

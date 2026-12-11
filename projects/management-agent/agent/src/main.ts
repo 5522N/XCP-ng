@@ -53,6 +53,8 @@ import { speedView } from "./speed.ts";
 import { createConversationClassifier, createScheduler, setSharedScheduler } from "./scheduler.ts";
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, askRefusal, autoArchiveCandidates, conversationList, incidentKeyOfName, lastActivity, lastCompaction, parseArchiveRequest, statusNames, type ArchiveMap } from "./archive.ts";
+import { loadState as loadIncidents, recoveryDue, saveState as saveIncidents, type State as IncidentsState } from "./incidents.ts";
+import { incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, runRecovery } from "./incidents-wire.ts";
 import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
 
 const context = BACKGROUND_CONTEXT;
@@ -80,6 +82,11 @@ const COMPACTION = resolveCompaction(MODEL_CONTEXT, MODEL_MAX_TOKENS, { reserve:
 const IDLE_COMPACT = idleCompactEnabled(process.env.IDLE_COMPACT);
 // Its threshold and idle period (model.conf AGENT_IDLE_COMPACT_THRESHOLD / _IDLE_S; defaults 32768 tokens, 300 s). The
 // threshold is never below the resolved keep-recent + 4096 (raised, and the start-up line says so).
+// Wave 1 speed task 4b (incidents-wire.ts): AGENT_INCIDENTS=observe|on|off in model.conf (INCIDENTS here), default observe.
+// Anything else stops the agent at start (model.sh refuses it at up.sh already).
+const INCIDENTS = incidentMode(process.env.INCIDENTS);
+/** The maintenance windows, their folded alerts and recovery outcomes (incidents.ts), in the agent's volume. */
+const INCIDENTS_STATE = "/data/incidents.json";
 const IDLE_COMPACT_SETTINGS = resolveIdleCompact({ threshold: process.env.IDLE_COMPACT_THRESHOLD, idleS: process.env.IDLE_COMPACT_IDLE_S }, COMPACTION.keepRecentTokens);
 /** Conversations the idle compactor is compacting now (ids): the classifier classes their summary requests background. */
 const idleCompactingIds = new Set<number>();
@@ -426,7 +433,7 @@ const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) =>
 const NAME = "([a-z0-9][a-z0-9-]{0,40})";
 // Duty tasks are owned by the "watch" conversation (created once, by name) and created once each.
 await Duties.ensure(harness, (await conversationByName("watch", true))!.id, context);
-const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf });
+const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow() });
 
 // ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
 async function entriesOf(name: string, after: number, limit: number) {
@@ -447,7 +454,15 @@ async function watchFeed(n: number) {
 	// Roadmap 0.5: the recurring section (top 10 open fingerprints). MCP gets counts and fingerprint ids only (no pattern or
 	// scope: they can quote guest text); the CLI's `ledger` and the console's /api/watch carry the patterns.
 	const l = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
-	return { status: f.status, items: f.items.slice(-n).reverse(), recurring: recurringForMcp(recurringSection(l, Date.now())) };
+	// Task 4b: the incidents summary for MCP is counts and window ids only (incidentsSummary: no why, scope or alert text).
+	return { status: f.status, items: f.items.slice(-n).reverse(), recurring: recurringForMcp(recurringSection(l, Date.now())), incidents: incidentsSummary(incidentsNow()) };
+}
+/** The console's Incidents block (task 4b): the state file read fresh (it is small and written once a tick at most); an
+ *  unreadable file gives the mode and an error line, never a failed Watch tab. */
+function incidentsNow() {
+	let st: IncidentsState | undefined;
+	try { st = loadIncidents(INCIDENTS_STATE, log); } catch { st = undefined; }
+	return incidentsView(st, INCIDENTS, Date.now());
 }
 const mcp = createMcp({
 	log,
@@ -759,9 +774,32 @@ async function triageTick() {
 			st = withVerdict(rest as TriageState, rec.key, outcome.verdict);
 			saveTriageState(st);
 		}
-		const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [] };
+		const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [], status: {} };
+		// Task 4b (incidents-wire.ts; rulings R1-R5): windows from the lock and plans (read every tick, i.e. every 60 s),
+		// then the feed folded into them. In "on" the folded alerts are masked in the list nextBatch sees; in "observe" and
+		// "off" the list is the feed as before. The state is saved BEFORE anything can move the triage cursor; if the
+		// incidents step fails in any way, this tick triages the whole feed (folding less is always the safe direction).
+		let triageItems: any[] = f.items as any[];
+		let inc: IncidentsState | undefined;
+		try { const r = await incidentsTick(f.items as any[]); inc = r.state; triageItems = r.triageItems; }
+		catch (e: any) { inc = undefined; triageItems = f.items as any[]; log(`incidents: step failed, every alert is triaged this tick: ${String(e?.message ?? e).slice(0, 160)}`); }
 		// One new submission per tick: the urgent lane (guard, containment) first when it is free, then the ordinary lane.
-		const pick = nextBatch(f.items as any[], st, Date.now());
+		const pick = nextBatch(triageItems, st, Date.now());
+		// Recovery checks that are due (incidents-wire.ts runRecovery): before the early return below (no new alerts is the
+		// normal state 10 minutes after a window), after the urgent lane (an urgent pick keeps the ordinary lane for the
+		// next tick) and BEFORE new ordinary alerts, so a steady stream of alerts cannot starve a recovery check.
+		if (inc && recoveryDue(inc, Date.now()).length) {
+			const l = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
+			const rec = await runRecovery(inc, INCIDENTS, l, f.status ?? {}, Date.now(), {
+				laneFree: () => !st.open && pick.lane !== "urgent",
+				// The seam (task 3b): after = current, built on the state as it is now (TWO CALLS IN ONE TICK rule).
+				investigate: async (batch) => { st = await investigateBatch(batch, 0, st, st, "ordinary"); },
+				log,
+			});
+			saveIncidents(INCIDENTS_STATE, rec.state);
+			for (const text of rec.posts) await postIncidentLine(text);
+			if (rec.submitted) return; // one submission per tick: new ordinary alerts wait for the next one
+		}
 		if (!pick.lane || !pick.plan) { if (pick.plan?.changed) saveTriageState(pick.plan.next); return; }
 		// The prompt text lives in triage-prompt.ts, shared with the eval harness (Wave 1.4), which re-renders it.
 		// The return value is the state now on disk: a later seam call in this tick (4b) must build on it (I-B).
@@ -769,6 +807,30 @@ async function triageTick() {
 	} catch (e: any) {
 		log(`triage: ${String(e?.message ?? e).slice(0, 200)}`);
 	} finally { triageBusy = false; }
+}
+/** Step 1 of the incidents (task 4b): read the lock and the plans (15 s each; a failed read is undefined, never
+ *  "not held", which would close the windows), update the windows, fold the feed, save the state. Returns the saved
+ *  state and the list for nextBatch (masked under "on"); throws when the state cannot be read or written. */
+async function incidentsTick(items: any[]): Promise<{ state: IncidentsState; triageItems: any[] }> {
+	const prev = loadIncidents(INCIDENTS_STATE, log);
+	const cfg = { url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 };
+	const [lock, plans] = await Promise.all([brokerGet(cfg, "lock").catch(() => undefined), brokerGet(cfg, "plans").catch(() => undefined)]);
+	const step = incidentStep(prev, lock as any, Array.isArray(plans) ? plans : undefined, items, INCIDENTS, Date.now());
+	if (JSON.stringify(step.state) !== JSON.stringify(prev)) saveIncidents(INCIDENTS_STATE, step.state);
+	return { state: step.state, triageItems: step.triageItems };
+}
+/** The all-clear line of a recovery check (incidents-wire.ts ALL_CLEAR): one info item in the Watch feed, duty
+ *  "incidents"; no notification (an all clear needs no action). Its text is code-written plus the lock's op or the
+ *  plan's verb (scrubbed one line), never alert or guest text. */
+async function postIncidentLine(text: string) {
+	try {
+		await harness.commit(async (tx: any) => {
+			const feed = await tx.doc(Feed);
+			feed.items.push({ at: new Date().toISOString(), duty: "incidents", level: "info", text: printableLines(scrubAll(text)).slice(0, 300) });
+			if (feed.items.length > 300) feed.items.splice(0, feed.items.length - 300);
+		}, context);
+		log(`incidents: ${text}`);
+	} catch (e: any) { log(`incidents: could not post "${text.slice(0, 120)}": ${String(e?.message ?? e).slice(0, 120)}`); }
 }
 setInterval(() => { triageTick().catch(() => {}); }, 60_000).unref();
 // Phase 11: approved plans with no waiting tool (console, sbx, MCP) that could not start at approval time (operation lock).
@@ -909,6 +971,7 @@ setTimeout(() => { archiveSweep(); setInterval(archiveSweep, 60 * 60_000); }, 2 
 // at most 10 minutes (then one log line, the marker cleared, the task left running); the id is marked meanwhile so its
 // summary request takes the background class.
 log(idleCompactLine(IDLE_COMPACT, IDLE_COMPACT_SETTINGS));
+log(incidentsLine(INCIDENTS));
 if (IDLE_COMPACT) startIdleCompactor({
 	conversations: async () => {
 		const map = await namesMap(), archived = await archivedMap();
