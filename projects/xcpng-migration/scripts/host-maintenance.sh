@@ -25,7 +25,8 @@
 # Lines, mode 600, folder 700; the only writer is lib/cycle-state.py; the broker reads it with maintenance.ts):
 #   1. HOSTMAINT_DRYRUN, the arguments, the lock (the broker's maintenance lock for THIS plan, held by this script's
 #      parent: plans.ts startJob's zsh -c wrapper); then site.conf (scripts/site.sh);
-#   2. refuse if a state file for this plan already exists (a second run would repeat the cycle; resume is Task 3);
+#   2. refuse if a state file for this plan already exists (a second run would repeat the cycle; a resume is the
+#      broker's "resume <plan id>", below);
 #   3. cycle_record_guests: the running guests from XO (refuse if any VM is Paused or Suspended, or the XO VM,
 #      SITE_XO_UUID, is not running) and dom0's boot id;
 #   4. cycle_autopilot_off; then the state file's "recorded" line (guests, boot id, the autopilot's prior state) and a
@@ -76,7 +77,10 @@
 #   and not be final; otherwise MAINT_FAILED <mode> state (<mode> from the file, "resume" when it cannot be read) with no
 #   host, guest or autopilot call and the file untouched. Then this run's own run line (before anything acts), and by
 #   the last step (whatever step a TERM left it at):
-#     recorded, guests_down: never a power action. Wait (T_DOM0_BACK) for dom0 to answer with a boot id. None: nothing
+#     recorded, guests_down: never a power action (fix round 1: after guests_down the back-out needs the old boot id,
+#       the host enabled and, for a power-off, the iLO On; otherwise the action is in flight: a reboot waits for its new
+#       boot id, a power-off for the iLO to read Off and then as host_off; see maint_resume_backout). Wait
+#       (T_DOM0_BACK) for dom0 to answer with a boot id. None: nothing
 #       is started, final failed with guests_held true, PUSH! "maintenance FAILED: resumed", "MAINT_FAILED <mode>
 #       resumed: dom0 did not answer; guests not started" (probably a power-off that landed before its marker). The
 #       OLD boot id: xe host-enable, every recorded guest that is halted started (XO first, the gateway, the rest), the
@@ -287,7 +291,10 @@ maint_finish() {
       maint_log FAILED "$code: $detail"
       maint_changes "FAILED $code: $detail"
       # A resume that backed out sends the back-out's own text only (plan ruling 3), never the generic FAILED push.
-      if [[ -n $fin_push ]]; then push "$fin_push"; else push -e "maintenance FAILED: $code"; fi ;;
+      # "-" = no push at all (a resume from recorded that found no guest down).
+      if [[ $fin_push == - ]]; then :
+      elif [[ -n $fin_push ]]; then push "$fin_push"
+      else push -e "maintenance FAILED: $code"; fi ;;
   esac
   final_done=1
   print -r -- "MAINT_FAILED $mode $code: ${detail[1,400]}"
@@ -339,7 +346,12 @@ on_exit() {
       # has gone down (the recorded line comes first). Only the autopilot may have been switched off: switch it back
       # on when it was on before (harmless if the switch had not happened yet; ap_changed may not be set yet).
       [[ $ap_prior == on ]] && { ap_changed=1; cycle_autopilot_restore; }
-      print -r -- "MAINT_FAILED ${mode:-$mode_safe} aborted: terminated before the cycle was recorded; nothing to resume, nothing shut down"
+      # Review m6: a resume or guests-up that is TERM'd before it acts changed nothing, but the cycle is not "unrecorded"
+      if [[ $kind == first ]]; then
+        print -r -- "MAINT_FAILED ${mode:-$mode_safe} aborted: terminated before the cycle was recorded; nothing to resume, nothing shut down"
+      else
+        print -r -- "MAINT_FAILED ${mode:-$mode_safe} aborted: terminated before this run acted; nothing changed by it (the cycle's state file is as it was)"
+      fi
       exit 143
     fi
     # Terminated from outside: the state file (with its run line, whose pid is now gone) stays as it is, so the broker
@@ -618,35 +630,110 @@ maint_resume() {
   maint_finish failed aborted "the resume returned without a result"
 }
 
-# maint_resume_backout: the cycle died before its power action was proven (last step recorded or guests_down). Never a
-# power action. dom0 must answer first (T_DOM0_BACK): with no answer nothing is started and the guests stay held. With
-# the OLD boot id the host never went down: back out. With a NEW boot id the power action did land and the host came
-# back unchecked: the cycle goes on as from host_back (deviation from the brief, see the header).
+# maint_resume_backout: the cycle died before its power action was proven (last step recorded or guests_down). This run
+# never SENDS a power action. Fix round 1 (review I1, controller ruling): after guests_down the first run may already
+# have sent host-disable && host-shutdown/host-reboot (one ssh call) and died before the marker, so the back-out runs
+# only when the power action is proven NOT sent: dom0 answers with the OLD boot id AND the host reads enabled AND (in
+# poweroff mode) the iLO reads On. Anything else is "in flight" (maint_resume_inflight): no host-enable, no vm-start.
+#   recorded: nothing can have been sent (the power action needs guests_down written first): the simple back-out.
+#   dom0 silent: guests_down in reboot mode is in flight at once; in poweroff mode an iLO reading On or Off is in flight
+#     (going down, or off), an unreadable iLO keeps waiting; recorded (or an unreadable iLO to the end) fails closed
+#     after T_DOM0_BACK: nothing started, guests held, PUSH! maintenance FAILED: resumed.
+#   a NEW boot id: the power action landed and the host came back unchecked: on as from host_back (XO, host-health with
+#     the power-off hold, the guests, the checks).
 maint_resume_backout() {
-  local o b t0=$SECONDS
-  say "the cycle stopped before its power action was proven: waiting for dom0 (at most ${T_DOM0_BACK} s), then the guests come back"
+  local o b t0=$SECONDS p en n_halted=0 u
+  say "the cycle stopped before its power action was proven: waiting for dom0 (at most ${T_DOM0_BACK} s)"
   while :; do
     o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID ')
     b=${o#BOOTID }
     [[ $b =~ '^[0-9a-f-]{36}$' ]] && break
+    if [[ $cs_last == guests_down ]]; then
+      [[ $mode == reboot ]] && maint_resume_inflight "dom0 does not answer after guests_down"
+      p=$(cycle_ilo_power)
+      [[ -n $p ]] && maint_resume_inflight "dom0 does not answer after guests_down and the iLO reads $p"
+    fi
     (( SECONDS - t0 >= T_DOM0_BACK )) && maint_finish failed resumed "dom0 did not answer; guests not started"
     sleep 15
   done
   if [[ $b != $boot0 ]]; then
     say "dom0 answers with a NEW boot id: the host went down and came back without being checked; going on as after host_back"
     cyc_phase=finishing rebooting=0
-    (( stop_req )) && { stop_late=1; say "stop requested after the host went down: finishing the cycle"; }
+    # stop_req cleared too (review m1): xo_wait gives up at once on stop_req, and XO is still booting here
+    (( stop_req )) && { stop_req=0 stop_late=1; say "stop requested after the host went down: finishing the cycle"; }
     maint_back $( [[ $mode == poweroff ]] && print -r -- "${cs_host_off_epoch:-$rec_epoch}" )
+  fi
+  if [[ $cs_last == guests_down ]]; then
+    # host-disable rides the same ssh call as the power action, and the first run disables the host nowhere else
+    en=$(dom0 $T_CALL 'h=$(xe host-list --minimal) && xe host-param-get uuid=$h param-name=enabled' 2>/dev/null | tr -cd 'a-z')
+    [[ $en == true ]] || maint_resume_inflight "dom0 answers on its old boot id but the host reads disabled (${en:-no answer})"
+    if [[ $mode == poweroff ]]; then
+      p=$(cycle_ilo_power)
+      [[ $p == On ]] || maint_resume_inflight "dom0 answers on its old boot id but the iLO reads ${p:-nothing}"
+    fi
   fi
   rebooting=0
   dom0 $T_CALL 'h=$(xe host-list --minimal) && xe host-enable uuid=$h' >/dev/null 2>&1 || say "WARNING xe host-enable failed"
   down_uuids=($run_uuids)
   reached_down=1
+  # Review m3: the "guests restarted" push only when a guest was actually down (a resume from recorded may find none)
+  for u in $run_uuids; do [[ $(power_state $u) == running ]] || n_halted=$(( n_halted + 1 )); done
   local stopped=$stop_req
   back_out
   (( stopped || stop_req )) && maint_finish stopped stopped "stop requested while the resumed job backed out; the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}"
-  fin_push="maintenance stopped before the host went down: guests restarted"
-  maint_finish failed resumed "the job was interrupted before the host went down; the host was not touched, the guests were started again${back_missing:+; not back: $back_missing}"
+  if (( n_halted )); then fin_push="maintenance stopped before the host went down: guests restarted"; else fin_push=-; fi
+  maint_finish failed resumed "the job was interrupted before the host went down; the host was not touched, $( (( n_halted )) && print "the guests were started again" || print "no guest had gone down")${back_missing:+; not back: $back_missing}"
+}
+
+# maint_resume_inflight <why>: a resume from guests_down whose power action is (probably) on its way. Never host-enable
+# or vm-start against a host going down. reboot: the reboot wait (a fresh T_DOM0_BACK; cycle_wait_boot's full-window
+# rule decides), then as host_back. poweroff: the iLO read every 15 s for up to T_OFF until Off; Off: host_off written,
+# "host is off" pushed, the owner's wait and the health hold as from host_off. Never Off: dom0 on its OLD boot id = the
+# shutdown did not happen (Task 2's not-off: host-enable, the guests back); a NEW id = it came back (as host_back);
+# silent = fail closed (nothing started, guests held). Ends the job itself.
+maint_resume_inflight() {
+  local t0 p o b
+  say "resumed with the power action probably sent ($1): no host-enable, no guest start until the host is proven"
+  if [[ $mode == reboot ]]; then
+    cyc_phase=finishing
+    (( stop_req )) && { stop_req=0 stop_late=1; say "stop requested after the host went down: finishing the cycle"; }
+    maint_reboot_wait
+    maint_back ""
+  fi
+  # A Stop now belongs to the power-off wait (it ends there, with the guests held)
+  cyc_phase=off_wait
+  (( stop_req )) && { stop_req=0 stop_off=1; }
+  t0=$SECONDS p=""
+  while (( SECONDS - t0 < T_OFF )); do
+    p=$(cycle_ilo_power)
+    [[ $p == Off ]] && break
+    sleep 15
+  done
+  if [[ $p == Off ]]; then
+    cs_host_off_epoch=$EPOCHSECONDS
+    maint_step host_off || say "WARNING the host_off step could not be written (the wait goes on)"
+    maint_log "HOST OFF" "the iLO reads the power Off (seen by a resumed job); waiting for the owner to power the host on"
+    push "host is off: safe to work on it"
+    maint_poweroff_wait
+    maint_back $cs_host_off_epoch
+  fi
+  o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID ')
+  b=${o#BOOTID }
+  if [[ $b =~ '^[0-9a-f-]{36}$' && $b == $boot0 ]]; then
+    cyc_phase=before rebooting=0
+    say "the iLO did not read Off within ${T_OFF} s and dom0 answers on its old boot id: enabling the host again"
+    dom0 $T_CALL 'h=$(xe host-list --minimal) && xe host-enable uuid=$h' >/dev/null 2>&1 || say "WARNING xe host-enable failed"
+    down_uuids=($run_uuids) reached_down=1
+    back_out
+    maint_finish failed not-off "the iLO did not read the power Off within ${T_OFF} s and dom0 still answers with its old boot id; host enabled again; the guests were started again${back_missing:+; not back: $back_missing}"
+  fi
+  if [[ $b =~ '^[0-9a-f-]{36}$' ]]; then
+    cyc_phase=finishing rebooting=0
+    (( stop_off )) && { stop_off=0 stop_late=1; say "stop requested after the host came back: finishing the cycle"; }
+    say "dom0 answers with a NEW boot id: the host restarted; going on as after host_back"
+    maint_back "$rec_epoch"
+  fi
+  maint_finish failed not-off "the iLO did not read the power Off within ${T_OFF} s (it read ${p:-nothing}) and dom0 does not answer; guests not started; check the host from the iLO"
 }
 
 # maint_guests_up: "guests-up <cycle plan id> <plan id>" (see the header's "guests-up"). Ends the job itself on every path.

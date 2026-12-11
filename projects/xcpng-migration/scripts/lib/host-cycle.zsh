@@ -9,8 +9,8 @@
 # UUID_RE) and declares the globals below. Before calling ANY function the caller sets:
 #   here (the scripts folder), P (its parent, the project folder), the time limits T_HALT T_SHUT T_DOM0_BACK T_XO
 #   T_HEALTH T_ADDR T_ARC T_CALL (plus T_OFF for cycle_host_poweroff), DRY (1 = dry run), stop_req (1 = a stop was
-#   requested; set by the caller's TERM/HUP/INT traps), CYCLE_ACTOR (autopilot-ctl.sh's VMH000_ACTOR text), CYCLE_WHAT
-#   (the word in "autopilot switched off for the <what>"), and site.conf loaded through scripts/site.sh.
+#   requested; set by the caller's Stop trap: USR1 in host-maintenance.sh, TERM/HUP/INT in firmware-apply.sh),
+#   CYCLE_ACTOR (autopilot-ctl.sh's VMH000_ACTOR text), CYCLE_WHAT (the word in "autopilot switched off for the <what>"), and site.conf loaded through scripts/site.sh.
 # Optional hooks the caller may define (before or after sourcing): cycle_on_gone (cycle_wait_boot: the host was seen
 # going down or back, called once), cycle_on_back (cycle_host_reboot: dom0 and XO are back, before host-health),
 # cycle_pre_power (cycle_host_poweroff: the last word before the shutdown is sent; non-zero = do not send it).

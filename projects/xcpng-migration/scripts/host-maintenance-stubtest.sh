@@ -115,6 +115,8 @@ sig_at "xo $r"
 [[ $(<$S/pw/$FWT_XO) == running ]] || exit 7
 # xo-silent: XO's API never answers once the host has rebooted or been powered on again
 [[ -e $S/xo-silent && -e $S/rebooted ]] && exit 7
+# xo-fail-once: the first call after the host came back fails (XO still booting)
+[[ -e $S/xo-fail-once && -e $S/rebooted && ! -e $S/xo-failed ]] && { touch $S/xo-failed; exit 7; }
 case $r in
   vms\?fields=*)
     print -n "["; sep="" i=20
@@ -141,8 +143,14 @@ S=$FWT_STATE
 source $S.term.zsh
 print -r -- "ilo ${ILO_USER_ITEM:-admin} ${ILO_PW_ITEM:-ILO_ADMIN_PASSWORD} $*" >> $S/calls
 sig_at "ilo $*"
+[[ -e $S/ilo-dead ]] && exit 0   # ilo-dead: the iLO gives no answer at all
 case $1 in
   Systems/1/)
+    # on-reads=N: a shutdown already in flight: N reads On, then the host goes off by itself (dom0 silent from then)
+    if [[ ! -e $S/off && -e $S/on-reads ]]; then
+      oc=$(( $(cat $S/oncount 2>/dev/null || print 0) + 1 )); print $oc > $S/oncount
+      (( oc > $(<$S/on-reads) )) && { touch $S/off; print '{"PowerState":"Off"}'; exit 0; }
+    fi
     if [[ -e $S/off ]]; then
       c=$(( $(cat $S/offcount 2>/dev/null || print 0) + 1 )); print $c > $S/offcount
       [[ -e $S/term-at-read && $(<$S/term-at-read) == $c ]] && job_term
@@ -200,6 +208,12 @@ case $cmd in
     case $a[1] in
       bootid)
         [[ -e $S/off ]] && exit 255
+        # silent-reads=N: dom0 silent for N bootid reads (rebooting), then back with the new id
+        if [[ -e $S/silent-reads ]]; then
+          sc=$(( $(cat $S/silentcount 2>/dev/null || print 0) + 1 )); print $sc > $S/silentcount
+          (( sc <= $(<$S/silent-reads) )) && exit 255
+          touch $S/rebooted; print running > $S/pw/$FWT_XO
+        fi
         if [[ -e $S/dead ]]; then [[ -e $S/answered ]] && exit 255; touch $S/answered; print "BOOTID 11111111-1111-1111-1111-111111111111"
         elif [[ -e $S/rebooted ]]; then print "BOOTID 22222222-2222-2222-2222-222222222222"
         else print "BOOTID 11111111-1111-1111-1111-111111111111"; fi ;;
@@ -210,6 +224,7 @@ case $cmd in
   "xe vm-list power-state=running"*)
     l=""; [[ -e $S/ghost ]] && l="99999999-9999-4999-8999-999999999999,"
     for f in $S/pw/*(N); do [[ $(<$f) == running ]] && l+="${f:t},"; done; print -r -- "${l%,}" ;;
+  *host-param-get*enabled*) [[ -e $S/disabled ]] && print false || print true ;;   # disabled: host-disable was sent
   *host-reboot*)
     [[ -e $S/noreboot ]] && exit 1
     [[ -e $S/dies ]] && { touch $S/dead; exit 0; }
@@ -253,9 +268,12 @@ $XO xo" > $S/vms
   local f; for f in "$@"; do [[ $f == *=* ]] && print -r -- ${f#*=} > $S/${f%%=*} || touch $S/$f; done
   [[ -e $S/all-halted ]] && for u in $GA $AGW $GB $GW $XO; do print halted > $S/pw/$u; done
   local apf=$H/.local/share/vmh000-xcpng/autopilot.json
-  [[ -e $S/ap && $(<$S/ap) == off ]] && print '{"enabled": false}' > $apf || print '{"enabled": true}' > $apf
-  # The switch file's time, set explicitly (a resume compares it with the recorded line's time; never a second boundary)
-  if [[ -e $S/ap-new ]]; then touch -t $(date -v+1H +%Y%m%d%H%M.%S) $apf; else touch -t $(date -v-1H +%Y%m%d%H%M.%S) $apf; fi
+  # ap-keep: the switch file exactly as the previous run left it (content and time: the real ordering, R11)
+  if [[ ! -e $S/ap-keep ]]; then
+    [[ -e $S/ap && $(<$S/ap) == off ]] && print '{"enabled": false}' > $apf || print '{"enabled": true}' > $apf
+    # The switch file's time, set explicitly (a resume compares it with the recorded line's time; never a second boundary)
+    if [[ -e $S/ap-new ]]; then touch -t $(date -v+1H +%Y%m%d%H%M.%S) $apf; else touch -t $(date -v-1H +%Y%m%d%H%M.%S) $apf; fi
+  fi
   print -r -- "# LOG" > $X/LOG.md
   print -r -- "| When | Where | What | Undo |" > $X/CHANGES.md
   [[ -n ${PRESTATE-} ]] && { mkdir -p -m 700 ${SF:h}; command cp -f $PRESTATE $SF; chmod 600 $SF; }
@@ -584,8 +602,8 @@ has "host-enable" && no_power && ok "R2 xe host-enable sent, no power action" ||
 [[ "$(pushes)" == "PUSH maintenance stopped before the host went down: guests restarted" ]] && has "autopilot on" && [[ ${steps##*,} == failed && $final_held == false ]] &&
   ok "R2 the 'guests restarted' push, autopilot on, final failed guests_held false" || bad "R2 steps $steps held $final_held pushes $(pushes | tr '\n' '|')"
 
-# ---------------- R2b resume "guests_down" with dom0 silent (the host is off: a power-off that beat its marker) ------
-PRESTATE=$(fx r2b poweroff on guests_down) run_scn r2b resume all-halted off ap=off
+# ---------------- R2b resume "guests_down" with dom0 silent and the iLO unreadable: fail closed ----------------
+PRESTATE=$(fx r2b poweroff on guests_down) run_scn r2b resume all-halted off ilo-dead ap=off
 [[ $rc == 1 && $last == "MAINT_FAILED poweroff resumed: dom0 did not answer; guests not started"* ]] && ok "R2b dom0 silent: MAINT_FAILED poweroff resumed: dom0 did not answer; guests not started" || bad "R2b: rc $rc last '$last'"
 none_started && no_power && ! has "host-enable" && ok "R2b no vm-start, no host call" || bad "R2b host or guests touched"
 [[ $out == *$'\n'"PUSH! maintenance FAILED: resumed"* && $out != *"guests restarted"* ]] && ok "R2b PUSH! maintenance FAILED: resumed, no 'guests restarted' push" || bad "R2b pushes: $(pushes | tr '\n' '|')"
@@ -619,9 +637,11 @@ no_power && ok "R4 no power action sent" || bad "R4 a power call was sent"
 
 # ---------------- R4b resume "host_off" 20 h old, real reminder values: no reminder burst ----------------
 F=$(fx r4b poweroff on guests_down host_off); fx_age $F host_off 20
-PRESTATE=$F HMS=hm-realremind.sh run_scn r4b resume all-halted off off-reads=1 ap=off
+# The 2/8/14/20 h slots are all overdue and skipped; the next is at 26 h, so NO reminder at all (a naive start, with the
+# next slot at the host_off time or 2 h after it, would send one at the first check).
+PRESTATE=$F HMS=hm-realremind.sh run_scn r4b resume all-halted off off-reads=3 ap=off
 nr=$(pushes | grep -c '^PUSH host still off: guests are down$')
-[[ $rc == 0 && $last == "MAINT_OK poweroff" ]] && (( nr <= 1 )) && ok "R4b 20 h off, real reminder slots: at most one reminder ($nr), MAINT_OK poweroff" || bad "R4b: rc $rc last '$last' reminders $nr"
+[[ $rc == 0 && $last == "MAINT_OK poweroff" ]] && (( nr == 0 )) && ok "R4b 20 h off, real reminder slots: no reminder (overdue slots skipped), MAINT_OK poweroff" || bad "R4b: rc $rc last '$last' reminders $nr"
 
 # ---------------- R4s a resumed power-off wait honours the Stop (USR1) ----------------
 PRESTATE=$(fx r4s poweroff on guests_down host_off) run_scn r4s resume all-halted off off-reads=50 usr1-at=Systems/1/
@@ -672,9 +692,40 @@ PRESTATE=$F LOCKPLAN=p-otherplan0001 run_scn r10 resume all-halted ap=off
 run_scn r11a reboot "term-at=clean_shutdown" term-at-n=2
 [[ $rc == 143 && $steps == recorded ]] && ok "R11 TERM at the second shutdown: exit 143, last step recorded" || bad "R11a: rc $rc steps $steps"
 command cp -f $SF $t/r11.json
-PRESTATE=$t/r11.json run_scn r11b resume "pw/$GA=halted" "pw/$GB=halted" ap=off
+PRESTATE=$t/r11.json run_scn r11b resume "pw/$GA=halted" "pw/$GB=halted" ap-keep
 [[ $rc == 1 && $last == "MAINT_FAILED reboot resumed: "* ]] && (( $(starts_of $GA) == 1 && $(starts_of $GB) == 1 && $(starts_of $GW) + $(starts_of $AGW) + $(starts_of $XO) == 0 )) && no_power &&
   ok "R11 the resume starts exactly the two halted guests and ends resumed" || bad "R11b: rc $rc last '$last'"
+has "autopilot on" && ok "R11 the switch file as the first run left it (its own off, then its recorded line) passes the gate: autopilot on" || bad "R11 autopilot not restored with the real switch file"
+
+# ---------------- fix round 1 (review I1): a resume from guests_down whose power action may be in flight ------------
+# R2c poweroff, dom0 silent, the iLO reads Off: the power-off landed before its marker: host_off, the wait, health
+PRESTATE=$(fx r2c poweroff on guests_down) run_scn r2c resume all-halted off off-reads=2 ap=off
+[[ $rc == 0 && $last == "MAINT_OK poweroff" && $steps == "recorded,guests_down,host_off,host_back,guests_up,checks_ok,done" ]] &&
+  ok "R2c dom0 silent, iLO Off: host_off written, the owner's wait, MAINT_OK poweroff" || bad "R2c: rc $rc last '$last' steps $steps"
+! has "host-enable" && has "host-health off_s=" && [[ $out == *$'\n'"PUSH host is off: safe to work on it"* ]] && ok "R2c no host-enable, health with HOST_HEALTH_OFF_S, the 'host is off' push" || bad "R2c calls or pushes wrong"
+# R2d poweroff, old boot id, host DISABLED, the iLO On for two reads then Off by itself
+PRESTATE=$(fx r2d poweroff on guests_down) run_scn r2d resume all-halted disabled on-reads=2 off-reads=2 ap=off
+[[ $rc == 0 && $last == "MAINT_OK poweroff" && $steps == "recorded,guests_down,host_off,host_back,guests_up,checks_ok,done" ]] &&
+  ok "R2d host disabled on its old boot id, iLO going Off: host_off, wait, MAINT_OK poweroff" || bad "R2d: rc $rc last '$last' steps $steps"
+! has "host-enable" && has "host-health off_s=" && (( $(first_line_no "xe vm-start") == 0 || $(first_line_no "xe vm-start") > $(first_line_no "host-health") )) &&
+  ok "R2d no host-enable at all, no guest started before host-health" || bad "R2d host-enable or an early start"
+# R2e reboot, dom0 silent for three reads, then the new boot id
+PRESTATE=$(fx r2e reboot on guests_down) run_scn r2e resume all-halted silent-reads=3 ap=off
+[[ $rc == 0 && $last == "MAINT_OK reboot" && $steps == "recorded,guests_down,host_rebooting,host_back,guests_up,checks_ok,done" ]] &&
+  ok "R2e reboot in flight (dom0 silent, then a new id): the reboot wait, MAINT_OK reboot" || bad "R2e: rc $rc last '$last' steps $steps"
+! has "host-enable" && no_power && ok "R2e no host-enable, no power action sent" || bad "R2e host calls wrong"
+# R2f poweroff, old boot id, host enabled, iLO On: proven not sent: the back-out as before
+PRESTATE=$(fx r2f poweroff on guests_down) run_scn r2f resume all-halted ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff resumed: "* ]] && has "host-enable" && (( $(starts_of $GA) == 1 && $(starts_of $XO) == 1 )) && no_power &&
+  ok "R2f old id, enabled, iLO On: back-out, MAINT_FAILED poweroff resumed" || bad "R2f: rc $rc last '$last'"
+# R2g poweroff, old boot id, host disabled, the iLO never reads Off: Task 2's not-off (enable, guests back)
+PRESTATE=$(fx r2g poweroff on guests_down) run_scn r2g resume all-halted disabled on-reads=100000 ap=off
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff not-off: "* ]] && has "host-enable" && has "xe vm-start uuid=$GA" && [[ $final_held == false ]] &&
+  ok "R2g never Off on the old id: MAINT_FAILED poweroff not-off, host enabled, guests back" || bad "R2g: rc $rc last '$last' held $final_held"
+(( $(first_line_no "host-enable") > $(first_line_no "host-param-get") )) && ok "R2g host-enable only after the T_OFF wait" || bad "R2g order"
+# R2s (review m1) a Stop during the resume's dom0 read, then a NEW boot id: the cycle finishes (XO still booting)
+PRESTATE=$(fx r2s reboot on guests_down) run_scn r2s resume all-halted rebooted xo-fail-once usr1-at=bootid ap=off
+[[ $rc == 0 && $last == "MAINT_OK reboot" && $out == *"finishing the cycle"* ]] && has "SIGNAL USR1 " && ok "R2s Stop then a new boot id: the cycle finishes MAINT_OK reboot (XO's slow start waited for)" || bad "R2s: rc $rc last '$last'"
 
 # ================= Task 3: guests-up =================
 # ---------------- G1 after held_unhealthy: XO first, the gateway, the rest; Arc; autopilot ----------------
@@ -695,6 +746,10 @@ PRESTATE=$F run_scn g2b guests-up all-halted off ap=off
 [[ $rc == 1 && $last == "MAINT_FAILED guests-up host-off: "* ]] && none_started && ! has "autopilot " && cmp -s $SF $t/g2b-before.json && ok "G2 dom0 silent: MAINT_FAILED guests-up host-off, nothing started, file unchanged" || bad "G2b: rc $rc last '$last'"
 PRESTATE=$F LOCKPLAN=$PLAN run_scn g2c guests-up all-halted rebooted ap=off
 [[ $rc == 1 && $last == "MAINT_FAILED guests-up lock: "* && -z $calls ]] && ok "G2 lock held for the cycle's id, not this plan's: lock" || bad "G2c: rc $rc last '$last'"
+
+# ---------------- G4 TERM during guests-up: exit 143, no final line ----------------
+PRESTATE=$(fx g4 poweroff on guests_down host_off host_back held_unhealthy:guests_held=1) run_scn g4 guests-up all-halted rebooted "term-at=xe vm-start" ap=off
+[[ $rc == 143 && $last == "MAINT_FAILED guests-up aborted: terminated"* && ${steps##*,} == held_unhealthy ]] && ok "G4 TERM during guests-up: exit 143, no step appended" || bad "G4: rc $rc last '$last' steps $steps"
 
 # ---------------- G3 a cycle that never reached guests_down: nothing to start ----------------
 PRESTATE=$(fx g3 reboot on failed:guests_held=0) run_scn g3 guests-up
