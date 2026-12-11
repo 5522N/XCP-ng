@@ -118,6 +118,8 @@ mode="" plan_id=""
 cyc_phase=before        # before | off_wait | finishing: what a Stop means now (see the header)
 stop_req=0 stop_off=0 stop_late=0
 final_done=0            # the last line is written (or about to be): on_exit and the traps then do nothing
+ending=0                # maint_finish has begun: a TERM no longer interrupts the ending (it would print "resumable" over it)
+recorded_ok=0           # this run wrote the state file's recorded line: from then on a TERM leaves a resumable cycle
 st_final=0              # a final state line was written: nothing may be appended after it (controller ruling R-b)
 g_down=0                # 1 = guests are down and this job has not brought them back (= guests_held at the end)
 reached_down=0          # 1 = the guests_down step was written (a CHANGES.md row at the end)
@@ -174,6 +176,7 @@ maint_step() {
 # or stopped ending), the final state line (done | failed | held_unhealthy | stopped, with guests_held), the records,
 # the push, then the last line, then exit. Never call it inside $( ).
 maint_finish() {
+  ending=1
   local st=$1 code=${2:-} detail=${3:-} fstate held=$g_down keep=0
   case $st in
     ok)      fstate=done ;;
@@ -237,9 +240,17 @@ on_exit() {
   # ending's lines go to the job's real stdout.
   exec 1>&${job_out:-1} 2>&1
   if (( ext_term )); then
+    final_done=1
+    if (( ! recorded_ok )); then
+      # Terminated before this run wrote its recorded line: there is nothing for the broker to resume, and no guest
+      # has gone down (the recorded line comes first). Only the autopilot may have been switched off: switch it back
+      # on when it was on before (harmless if the switch had not happened yet; ap_changed may not be set yet).
+      [[ $ap_prior == on ]] && { ap_changed=1; cycle_autopilot_restore; }
+      print -r -- "MAINT_FAILED ${mode:-$mode_safe} aborted: terminated before the cycle was recorded; nothing to resume, nothing shut down"
+      exit 143
+    fi
     # Terminated from outside: the state file (with its run line, whose pid is now gone) stays as it is, so the broker
     # can prove this run dead and resume the cycle from its last step.
-    final_done=1
     print -r -- "MAINT_FAILED ${mode:-$mode_safe} aborted: terminated; the cycle stays resumable"
     exit 143
   fi
@@ -275,7 +286,7 @@ TRAPUSR1() { maint_trap USR1; return 0; }
 # the cycle exactly as it is for the broker's resume: on_exit then writes no final state line, starts no guest, leaves
 # the autopilot alone and sends no push (only the last line).
 ext_term=0
-maint_ext() { (( final_done )) && return 0; ext_term=1; exit 143; }
+maint_ext() { (( final_done || ending )) && return 0; ext_term=1; exit 143; }
 TRAPTERM() { maint_ext; return 0; }
 TRAPHUP()  { maint_ext; return 0; }
 TRAPINT()  { maint_ext; return 0; }
@@ -377,6 +388,7 @@ cycle_autopilot_off || maint_finish failed autopilot "the autopilot switch could
 CYCLE_STATE=$(cycle_state_path $plan_id) || { CYCLE_STATE=""; maint_finish failed state "the state folder could not be made private; nothing was shut down"; }
 # init refuses an existing file (O_EXCL): then this run must not write to it at all.
 cycle_state_init maintenance $mode $plan_id || { CYCLE_STATE=""; maint_finish failed state "the state file could not be created; nothing was shut down"; }
+recorded_ok=1
 cycle_state_run || maint_finish failed state "the run line could not be written to the state file; nothing was shut down"
 maint_log STARTED "${#run_uuids} running guests recorded (XO VM included); autopilot $ap_prior before; every guest goes down, then the host $( [[ $mode == reboot ]] && print 'reboots' || print 'powers off for the owner')"
 (( stop_req )) && maint_finish stopped stopped "stop requested before any guest went down; nothing was shut down"
@@ -444,14 +456,15 @@ maint_remind() {
 # for a new dom0 boot id, with no time limit and one emergency push after T_DOM0_BACK (ruling 4). Returns 0 with dom0
 # back; rebooting is then 0 (the host-down guard of the library: the host is proven up).
 maint_poweroff_wait() {
-  local p o b warned=0 t_on
+  local p o b warned=0 t_on i
   maint_remind_init
   while :; do
     (( stop_off )) && maint_finish stopped stopped "stop requested while the host was off: the job ended at once; the host is off and the guests are down (power on, then approve 'start guests')"
     p=$(cycle_ilo_power)
     [[ $p == On ]] && break
     maint_remind
-    sleep $T_POLL
+    # T_POLL in 5 s pieces: zsh runs the Stop's trap only once the foreground sleep ends, so this bounds its delay.
+    for (( i = 0; i < T_POLL; i += 5 )); do (( stop_off )) && break; sleep 5; done
   done
   cyc_phase=finishing
   say "the iLO reads the power On: waiting for dom0 with a new boot id (no time limit)"

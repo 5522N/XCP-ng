@@ -33,6 +33,18 @@ sed -i '' -e 's/^T_HALT=[0-9]*/T_HALT=2/' -e 's/^T_SHUT=[0-9]*/T_SHUT=20/' -e 's
   -e 's/^T_REMIND_EVERY=[0-9]*/T_REMIND_EVERY=0/' -e 's/^T_REMIND_MAX=[0-9]*/T_REMIND_MAX=3/' $X/scripts/host-maintenance.sh
 grep -q '^T_REMIND_MAX=3' $X/scripts/host-maintenance.sh && grep -q '^T_OFF=2' $X/scripts/host-maintenance.sh ||
   { print -r -- "FAIL  the time limits could not be shortened in the copy"; exit 1; }
+# Two unexpected exits (an error, not a signal), injected into the COPY only behind flag files, as
+# firmware-apply-exittest.sh does: abort-down just after the guests_down record (phase before, guests down, host up),
+# abort-off inside the power-off wait (host off). Each sed must change the copy exactly once.
+inj() {   # inj <sed address pattern> <a|i> <flag>
+  local F=$X/scripts/host-maintenance.sh before=$(cksum < $X/scripts/host-maintenance.sh)
+  sed -i '' -e "/$1/$2\\
+  [[ -e \$FWT_STATE/$3 ]] \&\& exit 3   # stubtest injection
+" $F
+  [[ $(cksum < $F) != $before && $(grep -c "FWT_STATE/$3 ]]" $F) == 1 ]]
+}
+inj '^maint_log "GUESTS DOWN"' a abort-down || { print -r -- "FAIL  injection abort-down"; exit 1; }
+inj '# T_POLL in 5 s pieces' i abort-off || { print -r -- "FAIL  injection abort-off"; exit 1; }
 
 XO=00000000-0000-4000-8000-000000000008 AGW=00000000-0000-4000-8000-000000000001
 GA=00000000-0000-4000-8000-000000000002 GW=00000000-0000-4000-8000-000000000003 GB=00000000-0000-4000-8000-000000000004
@@ -79,6 +91,8 @@ S=$FWT_STATE r=$1
 source $S.term.zsh
 print -r -- "xo $r" >> $S/calls
 [[ $(<$S/pw/$FWT_XO) == running ]] || exit 7
+# xo-silent: XO's API never answers once the host has rebooted or been powered on again
+[[ -e $S/xo-silent && -e $S/rebooted ]] && exit 7
 case $r in
   vms\?fields=*)
     print -n "["; sep="" i=20
@@ -124,6 +138,12 @@ cat > $X/scripts/autopilot-ctl.sh <<'HMEOF'
 #!/bin/zsh
 print -r -- "autopilot $1 actor=${VMH000_ACTOR-}" >> $FWT_STATE/calls
 print -r -- "{\"enabled\": $([[ $1 == on ]] && print true || print false)}" > ~/.local/share/vmh000-xcpng/autopilot.json
+# term-on-autopilot: the first switch-off also sends TERM to the job (this stub <- lim's perl <- the job), before the
+# job has written its recorded line
+if [[ $1 == off && -e $FWT_STATE/term-on-autopilot ]]; then
+  jp=$(ps -o ppid= -p $PPID | tr -d ' ')
+  print -r -- "SIGNAL TERM $jp" >> $FWT_STATE/calls; kill -TERM $jp
+fi
 HMEOF
 # host-health.sh: logs HOST_HEALTH_OFF_S; unhealthy = FAIL (exit 1)
 cat > $X/scripts/host-health.sh <<'HMEOF'
@@ -378,7 +398,32 @@ run_scn m13b reboot term-on-reboot sig=TERM
 [[ $rc == 143 && $last == "MAINT_FAILED reboot aborted: terminated; the cycle stays resumable" ]] && ok "M13b TERM during the reboot call: exit 143 and the last line printed (not lost to the call's /dev/null)" || bad "M13b: rc $rc last '$last'"
 [[ ${steps##*,} != (done|failed|stopped|held_unhealthy) ]] && ! has "host-enable" && ok "M13b no final state line, nothing touched after the TERM (last step ${steps##*,})" || bad "M13b steps $steps"
 
-# ---------------- M14/M15 an existing state file is refused, untouched (R-b) ----------------
+# ---------------- M15 XO silent after the power-on: guests held ----------------
+run_scn m15 poweroff off-reads=1 xo-silent
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff xo: "* ]] && ok "M15 XO silent after a power-off: MAINT_FAILED poweroff xo" || bad "M15: rc $rc last '$last'"
+(( $(starts_of $GA) + $(starts_of $GB) + $(starts_of $GW) + $(starts_of $AGW) == 0 )) && ap_left_off && ok "M15 no recorded guest but XO started, autopilot left off" || bad "M15 guests or autopilot wrong"
+[[ ${steps##*,} == held_unhealthy && $final_held == true && $out == *$'\n'"PUSH! host back but unhealthy: guests held down"* ]] && ok "M15 final held_unhealthy guests_held true, the unhealthy push" || bad "M15 steps $steps held $final_held"
+run_scn m15b reboot xo-silent
+[[ $rc == 1 && $last == "MAINT_FAILED reboot xo: "* ]] && ok "M15b XO silent after a reboot: MAINT_FAILED reboot xo" || bad "M15b: rc $rc last '$last'"
+has "xe vm-start uuid=$GA" && ap_restored && [[ ${steps##*,} == failed && $final_held == false ]] && ok "M15b guests started from dom0, autopilot restored, failed guests_held false" || bad "M15b steps $steps held $final_held"
+
+# ---------------- M16 unexpected exits (an error, not a signal) ----------------
+run_scn m16 reboot abort-down
+[[ $rc == 1 && $last == "MAINT_FAILED reboot aborted: "* ]] && ok "M16 error after guests_down (host up): MAINT_FAILED reboot aborted" || bad "M16: rc $rc last '$last'"
+has "xe vm-start uuid=$GA" && has "xe vm-start uuid=$XO" && ! has "host-reboot" && ok "M16 guests started again (XO too), no reboot" || bad "M16 back-out wrong"
+ap_restored && [[ ${steps##*,} == failed && $final_held == false ]] && ok "M16 autopilot restored, final failed guests_held false" || bad "M16 steps $steps held $final_held"
+[[ $out == *$'\n'"PUSH! maintenance FAILED: aborted"$'\n'* ]] && ok "M16 PUSH! maintenance FAILED: aborted before the last line" || bad "M16 pushes: $(pushes | tr '\n' '|')"
+run_scn m16b poweroff off-reads=50 abort-off
+[[ $rc == 1 && $last == "MAINT_FAILED poweroff aborted: "* ]] && ok "M16b error in the power-off wait: MAINT_FAILED poweroff aborted" || bad "M16b: rc $rc last '$last'"
+! has "xe vm-start" && ! has "host-enable" && ap_left_off && ok "M16b no guest started, no host-enable, autopilot left off" || bad "M16b touched something"
+[[ $steps == "recorded,guests_down,host_off,failed" && $final_held == true ]] && ok "M16b final failed guests_held true" || bad "M16b steps $steps held $final_held"
+
+# ---------------- M17 TERM before the recorded line: nothing to resume, autopilot back ----------------
+run_scn m17 reboot term-on-autopilot
+[[ $rc == 143 && $last == "MAINT_FAILED reboot aborted: terminated before the cycle was recorded"* ]] && ok "M17 TERM before the recorded line: exit 143, 'nothing to resume'" || bad "M17: rc $rc last '$last'"
+has "SIGNAL TERM" && ap_restored && [[ ! -e $SF ]] && ! has "clean_shutdown" && ok "M17 autopilot switched back on, no state file, no shutdown" || bad "M17 state wrong"
+
+# ---------------- M14 an existing state file is refused, untouched (R-b) ----------------
 REC='{"v":1,"step":"recorded","at":"2026-12-11T10:00:00Z","job":"maintenance","mode":"reboot","plan":"'$PLAN'","boot0":"11111111-1111-1111-1111-111111111111","xo_uuid":"'$XO'","agw_uuid":"'$AGW'","ap_prior":"on","guests":[{"uuid":"'$GA'","name":"guest-a"},{"uuid":"'$AGW'","name":"agent-gw"},{"uuid":"'$XO'","name":"xo"}]}'
 print -r -- "$REC
 {\"step\":\"guests_down\",\"at\":\"2026-12-11T10:02:00Z\"}
