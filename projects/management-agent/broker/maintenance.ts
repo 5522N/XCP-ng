@@ -328,12 +328,15 @@ export function maintenanceSummary(mode: "reboot" | "poweroff", reason: string, 
  *  the start-guests job runs no host-health itself). Firmware's guests_down and flashed are also mid-flash: the flash
  *  may not have finished (the T6 deferred minor). */
 const UNCHECKED_AFTER = ["guests_down", "flashed", "host_off", "host_rebooting", "host_back"];
-/** The card's warning, or "": held_unhealthy = host-health ran and failed; otherwise the cycle's last step before its
- *  ending (or its last step, for an interrupted cycle with no final line) in UNCHECKED_AFTER = never checked. Fixed text
- *  plus a step name from the reader's fixed list. */
+/** The card's warning, or "". A cycle that ended with its guests started again (guests_held false: a back-out, the host
+ *  never went down) needs none. held_unhealthy after host_back = host-health ran and failed (held_unhealthy straight
+ *  after host_off is XO's API not answering: health never ran, the generic text below). Otherwise the cycle's last step
+ *  before its ending (or its last step, for an interrupted cycle with no final line) in UNCHECKED_AFTER = never checked.
+ *  Fixed text plus a step name from the reader's fixed list. */
 function guestsUpWarning(st: CycleState): string {
-	if (st.last === "held_unhealthy") return " WARNING: host-health did NOT pass when the host came back: look at the host before approving.";
+	if (st.ended && !st.guests_held) return "";
 	const at = [...st.steps].reverse().find((s) => !MAINT_FINAL.includes(s)) ?? "";
+	if (st.last === "held_unhealthy" && at === "host_back") return " WARNING: host-health did NOT pass when the host came back: look at the host before approving.";
 	if (!UNCHECKED_AFTER.includes(at)) return "";
 	const flash = st.job === "firmware" && (at === "guests_down" || at === "flashed") ? " and the firmware flash may not have finished" : "";
 	return ` WARNING: host health has not been checked since the host went down (the cycle stopped at ${at})${flash}: look at the host before approving.`;

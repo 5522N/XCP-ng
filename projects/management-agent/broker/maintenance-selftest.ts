@@ -382,13 +382,18 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 		{
 			const w = (fx: string) => guestsUpSummary(PLAN, st(fx));
 			const ws = { held: w("m-held_unhealthy.json"), off: w("m-host_off.json"), reb: w("m-host_rebooting.json"), back: w("m-host_back.json"), fflash: w("f-flashed.json"),
-				fdown: w("f-guests_down.json"), rec: w("m-recorded.json"), done: w("m-done.json"), up: w("m-guests_up.json") };
-			check("final review m3: start-guests card warnings: held_unhealthy → 'host-health did NOT pass'; stopped at host_off / host_rebooting / host_back → 'not been checked'; firmware at flashed or guests_down → also 'flash may not have finished'; recorded, guests_up, done → no warning; every card says no host-health is run",
+				fdown: w("f-guests_down.json"), rec: w("m-recorded.json"), done: w("m-done.json"), up: w("m-guests_up.json"),
+				// held_unhealthy straight after host_off (XO's API never answered: health never ran), and a back-out that
+				// restarted the guests (ended, guests_held false) from guests_down
+				heldXo: guestsUpSummary(PLAN, { ...st("m-held_unhealthy.json"), steps: ["recorded", "guests_down", "host_off", "held_unhealthy"] }),
+				backout: guestsUpSummary(PLAN, { ...st("m-guests_down.json"), steps: ["recorded", "guests_down", "failed"], last: "failed", final: true, ended: true, guests_held: false }) };
+			check("final review m3: start-guests card warnings: held_unhealthy after host_back → 'host-health did NOT pass' (after host_off: 'not been checked'); stopped at host_off / host_rebooting / host_back → 'not been checked'; firmware at flashed or guests_down → also 'flash may not have finished'; recorded, guests_up, done and a back-out that restarted the guests → no warning; every card says no host-health is run",
 				ws.held.includes("WARNING: host-health did NOT pass when the host came back") && !ws.held.includes("not been checked")
 				&& ws.off.includes("WARNING: host health has not been checked since the host went down (the cycle stopped at host_off)") && !ws.off.includes("flash")
 				&& ws.reb.includes("(the cycle stopped at host_rebooting)") && ws.back.includes("(the cycle stopped at host_back)")
 				&& ws.fflash.includes("(the cycle stopped at flashed) and the firmware flash may not have finished") && ws.fdown.includes("the firmware flash may not have finished")
 				&& !ws.rec.includes("WARNING") && !ws.done.includes("WARNING") && !ws.up.includes("WARNING")
+				&& ws.heldXo.includes("(the cycle stopped at host_off)") && !ws.heldXo.includes("did NOT pass") && !ws.backout.includes("WARNING")
 				&& Object.values(ws).every((x) => x.includes("no host-health check is run") && !CTRL.test(x)), J(ws));
 		}
 		// ---- Task 6 (roadmap 2.1): the broker verbs host_maintenance and host_guests_up, through plans.ts with world() ----
@@ -1398,20 +1403,21 @@ async function task7Checks(check: Check, ctx: { root: string; hostWorld: (name: 
 	await guarded("fin m4 failed card proposed again", async () => {
 		const H = hostWorld("fin-m4");
 		const out: string[] = [];
-		for (const how of ["failed", "interrupted", "denied"]) {
+		for (const how of ["failed", "interrupted", "denied", "cap"]) {
 			const c = await propose(H);
 			ended(H, c, "failed");
 			writeState(H, c, "m-held_unhealthy.json");
 			await H.pp.poll();
 			const first = cards(H).filter((p: any) => (p.args as any).plan === c);
-			H.edit(first[0].id, (j: any) => { j.status = how; });
+			// "cap": the card in hand is the seventh (suffix -7) and it failed: no eighth (GUESTS_UP_MAX, the only bound now)
+			H.edit(first[0].id, (j: any) => { j.status = how === "cap" ? "failed" : how; if (how === "cap") j.key = `console-guests-up-${c}-7`; });
 			H.edit(c, (j: any) => { j.guests_up_at = new Date(Date.now() - 25 * 3600_000).toISOString(); });
 			await H.pp.poll();
 			const now = cards(H).filter((p: any) => (p.args as any).plan === c);
 			out.push(`${how}:${first.length}:${now.length}:${now.some((p: any) => p.key === `console-guests-up-${c}-2`)}`);
 		}
-		check("final review m4: a start-guests card that ran and failed, or was interrupted, is proposed again after 24 h (suffix -2) while the guests stay held; a denied one is not",
-			out.join(" ") === "failed:1:2:true interrupted:1:2:true denied:1:1:false", out.join(" "));
+		check("final review m4: a start-guests card that ran and failed, or was interrupted, is proposed again after 24 h (suffix -2) while the guests stay held; a denied one is not, nor an eighth after a failed seventh (the cap)",
+			out.join(" ") === "failed:1:2:true interrupted:1:2:true denied:1:1:false cap:1:1:false", out.join(" "));
 	});
 
 	await guarded("fin m10 early death push", async () => {

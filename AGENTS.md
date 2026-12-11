@@ -90,7 +90,8 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
   guests' plan switches it back on. The broker offers that card while the cycle's guests stay held (at most 7 cards, 24 h
   apart; a failed or interrupted card is offered again, a denied one is not). A power-off refuses (`prepare`) unless the
   iLO reads On first, and its wait also ends on a new dom0 boot id. A process is signalled (the owner's Stop) or named in
-  the lock only once `ps` proves it by pid and start time; a `ps` that cannot answer means "try again at the next poll".
+  the lock only once an answering `ps` proves it: its pid with the recorded start time, or (no usable run line) the
+  plan's exact script command line; a `ps` that cannot answer means "try again at the next poll".
 - Never touch the host's management network, the Xen Orchestra VM's network, or the SD card's storage repository.
 - Test the effect itself (a new boot id, the probe port, the guest's own journal), not an API's reply.
 
