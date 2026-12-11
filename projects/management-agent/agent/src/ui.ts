@@ -405,9 +405,10 @@ export function createUi(d: Deps) {
 		// NEVER an MCP or model tool: only this console route and the CLI reach it. The broker refuses a Stop of any other
 		// verb (409) and says when the plan is unknown (404); both are passed through.
 		if (req.method === "GET" && (m = p.match(/^\/api\/plans\/(p-[a-z0-9]{10,40})\/job$/))) {
-			// lines: whole number, clamped to 1..40 (a bad value means the default 15). The broker's output may quote guest
+			// lines: whole number, clamped to 1..40 (not a number means the default 15). The broker's output may quote guest
 			// or iLO text: it goes to the console as JSON and is shown there with textContent only.
-			const n = Math.min(40, Math.max(1, Number.parseInt(url.searchParams.get("lines") ?? "", 10) || 15));
+			const asked = Number.parseInt(url.searchParams.get("lines") ?? "", 10);
+			const n = Number.isFinite(asked) ? Math.min(40, Math.max(1, asked)) : 15;
 			try { json(res, 200, await brokerGet(d.broker, `plans/${m[1]}/job?lines=${n}`)); }
 			catch (e: any) { json(res, [404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
 			return true;

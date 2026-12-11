@@ -222,6 +222,19 @@ await ev(`(window.confirm = (m) => { window.__confirms.push(m); return true; }, 
 await ev(`${runCard("p-hm9run0001")}.querySelector("button.btn.stop").click(), true`); await wait(500);
 check("Stop asks confirm, then POSTs /api/plans/<id>/stop",
 	(await ev(`window.__confirms.length === 2 && window.__mock.stopLog.length === 1 && window.__mock.stopLog[0].path === "/api/plans/p-hm9run0001/stop" && /Stop requested/.test(${runCard("p-hm9run0001")}.querySelector(".stop-outcome").textContent)`)) === true);
+// Fix round 1 (I2): a NEW running card shows its job lines as soon as it is on the page (its first read must not be skipped
+// for a card that is not attached yet), and a slow /api/delegations (which sits between building and attaching the card)
+// must not stop the refresh timer: later changes of the job log still arrive.
+const jobText = (id) => ev(`${runCard(id)}?.querySelector("pre")?.textContent ?? "(no card)"`);
+await ev(`window.__mock.addRunning("p-hm9run0003", "first line for card three"), true`);
+let t3 = "(no card)"; for (let i = 0; i < 30 && t3 === "(no card)"; i++) { await wait(500); t3 = await jobText("p-hm9run0003"); }
+await wait(1000);
+check("a new running card shows its job lines within about a second of appearing", (await jobText("p-hm9run0003")) === "first line for card three", await jobText("p-hm9run0003"));
+await ev(`(window.__mock.delegationsDelay.ms = 7000, window.__mock.addRunning("p-hm9run0004", "slow card first"), true)`);
+let t4 = "(no card)"; for (let i = 0; i < 60 && t4 === "(no card)"; i++) { await wait(500); t4 = await jobText("p-hm9run0004"); }
+await ev(`(window.__mock.delegationsDelay.ms = 0, window.__mock.setJob("p-hm9run0004", "slow card second"), true)`);
+await wait(14000); // overlapping slow renders: a card built later may be the one that ends up attached
+check("a slow /api/delegations does not freeze the job lines (the timer outlives the detached first ticks)", (await jobText("p-hm9run0004")) === "slow card second", await jobText("p-hm9run0004"));
 await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(600);
 await ev(`document.querySelector('tr.vrow[data-vm="sbx-alpha-01"]').click(), true`); await wait(400); await key("7"); await wait(300);
 await ev(`[...document.querySelectorAll("#insp-body .stop-panel button")][0].click(), true`); await wait(200);

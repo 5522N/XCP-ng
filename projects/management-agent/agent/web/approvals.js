@@ -122,16 +122,21 @@ function runningCard(p) {
 		pre,
 		...(stopBtn ? [h("div", { class: "row" }, stopBtn, h("span", { class: "hint" }, "stops at the next safe point; once the host has gone down for a reboot it finishes the cycle"))] : []),
 		out);
-	const load = async () => {
-		if (!card.isConnected) return;
+	// `load(first)`: the very first read runs before the card is on the page (renderApprovals attaches it after one more
+	// await), so only later reads are skipped for a detached card; a hidden tab does not poll (as the list's own refresh).
+	const load = async (first) => {
+		if (!first && (!card.isConnected || document.hidden)) return;
 		try {
 			const j = await api(`/api/plans/${p.id}/job?lines=${JOB_LINES}`);
 			// The broker's jobView answers { output: "<last lines>" } (already scrubbed and cut there); show the tail as text.
 			pre.textContent = String(j.output ?? "").trimEnd().split("\n").slice(-JOB_LINES).join("\n") || "(no output yet)";
 		} catch (e) { pre.textContent = `(job log not available: ${e.message})`; }
 	};
-	load();
-	const timer = setInterval(() => { if (!card.isConnected) clearInterval(timer); else load(); }, JOB_REFRESH_MS);
+	load(true);
+	// The timer ends only once the card has been on the page at least once and is gone again: a slow list read between
+	// building and attaching the card must not kill it (it would then stay frozen for the whole wait).
+	let seen = false;
+	const timer = setInterval(() => { if (card.isConnected) { seen = true; load(false); } else if (seen) clearInterval(timer); }, JOB_REFRESH_MS);
 	return card;
 }
 

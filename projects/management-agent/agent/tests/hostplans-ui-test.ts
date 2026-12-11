@@ -63,7 +63,7 @@ const plan = (id: string, verb: string, status: string, age: number, extra: any 
 	replies = { [`plans/${ID}/job?lines=15`]: { status: 200, body: { output: "a" } }, [`plans/${ID}/job?lines=40`]: { status: 200, body: { output: "b" } }, [`plans/${ID}/job?lines=1`]: { status: 200, body: { output: "c" } } };
 	const got: string[] = [];
 	for (const q of ["", "?lines=9999", "?lines=0", "?lines=-5", "?lines=abc", "?lines=40"]) { calls.length = 0; const r = await send("GET", `/api/plans/${ID}/job${q}`); got.push(`${r.status}:${calls[0]?.path.split("=")[1]}`); }
-	check("the job route clamps lines to 1..40 (default 15)", got.join(" ") === "200:15 200:40 200:15 200:1 200:15 200:40", got.join(" "));
+	check("the job route clamps lines to 1..40 (default 15)", got.join(" ") === "200:15 200:40 200:1 200:1 200:15 200:40", got.join(" "));
 }
 
 // 3. `running` lists executing and resuming host plans beyond the 10 recent, whatever their age; `recent` keeps its 10.

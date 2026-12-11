@@ -277,6 +277,10 @@ try {
 	const stopped = run(["stop", "p-abcdefghij12"], { status: 200, body: JSON.stringify({ id: "p-abcdefghij12", status: "executing" }) });
 	check("task 9: `stop p-\u2026` posts to /api/plans/<id>/stop and prints one line",
 		stopped.code === 0 && stopped.stdout === "p-abcdefghij12: stop requested (executing)\n" && stopped.stderr.includes("STUB fetch POST http://agent.invalid:8470/api/plans/p-abcdefghij12/stop"), JSON.stringify(stopped));
+	const apprOut = formatApprovals({ pending: [], recent: [], running: [{ id: "p-abcdefghij12", verb: "host_maintenance", status: "executing", summary: "Host maintenance\u001b[2K" }] });
+	check("task 9 fix: approvals prints a running: section with id, status and verb, and no control character",
+		apprOut.includes("running:") && /^p-abcdefghij12 +executing +host_maintenance /.test(apprOut[apprOut.indexOf("running:") + 1] ?? "") && !apprOut.join("\n").includes("\u001b"), JSON.stringify(apprOut));
+	check("task 9 fix: approvals without a running list (older agent) still prints as before", !formatApprovals({ pending: [], recent: [] }).includes("running:"));
 	const noStop = run(["stop", "../etc"]);
 	check("task 9: `stop` with a bad id exits 2 without a request", noStop.code === 2 && !noStop.stderr.includes("STUB fetch") && errLines(noStop.stderr).length === 1, JSON.stringify(noStop));
 	const usage = run(["nosuchcommand"]);

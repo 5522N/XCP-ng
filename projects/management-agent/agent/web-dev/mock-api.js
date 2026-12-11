@@ -39,6 +39,14 @@ export const fwVariant = { v: "ok" };
 export const digestDrift = { on: false };
 // Task 9: every Stop the console POSTed (path and body), read back by the UI test through window.__mock.stopLog.
 export const stopLog = [];
+// Task 9 fix round 1: test hooks. delegationsDelay slows /api/delegations (the await between building a running card and
+// attaching it); addRunning adds a running host plan with the given job text; setJob changes a plan's job text.
+export const delegationsDelay = { ms: 0 };
+export function addRunning(id, text) {
+	MOCK_MISC.approvals.running.push({ id, verb: "host_maintenance", status: "executing", summary: `Host maintenance ${id}`, created: new Date().toISOString(), finished: null, key: "agent-ops-92" });
+	MOCK_JOB_OUTPUT[id] = text; return true;
+}
+export function setJob(id, text) { MOCK_JOB_OUTPUT[id] = text; return true; }
 /** The hardware fixture with the controller's slot sensor (08-PCI 1) cool, so it falls out of the five hottest rows. */
 function mockHardwareSlotCold() {
 	const hw = structuredClone(MOCK_MISC.hardware);
@@ -91,7 +99,7 @@ export async function mockApi(path, opts = {}) {
 		if (p === "/api/conversations/list") return json({ auto_days: 3, protected: PROTECTED, conversations: convRows() });
 		if (p === "/api/status") return json(MOCK_MISC.status);
 		if (p === "/api/approvals") return json(MOCK_MISC.approvals);
-		if (p === "/api/delegations") return json(MOCK_MISC.delegations.filter((w) => !w.ended));
+		if (p === "/api/delegations") { if (delegationsDelay.ms) await delay(delegationsDelay.ms); return json(MOCK_MISC.delegations.filter((w) => !w.ended)); }
 		if (p === "/api/watch") return json(MOCK_MISC.watch);
 		const job = p.match(/^\/api\/plans\/(p-[a-z0-9]+)\/job$/);
 		if (job) return MOCK_JOB_OUTPUT[job[1]] === undefined ? json({ error: `no plan ${job[1]}` }, 404) : json({ id: job[1], status: "executing", output: MOCK_JOB_OUTPUT[job[1]] });
