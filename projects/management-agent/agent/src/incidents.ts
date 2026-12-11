@@ -31,9 +31,10 @@ export const RECOVERY_DELAY_MS = 10 * 60_000;
 /** At most this many alerts are kept per window; any more go to triage (never dropped). */
 export const FOLD_CAP = 50;
 /** A host-scope window folds NEW alerts only this long after it opened (incon M4): a forgotten `sleep 3h` maintenance
- *  lock, or a stuck plan, must not keep every alert on the host out of triage for longer. Alerts stamped later are
- *  triaged as normal; alerts already folded stay in the window (one alert, one incident). VM windows are not capped:
- *  their scope is a few named VMs. The folded alerts' recovery check still waits for the window to END (the lock). */
+ *  lock, or a stuck plan, must not keep NEW alerts on the host out of triage for longer. Alerts stamped later are
+ *  triaged as normal; alerts already folded stay in the window (one alert, one incident) and their recovery check still
+ *  waits for the window to END (the lock): the cap bounds folding, not how long a folded alert waits (review m1). VM
+ *  windows are not capped: their scope is a few named VMs. */
 export const HOST_FOLD_MAX_MS = 4 * 3600_000;
 /** Recovered windows are dropped this long after their end (the console can show recent incidents). */
 export const KEEP_MS = 7 * 24 * 3600_000;
@@ -321,7 +322,7 @@ export function loadState(file: string, log: (m: string) => void): State {
 				const { withheld, outcome, ...rest } = w as any;
 				return { ...rest, folded, ...(withheld === true ? { withheld: true as const } : {}), ...(validOutcome(outcome) ? { outcome: { kind: outcome.kind, still: outcome.still, ...(outcome.repeats ? { repeats: outcome.repeats } : {}), at: outcome.at, mode: outcome.mode } } : {}) };
 			});
-			if (bad) log(`incidents: state file: ${bad} folded item(s) with a mistyped scope or fp dropped`);
+			if (bad) log(`incidents: state file: ${bad} folded item(s) with a mistyped optional field dropped`);
 			return { version: 1, windows };
 		}
 	} catch {}

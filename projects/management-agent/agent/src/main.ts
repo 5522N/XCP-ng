@@ -559,6 +559,7 @@ function parseTriageState(raw: string): TriageState | undefined {
 	if (typeof v.lastAt !== "string" || !Number.isFinite(Date.parse(v.lastAt))) return undefined;
 	if (!v.seen || typeof v.seen !== "object" || Array.isArray(v.seen) || !Object.values(v.seen).every((x) => typeof x === "string")) return undefined;
 	const st: TriageState = { lastAt: v.lastAt, seen: v.seen };
+	let rewrite = false; // review m2: a dropped open record is saved once the WHOLE state is parsed (incidents, recoveries)
 	const c = v.cursor;
 	if (c && typeof c === "object" && typeof c.at === "string" && typeof c.duty === "string" && typeof c.text === "string") st.cursor = { at: c.at, duty: c.duty, text: c.text };
 	// The open submission id reaches the Harness after a restart, so only a positive safe integer is kept (the phase 3
@@ -571,7 +572,7 @@ function parseTriageState(raw: string): TriageState | undefined {
 		const rec = parseOpen(o);
 		if (rec) st[field] = rec;
 		// Rewritten at once without the record (REVIEW-2), or the same line was logged on every tick until the cursor moved.
-		else { log("triage: state file names an open investigation that is not a valid submission id; dropped"); saveTriageState(st); }
+		else { log("triage: state file names an open investigation that is not a valid submission id; dropped"); rewrite = true; }
 	}
 	// Incident records (task 3b): only well-formed ones are kept (a bad entry is dropped, never the whole state: losing the
 	// cursor and the seen list would be worse than losing one key's counter). A file written before task 3b has none.
@@ -587,6 +588,7 @@ function parseTriageState(raw: string): TriageState | undefined {
 	}
 	const rids = parseRecoveryIds(v.recoveries); // incon M3: window-id-shaped strings only, bounded
 	if (rids.length) st.recoveries = rids;
+	if (rewrite) saveTriageState(st);
 	return st;
 }
 /** Write the state through a temporary file and a rename (atomic on one file system), so a killed container or a

@@ -321,7 +321,7 @@ function incidentsBlock(inc) {
 	// text). It shows in every branch below, the error and empty ones included. Not a section label, not a row: the
 	// ui-test counts both.
 	const r = inc.reads && typeof inc.reads === "object" ? inc.reads : null;
-	const reads = r ? [h("div", { id: "incidents-reads", class: "hint", text: `lock/plan reads failing since ${fmtDate(r.since).slice(11)} (${Number(r.fails) || 0})` })] : [];
+	const reads = r ? [h("div", { id: "incidents-reads", class: "hint", text: `lock/plan reads failing since ${fmtDate(r.since).slice(11)} UTC (${Number(r.fails) || 0})` })] : [];
 	if (inc.error) return h("div", { id: "incidents" }, label, ...reads, h("div", { class: "hint", text: String(inc.error) }));
 	if (!rows.length) return h("div", { id: "incidents" }, label, ...reads, h("div", { class: "hint", text: "No maintenance window seen yet. A lock that names VMs, a maintenance lock or a running plan opens one." }));
 	// Existing status classes only (app.css): all clear is ok; everything else (pending, re-investigated, observe) is info.
