@@ -397,6 +397,38 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	check("select: observe and off change nothing", ob[0] === a && ob[1] === b && selectForTriageWithReports("off", [a], reports)[0] === a);
 }
 
+// ---- ruling S: in on, an urgent-lane alert (guard) that JOINS an already-triaged report is not masked (triaged at once
+// as today); an ordinary join stays masked (the report triages once) ----
+{
+	const h = harness("on");
+	h.status = { backups: { ok: false }, guard: { ok: false }, health: { ok: false } };
+	const first = item(T0, "backups", "nightly backup failed", undefined, "alert", "b1");
+	await h.tick([first], T0);
+	const guardJoin = item(T0 + MIN, "guard", "lab-a probes its neighbours", "lab-a", "alert", "g1"), ordJoin = item(T0 + MIN, "health", "lab-b slow", "lab-b", "alert", "h1");
+	await h.tick([guardJoin, ordJoin], T0 + MIN);
+	check("ruling S: both joins are in the one report", h.state.reports.length === 1 && h.state.reports[0].items.length === 3);
+	const sel = selectForTriageWithReports("on", [first, guardJoin, ordJoin], h.state.reports);
+	check("ruling S: the report's first alert stays masked (its own batch triages it)", sel[0].level === MASKED_LEVEL);
+	check("ruling S: a guard alert joining an already-triaged report is NOT masked (urgent lane, triaged at once)", sel[1].level === "alert", sel[1].level);
+	check("ruling S: an ordinary alert joining it stays masked", sel[2].level === MASKED_LEVEL, sel[2].level);
+	const g2 = harness("on");
+	g2.status = { guard: { ok: false } };
+	const gFirst = item(T0, "guard", "lab-a probes", "lab-a", "alert", "g9");
+	await g2.tick([gFirst], T0);
+	check("ruling S: a guard alert that OPENS a report is triaged by that report's batch (masked in the queue)", selectForTriageWithReports("on", [gFirst], g2.state.reports)[0].level === MASKED_LEVEL);
+}
+
+// ---- Minor 3: at most DELIVERY_POSTS_MAX broker posts per tick; the rest go next tick ----
+{
+	const plans = ["lab-a", "lab-b", "lab-c"].map((vm, k) => ({ id: `p-budget${k}xxxx`, verb: "vm_clean_reboot", status: "failed", resolved: { vm }, job: { finished: iso(T0 + 1000 + k) } }));
+	const h = harness("on", { plans });
+	await h.tick([], T0 + MIN);
+	check("budget: three serious reports open", h.state.reports.length === 3, String(h.state.reports.length));
+	check("budget: at most 3 LOG/notify posts in one tick", h.broker.logPosts + h.broker.notifyPosts === 3, `${h.broker.logPosts}+${h.broker.notifyPosts}`);
+	await h.tick([], T0 + 2 * MIN);
+	check("budget: the rest are sent on the next tick (3 LOG opens, 3 open pushes in all)", h.broker.logs.length === 3 && pushTitles(h.broker).length === 3, `${h.broker.logs.length} ${pushTitles(h.broker).length}`);
+}
+
 // ---- triage batch for a report, and the cause lines of a triage answer ----
 {
 	const r: Report = { id: "rep-x0000000-1", kind: "standard", status: "open", scope: ["lab-a"], opened: T0, lastItem: T0, closed: null,

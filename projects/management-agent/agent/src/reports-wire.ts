@@ -29,6 +29,17 @@
 //   - One id everywhere (ruling Q): the engine's report id is the LOG route's id. Guests down with incomplete facts: the
 //     LOG close line says "unknown" (never "none"); a retried close reads the facts again first.
 //
+// Stored contract (what this module writes on each report, beside the engine's own fields; the views read these names):
+//   - facts: the Facts of reports-facts.ts buildFacts, set at the close (refreshed when a retried LOG close finds them
+//     incomplete); absent while the report is open.
+//   - cause: string[]: the cause lines checkCause KEPT (at most three); [] when triage gave nothing or nothing passed.
+//   - insight.memory: Memory (reports-insight.ts episodeMemory) at the close.
+//   - insight.next: { line, verb?, record? } | null: the next step, only when it fits the scope (note 6).
+//   - insight.spoken: string: the spoken line (spokenLine) at the close.
+//   - insight.causeDropped: { count: number, reasons: string[] }: how many cause lines were dropped and the fixed reasons
+//     (never a dropped line's text); absent when none was dropped.
+//   - wire: { out, asks, asked? }: this module's delivery record (internal; not for display).
+//
 // Known edge cases (accepted; controller ruling on Task 5's concerns):
 //   - A triage answer that arrives after its report closed updates the stored cause (checked against the stored facts),
 //     but the LOG close line has already been written with what was known then.
@@ -74,6 +85,11 @@ export function reportsLine(mode: ReportsMode): string {
 export const DELIVERY_TRIES_MAX = 10;
 /** A held (known pattern) open push is re-decided at most this often while its report stays open. */
 export const HELD_RECHECK_MS = 5 * 60e3;
+/** Broker posts (LOG lines, pushes, Mac notices) made per tick at most; the rest go on the next tick. */
+export const DELIVERY_POSTS_MAX = 3;
+/** Alert identities kept per report in wire.asked (the engine keeps at most ITEMS_MAX = 200 items). */
+const ASKED_MAX = 200;
+const itemKey = (i: { at?: unknown; duty?: unknown; text?: unknown }) => `${i.at}\u0000${i.duty}\u0000${i.text}`;
 /** The duties treat reports as "on" (their alerts go to the Mac only) while the last good "on" tick is younger than this:
  *  the same 3 minutes as the broker's alive gate, so a stalled report loop gives the phone back its per-alert pushes. */
 export const REPORTS_FRESH_MS = 3 * 60e3;
@@ -95,7 +111,9 @@ type OutKind = "log-open" | "log-close" | "push-open" | "push-close" | "push-sti
  *  held back as a known pattern. */
 type Out = { kind: OutKind; at: number; done?: number; fails: number; given?: true; held?: number };
 /** The wiring's own record on a report (beside the engine's fields). asks: triage requests made for it. */
-export type Wire = { out: Out[]; asks: number };
+/** asked (ruling S): the identities (at, duty, text) of the report's alerts at each triage ask, bounded: those alerts are
+ *  investigated by the report's own batch; an urgent-lane alert that joined later is not among them. */
+export type Wire = { out: Out[]; asks: number; asked?: string[] };
 type Wired = Report & { wire?: Wire };
 /** Deliveries kept per report (done ones are dropped first). */
 const OUT_MAX = 30;
@@ -191,7 +209,11 @@ export async function reportsTick(deps: ReportsDeps, now: number): Promise<Repor
 			default: break; // "joined": nothing to do
 		}
 	}
-	for (const r of triageNow) wireOf(r).asks++;
+	for (const r of triageNow) {
+		const w = wireOf(r);
+		w.asks++;
+		w.asked = [...new Set([...(w.asked ?? []), ...r.items.filter((i) => i.level === "alert").map(itemKey)])].slice(-ASKED_MAX);
+	}
 	deps.save(state);
 
 	// 2. Triage (on only), not awaited: the answer lands in deps.answers for a later tick.
@@ -212,10 +234,16 @@ export async function reportsTick(deps: ReportsDeps, now: number): Promise<Repor
 	// 4. Reports closed now: facts, cause re-checked, memory, next step, spoken line.
 	for (const r of closedNow) await closeInsight(r, state, deps, now);
 
-	// 5. Deliveries (pending ones of every report, oldest first).
-	for (const r of state.reports as Wired[]) {
+	// 5. Deliveries (pending ones of every report, oldest first), at most DELIVERY_POSTS_MAX broker posts per tick (review
+	// Minor 3): each post may wait up to the broker client's time limit, so a hung broker cannot hold the triage tick for
+	// minutes; the rest wait for the next tick, in the same order.
+	let budget = DELIVERY_POSTS_MAX;
+	deliveries: for (const r of state.reports as Wired[]) {
 		if (!r.wire) continue;
-		for (const o of r.wire.out) if (o.done === undefined && !o.given) await deliver(r, o, state, deps, now);
+		for (const o of r.wire.out) {
+			if (budget <= 0) break deliveries;
+			if (o.done === undefined && !o.given && await deliver(r, o, state, deps, now)) budget--;
+		}
 	}
 	deps.save(state);
 
@@ -284,8 +312,8 @@ async function heldAsKnown(r: Report, state: ReportsState, deps: ReportsDeps, no
 	return f.complete === true && f.guestsDown.length === 0;
 }
 
-/** One delivery attempt. */
-async function deliver(r: Wired, o: Out, state: ReportsState, deps: ReportsDeps, now: number) {
+/** One delivery attempt. Returns true when it made a broker post (counted against the tick's budget). */
+async function deliver(r: Wired, o: Out, state: ReportsState, deps: ReportsDeps, now: number): Promise<boolean> {
 	const on = deps.mode === "on";
 	const failed = (what: string, e: any) => {
 		o.fails++;
@@ -314,19 +342,21 @@ async function deliver(r: Wired, o: Out, state: ReportsState, deps: ReportsDeps,
 		}
 		try { await deps.post("reports/log", body); o.done = now; }
 		catch (e) { failed(`LOG ${o.kind === "log-open" ? "open" : "close"}`, e); }
-		return;
+		return true;
 	}
 	// Pushes and the Mac notice: "on" only (queued only in "on"; a switch to observe or off gives the rest up silently).
-	if (!on) { o.given = true; return; }
+	if (!on) { o.given = true; return false; }
 	switch (o.kind) {
 		case "push-open": {
-			if (r.status === "closed") { o.given = true; return; } // held to the end: never sent (the close decides alone)
-			if (o.held !== undefined && now - o.held < HELD_RECHECK_MS) return;
-			if (await heldAsKnown(r, state, deps, now)) { o.held = now; return; }
-			await push(openTitle(r)); return;
+			if (r.status === "closed") { o.given = true; return false; } // held to the end: never sent (the close decides alone)
+			if (o.held !== undefined && now - o.held < HELD_RECHECK_MS) return false;
+			if (await heldAsKnown(r, state, deps, now)) { o.held = now; return false; }
+			await push(openTitle(r)); return true;
 		}
-		case "push-join": await push(openTitle(r)); return;
-		case "push-still-open": await push("incident still open"); return;
+		case "push-join": await push(openTitle(r)); return true;
+		// Review Minor 1 (accepted as is): not run through heldAsKnown: a report still open after 24 h is not benign, so it
+		// pushes "still open" even when its open push was held back as a known pattern.
+		case "push-still-open": await push("incident still open"); return true;
 		case "push-close": {
 			// The phone heard of the report (our open push, or the broker's own push of its serious event): close push. An open
 			// push held back as a known pattern: the close push only if the hold has lifted now (a guest went down, ...),
@@ -336,10 +366,11 @@ async function deliver(r: Wired, o: Out, state: ReportsState, deps: ReportsDeps,
 			const heldOpen = outs.some((x) => x.kind === "push-open" && x.held !== undefined && x.done === undefined);
 			if (sentOpen || (heldOpen && !(await heldAsKnown(r, state, deps, now)))) await push("incident closed");
 			else { deps.notifyMac(MAC_CLOSE_TITLE); o.done = now; }
-			return;
+			return true;
 		}
-		case "mac-close": deps.notifyMac(MAC_CLOSE_TITLE); o.done = now; return;
+		case "mac-close": deps.notifyMac(MAC_CLOSE_TITLE); o.done = now; return true;
 	}
+	return false;
 }
 
 // ---- triage: the selection, the batch for a report, the cause lines of an answer ----
@@ -351,9 +382,19 @@ const sameItem = (a: { at?: unknown; duty?: unknown; text?: unknown }, b: { at?:
  *  (The brief's "first items of a newly opened report" reach triage through that report's own batch: one path, not two.) */
 export function selectForTriageWithReports(mode: ReportsMode, items: readonly any[], reports: readonly Report[]): any[] {
 	if (mode !== "on") return [...items];
-	const held = new Set<string>();
-	for (const r of reports) for (const i of r.items) if (i.level === "alert") held.add(`${i.at}\u0000${i.duty}\u0000${i.text}`);
-	return items.map((i) => (i && i.level === "alert" && held.has(`${i.at}\u0000${i.duty}\u0000${i.text}`) ? { ...i, level: MASKED_LEVEL } : i));
+	// Ruling S: an urgent-lane alert (guard, containment: triage-open.ts laneOf) is masked only if a report's own triage
+	// batch took it (wire.asked); one that JOINED an already-triaged report goes to the queue and is investigated at once,
+	// as today. Ordinary-lane alerts a report holds stay masked (the report triages once).
+	const held = new Set<string>(), asked = new Set<string>();
+	for (const r of reports as Wired[]) {
+		for (const i of r.items) if (i.level === "alert") held.add(itemKey(i));
+		for (const k of Array.isArray(r.wire?.asked) ? r.wire!.asked : []) asked.add(k);
+	}
+	return items.map((i) => {
+		if (!i || i.level !== "alert" || !held.has(itemKey(i))) return i;
+		if (laneOf(i) === "urgent" && !asked.has(itemKey(i))) return i;
+		return { ...i, level: MASKED_LEVEL };
+	});
 }
 
 /** The triage batch for a report: its alerts (not ledger repeats; one per text), the newest TRIAGE_BATCH in time order,
