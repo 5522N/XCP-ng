@@ -801,6 +801,8 @@ async function hardwareLoopSelftest(check: Check) {
 				// Phase 13 (host_firmware refuses while either is open): an a1 not closed is open; an a2 in phase "failed" stays open.
 				const o = h.openEpisodes();
 				check("openEpisodes (phase 13): a1 not closed and a2 in phase failed both read open", o.a1_open === true && o.a2_open === true, JSON.stringify(o));
+				const so: any = h.status();
+				check("2.3 (ruling P): status() shows a1_open and a2_open true while open (a1 not closed, a2 failed)", so.a1_open === true && so.a2_open === true, JSON.stringify({ a1_open: so.a1_open, a2_open: so.a2_open }));
 			}
 			// a1 and a2 closed on request
 			{
@@ -811,6 +813,11 @@ async function hardwareLoopSelftest(check: Check) {
 				const o = h.openEpisodes();
 				check("openEpisodes (phase 13): a closed a1 whose record is still present reads closed (status().a1 is not null), and a closed a2 reads closed",
 					o.a1_open === false && o.a2_open === false && (h.status() as any).a1 !== null, JSON.stringify(o));
+				// Roadmap 2.3, ruling P: GET /v1/hardware (status()) carries the same open-episode signal, so the agent's incident
+				// reports close an A1/A2 report only when the record is closed (a closed a1 keeps its record in status().a1).
+				const so: any = h.status();
+				check("2.3 (ruling P): status() shows a1_open and a2_open false once both are closed (the a1 record is kept)",
+					so.a1_open === false && so.a2_open === false && so.a1 !== null, JSON.stringify({ a1_open: so.a1_open, a2_open: so.a2_open }));
 			}
 			// openEpisodes: an a2 in phase "done" reads closed, as rebaseBlock judges it
 			{

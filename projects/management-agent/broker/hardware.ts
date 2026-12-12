@@ -1072,6 +1072,9 @@ export function createHardware(d: HardwareDeps) {
 			stale: (S.readings?.stale ?? []).filter((s) => !pending.includes(s)), pending, stale_why: tickWhy,
 			vm_names: vmNames, xo_uuid_missing: xoUuid === "", xo_uuid_not_found: xoNotFound, overheat_actions_disabled: xoUuid === "" ? "SITE_XO_UUID is not set: A1 and A1b refuse to act" : xoNotFound ? "SITE_XO_UUID matches no VM in XO's list: A1 and A1b refuse to act" : null, a2_starts: S.a2x, last_tick: S.lastTickAt, last_complete_tick: lastCompleteTick, last_slow: slow.at, ctrl_last: slow.ctrlLast, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
 			reports_gate: reportsGateView(),
+			// Roadmap 2.3, ruling P: the open-episode signal (openEpisodes: a closed a1 keeps its record above, so a1 !== null is
+			// not the test). The agent's incident reports close an A1/A2 report only once these read false.
+			...openEpisodes(),
 		};
 	}
 
