@@ -23,7 +23,8 @@
     OLLAMA_MODELS           ~/.ollama-agent/models   the agent's own model store (F23); filled once at deploy with
                                              cp -c -R ~/.ollama/models ~/.ollama-agent/models (cp -c makes APFS clones:
                                              no extra space until a file changes), or with llm/ollama-agent.sh pull
-    OLLAMA_CONTEXT_LENGTH   65536            the default for this model was 16384 (too small for an agent
+    OLLAMA_CONTEXT_LENGTH   131072           raised from 65536 on 2026-12-12 (owner's request; agent compaction starts at 55 %).
+                                             The default for this model was 16384 (too small for an agent
                                              with many tools and long logs). NOTE (tested 2026-11-30): the MLX
                                              runner does NOT enforce it (a 113k-token prompt was accepted), so
                                              the agent bounds its own context; memory figures in LOG.md
@@ -49,7 +50,7 @@
   <dict>
     <key>OLLAMA_HOST</key><string>127.0.0.1:11436</string>
     <key>OLLAMA_MODELS</key><string>/Users/zombie.pilot/.ollama-agent/models</string>
-    <key>OLLAMA_CONTEXT_LENGTH</key><string>65536</string>
+    <key>OLLAMA_CONTEXT_LENGTH</key><string>131072</string>
     <key>OLLAMA_KEEP_ALIVE</key><string>-1</string>
     <key>OLLAMA_MAX_LOADED_MODELS</key><string>2</string>
     <key>OLLAMA_NUM_PARALLEL</key><string>1</string>
