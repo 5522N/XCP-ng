@@ -330,7 +330,18 @@ export const DUTIES: Record<string, Duty> = {
 				const left = runFailed.filter((v) => !retriedHere.includes(v));
 				failed = left.length ? left.join(", ") : "none";
 			}
-			const news = done.match(/waiting on Arch news review: ([^;]*)/)?.[1]?.trim();
+			let news = done.match(/waiting on Arch news review: ([^;]*)/)?.[1]?.trim();
+			// 2026-12-12: a VM the run left waiting on an Arch news review and patched OK since (by hand, with --news-read: a
+			// patch-OK record after the run's result line) is in the broker's news_cleared (/v1/patch-status) and leaves this
+			// problem (names only, as the failed rework above). A broker without the field, or nothing cleared: the text is
+			// exactly as before, so the problem key (and the alert) does not change.
+			const newsCleared: string[] = Array.isArray(p.news_cleared) ? p.news_cleared.filter((v: unknown) => typeof v === "string") : [];
+			const clearedHere: string[] = [];
+			if (news && news !== "none" && newsCleared.length) {
+				const named = news.split(",").map((s) => s.trim()).filter(Boolean);
+				clearedHere.push(...named.filter((v) => newsCleared.includes(v)));
+				if (clearedHere.length) { const left = named.filter((v) => !clearedHere.includes(v)); news = left.length ? left.join(", ") : "none"; }
+			}
 			const problems = [
 				...(p.overdue ? [`the monthly patch run is overdue (last month done: ${p.last_month_done ?? "never"})`] : []),
 				...(!p.launch_agent_loaded ? ["the patch LaunchAgent is not loaded"] : []),
@@ -338,7 +349,7 @@ export const DUTIES: Record<string, Duty> = {
 				...(news && news !== "none" ? [`Arch news review waiting for: ${news}`] : []),
 			];
 			// Report a given month's run once; overdue and LaunchAgent problems as they appear and clear.
-			return { ok: !problems.length, summary: (problems.length ? problems.join("; ") : `last month done ${p.last_month_done ?? "never"}, next ${p.next_run_day}`) + (retriedHere.length ? `; retried successfully: ${retriedHere.join(", ")}` : ""),
+			return { ok: !problems.length, summary: (problems.length ? problems.join("; ") : `last month done ${p.last_month_done ?? "never"}, next ${p.next_run_day}`) + (retriedHere.length ? `; retried successfully: ${retriedHere.join(", ")}` : "") + (clearedHere.length ? `; patched since: ${clearedHere.join(", ")}` : ""),
 				state: { problems }, events: diff(prev?.problems, problems, (n) => `patching: ${n}`, (n) => `patching: cleared: ${n}`) };
 		},
 	},

@@ -199,6 +199,35 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	check("REVIEW-1: a single failure with a two-part reason, retried: ok, no fragment left", w.ok && !/failed on/.test(w.summary), w.summary);
 }
 
+// 2026-12-12: news_cleared (/v1/patch-status): the VMs the run left waiting on an Arch news review that were patched OK
+// since (a patch-OK record, broker.ts newsCleared). They leave the Arch-news problem; an older broker (no field) and an
+// empty list leave the text exactly as before, so the problem key and the alert do not change.
+{
+	const sum = "=== 2026-12-09 04:40:00 done. ok: lab-c (rebooted); waiting on Arch news review: lab-n, lab-m; manual: none; failed: none";
+	const ps = (extra: any = {}) => ({ overdue: false, launch_agent_loaded: true, last_month_done: "2026-12", next_run_day: "2027-01-13", latest_log: "logs/patch-2026-12.log",
+		latest_log_summary: ["=== 2026-12-09 03:30:00 patch-monthly start", sum], last_run_failed: [], retried_ok: [], ...extra });
+	replies = { "patch-status": ps() };
+	const a = await DUTIES.patching.check(null, deps);
+	check("news_cleared: an older broker (no field): the Arch-news problem as before", a.summary === "Arch news review waiting for: lab-n, lab-m" && !a.ok, a.summary);
+	replies = { "patch-status": ps({ news_cleared: [] }) };
+	const b = await DUTIES.patching.check(deepFreeze(structuredClone(a.state)), deps);
+	check("news_cleared: an empty list: the text is unchanged, no new event", b.summary === a.summary && b.events.length === 0, JSON.stringify(b));
+	replies = { "patch-status": ps({ news_cleared: ["lab-n"] }) };
+	const c = await DUTIES.patching.check(deepFreeze(structuredClone(b.state)), deps);
+	// The problem's text changes, so (as when the first failed VM is retried, REVIEW-1) the old text is reported cleared
+	// and the shorter one raised: one alert naming only the VM still waiting.
+	check("news_cleared: one of two cleared: the other is still named, the summary says which was patched since (old text recovered, new text raised)",
+		!c.ok && c.summary === "Arch news review waiting for: lab-m; patched since: lab-n" && c.events.map((x: any) => x.level).sort().join() === "alert,recovered"
+		&& c.events.some((x: any) => x.level === "alert" && x.text === "patching: Arch news review waiting for: lab-m"), JSON.stringify(c));
+	replies = { "patch-status": ps({ news_cleared: ["lab-m", "lab-n", "lab-x"] }) };
+	const e = await DUTIES.patching.check(deepFreeze(structuredClone(c.state)), deps);
+	check("news_cleared: every news VM patched since: ok, the problem is reported cleared (one recovered event), no new alert",
+		e.ok && /patched since: lab-n, lab-m/.test(e.summary) && e.events.length === 1 && e.events[0].level === "recovered", JSON.stringify(e));
+	replies = { "patch-status": ps({ news_cleared: "lab-n" }) };
+	const f = await DUTIES.patching.check(null, deps);
+	check("news_cleared: a malformed field (not a list) is ignored", f.summary === a.summary, f.summary);
+}
+
 // H16 (agent-main E060): feed items are stamped inside the commit, so the feed's order (commit order) and its stamps
 // agree; they were stamped before the duty awaited its notifications and the commit, so a slower duty could commit an
 // earlier stamp after a later one (the triage cursor had to work around that).
