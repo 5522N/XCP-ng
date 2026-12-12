@@ -17,10 +17,14 @@
 //    ticks. Starts are clamped so start <= end, ends to [start, tick]; an outage of 0 ms is not stored. A close whose start
 //    time is null, unchanged (a resume after a pause) or not after the outage's start ends at the tick's time instead (the
 //    VM was seen down after the outage opened). A null start time is never a change and never overwrites the stored one.
-//  - Choices the brief left open (see the task report): a close with no usable start time ends at the tick's time; a VM first
-//    seen halted opens no outage (its history starts when it first runs; figures say "halted since first seen"); a VM
-//    missing from a readable list closes its open outage at the tick's time (endKind "removed") and keeps its last-seen row
-//    flagged gone; if the uuid comes back, its history starts again without an outage.
+//  - Choices (task report, fix round 1): a close with no usable start time ends at the tick's time (endExact false); a
+//    proven reboot whose new start time is not after the last running tick (host clock behind) is [last running, tick],
+//    endExact false; a VM first seen halted opens no outage (figures say "halted since first seen"). A VM missing from a
+//    readable list is "removed" only at the third consecutive readable list without it (its open outage then closes,
+//    endKind "removed"); a VM that comes back follows the normal rules against its last-seen row. A readable list with no
+//    tracked VM while VMs are known counts as unreadable.
+//  - Containment: each VM's work runs in its own savepoint inside the tick's transaction, and a cause lookup never throws
+//    (an "unknown" unexplained cause instead), so one bad row or VM cannot freeze detection for the others.
 //  - Not watched: heartbeat() keeps stretches of heartbeats (consecutive beats <= 3 min apart extend a stretch). The time
 //    between two stretches (a gap > 3 min) is "not watched", and so is the time since the last beat when that is already
 //    > 3 min at the reference time. Time before the very first heartbeat is NOT counted (it predates this store; backfill
@@ -37,7 +41,7 @@ import { attribute, sameSnapshot, type Cause, type CauseChange, type CauseClass,
 
 export type VmObs = { uuid: string; power: string; startTime: number | null; tags: string[] }; // startTime epoch ms
 export type Outage = {
-	id: number; uuid: string; start: number; end: number | null; startExact: boolean;
+	id: number; uuid: string; start: number; end: number | null; startExact: boolean; endExact: boolean;
 	endKind: "started" | "removed" | null; notWatchedMs: number; cause: Cause; source: "live" | "backfill";
 	mark: { cls: CauseClass; why: string; at: number } | null;
 };
@@ -63,7 +67,11 @@ const D = 86400e3;
 export const KEEP_MS = 400 * D;
 /** Heartbeats further apart than this leave a "not watched" gap between them. */
 export const ALIVE_GAP_MS = 3 * 60e3;
+/** Backfill takes plan and boot markers up to this long after a gap ends. */
+export const MARKER_SLACK_MS = 5 * 60e3;
 const PRUNE_EVERY_MS = 3600e3;
+/** A VM is "removed" after this many consecutive readable lists without it (one partial XO answer proves nothing). */
+export const REMOVED_AFTER = 3;
 const LOG_EVERY_MS = 3600e3;
 const SCHEMA = 1;
 const MAX_OUTAGES = 5000; // one answer; ~10 VMs over 400 days stay far below
@@ -81,8 +89,8 @@ const lc = (u: unknown) => String(u ?? "").toLowerCase();
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 const UNKNOWN_CAUSE: Cause = { cls: "unexplained", kind: "none", ref: "", text: "cause not recorded" };
 
-type SeenRow = { uuid: string; power: string; start: number | null; last_running: number | null; first_seen: number; first_run: number | null; gone: number };
-type OutRow = { id: number; uuid: string; start_at: number; end_at: number | null; start_exact: number; end_kind: string | null; not_watched: number; cause: string; source: string; mark_cls: string | null; mark_why: string | null; mark_at: number | null };
+type SeenRow = { uuid: string; power: string; start: number | null; last_running: number | null; first_seen: number; first_run: number | null; gone: number; absent: number };
+type OutRow = { id: number; uuid: string; start_at: number; end_at: number | null; start_exact: number; end_exact: number; end_kind: string | null; not_watched: number; cause: string; source: string; mark_cls: string | null; mark_why: string | null; mark_at: number | null };
 
 export function openAvailability(file: string, opts: { now?: () => number; log?: (m: string) => void } = {}): Availability {
 	const now = opts.now ?? Date.now;
@@ -106,6 +114,15 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 		try { log(`availability: ${method} failed: ${String((e as Error)?.message ?? e).replace(/[\r\n\t]+/g, " ").slice(0, 200)}`); } catch { /* the logger must not break us */ }
 	};
 
+	/** Log at most once an hour per key, without touching ok(): for faults contained inside one VM or one cause lookup. */
+	const note = (key: string, e: unknown) => {
+		const t = now();
+		const prev = lastLog.get(key);
+		if (prev !== undefined && t - prev < LOG_EVERY_MS) return;
+		lastLog.set(key, t);
+		try { log(`availability: ${key} failed: ${String((e as Error)?.message ?? e).replace(/[\r\n\t]+/g, " ").slice(0, 200)}`); } catch { /* ignore */ }
+	};
+
 	const tryOpen = () => {
 		lastOpenTry = now();
 		try {
@@ -122,9 +139,9 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 				d.exec("BEGIN");
 				try {
 					d.exec(`CREATE TABLE IF NOT EXISTS av_seen(uuid TEXT PRIMARY KEY, power TEXT NOT NULL, start INTEGER, last_running INTEGER,
-							first_seen INTEGER NOT NULL, first_run INTEGER, gone INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+							first_seen INTEGER NOT NULL, first_run INTEGER, gone INTEGER NOT NULL DEFAULT 0, absent INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
 						CREATE TABLE IF NOT EXISTS av_outages(id INTEGER PRIMARY KEY AUTOINCREMENT, uuid TEXT NOT NULL, start_at INTEGER NOT NULL, end_at INTEGER,
-							start_exact INTEGER NOT NULL, end_kind TEXT, not_watched INTEGER NOT NULL DEFAULT 0, cause TEXT NOT NULL, source TEXT NOT NULL,
+							start_exact INTEGER NOT NULL, end_exact INTEGER NOT NULL DEFAULT 0, end_kind TEXT, not_watched INTEGER NOT NULL DEFAULT 0, cause TEXT NOT NULL, source TEXT NOT NULL,
 							mark_cls TEXT, mark_why TEXT, mark_at INTEGER);
 						CREATE INDEX IF NOT EXISTS av_outages_uuid ON av_outages(uuid, start_at);
 						CREATE INDEX IF NOT EXISTS av_outages_start ON av_outages(start_at);
@@ -173,7 +190,12 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 		}
 		return l;
 	};
-	const causeOf = (d: DatabaseSync, uuid: string, from: number, to: number): Cause => attribute(uuid, from, to, attributionLog(d, from, to));
+	/** The cause of an outage. Never throws: a damaged cause-log row (bad JSON) or a fault in attribute() gives an
+	 *  "unknown" unexplained cause (logged hourly), so one bad row cannot freeze detection for every VM. */
+	const causeOf = (d: DatabaseSync, uuid: string, from: number, to: number): Cause => {
+		try { return attribute(uuid, from, to, attributionLog(d, from, to)); }
+		catch (e) { note("cause", e); return { cls: "unexplained", kind: "none", ref: "", text: "cause unknown (cause log unreadable)" }; }
+	};
 
 	// ---- heartbeat stretches and not-watched time ----
 	const loadAlive = (d: DatabaseSync) => {
@@ -210,7 +232,7 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 		// An open outage's not-watched time grows while it is open: computed fresh, never frozen at open.
 		const nw = end === null && d ? notWatched(d, start, now(), now()) : Number(r.not_watched);
 		return {
-			id: Number(r.id), uuid: r.uuid, start, end, startExact: !!Number(r.start_exact),
+			id: Number(r.id), uuid: r.uuid, start, end, startExact: !!Number(r.start_exact), endExact: !!Number(r.end_exact),
 			endKind: (r.end_kind === "started" || r.end_kind === "removed") ? r.end_kind : null,
 			notWatchedMs: nw, cause, source: r.source === "backfill" ? "backfill" : "live",
 			mark: r.mark_cls && (CLASSES as readonly string[]).includes(r.mark_cls) ? { cls: r.mark_cls as CauseClass, why: String(r.mark_why ?? ""), at: Number(r.mark_at) } : null,
@@ -242,71 +264,107 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 				const res = tx(d, () => {
 					let opened = 0, closed = 0;
 					const seen = new Map<string, SeenRow>();
-					for (const r of d.prepare("SELECT uuid, power, start, last_running, first_seen, first_run, gone FROM av_seen").all() as unknown as SeenRow[]) seen.set(r.uuid, r);
+					for (const r of d.prepare("SELECT uuid, power, start, last_running, first_seen, first_run, gone, absent FROM av_seen").all() as unknown as SeenRow[]) seen.set(r.uuid, r);
 					const open = new Map<string, { id: number; start: number }>();
 					for (const r of d.prepare("SELECT id, uuid, start_at FROM av_outages WHERE end_at IS NULL ORDER BY start_at").all() as { id: number; uuid: string; start_at: number }[]) {
 						if (!open.has(r.uuid)) open.set(r.uuid, { id: Number(r.id), start: Number(r.start_at) });
 					}
-					const upsert = d.prepare(`INSERT OR REPLACE INTO av_seen(uuid, power, start, last_running, first_seen, first_run, gone) VALUES (?, ?, ?, ?, ?, ?, 0)`);
-					const insOut = d.prepare(`INSERT INTO av_outages(uuid, start_at, end_at, start_exact, end_kind, not_watched, cause, source) VALUES (?, ?, ?, 0, ?, ?, ?, 'live')`);
-					const closeOut = d.prepare("UPDATE av_outages SET end_at = ?, end_kind = ?, not_watched = ?, cause = ? WHERE id = ?");
+					const upsert = d.prepare(`INSERT OR REPLACE INTO av_seen(uuid, power, start, last_running, first_seen, first_run, gone, absent) VALUES (?, ?, ?, ?, ?, ?, 0, 0)`);
+					const insOut = d.prepare(`INSERT INTO av_outages(uuid, start_at, end_at, start_exact, end_exact, end_kind, not_watched, cause, source) VALUES (?, ?, ?, 0, ?, ?, ?, ?, 'live')`);
+					const closeOut = d.prepare("UPDATE av_outages SET end_at = ?, end_exact = ?, end_kind = ?, not_watched = ?, cause = ? WHERE id = ?");
 					const delOut = d.prepare("DELETE FROM av_outages WHERE id = ?");
-					/** Close an open outage at `end` (clamped to [start, at]); a 0 ms outage is deleted. */
-					const close = (uuid: string, o: { id: number; start: number }, end: number, kind: "started" | "removed") => {
+					const absentOne = d.prepare("UPDATE av_seen SET absent = absent + 1 WHERE uuid = ?");
+					const goneOne = d.prepare("UPDATE av_seen SET absent = absent + 1, gone = 1 WHERE uuid = ?");
+					// Per-VM counts, added to the tick's totals only when that VM's work committed (see the savepoint below).
+					let vOpened = 0, vClosed = 0;
+					/** Close an open outage at `end` (clamped to [start, at]); `exact` says whether `end` is the VM's own start time.
+					 *  A 0 ms outage is deleted. */
+					const close = (uuid: string, o: { id: number; start: number }, end: number, kind: "started" | "removed", exact: boolean) => {
 						const e = Math.min(Math.max(end, o.start), at);
 						if (e <= o.start) { delOut.run(o.id); return; }
-						closeOut.run(e, kind, notWatched(d, o.start, e, at), JSON.stringify(causeOf(d, uuid, o.start, e)), o.id);
-						closed++;
+						closeOut.run(e, exact && e === end ? 1 : 0, kind, notWatched(d, o.start, e, at), JSON.stringify(causeOf(d, uuid, o.start, e)), o.id);
+						vClosed++;
 					};
-					const present = new Set<string>();
+					/** Run one VM's work inside a savepoint: a fault rolls back that VM only (logged hourly), never the whole tick. */
+					const perVm = (key: string, fn: () => void) => {
+						vOpened = 0; vClosed = 0;
+						d.exec("SAVEPOINT av_vm");
+						try { fn(); d.exec("RELEASE av_vm"); opened += vOpened; closed += vClosed; }
+						catch (e) { try { d.exec("ROLLBACK TO av_vm"); d.exec("RELEASE av_vm"); } catch { /* the outer rollback handles it */ } note(key, e); }
+					};
+					// Keep only entries this store tracks (a uuid, not a sandbox). Reading each entry's fields is itself contained.
+					const entries: VmObs[] = [];
 					for (const v of list) {
-						if (!v || typeof v !== "object") continue;
-						const uuid = lc(v.uuid);
-						if (!UUID_RE.test(uuid)) continue;
-						if (Array.isArray(v.tags) && v.tags.includes("sandbox")) continue; // sandboxes keep no history
-						present.add(uuid);
-						const running = v.power === "Running";
-						const st = typeof v.startTime === "number" && Number.isFinite(v.startTime) ? Math.trunc(v.startTime) : null;
-						const p = seen.get(uuid);
-						if (!p || Number(p.gone) === 1) {
-							// First sighting (or a uuid back after removal): its history starts now, no outage.
-							upsert.run(uuid, String(v.power), st, running ? at : null, p ? Number(p.first_seen) : at, running ? (num(p?.first_run) ?? at) : num(p?.first_run));
-							continue;
-						}
-						const prevStart = num(p.start);
-						const lastRun = num(p.last_running);
-						const newStart = st ?? prevStart; // a null start time never overwrites the known one
-						const wasRunning = p.power === "Running";
-						if (wasRunning && running) {
-							if (st !== null && prevStart !== null && st !== prevStart && lastRun !== null) {
-								// Rebooted inside one tick (or while the list was unreadable): [last tick seen running, new start].
-								const s = Math.min(lastRun, Math.min(st, at)), e = Math.min(st, at);
-								if (e > s) {
-									insOut.run(uuid, s, e, "started", notWatched(d, s, e, at), JSON.stringify(causeOf(d, uuid, s, e)));
-									opened++; closed++;
-								}
-							}
-						} else if (wasRunning && !running) {
-							const s = Math.min(lastRun ?? at, at);
-							if (!open.has(uuid)) {
-								insOut.run(uuid, s, null, null, notWatched(d, s, at, at), JSON.stringify(causeOf(d, uuid, s, at)));
-								opened++;
-							}
-						} else if (!wasRunning && running) {
-							const o = open.get(uuid);
-							// The VM was seen down at a tick after the outage opened, so the outage cannot end before that tick. A start
-							// time that is null, unchanged (a resume: guard containment pauses and unpauses without a new start time) or
-							// not after the outage's start proves no restart: the outage then ends at this tick (not exact, ~1 min).
-							if (o) close(uuid, o, st !== null && st !== prevStart && st > o.start ? st : at, "started");
-						}
-						upsert.run(uuid, String(v.power), newStart, running ? at : lastRun, Number(p.first_seen), num(p.first_run) ?? (running ? at : null));
+						try {
+							if (!v || typeof v !== "object" || !UUID_RE.test(lc(v.uuid))) continue;
+							if (Array.isArray(v.tags) && v.tags.includes("sandbox")) continue; // sandboxes keep no history
+							entries.push(v);
+						} catch (e) { note("observe entry", e); }
 					}
-					// VMs gone from a readable list: close their open outage as removed, keep the row flagged gone.
+					// Ruling (fix round 1): a readable list with no tracked VM while VMs are known is treated as unreadable (XO
+					// answering empty during a host cycle must not count everyone absent).
+					if (entries.length === 0 && [...seen.values()].some((p) => Number(p.gone) !== 1)) return { opened: 0, closed: 0 };
+					const present = new Set<string>();
+					for (const v of entries) {
+						const uuid = lc(v.uuid);
+						present.add(uuid); // before anything that may throw: a VM whose work failed is not "absent"
+						perVm("observe vm", () => {
+							const running = v.power === "Running";
+							const st = typeof v.startTime === "number" && Number.isFinite(v.startTime) ? Math.trunc(v.startTime) : null;
+							const p = seen.get(uuid);
+							if (!p) {
+								// First sighting: its history starts now, no outage.
+								upsert.run(uuid, String(v.power), st, running ? at : null, at, running ? at : null);
+								return;
+							}
+							// A VM known before (also one that was absent, or flagged removed, and is back) follows the normal rules
+							// against its last-seen row, so a reboot hidden behind a partial list is still caught.
+							const prevStart = num(p.start);
+							const lastRun = num(p.last_running);
+							const newStart = st ?? prevStart; // a null start time never overwrites the known one
+							const wasRunning = p.power === "Running";
+							if (wasRunning && running) {
+								if (st !== null && prevStart !== null && st !== prevStart && lastRun !== null) {
+									// Rebooted inside one tick (or while the list was unreadable or partial): [last tick seen running, new
+									// start]. A new start time at or before the last running tick (the host's clock behind the Mac's) still
+									// proves a reboot: then the outage ends at this tick, marked not exact. A start time in the future is cut
+									// to this tick, not exact.
+									const s = Math.min(lastRun, at);
+									const exact = st > s && st <= at;
+									const e = exact ? st : at;
+									if (e > s) {
+										insOut.run(uuid, s, e, exact ? 1 : 0, "started", notWatched(d, s, e, at), JSON.stringify(causeOf(d, uuid, s, e)));
+										vOpened++; vClosed++;
+									}
+								}
+							} else if (wasRunning && !running) {
+								const s = Math.min(lastRun ?? at, at);
+								if (!open.has(uuid)) {
+									insOut.run(uuid, s, null, 0, null, notWatched(d, s, at, at), JSON.stringify(causeOf(d, uuid, s, at)));
+									vOpened++;
+								}
+							} else if (!wasRunning && running) {
+								const o = open.get(uuid);
+								// The VM was seen down at a tick after the outage opened, so the outage cannot end before that tick. A start
+								// time that is null, unchanged (a resume: guard containment pauses and unpauses without a new start time) or
+								// not after the outage's start proves no restart: the outage then ends at this tick (not exact, ~1 min).
+								const byStart = !!o && st !== null && st !== prevStart && st > o.start;
+								if (o) close(uuid, o, byStart ? st! : at, "started", byStart);
+							}
+							upsert.run(uuid, String(v.power), newStart, running ? at : lastRun, Number(p.first_seen), num(p.first_run) ?? (running ? at : null));
+						});
+					}
+					// VMs missing from a readable list: counted; "removed" only at the third consecutive readable list without them
+					// (ruling, fix round 1). Until then nothing else changes for them. At the third, the open outage closes as removed.
 					for (const [uuid, p] of seen) {
 						if (present.has(uuid) || Number(p.gone) === 1) continue;
-						const o = open.get(uuid);
-						if (o) close(uuid, o, at, "removed");
-						d.prepare("UPDATE av_seen SET gone = 1 WHERE uuid = ?").run(uuid);
+						perVm("observe absent", () => {
+							if (Number(p.absent) + 1 >= REMOVED_AFTER) {
+								const o = open.get(uuid);
+								if (o) close(uuid, o, at, "removed", false);
+								goneOne.run(uuid);
+							} else absentOne.run(uuid);
+						});
 					}
 					prune(d);
 					return { opened, closed };
@@ -388,7 +446,7 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 				const d = handle();
 				if (!d || !Number.isFinite(at)) return emptyFigures(id, dd);
 				const w0 = at - dd * D;
-				const seen = d.prepare("SELECT uuid, power, start, last_running, first_seen, first_run, gone FROM av_seen WHERE uuid = ?").get(id) as SeenRow | undefined;
+				const seen = d.prepare("SELECT uuid, power, start, last_running, first_seen, first_run, gone, absent FROM av_seen WHERE uuid = ?").get(id) as SeenRow | undefined;
 				const early = d.prepare("SELECT MIN(start_at) m FROM av_outages WHERE uuid = ?").get(id) as { m: number | null } | undefined;
 				// The VM is "known" from its first run under our eyes, or its earliest outage (backfill may predate the store).
 				const firstRun = num(seen?.first_run), earliest = num(early?.m);
@@ -478,8 +536,9 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 							if (overlapsLive.get(uuid, to, from)) continue;
 							if (seen) to = Math.min(to, Number(seen.first_seen));
 							if (to <= from) continue;
-							// Causes from the markers INSIDE the gap only: a plan first (as attribute() orders), then a host boot.
-							const inGap = (k: string) => ms.find((m) => m.kind === k && m.at >= from && m.at <= to);
+							// Causes from markers between the gap's start and its end + 5 min (plan markers are written when a plan FINISHES,
+							// usually after the VM is back; ruling, fix round 1): a plan first (as attribute() orders), then a host boot.
+							const inGap = (k: string) => ms.find((m) => m.kind === k && m.at >= from && m.at <= to + MARKER_SLACK_MS);
 							const p = inGap("plan"), b = inGap("boot");
 							const cause: Cause = p ? { cls: "planned", kind: "plan", ref: "", text: clean(p.label) }
 								: b ? { cls: "unplanned", kind: "host-restart", ref: String(Math.trunc(b.at)), text: "the host restarted" }

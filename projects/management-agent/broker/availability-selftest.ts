@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openAvailability, type Availability, type Outage, type VmObs } from "./availability.ts";
 import { openMetrics } from "./metrics.ts";
+import { DatabaseSync } from "node:sqlite";
 import type { Snapshot } from "./causes.ts";
 
 export async function availabilitySelftest(check: (name: string, ok: boolean, detail?: string) => void) {
@@ -33,7 +34,7 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			const r2 = av.observe([vm(A, "Running", T0 + 5 * M)], T0 + 6 * M);
 			const o2 = all(av, A);
 			check("avail detect: halted to running closes at the VM's start time",
-				r2.closed === 1 && o2.length === 1 && o2[0].start === T0 + M && o2[0].end === T0 + 5 * M && o2[0].endKind === "started", j(o2));
+				r2.closed === 1 && o2.length === 1 && o2[0].start === T0 + M && o2[0].end === T0 + 5 * M && o2[0].endKind === "started" && o2[0].endExact === true, j(o2));
 			av.close();
 		}
 		{
@@ -44,7 +45,7 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			const again = av.observe([vm(A, "Running", T0 + M + 30e3)], T0 + 3 * M);
 			const o = all(av, A);
 			check("avail detect: a reboot inside one tick is one closed outage",
-				r.closed === 1 && again.opened === 0 && again.closed === 0 && o.length === 1 && o[0].start === T0 + M && o[0].end === T0 + M + 30e3 && o[0].endKind === "started", j(o));
+				r.closed === 1 && again.opened === 0 && again.closed === 0 && o.length === 1 && o[0].start === T0 + M && o[0].end === T0 + M + 30e3 && o[0].endKind === "started" && o[0].endExact === true, j(o));
 			av.close();
 		}
 		{
@@ -87,12 +88,16 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 		}
 		{
 			const av = open();
-			// (a) A changed start time that lies BEFORE the last tick seen running: clamped to 0 ms, not stored, and the new start
-			// time is remembered (the next tick with it is no second "reboot").
+			// (a) A changed start time 2 min BEFORE the last tick seen running (the host's clock behind the Mac's): still a
+			// proven reboot, stored as [last running tick, this tick] with the end not exact; the new start time is remembered
+			// (the next tick with it is no second "reboot").
 			av.observe([vm(A, "Running", T0 - H)], T0);
 			av.observe([vm(A, "Running", T0 - H)], T0 + M);
-			av.observe([vm(A, "Running", T0 - 2 * H)], T0 + 2 * M);
-			av.observe([vm(A, "Running", T0 - 2 * H)], T0 + 3 * M);
+			const ra = av.observe([vm(A, "Running", T0 - M)], T0 + 2 * M);
+			const rb = av.observe([vm(A, "Running", T0 - M)], T0 + 3 * M);
+			const oa = all(av, A);
+			check("avail detect: a changed start time earlier than the last running tick is one outage [last running, tick], end not exact",
+				ra.closed === 1 && rb.opened === 0 && rb.closed === 0 && oa.length === 1 && oa[0].start === T0 + M && oa[0].end === T0 + 2 * M && oa[0].endExact === false, j(oa));
 			// (b) Halted, then running with a start time before the outage opened: the VM was seen down after the outage opened,
 			// so the outage ends at the tick that sees it running again (never 0 ms, never negative).
 			av.observe([vm(B, "Running", T0 - H)], T0);
@@ -105,9 +110,9 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			const o = all(av);
 			const c = o.filter((x) => x.uuid === C);
 			check("avail detect: odd start times never give negative durations",
-				o.every((x) => x.end === null || x.end >= x.start) && o.filter((x) => x.uuid === A).length === 0
+				o.every((x) => x.end === null || x.end >= x.start) && o.filter((x) => x.uuid === A).length === 1
 				&& o.filter((x) => x.uuid === B).length === 1 && o.find((x) => x.uuid === B)?.start === T0 && o.find((x) => x.uuid === B)?.end === T0 + 2 * M
-				&& c.length === 1 && c[0].start === T0 && c[0].end === T0 + 3 * M, j(o));
+				&& c.length === 1 && c[0].start === T0 && c[0].end === T0 + 3 * M && c[0].endExact === false && o.find((x) => x.uuid === B)?.endExact === false, j(o));
 			av.close();
 		}
 		{
@@ -130,12 +135,69 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			const av = open();
 			av.observe([vm(A, "Running", T0 - H), vm(B, "Running", T0 - H)], T0);
 			av.observe([vm(A, "Halted", T0 - H), vm(B, "Running", T0 - H)], T0 + M);
-			const r = av.observe([vm(B, "Running", T0 - H)], T0 + 5 * M);
+			const r1 = av.observe([vm(B, "Running", T0 - H)], T0 + 5 * M);
+			const r2 = av.observe([vm(B, "Running", T0 - H)], T0 + 6 * M);
+			const still = all(av, A);
+			const r = av.observe([vm(B, "Running", T0 - H)], T0 + 7 * M);
 			const o = all(av, A);
 			check("avail detect: a VM gone from a readable list closes as removed",
-				r.closed === 1 && o.length === 1 && o[0].endKind === "removed" && o[0].end === T0 + 5 * M && o[0].start === T0, j(o));
-			const back = av.observe([vm(A, "Running", T0 + 6 * M), vm(B, "Running", T0 - H)], T0 + 7 * M);
-			check("avail detect: a removed uuid that comes back starts its history again (no new outage)", back.opened === 0 && back.closed === 0 && all(av, A).length === 1, j(all(av, A)));
+				r1.closed === 0 && r2.closed === 0 && still.length === 1 && still[0].end === null
+				&& r.closed === 1 && o.length === 1 && o[0].endKind === "removed" && o[0].end === T0 + 7 * M && o[0].start === T0 && o[0].endExact === false, j([still, o]));
+			const back = av.observe([vm(A, "Running", T0 + 8 * M), vm(B, "Running", T0 - H)], T0 + 9 * M);
+			check("avail detect: a removed uuid that comes back follows the normal rules (it was halted: no new outage)", back.opened === 0 && back.closed === 0 && all(av, A).length === 1, j(all(av, A)));
+			// Absent from two readable lists, then back with a new start time: the normal rules find the reboot.
+			av.observe([vm(C, "Running", T0 - H), vm(B, "Running", T0 - H)], T0 + 10 * M);
+			av.observe([vm(B, "Running", T0 - H)], T0 + 11 * M);
+			av.observe([vm(B, "Running", T0 - H)], T0 + 12 * M);
+			const rc = av.observe([vm(C, "Running", T0 + 12 * M + 30e3), vm(B, "Running", T0 - H)], T0 + 13 * M);
+			const oc = all(av, C);
+			check("avail detect: absent from 2 readable lists then back with a new start time is one outage by the normal rules",
+				rc.closed === 1 && oc.length === 1 && oc[0].start === T0 + 10 * M && oc[0].end === T0 + 12 * M + 30e3 && oc[0].endKind === "started", j(oc));
+			av.close();
+		}
+		{
+			// A host cycle: XO unreadable, then a PARTIAL list (only A), then the full list. Both VMs rebooted under a
+			// host_maintenance plan: one closed outage each, with the plan's cause.
+			const av = open();
+			av.logCauses(T0, snap());
+			av.observe([vm(A, "Running", T0 - H), vm(B, "Running", T0 - H)], T0);
+			av.observe([vm(A, "Running", T0 - H), vm(B, "Running", T0 - H)], T0 + M);
+			av.logCauses(T0 + M + 30e3, snap({ plans: [{ id: "p-test0000003", verb: "host_maintenance", via: "passkey", vms: "host" }] }));
+			for (let i = 2; i < 10; i++) av.observe(null, T0 + i * M);
+			av.logCauses(T0 + 9 * M + 30e3, snap());
+			av.observe([vm(A, "Running", T0 + 7 * M)], T0 + 10 * M);
+			av.observe([vm(A, "Running", T0 + 7 * M), vm(B, "Running", T0 + 8 * M)], T0 + 11 * M);
+			const oa = all(av, A), ob = all(av, B);
+			const planned = (o: Outage[], end: number) => o.length === 1 && o[0].start === T0 + M && o[0].end === end && o[0].cause.kind === "plan" && o[0].cause.ref === "p-test0000003";
+			check("avail detect: a partial list then the full list after a host cycle gives one closed outage per VM with the plan's cause",
+				planned(oa, T0 + 7 * M) && planned(ob, T0 + 8 * M), j({ oa, ob }));
+			// An empty readable list while VMs are known counts as unreadable: three of them change nothing.
+			av.observe([vm(A, "Halted", T0 + 7 * M), vm(B, "Running", T0 + 8 * M)], T0 + 20 * M);
+			const re = [21, 22, 23].map((i) => av.observe([], T0 + i * M));
+			const sbOnly = av.observe([vm(C, "Running", T0, ["sandbox"])], T0 + 24 * M);
+			const oe = all(av, A);
+			check("avail detect: an empty readable list (or one with only sandboxes) records nothing",
+				re.every((r) => r.opened === 0 && r.closed === 0) && sbOnly.closed === 0 && oe.length === 2 && oe[0].end === null && oe[0].start === T0 + 11 * M, j(oe));
+			av.close();
+		}
+		{
+			// Containment: a damaged cause-log row and a VM entry that throws must not stop the other VMs' detection.
+			const file = join(dir, "poison.db");
+			const av = openAvailability(file, { now: () => clock, log: (m) => logs.push(m) });
+			av.logCauses(T0, snap());
+			av.observe([vm(A, "Running", T0 - H), vm(B, "Running", T0 - H)], T0);
+			av.observe([vm(A, "Running", T0 - H), vm(B, "Halted", T0 - H)], T0 + M);
+			const raw = new DatabaseSync(file);
+			raw.prepare("INSERT INTO av_causes(at, host_start, snap) VALUES (?, NULL, 'not json')").run(T0 + 3 * M);
+			raw.close();
+			const bad = { uuid: C, startTime: T0, tags: [], get power(): string { throw new Error("entry fault"); } } as unknown as VmObs;
+			const before = logs.length;
+			const r = av.observe([vm(A, "Halted", T0 - H), vm(B, "Running", T0 + 2 * M), bad], T0 + 4 * M);
+			const oa = all(av, A), ob = all(av, B);
+			check("avail detect: a poisoned cause row gives that outage a fallback cause; the other VMs are still recorded",
+				r.opened === 1 && r.closed === 1 && av.ok() && oa.length === 1 && oa[0].end === null && oa[0].cause.cls === "unexplained" && /unknown/.test(oa[0].cause.text)
+				&& ob.length === 1 && ob[0].end === T0 + 2 * M && ob[0].cause.text === "halted outside any plan or lock" && all(av, C).length === 0
+				&& logs.slice(before).some((l) => /cause failed/.test(l)) && logs.slice(before).some((l) => /observe vm failed/.test(l)), j({ oa, ob, l: logs.slice(before) }));
 			av.close();
 		}
 		{
@@ -211,18 +273,20 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 				{ at: T0 + H + 10 * M, kind: "plan", label: "host_maintenance done\nx" },
 				{ at: T0 + 3 * H + 5 * M, kind: "boot", label: "host booted" },
 				{ at: T0 + 20 * H, kind: "plan", label: "vm_reboot done" },
+				{ at: T0 + 6 * H + 48 * M, kind: "plan", label: "vm_start done" },
 			];
 			const rows = [{ uuid: A.toUpperCase(), gaps: [{ from: T0 + H, to: T0 + 2 * H }, { from: T0 + 3 * H, to: T0 + 4 * H }, { from: T0 + 5 * H, to: T0 + 6 * H },
-				{ from: T0 + 8 * H, to: T0 + 10 * H + 30 * M }, { from: T0 + 7 * H, to: T0 + 7 * H }] }, { uuid: "not-a-uuid", gaps: [{ from: T0, to: T0 + H }] }];
+				{ from: T0 + 8 * H, to: T0 + 10 * H + 30 * M }, { from: T0 + 7 * H, to: T0 + 7 * H },
+				{ from: T0 + 6 * H + 30 * M, to: T0 + 6 * H + 45 * M }] }, { uuid: "not-a-uuid", gaps: [{ from: T0, to: T0 + H }] }];
 			const before = av.backfillDone();
 			const nIns = av.backfill(rows, markers);
 			const b = all(av, A).filter((x) => x.source === "backfill").sort((x, y) => x.start - y.start);
 			const second = av.backfill(rows, markers);
 			check("avail backfill: gaps become probable outages with marker causes, never over a live one, only once",
-				!before && nIns === 3 && b.length === 3 && av.backfillDone() && second === 0
+				!before && nIns === 4 && b.length === 4 && av.backfillDone() && second === 0
 				&& b[0].cause.cls === "planned" && b[0].cause.kind === "plan" && b[0].cause.text === "host_maintenance done x"
 				&& b[1].cause.cls === "unplanned" && b[1].cause.kind === "host-restart"
-				&& b[2].cause.cls === "unexplained" && b.every((x) => x.startExact === false && x.end !== null && x.endKind === "started")
+				&& b[2].cause.cls === "unexplained" && b[3].cause.cls === "planned" && b[3].cause.text === "vm_start done" && b.every((x) => x.startExact === false && x.end !== null && x.endKind === "started")
 				&& all(av, A).filter((x) => x.source === "live").length === 1, j(b));
 			av.close();
 		}
