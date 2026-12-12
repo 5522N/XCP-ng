@@ -185,7 +185,20 @@ function logKey(kind: "iml" | "iel", e: LogEntry): string {
  * controller counts against its iLO slot limit and against ssacli's 100 C default, whichever is higher. Offline
  * sensors (c null) count for nothing.
  */
+/**
+ * True when the iLO's system document says the server is not up and running: powered anything but On, or On with a
+ * POST state other than FinishedPost. Then the thermal readings are placeholders and are not judged (see evaluate).
+ * An empty power state (the system document was not read) is NOT "not running": the readings are judged as before.
+ */
+export function notRunningForThermal(p: Readings["power"]): boolean {
+	if (!p || p.state === "") return false;
+	if (p.state !== "On") return true;
+	return p.post !== "" && p.post !== "FinishedPost";
+}
+
 export function pctOfCritical(r: Readings): number {
+	if (notRunningForThermal(r.power)) return 0; // off or in POST: placeholder readings, never an A1b escalation
+
 	let worst = 0;
 	// The slot sensor is in r.sensors with its own iLO limit; ssacli's reading is judged against its 100 C default.
 	for (const s of r.sensors) if (s.c !== null && s.critical) worst = Math.max(worst, s.c / s.critical);
@@ -203,7 +216,13 @@ export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev)
 
 	// A source that could not be read is a finding of its own and is never taken as "all fine" or "all cold".
 	for (const s of r.stale) add(`stale:${s}`, "alert", `cannot read ${s}: its readings are not trusted`);
-	const thermalStale = r.stale.includes("thermal") || r.stale.includes("ilo");
+	// While the server is off or in its power-on self-test the iLO's thermal document holds placeholder values (seen
+	// 2026-12-12: both CPUs at exactly their 70 C critical limit, every fan 0 %). They are not judged at all, exactly
+	// like a stale thermal read (the consecutive-critical counts are carried, never raised), so a power-on can never
+	// make an A1 by itself. An unread system document (empty power state) changes nothing: the readings are judged.
+	const notRunning = notRunningForThermal(r.power);
+	if (notRunning) add("thermal:post", "info", `the server is ${r.power.state === "On" ? `in its power-on self-test (${r.power.post || "no POST state"})` : `powered ${r.power.state.toLowerCase()}`}: temperatures and fans are not judged`);
+	const thermalStale = r.stale.includes("thermal") || r.stale.includes("ilo") || notRunning;
 	const iloStale = r.stale.includes("ilo");
 
 	// ---- temperatures ----

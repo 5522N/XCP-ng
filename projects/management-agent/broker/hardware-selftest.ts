@@ -78,6 +78,34 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 		for (const s of r.sensors) if (s.name.endsWith("PCI 4")) s.c = c;
 		return r;
 	};
+
+	// ---- power-on self-test (POST) and power off: the iLO's thermal readings are not judged (2026-12-12) ----
+	// Seen live at the power-on of 2026-12-12 10:08: both CPUs read 70 C = their 70 C critical limit and every fan 0 %
+	// while the server was in POST. Two such readings in a row would have been critical (A1) with the guests down.
+	const postR = (post: string, state = "On") => {
+		const r = reading("thermal-normal.json", { power: { ...sys, state, post } });
+		r.sensors = r.sensors.map((s) => (s.critical ? { ...s, c: s.critical } : s)); // every sensor AT its critical limit
+		r.fans = r.fans.map((f) => ({ ...f, pct: 0, health: "OK" }));
+		return r;
+	};
+	const pa = evaluate(postR("InPost"), cfg, base, fresh()), pb = evaluate(postR("InPostDiscoveryComplete"), cfg, base, pa.prev);
+	check("hw: readings during POST raise no temperature or fan finding, and never count towards critical",
+		!pa.findings.concat(pb.findings).some((f) => f.key.startsWith("temp:") || f.key.startsWith("fan:")) && Object.values(pb.prev.hot).every((n) => n === 0),
+		show(pb.findings) + JSON.stringify(pb.prev.hot));
+	check("hw: during POST one info finding says the readings are not judged", lvl(pa.findings, "thermal:post") === "info", show(pa.findings));
+	check("hw: with the power Off the thermal readings are not judged either", (() => {
+		const f = evaluate(postR("PowerOff", "Off"), cfg, base, fresh()).findings;
+		return !f.some((x) => x.key.startsWith("temp:") || x.key.startsWith("fan:")) && lvl(f, "thermal:post") === "info";
+	})());
+	check("hw: the same readings after FinishedPost are judged (critical on the second)", (() => {
+		const a = evaluate(postR("FinishedPost"), cfg, base, fresh()), b = evaluate(postR("FinishedPost"), cfg, base, a.prev);
+		return b.findings.some((f) => f.key.startsWith("temp:") && f.level === "critical") && !b.findings.some((f) => f.key === "thermal:post");
+	})());
+	check("hw: an unread system document (empty power state) keeps judging the readings as before", (() => {
+		const a = evaluate(postR("", ""), cfg, base, fresh()), b = evaluate(postR("", ""), cfg, base, a.prev);
+		return b.findings.some((f) => f.key.startsWith("temp:") && f.level === "critical");
+	})());
+	check("hw: pctOfCritical is 0 during POST and with the power off", pctOfCritical(postR("InPost")) === 0 && pctOfCritical(postR("PowerOff", "Off")) === 0 && pctOfCritical(postR("FinishedPost")) >= 1);
 	const one = evaluate(hotR(81), cfg, base, fresh());
 	check("hw: controller at 81 C on ONE reading is alert, not critical", lvl(one.findings, "temp:ctrl") === "alert" && one.prev.hot.ctrl === 1, show(one.findings));
 	const two = evaluate(hotR(82), cfg, base, one.prev);
