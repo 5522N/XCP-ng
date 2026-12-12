@@ -285,6 +285,35 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	p = step(p, { items: [item(T0 + MIN, "logs", "x resolved", undefined, "recovered", "fpP"), rp(T0 + MIN, "again")], status: bad("logs") }, T0 + MIN).state;
 	const pp = step(p, { status: bad("logs") }, T0 + 6 * MIN);
 	check("repeat: a repeat is no reason to push", !kinds(pp.actions, "push-open").length);
+	// Final review I4: a repeat from a duty the BROKER pushes for (hardware: the monitor pushes each time a finding appears
+	// again, and its gate holds that push for the report) opens a standard report when no report is open; it is not
+	// triaged (the ledger's decision stands) and pushes after 5 minutes when still open and not recovered.
+	const hrp = (t: number) => deepFreeze({ ...item(t, "hardware", "hardware alert fan:Fan 3: Fan 3 health Degraded", undefined, "alert", "fpHw"), repeat: true }) as FeedItem;
+	const h0 = step(emptyReports(), { items: [hrp(T0)], status: bad("hardware") }, T0);
+	const hr = h0.state.reports[0];
+	check("I4: a repeat hardware alert with no open report opens a standard report (host scope), not triaged",
+		h0.state.reports.length === 1 && hr.kind === "standard" && hr.scope === "host" && hr.items.length === 1 && hr.items[0].repeat === true
+		&& kinds(h0.actions, "opened").length === 1 && !kinds(h0.actions, "triage").length && hr.triage.runs === 0, JSON.stringify(h0));
+	const h5 = step(h0.state, { status: bad("hardware") }, T0 + 5 * MIN);
+	check("I4: that report pushes once 5 minutes after it opened (the broker's held push reaches the phone)", kinds(h5.actions, "push-open").length === 1, JSON.stringify(h5.actions));
+	const hc = step(h5.state, { status: good("hardware") }, T0 + 16 * MIN);
+	check("I4: it closes when the duty reads ok, with no triage at close", hc.state.reports[0].status === "closed" && !kinds(hc.actions, "triage").length, JSON.stringify(hc.actions));
+	// With a report open, the hardware repeat only joins it (no second report, no push of its own).
+	const sO = step(emptyReports(), { items: [item(T0, "logs", "new trouble", undefined, "alert", "fpNew2")], status: bad("logs") }, T0).state;
+	const hj = step(sO, { items: [hrp(T0 + MIN)], status: bad("logs", "hardware") }, T0 + MIN);
+	check("I4: with a report open, a hardware repeat joins it (no new report)", hj.state.reports.length === 1 && hj.state.reports[0].items.length === 2, JSON.stringify(hj.state.reports.map((x) => x.items.length)));
+	// A report a repeat opened still triages the first non-repeat alert that joins it: the ledger's "rate doubled" item in
+	// the same step, or a later alert (a backups failure): exactly one triage each time, never masked without one.
+	const dbl = item(T0, "hardware", "recurring alert fpHw: rate doubled to 4/h (was 2/h at its last investigation; seen 6 times since 2026-12-10): hardware alert fan:Fan 3: Fan 3 health Degraded", undefined, "alert", "fpHw");
+	const rd = step(emptyReports(), { items: [hrp(T0), dbl], status: bad("hardware") }, T0);
+	check("I4: a repeat plus the ledger's rate-doubled item in one step: one report, exactly one triage",
+		rd.state.reports.length === 1 && kinds(rd.actions, "triage").length === 1 && rd.state.reports[0].triage.runs === 1, JSON.stringify(rd.actions));
+	const later = step(h0.state, { items: [item(T0 + 2 * MIN, "backups", "backup nightly failed", undefined, "alert", "fpBk")], status: bad("hardware", "backups") }, T0 + 2 * MIN);
+	const again2 = step(later.state, { items: [item(T0 + 3 * MIN, "logs", "another", undefined, "alert", "fpLg")], status: bad("hardware", "backups", "logs") }, T0 + 3 * MIN);
+	check("I4: a backups alert joining a repeat-opened report gets that report's one triage; the next joiner adds none",
+		later.state.reports.length === 1 && kinds(later.actions, "triage").length === 1 && later.state.reports[0].triage.runs === 1 && !kinds(again2.actions, "triage").length,
+		JSON.stringify([later.actions, again2.actions]));
+	// The guard is never marked repeat (ledger EXEMPT_DUTIES); other agent-pushed duties keep the old rule (checked above).
 }
 
 // ---- stale recovered items presented again never attach to a later, unrelated report
@@ -467,8 +496,12 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 		{ id: "p-failed00004", verb: "host_firmware", status: "failed", resolved: {}, job: { finished: iso(T0 + 6 * MIN), exit: 1 } },
 	]) as any;
 	const ev = seriousFromBroker(plans, undefined, T0);
-	check("seriousFromBroker: failed plans finished after since; VM or host scope; not pushed by the broker",
-		ev.length === 2 && ev[0].kind === "plan-failed" && ev[0].key === "plan-failed:p-failed00001" && (ev[0].scope as string[])[0] === "lab-a" && ev[1].scope === "host" && ev.every((e) => !e.pushedByBroker), JSON.stringify(ev));
+	check("seriousFromBroker: failed plans finished after since; VM or host scope",
+		ev.length === 2 && ev[0].kind === "plan-failed" && ev[0].key === "plan-failed:p-failed00001" && (ev[0].scope as string[])[0] === "lab-a" && ev[1].scope === "host", JSON.stringify(ev));
+	// Final review I2: a failed plan of a verb the broker pushes for itself (pushSpec: host_firmware, host_maintenance,
+	// host_guests_up) is pushedByBroker; any other verb is not.
+	check("I2: seriousFromBroker: a failed host_firmware plan is pushedByBroker (the broker pushes host-cycle failures); a failed vm_patch is not",
+		ev[0].pushedByBroker === false && ev[1].pushedByBroker === true, JSON.stringify(ev));
 	check("seriousFromBroker: undefined plans and hardware -> nothing", seriousFromBroker(undefined, undefined, T0).length === 0 && seriousFromBroker(undefined, "junk", T0).length === 0);
 	const hw = deepFreeze({ a1: { at: iso(T0), stopped: [], phase: "down" }, a2: { at: iso(T0 + MIN), phase: "booting", running: [] }, silentSince: null, last_complete_tick: iso(T0 + 2 * MIN), config: { silentMin: 15 } });
 	const h = seriousFromBroker(undefined, hw, T0);
@@ -479,6 +512,41 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	const brief = seriousFromBroker(undefined, deepFreeze({ a1: null, a2: null, silentSince: iso(T0), last_complete_tick: iso(T0 + 3 * MIN), config: { silentMin: 15 } }), T0);
 	check("seriousFromBroker: host silent for silentMin by the monitor's own last tick -> host-silent; shorter -> nothing",
 		silent.length === 1 && silent[0].kind === "host-silent" && silent[0].key === `host-silent:${iso(T0)}` && brief.length === 0, JSON.stringify([silent, brief]));
+}
+
+// ---- Final review I2: pushes for failed plans: at most ONE push per failure.
+{
+	const mine: SeriousEvent = deepFreeze({ kind: "plan-failed", key: "plan-failed:p-vmpatch0001", at: T0, scope: ["lab-a"], pushedByBroker: false });
+	const host: SeriousEvent = deepFreeze({ kind: "plan-failed", key: "plan-failed:p-hostmnt0001", at: T0, scope: "host", pushedByBroker: true });
+	const a = step(emptyReports(), { serious: [mine] }, T0);
+	const ac = step(a.state, { serious: [] }, T0 + 11 * MIN);
+	const ida = a.state.reports[0].id;
+	check("I2: a failed vm plan's report pushes at open (one push) and closes to the Mac only (no push-close)",
+		kinds(a.actions, "push-open").length === 1 && ac.state.reports[0].status === "closed" && !kinds(ac.actions, "push-close").length
+		&& ac.actions.some((x) => x.kind === "notify-mac-close" && x.id === ida), JSON.stringify(ac.actions));
+	const h = step(emptyReports(), { serious: [host] }, T0);
+	const hc = step(h.state, { serious: [] }, T0 + 11 * MIN);
+	check("I2: a failed host-cycle plan's report (pushed by the broker) adds no push at open and closes to the Mac only",
+		!kinds(h.actions, "push-open").length && !kinds(hc.actions, "push-close").length && kinds(hc.actions, "notify-mac-close").length === 1, JSON.stringify([h.actions, hc.actions]));
+	// A host-cycle failure joining an A1 report: no join push (the broker pushed it); the A1 report's close still pushes.
+	const a1: SeriousEvent = deepFreeze({ kind: "a1", key: `a1:${iso(T0)}`, at: T0, scope: "host", pushedByBroker: true });
+	const s1 = step(emptyReports(), { serious: [a1] }, T0).state;
+	const j = step(s1, { serious: [a1, deepFreeze({ ...host, at: T0 + MIN })] }, T0 + MIN);
+	const jc = step(j.state, { serious: [] }, T0 + 12 * MIN);
+	check("I2: a host-cycle failure joining an A1 report gives no push-serious-join; the A1 report's close still pushes",
+		!kinds(j.actions, "push-serious-join").length && kinds(jc.actions, "push-close").length === 1, JSON.stringify([j.actions, jc.actions]));
+}
+
+// ---- Final review I2: the engine's copy of the broker's push verbs agrees with plans.ts pushSpec for every verb plans.ts names.
+{
+	const { readFileSync } = await import("node:fs");
+	const { BROKER_PUSH_VERBS } = await import("../src/reports.ts");
+	const { pushSpec } = await import("../../broker/plans.ts");
+	const src = readFileSync(new URL("../../broker/plans.ts", import.meta.url), "utf8");
+	const verbs = [...new Set([...src.matchAll(/"([a-z][a-z0-9]*(?:_[a-z0-9]+)+)"/g)].map((m) => m[1]))];
+	const wrong = verbs.filter((v) => (pushSpec(v) !== null) !== BROKER_PUSH_VERBS.has(v));
+	check("I2: BROKER_PUSH_VERBS equals the verbs broker plans.ts pushSpec pushes for (every snake_case name in plans.ts checked)",
+		verbs.length > 20 && wrong.length === 0 && [...BROKER_PUSH_VERBS].every((v) => pushSpec(v) !== null), JSON.stringify({ n: verbs.length, wrong }));
 }
 
 // ---- ids: unique and in a tight character set, also for two reports opened in one step

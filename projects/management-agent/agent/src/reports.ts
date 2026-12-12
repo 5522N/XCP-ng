@@ -77,7 +77,12 @@ const LINKS_MAX = 20, FPS_MAX = 200, SERIOUS_MAX = 50;
 const TEXT_MAX = 500, DUTY_MAX = 40, SCOPE_MAX = 80, FP_MAX = 80;
 /** Duties whose alerts the broker pushes by itself. A copy of duties.ts PUSHES_ITSELF (importing duties.ts at run time
  *  would load the harness into this pure module); reports-test.ts checks that the two agree. */
-const BROKER_PUSHES: ReadonlySet<string> = new Set(["guard", "hardware"]);
+export const BROKER_PUSHES: ReadonlySet<string> = new Set(["guard", "hardware"]);
+/** Final review I2: plan verbs whose jobs the broker already pushes for, failures included (broker plans.ts pushSpec: it
+ *  forwards the job's "PUSH"/"PUSH!" lines, and pushes on its own for an early death or a bad state file). A failed plan
+ *  of such a verb is pushedByBroker, so its report adds no push at open. A copy (importing plans.ts would load the broker
+ *  into this pure module); reports-test.ts checks it against pushSpec for every verb plans.ts names. */
+export const BROKER_PUSH_VERBS: ReadonlySet<string> = new Set(["host_firmware", "host_maintenance", "host_guests_up"]);
 
 export type ReportKind = "serious" | "standard" | "maintenance";
 export type ReportStatus = "open" | "closed" | "needs-you";
@@ -161,7 +166,7 @@ export function seriousFromBroker(plans: PlanView[] | undefined, hardware: unkno
 		if (!p || typeof p !== "object" || p.status !== "failed" || typeof p.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(p.id)) continue;
 		const fin = parseTime(p.job?.finished);
 		if (fin === undefined || !(fin > since)) continue;
-		out.push({ kind: "plan-failed", key: `plan-failed:${p.id}`, at: fin, scope: planScope(p), pushedByBroker: false });
+		out.push({ kind: "plan-failed", key: `plan-failed:${p.id}`, at: fin, scope: planScope(p), pushedByBroker: BROKER_PUSH_VERBS.has(p.verb) });
 	}
 	const h: any = hardware;
 	if (!h || typeof h !== "object" || Array.isArray(h)) return out;
@@ -325,10 +330,25 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 			std.scope = std.scope === "host" || hostItem(i) ? "host" : [...new Set([...std.scope, i.scope as string])];
 			add(std, i); continue;
 		}
-		if (i.repeat) continue;
+		// A ledger repeat never opens a report: today it is neither pushed nor triaged by the agent. Final review I4: except
+		// a repeat from a duty the BROKER pushes for (the hardware monitor pushes a finding each time it appears again,
+		// whatever the agent's ledger says, and with reports on its gate holds that push for the report). With no report
+		// open, such a repeat opens a standard report that pushes under the normal rules (5 minutes, unless recovered), so
+		// a recurring hardware fault still reaches the phone. It is not triaged (the ledger decided not to investigate it
+		// again; triageKeys leaves repeats out, so the close adds no triage either).
+		if (i.repeat && !BROKER_PUSHES.has(i.duty)) continue;
 		const r = open("standard", hostItem(i) ? "host" : [i.scope as string]);
 		add(r, i);
-		r.triage = { runs: 1, fpsAtLast: [] }; act("triage", r.id);
+		if (!i.repeat) { r.triage = { runs: 1, fpsAtLast: [] }; act("triage", r.id); }
+	}
+	// Final review I4 (advisor check): a standard report opened by a broker-pushed duty's repeat has no triage yet. The
+	// first alert that is NOT a repeat to join it (the ledger's "rate doubled" item in the same step, a backups alert
+	// later) gets the report's one triage now, or it would be masked and never investigated (the close re-triages only
+	// a report triaged before).
+	for (const r of reports) {
+		if (r.kind === "standard" && live(r) && r.triage.runs === 0 && r.items.some((i) => i.level === "alert" && !i.repeat)) {
+			r.triage = { runs: 1, fpsAtLast: triageKeys(r) }; act("triage", r.id);
+		}
 	}
 	for (const r of reports) if (openedNow.has(r.id) && r.kind !== "maintenance") r.triage.fpsAtLast = triageKeys(r);
 	for (const id of joinedNow) act("joined", id);
@@ -373,12 +393,17 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 			const keys = triageKeys(r);
 			if (r.triage.runs > 0 && keys.some((k) => !r.triage.fpsAtLast.includes(k))) { r.triage = { runs: r.triage.runs + 1, fpsAtLast: keys }; act("triage", r.id); }
 			const reachedPhone = r.pushed.open !== undefined || r.serious?.pushedByBroker === true;
-			if (reachedPhone && (r.kind === "serious" || now - r.opened >= LONG_CLOSE_MS)) { r.pushed.close = now; act("push-close", r.id); }
+			// Final review I2: a report whose serious events are all failed plans closes to the Mac only. The failure reached
+			// the phone once (the report's open push, or the broker's own push for a host-cycle verb); "incident closed" for a
+			// plan that failed and stays failed would be a second new push for one failure. A failed plan that joined an A1 or
+			// other serious report does not change that report's close push.
+			const plansOnly = r.kind === "serious" && evs.length > 0 && evs.every((e) => e.kind === "plan-failed");
+			if (reachedPhone && !plansOnly && (r.kind === "serious" || now - r.opened >= LONG_CLOSE_MS)) { r.pushed.close = now; act("push-close", r.id); }
 			else act("notify-mac-close", r.id);
 			continue;
 		}
 		if (r.status === "open" && r.kind === "standard" && r.pushed.open === undefined && now - (r.converted ?? r.opened) >= STANDARD_PUSH_DELAY_MS
-			&& r.items.some((i) => i.level === "alert" && !i.repeat && !recovered(r, i))) { r.pushed.open = now; act("push-open", r.id); }
+			&& r.items.some((i) => i.level === "alert" && (!i.repeat || BROKER_PUSHES.has(i.duty)) && !recovered(r, i))) { r.pushed.open = now; act("push-open", r.id); }
 		if (r.status === "open" && now - r.opened >= NEEDS_YOU_MS) { r.status = "needs-you"; act("needs-you", r.id); r.pushed.stillOpen = now; act("push-still-open", r.id); }
 	}
 
