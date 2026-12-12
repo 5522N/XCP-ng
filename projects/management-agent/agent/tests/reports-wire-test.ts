@@ -429,6 +429,43 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	check("budget: the rest are sent on the next tick (3 LOG opens, 3 open pushes in all)", h.broker.logs.length === 3 && pushTitles(h.broker).length === 3, `${h.broker.logs.length} ${pushTitles(h.broker).length}`);
 }
 
+// ---- fix round 2: delivery order (serious pushes first; failed old entries behind fresh ones) and Mac notices free ----
+{
+	// Four older standard reports, each with a LOG open that already failed twice (a backlog bigger than the budget).
+	const old = (k: number): Report => ({ id: `r-oldbacklog${k}`, kind: "standard", status: "open", scope: ["lab-c"], opened: T0 - 30 * MIN, lastItem: T0 - 30 * MIN, closed: null,
+		items: [{ at: iso(T0 - 30 * MIN), duty: "health", level: "alert", text: `old ${k}`, scope: "lab-c", fp: `o${k}` }], dropped: 0, links: [], pushed: { open: T0 - 25 * MIN }, logged: { open: T0 - 30 * MIN },
+		triage: { runs: 1, fpsAtLast: [] }, wire: { out: [{ kind: "log-open", at: T0 - 30 * MIN, fails: 2 }], asks: 1 } } as any);
+	const plan = { id: "p-ordertest01", verb: "vm_clean_reboot", status: "failed", resolved: { vm: "lab-b" }, job: { finished: iso(T0 + 1000) } };
+	const h = harness("on", { plans: [plan], state: { version: 1, reports: [old(0), old(1), old(2), old(3)] } });
+	h.status = { health: { ok: false } };
+	await h.tick([], T0 + MIN);
+	check("order: a new serious report's open push goes out in the first tick despite an older LOG backlog", pushTitles(h.broker).includes("incident open: VM"), JSON.stringify({ push: pushTitles(h.broker), logs: h.broker.logPosts }));
+	check("order: still at most 3 broker posts in the tick", h.broker.logPosts + h.broker.notifyPosts === 3, `${h.broker.logPosts}+${h.broker.notifyPosts}`);
+	check("order: the new report's own LOG open goes before the failed backlog (fewer failures first)", h.broker.logs.some((l) => l.body.id === h.state.reports.find((r) => r.kind === "serious")?.id), h.broker.logs.map((l) => l.body.id).join());
+
+	// Mac notices spend no budget: a blip closes (LOG close + Mac notice) while three fresh LOG lines of older reports wait.
+	const m = harness("on");
+	m.status = { health: { ok: true } };
+	await m.tick([item(T0, "health", "lab-a slow", "lab-a", "alert", "m1"), item(T0 + 1000, "health", "lab-a back", "lab-a", "recovered", "m1")], T0);
+	m.state = { version: 1, reports: [...m.state.reports, ...[0, 1, 2].map((k) => { const r: any = old(k); r.wire.out[0].fails = 0; return r; })] };
+	const posts0 = m.broker.logPosts + m.broker.notifyPosts;
+	await m.tick([], T0 + 11 * MIN);
+	// The three older reports close in the same tick too (their open push never sent: Mac notices), so four Mac notices go
+	// out beside the 3 posts the budget allows (7 LOG lines wait): none of them spent budget.
+	check("budget: Mac notices are not broker posts (4 sent in the same tick as the 3 budgeted posts)", m.macs.length === 4 && m.broker.logPosts + m.broker.notifyPosts - posts0 === 3, `${m.macs.length} ${m.broker.logPosts + m.broker.notifyPosts - posts0}`);
+}
+
+// ---- fix round 2: only the alerts a batch really sent count as asked; older unsent ones go to normal triage ----
+{
+	const h = harness("on");
+	h.status = { health: { ok: false } };
+	const many = Array.from({ length: 10 }, (_, k) => item(T0 + k, "health", `lab-a check ${k} failed`, "lab-a", "alert", `q${k}`));
+	await h.tick(many, T0);
+	const sel = selectForTriageWithReports("on", many, h.state.reports);
+	const unmasked = sel.filter((i) => i.level === "alert").map((i) => i.text);
+	check("asked: the 2 oldest alerts (not in the 8-alert batch) are not masked; the 8 sent are", unmasked.join("|") === "lab-a check 0 failed|lab-a check 1 failed" && sel.filter((i) => i.level === MASKED_LEVEL).length === 8, unmasked.join("|"));
+}
+
 // ---- triage batch for a report, and the cause lines of a triage answer ----
 {
 	const r: Report = { id: "rep-x0000000-1", kind: "standard", status: "open", scope: ["lab-a"], opened: T0, lastItem: T0, closed: null,

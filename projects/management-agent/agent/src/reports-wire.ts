@@ -38,7 +38,7 @@
 //   - insight.spoken: string: the spoken line (spokenLine) at the close.
 //   - insight.causeDropped: { count: number, reasons: string[] }: how many cause lines were dropped and the fixed reasons
 //     (never a dropped line's text); absent when none was dropped.
-//   - wire: { out, asks, asked? }: this module's delivery record (internal; not for display).
+//   - wire: { out, asks, asked?, left? }: this module's delivery record and triage bookkeeping (internal; not for display).
 //
 // Known edge cases (accepted; controller ruling on Task 5's concerns):
 //   - A triage answer that arrives after its report closed updates the stored cause (checked against the stored facts),
@@ -51,6 +51,10 @@
 //     masked from triage; they are investigated only if the report turns standard. With incidents on, a converted report
 //     whose window still exists is left to the incidents recovery check (one investigation, not two); that run's diagnosis
 //     push is sent as before and its cause does not reach the report (cause []).
+//   - Ruling S cost: an urgent-lane alert triaged at once and later taken into its report's own re-triage batch can be
+//     investigated twice. An alert left out of a full batch (wire.left) goes to normal triage, one by one.
+//   - Deliveries: at most DELIVERY_POSTS_MAX posts per tick, serious pushes first; a held known-pattern push still reads
+//     the broker (buildFacts) outside that budget.
 //   - The self-check's alerts keep their own push in "on" (duties.ts; ruling: if the agent is unwell, reports may be too).
 import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { FeedItem } from "./duties.ts";
@@ -113,7 +117,7 @@ type Out = { kind: OutKind; at: number; done?: number; fails: number; given?: tr
 /** The wiring's own record on a report (beside the engine's fields). asks: triage requests made for it. */
 /** asked (ruling S): the identities (at, duty, text) of the report's alerts at each triage ask, bounded: those alerts are
  *  investigated by the report's own batch; an urgent-lane alert that joined later is not among them. */
-export type Wire = { out: Out[]; asks: number; asked?: string[] };
+export type Wire = { out: Out[]; asks: number; asked?: string[]; left?: string[] };
 type Wired = Report & { wire?: Wire };
 /** Deliveries kept per report (done ones are dropped first). */
 const OUT_MAX = 30;
@@ -212,7 +216,14 @@ export async function reportsTick(deps: ReportsDeps, now: number): Promise<Repor
 	for (const r of triageNow) {
 		const w = wireOf(r);
 		w.asks++;
-		w.asked = [...new Set([...(w.asked ?? []), ...r.items.filter((i) => i.level === "alert").map(itemKey)])].slice(-ASKED_MAX);
+		// Fix round 2: only the alerts the report's batch really sends count as asked (a batch takes the newest TRIAGE_BATCH,
+		// one per text); the others present now are `left` and go to normal triage instead of staying masked for good.
+		// (main.ts builds the batch again at submission; alerts that joined in between are judged by the rules for joins.)
+		const sent = new Set(triageBatchFor(r).items.map((i) => i.text));
+		const now_ = r.items.filter((i) => i.level === "alert");
+		w.asked = [...new Set([...(w.asked ?? []), ...now_.filter((i) => sent.has(i.text)).map(itemKey)])].slice(-ASKED_MAX);
+		const askedSet = new Set(w.asked);
+		w.left = [...new Set([...(w.left ?? []), ...now_.filter((i) => !sent.has(i.text)).map(itemKey)])].filter((k) => !askedSet.has(k)).slice(-ASKED_MAX);
 	}
 	deps.save(state);
 
@@ -237,13 +248,18 @@ export async function reportsTick(deps: ReportsDeps, now: number): Promise<Repor
 	// 5. Deliveries (pending ones of every report, oldest first), at most DELIVERY_POSTS_MAX broker posts per tick (review
 	// Minor 3): each post may wait up to the broker client's time limit, so a hung broker cannot hold the triage tick for
 	// minutes; the rest wait for the next tick, in the same order.
+	// Fix round 2: all pending deliveries are collected and stable-sorted first: serious pushes (a serious report's open push,
+	// a serious join) first, then other pushes, then LOG lines, then Mac notices; within a class fewer failures first, then
+	// older first, so entries that keep failing cannot starve fresh ones. Mac notices are not broker posts here (notifyMac
+	// is fire-and-forget) and spend no budget.
+	const prio = (r: Wired, o: Out) => (o.kind === "push-join" || (o.kind === "push-open" && r.kind === "serious")) ? 0 : o.kind.startsWith("push-") ? 1 : o.kind.startsWith("log-") ? 2 : 3;
+	const pending: { r: Wired; o: Out; p: number }[] = [];
+	for (const r of state.reports as Wired[]) for (const o of r.wire?.out ?? []) if (o.done === undefined && !o.given) pending.push({ r, o, p: prio(r, o) });
+	pending.sort((a, b) => a.p - b.p || a.o.fails - b.o.fails || a.o.at - b.o.at); // Array.prototype.sort is stable
 	let budget = DELIVERY_POSTS_MAX;
-	deliveries: for (const r of state.reports as Wired[]) {
-		if (!r.wire) continue;
-		for (const o of r.wire.out) {
-			if (budget <= 0) break deliveries;
-			if (o.done === undefined && !o.given && await deliver(r, o, state, deps, now)) budget--;
-		}
+	for (const { r, o, p } of pending) {
+		if (p < 3 && budget <= 0) continue;
+		if (await deliver(r, o, state, deps, now) && p < 3) budget--;
 	}
 	deps.save(state);
 
@@ -312,7 +328,7 @@ async function heldAsKnown(r: Report, state: ReportsState, deps: ReportsDeps, no
 	return f.complete === true && f.guestsDown.length === 0;
 }
 
-/** One delivery attempt. Returns true when it made a broker post (counted against the tick's budget). */
+/** One delivery attempt. Returns true when it made a broker post (counted against the tick's budget; a Mac notice is not). */
 async function deliver(r: Wired, o: Out, state: ReportsState, deps: ReportsDeps, now: number): Promise<boolean> {
 	const on = deps.mode === "on";
 	const failed = (what: string, e: any) => {
@@ -365,10 +381,10 @@ async function deliver(r: Wired, o: Out, state: ReportsState, deps: ReportsDeps,
 			const sentOpen = outs.some((x) => x.kind === "push-open" && x.done !== undefined) || r.serious?.pushedByBroker === true;
 			const heldOpen = outs.some((x) => x.kind === "push-open" && x.held !== undefined && x.done === undefined);
 			if (sentOpen || (heldOpen && !(await heldAsKnown(r, state, deps, now)))) await push("incident closed");
-			else { deps.notifyMac(MAC_CLOSE_TITLE); o.done = now; }
+			else { deps.notifyMac(MAC_CLOSE_TITLE); o.done = now; return false; } // a Mac notice: no broker post counted
 			return true;
 		}
-		case "mac-close": deps.notifyMac(MAC_CLOSE_TITLE); o.done = now; return true;
+		case "mac-close": deps.notifyMac(MAC_CLOSE_TITLE); o.done = now; return false;
 	}
 	return false;
 }
@@ -385,13 +401,16 @@ export function selectForTriageWithReports(mode: ReportsMode, items: readonly an
 	// Ruling S: an urgent-lane alert (guard, containment: triage-open.ts laneOf) is masked only if a report's own triage
 	// batch took it (wire.asked); one that JOINED an already-triaged report goes to the queue and is investigated at once,
 	// as today. Ordinary-lane alerts a report holds stay masked (the report triages once).
-	const held = new Set<string>(), asked = new Set<string>();
+	// Fix round 2: an alert left out of its report's batch (wire.left: over TRIAGE_BATCH) is never masked either.
+	const held = new Set<string>(), asked = new Set<string>(), left = new Set<string>();
 	for (const r of reports as Wired[]) {
 		for (const i of r.items) if (i.level === "alert") held.add(itemKey(i));
 		for (const k of Array.isArray(r.wire?.asked) ? r.wire!.asked : []) asked.add(k);
+		for (const k of Array.isArray(r.wire?.left) ? r.wire!.left : []) left.add(k);
 	}
 	return items.map((i) => {
 		if (!i || i.level !== "alert" || !held.has(itemKey(i))) return i;
+		if (left.has(itemKey(i)) && !asked.has(itemKey(i))) return i;
 		if (laneOf(i) === "urgent" && !asked.has(itemKey(i))) return i;
 		return { ...i, level: MASKED_LEVEL };
 	});
