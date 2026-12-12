@@ -695,6 +695,8 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const roff = dutyNotices("storage", false, ledgerFeedItems(newLedger(), "storage", ev(), T, "a"), { reportsOn: false });
 	const rq = dutyNotices("inventory", true, ledgerFeedItems(newLedger(), "inventory", ev(), T, "a"), { reportsOn: true });
 	check("2.3: with reports on and alive a new alert is notified as info (Mac only, the report pushes)", ron.length === 1 && ron[0].level === "info" && roff[0]?.level === "alert" && rq.length === 1 && rq[0].level === "info", JSON.stringify([ron, roff, rq]));
+	const rs = dutyNotices("self", false, ledgerFeedItems(newLedger(), "self", ev(), T, "a"), { reportsOn: true });
+	check("2.3: the self-check's alert still pushes with reports on (spec anti-goal: never suppress the self-check)", rs.length === 1 && rs[0].level === "alert", JSON.stringify(rs));
 	check("2.3: guard and hardware stay the broker's with reports on", dutyNotices("guard", true, ledgerFeedItems(newLedger(), "guard", ev(), T, "a"), { reportsOn: true }).length === 0);
 
 	// the runner end to end: notifications are posted after the commit, one per ledgered item, with the ledger's verdict

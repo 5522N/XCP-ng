@@ -722,13 +722,14 @@ export const PUSHES_ITSELF: ReadonlySet<string> = new Set(["guard", "hardware"])
 // Roadmap 2.3 (incident reports): opts.reportsOn = AGENT_REPORTS is "on" AND the report loop is alive (reports-wire.ts
 // reportsLive): the alert's report pushes instead ("Alerts inside an open report: no push"), so every alert is notified
 // as info (the Mac only). The decision of WHICH items are notified is unchanged, and guard and hardware stay the broker's.
+// The self-check is exempt (spec anti-goal: a report must never suppress the self-check's pushes): its alerts push as before.
 export function dutyNotices(duty: string, quiet: boolean | undefined, items: readonly LedgerFeedItem[], opts: { reportsOn?: boolean } = {}): { level: FeedItem["level"]; text: string }[] {
 	if (PUSHES_ITSELF.has(duty)) return [];
 	const out: { level: FeedItem["level"]; text: string }[] = [];
 	for (const it of items) {
 		const pushAlert = it.level === "alert" && it.repeat !== true;
 		if (quiet && !pushAlert) continue;
-		out.push({ level: it.level === "alert" && (!pushAlert || opts.reportsOn === true) ? "info" : it.level, text: it.text });
+		out.push({ level: it.level === "alert" && (!pushAlert || (opts.reportsOn === true && duty !== "self")) ? "info" : it.level, text: it.text });
 	}
 	return out;
 }

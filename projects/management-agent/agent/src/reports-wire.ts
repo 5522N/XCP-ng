@@ -370,6 +370,31 @@ export function triageBatchFor(r: Report): { items: FeedItem[]; waiting: number;
 	return { items, waiting, lane: items.some((i) => laneOf(i) === "urgent") ? "urgent" : "ordinary" };
 }
 
+/** Which report ask is submitted next (at most one per tick): asks whose report is gone or has nothing to investigate
+ *  are dropped; of the rest, urgent-lane asks (a guard alert in the batch) come first, then the others, each in ask order,
+ *  and the first whose lane is free is picked. So a guard ask never waits behind an ordinary ask whose lane is busy. */
+export function pickAsk(asks: readonly string[], reports: readonly Report[], busy: (lane: Lane) => boolean): { drop: string[]; pick?: { id: string; batch: ReturnType<typeof triageBatchFor> } } {
+	const drop: string[] = [], ready: { id: string; batch: ReturnType<typeof triageBatchFor> }[] = [];
+	for (const id of asks) {
+		const r = reports.find((x) => x.id === id);
+		const batch = r ? triageBatchFor(r) : undefined;
+		if (!batch || !batch.items.length) { drop.push(id); continue; }
+		ready.push({ id, batch });
+	}
+	const order = [...ready.filter((x) => x.batch.lane === "urgent"), ...ready.filter((x) => x.batch.lane !== "urgent")];
+	const pick = order.find((x) => !busy(x.batch.lane));
+	return { drop, ...(pick ? { pick } : {}) };
+}
+
+/** The VM names in a GET /v1/vms reply (a list of VM objects). Throws when the reply is not such a list or names no VM:
+ *  an empty list would let checkCause pass every VM name, so an unreadable list must fail closed instead. */
+export function vmNamesFrom(body: unknown): string[] {
+	if (!Array.isArray(body)) throw new Error("the VM list is not a list");
+	const names = body.map((v) => (isObj(v) ? v.name : undefined)).filter((n): n is string => typeof n === "string" && n.length > 0);
+	if (!names.length) throw new Error("the VM list names no VM");
+	return names;
+}
+
 /** The cause lines of a triage answer (triage-prompt.ts report format): the CAUSE section's lines, label stripped; a cause
  *  of "unknown" gives none, and an answer without a CAUSE line gives none (other sections are never taken as a cause). */
 export function causeLines(answer: string): string[] {

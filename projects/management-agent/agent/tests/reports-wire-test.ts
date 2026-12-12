@@ -14,7 +14,7 @@ import { notifyTitleKind, reportLogLine, REPORT_PUSH_TITLES } from "../../broker
 import type { FeedItem } from "../src/duties.ts";
 import { MASKED_LEVEL } from "../src/incidents-wire.ts";
 import { emptyReports, loadReports, saveReports, type Report, type ReportsState } from "../src/reports.ts";
-import { causeLines, emptySide, feedSince, loadSide, logId, reportsMode, reportsTick, saveSide, selectForTriageWithReports, triageBatchFor, type ReportsDeps } from "../src/reports-wire.ts";
+import { causeLines, emptySide, feedSince, loadSide, logId, pickAsk, reportsMode, reportsTick, saveSide, selectForTriageWithReports, triageBatchFor, vmNamesFrom, type ReportsDeps } from "../src/reports-wire.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -28,7 +28,7 @@ const VMS = ["lab-a", "lab-b", "lab-c", "lab-d"];
 function fakeBroker(o: { outages?: any[]; hardware?: any; plans?: any[] } = {}) {
 	const b = {
 		down: false, logDown: false, hwDown: false,
-		logs: [] as { body: any; line: string }[], logIds: new Set<string>(), notifies: [] as any[], alive: [] as any[], gets: [] as string[],
+		logs: [] as { body: any; line: string }[], logIds: new Set<string>(), notifies: [] as any[], alive: [] as any[], gets: [] as string[], logPosts: 0, notifyPosts: 0,
 		outages: o.outages ?? [], hardware: o.hardware ?? {}, plans: o.plans ?? [] as any[],
 		get: async (path: string): Promise<unknown> => {
 			b.gets.push(path);
@@ -42,6 +42,8 @@ function fakeBroker(o: { outages?: any[]; hardware?: any; plans?: any[] } = {}) 
 			throw new Error(`unexpected GET ${path}`);
 		},
 		post: async (verb: string, body: any): Promise<unknown> => {
+			if (verb === "reports/log") b.logPosts++;
+			if (verb === "notify") b.notifyPosts++;
 			if (b.down) throw new Error("broker unreachable");
 			if (verb === "reports/log") {
 				if (b.logDown) throw new Error("broker: the LOG.md entry could not be written");
@@ -63,7 +65,7 @@ function fakeBroker(o: { outages?: any[]; hardware?: any; plans?: any[] } = {}) 
 }
 
 /** One harness around reportsTick: state saved after each tick (the deps.save callback), triage answers fed back. */
-function harness(mode: "on" | "observe" | "off", o: { outages?: any[]; answer?: (r: Report) => string[] | null; state?: ReportsState; hardware?: any; plans?: any[] } = {}) {
+function harness(mode: "on" | "observe" | "off", o: { outages?: any[]; answer?: (r: Report) => string[] | null; state?: ReportsState; hardware?: any; plans?: any[]; vms?: () => Promise<string[]> } = {}) {
 	const broker = fakeBroker(o);
 	const h = {
 		broker, state: o.state ?? emptyReports(), saves: 0, asks: [] as string[], macs: [] as string[], logs: [] as string[],
@@ -71,7 +73,7 @@ function harness(mode: "on" | "observe" | "off", o: { outages?: any[]; answer?: 
 		tick: async (items: FeedItem[], now: number) => {
 			const deps: ReportsDeps = {
 				state: h.state, mode: h.mode, items, windows: [], ledger: undefined, status: h.status, get: broker.get, post: broker.post,
-				vms: async () => VMS, since: T0 - 60 * MIN, answers: h.answers,
+				vms: o.vms ?? (async () => VMS), since: T0 - 60 * MIN, answers: h.answers,
 				askTriage: async (r: Report) => { h.asks.push(r.id); return o.answer ? o.answer(r) : ["CAUSE line not used"]; },
 				notifyMac: (t: string) => { h.macs.push(t); }, log: (m: string) => { h.logs.push(m); },
 				save: (s: ReportsState) => { h.saves++; h.state = s; },
@@ -249,6 +251,13 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	ok.status = { health: { ok: true } };
 	await ok.tick([], T0 + 11 * MIN);
 	const co = ok.broker.logs.find((l) => l.body.shape === "close");
+	const nov = harness("on", { answer: () => ["lab-a ran out of memory"], vms: async () => { throw new Error("no VM list"); } });
+	nov.status = { health: { ok: false } };
+	await nov.tick([item(T0, "health", "lab-a does not answer", "lab-a", "alert", "f1")], T0);
+	nov.status = { health: { ok: true } };
+	await nov.tick([], T0 + 11 * MIN);
+	const rn: any = nov.state.reports[0];
+	check("cause: an unreadable VM list keeps no line (fail closed)", Array.isArray(rn.cause) && rn.cause.length === 0 && /VM list/.test(rn.insight?.causeDropped?.reasons?.[0] ?? ""), JSON.stringify(rn.insight?.causeDropped));
 	check("cause: a checked line reaches the LOG close", !!co && /cause \(probably\): lab-a ran out of memory/.test(co.line), co?.line);
 }
 
@@ -272,6 +281,7 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	check("restart: one LOG open, one LOG close", h.broker.logs.filter((l) => l.body.shape === "open").length === 1 && h.broker.logs.filter((l) => l.body.shape === "close").length === 1);
 	check("restart: one open push, one close push", pushTitles(h.broker).filter((t) => t.startsWith("incident open")).length === 1 && pushTitles(h.broker).filter((t) => t === "incident closed").length === 1, pushTitles(h.broker).join(","));
 	check("restart: askTriage once", h.asks.length === 1);
+	check("restart: each LOG line and push POSTed exactly once (not saved by the broker's own dedup)", h.broker.logPosts === 2 && h.broker.notifyPosts === 2, `${h.broker.logPosts} ${h.broker.notifyPosts}`);
 	check("restart: the report survives load with its wiring record", (h.state.reports[0] as any).wire !== undefined);
 }
 
@@ -389,6 +399,28 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	check("batch: a serious report with no item gets one code-written line", bs.items.length === 1 && bs.lane === "ordinary" && /plan-failed/.test(bs.items[0].text));
 	check("cause lines: only the CAUSE section, label stripped", JSON.stringify(causeLines("SUMMARY: x\nEVIDENCE: y\nCAUSE: lab-a ran out of memory (fairly sure)\nACTION: none needed")) === JSON.stringify(["lab-a ran out of memory (fairly sure)"]));
 	check("cause lines: 'unknown' gives none", causeLines("SUMMARY: x\nCAUSE: unknown") .length === 0 && causeLines("no structure at all").length === 0);
+}
+
+// ---- which ask goes next: urgent-lane asks first, the first whose lane is free; gone or empty reports dropped ----
+{
+	const mk = (id: string, duty: string): Report => ({ id, kind: "standard", status: "open", scope: ["lab-a"], opened: T0, lastItem: T0, closed: null,
+		items: [item(T0, duty, `${duty} x`, "lab-a") as any], dropped: 0, links: [], pushed: {}, logged: {}, triage: { runs: 1, fpsAtLast: [] } });
+	const reps = [mk("rep-ord", "health"), mk("rep-grd", "guard"), { ...mk("rep-empty", "health"), items: [] }];
+	const p1 = pickAsk(["rep-ord", "rep-grd"], reps, (l) => l === "ordinary");
+	check("pickAsk: a guard ask is not stuck behind an ordinary ask whose lane is busy", p1.pick?.id === "rep-grd" && p1.pick.batch.lane === "urgent", JSON.stringify(p1));
+	const p2 = pickAsk(["rep-ord", "rep-grd"], reps, () => false);
+	check("pickAsk: urgent-lane asks go first when both lanes are free", p2.pick?.id === "rep-grd");
+	const p3 = pickAsk(["rep-gone", "rep-empty", "rep-ord"], reps, (l) => l === "ordinary");
+	check("pickAsk: gone and empty reports are dropped; nothing picked when the only lane needed is busy", !p3.pick && p3.drop.join() === "rep-gone,rep-empty", JSON.stringify(p3));
+}
+
+// ---- the VM names from GET /v1/vms: an unreadable reply throws (the cause check then fails closed) ----
+{
+	check("vmNamesFrom: names from the broker's list", vmNamesFrom([{ name: "lab-a" }, { name: "lab-b" }, { x: 1 }]).join() === "lab-a,lab-b");
+	for (const [what, v] of [["an object", { vms: "x" }], ["an empty list", []], ["a list with no names", [{ x: 1 }]]] as const) {
+		let threw = false; try { vmNamesFrom(v); } catch { threw = true; }
+		check(`vmNamesFrom: ${what} throws`, threw);
+	}
 }
 
 // ---- the feed cursor and the side file ----

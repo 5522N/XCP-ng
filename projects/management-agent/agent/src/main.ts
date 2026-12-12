@@ -55,7 +55,7 @@ import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, askRefusal, autoArchiveCandidates, conversationList, incidentKeyOfName, lastActivity, lastCompaction, parseArchiveRequest, statusNames, type ArchiveMap } from "./archive.ts";
 import { loadState as loadIncidents, recoveryDue, saveState as saveIncidents, type State as IncidentsState } from "./incidents.ts";
 import { loadReports, saveReports, type Report } from "./reports.ts";
-import { causeLines, feedSince, loadSide, MAC_CLOSE_TEXT, reportsLine, reportsLive, reportsMode, reportsTick, saveSide, selectForTriageWithReports, triageBatchFor, type Side } from "./reports-wire.ts";
+import { causeLines, feedSince, loadSide, MAC_CLOSE_TEXT, pickAsk, reportsLine, reportsLive, reportsMode, reportsTick, saveSide, selectForTriageWithReports, vmNamesFrom, type Side } from "./reports-wire.ts";
 import { freshReadHealth, incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, parseRecoveryIds, recoveryMayTake, runRecovery, withRecoveryId, type ReadHealth } from "./incidents-wire.ts";
 import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
 
@@ -749,6 +749,12 @@ async function triageTick() {
 	triageBusy = true;
 	try {
 		let st = triageState();
+		// Roadmap 2.3: the reports side file is read before the open runs are checked, so an investigation for a report that
+		// settles on the first tick after a restart still finds its report (reportsSide.subs) and sends no diagnosis push.
+		if (REPORTS !== "off" && !reportsSide) {
+			try { reportsSide = loadSide(REPORTS_SIDE, log, Date.now()); }
+			catch (e: any) { log(`reports: side file unreadable this tick: ${String(e?.message ?? e).slice(0, 120)}`); }
+		}
 		// Open investigations, one per lane (fix round 2): one left by a restart (E061) or one still running. While a
 		// lane's run is queued or placed, that lane starts nothing new (its alerts stay pending). Once it has settled, its
 		// report is posted (marked late when it took more than 15 min) and its SUMMARY becomes its key's verdict; after
@@ -936,7 +942,8 @@ async function reportsStep(f: any, inc: IncidentsState): Promise<Report[]> {
 		state, mode: REPORTS, items, windows: inc.windows, ledger, status: f.status ?? {},
 		get: (path) => brokerGet(cfg, path.replace(/^\/v1\//, "")),
 		post: (verb, body) => brokerPost(cfg, verb, body),
-		vms: async () => { const b: any = await brokerGet(cfg, "vms"); const l: any[] = Array.isArray(b) ? b : Array.isArray(b?.vms) ? b.vms : []; return l.map((v) => v?.name).filter((n): n is string => typeof n === "string"); },
+		// Throws on an unreadable or empty list (vmNamesFrom): the cause check then keeps nothing (fail closed).
+		vms: async () => vmNamesFrom(await brokerGet(cfg, "vms")),
 		// Failed plans finished after reports started, at most a day back (older ones are not news; the key dedup covers repeats).
 		since: Math.max(reportsSide.since, now - 24 * 3600_000),
 		askTriage: askReportTriage, answers: reportAnswers,
@@ -966,34 +973,31 @@ function askReportTriage(r: Report): Promise<string[] | null> {
 	return new Promise((res) => reportWaiters.set(r.id, res));
 }
 
-/** Submit the first waiting report ask (at most one per tick). Returns the triage state saved by the seam when a batch was
- *  submitted, else undefined (no ask, its lane is busy, or the submission failed: logged, retried next tick, dropped after
- *  REPORT_ASK_FAILS_MAX failures in a row). An ask whose report is gone or has nothing to investigate is dropped. */
+/** Submit one waiting report ask (at most one per tick; reports-wire.ts pickAsk: urgent-lane asks first, the first whose
+ *  lane is free, so a guard ask never waits behind a busy ordinary lane). Returns the triage state saved by the seam when a
+ *  batch was submitted, else undefined (no ask, its lane busy, or the submission failed: logged, retried next tick, dropped
+ *  after REPORT_ASK_FAILS_MAX failures in a row). Asks whose report is gone or has nothing to investigate are dropped. */
 async function reportTriageSubmit(st: TriageState, reports: readonly Report[]): Promise<TriageState | undefined> {
-	while (reportsSide?.asks.length) {
-		const id = reportsSide.asks[0];
-		const drop = (why: string) => { reportsSide = { ...reportsSide!, asks: reportsSide!.asks.slice(1) }; saveSideLogged(); settleAsk(id, null); reportAskFails = 0; log(`reports: triage of ${id} dropped: ${why}`); };
-		const r = reports.find((x) => x.id === id);
-		if (!r) { drop("the report is gone"); continue; }
-		const b = triageBatchFor(r);
-		if (!b.items.length) { drop("no alert to investigate"); continue; }
-		if (st[laneField(b.lane)]) return undefined; // its lane is busy: the ask waits (still first)
-		try {
-			const saved = await investigateBatch(b.items, b.waiting, st, st, b.lane);
-			const sub = saved[laneField(b.lane)]?.id;
-			reportsSide = { ...reportsSide, asks: reportsSide.asks.slice(1), subs: { ...reportsSide.subs, ...(sub !== undefined ? { [String(sub)]: id } : {}) } };
-			saveSideLogged();
-			reportAskFails = 0;
-			log(`reports: ${id} sent to triage (${b.items.length} alert(s), ${b.lane} lane)`);
-			return saved;
-		} catch (e: any) {
-			reportAskFails++;
-			log(`reports: triage of ${id} not submitted (${reportAskFails}/${REPORT_ASK_FAILS_MAX}): ${String(e?.message ?? e).slice(0, 160)}`);
-			if (reportAskFails >= REPORT_ASK_FAILS_MAX) drop("submission kept failing");
-			return undefined;
-		}
+	if (!reportsSide?.asks.length) return undefined;
+	const choice = pickAsk(reportsSide.asks, reports, (lane) => !!st[laneField(lane)]);
+	const remove = (ids: string[]) => { reportsSide = { ...reportsSide!, asks: reportsSide!.asks.filter((x) => !ids.includes(x)) }; saveSideLogged(); };
+	if (choice.drop.length) { remove(choice.drop); for (const id of choice.drop) { settleAsk(id, null); log(`reports: triage of ${id} dropped: its report is gone or holds no alert`); } }
+	if (!choice.pick) return undefined;
+	const { id, batch: b } = choice.pick;
+	try {
+		const saved = await investigateBatch(b.items, b.waiting, st, st, b.lane);
+		const sub = saved[laneField(b.lane)]?.id;
+		remove([id]);
+		if (sub !== undefined) { reportsSide = { ...reportsSide!, subs: { ...reportsSide!.subs, [String(sub)]: id } }; saveSideLogged(); }
+		reportAskFails = 0;
+		log(`reports: ${id} sent to triage (${b.items.length} alert(s), ${b.lane} lane)`);
+		return saved;
+	} catch (e: any) {
+		reportAskFails++;
+		log(`reports: triage of ${id} not submitted (${reportAskFails}/${REPORT_ASK_FAILS_MAX}): ${String(e?.message ?? e).slice(0, 160)}`);
+		if (reportAskFails >= REPORT_ASK_FAILS_MAX) { remove([id]); settleAsk(id, null); reportAskFails = 0; log(`reports: triage of ${id} dropped: submission kept failing`); }
+		return undefined;
 	}
-	return undefined;
 }
 
 /** A report's triage answer, posted by the seam: its CAUSE lines (cleaned as the Watch-feed report is) go to the next
