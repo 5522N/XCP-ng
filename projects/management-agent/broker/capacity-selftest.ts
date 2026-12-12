@@ -4,9 +4,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildCapacity, hostCpuP95, ramHeadroom, storageForecast, tempStats, wattsSlot, type Series } from "./capacity.ts";
+import { buildCapacity, hostCpuP95, ramHeadroom, storageForecast, storageRunway, tempStats, thermalMargin, vmSlots, wattsSlot, type Series } from "./capacity.ts";
+import { scaleFloor, unusual } from "./anomaly.ts";
 import { openMetrics } from "./metrics.ts";
-import { capacityView, CapacityError, createCapacityCache } from "./metrics-wire.ts";
+import { capacityView, CapacityError, createCapacityCache, criticalLimits } from "./metrics-wire.ts";
 import { logInWindow, parseWindow, plansInWindow, WindowError } from "./history-window.ts";
 
 export async function capacitySelftest(check: (name: string, ok: boolean, detail?: string) => void) {
@@ -150,6 +151,9 @@ export async function capacityWireSelftest(check: (name: string, ok: boolean, de
 			st?.uuid === SR && st.size_gib === 100 && st.used_gib === 50 && st.used_pct === 50 && st.allocated_gib === 120 && Math.abs((st.forecast?.days_to_full ?? 0) - 50) <= 1, j(st));
 		check("capacity route: no watts reading gives the no-meter slot", j(c?.watts) === j({ meter: null, why: "no meter: iLO reports 0 W" }), j(c?.watts));
 		check("capacity route: reads metrics through query() only (no write call on the store)", writes === 0 && queries > 0, `${writes} writes, ${queries} queries`);
+		// Task 6a: two days of history is too short a baseline: nothing unusual, and the notes say why (not "all normal").
+		check("capacity route: with only two days of history nothing is unusual and notes.unusual says there is not enough history",
+			Array.isArray(c?.unusual) && c.unusual.length === 0 && /not enough history/.test(c.notes?.unusual ?? ""), j({ u: c?.unusual, n: c?.notes?.unusual }));
 
 		// The 60 s cache per window key: the same key inside 60 s reads nothing; after it, the store is read again.
 		const d1 = deps(); queries = 0;
@@ -221,5 +225,175 @@ export async function capacityWireSelftest(check: (name: string, ok: boolean, de
 		let werr = "";
 		try { parseWindow(q("to=12/12/2026"), T, D); } catch (e: any) { werr = e instanceof WindowError ? "WindowError" : String(e); }
 		check("window: a time that is not strict ISO-8601 is refused", werr === "WindowError", werr);
+	} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+}
+
+/**
+ * Digest Task 6a (spec "Ambitions" 1 and 2): what is unusual (anomaly.ts) and runway (capacity.ts), pure first, then through
+ * capacityView on a scratch store with fake XO and fake critical limits. Scratch files in os.tmpdir() only.
+ */
+export async function capacityAmbitionsSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
+	const H = 3600e3, D = 86400e3, GIB = 1024 ** 3;
+	const j = (x: unknown) => JSON.stringify(x);
+	const utcHour = (at: number) => new Date(at).getUTCHours();
+	// Evaluation window: the 24 hours from E (hour-aligned); the baseline is the 30 days before E.
+	const E = Date.UTC(2026, 11, 11, 0, 0, 0);
+	// Hourly points: `days` baseline days before E from base(day, hour), then the 24 evaluated hours from cur(hour).
+	const hourly = (base: (d: number, h: number) => number | null, cur: (h: number) => number | null, days = 30): Series => {
+		const out: Series = [];
+		for (let d = days; d >= 1; d--) for (let h = 0; h < 24; h++) { const v = base(d, h); if (v !== null) out.push({ at: E - d * D + h * H, value: v }); }
+		for (let h = 0; h < 24; h++) { const v = cur(h); if (v !== null) out.push({ at: E + h * H, value: v }); }
+		return out;
+	};
+	// Noisy but steady: 38, 40, 42 by day, so the median is 40 and the MAD is 2 (above the temperature floor of 1).
+	const noisy = (d: number) => 40 + [-2, 0, 2][d % 3];
+	const run = (name: string, cur: (h: number) => number | null, base: (d: number, h: number) => number | null = noisy, days = 30) =>
+		unusual({ series: [{ name, label: name + " label", points: hourly(base, cur, days) }], from: E, to: E + 24 * H, hourOf: utcHour });
+
+	const three = run("hw.inlet", (h) => (h >= 10 && h <= 12 ? 48 : 40)); // +4 MAD for 3 hours
+	const u3 = three.list[0];
+	check("unusual: a steady series then +4 MAD for 3 hours is listed (z 4, up, since the first hour, 3 hours, label kept)",
+		three.list.length === 1 && u3.series === "hw.inlet" && u3.label === "hw.inlet label" && u3.z === 4 && u3.direction === "up" && u3.since === E + 10 * H && u3.hours === 3, j(three));
+	const one = run("hw.inlet", (h) => (h === 10 ? 48 : 40));
+	check("unusual: +4 MAD for 1 hour only is not listed", one.list.length === 0 && one.scored === 1, j(one));
+	const apart = run("hw.inlet", (h) => (h === 10 || h === 12 ? 48 : 40));
+	check("unusual: two departures with a normal hour between are not 2 consecutive hours", apart.list.length === 0, j(apart));
+	const gap = run("hw.inlet", (h) => (h === 10 || h === 12 ? 48 : h === 11 ? null : 40));
+	check("unusual: consecutive means adjacent hours, not adjacent points (a missing hour breaks the run)", gap.list.length === 0, j(gap));
+	const down = run("hw.cpu1", (h) => (h === 3 || h === 4 ? 32 : 40));
+	check("unusual: a drop of 4 MAD for exactly 2 hours is listed as down with a negative z", down.list.length === 1 && down.list[0].direction === "down" && down.list[0].z === -4 && down.list[0].hours === 2, j(down));
+	const flat = run("hw.cpu2", (h) => (h >= 5 && h <= 7 ? 45 : 40), () => 40);
+	const fz = flat.list[0]?.z;
+	check("unusual: MAD 0 never divides by zero (a finite z from the scale floor, listed)", flat.list.length === 1 && Number.isFinite(fz) && fz === 5 && !j(flat).includes("null"), j(flat));
+	const tiny = run("hw.cpu2", (h) => (h >= 5 && h <= 7 ? 40.5 : 40), () => 40);
+	check("unusual: with MAD 0 a departure below the floor's threshold is not listed", tiny.list.length === 0, j(tiny));
+	const none = unusual({ series: [{ name: "hw.inlet", label: "x", points: hourly(() => null, () => 48) }], from: E, to: E + 24 * H, hourOf: utcHour });
+	check("unusual: no history gives an empty list and nothing scored", none.list.length === 0 && none.scored === 0, j(none));
+	const short = run("hw.inlet", (h) => (h >= 10 && h <= 12 ? 48 : 40), noisy, 5);
+	check("unusual: fewer than 7 same-hour baseline days is not scored", short.list.length === 0 && short.scored === 0, j(short));
+	// Same hour of day: a day/night pattern (20 at night, 60 by day) is normal at its own hour; 60 at 03:00 is not.
+	const dayNight = (_d: number, h: number) => (h >= 8 && h < 20 ? 60 : 20) + [-2, 0, 2][_d % 3];
+	const usual = run("vm.x.cpu", (h) => (h >= 8 && h < 20 ? 60 : 20), dayNight);
+	const night = run("vm.x.cpu", (h) => (h >= 2 && h <= 4 ? 60 : h >= 8 && h < 20 ? 60 : 20), dayNight);
+	check("unusual: each hour is judged against the same hour of day (day load by day is normal; the same load at night is not)",
+		usual.list.length === 0 && night.list.length === 1 && night.list[0].since === E + 2 * H, j({ usual, night }));
+	const twice = run("hw.inlet", (h) => (h === 2 || h === 3 ? 48 : h >= 10 && h <= 12 ? 52 : 40));
+	check("unusual: one entry per series, its strongest run", twice.list.length === 1 && twice.list[0].z === 6 && twice.list[0].since === E + 10 * H, j(twice));
+	const many = unusual({ from: E, to: E + 24 * H, hourOf: utcHour, series: [4, 8, 5, 7, 6].map((k, i) => ({ name: `hw.s${i}`, label: `s${i}`, points: hourly(noisy, (h) => (h >= 10 && h <= 12 ? 40 + 2 * k : 40)) })) });
+	check("unusual: the top 3 by |z|, strongest first", j(many.list.map((u) => u.z)) === j([8, 7, 6]) && many.scored === 5, j(many.list));
+	check("unusual: scale floors are positive for every series kind (temperature, CPU, memory, bytes per second)",
+		["hw.inlet", "vm.x.cpu", "vm.x.mem_used_mib", "vm.x.disk_read_bps", "vm.x.net_tx_bps"].every((n) => scaleFloor(n) > 0));
+
+	// ---- Runway (capacity.ts) ----
+	const TO = Date.UTC(2026, 11, 12, 12, 0, 0); // midday: the date below holds in any time zone within 11 hours of UTC
+	const fc = (days: number | null, note?: any) => ({ growth_per_day: days === null ? null : GIB, days_to_full: days, ...(note ? { note } : {}) });
+	const row = (uuid: string, f: any) => ({ name: "sr-" + uuid.slice(0, 2), uuid, size_gib: 100, used_gib: 50, used_pct: 50, allocated_gib: null, forecast: f });
+	const rw = storageRunway([row("aa000000-0000-4000-8000-000000000001", fc(50)), row("bb000000-0000-4000-8000-000000000002", fc(null, "not enough history"))], TO);
+	check("runway storage: full_on is the forecast's days from the window's end as a local date; no forecast gives null and why",
+		rw.length === 2 && rw[0].full_on === "2027-01-31" && rw[0].uuid.startsWith("aa") && rw[1].full_on === null && rw[1].why === "not enough history", j(rw));
+	const ram = { total_gib: 64, configured_gib: 28, measured_gib: null, headroom_gib: 44 };
+	const vc = (threads: number, vm_vcpus: number) => ({ host_threads: threads, vm_vcpus, ratio: vm_vcpus / threads, cpu_p95: 10 });
+	const rb = vmSlots(ram, vc(8, 6), [{ vcpus: 2, memory_gib: 4 }, { vcpus: 2, memory_gib: 8 }, { vcpus: 2, memory_gib: 16 }]);
+	check("runway vm_slots: median running VM size, RAM-bound (44 GiB / 8 GiB = 5; vCPU (32 - 6) / 2 = 13)", rb.n === 5 && rb.size_gib === 8 && rb.vcpus === 2 && rb.bound === "ram", j(rb));
+	const vb = vmSlots(ram, vc(4, 14), [{ vcpus: 4, memory_gib: 4 }, { vcpus: 4, memory_gib: 8 }, { vcpus: 6, memory_gib: 16 }]);
+	check("runway vm_slots: vCPU-bound under the 4:1 cap ((16 - 14) / 4 = 0)", vb.n === 0 && vb.bound === "vcpu", j(vb));
+	const over = vmSlots(ram, vc(4, 20), [{ vcpus: 4, memory_gib: 4 }]);
+	check("runway vm_slots: already past the 4:1 cap is 0, never negative", over.n === 0 && over.bound === "vcpu", j(over));
+	const even = vmSlots(ram, vc(8, 6), [{ vcpus: 2, memory_gib: 4 }, { vcpus: 4, memory_gib: 8 }]);
+	check("runway vm_slots: the median of an even count is the mean of the middle two (6 GiB, 3 vCPUs: 44 / 6 = 7)", even.size_gib === 6 && even.vcpus === 3 && even.n === 7, j(even));
+	const nox = vmSlots({ why: "VM list unreadable (XO not answering)" }, { host_threads: null, vm_vcpus: null, ratio: null, cpu_p95: null, why: "XO unreadable" }, null);
+	check("runway vm_slots: XO unreadable gives n null with a reason", nox.n === null && typeof nox.why === "string", j(nox));
+	const novm = vmSlots(ram, vc(8, 0), []);
+	check("runway vm_slots: no running VMs gives n null with a reason (no size to count in)", novm.n === null && typeof novm.why === "string", j(novm));
+
+	const lim = { "hw.inlet": 42, "hw.cpu1": 70 };
+	const tm = thermalMargin({ "hw.inlet": [20, 21, 22], "hw.cpu1": [50, 55, 60], "hw.ctrl": [95, 99] }, { "hw.inlet": [20], "hw.cpu1": [50, 55] }, lim);
+	check("runway thermal: the smallest margin of any sensor's p95 to its critical limit, with the change against the previous 4 weeks (sensor without a limit skipped)",
+		tm.sensor === "hw.cpu1" && tm.margin_c === 10 && tm.p95_c === 60 && tm.critical_c === 70 && tm.change_4w === -5, j(tm));
+	const tmNoPrev = thermalMargin({ "hw.cpu1": [60] }, {}, lim);
+	check("runway thermal: no earlier data gives change_4w null with the note", tmNoPrev.margin_c === 10 && tmNoPrev.change_4w === null && tmNoPrev.note === "no earlier data", j(tmNoPrev));
+	const tmNull = thermalMargin({ "hw.cpu1": [60] }, {}, null), tmEmpty = thermalMargin({ "hw.cpu1": [60] }, {}, {});
+	check("runway thermal: no critical limits gives margin null with why", tmNull.margin_c === null && tmNull.sensor === null && typeof tmNull.why === "string" && tmEmpty.margin_c === null && typeof tmEmpty.why === "string", j({ tmNull, tmEmpty }));
+	const tmNoData = thermalMargin({}, {}, lim);
+	check("runway thermal: limits but no readings in the window gives margin null with why", tmNoData.margin_c === null && typeof tmNoData.why === "string", j(tmNoData));
+
+	// Critical limits from the hardware monitor's status (iLO UpperThresholdCritical): only sensors with a series and a limit.
+	const status = { readings: { sensors: [
+		{ name: "01-Inlet Ambient", c: 20, critical: 42 }, { name: "02-CPU 1", c: 40, critical: 70 }, { name: "03-CPU 2", c: 40, critical: null },
+		{ name: "12-PCI 3", c: 50, critical: 100 }, { name: "13-PCI 3 Zone", c: 45, critical: 65 }, { name: "14-PCI 13", c: 45, critical: 90 }], ctrl: { slot: 3 } }, baseline: {} };
+	const cl = criticalLimits(status);
+	check("critical limits: inlet, CPU 1 and the controller's slot sensor; no limit, no series (CPU 2, ssacli, PCI zones) skipped",
+		j(cl) === j({ "hw.inlet": 42, "hw.cpu1": 70, "hw.ctrl.slot": 100 }), j(cl));
+	const clBase = criticalLimits({ readings: { sensors: [{ name: "12-PCI 3", c: 50, critical: 100 }], ctrl: null }, baseline: { ctrlSlot: 3 } });
+	check("critical limits: the slot from the monitor's baseline when this reading has no dom0 part", j(clBase) === j({ "hw.ctrl.slot": 100 }), j(clBase));
+	check("critical limits: no monitor, or no reading yet, is null", criticalLimits(undefined) === null && criticalLimits({ running: false }) === null && criticalLimits({ readings: null }) === null);
+
+	// ---- Through capacityView on a scratch store (hourly tier, labels from the broker's VM names, sandbox left out) ----
+	const T = Date.UTC(2026, 11, 12, 9, 30, 0); // not on the hour: the open hour (09:00-09:30) is not judged
+	const hEnd = Math.floor(T / H) * H, hStart = Math.ceil((T - D) / H) * H;
+	let clock = T;
+	const dir = mkdtempSync(join(tmpdir(), "vmh000-ambitions-"));
+	const store = openMetrics(join(dir, "a.db"), { now: () => clock });
+	try {
+		const A = "a0000000-0000-4000-8000-00000000000a", B = "b0000000-0000-4000-8000-00000000000b", S = "d0000000-0000-4000-8000-00000000000d";
+		const SR = "e0000000-0000-4000-8000-00000000000e";
+		const inj = [hEnd - 4 * H, hEnd - 3 * H, hEnd - 2 * H]; // three hours before the open one
+		const rows: { series: string; at: number; value: number }[] = [];
+		// One sample a minute into every hour for 31 days: the hourly tier then holds exactly that value per hour.
+		for (let h = hStart - 31 * D; h < hEnd; h += H) {
+			const d = Math.floor((h - (hStart - 31 * D)) / D), k = inj.indexOf(h);
+			const base = 40 + [-2, 0, 2][d % 3];
+			rows.push({ series: "hw.inlet", at: h + 60e3, value: k >= 0 ? 48 : base });             // +4 MAD for 3 h
+			rows.push({ series: `vm.${A}.cpu`, at: h + 60e3, value: k >= 1 ? 50 : 30 + [-2, 0, 2][d % 3] * 2 }); // MAD 4: +5 MAD for 2 h
+			rows.push({ series: `vm.${S}.cpu`, at: h + 60e3, value: k >= 0 ? 100 : 1 });             // a sandbox: never listed
+		}
+		// The open hour holds a wild value that must not be judged (a partial hour).
+		rows.push({ series: "hw.inlet", at: hEnd + 60e3, value: 90 });
+		for (let at = T - 7 * D; at <= T; at += H) rows.push({ series: `sr.${SR}.used`, at, value: (50 - (T - at) / D) * GIB });
+		store.add(rows); store.rollup();
+
+		const seen: { maxPoints?: number; steps: string[] }[] = [];
+		let writes = 0;
+		const spy = { query: (q: any) => { const r = store.query(q); seen.push({ maxPoints: q.maxPoints, steps: r.series.filter((s) => s.points.length).map((s) => s.step) }); return r; }, ok: () => store.ok(),
+			add: () => { writes++; }, mark: () => { writes++; }, rollup: () => { writes++; }, prune: () => { writes++; }, close: () => { writes++; } };
+		const vmList = [
+			{ uuid: A, name: "guest-a", power_state: "Running", tags: [], vcpus: 4, memory_gib: 8 },
+			{ uuid: B, name: "guest-b", power_state: "Running", tags: [], vcpus: 2, memory_gib: 4 },
+			{ uuid: S, name: "sbx-x", power_state: "Running", tags: ["sandbox"], vcpus: 8, memory_gib: 16 },
+		];
+		let xoDown = false;
+		const deps = (extra: Record<string, unknown> = {}) => ({ metrics: spy, off: false, now: () => clock, cache: createCapacityCache(),
+			vms: async () => { if (xoDown) throw new Error("XO down"); return vmList; },
+			host: async () => { if (xoDown) throw new Error("XO down"); return { cpu: { threads: 8 }, memory_gib: { total: 64, used: 20 } }; },
+			srs: async () => [{ name: "sr-local", uuid: SR, size_bytes: 100 * GIB, physical_used_bytes: 50 * GIB, allocated_bytes: null }],
+			limits: () => ({ "hw.inlet": 60 }), ...extra });
+
+		const c: any = await capacityView(new URLSearchParams(), deps());
+		const u = c?.unusual ?? [];
+		check("capacity route unusual: VM series labelled by the broker's VM name, strongest first, the sandbox left out, the open hour not judged",
+			u.length === 2 && u[0].series === `vm.${A}.cpu` && u[0].label === "guest-a CPU" && u[0].z === 5 && u[0].since === hEnd - 3 * H && u[0].hours === 2
+			&& u[1].series === "hw.inlet" && u[1].z === 4 && u[1].since === hEnd - 4 * H && u[1].hours === 3 && !j(u).includes(S), j(u));
+		const hourly1 = seen.filter((s) => s.maxPoints !== undefined && s.maxPoints < 1000 && s.steps.length);
+		check("capacity route unusual: the baseline is read from the hourly tier (every such read answered at step 1h)",
+			hourly1.length > 0 && hourly1.every((s) => s.steps.every((x) => x === "1h")), j(seen));
+		check("capacity route unusual: still read-only (no write call on the store)", writes === 0, `${writes}`);
+		const rwy = c?.runway;
+		check("capacity route runway: storage full_on from the forecast (about 50 days), vm_slots RAM-bound from the running non-sandbox median (44 / 6 = 7)",
+			rwy?.storage?.[0]?.uuid === SR && /^\d{4}-\d{2}-\d{2}$/.test(rwy.storage[0].full_on ?? "") && rwy.vm_slots?.n === 7 && rwy.vm_slots.bound === "ram" && rwy.vm_slots.size_gib === 6, j(rwy));
+		// Thermal margin: hw.inlet against 60 C. Window p95 (23 judged hours incl. 3 at 48) = 48 -> 12; previous 4 weeks p95 = 42 -> 18.
+		check("capacity route runway: thermal margin from hourly p95 against the monitor's limit, with the 4-week change",
+			rwy?.thermal_margin?.sensor === "hw.inlet" && rwy.thermal_margin.margin_c === 12 && rwy.thermal_margin.change_4w === -6, j(rwy?.thermal_margin));
+		const nl: any = await capacityView(new URLSearchParams(), deps({ limits: undefined }));
+		check("capacity route runway: no critical limits from the monitor gives thermal margin null with why", nl?.runway?.thermal_margin?.margin_c === null && typeof nl.runway.thermal_margin.why === "string", j(nl?.runway?.thermal_margin));
+		xoDown = true;
+		const nx: any = await capacityView(new URLSearchParams(), deps());
+		check("capacity route unusual: XO unreadable still scans the hardware series (VM series need the broker's names)",
+			nx?.unusual?.length === 1 && nx.unusual[0].series === "hw.inlet" && nx.runway?.vm_slots?.n === null && typeof nx.runway.vm_slots.why === "string", j({ u: nx?.unusual, s: nx?.runway?.vm_slots }));
+		xoDown = false;
+		// Cost: the scan is a bounded number of hourly reads; time the whole answer (nothing cached) on this store.
+		const t0 = performance.now();
+		await capacityView(new URLSearchParams(), deps());
+		const ms = performance.now() - t0;
+		check("capacity route unusual: the whole answer with the scan stays well inside a second on this store", ms < 1000, `${Math.round(ms)} ms`);
 	} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 }

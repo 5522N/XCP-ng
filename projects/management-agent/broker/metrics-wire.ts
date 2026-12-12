@@ -7,7 +7,9 @@
 //   - biosThermal: the one value taken from the iLO's BIOS settings document;
 //   - metricsView: the body of GET /v1/metrics;
 //   - srSamples and the collector's hourly SR step: sr.<uuid>.used for the digest's storage forecast;
-//   - capacityView: the body of GET /v1/capacity (the digest's capacity figures, capacity.ts).
+//   - capacityView: the body of GET /v1/capacity (the digest's capacity figures, capacity.ts), with "what is unusual"
+//     (anomaly.ts, from the hourly tier) and the runway block (Task 6a);
+//   - criticalLimits: the iLO critical limit of each hw.* series, from the hardware monitor's status (thermal margin).
 // Limits worth knowing:
 //  - Series are keyed by VM uuid, never by name (names change, and a name is guest-adjacent text); the route labels each
 //    vm.<uuid> by the VM's CURRENT name, or by the uuid when the VM is gone, so a destroyed VM's history never shows under
@@ -19,7 +21,8 @@ import type { Readings } from "./hw-rules.ts";
 import type { Marker, Metrics, Sample } from "./metrics.ts";
 import type { VmSeen } from "./availability-wire.ts";
 import { metricsFromStats, type Metrics as VmMetrics } from "./sbxmon.ts";
-import { buildCapacity, type Capacity, type Series } from "./capacity.ts";
+import { buildCapacity, storageRunway, thermalMargin, vmSlots, type Capacity, type Series, type ThermalMargin, type VmSlots } from "./capacity.ts";
+import { BASELINE_DAYS, unusual, type Unusual } from "./anomaly.ts";
 import { parseWindow, WindowError } from "./history-window.ts";
 
 /** A VM uuid as XAPI prints it (lower case after .toLowerCase()); the only form that reaches a series name or an XO path. */
@@ -66,6 +69,25 @@ export function hwSamples(r: Pick<Readings, "sensors" | "fans" | "ctrl">, o: { a
 		add(`hw.fan.${Number(n)}`, f.pct);
 	}
 	if (finite(o.watts) && o.watts > 0) add("hw.psu.watts", o.watts);
+	return out;
+}
+
+/**
+ * Digest runway (Task 6a, Ruling B): the critical limit (iLO UpperThresholdCritical, as hw-rules.ts parses it) of every
+ * hw.* series that has both a sensor and a limit, from the hardware monitor's status(). The mapping is hwSamples' own
+ * (HW_SENSORS, and "PCI <slot>" for hw.ctrl.slot), so a limit always belongs to the series it is compared with. Skipped on
+ * purpose: hw.ctrl (ssacli: no iLO limit) and hw.pcizone.max (the highest of several zones: no one limit is its own).
+ * null when the monitor is off or has no reading yet.
+ */
+export function criticalLimits(status: unknown): Record<string, number> | null {
+	const st = status as { readings?: Pick<Readings, "sensors" | "ctrl"> | null; baseline?: { ctrlSlot?: number } } | null | undefined;
+	const r = st?.readings;
+	if (!r || !Array.isArray(r.sensors)) return null;
+	const out: Record<string, number> = {};
+	const lim = (s: { critical: number | null } | undefined) => (s && finite(s.critical) && s.critical > 0 ? s.critical : null);
+	for (const [name, series] of HW_SENSORS) { const c = lim(r.sensors.find((s) => s.name === name)); if (c !== null) out[series] = c; }
+	const slot = r.ctrl?.slot ?? st?.baseline?.ctrlSlot;
+	if (Number.isInteger(slot)) { const c = lim(r.sensors.find((s) => new RegExp(`PCI ${slot}$`).test(s.name))); if (c !== null) out["hw.ctrl.slot"] = c; }
 	return out;
 }
 
@@ -361,7 +383,7 @@ export const CAPACITY_XO_TIMEOUT_MS = 10_000;
 const DAY_MS = 86400e3;
 export type CapacityCache = Map<string, { at: number; value: unknown }>;
 export function createCapacityCache(): CapacityCache { return new Map(); }
-export type CapacityVm = { uuid: string; power_state?: string; tags?: string[]; vcpus?: number | null; memory_gib?: number | null };
+export type CapacityVm = { uuid: string; name?: string; power_state?: string; tags?: string[]; vcpus?: number | null; memory_gib?: number | null };
 export type CapacityHost = { cpu?: { threads?: number }; memory_gib?: { total?: number; used?: number } };
 export type CapacitySr = { name: string; uuid: string; size_bytes: number; physical_used_bytes: number; allocated_bytes?: number | null };
 export type CapacityDeps = {
@@ -373,8 +395,12 @@ export type CapacityDeps = {
 	now?: () => number;
 	cache?: CapacityCache;
 	timeoutMs?: number;
+	/** Task 6a: critical limits per hw.* series from the hardware monitor (criticalLimits(hardware.status())); absent or
+	 *  null = none known, and the thermal margin says so. */
+	limits?: () => Record<string, number> | null;
 };
-export type CapacityAnswer = Capacity & { notes: { cpu_p95: string; tier: string; storage?: string } };
+export type CapacityRunway = { storage: { uuid: string; name: string; full_on: string | null; why?: string }[]; vm_slots: VmSlots; thermal_margin: ThermalMargin };
+export type CapacityAnswer = Capacity & { unusual: Unusual[]; runway: CapacityRunway; notes: { cpu_p95: string; tier: string; storage?: string; unusual: string; runway: string } };
 
 /**
  * The body of GET /v1/capacity?from=ISO&to=ISO (default: the last 24 h). METRICS_OFF -> CapacityError 503 "metrics off";
@@ -432,7 +458,25 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 	const cur = read([...Object.values(TEMP), "hw.psu.watts", ...vmNames], from, to);
 	const prev = read(Object.values(TEMP), from - span - 1, from - 1);
 	const srHist = read((srList ?? []).map((s) => `sr.${String(s.uuid).toLowerCase()}.used`), to - 7 * DAY_MS, to);
-	if (failed) return { error: UNAVAILABLE };
+
+	// Task 6a: "what is unusual" and the thermal margin read the HOURLY tier: the judged hours are the complete hours of the
+	// window (the open hour is a partial mean and is left out), at most the last 7 days of them, and the baseline is the 30
+	// days before. One read per batch of series covers both, so the cost is (30 + 7) x 24 rows per series at most.
+	const hEnd = Math.floor(to / HOUR_MS), hStart = Math.max(Math.ceil(from / HOUR_MS), hEnd - UNUSUAL_MAX_HOURS);
+	const hBase = hStart - BASELINE_DAYS * 24;
+	// Every non-sandbox VM in XO's list (any power state: a halted VM simply has no recent hours), labelled by the broker's
+	// VM name (owner-set in XO, never guest text), cut and cleaned of control characters; with no list, hardware only.
+	const named = vmsR.status === "fulfilled" && Array.isArray(vmsR.value)
+		? vmsR.value.filter((v) => v && !(Array.isArray(v.tags) && v.tags.includes("sandbox")))
+			.map((v) => ({ uuid: String(v.uuid).toLowerCase(), name: String(v.name ?? v.uuid).replace(/[\x00-\x1f\x7f]+/g, " ").slice(0, 64) }))
+			.filter((v) => UUID_RE.test(v.uuid))
+		: [];
+	const scanList: { name: string; label: string }[] = [
+		...HW_TEMPS,
+		...named.flatMap((v) => VM_KINDS.map(([k, word]) => ({ name: `vm.${v.uuid}.${k}`, label: `${v.name} ${word}` }))),
+	];
+	const hourly = hEnd > hStart ? readHourly(m, scanList.map((x) => x.name), hBase, hEnd) : null;
+	if (failed || (hourly && hourly.failed)) return { error: UNAVAILABLE };
 
 	const S = (mp: Map<string, Series>, k: string): Series => mp.get(k) ?? [];
 	const mean = (s: Series) => (s.length ? s.reduce((a, p) => a + p.value, 0) / s.length : null);
@@ -447,7 +491,24 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 			allocated_bytes: finite(s.allocated_bytes) ? s.allocated_bytes : null, used_samples: S(srHist, `sr.${String(s.uuid).toLowerCase()}.used`) })),
 		watts: S(cur, "hw.psu.watts"),
 	}, to);
-	const answer: CapacityAnswer = { ...cap, notes: {
+	const hp = hourly?.points ?? new Map<string, Series>();
+	const scan = unusual({ series: scanList.map((x) => ({ ...x, points: hp.get(x.name) ?? [] })), from: hStart * HOUR_MS, to: hEnd * HOUR_MS });
+	// Thermal margin from the same hourly means: the judged hours against the 4 weeks before them.
+	const vals = (name: string, a: number, b: number) => (hp.get(name) ?? []).filter((p) => p.at >= a * HOUR_MS && p.at < b * HOUR_MS).map((p) => p.value);
+	let limits: Record<string, number> | null = null;
+	try { limits = d.limits ? d.limits() : null; } catch { limits = null; } // a failing monitor read must not blank the answer
+	const temps = Object.keys(limits ?? {});
+	const runway: CapacityRunway = {
+		storage: storageRunway(cap.storage, to),
+		vm_slots: vmSlots(cap.ram, cap.vcpu, xoOk ? running! : null),
+		thermal_margin: thermalMargin(Object.fromEntries(temps.map((n) => [n, vals(n, hStart, hEnd)])), Object.fromEntries(temps.map((n) => [n, vals(n, hStart - 28 * 24, hStart)]))
+			, limits),
+	};
+	const answer: CapacityAnswer = { ...cap, unusual: scan.list, runway, notes: {
+		unusual: scan.scored === 0
+			? "not enough history: no series has a week of same-hour readings in the 30 days before the window"
+			: `${scan.scored} series judged hour by hour against their own median at the same hour of day over the 30 days before (hourly means; z in MAD units, listed at |z| >= 3 for 2 hours or more)`,
+		runway: "storage dates from the 7-day forecast; VM slots from the median running non-sandbox VM, RAM headroom and at most 4 vCPUs per thread; thermal margin = critical limit (iLO) minus the hourly 95th percentile, against the 4 weeks before",
 		cpu_p95: "host CPU = sum over running non-sandbox VMs of vm.<uuid>.cpu (percent of the VM's vCPUs) x vCPUs / host threads; 95th percentile over the window (no host CPU series exists)",
 		tier: steps.size ? `history read from the ${[...steps].sort().join(", ")} tier (raw within 48 h, else 5-minute or hourly means)` : "no history in the window",
 		...(srList === null ? { storage: "SR list unreadable (XO not answering)" } : {}) } };
@@ -460,3 +521,37 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 	return answer;
 }
 const MAX_POINTS_PER_SERIES = 1000;
+const HOUR_MS = 3600e3;
+/** The judged hours of "what is unusual": at most the last 7 days of the window (a weekly digest's whole week); with the
+ *  30-day baseline that is 888 hourly rows per series, under the store's 1,000-point cap. */
+const UNUSUAL_MAX_HOURS = 7 * 24;
+/** Every hardware temperature series (labels fixed here; hw.ctrl is the controller as ssacli reads it, hw.ctrl.slot its PCI
+ *  slot's iLO sensor). Fans and watts are not temperatures and are not judged. */
+const HW_TEMPS: { name: string; label: string }[] = [
+	{ name: "hw.inlet", label: "inlet temperature" }, { name: "hw.cpu1", label: "CPU 1 temperature" }, { name: "hw.cpu2", label: "CPU 2 temperature" },
+	{ name: "hw.ctrl", label: "RAID controller temperature" }, { name: "hw.ctrl.slot", label: "RAID controller slot temperature" },
+	{ name: "hw.pcizone.max", label: "hottest PCI zone temperature" }];
+/** The per-VM series judged, and the word after the VM's name in the label. */
+const VM_KINDS: [string, string][] = [["cpu", "CPU"], ["mem_used_mib", "memory"], ["disk_read_bps", "disk read"], ["disk_write_bps", "disk write"], ["net_rx_bps", "network in"], ["net_tx_bps", "network out"]];
+
+/**
+ * Hourly rows [hFrom, hTo) of each series, straight from the store's hourly tier (rollups1h) through query() only. The
+ * request is shaped so query() picks that tier uncapped: `from` on an hour boundary, `to` one ms before the last hour's end
+ * and maxPoints = the hour count, so its bucket width is exactly one hour (a wider or narrower width would pick the 5-minute
+ * tier or average across hours). A series answered at any other step (a window inside the raw tier's 48 h) is treated as
+ * having no hourly data rather than mixing tiers. Batches of 100 (the store's per-query limit).
+ */
+function readHourly(m: Pick<Metrics, "query">, names: string[], hFrom: number, hTo: number): { points: Map<string, Series>; failed: boolean } {
+	const points = new Map<string, Series>();
+	const n = hTo - hFrom;
+	if (!(n > 0) || n > MAX_POINTS_PER_SERIES) return { points, failed: false };
+	for (let i = 0; i < names.length; i += 100) {
+		const r = m.query({ series: names.slice(i, i + 100), from: hFrom * HOUR_MS, to: hTo * HOUR_MS - 1, maxPoints: n });
+		if (r.error) return { points, failed: true };
+		for (const s of r.series) {
+			if (s.step !== "1h") continue;
+			points.set(s.name, s.points.filter((p) => p[1] !== null).map((p) => ({ at: p[0], value: p[1] as number })));
+		}
+	}
+	return { points, failed: false };
+}

@@ -46,9 +46,9 @@ import { hardwareSelftest } from "./hardware-selftest.ts";
 import { metricsSelftest } from "./metrics-selftest.ts";
 import { causesSelftest } from "./causes-selftest.ts";
 import { availabilitySelftest, availabilityWireSelftest } from "./availability-selftest.ts";
-import { capacitySelftest, capacityWireSelftest } from "./capacity-selftest.ts";
+import { capacityAmbitionsSelftest, capacitySelftest, capacityWireSelftest } from "./capacity-selftest.ts";
 import { openMetrics, type Metrics } from "./metrics.ts";
-import { bootCheck, capacityView, CapacityError, createCapacityCache, createSeen, createVmCollector, metricsView, MetricsQueryError } from "./metrics-wire.ts";
+import { bootCheck, capacityView, CapacityError, createCapacityCache, createSeen, createVmCollector, criticalLimits, metricsView, MetricsQueryError } from "./metrics-wire.ts";
 import { logInWindow, parseWindow, WindowError } from "./history-window.ts";
 import { openAvailability, type Availability } from "./availability.ts";
 import { arcGapsView, AvailabilityQueryError, availabilityView, collectorVm, createAvailabilityStep, outagesView, type InvRead, type RouteDeps, type VmSeen } from "./availability-wire.ts";
@@ -1739,7 +1739,10 @@ const capacityCache = createCapacityCache();
 /** GET /v1/capacity (metrics-wire.ts capacityView): read-only; the store is used through query() alone. 503 with METRICS_OFF=1. */
 async function capacityRoute(q: URLSearchParams) {
 	try {
-		return await capacityView(q, { metrics: metricsStore, off: metricsOff(), cache: capacityCache, vms: () => capacitySources.vms(), host: () => capacitySources.host(), srs: () => capacitySources.srs() });
+		// limits (Task 6a runway): the hardware monitor's iLO critical limits, read from its in-memory status (the same read
+		// as GET /v1/hardware); HARDWARE_OFF or no reading yet gives null and the thermal margin says why.
+		return await capacityView(q, { metrics: metricsStore, off: metricsOff(), cache: capacityCache, vms: () => capacitySources.vms(), host: () => capacitySources.host(), srs: () => capacitySources.srs(),
+			limits: () => criticalLimits(hardware?.status()) });
 	} catch (e) {
 		if (e instanceof CapacityError) throw new VerbError(e.status, e.message);
 		throw e;
@@ -2674,6 +2677,11 @@ async function selftest(): Promise<number> {
 		check("capacity route: the full answer through the real server (version 1, SR uuid and figures intact after scrubbing)",
 			full.status === 200 && fj?.version === 1 && fj.storage?.[0]?.uuid === SRU && fj.storage[0].used_pct === 40 && fj.vcpu?.cpu_p95 === 25 && fj.temperature?.inlet?.mean === 21.5,
 			`${full.status} ${full.text.slice(0, 200)}`);
+		// Task 6a: the unusual list and the runway block come through the server's scrubbing intact (uuid, date shape, reasons).
+		check("capacity route: unusual and runway through the real server (an empty list with one sample; SR uuid, VM slots and the thermal reason intact)",
+			Array.isArray(fj?.unusual) && fj.unusual.length === 0 && fj.runway?.storage?.[0]?.uuid === SRU && fj.runway.vm_slots?.n === 5 && fj.runway.vm_slots.bound === "ram"
+			&& fj.runway.thermal_margin?.margin_c === null && typeof fj.runway.thermal_margin.why === "string",
+			`${JSON.stringify(fj?.runway)} ${JSON.stringify(fj?.unusual)}`);
 		const W = "from=2026-12-11T09:00:00Z&to=2026-12-12T09:00:00Z";
 		const pAll = await get("/v1/plans"), pWin = await get(`/v1/plans?${W}`);
 		let pa: any, pwj: any; try { pa = JSON.parse(pAll.text); pwj = JSON.parse(pWin.text); } catch {}
@@ -3707,6 +3715,8 @@ async function selftest(): Promise<number> {
 		await capacitySelftest(check);
 		// Digest Task 2: the capacity route's body and the plans/log windows (capacity-selftest.ts; scratch store, fake XO).
 		await capacityWireSelftest(check);
+		// Digest Task 6a: what is unusual (anomaly.ts) and runway (capacity-selftest.ts; pure, then a scratch store, fake XO).
+		await capacityAmbitionsSelftest(check);
 		await autopilotSelftest(check);
 		// The plan store's own checks (plans-selftest.ts: key namespaces, containment at dispatch, input limits, passkey store).
 		await plansSelftest(check);

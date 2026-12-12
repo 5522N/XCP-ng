@@ -160,3 +160,86 @@ export function buildCapacity(input: CapacityInput, now: number): Capacity {
 	}));
 	return { version: 1, from: input.from, to: input.to, temperature, ram, vcpu, storage, watts: wattsSlot(input.watts) };
 }
+
+
+// ---------------------------------------------------------------------------------------------------
+// Runway (spec "Ambitions" 2, digest Task 6a): capacity turned into dates and plain answers. Pure, like the rest of this file.
+// ---------------------------------------------------------------------------------------------------
+
+/** Ruling A: at most 4 vCPUs per host thread when counting room for more VMs (a plan default, not a spec value). */
+export const VCPU_RATIO_CAP = 4;
+
+/** Median (mean of the middle two for an even count), or null for an empty list. */
+function med(xs: number[]): number | null {
+	const s = xs.filter((x) => Number.isFinite(x)).sort((a, b) => a - b), n = s.length;
+	if (!n) return null;
+	return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+}
+
+/** Local calendar date (the broker's TZ) of an epoch ms as YYYY-MM-DD: "full around <date>" is read by a person here. */
+function localDate(ms: number): string {
+	const d = new Date(ms);
+	return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/**
+ * "Storage <SR> full around <date> at this week's rate": Task 1's forecast days counted from the window's end. No forecast
+ * (not enough history, shrinking or flat) gives full_on null and the forecast's own note as why.
+ */
+export function storageRunway(storage: Capacity["storage"], to: number): { uuid: string; name: string; full_on: string | null; why?: string }[] {
+	return (storage ?? []).map((s) => {
+		const days = s.forecast?.days_to_full;
+		if (days === null || days === undefined || !Number.isFinite(days)) return { uuid: s.uuid, name: s.name, full_on: null, why: s.forecast?.note ?? "no forecast" };
+		return { uuid: s.uuid, name: s.name, full_on: localDate(to + days * DAY) };
+	});
+}
+
+export type VmSlots = { n: number | null; size_gib: number | null; vcpus: number | null; bound: "ram" | "vcpu" | null; why?: string };
+
+/**
+ * "Room for <n> more VMs of the median size": the median RUNNING non-sandbox VM's RAM and vCPUs (the caller's list), counted
+ * against RAM headroom (Ruling G: host total minus the host's own used figure) and against vCPU room under the 4:1 cap
+ * (4 x threads minus the vCPUs already given). The tighter one wins (a tie is called RAM-bound). Never negative: a host
+ * already past the cap has room for 0.
+ */
+export function vmSlots(ram: RamHeadroom, vcpu: Capacity["vcpu"], vms: { vcpus: number; memory_gib: number }[] | null): VmSlots {
+	const none = (why: string): VmSlots => ({ n: null, size_gib: null, vcpus: null, bound: null, why });
+	if ("why" in ram || !vms || !(vcpu.host_threads && vcpu.host_threads > 0) || vcpu.vm_vcpus === null) return none("XO unreadable: no RAM or vCPU figures");
+	const size = med(vms.map((v) => v.memory_gib).filter((x) => x > 0)), cpus = med(vms.map((v) => v.vcpus).filter((x) => x > 0));
+	if (size === null || cpus === null) return none("no running VMs to take a median size from");
+	const byRam = Math.max(0, Math.floor(ram.headroom_gib / size));
+	const byCpu = Math.max(0, Math.floor((VCPU_RATIO_CAP * vcpu.host_threads - vcpu.vm_vcpus) / cpus));
+	return { n: Math.min(byRam, byCpu), size_gib: r1(size), vcpus: r1(cpus), bound: byCpu < byRam ? "vcpu" : "ram" };
+}
+
+export type ThermalMargin = { sensor: string | null; critical_c?: number; p95_c?: number; margin_c: number | null; change_4w: number | null; why?: string; note?: "no earlier data" };
+
+/** Nearest-rank 95th percentile (as hostCpuP95), or null for no values. */
+function p95(xs: number[] | undefined): number | null {
+	const v = (xs ?? []).filter((x) => Number.isFinite(x)).sort((a, b) => a - b);
+	return v.length ? v[Math.max(0, Math.ceil(0.95 * v.length) - 1)] : null;
+}
+
+/**
+ * Thermal margin: for every sensor series with a critical limit (Ruling B: from the hardware monitor's iLO thresholds; a
+ * sensor without one is skipped), critical minus the 95th percentile of its readings in the window; the smallest wins.
+ * change_4w is that sensor's margin now minus its margin over the previous 4 weeks (negative = less headroom than before),
+ * null with "no earlier data" when there is none. The caller passes both periods from the SAME tier (hourly means), so the
+ * change is not an artefact of comparing raw peaks with means. No limits, or no readings, gives margin null with why.
+ */
+export function thermalMargin(cur: Record<string, number[]>, prev: Record<string, number[]>, limits: Record<string, number> | null): ThermalMargin {
+	const none = (why: string): ThermalMargin => ({ sensor: null, margin_c: null, change_4w: null, why });
+	const lim = Object.entries(limits ?? {}).filter(([, c]) => Number.isFinite(c) && c > 0);
+	if (!lim.length) return none("no critical limits from the hardware monitor (no iLO reading yet, or the monitor is off)");
+	let best: { sensor: string; critical: number; p: number; margin: number } | null = null;
+	for (const [sensor, critical] of lim) {
+		const p = p95(cur[sensor]);
+		if (p === null) continue;
+		if (!best || critical - p < best.margin) best = { sensor, critical, p, margin: critical - p };
+	}
+	if (!best) return none("no hourly readings in the window for a sensor with a critical limit");
+	const pp = p95(prev[best.sensor]);
+	const out: ThermalMargin = { sensor: best.sensor, critical_c: best.critical, p95_c: r1(best.p), margin_c: r1(best.margin), change_4w: pp === null ? null : r1(best.margin - (best.critical - pp)) };
+	if (pp === null) out.note = "no earlier data";
+	return out;
+}

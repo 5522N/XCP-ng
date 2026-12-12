@@ -1,0 +1,118 @@
+// anomaly.ts: "what is unusual" for the daily/weekly digest (spec "Ambitions" 1, roadmap 2.4/2.8). Pure maths: no I/O, no
+// clock, no import from broker.ts (importing that starts a live broker). The caller (metrics-wire.ts capacityView) reads the
+// hourly tier of metrics.db and hands plain hourly points in.
+//
+// Method: each series is compared hour by hour with ITS OWN baseline at the SAME HOUR OF DAY over the 30 days before the
+// judged window (a backup at 02:00 every night is normal at 02:00, not at 14:00). The baseline is robust: median and MAD
+// (median absolute deviation), so a few earlier incidents inside the 30 days do not widen "normal" the way a standard
+// deviation would.
+//   z = (value - median) / max(MAD, floor)
+// z is in plain MAD units, NOT scaled by 1.4826 to a standard deviation: the spec's test case "+4 MAD for 3 hours is listed"
+// at the threshold |z| >= 3 only holds that way. So |z| >= 3 is about 2 standard deviations for normal noise; requiring 2
+// consecutive hours keeps single noisy hours out.
+// Limits worth knowing:
+//  - The floor (scaleFloor) stops a series whose MAD is 0 or tiny (integer iLO temperatures, an idle disk at night) from
+//    dividing by zero or listing a trivial wobble as z = 1000. The floors are judgement calls, named below.
+//  - A same-hour baseline needs at least MIN_BASELINE samples (a week); until then the series is not scored at all, so the
+//    first week after deploy says "not enough history" rather than "nothing unusual".
+//  - "Consecutive" means adjacent hour INDICES with the same direction: a missing hour breaks a run.
+//  - One entry per series (its strongest run), the top TOP of all series by |z|.
+import type { Series } from "./capacity.ts";
+
+const H = 3600e3;
+const DAY = 86400e3;
+export const BASELINE_DAYS = 30;
+export const Z_MIN = 3;
+export const RUN_MIN = 2;
+export const MIN_BASELINE = 7;
+export const TOP = 3;
+
+export type Unusual = { series: string; label: string; z: number; since: number; direction: "up" | "down"; hours: number };
+export type UnusualInput = {
+	/** hourly points (one per hour, at the hour's start as metrics.ts returns the hourly tier); label is the broker's, never guest text */
+	series: { name: string; label: string; points: Series }[];
+	/** the judged window: hours [ceil(from/H), floor(to/H)); the baseline is the BASELINE_DAYS before `from` */
+	from: number; to: number;
+	/** hour of day of an epoch ms; default local time (the broker's TZ), so "same hour" follows the owner's day */
+	hourOf?: (at: number) => number;
+};
+
+/**
+ * The smallest MAD a series is judged with, in its own unit. Judgement calls (recorded in the Task 6a report):
+ * temperatures 1 C (the iLO reads whole degrees), CPU 2 percentage points, memory 64 MiB, disk and network 512 KiB/s
+ * (so z >= 3 needs a sustained 1.5 MiB/s above the usual at that hour). Anything else 1 unit.
+ */
+export function scaleFloor(name: string): number {
+	if (name.startsWith("hw.")) return 1;
+	if (name.endsWith(".cpu")) return 2;
+	if (name.endsWith(".mem_used_mib")) return 64;
+	if (name.endsWith("_bps")) return 512 * 1024;
+	return 1;
+}
+
+/** Median of a non-empty list (mean of the middle two for an even count). */
+function median(xs: number[]): number {
+	const s = [...xs].sort((a, b) => a - b), n = s.length;
+	return n % 2 ? s[(n - 1) / 2] : (s[n / 2 - 1] + s[n / 2]) / 2;
+}
+
+/** The strongest run of one series in the window, or null; `scored` says whether any hour had a usable baseline. */
+function scan(name: string, label: string, points: Series, hStart: number, hEnd: number, hourOf: (at: number) => number): { best: Unusual | null; scored: boolean } {
+	const floor = scaleFloor(name);
+	const baseFrom = hStart * H - BASELINE_DAYS * DAY;
+	// Same-hour baselines: hour of day -> values in the 30 days before the window (the judged hours are never in it).
+	const byHour = new Map<number, number[]>();
+	const judged = new Map<number, number>(); // hour index -> value
+	for (const p of points) {
+		if (!p || !Number.isFinite(p.at) || !Number.isFinite(p.value)) continue;
+		if (p.at >= baseFrom && p.at < hStart * H) {
+			const k = hourOf(p.at), a = byHour.get(k) ?? [];
+			a.push(p.value); byHour.set(k, a);
+		} else if (p.at >= hStart * H && p.at < hEnd * H) judged.set(Math.floor(p.at / H), p.value);
+	}
+	const stats = new Map<number, { med: number; scale: number }>();
+	for (const [k, vs] of byHour) {
+		if (vs.length < MIN_BASELINE) continue;
+		const med = median(vs);
+		stats.set(k, { med, scale: Math.max(median(vs.map((v) => Math.abs(v - med))), floor) });
+	}
+	let scored = false, best: Unusual | null = null;
+	let cur: { start: number; last: number; dir: 1 | -1; peak: number } | null = null;
+	const close = () => {
+		if (cur && cur.last - cur.start + 1 >= RUN_MIN && (!best || Math.abs(cur.peak) > Math.abs(best.z)))
+			best = { series: name, label, z: Math.round(cur.peak * 10) / 10, since: cur.start * H, direction: cur.dir > 0 ? "up" : "down", hours: cur.last - cur.start + 1 };
+		cur = null;
+	};
+	for (let h = hStart; h < hEnd; h++) {
+		const v = judged.get(h), st = stats.get(hourOf(h * H));
+		if (v === undefined || !st) { close(); continue; }
+		scored = true;
+		const z = (v - st.med) / st.scale; // scale >= floor > 0: never a division by zero
+		const dir: 1 | -1 = z > 0 ? 1 : -1;
+		if (Math.abs(z) < Z_MIN) { close(); continue; }
+		if (cur && cur.dir === dir && cur.last === h - 1) { cur.last = h; if (Math.abs(z) > Math.abs(cur.peak)) cur.peak = z; }
+		else { close(); cur = { start: h, last: h, dir, peak: z }; }
+	}
+	close();
+	return { best, scored };
+}
+
+/**
+ * The top TOP departures from normal in the window, strongest first. `scored` counts the series that had a usable
+ * baseline for at least one judged hour: 0 means "not enough history", not "nothing unusual".
+ */
+export function unusual(input: UnusualInput): { list: Unusual[]; scored: number } {
+	const hourOf = input.hourOf ?? ((at: number) => new Date(at).getHours());
+	const hStart = Math.ceil(input.from / H), hEnd = Math.floor(input.to / H);
+	if (!(hEnd > hStart)) return { list: [], scored: 0 };
+	const found: Unusual[] = [];
+	let scored = 0;
+	for (const s of input.series ?? []) {
+		const r = scan(s.name, s.label, s.points ?? [], hStart, hEnd, hourOf);
+		if (r.scored) scored++;
+		if (r.best) found.push(r.best);
+	}
+	// Ties: the later start first (the fresher departure is the one to read about).
+	found.sort((a, b) => Math.abs(b.z) - Math.abs(a.z) || b.since - a.since);
+	return { list: found.slice(0, TOP), scored };
+}
