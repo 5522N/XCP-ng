@@ -21,6 +21,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { scrubAll, scrubJson } from "./scrub.ts";
 import { withholdTriageContext } from "./triage-prompt.ts";
 import { askRefusal } from "./archive.ts";
+import { REPORT_ID_RE, reportsMcpView, type ReportsSnapshot } from "./reports-view.ts";
 
 type Deps = {
 	ask: (conv: string, text: string, waitS: number, requestId?: string) => Promise<any>;
@@ -36,6 +37,9 @@ type Deps = {
 	/** Phase 11: the broker's sandboxes view (GET /v1/sandboxes) and a sandbox plan for one owner (POST /v1/plans). */
 	sandboxes?: () => Promise<any>;
 	sandboxPlan?: (owner: string, verb: string, args: Record<string, unknown>) => Promise<any>;
+	/** Incident reports (roadmap 2.3, Task 6): the wiring's mode and state, or undefined while reports are not wired in
+	 *  (then agent_reports answers an empty list in mode off). Optional so older wiring and tests still work. */
+	reports?: () => ReportsSnapshot;
 	log: (m: string) => void;
 };
 
@@ -61,6 +65,9 @@ const TOOLS = [
 		inputSchema: { type: "object", properties: { vm: { type: "string", minLength: 1, maxLength: 200, description: "the VM's name" }, n: { type: "integer", minimum: 1, maximum: 200, description: "how many actions (default 30)" } }, required: ["vm"] } },
 	{ name: "agent_availability", description: "VM availability over the last 7 or 30 days from the broker's outage history: per VM the percentage up, minutes down split into planned, unplanned and unexplained, minutes not watched, the open outage and the last closed one (class, cause kind and reference, no free text). Read only. If the history is unavailable the reply says so.",
 		inputSchema: { type: "object", properties: { vm: { type: "string", minLength: 1, maxLength: 200, description: "the VM's name (omit for every VM)" }, days: { type: "integer", enum: [7, 30], description: "7 (default) or 30" } } } },
+	// Incident reports (roadmap 2.3, Task 6; reports-view.ts reportsMcpView): read only. Guest-derived text as lengths only.
+	{ name: "agent_reports", description: "Incident reports (one per episode of alerts, written by the agent itself): without an id, the list (newest first, open ones first: kind, status, scope, opened, closed, minutes, alert count, guests down, a one-sentence spoken summary, known pattern); with an id, one report: the facts built in code (plans with id, verb and status; autopilot, guard and hardware actions and iLO lines with their times and text LENGTHS only; temperature min and max; VM outages and guests down with minutes), the episode memory, the next step with its track record, and the cause: at most three model lines, labelled probably, fact-checked against the facts (dropped lines counted, never shown). Alert texts are given as lengths only. Read only.",
+		inputSchema: { type: "object", properties: { id: { type: "string", pattern: "^rep-[a-z0-9]{1,14}-[0-9]{1,4}$", description: "a report id from the list (omit for the list)" } } } },
 	// Phase 11 (PHASE11.md): sandboxes for harnesses. The conversation name is the OWNER (default claude-code), as in the
 	// agent: a harness sees and changes only its own owner's sandboxes. There is deliberately no exec tool here: output from
 	// inside a sandbox stays out of MCP replies (AGENTS.md rule 4); a harness runs commands through `sbx exec` (its shell).
@@ -206,6 +213,11 @@ export function createMcp(d: Deps) {
 				const days = a?.days === undefined ? 7 : int(a.days, 7, 7, 30);
 				if (days !== 7 && days !== 30) throw new RpcError(-32602, "days: 7 or 30");
 				return availabilityView(await d.availability(vm, days));
+			}
+			case "agent_reports": {
+				const id = a?.id === undefined ? undefined : String(a.id);
+				if (id !== undefined && !REPORT_ID_RE.test(id)) throw new RpcError(-32602, "id: a report id such as rep-abc123-0 (from agent_reports)");
+				return reportsMcpView(d.reports?.(), id);
 			}
 			case "agent_entries": { const cn = convName(a?.conversation); return entriesView(await d.entries(cn, int(a?.after, 0, 0, 1e15), int(a?.limit, 50, 1, 200)), cn); }
 			case "sandbox_list": {

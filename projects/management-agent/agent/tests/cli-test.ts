@@ -15,7 +15,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { block, formatActivity, formatApprovals, formatArcGaps, formatAvailability, formatConversations, formatEntries, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+import { block, formatActivity, formatApprovals, formatArcGaps, formatAvailability, formatConversations, formatEntries, formatReport, formatReports, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+// Incident reports Task 6: the console views feed `cli.ts reports [ID]` (the same /api/view routes).
+import { fixtureState, GUEST_MARKERS, REPORT_A, REPORT_B } from "./reports-view-fixture.ts";
+import { REPORT_ID_RE, reportDetailView, reportsListView } from "../src/reports-view.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -342,6 +345,27 @@ try {
 	check("e2e arc-gaps: without --csv asks format=json and prints a line per row", gj.code === 0 && gj.stderr.includes("/api/view/arc-gaps?format=json") && gj.stdout.trim().split("\n").length === 1, JSON.stringify(gj));
 	const gc = run(["arc-gaps", "--csv"], { status: 200, body: JSON.stringify({ error: "availability unavailable" }) });
 	check("e2e arc-gaps --csv: an unavailable store is one line on stderr, exit 1, no CSV", gc.code === 1 && errLines(gc.stderr).length === 1 && gc.stdout === "", JSON.stringify(gc));
+	// Incident reports Task 6: `reports` prints the list, `reports ID` one report (facts, then "cause (probably)"); guest
+	// text (alert texts, action and iLO lines, outage causes, dropped cause lines) only as lengths.
+	{
+		const snap = { mode: "observe" as const, state: fixtureState() };
+		const listJ = reportsListView(snap), oneJ = reportDetailView(snap, REPORT_A.id)!;
+		const lt = formatReports(listJ).join("\n"), ot = formatReport(oneJ).join("\n");
+		check("reports: one line per report after the mode line, open first, with kind, scope, opened, alerts and guests down",
+			formatReports(listJ).length === 4 && /observe/.test(formatReports(listJ)[0]) && formatReports(listJ)[1].startsWith(REPORT_B.id) && /2026\.12\.11 19:18/.test(lt) && /guests down 1/.test(lt) && /guests down unknown/.test(lt) && /known pattern/.test(lt), lt);
+		check("reports ID: facts first, then the cause labelled 'cause (probably)', dropped lines counted",
+			ot.indexOf("facts") >= 0 && ot.indexOf("facts") < ot.indexOf("cause (probably)") && ot.includes(REPORT_A.cause![0]) && /1 cause line dropped: named a VM outside this incident/.test(ot) && /p-abcdefghij vm_start done/.test(ot) && /lab-a down 9 min/.test(ot), ot);
+		check("reports ID: memory and next step are printed", /seen before 2 times/.test(ot) && /next step: a clean reboot worked 3 of 3 times/.test(ot), ot);
+		check("reports / reports ID: no guest text beyond lengths, no control character", !GUEST_MARKERS.some((m) => lt.includes(m) || ot.includes(m)) && /\(\d+ chars\)/.test(ot) && controlsIn(lt + ot) === 0, ot);
+		check("reports: the CLI's report id pattern is the agent's (reports-view.ts REPORT_ID_RE)", readFileSync(CLI, "utf8").includes(`const REPORT_ID_RE = ${REPORT_ID_RE.toString()};`));
+		check("reports: an empty list says so", formatReports({ mode: "off", reports: [] }).join("|") === "reports: mode off, no reports");
+		const rl = run(["reports"], { status: 200, body: JSON.stringify(listJ) });
+		check("e2e reports: asks /api/view/reports and prints the list", rl.code === 0 && rl.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/view/reports") && rl.stdout.trim().split("\n").length === 4, JSON.stringify(rl));
+		const ro = run(["reports", REPORT_A.id], { status: 200, body: JSON.stringify(oneJ) });
+		check("e2e reports ID: asks /api/view/report/<id> and prints no guest text", ro.code === 0 && ro.stderr.includes(`/api/view/report/${REPORT_A.id}`) && !GUEST_MARKERS.some((m) => ro.stdout.includes(m)) && controlsIn(ro.stdout.replace(/\n/g, "")) === 0, JSON.stringify(ro));
+		const rb = run(["reports", "../x"]);
+		check("e2e reports: a malformed id is a usage error (exit 2, no request)", rb.code === 2 && !rb.stderr.includes("STUB fetch"), JSON.stringify(rb));
+	}
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nall checks passed");

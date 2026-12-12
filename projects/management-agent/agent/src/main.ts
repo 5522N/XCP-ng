@@ -433,7 +433,12 @@ const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) =>
 const NAME = "([a-z0-9][a-z0-9-]{0,40})";
 // Duty tasks are owned by the "watch" conversation (created once, by name) and created once each.
 await Duties.ensure(harness, (await conversationByName("watch", true))!.id, context);
-const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow() });
+// Incident reports (roadmap 2.3, Task 6): the console, the CLI and MCP read the reports through this getter. Task 5 (the
+// wiring) replaces its body with { mode: <AGENT_REPORTS>, state: <the reports state, e.g. loadReports("/data/reports.json")> }
+// and stores report.facts, report.insight { memory, next, spoken, dropped } and report.cause as reports-view.ts documents.
+// Until then it returns undefined, and the surfaces show an empty list in mode off.
+function reportsNow(): import("./reports-view.ts").ReportsSnapshot { return undefined; }
+const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow() });
 
 // ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
 async function entriesOf(name: string, after: number, limit: number) {
@@ -468,6 +473,7 @@ function incidentsNow() {
 }
 const mcp = createMcp({
 	log,
+	reports: () => reportsNow(),
 	ask: async (name, text, waitS, requestId) => {
 		// Phase 10: a conversation holding a delegated window takes input only from the owner, in the console.
 		const w = await openWindowFor({ url: BROKER_URL, token: BROKER_TOKEN }, name);

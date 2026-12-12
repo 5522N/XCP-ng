@@ -13,6 +13,8 @@
 //               backups, patch-status, log, lock; phase 9: inventory, guard, autopilot, sandboxes, and per VM with
 //               ?name=: vm, vm-inventory, vm-stats, vm-activity), scrubbed again on the way out. vm-activity adds the
 //               agent's own Watch-feed items that name the VM (mergeActivity below).
+//   Reports     (roadmap 2.3) GET /api/view/reports and /api/view/report/<id>: the incident reports from the agent's own
+//               state (reports-view.ts), not proxied to the broker.
 //   Inventory   (phase 9) POST /api/inventory/refresh {"vm"?} asks the broker for a fresh inventory collection
 //               (read-only on the guests, so no plan or approval); its 409 (one running) and 429 (too soon) pass through.
 //   Stream      GET /api/conversations/<name>/stream?after=<entryId> is a Server-Sent Events stream fed by
@@ -36,6 +38,7 @@ import { scrubJson } from "./scrub.ts";
 import { Approval, DECISION_KEY, taskIdOfKey } from "./writes.ts";
 import { Feed } from "./duties.ts";
 import { Ledger, ledgerList, recurringSection, setLedgerState } from "./ledger.ts";
+import { REPORT_ID_RE, reportDetailView, reportsListView, type ReportsSnapshot } from "./reports-view.ts";
 
 const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
 const SESSION_DAYS = 30;
@@ -184,6 +187,9 @@ type Deps = {
 	/** Task 4b: the Incidents block for /api/watch (incidents-wire.ts incidentsView: counts, duties, VM names from scope;
 	 *  never alert text). Optional so tests can build the UI without it. */
 	incidents?: () => unknown;
+	/** Incident reports (roadmap 2.3, Task 6): the wiring's mode and state, or undefined while reports are not wired in
+	 *  (the list is then empty in mode off). Optional so tests and older wiring can build the UI without it. */
+	reports?: () => ReportsSnapshot;
 };
 
 export function createUi(d: Deps) {
@@ -462,6 +468,16 @@ export function createUi(d: Deps) {
 				d.log(`ui: plan ${m[1]} stop requested ${viaBearer ? "from the CLI" : "in the console"}`);
 				json(res, 200, r);
 			} catch (e: any) { json(res, [404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
+			return true;
+		}
+		// ---- incident reports (roadmap 2.3, Task 6; reports-view.ts): the agent's own state, read fresh (never cached, never
+		// the broker). Before the generic view route, which would refuse "reports" as no such broker view.
+		if (req.method === "GET" && p === "/api/view/reports") { json(res, 200, reportsListView(d.reports?.())); return true; }
+		if (req.method === "GET" && (m = p.match(/^\/api\/view\/report\/([^/]{1,64})$/))) {
+			if (!REPORT_ID_RE.test(m[1])) { json(res, 400, { error: "bad report id" }); return true; }
+			const r = reportDetailView(d.reports?.(), m[1]);
+			if (!r) { json(res, 404, { error: `no report ${m[1]}` }); return true; }
+			json(res, 200, r);
 			return true;
 		}
 		if (req.method === "GET" && (m = p.match(/^\/api\/view\/([a-z-]+)$/))) {
