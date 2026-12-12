@@ -97,14 +97,15 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	check("serious-own: the serious report opens with opened, log-open and triage", ["opened", "log-open", "triage"].every((k) => r.actions.some((a) => a.kind === k && a.id === ser.id)));
 	// a serious event NOT pushed by the broker (a failed plan) pushes at once
 	const plan: SeriousEvent = deepFreeze({ kind: "plan-failed", key: "plan-failed:p-abc0000001", at: T0 + 3 * MIN, scope: ["lab-a"], pushedByBroker: false });
-	const r2 = step(r.state, { serious: [plan], status }, T0 + 3 * MIN);
+	// (from the state before the hardware critical: with that host-wide serious report open, the plan would join it)
+	const r2 = step(s, { serious: [plan], status }, T0 + 3 * MIN);
 	const pr = r2.state.reports.find((x) => x.serious?.key === plan.key)!;
 	check("serious-own: a serious event not pushed by the broker pushes at once", !!pr && r2.actions.some((a) => a.kind === "push-open" && a.id === pr.id) && pr.pushed.open === T0 + 3 * MIN);
 	// re-presented serious event: no second report
 	const r3 = step(r2.state, { serious: [plan], status }, T0 + 4 * MIN);
 	check("serious-own: the same serious event again opens nothing", r3.state.reports.length === r2.state.reports.length && !kinds(r3.actions, "opened").length);
 	// a serious event never joins a standard report, even of the same scope
-	check("serious-own: the failed plan on lab-a did not join the lab-a standard report", !std.items.some((i) => i.duty === "plan") && pr.id !== std.id);
+	check("serious-own: the failed plan on lab-a did not join the lab-a standard report", pr.id !== std.id && pr.kind === "serious" && r2.state.reports.find((x) => x.kind === "standard")!.links.includes(pr.id));
 }
 
 // ---- isSerious: fixed wordings by duty only; never by free text.
@@ -126,6 +127,44 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	const k1 = isSerious(item(T0, "guard", "lab-a is CONTAINED (paused by an emergency stop); only the owner releases it", "lab-a"));
 	const k2 = isSerious(item(T0 + 60 * MIN, "guard", "lab-a is CONTAINED (paused by an emergency stop); only the owner releases it", "lab-a"));
 	check("isSerious: a second containment later is a distinct event (key carries the time)", !!k1 && !!k2 && k1.key !== k2.key);
+}
+
+// ---- controller ruling: one episode, one serious report (serious events join an open serious report they overlap)
+{
+	const status = bad("hardware", "guard");
+	// overheat: two critical sensors and the A1 they trigger, within 3 minutes
+	let s = step(emptyReports(), { items: [item(T0, "hardware", "hardware critical temp:cpu1: CPU 1 at 96 C")], status }, T0).state;
+	s = step(s, { items: [item(T0 + MIN, "hardware", "hardware critical temp:cpu2: CPU 2 at 97 C")], status }, T0 + MIN).state;
+	const a1: SeriousEvent = deepFreeze({ kind: "a1", key: `a1:${iso(T0 + 3 * MIN)}`, at: T0 + 3 * MIN, scope: "host", pushedByBroker: true });
+	const ov = step(s, { serious: [a1], status }, T0 + 3 * MIN);
+	const rep = ov.state.reports[0];
+	check("ruling: an overheat (two hw-critical sensors + A1 within 3 min) gives exactly one serious report", ov.state.reports.length === 1 && rep.kind === "serious"
+		&& rep.serious?.kind === "hw-critical" && rep.seriousAll?.length === 3 && rep.items.length === 2, JSON.stringify(ov.state.reports.map((r) => [r.kind, r.seriousAll?.map((e) => e.kind)])));
+	check("ruling: the joining A1 emits no opened, push-open or triage", !ov.actions.some((a) => ["opened", "push-open", "triage", "log-open"].includes(a.kind)) && kinds(ov.actions, "joined").length === 1);
+	// it closes only when every standing serious condition is gone (A1 still in the broker read: open)
+	const still = step(ov.state, { serious: [a1], status: good("hardware", "guard") }, T0 + 20 * MIN);
+	check("ruling: the merged report stays open while the A1 still stands", still.state.reports[0].status === "open");
+	const cl = step(ov.state, { serious: [], status: good("hardware", "guard") }, T0 + 20 * MIN);
+	check("ruling: ... and closes, with one push-close, once every condition has cleared", cl.state.reports[0].status === "closed" && kinds(cl.actions, "push-close").length === 1);
+	// host hang: host-silent, then A2
+	const hs: SeriousEvent = deepFreeze({ kind: "host-silent", key: `host-silent:${iso(T0)}`, at: T0, scope: "host", pushedByBroker: true });
+	const a2: SeriousEvent = deepFreeze({ kind: "a2", key: `a2:${iso(T0 + 5 * MIN)}`, at: T0 + 5 * MIN, scope: "host", pushedByBroker: true });
+	let h = step(emptyReports(), { serious: [hs] }, T0).state;
+	h = step(h, { serious: [hs, a2] }, T0 + 5 * MIN).state;
+	check("ruling: a host hang (host-silent + A2) gives one serious report", h.reports.length === 1 && h.reports[0].seriousAll?.map((e) => e.kind).join() === "host-silent,a2");
+	const h2 = step(h, { serious: [a2] }, T0 + 30 * MIN);
+	check("ruling: the hang report stays open while the A2 stands (host-silent gone)", h2.state.reports[0].status === "open");
+	// a containment of lab-a joins an open host-wide serious report; 20 min after its last item it opens a new one
+	const cont = (t: number) => item(t, "guard", "lab-a is CONTAINED (paused by an emergency stop); only the owner releases it", "lab-a");
+	const j = step(h, { serious: [hs, a2], items: [cont(T0 + 6 * MIN)], status }, T0 + 6 * MIN);
+	check("ruling: a containment of lab-a while a host-wide serious report is open joins it", j.state.reports.length === 1 && j.state.reports[0].seriousAll?.length === 3
+		&& j.state.reports[0].items.length === 1);
+	const n = step(h, { serious: [hs, a2], items: [cont(T0 + 25 * MIN)], status }, T0 + 25 * MIN);
+	check("ruling: a containment of lab-a 20 min after the last item opens a new serious report", n.state.reports.length === 2 && n.state.reports[1].kind === "serious"
+		&& n.state.reports[1].serious?.kind === "containment");
+	// a serious event still never joins a standard report
+	const st = step(step(emptyReports(), { items: [item(T0, "logs", "x")], status: bad("logs") }, T0).state, { serious: [a1] }, T0 + MIN);
+	check("ruling: a serious event never joins a standard report (own report, linked)", st.state.reports.length === 2 && st.state.reports[1].kind === "serious" && st.state.reports[0].links.includes(st.state.reports[1].id));
 }
 
 // ---- lesser-joins-serious
@@ -414,7 +453,7 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 
 // ---- ids: unique and in a tight character set, also for two reports opened in one step
 {
-	const r = step(emptyReports(), { serious: [deepFreeze({ kind: "a1", key: "a1:x", at: T0, scope: "host", pushedByBroker: true }), deepFreeze({ kind: "a2", key: "a2:x", at: T0, scope: "host", pushedByBroker: true })] as SeriousEvent[] }, T0);
+	const r = step(emptyReports(), { serious: [deepFreeze({ kind: "plan-failed", key: "plan-failed:p-a", at: T0, scope: ["lab-a"], pushedByBroker: false }), deepFreeze({ kind: "plan-failed", key: "plan-failed:p-b", at: T0, scope: ["lab-b"], pushedByBroker: false })] as SeriousEvent[] }, T0);
 	const ids = r.state.reports.map((x) => x.id);
 	check("ids: two reports opened in one step get distinct ids of the form rep-<base36>-<n>", ids.length === 2 && ids[0] !== ids[1] && ids.every((i) => /^rep-[a-z0-9]{1,12}-[0-9]{1,4}$/.test(i)), ids.join());
 }

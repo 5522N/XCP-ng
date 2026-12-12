@@ -19,7 +19,11 @@
 //     window that ended under RECOVERY_WINDOW_MS ago, when the alert's scope is inside the window's; the newest open SERIOUS
 //     report whose scope overlaps (host-wide takes everything); the newest open STANDARD report (any scope: one episode, one
 //     report; its scope widens); else it opens a standard report. Each only within EPISODE_GAP_MS of that report's last alert.
-//   - A serious event never joins a standard report: it opens its own, linked both ways to the open reports it overlaps.
+//   - A serious event never joins a standard report: it opens its own serious report, linked both ways to the open standard
+//     reports it overlaps. It JOINS an open serious report whose scope overlaps (host-wide overlaps everything) and whose last
+//     alert or event is within EPISODE_GAP_MS, whatever the kinds (controller ruling: an hw-critical and the A1 it triggers,
+//     or host-silent and the A2 that follows, are one episode, one report). `serious` stays the FIRST event; every event,
+//     the first included, is in `seriousAll`, and the report closes only when every standing one has cleared.
 //   - Close (standard and serious): nothing new for CLEAR_MS, every alert in it clear (its duty reports ok, or the ledger
 //     marked its fingerprint fixed after the report opened), and a standing broker condition (A1, A2, host silent) gone.
 //     This is deliberately NOT incidents.ts stillWrong, which treats every alert without a fingerprint as still wrong: the
@@ -66,7 +70,7 @@ export const RECOVERY_WINDOW_MS = 10 * 60e3;
 /** Hashes of dropped items kept per report (the Watch feed holds at most 300 items, so a re-presented item is caught). */
 const OVERFLOW_KEYS_MAX = 300;
 /** Links and fingerprints kept per report. */
-const LINKS_MAX = 20, FPS_MAX = 200;
+const LINKS_MAX = 20, FPS_MAX = 200, SERIOUS_MAX = 50;
 /** Field caps for a stored item (the feed already cleans text; these only bound memory). */
 const TEXT_MAX = 500, DUTY_MAX = 40, SCOPE_MAX = 80, FP_MAX = 80;
 /** Duties whose alerts the broker pushes by itself. A copy of duties.ts PUSHES_ITSELF (importing duties.ts at run time
@@ -82,9 +86,10 @@ export type ReportItem = { at: string; duty: string; level: "alert" | "recovered
 export type SeriousEvent = { kind: "a1" | "a2" | "containment" | "plan-failed" | "host-silent" | "hw-critical" | "breaker"; key: string; at: number; scope: "host" | string[]; pushedByBroker: boolean };
 /** One report. opened, lastItem (the last ALERT that joined), closed: epoch ms of steps. pushed/logged/triage: what the
  *  engine has decided (stamped when the action is emitted). facts, insight, cause: written by later tasks, kept as they are.
- *  overflowKeys (an addition to the plan's interface): hashes of the items counted in `dropped`, newest last, bounded. */
+ *  overflowKeys (an addition to the plan's interface): hashes of the items counted in `dropped`, newest last, bounded.
+ *  seriousAll (an addition, controller ruling): every serious event of the report in order, the first included (bounded). */
 export type Report = { id: string; kind: ReportKind; status: ReportStatus; scope: "host" | string[]; opened: number; lastItem: number; closed: number | null; items: ReportItem[]; dropped: number;
-	links: string[]; serious?: SeriousEvent; windowId?: string; pushed: { open?: number; close?: number; stillOpen?: number }; logged: { open?: number; close?: number };
+	links: string[]; serious?: SeriousEvent; seriousAll?: SeriousEvent[]; windowId?: string; pushed: { open?: number; close?: number; stillOpen?: number }; logged: { open?: number; close?: number };
 	triage: { runs: number; fpsAtLast: string[] }; facts?: unknown; insight?: unknown; cause?: string[]; overflowKeys?: string[] };
 export type ReportsState = { version: 1; reports: Report[] };
 /** notify-mac-close (ruling D): the close of a report whose open never reached the phone, or of a short standard one. */
@@ -256,9 +261,19 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 	// 2. Serious events: each opens its own report once (by key, closed ones too).
 	for (const { ev, item } of serious) {
 		if (!ev || typeof ev.key !== "string") continue;
-		const have = reports.find((r) => r.serious?.key === ev.key);
+		const have = reports.find((r) => r.serious?.key === ev.key || (r.seriousAll ?? []).some((e) => e.key === ev.key));
 		if (have) { if (item && !isSeen(item) && live(have)) add(have, item); continue; }
-		const r = open("serious", ev.scope, { serious: structuredClone(ev) });
+		// One episode, one report: a new serious event joins the newest open serious report it overlaps within the gap.
+		const join = newest((r) => r.kind === "serious" && live(r) && withinGap(r) && overlaps(r.scope, ev.scope));
+		if (join) {
+			join.seriousAll = [...(join.seriousAll ?? (join.serious ? [join.serious] : [])), structuredClone(ev)].slice(-SERIOUS_MAX);
+			join.scope = join.scope === "host" || ev.scope === "host" ? "host" : [...new Set([...join.scope, ...ev.scope])];
+			join.lastItem = now; if (!openedNow.has(join.id)) joinedNow.add(join.id);
+			if (item && !isSeen(item)) add(join, item);
+			for (const o of reports) if (o.kind === "standard" && live(o) && overlaps(o.scope, join.scope)) link(o, join);
+			continue;
+		}
+		const r = open("serious", ev.scope, { serious: structuredClone(ev), seriousAll: [structuredClone(ev)] });
 		if (item && !isSeen(item)) add(r, item);
 		for (const o of reports) if (o !== r && o.kind === "standard" && live(o) && overlaps(o.scope, r.scope)) link(o, r);
 		r.triage = { runs: 1, fpsAtLast: [] }; act("triage", r.id);
@@ -330,7 +345,9 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 	for (const r of reports) {
 		if (r.kind === "maintenance" || !live(r)) continue;
 		const allClear = r.items.every((i) => i.level !== "alert" || clear(r, i));
-		const condGone = !r.serious || !STANDING.has(r.serious.kind) || (knownSerious && !standing.has(r.serious.key));
+		// Every standing serious event of the report must be gone (a failed broker read holds them all).
+		const evs = r.seriousAll ?? (r.serious ? [r.serious] : []);
+		const condGone = evs.every((e) => !STANDING.has(e.kind) || (knownSerious && !standing.has(e.key)));
 		if (now - r.lastItem >= CLEAR_MS && allClear && condGone) {
 			r.status = "closed"; r.closed = now; act("closed", r.id); r.logged.close = now; act("log-close", r.id);
 			const keys = triageKeys(r);
@@ -371,7 +388,7 @@ const seriousOk = (e: any) => !!e && typeof e === "object" && SERIOUS_KINDS.has(
 function validReport(r: any): r is Report {
 	return !!r && typeof r === "object" && typeof r.id === "string" && /^[A-Za-z0-9:_-]{1,64}$/.test(r.id) && KINDS.has(r.kind) && STATUSES.has(r.status) && scopeOk(r.scope)
 		&& Number.isFinite(r.opened) && Number.isFinite(r.lastItem) && (r.closed === null || Number.isFinite(r.closed)) && (r.status === "closed") === (r.closed !== null)
-		&& Array.isArray(r.items) && r.items.every(itemOk) && isCount(r.dropped) && strings(r.links) && (r.serious === undefined || seriousOk(r.serious))
+		&& Array.isArray(r.items) && r.items.every(itemOk) && isCount(r.dropped) && strings(r.links) && (r.serious === undefined || seriousOk(r.serious)) && (r.seriousAll === undefined || (Array.isArray(r.seriousAll) && r.seriousAll.every(seriousOk)))
 		&& (r.windowId === undefined || typeof r.windowId === "string") && stamps(r.pushed, ["open", "close", "stillOpen"]) && stamps(r.logged, ["open", "close"])
 		&& !!r.triage && isCount(r.triage.runs) && strings(r.triage.fpsAtLast) && (r.overflowKeys === undefined || strings(r.overflowKeys));
 }
