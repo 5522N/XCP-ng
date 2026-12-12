@@ -23,8 +23,8 @@
 // and job names from the broker. Generic over the sections the agent sends, so sections added later (Task 6b) render too;
 // a line may be a string or { text, mark }.
 //
-// Task 6b (spec "Ambitions"): each line's marker (new / open / resolved against the previous digest of the same kind) is a
-// small tag; "new" takes the accent text colour (the one thing to skim), "resolved" is struck through. Three sections get a
+// Task 6b (spec "Ambitions"): a standing item's marker (new / open / resolved against the previous digest of the same kind;
+// sections that describe the period carry none, Ruling N) is a small tag; "new" takes the accent text colour (the one thing to skim), "resolved" is struck through. Three sections get a
 // block under their lines, like capacity's tables:
 //   - unusual: one row per departure (label, direction, z, since) with a sparkline of its series from /api/view/metrics,
 //     started before `since` so the normal level shows first; "since at least" when the broker's look-back cut the run;

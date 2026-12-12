@@ -60,8 +60,10 @@ function problem(x: unknown, shape: "array" | "object"): string | null {
 
 /** A line marked against the previous digest of the same kind (ambition 6). */
 export type Mark = "new" | "open" | "resolved";
-export type MarkedLine = { text: string; mark: Mark };
-export type Line = string | MarkedLine;
+export type MarkedLine = { text: string; mark: Mark; key?: string };
+/** `{ text, key }`: a line with its own identity across digests (an unusual departure: series and direction), unmarked yet. */
+export type KeyedLine = { text: string; key: string };
+export type Line = string | MarkedLine | KeyedLine;
 /** A line's text, whether plain (Task 3) or marked. */
 export const lineText = (l: unknown): string => (str(l) ? l : isObj(l) && str(l.text) ? l.text : "");
 /** Whether a line was carried over from the previous digest as resolved (not a fact of this window). */
@@ -83,10 +85,10 @@ const FILLER = new RegExp(`^(?:${[
 export const isFiller = (t: string): boolean => FILLER.test(t);
 /**
  * Sections whose lines are STANDING items (an open incident, a plan waiting, a failed job, a due item, a departure, a
- * decision): a line that was there last time and is gone now is "resolved". The others (changes and handled: events of
- * their own window; capacity, runway and trends: figures restated each time, whose wording moves with the figure) mark
- * new / open only, never resolved: yesterday's changes did not "resolve", and a struck-through stale figure beside its new
- * value would only mislead.
+ * decision): each is marked new / open, and a line that was there last time and is gone now is "resolved". Ruling N (fix
+ * round 1): the sections that DESCRIBE THE PERIOD (changes and handled: events of their own window; capacity, runway and
+ * trends: figures restated each time) carry no marker at all: "new" on yesterday's changes says nothing, and a struck-through
+ * stale figure beside its new value would only mislead.
  */
 const STANDING = new Set(["incidents", "waiting", "guests", "backups", "coming_up", "unusual", "decisions"]);
 const WORD_DATE = /\b(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/g;
@@ -97,7 +99,11 @@ const WORD_DATE = /\b(?:mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|
  * "... (last result 12 Dec 01:00)". A figure is a token without a letter (12, 01:00, -3.4); a token WITH a letter is an
  * identifier and is kept whole, digits and all, so plan p-abc12345 and p-abc67890, or sbx-01 and sbx-02, stay two items.
  */
-function lineKey(section: string, text: string): string {
+function lineKey(section: string, line: unknown): string {
+	// A line that carries its own key (an unusual departure: series and direction, review Important 1) is that key, so the
+	// same departure whose wording changes ("since at least …" once the broker's look-back cuts the run) stays one item.
+	if (isObj(line) && str(line.key) && line.key) return `${section}|key:${line.key}`;
+	const text = lineText(line);
 	const id = /\[([A-Za-z0-9._-]{1,64})\]$/.exec(text);
 	return `${section}|${id ? `id:${id[1]}` : text.toLowerCase().replace(WORD_DATE, "~").replace(/[a-z0-9._:+-]+/g, (t) => (/[a-z]/.test(t) ? t : "#"))}`;
 }
@@ -113,18 +119,21 @@ export function markLines(cur: Digest, prev: Digest | null): Digest {
 	const ps = isObj(prev) && isObj(prev.sections) ? prev.sections as Record<string, unknown> : {};
 	const sections: Record<string, Section> = {};
 	for (const [k, sec] of Object.entries(cur.sections as Record<string, Section | undefined>)) {
-		if (!isObj(sec) || !Array.isArray(sec.lines)) continue;
-		const pl = isObj(ps[k]) && Array.isArray((ps[k] as Section).lines) ? ((ps[k] as Section).lines as unknown[]).filter((l) => !isResolved(l)).map(lineText).filter((t) => t && !isFiller(t)) : [];
-		const before = new Set(pl.map((t) => lineKey(k, t)));
-		const lines: Line[] = sec.lines.map((l) => {
+		// Kept as they are: a section without a lines list (review minor 5: never dropped) and, by Ruling N, every section that
+		// describes the period rather than listing standing items.
+		if (!isObj(sec) || !Array.isArray(sec.lines) || !STANDING.has(k)) { sections[k] = sec as Section; continue; }
+		const pl = isObj(ps[k]) && Array.isArray((ps[k] as Section).lines) ? ((ps[k] as Section).lines as unknown[]).filter((l) => !isResolved(l) && lineText(l) && !isFiller(lineText(l))) : [];
+		const before = new Set(pl.map((l) => lineKey(k, l)));
+		const lines: Line[] = (sec.lines as unknown[]).map((l) => {
 			const t = lineText(l);
 			if (!t || isFiller(t)) return t;
-			return { text: t, mark: prev && before.has(lineKey(k, t)) ? "open" : "new" } as MarkedLine;
+			const key = isObj(l) && str(l.key) ? { key: l.key } : {};
+			return { text: t, mark: prev && before.has(lineKey(k, l)) ? "open" : "new", ...key } as MarkedLine;
 		});
-		if (prev && STANDING.has(k)) {
-			const now = new Set(sec.lines.map((l) => lineKey(k, lineText(l))));
+		if (prev) {
+			const now = new Set((sec.lines as unknown[]).map((l) => lineKey(k, l)));
 			const seen = new Set<string>();
-			for (const t of pl) { const key = lineKey(k, t); if (!now.has(key) && !seen.has(key)) { seen.add(key); lines.push({ text: t, mark: "resolved" }); } }
+			for (const l of pl) { const key = lineKey(k, l); if (!now.has(key) && !seen.has(key)) { seen.add(key); lines.push({ text: lineText(l), mark: "resolved", ...(isObj(l) && str(l.key) ? { key: l.key } : {}) }); } }
 		}
 		sections[k] = { ...sec, lines: lines as string[] };
 	}
@@ -163,7 +172,10 @@ export function unusualSection(cap: unknown): { section: Section; list: Unusual[
 	if (!Array.isArray(c.unusual)) return { section: { lines: ["Unusual departures not reported by the broker."] }, list: [] };
 	const list = unusualList(c);
 	if (list.length) {
-		return { section: { lines: list.map((u) => `${u.label}: ${u.direction === "up" ? "high" : "low"}, z ${fmt(u.z)}, since ${u.since_clamped ? "at least " : ""}${when(u.since)} (${u.hours} h${u.since_clamped ? " or more" : ""})`) },
+		// Each line carries its identity (series, else label, and direction) for markLines: the wording moves with z, since and
+		// the clamp, the departure does not (review Important 1).
+		return { section: { lines: list.map((u) => ({ text: `${u.label}: ${u.direction === "up" ? "high" : "low"}, z ${fmt(u.z)}, since ${u.since_clamped ? "at least " : ""}${when(u.since)} (${u.hours} h${u.since_clamped ? " or more" : ""})`,
+			key: `${u.series || u.label}:${u.direction}` })) },
 			list: list.filter((u) => u.series) };
 	}
 	const st = isObj(c.unusual_status) ? c.unusual_status : {};

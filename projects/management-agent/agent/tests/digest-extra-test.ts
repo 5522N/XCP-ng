@@ -4,8 +4,8 @@
 // Run: node projects/management-agent/agent/tests/digest-extra-test.ts   (PASS/FAIL per check; exit 1 on a failure)
 // The zone is fixed BEFORE any Date is formatted: the digest prints local clock times (the container's TZ, Europe/London).
 process.env.TZ = "Europe/London";
-import { buildDigest, checkSummary, type DigestSources } from "../src/digest.ts";
-import { decisionsSection, handledWithoutYou, isoDateOk, lineText, markLines, runwaySection, startHere, trendsOf, unusualSection, DECISION_SEED } from "../src/digest-extra.ts";
+import { buildDigest, checkSummary, summaryPrompt, type DigestSources } from "../src/digest.ts";
+import { decisionsSection, handledWithoutYou, isFiller, isoDateOk, lineText, markLines, runwaySection, startHere, trendsOf, unusualSection, DECISION_SEED } from "../src/digest-extra.ts";
 import type { Report } from "../src/reports.ts";
 
 let fails = 0;
@@ -223,7 +223,9 @@ function sources(o: Partial<DigestSources> = {}): DigestSources {
 	check("markers: an incident is matched by its report id (still open, then closed: open, no resolved twin)", il.length === 1 && il[0].mark === "open" && /closed/.test(il[0].text), j(il));
 	check("markers: filler lines carry no marker and are never carried forward as resolved", typeof (markLines(buildDigest("daily", FROM, TO, sources({ waiting: { plans: [] } } as any)), m).sections as any).waiting.lines.find((l: any) => /^Nothing waiting/.test(lineText(l))) === "string"
 		&& !((markLines(buildDigest("daily", FROM, TO, sources({ waiting: { plans: [] } } as any)), markLines(buildDigest("daily", FROM - DAY, FROM, sources({ waiting: { plans: [] } } as any)), null)).sections as any).waiting.lines as any[]).some((l) => l?.mark === "resolved"));
-	check("markers: event sections (changes) are never resolved", !((m.sections as any).changes.lines as any[]).some((l) => l?.mark === "resolved"), j((m.sections as any).changes.lines));
+	// Ruling N (fix round 1): sections that describe the period carry NO marker at all; standing items keep new/open/resolved.
+	check("markers: period sections (changes, handled, capacity, runway) carry no marker", ["changes", "handled", "capacity", "runway"].every((k) => !((m.sections as any)[k].lines as any[]).some((l) => l && typeof l === "object" && "mark" in l)),
+		j(["changes", "handled", "capacity", "runway"].map((k) => (m.sections as any)[k].lines)));
 	check("markers: the summary check reads marked lines as text (backups failed stays a fact)", checkSummary(["One backup job failed."], m).kept.length === 1, j(checkSummary(["One backup job failed."], m)));
 	check("markers: never changes its inputs", typeof (cur.sections as any).waiting.lines[0] === "string");
 	// Review (advisor): identifiers keep their digits in the key, so a different plan id is a different item.
@@ -236,7 +238,20 @@ function sources(o: Partial<DigestSources> = {}): DigestSources {
 	const rB = markLines(buildDigest("daily", FROM, TO, sources({ capacity: CAP({ runway: { storage: [], vm_slots: { n: 0, size_gib: 8, vcpus: 2, bound: "vcpu" }, thermal_margin: { sensor: "hw.cpu1", critical_c: 80, p95_c: 70, margin_c: 10, change_4w: 3 } } }) } as any)), markLines(rA, null));
 	const rl = (rB.sections as any).runway.lines as any[];
 	check("markers: runway figures are never resolved (restated each time)", !rl.some((l) => l?.mark === "resolved"), j(rl));
-	check("markers: 'No room for another VM' is a finding with a marker, not a filler line", rl.find((l) => /^No room for another VM/.test(lineText(l)))?.mark === "new", j(rl));
+	check("markers: runway lines carry no marker (Ruling N), the 'No room' finding included", rl.some((l) => /^No room for another VM/.test(lineText(l))) && !rl.some((l) => l && typeof l === "object" && "mark" in l), j(rl));
+	check("markers: 'No room for another VM' is not a filler line", !isFiller("No room for another VM of the median size."));
+	// Review Important 1: an unusual line is keyed by its series and direction, so a departure whose run turns "at least" (the
+	// broker's look-back cut it) stays ONE item, open, not a new line plus a resolved one.
+	const uPrev = buildDigest("daily", FROM - DAY, FROM, sources({ capacity: CAP({ unusual: [{ series: "hw.inlet", label: "Inlet temperature", z: -3.4, since: FROM - 20 * H, direction: "down", hours: 20 }] }) } as any));
+	const uCur = markLines(buildDigest("daily", FROM, TO, sources({ capacity: CAP({ unusual: [{ series: "hw.inlet", label: "Inlet temperature", z: -3.6, since: FROM - DAY, direction: "down", hours: 48, since_clamped: true }] }) } as any)), markLines(uPrev, null));
+	const ul = (uCur.sections as any).unusual.lines as any[];
+	check("markers: an unusual departure that turns 'since at least' stays one open line (keyed by series and direction)", ul.length === 1 && ul[0].mark === "open" && /since at least/.test(ul[0].text), j(ul));
+	const uFlip = markLines(buildDigest("daily", FROM, TO, sources({ capacity: CAP({ unusual: [{ series: "hw.inlet", label: "Inlet temperature", z: 3.6, since: FROM + H, direction: "up", hours: 3 }] }) } as any)), markLines(uPrev, null));
+	const uf = (uFlip.sections as any).unusual.lines as any[];
+	check("markers: the same series turning the other way is a new item; the old direction is resolved", uf.find((l) => /high/.test(l.text))?.mark === "new" && uf.find((l) => /low/.test(l.text))?.mark === "resolved", j(uf));
+	// Minor 5: a section without a lines list is kept as it is, never dropped.
+	const odd = markLines({ ...cur, sections: { ...cur.sections, extra: { note: "kept" } } } as any, null);
+	check("markers: a section without a lines list is kept unchanged", (odd.sections as any).extra?.note === "kept", j(Object.keys(odd.sections)));
 }
 
 // ------------------------------------------------------------------------------------------------ ambition 7: start here
@@ -253,6 +268,24 @@ function sources(o: Partial<DigestSources> = {}): DigestSources {
 	const quiet = buildDigest("since", FROM, TO, sources({ waiting: { plans: [] }, decisions: [], reports: [], capacity: CAP({ unusual: [] }), due: { patchDay: null, firmware: [], xoUpdates: {}, sandboxesExpiring: [], inventory: [] } } as any));
 	check("startHere: a quiet period gives an empty list", startHere(quiet).length === 0, j(startHere(quiet)));
 	check("startHere: no guest text", !j(startHere(all)).includes("GUESTTEXT"));
+}
+
+// ------------------------------------------------------------------------------------------------ fix round 1
+
+{
+	// Minor 2: a standard report carrying a serious event reads "Serious" (isSerious), so the session's list picks it.
+	const sd = buildDigest("since", FROM, TO, sources({ waiting: { plans: [] }, decisions: [], reports: [report({ id: "r-sevevt", kind: "standard", status: "open", opened: FROM + H, closed: null,
+		serious: { kind: "containment", key: "k1", at: FROM + H, scope: ["vm-alpha"], pushedByBroker: true } } as any)] } as any));
+	const il = texts(sd.sections.incidents);
+	check("incidents: a standard report with a serious event reads 'Serious incident'", /^Serious incident, vm-alpha:/.test(il[0] ?? ""), j(il));
+	check("startHere: picks that report as the open serious one", /^Serious incident, vm-alpha/.test(startHere(sd)[0] ?? ""), j(startHere(sd)));
+	// Minor 1: the trends lines are not facts for the model (prompt or check), so the weekly check is as strong as the daily.
+	const end = Date.parse("2026-12-14T09:00:00Z"), W = 7 * DAY;
+	const weeks = Array.from({ length: 12 }, (_, i) => ({ from: end - (12 - i) * W, to: end - (11 - i) * W }));
+	const wd = buildDigest("weekly", end - W, end, sources({ reports: [report({ id: "r-t1", opened: end - 3 * DAY, closed: end - 3 * DAY + 37 * MIN }), report({ id: "r-t0", opened: end - 10 * DAY, closed: end - 10 * DAY + 53 * MIN })], trends: { weeks, outages: [] } } as any));
+	check("summary: the weekly prompt leaves the trends lines out", !/Incidents a week|Mean time to close/.test(summaryPrompt(wd)) && /Incidents a week/.test(j(wd.sections.trends)), summaryPrompt(wd).slice(-400));
+	// 53 (the earlier week's time to close) is only in the trends lines; 37 is also in this week's incident line, so it passes.
+	check("summary: a number found only in the trends lines does not pass the check", /\b53\b/.test(j(wd.sections.trends)) && checkSummary(["The mean time to close was 53 minutes."], wd).kept.length === 0 && checkSummary(["One incident closed after 37 minutes."], wd).kept.length === 1, j(checkSummary(["The mean time to close was 53 minutes."], wd)));
 }
 
 console.log(fails ? `${fails} FAILED` : "ALL PASS");

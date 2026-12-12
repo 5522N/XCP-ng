@@ -173,7 +173,9 @@ function incidentsOf(src: DigestSources, from: number, to: number): { section: S
 	if (bad) return { section: { lines: [unreadableLine("incident reports", bad)] }, opened: null, closed: null, serious: null, open: null, total: null };
 	const rs = touched(src.reports as Report[], from, to);
 	const lines = rs.map((r) => {
-		const kind = r.kind === "serious" ? "Serious" : r.kind === "maintenance" ? "Maintenance" : "Standard";
+		// "Serious" whenever the report is (its kind, or a serious event on it: review minor 2), so the line, the count and the
+		// session's start-here list agree.
+		const kind = isSerious(r) ? "Serious" : r.kind === "maintenance" ? "Maintenance" : "Standard";
 		const names = r.scope === "host" ? ["host"] : (Array.isArray(r.scope) ? r.scope.map((s) => clean(s, 63)) : []);
 		const scope = names.length > 3 ? `${names.slice(0, 3).join(", ")} and ${names.length - 3} more` : names.join(", ") || "no scope";
 		const closed = isNum(r.closed) && r.closed < to;
@@ -476,7 +478,9 @@ export function spokenDigestLine(d: Digest): string { return d.spoken; }
 
 // ------------------------------------------------------------------------------------------------ model summary
 
-const SECTION_KEYS = ["incidents", "changes", "waiting", "guests", "backups", "capacity", "coming_up", "unusual", "runway", "handled", "trends", "decisions"] as const;
+/** The sections that are facts for the model. The weekly trends are left out (review minor 1): their twelve-week series put
+ *  dozens of small numbers into the facts, which would let a wrong count in a model line pass the number check. */
+const SECTION_KEYS = ["incidents", "changes", "waiting", "guests", "backups", "capacity", "coming_up", "unusual", "runway", "handled", "decisions"] as const;
 const SECTION_LABELS: Record<string, string> = { incidents: "Incidents", changes: "Changes", waiting: "Waiting for the owner", guests: "Guests", backups: "Backups", capacity: "Capacity", coming_up: "Coming up",
 	unusual: "Unusual", runway: "Runway", handled: "Handled without the owner", trends: "Trends over 12 weeks", decisions: "Decisions due" };
 /** A section's lines as text for the facts, leaving out lines carried over as resolved (they are not facts of this window). */

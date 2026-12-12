@@ -465,14 +465,15 @@ const dgSections = (kind) => [
 	{ key: "backups", label: "Backups", lines: [{ text: "Backup job nightly-vms failed at 02:14.", ...dgMark(kind, "open") }, { text: "Backup job meta-copy: no recent result.", ...dgMark(kind, "new") }, { text: "1 other job fine." }] },
 	{ key: "capacity", label: "Capacity", lines: [{ text: "Temperature, mean and highest: inlet 21.4 and 23.0 C; CPU 1 41.2 and 55.0 C." }, { text: "RAM: 96 of 128 GiB configured, 88.5 GiB in use, 39.5 GiB headroom." }, { text: "Power: no meter: iLO reports 0 W." }] },
 	{ key: "coming_up", label: "Coming up", lines: [{ text: "Next monthly patch: Wed 16 Dec." }, { text: "Sandbox sbx-alpha-02 expires 14 Dec 18:00." }] },
-	// Task 6b: the ambitions' sections (digest-extra.ts wording), marked on the stored digests only (no previous live view).
+	// Task 6b: the ambitions' sections (digest-extra.ts wording). Markers on standing items of stored digests only (Ruling N:
+	// runway, handled and trends describe the period and carry none; the live view has no previous view to compare with).
 	{ key: "unusual", label: "Unusual", lines: [{ text: "web-01 CPU: high, z 4.6, since 12 Dec 03:00 (6 h)", ...dgMark(kind, "new") }, { text: "Inlet temperature: low, z -3.4, since at least 10 Dec 09:00 (48 h or more)", ...dgMark(kind, "open") }] },
-	{ key: "runway", label: "Runway", lines: [{ text: "Storage Local storage: full around Wed 3 Feb 2027 at this period's rate.", ...dgMark(kind, "open") }, { text: "Storage Fast pool: no fill date (not enough history).", ...dgMark(kind, "open") },
-		{ text: "Room for 5 more VMs of the median size (8 GiB, 2 vCPUs), RAM-bound.", ...dgMark(kind, "open") }, { text: "Thermal margin 10 C: CPU 1 at 70 C (95th percentile) against a limit of 80 C; 2 C less than over the previous 4 weeks.", ...dgMark(kind, "new") }] },
-	{ key: "handled", label: "Handled without you", lines: [{ text: "Autopilot fixed 2 things on its own (VM starts, reboots, service restarts).", ...dgMark(kind, "new") }, { text: "Retried 1 failed job on its own (backup re-runs, patch retries).", ...dgMark(kind, "new") },
-		{ text: "1 incident report closed with no action from you.", ...dgMark(kind, "open") }, { text: "1 thing needed you (plans you approved, reports open over 24 hours).", ...dgMark(kind, "open") }] },
-	...(kind === "weekly" ? [{ key: "trends", label: "Trends", lines: [{ text: "Incidents a week (12 weeks, oldest first): -, -, -, -, -, -, -, -, 1, 0, 3, 2.", mark: "new" }, { text: "Mean time to close, minutes: -, -, -, -, -, -, -, -, 40, -, 22, 31.", mark: "new" },
-		{ text: "Known-pattern share, %: -, -, -, -, -, -, -, -, 0, -, 33, 50.", mark: "new" }, { text: "Unplanned downtime over 12 weeks: web-02 83 min, db-01 12 min.", mark: "new" }] }] : []),
+	{ key: "runway", label: "Runway", lines: [{ text: "Storage Local storage: full around Wed 3 Feb 2027 at this period's rate." }, { text: "Storage Fast pool: no fill date (not enough history)." },
+		{ text: "Room for 5 more VMs of the median size (8 GiB, 2 vCPUs), RAM-bound." }, { text: "Thermal margin 10 C: CPU 1 at 70 C (95th percentile) against a limit of 80 C; 2 C less than over the previous 4 weeks." }] },
+	{ key: "handled", label: "Handled without you", lines: [{ text: "Autopilot fixed 2 things on its own (VM starts, reboots, service restarts)." }, { text: "Retried 1 failed job on its own (backup re-runs, patch retries)." },
+		{ text: "1 incident report closed with no action from you." }, { text: "1 thing needed you (plans you approved, reports open over 24 hours)." }] },
+	...(kind === "weekly" ? [{ key: "trends", label: "Trends", lines: [{ text: "Incidents a week (12 weeks, oldest first): -, -, -, -, -, -, -, -, 1, 0, 3, 2." }, { text: "Mean time to close, minutes: -, -, -, -, -, -, -, -, 40, -, 22, 31." },
+		{ text: "Known-pattern share, %: -, -, -, -, -, -, -, -, 0, -, 33, 50." }, { text: "Unplanned downtime over 12 weeks: web-02 83 min, db-01 12 min." }] }] : []),
 	{ key: "decisions", label: "Decisions due", lines: [{ text: "Overdue (was due Thu 10 Dec): Choose the NAS model [d-mock0001]", ...dgMark(kind, "open") }, { text: "Due Tue 15 Dec: Hardware act-mode review [d-hwactmode]", ...dgMark(kind, "open") }], note: "1 later decision not listed" },
 ];
 /** A line's marker on a stored digest; the live view is never marked (there is no previous live view to compare with). */

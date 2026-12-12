@@ -592,8 +592,8 @@ check("digest: 'daily' shows the latest stored daily with its model summary (as 
 	&& (await ev(`[...document.querySelectorAll("#dg-pick option")].map((o) => o.textContent).join("|")`)) === "day to 2026.12.12 09:00|day to 2026.12.11 09:00"
 	&& (await ev(`document.querySelector('.dg-sec[data-key="unusual"] .dg-mark')?.textContent ?? null`)) === "new", await ev(`document.querySelector("#dg-view")?.textContent.slice(0, 200) ?? "none"`));
 // Task 6b (ambition 6): a stored digest's markers: new in the accent text colour, resolved struck through, shown once.
-check("6b digest: markers on a stored digest: new tags in the accent text colour, a resolved line struck through",
-	(await ev(`document.querySelectorAll("#dg-view .dg-mark-new").length`)) > 3 && (await ev(`[...document.querySelectorAll('.dg-sec[data-key="waiting"] li.dg-line-resolved')].map((l) => l.textContent).join()`)) === "resolved Plan p-mock000000 (vm_start) waits for your Touch ID"
+check("6b digest: markers on a stored digest's standing items only (none on runway, handled, changes, capacity): new tags in the accent text colour, a resolved line struck through",
+	(await ev(`document.querySelectorAll("#dg-view .dg-mark-new").length`)) >= 3 && (await ev(`document.querySelectorAll('.dg-sec[data-key="runway"] .dg-mark, .dg-sec[data-key="handled"] .dg-mark, .dg-sec[data-key="changes"] .dg-mark, .dg-sec[data-key="capacity"] .dg-mark').length`)) === 0 && (await ev(`[...document.querySelectorAll('.dg-sec[data-key="waiting"] li.dg-line-resolved')].map((l) => l.textContent).join()`)) === "resolved Plan p-mock000000 (vm_start) waits for your Touch ID"
 	&& (await ev(`getComputedStyle(document.querySelector("li.dg-line-resolved .dg-text")).textDecorationLine`)) === "line-through"
 	&& (await ev(`getComputedStyle(document.querySelector(".dg-mark-new")).color`)) !== (await ev(`getComputedStyle(document.querySelector(".dg-mark:not(.dg-mark-new)")).color`)));
 check("6b digest: runway and decisions are sections of their own lines; a daily has no trends", /full around Wed 3 Feb 2027/.test(await ev(`document.querySelector('.dg-sec[data-key="runway"]')?.textContent ?? ""`))

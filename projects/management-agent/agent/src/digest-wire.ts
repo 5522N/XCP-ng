@@ -627,8 +627,11 @@ export function createDigests(deps: DigestDeps) {
 		d.summary = await summarise(d);
 		// Ambition 6: every line marked new / open / resolved against the previous stored digest of the same kind (the newest id
 		// before this one). After the summary, so the model is asked from this window's facts alone (no resolved carry-overs).
-		const prevId = ids(k).find((x) => x < due.id);
-		const marked = markLines(d, prevId ? get(k, prevId) : null);
+		// An unreadable previous file (corrupt, half-written by hand) is skipped for the next earlier readable one (review minor 4),
+		// so one bad file does not mark every item "new" and lose the resolved ones.
+		let prev: Digest | null = null;
+		for (const id of ids(k).filter((x) => x < due.id)) { prev = get(k, id); if (prev) break; }
+		const marked = markLines(d, prev);
 		mkdirSync(folder(k), { recursive: true });
 		writeAtomic(join(folder(k), `${due.id}.json`), JSON.stringify(marked));
 		deps.log(`digest: ${k} ${due.id} stored (${d.summary ? `${d.summary.lines.length} summary line(s), ${d.summary.dropped.count} dropped` : "no summary"})`);

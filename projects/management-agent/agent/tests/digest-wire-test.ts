@@ -501,11 +501,19 @@ async function main() {
 		await createDigests(mx2.d).tick();
 		const second = read(mx.d.dir, "daily", "2026-12-15");
 		check("6b markers: the plan that stopped waiting is shown once as resolved", second.sections.waiting.lines.some((l: any) => l?.mark === "resolved" && /p-wait1/.test(l.text)), JSON.stringify(second.sections.waiting));
-		check("6b markers: a restated capacity line is open", second.sections.capacity.lines.some((l: any) => l?.mark === "open" && /^RAM:/.test(l.text)), JSON.stringify(second.sections.capacity));
+		check("6b markers: capacity lines describe the period and carry no marker (Ruling N)", second.sections.capacity.lines.every((l: unknown) => typeof l === "string"), JSON.stringify(second.sections.capacity));
 		check("6b markers: the model's summary was asked from unmarked facts (no '[object Object]')", !mx2.modelCalls.some((p) => /object Object/.test(p)) && mx2.modelCalls.length >= 1);
 		const mx3 = deps(mx.d.dir, { broker: mk2.get, clock: { t: at("2026-12-16T09:00:00Z") } });
 		await createDigests(mx3.d).tick();
 		check("6b markers: the resolved line is gone from the digest after", !JSON.stringify(read(mx.d.dir, "daily", "2026-12-16").sections.waiting).includes("p-wait1"));
+		// Review minor 4: an unreadable previous digest is skipped for the next earlier readable one of the same kind.
+		const fb = deps(scratch(), { broker: fakeBroker().get });
+		await createDigests(fb.d).tick();
+		writeFileSync(join(fb.d.dir, "daily", "2026-12-15.json"), "{ not json");
+		const fb2 = deps(fb.d.dir, { broker: mk2.get, clock: { t: at("2026-12-16T09:00:00Z") } });
+		await createDigests(fb2.d).tick();
+		check("6b markers: a corrupt previous daily falls back to the one before (the plan that stopped waiting is resolved)",
+			read(fb.d.dir, "daily", "2026-12-16").sections.waiting.lines.some((l: any) => l?.mark === "resolved" && /p-wait1/.test(l.text)), JSON.stringify(read(fb.d.dir, "daily", "2026-12-16").sections.waiting));
 
 		// Weekly: the 12-week read for the trends (outages over 84 days), and the numbers kept for the console; dailies never read it.
 		const tb = fakeBroker();
