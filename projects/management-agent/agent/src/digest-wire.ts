@@ -9,8 +9,8 @@
 //   - runs the schedule: a daily digest for the 24 h to 09:00 local and, on Mondays, a weekly one for the 7 days to 09:00
 //     local; `tick()` (main.ts calls it every minute) builds whichever of the two LATEST due digests has no file yet, so a
 //     restart, a missed minute or days of downtime all come down to one rule, and only the latest missed digest of each kind
-//     is built (spec "Left to the builder": build only the latest); while a kind has no stored digest yet, a window that
-//     ended before the agent started is not built (final review Important 1: no quiet period claimed from missing records);
+//     is built (spec "Left to the builder": build only the latest); a window that starts before the store's first-start
+//     marker is never built (Ruling O: no quiet period claimed from missing records);
 //   - asks the model for the summary (scheduled digests only, 60 s limit, every line through checkSummary) and stores the
 //     digest whatever the model does;
 //   - keeps the store: /data/digests/daily/YYYY-MM-DD.json (90 kept) and /data/digests/weekly/YYYY-Www.json (104 kept),
@@ -25,12 +25,13 @@
 // to 09:00 local (the spec's "24 hours to 09:00 local"), so consecutive windows always meet: on the two change days the
 // window is 23 h (March) or 25 h (October). A fixed to - 24 h would instead count an hour twice in March and miss the
 // daytime hour 09:00-10:00 local before the October change. The weekly window runs from the Monday before, 09:00 local.
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { buildDigest, checkSummary, summaryPrompt, type Capacity, type Digest, type DigestSources, type PlanRow } from "./digest.ts";
 import { DECISION_ID_RE, DECISION_SEED, DECISION_TEXT_MAX, isoDateOk, markLines, type Decision, type TrendsSource } from "./digest-extra.ts";
 import type { Report } from "./reports.ts";
+import { localStamp } from "./digest-view.ts";
 
 // ------------------------------------------------------------------------------------------------ types and constants
 
@@ -68,7 +69,7 @@ export type DigestDeps = {
 	decisions?(): Maybe<Decision[]>;
 	/** When the agent process started (epoch ms); default deps.now() when createDigests is called (main.ts calls it once at
 	 *  start). The first-run rule (final review Important 1) compares due windows with it. */
-	startedAt?: number;
+	startedAt?: number; // Ruling O: the first-start marker takes this value on a fresh store
 };
 
 /** The model summary's time limit (spec: "If the model is unavailable or slow (limit 60 s), the digest is complete without"). */
@@ -590,18 +591,43 @@ export function createDigests(deps: DigestDeps) {
 	 *  meanwhile must not start the same build again. */
 	let busy = false;
 	/**
-	 * First-run honesty (final review Important 1): while a kind has NO stored digest yet, a due digest whose window ended
-	 * before this process started is not built. The records the digest reads (incident reports, availability, Arc reads)
-	 * may not have existed for that window, and a quiet period must never be claimed from missing data. So the first
-	 * daily is the next 09:00 after the start and the first weekly the next Monday 09:00. Once a kind has a stored file
-	 * (any file with a digest id, even an unreadable one), catch-up after agent downtime works as before: only the latest
-	 * missed digest is built. Limit: "ended after the start" is not "watched in full" (the first window still begins
-	 * before the start); it keeps the first digests to windows that end while the agent (and the broker records it reads)
-	 * were running. A non-finite start is taken again at the first tick with a finite clock, so the rule never fails open.
+	 * First-start marker (Ruling O, final review Important 1). On the first run against an EMPTY store (no daily and no weekly
+	 * file) the agent writes `first-start.json` ({ at: ISO }) in the store folder, once: it is never rewritten while it
+	 * exists, so later restarts and deploys do not move it. A due daily or weekly is built only when its window STARTS at or
+	 * after the marker, so every stored digest covers a period the agent watched in full: the records the digest reads
+	 * (incident reports, availability, Arc reads) may not exist before it, and a quiet period must never be claimed from
+	 * missing data. Catch-up after downtime is unchanged (later windows start after the marker).
+	 * - A store that already holds digests but no marker (written before Ruling O) gets no marker and is not gated.
+	 * - An unreadable marker builds nothing (fail closed) and is logged once; the owner removes the file to start again.
+	 * - The marker is written by link(2) from a temporary file, so it appears whole or not at all and never replaces one.
+	 * - `at` is the process's start (deps.startedAt, default the clock when createDigests is called; a non-finite start is
+	 *   taken again at the first tick with a finite clock, so the rule never fails open).
+	 * - The live "since" view is not gated; it carries a note when its window starts before the marker.
 	 */
 	let startedAt = deps.startedAt ?? deps.now();
-	/** Kinds whose first-run skip was logged by this process (one line per kind, not one a minute). */
-	const skipLogged = new Set<StoredKind>();
+	const markerFile = join(deps.dir, "first-start.json");
+	type Marker = { state: "none" } | { state: "bad" } | { state: "at"; at: number };
+	function readMarker(): Marker {
+		if (!existsSync(markerFile)) return { state: "none" };
+		try {
+			const j = JSON.parse(readFileSync(markerFile, "utf8"));
+			const t = isObj(j) && str(j.at) ? Date.parse(j.at) : NaN;
+			return Number.isFinite(t) ? { state: "at", at: t } : { state: "bad" };
+		} catch { return { state: "bad" }; }
+	}
+	/** Write the marker once (link: fails if one exists, never overwrites). Errors are logged; the next tick tries again. */
+	function writeMarker(at: number) {
+		const tmp = join(deps.dir, `.first-start.json.tmp-${process.pid}`);
+		try {
+			mkdirSync(deps.dir, { recursive: true });
+			writeFileSync(tmp, JSON.stringify({ at: new Date(at).toISOString() }), { mode: 0o600 });
+			linkSync(tmp, markerFile);
+			deps.log(`digest: first start recorded (${new Date(at).toISOString()}); digests cover windows from then on`);
+		} catch (e: any) { if (e?.code !== "EEXIST") deps.log(`digest: first-start marker not written (${String(e?.code ?? "error")}); the next tick tries again`); }
+		finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }
+	}
+	/** Skips logged by this process (one line per kind, and one for an unreadable marker, not one a minute). */
+	const skipLogged = new Set<StoredKind | "bad">();
 	/** Ambition 5: decisions.json beside the digests in the agent volume; deps.decisions (tests) wins. Off: nothing is read or
 	 *  written (every call says "digest off"). */
 	const store = decisionsStore(join(deps.dir, "decisions.json"), deps.now);
@@ -676,10 +702,17 @@ export function createDigests(deps: DigestDeps) {
 			const now = deps.now();
 			if (!Number.isFinite(now)) return;
 			if (!Number.isFinite(startedAt)) startedAt = now;
+			let marker = readMarker();
+			if (marker.state === "none" && ids("daily").length === 0 && ids("weekly").length === 0) { writeMarker(startedAt); marker = readMarker(); }
+			if (marker.state === "bad") {
+				if (!skipLogged.has("bad")) { skipLogged.add("bad"); deps.log("digest: first-start.json in the digest store is unreadable: no digest is built until it is removed"); }
+				return;
+			}
 			for (const [k, due] of [["daily", dueDaily(now, deps.tz)], ["weekly", dueWeekly(now, deps.tz)]] as const) {
 				if (!Number.isFinite(due.to) || existsSync(join(folder(k), `${due.id}.json`))) continue;
-				if (due.to < startedAt && ids(k).length === 0) {
-					if (!skipLogged.has(k)) { skipLogged.add(k); deps.log(`digest: first ${k} waits for a window that ends after the agent started (${due.id} ended before it)`); }
+				// No marker after a failed write on an empty store: wait (never build unwatched windows); legacy stores pass.
+				if ((marker.state === "at" && !(due.from >= marker.at)) || (marker.state === "none" && ids("daily").length === 0 && ids("weekly").length === 0)) {
+					if (!skipLogged.has(k)) { skipLogged.add(k); deps.log(`digest: first ${k} waits for a window that starts after the first start (${due.id} starts before it)`); }
 					continue;
 				}
 				try { await build(k, due); }
@@ -708,6 +741,9 @@ export function createDigests(deps: DigestDeps) {
 		let start = from ?? lastLooked(who) ?? now - SINCE_DEFAULT_MS, note: string | undefined;
 		if (typeof start !== "number" || !Number.isFinite(start) || start >= now) { start = now - SINCE_DEFAULT_MS; note = "the time asked was not a past time: the last 24 hours are shown"; }
 		else if (start < now - SINCE_MAX_MS) { start = now - SINCE_MAX_MS; note = "clamped to the last 30 days"; }
+		// Ruling O: a window that starts before the first-start marker reaches back past what the digest holds.
+		const m = readMarker();
+		if (m.state === "at" && start < m.at) note = [note, `records before ${localStamp(m.at, deps.tz)} not held (the digest started then)`].filter(Boolean).join("; ");
 		const d = buildDigest("since", start, now, await readSources({ ...deps, decisions: dec.list }, start, now), now);
 		return note ? { ...d, note } : d;
 	}

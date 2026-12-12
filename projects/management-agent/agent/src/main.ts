@@ -1214,7 +1214,7 @@ createServer(guarded(async (req, res) => {
 })).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase ${AGENT_PHASE}: changes need the owner's passkey approval, sandbox work within quota runs by policy; TTL ${APPROVAL_TTL_S} s) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
 
 // The digest timer (digest-wire.ts), after the duties: every minute it builds the latest due daily or weekly digest that has
-// no file yet (a missed one after downtime included; on an empty store only windows that end after this start). The first tick waits a minute so the broker and the store have settled.
+// no file yet (a missed one after downtime included; never a window starting before the store's first-start marker, Ruling O). The first tick waits a minute so the broker and the store have settled.
 log(digestLine(DIGEST));
 if (DIGEST === "on") setTimeout(() => { const go = () => { digests.tick().catch((e: any) => log(`digest: tick failed: ${String(e?.message ?? e).slice(0, 120)}`)); }; go(); setInterval(go, 60_000); }, 60_000);
 

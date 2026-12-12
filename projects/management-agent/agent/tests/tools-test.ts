@@ -1174,7 +1174,9 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 			throw Object.assign(new Error(`broker: no verb ${p}`), { status: 404 });
 		};
 		const clock = { t: T };
-		const store = createDigests({ broker, reports: () => [], ledger: () => ({ byId: {} }), duties: () => ({}), model: async () => [], now: () => clock.t, dir, tz: TZ, log: () => {}, mode: "on" });
+		const store = createDigests({ broker, reports: () => [], ledger: () => ({ byId: {} }), duties: () => ({}), model: async () => [], now: () => clock.t, dir, tz: TZ, log: () => {}, mode: "on",
+			// Ruling O: the agent "started" well before the window, so the fresh store's first-start marker does not skip it.
+			startedAt: T - 7 * 24 * 3600_000 });
 		const realFetch2 = globalThis.fetch;
 		(globalThis as any).fetch = async () => new Response("{}", { status: 200 });
 		try {

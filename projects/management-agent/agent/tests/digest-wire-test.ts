@@ -98,6 +98,10 @@ function deps(dir: string, o: Partial<DigestDeps> & { clock?: { t: number }; bro
 		duties: () => ({ health: { ok: true }, storage: { ok: false, summary: GUEST_TEXT }, firmware: { ok: true, pending: true } }),
 		model: async (p: string) => { modelCalls.push(p); return ["One incident in the period."]; },
 		now: () => clock.t, dir, tz: TZ, log: (m: string) => logs.push(m), mode: "on",
+		// Ruling O: a fresh store writes the first-start marker at this start, and only windows STARTING at or after it are
+		// built. The schedule tests below are about the schedule, so their agent "started" long before; the first-start tests
+		// pass `startedAt: undefined` (the production default: the clock when createDigests is called).
+		startedAt: at("2026-01-01T00:00:00Z"),
 		...o,
 	};
 	return { d, clock, modelCalls, logs };
@@ -173,8 +177,7 @@ async function main() {
 	] as const) {
 		const dir = scratch(), clock = { t: at(start) }, x = deps(dir, { clock });
 		const g = createDigests(x.d);
-		await g.tick(); // empty store, started at 12:00: the first-run rule builds nothing for the window that ended at 09:00
-		check(`${name}: the first tick on an empty store after 09:00 builds nothing`, files(dir, "daily").length === 0, JSON.stringify(files(dir, "daily")));
+		await g.tick(); // the first tick builds the latest missed daily (the day of `start`; the agent "started" in January): drop it from the count
 		const first = files(dir, "daily")[0];
 		const builtAt: Record<string, number> = {};
 		for (clock.t = at(start) + MIN; clock.t <= at(end); clock.t += 15 * MIN) {
@@ -537,42 +540,67 @@ async function main() {
 		check("6b since: lines are unmarked (no previous live view to compare with)", sv.sections.waiting.lines.every((l: unknown) => typeof l === "string"));
 	}
 
-	// ---- final review Important 1: first-run honesty (an empty store builds no window that ended before the agent started)
+	// ---- Ruling O (final review Important 1): the first-start marker. A fresh store writes /data/digests/first-start.json
+	// ({ at }) once; a due digest is built only when its window STARTS at or after it, so every stored digest was watched in full.
 	{
-		const fb = fakeBroker(), x = deps(scratch(), { broker: fb.get, clock: { t: at("2026-12-14T15:00:00Z") } }); // a Monday, after 09:00
+		const marker = (dir: string) => JSON.parse(readFileSync(join(dir, "first-start.json"), "utf8"));
+		const fb = fakeBroker(), x = deps(scratch(), { broker: fb.get, clock: { t: at("2026-12-14T15:00:00Z") }, startedAt: undefined }); // a Monday, after 09:00
 		const g = createDigests(x.d); // startedAt defaults to now: 15:00
 		await g.tick(); x.clock.t += MIN; await g.tick();
-		check("first run: an empty store started after Monday 09:00 builds neither the daily nor the weekly that ended before the start",
+		const m0 = marker(x.d.dir);
+		check("first start: the marker is written on the first run against an empty store, at the agent's start", m0.at === "2026-12-14T15:00:00.000Z", JSON.stringify(m0));
+		check("first start: no digest whose window started before the marker (daily from 13 Dec 09:00, weekly from 7 Dec 09:00)",
 			files(x.d.dir, "daily").length === 0 && files(x.d.dir, "weekly").length === 0, JSON.stringify([files(x.d.dir, "daily"), files(x.d.dir, "weekly")]));
-		check("first run: nothing is read from the broker and the model is not asked for a skipped window", fb.calls.length === 0 && x.modelCalls.length === 0, JSON.stringify(fb.calls));
-		check("first run: the skip is logged once per kind, not every minute", x.logs.filter((l) => /first daily waits/.test(l)).length === 1 && x.logs.filter((l) => /first weekly waits/.test(l)).length === 1, JSON.stringify(x.logs));
-		x.clock.t = at("2026-12-15T08:59:00Z"); await g.tick();
-		check("first run: still nothing at 08:59 the next day", files(x.d.dir, "daily").length === 0);
+		check("first start: nothing is read from the broker and the model is not asked for a skipped window", fb.calls.length === 0 && x.modelCalls.length === 0, JSON.stringify(fb.calls));
+		check("first start: the skip is logged once per kind, not every minute", x.logs.filter((l) => /first daily waits/.test(l)).length === 1 && x.logs.filter((l) => /first weekly waits/.test(l)).length === 1, JSON.stringify(x.logs));
 		x.clock.t = at("2026-12-15T09:00:00Z"); await g.tick();
-		check("first run: the first daily is the next 09:00 (window 14 Dec 09:00 to 15 Dec 09:00); the weekly still waits",
-			files(x.d.dir, "daily").join() === "2026-12-15.json" && files(x.d.dir, "weekly").length === 0, JSON.stringify([files(x.d.dir, "daily"), files(x.d.dir, "weekly")]));
-		x.clock.t = at("2026-12-21T09:00:00Z"); await g.tick();
-		check("first run: the first weekly is the next Monday 09:00 (2026-W52)", files(x.d.dir, "weekly").join() === "2026-W52.json", JSON.stringify(files(x.d.dir, "weekly")));
-		// Once a kind has a stored digest, catch-up after downtime works as before: a new process started late builds the latest missed one.
-		const y = deps(x.d.dir, { clock: { t: at("2026-12-23T15:00:00Z") } });
-		await createDigests(y.d).tick();
-		check("first run: with a stored daily, a late-started process catches up the latest missed daily", files(x.d.dir, "daily").includes("2026-12-23.json"), JSON.stringify(files(x.d.dir, "daily")));
+		check("first start: the next 09:00's daily (window from 14 Dec 09:00, before the marker at 15:00) is skipped too", files(x.d.dir, "daily").length === 0, JSON.stringify(files(x.d.dir, "daily")));
+		// A restart (a new process, a later start) keeps the marker: nothing slips with each deploy.
+		const y = deps(x.d.dir, { clock: { t: at("2026-12-16T08:00:00Z") }, startedAt: undefined });
+		const gy = createDigests(y.d);
+		await gy.tick();
+		check("first start: a restart does not rewrite the marker", marker(x.d.dir).at === "2026-12-14T15:00:00.000Z", JSON.stringify(marker(x.d.dir)));
+		y.clock.t = at("2026-12-16T09:00:00Z"); await gy.tick();
+		check("first start: the first daily is the first window starting after the marker (16 Dec: 15 Dec 09:00 to 16 Dec 09:00)", files(x.d.dir, "daily").join() === "2026-12-16.json", JSON.stringify(files(x.d.dir, "daily")));
+		y.clock.t = at("2026-12-21T09:00:00Z"); await gy.tick();
+		check("first start: the weekly of 14-21 Dec (started 09:00, before the marker) is skipped", files(x.d.dir, "weekly").length === 0, JSON.stringify(files(x.d.dir, "weekly")));
+		y.clock.t = at("2026-12-28T09:00:00Z"); await gy.tick();
+		check("first start: the first weekly is the first week starting after the marker (2026-W53)", files(x.d.dir, "weekly").join() === "2026-W53.json", JSON.stringify(files(x.d.dir, "weekly")));
+		// Downtime catch-up later: a process started late builds the latest missed daily (it starts after the marker).
+		const z = deps(x.d.dir, { clock: { t: at("2026-12-31T15:00:00Z") }, startedAt: undefined });
+		await createDigests(z.d).tick();
+		check("first start: later downtime still catches up the latest missed daily", files(x.d.dir, "daily").includes("2026-12-31.json") && marker(x.d.dir).at === "2026-12-14T15:00:00.000Z", JSON.stringify(files(x.d.dir, "daily")));
 
-		// Started before 09:00, ticking at 09:00: built (the window ends after the start).
-		const early = deps(scratch(), { clock: { t: at("2026-12-14T08:59:00Z") } });
+		// Started before 09:00 the day before: the 09:00 daily of the next day is the first (its window starts after the start).
+		const early = deps(scratch(), { clock: { t: at("2026-12-13T08:59:00Z") }, startedAt: undefined });
 		const ge = createDigests(early.d);
 		await ge.tick();
-		check("first run: started 08:59 on an empty store, the 08:59 tick builds nothing", files(early.d.dir, "daily").length === 0 && files(early.d.dir, "weekly").length === 0);
+		early.clock.t = at("2026-12-13T09:00:00Z"); await ge.tick();
+		check("first start: started 08:59, the 09:00 daily (window from the day before) is skipped", files(early.d.dir, "daily").length === 0);
 		early.clock.t = at("2026-12-14T09:00:00Z"); await ge.tick();
-		check("first run: started 08:59, the 09:00 tick builds the daily and (Monday) the weekly", files(early.d.dir, "daily").join() === "2026-12-14.json" && files(early.d.dir, "weekly").join() === "2026-W51.json", JSON.stringify([files(early.d.dir, "daily"), files(early.d.dir, "weekly")]));
+		check("first start: the next day's daily (window from 13 Dec 09:00, after the 08:59 start) is built", files(early.d.dir, "daily").join() === "2026-12-14.json", JSON.stringify(files(early.d.dir, "daily")));
 
-		// An explicit start (main.ts may pass its own) and a non-finite one (taken again at the first finite tick: never fails open).
-		const exp = deps(scratch(), { clock: { t: at("2026-12-14T15:00:00Z") }, startedAt: at("2026-12-14T08:00:00Z") });
-		await createDigests(exp.d).tick();
-		check("first run: an explicit start before the window's end builds it", files(exp.d.dir, "daily").join() === "2026-12-14.json");
-		const nan = deps(scratch(), { clock: { t: at("2026-12-14T15:00:00Z") }, startedAt: Number.NaN });
-		await createDigests(nan.d).tick();
-		check("first run: a non-finite start is the first tick's time (nothing built for earlier windows)", files(nan.d.dir, "daily").length === 0 && files(nan.d.dir, "weekly").length === 0);
+		// A store with digests but no marker (written before Ruling O) gets no marker and keeps catching up.
+		const old = scratch(); mkdirSync(join(old, "daily"), { recursive: true }); writeFileSync(join(old, "daily", "2026-12-10.json"), "{}");
+		const ox = deps(old, { clock: { t: at("2026-12-14T15:00:00Z") }, startedAt: undefined });
+		await createDigests(ox.d).tick();
+		check("first start: a store that already holds digests gets no marker and catches up as before", !existsSync(join(old, "first-start.json")) && files(old, "daily").includes("2026-12-14.json"), JSON.stringify(files(old, "daily")));
+		// An unreadable marker: nothing is built (fail closed), it is not rewritten, and the log says so once.
+		const bad = scratch(); writeFileSync(join(bad, "first-start.json"), "not json");
+		const bx = deps(bad, { clock: { t: at("2026-12-14T15:00:00Z") } });
+		const gb = createDigests(bx.d); await gb.tick(); bx.clock.t += MIN; await gb.tick();
+		check("first start: an unreadable marker builds nothing, is kept as it is, and is logged once",
+			files(bad, "daily").length === 0 && readFileSync(join(bad, "first-start.json"), "utf8") === "not json" && bx.logs.filter((l) => /first-start\.json/.test(l)).length === 1, JSON.stringify(bx.logs));
+		// Off: no marker written.
+		const offd = scratch();
+		await createDigests({ ...deps(offd, { startedAt: undefined }).d, mode: "off" }).tick();
+		check("first start: digest off writes no marker", !existsSync(join(offd, "first-start.json")));
+
+		// The live view: a window starting before the marker carries a note; one starting after it does not.
+		const sv = await createDigests(y.d).since(at("2026-12-14T09:00:00Z"), "session");
+		check("first start: the live view from before the marker says records before it are not held", typeof sv.note === "string" && /records before 2026\.12\.14 15:00 not held/.test(sv.note), String(sv.note));
+		const sv2 = await createDigests(y.d).since(at("2026-12-15T09:00:00Z"), "session");
+		check("first start: the live view from after the marker has no such note", !/not held/.test(String(sv2.note ?? "")), String(sv2.note));
 	}
 
 	// ---- final review minor 3: a VM whose name fails NAME_RE (a space) is still counted, by its uuid, never as "up"
