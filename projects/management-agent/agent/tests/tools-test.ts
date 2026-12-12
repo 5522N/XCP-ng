@@ -404,6 +404,30 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 }
 
 {
+	// Quiet hours (broker quiet-hours.ts, 2026-12-12): a host plan approved between 21:30 and 09:00 is HELD by the broker:
+	// execute answers 423 and the plan stays approved with held_until. The waiting call must not retry for half an hour, loop
+	// or report "did not run it": it reads the plan, sees the hold and returns at once (the broker starts it at 09:00), so the
+	// conversation is not kept busy all night. Executed exactly once.
+	const held = plan("approved", { verb: "host_maintenance", summary: "HOST MAINTENANCE reboot", held_until: "2027-01-15T09:00:00.000Z", hold_reason: "quiet hours (21:30-09:00): starts at 09:00", held: "held until 09:00 (quiet hours)" });
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (u.endsWith("/execute") ? { status: 423, body: { error: "plan p-abcdefghij is held: quiet hours (21:30-09:00): starts at 09:00; the broker starts it itself then" } }
+		: m === "GET" && u.endsWith("/v1/plans/p-abcdefghij") ? { status: 200, body: held } : { status: 404, body: {} });
+	const out = await tool("ops", "host_maintenance").execute({ mode: "reboot", reason: "fit a fan" }, fakeApi({ phase: "approval", plan_id: "p-abcdefghij" }), {});
+	const txt = String(out?.output?.[0]?.text ?? "");
+	check("quiet hours: a held host plan (423 + held_until) ends the call at once, not an error, saying it starts at 09:00 by itself; executed once",
+		out?.kind !== "sleep" && out?.isError !== true && /held/i.test(txt) && /09:00/.test(txt) && /quiet hours/.test(txt) && !/did not run it/.test(txt)
+		&& brokerCalls.filter((c) => c.url.endsWith("/execute")).length === 1, JSON.stringify(out).slice(0, 300));
+	// The minute loop leaves held plans to the broker (no execute every minute all night).
+	const { startApprovedHarnessPlans } = await import("../src/ui.ts");
+	brokerCalls.length = 0;
+	brokerReply = (m, u) => (m === "GET" && u.includes("/v1/plans?status=approved") ? { status: 200, body: [{ id: "p-consoleaaaaa", status: "approved", key: "console-maint-1", held_until: "2027-01-15T09:00:00.000Z" }] }
+		: u.endsWith("/execute") ? { status: 423, body: { error: "held" } } : { status: 404, body: {} });
+	const r = await startApprovedHarnessPlans({ url: "http://broker.invalid", token: "t" }, () => {});
+	check("quiet hours: the agent's minute loop does not execute a plan the broker holds for quiet hours",
+		brokerCalls.filter((c) => c.url.endsWith("/execute")).length === 0 && r.started === 0, JSON.stringify({ r, calls: brokerCalls.map((c) => c.url) }));
+}
+
+{
 	// H09 (E002): the refusal after a failed execute named the owner as the approver for every plan; a policy approval
 	// (sandbox inside the quota, a guard-finding contain) is not the owner's.
 	const fail500 = async (decision: any) => {

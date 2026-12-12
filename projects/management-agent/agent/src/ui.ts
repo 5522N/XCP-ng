@@ -366,7 +366,11 @@ export function createUi(d: Deps) {
 				// A host plan can run for days (a power-off waits for the owner), so it must not fall off the 10 newest
 				// decisions: `running` lists every executing or resuming host plan whatever its age, and `recent` leaves them out.
 				const running = all.filter((x) => (x.status === "executing" || x.status === "resuming") && HOST_PLAN_VERBS.has(x.verb));
-				json(res, 200, { pending, recent: all.filter((x) => !pending.includes(x) && !running.includes(x)).slice(0, 10), running });
+				// Quiet hours: a plan held until 09:00 can wait 11 hours, so it is listed first in `recent` whatever its age (its
+				// row carries the withdraw button), then the 10 newest other decisions as before.
+				const rest = all.filter((x) => !pending.includes(x) && !running.includes(x));
+				const held = rest.filter((x) => x.status === "approved" && typeof x.held_until === "string");
+				json(res, 200, { pending, recent: [...held, ...rest.filter((x) => !held.includes(x)).slice(0, 10)], running });
 			} catch (e: any) { json(res, 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
@@ -424,7 +428,9 @@ export function createUi(d: Deps) {
 						json(res, 200, { plan: ran, wake: "delivered: started by the console" });
 					} catch (e: any) {
 						d.log(`ui: plan ${id} approved; not started yet (${String(e?.message ?? e).slice(0, 120)}): the agent retries every minute`);
-						json(res, 200, { plan, wake: "approved: it starts as soon as the operation lock is free" });
+						// Quiet hours: the broker answers 423 for a plan it holds until 09:00 (approve already set held_until).
+						const held = typeof plan?.held_until === "string";
+						json(res, 200, { plan, wake: held ? "approved: held until 09:00 (quiet hours); the broker starts it then" : "approved: it starts as soon as the operation lock is free" });
 					}
 					return true;
 				}
@@ -574,6 +580,9 @@ export async function startApprovedHarnessPlans(broker: BrokerConfig, log: (m: s
 	let started = 0, waiting = 0;
 	for (const p of Array.isArray(list) ? list : []) {
 		if (p?.status !== "approved" || !runsAfterApproval(p.key) || !/^p-[a-z0-9]{6,40}$/.test(String(p.id))) continue;
+		// Quiet hours: a plan the broker holds until 09:00 is the broker's to start (it does so itself); executing it every
+		// minute all night would only collect 423s.
+		if (typeof p.held_until === "string") continue;
 		try { await brokerPost(broker, `plans/${p.id}/execute`, {}); started++; log(`approved plan ${p.id} started`); }
 		catch (e: any) { waiting++; if (e?.status !== 423) log(`approved plan ${p.id} not started: ${String(e?.message ?? e).slice(0, 160)}`); }
 	}

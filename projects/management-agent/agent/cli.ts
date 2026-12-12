@@ -99,7 +99,9 @@ export function formatWatch(j: any): string[] {
 }
 /** `approvals`: one line per plan (the summary is the broker's text, which quotes agent-supplied arguments). */
 export function formatApprovals(j: any): string[] {
-	const line = (p: any) => oneLine(`${p.id}  ${String(p.status).padEnd(11)} ${p.summary}${p.status === "pending" ? `  (expires ${p.expires})` : ""}`);
+	// Quiet hours: the broker's `starts` (pending host card) and `held` (approved, held until 09:00) texts, when present.
+	const line = (p: any) => oneLine(`${p.id}  ${String(p.status).padEnd(11)} ${p.summary}${p.status === "pending" ? `  (expires ${p.expires})` : ""}`
+		+ `${typeof p.starts === "string" ? `  (starts ${p.starts})` : ""}${typeof p.held === "string" ? `  (${p.held})` : ""}`);
 	const lines = j.pending.length ? ["waiting for the owner:", ...j.pending.map(line)] : ["nothing waiting for the owner"];
 	// Running host plans (host_maintenance, host_guests_up, host_firmware) are kept out of `recent` by the agent, so list them
 	// here with their verb: `cli.ts stop PLAN` needs the id, and a power-off cycle can run for days.

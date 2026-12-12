@@ -102,6 +102,13 @@ const appr = formatApprovals({
 	pending: [{ id: "p-abcdefghij", status: "pending", summary: `Start lab-a${ESCS}\n${FORGED}`, expires: "2026-12-01T11:00:00Z" }],
 	recent: [{ id: "p-klmnopqrst", status: "done", summary: "Reboot lab-b\r" }],
 });
+// Quiet hours: a pending host card says when it would start; an approved plan held by the broker says "held until 09:00 (quiet hours)".
+const apprQ = formatApprovals({
+	pending: [{ id: "p-abcdefghik", status: "pending", summary: "HOST MAINTENANCE reboot", expires: "2027-01-15T22:00:00Z", starts: "at 09:00 if approved now (quiet hours 21:30-09:00)" }],
+	recent: [{ id: "p-klmnopqrsu", status: "approved", summary: "HOST MAINTENANCE poweroff", held_until: "2027-01-15T09:00:00.000Z", held: "held until 09:00 (quiet hours)" }],
+});
+check("approvals (quiet hours): the pending card says when it would start, the held plan says held until 09:00 (quiet hours)",
+	/starts at 09:00 if approved now/.test(apprQ.find((l) => l.includes("p-abcdefghik")) ?? "") && /held until 09:00 \(quiet hours\)/.test(apprQ.find((l) => l.includes("p-klmnopqrsu")) ?? ""), JSON.stringify(apprQ));
 check("approvals: no control character, one line per plan plus two headers", controlsIn(appr.join("\n")) === 0 && appr.join("\n").split("\n").length === 4, JSON.stringify(appr));
 
 // Phase 10 stage 4: `activity` prints guest output only with --output, and every line is escaped.

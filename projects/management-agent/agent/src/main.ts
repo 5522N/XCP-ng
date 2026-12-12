@@ -444,7 +444,10 @@ async function entriesOf(name: string, after: number, limit: number) {
 }
 async function approvalsList() {
 	const all = (await brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "plans")) as any[];
-	const view = (p: any) => ({ id: p.id, status: p.status, summary: p.summary, created: p.created, expires: p.expires, decision: p.decision?.kind, decided: p.decision?.at });
+	// Quiet hours: `held` ("held until 09:00 (quiet hours)") on an approved host plan the broker holds, `starts` on a pending
+	// host card (when it would start if approved now); both are the broker's own text, absent otherwise.
+	const view = (p: any) => ({ id: p.id, status: p.status, summary: p.summary, created: p.created, expires: p.expires, decision: p.decision?.kind, decided: p.decision?.at,
+		...(typeof p.held === "string" ? { held: p.held } : {}), ...(typeof p.starts === "string" ? { starts: p.starts } : {}) });
 	const pending = all.filter((x) => x.status === "pending" && Date.parse(x.expires) > Date.now());
 	return { pending: pending.map(view), recent: all.filter((x) => !pending.includes(x)).slice(0, 10).map(view),
 		note: "Only the owner can approve, with Touch ID in the web console at http://localhost:8470." };
