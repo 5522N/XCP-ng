@@ -46,9 +46,10 @@ import { hardwareSelftest } from "./hardware-selftest.ts";
 import { metricsSelftest } from "./metrics-selftest.ts";
 import { causesSelftest } from "./causes-selftest.ts";
 import { availabilitySelftest, availabilityWireSelftest } from "./availability-selftest.ts";
-import { capacitySelftest } from "./capacity-selftest.ts";
+import { capacitySelftest, capacityWireSelftest } from "./capacity-selftest.ts";
 import { openMetrics, type Metrics } from "./metrics.ts";
-import { bootCheck, createSeen, createVmCollector, metricsView, MetricsQueryError } from "./metrics-wire.ts";
+import { bootCheck, capacityView, CapacityError, createCapacityCache, createSeen, createVmCollector, metricsView, MetricsQueryError } from "./metrics-wire.ts";
+import { logInWindow, parseWindow, WindowError } from "./history-window.ts";
 import { openAvailability, type Availability } from "./availability.ts";
 import { arcGapsView, AvailabilityQueryError, availabilityView, collectorVm, createAvailabilityStep, outagesView, type InvRead, type RouteDeps, type VmSeen } from "./availability-wire.ts";
 import { createPush, vmNamesForScrub } from "./push.ts";
@@ -951,7 +952,10 @@ async function srs() {
 		.filter((s) => s.size > 0 && s.SR_type !== "udev")
 		.map((s) => ({ name: s.name_label, uuid: s.uuid, type: s.SR_type, size_gib: GiB(s.size),
 			allocated_gib: GiB(s.usage), physical_used_gib: GiB(s.physical_usage),
-			physical_used_pct: Math.round((s.physical_usage / s.size) * 1000) / 10 })));
+			physical_used_pct: Math.round((s.physical_usage / s.size) * 1000) / 10,
+			// Digest (roadmap 2.8): the same figures in bytes, for sr.<uuid>.used and /v1/capacity (GiB to 0.1 is ~100 MiB of
+			// rounding, which would show as noise in a 7-day growth fit).
+			size_bytes: Number(s.size), physical_used_bytes: Number(s.physical_usage), allocated_bytes: Number(s.usage) })));
 }
 async function networks() {
 	return cached("networks", 60_000, async () => {
@@ -1216,6 +1220,12 @@ export function recentEntries(text: string, n: number): { day: string | null; te
 	// Preamble paragraphs before the first day heading are not entries (unless there are no headings).
 	const dated = out.filter((e) => e.day !== null);
 	return (dated.length ? dated : out).slice(-n);
+}
+/** GET /v1/log?from&to: the LOG.md entries in the window (local times), at most 500, with truncated_before. */
+function logWindow(from: number, to: number) {
+	const file = process.env.BROKER_LOG_FILE ?? join(PROJECT, "LOG.md");
+	const w = logInWindow(recentEntries(readFileSync(file, "utf8"), Number.MAX_SAFE_INTEGER), from, to);
+	return { file: process.env.BROKER_LOG_FILE ? "test log" : "projects/xcpng-migration/LOG.md", from: new Date(from).toISOString(), to: new Date(to).toISOString(), ...w };
 }
 function logEntries(n: number) {
 	const file = process.env.BROKER_LOG_FILE ?? join(PROJECT, "LOG.md");
@@ -1722,6 +1732,23 @@ async function metricsRoute(q: URLSearchParams) {
 		throw e;
 	}
 }
+/** The capacity route's XO readers (the broker's cached reads; capacityView bounds each to 10 s). A variable only so the
+ *  self-test can put fakes in. */
+let capacitySources = { vms: async () => (await vms()) as any[], host: async () => (await host()) as any, srs: async () => (await srs()) as any[] };
+const capacityCache = createCapacityCache();
+/** GET /v1/capacity (metrics-wire.ts capacityView): read-only; the store is used through query() alone. 503 with METRICS_OFF=1. */
+async function capacityRoute(q: URLSearchParams) {
+	try {
+		return await capacityView(q, { metrics: metricsStore, off: metricsOff(), cache: capacityCache, vms: () => capacitySources.vms(), host: () => capacitySources.host(), srs: () => capacitySources.srs() });
+	} catch (e) {
+		if (e instanceof CapacityError) throw new VerbError(e.status, e.message);
+		throw e;
+	}
+}
+/** The digest's window on /v1/plans and /v1/log (history-window.ts): null without from/to; a loose time is HTTP 400. */
+function routeWindow(q: URLSearchParams) {
+	try { return parseWindow(q, Date.now(), 24 * 3600e3); } catch (e) { if (e instanceof WindowError) throw new VerbError(400, e.message); throw e; }
+}
 // ---------------------------------------------------------------------------------------------------
 // VM history and availability (roadmap 2.5 + 2.6, availability.ts + availability-wire.ts): outages recorded live by the
 // per-VM collector's step, with causes from the cause log; the owner's re-class requests (availability-ctl.sh mark) in
@@ -1809,6 +1836,8 @@ function startMetrics() {
 			return list.map(collectorVm);
 		},
 		stats: (uuid: string) => xo(`vms/${uuid}/stats?granularity=seconds`),
+		// Digest (roadmap 2.8): sr.<uuid>.used, hourly, from the cached SR list (the collector bounds the read).
+		srs: async () => (await srs()).map((s: any) => ({ uuid: String(s.uuid), physical_used_bytes: Number(s.physical_used_bytes) })),
 		patchHeld: () => patchLockHeld(PATCH_LOCK),
 		every5: async () => {
 			const h = await within(host(), 10_000, "XO host");
@@ -2069,7 +2098,8 @@ const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/health$/, () => health()],
 	[/^\/v1\/backups$/, () => backups()],
 	[/^\/v1\/patch-status$/, () => patchStatus()],
-	[/^\/v1\/log$/, (q) => logEntries(Math.min(Math.max(Number(q.get("entries") ?? 10) || 10, 1), 100))],
+	// ?from=ISO&to=ISO (digest): the entries in that window instead of the last N, with truncated_before (history-window.ts).
+	[/^\/v1\/log$/, (q) => { const w = routeWindow(q); return w ? logWindow(w.from, w.to) : logEntries(Math.min(Math.max(Number(q.get("entries") ?? 10) || 10, 1), 100)); }],
 	[/^\/v1\/lock$/, () => lockStatus()],
 	// Sandboxes and quota use (PHASE7.md); one sandbox by name (only tagged sandboxes), for the agent's pi-env.
 	[/^\/v1\/sandboxes$/, async () => {
@@ -2098,6 +2128,8 @@ const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/hardware$/, () => (hardware ? hardware.status() : { running: false })],
 	// Wave 1.1: the history (?series=<names or prefix*>&from&to&points, ?list=1); {off:true} with METRICS_OFF=1.
 	[/^\/v1\/metrics$/, (q) => metricsRoute(q)],
+	// Daily/weekly digest (roadmap 2.8): capacity for ?from&to (default the last 24 h), cached 60 s per window; 503 with METRICS_OFF=1.
+	[/^\/v1\/capacity$/, (q) => capacityRoute(q)],
 	// Roadmap 2.5/2.6: availability figures and badges (?vm=<uuid|name>&days=7|30), outages (?from&to&vm), the Arc gap ledger
 	// (?from&to&format=json|csv). {error:"availability unavailable"} with AVAILABILITY_OFF=1 or no store. Read-only: re-classing
 	// is the owner's availability-ctl.sh on the Mac (the container has no access to that folder).
@@ -2128,13 +2160,14 @@ const ROUTES: [RegExp, Route][] = [
 		return withXoUpdates(v, true);
 	}],
 	[new RegExp(`^/v1/vms/${VM_NAME}/activity$`), (q, m) => vmActivity(vmNameParam(m[1]), STATE_DIR, Math.min(500, Math.max(1, Number(q.get("n")) || 100)))],
-	[/^\/v1\/plans$/, (q) => P().list(q.get("status") ?? undefined)],
+	// ?from=ISO&to=ISO (digest): {plans, from, to, truncated_before} for the plans touching that window; without them, as before.
+	[/^\/v1\/plans$/, (q) => { const w = routeWindow(q); return w ? P().listWindow(w.from, w.to, q.get("status") ?? undefined) : P().list(q.get("status") ?? undefined); }],
 	// Phase 10 stage 3: delegated windows, newest first (?open=1: only the open ones).
 	[/^\/v1\/delegations$/, (q) => (q.get("open") === "1" ? W().open() : W().list())],
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps", "/v1/capacity"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -2614,6 +2647,26 @@ async function selftest(): Promise<number> {
 			check("metrics route: 80 series x 1,000 points answer end to end (query, scrubbing, JSON) in under 1 s, every number intact",
 				wide.status === 200 && wj?.series?.length === 80 && pts >= 80 * 900 && intact && wideMs < 1000, `${wideMs} ms, ${wide.text.length} bytes, ${pts} points`);
 		} finally { metricsStore = null; metricsVmNames = wantNames; ms.close(); }
+	}
+	{
+		// Digest Task 2: the real routes through the server. METRICS_OFF=1 makes /v1/capacity a 503 "metrics off"; /v1/plans and
+		// /v1/log answer as before without from/to, and with them an object carrying truncated_before; a loose time is 400.
+		const wantOff = process.env.METRICS_OFF;
+		process.env.METRICS_OFF = "1";
+		let off: { status: number; text: string };
+		try { off = await get("/v1/capacity"); } finally { if (wantOff === undefined) delete process.env.METRICS_OFF; else process.env.METRICS_OFF = wantOff; }
+		let oj: any; try { oj = JSON.parse(off.text); } catch {}
+		check("capacity route: METRICS_OFF=1 through the real server is HTTP 503 {error:'metrics off'}", off.status === 503 && oj?.error === "metrics off", `${off.status} ${off.text.slice(0, 120)}`);
+		const W = "from=2026-12-11T09:00:00Z&to=2026-12-12T09:00:00Z";
+		const pAll = await get("/v1/plans"), pWin = await get(`/v1/plans?${W}`);
+		let pa: any, pwj: any; try { pa = JSON.parse(pAll.text); pwj = JSON.parse(pWin.text); } catch {}
+		check("plans route: no window is the plain list as before; a window gives {plans, truncated_before}",
+			pAll.status === 200 && Array.isArray(pa) && pWin.status === 200 && Array.isArray(pwj?.plans) && "truncated_before" in pwj, `${pAll.status} ${pWin.status} ${pWin.text.slice(0, 160)}`);
+		const lAll = await get("/v1/log?entries=5"), lWin = await get(`/v1/log?${W}`), lBad = await get("/v1/log?from=yesterday");
+		let la: any, lwj: any; try { la = JSON.parse(lAll.text); lwj = JSON.parse(lWin.text); } catch {}
+		check("log route: no window answers as before; a window gives entries and truncated_before; a loose time is 400",
+			lAll.status === 200 && Array.isArray(la?.entries) && !("truncated_before" in la) && lWin.status === 200 && Array.isArray(lwj?.entries) && "truncated_before" in lwj && lBad.status === 400,
+			`${lAll.status} ${lWin.status} ${lBad.status} ${lWin.text.slice(0, 160)}`);
 	}
 	{
 		// Roadmap 2.5/2.6: the availability routes end to end (the real routes, send() and its scrubbing) on a scratch store with a
@@ -3635,6 +3688,8 @@ async function selftest(): Promise<number> {
 		await availabilityWireSelftest(check);
 		// Roadmap 2.8: the digest's capacity maths (capacity-selftest.ts; pure inputs).
 		await capacitySelftest(check);
+		// Digest Task 2: the capacity route's body and the plans/log windows (capacity-selftest.ts; scratch store, fake XO).
+		await capacityWireSelftest(check);
 		await autopilotSelftest(check);
 		// The plan store's own checks (plans-selftest.ts: key namespaces, containment at dispatch, input limits, passkey store).
 		await plansSelftest(check);

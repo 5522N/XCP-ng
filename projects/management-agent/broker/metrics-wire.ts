@@ -5,7 +5,9 @@
 //   - createSeen / seenChange: "the last value seen" for marker sources that have no history of their own (the host's boot
 //     time, the BIOS thermal setting), kept in a small JSON file so a broker restart does not lose or invent a change;
 //   - biosThermal: the one value taken from the iLO's BIOS settings document;
-//   - metricsView: the body of GET /v1/metrics.
+//   - metricsView: the body of GET /v1/metrics;
+//   - srSamples and the collector's hourly SR step: sr.<uuid>.used for the digest's storage forecast;
+//   - capacityView: the body of GET /v1/capacity (the digest's capacity figures, capacity.ts).
 // Limits worth knowing:
 //  - Series are keyed by VM uuid, never by name (names change, and a name is guest-adjacent text); the route labels each
 //    vm.<uuid> by the VM's CURRENT name, or by the uuid when the VM is gone, so a destroyed VM's history never shows under
@@ -17,6 +19,8 @@ import type { Readings } from "./hw-rules.ts";
 import type { Marker, Metrics, Sample } from "./metrics.ts";
 import type { VmSeen } from "./availability-wire.ts";
 import { metricsFromStats, type Metrics as VmMetrics } from "./sbxmon.ts";
+import { buildCapacity, type Capacity, type Series } from "./capacity.ts";
+import { parseWindow, WindowError } from "./history-window.ts";
 
 /** A VM uuid as XAPI prints it (lower case after .toLowerCase()); the only form that reaches a series name or an XO path. */
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -65,6 +69,17 @@ export function hwSamples(r: Pick<Readings, "sensors" | "fans" | "ctrl">, o: { a
 	return out;
 }
 
+/** The sr.<uuid>.used samples of one SR read (bytes physically used: what fills the disk; thin-provisioned allocation is
+ *  not a fill level). A uuid that is not one, or a value that is not a finite number of bytes, adds nothing. */
+export function srSamples(srs: SrUsed[], at: number): Sample[] {
+	const out: Sample[] = [];
+	for (const s of Array.isArray(srs) ? srs : []) {
+		const u = String(s?.uuid ?? "").toLowerCase();
+		if (UUID_RE.test(u) && finite(s.physical_used_bytes) && s.physical_used_bytes >= 0) out.push({ series: `sr.${u}.used`, at, value: s.physical_used_bytes });
+	}
+	return out;
+}
+
 /** The six per-VM series of one VM's one-minute figures (null figures add nothing). uuid must already be checked. */
 export function vmSamples(uuid: string, m: VmMetrics, at: number): Sample[] {
 	const out: Sample[] = [];
@@ -109,7 +124,11 @@ export type CollectorDeps = {
 	 *  run reads the VM list only (power state and start time; no stats, no ssh, no inventory), so each patch reboot is timed
 	 *  by its own ticks instead of from before the run took the lock. Its errors are caught and logged. */
 	availability?: (list: VmSeen[] | null, at: number) => void;
+	/** Digest (roadmap 2.8): the SR list's physical use in bytes (the broker's cached SR read). Read by maintain() at most once
+	 *  per clock hour into sr.<uuid>.used; never by run() and never by the capacity route. */
+	srs?: () => Promise<SrUsed[]>;
 };
+export type SrUsed = { uuid: string; physical_used_bytes: number };
 export type CollectorVm = { uuid: string; running: boolean; tags?: string[]; power?: string; startTime?: number | null; name?: string };
 export type CollectResult = { vms: number; samples: number; skipped?: string; error?: string; failed?: number };
 
@@ -126,6 +145,9 @@ export function createVmCollector(d: CollectorDeps) {
 	};
 	const err = (e: unknown) => String((e as Error)?.message ?? e);
 	let inflight = false, lastMaintain = -Infinity;
+	/** The clock hour (epoch ms / 1 h) whose SR sample is stored; set only on success, so a failed read is retried at the next
+	 *  maintenance of the same hour. In memory: a broker restart may add a second sample in that hour (harmless for a fit). */
+	let srHour = -Infinity;
 
 	async function run(): Promise<CollectResult> {
 		const at = now();
@@ -182,6 +204,16 @@ export function createVmCollector(d: CollectorDeps) {
 	async function maintain(): Promise<void> {
 		lastMaintain = now();
 		try { d.metrics.rollup(); d.metrics.prune(); } catch (e) { log("maintain", `metrics: rollup/prune failed: ${err(e)}`); }
+		// Hourly SR use for the storage forecast. Hourly is plenty for a line fitted over 7 days, and 24 rows a day per SR keep
+		// the 400-day class small. It runs whatever patch.lock says: one cached SR list call is no per-VM stats request.
+		const hr = Math.floor(lastMaintain / 3600e3);
+		if (d.srs && hr !== srHour) {
+			try {
+				const xs = srSamples(await within(Promise.resolve().then(() => d.srs!()), d.timeoutMs ?? STATS_TIMEOUT_MS, "XO SR list"), lastMaintain);
+				if (xs.length) d.metrics.add(xs);
+				srHour = hr;
+			} catch (e) { log("srs", `metrics: SR list unreadable, SR use not recorded this hour yet: ${err(e)}`); }
+		}
 		if (d.every5) { try { await d.every5(); } catch (e) { log("every5", `metrics: 5-minute check failed: ${err(e)}`); } }
 	}
 	async function tick(): Promise<void> {
@@ -301,3 +333,130 @@ export async function metricsView(q: URLSearchParams, o: { metrics: Metrics | nu
 	}
 	return { series: res.series, markers: res.markers as Marker[], labels, ...(uniq.length > MAX_SERIES ? { truncated: true } : {}) };
 }
+
+
+// ---------------------------------------------------------------------------------------------------
+// GET /v1/capacity (daily/weekly digest, roadmap 2.8; spec "Broker: GET /v1/capacity" and rulings 1-3). Reads the history
+// store through query() only (typed so: no write method is reachable from here), the broker's cached VM, host and SR reads,
+// and hands plain numbers to capacity.ts buildCapacity.
+// Sources and units (the builder's calls, named in the answer's `notes`):
+//  - Host CPU: there is no host CPU series. vm.<uuid>.cpu is sbxmon.ts metricsFromStats' cpu_pct: the mean of XO's cpuUsage
+//    (or of the per-vCPU `cpus` figures), i.e. percent of the VM's OWN vCPUs (checked in code and the sbx-selftest fixture,
+//    not against a live capture). So cpu x vcpus / host threads is percent of host threads: no conversion here.
+//  - Only RUNNING non-sandbox VMs count, for vCPUs, configured memory and CPU (a halted VM's old history must not count).
+//  - Temperatures: hw.inlet, hw.cpu1, hw.cpu2 and hw.ctrl.slot (the iLO slot sensor, as the trend rule; hw.ctrl is the ssacli
+//    reading, a different offset). The previous window has the same length and ends 1 ms before `from`.
+//  - Tiers as /v1/metrics: raw within 48 h, else 5-minute rollups, hourly for wide answers; at most 1,000 points per series,
+//    so a capped answer is bucket MEANS: min, max and the CPU p95 are then extremes of means (a short peak reads lower).
+//  - Storage: the current size and use from the SR list; the forecast from sr.<uuid>.used over the 7 days ending at `to`.
+// ---------------------------------------------------------------------------------------------------
+
+/** HTTP-shaped refusal of the capacity route: 503 "metrics off", 400 for a bad window. */
+export class CapacityError extends Error { status: number; constructor(status: number, message: string) { super(message); this.status = status; } }
+export const CAPACITY_CACHE_MS = 60_000;
+/** At most this many windows cached: each caller-chosen from/to pair is a key, and the cache must not grow without bound. */
+export const CAPACITY_CACHE_MAX = 32;
+export const CAPACITY_SPAN_MS = 24 * 3600e3;
+export const CAPACITY_XO_TIMEOUT_MS = 10_000;
+const DAY_MS = 86400e3;
+export type CapacityCache = Map<string, { at: number; value: unknown }>;
+export function createCapacityCache(): CapacityCache { return new Map(); }
+export type CapacityVm = { uuid: string; power_state?: string; tags?: string[]; vcpus?: number | null; memory_gib?: number | null };
+export type CapacityHost = { cpu?: { threads?: number }; memory_gib?: { total?: number; used?: number } };
+export type CapacitySr = { name: string; uuid: string; size_bytes: number; physical_used_bytes: number; allocated_bytes?: number | null };
+export type CapacityDeps = {
+	metrics: Pick<Metrics, "query" | "ok"> | null;
+	off: boolean;
+	vms: () => Promise<CapacityVm[]>;
+	host: () => Promise<CapacityHost>;
+	srs: () => Promise<CapacitySr[]>;
+	now?: () => number;
+	cache?: CapacityCache;
+	timeoutMs?: number;
+};
+export type CapacityAnswer = Capacity & { notes: { cpu_p95: string; tier: string; storage?: string } };
+
+/**
+ * The body of GET /v1/capacity?from=ISO&to=ISO (default: the last 24 h). METRICS_OFF -> CapacityError 503 "metrics off";
+ * a loose time -> 400; no usable store -> {error:"metrics store unavailable"} (HTTP 200, as /v1/metrics). XO failing makes
+ * ram/vcpu carry { why } (capacity.ts) and an unreadable SR list gives storage [] with notes.storage; the rest answers.
+ * Cached 60 s per window key (the raw from/to strings, so the default window is one key whose answer is at most 60 s old).
+ */
+export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise<CapacityAnswer | { error: string }> {
+	if (d.off) throw new CapacityError(503, "metrics off");
+	const now = (d.now ?? Date.now)();
+	let win: { from: number; to: number } | null;
+	try { win = parseWindow(q, now, CAPACITY_SPAN_MS); } catch (e) { if (e instanceof WindowError) throw new CapacityError(400, e.message); throw e; }
+	const { from, to } = win ?? { from: now - CAPACITY_SPAN_MS, to: now };
+	const m = d.metrics;
+	if (!m || !m.ok()) return { error: UNAVAILABLE };
+	const key = `${q.get("from") ?? ""}|${q.get("to") ?? ""}`;
+	const hit = d.cache?.get(key);
+	if (hit && now - hit.at < CAPACITY_CACHE_MS && now >= hit.at) return hit.value as CapacityAnswer;
+
+	const lim = d.timeoutMs ?? CAPACITY_XO_TIMEOUT_MS;
+	// The three XO reads at once, each bounded (xo() itself may wait a minute): one failing never blanks the others.
+	const [vmsR, hostR, srsR] = await Promise.allSettled([
+		within(Promise.resolve().then(() => d.vms()), lim, "XO VM list"),
+		within(Promise.resolve().then(() => d.host()), lim, "XO host"),
+		within(Promise.resolve().then(() => d.srs()), lim, "XO SR list")]);
+	const running = vmsR.status === "fulfilled" && Array.isArray(vmsR.value)
+		? vmsR.value.filter((v) => v && v.power_state === "Running" && !(Array.isArray(v.tags) && v.tags.includes("sandbox")))
+			.map((v) => ({ uuid: String(v.uuid).toLowerCase(), vcpus: Number(v.vcpus) || 0, memory_gib: Number(v.memory_gib) || 0 }))
+			.filter((v) => UUID_RE.test(v.uuid))
+		: null;
+	const h = hostR.status === "fulfilled" ? hostR.value : null;
+	const threads = Number(h?.cpu?.threads);
+	const srList = srsR.status === "fulfilled" && Array.isArray(srsR.value)
+		? srsR.value.filter((s) => s && UUID_RE.test(String(s.uuid).toLowerCase()) && finite(s.size_bytes) && finite(s.physical_used_bytes)) : null;
+
+	// Every series the answer needs, read in batches of at most 100 (the store's per-query limit).
+	const span = to - from;
+	let failed = false;
+	const steps = new Set<string>();
+	const read = (names: string[], f: number, t: number): Map<string, Series> => {
+		const out = new Map<string, Series>();
+		for (let i = 0; i < names.length; i += 100) {
+			const r = m.query({ series: names.slice(i, i + 100), from: f, to: t, maxPoints: MAX_POINTS_PER_SERIES });
+			if (r.error) { failed = true; continue; }
+			for (const s of r.series) {
+				if (s.points.length) steps.add(s.step);
+				// Gap points (null) only break a chart's line; they are not readings.
+				out.set(s.name, s.points.filter((p) => p[1] !== null).map((p) => ({ at: p[0], value: p[1] as number })));
+			}
+		}
+		return out;
+	};
+	const TEMP = { inlet: "hw.inlet", cpu1: "hw.cpu1", cpu2: "hw.cpu2", ctrl: "hw.ctrl.slot" } as const;
+	const vmNames = (running ?? []).flatMap((v) => [`vm.${v.uuid}.cpu`, `vm.${v.uuid}.mem_used_mib`]);
+	const cur = read([...Object.values(TEMP), "hw.psu.watts", ...vmNames], from, to);
+	const prev = read(Object.values(TEMP), from - span - 1, from - 1);
+	const srHist = read((srList ?? []).map((s) => `sr.${String(s.uuid).toLowerCase()}.used`), to - 7 * DAY_MS, to);
+	if (failed) return { error: UNAVAILABLE };
+
+	const S = (mp: Map<string, Series>, k: string): Series => mp.get(k) ?? [];
+	const mean = (s: Series) => (s.length ? s.reduce((a, p) => a + p.value, 0) / s.length : null);
+	const xoOk = running !== null && h !== null && Number.isFinite(threads) && threads > 0;
+	const hostMem = h?.memory_gib && finite(h.memory_gib.total) && finite(h.memory_gib.used) ? { total_gib: h.memory_gib.total, used_gib: h.memory_gib.used } : null;
+	const cap = buildCapacity({
+		from, to,
+		temps: Object.fromEntries(Object.entries(TEMP).map(([k, n]) => [k, { cur: S(cur, n), prev: S(prev, n) }])) as any,
+		xo: xoOk ? { host_threads: threads, host_mem: hostMem,
+			vms: running!.map((v) => ({ vcpus: v.vcpus, memory_gib: v.memory_gib, mean_used_mib: mean(S(cur, `vm.${v.uuid}.mem_used_mib`)), cpu: S(cur, `vm.${v.uuid}.cpu`) })) } : null,
+		srs: (srList ?? []).map((s) => ({ name: String(s.name), uuid: String(s.uuid).toLowerCase(), size_bytes: s.size_bytes, used_bytes: s.physical_used_bytes,
+			allocated_bytes: finite(s.allocated_bytes) ? s.allocated_bytes : null, used_samples: S(srHist, `sr.${String(s.uuid).toLowerCase()}.used`) })),
+		watts: S(cur, "hw.psu.watts"),
+	}, to);
+	const answer: CapacityAnswer = { ...cap, notes: {
+		cpu_p95: "host CPU = sum over running non-sandbox VMs of vm.<uuid>.cpu (percent of the VM's vCPUs) x vCPUs / host threads; 95th percentile over the window (no host CPU series exists)",
+		tier: steps.size ? `history read from the ${[...steps].sort().join(", ")} tier (raw within 48 h, else 5-minute or hourly means)` : "no history in the window",
+		...(srList === null ? { storage: "SR list unreadable (XO not answering)" } : {}) } };
+	if (d.cache) {
+		d.cache.delete(key);
+		d.cache.set(key, { at: now, value: answer });
+		// Oldest out first (a Map iterates in insertion order).
+		while (d.cache.size > CAPACITY_CACHE_MAX) d.cache.delete(d.cache.keys().next().value as string);
+	}
+	return answer;
+}
+const MAX_POINTS_PER_SERIES = 1000;

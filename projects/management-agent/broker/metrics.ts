@@ -38,6 +38,8 @@
 //                                0 is "no reading" and is not stored
 //   vm.<uuid>.cpu, .mem_used_mib, .disk_read_bps, .disk_write_bps, .net_rx_bps, .net_tx_bps
 //                                XO's per-VM stats averaged over the last minute, every 60 s, running VMs only
+//   sr.<uuid>.used               an SR's physically used bytes (XO physical_usage), once per clock hour from the collector's
+//                                5-minute maintenance (digest storage forecast, roadmap 2.8); 400-day class, as hw.*
 // Marker kinds: plan ("<verb> <final status>"), boot ("host booted"), firmware ("<component> <old> -> <new>"),
 // bios ("ThermalConfig <old> -> <new>"), broker ("broker started"), hardware (A1 / A2 record opened).
 import { DatabaseSync } from "node:sqlite";

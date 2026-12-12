@@ -28,6 +28,7 @@ import { parseGuestOpMeta, type Activity, type ActivityRecord } from "./activity
 import { FW_KEY_RE, type FwEntry } from "./firmwarecatalogue.ts";
 import { fwLess, type FwComponentName } from "./firmware.ts";
 import { pushText } from "./hardware.ts";
+import { plansInWindow } from "./history-window.ts";
 import { inQuietHours, nextQuietEnd, QUIET_FROM, QUIET_HOLD_MAX_MS, QUIET_TO, quietReason } from "./quiet-hours.ts";
 import { cleanReason, FW_RESUME_LOOK_TEXT, guestsUpEligible, guestsUpRefusal, guestsUpSummary, MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, maintenanceRefusal, maintenanceSummary, readCycleState, resumeDecision, type CycleState, type MaintHw } from "./maintenance.ts";
 
@@ -2215,5 +2216,9 @@ export function createPlans(d: Deps) {
 	poll().catch(pollLogged);
 	if (d.pollMs !== 0) setInterval(() => { poll().catch(pollLogged); }, d.pollMs ?? 5000).unref();
 	return { create, createInternal, approveOptions, approve, deny, execute, stop, poll, jobView, pollHealth: () => ({ ...health }), get: (id: string) => view(load(id)),
-		list: (status?: string) => all().filter((p) => !status || p.status === status).map(view).sort((a, b) => b.created.localeCompare(a.created)).slice(0, 50) };
+		list: (status?: string) => all().filter((p) => !status || p.status === status).map(view).sort((a, b) => b.created.localeCompare(a.created)).slice(0, 50),
+		// Digest (roadmap 2.4, ruling 5): the plans touching [from, to] (history-window.ts plansInWindow), at most 200, newest
+		// first, with truncated_before when the cap cut. Read-only, like list().
+		listWindow: (from: number, to: number, status?: string) => ({ from: new Date(from).toISOString(), to: new Date(to).toISOString(),
+			...plansInWindow(all().filter((p) => !status || p.status === status).map(view), from, to, now()) }) };
 }

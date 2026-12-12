@@ -436,6 +436,50 @@ async function wiringSelftest(check: (name: string, ok: boolean, detail?: string
 	const b4 = bootCheck(seen, "not a time", (m) => bm.push(m), () => clock);
 	check("metrics wiring: host up_since: the first sighting and an unchanged value add no marker; a change adds one boot marker at the boot time",
 		!b1 && !b2 && b3 && !b4 && bm.length === 1 && bm[0].kind === "boot" && bm[0].label === "host booted" && bm[0].at === Date.parse("2026-12-10T11:00:00.000Z"), JSON.stringify(bm));
+	{
+		// Digest Task 2 (roadmap 2.8): sr.<uuid>.used = physical_used bytes, written by the collector's 5-minute maintenance at
+		// most ONCE per clock hour (never by run(), the 60 s per-VM step, and never by the capacity route). A failed SR read
+		// leaves the hour open, so the next maintenance in the same hour tries again. A uuid that is not one adds nothing.
+		const GB = 2 ** 30, SRU = "5a000000-0000-4000-8000-0000000000a1";
+		const added: { series: string; at: number; value: number }[] = [];
+		let srCalls = 0, srFail = false;
+		const sc = createVmCollector({
+			metrics: { add: (x) => { added.push(...x); }, rollup: () => {}, prune: () => {} },
+			vms: async () => [], stats: async () => ({}), patchHeld: () => false, now: () => clock, log: () => {},
+			srs: async () => { srCalls++; if (srFail) throw new Error("XO down"); return [{ uuid: SRU, physical_used_bytes: 5 * GB }, { uuid: "not a uuid", physical_used_bytes: 1 }]; },
+		});
+		const srOnly = () => added.filter((s) => s.series.startsWith("sr."));
+		clock = T + 20 * 60_000; // 12:20
+		for (let i = 0; i < 10; i++) { clock += 60_000; await sc.run(); }
+		const afterRuns = srOnly().length;
+		const hours = new Set<number>();
+		for (let i = 0; i < 180; i++) { clock += 60_000; await sc.tick(); hours.add(Math.floor(clock / 3600e3)); }
+		const s1 = srOnly();
+		check("capacity wiring: sr.<uuid>.used is written once per clock hour by the collector's maintenance, never by the 60 s run",
+			afterRuns === 0 && s1.length === hours.size && s1.every((s) => s.series === `sr.${SRU}.used` && s.value === 5 * GB)
+			&& new Set(s1.map((s) => Math.floor(s.at / 3600e3))).size === s1.length,
+			JSON.stringify({ afterRuns, n: s1.length, hours: hours.size, srCalls }));
+		// A failed read within an hour is retried at the next maintenance of the same hour.
+		clock = Math.ceil(clock / 3600e3) * 3600e3 + 60_000; // just past the next hour
+		srFail = true; const before = srOnly().length;
+		await sc.maintain();
+		srFail = false; clock += 5 * 60_000;
+		await sc.maintain();
+		check("capacity wiring: a failed SR read is retried at the next 5-minute maintenance in the same hour", srOnly().length === before + 1, `${srOnly().length - before}`);
+		// Retention: sr.* is not a vm.* series, so its 5-minute rollups stay 400 days (vm.* keep them 90 days).
+		const rs = openMetrics(join(dir, "sr-keep.db"), { now: () => clock });
+		const old = clock - 100 * 86400e3;
+		rs.add([{ series: `sr.${SRU}.used`, at: old, value: 1 }, { series: `vm.${U(1)}.cpu`, at: old, value: 1 }]);
+		rs.rollup(); rs.prune();
+		const srq = rs.query({ series: [`sr.${SRU}.used`], from: old - 3600e3, to: old + 3600e3 }).series[0];
+		// Which series still hold 5-minute rollup rows (a scratch file: a second handle is harmless here).
+		const peek = new DatabaseSync(join(dir, "sr-keep.db"));
+		const fine = peek.prepare("SELECT s.name FROM rollups r JOIN series s ON s.id = r.sid").all().map((r: any) => String(r.name));
+		peek.close();
+		check("capacity wiring: sr.* keeps its 5-minute rollups past 90 days (400-day class, as hardware); vm.* loses them",
+			srq.step === "5m" && srq.points.some((p) => p[1] === 1) && fine.includes(`sr.${SRU}.used`) && !fine.includes(`vm.${U(1)}.cpu`), JSON.stringify({ srq, fine }));
+		rs.close();
+	}
 	const fwDir = join(dir, "fw"); mkdirSync(fwDir);
 	let ilo = "2.70", h240: string | null = "7.00";
 	const fmarks: string[] = [];
