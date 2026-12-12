@@ -54,6 +54,10 @@ const DAYS = (n: number) => T0 - n * DAY;
 	check("memory: last.cause absent when the matched report had none", m.last?.cause === undefined);
 	const m1 = episodeMemory(cur, deepFreeze([past[0]]));
 	check("memory: last.cause is the matched report's first (checked) cause line", m1.last?.cause === "fans ramped after power-on");
+	{
+		const long = episodeMemory(cur, deepFreeze([rep({ id: "rl", fps: ["a", "b"], opened: DAYS(1), cause: ["x".repeat(900) + "\u0007"] })]));
+		check("memory: last.cause is cut to 200 printable characters", (long.last?.cause?.length ?? 999) <= 200 && !/[\u0000-\u001f]/.test(long.last?.cause ?? ""));
+	}
 	check("memory: two matches are not a known pattern", m.knownPattern === false);
 	check("memory: a report with no fingerprints matches nothing", episodeMemory(rep({ id: "r-none", fps: [] }), past).seen === 0);
 	check("memory: no past -> seen 0, no last", (() => { const e = episodeMemory(cur, []); return e.seen === 0 && e.last === undefined && !e.knownPattern; })());
@@ -112,6 +116,11 @@ const DAYS = (n: number) => T0 - n * DAY;
 	check("next step: no matching past -> null", nextStep(cur, deepFreeze([rep({ id: "z", fps: ["q"] })]), curF) === null);
 	check("next step: not offered while the same verb is already pending or running in this report",
 		nextStep(cur, past, deepFreeze(facts(T0, T0 + 10 * MIN, { plans: [{ id: "p-now1", verb: "vm_clean_reboot", status: "pending", at: iso(T0 + MIN) }] }))) === null);
+	check("next step: no suggestion when this report's plans could not be read",
+		nextStep(cur, past, deepFreeze(facts(T0, T0 + 10 * MIN, { complete: false, missing: ["plans"] } as any))) === null
+		&& nextStep(cur, past, deepFreeze({ span: curF.span, complete: false } as any)) === null);
+	check("next step: incomplete facts with the plans read still give a suggestion",
+		nextStep(cur, past, deepFreeze(facts(T0, T0 + 10 * MIN, { complete: false, missing: ["hardware"] } as any)))?.record?.ok === 3);
 	const stillOpen = deepFreeze([withPlan("u1", 9, "vm_clean_reboot", "done", { status: "open" }), withPlan("u2", 6, "vm_clean_reboot"), withPlan("u3", 3, "vm_clean_reboot")]);
 	const su = nextStep(cur, stillOpen, curF);
 	check("next step: a past report that never closed does not count", su?.record?.of === 2 && su.record.ok === 2, JSON.stringify(su));
@@ -206,7 +215,9 @@ const DAYS = (n: number) => T0 - n * DAY;
 	const open = rep({ id: "s-open", fps: ["a"], duties: ["guard"], status: "open", scope: ["lab-a"], kind: "serious", serious: true });
 	const lo = spokenLine(open, deepFreeze(facts(T0, T0)), deepFreeze({ seen: 0, knownPattern: false }));
 	check("spoken: an open serious VM report", /^Serious VM incident still open: guard, no guests down\.$/.test(lo), lo);
-	check("spoken: rubbish facts never throw and never leak", (() => { const x = spokenLine(small, { guestsDown: "lab-b" } as any, deepFreeze({ seen: 0, knownPattern: false })); return words(x) < 25 && !/lab-/.test(x); })());
+	check("spoken: rubbish facts never throw, never leak, and never claim no guests down", (() => { const x = spokenLine(small, { guestsDown: "lab-b" } as any, deepFreeze({ seen: 0, knownPattern: false })); return words(x) < 25 && !/lab-/.test(x) && /guest state unknown/.test(x) && !/no guests/.test(x); })());
+	const li = spokenLine(small, deepFreeze(facts(T0, T0 + 22 * MIN, { complete: false, missing: ["availability"] } as any)), deepFreeze({ seen: 0, knownPattern: false }));
+	check("spoken: incomplete facts (Review Focus 3) say the guest state is unknown", /^Host incident closed after 22 minutes: hardware, guest state unknown\.$/.test(li), li);
 }
 
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");

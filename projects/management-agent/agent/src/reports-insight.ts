@@ -132,7 +132,8 @@ export function episodeMemory(report: Report, past: readonly Report[]): Memory {
 	const m = matches(report, Array.isArray(past) ? past : []);
 	if (!m.length) return { seen: 0, knownPattern: false };
 	const n = m[0];
-	const cause = Array.isArray(n.cause) && str(n.cause[0]) && n.cause[0] ? n.cause[0] : undefined;
+	// The stored cause comes from loosely typed state: kept printable and cut, like a dropped line.
+	const cause = Array.isArray(n.cause) && str(n.cause[0]) && n.cause[0].trim() ? printable(n.cause[0]) : undefined;
 	const last: NonNullable<Memory["last"]> = { id: n.id, at: new Date(n.opened).toISOString(), minutes: Math.max(0, Math.round(((n.closed as number) - n.opened) / MIN)),
 		...(cause !== undefined ? { cause } : {}), resolvedBy: resolvedBy(n) };
 	const knownPattern = report.kind === "standard" && !report.serious && m.length >= KNOWN_PATTERN_MIN
@@ -152,6 +153,8 @@ export function episodeMemory(report: Report, past: readonly Report[]): Memory {
 export function nextStep(report: Report, past: readonly Report[], facts: FactsLike): { line: string; verb?: string; record?: TrackRecord } | null {
 	const m = matches(report, Array.isArray(past) ? past : []);
 	if (!m.length) return null;
+	// Without a readable plans list for THIS report, a verb already pending or running cannot be ruled out: no suggestion.
+	if (!Array.isArray(facts?.plans) || (facts.complete !== true && (!Array.isArray(facts.missing) || facts.missing.includes("plans")))) return null;
 	const busy = new Set((Array.isArray(facts?.plans) ? facts.plans : []).filter((p) => p && UNDER_WAY.has(p.status)).map((p) => p.verb));
 	const records: TrackRecord[] = [];
 	for (const verb of NEXT_STEP_VERBS) {
@@ -285,8 +288,11 @@ export function spokenLine(report: Report, facts: FactsLike, memory: Memory): st
 	const rest = seen.length - Math.min(named.length, 2);
 	const duties = !seen.length ? "no alerts" : !named.length ? `${num(seen.length)} checks`
 		: rest > 0 ? `${named.slice(0, 2).join(", ")} and ${num(rest)} more check${rest === 1 ? "" : "s"}` : named.join(" and ");
-	const gd = Array.isArray(facts?.guestsDown) ? facts.guestsDown.filter((g) => g && typeof g.minutes === "number" && g.minutes > 0).length : 0;
-	const guests = gd === 1 ? "one guest down" : `${num(gd)} guests down`;
+	// Guests down is said only when the facts are complete: incomplete facts (a source failed, Review Focus 3) never
+	// become "no guests down".
+	const known = facts?.complete === true && Array.isArray(facts.guestsDown);
+	const gd = known ? facts.guestsDown.filter((g) => g && typeof g.minutes === "number" && g.minutes > 0).length : 0;
+	const guests = !known ? "guest state unknown" : gd === 1 ? "one guest down" : `${num(gd)} guests down`;
 	const mem = memory?.knownPattern ? "known pattern" : (memory?.seen ?? 0) === 1 ? "seen before" : (memory?.seen ?? 0) > 1 ? `seen ${num(memory.seen)} times before` : "";
 	const parts = [duties, guests, ...(mem ? [mem] : [])];
 	let line = `${head} ${state}: ${parts.join(", ")}.`;
