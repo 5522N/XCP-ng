@@ -171,7 +171,9 @@ export async function inventorySelftest(check: Check, h: MonthlyHelpers, remedia
 	// --- Scripts: fixed, argument-free, read-only.
 	{
 		const all = [INV_DNF, INV_PACMAN, INV_APT, INV_WINDOWS];
-		const forbidden = /\b(install|remove|erase|upgrade --|apt(-get)? update|apt(-get)? upgrade|systemctl (start|stop|restart|enable|disable)|pacman -S|Restart-|Stop-|Start-|Set-|Remove-Item|New-Item|Install-)/;
+		// Start-Job is exempt (final review M2: the Arc read runs `azcmagent show` in a background job bounded by Wait-Job, and
+		// Remove-Job -Force ends it); every other Start-/Stop- cmdlet is still refused.
+		const forbidden = /\b(install|remove|erase|upgrade --|apt(-get)? update|apt(-get)? upgrade|systemctl (start|stop|restart|enable|disable)|pacman -S|Restart-|Stop-|Start-(?!Job\b)|Set-|Remove-Item|New-Item|Install-)/;
 		// The dpkg.log grep pattern names "install" as a word to look for, not a command: it is taken out first.
 		const hits = all.map((s, i) => (forbidden.test(s.replace("' (upgrade|install) '", "")) ? i : -1)).filter((i) => i >= 0);
 		check("inventory: the guest scripts carry no changing command (no install, update, restart, Set-/Remove-)", hits.length === 0, `scripts ${hits.join(",")}`);
@@ -195,6 +197,10 @@ export async function inventorySelftest(check: Check, h: MonthlyHelpers, remedia
 		check("inventory: a Linux read with no arc section is unknown, and the section reads through parseLinux", parseLinux(DNF, undefined, NOW).arc === "unknown" && parseLinux(`${DNF}== arc\n${L("Expired")}\n`, undefined, NOW).arc === "Expired");
 		check("inventory: the Linux script reads the agent status (bounded to one line)", /echo "== arc"; if command -v azcmagent/.test(INV_DNF) && /grep -m1 'Agent Status' \| cut -c1-200/.test(INV_APT) && /== arc/.test(INV_PACMAN));
 		check("inventory: the Windows script reads the agent status", /^"== arc"; try \{.*azcmagent.*Select-String 'Agent Status'.*'absent'.*\}$/m.test(INV_WINDOWS));
+		// Final review M2: a hung agent is bounded to 20 s on both systems (timeout outside sudo; a background job on Windows).
+		check("inventory: azcmagent show is bounded to 20 s (Linux timeout around sudo -n; Windows Wait-Job -Timeout)",
+			[INV_DNF, INV_APT, INV_PACMAN].every((s) => s.includes("timeout 20 sudo -n azcmagent show") && s.includes("then timeout 20 azcmagent show;") && !/S azcmagent/.test(s))
+			&& /^"== arc"; try \{.*Start-Job.*Wait-Job \$j -Timeout 20.*Remove-Job \$j -Force.*\}$/m.test(INV_WINDOWS));
 		const wa = parseWindows(WIN.replace("== disks", `== arc\n${L("Connected")}\n== disks`), undefined, NOW);
 		check("inventory: a Windows read parses the arc section; without it, unknown", wa.arc === "Connected" && parseWindows(WIN, undefined, NOW).arc === "unknown");
 		const ok = entryFromRead(vmInfo("web-01"), "auto", "2026-12-01T12:00:00Z", { code: 0, out: `${DNF}== arc\n${L("Disconnected")}\n== end\n`, err: "" }, undefined, NOW).entry;

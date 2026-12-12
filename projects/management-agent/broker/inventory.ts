@@ -113,8 +113,12 @@ echo "== failed"; systemctl --failed --no-legend --plain 2>/dev/null | head -50
 echo "== units"; systemctl show --timestamp=unix -p Id,ActiveState,SubState,UnitFileState,ActiveEnterTimestamp '*' 2>/dev/null | head -24000
 echo "== unit_files"; systemctl list-unit-files --no-legend --plain 2>/dev/null | head -4000
 echo "== ports"; S ss -H -tulnp 2>/dev/null | head -120
-echo "== arc"; if command -v azcmagent >/dev/null 2>&1; then S azcmagent show 2>/dev/null | grep -m1 'Agent Status' | cut -c1-200; else echo absent; fi
+echo "== arc"; if command -v azcmagent >/dev/null 2>&1; then if [ "$(id -u)" = 0 ]; then timeout 20 azcmagent show; else timeout 20 sudo -n azcmagent show; fi 2>/dev/null | grep -m1 'Agent Status' | cut -c1-200; else echo absent; fi
 `;
+// The Arc line (final review M2): `azcmagent show` asks the agent's local service, which can hang; coreutils `timeout 20`
+// bounds it, so a stuck agent costs 20 s and an "unknown" Arc word, never the whole 90 s read (which would turn the VM's
+// entry "incomplete"). The timeout wraps sudo rather than running under it, so the command sudo sees is the same
+// `azcmagent show` as before (a sudoers rule naming it still matches). A missing `timeout` gives no line: "unknown".
 // The ps lines carry etimes (seconds) so the parser can drop processes only seconds old: the collector's own ssh
 // session (sshd, the login's systemd, bash) otherwise tops the CPU list, since ps's %CPU is a lifetime average.
 // comm (the executable's name, at most 15 characters), never args: a command line can carry a credential.
@@ -172,11 +176,14 @@ J 'stopped' { @(Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND Stat
 J 'services' { @(Get-CimInstance Win32_Service | ForEach-Object { '{0}|{1}|{2}' -f $_.Name, $_.State, $_.StartMode } | Select-Object -First 1500) }
 J 'procs' { $cores = [math]::Max(1, [int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors); $tot = [double](Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize * 1024; $now = Get-Date; $perf = @{}; Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -gt 0 } | ForEach-Object { $perf[[int]$_.IDProcess] = [double]$_.PercentProcessorTime }; $all = @(Get-Process -IncludeUserName | Where-Object { $_.Id -gt 4 } | ForEach-Object { $age = if ($_.StartTime) { [int]($now - $_.StartTime).TotalSeconds } else { -1 }; $e = if ($age -ge 0) { $t = New-TimeSpan -Seconds $age; '{0}-{1:00}:{2:00}:{3:00}' -f $t.Days, $t.Hours, $t.Minutes, $t.Seconds } else { '' }; [ordered]@{ pid = $_.Id; user = [string]$_.UserName; cpu = [math]::Round($(if ($perf.ContainsKey($_.Id)) { $perf[$_.Id] } else { 0 }) / $cores, 1); mem = [math]::Round($_.WorkingSet64 / $tot * 100, 1); age = $age; etime = $e; command = [string]$_.ProcessName } }); [ordered]@{ cpu = @($all | Sort-Object { $_.cpu } -Descending | Select-Object -First 20); mem = @($all | Sort-Object { $_.mem } -Descending | Select-Object -First 20) } }
 J 'ports' { $pn = @{}; Get-Process | ForEach-Object { $pn[[int]$_.Id] = $_.ProcessName }; $f = { param($a, $p) if ($a -like '*:*') { "[$a]:$p" } else { "$($a):$p" } }; @(@(Get-NetTCPConnection -State Listen | ForEach-Object { 'tcp|' + (& $f $_.LocalAddress $_.LocalPort) + '|' + $pn[[int]$_.OwningProcess] }) + @(Get-NetUDPEndpoint | ForEach-Object { 'udp|' + (& $f $_.LocalAddress $_.LocalPort) + '|' + $pn[[int]$_.OwningProcess] }) | Sort-Object -Unique | Select-Object -First 120) }
-"== arc"; try { $a = (Get-Command azcmagent -ErrorAction SilentlyContinue).Source; if (-not $a) { $f = "$env:ProgramFiles\AzureConnectedMachineAgent\azcmagent.exe"; if (Test-Path $f) { $a = $f } }; if ($a) { ([string](& $a show 2>$null | Select-String 'Agent Status' | Select-Object -First 1)).Trim() } else { 'absent' } } catch { 'unknown' }
+"== arc"; try { $a = (Get-Command azcmagent -ErrorAction SilentlyContinue).Source; if (-not $a) { $f = "$env:ProgramFiles\AzureConnectedMachineAgent\azcmagent.exe"; if (Test-Path $f) { $a = $f } }; if ($a) { $j = Start-Job -ScriptBlock { param($p) & $p show 2>$null } -ArgumentList $a; $o = $null; if (Wait-Job $j -Timeout 20) { $o = Receive-Job $j }; Remove-Job $j -Force; ([string]($o | Select-String 'Agent Status' | Select-Object -First 1)).Trim() } else { 'absent' } } catch { 'unknown' }
 J 'disks' { @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { [ordered]@{ mount = [string]$_.DeviceID; size = [int64]$_.Size; free = [int64]$_.FreeSpace } }) }
 "== end"
 `;
 
+// The Windows Arc line (final review M2): `azcmagent show` runs in a background job given 20 s (Wait-Job -Timeout); a hung
+// agent's job is ended by Remove-Job -Force and gives no line ("unknown"), so it never costs the whole read. The line stays ONE statement (standard
+// input is run line by line).
 /** The Windows guest's login, as patch-windows.sh makes it: Administrator with the admin key, the vmh000 known-hosts
  *  file, and PowerShell reading the script from standard input. (Linux guests use the broker's guestSshArgs, shared
  *  with guest_diag and the log sweep: it ends in "bash -s" and fits no Windows guest.) */

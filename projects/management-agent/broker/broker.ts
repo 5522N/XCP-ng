@@ -1048,6 +1048,31 @@ function planRecords(): any[] {
 	const dir = join(STATE_DIR, "plans");
 	return listOrEmpty(dir).filter((f) => /^p-.*\.json$/.test(f)).map((f) => { try { return JSON.parse(readFileSync(join(dir, f), "utf8")); } catch { return undefined; } });
 }
+/** Final review M7: the plan records for the availability step's cause snapshot, which runs every minute. A file is parsed
+ *  again only when its mtime or size changed (plans.ts saves through a temporary file and a rename, so every save shows);
+ *  a file that went away leaves the cache. The cached objects are SHARED between calls: only buildSnapshot (which reads,
+ *  never writes) gets them; every other caller keeps planRecords() and its fresh objects. `parses` counts real parses (for
+ *  the self-test). `dir` is a parameter only so the self-test can use a scratch folder. */
+const planCache = new Map<string, { mtimeMs: number; size: number; rec: unknown }>();
+export const planCacheStats = { parses: 0 };
+export function planRecordsCached(dir = join(STATE_DIR, "plans")): unknown[] {
+	const names = listOrEmpty(dir).filter((f) => /^p-.*\.json$/.test(f));
+	const keep = new Set(names.map((f) => join(dir, f)));
+	for (const k of planCache.keys()) if (k.startsWith(dir + "/") && !keep.has(k)) planCache.delete(k);
+	const out: unknown[] = [];
+	for (const f of names) {
+		const file = join(dir, f);
+		let st;
+		try { st = statSync(file); } catch { planCache.delete(file); continue; }
+		const c = planCache.get(file);
+		if (c && c.mtimeMs === st.mtimeMs && c.size === st.size) { if (c.rec !== undefined) out.push(c.rec); continue; }
+		let rec: unknown;
+		try { rec = JSON.parse(readFileSync(file, "utf8")); planCacheStats.parses++; } catch { rec = undefined; } // unreadable: skipped, as planRecords
+		planCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, rec });
+		if (rec !== undefined) out.push(rec);
+	}
+	return out;
+}
 /** Is the monthly patch run overdue, given the month marker `last` ("YYYY-MM", or null when there is none) and the
  *  local time `now`? Reporting only: the agent's patching duty turns it into an alert and the console shows it; nothing
  *  starts a run from it (catching a missed month up is the owner's decision, patch-scripts E120). */
@@ -1627,7 +1652,7 @@ function inventoryReads(): InvRead[] {
 function availabilityStepFor(av: Availability, metrics: Metrics | null, log: (m: string) => void) {
 	return createAvailabilityStep({
 		av, metrics, log, marksFile: AV_MARKS_FILE,
-		plans: planRecords,
+		plans: () => planRecordsCached(), // M7: parsed again only when a file changed
 		lock: () => {
 			const l = lockStatus();
 			if (!l.info || l.stale) return null;
@@ -2458,6 +2483,22 @@ async function selftest(): Promise<number> {
 		// fake VM list. The self-test never opens the live store: availabilityStore is null here (main alone opens it) and is put
 		// back to null afterwards; AVAILABILITY_OFF=1 answers "unavailable" through the server.
 		check("avail: the self-test runs with no availability store open (the live one is never opened)", availabilityStore === null && availabilityStep === null);
+		{
+			// M7: the step's plan records are parsed again only when a file changes; a removed file leaves the result.
+			const pdir = join(dir, "plans-cache"); mkdirSync(pdir, { recursive: true });
+			writeFileSync(join(pdir, "p-a.json"), JSON.stringify({ id: "p-a", status: "executing" }));
+			writeFileSync(join(pdir, "p-b.json"), JSON.stringify({ id: "p-b", status: "done" }));
+			writeFileSync(join(pdir, "p-bad.json"), "{");
+			const p0 = planCacheStats.parses;
+			const r1 = planRecordsCached(pdir), p1 = planCacheStats.parses - p0;
+			const r2 = planRecordsCached(pdir), p2 = planCacheStats.parses - p0;
+			writeFileSync(join(pdir, "p-a.json"), JSON.stringify({ id: "p-a", status: "done!" }));
+			utimesSync(join(pdir, "p-a.json"), new Date(), new Date(Date.now() + 5000)); // a different mtime whatever the clock's grain
+			rmSync(join(pdir, "p-b.json"));
+			const r3 = planRecordsCached(pdir), p3 = planCacheStats.parses - p0;
+			check("avail M7: plan records for the cause snapshot are parsed once per file change; removed files drop out",
+				r1.length === 2 && p1 === 2 && r2.length === 2 && p2 === 2 && r3.length === 1 && (r3[0] as any).status === "done!" && p3 === 3, JSON.stringify({ p1, p2, p3, r3 }));
+		}
 		const wantList = availabilityVmList, wantOff = process.env.AVAILABILITY_OFF;
 		const adir = join(dir, "availability"); mkdirSync(adir, { recursive: true });
 		const av = openAvailability(join(adir, "a.db"));
