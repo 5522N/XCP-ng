@@ -205,8 +205,11 @@ check("W0.3: a digest from approve-options other than the card's stops before To
 await ev(`window.__mock.digestDrift(false)`); await wait(6500); // the card is redrawn from the list
 check("W0.3: after the refusal the card is redrawn and can be approved again", (await ev(`[...document.querySelectorAll("#approvals .plan button")].some((b) => /approve/.test(b.textContent) && !b.disabled)`)) === true);
 // Moved features: approvals (fake Touch ID in the mock-up), emergency stop, send and the streamed reply, theme, density.
-await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(1500);
-check("approve with Touch ID runs the ceremony and reports", /Approved/.test(await ev(`document.querySelector("#approvals .plan .outcome")?.textContent ?? ""`)));
+await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`);
+// Polled, not sampled once: the refresh that follows an approval rebuilds the card (and drops its outcome line), so a single
+// read at a fixed 1.5 s raced that refresh (seen failing three runs in a row on 2026.12.12 with the ceremony itself at ~1 s).
+{ let outcome = "", t = 0; for (; t < 4000 && !/Approved/.test(outcome); t += 100) { await wait(100); outcome = await ev(`[...document.querySelectorAll("#approvals .plan .outcome")].map((o) => o.textContent).join(" | ")`); }
+check("approve with Touch ID runs the ceremony and reports", /Approved/.test(outcome), `${outcome} (after ${t} ms)`); }
 // Task 9: running host plans. The fixture has 10 recent decisions, all newer than the executing host_maintenance plan.
 await wait(800); // the card was just rebuilt by the refresh after the approval; its job lines load a moment later
 const runCard = (id) => `document.querySelector('#approvals article.plan.running[data-plan="${id}"]')`;
@@ -455,6 +458,82 @@ check("availability route failing: the fleet table still has its rows and the co
 	(await rowNames()).length >= 20 && (await ev(`document.querySelector('tr.vrow[data-vm="web-01"] td[data-col="avail"]')?.textContent`)) === "—" && (await ev(`document.querySelectorAll(".avbadge").length`)) === 0);
 await ev(`(window.__mock.availVariant.v = "ok", true)`);
 
+// ---- Task 7: the Intersect house style, audited on computed styles ---------------------------------------------------
+// Each rule is checked in BOTH themes over the views the owner looks at most (fleet table, inspector on its History and
+// Overview tabs, approvals card (in the chat column of every view), host tab with metrics and Arc gaps, Watch feed,
+// network map). Every view starts from a fresh navigation with an explicit theme, because earlier checks toggle it.
+// STYLE_AUDIT installs window.__style in the page: small functions that return lists of offenders as short strings
+// (never DOM objects: Runtime.evaluate returns by value).
+const STYLE_AUDIT = String.raw`(() => {
+	const shown = (e) => { const r = e.getBoundingClientRect(), cs = getComputedStyle(e); return r.width > 0 && r.height > 0 && cs.visibility !== "hidden" && !e.closest(".sr-only"); };
+	const desc = (e) => (e.tagName.toLowerCase() + (e.id ? "#" + e.id : "") + (typeof e.className === "string" && e.className.trim() ? "." + e.className.trim().split(/\s+/).join(".") : "")).slice(0, 60);
+	const ownText = (e) => [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
+	const els = () => [...document.querySelectorAll("body *")].filter((e) => !(e.closest("svg") && e.tagName.toLowerCase() !== "svg"));
+	// Colours: computed values come as rgb()/rgba() or, after color-mix(), as color(srgb r g b / a) with 0..1 channels.
+	const parse = (s) => { let m = s.match(/^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/); if (m) return [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]];
+		m = s.match(/^color\(srgb ([\d.e-]+) ([\d.e-]+) ([\d.e-]+)(?: \/ ([\d.]+))?\)$/); if (m) return [m[1] * 255, m[2] * 255, m[3] * 255, m[4] === undefined ? 1 : +m[4]]; return null; };
+	const over = (top, base) => { const a = top[3]; return [top[0] * a + base[0] * (1 - a), top[1] * a + base[1] * (1 - a), top[2] * a + base[2] * (1 - a), 1]; };
+	const lum = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]); };
+	const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+	// The background behind an element: its own and its ancestors' background colours, composited from the root down.
+	const bgOf = (e) => { const chain = []; for (let n = e; n; n = n.parentElement) chain.unshift(n); let c = [255, 255, 255, 1];
+		for (const n of chain) { const b = parse(getComputedStyle(n).backgroundColor); if (b && b[3] > 0) c = over(b, c); } return c; };
+	const opacity = (e) => { let o = 1; for (let n = e; n; n = n.parentElement) o *= Number(getComputedStyle(n).opacity); return o; };
+	// The accent as a computed background would read: --accent normalised to #rrggbb by a canvas, then written as rgb().
+	const accentRgb = (() => { const v = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim(); const cv = document.createElement("canvas").getContext("2d"); cv.fillStyle = v; const h = cv.fillStyle; return "rgb(" + [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16)).join(", ") + ")"; })();
+	window.__style = {
+		shadows: () => els().filter((e) => getComputedStyle(e).boxShadow !== "none").map(desc),
+		weights: () => els().filter((e) => ownText(e) && shown(e) && Number(getComputedStyle(e).fontWeight) > 500).map((e) => desc(e) + " " + getComputedStyle(e).fontWeight),
+		mono: () => [...document.querySelectorAll("th, button, .label")].filter((e) => shown(e) && !/^"?JetBrains Mono/.test(getComputedStyle(e).fontFamily)).map((e) => desc(e) + " " + getComputedStyle(e).fontFamily.slice(0, 20)),
+		// R3: buttons and button-like controls only (selection, emphasis marks and the highlighted series are allowed).
+		accent: () => [...document.querySelectorAll("button, a.btn, .btn, [role=button], [role=tab], .seg-opt, summary, input[type=submit], input[type=button]")].filter((e) => shown(e) && getComputedStyle(e).backgroundColor === accentRgb).map(desc),
+		tabular: () => [...document.querySelectorAll(".fleet-table td, .table td, .num, td.n, .value, .v, .countdown, .updated, .meta-row dd, .mini .kv span, .stat .value")].filter((e) => shown(e) && !/tabular-nums/.test(getComputedStyle(e).fontVariantNumeric)).map(desc),
+		contrast: () => els().filter((e) => ownText(e) && shown(e) && !e.closest("button[disabled], input[disabled], .btn[disabled], [aria-disabled=true]")).map((e) => {
+			const cs = getComputedStyle(e), fg = parse(cs.color); if (!fg) return null; const bg = bgOf(e); const f = over([fg[0], fg[1], fg[2], fg[3] * opacity(e)], bg); const r = ratio(f, bg);
+			return r < 4.5 ? desc(e) + " '" + [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").trim().slice(0, 24) + "' " + r.toFixed(2) : null; }).filter(Boolean),
+	};
+	return true;
+})()`;
+const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["network", "tab=network"]];
+const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
+const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
+for (const theme of ["dark", "light"]) for (const [view, q] of STYLE_VIEWS) {
+	await go(`file://${MOCK}#theme=${theme}&${q}`, 2600);
+	await ev(STYLE_AUDIT);
+	for (const r of STYLE_RULES) {
+		const list = await ev(`window.__style.${r}()`);
+		// R3: at most ONE accent-filled button per view; every other rule allows none.
+		const bad = r === "accent" ? (list.length > 1 ? list : []) : list;
+		for (const x of bad) styleFound[r].push(`${view}/${theme}: ${x}`);
+	}
+	if (view === "fleet") { // focus states: a focused input must not grow a shadow either
+		for (const sel of ["#fleet-q", "#prompt"]) { await ev(`(document.querySelector("${sel}").focus(), true)`); await wait(150); for (const x of await ev(`window.__style.shadows()`)) styleFound.shadows.push(`${view}/${theme} (${sel} focused): ${x}`); }
+		await ev(`(document.activeElement.blur(), true)`);
+	}
+}
+const uniq = (a) => [...new Set(a)];
+// UI_STYLE_ALL=1 prints every offender (one line each) instead of the first twelve.
+const styleCheck = (name, r) => { if (process.env.UI_STYLE_ALL) for (const x of uniq(styleFound[r])) console.log(`  ${r}: ${x}`); check(name, styleFound[r].length === 0, uniq(styleFound[r]).slice(0, 12).join(" | ") + (uniq(styleFound[r]).length > 12 ? ` … (${uniq(styleFound[r]).length})` : "")) };
+styleCheck("style: no box-shadow on any element of the console chrome", "shadows");
+styleCheck("style: no element with font-weight above 500", "weights");
+styleCheck("style: every th, button and .label computes to JetBrains Mono", "mono");
+styleCheck("style: at most one element per view has the accent background", "accent");
+styleCheck("style: numeric cells use tabular-nums", "tabular");
+styleCheck("style: both themes: every text element meets 4.5:1 against its background", "contrast");
+{
+	// Colours in the console's scripts come from the tokens at run time (getComputedStyle), never from literals. The
+	// patterns: a quoted or spaced "#" followed by 3, 4, 6 or 8 hex digits and a word end (so "#fleet-q" and other id
+	// selectors pass), rgb()/rgba()/hsl() with a number inside (a regex that PARSES rgba( text passes), and three.js
+	// 0xRRGGBB numbers. vendor/ (three.js) is not ours and is not scanned.
+	const hits = [];
+	for (const f of readdirSync(join(DEV, "../web")).filter((n) => n.endsWith(".js"))) {
+		readFileSync(join(DEV, "../web", f), "utf8").split("\n").forEach((line, i) => {
+			if (/["'`\s(,:]#(?:[0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})(?![\w-])/i.test(line) || /\b(?:rgba?|hsla?)\(\s*[\d.]/i.test(line) || /\b0x[0-9a-f]{6}\b/i.test(line)) hits.push(`${f}:${i + 1}`);
+		});
+	}
+	check("style: no hex or rgb literal colours left in web/*.js", hits.length === 0, hits.join(", "));
+}
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================
@@ -496,6 +575,20 @@ check("served: the Incidents block sits between the standing duties and the repo
 await key("h"); await wait(700);
 check("served: the hardware section renders with its controller bar under the CSP", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "56.25%" && (await ev(`document.querySelectorAll("#hw .hw-fan").length`)) === 7);
 check("served: sparklines and the trends chart draw under the CSP (SVG with class styling only)", (await ev(`document.querySelectorAll("#hw .hw-spark svg.spark").length`)) >= 11 && (await ev(`document.querySelectorAll("#hw-trends path.ch-line").length`)) === 4 && (await ev(`getComputedStyle(document.querySelector("#hw-trends path.ch-line")).stroke`)) !== "none");
+// Task 7: the fonts must really LOAD from /fonts/ under the CSP (a computed font-family names the family even when the
+// file never arrived, and the Google Fonts @import of the upstream bundle would be refused by the CSP), on the console
+// and on the two pages served without a session. Those pages ship in the dark theme only, so they are audited as shipped.
+const fontsLoaded = () => ev(`document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === "loaded").map((f) => f.family.replace(/"/g, "")).sort().join(","))`);
+check("style: served: Instrument Sans and JetBrains Mono load from the console's own /fonts/", /Instrument Sans/.test(await fontsLoaded()) && /JetBrains Mono/.test(await fontsLoaded()), await fontsLoaded());
+for (const pg of ["login.html", "passkeys.html"]) {
+	await go(`http://127.0.0.1:8479/${pg}`, 1500);
+	await ev(STYLE_AUDIT);
+	const bad = [];
+	for (const r of STYLE_RULES) { const list = await ev(`window.__style.${r}()`); if (r === "accent" ? list.length > 1 : list.length) bad.push(`${r}: ${list.slice(0, 4).join(", ")}`); }
+	const fl = await fontsLoaded();
+	check(`style: served: ${pg} passes the style audit and loads both fonts`, !bad.length && /Instrument Sans/.test(fl) && /JetBrains Mono/.test(fl), [...bad, `fonts: ${fl}`].join(" | "));
+}
+await go("http://127.0.0.1:8479/", 2500);
 check("served under the production CSP (3D tab included): no exceptions, console errors or CSP reports", problems.length === 0, problems.join(" | "));
 // Sensitivity: a deliberate inline style attribute must be reported, or the check above proves nothing.
 await ev(`(document.body.setAttribute("style", "outline: 1px solid red"), true)`); await wait(400);

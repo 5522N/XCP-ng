@@ -1,3 +1,98 @@
+/* VENDORED (Task 7, 2026.12.12): the Intersect Design System's project/components/bundle.css, copied byte for byte from the
+   owner's Intersect artifact, with ONE change: the Google Fonts @import at the top is removed. The console's
+   Content-Security-Policy allows no external origin, so the fonts come from intersect/fonts.css (local @font-face, files in
+   web/fonts/), which every page links before this file. */
+/* Intersect Design System — component stylesheet. Assembled from the former tokens/fonts.css, colors.css, typography.css,
+   spacing.css, base.css and components.css (moved to archived/tokens/). Token values live in tokens.json; this file keeps the rest. */
+/* Intersect — webfonts. Instrument Sans (prose/display) + JetBrains Mono (system/labels/code). Both OFL, served from Google Fonts. */
+
+/* Intersect — color tokens.
+   Two layers: primitives (--lime-500, --grey-900 …) never reach components;
+   semantic roles (--canvas, --ink, --hairline …) keep the same NAME in both themes and swap values.
+   Theme switch: [data-theme="dark"] on <html> or any ancestor; falls back to prefers-color-scheme. */
+
+:root {
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+/* Intersect — type scale. Two voices, never swapped:
+   sans (Instrument Sans) = human prose + display; mono (JetBrains Mono) = every system label, control, tag, path, code. */
+:root {
+  /* display — regular weight, tight negative tracking, ≤1.0 line height */
+  --display-xl-size: clamp(44px, 7vw, 92px); /* @kind other */ --display-xl-lh: 0.94; /* @kind other */ --display-xl-tr: -0.045em; /* @kind other */ --display-xl-wt: 400; /* @kind other */
+  --display-lg-size: 56px; /* @kind other */ --display-lg-lh: 1.0; /* @kind other */  --display-lg-tr: -0.04em; /* @kind other */ --display-lg-wt: 400; /* @kind other */
+  --display-md-size: 36px; /* @kind other */ --display-md-lh: 1.05; /* @kind other */ --display-md-tr: -0.035em; /* @kind other */ --display-md-wt: 400; /* @kind other */
+  --title-lg-size: 28px; /* @kind other */   --title-lg-lh: 1.1; /* @kind other */   --title-lg-tr: -0.02em; /* @kind other */  --title-lg-wt: 500; /* @kind other */
+  --title-md-size: 22px; /* @kind other */   --title-md-lh: 1.15; /* @kind other */  --title-md-tr: -0.015em; /* @kind other */ --title-md-wt: 500; /* @kind other */
+  --title-sm-size: 17px; /* @kind other */   --title-sm-lh: 1.25; /* @kind other */  --title-sm-tr: -0.005em; /* @kind other */ --title-sm-wt: 600; /* @kind other */
+
+  /* body */
+  --body-lg-size: 18px; /* @kind other */ --body-lg-lh: 1.4; /* @kind other */  --body-lg-tr: -0.008em; /* @kind other */
+  --body-md-size: 16px; /* @kind other */ --body-md-lh: 1.5; /* @kind other */  --body-md-tr: 0; /* @kind other */
+  --body-sm-size: 14px; /* @kind other */ --body-sm-lh: 1.5; /* @kind other */  --body-sm-tr: 0; /* @kind other */
+
+  /* mono system */
+  --label-size: 12px;   --label-lh: 1.2; /* @kind other */ --label-tr: 0.06em;   /* UPPERCASE */
+  --mono-sm-size: 12px; /* @kind other */ --mono-sm-lh: 1.3; /* @kind other */ --mono-sm-tr: -0.01em; /* @kind other */
+  --mono-md-size: 14px; /* @kind other */ --mono-md-lh: 1.55; /* @kind other */ --mono-md-tr: 0; /* @kind other */    /* code blocks, inline links */
+  --mono-lg-size: 16px; /* @kind other */ --mono-lg-lh: 1.4; /* @kind other */ --mono-lg-tr: 0; /* @kind other */
+
+  /* print (documents) */
+  --print-body: 11pt; /* @kind font */ --print-small: 9pt; /* @kind font */ --print-h1: 28pt; /* @kind font */ --print-h2: 16pt; /* @kind font */
+
+  --numeric: "tnum" 1, "lnum" 1; /* @kind other */  /* tabular figures wherever numbers align */
+}
+
+/* Intersect — spacing, radius, rules, layout, motion. Base unit 4px.
+   The spacing, radius, layout and density values are in tokens.json (tokens.css declares them). */
+:root {
+  --section: var(--sp-9);
+
+  --rule: 1px solid var(--hairline);
+  --rule-soft: 1px solid var(--hairline-soft);
+
+  /* motion — quick, linear-ish, no bounce */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --dur-1: 120ms; --dur-2: 200ms; --dur-3: 320ms;
+}
+[data-density="compact"] { --row-h: 32px; --control-h: 28px; --cell-py: 6px; --cell-px: 8px; }
+[data-density="comfortable"] { --row-h: 48px; --control-h: 40px; --cell-py: 14px; --cell-px: 16px; }
+
+/* Intersect — base resets and type utilities. */
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--canvas); color: var(--ink);
+  font-family: var(--font-sans); font-size: var(--body-md-size); line-height: var(--body-md-lh);
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+}
+a { color: var(--ink); text-decoration: underline; text-decoration-color: var(--hairline); text-underline-offset: 3px; transition: text-decoration-color var(--dur-1) var(--ease); }
+a:hover { text-decoration-color: var(--ink); }
+::selection { background: var(--accent); color: var(--on-accent); }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+img, svg, video { display: block; max-width: 100%; }
+code, kbd, pre, samp { font-family: var(--font-mono); }
+hr { border: 0; border-top: var(--rule); margin: 0; }
+h1, h2, h3, h4, p, ul, ol, figure, blockquote { margin: 0; }
+button, input, select, textarea { font: inherit; color: inherit; }
+table { border-collapse: collapse; }
+
+/* type classes — tokens.css sets each style's family, size, line height, tracking and weight; these add the rest */
+.display-xl { font-size: var(--display-xl-size); line-height: var(--display-xl-lh); letter-spacing: var(--display-xl-tr); font-weight: var(--display-xl-wt); text-wrap: balance; }
+.display-lg { text-wrap: balance; }
+.display-md { text-wrap: balance; }
+.body-lg { text-wrap: pretty; }
+.body-md { text-wrap: pretty; }
+.label { text-transform: uppercase; }
+.muted { color: var(--muted); }
+.ink-2 { color: var(--ink-2); }
+.num { font-variant-numeric: tabular-nums lining-nums; }
+.grayscale img, img.grayscale { filter: grayscale(1) contrast(1.05); }
+
 /* Intersect — component classes. Plain HTML; view source and copy. */
 
 /* / SECTION label + hairline */

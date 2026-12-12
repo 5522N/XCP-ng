@@ -2,7 +2,10 @@
    figures, lime only on the selected component (the scene itself, the selected label and the card's rule), the error
    and warning colours only for problems, and every marker carries a glyph and a word as well as a colour.
    Positions of labels, the tooltip and the card are set through the CSSOM (style.transform), which the
-   Content-Security-Policy allows; there is no style attribute in any markup. */
+   Content-Security-Policy allows; there is no style attribute in any markup.
+   Task 7 (2026.12.12): no shadows (focus is the --focus outline, the open label an outline hairline, the card a hairline
+   panel), no gradient behind the toolbar (a flat translucent band with a hairline), status words in ink with the colour
+   on a mark (coloured --warning words fail 4.5:1 on the light canvas). */
 
 /* The tab body: the stage fills it; the toolbar, legend and change list float over the stage's edges. */
 .tab-body.s3 { position: relative; display: block; padding: 0; overflow: hidden; }
@@ -10,16 +13,17 @@
 .s3-stage { position: absolute; inset: 0; overflow: hidden; outline: none; cursor: grab; touch-action: none; background: var(--canvas); }
 .s3-stage:active { cursor: grabbing; }
 .s3-stage.pointing { cursor: pointer; }
-.s3-stage:focus-visible { box-shadow: inset 0 0 0 2px var(--focus); }
+.s3-stage:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 .s3-canvas { position: absolute; inset: 0; display: block; }
 .s3-msg { position: absolute; left: var(--sp-4); top: 56px; max-width: 60ch; }
 
 /* Toolbar along the top edge: caption on the left, controls on the right. */
 .s3-bar { position: absolute; left: 0; right: 0; top: 0; display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) var(--sp-3);
-	background: linear-gradient(var(--canvas), color-mix(in srgb, var(--canvas) 0%, transparent)); pointer-events: none; }
+	background: color-mix(in srgb, var(--canvas) 86%, transparent); border-bottom: var(--rule-soft); pointer-events: none; }
 .s3-bar > * { pointer-events: auto; }
 .s3-bar .grow { flex: 1; pointer-events: none; }
-.s3-caption.stale { color: var(--warning); }
+.s3-caption.stale { color: var(--ink); }
+.s3-caption.stale::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: var(--r-full); background: var(--warning); vertical-align: 1px; }
 .s3-caption { font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .s3-btn { white-space: nowrap; flex: none; height: 26px; padding: 0 var(--sp-3); font-size: 11px; background: color-mix(in srgb, var(--canvas) 80%, transparent); }
 .s3-btn[aria-pressed="true"] { border-color: var(--ink-2); }
@@ -65,7 +69,7 @@
 .s3-lbl.bad { color: var(--error); }
 .s3-lbl.hid { opacity: 0; pointer-events: none; }
 .s3-lbl.hid:focus-visible { opacity: 1; }
-.s3-lbl.on { opacity: 1; pointer-events: auto; background: var(--canvas); box-shadow: 0 0 0 1px var(--hairline); z-index: 2; }
+.s3-lbl.on { opacity: 1; pointer-events: auto; background: var(--canvas); outline: 1px solid var(--hairline); z-index: 2; }
 .s3-lbl:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; opacity: 1; z-index: 3; }
 
 /* Tooltip for flows under the pointer. */
@@ -76,7 +80,7 @@
 /* The unfurled card: a hairline panel with the lime rule of the selected component. */
 .s3-card { position: absolute; left: 0; top: 0; width: min(340px, calc(100% - 16px)); max-height: calc(100% - 16px); overflow: auto; z-index: 5;
 	display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-3) var(--sp-3) calc(var(--sp-3) + 2px);
-	border: var(--rule); border-left: 2px solid var(--accent); border-radius: var(--r-sm); background: var(--canvas); box-shadow: var(--shadow-media);
+	border: var(--rule); border-left: 2px solid var(--accent); border-radius: var(--r-sm); background: var(--canvas);
 	animation: s3-unfurl var(--dur-2, 240ms) var(--ease) both; transform-origin: 0 0; }
 .s3-card[hidden] { display: none; }
 @keyframes s3-unfurl { from { clip-path: inset(0 0 100% 0); opacity: 0.3; } to { clip-path: inset(0 0 0 0); opacity: 1; } }
@@ -86,10 +90,15 @@
 .s3-card-head .s3-card-title { grid-column: 1; margin: 0; font-size: 20px; font-weight: 400; letter-spacing: -0.02em; line-height: 1.2; outline: none; word-break: break-word; }
 .s3-card-head .pstate, .s3-card-head .status { grid-column: 1; font-family: var(--font-mono); font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; }
 .s3-card-head .s3-close { grid-column: 2; grid-row: 1 / span 2; }
+/* the card's power word in ink; the state's colour stays on its dot (as in the fleet table) */
+.s3-card-head .pstate { color: var(--ink); }
+.s3-card-head .pstate.running::before { background: var(--success); } .s3-card-head .pstate.halted::before { background: var(--muted); }
+.s3-card-head .pstate.paused::before, .s3-card-head .pstate.suspended::before { background: var(--warning); }
 .s3-dl { display: grid; gap: 0; margin: 0; }
 .s3-dl .meta-row { grid-template-columns: 110px 1fr; }
 .s3-dl dd { overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.s3-dl dd.bad { color: var(--error); } .s3-dl dd.warn { color: var(--warning); }
+.s3-dl dd.bad, .s3-dl dd.warn { color: var(--ink); padding-left: 6px; border-left: 2px solid var(--error); }
+.s3-dl dd.warn { border-left-color: var(--warning); }
 .s3-issues { display: flex; flex-wrap: wrap; gap: 4px; }
 .s3-p { margin: 0; font-size: var(--body-sm-size); color: var(--ink-2); line-height: 1.4; }
 .s3-acts { flex-wrap: wrap; gap: var(--sp-2); }

@@ -84,8 +84,10 @@ const FLOWS = {
 
 // ---- palette from the page's tokens ----------------------------------------------------------------------------------
 const probe = document.createElement("canvas").getContext("2d");
-/** A CSS colour (any form, custom properties already substituted) → { css: "#rrggbb", a }. */
-function cssColour(v, fallback = "#888888") {
+/** A CSS colour (any form, custom properties already substituted) → { css: "#rrggbb", a }. `fallback` (a CSS colour,
+ *  the muted token's value by default) stands in for an empty or unreadable value. */
+let mutedCss = "";
+function cssColour(v, fallback = mutedCss) {
 	probe.fillStyle = fallback; probe.fillStyle = (v || "").trim() || fallback;
 	const s = probe.fillStyle;
 	if (s.startsWith("#")) return { css: s, a: 1 };
@@ -96,11 +98,12 @@ function cssColour(v, fallback = "#888888") {
 }
 function readPalette() {
 	const cs = getComputedStyle(document.documentElement), t = (n) => cssColour(cs.getPropertyValue(n));
+	mutedCss = cs.getPropertyValue("--muted").trim(); // the fallback for a token that is missing
 	const dark = document.documentElement.dataset.theme === "dark";
 	const withA = (c, a) => ({ css: c.css, a });
 	return {
 		dark,
-		canvas: t("--canvas"), floor: t("--inset"), grid: withA(t("--ink"), dark ? 0.07 : 0.09), sky: { css: "#ffffff", a: 1 },
+		canvas: t("--canvas"), floor: t("--inset"), grid: withA(t("--ink"), dark ? 0.07 : 0.09), sky: t("--grey-0"),
 		node: t("--node-fill"), sandboxFill: t("--data-muted-1"), ghost: t("--muted"), chassis: dark ? t("--surface-strong") : t("--grey-200"),
 		bezel: t("--data-muted-1"), bay: t("--inset"), plate: withA(t("--surface"), dark ? 0.85 : 0.7), bus: t("--ink-2"),
 		edge: withA(t("--ink"), dark ? 0.42 : 0.5), edgeSoft: withA(t("--ink"), dark ? 0.16 : 0.2), link: withA(t("--ink-2"), dark ? 0.5 : 0.55),

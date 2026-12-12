@@ -103,7 +103,7 @@ function tabPatch(r) {
 		meta([
 			["manager", p.manager], r.kind === "windows" ? null : ["kernel running", e.os?.kernel_running, "mono"], r.kind === "windows" ? null : ["kernel installed", e.os?.kernel_installed, "mono"],
 			["last update", p.last_update ? `${fmtDate(p.last_update)} (${ago(p.last_update)})` : null],
-			["monthly run", p.monthly?.month ? `${p.monthly.month} · ${MONTHLY_TEXT[p.monthly.result] ?? p.monthly.result ?? "no result"}${p.monthly.detail ? ` · ${p.monthly.detail}` : ""}` : "no run this month yet", p.monthly?.result === "failed" ? "bad-text" : null],
+			["monthly run", p.monthly?.month ? `${String(p.monthly.month).replace(/^(\d{4})-(\d\d)$/, "$1.$2")} · ${MONTHLY_TEXT[p.monthly.result] ?? p.monthly.result ?? "no result"}${p.monthly.detail ? ` · ${p.monthly.detail}` : ""}` : "no run this month yet", p.monthly?.result === "failed" ? "bad-text" : null],
 			["policy", { auto: "patched by the monthly run", "no-auto-patch": "no-auto-patch tag: left out of the monthly run", manual: "manual (patched by hand)", sandbox: "sandbox (not patched)" }[r.policy] ?? r.policy],
 			["source age", sourceAge], ["collected", `${fmtDate(e.collected_at)} (${ago(e.collected_at)})`],
 		]),
@@ -312,9 +312,11 @@ function header(r) {
 }
 function tabBar() {
 	return h("div", { class: "insp-tabs", role: "tablist", "aria-label": "Inspector sections" }, Object.entries(TABS).map(([k, label]) =>
-		h("button", { type: "button", role: "tab", id: `itab-${k}`, class: `nav-item${insp.tab === k ? " active" : ""}`, "aria-selected": insp.tab === k ? "true" : "false", "aria-controls": "insp-body", tabindex: insp.tab === k ? "0" : "-1", text: label,
+		h("button", { type: "button", role: "tab", id: `itab-${k}`, class: `nav-item${insp.tab === k ? " active" : ""}`, "aria-selected": insp.tab === k ? "true" : "false", "aria-controls": "insp-body", tabindex: insp.tab === k ? "0" : "-1", title: `${label} (${Object.keys(TABS).indexOf(k) + 1})`,
 			onclick: () => showInspectorTab(k),
-			onkeydown: (ev) => { const keys = Object.keys(TABS), i = keys.indexOf(k); if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") { ev.preventDefault(); const n = keys[(i + (ev.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length]; showInspectorTab(n); $(`#itab-${n}`)?.focus(); } } })));
+			onkeydown: (ev) => { const keys = Object.keys(TABS), i = keys.indexOf(k); if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") { ev.preventDefault(); const n = keys[(i + (ev.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length]; showInspectorTab(n); $(`#itab-${n}`)?.focus(); } } },
+			// its key (1-8, in TABS order) as a bracketed hint, then the section's name: "[K] LABEL", like the panel tabs' [F] fleet
+			h("span", { class: "kbd", "aria-hidden": "true", text: `[${Object.keys(TABS).indexOf(k) + 1}]` }), " ", label)));
 }
 
 /** Paint the current tab into the body. `keepScroll`: a refresh (keep the reader's place). */

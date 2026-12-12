@@ -10,9 +10,8 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>vmh000 agent</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="stylesheet" href="/intersect/fonts.css"><link rel="stylesheet" href="/intersect/colors.css">
-<link rel="stylesheet" href="/intersect/typography.css"><link rel="stylesheet" href="/intersect/spacing.css">
-<link rel="stylesheet" href="/intersect/base.css"><link rel="stylesheet" href="/intersect/components.css">
+<link rel="stylesheet" href="/intersect/fonts.css"><link rel="stylesheet" href="/intersect/tokens.css">
+<link rel="stylesheet" href="/intersect/bundle.css">
 <link rel="stylesheet" href="/app.css"><link rel="stylesheet" href="/scene3d.css">
 <script type="module" src="/app.js"></script>
 </head>
@@ -68,13 +67,13 @@
 
 <aside class="panel">
   <nav class="tabs" aria-label="Panels">
-    <button class="nav-item active" data-tab="fleet">fleet <span class="kbd">[F]</span></button>
-    <button class="nav-item" data-tab="network">network <span class="kbd">[N]</span></button>
-    <button class="nav-item" data-tab="3d">3d <span class="kbd">[E]</span></button>
-    <button class="nav-item" data-tab="host">host <span class="kbd">[H]</span></button>
-    <button class="nav-item" data-tab="backups">backups <span class="kbd">[B]</span></button>
-    <button class="nav-item" data-tab="log">log <span class="kbd">[L]</span></button>
-    <button class="nav-item" data-tab="watch">watch <span class="kbd">[W]</span></button>
+    <button class="nav-item active" data-tab="fleet" title="fleet (F)"><span class="kbd">[F]</span> fleet</button>
+    <button class="nav-item" data-tab="network" title="network (N)"><span class="kbd">[N]</span> network</button>
+    <button class="nav-item" data-tab="3d" title="3d (E)"><span class="kbd">[E]</span> 3d</button>
+    <button class="nav-item" data-tab="host" title="host (H)"><span class="kbd">[H]</span> host</button>
+    <button class="nav-item" data-tab="backups" title="backups (B)"><span class="kbd">[B]</span> backups</button>
+    <button class="nav-item" data-tab="log" title="log (L)"><span class="kbd">[L]</span> log</button>
+    <button class="nav-item" data-tab="watch" title="watch (W)"><span class="kbd">[W]</span> watch</button>
   </nav>
   <section class="tab-body fleet" id="tab-fleet"></section>
   <section class="tab-body" id="tab-network" hidden></section>

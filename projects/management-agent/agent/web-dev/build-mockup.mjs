@@ -9,7 +9,7 @@
 // the same page, with no loader, so scene3d.js does its plain relative import("./vendor/r185/three.module.min.js") and the two
 // vendor files are copied next to it.
 //
-// What it does: reads web/index.html, inlines the Intersect CSS and app.css (fonts embedded as data: URLs, so the file
+// What it does: reads web/index.html, inlines the Intersect CSS (fonts, tokens, bundle) and app.css (fonts embedded as data: URLs, so the file
 // needs no network), and replaces the module <script> with ONE inline module that holds every console module plus
 // web-dev/fixtures.js and web-dev/mock-shim.js. Each module is wrapped in its own function scope; `import { a, b as c }
 // from "./x.js"` becomes `const { a, b: c } = __m["x"]`, and `export` declarations are collected into the module's
@@ -51,7 +51,8 @@ function transform(name, src) {
 }
 
 const font = (f) => `url("data:font/ttf;base64,${readFileSync(join(WEB, "fonts", f)).toString("base64")}")`;
-const css = ["fonts", "colors", "typography", "spacing", "base", "components"].map((n) => readFileSync(join(WEB, "intersect", `${n}.css`), "utf8"))
+// The order of the served pages: fonts, the vendored tokens and bundle (Intersect), then the console's own CSS.
+const css = ["fonts", "tokens", "bundle"].map((n) => readFileSync(join(WEB, "intersect", `${n}.css`), "utf8"))
 	.concat(readFileSync(join(WEB, "app.css"), "utf8"), readFileSync(join(WEB, "scene3d.css"), "utf8")).join("\n")
 	.replace(/url\("\.\.\/fonts\/([A-Za-z0-9-]+\.ttf)"\)/g, (_m, f) => font(f));
 const js = `const __m = {};\n${ORDER.map(([n, dir]) => transform(n, readFileSync(join(dir, `${n}.js`), "utf8"))).join("\n")}`;
