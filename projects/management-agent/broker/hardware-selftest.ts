@@ -2,6 +2,7 @@
 // read-only captures of the iLO and hand-built dom0 output, with every site value replaced (fixtures/hardware/).
 // Called from broker.ts --selftest; prints through its check(). Never touches the host, the iLO or the live state.
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createReportsGate } from "./reports-log.ts";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -490,7 +491,9 @@ async function hardwareLoopSelftest(check: Check) {
 			lockVal: null as { kind?: string; holder?: string; unreadable?: boolean } | null, lockThrows: false, imlTail: [] as LogEntry[],
 			refuse: [] as string[], hangUp: [] as string[],
 			// Roadmap 2.3: the incident reports gate as the broker would answer it (true: the agent is alive with reports on; "throw": a broken dependency).
-			gate: false as boolean | "throw",
+			gate: false as boolean | "throw" | ((now: number) => boolean),
+			/** called inside the fake VM read, i.e. in the middle of a tick (the clock can move there) */
+			onVms: undefined as undefined | (() => void),
 			// Wave 1.1: the BIOS settings document (undefined: the fake iLO answers 404) and a recording history store.
 			bios: undefined as unknown, biosReads: 0,
 			metrics: undefined as undefined | { samples: { series: string; at: number; value: number }[]; marks: { at: number; kind: string; label: string }[]; throws: boolean;
@@ -517,7 +520,7 @@ async function hardwareLoopSelftest(check: Check) {
 			} as any,
 			dom0Read: async () => { if ((e as any).slowDom0) return (e as any).slowDom0(); e.dom0Calls++; if (e.dom0Fail) throw new Error("ssh: timed out"); return e.dom0; },
 			probes: async () => ({ ...e.probes }),
-			vms: async () => { if (e.vmsFail) throw new Error("XO VM list: no answer"); return e.vms.map((v) => ({ ...v })); },
+			vms: async () => { e.onVms?.(); if (e.vmsFail) throw new Error("XO VM list: no answer"); return e.vms.map((v) => ({ ...v })); },
 			keepNames: () => e.keep,
 			shutdown: async (uuid: string) => {
 				e.shutdowns.push(uuid);
@@ -536,7 +539,7 @@ async function hardwareLoopSelftest(check: Check) {
 			logmd: async (t: string) => { e.logs.push(t); },
 			changesmd: async (what: string) => { e.changes.push(what); },
 			notify: async (_title: string, t: string) => { e.notes.push(t); },
-			reportsGateActive: () => { if (e.gate === "throw") throw new Error("gate unreadable"); return e.gate === true; },
+			reportsGateActive: (now: number) => { if (typeof e.gate === "function") return e.gate(now); if (e.gate === "throw") throw new Error("gate unreadable"); return e.gate === true; },
 			...(e.metrics ? { metrics: {
 				add: (xs: { series: string; at: number; value: number }[]) => { if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.samples.push(...xs); },
 				mark: (m: { at: number; kind: string; label: string }) => { if ((e as any).markHook) return (e as any).markHook(m); if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.marks.push(m); },
@@ -1187,6 +1190,13 @@ async function hardwareLoopSelftest(check: Check) {
 			const et = newEnv(); const ht = mk(et); et.gate = "throw";
 			await ht.slowTick(); await step(et, ht); setSlot(et, 76); await step(et, ht);
 			check("2.3 gate: a gate dependency that throws counts as inactive (the alert pushes)", n(et, 1, /RAID controller at 76/) === 1, JSON.stringify(et.pushes));
+			// The real gate, with the agent's alive call landing in the middle of a tick (after the tick's start time): the gate is
+			// read with the clock at the push decision, so it is active and the alert is held.
+			const em = newEnv(); const hm = mk(em); const g = createReportsGate(); em.gate = (t: number) => g.active(t);
+			await hm.slowTick(); await step(em, hm);
+			em.onVms = () => { em.t += 5_000; g.alive({ mode: "on" }, em.t); };
+			setSlot(em, 76); await step(em, hm);
+			check("2.3 gate: an alive call made during the tick (newer than the tick's start) holds that tick's alert", n(em, 1, /RAID controller/) === 0, JSON.stringify(em.pushes));
 		}
 		// ---- task review round 2: A1 episodes, re-run pushes, timed-out shutdowns, the start gate on a hung controller ----
 		{

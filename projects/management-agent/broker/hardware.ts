@@ -891,9 +891,11 @@ export function createHardware(d: HardwareDeps) {
 			const staleNow = new Set(findings.filter((f) => f.key.startsWith("stale:")).map((f) => f.key));
 			for (const k of Object.keys(staleRun)) if (!staleNow.has(k)) delete staleRun[k];
 			for (const k of staleNow) staleRun[k] = (staleRun[k] ?? 0) + 1;
-			// Roadmap 2.3: read the incident reports gate once per tick (a throwing dependency is "inactive": push as today).
+			// Roadmap 2.3: read the incident reports gate once per tick (a throwing dependency is "inactive": push as today). The
+			// clock is read HERE, not the tick's start time `t`: an alive call that arrived during this tick's reads is newer than
+			// `t`, and its age against `t` would be negative (not fresh), so an alert would leak out as a push.
 			let reportsGate = false;
-			try { reportsGate = d.reportsGateActive?.(t) === true; } catch { reportsGate = false; }
+			try { reportsGate = d.reportsGateActive?.(now()) === true; } catch { reportsGate = false; }
 			for (const f of findings) {
 				if (RANK[f.level] < RANK.alert) continue;
 				if (f.key.startsWith("stale:") && (staleRun[f.key] ?? 0) < 2) continue;
