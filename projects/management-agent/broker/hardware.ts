@@ -88,6 +88,11 @@ const GAP_MS = 2 * MIN;
 const PAIR_MS = GAP_MS;
 /** IML/IEL findings appear in one evaluate only (the watermark moves on): status keeps them this long. */
 const LOG_KEEP_MS = 24 * 3600_000;
+/** Roadmap 2.3, final review I1: an ordinary alert whose push the incident reports gate held stays in status() this long
+ *  (from the tick that held it), even when it cleared at once. The agent's hardware duty reads GET /v1/hardware only every
+ *  2 minutes, and the held push assumed the duty would see the finding: without this, an alert that appears and clears
+ *  between two duty reads would be neither pushed nor reported. 15 min covers several duty reads (and a slow one). */
+export const HELD_KEEP_MS = 15 * 60_000;
 /** Staged starts after a forced restart wait at most this long for temperatures below watch, then stop. */
 const PAUSE_MAX_MS = 30 * MIN;
 /** A1 re-runs (guests that did not stop) at most this often. */
@@ -162,6 +167,10 @@ type Saved = {
 	/** alert/critical findings already pushed, by key, at the highest level pushed: a finding is pushed when it appears or rises */
 	active: Record<string, Level>;
 	logFindings: { at: string; f: Finding }[];
+	/** Final review I1: findings whose push the reports gate held (key, level, fixed text; `at` = the holding tick), shown in
+	 *  status() for HELD_KEEP_MS. Saved, so a broker restart inside that time does not lose them (S.active, also saved, keeps
+	 *  them from being pushed after the restart). */
+	heldFindings: { at: string; f: Finding }[];
 	/** the last good VM list (A2 records the running VMs from it; names for the records) */
 	known: HwVm[];
 	/** once-per-episode notices: key -> when */
@@ -214,7 +223,7 @@ export function createHardware(d: HardwareDeps) {
 	const fresh = (): Saved => ({
 		v: 1, st: { silentSince: null, a1: null, a2: null, lastResetAt: null, breaker: false, observedTicks: { overheat: 0, hung: 0 }, wouldAct: [] },
 		base: { fansMissing: [], psus: {}, health: "", firmware: "" }, baseHave: { thermal: false, system: false, power: false }, rebasePending: {}, rebaseDone: [],
-		prev: { hot: {}, seenLog: { iml: "", iel: "" } }, lastTickAt: null, lastPct: null, readings: null, active: {}, logFindings: [], known: [],
+		prev: { hot: {}, seenLog: { iml: "", iel: "" } }, lastTickAt: null, lastPct: null, readings: null, active: {}, logFindings: [], heldFindings: [], known: [],
 		marks: {}, a2x: { started: [], failed: [], pausedSince: null }, a1LastRun: null, a1Closed: false, a1CoolSince: null, a1Failed: null, lastResetFromLoss: null,
 		a2ap: null,
 	});
@@ -252,6 +261,9 @@ export function createHardware(d: HardwareDeps) {
 				// only iml:/iel: keys, a known level, text clipped), never trusted as a whole, so a damaged file cannot throw here.
 				logFindings: (Array.isArray(raw.logFindings) ? raw.logFindings : []).filter((x: any) => x && typeof x.at === "string" && x.f && typeof x.f.key === "string" && /^(iml|iel):/.test(x.f.key) && ["info", "watch", "alert", "critical"].includes(x.f.level))
 					.slice(-50).map((x: any) => ({ at: x.at, f: { key: String(x.f.key).slice(0, 80), level: x.f.level, text: String(x.f.text ?? "").slice(0, 240) } })),
+				// Final review I1: the held findings, rebuilt the same way (bounded to 50, alert level only, a parsable time).
+				heldFindings: (Array.isArray(raw.heldFindings) ? raw.heldFindings : []).filter((x: any) => x && typeof x.at === "string" && Number.isFinite(Date.parse(x.at)) && x.f && typeof x.f.key === "string" && x.f.level === "alert")
+					.slice(-50).map((x: any) => ({ at: x.at, f: { key: String(x.f.key).slice(0, 80), level: "alert" as Level, text: String(x.f.text ?? "").slice(0, 240) } })),
 				a2ap: raw.a2ap && typeof raw.a2ap.at === "string" ? { at: raw.a2ap.at.slice(0, 40), prev: typeof raw.a2ap.prev === "boolean" ? raw.a2ap.prev : null } : null };
 		} catch (e: any) { loseState(`could not be read (${errText(e)})`, true); }
 	} else if (existsSync(markFile)) {
@@ -901,6 +913,8 @@ export function createHardware(d: HardwareDeps) {
 			// `t`, and its age against `t` would be negative (not fresh), so an alert would leak out as a push.
 			let reportsGate = false;
 			try { reportsGate = d.reportsGateActive?.(now()) === true; } catch { reportsGate = false; }
+			// Final review I1: held findings older than HELD_KEEP_MS leave status (the duty has read them several times by then).
+			S.heldFindings = S.heldFindings.filter((x) => t - Date.parse(x.at) < HELD_KEEP_MS);
 			for (const f of findings) {
 				if (RANK[f.level] < RANK.alert) continue;
 				if (f.key.startsWith("stale:") && (staleRun[f.key] ?? 0) < 2) continue;
@@ -918,7 +932,13 @@ export function createHardware(d: HardwareDeps) {
 					// reports are on and alive: the report pushes for it. Only the push is skipped: `next` below still records the
 					// finding as told, so it is NOT pushed late when the gate closes (it would only push again on rising to critical).
 					// Review I1: a reading AT a critical limit (graded alert by the A1 debounce, criticalReading) is never held.
-					else if (f.level === "alert" && !f.criticalReading && reportsGate) { reportsHeld++; }
+					// Final review I1: the held finding is recorded (key, level, fixed text, time) and kept in status() for
+					// HELD_KEEP_MS, so the agent's duty (every 2 min) still raises it even when it clears before that read.
+					// The push text is used, so an IML/IEL entry is kept by its fixed "new entry" line, never the iLO's text.
+					else if (f.level === "alert" && !f.criticalReading && reportsGate) {
+						reportsHeld++;
+						S.heldFindings = [...S.heldFindings.filter((x) => x.f.key !== f.key), { at, f: { key: f.key, level: "alert", text } }].slice(-50);
+					}
 					else { if (prio === 2) p2Last[f.key] = { at: t, level: f.level }; push(prio, text); }
 				}
 				if (!/^(iml|iel):/.test(f.key)) next[f.key] = was && RANK[was] > RANK[f.level] ? was : f.level;
@@ -1061,7 +1081,12 @@ export function createHardware(d: HardwareDeps) {
 	function status() {
 		const c = config(false);
 		const keys = new Set(lastFindings.map((f) => f.key));
-		const shown = [...lastFindings, ...S.logFindings.filter((x) => !keys.has(x.f.key)).map((x) => x.f)];
+		const logShown = S.logFindings.filter((x) => !keys.has(x.f.key)).map((x) => x.f);
+		for (const f of logShown) keys.add(f.key);
+		// Final review I1: findings the reports gate held in the last HELD_KEEP_MS, unless the same key is shown already (a
+		// current finding, or an IML/IEL entry kept above): one entry per key, so the duty raises it once.
+		const heldShown = S.heldFindings.filter((x) => now() - Date.parse(x.at) < HELD_KEEP_MS && !keys.has(x.f.key)).map((x) => ({ ...x.f, held_by_reports: x.at }));
+		const shown = [...lastFindings, ...logShown, ...heldShown];
 		const vmNames: Record<string, string> = {};
 		for (const u of [...(S.st.a1?.stopped ?? []), ...(S.st.a2?.running ?? [])]) vmNames[u] = nameOf(u);
 		return {

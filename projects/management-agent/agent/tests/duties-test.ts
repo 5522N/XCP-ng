@@ -420,6 +420,18 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const seeded2 = await step(seeded, body([], { a1: { at: "2026-12-01T00:00:00Z", phase: "down", stopped: [] }, wouldAct: [{ at: "2026-12-03T00:00:00Z", scope: "hung", what: "reset" }, { at: "2026-12-08T11:00:00Z", scope: "hung", what: "nmi" }], lastResetAt: "2026-12-02T00:00:00Z" }));
 	check("fix3: a first run with no data does not use up the seeding: old records stay silent, a new would-act is reported",
 		seeded.events.filter((e: any) => e.level === "info").length === 0 && seeded2.events.length === 1 && /nmi/.test(seeded2.events[0].text), JSON.stringify([seeded.events, seeded2.events]));
+	// Roadmap 2.3, final review I1: a finding whose push the reports gate held stays in the broker's status for 15 min
+	// (held_by_reports), even when it cleared before this duty's read. The duty raises it ONCE (an alert), and it is not
+	// raised again while it is also current or still held; it recovers once the broker stops showing it.
+	const heldOnly = body([{ key: "fan:Fan 3", level: "alert", text: "Fan 3 health Degraded", held_by_reports: "2026-12-08T09:59:30Z" }]);
+	const h1 = await step(f0, heldOnly);
+	const h2 = await step(h1, body([{ key: "fan:Fan 3", level: "alert", text: "Fan 3 health Degraded" }])); // current again
+	const h3 = await step(h2, heldOnly);
+	const h4 = await step(h3, hot), h5 = await step(h4, hot);
+	const fanAlerts = [h1, h2, h3, h4, h5].flatMap((x: any) => x.events).filter((e: any) => e.level === "alert" && /Fan 3/.test(e.text));
+	check("2.3 (final review I1): a held finding that cleared before the duty's read is raised once as an alert; not again while current or held; recovered after",
+		fanAlerts.length === 1 && h1.events.some((e: any) => e.level === "alert" && e.subject === "fan:Fan 3") && !h1.ok
+		&& h5.events.some((e: any) => e.level === "recovered" && e.clears?.subject === "fan:Fan 3"), JSON.stringify([h1.events, h2.events, h3.events, h4.events, h5.events]));
 }
 // Final review fix 8: a monitor that is running and enabled but has not finished a tick for over 10 minutes is one alert.
 {

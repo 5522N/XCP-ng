@@ -15,7 +15,7 @@ import { createDecipheriv, createHmac } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { createPush, e2eEncrypt, pushText, vmNamesForScrub } from "./push.ts";
 import { trendFindings, type TrendState } from "./trend-rules.ts";
-import { changesRow, createHardware, withinMs, type HardwareDeps } from "./hardware.ts";
+import { changesRow, createHardware, HELD_KEEP_MS, withinMs, type HardwareDeps } from "./hardware.ts";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "hardware");
 const json = (n: string) => JSON.parse(readFileSync(join(FIX, n), "utf8"));
@@ -1227,6 +1227,28 @@ async function hardwareLoopSelftest(check: Check) {
 			check("2.3 gate (M2): hardware status shows reports_gate { active, mode, last_alive, held_since_start }",
 				rg?.active === true && rg?.mode === "on" && typeof rg?.last_alive === "string" && rg?.held_since_start === 1
 				&& plain?.active === false && plain?.mode === null && plain?.last_alive === null && plain?.held_since_start === 0, JSON.stringify({ rg, plain }));
+			// Final review I1: a finding held under the gate for ONE tick (it clears at the next) is still in the status view at
+			// the next duty read (2 min later) and for HELD_KEEP_MS; one entry per key while it is also current; gone after.
+			const eh = newEnv(); const hh = mk(eh); eh.gate = true;
+			await hh.slowTick(); await step(eh, hh); setSlot(eh, 76); await step(eh, hh);
+			const curView = ((hh.status() as any).findings as any[]).filter((f) => f.key === "temp:ctrl");
+			setSlot(eh, 60); await step(eh, hh); await step(eh, hh, 3); // cleared at once; the duty reads 2 min after the hold
+			const dutyRead = ((hh.status() as any).findings as any[]).filter((f) => f.key === "temp:ctrl");
+			check("2.3 gate (final review I1): a finding held for one tick is still in the status view at the next duty read (alert, fixed text, held time); one entry while current",
+				n(eh, 1, /RAID controller/) === 0 && curView.length === 1 && dutyRead.length === 1 && dutyRead[0].level === "alert" && /RAID controller at 76/.test(dutyRead[0].text)
+				&& typeof dutyRead[0].held_by_reports === "string", JSON.stringify({ curView, dutyRead }));
+			// A broker restart keeps it (the held list is saved with the state); after HELD_KEEP_MS it is gone.
+			const hh2 = mk(eh);
+			const afterRestart = ((hh2.status() as any).findings as any[]).filter((f) => f.key === "temp:ctrl").length;
+			await hh2.slowTick(); await step(eh, hh2, Math.ceil(HELD_KEEP_MS / 30_000));
+			const later = ((hh2.status() as any).findings as any[]).filter((f) => f.key === "temp:ctrl").length;
+			check("2.3 gate (final review I1): the held finding survives a broker restart and leaves the status view after HELD_KEEP_MS (15 min)",
+				afterRestart === 1 && later === 0 && n(eh, 1, /RAID controller/) === 0, JSON.stringify({ afterRestart, later, p: eh.pushes }));
+			// Gate inactive: nothing is recorded as held (the push went out; status shows only current findings).
+			const en = newEnv(); const hn = mk(en);
+			await hn.slowTick(); await step(en, hn); setSlot(en, 76); await step(en, hn); setSlot(en, 60); await step(en, hn, 4);
+			check("2.3 gate (final review I1): with the gate inactive nothing is kept as held (the alert pushed; once cleared it leaves status)",
+				n(en, 1, /RAID controller at 76/) === 1 && !((hn.status() as any).findings as any[]).some((f) => f.key === "temp:ctrl"), JSON.stringify(en.pushes));
 		}
 		// ---- task review round 2: A1 episodes, re-run pushes, timed-out shutdowns, the start gate on a hung controller ----
 		{
