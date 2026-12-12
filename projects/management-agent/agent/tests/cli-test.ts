@@ -15,7 +15,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { block, formatActivity, formatApprovals, formatConversations, formatEntries, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+import { block, formatActivity, formatApprovals, formatArcGaps, formatAvailability, formatConversations, formatEntries, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -113,6 +113,21 @@ check("activity: names the window as approver, shows the command and the hash, n
 	controlsIn(act.join("\n")) === 0 && /approved: window w-1/.test(act[0]) && act.some((l) => /systemctl restart x/.test(l)) && act.some((l) => /sha256 a{64}/.test(l)) && !act.some((l) => /out: fine/.test(l)), JSON.stringify(act));
 check("activity: --output adds the guest's lines, escaped", controlsIn(actOut.join("\n")) === 0 && actOut.some((l) => /> out: fine/.test(l)), JSON.stringify(actOut));
 check("activity: a VM with no records says so in one line", formatActivity({ vm: "lab-z", actions: [] }).length === 1);
+
+
+// Roadmap 2.5/2.6 Task 5: availability and arc-gaps print the route's data (fakes of the broker's shapes, via the agent's /api/view).
+const T5 = Date.parse("2026-12-12T09:00:00Z");
+const avJ = { vms: [{ uuid: "11111111-1111-1111-1111-111111111111", name: `lab-a${ESCS}`, badge: "back since 08:10, down 10 min, planned",
+	figures: { days: 7, upPct: 99.9, downMs: { planned: 600000, unplanned: 0, unexplained: 180000 }, notWatchedMs: 300000, haltedSince: null },
+	open: { id: 2, start: T5 - 600000, end: null, cause: { cls: "unexplained", kind: "none", ref: "", text: `unknown${ESCS}\n${FORGED}` }, mark: { cls: "planned", why: "owner: test", at: T5 } },
+	last: { id: 1, start: T5 - 7200000, end: T5 - 6600000, cause: { cls: "planned", kind: "plan", ref: "p-abcdefghij", text: "Host maintenance" }, mark: null } }] };
+const avL = formatAvailability(avJ);
+check("cli: availability prints figures, the open outage and the last one, one line each, no control character",
+	avL.length === 3 && /^lab-a.*: 99\.90% up \(7 d\)  down planned 10 min \/ unplanned 0 \/ unexplained 3  not watched 5 min  \[back since 08:10/.test(avL[0]) && /open: since 2026-12-12 08:50Z  planned \(re-classed by the owner: owner: test\), none/.test(avL[1])
+	&& /last: 2026-12-12 07:00Z to 2026-12-12 07:10Z \(10 min\)  planned, plan p-abcdefghij: Host maintenance/.test(avL[2]) && controlsIn(avL.join("\n")) === 0 && avL.every((l) => !l.includes("\n")), JSON.stringify(avL));
+check("cli: availability on an unavailable store is one line", formatAvailability({ error: "availability unavailable" }).length === 1);
+const gapL = formatArcGaps({ rows: [{ vm: "lab-a", uuid: "u", from: "2026-12-01T00:00:00.000Z", to: "", minutes: 12, cls: "unexplained", cause: "Arc agent not Connected", source: "arc-disconnected" }] });
+check("cli: arc-gaps (JSON) prints one line per row, an open one as still open", gapL.length === 1 && /2026-12-01 00:00Z to still open  lab-a  12 min  unexplained/.test(gapL[0]), JSON.stringify(gapL));
 
 const reply = { model: "m\u009b\u007f", note: "x\u2028y\u001b", n: 3 };
 const shown = formatShow(reply);
@@ -310,6 +325,23 @@ try {
 		check(`e2e H06: ui refuses the url ${JSON.stringify(bad)} (no browser opened, exit 1, one line)`,
 			x.code === 1 && !x.stderr.includes("STUB osascript") && !x.stderr.includes("/usr/bin/open") && errLines(x.stderr).length === 1, JSON.stringify(x));
 	}
+	// Roadmap 2.5/2.6 Task 5: the commands call the agent's /api/view routes and print what the broker's data says.
+	const av = run(["availability", "lab-a", "--days", "30"], { status: 200, body: JSON.stringify(avJ) });
+	check("e2e availability: asks /api/view/availability with the VM and days, prints three lines", av.code === 0 && av.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/view/availability?vm=lab-a&days=30") && av.stdout.trim().split("\n").length === 3 && controlsIn(av.stdout.replace(/\n$/, "")) === 0, JSON.stringify(av));
+	const av0 = run(["availability"], { status: 200, body: JSON.stringify(avJ) });
+	check("e2e availability: with no VM and no --days, asks for every VM over 7 days", av0.code === 0 && av0.stderr.includes("/api/view/availability?days=7"), JSON.stringify(av0));
+	for (const bad of [["availability", "--days", "14"], ["availability", "a/b"], ["arc-gaps", "--from", "yesterday"], ["arc-gaps", "extra"]]) {
+		const x = run(bad);
+		check(`e2e: ${bad.join(" ")} is a usage error (exit 2, no request)`, x.code === 2 && /usage: cli\.ts/.test(x.stderr) && !x.stderr.includes("STUB fetch"), JSON.stringify(x));
+	}
+	const csvText = "vm,uuid,from,to,minutes,cls,cause,source\nlab-a,u,2026-12-01T00:00:00.000Z,,12,unexplained,\"Arc, agent not Connected\",arc-disconnected\n";
+	const gaps = run(["arc-gaps", "--csv", "--from", "2026-12-01T00:00:00Z", "--to", "2026-12-02T00:00:00+01:00"], { status: 200, body: JSON.stringify({ format: "csv", csv: csvText }) });
+	check("e2e arc-gaps --csv: asks format=csv with the range and prints the CSV text exactly, nothing else on stdout",
+		gaps.code === 0 && gaps.stdout === csvText && gaps.stderr.includes("/api/view/arc-gaps?format=csv&from=2026-12-01T00%3A00%3A00Z&to=2026-12-02T00%3A00%3A00%2B01%3A00"), JSON.stringify(gaps));
+	const gj = run(["arc-gaps"], { status: 200, body: JSON.stringify({ rows: [{ vm: "lab-a", from: "2026-12-01T00:00:00.000Z", to: "2026-12-01T00:12:00.000Z", minutes: 12, cls: "unexplained", source: "outage", cause: "x" }] }) });
+	check("e2e arc-gaps: without --csv asks format=json and prints a line per row", gj.code === 0 && gj.stderr.includes("/api/view/arc-gaps?format=json") && gj.stdout.trim().split("\n").length === 1, JSON.stringify(gj));
+	const gc = run(["arc-gaps", "--csv"], { status: 200, body: JSON.stringify({ error: "availability unavailable" }) });
+	check("e2e arc-gaps --csv: an unavailable store is one line on stderr, exit 1, no CSV", gc.code === 1 && errLines(gc.stderr).length === 1 && gc.stdout === "", JSON.stringify(gc));
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nall checks passed");
