@@ -140,4 +140,5 @@ export const oneOf = (table, v) => typeof v === "string" && Object.hasOwn(table,
 //   renderApprovals()      re-read the approvals list (after a stop/release request)
 //   currentTab()           the panel tab on show
 //   notify(text)           a short note in the panel's tab bar (e.g. "db-01 is no longer in Xen Orchestra")
-export const hooks = { showTab() {}, openInspector() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet", notify() {} };
+//   openReport(id)         open an incident report's view in the Watch tab (panels.js sets it; the mock-up's &report=)
+export const hooks = { showTab() {}, openInspector() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet", notify() {}, openReport() {} };

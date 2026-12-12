@@ -54,7 +54,7 @@ import { createConversationClassifier, createScheduler, setSharedScheduler } fro
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, askRefusal, autoArchiveCandidates, conversationList, incidentKeyOfName, lastActivity, lastCompaction, parseArchiveRequest, statusNames, type ArchiveMap } from "./archive.ts";
 import { loadState as loadIncidents, recoveryDue, saveState as saveIncidents, type State as IncidentsState } from "./incidents.ts";
-import { loadReports, saveReports, type Report } from "./reports.ts";
+import { emptyReports, loadReports, saveReports, type Report } from "./reports.ts";
 import { causeLines, feedSince, loadSide, MAC_CLOSE_TEXT, pickAsk, reportsLine, reportsLive, reportsMode, reportsTick, saveSide, selectForTriageWithReports, vmNamesFrom, type Side } from "./reports-wire.ts";
 import { freshReadHealth, incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, parseRecoveryIds, recoveryMayTake, runRecovery, withRecoveryId, type ReadHealth } from "./incidents-wire.ts";
 import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
@@ -446,7 +446,16 @@ const readBody = (req: IncomingMessage) => new Promise<any>((resolve, reject) =>
 const NAME = "([a-z0-9][a-z0-9-]{0,40})";
 // Duty tasks are owned by the "watch" conversation (created once, by name) and created once each.
 await Duties.ensure(harness, (await conversationByName("watch", true))!.id, context);
-const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow() });
+// Incident reports (roadmap 2.3, Task 6): the console, the CLI and MCP read the reports through this getter: the mode and
+// the state file read fresh (the wiring keeps no copy in memory: reportsStep loads and saves it every tick; the file is
+// bounded, MAX_REPORTS). Silent reader, as incidentsNow: the tick logs a malformed file already; an unreadable file gives
+// an empty state, never a failed view. Mode off still shows the reports kept from before.
+function reportsNow(): import("./reports-view.ts").ReportsSnapshot {
+	let state;
+	try { state = loadReports(REPORTS_STATE, () => undefined); } catch { state = emptyReports(); }
+	return { mode: REPORTS, state };
+}
+const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow() });
 
 // ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
 async function entriesOf(name: string, after: number, limit: number) {
@@ -481,6 +490,7 @@ function incidentsNow() {
 }
 const mcp = createMcp({
 	log,
+	reports: () => reportsNow(),
 	ask: async (name, text, waitS, requestId) => {
 		// Phase 10: a conversation holding a delegated window takes input only from the owner, in the console.
 		const w = await openWindowFor({ url: BROKER_URL, token: BROKER_TOKEN }, name);

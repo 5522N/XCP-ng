@@ -15,6 +15,8 @@
 //        node cli.ts arc-gaps [--from ISO] [--to ISO] [--csv]   the Azure Arc gap ledger (roadmap 2.6); --csv prints the CSV text
 //        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in
 //                                          the web console; nothing on the command line can approve)
+//        node cli.ts reports [ID]          incident reports (roadmap 2.3): the list, or one report (facts, then the cause
+//                                          labelled "cause (probably)"); guest-derived text is printed as its length only
 //        node cli.ts ledger [ack|fixed ID] the recurring-alert ledger (roadmap 0.5); ack/fixed are notes in the
 //                                          agent's store (a repeat stays quiet / a return is investigated again),
 //                                          never a change on the host
@@ -146,6 +148,56 @@ export function formatArcGaps(j: any): string[] {
 	return rows.map((r) => oneLine(`${String(r.from ?? "").slice(0, 16).replace("T", " ")}Z to ${r.to ? `${String(r.to).slice(0, 16).replace("T", " ")}Z` : "still open"}  ${r.vm}  ${r.minutes} min  ${r.cls}  ${r.source}  ${r.cause}`));
 }
 
+// ---- incident reports (roadmap 2.3, Task 6): the agent's /api/view/reports and /api/view/report/<id> (src/reports-view.ts).
+// Guest-derived text (alert texts, autopilot/guard/hardware action lines, iLO lines, outage causes) is printed as its LENGTH
+// only, as agent_reports does (the brief's rule for this command; the console shows the text itself). Kept cause lines (model
+// output, fact-checked in code), the spoken line, the next-step line and dropped-line reasons (fixed words) are printed,
+// each through oneLine. The dropped cause lines' text never reaches the CLI (the agent does not serve it).
+/** A time as Intersect writes it in the console ("2026.12.12 19:18", UTC), or "-". */
+const repTime = (v: unknown) => (typeof v === "string" && v.length >= 16 ? v.slice(0, 16).replace("T", " ").replace(/-/g, ".") : "-");
+const repScope = (s: unknown) => (s === "host" ? "host" : Array.isArray(s) ? (s.length ? s.join(", ") : "no VMs") : "?");
+const chars = (s: unknown) => `(${typeof s === "string" ? s.length : 0} chars)`;
+/** `reports`: a mode line, then one line per report (open first). Exported for tests. */
+export function formatReports(j: any): string[] {
+	if (typeof j?.error === "string") return [oneLine(`reports: ${j.error}`)];
+	const rows: any[] = Array.isArray(j?.reports) ? j.reports : [];
+	if (!rows.length) return [oneLine(`reports: mode ${j?.mode ?? "?"}, no reports`)];
+	return [oneLine(`reports: mode ${j?.mode ?? "?"}, ${rows.length} report${rows.length === 1 ? "" : "s"} (open first, then newest)`),
+		...rows.map((r) => oneLine(`${r.id}  ${r.status}  ${r.kind}  ${repScope(r.scope)}  opened ${repTime(r.opened)}  ${typeof r.minutes === "number" ? `${r.minutes} min` : "still open"}  ${r.alerts ?? 0} alerts  guests down ${typeof r.guestsDown === "number" ? r.guestsDown : "unknown"}${r.knownPattern ? "  known pattern" : ""}`))];
+}
+/** `reports ID`: the head, the spoken line, the facts, then the cause ("cause (probably)"), memory and next step. Exported for tests. */
+export function formatReport(d: any): string[] {
+	if (typeof d?.error === "string") return [oneLine(`reports: ${d.error}`)];
+	const L: string[] = [];
+	const add = (t: string) => L.push(oneLine(t));
+	add(`${d?.id}  ${d?.status}  ${d?.kind}  scope ${repScope(d?.scope)}${d?.knownPattern ? "  known pattern" : ""}`);
+	add(`opened ${repTime(d?.opened)}  ${d?.closed ? `closed ${repTime(d.closed)} (${d.minutes ?? "?"} min)` : "still open"}  ${d?.alerts ?? 0} alerts`);
+	if (d?.spoken) add(`spoken: ${d.spoken}`);
+	const items: any[] = Array.isArray(d?.items) ? d.items : [];
+	const f = d?.facts && typeof d.facts === "object" ? d.facts : null;
+	add(`facts${f ? ` (${repTime(f.span?.from)} to ${repTime(f.span?.to)})${f.complete ? "" : `, facts incomplete: ${(Array.isArray(f.missing) ? f.missing : []).join(", ") || "?"}`}` : ": none yet (built when the report closes)"}`);
+	add(`  alerts and recoveries: ${items.length} kept${d?.itemsDropped ? `, ${d.itemsDropped} more not kept` : ""}`);
+	for (const i of items) add(`  ${repTime(i.at)}  ${i.duty} ${i.level}${i.scope ? ` ${i.scope}` : ""} ${chars(i.text)}`);
+	if (f) {
+		for (const p of Array.isArray(f.plans) ? f.plans : []) add(`  plan: ${p.id} ${p.verb} ${p.status} ${repTime(p.at)}${p.vm ? ` ${p.vm}` : ""}`);
+		for (const a of Array.isArray(f.actions) ? f.actions : []) add(`  action: ${repTime(a.at)} ${a.source} ${chars(a.text)}`);
+		for (const a of Array.isArray(f.iloLines) ? f.iloLines : []) add(`  iLO: ${repTime(a.at)} ${a.log} ${chars(a.text)}`);
+		for (const t of Array.isArray(f.temps) ? f.temps : []) add(`  temperature: ${t.series} ${t.min} to ${t.max} C`);
+		for (const o of Array.isArray(f.outages) ? f.outages : []) add(`  outage: ${o.vm} ${repTime(o.from)} to ${o.to ? repTime(o.to) : "still down"} ${o.minutes} min ${o.cls}, cause ${chars(o.cause)}`);
+		const gd: any[] = Array.isArray(f.guestsDown) ? f.guestsDown.filter((g: any) => g?.minutes > 0) : [];
+		add(`  guests down: ${!f.complete ? "unknown (facts incomplete)" : gd.length ? gd.map((g) => `${g.vm} down ${g.minutes} min`).join(", ") : "none"}`);
+	}
+	const c = d?.cause ?? {};
+	add("cause (probably):");
+	const lines: any[] = Array.isArray(c.lines) ? c.lines : [];
+	if (lines.length) for (const l of lines) add(`  ${l}`); else add(`  none${d?.status === "closed" ? "" : " yet"}`);
+	if (c.dropped > 0) add(`  ${c.dropped} cause line${c.dropped === 1 ? "" : "s"} dropped${Array.isArray(c.why) && c.why.length ? `: ${c.why.join("; ")}` : ""}`);
+	const m = d?.memory;
+	if (m) add(`memory: ${m.seen ? `seen before ${m.seen} time${m.seen === 1 ? "" : "s"}` : "not seen before"}${m.last ? `, last ${repTime(m.last.at)} (${m.last.minutes ?? "?"} min, resolved by ${m.last.resolvedBy ?? "?"})${m.last.cause ? `, cause then (probably): ${m.last.cause}` : ""}` : ""}${m.knownPattern ? ", known pattern" : ""}`);
+	if (d?.next?.line) add(`next step: ${d.next.line}${d.next.verb ? ` [${d.next.verb}: the agent can propose it; the owner approves with Touch ID]` : ""}`);
+	return L;
+}
+
 /** `conversations`: one line per conversation (name, id, last activity, state), then the archive rule. Every value
  *  from the server goes through oneLine. Exported for tests. */
 export function formatConversations(j: any): string[] {
@@ -201,6 +253,7 @@ async function call(method: string, path: string, body?: unknown, timeoutMs?: nu
 // E049: names and ids go into the request path, so they are checked against the agent's own route patterns
 // (main.ts NAME, the submission and plan routes) before any request: a typo with "/" or "?" can no longer reach
 // another route, and a missing argument is a usage error instead of a request for ".../undefined".
+const REPORT_ID_RE = /^r-[a-z0-9]{6,24}$/; // src/reports-view.ts REPORT_ID_RE (the CLI imports nothing from src/)
 const LEDGER_ID_RE = /^[0-9a-f]{16}$/, CONV_RE = /^[a-z0-9][a-z0-9-]{0,40}$/, SUBMISSION_RE = /^\d{1,15}$/, PLAN_RE = /^p-[a-z0-9]{10,40}$/, COUNT_RE = /^\d{1,9}$/;
 function valid(what: string, v: string | undefined, re: RegExp, hint: string): string {
 	if (v !== undefined && re.test(v)) return v;
@@ -334,6 +387,12 @@ async function main(args: string[]) {
 			const j = await call("POST", `/api/ledger/${id}/${act}`);
 			out(oneLine(`${j.id}: ${j.state}`));
 		} else { err("usage: cli.ts ledger [ack ID | fixed ID]"); process.exit(2); }
+	} else if (cmd === "reports") {
+		// Roadmap 2.3: the incident reports list, or one report by id.
+		const id = args.shift();
+		if (args.length) { err("usage: cli.ts reports [ID]"); process.exit(2); }
+		if (id === undefined) for (const line of formatReports(await call("GET", "/api/view/reports"))) out(line);
+		else for (const line of formatReport(await call("GET", `/api/view/report/${valid("report id", id, REPORT_ID_RE, "r- and 6 to 24 lower-case letters or digits, from cli.ts reports")}`))) out(line);
 	} else if (cmd === "deny") {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
@@ -344,7 +403,7 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

@@ -5,7 +5,7 @@
 // mockApi(path, opts) → Promise<{ status, body }>. Conversation messages are pushed to subscribers registered with
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
-import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps } from "./fixtures.js";
+import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS } from "./fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
@@ -110,6 +110,10 @@ export async function mockApi(path, opts = {}) {
 		if (p === "/api/passkeys") return json({ credentials: [{ label: "owner · mac touch id", fingerprint: "SHA256:placeholder0000", alg: "ES256", created: "2026-12-01T09:00:00Z", id: "mock-credential-01" }] });
 		const job = p.match(/^\/api\/plans\/(p-[a-z0-9]+)\/job$/);
 		if (job) return MOCK_JOB_OUTPUT[job[1]] === undefined ? json({ error: `no plan ${job[1]}` }, 404) : json({ id: job[1], status: "executing", output: MOCK_JOB_OUTPUT[job[1]] });
+		// Incident reports (Task 6): the agent's own views (src/reports-view.ts), not broker verbs.
+		if (p === "/api/view/reports") return json(MOCK_REPORTS.list);
+		const rep = p.match(/^\/api\/view\/report\/([^/]+)$/);
+		if (rep) return Object.hasOwn(MOCK_REPORTS.detail, rep[1]) ? json(MOCK_REPORTS.detail[rep[1]]) : json({ error: `no report ${rep[1]}` }, 404);
 		const verb = p.match(/^\/api\/view\/([a-z-]+)$/)?.[1];
 		if (simFailing.has(verb)) return json({ error: `mock: /api/view/${verb} failing on purpose (test)` }, 502);
 		switch (verb) {
