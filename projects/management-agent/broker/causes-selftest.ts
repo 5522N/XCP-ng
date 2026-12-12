@@ -35,6 +35,15 @@ export async function causesSelftest(check: (name: string, ok: boolean, detail?:
 			inside.kind === "host-restart" && inside.cls === "unplanned" && outside.cls === "unexplained", JSON.stringify([inside, outside]));
 	}
 	{
+		const h = (n: number, v: number | null): CauseChange => ({ at: n, snap: snap({ hostStart: v }) });
+		const gap = attribute(A, 100, 200, [h(50, 1000), h(90, null), h(150, 1000)]);
+		const first = attribute(A, 100, 200, [h(150, 1000)]);
+		const real = attribute(A, 100, 200, [h(50, 1000), h(90, null), h(150, 2000)]);
+		check("causes: a null gap then the same start time is not host-restart", gap.cls === "unexplained", JSON.stringify(gap));
+		check("causes: a first-ever start time reading inside the span is not host-restart", first.cls === "unexplained", JSON.stringify(first));
+		check("causes: a real change 1000 to 2000 after a null gap is host-restart", real.kind === "host-restart" && real.cls === "unplanned", JSON.stringify(real));
+	}
+	{
 		const c = at([]), c2 = at(log({}));
 		check('causes: nothing in force is unexplained with text "halted outside any plan or lock"',
 			c.cls === "unexplained" && c.kind === "none" && c.text === "halted outside any plan or lock" && c2.text === c.text, JSON.stringify(c));

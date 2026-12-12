@@ -103,11 +103,15 @@ export function attribute(uuid: string, from: number, to: number, log: CauseChan
 	// 6. Hardware monitor recoveries that list the VM.
 	for (const s of snaps) if (s.a1 && s.a1.vms.map((x) => x.toLowerCase()).includes(id)) return { cls: "unplanned", kind: "a1", ref: clean(s.a1.at), text: "overheat shutdown (A1)" };
 	for (const s of snaps) if (s.a2 && s.a2.vms.map((x) => x.toLowerCase()).includes(id)) return { cls: "unplanned", kind: "a2", ref: clean(s.a2.at), text: "hung-host recovery (A2)" };
-	// 7. The host's start time changed inside the span (an unplanned host restart); a null reading never counts.
-	let prev: number | null = start ? start.hostStart : null;
-	for (const s of snaps.slice(start ? 1 : 0)) {
-		if (s.hostStart !== null && s.hostStart !== prev) return { cls: "unplanned", kind: "host-restart", ref: String(s.hostStart), text: "the host restarted" };
-		if (s.hostStart !== null) prev = s.hostStart;
+	// 7. The host's start time changed inside the span (an unplanned host restart). Compare non-null values only:
+	//    `prev` is the last NON-NULL start time at or before `from` (a null reading in between, a failed read or a broker
+	//    restart, must not hide it). With no earlier known value at all, a first reading proves nothing and is not a restart.
+	let prev: number | null = null;
+	for (const c of log) { if (c.at > from) break; if (c.snap.hostStart !== null) prev = c.snap.hostStart; }
+	for (const c of log) {
+		if (c.at <= from || c.at > to || c.snap.hostStart === null) continue;
+		if (prev !== null && c.snap.hostStart !== prev) return { cls: "unplanned", kind: "host-restart", ref: String(c.snap.hostStart), text: "the host restarted" };
+		prev = c.snap.hostStart;
 	}
 	return { cls: "unexplained", kind: "none", ref: "", text: "halted outside any plan or lock" };
 }
