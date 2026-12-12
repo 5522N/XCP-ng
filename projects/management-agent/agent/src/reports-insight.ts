@@ -189,14 +189,14 @@ const DUTIES_DISTINCT = ["backups", "patching", "sandboxes", "guard", "autopilot
 const DUTIES_ORDINARY = ["health", "storage", "logs", "self"];
 /** The action sources of Facts.actions (each also a duty name). */
 const ACTION_SOURCES: ReadonlySet<string> = new Set(["autopilot", "guard", "hardware"]);
-const UNSHOWABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+export const UNSHOWABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** A whole-token match: the name not preceded or followed by a letter, digit, underscore or hyphen. */
-const token = (name: string) => new RegExp(`(?<![\\p{L}\\p{N}_-])${esc(name)}(?![\\p{L}\\p{N}_-])`, "iu");
+export const token = (name: string) => new RegExp(`(?<![\\p{L}\\p{N}_-])${esc(name)}(?![\\p{L}\\p{N}_-])`, "iu");
 const PLAN_ID_RE = /(?<![\p{L}\p{N}_-])p-[a-z0-9]{4,}(?![\p{L}\p{N}_-])/giu;
 const TIME_RE = /(?<![\d:])(\d{1,2}):(\d{2})(?::\d{2})?(?!\d)/g;
 /** A dropped line as kept in state: printable, at most CAUSE_LINE_MAX characters. */
-const printable = (s: string) => s.slice(0, CAUSE_LINE_MAX * 2).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, CAUSE_LINE_MAX);
+export const printable = (s: string) => s.slice(0, CAUSE_LINE_MAX * 2).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, CAUSE_LINE_MAX);
 
 /**
  * Whether every HH:MM time a line names falls in the facts span widened by CAUSE_TIME_MARGIN_MS on both sides. Times are
@@ -277,10 +277,11 @@ export function checkCause(lines: readonly string[], report: Report, facts: Fact
 // ------------------------------------------------------------------------------------------------ spoken line
 
 /** How the spoken line names each duty (fixed vocabulary; a duty not listed here is counted, never spoken). */
-const DUTY_WORDS: Record<string, string> = { health: "health", backups: "backups", storage: "storage", patching: "patching", sandboxes: "sandboxes",
+export const DUTY_WORDS: Record<string, string> = { health: "health", backups: "backups", storage: "storage", patching: "patching", sandboxes: "sandboxes",
 	guard: "guard", autopilot: "autopilot", logs: "log sweep", hardware: "hardware", firmware: "firmware", inventory: "inventory", self: "self-check" };
 const NUMBER_WORDS = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
-const num = (n: number) => (n >= 0 && n < NUMBER_WORDS.length ? NUMBER_WORDS[n] : String(n));
+/** A small count in words ("no", "one" ... "ten"), else digits; exported for the digest's spoken line (same vocabulary). */
+export const num = (n: number) => (n >= 0 && n < NUMBER_WORDS.length ? NUMBER_WORDS[n] : String(n));
 /** The spoken line's word limit: fewer than this many words. */
 export const SPOKEN_WORDS_MAX = 25;
 
