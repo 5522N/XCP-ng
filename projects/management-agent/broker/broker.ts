@@ -44,6 +44,7 @@ import { createGuard, parseGwLog, type GwEvent } from "./guard.ts";
 import { guardSelftest } from "./guard-selftest.ts";
 import { hardwareSelftest } from "./hardware-selftest.ts";
 import { metricsSelftest } from "./metrics-selftest.ts";
+import { causesSelftest } from "./causes-selftest.ts";
 import { openMetrics, type Metrics } from "./metrics.ts";
 import { bootCheck, createSeen, createVmCollector, metricsView, MetricsQueryError } from "./metrics-wire.ts";
 import { createPush, vmNamesForScrub } from "./push.ts";
@@ -3302,6 +3303,7 @@ async function selftest(): Promise<number> {
 		// Phase 12: the hardware monitor's parsers and rules (hw-rules.ts) on fixtures.
 		await hardwareSelftest(check);
 		await metricsSelftest(check);
+		await causesSelftest(check);
 		await autopilotSelftest(check);
 		// The plan store's own checks (plans-selftest.ts: key namespaces, containment at dispatch, input limits, passkey store).
 		await plansSelftest(check);
