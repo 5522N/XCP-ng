@@ -314,6 +314,15 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			check("avail backfill: a lower stored version reruns once, keeping owner-marked rows; broker-down time inside a gap is not watched",
 				stale === false && n3 === 3 && b3.length === 4 && b3.filter((x) => x.mark?.cls === "planned").length === 1 && av.backfillDone()
 				&& g5?.notWatchedMs === 20 * M && av.backfill(rows, markers, alive) === 0, j({ n3, b3 }));
+			// av_first moves the window's start only for a VM known by a run or an outage: B has an old first sample, no outage,
+			// and is first seen halted, so it still reads "halted since first seen"; A's window starts at its first sample.
+			const raw2 = new DatabaseSync(join(dir, "bfv.db"));
+			raw2.prepare("INSERT OR REPLACE INTO av_first(uuid, at) VALUES (?, ?)").run(B, T0);
+			raw2.close();
+			av.observe([vm(A, "Running", T0 + 11 * H), vm(B, "Halted", null)], T0 + 13 * H);
+			const fb = av.figures(B, 7, T0 + 14 * H), fa2 = av.figures(A, 7, T0 + 14 * H);
+			check("avail backfill: a first sample alone never gives a figure to a VM first seen halted; a known VM's window starts at it",
+				fb.upPct === null && fb.haltedSince?.at === T0 + 13 * H && fa2.upPct !== null && fa2.notWatchedMs === 20 * M + 2 * H, j({ fb, fa2 }));
 			av.close();
 		}
 		{

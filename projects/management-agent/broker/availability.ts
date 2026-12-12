@@ -536,8 +536,11 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 				// The VM is "known" from its first run under our eyes, its earliest outage, or its first sample in the metrics store
 				// (recorded by the backfill: a VM with backfilled outages is then not judged from its first outage on, and VMs with
 				// and without one cover the same span).
+				// The first sample only moves the window's start of a VM already known by a run or an outage: a VM with old samples that
+				// is first seen halted after deploy and has no outage still reads "halted since first seen", not a figure.
 				const firstRun = num(seen?.first_run), earliest = num(early?.m), sampled = num(firstSample?.at);
-				const known = [firstRun, earliest, sampled].filter((x): x is number => x !== null);
+				const known = [firstRun, earliest].filter((x): x is number => x !== null);
+				if (known.length > 0 && sampled !== null) known.push(sampled);
 				const f = emptyFigures(id, dd);
 				const notRunning = !seen || seen.power !== "Running" || Number(seen.gone) === 1;
 				if (known.length === 0) {

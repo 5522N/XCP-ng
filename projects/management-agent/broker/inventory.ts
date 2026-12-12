@@ -113,12 +113,15 @@ echo "== failed"; systemctl --failed --no-legend --plain 2>/dev/null | head -50
 echo "== units"; systemctl show --timestamp=unix -p Id,ActiveState,SubState,UnitFileState,ActiveEnterTimestamp '*' 2>/dev/null | head -24000
 echo "== unit_files"; systemctl list-unit-files --no-legend --plain 2>/dev/null | head -4000
 echo "== ports"; S ss -H -tulnp 2>/dev/null | head -120
-echo "== arc"; if command -v azcmagent >/dev/null 2>&1; then if [ "$(id -u)" = 0 ]; then timeout 20 azcmagent show; else timeout 20 sudo -n azcmagent show; fi 2>/dev/null | grep -m1 'Agent Status' | cut -c1-200; else echo absent; fi
+echo "== arc"; if command -v azcmagent >/dev/null 2>&1; then S timeout -k 5 20 azcmagent show 2>/dev/null | grep -m1 'Agent Status' | cut -c1-200; else echo absent; fi
 `;
-// The Arc line (final review M2): `azcmagent show` asks the agent's local service, which can hang; coreutils `timeout 20`
-// bounds it, so a stuck agent costs 20 s and an "unknown" Arc word, never the whole 90 s read (which would turn the VM's
-// entry "incomplete"). The timeout wraps sudo rather than running under it, so the command sudo sees is the same
-// `azcmagent show` as before (a sudoers rule naming it still matches). A missing `timeout` gives no line: "unknown".
+// The Arc line (final review M2): `azcmagent show` asks the agent's local service, which can hang; coreutils `timeout`
+// bounds it (TERM at 20 s, KILL 5 s later), so a stuck agent costs at most 25 s and an "unknown" Arc word, never the whole
+// 90 s read (which would turn the VM's entry "incomplete"). `timeout` runs UNDER sudo (S), as root, so it can KILL a root
+// command that ignores TERM; from outside sudo it could not, and the orphaned command would hold the pipe to grep open
+// (tested in a throwaway Linux container, sudo 1.9.17: outside sudo a TERM-ignoring command ran its full 40 s; under
+// sudo it ended at TERM + KILL). The admin logins have full sudo (ops: NOPASSWD ALL; root needs none), so `timeout` is
+// allowed. A missing `timeout` gives no line: "unknown".
 // The ps lines carry etimes (seconds) so the parser can drop processes only seconds old: the collector's own ssh
 // session (sshd, the login's systemd, bash) otherwise tops the CPU list, since ps's %CPU is a lifetime average.
 // comm (the executable's name, at most 15 characters), never args: a command line can carry a credential.

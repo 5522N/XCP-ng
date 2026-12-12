@@ -197,9 +197,10 @@ export async function inventorySelftest(check: Check, h: MonthlyHelpers, remedia
 		check("inventory: a Linux read with no arc section is unknown, and the section reads through parseLinux", parseLinux(DNF, undefined, NOW).arc === "unknown" && parseLinux(`${DNF}== arc\n${L("Expired")}\n`, undefined, NOW).arc === "Expired");
 		check("inventory: the Linux script reads the agent status (bounded to one line)", /echo "== arc"; if command -v azcmagent/.test(INV_DNF) && /grep -m1 'Agent Status' \| cut -c1-200/.test(INV_APT) && /== arc/.test(INV_PACMAN));
 		check("inventory: the Windows script reads the agent status", /^"== arc"; try \{.*azcmagent.*Select-String 'Agent Status'.*'absent'.*\}$/m.test(INV_WINDOWS));
-		// Final review M2: a hung agent is bounded to 20 s on both systems (timeout outside sudo; a background job on Windows).
-		check("inventory: azcmagent show is bounded to 20 s (Linux timeout around sudo -n; Windows Wait-Job -Timeout)",
-			[INV_DNF, INV_APT, INV_PACMAN].every((s) => s.includes("timeout 20 sudo -n azcmagent show") && s.includes("then timeout 20 azcmagent show;") && !/S azcmagent/.test(s))
+		// Final review M2: a hung agent is bounded on both systems (timeout under sudo, TERM at 20 s and KILL 5 s later; a
+		// background job with Wait-Job -Timeout 20 on Windows).
+		check("inventory: azcmagent show is bounded (Linux S timeout -k 5 20, under sudo; Windows Wait-Job -Timeout 20)",
+			[INV_DNF, INV_APT, INV_PACMAN].every((s) => s.includes("S timeout -k 5 20 azcmagent show 2>/dev/null | grep -m1 'Agent Status'") && !/S azcmagent/.test(s))
 			&& /^"== arc"; try \{.*Start-Job.*Wait-Job \$j -Timeout 20.*Remove-Job \$j -Force.*\}$/m.test(INV_WINDOWS));
 		const wa = parseWindows(WIN.replace("== disks", `== arc\n${L("Connected")}\n== disks`), undefined, NOW);
 		check("inventory: a Windows read parses the arc section; without it, unknown", wa.arc === "Connected" && parseWindows(WIN, undefined, NOW).arc === "unknown");
