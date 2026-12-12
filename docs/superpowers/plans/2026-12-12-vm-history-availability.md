@@ -2,9 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** The broker records every non-sandbox VM's outages live with an attributed cause, computes 7/30-day availability, keeps an Arc gap ledger, and shows all of it through the API, the agent, the CLI/MCP and the console.
+**Goal:** (Tasks 1-6) The broker records every non-sandbox VM's outages live with an attributed cause, computes 7/30-day availability, keeps an Arc gap ledger, and shows all of it through the API, the agent, the CLI/MCP and the console.
 
 **Architecture:** Two pure modules (`causes.ts`: cause snapshots, change log, attribution; `availability.ts`: detector, figures, store tables in metrics.db) wired by `broker.ts` into the existing 60-second VM collector, with read routes and an owner-only re-class request file. The inventory adds the Arc agent status. The agent, CLI, MCP and console only read.
+
+**Also:** Task 7 restyles the whole console to the current Intersect house style (owner's request, 2026-12-12).
 
 **Tech Stack:** Node (TypeScript run directly, `node:sqlite` DatabaseSync as metrics.ts uses), zsh for the owner's control script, plain ES modules in `agent/web/`.
 
@@ -208,6 +210,36 @@
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** `ui-test.mjs`, `scene3d-test.mjs <out> <shots>`, `scene3d-layout-test.mjs` → all pass.
 - [ ] **Step 5: Commit** `git commit -m "console: availability column and badge, VM history, Arc gaps panel"`.
+
+### Task 7: Console restyle to the current Intersect house style (owner's request, 2026-12-12)
+
+The console already loads Intersect tokens (a copy taken from the intersect-design skill on 2026-11-29). The owner's
+current source of truth is the Intersect Design System artifact named in the owner's global CLAUDE.md ("House style");
+its `project/tokens.css` and `project/components/bundle.css` hold the SAME 161 variables with the same values, packaged as
+two files. This task vendors that packaging and brings every console screen fully in line with the rules. It runs after
+Task 6 (same files). Source copies for the builder: `/private/tmp/claude-501/s/524177001839/scratchpad/intersect-new/`
+(`tokens.css`, `bundle.css`, `tokens.json`, `DESIGN.md`); read `DESIGN.md` first, and the house-style rules in the brief.
+
+**Files:**
+- Replace: `projects/management-agent/agent/web/intersect/*.css` with `intersect/tokens.css` and `intersect/bundle.css` (copied byte for byte, except: the Google Fonts `@import` at the top of `bundle.css` is removed and the console's local `@font-face` rules (today in `intersect/fonts.css`, files in `web/fonts/`) are kept, because the console's CSP allows no external origins; a header comment says where the files came from, the date, and what was changed)
+- Modify: `web/index.html`, `web/login.html`, `web/passkeys.html` (link `intersect/fonts.css` (kept), `intersect/tokens.css`, `intersect/bundle.css`, then `app.css`)
+- Modify: `web/app.css`, `web/scene3d.css`, and the JS files that set colours (`metrics.js`, `scene3d*.js`, `netmap.js`, `panels.js`: read every hex or rgb() literal and replace it with the token read from CSS at run time, `getComputedStyle(document.documentElement).getPropertyValue("--…")`, refreshed on theme change)
+- Modify: `web-dev/ui-test.mjs` (checks below), `web-dev/build-mockup.mjs` if it inlines the old file names
+
+**Rules to apply** (the owner's house style; each is a check in the audit step):
+1. No shadows on chrome (`box-shadow` only as `--shadow-media` on screenshots, if any); hairlines (`var(--rule)`), not boxes.
+2. Display and headings Instrument Sans 400 with negative tracking, never bold; every label, tag, button, nav item, table header, path and code JetBrains Mono, labels 12px UPPERCASE +0.06em; tabular lining figures wherever numbers align (fleet table, metrics, availability, timestamps).
+3. One lime accent per view (the send button today), plus selection, emphasis marks and the highlighted data series; lime as text on light only via `--accent-text`. In-progress and live dots use `--live` only. Status colours (`--success/--warning/--error/--info`) only in callouts and deltas, never as decoration.
+4. Radii 0/2/3/4 px (8 px buttons); only icon buttons round. Motion `cubic-bezier(.2,0,0,1)` at 120/200/320 ms; no bounce, blur or glow.
+5. Pipe-prefixed section labels (`| FLEET`, `| HISTORY`, `| ARC GAPS`), bracketed keyboard hints on nav and buttons that have a key (`[E] 3D`), charts framed as `[ FIG. N ]` window cards, dates in visible UI as `2026.12.12` (times unchanged), no emoji, mono glyphs as icons.
+6. Both themes (`data-theme="dark"` default for the console, light via the existing toggle) pass: text ≥ 4.5:1, `--faint` never on text that must be read, focus rings via `--focus`.
+7. Charts: grey series plus one lime highlight; the categorical palette only for more than two series.
+
+- [ ] **Step 1: Write the failing checks** in `ui-test.mjs`: `style: no box-shadow on any element of the console chrome`; `style: no element with font-weight above 500`; `style: every th, button and .label computes to JetBrains Mono`; `style: at most one element per view has the accent background`; `style: numeric cells use tabular-nums`; `style: no hex or rgb literal colours left in web/*.js` (a file scan in the test); `style: both themes: every text element meets 4.5:1 against its background` (computed colours, sampled over the fleet table, inspector, approvals card, host tab and Watch feed).
+- [ ] **Step 2: Run** `build-mockup.mjs` then `ui-test.mjs` → the style checks FAIL where the console drifts today.
+- [ ] **Step 3: Vendor the two files and fix each drift**, screen by screen (fleet, inspector, conversations, approvals card, Watch feed, host tab incl. metrics and Arc gaps, network map, 3D tab chrome, login, passkeys).
+- [ ] **Step 4: Run** `ui-test.mjs`, `scene3d-test.mjs <out> <shots>`, `scene3d-layout-test.mjs` → all pass; take before/after screenshots of six views in both themes into `<scratch>/restyle-shots/` for the owner (the look is the owner's call: the controller shows them before merging).
+- [ ] **Step 5: Commit** `git commit -m "console: restyle to the current Intersect house style (vendored tokens.css + bundle.css; drift fixed; style checks)"`.
 
 ## Deploy (controller, daytime, owner's go; not a task)
 
