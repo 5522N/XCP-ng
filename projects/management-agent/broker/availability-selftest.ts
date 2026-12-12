@@ -387,3 +387,258 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
+
+/**
+ * Task 4: the wiring (availability-wire.ts) driven through the REAL per-VM collector (metrics-wire.ts createVmCollector) with
+ * fakes for XO, the plans and the lock, on scratch stores; the route bodies; the owner's re-class request file; the Arc
+ * reads; the backfill. Never touches the live store or the live request file: everything lives under one mkdtemp folder.
+ */
+export async function availabilityWireSelftest(check: (name: string, ok: boolean, detail?: string) => void) {
+	const { createVmCollector } = await import("./metrics-wire.ts");
+	const W = await import("./availability-wire.ts");
+	const { writeFileSync, appendFileSync, chmodSync } = await import("node:fs");
+	const dir = mkdtempSync(join(tmpdir(), "vmh000-avwire-"));
+	const M = 60e3, H = 3600e3, D = 86400e3, T0 = Date.UTC(2026, 11, 2, 6, 0, 0);
+	const A = "aaaaaaaa-0000-4000-8000-00000000000a", B = "bbbbbbbb-0000-4000-8000-00000000000b", X = "cccccccc-0000-4000-8000-00000000000c";
+	const C = "dddddddd-0000-4000-8000-00000000000d";
+	const j = (x: unknown) => JSON.stringify(x);
+	let clock = T0;
+	const logs: string[] = [];
+	const noMetrics = { add() {}, rollup() {}, prune() {} };
+	const marksNone = join(dir, "no-marks.jsonl");
+	type L = { uuid: string; running: boolean; tags: string[]; power: string; startTime: number | null; name: string };
+	const row = (uuid: string, name: string, power: string, startTime: number | null, tags: string[] = []): L => ({ uuid, name, running: power === "Running", tags, power, startTime });
+	/** A collector + step on one store; `xo()` gives the list or throws (XO down). */
+	const rig = (file: string, o: { xo: () => L[]; plans?: () => unknown[]; held?: () => boolean; hostStart?: () => number | null; inv?: () => any[]; marks?: string }) => {
+		const av = openAvailability(file, { now: () => clock, log: (m) => logs.push(m) });
+		let xoCalls = 0;
+		const step = W.createAvailabilityStep({
+			av, metrics: null, log: (m) => logs.push(m), marksFile: o.marks ?? marksNone,
+			plans: o.plans ?? (() => []), lock: () => null, patchHeld: o.held ?? (() => false), hw: () => ({ a1: null, a2: null }),
+			hostStart: o.hostStart ?? (() => null), inventory: o.inv ?? (() => []),
+		});
+		const col = createVmCollector({
+			metrics: noMetrics, now: () => clock, log: (m) => logs.push(m),
+			vms: async () => { xoCalls++; return o.xo(); },
+			stats: async () => { throw new Error("no stats in this test"); },
+			patchHeld: o.held ?? (() => false),
+			beat: (at, held) => step.beat(at, held), availability: (l, at) => step.availability(l, at),
+		});
+		return { av, step, col, calls: () => xoCalls };
+	};
+	try {
+		{
+			// Review focus 1: a host cycle (host_maintenance plan executing), XO unreadable for six runs, the broker restarted inside
+			// it (store closed and reopened, a new step, a 4-minute gap without heartbeats), then XO back with new start times.
+			const file = join(dir, "cycle.db");
+			let down = false, hostStart = T0 - 10 * D;
+			const plans: any[] = [];
+			const S0 = T0 - 2 * D;
+			let list = [row(A, "lab-a", "Running", S0), row(B, "lab-b", "Running", S0 + M), row(X, "xo-test", "Running", S0 + 2 * M)];
+			const xo = () => { if (down) throw new Error("XO down"); return list; };
+			let r = rig(file, { xo, plans: () => plans, hostStart: () => hostStart });
+			await r.col.run(); clock += M; await r.col.run();
+			plans.push({ id: "p-hostcycle0001", verb: "host_maintenance", status: "executing", decision: { kind: "approved", via: "passkey" }, resolved: {} });
+			clock += M; await r.col.run();                       // T0+2m: plan logged, everyone still running
+			down = true;
+			for (let i = 0; i < 6; i++) { clock += M; await r.col.run(); } // T0+3..8m: XO unreadable
+			r.av.close();
+			clock += 4 * M;                                       // the broker is down 4 minutes
+			plans[0].status = "resuming";                         // the host cycle re-taken after the restart
+			hostStart = T0 + 10 * M;
+			r = rig(file, { xo, plans: () => plans, hostStart: () => hostStart });
+			clock += M; await r.col.run();                        // T0+13m, still down
+			down = false;
+			list = [row(A, "lab-a", "Running", T0 + 11 * M), row(B, "lab-b", "Running", T0 + 11 * M + 20e3), row(X, "xo-test", "Running", T0 + 10 * M + 30e3)];
+			clock += M; await r.col.run();                        // T0+14m: back
+			plans[0].status = "done";
+			clock += M; await r.col.run(); clock += M; await r.col.run();
+			const outs = r.av.outages({ from: 0, to: clock + D });
+			const per = (u: string) => outs.filter((o) => o.uuid === u);
+			const okVm = (u: string, end: number) => per(u).length === 1 && per(u)[0].start === T0 + 2 * M && per(u)[0].end === end && per(u)[0].endExact
+				&& per(u)[0].cause.cls === "planned" && per(u)[0].cause.ref === "p-hostcycle0001"
+				// the broker's own gap (last beat T0+8m, next T0+13m) inside the outage is "not watched"
+				&& per(u)[0].notWatchedMs === Math.min(end, T0 + 13 * M) - (T0 + 8 * M);
+			check("avail wire: host cycle with XO down and a broker restart gives one planned outage per VM",
+				outs.length === 3 && okVm(A, T0 + 11 * M) && okVm(B, T0 + 11 * M + 20e3) && okVm(X, T0 + 10 * M + 30e3), j(outs));
+			r.av.close();
+		}
+		{
+			// No XO read while patch.lock is held (the step's beat still runs: heartbeat and cause log); the guest's reboot during the
+			// run is caught after by its new start time, with the patch run as its cause.
+			clock = T0;
+			let held = false;
+			let list = [row(A, "lab-a", "Running", T0 - D)];
+			const r = rig(join(dir, "patch.db"), { xo: () => list, held: () => held });
+			await r.col.run(); clock += M; await r.col.run();
+			held = true;
+			const before = r.calls();
+			for (let i = 0; i < 5; i++) { clock += M; await r.col.run(); if (i === 2) list = [row(A, "lab-a", "Running", T0 + 4 * M + 10e3)]; }
+			const during = r.av.outages({ from: 0, to: clock + D });
+			const callsHeld = r.calls() - before;
+			const alive = r.av.lastAlive();
+			held = false;
+			clock += M; await r.col.run();
+			const o = r.av.outages({ from: 0, to: clock + D });
+			check("avail wire: no detection while patch.lock is held; the patch reboot is caught after with cause patch",
+				callsHeld === 0 && during.length === 0 && alive === T0 + 6 * M && o.length === 1 && o[0].start === T0 + M && o[0].end === T0 + 4 * M + 10e3
+				&& o[0].cause.kind === "patch" && o[0].cause.cls === "planned", `xo calls while held ${callsHeld}, alive ${alive}, ${j(o)}`);
+			r.av.close();
+		}
+		{
+			// Autopilot recovery vs a patch retry: only rb_start / rb_reboot are passed as "autopilot"; the via comes from decision.via.
+			const s = W.buildSnapshot({ plans: [
+				{ id: "p-ap1", verb: "rb_reboot", status: "executing", decision: { via: "autopilot" }, resolved: { vm: "lab-a" } },
+				{ id: "p-ap2", verb: "rb_patch", status: "executing", decision: { via: "autopilot" }, resolved: { vm: "lab-b" } },
+				{ id: "p-old", verb: "vm_reboot", status: "done", decision: { via: "passkey" }, resolved: { vm: "lab-a" } }, null, "junk"],
+				lock: { holder: "claude-code:1", kind: "job", what: "x", targets: ["lab-b", "gone"] }, patch: false,
+				list: [row(A, "lab-a", "Running", 1), row(B, "lab-b", "Paused", 1, ["contained"])], hw: { a1: null, a2: null }, hostStart: null });
+			check("avail wire: snapshot plans by decision.via (autopilot only for rb_start/rb_reboot), lock names and contained to uuids",
+				s.plans.length === 2 && s.plans[0].via === "autopilot" && j(s.plans[0].vms) === j([A]) && s.plans[1].via === "autopilot-other" && j(s.plans[1].vms) === j([B])
+				&& j(s.lock?.vms) === j([B]) && j(s.contained) === j([B]), j(s));
+			check("avail wire: XO start time in seconds to ms; not running, 0, missing or odd gives null",
+				W.vmStartMs("Running", 1795983213) === 1795983213000 && W.vmStartMs("Halted", 1795983213) === null && W.vmStartMs("Running", 0) === null
+				&& W.vmStartMs("Running", undefined) === null && W.vmStartMs("Running", "x") === null && W.vmStartMs("Running", null) === null);
+		}
+		{
+			// Route bodies: badges (open, closed within 24 h, older), with a fixed HH:MM formatter so the check does not depend on the
+			// time zone; the real formatter is checked against Date's local hours.
+			clock = T0;
+			const av = openAvailability(join(dir, "routes.db"), { now: () => clock, log: (m) => logs.push(m) });
+			av.observe([vm(A, "Running", T0 - D), vm(B, "Running", T0 - D)], T0);
+			av.observe([vm(A, "Halted", T0 - D), vm(B, "Halted", T0 - D)], T0 + M);
+			av.observe([vm(A, "Halted", T0 - D), vm(B, "Running", T0 + 4 * M)], T0 + 5 * M);
+			const list = async () => [{ uuid: A, name: "lab-a", tags: [] }, { uuid: B, name: "lab-b", tags: [] }, { uuid: C, name: "sbx-1", tags: ["sandbox"] }];
+			const hh = (ms: number) => `@${new Date(ms).toISOString().slice(11, 16)}`;
+			const deps = (now: number) => ({ av, off: false, list, now: () => now, hhmm: hh });
+			const v1: any = await W.availabilityView(new URLSearchParams(), deps(T0 + 6 * M));
+			const a = v1.vms.find((x: any) => x.uuid === A), b = v1.vms.find((x: any) => x.uuid === B);
+			const v2: any = await W.availabilityView(new URLSearchParams("vm=lab-b&days=30"), deps(T0 + 26 * H));
+			const t = new Date(T0 + 4 * M);
+			check("avail route: badge texts open and closed",
+				v1.vms.length === 2 && a.badge === "down 6 min, unexplained" && a.open?.uuid === A && b.badge === "back since @06:04, down 4 min, unexplained" && b.last?.end === T0 + 4 * M
+				&& a.name === "lab-a" && typeof a.figures?.days === "number" && v2.vms.length === 1 && v2.vms[0].badge === null && v2.vms[0].figures.days === 30
+				&& W.localHhmm(T0 + 4 * M) === `${String(t.getHours()).padStart(2, "0")}:${String(t.getMinutes()).padStart(2, "0")}`, j([a?.badge, b?.badge, v2.vms?.[0]?.badge]));
+			let bad = 0;
+			for (const q of ["days=9", "vm=nobody"]) { try { await W.availabilityView(new URLSearchParams(q), deps(T0)); } catch (e) { if (e instanceof W.AvailabilityQueryError) bad++; } }
+			try { await W.outagesView(new URLSearchParams("from=yesterday"), deps(T0)); } catch (e) { if (e instanceof W.AvailabilityQueryError && e.status === 400) bad++; }
+			check("avail route: bad days, an unknown name and a loose time are refused", bad === 3, String(bad));
+			// A rename keeps the history under the uuid; a NEW VM given the old name starts empty.
+			const renamed = async () => [{ uuid: A, name: "lab-a-old", tags: [] }, { uuid: C, name: "lab-a", tags: [] }];
+			const d2 = { av, off: false, list: renamed, now: () => T0 + 6 * M, hhmm: hh };
+			const byNew: any = await W.availabilityView(new URLSearchParams("vm=lab-a"), d2);
+			const byOld: any = await W.availabilityView(new URLSearchParams("vm=lab-a-old"), d2);
+			const ol: any = await W.outagesView(new URLSearchParams(`vm=${A}`), d2);
+			check("avail route: a rename keeps the history, a new VM with an old name starts empty",
+				byNew.vms.length === 1 && byNew.vms[0].uuid === C && byNew.vms[0].open === null && byNew.vms[0].last === null && byNew.vms[0].badge === null && byNew.vms[0].figures.upPct === null
+				&& byOld.vms[0].uuid === A && byOld.vms[0].open !== null && ol.outages.length === 1 && ol.outages[0].name === "lab-a-old", j([byNew, ol]));
+			// XO down: labels fall back to the last good list, then to the uuid.
+			const ol2: any = await W.outagesView(new URLSearchParams(), { av, off: false, list: async () => { throw new Error("XO down"); }, now: () => T0 + 6 * M });
+			check("avail route: with XO unreadable the outages are labelled by uuid", ol2.outages.length === 2 && ol2.outages.every((o: any) => o.name === o.uuid), j(ol2));
+			// Arc gap ledger: A is an Arc guest (Connected, Disconnected x2, Connected; then Expired, still open); B has no agent (absent).
+			av.recordArc(A, T0 - 3 * H, "Connected"); av.recordArc(A, T0 - 2 * H, "Disconnected"); av.recordArc(A, T0 - H, "Disconnected");
+			av.recordArc(A, T0 + 2 * M, "Connected"); av.recordArc(A, T0 + 3 * M, "Expired"); av.recordArc(B, T0 - H, "absent");
+			const csv: any = await W.arcGapsView(new URLSearchParams(`from=${new Date(T0 - 4 * H).toISOString()}&to=${new Date(T0 + H).toISOString()}&format=csv`), { av, off: false, list, now: () => T0 + 6 * M });
+			const lines = String(csv.csv ?? "").trimEnd().split("\n");
+			const js: any = await W.arcGapsView(new URLSearchParams(`from=${new Date(T0 - 4 * H).toISOString()}&to=${new Date(T0 + H).toISOString()}`), { av, off: false, list, now: () => T0 + 6 * M });
+			const iso = (ms: number) => new Date(ms).toISOString();
+			const rows = js.rows ?? [];
+			check("avail route: arc-gaps CSV has a header and UTC times",
+				csv.format === "csv" && lines[0] === "vm,uuid,from,to,minutes,cls,cause,source" && lines.length === 4
+				&& lines.slice(1).every((l) => /^lab-a,/.test(l) && /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z/.test(l))
+				&& rows.length === 3 && rows.every((x: any) => x.uuid === A)
+				&& rows.some((x: any) => x.source === "arc-disconnected" && x.from === iso(T0 - 3 * H) && x.to === iso(T0 + 2 * M) && /Disconnected x2/.test(x.cause))
+				&& rows.some((x: any) => x.source === "arc-disconnected" && x.from === iso(T0 + 2 * M) && x.to === "")
+				&& rows.some((x: any) => x.source === "outage" && x.from === iso(T0) && x.to === ""), j([lines, rows]));
+			check("avail route: a formula-looking CSV field is neutralised and quoted",
+				W.arcCsv([{ vm: "=cmd", uuid: A, from: "", to: "", minutes: 1, cls: "planned", cause: 'a,"b"', source: "outage" }]).split("\n")[1] === `'=cmd,${A},,,1,planned,"a,""b""",outage`);
+			// AVAILABILITY_OFF (and no store): every route answers unavailable, nothing else.
+			const offs = await Promise.all([W.availabilityView(new URLSearchParams(), { av, off: true, list }), W.outagesView(new URLSearchParams(), { av: null, off: false, list }), W.arcGapsView(new URLSearchParams(), { av, off: true, list })]);
+			check("avail route: AVAILABILITY_OFF answers unavailable", offs.every((x: any) => x.error === W.AV_UNAVAILABLE && Object.keys(x).length === 1), j(offs));
+			// Re-class requests: bad JSON, an unknown outage, an unknown class, a wrong author, a valid one, the same again, and a line
+			// still being written (no newline yet). Applied once; the original cause is kept beside the mark; the offset moves past
+			// complete lines only.
+			const mf = join(dir, "marks.jsonl");
+			const idA = (await W.outagesView(new URLSearchParams(`vm=${A}`), { av, off: false, list, now: () => T0 + 6 * M }) as any).outages[0].id;
+			const req = (o: object) => JSON.stringify(o) + "\n";
+			const good = req({ id: idA, cls: "planned", why: "owner restarted it by hand", at: "2026-12-02T07:00:00Z", by: "owner" });
+			writeFileSync(mf, "{not json\n" + req({ id: 99999, cls: "planned", why: "x", at: "2026-12-02T07:00:00Z", by: "owner" }) + req({ id: idA, cls: "sideways", why: "x", at: "2026-12-02T07:00:00Z", by: "owner" })
+				+ req({ id: idA, cls: "planned", why: "x", at: "2026-12-02T07:00:00Z", by: "agent" }) + good + good + '{"id":', { mode: 0o600 });
+			chmodSync(mf, 0o600);
+			const seen = new Set<string>();
+			const r1 = W.ingestMarks(mf, av, seen);
+			const after1 = av.marksOffset();
+			const o1 = av.outages({ from: 0, to: T0 + D, uuid: A })[0];
+			appendFileSync(mf, `${idA},"cls":"unexplained","why":"second thoughts","at":"2026-12-02T08:00:00Z","by":"owner"}\n`);
+			const r2 = W.ingestMarks(mf, av, seen);
+			const o2 = av.outages({ from: 0, to: T0 + D, uuid: A })[0];
+			const r3 = W.ingestMarks(mf, av, seen); // nothing new
+			check("avail marks: bad, unknown and repeated requests",
+				r1.applied === 1 && r1.skipped === 5 && o1.mark?.cls === "planned" && o1.cause.cls === "unexplained" && after1 > 0
+				&& r2.applied === 1 && o2.mark?.cls === "unexplained" && o2.mark?.why === "second thoughts" && o2.cause.cls === "unexplained"
+				&& r3.applied === 0 && r3.skipped === 0 && r1.lines.every((l) => !l.includes("owner restarted it by hand")), j([r1, r2, o2.mark]));
+			chmodSync(mf, 0o622);
+			const r4 = W.ingestMarks(mf, av, seen);
+			check("avail marks: a request file others may write is refused", r4.applied === 0 && /refused/.test(r4.lines[0] ?? ""), j(r4));
+			av.close();
+		}
+		{
+			// Arc reads from the inventory: only real ("ok") reads, one per VM per collection, also after a restart.
+			clock = T0;
+			const inv = [{ uuid: A, status: "ok", collected_at: new Date(T0 - H).toISOString(), arc: "Connected" },
+				{ uuid: B, status: "unreachable", collected_at: new Date(T0 - H).toISOString(), arc: "unknown" }];
+			const file = join(dir, "arc.db");
+			let r = rig(file, { xo: () => [row(A, "lab-a", "Running", 1)], inv: () => inv });
+			await r.col.run(); clock += M; await r.col.run();
+			r.av.close();
+			r = rig(file, { xo: () => [row(A, "lab-a", "Running", 1)], inv: () => inv });
+			await r.col.run();
+			const reads = r.av.arcReads(0, T0 + D);
+			check("avail wire: Arc reads are recorded once per VM per collection, only from real reads", reads.length === 1 && reads[0].uuid === A && reads[0].status === "Connected", j(reads));
+			r.av.close();
+		}
+		{
+			// Backfill: gaps of two whole 5-minute buckets or more; a gap the broker was not running for is dropped.
+			const now = Date.now(), base = Math.floor((now - 6 * H) / (5 * M)) * 5 * M;
+			const pts: number[] = [];
+			for (let t = base; t < base + 3 * H; t += M) if (!(t >= base + H && t < base + H + 12 * M) && !(t >= base + 2 * H && t < base + 2 * H + 6 * M)) pts.push(t);
+			const g = W.backfillGaps(pts, []);
+			const g2 = W.backfillGaps(pts, [{ from: base + H + 5 * M, to: base + H + 7 * M }]);
+			const dn = W.brokerDownIntervals([{ at: 0, raw: true }, { at: 30e3, raw: true }, { at: 30e3 + 4 * M, raw: true }, { at: 10 * M, raw: false }, { at: 15 * M, raw: false }], [14 * M]);
+			check("avail backfill: gaps need two whole empty buckets; a broker-down overlap drops one; down spans from hw samples and starts",
+				g.length === 1 && g[0].from === base + H && g[0].to === base + H + 10 * M && g2.length === 0
+				&& dn.some((x) => x.from === 30e3 && x.to === 30e3 + 4 * M) && dn.some((x) => x.from === 10 * M && x.to === 14 * M) && dn[0].from === -Infinity, j([g, dn]));
+			// End to end on a scratch metrics store: hw.inlet every 30 s with one 20-minute hole; lab-a has a 20-minute hole while the
+			// broker ran, lab-b one inside the broker's hole. One outage written, marked backfill; the done flag set; a second run writes none.
+			const mfile = join(dir, "bf.db");
+			const ms = openMetrics(mfile, { now: () => now });
+			const samples: { series: string; at: number; value: number }[] = [];
+			const t0 = now - 20 * H;
+			for (let t = t0; t < now - 10 * M; t += 30e3) if (!(t >= t0 + 8 * H && t < t0 + 8 * H + 20 * M)) samples.push({ series: "hw.inlet", at: t, value: 20 });
+			for (let t = t0; t < now - 10 * M; t += M) {
+				if (!(t >= t0 + 4 * H && t < t0 + 4 * H + 20 * M)) samples.push({ series: `vm.${A}.cpu`, at: t, value: 5 });
+				if (!(t >= t0 + 8 * H - 5 * M && t < t0 + 8 * H + 25 * M)) samples.push({ series: `vm.${B}.cpu`, at: t, value: 5 });
+			}
+			ms.add(samples);
+			// Inside the hole, whatever the clock's alignment to 5-minute buckets (a marker after the hole may fall past the gap's end + 5 min).
+			ms.mark({ at: t0 + 4 * H + 10 * M, kind: "plan", label: "vm_reboot done" });
+			clock = now;
+			const av = openAvailability(mfile, { now: () => clock, log: (m) => logs.push(m) });
+			const bl: string[] = [];
+			const step = W.createAvailabilityStep({ av, metrics: ms, log: (m) => bl.push(m), marksFile: marksNone, plans: () => [], lock: () => null, patchHeld: () => false,
+				hw: () => ({ a1: null, a2: null }), hostStart: () => null, inventory: () => [] });
+			step.beat(now, false); step.beat(now + M, false);
+			const bo = av.outages({ from: 0, to: now + D });
+			check("avail backfill: from the metrics store once, only while the broker ran, marked backfill with the plan marker's cause",
+				bo.length === 1 && bo[0].uuid === A && bo[0].source === "backfill" && bo[0].cause.cls === "planned" && av.backfillDone()
+				&& bl.filter((l) => /backfill done: 1 outage/.test(l)).length === 1, j([bo, bl]));
+			av.close(); ms.close();
+		}
+	} catch (e) {
+		check("avail wire: self-test ran without throwing", false, String((e as Error)?.stack ?? e).slice(0, 300));
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+	// Helper shared with the store tests above (same shape).
+	function vm(uuid: string, power: string, startTime: number | null, tags: string[] = []): VmObs { return { uuid, power, startTime, tags }; }
+}

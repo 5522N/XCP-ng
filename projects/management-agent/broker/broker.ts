@@ -45,9 +45,11 @@ import { guardSelftest } from "./guard-selftest.ts";
 import { hardwareSelftest } from "./hardware-selftest.ts";
 import { metricsSelftest } from "./metrics-selftest.ts";
 import { causesSelftest } from "./causes-selftest.ts";
-import { availabilitySelftest } from "./availability-selftest.ts";
+import { availabilitySelftest, availabilityWireSelftest } from "./availability-selftest.ts";
 import { openMetrics, type Metrics } from "./metrics.ts";
 import { bootCheck, createSeen, createVmCollector, metricsView, MetricsQueryError } from "./metrics-wire.ts";
+import { openAvailability, type Availability } from "./availability.ts";
+import { arcGapsView, AvailabilityQueryError, availabilityView, createAvailabilityStep, outagesView, type InvRead, type RouteDeps, type VmSeen } from "./availability-wire.ts";
 import { createPush, vmNamesForScrub } from "./push.ts";
 import { changesRow, createHardware, withinMs, type HwVm } from "./hardware.ts";
 import { createIlo } from "./ilo.ts";
@@ -1586,26 +1588,102 @@ async function metricsRoute(q: URLSearchParams) {
 		throw e;
 	}
 }
+// ---------------------------------------------------------------------------------------------------
+// VM history and availability (roadmap 2.5 + 2.6, availability.ts + availability-wire.ts): outages recorded live by the
+// per-VM collector's step, with causes from the cause log; the owner's re-class requests (availability-ctl.sh mark) in
+// STATE_DIR/availability-marks.jsonl. Same file as the metrics store (own tables). Opened in startMetrics only, unless
+// AVAILABILITY_OFF=1 (or METRICS_OFF=1, which skips startMetrics and so this too): the routes then answer
+// {error:"availability unavailable"} and nothing is recorded. The self-test never opens the live store.
+// ---------------------------------------------------------------------------------------------------
+let availabilityStore: Availability | null = null;
+let availabilityStep: ReturnType<typeof createAvailabilityStep> | null = null;
+const availabilityOff = () => process.env.AVAILABILITY_OFF === "1";
+const AV_MARKS_FILE = join(STATE_DIR, "availability-marks.jsonl");
+/** The host's start time (epoch ms) from the last good XO host read (the 5-minute boot check); kept on a failed read. */
+let lastHostStart: number | null = null;
+/** The current VM list for the availability routes (uuid, name, tags). A variable only so the self-test can put a fake list in. */
+let availabilityVmList: RouteDeps["list"] = async () => ((await within(vms(), 10_000, "XO VM list")) as any[]).map((v) => ({ uuid: String(v.uuid), name: String(v.name), tags: Array.isArray(v.tags) ? v.tags.map(String) : [] }));
+/** The routes' dependencies, read fresh per request (the self-test swaps the store and the list). */
+const availabilityRouteDeps = (): RouteDeps => ({ av: availabilityStore, off: availabilityOff(), list: () => availabilityVmList(), fallback: () => availabilityStep?.lastList() ?? [] });
+/** Run an availability route; a bad query is a VerbError (400/404/409), as the metrics route does. */
+async function availabilityRoute(fn: (q: URLSearchParams, d: RouteDeps) => Promise<unknown>, q: URLSearchParams) {
+	try { return await fn(q, availabilityRouteDeps()); }
+	catch (e) { if (e instanceof AvailabilityQueryError) throw new VerbError(e.status, e.message); throw e; }
+}
+/** The inventory's stored reads for the Arc ledger: each VM's latest entry and its last good one (only "ok" reads count). */
+function inventoryReads(): InvRead[] {
+	const st = inventory?.stored();
+	if (!st) return [];
+	const out: InvRead[] = [];
+	for (const r of Object.values(st.vms)) for (const e of [r?.entry, r?.last_ok?.entry]) {
+		if (e && typeof e === "object") out.push({ uuid: String(e.uuid ?? ""), status: String(e.status), collected_at: e.collected_at ?? null, arc: (e as any).arc });
+	}
+	return out;
+}
+/** The step's live sources. Everything here is read-only and local (plan files, the lock record, the hardware monitor's
+ *  memory, the inventory's memory): the step itself makes no XO call; the VM list comes from the collector. */
+function availabilityStepFor(av: Availability, metrics: Metrics | null, log: (m: string) => void) {
+	return createAvailabilityStep({
+		av, metrics, log, marksFile: AV_MARKS_FILE,
+		plans: planRecords,
+		lock: () => {
+			const l = lockStatus();
+			if (!l.info || l.stale) return null;
+			return { holder: String(l.info.holder), kind: l.info.kind === "maintenance" ? "maintenance" : "job", what: String(l.info.op ?? ""), targets: lockTargets(l.info) };
+		},
+		patchHeld: () => patchLockHeld(PATCH_LOCK),
+		// Open episodes only (openEpisodes: a non-null a1 in status() may be a closed one). A1 = the guests it stopped, A2 = the
+		// guests running at its NMI.
+		hw: () => {
+			if (!hardware) return { a1: null, a2: null };
+			const ep = hardware.openEpisodes();
+			const st: any = ep.a1_open || ep.a2_open ? hardware.status() : {};
+			return { a1: ep.a1_open && st.a1 ? { at: String(st.a1.at), vms: Array.isArray(st.a1.stopped) ? st.a1.stopped : [] } : null,
+				a2: ep.a2_open && st.a2 ? { at: String(st.a2.at), vms: Array.isArray(st.a2.running) ? st.a2.running : [] } : null };
+		},
+		hostStart: () => lastHostStart,
+		inventory: inventoryReads,
+	});
+}
 /** Open the store, mark the start, start the per-VM collector (60 s; rollup, prune and the boot check every 5 min) and close
- *  the store on the way out. A failed open is fail-open: the store retries hourly and the route answers "unavailable". */
+ *  the store on the way out. A failed open is fail-open: the store retries hourly and the route answers "unavailable".
+ *  The availability store and step ride on the same collector (unless AVAILABILITY_OFF=1). */
 function startMetrics() {
 	const log = (m: string) => console.error(`${new Date().toISOString()} ${m}`);
 	const store = openMetrics(METRICS_FILE, { log });
 	metricsStore = store;
 	store.mark({ at: Date.now(), kind: "broker", label: "broker started" });
 	const seen = createSeen(join(STATE_DIR, "metrics-seen.json"));
+	const av = availabilityOff() ? null : openAvailability(METRICS_FILE, { log });
+	availabilityStore = av;
+	const step = av ? availabilityStepFor(av, store, log) : null;
+	availabilityStep = step;
 	createVmCollector({
 		metrics: store, log,
-		vms: async () => ((await within(vms(), 10_000, "XO VM list")) as any[]).map((v) => ({ uuid: String(v.uuid), running: v.power_state === "Running", tags: Array.isArray(v.tags) ? v.tags.map(String) : [] })),
+		// power and startTime for availability: XO's startTime is in SECONDS; vmRuntimeFields made it up_since (ISO), null
+		// when the VM is not Running or the value is 0 or missing, so startTime is null then.
+		vms: async () => ((await within(vms(), 10_000, "XO VM list")) as any[]).map((v) => {
+			const st = typeof v.up_since === "string" ? Date.parse(v.up_since) : NaN;
+			return { uuid: String(v.uuid), running: v.power_state === "Running", tags: Array.isArray(v.tags) ? v.tags.map(String) : [],
+				power: String(v.power_state), startTime: v.power_state === "Running" && Number.isFinite(st) && st > 0 ? st : null, name: String(v.name) };
+		}),
 		stats: (uuid: string) => xo(`vms/${uuid}/stats?granularity=seconds`),
 		patchHeld: () => patchLockHeld(PATCH_LOCK),
-		every5: async () => { const h = await within(host(), 10_000, "XO host"); bootCheck(seen, h.up_since, (m) => store.mark(m)); },
+		every5: async () => {
+			const h = await within(host(), 10_000, "XO host");
+			const hs = typeof h.up_since === "string" ? Date.parse(h.up_since) : NaN;
+			if (Number.isFinite(hs) && hs > 0) lastHostStart = hs;
+			bootCheck(seen, h.up_since, (m) => store.mark(m));
+		},
+		...(step ? { beat: (at: number, held: boolean) => step.beat(at, held), availability: (l: VmSeen[] | null, at: number) => step.availability(l, at) } : {}),
 	}).start();
 	// close() checkpoints and releases the SQLite file. There were no signal handlers before: a handler replaces Node's
 	// default exit, so it exits itself with the conventional 128 + signal number (launchd's KeepAlive restarts it as before).
-	process.on("exit", () => { try { store.close(); } catch {} });
-	process.on("SIGTERM", () => { try { store.close(); } catch {} process.exit(143); });
-	process.on("SIGINT", () => { try { store.close(); } catch {} process.exit(130); });
+	// Both stores close in the same handlers (a second handler would never run after the first one's process.exit).
+	const closeAll = () => { try { av?.close(); } catch {} try { store.close(); } catch {} };
+	process.on("exit", closeAll);
+	process.on("SIGTERM", () => { closeAll(); process.exit(143); });
+	process.on("SIGINT", () => { closeAll(); process.exit(130); });
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -1851,6 +1929,12 @@ const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/hardware$/, () => (hardware ? hardware.status() : { running: false })],
 	// Wave 1.1: the history (?series=<names or prefix*>&from&to&points, ?list=1); {off:true} with METRICS_OFF=1.
 	[/^\/v1\/metrics$/, (q) => metricsRoute(q)],
+	// Roadmap 2.5/2.6: availability figures and badges (?vm=<uuid|name>&days=7|30), outages (?from&to&vm), the Arc gap ledger
+	// (?from&to&format=json|csv). {error:"availability unavailable"} with AVAILABILITY_OFF=1 or no store. Read-only: re-classing
+	// is the owner's availability-ctl.sh on the Mac (the container has no access to that folder).
+	[/^\/v1\/availability$/, (q) => availabilityRoute(availabilityView, q)],
+	[/^\/v1\/availability\/outages$/, (q) => availabilityRoute(outagesView, q)],
+	[/^\/v1\/availability\/arc-gaps$/, (q) => availabilityRoute(arcGapsView, q)],
 	[new RegExp(`^/v1/vms/${VM_NAME}/stats$`), (_q, m) => vmStats(vmNameParam(m[1]))],
 	[new RegExp(`^/v1/vms/${VM_NAME}/diag$`), (_q, m) => guestDiag(vmNameParam(m[1]))],
 	[/^\/v1\/logs\/sweep$/, () => logSweep()],
@@ -1881,7 +1965,7 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -2361,6 +2445,41 @@ async function selftest(): Promise<number> {
 			check("metrics route: 80 series x 1,000 points answer end to end (query, scrubbing, JSON) in under 1 s, every number intact",
 				wide.status === 200 && wj?.series?.length === 80 && pts >= 80 * 900 && intact && wideMs < 1000, `${wideMs} ms, ${wide.text.length} bytes, ${pts} points`);
 		} finally { metricsStore = null; metricsVmNames = wantNames; ms.close(); }
+	}
+	{
+		// Roadmap 2.5/2.6: the availability routes end to end (the real routes, send() and its scrubbing) on a scratch store with a
+		// fake VM list. The self-test never opens the live store: availabilityStore is null here (main alone opens it) and is put
+		// back to null afterwards; AVAILABILITY_OFF=1 answers "unavailable" through the server.
+		check("avail: the self-test runs with no availability store open (the live one is never opened)", availabilityStore === null && availabilityStep === null);
+		const wantList = availabilityVmList, wantOff = process.env.AVAILABILITY_OFF;
+		const adir = join(dir, "availability"); mkdirSync(adir, { recursive: true });
+		const av = openAvailability(join(adir, "a.db"));
+		const U1 = "0000000c-0000-4000-8000-00000000000c", now = Date.now();
+		av.observe([{ uuid: U1, power: "Running", startTime: now - 3600e3, tags: [] }], now - 10 * 60e3);
+		av.observe([{ uuid: U1, power: "Halted", startTime: now - 3600e3, tags: [] }], now - 9 * 60e3);
+		av.recordArc(U1, now - 3 * 3600e3, "Disconnected");
+		availabilityStore = av;
+		availabilityVmList = async () => [{ uuid: U1, name: "guest-c", tags: [] }];
+		try {
+			delete process.env.AVAILABILITY_OFF;
+			const a = await get("/v1/availability?vm=guest-c&days=30");
+			let aj: any; try { aj = JSON.parse(a.text); } catch {}
+			check("avail route: /v1/availability through the real server: figures, the open outage and its badge",
+				a.status === 200 && aj?.vms?.length === 1 && aj.vms[0].name === "guest-c" && aj.vms[0].open?.uuid === U1 && /^down \d+ min, unexplained$/.test(aj.vms[0].badge ?? "") && aj.vms[0].figures?.days === 30, a.text.slice(0, 300));
+			const o = await get("/v1/availability/outages?vm=" + U1);
+			const c = await get("/v1/availability/arc-gaps?format=csv");
+			let oj: any, cj: any; try { oj = JSON.parse(o.text); cj = JSON.parse(c.text); } catch {}
+			check("avail route: outages and the Arc CSV through the real server",
+				o.status === 200 && oj?.outages?.length === 1 && oj.outages[0].name === "guest-c" && c.status === 200 && String(cj?.csv ?? "").startsWith("vm,uuid,from,to,minutes,cls,cause,source\n"), `${o.text.slice(0, 200)} ${c.text.slice(0, 200)}`);
+			check("avail route: a bad query is HTTP 400, an unknown VM 404",
+				(await get("/v1/availability?days=12")).status === 400 && (await get("/v1/availability/arc-gaps?format=xml")).status === 400 && (await get("/v1/availability?vm=nobody-here")).status === 404);
+			process.env.AVAILABILITY_OFF = "1";
+			const off = await Promise.all(["/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps"].map((p) => get(p)));
+			check("avail route: AVAILABILITY_OFF answers unavailable through the server", off.every((r) => r.status === 200 && JSON.parse(r.text).error === "availability unavailable"), off.map((r) => r.text.slice(0, 80)).join(" | "));
+		} finally {
+			availabilityStore = null; availabilityVmList = wantList; av.close();
+			if (wantOff === undefined) delete process.env.AVAILABILITY_OFF; else process.env.AVAILABILITY_OFF = wantOff;
+		}
 	}
 	const unknown = await get("/v1/vms/before-iis");
 	check("unknown VM name is a 404, not a guess", unknown.status === 404 && unknown.text.includes("no VM called before-iis"));
@@ -3307,6 +3426,7 @@ async function selftest(): Promise<number> {
 		await causesSelftest(check);
 		// Roadmap 2.5/2.6: the outage store, detector and figures (availability-selftest.ts; scratch files only).
 		await availabilitySelftest(check);
+		await availabilityWireSelftest(check);
 		await autopilotSelftest(check);
 		// The plan store's own checks (plans-selftest.ts: key namespaces, containment at dispatch, input limits, passkey store).
 		await plansSelftest(check);

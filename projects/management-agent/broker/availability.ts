@@ -60,6 +60,9 @@ export type Availability = {
 	mark(id: number, cls: CauseClass, why: string, at: number): boolean;
 	backfill(rows: { uuid: string; gaps: { from: number; to: number }[] }[], markers: { at: number; kind: string; label: string }[]): number;
 	backfillDone(): boolean;
+	/** Byte offset already read in the owner's re-class request file (availability-ctl.sh mark; ruling R2), kept in `meta`
+	 *  under availability_marks_offset; 0 when none is stored or the store is unavailable. */
+	marksOffset(): number; setMarksOffset(n: number): void;
 	ok(): boolean; close(): void;
 };
 
@@ -562,6 +565,24 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 				good();
 				return !!r && Number(r.v) === 1;
 			} catch (e) { fail("backfillDone", e); return false; }
+		},
+		marksOffset() {
+			try {
+				const d = handle();
+				if (!d) return 0;
+				const r = d.prepare("SELECT v FROM meta WHERE k = 'availability_marks_offset'").get() as { v: number } | undefined;
+				good();
+				const n = r ? Number(r.v) : 0;
+				return Number.isInteger(n) && n >= 0 ? n : 0;
+			} catch (e) { fail("marksOffset", e); return 0; }
+		},
+		setMarksOffset(n) {
+			try {
+				const d = handle();
+				if (!d || !Number.isInteger(n) || n < 0) return;
+				d.prepare("INSERT OR REPLACE INTO meta(k, v) VALUES ('availability_marks_offset', ?)").run(n);
+				good();
+			} catch (e) { fail("setMarksOffset", e); }
 		},
 		ok() { return healthy; },
 		close() { try { db?.close(); } catch { /* ignore */ } db = null; lastOpenTry = Infinity; },
