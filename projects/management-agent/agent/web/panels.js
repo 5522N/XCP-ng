@@ -51,6 +51,7 @@ export async function renderHost() {
 			stat("next patch day", fmtDate(patch.next_run_day).slice(0, 10), patch.overdue ? "overdue" : `last done ${patch.last_month_done ?? "never"}`)),
 		hw && typeof hw === "object" && !hw.error ? renderHardware(hw) : null,
 		fw && typeof fw === "object" && !fw.error ? renderFirmware(fw) : null,
+		renderArcGaps(),
 		h("div", { class: "section-label", text: "health checks" }),
 		h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "result" }), h("th", { text: "check" }), h("th", { text: "detail" }))),
 			h("tbody", {}, checks.map((c) => h("tr", {}, h("td", {}, h("span", { class: `status ${c.result === "PASS" ? "ok" : c.result === "FAIL" ? "fail" : "info"}`, text: c.result })), h("td", { text: c.check }), h("td", { class: "mono", text: c.detail.trim() }))))),
@@ -291,6 +292,68 @@ export function renderFirmware(fw) {
 	return h("div", { id: "hw-firmware", class: "hw-firmware" }, head,
 		h("div", { class: "hint", text: `checked ${fmtDate(latest.at)}` }),
 		rows.length ? rows : h("div", { class: "hint", text: "no components reported" }));
+}
+
+// ---- Arc gaps (VM history and availability, roadmap 2.6): GET /api/view/arc-gaps ---------------------------------------
+// The ledger of times an Azure Arc guest was out of contact: outages of Arc guests plus not-Connected intervals read from
+// the inventory, for a date range (default the last 30 days). It exists to be pasted into a Sentinel heartbeat comparison,
+// so "Copy as CSV" copies the broker's own CSV text (the route returns it inside the JSON as { format: "csv", csv }).
+// Every value (VM name, cause text) is set as TEXT. The chosen range survives the host tab's repaints.
+const arcRange = { from: null, to: null };
+const dayStr = (ms) => new Date(ms).toISOString().slice(0, 10);
+/** The query string for the chosen range: whole UTC days, from 00:00:00 of `from` to 23:59:59 of `to`. */
+function arcQuery(extra = "") {
+	const from = arcRange.from ?? dayStr(Date.now() - 30 * 86_400_000), to = arcRange.to ?? dayStr(Date.now());
+	return `?${extra}from=${encodeURIComponent(`${from}T00:00:00Z`)}&to=${encodeURIComponent(`${to}T23:59:59Z`)}`;
+}
+export function renderArcGaps() {
+	const from = arcRange.from ?? dayStr(Date.now() - 30 * 86_400_000), to = arcRange.to ?? dayStr(Date.now());
+	const out = h("div", { class: "hint", id: "arc-gaps-out", role: "status", text: "loading…" });
+	const list = h("div", { id: "arc-gaps-list" });
+	const fromEl = h("input", { type: "date", class: "input", id: "arc-from", "aria-label": "Arc gaps from (UTC date)", value: from });
+	const toEl = h("input", { type: "date", class: "input", id: "arc-to", "aria-label": "Arc gaps to (UTC date)", value: to });
+	const paintRows = (rows) => {
+		if (!rows.length) { list.replaceChildren(h("div", { class: "hint", text: "No gaps in this range." })); return; }
+		list.replaceChildren(h("table", { class: "table compact-table arc-table" },
+			h("thead", {}, h("tr", {}, ["vm", "from", "to", "min", "class", "cause", "source"].map((t) => h("th", { class: t === "min" ? "n" : null, text: t })))),
+			h("tbody", {}, rows.map((r) => h("tr", {},
+				h("td", { text: clip(r.vm, 60) }),
+				h("td", { class: "mono", text: fmtDate(r.from) }),
+				h("td", { class: "mono", text: r.to ? fmtDate(r.to) : "still open" }),
+				h("td", { class: "n num", text: String(r.minutes ?? "") }),
+				h("td", {}, h("span", { class: `tag ${r.cls === "unplanned" ? "bad" : r.cls === "unexplained" ? "warn" : ""}`.trim(), text: clip(r.cls, 20) })),
+				h("td", { title: clip(r.cause, 400), text: clip(r.cause, 120) }),
+				h("td", { class: "mono", text: clip(r.source, 24) }))))));
+	};
+	const load = async () => {
+		if (fromEl.value) arcRange.from = fromEl.value; if (toEl.value) arcRange.to = toEl.value;
+		out.className = "hint"; out.textContent = "loading…";
+		try {
+			const r = await view("arc-gaps", arcQuery("format=json&"));
+			if (r?.error) { list.replaceChildren(); out.className = "hint err"; out.textContent = `Arc gaps are not available: ${clip(r.error, 120)}`; return; }
+			const rows = Array.isArray(r?.rows) ? r.rows : [];
+			paintRows(rows);
+			out.textContent = `${rows.length} row${rows.length === 1 ? "" : "s"} · UTC dates, whole days`;
+		} catch (e) { list.replaceChildren(); out.className = "hint err"; out.textContent = `Arc gaps did not load: ${clip(e.message, 120)}`; }
+	};
+	const copy = async () => {
+		if (fromEl.value) arcRange.from = fromEl.value; if (toEl.value) arcRange.to = toEl.value;
+		try {
+			const r = await view("arc-gaps", arcQuery("format=csv&"));
+			if (r?.error || typeof r?.csv !== "string") throw new Error(r?.error ?? "no CSV in the answer");
+			await navigator.clipboard.writeText(r.csv);
+			out.className = "hint"; out.textContent = "Copied the CSV to the clipboard.";
+		} catch (e) { out.className = "hint err"; out.textContent = `Not copied: ${clip(e.message, 120)}`; }
+	};
+	const el = h("div", { id: "arc-gaps", class: "arc-gaps" },
+		h("div", { class: "section-label", text: "arc gaps" }),
+		h("div", { class: "row tight" },
+			h("label", { class: "label muted", for: "arc-from", text: "from" }), fromEl, h("label", { class: "label muted", for: "arc-to", text: "to" }), toEl,
+			h("button", { type: "button", class: "btn ghost", id: "arc-load", text: "show", onclick: load }),
+			h("button", { type: "button", class: "btn", id: "arc-copy", text: "Copy as CSV", title: "Copy the ledger for this range as CSV, for a Sentinel heartbeat comparison", onclick: copy }), out),
+		list);
+	load();
+	return el;
 }
 
 export async function renderBackups() {

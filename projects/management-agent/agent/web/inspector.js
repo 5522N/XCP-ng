@@ -5,20 +5,22 @@
 // whole of a narrow one). Prev/next walk the fleet table's current order (filters and sort applied); Esc closes it and
 // gives focus back to the table row.
 //
-// Tabs: overview · patch · processes · performance · snapshots · activity · safety.
+// Tabs: overview · patch · processes · performance · snapshots · activity · safety · history.
 //   overview, patch, processes  from the fleet model (inventory entry; the last good collection when the latest failed)
 //   performance                 /api/view/vm-stats?name=  polled every 10 s, ONLY while this tab is on show
 //   snapshots                   /api/view/vm?name=
 //   activity                    /api/view/vm-activity?name=  plans, Watch-feed items and LOG.md entries as one timeline
+//   history                     /api/view/outages?vm=  the VM's recorded outages, newest first (roadmap 2.5): class, cause kind and
+//                               reference, and the owner's re-class when there is one. Last tab (key 8), so keys 1-7 keep their meaning.
 //   safety                      the phase 8c emergency STOP / RELEASE panel; its logic is unchanged
 // The 60 s console refresh calls refreshInspector(): the model-based tabs repaint in place (scroll kept); the safety tab
 // is never repainted while its reason field holds text, so a refresh cannot wipe what the owner is typing.
 
 import { $, $$, h, api, view, nameQ, fmtDate, fmtDur, ago, gib, plural, bar, md, loadPref, savePref, oneOf, hooks } from "./core.js";
 import { fleet } from "./model.js";
-import { visibleOrder, setOpen, refreshInventory, focusCursorRow } from "./fleet.js";
+import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone } from "./fleet.js";
 
-const TABS = { overview: "overview", patch: "patch", processes: "processes", performance: "performance", snapshots: "snapshots", activity: "activity", safety: "safety" };
+const TABS = { overview: "overview", patch: "patch", processes: "processes", performance: "performance", snapshots: "snapshots", activity: "activity", safety: "safety", history: "history" };
 const insp = { name: null, tab: loadPref("vmh-insp-tab", "overview", (v) => oneOf(TABS, v)), statsTimer: 0, seq: 0 };
 
 export const inspectorOpen = () => insp.name;
@@ -250,7 +252,42 @@ function tabSafety(r) {
 	return [hint("Emergency stop pauses the VM at once (frozen, memory kept). A sandbox stops immediately; any other VM waits for your Touch ID. Releasing always waits for Touch ID."), stopPanel(r.vm)];
 }
 
-const RENDER_TAB = { overview: tabOverview, patch: tabPatch, processes: tabProcesses, performance: tabPerformance, snapshots: tabSnapshots, activity: tabActivity, safety: tabSafety };
+// ---- history (VM history and availability, roadmap 2.5) ---------------------------------------------------------------
+// GET /api/view/outages?vm=<uuid> answers { outages: [...] } newest first (the broker's default range is 30 days, at most 500).
+// Every field of a record (cause kind, ref, text, the owner's reason) is set as TEXT: refs and texts are built from plan ids,
+// guest-adjacent names and the owner's own words, so nothing here goes through innerHTML.
+const OUT_CLIP = 200;
+const clipText = (v, n = OUT_CLIP) => { const t = String(v ?? ""); return t.length > n ? `${t.slice(0, n)}…` : t; };
+const msIso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+/** The class an outage counts under: the owner's re-class when there is one, else the automatic one. */
+const outageClass = (o) => o.mark?.cls ?? o.cause?.cls ?? "unexplained";
+async function tabHistory(r) {
+	const res = await view("outages", `?vm=${encodeURIComponent(r.uuid)}`);
+	if (res?.error) return [hint(`History is not available: ${clipText(res.error, 120)}`)];
+	const outs = Array.isArray(res?.outages) ? res.outages.slice().sort((a, b) => (b.start ?? 0) - (a.start ?? 0)) : [];
+	const fig = availOf(r.uuid)?.figures;
+	const head = fig && typeof fig.upPct === "number" ? `up ${fig.upPct.toFixed(2)} % over the last 7 days · ` : "";
+	if (!outs.length) return [section("history"), hint(`${head}no outage recorded for this VM in the last 30 days.`)];
+	const when = (ms, exact) => (ms === null || ms === undefined ? "open" : `${exact === false ? "~" : ""}${fmtDate(msIso(ms))}`);
+	return [section(`history · ${outs.length} outage${outs.length === 1 ? "" : "s"} in the last 30 days`),
+		hint(`${head}newest first. "~" marks a time the broker could only bound; "backfilled" rows were reconstructed from the metrics store, so they are probably, not certainly, right.`),
+		h("table", { class: "table compact-table history-table" },
+			h("thead", {}, h("tr", {}, ["from", "to", "min", "class", "cause", "note"].map((t) => h("th", { class: t === "min" ? "n" : null, text: t })))),
+			h("tbody", {}, outs.map((o) => {
+				const cls = outageClass(o), end = o.end === null || o.end === undefined ? null : o.end;
+				const mins = Math.round(((end ?? Date.now()) - o.start) / 60_000);
+				const cause = `${o.cause?.kind ?? "none"}${o.cause?.ref ? ` ${o.cause.ref}` : ""}`;
+				return h("tr", { class: end === null ? "open" : null },
+					h("td", { class: "mono", text: when(o.start, o.startExact) }),
+					h("td", { class: "mono", text: end === null ? "open" : `${when(end, o.endExact)}${o.endKind === "removed" ? " (removed)" : ""}` }),
+					h("td", { class: "n num", text: String(mins) }),
+					h("td", {}, h("span", { class: `tag ${classTone(cls)}`.trim(), text: cls }), o.mark ? h("span", { class: "tag muted", title: "The owner changed the class of this outage", text: "re-classed" }) : null, o.source === "backfill" ? h("span", { class: "tag muted", text: "backfilled" }) : null),
+					h("td", { class: "mono", title: clipText(o.cause?.text), text: clipText(cause, 80) }),
+					h("td", { text: o.mark ? `re-classed by owner: ${clipText(o.mark.why)}` : clipText(o.cause?.text) }));
+			})))];
+}
+
+const RENDER_TAB = { overview: tabOverview, patch: tabPatch, processes: tabProcesses, performance: tabPerformance, snapshots: tabSnapshots, activity: tabActivity, safety: tabSafety, history: tabHistory };
 
 // ---- the drawer --------------------------------------------------------------------------------------------------
 function header(r) {
@@ -286,7 +323,7 @@ async function paintTab(keepScroll) {
 	const body = $("#insp-body");
 	if (!r) { vmGone(insp.name); return; }
 	const seq = ++insp.seq, top = body.scrollTop;
-	if (!keepScroll && (insp.tab === "performance" || insp.tab === "snapshots" || insp.tab === "activity")) body.replaceChildren(hint("loading…"));
+	if (!keepScroll && (insp.tab === "performance" || insp.tab === "snapshots" || insp.tab === "activity" || insp.tab === "history")) body.replaceChildren(hint("loading…"));
 	try {
 		const kids = await RENDER_TAB[insp.tab](r);
 		if (seq !== insp.seq) return; // a newer paint (another tab or VM) won
@@ -345,7 +382,7 @@ function step(delta) {
 	const n = order[i + delta];
 	if (n) openInspector(n);
 }
-/** Keys while the inspector is open (app.js calls this first): Esc closes, [ and ] step, 1-7 pick a tab. */
+/** Keys while the inspector is open (app.js calls this first): Esc closes, [ and ] step, 1-8 pick a tab (history is the 8th). */
 export function inspectorKey(ev) {
 	if (!insp.name) return false;
 	// Typing in a field (the stop reason, the search): Esc leaves the field first and never closes the drawer, so typed
@@ -355,7 +392,7 @@ export function inspectorKey(ev) {
 	if (ev.key === "[") { step(-1); return true; }
 	if (ev.key === "]") { step(1); return true; }
 	const k = Object.keys(TABS)[Number(ev.key) - 1];
-	if (/^[1-7]$/.test(ev.key) && k) { showInspectorTab(k); return true; }
+	if (/^[1-8]$/.test(ev.key) && k) { showInspectorTab(k); return true; }
 	return false;
 }
 /** After a fleet refresh: repaint the header and the model-based tabs in place (scroll kept). The safety tab is left

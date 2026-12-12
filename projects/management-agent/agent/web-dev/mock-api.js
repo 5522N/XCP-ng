@@ -5,7 +5,7 @@
 // mockApi(path, opts) → Promise<{ status, body }>. Conversation messages are pushed to subscribers registered with
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
-import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT } from "./fixtures.js";
+import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps } from "./fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
@@ -57,6 +57,10 @@ function mockHardwareSlotCold() {
  *  query strings of the calls (the ui-test reads from/to/series back). */
 export const metricsVariant = { v: "ok" };
 export const metricsLog = [];
+/** VM history and availability: "ok", "error" (the broker's { error: "availability unavailable" }) or "empty" (no VM in the answer).
+ *  `log` keeps the query strings of the calls (the ui-test reads days/vm/format back). */
+export const availVariant = { v: "ok" };
+export const availLog = [];
 
 /** A placeholder answer for /api/view/metrics, shaped like the broker's /v1/metrics: hw.inlet has ONE gap (a null in the middle),
  *  every other series is whole; markers sit inside the asked range, with a label that carries markup to prove it stays text. */
@@ -111,6 +115,13 @@ export async function mockApi(path, opts = {}) {
 			case "networks": return json(MOCK_NETWORKS);
 			case "hardware": return json(hwVariant.v === "slotcold" ? mockHardwareSlotCold() : hwVariant.v === "critical" ? mockHardwareCritical() : hwVariant.v === "between" ? mockHardwareBetween() : MOCK_MISC.hardware);
 			case "metrics": return mockMetrics(url);
+			case "availability": case "outages": case "arc-gaps": {
+				availLog.push(`${verb}${url.search}`);
+				if (availVariant.v === "error") return json({ error: "availability unavailable" });
+				if (verb === "availability") return json(availVariant.v === "empty" ? { vms: [] } : mockAvailability(url.searchParams.get("vm"), url.searchParams.get("days") === "30" ? 30 : 7));
+				if (verb === "outages") return json(availVariant.v === "empty" ? { outages: [] } : mockOutages(url.searchParams.get("vm")));
+				return json(availVariant.v === "empty" ? (url.searchParams.get("format") === "csv" ? { format: "csv", csv: "vm,uuid,from,to,minutes,cls,cause,source\n" } : { rows: [] }) : mockArcGaps(url.searchParams.get("format")));
+			}
 			case "firmware": return json(fwVariant.v === "none" ? { latest: null, schedule: null } : MOCK_MISC.firmware);
 			case "vm": { const v = mockVm(name); return v ? json(v) : json({ error: `no VM called ${name}` }, 404); }
 			case "vm-inventory": { const e = MOCK_INVENTORY.vms.find((x) => x.vm === name); return e ? json(e) : json({ error: `no VM called ${name}` }, 404); }
