@@ -22,7 +22,7 @@ import type { Marker, Metrics, Sample } from "./metrics.ts";
 import type { VmSeen } from "./availability-wire.ts";
 import { metricsFromStats, type Metrics as VmMetrics } from "./sbxmon.ts";
 import { buildCapacity, storageRunway, thermalMargin, vmSlots, type Capacity, type Series, type ThermalMargin, type VmSlots } from "./capacity.ts";
-import { BASELINE_DAYS, unusual, type Unusual } from "./anomaly.ts";
+import { BASELINE_DAYS, LOOKBACK_HOURS, unusual, type Unusual } from "./anomaly.ts";
 import { parseWindow, WindowError } from "./history-window.ts";
 
 /** A VM uuid as XAPI prints it (lower case after .toLowerCase()); the only form that reaches a series name or an XO path. */
@@ -460,10 +460,11 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 	const srHist = read((srList ?? []).map((s) => `sr.${String(s.uuid).toLowerCase()}.used`), to - 7 * DAY_MS, to);
 
 	// Task 6a: "what is unusual" and the thermal margin read the HOURLY tier: the judged hours are the complete hours of the
-	// window (the open hour is a partial mean and is left out), at most the last 7 days of them, and the baseline is the 30
-	// days before. One read per batch of series covers both, so the cost is (30 + 7) x 24 rows per series at most.
+	// window (the open hour is a partial mean and is left out), at most the last 7 days of them; runs are followed from
+	// LOOKBACK_HOURS before, and the baseline is the 30 days before that. One read per batch of series covers all of it, so
+	// the cost is at most (30 + 1 + 7) x 24 = 912 rows per series (under the store's 1,000-point cap).
 	const hEnd = Math.floor(to / HOUR_MS), hStart = Math.max(Math.ceil(from / HOUR_MS), hEnd - UNUSUAL_MAX_HOURS);
-	const hBase = hStart - BASELINE_DAYS * 24;
+	const hBase = hStart - LOOKBACK_HOURS - BASELINE_DAYS * 24;
 	// Every non-sandbox VM in XO's list (any power state: a halted VM simply has no recent hours), labelled by the broker's
 	// VM name (owner-set in XO, never guest text), cut and cleaned of control characters; with no list, hardware only.
 	const named = vmsR.status === "fulfilled" && Array.isArray(vmsR.value)
@@ -505,7 +506,9 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 			, limits),
 	};
 	const answer: CapacityAnswer = { ...cap, unusual: scan.list, runway, notes: {
-		unusual: scan.scored === 0
+		unusual: scan.hours === 0
+			? "no complete hour in the window to judge"
+			: scan.scored === 0
 			? "not enough history: no series has a week of same-hour readings in the 30 days before the window"
 			: `${scan.scored} series judged hour by hour against their own median at the same hour of day over the 30 days before (hourly means; z in MAD units, listed at |z| >= 3 for 2 hours or more)`,
 		runway: "storage dates from the 7-day forecast; VM slots from the median running non-sandbox VM, RAM headroom and at most 4 vCPUs per thread; thermal margin = critical limit (iLO) minus the hourly 95th percentile, against the 4 weeks before",
@@ -523,7 +526,7 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 const MAX_POINTS_PER_SERIES = 1000;
 const HOUR_MS = 3600e3;
 /** The judged hours of "what is unusual": at most the last 7 days of the window (a weekly digest's whole week); with the
- *  30-day baseline that is 888 hourly rows per series, under the store's 1,000-point cap. */
+ *  lookback day and the 30-day baseline that is 912 hourly rows per series, under the store's 1,000-point cap. */
 const UNUSUAL_MAX_HOURS = 7 * 24;
 /** Every hardware temperature series (labels fixed here; hw.ctrl is the controller as ssacli reads it, hw.ctrl.slot its PCI
  *  slot's iLO sensor). Fans and watts are not temperatures and are not judged. */

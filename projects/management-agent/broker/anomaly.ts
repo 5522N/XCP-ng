@@ -16,6 +16,9 @@
 //  - A same-hour baseline needs at least MIN_BASELINE samples (a week); until then the series is not scored at all, so the
 //    first week after deploy says "not enough history" rather than "nothing unusual".
 //  - "Consecutive" means adjacent hour INDICES with the same direction: a missing hour breaks a run.
+//  - Runs are followed from LOOKBACK_HOURS before the window, so a departure that straddles the window start (08:00-10:00
+//    across the 09:00 digest) is one run with its real start, not one hour in each digest. A run must reach into the window
+//    to be listed (one that ended before it belonged to the earlier digest). The baseline ends where the lookback starts.
 //  - One entry per series (its strongest run), the top TOP of all series by |z|.
 import type { Series } from "./capacity.ts";
 
@@ -26,12 +29,15 @@ export const Z_MIN = 3;
 export const RUN_MIN = 2;
 export const MIN_BASELINE = 7;
 export const TOP = 3;
+/** Hours before the window in which a run may have started (its `since` is exact up to this far back). */
+export const LOOKBACK_HOURS = 24;
 
 export type Unusual = { series: string; label: string; z: number; since: number; direction: "up" | "down"; hours: number };
 export type UnusualInput = {
 	/** hourly points (one per hour, at the hour's start as metrics.ts returns the hourly tier); label is the broker's, never guest text */
 	series: { name: string; label: string; points: Series }[];
-	/** the judged window: hours [ceil(from/H), floor(to/H)); the baseline is the BASELINE_DAYS before `from` */
+	/** the judged window: hours [ceil(from/H), floor(to/H)); runs are followed from LOOKBACK_HOURS before it, and the baseline
+	 *  is the BASELINE_DAYS before that */
 	from: number; to: number;
 	/** hour of day of an epoch ms; default local time (the broker's TZ), so "same hour" follows the owner's day */
 	hourOf?: (at: number) => number;
@@ -59,16 +65,17 @@ function median(xs: number[]): number {
 /** The strongest run of one series in the window, or null; `scored` says whether any hour had a usable baseline. */
 function scan(name: string, label: string, points: Series, hStart: number, hEnd: number, hourOf: (at: number) => number): { best: Unusual | null; scored: boolean } {
 	const floor = scaleFloor(name);
-	const baseFrom = hStart * H - BASELINE_DAYS * DAY;
-	// Same-hour baselines: hour of day -> values in the 30 days before the window (the judged hours are never in it).
+	const hScan = hStart - LOOKBACK_HOURS;
+	const baseFrom = hScan * H - BASELINE_DAYS * DAY;
+	// Same-hour baselines: hour of day -> values in the 30 days before the lookback (the followed hours are never in it).
 	const byHour = new Map<number, number[]>();
 	const judged = new Map<number, number>(); // hour index -> value
 	for (const p of points) {
 		if (!p || !Number.isFinite(p.at) || !Number.isFinite(p.value)) continue;
-		if (p.at >= baseFrom && p.at < hStart * H) {
+		if (p.at >= baseFrom && p.at < hScan * H) {
 			const k = hourOf(p.at), a = byHour.get(k) ?? [];
 			a.push(p.value); byHour.set(k, a);
-		} else if (p.at >= hStart * H && p.at < hEnd * H) judged.set(Math.floor(p.at / H), p.value);
+		} else if (p.at >= hScan * H && p.at < hEnd * H) judged.set(Math.floor(p.at / H), p.value);
 	}
 	const stats = new Map<number, { med: number; scale: number }>();
 	for (const [k, vs] of byHour) {
@@ -79,14 +86,15 @@ function scan(name: string, label: string, points: Series, hStart: number, hEnd:
 	let scored = false, best: Unusual | null = null;
 	let cur: { start: number; last: number; dir: 1 | -1; peak: number } | null = null;
 	const close = () => {
-		if (cur && cur.last - cur.start + 1 >= RUN_MIN && (!best || Math.abs(cur.peak) > Math.abs(best.z)))
+		// Listed only when long enough AND reaching into the window (a run wholly in the lookback was the earlier digest's).
+		if (cur && cur.last - cur.start + 1 >= RUN_MIN && cur.last >= hStart && (!best || Math.abs(cur.peak) > Math.abs(best.z)))
 			best = { series: name, label, z: Math.round(cur.peak * 10) / 10, since: cur.start * H, direction: cur.dir > 0 ? "up" : "down", hours: cur.last - cur.start + 1 };
 		cur = null;
 	};
-	for (let h = hStart; h < hEnd; h++) {
+	for (let h = hScan; h < hEnd; h++) {
 		const v = judged.get(h), st = stats.get(hourOf(h * H));
 		if (v === undefined || !st) { close(); continue; }
-		scored = true;
+		if (h >= hStart) scored = true;
 		const z = (v - st.med) / st.scale; // scale >= floor > 0: never a division by zero
 		const dir: 1 | -1 = z > 0 ? 1 : -1;
 		if (Math.abs(z) < Z_MIN) { close(); continue; }
@@ -99,12 +107,14 @@ function scan(name: string, label: string, points: Series, hStart: number, hEnd:
 
 /**
  * The top TOP departures from normal in the window, strongest first. `scored` counts the series that had a usable
- * baseline for at least one judged hour: 0 means "not enough history", not "nothing unusual".
+ * baseline for at least one judged hour: 0 means "not enough history", not "nothing unusual". `hours` is the number of
+ * complete hours judged.
  */
-export function unusual(input: UnusualInput): { list: Unusual[]; scored: number } {
+export function unusual(input: UnusualInput): { list: Unusual[]; scored: number; hours: number } {
 	const hourOf = input.hourOf ?? ((at: number) => new Date(at).getHours());
 	const hStart = Math.ceil(input.from / H), hEnd = Math.floor(input.to / H);
-	if (!(hEnd > hStart)) return { list: [], scored: 0 };
+	// hours = complete hours judged; 0 (a "since" window under an hour) is its own reason, not "not enough history".
+	if (!(hEnd > hStart)) return { list: [], scored: 0, hours: 0 };
 	const found: Unusual[] = [];
 	let scored = 0;
 	for (const s of input.series ?? []) {
@@ -114,5 +124,5 @@ export function unusual(input: UnusualInput): { list: Unusual[]; scored: number 
 	}
 	// Ties: the later start first (the fresher departure is the one to read about).
 	found.sort((a, b) => Math.abs(b.z) - Math.abs(a.z) || b.since - a.since);
-	return { list: found.slice(0, TOP), scored };
+	return { list: found.slice(0, TOP), scored, hours: hEnd - hStart };
 }

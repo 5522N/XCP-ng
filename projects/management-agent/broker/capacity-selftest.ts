@@ -279,6 +279,21 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 		usual.list.length === 0 && night.list.length === 1 && night.list[0].since === E + 2 * H, j({ usual, night }));
 	const twice = run("hw.inlet", (h) => (h === 2 || h === 3 ? 48 : h >= 10 && h <= 12 ? 52 : 40));
 	check("unusual: one entry per series, its strongest run", twice.list.length === 1 && twice.list[0].z === 6 && twice.list[0].since === E + 10 * H, j(twice));
+	// Across the window start: a departure in the last hour before the window and the first hour of it is one 2-hour run
+	// (yesterday's digest saw one hour, today's sees one); since names its real start. A run wholly before the window is not
+	// listed (the earlier digest had it). Points before E come from the baseline function at day 1, so override them here.
+	const across = (pre: number[], cur: (h: number) => number) => {
+		const pts = hourly(noisy, cur).map((p) => ({ at: p.at, value: pre.includes(p.at) ? 48 : p.value }));
+		return unusual({ series: [{ name: "hw.inlet", label: "x", points: pts }], from: E, to: E + 24 * H, hourOf: utcHour });
+	};
+	const edge = across([E - H], (h) => (h === 0 ? 48 : 40));
+	const before = across([E - 3 * H, E - 2 * H], () => 40);
+	const longRun = across([E - 5 * H, E - 4 * H, E - 3 * H, E - 2 * H, E - H], (h) => (h === 0 ? 48 : 40));
+	check("unusual: a 2-hour departure across the window start is listed with its real start; a run wholly before the window is not",
+		edge.list.length === 1 && edge.list[0].since === E - H && edge.list[0].hours === 2 && before.list.length === 0
+		&& longRun.list.length === 1 && longRun.list[0].since === E - 5 * H && longRun.list[0].hours === 6, j({ edge, before, longRun }));
+	const noHour = unusual({ series: [{ name: "hw.inlet", label: "x", points: hourly(noisy, () => 48) }], from: E + 10 * 60e3, to: E + 50 * 60e3, hourOf: utcHour });
+	check("unusual: a window with no complete hour judges nothing and says so (hours 0)", noHour.list.length === 0 && noHour.hours === 0, j(noHour));
 	const many = unusual({ from: E, to: E + 24 * H, hourOf: utcHour, series: [4, 8, 5, 7, 6].map((k, i) => ({ name: `hw.s${i}`, label: `s${i}`, points: hourly(noisy, (h) => (h >= 10 && h <= 12 ? 40 + 2 * k : 40)) })) });
 	check("unusual: the top 3 by |z|, strongest first", j(many.list.map((u) => u.z)) === j([8, 7, 6]) && many.scored === 5, j(many.list));
 	check("unusual: scale floors are positive for every series kind (temperature, CPU, memory, bytes per second)",

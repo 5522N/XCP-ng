@@ -2668,8 +2668,20 @@ async function selftest(): Promise<number> {
 		const SRU = "e0000000-0000-4000-8000-00000000000e", VU = "a0000000-0000-4000-8000-00000000000a";
 		const tn = Date.now();
 		cs.add([{ series: "hw.inlet", at: tn - 60e3, value: 21.5 }, { series: `vm.${VU}.cpu`, at: tn - 60e3, value: 50 }]);
+		// Task 6a: 31 days of hourly history so one VM entry (labelled by its XO name) and one hardware entry reach the answer,
+		// and 7 days of SR use rising 1 GiB a day so runway gets a date. A halted VM (VH) and hw.cpu2 carry the departures, so
+		// the figures checked above are untouched. Injected 2-4 hours before the current hour: still inside the window even
+		// if the clock passes the hour before the request.
+		const VH = "c0000000-0000-4000-8000-00000000000c", HR = 3600e3, hN = Math.floor(tn / HR);
+		const hist: { series: string; at: number; value: number }[] = [];
+		for (let h = hN - 32 * 24; h < hN; h++) {
+			const n = [-2, 0, 2][Math.floor((h - (hN - 32 * 24)) / 24) % 3], hot = h >= hN - 4 && h <= hN - 2;
+			hist.push({ series: "hw.cpu2", at: h * HR + 60e3, value: hot ? 48 : 40 + n }, { series: `vm.${VH}.mem_used_mib`, at: h * HR + 60e3, value: hot ? 4096 : 2048 + 64 * n });
+		}
+		for (let h = hN - 7 * 24; h < hN; h++) hist.push({ series: `sr.${SRU}.used`, at: h * HR, value: (40 - (hN - h) / 24) * 2 ** 30 });
+		cs.add(hist); cs.rollup();
 		metricsStore = cs; capacityCache.clear();
-		capacitySources = { vms: async () => [{ uuid: VU, power_state: "Running", tags: [], vcpus: 4, memory_gib: 8 }], host: async () => ({ cpu: { threads: 8 }, memory_gib: { total: 64, used: 20 } }),
+		capacitySources = { vms: async () => [{ uuid: VU, name: "guest-a", power_state: "Running", tags: [], vcpus: 4, memory_gib: 8 }, { uuid: VH, name: "guest-h", power_state: "Halted", tags: [], vcpus: 2, memory_gib: 4 }], host: async () => ({ cpu: { threads: 8 }, memory_gib: { total: 64, used: 20 } }),
 			srs: async () => [{ name: "sr-local", uuid: SRU, size_bytes: 100 * 2 ** 30, physical_used_bytes: 40 * 2 ** 30, allocated_bytes: 60 * 2 ** 30 }] };
 		let full: { status: number; text: string };
 		try { full = await get("/v1/capacity"); } finally { metricsStore = null; capacitySources = wantSources; capacityCache.clear(); cs.close(); }
@@ -2678,8 +2690,11 @@ async function selftest(): Promise<number> {
 			full.status === 200 && fj?.version === 1 && fj.storage?.[0]?.uuid === SRU && fj.storage[0].used_pct === 40 && fj.vcpu?.cpu_p95 === 25 && fj.temperature?.inlet?.mean === 21.5,
 			`${full.status} ${full.text.slice(0, 200)}`);
 		// Task 6a: the unusual list and the runway block come through the server's scrubbing intact (uuid, date shape, reasons).
-		check("capacity route: unusual and runway through the real server (an empty list with one sample; SR uuid, VM slots and the thermal reason intact)",
-			Array.isArray(fj?.unusual) && fj.unusual.length === 0 && fj.runway?.storage?.[0]?.uuid === SRU && fj.runway.vm_slots?.n === 5 && fj.runway.vm_slots.bound === "ram"
+		const uz = fj?.unusual ?? [];
+		check("capacity route: unusual and runway through the real server (labelled entries, z, since, the SR's full_on date, VM slots and the thermal reason intact)",
+			uz.length === 2 && uz.some((x: any) => x.series === `vm.${VH}.mem_used_mib` && x.label === "guest-h memory" && x.z === 16 && x.direction === "up" && x.since === (hN - 4) * HR)
+			&& uz.some((x: any) => x.series === "hw.cpu2" && x.label === "CPU 2 temperature" && x.z === 4)
+			&& fj.runway?.storage?.[0]?.uuid === SRU && /^\d{4}-\d{2}-\d{2}$/.test(fj.runway.storage[0].full_on ?? "") && fj.runway.vm_slots?.n === 5 && fj.runway.vm_slots.bound === "ram"
 			&& fj.runway.thermal_margin?.margin_c === null && typeof fj.runway.thermal_margin.why === "string",
 			`${JSON.stringify(fj?.runway)} ${JSON.stringify(fj?.unusual)}`);
 		const W = "from=2026-12-11T09:00:00Z&to=2026-12-12T09:00:00Z";
