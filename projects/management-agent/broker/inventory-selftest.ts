@@ -9,7 +9,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	activityFrom, createInventory, entryFromRead, INV_APT, INV_DNF, INV_PACMAN, INV_WINDOWS, monthlyFor, namesVm, parseAptList, parseDnfList, parseLinux,
+	activityFrom, createInventory, entryFromRead, INV_APT, INV_DNF, INV_PACMAN, INV_WINDOWS, monthlyFor, namesVm, parseAptList, parseArcStatus, parseDnfList, parseLinux,
 	parseWindows, patchingVms, policyOf, resolveWatched, sections, skipWhy, storeRead, summaryOf, viewOf, watchedUnitsFor, windowsSshArgs,
 	type InvVmInfo, type MonthlyHelpers, type RunResult,
 } from "./inventory.ts";
@@ -181,6 +181,27 @@ export async function inventorySelftest(check: Check, h: MonthlyHelpers, remedia
 		check("inventory: the Windows login is Administrator with the vmh000 known-hosts file and PowerShell on stdin (as patch-windows.sh)",
 			w.includes("Administrator@192.0.2.30") && w.some((a) => a.endsWith("known_hosts_vmh000")) && w.at(-1) === "powershell -NoProfile -NonInteractive -Command -" && w.includes("BatchMode=yes"));
 		check("inventory: each PowerShell statement is on one line (standard input runs line by line)", INV_WINDOWS.split("\n").filter(Boolean).every((l) => (l.match(/\{/g) ?? []).length === (l.match(/\}/g) ?? []).length));
+	}
+	// --- Azure Arc agent status (constrained word only).
+	{
+		const L = (w: string) => `Agent Status                            : ${w}`;
+		check("inventory: arc Connected / Disconnected / Expired parse from the Agent Status line",
+			parseArcStatus(L("Connected")) === "Connected" && parseArcStatus(`${L("Disconnected")}\r\n`) === "Disconnected" && parseArcStatus(`\n${L("Expired")}\n`) === "Expired");
+		check("inventory: no agent is absent", parseArcStatus("absent\n") === "absent" && parseLinux(`${DNF}== arc\nabsent\n`, undefined, NOW).arc === "absent");
+		const evil = [L("Connected; rm -rf /"), L("connected"), `x ${L("Connected")}`, L("Connected") + " ".repeat(300) + "x", "Agent Status : <b>Connected</b>", "", "ERR boom", "== arc"];
+		const got = evil.map((x) => parseArcStatus(x));
+		check("inventory: an unexpected word or a long line is unknown, never echoed", got.every((g) => g === "unknown") && parseArcStatus(undefined as any) === "unknown"
+			&& JSON.stringify(parseLinux(`${DNF}== arc\n${evil[0]}\n`, undefined, NOW)).indexOf("rm -rf") < 0, got.join());
+		check("inventory: a Linux read with no arc section is unknown, and the section reads through parseLinux", parseLinux(DNF, undefined, NOW).arc === "unknown" && parseLinux(`${DNF}== arc\n${L("Expired")}\n`, undefined, NOW).arc === "Expired");
+		check("inventory: the Linux script reads the agent status (bounded to one line)", /echo "== arc"; if command -v azcmagent/.test(INV_DNF) && /grep -m1 'Agent Status' \| cut -c1-200/.test(INV_APT) && /== arc/.test(INV_PACMAN));
+		check("inventory: the Windows script reads the agent status", /^"== arc"; try \{.*azcmagent.*Select-String 'Agent Status'.*'absent'.*\}$/m.test(INV_WINDOWS));
+		const wa = parseWindows(WIN.replace("== disks", `== arc\n${L("Connected")}\n== disks`), undefined, NOW);
+		check("inventory: a Windows read parses the arc section; without it, unknown", wa.arc === "Connected" && parseWindows(WIN, undefined, NOW).arc === "unknown");
+		const ok = entryFromRead(vmInfo("web-01"), "auto", "2026-12-01T12:00:00Z", { code: 0, out: `${DNF}== arc\n${L("Disconnected")}\n== end\n`, err: "" }, undefined, NOW).entry;
+		const old: any = { ...ok }; delete old.arc;
+		check("inventory: the entry carries arc; an entry stored before this change (no arc) still loads as unknown",
+			ok.arc === "Disconnected" && viewOf({ entry: old }, {}, NOW, { month: null, result: null, detail: null }, undefined).arc === "unknown"
+			&& viewOf({ entry: ok }, {}, NOW, { month: null, result: null, detail: null }, undefined).arc === "Disconnected");
 	}
 	// --- Sections and the dnf list.
 	{
