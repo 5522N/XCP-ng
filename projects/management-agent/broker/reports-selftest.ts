@@ -57,7 +57,7 @@ export async function reportsSelftest(check: Check) {
 			{ ...open, kind: "urgent" }, { ...open, firstDuty: "Hardware!" }, { ...open, firstDuty: undefined }, { ...open, scope: [] },
 			{ ...open, scope: "everything" }, { ...open, scope: [42] }, { ...open, observe: "yes" },
 			{ ...close, minutes: -1 }, { ...close, minutes: 1.5 }, { ...close, alerts: "20" }, { ...close, guestsDown: [{ vm: "lab-a", minutes: "x" }] },
-			{ ...close, guestsDown: "lab-a" }, { ...close, cause: 7 }, null, "text", [],
+			{ ...close, guestsDown: "lab-a" }, { ...close, cause: 7 }, { ...close, kind: undefined }, { ...close, scope: undefined }, { ...close, scope: [] }, null, "text", [],
 		];
 		const got = await Promise.all(bad.map((b) => statusOf(() => reportLogLine(b, VMS))));
 		return [got.every((s) => s === "400"), JSON.stringify(got)];
@@ -82,6 +82,13 @@ export async function reportsSelftest(check: Check) {
 		const e = fake(); const rl = createReportsLog(e.d);
 		const [a, b] = await Promise.all([rl.log(open), rl.log(open)]);
 		return [e.appended.length === 1 && [a.written, b.written].filter(Boolean).length === 1, JSON.stringify({ a, b, n: e.appended.length })];
+	});
+	await safe(check, "reports LOG route: a call that arrives while the same append is failing gets 502 too (never 'already')", async () => {
+		const e = fake(); const rl = createReportsLog(e.d);
+		e.fail = true;
+		const [a, b] = await Promise.all([statusOf(() => rl.log(open)), statusOf(() => rl.log(open))]);
+		e.fail = false; const r = await rl.log(open);
+		return [a === "502" && b === "502" && r.written === true && e.appended.length === 1, JSON.stringify({ a, b, r })];
 	});
 	await safe(check, "reports LOG route: a failed append answers 502 and the agent's retry writes it", async () => {
 		const e = fake(); const rl = createReportsLog(e.d);

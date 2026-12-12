@@ -75,9 +75,9 @@ export function reportLogLine(body: unknown, vmNames: readonly string[] | null, 
 		const duty = typeof b.firstDuty === "string" && REPORT_DUTY.test(b.firstDuty) ? b.firstDuty : bad("firstDuty must match [a-z-]{2,20}");
 		return { id, shape, line: `incident ${id} opened: ${kind}, ${scope}, first alert ${duty}${suffix}` };
 	}
-	// close
-	if (b.kind !== undefined && !(typeof b.kind === "string" && KINDS.has(b.kind))) bad("kind must be serious, standard or maintenance");
-	if (b.scope !== undefined && b.scope !== "host" && !(Array.isArray(b.scope) && b.scope.length <= MAX_SCOPE_IN && b.scope.every((v) => typeof v === "string"))) bad("scope must be \"host\" or a list of VM names");
+	// close: kind and scope are required as for open (the brief's body), though the close line does not print them.
+	if (!(typeof b.kind === "string" && KINDS.has(b.kind))) bad("kind must be serious, standard or maintenance");
+	if (b.scope !== "host" && !(Array.isArray(b.scope) && b.scope.length >= 1 && b.scope.length <= MAX_SCOPE_IN && b.scope.every((v) => typeof v === "string" && v.length <= 200))) bad(`scope must be "host" or a list of 1-${MAX_SCOPE_IN} VM names`);
 	const minutes = isCount(b.minutes) ? b.minutes : bad("minutes must be a whole number from 0");
 	const alerts = isCount(b.alerts) ? b.alerts : bad("alerts must be a whole number from 0");
 	const gd = b.guestsDown ?? [];
@@ -124,23 +124,35 @@ export type ReportsLogDeps = {
  *  midnight could log its close twice only if the broker restarted in between, which is accepted). */
 export function createReportsLog(d: ReportsLogDeps) {
 	const done = new Set<string>();
+	// The append in flight per (id, shape): a second call that arrives meanwhile waits for it and answers "already" only
+	// once it has really been written (so a caller is never told "written" for an entry whose append then failed).
+	const inflight = new Map<string, Promise<boolean>>();
 	return {
 		log: async (body: unknown): Promise<{ written: boolean; already?: true }> => {
 			// Validate the shape first (with no VM list: the names are filled in below), so a bad body never reserves anything.
 			const pre = reportLogLine(body, null);
 			const key = `${pre.id}:${pre.shape}`;
+			const pending = inflight.get(key);
+			if (pending) {
+				if (await pending) return { written: false, already: true };
+				throw new ReportsError(502, "the LOG.md entry could not be written");
+			}
 			if (done.has(key)) return { written: false, already: true };
 			let text: string | null = null;
 			try { text = d.readLog(); } catch { text = null; }
 			if (text !== null && loggedInDay(text, d.day(), pre.id, pre.shape)) { done.add(key); return { written: false, already: true }; }
 			done.add(key);
+			let settle!: (ok: boolean) => void;
+			inflight.set(key, new Promise<boolean>((r) => { settle = r; }));
 			try {
 				let names: readonly string[] | null;
 				try { const v = await d.vms(); names = Array.isArray(v) ? v.filter((x) => typeof x === "string") : null; } catch { names = null; }
 				const { line } = reportLogLine(body, names, d.cut);
 				if (!(await d.append(`${REPORT_LOG_PREFIX}${line}`))) throw new ReportsError(502, "the LOG.md entry could not be written");
+				settle(true);
 				return { written: true };
-			} catch (e) { done.delete(key); throw e; }
+			} catch (e) { done.delete(key); settle(false); throw e; }
+			finally { inflight.delete(key); }
 		},
 	};
 }

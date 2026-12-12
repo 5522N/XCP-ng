@@ -59,7 +59,7 @@ import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
 import { reportsSelftest } from "./reports-selftest.ts";
-import { createReportsGate, createReportsLog, notifyTitleKind, REPORT_PUSH_BODY, ReportsError } from "./reports-log.ts";
+import { createReportsGate, createReportsLog, notifyTitleKind, REPORT_PUSH_BODY, reportLogLine, ReportsError } from "./reports-log.ts";
 import { connect, isIP } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
 import { dropGuardLines, JOURNAL_SWEEP, JOURNAL_SWEEP_GW, logsweepSelftest, parseJournal, printable, SWEEP_READ_BYTES, sweepWire, WIN_SWEEP } from "./logsweep.ts";
@@ -1984,14 +1984,16 @@ function hardwareDeps() {
 // touches LOG.md or the state folder (the route reads LOG.md only when called).
 // ---------------------------------------------------------------------------------------------------
 const reportsGate = createReportsGate();
+/** The cause cut for report LOG lines: cut first, then scrub known secret and site values (F05); the builder trims to 160
+ *  again afterwards (a scrub can lengthen the text). */
+const reportsCut = (s: string, n: number) => scrubCut(s, n, "head");
 const reportsLog = createReportsLog({
 	// The cached VM list, as the other routes read it (10 s); a failed read makes every name "a VM".
 	vms: async () => ((await vms()) as any[]).map((v) => v?.name).filter((n): n is string => typeof n === "string"),
 	append: (text: string) => logmd(text),
 	readLog: () => { try { return readFileSync(join(PROJECT, "LOG.md"), "utf8"); } catch { return null; } },
 	day: () => logmdEntry("").day,
-	// Cut first, then scrub known secret and site values (F05); the builder trims to 160 again afterwards.
-	cut: (s: string, n: number) => scrubCut(s, n, "head"),
+	cut: (s: string, n: number) => reportsCut(s, n),
 });
 /** Run a reports call; a ReportsError becomes the broker's VerbError with the same status (400, 502). */
 async function reportsErr<T>(fn: () => T | Promise<T>): Promise<T> {
@@ -3609,6 +3611,10 @@ async function selftest(): Promise<number> {
 			check("2.3 routes: POST /v1/reports/log and /v1/reports/alive exist; nothing else under /v1/reports/ does",
 				has("/v1/reports/log") && has("/v1/reports/alive") && !has("/v1/reports/logx") && !has("/v1/reports/") && !has("/v1/reports/alive/x"));
 			await reportsSelftest(check);
+			// The real cut (scrubCut) on a 500-character cause: still one line of at most 160 characters.
+			const long = reportLogLine({ id: "r-cut0001", shape: "close", kind: "standard", scope: "host", minutes: 1, alerts: 1, cause: "y".repeat(250) + "\t" + "z".repeat(249), observe: false }, [], reportsCut).line;
+			const cause = long.split("cause (probably): ")[1] ?? "";
+			check("2.3 LOG: with the broker's scrubbing cut a 500-character cause is still cut to 160 printable characters", cause.length === 160 && !/[\u0000-\u001f]/.test(long), `${cause.length}`);
 		}
 		await guardSelftest(check);
 		// Phase 12: the hardware monitor's parsers and rules (hw-rules.ts) on fixtures.
