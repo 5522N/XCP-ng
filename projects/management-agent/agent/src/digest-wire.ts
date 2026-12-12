@@ -9,7 +9,8 @@
 //   - runs the schedule: a daily digest for the 24 h to 09:00 local and, on Mondays, a weekly one for the 7 days to 09:00
 //     local; `tick()` (main.ts calls it every minute) builds whichever of the two LATEST due digests has no file yet, so a
 //     restart, a missed minute or days of downtime all come down to one rule, and only the latest missed digest of each kind
-//     is built (spec "Left to the builder": build only the latest);
+//     is built (spec "Left to the builder": build only the latest); while a kind has no stored digest yet, a window that
+//     ended before the agent started is not built (final review Important 1: no quiet period claimed from missing records);
 //   - asks the model for the summary (scheduled digests only, 60 s limit, every line through checkSummary) and stores the
 //     digest whatever the model does;
 //   - keeps the store: /data/digests/daily/YYYY-MM-DD.json (90 kept) and /data/digests/weekly/YYYY-Www.json (104 kept),
@@ -65,6 +66,9 @@ export type DigestDeps = {
 	/** Task 6b, ambition 5: the owner's open and done decisions. createDigests supplies it from decisions.json; a direct
 	 *  readSources caller without it gets the section's "could not read" line. */
 	decisions?(): Maybe<Decision[]>;
+	/** When the agent process started (epoch ms); default deps.now() when createDigests is called (main.ts calls it once at
+	 *  start). The first-run rule (final review Important 1) compares due windows with it. */
+	startedAt?: number;
 };
 
 /** The model summary's time limit (spec: "If the model is unavailable or slow (limit 60 s), the digest is complete without"). */
@@ -197,6 +201,15 @@ const PATCH_DONE_RE = /^=== (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) done
 /** VM names as the broker writes them (incidents.ts / reports.ts VM_RE); anything else is not copied. */
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const name = (x: unknown): string | undefined => (str(x) && NAME_RE.test(x) ? x : undefined);
+/** An XO VM uuid (the broker's records are keyed by it). */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/**
+ * The label of a VM row in the availability, Arc gap and trend figures (final review minor 3): its name when the name
+ * passes NAME_RE, else its uuid (as the broker labels a VM that is gone), else the fixed words "an unnamed VM". A VM whose
+ * XO name fails NAME_RE (a space, a non-ASCII letter: "Media server") is thus still counted, never silently taken for "up".
+ * The name itself is never copied when it fails: NAME_RE stays the text-safety boundary, and a uuid holds no free text.
+ */
+const vmLabel = (n: unknown, uuid: unknown): string => name(n) ?? (str(uuid) && UUID_RE.test(uuid) ? uuid.toLowerCase() : "an unnamed VM");
 
 /**
  * Read every source for the window [from, to) and map it into DigestSources. The broker reads run in parallel; each
@@ -298,7 +311,7 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 			if (!Array.isArray(list.vms) || !Array.isArray(outs.outages)) throw new Malformed("the answer was malformed");
 			const span = Math.max(1, to - from);
 			const rows = new Map<string, { vm: string; down: number; outages: { class: string; minutes: number }[] }>();
-			for (const v of list.vms) { const n = name(v?.name); if (isObj(v) && str(v.uuid) && n) rows.set(v.uuid, { vm: n, down: 0, outages: [] }); }
+			for (const v of list.vms) { if (isObj(v) && str(v.uuid)) rows.set(v.uuid, { vm: vmLabel(v.name, v.uuid), down: 0, outages: [] }); }
 			for (const o of outs.outages) {
 				if (!isObj(o) || !str(o.uuid) || typeof o.start !== "number") continue;
 				const s = Math.max(o.start, from), e = Math.min(typeof o.end === "number" ? o.end : to, to);
@@ -307,7 +320,7 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 				const cls = [o.mark?.cls, o.cause?.cls].find((c) => c === "planned" || c === "unplanned" || c === "unexplained");
 				if (!cls) continue;
 				let r = rows.get(o.uuid);
-				if (!r) { const n = name(o.name); if (!n) continue; r = { vm: n, down: 0, outages: [] }; rows.set(o.uuid, r); } // a VM gone from the list since
+				if (!r) { r = { vm: vmLabel(o.name, o.uuid), down: 0, outages: [] }; rows.set(o.uuid, r); } // a VM gone from the list since
 				r.down += e - s;
 				r.outages.push({ class: cls, minutes: Math.round((e - s) / MIN) });
 			}
@@ -318,8 +331,8 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 			if (!Array.isArray(b.rows)) throw new Malformed("the answer was malformed");
 			const gaps: { vm: string; minutes: number }[] = [];
 			for (const r of b.rows) {
-				const n = name(r?.vm);
-				if (!isObj(r) || !n) continue;
+				if (!isObj(r)) continue;
+				const n = vmLabel(r.vm, r.uuid);
 				// Clipped to the window: a gap still open has no `to` (it runs to now, so to the window's end here).
 				const s = Math.max(Date.parse(r.from), from), e = Math.min(isoOk(r.to) ? Date.parse(r.to) : to, to);
 				const minutes = Number.isFinite(s) && Number.isFinite(e) ? Math.max(0, Math.round((e - s) / MIN)) : (typeof r.minutes === "number" ? r.minutes : NaN);
@@ -401,7 +414,7 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		if (!Array.isArray(b.outages)) throw new Malformed("the answer was malformed");
 		const outages: TrendsSource["outages"] = [];
 		for (const o of b.outages) {
-			const vm = name(o?.name);
+			const vm = isObj(o) ? vmLabel(o.name, o.uuid) : undefined;
 			// The owner's re-class (mark) wins over the recorded cause's class, as for the window's availability above.
 			const cls = [o?.mark?.cls, o?.cause?.cls].find((c) => c === "planned" || c === "unplanned" || c === "unexplained");
 			if (isObj(o) && vm && cls && typeof o.start === "number") outages.push({ vm, class: cls, start: o.start, end: typeof o.end === "number" ? o.end : null });
@@ -576,6 +589,19 @@ export function createDigests(deps: DigestDeps) {
 	/** In-flight guard: a build takes up to the model's limit, and its file appears only at the end, so a tick that started
 	 *  meanwhile must not start the same build again. */
 	let busy = false;
+	/**
+	 * First-run honesty (final review Important 1): while a kind has NO stored digest yet, a due digest whose window ended
+	 * before this process started is not built. The records the digest reads (incident reports, availability, Arc reads)
+	 * may not have existed for that window, and a quiet period must never be claimed from missing data. So the first
+	 * daily is the next 09:00 after the start and the first weekly the next Monday 09:00. Once a kind has a stored file
+	 * (any file with a digest id, even an unreadable one), catch-up after agent downtime works as before: only the latest
+	 * missed digest is built. Limit: "ended after the start" is not "watched in full" (the first window still begins
+	 * before the start); it keeps the first digests to windows that end while the agent (and the broker records it reads)
+	 * were running. A non-finite start is taken again at the first tick with a finite clock, so the rule never fails open.
+	 */
+	let startedAt = deps.startedAt ?? deps.now();
+	/** Kinds whose first-run skip was logged by this process (one line per kind, not one a minute). */
+	const skipLogged = new Set<StoredKind>();
 	/** Ambition 5: decisions.json beside the digests in the agent volume; deps.decisions (tests) wins. Off: nothing is read or
 	 *  written (every call says "digest off"). */
 	const store = decisionsStore(join(deps.dir, "decisions.json"), deps.now);
@@ -649,8 +675,13 @@ export function createDigests(deps: DigestDeps) {
 		try {
 			const now = deps.now();
 			if (!Number.isFinite(now)) return;
+			if (!Number.isFinite(startedAt)) startedAt = now;
 			for (const [k, due] of [["daily", dueDaily(now, deps.tz)], ["weekly", dueWeekly(now, deps.tz)]] as const) {
 				if (!Number.isFinite(due.to) || existsSync(join(folder(k), `${due.id}.json`))) continue;
+				if (due.to < startedAt && ids(k).length === 0) {
+					if (!skipLogged.has(k)) { skipLogged.add(k); deps.log(`digest: first ${k} waits for a window that ends after the agent started (${due.id} ended before it)`); }
+					continue;
+				}
 				try { await build(k, due); }
 				catch (e: any) { deps.log(`digest: ${k} ${due.id} not built (${String(e?.code ?? e?.message ?? e).replace(/[^\x20-\x7e]/g, "?").slice(0, 80)}); the next tick tries again`); }
 			}

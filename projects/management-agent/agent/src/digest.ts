@@ -271,12 +271,14 @@ function guestsOf(src: DigestSources): { section: Section; unplanned: number | n
 			rows.push(`${clean(v.vm, 63)}: ${isNum(v.up_pct) ? `${fmt(v.up_pct)} % up` : "uptime unknown"}${[...byClass].map(([c, m]) => `; ${c} ${fmt(m)} min`).join("")}`);
 		}
 		lines.push(...capLines(rows, "guests"));
-		if (!rows.length) allUp = vms.length ? `All ${plural(vms.length, "guest")} up for the whole period` : "No guest availability recorded";
+		// Final review Important 1 (b): say what was RECORDED, never "up for the whole period": the outage records say nothing of
+		// time nobody watched (before the availability store began, or while the broker was down).
+		if (!rows.length) allUp = vms.length ? `No outages recorded for ${plural(vms.length, "guest")}` : "No guest availability recorded";
 	}
 	if (gb) lines.push(unreadableLine("Arc gaps", gb));
 	else {
 		const gaps = (src.arcGaps as { gaps: { vm: string; minutes: number }[] }).gaps.filter(isObj);
-		if (!gaps.length) { if (allUp) { lines.push(`${allUp}, no Arc gaps.`); allUp = ""; } }
+		if (!gaps.length) { if (allUp) { lines.push(`${allUp}, no Arc gaps recorded.`); allUp = ""; } }
 		else lines.push(...capLines(gaps.map((g) => `Arc gap: ${clean(g.vm, 63)}, ${isNum(g.minutes) ? fmt(g.minutes) : "?"} min`), "Arc gaps"));
 	}
 	if (allUp) lines.unshift(`${allUp}.`);

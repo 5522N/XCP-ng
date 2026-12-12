@@ -461,7 +461,7 @@ const dgSections = (kind) => [
 	{ key: "changes", label: "Changes", lines: [{ text: "Plan p-abcdefghij vm_clean_reboot lab-a succeeded (owner)." }, { text: "Autopilot: start web-02." }], note: "plans before 11 Dec 10:00 not kept" },
 	{ key: "waiting", label: "Waiting for you", lines: [{ text: "Plan p-mock000001 (vm_snapshot) waits for your Touch ID", ...dgMark(kind, "new") }, { text: "Duties not ok now: backups", ...dgMark(kind, "open") },
 		...(kind === "since" ? [] : [{ text: "Plan p-mock000000 (vm_start) waits for your Touch ID", mark: "resolved" }])] },
-	{ key: "guests", label: "Guests", lines: [{ text: "web-02: 99.2 % up; one unplanned outage, 11 minutes." }, { text: "All other 6 guests up for the whole period." }] },
+	{ key: "guests", label: "Guests", lines: [{ text: "web-02: 99.2 % up; one unplanned outage, 11 minutes." }, { text: "No outages recorded for the other 6 guests." }] },
 	{ key: "backups", label: "Backups", lines: [{ text: "Backup job nightly-vms failed at 02:14.", ...dgMark(kind, "open") }, { text: "Backup job meta-copy: no recent result.", ...dgMark(kind, "new") }, { text: "1 other job fine." }] },
 	{ key: "capacity", label: "Capacity", lines: [{ text: "Temperature, mean and highest: inlet 21.4 and 23.0 C; CPU 1 41.2 and 55.0 C." }, { text: "RAM: 96 of 128 GiB configured, 88.5 GiB in use, 39.5 GiB headroom." }, { text: "Power: no meter: iLO reports 0 W." }] },
 	{ key: "coming_up", label: "Coming up", lines: [{ text: "Next monthly patch: Wed 16 Dec." }, { text: "Sandbox sbx-alpha-02 expires 14 Dec 18:00." }] },

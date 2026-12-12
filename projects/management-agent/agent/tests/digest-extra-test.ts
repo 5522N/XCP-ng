@@ -240,6 +240,14 @@ function sources(o: Partial<DigestSources> = {}): DigestSources {
 	check("markers: runway figures are never resolved (restated each time)", !rl.some((l) => l?.mark === "resolved"), j(rl));
 	check("markers: runway lines carry no marker (Ruling N), the 'No room' finding included", rl.some((l) => /^No room for another VM/.test(lineText(l))) && !rl.some((l) => l && typeof l === "object" && "mark" in l), j(rl));
 	check("markers: 'No room for another VM' is not a filler line", !isFiller("No room for another VM of the median size."));
+	// Final review Important 1 (b): the reworded guests line is a filler (no marker, never carried forward as resolved).
+	check("markers: 'No outages recorded for N guests' (and 1 guest) is a filler line; the old wording is not written any more",
+		isFiller("No outages recorded for 3 guests, no Arc gaps recorded.") && isFiller("No outages recorded for 1 guest.") && !isFiller("No outages recorded forever"));
+	const gA = markLines(buildDigest("daily", FROM - DAY, FROM, sources({ availability: { vms: [{ vm: "vm-alpha", up_pct: 100, outages: [] }] }, arcGaps: { gaps: [] } } as any)), null);
+	const gB = markLines(buildDigest("daily", FROM, TO, sources({ availability: { vms: [{ vm: "vm-alpha", up_pct: 99, outages: [{ class: "unplanned", minutes: 9 }] }] }, arcGaps: { gaps: [] } } as any)), gA);
+	const gl = (gB.sections as any).guests.lines as any[], gal = (gA.sections as any).guests.lines as any[];
+	check("markers: the 'No outages recorded' line carries no marker and is never resolved when an outage arrives",
+		typeof gal[0] === "string" && /^No outages recorded for 1 guest/.test(gal[0]) && !gl.some((l) => l?.mark === "resolved"), j([gal, gl]));
 	// Review Important 1: an unusual line is keyed by its series and direction, so a departure whose run turns "at least" (the
 	// broker's look-back cut it) stays ONE item, open, not a new line plus a resolved one.
 	const uPrev = buildDigest("daily", FROM - DAY, FROM, sources({ capacity: CAP({ unusual: [{ series: "hw.inlet", label: "Inlet temperature", z: -3.4, since: FROM - 20 * H, direction: "down", hours: 20 }] }) } as any));

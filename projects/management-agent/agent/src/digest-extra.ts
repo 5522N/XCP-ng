@@ -77,7 +77,7 @@ export const isResolved = (l: unknown): boolean => isObj(l) && l.mark === "resol
  * another VM ...") is never taken for one.
  */
 const FILLER = new RegExp(`^(?:${[
-	"No incidents in the period\\.", "No changes in the period\\.", "Nothing waiting for you\\.", "All \\d+ guests? up for the whole period", "No guest availability recorded",
+	"No incidents in the period\\.", "No changes in the period\\.", "Nothing waiting for you\\.", "No outages recorded for \\d+ guests?[,.]", "No guest availability recorded",
 	"Backups fine: ", "\\d+ other jobs? fine\\.", "No backup jobs reported\\.", "Could not read ", "Capacity unavailable", "Temperature: no readings", "Storage(?: forecast)?: no repositories reported",
 	"Nothing due in the next ", "Nothing unusual", "Not enough history to judge", "No complete hour in the window", "Unusual departures not reported", "Runway figures not reported",
 	"Nothing handled on its own", "Nothing needed you\\.", "No decisions due in the next", "No unplanned downtime in", "and \\d+ more ",

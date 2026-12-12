@@ -381,7 +381,7 @@ try {
 		const d = { version: 1, kind: "since", from: T - DAY, to: T, built: new Date(T).toISOString(),
 			headline: { incidents_opened: 2, incidents_closed: 1, serious: null, approvals_waiting: 1, due_soon: 0 },
 			sections: { coming_up: { lines: ["Next monthly patch: Wed 16 Dec."] }, incidents: { lines: ["Incident r-abc123 <b>x</b> closed after 22 minutes."] }, changes: { lines: ["Plan p-abcdefghij vm_clean_reboot lab-a succeeded (owner)."], note: "plans before 11 Dec 10:00 not kept" },
-				waiting: { lines: ["1 approval waiting."] }, guests: { lines: ["All 3 guests up."] }, backups: { lines: ["Backups fine: 2 jobs."] }, capacity: { lines: ["RAM: 20 of 64 GiB configured."] }, unusual: { lines: [{ text: "lab-a CPU \u001b[2Jhigh", mark: "new" }] } },
+				waiting: { lines: ["1 approval waiting."] }, guests: { lines: ["No outages recorded for 3 guests."] }, backups: { lines: ["Backups fine: 2 jobs."] }, capacity: { lines: ["RAM: 20 of 64 GiB configured."] }, unusual: { lines: [{ text: "lab-a CPU \u001b[2Jhigh", mark: "new" }] } },
 			spoken: "Since you last looked: two incidents, one still open; one approval waiting; backups fine.",
 			summary: { lines: ["Two incidents, one still open.", "One approval waits."], dropped: { count: 1, reasons: ["named a number the facts do not hold"] } }, note: "clamped to the last 30 days" };
 		const { digestConsoleView } = await import("../src/digest-view.ts");

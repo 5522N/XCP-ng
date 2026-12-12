@@ -144,9 +144,11 @@ async function main() {
 			day.version === 1 && day.kind === "daily" && day.from === at("2026-12-13T09:00:00Z") && day.to === at("2026-12-14T09:00:00Z") && day.built === "2026-12-14T09:00:00.000Z"
 			&& typeof day.spoken === "string" && day.summary?.lines?.[0] === "One incident in the period.", JSON.stringify(day).slice(0, 300));
 		check("latest/list/get read the store", g.latest("daily")?.to === day.to && g.list("daily").join() === "2026-12-14" && g.get("weekly", "2026-W51")?.kind === "weekly" && g.list("weekly").join() === "2026-W51");
+		// A missed weekly is caught up once the store holds a weekly (first-run rule: an empty store waits, tested below).
 		const tue = deps(scratch(), { clock: { t: at("2026-12-15T09:00:00Z") } });
+		mkdirSync(join(tue.d.dir, "weekly"), { recursive: true }); writeFileSync(join(tue.d.dir, "weekly", "2026-W50.json"), "{}");
 		await createDigests(tue.d).tick();
-		check("a Tuesday's first tick also builds the latest weekly (missed), then only dailies", files(tue.d.dir, "weekly").join() === "2026-W51.json");
+		check("a Tuesday's first tick also builds the latest weekly (missed) when a weekly is stored, then only dailies", files(tue.d.dir, "weekly").join() === "2026-W50.json,2026-W51.json", JSON.stringify(files(tue.d.dir, "weekly")));
 		// No file written for a digest (only the store folder): the temporary file is gone.
 		check("files are written atomically: no temporary file left", readdirSync(join(dir, "daily")).every((f) => /^\d{4}-\d{2}-\d{2}\.json$/.test(f)));
 	}
@@ -171,7 +173,8 @@ async function main() {
 	] as const) {
 		const dir = scratch(), clock = { t: at(start) }, x = deps(dir, { clock });
 		const g = createDigests(x.d);
-		await g.tick(); // the first tick builds the latest missed daily (the day of `start`): drop it from the count
+		await g.tick(); // empty store, started at 12:00: the first-run rule builds nothing for the window that ended at 09:00
+		check(`${name}: the first tick on an empty store after 09:00 builds nothing`, files(dir, "daily").length === 0, JSON.stringify(files(dir, "daily")));
 		const first = files(dir, "daily")[0];
 		const builtAt: Record<string, number> = {};
 		for (clock.t = at(start) + MIN; clock.t <= at(end); clock.t += 15 * MIN) {
@@ -532,6 +535,71 @@ async function main() {
 		const sv = await createDigests(sx.d).since(undefined, "session");
 		check("6b since: start_here, the approval waiting first, at most three", Array.isArray(sv.start_here) && sv.start_here.length >= 1 && sv.start_here.length <= 3 && /p-wait1/.test(sv.start_here[0]), JSON.stringify(sv.start_here));
 		check("6b since: lines are unmarked (no previous live view to compare with)", sv.sections.waiting.lines.every((l: unknown) => typeof l === "string"));
+	}
+
+	// ---- final review Important 1: first-run honesty (an empty store builds no window that ended before the agent started)
+	{
+		const fb = fakeBroker(), x = deps(scratch(), { broker: fb.get, clock: { t: at("2026-12-14T15:00:00Z") } }); // a Monday, after 09:00
+		const g = createDigests(x.d); // startedAt defaults to now: 15:00
+		await g.tick(); x.clock.t += MIN; await g.tick();
+		check("first run: an empty store started after Monday 09:00 builds neither the daily nor the weekly that ended before the start",
+			files(x.d.dir, "daily").length === 0 && files(x.d.dir, "weekly").length === 0, JSON.stringify([files(x.d.dir, "daily"), files(x.d.dir, "weekly")]));
+		check("first run: nothing is read from the broker and the model is not asked for a skipped window", fb.calls.length === 0 && x.modelCalls.length === 0, JSON.stringify(fb.calls));
+		check("first run: the skip is logged once per kind, not every minute", x.logs.filter((l) => /first daily waits/.test(l)).length === 1 && x.logs.filter((l) => /first weekly waits/.test(l)).length === 1, JSON.stringify(x.logs));
+		x.clock.t = at("2026-12-15T08:59:00Z"); await g.tick();
+		check("first run: still nothing at 08:59 the next day", files(x.d.dir, "daily").length === 0);
+		x.clock.t = at("2026-12-15T09:00:00Z"); await g.tick();
+		check("first run: the first daily is the next 09:00 (window 14 Dec 09:00 to 15 Dec 09:00); the weekly still waits",
+			files(x.d.dir, "daily").join() === "2026-12-15.json" && files(x.d.dir, "weekly").length === 0, JSON.stringify([files(x.d.dir, "daily"), files(x.d.dir, "weekly")]));
+		x.clock.t = at("2026-12-21T09:00:00Z"); await g.tick();
+		check("first run: the first weekly is the next Monday 09:00 (2026-W52)", files(x.d.dir, "weekly").join() === "2026-W52.json", JSON.stringify(files(x.d.dir, "weekly")));
+		// Once a kind has a stored digest, catch-up after downtime works as before: a new process started late builds the latest missed one.
+		const y = deps(x.d.dir, { clock: { t: at("2026-12-23T15:00:00Z") } });
+		await createDigests(y.d).tick();
+		check("first run: with a stored daily, a late-started process catches up the latest missed daily", files(x.d.dir, "daily").includes("2026-12-23.json"), JSON.stringify(files(x.d.dir, "daily")));
+
+		// Started before 09:00, ticking at 09:00: built (the window ends after the start).
+		const early = deps(scratch(), { clock: { t: at("2026-12-14T08:59:00Z") } });
+		const ge = createDigests(early.d);
+		await ge.tick();
+		check("first run: started 08:59 on an empty store, the 08:59 tick builds nothing", files(early.d.dir, "daily").length === 0 && files(early.d.dir, "weekly").length === 0);
+		early.clock.t = at("2026-12-14T09:00:00Z"); await ge.tick();
+		check("first run: started 08:59, the 09:00 tick builds the daily and (Monday) the weekly", files(early.d.dir, "daily").join() === "2026-12-14.json" && files(early.d.dir, "weekly").join() === "2026-W51.json", JSON.stringify([files(early.d.dir, "daily"), files(early.d.dir, "weekly")]));
+
+		// An explicit start (main.ts may pass its own) and a non-finite one (taken again at the first finite tick: never fails open).
+		const exp = deps(scratch(), { clock: { t: at("2026-12-14T15:00:00Z") }, startedAt: at("2026-12-14T08:00:00Z") });
+		await createDigests(exp.d).tick();
+		check("first run: an explicit start before the window's end builds it", files(exp.d.dir, "daily").join() === "2026-12-14.json");
+		const nan = deps(scratch(), { clock: { t: at("2026-12-14T15:00:00Z") }, startedAt: Number.NaN });
+		await createDigests(nan.d).tick();
+		check("first run: a non-finite start is the first tick's time (nothing built for earlier windows)", files(nan.d.dir, "daily").length === 0 && files(nan.d.dir, "weekly").length === 0);
+	}
+
+	// ---- final review minor 3: a VM whose name fails NAME_RE (a space) is still counted, by its uuid, never as "up"
+	{
+		const UM = "3A3A3A3A-3A3A-4A3A-8A3A-3A3A3A3A3A3A", um = UM.toLowerCase(), W_FROM = at("2026-12-13T09:00:00Z");
+		const sb = fakeBroker({
+			availability: () => ({ vms: [{ uuid: "u-a", name: "lab-a" }, { uuid: UM, name: "Media server" }, { uuid: "not-a-uuid", name: "Bad name" }] }),
+			"availability/outages": () => ({ outages: [
+				{ uuid: UM, name: "Media server", start: W_FROM + 2 * H, end: W_FROM + 2 * H + 60 * MIN, cause: { cls: "unexplained" }, mark: null },
+				{ uuid: "44444444-4444-4444-8444-444444444444", name: "Gone VM", start: W_FROM + 4 * H, end: W_FROM + 4 * H + 30 * MIN, cause: { cls: "unplanned" }, mark: null }] }),
+			"availability/arc-gaps": () => ({ rows: [{ vm: "Media server", uuid: UM, from: iso(W_FROM + 3 * H), to: iso(W_FROM + 3 * H + 20 * MIN), minutes: 20, cls: "unexplained", cause: "", source: "arc-disconnected" },
+				{ vm: "Bad name", uuid: "not-a-uuid", from: iso(W_FROM + 5 * H), to: iso(W_FROM + 5 * H + 10 * MIN), minutes: 10, cls: "unexplained", cause: "", source: "arc-disconnected" }] }),
+		});
+		const x = deps(scratch(), { broker: sb.get });
+		const s: any = await readSources(x.d, W_FROM, at("2026-12-14T09:00:00Z"), { trends: true });
+		const m = s.availability.vms.find((v: any) => v.vm === um), gone = s.availability.vms.find((v: any) => v.vm === "44444444-4444-4444-8444-444444444444");
+		check("names with a space: the VM is kept under its uuid with its outage and up % below 100",
+			!!m && m.outages.length === 1 && m.outages[0].class === "unexplained" && m.up_pct < 100, JSON.stringify(s.availability));
+		check("names with a space: an outage of a VM gone from the list is counted under its uuid", !!gone && gone.outages.length === 1, JSON.stringify(s.availability));
+		check("names with a space: a VM with neither a usable name nor a uuid is 'an unnamed VM'", s.availability.vms.some((v: any) => v.vm === "an unnamed VM"), JSON.stringify(s.availability));
+		check("names with a space: Arc gaps keep the row (uuid, else 'an unnamed VM')", s.arcGaps.gaps.some((g: any) => g.vm === um && g.minutes === 20) && s.arcGaps.gaps.some((g: any) => g.vm === "an unnamed VM" && g.minutes === 10), JSON.stringify(s.arcGaps));
+		check("names with a space: the 12-week trend outages keep the row by uuid", s.trends.outages.some((o: any) => o.vm === um), JSON.stringify(s.trends));
+		check("names with a space: the failing name is never copied", !JSON.stringify(s).includes("Media server") && !JSON.stringify(s).includes("Bad name") && !JSON.stringify(s).includes("Gone VM"));
+		await createDigests(x.d).tick();
+		const day = read(x.d.dir, "daily", "2026-12-14"), gl = JSON.stringify(day.sections.guests);
+		check("names with a space: the stored daily lists the VM's downtime (not 'no outages') and counts its outage in the spoken line",
+			gl.includes(um) && !/No outages recorded/.test(gl) && /unexplained/.test(day.spoken) && !day.spoken.includes(um), `${gl} | ${day.spoken}`);
 	}
 
 	for (const d of dirs) rmSync(d, { recursive: true, force: true });

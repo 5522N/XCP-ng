@@ -118,6 +118,13 @@ check("a malformed source counts as unreadable", /plans/i.test(dgarbage.sections
 const dq = buildDigest("daily", FROM, TO, quiet());
 check("quiet day: one line per section (capacity: one per measure)", ["incidents", "changes", "waiting", "guests", "backups", "coming_up"].every((s) => (dq.sections as any)[s].lines.length === 1), JSON.stringify(Object.fromEntries(SECTIONS.map((s) => [s, (dq.sections as any)[s].lines.length]))));
 check("quiet day: spoken line is exactly the spec's", dq.spoken === "Since yesterday: no incidents; nothing waiting; backups fine.", dq.spoken);
+// Final review Important 1 (b): the guests line says what was RECORDED, never that every guest was up.
+check("quiet day: the guests line says no outages were recorded, with no Arc gaps recorded (never 'up for the whole period')",
+	dq.sections.guests.lines.join("|") === "No outages recorded for 2 guests, no Arc gaps recorded." && !/up for the whole period/.test(textOf(dq)), dq.sections.guests.lines.join("|"));
+{ const one = quiet() as any; one.availability = { vms: [{ vm: "vm-alpha", up_pct: 100, outages: [] }] }; one.arcGaps = { unreadable: "x" };
+  const l = buildDigest("daily", FROM, TO, one).sections.guests.lines;
+  check("guests: one guest, Arc gaps unreadable: 'No outages recorded for 1 guest.' first", l[0] === "No outages recorded for 1 guest." && l.length === 2, l.join("|")); }
+check("quiet day: the spoken line stays under 40 words and names no VM", words(dq.spoken) < 40 && !/vm-alpha|vm-beta/.test(dq.spoken), dq.spoken);
 check("quiet weekly and since wordings", buildDigest("weekly", FROM, TO, quiet()).spoken === "This week: no incidents; nothing waiting; backups fine." && buildDigest("since", FROM, TO, quiet()).spoken === "Since you last looked: no incidents; nothing waiting; backups fine.");
 check("spokenDigestLine returns the stored line", spokenDigestLine(dq) === dq.spoken);
 check("capacity with no history: 'not enough history' and no division artefacts", /not enough history/.test(dq.sections.capacity.lines.join("\n")) && !/NaN|Infinity|undefined|null/.test(dq.sections.capacity.lines.join("\n")), dq.sections.capacity.lines.join(" | "));
