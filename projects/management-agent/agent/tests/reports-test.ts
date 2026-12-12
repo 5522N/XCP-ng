@@ -242,11 +242,13 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 {
 	let s = step(emptyReports(), { items: [item(T0, "logs", "stuck")], status: bad("logs") }, T0).state;
 	const acts: ReportAction[] = [];
-	for (const t of [T0 + 23 * 3600_000, T0 + 24 * 3600_000, T0 + 25 * 3600_000, T0 + 30 * 3600_000]) { const r = step(s, { status: bad("logs") }, t); s = r.state; acts.push(...r.actions); }
+	// the alert keeps coming back every 10 minutes (one episode); the duty never reports ok
+	for (let t = T0 + 10 * MIN; t <= T0 + 30 * 3600_000; t += 10 * MIN) { const r = step(s, { items: [item(t, "logs", `stuck again ${t}`)], status: bad("logs") }, t); s = r.state; acts.push(...r.actions); }
 	check("needs-you: a duty not ok for 24 h -> needs-you once and push-still-open once", kinds(acts, "needs-you").length === 1 && kinds(acts, "push-still-open").length === 1
 		&& s.reports[0].status === "needs-you" && s.reports[0].pushed.stillOpen === T0 + 24 * 3600_000);
 	const j = step(s, { items: [item(T0 + 30 * 3600_000 + MIN, "logs", "more")], status: bad("logs") }, T0 + 30 * 3600_000 + MIN);
-	check("needs-you: still open: a new alert within the gap joins it", j.state.reports.length === 1 && j.state.reports[0].items.length === 2);
+	check("needs-you: still open: a new alert within the gap joins it", j.state.reports.length === 1 && j.state.reports[0].dropped + j.state.reports[0].items.length === s.reports[0].dropped + s.reports[0].items.length + 1);
+	check("needs-you: one report for the whole episode", s.reports.length === 1);
 	const cl = step(s, { status: good("logs") }, T0 + 31 * 3600_000);
 	check("needs-you: it can still close", cl.state.reports[0].status === "closed");
 }
@@ -355,6 +357,18 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	const r = step(emptyReports(), { serious: [deepFreeze({ kind: "a1", key: "a1:x", at: T0, scope: "host", pushedByBroker: true }), deepFreeze({ kind: "a2", key: "a2:x", at: T0, scope: "host", pushedByBroker: true })] as SeriousEvent[] }, T0);
 	const ids = r.state.reports.map((x) => x.id);
 	check("ids: two reports opened in one step get distinct ids of the form rep-<base36>-<n>", ids.length === 2 && ids[0] !== ids[1] && ids.every((i) => /^rep-[a-z0-9]{1,12}-[0-9]{1,4}$/.test(i)), ids.join());
+}
+
+// ---- the engine's copy of duties.ts PUSHES_ITSELF agrees with it (pushedByBroker for feed-item serious events)
+{
+	for (const [k, v] of Object.entries({ SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.11", SITE_AGW: "192.0.2.12", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" }))
+		process.env[k] ??= v;
+	const { PUSHES_ITSELF } = await import("../src/duties.ts");
+	const at = iso(T0);
+	const forDuty = (duty: string, text: string) => isSerious({ at, duty, level: "alert", text })?.pushedByBroker;
+	check("pushedByBroker follows duties.ts PUSHES_ITSELF (guard and hardware push themselves, autopilot does not)",
+		[...PUSHES_ITSELF].sort().join() === "guard,hardware" && forDuty("guard", "lab-a is CONTAINED (paused by an emergency stop)") === PUSHES_ITSELF.has("guard")
+		&& forDuty("hardware", "hardware critical t: x") === PUSHES_ITSELF.has("hardware") && forDuty("autopilot", "autopilot stopped trying x after 2 failures: needs the owner") === PUSHES_ITSELF.has("autopilot"));
 }
 
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
