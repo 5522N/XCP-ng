@@ -49,7 +49,7 @@ import { availabilitySelftest, availabilityWireSelftest } from "./availability-s
 import { openMetrics, type Metrics } from "./metrics.ts";
 import { bootCheck, createSeen, createVmCollector, metricsView, MetricsQueryError } from "./metrics-wire.ts";
 import { openAvailability, type Availability } from "./availability.ts";
-import { arcGapsView, AvailabilityQueryError, availabilityView, createAvailabilityStep, outagesView, type InvRead, type RouteDeps, type VmSeen } from "./availability-wire.ts";
+import { arcGapsView, AvailabilityQueryError, availabilityView, collectorVm, createAvailabilityStep, outagesView, type InvRead, type RouteDeps, type VmSeen } from "./availability-wire.ts";
 import { createPush, vmNamesForScrub } from "./push.ts";
 import { changesRow, createHardware, withinMs, type HwVm } from "./hardware.ts";
 import { createIlo } from "./ilo.ts";
@@ -1601,6 +1601,8 @@ const availabilityOff = () => process.env.AVAILABILITY_OFF === "1";
 const AV_MARKS_FILE = join(STATE_DIR, "availability-marks.jsonl");
 /** The host's start time (epoch ms) from the last good XO host read (the 5-minute boot check); kept on a failed read. */
 let lastHostStart: number | null = null;
+/** The collector's last VM list read failed (XO down): the next good one re-reads the host's start time. */
+let xoListFailed = false;
 /** The current VM list for the availability routes (uuid, name, tags). A variable only so the self-test can put a fake list in. */
 let availabilityVmList: RouteDeps["list"] = async () => ((await within(vms(), 10_000, "XO VM list")) as any[]).map((v) => ({ uuid: String(v.uuid), name: String(v.name), tags: Array.isArray(v.tags) ? v.tags.map(String) : [] }));
 /** The routes' dependencies, read fresh per request (the self-test swaps the store and the list). */
@@ -1660,13 +1662,18 @@ function startMetrics() {
 	availabilityStep = step;
 	createVmCollector({
 		metrics: store, log,
-		// power and startTime for availability: XO's startTime is in SECONDS; vmRuntimeFields made it up_since (ISO), null
-		// when the VM is not Running or the value is 0 or missing, so startTime is null then.
-		vms: async () => ((await within(vms(), 10_000, "XO VM list")) as any[]).map((v) => {
-			const st = typeof v.up_since === "string" ? Date.parse(v.up_since) : NaN;
-			return { uuid: String(v.uuid), running: v.power_state === "Running", tags: Array.isArray(v.tags) ? v.tags.map(String) : [],
-				power: String(v.power_state), startTime: v.power_state === "Running" && Number.isFinite(st) && st > 0 ? st : null, name: String(v.name) };
-		}),
+		// power and startTime (epoch ms, from up_since) for availability: availability-wire.ts collectorVm.
+		// The first readable list after XO was down also re-reads the host's start time at once (not at the next 5-minute
+		// check), so the cause log learns of a host restart as early as it can.
+		vms: async () => {
+			let list: any[];
+			try { list = (await within(vms(), 10_000, "XO VM list")) as any[]; } catch (e) { xoListFailed = true; throw e; }
+			if (xoListFailed) {
+				xoListFailed = false;
+				try { const h = await within(host(), 10_000, "XO host"); const hs = typeof h.up_since === "string" ? Date.parse(h.up_since) : NaN; if (Number.isFinite(hs) && hs > 0) lastHostStart = hs; } catch { /* the 5-minute check tries again */ }
+			}
+			return list.map(collectorVm);
+		},
 		stats: (uuid: string) => xo(`vms/${uuid}/stats?granularity=seconds`),
 		patchHeld: () => patchLockHeld(PATCH_LOCK),
 		every5: async () => {

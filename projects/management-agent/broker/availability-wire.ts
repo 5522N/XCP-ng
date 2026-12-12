@@ -1,7 +1,7 @@
 // availability-wire.ts: what connects the outage store (availability.ts) to the broker, and what reads it back over the
 // GET /v1/availability routes (roadmap 2.5 and 2.6). Pure helpers and small factories, as metrics-wire.ts, so the self-test
 // drives the SAME code the broker runs (broker.ts only passes the live sources in):
-//   - vmStartMs: XO's per-VM start time as epoch ms, or null (not running, missing, 0, not finite);
+//   - collectorVm: one entry of the broker's VM list as the collector passes it on (start time in epoch ms, or null);
 //   - buildSnapshot: one tick's "reasons a VM may legitimately be down" (causes.ts Snapshot) from the plans, the ops lock,
 //     patch.lock, the guard's contained VMs, the hardware monitor's open A1/A2 and the host's start time;
 //   - createAvailabilityStep: the per-minute step the VM collector calls (heartbeat, cause log, detection, owner re-class
@@ -41,11 +41,13 @@ const errText = (e: unknown) => clean((e as Error)?.message ?? e, 200);
 /** A VM in the collector's list: VmObs plus its current name (kept in memory only, for name -> uuid). */
 export type VmSeen = VmObs & { name?: string };
 
-/** XO's start time (epoch SECONDS) as epoch ms; null when the VM is not Running, or the value is missing, 0 or not finite. */
-export function vmStartMs(power: unknown, startSeconds: unknown): number | null {
-	if (power !== "Running") return null;
-	const s = Number(startSeconds);
-	return startSeconds !== null && startSeconds !== undefined && Number.isFinite(s) && s > 0 ? Math.trunc(s * 1000) : null;
+/** One entry of the broker's VM list (vms(): name, uuid, power_state, tags, up_since) as the collector passes it on. XO's
+ *  startTime is in SECONDS; vmRuntimeFields already made it up_since (ISO), null when the VM is not Running or the value is 0
+ *  or missing. So startTime (epoch ms) is null unless the VM is Running with a valid, positive up_since. */
+export function collectorVm(v: any): { uuid: string; running: boolean; tags: string[]; power: string; startTime: number | null; name: string } {
+	const st = typeof v?.up_since === "string" ? Date.parse(v.up_since) : NaN;
+	return { uuid: String(v?.uuid), running: v?.power_state === "Running", tags: Array.isArray(v?.tags) ? v.tags.map(String) : [],
+		power: String(v?.power_state), startTime: v?.power_state === "Running" && Number.isFinite(st) && st > 0 ? st : null, name: String(v?.name) };
 }
 
 export type LockLite = { holder: string; kind: string; what: string; targets: string[] } | null;
@@ -84,27 +86,35 @@ export function buildSnapshot(i: { plans: unknown[]; lock: LockLite; patch: bool
 // ---------------------------------------------------------------------------------------------------
 /** Most bytes read per run (the rest waits for the next minute); a single line may be at most this long. */
 export const MARKS_CHUNK = 64 * 1024;
-export type MarkResult = { applied: number; skipped: number; lines: string[] };
+/** `lines`: one per request (logged as they come); `fault`: the file itself could not be used (logged at most hourly). */
+export type MarkResult = { applied: number; skipped: number; lines: string[]; fault?: string };
 /**
  * Read new complete lines of the request file from the byte offset kept in the store, apply each valid one once, log and skip
  * the rest, and move the offset past every line read. Only a complete line (ending in a newline) is read: a request still being
- * written waits. A file shorter than the offset (deleted and started again) is read from the start; applying a request twice
- * changes nothing (the same mark again). The file must be a regular file of this user that nobody else may write (the script
- * makes it 0600); anything else is refused and logged. `seen` holds the requests applied since the broker started, so an
- * identical line repeated in the file is skipped as a repeat.
+ * written waits. A file shorter than the offset (deleted and started again) is read from the start, and `seen` is cleared
+ * then (it only knows lines of the old file). The file must be a regular file of this user that nobody else may write (the
+ * script makes it 0600); anything else is refused (`fault`). `seen` holds the requests applied since the broker started (or
+ * since the file was started again), so an identical line repeated in the file is skipped as a repeat. When the store fails
+ * (its offset unreadable, or a mark not written because ok() went false) the run stops WITHOUT moving past that request, so
+ * a valid request is never consumed by a store fault; it is tried again next minute.
  */
 export function ingestMarks(file: string, av: Availability, seen: Set<string>, uid: number | null = typeof process.getuid === "function" ? process.getuid() : null): MarkResult {
 	const out: MarkResult = { applied: 0, skipped: 0, lines: [] };
 	let fd: number;
-	try { fd = openSync(file, "r"); } catch (e: any) { if (e?.code !== "ENOENT") out.lines.push(`availability: re-class requests unreadable (${clean(e?.code ?? "error", 20)})`); return out; }
+	try { fd = openSync(file, "r"); } catch (e: any) { if (e?.code !== "ENOENT") out.fault = `availability: re-class requests unreadable (${clean(e?.code ?? "error", 20)})`; return out; }
 	try {
 		const st = fstatSync(fd);
 		if (!st.isFile() || (uid !== null && st.uid !== uid) || (st.mode & 0o022) !== 0) {
-			out.lines.push("availability: re-class request file refused (not a regular file of this user, or writable by others)");
+			out.fault = "availability: re-class request file refused (not a regular file of this user, or writable by others)";
 			return out;
 		}
 		let off = av.marksOffset();
-		if (!Number.isInteger(off) || off < 0 || off > st.size) { if (off > st.size) out.lines.push("availability: re-class request file is shorter than before: reading it from the start"); off = 0; }
+		// 0 is also what a failing store answers: never read from the start on a store fault (old lines would re-apply).
+		if (!av.ok()) { out.fault = "availability: re-class requests wait (the store is unavailable)"; return out; }
+		if (!Number.isInteger(off) || off < 0 || off > st.size) {
+			if (off > st.size) { out.lines.push("availability: re-class request file is shorter than before: reading it from the start"); seen.clear(); }
+			off = 0;
+		}
 		if (st.size === off) return out;
 		const want = Math.min(MARKS_CHUNK, st.size - off);
 		const buf = Buffer.alloc(want);
@@ -115,12 +125,18 @@ export function ingestMarks(file: string, av: Availability, seen: Set<string>, u
 			if (got >= MARKS_CHUNK) { av.setMarksOffset(off + got); out.skipped++; out.lines.push("availability: re-class request skipped (a line over 64 KiB)"); }
 			return out;
 		}
-		const text = buf.subarray(0, nl + 1).toString("utf8");
-		for (const line of text.split("\n").slice(0, -1)) {
-			if (line.trim() === "") continue;
-			const r = applyMark(line, av, seen);
-			if (r.ok) out.applied++; else out.skipped++;
-			out.lines.push(r.line);
+		// Line by line, by byte position, so a store fault can stop exactly before the request it could not write.
+		let pos = 0;
+		while (pos <= nl) {
+			const end = buf.indexOf(0x0a, pos);
+			const line = buf.subarray(pos, end).toString("utf8");
+			if (line.trim() !== "") {
+				const r = applyMark(line, av, seen);
+				if (!r.ok && !av.ok()) { av.setMarksOffset(off + pos); out.fault = "availability: re-class requests wait (the store is unavailable)"; return out; }
+				if (r.ok) out.applied++; else out.skipped++;
+				out.lines.push(r.line);
+			}
+			pos = end + 1;
 		}
 		av.setMarksOffset(off + nl + 1);
 		return out;
@@ -187,9 +203,13 @@ export function brokerDownIntervals(hw: { at: number; raw: boolean }[], starts: 
 /** Days read back from the metrics store. vm.* 5-minute rollups are kept 90 days; older ranges would come from the hourly
  *  tier, whose points cannot show a 10-minute gap, so the backfill stops short of it. */
 export const BACKFILL_DAYS = 89;
-/** The backfill's input, read from the metrics store one day at a time (a day is at most 1000 points per series, so no answer
- *  falls into the hourly tier). null when the store is unavailable or any read fails: the caller tries again next minute and
- *  writes nothing, so the "done" flag is set only after a complete read. */
+/** Raw samples are read in windows of this length: hw.inlet (one per 30 s) gives 960 points, under the store's 1000-point cap,
+ *  so the answer carries every sample time (a capped answer would average into ~86 s buckets and blur a 3-minute hole). */
+export const RAW_WINDOW_MS = 8 * 3600e3;
+/** The backfill's input, read from the metrics store: 5-minute rollups one day at a time (288 points) before the raw tier's
+ *  floor (48 h ago, plus one bucket of margin), raw samples in 8-hour windows after it. A window that answers from the hourly
+ *  tier, or looks capped (1000 points), refuses the whole read. null when the store is unavailable or any
+ *  read fails: the caller tries again next minute and writes nothing, so the "done" flag is set only after a complete read. */
 export function backfillInputs(m: Pick<Metrics, "query" | "seriesNames" | "ok">, now: number):
 	{ rows: { uuid: string; gaps: { from: number; to: number }[] }[]; markers: Marker[]; down: { from: number; to: number }[] } | null {
 	if (!m.ok()) return null;
@@ -198,11 +218,18 @@ export function backfillInputs(m: Pick<Metrics, "query" | "seriesNames" | "ok">,
 	const pts = new Map<string, { at: number; raw: boolean }[]>(names.map((n) => [n, []]));
 	const markers: Marker[] = [];
 	const end = Math.trunc(now), start = end - BACKFILL_DAYS * D;
-	for (let a = start; a < end; a += D) {
-		const r = m.query({ series: names, from: a, to: Math.min(end, a + D - 1), maxPoints: 1000 });
+	const rawFloor = Math.floor((end - 48 * 3600e3) / BUCKET) * BUCKET + BUCKET;
+	for (let a = start; a < end;) {
+		const raw = a >= rawFloor;
+		const b = raw ? Math.min(end, a + RAW_WINDOW_MS) : Math.min(rawFloor, a + D);
+		const r = m.query({ series: names, from: a, to: b - 1, maxPoints: 1000 });
+		a = b;
 		if (r.error) return null;
 		for (const s of r.series) {
-			if (s.step === "1h") return null; // cannot show a 10-minute gap: refuse rather than invent outages
+			// The hourly tier cannot show a 10-minute gap, and a capped raw answer blurs one: refuse rather than invent outages.
+			// (A capped answer cannot always be told apart; 1000 points or more is one, and 8-hour windows keep hw.inlet at 960.)
+			// (Which tier answers is the store's choice near its 48 h floor; raw and 5-minute points both serve.)
+			if (s.step === "1h" || s.points.length >= 1000) return null;
 			const list = pts.get(s.name);
 			if (!list) continue;
 			for (const [x, v] of s.points) if (v !== null && Number.isFinite(x)) list.push({ at: x, raw: s.step === "raw" });
@@ -293,7 +320,11 @@ export function createAvailabilityStep(d: StepDeps) {
 	return {
 		beat(at: number, held: boolean) {
 			try { d.av.heartbeat(at); } catch (e) { note("heartbeat", `availability: heartbeat failed: ${errText(e)}`); }
-			try { for (const l of ingestMarks(d.marksFile, d.av, applied).lines) d.log(clean(l, 240)); } catch (e) { note("marks", `availability: re-class requests not read: ${errText(e)}`); }
+			try {
+				const r = ingestMarks(d.marksFile, d.av, applied);
+				for (const l of r.lines) d.log(clean(l, 240)); // one line per request, each once
+				if (r.fault) note("marks-fault", r.fault);    // a refused or unreadable file: at most hourly
+			} catch (e) { note("marks", `availability: re-class requests not read: ${errText(e)}`); }
 			arc();
 			try { backfill(at); } catch (e) { note("backfill-x", `availability: backfill failed: ${errText(e)}`); }
 			if (held) { try { d.av.logCauses(at, snapshot()); } catch (e) { note("causes", `availability: cause log failed: ${errText(e)}`); } }

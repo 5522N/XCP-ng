@@ -496,9 +496,12 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 			check("avail wire: snapshot plans by decision.via (autopilot only for rb_start/rb_reboot), lock names and contained to uuids",
 				s.plans.length === 2 && s.plans[0].via === "autopilot" && j(s.plans[0].vms) === j([A]) && s.plans[1].via === "autopilot-other" && j(s.plans[1].vms) === j([B])
 				&& j(s.lock?.vms) === j([B]) && j(s.contained) === j([B]), j(s));
-			check("avail wire: XO start time in seconds to ms; not running, 0, missing or odd gives null",
-				W.vmStartMs("Running", 1795983213) === 1795983213000 && W.vmStartMs("Halted", 1795983213) === null && W.vmStartMs("Running", 0) === null
-				&& W.vmStartMs("Running", undefined) === null && W.vmStartMs("Running", "x") === null && W.vmStartMs("Running", null) === null);
+			// The broker's own mapping of its VM list (up_since is XO's startTime in seconds made ISO by vmRuntimeFields).
+			const cv = (o: object) => W.collectorVm({ uuid: A, name: "lab-a", tags: ["x"], ...o });
+			check("avail wire: the broker's VM entry to the collector's: startTime in ms from up_since; not running, missing or odd gives null",
+				cv({ power_state: "Running", up_since: new Date(1795983213_000).toISOString() }).startTime === 1795983213_000 && cv({ power_state: "Running", up_since: null }).startTime === null
+				&& cv({ power_state: "Halted", up_since: new Date(1795983213_000).toISOString() }).startTime === null && cv({ power_state: "Running", up_since: "x" }).startTime === null
+				&& cv({ power_state: "Paused", up_since: null }).power === "Paused" && cv({ power_state: "Running" }).running && cv({}).name === "lab-a");
 		}
 		{
 			// Route bodies: badges (open, closed within 24 h, older), with a fixed HH:MM formatter so the check does not depend on the
@@ -579,7 +582,22 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 				&& r3.applied === 0 && r3.skipped === 0 && r1.lines.every((l) => !l.includes("owner restarted it by hand")), j([r1, r2, o2.mark]));
 			chmodSync(mf, 0o622);
 			const r4 = W.ingestMarks(mf, av, seen);
-			check("avail marks: a request file others may write is refused", r4.applied === 0 && /refused/.test(r4.lines[0] ?? ""), j(r4));
+			check("avail marks: a request file others may write is refused (a fault, logged hourly by the step)", r4.applied === 0 && r4.lines.length === 0 && /refused/.test(r4.fault ?? ""), j(r4));
+			chmodSync(mf, 0o600);
+			// A store fault never consumes a request: an unhealthy store (offset 0 is what it answers) reads nothing; a mark that
+			// fails because the store went down stops before that request, which is tried again later.
+			const off0 = av.marksOffset();
+			appendFileSync(mf, req({ id: idA, cls: "unplanned", why: "third", at: "2026-12-02T09:00:00Z", by: "owner" }));
+			const sick = { ...av, ok: () => false } as typeof av;
+			const r5 = W.ingestMarks(mf, sick, seen);
+			let healthy = true;
+			const flaky = { ...av, ok: () => healthy, mark: () => { healthy = false; return false; } } as typeof av;
+			const r6 = W.ingestMarks(mf, flaky, seen);
+			const off6 = av.marksOffset();
+			const r7 = W.ingestMarks(mf, av, seen);
+			check("avail marks: a store fault never consumes a request",
+				r5.applied === 0 && /wait/.test(r5.fault ?? "") && r6.applied === 0 && /wait/.test(r6.fault ?? "") && off6 === off0 && r7.applied === 1
+				&& av.outages({ from: 0, to: T0 + D, uuid: A })[0].mark?.why === "third", j([r5, r6, r7, off0, off6]));
 			av.close();
 		}
 		{
@@ -610,7 +628,12 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 				&& dn.some((x) => x.from === 30e3 && x.to === 30e3 + 4 * M) && dn.some((x) => x.from === 10 * M && x.to === 14 * M) && dn[0].from === -Infinity, j([g, dn]));
 			// End to end on a scratch metrics store: hw.inlet every 30 s with one 20-minute hole; lab-a has a 20-minute hole while the
 			// broker ran, lab-b one inside the broker's hole. One outage written, marked backfill; the done flag set; a second run writes none.
-			const mfile = join(dir, "bf.db");
+			// The clock is pinned and several phases against the 5-minute buckets are tried (a wall-clock run sampled only one).
+			const phases = [0, 17e3, 61e3, 150e3, 299e3];
+			const results: string[] = [];
+			for (const ph of phases) {
+			const now = Date.UTC(2026, 11, 12, 10, 0, 0) + ph;
+			const mfile = join(dir, `bf-${ph}.db`);
 			const ms = openMetrics(mfile, { now: () => now });
 			const samples: { series: string; at: number; value: number }[] = [];
 			const t0 = now - 20 * H;
@@ -623,16 +646,19 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 			// Inside the hole, whatever the clock's alignment to 5-minute buckets (a marker after the hole may fall past the gap's end + 5 min).
 			ms.mark({ at: t0 + 4 * H + 10 * M, kind: "plan", label: "vm_reboot done" });
 			clock = now;
-			const av = openAvailability(mfile, { now: () => clock, log: (m) => logs.push(m) });
+			const av = openAvailability(mfile, { now: () => now, log: (m) => logs.push(m) });
 			const bl: string[] = [];
 			const step = W.createAvailabilityStep({ av, metrics: ms, log: (m) => bl.push(m), marksFile: marksNone, plans: () => [], lock: () => null, patchHeld: () => false,
 				hw: () => ({ a1: null, a2: null }), hostStart: () => null, inventory: () => [] });
 			step.beat(now, false); step.beat(now + M, false);
 			const bo = av.outages({ from: 0, to: now + D });
-			check("avail backfill: from the metrics store once, only while the broker ran, marked backfill with the plan marker's cause",
-				bo.length === 1 && bo[0].uuid === A && bo[0].source === "backfill" && bo[0].cause.cls === "planned" && av.backfillDone()
-				&& bl.filter((l) => /backfill done: 1 outage/.test(l)).length === 1, j([bo, bl]));
+			const okRun = bo.length === 1 && bo[0].uuid === A && bo[0].source === "backfill" && bo[0].cause.cls === "planned" && av.backfillDone()
+				&& bl.filter((l) => /backfill done: 1 outage/.test(l)).length === 1;
+			if (!okRun) results.push(`phase ${ph}: ${j([bo, bl])}`);
 			av.close(); ms.close();
+			}
+			check("avail backfill: from the metrics store once, only while the broker ran, marked backfill with the plan marker's cause (five bucket phases)",
+				results.length === 0, results.join(" | ").slice(0, 600));
 		}
 	} catch (e) {
 		check("avail wire: self-test ran without throwing", false, String((e as Error)?.stack ?? e).slice(0, 300));
