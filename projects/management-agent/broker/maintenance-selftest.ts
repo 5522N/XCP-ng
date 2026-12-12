@@ -15,6 +15,7 @@ import {
 } from "./maintenance.ts";
 import { FW_PUSH_TITLE, processStart, pushSpec } from "./plans.ts";
 import { status, world } from "./plans-selftest.ts";
+import { quietHoursPlanChecks, quietHoursPureChecks } from "./quiet-hours-selftest.ts";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -628,6 +629,10 @@ export async function maintenanceSelftest(check: Check): Promise<void> {
 
 		// ---- Task 7 (roadmap 2.1): resume after a Mac restart, Stop, the auto-proposed "start guests" card, firmware resume ----
 		await task7Checks(check, { root, hostWorld, guarded });
+
+		// ---- Quiet hours (owner's rule, 2026-12-12): no host restart 21:30-09:00; covered plans are held, not refused ----
+		quietHoursPureChecks(check);
+		await quietHoursPlanChecks(check, { hostWorld, guarded });
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}

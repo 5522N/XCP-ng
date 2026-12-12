@@ -28,6 +28,7 @@ import { parseGuestOpMeta, type Activity, type ActivityRecord } from "./activity
 import { FW_KEY_RE, type FwEntry } from "./firmwarecatalogue.ts";
 import { fwLess, type FwComponentName } from "./firmware.ts";
 import { pushText } from "./hardware.ts";
+import { inQuietHours, nextQuietEnd, QUIET_FROM, QUIET_HOLD_MAX_MS, QUIET_TO, quietReason } from "./quiet-hours.ts";
 import { cleanReason, FW_RESUME_LOOK_TEXT, guestsUpEligible, guestsUpRefusal, guestsUpSummary, MAINT_PUSH_MAX, MAINT_PUSH_TITLE, MAINT_RESUME_GIVEUP_TEXT, MAINT_RESUME_MAX, maintenanceRefusal, maintenanceSummary, readCycleState, resumeDecision, type CycleState, type MaintHw } from "./maintenance.ts";
 
 // "resuming" (roadmap 2.1, Task 7): a host_maintenance or host_firmware plan whose job died with the Mac (no exit code) and
@@ -61,6 +62,12 @@ export type Plan = {
 	stop?: { at: string; by: string; pid?: number; unsent?: string };
 	/** Task 7: the "start guests" card (host_guests_up) the broker proposed by itself for this cycle, and when. */
 	guests_up_plan?: string; guests_up_at?: string;
+	/** Quiet hours (quiet-hours.ts, owner's rule 2026-12-12): an approved plan that restarts the physical host, approved or
+	 *  executed between 21:30 and 09:00, is HELD: it stays "approved" (the owner can still withdraw it), nothing is started
+	 *  and no lock is taken, and the broker starts it itself at the first poll at or after `held_until` (the next 09:00 local,
+	 *  ISO). `hold_reason` is the line shown with it. Neither is part of planDigest (they are not the approved content).
+	 *  While held the plan does not lapse; its RUN_WINDOW_MS counts from held_until. */
+	held_until?: string; hold_reason?: string;
 };
 
 /** W0.3: canonical JSON of a value as the plan FILE holds it: first a JSON round trip (undefined object fields dropped,
@@ -151,6 +158,12 @@ type Deps = {
 	/** Wave 1.1: one history marker (metrics.ts, kind "plan") when a plan reaches a final state; the label is
 	 *  "<verb> <status>" only (never the summary: it can hold VM names and guest text). Without it nothing is marked. */
 	mark?: (label: string) => void;
+	/** Quiet hours: the clock (ms since the epoch) for proposal and approval times, expiry, lapse and the quiet-hours hold.
+	 *  Default Date.now; only the self-test sets it. Other timestamps (job start and finish, hardware freshness) stay real. */
+	now?: () => number;
+	/** Quiet hours: true switches the hold off (broker.ts sets it from QUIET_HOURS_OFF=1 at start; the self-test's world()
+	 *  sets it so no other check depends on the hour it runs at). Anything but true enforces quiet hours (fail closed). */
+	quietOff?: boolean;
 };
 /** What host_firmware needs from the hardware monitor (broker.ts builds it from hardware.ts status() and openEpisodes()).
  *  host_reachable (roadmap 2.1, ruling 14): hardware.ts hostReachable(): true only when the last tick's probes are fresh,
@@ -378,6 +391,9 @@ function approvedByPolicy(p: Plan): boolean {
 
 export function createPlans(d: Deps) {
 	const PS = d.psCmd ?? "/bin/ps";
+	/** Quiet hours: the clock this store decides with (see Deps.now), and whether the hold is enforced. */
+	const now = (): number => (d.now ? d.now() : Date.now());
+	const quietOff = d.quietOff === true;
 	/** Task 7: is `pid` still the process that started at `start`? Fails OPEN towards "alive": a ps that cannot answer
 	 *  (or a plan from before pidStart existed, where only kill(0) decides) counts as alive, so a doubtful reading never
 	 *  starts a second job beside a live one. Final review I1: use it ONLY where "alive" blocks something (a resume, a
@@ -437,7 +453,7 @@ export function createPlans(d: Deps) {
 	/** W0.3: every approval goes through here (passkey, policy, window, autopilot), so every approved plan carries the
 	 *  digest of its content as approved. Call it AFTER the last change to resolved or summary. */
 	const markApproved = (p: Plan, by: string, via: "passkey" | "policy" | "autopilot") => {
-		p.status = "approved"; p.decision = { kind: "approved", at: new Date().toISOString(), by, via };
+		p.status = "approved"; p.decision = { kind: "approved", at: new Date(now()).toISOString(), by, via };
 		p.approved_digest = planDigest(p);
 	};
 	/** W0.3: an approval withdrawn at run time (contained, over quota, window closed): the plan waits for the owner again
@@ -464,11 +480,16 @@ export function createPlans(d: Deps) {
 		let p: Plan;
 		try { p = JSON.parse(readFileSync(file(id), "utf8")); }
 		catch (e: any) { throw new d.VerbError(500, `plan ${id} is unreadable (damaged file ${id}.json in the plans directory): ${d.scrub(String(e?.message ?? e)).slice(0, 120)}`); }
-		if (p.status === "pending" && Date.parse(p.expires) < Date.now()) {
+		if (p.status === "pending" && Date.parse(p.expires) < now()) {
 			p.status = "expired"; p.decision = { kind: "expired", at: new Date().toISOString() }; save(p);
 			d.logmd(`Agent plan expired** \`${p.id}\`: ${p.summary}. Nobody approved it in time; nothing was changed.`).catch(() => {});
 		}
-		if (p.status === "approved" && Date.parse(p.decision?.at ?? "") + RUN_WINDOW_MS < Date.now()) {
+		// Quiet hours: a held plan's run window starts at held_until, not at the approval, so it does not lapse overnight. A
+		// held_until is honoured only when it lies after the approval and at most QUIET_HOLD_MAX_MS later (a damaged or
+		// edited file cannot keep an approval alive for ever); otherwise the window counts from the approval as before.
+		const approvedAt = Date.parse(p.decision?.at ?? ""), heldTo = Date.parse(String(p.held_until ?? ""));
+		const runFrom = Number.isFinite(heldTo) && heldTo > approvedAt && heldTo - approvedAt <= QUIET_HOLD_MAX_MS ? heldTo : approvedAt;
+		if (p.status === "approved" && runFrom + RUN_WINDOW_MS < now()) {
 			p.status = "expired"; p.lapsed = new Date().toISOString(); save(p);
 			d.logmd(`Approval lapsed** \`${p.id}\`: ${p.summary}. Approved but not started within ${RUN_WINDOW_MS / 60_000} min; nothing was changed.`).catch(() => {});
 		}
@@ -982,7 +1003,7 @@ export function createPlans(d: Deps) {
 		// expires after 24 h, whatever ttl_s asks.
 		const ttl = OWNER_DAY_VERBS.has(String(body?.verb)) ? 86400 : Math.min(Math.max(Number(body?.ttl_s ?? 86400) || 86400, 60), 86400);
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb: String(body.verb), args: body.args ?? {},
-			resolved, summary, created: new Date().toISOString(), expires: new Date(Date.now() + ttl * 1000).toISOString(), status: "pending" };
+			resolved, summary, created: new Date(now()).toISOString(), expires: new Date(now() + ttl * 1000).toISOString(), status: "pending" };
 		if (typeof body?.as_owner === "string" && OWNER_RE.test(body.as_owner)) p.asked_by = body.as_owner;
 		// Policy approval (S5): sandbox create inside the quota, and sandbox reset, need no Touch ID; since F16 (2026-12-02)
 		// only for the caller's own sandbox (`by` is the acting owner, `owner` the sandbox's).
@@ -1033,7 +1054,7 @@ export function createPlans(d: Deps) {
 		const same = all().find((p) => p.key === key && p.verb === verb && isInternal(p));
 		if (same) return same;
 		const p: Plan = { id: `p-${Date.now().toString(36)}${randomBytes(5).toString("hex")}`, key, verb, args, resolved: args, summary,
-			created: new Date().toISOString(), expires: new Date(Date.now() + 3600_000).toISOString(), status: "pending" };
+			created: new Date(now()).toISOString(), expires: new Date(now() + 3600_000).toISOString(), status: "pending" };
 		markApproved(p, by, "autopilot");
 		save(p);
 		note(`autopilot plan ${p.id} approved by ${by}: ${summary}`);
@@ -1057,6 +1078,10 @@ export function createPlans(d: Deps) {
 		const c = d.verifyApproval(assertion, `approve:${p.id}:${digest}`); // throws on anything wrong
 		markApproved(p, `${c.label} (${c.fingerprint})`, "passkey"); save(p);
 		note(`plan ${p.id} approved by the owner with passkey ${c.fingerprint} (Touch ID; content ${digest.slice(0, 8)}): ${p.summary}`);
+		// Quiet hours: shown as held at once (execute() holds it too). Not when another host plan is running or already
+		// queued: one host cycle at a time, so that one is refused at execute (423) instead of a second plan being queued
+		// behind the first (two queued plans would each wait for the other at 09:00).
+		if (HOST_CYCLE_VERBS.has(p.verb) && !otherHostPlan(p)) quietHold(p);
 		return p;
 	}
 	/** `opts.pendingOnly` (H19, agent-tools REVIEW-4): a caller withdrawing its own proposal (the agent's triage contain)
@@ -1104,6 +1129,31 @@ export function createPlans(d: Deps) {
 		d.lockSetPid(holder(p), child.pid!);
 	}
 
+	/** One host cycle at a time (fix round 1, M4): another host plan (host_maintenance, host_firmware, host_guests_up) that is
+	 *  running or resuming, or (quiet hours) approved and held for the end of the window, i.e. queued. A cycle waiting in
+	 *  "resuming" for someone else's lock, or a held plan, holds no lock itself, so the lock alone would let a second cycle
+	 *  start beside it. */
+	const otherHostPlan = (p: Plan): Plan | undefined => all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb)
+		&& (x.status === "executing" || x.status === "resuming" || (x.status === "approved" && typeof x.held_until === "string")));
+	const hostBusyError = (b: Plan) => new d.VerbError(423, b.status === "approved"
+		? `another host plan is queued for the end of quiet hours (${b.id}, ${b.verb}, held until ${String(b.held_until).slice(0, 16)}): execute this one after it has ended, or withdraw that one`
+		: `another host plan is running (${b.id}, ${b.verb}, ${b.status}): execute this one after it has ended`);
+	/** Quiet hours: hold `p` (an approved host plan) when quiet-hours.ts covers it, the hold is enforced and the local time is
+	 *  inside 21:30-09:00. Sets held_until (the next 09:00) and hold_reason unless a future held_until is already set, and saves.
+	 *  True when held: the caller then starts nothing and takes no lock (a maintenance lock held overnight would keep the
+	 *  hardware monitor from acting). A plan already running or resuming never comes here: the clock never stops a cycle. */
+	function quietHold(p: Plan): boolean {
+		const why = quietReason(p.verb, p.resolved);
+		const t = now();
+		if (!why || quietOff || !inQuietHours(new Date(t))) return false;
+		if (!(Date.parse(String(p.held_until ?? "")) > t)) {
+			p.held_until = nextQuietEnd(new Date(t)).toISOString(); p.hold_reason = why; save(p);
+			note(`plan ${p.id} approved and held: ${why}; the broker starts it itself at ${p.held_until.slice(0, 16)}Z unless the owner withdraws it: ${p.summary}`);
+		}
+		return true;
+	}
+	const heldError = (p: Plan) => new d.VerbError(423, `plan ${p.id} is held: ${p.hold_reason ?? "quiet hours"}; the broker starts it itself then (${String(p.held_until).slice(0, 16)}Z), unless the owner withdraws it`);
+
 	/** Phase 13: run an approved host_firmware plan. The ops lock is taken FIRST, with kind "maintenance" (the hardware
 	 *  monitor then refuses to act, as for the owner's hand work) and the approved guests (the guard's busy list), then
 	 *  every refusal is checked again inside it, plus: the catalogue entry still names the bytes that were approved, and
@@ -1122,10 +1172,12 @@ export function createPlans(d: Deps) {
 			throw new d.VerbError(409, `plan ${p.id}: a firmware update needs the owner's Touch ID`);
 		}
 		const guests: string[] = Array.isArray(r.guests) ? r.guests.map((x: unknown) => String(x)) : [];
-		// Fix round 1 (M4): one host cycle at a time. A cycle waiting in "resuming" for someone else's lock holds no lock
-		// itself, so the lock alone would let a second cycle start when it frees. The plan stays approved (as for 423).
-		const busy = all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb) && (x.status === "executing" || x.status === "resuming"));
-		if (busy) throw new d.VerbError(423, `another host plan is running (${busy.id}, ${busy.verb}, ${busy.status}): execute this one after it has ended`);
+		// Fix round 1 (M4): one host cycle at a time (otherHostPlan: running, resuming, or held for quiet hours). The plan
+		// stays approved (as for 423).
+		const busy = otherHostPlan(p);
+		if (busy) throw hostBusyError(busy);
+		// Quiet hours: a firmware update that reboots the host does not START between 21:30 and 09:00 (an iLO update does).
+		if (quietHold(p)) throw heldError(p);
 		const lock = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
 		// From here every path that does not start the job releases the lock: a maintenance lock held by the broker's own
@@ -1211,8 +1263,11 @@ export function createPlans(d: Deps) {
 		// Final review I5: host_guests_up too. guestsUpEligible proves only that ITS OWN cycle has ended; another cycle
 		// may be resuming (say from host_back after a power-off, health not yet run), and starting guests beside it would
 		// put them on a host nobody has checked.
-		const busy = all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb) && (x.status === "executing" || x.status === "resuming"));
-		if (busy) throw new d.VerbError(423, `another host plan is running (${busy.id}, ${busy.verb}, ${busy.status}): execute this one after it has ended`);
+		// Quiet hours: a plan held for the end of the window counts as busy too (otherHostPlan).
+		const busy = otherHostPlan(p);
+		if (busy) throw hostBusyError(busy);
+		// Quiet hours: host_maintenance does not START between 21:30 and 09:00 (host_guests_up is not covered).
+		if (quietHold(p)) throw heldError(p);
 		const lock = d.lockAcquire(holder(p), p.summary, { kind: "maintenance", ...(guests.length ? { vms: guests } : {}) });
 		if (!lock.ok) throw new d.VerbError(423, `operation lock: ${lock.reason}`);
 		let why: string | null = null;
@@ -1528,7 +1583,7 @@ export function createPlans(d: Deps) {
 	async function pollOnce() {
 		try { await settle(); health.last_ok = new Date().toISOString(); }
 		catch (e: any) { health.last_error = d.scrub(String(e?.message ?? e)).slice(0, 300); health.last_error_at = new Date().toISOString(); throw e; }
-		finally { await proposeHeldGuests(); } // never throws; runs after a failed settle too (another plan's fault)
+		finally { await proposeHeldGuests(); await startHeld(); } // neither throws; both run after a failed settle too (another plan's fault)
 	}
 	// Task 7: polls never overlap. A resume releases the plan's OWN lock record by holder name and starts a job, so two
 	// settles working from copies read at different moments could release the lock the first had just re-taken and start
@@ -2065,6 +2120,27 @@ export function createPlans(d: Deps) {
 			} catch (e) { console.error(`${new Date().toISOString()} plans: start-guests proposal for ${c.id} skipped: ${clip(e)}`); }
 		}
 	}
+	/** Quiet hours: start every held host plan whose held_until has come, through execute(), so every check it makes today
+	 *  runs again at the start (passkey approval, binding, one host cycle at a time, the lock, the in-lock gate, lapse,
+	 *  withdrawal). Oldest approval first. A plan inside quiet hours again (a Mac asleep through the day) is held again by
+	 *  execute(); a busy lock (423) is tried again at the next poll until the plan's run window (from held_until) lapses.
+	 *  Never throws. */
+	async function startHeld(): Promise<void> {
+		let held: Plan[];
+		try {
+			held = all().filter((x) => x.status === "approved" && typeof x.held_until === "string" && HOST_CYCLE_VERBS.has(x.verb))
+				.sort((a, b) => String(a.decision?.at ?? "").localeCompare(String(b.decision?.at ?? "")));
+		} catch { return; }
+		for (const p of held) {
+			if (!(now() >= Date.parse(String(p.held_until)))) continue;
+			try {
+				const r = await execute(p.id);
+				if (r.status === "executing") note(`plan ${p.id}: quiet hours over, started by the broker: ${p.summary}`);
+			} catch (e: any) {
+				noteOnce(`held:${p.id}:${e?.status ?? "x"}`, `plan ${p.id}: quiet hours over but not started yet (${clip(e)}); tried again at the next poll`);
+			}
+		}
+	}
 	function jobView(id: string, lines = 40) {
 		const p = load(id);
 		// Only the final JOB_VIEW_WINDOW bytes of the log are read (scan-F14). When that is not the whole log and the kept lines
@@ -2082,7 +2158,17 @@ export function createPlans(d: Deps) {
 			output: scrubCut(out, JOB_VIEW_MAX, "tail", d.scrub, cutAtStart) };
 	}
 	// `digest` (W0.3) is computed for the reader (the console's card shows its first 8 hex), never saved.
-	const view = (p: Plan) => ({ ...p, digest: planDigest(p), job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined });
+	// Quiet hours (computed for the reader, never saved): `held` for an approved plan waiting for 09:00, and `starts` on a
+	// pending card that quiet hours cover, saying when it would start if approved now. Plain text: the console renders it
+	// with textContent, the CLI and MCP print it.
+	const quietView = (p: Plan): { held?: string; starts?: string } => {
+		if (p.status === "approved" && typeof p.held_until === "string") return { held: `held until ${QUIET_TO} (quiet hours)` };
+		if (p.status === "pending" && quietReason(p.verb, p.resolved)) {
+			return { starts: !quietOff && inQuietHours(new Date(now())) ? `at ${QUIET_TO} if approved now (quiet hours ${QUIET_FROM}-${QUIET_TO})` : `at once if approved now (quiet hours ${QUIET_FROM}-${QUIET_TO} would hold it)` };
+		}
+		return {};
+	};
+	const view = (p: Plan) => ({ ...p, digest: planDigest(p), job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined, ...quietView(p) });
 
 	// Settle at once (jobs that ended or died while the broker was down), then every few seconds.
 	poll().catch(pollLogged);
