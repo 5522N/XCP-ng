@@ -126,7 +126,11 @@ function base(dIn: Digest | Record<string, unknown>, id: string | null, tz?: str
 /** The console's (and the CLI's) view of a digest. `id` is the stored id (null for the live view). */
 export function digestConsoleView(dIn: Digest | Record<string, unknown>, id: string | null, tz?: string) {
 	const { d, v } = base(dIn, id, tz);
-	return { ...v, sections: sectionsOf(d), summary: summaryOf(d) } as any;
+	// A stored digest's capacity figures as the broker gave them at build time (digest-wire.ts capacity_raw): the console draws
+	// its tables from these, never from a live read, which would show today's storage under an old label. null for the live
+	// view (the console reads /v1/capacity for it: its window ends now) and for a digest stored without them.
+	const capacity = v.kind !== "since" && isObj(d.capacity_raw) ? d.capacity_raw : null;
+	return { ...v, sections: sectionsOf(d), summary: summaryOf(d), capacity } as any;
 }
 
 /** agent_digest's view: as the console's, but the model's summary as line lengths only, and each line as one string (a

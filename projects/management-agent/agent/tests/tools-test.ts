@@ -1157,6 +1157,46 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	const td = listD.find((t: any) => t.name === "agent_digest");
 	check("mcp: agent_digest is listed with kind (daily|weekly|since) and an optional since, nothing required",
 		!!td && JSON.stringify(td.inputSchema.properties.kind.enum) === JSON.stringify(["daily", "weekly", "since"]) && td.inputSchema.properties.since?.type === "string" && !(td.inputSchema.required ?? []).length, JSON.stringify(td));
+	// ---- Fix round 1: the console routes over a REAL digest store (digest-wire.ts createDigests, a scratch folder, a stub
+	// broker), so the contract between since()/get() and digest-view.ts is held by a test, not by types alone (review minor 5);
+	// and a stored digest carries its own capacity figures, drawn even when the broker's answer has changed since (Important 1).
+	{
+		const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
+		const { createDigests } = await import("../src/digest-wire.ts");
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "t5-digest-store-"));
+		let usedGib = 400; const bcalls: string[] = [];
+		const broker = async (p: string) => {
+			bcalls.push(p);
+			if (p.split("?")[0] === "capacity") return { version: 1, from: 0, to: 0, temperature: { ctrl: { min: 50, max: 60, mean: 55, prev_mean: null, change: null, note: "no earlier data" } },
+				ram: { why: "XO unreadable" }, vcpu: { host_threads: null, vm_vcpus: null, ratio: null, cpu_p95: null, why: "XO unreadable" },
+				storage: [{ name: "Local storage", uuid: "00000021-0000-4000-8000-000000000021", size_gib: 1000, used_gib: usedGib, used_pct: usedGib / 10, allocated_gib: null, forecast: { growth_per_day: null, days_to_full: null, note: "not enough history" } }],
+				watts: { meter: null, why: "no meter: iLO reports 0 W" } };
+			throw Object.assign(new Error(`broker: no verb ${p}`), { status: 404 });
+		};
+		const clock = { t: T };
+		const store = createDigests({ broker, reports: () => [], ledger: () => ({ byId: {} }), duties: () => ({}), model: async () => [], now: () => clock.t, dir, tz: TZ, log: () => {}, mode: "on" });
+		const realFetch2 = globalThis.fetch;
+		(globalThis as any).fetch = async () => new Response("{}", { status: 200 });
+		try {
+			await store.tick();
+			usedGib = 900; // the broker's answer changes after the build (today's SR usage)
+			const ui = createUi({ ...uiDeps(fakeHarness(), undefined), digests: store, tz: TZ } as any);
+			const get = async (p: string, viaBearer = false) => { const r = fakeRes(); await ui.handleAuthed(fakeReq("GET"), r, new URL(`http://agent${p}`), viaBearer); return { status: r.status, body: r.body ? JSON.parse(r.body) : undefined }; };
+			const before = bcalls.length;
+			const dl = await get("/api/view/digest?kind=daily");
+			check("real store: the stored daily is served with its id, label and its OWN capacity figures (400 GiB then, not 900 now), with no broker read",
+				dl.status === 200 && dl.body.id === "2026-12-12" && dl.body.label === "day to 2026.12.12 09:00" && dl.body.capacity?.storage?.[0]?.used_gib === 400 && dl.body.capacity?.temperature?.ctrl?.mean === 55 && bcalls.length === before,
+				JSON.stringify({ s: dl.status, id: dl.body?.id, cap: dl.body?.capacity?.storage, calls: bcalls.length - before }));
+			const ls = await get("/api/view/digests?kind=daily");
+			check("real store: the list names the stored daily", JSON.stringify(ls.body?.items) === JSON.stringify([{ id: "2026-12-12", label: "day to 2026.12.12 09:00" }]), JSON.stringify(ls.body));
+			const sv = await get("/api/view/digest");
+			const looked = JSON.parse(fs.readFileSync(path.join(dir, "last-looked.json"), "utf8"));
+			check("real store: the live view builds from the broker now (no stored figures: capacity null) and writes the console's look to last-looked.json",
+				sv.status === 200 && sv.body.kind === "since" && sv.body.capacity === null && /90 % used/.test(JSON.stringify(sv.body.sections)) && looked.console === T && looked.session === undefined, JSON.stringify({ looked, cap: sv.body?.capacity }));
+			const mv2 = JSON.parse(toolText(await mcpCall(createMcp({ ...base, digests: store, tz: TZ } as any), "agent_digest", {})) || "{}");
+			check("real store: agent_digest's live view records the SESSION look beside the console's", mv2.kind === "since" && JSON.parse(fs.readFileSync(path.join(dir, "last-looked.json"), "utf8")).session === T, JSON.stringify(mv2).slice(0, 200));
+		} finally { globalThis.fetch = realFetch2; fs.rmSync(dir, { recursive: true, force: true }); }
+	}
 	const mainSrc4 = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
 	check("main.ts passes the digests object to both the console and the MCP endpoint",
 		/const ui = createUi\(\{[^\n]*\bdigests\b/.test(mainSrc4) && /const mcp = createMcp\(\{[\s\S]{0,200}\bdigests\b/.test(mainSrc4));

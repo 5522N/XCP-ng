@@ -341,6 +341,8 @@ export async function readSources(deps: DigestDeps, from: number, to: number): P
 			const b = body(await get(`capacity?${win}`));
 			if (b.version !== 1 || !isObj(b.temperature)) throw new Malformed("the answer was malformed");
 			const c: Capacity = { version: 1, from: b.from, to: b.to, temperature: b.temperature, ram: b.ram, vcpu: b.vcpu, storage: Array.isArray(b.storage) ? b.storage : [], watts: b.watts };
+			// Task 6a's additions (the top departures, the runway figures) ride along for the stored figures (capacityRaw).
+			for (const k of ["unusual", "runway"] as const) if (b[k] !== undefined) (c as any)[k] = b[k];
 			return c;
 		}, (e) => (isObj(e) && (e as { status?: unknown }).status === 503 ? "metrics off" : reasonOf(e))),
 		source(async () => { const b = await patchP; return str(b.next_run_day) && /^\d{4}-\d{2}-\d{2}$/.test(b.next_run_day) ? b.next_run_day : null; }),
@@ -405,6 +407,51 @@ export function ollamaDigestModel(o: { ollamaUrl: string; model: string; token?:
 export type SinceDigest = Digest & { note?: string };
 export class DigestOffError extends Error { constructor() { super("digest off"); } }
 
+// ------------------------------------------------------------------------------------------------ stored capacity figures
+
+/** Control and format characters to spaces, cut (a stored string never carries one). */
+const cutText = (s: string, n: number) => s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]+/g, " ").trim().slice(0, n);
+const numOrNull = (x: unknown) => (typeof x === "number" && Number.isFinite(x) ? x : null);
+const textOr = (x: unknown, n = 120) => (str(x) ? cutText(x, n) : undefined);
+/** Plain data for the fields whose shape belongs to another task (Task 6a's unusual and runway): numbers, booleans, null and
+ *  cut strings only, at most 4 levels and 50 items a list; anything else is dropped. */
+function plainData(x: unknown, depth = 0): unknown {
+	if (x === null || typeof x === "boolean") return x;
+	if (typeof x === "number") return Number.isFinite(x) ? x : null;
+	if (str(x)) return cutText(x, 120);
+	if (depth >= 4) return undefined;
+	if (Array.isArray(x)) return x.slice(0, 50).map((v) => plainData(v, depth + 1)).filter((v) => v !== undefined);
+	if (isObj(x)) return Object.fromEntries(Object.entries(x).slice(0, 40).filter(([k]) => /^[A-Za-z_][A-Za-z0-9_]{0,40}$/.test(k)).map(([k, v]) => [k, plainData(v, depth + 1)]).filter(([, v]) => v !== undefined));
+	return undefined;
+}
+/**
+ * The capacity NUMBERS as the broker answered them at build time, stored with each daily and weekly digest (`capacity_raw`;
+ * Task 5 review, Important 1). /v1/capacity takes an SR's size and use from XO's CURRENT list, so a table drawn later from a
+ * live read would show today's storage under an old digest's label; the console draws a stored digest's tables from these.
+ * Copied field by field (numbers, and the broker's own short notes and SR names cut), never spread.
+ */
+export function capacityRaw(c: Capacity & { unusual?: unknown; runway?: unknown }): Record<string, unknown> {
+	const t = isObj(c.temperature) ? c.temperature : {};
+	const temperature = Object.fromEntries((["inlet", "cpu1", "cpu2", "ctrl"] as const).filter((k) => isObj(t[k])).map((k) => {
+		const x = t[k] as Record<string, unknown>;
+		return [k, { min: numOrNull(x.min), max: numOrNull(x.max), mean: numOrNull(x.mean), prev_mean: numOrNull(x.prev_mean), change: numOrNull(x.change), ...(textOr(x.note, 60) ? { note: textOr(x.note, 60) } : {}) }];
+	}));
+	const ram = isObj(c.ram) ? (typeof (c.ram as any).total_gib === "number"
+		? { total_gib: numOrNull((c.ram as any).total_gib), configured_gib: numOrNull((c.ram as any).configured_gib), measured_gib: numOrNull((c.ram as any).measured_gib), headroom_gib: numOrNull((c.ram as any).headroom_gib) }
+		: { why: textOr((c.ram as any).why) ?? "unknown" }) : null;
+	const v = isObj(c.vcpu) ? c.vcpu as Record<string, unknown> : {};
+	const vcpu = { host_threads: numOrNull(v.host_threads), vm_vcpus: numOrNull(v.vm_vcpus), ratio: numOrNull(v.ratio), cpu_p95: numOrNull(v.cpu_p95), ...(textOr(v.why) ? { why: textOr(v.why) } : {}) };
+	const storage = (Array.isArray(c.storage) ? c.storage : []).filter(isObj).slice(0, 40).map((s: any) => {
+		const f = isObj(s.forecast) ? s.forecast : {};
+		return { name: textOr(s.name, 80) ?? "?", uuid: str(s.uuid) && /^[0-9a-f-]{36}$/.test(s.uuid) ? s.uuid : null, size_gib: numOrNull(s.size_gib), used_gib: numOrNull(s.used_gib), used_pct: numOrNull(s.used_pct), allocated_gib: numOrNull(s.allocated_gib),
+			forecast: { growth_per_day: numOrNull(f.growth_per_day), days_to_full: numOrNull(f.days_to_full), ...(textOr(f.note, 60) ? { note: textOr(f.note, 60) } : {}) } };
+	});
+	const w = isObj(c.watts) ? c.watts as Record<string, unknown> : {};
+	const out: Record<string, unknown> = { from: numOrNull(c.from), to: numOrNull(c.to), temperature, ram, vcpu, storage, watts: { meter: numOrNull(w.meter), ...(textOr(w.why) ? { why: textOr(w.why) } : {}) } };
+	for (const k of ["unusual", "runway"] as const) if (c[k] !== undefined) { const p = plainData(c[k]); if (p !== undefined) out[k] = p; }
+	return out;
+}
+
 /** Write a file atomically: a temporary file beside it (a dot name, so no digest id matches it), then a rename. */
 function writeAtomic(file: string, text: string) {
 	const tmp = join(file, "..", `.${file.split("/").pop()}.tmp-${process.pid}`);
@@ -464,6 +511,9 @@ export function createDigests(deps: DigestDeps) {
 		const src = await readSources({ ...deps, broker }, due.from, due.to);
 		if (answered === 0) { deps.log(`digest: ${k} ${due.id} not built: the broker did not answer; the next tick tries again`); return; }
 		const d = buildDigest(k, due.from, due.to, src, deps.now());
+		// The window's capacity figures go with the digest (absent when capacity could not be read; the console then says so).
+		// The broker's `from`/`to` echo is replaced by the digest's own window, which is what the figures describe.
+		if (isObj(src.capacity) && !("unreadable" in src.capacity)) (d as any).capacity_raw = { ...capacityRaw(src.capacity as Capacity), from: due.from, to: due.to };
 		d.summary = await summarise(d);
 		mkdirSync(folder(k), { recursive: true });
 		writeAtomic(join(folder(k), `${due.id}.json`), JSON.stringify(d));

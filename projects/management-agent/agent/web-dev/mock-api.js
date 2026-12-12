@@ -70,7 +70,8 @@ function mockMetrics(url) {
 	if (url.searchParams.get("list") === "1") return json({ names: MOCK_METRIC_NAMES });
 	const to = Date.parse(url.searchParams.get("to") ?? "") || Date.now(), from = Date.parse(url.searchParams.get("from") ?? "") || to - 6 * 3600_000;
 	const n = Math.min(Number(url.searchParams.get("points")) || 120, 300);
-	const names = (url.searchParams.get("series") ?? "").split(",").filter(Boolean);
+	// Only series the store knows are answered (as the broker does), so a console asking for a wrong name gets nothing back.
+	const names = (url.searchParams.get("series") ?? "").split(",").filter((n) => MOCK_METRIC_NAMES.includes(n));
 	const series = metricsVariant.v === "empty" ? [] : names.map((name, k) => ({ name, step: to - from > 48 * 3600_000 ? "1h" : to - from > 6 * 3600_000 ? "5m" : "raw",
 		points: Array.from({ length: n }, (_, i) => {
 			if (name === "hw.inlet" && i >= Math.floor(n * 0.45) && i < Math.floor(n * 0.55)) return [Math.round(from + (i / (n - 1)) * (to - from)), null]; // the gap
@@ -95,6 +96,8 @@ const refresh = { runningUntil: 0, last: new Map() };
  *  `log` keeps every /api/view/digest query string (the ui-test checks a repaint passes the window's start back). */
 export const digestVariant = { v: "on" };
 export const digestLog = [];
+/** Every /api/view/capacity query string: a stored digest must never ask for it (it carries its own figures). */
+export const capacityLog = [];
 /** /api/view/digest and /api/view/digests as the agent answers them (ui.ts): since (with or without a start), daily, weekly. */
 function mockDigest(p, url) {
 	if (digestVariant.v === "off") return json({ mode: "off" });
@@ -152,6 +155,7 @@ export async function mockApi(path, opts = {}) {
 				return json(availVariant.v === "empty" ? (url.searchParams.get("format") === "csv" ? { format: "csv", csv: "vm,uuid,from,to,minutes,cls,cause,source\n" } : { rows: [] }) : mockArcGaps(url.searchParams.get("format")));
 			}
 			case "capacity": {
+				capacityLog.push(url.search);
 				if (digestVariant.v === "capoff") return json({ error: "broker: metrics off" }, 502);
 				const to = Date.parse(url.searchParams.get("to") ?? "") || Date.now(), from = Date.parse(url.searchParams.get("from") ?? "") || to - 86_400_000;
 				return json(MOCK_DIGEST.capacity(from, to));
