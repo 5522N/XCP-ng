@@ -166,3 +166,29 @@ as a table. Text-only rendering for every label.
 6. **Agent state.** Reports, the ledger and duty statuses are read in-process by the agent; no broker round trip.
 7. **Patch day** comes from `/v1/patch-status` (its schedule), never recomputed.
 8. **Time zone.** The container's `TZ` (Europe/London), with tests across the change to and from summer time.
+
+## Ambitions (owner, 2026-12-12 21:0x: "Be ambitious, push the envelope and let's see what can be done")
+
+Inside the approved design: facts from code, never pushed, no kWh, no actions run by the digest.
+
+1. **What is unusual.** Each digest ranks the top 3 departures from normal, computed in code: every non-sandbox VM's CPU,
+   memory, disk and network, and every hardware temperature, against its own 30-day baseline for the same hour of day
+   (robust z-score: median and MAD from the hourly tier). Shown only above a threshold (|z| ≥ 3 for 2 hours or more), with the
+   series, how far and since when, and a sparkline in the console. "Nothing unusual" is a valid and common answer.
+2. **Runway.** Capacity turned into dates and plain answers: "storage <SR> full around <date> at this week's rate"; "room for
+   <n> more VMs of the median size (RAM-bound)"; thermal margin = the smallest distance of any sensor's 95th percentile to
+   its critical limit (from the iLO's thresholds), and its change against the previous 4 weeks. These are the replacement-host
+   and cooling numbers the roadmap asked for. Once a year of data exists, the weekly digest also compares the same week last year.
+3. **Handled without you.** What the system did on its own in the period, counted from records: autopilot fixes, guard
+   containments, reports opened and closed with no owner action, triage runs, plans retried. The point is to show the owner
+   that being out of the loop is working, and where it is not (anything that needed them).
+4. **Reliability trends (weekly).** From the reports state and the availability history: incidents per week, mean time to
+   close, known-pattern share, per-VM unplanned downtime, over the last 12 weeks, as small multiples in the console.
+5. **Decisions due.** A small local file of the owner's pending decisions with dates (`decisions.json` in the agent volume,
+   written only through `cli.ts decision add|done`; the first entry: the hardware act-mode review around 2026-12-15). The
+   digest lists those due within 7 days and overdue ones first.
+6. **New since the last digest.** Every line carries a marker: new, still open, or resolved since the previous digest of
+   the same kind, so a reader skims only what moved. Resolved items show once, then drop.
+7. **Session brief.** `agent_digest` with `kind: "since"` also returns a three-item "start here" list for a Claude Code
+   session, chosen by code in this order: an approval waiting, a decision due, an open serious report, an unusual departure,
+   a due item. The session reads that list first.
