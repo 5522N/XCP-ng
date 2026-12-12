@@ -421,6 +421,40 @@ await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); awa
 check("firmware: before any check the section says not checked yet and shows no rows", /not checked yet/.test(await ev(`document.querySelector("#hw-firmware").textContent`)) && (await ev(`document.querySelectorAll("#hw-firmware .fw-row").length`)) === 0);
 await ev(`(window.__mock.fwVariant.v = "ok", true)`);
 
+// VM history and availability (roadmap 2.5 / 2.6): the fleet column and badge, the inspector's History tab, the host tab's Arc gaps.
+await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(900);
+check("fleet shows the 7-day availability and the badge text from the API",
+	(await ev(`document.querySelector('tr.vrow[data-vm="web-01"] td[data-col="avail"]')?.textContent`)) === "99.87 %"
+	&& /^down \d+ min, unplanned$/.test(await ev(`document.querySelector('tr.vrow[data-vm="web-01"] .avbadge')?.textContent ?? ""`))
+	&& /^back since \d\d:\d\d, down 5 min, planned$/.test(await ev(`document.querySelector('tr.vrow[data-vm="db-01"] .avbadge')?.textContent ?? ""`))
+	&& (await ev(`document.querySelector('tr.vrow[data-vm="web-02"] td[data-col="avail"]')?.textContent`)) === "100 %"
+	&& (await ev(`document.querySelector('tr.vrow[data-vm="web-02"] .avbadge') === null`)) === true
+	&& (await ev(`document.querySelector('tr.vrow[data-vm="sbx-alpha-01"] td[data-col="avail"]')?.textContent`)) === "—"
+	&& (await ev(`window.__mock.availLog.some((q) => q === "availability?days=7")`)) === true);
+await ev(`document.querySelector('tr.vrow[data-vm="web-01"]').click(), true`); await wait(500);
+await ev(`document.querySelector("#itab-history").click(), true`); await wait(700);
+check("inspector History lists outages newest first with class and cause",
+	await ev(`(() => { const rows = [...document.querySelectorAll("#insp-body .history-table tbody tr")]; if (rows.length !== 3) return false; const c = (i, j) => rows[i].children[j].textContent;
+		return c(0, 1) === "open" && /unplanned/.test(c(0, 3)) && /autopilot restart web-01/.test(c(0, 4))
+		&& /planned/.test(c(1, 3)) && !/unplanned/.test(c(1, 3)) && /re-classed/.test(c(1, 3)) && /re-classed by owner: owner rebooted it/.test(c(1, 5))
+		&& /plan p-<b>mock<\\/b>0001/.test(c(2, 4)); })()`));
+check("record text is rendered as text (a cause ref holding <b> shows the characters)",
+	(await ev(`document.querySelectorAll("#insp-body b, #insp-body i").length`)) === 0 && /p-<b>mock<\/b>0001/.test(await ev(`document.querySelector("#insp-body").textContent`)) && /<i>by hand<\/i>/.test(await ev(`document.querySelector("#insp-body").textContent`)));
+await key("Escape");
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(1200);
+check("Arc gaps panel renders rows, still-open and markup-as-text",
+	await ev(`(() => { const rows = [...document.querySelectorAll("#arc-gaps .arc-table tbody tr")]; return rows.length === 3 && rows[2].children[2].textContent === "still open" && /<b>x<\\/b>/.test(rows[1].children[5].textContent) && document.querySelectorAll("#arc-gaps b").length === 0; })()`));
+await ev(`(window.__clip = null, Object.defineProperty(navigator, "clipboard", { value: { writeText: async (t) => { window.__clip = t; } }, configurable: true }), true)`);
+await ev(`document.querySelector("#arc-copy").click(), true`); await wait(600);
+check("Arc gaps: Copy as CSV puts the CSV on the clipboard (the csv field of the route's answer)",
+	(await ev(`typeof window.__clip === "string" && window.__clip.startsWith("vm,uuid,from,to,minutes,cls,cause,source\\n") && window.__clip.split("\\n").length === 5`)) === true
+	&& (await ev(`window.__mock.availLog.some((q) => q.startsWith("arc-gaps?format=csv&from="))`)) === true && /Copied/.test(await ev(`document.querySelector("#arc-gaps-out").textContent`)));
+await ev(`(window.__mock.availVariant.v = "error", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(900);
+check("availability route failing: the fleet table still has its rows and the column shows a dash, no badge",
+	(await rowNames()).length >= 20 && (await ev(`document.querySelector('tr.vrow[data-vm="web-01"] td[data-col="avail"]')?.textContent`)) === "—" && (await ev(`document.querySelectorAll(".avbadge").length`)) === 0);
+await ev(`(window.__mock.availVariant.v = "ok", true)`);
+
 check("mock-up: no exceptions or console errors", problems.length === 0, problems.join(" | "));
 
 // ==== part 2: the real modules under the production CSP ===============================================================

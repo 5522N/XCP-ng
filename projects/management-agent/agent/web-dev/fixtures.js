@@ -339,3 +339,63 @@ export const MOCK_METRIC_NAMES = [
 	"hw.inlet", "hw.cpu1", "hw.cpu2", "hw.ctrl", "hw.ctrl.slot", "hw.pcizone.max", "hw.psu.watts", ...[1, 2, 3, 4, 5, 6].map((n) => `hw.fan.${n}`),
 	...MOCK_METRIC_UUIDS.flatMap((u) => ["cpu", "mem_used_mib", "disk_read_bps", "disk_write_bps", "net_rx_bps", "net_tx_bps"].map((m) => `vm.${u}.${m}`)),
 ];
+
+// ---- VM history and availability (roadmap 2.5 / 2.6): GET /v1/availability, /outages, /arc-gaps ---------------------
+// Shaped as the broker's availability-wire.ts answers them. Placeholder VMs only. web-01 has an OPEN unplanned outage
+// (badge "down N min, unplanned") and three recorded outages, one re-classed by the owner and one whose cause ref carries
+// markup (it must stay text); db-01 is back after a planned outage (the "back since" badge); web-02 has no outage; the
+// sandboxes are not in the answer (the broker leaves them out), so their column reads "—".
+const AV_MIN = 60_000;
+const avUuid = (name) => MOCK_VMS.find((v) => v.name === name)?.uuid;
+const AV_OUTAGES = () => {
+	const t = Date.now();
+	const o = (id, name, startMin, endMin, cause, over = {}) => ({ id, uuid: avUuid(name), name, start: t - startMin * AV_MIN, end: endMin === null ? null : t - endMin * AV_MIN, startExact: true, endExact: endMin !== null,
+		endKind: endMin === null ? null : "started", notWatchedMs: 0, cause, source: "live", mark: null, ...over });
+	return [
+		o(7, "web-01", 12, null, { cls: "unplanned", kind: "autopilot", ref: "restart web-01", text: "restarted by the autopilot after it stopped answering" }),
+		o(6, "web-01", 3 * 24 * 60 + 30, 3 * 24 * 60, { cls: "unexplained", kind: "none", ref: "", text: "no plan, lock or patch run covers it" },
+			{ mark: { cls: "planned", why: "owner rebooted it for a kernel test <i>by hand</i>", at: t - 2 * 24 * 60 * AV_MIN } }),
+		o(5, "web-01", 5 * 24 * 60 + 8, 5 * 24 * 60, { cls: "planned", kind: "plan", ref: "p-<b>mock</b>0001", text: "plan p-<b>mock</b>0001: clean reboot" }),
+		o(4, "db-01", 95, 90, { cls: "planned", kind: "patch", ref: "patch-2026-12", text: "monthly patch run" }),
+		o(3, "web-02", 20 * 24 * 60 + 15, 20 * 24 * 60, { cls: "unplanned", kind: "host-restart", ref: "host", text: "the host restarted" }, { source: "backfill", startExact: false, endExact: false }),
+	];
+};
+const avFigures = (name, days) => {
+	const down = { planned: 0, unplanned: 0, unexplained: 0 };
+	let up = 100;
+	if (name === "web-01") { down.unplanned = 12 * AV_MIN; down.planned = 8 * AV_MIN; up = days === 7 ? 99.87 : 99.71; }
+	if (name === "db-01") { down.planned = 5 * AV_MIN; up = 99.95; }
+	return { uuid: avUuid(name), days, upPct: up, downMs: down, notWatchedMs: 0, haltedSince: null };
+};
+/** GET /api/view/availability?vm=&days= */
+export function mockAvailability(vm, days = 7) {
+	const outs = AV_OUTAGES();
+	const vms = MOCK_VMS.filter((v) => !v.tags.includes("sandbox") && (!vm || v.name === vm || v.uuid === vm)).map((v) => {
+		const mine = outs.filter((o) => o.uuid === v.uuid && Date.now() - o.start <= days * 86400_000);
+		const open = mine.find((o) => o.end === null) ?? null, last = mine.find((o) => o.end !== null) ?? null;
+		const cls = (o) => o.mark?.cls ?? o.cause.cls;
+		const hhmm = (ms) => new Date(ms).toTimeString().slice(0, 5);
+		const badge = open ? `down ${Math.round((Date.now() - open.start) / AV_MIN)} min, ${cls(open)}`
+			: last && Date.now() - last.end <= 3 * 3600_000 ? `back since ${hhmm(last.end)}, down ${Math.round((last.end - last.start) / AV_MIN)} min, ${cls(last)}` : null;
+		return { uuid: v.uuid, name: v.name, figures: avFigures(v.name, days), open, last, badge };
+	});
+	return { vms };
+}
+/** GET /api/view/outages?vm=&from=&to= : newest first. */
+export function mockOutages(vm) {
+	const uuid = vm ? MOCK_VMS.find((v) => v.name === vm || v.uuid === vm)?.uuid : null;
+	return { outages: AV_OUTAGES().filter((o) => !uuid || o.uuid === uuid) };
+}
+/** GET /api/view/arc-gaps?format=&from=&to= : rows, or {format:"csv", csv}. One cause carries markup (it must stay text). */
+export function mockArcGaps(format) {
+	const iso0 = (h) => new Date(Date.now() - h * 3600_000).toISOString();
+	const rows = [
+		{ vm: "web-01", uuid: avUuid("web-01"), from: iso0(72), to: iso0(71.5), minutes: 30, cls: "planned", cause: "owner rebooted it for a kernel test", source: "outage" },
+		{ vm: "db-01", uuid: avUuid("db-01"), from: iso0(40), to: iso0(30), minutes: 600, cls: "unexplained", cause: "Arc agent not Connected (Expired x2); bounds are the inventory reads around it <b>x</b>", source: "arc-disconnected" },
+		{ vm: "web-02", uuid: avUuid("web-02"), from: iso0(5), to: "", minutes: 300, cls: "unexplained", cause: "Arc agent not Connected (Disconnected x3); bounds are the inventory reads around it", source: "arc-disconnected" },
+	];
+	if (format !== "csv") return { rows };
+	const head = "vm,uuid,from,to,minutes,cls,cause,source";
+	const q = (s) => (/[",]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
+	return { format: "csv", csv: [head, ...rows.map((r) => [r.vm, r.uuid, r.from, r.to, r.minutes, r.cls, r.cause, r.source].map((x) => q(String(x))).join(","))].join("\n") + "\n" };
+}

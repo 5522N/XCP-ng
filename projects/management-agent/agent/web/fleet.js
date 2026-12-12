@@ -11,11 +11,37 @@
 //   data changed is rebuilt, so the filter, sort, selection, the keyboard cursor, the open inspector and the scroll
 //   position all survive. View state (filters, sort, group-by, search) is kept in localStorage and validated on load.
 // - Columns drop progressively as the panel narrows (CSS container queries on .fleet, app.css), never the name.
+// - Availability (VM history, roadmap 2.5): the "7 d" column shows each VM's up percentage over the last 7 days and, beside
+//   the name, a badge while it is down or just came back ("down 12 min, unplanned"), both from GET /api/view/availability.
+//   They are fetched beside the VM list on every refresh; when that route fails or is off the column shows "—" and the
+//   table works as before. Every value is set as text (the badge text is the broker's, built from record fields).
 // - Keys (when no text field has focus and the tab is on show): j/k or ↓/↑ move the cursor, Enter opens the
 //   inspector, x or Space ticks the row, / focuses the search, Esc in the search clears it.
 
-import { $, $$, h, api, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks } from "./core.js";
+import { $, $$, h, api, view, fmtDate, fmtDur, ago, plural, loadPref, savePref, oneOf, hooks } from "./core.js";
 import { fleet, loadFleet, ISSUES, summaryTotal, SUMMARY_NOTE } from "./model.js";
+
+// ---- availability (7 days) ---------------------------------------------------------------------------------------------
+/** uuid → the broker's entry { figures: { upPct, downMs, notWatchedMs, haltedSince }, open, last, badge } for the 7-day window. */
+const avail = new Map();
+/** Why the figures are missing, when the whole route failed or answered "availability unavailable" (null = fine). */
+let availError = null;
+/** The entry for a VM (by uuid), or undefined. Shared with the inspector. */
+export const availOf = (uuid) => avail.get(uuid);
+/** The cause class a badge or an outage ends in: "planned", "unplanned" or "unexplained" (the last word of the broker's badge text). */
+export const badgeClass = (text) => /\b(unplanned|unexplained|planned)\s*$/.exec(String(text ?? ""))?.[1] ?? null;
+/** Class → the marker tone the console already has: unplanned is bad, unexplained a warning, planned plain. */
+export const classTone = (cls) => (cls === "unplanned" ? "bad" : cls === "unexplained" ? "warn" : "");
+const isoOf = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+const minOf = (ms) => `${Math.round((ms ?? 0) / 60_000)} min`;
+async function loadAvailability() {
+	try {
+		const r = await view("availability", "?days=7");
+		if (r?.error) { avail.clear(); availError = String(r.error); return; }
+		avail.clear(); availError = null;
+		for (const e of r?.vms ?? []) if (e && typeof e.uuid === "string") avail.set(e.uuid, e);
+	} catch (e) { avail.clear(); availError = e.message; }
+}
 
 // ---- view state --------------------------------------------------------------------------------------------------
 const POWER = { all: "all", running: "running", halted: "off" };
@@ -29,6 +55,7 @@ const SORT = {
 	ip: (r) => (r.ip ? r.ip.split(".").reduce((n, x) => n * 256 + Number(x || 0), 0) : Infinity),
 	res: (r) => (r.vcpus ?? 0) * 1e4 + (r.memGib ?? 0), uptime: (r) => r.upS ?? -1,
 	patch: (r) => (r.security ?? 0) * 1e4 + (r.pending ?? -1) + (r.rebootNeeded ? 0.5 : 0), units: (r) => r.watchedDown.length * 100 + r.failedUnits.length,
+	avail: (r) => avail.get(r.uuid)?.figures?.upPct ?? Infinity,
 	flags: (r) => r.tags.filter((t) => !TAG_HIDDEN(t)).join(" "),
 };
 const DEFAULT_VIEW = { q: "", issue: null, power: "all", os: "all", role: "all", policy: "all", group: "none", sort: "name", dir: 1 };
@@ -49,6 +76,7 @@ const COLS = [
 	{ col: "ip", label: "ip", sort: "ip" },
 	{ col: "res", label: "cpu·ram", sort: "res", title: "vCPUs · memory (GiB)" },
 	{ col: "uptime", label: "up", sort: "uptime", title: "Time since the VM started" },
+	{ col: "avail", label: "7 d", sort: "avail", title: "Up percentage over the last 7 days (the broker's outage history); hover for the minutes down by class. A badge beside the name shows a VM that is down or just came back" },
 	{ col: "patch", label: "patch", sort: "patch", title: "Updates pending · security · reboot ↻ · kernel behind K · this month's patch run" },
 	{ col: "units", label: "units", sort: "units", title: "Watched units active / watched · failed units" },
 	{ col: "flags", label: "flags", sort: "flags", title: "XO tags, short" },
@@ -137,9 +165,27 @@ function flagsCell(r) {
 	if (shown.length > 3) chips.push(mk(`+${shown.length - 3}`, "chip dim", shown.slice(3).join(", ")));
 	return chips;
 }
+/** The 7-day cell: the up percentage (hover: minutes down by class and not watched), "halted" for a VM halted since it was
+ *  first seen, "—" when the broker has no figure. */
+function availCell(r) {
+	const f = avail.get(r.uuid)?.figures;
+	if (!f) return [mk("—", "dim", availError ? `Availability not available: ${availError}` : r.sandbox ? "Sandboxes keep no history" : "No availability figure for this VM yet")];
+	if (typeof f.upPct !== "number") {
+		return [f.haltedSince ? mk("halted", "dim", `Halted since ${fmtDate(isoOf(f.haltedSince.at))} (${f.haltedSince.cls})`) : mk("—", "dim", "No figure: the VM has not been watched long enough")];
+	}
+	const d = f.downMs ?? {};
+	return [h("span", { class: `num${f.upPct < 99 ? " bad-text" : ""}`, title: `Down in 7 days: planned ${minOf(d.planned)}, unplanned ${minOf(d.unplanned)}, unexplained ${minOf(d.unexplained)}; not watched ${minOf(f.notWatchedMs)}`, text: `${f.upPct >= 99.995 ? "100" : f.upPct.toFixed(2)} %` })];
+}
+/** The badge beside the name: only while the VM is down or came back recently (the broker decides and words it). */
+function availBadge(r) {
+	const b = avail.get(r.uuid)?.badge;
+	if (!b) return null;
+	const e = avail.get(r.uuid);
+	return mk(String(b), `avbadge ${classTone(badgeClass(b))}`.trim(), e.open ? "Down now: open outage in the history" : "Came back recently: see the History tab of the inspector");
+}
 function rowData(r) {
 	const others = r.networks.length > 1 ? r.networks.map((n) => n.network) : null;
-	return { r, sig: JSON.stringify([r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at]), others };
+	return { r, sig: JSON.stringify([r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at, avail.get(r.uuid)?.figures?.upPct ?? null, avail.get(r.uuid)?.figures?.haltedSince?.at ?? null, avail.get(r.uuid)?.badge ?? null, availError]), others };
 }
 function buildRow({ r, sig, others }) {
 	const td = (col, ...kids) => h("td", { "data-col": col }, ...kids);
@@ -148,11 +194,12 @@ function buildRow({ r, sig, others }) {
 	const tr = h("tr", { class: `vrow${r.running ? "" : " off"}`, "data-vm": r.name, "data-sig": sig, tabindex: "-1", "aria-selected": ui.selected.has(r.name) ? "true" : "false" },
 		td("sel", box),
 		td("state", h("span", { class: `pstate ${String(r.power).toLowerCase()}`, title: r.power }, h("span", { class: "sr-only", text: r.power }))),
-		td("name", h("span", { class: "vname", text: r.name }), others ? h("span", { class: "mh", title: `On ${others.length} networks: ${others.join(", ")}`, text: `+${others.length - 1}` }) : null),
+		td("name", h("span", { class: "vname", text: r.name }), others ? h("span", { class: "mh", title: `On ${others.length} networks: ${others.join(", ")}`, text: `+${others.length - 1}` }) : null, availBadge(r)),
 		td("os", h("span", { title: r.os ?? "", text: r.osShort })),
 		td("ip", r.ip ?? "—"),
 		td("res", h("span", { title: `${r.vcpus ?? "?"} vCPU · ${r.memGib ?? "?"} GiB`, text: `${r.vcpus ?? "?"}·${r.memGib ?? "?"}` })),
 		td("uptime", r.running ? fmtDur(r.upS) : "—"),
+		td("avail", ...availCell(r)),
 		td("patch", ...patchCell(r)),
 		td("units", ...unitsCell(r)),
 		td("flags", ...flagsCell(r)));
@@ -362,7 +409,8 @@ export async function renderFleet() {
 	const body = $("#tab-fleet");
 	if (!ui.built) buildSkeleton(body);
 	const sc = $("#fleet-scroll"), top = sc.scrollTop;
-	await loadFleet();
+	// The availability figures come beside the VM list; a failure there never fails the fleet (the column shows "—").
+	await Promise.all([loadFleet(), loadAvailability()]);
 	// Forget ticks for VMs that no longer exist.
 	for (const n of [...ui.selected]) if (!fleet.byName.has(n)) ui.selected.delete(n);
 	paint();

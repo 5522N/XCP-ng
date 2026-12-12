@@ -67,7 +67,8 @@ const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "t
 /** The verbs of the host plans that run for minutes to days: the console shows them as a running card (GET /api/approvals `running`). */
 const HOST_PLAN_VERBS = new Set(["host_maintenance", "host_guests_up", "host_firmware"]);
 const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock",
-	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes", "hardware", "firmware", "metrics"]);
+	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes", "hardware", "firmware", "metrics",
+	"availability", "outages", "arc-gaps"]);
 /** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
  *  list (404 for an unknown VM); the agent only refuses names that could change the path. */
 const VM_VIEWS: Record<string, (encoded: string) => string> = {
@@ -108,11 +109,45 @@ function metricsViewPath(params: URLSearchParams): { path: string } | { error: s
 	return { path: parts.length ? `metrics?${parts.join("&")}` : "metrics" };
 }
 
+/** The console's availability views (VM history and availability, roadmap 2.5/2.6). Each takes only the parameters named here,
+ *  each validated; everything else is dropped, so nothing from the page can change the broker path or add a parameter.
+ *    availability  ?vm=<uuid|name>&days=7|30      -> /v1/availability   (7-day figures and the badge, one VM or all)
+ *    outages       ?vm=&from=&to=                 -> /v1/availability/outages   (a VM's history, newest first)
+ *    arc-gaps      ?format=json|csv&from=&to=     -> /v1/availability/arc-gaps  (the CSV comes back inside the JSON)
+ *  A bad value is refused (400) rather than dropped, except a loose from/to, which is dropped (the broker then uses its
+ *  default range), as for metrics. */
+const AV_PATHS: Record<string, string> = { availability: "availability", outages: "availability/outages", "arc-gaps": "availability/arc-gaps" };
+function availabilityViewPath(verb: string, params: URLSearchParams): { path: string } | { error: string } {
+	const parts: string[] = [];
+	const vm = params.get("vm");
+	if (vm !== null && vm !== "") {
+		if (!validVmName(vm)) return { error: "bad VM name" };
+		parts.push(`vm=${encodeURIComponent(vm)}`);
+	}
+	if (verb === "availability") {
+		const days = params.get("days");
+		if (days !== null && days !== "") { if (days !== "7" && days !== "30") return { error: "days must be 7 or 30" }; parts.push(`days=${days}`); }
+	} else {
+		for (const k of ["from", "to"]) {
+			const v = params.get(k);
+			if (v !== null && ISO_8601.test(v) && Number.isFinite(Date.parse(v))) parts.push(`${k}=${encodeURIComponent(v)}`);
+		}
+	}
+	if (verb === "arc-gaps") {
+		const f = params.get("format");
+		if (f !== null && f !== "") { if (f !== "json" && f !== "csv") return { error: "format must be json or csv" }; parts.push(`format=${f}`); }
+	}
+	// Only the availability and outages views take a VM; arc-gaps is fleet-wide, so a vm for it is dropped.
+	const kept = verb === "arc-gaps" ? parts.filter((x) => !x.startsWith("vm=")) : parts;
+	return { path: kept.length ? `${AV_PATHS[verb]}?${kept.join("&")}` : AV_PATHS[verb] };
+}
+
 /** The broker path for a console view, or why it is refused. `verb` must already be in VIEW_VERBS. Exported for tests. */
 export function viewPath(verb: string, params: URLSearchParams): { path: string } | { error: string } {
 	if (!VIEW_VERBS.has(verb)) return { error: "no such view" };
 	if (verb === "log") return { path: `log?entries=${Math.min(Math.max(Number(params.get("entries") ?? 12) || 12, 1), 50)}` };
 	if (verb === "metrics") return metricsViewPath(params);
+	if (Object.hasOwn(AV_PATHS, verb)) return availabilityViewPath(verb, params);
 	if (Object.hasOwn(VM_VIEWS, verb)) {
 		const name = params.get("name") ?? "";
 		if (!validVmName(name)) return { error: "bad VM name" };
@@ -443,7 +478,8 @@ export function createUi(d: Deps) {
 			const ttl = VIEW_TTL[m[1]] ?? 10_000;
 			// Metrics views are never cached: their key carries from/to (which move on every call), so they would never hit,
 			// and each stored one only crowds the small cache that the fixed views share.
-			const cached = m[1] !== "metrics";
+			// The availability views are not cached either (their answer carries "now": a badge's minutes, an open outage's length).
+			const cached = m[1] !== "metrics" && !Object.hasOwn(AV_PATHS, m[1]);
 			const hit = cached ? viewCache.get(verb) : undefined;
 			try {
 				if (hit && Date.now() - hit.at < ttl) { json(res, 200, await finish(hit.body)); return true; }
@@ -452,7 +488,7 @@ export function createUi(d: Deps) {
 				json(res, 200, await finish(body));
 			}
 			// The broker's 400 (bad name) and 404 (unknown VM) pass through; anything else is the broker or XO being away.
-			catch (e: any) { json(res, [400, 404].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
+			catch (e: any) { json(res, [400, 404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
 		// ---- phase 9: ask the broker for a fresh inventory collection (all VMs, or one). Read-only on the guests, so no
