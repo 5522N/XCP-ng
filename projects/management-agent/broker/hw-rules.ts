@@ -29,7 +29,10 @@ export type Readings = {
 	/** sources that could not be read this time ("ilo", "thermal", "system", "power", "iml", "iel", "dom0"): never treated as OK */
 	stale: string[];
 };
-export type Finding = { key: string; level: Level; text: string };
+/** criticalReading (roadmap 2.3, review I1): set on a temperature finding whose reading is AT its critical limit but which is
+ *  graded "alert" for now by the two-reading debounce (A1 must not act on one spike). It is still a critical temperature:
+ *  the incident reports gate never holds its push. */
+export type Finding = { key: string; level: Level; text: string; criticalReading?: true };
 export type HwConfig = {
 	enabled: boolean; overheat: "observe" | "act"; hung: "observe" | "act";
 	/** the RAID controller's fixed limits in degrees C (the owner's override of the percentage rule) */
@@ -219,7 +222,7 @@ export function pctOfCritical(r: Readings): number {
  */
 export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev): { findings: Finding[]; prev: Prev; newLog: LogEntry[] } {
 	const findings: Finding[] = [];
-	const add = (key: string, level: Level, text: string) => { findings.push({ key, level, text }); };
+	const add = (key: string, level: Level, text: string, criticalReading = false) => { findings.push(criticalReading ? { key, level, text, criticalReading: true } : { key, level, text }); };
 
 	// A source that could not be read is a finding of its own and is never taken as "all fine" or "all cold".
 	for (const s of r.stale) add(`stale:${s}`, "alert", `cannot read ${s}: its readings are not trusted`);
@@ -260,7 +263,7 @@ export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev)
 			hot[s.name] = raw === "critical" ? (prev.hot[s.name] ?? 0) + 1 : 0;
 			if (raw === "info") continue;
 			const level: Level = raw === "critical" && hot[s.name] < 2 ? "alert" : raw;
-			add(`temp:${s.name}`, level, `${s.name} at ${s.c} C, ${Math.round(pct)} % of its ${s.critical} C limit`);
+			add(`temp:${s.name}`, level, `${s.name} at ${s.c} C, ${Math.round(pct)} % of its ${s.critical} C limit`, raw === "critical" && level === "alert");
 		}
 	}
 	if (!r.stale.includes("dom0") && r.ctrl === null && base.ctrlSlot !== undefined) {
@@ -282,7 +285,7 @@ export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev)
 			hot.ctrl = raw === "critical" ? (prev.hot.ctrl ?? 0) + 1 : 0;
 			if (raw !== "info") {
 				const level: Level = raw === "critical" && hot.ctrl < 2 ? "alert" : raw;
-				add("temp:ctrl", level, `RAID controller at ${c} C (limits ${cfg.ctrl.watch}/${cfg.ctrl.alert}/${cfg.ctrl.critical} C)`);
+				add("temp:ctrl", level, `RAID controller at ${c} C (limits ${cfg.ctrl.watch}/${cfg.ctrl.alert}/${cfg.ctrl.critical} C)`, raw === "critical" && level === "alert");
 			}
 		}
 	}

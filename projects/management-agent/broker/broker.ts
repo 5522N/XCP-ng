@@ -1969,6 +1969,7 @@ function hardwareDeps() {
 		lock: () => hardwareLock(),
 		// Roadmap 2.3: true while the agent's reports are on and it said so under 3 minutes ago (POST /v1/reports/alive).
 		reportsGateActive: (now: number) => reportsGate.active(now),
+		reportsGateStatus: (now: number) => reportsGate.status(now),
 		// The Pushover sender (push.ts): Keychain PUSHOVER_APP_TOKEN / PUSHOVER_USER_KEY / PUSHOVER_E2E_KEY; any failure falls
 		// back to the Mac's notification centre and one LOG.md line an hour. Site values (addresses, MACs, VM names of the
 		// last vms() read, the host's name) are scrubbed out of every text.

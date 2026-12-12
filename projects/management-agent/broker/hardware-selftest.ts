@@ -539,6 +539,7 @@ async function hardwareLoopSelftest(check: Check) {
 			logmd: async (t: string) => { e.logs.push(t); },
 			changesmd: async (what: string) => { e.changes.push(what); },
 			notify: async (_title: string, t: string) => { e.notes.push(t); },
+			...((e as any).gateStatus ? { reportsGateStatus: (now: number) => (e as any).gateStatus(now) } : {}),
 			reportsGateActive: (now: number) => { if (typeof e.gate === "function") return e.gate(now); if (e.gate === "throw") throw new Error("gate unreadable"); return e.gate === true; },
 			...(e.metrics ? { metrics: {
 				add: (xs: { series: string; at: number; value: number }[]) => { if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.samples.push(...xs); },
@@ -1197,6 +1198,28 @@ async function hardwareLoopSelftest(check: Check) {
 			em.onVms = () => { em.t += 5_000; g.alive({ mode: "on" }, em.t); };
 			setSlot(em, 76); await step(em, hm);
 			check("2.3 gate: an alive call made during the tick (newer than the tick's start) holds that tick's alert", n(em, 1, /RAID controller/) === 0, JSON.stringify(em.pushes));
+			// Fix round 1 (review I1): a reading AT a critical limit is graded alert for one reading (the A1 debounce), but it is a
+			// critical temperature: it pushes at once under the gate (priority 1, as today), then priority 2 on the second reading.
+			const ec = newEnv(); const hc = mk(ec); ec.gate = true;
+			await hc.slowTick(); await step(ec, hc); setSlot(ec, 81); await step(ec, hc);
+			const first = n(ec, 1, /^RAID controller at 81/);
+			await step(ec, hc);
+			check("2.3 gate (I1): a first reading at a critical limit pushes at once (priority 1) under the gate; the second pushes priority 2",
+				first === 1 && n(ec, 2, /^RAID controller at 81/) === 1, JSON.stringify(ec.pushes.map((p) => [p.prio, p.text.slice(0, 40)])));
+			const es = newEnv(); const hs = mk(es); es.gate = true;
+			await hs.slowTick(); await step(es, hs); setSlot(es, 81); await step(es, hs); setSlot(es, 70); await step(es, hs, 2);
+			check("2.3 gate (I1): a one-reading spike to a critical limit that drops back still reached the phone (priority 1)",
+				n(es, 1, /^RAID controller at 81/) === 1 && n(es, 2, /RAID controller/) === 0, JSON.stringify(es.pushes.map((p) => [p.prio, p.text.slice(0, 40)])));
+			// Review M2 (controller ruling): the gate is visible in the hardware status, with the pushes held since start.
+			const ev = newEnv(); const gv = createReportsGate();
+			ev.gate = (t: number) => gv.active(t); (ev as any).gateStatus = (t: number) => gv.status(t);
+			const hv = mk(ev);
+			await hv.slowTick(); await step(ev, hv); gv.alive({ mode: "on" }, ev.t); setSlot(ev, 76); await step(ev, hv);
+			const rg: any = (hv.status() as any).reports_gate;
+			const plain: any = (mk(newEnv()).status() as any).reports_gate;
+			check("2.3 gate (M2): hardware status shows reports_gate { active, mode, last_alive, held_since_start }",
+				rg?.active === true && rg?.mode === "on" && typeof rg?.last_alive === "string" && rg?.held_since_start === 1
+				&& plain?.active === false && plain?.mode === null && plain?.last_alive === null && plain?.held_since_start === 0, JSON.stringify({ rg, plain }));
 		}
 		// ---- task review round 2: A1 episodes, re-run pushes, timed-out shutdowns, the start gate on a hung controller ----
 		{

@@ -67,6 +67,9 @@ export type HardwareDeps = {
 	 *  critical findings and every action push (A1/A1b/A2, the SITE_XO_UUID notices, WOULD-act, breaker) push as before.
 	 *  Optional: absent or throwing counts as false (push as today, the safe direction). */
 	reportsGateActive?: (now: number) => boolean;
+	/** Roadmap 2.3 (review M2): the gate as the broker holds it, shown in status() as reports_gate (with the pushes held since
+	 *  start). Optional: absent -> inactive, no mode, no alive call. */
+	reportsGateStatus?: (now: number) => { gate: boolean; mode: string | null; last_alive: string | null };
 	/** Wave 1.1: the history store (metrics.ts), or undefined (METRICS_OFF=1, self-tests): then nothing is recorded and the
 	 *  BIOS setting is never read. Every call is wrapped here too: a throwing store never stops a tick. */
 	metrics?: { add: (samples: Sample[]) => void; mark: (m: Marker) => void; query?: (q: MetricsQuery) => MetricsResult; ok?: () => boolean };
@@ -216,6 +219,8 @@ export function createHardware(d: HardwareDeps) {
 		a2ap: null,
 	});
 	let S = fresh();
+	/** Roadmap 2.3: ordinary alert pushes held by the incident reports gate since this monitor started (memory only). */
+	let reportsHeld = 0;
 	let stateLost: string | undefined, saveError: string | undefined, stateLostAck: string | undefined, markWritten = existsSync(markFile);
 	// Present but unreadable, or missing after earlier runs: never start again as if nothing had happened. A lost lastResetAt
 	// or a2 must not allow a second reset, so the breaker goes on (only the owner resets it) and the owner is told. A1 (guest
@@ -912,7 +917,8 @@ export function createHardware(d: HardwareDeps) {
 					// Roadmap 2.3: an ORDINARY alert (not critical; IML/IEL and stale:* entries included) is held while the agent's
 					// reports are on and alive: the report pushes for it. Only the push is skipped: `next` below still records the
 					// finding as told, so it is NOT pushed late when the gate closes (it would only push again on rising to critical).
-					else if (f.level === "alert" && reportsGate) { /* held for the incident report */ }
+					// Review I1: a reading AT a critical limit (graded alert by the A1 debounce, criticalReading) is never held.
+					else if (f.level === "alert" && !f.criticalReading && reportsGate) { reportsHeld++; }
 					else { if (prio === 2) p2Last[f.key] = { at: t, level: f.level }; push(prio, text); }
 				}
 				if (!/^(iml|iel):/.test(f.key)) next[f.key] = was && RANK[was] > RANK[f.level] ? was : f.level;
@@ -1046,6 +1052,12 @@ export function createHardware(d: HardwareDeps) {
 
 	/** observed ticks as hours of successful ticks (the loop's own interval), one decimal */
 	const hours = (ticks: number) => Math.round((ticks * TICK_MS) / 360_000) / 10;
+	/** Roadmap 2.3 (review M2): the reports gate for status(); a throwing dependency reads as inactive. */
+	function reportsGateView() {
+		let g: { gate: boolean; mode: string | null; last_alive: string | null } | undefined;
+		try { g = d.reportsGateStatus?.(now()); } catch { g = undefined; }
+		return { active: g?.gate === true, mode: typeof g?.mode === "string" ? g.mode : null, last_alive: typeof g?.last_alive === "string" ? g.last_alive : null, held_since_start: reportsHeld };
+	}
 	function status() {
 		const c = config(false);
 		const keys = new Set(lastFindings.map((f) => f.key));
@@ -1059,6 +1071,7 @@ export function createHardware(d: HardwareDeps) {
 			silentSince: S.st.silentSince, wouldAct: S.st.wouldAct.slice(-20),
 			stale: (S.readings?.stale ?? []).filter((s) => !pending.includes(s)), pending, stale_why: tickWhy,
 			vm_names: vmNames, xo_uuid_missing: xoUuid === "", xo_uuid_not_found: xoNotFound, overheat_actions_disabled: xoUuid === "" ? "SITE_XO_UUID is not set: A1 and A1b refuse to act" : xoNotFound ? "SITE_XO_UUID matches no VM in XO's list: A1 and A1b refuse to act" : null, a2_starts: S.a2x, last_tick: S.lastTickAt, last_complete_tick: lastCompleteTick, last_slow: slow.at, ctrl_last: slow.ctrlLast, state_lost: stateLost, state_lost_acknowledged: stateLostAck ?? null, last_reset_from_state_loss: S.lastResetFromLoss, save_error: saveError,
+			reports_gate: reportsGateView(),
 		};
 	}
 
