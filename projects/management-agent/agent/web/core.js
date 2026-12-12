@@ -33,6 +33,9 @@ export const h = (tag, attrs = {}, ...kids) => {
 
 // ---- formatters ---------------------------------------------------------------------------------------------
 export const fmtDate = (iso) => (iso ? String(iso).slice(0, 16).replace("T", " ").replace(/-/g, ".") : "—"); // Intersect dates: 2026.11.30 11:42
+/** A month as Intersect writes dates: "2026-12" → "2026.12". Anything else is returned as text unchanged (never guessed);
+ *  null or empty → "—". The one rule for months (the inspector's monthly run, the host tab's last patch month). */
+export const fmtMonth = (m) => (m ? String(m).replace(/^(\d{4})-(\d\d)$/, "$1.$2") : "—");
 export const gib = (n) => (typeof n === "number" ? `${n.toLocaleString("en-GB", { maximumFractionDigits: 1 })} GiB` : "—");
 /** A duration in seconds as a short figure: "45 s", "12 min", "5 h", "12 d". null/NaN → "—". */
 export const fmtDur = (s) => {

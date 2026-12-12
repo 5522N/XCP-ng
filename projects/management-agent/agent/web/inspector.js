@@ -16,7 +16,7 @@
 // The 60 s console refresh calls refreshInspector(): the model-based tabs repaint in place (scroll kept); the safety tab
 // is never repainted while its reason field holds text, so a refresh cannot wipe what the owner is typing.
 
-import { $, $$, h, api, view, nameQ, fmtDate, fmtDur, ago, gib, plural, bar, md, loadPref, savePref, oneOf, hooks } from "./core.js";
+import { $, $$, h, api, view, nameQ, fmtDate, fmtMonth, fmtDur, ago, gib, plural, bar, md, loadPref, savePref, oneOf, hooks } from "./core.js";
 import { fleet } from "./model.js";
 import { visibleOrder, setOpen, refreshInventory, focusCursorRow, availOf, classTone } from "./fleet.js";
 
@@ -103,7 +103,7 @@ function tabPatch(r) {
 		meta([
 			["manager", p.manager], r.kind === "windows" ? null : ["kernel running", e.os?.kernel_running, "mono"], r.kind === "windows" ? null : ["kernel installed", e.os?.kernel_installed, "mono"],
 			["last update", p.last_update ? `${fmtDate(p.last_update)} (${ago(p.last_update)})` : null],
-			["monthly run", p.monthly?.month ? `${String(p.monthly.month).replace(/^(\d{4})-(\d\d)$/, "$1.$2")} · ${MONTHLY_TEXT[p.monthly.result] ?? p.monthly.result ?? "no result"}${p.monthly.detail ? ` · ${p.monthly.detail}` : ""}` : "no run this month yet", p.monthly?.result === "failed" ? "bad-text" : null],
+			["monthly run", p.monthly?.month ? `${fmtMonth(p.monthly.month)} · ${MONTHLY_TEXT[p.monthly.result] ?? p.monthly.result ?? "no result"}${p.monthly.detail ? ` · ${p.monthly.detail}` : ""}` : "no run this month yet", p.monthly?.result === "failed" ? "bad-text" : null],
 			["policy", { auto: "patched by the monthly run", "no-auto-patch": "no-auto-patch tag: left out of the monthly run", manual: "manual (patched by hand)", sandbox: "sandbox (not patched)" }[r.policy] ?? r.policy],
 			["source age", sourceAge], ["collected", `${fmtDate(e.collected_at)} (${ago(e.collected_at)})`],
 		]),

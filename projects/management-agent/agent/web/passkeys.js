@@ -2,6 +2,9 @@
 // The broker issues the options (challenges), checks the responses and stores the credentials; this
 // script converts between base64url and ArrayBuffers and calls navigator.credentials. It asks for user
 // verification every time ("required"), so Touch ID (or the device PIN) is part of each ceremony.
+// Dates go through core.js's fmtDate (the one Intersect date rule; core.js has no top-level side effects, so importing it
+// here only brings the helpers).
+import { fmtDate } from "./core.js";
 
 const $ = (s) => document.querySelector(s);
 const b64uToBuf = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0)).buffer;
@@ -42,7 +45,7 @@ async function refresh() {
 	for (const c of p.credentials) {
 		const row = document.createElement("div"); row.className = "meta-row";
 		const dt = document.createElement("dt"); dt.textContent = c.label;
-		const dd = document.createElement("dd"); dd.textContent = `${c.fingerprint} · ${c.alg} · ${c.created.slice(0, 16).replace("T", " ").replace(/^(\d{4})-(\d\d)-(\d\d)/, "$1.$2.$3")} · ${c.id}`;
+		const dd = document.createElement("dd"); dd.textContent = `${c.fingerprint} · ${c.alg} · ${fmtDate(c.created)} · ${c.id}`;
 		row.append(dt, dd); dl.append(row);
 	}
 	$("#list").replaceChildren(dl);
