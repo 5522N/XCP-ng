@@ -38,6 +38,10 @@ export async function reportsSelftest(check: Check) {
 		const r = reportLogLine({ ...close, guestsDown: [], cause: undefined, observe: true }, VMS);
 		return [r.line === "incident r-abc123 closed after 22 min: 20 alerts, guests down: none, cause (probably): none (observe)", r.line];
 	});
+	await safe(check, "reports LOG: guests down 'unknown' when the agent could not read them (never 'none')", () => {
+		const r = reportLogLine({ ...close, guestsDown: "unknown" }, VMS);
+		return [r.line === "incident r-abc123 closed after 22 min: 20 alerts, guests down: unknown, cause (probably): Fans ramped after the power-on.", r.line];
+	});
 	await safe(check, "reports LOG: an unknown VM in guests down reads 'a VM'; with no VM list (read failed) every name reads 'a VM'", () => {
 		const a = reportLogLine({ ...close, guestsDown: [{ vm: "db-private-host", minutes: 5 }] }, VMS).line;
 		const b = reportLogLine({ ...close, scope: ["lab-a"] }, null).line;
