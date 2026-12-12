@@ -137,6 +137,30 @@ function HOURISH() { return 60 * MIN; }
 	const ra = fold([item(T0 - MIN, "inventory", "early", "guest-j"), item(T0 + 30_000, "inventory", "late", "guest-j")], frozen(sa), T0 + MIN);
 	check("a plan without a job starts at its approval, never at its creation: an alert before approval passes",
 		sa.windows[0].from === T0 && ra.pass.length === 1 && ra.pass[0].text === "early" && ra.state.windows[0].folded.length === 1, JSON.stringify(ra));
+	// Final review I5: a host plan held for quiet hours (approved at 22:00, held_until the next 09:00, no job) opens NO
+	// window while it waits: an overnight alert passes to triage as today. Its window opens when its job starts (09:00).
+	{
+		const T22 = Date.parse("2026-12-10T22:00:00Z"), T09 = Date.parse("2026-12-11T09:00:00Z");
+		const held = deepFreeze({ id: "p-qqqqqqqqqq", verb: "host_maintenance", status: "approved", resolved: { mode: "reboot" }, created: iso(T22 - MIN),
+			decision: { kind: "approved", at: iso(T22) }, held_until: iso(T09) }) as PlanView;
+		const night = updateWindows(frozen(emptyState()), noLock, [held], T22 + MIN);
+		const rn = fold([item(T22 + 240 * MIN, "inventory", "guest-a is down", "guest-a")], frozen(night), T22 + 241 * MIN);
+		check("I5: a host plan held for quiet hours (approved, held_until set, no job) opens no window; an alert at 02:00 passes",
+			night.windows.length === 0 && rn.pass.length === 1 && rn.state.windows.length === 0, JSON.stringify(rn));
+		const run = deepFreeze({ ...held, status: "executing", job: { started: iso(T09 + 30_000) } }) as PlanView;
+		const morning = updateWindows(frozen(night), noLock, [run], T09 + MIN);
+		const rm = fold([item(T09 + 2 * MIN, "inventory", "guest-a is down", "guest-a")], frozen(morning), T09 + 3 * MIN);
+		check("I5: the held plan's window opens when its job starts (from = job start, host scope) and folds alerts from then on",
+			morning.windows.length === 1 && morning.windows[0].id === "plan:p-qqqqqqqqqq" && morning.windows[0].from === T09 + 30_000 && morning.windows[0].scope === "host"
+			&& rm.pass.length === 0, JSON.stringify(morning.windows));
+		// A held plan past its held_until that the broker has not started yet (lock busy, retried each poll): still no window.
+		const late = updateWindows(frozen(emptyState()), noLock, [held], T09 + 5 * MIN);
+		check("I5: a held plan whose held_until has passed but whose job has not started still opens no window", late.windows.length === 0, JSON.stringify(late.windows));
+		// The approved-but-not-held path is unchanged (the plan starts at once; its window opens at the approval).
+		const notHeld = deepFreeze({ ...held, id: "p-rrrrrrrrrr", held_until: undefined }) as PlanView;
+		check("I5: an approved host plan that is not held still opens its window at the approval",
+			updateWindows(frozen(emptyState()), noLock, [notHeld], T22 + MIN).windows[0]?.from === T22);
+	}
 	const nj = updateWindows(frozen(emptyState()), noLock, [deepFreeze({ id: "p-kkkkkkkkkk", verb: "vm_start", status: "executing", resolved: { vm: "guest-k" }, created: iso(T0 - 360 * MIN) }) as PlanView], T0 + MIN);
 	check("a plan with neither job start nor decision time starts now", nj.windows[0].from === T0 + MIN);
 	const gone = updateWindows(frozen(s), noLock, [], T0 + 9 * MIN);

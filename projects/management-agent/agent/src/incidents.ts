@@ -61,7 +61,14 @@ export type LockStatus = { held?: boolean; stale?: boolean; patch_run?: boolean;
 	info?: { holder?: string; op?: string; pid?: number; since?: string; vms?: string[]; kind?: string } };
 /** One entry of GET /v1/plans (broker plans.ts view): only the fields this module reads. */
 export type PlanView = { id: string; verb: string; status: string; resolved?: Record<string, unknown>; created?: string;
-	decision?: { kind?: string; at?: string }; job?: { started?: string; finished?: string; exit?: number } };
+	decision?: { kind?: string; at?: string }; job?: { started?: string; finished?: string; exit?: number };
+	/** Quiet hours (broker plans.ts): set on an approved host plan that the broker holds until the next 09:00. */
+	held_until?: string };
+/** Final review I5: a plan the broker holds for quiet hours (approved, `held_until` set, no job started yet). Its work has
+ *  not begun and may not begin for up to 11 hours, so it opens no window until its job starts: otherwise every foldable
+ *  alert of the night (a guest down at 02:00) would fold into it and wait for the recovery check after the 09:00 run.
+ *  A held plan whose held_until has passed but whose start the broker is still retrying (lock busy) is still held here. */
+export const heldNotStarted = (p: PlanView) => p.status === "approved" && typeof p.held_until === "string" && !p.job?.started;
 /** A folded alert, as kept in the window (what 4b's recovery check and console need). */
 /** repeat (fix round 1, M1): the feed item was a suppressed repeat of the recurring-alert ledger (ledger.ts triageTakes
  *  would not have taken it), so the recovery check leaves it out too. */
@@ -124,6 +131,7 @@ function openNow(lock: LockStatus, plans: PlanView[], now: number): Map<string, 
 	const byId = new Map(plans.filter((p) => p && typeof p.id === "string").map((p) => [p.id, p]));
 	for (const p of plans) {
 		if (!p || typeof p.id !== "string" || !OPEN_PLAN.has(p.status)) continue;
+		if (heldNotStarted(p)) continue; // I5: held for quiet hours, its job has not started: no window yet
 		// Start: when its job started, else when it was approved, else now. Never `created`: a plan can wait up to 24 h for
 		// Touch ID, and a real alert raised in that wait must not fold into work that had not begun.
 		out.set(`plan:${p.id}`, { from: clamp(parseTime(p.job?.started) ?? parseTime(p.decision?.at) ?? now), scope: planScope(p), why: planWhy(p.verb) });
