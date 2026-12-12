@@ -160,3 +160,23 @@ A record per report (state file in the agent volume, like `incidents.json`; kept
 - Tests: replaying the 2026-12-11 power-on feed (from the watch feed's own history, with names replaced by fixtures) must give
   one report; a serious event inside a standard episode must give its own report; a model time-out must still give a complete
   facts section.
+
+## Ambitions (owner, at approval: "push the envelope; ambitious and innovative is encouraged")
+
+Additions inside the approved design, each kept apart from the facts/cause split and the push rules above:
+
+1. **Episode memory.** Each report carries a fingerprint set (the ledger fingerprints of its alerts). At open, the agent
+   matches it against past reports: "seen before N times, last on <date>, closed after M min, cause then (probably): …,
+   resolved by: <plan / autopilot / by itself>". Facts from code. A recurring benign episode (closed by itself every time,
+   no guest down) is marked **known pattern**: its standard report never pushes, only its LOG lines and the Reports list.
+2. **Fact-checked cause.** The model's three cause lines are checked in code against the report's facts before they are
+   shown: a VM, plan id, duty or time it names must exist in the report's span and scope; a line that fails is dropped and
+   counted ("1 cause line dropped: named a VM outside this incident"). The model never adds facts.
+3. **Timeline figure.** The console report view draws the episode as a swimlane timeline (host row plus one row per VM in
+   scope; alerts, recoveries, plans, autopilot and guard actions, guest outages from the availability history, and the
+   temperature trace), in the console's Intersect style, text-only rendering for any guest-derived label.
+4. **Next step with a track record.** When an existing plan verb fits, the report's next step says how that verb fared on
+   the same fingerprint before ("restart worked 3 of 3 times") and the agent may propose it as a plan card (Touch ID as
+   always). Nothing runs without the owner.
+5. **Spoken line.** Each closed report has a one-sentence spoken summary (under 25 words, no names of guests' contents), for
+   the coming digest (2.4) and for MCP session start.
