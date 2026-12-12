@@ -14,6 +14,9 @@
 // ruling J). It declares FactsLike, the structural subset it reads, copied from the plan's Task 2 interface; the wiring
 // passes the real Facts, which is assignable to it. Past reports carry their facts as `unknown` (Report.facts), so every
 // read of a PAST report's facts goes through factsOf(), which accepts only the expected shape (anything else = unknown).
+//
+// Known limit of the cause fact-check (accepted by the controller): it recognises a VM only by the names in `vms` (the
+// site's VM list). A VM name the model invents, one that is in no list, cannot be told from an ordinary word and passes.
 import type { Report } from "./reports.ts";
 
 /** The parts of Task 2's Facts this module reads (same field names and types; the real Facts is assignable to it). */
@@ -46,7 +49,9 @@ export const CAUSE_LINES_MAX = 3, CAUSE_LINE_MAX = 200, CAUSE_TIME_MARGIN_MS = 5
  * autopilot's internal rb_* verbs (resolve() refuses them from any caller, so the agent could never propose one).
  * The track record counts only plans of exactly the same verb: an autopilot rb_reboot is not counted for vm_clean_reboot.
  */
-export const NEXT_STEP_VERBS: readonly string[] = Object.freeze(["vm_start", "vm_clean_reboot", "patch_vm", "host_guests_up"]);
+// host_guests_up is accepted by the controller but needs the host cycle's plan id as its argument, and FactsLike carries
+// none: it is left out until the wiring supplies a cycle id (controller ruling on Task 3's concerns).
+export const NEXT_STEP_VERBS: readonly string[] = Object.freeze(["vm_start", "vm_clean_reboot", "patch_vm"]);
 /** How the next-step line names each verb (fixed words). */
 const VERB_WORDS: Record<string, string> = { vm_start: "starting the VM", vm_clean_reboot: "a clean reboot", patch_vm: "patching the VM", host_guests_up: "starting the guests" };
 /** The autopilot's internal verbs (broker/plans.ts INTERNAL_VERB_RE): a run of one means the autopilot acted. */
@@ -182,6 +187,8 @@ export function nextStep(report: Report, past: readonly Report[], facts: FactsLi
 const DUTIES_DISTINCT = ["backups", "patching", "sandboxes", "guard", "autopilot", "hardware", "firmware", "inventory"];
 /** Duty names that are also ordinary words: only "<name> duty" or "duty <name>" counts ("the storage array" does not). */
 const DUTIES_ORDINARY = ["health", "storage", "logs", "self"];
+/** The action sources of Facts.actions (each also a duty name). */
+const ACTION_SOURCES: ReadonlySet<string> = new Set(["autopilot", "guard", "hardware"]);
 const UNSHOWABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** A whole-token match: the name not preceded or followed by a letter, digit, underscore or hyphen. */
@@ -232,6 +239,13 @@ export function checkCause(lines: readonly string[], report: Report, facts: Fact
 		.slice(0, 1000).map(token);
 	const planIds = new Set((Array.isArray(facts?.plans) ? facts.plans : []).filter((p) => p && str(p.id)).map((p) => p.id.toLowerCase()));
 	const dutiesHere = new Set(items.filter((i) => i && str(i.duty)).map((i) => i.duty.toLowerCase()));
+	// Ruling K: an action in the facts (source autopilot, guard or hardware) inside the span vouches for a line naming
+	// that source, as an item of that duty does. Actions outside the span, or with another source, vouch for nothing.
+	const sf = ms(facts?.span?.from), st = ms(facts?.span?.to);
+	for (const a of Array.isArray(facts?.actions) ? facts.actions : []) {
+		const t = ms(a?.at);
+		if (a && ACTION_SOURCES.has(a.source) && Number.isFinite(t) && t >= sf && t <= st) dutiesHere.add(a.source);
+	}
 	const distinct = DUTIES_DISTINCT.filter((d) => !dutiesHere.has(d)).map(token);
 	const ordinary = [...DUTIES_DISTINCT, ...DUTIES_ORDINARY].filter((d) => !dutiesHere.has(d))
 		.map((d) => new RegExp(`(?<![\\p{L}\\p{N}_-])(?:${d}\\s+duty|duty[\\s:=]+${d})(?![\\p{L}\\p{N}_-])`, "iu"));

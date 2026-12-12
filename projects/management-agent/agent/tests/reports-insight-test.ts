@@ -96,6 +96,7 @@ const DAYS = (n: number) => T0 - n * DAY;
 {
 	const plansTs = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../../broker/plans.ts"), "utf8");
 	check("next step: every candidate verb is a case label of the broker's plans.ts", NEXT_STEP_VERBS.every((v) => plansTs.includes(`case "${v}":`)), NEXT_STEP_VERBS.join(","));
+	check("next step: host_guests_up is not a candidate (no cycle id in the facts yet)", !NEXT_STEP_VERBS.includes("host_guests_up"));
 	check("next step: no destructive, build, free-form or internal verb among the candidates",
 		NEXT_STEP_VERBS.every((v) => !/destroy|delete|build|exec|setup|delegate|^rb_|firmware|sandbox/.test(v)), NEXT_STEP_VERBS.join(","));
 
@@ -153,6 +154,15 @@ const DAYS = (n: number) => T0 - n * DAY;
 	check("cause: a plan id is matched case-insensitively", kept("plan P-MX1ABC rebooted it"));
 	check("cause: a distinctive duty name not among the items is dropped", /duty/.test(why("the autopilot restarted the service")));
 	check("cause: a duty among the items is kept", kept("the hardware readings rose"));
+	{
+		const fa = (at: number, source: "autopilot" | "guard" | "hardware") => deepFreeze({ ...f, actions: [{ at: iso(at), source, text: "acted" }] });
+		const k = (line: string, ff: FactsLike) => checkCause(deepFreeze([line]), host, ff, vms);
+		check("cause (ruling K): an autopilot action in the span vouches for 'the autopilot'", k("the autopilot restarted the service", fa(T0 + 4 * MIN, "autopilot")).kept.length === 1);
+		check("cause (ruling K): a guard action in the span vouches for 'the guard'", k("the guard paused it", fa(T0 + 4 * MIN, "guard")).kept.length === 1);
+		check("cause (ruling K): an autopilot action outside the span vouches for nothing", /duty/.test(k("the autopilot restarted the service", fa(T0 + 90 * MIN, "autopilot")).dropped[0]?.why ?? ""));
+		check("cause (ruling K): a guard action does not vouch for 'the autopilot'", k("the autopilot restarted the service", fa(T0 + 4 * MIN, "guard")).kept.length === 0);
+		check("cause (ruling K): rubbish actions never throw", k("the autopilot restarted it", deepFreeze({ ...f, actions: [null, { at: 5, source: "autopilot" }] } as any)).kept.length === 0);
+	}
 	check("cause: an ordinary-word duty name in prose is kept ('the storage array')", kept("the storage array was slow"));
 	check("cause: an ordinary-word duty named as a duty is dropped ('storage duty')", /duty/.test(why("the storage duty failed")));
 	check("cause: 'logs' named as a duty is kept when it is among the items", kept("the logs duty saw sshd errors"));
