@@ -92,6 +92,13 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
   iLO reads On first, and its wait also ends on a new dom0 boot id. A process is signalled (the owner's Stop) or named in
   the lock only once an answering `ps` proves it: its pid with the recorded start time, or (no usable run line) the
   plan's exact script command line; a `ps` that cannot answer means "try again at the next poll".
+  **Quiet hours** (owner's rule, `broker/quiet-hours.ts`): no START of a plan that restarts the physical host between 21:30 and
+  09:00 local (`host_maintenance`, and `host_firmware` unless it is the iLO's `ilo-uri` update). Approved then, it is held (still
+  approved, no lock, `held_until`) and the broker starts it at 09:00 with every check again (one push if it then lapses or
+  is refused). A held plan queues only another covered plan (423 "queued"); `host_guests_up` and the iLO update still run at
+  night. A running or resuming cycle is never stopped, and VMs, containment and the hardware monitor's A1/A1b/A2 emergencies
+  are not covered. `QUIET_HOURS_OFF=1` in the broker's environment stops new holds (owner only; plans already held still wait
+  for 09:00).
 - Never touch the host's management network, the Xen Orchestra VM's network, or the SD card's storage repository.
 - Test the effect itself (a new boot id, the probe port, the guest's own journal), not an API's reply.
 

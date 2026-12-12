@@ -83,6 +83,8 @@ function planCard(p) {
 	// "[object Object]" and hide the quota figures (E082). Plain values and null print as before.
 	const rows = [["action", VERB_LABEL[p.verb] ?? p.verb], ...Object.entries(p.resolved ?? {}).map(([k, v]) => [k, v !== null && typeof v === "object" ? JSON.stringify(v) : String(v)]),
 		["requested", fmtDate(p.created)], ["plan", p.id],
+		// Quiet hours: when a host card would start if approved now (the broker's text: "at 09:00 …" at night).
+		...(typeof p.starts === "string" ? [["starts", p.starts]] : []),
 		// W0.3: the first 8 hex of the content digest the owner's Touch ID will be bound to (textContent, like every row).
 		["digest", /^[0-9a-f]{64}$/.test(String(p.digest ?? "")) ? p.digest.slice(0, 8) : "unknown (cannot be approved)"]];
 	const card = h("article", { class: "plan", "data-plan": p.id },
@@ -154,7 +156,7 @@ export async function renderApprovals() {
 	const runCards = (a.running ?? []).map((p) => { const c = keptRun.get(p.id); if (!c) return runningCard(p); $(".status", c).textContent = p.status; return c; });
 	const statusTag = (s) => h("span", { class: `tag ${s === "done" ? "" : s === "failed" || s === "interrupted" ? "bad" : "muted"}`, text: s });
 	const recent = a.recent.length ? h("details", { class: "recent-plans" }, h("summary", { text: `recent decisions · ${a.recent.length}` }),
-		h("table", { class: "table" }, h("tbody", {}, a.recent.map((p) => h("tr", {}, h("td", {}, statusTag(p.status)), h("td", { text: p.summary }), h("td", { class: "mono", text: fmtDate(p.decision?.at ?? p.created) }),
+		h("table", { class: "table" }, h("tbody", {}, a.recent.map((p) => h("tr", {}, h("td", {}, statusTag(p.status)), h("td", { text: typeof p.held === "string" ? `${p.summary} · ${p.held}` : p.summary }), h("td", { class: "mono", text: fmtDate(p.decision?.at ?? p.created) }),
 			// An approved plan that has not started yet (waiting for the agent or the lock) can still be withdrawn.
 			h("td", {}, p.status === "approved" ? h("button", { class: "btn ghost", onclick: async (ev) => { ev.target.disabled = true; await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "withdrawn in the console" }) }).catch(() => {}); renderApprovals(); } }, "withdraw") : null)))))) : null;
 	// Phase 10 stage 3: open delegated windows, each with its time left and a Revoke button (no Touch ID: closing a window

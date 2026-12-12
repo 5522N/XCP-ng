@@ -60,6 +60,7 @@ import { plansSelftest } from "./plans-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
 import { reportsSelftest } from "./reports-selftest.ts";
 import { createReportsGate, createReportsLog, notifyTitleKind, REPORT_PUSH_BODY, reportLogLine, ReportsError } from "./reports-log.ts";
+import { quietHoursOff } from "./quiet-hours.ts";
 import { connect, isIP } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
 import { dropGuardLines, JOURNAL_SWEEP, JOURNAL_SWEEP_GW, logsweepSelftest, parseJournal, printable, SWEEP_READ_BYTES, sweepWire, WIN_SWEEP } from "./logsweep.ts";
@@ -1305,6 +1306,9 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	// Task 7 fix round 2 (I-A): the result is passed on: true only when OUR record was re-pointed (plans.ts relies on it).
 	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose),
 	approvalOptions: (purpose: string) => wa.assertionOptions(purpose), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
+	// Quiet hours (quiet-hours.ts, owner's rule 2026-12-12): no restart of the physical host 21:30-09:00 local; covered plans
+	// are held until 09:00. QUIET_HOURS_OFF=1 (exactly) in the broker LaunchAgent's environment switches the hold off (owner only).
+	quietOff: quietHoursOff(process.env),
 	// F05: cut-then-scrub for job-log lines and other long lower-trust text (for plans.ts's call sites; its package wires them).
 	scrubCut: (t: string, keep: number, side: "head" | "tail") => scrubCut(t, keep, side),
 	guardFinding: (uuid: string) => guard?.activeFinding(uuid),

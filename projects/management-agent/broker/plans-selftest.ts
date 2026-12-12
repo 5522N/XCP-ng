@@ -89,6 +89,9 @@ export function world(root: string, name: string, opts: { label?: string; deps?:
 		// A stand-in for broker.ts scrub(): exact known value, then the PEM shape; records the largest input it was given.
 		scrub: (t: string) => { w.scrubMax = Math.max(w.scrubMax, t.length); return t.split(PLANTED).join("[REDACTED:K]").replace(pem, "[REDACTED:private-key]"); },
 		VerbError, pollMs: 0,
+		// Quiet hours (quiet-hours.ts) are switched off here so that no check depends on the time of day the self-test
+		// runs at; quiet-hours-selftest.ts turns them on (quietOff false) with its own clock (now).
+		quietOff: true,
 		sandboxes: async () => w.sandboxes,
 		site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
 		...(opts.deps ?? {}),
