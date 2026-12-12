@@ -58,6 +58,8 @@ import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
+import { reportsSelftest } from "./reports-selftest.ts";
+import { createReportsGate, createReportsLog, notifyTitleKind, REPORT_PUSH_BODY, ReportsError } from "./reports-log.ts";
 import { connect, isIP } from "node:net";
 import { loadSite, siteSelftest } from "./site.ts";
 import { dropGuardLines, JOURNAL_SWEEP, JOURNAL_SWEEP_GW, logsweepSelftest, parseJournal, printable, SWEEP_READ_BYTES, sweepWire, WIN_SWEEP } from "./logsweep.ts";
@@ -1254,10 +1256,14 @@ export function logmdEntry(text: string, now = new Date()): { day: string; input
 	const day = `${now.getFullYear()}-${p2(now.getMonth() + 1)}-${p2(now.getDate())}`;
 	return { day, input: `**${p2(now.getHours())}:${p2(now.getMinutes())} ${oneLine}` };
 }
-async function logmd(text: string) {
-	if (!logToLogMd) return;
+/** Append one entry to the host project's LOG.md through scripts/log-append.py. Resolves true when the script ran to a
+ *  clean end (exit 0); the existing callers ignore the result, the incident reports route (roadmap 2.3) answers "written"
+ *  only on true, so the agent retries an entry that was not appended. True while the self-test has it switched off. */
+async function logmd(text: string): Promise<boolean> {
+	if (!logToLogMd) return true;
 	const { day, input } = logmdEntry(text);
-	await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), join(PROJECT, "LOG.md"), day], { input });
+	const r = await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), join(PROJECT, "LOG.md"), day], { input });
+	return r.code === 0 && !r.incomplete;
 }
 let changesToFile = true; // the self-test turns this off, as logToLogMd
 /** Append one row to the host project's CHANGES.md (local, git-ignored): `| YYYY-MM-DD HH:MM | what | where | undo |`
@@ -1369,6 +1375,16 @@ const PUSH_LEVELS = new Set(["alert", "warn", "info"]);
 async function notifyAlert(rawTitle: unknown, rawText: unknown, rawDuty?: unknown, rawLevel?: unknown) {
 	const clip = (v: unknown, n: number) => String(v ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, n);
 	const title = clip(rawTitle, 60) || "vmh000 agent", text = clip(rawText, 240);
+	// Roadmap 2.3 (incident reports): the four report titles (reports-log.ts) push as they are, whatever the level, with the
+	// fixed body, and the Mac shows the same fixed text (no caller text is needed or used). Any other title starting
+	// "incident" is refused before anything is shown or pushed: a fifth title could carry a VM name or guest text.
+	const tk = notifyTitleKind(title);
+	if (tk === "refused") throw new VerbError(400, "not a report push title");
+	if (tk === "report") {
+		const ok = await notifyMac(title, REPORT_PUSH_BODY);
+		void pushSender().send(0, title, REPORT_PUSH_BODY).catch(() => {});
+		return { ok, pushed: true };
+	}
 	if (!text) throw new VerbError(400, "text is required");
 	const ok = await notifyMac(title, text);
 	const lv0 = typeof rawLevel === "string" ? rawLevel : /^vmh000 · (\w+)$/.exec(title)?.[1] ?? "";
@@ -1951,6 +1967,8 @@ function hardwareDeps() {
 			return { pass: r.code === 0 && !r.incomplete, line: fails.length ? `FAIL ${fails.join("; ")}` : r.incomplete ? `host-health.sh ${r.incomplete}` : `exit ${r.code}` };
 		},
 		lock: () => hardwareLock(),
+		// Roadmap 2.3: true while the agent's reports are on and it said so under 3 minutes ago (POST /v1/reports/alive).
+		reportsGateActive: (now: number) => reportsGate.active(now),
 		// The Pushover sender (push.ts): Keychain PUSHOVER_APP_TOKEN / PUSHOVER_USER_KEY / PUSHOVER_E2E_KEY; any failure falls
 		// back to the Mac's notification centre and one LOG.md line an hour. Site values (addresses, MACs, VM names of the
 		// last vms() read, the host's name) are scrubbed out of every text.
@@ -1960,6 +1978,24 @@ function hardwareDeps() {
 		// Wave 1.1: the history store (absent with METRICS_OFF=1). Opened in main before the monitor is created.
 		...(metricsStore ? { metrics: metricsStore } : {}),
 	};
+}
+// ---------------------------------------------------------------------------------------------------
+// Roadmap 2.3 (incident reports): the LOG.md route and the alive gate (reports-log.ts). Memory only; nothing at import
+// touches LOG.md or the state folder (the route reads LOG.md only when called).
+// ---------------------------------------------------------------------------------------------------
+const reportsGate = createReportsGate();
+const reportsLog = createReportsLog({
+	// The cached VM list, as the other routes read it (10 s); a failed read makes every name "a VM".
+	vms: async () => ((await vms()) as any[]).map((v) => v?.name).filter((n): n is string => typeof n === "string"),
+	append: (text: string) => logmd(text),
+	readLog: () => { try { return readFileSync(join(PROJECT, "LOG.md"), "utf8"); } catch { return null; } },
+	day: () => logmdEntry("").day,
+	// Cut first, then scrub known secret and site values (F05); the builder trims to 160 again afterwards.
+	cut: (s: string, n: number) => scrubCut(s, n, "head"),
+});
+/** Run a reports call; a ReportsError becomes the broker's VerbError with the same status (400, 502). */
+async function reportsErr<T>(fn: () => T | Promise<T>): Promise<T> {
+	try { return await fn(); } catch (e) { if (e instanceof ReportsError) throw new VerbError(e.status, e.message); throw e; }
 }
 const HW = () => { if (!hardware) throw new VerbError(503, "the hardware monitor is not running (HARDWARE_OFF=1?)"); return hardware; };
 const P = () => { if (!plans) throw new VerbError(503, "plans are not available"); return plans; };
@@ -1977,6 +2013,11 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	// An event from the agent's standing duties (phase 4b): a macOS notification AND (W0.4) a Pushover push for alert level and
 	// the triage diagnosis only (fix I3), see notifyAlert().
 	[/^\/v1\/notify$/, (b) => notifyAlert(b?.title, b?.text, b?.duty, b?.level)],
+	// Roadmap 2.3 (incident reports, reports-log.ts): the agent's two LOG.md line shapes (idempotent per report id and shape;
+	// 400 for anything else, 502 when the entry could not be appended), and its once-a-minute "alive" call, which holds
+	// back the hardware monitor's ORDINARY alert pushes while it is under 3 minutes old and says "on".
+	[/^\/v1\/reports\/log$/, (b) => reportsErr(() => reportsLog.log(b))],
+	[/^\/v1\/reports\/alive$/, (b) => reportsErr(() => reportsGate.alive(b, Date.now()))],
 	[/^\/v1\/plans$/, (b) => P().create(b)],
 	// Phase 11: a short-lived per-owner certificate for a harness's own key (sandboxAccess; no Touch ID, owner's D11-2).
 	[new RegExp(`^/v1/sandboxes/${VM_NAME}/access$`), (b, m) => sandboxAccess(vmNameParam(m[1]), b)],
@@ -3550,7 +3591,24 @@ async function selftest(): Promise<number> {
 				check("I3 notify: the triage diagnosis (duty 'diagnosis', level info) is pushed, as 'info: diagnosis'", dg.pushed === true && sent.length === 4 && sent[3].title === "info: diagnosis", JSON.stringify(sent.slice(3)));
 				const e = await notifyAlert("t", "").then(() => "ok", (x: any) => String(x?.status));
 				check("W0.4 notify: an empty text is refused (400) and pushes nothing", e === "400" && sent.length === 4, e);
+				// Roadmap 2.3 (incident reports): the four report titles push as they are (whatever the level, text not required),
+				// always with the fixed body; any other "incident…" title is refused (400) and nothing is pushed.
+				const reps: any[] = [];
+				for (const t of ["incident open: host", "incident open: VM", "incident closed", "incident still open"]) reps.push(await notifyAlert(t, "", "logs", "info").catch((x: any) => ({ pushed: false, status: x?.status })));
+				const four = sent.slice(4);
+				check("2.3 notify: the four report titles push verbatim with the fixed body (level info, no text)",
+					reps.every((r) => r.pushed === true) && four.length === 4 && JSON.stringify(four.map((s) => s.title)) === JSON.stringify(["incident open: host", "incident open: VM", "incident closed", "incident still open"])
+					&& four.every((s) => s.text === "Open the Watch feed in the console." && s.prio === 0), JSON.stringify(four));
+				const fifth = await Promise.all(["incident open: lab-a", "incident reopened"].map((t) => notifyAlert(t, "x", "logs", "alert").then(() => "ok", (x: any) => String(x?.status))));
+				check("2.3 notify: a fifth 'incident…' title is refused (400) and pushes nothing", fifth.every((s) => s === "400") && sent.length === 8, JSON.stringify({ fifth, n: sent.length }));
 			} finally { pushSenderOne = keep; }
+		}
+		{
+			// Roadmap 2.3: the two report routes are POST verbs (exact paths only).
+			const has = (p: string) => POST_ROUTES.some(([re]) => re.test(p));
+			check("2.3 routes: POST /v1/reports/log and /v1/reports/alive exist; nothing else under /v1/reports/ does",
+				has("/v1/reports/log") && has("/v1/reports/alive") && !has("/v1/reports/logx") && !has("/v1/reports/") && !has("/v1/reports/alive/x"));
+			await reportsSelftest(check);
 		}
 		await guardSelftest(check);
 		// Phase 12: the hardware monitor's parsers and rules (hw-rules.ts) on fixtures.
