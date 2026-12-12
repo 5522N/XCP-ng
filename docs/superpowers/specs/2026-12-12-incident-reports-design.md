@@ -108,6 +108,7 @@ session; hand-written incident entries in LOG.md go to zero; the owner's phone g
   pushes `PUSH!` since N2). Named exceptions, silent in `on` after an earlier progress push: a `host_maintenance` resume
   that found no guest down (`fin_push` "-": nothing was shut down, the host was not touched), the owner's own Stop when no
   guest was down yet, and a `refuse()` in a resumed run (the broker holds the lock for it, so only a bug reaches it).
+  **Owner's decision (2026-12-12): these stay silent.**
   *(The exact list of duty/level/text keys
   is the builder's to pin from the duties, with this list as the intent.)*
 - **Lesser alerts** (every other alert-level feed item) join the open report if one is open whose scope overlaps or which is
@@ -234,6 +235,8 @@ Additions inside the approved design, each kept apart from the facts/cause split
    matches it against past reports: "seen before N times, last on <date>, closed after M min, cause then (probably): …,
    resolved by: <plan / autopilot / by itself>". Facts from code. A recurring benign episode (closed by itself every time,
    no guest down) is marked **known pattern**: its standard report never pushes, only its LOG lines and the Reports list.
+   **Owner accepted (2026-12-12)** that a recurring hardware episode can become a known pattern and stop pushing
+   (critical findings and A1/A2 always push).
 2. **Fact-checked cause.** The model's three cause lines are checked in code against the report's facts before they are
    shown: a VM, plan id, duty or time it names must exist in the report's span and scope; a line that fails is dropped and
    counted ("1 cause line dropped: named a VM outside this incident"). The model never adds facts.
