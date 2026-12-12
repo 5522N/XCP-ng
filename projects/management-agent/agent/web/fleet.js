@@ -174,7 +174,19 @@ function availCell(r) {
 		return [f.haltedSince ? mk("halted", "dim", `Halted since ${fmtDate(isoOf(f.haltedSince.at))} (${f.haltedSince.cls})`) : mk("—", "dim", "No figure: the VM has not been watched long enough")];
 	}
 	const d = f.downMs ?? {};
-	return [h("span", { class: `num${f.upPct < 99 ? " bad-text" : ""}`, title: `Down in 7 days: planned ${minOf(d.planned)}, unplanned ${minOf(d.unplanned)}, unexplained ${minOf(d.unexplained)}; not watched ${minOf(f.notWatchedMs)}`, text: `${f.upPct >= 99.995 ? "100" : f.upPct.toFixed(2)} %` })];
+	return [h("span", { class: `num${unplannedShare(f) > 1 ? " bad-text" : ""}`, title: `Down in 7 days: planned ${minOf(d.planned)}, unplanned ${minOf(d.unplanned)}, unexplained ${minOf(d.unexplained)}; not watched ${minOf(f.notWatchedMs)}`, text: `${f.upPct >= 99.995 ? "100" : f.upPct.toFixed(2)} %` })];
+}
+/** Final review M3: the share (%) of the watched time a VM was down WITHOUT a plan (unplanned + unexplained minutes; planned
+ *  work never paints the cell). The broker gives upPct = up / watched and the minutes by class; watched = all down minutes /
+ *  (1 - upPct/100) when upPct < 100 (at 100 % nothing was down, so the share is 0). Above 1 % the figure is shown in the
+ *  error colour, as a whole-figure 99 % threshold was before, but counted on unplanned time only. */
+export function unplannedShare(f) {
+	const d = f?.downMs ?? {};
+	const bad = (Number(d.unplanned) || 0) + (Number(d.unexplained) || 0);
+	const all = bad + (Number(d.planned) || 0);
+	if (!(typeof f?.upPct === "number") || f.upPct >= 100 || bad <= 0 || all <= 0) return 0;
+	const watched = all / (1 - f.upPct / 100);
+	return watched > 0 ? (100 * bad) / watched : 0;
 }
 /** The badge beside the name: only while the VM is down or came back recently (the broker decides and words it). */
 function availBadge(r) {
@@ -185,7 +197,9 @@ function availBadge(r) {
 }
 function rowData(r) {
 	const others = r.networks.length > 1 ? r.networks.map((n) => n.network) : null;
-	return { r, sig: JSON.stringify([r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at, avail.get(r.uuid)?.figures?.upPct ?? null, avail.get(r.uuid)?.figures?.haltedSince?.at ?? null, avail.get(r.uuid)?.badge ?? null, availError]), others };
+	return { r, sig: JSON.stringify([r.power, r.name, r.osShort, r.os, r.ip, r.vcpus, r.memGib, Math.floor((r.upS ?? -1) / 3600), r.pending, r.security, r.rebootNeeded, r.kernelBehind, r.monthly, r.issues, r.watched, r.failedUnits, r.tags, others, r.eff?.collected_at, avail.get(r.uuid)?.figures?.upPct ?? null, avail.get(r.uuid)?.figures?.haltedSince?.at ?? null,
+		// M3: the minutes by class too, so an owner re-class (same upPct, other class) repaints the cell's colour.
+		avail.get(r.uuid)?.figures?.downMs?.planned ?? null, avail.get(r.uuid)?.figures?.downMs?.unplanned ?? null, avail.get(r.uuid)?.figures?.downMs?.unexplained ?? null, avail.get(r.uuid)?.badge ?? null, availError]), others };
 }
 function buildRow({ r, sig, others }) {
 	const td = (col, ...kids) => h("td", { "data-col": col }, ...kids);

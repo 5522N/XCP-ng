@@ -121,7 +121,7 @@ export async function mockApi(path, opts = {}) {
 			case "availability": case "outages": case "arc-gaps": {
 				availLog.push(`${verb}${url.search}`);
 				if (availVariant.v === "error") return json({ error: "availability unavailable" });
-				if (verb === "availability") return json(availVariant.v === "empty" ? { vms: [] } : mockAvailability(url.searchParams.get("vm"), url.searchParams.get("days") === "30" ? 30 : 7));
+				if (verb === "availability") return json(availVariant.v === "empty" ? { vms: [] } : mockAvailability(url.searchParams.get("vm"), url.searchParams.get("days") === "30" ? 30 : 7, availVariant.v));
 				if (verb === "outages") return json(availVariant.v === "empty" ? { outages: [] } : mockOutages(url.searchParams.get("vm")));
 				return json(availVariant.v === "empty" ? (url.searchParams.get("format") === "csv" ? { format: "csv", csv: "vm,uuid,from,to,minutes,cls,cause,source\n" } : { rows: [] }) : mockArcGaps(url.searchParams.get("format")));
 			}

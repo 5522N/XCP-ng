@@ -360,15 +360,19 @@ const AV_OUTAGES = () => {
 		o(3, "web-02", 20 * 24 * 60 + 15, 20 * 24 * 60, { cls: "unplanned", kind: "host-restart", ref: "host", text: "the host restarted" }, { source: "backfill", startExact: false, endExact: false }),
 	];
 };
-const avFigures = (name, days) => {
+const avFigures = (name, days, variant = "ok") => {
 	const down = { planned: 0, unplanned: 0, unexplained: 0 };
 	let up = 100;
+	// Variant "low" (final review M3): two VMs at the same 98.2 %, one down for planned work only (its cell stays ink), one
+	// for unplanned time (its cell turns the error colour).
+	if (variant === "low" && name === "db-01") return { uuid: avUuid(name), days, upPct: 98.2, downMs: { ...down, planned: 181 * AV_MIN }, notWatchedMs: 0, haltedSince: null };
+	if (variant === "low" && name === "web-01") return { uuid: avUuid(name), days, upPct: 98.2, downMs: { ...down, unplanned: 181 * AV_MIN }, notWatchedMs: 0, haltedSince: null };
 	if (name === "web-01") { down.unplanned = 12 * AV_MIN; down.planned = 8 * AV_MIN; up = days === 7 ? 99.87 : 99.71; }
 	if (name === "db-01") { down.planned = 5 * AV_MIN; up = 99.95; }
 	return { uuid: avUuid(name), days, upPct: up, downMs: down, notWatchedMs: 0, haltedSince: null };
 };
 /** GET /api/view/availability?vm=&days= */
-export function mockAvailability(vm, days = 7) {
+export function mockAvailability(vm, days = 7, variant = "ok") {
 	const outs = AV_OUTAGES();
 	const vms = MOCK_VMS.filter((v) => !v.tags.includes("sandbox") && (!vm || v.name === vm || v.uuid === vm)).map((v) => {
 		const mine = outs.filter((o) => o.uuid === v.uuid && Date.now() - o.start <= days * 86400_000);
@@ -377,7 +381,7 @@ export function mockAvailability(vm, days = 7) {
 		const hhmm = (ms) => new Date(ms).toTimeString().slice(0, 5);
 		const badge = open ? `down ${Math.round((Date.now() - open.start) / AV_MIN)} min, ${cls(open)}`
 			: last && Date.now() - last.end <= 3 * 3600_000 ? `back since ${hhmm(last.end)}, down ${Math.round((last.end - last.start) / AV_MIN)} min, ${cls(last)}` : null;
-		return { uuid: v.uuid, name: v.name, figures: avFigures(v.name, days), open, last, badge };
+		return { uuid: v.uuid, name: v.name, figures: avFigures(v.name, days, variant), open, last, badge };
 	});
 	return { vms };
 }

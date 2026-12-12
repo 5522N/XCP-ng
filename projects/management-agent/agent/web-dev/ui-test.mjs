@@ -457,6 +457,16 @@ await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); aw
 check("availability route failing: the fleet table still has its rows and the column shows a dash, no badge",
 	(await rowNames()).length >= 20 && (await ev(`document.querySelector('tr.vrow[data-vm="web-01"] td[data-col="avail"]')?.textContent`)) === "—" && (await ev(`document.querySelectorAll(".avbadge").length`)) === 0);
 await ev(`(window.__mock.availVariant.v = "ok", true)`);
+// Final review M3: the fleet cell is coloured by unplanned + unexplained time only: at the same 98.2 %, planned work keeps the
+// figure in ink and unplanned time turns it the error colour.
+await ev(`(window.__mock.availVariant.v = "low", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(900);
+check("availability cell: planned downtime never paints the figure; unplanned does (same 98.2 %)",
+	(await ev(`document.querySelector('tr.vrow[data-vm="db-01"] td[data-col="avail"] .num')?.textContent`)) === "98.20 %"
+	&& (await ev(`document.querySelector('tr.vrow[data-vm="db-01"] td[data-col="avail"] .num')?.classList.contains("bad-text")`)) === false
+	&& (await ev(`document.querySelector('tr.vrow[data-vm="web-01"] td[data-col="avail"] .num')?.classList.contains("bad-text")`)) === true);
+await ev(`(window.__mock.availVariant.v = "ok", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(900);
 
 // ---- Task 7: the Intersect house style, audited on computed styles ---------------------------------------------------
 // Each rule is checked in BOTH themes over the views the owner looks at most (fleet table, inspector on its History and
@@ -469,9 +479,14 @@ const STYLE_AUDIT = String.raw`(() => {
 	const desc = (e) => (e.tagName.toLowerCase() + (e.id ? "#" + e.id : "") + (typeof e.className === "string" && e.className.trim() ? "." + e.className.trim().split(/\s+/).join(".") : "")).slice(0, 60);
 	const ownText = (e) => [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim());
 	const els = () => [...document.querySelectorAll("body *")].filter((e) => !(e.closest("svg") && e.tagName.toLowerCase() !== "svg"));
-	// Colours: computed values come as rgb()/rgba() or, after color-mix(), as color(srgb r g b / a) with 0..1 channels.
+	// Colours: computed values come as rgb()/rgba() or, after color-mix(), as color(srgb r g b / a) with 0..1 channels, or
+	// (a color-mix in oklab, the status text colours) as oklab(). Any syntax the two patterns miss is painted on a 1x1 canvas
+	// and read back as sRGB, so no colour is ever skipped (fix wave: an unparsed colour used to drop out of the audit).
+	const px = document.createElement("canvas"); px.width = px.height = 1; const pc = px.getContext("2d", { willReadFrequently: true });
 	const parse = (s) => { let m = s.match(/^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/); if (m) return [+m[1], +m[2], +m[3], m[4] === undefined ? 1 : +m[4]];
-		m = s.match(/^color\(srgb ([\d.e-]+) ([\d.e-]+) ([\d.e-]+)(?: \/ ([\d.]+))?\)$/); if (m) return [m[1] * 255, m[2] * 255, m[3] * 255, m[4] === undefined ? 1 : +m[4]]; return null; };
+		m = s.match(/^color\(srgb ([\d.e-]+) ([\d.e-]+) ([\d.e-]+)(?: \/ ([\d.]+))?\)$/); if (m) return [m[1] * 255, m[2] * 255, m[3] * 255, m[4] === undefined ? 1 : +m[4]];
+		if (!s || !CSS.supports("color", s)) return null;
+		pc.clearRect(0, 0, 1, 1); pc.fillStyle = s; pc.fillRect(0, 0, 1, 1); const d = pc.getImageData(0, 0, 1, 1).data; return [d[0], d[1], d[2], d[3] / 255]; };
 	const over = (top, base) => { const a = top[3]; return [top[0] * a + base[0] * (1 - a), top[1] * a + base[1] * (1 - a), top[2] * a + base[2] * (1 - a), 1]; };
 	const lum = (c) => { const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }; return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]); };
 	const ratio = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
@@ -489,14 +504,23 @@ const STYLE_AUDIT = String.raw`(() => {
 		accent: () => [...document.querySelectorAll("button, a.btn, .btn, [role=button], [role=tab], .seg-opt, summary, input[type=submit], input[type=button]")].filter((e) => shown(e) && getComputedStyle(e).backgroundColor === accentRgb).map(desc),
 		tabular: () => [...document.querySelectorAll(".fleet-table td, .table td, .num, td.n, .value, .v, .countdown, .updated, .meta-row dd, .mini .kv span, .stat .value")].filter((e) => shown(e) && !/tabular-nums/.test(getComputedStyle(e).fontVariantNumeric)).map(desc),
 		contrast: () => els().filter((e) => ownText(e) && shown(e) && !e.closest("button[disabled], input[disabled], .btn[disabled], [aria-disabled=true]")).map((e) => {
-			const cs = getComputedStyle(e), fg = parse(cs.color); if (!fg) return null; const bg = bgOf(e); const f = over([fg[0], fg[1], fg[2], fg[3] * opacity(e)], bg); const r = ratio(f, bg);
+			const cs = getComputedStyle(e), fg = parse(cs.color); if (!fg) return desc(e) + " unparsed colour " + cs.color; const bg = bgOf(e); const f = over([fg[0], fg[1], fg[2], fg[3] * opacity(e)], bg); const r = ratio(f, bg);
 			return r < 4.5 ? desc(e) + " '" + [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("").trim().slice(0, 24) + "' " + r.toFixed(2) : null; }).filter(Boolean),
+		// Coloured status words (owner's request 2026-12-12): how many shown text elements compute to each status text colour
+		// (--success-text …, resolved by a probe in this theme), and the resolved colours themselves. The contrast audit above
+		// covers these same elements; this proves they are there to be covered.
+		coloured: () => { const out = {}; for (const k of ["success", "warning", "error", "info"]) {
+			const p = document.createElement("span"); p.style.color = "var(--" + k + "-text)"; document.body.append(p); const want = getComputedStyle(p).color;
+			p.style.color = "var(--" + k + ")"; const raw = getComputedStyle(p).color; p.remove();
+			out[k] = { n: els().filter((e) => ownText(e) && shown(e) && getComputedStyle(e).color === want).length, text: parse(want)?.slice(0, 3).map(Math.round).join(","), raw: parse(raw)?.slice(0, 3).map(Math.round).join(",") }; }
+			return out; },
 	};
 	return true;
 })()`;
 const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["network", "tab=network"]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
 const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
+const colouredSeen = { dark: {}, light: {} };
 for (const theme of ["dark", "light"]) for (const [view, q] of STYLE_VIEWS) {
 	await go(`file://${MOCK}#theme=${theme}&${q}`, 2600);
 	await ev(STYLE_AUDIT);
@@ -506,6 +530,8 @@ for (const theme of ["dark", "light"]) for (const [view, q] of STYLE_VIEWS) {
 		const bad = r === "accent" ? (list.length > 1 ? list : []) : list;
 		for (const x of bad) styleFound[r].push(`${view}/${theme}: ${x}`);
 	}
+	const col = await ev(`window.__style.coloured()`);
+	for (const k of Object.keys(col)) { const t = (colouredSeen[theme][k] ??= { n: 0, text: col[k].text, raw: col[k].raw }); t.n += col[k].n; }
 	if (view === "fleet") { // focus states: a focused input must not grow a shadow either
 		for (const sel of ["#fleet-q", "#prompt"]) { await ev(`(document.querySelector("${sel}").focus(), true)`); await wait(150); for (const x of await ev(`window.__style.shadows()`)) styleFound.shadows.push(`${view}/${theme} (${sel} focused): ${x}`); }
 		await ev(`(document.activeElement.blur(), true)`);
@@ -520,6 +546,12 @@ styleCheck("style: every th, button and .label computes to JetBrains Mono", "mon
 styleCheck("style: at most one element per view has the accent background", "accent");
 styleCheck("style: numeric cells use tabular-nums", "tabular");
 styleCheck("style: both themes: every text element meets 4.5:1 against its background", "contrast");
+// The coloured status words are really there in both themes (so the contrast audit above covers them), dark uses the status
+// tokens as they are, and light uses a colour of its own (the token mixed toward ink).
+check("style: both themes show success, warning and error words in their status text colour (covered by the contrast audit)",
+	["dark", "light"].every((t) => ["success", "warning", "error"].every((k) => (colouredSeen[t][k]?.n ?? 0) > 0)), JSON.stringify(colouredSeen));
+check("style: status text colours are the tokens in dark and darker mixes of them in light",
+	["success", "warning", "error", "info"].every((k) => colouredSeen.dark[k]?.text === colouredSeen.dark[k]?.raw && colouredSeen.light[k]?.text !== colouredSeen.light[k]?.raw), JSON.stringify(colouredSeen));
 {
 	// Colours in the console's scripts come from the tokens at run time (getComputedStyle), never from literals. The
 	// patterns: a quoted or spaced "#" followed by 3, 4, 6 or 8 hex digits and a word end (so "#fleet-q" and other id
