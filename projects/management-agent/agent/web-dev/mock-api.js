@@ -5,7 +5,7 @@
 // mockApi(path, opts) → Promise<{ status, body }>. Conversation messages are pushed to subscribers registered with
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
-import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS } from "./fixtures.js";
+import { MOCK_VMS, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST } from "./fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
@@ -91,6 +91,26 @@ function mockMetrics(url) {
 	return json({ series, markers, labels: Object.fromEntries(MOCK_METRIC_UUIDS.map((u, i) => [`vm.${u}`, MOCK_METRIC_VM_NAMES[i]])) });
 }
 const refresh = { runningUntil: 0, last: new Map() };
+/** Digest tab (Task 5): "on", "off" (AGENT_DIGEST=off: { mode: "off" }) or "capoff" (the capacity view fails as with METRICS_OFF).
+ *  `log` keeps every /api/view/digest query string (the ui-test checks a repaint passes the window's start back). */
+export const digestVariant = { v: "on" };
+export const digestLog = [];
+/** /api/view/digest and /api/view/digests as the agent answers them (ui.ts): since (with or without a start), daily, weekly. */
+function mockDigest(p, url) {
+	if (digestVariant.v === "off") return json({ mode: "off" });
+	const kind = url.searchParams.get("kind") ?? (p === "/api/view/digest" ? "since" : "");
+	if (p === "/api/view/digests") return kind === "daily" || kind === "weekly" ? json({ mode: "on", kind, items: MOCK_DIGEST.list[kind] }) : json({ error: "kind must be daily or weekly" }, 400);
+	digestLog.push(url.search);
+	if (kind === "since") {
+		const s = url.searchParams.get("since"), t = s ? Date.parse(s) : MOCK_DIGEST.defaultFrom;
+		if (s && !Number.isFinite(t)) return json({ error: "since must be an ISO time such as 2026-12-11T09:00:00Z" }, 400);
+		const clamped = t < MOCK_DIGEST.defaultFrom - 29 * 86_400_000;
+		return json(MOCK_DIGEST.since(clamped ? MOCK_DIGEST.defaultFrom - 29 * 86_400_000 : t, clamped ? "clamped to the last 30 days" : undefined));
+	}
+	if (kind !== "daily" && kind !== "weekly") return json({ error: "kind must be since, daily or weekly" }, 400);
+	const id = url.searchParams.get("id") || MOCK_DIGEST.list[kind][0].id;
+	return Object.hasOwn(MOCK_DIGEST[kind], id) ? json(MOCK_DIGEST[kind][id]) : json({ error: `no ${kind} digest ${id}` }, 404);
+}
 
 export async function mockApi(path, opts = {}) {
 	const url = new URL(path, "http://mock.invalid");
@@ -114,6 +134,8 @@ export async function mockApi(path, opts = {}) {
 		if (p === "/api/view/reports") return json(MOCK_REPORTS.list);
 		const rep = p.match(/^\/api\/view\/report\/([^/]+)$/);
 		if (rep) return Object.hasOwn(MOCK_REPORTS.detail, rep[1]) ? json(MOCK_REPORTS.detail[rep[1]]) : json({ error: `no report ${rep[1]}` }, 404);
+		// Digest (Task 5): the agent's own views, not broker verbs.
+		if (p === "/api/view/digest" || p === "/api/view/digests") return mockDigest(p, url);
 		const verb = p.match(/^\/api\/view\/([a-z-]+)$/)?.[1];
 		if (simFailing.has(verb)) return json({ error: `mock: /api/view/${verb} failing on purpose (test)` }, 502);
 		switch (verb) {
@@ -128,6 +150,11 @@ export async function mockApi(path, opts = {}) {
 				if (verb === "availability") return json(availVariant.v === "empty" ? { vms: [] } : mockAvailability(url.searchParams.get("vm"), url.searchParams.get("days") === "30" ? 30 : 7, availVariant.v));
 				if (verb === "outages") return json(availVariant.v === "empty" ? { outages: [] } : mockOutages(url.searchParams.get("vm")));
 				return json(availVariant.v === "empty" ? (url.searchParams.get("format") === "csv" ? { format: "csv", csv: "vm,uuid,from,to,minutes,cls,cause,source\n" } : { rows: [] }) : mockArcGaps(url.searchParams.get("format")));
+			}
+			case "capacity": {
+				if (digestVariant.v === "capoff") return json({ error: "broker: metrics off" }, 502);
+				const to = Date.parse(url.searchParams.get("to") ?? "") || Date.now(), from = Date.parse(url.searchParams.get("from") ?? "") || to - 86_400_000;
+				return json(MOCK_DIGEST.capacity(from, to));
 			}
 			case "firmware": return json(fwVariant.v === "none" ? { latest: null, schedule: null } : MOCK_MISC.firmware);
 			case "vm": { const v = mockVm(name); return v ? json(v) : json({ error: `no VM called ${name}` }, 404); }

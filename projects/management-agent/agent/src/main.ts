@@ -460,7 +460,7 @@ function reportsNow(): import("./reports-view.ts").ReportsSnapshot {
 // Built at 09:00 local (the weekly on Mondays) by the minute timer started after the server below; stored in the agent's
 // volume; never pushed. Its sources: the broker's routes (15 s each, like the triage context reads), and in-process the
 // reports state file, the alert ledger and the duties' status from the Watch feed (spec ruling 6: no broker round trip).
-// Task 5 builds the console, MCP and CLI surfaces on `digests`.
+// The console (ui.ts /api/view/digest), MCP (agent_digest) and the CLI (through the console route) read `digests` (Task 5).
 const DIGEST = digestMode(process.env.DIGEST, log);
 const digests = createDigests({
 	broker: (path) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, path),
@@ -474,7 +474,7 @@ const digests = createDigests({
 	now: () => Date.now(), dir: "/data/digests", log,
 	mode: DIGEST,
 });
-const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow() });
+const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow(), digests });
 
 // ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
 async function entriesOf(name: string, after: number, limit: number) {
@@ -513,6 +513,8 @@ function incidentsNow() {
 const mcp = createMcp({
 	log,
 	reports: () => reportsNow(),
+	// Task 5: agent_digest reads the same digests object (it records the session's look; the console records its own).
+	digests,
 	ask: async (name, text, waitS, requestId) => {
 		// Phase 10: a conversation holding a delegated window takes input only from the owner, in the console.
 		const w = await openWindowFor({ url: BROKER_URL, token: BROKER_TOKEN }, name);

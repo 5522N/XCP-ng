@@ -15,6 +15,10 @@
 //               agent's own Watch-feed items that name the VM (mergeActivity below).
 //   Reports     (roadmap 2.3) GET /api/view/reports and /api/view/report/<id>: the incident reports from the agent's own
 //               state (reports-view.ts), not proxied to the broker.
+//   Digest      (roadmap 2.4 + 2.8) GET /api/view/digest?kind=since|daily|weekly[&id=][&since=ISO] and /api/view/digests?kind=
+//               daily|weekly: the agent's own digests (digest-wire.ts), shaped by digest-view.ts. Opening kind=since records
+//               a look: the console's with a session cookie, the session's with the bearer token (the CLI; ruling 4: the
+//               CLI and MCP share one time). GET /api/view/capacity?from&to proxies /v1/capacity for the tab's tables.
 //   Inventory   (phase 9) POST /api/inventory/refresh {"vm"?} asks the broker for a fresh inventory collection
 //               (read-only on the guests, so no plan or approval); its 409 (one running) and 429 (too soon) pass through.
 //   Stream      GET /api/conversations/<name>/stream?after=<entryId> is a Server-Sent Events stream fed by
@@ -39,6 +43,7 @@ import { Approval, DECISION_KEY, taskIdOfKey } from "./writes.ts";
 import { Feed } from "./duties.ts";
 import { Ledger, ledgerList, recurringSection, setLedgerState } from "./ledger.ts";
 import { REPORT_ID_RE, reportDetailView, reportsListView, type ReportsSnapshot } from "./reports-view.ts";
+import { DIGEST_ID_RE, digestConsoleView, digestItemLabel, latestWithId, sinceParam, type DigestsLike } from "./digest-view.ts";
 
 const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
 const SESSION_DAYS = 30;
@@ -71,7 +76,7 @@ const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "t
 const HOST_PLAN_VERBS = new Set(["host_maintenance", "host_guests_up", "host_firmware"]);
 const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock",
 	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes", "hardware", "firmware", "metrics",
-	"availability", "outages", "arc-gaps"]);
+	"availability", "outages", "arc-gaps", "capacity"]);
 /** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
  *  list (404 for an unknown VM); the agent only refuses names that could change the path. */
 const VM_VIEWS: Record<string, (encoded: string) => string> = {
@@ -145,12 +150,24 @@ function availabilityViewPath(verb: string, params: URLSearchParams): { path: st
 	return { path: kept.length ? `${AV_PATHS[verb]}?${kept.join("&")}` : AV_PATHS[verb] };
 }
 
+/** The Digest tab's capacity view (/v1/capacity for one digest's window): only from and to reach the broker, each a strict
+ *  ISO time (a loose one is dropped, and the broker then uses its default, the last 24 h), as for metrics. */
+function capacityViewPath(params: URLSearchParams): { path: string } {
+	const parts: string[] = [];
+	for (const k of ["from", "to"]) {
+		const v = params.get(k);
+		if (v !== null && ISO_8601.test(v) && Number.isFinite(Date.parse(v))) parts.push(`${k}=${encodeURIComponent(v)}`);
+	}
+	return { path: parts.length ? `capacity?${parts.join("&")}` : "capacity" };
+}
+
 /** The broker path for a console view, or why it is refused. `verb` must already be in VIEW_VERBS. Exported for tests. */
 export function viewPath(verb: string, params: URLSearchParams): { path: string } | { error: string } {
 	if (!VIEW_VERBS.has(verb)) return { error: "no such view" };
 	if (verb === "log") return { path: `log?entries=${Math.min(Math.max(Number(params.get("entries") ?? 12) || 12, 1), 50)}` };
 	if (verb === "metrics") return metricsViewPath(params);
 	if (Object.hasOwn(AV_PATHS, verb)) return availabilityViewPath(verb, params);
+	if (verb === "capacity") return capacityViewPath(params);
 	if (Object.hasOwn(VM_VIEWS, verb)) {
 		const name = params.get("name") ?? "";
 		if (!validVmName(name)) return { error: "bad VM name" };
@@ -190,8 +207,12 @@ type Deps = {
 	/** Incident reports (roadmap 2.3, Task 6): the wiring's mode and state, or undefined while reports are not wired in
 	 *  (the list is then empty in mode off). Optional so tests and older wiring can build the UI without it. */
 	reports?: () => ReportsSnapshot;
+	/** Daily and weekly digest (Task 5): Task 4's createDigests object, or undefined while not wired in (the tab then reads
+	 *  "digest off"). Only the members the routes use are named. */
+	digests?: DigestsLike;
+	/** The local time zone for the digest's labels; default the process's own (the container's TZ). Tests pin it. */
+	tz?: string;
 };
-
 export function createUi(d: Deps) {
 	const { harness, context } = d;
 	const codes = new Map<string, number>(); // one-time login codes → expiry (memory only, 2 minutes)
@@ -479,6 +500,45 @@ export function createUi(d: Deps) {
 		// ---- incident reports (roadmap 2.3, Task 6; reports-view.ts): the agent's own state, read fresh (never cached, never
 		// the broker). Before the generic view route, which would refuse "reports" as no such broker view.
 		if (req.method === "GET" && p === "/api/view/reports") { json(res, 200, reportsListView(d.reports?.())); return true; }
+		// ---- daily and weekly digest (Task 5; digest-view.ts): the agent's own store and live view, never cached (the live
+		// view's end is "now"). Off (AGENT_DIGEST=off, or not wired) is a 200 { mode: "off" }, so the tab can say "digest off"
+		// rather than show an error; latest() alone could not tell "off" from "none stored yet".
+		if (req.method === "GET" && (p === "/api/view/digest" || p === "/api/view/digests")) {
+			const dg = d.digests;
+			if (!dg || dg.mode === "off") { json(res, 200, { mode: "off" }); return true; }
+			const kind = url.searchParams.get("kind") ?? (p === "/api/view/digest" ? "since" : "");
+			if (p === "/api/view/digests") {
+				if (kind !== "daily" && kind !== "weekly") { json(res, 400, { error: "kind must be daily or weekly" }); return true; }
+				json(res, 200, { mode: "on", kind, items: dg.list(kind).slice(0, 120).map((id) => ({ id, label: digestItemLabel(kind, id) })) });
+				return true;
+			}
+			if (kind === "since") {
+				const from = sinceParam(url.searchParams.get("since"));
+				if (from !== undefined && !Number.isFinite(from)) { json(res, 400, { error: "since must be an ISO time such as 2026-12-11T09:00:00Z" }); return true; }
+				const who = viaBearer ? "session" : "console";
+				try {
+					const x = await dg.since(from, who);
+					// The look is recorded only once the view was built, and at the view's own end (recording it first would make
+					// the start "not a past time"). The console passes the start it opened with on every repaint (since=), so a
+					// look recorded each minute while the tab stays open never shrinks the window on show.
+					dg.looked(who, typeof x?.to === "number" ? x.to : Date.now());
+					json(res, 200, digestConsoleView(x, null, d.tz));
+				} catch (e: any) {
+					if (e?.message === "digest off") { json(res, 200, { mode: "off" }); return true; }
+					// A fixed reason: an error's own text could carry a path or a broker answer.
+					d.log(`ui: digest live view failed (${String(e?.code ?? e?.name ?? "error").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40)})`);
+					json(res, 502, { error: "the live digest could not be built now" });
+				}
+				return true;
+			}
+			if (kind !== "daily" && kind !== "weekly") { json(res, 400, { error: "kind must be since, daily or weekly" }); return true; }
+			const id = url.searchParams.get("id");
+			if (id !== null && id !== "" && !DIGEST_ID_RE[kind].test(id)) { json(res, 400, { error: "bad digest id" }); return true; }
+			const hit = id ? (() => { const x = dg.get(kind, id); return x ? { id, d: x } : null; })() : latestWithId(dg, kind);
+			if (!hit) { json(res, 404, { error: id ? `no ${kind} digest ${id}` : `no ${kind} digest yet` }); return true; }
+			json(res, 200, digestConsoleView(hit.d, hit.id, d.tz));
+			return true;
+		}
 		if (req.method === "GET" && (m = p.match(/^\/api\/view\/report\/([^/]{1,64})$/))) {
 			if (!REPORT_ID_RE.test(m[1])) { json(res, 400, { error: "bad report id" }); return true; }
 			const r = reportDetailView(d.reports?.(), m[1]);
@@ -501,7 +561,8 @@ export function createUi(d: Deps) {
 			// Metrics views are never cached: their key carries from/to (which move on every call), so they would never hit,
 			// and each stored one only crowds the small cache that the fixed views share.
 			// The availability views are not cached either (their answer carries "now": a badge's minutes, an open outage's length).
-			const cached = m[1] !== "metrics" && !Object.hasOwn(AV_PATHS, m[1]);
+			// Capacity (the Digest tab) is not cached either: the broker keeps its own 60 s cache per window.
+			const cached = m[1] !== "metrics" && m[1] !== "capacity" && !Object.hasOwn(AV_PATHS, m[1]);
 			const hit = cached ? viewCache.get(verb) : undefined;
 			try {
 				if (hit && Date.now() - hit.at < ttl) { json(res, 200, await finish(hit.body)); return true; }

@@ -1020,5 +1020,147 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("main.ts passes a reports getter to both the console and the MCP endpoint", /createUi\(\{[^\n]*reports: /.test(mainSrc3) && /reports: \(\) => reportsNow\(\)/.test(mainSrc3));
 }
 
+// ---- Digest surfaces (roadmap 2.4 + 2.8, Task 5): src/digest-view.ts (the shapes the console, the CLI and MCP get), the
+// console routes /api/view/digest, /api/view/digests and the capacity view (ui.ts), and the MCP tool agent_digest (mcp.ts).
+// The digests object is a fake with Task 4's interface (digest-wire.ts createDigests), so nothing is built or stored here.
+{
+	const { digestConsoleView, digestMcpView, weekMonday, digestItemLabel } = await import("../src/digest-view.ts");
+	const { viewPath } = await import("../src/ui.ts");
+	const DAY = 86_400_000, TZ = "Europe/London";
+	const T = Date.UTC(2026, 11, 12, 9, 0); // Saturday 12 Dec 2026 09:00 in London (GMT)
+	// A stored digest as digest.ts makes it, with the sections object deliberately OUT of order (the views put them in the
+	// spec's order), a section Task 6b will add (unusual, with its { text, mark } line shape), a null headline count, markup in
+	// a line (it must stay text) and a model summary with one dropped line.
+	const dg = (kind: string, from: number, to: number, extra: any = {}): any => ({ version: 1, kind, from, to, built: new Date(to).toISOString(),
+		headline: { incidents_opened: 2, incidents_closed: 1, serious: null, approvals_waiting: 1, due_soon: 0 },
+		sections: { coming_up: { lines: ["Next monthly patch: Wed 16 Dec."] }, incidents: { lines: ["Incident r-abc123 <b>x</b> closed after 22 minutes."] },
+			changes: { lines: ["Plan p-abcdefghij vm_clean_reboot lab-a succeeded (owner)."], note: "plans before 11 Dec 10:00 not kept" }, waiting: { lines: ["1 approval waiting."] },
+			guests: { lines: ["All 3 guests up for the whole period."] }, backups: { lines: ["Backups fine: 2 jobs."] }, capacity: { lines: ["RAM: 20 of 64 GiB configured."] },
+			unusual: { lines: [{ text: "lab-a CPU well above its usual level", mark: "new" }] } },
+		spoken: "Since yesterday: two incidents, one still open; one approval waiting; backups fine.",
+		summary: { lines: ["Two incidents, one still open.", "One approval waits."], dropped: { count: 1, reasons: ["named a number the facts do not hold"] } }, ...extra });
+
+	// ---- the views (pure)
+	const cv = digestConsoleView(dg("daily", T - DAY, T), "2026-12-12", TZ);
+	check("digest view: sections in the spec's order, then later sections, each with a label",
+		cv.sections.map((s: any) => s.key).join() === "incidents,changes,waiting,guests,backups,capacity,coming_up,unusual"
+		&& cv.sections.map((s: any) => s.label).join("|") === "Incidents|Changes|Waiting for you|Guests|Backups|Capacity|Coming up|Unusual", JSON.stringify(cv.sections.map((s: any) => [s.key, s.label])));
+	check("digest view: every line is { text } (a string line or Task 6b's { text, mark }), markup kept as plain text, the note kept",
+		cv.sections[0].lines[0].text === "Incident r-abc123 <b>x</b> closed after 22 minutes." && cv.sections[7].lines[0].text === "lab-a CPU well above its usual level" && cv.sections[7].lines[0].mark === "new"
+		&& cv.sections[1].note === "plans before 11 Dec 10:00 not kept", JSON.stringify(cv.sections.slice(0, 2)));
+	check("digest view: a null headline count stays null (shown 'unknown', never 0); the spoken line and the summary lines are there",
+		cv.headline.serious === null && cv.headline.incidents_opened === 2 && cv.spoken.startsWith("Since yesterday") && cv.summary?.lines.length === 2 && cv.summary?.dropped.count === 1, JSON.stringify(cv.headline));
+	check("digest view: a daily is labelled by its local end, 'day to 2026.12.12 09:00'", cv.label === "day to 2026.12.12 09:00" && cv.kind === "daily" && cv.id === "2026-12-12" && cv.mode === "on", cv.label);
+	const wk = digestConsoleView(dg("weekly", T + 2 * DAY - 7 * DAY, T + 2 * DAY), "2026-W51", TZ);
+	check("digest view: a weekly is labelled 'week to Monday <date>' (its file is named by the ISO week of that Monday)", wk.label === "week to Monday 2026.12.14", wk.label);
+	const summer = Date.UTC(2026, 5, 15, 8, 0); // Monday 15 Jun 2026 09:00 BST
+	check("digest view: local times follow the zone in summer (08:00Z reads 09:00)", digestConsoleView(dg("daily", summer - DAY, summer), "2026-06-15", TZ).label === "day to 2026.06.15 09:00");
+	const sv = digestConsoleView({ ...dg("since", T - 30 * DAY, T), summary: null, note: "clamped to the last 30 days" }, null, TZ);
+	check("digest view: the live view is labelled from its start and carries the clamp note (Task 4's extra field)", sv.label === "since 2026.11.12 09:00" && sv.note === "clamped to the last 30 days" && sv.summary === null, JSON.stringify([sv.label, sv.note]));
+	check("digest view: weekMonday turns an ISO week id into its Monday (2026-W01 is 29 Dec 2025; 2026-W51 is 14 Dec 2026)",
+		weekMonday("2026-W01") === "2025-12-29" && weekMonday("2026-W51") === "2026-12-14" && weekMonday("2020-W53") === "2020-12-28" && weekMonday("bad") === null, `${weekMonday("2026-W01")} ${weekMonday("2026-W51")}`);
+	check("digest view: picker labels for stored ids", digestItemLabel("weekly", "2026-W51") === "week to Monday 2026.12.14" && digestItemLabel("daily", "2026-12-12") === "day to 2026.12.12 09:00");
+	let threw = "";
+	try { digestConsoleView({ version: 1, kind: "daily", from: NaN, to: NaN, built: "", headline: null, sections: { incidents: "x", odd: { lines: [7, null, { text: 5 }] } }, spoken: 3, summary: "y" } as any, "2026-12-12", TZ); digestMcpView({} as any, null, TZ); }
+	catch (e: any) { threw = String(e?.message ?? e); }
+	check("digest view: a malformed stored digest never throws (missing sections and odd lines are skipped)", threw === "", threw);
+	const mv = digestMcpView(dg("since", T - DAY, T), null, TZ), ms = JSON.stringify(mv);
+	check("digest MCP view: facts and the spoken line whole; the model summary as line lengths only, with the dropped count",
+		JSON.stringify(mv.summary) === JSON.stringify({ line_lengths: [30, 19], dropped: 1, reasons: ["named a number the facts do not hold"] }) && !ms.includes("Two incidents, one still open") && !ms.includes("One approval waits")
+		&& mv.spoken.startsWith("Since yesterday") && mv.sections[0].lines[0] === "Incident r-abc123 <b>x</b> closed after 22 minutes." && mv.headline.serious === null, ms.slice(0, 400));
+	check("digest MCP view: a marked line keeps its marker in words", mv.sections.find((s: any) => s.key === "unusual")?.lines[0] === "lab-a CPU well above its usual level (new)", JSON.stringify(mv.sections.at(-1)));
+
+	// ---- a fake digests object with Task 4's interface (createDigests): records since() calls and looks
+	const fake = (mode: "on" | "off" = "on", sinceFails = false) => {
+		const f: any = { mode, sinceCalls: [] as any[], looks: [] as any[],
+			since: async (from: number | undefined, who: string) => {
+				f.sinceCalls.push([from, who]);
+				if (mode === "off") throw Object.assign(new Error("digest off"), { name: "DigestOffError" });
+				if (sinceFails) throw new Error("ENOENT /data/secret-path");
+				const start = from ?? T - DAY;
+				return start < T - 30 * DAY ? { ...dg("since", T - 30 * DAY, T), summary: null, note: "clamped to the last 30 days" } : { ...dg("since", start, T), summary: null };
+			},
+			looked: (who: string, at: number) => { f.looks.push([who, at]); }, lastLooked: () => null,
+			latest: (k: string) => (mode === "off" ? null : k === "daily" ? dg("daily", T - DAY, T) : dg("weekly", T + 2 * DAY - 7 * DAY, T + 2 * DAY)),
+			list: (k: string) => (mode === "off" ? [] : k === "daily" ? ["2026-12-12", "2026-12-11"] : k === "weekly" ? ["2026-W51"] : []),
+			get: (k: string, id: string) => (mode === "off" ? null : k === "daily" && id === "2026-12-11" ? dg("daily", T - 2 * DAY, T - DAY) : k === "daily" && id === "2026-12-12" ? dg("daily", T - DAY, T) : k === "weekly" && id === "2026-W51" ? dg("weekly", T + 2 * DAY - 7 * DAY, T + 2 * DAY) : null),
+			tick: async () => {} };
+		return f;
+	};
+
+	// ---- console routes
+	const realFetch = globalThis.fetch; const urls: string[] = [];
+	(globalThis as any).fetch = async (u: any) => { urls.push(String(u)); return new Response("{}", { status: 200 }); };
+	try {
+		const mk = (dgs: any) => { const ui = createUi({ ...uiDeps(fakeHarness(), undefined), digests: dgs, tz: TZ } as any);
+			return async (p: string, viaBearer = false) => { const r = fakeRes(); const handled = await ui.handleAuthed(fakeReq("GET"), r, new URL(`http://agent${p}`), viaBearer); return { handled, status: r.status, body: r.body ? JSON.parse(r.body) : undefined }; }; };
+		const f1 = fake(), get1 = mk(f1);
+		const s0 = await get1("/api/view/digest");
+		check("ui: /api/view/digest opens the live 'since' view for the console and records the console's look at the view's end",
+			s0.status === 200 && s0.body.kind === "since" && f1.sinceCalls.length === 1 && f1.sinceCalls[0][0] === undefined && f1.sinceCalls[0][1] === "console" && JSON.stringify(f1.looks) === JSON.stringify([["console", T]]) && !urls.length,
+			JSON.stringify({ s: s0.status, calls: f1.sinceCalls, looks: f1.looks, urls }));
+		const anchor = "2026-12-11T09:00:00.000Z";
+		const s1 = await get1(`/api/view/digest?kind=since&since=${encodeURIComponent(anchor)}`);
+		check("ui: since=<ISO> keeps the window's start (the console's repaints pass the start it opened with)", s1.status === 200 && f1.sinceCalls[1][0] === Date.parse(anchor) && s1.body.window.from === anchor, JSON.stringify([f1.sinceCalls[1], s1.body?.window]));
+		const sb = await get1("/api/view/digest?kind=since", true);
+		check("ui: the same route with the bearer token (the CLI) records the SESSION look (ruling 4: CLI and MCP share it)", sb.status === 200 && f1.sinceCalls[2][1] === "session" && JSON.stringify(f1.looks[2]) === JSON.stringify(["session", T]), JSON.stringify(f1.looks));
+		const nLooks = f1.looks.length;
+		const bad = await get1("/api/view/digest?kind=since&since=yesterday"), badK = await get1("/api/view/digest?kind=monthly");
+		check("ui: a malformed since or kind is 400 and records no look", bad.status === 400 && badK.status === 400 && f1.looks.length === nLooks, JSON.stringify([bad, badK]));
+		const cl = await get1(`/api/view/digest?kind=since&since=${encodeURIComponent("2026-10-01T09:00:00Z")}`);
+		check("ui: a clamped window says so (note)", cl.body.note === "clamped to the last 30 days", JSON.stringify(cl.body?.note));
+		const dl = await get1("/api/view/digest?kind=daily"), wl = await get1("/api/view/digest?kind=weekly"), old = await get1("/api/view/digest?kind=daily&id=2026-12-11");
+		check("ui: kind=daily|weekly serves the latest stored digest with its id and label, and records no look",
+			dl.status === 200 && dl.body.id === "2026-12-12" && dl.body.label === "day to 2026.12.12 09:00" && wl.body.id === "2026-W51" && wl.body.label === "week to Monday 2026.12.14"
+			&& old.body.id === "2026-12-11" && f1.looks.length === nLooks + 1, JSON.stringify([dl.body?.id, wl.body?.label, old.body?.id, f1.looks.length]));
+		const nf = await get1("/api/view/digest?kind=daily&id=2026-01-01"), bid = await get1("/api/view/digest?kind=daily&id=..%2Fx");
+		check("ui: an unknown stored id is 404, a malformed one 400", nf.status === 404 && bid.status === 400, JSON.stringify([nf, bid]));
+		const ld = await get1("/api/view/digests?kind=daily"), lw = await get1("/api/view/digests?kind=weekly"), lbad = await get1("/api/view/digests?kind=since");
+		check("ui: /api/view/digests lists the stored ids, newest first, with picker labels",
+			ld.status === 200 && JSON.stringify(ld.body.items) === JSON.stringify([{ id: "2026-12-12", label: "day to 2026.12.12 09:00" }, { id: "2026-12-11", label: "day to 2026.12.11 09:00" }])
+			&& lw.body.items[0].label === "week to Monday 2026.12.14" && lbad.status === 400, JSON.stringify([ld.body, lw.body, lbad.status]));
+		const off = fake("off"), getOff = mk(off);
+		const o1 = await getOff("/api/view/digest"), o2 = await getOff("/api/view/digests?kind=daily"), o3 = await getOff("/api/view/digest?kind=weekly");
+		check("ui: AGENT_DIGEST=off answers { mode: 'off' } on every digest route and records no look",
+			o1.status === 200 && o1.body.mode === "off" && o2.body.mode === "off" && o3.body.mode === "off" && off.looks.length === 0 && off.sinceCalls.length === 0, JSON.stringify([o1, o2, o3]));
+		const none = await mk(undefined)("/api/view/digest");
+		check("ui: with no digests wired the tab reads off (an older wiring never fails it)", none.status === 200 && none.body.mode === "off", JSON.stringify(none));
+		const ff = fake("on", true), fl = await mk(ff)("/api/view/digest");
+		check("ui: a failing live build is 502 with a fixed reason (never the error's own text) and records no look", fl.status === 502 && !JSON.stringify(fl.body).includes("secret-path") && ff.looks.length === 0, JSON.stringify(fl));
+		check("ui: the capacity view passes only a validated from/to to /v1/capacity",
+			JSON.stringify(viewPath("capacity", new URLSearchParams("from=2026-12-11T09:00:00.000Z&to=2026-12-12T09:00:00.000Z&x=1"))) === JSON.stringify({ path: "capacity?from=2026-12-11T09%3A00%3A00.000Z&to=2026-12-12T09%3A00%3A00.000Z" })
+			&& JSON.stringify(viewPath("capacity", new URLSearchParams("from=../x"))) === JSON.stringify({ path: "capacity" }), JSON.stringify(viewPath("capacity", new URLSearchParams("from=2026-12-11T09:00:00.000Z&to=2026-12-12T09:00:00.000Z"))));
+	} finally { globalThis.fetch = realFetch; }
+
+	// ---- MCP: agent_digest
+	const base = { log: () => {}, ask: async () => ({}), submission: async () => ({}), status: async () => ({}), approvals: async () => ({}), watch: async () => ({}), entries: async () => ({}), activity: async () => ({}) };
+	const mcpCall = async (m: any, name: string, args: any) => { const req = fakeReq("POST"), res = fakeRes(); const done = m.handle(req, res);
+		req.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })); req.emit("end"); await done; return JSON.parse(res.body); };
+	const f2 = fake(), mD = createMcp({ ...base, digests: f2, tz: TZ } as any);
+	const d0 = await mcpCall(mD, "agent_digest", {}), t0 = toolText(d0), j0 = JSON.parse(t0 || "{}");
+	check("mcp: agent_digest without arguments gives the live 'since' view from the last session look, and records the session look",
+		j0.kind === "since" && j0.spoken?.startsWith("Since yesterday") && f2.sinceCalls[0][0] === undefined && f2.sinceCalls[0][1] === "session" && JSON.stringify(f2.looks) === JSON.stringify([["session", T]]),
+		JSON.stringify({ calls: f2.sinceCalls, looks: f2.looks, t0: t0.slice(0, 200) }));
+	const d1 = JSON.parse(toolText(await mcpCall(mD, "agent_digest", { kind: "since", since: "2026-12-11T09:00:00Z" })) || "{}");
+	check("mcp: since=<ISO> starts the window there", f2.sinceCalls[1][0] === Date.parse("2026-12-11T09:00:00Z") && d1.window?.from === "2026-12-11T09:00:00.000Z", JSON.stringify(f2.sinceCalls));
+	const d2 = JSON.parse(toolText(await mcpCall(mD, "agent_digest", { kind: "daily" })) || "{}"), d3 = JSON.parse(toolText(await mcpCall(mD, "agent_digest", { kind: "weekly" })) || "{}");
+	check("mcp: kind daily|weekly returns the latest stored digest; its summary as line lengths only; no look recorded",
+		d2.id === "2026-12-12" && JSON.stringify(d2.summary?.line_lengths) === "[30,19]" && !JSON.stringify(d2).includes("One approval waits") && d3.label === "week to Monday 2026.12.14" && f2.looks.length === 2,
+		JSON.stringify([d2.id, d2.summary, d3.label, f2.looks.length]));
+	const e1 = await mcpCall(mD, "agent_digest", { kind: "monthly" }), e2 = await mcpCall(mD, "agent_digest", { since: "yesterday" }), e3 = await mcpCall(mD, "agent_digest", { kind: "daily", since: "2026-12-11T09:00:00Z" });
+	check("mcp: agent_digest refuses a bad kind, a malformed since, and since with a stored kind", [e1, e2, e3].every((e) => !!e.error || e.result?.isError === true), JSON.stringify([e1, e2, e3]).slice(0, 300));
+	const offM = fake("off"), dOff = JSON.parse(toolText(await mcpCall(createMcp({ ...base, digests: offM } as any), "agent_digest", {})) || "{}");
+	check("mcp: AGENT_DIGEST=off answers 'digest off' and records no look", dOff.mode === "off" && dOff.note === "digest off" && offM.looks.length === 0, JSON.stringify(dOff));
+	const dNone = JSON.parse(toolText(await mcpCall(createMcp(base as any), "agent_digest", {})) || "{}");
+	check("mcp: with no digests wired agent_digest answers 'digest off'", dNone.mode === "off", JSON.stringify(dNone));
+	const listD = (await (async () => { const req = fakeReq("POST"), res = fakeRes(); const done = mD.handle(req, res); req.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })); req.emit("end"); await done; return JSON.parse(res.body); })()).result?.tools ?? [];
+	const td = listD.find((t: any) => t.name === "agent_digest");
+	check("mcp: agent_digest is listed with kind (daily|weekly|since) and an optional since, nothing required",
+		!!td && JSON.stringify(td.inputSchema.properties.kind.enum) === JSON.stringify(["daily", "weekly", "since"]) && td.inputSchema.properties.since?.type === "string" && !(td.inputSchema.required ?? []).length, JSON.stringify(td));
+	const mainSrc4 = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("main.ts passes the digests object to both the console and the MCP endpoint",
+		/const ui = createUi\(\{[^\n]*\bdigests\b/.test(mainSrc4) && /const mcp = createMcp\(\{[\s\S]{0,200}\bdigests\b/.test(mainSrc4));
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

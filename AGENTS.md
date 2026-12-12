@@ -111,8 +111,8 @@ that defines them.
 
 | Changed | Run |
 |---|---|
-| `broker/` | `cd projects/management-agent/broker && node broker.ts --selftest` (must end `SELFTEST PASS`) |
-| `agent/src/`, `agent/cli.ts`, `agent/eval/`, `agent/set-model.sh` | `node projects/management-agent/agent/tests/<name>-test.ts` for archive, cli, duties, logsweep, sandbox, scrub, tools, inventory, window, ledger, compaction, compactor, scheduler, triage-open, triage-context, incidents, incidents-wire, hostplans-ui, eval-extract, eval-seed, eval-score, eval-replay, eval-gate |
+| `broker/` | `cd projects/management-agent/broker && node broker.ts --selftest` (must end `SELFTEST PASS`; it also runs `capacity-selftest.ts`, the capacity maths and the `/v1/capacity` route) |
+| `agent/src/`, `agent/cli.ts`, `agent/eval/`, `agent/set-model.sh` | `node projects/management-agent/agent/tests/<name>-test.ts` for archive, cli, duties, logsweep, sandbox, scrub, tools, inventory, window, ledger, compaction, compactor, scheduler, triage-open, triage-context, incidents, incidents-wire, hostplans-ui, eval-extract, eval-seed, eval-score, eval-replay, eval-gate, digest, digest-wire (the digest surfaces in `src/digest-view.ts`, `ui.ts` and `mcp.ts` are in tools and cli) |
 | `agent/web/` | `node projects/management-agent/agent/web-dev/build-mockup.mjs <out.html>`, then `ui-test.mjs <out.html>`, `scene3d-test.mjs <out.html> <shots-dir>` and `scene3d-layout-test.mjs` |
 | `.githooks/` | `.githooks/pre-commit --selftest` |
 | `.claude/hooks/secret-guard.sh` | `bash .claude/hooks/secret-guard-test.sh` |

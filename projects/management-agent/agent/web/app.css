@@ -544,3 +544,17 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .tl-sw-outage { background: var(--error-text); }
 .tl-sw-planned { background: repeating-linear-gradient(45deg, var(--error-text) 0 2px, transparent 2px 5px); border: 1px solid var(--error-text); }
 .tl-sw-temp { background: var(--data-muted-3); height: 2px !important; } .tl-sw-hot { background: var(--data-accent); height: 2px !important; }
+
+/* ---- digest tab (roadmap 2.4 + 2.8, digest.js): headline tiles in one row, | SECTION blocks of plain lines, small tables ---- */
+.dg { display: grid; gap: var(--sp-4); min-width: 0; }
+.dg-bar { flex-wrap: wrap; }
+.dg-bar .dg-pick { width: auto; max-width: 100%; }
+.dg-view { display: grid; gap: var(--sp-3); min-width: 0; }
+.dg-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 0 var(--sp-4); }
+.dg-tile .value { font-size: 22px; }
+.dg-sec { display: grid; gap: var(--sp-2); min-width: 0; }
+.dg-lines { margin: 0; padding-left: 1.2em; display: grid; gap: 2px; font-size: var(--body-sm-size); color: var(--ink-2); max-width: 68ch; overflow-wrap: anywhere; }
+.dg-cap { display: grid; gap: var(--sp-2); min-width: 0; }
+.dg-temps td, .dg-storage td { overflow-wrap: anywhere; }
+.dg-spark svg { display: block; }
+.dg-latest-row { display: grid; gap: 2px; padding: var(--sp-2) 0; border-bottom: var(--rule-soft); }

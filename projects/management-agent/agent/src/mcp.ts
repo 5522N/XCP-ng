@@ -22,6 +22,7 @@ import { scrubAll, scrubJson } from "./scrub.ts";
 import { withholdTriageContext } from "./triage-prompt.ts";
 import { askRefusal } from "./archive.ts";
 import { REPORT_ID_RE, reportsMcpView, type ReportsSnapshot } from "./reports-view.ts";
+import { digestMcpView, latestWithId, sinceParam, type DigestsLike } from "./digest-view.ts";
 
 type Deps = {
 	ask: (conv: string, text: string, waitS: number, requestId?: string) => Promise<any>;
@@ -40,6 +41,10 @@ type Deps = {
 	/** Incident reports (roadmap 2.3, Task 6): the wiring's mode and state, or undefined while reports are not wired in
 	 *  (then agent_reports answers an empty list in mode off). Optional so older wiring and tests still work. */
 	reports?: () => ReportsSnapshot;
+	/** Daily and weekly digest (Task 5): Task 4's createDigests object, or undefined while not wired (agent_digest then
+	 *  answers "digest off"). `tz` pins the labels' zone in tests (default the process's own). */
+	digests?: DigestsLike;
+	tz?: string;
 	log: (m: string) => void;
 };
 
@@ -68,6 +73,11 @@ const TOOLS = [
 	// Incident reports (roadmap 2.3, Task 6; reports-view.ts reportsMcpView): read only. Guest-derived text and cause lines (ruling R) as lengths only.
 	{ name: "agent_reports", description: "Incident reports (one per episode of alerts, written by the agent itself): without an id, the list (newest first, open ones first: kind, status, scope, opened, closed, minutes, alert count, guests down, a one-sentence spoken summary, known pattern); with an id, one report: the facts built in code (plans with id, verb and status; autopilot, guard and hardware actions and iLO lines with their times and text LENGTHS only; temperature min and max; VM outages and guests down with minutes), the episode memory, the next step with its track record, and the cause: at most three model lines, labelled probably, fact-checked against the facts, given as their LENGTHS only (line_chars; a past episode's cause as cause_chars), with dropped lines counted and the reasons given. Alert texts and cause lines are given as lengths only: the owner reads them in the console or with cli.ts reports ID. Read only.",
 		inputSchema: { type: "object", properties: { id: { type: "string", pattern: "^r-[a-z0-9]{6,24}$", description: "a report id from the list (omit for the list)" } } } },
+	// Daily and weekly digest (roadmap 2.4 + 2.8, Task 5; digest-view.ts digestMcpView): read only. The section lines are code-built
+	// from broker facts (ruling C) and go whole; the model's summary lines go as lengths only.
+	{ name: "agent_digest", description: "The host's digest, for the start of a session: headline counts (null = unknown), then sections in order (incidents, changes, waiting for you, guests, backups, capacity, coming up, and later ones) as plain lines built by code, a one-sentence spoken line, and the model's summary as line lengths only (the console shows its text). kind \"since\" (the default) is a live view from `since` (ISO), else from the last agent_digest or `cli.ts digest` call, else the last 24 hours (at most 30 days; `note` says when the window was changed), and records this call as the session's last look; \"daily\" and \"weekly\" give the latest stored digest (built at 09:00 local; the weekly one on Mondays). Never changes anything.",
+		inputSchema: { type: "object", properties: { kind: { type: "string", enum: ["daily", "weekly", "since"], description: "since (default), daily or weekly" },
+			since: { type: "string", maxLength: 40, description: "with kind since only: the window's start, an ISO time such as 2026-12-11T09:00:00Z" } } } },
 	// Phase 11 (PHASE11.md): sandboxes for harnesses. The conversation name is the OWNER (default claude-code), as in the
 	// agent: a harness sees and changes only its own owner's sandboxes. There is deliberately no exec tool here: output from
 	// inside a sandbox stays out of MCP replies (AGENTS.md rule 4); a harness runs commands through `sbx exec` (its shell).
@@ -218,6 +228,26 @@ export function createMcp(d: Deps) {
 				const id = a?.id === undefined ? undefined : String(a.id);
 				if (id !== undefined && !REPORT_ID_RE.test(id)) throw new RpcError(-32602, "id: a report id such as r-mio0a1b20 (from agent_reports)");
 				return reportsMcpView(d.reports?.(), id);
+			}
+			case "agent_digest": {
+				const kind = a?.kind === undefined ? "since" : String(a.kind);
+				if (kind !== "since" && kind !== "daily" && kind !== "weekly") throw new RpcError(-32602, "kind: daily, weekly or since");
+				const from = a?.since === undefined ? undefined : sinceParam(String(a.since));
+				if (from !== undefined && !Number.isFinite(from)) throw new RpcError(-32602, "since: an ISO time such as 2026-12-11T09:00:00Z");
+				if (from !== undefined && kind !== "since") throw new RpcError(-32602, "since: only with kind since");
+				const dg = d.digests;
+				if (!dg || dg.mode === "off") return { mode: "off", note: "digest off" };
+				if (kind === "since") {
+					let x: any;
+					try { x = await dg.since(from, "session"); }
+					catch (e: any) { if (e?.message === "digest off") return { mode: "off", note: "digest off" }; throw new Error("the live digest could not be built now"); }
+					// The session's look, recorded only once the view was built and at its own end (ruling 4: one session time,
+					// shared with cli.ts digest). A stored digest (daily, weekly) records no look: it shows a fixed window.
+					dg.looked("session", typeof x?.to === "number" ? x.to : Date.now());
+					return digestMcpView(x, null, d.tz);
+				}
+				const hit = latestWithId(dg, kind);
+				return hit ? digestMcpView(hit.d, hit.id, d.tz) : { mode: "on", kind, note: `no ${kind} digest yet` };
 			}
 			case "agent_entries": { const cn = convName(a?.conversation); return entriesView(await d.entries(cn, int(a?.after, 0, 0, 1e15), int(a?.limit, 50, 1, 200)), cn); }
 			case "sandbox_list": {

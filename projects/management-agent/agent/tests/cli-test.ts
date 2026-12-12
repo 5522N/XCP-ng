@@ -15,7 +15,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { block, formatActivity, formatApprovals, formatArcGaps, formatAvailability, formatConversations, formatEntries, formatReport, formatReports, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+import { block, formatActivity, formatApprovals, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatReport, formatReports, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
 // Incident reports Task 6: the console views feed `cli.ts reports [ID]` (the same /api/view routes).
 import { fixtureState, GUEST_MARKERS, REPORT_A, REPORT_B } from "./reports-view-fixture.ts";
 import { REPORT_ID_RE, reportDetailView, reportsListView } from "../src/reports-view.ts";
@@ -372,6 +372,43 @@ try {
 		check("e2e reports ID: asks /api/view/report/<id> and prints no guest text", ro.code === 0 && ro.stderr.includes(`/api/view/report/${REPORT_A.id}`) && !GUEST_MARKERS.some((m) => ro.stdout.includes(m)) && controlsIn(ro.stdout.replace(/\n/g, "")) === 0, JSON.stringify(ro));
 		const rb = run(["reports", "../x"]);
 		check("e2e reports: a malformed id is a usage error (exit 2, no request)", rb.code === 2 && !rb.stderr.includes("STUB fetch"), JSON.stringify(rb));
+	}
+	// Digest Task 5: `digest [--daily|--weekly] [--since ISO]` prints the agent's /api/view/digest answer (src/digest-view.ts
+	// digestConsoleView) in text: the label, the spoken line, the headline counts (null as "unknown"), the model summary as
+	// LINE LENGTHS only (as agent_digest gives it), then every section in order.
+	{
+		const T = Date.UTC(2026, 11, 12, 9, 0), DAY = 86_400_000;
+		const d = { version: 1, kind: "since", from: T - DAY, to: T, built: new Date(T).toISOString(),
+			headline: { incidents_opened: 2, incidents_closed: 1, serious: null, approvals_waiting: 1, due_soon: 0 },
+			sections: { coming_up: { lines: ["Next monthly patch: Wed 16 Dec."] }, incidents: { lines: ["Incident r-abc123 <b>x</b> closed after 22 minutes."] }, changes: { lines: ["Plan p-abcdefghij vm_clean_reboot lab-a succeeded (owner)."], note: "plans before 11 Dec 10:00 not kept" },
+				waiting: { lines: ["1 approval waiting."] }, guests: { lines: ["All 3 guests up."] }, backups: { lines: ["Backups fine: 2 jobs."] }, capacity: { lines: ["RAM: 20 of 64 GiB configured."] }, unusual: { lines: [{ text: "lab-a CPU \u001b[2Jhigh", mark: "new" }] } },
+			spoken: "Since you last looked: two incidents, one still open; one approval waiting; backups fine.",
+			summary: { lines: ["Two incidents, one still open.", "One approval waits."], dropped: { count: 1, reasons: ["named a number the facts do not hold"] } }, note: "clamped to the last 30 days" };
+		const { digestConsoleView } = await import("../src/digest-view.ts");
+		const view = digestConsoleView(d as any, null, "Europe/London");
+		const lines = formatDigest(view), txt = lines.join("\n");
+		const at = (s: string) => lines.findIndex((l) => l === s);
+		check("digest: the label, the note, the spoken line and the counts come first, a null count as 'unknown'",
+			lines[0] === "digest: since 2026.12.11 09:00 (to 2026.12.12 09:00)" && lines.includes("note: clamped to the last 30 days") && lines.some((l) => l.startsWith("spoken: Since you last looked"))
+			&& lines.includes("counts: incidents opened 2, closed 1, serious unknown, approvals waiting 1, due soon 0"), txt);
+		check("digest: every section in order under its | LABEL, its lines indented, its note in brackets",
+			["| INCIDENTS", "| CHANGES", "| WAITING FOR YOU", "| GUESTS", "| BACKUPS", "| CAPACITY", "| COMING UP", "| UNUSUAL"].map(at).every((i, k, a) => i > 0 && (k === 0 || i > a[k - 1]))
+			&& lines[at("| INCIDENTS") + 1] === "  Incident r-abc123 <b>x</b> closed after 22 minutes." && lines.includes("  (plans before 11 Dec 10:00 not kept)") && lines.some((l) => l.startsWith("  [new] lab-a CPU")), txt);
+		check("digest: the model summary is printed as line lengths only, with the dropped count", lines.includes("summary: 2 lines (30, 19 characters; text in the console); 1 dropped: named a number the facts do not hold") && !txt.includes("One approval waits"), txt);
+		const raw = formatDigest({ ...view, label: "a\u001b[2Jb", sections: [{ key: "x", label: "X", lines: [{ text: "c\nd" }] }] }).join("\n");
+		check("digest: no control character reaches the terminal (the view strips them; the CLI escapes any that arrive)", controlsIn(txt) === 0 && controlsIn(raw) === 0 && raw.includes("\\u001b") && raw.includes("c\\u000ad"), raw);
+		check("digest: off and errors are one line", formatDigest({ mode: "off" }).join("|") === "digest: off (AGENT_DIGEST=off in model.conf)" && formatDigest({ error: "no daily digest yet" }).join("|") === "digest: no daily digest yet");
+		const r0 = run(["digest"], { status: 200, body: JSON.stringify(view) });
+		check("e2e digest: asks the live view since the last look (kind=since) and prints it", r0.code === 0 && r0.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/view/digest?kind=since") && r0.stdout.startsWith("digest: since"), JSON.stringify(r0).slice(0, 400));
+		const r1 = run(["digest", "--weekly"], { status: 200, body: JSON.stringify(view) }), r2 = run(["digest", "--daily"], { status: 200, body: JSON.stringify(view) });
+		check("e2e digest --weekly / --daily: asks for the latest stored digest of that kind", r1.code === 0 && r1.stderr.includes("/api/view/digest?kind=weekly") && r2.stderr.includes("/api/view/digest?kind=daily"), JSON.stringify([r1.stderr, r2.stderr]));
+		const r3 = run(["digest", "--since", "2026-12-11T09:00:00Z"], { status: 200, body: JSON.stringify(view) });
+		check("e2e digest --since ISO: passes the time, encoded", r3.code === 0 && r3.stderr.includes("/api/view/digest?kind=since&since=2026-12-11T09%3A00%3A00Z"), r3.stderr);
+		const u1 = run(["digest", "--since", "yesterday"]), u2 = run(["digest", "--weekly", "--daily"]), u3 = run(["digest", "--weekly", "--since", "2026-12-11T09:00:00Z"]), u4 = run(["digest", "extra"]);
+		check("e2e digest: a malformed time, two kinds, a kind with --since or a stray word is a usage error (exit 2, no request)",
+			[u1, u2, u3, u4].every((u) => u.code === 2 && !u.stderr.includes("STUB fetch")), JSON.stringify([u1, u2, u3, u4]).slice(0, 400));
+		const r4 = run(["digest"], { status: 200, body: JSON.stringify({ mode: "off" }) });
+		check("e2e digest: off prints one line, exit 0", r4.code === 0 && r4.stdout.trim() === "digest: off (AGENT_DIGEST=off in model.conf)", JSON.stringify(r4));
 	}
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 

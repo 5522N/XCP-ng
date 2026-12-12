@@ -17,6 +17,9 @@
 //                                          the web console; nothing on the command line can approve)
 //        node cli.ts reports [ID]          incident reports (roadmap 2.3): the list, or one report (facts, then the cause
 //                                          labelled "cause (probably)"); guest-derived text is printed as its length only
+//        node cli.ts digest [--daily|--weekly] [--since ISO]   the digest (roadmap 2.4 + 2.8): without a flag the live view since
+//                                          the session's last look (shared with agent_digest), else the last 24 h; --daily /
+//                                          --weekly the latest stored one; --since from that time (at most 30 days back)
 //        node cli.ts ledger [ack|fixed ID] the recurring-alert ledger (roadmap 0.5); ack/fixed are notes in the
 //                                          agent's store (a repeat stays quiet / a return is investigated again),
 //                                          never a change on the host
@@ -198,6 +201,48 @@ export function formatReport(d: any): string[] {
 	if (m) add(`memory: ${m.seen ? `seen before ${m.seen} time${m.seen === 1 ? "" : "s"}` : "not seen before"}${m.last ? `, last ${repTime(m.last.at)} (${m.last.minutes ?? "?"} min, resolved by ${m.last.resolvedBy ?? "?"})${m.last.cause ? `, cause then (probably): ${m.last.cause}` : ""}` : ""}${m.knownPattern ? ", known pattern" : ""}`);
 	if (d?.next?.line) add(`next step: ${d.next.line}${d.next.verb ? ` [${d.next.verb}: the agent can propose it; the owner approves with Touch ID]` : ""}`);
 	return L;
+}
+
+// ---- daily and weekly digest (roadmap 2.4 + 2.8, Task 5): the agent's /api/view/digest (src/digest-view.ts digestConsoleView).
+// Printed like agent_digest (spec "Session start": "prints the same in text"): the section lines whole (code-built from broker
+// facts, ruling C), the model's summary lines as their LENGTHS only (the console shows their text). Every line through oneLine.
+const HEADLINE_WORDS: [string, string][] = [["incidents_opened", "incidents opened"], ["incidents_closed", "closed"], ["serious", "serious"], ["approvals_waiting", "approvals waiting"], ["due_soon", "due soon"]];
+/** `digest`: the label and window, the note, the spoken line, the counts (null as "unknown"), the summary as lengths, then
+ *  every section in the order the agent sent them, under its | LABEL. Exported for tests. */
+export function formatDigest(j: any): string[] {
+	if (j?.mode === "off") return [oneLine("digest: off (AGENT_DIGEST=off in model.conf)")];
+	if (typeof j?.error === "string") return [oneLine(`digest: ${j.error}`)];
+	if (typeof j?.note === "string" && !Array.isArray(j?.sections)) return [oneLine(`digest: ${j.note}`)];
+	const L: string[] = [], add = (t: string) => L.push(oneLine(t));
+	add(`digest: ${j?.label ?? "?"}${j?.window?.local_to ? ` (to ${j.window.local_to})` : ""}`);
+	if (j?.note) add(`note: ${j.note}`);
+	if (j?.spoken) add(`spoken: ${j.spoken}`);
+	const h = j?.headline ?? {};
+	add(`counts: ${HEADLINE_WORDS.map(([k, w]) => `${w} ${typeof h[k] === "number" ? h[k] : "unknown"}`).join(", ")}`);
+	const s = j?.summary;
+	if (s && Array.isArray(s.lines)) {
+		const d = s.dropped?.count ?? 0;
+		add(`summary: ${s.lines.length} line${s.lines.length === 1 ? "" : "s"}${s.lines.length ? ` (${s.lines.map((l: unknown) => String(l).length).join(", ")} characters; text in the console)` : ""}${d ? `; ${d} dropped${Array.isArray(s.dropped?.reasons) && s.dropped.reasons.length ? `: ${s.dropped.reasons.join("; ")}` : ""}` : ""}`);
+	} else add(`summary: none${j?.kind === "since" ? " (the live view never asks the model)" : ""}`);
+	for (const sec of Array.isArray(j?.sections) ? j.sections : []) {
+		add(`| ${String(sec?.label ?? sec?.key ?? "?").toUpperCase()}`);
+		for (const l of Array.isArray(sec?.lines) ? sec.lines : []) add(`  ${l?.mark ? `[${l.mark}] ` : ""}${typeof l === "string" ? l : l?.text ?? ""}`);
+		if (sec?.note) add(`  (${sec.note})`);
+	}
+	return L;
+}
+/** The request path for `digest [--daily|--weekly] [--since ISO]`, or a usage error. Exported for tests. */
+export function digestPath(args: string[]): string | { usage: string } {
+	const usage = { usage: "usage: cli.ts digest [--daily | --weekly] [--since ISO]   (--since only for the live view; an ISO time such as 2026-12-11T09:00:00Z)" };
+	let kind = "since", since: string | undefined, kinds = 0;
+	for (let i = 0; i < args.length; i++) {
+		if (args[i] === "--daily" || args[i] === "--weekly") { kind = args[i].slice(2); kinds++; }
+		else if (args[i] === "--since" && since === undefined && i + 1 < args.length) since = args[++i];
+		else return usage;
+	}
+	// The same strict ISO shape the agent accepts (ui.ts ISO_8601); checked here so a typo makes no request.
+	if (kinds > 1 || (since !== undefined && (kinds || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(since) || !Number.isFinite(Date.parse(since))))) return usage;
+	return `/api/view/digest?kind=${kind}${since !== undefined ? `&since=${encodeURIComponent(since)}` : ""}`;
 }
 
 /** `conversations`: one line per conversation (name, id, last activity, state), then the archive rule. Every value
@@ -395,6 +440,11 @@ async function main(args: string[]) {
 		if (args.length) { err("usage: cli.ts reports [ID]"); process.exit(2); }
 		if (id === undefined) for (const line of formatReports(await call("GET", "/api/view/reports"))) out(line);
 		else for (const line of formatReport(await call("GET", `/api/view/report/${valid("report id", id, REPORT_ID_RE, "r- and 6 to 24 lower-case letters or digits, from cli.ts reports")}`))) out(line);
+	} else if (cmd === "digest") {
+		// Roadmap 2.4 + 2.8: with the bearer token the agent records the SESSION's look for the live view (ruling 4).
+		const path = digestPath(args);
+		if (typeof path !== "string") { err(path.usage); process.exit(2); }
+		for (const line of formatDigest(await call("GET", path))) out(line);
 	} else if (cmd === "deny") {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
@@ -405,7 +455,7 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

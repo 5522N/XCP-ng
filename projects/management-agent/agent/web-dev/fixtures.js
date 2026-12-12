@@ -448,3 +448,42 @@ export function mockArcGaps(format) {
 	const q = (s) => (/[",]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s);
 	return { format: "csv", csv: [head, ...rows.map((r) => [r.vm, r.uuid, r.from, r.to, r.minutes, r.cls, r.cause, r.source].map((x) => q(String(x))).join(","))].join("\n") + "\n" };
 }
+
+// ---- Digest tab (roadmap 2.4 + 2.8, Task 5): the agent's /api/view/digest answers (src/digest-view.ts digestConsoleView), a
+// stored daily (two in the picker), a stored weekly, the live "since" view, and /v1/capacity for the capacity tables.
+// Fixed windows (Saturday 12 Dec 2026 09:00 London = 09:00Z); placeholder names only. One line carries markup and a script
+// attribute to prove it stays text; the unusual section uses Task 6b's { text, mark } line shape; serious is null ("unknown").
+const DG_T = Date.UTC(2026, 11, 12, 9, 0), DG_DAY = 86_400_000;
+const dgIso = (ms) => new Date(ms).toISOString();
+const dgLocal = (ms) => dgIso(ms).slice(0, 16).replace("T", " ").replace(/-/g, "."); // London is on GMT in December
+const dgSections = (kind) => [
+	{ key: "incidents", label: "Incidents", lines: [{ text: "Incident r-mio0a1b20 on lab-a and lab-b: closed after 22 minutes." }, { text: "Incident r-mio0b2c30 on the host: still open after 41 minutes <img src=x onerror=\"window.__xss=1\">." }] },
+	{ key: "changes", label: "Changes", lines: [{ text: "Plan p-abcdefghij vm_clean_reboot lab-a succeeded (owner)." }, { text: "Autopilot: start web-02." }], note: "plans before 11 Dec 10:00 not kept" },
+	{ key: "waiting", label: "Waiting for you", lines: [{ text: "1 plan waiting for your Touch ID: vm_snapshot." }, { text: "Duty not ok now: backups." }] },
+	{ key: "guests", label: "Guests", lines: [{ text: "web-02: 99.2 % up; one unplanned outage, 11 minutes." }, { text: "All other 6 guests up for the whole period." }] },
+	{ key: "backups", label: "Backups", lines: [{ text: "Backup job nightly-vms failed at 02:14." }, { text: "Backup job nightly-meta succeeded at 02:40." }] },
+	{ key: "capacity", label: "Capacity", lines: [{ text: "Temperature, mean and highest: inlet 21.4 and 23.0 C; CPU 1 41.2 and 55.0 C." }, { text: "RAM: 96 of 128 GiB configured, 88.5 GiB in use, 39.5 GiB headroom." }, { text: "Power: no meter: iLO reports 0 W." }] },
+	{ key: "coming_up", label: "Coming up", lines: [{ text: "Next monthly patch: Wed 16 Dec." }, { text: "Sandbox sbx-alpha-02 expires 14 Dec 18:00." }] },
+	...(kind === "since" ? [] : [{ key: "unusual", label: "Unusual", lines: [{ text: "web-01 CPU well above its usual level since 06:10", mark: "new" }] }]),
+];
+const dgView = (kind, id, from, to, label, extra = {}) => ({ mode: "on", kind, id, label, window: { from: dgIso(from), to: dgIso(to), local_from: dgLocal(from), local_to: dgLocal(to) },
+	built: kind === "since" ? dgIso(to) : dgIso(to + 4 * 60_000), headline: { incidents_opened: 2, incidents_closed: 1, serious: null, approvals_waiting: 1, due_soon: 2 },
+	spoken: `${kind === "weekly" ? "This week" : kind === "daily" ? "Since yesterday" : "Since you last looked"}: two incidents, one still open; one approval waiting; one backup job failed; storage fine for thirty days.`,
+	sections: dgSections(kind), summary: kind === "since" ? null : { lines: ["Two incidents: one closed, one still open on the host.", "Backup job nightly-vms failed; nightly-meta succeeded."], dropped: { count: 1, reasons: ["named a number the facts do not hold"] } }, ...extra });
+export const MOCK_DIGEST = {
+	daily: { "2026-12-12": dgView("daily", "2026-12-12", DG_T - DG_DAY, DG_T, "day to 2026.12.12 09:00"), "2026-12-11": dgView("daily", "2026-12-11", DG_T - 2 * DG_DAY, DG_T - DG_DAY, "day to 2026.12.11 09:00", { headline: { incidents_opened: 0, incidents_closed: 0, serious: 0, approvals_waiting: 0, due_soon: 1 } }) },
+	weekly: { "2026-W51": dgView("weekly", "2026-W51", DG_T + 2 * DG_DAY - 7 * DG_DAY, DG_T + 2 * DG_DAY, "week to Monday 2026.12.14") },
+	list: { daily: [{ id: "2026-12-12", label: "day to 2026.12.12 09:00" }, { id: "2026-12-11", label: "day to 2026.12.11 09:00" }], weekly: [{ id: "2026-W51", label: "week to Monday 2026.12.14" }] },
+	/** The live view from `from` (epoch ms) to the fixed end; `note` when the agent changed the window. */
+	since: (from, note) => dgView("since", null, from, DG_T, `since ${dgLocal(from)}`, note ? { note } : {}),
+	defaultFrom: DG_T - DG_DAY,
+	/** /v1/capacity for any window (broker capacity.ts shape): growth in bytes a day; one repository without enough history. */
+	capacity: (from, to) => ({ version: 1, from, to,
+		temperature: { inlet: { min: 20.1, max: 23.0, mean: 21.4, prev_mean: 21.0, change: 0.4 }, cpu1: { min: 34.0, max: 55.0, mean: 41.2, prev_mean: null, change: null, note: "no earlier data" },
+			cpu2: { min: 33.5, max: 52.5, mean: 40.6, prev_mean: 40.9, change: -0.3 }, ctrl: { min: 48.0, max: 61.0, mean: 53.3, prev_mean: 52.0, change: 1.3 } },
+		ram: { total_gib: 128, configured_gib: 96, measured_gib: 88.5, headroom_gib: 39.5 },
+		vcpu: { host_threads: 32, vm_vcpus: 44, ratio: 1.4, cpu_p95: 23.5 },
+		storage: [{ name: "Local storage", uuid: "00000021-0000-4000-8000-000000000021", size_gib: 3500, used_gib: 1210.5, used_pct: 34.6, allocated_gib: 2400, forecast: { growth_per_day: 2.5 * 1024 ** 3, days_to_full: 915.8 } },
+			{ name: "ISO <b>library</b>", uuid: "00000022-0000-4000-8000-000000000022", size_gib: 200, used_gib: 41, used_pct: 20.5, allocated_gib: null, forecast: { growth_per_day: null, days_to_full: null, note: "not enough history" } }],
+		watts: { meter: null, why: "no meter: iLO reports 0 W" } }),
+};

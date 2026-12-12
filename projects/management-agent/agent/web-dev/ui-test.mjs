@@ -523,6 +523,58 @@ check("report view: no 'propose' button when the next step names no verb; incomp
 	(await ev(`document.querySelectorAll("#report-propose").length`)) === 0 && /facts incomplete: availability/.test(await ev(`document.querySelector("#report-view").textContent`)), await ev(`document.querySelector("#report-view")?.textContent.slice(0, 300) ?? ""`));
 await ev(`document.querySelector("#report-back").click(), true`); await wait(500);
 
+// ---- Digest tab (roadmap 2.4 + 2.8, Task 5; web/digest.js): key D; the live view since the last look by default, the stored
+// daily and weekly digests with a picker, headline tiles (null as "unknown"), | SECTION blocks of plain text, the capacity
+// tables for the digest's own window, and "digest off". Fixtures: web-dev/fixtures.js MOCK_DIGEST.
+for (const theme of ["dark", "light"]) {
+	await go(`file://${MOCK}#theme=${theme}&tab=digest`, 2600);
+	check(`digest (${theme}): the tab opens on the live view since the last look, with the label and the spoken line`,
+		(await ev(`document.querySelector("#dg-label")?.textContent ?? null`)) === "digest · since 2026.12.11 09:00" && /^Since you last looked: two incidents/.test(await ev(`document.querySelector("#dg-spoken")?.textContent ?? ""`)),
+		await ev(`document.querySelector("#tab-digest")?.textContent.slice(0, 200) ?? "no tab"`));
+}
+check("digest: the D key's tab button is there, after watch", (await ev(`[...document.querySelectorAll(".tabs .nav-item[data-tab]")].map((b) => b.dataset.tab).join()`)) === "fleet,network,3d,host,backups,log,watch,digest");
+check("digest: five headline tiles; a count the agent could not read is 'unknown', never 0",
+	(await ev(`[...document.querySelectorAll("#dg-tiles .stat .label")].map((l) => l.textContent).join()`)) === "incidents opened,incidents closed,serious,approvals waiting,due soon"
+	&& (await ev(`[...document.querySelectorAll("#dg-tiles .stat .value")].map((v) => v.textContent).join()`)) === "2,1,unknown,1,2");
+check("digest: one | SECTION block per section, in the agent's order, labels set as text",
+	(await ev(`[...document.querySelectorAll("#dg-view > .dg-sec[data-key] > .section-label")].map((l) => l.textContent).join()`)) === "incidents,changes,waiting for you,guests,backups,capacity,coming up"
+	&& (await ev(`getComputedStyle(document.querySelector("#dg-view .dg-sec .section-label"), "::before").content`)) === '"|"');
+check("digest: a line with markup stays text (no element made, no script ran); a section note is shown",
+	(await ev(`document.querySelectorAll("#tab-digest img, #tab-digest b").length`)) === 0 && (await ev(`window.__xss === undefined`)) === true
+	&& (await ev(`(document.querySelector("#tab-digest")?.textContent ?? "").includes("<img src=x")`)) === true && (await ev(`document.querySelector('.dg-sec[data-key="changes"] .dg-note')?.textContent ?? null`)) === "plans before 11 Dec 10:00 not kept");
+await wait(600);
+check("digest: the capacity block has the window's temperatures with sparklines and the storage forecast table (a name with markup as text)",
+	(await ev(`[...document.querySelectorAll("#dg-storage thead th")].map((t) => t.textContent).join()`)) === "repository,used,size,used %,allocated,growth a day,full in"
+	&& (await ev(`document.querySelectorAll("#dg-storage tbody tr").length`)) === 2 && (await ev(`document.querySelectorAll("#dg-storage b").length`)) === 0
+	&& (await ev(`[...document.querySelectorAll("#dg-storage tbody tr")[1].children].map((c) => c.textContent).slice(5).join("|")`)) === "unknown|not enough history"
+	&& (await ev(`document.querySelectorAll("#dg-temps tbody tr").length`)) === 4 && (await ev(`document.querySelectorAll("#dg-temps svg.spark").length`)) === 4
+	&& (await ev(`[...document.querySelectorAll("#dg-temps tbody tr")[1].children].map((c) => c.textContent).slice(4, 5).join()`)) === "no earlier data",
+	await ev(`document.querySelector("#dg-cap")?.textContent.slice(0, 300) ?? "no #dg-cap"`));
+check("digest: the live view lists the latest stored daily and weekly digests below it",
+	(await ev(`[...document.querySelectorAll("#dg-latest .dg-latest-row")].map((r) => r.querySelector(".hint").textContent).join("|")`)) === "day to 2026.12.12 09:00|week to Monday 2026.12.14");
+const firstQ = await ev(`window.__mock.digestLog.at(-3) ?? ""`);
+await key("d"); await wait(900);
+const repaintQ = await ev(`[...window.__mock.digestLog].reverse().find((q) => q.includes("kind=since")) ?? ""`);
+check("digest: a repaint keeps the window's start (since=<the start it opened with>), so the recorded look never shrinks the view",
+	!/since=/.test(firstQ) && repaintQ.includes(`since=${encodeURIComponent("2026-12-11T09:00:00.000Z")}`) && (await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · since 2026.12.11 09:00", JSON.stringify([firstQ, repaintQ]));
+await key("w"); await wait(600); await key("d"); await wait(900);
+check("digest: leaving the tab and opening it again starts from the last look again (no since=)", !/since=/.test(await ev(`[...window.__mock.digestLog].reverse().find((q) => q.includes("kind=since")) ?? "since="`)));
+await ev(`document.querySelector('.dg-bar .seg-opt[data-kind="daily"]').click(), true`); await wait(900);
+check("digest: 'daily' shows the latest stored daily with its model summary (as text) and the dropped count; the picker offers older ones",
+	(await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · day to 2026.12.12 09:00" && (await ev(`document.querySelectorAll("#dg-summary li").length`)) === 2
+	&& (await ev(`document.querySelector("#dg-dropped")?.textContent`)) === "1 summary line dropped: named a number the facts do not hold"
+	&& (await ev(`[...document.querySelectorAll("#dg-pick option")].map((o) => o.textContent).join("|")`)) === "day to 2026.12.12 09:00|day to 2026.12.11 09:00"
+	&& (await ev(`document.querySelector('.dg-sec[data-key="unusual"] .dg-mark')?.textContent ?? null`)) === "new", await ev(`document.querySelector("#dg-view")?.textContent.slice(0, 200) ?? "none"`));
+await ev(`(() => { const s = document.querySelector("#dg-pick"); s.value = "2026-12-11"; s.dispatchEvent(new Event("change")); return true; })()`); await wait(900);
+check("digest: picking an older daily loads it", (await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · day to 2026.12.11 09:00" && (await ev(`[...document.querySelectorAll("#dg-tiles .value")].map((v) => v.textContent).join()`)) === "0,0,0,0,1");
+await ev(`document.querySelector('.dg-bar .seg-opt[data-kind="weekly"]').click(), true`); await wait(1200);
+check("digest: 'weekly' is labelled 'week to Monday <date>' and has the storage table", (await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · week to Monday 2026.12.14" && (await ev(`document.querySelectorAll("#dg-storage tbody tr").length`)) === 2);
+await ev(`(window.__mock.digestVariant.v = "capoff", true)`); await key("d"); await wait(1200);
+check("digest: with the capacity view failing (metrics off) the block says so and the digest still shows", /^capacity tables unavailable: broker: metrics off/.test(await ev(`document.querySelector("#dg-cap")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-view .dg-sec[data-key]").length`)) === 8);
+await ev(`(window.__mock.digestVariant.v = "off", true)`); await key("d"); await wait(900);
+check("digest: AGENT_DIGEST=off: the tab reads 'digest off'", /^digest off: AGENT_DIGEST=off/.test(await ev(`document.querySelector("#digest-off")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-tiles").length`)) === 0);
+await ev(`(window.__mock.digestVariant.v = "on", true)`);
+
 // ---- Task 7: the Intersect house style, audited on computed styles ---------------------------------------------------
 // Each rule is checked in BOTH themes over the views the owner looks at most (fleet table, inspector on its History and
 // Overview tabs, approvals card (in the chat column of every view), host tab with metrics and Arc gaps, Watch feed,
@@ -572,7 +624,7 @@ const STYLE_AUDIT = String.raw`(() => {
 	};
 	return true;
 })()`;
-const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["network", "tab=network"]];
+const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["digest", "tab=digest"], ["network", "tab=network"]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
 const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
 const colouredSeen = { dark: {}, light: {} };
@@ -601,6 +653,12 @@ if (process.env.UI_SHOT_DIR) {
 		await go(`file://${MOCK}#theme=${theme}&tab=watch&focus=1&report=r-mio0a1b20`, 2600);
 		const r = await send("Page.captureScreenshot", { format: "png" });
 		writeFileSync(join(process.env.UI_SHOT_DIR, `report-${theme}.png`), Buffer.from(r.result.data, "base64"));
+	}
+	// Digest Task 5: the Digest tab (live view) in both themes, panel in focus mode.
+	for (const theme of ["dark", "light"]) {
+		await go(`file://${MOCK}#theme=${theme}&tab=digest&focus=1`, 3200);
+		const r = await send("Page.captureScreenshot", { format: "png" });
+		writeFileSync(join(process.env.UI_SHOT_DIR, `digest-${theme}.png`), Buffer.from(r.result.data, "base64"));
 	}
 }
 const uniq = (a) => [...new Set(a)];
@@ -675,6 +733,12 @@ await ev(`document.querySelector('#reports tr.rep-row[data-id="r-mio0a1b20"]').c
 check("served: the report view draws its timeline under the CSP (host plus two VM rows, the hatch painted by the pattern)",
 	(await ev(`document.querySelectorAll("#report-view svg.rep-tl .tl-row").length`)) === 3 && (await ev(`!!document.querySelector("#report-view svg.rep-tl pattern path")`)) === true);
 await ev(`document.querySelector("#report-back").click(), true`); await wait(500);
+// Digest Task 5: the Digest tab on the real modules under the CSP (tiles, sections, the capacity tables with sparklines).
+await key("d"); await wait(1500);
+check("served: the Digest tab draws under the CSP (five tiles, seven sections, the storage table and four sparklines)",
+	(await ev(`document.querySelectorAll("#dg-tiles .stat").length`)) === 5 && (await ev(`document.querySelectorAll("#dg-view .dg-sec[data-key]").length`)) === 7
+	&& (await ev(`document.querySelectorAll("#dg-storage tbody tr").length`)) === 2 && (await ev(`document.querySelectorAll("#dg-temps svg.spark").length`)) === 4,
+	await ev(`document.querySelector("#tab-digest")?.textContent.slice(0, 200) ?? "no tab"`));
 await key("h"); await wait(700);
 check("served: the hardware section renders with its controller bar under the CSP", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "56.25%" && (await ev(`document.querySelectorAll("#hw .hw-fan").length`)) === 7);
 check("served: sparklines and the trends chart draw under the CSP (SVG with class styling only)", (await ev(`document.querySelectorAll("#hw .hw-spark svg.spark").length`)) >= 11 && (await ev(`document.querySelectorAll("#hw-trends path.ch-line").length`)) === 4 && (await ev(`getComputedStyle(document.querySelector("#hw-trends path.ch-line")).stroke`)) !== "none");
