@@ -247,6 +247,11 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 				&& un2?.mark?.at === at && !/[\n\r]/.test(un2?.mark?.why ?? "\n"), j(un2));
 			check("avail mark: returns false for an unknown id (and a bad class)",
 				av.mark(999999, "planned", "x", at) === false && av.mark(un?.id ?? 0, "bogus" as any, "x", at) === false, "");
+		// Fix wave M4: a request written before the outage began (after a store reset ids restart at 1) is refused.
+		const before = all(av, A).find((x) => x.id !== un?.id);
+		check("avail mark: a request whose time precedes the outage's start is refused (M4)",
+			!!before && av.mark(before.id, "planned", "old request", before.start - 1) === false && all(av, A).find((x) => x.id === before.id)?.mark === null
+			&& av.mark(before.id, "planned", "new request", before.start) === true, j(before));
 			av.close();
 		}
 		{
@@ -267,7 +272,7 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			av.close();
 		}
 		{
-			const av = open();
+			const av = open("bfv.db");
 			av.observe([vm(A, "Running", T0 - H)], T0 + 9 * H);
 			av.observe([vm(A, "Halted", T0 - H)], T0 + 10 * H);
 			av.observe([vm(A, "Running", T0 + 11 * H)], T0 + 11 * H + M);
@@ -276,6 +281,8 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 				{ at: T0 + 3 * H + 5 * M, kind: "boot", label: "host booted" },
 				{ at: T0 + 20 * H, kind: "plan", label: "vm_reboot done" },
 				{ at: T0 + 6 * H + 48 * M, kind: "plan", label: "vm_start done" },
+				// M1: a host-wide plan that never ran (denied) explains nothing.
+				{ at: T0 + 5 * H + 30 * M, kind: "plan", label: "host_firmware denied" },
 			];
 			const rows = [{ uuid: A.toUpperCase(), gaps: [{ from: T0 + H, to: T0 + 2 * H }, { from: T0 + 3 * H, to: T0 + 4 * H }, { from: T0 + 5 * H, to: T0 + 6 * H },
 				{ from: T0 + 8 * H, to: T0 + 10 * H + 30 * M }, { from: T0 + 7 * H, to: T0 + 7 * H },
@@ -286,10 +293,27 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			const second = av.backfill(rows, markers);
 			check("avail backfill: gaps become probable outages with marker causes, never over a live one, only once",
 				!before && nIns === 4 && b.length === 4 && av.backfillDone() && second === 0
-				&& b[0].cause.cls === "planned" && b[0].cause.kind === "plan" && b[0].cause.text === "host_maintenance done x"
+				&& b[0].cause.cls === "planned" && b[0].cause.kind === "plan" && b[0].cause.text === "host_maintenance done x (host-wide plan; backfill, probably)"
 				&& b[1].cause.cls === "unplanned" && b[1].cause.kind === "host-restart"
-				&& b[2].cause.cls === "unexplained" && b[3].cause.cls === "planned" && b[3].cause.text === "vm_start done" && b.every((x) => x.startExact === false && x.end !== null && x.endKind === "started")
+				&& b[2].cause.cls === "unexplained" && b.every((x) => x.startExact === false && x.end !== null && x.endKind === "started")
 				&& all(av, A).filter((x) => x.source === "live").length === 1, j(b));
+			check("avail backfill M1: a plan marker on one VM's verb (it names no VM) or a host plan that never ran leaves the gap unexplained",
+				b[2].cause.cls === "unexplained" && b[3].cause.cls === "unexplained" && /1 other plan/.test(b[3].cause.text), j([b[2], b[3]]));
+			// The versioned flag: a store whose backfill ran at an older version runs it again once. Unmarked rows of the older run
+			// are replaced, an owner-marked one is kept (and nothing new is written over it); the broker's running stretches are
+			// written as heartbeat stretches, so a gap's broker-down part reads not watched.
+			av.mark(b[1].id, "planned", "owner says so", T0 + 12 * H);
+			const raw = new DatabaseSync(join(dir, "bfv.db"));
+			raw.prepare("UPDATE meta SET v = 1 WHERE k = 'availability_backfill_version'").run();
+			raw.close();
+			const stale = av.backfillDone();
+			const alive = [{ from: T0, to: T0 + 5 * H }, { from: T0 + 5 * H + 20 * M, to: T0 + 12 * H }];
+			const n3 = av.backfill(rows, markers, alive, [{ uuid: A, at: T0 }]);
+			const b3 = all(av, A).filter((x) => x.source === "backfill").sort((x, y) => x.start - y.start);
+			const g5 = b3.find((x) => x.start === T0 + 5 * H);
+			check("avail backfill: a lower stored version reruns once, keeping owner-marked rows; broker-down time inside a gap is not watched",
+				stale === false && n3 === 3 && b3.length === 4 && b3.filter((x) => x.mark?.cls === "planned").length === 1 && av.backfillDone()
+				&& g5?.notWatchedMs === 20 * M && av.backfill(rows, markers, alive) === 0, j({ n3, b3 }));
 			av.close();
 		}
 		{
@@ -413,7 +437,7 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 	/** A collector + step on one store; `xo()` gives the list or throws (XO down). */
 	const rig = (file: string, o: { xo: () => L[]; plans?: () => unknown[]; held?: () => boolean; hostStart?: () => number | null; inv?: () => any[]; marks?: string }) => {
 		const av = openAvailability(file, { now: () => clock, log: (m) => logs.push(m) });
-		let xoCalls = 0;
+		let xoCalls = 0, statsCalls = 0;
 		const step = W.createAvailabilityStep({
 			av, metrics: null, log: (m) => logs.push(m), marksFile: o.marks ?? marksNone,
 			plans: o.plans ?? (() => []), lock: () => null, patchHeld: o.held ?? (() => false), hw: () => ({ a1: null, a2: null }),
@@ -422,11 +446,11 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 		const col = createVmCollector({
 			metrics: noMetrics, now: () => clock, log: (m) => logs.push(m),
 			vms: async () => { xoCalls++; return o.xo(); },
-			stats: async () => { throw new Error("no stats in this test"); },
+			stats: async () => { statsCalls++; throw new Error("no stats in this test"); },
 			patchHeld: o.held ?? (() => false),
 			beat: (at, held) => step.beat(at, held), availability: (l, at) => step.availability(l, at),
 		});
-		return { av, step, col, calls: () => xoCalls };
+		return { av, step, col, calls: () => xoCalls, statsCalls: () => statsCalls };
 	};
 	try {
 		{
@@ -466,25 +490,34 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 			r.av.close();
 		}
 		{
-			// No XO read while patch.lock is held (the step's beat still runs: heartbeat and cause log); the guest's reboot during the
-			// run is caught after by its new start time, with the patch run as its cause.
+			// Owner's decision 2026-12-12 (spec "Settled" item 1): while patch.lock is held the collector still reads the VM list
+			// once a minute (power state and start time; no stats), so each patch reboot is timed by its own ticks. lab-a is halted
+			// for a tick and comes back; lab-b reboots inside one tick. Both are recorded DURING the run with their real lengths,
+			// caused by the patch run (before: one outage from the last tick before the run took the lock).
 			clock = T0;
 			let held = false;
-			let list = [row(A, "lab-a", "Running", T0 - D)];
+			let list = [row(A, "lab-a", "Running", T0 - D), row(B, "lab-b", "Running", T0 - D)];
 			const r = rig(join(dir, "patch.db"), { xo: () => list, held: () => held });
 			await r.col.run(); clock += M; await r.col.run();
 			held = true;
-			const before = r.calls();
-			for (let i = 0; i < 5; i++) { clock += M; await r.col.run(); if (i === 2) list = [row(A, "lab-a", "Running", T0 + 4 * M + 10e3)]; }
-			const during = r.av.outages({ from: 0, to: clock + D });
-			const callsHeld = r.calls() - before;
+			const before = r.calls(), statsBefore = r.statsCalls();
+			for (let i = 0; i < 5; i++) {
+				clock += M; await r.col.run();                    // T0+2m .. T0+6m
+				if (i === 0) list = [row(A, "lab-a", "Halted", null), row(B, "lab-b", "Running", T0 - D)];
+				if (i === 1) list = [row(A, "lab-a", "Running", T0 + 3 * M + 40e3), row(B, "lab-b", "Running", T0 - D)];
+				if (i === 2) list = [row(A, "lab-a", "Running", T0 + 3 * M + 40e3), row(B, "lab-b", "Running", T0 + 4 * M + 15e3)];
+			}
+			const during = r.av.outages({ from: 0, to: clock + D }).sort((x, y) => x.start - y.start);
+			const callsHeld = r.calls() - before, statsHeld = r.statsCalls() - statsBefore;
 			const alive = r.av.lastAlive();
 			held = false;
 			clock += M; await r.col.run();
-			const o = r.av.outages({ from: 0, to: clock + D });
-			check("avail wire: no detection while patch.lock is held; the patch reboot is caught after with cause patch",
-				callsHeld === 0 && during.length === 0 && alive === T0 + 6 * M && o.length === 1 && o[0].start === T0 + M && o[0].end === T0 + 4 * M + 10e3
-				&& o[0].cause.kind === "patch" && o[0].cause.cls === "planned", `xo calls while held ${callsHeld}, alive ${alive}, ${j(o)}`);
+			const o = r.av.outages({ from: 0, to: clock + D }).sort((x, y) => x.start - y.start);
+			check("avail wire: while patch.lock is held the VM list (no stats) is read each run and each patch reboot is recorded with its real length",
+				callsHeld === 5 && statsHeld === 0 && during.length === 2 && alive === T0 + 6 * M && o.length === 2
+				&& o[0].uuid === A && o[0].start === T0 + 2 * M && o[0].end === T0 + 3 * M + 40e3 && o[0].endExact
+				&& o[1].uuid === B && o[1].start === T0 + 4 * M && o[1].end === T0 + 4 * M + 15e3 && o[1].endExact
+				&& o.every((x) => x.cause.kind === "patch" && x.cause.cls === "planned"), `xo calls while held ${callsHeld}, stats ${statsHeld}, alive ${alive}, ${j(o)}`);
 			r.av.close();
 		}
 		{
@@ -640,20 +673,29 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 			check("avail fix1: a plan finished more than 120 s ago is not in the snapshot", snapOld.plans.length === 0, j(snapOld));
 			// Fix round 2: after the closing tick only a host start-time change may count. (e) the new host start time logged 4 min
 			// after the close -> host restarted; (f) a vm_exec plan on the same VM starting 8 min after it came back -> no change.
-			const late = async (kind: "e" | "f") => {
+			// Fix wave M6: (g) a host start time logged after the close whose VALUE is after the outage's end (the host restarted
+			// after the VM was back: an unrelated event) does not relabel it. M5: (h) as (e), then a damaged cause row after the
+			// close: the re-attribution keeps the good cause instead of storing the "cause unknown" fallback.
+			const late = async (kind: "e" | "f" | "g" | "h") => {
 				clock = T0;
 				let down = false, hostStart: number | null = T0 - 10 * D;
 				const plans: any[] = [];
 				let list = [row(A, "lab-a", "Running", T0 - D)];
 				const r = rig(join(dir, `r2-${kind}.db`), { xo: () => { if (down) throw new Error("XO down"); return list; }, plans: () => plans, hostStart: () => hostStart });
 				await r.col.run(); clock += M; await r.col.run();
-				if (kind === "e") { down = true; for (let i = 0; i < 4; i++) { clock += M; await r.col.run(); } down = false; }
-				list = [row(A, "lab-a", "Running", kind === "e" ? T0 + 4 * M : T0 + 90e3)];
+				if (kind !== "f") { down = true; for (let i = 0; i < 4; i++) { clock += M; await r.col.run(); } down = false; }
+				list = [row(A, "lab-a", "Running", kind === "f" ? T0 + 90e3 : T0 + 4 * M)];
 				clock += M; await r.col.run();                       // the closing tick
 				const closeAt = clock;
 				for (let i = 1; i <= 9; i++) {
 					clock = closeAt + i * M;
-					if (kind === "e" && i === 4) hostStart = T0 + 2 * M;
+					if ((kind === "e" || kind === "h") && i === 4) hostStart = T0 + 2 * M;
+					if (kind === "g" && i === 4) hostStart = closeAt + 3 * M; // after the VM's own start time (T0+4m)
+					if (kind === "h" && i === 6) {
+						const raw = new DatabaseSync(join(dir, `r2-${kind}.db`));
+						raw.prepare("INSERT INTO av_causes(at, host_start, snap) VALUES (?, NULL, ?)").run(clock - 1, "{not json");
+						raw.close();
+					}
 					if (kind === "f" && i === 8) plans.push({ id: "p-later0001", verb: "vm_exec", status: "executing", decision: { via: "passkey" }, resolved: { vm: "lab-a", uuid: A } });
 					await r.col.run();
 				}
@@ -661,11 +703,15 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 				r.av.close();
 				return o;
 			};
-			const oe = await late("e"), of = await late("f");
+			const oe = await late("e"), of = await late("f"), og = await late("g"), oh = await late("h");
 			check("avail fix2: a host start time logged 4 min after the closing tick still reads host restarted",
 				oe.length === 1 && oe[0].cause.kind === "host-restart" && oe[0].cause.cls === "unplanned", j(oe));
 			check("avail fix2: a plan on the same VM starting 8 min after it came back does not re-class the outage",
 				of.length === 1 && of[0].cause.cls === "unexplained" && of[0].cause.kind === "none", j(of));
+			check("avail fix wave M6: a host start time logged after the close but later than the outage's end does not relabel it host restarted",
+				og.length === 1 && og[0].cause.cls === "unexplained" && og[0].cause.kind === "none", j(og));
+			check("avail fix wave M5: a damaged cause row after the close never replaces a good cause with the fallback",
+				oh.length === 1 && oh[0].cause.kind === "host-restart" && oh[0].cause.cls === "unplanned", j(oh));
 			// A re-class by the owner is never overwritten by the re-attribution.
 			{
 				clock = T0;
@@ -740,19 +786,48 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 			r.av.close();
 		}
 		{
-			// Backfill: gaps of two whole 5-minute buckets or more; a gap the broker was not running for is dropped.
-			const now = Date.now(), base = Math.floor((now - 6 * H) / (5 * M)) * 5 * M;
-			const pts: number[] = [];
-			for (let t = base; t < base + 3 * H; t += M) if (!(t >= base + H && t < base + H + 12 * M) && !(t >= base + 2 * H && t < base + 2 * H + 6 * M)) pts.push(t);
-			const g = W.backfillGaps(pts, []);
-			const g2 = W.backfillGaps(pts, [{ from: base + H + 5 * M, to: base + H + 7 * M }]);
-			const dn = W.brokerDownIntervals([{ at: 0, raw: true }, { at: 30e3, raw: true }, { at: 30e3 + 4 * M, raw: true }, { at: 10 * M, raw: false }, { at: 15 * M, raw: false }], [14 * M]);
-			check("avail backfill: gaps need two whole empty buckets; a broker-down overlap drops one; down spans from hw samples and starts",
-				g.length === 1 && g[0].from === base + H && g[0].to === base + H + 10 * M && g2.length === 0
-				&& dn.some((x) => x.from === 30e3 && x.to === 30e3 + 4 * M) && dn.some((x) => x.from === 10 * M && x.to === 14 * M) && dn[0].from === -Infinity, j([g, dn]));
-			// End to end on a scratch metrics store: hw.inlet every 30 s with one 20-minute hole; lab-a has a 20-minute hole while the
-			// broker ran, lab-b one inside the broker's hole. One outage written, marked backfill; the done flag set; a second run writes none.
-			// The clock is pinned and several phases against the 5-minute buckets are tried (a wall-clock run sampled only one).
+			// Backfill helpers (fix wave I1). Raw 60 s samples: a gap is a step over RAW_GAP_MS (three missed samples), from the last
+			// sample before it to the first after; rollup points (or a mix): two whole empty 5-minute buckets. A broker-down overlap
+			// keeps the gap with its not-watched time when the rest is still a gap; a hole that is all broker downtime is dropped.
+			{
+				const R = (at: number) => ({ at, raw: true }), F = (at: number) => ({ at, raw: false });
+				const base = Date.UTC(2026, 11, 1, 0, 0, 0);
+				const raw: { at: number; raw: boolean }[] = [];
+				// 7-minute hole at +60 (a reboot); 3-minute hole at +120 (two missed samples: no gap); 20-minute hole at +180 of which
+				// 18 min the broker was down (dropped); 15-minute hole at +240 of which 5 min the broker was down (kept, 5 min not watched).
+				for (let t = base; t < base + 5 * H; t += M) {
+					const k = (t - base) / M;
+					if ((k > 60 && k < 67) || (k > 120 && k < 123) || (k > 180 && k < 200) || (k > 240 && k < 255)) continue;
+					raw.push(R(t));
+				}
+				const down = [{ from: base + 181 * M, to: base + 199 * M }, { from: base + 241 * M, to: base + 246 * M }];
+				const g = W.backfillGaps(raw, down);
+				const rollup = [F(base), F(base + 5 * M), F(base + 20 * M), F(base + 25 * M), F(base + 35 * M)];
+				const gr = W.backfillGaps(rollup, []);
+				check("avail backfill: raw gaps of three or more missed samples are found exactly; a hole that is all broker downtime is dropped; a partly down one keeps its not-watched time",
+					g.length === 2 && g[0].from === base + 60 * M && g[0].to === base + 67 * M && g[0].notWatchedMs === 0
+					&& g[1].from === base + 240 * M && g[1].to === base + 255 * M && g[1].notWatchedMs === 5 * M, j(g));
+				check("avail backfill: in the rollup tier a gap needs two whole empty buckets (one is not enough)",
+					gr.length === 1 && gr[0].from === base + 10 * M && gr[0].to === base + 20 * M, j(gr));
+				// Broker-down spans: only from start markers (back to the last sample of any series before each); a hole in the
+				// samples with no start marker after it (the host in POST: the iLO answers nothing) is NOT broker downtime.
+				const pts = [0, 30e3, 60e3, 90e3, 90e3 + 4 * M, 90e3 + 5 * M, 20 * M, 21 * M];
+				const dn = W.brokerDownIntervals(pts, [-5e3, 20 * M - 10e3]);
+				check("avail backfill: broker-down spans come from its start markers only, not from a sample hole",
+					dn.length === 2 && dn[0].from === -Infinity && dn[0].to === -5e3 && dn[1].from === 90e3 + 5 * M && dn[1].to === 20 * M - 10e3
+					&& !dn.some((x) => x.from === 90e3), j(dn));
+				const al = W.aliveSpans([{ from: -Infinity, to: 0 }, { from: 10 * M, to: 12 * M }], 0, 30 * M);
+				check("avail backfill: the running stretches are the complement of the down spans",
+					al.length === 2 && al[0].from === 0 && al[0].to === 10 * M && al[1].from === 12 * M && al[1].to === 30 * M, j(al));
+			}
+			// End to end on a scratch metrics store (raw tier): hw.inlet every 30 s and two VMs every 60 s.
+			//  - the host in POST: hw.inlet silent 10 min at +2 h, the VMs' samples too (a host reboot): one outage per VM, the boot
+			//    marker inside gives "host restarted" (before the fix a hw.* hole read as broker downtime and dropped the gap);
+			//  - lab-a down 20 min at +4 h with a host_maintenance plan finishing 12 min after it came back: planned (host-wide plan,
+			//    within HOST_PLAN_SLACK_MS);
+			//  - the broker down 20 min at +8 h (no sample of any series, then a "broker started" marker): lab-a's hole is all broker
+			//    downtime (no outage); lab-b, which was also down 5 min either side, gets one outage with the 20 min not watched.
+			// Each VM's first sample is kept for figures; the done version is set; a second run writes nothing.
 			const phases = [0, 17e3, 61e3, 150e3, 299e3];
 			const results: string[] = [];
 			for (const ph of phases) {
@@ -761,28 +836,42 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 			const ms = openMetrics(mfile, { now: () => now });
 			const samples: { series: string; at: number; value: number }[] = [];
 			const t0 = now - 20 * H;
-			for (let t = t0; t < now - 10 * M; t += 30e3) if (!(t >= t0 + 8 * H && t < t0 + 8 * H + 20 * M)) samples.push({ series: "hw.inlet", at: t, value: 20 });
+			const post = (t: number) => t >= t0 + 2 * H && t < t0 + 2 * H + 10 * M;
+			const brokerDown = (t: number) => t >= t0 + 8 * H && t < t0 + 8 * H + 20 * M;
+			for (let t = t0; t < now - 10 * M; t += 30e3) if (!post(t) && !brokerDown(t)) samples.push({ series: "hw.inlet", at: t, value: 20 });
 			for (let t = t0; t < now - 10 * M; t += M) {
+				if (post(t) || brokerDown(t)) continue;
 				if (!(t >= t0 + 4 * H && t < t0 + 4 * H + 20 * M)) samples.push({ series: `vm.${A}.cpu`, at: t, value: 5 });
 				if (!(t >= t0 + 8 * H - 5 * M && t < t0 + 8 * H + 25 * M)) samples.push({ series: `vm.${B}.cpu`, at: t, value: 5 });
 			}
 			ms.add(samples);
-			// Inside the hole, whatever the clock's alignment to 5-minute buckets (a marker after the hole may fall past the gap's end + 5 min).
-			ms.mark({ at: t0 + 4 * H + 10 * M, kind: "plan", label: "vm_reboot done" });
+			ms.mark({ at: t0 - 30e3, kind: "broker", label: "broker started" });
+			ms.mark({ at: t0 + 2 * H + 8 * M, kind: "boot", label: "host booted" });
+			ms.mark({ at: t0 + 4 * H + 32 * M, kind: "plan", label: "host_maintenance done" });
+			ms.mark({ at: t0 + 8 * H + 20 * M, kind: "broker", label: "broker started" });
 			clock = now;
 			const av = openAvailability(mfile, { now: () => now, log: (m) => logs.push(m) });
 			const bl: string[] = [];
 			const step = W.createAvailabilityStep({ av, metrics: ms, log: (m) => bl.push(m), marksFile: marksNone, plans: () => [], lock: () => null, patchHeld: () => false,
 				hw: () => ({ a1: null, a2: null }), hostStart: () => null, inventory: () => [] });
 			step.beat(now, false); step.beat(now + M, false);
-			const bo = av.outages({ from: 0, to: now + D });
-			const okRun = bo.length === 1 && bo[0].uuid === A && bo[0].source === "backfill" && bo[0].cause.cls === "planned" && av.backfillDone()
-				&& bl.filter((l) => /backfill done: 1 outage/.test(l)).length === 1;
-			if (!okRun) results.push(`phase ${ph}: ${j([bo, bl])}`);
+			const bo = av.outages({ from: 0, to: now + D }).sort((x, y) => x.start - y.start || x.uuid.localeCompare(y.uuid));
+			const oa = bo.filter((o) => o.uuid === A), ob = bo.filter((o) => o.uuid === B);
+			const fa = av.figures(A, 7, now + M);
+			const okRun = bo.length === 4 && bo.every((o) => o.source === "backfill" && o.end !== null)
+				&& oa.length === 2 && ob.length === 2
+				&& oa[0].cause.kind === "host-restart" && ob[0].cause.kind === "host-restart" && oa[0].start === t0 + 2 * H - M && oa[0].end === t0 + 2 * H + 10 * M
+				&& oa[1].cause.cls === "planned" && oa[1].cause.kind === "plan" && oa[1].start === t0 + 4 * H - M && oa[1].end === t0 + 4 * H + 20 * M
+				&& ob[1].start === t0 + 8 * H - 6 * M && ob[1].end === t0 + 8 * H + 25 * M && ob[1].notWatchedMs > 19 * M && ob[1].notWatchedMs < 22 * M
+				// figures start at lab-a's first sample (t0), and its broker-down 20 min count as not watched, not up
+				&& fa.notWatchedMs > 19 * M && fa.notWatchedMs < 22 * M && fa.upPct !== null
+				&& Math.abs(fa.upPct - 100 * (1 - (11 * M + 21 * M) / (now + M - t0 - fa.notWatchedMs))) < 1e-6
+				&& av.backfillDone() && bl.filter((l) => /backfill done: 4 outage/.test(l)).length === 1;
+			if (!okRun) results.push(`phase ${ph}: ${j([bo.map((o) => [o.uuid.slice(0, 2), o.start - t0, o.end! - t0, o.notWatchedMs, o.cause.kind]), fa, bl])}`);
 			av.close(); ms.close();
 			}
-			check("avail backfill: from the metrics store once, only while the broker ran, marked backfill with the plan marker's cause (five bucket phases)",
-				results.length === 0, results.join(" | ").slice(0, 600));
+			check("avail backfill: from the metrics store once: a host reboot in POST, a host-wide plan and a broker restart read right (five bucket phases)",
+				results.length === 0, results.join(" | ").slice(0, 900));
 		}
 	} catch (e) {
 		check("avail wire: self-test ran without throwing", false, String((e as Error)?.stack ?? e).slice(0, 300));

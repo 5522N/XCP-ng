@@ -7,7 +7,9 @@
 //   - createAvailabilityStep: the per-minute step the VM collector calls (heartbeat, cause log, detection, owner re-class
 //     requests, Arc reads from the inventory, the one-off backfill);
 //   - ingestMarks: the owner's re-class request file (availability-ctl.sh mark), read from a byte offset kept in the store;
-//   - backfillGaps / brokerDownIntervals / backfillInputs: the one-off backfill from the metrics store;
+//   - backfillGaps / brokerDownIntervals / aliveSpans / backfillInputs: the backfill from the metrics store (once per
+//     BACKFILL_VERSION): VM sample gaps (raw 60 s samples in the last 48 h, two whole 5-minute buckets before that), broker
+//     downtime from its own start markers only, and the stretches it ran, written as not-watched evidence;
 //   - availabilityView / outagesView / arcGapsView: the bodies of the three GET routes.
 // Limits worth knowing:
 //  - Fail-open towards the collector: every step method catches its own errors and logs at most once an hour per kind.
@@ -164,48 +166,103 @@ function applyMark(line: string, av: Availability, seen: Set<string>): { ok: boo
 	if (!Number.isFinite(at)) return { ok: false, line: `availability: re-class request for outage ${id} skipped (no valid time)` };
 	const key = JSON.stringify([id, cls, why, at]);
 	if (seen.has(key)) return { ok: false, line: `availability: re-class request for outage ${id} skipped (a repeat of one already applied)` };
-	if (!av.mark(id, cls, why, at)) return { ok: false, line: `availability: re-class request for outage ${id} skipped (no such outage, or the store is unavailable)` };
+	if (!av.mark(id, cls, why, at)) return { ok: false, line: `availability: re-class request for outage ${id} skipped (no such outage, one that began after the request was written, or the store is unavailable)` };
 	seen.add(key);
 	return { ok: true, line: `availability: outage ${id} re-classed as ${cls} by the owner (the original cause is kept)` };
 }
 
 // ---------------------------------------------------------------------------------------------------
-// The one-off backfill from the metrics store (spec "Backfill", "Settled" item 6).
+// The one-off backfill from the metrics store (spec "Backfill", "Settled" item 6; final-review fix wave I1/I2).
 // ---------------------------------------------------------------------------------------------------
-/** Gaps of at least two whole empty 5-minute buckets between two buckets holding a sample (`points`: sample times, any
- *  order), dropping any gap that overlaps a span in `down` (the broker was not running). A gap needs samples on both sides. */
-export function backfillGaps(points: number[], down: { from: number; to: number }[]): { from: number; to: number }[] {
-	const idx = [...new Set(points.filter((t) => Number.isFinite(t)).map((t) => Math.floor(t / BUCKET)))].sort((a, b) => a - b);
-	const out: { from: number; to: number }[] = [];
-	for (let k = 1; k < idx.length; k++) {
-		if (idx[k] - idx[k - 1] - 1 < 2) continue;
-		const g = { from: (idx[k - 1] + 1) * BUCKET, to: idx[k] * BUCKET };
-		if (down.some((x) => x.from < g.to && x.to > g.from)) continue;
-		out.push(g);
+export type Span = { from: number; to: number };
+/** A backfill gap: [from, to] with the part of it the broker was not running for (`notWatchedMs`, final review I1 point 3). */
+export type BackfillGap = { from: number; to: number; notWatchedMs: number };
+/** Two raw (60 s) samples further apart than this leave a gap: at least three samples in a row missed. Shorter holes are
+ *  one slow or failed stats read, not an outage (final review I1: the two-bucket rule hid every reboot of this host). */
+export const RAW_GAP_MS = 3 * MIN + 30e3;
+/** In the 5-minute rollup tier a gap needs at least this many whole empty buckets (spec "Settled" item 6). */
+export const ROLLUP_GAP_BUCKETS = 2;
+/** Merge overlapping spans (sorted by start) so overlaps are counted once. */
+function mergeSpans(spans: Span[]): Span[] {
+	const s = spans.filter((x) => x && x.to > x.from).sort((a, b) => a.from - b.from);
+	const out: Span[] = [];
+	for (const x of s) {
+		const last = out[out.length - 1];
+		if (last && x.from <= last.to) last.to = Math.max(last.to, x.to);
+		else out.push({ from: x.from, to: x.to });
 	}
 	return out;
 }
-/** When was the broker NOT running, judged from the hw.* samples it writes every 30 s (`hw`: point times with the tier they
- *  came from) and its "broker started" markers. Raw points further apart than 3 min, or 5-minute rollup points further apart
- *  than one bucket, leave a "not running" span between them; so does the time before the first point and after the last one,
- *  and each broker start back to the point before it. LIMIT: this proxy fails when the broker ran with HARDWARE_OFF=1 (no
- *  hw.* samples at all): every gap then reads as "not running" and nothing is backfilled for that time, which is the safe side. */
-export function brokerDownIntervals(hw: { at: number; raw: boolean }[], starts: number[]): { from: number; to: number }[] {
-	const p = [...hw].filter((x) => Number.isFinite(x.at)).sort((a, b) => a.at - b.at);
-	if (p.length === 0) return [{ from: -Infinity, to: Infinity }];
-	const out: { from: number; to: number }[] = [{ from: -Infinity, to: p[0].at }];
+/** Milliseconds of [from, to] covered by `merged` (already merged spans). */
+function coveredMs(from: number, to: number, merged: Span[]): number {
+	let ms = 0;
+	for (const x of merged) ms += Math.max(0, Math.min(to, x.to) - Math.max(from, x.from));
+	return ms;
+}
+/**
+ * The gaps in one VM's samples (`points`: sample times with the tier each came from, any order). Between two RAW samples a gap
+ * is any step longer than RAW_GAP_MS, from the last sample before it to the first after it (as live detection starts an outage
+ * at the last tick seen running). Between two points where either is a 5-minute rollup the spec's rule holds: at least two
+ * whole empty buckets, on bucket bounds. A gap needs samples on both sides. A gap that overlaps a span in `down` (the broker
+ * was not running) is KEPT, with the overlap as its not-watched time, as long as what is left of it would still be a gap
+ * by the same rule; otherwise the hole is the broker's own downtime, not the VM's, and it is dropped.
+ */
+export function backfillGaps(points: { at: number; raw: boolean }[], down: Span[]): BackfillGap[] {
+	const byAt = new Map<number, boolean>();
+	for (const p of points) if (p && Number.isFinite(p.at)) byAt.set(p.at, (byAt.get(p.at) ?? false) || !!p.raw);
+	const p = [...byAt].map(([at, raw]) => ({ at, raw })).sort((a, b) => a.at - b.at);
+	const merged = mergeSpans(down);
+	const out: BackfillGap[] = [];
 	for (let k = 1; k < p.length; k++) {
-		const limit = p[k].raw && p[k - 1].raw ? 3 * MIN : BUCKET;
-		if (p[k].at - p[k - 1].at > limit) out.push({ from: p[k - 1].at, to: p[k].at });
-	}
-	out.push({ from: p[p.length - 1].at, to: Infinity });
-	for (const s of starts) {
-		if (!Number.isFinite(s)) continue;
-		let before = -Infinity;
-		for (const x of p) { if (x.at < s) before = x.at; else break; }
-		out.push({ from: before, to: s });
+		const a = p[k - 1], b = p[k];
+		let g: Span, min: number;
+		if (a.raw && b.raw) {
+			if (b.at - a.at <= RAW_GAP_MS) continue;
+			g = { from: a.at, to: b.at }; min = RAW_GAP_MS;
+		} else {
+			const ba = Math.floor(a.at / BUCKET), bb = Math.floor(b.at / BUCKET);
+			if (bb - ba - 1 < ROLLUP_GAP_BUCKETS) continue;
+			g = { from: (ba + 1) * BUCKET, to: bb * BUCKET }; min = ROLLUP_GAP_BUCKETS * BUCKET;
+		}
+		const nw = coveredMs(g.from, g.to, merged);
+		if (g.to - g.from - nw < min) continue; // the hole is (almost) all the broker's own downtime
+		out.push({ ...g, notWatchedMs: nw });
 	}
 	return out;
+}
+/**
+ * When was the broker NOT running, judged from its own evidence only (final review I1): each "broker started" marker back to
+ * the last sample of ANY series read before it (the broker writes hw.* every 30 s and vm.* every 60 s while it runs), and the
+ * time before the first one when no sample precedes it (from -Infinity). A hole in hw.* alone is NOT broker downtime: the
+ * iLO answers nothing while the host is in POST, so a host power cycle leaves exactly such a hole while the broker runs on.
+ * LIMIT: a broker that stopped without a later start (the current one is running) or a Mac that slept with the broker
+ * suspended leaves no marker: such a hole reads as watched, so every VM shows a gap there (marked "probably", as the spec
+ * accepts for a long stats failure).
+ */
+export function brokerDownIntervals(points: number[], starts: number[]): Span[] {
+	const p = points.filter((t) => Number.isFinite(t)).sort((a, b) => a - b);
+	const out: Span[] = [];
+	for (const s of [...starts].filter((t) => Number.isFinite(t)).sort((a, b) => a - b)) {
+		// The last sample strictly before the start (binary search: p is sorted).
+		let lo = 0, hi = p.length;
+		while (lo < hi) { const mid = (lo + hi) >> 1; if (p[mid] < s) lo = mid + 1; else hi = mid; }
+		out.push({ from: lo > 0 ? p[lo - 1] : -Infinity, to: s });
+	}
+	return mergeSpans(out);
+}
+/** The stretches the broker was running over [begin, end]: the complement of `down` (merged), for the store's not-watched
+ *  record (final review I2: before the live heartbeat began there is none, so broker downtime would count as up). */
+export function aliveSpans(down: Span[], begin: number, end: number): Span[] {
+	const out: Span[] = [];
+	let cur = begin;
+	for (const x of mergeSpans(down)) {
+		if (x.to <= cur) continue;
+		if (x.from >= end) break;
+		if (x.from > cur) out.push({ from: cur, to: Math.min(x.from, end) });
+		cur = Math.max(cur, x.to);
+	}
+	if (cur < end) out.push({ from: cur, to: end });
+	return out.filter((x) => x.to > x.from);
 }
 /** Days read back from the metrics store. vm.* 5-minute rollups are kept 90 days; older ranges would come from the hourly
  *  tier, whose points cannot show a 10-minute gap, so the backfill stops short of it. */
@@ -213,12 +270,15 @@ export const BACKFILL_DAYS = 89;
 /** Raw samples are read in windows of this length: hw.inlet (one per 30 s) gives 960 points, under the store's 1000-point cap,
  *  so the answer carries every sample time (a capped answer would average into ~86 s buckets and blur a 3-minute hole). */
 export const RAW_WINDOW_MS = 8 * 3600e3;
+/** `first`: each VM's first sample in reach (figures start a VM's window there, so VMs with and without a backfilled outage
+ *  cover the same span; without it a VM's window would start at its earliest outage and read far too low). */
+export type BackfillInput = { rows: { uuid: string; gaps: BackfillGap[] }[]; markers: Marker[]; down: Span[]; alive: Span[]; first: { uuid: string; at: number }[] };
 /** The backfill's input, read from the metrics store: 5-minute rollups one day at a time (288 points) before the raw tier's
  *  floor (48 h ago, plus one bucket of margin), raw samples in 8-hour windows after it. A window that answers from the hourly
- *  tier, or looks capped (1000 points), refuses the whole read. null when the store is unavailable or any
- *  read fails: the caller tries again next minute and writes nothing, so the "done" flag is set only after a complete read. */
-export function backfillInputs(m: Pick<Metrics, "query" | "seriesNames" | "ok">, now: number):
-	{ rows: { uuid: string; gaps: { from: number; to: number }[] }[]; markers: Marker[]; down: { from: number; to: number }[] } | null {
+ *  tier, or looks capped (1000 points), refuses the whole read. null when the store is unavailable or any read fails: the
+ *  caller tries again next minute and writes nothing, so the "done" version is set only after a complete read. `alive` runs
+ *  from the earlier of the first sample and the first broker start in reach, to `now`. */
+export function backfillInputs(m: Pick<Metrics, "query" | "seriesNames" | "ok">, now: number): BackfillInput | null {
 	if (!m.ok()) return null;
 	const uuids = m.seriesNames("vm.").map((s) => /^vm\.([0-9a-f-]{36})\.cpu$/.exec(s)?.[1]).filter((u): u is string => !!u && UUID_RE.test(u));
 	const names = [...uuids.map((u) => `vm.${u}.cpu`), "hw.inlet"];
@@ -243,9 +303,25 @@ export function backfillInputs(m: Pick<Metrics, "query" | "seriesNames" | "ok">,
 		}
 		markers.push(...r.markers);
 	}
-	const down = brokerDownIntervals(pts.get("hw.inlet") ?? [], markers.filter((k) => k.kind === "broker").map((k) => k.at));
-	const rows = uuids.map((u) => ({ uuid: u, gaps: backfillGaps((pts.get(`vm.${u}.cpu`) ?? []).map((x) => x.at), down) })).filter((r) => r.gaps.length > 0);
-	return { rows, markers, down };
+	markers.sort((x, y) => x.at - y.at);
+	// Every sample time of every series read is evidence that the broker ran then.
+	const every: number[] = [];
+	for (const l of pts.values()) for (const x of l) every.push(x.at);
+	const starts = markers.filter((k) => k.kind === "broker").map((k) => k.at);
+	const down = brokerDownIntervals(every, starts);
+	// A loop, not Math.min(...every): 89 days of samples can exceed the engine's argument limit.
+	let first = end;
+	for (const t of every) if (t < first) first = t;
+	for (const t of starts) if (t >= start && t < first) first = t;
+	const alive = aliveSpans(down, first, end);
+	const rows = uuids.map((u) => ({ uuid: u, gaps: backfillGaps(pts.get(`vm.${u}.cpu`) ?? [], down) })).filter((r) => r.gaps.length > 0);
+	const firstOf: { uuid: string; at: number }[] = [];
+	for (const u of uuids) {
+		let f = Infinity;
+		for (const x of pts.get(`vm.${u}.cpu`) ?? []) if (x.at < f) f = x.at;
+		if (Number.isFinite(f)) firstOf.push({ uuid: u, at: f });
+	}
+	return { rows, markers, down, alive, first: firstOf };
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -274,10 +350,12 @@ export type StepDeps = {
 	log: (line: string) => void;
 };
 /**
- * The availability step. beat(at, held) runs every collector run (also while patch.lock is held and while XO cannot be read):
- * heartbeat, re-class requests, Arc reads, the backfill until it has run once, and (while held) the cause snapshot.
- * availability(list, at) runs only when patch.lock is NOT held (no XO read then): the cause snapshot with this tick's list,
- * then detection. So the cause log is written exactly once per run, and before detection on the same `at`.
+ * The availability step. beat(at, held) runs every collector run (also while patch.lock is held, while XO cannot be read and
+ * while an earlier run is still in flight): heartbeat, re-class requests, Arc reads, the backfill until it has run once.
+ * availability(list, at) runs once per run that is not skipped as in flight, patch.lock held or not (owner's decision
+ * 2026-12-12: a patch run's reboots are timed by their own ticks): the cause snapshot with this tick's list, then detection.
+ * So the cause log is written at most once per run, and before detection on the same `at`. (`held` is still passed to
+ * beat for the collector's interface; the step no longer needs it.)
  */
 export function createAvailabilityStep(d: StepDeps) {
 	let lastList: VmSeen[] = [];
@@ -322,10 +400,10 @@ export function createAvailabilityStep(d: StepDeps) {
 		if (d.av.backfillDone()) { backfilled = true; return; }
 		const inp = backfillInputs(d.metrics, at);
 		if (!inp) { note("backfill", "availability: backfill waits (the metrics store could not be read completely); it tries again next minute"); return; }
-		const n = d.av.backfill(inp.rows, inp.markers);
+		const n = d.av.backfill(inp.rows, inp.markers, inp.alive, inp.first);
 		if (d.av.backfillDone()) {
 			backfilled = true;
-			d.log(`availability: backfill done: ${n} outage(s) written from the metrics store (marked backfill, probably)`);
+			d.log(`availability: backfill done: ${n} outage(s) written from the metrics store (marked backfill, probably); ${inp.down.length} broker-down span(s) recorded as not watched`);
 		}
 	}
 	return {
@@ -338,7 +416,7 @@ export function createAvailabilityStep(d: StepDeps) {
 			} catch (e) { note("marks", `availability: re-class requests not read: ${errText(e)}`); }
 			arc();
 			try { backfill(at); } catch (e) { note("backfill-x", `availability: backfill failed: ${errText(e)}`); }
-			if (held) { try { d.av.logCauses(at, snapshot(at)); } catch (e) { note("causes", `availability: cause log failed: ${errText(e)}`); } }
+			void held; // the cause snapshot is logged by availability(), which runs while held too (owner's decision 2026-12-12)
 		},
 		availability(list: VmSeen[] | null, at: number) {
 			if (Array.isArray(list) && list.length > 0) lastList = list;

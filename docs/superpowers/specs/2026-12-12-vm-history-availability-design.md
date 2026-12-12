@@ -130,10 +130,18 @@ shows "halted since <time> (<class>)" instead of 0 %.
 
 ### Backfill
 
-Once, at first start, from the metrics store since it began (2026-12-10 22:03): for each non-sandbox VM, gaps of at least
-two whole 5-minute buckets (see "Settled", item 6) in its `vm.<uuid>.cpu` samples while the broker was running (its start markers) become outages marked
-**backfill, probably**, with causes only from the plan and boot markers in the same store (no LOG.md parsing). Gaps while
-the broker was not running are "not watched". A backfilled outage never overrides a live one.
+Once per backfill version (a `availability_backfill_version` key in `meta`; raising the version reruns it deliberately), from
+the metrics store since it began (2026-12-10 22:03): for each non-sandbox VM, gaps in its `vm.<uuid>.cpu` samples (see
+"Settled", item 6) become outages marked **backfill, probably**, with causes only from the plan and boot markers in the same
+store (no LOG.md parsing). Whether the broker was running is judged from its own evidence only: each "broker started" marker
+back to the last sample of any series before it (a hole in the iLO's `hw.*` samples alone is not broker downtime: the host
+in POST leaves one). The part of a gap the broker was not running for is "not watched" (the gap is kept when the rest of it
+is still a gap), and the backfill writes the stretches the broker ran as heartbeat stretches, so figures do not count its
+downtime before deploy as up. It also records each VM's first sample, where the figures window starts. A backfilled outage
+never overrides a live one. Plan markers name no VM, so only a host-wide verb (`host_maintenance`, `host_firmware`,
+`host_guests_up`) whose job ran (done, failed, interrupted) makes a gap planned, when it finished up to 30 min after the gap
+ended (a host cycle's checks run after the guests are back); else a boot marker up to 5 min after it gives "host
+restarted"; else unexplained. (Fix wave after the final review, 2026-12-12.)
 
 ### Where it shows
 
@@ -164,11 +172,14 @@ the broker was not running are "not watched". A backfilled outage never override
 
 ## Settled after the builder check (my calls, from the code as it is)
 
-1. **Its own detection read, still quiet during a patch run.** Detection is a separate step in the collector's tick, placed
-   BEFORE its `patchHeld` early return, but it too skips the XO read while `patch.lock` is held (XO stays quiet while guests
-   reboot, as today). A patch reboot is then caught afterwards by the changed start time, and its cause comes from the cause
-   log (item 3), which records that the patch run held the lock over that span. The collector's dependency is widened to
-   return `power_state` and `startTime` (XO already returns both, `broker.ts` VM list).
+1. **Its own detection read, also during a patch run (owner's decision 2026-12-12).** Detection is a separate step in the
+   collector's tick, placed BEFORE its `patchHeld` early return. While `patch.lock` is held the collector still does the
+   light VM-list read once a minute (power state and start time only; no stats, no ssh, no inventory) and detection runs on
+   it, so each patch reboot is timed by its own ticks (before this decision a patch reboot was caught only after the run, and
+   its outage began at the last tick before the run took the lock: about 70 minutes "down" for a reboot of a minute or two).
+   Everything else the patch window skips stays skipped. Its cause comes from the cause log (item 3), which records that the
+   patch run held the lock. The collector's dependency is widened to return `power_state` and `startTime` (XO already
+   returns both, `broker.ts` VM list).
 2. **A heartbeat for "not watched".** The broker writes a `last alive` time into the store every minute from the
    availability step itself (not from the hardware tick, so `HARDWARE_OFF` changes nothing). A span between the last
    heartbeat before a broker start and that start is "not watched".
@@ -186,10 +197,15 @@ the broker was not running are "not watched". A backfilled outage never override
    time changed → **unplanned** "host restarted"; else **unexplained** (for every VM: "halted outside any plan or lock" needs
    no extra evidence). The host restart comes from XO's host start time (`up_since`, read every 5 min); an outage opened
    before it is known is re-attributed when it closes.
-6. **Backfill at the stored resolution.** Raw samples cover only the last 48 h; older data are 5-minute rollups. Backfill
-   counts a gap only when it spans **at least two whole 5-minute buckets** (10 min), marks it "probably", takes causes only
-   from plan and boot markers, and accepts that a long stats failure could read as an outage (that is why it says
-   "probably"). Entries never override live ones.
+6. **Backfill at the stored resolution.** Raw samples cover only the last 48 h; older data are 5-minute rollups. Between two
+   raw (60 s) samples a gap is a step of more than 3.5 min (three samples in a row missed), from the last sample before it
+   to the first after it, so a host reboot of a few minutes is found; in the rollup tier (and across the tier boundary) a gap
+   must span **at least two whole 5-minute buckets** (10 min). It marks each "probably", takes causes only from plan and boot
+   markers, and accepts that a long stats failure (or a Mac asleep with the broker suspended, which leaves no start marker)
+   could read as an outage (that is why it says "probably"). Entries never override live ones. Consequence: an outage
+   shorter than about 10 min is found only while its raw samples exist (48 h), so the deploy should run the backfill within
+   48 h of the events it should record. (Fix wave, 2026-12-12: the first version used the two-bucket rule everywhere and judged
+   broker downtime from `hw.*` holes, and found none of this host's three cycles.)
 7. **Arc-disconnected intervals are bounded, not exact.** With 6-hourly reads a row gives the last read that saw Connected
    and the first read that saw it again (or "still"), and the reads that saw it not Connected; the CSV carries both bounds.
    The inventory reuses the patch scripts' existing parse of the `Agent Status` line (Linux and Windows), and a VM without

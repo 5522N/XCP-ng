@@ -27,9 +27,11 @@
 //    (an "unknown" unexplained cause instead), so one bad row or VM cannot freeze detection for the others.
 //  - Not watched: heartbeat() keeps stretches of heartbeats (consecutive beats <= 3 min apart extend a stretch). The time
 //    between two stretches (a gap > 3 min) is "not watched", and so is the time since the last beat when that is already
-//    > 3 min at the reference time. Time before the very first heartbeat is NOT counted (it predates this store; backfill
-//    covers it as "probably").
-//  - Figures: the window is clipped to when the VM is first known (first seen running, or its earliest outage); outage
+//    > 3 min at the reference time. Before the live heartbeat began, the backfill writes the stretches the broker ran (judged
+//    from its start markers in the metrics store, fix wave I2) as stretches too, so broker downtime then is not watched
+//    either. Time before the very first stretch is NOT counted.
+//  - Figures: the window is clipped to when the VM is first known (first seen running, its earliest outage, or its first
+//    sample in the metrics store as the backfill recorded it in av_first); outage
 //    minutes inside not-watched gaps count as not watched, not as down, so up + down + notWatched + beforeFirstSeen = window.
 //  - Cause attribution reads causeLog(start, end) plus, when needed, the last row before it with a known host start time,
 //    so a failed host read at the outage's start cannot hide a host restart (attribute() compares non-null values only).
@@ -37,7 +39,7 @@
 //  - Retention: rows older than 400 days are pruned from observe() at most once an hour (the cause snapshot in force at
 //    the cut is kept).
 import { DatabaseSync } from "node:sqlite";
-import { attribute, sameSnapshot, type Cause, type CauseChange, type CauseClass, type Snapshot } from "./causes.ts";
+import { attribute, HOST_VERBS, sameSnapshot, type Cause, type CauseChange, type CauseClass, type Snapshot } from "./causes.ts";
 
 export type VmObs = { uuid: string; power: string; startTime: number | null; tags: string[] }; // startTime epoch ms
 export type Outage = {
@@ -58,7 +60,11 @@ export type Availability = {
 	recordArc(uuid: string, at: number, status: string): void;
 	arcReads(from: number, to: number): { uuid: string; at: number; status: string }[];
 	mark(id: number, cls: CauseClass, why: string, at: number): boolean;
-	backfill(rows: { uuid: string; gaps: { from: number; to: number }[] }[], markers: { at: number; kind: string; label: string }[]): number;
+	/** The backfill, once per BACKFILL_VERSION. `alive`: the stretches the broker ran before the live heartbeat began (final
+	 *  review I2), written as heartbeat stretches so figures() counts the time between them as not watched. `first`: each VM's
+	 *  first sample in the metrics store, kept in av_first so figures() starts its window there. */
+	backfill(rows: { uuid: string; gaps: { from: number; to: number; notWatchedMs?: number }[] }[], markers: { at: number; kind: string; label: string }[], alive?: { from: number; to: number }[], first?: { uuid: string; at: number }[]): number;
+	/** True once the backfill of the CURRENT BACKFILL_VERSION has run on this store. */
 	backfillDone(): boolean;
 	/** Byte offset already read in the owner's re-class request file (availability-ctl.sh mark; ruling R2), kept in `meta`
 	 *  under availability_marks_offset; 0 when none is stored or the store is unavailable. */
@@ -70,8 +76,38 @@ const D = 86400e3;
 export const KEEP_MS = 400 * D;
 /** Heartbeats further apart than this leave a "not watched" gap between them. */
 export const ALIVE_GAP_MS = 3 * 60e3;
-/** Backfill takes plan and boot markers up to this long after a gap ends. */
+/** Backfill takes boot markers up to this long after a gap ends. */
 export const MARKER_SLACK_MS = 5 * 60e3;
+/** A host-wide plan's marker is written when the plan FINISHES: a host cycle runs its health, address and Arc checks after
+ *  the guests are back, so its marker lands minutes after the VMs' gaps end (this host's reboot on 2026-12-12: 5-6 min after
+ *  the last VM was back). Host-wide plan markers count up to this long after a gap ends (fix wave: changes ruling T2's
+ *  "gap end + 5 min" for host-wide plans only; markers name no VM, so only host-wide verbs are used at all, final review M1). */
+export const HOST_PLAN_SLACK_MS = 30 * 60e3;
+/** The backfill's version, kept in `meta` as availability_backfill_version. A store holding a lower one (or none) runs the
+ *  backfill again once; raise it when a fix to the backfill must rerun deliberately (fix wave I1: version 2 replaces the
+ *  never-deployed one-shot flag availability_backfill_done, which is no longer read). */
+export const BACKFILL_VERSION = 2;
+/** Plan statuses that mean the plan's job ran (denied and expired plans never touched a VM). */
+const RAN_STATUSES = new Set(["done", "failed", "interrupted"]);
+/**
+ * The cause of a backfilled gap [from, to] from the metrics store's markers (sorted by time). Plan markers read
+ * "<verb> <status>" and name no VM (plans.ts), so only a HOST-WIDE verb (causes.ts HOST_VERBS) whose job ran can explain a
+ * gap (final review M1): planned, when one finished between the gap's start and HOST_PLAN_SLACK_MS after its end. Else a host
+ * boot marker between its start and MARKER_SLACK_MS after its end: unplanned, the host restarted. Else unexplained (a plan
+ * on one VM may have finished then, but the marker cannot say which VM). Every backfilled row is "probably" anyway.
+ */
+export function backfillCause(markers: { at: number; kind: string; label: string }[], from: number, to: number): Cause {
+	const p = markers.find((m) => {
+		if (m.kind !== "plan" || m.at < from || m.at > to + HOST_PLAN_SLACK_MS) return false;
+		const [verb, status] = String(m.label).trim().split(/\s+/);
+		return HOST_VERBS.has(verb) && RAN_STATUSES.has(status);
+	});
+	if (p) return { cls: "planned", kind: "plan", ref: "", text: clean(`${p.label} (host-wide plan; backfill, probably)`) };
+	const b = markers.find((m) => m.kind === "boot" && m.at >= from && m.at <= to + MARKER_SLACK_MS);
+	if (b) return { cls: "unplanned", kind: "host-restart", ref: String(Math.trunc(b.at)), text: "the host restarted (backfill, probably)" };
+	const others = markers.filter((m) => m.kind === "plan" && m.at >= from && m.at <= to + MARKER_SLACK_MS).length;
+	return { cls: "unexplained", kind: "none", ref: "", text: others > 0 ? `no host-wide plan or host boot recorded in the gap (${others} other plan(s) finished then; markers name no VM)` : "no host-wide plan or host boot recorded in the gap" };
+}
 const PRUNE_EVERY_MS = 3600e3;
 /** A VM is "removed" after this many consecutive readable lists without it (one partial XO answer proves nothing). */
 export const REMOVED_AFTER = 3;
@@ -93,6 +129,9 @@ function clean(s: unknown, n = 120): string {
 const lc = (u: unknown) => String(u ?? "").toLowerCase();
 const num = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 const UNKNOWN_CAUSE: Cause = { cls: "unexplained", kind: "none", ref: "", text: "cause not recorded" };
+/** causeOf()'s fallback when the cause log cannot be read. One frozen object, so a caller can tell it apart by identity
+ *  (final review M5: re-attribution must never store it over a good cause). */
+const CAUSE_UNREADABLE: Cause = Object.freeze({ cls: "unexplained", kind: "none", ref: "", text: "cause unknown (cause log unreadable)" }) as Cause;
 
 type SeenRow = { uuid: string; power: string; start: number | null; last_running: number | null; first_seen: number; first_run: number | null; gone: number; absent: number };
 type OutRow = { id: number; uuid: string; start_at: number; end_at: number | null; start_exact: number; end_exact: number; end_kind: string | null; not_watched: number; cause: string; source: string; mark_cls: string | null; mark_why: string | null; mark_at: number | null };
@@ -155,7 +194,8 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 						CREATE INDEX IF NOT EXISTS av_causes_at ON av_causes(at, id);
 						CREATE TABLE IF NOT EXISTS av_arc(uuid TEXT NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL);
 						CREATE INDEX IF NOT EXISTS av_arc_at ON av_arc(at);
-						CREATE TABLE IF NOT EXISTS av_alive(s INTEGER PRIMARY KEY, e INTEGER NOT NULL);`);
+						CREATE TABLE IF NOT EXISTS av_alive(s INTEGER PRIMARY KEY, e INTEGER NOT NULL);
+						CREATE TABLE IF NOT EXISTS av_first(uuid TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;`);
 					// Fix round 1 (ruling 1): closed_at, the tick that closed a live outage, for the 10-minute re-attribution. Added in
 					// place (same schema version: the column is optional and nothing older reads it).
 					const cols = d.prepare("PRAGMA table_info(av_outages)").all() as { name: string }[];
@@ -201,22 +241,26 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 	};
 	/** The cause of an outage. Never throws: a damaged cause-log row (bad JSON) or a fault in attribute() gives an
 	 *  "unknown" unexplained cause (logged hourly), so one bad row cannot freeze detection for every VM. */
-	const causeOf = (d: DatabaseSync, uuid: string, from: number, to: number, hostOnlyAfter?: number): Cause => {
+	const causeOf = (d: DatabaseSync, uuid: string, from: number, to: number, hostOnlyAfter?: number, endAt?: number): Cause => {
 		try {
 			let l = attributionLog(d, from, to);
 			// Fix round 2 (ruling): when re-attributing after the close, rows logged after the closing tick may add ONLY a host
 			// start-time change (XO's host start time is read every 5 minutes); everything else in them is replaced by the
 			// snapshot in force at the close, so a plan, lock, patch run, guard or A1/A2 that began after the VM was back never wins.
+			// Final review M6: and that later host start time counts only when it is at or before the outage's end (the host must
+			// have started before the VM came back); a later value is a new, unrelated host restart and is replaced by the one in
+			// force at the close.
 			if (hostOnlyAfter !== undefined) {
 				let atClose: CauseChange["snap"] | null = null;
 				l = l.map((c) => {
 					if (c.at <= hostOnlyAfter) { atClose = c.snap; return c; }
-					return atClose ? { at: c.at, snap: { ...atClose, hostStart: c.snap.hostStart } } : { at: c.at, snap: { plans: [], lock: null, patch: false, contained: [], a1: null, a2: null, hostStart: c.snap.hostStart } };
+					const hs = c.snap.hostStart !== null && (endAt === undefined || c.snap.hostStart <= endAt) ? c.snap.hostStart : (atClose ? atClose.hostStart : null);
+					return atClose ? { at: c.at, snap: { ...atClose, hostStart: hs } } : { at: c.at, snap: { plans: [], lock: null, patch: false, contained: [], a1: null, a2: null, hostStart: hs } };
 				});
 			}
 			return attribute(uuid, from, to, l);
 		}
-		catch (e) { note("cause", e); return { cls: "unexplained", kind: "none", ref: "", text: "cause unknown (cause log unreadable)" }; }
+		catch (e) { note("cause", e); return CAUSE_UNREADABLE; }
 	};
 
 	// ---- heartbeat stretches and not-watched time ----
@@ -270,6 +314,7 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 		d.prepare("DELETE FROM av_outages WHERE end_at IS NOT NULL AND end_at < ?").run(cut);
 		d.prepare("DELETE FROM av_arc WHERE at < ?").run(cut);
 		d.prepare("DELETE FROM av_alive WHERE e < ?").run(cut);
+		d.prepare("DELETE FROM av_first WHERE at < ?").run(cut); // past retention the window starts at the cut anyway
 		d.prepare("DELETE FROM av_seen WHERE gone = 1 AND first_seen < ? AND NOT EXISTS (SELECT 1 FROM av_outages o WHERE o.uuid = av_seen.uuid)").run(cut);
 		// Keep the newest row before the cut: it is the snapshot in force at the cut (and logCauses compares against the newest).
 		d.prepare("DELETE FROM av_causes WHERE at < ? AND id <> (SELECT id FROM av_causes WHERE at < ? ORDER BY at DESC, id DESC LIMIT 1)").run(cut, cut);
@@ -397,9 +442,11 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 					// attributed again over [start, this tick], so a cause logged on the closing tick or by the next 5-minute host start
 					// check still counts. Each row in its own savepoint (a fault leaves that row's cause as it was).
 					// Fix round 2: only a host start-time change may count after the closing tick (causeOf's hostOnlyAfter).
-					for (const r of d.prepare("SELECT id, uuid, start_at, cause, closed_at FROM av_outages WHERE source = 'live' AND mark_cls IS NULL AND end_at IS NOT NULL AND closed_at IS NOT NULL AND closed_at >= ? AND closed_at < ?").all(at - REATTRIBUTE_MS, at) as { id: number; uuid: string; start_at: number; cause: string; closed_at: number }[]) {
+					for (const r of d.prepare("SELECT id, uuid, start_at, end_at, cause, closed_at FROM av_outages WHERE source = 'live' AND mark_cls IS NULL AND end_at IS NOT NULL AND closed_at IS NOT NULL AND closed_at >= ? AND closed_at < ?").all(at - REATTRIBUTE_MS, at) as { id: number; uuid: string; start_at: number; end_at: number; cause: string; closed_at: number }[]) {
 						perVm("reattribute", () => {
-							const c = JSON.stringify(causeOf(d, r.uuid, Number(r.start_at), at, Number(r.closed_at)));
+							const c0 = causeOf(d, r.uuid, Number(r.start_at), at, Number(r.closed_at), Number(r.end_at));
+							if (c0 === CAUSE_UNREADABLE) return; // M5: an unreadable log never overwrites the cause already stored
+							const c = JSON.stringify(c0);
 							if (c !== r.cause) reCause.run(c, Number(r.id));
 						});
 					}
@@ -485,9 +532,12 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 				const w0 = at - dd * D;
 				const seen = d.prepare("SELECT uuid, power, start, last_running, first_seen, first_run, gone, absent FROM av_seen WHERE uuid = ?").get(id) as SeenRow | undefined;
 				const early = d.prepare("SELECT MIN(start_at) m FROM av_outages WHERE uuid = ?").get(id) as { m: number | null } | undefined;
-				// The VM is "known" from its first run under our eyes, or its earliest outage (backfill may predate the store).
-				const firstRun = num(seen?.first_run), earliest = num(early?.m);
-				const known = [firstRun, earliest].filter((x): x is number => x !== null);
+				const firstSample = d.prepare("SELECT at FROM av_first WHERE uuid = ?").get(id) as { at: number } | undefined;
+				// The VM is "known" from its first run under our eyes, its earliest outage, or its first sample in the metrics store
+				// (recorded by the backfill: a VM with backfilled outages is then not judged from its first outage on, and VMs with
+				// and without one cover the same span).
+				const firstRun = num(seen?.first_run), earliest = num(early?.m), sampled = num(firstSample?.at);
+				const known = [firstRun, earliest, sampled].filter((x): x is number => x !== null);
 				const f = emptyFigures(id, dd);
 				const notRunning = !seen || seen.power !== "Running" || Number(seen.gone) === 1;
 				if (known.length === 0) {
@@ -546,22 +596,51 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 			try {
 				const d = handle();
 				if (!d || !Number.isInteger(id) || !CLASSES.includes(cls) || !Number.isFinite(at)) return false;
-				const r = d.prepare("UPDATE av_outages SET mark_cls = ?, mark_why = ?, mark_at = ? WHERE id = ?").run(cls, clean(why, 200), Math.trunc(at), id);
+				// Final review M4: a request written before the outage began cannot be about it (after a store reset ids start at 1
+				// again, so an old request would re-class an unrelated outage): refused, as an unknown id is.
+				const r = d.prepare("UPDATE av_outages SET mark_cls = ?, mark_why = ?, mark_at = ? WHERE id = ? AND start_at <= ?").run(cls, clean(why, 200), Math.trunc(at), id, Math.trunc(at));
 				good();
 				return Number(r.changes) > 0;
 			} catch (e) { fail("mark", e); return false; }
 		},
-		backfill(rows, markers) {
+		backfill(rows, markers, aliveIn, firstIn) {
 			try {
 				const d = handle();
 				if (!d) return 0;
-				const done = d.prepare("SELECT v FROM meta WHERE k = 'availability_backfill_done'").get() as { v: number } | undefined;
-				if (done && Number(done.v) === 1) { good(); return 0; }
-				const ms = (Array.isArray(markers) ? markers : []).filter((m) => m && Number.isFinite(m.at) && (m.kind === "plan" || m.kind === "boot"));
+				const done = d.prepare("SELECT v FROM meta WHERE k = 'availability_backfill_version'").get() as { v: number } | undefined;
+				if (done && Number(done.v) >= BACKFILL_VERSION) { good(); return 0; }
+				const ms = (Array.isArray(markers) ? markers : []).filter((m) => m && Number.isFinite(m.at) && (m.kind === "plan" || m.kind === "boot")).sort((a, b) => a.at - b.at);
 				const n = tx(d, () => {
 					let count = 0;
-					const ins = d.prepare(`INSERT INTO av_outages(uuid, start_at, end_at, start_exact, end_kind, not_watched, cause, source) VALUES (?, ?, ?, 0, 'started', 0, ?, 'backfill')`);
-					const overlapsLive = d.prepare("SELECT 1 FROM av_outages WHERE uuid = ? AND source = 'live' AND start_at < ? AND (end_at IS NULL OR end_at > ?) LIMIT 1");
+					// A rerun (a later BACKFILL_VERSION): the earlier version's rows go first, except any the owner re-classed (kept, and
+					// nothing new is written over them); its not-watched stretches too (all of them end at or before the bound it stored,
+					// and every live heartbeat starts at or after it).
+					d.prepare("DELETE FROM av_outages WHERE source = 'backfill' AND mark_cls IS NULL").run();
+					const oldBound = d.prepare("SELECT v FROM meta WHERE k = 'availability_backfill_alive_to'").get() as { v: number } | undefined;
+					if (oldBound) d.prepare("DELETE FROM av_alive WHERE s < ? AND e <= ?").run(Number(oldBound.v), Number(oldBound.v));
+					// I2: the stretches the broker ran before the live heartbeat began, written first so each outage's not-watched time
+					// below comes from the same record figures() reads. Only time before the first live heartbeat (live beats win from
+					// there on); a stretch reaching it ends exactly at it, so no false gap is left between the two records. The newest
+					// live stretch is never touched, so heartbeat()'s cache stays right (it is dropped below anyway).
+					const firstBeat = num((d.prepare("SELECT MIN(s) m FROM av_alive").get() as { m: number | null } | undefined)?.m);
+					const spans = (Array.isArray(aliveIn) ? aliveIn : []).map((x) => ({ s: Math.trunc(Number(x?.from)), e: Math.trunc(Number(x?.to)) }))
+						.filter((x) => Number.isFinite(x.s) && Number.isFinite(x.e) && x.e >= x.s && (firstBeat === null || x.s < firstBeat))
+						.map((x) => ({ s: x.s, e: firstBeat === null ? x.e : Math.min(x.e, firstBeat) }));
+					const insAlive = d.prepare("INSERT OR IGNORE INTO av_alive(s, e) VALUES (?, ?)");
+					for (const x of spans) insAlive.run(x.s, x.e);
+					const bound = firstBeat ?? spans.reduce((m, x) => Math.max(m, x.e), -Infinity);
+					if (Number.isFinite(bound)) d.prepare("INSERT OR REPLACE INTO meta(k, v) VALUES ('availability_backfill_alive_to', ?)").run(bound);
+					alive = undefined;
+					// Each VM's first sample (figures() starts its window there); replaced whole on a rerun.
+					d.prepare("DELETE FROM av_first").run();
+					const insFirst = d.prepare("INSERT OR REPLACE INTO av_first(uuid, at) VALUES (?, ?)");
+					for (const f of Array.isArray(firstIn) ? firstIn : []) {
+						const u = lc(f?.uuid), t = Math.trunc(Number(f?.at));
+						if (UUID_RE.test(u) && Number.isFinite(t)) insFirst.run(u, t);
+					}
+					const ins = d.prepare(`INSERT INTO av_outages(uuid, start_at, end_at, start_exact, end_kind, not_watched, cause, source) VALUES (?, ?, ?, 0, 'started', ?, ?, 'backfill')`);
+					// Live records win, and so does a re-classed row kept from an earlier version.
+					const overlaps = d.prepare("SELECT 1 FROM av_outages WHERE uuid = ? AND start_at < ? AND (end_at IS NULL OR end_at > ?) LIMIT 1");
 					for (const row of Array.isArray(rows) ? rows : []) {
 						const uuid = lc(row?.uuid);
 						if (!UUID_RE.test(uuid) || !Array.isArray(row.gaps)) continue;
@@ -569,24 +648,21 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 						for (const g of row.gaps) {
 							let from = Math.trunc(Number(g?.from)), to = Math.trunc(Number(g?.to));
 							if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) continue;
-							// A gap that touches a live outage is dropped whole (live records win); live history after first sight wins too.
-							if (overlapsLive.get(uuid, to, from)) continue;
-							if (seen) to = Math.min(to, Number(seen.first_seen));
+							if (overlaps.get(uuid, to, from)) continue;
+							if (seen) to = Math.min(to, Number(seen.first_seen)); // live history after first sight wins too
 							if (to <= from) continue;
-							// Causes from markers between the gap's start and its end + 5 min (plan markers are written when a plan FINISHES,
-							// usually after the VM is back; ruling, fix round 1): a plan first (as attribute() orders), then a host boot.
-							const inGap = (k: string) => ms.find((m) => m.kind === k && m.at >= from && m.at <= to + MARKER_SLACK_MS);
-							const p = inGap("plan"), b = inGap("boot");
-							const cause: Cause = p ? { cls: "planned", kind: "plan", ref: "", text: clean(p.label) }
-								: b ? { cls: "unplanned", kind: "host-restart", ref: String(Math.trunc(b.at)), text: "the host restarted" }
-								: { cls: "unexplained", kind: "none", ref: "", text: "no plan or host boot recorded in the gap" };
-							ins.run(uuid, from, to, JSON.stringify(cause));
+							// Not watched: from the stretches just written (the same record figures() reads); the gap's own figure when no
+							// stretches were given (the larger of the two, so broker downtime is never counted as down).
+							const gnw = Number((g as { notWatchedMs?: unknown }).notWatchedMs);
+							const nw = Math.min(to - from, Math.max(notWatched(d, from, to, to), Number.isFinite(gnw) && gnw > 0 ? Math.trunc(gnw) : 0));
+							ins.run(uuid, from, to, nw, JSON.stringify(backfillCause(ms, from, to)));
 							count++;
 						}
 					}
-					d.prepare("INSERT OR REPLACE INTO meta(k, v) VALUES ('availability_backfill_done', 1)").run();
+					d.prepare("INSERT OR REPLACE INTO meta(k, v) VALUES ('availability_backfill_version', ?)").run(BACKFILL_VERSION);
 					return count;
 				});
+				alive = undefined;
 				good();
 				return n;
 			} catch (e) { fail("backfill", e); return 0; }
@@ -595,9 +671,9 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 			try {
 				const d = handle();
 				if (!d) return false;
-				const r = d.prepare("SELECT v FROM meta WHERE k = 'availability_backfill_done'").get() as { v: number } | undefined;
+				const r = d.prepare("SELECT v FROM meta WHERE k = 'availability_backfill_version'").get() as { v: number } | undefined;
 				good();
-				return !!r && Number(r.v) === 1;
+				return !!r && Number(r.v) >= BACKFILL_VERSION;
 			} catch (e) { fail("backfillDone", e); return false; }
 		},
 		marksOffset() {

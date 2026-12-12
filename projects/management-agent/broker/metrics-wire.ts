@@ -102,10 +102,12 @@ export type CollectorDeps = {
 	log?: (line: string) => void;
 	timeoutMs?: number;
 	/** Availability (roadmap 2.5): runs FIRST in every run, also while patch.lock is held (heartbeat, re-class requests, Arc
-	 *  reads; the cause snapshot while held). Its errors are caught and logged. */
+	 *  reads). Its errors are caught and logged. */
 	beat?: (at: number, held: boolean) => void;
-	/** Availability: the VM list (or null when it cannot be read or is empty), once per run while patch.lock is NOT held, before
-	 *  any stats request. Never called while held (no XO read then). Its errors are caught and logged. */
+	/** Availability: the VM list (or null when it cannot be read or is empty), once per run that is not skipped as in flight,
+	 *  before any stats request. ALSO while patch.lock is held (owner's decision 2026-12-12, spec "Settled" item 1): then the
+	 *  run reads the VM list only (power state and start time; no stats, no ssh, no inventory), so each patch reboot is timed
+	 *  by its own ticks instead of from before the run took the lock. Its errors are caught and logged. */
 	availability?: (list: VmSeen[] | null, at: number) => void;
 };
 export type CollectorVm = { uuid: string; running: boolean; tags?: string[]; power?: string; startTime?: number | null; name?: string };
@@ -136,15 +138,22 @@ export function createVmCollector(d: CollectorDeps) {
 		if (inflight) return { vms: 0, samples: 0, skipped: "a run is still going" };
 		inflight = true;
 		try {
-			if (held) return { vms: 0, samples: 0, skipped: "patch.lock is held" };
 			const avail = (l: VmSeen[] | null) => { if (d.availability) { try { d.availability(l, at); } catch (e) { log("availability", `availability: detection step failed: ${err(e)}`); } } };
+			// While patch.lock is held only the light list read runs, and only when detection wants it (no stats: XO and the guests
+			// stay as quiet as before apart from this one list call a minute).
+			if (held && !d.availability) return { vms: 0, samples: 0, skipped: "patch.lock is held" };
 			let list: CollectorVm[];
-			try { list = await d.vms(); } catch (e) { avail(null); log("vms", `metrics: VM list unreadable, no per-VM samples this minute: ${err(e)}`); return { vms: 0, samples: 0, error: "vm list" }; }
+			try { list = await d.vms(); } catch (e) {
+				avail(null);
+				if (held) return { vms: 0, samples: 0, skipped: "patch.lock is held" };
+				log("vms", `metrics: VM list unreadable, no per-VM samples this minute: ${err(e)}`); return { vms: 0, samples: 0, error: "vm list" };
+			}
 			// Detection gets every VM (power and start time); it drops sandboxes itself. An empty list counts as unreadable.
 			avail(Array.isArray(list) && list.length > 0 ? list.filter((v) => v && typeof v === "object").map((v) => ({
 				uuid: String(v.uuid), power: typeof v.power === "string" ? v.power : (v.running ? "Running" : "Halted"),
 				startTime: typeof v.startTime === "number" && Number.isFinite(v.startTime) ? v.startTime : null,
 				tags: Array.isArray(v.tags) ? v.tags.map(String) : [], ...(typeof v.name === "string" ? { name: v.name } : {}) })) : null);
+			if (held) return { vms: 0, samples: 0, skipped: "patch.lock is held" };
 			// Final-review M5: sandboxes (tag "sandbox") are short-lived harness machines: no per-VM history for them.
 			const todo = (Array.isArray(list) ? list : []).filter((v) => v && v.running && !(Array.isArray(v.tags) && v.tags.includes("sandbox"))).map((v) => String(v.uuid).toLowerCase()).filter((u) => UUID_RE.test(u));
 			let next = 0, fails = 0, stop: string | undefined, lastErr = "", samples = 0;

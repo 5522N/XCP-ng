@@ -19,8 +19,9 @@ export type CauseChange = { at: number; snap: Snapshot };
 
 // Verbs that name no VM that exists yet (or none at all): they never explain an outage of an existing VM.
 const NO_VM_VERBS = new Set(["vm_build", "vm_build_iso", "sandbox_create"]);
-// Verbs that act on the whole host: every VM may be down because of them.
-const HOST_VERBS = new Set(["host_maintenance", "host_firmware", "host_guests_up"]);
+// Verbs that act on the whole host: every VM may be down because of them. Exported for the backfill (availability.ts),
+// which can match a plan marker ("<verb> <status>", no VM named) to an outage only through a host-wide verb.
+export const HOST_VERBS = new Set(["host_maintenance", "host_firmware", "host_guests_up"]);
 
 /** One line, at most 120 characters, control characters replaced (guest-influenced words never reach here, but plan
  *  and lock text is free text). */
