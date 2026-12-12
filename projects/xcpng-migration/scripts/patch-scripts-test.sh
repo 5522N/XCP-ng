@@ -130,6 +130,9 @@ check "patch-ok patch-linux.sh: a PATCH_OK run appends ONE record {at (UTC, now)
 print -r -- x > $T/notadir
 PATCH_OK_FILE=$T/notadir/patch-ok.jsonl run patch-linux.sh lab-p --unattended --expect-uuid=$U
 check "patch-ok patch-linux.sh: an unwritable record file: still exit 0 with PATCH_OK last, one warning line, nothing written elsewhere" '(( rc == 0 )) && [[ $last == "PATCH_OK lab-p $U kernel 6.1" ]] && [[ $(grep -c "WARNING: could not append the patch-OK record" <<< "$out") == 1 ]] && [[ $(wc -l < $OKF | tr -d " ") == 1 ]]'
+# The append itself failing (the record file is a folder: mkdir passes, the >> redirect fails) only warns, too.
+PATCH_OK_FILE=$T/home run patch-linux.sh lab-p --unattended --expect-uuid=$U
+check "patch-ok patch-linux.sh: a failed append (the file is a folder): still exit 0 with PATCH_OK last, one warning line" '(( rc == 0 )) && [[ $last == "PATCH_OK lab-p $U kernel 6.1" ]] && [[ $(grep -c "WARNING: could not append the patch-OK record" <<< "$out") == 1 ]] && [[ $(wc -l < $OKF | tr -d " ") == 1 ]]'
 PATCH_OK_FILE=$T/ok-override.jsonl run patch-linux.sh lab-p --unattended --expect-uuid=$U
 check "patch-ok patch-linux.sh: PATCH_OK_FILE redirects the record (the default file untouched)" '(( rc == 0 )) && [[ $(jq -r .vm $T/ok-override.jsonl) == lab-p && $(wc -l < $OKF | tr -d " ") == 1 ]]'
 check "F15 patch-linux.sh: every guest command ran under a limit (one per ssh call)" '[[ $(grep -c "^ssh " $T/calls) == $(wc -l < $T/limits | tr -d " ") ]]'

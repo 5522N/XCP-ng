@@ -82,8 +82,10 @@ const PORT = Number(process.env.BROKER_PORT ?? 8471);
 // Variables never passed on to the broker's children (security finding F2 review, 2026-12-02): HOST_HEALTH_PREFLIGHT
 // turns host-health.sh's "XO verifies dom0 certificate" FAIL into a not-counted INFO line for the patch preflight only
 // (patch-monthly.sh sets it itself). Inherited from the LaunchAgent environment it would hide that check from the
-// broker's /v1/health and so from the agent's health duty.
-const CHILD_ENV_DROP = ["HOST_HEALTH_PREFLIGHT"];
+// broker's /v1/health and so from the agent's health duty. PATCH_OK_FILE (2026-12-12) is a test-only override of where
+// patch-linux.sh / patch-windows.sh append their patch-OK record: inherited, a plan's patch job would write its record
+// where readPatchOkRecords() never looks, and the VM would stay "failed" (and be retried).
+const CHILD_ENV_DROP = ["HOST_HEALTH_PREFLIGHT", "PATCH_OK_FILE"];
 /** The environment for the broker's child processes: `base` plus the fixed PATH, without CHILD_ENV_DROP. */
 export function childEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = { ...base, PATH: "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" };
@@ -1093,7 +1095,7 @@ export function readPatchOkRecords(file: string = PATCH_OK_FILE, maxBytes = PATC
 		let got = 0;
 		while (got < buf.length) { const n = readSync(fd, buf, got, buf.length - got, start + got); if (n <= 0) break; got += n; }
 		let text = buf.subarray(0, got).toString("utf8");
-		if (start > 0) text = text.slice(text.indexOf("\n") + 1); // indexOf -1 (no line break at all) drops everything
+		if (start > 0) { const i = text.indexOf("\n"); text = i < 0 ? "" : text.slice(i + 1); } // no line break at all: one cut line, nothing kept
 		return parsePatchOkRecords(text);
 	} catch { return []; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* already closed */ } }
 }
@@ -2202,9 +2204,9 @@ async function selftest(): Promise<number> {
 	changesToFile = false;
 	{
 		// F2 review: HOST_HEALTH_PREFLIGHT in the broker's own environment never reaches host-health.sh.
-		const e = childEnv({ HOST_HEALTH_PREFLIGHT: "1", KEEP_ME: "x", PATH: "/nowhere" });
-		check("child env: HOST_HEALTH_PREFLIGHT is not passed to scripts (the health duty sees the dom0 TLS check)",
-			!("HOST_HEALTH_PREFLIGHT" in e) && e.KEEP_ME === "x" && String(e.PATH).startsWith("/opt/homebrew/bin") && !("HOST_HEALTH_PREFLIGHT" in ENV));
+		const e = childEnv({ HOST_HEALTH_PREFLIGHT: "1", PATCH_OK_FILE: "/elsewhere", KEEP_ME: "x", PATH: "/nowhere" });
+		check("child env: HOST_HEALTH_PREFLIGHT and PATCH_OK_FILE are not passed to scripts (the health duty sees the dom0 TLS check; patch records land where the broker reads them)",
+			!("HOST_HEALTH_PREFLIGHT" in e) && !("PATCH_OK_FILE" in e) && e.KEEP_ME === "x" && String(e.PATH).startsWith("/opt/homebrew/bin") && !("HOST_HEALTH_PREFLIGHT" in ENV) && !("PATCH_OK_FILE" in ENV));
 	}
 	wa = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`)); // never the live store
 	const k = await loadKnownSecrets();
@@ -3643,9 +3645,9 @@ async function selftest(): Promise<number> {
 				const f = join(dir, "patch-ok.jsonl");
 				const filler = Array.from({ length: 50 }, (_, i) => line({ at: at(1, 1), vm: `old-${i}`, uuid: U2, kind: "linux" })).join("\n");
 				writeFileSync(f, `${filler}\n${line(good)}\n`);
-				const all = readPatchOkRecords(f), tail = readPatchOkRecords(f, line(good).length + 30);
+				const all = readPatchOkRecords(f), tail = readPatchOkRecords(f, line(good).length + 30), mid = readPatchOkRecords(f, 20);
 				check("patch-ok: the file read is bounded to its last bytes (the cut first line dropped, never half-parsed); a missing file gives no records",
-					all.length === 51 && tail.length === 1 && tail[0].vm === "LAB-W1" && readPatchOkRecords(join(dir, "absent.jsonl")).length === 0 && readPatchOkRecords(dir).length === 0,
+					all.length === 51 && tail.length === 1 && tail[0].vm === "LAB-W1" && mid.length === 0 && readPatchOkRecords(join(dir, "absent.jsonl")).length === 0 && readPatchOkRecords(dir).length === 0,
 					`${all.length} / ${tail.length}`);
 			} finally { rmSync(dir, { recursive: true, force: true }); }
 			// patchRetriedOk with records: after the result line only; the run's uuid must match where it had one.
