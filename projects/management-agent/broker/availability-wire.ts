@@ -32,6 +32,9 @@ const CLASSES: readonly CauseClass[] = ["planned", "unplanned", "unexplained"];
 const RECOVERY_VERBS = new Set(["rb_start", "rb_reboot"]);
 /** Plans that may be acting now: "resuming" is a host cycle re-taken after a broker or Mac restart (plans.ts). */
 const LIVE_STATUSES = new Set(["executing", "resuming"]);
+/** Ruling 2 (fix round 1): a plan whose job finished this recently still counts, so a plan that ran wholly between two ticks
+ *  is logged on the next tick (attribution then covers it: an outage is attributed up to its closing tick). */
+export const RECENT_PLAN_MS = 120_000;
 
 /** One line, at most n characters, control and line-separator characters replaced. */
 const clean = (s: unknown, n = 120) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").slice(0, n);
@@ -53,9 +56,10 @@ export function collectorVm(v: any): { uuid: string; running: boolean; tags: str
 export type LockLite = { holder: string; kind: string; what: string; targets: string[] } | null;
 export type HwEpisodes = { a1: { at: string; vms: string[] } | null; a2: { at: string; vms: string[] } | null };
 
-/** One tick's cause snapshot. `list` is the last good VM list (names map to uuids through it; tag "contained" = the guard
- *  paused it). `plans` are the raw plan records; only executing or resuming ones count. Never throws on odd records. */
-export function buildSnapshot(i: { plans: unknown[]; lock: LockLite; patch: boolean; list: VmSeen[]; hw: HwEpisodes; hostStart: number | null }): Snapshot {
+/** One tick's cause snapshot at time `at`. `list` is the last good VM list (names map to uuids through it; tag "contained" =
+ *  the guard paused it). `plans` are the raw plan records; executing or resuming ones count, and any whose job finished in
+ *  the last RECENT_PLAN_MS (ruling 2). Never throws on odd records. */
+export function buildSnapshot(i: { plans: unknown[]; lock: LockLite; patch: boolean; list: VmSeen[]; hw: HwEpisodes; hostStart: number | null; at?: number }): Snapshot {
 	const byName = new Map<string, string>();
 	for (const v of i.list) if (v && typeof v.name === "string" && UUID_RE.test(lc(v.uuid))) byName.set(v.name, lc(v.uuid));
 	const nameToUuid = (n: string) => byName.get(n);
@@ -63,7 +67,10 @@ export function buildSnapshot(i: { plans: unknown[]; lock: LockLite; patch: bool
 	for (const p of Array.isArray(i.plans) ? i.plans : []) {
 		try {
 			const r = p as any;
-			if (!r || typeof r !== "object" || typeof r.id !== "string" || typeof r.verb !== "string" || !LIVE_STATUSES.has(r.status)) continue;
+			if (!r || typeof r !== "object" || typeof r.id !== "string" || typeof r.verb !== "string") continue;
+			const fin = typeof r.job?.finished === "string" ? Date.parse(r.job.finished) : NaN;
+			const recent = typeof i.at === "number" && Number.isFinite(fin) && fin <= i.at && i.at - fin <= RECENT_PLAN_MS;
+			if (!LIVE_STATUSES.has(r.status) && !recent) continue;
 			// The approval route lives in decision.via (plans.ts); only rb_start / rb_reboot count as autopilot recoveries.
 			const dv = typeof r.decision?.via === "string" ? r.decision.via : "";
 			const via = dv === "autopilot" ? (RECOVERY_VERBS.has(r.verb) ? "autopilot" : "autopilot-other") : (dv || "unknown");
@@ -244,6 +251,8 @@ export function backfillInputs(m: Pick<Metrics, "query" | "seriesNames" | "ok">,
 // ---------------------------------------------------------------------------------------------------
 // The per-minute step.
 // ---------------------------------------------------------------------------------------------------
+/** The Arc words worth recording: a real answer about the agent. */
+const ARC_KEEP = new Set(["Connected", "Disconnected", "Expired", "absent"]);
 export type InvRead = { uuid: string; status: string; collected_at: string | null; arc: string | undefined };
 export type StepDeps = {
 	av: Availability;
@@ -282,14 +291,14 @@ export function createAvailabilityStep(d: StepDeps) {
 		lastLog.set(key, t);
 		try { d.log(clean(line, 240)); } catch { /* logging must not throw */ }
 	};
-	const snapshot = (): Snapshot => {
+	const snapshot = (at: number): Snapshot => {
 		let plans: unknown[] = [], lock: LockLite = null, patch = false, hw: HwEpisodes = { a1: null, a2: null }, hostStart: number | null = null;
 		try { plans = d.plans(); } catch (e) { note("plans", `availability: plans unreadable for the cause log: ${errText(e)}`); }
 		try { lock = d.lock(); } catch (e) { note("lock", `availability: ops lock unreadable for the cause log: ${errText(e)}`); }
 		try { patch = d.patchHeld(); } catch { patch = true; } // as the collector: when in doubt, a patch run
 		try { hw = d.hw(); } catch (e) { note("hw", `availability: hardware records unreadable for the cause log: ${errText(e)}`); }
 		try { hostStart = d.hostStart(); } catch { hostStart = null; }
-		return buildSnapshot({ plans, lock, patch, list: lastList, hw, hostStart });
+		return buildSnapshot({ plans, lock, patch, list: lastList, hw, hostStart, at });
 	};
 	function arc() {
 		let reads: InvRead[] = [];
@@ -297,7 +306,9 @@ export function createAvailabilityStep(d: StepDeps) {
 		for (const r of reads) {
 			try {
 				// Only a real read: a skipped, halted or unreachable VM's entry says "unknown" and proves nothing about Arc.
-				if (!r || r.status !== "ok" || typeof r.arc !== "string") continue;
+				// "unknown" (the Arc read itself failed) proves nothing either (fix round 1): not recorded, so one failed read of a
+				// Connected guest cannot open a 6-12 h "not Connected" gap in the ledger.
+				if (!r || r.status !== "ok" || typeof r.arc !== "string" || !ARC_KEEP.has(r.arc)) continue;
 				const uuid = lc(r.uuid), at = Date.parse(String(r.collected_at));
 				if (!UUID_RE.test(uuid) || !Number.isFinite(at) || arcDone.get(uuid) === at) continue;
 				// One read per VM per collection, also across broker restarts (the store already holds it).
@@ -327,11 +338,11 @@ export function createAvailabilityStep(d: StepDeps) {
 			} catch (e) { note("marks", `availability: re-class requests not read: ${errText(e)}`); }
 			arc();
 			try { backfill(at); } catch (e) { note("backfill-x", `availability: backfill failed: ${errText(e)}`); }
-			if (held) { try { d.av.logCauses(at, snapshot()); } catch (e) { note("causes", `availability: cause log failed: ${errText(e)}`); } }
+			if (held) { try { d.av.logCauses(at, snapshot(at)); } catch (e) { note("causes", `availability: cause log failed: ${errText(e)}`); } }
 		},
 		availability(list: VmSeen[] | null, at: number) {
 			if (Array.isArray(list) && list.length > 0) lastList = list;
-			try { d.av.logCauses(at, snapshot()); } catch (e) { note("causes", `availability: cause log failed: ${errText(e)}`); }
+			try { d.av.logCauses(at, snapshot(at)); } catch (e) { note("causes", `availability: cause log failed: ${errText(e)}`); }
 			try { d.av.observe(Array.isArray(list) && list.length > 0 ? list : null, at); } catch (e) { note("observe", `availability: detection failed: ${errText(e)}`); }
 		},
 		/** the last readable VM list (routes fall back to it while XO cannot be read) */
@@ -447,7 +458,8 @@ export const ARC_LOOKBACK_MS = 30 * D;
  *  not Connected) overlapping it. Ordered by start, oldest first (as Sentinel's heartbeat table is read). */
 export function arcGapRows(reads: { uuid: string; at: number; status: string }[], outages: Outage[], from: number, to: number, now: number, nameOf: (u: string) => string): ArcRow[] {
 	const by = new Map<string, { at: number; status: string }[]>();
-	for (const r of [...reads].sort((a, b) => a.at - b.at)) { const l = by.get(r.uuid) ?? []; l.push(r); by.set(r.uuid, l); }
+	// An "unknown" read (stored before fix round 1, or by any other path) is not evidence either way: left out.
+	for (const r of [...reads].filter((x) => ARC_KEEP.has(x.status)).sort((a, b) => a.at - b.at)) { const l = by.get(r.uuid) ?? []; l.push(r); by.set(r.uuid, l); }
 	const guests = new Set([...by].filter(([, l]) => l.length > 0 && l[l.length - 1].status !== "absent").map(([u]) => u));
 	const iso = (ms: number) => new Date(ms).toISOString();
 	const rows: (ArcRow & { s: number })[] = [];

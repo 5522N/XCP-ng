@@ -196,7 +196,9 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			const oa = all(av, A), ob = all(av, B);
 			check("avail detect: a poisoned cause row gives that outage a fallback cause; the other VMs are still recorded",
 				r.opened === 1 && r.closed === 1 && av.ok() && oa.length === 1 && oa[0].end === null && oa[0].cause.cls === "unexplained" && /unknown/.test(oa[0].cause.text)
-				&& ob.length === 1 && ob[0].end === T0 + 2 * M && ob[0].cause.text === "halted outside any plan or lock" && all(av, C).length === 0
+				// (Fix round 1, ruling 1: B is now attributed up to its closing tick, so the poisoned row at T0+3m is inside B's window
+				// too and B also gets the fallback cause; what matters here is that B is still recorded and closed.)
+				&& ob.length === 1 && ob[0].end === T0 + 2 * M && ob[0].cause.cls === "unexplained" && all(av, C).length === 0
 				&& logs.slice(before).some((l) => /cause failed/.test(l)) && logs.slice(before).some((l) => /observe vm failed/.test(l)), j({ oa, ob, l: logs.slice(before) }));
 			av.close();
 		}
@@ -599,6 +601,100 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 				r5.applied === 0 && /wait/.test(r5.fault ?? "") && r6.applied === 0 && /wait/.test(r6.fault ?? "") && off6 === off0 && r7.applied === 1
 				&& av.outages({ from: 0, to: T0 + D, uuid: A })[0].mark?.why === "third", j([r5, r6, r7, off0, off6]));
 			av.close();
+		}
+		{
+			// Fix round 1, ruling 1: causes first logged on the tick that SEES the VM back (or by the 5-minute host check after it)
+			// still count. (a) A host restart with XO down, the new host start time read on the first readable list; (b) the same,
+			// but the host start time learnt only two ticks after the close (re-attribution within 10 minutes); (c) an autopilot
+			// rb_reboot first seen executing on the closing tick. Ruling 2: (d) a plan that starts and ends between two ticks.
+			const caseRun = async (kind: "a" | "b" | "c" | "d") => {
+				clock = T0;
+				let down = false, hostStart: number | null = T0 - 10 * D;
+				const plans: any[] = [];
+				let list = [row(A, "lab-a", "Running", T0 - D)];
+				const r = rig(join(dir, `r1-${kind}.db`), { xo: () => { if (down) throw new Error("XO down"); return list; }, plans: () => plans, hostStart: () => hostStart });
+				await r.col.run(); clock += M; await r.col.run();
+				if (kind === "a" || kind === "b") { down = true; for (let i = 0; i < 4; i++) { clock += M; await r.col.run(); } down = false; if (kind === "a") hostStart = T0 + 2 * M; }
+				if (kind === "c") { clock += 3 * M; plans.push({ id: "p-apreboot01", verb: "rb_reboot", status: "executing", decision: { via: "autopilot" }, resolved: { vm: "lab-a" } }); }
+				if (kind === "d") {
+					// started T0+1m10s, VM restarted T0+1m40s, finished T0+1m50s: all between the ticks at T0+1m and T0+2m
+					plans.push({ id: "p-quick00001", verb: "vm_reboot", status: "done", decision: { via: "passkey" }, resolved: { vm: "lab-a" }, job: { started: new Date(T0 + 70e3).toISOString(), finished: new Date(T0 + 110e3).toISOString() } });
+				}
+				list = [row(A, "lab-a", "Running", kind === "d" ? T0 + 100e3 : T0 + 4 * M)];
+				clock += M; await r.col.run();
+				if (kind === "b") { clock += M; await r.col.run(); hostStart = T0 + 2 * M; clock += M; await r.col.run(); }
+				const o = r.av.outages({ from: 0, to: clock + D });
+				r.av.close();
+				return o;
+			};
+			const oa = await caseRun("a"), ob = await caseRun("b"), oc = await caseRun("c"), od = await caseRun("d");
+			check("avail fix1: a host restart seen only once XO answers again reads host restarted (also when the start time comes a few ticks later)",
+				oa.length === 1 && oa[0].cause.kind === "host-restart" && oa[0].cause.cls === "unplanned" && oa[0].end === T0 + 4 * M
+				&& ob.length === 1 && ob[0].cause.kind === "host-restart", j([oa, ob]));
+			check("avail fix1: an autopilot rb_reboot first seen on the closing tick reads unplanned, autopilot",
+				oc.length === 1 && oc[0].cause.kind === "autopilot" && oc[0].cause.cls === "unplanned" && oc[0].cause.ref === "p-apreboot01", j(oc));
+			check("avail fix1: a plan that starts and ends between two ticks, around an outage, reads planned",
+				od.length === 1 && od[0].cause.cls === "planned" && od[0].cause.ref === "p-quick00001" && od[0].end === T0 + 100e3, j(od));
+			const snapOld = W.buildSnapshot({ plans: [{ id: "p-old", verb: "vm_reboot", status: "done", decision: { via: "passkey" }, resolved: { vm: "lab-a" }, job: { finished: new Date(T0 - 121e3).toISOString() } }],
+				lock: null, patch: false, list: [row(A, "lab-a", "Running", 1)], hw: { a1: null, a2: null }, hostStart: null, at: T0 });
+			check("avail fix1: a plan finished more than 120 s ago is not in the snapshot", snapOld.plans.length === 0, j(snapOld));
+			// A re-class by the owner is never overwritten by the re-attribution.
+			{
+				clock = T0;
+				let hostStart: number | null = T0 - 10 * D, down = false;
+				let list = [row(A, "lab-a", "Running", T0 - D)];
+				const r = rig(join(dir, "r1-mark.db"), { xo: () => { if (down) throw new Error("XO down"); return list; }, hostStart: () => hostStart });
+				await r.col.run(); clock += M; await r.col.run();
+				down = true; clock += M; await r.col.run(); down = false;
+				list = [row(A, "lab-a", "Running", T0 + 2 * M)];
+				clock += M; await r.col.run();
+				const id = r.av.outages({ from: 0, to: clock + D })[0].id;
+				r.av.mark(id, "planned", "owner says so", clock);
+				hostStart = T0 + M; clock += M; await r.col.run();
+				const o = r.av.outages({ from: 0, to: clock + D })[0];
+				check("avail fix1: re-attribution leaves an owner-marked outage's cause and mark alone", o.mark?.cls === "planned" && o.cause.kind === "none", j(o));
+				r.av.close();
+			}
+		}
+		{
+			// Fix round 1, item 4: a collector run held up 150 s by a slow XO does not stop the heartbeat.
+			clock = T0;
+			let release: () => void = () => {};
+			let slow = false;
+			const list = [row(A, "lab-a", "Running", T0 - D)];
+			// A list source that, once `slow` is set, waits for `release` (XO answering after 150 s).
+			const av = openAvailability(join(dir, "slow3.db"), { now: () => clock });
+			const step = W.createAvailabilityStep({ av, metrics: null, log: () => {}, marksFile: marksNone, plans: () => [], lock: () => null, patchHeld: () => false, hw: () => ({ a1: null, a2: null }), hostStart: () => null, inventory: () => [] });
+			const col = createVmCollector({ metrics: noMetrics, now: () => clock, log: () => {},
+				vms: async () => { if (slow) await new Promise<void>((res) => { release = res; }); return list; },
+				stats: async () => { throw new Error("none"); }, patchHeld: () => false,
+				beat: (at, held) => step.beat(at, held), availability: (l, at) => step.availability(l, at) });
+			await col.run();
+			slow = true;
+			clock += M; const p = col.run();
+			const alive: (number | null)[] = [];
+			for (let i = 0; i < 2; i++) { clock += M; const s = await col.run(); alive.push(s.skipped ? av.lastAlive() : -1); }
+			clock += 30e3; release(); await p;
+			slow = false;
+			clock += 30e3; await col.run();
+			const f = av.figures(A, 7, clock);
+			check("avail fix1: a run held up 150 s by XO does not stop the heartbeat (no not-watched time)",
+				alive[0] === T0 + 2 * M && alive[1] === T0 + 3 * M && av.lastAlive() === T0 + 4 * M && f.notWatchedMs === 0, j([alive, f]));
+			av.close();
+		}
+		{
+			// Fix round 1, item 3: an Arc read that failed ("unknown") is not recorded and opens no gap: Connected, unknown, Connected.
+			clock = T0;
+			let inv = [{ uuid: A, status: "ok", collected_at: new Date(T0 - 3 * H).toISOString(), arc: "Connected" }];
+			const r = rig(join(dir, "arcu.db"), { xo: () => [row(A, "lab-a", "Running", 1)], inv: () => inv });
+			await r.col.run();
+			inv = [{ uuid: A, status: "ok", collected_at: new Date(T0 - 2 * H).toISOString(), arc: "unknown" }]; clock += M; await r.col.run();
+			inv = [{ uuid: A, status: "ok", collected_at: new Date(T0 - H).toISOString(), arc: "Connected" }]; clock += M; await r.col.run();
+			const reads = r.av.arcReads(0, T0 + D);
+			const rowsU = W.arcGapRows([...reads, { uuid: A, at: T0 - 2 * H, status: "unknown" }], [], T0 - 4 * H, T0, T0, (u) => u);
+			check("avail fix1: Connected, unknown, Connected gives no Arc gap (unknown is not recorded, nor counted)",
+				reads.length === 2 && reads.every((x) => x.status === "Connected") && rowsU.length === 0, j([reads, rowsU]));
+			r.av.close();
 		}
 		{
 			// Arc reads from the inventory: only real ("ok") reads, one per VM per collection, also after a restart.

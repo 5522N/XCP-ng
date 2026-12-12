@@ -126,14 +126,16 @@ export function createVmCollector(d: CollectorDeps) {
 	let inflight = false, lastMaintain = -Infinity;
 
 	async function run(): Promise<CollectResult> {
+		const at = now();
+		let held = true;
+		try { held = d.patchHeld(); } catch { held = true; } // unreadable lock: when in doubt, leave XO alone
+		// Availability first, whatever the lock says (the heartbeat and the cause log must cover a patch run too), and BEFORE the
+		// in-flight check (fix round 1): a run held up by a slow XO must not stop the heartbeat, or the broker would record
+		// "not watched" time while it ran. beat itself makes no XO call.
+		if (d.beat) { try { d.beat(at, held); } catch (e) { log("beat", `availability: step failed: ${err(e)}`); } }
 		if (inflight) return { vms: 0, samples: 0, skipped: "a run is still going" };
 		inflight = true;
 		try {
-			const at = now();
-			let held = true;
-			try { held = d.patchHeld(); } catch { held = true; } // unreadable lock: when in doubt, leave XO alone
-			// Availability first, whatever the lock says (the heartbeat and the cause log must cover a patch run too).
-			if (d.beat) { try { d.beat(at, held); } catch (e) { log("beat", `availability: step failed: ${err(e)}`); } }
 			if (held) return { vms: 0, samples: 0, skipped: "patch.lock is held" };
 			const avail = (l: VmSeen[] | null) => { if (d.availability) { try { d.availability(l, at); } catch (e) { log("availability", `availability: detection step failed: ${err(e)}`); } } };
 			let list: CollectorVm[];

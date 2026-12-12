@@ -75,6 +75,8 @@ export const MARKER_SLACK_MS = 5 * 60e3;
 const PRUNE_EVERY_MS = 3600e3;
 /** A VM is "removed" after this many consecutive readable lists without it (one partial XO answer proves nothing). */
 export const REMOVED_AFTER = 3;
+/** Ruling 1 (fix round 1): a live outage closed less than this long ago is attributed again on each tick. */
+export const REATTRIBUTE_MS = 10 * 60e3;
 const LOG_EVERY_MS = 3600e3;
 const SCHEMA = 1;
 const MAX_OUTAGES = 5000; // one answer; ~10 VMs over 400 days stay far below
@@ -154,6 +156,10 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 						CREATE TABLE IF NOT EXISTS av_arc(uuid TEXT NOT NULL, at INTEGER NOT NULL, status TEXT NOT NULL);
 						CREATE INDEX IF NOT EXISTS av_arc_at ON av_arc(at);
 						CREATE TABLE IF NOT EXISTS av_alive(s INTEGER PRIMARY KEY, e INTEGER NOT NULL);`);
+					// Fix round 1 (ruling 1): closed_at, the tick that closed a live outage, for the 10-minute re-attribution. Added in
+					// place (same schema version: the column is optional and nothing older reads it).
+					const cols = d.prepare("PRAGMA table_info(av_outages)").all() as { name: string }[];
+					if (!cols.some((c) => c.name === "closed_at")) d.exec("ALTER TABLE av_outages ADD COLUMN closed_at INTEGER");
 					if (!v) d.prepare("INSERT INTO meta(k, v) VALUES ('availability_schema', ?)").run(SCHEMA);
 					d.exec("COMMIT");
 				} catch (e) { try { d.exec("ROLLBACK"); } catch { /* ignore */ } throw e; }
@@ -273,9 +279,14 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 						if (!open.has(r.uuid)) open.set(r.uuid, { id: Number(r.id), start: Number(r.start_at) });
 					}
 					const upsert = d.prepare(`INSERT OR REPLACE INTO av_seen(uuid, power, start, last_running, first_seen, first_run, gone, absent) VALUES (?, ?, ?, ?, ?, ?, 0, 0)`);
-					const insOut = d.prepare(`INSERT INTO av_outages(uuid, start_at, end_at, start_exact, end_exact, end_kind, not_watched, cause, source) VALUES (?, ?, ?, 0, ?, ?, ?, ?, 'live')`);
-					const closeOut = d.prepare("UPDATE av_outages SET end_at = ?, end_exact = ?, end_kind = ?, not_watched = ?, cause = ? WHERE id = ?");
+					// closed_at = the tick that closed an outage (NULL while open). Ruling 1 (fix round 1): a closing outage is attributed
+					// over [start, max(end, this tick)], because each tick's causes are logged at the tick's own time, which is always
+					// after the VM's XAPI start time (a host restart read only once XO answers again, a plan first seen on the closing
+					// tick). The stored end stays the start time.
+					const insOut = d.prepare(`INSERT INTO av_outages(uuid, start_at, end_at, start_exact, end_exact, end_kind, not_watched, cause, source, closed_at) VALUES (?, ?, ?, 0, ?, ?, ?, ?, 'live', ?)`);
+					const closeOut = d.prepare("UPDATE av_outages SET end_at = ?, end_exact = ?, end_kind = ?, not_watched = ?, cause = ?, closed_at = ? WHERE id = ?");
 					const delOut = d.prepare("DELETE FROM av_outages WHERE id = ?");
+					const reCause = d.prepare("UPDATE av_outages SET cause = ? WHERE id = ?");
 					const absentOne = d.prepare("UPDATE av_seen SET absent = absent + 1 WHERE uuid = ?");
 					const goneOne = d.prepare("UPDATE av_seen SET absent = absent + 1, gone = 1 WHERE uuid = ?");
 					// Per-VM counts, added to the tick's totals only when that VM's work committed (see the savepoint below).
@@ -285,7 +296,7 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 					const close = (uuid: string, o: { id: number; start: number }, end: number, kind: "started" | "removed", exact: boolean) => {
 						const e = Math.min(Math.max(end, o.start), at);
 						if (e <= o.start) { delOut.run(o.id); return; }
-						closeOut.run(e, exact && e === end ? 1 : 0, kind, notWatched(d, o.start, e, at), JSON.stringify(causeOf(d, uuid, o.start, e)), o.id);
+						closeOut.run(e, exact && e === end ? 1 : 0, kind, notWatched(d, o.start, e, at), JSON.stringify(causeOf(d, uuid, o.start, Math.max(e, at))), at, o.id);
 						vClosed++;
 					};
 					/** Run one VM's work inside a savepoint: a fault rolls back that VM only (logged hourly), never the whole tick. */
@@ -336,14 +347,14 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 									const exact = st > s && st <= at;
 									const e = exact ? st : at;
 									if (e > s) {
-										insOut.run(uuid, s, e, exact ? 1 : 0, "started", notWatched(d, s, e, at), JSON.stringify(causeOf(d, uuid, s, e)));
+										insOut.run(uuid, s, e, exact ? 1 : 0, "started", notWatched(d, s, e, at), JSON.stringify(causeOf(d, uuid, s, Math.max(e, at))), at);
 										vOpened++; vClosed++;
 									}
 								}
 							} else if (wasRunning && !running) {
 								const s = Math.min(lastRun ?? at, at);
 								if (!open.has(uuid)) {
-									insOut.run(uuid, s, null, 0, null, notWatched(d, s, at, at), JSON.stringify(causeOf(d, uuid, s, at)));
+									insOut.run(uuid, s, null, 0, null, notWatched(d, s, at, at), JSON.stringify(causeOf(d, uuid, s, at)), null);
 									vOpened++;
 								}
 							} else if (!wasRunning && running) {
@@ -367,6 +378,15 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 								if (o) close(uuid, o, at, "removed", false);
 								goneOne.run(uuid);
 							} else absentOne.run(uuid);
+						});
+					}
+					// Ruling 1: live outages closed within the last REATTRIBUTE_MS (before this tick) and not re-classed by the owner are
+					// attributed again over [start, this tick], so a cause logged on the closing tick or by the next 5-minute host start
+					// check still counts. Each row in its own savepoint (a fault leaves that row's cause as it was).
+					for (const r of d.prepare("SELECT id, uuid, start_at, cause FROM av_outages WHERE source = 'live' AND mark_cls IS NULL AND end_at IS NOT NULL AND closed_at IS NOT NULL AND closed_at >= ? AND closed_at < ?").all(at - REATTRIBUTE_MS, at) as { id: number; uuid: string; start_at: number; cause: string }[]) {
+						perVm("reattribute", () => {
+							const c = JSON.stringify(causeOf(d, r.uuid, Number(r.start_at), at));
+							if (c !== r.cause) reCause.run(c, Number(r.id));
 						});
 					}
 					prune(d);
