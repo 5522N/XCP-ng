@@ -211,6 +211,25 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			av.close();
 		}
 		{
+			// Roadmap 2.7 (R4): a restore-test copy appears (halted, then running with no network), then is destroyed and
+			// vanishes from the list, while a real guest B stays up. The copy must leave no trace: no av_seen row (so no
+			// "first seen", no absence count) and no outage, at its appearance, its boot or its removal.
+			const file = join(dir, "restore-copy.db");
+			const av = openAvailability(file, { now: () => clock, log: (m) => logs.push(m) });
+			const copy = (power: string, st: number | null) => vm(C, power, st, ["restore-test", "no-auto-patch", "maintenance"]);
+			av.observe([vm(B, "Running", T0 - H)], T0);
+			av.observe([vm(B, "Running", T0 - H), copy("Halted", null)], T0 + M);
+			av.observe([vm(B, "Running", T0 - H), copy("Running", T0 + 2 * M)], T0 + 3 * M);
+			av.observe([vm(B, "Running", T0 - H), copy("Halted", T0 + 2 * M)], T0 + 6 * M);
+			for (let i = 7; i < 12; i++) av.observe([vm(B, "Running", T0 - H)], T0 + i * M);
+			const raw = new DatabaseSync(file);
+			const seenC = raw.prepare("SELECT COUNT(*) AS n FROM av_seen WHERE uuid = ?").get(C) as { n: number };
+			raw.close();
+			check("avail detect (2.7): a restore-test copy appearing, booting and vanishing leaves no av_seen row and no outage",
+				Number(seenC.n) === 0 && all(av, C).length === 0 && all(av, B).length === 0 && av.figures(C, 7, T0 + 12 * M).upPct === null, j({ seenC, c: all(av, C), b: all(av, B) }));
+			av.close();
+		}
+		{
 			// Figures fixture: window = 7 days ending at T0 + 7 d. VM A first seen (running) at T0 + 1 d, so 1 d lies before
 			// it existed. Heartbeats every 3 min (3 min is not a gap) except one 2 h stop at T0 + 3 d. Outages: a planned one of
 			// 1 h at T0 + 2 d (a passkey plan in the cause log) and an unexplained one of 30 min at T0 + 4 d.

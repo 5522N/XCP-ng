@@ -405,6 +405,34 @@ export async function inventorySelftest(check: Check, h: MonthlyHelpers, remedia
 		check("inventory: summary counts VMs per condition", s.vms === 3 && s.collected === 2 && s.unreachable === 1 && s.patched_this_month === 1 && s.patch_failed === 1 && s.pending_updates === 2 && s.security_updates === 2
 			&& s.reboot_pending === 2 && s.kernel_behind === 1 && s.failed_units === 1 && s.watched_down === 1, JSON.stringify(s));
 	}
+	// --- Roadmap 2.7 (R4): a restore-test copy is never read and never shown, even when it looks like a perfect target
+	// (running Rocky with an address and its source's tags). It is not in the stored inventory, the status view, or a
+	// refresh by its name (404, as for a name XO does not know).
+	{
+		const dir = mkdtempSync(join(tmpdir(), "vmh000-inventory-rst-"));
+		try {
+			let t = NOW, readNames: string[] = [];
+			const copy = vmInfo("[restore test] web-01", { uuid: "uuid-copy", tags: ["restore-test", "no-auto-patch", "maintenance"] });
+			const list = [vmInfo("web-01"), copy];
+			class VE extends Error { status: number; constructor(s: number, m: string) { super(m); this.status = s; } }
+			const inv = createInventory({
+				stateDir: dir, now: () => t, listVms: async () => list,
+				read: async (vm: InvVmInfo): Promise<RunResult> => { readNames.push(vm.name); return { code: 0, out: DNF, err: "" }; },
+				remediation: () => ({}), patchLog: () => null, plans: () => [],
+				patchLockHeld: () => false, monthly: h, xoIp: "192.0.2.8", clean: (x: string, n: number) => x.slice(0, n), VerbError: VE, log: () => {},
+			});
+			t += 3 * 60_000;
+			const r = await inv.tick();
+			const st = await inv.status();
+			const stored = Object.keys(JSON.parse(readFileSync(join(dir, "inventory", "latest.json"), "utf8")).vms);
+			let refreshCode = "ok";
+			t += 10 * 60_000;
+			try { await inv.refresh(copy.name); } catch (e: any) { refreshCode = String(e?.status ?? e?.message); }
+			check("inventory (2.7): a restore-test copy is never read, stored or listed; a refresh by its name is 404",
+				r === "ran" && JSON.stringify(readNames) === '["web-01"]' && JSON.stringify(stored) === '["web-01"]' && st.vms.map((v) => v.vm).join() === "web-01" && refreshCode === "404",
+				JSON.stringify({ r, readNames, stored, vms: st.vms.map((v) => v.vm), refreshCode }));
+		} finally { rmSync(dir, { recursive: true, force: true }); }
+	}
 	// --- The collector: schedule, refresh rules, patch.lock, storage. Fake clock, fake reads, scratch folder.
 	{
 		const dir = mkdtempSync(join(tmpdir(), "vmh000-inventory-selftest-"));

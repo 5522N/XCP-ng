@@ -63,7 +63,10 @@ cat > $T/vms.json <<EOF
  {"uuid":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name_label":"lab-forge","power_state":"Running","tags":[],"os_version":{"distro":"rocky"}},
  {"uuid":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","name_label":"lab-newsfake","power_state":"Running","tags":[],"os_version":{"distro":"arch"}},
  {"uuid":"99999999-9999-4999-8999-999999999999","name_label":"win-1","power_state":"Running","tags":["os:windows"],"os_version":null},
- {"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name_label":"xo","power_state":"Running","tags":[],"os_version":{"distro":"debian"}}
+ {"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","name_label":"xo","power_state":"Running","tags":[],"os_version":{"distro":"debian"}},
+ {"uuid":"12121212-1212-4121-8121-121212121212","name_label":"[restore test] lab-ok","power_state":"Running","tags":["restore-test"],"os_version":{"distro":"rocky"}},
+ {"uuid":"13131313-1313-4131-8131-131313131313","name_label":"[restore test] win-1","power_state":"Running","tags":["os:windows","restore-test"],"os_version":null},
+ {"uuid":"14141414-1414-4141-8141-141414141414","name_label":"[restore test] lab-deb","power_state":"Halted","tags":["restore-test"],"os_version":{"distro":"debian"}}
 ]
 EOF
 jq -e length $T/vms.json >/dev/null || { print -r -- "FAIL the crafted XO answer is not valid JSON"; exit 1; }
@@ -101,6 +104,9 @@ check "each patch script is told --unattended and the VM's uuid (F37)" 'grep -qx
 check "the VM with a line break in its name is listed as not handled" 'grep -q "^not handled automatically: .*evil?lab-protected (Running, name has control characters)" $log'
 check "a distro that is not a plain token shows as unrecognised" 'grep -q "^not handled automatically: .*lab-odd (Running, unrecognised)" $log'
 check "sandboxes are only counted: no sandbox name or distro text in the log or LOG.md (B3)" 'grep -q "^not handled automatically: .*(+5 sandboxes, never patched by this run)$" $log && ! grep -q "sbx-\|ops_order" $log $T/P/LOG.md.stub'
+# Roadmap 2.7 (R4): restore-test copies (tag alone, without no-auto-patch) are never targets, Linux or Windows, and are
+# only counted, never named, in the "not handled" list (their source VM is listed under its own name already).
+check "restore-test copies are never patched and only counted in the not-handled list (2.7)" '! grep -q "restore test" $T/calls $log $T/P/LOG.md.stub && grep -q "^not handled automatically: .*(+3 restore-test copies, never patched by this run) (+5 sandboxes" $log'
 check "the one-line fake summary text never reaches the log" '! grep -q "PREFLIGHT FAILED done" $log'
 check "a PATCH_OK last line from a run that exited 1 is a failure, not ok; a '--news-read' in failure text is not a news wait" '[[ $(grep "^=== .* done\. " $log) == *"ok: lab-ok (6.1), win-1 (1.2); waiting on Arch news review: none; manual: "*"; failed: "*"lab-forge: PATCH_OK lab-forge"*"(exit 1)"* ]]'
 # Read the summary the way the agent's patching duty does (duties.ts: the FIRST match of each field).

@@ -24,6 +24,7 @@ import { metricsFromStats, type Metrics as VmMetrics } from "./sbxmon.ts";
 import { buildCapacity, storageRunway, thermalMargin, vmSlots, type Capacity, type Series, type ThermalMargin, type VmSlots } from "./capacity.ts";
 import { BASELINE_DAYS, LOOKBACK_HOURS, unusual, type Unusual } from "./anomaly.ts";
 import { parseWindow, WindowError } from "./history-window.ts";
+import { isRestoreCopy, isSandbox } from "./vmtags.ts";
 
 /** A VM uuid as XAPI prints it (lower case after .toLowerCase()); the only form that reaches a series name or an XO path. */
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -192,14 +193,15 @@ export function createVmCollector(d: CollectorDeps) {
 				if (held) return { vms: 0, samples: 0, skipped: "patch.lock is held" };
 				log("vms", `metrics: VM list unreadable, no per-VM samples this minute: ${err(e)}`); return { vms: 0, samples: 0, error: "vm list" };
 			}
-			// Detection gets every VM (power and start time); it drops sandboxes itself. An empty list counts as unreadable.
+			// Detection gets every VM (power and start time); it drops sandboxes and restore-test copies itself. An empty list counts as unreadable.
 			avail(Array.isArray(list) && list.length > 0 ? list.filter((v) => v && typeof v === "object").map((v) => ({
 				uuid: String(v.uuid), power: typeof v.power === "string" ? v.power : (v.running ? "Running" : "Halted"),
 				startTime: typeof v.startTime === "number" && Number.isFinite(v.startTime) ? v.startTime : null,
 				tags: Array.isArray(v.tags) ? v.tags.map(String) : [], ...(typeof v.name === "string" ? { name: v.name } : {}) })) : null);
 			if (held) return { vms: 0, samples: 0, skipped: "patch.lock is held" };
-			// Final-review M5: sandboxes (tag "sandbox") are short-lived harness machines: no per-VM history for them.
-			const todo = (Array.isArray(list) ? list : []).filter((v) => v && v.running && !(Array.isArray(v.tags) && v.tags.includes("sandbox"))).map((v) => String(v.uuid).toLowerCase()).filter((u) => UUID_RE.test(u));
+			// Final-review M5: sandboxes (tag "sandbox") are short-lived harness machines: no per-VM history for them. Roadmap 2.7
+			// (R4): nor for restore-test copies (a restored backup booted for minutes only to prove it boots; not a guest).
+			const todo = (Array.isArray(list) ? list : []).filter((v) => v && v.running && !isSandbox(v.tags) && !isRestoreCopy(v.tags)).map((v) => String(v.uuid).toLowerCase()).filter((u) => UUID_RE.test(u));
 			let next = 0, fails = 0, stop: string | undefined, lastErr = "", samples = 0;
 			const worker = async () => {
 				while (stop === undefined && next < todo.length) {

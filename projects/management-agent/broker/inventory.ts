@@ -24,6 +24,7 @@
 // and the calibration driver can run it without XO or guests.
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isRestoreCopy } from "./vmtags.ts";
 
 // ---------------------------------------------------------------------------------------------------
 // Types (the contract's JSON shapes)
@@ -789,6 +790,11 @@ export function createInventory(d: InventoryDeps) {
 	const dir = join(d.stateDir, "inventory");
 	const file = join(dir, "latest.json");
 	const log = d.log ?? ((l: string) => console.log(`${new Date(now()).toISOString()} inventory: ${l}`));
+	/** XO's VM list without restore-test copies (roadmap 2.7, R4). A copy is a restored backup booted with no network only
+	 *  to prove it boots: it is not a guest, so it is never read (it has no address anyway, and its source's keys), never
+	 *  stored and never shown, and a refresh by its name is 404 like any name XO does not know. Every list read below goes
+	 *  through here, so no path can see one. Keyed on the tag the restore job sets before the first start, never the name. */
+	const listVms = async (): Promise<InvVmInfo[]> => (await d.listVms()).filter((v) => !isRestoreCopy(v?.tags));
 	// The stored collections. A file that cannot be read starts empty (it is a cache of reads, not a record) and is said.
 	let store: Store = emptyStore();
 	try {
@@ -833,7 +839,7 @@ export function createInventory(d: InventoryDeps) {
 	async function collect(only?: string, list?: InvVmInfo[]): Promise<void> {
 		const startedAt = now(), at = new Date(startedAt).toISOString();
 		try {
-			const all = list ?? await d.listVms();
+			const all = list ?? await listVms();
 			const scope = only === undefined ? all : all.filter((v) => v.name === only);
 			const fresh = dict<StoredVm>();
 			// Read once per run: the VMs a patch plan is changing now (fix 6).
@@ -902,7 +908,7 @@ export function createInventory(d: InventoryDeps) {
 		const scope = name === undefined ? "all" : `vm:${name}`;
 		const ago = now() - (lastRun[scope] ?? -Infinity);
 		if (ago < REFRESH_GAP_MS) throw new d.VerbError(429, `${name === undefined ? "a full inventory" : `the inventory of ${name}`} was started ${Math.round(ago / 1000)} s ago; try again in ${Math.ceil((REFRESH_GAP_MS - ago) / 1000)} s`);
-		const list = await d.listVms();
+		const list = await listVms();
 		if (name !== undefined && !list.some((v) => v.name === name)) throw new d.VerbError(404, `no VM called ${name}`);
 		if (name !== undefined) {
 			let patching = new Set<string>();
@@ -918,7 +924,7 @@ export function createInventory(d: InventoryDeps) {
 	 *  "not collected yet"), else the stored entries. */
 	async function views(): Promise<InventoryVm[]> {
 		let list: InvVmInfo[] | undefined;
-		try { list = await d.listVms(); } catch { list = undefined; }
+		try { list = await listVms(); } catch { list = undefined; }
 		let cfg: any; try { cfg = d.remediation(); } catch { cfg = undefined; }
 		const pl = d.patchLog();
 		let plans: any[] = [];

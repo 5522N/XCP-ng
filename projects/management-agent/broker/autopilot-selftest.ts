@@ -92,6 +92,18 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		host.a = { power: "halted", tags: "contained" };
 		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
 		check("autopilot start: a contained VM is never started", plans.length === 0);
+		// Roadmap 2.7 (R4): a restore-test copy (tag alone, without the maintenance tag the restore job also adds) that
+		// carries a keep-running name is never started, and when running and silent is never probed or rebooted.
+		host.a = { power: "halted", tags: "restore-test" };
+		ap = fresh(); now = NOW; await ap.tick(); now += 11 * 60_000; await ap.tick();
+		const rstStart = plans.length;
+		host.a = { power: "running", ip: "198.51.100.1", tags: "restore-test" };
+		up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true };
+		ap = fresh(); now = NOW; await ap.tick();
+		up["198.51.100.1"] = false;
+		for (let k = 0; k < 20; k++) { now += 60_000; await ap.tick(); }
+		check("autopilot (2.7): a restore-test copy is never started, probed or rebooted", rstStart === 0 && plans.length === 0, JSON.stringify(verbs()));
+		up = { "198.51.100.2": true, "198.51.100.3": true };
 
 		// W0.6 (hygiene): the per-VM "does not exist" / "halted by itself" notes of one tick are ONE LOG.md line with a count,
 		// each VM still at most once a day: a host restart no longer writes one line per keep-running VM.
@@ -350,6 +362,9 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 				unattendedPatchRefusal({ ...ok, tags: ["contained"] }, u1), unattendedPatchRefusal(ok, undefined), unattendedPatchRefusal(ok, u2), unattendedPatchRefusal({ ...ok, uuid: u1.toUpperCase() }, u1)];
 			check("F37: unattended patch refused for no-auto-patch, sandbox, contained, no run uuid, another uuid; allowed for the same VM (any case)",
 				why[0] === undefined && /no-auto-patch/.test(why[1] ?? "") && /sandbox/.test(why[2] ?? "") && /contained/.test(why[3] ?? "") && /no uuid/.test(why[4] ?? "") && /another VM/.test(why[5] ?? "") && why[6] === undefined, JSON.stringify(why));
+			// Roadmap 2.7 (R4): a restore-test copy is refused even with its own uuid and no other excluding tag.
+			const rstWhy = unattendedPatchRefusal({ ...ok, tags: ["restore-test"] }, u1);
+			check("autopilot (2.7): an unattended patch of a restore-test copy is refused", /restore-test/.test(rstWhy ?? ""), String(rstWhy));
 		}
 		{
 			// F37: the retry itself. A VM tagged no-auto-patch or sandbox since the run, a name that now belongs to another

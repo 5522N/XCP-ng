@@ -42,6 +42,7 @@
 // Containment, release and every finding are logged in LOG.md and notified (macOS).
 import { copyFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { isRestoreCopy } from "./vmtags.ts";
 
 export type Mode = "observe" | "act";
 export type GuardConfig = {
@@ -662,6 +663,13 @@ export function createGuard(d: GuardDeps) {
 		if (!v) return { mode: "alert", why: "VM not in the inventory" };
 		if (v.name === "xo") return { mode: "alert", why: "xo is never contained by the guard" };
 		if (v.tags.includes("sandbox")) return { mode: c.sandboxes };
+		// Roadmap 2.7 (R4): a restore-test copy (a restored backup booted with no network to prove it boots) is never
+		// contained: the restore job owns it and stops it itself (clean shutdown, or it aborts above 80 % SR use), and a
+		// pause would leave a half-proved copy holding storage. Only a G3 hit can still reach here (ruleHits drops the
+		// others for a copy); it stays an alert because a filling SR concerns every VM. Never "observe" either, so it is
+		// no would-act finding that could hold back the "others" scope's switch to act. Checked AFTER the sandbox line:
+		// a VM tagged sandbox keeps the sandbox scope whatever else it is tagged.
+		if (isRestoreCopy(v.tags)) return { mode: "alert", why: "a restore-test copy is never contained by the guard: the restore job owns it" };
 		// F6: agent-gw's G2 counter (its dom0 vif rx bytes, summed over every NIC) holds what it FORWARDS to the
 		// sandboxes and what it ANSWERS them: allow-listed downloads, echo replies, DNS answers. A sandbox can drive
 		// that past the threshold itself (it sends little: requests and ACKs), and pausing the gateway of every owner
@@ -832,8 +840,14 @@ export function createGuard(d: GuardDeps) {
 				: { links: gwLinks, lockedSince, marginMs: 60_000 + Math.abs(gwSkew ?? 0) * 1000, ceiling: d.gwLogLimit };
 			let g3Held: string | undefined; // F36: the nameless G3 alert held back in this tick, if any (shown in the status)
 			// A function, so the hits can be built again after a release has removed a VM's old events (REVIEW-2).
+			/** Roadmap 2.7 (R4): is this uuid a restore-test copy by the inventory's tags (read from xe, never by name)? */
+			const restoreCopy = (uuid: string | undefined) => !!uuid && !!inv.vms[uuid] && inv.vms[uuid].tagsKnown === true && isRestoreCopy(inv.vms[uuid].tags);
 			const ruleHits = () => [...gwRules(events, inv, t, c.thresholds, gwAddr, ctx()), ...hostRules(samples, c.thresholds, busy.vms)].filter((h) => {
 				if (held(h.vm)) return false;                                                                 // test hold
+				// A restore-test copy has no network (no G1/G2/G5 from it can be real) and its CPU is the restore job's own
+				// boot check (R5): only G3 is kept for it, as an alert (decide()). Its storage growth while the lock names it
+				// is attributed to that operation by the busy rules below, as for a VM being built.
+				if (h.rule !== "G3" && restoreCopy(h.uuid)) return false;
 				if (h.rule !== "G1" && h.rule !== "G5" && h.uuid && exempt(h.uuid, h.vm)) return false;       // legitimately busy
 				if (h.g3 && g3Busy(h.g3)) { g3Held = h.evidence; return false; }
 				return true;

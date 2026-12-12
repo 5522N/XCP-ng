@@ -35,11 +35,14 @@
 //    minutes inside not-watched gaps count as not watched, not as down, so up + down + notWatched + beforeFirstSeen = window.
 //  - Cause attribution reads causeLog(start, end) plus, when needed, the last row before it with a known host start time,
 //    so a failed host read at the outage's start cannot hide a host restart (attribute() compares non-null values only).
-//  - Sandboxes (tag "sandbox") and entries whose uuid is not a uuid are ignored. Times are epoch ms everywhere.
+//  - Sandboxes (tag "sandbox"), restore-test copies (tag "restore-test", roadmap 2.7 R4: a restored backup booted with no
+//    network only to prove it boots, then destroyed; its appearance and removal are not a guest's outage) and entries
+//    whose uuid is not a uuid are ignored. Times are epoch ms everywhere.
 //  - Retention: rows older than 400 days are pruned from observe() at most once an hour (the cause snapshot in force at
 //    the cut is kept).
 import { DatabaseSync } from "node:sqlite";
 import { attribute, HOST_VERBS, sameSnapshot, type Cause, type CauseChange, type CauseClass, type Snapshot } from "./causes.ts";
+import { isRestoreCopy, isSandbox } from "./vmtags.ts";
 
 export type VmObs = { uuid: string; power: string; startTime: number | null; tags: string[] }; // startTime epoch ms
 export type Outage = {
@@ -364,12 +367,15 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 						try { fn(); d.exec("RELEASE av_vm"); opened += vOpened; closed += vClosed; }
 						catch (e) { try { d.exec("ROLLBACK TO av_vm"); d.exec("RELEASE av_vm"); } catch { /* the outer rollback handles it */ } note(key, e); }
 					};
-					// Keep only entries this store tracks (a uuid, not a sandbox). Reading each entry's fields is itself contained.
+					// Keep only entries this store tracks (a uuid, not a sandbox, not a restore-test copy). Reading each entry's fields
+					// is itself contained. Skipped here, before av_seen is touched, so a copy never gets a row: no "first seen", no
+					// absence count, no outage when the restore job destroys it.
 					const entries: VmObs[] = [];
 					for (const v of list) {
 						try {
 							if (!v || typeof v !== "object" || !UUID_RE.test(lc(v.uuid))) continue;
-							if (Array.isArray(v.tags) && v.tags.includes("sandbox")) continue; // sandboxes keep no history
+							if (isSandbox(v.tags)) continue; // sandboxes keep no history
+							if (isRestoreCopy(v.tags)) continue; // nor do restore-test copies (2.7 R4)
 							entries.push(v);
 						} catch (e) { note("observe entry", e); }
 					}

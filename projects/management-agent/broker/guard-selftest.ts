@@ -512,6 +512,48 @@ esac; }
 			h7.contained.length === 0 && JSON.stringify(h7.f) === `[["${G3_UNNAMED}","G3","alert",null]]`, JSON.stringify(h7));
 		const h8 = await g3run({ busy: { all: true, vms: [] }, grow: 10, wL: 0.1, wS: 10, act: true });
 		check("guard F36/F18: a sandbox that is the certain filler during a backup is named and paused", JSON.stringify(h8.contained) === '["sbx-g"]', JSON.stringify(h8));
+		// Roadmap 2.7 (R4): a restore-test copy "[restore test] lab-l" (no network). lab-l is a guest beside it. Each case:
+		// how much the copy writes (GiB per 30 s), when its domain appears (sample index), how hot its CPU is, what the
+		// operation lock names, whether the copy's inventory record carries its tag, and the scopes' mode.
+		const URC = "aaaaaaaa-0000-0000-0000-0000000000c1", RC = "[restore test] lab-l";
+		const rstRun = async (o: { busy: typeof busy; grow: number; wC: number; from?: number; cpu?: boolean; tagged?: boolean; act?: boolean; ticks?: number }) => {
+			rmSync(join(dir, "guard-state.json")); contained = []; busy = o.busy; notes = [];
+			cfg(o.act ? { sandboxes: "act", others: "act", act_from: {} } : { sandboxes: "observe", others: "observe", act_from: {} });
+			let i = 0;
+			const gg = createGuard({ ...deps, dom0: async (q: string) => {
+				if (q.includes("vm-list")) return xeInv([[U5L, "lab-l", ""], [URC, RC, o.tagged === false ? "" : "restore-test, no-auto-patch, maintenance"]], []);
+				const up = i >= (o.from ?? 0), k = i - (o.from ?? 0);
+				return [`DOM|lab-l 11 2048 2 -b---- 10.0 ${U5L} -`, ...(up ? [`DOM|${RC} 40 2048 2 -b---- 10.0 ${URC} -`] : []),
+					`TOP|lab-l --b--- 10 0 0 0 0 0 2 0 0 0 1 0 0 0 0 ${Math.round(0.1 * i * 2 ** 21)} 0`,
+					...(up ? [`TOP|${RC} --b--- ${o.cpu ? 60 * k : 1} 0 0 0 0 0 2 0 0 0 1 0 0 0 0 ${Math.round(o.wC * k * 2 ** 21)} 0`] : []),
+					`SR|${(100 + o.grow * i) * 2 ** 30}|${1000 * 2 ** 30}`, "END|1"].join("\n");
+			} });
+			for (i = 0; i < (o.ticks ?? 6); i++) { now = (T0 + 30) * 1000 + i * 30_000; await gg.tick(); }
+			busy = { all: false, vms: [] };
+			const st = gg.status() as any;
+			return { contained: [...contained], f: (st.findings as any[]).map((f) => [f.vm, f.rule, f.mode, String(f.action ?? "")]), held: st.g3_suppressed, wouldAct: st.would_act ?? st.wouldAct, notes: [...notes] };
+		};
+		// The copy is the certain filler, both scopes act, and the lock does not name it: reported (storage is everyone's
+		// problem), but never paused (the restore job owns the copy and stops it itself), never "not in the inventory",
+		// and never a would-act that could hold back the "others" scope's switch to act.
+		const r1 = await rstRun({ busy: { all: false, vms: [] }, grow: 10, wC: 10, act: true });
+		check("guard (2.7): a restore-test copy that certainly fills the SR is alerted, never paused, never 'not in the inventory'",
+			r1.contained.length === 0 && r1.f.length === 1 && r1.f[0][0] === RC && r1.f[0][1] === "G3" && r1.f[0][2] === "alert" && /restore-test/.test(r1.f[0][3]) && !/not in the inventory/.test(r1.f[0][3]), JSON.stringify(r1));
+		const r1o = await rstRun({ busy: { all: false, vms: [] }, grow: 10, wC: 10 });
+		check("guard (2.7): in observe mode the same is an alert, not a would-act finding for the 'others' scope",
+			r1o.f.length === 1 && r1o.f[0][2] === "alert" && !r1o.notes.some((n) => /would pause/.test(n)), JSON.stringify(r1o));
+		// The copy appears during the window (dom0 writing its imported disk: growth no sampled VM wrote) while the
+		// operation lock names it (ruling A: the restore job's lock names the copy up front): attributed to the lock's
+		// operation and held back, as for a named build.
+		const r2 = await rstRun({ busy: { all: false, vms: ["lab-src", RC] }, grow: 10, wC: 0.1, from: 3 });
+		check("guard (2.7): growth while a restore copy appears, the lock naming it, is attributed to that operation and held back",
+			r2.f.length === 0 && r2.held >= 1, JSON.stringify(r2));
+		// A copy pinned at full CPU for 15 minutes (its own boot check watches that, R5): no guard finding at all.
+		const r3 = await rstRun({ busy: { all: false, vms: [] }, grow: 0, wC: 0, cpu: true, ticks: 34 });
+		check("guard (2.7): a restore-test copy at full CPU for 15 min raises no guard finding (G4 skipped for it)", r3.f.length === 0, JSON.stringify(r3));
+		// Control: the same CPU on an UNTAGGED VM of that name is still reported (the skip keys on the tag, never the name).
+		const r3c = await rstRun({ busy: { all: false, vms: [] }, grow: 0, wC: 0, cpu: true, ticks: 34, tagged: false });
+		check("guard (2.7): the same CPU on an untagged VM with the copy's name is still reported (tag, not name)", r3c.f.some((f) => f[0] === RC && f[1] === "G4"), JSON.stringify(r3c));
 		cfg({ sandboxes: "observe", others: "observe", act_from: {} });
 		// One spoofed-source packet stays ONE packet however often the same log lines are read again (the cursor
 		// used to be cut to a whole second, so the newest event was counted on every tick; review 2026-12-01).

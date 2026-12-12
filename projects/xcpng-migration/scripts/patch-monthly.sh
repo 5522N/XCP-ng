@@ -127,6 +127,9 @@ linux_distros='^(rocky|rhel|almalinux|arch)$'
 # Sandboxes (tag sandbox) are never patched by this run, whatever other tags they carry (F37, 2026-12-02): they are
 # built with no-auto-patch as well (the xcp-ng skill), and this keeps them out even if that tag is removed. A VM is a
 # target only when its name is clean (above).
+# Restore-test copies (tag restore-test; roadmap 2.7, R4) are never patched either: a copy is a VM restored from a backup
+# and booted with no network only to prove the backup boots, then destroyed. The restore job tags it no-auto-patch as
+# well; this keeps it out even if that tag is missing. Like sandboxes they are left out of every list and only counted.
 # Each target is read as "<uuid> <name>" (F37, 2026-12-02): the uuid is the VM this run means. It goes to the patch
 # script (--expect-uuid: the script refuses if the name now belongs to another VM) and, for a VM that failed, into the
 # result line, where the autopilot's retry checks it against the VM that carries the name at retry time. A name given
@@ -147,20 +150,24 @@ pick() {
   done
 }
 pick 'select(.power_state == "Running") | select(.name_label != "xo")
-  | select((.tags // []) | (index("no-auto-patch") or index("sandbox")) | not)
+  | select((.tags // []) | (index("no-auto-patch") or index("sandbox") or index("restore-test")) | not)
   | select((.os_version.distro // "") | test($d))' || { echo "could not read the VM list"; exit 1; }
 targets=($picked)
 pick 'select(.power_state == "Running") | select((.tags // []) | index("os:windows"))
-  | select((.tags // []) | (index("no-auto-patch") or index("sandbox")) | not)' || { echo "could not read the VM list"; exit 1; }
+  | select((.tags // []) | (index("no-auto-patch") or index("sandbox") or index("restore-test")) | not)' || { echo "could not read the VM list"; exit 1; }
 wintargets=($picked)
 # Sandboxes are left out of this list entirely, only counted (review B3 of F16/F37, 2026-12-02): they are never patch
 # targets, and their distro text is written by the sandbox's own root; even a plain token ("ops_order.reset_sbx-beta-1_now")
 # would reach LOG.md, and from there every conversation that reads it (log_recent, patch_status). No sandbox name or
 # guest text is printed by this run.
 skipped=$(jq -r --arg d $linux_distros "$jqdefs"' [.[] | select(.name_label != "xo") | select((.tags // []) | index("os:windows") | not)
-  | select((.tags // []) | index("sandbox") | not)
+  | select((.tags // []) | (index("sandbox") or index("restore-test")) | not)
   | select(((.os_version.distro // "") | test($d) | not) or badname)
   | "\(safename) (\(.power_state | clean), \(if badname then "name has control characters" else safedistro end))"] | join(", ")' <<< $vms)
+# Restore-test copies: counted only (a copy's name is "[restore test] <source>": the source is listed on its own), placed
+# before the sandbox count so each count stays one fixed phrase. A VM tagged both counts as a sandbox only.
+nrst=$(jq '[.[] | select((.tags // []) | (index("restore-test") and (index("sandbox") | not)))] | length' <<< $vms 2>/dev/null)
+[[ $nrst == <1-> ]] && skipped="${skipped:-none} (+$nrst restore-test cop$( (( nrst > 1 )) && print -r -- ies || print -r -- y), never patched by this run)"
 nsbx=$(jq '[.[] | select((.tags // []) | index("sandbox"))] | length' <<< $vms 2>/dev/null)
 [[ $nsbx == <1-> ]] && skipped="${skipped:-none} (+$nsbx sandbox$( (( nsbx > 1 )) && print -r -- es), never patched by this run)"
 print -r -- "targets: ${targets[*]:-none}; windows: ${wintargets[*]:-none}"

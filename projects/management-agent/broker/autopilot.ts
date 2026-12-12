@@ -17,6 +17,7 @@
 // Switch: autopilot.json in the state directory {enabled}, changed only on the Mac (autopilot-ctl.sh), never over HTTP.
 import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { isRestoreCopy, RESTORE_TEST_TAG } from "./vmtags.ts";
 
 export type Rb = "start" | "reboot" | "service" | "backup" | "snapshot" | "patch";
 export type RemediationConfig = {
@@ -154,12 +155,13 @@ export function failedTargetsFromPatchLog(text: string): { vm: string; uuid?: st
 }
 /** Why an unattended patch (the autopilot's retry, an rb_patch plan) must not run on this VM now, or undefined when it
  *  may (F37, 2026-12-02). `vm` is the VM as XO shows it NOW; `uuid` the one the failed run patched. Refused: tagged
- *  no-auto-patch (the owner excluded it), sandbox (never patched unattended) or contained (frozen); no uuid to compare
+ *  no-auto-patch (the owner excluded it), sandbox (never patched unattended), contained (frozen) or restore-test (a
+ *  restored backup booted only to prove it boots, roadmap 2.7 R4: not a guest); no uuid to compare
  *  (fail closed); or another uuid (the name was given to another VM since the run: renamed, rebuilt, or a sandbox named
  *  after a removed VM). Used by the autopilot before it makes a plan and by plans.ts execute() before the job starts. */
 export function unattendedPatchRefusal(vm: { uuid?: unknown; tags?: unknown }, uuid: unknown): string | undefined {
 	const tags = Array.isArray(vm?.tags) ? vm.tags : [];
-	const excl = ["no-auto-patch", "sandbox", "contained"].filter((t) => tags.includes(t));
+	const excl = ["no-auto-patch", "sandbox", "contained", RESTORE_TEST_TAG].filter((t) => tags.includes(t));
 	if (excl.length) return `tagged ${excl.join(", ")}`;
 	if (typeof uuid !== "string" || !UUID_RE.test(uuid)) return "no uuid of the VM the run patched to compare with";
 	if (typeof vm?.uuid !== "string" || vm.uuid.toLowerCase() !== uuid.toLowerCase()) return `the name now belongs to another VM (uuid ${String(vm?.uuid).slice(0, 36)}, the run patched ${uuid})`;
@@ -434,7 +436,10 @@ export function createAutopilot(d: AutopilotDeps) {
 			const serviceDue = t - (st.lastServiceCheck ?? 0) >= 5 * MIN, backupDue = t - (st.lastBackupCheck ?? 0) >= 10 * MIN;
 			await part(async () => {
 				const names = Object.keys(c.keep_running);
-				const vms = names.length ? parseKr(await d.dom0(krScript(names)).catch((e) => { dom0Failed = true; throw e; }), t) : [];
+				// Roadmap 2.7 (R4): a restore-test copy is never a keep-running VM, even if it carries a keep-running name (the
+				// restore job names it "[restore test] <name>", but a rename by hand must not make the autopilot start, probe or
+				// reboot it): dropped here, before the probes, by its tag (the restore job sets it before the first start).
+				const vms = (names.length ? parseKr(await d.dom0(krScript(names)).catch((e) => { dom0Failed = true; throw e; }), t) : []).filter((v) => !isRestoreCopy(v.tags));
 				const busy = await d.busy().catch(() => ({ all: false, vms: [] as string[] }));
 				// Liveness first, for every running keep-running VM with an address.
 				let probed = 0, failing = 0;

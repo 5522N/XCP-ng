@@ -375,6 +375,18 @@ async function wiringSelftest(check: (name: string, ok: boolean, detail?: string
 			rs.vms === 2 && !sbxAsked.includes(U(4)) && !sn.some((n) => n.includes(U(4))) && sn.some((n) => n.includes(U(5))) && sn.some((n) => n.includes(U(6))), JSON.stringify({ rs, sbxAsked, sn: sn.length }));
 		sbxStore.close();
 	}
+	// Roadmap 2.7 (R4): a running restore-test copy is left out the same way (it is booted only to prove a backup).
+	{
+		const rstStore = openMetrics(join(dir, "wire-rst.db"), { now: () => clock });
+		const rstAsked: string[] = [];
+		const rstCol = createVmCollector({ metrics: rstStore, vms: async () => [{ uuid: U(7), running: true, tags: ["restore-test", "no-auto-patch", "maintenance"] }, { uuid: U(8), running: true, tags: ["agent-built"] }],
+			stats: async (u) => { rstAsked.push(u); return stats(7); }, patchHeld: () => false, now: () => clock, log: () => {} });
+		const rr = await rstCol.run();
+		const rn = rstStore.seriesNames("vm.");
+		check("metrics (2.7): a restore-test copy in the VM list gets no XO stats call and no vm.<uuid>.* series; the guest beside it does",
+			rr.vms === 1 && !rstAsked.includes(U(7)) && !rn.some((n) => n.includes(U(7))) && rn.some((n) => n.includes(U(8))), JSON.stringify({ rr, rstAsked, rn: rn.length }));
+		rstStore.close();
+	}
 
 	// ---- the route ----
 	const names2 = new Map([[U(2), "guest-b"]]); // U(1) was destroyed: not in the VM list any more
