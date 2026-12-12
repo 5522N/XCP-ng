@@ -104,8 +104,10 @@ match wins; each gives a class and a reference:
 | A VM halted through XO/xe with none of the above (the autopilot calls this "deliberate") | unexplained | "halted outside any plan or lock" |
 | Nothing at all | unexplained | none |
 
-The owner may re-class an outage afterwards, from the Mac only: `cli.ts availability mark <outage id> planned|unplanned
-"<why>"` (recorded with who and when; the original attribution is kept beside it). The agent cannot re-class.
+The owner may re-class an outage afterwards, from the Mac only: `scripts/availability-ctl.sh mark <outage id>
+planned|unplanned|unexplained "<why>"` (plan ruling: a request file in the state folder the broker reads, as `hardware-ctl.sh`
+does, because the agent container shares the broker token but not that folder; recorded with who and when; the original
+attribution is kept beside it). The agent cannot re-class.
 
 ### Availability figures
 
@@ -138,8 +140,7 @@ the broker was not running are "not watched". A backfilled outage never override
 - `GET /v1/availability?vm=<uuid|name>&days=7|30` (figures + outages), `GET /v1/availability/outages?from=&to=&vm=`,
   `GET /v1/availability/arc-gaps?from=&to=`. Labels by the uuid's current name.
 - Agent: read-only tool `vm_availability` (figures and recent outages for one VM or all); triage may use it.
-- MCP: `agent_availability` (length-capped, no guest text). CLI: `cli.ts availability [vm] [--days 7|30]`, `availability
-  mark …` (owner), `arc-gaps …`.
+- MCP: `agent_availability` (length-capped, no guest text). CLI: `cli.ts availability [vm] [--days 7|30]`, `arc-gaps …`; re-class with `availability-ctl.sh mark` (owner).
 - Console: fleet table gets a 7-day availability column and the badge (shown while an outage is open, and for 24 h after
   it closes); the VM inspector gets a "History" section (outages, newest first, class and cause, re-class mark if any); the
   host tab gets an "Arc gaps" panel. Rendered as text; no innerHTML for anything taken from a record.
