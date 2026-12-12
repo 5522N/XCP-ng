@@ -53,7 +53,7 @@ const ms = (v: unknown) => (typeof v === "string" ? Date.parse(v) : NaN);
  * (a cycle that began before the window and is still running belongs in the digest). Newest created first, at most `cap`;
  * when the cap cuts, truncated_before is the creation time of the oldest plan kept.
  */
-export function plansInWindow<T extends PlanLike>(plans: T[], from: number, to: number, _now: number, cap = PLANS_WINDOW_CAP): { plans: T[]; truncated_before: string | null } {
+export function plansInWindow<T extends PlanLike>(plans: T[], from: number, to: number, cap = PLANS_WINDOW_CAP): { plans: T[]; truncated_before: string | null } {
 	const inW = (x: number) => Number.isFinite(x) && x >= from && x <= to;
 	const hit = plans.filter((p) => {
 		const c = ms(p.created);

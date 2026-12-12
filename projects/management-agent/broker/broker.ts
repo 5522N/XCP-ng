@@ -2657,6 +2657,23 @@ async function selftest(): Promise<number> {
 		try { off = await get("/v1/capacity"); } finally { if (wantOff === undefined) delete process.env.METRICS_OFF; else process.env.METRICS_OFF = wantOff; }
 		let oj: any; try { oj = JSON.parse(off.text); } catch {}
 		check("capacity route: METRICS_OFF=1 through the real server is HTTP 503 {error:'metrics off'}", off.status === 503 && oj?.error === "metrics off", `${off.status} ${off.text.slice(0, 120)}`);
+		// The full answer through the real server (send() and its scrubbing): a scratch store and fake XO readers; numbers and the
+		// SR uuid must come through intact. The live store is never opened; everything is put back in finally.
+		const wantSources = capacitySources;
+		const cdir = join(dir, "capacity"); mkdirSync(cdir, { recursive: true });
+		const cs = openMetrics(join(cdir, "c.db"));
+		const SRU = "e0000000-0000-4000-8000-00000000000e", VU = "a0000000-0000-4000-8000-00000000000a";
+		const tn = Date.now();
+		cs.add([{ series: "hw.inlet", at: tn - 60e3, value: 21.5 }, { series: `vm.${VU}.cpu`, at: tn - 60e3, value: 50 }]);
+		metricsStore = cs; capacityCache.clear();
+		capacitySources = { vms: async () => [{ uuid: VU, power_state: "Running", tags: [], vcpus: 4, memory_gib: 8 }], host: async () => ({ cpu: { threads: 8 }, memory_gib: { total: 64, used: 20 } }),
+			srs: async () => [{ name: "sr-local", uuid: SRU, size_bytes: 100 * 2 ** 30, physical_used_bytes: 40 * 2 ** 30, allocated_bytes: 60 * 2 ** 30 }] };
+		let full: { status: number; text: string };
+		try { full = await get("/v1/capacity"); } finally { metricsStore = null; capacitySources = wantSources; capacityCache.clear(); cs.close(); }
+		let fj: any; try { fj = JSON.parse(full.text); } catch {}
+		check("capacity route: the full answer through the real server (version 1, SR uuid and figures intact after scrubbing)",
+			full.status === 200 && fj?.version === 1 && fj.storage?.[0]?.uuid === SRU && fj.storage[0].used_pct === 40 && fj.vcpu?.cpu_p95 === 25 && fj.temperature?.inlet?.mean === 21.5,
+			`${full.status} ${full.text.slice(0, 200)}`);
 		const W = "from=2026-12-11T09:00:00Z&to=2026-12-12T09:00:00Z";
 		const pAll = await get("/v1/plans"), pWin = await get(`/v1/plans?${W}`);
 		let pa: any, pwj: any; try { pa = JSON.parse(pAll.text); pwj = JSON.parse(pWin.text); } catch {}

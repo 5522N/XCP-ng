@@ -192,11 +192,11 @@ export async function capacityWireSelftest(check: (name: string, ok: boolean, de
 			plan("p-ran-in", from - 2 * H, { job: { started: iso(from - 2 * H), finished: iso(from + 10 * 60e3) } }), // finished inside
 			plan("p-running", from - 3 * D, { status: "executing", job: { started: iso(from - 3 * D) } }),           // still running
 		];
-		const pw = plansInWindow(ps, from, to, T);
+		const pw = plansInWindow(ps, from, to);
 		const ids = pw.plans.map((p) => p.id).sort();
 		check("plans window: keeps plans created, run or still running in the window; drops those before and after",
 			j(ids) === j(["p-in-1", "p-in-2", "p-ran-in", "p-running"]) && pw.truncated_before === null, j(pw));
-		const capd = plansInWindow(ps.filter((p) => p.id.startsWith("p-in")).concat([plan("p-in-3", from + 2 * H)]), from, to, T, 2);
+		const capd = plansInWindow(ps.filter((p) => p.id.startsWith("p-in")).concat([plan("p-in-3", from + 2 * H)]), from, to, 2);
 		check("plans window: past the cap the newest are kept and truncated_before names the oldest kept",
 			capd.plans.length === 2 && capd.plans[0].id === "p-in-2" && capd.truncated_before === iso(from + 2 * H), j(capd));
 

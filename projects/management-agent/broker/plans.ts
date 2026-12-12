@@ -2220,5 +2220,5 @@ export function createPlans(d: Deps) {
 		// Digest (roadmap 2.4, ruling 5): the plans touching [from, to] (history-window.ts plansInWindow), at most 200, newest
 		// first, with truncated_before when the cap cut. Read-only, like list().
 		listWindow: (from: number, to: number, status?: string) => ({ from: new Date(from).toISOString(), to: new Date(to).toISOString(),
-			...plansInWindow(all().filter((p) => !status || p.status === status).map(view), from, to, now()) }) };
+			...plansInWindow(all().filter((p) => !status || p.status === status).map(view), from, to) }) };
 }
