@@ -54,6 +54,8 @@ import { createConversationClassifier, createScheduler, setSharedScheduler } fro
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, askRefusal, autoArchiveCandidates, conversationList, incidentKeyOfName, lastActivity, lastCompaction, parseArchiveRequest, statusNames, type ArchiveMap } from "./archive.ts";
 import { loadState as loadIncidents, recoveryDue, saveState as saveIncidents, type State as IncidentsState } from "./incidents.ts";
+import { loadReports, saveReports, type Report } from "./reports.ts";
+import { causeLines, feedSince, loadSide, MAC_CLOSE_TEXT, reportsLine, reportsLive, reportsMode, reportsTick, saveSide, selectForTriageWithReports, triageBatchFor, type Side } from "./reports-wire.ts";
 import { freshReadHealth, incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, parseRecoveryIds, recoveryMayTake, runRecovery, withRecoveryId, type ReadHealth } from "./incidents-wire.ts";
 import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
 
@@ -87,6 +89,15 @@ const IDLE_COMPACT = idleCompactEnabled(process.env.IDLE_COMPACT);
 const INCIDENTS = incidentMode(process.env.INCIDENTS);
 /** The maintenance windows, their folded alerts and recovery outcomes (incidents.ts), in the agent's volume. */
 const INCIDENTS_STATE = "/data/incidents.json";
+// Roadmap 2.3 (reports-wire.ts): AGENT_REPORTS=observe|on|off in model.conf (REPORTS here), default observe. An unknown
+// value runs as observe with one line (model.sh refuses it at up.sh already). `log` is not defined yet: plain console.
+const REPORTS = reportsMode(process.env.REPORTS, (m) => console.log(`${new Date().toISOString()} ${m}`));
+/** The incident reports (reports.ts) and the wiring's side file (feed cursor, triage asks), in the agent's volume. */
+const REPORTS_STATE = "/data/reports.json";
+const REPORTS_SIDE = "/data/reports-wire.json";
+/** When the last "on" reports step finished (in memory): the duties send their alerts to the Mac only while it is fresh
+ *  (reports-wire.ts reportsLive), so a stalled report loop gives the phone its per-alert pushes back within 3 minutes. */
+let reportsLastOk: number | null = null;
 const IDLE_COMPACT_SETTINGS = resolveIdleCompact({ threshold: process.env.IDLE_COMPACT_THRESHOLD, idleS: process.env.IDLE_COMPACT_IDLE_S }, COMPACTION.keepRecentTokens);
 /** Conversations the idle compactor is compacting now (ids): the classifier classes their summary requests background. */
 const idleCompactingIds = new Set<number>();
@@ -210,6 +221,8 @@ const Duties = createDuties({ broker: { url: BROKER_URL, token: BROKER_TOKEN }, 
 	inventoryAlerts: env("INVENTORY_ALERTS", "0") === "1", log: (m: string) => log(m), dbFile: DB,
 	...(SHADOW_JUDGE_MODEL ? { shadowJudge: { model: SHADOW_JUDGE_MODEL, record: recordShadow, keepLoaded: SHADOW_KEEP } } : {}),
 	ownerBusy: () => openOwnerSubs.size > 0,
+	// Roadmap 2.3: while reports are on and alive, a duty's alert reaches the Mac only (its report pushes instead).
+	reportsOn: () => reportsLive(REPORTS, reportsLastOk, Date.now()),
 	statSize: (f) => { try { return statSync(f).size; } catch { return undefined; } } }, (m) => log(m));
 registry.install(Duties.extension);
 log(SHADOW_JUDGE_MODEL ? `log sweep: shadow judge ${SHADOW_JUDGE_MODEL} on (asked after ${MODEL_ID}, never deciding; record ${SHADOW_FILE})` : "log sweep: no shadow judge");
@@ -496,7 +509,9 @@ const mcp = createMcp({
 		return { model: MODEL_ID, phase: AGENT_PHASE, conversations: { ops: root.id, ...statusNames(await namesMap(), await archivedMap()) }, pending_approvals: a ? a.pending.length : "broker unreachable",
 			duties: Object.fromEntries(Object.entries<any>(w.status).map(([k, v]) => [k, `${v.pending ? "pending" : v.ok ? "ok" : "ATTENTION"}: ${v.summary}`])),
 			// Wave 1.6: the same numbers as the agent_speed tool (speed.ts); numbers and class names only.
-			speed: speedView(scheduler, Date.now()) };
+			speed: speedView(scheduler, Date.now()),
+			// Roadmap 2.3: the incident reports' mode as one line ("reports: observe|on|off (...)").
+			reports: reportsLine(REPORTS) };
 	},
 	approvals: approvalsList,
 	watch: watchFeed,
@@ -627,7 +642,7 @@ function triageState(): TriageState {
 /** Post an investigation's outcome (settle()'s result) to the Watch feed (duty "triage") and as a notification.
  *  Returns the report's SUMMARY line (one line, at most 200 characters) when it finished with one, else undefined: the
  *  caller keeps it as the incident key's previous verdict (R4). */
-async function postTriageReport(r: any, subId: unknown, opts: { late?: boolean; conv?: string } = {}): Promise<string | undefined> {
+async function postTriageReport(r: any, subId: unknown, opts: { late?: boolean; conv?: string; report?: string } = {}): Promise<string | undefined> {
 	const body = r.status === "done" && r.answer ? String(r.answer) : `investigation did not finish (${r.status}${r.reason ? `: ${r.reason}` : ""}; submission ${subId})`;
 	// I1: a report that arrives after the 15-minute wait gave up says so first, in one plain line.
 	const report = opts.late ? `${LATE_LINE}\n${body}` : body;
@@ -644,7 +659,9 @@ async function postTriageReport(r: any, subId: unknown, opts: { late?: boolean; 
 	}, context);
 	const first = (clean.match(/SUMMARY:\s*(.+)/)?.[1] ?? clean.split("\n")[0]).slice(0, 200);
 	// W0.6: duty "diagnosis" and level info ride along, so the phone's push is titled "info: diagnosis" (broker allow-list).
-	await brokerPost({ url: BROKER_URL, token: BROKER_TOKEN }, "notify", notifyBody("diagnosis", "info", "vmh000 diagnosis", first)).catch(() => undefined);
+	// Roadmap 2.3, ruling C: in "on" an incident report's own triage sends no diagnosis push (the report push replaces it).
+	if (!(opts.report && REPORTS === "on"))
+		await brokerPost({ url: BROKER_URL, token: BROKER_TOKEN }, "notify", notifyBody("diagnosis", "info", "vmh000 diagnosis", first)).catch(() => undefined);
 	log(`triage: report posted (${r.status}): ${first}`);
 	const summary = r.status === "done" && r.answer ? clean.match(/SUMMARY:\s*(.+)/)?.[1]?.trim().slice(0, 200) : undefined;
 	return summary || undefined;
@@ -762,7 +779,13 @@ async function triageTick() {
 					log(`triage: finishing investigation ${id} (${rec.n} alert(s), ${lane} lane)`);
 					return settle(conv, sub, 5);
 				},
-				post: (r, id, o) => postTriageReport(r, id, o),
+				// Roadmap 2.3: a submission made for an incident report (reportsSide.subs) hands its answer to that report.
+				post: async (r, id, o) => {
+					const rep = reportsSide?.subs[String(id)];
+					const v = await postTriageReport(r, id, { ...o, ...(rep ? { report: rep } : {}) });
+					if (rep) reportAnswer(rep, id, r);
+					return v;
+				},
 				// pi-durable's public Conversation.abort() (harness/types.d.ts): withdraws queued inputs and aborts the
 				// conversation's ordinary tasks, then waits until it is idle; bounded here so a slow abort cannot hold the tick.
 				abort: async (o) => {
@@ -793,6 +816,20 @@ async function triageTick() {
 		let inc: IncidentsState | undefined;
 		try { const r = await incidentsTick(f.items as any[]); inc = r.state; triageItems = r.triageItems; }
 		catch (e: any) { inc = undefined; triageItems = f.items as any[]; log(`incidents: step failed, every alert is triaged this tick: ${String(e?.message ?? e).slice(0, 160)}`); }
+		// Roadmap 2.3 (reports-wire.ts): the incident reports, after the incidents step, whose windows they read. A tick whose
+		// incidents step failed runs no reports step (a maintenance report is never converted on a failed read; the new feed
+		// items wait for the next tick, the cursor is not moved). A failed reports step leaves the whole feed to triage.
+		let repReports: Report[] | undefined;
+		if (REPORTS !== "off" && inc) {
+			try { repReports = await reportsStep(f, inc); }
+			catch (e: any) { repReports = undefined; log(`reports: step failed, every alert is triaged this tick: ${String(e?.message ?? e).slice(0, 160)}`); }
+		}
+		if (REPORTS === "on" && repReports) {
+			// "on": alerts a report holds are masked (their report is triaged as one batch); one report batch per tick, first.
+			triageItems = selectForTriageWithReports("on", triageItems, repReports);
+			const submitted = await reportTriageSubmit(st, repReports);
+			if (submitted) { st = submitted; return; }
+		}
 		// One new submission per tick: the urgent lane (guard, containment) first when it is free, then the ordinary lane.
 		const pick = nextBatch(triageItems, st, Date.now());
 		// Recovery checks that are due (incidents-wire.ts runRecovery), before the early return below (no new alerts is the
@@ -865,6 +902,109 @@ async function postIncidentLine(text: string) {
 		log(`incidents: ${text}`);
 	} catch (e: any) { log(`incidents: could not post "${text.slice(0, 120)}": ${String(e?.message ?? e).slice(0, 120)}`); }
 }
+// ---- Roadmap 2.3: incident reports (reports.ts engine, reports-wire.ts wiring) ----
+/** The side file (feed cursor, triage asks and submissions), held in memory once read (only triageTick and the seam's
+ *  post callback change it, both inside a triage tick) and written whole after each change. Undefined until first read. */
+let reportsSide: Side | undefined;
+/** Triage answers for reports (report id -> cause lines, null = none), consumed by the next reports step. In memory: an
+ *  answer that arrives is handed over within one tick; a submission still open at a restart finds its report again
+ *  through reportsSide.subs (persisted), so its answer is not lost. */
+const reportAnswers = new Map<string, string[] | null>();
+/** The askTriage promises still waiting, by report id (in memory; after a restart the answer goes to reportAnswers). */
+const reportWaiters = new Map<string, (lines: string[] | null) => void>();
+/** Failed submissions of the first ask in a row (in memory): after REPORT_ASK_FAILS_MAX the ask is dropped (cause none),
+ *  so one report that cannot be submitted never blocks triage for good. */
+let reportAskFails = 0;
+const REPORT_ASK_FAILS_MAX = 5;
+/** The incidents windows the last reports step was given (a converted maintenance report's ask checks them). */
+let reportsWindows: readonly { id: string }[] = [];
+const saveSideLogged = () => { try { if (reportsSide) saveSide(REPORTS_SIDE, reportsSide); } catch (e: any) { log(`reports: side file not saved: ${String(e?.message ?? e).slice(0, 120)}`); } };
+const settleAsk = (id: string, lines: string[] | null) => { const w = reportWaiters.get(id); reportWaiters.delete(id); w?.(lines); };
+
+/** One reports step (reports-wire.ts reportsTick): the new feed items since the cursor, the incidents windows, the ledger
+ *  and the duty statuses; broker reads and writes through the agent's broker client (15 s each). The cursor is saved only
+ *  after the step worked, so a failed step presents the same items again. Returns the reports for the triage selection. */
+async function reportsStep(f: any, inc: IncidentsState): Promise<Report[]> {
+	const now = Date.now();
+	reportsSide ??= loadSide(REPORTS_SIDE, log, now);
+	const { items, side } = feedSince((f.items ?? []) as any[], reportsSide);
+	const state = loadReports(REPORTS_STATE, log);
+	const ledger = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
+	const cfg = { url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 };
+	reportsWindows = inc.windows;
+	const next = await reportsTick({
+		state, mode: REPORTS, items, windows: inc.windows, ledger, status: f.status ?? {},
+		get: (path) => brokerGet(cfg, path.replace(/^\/v1\//, "")),
+		post: (verb, body) => brokerPost(cfg, verb, body),
+		vms: async () => { const b: any = await brokerGet(cfg, "vms"); const l: any[] = Array.isArray(b) ? b : Array.isArray(b?.vms) ? b.vms : []; return l.map((v) => v?.name).filter((n): n is string => typeof n === "string"); },
+		// Failed plans finished after reports started, at most a day back (older ones are not news; the key dedup covers repeats).
+		since: Math.max(reportsSide.since, now - 24 * 3600_000),
+		askTriage: askReportTriage, answers: reportAnswers,
+		// Ruling D: an ordinary info-level notice (the broker shows it on the Mac and never pushes it); never "incident…".
+		notifyMac: (title) => { brokerPost(cfg, "notify", notifyBody("self", "info", title, MAC_CLOSE_TEXT)).catch(() => undefined); },
+		log, save: (s) => saveReports(REPORTS_STATE, s),
+	}, now);
+	reportsSide = { ...reportsSide, ...(side.cursor ? { cursor: side.cursor } : {}) };
+	saveSideLogged();
+	if (REPORTS === "on") reportsLastOk = Date.now();
+	return next.reports;
+}
+
+/** reports-wire.ts askTriage ("on"): queue the report for one triage batch (persisted in the side file; triageTick submits
+ *  it when its lane is free) and resolve with the answer's cause lines once it is posted. A converted maintenance report
+ *  whose window the incidents step still holds is left to that window's recovery check when AGENT_INCIDENTS is "on"
+ *  (one investigation of the same alerts, not two): its cause is then none. */
+function askReportTriage(r: Report): Promise<string[] | null> {
+	if (r.windowId && INCIDENTS === "on" && reportsWindows.some((w) => w.id === r.windowId)) {
+		log(`reports: ${r.id} is left to its maintenance window's recovery check (incidents on); no triage of its own`);
+		return Promise.resolve(null);
+	}
+	if (!reportsSide) return Promise.resolve(null);
+	reportsSide = { ...reportsSide, asks: [...reportsSide.asks.filter((x) => x !== r.id), r.id] };
+	saveSideLogged();
+	settleAsk(r.id, null); // an earlier ask of the same report still waiting gets "no answer"; the new one replaces it
+	return new Promise((res) => reportWaiters.set(r.id, res));
+}
+
+/** Submit the first waiting report ask (at most one per tick). Returns the triage state saved by the seam when a batch was
+ *  submitted, else undefined (no ask, its lane is busy, or the submission failed: logged, retried next tick, dropped after
+ *  REPORT_ASK_FAILS_MAX failures in a row). An ask whose report is gone or has nothing to investigate is dropped. */
+async function reportTriageSubmit(st: TriageState, reports: readonly Report[]): Promise<TriageState | undefined> {
+	while (reportsSide?.asks.length) {
+		const id = reportsSide.asks[0];
+		const drop = (why: string) => { reportsSide = { ...reportsSide!, asks: reportsSide!.asks.slice(1) }; saveSideLogged(); settleAsk(id, null); reportAskFails = 0; log(`reports: triage of ${id} dropped: ${why}`); };
+		const r = reports.find((x) => x.id === id);
+		if (!r) { drop("the report is gone"); continue; }
+		const b = triageBatchFor(r);
+		if (!b.items.length) { drop("no alert to investigate"); continue; }
+		if (st[laneField(b.lane)]) return undefined; // its lane is busy: the ask waits (still first)
+		try {
+			const saved = await investigateBatch(b.items, b.waiting, st, st, b.lane);
+			const sub = saved[laneField(b.lane)]?.id;
+			reportsSide = { ...reportsSide, asks: reportsSide.asks.slice(1), subs: { ...reportsSide.subs, ...(sub !== undefined ? { [String(sub)]: id } : {}) } };
+			saveSideLogged();
+			reportAskFails = 0;
+			log(`reports: ${id} sent to triage (${b.items.length} alert(s), ${b.lane} lane)`);
+			return saved;
+		} catch (e: any) {
+			reportAskFails++;
+			log(`reports: triage of ${id} not submitted (${reportAskFails}/${REPORT_ASK_FAILS_MAX}): ${String(e?.message ?? e).slice(0, 160)}`);
+			if (reportAskFails >= REPORT_ASK_FAILS_MAX) drop("submission kept failing");
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+/** A report's triage answer, posted by the seam: its CAUSE lines (cleaned as the Watch-feed report is) go to the next
+ *  reports step, which keeps only the lines checkCause accepts. A run that did not finish gives no cause. */
+function reportAnswer(reportId: string, subId: unknown, r: any) {
+	const lines = r?.status === "done" && r?.answer ? causeLines(printableLines(scrubAll(String(r.answer)))) : null;
+	reportAnswers.set(reportId, lines);
+	settleAsk(reportId, lines);
+	if (reportsSide) { const { [String(subId)]: _gone, ...subs } = reportsSide.subs; reportsSide = { ...reportsSide, subs }; saveSideLogged(); }
+}
+
 setInterval(() => { triageTick().catch(() => {}); }, 60_000).unref();
 // Phase 11: approved plans with no waiting tool (console, sbx, MCP) that could not start at approval time (operation lock).
 setInterval(() => { startApprovedHarnessPlans({ url: BROKER_URL, token: BROKER_TOKEN }, (m) => log(`harness plans: ${m}`)).catch(() => {}); }, 60_000).unref();
@@ -1005,6 +1145,7 @@ setTimeout(() => { archiveSweep(); setInterval(archiveSweep, 60 * 60_000); }, 2 
 // summary request takes the background class.
 log(idleCompactLine(IDLE_COMPACT, IDLE_COMPACT_SETTINGS));
 log(incidentsLine(INCIDENTS));
+log(reportsLine(REPORTS));
 if (IDLE_COMPACT) startIdleCompactor({
 	conversations: async () => {
 		const map = await namesMap(), archived = await archivedMap();

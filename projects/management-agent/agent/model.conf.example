@@ -59,6 +59,15 @@ AGENT_IDLE_COMPACT_IDLE_S=300
 # before then still wait for the lock to end before their recovery check). Needs up.sh.
 AGENT_INCIDENTS=observe
 
+# Optional. Automatic incident reports (roadmap 2.3; agent/src/reports-wire.ts): each episode of alerts becomes ONE report
+# (facts from the broker, a checked "probably" cause from triage, a LOG.md line when it opens and when it closes).
+# "observe" (the default): reports are written, shown and logged, the LOG lines end "(observe)", and nothing else changes
+# (pushes and triage exactly as before). "on": one push per report instead of one per alert (a standard report pushes
+# only if still open after 5 minutes), triage once per report, and the agent tells the broker every minute that reports
+# are on, so the hardware monitor holds back its ordinary alert pushes (critical findings and A1/A1b/A2 always push).
+# "off": no reports. Needs up.sh.
+AGENT_REPORTS=observe
+
 # Optional. The hourly log sweep (agent/src/logsweep.ts), in which this model classifies new kinds of journal
 # message: 0 = findings go to the Watch feed as info only (observe mode, the default); 1 = "act" and critical findings
 # become alerts, which triage investigates. Switch to 1 after reading some real verdicts.

@@ -5,9 +5,11 @@
 // broker's OWN pure validators (broker/reports-log.ts, which imports nothing; broker.ts is never imported), so a body the
 // real route would refuse fails here too. Fixture names only (lab-a ...), no site values.
 // Run: node projects/management-agent/agent/tests/reports-wire-test.ts   (PASS/FAIL per check; exit 1 on a failure)
-import { mkdtempSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { notifyTitleKind, reportLogLine, REPORT_PUSH_TITLES } from "../../broker/reports-log.ts";
 import type { FeedItem } from "../src/duties.ts";
 import { MASKED_LEVEL } from "../src/incidents-wire.ts";
@@ -407,6 +409,29 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	check("side: round trip", back.cursor?.text === "d" && back.asks[0] === "rep-a" && back.subs["12"] === "rep-b");
 	const logs: string[] = [];
 	check("side: a missing file is a fresh side starting now", loadSide(join(dir, "none.json"), (m) => logs.push(m), T0).since === T0 && logs.length === 0);
+}
+
+// ---- the plumbing: model.sh accepts AGENT_REPORTS (default observe, only observe|on|off); compose and up.sh pass it on ----
+{
+	const here = dirname(fileURLToPath(import.meta.url));
+	const dir = mkdtempSync(join(tmpdir(), "rep-t5-model-"));
+	try {
+		let n = 0;
+		const sh = (lines: string[], env: Record<string, string> = {}) => {
+			const f = join(dir, `m${n++}.conf`);
+			writeFileSync(f, ["AGENT_MODEL=test:1", ...lines].join("\n") + "\n");
+			const r = spawnSync("zsh", ["-c", 'source "$1" || exit 1; print -r -- "$AGENT_REPORTS"', "x", join(here, "../model.sh")],
+				{ env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "", MODEL_CONF: f, ...env }, encoding: "utf8" });
+			return { ok: r.status === 0, out: r.stdout.trim(), err: r.stderr };
+		};
+		check("model.sh: AGENT_REPORTS defaults to observe", sh([]).out === "observe", sh([]).err);
+		for (const v of ["observe", "on", "off"]) check(`model.sh: AGENT_REPORTS=${v} is accepted and passed through`, sh([`AGENT_REPORTS=${v}`]).out === v);
+		for (const v of ["ON", "1", "observe;on"]) { const r = sh([`AGENT_REPORTS=${v}`]); check(`model.sh: refuses AGENT_REPORTS=${v} loudly`, !r.ok && /AGENT_REPORTS.*observe, on or off/.test(r.err), r.err); }
+		const compose = readFileSync(join(here, "../compose.yaml"), "utf8"), up = readFileSync(join(here, "../up.sh"), "utf8"), ex = readFileSync(join(here, "../model.conf.example"), "utf8");
+		check("compose.yaml passes REPORTS from AGENT_REPORTS (default observe)", /REPORTS: \$\{AGENT_REPORTS:-observe\}/.test(compose));
+		check("up.sh exports AGENT_REPORTS", /^export .*\bAGENT_REPORTS\b/m.test(up));
+		check("model.conf.example documents AGENT_REPORTS=observe", /^AGENT_REPORTS=observe$/m.test(ex));
+	} finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
