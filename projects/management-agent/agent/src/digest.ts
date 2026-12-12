@@ -24,7 +24,7 @@
 // Times are LOCAL (the container's TZ, Europe/London), 24-hour, formatted with Intl so the summer-time change follows the
 // zone database; the window itself (from, to) is plain epoch milliseconds, so it is never ambiguous.
 import type { Report } from "./reports.ts";
-import { DUTY_WORDS, num, token, UNSHOWABLE } from "./reports-insight.ts";
+import { basicLineProblem, DUTIES_DISTINCT, DUTIES_ORDINARY, DUTY_WORDS, dutyMatchers, num, token } from "./reports-insight.ts";
 
 // ------------------------------------------------------------------------------------------------ types
 
@@ -37,14 +37,18 @@ export type Listed<T> = { items: T[]; kept_from?: string };
 
 export type PlanRow = { id: string; verb: string; vm?: string; status: string; at: string; approver?: string };
 export type CapacityTemp = { min: number | null; max: number | null; mean: number | null; prev_mean: number | null; change: number | null; note?: string };
-/** `/v1/capacity` (Task 1), consumed only as data. */
+/** Task 1's forecast: growth_per_day is BYTES a day (negative or 0 with the note "shrinking or flat"); null without history. */
+export type Forecast = { growth_per_day: number | null; days_to_full: number | null; note?: string };
+/**
+ * `/v1/capacity` as Task 1 builds it (broker/capacity.ts `Capacity`), consumed only as data: epoch-millisecond window,
+ * growth in bytes a day, and every figure that may be missing is null (printed "unknown", never 0).
+ */
 export type Capacity = {
-	version: 1; from: string; to: string;
-	temperature: { inlet: CapacityTemp | null; cpu1: CapacityTemp | null; cpu2: CapacityTemp | null; ctrl: CapacityTemp | null };
-	ram: { total_gib: number; configured_gib: number; measured_gib: number; headroom_gib: number } | { why: string };
-	vcpu: { host_threads: number; vm_vcpus: number; ratio: number; cpu_p95: number } | { why: string };
-	storage: { name: string; uuid: string; size_gib: number; used_gib: number; used_pct: number; allocated_gib: number;
-		forecast: { growth_per_day: number | null; days_to_full: number | null; note?: string } }[];
+	version: 1; from: number; to: number;
+	temperature: Record<"inlet" | "cpu1" | "cpu2" | "ctrl", CapacityTemp>;
+	ram: { total_gib: number; configured_gib: number; measured_gib: number | null; headroom_gib: number } | { why: string };
+	vcpu: { host_threads: number | null; vm_vcpus: number | null; ratio: number | null; cpu_p95: number | null; why?: string };
+	storage: { name: string; uuid: string; size_gib: number; used_gib: number; used_pct: number | null; allocated_gib: number | null; forecast: Forecast }[];
 	watts: { meter: number | null; why?: string };
 };
 export type DigestSources = {
@@ -117,6 +121,11 @@ const ms = (s: unknown): number => (str(s) ? Date.parse(s) : NaN);
 const clean = (x: unknown, max = 80): string => String(x ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
 /** A number without a trailing ".0" and at most one decimal. */
 const fmt = (n: number): string => String(Math.round(n * 10) / 10);
+/** A figure with a unit, or "unknown" for null (a missing reading must never print as 0). */
+const fu = (n: unknown, unit = ""): string => (isNum(n) ? `${fmt(n)}${unit}` : "unknown");
+const GIB = 1024 ** 3;
+/** Bytes a day as GiB a day, to two decimals (a few hundred MiB a day must not print as 0). */
+const gibPerDay = (bytes: number): string => String(Math.round((bytes / GIB) * 100) / 100);
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
 /** Local date and time, 24-hour ("11 Dec 14:10"). A new formatter per call: the zone may be set after module load. */
@@ -233,19 +242,20 @@ function waitingOf(src: DigestSources): { section: Section; approvals: number | 
 	return { section: { lines: capLines(lines, "waiting items") }, approvals, held, alerts, duties, anyBad };
 }
 
-function guestsOf(src: DigestSources): { section: Section; unplanned: number | null } {
+function guestsOf(src: DigestSources): { section: Section; unplanned: number | null; unexplained: number | null } {
 	const lines: string[] = [];
-	let unplanned: number | null = null;
+	let unplanned: number | null = null, unexplained: number | null = null;
 	const ab = problem(src.availability, "object", "vms"), gb = problem(src.arcGaps, "object", "gaps");
 	let allUp = "";
 	if (ab) lines.push(unreadableLine("guest availability", ab));
 	else {
 		const vms = (src.availability as { vms: { vm: string; up_pct: number | null; outages: { class: string; minutes: number }[] }[] }).vms.filter(isObj);
-		unplanned = 0;
+		unplanned = 0; unexplained = 0;
 		const rows: string[] = [];
 		for (const v of vms) {
 			const outs = Array.isArray(v.outages) ? v.outages.filter(isObj) : [];
-			unplanned += outs.filter((o) => o.class === "unplanned" || o.class === "unexplained").length;
+			unplanned += outs.filter((o) => o.class === "unplanned").length;
+			unexplained += outs.filter((o) => o.class === "unexplained").length;
 			if (!outs.length && !(isNum(v.up_pct) && v.up_pct < 100)) continue;
 			const byClass = new Map<string, number>();
 			for (const o of outs) byClass.set(clean(o.class, 20), (byClass.get(clean(o.class, 20)) ?? 0) + (isNum(o.minutes) ? o.minutes : 0));
@@ -261,7 +271,7 @@ function guestsOf(src: DigestSources): { section: Section; unplanned: number | n
 		else lines.push(...capLines(gaps.map((g) => `Arc gap: ${clean(g.vm, 63)}, ${isNum(g.minutes) ? fmt(g.minutes) : "?"} min`), "Arc gaps"));
 	}
 	if (allUp) lines.unshift(`${allUp}.`);
-	return { section: { lines }, unplanned };
+	return { section: { lines }, unplanned, unexplained };
 }
 
 function backupsOf(src: DigestSources): { section: Section; state: "fine" | "failed" | "unknown"; failed: number } {
@@ -277,13 +287,14 @@ function backupsOf(src: DigestSources): { section: Section; state: "fine" | "fai
 }
 
 const SENSORS: [keyof Capacity["temperature"], string][] = [["inlet", "inlet"], ["cpu1", "CPU 1"], ["cpu2", "CPU 2"], ["ctrl", "storage controller"]];
-/** One storage repository's forecast in words. A note from the broker ("not enough history") wins; no division here. */
-function forecastWords(f: Capacity["storage"][number]["forecast"] | undefined): string {
+/** One storage repository's forecast in words. A note from the broker ("not enough history", "shrinking or flat") wins. */
+function forecastWords(f: Forecast | undefined): string {
 	if (!isObj(f)) return "not enough history";
 	if (str(f.note) && f.note) return clean(f.note, 60);
 	if (!isNum(f.growth_per_day)) return "not enough history";
-	if (!isNum(f.days_to_full)) return f.growth_per_day > 0 ? "no fill date yet" : "not filling";
-	return `full in about ${plural(Math.max(0, Math.round(f.days_to_full)), "day")} at ${fmt(f.growth_per_day)} GiB a day`;
+	if (!isNum(f.days_to_full)) return "no fill date yet";
+	if (f.days_to_full <= 0) return "already full";
+	return `full in about ${plural(Math.max(1, Math.round(f.days_to_full)), "day")} at ${gibPerDay(f.growth_per_day)} GiB a day`;
 }
 
 function capacityOf(src: DigestSources, weekly: boolean): { section: Section; storage: "risk" | "fine" | "unknown"; riskDays: number } {
@@ -292,15 +303,16 @@ function capacityOf(src: DigestSources, weekly: boolean): { section: Section; st
 	const c = src.capacity as Capacity, lines: string[] = [];
 	const temp = isObj(c.temperature) ? c.temperature : null;
 	const have = SENSORS.filter(([k]) => temp && isObj(temp[k]) && (isNum(temp[k]!.mean) || isNum(temp[k]!.max)));
-	lines.push(have.length ? `Temperature, mean and highest: ${have.map(([k, label]) => { const t = temp![k]!; return `${label} ${isNum(t.mean) ? fmt(t.mean) : "no data"} and ${isNum(t.max) ? fmt(t.max) : "no data"} C`; }).join("; ")}.` : "Temperature: no readings in the period.");
+	lines.push(have.length ? `Temperature, mean and highest: ${have.map(([k, label]) => { const t = temp![k]!; return `${label} ${fu(t.mean)} and ${fu(t.max)} C`; }).join("; ")}.` : "Temperature: no readings in the period.");
 	const ram = c.ram as Record<string, unknown> | undefined;
-	lines.push(isObj(ram) && isNum(ram.total_gib) ? `RAM: ${fmt(ram.configured_gib as number)} of ${fmt(ram.total_gib)} GiB configured, ${fmt(ram.measured_gib as number)} GiB in use, ${fmt(ram.headroom_gib as number)} GiB headroom.`
+	lines.push(isObj(ram) && isNum(ram.total_gib) ? `RAM: ${fu(ram.configured_gib)} of ${fu(ram.total_gib)} GiB configured, ${isNum(ram.measured_gib) ? `${fmt(ram.measured_gib)} GiB in use` : "in-use figure unknown"}, ${fu(ram.headroom_gib)} GiB headroom.`
 		: `RAM: unavailable${isObj(ram) && str(ram.why) ? ` (${clean(ram.why)})` : ""}.`);
 	const cpu = c.vcpu as Record<string, unknown> | undefined;
-	lines.push(isObj(cpu) && isNum(cpu.host_threads) ? `vCPU: ${fmt(cpu.vm_vcpus as number)} on ${fmt(cpu.host_threads)} host threads (${fmt(cpu.ratio as number)} to 1), host CPU 95th percentile ${fmt(cpu.cpu_p95 as number)} %.`
+	lines.push(isObj(cpu) && isNum(cpu.host_threads) && isNum(cpu.vm_vcpus) ? `vCPU: ${fmt(cpu.vm_vcpus)} on ${fmt(cpu.host_threads)} host threads${isNum(cpu.ratio) ? ` (${fmt(cpu.ratio)} to 1)` : ""}, host CPU 95th percentile ${isNum(cpu.cpu_p95) ? `${fmt(cpu.cpu_p95)} %` : "unknown"}.`
 		: `vCPU: unavailable${isObj(cpu) && str(cpu.why) ? ` (${clean(cpu.why)})` : ""}.`);
 	const srs = (Array.isArray(c.storage) ? c.storage : []).filter(isObj);
-	if (!weekly) lines.push(srs.length ? `Storage: ${srs.map((s) => `${clean(s.name, 40)} ${fmt(s.used_pct)} % used (${forecastWords(s.forecast)})`).join("; ")}.` : "Storage: no repositories reported.");
+	const pct = (s: Capacity["storage"][number]) => (isNum(s.used_pct) ? `${fmt(s.used_pct)} % used` : "usage unknown");
+	if (!weekly) lines.push(srs.length ? `Storage: ${srs.map((s) => `${clean(s.name, 40)} ${pct(s)} (${forecastWords(s.forecast)})`).join("; ")}.` : "Storage: no repositories reported.");
 	const w = c.watts;
 	lines.push(isObj(w) && isNum(w.meter) ? `Power: ${fmt(w.meter)} W.` : `Power: ${isObj(w) && str(w.why) ? clean(w.why) : "no meter"}.`);
 	if (weekly) {
@@ -309,14 +321,16 @@ function capacityOf(src: DigestSources, weekly: boolean): { section: Section; st
 		lines.push(`Temperature change on the previous week: ${SENSORS.filter(([k]) => temp && isObj(temp[k])).map(([k, label]) => { const t = temp![k]!;
 			return `${label} ${isNum(t.change) ? `${t.change > 0 ? "+" : ""}${fmt(t.change)} C` : clean(t.note || "no earlier data", 40)}`; }).join("; ") || "no earlier data"}.`);
 		if (!srs.length) lines.push("Storage forecast: no repositories reported.");
-		for (const s of srs) lines.push(`Storage forecast, ${clean(s.name, 40)}: ${fmt(s.used_gib)} of ${fmt(s.size_gib)} GiB used (${fmt(s.used_pct)} %), ${fmt(s.allocated_gib)} GiB allocated, ${forecastWords(s.forecast)}.`);
+		for (const s of srs) lines.push(`Storage forecast, ${clean(s.name, 40)}: ${isNum(s.size_gib) && s.size_gib > 0 ? `${fu(s.used_gib)} of ${fmt(s.size_gib)} GiB used (${pct(s)})` : "size unknown"}${isNum(s.allocated_gib) ? `, ${fmt(s.allocated_gib)} GiB allocated` : ""}, ${forecastWords(s.forecast)}.`);
 	}
 	// The spoken line's storage verdict: "risk" when any repository fills within thirty days, "fine" only when EVERY
 	// repository has a real forecast (a number for growth) that is far off or flat; anything else says nothing.
 	const days = srs.filter((s) => isObj(s.forecast) && isNum(s.forecast.days_to_full)).map((s) => s.forecast.days_to_full as number);
 	const known = srs.length > 0 && srs.every((s) => isObj(s.forecast) && isNum(s.forecast.growth_per_day));
 	const near = days.filter((d) => d < 30);
-	return { section: { lines }, storage: near.length ? "risk" : known ? "fine" : "unknown", riskDays: near.length ? Math.max(0, Math.round(Math.min(...near))) : 0 };
+	// riskDays 0 = already full (spoken so); otherwise at least 1, so a repository 0.3 days from full never says "no days".
+	const soonest = near.length ? Math.min(...near) : 0;
+	return { section: { lines }, storage: near.length ? "risk" : known ? "fine" : "unknown", riskDays: near.length ? (soonest <= 0 ? 0 : Math.max(1, Math.round(soonest))) : 0 };
 }
 
 function comingUpOf(src: DigestSources, to: number): { section: Section; due: number | null } {
@@ -354,7 +368,8 @@ function comingUpOf(src: DigestSources, to: number): { section: Section; due: nu
 // ------------------------------------------------------------------------------------------------ spoken line
 
 const PREFIX: Record<DigestKind, string> = { daily: "Since yesterday", weekly: "This week", since: "Since you last looked" };
-type Part = { full: string; short?: string };
+/** A spoken part; `keep` marks an alarm (a failed backup, storage near full) that is never dropped to save words. */
+type Part = { full: string; short?: string; keep?: boolean };
 const wc = (s: string) => s.trim().split(/\s+/).filter(Boolean).length;
 
 /**
@@ -385,21 +400,30 @@ function spokenOf(kind: DigestKind, inc: ReturnType<typeof incidentsOf>, w: Retu
 		const rest = duties.length - named.length;
 		bits.push(named.length ? `${named.join(" and ")}${rest ? ` and ${num(rest)} more` : ""} not ok` : `${num(rest)} ${rest === 1 ? "duty" : "duties"} not ok`);
 	}
+	// Part of "waiting" unreadable: counts alone would read as the whole story, so say that some is unknown.
+	if (bits.length && w.anyBad) bits.push("some unknown");
 	const total = (w.approvals ?? 0) + (w.held ?? 0) + (w.alerts ?? 0) + duties.length;
-	if (total) short.push(`${num(total)} ${total === 1 ? "item" : "items"} waiting`);
+	if (total) short.push(`${num(total)} ${total === 1 ? "item" : "items"} waiting${w.anyBad ? ", some unknown" : ""}`);
 	if (bits.length) parts.push({ full: bits.join(", "), short: short[0] });
 	else if (w.anyBad) parts.push({ full: "waiting items unknown" });
 	else parts.push({ full: "nothing waiting" });
 	// guests
-	if (g.unplanned) parts.push({ full: `${num(g.unplanned)} unplanned ${g.unplanned === 1 ? "outage" : "outages"}`, short: "unplanned outages" });
+	const outs = [g.unplanned ? `${num(g.unplanned)} unplanned` : "", g.unexplained ? `${num(g.unexplained)} unexplained` : ""].filter(Boolean);
+	if (outs.length) { const n = (g.unplanned ?? 0) + (g.unexplained ?? 0); parts.push({ full: `${outs.join(" and ")} ${n === 1 ? "outage" : "outages"}`, short: g.unexplained ? "unexplained outages" : "unplanned outages" }); }
 	// backups
-	parts.push({ full: bk.state === "fine" ? "backups fine" : bk.state === "failed" ? `${num(bk.failed)} backup ${bk.failed === 1 ? "job" : "jobs"} failed` : "backups unknown", short: bk.state === "failed" ? "backups failed" : undefined });
+	parts.push({ full: bk.state === "fine" ? "backups fine" : bk.state === "failed" ? `${num(bk.failed)} backup ${bk.failed === 1 ? "job" : "jobs"} failed` : "backups unknown", short: bk.state === "failed" ? "backups failed" : undefined, keep: bk.state === "failed" });
 	// storage
-	if (cap.storage === "risk") parts.push({ full: `storage full in about ${num(cap.riskDays)} ${cap.riskDays === 1 ? "day" : "days"}`, short: "storage filling" });
+	if (cap.storage === "risk") parts.push({ full: cap.riskDays === 0 ? "storage already full" : `storage full in about ${num(cap.riskDays)} ${cap.riskDays === 1 ? "day" : "days"}`, short: cap.riskDays === 0 ? "storage already full" : "storage filling", keep: true });
 	else if (cap.storage === "fine") parts.push({ full: "storage fine for thirty days", short: "storage fine" });
-	const build = (use: (p: Part) => string, n: number) => `${PREFIX[kind]}: ${parts.slice(0, n).map(use).join("; ")}.`;
-	for (const use of [(p: Part) => p.full, (p: Part) => p.short ?? p.full]) {
-		for (let n = parts.length; n >= 1; n--) { const line = build(use, n); if (wc(line) < SPOKEN_MAX_WORDS) return line; }
+	// The ladder: every part in its full wording, then every part in its short wording, and only then parts dropped (from the
+	// end, alarms never), each drop retrying both wordings. Shortening comes first because a dropped part is lost information.
+	const droppable = parts.map((p, i) => (p.keep ? -1 : i)).filter((i) => i >= 0).reverse();
+	for (let k = 0; k <= droppable.length; k++) {
+		const gone = new Set(droppable.slice(0, k)), left = parts.filter((_, i) => !gone.has(i));
+		for (const use of [(p: Part) => p.full, (p: Part) => p.short ?? p.full]) {
+			const line = `${PREFIX[kind]}: ${left.map(use).join("; ")}.`;
+			if (wc(line) < SPOKEN_MAX_WORDS) return line;
+		}
 	}
 	return `${PREFIX[kind]}: see the digest.`;
 }
@@ -408,14 +432,14 @@ function spokenOf(kind: DigestKind, inc: ReturnType<typeof incidentsOf>, w: Retu
 
 /**
  * Build a digest from facts. `built` (epoch ms) defaults to the window's end: this module has no clock, the wiring passes
- * the real build time. The sources are read, never changed.
+ * the real build time; a non-finite `built` (or window) never throws: `built` is then "" (unknown) and times read "an unknown time". The sources are read, never changed.
  */
 export function buildDigest(kind: DigestKind, from: number, to: number, src: DigestSources, built: number = to): Digest {
 	const s = (isObj(src) ? src : {}) as DigestSources;
 	const inc = incidentsOf(s, from, to), w = waitingOf(s), g = guestsOf(s), bk = backupsOf(s), cap = capacityOf(s, kind === "weekly"), up = comingUpOf(s, to);
 	const waitingSection = w.section;
 	return {
-		version: 1, kind, from, to, built: new Date(built).toISOString(),
+		version: 1, kind, from, to, built: Number.isFinite(built) ? new Date(built).toISOString() : "",
 		headline: { incidents_opened: inc.opened, incidents_closed: inc.closed, serious: inc.serious, approvals_waiting: w.approvals, due_soon: up.due },
 		sections: { incidents: inc.section, changes: changesOf(s, from, to), waiting: waitingSection, guests: g.section, backups: bk.section, capacity: cap.section, coming_up: up.section },
 		spoken: spokenOf(kind, inc, w, g, bk, cap),
@@ -453,36 +477,61 @@ export function summaryPrompt(d: Digest): string {
 }
 
 const ID_RE = /[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?/g;
+const DATE_RE = /(?<![\d:])\d{1,2} (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/g;
 const TIME_RE = /(?<![\d:])\d{1,2}:\d{2}(?::\d{2})?(?!\d)/g;
-/** Number words the check reads: two to ten always, "one" only before a counted noun (so "one of them" is not a count). */
-const WORD_NUM: Record<string, number> = { two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
-const ONE_NOUN = /\bone (?:incident|incidents|outage|outages|plan|plans|approval|approvals|guest|guests|vm|vms|report|reports|alert|alerts|backup|backups|job|jobs|day|days|hour|hours|minute|minutes|week|weeks|repository|repositories|sensor|sensors|update|updates)\b/gi;
+/** Spelt-out numbers: units and teens, tens, and the scale words (hundred, thousand, million, dozen). */
+const SMALL: Record<string, number> = { zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
+	sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19 };
+const TENS: Record<string, number> = { twenty: 20, thirty: 30, forty: 40, fifty: 50, sixty: 60, seventy: 70, eighty: 80, ninety: 90 };
+const SCALE: Record<string, number> = { hundred: 100, thousand: 1000, million: 1_000_000, dozen: 12 };
+const NUMWORD = [...Object.keys(SMALL), ...Object.keys(TENS), ...Object.keys(SCALE)].join("|");
+/** A run of number words ("twenty-one", "two hundred and fifty", "a dozen"); not inside a hyphenated name (vm-one). */
+const RUN_RE = new RegExp(`(?<![\\w-])(?:${NUMWORD})(?:[\\s-]+(?:and[\\s-]+)?(?:${NUMWORD}))*(?!\\w)`, "gi");
+/** "one" alone is a count only before a counted noun (so "one of them" is not a number). */
+const ONE_NOUN = /(?<![\w-])one (?:incident|incidents|outage|outages|plan|plans|approval|approvals|guest|guests|vm|vms|report|reports|alert|alerts|backup|backups|job|jobs|day|days|hour|hours|minute|minutes|week|weeks|repository|repositories|sensor|sensors|update|updates)(?!\w)/i;
+
+/** The values of one run of number words: "twenty-one" 21, "two hundred and fifty" 250, "two dozen" 24, "one and two" 1 and 2. */
+function runValues(run: string): number[] {
+	const out: number[] = [];
+	let total = 0, cur = 0, last: "none" | "small" | "teen" | "tens" | "scale" = "none";
+	const flush = () => { if (last !== "none") out.push(total + cur); total = 0; cur = 0; last = "none"; };
+	for (const w of run.toLowerCase().split(/[\s-]+/).filter(Boolean)) {
+		if (w === "and") { if (last !== "scale") flush(); continue; }
+		if (w in SMALL) { const teen = SMALL[w] >= 10; if (last === "small" || last === "teen" || (last === "tens" && teen)) flush(); cur += SMALL[w]; last = teen ? "teen" : "small"; }
+		else if (w in TENS) { if (last === "small" || last === "teen" || last === "tens") flush(); cur += TENS[w]; last = "tens"; }
+		else if (w === "dozen") { cur = (cur || 1) * 12; last = "scale"; }
+		else if (w === "hundred") { cur = (cur || 1) * 100; last = "scale"; }
+		else { total += (cur || 1) * SCALE[w]; cur = 0; last = "scale"; }
+	}
+	flush();
+	return out;
+}
 /** An identifier-shaped token: has a letter and a digit, hyphen or underscore (vm-alpha, p-abc123, vm_clean_reboot). */
 const isIdent = (t: string) => /[A-Za-z]/.test(t) && /[-_\d]/.test(t);
-/** Duties named plainly anywhere (rarely ordinary words), then the ordinary-word ones that count only as "<name> duty". */
-const DUTIES_DISTINCT = ["backups", "patching", "sandboxes", "guard", "autopilot", "hardware", "firmware", "inventory", "log sweep"];
-const DUTIES_ORDINARY = ["health", "storage", "logs", "self"];
 
-/** The identifiers, times and numbers a text names. Times and identifiers are taken out before the numbers are read. */
+/** The identifiers, times and numbers a text names. Times, spelt-out numbers and identifiers are taken out in that order before the digits are read. */
 function namedIn(text: string): { ids: Set<string>; times: Set<string>; nums: Set<number> } {
 	const ids = new Set<string>(), times = new Set<string>(), nums = new Set<number>();
-	let rest = text.replace(TIME_RE, (m) => { const [h, mi] = m.split(":"); times.add(`${Number(h)}:${mi}`); return " "; });
+	// Dates ("11 Dec") are taken out first and kept with the times: a day of the month must not vouch for a count of 11.
+	let rest = text.replace(DATE_RE, (m) => { times.add(m.toLowerCase().replace(/\s+/g, " ")); return " "; }).replace(TIME_RE, (m) => { const [h, mi] = m.split(":"); times.add(`${Number(h)}:${mi}`); return " "; });
+	if (ONE_NOUN.test(rest)) nums.add(1);
+	rest = rest.replace(RUN_RE, (run) => { if (run.toLowerCase() !== "one") for (const v of runValues(run)) nums.add(v); return " "; });
 	rest = rest.replace(ID_RE, (t) => { if (isIdent(t)) { ids.add(t.toLowerCase()); return " "; } return t; });
 	for (const m of rest.matchAll(/\d+(?:\.\d+)?/g)) nums.add(Number(m[0]));
-	for (const m of rest.toLowerCase().matchAll(/\b(two|three|four|five|six|seven|eight|nine|ten)\b/g)) nums.add(WORD_NUM[m[1]]);
-	if (ONE_NOUN.test(rest)) nums.add(1);
-	ONE_NOUN.lastIndex = 0;
 	return { ids, times, nums };
 }
 
 /**
- * Fact-check of the model's summary lines (the same discipline as the incident reports' cause lines, and it reuses their
- * `token` matcher, `DUTY_WORDS` and control-character test). Keeps at most SUMMARY_LINES_MAX lines; drops, with a FIXED
- * reason (never the line's own text), any line that is not text, is empty, too long, holds a control or format character,
- * has no letter, names an identifier (a VM, plan, report, SR or verb: anything with a digit, hyphen or underscore), a time,
- * a number (digits, "two" to "ten", "one" before a counted noun) or a duty that the digest's facts do not hold.
- * Limit (as for cause lines): a plain-word VM name that is in no list cannot be told from an ordinary word and passes; an
- * ordinary hyphenated word ("well-known") looks like an identifier and is dropped, which errs on the safe side.
+ * Fact-check of the model's summary lines (the same discipline as the incident reports' cause lines; it calls their shared
+ * `basicLineProblem` text checks, `dutyMatchers` and `token`, and the same duty lists). Keeps at most SUMMARY_LINES_MAX
+ * lines; drops, with a FIXED reason (never the line's own text), any line that fails the basic text checks, or names an
+ * identifier (a VM, plan, report, SR or verb: anything with a digit, hyphen or underscore), a clock time, a number (digits or
+ * spelt out at any size: "eleven", "twenty-one", "a hundred", "a dozen"; "one" only before a counted noun) or a duty that the
+ * digest's facts do not hold, or claims a backup result (failed / fine) that the backups section does not show.
+ * Limits: a plain-word VM name that is in no list cannot be told from an ordinary word and passes; an ordinary hyphenated
+ * word ("well-known") looks like an identifier and is dropped (the safe side). Storage claims are NOT matched beyond their
+ * numbers and names: the storage wording is a forecast sentence with many valid readings ("filling", "fine"), so a
+ * qualitative match would drop correct lines; the figures in them are checked.
  */
 export function checkSummary(lines: unknown, d: Digest): { kept: string[]; dropped: { count: number; reasons: string[] } } {
 	const kept: string[] = [], reasons = new Set<string>();
@@ -492,23 +541,29 @@ export function checkSummary(lines: unknown, d: Digest): { kept: string[]; dropp
 	const text = `${factsText(d)}\n${d.spoken}`, lower = text.toLowerCase();
 	const facts = namedIn(text);
 	for (const k of Object.values(d.headline)) if (typeof k === "number") facts.nums.add(k);
+	// A duty counts as vouched for when its word appears in the facts (the digest's lines are the only facts there are).
+	const present = new Set([...DUTIES_DISTINCT, ...DUTIES_ORDINARY].filter((x) => token(x).test(lower)));
+	const dutyRes = dutyMatchers(present);
+	// Duty words that differ from the duty name ("log sweep") are named by their own phrase.
+	const phrases = Object.values(DUTY_WORDS).filter((w) => /\s/.test(w) && !token(w).test(lower)).map(token);
+	// The backups' result as the digest shows it: "failed" (a job line says so), "fine", or unknown (unreadable, no jobs).
+	const bl = d.sections.backups.lines;
+	const backups: "failed" | "fine" | "unknown" = bl.some((l) => /^Backup job .* failed/.test(l)) ? "failed" : bl.some((l) => /^Backups fine/.test(l)) ? "fine" : "unknown";
 	const n = Math.min(lines.length, SUMMARY_EXAMINE_MAX);
 	for (let i = 0; i < n; i++) {
-		const l = lines[i] as unknown;
-		if (!str(l)) { drop("not text"); continue; }
-		if (!l.trim()) { drop("empty"); continue; }
-		if (l.length > SUMMARY_LINE_MAX) { drop(`too long (over ${SUMMARY_LINE_MAX} characters)`); continue; }
-		if (UNSHOWABLE.test(l)) { drop("holds a control or format character"); continue; }
-		if (!/\p{L}/u.test(l)) { drop("has no letters"); continue; }
-		const named = namedIn(l);
+		const l = lines[i] as unknown, basic = basicLineProblem(l, SUMMARY_LINE_MAX);
+		if (basic) { drop(basic); continue; }
+		const line = l as string, named = namedIn(line);
 		if ([...named.ids].some((t) => !facts.ids.has(t))) { drop("named a name or id the facts do not hold"); continue; }
 		if ([...named.times].some((t) => !facts.times.has(t))) { drop("named a time the facts do not hold"); continue; }
 		if ([...named.nums].some((x) => !facts.nums.has(x))) { drop("named a number the facts do not hold"); continue; }
-		const duty = DUTIES_DISTINCT.some((x) => token(x).test(l) && !token(x).test(lower))
-			|| [...DUTIES_DISTINCT, ...DUTIES_ORDINARY].some((x) => new RegExp(`(?:\\b${x}\\s+duty|\\bduty[\\s:=]+${x})\\b`, "i").test(l) && !token(x).test(lower));
-		if (duty) { drop("named a duty the facts do not hold"); continue; }
+		if (dutyRes.some((re) => re.test(line)) || phrases.some((re) => re.test(line))) { drop("named a duty the facts do not hold"); continue; }
+		if (/\bbackups?\b/i.test(line)) {
+			const denies = /\b(?:no|not|without|never|none)\b[^.;]*\bfail/i.test(line), fails = /\bfail/i.test(line) && !denies, fine = denies || /\b(?:fine|ok|healthy|succe)/i.test(line);
+			if ((fails && backups !== "failed") || (fine && !fails && backups !== "fine")) { drop("claimed a backup result the facts do not show"); continue; }
+		}
 		if (kept.length >= SUMMARY_LINES_MAX) { drop(`more than ${SUMMARY_LINES_MAX} lines`); continue; }
-		kept.push(l.trim());
+		kept.push(line.trim());
 	}
 	if (lines.length > n) { count += lines.length - n; reasons.add("more lines not examined"); }
 	return { kept, dropped: { count, reasons: [...reasons] } };

@@ -5,7 +5,7 @@
 // The zone is fixed BEFORE any Date is formatted: the digest prints local clock times (the container's TZ, Europe/London).
 process.env.TZ = "Europe/London";
 import { buildDigest, checkSummary, type DigestSources, spokenDigestLine, summaryPrompt } from "../src/digest.ts";
-import { DUTY_WORDS } from "../src/reports-insight.ts";
+import { basicLineProblem, DUTY_WORDS, DUTIES_DISTINCT, dutyMatchers } from "../src/reports-insight.ts";
 import type { Report } from "../src/reports.ts";
 
 let fails = 0;
@@ -37,19 +37,20 @@ function full(): DigestSources {
 		arcGaps: { gaps: [{ vm: "vm-beta", minutes: 12 }] },
 		backups: { jobs: [{ name: "nightly-vm", ok: true, at: "2026-12-12T01:00:00Z" }, { name: "config-copy", ok: false, at: "2026-12-12T02:00:00Z" }] },
 		capacity: {
-			version: 1, from: iso(FROM), to: iso(TO),
+			version: 1, from: FROM, to: TO,
 			temperature: {
 				inlet: { min: 21.0, max: 27.5, mean: 24.1, prev_mean: 23.7, change: 0.4 }, cpu1: { min: 40, max: 61, mean: 48.2, prev_mean: null, change: null, note: "no earlier data" },
 				cpu2: { min: 39, max: 58, mean: 47.0, prev_mean: 46.5, change: 0.5 }, ctrl: { min: 52, max: 60, mean: 55.5, prev_mean: 55.0, change: 0.5 } },
 			ram: { total_gib: 64, configured_gib: 40, measured_gib: 22.5, headroom_gib: 24 },
 			vcpu: { host_threads: 16, vm_vcpus: 24, ratio: 1.5, cpu_p95: 37.2 },
-			storage: [{ name: "sr-main", uuid: "u-1", size_gib: 1000, used_gib: 420, used_pct: 42, allocated_gib: 600, forecast: { growth_per_day: 2.5, days_to_full: 232 } },
-				{ name: "sr-fast", uuid: "u-2", size_gib: 500, used_gib: 480, used_pct: 96, allocated_gib: 800, forecast: { growth_per_day: 4, days_to_full: 5 } }],
+			storage: [{ name: "sr-main", uuid: "u-1", size_gib: 1000, used_gib: 420, used_pct: 42, allocated_gib: 600, forecast: { growth_per_day: 2684354560, days_to_full: 232 } },
+				{ name: "sr-fast", uuid: "u-2", size_gib: 500, used_gib: 480, used_pct: 96, allocated_gib: 800, forecast: { growth_per_day: 4294967296, days_to_full: 5 } }],
 			watts: { meter: null, why: "no meter: iLO reports 0 W" } },
 		due: { patchDay: "2026-12-16", firmware: [{ key: "ilo4" }], xoUpdates: { xo_behind: true, node_behind: false },
 			sandboxesExpiring: [{ name: "sbx-one", expires: "2026-12-15T10:00:00Z" }], inventory: [{ vm: "vm-alpha", reboot_needed: true, security_updates: 3 }] },
 	};
 }
+// (iso: used for the report fixtures only; the capacity block carries epoch numbers like Task 1's)
 const iso = (t: number) => new Date(t).toISOString();
 
 /** A quiet period: every source readable and empty; capacity has no history yet (the first days after deploy). */
@@ -58,7 +59,7 @@ function quiet(): DigestSources {
 		reports: [], plans: { items: [] }, patch: { runs: [] }, autopilot: { items: [] }, guard: { items: [] }, waiting: { plans: [] }, heldPlans: [], ledgerOpen: [], dutiesNotOk: [],
 		availability: { vms: [{ vm: "vm-alpha", up_pct: 100, outages: [] }, { vm: "vm-beta", up_pct: 100, outages: [] }] }, arcGaps: { gaps: [] },
 		backups: { jobs: [{ name: "nightly-vm", ok: true, at: "2026-12-12T01:00:00Z" }] },
-		capacity: { version: 1, from: iso(FROM), to: iso(TO),
+		capacity: { version: 1, from: FROM, to: TO,
 			temperature: { inlet: { min: 21, max: 23, mean: 22, prev_mean: 22, change: 0 }, cpu1: { min: 40, max: 45, mean: 42, prev_mean: 42, change: 0 }, cpu2: { min: 40, max: 45, mean: 42, prev_mean: 42, change: 0 }, ctrl: { min: 50, max: 55, mean: 52, prev_mean: 52, change: 0 } },
 			ram: { total_gib: 64, configured_gib: 40, measured_gib: 22, headroom_gib: 24 }, vcpu: { host_threads: 16, vm_vcpus: 24, ratio: 1.5, cpu_p95: 30 },
 			storage: [{ name: "sr-main", uuid: "u-1", size_gib: 1000, used_gib: 420, used_pct: 42, allocated_gib: 600, forecast: { growth_per_day: null, days_to_full: null, note: "not enough history" } }],
@@ -89,7 +90,7 @@ check("backups: the failed job is named", d.sections.backups.lines.some((l) => /
 check("capacity (daily): temperature, RAM, vCPU, storage and watts lines", d.sections.capacity.lines.length >= 4 && /no meter/.test(d.sections.capacity.lines.join("\n")) && /sr-fast/.test(d.sections.capacity.lines.join("\n")));
 check("capacity (daily): no weekly extras", !/previous week/i.test(d.sections.capacity.lines.join("\n")));
 check("coming up: patch day, firmware, XO, sandbox, reboot", ["patch", "ilo4", "XO", "sbx-one", "vm-alpha"].every((w) => d.sections.coming_up.lines.join("\n").includes(w)), d.sections.coming_up.lines.join(" | "));
-check("a section note says plans older than the kept range are not in the digest", /not kept/.test(d.sections.changes.note ?? "") === false); // kept_from is before the window: no note
+check("a kept_from before the window gives the changes section no note", d.sections.changes.note === undefined); // kept_from is before the window: no note
 
 const dw = buildDigest("weekly", FROM - 6 * 24 * 3600_000, TO, src);
 check("weekly capacity adds the temperature change and the storage forecast table", /previous week/i.test(dw.sections.capacity.lines.join("\n")) && dw.sections.capacity.lines.length > d.sections.capacity.lines.length && /no earlier data/.test(dw.sections.capacity.lines.join("\n")));
@@ -128,7 +129,7 @@ check("busy spoken line uses DUTY_WORDS for a duty (log sweep, not 'logs')", /lo
 check("busy spoken line counts incidents, serious, approvals and backups", /two incidents/.test(d.spoken) && /serious/.test(d.spoken) && /one approval waiting/.test(d.spoken) && /backup/.test(d.spoken), d.spoken);
 const many = full(); (many.dutiesNotOk as any) = ["logs", "health", "hardware", "guard", "backups", "storage", "patching", "self"]; (many.waiting as any) = { plans: Array.from({ length: 12 }, (_, i) => ({ id: `p-x${i}`, verb: "vm_start" })) };
 check("worst case stays under 40 words", words(buildDigest("since", FROM, TO, many).spoken) < 40, buildDigest("since", FROM, TO, many).spoken);
-const calm = quiet(); (calm.capacity as any).storage[0].forecast = { growth_per_day: 1, days_to_full: 400 };
+const calm = quiet(); (calm.capacity as any).storage[0].forecast = { growth_per_day: 1073741824, days_to_full: 400 };
 check("storage fine for thirty days is said only when every forecast is known and far", /storage fine for thirty days/.test(buildDigest("daily", FROM, TO, calm).spoken) && !/storage/.test(dq.spoken), buildDigest("daily", FROM, TO, calm).spoken);
 check("a storage forecast under thirty days is said", /storage/.test(d.spoken) && /full/.test(d.spoken), d.spoken);
 
@@ -168,6 +169,72 @@ check("a long name is cut", !/y{200}/.test(pp));
 // ---- 7. summer time: the window is milliseconds, local times follow TZ ----
 const bst = buildDigest("daily", Date.parse("2027-03-27T09:00:00Z"), Date.parse("2027-03-28T08:00:00Z"), { ...quiet(), plans: { items: [{ id: "p-dddd4444", verb: "vm_start", vm: "vm-alpha", status: "done", at: "2027-03-28T01:30:00Z", approver: "owner" }] } } as any);
 check("local time after the spring change is shown in summer time (01:30Z -> 02:30, the clocks went forward at 01:00Z)", /02:30/.test(bst.sections.changes.lines.join("\n")), bst.sections.changes.lines.join(" | "));
+
+// ---- 8. review fixes (fix round 1) ----
+// 8a. capacity follows Task 1's real answer: epoch numbers, growth in BYTES a day, nulls never printed as 0
+const GIB = 1024 ** 3;
+check("capacity: growth in bytes a day is shown in GiB (2.5 GiB a day), never as raw bytes", /2\.5 GiB a day/.test(d.sections.capacity.lines.join("\n")) && !/2684354560/.test(textOf(d)), d.sections.capacity.lines[3]);
+const nul = quiet() as any;
+nul.capacity = { version: 1, from: FROM, to: TO,
+	temperature: { inlet: { min: null, max: null, mean: null, prev_mean: null, change: null }, cpu1: { min: 40, max: 45, mean: 42, prev_mean: null, change: null, note: "no earlier data" }, cpu2: { min: null, max: null, mean: null, prev_mean: null, change: null }, ctrl: { min: 50, max: 55, mean: 52, prev_mean: 52, change: 0 } },
+	ram: { total_gib: 64, configured_gib: 40, measured_gib: null, headroom_gib: 24 },
+	vcpu: { host_threads: 16, vm_vcpus: 24, ratio: 1.5, cpu_p95: null },
+	storage: [{ name: "sr-zero", uuid: "u-0", size_gib: 0, used_gib: 0, used_pct: null, allocated_gib: null, forecast: { growth_per_day: null, days_to_full: null, note: "not enough history" } }],
+	watts: { meter: null, why: "no meter: iLO reports 0 W" } };
+const dn = buildDigest("daily", FROM, TO, nul), dnw = buildDigest("weekly", FROM, TO, nul);
+const nt = dn.sections.capacity.lines.join("\n"), ntw = dnw.sections.capacity.lines.join("\n");
+check("capacity nulls: a null in-use figure and a null CPU p95 say unknown, not 0", /in-use figure unknown/.test(nt) && !/\b0 GiB in use/.test(nt) && !/95th percentile 0 /.test(nt) && /95th percentile[^\n]*unknown|unknown[^\n]*95th/i.test(nt), nt);
+check("capacity nulls: a null used_pct is unknown, never '0 %'", /unknown/.test(nt) && !/ 0 % used/.test(nt) && !/\(0 %\)/.test(ntw), nt + ntw);
+check("capacity nulls: a null allocated figure is left out or unknown, never '0 GiB allocated'", !/\b0 GiB allocated/.test(ntw), ntw);
+check("capacity nulls: no NaN, undefined, null or Infinity anywhere", !/NaN|undefined|null|Infinity/.test(nt + ntw), nt + ntw);
+const nov = quiet() as any; nov.capacity.ram = { why: "host memory unreadable (XO or dom0 not answering)" }; nov.capacity.vcpu = { host_threads: null, vm_vcpus: null, ratio: null, cpu_p95: null, why: "VM list unreadable (XO not answering)" };
+const tv = buildDigest("daily", FROM, TO, nov).sections.capacity.lines.join("\n");
+check("XO unreadable: RAM and vCPU lines give the reason and no figures", /RAM: unavailable \(host memory unreadable/.test(tv) && /vCPU: unavailable \(VM list unreadable/.test(tv) && !/\b0\b[^\n]*threads/.test(tv), tv);
+const shr = quiet() as any; shr.capacity.storage[0].forecast = { growth_per_day: -1000, days_to_full: null, note: "shrinking or flat" };
+check("a shrinking or flat forecast is said in words, with no negative figure", /shrinking or flat/.test(buildDigest("daily", FROM, TO, shr).sections.capacity.lines.join("\n")) && !/-1000/.test(buildDigest("daily", FROM, TO, shr).sections.capacity.lines.join("\n")));
+const full0 = quiet() as any; full0.capacity.storage[0].forecast = { growth_per_day: GIB, days_to_full: 0 };
+const f0 = buildDigest("daily", FROM, TO, full0);
+check("days to full of 0 is 'already full', never 'about no days'", /already full/.test(f0.sections.capacity.lines.join("\n")) && !/no days/.test(f0.sections.capacity.lines.join("\n") + f0.spoken) && /storage already full/.test(f0.spoken), f0.spoken);
+
+// 8b. the spoken ladder shortens before it drops, and never drops the storage alarm or a backup failure
+const worst = full() as any;
+worst.waiting = { plans: Array.from({ length: 12 }, (_, i) => ({ id: `p-x${i}`, verb: "vm_start" })) };
+worst.heldPlans = [{ id: "p-h1", verb: "vm_start", held_until: iso(TO) }, { id: "p-h2", verb: "vm_start", held_until: iso(TO) }];
+worst.ledgerOpen = [{ duty: "backups" }, { duty: "guard" }]; worst.dutiesNotOk = ["logs", "health", "hardware", "guard"];
+worst.reports = [report({ id: "r-a", kind: "serious", status: "open", scope: "host", opened: FROM + MIN }), report({ id: "r-b", status: "open", opened: FROM + 2 * MIN })];
+worst.availability = { vms: [{ vm: "vm-alpha", up_pct: 90, outages: [{ class: "unplanned", minutes: 5 }, { class: "unplanned", minutes: 5 }] }] };
+worst.backups = { jobs: [{ name: "j1", ok: false }, { name: "j2", ok: false }] };
+worst.capacity.storage[1].forecast = { growth_per_day: GIB, days_to_full: 0.3 };
+const ws = buildDigest("since", FROM, TO, worst).spoken;
+check("worst case: under 40 words and the storage alarm and the backup failure are still said", words(ws) < 40 && /storage/.test(ws) && /backup/.test(ws), `${words(ws)}: ${ws}`);
+check("worst case: the short wording is used before any part is dropped (incidents and waiting survive)", /incident/.test(ws) && /waiting/.test(ws), ws);
+const unx = quiet() as any; unx.availability = { vms: [{ vm: "vm-alpha", up_pct: 99, outages: [{ class: "unexplained", minutes: 9 }] }] };
+check("an unexplained outage is spoken as unexplained, not unplanned", /one unexplained outage/.test(buildDigest("daily", FROM, TO, unx).spoken) && !/unplanned/.test(buildDigest("daily", FROM, TO, unx).spoken), buildDigest("daily", FROM, TO, unx).spoken);
+const part = full() as any; part.dutiesNotOk = { unreadable: "x" };
+check("waiting counts with a part unreadable say that part is unknown", /unknown/.test(buildDigest("daily", FROM, TO, part).spoken), buildDigest("daily", FROM, TO, part).spoken);
+
+// 8c. spelt-out numbers of any size are numbers (each line below has NO digits)
+for (const w of ["Eleven incidents opened overnight.", "Twenty approvals are waiting.", "Seventeen incidents opened.", "A hundred guests went down.", "Twenty-one backup jobs ran.", "Three dozen plans finished.", "Two hundred and fifty alerts fired.", "One hundred incidents opened.", "Thirty approvals are waiting."]) {
+	const r = checkSummary([w], facts);
+	check(`checkSummary drops a spelt-out number: ${w}`, r.kept.length === 0 && r.dropped.count === 1, JSON.stringify(r));
+}
+const twelve = deepFreeze(buildDigest("daily", FROM, TO, many)); // 12 approvals waiting
+check("checkSummary keeps a spelt-out number that IS in the facts (twelve, a dozen)", checkSummary(["Twelve approvals are waiting."], twelve).kept.length === 1 && checkSummary(["A dozen approvals are waiting."], twelve).kept.length === 1);
+check("checkSummary: 'one of them' is no count, 'one approval' is", checkSummary(["Two incidents, one of them serious."], facts).kept.length === 1 && checkSummary(["One incident was serious."], facts).kept.length === 1 && checkSummary(["One approval waits."], facts).kept.length === 1);
+
+// 8d. reuse: the checks are the reports module's own
+check("the shared text check and duty matchers come from reports-insight.ts", basicLineProblem("x".repeat(400), 200) === "too long (over 200 characters)" && dutyMatchers(new Set()).length > DUTIES_DISTINCT.length && checkSummary(["x".repeat(400)], facts).dropped.reasons[0] === basicLineProblem("x".repeat(400), 200));
+check("'log sweep' not in the facts is a duty the facts do not hold", checkSummary(["The log sweep raised an alarm."], buildDigest("daily", FROM, TO, quiet())).kept.length === 0);
+
+// 8e. claims about backups must match the facts
+const quietD = buildDigest("daily", FROM, TO, quiet());
+check("a backup line claiming failure is dropped when the facts say backups are fine", checkSummary(["A backup job failed overnight."], quietD).kept.length === 0 && checkSummary(["Backups failed."], quietD).kept.length === 0);
+check("a backup line claiming fine is dropped when the facts hold a failure, and kept when they do not", checkSummary(["Backups are fine."], facts).kept.length === 0 && checkSummary(["Backups are fine."], quietD).kept.length === 1 && checkSummary(["One backup job failed."], facts).kept.length === 1);
+
+// 8f. built that is not a finite time never throws
+let threw = false, nb: ReturnType<typeof buildDigest> | null = null;
+try { nb = buildDigest("daily", FROM, TO, quiet(), NaN); buildDigest("daily", NaN, NaN, quiet()); } catch { threw = true; }
+check("a non-finite built or window does not throw; built is then empty ('unknown')", !threw && nb?.built === "");
 
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

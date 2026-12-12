@@ -184,9 +184,9 @@ export function nextStep(report: Report, past: readonly Report[], facts: FactsLi
 // ------------------------------------------------------------------------------------------------ cause fact-check
 
 /** Duty names (duties.ts DUTIES) that are rarely ordinary words: naming one anywhere in a line counts as naming the duty. */
-const DUTIES_DISTINCT = ["backups", "patching", "sandboxes", "guard", "autopilot", "hardware", "firmware", "inventory"];
+export const DUTIES_DISTINCT = ["backups", "patching", "sandboxes", "guard", "autopilot", "hardware", "firmware", "inventory"];
 /** Duty names that are also ordinary words: only "<name> duty" or "duty <name>" counts ("the storage array" does not). */
-const DUTIES_ORDINARY = ["health", "storage", "logs", "self"];
+export const DUTIES_ORDINARY = ["health", "storage", "logs", "self"];
 /** The action sources of Facts.actions (each also a duty name). */
 const ACTION_SOURCES: ReadonlySet<string> = new Set(["autopilot", "guard", "hardware"]);
 export const UNSHOWABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
@@ -196,7 +196,31 @@ export const token = (name: string) => new RegExp(`(?<![\\p{L}\\p{N}_-])${esc(na
 const PLAN_ID_RE = /(?<![\p{L}\p{N}_-])p-[a-z0-9]{4,}(?![\p{L}\p{N}_-])/giu;
 const TIME_RE = /(?<![\d:])(\d{1,2}):(\d{2})(?::\d{2})?(?!\d)/g;
 /** A dropped line as kept in state: printable, at most CAUSE_LINE_MAX characters. */
-export const printable = (s: string) => s.slice(0, CAUSE_LINE_MAX * 2).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, CAUSE_LINE_MAX);
+const printable = (s: string) => s.slice(0, CAUSE_LINE_MAX * 2).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").slice(0, CAUSE_LINE_MAX);
+
+/**
+ * The text checks every model-written line must pass, shared by checkCause and the digest's checkSummary: a fixed reason
+ * (never the line's own text) or null. `max` is the longest accepted line.
+ */
+export function basicLineProblem(l: unknown, max: number): string | null {
+	if (!str(l)) return "not text";
+	if (!l.trim()) return "empty";
+	if (l.length > max) return `too long (over ${max} characters)`;
+	if (UNSHOWABLE.test(l)) return "holds a control or format character";
+	if (!/\p{L}/u.test(l)) return "has no letters";
+	return null;
+}
+/**
+ * Matchers for the duties a line must NOT name: every duty not in `present` (lower-case duty names the facts vouch for).
+ * Rarely-ordinary names match anywhere as a whole token; ordinary-word names (health, storage, logs, self) only as
+ * "<name> duty" or "duty <name>". A line naming any of them (some matcher tests true) names a duty the facts lack.
+ */
+export function dutyMatchers(present: ReadonlySet<string>): RegExp[] {
+	const distinct = DUTIES_DISTINCT.filter((d) => !present.has(d)).map(token);
+	const ordinary = [...DUTIES_DISTINCT, ...DUTIES_ORDINARY].filter((d) => !present.has(d))
+		.map((d) => new RegExp(`(?<![\\p{L}\\p{N}_-])(?:${d}\\s+duty|duty[\\s:=]+${d})(?![\\p{L}\\p{N}_-])`, "iu"));
+	return [...distinct, ...ordinary];
+}
 
 /**
  * Whether every HH:MM time a line names falls in the facts span widened by CAUSE_TIME_MARGIN_MS on both sides. Times are
@@ -246,19 +270,15 @@ export function checkCause(lines: readonly string[], report: Report, facts: Fact
 		const t = ms(a?.at);
 		if (a && ACTION_SOURCES.has(a.source) && Number.isFinite(t) && t >= sf && t <= st) dutiesHere.add(a.source);
 	}
-	const distinct = DUTIES_DISTINCT.filter((d) => !dutiesHere.has(d)).map(token);
-	const ordinary = [...DUTIES_DISTINCT, ...DUTIES_ORDINARY].filter((d) => !dutiesHere.has(d))
-		.map((d) => new RegExp(`(?<![\\p{L}\\p{N}_-])(?:${d}\\s+duty|duty[\\s:=]+${d})(?![\\p{L}\\p{N}_-])`, "iu"));
+	const dutyRes = dutyMatchers(dutiesHere);
 
 	const why = (l: unknown): string | null => {
-		if (!str(l)) return "not text";
-		if (!l.trim()) return "empty";
-		if (l.length > CAUSE_LINE_MAX) return `too long (over ${CAUSE_LINE_MAX} characters)`;
-		if (UNSHOWABLE.test(l)) return "holds a control or format character";
-		if (!/\p{L}/u.test(l)) return "has no letters";
+		const basic = basicLineProblem(l, CAUSE_LINE_MAX);
+		if (basic) return basic;
+		if (!str(l)) return "not text"; // (narrowing only: basicLineProblem has refused non-text)
 		if (outside.some((re) => re.test(l))) return "named a VM outside this incident";
 		for (const p of l.matchAll(PLAN_ID_RE)) if (!planIds.has(p[0].toLowerCase())) return "named a plan id not among this incident's plans";
-		if (distinct.some((re) => re.test(l)) || ordinary.some((re) => re.test(l))) return "named a duty with no alert in this incident";
+		if (dutyRes.some((re) => re.test(l))) return "named a duty with no alert in this incident";
 		const t = timeProblem(l, facts?.span);
 		if (t) return t;
 		if (kept.length >= CAUSE_LINES_MAX) return `more than ${CAUSE_LINES_MAX} cause lines`;
