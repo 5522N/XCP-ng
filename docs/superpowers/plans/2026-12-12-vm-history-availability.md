@@ -22,8 +22,10 @@
 - Fail-open: nothing in this plan may throw into the collector, the hardware tick or a route's neighbours; failures log at most once an hour.
 - Off switch `AVAILABILITY_OFF=1` (broker LaunchAgent env): routes answer `{error: "availability unavailable"}`, nothing recorded.
 - No new pushes; no Watch-feed alerts.
-- Detection does no XO read while `patch.lock` is held.
-- Values: heartbeat every 60 s; badge shown while open and 24 h after close; figures for 7 and 30 days; backfill gap ≥ two whole 5-minute buckets; Arc CSV times UTC ISO.
+- Detection does no XO read while `patch.lock` is held. (Superseded by the owner's decision of 2026-12-12 in the fix wave
+  after the final review: while `patch.lock` is held the collector reads the VM list only, power state and start time, and
+  detection runs on it; spec "Settled" item 1.)
+- Values: heartbeat every 60 s; badge shown while open and 24 h after close; figures for 7 and 30 days; backfill gap ≥ two whole 5-minute buckets; Arc CSV times UTC ISO. (Fix wave: in the raw tier a backfill gap is more than 3.5 min between 60 s samples; the two-bucket rule stays for the rollup tier; spec "Settled" item 6.)
 - British English in prose and comments; every touched file parsed with its real parser; broker self-test ends `SELFTEST PASS`.
 
 ## Review Focus
