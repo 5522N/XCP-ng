@@ -159,8 +159,11 @@ button.tag { background: transparent; cursor: pointer; font-family: var(--font-m
 /* ---- approvals (phase 5): plans waiting for the owner, above the transcript ----------------------- */
 .approvals { max-height: 45vh; overflow: auto; padding: var(--sp-3) var(--sp-5); display: grid; gap: var(--sp-3); border-bottom: var(--rule); }
 .plan { display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); border: var(--rule); border-left: 2px solid var(--warning); border-radius: var(--r-md); background: var(--surface); max-width: 78ch; }
-/* the card's label in ink: "needs you" is carried by the warning rule on the card's left edge (callout pattern) */
-.plan > .label { color: var(--ink); }
+/* the card's label ("| approval needed", "| delegated window open") is a status word: the warning text colour, with the
+   warning rule on the card's left edge (callout pattern). A running card's label stays in ink: in progress is shown by the
+   live dot and rule only (--live is never text). */
+.plan > .label { color: var(--warning-text); }
+.plan.running > .label { color: var(--ink); }
 .plan .summary { font-size: var(--title-sm-size); line-height: 1.35; }
 .plan dl { display: grid; gap: 0; margin: 0; }
 /* B2 (review of 2026-12-02): plan values are shown exactly as they will run: spaces and line breaks are kept, not
