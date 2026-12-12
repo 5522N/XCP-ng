@@ -26,8 +26,15 @@
 //     spec counts a one-shot alert as clear once its duty is ok. stillWrong is used only for a maintenance report's
 //     recovery decision, so that decision matches the window's own recovery check.
 //   - Pushes: a serious report pushes at open unless the broker already pushed the event; a standard report pushes once it
-//     is still open STANDARD_PUSH_DELAY_MS after opening with an alert not yet clear (a blip that cleared within 5 minutes
-//     never pushes: decision 6); a maintenance report never pushes. A close pushes only when the report's open reached the
+//     is still open STANDARD_PUSH_DELAY_MS after opening with an alert that shows no RECOVERY EVIDENCE (a "recovered" item
+//     of the same fingerprint in the report, or the ledger's fixed mark): a blip that recovered within 5 minutes never
+//     pushes (decision 6). A duty being ok is not evidence here: one-shot alerts (an autopilot run that failed, a log line)
+//     leave their duty ok, and today they reach the phone. A maintenance report never pushes.
+//   - Ledger repeats (repeat: true, which today are neither pushed nor triaged) never open a report; they join one only
+//     under the rules above, and never count as a new kind for triage or as a reason to push.
+//   - Items that never open a report (recoveries, repeats) join only a report opened no earlier than EPISODE_GAP_MS after
+//     their own `at`, so a stale one presented again cannot attach to an unrelated later report. (`at` is used for this
+//     refusal only, never for placement: refusing is the safe side.) A close pushes only when the report's open reached the
 //     phone (our push, or the broker's) AND it was serious or lasted LONG_CLOSE_MS; otherwise a Mac notice
 //     (notify-mac-close) (ruling D). 24 h open: needs-you, once, with one push (never for maintenance).
 //   - Memory is bounded: ITEMS_MAX items per report (more are counted in `dropped`, with a bounded list of their hashes
@@ -68,7 +75,8 @@ const BROKER_PUSHES: ReadonlySet<string> = new Set(["guard", "hardware"]);
 
 export type ReportKind = "serious" | "standard" | "maintenance";
 export type ReportStatus = "open" | "closed" | "needs-you";
-export type ReportItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string; scope?: string; fp?: string };
+/** repeat (an addition to the plan's interface): the ledger marked the alert a repeat (no triage, no push of its own). */
+export type ReportItem = { at: string; duty: string; level: "alert" | "recovered" | "info"; text: string; scope?: string; fp?: string; repeat?: true };
 /** A serious event. key identifies it for good (it carries the event's own time or id), so a re-presented event never opens
  *  a second report. pushedByBroker: the broker already pushed it (no second push at open). */
 export type SeriousEvent = { kind: "a1" | "a2" | "containment" | "plan-failed" | "host-silent" | "hw-critical" | "breaker"; key: string; at: number; scope: "host" | string[]; pushedByBroker: boolean };
@@ -161,10 +169,11 @@ export function seriousFromBroker(plans: PlanView[] | undefined, hardware: unkno
 // ---- The step ----
 
 /** A feed item cut to the stored shape (bounded fields). */
-function toItem(i: Pick<FeedItem, "at" | "duty" | "text"> & { level?: string; scope?: unknown; fp?: unknown }): ReportItem {
+function toItem(i: Pick<FeedItem, "at" | "duty" | "text"> & { level?: string; scope?: unknown; fp?: unknown; repeat?: unknown }): ReportItem {
 	const level = i.level === "recovered" || i.level === "info" ? i.level : "alert";
 	return { at: String(i.at).slice(0, 40), duty: String(i.duty).slice(0, DUTY_MAX), level, text: String(i.text).slice(0, TEXT_MAX),
-		...(typeof i.scope === "string" && i.scope !== "" ? { scope: i.scope.slice(0, SCOPE_MAX) } : {}), ...(typeof i.fp === "string" ? { fp: i.fp.slice(0, FP_MAX) } : {}) };
+		...(typeof i.scope === "string" && i.scope !== "" ? { scope: i.scope.slice(0, SCOPE_MAX) } : {}), ...(typeof i.fp === "string" ? { fp: i.fp.slice(0, FP_MAX) } : {}),
+		...((i as any).repeat === true ? { repeat: true as const } : {}) };
 }
 /** An item's identity (at, duty, level, text): the same feed item presented again is recognised by it. */
 const identity = (i: ReportItem) => `${i.at}\u0000${i.duty}\u0000${i.level}\u0000${i.text}`;
@@ -175,7 +184,7 @@ const overlaps = (a: "host" | string[], b: "host" | string[]) => a === "host" ||
 const itemInScope = (scope: "host" | string[], i: ReportItem) => scope === "host" || (!hostItem(i) && scope.includes(i.scope as string));
 /** What triage has seen of an alert: its fingerprint, else its duty. */
 const triageKey = (i: ReportItem) => (i.fp !== undefined ? `fp:${i.fp}` : `duty:${i.duty}`);
-const triageKeys = (r: Report) => [...new Set(r.items.filter((i) => i.level === "alert").map(triageKey))].slice(0, FPS_MAX);
+const triageKeys = (r: Report) => [...new Set(r.items.filter((i) => i.level === "alert" && !i.repeat).map(triageKey))].slice(0, FPS_MAX);
 
 /** One tick: place the new feed items and serious events, sync the maintenance windows, then decide closes, pushes and
  *  needs-you, and prune. Returns the new state and the actions for the wiring, in order. Items already held by any report
@@ -197,7 +206,7 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 		const id = identity(i);
 		if (r.items.length < ITEMS_MAX) { r.items.push(i); seen.add(id); }
 		else { r.dropped++; const h = hashOf(id); r.overflowKeys = [...(r.overflowKeys ?? []), h].slice(-OVERFLOW_KEYS_MAX); seen.add(h); }
-		if (i.level === "alert") { r.lastItem = now; if (!openedNow.has(r.id)) joinedNow.add(r.id); }
+		if (i.level === "alert") { r.lastItem = now; if (!openedNow.has(r.id) && !i.repeat) joinedNow.add(r.id); }
 	};
 	const open = (kind: ReportKind, scope: "host" | string[], extra: Partial<Report> = {}): Report => {
 		let k = 0; while (ids.has(`rep-${now.toString(36)}-${k}`)) k++;
@@ -214,26 +223,38 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 	const newest = (pred: (r: Report) => boolean) => { for (let k = reports.length - 1; k >= 0; k--) if (pred(reports[k])) return reports[k]; return undefined; };
 	const withinGap = (r: Report) => now - r.lastItem <= EPISODE_GAP_MS;
 
-	// 1. Maintenance windows with folded alerts (and no recovery check yet) each have a maintenance report.
+	// Serious events first collected from the broker, the feed and the windows' folded alerts (a host window can fold the
+	// autopilot's breaker alert, which incidents.ts neverFolds does not exclude): a serious item never goes into a
+	// maintenance report, and its event is opened in step 2 even when the feed no longer shows it.
 	const windows = Array.isArray(input.windows) ? input.windows : [];
+	const serious: { ev: SeriousEvent; item?: ReportItem }[] = [...(Array.isArray(input.serious) ? input.serious : []).map((ev) => ({ ev }))];
+	const items = (Array.isArray(input.items) ? input.items : []).filter((x) => x && typeof x === "object").map((x) => ({ raw: x, i: toItem(x as any) }));
+	const seriousItems = new Set<string>();
+	const noteSerious = (raw: FeedItem, i: ReportItem) => {
+		const ev = isSerious(raw);
+		if (!ev || seriousItems.has(identity(i))) return;
+		seriousItems.add(identity(i)); serious.push({ ev, item: i });
+	};
+	for (const { raw, i } of items) noteSerious(raw as FeedItem, i);
+	for (const w of windows) for (const f of (w && Array.isArray(w.folded) && w.recovered === null ? w.folded : [])) {
+		const raw = { ...(f as FoldedItem), level: "alert" as const }; noteSerious(raw as FeedItem, toItem(raw));
+	}
+
+	// 1. Maintenance windows with folded alerts (and no recovery check yet) each have a maintenance report.
 	const foldedIn = new Map<string, Report>(); // item identity -> its window's report
 	for (const w of windows) {
-		if (!w || !Array.isArray(w.folded) || !w.folded.length || w.recovered !== null) continue;
+		if (!w || !Array.isArray(w.folded) || w.recovered !== null) continue;
+		const own = w.folded.map((f) => toItem({ ...(f as FoldedItem), level: "alert" })).filter((i) => !seriousItems.has(identity(i)));
+		if (!own.length) continue;
 		const r = reports.find((x) => x.windowId === w.id) ?? open("maintenance", w.scope, { windowId: w.id });
-		for (const f of w.folded) {
-			const i = toItem({ ...(f as FoldedItem), level: "alert" });
+		for (const i of own) {
 			foldedIn.set(identity(i), r);
 			if (!isSeen(i) && live(r)) add(r, i);
 		}
 	}
 
-	// 2. Serious events: from the broker, then from the feed. Each opens its own report once (by key, closed ones too).
-	const serious: { ev: SeriousEvent; item?: ReportItem }[] = [...(Array.isArray(input.serious) ? input.serious : []).map((ev) => ({ ev }))];
-	const items = (Array.isArray(input.items) ? input.items : []).filter((x) => x && typeof x === "object").map((x) => ({ raw: x, i: toItem(x as any) }));
-	for (const { raw, i } of items) { const ev = isSerious(raw); if (ev) serious.push({ ev, item: i }); }
-	const seriousItems = new Set<string>();
+	// 2. Serious events: each opens its own report once (by key, closed ones too).
 	for (const { ev, item } of serious) {
-		if (item) seriousItems.add(identity(item));
 		if (!ev || typeof ev.key !== "string") continue;
 		const have = reports.find((r) => r.serious?.key === ev.key);
 		if (have) { if (item && !isSeen(item) && live(have)) add(have, item); continue; }
@@ -247,28 +268,35 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 	// 3. Lesser alerts and recoveries.
 	for (const { i } of items) {
 		if (i.level === "info" || seriousItems.has(identity(i)) || isSeen(i)) continue;
+		// Items that never open a report join only reports opened after them (less the gap): a stale one presented again
+		// finds nothing and is ignored, as on its first presentation.
+		const own = parseTime(i.at);
+		const fresh = (r: Report) => own !== undefined && own >= r.opened - EPISODE_GAP_MS;
 		if (i.level === "recovered") {
 			// Attach to the open report holding an alert of the same fingerprint, else the newest open one whose scope
 			// overlaps; never opens a report, and does not move lastItem (good news does not prolong the episode).
-			const r = (i.fp !== undefined ? newest((x) => live(x) && x.items.some((y) => y.level === "alert" && y.fp === i.fp)) : undefined)
-				?? newest((x) => live(x) && (x.scope === "host" || hostItem(i) || x.scope.includes(i.scope as string)));
+			const r = (i.fp !== undefined ? newest((x) => live(x) && fresh(x) && x.items.some((y) => y.level === "alert" && y.fp === i.fp)) : undefined)
+				?? newest((x) => live(x) && fresh(x) && (x.scope === "host" || hostItem(i) || x.scope.includes(i.scope as string)));
 			if (r) add(r, i);
 			continue;
 		}
 		const folded = foldedIn.get(identity(i));
 		if (folded && live(folded)) { add(folded, i); continue; }
-		const maint = newest((r) => r.kind === "maintenance" && live(r) && (() => {
+		// A ledger repeat (no triage, no push today) only joins: the same rules as below, never a new report.
+		const ok = (r: Report) => !i.repeat || fresh(r);
+		const maint = newest((r) => r.kind === "maintenance" && live(r) && ok(r) && (() => {
 			const w = windows.find((x) => x.id === r.windowId);
 			return !!w && w.to !== null && now >= w.to && now - w.to <= RECOVERY_WINDOW_MS && itemInScope(w.scope, i);
 		})());
 		if (maint) { add(maint, i); continue; }
-		const ser = newest((r) => r.kind === "serious" && live(r) && withinGap(r) && itemInScope(r.scope, i));
+		const ser = newest((r) => r.kind === "serious" && live(r) && ok(r) && withinGap(r) && itemInScope(r.scope, i));
 		if (ser) { add(ser, i); continue; }
-		const std = newest((r) => r.kind === "standard" && live(r) && withinGap(r));
+		const std = newest((r) => r.kind === "standard" && live(r) && ok(r) && withinGap(r));
 		if (std) {
 			std.scope = std.scope === "host" || hostItem(i) ? "host" : [...new Set([...std.scope, i.scope as string])];
 			add(std, i); continue;
 		}
+		if (i.repeat) continue;
 		const r = open("standard", hostItem(i) ? "host" : [i.scope as string]);
 		add(r, i);
 		r.triage = { runs: 1, fpsAtLast: [] }; act("triage", r.id);
@@ -278,6 +306,9 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 
 	// 4. Maintenance reports: decided at their window's recovery time.
 	const clear = (r: Report, i: ReportItem) => status[i.duty]?.ok === true || !stillWrong(i, input.ledger, undefined, { from: r.opened });
+	/** Recovery evidence for the 5-minute push gate: a recovered item of the same fingerprint, or the ledger's fixed mark
+	 *  after the report opened (stillWrong with no status reads only the ledger). Not the duty's ok (see the header). */
+	const recovered = (r: Report, i: ReportItem) => i.fp !== undefined && (r.items.some((y) => y.level === "recovered" && y.fp === i.fp) || !stillWrong(i, input.ledger, undefined, { from: r.opened }));
 	for (const r of reports) {
 		if (r.kind !== "maintenance" || !live(r)) continue;
 		const w = windows.find((x) => x.id === r.windowId);
@@ -309,7 +340,8 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 			else act("notify-mac-close", r.id);
 			continue;
 		}
-		if (r.status === "open" && r.kind === "standard" && r.pushed.open === undefined && now - r.opened >= STANDARD_PUSH_DELAY_MS && !allClear) { r.pushed.open = now; act("push-open", r.id); }
+		if (r.status === "open" && r.kind === "standard" && r.pushed.open === undefined && now - r.opened >= STANDARD_PUSH_DELAY_MS
+			&& r.items.some((i) => i.level === "alert" && !i.repeat && !recovered(r, i))) { r.pushed.open = now; act("push-open", r.id); }
 		if (r.status === "open" && now - r.opened >= NEEDS_YOU_MS) { r.status = "needs-you"; act("needs-you", r.id); r.pushed.stillOpen = now; act("push-still-open", r.id); }
 	}
 
@@ -334,7 +366,7 @@ const strings = (a: unknown) => Array.isArray(a) && a.every((s) => typeof s === 
 const scopeOk = (s: unknown) => s === "host" || strings(s);
 const stamps = (o: any, keys: string[]) => !!o && typeof o === "object" && Object.keys(o).every((k) => keys.includes(k) && Number.isFinite(o[k]));
 const itemOk = (i: any) => !!i && typeof i === "object" && typeof i.at === "string" && typeof i.duty === "string" && LEVELS.has(i.level) && typeof i.text === "string"
-	&& (i.scope === undefined || typeof i.scope === "string") && (i.fp === undefined || typeof i.fp === "string");
+	&& (i.scope === undefined || typeof i.scope === "string") && (i.fp === undefined || typeof i.fp === "string") && (i.repeat === undefined || i.repeat === true);
 const seriousOk = (e: any) => !!e && typeof e === "object" && SERIOUS_KINDS.has(e.kind) && typeof e.key === "string" && Number.isFinite(e.at) && scopeOk(e.scope) && typeof e.pushedByBroker === "boolean";
 function validReport(r: any): r is Report {
 	return !!r && typeof r === "object" && typeof r.id === "string" && /^[A-Za-z0-9:_-]{1,64}$/.test(r.id) && KINDS.has(r.kind) && STATUSES.has(r.status) && scopeOk(r.scope)

@@ -39,17 +39,20 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 
 // ---- storm: 50 alerts over 20 minutes from four duties on three scopes (VM scopes first) -> one standard report.
 {
-	const duties = ["logs", "inventory", "autopilot", "backups"], scopes = ["lab-a", "lab-b", "host"];
+	// the brief's duties, in their ordinary (lesser) wordings: none of these is serious
+	const duties = ["logs", "hardware", "guard", "autopilot"], scopes = ["lab-a", "lab-b", "host"];
+	const text = (d: string, k: number) => d === "hardware" ? `hardware alert fan:${k}: fan ${k} degraded` : d === "guard" ? `guard G2 lab-a: pause (probe ${k})`
+		: d === "autopilot" ? `autopilot restart lab-a: failed (storm ${k})` : `storm journal line ${k}`;
 	let s = emptyReports(); const acts: ReportAction[] = []; const pushAt: number[] = [];
 	const status = bad(...duties);
 	for (let k = 0; k < 50; k++) {
 		const t = T0 + Math.round(k * (20 * MIN) / 49);
-		const r = step(s, { items: [item(t, duties[k % 4], `storm alert ${k}`, scopes[k % 3])], status }, t);
+		const r = step(s, { items: [item(t, duties[k % 4], text(duties[k % 4], k), scopes[k % 3])], status }, t);
 		s = r.state; acts.push(...r.actions);
 		if (kinds(r.actions, "push-open").length) pushAt.push(t);
 	}
 	const rep = s.reports[0];
-	check("storm: exactly one standard report", s.reports.length === 1 && rep.kind === "standard", JSON.stringify(s.reports.map((r) => [r.kind, r.scope])));
+	check("storm: exactly one standard report (ordinary hardware, guard, logs, autopilot alerts are lesser)", s.reports.length === 1 && rep.kind === "standard", JSON.stringify(s.reports.map((r) => [r.kind, r.scope])));
 	check("storm: all 50 items kept (cap not hit), none dropped", rep.items.length === 50 && rep.dropped === 0);
 	check("storm: one opened and one log-open", kinds(acts, "opened").length === 1 && kinds(acts, "log-open").length === 1);
 	check("storm: the report's scope widened to host (a host item joined)", rep.scope === "host", JSON.stringify(rep.scope));
@@ -152,9 +155,10 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	// a blip: the duty is ok again 2 min after the alert -> no push at all, a Mac-only close
 	let b = emptyReports(); const bacts: ReportAction[] = [];
 	for (let t = T0; t <= T0 + 12 * MIN; t += MIN) {
-		const r = step(b, { items: t === T0 ? [item(t, "logs", "blip")] : [], status: t < T0 + 2 * MIN ? bad("logs") : good("logs") }, t); b = r.state; bacts.push(...r.actions);
+		const its = t === T0 ? [item(t, "inventory", "lab-a needs a reboot", "lab-a", "alert", "fpBlip")] : t === T0 + 2 * MIN ? [item(t, "inventory", "inventory: resolved: lab-a needs a reboot", "lab-a", "recovered", "fpBlip")] : [];
+		const r = step(b, { items: its, status: t < T0 + 2 * MIN ? bad("inventory") : good("inventory") }, t); b = r.state; bacts.push(...r.actions);
 	}
-	check("close: a standard report whose alerts cleared within 5 min emits no push-open and no push-close", b.reports[0].status === "closed"
+	check("close: a standard report whose alert recovered within 5 min emits no push-open and no push-close", b.reports[0].status === "closed"
 		&& !kinds(bacts, "push-open").length && !kinds(bacts, "push-close").length && b.reports[0].pushed.open === undefined);
 	check("close: ... and its close is a Mac notification (notify-mac-close)", kinds(bacts, "notify-mac-close").length === 1);
 	// pushed open but lasted under 15 min -> Mac-only close (ruling D)
@@ -164,6 +168,13 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	}
 	check("close: a standard report that pushed open but lasted under 15 min closes Mac-only", c.reports[0].status === "closed" && kinds(cacts, "push-open").length === 1
 		&& !kinds(cacts, "push-close").length && kinds(cacts, "notify-mac-close").length === 1, JSON.stringify(cacts));
+	// a one-shot alert whose duty stays ok (an autopilot run that failed) still reaches the phone after 5 min, as today
+	let o = emptyReports(); const oacts: ReportAction[] = [];
+	for (let t = T0; t <= T0 + 12 * MIN; t += MIN) {
+		const r = step(o, { items: t === T0 ? [item(t, "autopilot", "autopilot restart lab-a: failed (no answer)", "lab-a", "alert", "fpAP")] : [], status: good("autopilot") }, t); o = r.state; oacts.push(...r.actions);
+	}
+	check("close: a one-shot alert with its duty ok from the start pushes open at 5 min (no recovery evidence)", kinds(oacts, "push-open").length === 1 && o.reports[0].pushed.open === T0 + 5 * MIN, JSON.stringify(oacts));
+	check("close: ... and closes after 10 clear minutes (duty ok), Mac-only (under 15 min)", o.reports[0].status === "closed" && kinds(oacts, "notify-mac-close").length === 1);
 	// no close while the duty is still not ok, nor with unknown status
 	const n = step(step(emptyReports(), { items: [item(T0, "logs", "x")], status: bad("logs") }, T0).state, { status: {} }, T0 + 30 * MIN);
 	check("close: an alert whose duty status is unknown keeps the report open", n.state.reports[0].status !== "closed");
@@ -204,6 +215,47 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	check("recovered and info items never open a report", lone.state.reports.length === 0 && lone.actions.length === 0);
 }
 
+// ---- ledger repeats: never open a report; join an open one without a joined action or a triage key
+{
+	const rp = (t: number, text: string, scope?: string) => deepFreeze({ ...item(t, "logs", text, scope, "alert", "fpRep"), repeat: true }) as FeedItem;
+	const none = step(emptyReports(), { items: [rp(T0, "old trouble again")], status: bad("logs") }, T0);
+	check("repeat: a ledger repeat alone opens no report and emits nothing", none.state.reports.length === 0 && none.actions.length === 0);
+	let s = step(emptyReports(), { items: [item(T0, "logs", "new trouble", undefined, "alert", "fpNew")], status: bad("logs") }, T0).state;
+	const j = step(s, { items: [rp(T0 + MIN, "old trouble again")], status: bad("logs") }, T0 + MIN);
+	check("repeat: a repeat joins an open report, with no joined action", j.state.reports.length === 1 && j.state.reports[0].items.length === 2 && j.state.reports[0].items[1].repeat === true && !kinds(j.actions, "joined").length);
+	const c = step(j.state, { status: good("logs") }, T0 + 12 * MIN);
+	check("repeat: a repeat is not a new kind for the triage at close", c.state.reports[0].status === "closed" && !kinds(c.actions, "triage").length);
+	// a report holding only a repeat besides a recovered alert does not push for the repeat
+	let p = step(emptyReports(), { items: [item(T0, "logs", "x", undefined, "alert", "fpP")], status: bad("logs") }, T0).state;
+	p = step(p, { items: [item(T0 + MIN, "logs", "x resolved", undefined, "recovered", "fpP"), rp(T0 + MIN, "again")], status: bad("logs") }, T0 + MIN).state;
+	const pp = step(p, { status: bad("logs") }, T0 + 6 * MIN);
+	check("repeat: a repeat is no reason to push", !kinds(pp.actions, "push-open").length);
+}
+
+// ---- stale recovered items presented again never attach to a later, unrelated report
+{
+	const lone = item(T0, "inventory", "inventory: resolved: lab-a disk", "lab-a", "recovered", "fpOld");
+	let s = step(emptyReports(), { items: [lone], status: good("inventory") }, T0).state;
+	// the new alert first, so the report exists when the stale item comes round again in the same step
+	s = step(s, { items: [item(T0 + 3 * 3600_000, "logs", "fresh trouble on lab-a", "lab-a"), lone], status: bad("logs") }, T0 + 3 * 3600_000).state;
+	check("stale recovered: a recovered item hours older than a new report does not attach to it", s.reports.length === 1 && s.reports[0].items.length === 1, JSON.stringify(s.reports[0].items.map((i) => i.text)));
+}
+
+// ---- a serious item folded by a maintenance window opens its serious report holding it; the window report never holds it
+{
+	const brk = { at: iso(T0 + MIN), duty: "autopilot", text: "autopilot stopped trying restart:lab-a after 2 failures: needs the owner", fp: "fpBrk" };
+	const other = { at: iso(T0 + MIN), duty: "inventory", text: "lab-a does not answer", scope: "lab-a", fp: "fpO" };
+	const w: Window = deepFreeze({ id: "lock:host-test", from: T0, to: null, scope: "host", why: "bios", folded: [brk, other], recovered: null });
+	const r = step(emptyReports(), { windows: [w], status: bad("autopilot", "inventory") }, T0 + 2 * MIN);
+	const m = r.state.reports.find((x) => x.kind === "maintenance"), sr = r.state.reports.find((x) => x.kind === "serious");
+	check("folded serious: the breaker opens a serious report holding its item; the maintenance report holds only the other",
+		!!m && !!sr && sr.items.length === 1 && sr.items[0].duty === "autopilot" && m.items.length === 1 && m.items[0].duty === "inventory", JSON.stringify(r.state.reports.map((x) => [x.kind, x.items.length])));
+	const only = step(emptyReports(), { windows: [deepFreeze({ ...w, folded: [brk] })], status: bad("autopilot") }, T0 + 2 * MIN);
+	check("folded serious: a window that folded only a serious item makes no maintenance report", only.state.reports.length === 1 && only.state.reports[0].kind === "serious");
+	const again = step(r.state, { items: [deepFreeze({ ...brk, level: "alert" }) as FeedItem], windows: [w], status: bad("autopilot", "inventory") }, T0 + 3 * MIN);
+	check("folded serious: the same item from the feed later opens nothing more", again.state.reports.length === 2 && !kinds(again.actions, "opened").length);
+}
+
 // ---- maintenance
 {
 	const win = (to: number | null, folded: any[], recovered: number | null = null): Window => deepFreeze({ id: "plan:p-mainttest01", from: T0, to, scope: ["lab-a"], why: "vm_patch", folded, recovered });
@@ -238,13 +290,21 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	check("maintenance: a window already recovered opens no report", old.state.reports.length === 0);
 }
 
-// ---- needs-you
+// ---- needs-you (the brief's case): one alert, its duty not ok for 24 h, nothing new
+{
+	let s = step(emptyReports(), { items: [item(T0, "logs", "stuck")], status: bad("logs") }, T0).state;
+	const acts: ReportAction[] = [];
+	for (const t of [T0 + 23 * 3600_000, T0 + 24 * 3600_000, T0 + 25 * 3600_000, T0 + 30 * 3600_000]) { const r = step(s, { status: bad("logs") }, t); s = r.state; acts.push(...r.actions); }
+	check("needs-you: a duty not ok for 24 h (nothing new) -> needs-you once and push-still-open once", kinds(acts, "needs-you").length === 1 && kinds(acts, "push-still-open").length === 1
+		&& s.reports[0].status === "needs-you" && s.reports[0].pushed.stillOpen === T0 + 24 * 3600_000);
+}
+// ---- needs-you (recurring): the alert keeps coming back for 30 h, one episode
 {
 	let s = step(emptyReports(), { items: [item(T0, "logs", "stuck")], status: bad("logs") }, T0).state;
 	const acts: ReportAction[] = [];
 	// the alert keeps coming back every 10 minutes (one episode); the duty never reports ok
 	for (let t = T0 + 10 * MIN; t <= T0 + 30 * 3600_000; t += 10 * MIN) { const r = step(s, { items: [item(t, "logs", `stuck again ${t}`)], status: bad("logs") }, t); s = r.state; acts.push(...r.actions); }
-	check("needs-you: a duty not ok for 24 h -> needs-you once and push-still-open once", kinds(acts, "needs-you").length === 1 && kinds(acts, "push-still-open").length === 1
+	check("needs-you (recurring): needs-you once and push-still-open once", kinds(acts, "needs-you").length === 1 && kinds(acts, "push-still-open").length === 1
 		&& s.reports[0].status === "needs-you" && s.reports[0].pushed.stillOpen === T0 + 24 * 3600_000);
 	const j = step(s, { items: [item(T0 + 30 * 3600_000 + MIN, "logs", "more")], status: bad("logs") }, T0 + 30 * 3600_000 + MIN);
 	check("needs-you: still open: a new alert within the gap joins it", j.state.reports.length === 1 && j.state.reports[0].dropped + j.state.reports[0].items.length === s.reports[0].dropped + s.reports[0].items.length + 1);
