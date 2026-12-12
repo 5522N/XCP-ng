@@ -485,7 +485,9 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 {
 	const r = step(emptyReports(), { serious: [deepFreeze({ kind: "plan-failed", key: "plan-failed:p-a", at: T0, scope: ["lab-a"], pushedByBroker: false }), deepFreeze({ kind: "plan-failed", key: "plan-failed:p-b", at: T0, scope: ["lab-b"], pushedByBroker: false })] as SeriousEvent[] }, T0);
 	const ids = r.state.reports.map((x) => x.id);
-	check("ids: two reports opened in one step get distinct ids of the form rep-<base36>-<n>", ids.length === 2 && ids[0] !== ids[1] && ids.every((i) => /^rep-[a-z0-9]{1,12}-[0-9]{1,4}$/.test(i)), ids.join());
+	// Ruling Q: ONE id everywhere: the engine's id is the broker LOG route's id (^r-[a-z0-9]{6,24}$), shown as is by LOG.md,
+	// the console, MCP and the CLI.
+	check("ids: two reports opened in one step get distinct ids the broker's LOG route accepts (r-<base36 time><n>)", ids.length === 2 && ids[0] !== ids[1] && ids.every((i) => /^r-[a-z0-9]{6,24}$/.test(i)), ids.join());
 }
 
 // ---- the engine's copy of duties.ts PUSHES_ITSELF agrees with it (pushedByBroker for feed-item serious events)

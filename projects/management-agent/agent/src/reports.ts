@@ -218,8 +218,12 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 		if (i.level === "alert") { r.lastItem = now; if (!openedNow.has(r.id) && !i.repeat) joinedNow.add(r.id); }
 	};
 	const open = (kind: ReportKind, scope: "host" | string[], extra: Partial<Report> = {}): Report => {
-		let k = 0; while (ids.has(`rep-${now.toString(36)}-${k}`)) k++;
-		const r: Report = { id: `rep-${now.toString(36)}-${k}`, kind, status: "open", scope: scope === "host" ? "host" : [...scope], opened: now, lastItem: now, closed: null,
+		// Ruling Q (one id everywhere): "r-" + the step time in base36 + a counter, which is the broker LOG route's own id shape
+		// (^r-[a-z0-9]{6,24}$), so LOG.md, the console, MCP and the CLI all show the same id. The loop keeps ids unique even
+		// where two (time, counter) pairs would spell the same text. (Clamped to a positive time: a negative one has a "-".)
+		const t36 = Math.max(0, Math.floor(now)).toString(36).padStart(6, "0").slice(-16);
+		let k = 0; while (ids.has(`r-${t36}${k.toString(36)}`)) k++;
+		const r: Report = { id: `r-${t36}${k.toString(36)}`, kind, status: "open", scope: scope === "host" ? "host" : [...scope], opened: now, lastItem: now, closed: null,
 			items: [], dropped: 0, links: [], pushed: {}, logged: {}, triage: { runs: 0, fpsAtLast: [] }, ...extra };
 		ids.add(r.id); reports.push(r); openedNow.add(r.id);
 		act("opened", r.id); r.logged.open = now; act("log-open", r.id);

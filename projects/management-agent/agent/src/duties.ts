@@ -82,7 +82,8 @@ type Deps = { /** Wave 1.6: the agent's scheduler; the self duty reads its speed
 	/** inventory duty (phase 9): findings as alerts (true, AGENT_INVENTORY_ALERTS=1) or Watch-feed info only (observe mode,
 	 *  false, the default). Optional so older callers and tests keep observe mode. */ inventoryAlerts?: boolean;
 	/** when the agent process started (default: when this module was loaded); tests set it (REVIEW-3) */ startedAt?: number;
-	/** the clock the hardware duty judges a stalled monitor by (default Date.now); tests set it */ now?: () => number };
+	/** the clock the hardware duty judges a stalled monitor by (default Date.now); tests set it */ now?: () => number;
+	/** Roadmap 2.3: true while incident reports are "on" and their loop is alive (alerts then reach the Mac only) */ reportsOn?: () => boolean };
 /** When this module was loaded, i.e. when the agent process started. */
 const AGENT_STARTED = Date.now();
 /** quiet: the duty's info, recoveries and repeats go to the Watch feed only; its new alerts are still notified, and so pushed
@@ -718,13 +719,17 @@ export const PUSHES_ITSELF: ReadonlySet<string> = new Set(["guard", "hardware"])
  *  A quiet duty (its events used to stay in the Watch feed) is notified for the pushed alerts only, so its info, recoveries and
  *  repeats stay off the Mac as before. Each feed item gives at most one notification, so one event is never pushed twice (its
  *  triage diagnosis, later, is a second and distinct push). Exported for the tests. */
-export function dutyNotices(duty: string, quiet: boolean | undefined, items: readonly LedgerFeedItem[]): { level: FeedItem["level"]; text: string }[] {
+// Roadmap 2.3 (incident reports): opts.reportsOn = AGENT_REPORTS is "on" AND the report loop is alive (reports-wire.ts
+// reportsLive): the alert's report pushes instead ("Alerts inside an open report: no push"), so every alert is notified
+// as info (the Mac only). The decision of WHICH items are notified is unchanged, and guard and hardware stay the broker's.
+// The self-check is exempt (spec anti-goal: a report must never suppress the self-check's pushes): its alerts push as before.
+export function dutyNotices(duty: string, quiet: boolean | undefined, items: readonly LedgerFeedItem[], opts: { reportsOn?: boolean } = {}): { level: FeedItem["level"]; text: string }[] {
 	if (PUSHES_ITSELF.has(duty)) return [];
 	const out: { level: FeedItem["level"]; text: string }[] = [];
 	for (const it of items) {
 		const pushAlert = it.level === "alert" && it.repeat !== true;
 		if (quiet && !pushAlert) continue;
-		out.push({ level: it.level === "alert" && !pushAlert ? "info" : it.level, text: it.text });
+		out.push({ level: it.level === "alert" && (!pushAlert || (opts.reportsOn === true && duty !== "self")) ? "info" : it.level, text: it.text });
 	}
 	return out;
 }
@@ -798,7 +803,7 @@ export function createDuties(deps: Deps, log: (m: string) => void) {
 				// Fix I1: notified AFTER the ledger step (it decides repeat), from the committed items; H10 (E002): each titled
 				// with its own level. Limit: an agent that stops between the commit and these posts loses this run's
 				// notifications (the events are in the Watch feed and triage still takes them); before, it could notify twice.
-				for (const n of dutyNotices(task.input.duty, duty.quiet, written)) await notify(task.input.duty, n);
+				for (const n of dutyNotices(task.input.duty, duty.quiet, written, { reportsOn: deps.reportsOn?.() === true })) await notify(task.input.duty, n);
 			},
 		},
 		abort: (_task, runtime, context) => runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context),
