@@ -235,7 +235,7 @@ function buildSkeleton(body) {
 		h("div", { class: "section-label", id: "fleet-label", text: "fleet" }),
 		h("div", { class: "strip", id: "fleet-strip", role: "group", "aria-label": "Compliance: click a counter to filter" }),
 		h("div", { class: "fleet-tools" },
-			h("div", { class: "search-wrap" }, search, h("span", { class: "kbd", "aria-hidden": "true", text: "/" })),
+			h("div", { class: "search-wrap" }, search, h("span", { class: "kbd", "aria-hidden": "true", text: "[/]" })),
 			seg("Power state", POWER, "power"), seg("Operating system", OSK, "os"), seg("Role", ROLE, "role"),
 			select("Patch policy", POLICY, "policy"), select("Group by", GROUP, "group"),
 			h("button", { type: "button", class: "btn ghost reset", id: "fleet-reset", text: "reset", title: "Clear the search and every filter", onclick: resetView })),

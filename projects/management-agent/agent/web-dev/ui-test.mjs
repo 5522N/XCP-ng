@@ -205,8 +205,11 @@ check("W0.3: a digest from approve-options other than the card's stops before To
 await ev(`window.__mock.digestDrift(false)`); await wait(6500); // the card is redrawn from the list
 check("W0.3: after the refusal the card is redrawn and can be approved again", (await ev(`[...document.querySelectorAll("#approvals .plan button")].some((b) => /approve/.test(b.textContent) && !b.disabled)`)) === true);
 // Moved features: approvals (fake Touch ID in the mock-up), emergency stop, send and the streamed reply, theme, density.
-await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(1500);
-check("approve with Touch ID runs the ceremony and reports", /Approved/.test(await ev(`document.querySelector("#approvals .plan .outcome")?.textContent ?? ""`)));
+await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`);
+// Polled, not sampled once: the refresh that follows an approval rebuilds the card (and drops its outcome line), so a single
+// read at a fixed 1.5 s raced that refresh (seen failing three runs in a row on 2026.12.12 with the ceremony itself at ~1 s).
+{ let outcome = "", t = 0; for (; t < 4000 && !/Approved/.test(outcome); t += 100) { await wait(100); outcome = await ev(`[...document.querySelectorAll("#approvals .plan .outcome")].map((o) => o.textContent).join(" | ")`); }
+check("approve with Touch ID runs the ceremony and reports", /Approved/.test(outcome), `${outcome} (after ${t} ms)`); }
 // Task 9: running host plans. The fixture has 10 recent decisions, all newer than the executing host_maintenance plan.
 await wait(800); // the card was just rebuilt by the refresh after the approval; its job lines load a moment later
 const runCard = (id) => `document.querySelector('#approvals article.plan.running[data-plan="${id}"]')`;

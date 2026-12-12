@@ -48,7 +48,7 @@ export async function renderHost() {
 			stat("memory used", `${host.memory_gib.used} GiB`, `of ${host.memory_gib.total} GiB`),
 			stat("disk physically used", `${sr.physical_used_pct} %`, `${sr.physical_used_gib} of ${sr.size_gib} GiB · ${sr.allocated_gib} GiB allocated`),
 			stat("health checks", `${checks.filter((c) => c.result === "PASS").length}/${checks.filter((c) => c.result !== "INFO").length}`, `checked ${fmtDate(health.checked_at)}`, true),
-			stat("next patch day", fmtDate(patch.next_run_day).slice(0, 10), patch.overdue ? "overdue" : `last done ${patch.last_month_done ?? "never"}`)),
+			stat("next patch day", fmtDate(patch.next_run_day).slice(0, 10), patch.overdue ? "overdue" : `last done ${patch.last_month_done ? String(patch.last_month_done).replace(/^(\d{4})-(\d\d)$/, "$1.$2") : "never"}`)),
 		hw && typeof hw === "object" && !hw.error ? renderHardware(hw) : null,
 		fw && typeof fw === "object" && !fw.error ? renderFirmware(fw) : null,
 		renderArcGaps(),

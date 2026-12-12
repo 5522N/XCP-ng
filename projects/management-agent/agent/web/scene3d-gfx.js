@@ -106,7 +106,10 @@ export function createScene(THREE, mount, hooks) {
 			const a = r >= 1 ? 0 : r <= 0.45 ? 1 - (0.1 * r) / 0.45 : 0.9 * (1 - (r - 0.45) / 0.55);
 			px.set([255, 255, 255, Math.round(a * 255)], (y * N + x) * 4);
 		}
-		const t = new THREE.DataTexture(px, N, N); t.colorSpace = THREE.SRGBColorSpace; t.needsUpdate = true; return t;
+		// DataTexture defaults to nearest filtering without mipmaps; the canvas texture it replaces was linear with mipmaps,
+		// which is what keeps the dots soft when they are drawn small.
+		const t = new THREE.DataTexture(px, N, N); t.colorSpace = THREE.SRGBColorSpace;
+		t.magFilter = THREE.LinearFilter; t.minFilter = THREE.LinearMipmapLinearFilter; t.generateMipmaps = true; t.needsUpdate = true; return t;
 	})();
 
 	// ---- helpers ----------------------------------------------------------------------------------------------------

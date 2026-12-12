@@ -29,7 +29,7 @@ export function setFocusMode(on) {
 	layout.focus = on; savePref("vmh-focus", on);
 	document.body.classList.toggle("focus-panel", on);
 	const b = $("#focus-toggle");
-	if (b) { b.setAttribute("aria-pressed", on ? "true" : "false"); b.firstChild.textContent = on ? "chat " : "focus "; b.title = on ? "Bring the chat back beside the panel (Z)" : "Let the panel take over the chat area (Z)"; }
+	if (b) { b.setAttribute("aria-pressed", on ? "true" : "false"); b.lastChild.textContent = on ? " chat" : " focus"; /* the label is the text after the "[Z]" hint */ b.title = on ? "Bring the chat back beside the panel (Z)" : "Let the panel take over the chat area (Z)"; }
 }
 export const toggleFocusMode = () => setFocusMode(!layout.focus);
 
@@ -58,7 +58,7 @@ export function initLayout() {
 		if (to !== undefined) { ev.preventDefault(); setWidth(to); }
 	});
 	const tabs = $(".panel .tabs");
-	tabs.append(h("div", { class: "grow" }), h("span", { class: "panel-notice", id: "panel-notice", role: "status" }), h("button", { type: "button", class: "nav-item focus-btn", id: "focus-toggle", "aria-pressed": "false", onclick: toggleFocusMode }, "focus ", h("span", { class: "kbd", text: "[Z]" })));
+	tabs.append(h("div", { class: "grow" }), h("span", { class: "panel-notice", id: "panel-notice", role: "status" }), h("button", { type: "button", class: "nav-item focus-btn", id: "focus-toggle", "aria-pressed": "false", onclick: toggleFocusMode }, h("span", { class: "kbd", text: "[Z]" }), " focus"));
 	window.addEventListener("resize", applyWidth);
 	applyWidth(); setFocusMode(layout.focus);
 }

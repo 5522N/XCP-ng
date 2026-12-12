@@ -42,7 +42,7 @@ async function refresh() {
 	for (const c of p.credentials) {
 		const row = document.createElement("div"); row.className = "meta-row";
 		const dt = document.createElement("dt"); dt.textContent = c.label;
-		const dd = document.createElement("dd"); dd.textContent = `${c.fingerprint} · ${c.alg} · ${c.created.slice(0, 16).replace("T", " ")} · ${c.id}`;
+		const dd = document.createElement("dd"); dd.textContent = `${c.fingerprint} · ${c.alg} · ${c.created.slice(0, 16).replace("T", " ").replace(/^(\d{4})-(\d\d)-(\d\d)/, "$1.$2.$3")} · ${c.id}`;
 		row.append(dt, dd); dl.append(row);
 	}
 	$("#list").replaceChildren(dl);
