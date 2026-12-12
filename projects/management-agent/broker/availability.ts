@@ -201,8 +201,21 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 	};
 	/** The cause of an outage. Never throws: a damaged cause-log row (bad JSON) or a fault in attribute() gives an
 	 *  "unknown" unexplained cause (logged hourly), so one bad row cannot freeze detection for every VM. */
-	const causeOf = (d: DatabaseSync, uuid: string, from: number, to: number): Cause => {
-		try { return attribute(uuid, from, to, attributionLog(d, from, to)); }
+	const causeOf = (d: DatabaseSync, uuid: string, from: number, to: number, hostOnlyAfter?: number): Cause => {
+		try {
+			let l = attributionLog(d, from, to);
+			// Fix round 2 (ruling): when re-attributing after the close, rows logged after the closing tick may add ONLY a host
+			// start-time change (XO's host start time is read every 5 minutes); everything else in them is replaced by the
+			// snapshot in force at the close, so a plan, lock, patch run, guard or A1/A2 that began after the VM was back never wins.
+			if (hostOnlyAfter !== undefined) {
+				let atClose: CauseChange["snap"] | null = null;
+				l = l.map((c) => {
+					if (c.at <= hostOnlyAfter) { atClose = c.snap; return c; }
+					return atClose ? { at: c.at, snap: { ...atClose, hostStart: c.snap.hostStart } } : { at: c.at, snap: { plans: [], lock: null, patch: false, contained: [], a1: null, a2: null, hostStart: c.snap.hostStart } };
+				});
+			}
+			return attribute(uuid, from, to, l);
+		}
 		catch (e) { note("cause", e); return { cls: "unexplained", kind: "none", ref: "", text: "cause unknown (cause log unreadable)" }; }
 	};
 
@@ -383,9 +396,10 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 					// Ruling 1: live outages closed within the last REATTRIBUTE_MS (before this tick) and not re-classed by the owner are
 					// attributed again over [start, this tick], so a cause logged on the closing tick or by the next 5-minute host start
 					// check still counts. Each row in its own savepoint (a fault leaves that row's cause as it was).
-					for (const r of d.prepare("SELECT id, uuid, start_at, cause FROM av_outages WHERE source = 'live' AND mark_cls IS NULL AND end_at IS NOT NULL AND closed_at IS NOT NULL AND closed_at >= ? AND closed_at < ?").all(at - REATTRIBUTE_MS, at) as { id: number; uuid: string; start_at: number; cause: string }[]) {
+					// Fix round 2: only a host start-time change may count after the closing tick (causeOf's hostOnlyAfter).
+					for (const r of d.prepare("SELECT id, uuid, start_at, cause, closed_at FROM av_outages WHERE source = 'live' AND mark_cls IS NULL AND end_at IS NOT NULL AND closed_at IS NOT NULL AND closed_at >= ? AND closed_at < ?").all(at - REATTRIBUTE_MS, at) as { id: number; uuid: string; start_at: number; cause: string; closed_at: number }[]) {
 						perVm("reattribute", () => {
-							const c = JSON.stringify(causeOf(d, r.uuid, Number(r.start_at), at));
+							const c = JSON.stringify(causeOf(d, r.uuid, Number(r.start_at), at, Number(r.closed_at)));
 							if (c !== r.cause) reCause.run(c, Number(r.id));
 						});
 					}

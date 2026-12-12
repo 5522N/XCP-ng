@@ -638,6 +638,34 @@ export async function availabilityWireSelftest(check: (name: string, ok: boolean
 			const snapOld = W.buildSnapshot({ plans: [{ id: "p-old", verb: "vm_reboot", status: "done", decision: { via: "passkey" }, resolved: { vm: "lab-a" }, job: { finished: new Date(T0 - 121e3).toISOString() } }],
 				lock: null, patch: false, list: [row(A, "lab-a", "Running", 1)], hw: { a1: null, a2: null }, hostStart: null, at: T0 });
 			check("avail fix1: a plan finished more than 120 s ago is not in the snapshot", snapOld.plans.length === 0, j(snapOld));
+			// Fix round 2: after the closing tick only a host start-time change may count. (e) the new host start time logged 4 min
+			// after the close -> host restarted; (f) a vm_exec plan on the same VM starting 8 min after it came back -> no change.
+			const late = async (kind: "e" | "f") => {
+				clock = T0;
+				let down = false, hostStart: number | null = T0 - 10 * D;
+				const plans: any[] = [];
+				let list = [row(A, "lab-a", "Running", T0 - D)];
+				const r = rig(join(dir, `r2-${kind}.db`), { xo: () => { if (down) throw new Error("XO down"); return list; }, plans: () => plans, hostStart: () => hostStart });
+				await r.col.run(); clock += M; await r.col.run();
+				if (kind === "e") { down = true; for (let i = 0; i < 4; i++) { clock += M; await r.col.run(); } down = false; }
+				list = [row(A, "lab-a", "Running", kind === "e" ? T0 + 4 * M : T0 + 90e3)];
+				clock += M; await r.col.run();                       // the closing tick
+				const closeAt = clock;
+				for (let i = 1; i <= 9; i++) {
+					clock = closeAt + i * M;
+					if (kind === "e" && i === 4) hostStart = T0 + 2 * M;
+					if (kind === "f" && i === 8) plans.push({ id: "p-later0001", verb: "vm_exec", status: "executing", decision: { via: "passkey" }, resolved: { vm: "lab-a", uuid: A } });
+					await r.col.run();
+				}
+				const o = r.av.outages({ from: 0, to: clock + D });
+				r.av.close();
+				return o;
+			};
+			const oe = await late("e"), of = await late("f");
+			check("avail fix2: a host start time logged 4 min after the closing tick still reads host restarted",
+				oe.length === 1 && oe[0].cause.kind === "host-restart" && oe[0].cause.cls === "unplanned", j(oe));
+			check("avail fix2: a plan on the same VM starting 8 min after it came back does not re-class the outage",
+				of.length === 1 && of[0].cause.cls === "unexplained" && of[0].cause.kind === "none", j(of));
 			// A re-class by the owner is never overwritten by the re-attribution.
 			{
 				clock = T0;
