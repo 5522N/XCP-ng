@@ -70,6 +70,15 @@ session; hand-written incident entries in LOG.md go to zero; the owner's phone g
   hardware monitor does not push ORDINARY alert-level findings (it still records them and the agent's duty still sees them).
   It always pushes critical findings and A1/A1b/A2 actions, and pushes everything as today when the agent is silent or
   reports are not `on`. The guard keeps its own pushes unchanged (containment is a serious event in its own right).
+- **What the gate holds** (final review I1, as built): every ALERT-level finding of the hardware monitor whose push is due
+  (it appears, or rises to alert): temperatures and fans at alert, `ctrl:gone` (the controller missing from ssacli),
+  `sensor-offline:*`, `stale:*` (a source unreadable for two ticks in a row), power supplies, aggregate health, and new
+  critical IML/IEL entries (alert level). Never held: critical findings, a reading AT a critical limit (`criticalReading`),
+  the A1/A1b/A2 actions and their notices, the SITE_XO_UUID notice, the monitor's own breaker and health pushes. A held
+  finding is still recorded as told (`S.active`: it is not pushed late when the gate closes), and the monitor keeps it in
+  `GET /v1/hardware` `findings` (marked `held_by_reports` with the holding time) for **15 minutes** after the tick that
+  held it, saved across a broker restart, so the agent's hardware duty (every 2 minutes) raises it even when it cleared
+  between two reads. One entry per key: a finding that is also current is shown once.
 - Guest text is untrusted data: cut before scrubbing (`scrubCut`), rendered as text, never in MCP replies beyond length.
 - The agent's incident module is pure logic plus a state file (`incidents.ts`); wiring lives in `main.ts`. Keep that split.
 - LOG.md entries only through the broker; one entry at open, one at close, each one line, stamped with the clock.
@@ -85,10 +94,19 @@ session; hand-written incident entries in LOG.md go to zero; the owner's phone g
   longer than its existing threshold), and the autopilot's circuit breaker opening. Failed plans and A1/A2 records raise no
   alert-level feed item today, so the report module reads `/v1/plans` and `/v1/hardware` itself to open these; a failed plan's
   report pushes (new, but one push per failure: my call, the owner wants to be told); A1/A2 already push from the broker, so
-  their report does not push again. *(The exact list of duty/level/text keys
+  their report does not push again. A failed `host_maintenance`, `host_firmware` or `host_guests_up` plan is pushed by the
+  broker already (it forwards the job's `PUSH!` failure line, read from the job scripts, and pushes on its own for an early
+  death or a bad state file), so its report does not push at open either (final review I2; the agent's copy of the verbs is
+  cross-checked against `plans.ts pushSpec` in reports-test). Not every such failure pushes: an owner's Stop before the
+  guests went down ends the plan failed with a normal-priority "stopped" line, and a failure the job never reached prints
+  none. *(The exact list of duty/level/text keys
   is the builder's to pin from the duties, with this list as the intent.)*
 - **Lesser alerts** (every other alert-level feed item) join the open report if one is open whose scope overlaps or which is
-  host-wide, and they arrived within the episode gap; otherwise they open a standard report.
+  host-wide, and they arrived within the episode gap; otherwise they open a standard report. A ledger repeat (an alert seen
+  again within 7 days) only joins, except from a duty the broker pushes for itself (hardware): such a repeat opens a
+  standard report when none is open (final review I4), because with the gate on the broker's own push for it is held. That
+  report is not triaged for the repeat (the ledger's decision stands); the first non-repeat alert that joins it gets the
+  report's one triage.
 - **Episode gap: 15 minutes** (my call): an alert more than 15 minutes after the report's last alert starts a new episode.
 - **A lesser alert arriving while a serious report is open joins it** (my call); a serious event arriving while a standard
   report is open opens its own report and the standard one is linked to it ("see also").
@@ -132,7 +150,9 @@ A record per report (state file in the agent volume, like `incidents.json`; kept
   pushed by itself (A1/A2, containment: no second push). A **standard** report pushes only if it is still open 5 minutes
   after it opened (decision 6); a maintenance report never pushes.
 - Report closes: one push "incident closed" (Mac notification only if the report was standard and lasted under 15 minutes:
-  my call, to cut the noisiest short blips) or "incident still open" at the 24-hour mark.
+  my call, to cut the noisiest short blips) or "incident still open" at the 24-hour mark. A report whose serious events
+  are all failed plans closes to the Mac only (final review I2): the failure reached the phone once, at open or from the
+  broker, and a plan that failed stays failed, so "incident closed" would be a second push for one failure.
 - Alerts inside an open report: no push. The existing six-per-hour merge stays as a backstop.
 - Triage diagnosis pushes ("info: diagnosis") are replaced by the report push (no separate diagnosis push).
 
@@ -152,6 +172,37 @@ A record per report (state file in the agent volume, like `incidents.json`; kept
   LOG.md with "(observe)" in the line (my call, builder check 6), while pushes, triage and the hardware monitor's pushes
   behave exactly as today; `on` switches pushes and triage to per report and sends the broker the alive call). Same pattern
   as `AGENT_INCIDENTS`.
+
+## Switching to `on` (checklist; final review, 2026-12-12)
+
+Before the owner sets `AGENT_REPORTS=on` in `model.conf` and runs `up.sh`:
+
+1. **Observe soak clean**: at least a day including the 03:30 window and an hourly log sweep; pushes per hour unchanged
+   against the days before; every `(observe)` open line in LOG.md has its close line; no report open past its episode
+   (A1/A2 flags read false); the reports file's size noted.
+2. **Deploy order**: broker first (self-test, ops-lock check, kickstart), then `up.sh`: an agent started before the broker
+   would read A1 records without `a1_open` and open a spurious serious report.
+3. **What the gate holds** (Constraints above): every ordinary alert-level hardware finding, `ctrl:gone`, `sensor-offline:*`
+   and `stale:*` included, while the agent's alive call is under 3 minutes old. Each reaches the phone only through its
+   report: after 5 minutes if the report is still open, and never if it closed sooner (Mac notice only). A 30-second blip
+   held by the gate stays in the hardware status for 15 minutes, so its report sees the finding standing, pushes at
+   5 minutes and closes only after about 18 to 20 minutes (the duty reads it as clear only once the 15 minutes have passed
+   and two polls in a row miss it; the 10 clear minutes from its last alert have run out by then). Critical findings and the A1/A1b/A2 actions push from the broker at once, as today.
+4. **Maintenance windows (M7)**: a one-shot alert (a log-sweep "act" finding, a failed autopilot run) inside a lock or plan
+   window goes into a maintenance report, which never pushes; if its duty reads ok at the window's recovery check
+   (10 minutes after it ends) the report closes with no push and no triage. Today such an alert pushes and is triaged.
+   Accept this knowingly, or keep `AGENT_INCIDENTS`/reports in observe for maintenance-heavy days. A host plan held for
+   quiet hours opens no window until its job starts (final review I5), so overnight alerts are not folded into it.
+5. **Push budget per report**: standard: at most one open push (5 minutes, unless all its alerts recovered or it is a known
+   pattern) and one close push (only if the open push went out and it lasted 15 minutes or more; else a Mac notice); one
+   "still open" push at 24 hours. Serious: one open push unless the broker pushed the event itself (A1/A2, containment,
+   host silence, failed host-cycle plans); one close push, except a report of failed plans only (Mac notice); one push for
+   each serious event the broker did not push that joins it. The triage diagnosis push is not sent for a report's triage.
+   The broker's six-per-hour merge stays as the backstop.
+6. **Going back**: set `AGENT_REPORTS=observe` (or `off`) in `model.conf` and run `up.sh`. The agent stops its alive
+   calls; the broker's gate lapses within 3 minutes and the hardware monitor pushes every finding as today. Findings held
+   during those 3 minutes are not pushed late (they are recorded as told) but stay visible in the hardware status and the
+   Watch feed.
 
 ## What is left to the builder
 
