@@ -103,6 +103,65 @@ export const REPORT_BODY = "Open the Watch feed in the console.";
 export const MAC_CLOSE_TITLE = "vmh000 · report closed";
 export const MAC_CLOSE_TEXT = "A short incident report closed (no phone push). Open the Watch feed in the console.";
 
+/** Final review I3: the whole reports step (feed, broker reads, engine, deliveries, facts) is bounded by this one deadline
+ *  in "on": the triage tick waits for it at most this long, then triages the whole feed as if the step had failed (the
+ *  safe direction). Each broker call has its own 15 s limit, but a slow or hung broker could otherwise add 1.5 to 2
+ *  minutes to a tick before any alert was picked for triage. */
+export const REPORTS_STEP_MAX_MS = 20_000;
+/** A time limit (compactor.ts withTimeLimit, injected so this module stays free of the harness's imports): resolves or
+ *  rejects with `p`, or rejects after `ms`, leaving `p` running. */
+export type TimeLimit = <T>(p: Promise<T>, ms: number, what: string) => Promise<T>;
+/**
+ * Final review I3: runs the reports step so it never delays triage. One step at a time (its own busy flag, separate from
+ * the triage tick's): a step that outlives its deadline keeps running to its end (it saves its state and moves the cursor
+ * as usual; a failure after the deadline is still logged), and the ticks meanwhile run none (in "on" their whole feed is
+ * triaged as before; in "observe" nothing changes outward anyway).
+ *   - "on": run(): the step is awaited for at most `maxMs`; its reports, or undefined (busy, failed or too slow, logged).
+ *   - "observe": start(): the step is started and NOT awaited (main.ts starts it after the triage submission), so observe
+ *     adds no delay at all; the same deadline applies, but only to logging (an overrun is logged, never cut short).
+ */
+export function createReportsRunner<T>(limit: TimeLimit, log: (m: string) => void, maxMs = REPORTS_STEP_MAX_MS) {
+	let running: Promise<unknown> | undefined;
+	let skipped = 0;
+	const msg = (e: any) => String(e?.message ?? e).slice(0, 160);
+	const overrun = (e: any) => /did not end within/.test(msg(e));
+	/** Start the step unless one runs; the step itself, plus the limited promise to wait on (both undefined when busy). */
+	const begin = (step: () => Promise<T>): Promise<T> | undefined => {
+		if (running) {
+			skipped++;
+			if (skipped === 1 || skipped % 10 === 0) log(`reports: the previous step is still running; skipped this tick (${skipped} in a row)`);
+			return undefined;
+		}
+		skipped = 0;
+		let p: Promise<T>;
+		try { p = step(); } catch (e) { p = Promise.reject(e); }
+		const tracked = p.finally(() => { if (running === tracked) running = undefined; });
+		running = tracked;
+		tracked.catch(() => undefined);
+		const limited = limit(p, maxMs, "reports step");
+		// A step that fails only after its deadline was already reported as an overrun: log the failure too.
+		limited.catch((e) => { if (overrun(e)) p.catch((late: any) => log(`reports: step failed after its deadline: ${msg(late)}`)); });
+		return limited;
+	};
+	return {
+		/** true while a step runs (for tests) */
+		busy: () => running !== undefined,
+		async run(step: () => Promise<T>): Promise<T | undefined> {
+			const p = begin(step);
+			if (!p) return undefined;
+			try { return await p; }
+			catch (e: any) {
+				log(overrun(e) ? `reports: step took over ${Math.round(maxMs / 1000)} s (left running in the background); every alert is triaged this tick`
+					: `reports: step failed, every alert is triaged this tick: ${msg(e)}`);
+				return undefined;
+			}
+		},
+		start(step: () => Promise<T>): void {
+			begin(step)?.catch((e: any) => log(overrun(e) ? `reports: step (observe) took over ${Math.round(maxMs / 1000)} s; left running` : `reports: step failed: ${msg(e)}`));
+		},
+	};
+}
+
 /** True while reports are "on" and their loop is alive (the last good "on" tick under REPORTS_FRESH_MS ago). */
 export function reportsLive(mode: ReportsMode, lastOk: number | null, now: number): boolean {
 	return mode === "on" && lastOk !== null && now - lastOk >= 0 && now - lastOk < REPORTS_FRESH_MS;
@@ -114,9 +173,11 @@ type OutKind = "log-open" | "log-close" | "push-open" | "push-close" | "push-sti
 /** One delivery: when the engine asked (at), when it worked (done), failures, given up, and (push-open) when it was last
  *  held back as a known pattern. */
 type Out = { kind: OutKind; at: number; done?: number; fails: number; given?: true; held?: number };
-/** The wiring's own record on a report (beside the engine's fields). asks: triage requests made for it. */
-/** asked (ruling S): the identities (at, duty, text) of the report's alerts at each triage ask, bounded: those alerts are
- *  investigated by the report's own batch; an urgent-lane alert that joined later is not among them. */
+/** The wiring's own record on a report (beside the engine's fields). out: its deliveries (LOG lines, pushes, Mac notices).
+ *  asks: triage requests made for it. asked (ruling S): the identities (at, duty, text) of the alerts its triage batches
+ *  really sent, bounded: those are investigated by the report's own batch, so they stay masked; an urgent-lane alert that
+ *  joined later is not among them. left (fix round 2; final review M8): alerts NOT investigated by the report's batch
+ *  (over TRIAGE_BATCH, or all of them once its ask was dropped): normal triage takes them, never masked. */
 export type Wire = { out: Out[]; asks: number; asked?: string[]; left?: string[] };
 type Wired = Report & { wire?: Wire };
 /** Deliveries kept per report (done ones are dropped first). */
@@ -160,6 +221,11 @@ export type ReportsDeps = {
 	log: (m: string) => void;
 	/** save the state (called after the engine step, before any effect, and again at the end) */
 	save: (s: ReportsState) => void;
+	/** Final review M8: report ids whose triage ask was dropped (main.ts: the submission kept failing). Their alerts are
+	 *  released (wire.asked cleared, every alert of the report in wire.left), so selectForTriageWithReports stops masking
+	 *  them; main.ts also rewinds the triage cursor over them (rewindTriage). Applied by this tick, the reports file's one
+	 *  writer, before any new ask of the same tick (which masks the alerts it really sends again). */
+	dropped?: readonly string[];
 };
 
 const isObj = (x: unknown): x is Record<string, any> => !!x && typeof x === "object" && !Array.isArray(x);
@@ -212,6 +278,14 @@ export async function reportsTick(deps: ReportsDeps, now: number): Promise<Repor
 			case "triage": if (on && !triageNow.includes(r)) triageNow.push(r); break;
 			default: break; // "joined": nothing to do
 		}
+	}
+	for (const id of deps.dropped ?? []) {
+		const r = byId.get(id);
+		if (!r) continue;
+		const w = wireOf(r);
+		w.left = [...new Set([...(w.left ?? []), ...(w.asked ?? []), ...r.items.filter((i) => i.level === "alert").map(itemKey)])].slice(-ASKED_MAX);
+		w.asked = [];
+		deps.log(`reports: triage of ${id} was dropped; its alerts go to normal triage`);
 	}
 	for (const r of triageNow) {
 		const w = wireOf(r);
@@ -416,6 +490,35 @@ export function selectForTriageWithReports(mode: ReportsMode, items: readonly an
 	});
 }
 
+/** Final review M8: the identities (itemKey) of the alerts of the reports whose ask was dropped, as left by reportsTick. */
+export function releasedKeys(reports: readonly Report[], ids: readonly string[]): Set<string> {
+	const out = new Set<string>();
+	for (const r of reports as Wired[]) if (ids.includes(r.id)) for (const i of r.items) if (i.level === "alert") out.add(itemKey(i));
+	return out;
+}
+/** Final review M8: the triage state with its cursor moved back to just before the first released alert in the feed, when
+ *  the cursor has already passed it (a masked alert lets triagePlan move past it). The alerts in between that were
+ *  investigated are in `seen` (by text, 6 h), so the re-scan takes only what was never taken. Returns `st` itself when
+ *  nothing needs to move (no released alert in the feed, or the cursor still before it). */
+export function rewindTriage<S extends { lastAt: string; cursor?: { at: string; duty: string; text: string } }>(items: readonly any[], released: ReadonlySet<string>, st: S): S {
+	const k = items.findIndex((i) => i && i.level === "alert" && released.has(itemKey(i)));
+	if (k < 0) return st;
+	const c = st.cursor;
+	const ci = c ? items.findIndex((i) => i && i.at === c.at && i.duty === c.duty && i.text === c.text) : -1;
+	// The cursor is found before the first released alert: triagePlan will reach it (no need to move).
+	if (ci >= 0 && ci < k) return st;
+	// No cursor (or one trimmed from the feed): the time fallback must not pass it either.
+	if (ci < 0 && !c && typeof items[k].at === "string" && st.lastAt < items[k].at) return st;
+	const prev = k > 0 ? items[k - 1] : undefined;
+	const { cursor: _c, ...rest } = st;
+	if (prev && typeof prev.at === "string") {
+		const lastAt = [st.lastAt, prev.at].sort()[0];
+		return { ...rest, lastAt, cursor: { at: prev.at, duty: String(prev.duty), text: String(prev.text) } } as S;
+	}
+	// The released alert is the feed's first item: no cursor, and lastAt just before it (the fallback compares with ">").
+	return { ...rest, lastAt: new Date(Date.parse(items[k].at) - 1).toISOString() } as S;
+}
+
 /** The triage batch for a report: its alerts (not ledger repeats; one per text), the newest TRIAGE_BATCH in time order,
  *  the rest counted as waiting; a report with no alert item (a serious event read from the broker) gets one code-written
  *  line. The lane is urgent when the batch holds a guard alert (triage-open.ts laneOf). */
@@ -479,7 +582,10 @@ export function causeLines(answer: string): string[] {
 
 /** cursor: the last feed item handed to the engine (identity); since: when reports started (the feed and failed plans
  *  before it are not looked at); asks: report ids waiting for a triage submission; subs: triage submission id → report id. */
-export type Side = { version: 1; since: number; cursor?: { at: string; duty: string; level: string; text: string }; asks: string[]; subs: Record<string, string> };
+/** Final review M8 (persisted, so a restart or a step that outlives its deadline does not leave alerts masked):
+ *  dropped: report ids whose triage ask was dropped, waiting for the next reports step to release their alerts;
+ *  rewind: ids that step released, waiting for the next "on" triage tick to rewind the triage cursor over their alerts. */
+export type Side = { version: 1; since: number; cursor?: { at: string; duty: string; level: string; text: string }; asks: string[]; subs: Record<string, string>; dropped?: string[]; rewind?: string[] };
 export function emptySide(now: number): Side { return { version: 1, since: now, asks: [], subs: {} }; }
 const ASKS_MAX = 50, SUBS_MAX = 50;
 
@@ -512,12 +618,15 @@ export function loadSide(file: string, log: (m: string) => void, now: number): S
 		return emptySide(now);
 	}
 	return { version: 1, since: s.since, ...(cur ? { cursor: { at: cur.at, duty: cur.duty, level: cur.level, text: cur.text } } : {}), asks: s.asks.slice(-ASKS_MAX),
-		subs: Object.fromEntries(Object.entries(s.subs as Record<string, string>).slice(-SUBS_MAX)) };
+		subs: Object.fromEntries(Object.entries(s.subs as Record<string, string>).slice(-SUBS_MAX)),
+		// M8: an unreadable dropped list is left out (not the whole file): its alerts then stay masked, as before the fix.
+		...(strs(s.dropped) && s.dropped.length ? { dropped: (s.dropped as string[]).slice(-ASKS_MAX) } : {}),
+		...(strs(s.rewind) && s.rewind.length ? { rewind: (s.rewind as string[]).slice(-ASKS_MAX) } : {}) };
 }
 /** Write the side file whole (temporary file, mode 600, rename), as saveReports does. */
 export function saveSide(file: string, s: Side): void {
 	const tmp = `${file}.tmp-${process.pid}`;
-	const out: Side = { ...s, asks: s.asks.slice(-ASKS_MAX), subs: Object.fromEntries(Object.entries(s.subs).slice(-SUBS_MAX)) };
+	const out: Side = { ...s, asks: s.asks.slice(-ASKS_MAX), subs: Object.fromEntries(Object.entries(s.subs).slice(-SUBS_MAX)), ...(s.dropped ? { dropped: s.dropped.slice(-ASKS_MAX) } : {}), ...(s.rewind ? { rewind: s.rewind.slice(-ASKS_MAX) } : {}) };
 	try { writeFileSync(tmp, JSON.stringify(out), { mode: 0o600 }); chmodSync(tmp, 0o600); renameSync(tmp, file); }
 	catch (e) { rmSync(tmp, { force: true }); throw e; }
 }

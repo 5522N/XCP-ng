@@ -55,7 +55,7 @@ import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, askRefusal, autoArchiveCandidates, conversationList, incidentKeyOfName, lastActivity, lastCompaction, parseArchiveRequest, statusNames, type ArchiveMap } from "./archive.ts";
 import { loadState as loadIncidents, recoveryDue, saveState as saveIncidents, type State as IncidentsState } from "./incidents.ts";
 import { emptyReports, loadReports, saveReports, type Report } from "./reports.ts";
-import { causeLines, feedSince, loadSide, MAC_CLOSE_TEXT, pickAsk, reportsLine, reportsLive, reportsMode, reportsTick, saveSide, selectForTriageWithReports, vmNamesFrom, type Side } from "./reports-wire.ts";
+import { causeLines, createReportsRunner, feedSince, loadSide, MAC_CLOSE_TEXT, pickAsk, releasedKeys, rewindTriage, reportsLine, reportsLive, reportsMode, reportsTick, saveSide, selectForTriageWithReports, vmNamesFrom, type Side } from "./reports-wire.ts";
 import { freshReadHealth, incidentMode, incidentsLine, incidentStep, incidentsSummary, incidentsView, nextPassed, noteReads, parseRecoveryIds, recoveryMayTake, runRecovery, withRecoveryId, type ReadHealth } from "./incidents-wire.ts";
 import { IDLE_COMPACT_DEFAULTS, contextTokens, idleCompactEnabled, idleCompactLine, isIdleCompactName, resolveIdleCompact, startIdleCompactor, withTimeLimit, type IdleListing } from "./compactor.ts";
 
@@ -760,6 +760,9 @@ const openSeen = new Set<number>(), openReadFailures = new Map<number, number>()
 async function triageTick() {
 	if (triageBusy || process.env.TRIAGE_OFF === "1") return;
 	triageBusy = true;
+	// Final review I3: in "observe" the reports step is started at the END of the tick (after the triage submission) and
+	// not awaited, so it adds no delay to triage; set below once the incidents step has given its windows.
+	let observeStep: (() => Promise<Report[]>) | undefined;
 	try {
 		let st = triageState();
 		// Roadmap 2.3: the reports side file is read before the open runs are checked, so an investigation for a report that
@@ -832,20 +835,32 @@ async function triageTick() {
 		// "off" the list is the feed as before. The state is saved BEFORE anything can move the triage cursor; if the
 		// incidents step fails in any way, this tick triages the whole feed (folding less is always the safe direction).
 		let triageItems: any[] = f.items as any[];
-		let inc: IncidentsState | undefined;
-		try { const r = await incidentsTick(f.items as any[]); inc = r.state; triageItems = r.triageItems; }
+		let inc: IncidentsState | undefined, incPlans: unknown;
+		try { const r = await incidentsTick(f.items as any[]); inc = r.state; triageItems = r.triageItems; incPlans = r.plans; }
 		catch (e: any) { inc = undefined; triageItems = f.items as any[]; log(`incidents: step failed, every alert is triaged this tick: ${String(e?.message ?? e).slice(0, 160)}`); }
 		// Roadmap 2.3 (reports-wire.ts): the incident reports, after the incidents step, whose windows they read. A tick whose
 		// incidents step failed runs no reports step (a maintenance report is never converted on a failed read; the new feed
 		// items wait for the next tick, the cursor is not moved). A failed reports step leaves the whole feed to triage.
+		// Final review I3: the step runs behind its own busy flag (reportsRunner). In "on" it is awaited for at most
+		// REPORTS_STEP_MAX_MS (a slow or hung broker then leaves the whole feed to triage this tick, the step finishing in the
+		// background); in "observe" it starts after this tick's triage submission (finally below) and is never awaited.
+		// The incidents step's /v1/plans read is passed on, so a tick reads the plans once.
 		let repReports: Report[] | undefined;
-		if (REPORTS !== "off" && inc) {
-			try { repReports = await reportsStep(f, inc); }
-			catch (e: any) { repReports = undefined; log(`reports: step failed, every alert is triaged this tick: ${String(e?.message ?? e).slice(0, 160)}`); }
-		}
+		if (REPORTS === "on" && inc) { const incNow = inc; repReports = await reportsRunner.run(() => reportsStep(f, incNow, incPlans)); }
+		else if (REPORTS === "observe" && inc) { const incNow = inc; observeStep = () => reportsStep(f, incNow, incPlans); }
 		if (REPORTS === "on" && repReports) {
 			// "on": alerts a report holds are masked (their report is triaged as one batch); one report batch per tick, first.
 			triageItems = selectForTriageWithReports("on", triageItems, repReports);
+			// Final review M8: alerts of a dropped report ask were masked, so the cursor has moved past them; now that the
+			// reports step has released them (side.rewind), move the cursor back over them so normal triage takes them.
+			const rewind = reportsSide?.rewind ?? [];
+			if (rewind.length) {
+				const rw = rewindTriage(triageItems, releasedKeys(repReports, rewind), st); // the list nextBatch sees
+				if (rw !== st) { st = rw; saveTriageState(st); log(`reports: triage cursor moved back over the alerts of ${rewind.join(", ")} (ask dropped)`); }
+				const { rewind: now_, ...rest } = reportsSide!;
+				const still = (now_ ?? []).filter((x) => !rewind.includes(x));
+				reportsSide = { ...rest, ...(still.length ? { rewind: still } : {}) }; saveSideLogged();
+			}
 			const submitted = await reportTriageSubmit(st, repReports);
 			if (submitted) { st = submitted; return; }
 		}
@@ -884,7 +899,10 @@ async function triageTick() {
 		recoveryPassed = nextPassed(recoveryPassed, { waiting: recoveryWaiting, submitted: false, otherTook: pick.lane === "ordinary" });
 	} catch (e: any) {
 		log(`triage: ${String(e?.message ?? e).slice(0, 200)}`);
-	} finally { triageBusy = false; }
+	} finally {
+		triageBusy = false;
+		if (observeStep) reportsRunner.start(observeStep); // I3: observe, after the submission, not awaited
+	}
 }
 /** Step 1 of the incidents (task 4b): read the lock and the plans (15 s each; a failed read is undefined, never
  *  "not held", which would close the windows), update the windows, fold the feed, save the state. Returns the saved
@@ -894,7 +912,7 @@ async function triageTick() {
  *  A restart starts both at zero: the read stop then comes 5 ticks later, the recovery waits up to 3 more ticks. */
 let readHealth: ReadHealth = freshReadHealth();
 let recoveryPassed = 0;
-async function incidentsTick(items: any[]): Promise<{ state: IncidentsState; triageItems: any[] }> {
+async function incidentsTick(items: any[]): Promise<{ state: IncidentsState; triageItems: any[]; plans: unknown }> {
 	const prev = loadIncidents(INCIDENTS_STATE, log);
 	const cfg = { url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 };
 	const [lock, plans] = await Promise.all([brokerGet(cfg, "lock").catch(() => undefined), brokerGet(cfg, "plans").catch(() => undefined)]);
@@ -906,7 +924,8 @@ async function incidentsTick(items: any[]): Promise<{ state: IncidentsState; tri
 	// Saved every tick (the file is small): a malformed file read as empty is replaced at once instead of being logged
 	// on every tick until a window opens.
 	saveIncidents(INCIDENTS_STATE, step.state);
-	return { state: step.state, triageItems: step.triageItems };
+	// plans (final review I3): this tick's /v1/plans read, handed to the reports step (undefined when it failed).
+	return { state: step.state, triageItems: step.triageItems, plans: plansOk ? plans : undefined };
 }
 /** The all-clear line of a recovery check (incidents-wire.ts ALL_CLEAR): one info item in the Watch feed, duty
  *  "incidents"; no notification (an all clear needs no action). Its text is code-written plus the lock's op or the
@@ -938,12 +957,21 @@ const REPORT_ASK_FAILS_MAX = 5;
 /** The incidents windows the last reports step was given (a converted maintenance report's ask checks them). */
 let reportsWindows: readonly { id: string }[] = [];
 const saveSideLogged = () => { try { if (reportsSide) saveSide(REPORTS_SIDE, reportsSide); } catch (e: any) { log(`reports: side file not saved: ${String(e?.message ?? e).slice(0, 120)}`); } };
+/** Final review I3: one reports step at a time, bounded in "on", detached in "observe" (reports-wire.ts). */
+const reportsRunner = createReportsRunner<Report[]>(withTimeLimit, log);
+/** Final review M8: a report ask dropped without a batch: its id goes to side.dropped (persisted; in memory until the side
+ *  file is loaded), so the next reports step releases its alerts and the next "on" tick rewinds the cursor over them. */
+let droppedMem: string[] = [];
+const noteDropped = (id: string) => {
+	if (reportsSide) { reportsSide = { ...reportsSide, dropped: [...new Set([...(reportsSide.dropped ?? []), id])] }; saveSideLogged(); }
+	else droppedMem = [...new Set([...droppedMem, id])];
+};
 const settleAsk = (id: string, lines: string[] | null) => { const w = reportWaiters.get(id); reportWaiters.delete(id); w?.(lines); };
 
 /** One reports step (reports-wire.ts reportsTick): the new feed items since the cursor, the incidents windows, the ledger
  *  and the duty statuses; broker reads and writes through the agent's broker client (15 s each). The cursor is saved only
  *  after the step worked, so a failed step presents the same items again. Returns the reports for the triage selection. */
-async function reportsStep(f: any, inc: IncidentsState): Promise<Report[]> {
+async function reportsStep(f: any, inc: IncidentsState, plans?: unknown): Promise<Report[]> {
 	const now = Date.now();
 	reportsSide ??= loadSide(REPORTS_SIDE, log, now);
 	const { items, side } = feedSince((f.items ?? []) as any[], reportsSide);
@@ -951,9 +979,12 @@ async function reportsStep(f: any, inc: IncidentsState): Promise<Report[]> {
 	const ledger = ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} };
 	const cfg = { url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 };
 	reportsWindows = inc.windows;
+	// M8: the asks dropped since the last step (side file, plus any noted before it was loaded).
+	const dropped = [...new Set([...(reportsSide.dropped ?? []), ...droppedMem])];
 	const next = await reportsTick({
 		state, mode: REPORTS, items, windows: inc.windows, ledger, status: f.status ?? {},
-		get: (path) => brokerGet(cfg, path.replace(/^\/v1\//, "")),
+		// /v1/plans: the incidents step's read of this tick when it worked (read seconds ago), else a fresh read.
+		get: (path) => (path === "/v1/plans" && Array.isArray(plans) ? Promise.resolve(plans) : brokerGet(cfg, path.replace(/^\/v1\//, ""))),
 		post: (verb, body) => brokerPost(cfg, verb, body),
 		// Throws on an unreadable or empty list (vmNamesFrom): the cause check then keeps nothing (fail closed).
 		vms: async () => vmNamesFrom(await brokerGet(cfg, "vms")),
@@ -962,9 +993,18 @@ async function reportsStep(f: any, inc: IncidentsState): Promise<Report[]> {
 		askTriage: askReportTriage, answers: reportAnswers,
 		// Ruling D: an ordinary info-level notice (the broker shows it on the Mac and never pushes it); never "incident…".
 		notifyMac: (title) => { brokerPost(cfg, "notify", notifyBody("self", "info", title, MAC_CLOSE_TEXT)).catch(() => undefined); },
-		log, save: (s) => saveReports(REPORTS_STATE, s),
+		log, save: (s) => saveReports(REPORTS_STATE, s), dropped,
 	}, now);
 	reportsSide = { ...reportsSide, ...(side.cursor ? { cursor: side.cursor } : {}) };
+	if (dropped.length) {
+		// M8: released by this step (saved with the reports): hand them to the next "on" tick's cursor rewind.
+		// Only the ids this step applied leave `dropped` (a drop noted meanwhile, by a tick that ran while this step was
+		// still going after its deadline, waits for the next step).
+		const { dropped: before, ...rest } = reportsSide;
+		const still = (before ?? []).filter((x) => !dropped.includes(x));
+		reportsSide = { ...rest, ...(still.length ? { dropped: still } : {}), rewind: [...new Set([...(reportsSide.rewind ?? []), ...dropped])] };
+		droppedMem = droppedMem.filter((x) => !dropped.includes(x));
+	}
 	saveSideLogged();
 	if (REPORTS === "on") reportsLastOk = Date.now();
 	return next.reports;
@@ -979,7 +1019,9 @@ function askReportTriage(r: Report): Promise<string[] | null> {
 		log(`reports: ${r.id} is left to its maintenance window's recovery check (incidents on); no triage of its own`);
 		return Promise.resolve(null);
 	}
-	if (!reportsSide) return Promise.resolve(null);
+	// (reportsStep loads the side file before the tick that calls this, so it is always there; if not, the report's alerts
+	// are released through the in-memory list, final review M8.)
+	if (!reportsSide) { noteDropped(r.id); return Promise.resolve(null); }
 	reportsSide = { ...reportsSide, asks: [...reportsSide.asks.filter((x) => x !== r.id), r.id] };
 	saveSideLogged();
 	settleAsk(r.id, null); // an earlier ask of the same report still waiting gets "no answer"; the new one replaces it
@@ -1008,7 +1050,7 @@ async function reportTriageSubmit(st: TriageState, reports: readonly Report[]): 
 	} catch (e: any) {
 		reportAskFails++;
 		log(`reports: triage of ${id} not submitted (${reportAskFails}/${REPORT_ASK_FAILS_MAX}): ${String(e?.message ?? e).slice(0, 160)}`);
-		if (reportAskFails >= REPORT_ASK_FAILS_MAX) { remove([id]); settleAsk(id, null); reportAskFails = 0; log(`reports: triage of ${id} dropped: submission kept failing`); }
+		if (reportAskFails >= REPORT_ASK_FAILS_MAX) { remove([id]); settleAsk(id, null); reportAskFails = 0; noteDropped(id); log(`reports: triage of ${id} dropped: submission kept failing; its alerts go to normal triage`); }
 		return undefined;
 	}
 }

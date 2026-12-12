@@ -14,7 +14,9 @@ import { notifyTitleKind, reportLogLine, REPORT_PUSH_TITLES } from "../../broker
 import type { FeedItem } from "../src/duties.ts";
 import { MASKED_LEVEL } from "../src/incidents-wire.ts";
 import { emptyReports, loadReports, saveReports, type Report, type ReportsState } from "../src/reports.ts";
-import { causeLines, emptySide, feedSince, loadSide, pickAsk, reportsMode, reportsTick, saveSide, selectForTriageWithReports, triageBatchFor, vmNamesFrom, type ReportsDeps } from "../src/reports-wire.ts";
+import { withTimeLimit } from "../src/compactor.ts";
+import { causeLines, createReportsRunner, emptySide, feedSince, loadSide, pickAsk, releasedKeys, reportsMode, reportsTick, rewindTriage, saveSide, selectForTriageWithReports, triageBatchFor, vmNamesFrom, type ReportsDeps } from "../src/reports-wire.ts";
+import { laneField, nextBatch } from "../src/triage-open.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -69,14 +71,14 @@ function harness(mode: "on" | "observe" | "off", o: { outages?: any[]; answer?: 
 	const broker = fakeBroker(o);
 	const h = {
 		broker, state: o.state ?? emptyReports(), saves: 0, asks: [] as string[], macs: [] as string[], logs: [] as string[],
-		answers: new Map<string, string[] | null>(), status: {} as Record<string, { ok: boolean }>, mode,
+		answers: new Map<string, string[] | null>(), status: {} as Record<string, { ok: boolean }>, mode, dropped: [] as string[],
 		tick: async (items: FeedItem[], now: number) => {
 			const deps: ReportsDeps = {
 				state: h.state, mode: h.mode, items, windows: [], ledger: undefined, status: h.status, get: broker.get, post: broker.post,
 				vms: o.vms ?? (async () => VMS), since: T0 - 60 * MIN, answers: h.answers,
 				askTriage: async (r: Report) => { h.asks.push(r.id); return o.answer ? o.answer(r) : ["CAUSE line not used"]; },
 				notifyMac: (t: string) => { h.macs.push(t); }, log: (m: string) => { h.logs.push(m); },
-				save: (s: ReportsState) => { h.saves++; h.state = s; },
+				save: (s: ReportsState) => { h.saves++; h.state = s; }, dropped: h.dropped,
 			};
 			h.state = await reportsTick(deps, now);
 			await new Promise((r) => setImmediate(r)); // let a resolved askTriage promise land in `answers`
@@ -565,6 +567,101 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 		!!d && d.cause.lines.join("|") === KEPT && d.cause.dropped === 1 && d.cause.why.length === 1 && /VM outside/.test(d.cause.why[0]) && !JSON.stringify(d).includes("DROPPEDCAUSE"), JSON.stringify(d?.cause));
 	check("surfaces: the MCP view carries no cause text (kept or dropped) and no alert text, only lengths",
 		!m.includes("KEPTCAUSE") && !m.includes("DROPPEDCAUSE") && !m.includes("GUESTTEXT") && JSON.parse(m).cause.line_chars[0] === KEPT.length && JSON.parse(m).cause.dropped === 1, m.slice(0, 400));
+}
+
+// ---- Final review M8: a dropped report ask unmasks its alerts AND rewinds the triage cursor, so normal triage takes them
+// (guard alerts in the urgent lane first, backups after); masked alerts had already let the cursor move past them.
+{
+	const h = harness("on");
+	h.status = { backups: { ok: false }, guard: { ok: false }, health: { ok: false } };
+	const bk = item(T0, "backups", "nightly backup failed", undefined, "alert", "b1");
+	const gd = item(T0, "guard", "lab-a probes its neighbours", "lab-a", "alert", "g1");
+	await h.tick([bk, gd], T0);
+	const oth = item(T0 + MIN, "health", "lab-b slow", "lab-b", "alert", "h1");
+	await h.tick([oth], T0 + MIN);
+	const id = h.state.reports[0].id;
+	const feed = [item(T0 - MIN, "health", "older, triaged", undefined, "info"), bk, gd, oth];
+	// The ticks before the drop: every alert of the report is masked, so nextBatch takes nothing and moves past them all.
+	const st0 = { lastAt: "", seen: {} as Record<string, string> };
+	const p0 = nextBatch(selectForTriageWithReports("on", feed, h.state.reports), st0 as any, T0 + 2 * MIN);
+	const st = p0.plan!.next;
+	check("M8 (setup): one report holds all three alerts; while its ask waits they are masked and the cursor moves past them",
+		h.state.reports.length === 1 && !p0.lane && st.cursor?.text === oth.text, JSON.stringify({ n: h.state.reports.length, c: st.cursor }));
+	// The ask is dropped (submission failed REPORT_ASK_FAILS_MAX times): the next reports step is told.
+	h.dropped.push(id); await h.tick([], T0 + 7 * MIN); h.dropped.length = 0;
+	const w: any = (h.state.reports[0] as any).wire;
+	const sel = selectForTriageWithReports("on", feed, h.state.reports);
+	check("M8: after the drop the report's alerts are no longer masked (asked cleared, all of them left)",
+		sel.slice(1).every((i) => i.level === "alert") && (w.asked ?? []).length === 0 && (w.left ?? []).length === 3, JSON.stringify({ w, lv: sel.map((i) => i.level) }));
+	const literal = nextBatch(sel, st as any, T0 + 7 * MIN);
+	check("M8 (why the rewind): unmasked alone, the alerts behind the cursor are never picked", !literal.lane, JSON.stringify(literal.plan?.todo));
+	const rw = rewindTriage(feed, releasedKeys(h.state.reports, [id]), st as any);
+	const p1 = nextBatch(sel, rw as any, T0 + 7 * MIN);
+	check("M8: with the cursor rewound, the guard alert is picked at once in the urgent lane", p1.lane === "urgent" && p1.plan!.todo.length === 1 && p1.plan!.todo[0].text === gd.text, JSON.stringify(p1));
+	const busyUrgent = { ...p1.plan!.next, [laneField("urgent")]: { id: 1, n: 1, key: "k", since: iso(T0), watchFrom: iso(T0) } };
+	const p2 = nextBatch(sel, busyUrgent as any, T0 + 7 * MIN);
+	check("M8: and the backups alert (and the rest) in the ordinary lane", p2.lane === "ordinary" && p2.plan!.todo.map((i: any) => i.text).join("|") === `${bk.text}|${oth.text}`, JSON.stringify(p2.plan?.todo));
+	check("M8: rewind leaves a cursor that has not yet passed the released alerts unchanged",
+		rewindTriage(feed, releasedKeys(h.state.reports, [id]), st0 as any) === (st0 as any), "");
+	check("M8: an unknown id releases nothing", releasedKeys(h.state.reports, ["r-nosuchone0"]).size === 0);
+	// The side file keeps the dropped and rewind lists across a restart; a malformed list is left out, not the whole file.
+	const dir = mkdtempSync(join(tmpdir(), "ron-m8-")), f = join(dir, "side.json");
+	saveSide(f, { ...emptySide(T0), dropped: [id], rewind: ["r-other00000"] });
+	const back = loadSide(f, () => {}, T0);
+	writeFileSync(f, JSON.stringify({ ...emptySide(T0), dropped: [1, 2], asks: ["r-keep000000"] }));
+	const bad = loadSide(f, () => {}, T0);
+	check("M8: the side file keeps dropped and rewind; a malformed dropped list is left out (asks kept)",
+		back.dropped?.[0] === id && back.rewind?.[0] === "r-other00000" && bad.dropped === undefined && bad.asks[0] === "r-keep000000", JSON.stringify({ back, bad }));
+	rmSync(dir, { recursive: true, force: true });
+}
+
+// ---- Final review I3: the reports step never holds up the triage pick (a hung broker; one overall deadline; own busy flag)
+{
+	const MAX = 200;
+	const hungGets: ((e: Error) => void)[] = [];
+	const hung = fakeBroker();
+	// The broker accepts the call and never answers (each GET waits until the test releases it).
+	const hungGet = (_p: string) => new Promise<unknown>((_res, rej) => { hungGets.push(rej); });
+	const depsFor = (mode: "on" | "observe"): ReportsDeps => ({
+		state: emptyReports(), mode, items: [item(T0, "logs", "journal error on lab-a", "lab-a")], windows: [], ledger: undefined, status: {}, get: hungGet, post: hung.post,
+		vms: async () => VMS, since: T0 - 60 * MIN, answers: new Map(), askTriage: async () => null, notifyMac: () => {}, log: () => {}, save: () => {},
+	});
+	const logs: string[] = [];
+	const runner = createReportsRunner<ReportsState>(withTimeLimit, (m) => logs.push(m), MAX);
+	let calls = 0;
+	const step = (mode: "on" | "observe") => () => { calls++; return reportsTick(depsFor(mode), T0); };
+	// One "on" triage tick: the reports step, then the pick (stood in for by the clock read after it).
+	const t0 = Date.now();
+	const got = await runner.run(step("on"));
+	const pickAfter = Date.now() - t0;
+	check("I3: with a hung broker the 'on' tick's reports step gives up at its deadline: the triage pick follows within the deadline (+ slack), the whole feed is triaged (undefined), logged",
+		got === undefined && pickAfter < MAX + 400 && runner.busy() && logs.some((m) => /took over/.test(m)), JSON.stringify({ pickAfter, logs }));
+	const t1 = Date.now();
+	const second = await runner.run(step("on"));
+	check("I3: the next tick, while that step still runs, starts no second step and does not wait (busy flag)",
+		second === undefined && Date.now() - t1 < 50 && calls === 1 && logs.some((m) => /still running; skipped/.test(m)), JSON.stringify({ calls, logs }));
+	// The hung reads fail at last (each later read too): the step finishes on its own.
+	for (let k = 0; k < 100 && runner.busy(); k++) { for (const r of hungGets.splice(0)) r(new Error("broker gone")); await new Promise((r) => setTimeout(r, 10)); }
+	check("I3: once the hung step ends (in the background) the runner is free again", !runner.busy());
+	// observe: start() returns at once (the step is never awaited), whatever the broker does.
+	const obs = createReportsRunner<ReportsState>(withTimeLimit, (m) => logs.push(m), MAX);
+	const t2 = Date.now();
+	obs.start(step("observe"));
+	check("I3: in observe the step starts after the submission and is not awaited (start() returns at once)", Date.now() - t2 < 20 && obs.busy(), String(Date.now() - t2));
+	await new Promise((r) => setTimeout(r, MAX + 50));
+	check("I3: in observe an overrun of the deadline is logged (not cut short: still running)", obs.busy() && logs.some((m) => /\(observe\) took over/.test(m)), JSON.stringify(logs));
+	for (let k = 0; k < 100 && obs.busy(); k++) { for (const r of hungGets.splice(0)) r(new Error("broker gone")); await new Promise((r) => setTimeout(r, 10)); }
+	// A step that fails only after its deadline: the overrun and then the failure are both logged.
+	const late: string[] = [];
+	const lr = createReportsRunner<number>(withTimeLimit, (m) => late.push(m), 50);
+	await lr.run(() => new Promise<number>((_r, rej) => setTimeout(() => rej(new Error("late boom")), 120)));
+	await new Promise((r) => setTimeout(r, 150));
+	check("I3: a step that fails after its deadline is logged twice (overrun, then the failure)", late.length === 2 && /took over/.test(late[0]) && /failed after its deadline: late boom/.test(late[1]), JSON.stringify(late));
+	// A step that fails at once: logged as a failure, the runner is free for the next tick.
+	const ff: string[] = [];
+	const fr = createReportsRunner<number>(withTimeLimit, (m) => ff.push(m), MAX);
+	const fv = await fr.run(() => Promise.reject(new Error("state unreadable")));
+	check("I3: a failing step gives undefined (whole feed triaged), logged as failed, runner free", fv === undefined && !fr.busy() && /step failed, every alert is triaged this tick: state unreadable/.test(ff[0] ?? ""), JSON.stringify(ff));
 }
 
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
