@@ -250,18 +250,21 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 	const run = (name: string, cur: (h: number) => number | null, base: (d: number, h: number) => number | null = noisy, days = 30) =>
 		unusual({ series: [{ name, label: name + " label", points: hourly(base, cur, days) }], from: E, to: E + 24 * H, hourOf: utcHour });
 
-	const three = run("hw.inlet", (h) => (h >= 10 && h <= 12 ? 48 : 40)); // +4 MAD for 3 hours
+	// Ruling L: z = (x - median) / (1.4826 x MAD), the standard robust z. MAD 2 here, so the scale is 2.965 C.
+	const three = run("hw.inlet", (h) => (h >= 10 && h <= 12 ? 50 : 40)); // +5 MAD for 3 hours: z 3.4
 	const u3 = three.list[0];
-	check("unusual: a steady series then +4 MAD for 3 hours is listed (z 4, up, since the first hour, 3 hours, label kept)",
-		three.list.length === 1 && u3.series === "hw.inlet" && u3.label === "hw.inlet label" && u3.z === 4 && u3.direction === "up" && u3.since === E + 10 * H && u3.hours === 3, j(three));
-	const one = run("hw.inlet", (h) => (h === 10 ? 48 : 40));
-	check("unusual: +4 MAD for 1 hour only is not listed", one.list.length === 0 && one.scored === 1, j(one));
-	const apart = run("hw.inlet", (h) => (h === 10 || h === 12 ? 48 : 40));
+	check("unusual: a steady series then +5 MAD for 3 hours is listed (z 3.4, up, since the first hour, 3 hours, label kept)",
+		three.list.length === 1 && u3.series === "hw.inlet" && u3.label === "hw.inlet label" && u3.z === 3.4 && u3.direction === "up" && u3.since === E + 10 * H && u3.hours === 3, j(three));
+	const four = run("hw.inlet", (h) => (h >= 10 && h <= 12 ? 48 : 40)); // +4 MAD: z 2.7
+	check("unusual: +4 MAD for 3 hours is not listed (scaled z about 2.7, under 3)", four.list.length === 0 && four.scored === 1, j(four));
+	const one = run("hw.inlet", (h) => (h === 10 ? 50 : 40));
+	check("unusual: +5 MAD for 1 hour only is not listed", one.list.length === 0 && one.scored === 1, j(one));
+	const apart = run("hw.inlet", (h) => (h === 10 || h === 12 ? 50 : 40));
 	check("unusual: two departures with a normal hour between are not 2 consecutive hours", apart.list.length === 0, j(apart));
-	const gap = run("hw.inlet", (h) => (h === 10 || h === 12 ? 48 : h === 11 ? null : 40));
+	const gap = run("hw.inlet", (h) => (h === 10 || h === 12 ? 50 : h === 11 ? null : 40));
 	check("unusual: consecutive means adjacent hours, not adjacent points (a missing hour breaks the run)", gap.list.length === 0, j(gap));
-	const down = run("hw.cpu1", (h) => (h === 3 || h === 4 ? 32 : 40));
-	check("unusual: a drop of 4 MAD for exactly 2 hours is listed as down with a negative z", down.list.length === 1 && down.list[0].direction === "down" && down.list[0].z === -4 && down.list[0].hours === 2, j(down));
+	const down = run("hw.cpu1", (h) => (h === 3 || h === 4 ? 30 : 40));
+	check("unusual: a drop of 5 MAD for exactly 2 hours is listed as down with a negative z", down.list.length === 1 && down.list[0].direction === "down" && down.list[0].z === -3.4 && down.list[0].hours === 2, j(down));
 	const flat = run("hw.cpu2", (h) => (h >= 5 && h <= 7 ? 45 : 40), () => 40);
 	const fz = flat.list[0]?.z;
 	check("unusual: MAD 0 never divides by zero (a finite z from the scale floor, listed)", flat.list.length === 1 && Number.isFinite(fz) && fz === 5 && !j(flat).includes("null"), j(flat));
@@ -277,25 +280,42 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 	const night = run("vm.x.cpu", (h) => (h >= 2 && h <= 4 ? 60 : h >= 8 && h < 20 ? 60 : 20), dayNight);
 	check("unusual: each hour is judged against the same hour of day (day load by day is normal; the same load at night is not)",
 		usual.list.length === 0 && night.list.length === 1 && night.list[0].since === E + 2 * H, j({ usual, night }));
-	const twice = run("hw.inlet", (h) => (h === 2 || h === 3 ? 48 : h >= 10 && h <= 12 ? 52 : 40));
-	check("unusual: one entry per series, its strongest run", twice.list.length === 1 && twice.list[0].z === 6 && twice.list[0].since === E + 10 * H, j(twice));
+	const twice = run("hw.inlet", (h) => (h === 2 || h === 3 ? 50 : h >= 10 && h <= 12 ? 52 : 40));
+	check("unusual: one entry per series, its strongest run", twice.list.length === 1 && twice.list[0].z === 4 && twice.list[0].since === E + 10 * H, j(twice));
 	// Across the window start: a departure in the last hour before the window and the first hour of it is one 2-hour run
 	// (yesterday's digest saw one hour, today's sees one); since names its real start. A run wholly before the window is not
 	// listed (the earlier digest had it). Points before E come from the baseline function at day 1, so override them here.
 	const across = (pre: number[], cur: (h: number) => number) => {
-		const pts = hourly(noisy, cur).map((p) => ({ at: p.at, value: pre.includes(p.at) ? 48 : p.value }));
+		const pts = hourly(noisy, cur).map((p) => ({ at: p.at, value: pre.includes(p.at) ? 50 : p.value }));
 		return unusual({ series: [{ name: "hw.inlet", label: "x", points: pts }], from: E, to: E + 24 * H, hourOf: utcHour });
 	};
-	const edge = across([E - H], (h) => (h === 0 ? 48 : 40));
+	const edge = across([E - H], (h) => (h === 0 ? 50 : 40));
 	const before = across([E - 3 * H, E - 2 * H], () => 40);
-	const longRun = across([E - 5 * H, E - 4 * H, E - 3 * H, E - 2 * H, E - H], (h) => (h === 0 ? 48 : 40));
+	const longRun = across([E - 5 * H, E - 4 * H, E - 3 * H, E - 2 * H, E - H], (h) => (h === 0 ? 50 : 40));
 	check("unusual: a 2-hour departure across the window start is listed with its real start; a run wholly before the window is not",
 		edge.list.length === 1 && edge.list[0].since === E - H && edge.list[0].hours === 2 && before.list.length === 0
 		&& longRun.list.length === 1 && longRun.list[0].since === E - 5 * H && longRun.list[0].hours === 6, j({ edge, before, longRun }));
 	const noHour = unusual({ series: [{ name: "hw.inlet", label: "x", points: hourly(noisy, () => 48) }], from: E + 10 * 60e3, to: E + 50 * 60e3, hourOf: utcHour });
 	check("unusual: a window with no complete hour judges nothing and says so (hours 0)", noHour.list.length === 0 && noHour.hours === 0, j(noHour));
-	const many = unusual({ from: E, to: E + 24 * H, hourOf: utcHour, series: [4, 8, 5, 7, 6].map((k, i) => ({ name: `hw.s${i}`, label: `s${i}`, points: hourly(noisy, (h) => (h >= 10 && h <= 12 ? 40 + 2 * k : 40)) })) });
-	check("unusual: the top 3 by |z|, strongest first", j(many.list.map((u) => u.z)) === j([8, 7, 6]) && many.scored === 5, j(many.list));
+	// z = 2k / 2.965: k 6..10 give 4.0, 6.7, 4.7, 6.1, 5.4.
+	const many = unusual({ from: E, to: E + 24 * H, hourOf: utcHour, series: [6, 10, 7, 9, 8].map((k, i) => ({ name: `hw.s${i}`, label: `s${i}`, points: hourly(noisy, (h) => (h >= 10 && h <= 12 ? 40 + 2 * k : 40)) })) });
+	check("unusual: the top 3 by |z|, strongest first", j(many.list.map((u) => u.z)) === j([6.7, 6.1, 5.4]) && many.scored === 5, j(many.list));
+	// Ruling L noise bound: a pure-noise series (Gaussian AR(1) hourly noise, sigma far above the floor so the floor never
+	// helps) over 24 h is listed in at most 10 % of runs. Fixed seed (a small LCG), so the result is deterministic.
+	let seed = 12345;
+	const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+	const gauss = () => { let u0 = 0; while (!u0) u0 = rnd(); return Math.sqrt(-2 * Math.log(u0)) * Math.cos(2 * Math.PI * rnd()); };
+	const noiseRate = (phi: number, runs: number) => {
+		let hit = 0;
+		for (let i = 0; i < runs; i++) {
+			const pts: Series = []; let x = 0;
+			for (let at = E - 31 * D - 24 * H; at < E + 24 * H; at += H) { x = phi * x + Math.sqrt(1 - phi * phi) * gauss(); pts.push({ at, value: 100000 + 1000 * x }); }
+			hit += unusual({ series: [{ name: "vm.x.mem_used_mib", label: "x", points: pts }], from: E, to: E + 24 * H, hourOf: utcHour }).list.length;
+		}
+		return hit / runs;
+	};
+	const rates = [0, 0.5, 0.8, 0.95].map((phi) => noiseRate(phi, 200));
+	check("unusual: pure noise over 24 h is listed in at most 10 % of seeded runs (autocorrelation 0, 0.5, 0.8, 0.95)", rates.every((r) => r <= 0.1), j(rates));
 	check("unusual: scale floors are positive for every series kind (temperature, CPU, memory, bytes per second)",
 		["hw.inlet", "vm.x.cpu", "vm.x.mem_used_mib", "vm.x.disk_read_bps", "vm.x.net_tx_bps"].every((n) => scaleFloor(n) > 0));
 
@@ -358,8 +378,8 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 		for (let h = hStart - 31 * D; h < hEnd; h += H) {
 			const d = Math.floor((h - (hStart - 31 * D)) / D), k = inj.indexOf(h);
 			const base = 40 + [-2, 0, 2][d % 3];
-			rows.push({ series: "hw.inlet", at: h + 60e3, value: k >= 0 ? 48 : base });             // +4 MAD for 3 h
-			rows.push({ series: `vm.${A}.cpu`, at: h + 60e3, value: k >= 1 ? 50 : 30 + [-2, 0, 2][d % 3] * 2 }); // MAD 4: +5 MAD for 2 h
+			rows.push({ series: "hw.inlet", at: h + 60e3, value: k >= 0 ? 50 : base });             // +5 MAD for 3 h: z 3.4
+			rows.push({ series: `vm.${A}.cpu`, at: h + 60e3, value: k >= 1 ? 54 : 30 + [-2, 0, 2][d % 3] * 2 }); // MAD 4: +6 MAD for 2 h: z 4.0
 			rows.push({ series: `vm.${S}.cpu`, at: h + 60e3, value: k >= 0 ? 100 : 1 });             // a sandbox: never listed
 		}
 		// The open hour holds a wild value that must not be judged (a partial hour).
@@ -386,8 +406,8 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 		const c: any = await capacityView(new URLSearchParams(), deps());
 		const u = c?.unusual ?? [];
 		check("capacity route unusual: VM series labelled by the broker's VM name, strongest first, the sandbox left out, the open hour not judged",
-			u.length === 2 && u[0].series === `vm.${A}.cpu` && u[0].label === "guest-a CPU" && u[0].z === 5 && u[0].since === hEnd - 3 * H && u[0].hours === 2
-			&& u[1].series === "hw.inlet" && u[1].z === 4 && u[1].since === hEnd - 4 * H && u[1].hours === 3 && !j(u).includes(S), j(u));
+			u.length === 2 && u[0].series === `vm.${A}.cpu` && u[0].label === "guest-a CPU" && u[0].z === 4 && u[0].since === hEnd - 3 * H && u[0].hours === 2
+			&& u[1].series === "hw.inlet" && u[1].z === 3.4 && u[1].since === hEnd - 4 * H && u[1].hours === 3 && !j(u).includes(S), j(u));
 		const hourly1 = seen.filter((s) => s.maxPoints !== undefined && s.maxPoints < 1000 && s.steps.length);
 		check("capacity route unusual: the baseline is read from the hourly tier (every such read answered at step 1h)",
 			hourly1.length > 0 && hourly1.every((s) => s.steps.every((x) => x === "1h")), j(seen));
@@ -395,9 +415,9 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 		const rwy = c?.runway;
 		check("capacity route runway: storage full_on from the forecast (about 50 days), vm_slots RAM-bound from the running non-sandbox median (44 / 6 = 7)",
 			rwy?.storage?.[0]?.uuid === SR && /^\d{4}-\d{2}-\d{2}$/.test(rwy.storage[0].full_on ?? "") && rwy.vm_slots?.n === 7 && rwy.vm_slots.bound === "ram" && rwy.vm_slots.size_gib === 6, j(rwy));
-		// Thermal margin: hw.inlet against 60 C. Window p95 (23 judged hours incl. 3 at 48) = 48 -> 12; previous 4 weeks p95 = 42 -> 18.
+		// Thermal margin: hw.inlet against 60 C. Window p95 (23 judged hours incl. 3 at 50) = 50 -> 10; previous 4 weeks p95 = 42 -> 18.
 		check("capacity route runway: thermal margin from hourly p95 against the monitor's limit, with the 4-week change",
-			rwy?.thermal_margin?.sensor === "hw.inlet" && rwy.thermal_margin.margin_c === 12 && rwy.thermal_margin.change_4w === -6, j(rwy?.thermal_margin));
+			rwy?.thermal_margin?.sensor === "hw.inlet" && rwy.thermal_margin.margin_c === 10 && rwy.thermal_margin.change_4w === -8, j(rwy?.thermal_margin));
 		const nl: any = await capacityView(new URLSearchParams(), deps({ limits: undefined }));
 		check("capacity route runway: no critical limits from the monitor gives thermal margin null with why", nl?.runway?.thermal_margin?.margin_c === null && typeof nl.runway.thermal_margin.why === "string", j(nl?.runway?.thermal_margin));
 		xoDown = true;

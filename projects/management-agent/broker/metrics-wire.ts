@@ -510,7 +510,7 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 			? "no complete hour in the window to judge"
 			: scan.scored === 0
 			? "not enough history: no series has a week of same-hour readings in the 30 days before the window"
-			: `${scan.scored} series judged hour by hour against their own median at the same hour of day over the 30 days before (hourly means; z in MAD units, listed at |z| >= 3 for 2 hours or more)`,
+			: `${scan.scored} series judged hour by hour against their own median at the same hour of day over the 30 days before (hourly means; robust z = deviation / (1.4826 x MAD), listed at |z| >= 3 for 2 hours or more)`,
 		runway: "storage dates from the 7-day forecast; VM slots from the median running non-sandbox VM, RAM headroom and at most 4 vCPUs per thread; thermal margin = critical limit (iLO) minus the hourly 95th percentile, against the 4 weeks before",
 		cpu_p95: "host CPU = sum over running non-sandbox VMs of vm.<uuid>.cpu (percent of the VM's vCPUs) x vCPUs / host threads; 95th percentile over the window (no host CPU series exists)",
 		tier: steps.size ? `history read from the ${[...steps].sort().join(", ")} tier (raw within 48 h, else 5-minute or hourly means)` : "no history in the window",

@@ -2676,7 +2676,7 @@ async function selftest(): Promise<number> {
 		const hist: { series: string; at: number; value: number }[] = [];
 		for (let h = hN - 32 * 24; h < hN; h++) {
 			const n = [-2, 0, 2][Math.floor((h - (hN - 32 * 24)) / 24) % 3], hot = h >= hN - 4 && h <= hN - 2;
-			hist.push({ series: "hw.cpu2", at: h * HR + 60e3, value: hot ? 48 : 40 + n }, { series: `vm.${VH}.mem_used_mib`, at: h * HR + 60e3, value: hot ? 4096 : 2048 + 64 * n });
+			hist.push({ series: "hw.cpu2", at: h * HR + 60e3, value: hot ? 50 : 40 + n }, { series: `vm.${VH}.mem_used_mib`, at: h * HR + 60e3, value: hot ? 4096 : 2048 + 64 * n });
 		}
 		for (let h = hN - 7 * 24; h < hN; h++) hist.push({ series: `sr.${SRU}.used`, at: h * HR, value: (40 - (hN - h) / 24) * 2 ** 30 });
 		cs.add(hist); cs.rollup();
@@ -2692,8 +2692,8 @@ async function selftest(): Promise<number> {
 		// Task 6a: the unusual list and the runway block come through the server's scrubbing intact (uuid, date shape, reasons).
 		const uz = fj?.unusual ?? [];
 		check("capacity route: unusual and runway through the real server (labelled entries, z, since, the SR's full_on date, VM slots and the thermal reason intact)",
-			uz.length === 2 && uz.some((x: any) => x.series === `vm.${VH}.mem_used_mib` && x.label === "guest-h memory" && x.z === 16 && x.direction === "up" && x.since === (hN - 4) * HR)
-			&& uz.some((x: any) => x.series === "hw.cpu2" && x.label === "CPU 2 temperature" && x.z === 4)
+			uz.length === 2 && uz.some((x: any) => x.series === `vm.${VH}.mem_used_mib` && x.label === "guest-h memory" && x.z === 10.8 && x.direction === "up" && x.since === (hN - 4) * HR)
+			&& uz.some((x: any) => x.series === "hw.cpu2" && x.label === "CPU 2 temperature" && x.z === 3.4)
 			&& fj.runway?.storage?.[0]?.uuid === SRU && /^\d{4}-\d{2}-\d{2}$/.test(fj.runway.storage[0].full_on ?? "") && fj.runway.vm_slots?.n === 5 && fj.runway.vm_slots.bound === "ram"
 			&& fj.runway.thermal_margin?.margin_c === null && typeof fj.runway.thermal_margin.why === "string",
 			`${JSON.stringify(fj?.runway)} ${JSON.stringify(fj?.unusual)}`);

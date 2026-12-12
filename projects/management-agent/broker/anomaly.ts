@@ -6,10 +6,13 @@
 // judged window (a backup at 02:00 every night is normal at 02:00, not at 14:00). The baseline is robust: median and MAD
 // (median absolute deviation), so a few earlier incidents inside the 30 days do not widen "normal" the way a standard
 // deviation would.
-//   z = (value - median) / max(MAD, floor)
-// z is in plain MAD units, NOT scaled by 1.4826 to a standard deviation: the spec's test case "+4 MAD for 3 hours is listed"
-// at the threshold |z| >= 3 only holds that way. So |z| >= 3 is about 2 standard deviations for normal noise; requiring 2
-// consecutive hours keeps single noisy hours out.
+//   z = (value - median) / max(1.4826 x MAD, floor)
+// Ruling L (2026-12-12): the standard robust z-score, where 1.4826 x MAD estimates the standard deviation for normal noise,
+// so |z| >= 3 means about 3 standard deviations (+5 MAD is z 3.4, listed; +4 MAD is z 2.7, not). The plain-MAD form first
+// built listed a pure-noise series in 25-33 % of 24 h windows; the self-test now bounds that at 10 % (seeded noise).
+// Judgement calls the owner's controller confirmed (Task 6a, concern 2): the floors below; at least 7 same-hour days of
+// baseline; the hour of day in local time; and the thermal margin (capacity.ts) leaving out hw.ctrl (ssacli: no iLO limit)
+// and hw.pcizone.max (the highest of several zones: no one limit is its own).
 // Limits worth knowing:
 //  - The floor (scaleFloor) stops a series whose MAD is 0 or tiny (integer iLO temperatures, an idle disk at night) from
 //    dividing by zero or listing a trivial wobble as z = 1000. The floors are judgement calls, named below.
@@ -29,6 +32,8 @@ export const Z_MIN = 3;
 export const RUN_MIN = 2;
 export const MIN_BASELINE = 7;
 export const TOP = 3;
+/** MAD -> standard deviation for normal data (Ruling L: the standard robust z-score). */
+export const MAD_TO_SD = 1.4826;
 /** Hours before the window in which a run may have started (its `since` is exact up to this far back). */
 export const LOOKBACK_HOURS = 24;
 
@@ -44,7 +49,7 @@ export type UnusualInput = {
 };
 
 /**
- * The smallest MAD a series is judged with, in its own unit. Judgement calls (recorded in the Task 6a report):
+ * The smallest scale (1.4826 x MAD) a series is judged with, in its own unit. Judgement calls (recorded in the Task 6a report):
  * temperatures 1 C (the iLO reads whole degrees), CPU 2 percentage points, memory 64 MiB, disk and network 512 KiB/s
  * (so z >= 3 needs a sustained 1.5 MiB/s above the usual at that hour). Anything else 1 unit.
  */
@@ -81,7 +86,7 @@ function scan(name: string, label: string, points: Series, hStart: number, hEnd:
 	for (const [k, vs] of byHour) {
 		if (vs.length < MIN_BASELINE) continue;
 		const med = median(vs);
-		stats.set(k, { med, scale: Math.max(median(vs.map((v) => Math.abs(v - med))), floor) });
+		stats.set(k, { med, scale: Math.max(MAD_TO_SD * median(vs.map((v) => Math.abs(v - med))), floor) });
 	}
 	let scored = false, best: Unusual | null = null;
 	let cur: { start: number; last: number; dir: 1 | -1; peak: number } | null = null;
