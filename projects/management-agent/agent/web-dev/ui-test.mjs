@@ -468,6 +468,61 @@ check("availability cell: planned downtime never paints the figure; unplanned do
 await ev(`(window.__mock.availVariant.v = "ok", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(900);
 
+// ---- Incident reports (roadmap 2.3, Task 6): the Watch tab's | REPORTS list and the report view with its swimlane timeline.
+// Fixtures (web-dev/fixtures.js MOCK_REPORTS): A closed on lab-a and lab-b with every kind of mark and a next-step verb;
+// B open on the host with no facts yet; C a closed known pattern with no verb. Guest text carries markup on purpose.
+const REP_A = "rep-mio0a1b2-0", REP_C = "rep-mio00001-0";
+for (const theme of ["dark", "light"]) {
+	await go(`file://${MOCK}#theme=${theme}&tab=watch`, 2200);
+	check(`reports (${theme}): the Watch tab lists the fixture reports under | REPORTS with the mode`,
+		(await ev(`document.querySelector("#reports-label")?.textContent ?? null`)) === "reports · observe · 3" && (await ev(`document.querySelectorAll("#reports tr.rep-row").length`)) === 3,
+		await ev(`document.querySelector("#reports")?.textContent.slice(0, 160) ?? "no #reports"`));
+}
+check("reports: a row shows state, kind, scope, opened (2026.12.12 19:18 style), minutes, alerts and guests down; open first",
+	(await ev(`[...document.querySelectorAll("#reports thead th")].map((t) => t.textContent).join()`)) === "state,kind,scope,opened,min,alerts,guests down"
+	&& (await ev(`document.querySelector("#reports tr.rep-row .status")?.textContent`)) === "open"
+	&& /^\d{4}\.\d\d\.\d\d \d\d:\d\d$/.test(await ev(`document.querySelectorAll("#reports tr.rep-row")[1].children[3].textContent`)));
+check("reports: a known pattern is marked on its row, and guests down reads unknown without complete facts",
+	(await ev(`document.querySelectorAll("#reports tr.rep-row .rep-known").length`)) === 1 && (await ev(`document.querySelectorAll("#reports tr.rep-row")[2].children[6].textContent`)) === "unknown");
+await ev(`document.querySelector('#reports tr.rep-row[data-id="${REP_A}"]').click(), true`); await wait(700);
+check("report view: a click on a row opens the report (header, spoken line, figure, facts, cause, memory, next step)",
+	(await ev(`!!document.querySelector("#report-view") && !document.querySelector("#reports")`)) === true
+	&& (await ev(`[...document.querySelectorAll("#report-view .section-label")].map((l) => l.textContent.split(" ·")[0]).join()`)) === "report,timeline,facts,cause (probably),memory,next step",
+	await ev(`[...document.querySelectorAll("#report-view .section-label")].map((l) => l.textContent).join() || "no view"`));
+check("report view: the timeline has one row for the host plus one per VM in scope, in a [ FIG. 1 ] window card",
+	(await ev(`[...document.querySelectorAll("#report-view svg.rep-tl .tl-row .tl-label")].map((t) => t.textContent).join()`)) === "host,lab-a,lab-b"
+	&& (await ev(`[...document.querySelectorAll("#report-view figure.window .window-bar span")].map((s) => s.textContent).join("|")`)) === "[>_] timeline|[ FIG. 1 ]|30 min");
+check("report view: marks for alerts, the recovery, the plan, actions, the outage and the temperature trace (one highlighted)",
+	(await ev(`["tl-alert","tl-recovery","tl-plan","tl-action","tl-outage","tl-temp"].map((c) => document.querySelectorAll("#report-view svg.rep-tl ." + c).length).join()`)) === "2,1,1,2,2,2"
+	&& (await ev(`document.querySelectorAll("#report-view svg.rep-tl .tl-temp.hot").length`)) === 1 && (await ev(`document.querySelectorAll("#report-view svg.rep-tl .tl-outage.planned").length`)) === 1,
+	await ev(`["tl-alert","tl-recovery","tl-plan","tl-action","tl-outage","tl-temp"].map((c) => document.querySelectorAll("#report-view svg.rep-tl ." + c).length).join()`));
+check("report view: the timeline's colours come from classes (the alert in the warning text colour, the planned outage hatched), no style attribute",
+	(await ev(`getComputedStyle(document.querySelector("#report-view .tl-alert")).stroke === (() => { const p = document.createElement("span"); p.style.color = "var(--warning-text)"; document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; })()`)) === true
+	&& /^url\(/.test(await ev(`document.querySelector("#report-view .tl-outage.planned").getAttribute("fill") ?? ""`)) && (await ev(`document.querySelectorAll("#report-view [style]").length`)) === 0);
+check("report view: a cause line with markup is shown as text, labelled CAUSE (PROBABLY), apart from the facts",
+	(await ev(`(() => { const c = document.querySelector("#report-cause .rep-cause-line"); return !!c && c.textContent.includes("<b>x</b>") && !c.querySelector("b"); })()`)) === true
+	&& (await ev(`getComputedStyle([...document.querySelectorAll("#report-view .section-label")].find((l) => l.textContent.startsWith("cause"))).textTransform`)) === "uppercase");
+check("report view: dropped cause lines are counted with their reason, never shown",
+	(await ev(`document.querySelector("#report-cause-dropped")?.textContent ?? null`)) === "1 cause line dropped: named a VM outside this incident" && (await ev(`document.querySelector("#report-view").textContent.includes("DROPPEDLINE")`)) === false);
+check("report view: alert texts and fact lines with markup stay text (no element, no script ran)",
+	(await ev(`document.querySelectorAll("#report-view img, #report-view b").length`)) === 0 && (await ev(`window.__xss === undefined`)) === true && (await ev(`document.querySelector("#report-view").textContent.includes("<img")`)) === true);
+check("report view: the spoken line and the memory are shown", /^VM incident closed after 22 minutes/.test(await ev(`document.querySelector("#report-spoken")?.textContent ?? ""`)) && /seen before 2 times/.test(await ev(`document.querySelector("#report-memory")?.textContent ?? ""`)));
+const prompt0 = await ev(`document.querySelector("#prompt").value`), sent0 = await ev(`document.querySelectorAll("#transcript .msg").length`);
+await ev(`document.querySelector("#report-propose").click(), true`); await wait(300);
+check("report view: 'propose' pre-fills the composer with the verb and the report id, and sends nothing",
+	/^Propose vm_clean_reboot/.test(await ev(`document.querySelector("#prompt").value`)) && (await ev(`document.querySelector("#prompt").value`)).includes(REP_A) && (await ev(`document.querySelectorAll("#transcript .msg").length`)) === sent0,
+	`${prompt0} -> ${await ev(`document.querySelector("#prompt").value`)}`);
+await ev(`(document.querySelector("#prompt").value = "", true)`);
+await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="watch"]').click(), true`); await wait(900);
+check("report view: the open report survives a repaint of the Watch tab", (await ev(`document.querySelector("#report-view")?.dataset.id ?? null`)) === REP_A);
+await ev(`document.querySelector("#report-back").click(), true`); await wait(700);
+check("report view: 'back' returns to the Watch tab with the list", (await ev(`!!document.querySelector("#reports") && !document.querySelector("#report-view")`)) === true);
+await ev(`document.querySelector('#reports tr.rep-row[data-id="${REP_C}"]').click(), true`); await wait(700);
+check("report view: no 'propose' button when the next step names no verb; incomplete facts are said, guests down unknown",
+	(await ev(`document.querySelectorAll("#report-propose").length`)) === 0 && /facts incomplete: availability/.test(await ev(`document.querySelector("#report-view").textContent`)), await ev(`document.querySelector("#report-view")?.textContent.slice(0, 300) ?? ""`));
+await ev(`document.querySelector("#report-back").click(), true`); await wait(500);
+
 // ---- Task 7: the Intersect house style, audited on computed styles ---------------------------------------------------
 // Each rule is checked in BOTH themes over the views the owner looks at most (fleet table, inspector on its History and
 // Overview tabs, approvals card (in the chat column of every view), host tab with metrics and Arc gaps, Watch feed,
@@ -517,7 +572,7 @@ const STYLE_AUDIT = String.raw`(() => {
 	};
 	return true;
 })()`;
-const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["network", "tab=network"]];
+const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=rep-mio0a1b2-0"], ["network", "tab=network"]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
 const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
 const colouredSeen = { dark: {}, light: {} };
@@ -535,6 +590,17 @@ for (const theme of ["dark", "light"]) for (const [view, q] of STYLE_VIEWS) {
 	if (view === "fleet") { // focus states: a focused input must not grow a shadow either
 		for (const sel of ["#fleet-q", "#prompt"]) { await ev(`(document.querySelector("${sel}").focus(), true)`); await wait(150); for (const x of await ev(`window.__style.shadows()`)) styleFound.shadows.push(`${view}/${theme} (${sel} focused): ${x}`); }
 		await ev(`(document.activeElement.blur(), true)`);
+	}
+}
+// Incident reports Task 6: the report view at 1440 x 900 in both themes (panel in focus mode), for the task report when
+// UI_SHOT_DIR is set. Scratch only: a new image is refused by the pre-commit hook until the owner reviews it.
+if (process.env.UI_SHOT_DIR) {
+	const { writeFileSync, mkdirSync } = await import("node:fs");
+	mkdirSync(process.env.UI_SHOT_DIR, { recursive: true });
+	for (const theme of ["dark", "light"]) {
+		await go(`file://${MOCK}#theme=${theme}&tab=watch&focus=1&report=rep-mio0a1b2-0`, 2600);
+		const r = await send("Page.captureScreenshot", { format: "png" });
+		writeFileSync(join(process.env.UI_SHOT_DIR, `report-${theme}.png`), Buffer.from(r.result.data, "base64"));
 	}
 }
 const uniq = (a) => [...new Set(a)];
@@ -603,7 +669,12 @@ check("served: outcomes read all clear / re-investigated, and the folded duties 
 check("served: an incident's why is shown as text, never as markup", (await ev(`(() => { const c = document.querySelectorAll("#incidents tr.inc-row")[2].children[2]; return c.textContent === "<b>kernel</b> work" && c.querySelector("b") === null; })()`)) === true);
 // Incon item 7: failing lock/plan reads show as one plain-text line in the block (not a row, not a section label).
 check("served: failing lock/plan reads show as 'lock/plan reads failing since HH:MM UTC (N)', plain text", (await ev(`(() => { const e = document.querySelector("#incidents #incidents-reads"); return !!e && /^lock\\/plan reads failing since \\d\\d:\\d\\d UTC \\(15\\)$/.test(e.textContent) && e.children.length === 0 && !e.classList.contains("section-label"); })()`)) === true);
-check("served: the Incidents block sits between the standing duties and the reports", (await ev(`(() => { const labels = [...document.querySelectorAll("#tab-watch .section-label")].map((l) => l.textContent.split(" ·")[0]); return labels.join(); })()`)) === "standing duties,incidents,reports");
+check("served: the Incidents block, then the incident reports, sit between the standing duties and the feed", (await ev(`(() => { const labels = [...document.querySelectorAll("#tab-watch .section-label")].map((l) => l.textContent.split(" ·")[0]); return labels.join(); })()`)) === "standing duties,incidents,reports,feed");
+// Incident reports Task 6: the report view and its timeline (web/timeline.js, served as a root module) under the CSP.
+await ev(`document.querySelector('#reports tr.rep-row[data-id="rep-mio0a1b2-0"]').click(), true`); await wait(900);
+check("served: the report view draws its timeline under the CSP (host plus two VM rows, the hatch painted by the pattern)",
+	(await ev(`document.querySelectorAll("#report-view svg.rep-tl .tl-row").length`)) === 3 && (await ev(`!!document.querySelector("#report-view svg.rep-tl pattern path")`)) === true);
+await ev(`document.querySelector("#report-back").click(), true`); await wait(500);
 await key("h"); await wait(700);
 check("served: the hardware section renders with its controller bar under the CSP", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "56.25%" && (await ev(`document.querySelectorAll("#hw .hw-fan").length`)) === 7);
 check("served: sparklines and the trends chart draw under the CSP (SVG with class styling only)", (await ev(`document.querySelectorAll("#hw .hw-spark svg.spark").length`)) >= 11 && (await ev(`document.querySelectorAll("#hw-trends path.ch-line").length`)) === 4 && (await ev(`getComputedStyle(document.querySelector("#hw-trends path.ch-line")).stroke`)) !== "none");

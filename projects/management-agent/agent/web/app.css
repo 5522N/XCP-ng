@@ -498,3 +498,49 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .trend-card .window-bar { color: var(--ink-2); }
 .trend-card .window-body { display: grid; gap: var(--sp-2); padding: var(--sp-3); }
 .trend-note, .trend-steps { overflow-wrap: anywhere; }
+
+/* Incident reports (roadmap 2.3, Task 6): the Watch tab's | REPORTS list and the report view with its swimlane timeline
+   (timeline.js). Tokens only, no new colours, no shadows: an open report's state word uses the warning text colour, a closed
+   one the success text colour; timeline marks use the status text colours (alert = warning, recovery = success, outage =
+   error), ink for plans and actions, grey for the temperature lines and the one lime highlight for the hottest series. */
+.status.warn { color: var(--warning-text); } .status.warn::before { background: var(--warning); }
+.rep-row { cursor: pointer; }
+.rep-row:hover > td { background: var(--chip); }
+.rep-row:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.rep-view { display: grid; gap: var(--sp-3); }
+.rep-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.rep-scope { font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--ink-2); }
+.rep-meta { margin: 0; }
+.rep-spoken { margin: 0; max-width: 68ch; font-family: var(--font-sans); font-size: 18px; line-height: 1.4; color: var(--ink); }
+.rep-fig { margin: 0; }
+.rep-fig .window-bar { color: var(--ink-2); }
+.rep-fig .window-body { display: grid; gap: var(--sp-2); padding: var(--sp-3); }
+.rep-facts, .rep-sub { display: grid; gap: var(--sp-2); }
+.rep-cause { display: grid; gap: var(--sp-2); }
+.rep-cause-line { max-width: 68ch; color: var(--ink); }
+.rep-memory, .rep-next { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.rep-memory > .hint { flex-basis: 100%; }
+.rep-tl { display: block; width: 100%; max-width: 1040px; height: auto; overflow: visible; }
+.rep-tl line, .rep-tl path, .rep-tl rect { vector-effect: non-scaling-stroke; }
+.tl-label { font-family: var(--font-mono); font-size: 11px; fill: var(--ink-2); }
+.tl-tick, .tl-more { font-family: var(--font-mono); font-size: 10px; fill: var(--muted); font-variant-numeric: tabular-nums lining-nums; }
+.tl-lane { stroke: var(--hairline); stroke-width: 1; }
+.tl-axis-line { stroke: var(--data-axis); stroke-width: 1; }
+.tl-grid { stroke: var(--data-grid); stroke-width: 1; }
+.tl-alert { stroke: var(--warning-text); stroke-width: 2; }
+.tl-recovery { stroke: var(--success-text); stroke-width: 2; }
+.tl-action { stroke: var(--ink); stroke-width: 1.5; }
+.tl-plan { fill: var(--ink); }
+/* A planned outage takes its fill from the SVG's own hatch pattern (fill="url(#…)"), so CSS must not set its fill. */
+.tl-outage:not(.planned) { fill: var(--error-text); }
+.tl-outage.planned { stroke: var(--error-text); stroke-width: 1; }
+.tl-hatch-line { stroke: var(--error-text); stroke-width: 2; }
+.tl-temp { fill: none; stroke: var(--data-muted-3); stroke-width: 1.25; stroke-linejoin: round; stroke-linecap: round; }
+.tl-temp.hot { stroke: var(--data-accent); stroke-width: 2; }
+.tl-legend { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-4); margin: 0; padding: 0; list-style: none; font-family: var(--font-mono); font-size: 11px; color: var(--ink-2); }
+.tl-legend .sw { display: inline-block; width: 10px; height: 10px; margin-right: 6px; vertical-align: -1px; }
+.tl-sw-alert { background: var(--warning-text); } .tl-sw-recovery { background: var(--success-text); }
+.tl-sw-plan, .tl-sw-action { background: var(--ink); } .tl-sw-action { width: 2px !important; }
+.tl-sw-outage { background: var(--error-text); }
+.tl-sw-planned { background: repeating-linear-gradient(45deg, var(--error-text) 0 2px, transparent 2px 5px); border: 1px solid var(--error-text); }
+.tl-sw-temp { background: var(--data-muted-3); height: 2px !important; } .tl-sw-hot { background: var(--data-accent); height: 2px !important; }

@@ -5,6 +5,7 @@
 import { $, $$, h, api, view, fmtDate, fmtMonth, kv, bar, md, hooks } from "./core.js";
 import { sparkline, chart, seriesClass } from "./metrics.js";
 import { renderApprovals } from "./approvals.js";
+import { timelineSvg } from "./timeline.js";
 
 export const panelCache = {};
 
@@ -404,10 +405,146 @@ function incidentsBlock(inc) {
 				h("td", {}, h("span", { class: `status ${tone(String(r.outcome ?? ""))}`, text: String(r.outcome ?? "") })))))));
 }
 
-// Standing duties (phase 4b): each duty's latest status, then the feed of alerts and recoveries, newest first.
+// ---- incident reports (roadmap 2.3, Task 6): the | REPORTS list in the Watch tab and the report view ------------------------
+// The agent's /api/view/reports and /api/view/report/<id> (agent src/reports-view.ts). Alert texts, action and iLO lines and
+// outage causes can quote guests, the iLO or the model: every value is set as TEXT (h's `text`, i.e. textContent), never as
+// HTML; the timeline (timeline.js) keeps the same rule. The report view replaces the Watch tab's body until "back" is pressed,
+// and stays open across the 60-second repaints (reportState.open). Nothing here changes anything: "propose" only pre-fills
+// the composer (hooks.askAbout), the owner sends it, and any plan the agent then proposes still waits for Touch ID.
+const reportState = { open: null };
+/** Open one report's view in the Watch tab (row click, the mock-up's &report=). */
+export function openReport(id) {
+	reportState.open = typeof id === "string" && id ? id : null;
+	if (hooks.currentTab() === "watch") return renderWatch();
+	hooks.showTab("watch");
+}
+hooks.openReport = openReport;
+const REP_STATUS = { open: ["open", "warn"], "needs-you": ["needs you", "fail"], closed: ["closed", "ok"] };
+const scopeText = (sc) => (sc === "host" ? "host" : Array.isArray(sc) && sc.length ? sc.map((v) => clip(v, 40)).join(", ") : "—");
+const repStatus = (st) => { const [word, cls] = REP_STATUS[st] ?? [clip(st, 20) || "?", "info"]; return h("span", { class: `status ${cls}`, text: word }); };
+/** Minutes as the figure caption writes a span: "30 min", "5 h". */
+const spanWords = (ms) => { const m = Math.max(0, Math.round(ms / 60_000)); return m < 120 ? `${m} min` : `${Math.round(m / 60)} h`; };
+
+/** The | REPORTS section: one row per report (open first), a click opens it. Null for an older agent (no answer). */
+function reportsBlock(rl) {
+	if (!rl || typeof rl !== "object" || rl.error) return null;
+	const rows = Array.isArray(rl.reports) ? rl.reports : [];
+	const label = h("div", { id: "reports-label", class: "section-label", text: `reports · ${rl.mode ?? "?"} · ${rows.length}` });
+	if (!rows.length) return h("div", { id: "reports" }, label, h("div", { class: "hint", text: rl.mode === "off" ? "Incident reports are off (AGENT_REPORTS=off) or not wired in yet." : "No incident report yet. Each episode of alerts becomes one report here." }));
+	return h("div", { id: "reports" }, label,
+		h("table", { class: "table rep-table" }, h("thead", {}, h("tr", {}, ...["state", "kind", "scope", "opened", "min", "alerts", "guests down"].map((t) => h("th", { ...(["min", "alerts", "guests down"].includes(t) ? { class: "n" } : {}), text: t })))),
+			h("tbody", {}, rows.map((r) => h("tr", { class: "rep-row", "data-id": String(r.id ?? ""), tabindex: "0", title: r.spoken ? clip(r.spoken, 200) : "open the report",
+				onclick: () => openReport(String(r.id ?? "")), onkeydown: (ev) => { if (ev.key === "Enter") { ev.preventDefault(); openReport(String(r.id ?? "")); } } },
+				h("td", {}, repStatus(r.status)),
+				h("td", {}, h("span", { text: clip(r.kind, 20) }), r.knownPattern ? [" ", h("span", { class: "tag muted rep-known", text: "known pattern" })] : null),
+				h("td", { text: scopeText(r.scope) }),
+				h("td", { class: "mono", text: fmtDate(r.opened) }),
+				h("td", { class: "n", text: typeof r.minutes === "number" ? String(r.minutes) : "open" }),
+				h("td", { class: "n", text: String(r.alerts ?? 0) }),
+				h("td", { class: "n", text: typeof r.guestsDown === "number" ? String(r.guestsDown) : "unknown" }))))));
+}
+
+/** A small facts table (header words, rows of text cells); null when there are no rows. */
+function factTable(title, heads, rows, numCols = []) {
+	if (!rows.length) return null;
+	return h("div", { class: "rep-sub" }, h("div", { class: "label muted", text: title }),
+		h("table", { class: "table compact-table" }, h("thead", {}, h("tr", {}, heads.map((t, i) => h("th", { ...(numCols.includes(i) ? { class: "n" } : {}), text: t })))),
+			h("tbody", {}, rows.map((cells) => h("tr", {}, cells.map((c, i) => (c instanceof Node ? h("td", {}, c) : h("td", { class: numCols.includes(i) ? "n" : i === 0 ? "mono" : null, text: String(c ?? "") }))))))));
+}
+
+/** The report view: header, spoken line, the timeline figure, the facts, then the cause (apart from the facts), memory and
+ *  the next step. `d` is the agent's /api/view/report/<id> answer. */
+function reportView(d) {
+	const back = h("button", { type: "button", class: "btn ghost", id: "report-back", text: "← watch", onclick: () => { reportState.open = null; renderWatch(); } });
+	const f = d.facts && typeof d.facts === "object" ? d.facts : null;
+	const items = Array.isArray(d.items) ? d.items : [];
+	const spanMs = f ? Date.parse(f.span?.to) - Date.parse(f.span?.from) : (Date.parse(d.closed ?? "") || Date.now()) - Date.parse(d.opened);
+	const meta = [["opened", fmtDate(d.opened)], ["closed", d.closed ? `${fmtDate(d.closed)} · ${d.minutes ?? "?"} min` : "still open"], ["alerts", String(d.alerts ?? 0)],
+		["guests down", typeof d.guestsDown === "number" ? String(d.guestsDown) : "unknown"], ...(d.serious ? [["serious event", `${clip(d.serious.kind, 20)} at ${fmtDate(d.serious.at)}`]] : []),
+		...(Array.isArray(d.links) && d.links.length ? [["linked", d.links.map((l) => clip(l, 30)).join(", ")]] : [])];
+	const legend = h("ul", { class: "tl-legend" }, [["alert", "alert"], ["recovery", "recovery"], ["plan", "plan"], ["action", "autopilot / guard / hardware action"], ["outage", "guest outage"], ["planned", "planned outage"], ["temp", "temperature"], ["hot", "hottest series"]]
+		.map(([k, t]) => h("li", {}, h("span", { class: `sw tl-sw-${k}` }), t)));
+	const fig = h("figure", { class: "window rep-fig" },
+		h("figcaption", { class: "window-bar" }, h("span", { text: "[>_] timeline" }), h("span", { text: "[ FIG. 1 ]" }), h("span", { text: Number.isFinite(spanMs) ? spanWords(spanMs) : "" })),
+		h("div", { class: "window-body" }, timelineSvg(d, f, { now: Date.now(), label: `timeline of incident report ${clip(d.id, 40)}` }), legend));
+
+	// Facts: built in code by the agent; text cells are data (set as text).
+	const factsEls = [];
+	if (!f) factsEls.push(h("div", { class: "hint", text: "Facts are built when the report closes (and refreshed while it is open)." }));
+	else if (!f.complete) factsEls.push(h("div", { class: "hint err", text: `facts incomplete: ${(Array.isArray(f.missing) ? f.missing : []).map((m) => clip(m, 30)).join(", ") || "?"} could not be read` }));
+	const tm = (v) => fmtDate(v).slice(11) || "—";
+	factsEls.push(factTable("alerts and recoveries", ["time", "duty", "level", "vm", "text"], items.map((i) => [tm(i.at), clip(i.duty, 20), h("span", { class: `status ${i.level === "alert" ? "fail" : i.level === "recovered" ? "ok" : "info"}`, text: clip(i.level, 12) }), clip(i.scope ?? "", 40), clip(i.text, 300)])));
+	if (d.itemsDropped > 0) factsEls.push(h("div", { class: "hint", text: `${d.itemsDropped} more alert${d.itemsDropped === 1 ? "" : "s"} counted, not kept (a storm)` }));
+	if (f) {
+		factsEls.push(
+			factTable("plans", ["time", "plan", "verb", "vm", "status"], (f.plans ?? []).map((p) => [tm(p.at), clip(p.id, 40), clip(p.verb, 30), clip(p.vm ?? "", 40), clip(p.status, 20)])),
+			factTable("actions", ["time", "source", "text"], (f.actions ?? []).map((a) => [tm(a.at), clip(a.source, 12), clip(a.text, 300)])),
+			factTable("iLO log", ["time", "log", "text"], (f.iloLines ?? []).map((a) => [tm(a.at), clip(a.log, 4), clip(a.text, 300)])),
+			factTable("guest outages", ["from", "vm", "to", "min", "class", "cause"], (f.outages ?? []).map((o) => [tm(o.from), clip(o.vm, 40), o.to ? tm(o.to) : "still down", String(o.minutes ?? ""), clip(o.cls, 20), clip(o.cause, 200)]), [3]),
+			factTable("temperatures", ["series", "min C", "max C"], (f.temps ?? []).map((t) => [clip(t.series, 40), String(t.min), String(t.max)]), [1, 2]));
+		const gd = (f.guestsDown ?? []).filter((g) => g.minutes > 0);
+		factsEls.push(h("div", { class: "hint", text: f.complete ? (gd.length ? `guests down: ${gd.map((g) => `${clip(g.vm, 40)} ${g.minutes} min`).join(", ")}` : "no guest was down") : "guests down: unknown (facts incomplete)" }));
+	}
+
+	// The cause: the model's reading, checked in code against the facts; at most three lines, shown apart from the facts.
+	const c = d.cause && typeof d.cause === "object" ? d.cause : { lines: [], dropped: 0, why: [] };
+	const lines = Array.isArray(c.lines) ? c.lines : [];
+	const dropped = Number(c.dropped) || 0;
+	const cause = h("div", { id: "report-cause", class: "rep-cause" },
+		lines.length ? lines.map((l) => h("div", { class: "rep-cause-line", text: clip(l, 200) })) : h("div", { class: "hint", text: d.status === "closed" ? "none (the model gave no cause, or none passed the check)" : "not yet: the cause is asked for when the report opens and closes" }),
+		dropped ? h("div", { id: "report-cause-dropped", class: "hint", text: `${dropped} cause line${dropped === 1 ? "" : "s"} dropped${Array.isArray(c.why) && c.why.length ? `: ${c.why.map((w) => clip(w, 80)).join("; ")}` : ""}` }) : null,
+		h("div", { class: "hint", text: "The model's reading, probably; a line naming a VM, plan, duty or time the facts cannot vouch for is dropped." }));
+
+	const m = d.memory && typeof d.memory === "object" ? d.memory : null;
+	const memory = h("div", { id: "report-memory", class: "rep-memory" },
+		!m ? h("span", { class: "hint", text: "No memory yet: written when the report closes." })
+			: [h("span", { text: m.seen ? `seen before ${m.seen} time${m.seen === 1 ? "" : "s"}${m.last ? `, last ${fmtDate(m.last.at)}, closed after ${m.last.minutes ?? "?"} min, resolved by ${clip(m.last.resolvedBy, 20)}` : ""}` : "not seen before" }),
+				...(m.knownPattern ? [" ", h("span", { class: "tag muted", text: "known pattern" })] : []),
+				m.last?.cause ? h("div", { class: "hint", text: `cause then (probably): ${clip(m.last.cause, 200)}` }) : null]);
+
+	const n = d.next && typeof d.next === "object" ? d.next : null;
+	const names = Array.isArray(d.scope) && d.scope.length ? d.scope.map(String) : ["the host"];
+	const propose = () => hooks.askAbout(names, `Propose ${n.verb} as the next step of incident report ${d.id}${Array.isArray(d.scope) && d.scope.length ? ` for ${d.scope.join(", ")}` : ""}${n.record ? ` (it worked ${n.record.ok} of ${n.record.of} times before)` : ""}. Prepare the plan for my Touch ID; run nothing else. `);
+	const next = h("div", { id: "report-next", class: "rep-next" },
+		// (h() flattens one level of children: the optional pair is spread, not nested.)
+		n ? [h("span", { text: clip(n.line, 200) }), ...(n.verb ? [" ", h("button", { type: "button", class: "btn", id: "report-propose", title: "Pre-fill the message box with this request; nothing is sent or approved until you act", text: `propose ${clip(n.verb, 30)}`, onclick: propose })] : [])]
+			: h("span", { class: "hint", text: "No next step suggested." }));
+
+	return h("div", { id: "report-view", class: "rep-view", "data-id": String(d.id ?? "") },
+		h("div", { class: "row tight" }, back),
+		h("div", { class: "section-label", text: `report · ${clip(d.id, 40)}` }),
+		h("div", { class: "rep-head" }, repStatus(d.status), h("span", { class: "tag muted", text: clip(d.kind, 20) }), d.knownPattern ? h("span", { class: "tag muted", text: "known pattern" }) : null, h("span", { class: "rep-scope", text: scopeText(d.scope) })),
+		h("dl", { class: "rep-meta" }, meta.map(([k, v]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: v })))),
+		d.spoken ? h("p", { id: "report-spoken", class: "rep-spoken", text: clip(d.spoken, 300) }) : null,
+		h("div", { class: "section-label", text: "timeline" }), fig,
+		h("div", { class: "section-label", text: "facts" }), h("div", { class: "rep-facts" }, factsEls.filter(Boolean)),
+		h("div", { class: "section-label", text: "cause (probably)" }), cause,
+		h("div", { class: "section-label", text: "memory" }), memory,
+		h("div", { class: "section-label", text: "next step" }), next);
+}
+
+// Standing duties (phase 4b): each duty's latest status, then the incidents, the incident reports and the feed of alerts and
+// recoveries, newest first. With a report open (reportState.open) the tab shows that report's view instead.
 export async function renderWatch() {
 	const w = await api("/api/watch?items=60");
 	const names = Object.keys(w.status).sort();
+	const bad = names.filter((n) => !w.status[n].ok).length;
+	const tag = $("#watch-tag");
+	if (bad) { const t = tag ?? h("button", { id: "watch-tag", class: "tag bad", onclick: () => hooks.showTab("watch") }); t.textContent = `watch · ${bad}`; if (!tag) $("#status-tags").prepend(t); }
+	else tag?.remove();
+	if (reportState.open) {
+		const id = reportState.open;
+		let d = null, why = "";
+		try { d = await view(`report/${encodeURIComponent(id)}`); } catch (e) { why = e?.message ?? "no answer"; }
+		if (reportState.open !== id) return; // "back" was pressed meanwhile
+		if (d && !d.error) { $("#tab-watch").replaceChildren(reportView(d)); return; }
+		$("#tab-watch").replaceChildren(h("div", { id: "report-view", class: "rep-view", "data-id": id },
+			h("div", { class: "row tight" }, h("button", { type: "button", class: "btn ghost", id: "report-back", text: "← watch", onclick: () => { reportState.open = null; renderWatch(); } })),
+			h("div", { class: "hint err", text: `The report ${clip(id, 40)} did not load: ${clip(d?.error ?? why, 160)}` })));
+		return;
+	}
+	// An older agent (or a failed read) has no reports view: the section is left out, the rest of the tab still draws.
+	const rl = await view("reports").catch(() => null);
 	$("#tab-watch").replaceChildren(
 		h("div", { class: "section-label", text: "standing duties" }),
 		names.length ? h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "duty" }), h("th", { text: "state" }), h("th", { text: "last" }), h("th", { text: "next" }))),
@@ -416,14 +553,11 @@ export async function renderWatch() {
 				h("td", {}, h("span", { class: `status ${s.pending ? "info" : s.ok ? "ok" : "fail"}`, text: s.pending ? "pending" : s.ok ? "ok" : "attention" }), " ", h("span", { class: "hint", text: s.summary })),
 				h("td", { class: "mono", text: fmtDate(s.last).slice(11) }), h("td", { class: "mono", text: fmtDate(s.next) })); }))) : h("div", { class: "hint", text: "no duty has run yet" }),
 		// An older agent sends no incidents field: incidentsBlock gives null, which replaceChildren would draw as "null".
-		...[incidentsBlock(w.incidents)].filter(Boolean),
-		h("div", { class: "section-label", text: `reports · ${w.items.length}` }),
+		...[incidentsBlock(w.incidents), reportsBlock(rl)].filter(Boolean),
+		// The feed (alerts, recoveries and triage reports), labelled "feed" since the incident reports took "reports" (Task 6).
+		h("div", { class: "section-label", text: `feed · ${w.items.length}` }),
 		w.items.length ? h("div", { class: "stack" }, w.items.map((i) => h("div", { class: "log-entry" },
 			// W0.6: a triage report keeps its lines (class feed-lines: pre-wrap); still set as text, never as HTML.
 			h("span", { class: "label", text: `${fmtDate(i.at)} · ${i.duty}` }), h("div", {}, h("span", { class: `tag ${i.level === "alert" ? "bad" : "muted"}`, text: i.level }), " ", h("span", { ...(i.duty === "triage" ? { class: "feed-lines" } : {}), text: i.text }))))) :
 			h("div", { class: "hint", text: "Nothing to report yet. Alerts and recoveries appear here and as macOS notifications." }));
-	const bad = names.filter((n) => !w.status[n].ok).length;
-	const tag = $("#watch-tag");
-	if (bad) { const t = tag ?? h("button", { id: "watch-tag", class: "tag bad", onclick: () => hooks.showTab("watch") }); t.textContent = `watch · ${bad}`; if (!tag) $("#status-tags").prepend(t); }
-	else tag?.remove();
 }

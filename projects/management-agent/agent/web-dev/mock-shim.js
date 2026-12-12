@@ -8,7 +8,7 @@
 // "approve with touch id" can be clicked through; nothing is real).
 //
 // Scripted views for screenshots: a URL hash such as #theme=light&density=default&tab=network&vm=db-01&itab=patch&focus=1
-// &w=900&issue=security&group=network&sel=web-01,web-02 sets the console's stored preferences BEFORE the modules read
+// &w=900&issue=security&group=network&sel=web-01,web-02&report=<id> sets the console's stored preferences BEFORE the modules read
 // them, then opens the VM and ticks rows once the page has started. Without a hash the mock-up opens like the console.
 
 import { setTransport, hooks, $ } from "./core.js";
@@ -61,6 +61,8 @@ setTimeout(() => {
 }, 0);
 setTimeout(async () => {
 	if (hash.get("vm")) await hooks.openInspector(hash.get("vm"));
+	// Incident reports (Task 6): &report=<id> opens that report's view in the Watch tab (screenshots, the style audit).
+	if (hash.get("report")) await hooks.openReport(hash.get("report"));
 	for (const n of (hash.get("sel") ?? "").split(",").filter(Boolean)) document.querySelector(`tr.vrow[data-vm="${CSS.escape(n)}"] input`)?.click();
 	if (hash.get("ready")) document.body.dataset.mockReady = "1";
 }, 900);

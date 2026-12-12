@@ -215,6 +215,51 @@ const INCIDENTS = { mode: "observe", counts: { open: 1, pending: 0, checked: 3 }
 	{ id: "lock:2026-12-09T03:30:00.000Z", scope: "web-02, dev-01", why: "<b>kernel</b> work", from: iso(50), to: iso(49), folded: 3, duties: { health: 2, autopilot: 1 }, mode: "on", outcome: "re-investigated (1)" },
 	{ id: "lock:2026-12-08T22:00:00.000Z", scope: "host", why: "BIOS update", from: iso(70), to: iso(69), folded: 4, duties: { health: 3, backups: 1 }, mode: "on", outcome: "all clear" },
 ] };
+// Incident reports (roadmap 2.3, Task 6): GET /api/view/reports and /api/view/report/<id> as the agent serves them
+// (src/reports-view.ts reportsListView / reportDetailView). Placeholder names only (lab-a, lab-b, lab-c). A: closed on two
+// VMs with every kind of timeline mark (two alerts, one recovery, a plan, two actions, an unplanned and a planned outage, two
+// temperature series) and a next step with a verb; B: open on the host, no facts yet; C: a closed known pattern with no
+// verb and incomplete facts. Guest-derived text carries markup on purpose: the console must set it as text.
+const MIN = 60_000;
+const atMin = (base, m) => new Date(Date.parse(base) + m * MIN).toISOString();
+const A_OPEN = iso(26), B_OPEN = iso(0.3), C_OPEN = iso(50);
+const REPORT_ROWS = {
+	a: { id: "rep-mio0a1b2-0", kind: "standard", status: "closed", scope: ["lab-a", "lab-b"], opened: A_OPEN, closed: atMin(A_OPEN, 22), minutes: 22, alerts: 2, guestsDown: 1,
+		spoken: "VM incident closed after 22 minutes: health and autopilot, one guest down, seen two times before.", knownPattern: false },
+	b: { id: "rep-mio0z9y8-0", kind: "serious", status: "open", scope: "host", opened: B_OPEN, closed: null, minutes: null, alerts: 1, guestsDown: null, spoken: null, knownPattern: false },
+	c: { id: "rep-mio00001-0", kind: "standard", status: "closed", scope: ["lab-c"], opened: C_OPEN, closed: atMin(C_OPEN, 12), minutes: 12, alerts: 1, guestsDown: null,
+		spoken: "VM incident closed after 12 minutes: log sweep, guest state unknown, known pattern.", knownPattern: true },
+};
+/** One reading a minute over A's 30-minute span, rising from `min` to `max` and back (a placeholder curve). */
+const tempPoints = (min, max) => Array.from({ length: 31 }, (_, i) => [Date.parse(atMin(A_OPEN, -5 + i)), Math.round((min + (max - min) * Math.sin((i / 30) * Math.PI)) * 10) / 10]);
+export const MOCK_REPORTS = {
+	list: { mode: "observe", reports: [REPORT_ROWS.b, REPORT_ROWS.a, REPORT_ROWS.c] },
+	detail: {
+		[REPORT_ROWS.a.id]: { mode: "observe", ...REPORT_ROWS.a, links: [], serious: null, itemsDropped: 4,
+			items: [
+				{ at: atMin(A_OPEN, 0), duty: "health", level: "alert", scope: "lab-a", text: "lab-a does not answer <img src=x onerror=\"window.__xss=1\">" },
+				{ at: atMin(A_OPEN, 3), duty: "autopilot", level: "alert", scope: "lab-b", text: "autopilot restarted lab-b <b>bold</b>" },
+				{ at: atMin(A_OPEN, 12), duty: "health", level: "recovered", scope: "lab-a", text: "lab-a answers again" },
+			],
+			facts: { span: { from: atMin(A_OPEN, -5), to: atMin(A_OPEN, 25) }, complete: true, missing: [],
+				plans: [{ id: "p-abcdefghij", verb: "vm_start", status: "done", at: atMin(A_OPEN, 6), vm: "lab-a" }],
+				actions: [{ at: atMin(A_OPEN, 3), source: "autopilot", text: "restarted lab-b (rb_restart)" }, { at: atMin(A_OPEN, 4), source: "guard", text: "guard note <b>not markup</b>" }],
+				iloLines: [{ at: atMin(A_OPEN, 1), log: "IML", text: "Warning: fan 3 speed low <img src=x onerror=\"window.__xss=1\">" }],
+				temps: [{ series: "hw.inlet", min: 20, max: 24, points: tempPoints(20, 24) }, { series: "hw.cpu1", min: 41, max: 58, points: tempPoints(41, 58) }],
+				outages: [{ vm: "lab-a", from: atMin(A_OPEN, 0), to: atMin(A_OPEN, 9), minutes: 9, cls: "unplanned", cause: "no answer to the health probe" },
+					{ vm: "lab-b", from: atMin(A_OPEN, 6), to: atMin(A_OPEN, 8), minutes: 2, cls: "planned", cause: "plan p-abcdefghij" }],
+				guestsDown: [{ vm: "lab-a", minutes: 9 }, { vm: "lab-b", minutes: 0 }] },
+			memory: { seen: 2, knownPattern: false, last: { id: "rep-mhzzzzzz-0", at: iso(26 + 72), minutes: 14, resolvedBy: "autopilot", cause: "probably the disk on lab-a filled" } },
+			next: { line: "a clean reboot worked 3 of 3 times on this kind of episode", verb: "vm_clean_reboot", record: { verb: "vm_clean_reboot", ok: 3, of: 3 } },
+			cause: { lines: ["probably <b>x</b> the disk on lab-a filled", "the autopilot restart of lab-b followed it"], dropped: 1, why: ["named a VM outside this incident"] } },
+		[REPORT_ROWS.b.id]: { mode: "observe", ...REPORT_ROWS.b, links: [], serious: { kind: "hw-critical", at: B_OPEN }, itemsDropped: 0,
+			items: [{ at: B_OPEN, duty: "hardware", level: "alert", text: "inlet 41 C (critical 42 C)" }], facts: null, memory: null, next: null, cause: { lines: [], dropped: 0, why: [] } },
+		[REPORT_ROWS.c.id]: { mode: "observe", ...REPORT_ROWS.c, links: [], serious: null, itemsDropped: 0,
+			items: [{ at: C_OPEN, duty: "logs", level: "alert", scope: "lab-c", text: "lab-c: sshd noise" }],
+			facts: { span: { from: atMin(C_OPEN, -5), to: atMin(C_OPEN, 17) }, complete: false, missing: ["availability"], plans: [], actions: [], iloLines: [], temps: [], outages: [], guestsDown: [] },
+			memory: { seen: 4, knownPattern: true }, next: null, cause: { lines: [], dropped: 2, why: [] } },
+	},
+};
 const LOG = [
 	{ day: iso(0).slice(0, 10), text: "**" + new Date(NOW - 0.2 * 3600_000).toTimeString().slice(0, 5) + " Reboot requested for db-01** (agent): plan p-7f31 waits for the owner's Touch ID." },
 	{ day: iso(3).slice(0, 10), text: "**" + new Date(NOW - 3.1 * 3600_000).toTimeString().slice(0, 5) + " Guard contained sbx-alpha-03** (broker): port probing on the backend network; paused, memory kept." },
