@@ -1130,11 +1130,20 @@ export function createPlans(d: Deps) {
 	}
 
 	/** One host cycle at a time (fix round 1, M4): another host plan (host_maintenance, host_firmware, host_guests_up) that is
-	 *  running or resuming, or (quiet hours) approved and held for the end of the window, i.e. queued. A cycle waiting in
-	 *  "resuming" for someone else's lock, or a held plan, holds no lock itself, so the lock alone would let a second cycle
-	 *  start beside it. */
-	const otherHostPlan = (p: Plan): Plan | undefined => all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb)
-		&& (x.status === "executing" || x.status === "resuming" || (x.status === "approved" && typeof x.held_until === "string")));
+	 *  running or resuming. A cycle waiting in "resuming" for someone else's lock holds no lock itself, so the lock alone
+	 *  would let a second cycle start beside it.
+	 *  Quiet hours (controller ruling, 2026-12-12): a plan approved and HELD for the end of the window (queued, not started)
+	 *  blocks only another COVERED plan (a second host restart: 423 "queued"). Plans quiet hours do not cover, host_guests_up
+	 *  (starting guests an earlier cycle left down) and an iLO-only host_firmware, still run at night beside it. The held plan
+	 *  re-checks everything when the broker starts it at 09:00: if such a plan is still running then, the held one gets the
+	 *  normal 423 ("another host plan is running"), is tried again at every poll and starts once that plan has ended, or
+	 *  lapses at the end of its run window (45 min from 09:00) and must be proposed again. It never starts beside a running
+	 *  cycle. */
+	const otherHostPlan = (p: Plan): Plan | undefined => {
+		const covered = quietReason(p.verb, p.resolved) !== null;
+		return all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb)
+			&& (x.status === "executing" || x.status === "resuming" || (covered && x.status === "approved" && typeof x.held_until === "string")));
+	};
 	const hostBusyError = (b: Plan) => new d.VerbError(423, b.status === "approved"
 		? `another host plan is queued for the end of quiet hours (${b.id}, ${b.verb}, held until ${String(b.held_until).slice(0, 16)}): execute this one after it has ended, or withdraw that one`
 		: `another host plan is running (${b.id}, ${b.verb}, ${b.status}): execute this one after it has ended`);

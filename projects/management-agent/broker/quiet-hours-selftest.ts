@@ -139,6 +139,72 @@ export async function quietHoursPlanChecks(check: Check, ctx: { hostWorld: (name
 			&& da.status === "executing" && db2.status !== "executing" && !db2.job, J({ bHeld, sb, msg, a: da.status, b: db2.status }));
 	});
 
+	await guarded("quiet held vs uncovered", async () => {
+		// Controller ruling (2026-12-12): a held plan blocks only another covered plan. A held host_maintenance at 22:00, then at
+		// 23:00 a host_guests_up for an earlier cycle and an iLO update both run; a second host_maintenance gets 423 "queued".
+		const CAT: Record<string, any> = {
+			"ilo4-2.82": { component: "ilo4", match: { redfish_id: "SystemBMC" }, version: "2.82",
+				package: { file: "firmware-ilo4-2.82-1.1.i386.rpm", folder: "fwpp-gen9/current", sha256: "a".repeat(64), size: 1000 },
+				signer: "b".repeat(40), signature_checked: "2026-12-10", method: "ilo-uri", reboot: "none", image: "ilo4_282.bin", description: "iLO 4 2.82" },
+		};
+		const H = QW("qh-uncovered", { firmware: { catalogue: () => CAT, runningVersion: async () => "2.70" } });
+		writeFileSync(join(H.w.dir, "scripts", "firmware-apply.sh"), 'print "args $# $1 $2"\nprint "FIRMWARE_OK $1 2.82"\n');
+		// An earlier cycle (ended failed, guests held down): plan file by hand plus its state file from the fixture.
+		const CYC = "p-hmfixture0001";
+		writeFileSync(join(H.w.dir, "plans", `${CYC}.json`), J({ id: CYC, key: "qh-cycle", verb: "host_maintenance", args: {}, resolved: { mode: "poweroff", reason: "fixture", guests: [] },
+			summary: "fixture cycle", created: new Date(local(14, 10, 0)).toISOString(), expires: new Date(local(15, 10, 0)).toISOString(), status: "failed" }));
+		const md = join(H.w.dir, "maintenance");
+		mkdirSync(md, { recursive: true, mode: 0o700 }); chmodSync(md, 0o700);
+		copyFileSync(join(FIX, "m-held_unhealthy.json"), cycleStatePath(H.w.dir, CYC)); chmodSync(cycleStatePath(H.w.dir, CYC), 0o600);
+		clock.t = local(14, 22, 0);
+		const held = await approved(H);
+		const s0 = await status(() => H.pp.execute(held));
+		clock.t = local(14, 23, 0);
+		const gu = await H.pp.create({ verb: "host_guests_up", args: { plan: CYC }, key: "qh-gu-1" });
+		await H.pp.approve(gu.id, H.signFor(gu.id));
+		const gx = await H.pp.execute(gu.id);
+		const gd = await H.waitJob(gu.id);
+		clock.t = local(14, 23, 30);
+		const ip = await H.pp.create({ verb: "host_firmware", args: { key: "ilo4-2.82" }, key: "qh-ilo-2" });
+		await H.pp.approve(ip.id, H.signFor(ip.id));
+		const ix = await H.pp.execute(ip.id);
+		const idn = await H.waitJob(ip.id);
+		const second = await approved(H, "poweroff");
+		let msg = "";
+		const sx = await (async () => { try { await H.pp.execute(second); return "ok"; } catch (e: any) { msg = String(e?.message ?? e); return String(e?.status ?? "crash"); } })();
+		const hd = H.disk(held);
+		check("quiet hours (ruling): with a host_maintenance held, host_guests_up at 23:00 runs, an iLO update runs, a second host_maintenance gets 423 'queued'; the held plan stays held",
+			s0 === "423" && gx.status === "executing" && gd.status === "done" && ix.status === "executing" && idn.status === "done"
+			&& sx === "423" && /queued/.test(msg) && !H.disk(second).job && hd.status === "approved" && hd.held_until === nine && !hd.job,
+			J({ s0, gu: [gx.status, gd.status], ilo: [ix.status, idn.status], sx, msg, held: [hd.status, hd.held_until] }));
+	});
+
+	await guarded("quiet held waits for a running cycle", async () => {
+		// The held plan's 09:00 start meets a host_guests_up still running: the normal 423 (running), still approved and held,
+		// no second job; once that plan has ended it starts at the next poll.
+		const H = QW("qh-waits");
+		clock.t = local(14, 22, 0);
+		const held = await approved(H);
+		await status(() => H.pp.execute(held));
+		const run = "p-qhrunningguup1";
+		const log = join(H.w.dir, "plans", `${run}.log`), exitFile = join(H.w.dir, "plans", `${run}.exit`);
+		writeFileSync(log, "starting guests\n");
+		writeFileSync(join(H.w.dir, "plans", `${run}.json`), J({ id: run, key: "qh-run", verb: "host_guests_up", args: {}, resolved: { plan: "p-x", guests: [] }, summary: "start guests",
+			created: new Date(local(14, 23, 0)).toISOString(), expires: new Date(local(15, 23, 0)).toISOString(), status: "executing",
+			job: { pid: process.pid, started: new Date(local(14, 23, 0)).toISOString(), log, exitFile } }));
+		clock.t = local(15, 9, 0);
+		await H.pp.poll();
+		const d1 = H.disk(held);
+		writeFileSync(exitFile, "0\n"); writeFileSync(log, "MAINT_OK guests-up\n");
+		clock.t = local(15, 9, 1);
+		await H.pp.poll(); // settles the guests-up plan, then starts the held one
+		const d2 = H.disk(held);
+		await H.waitJob(held);
+		check("quiet hours (ruling): at 09:00 a held plan that meets a running host plan waits (approved, no job), then starts at the next poll after it ends",
+			d1.status === "approved" && !d1.job && H.disk(run).status === "done" && d2.status === "executing" && H.disk(held).status === "done",
+			J({ d1: d1.status, run: H.disk(run).status, d2: d2.status }));
+	});
+
 	await guarded("quiet lapse", async () => {
 		const H = QW("qh-lapse");
 		clock.t = local(14, 23, 0);
