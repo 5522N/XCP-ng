@@ -253,6 +253,12 @@ on_exit() {
   gnote+=$ap_sfx
   [[ -n $tmp && -d $tmp ]] && command rm -rf -- $tmp
   cs_end failed
+  # Re-review N2 (incident reports): this ending used to print no PUSH line, so after the job's "update started" push the
+  # owner heard nothing of a failure that may have left the firmware applied and the guests down; the agent's report
+  # takes a plan whose record shows a push sent as already pushed. One emergency push, fixed text (no site value), just
+  # before the last line as in finish(). push() is the library's (nothing in a dry run); guarded in case the library
+  # never loaded (the job is then refused before this trap could matter, but the check costs nothing).
+  (( $+functions[push] )) && push -e "Firmware ${component:-update} FAILED (aborted): see the plan"
   final_done=1
   print -r -- "FIRMWARE_FAILED ${key_safe} aborted: the script stopped unexpectedly (exit $rc)$( (( flashed )) && print -r -- '; firmware may be applied' )${gnote}"
   exit 1

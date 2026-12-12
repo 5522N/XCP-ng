@@ -79,6 +79,11 @@ ap_restored && ok "TERM during the reboot: autopilot restored" || bad "TERM rebo
 run_scn test-h240-9.99 rc=1 abort-flash
 [[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 aborted: the script stopped unexpectedly (exit 3); guests started again" ]] &&
   ok "abort after guests down: FIRMWARE_FAILED aborted …; guests started again" || bad "abort-flash: rc $rc last '$last'"
+# Re-review N2 (incident reports): the EXIT trap's ending pushes once, at emergency priority, as the line just before the
+# last one (as finish() does); the agent's report relies on a failed host-cycle plan's ending having been pushed.
+pl=("${(@f)out}")
+[[ ${pl[-2]} == "PUSH! Firmware h240 FAILED (aborted): see the plan" ]] &&
+  ok "abort after guests down: one emergency push just before the last line" || bad "abort-flash: line before the last is '${pl[-2]}'"
 x=$(first_line_no "xe vm-start uuid=$XO") g=$(first_line_no "xe vm-start uuid=$AGW") a=$(first_line_no "xe vm-start uuid=$GA")
 inst=0; has "'install'" && inst=1
 (( x > 0 && x < g && g < a && inst == 0 )) && ok "abort after guests down: XO, then the gateway, then the rest started; nothing flashed" || bad "abort-flash: x=$x g=$g a=$a"
@@ -91,6 +96,9 @@ run_scn test-h240-9.99 rc=1 abort-reboot
 [[ $rc == 1 && $last == "FIRMWARE_FAILED test-h240-9.99 aborted: the script stopped unexpectedly (exit 3); firmware may be applied; guests NOT started (the host was rebooting); autopilot left off" ]] &&
   ok "abort after host-reboot: FIRMWARE_FAILED aborted …; guests NOT started (the host was rebooting); autopilot left off" || bad "abort-reboot: rc $rc last '$last'"
 has "xe vm-start" && bad "abort-reboot: a guest was started" || ok "abort after host-reboot: no guest started"
+pl=("${(@f)out}")
+[[ ${pl[-2]} == "PUSH! Firmware h240 FAILED (aborted): see the plan" && $(print -r -- "$out" | grep -c '^PUSH! ') == 1 ]] &&
+  ok "abort after host-reboot (firmware may be applied): exactly one emergency push, just before the last line" || bad "abort-reboot: emergency push missing or repeated ('${pl[-2]}')"
 has "autopilot off" && ! has "autopilot on" && ok "abort after host-reboot: autopilot left off (guests held)" || bad "abort-reboot: autopilot switched back on"
 
 # C4. unexpected exit inside a redirected function call (dom0 … host-reboot >/dev/null 2>&1): the final line still

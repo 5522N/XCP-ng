@@ -63,7 +63,10 @@ export type LockStatus = { held?: boolean; stale?: boolean; patch_run?: boolean;
 export type PlanView = { id: string; verb: string; status: string; resolved?: Record<string, unknown>; created?: string;
 	decision?: { kind?: string; at?: string }; job?: { started?: string; finished?: string; exit?: number };
 	/** Quiet hours (broker plans.ts): set on an approved host plan that the broker holds until the next 09:00. */
-	held_until?: string };
+	held_until?: string;
+	/** Host-cycle verbs (broker plans.ts pushSpec): the read offset in the job's log and how many pushes were sent for the
+	 *  plan (forwarded PUSH lines and the broker's own); reports.ts brokerPushedPlan reads `sent` (re-review N2). */
+	pushes?: { offset?: number; sent?: number } };
 /** Final review I5: a plan the broker holds for quiet hours (approved, `held_until` set, no job started yet). Its work has
  *  not begun and may not begin for up to 11 hours, so it opens no window until its job starts: otherwise every foldable
  *  alert of the night (a guest down at 02:00) would fold into it and wait for the recovery check after the 09:00 run.

@@ -493,15 +493,28 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 		{ id: "p-failed00001", verb: "vm_patch", status: "failed", resolved: { vm: "lab-a" }, job: { started: iso(T0), finished: iso(T0 + 5 * MIN), exit: 1 } },
 		{ id: "p-failed00002", verb: "host_maintenance", status: "failed", resolved: {}, job: { started: iso(T0 - 90 * MIN), finished: iso(T0 - 60 * MIN), exit: 1 } },
 		{ id: "p-done0000003", verb: "vm_patch", status: "done", resolved: { vm: "lab-b" }, job: { finished: iso(T0 + 5 * MIN), exit: 0 } },
-		{ id: "p-failed00004", verb: "host_firmware", status: "failed", resolved: {}, job: { finished: iso(T0 + 6 * MIN), exit: 1 } },
+		{ id: "p-failed00004", verb: "host_firmware", status: "failed", resolved: {}, job: { finished: iso(T0 + 6 * MIN), exit: 1 }, pushes: { offset: 900, sent: 2 } },
 	]) as any;
 	const ev = seriousFromBroker(plans, undefined, T0);
 	check("seriousFromBroker: failed plans finished after since; VM or host scope",
 		ev.length === 2 && ev[0].kind === "plan-failed" && ev[0].key === "plan-failed:p-failed00001" && (ev[0].scope as string[])[0] === "lab-a" && ev[1].scope === "host", JSON.stringify(ev));
 	// Final review I2: a failed plan of a verb the broker pushes for itself (pushSpec: host_firmware, host_maintenance,
 	// host_guests_up) is pushedByBroker; any other verb is not.
-	check("I2: seriousFromBroker: a failed host_firmware plan is pushedByBroker (the broker pushes host-cycle failures); a failed vm_patch is not",
+	check("I2: seriousFromBroker: a failed host_firmware plan whose record shows pushes sent is pushedByBroker; a failed vm_patch is not",
 		ev[0].pushedByBroker === false && ev[1].pushedByBroker === true, JSON.stringify(ev));
+	// Re-review N2: the verb alone is not enough; a host-cycle ending that printed no PUSH line (a refusal, a Stop before any
+	// guest went down) left pushes.sent at 0, so the report pushes. A missing or malformed count counts as none.
+	const n2 = (id: string, verb: string, pushes?: unknown) => ({ id, verb, status: "failed", resolved: {}, job: { finished: iso(T0 + 7 * MIN), exit: 1 }, ...(pushes !== undefined ? { pushes } : {}) });
+	const e2 = seriousFromBroker(deepFreeze([
+		n2("p-n2sent00001", "host_maintenance", { offset: 0, sent: 0 }), n2("p-n2none00002", "host_guests_up"),
+		n2("p-n2junk00003", "host_firmware", { offset: 10, sent: "3" }), n2("p-n2nan000004", "host_firmware", { sent: Number.NaN }),
+		n2("p-n2sent00005", "host_guests_up", { offset: 40, sent: 1 }), n2("p-n2vmpt00006", "vm_patch", { offset: 40, sent: 4 }),
+	]) as any, undefined, T0);
+	check("N2: a failed host-cycle plan with no push sent (0, missing, malformed) is NOT pushedByBroker; one with a push sent is; another verb never is",
+		e2.length === 6 && e2.map((e) => e.pushedByBroker).join(",") === "false,false,false,false,true,false", JSON.stringify(e2.map((e) => [e.key, e.pushedByBroker])));
+	const r2 = step(emptyReports(), { serious: [e2[0]] as SeriousEvent[] }, T0 + 7 * MIN);
+	check("N2: so the report of a failed host_maintenance plan that sent no push pushes at open",
+		r2.actions.some((a) => a.kind === "push-open"), JSON.stringify(r2.actions));
 	check("seriousFromBroker: undefined plans and hardware -> nothing", seriousFromBroker(undefined, undefined, T0).length === 0 && seriousFromBroker(undefined, "junk", T0).length === 0);
 	const hw = deepFreeze({ a1: { at: iso(T0), stopped: [], phase: "down" }, a2: { at: iso(T0 + MIN), phase: "booting", running: [] }, silentSince: null, last_complete_tick: iso(T0 + 2 * MIN), config: { silentMin: 15 } });
 	const h = seriousFromBroker(undefined, hw, T0);

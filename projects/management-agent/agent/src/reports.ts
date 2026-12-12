@@ -80,8 +80,9 @@ const TEXT_MAX = 500, DUTY_MAX = 40, SCOPE_MAX = 80, FP_MAX = 80;
 export const BROKER_PUSHES: ReadonlySet<string> = new Set(["guard", "hardware"]);
 /** Final review I2: plan verbs whose jobs the broker already pushes for, failures included (broker plans.ts pushSpec: it
  *  forwards the job's "PUSH"/"PUSH!" lines, and pushes on its own for an early death or a bad state file). A failed plan
- *  of such a verb is pushedByBroker, so its report adds no push at open. A copy (importing plans.ts would load the broker
- *  into this pure module); reports-test.ts checks it against pushSpec for every verb plans.ts names. */
+ *  of such a verb is pushedByBroker only when its record shows a push was really sent (re-review N2, brokerPushedPlan),
+ *  so its report adds no push at open. A copy (importing plans.ts would load the broker into this pure module);
+ *  reports-test.ts checks it against pushSpec for every verb plans.ts names. */
 export const BROKER_PUSH_VERBS: ReadonlySet<string> = new Set(["host_firmware", "host_maintenance", "host_guests_up"]);
 
 export type ReportKind = "serious" | "standard" | "maintenance";
@@ -149,6 +150,19 @@ function planScope(p: PlanView): "host" | string[] {
 	return vms.length ? vms : "host";
 }
 
+/** Re-review N2: whether the broker has already pushed for this failed plan. The verb alone is not enough: some endings
+ *  of a host-cycle job print no PUSH line (a refusal before the job acts, the owner's Stop before any guest went down, a
+ *  resume that found nothing down), and the report's own push must then reach the phone. So the plan's record must also
+ *  show at least one push sent (plans.ts `pushes.sent`: forwarded PUSH lines plus the broker's own pushes, saved together
+ *  with the failed status). A missing or malformed count counts as none (fail towards pushing: at worst one extra push).
+ *  Limit: `sent` also counts progress pushes ("update started"), so a failed ending after one is taken as pushed; every
+ *  such ending of the scripts prints its own failure push (firmware-apply.sh on_exit since N2), except the named
+ *  exceptions in the spec (Pushes). */
+export function brokerPushedPlan(p: PlanView): boolean {
+	const sent: unknown = p.pushes?.sent;
+	return BROKER_PUSH_VERBS.has(p.verb) && typeof sent === "number" && Number.isFinite(sent) && sent > 0;
+}
+
 /** The serious events read from the broker: failed plans whose job finished after `since` (GET /v1/plans), and from GET
  *  /v1/hardware (the hardware monitor's status()): an open A1 record, an open A2 record, and a hung host.
  *    - A1: that route does not say whether an A1 episode was closed (broker.ts uses openEpisodes() elsewhere for that), so
@@ -166,7 +180,7 @@ export function seriousFromBroker(plans: PlanView[] | undefined, hardware: unkno
 		if (!p || typeof p !== "object" || p.status !== "failed" || typeof p.id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(p.id)) continue;
 		const fin = parseTime(p.job?.finished);
 		if (fin === undefined || !(fin > since)) continue;
-		out.push({ kind: "plan-failed", key: `plan-failed:${p.id}`, at: fin, scope: planScope(p), pushedByBroker: BROKER_PUSH_VERBS.has(p.verb) });
+		out.push({ kind: "plan-failed", key: `plan-failed:${p.id}`, at: fin, scope: planScope(p), pushedByBroker: brokerPushedPlan(p) });
 	}
 	const h: any = hardware;
 	if (!h || typeof h !== "object" || Array.isArray(h)) return out;

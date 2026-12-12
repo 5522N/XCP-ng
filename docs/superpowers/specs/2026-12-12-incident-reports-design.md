@@ -94,12 +94,19 @@ session; hand-written incident entries in LOG.md go to zero; the owner's phone g
   longer than its existing threshold), and the autopilot's circuit breaker opening. Failed plans and A1/A2 records raise no
   alert-level feed item today, so the report module reads `/v1/plans` and `/v1/hardware` itself to open these; a failed plan's
   report pushes (new, but one push per failure: my call, the owner wants to be told); A1/A2 already push from the broker, so
-  their report does not push again. A failed `host_maintenance`, `host_firmware` or `host_guests_up` plan is pushed by the
-  broker already (it forwards the job's `PUSH!` failure line, read from the job scripts, and pushes on its own for an early
-  death or a bad state file), so its report does not push at open either (final review I2; the agent's copy of the verbs is
-  cross-checked against `plans.ts pushSpec` in reports-test). Not every such failure pushes: an owner's Stop before the
-  guests went down ends the plan failed with a normal-priority "stopped" line, and a failure the job never reached prints
-  none. *(The exact list of duty/level/text keys
+  their report does not push again. A failed `host_maintenance`, `host_firmware` or `host_guests_up` plan counts as
+  pushed by the broker only when its plan record shows a push sent (`pushes.sent` > 0 in `/v1/plans`: the job's forwarded
+  `PUSH`/`PUSH!` lines plus the broker's own pushes for an early death or a bad state file, saved with the failed status);
+  its report then does not push at open (final review I2, re-review N2; the agent's copy of the verbs is cross-checked
+  against `plans.ts pushSpec` in reports-test). A failed one with no push sent gets the report's own push: a refusal
+  before the job acted (`refuse()` in both scripts), an owner's Stop before any guest went down, a job that died before its
+  first push. A missing or malformed count counts as none. `sent` also counts the jobs' progress pushes ("update started",
+  "guests shutting down"), so a failure after one is taken as pushed; every failed ending of the scripts after their first
+  push therefore prints its own failure push (firmware-apply.sh's unexpected exit, which may leave the firmware applied,
+  pushes `PUSH!` since N2). Named exceptions, silent in `on` after an earlier progress push: a `host_maintenance` resume
+  that found no guest down (`fin_push` "-": nothing was shut down, the host was not touched), the owner's own Stop when no
+  guest was down yet, and a `refuse()` in a resumed run (the broker holds the lock for it, so only a bug reaches it).
+  *(The exact list of duty/level/text keys
   is the builder's to pin from the duties, with this list as the intent.)*
 - **Lesser alerts** (every other alert-level feed item) join the open report if one is open whose scope overlaps or which is
   host-wide, and they arrived within the episode gap; otherwise they open a standard report. A ledger repeat (an alert seen
