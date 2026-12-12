@@ -276,4 +276,17 @@ log "after: kernel $(S 'uname -r')$( ((arc)) && print -r -- ", Arc $st")"
 if (( keep )); then log "snapshot kept on request: $snapid"
 else xo "vm-snapshots/$snapid" -X DELETE -o /dev/null && log "snapshot deleted" || log "WARNING: could not delete snapshot $snapid"; fi
 kfinal=$(S 'uname -r')
+# Patch-OK record (2026-12-12): one JSON line appended to the state folder's patch-ok.jsonl, so a patch run by hand
+# (with --news-read after an Arch news stop, or after a failed monthly run) is known to the broker: /v1/patch-status
+# (retried_ok, news_cleared), the inventory and the autopilot's retry read it (broker.ts readPatchOkRecords). Built from
+# this script's own values (the name it matched in XO, the uuid it checked on the guest, the Mac's clock), never from
+# guest output; jq quotes the name (it may hold spaces or brackets). One `print >>` is one O_APPEND write of a short
+# line, so runs appending at once do not interleave. Written BEFORE the PATCH_OK line and never fatal: a failed write
+# warns on stderr (patch-monthly.sh captures it with stdout, so the warning lands above PATCH_OK, which stays last) and
+# leaves the exit code and the last line as they were. PATCH_OK_FILE overrides the file (tests only).
+okf=${PATCH_OK_FILE:-$HOME/.local/share/vmh000-xcpng/patch-ok.jsonl}
+okrec=$(jq -cn --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg vm "$vmname" --arg uuid "$uuid" '{at: $at, vm: $vm, uuid: $uuid, kind: "linux"}' 2>/dev/null)
+if [[ -z $okrec ]] || ! { mkdir -p -- ${okf:h} && print -r -- "$okrec" >> $okf; } 2>/dev/null; then
+  print -ru2 -- "$(date +%T) $vmname: WARNING: could not append the patch-OK record to ${okf//[[:cntrl:]]/?}"
+fi
 print -r -- "PATCH_OK $vmname $uuid kernel ${kfinal//[[:cntrl:]]/?}"

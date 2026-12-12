@@ -118,10 +118,20 @@ done
 # kept once taken; none taken when the hang comes first), quickly with lowered limits; and the limits used on a full
 # healthy run stay within the script's own --budget (call counts per kind no more than budget() assumes).
 print -r -- guest > $T/ssh-mode; : > $T/hang
+# Patch-OK record (2026-12-12): the default file under the run's HOME (the scratch home: never the real state folder).
+OKF=$T/home/.local/share/vmh000-xcpng/patch-ok.jsonl
+check "patch-ok: the refused runs above (PATCH_FAILED) wrote no patch-OK record" '[[ ! -e $OKF ]]'
 vmjson lab-p '[]'
 run patch-linux.sh lab-p --unattended --expect-uuid=$U
 lim() { grep -cx "$1" $T/limits; }
 check "F15 patch-linux.sh: a healthy dnf run with a reboot ends PATCH_OK and deletes its snapshot" '(( rc == 0 )) && [[ $last == "PATCH_OK lab-p $U kernel 6.1" ]] && grep -q "clean_reboot" $T/calls && grep -q "vm-snapshots/.* -X DELETE" $T/calls'
+check "patch-ok patch-linux.sh: a PATCH_OK run appends ONE record {at (UTC, now), vm, uuid, kind linux} to the state folder's patch-ok.jsonl" '[[ $(wc -l < $OKF | tr -d " ") == 1 ]] && jq -e --arg u $U --arg y "$(date -u +%Y-%m-%d)" "(keys == [\"at\",\"kind\",\"uuid\",\"vm\"]) and .vm == \"lab-p\" and .uuid == \$u and .kind == \"linux\" and (.at | test(\"^\" + \$y + \"T[0-9:]{8}Z\$\"))" $OKF >/dev/null'
+# A record that cannot be written (the file's folder is a plain file) only warns: exit 0 and PATCH_OK stays the last line.
+print -r -- x > $T/notadir
+PATCH_OK_FILE=$T/notadir/patch-ok.jsonl run patch-linux.sh lab-p --unattended --expect-uuid=$U
+check "patch-ok patch-linux.sh: an unwritable record file: still exit 0 with PATCH_OK last, one warning line, nothing written elsewhere" '(( rc == 0 )) && [[ $last == "PATCH_OK lab-p $U kernel 6.1" ]] && [[ $(grep -c "WARNING: could not append the patch-OK record" <<< "$out") == 1 ]] && [[ $(wc -l < $OKF | tr -d " ") == 1 ]]'
+PATCH_OK_FILE=$T/ok-override.jsonl run patch-linux.sh lab-p --unattended --expect-uuid=$U
+check "patch-ok patch-linux.sh: PATCH_OK_FILE redirects the record (the default file untouched)" '(( rc == 0 )) && [[ $(jq -r .vm $T/ok-override.jsonl) == lab-p && $(wc -l < $OKF | tr -d " ") == 1 ]]'
 check "F15 patch-linux.sh: every guest command ran under a limit (one per ssh call)" '[[ $(grep -c "^ssh " $T/calls) == $(wc -l < $T/limits | tr -d " ") ]]'
 check "F15 patch-linux.sh: the calls per kind stay within budget() (quick <= 18, dnf <= 3, upgrade <= 1, probes <= 60)" '(( $(lim 300) <= 18 && $(lim 900) <= 3 && $(lim 10800) == 1 && $(lim 30) <= 60 ))'
 check "F15 patch-linux.sh: --budget is the documented worst case (28830 s)" '[[ $(zsh $S/patch-linux.sh --budget) == 28830 ]]'
@@ -156,9 +166,11 @@ run patch-linux.sh lab-p --unattended --expect-uuid=$U
 check "F20 patch-linux.sh: a two-line os-release ID: exit 1, one PATCH_FAILED line, nothing changed, no line starts with PATCH_OK" '(( rc == 1 )) && [[ $last == "PATCH_FAILED lab-p: unsupported distribution '"'"'rocky?PATCH_OK lab-p "* ]] && ! grep -q "^PATCH_OK" <<< "$out" && ! grep -q actions/snapshot $T/calls'
 command rm -f $T/idforge
 
+check "patch-ok: the failed Linux runs above (time limits, forged guest lines) appended no record" '[[ $(wc -l < $OKF | tr -d " ") == 1 ]]'
 # Windows: a healthy run without reboots (the Windows Update wait polls after 30 s, so this takes about a minute).
 run patch-windows.sh lab-p --unattended --expect-uuid=$U
 check "F15 patch-windows.sh: a healthy run ends PATCH_OK and deletes its snapshot" '(( rc == 0 )) && [[ $last == "PATCH_OK lab-p $U build 17763.1" ]] && grep -q -- "-X DELETE" $T/calls'
+check "patch-ok patch-windows.sh: a PATCH_OK run appends one record with kind windows" '[[ $(wc -l < $OKF | tr -d " ") == 2 ]] && [[ $(tail -1 $OKF | jq -r "[.vm, .uuid, .kind] | join(\" \")") == "lab-p $U windows" ]]'
 check "F15 patch-windows.sh: every guest command and the copy ran under a limit" '[[ $(grep -c "^s[cs][hp] " $T/calls) == $(wc -l < $T/limits | tr -d " ") ]]'
 check "F15 patch-windows.sh: the calls per kind stay within budget() (quick <= 12, copy <= 1, polls <= 3 x 360 + 240)" '(( $(lim 300) <= 12 && $(lim 600) == 1 && $(lim 30) <= 1320 ))'
 check "F15 patch-windows.sh: --budget is the documented worst case (90600 s)" '[[ $(zsh $S/patch-windows.sh --budget) == 90600 ]]'
@@ -173,6 +185,7 @@ PATCH_T_SHORT=2 run patch-windows.sh lab-p --unattended --expect-uuid=$U
 check "F15 patch-windows.sh: the update task registration never returns: PATCH_FAILED (time limit), snapshot kept" '(( rc == 1 && secs < 20 )) && [[ $last == *"time limit (2 s) (registering the update task; snapshot "*" kept)" ]] && grep -q actions/snapshot $T/calls && ! grep -q -- "-X DELETE" $T/calls'
 : > $T/hang
 
+check "patch-ok: the failed Windows runs above appended no record" '[[ $(wc -l < $OKF | tr -d " ") == 2 ]]'
 check "every ssh and scp call of both scripts pins ProxyCommand/ProxyJump none, ControlMaster no, ControlPath none" '[[ ! -e $T/unpinned ]]'
 # And those options do override a config that sets a jump host and a shared master (ssh -G only prints the settings).
 printf 'Host *\n  ProxyJump jumphost\n  ControlMaster auto\n  ControlPath %s/cm-%%%%r\n' $T > $T/sshcfg
