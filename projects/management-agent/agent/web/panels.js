@@ -3,7 +3,7 @@
 // host tab), and the host, backups, log and watch tabs.
 
 import { $, $$, h, api, view, fmtDate, kv, bar, md, hooks } from "./core.js";
-import { sparkline, chart } from "./metrics.js";
+import { sparkline, chart, seriesClass } from "./metrics.js";
 import { renderApprovals } from "./approvals.js";
 
 export const panelCache = {};
@@ -218,11 +218,17 @@ function trendsSection(fanSeriesNames) {
 	const steps = h("div", { class: "hint trend-steps" });
 	const picker = h("select", { class: "trend-pick", "aria-label": "series" }, h("option", { value: "hw", text: "Hardware" }));
 	const btns = RANGES.map(([k, label]) => h("button", { type: "button", class: "btn trend-range", "data-range": k, "aria-pressed": trendState.range === k ? "true" : "false", text: label }));
-	const sec = h("div", { id: "hw-trends", class: "hw-trends" }, head, h("div", { class: "trend-controls" }, btns, picker), view_, legend, steps, note);
+	// The chart sits in the Intersect window card: [>_] and the section's name, the figure number, the range shown.
+	const rangeTxt = h("span", { class: "trend-fig-range" });
+	const card = h("figure", { class: "window trend-card" },
+		h("figcaption", { class: "window-bar" }, h("span", { text: "[>_] trends" }), h("span", { text: "[ FIG. 1 ]" }), rangeTxt),
+		h("div", { class: "window-body" }, view_, legend));
+	const sec = h("div", { id: "hw-trends", class: "hw-trends" }, head, h("div", { class: "trend-controls" }, btns, picker), card, steps, note);
 
 	async function draw() {
 		const token = ++trendState.token;
-		const [, , ms] = RANGES.find(([k]) => k === trendState.range);
+		const [, rangeLabel, ms] = RANGES.find(([k]) => k === trendState.range);
+		rangeTxt.textContent = String(rangeLabel);
 		const to = Date.now(), from = to - ms;
 		const names = trendState.target === "hw" ? [...HW_TREND_SERIES, ...fanSeriesNames] : vmSeries(trendState.target);
 		let ans = null;
@@ -240,7 +246,7 @@ function trendsSection(fanSeriesNames) {
 		Object.assign(trendState.labels, ans.labels && typeof ans.labels === "object" ? ans.labels : {});
 		const res = chart(view_, withData, ans.markers, { from, to });
 		const shown = withData.filter((sr) => res.drawn.includes(sr.name));
-		legend.replaceChildren(...shown.map((sr, i) => h("li", { class: `d${(i % 6) + 1}` }, h("span", { class: "sw" }), " ", seriesText(sr.name))));
+		legend.replaceChildren(...shown.map((sr, i) => h("li", { class: seriesClass(i, shown.length) }, h("span", { class: "sw" }), " ", seriesText(sr.name))));
 		// One note on the step: a single sentence when every series has the same, otherwise each series with its own.
 		const stepOf = (sr) => STEP_WORDS[sr.step] ?? "readings";
 		const kinds = new Set(shown.map(stepOf));

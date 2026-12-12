@@ -89,10 +89,19 @@ export function niceTicks(lo, hi, n = 4) {
 	return out;
 }
 const pad2 = (n) => String(n).padStart(2, "0");
-/** Time axis label: HH:MM for a span up to 48 h, MM-DD above that (local time of the browser). */
+/** Time axis label: HH:MM for a span up to 48 h, MM.DD above that (local time of the browser; Intersect dates are dotted). */
 export function fmtTime(ms, spanMs) {
 	const d = new Date(ms);
-	return spanMs <= 48 * 3600_000 ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}` : `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+	return spanMs <= 48 * 3600_000 ? `${pad2(d.getHours())}:${pad2(d.getMinutes())}` : `${pad2(d.getMonth() + 1)}.${pad2(d.getDate())}`;
+}
+
+/** The colour class of series `i` of `n` in a chart and its legend (Intersect data rule): one series is the primary ink
+ *  line (d1); two are one lime highlight (dh, the first) and one grey (dg); three or more take the categorical palette
+ *  d1..d6 (--data-1..6), the only case where hues are needed to tell the lines apart. */
+export function seriesClass(i, n) {
+	if (n <= 1) return "d1";
+	if (n === 2) return i === 0 ? "dh" : "dg";
+	return `d${(i % 6) + 1}`;
 }
 
 const MARKER_KINDS = new Set(["plan", "boot", "firmware", "bios", "broker", "hardware"]);
@@ -141,10 +150,11 @@ export function chart(container, series, markers, range) {
 		}
 		return { u, y };
 	});
-	// Series paths: the colour class follows the position in the chart's own list (d1..d6 = the console's --data-1..6).
+	// Series paths: the colour class follows the position in the chart's own list (seriesClass: grey plus one lime highlight
+	// for up to two series, the categorical --data-1..6 for more).
 	shown.forEach((sr, i) => {
 		const sc = scales.find((q) => q.u === unitOf(sr.name));
-		svg.append(s("path", { class: `ch-line d${(i % 6) + 1}`, "data-series": sr.name, d: pathData(sr.points, x, sc.y) }));
+		svg.append(s("path", { class: `ch-line ${seriesClass(i, shown.length)}`, "data-series": sr.name, d: pathData(sr.points, x, sc.y) }));
 	});
 	// Markers: a vertical line through the plot; the label sits ABOVE the frame (never over the curves), clipped to 12 characters,
 	// the full text in an SVG <title> child. Labels are staggered over two rows; a label that would touch another on both rows is

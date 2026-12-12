@@ -312,9 +312,11 @@ function header(r) {
 }
 function tabBar() {
 	return h("div", { class: "insp-tabs", role: "tablist", "aria-label": "Inspector sections" }, Object.entries(TABS).map(([k, label]) =>
-		h("button", { type: "button", role: "tab", id: `itab-${k}`, class: `nav-item${insp.tab === k ? " active" : ""}`, "aria-selected": insp.tab === k ? "true" : "false", "aria-controls": "insp-body", tabindex: insp.tab === k ? "0" : "-1", text: label,
+		h("button", { type: "button", role: "tab", id: `itab-${k}`, class: `nav-item${insp.tab === k ? " active" : ""}`, "aria-selected": insp.tab === k ? "true" : "false", "aria-controls": "insp-body", tabindex: insp.tab === k ? "0" : "-1",
 			onclick: () => showInspectorTab(k),
-			onkeydown: (ev) => { const keys = Object.keys(TABS), i = keys.indexOf(k); if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") { ev.preventDefault(); const n = keys[(i + (ev.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length]; showInspectorTab(n); $(`#itab-${n}`)?.focus(); } } })));
+			onkeydown: (ev) => { const keys = Object.keys(TABS), i = keys.indexOf(k); if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") { ev.preventDefault(); const n = keys[(i + (ev.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length]; showInspectorTab(n); $(`#itab-${n}`)?.focus(); } } },
+			// the section's name, then its key (1-8, in TABS order) as a bracketed hint, like the panel tabs' [F] [N] …
+			label, " ", h("span", { class: "kbd", "aria-hidden": "true", text: `[${Object.keys(TABS).indexOf(k) + 1}]` }))));
 }
 
 /** Paint the current tab into the body. `keepScroll`: a refresh (keep the reader's place). */

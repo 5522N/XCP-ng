@@ -231,6 +231,8 @@ function buildSkeleton(body) {
 		c.sort ? h("button", { type: "button", class: "th-btn", "data-sort": c.sort, onclick: () => { if (fv.sort === c.sort) fv.dir = -fv.dir; else { fv.sort = c.sort; fv.dir = 1; } saveView(); paint(); } }, c.label, h("span", { class: "arr", "aria-hidden": "true" }))
 			: c.col === "sel" ? h("input", { type: "checkbox", id: "fleet-all", "aria-label": "Select all shown VMs", onclick: (ev) => selectAllShown(ev.target.checked) }) : c.label)));
 	body.replaceChildren(
+		// The tab opens with its pipe-prefixed section label, like every other panel tab (Intersect "| SECTION").
+		h("div", { class: "section-label", id: "fleet-label", text: "fleet" }),
 		h("div", { class: "strip", id: "fleet-strip", role: "group", "aria-label": "Compliance: click a counter to filter" }),
 		h("div", { class: "fleet-tools" },
 			h("div", { class: "search-wrap" }, search, h("span", { class: "kbd", "aria-hidden": "true", text: "/" })),

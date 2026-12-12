@@ -40,11 +40,14 @@ export function createScene(THREE, mount, hooks) {
 
 	const scene = new THREE.Scene();
 	const camera = new THREE.PerspectiveCamera(30, 1, 0.5, 600);
-	scene.fog = new THREE.Fog(0x000000, 60, 160);
-	const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 1.6);
-	const key = new THREE.DirectionalLight(0xffffff, 1.9);
+	// No colour literals: the fog's and the sky/ground fill's colours are set from the page's tokens by setPalette (canvas,
+	// --grey-0) before the first frame, and the two directional lights keep three.js's default colour, plain white light
+	// (a neutral multiplier, not a palette colour); only their intensities are chosen here.
+	scene.fog = new THREE.Fog(new THREE.Color(), 60, 160);
+	const hemi = new THREE.HemisphereLight(undefined, undefined, 1.6);
+	const key = new THREE.DirectionalLight(undefined, 1.9);
 	key.position.set(-14, 26, 18);
-	const rim = new THREE.DirectionalLight(0xffffff, 0.45);
+	const rim = new THREE.DirectionalLight(undefined, 0.45);
 	rim.position.set(18, 10, -12);
 	scene.add(hemi, key, rim);
 
@@ -56,7 +59,8 @@ export function createScene(THREE, mount, hooks) {
 	// pal[role] = { c: THREE.Color, a: alpha }. Materials are registered by role so setPalette can recolour in place.
 	const pal = {};
 	const roleMats = new Map(); // role → Set of { mat, kind: "fill"|"line"|"emit", alpha }
-	const col = (role) => pal[role]?.c ?? new THREE.Color(0x888888);
+	// A role the palette lacks falls back to the muted token's colour (pal.muted), never a literal.
+	const col = (role) => pal[role]?.c ?? pal.muted?.c ?? new THREE.Color();
 	const alpha = (role) => pal[role]?.a ?? 1;
 	function reg(role, mat, kind = "fill", alphaMul = 1) {
 		if (!roleMats.has(role)) roleMats.set(role, new Set());
@@ -92,13 +96,17 @@ export function createScene(THREE, mount, hooks) {
 	};
 	const RING = new THREE.RingGeometry(0.92, 1, 64).rotateX(-Math.PI / 2);
 	const SEL_RING = new THREE.RingGeometry(0.86, 1, 48).rotateX(-Math.PI / 2);
-	// A soft round dot for particles, drawn once on a canvas (img-src allows nothing else to be needed).
+	// A soft round dot for particles: an ALPHA MASK (white texels whose alpha falls off with the radius), computed once into
+	// a DataTexture. The particles' colours come from their vertex colours (the palette); the mask only shapes them. Same
+	// profile as the former canvas gradient: alpha 1 at the centre, 0.9 at 45 % of the radius, 0 at the edge.
 	const dot = (() => {
-		const c = document.createElement("canvas"); c.width = c.height = 64;
-		const g = c.getContext("2d"), grd = g.createRadialGradient(32, 32, 0, 32, 32, 32);
-		grd.addColorStop(0, "rgba(255,255,255,1)"); grd.addColorStop(0.45, "rgba(255,255,255,0.9)"); grd.addColorStop(1, "rgba(255,255,255,0)");
-		g.fillStyle = grd; g.fillRect(0, 0, 64, 64);
-		const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; return t;
+		const N = 64, px = new Uint8Array(N * N * 4);
+		for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+			const r = Math.hypot(x + 0.5 - N / 2, y + 0.5 - N / 2) / (N / 2);
+			const a = r >= 1 ? 0 : r <= 0.45 ? 1 - (0.1 * r) / 0.45 : 0.9 * (1 - (r - 0.45) / 0.55);
+			px.set([255, 255, 255, Math.round(a * 255)], (y * N + x) * 4);
+		}
+		const t = new THREE.DataTexture(px, N, N); t.colorSpace = THREE.SRGBColorSpace; t.needsUpdate = true; return t;
 	})();
 
 	// ---- helpers ----------------------------------------------------------------------------------------------------

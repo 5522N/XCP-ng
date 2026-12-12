@@ -105,6 +105,9 @@ export async function mockApi(path, opts = {}) {
 		if (p === "/api/approvals") return json(MOCK_MISC.approvals);
 		if (p === "/api/delegations") { if (delegationsDelay.ms) await delay(delegationsDelay.ms); return json(MOCK_MISC.delegations.filter((w) => !w.ended)); }
 		if (p === "/api/watch") return json(MOCK_MISC.watch);
+		// The passkeys page (served by serve-dev.mjs; ui-test audits its style): one placeholder credential, so the page
+		// draws its list (fingerprint and id are dummies; nothing here is a real key).
+		if (p === "/api/passkeys") return json({ credentials: [{ label: "owner · mac touch id", fingerprint: "SHA256:placeholder0000", alg: "ES256", created: "2026-12-01T09:00:00Z", id: "mock-credential-01" }] });
 		const job = p.match(/^\/api\/plans\/(p-[a-z0-9]+)\/job$/);
 		if (job) return MOCK_JOB_OUTPUT[job[1]] === undefined ? json({ error: `no plan ${job[1]}` }, 404) : json({ id: job[1], status: "executing", output: MOCK_JOB_OUTPUT[job[1]] });
 		const verb = p.match(/^\/api\/view\/([a-z-]+)$/)?.[1];

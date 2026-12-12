@@ -25,7 +25,7 @@
 //
 // Keys (ignored while typing in a field, and with ⌘/Ctrl/Alt): F fleet · N network (M too, the old map key) · E 3d · H host ·
 // B backups · L log · W watch · Z focus mode · / search the fleet · j/k move · Enter inspect · x tick · [ ] previous /
-// next VM in the inspector · 1-7 inspector sections · Esc closes the inspector.
+// next VM in the inspector · 1-8 inspector sections (8 = history) · Esc closes the inspector.
 
 import { $, $$, h, api, md, openStream, hooks, oneOf, ago } from "./core.js";
 import { renderFleet, fleetKey, fleetReady } from "./fleet.js";
