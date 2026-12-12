@@ -22,6 +22,17 @@
 // Safety: every value from the agent is set as TEXT (h()'s `text`, i.e. textContent), never as HTML: section lines carry VM
 // and job names from the broker. Generic over the sections the agent sends, so sections added later (Task 6b) render too;
 // a line may be a string or { text, mark }.
+//
+// Task 6b (spec "Ambitions"): each line's marker (new / open / resolved against the previous digest of the same kind) is a
+// small tag; "new" takes the accent text colour (the one thing to skim), "resolved" is struck through. Three sections get a
+// block under their lines, like capacity's tables:
+//   - unusual: one row per departure (label, direction, z, since) with a sparkline of its series from /api/view/metrics,
+//     started before `since` so the normal level shows first; "since at least" when the broker's look-back cut the run;
+//   - runway: its lines alone (fill dates, VM room, thermal margin are sentences already);
+//   - trends (weekly): small multiples, one bar chart a series over the 12 weeks (incidents, mean time to close, known-pattern
+//     share, then each VM's unplanned minutes), grey bars with the newest week in the accent, a gap mark for an unknown week.
+// The numbers come from the digest itself (digest-view.ts `unusual`, `trends`), checked there; series names are checked again
+// here against the metrics view's shape before a request is made.
 
 import { $, h, view } from "./core.js";
 import { sparkline } from "./metrics.js";
@@ -47,15 +58,80 @@ const hidden = () => document.visibilityState === "hidden";
 function tile(label, value, accent) {
 	return h("div", { class: `stat mini-stat dg-tile${accent ? " accent-rule" : ""}` }, h("div", { class: "label muted", text: label }), h("div", { class: "value num", text: isNum(value) ? String(value) : "unknown" }));
 }
-/** A `| SECTION` block: the label, its lines (a marker such as "new" as a small tag), its note, and for capacity `extra`. */
-function section(sec, extra) {
+/** The markers the agent sets (digest-extra.ts markLines); anything else is shown as a plain muted tag. */
+const MARKS = new Set(["new", "open", "resolved"]);
+/** A `| SECTION` block: the label, its lines (a marker such as "new" as a small tag), its note, and the block `extras` holds
+ *  for this section's key (capacity tables, unusual sparklines, trends small multiples), built before. */
+function section(sec, extras) {
 	const lines = Array.isArray(sec?.lines) ? sec.lines : [];
-	return h("div", { class: "dg-sec", "data-key": String(sec?.key ?? "") },
+	const key = String(sec?.key ?? "");
+	return h("div", { class: "dg-sec", "data-key": key },
 		h("div", { class: "section-label", text: String(sec?.label ?? sec?.key ?? "section").toLowerCase() }),
-		lines.length ? h("ul", { class: "dg-lines" }, lines.map((l) => h("li", {}, l?.mark ? h("span", { class: "tag muted dg-mark", text: String(l.mark) }) : null, l?.mark ? " " : null, h("span", { text: typeof l === "string" ? l : String(l?.text ?? "") }))))
+		lines.length ? h("ul", { class: "dg-lines" }, lines.map((l) => { const mk = l?.mark ? String(l.mark) : "";
+			return h("li", { class: MARKS.has(mk) ? `dg-line-${mk}` : null }, mk ? h("span", { class: `tag muted dg-mark${MARKS.has(mk) ? ` dg-mark-${mk}` : ""}`, text: mk }) : null, mk ? " " : null, h("span", { class: "dg-text", text: typeof l === "string" ? l : String(l?.text ?? "") })); }))
 			: h("div", { class: "hint", text: "nothing in this period" }),
 		sec?.note ? h("div", { class: "hint dg-note", text: String(sec.note) }) : null,
-		sec?.key === "capacity" ? extra : null);
+		extras && Object.hasOwn(extras, key) ? extras[key] : null);
+}
+
+/** A series name as the console's metrics view accepts it (ui.ts METRIC_SERIES, one name). */
+const SERIES_RE = /^[a-z0-9._-]{1,80}$/;
+const HOUR = 3600_000;
+/** Local "12 Dec 03:00" for an ISO time (24-hour, the browser's zone: the owner's, the same as the agent's). */
+const shortWhen = (iso) => { const t = Date.parse(iso ?? ""); return Number.isFinite(t) ? new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(t)).replace(/,/g, "") : "?"; };
+
+/** Ambition 1: the departures as a table, each with a sparkline of its series from before `since` to the window's end (one
+ *  metrics request for all of them; fail-quiet, the table stands on its own). null when there is no departure. */
+async function unusualBlock(d) {
+	const list = (Array.isArray(d?.unusual) ? d.unusual : []).filter((u) => typeof u?.series === "string" && SERIES_RE.test(u.series) && Number.isFinite(Date.parse(u?.since ?? "")));
+	if (!list.length || !d?.window?.to) return null;
+	const to = Date.parse(d.window.to);
+	// Start 12 hours before the earliest departure (24 when the broker's look-back cut the run) so the usual level shows first.
+	const from = Math.min(...list.map((u) => Date.parse(u.since) - (u.since_clamped ? 24 : 12) * HOUR));
+	const table = h("table", { class: "table compact-table dg-unusual", id: "dg-unusual" },
+		h("thead", {}, h("tr", {}, ["series", "direction", "z", "since", "trend"].map((t) => h("th", { class: t === "z" ? "n" : null, text: t })))),
+		h("tbody", {}, list.map((u) => h("tr", {}, h("td", { text: String(u.label ?? u.series) }), h("td", { class: "mono", text: u.direction === "down" ? "↓ low" : "↑ high" }),
+			h("td", { class: "n", text: fig(u.z) }), h("td", { class: "mono", text: `${u.since_clamped ? "at least " : ""}${shortWhen(u.since)}` }),
+			h("td", { class: "dg-spark", "data-series": u.series })))));
+	const slot = h("div", { class: "dg-cap" }, table);
+	try {
+		const m = await view("metrics", `?series=${encodeURIComponent(list.map((u) => u.series).join(","))}&from=${encodeURIComponent(new Date(from).toISOString())}&to=${encodeURIComponent(d.window.to)}&points=96`);
+		if (m && !m.error && Array.isArray(m.series)) {
+			const by = new Map(m.series.map((s) => [s.name, s]));
+			for (const td of slot.querySelectorAll(".dg-spark[data-series]")) td.replaceChildren(sparkline(by.get(td.dataset.series)?.points ?? [], { from, to, label: `${td.dataset.series} before and during the departure` }));
+		}
+	} catch { /* no sparklines */ }
+	return slot;
+}
+
+const SVG = "http://www.w3.org/2000/svg";
+const svgEl = (tag, attrs) => { const e = document.createElementNS(SVG, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v)); return e; };
+/** One small multiple: a bar a week (oldest first), grey with the newest week in the accent; an unknown week (null) is a short
+ *  dashed tick on the baseline, never a zero bar. The label and the newest value are text beside it. */
+function bars(label, values, unit) {
+	const w = 120, hgt = 28, pad = 1, n = Math.max(1, values.length), bw = (w - 2 * pad) / n;
+	const known = values.filter((v) => typeof v === "number" && Number.isFinite(v));
+	const max = Math.max(1, ...known);
+	const svg = svgEl("svg", { class: "dg-wks", viewBox: `0 0 ${w} ${hgt}`, width: w, height: hgt, role: "img", "aria-label": `${label}, ${n} weeks` });
+	values.forEach((v, i) => {
+		const x = pad + i * bw;
+		if (typeof v !== "number" || !Number.isFinite(v)) { svg.append(svgEl("line", { class: "dg-wk-none", x1: x + 1, x2: x + bw - 1, y1: hgt - 1, y2: hgt - 1 })); return; }
+		const bh = Math.max(v > 0 ? 1.5 : 0.5, ((hgt - 2) * v) / max);
+		svg.append(svgEl("rect", { class: i === values.length - 1 ? "dg-wk dg-wk-now" : "dg-wk", x: x + 0.5, y: hgt - 1 - bh, width: Math.max(1, bw - 1.5), height: bh }));
+	});
+	const last = values[values.length - 1];
+	return h("div", { class: "dg-mult" }, h("div", { class: "label muted", text: label }), svg,
+		h("div", { class: "hint mono num", text: `newest ${typeof last === "number" ? `${fig(last)}${unit}` : "unknown"} · highest ${known.length ? `${fig(Math.max(...known))}${unit}` : "unknown"}` }));
+}
+/** Ambition 4 (weekly): the small multiples. null when the digest holds no trends numbers. */
+function trendsBlock(d) {
+	const t = d?.trends;
+	if (!t || !Array.isArray(t.weeks) || !t.weeks.length) return null;
+	const col = (k) => t.weeks.map((w) => w?.[k]);
+	const vms = Array.isArray(t.vms) ? t.vms : [];
+	return h("div", { class: "dg-mults", id: "dg-trends" },
+		bars("incidents a week", col("incidents"), ""), bars("mean time to close", col("mttc_min"), " min"), bars("known-pattern share", col("known_pct"), " %"),
+		vms.map((v) => bars(`${String(v?.vm ?? "?")} unplanned`, Array.isArray(v?.minutes) ? v.minutes : [], " min")));
 }
 
 /** The capacity tables for a digest, built off-screen: its stored figures (daily, weekly) or a live read (the live view),
@@ -101,8 +177,9 @@ async function capacityBlock(d) {
 	return slot;
 }
 
-/** One digest: label, window, note, spoken line, tiles, summary, sections (the capacity block passed in, already built). */
-function digestBlock(d, cap) {
+/** One digest: label, window, note, spoken line, tiles, summary, sections (`extras`: the blocks under capacity, unusual and
+ *  trends, already built). */
+function digestBlock(d, extras) {
 	const s = d?.summary;
 	const w = d?.window ?? {};
 	return h("div", { class: "dg-view", id: "dg-view", "data-kind": String(d?.kind ?? "") },
@@ -115,7 +192,7 @@ function digestBlock(d, cap) {
 		s && Array.isArray(s.lines) ? h("div", { class: "dg-sec", id: "dg-summary" }, h("div", { class: "section-label", text: "summary · model, checked against the facts" }),
 			s.lines.length ? h("ul", { class: "dg-lines" }, s.lines.map((l) => h("li", { text: String(l) }))) : h("div", { class: "hint", text: "no line passed the check" }),
 			s.dropped?.count ? h("div", { class: "hint", id: "dg-dropped", text: `${s.dropped.count} summary line${s.dropped.count === 1 ? "" : "s"} dropped${Array.isArray(s.dropped.reasons) && s.dropped.reasons.length ? `: ${s.dropped.reasons.join("; ")}` : ""}` }) : null) : null,
-		(Array.isArray(d?.sections) ? d.sections : []).map((sec) => section(sec, cap)));
+		(Array.isArray(d?.sections) ? d.sections : []).map((sec) => section(sec, extras)));
 }
 
 /** Below the live view: the latest daily and weekly digest, one row each with its spoken line and an "open" button. */
@@ -151,11 +228,13 @@ export async function renderDigest() {
 	const seg = h("div", { class: "seg", role: "group", "aria-label": "Digest kind" }, KINDS.map(([k, label]) =>
 		h("button", { type: "button", class: `seg-opt${k === kind ? " active" : ""}`, "data-kind": k, "aria-pressed": k === kind ? "true" : "false", text: label, onclick: () => { dstate.kind = k; dstate.id = null; renderDigest(); } })));
 	const ok = d && !d.error;
-	const [list, cap, latest] = await Promise.all([
+	const [list, cap, unusual, latest] = await Promise.all([
 		kind !== "since" ? view("digests", `?kind=${kind}`).catch(() => null) : null,
 		ok ? capacityBlock(d) : null,
+		ok ? unusualBlock(d) : null,
 		kind === "since" ? latestRows() : null,
 	]);
+	const extras = { capacity: cap, unusual, trends: ok ? trendsBlock(d) : null };
 	if (token !== dstate.token) return;
 	// The picker of older stored digests (newest first, labelled "week to Monday <date>").
 	let pick = null;
@@ -164,7 +243,7 @@ export async function renderDigest() {
 		pick = h("select", { class: "input dg-pick", id: "dg-pick", "aria-label": `Older ${kind} digests`, onchange: (ev) => { dstate.id = ev.target.value || null; renderDigest(); } },
 			items.map((it) => { const o = h("option", { value: String(it.id), text: String(it.label ?? it.id) }); if ((dstate.id ?? d?.id) === it.id) o.selected = true; return o; }));
 	}
-	const main = ok ? digestBlock(d, cap) : h("div", { class: "hint", id: "dg-none", text: kind === "since" ? `The live digest did not load: ${String(d?.error ?? why).slice(0, 160)}` : `No ${kind} digest to show: ${String(d?.error ?? why).slice(0, 160)}. One is built at 09:00 local${kind === "weekly" ? " on Mondays" : ""}.` });
+	const main = ok ? digestBlock(d, extras) : h("div", { class: "hint", id: "dg-none", text: kind === "since" ? `The live digest did not load: ${String(d?.error ?? why).slice(0, 160)}` : `No ${kind} digest to show: ${String(d?.error ?? why).slice(0, 160)}. One is built at 09:00 local${kind === "weekly" ? " on Mondays" : ""}.` });
 	body.replaceChildren(h("div", { id: "digest", class: "dg" }, h("div", { class: "row tight dg-bar" }, seg, pick), main, latest));
 	dstate.drawn = kind !== "since" && ok ? key : null;
 }

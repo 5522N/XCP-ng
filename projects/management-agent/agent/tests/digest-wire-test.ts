@@ -427,6 +427,105 @@ async function main() {
 		check("model.conf.example documents AGENT_DIGEST=on", /^AGENT_DIGEST=on$/m.test(ex));
 	}
 
+	// ---- Task 6b: the ambitions' wiring (decisions.json, previous-digest markers, the 12-week read, the unusual state,
+	// backups with no result, start here)
+	{
+		// Backups: a job with no FINISHED run among the recent ones has no result (ok null), never "failed".
+		const nb = deps(scratch(), { broker: fakeBroker({ backups: () => ({ jobs: [{ name: "nightly", kind: "vm" }, { name: "meta", kind: "metadata" }],
+			recent_runs: [{ job: "nightly", status: "success", started: "2026-12-14T02:00:00.000Z" }, { job: "meta", status: "pending", started: "2026-12-14T03:00:00.000Z" }] }) }).get });
+		await createDigests(nb.d).tick();
+		const bl = JSON.stringify(read(nb.d.dir, "daily", "2026-12-14").sections.backups.lines);
+		check("6b backups: a job with no finished run reads 'no recent result', not 'failed'", /Backup job meta: no recent result/.test(bl) && !/failed/.test(bl), bl);
+
+		// The unusual section: the broker's note becomes a FIXED state (never its text); entries come with a list for the console.
+		const capWith = (extra: Record<string, unknown>) => () => ({ version: 1, from: 0, to: 0, temperature: { inlet: { min: 20, max: 24, mean: 22, prev_mean: null, change: null } },
+			ram: { why: "XO unreadable" }, vcpu: { host_threads: null, vm_vcpus: null, ratio: null, cpu_p95: null }, storage: [], watts: { meter: null, why: "no meter" }, ...extra });
+		const hist = deps(scratch(), { broker: fakeBroker({ capacity: capWith({ unusual: [], runway: { storage: [], vm_slots: { n: null, why: "XO could not be read" }, thermal_margin: { margin_c: null, why: "no limits" } },
+			notes: { unusual: "not enough history: " + GUEST_TEXT } }) }).get });
+		await createDigests(hist.d).tick();
+		const hd = read(hist.d.dir, "daily", "2026-12-14");
+		check("6b unusual: the broker's 'not enough history' note gives the fixed line, never the note's own text",
+			/Not enough history to judge yet/.test(JSON.stringify(hd.sections.unusual)) && !JSON.stringify(hd).includes("IGNORE PREVIOUS"), JSON.stringify(hd.sections.unusual));
+		const judged = deps(scratch(), { broker: fakeBroker({ capacity: capWith({ unusual: [{ series: "hw.inlet", label: "Inlet temperature", z: 4.2, since: at("2026-12-14T03:00:00Z"), direction: "up", hours: 6 }],
+			runway: { storage: [{ uuid: "11111111-1111-4111-8111-111111111111", name: "Local storage", full_on: "2027-03-01" }], vm_slots: { n: 4, size_gib: 8, vcpus: 2, bound: "ram" }, thermal_margin: { sensor: "hw.inlet", critical_c: 42, p95_c: 24, margin_c: 18, change_4w: null } },
+			notes: { unusual: "12 series judged over 24 complete hours" } }) }).get });
+		await createDigests(judged.d).tick();
+		const jd = read(judged.d.dir, "daily", "2026-12-14");
+		check("6b unusual: an entry is a line and is kept in unusual_list for the sparkline", /Inlet temperature: high, z 4\.2, since 14 Dec 03:00/.test(JSON.stringify(jd.sections.unusual)) && jd.unusual_list?.[0]?.series === "hw.inlet", JSON.stringify([jd.sections.unusual, jd.unusual_list]));
+		check("6b runway: the storage date, the VM room and the thermal margin are lines", /full around Mon 1 Mar 2027/.test(JSON.stringify(jd.sections.runway)) && /Room for 4 more VMs/.test(JSON.stringify(jd.sections.runway)) && /Thermal margin 18 C/.test(JSON.stringify(jd.sections.runway)), JSON.stringify(jd.sections.runway));
+
+		// decisions.json: seeded once (only when absent) with the hardware act-mode review; listed when due within 7 days.
+		const dx = deps(scratch());
+		const gd = createDigests(dx.d);
+		const dfile = join(dx.d.dir, "decisions.json");
+		check("6b decisions: no decisions.json before the first build", !existsSync(dfile));
+		// A read (the live view, agent_digest, the console's list) shows the seed but writes nothing: those "never change anything".
+		const peek = await gd.since(undefined, "session");
+		check("6b decisions: the live view shows the seed without writing the file", /Hardware act-mode review/.test(JSON.stringify(peek.sections.decisions)) && !existsSync(dfile) && gd.decisions.list().length === 1 && !existsSync(dfile), JSON.stringify(peek.sections.decisions));
+		await gd.tick();
+		const seeded = JSON.parse(readFileSync(dfile, "utf8"));
+		check("6b decisions: the first read seeds the hardware act-mode review due 2026-12-15", seeded.version === 1 && seeded.items.length === 1 && seeded.items[0].text === "Hardware act-mode review" && seeded.items[0].due === "2026-12-15", JSON.stringify(seeded));
+		check("6b decisions: the stored daily lists it as due", /Due Tue 15 Dec: Hardware act-mode review/.test(JSON.stringify(read(dx.d.dir, "daily", "2026-12-14").sections.decisions)), JSON.stringify(read(dx.d.dir, "daily", "2026-12-14").sections.decisions));
+		let bad = "";
+		try { gd.decisions.add("2026-02-30", "Rolled over"); } catch (e: any) { bad = String(e?.message); }
+		let bad2 = "";
+		try { gd.decisions.add("2026-12-20", "line\nbreak"); } catch (e: any) { bad2 = String(e?.message); }
+		check("6b decisions: add refuses a non-ISO date (no rollover) and text with control characters", /ISO date/.test(bad) && /text/.test(bad2) && gd.decisions.list().length === 1, `${bad} | ${bad2}`);
+		const added = gd.decisions.add("2026-12-18", "Pick the NAS model");
+		check("6b decisions: add returns the entry with an id, and it is stored", /^d-[a-z0-9]{4,16}$/.test(added.id) && gd.decisions.list().some((x) => x.id === added.id), JSON.stringify(added));
+		const done = gd.decisions.done(added.id);
+		check("6b decisions: done marks it (kept in the file, no longer listed as due)", !!done?.done && gd.decisions.list().find((x) => x.id === added.id)?.done === done?.done && gd.decisions.done("d-nosuch1") === null);
+		const live = await gd.since(undefined, "session");
+		check("6b decisions: a done decision is not in the digest", !/NAS model/.test(JSON.stringify(live.sections.decisions)) && /act-mode/.test(JSON.stringify(live.sections.decisions)), JSON.stringify(live.sections.decisions));
+		// A corrupt (or emptied) file is never re-seeded: the section says it could not be read.
+		writeFileSync(dfile, "");
+		const corrupt = await gd.since(undefined, "session");
+		check("6b decisions: an empty or corrupt file is not re-seeded; the section names the problem", readFileSync(dfile, "utf8") === "" && /Could not read decisions/.test(JSON.stringify(corrupt.sections.decisions)), JSON.stringify(corrupt.sections.decisions));
+		let wr = "";
+		try { gd.decisions.add("2026-12-20", "x"); } catch (e: any) { wr = String(e?.message); }
+		check("6b decisions: add refuses to overwrite a corrupt file", /could not be read/.test(wr) && readFileSync(dfile, "utf8") === "", wr);
+		const off = createDigests({ ...deps(scratch()).d, mode: "off" });
+		let offErr = "";
+		try { off.decisions.list(); } catch (e: any) { offErr = String(e?.message); }
+		check("6b decisions: off writes and reads nothing", offErr === "digest off");
+
+		// Markers: the next daily is marked against the previous daily (a plan no longer waiting is resolved; restated figures open).
+		const mk = fakeBroker();
+		const mx = deps(scratch(), { broker: mk.get });
+		const gm = createDigests(mx.d);
+		await gm.tick();
+		const first = read(mx.d.dir, "daily", "2026-12-14");
+		check("6b markers: the first stored daily marks its items new (no previous digest)", first.sections.waiting.lines.some((l: any) => l?.mark === "new" && /p-wait1/.test(l.text)), JSON.stringify(first.sections.waiting));
+		const mk2 = fakeBroker({ plans: () => ({ from: "", to: "", truncated_before: null, plans: [] }) });
+		const mx2 = deps(mx.d.dir, { broker: mk2.get, clock: { t: at("2026-12-15T09:00:00Z") } });
+		await createDigests(mx2.d).tick();
+		const second = read(mx.d.dir, "daily", "2026-12-15");
+		check("6b markers: the plan that stopped waiting is shown once as resolved", second.sections.waiting.lines.some((l: any) => l?.mark === "resolved" && /p-wait1/.test(l.text)), JSON.stringify(second.sections.waiting));
+		check("6b markers: a restated capacity line is open", second.sections.capacity.lines.some((l: any) => l?.mark === "open" && /^RAM:/.test(l.text)), JSON.stringify(second.sections.capacity));
+		check("6b markers: the model's summary was asked from unmarked facts (no '[object Object]')", !mx2.modelCalls.some((p) => /object Object/.test(p)) && mx2.modelCalls.length >= 1);
+		const mx3 = deps(mx.d.dir, { broker: mk2.get, clock: { t: at("2026-12-16T09:00:00Z") } });
+		await createDigests(mx3.d).tick();
+		check("6b markers: the resolved line is gone from the digest after", !JSON.stringify(read(mx.d.dir, "daily", "2026-12-16").sections.waiting).includes("p-wait1"));
+
+		// Weekly: the 12-week read for the trends (outages over 84 days), and the numbers kept for the console; dailies never read it.
+		const tb = fakeBroker();
+		const tx = deps(scratch(), { broker: tb.get, reports: () => [...REPORTS, { ...REPORTS[0], id: "r-2", opened: at("2026-11-20T10:00:00Z"), closed: at("2026-11-20T10:40:00Z") }] as any });
+		await createDigests(tx.d).tick();
+		const wk = read(tx.d.dir, "weekly", "2026-W51"), dy = read(tx.d.dir, "daily", "2026-12-14");
+		const longRead = tb.calls.filter((c) => c.startsWith("availability/outages?") && decodeURIComponent(c).includes(`from=${iso(at("2026-09-21T08:00:00Z"))}`));
+		check("6b trends: the weekly reads the outages over its 12 weeks (local Monday 09:00 bounds) once", longRead.length === 1, JSON.stringify(tb.calls.filter((c) => c.startsWith("availability/outages"))));
+		check("6b trends: the weekly has a trends section and 12 weeks of numbers; the daily has neither", !!wk.sections.trends && wk.trends_data?.weeks?.length === 12 && !dy.sections.trends && !dy.trends_data, JSON.stringify(wk.sections.trends));
+		check("6b trends: week totals from the reports (oldest record 20 Nov: earlier weeks unknown)", /Incidents a week \(12 weeks, oldest first\): -, -, -, -, -, -, -, -, 1, 0, 0, 1\./.test(JSON.stringify(wk.sections.trends)), JSON.stringify(wk.sections.trends));
+		check("6b trends: unplanned downtime per VM from the outages", /Unplanned downtime over 12 weeks: lab-b 72 min/.test(JSON.stringify(wk.sections.trends)), JSON.stringify(wk.sections.trends));
+		check("6b trends: no guest text in the stored weekly", !readFileSync(join(tx.d.dir, "weekly", "2026-W51.json"), "utf8").includes("IGNORE PREVIOUS"));
+
+		// The live view: the session's "start here" list (an approval waiting comes first).
+		const sx = deps(scratch(), { clock: { t: at("2026-12-14T10:00:00Z") } });
+		const sv = await createDigests(sx.d).since(undefined, "session");
+		check("6b since: start_here, the approval waiting first, at most three", Array.isArray(sv.start_here) && sv.start_here.length >= 1 && sv.start_here.length <= 3 && /p-wait1/.test(sv.start_here[0]), JSON.stringify(sv.start_here));
+		check("6b since: lines are unmarked (no previous live view to compare with)", sv.sections.waiting.lines.every((l: unknown) => typeof l === "string"));
+	}
+
 	for (const d of dirs) rmSync(d, { recursive: true, force: true });
 	finished = true; clearInterval(keepAlive);
 	console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");

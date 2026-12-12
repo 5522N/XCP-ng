@@ -20,6 +20,9 @@
 //        node cli.ts digest [--daily|--weekly] [--since ISO]   the digest (roadmap 2.4 + 2.8): without a flag the live view since
 //                                          the session's last look (shared with agent_digest), else the last 24 h; --daily /
 //                                          --weekly the latest stored one; --since from that time (at most 30 days back)
+//        node cli.ts decision add DATE TEXT | done ID | list   the owner's dated decisions (digest ambition 5): written ONLY here,
+//                                          into decisions.json in the agent's volume (DATE an ISO date such as 2026-12-15); the
+//                                          digest lists those overdue and due within 7 days
 //        node cli.ts ledger [ack|fixed ID] the recurring-alert ledger (roadmap 0.5); ack/fixed are notes in the
 //                                          agent's store (a repeat stays quiet / a return is investigated again),
 //                                          never a change on the host
@@ -38,6 +41,8 @@
 // The module can be imported without side effects (tests/cli-test.ts does): the Keychain is read only when a
 // request is actually made, and the commands run only when this file is the program node was started with.
 import { execFileSync } from "node:child_process";
+// Task 6b: the decision rules shared with the agent (pure module, imports only types beyond reports-insight; no side effects).
+import { DECISION_ID_RE, DECISION_TEXT_MAX, isoDateOk } from "./src/digest-extra.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -220,6 +225,8 @@ export function formatDigest(j: any): string[] {
 	const h = j?.headline ?? {};
 	add(`counts: ${HEADLINE_WORDS.map(([k, w]) => `${w} ${typeof h[k] === "number" ? h[k] : "unknown"}`).join(", ")}`);
 	const s = j?.summary;
+	// Task 6b, ambition 7: the session's "start here" list (code-built, at most three), first after the counts.
+	if (Array.isArray(j?.start_here)) j.start_here.slice(0, 3).forEach((t: unknown, i: number) => add(`start here: ${i + 1}. ${String(t)}`));
 	if (s && Array.isArray(s.lines)) {
 		const d = s.dropped?.count ?? 0;
 		add(`summary: ${s.lines.length} line${s.lines.length === 1 ? "" : "s"}${s.lines.length ? ` (${s.lines.map((l: unknown) => String(l).length).join(", ")} characters; text in the console)` : ""}${d ? `; ${d} dropped${Array.isArray(s.dropped?.reasons) && s.dropped.reasons.length ? `: ${s.dropped.reasons.join("; ")}` : ""}` : ""}`);
@@ -243,6 +250,33 @@ export function digestPath(args: string[]): string | { usage: string } {
 	// The same strict ISO shape the agent accepts (ui.ts ISO_8601); checked here so a typo makes no request.
 	if (kinds > 1 || (since !== undefined && (kinds || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(since) || !Number.isFinite(Date.parse(since))))) return usage;
 	return `/api/view/digest?kind=${kind}${since !== undefined ? `&since=${encodeURIComponent(since)}` : ""}`;
+}
+
+// ---- the owner's decisions (Task 6b, ambition 5): decisions.json in the agent volume, written only through this command (the
+// agent's POST routes take the bearer token alone). The date and id are checked here as the agent checks them, so a typo is a
+// usage error (exit 2) that makes no request; the agent checks again.
+const DECISION_USAGE = "usage: cli.ts decision add DATE TEXT | done ID | list   (DATE an ISO date such as 2026-12-15; ID from cli.ts decision list)";
+/** The request for `decision …`, or a usage error. Exported for tests. */
+export function decisionRequest(args: string[]): { method: "GET" | "POST"; path: string; body?: { due: string; text: string } } | { usage: string } {
+	const [act, ...rest] = args;
+	if (act === undefined || (act === "list" && !rest.length)) return { method: "GET", path: "/api/decisions" };
+	if (act === "add") {
+		const [due, ...words] = rest, text = words.join(" ").trim();
+		if (!isoDateOk(due)) return { usage: `decision add: the date must be an ISO date such as 2026-12-15 (got ${oneLine(String(due ?? "nothing"))}); ${DECISION_USAGE}` };
+		if (!text || text.length > DECISION_TEXT_MAX) return { usage: `decision add: the text must be 1 to ${DECISION_TEXT_MAX} characters; ${DECISION_USAGE}` };
+		return { method: "POST", path: "/api/decisions", body: { due, text } };
+	}
+	if (act === "done" && rest.length === 1 && DECISION_ID_RE.test(rest[0])) return { method: "POST", path: `/api/decisions/${rest[0]}/done` };
+	return { usage: DECISION_USAGE };
+}
+/** `decision list`: one line each, open ones first (by date), then done ones; every value through oneLine. Exported for tests. */
+export function formatDecisions(j: any): string[] {
+	if (j?.mode === "off") return [oneLine("decisions: off (AGENT_DIGEST=off in model.conf)")];
+	const items: any[] = Array.isArray(j?.items) ? j.items : [];
+	if (!items.length) return [oneLine("no decisions recorded")];
+	const open = items.filter((d) => !d?.done).sort((a, b) => String(a.due).localeCompare(String(b.due))), done = items.filter((d) => d?.done);
+	return [...open.map((d) => oneLine(`${d.id}  ${d.due}  open  ${d.text}`)),
+		...done.map((d) => oneLine(`${d.id}  ${d.due}  done ${String(d.done).slice(0, 16).replace("T", " ")}Z  ${d.text}`))];
 }
 
 /** `conversations`: one line per conversation (name, id, last activity, state), then the archive rule. Every value
@@ -445,6 +479,14 @@ async function main(args: string[]) {
 		const path = digestPath(args);
 		if (typeof path !== "string") { err(path.usage); process.exit(2); }
 		for (const line of formatDigest(await call("GET", path))) out(line);
+	} else if (cmd === "decision") {
+		// Task 6b, ambition 5: the owner's decisions; nothing on the host changes (a note in the agent's volume).
+		const r = decisionRequest(args);
+		if ("usage" in r) { err(r.usage); process.exit(2); }
+		const j = await call(r.method, r.path, r.body);
+		if (r.method === "GET") for (const line of formatDecisions(j)) out(line);
+		else if (r.body) out(oneLine(`added ${j?.decision?.id}: due ${j?.decision?.due}, ${j?.decision?.text}`));
+		else out(oneLine(`done ${j?.decision?.id}: ${j?.decision?.text}`));
 	} else if (cmd === "deny") {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
@@ -455,7 +497,7 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

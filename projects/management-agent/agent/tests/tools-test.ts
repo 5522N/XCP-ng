@@ -1195,7 +1195,41 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 				sv.status === 200 && sv.body.kind === "since" && sv.body.capacity === null && /90 % used/.test(JSON.stringify(sv.body.sections)) && looked.console === T && looked.session === undefined, JSON.stringify({ looked, cap: sv.body?.capacity }));
 			const mv2 = JSON.parse(toolText(await mcpCall(createMcp({ ...base, digests: store, tz: TZ } as any), "agent_digest", {})) || "{}");
 			check("real store: agent_digest's live view records the SESSION look beside the console's", mv2.kind === "since" && JSON.parse(fs.readFileSync(path.join(dir, "last-looked.json"), "utf8")).session === T, JSON.stringify(mv2).slice(0, 200));
+			// Task 6b, ambition 7: the session's "start here" list comes whole over MCP (code-built lines, ruling C); the seeded
+			// decision (due 2026-12-15, within 7 days of 2026-12-12) is on it.
+			check("6b real store: agent_digest kind since returns start_here (at most 3, the seeded decision due on it)",
+				Array.isArray(mv2.start_here) && mv2.start_here.length >= 1 && mv2.start_here.length <= 3 && mv2.start_here.some((x: string) => /Due Tue 15 Dec: Hardware act-mode review/.test(x)), JSON.stringify(mv2.start_here));
+			// Task 6b, ambition 5: decisions.json is written ONLY through cli.ts (the bearer token); the console session may read it.
+			const post = async (p: string, body: unknown, viaBearer: boolean) => {
+				const req = fakeReq("POST", viaBearer ? {} : { "x-requested-with": "vmh000-ui" }), r = fakeRes();
+				const done = ui.handleAuthed(req, r, new URL(`http://agent${p}`), viaBearer);
+				req.emit("data", JSON.stringify(body)); req.emit("end");
+				await done; return { status: r.status, body: r.body ? JSON.parse(r.body) : undefined };
+			};
+			const dl0 = await get("/api/decisions");
+			check("6b decisions route: GET lists the seeded entry", dl0.status === 200 && dl0.body.items?.[0]?.text === "Hardware act-mode review" && dl0.body.items[0].due === "2026-12-15", JSON.stringify(dl0));
+			const ps = await post("/api/decisions", { due: "2026-12-20", text: "From the console" }, false);
+			check("6b decisions route: a console session cannot write (403: only cli.ts decision writes)", ps.status === 403 && !JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, "decisions.json"), "utf8"))).includes("From the console"), JSON.stringify(ps));
+			const pbad = await post("/api/decisions", { due: "2026-02-30", text: "Rolled over" }, true);
+			check("6b decisions route: a non-ISO date is refused (400) with a fixed reason", pbad.status === 400 && /ISO date/.test(pbad.body?.error ?? ""), JSON.stringify(pbad));
+			const pok = await post("/api/decisions", { due: "2026-12-20", text: "Pick the NAS model" }, true);
+			check("6b decisions route: the bearer token adds one", pok.status === 200 && /^d-[a-z0-9]+$/.test(pok.body?.decision?.id ?? "") && pok.body.decision.due === "2026-12-20", JSON.stringify(pok));
+			const dn = await post(`/api/decisions/${pok.body?.decision?.id}/done`, {}, true), dn404 = await post("/api/decisions/d-nosuch1/done", {}, true), dnS = await post(`/api/decisions/${pok.body?.decision?.id}/done`, {}, false);
+			check("6b decisions route: done by the bearer token marks it; an unknown id is 404; a console session is 403", dn.status === 200 && !!dn.body?.decision?.done && dn404.status === 404 && dnS.status === 403, JSON.stringify([dn, dn404, dnS]));
 		} finally { globalThis.fetch = realFetch2; fs.rmSync(dir, { recursive: true, force: true }); }
+	}
+	// Task 6b: the console view carries the numbers behind the unusual and trends lines (named fields only, checked: a series
+	// name of the wrong shape never reaches the console's metrics request; a trends week is numbers or null).
+	{
+		const base6 = { ...dg("weekly", T + 2 * DAY - 7 * DAY, T + 2 * DAY),
+			unusual_list: [{ series: "hw.inlet", label: "Inlet temperature", z: 4.2, since: T - 6 * 3600_000, direction: "up", hours: 6 }, { series: "../etc", label: "x", z: 5, since: T, direction: "up", hours: 2 }, { series: "hw.cpu1", label: "CPU 1\u001b", z: "9", since: T, direction: "up", hours: 2 }],
+			trends_data: { weeks: [{ from: T - 7 * DAY, to: T, incidents: 2, mttc_min: 30, known_pct: 50 }, { from: T - 14 * DAY, to: T - 7 * DAY, incidents: null, mttc_min: "x", known_pct: null }], vms: [{ vm: "lab-a", minutes: [0, 42, null] }, { vm: "bad name!", minutes: [1] }] } };
+		const cv6 = digestConsoleView(base6, "2026-W51", TZ);
+		check("6b console view: unusual entries with a checked series name and a finite z only",
+			Array.isArray(cv6.unusual) && cv6.unusual.length === 1 && cv6.unusual[0].series === "hw.inlet" && cv6.unusual[0].z === 4.2 && cv6.unusual[0].since === new Date(T - 6 * 3600_000).toISOString(), JSON.stringify(cv6.unusual));
+		check("6b console view: trends weeks as numbers or null; VM rows with a broker-shaped name only",
+			cv6.trends?.weeks?.length === 2 && cv6.trends.weeks[1].mttc_min === null && cv6.trends.weeks[0].incidents === 2 && cv6.trends.vms.length === 1 && JSON.stringify(cv6.trends.vms[0].minutes) === "[0,42,null]", JSON.stringify(cv6.trends));
+		check("6b console view: none of it without the stored numbers", digestConsoleView(dg("daily", T - DAY, T), "2026-12-12", TZ).unusual === null && digestConsoleView(dg("daily", T - DAY, T), "2026-12-12", TZ).trends === null);
 	}
 	const mainSrc4 = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
 	check("main.ts passes the digests object to both the console and the MCP endpoint",

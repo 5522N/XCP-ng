@@ -104,8 +104,9 @@ function matches(report: Report, past: readonly Report[]): Report[] {
 		.sort((x, y) => y.opened - x.opened);
 }
 /** How a closed past report ended, from its facts. Anything the facts cannot show (no facts, incomplete facts, a guard or
- *  hardware action, a plan that ran but did not finish well) is "unknown": unknown is never read as "by itself". */
-function resolvedBy(r: Report): "plan" | "autopilot" | "itself" | "unknown" {
+ *  hardware action, a plan that ran but did not finish well) is "unknown": unknown is never read as "by itself". Exported for
+ *  the digest's "handled without you" count (digest-extra.ts), so the rule lives in one place. */
+export function resolvedBy(r: Report): "plan" | "autopilot" | "itself" | "unknown" {
 	if (r.status !== "closed") return "unknown";
 	const f = factsOf(r.facts);
 	if (!f || !f.complete) return "unknown";

@@ -26,7 +26,9 @@
 // daytime hour 09:00-10:00 local before the October change. The weekly window runs from the Monday before, 09:00 local.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { randomBytes } from "node:crypto";
 import { buildDigest, checkSummary, summaryPrompt, type Capacity, type Digest, type DigestSources, type PlanRow } from "./digest.ts";
+import { DECISION_ID_RE, DECISION_SEED, DECISION_TEXT_MAX, isoDateOk, markLines, type Decision, type TrendsSource } from "./digest-extra.ts";
 import type { Report } from "./reports.ts";
 
 // ------------------------------------------------------------------------------------------------ types and constants
@@ -60,6 +62,9 @@ export type DigestDeps = {
 	mode?: DigestMode;
 	/** The model summary's limit (default MODEL_LIMIT_MS); the tests shorten it. */
 	modelLimitMs?: number;
+	/** Task 6b, ambition 5: the owner's open and done decisions. createDigests supplies it from decisions.json; a direct
+	 *  readSources caller without it gets the section's "could not read" line. */
+	decisions?(): Maybe<Decision[]>;
 };
 
 /** The model summary's time limit (spec: "If the model is unavailable or slow (limit 60 s), the digest is complete without"). */
@@ -197,7 +202,7 @@ const name = (x: unknown): string | undefined => (str(x) && NAME_RE.test(x) ? x 
  * Read every source for the window [from, to) and map it into DigestSources. The broker reads run in parallel; each
  * failure is confined to its own source. Field-by-field mapping only (see the header).
  */
-export async function readSources(deps: DigestDeps, from: number, to: number): Promise<DigestSources> {
+export async function readSources(deps: DigestDeps, from: number, to: number, opts: { trends?: boolean } = {}): Promise<DigestSources> {
 	const get = deps.broker, win = qs(from, to);
 	// One windowed plans read feeds three sources (changes, waiting, held); one patch-status read feeds two.
 	const plansP = get(`plans?${win}`).then((x) => body(x));
@@ -324,15 +329,15 @@ export async function readSources(deps: DigestDeps, from: number, to: number): P
 		}),
 		source(async () => {
 			// The last FINISHED run per job (XO lists a running job's log as "pending"; that is no result yet). A job with no
-			// finished run among the broker's newest 20 has no known result: it is listed as not ok (the builder then says it
-			// failed; reported as a Task 3 wording concern), because claiming it fine would be worse.
+			// finished run among the broker's newest 20 has no known result: ok null, which the builder words "no recent
+			// result" (neither failed nor fine; Task 4 concern, fixed in Task 6b).
 			const b = body(await get("backups"));
 			if (!Array.isArray(b.jobs) || !Array.isArray(b.recent_runs)) throw new Malformed("the answer was malformed");
 			const runs = b.recent_runs.filter((r: any) => isObj(r) && str(r.job) && str(r.status) && r.status !== "pending" && r.status !== "running" && isoOk(r.started))
 				.sort((x: any, y: any) => Date.parse(y.started) - Date.parse(x.started));
 			return { jobs: b.jobs.filter((j: any) => isObj(j) && str(j.name)).map((j: any) => {
 				const r = runs.find((x: any) => x.job === j.name);
-				return { name: String(j.name), ok: r?.status === "success", ...(r ? { at: asIso(r.started)! } : {}) };
+				return { name: String(j.name), ok: r ? r.status === "success" : null, ...(r ? { at: asIso(r.started)! } : {}) };
 			}) };
 		}),
 		source(async () => {
@@ -341,8 +346,15 @@ export async function readSources(deps: DigestDeps, from: number, to: number): P
 			const b = body(await get(`capacity?${win}`));
 			if (b.version !== 1 || !isObj(b.temperature)) throw new Malformed("the answer was malformed");
 			const c: Capacity = { version: 1, from: b.from, to: b.to, temperature: b.temperature, ram: b.ram, vcpu: b.vcpu, storage: Array.isArray(b.storage) ? b.storage : [], watts: b.watts };
-			// Task 6a's additions (the top departures, the runway figures) ride along for the stored figures (capacityRaw).
+			// Task 6a's additions (the top departures, the runway figures) ride along for the builder (digest-extra.ts checks and
+			// cleans them) and for the stored figures (capacityRaw).
 			for (const k of ["unusual", "runway"] as const) if (b[k] !== undefined) (c as any)[k] = b[k];
+			// Why an empty `unusual` list is empty, as a FIXED state read from the broker's note (anomaly.ts / metrics-wire.ts
+			// notes.unusual): "N series judged ..." (nothing unusual), "not enough history ..." (until a week of baseline exists),
+			// "no complete hour ..." (a short window). The note's text itself never reaches a line.
+			const nu = isObj(b.notes) && str(b.notes.unusual) ? b.notes.unusual : "";
+			const judged = /^(\d{1,6}) series judged/.exec(nu);
+			c.unusual_status = judged ? { state: "judged", judged: Number(judged[1]) } : /^not enough history/i.test(nu) ? { state: "history" } : /^no complete hour/i.test(nu) ? { state: "nohour" } : { state: "unknown" };
 			return c;
 		}, (e) => (isObj(e) && (e as { status?: unknown }).status === 503 ? "metrics off" : reasonOf(e))),
 		source(async () => { const b = await patchP; return str(b.next_run_day) && /^\d{4}-\d{2}-\d{2}$/.test(b.next_run_day) ? b.next_run_day : null; }),
@@ -373,8 +385,101 @@ export async function readSources(deps: DigestDeps, from: number, to: number): P
 				...(typeof v.patch?.security === "number" && Number.isFinite(v.patch.security) ? { security_updates: v.patch.security } : {}) }));
 		}),
 	]);
+	// Task 6b, ambition 5: the owner's decisions (in-process, from decisions.json).
+	const decisions = await source(async () => {
+		if (!deps.decisions) throw new Malformed("decisions are not wired in");
+		const d = await deps.decisions();
+		if (!Array.isArray(d)) throw new Malformed("the decisions file was malformed");
+		return d;
+	}, (e) => (e instanceof DecisionError ? e.message : "the decisions file could not be read"));
+	// Task 6b, ambition 4 (weekly only): the outages over the 12 weeks before `to`, for the per-VM downtime trend. The reports
+	// come from the reports source above (kept 90 days, so 12 weeks are in reach).
+	const trends = opts.trends ? await source(async () => {
+		const weeks = trendWeeks(to, deps.tz);
+		if (!weeks.length || !Number.isFinite(weeks[0].from)) throw new Malformed("the 12-week bounds could not be worked out");
+		const b = body(await get(`availability/outages?${qs(weeks[0].from, to)}`));
+		if (!Array.isArray(b.outages)) throw new Malformed("the answer was malformed");
+		const outages: TrendsSource["outages"] = [];
+		for (const o of b.outages) {
+			const vm = name(o?.name);
+			// The owner's re-class (mark) wins over the recorded cause's class, as for the window's availability above.
+			const cls = [o?.mark?.cls, o?.cause?.cls].find((c) => c === "planned" || c === "unplanned" || c === "unexplained");
+			if (isObj(o) && vm && cls && typeof o.start === "number") outages.push({ vm, class: cls, start: o.start, end: typeof o.end === "number" ? o.end : null });
+		}
+		// The broker's outage route answers at most 500 rows (availability-wire.ts MAX_ROUTE_OUTAGES): a full list may be cut.
+		return { weeks, outages, ...(b.outages.length >= OUTAGES_ROUTE_MAX ? { truncated: true } : {}) };
+	}) : undefined;
 	return { reports, plans, waiting, heldPlans, patch, autopilot, guard, ledgerOpen, dutiesNotOk, availability, arcGaps, backups, capacity,
-		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory } } as DigestSources;
+		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, ...(trends ? { trends } : {}) } as DigestSources;
+}
+
+/** The broker's outage route's row cap (availability-wire.ts MAX_ROUTE_OUTAGES). */
+const OUTAGES_ROUTE_MAX = 500;
+/** Weeks in the weekly digest's trends (spec ambition 4: "over the last 12 weeks"). */
+export const TREND_WEEKS = 12;
+/**
+ * The TREND_WEEKS week windows ending at `to`, oldest first, each from a local date's 09:00 to the same weekday seven days
+ * later (so the summer-time change makes one week 167 or 169 hours, exactly as the weekly digest's own window does).
+ */
+export function trendWeeks(to: number, tz?: string): { from: number; to: number }[] {
+	const p = localParts(to, tz);
+	const at = (n: number) => { const d = addDays(p.y, p.m, p.d, -7 * n); return localInstant(d.y, d.m, d.d, p.h, p.mi, 0, tz); };
+	return Array.from({ length: TREND_WEEKS }, (_, i) => ({ from: at(TREND_WEEKS - i), to: at(TREND_WEEKS - 1 - i) }));
+}
+
+// ------------------------------------------------------------------------------------------------ decisions.json (ambition 5)
+
+/** A refused decision request (bad date, bad text, unreadable file): its message is fixed text, safe to show. */
+export class DecisionError extends Error {}
+/** At most this many entries are kept (done ones included, so the history stays readable). */
+const DECISIONS_MAX = 200;
+/**
+ * The owner's dated decisions, in `file` (/data/digests/decisions.json in the agent volume). Written ONLY through cli.ts
+ * `decision add|done` (the agent's bearer-only routes in ui.ts): never by the model or MCP. The first read when the file does
+ * NOT exist writes the seed (spec: the hardware act-mode review around 2026-12-15); an empty or corrupt file is never
+ * re-seeded or overwritten (the owner's entries could be in it): reads say it could not be read and writes are refused.
+ */
+export function decisionsStore(file: string, now: () => number) {
+	/** `persist`: write the seed when the file is absent (a scheduled build, add, done). A plain read (the live view,
+	 *  agent_digest, the console's list) shows the seed but writes nothing: those surfaces never change anything. */
+	function load(persist = false): Decision[] {
+		if (!existsSync(file)) {
+			const seed = [{ ...DECISION_SEED, added: new Date(now()).toISOString() }];
+			if (persist) { mkdirSync(join(file, ".."), { recursive: true }); writeAtomic(file, JSON.stringify({ version: 1, items: seed })); }
+			return seed;
+		}
+		let j: any;
+		try { j = JSON.parse(readFileSync(file, "utf8")); } catch { throw new DecisionError("the decisions file could not be read"); }
+		if (!isObj(j) || j.version !== 1 || !Array.isArray(j.items)) throw new DecisionError("the decisions file could not be read");
+		return j.items.filter((d: any) => isObj(d) && str(d.id) && DECISION_ID_RE.test(d.id) && isoDateOk(d.due) && str(d.text))
+			.map((d: any) => ({ id: d.id, due: d.due, text: d.text, ...(isoOk(d.added) ? { added: d.added } : {}), ...(isoOk(d.done) ? { done: d.done } : {}) }));
+	}
+	const save = (items: Decision[]) => writeAtomic(file, JSON.stringify({ version: 1, items: items.slice(-DECISIONS_MAX) }));
+	return {
+		/** Every entry, open and done, in the file's order; never writes. */
+		list: (): Decision[] => load(),
+		/** The same, writing the seed on the first run (the scheduled build: the spec's "seed on first run"). */
+		listSeeding: (): Decision[] => load(true),
+		/** A new open decision. Refuses a date that is not a real ISO date (YYYY-MM-DD) and text that is empty, too long or holds
+		 *  control or format characters (the owner's own text, but it is printed on terminals and in the console). */
+		add(due: unknown, text: unknown): Decision {
+			if (!isoDateOk(due)) throw new DecisionError("the date must be an ISO date such as 2026-12-15");
+			if (!str(text) || !text.trim() || text.length > DECISION_TEXT_MAX || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)) throw new DecisionError(`the text must be 1 to ${DECISION_TEXT_MAX} characters on one line`);
+			const items = load(true);
+			const d: Decision = { id: `d-${randomBytes(5).toString("hex")}`, due, text: text.trim(), added: new Date(now()).toISOString() };
+			save([...items, d]);
+			return d;
+		},
+		/** Mark a decision done (kept in the file); null when there is no open one with that id. */
+		done(id: unknown): Decision | null {
+			if (!str(id) || !DECISION_ID_RE.test(id)) return null;
+			const items = load(true), d = items.find((x) => x.id === id && !x.done);
+			if (!d) return null;
+			d.done = new Date(now()).toISOString();
+			save(items);
+			return d;
+		},
+	};
 }
 
 // ------------------------------------------------------------------------------------------------ the model call
@@ -471,6 +576,11 @@ export function createDigests(deps: DigestDeps) {
 	/** In-flight guard: a build takes up to the model's limit, and its file appears only at the end, so a tick that started
 	 *  meanwhile must not start the same build again. */
 	let busy = false;
+	/** Ambition 5: decisions.json beside the digests in the agent volume; deps.decisions (tests) wins. Off: nothing is read or
+	 *  written (every call says "digest off"). */
+	const store = decisionsStore(join(deps.dir, "decisions.json"), deps.now);
+	const offGuard = <T extends (...a: any[]) => any>(f: T): T => ((...a: any[]) => { if (mode === "off") throw new DigestOffError(); return f(...a); }) as T;
+	const dec = { list: offGuard(deps.decisions ?? store.list), add: offGuard(store.add), done: offGuard(store.done) };
 
 	const ids = (k: StoredKind): string[] => {
 		try { return readdirSync(folder(k)).filter((f) => f.endsWith(".json") && ID_RE[k].test(f.slice(0, -5))).map((f) => f.slice(0, -5)).sort().reverse(); }
@@ -508,15 +618,19 @@ export function createDigests(deps: DigestDeps) {
 		// is back, instead of keeping an empty digest for that date for good. A digest with some sources unreadable is stored.
 		let answered = 0;
 		const broker: BrokerRead = (p) => deps.broker(p).then((x) => { answered++; return x; }, (e) => { if (isObj(e) && typeof (e as { status?: unknown }).status === "number") answered++; throw e; });
-		const src = await readSources({ ...deps, broker }, due.from, due.to);
+		const src = await readSources({ ...deps, decisions: deps.decisions ?? offGuard(store.listSeeding), broker }, due.from, due.to, { trends: k === "weekly" });
 		if (answered === 0) { deps.log(`digest: ${k} ${due.id} not built: the broker did not answer; the next tick tries again`); return; }
 		const d = buildDigest(k, due.from, due.to, src, deps.now());
 		// The window's capacity figures go with the digest (absent when capacity could not be read; the console then says so).
 		// The broker's `from`/`to` echo is replaced by the digest's own window, which is what the figures describe.
 		if (isObj(src.capacity) && !("unreadable" in src.capacity)) (d as any).capacity_raw = { ...capacityRaw(src.capacity as Capacity), from: due.from, to: due.to };
 		d.summary = await summarise(d);
+		// Ambition 6: every line marked new / open / resolved against the previous stored digest of the same kind (the newest id
+		// before this one). After the summary, so the model is asked from this window's facts alone (no resolved carry-overs).
+		const prevId = ids(k).find((x) => x < due.id);
+		const marked = markLines(d, prevId ? get(k, prevId) : null);
 		mkdirSync(folder(k), { recursive: true });
-		writeAtomic(join(folder(k), `${due.id}.json`), JSON.stringify(d));
+		writeAtomic(join(folder(k), `${due.id}.json`), JSON.stringify(marked));
 		deps.log(`digest: ${k} ${due.id} stored (${d.summary ? `${d.summary.lines.length} summary line(s), ${d.summary.dropped.count} dropped` : "no summary"})`);
 		prune(k);
 	}
@@ -560,7 +674,7 @@ export function createDigests(deps: DigestDeps) {
 		let start = from ?? lastLooked(who) ?? now - SINCE_DEFAULT_MS, note: string | undefined;
 		if (typeof start !== "number" || !Number.isFinite(start) || start >= now) { start = now - SINCE_DEFAULT_MS; note = "the time asked was not a past time: the last 24 hours are shown"; }
 		else if (start < now - SINCE_MAX_MS) { start = now - SINCE_MAX_MS; note = "clamped to the last 30 days"; }
-		const d = buildDigest("since", start, now, await readSources(deps, start, now), now);
+		const d = buildDigest("since", start, now, await readSources({ ...deps, decisions: dec.list }, start, now), now);
 		return note ? { ...d, note } : d;
 	}
 
@@ -569,6 +683,8 @@ export function createDigests(deps: DigestDeps) {
 		latest: (k: StoredKind): Digest | null => { if (mode === "off") return null; for (const id of ids(k)) { const d = get(k, id); if (d) return d; } return null; },
 		list: (k: StoredKind): string[] => (mode === "off" || (k !== "daily" && k !== "weekly") ? [] : ids(k)),
 		get, since, looked, lastLooked,
+		/** Ambition 5: the owner's decisions (ui.ts's bearer-only routes; cli.ts decision add|done|list). */
+		decisions: dec,
 		mode, modelLimitMs: limitMs,
 	};
 }

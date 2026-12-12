@@ -1,0 +1,259 @@
+// digest-extra-test.ts: unit tests for the digest's ambitions (src/digest-extra.ts and their sections in src/digest.ts;
+// roadmap 2.4 + 2.8, Task 6b; spec docs/superpowers/specs/2026-12-12-digest-capacity-design.md, "Ambitions" 1-7).
+// Pure: facts in, sections and markers out. No broker, no model, no clock, no store. Made-up names only (vm-alpha ...).
+// Run: node projects/management-agent/agent/tests/digest-extra-test.ts   (PASS/FAIL per check; exit 1 on a failure)
+// The zone is fixed BEFORE any Date is formatted: the digest prints local clock times (the container's TZ, Europe/London).
+process.env.TZ = "Europe/London";
+import { buildDigest, checkSummary, type DigestSources } from "../src/digest.ts";
+import { decisionsSection, handledWithoutYou, isoDateOk, lineText, markLines, runwaySection, startHere, trendsOf, unusualSection, DECISION_SEED } from "../src/digest-extra.ts";
+import type { Report } from "../src/reports.ts";
+
+let fails = 0;
+const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
+const words = (s: string) => s.trim().split(/\s+/).filter(Boolean).length;
+const j = (x: unknown) => JSON.stringify(x);
+const FROM = Date.parse("2026-12-11T09:00:00Z"), TO = Date.parse("2026-12-12T09:00:00Z"), H = 3600_000, DAY = 24 * H, MIN = 60_000;
+const texts = (s: any) => (s?.lines ?? []).map(lineText);
+
+const report = (o: Partial<Report> & { id: string; opened: number }): Report => ({ kind: "standard", status: "closed", scope: ["vm-alpha"], lastItem: o.opened, closed: null, items: [], dropped: 0, links: [],
+	pushed: {}, logged: {}, triage: { runs: 0, fpsAtLast: [] }, ...o });
+/** Facts that show a report closed by itself (reports-insight.ts resolvedBy: complete, nothing ran, no action). */
+const selfFacts = (from: number, to: number) => ({ span: { from: new Date(from).toISOString(), to: new Date(to).toISOString() }, complete: true, missing: [], plans: [], actions: [], guestsDown: [] });
+
+// ------------------------------------------------------------------------------------------------ fixtures
+
+const CAP = (o: Record<string, unknown> = {}) => ({
+	version: 1, from: FROM, to: TO,
+	temperature: { inlet: { min: 20, max: 24, mean: 22, prev_mean: 21.5, change: 0.5 }, cpu1: { min: 40, max: 50, mean: 45, prev_mean: 44, change: 1 }, cpu2: { min: 40, max: 50, mean: 45, prev_mean: 44, change: 1 }, ctrl: { min: 50, max: 55, mean: 52, prev_mean: 52, change: 0 } },
+	ram: { total_gib: 128, configured_gib: 96, measured_gib: 90, headroom_gib: 38 }, vcpu: { host_threads: 32, vm_vcpus: 40, ratio: 1.3, cpu_p95: 20 },
+	storage: [{ name: "sr-main", uuid: "00000000-0000-4000-8000-000000000001", size_gib: 1000, used_gib: 400, used_pct: 40, allocated_gib: 500, forecast: { growth_per_day: 2 * 1024 ** 3, days_to_full: 300 } }],
+	watts: { meter: null, why: "no meter: iLO reports 0 W" },
+	unusual: [
+		{ series: "vm.00000000-0000-4000-8000-0000000000aa.cpu", label: "vm-alpha CPU", z: 5.43, since: Date.parse("2026-12-12T03:00:00Z"), direction: "up", hours: 6 },
+		{ series: "hw.inlet", label: "inlet\u001b[31m temperature", z: -3.4, since: Date.parse("2026-12-10T09:00:00Z"), direction: "down", hours: 48, since_clamped: true },
+	],
+	unusual_status: { state: "judged", judged: 25 },
+	runway: {
+		storage: [{ uuid: "00000000-0000-4000-8000-000000000001", name: "sr-main", full_on: "2027-02-03" }, { uuid: "00000000-0000-4000-8000-000000000002", name: "sr-fast", full_on: null, why: "not enough history" }],
+		vm_slots: { n: 5, size_gib: 8, vcpus: 2, bound: "ram" },
+		thermal_margin: { sensor: "hw.cpu1", critical_c: 80, p95_c: 70, margin_c: 10, change_4w: -8 },
+	},
+	...o,
+});
+
+function sources(o: Partial<DigestSources> = {}): DigestSources {
+	return {
+		reports: [
+			report({ id: "r-sevopen", kind: "serious", status: "open", scope: "host", opened: Date.parse("2026-12-12T02:00:00Z"), closed: null, triage: { runs: 1, fpsAtLast: [] } }),
+			report({ id: "r-selfclose", opened: Date.parse("2026-12-11T10:00:00Z"), closed: Date.parse("2026-12-11T10:20:00Z"), facts: selfFacts(Date.parse("2026-12-11T10:00:00Z"), Date.parse("2026-12-11T10:20:00Z")), triage: { runs: 2, fpsAtLast: [] }, cause: ["GUESTTEXT from a cause line"] }),
+			report({ id: "r-needsyou", opened: Date.parse("2026-12-10T11:00:00Z"), closed: Date.parse("2026-12-11T12:00:00Z"), pushed: { stillOpen: Date.parse("2026-12-11T11:00:00Z") }, facts: selfFacts(Date.parse("2026-12-10T11:00:00Z"), Date.parse("2026-12-11T12:00:00Z")) }),
+		],
+		plans: { items: [
+			{ id: "p-aaaa1111", verb: "rb_start", vm: "vm-beta", status: "done", at: "2026-12-11T20:00:00Z", approver: "autopilot" },
+			{ id: "p-aaaa2222", verb: "rb_backup", status: "done", at: "2026-12-12T01:00:00Z", approver: "autopilot" },
+			{ id: "p-aaaa3333", verb: "rb_reboot", vm: "vm-gamma", status: "failed", at: "2026-12-12T02:00:00Z", approver: "autopilot" },
+			{ id: "p-aaaa4444", verb: "vm_clean_reboot", vm: "vm-alpha", status: "done", at: "2026-12-11T14:10:00Z", approver: "owner" },
+		] },
+		patch: { runs: [] },
+		autopilot: { items: [{ at: "2026-12-11T21:00:00Z", runbook: "service", vm: "vm-alpha" }, { at: "2026-12-11T22:00:00Z", runbook: "patch", vm: "vm-beta" }, { at: "2026-12-11T23:00:00Z", runbook: "snapshot" }] },
+		guard: { items: [{ at: "2026-12-12T01:00:00Z", vm: "sbx-one" }] },
+		waiting: { plans: [{ id: "p-bbbb2222", verb: "host_maintenance" }] },
+		heldPlans: [], ledgerOpen: [], dutiesNotOk: [],
+		availability: { vms: [{ vm: "vm-alpha", up_pct: 100, outages: [] }] }, arcGaps: { gaps: [] },
+		backups: { jobs: [{ name: "nightly-vm", ok: true, at: "2026-12-12T01:00:00Z" }] },
+		capacity: CAP() as any,
+		due: { patchDay: "2027-01-13", firmware: [{ key: "ilo4" }], xoUpdates: { xo_behind: false, node_behind: false }, sandboxesExpiring: [], inventory: [] },
+		decisions: [
+			{ id: "d-later1", due: "2026-12-30", text: "Later decision" },
+			{ id: "d-soon01", due: "2026-12-15", text: "Hardware act-mode review" },
+			{ id: "d-over01", due: "2026-12-10", text: "Overdue choice" },
+			{ id: "d-done01", due: "2026-12-11", text: "Done already", done: "2026-12-11T10:00:00Z" },
+		],
+		...o,
+	} as DigestSources;
+}
+
+// ------------------------------------------------------------------------------------------------ ambition 1: unusual
+
+{
+	const u = unusualSection(CAP());
+	const t = texts(u.section);
+	check("unusual: one line per departure, strongest first as the broker ranks them, with label, direction, z and since",
+		t.length === 2 && /^vm-alpha CPU: high, z 5\.4, since 12 Dec 03:00 \(6 h\)/.test(t[0]), j(t));
+	check("unusual: a run older than the look-back reads 'since at least' (since_clamped)", /since at least 10 Dec 09:00 \(48 h or more\)/.test(t[1]) && /low/.test(t[1]), t[1]);
+	check("unusual: a label's control characters never reach a line", !/\u001b/.test(t.join("")) && /inlet \[31m temperature|inlet .*temperature/.test(t[1]), j(t[1]));
+	check("unusual: the structured list keeps series names for the console's sparklines", u.list.length === 2 && u.list[0].series === "vm.00000000-0000-4000-8000-0000000000aa.cpu" && u.list[1].since_clamped === true, j(u.list));
+	const none = texts(unusualSection(CAP({ unusual: [], unusual_status: { state: "judged", judged: 25 } })).section);
+	check("unusual: an empty list with series judged says 'Nothing unusual' and how many were judged", none.length === 1 && /^Nothing unusual \(25 series judged/.test(none[0]), j(none));
+	const hist = texts(unusualSection(CAP({ unusual: [], unusual_status: { state: "history" } })).section);
+	check("unusual: an empty list before a week of history says so, never 'nothing unusual'", hist.length === 1 && /^Not enough history/.test(hist[0]), j(hist));
+	const nohour = texts(unusualSection(CAP({ unusual: [], unusual_status: { state: "nohour" } })).section);
+	check("unusual: a window with no complete hour says so", /^No complete hour/.test(nohour[0] ?? ""), j(nohour));
+	const bad = texts(unusualSection({ unreadable: "metrics off" }).section);
+	check("unusual: capacity unreadable names the reason", /^Could not read unusual departures: metrics off/.test(bad[0] ?? ""), j(bad));
+	const junk = unusualSection(CAP({ unusual: [{ series: "BAD SERIES;rm", label: "x", z: NaN, since: 0, direction: "up", hours: 2 }, { series: "hw.cpu1", label: "CPU 1 temperature", z: 4, since: Date.parse("2026-12-12T05:00:00Z"), direction: "up", hours: 2 }] }));
+	check("unusual: an entry with a non-finite z is dropped, and a series name of the wrong shape never reaches the console list", texts(junk.section).length === 1 && junk.list.length === 1 && junk.list[0].series === "hw.cpu1", j(junk));
+}
+
+// ------------------------------------------------------------------------------------------------ ambition 2: runway
+
+{
+	const t = texts(runwaySection(CAP()));
+	check("runway: storage full around a date (with the year) at this period's rate", t.some((l) => /^Storage sr-main: full around Wed 3 Feb 2027 at this period's rate\.$/.test(l)), j(t));
+	check("runway: storage without a date says why", t.some((l) => /^Storage sr-fast: no fill date \(not enough history\)/.test(l)), j(t));
+	check("runway: room for n more VMs of the median size, and what bounds it", t.some((l) => /^Room for 5 more VMs of the median size \(8 GiB, 2 vCPUs\), RAM-bound\.$/.test(l)), j(t));
+	check("runway: thermal margin with its sensor, p95, limit and the 4-week change", t.some((l) => /^Thermal margin 10 C: CPU 1 at 70 C \(95th percentile\) against a limit of 80 C; 8 C less than over the previous 4 weeks\.$/.test(l)), j(t));
+	const t0 = texts(runwaySection(CAP({ runway: { storage: [], vm_slots: { n: 0, size_gib: 8, vcpus: 2, bound: "vcpu" }, thermal_margin: { sensor: null, margin_c: null, change_4w: null, why: "no critical limits from the hardware monitor" } } })));
+	check("runway: no room says so with the bound; thermal margin null says why", t0.some((l) => /^No room for another VM of the median size \(8 GiB, 2 vCPUs\), vCPU-bound\.$/.test(l)) && t0.some((l) => /^Thermal margin unknown: no critical limits from the hardware monitor\.$/.test(l)), j(t0));
+	const tn = texts(runwaySection(CAP({ runway: { storage: [], vm_slots: { n: null, size_gib: null, vcpus: null, bound: null, why: "XO could not be read" }, thermal_margin: { sensor: "hw.inlet", critical_c: 42, p95_c: 25, margin_c: 17, change_4w: null, note: "no earlier data" } } })));
+	check("runway: VM room unknown with why; no earlier data for the margin's change", tn.some((l) => /^VM room unknown: XO could not be read\.$/.test(l)) && tn.some((l) => /^Thermal margin 17 C: inlet .*; no earlier data to compare\.$/.test(l)), j(tn));
+	const tu = texts(runwaySection({ unreadable: "metrics off" }));
+	check("runway: capacity unreadable names the reason", /^Could not read the runway figures: metrics off/.test(tu[0] ?? ""), j(tu));
+	const tm = texts(runwaySection(CAP({ runway: undefined })));
+	check("runway: missing from the broker's answer says so", tm.length === 1 && /not reported/.test(tm[0]), j(tm));
+}
+
+// ------------------------------------------------------------------------------------------------ ambition 3: handled without you
+
+{
+	const h = handledWithoutYou(sources(), FROM, TO);
+	check("handled: autopilot fixes count finished start/reboot/service actions (plans by the autopilot and its own entries)", h.autopilot_fixes === 2, j(h));
+	check("handled: retries count the backup re-run and the patch retry", h.retries === 2, j(h));
+	check("handled: containments count the guard's", h.containments === 1, j(h));
+	check("handled: reports closed unattended are closed in the window, by themselves, never needs-you", h.reports_closed_unattended === 1, j(h));
+	check("handled: triage runs on reports opened in the period", h.triage_runs === 3, j(h));
+	check("handled: needed you counts plans you approved and reports that reached needs-you", h.needed_you === 2, j(h));
+	const hb = handledWithoutYou(sources({ plans: { unreadable: "the broker did not answer" }, guard: { unreadable: "the guard is not running" } } as any), FROM, TO);
+	check("handled: a count from an unreadable source is null, never 0", hb.containments === null && hb.needed_you === null && hb.autopilot_fixes === null && hb.reports_closed_unattended === 1, j(hb));
+	const d = buildDigest("daily", FROM, TO, sources());
+	const t = texts((d.sections as any).handled);
+	check("handled section: lines for the autopilot, retries, guard, reports and what needed you", t.length >= 4 && t.some((l) => /^Autopilot fixed 2/.test(l)) && t.some((l) => /needed you/i.test(l)), j(t));
+	const dq = buildDigest("daily", FROM, TO, sources({ reports: [], plans: { items: [] }, autopilot: { items: [] }, guard: { items: [] } } as any));
+	const tq = texts((dq.sections as any).handled);
+	check("handled section: a quiet period says so in one line each", tq.includes("Nothing handled on its own in the period.") && tq.includes("Nothing needed you."), j(tq));
+}
+
+// ------------------------------------------------------------------------------------------------ ambition 5: decisions
+
+{
+	const t = texts(decisionsSection(sources().decisions, TO));
+	check("decisions: overdue first, then due within 7 days; done and later ones not listed",
+		t.length === 2 && /^Overdue \(was due Thu 10 Dec\): Overdue choice \[d-over01\]$/.test(t[0]) && /^Due Tue 15 Dec: Hardware act-mode review \[d-soon01\]$/.test(t[1]), j(t));
+	check("decisions: later ones counted in the note", /1 later/.test(decisionsSection(sources().decisions, TO).note ?? ""), j(decisionsSection(sources().decisions, TO)));
+	const tq = texts(decisionsSection([], TO));
+	check("decisions: none due says so", tq.length === 1 && tq[0] === "No decisions due in the next 7 days.", j(tq));
+	check("decisions: unreadable names the reason", /^Could not read decisions: the decisions file was malformed/.test(texts(decisionsSection({ unreadable: "the decisions file was malformed" }, TO))[0] ?? ""));
+	check("decisions: due today reads 'Due today'", /^Due today \(Sat 12 Dec\)/.test(texts(decisionsSection([{ id: "d-today1", due: "2026-12-12", text: "Today's call" }], TO))[0] ?? ""));
+	check("decisions: the seed is the hardware act-mode review on 2026-12-15", DECISION_SEED.text === "Hardware act-mode review" && DECISION_SEED.due === "2026-12-15");
+	check("isoDateOk: a real ISO date passes", isoDateOk("2026-12-15") && isoDateOk("2028-02-29"));
+	check("isoDateOk: no rollover dates, other forms or junk", !isoDateOk("2026-02-30") && !isoDateOk("2026-13-01") && !isoDateOk("15/12/2026") && !isoDateOk("2026-1-5") && !isoDateOk("2026-12-15T09:00:00Z") && !isoDateOk(undefined as any) && !isoDateOk("2027-02-29"));
+}
+
+// ------------------------------------------------------------------------------------------------ ambition 4: trends
+
+{
+	// Twelve weekly windows (Monday 09:00 UTC in winter = 09:00 London), the newest ending 2026-12-14.
+	const end = Date.parse("2026-12-14T09:00:00Z"), W = 7 * DAY;
+	const weeks = Array.from({ length: 12 }, (_, i) => ({ from: end - (12 - i) * W, to: end - (11 - i) * W }));
+	const recs = [
+		report({ id: "r-w11a", opened: end - 3 * DAY, closed: end - 3 * DAY + 30 * MIN, insight: { memory: { seen: 3, knownPattern: true } } }),
+		report({ id: "r-w11b", opened: end - 2 * DAY, closed: end - 2 * DAY + 10 * MIN }),
+		report({ id: "r-w10a", opened: end - 10 * DAY, closed: end - 10 * DAY + 60 * MIN }),
+	];
+	const src = sources({ reports: recs, trends: { weeks, outages: [{ vm: "vm-alpha", class: "unplanned", start: end - 2 * DAY, end: end - 2 * DAY + 42 * MIN }, { vm: "vm-alpha", class: "planned", start: end - 1 * DAY, end: end - 1 * DAY + 90 * MIN }, { vm: "vm-beta", class: "unexplained", start: end - 9 * DAY, end: end - 9 * DAY + 5 * MIN }] } } as any);
+	const tr = trendsOf(src, end);
+	const wk = tr.data?.weeks ?? [];
+	check("trends: twelve weeks, oldest first", wk.length === 12 && wk[0].from === weeks[0].from && wk[11].to === end, j(wk.map((w: any) => w.from)));
+	check("trends: weeks before the first record are null (unknown), never 0", wk.slice(0, 9).every((w: any) => w.incidents === null && w.mttc_min === null), j(wk.slice(0, 10)));
+	check("trends: incidents per week, mean time to close (minutes), known-pattern share (%)", wk[11].incidents === 2 && wk[11].mttc_min === 20 && wk[11].known_pct === 50 && wk[10].incidents === 1 && wk[10].mttc_min === 60 && wk[10].known_pct === 0, j(wk.slice(9)));
+	const alpha = tr.data?.vms.find((v: any) => v.vm === "vm-alpha"), beta = tr.data?.vms.find((v: any) => v.vm === "vm-beta");
+	check("trends: per-VM unplanned (and unexplained) downtime per week; planned downtime not counted", alpha?.minutes[11] === 42 && beta?.minutes[10] === 5 && alpha?.minutes[10] === 0, j(tr.data?.vms));
+	const t = texts(tr.section);
+	check("trends: lines say the series in words ('-' for unknown weeks)", t.some((l) => /^Incidents a week \(12 weeks, oldest first\): -, -, -, -, -, -, -, -, -, -, 1, 2\.$/.test(l)) && t.some((l) => /^Unplanned downtime over 12 weeks: vm-alpha 42 min, vm-beta 5 min\.$/.test(l)), j(t));
+	const cut = trendsOf(sources({ reports: recs, trends: { weeks, outages: [], truncated: true } } as any), end);
+	check("trends: a cut outage list says so in the note", /cut/.test(cut.section.note ?? ""), j(cut.section));
+	const tu = texts(trendsOf(sources({ trends: { unreadable: "the broker did not answer" } } as any), end).section);
+	check("trends: unreadable names the reason", tu.some((l) => /^Could not read the 12-week history: the broker did not answer/.test(l)), j(tu));
+	const dw = buildDigest("weekly", end - W, end, src);
+	const dd = buildDigest("daily", end - DAY, end, src);
+	check("trends: in the weekly digest only", !!(dw.sections as any).trends && !(dd.sections as any).trends);
+	check("trends: the weekly digest keeps the numbers for the console's small multiples", Array.isArray((dw as any).trends_data?.weeks) && (dw as any).trends_data.weeks.length === 12);
+}
+
+// ------------------------------------------------------------------------------------------------ the sections in buildDigest
+
+{
+	const d = buildDigest("daily", FROM, TO, sources());
+	const keys = Object.keys(d.sections);
+	check("sections: the seven, then unusual, runway, handled, decisions (daily: no trends)", j(keys) === j(["incidents", "changes", "waiting", "guests", "backups", "capacity", "coming_up", "unusual", "runway", "handled", "decisions"]), j(keys));
+	check("spoken line: still fewer than 40 words with every new section full", words(d.spoken) < 40, `${words(d.spoken)}: ${d.spoken}`);
+	check("spoken line: no VM name or decision text", !/vm-|sr-|act-mode|Overdue choice/.test(d.spoken), d.spoken);
+	check("no guest text: a report's cause line never reaches any section", !j(d).includes("GUESTTEXT"));
+	check("daily: no start_here (session list is for kind since)", !("start_here" in d));
+	const s = buildDigest("since", FROM, TO, sources());
+	check("since: start_here in the order approval waiting, decision due, open serious report (capped at 3)",
+		Array.isArray((s as any).start_here) && (s as any).start_here.length === 3 && /waits for your Touch ID/.test((s as any).start_here[0]) && /^Overdue/.test((s as any).start_here[1]) && /^Serious incident/.test((s as any).start_here[2]), j((s as any).start_here));
+	check("summary check: the new sections are facts (a line naming a decision's date and the runway figure passes)", checkSummary(["Room for 5 more VMs, RAM-bound; the thermal margin is 10 C."], d).kept.length === 1, j(checkSummary(["Room for 5 more VMs, RAM-bound; the thermal margin is 10 C."], d)));
+	// Backups with no result (Task 4 concern): neither "failed" nor "fine".
+	const nr = buildDigest("daily", FROM, TO, sources({ backups: { jobs: [{ name: "nightly-vm", ok: true, at: "2026-12-12T01:00:00Z" }, { name: "meta-job", ok: null }] } } as any));
+	const bl = texts(nr.sections.backups);
+	check("backups: a job with no finished run says 'no recent result', never 'failed'", bl.some((l) => /^Backup job meta-job: no recent result\.$/.test(l)) && !bl.some((l) => /failed/.test(l)) && bl.some((l) => /1 other job fine/.test(l)), j(bl));
+	check("backups no result: the spoken line says neither 'failed' nor 'fine'", !/backups? (?:job )?(?:fine|failed)|backup jobs? failed/.test(nr.spoken) && /without a result/.test(nr.spoken), nr.spoken);
+	check("backups no result: a summary line claiming backups fine is dropped", checkSummary(["Backups were fine."], nr).kept.length === 0);
+}
+
+// ------------------------------------------------------------------------------------------------ ambition 6: markers
+
+{
+	const prev = buildDigest("daily", FROM - DAY, FROM, sources({ backups: { jobs: [{ name: "nightly-vm", ok: false, at: "2026-12-11T01:00:00Z" }] }, waiting: { plans: [{ id: "p-old00001", verb: "vm_start" }] } } as any));
+	const cur = buildDigest("daily", FROM, TO, sources({ backups: { jobs: [{ name: "nightly-vm", ok: false, at: "2026-12-12T01:00:00Z" }] } } as any));
+	const m = markLines(cur, markLines(prev, null));
+	const L = (k: string) => ((m.sections as any)[k]?.lines ?? []) as any[];
+	const find = (k: string, re: RegExp) => L(k).find((l) => re.test(lineText(l)));
+	check("markers: with no previous digest every line is new", ((markLines(prev, null).sections as any).waiting.lines as any[]).every((l) => typeof l === "string" || l.mark === "new"));
+	check("markers: the same line in both is open (figures and times do not make it new)", find("backups", /^Backup job nightly-vm failed/)?.mark === "open", j(L("backups")));
+	check("markers: a line only in the current digest is new", find("waiting", /p-bbbb2222/)?.mark === "new", j(L("waiting")));
+	check("markers: a line only in the previous digest is resolved, shown once", find("waiting", /p-old00001/)?.mark === "resolved", j(L("waiting")));
+	const third = markLines(buildDigest("daily", TO, TO + DAY, sources({ backups: { jobs: [{ name: "nightly-vm", ok: false, at: "2026-12-13T01:00:00Z" }] } } as any)), m);
+	check("markers: a resolved line is gone from the next digest", !((third.sections as any).waiting.lines as any[]).some((l) => /p-old00001/.test(lineText(l))), j((third.sections as any).waiting.lines));
+	// An incident keeps its identity by its report id: open, then closed, is one line marked open, not new + resolved.
+	const iPrev = buildDigest("daily", FROM - DAY, FROM, sources({ reports: [report({ id: "r-keep01", status: "open", opened: FROM - 2 * H, closed: null })] } as any));
+	const iCur = markLines(buildDigest("daily", FROM, TO, sources({ reports: [report({ id: "r-keep01", opened: FROM - 2 * H, closed: FROM + H })] } as any)), markLines(iPrev, null));
+	const il = (iCur.sections as any).incidents.lines as any[];
+	check("markers: an incident is matched by its report id (still open, then closed: open, no resolved twin)", il.length === 1 && il[0].mark === "open" && /closed/.test(il[0].text), j(il));
+	check("markers: filler lines carry no marker and are never carried forward as resolved", typeof (markLines(buildDigest("daily", FROM, TO, sources({ waiting: { plans: [] } } as any)), m).sections as any).waiting.lines.find((l: any) => /^Nothing waiting/.test(lineText(l))) === "string"
+		&& !((markLines(buildDigest("daily", FROM, TO, sources({ waiting: { plans: [] } } as any)), markLines(buildDigest("daily", FROM - DAY, FROM, sources({ waiting: { plans: [] } } as any)), null)).sections as any).waiting.lines as any[]).some((l) => l?.mark === "resolved"));
+	check("markers: event sections (changes) are never resolved", !((m.sections as any).changes.lines as any[]).some((l) => l?.mark === "resolved"), j((m.sections as any).changes.lines));
+	check("markers: the summary check reads marked lines as text (backups failed stays a fact)", checkSummary(["One backup job failed."], m).kept.length === 1, j(checkSummary(["One backup job failed."], m)));
+	check("markers: never changes its inputs", typeof (cur.sections as any).waiting.lines[0] === "string");
+	// Review (advisor): identifiers keep their digits in the key, so a different plan id is a different item.
+	const pA = buildDigest("daily", FROM - DAY, FROM, sources({ waiting: { plans: [{ id: "p-abc12345", verb: "vm_start" }] } } as any));
+	const pB = markLines(buildDigest("daily", FROM, TO, sources({ waiting: { plans: [{ id: "p-abc67890", verb: "vm_start" }] } } as any)), markLines(pA, null));
+	const wl = (pB.sections as any).waiting.lines as any[];
+	check("markers: a plan id differing only in digits is a new item, and the old one is resolved", wl.find((l) => /p-abc67890/.test(lineText(l)))?.mark === "new" && wl.find((l) => /p-abc12345/.test(lineText(l)))?.mark === "resolved", j(wl));
+	// Runway lines are restated figures: a changed figure or wording is never a struck-through "resolved" twin.
+	const rA = buildDigest("daily", FROM - DAY, FROM, sources({ capacity: CAP({ runway: { storage: [], vm_slots: { n: 5, size_gib: 8, vcpus: 2, bound: "ram" }, thermal_margin: { sensor: "hw.cpu1", critical_c: 80, p95_c: 70, margin_c: 10, change_4w: -2 } } }) } as any));
+	const rB = markLines(buildDigest("daily", FROM, TO, sources({ capacity: CAP({ runway: { storage: [], vm_slots: { n: 0, size_gib: 8, vcpus: 2, bound: "vcpu" }, thermal_margin: { sensor: "hw.cpu1", critical_c: 80, p95_c: 70, margin_c: 10, change_4w: 3 } } }) } as any)), markLines(rA, null));
+	const rl = (rB.sections as any).runway.lines as any[];
+	check("markers: runway figures are never resolved (restated each time)", !rl.some((l) => l?.mark === "resolved"), j(rl));
+	check("markers: 'No room for another VM' is a finding with a marker, not a filler line", rl.find((l) => /^No room for another VM/.test(lineText(l)))?.mark === "new", j(rl));
+}
+
+// ------------------------------------------------------------------------------------------------ ambition 7: start here
+
+{
+	const all = buildDigest("since", FROM, TO, sources());
+	check("startHere: at most three, approval first", startHere(all).length === 3 && /waits for your Touch ID/.test(startHere(all)[0]));
+	const noApproval = buildDigest("since", FROM, TO, sources({ waiting: { plans: [] } } as any));
+	const s2 = startHere(noApproval);
+	check("startHere: without an approval: decision, serious report, unusual", s2.length === 3 && /^Overdue/.test(s2[0]) && /^Serious incident/.test(s2[1]) && /^Unusual: vm-alpha CPU/.test(s2[2]), j(s2));
+	const onlyDue = buildDigest("since", FROM, TO, sources({ waiting: { plans: [] }, decisions: [], reports: [], capacity: CAP({ unusual: [], unusual_status: { state: "judged", judged: 3 } }) } as any));
+	const s3 = startHere(onlyDue);
+	check("startHere: a due item last (not the routine patch day)", s3.length === 1 && /^Coming up: Firmware update available: ilo4/.test(s3[0]), j(s3));
+	const quiet = buildDigest("since", FROM, TO, sources({ waiting: { plans: [] }, decisions: [], reports: [], capacity: CAP({ unusual: [] }), due: { patchDay: null, firmware: [], xoUpdates: {}, sandboxesExpiring: [], inventory: [] } } as any));
+	check("startHere: a quiet period gives an empty list", startHere(quiet).length === 0, j(startHere(quiet)));
+	check("startHere: no guest text", !j(startHere(all)).includes("GUESTTEXT"));
+}
+
+console.log(fails ? `${fails} FAILED` : "ALL PASS");
+process.exit(fails ? 1 : 0);

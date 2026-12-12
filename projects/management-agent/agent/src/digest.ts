@@ -24,6 +24,10 @@
 // Times are LOCAL (the container's TZ, Europe/London), 24-hour, formatted with Intl so the summer-time change follows the
 // zone database; the window itself (from, to) is plain epoch milliseconds, so it is never ambiguous.
 import type { Report } from "./reports.ts";
+// Task 6b: the ambitions' sections, and the text helpers both modules share (one copy, in digest-extra.ts, which imports only
+// TYPES from here, so there is no module cycle at run time).
+import { clean, dayOf, decisionsSection, fmt, handledSection, handledWithoutYou, isNum, isObj, isResolved, lineText, runwaySection, startHere, str, trendsOf, unusualSection, when,
+	type Decision, type Line, type TrendsData, type TrendsSource, type Unusual } from "./digest-extra.ts";
 import { basicLineProblem, DUTIES_DISTINCT, DUTIES_ORDINARY, DUTY_WORDS, dutyMatchers, num, token } from "./reports-insight.ts";
 
 // ------------------------------------------------------------------------------------------------ types
@@ -50,6 +54,12 @@ export type Capacity = {
 	vcpu: { host_threads: number | null; vm_vcpus: number | null; ratio: number | null; cpu_p95: number | null; why?: string };
 	storage: { name: string; uuid: string; size_gib: number; used_gib: number; used_pct: number | null; allocated_gib: number | null; forecast: Forecast }[];
 	watts: { meter: number | null; why?: string };
+	/** Task 6a (broker anomaly.ts): the top departures; read by digest-extra.ts unusualSection, never trusted beyond its checks. */
+	unusual?: unknown[];
+	/** The wiring's reading of the broker's notes.unusual as a FIXED state (never the note's text): why a list is empty. */
+	unusual_status?: { state: "judged" | "history" | "nohour" | "unknown"; judged?: number };
+	/** Task 6a: storage fill dates, VM slots, thermal margin (digest-extra.ts runwaySection). */
+	runway?: unknown;
 };
 export type DigestSources = {
 	/** The reports state's reports (the wiring reads it in-process). Only reports touching the window are used. */
@@ -74,8 +84,9 @@ export type DigestSources = {
 	availability: Src<{ vms: { vm: string; up_pct: number | null; outages: { class: string; minutes: number }[] }[] }>;
 	/** /v1/availability/arc-gaps. */
 	arcGaps: Src<{ gaps: { vm: string; minutes: number }[] }>;
-	/** /v1/backups: last result per job. */
-	backups: Src<{ jobs: { name: string; ok: boolean; at?: string }[] }>;
+	/** /v1/backups: last result per job. ok null: no FINISHED run among the broker's recent ones ("no recent result", which is
+	 *  neither a failure nor fine; Task 4 concern, fixed in Task 6b). */
+	backups: Src<{ jobs: { name: string; ok: boolean | null; at?: string }[] }>;
 	capacity: Src<Capacity>;
 	due: Src<{
 		/** The next monthly patch day (ISO date) from /v1/patch-status; null when none is scheduled. */
@@ -89,16 +100,29 @@ export type DigestSources = {
 		/** VMs needing a reboot or with pending security updates (/v1/inventory). */
 		inventory: Src<{ vm: string; reboot_needed?: boolean; security_updates?: number }[]>;
 	}>;
+	/** Task 6b, ambition 5: the owner's decisions (decisions.json; digest-wire.ts). Absent reads as unreadable. */
+	decisions?: Src<Decision[]>;
+	/** Task 6b, ambition 4: the 12-week read for the weekly trends (weekly digests only; digest-wire.ts). */
+	trends?: Src<TrendsSource>;
 };
 
-export type Section = { lines: string[]; note?: string };
+/** A section. A line is plain text, or (once digest-wire.ts ran digest-extra.ts markLines on a stored digest) `{ text, mark }`. */
+export type Section = { lines: string[]; note?: string } | { lines: Line[]; note?: string };
 export type Digest = {
 	version: 1; kind: DigestKind; from: number; to: number; built: string;
 	/** A count is null when its source could not be read. due_soon counts the coming-up items inside COMING_DAYS. */
 	headline: { incidents_opened: number | null; incidents_closed: number | null; serious: number | null; approvals_waiting: number | null; due_soon: number | null };
-	sections: { incidents: Section; changes: Section; waiting: Section; guests: Section; backups: Section; capacity: Section; coming_up: Section };
+	sections: { incidents: Section; changes: Section; waiting: Section; guests: Section; backups: Section; capacity: Section; coming_up: Section;
+		/** Task 6b (ambitions 1-5), after coming_up in this order; trends in the weekly digest only. */
+		unusual?: Section; runway?: Section; handled?: Section; trends?: Section; decisions?: Section };
 	spoken: string;
 	summary: { lines: string[]; dropped: { count: number; reasons: string[] } } | null;
+	/** Ambition 7 (kind since only): the session's "start here" list, code-built (digest-extra.ts startHere). */
+	start_here?: string[];
+	/** Ambition 1: the departures behind the unusual lines, for the console's sparklines (series names checked). */
+	unusual_list?: Unusual[];
+	/** Ambition 4 (weekly): the numbers behind the trends lines, for the console's small multiples. */
+	trends_data?: TrendsData;
 };
 
 // ------------------------------------------------------------------------------------------------ constants and helpers
@@ -113,14 +137,7 @@ const LIST_MAX = 12;
 export const SUMMARY_LINES_MAX = 4, SUMMARY_LINE_MAX = 200, SUMMARY_EXAMINE_MAX = 19;
 const MIN = 60_000, DAY = 24 * 3600_000;
 
-const isObj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
-const str = (x: unknown): x is string => typeof x === "string";
-const isNum = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
 const ms = (s: unknown): number => (str(s) ? Date.parse(s) : NaN);
-/** Text for a line: control and format characters to spaces, whitespace collapsed, cut (guest text can reach a reason). */
-const clean = (x: unknown, max = 80): string => String(x ?? "").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, " ").replace(/\s+/g, " ").trim().slice(0, max);
-/** A number without a trailing ".0" and at most one decimal. */
-const fmt = (n: number): string => String(Math.round(n * 10) / 10);
 /** A figure with a unit, or "unknown" for null (a missing reading must never print as 0). */
 const fu = (n: unknown, unit = ""): string => (isNum(n) ? `${fmt(n)}${unit}` : "unknown");
 const GIB = 1024 ** 3;
@@ -128,16 +145,6 @@ const GIB = 1024 ** 3;
 const gibPerDay = (bytes: number): string => String(Math.round((bytes / GIB) * 100) / 100);
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
-/** Local date and time, 24-hour ("11 Dec 14:10"). A new formatter per call: the zone may be set after module load. */
-function when(t: number): string {
-	if (!Number.isFinite(t)) return "an unknown time";
-	return new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(t)).replace(/,/g, "");
-}
-/** A date-only ISO string as "Wed 16 Dec" (UTC, so the date never shifts with the zone). */
-function dayOf(iso: string): string {
-	const t = Date.parse(iso);
-	return Number.isFinite(t) ? new Intl.DateTimeFormat("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" }).format(new Date(t)).replace(/,/g, "") : clean(iso);
-}
 
 /** The reason a source is unusable, or null when it is the expected shape. `inner` names the array a list-bearing object must hold. */
 function problem(x: unknown, shape: "array" | "object", inner?: string): string | null {
@@ -274,16 +281,22 @@ function guestsOf(src: DigestSources): { section: Section; unplanned: number | n
 	return { section: { lines }, unplanned, unexplained };
 }
 
-function backupsOf(src: DigestSources): { section: Section; state: "fine" | "failed" | "unknown"; failed: number } {
+/**
+ * Backups: a job whose last finished run failed is "failed"; one with NO finished run among the broker's recent runs (ok null,
+ * or anything not a boolean) has "no recent result", which is neither failed nor fine (Task 4 concern): the spoken state is
+ * then "noresult" unless a job failed, and the summary check treats it as unknown (no "fine" claim passes).
+ */
+function backupsOf(src: DigestSources): { section: Section; state: "fine" | "failed" | "noresult" | "unknown"; failed: number; noresult: number } {
 	const b = problem(src.backups, "object", "jobs");
-	if (b) return { section: { lines: [unreadableLine("backups", b)] }, state: "unknown", failed: 0 };
-	const jobs = (src.backups as { jobs: { name: string; ok: boolean; at?: string }[] }).jobs.filter(isObj);
-	if (!jobs.length) return { section: { lines: ["No backup jobs reported."] }, state: "unknown", failed: 0 };
-	const failed = jobs.filter((j) => j.ok !== true);
-	const lines = failed.map((j) => `Backup job ${clean(j.name, 63)} failed${j.at ? ` (last result ${when(ms(j.at))})` : ""}`);
-	if (!failed.length) lines.push(`Backups fine: ${plural(jobs.length, "job")}, last ${jobs.length === 1 ? "result" : "results"} ok.`);
-	else if (jobs.length > failed.length) lines.push(`${plural(jobs.length - failed.length, "other job")} fine.`);
-	return { section: { lines: capLines(lines, "jobs") }, state: failed.length ? "failed" : "fine", failed: failed.length };
+	if (b) return { section: { lines: [unreadableLine("backups", b)] }, state: "unknown", failed: 0, noresult: 0 };
+	const jobs = (src.backups as { jobs: { name: string; ok: boolean | null; at?: string }[] }).jobs.filter(isObj);
+	if (!jobs.length) return { section: { lines: ["No backup jobs reported."] }, state: "unknown", failed: 0, noresult: 0 };
+	const failed = jobs.filter((j) => j.ok === false), none = jobs.filter((j) => j.ok !== true && j.ok !== false), fine = jobs.length - failed.length - none.length;
+	const lines = [...failed.map((j) => `Backup job ${clean(j.name, 63)} failed${j.at ? ` (last result ${when(ms(j.at))})` : ""}`),
+		...none.map((j) => `Backup job ${clean(j.name, 63)}: no recent result.`)];
+	if (!lines.length) lines.push(`Backups fine: ${plural(jobs.length, "job")}, last ${jobs.length === 1 ? "result" : "results"} ok.`);
+	else if (fine) lines.push(`${plural(fine, "other job")} fine.`);
+	return { section: { lines: capLines(lines, "jobs") }, state: failed.length ? "failed" : none.length ? "noresult" : "fine", failed: failed.length, noresult: none.length };
 }
 
 const SENSORS: [keyof Capacity["temperature"], string][] = [["inlet", "inlet"], ["cpu1", "CPU 1"], ["cpu2", "CPU 2"], ["ctrl", "storage controller"]];
@@ -411,7 +424,9 @@ function spokenOf(kind: DigestKind, inc: ReturnType<typeof incidentsOf>, w: Retu
 	const outs = [g.unplanned ? `${num(g.unplanned)} unplanned` : "", g.unexplained ? `${num(g.unexplained)} unexplained` : ""].filter(Boolean);
 	if (outs.length) { const n = (g.unplanned ?? 0) + (g.unexplained ?? 0); parts.push({ full: `${outs.join(" and ")} ${n === 1 ? "outage" : "outages"}`, short: g.unexplained ? "unexplained outages" : "unplanned outages" }); }
 	// backups
-	parts.push({ full: bk.state === "fine" ? "backups fine" : bk.state === "failed" ? `${num(bk.failed)} backup ${bk.failed === 1 ? "job" : "jobs"} failed` : "backups unknown", short: bk.state === "failed" ? "backups failed" : undefined, keep: bk.state === "failed" });
+	parts.push({ full: bk.state === "fine" ? "backups fine" : bk.state === "failed" ? `${num(bk.failed)} backup ${bk.failed === 1 ? "job" : "jobs"} failed`
+		: bk.state === "noresult" ? `${num(bk.noresult)} backup ${bk.noresult === 1 ? "job" : "jobs"} without a result` : "backups unknown",
+		short: bk.state === "failed" ? "backups failed" : bk.state === "noresult" ? "backups without a result" : undefined, keep: bk.state === "failed" });
 	// storage
 	if (cap.storage === "risk") parts.push({ full: cap.riskDays === 0 ? "storage already full" : `storage full in about ${num(cap.riskDays)} ${cap.riskDays === 1 ? "day" : "days"}`, short: cap.riskDays === 0 ? "storage already full" : "storage filling", keep: true });
 	else if (cap.storage === "fine") parts.push({ full: "storage fine for thirty days", short: "storage fine" });
@@ -438,13 +453,22 @@ export function buildDigest(kind: DigestKind, from: number, to: number, src: Dig
 	const s = (isObj(src) ? src : {}) as DigestSources;
 	const inc = incidentsOf(s, from, to), w = waitingOf(s), g = guestsOf(s), bk = backupsOf(s), cap = capacityOf(s, kind === "weekly"), up = comingUpOf(s, to);
 	const waitingSection = w.section;
-	return {
+	// Task 6b, ambitions 1-5 (digest-extra.ts), after the spec's seven in this order; trends in the weekly digest only.
+	const unusual = unusualSection(s.capacity), trends = kind === "weekly" ? trendsOf(s, to) : null;
+	const d: Digest = {
 		version: 1, kind, from, to, built: Number.isFinite(built) ? new Date(built).toISOString() : "",
 		headline: { incidents_opened: inc.opened, incidents_closed: inc.closed, serious: inc.serious, approvals_waiting: w.approvals, due_soon: up.due },
-		sections: { incidents: inc.section, changes: changesOf(s, from, to), waiting: waitingSection, guests: g.section, backups: bk.section, capacity: cap.section, coming_up: up.section },
+		sections: { incidents: inc.section, changes: changesOf(s, from, to), waiting: waitingSection, guests: g.section, backups: bk.section, capacity: cap.section, coming_up: up.section,
+			unusual: unusual.section, runway: runwaySection(s.capacity), handled: handledSection(handledWithoutYou(s, from, to)), ...(trends ? { trends: trends.section } : {}),
+			decisions: decisionsSection(s.decisions, to) },
 		spoken: spokenOf(kind, inc, w, g, bk, cap),
 		summary: null,
+		...(unusual.list.length ? { unusual_list: unusual.list } : {}),
+		...(trends?.data ? { trends_data: trends.data } : {}),
 	};
+	// Ambition 7: the session's list, on the live view only (a stored digest is read later, when its items may be stale).
+	if (kind === "since") d.start_here = startHere(d);
+	return d;
 }
 
 /** The stored spoken line (code only; the model never writes it). */
@@ -452,14 +476,17 @@ export function spokenDigestLine(d: Digest): string { return d.spoken; }
 
 // ------------------------------------------------------------------------------------------------ model summary
 
-const SECTION_KEYS = ["incidents", "changes", "waiting", "guests", "backups", "capacity", "coming_up"] as const;
-const SECTION_LABELS: Record<string, string> = { incidents: "Incidents", changes: "Changes", waiting: "Waiting for the owner", guests: "Guests", backups: "Backups", capacity: "Capacity", coming_up: "Coming up" };
+const SECTION_KEYS = ["incidents", "changes", "waiting", "guests", "backups", "capacity", "coming_up", "unusual", "runway", "handled", "trends", "decisions"] as const;
+const SECTION_LABELS: Record<string, string> = { incidents: "Incidents", changes: "Changes", waiting: "Waiting for the owner", guests: "Guests", backups: "Backups", capacity: "Capacity", coming_up: "Coming up",
+	unusual: "Unusual", runway: "Runway", handled: "Handled without the owner", trends: "Trends over 12 weeks", decisions: "Decisions due" };
+/** A section's lines as text for the facts, leaving out lines carried over as resolved (they are not facts of this window). */
+const factLines = (sec: Section | undefined): string[] => (sec && Array.isArray(sec.lines) ? (sec.lines as unknown[]).filter((l) => !isResolved(l)).map(lineText).filter(Boolean) : []);
 
 /** The digest's facts as plain text: the headline, then every section's lines. Also the fact-check's source of truth. */
 function factsText(d: Digest): string {
 	const h = d.headline;
 	return [`Headline: ${h.incidents_opened ?? "unknown"} incident reports opened, ${h.incidents_closed ?? "unknown"} closed, ${h.serious ?? "unknown"} serious, ${h.approvals_waiting ?? "unknown"} approvals waiting, ${h.due_soon ?? "unknown"} items due soon.`,
-		...SECTION_KEYS.flatMap((k) => [`${SECTION_LABELS[k]}:`, ...d.sections[k].lines.map((l) => `- ${l}`), ...(d.sections[k].note ? [`- (${d.sections[k].note})`] : [])])].join("\n");
+		...SECTION_KEYS.filter((k) => d.sections[k]).flatMap((k) => [`${SECTION_LABELS[k]}:`, ...factLines(d.sections[k]).map((l) => `- ${l}`), ...(d.sections[k]!.note ? [`- (${d.sections[k]!.note})`] : [])])].join("\n");
 }
 
 /**
@@ -547,7 +574,7 @@ export function checkSummary(lines: unknown, d: Digest): { kept: string[]; dropp
 	// Duty words that differ from the duty name ("log sweep") are named by their own phrase.
 	const phrases = Object.values(DUTY_WORDS).filter((w) => /\s/.test(w) && !token(w).test(lower)).map(token);
 	// The backups' result as the digest shows it: "failed" (a job line says so), "fine", or unknown (unreadable, no jobs).
-	const bl = d.sections.backups.lines;
+	const bl = factLines(d.sections.backups);
 	const backups: "failed" | "fine" | "unknown" = bl.some((l) => /^Backup job .* failed/.test(l)) ? "failed" : bl.some((l) => /^Backups fine/.test(l)) ? "fine" : "unknown";
 	const n = Math.min(lines.length, SUMMARY_EXAMINE_MAX);
 	for (let i = 0; i < n; i++) {

@@ -557,3 +557,15 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .dg-temps td, .dg-storage td { overflow-wrap: anywhere; }
 .dg-spark svg { display: block; }
 .dg-latest-row { display: grid; gap: 2px; padding: var(--sp-2) 0; border-bottom: var(--rule-soft); }
+/* Task 6b: line markers (new in the accent text colour, the one thing to skim; resolved struck through and muted), the unusual
+   table's sparklines, and the weekly trends as small multiples (grey bars, the newest week in the accent, an unknown week as a
+   dotted tick on the baseline, never a zero bar). */
+.tag.dg-mark-new { color: var(--accent-text); border-color: var(--accent-text); } /* beats .tag.muted */
+.dg-line-resolved .dg-text { text-decoration: line-through; color: var(--muted); }
+.dg-unusual td { overflow-wrap: anywhere; }
+.dg-mults { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: var(--sp-3) var(--sp-4); }
+.dg-mult { display: grid; gap: 2px; min-width: 0; }
+.dg-wks { display: block; width: 120px; height: 28px; }
+.dg-wk { fill: var(--data-muted-3); }
+.dg-wk-now { fill: var(--data-accent); }
+.dg-wk-none { stroke: var(--data-muted-3); stroke-width: 1; stroke-dasharray: 1 2; }

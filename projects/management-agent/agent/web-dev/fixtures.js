@@ -459,20 +459,39 @@ const dgLocal = (ms) => dgIso(ms).slice(0, 16).replace("T", " ").replace(/-/g, "
 const dgSections = (kind) => [
 	{ key: "incidents", label: "Incidents", lines: [{ text: "Incident r-mio0a1b20 on lab-a and lab-b: closed after 22 minutes." }, { text: "Incident r-mio0b2c30 on the host: still open after 41 minutes <img src=x onerror=\"window.__xss=1\">." }] },
 	{ key: "changes", label: "Changes", lines: [{ text: "Plan p-abcdefghij vm_clean_reboot lab-a succeeded (owner)." }, { text: "Autopilot: start web-02." }], note: "plans before 11 Dec 10:00 not kept" },
-	{ key: "waiting", label: "Waiting for you", lines: [{ text: "1 plan waiting for your Touch ID: vm_snapshot." }, { text: "Duty not ok now: backups." }] },
+	{ key: "waiting", label: "Waiting for you", lines: [{ text: "Plan p-mock000001 (vm_snapshot) waits for your Touch ID", ...dgMark(kind, "new") }, { text: "Duties not ok now: backups", ...dgMark(kind, "open") },
+		...(kind === "since" ? [] : [{ text: "Plan p-mock000000 (vm_start) waits for your Touch ID", mark: "resolved" }])] },
 	{ key: "guests", label: "Guests", lines: [{ text: "web-02: 99.2 % up; one unplanned outage, 11 minutes." }, { text: "All other 6 guests up for the whole period." }] },
-	{ key: "backups", label: "Backups", lines: [{ text: "Backup job nightly-vms failed at 02:14." }, { text: "Backup job nightly-meta succeeded at 02:40." }] },
+	{ key: "backups", label: "Backups", lines: [{ text: "Backup job nightly-vms failed at 02:14.", ...dgMark(kind, "open") }, { text: "Backup job meta-copy: no recent result.", ...dgMark(kind, "new") }, { text: "1 other job fine." }] },
 	{ key: "capacity", label: "Capacity", lines: [{ text: "Temperature, mean and highest: inlet 21.4 and 23.0 C; CPU 1 41.2 and 55.0 C." }, { text: "RAM: 96 of 128 GiB configured, 88.5 GiB in use, 39.5 GiB headroom." }, { text: "Power: no meter: iLO reports 0 W." }] },
 	{ key: "coming_up", label: "Coming up", lines: [{ text: "Next monthly patch: Wed 16 Dec." }, { text: "Sandbox sbx-alpha-02 expires 14 Dec 18:00." }] },
-	...(kind === "since" ? [] : [{ key: "unusual", label: "Unusual", lines: [{ text: "web-01 CPU well above its usual level since 06:10", mark: "new" }] }]),
+	// Task 6b: the ambitions' sections (digest-extra.ts wording), marked on the stored digests only (no previous live view).
+	{ key: "unusual", label: "Unusual", lines: [{ text: "web-01 CPU: high, z 4.6, since 12 Dec 03:00 (6 h)", ...dgMark(kind, "new") }, { text: "Inlet temperature: low, z -3.4, since at least 10 Dec 09:00 (48 h or more)", ...dgMark(kind, "open") }] },
+	{ key: "runway", label: "Runway", lines: [{ text: "Storage Local storage: full around Wed 3 Feb 2027 at this period's rate.", ...dgMark(kind, "open") }, { text: "Storage Fast pool: no fill date (not enough history).", ...dgMark(kind, "open") },
+		{ text: "Room for 5 more VMs of the median size (8 GiB, 2 vCPUs), RAM-bound.", ...dgMark(kind, "open") }, { text: "Thermal margin 10 C: CPU 1 at 70 C (95th percentile) against a limit of 80 C; 2 C less than over the previous 4 weeks.", ...dgMark(kind, "new") }] },
+	{ key: "handled", label: "Handled without you", lines: [{ text: "Autopilot fixed 2 things on its own (VM starts, reboots, service restarts).", ...dgMark(kind, "new") }, { text: "Retried 1 failed job on its own (backup re-runs, patch retries).", ...dgMark(kind, "new") },
+		{ text: "1 incident report closed with no action from you.", ...dgMark(kind, "open") }, { text: "1 thing needed you (plans you approved, reports open over 24 hours).", ...dgMark(kind, "open") }] },
+	...(kind === "weekly" ? [{ key: "trends", label: "Trends", lines: [{ text: "Incidents a week (12 weeks, oldest first): -, -, -, -, -, -, -, -, 1, 0, 3, 2.", mark: "new" }, { text: "Mean time to close, minutes: -, -, -, -, -, -, -, -, 40, -, 22, 31.", mark: "new" },
+		{ text: "Known-pattern share, %: -, -, -, -, -, -, -, -, 0, -, 33, 50.", mark: "new" }, { text: "Unplanned downtime over 12 weeks: web-02 83 min, db-01 12 min.", mark: "new" }] }] : []),
+	{ key: "decisions", label: "Decisions due", lines: [{ text: "Overdue (was due Thu 10 Dec): Choose the NAS model [d-mock0001]", ...dgMark(kind, "open") }, { text: "Due Tue 15 Dec: Hardware act-mode review [d-hwactmode]", ...dgMark(kind, "open") }], note: "1 later decision not listed" },
 ];
+/** A line's marker on a stored digest; the live view is never marked (there is no previous live view to compare with). */
+const dgMark = (kind, mark) => (kind === "since" ? {} : { mark });
+/** The numbers behind the unusual lines (digest-view.ts `unusual`): one VM series, one hardware series cut by the look-back. */
+const dgUnusual = () => [{ series: `vm.${MOCK_METRIC_UUIDS[0]}.cpu`, label: "web-01 CPU", z: 4.6, since: dgIso(DG_T - 6 * 3600_000), direction: "up", hours: 6, since_clamped: false },
+	{ series: "hw.inlet", label: "Inlet temperature", z: -3.4, since: dgIso(DG_T - 48 * 3600_000), direction: "down", hours: 48, since_clamped: true }];
+/** The numbers behind the weekly trends (digest-view.ts `trends`): 12 weeks, the first eight before the records begin (null). */
+const dgTrends = (to) => ({ weeks: Array.from({ length: 12 }, (_, i) => ({ from: dgIso(to - (12 - i) * 7 * DG_DAY), to: dgIso(to - (11 - i) * 7 * DG_DAY),
+	incidents: [null, null, null, null, null, null, null, null, 1, 0, 3, 2][i], mttc_min: [null, null, null, null, null, null, null, null, 40, null, 22, 31][i], known_pct: [null, null, null, null, null, null, null, null, 0, null, 33, 50][i] })),
+	vms: [{ vm: "web-02", minutes: [null, null, null, null, null, null, null, null, 0, 71, 0, 12] }, { vm: "db-01", minutes: [null, null, null, null, null, null, null, null, 12, 0, 0, 0] }] });
 /** The capacity figures a stored digest carries (digest-wire.ts capacity_raw): as /v1/capacity answered at build time. Used
  *  1,100 GiB then, where the live answer below says 1,210.5 GiB now: the ui-test proves a stored digest draws its own. */
 const dgStoredCapacity = (from, to) => { const c = MOCK_DIGEST_CAPACITY(from, to); c.storage[0] = { ...c.storage[0], used_gib: 1100, used_pct: 31.4 }; return c; };
 const dgView = (kind, id, from, to, label, extra = {}) => ({ mode: "on", kind, id, label, window: { from: dgIso(from), to: dgIso(to), local_from: dgLocal(from), local_to: dgLocal(to) },
 	built: kind === "since" ? dgIso(to) : dgIso(to + 4 * 60_000), headline: { incidents_opened: 2, incidents_closed: 1, serious: null, approvals_waiting: 1, due_soon: 2 },
 	spoken: `${kind === "weekly" ? "This week" : kind === "daily" ? "Since yesterday" : "Since you last looked"}: two incidents, one still open; one approval waiting; one backup job failed; storage fine for thirty days.`,
-	sections: dgSections(kind), capacity: kind === "since" ? null : dgStoredCapacity(from, to), summary: kind === "since" ? null : { lines: ["Two incidents: one closed, one still open on the host.", "Backup job nightly-vms failed; nightly-meta succeeded."], dropped: { count: 1, reasons: ["named a number the facts do not hold"] } }, ...extra });
+	sections: dgSections(kind), capacity: kind === "since" ? null : dgStoredCapacity(from, to), unusual: dgUnusual(), trends: kind === "weekly" ? dgTrends(to) : null,
+	...(kind === "since" ? { start_here: ["Plan p-mock000001 (vm_snapshot) waits for your Touch ID", "Overdue (was due Thu 10 Dec): Choose the NAS model [d-mock0001]", "Unusual: web-01 CPU: high, z 4.6, since 12 Dec 03:00 (6 h)"] } : {}), summary: kind === "since" ? null : { lines: ["Two incidents: one closed, one still open on the host.", "Backup job nightly-vms failed; nightly-meta succeeded."], dropped: { count: 1, reasons: ["named a number the facts do not hold"] } }, ...extra });
 export const MOCK_DIGEST = {
 	daily: { "2026-12-12": dgView("daily", "2026-12-12", DG_T - DG_DAY, DG_T, "day to 2026.12.12 09:00"), "2026-12-11": dgView("daily", "2026-12-11", DG_T - 2 * DG_DAY, DG_T - DG_DAY, "day to 2026.12.11 09:00", { headline: { incidents_opened: 0, incidents_closed: 0, serious: 0, approvals_waiting: 0, due_soon: 1 }, capacity: null }) },
 	weekly: { "2026-W51": dgView("weekly", "2026-W51", DG_T + 2 * DG_DAY - 7 * DG_DAY, DG_T + 2 * DG_DAY, "week to Monday 2026.12.14") },

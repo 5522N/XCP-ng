@@ -537,11 +537,21 @@ check("digest: five headline tiles; a count the agent could not read is 'unknown
 	(await ev(`[...document.querySelectorAll("#dg-tiles .stat .label")].map((l) => l.textContent).join()`)) === "incidents opened,incidents closed,serious,approvals waiting,due soon"
 	&& (await ev(`[...document.querySelectorAll("#dg-tiles .stat .value")].map((v) => v.textContent).join()`)) === "2,1,unknown,1,2");
 check("digest: one | SECTION block per section, in the agent's order, labels set as text",
-	(await ev(`[...document.querySelectorAll("#dg-view > .dg-sec[data-key] > .section-label")].map((l) => l.textContent).join()`)) === "incidents,changes,waiting for you,guests,backups,capacity,coming up"
+	(await ev(`[...document.querySelectorAll("#dg-view > .dg-sec[data-key] > .section-label")].map((l) => l.textContent).join()`)) === "incidents,changes,waiting for you,guests,backups,capacity,coming up,unusual,runway,handled without you,decisions due"
 	&& (await ev(`getComputedStyle(document.querySelector("#dg-view .dg-sec .section-label"), "::before").content`)) === '"|"');
 check("digest: a line with markup stays text (no element made, no script ran); a section note is shown",
 	(await ev(`document.querySelectorAll("#tab-digest img, #tab-digest b").length`)) === 0 && (await ev(`window.__xss === undefined`)) === true
 	&& (await ev(`(document.querySelector("#tab-digest")?.textContent ?? "").includes("<img src=x")`)) === true && (await ev(`document.querySelector('.dg-sec[data-key="changes"] .dg-note')?.textContent ?? null`)) === "plans before 11 Dec 10:00 not kept");
+// Task 6b (spec "Ambitions" 1, 7): the session's "start here" list on the live view, and the unusual departures with sparklines.
+check("6b digest: the live view shows 'start here' (three, in the agent's order) before the sections",
+	(await ev(`[...document.querySelectorAll("#dg-start li")].map((l) => l.textContent).join("|")`)) === "Plan p-mock000001 (vm_snapshot) waits for your Touch ID|Overdue (was due Thu 10 Dec): Choose the NAS model [d-mock0001]|Unusual: web-01 CPU: high, z 4.6, since 12 Dec 03:00 (6 h)"
+	&& (await ev(`(() => { const a = document.querySelector("#dg-start"), b = document.querySelector('.dg-sec[data-key="incidents"]'); return !!a && !!b && !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING); })()`)) === true);
+check("6b digest: the unusual block lists each departure (direction, z, 'at least' when the look-back cut it) with a drawn sparkline of its series",
+	(await ev(`document.querySelectorAll("#dg-unusual tbody tr").length`)) === 2 && (await ev(`document.querySelectorAll("#dg-unusual tbody tr")[1].children[3].textContent`)) === "at least 10 Dec 09:00"
+	&& (await ev(`document.querySelectorAll("#dg-unusual tbody tr")[1].children[1].textContent`)) === "↓ low" && (await ev(`document.querySelectorAll("#dg-unusual svg.spark path.spark-line").length`)) === 2
+	&& (await ev(`window.__mock.metricsLog.some((q) => decodeURIComponent(q).includes("series=vm.00000011-0000-4000-8000-000000000011.cpu,hw.inlet"))`)) === true,
+	await ev(`document.querySelector("#dg-unusual")?.textContent ?? "none"`));
+check("6b digest: the live view's lines carry no marker (nothing to compare a live view with)", (await ev(`document.querySelectorAll("#dg-view .dg-mark").length`)) === 0);
 await wait(600);
 check("digest: the live view's capacity block has the window's temperatures with sparklines and the storage forecast table (a name with markup as text)",
 	(await ev(`[...document.querySelectorAll("#dg-storage thead th")].map((t) => t.textContent).join()`)) === "repository,used,size,used %,allocated,growth a day,full in"
@@ -581,6 +591,13 @@ check("digest: 'daily' shows the latest stored daily with its model summary (as 
 	&& (await ev(`document.querySelector("#dg-dropped")?.textContent`)) === "1 summary line dropped: named a number the facts do not hold"
 	&& (await ev(`[...document.querySelectorAll("#dg-pick option")].map((o) => o.textContent).join("|")`)) === "day to 2026.12.12 09:00|day to 2026.12.11 09:00"
 	&& (await ev(`document.querySelector('.dg-sec[data-key="unusual"] .dg-mark')?.textContent ?? null`)) === "new", await ev(`document.querySelector("#dg-view")?.textContent.slice(0, 200) ?? "none"`));
+// Task 6b (ambition 6): a stored digest's markers: new in the accent text colour, resolved struck through, shown once.
+check("6b digest: markers on a stored digest: new tags in the accent text colour, a resolved line struck through",
+	(await ev(`document.querySelectorAll("#dg-view .dg-mark-new").length`)) > 3 && (await ev(`[...document.querySelectorAll('.dg-sec[data-key="waiting"] li.dg-line-resolved')].map((l) => l.textContent).join()`)) === "resolved Plan p-mock000000 (vm_start) waits for your Touch ID"
+	&& (await ev(`getComputedStyle(document.querySelector("li.dg-line-resolved .dg-text")).textDecorationLine`)) === "line-through"
+	&& (await ev(`getComputedStyle(document.querySelector(".dg-mark-new")).color`)) !== (await ev(`getComputedStyle(document.querySelector(".dg-mark:not(.dg-mark-new)")).color`)));
+check("6b digest: runway and decisions are sections of their own lines; a daily has no trends", /full around Wed 3 Feb 2027/.test(await ev(`document.querySelector('.dg-sec[data-key="runway"]')?.textContent ?? ""`))
+	&& /Hardware act-mode review/.test(await ev(`document.querySelector('.dg-sec[data-key="decisions"]')?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-trends").length`)) === 0);
 // Review Important 1: a stored digest draws ITS OWN capacity figures (1,100 GiB used then), never the live answer (1,210.5 GiB now).
 check("digest: a stored daily draws the capacity figures stored with it, even though the live capacity answer differs, and never reads /v1/capacity",
 	(await ev(`document.querySelector("#dg-storage tbody tr")?.children[1].textContent ?? null`)) === "1,100 GiB" && (await ev(`window.__mock.capacityLog.length`)) === nCap
@@ -594,9 +611,16 @@ check("digest: picking an older daily loads it; one stored without figures says 
 await ev(`document.querySelector('.dg-bar .seg-opt[data-kind="weekly"]').click(), true`); await wait(1200);
 check("digest: 'weekly' is labelled 'week to Monday <date>' and has its stored storage table", (await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · week to Monday 2026.12.14" && (await ev(`document.querySelectorAll("#dg-storage tbody tr").length`)) === 2
 	&& (await ev(`document.querySelector("#dg-storage tbody tr").children[1].textContent`)) === "1,100 GiB");
+// Task 6b (ambition 4): the weekly's trends as small multiples: incidents, time to close, known-pattern share, then each VM.
+check("6b digest: weekly trends draw as small multiples (one per series, 12 bars or gap ticks each, the newest week in the accent)",
+	(await ev(`[...document.querySelectorAll("#dg-trends .dg-mult > .label")].map((l) => l.textContent).join("|")`)) === "incidents a week|mean time to close|known-pattern share|web-02 unplanned|db-01 unplanned"
+	&& (await ev(`[...document.querySelectorAll("#dg-trends svg.dg-wks")].every((s) => s.querySelectorAll("rect.dg-wk, line.dg-wk-none").length === 12)`)) === true
+	&& (await ev(`document.querySelectorAll("#dg-trends line.dg-wk-none").length`)) === 8 + 9 + 9 + 8 + 8 && (await ev(`document.querySelectorAll("#dg-trends rect.dg-wk-now").length`)) === 5
+	&& (await ev(`getComputedStyle(document.querySelector("#dg-trends rect.dg-wk-now")).fill`)) !== (await ev(`getComputedStyle(document.querySelector("#dg-trends rect.dg-wk:not(.dg-wk-now)")).fill`)),
+	await ev(`document.querySelector("#dg-trends")?.textContent ?? "none"`));
 await ev(`document.querySelector('.dg-bar .seg-opt[data-kind="since"]').click(), true`); await wait(1200);
 await ev(`(window.__mock.digestVariant.v = "capoff", true)`); await key("d"); await wait(1200);
-check("digest: with the live capacity view failing (metrics off) the block says so and the digest still shows", /^capacity tables unavailable: broker: metrics off/.test(await ev(`document.querySelector("#dg-cap")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-view .dg-sec[data-key]").length`)) === 7);
+check("digest: with the live capacity view failing (metrics off) the block says so and the digest still shows", /^capacity tables unavailable: broker: metrics off/.test(await ev(`document.querySelector("#dg-cap")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-view .dg-sec[data-key]").length`)) === 11);
 await ev(`(window.__mock.digestVariant.v = "off", true)`); await key("d"); await wait(900);
 check("digest: AGENT_DIGEST=off: the tab reads 'digest off'", /^digest off: AGENT_DIGEST=off/.test(await ev(`document.querySelector("#digest-off")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-tiles").length`)) === 0);
 await ev(`(window.__mock.digestVariant.v = "on", true)`);
@@ -680,11 +704,21 @@ if (process.env.UI_SHOT_DIR) {
 		const r = await send("Page.captureScreenshot", { format: "png" });
 		writeFileSync(join(process.env.UI_SHOT_DIR, `report-${theme}.png`), Buffer.from(r.result.data, "base64"));
 	}
-	// Digest Task 5: the Digest tab (live view) in both themes, panel in focus mode.
+	// Digest Task 5: the Digest tab (live view) in both themes, panel in focus mode. Task 6b: the stored daily and weekly too,
+	// each at its top and scrolled to the ambitions' sections (daily: unusual and runway; weekly: the trends small multiples).
+	const shot = async (name) => { const r = await send("Page.captureScreenshot", { format: "png" }); writeFileSync(join(process.env.UI_SHOT_DIR, name), Buffer.from(r.result.data, "base64")); };
+	const scrollTo = (sel) => ev(`(() => { document.querySelector(${JSON.stringify(sel)})?.scrollIntoView({ block: "start" }); return true; })()`);
 	for (const theme of ["dark", "light"]) {
 		await go(`file://${MOCK}#theme=${theme}&tab=digest&focus=1`, 3200);
-		const r = await send("Page.captureScreenshot", { format: "png" });
-		writeFileSync(join(process.env.UI_SHOT_DIR, `digest-${theme}.png`), Buffer.from(r.result.data, "base64"));
+		await shot(`digest-${theme}.png`);
+		await ev(`document.querySelector('.dg-bar .seg-opt[data-kind="daily"]').click(), true`); await wait(1200);
+		await shot(`digest-daily-${theme}.png`);
+		await scrollTo('.dg-sec[data-key="unusual"]'); await wait(300);
+		await shot(`digest-daily-ambitions-${theme}.png`);
+		await ev(`document.querySelector('.dg-bar .seg-opt[data-kind="weekly"]').click(), true`); await wait(1400);
+		await shot(`digest-weekly-${theme}.png`);
+		await scrollTo('.dg-sec[data-key="handled"]'); await wait(300);
+		await shot(`digest-weekly-trends-${theme}.png`);
 	}
 }
 const uniq = (a) => [...new Set(a)];
@@ -761,8 +795,8 @@ check("served: the report view draws its timeline under the CSP (host plus two V
 await ev(`document.querySelector("#report-back").click(), true`); await wait(500);
 // Digest Task 5: the Digest tab on the real modules under the CSP (tiles, sections, the capacity tables with sparklines).
 await key("d"); await wait(1500);
-check("served: the Digest tab draws under the CSP (five tiles, seven sections, the storage table and four sparklines)",
-	(await ev(`document.querySelectorAll("#dg-tiles .stat").length`)) === 5 && (await ev(`document.querySelectorAll("#dg-view .dg-sec[data-key]").length`)) === 7
+check("served: the Digest tab draws under the CSP (five tiles, eleven sections, the storage table, four sparklines and the two unusual ones)",
+	(await ev(`document.querySelectorAll("#dg-tiles .stat").length`)) === 5 && (await ev(`document.querySelectorAll("#dg-view .dg-sec[data-key]").length`)) === 11 && (await ev(`document.querySelectorAll("#dg-unusual svg.spark path.spark-line").length`)) === 2
 	&& (await ev(`document.querySelectorAll("#dg-storage tbody tr").length`)) === 2 && (await ev(`document.querySelectorAll("#dg-temps svg.spark").length`)) === 4,
 	await ev(`document.querySelector("#tab-digest")?.textContent.slice(0, 200) ?? "no tab"`));
 await key("h"); await wait(700);

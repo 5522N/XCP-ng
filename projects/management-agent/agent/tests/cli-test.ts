@@ -409,6 +409,30 @@ try {
 			[u1, u2, u3, u4].every((u) => u.code === 2 && !u.stderr.includes("STUB fetch")), JSON.stringify([u1, u2, u3, u4]).slice(0, 400));
 		const r4 = run(["digest"], { status: 200, body: JSON.stringify({ mode: "off" }) });
 		check("e2e digest: off prints one line, exit 0", r4.code === 0 && r4.stdout.trim() === "digest: off (AGENT_DIGEST=off in model.conf)", JSON.stringify(r4));
+		// Task 6b: the session's "start here" list prints first after the counts.
+		const sh = formatDigest({ ...view, start_here: ["Plan p-abcdefghij (vm_start) waits for your Touch ID", "Due Tue 15 Dec: Hardware act-mode review [d-hwactmode]"] });
+		check("digest: start here lines print in order before the sections", sh.indexOf("start here: 1. Plan p-abcdefghij (vm_start) waits for your Touch ID") > 0 && sh.indexOf("start here: 2. Due Tue 15 Dec: Hardware act-mode review [d-hwactmode]") > sh.indexOf("start here: 1. Plan p-abcdefghij (vm_start) waits for your Touch ID") && sh.indexOf("start here: 2. Due Tue 15 Dec: Hardware act-mode review [d-hwactmode]") < sh.indexOf("| INCIDENTS"), sh.join("\n"));
+	}
+	// Task 6b, ambition 5: `decision add <date> <text>|done <id>|list` writes decisions.json in the agent volume through the
+	// agent's bearer-only routes; a bad date or id is a usage error that makes no request.
+	{
+		const { decisionRequest, formatDecisions } = await import("../cli.ts");
+		check("decision: add with an ISO date and text is a POST of both", JSON.stringify(decisionRequest(["add", "2026-12-15", "Hardware", "act-mode", "review"])) === JSON.stringify({ method: "POST", path: "/api/decisions", body: { due: "2026-12-15", text: "Hardware act-mode review" } }), JSON.stringify(decisionRequest(["add", "2026-12-15", "Hardware", "act-mode", "review"])));
+		const bad = ["15/12/2026", "2026-02-30", "2026-12-15T09:00:00Z", "tomorrow", "2026-1-5"].map((dt) => decisionRequest(["add", dt, "x"]));
+		check("decision: add rejects a non-ISO date (and a rolled-over one) as a usage error", bad.every((b: any) => typeof b.usage === "string" && /ISO date/.test(b.usage)), JSON.stringify(bad));
+		check("decision: add needs text; done needs a decision id; list takes nothing; bare 'decision' lists",
+			"usage" in (decisionRequest(["add", "2026-12-15"]) as any) && "usage" in (decisionRequest(["done", "../x"]) as any) && "usage" in (decisionRequest(["list", "x"]) as any) && "usage" in (decisionRequest(["frobnicate"]) as any)
+			&& JSON.stringify(decisionRequest(["done", "d-abc123"])) === JSON.stringify({ method: "POST", path: "/api/decisions/d-abc123/done" }) && JSON.stringify(decisionRequest([])) === JSON.stringify({ method: "GET", path: "/api/decisions" }) && JSON.stringify(decisionRequest(["list"])) === JSON.stringify({ method: "GET", path: "/api/decisions" }));
+		const fl = formatDecisions({ items: [{ id: "d-abc123", due: "2026-12-15", text: "Hardware \u001b[2J review" }, { id: "d-def456", due: "2026-12-01", text: "Old", done: "2026-12-02T10:00:00.000Z" }] });
+		check("decision list: one line each (open first, then done), escaped", fl[0] === "d-abc123  2026-12-15  open  Hardware \\u001b[2J review" && /^d-def456  2026-12-01  done 2026-12-02 10:00Z  Old$/.test(fl[1]) && controlsIn(fl.join("\n")) === 0, fl.join("\n"));
+		const ra = run(["decision", "add", "2026-12-15", "Pick", "the", "NAS"], { status: 200, body: JSON.stringify({ decision: { id: "d-abc123", due: "2026-12-15", text: "Pick the NAS" } }) });
+		check("e2e decision add: POSTs to /api/decisions with the date and text, prints the new id", ra.code === 0 && ra.stderr.includes('STUB fetch POST http://agent.invalid:8470/api/decisions BODY {"due":"2026-12-15","text":"Pick the NAS"}') && ra.stdout.trim() === "added d-abc123: due 2026-12-15, Pick the NAS", JSON.stringify(ra));
+		const rb = run(["decision", "add", "2026-02-30", "x"]);
+		check("e2e decision add: a bad date exits 2 with no request", rb.code === 2 && !rb.stderr.includes("STUB fetch") && /ISO date/.test(rb.stderr), JSON.stringify(rb));
+		const rd = run(["decision", "done", "d-abc123"], { status: 200, body: JSON.stringify({ decision: { id: "d-abc123", due: "2026-12-15", text: "x", done: "2026-12-14T10:00:00.000Z" } }) });
+		check("e2e decision done: POSTs to /api/decisions/<id>/done", rd.code === 0 && rd.stderr.includes("STUB fetch POST http://agent.invalid:8470/api/decisions/d-abc123/done") && /^done d-abc123/.test(rd.stdout.trim()), JSON.stringify(rd));
+		const rl = run(["decision", "list"], { status: 200, body: JSON.stringify({ mode: "on", items: [{ id: "d-abc123", due: "2026-12-15", text: "Pick" }] }) });
+		check("e2e decision list: GET /api/decisions", rl.code === 0 && rl.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/decisions") && rl.stdout.includes("d-abc123  2026-12-15  open  Pick"), JSON.stringify(rl));
 	}
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 

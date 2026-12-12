@@ -73,7 +73,8 @@ const textOf = (d: ReturnType<typeof buildDigest>) => SECTIONS.flatMap((s) => (d
 const src = deepFreeze(full());
 const d = buildDigest("daily", FROM, TO, src);
 check("version 1, kind, window carried", d.version === 1 && d.kind === "daily" && d.from === FROM && d.to === TO);
-check("sections in the spec's order", JSON.stringify(Object.keys(d.sections)) === JSON.stringify(SECTIONS), Object.keys(d.sections).join());
+// Task 6b appends the ambitions' sections after the spec's seven (digest-extra-test.ts checks them; trends in weekly only).
+check("sections in the spec's order, then the ambitions' sections", JSON.stringify(Object.keys(d.sections)) === JSON.stringify([...SECTIONS, "unusual", "runway", "handled", "decisions"]), Object.keys(d.sections).join());
 check("every section has at least one line", SECTIONS.every((s) => (d.sections as any)[s].lines.length >= 1));
 check("headline counts", d.headline.incidents_opened === 2 && d.headline.incidents_closed === 1 && d.headline.serious === 1 && d.headline.approvals_waiting === 1, JSON.stringify(d.headline));
 check("due_soon counts the coming-up items", typeof d.headline.due_soon === "number" && d.headline.due_soon >= 4, String(d.headline.due_soon));

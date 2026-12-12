@@ -130,7 +130,33 @@ export function digestConsoleView(dIn: Digest | Record<string, unknown>, id: str
 	// its tables from these, never from a live read, which would show today's storage under an old label. null for the live
 	// view (the console reads /v1/capacity for it: its window ends now) and for a digest stored without them.
 	const capacity = v.kind !== "since" && isObj(d.capacity_raw) ? d.capacity_raw : null;
-	return { ...v, sections: sectionsOf(d), summary: summaryOf(d), capacity } as any;
+	return { ...v, sections: sectionsOf(d), summary: summaryOf(d), capacity, unusual: unusualOf(d), trends: trendsOf(d) } as any;
+}
+
+// ------------------------------------------------------------------------------------------------ Task 6b: numbers for the console
+
+/** A metrics series name as ui.ts's metrics view accepts it (one name of METRIC_SERIES): the console asks for it by name. */
+const SERIES_RE = /^[a-z0-9._-]{1,80}$/;
+/** VM names as the broker writes them (digest-wire.ts NAME_RE). */
+const VM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+const numOrNull = (x: unknown) => (isNum(x) ? x : null);
+/** Ambition 1: the departures behind the unusual lines (digest.ts unusual_list), for the console's sparklines: a series name of
+ *  the metrics view's shape, a finite z and since (as ISO), the direction, hours and since_clamped; anything else is dropped. */
+function unusualOf(d: Record<string, unknown>) {
+	if (!Array.isArray(d.unusual_list)) return null;
+	return d.unusual_list.filter((u): u is Record<string, unknown> => isObj(u) && typeof u.series === "string" && SERIES_RE.test(u.series) && isNum(u.z) && isNum(u.since) && (u.direction === "up" || u.direction === "down"))
+		.slice(0, 3).map((u) => ({ series: u.series as string, label: clip(u.label, 64), z: u.z as number, since: iso(u.since), direction: u.direction, hours: numOrNull(u.hours), since_clamped: u.since_clamped === true }));
+}
+/** Ambition 4 (weekly): the numbers behind the trends lines (digest.ts trends_data), for the console's small multiples: each
+ *  week's window as ISO and its three figures as numbers or null; VM rows only with a broker-shaped name. */
+function trendsOf(d: Record<string, unknown>) {
+	const t = d.trends_data;
+	if (!isObj(t) || !Array.isArray(t.weeks)) return null;
+	const weeks = t.weeks.filter((w): w is Record<string, unknown> => isObj(w) && isNum(w.from) && isNum(w.to)).slice(0, 26)
+		.map((w) => ({ from: iso(w.from), to: iso(w.to), incidents: numOrNull(w.incidents), mttc_min: numOrNull(w.mttc_min), known_pct: numOrNull(w.known_pct) }));
+	const vms = (Array.isArray(t.vms) ? t.vms : []).filter((v): v is Record<string, unknown> => isObj(v) && typeof v.vm === "string" && VM_RE.test(v.vm) && Array.isArray(v.minutes)).slice(0, 6)
+		.map((v) => ({ vm: v.vm as string, minutes: (v.minutes as unknown[]).slice(0, 26).map(numOrNull) }));
+	return { weeks, vms };
 }
 
 /** agent_digest's view: as the console's, but the model's summary as line lengths only, and each line as one string (a
@@ -155,6 +181,8 @@ export type DigestsLike = {
 	latest(kind: "daily" | "weekly"): any;
 	list(kind: "daily" | "weekly"): string[];
 	get(kind: "daily" | "weekly", id: string): any;
+	/** Task 6b, ambition 5: decisions.json (digest-wire.ts decisionsStore); absent on an older wiring (the routes then say off). */
+	decisions?: { list(): any[]; add(due: unknown, text: unknown): any; done(id: unknown): any };
 };
 /** The newest stored digest of a kind that reads, with its id (latest() alone does not say which file it came from). */
 export function latestWithId(dg: DigestsLike, kind: "daily" | "weekly"): { id: string; d: any } | null {

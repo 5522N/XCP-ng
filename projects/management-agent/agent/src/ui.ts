@@ -44,6 +44,8 @@ import { Feed } from "./duties.ts";
 import { Ledger, ledgerList, recurringSection, setLedgerState } from "./ledger.ts";
 import { REPORT_ID_RE, reportDetailView, reportsListView, type ReportsSnapshot } from "./reports-view.ts";
 import { DIGEST_ID_RE, digestConsoleView, digestItemLabel, latestWithId, sinceParam, type DigestsLike } from "./digest-view.ts";
+import { DECISION_ID_RE } from "./digest-extra.ts";
+import { DecisionError } from "./digest-wire.ts";
 
 const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
 const SESSION_DAYS = 30;
@@ -537,6 +539,37 @@ export function createUi(d: Deps) {
 			const hit = id ? (() => { const x = dg.get(kind, id); return x ? { id, d: x } : null; })() : latestWithId(dg, kind);
 			if (!hit) { json(res, 404, { error: id ? `no ${kind} digest ${id}` : `no ${kind} digest yet` }); return true; }
 			json(res, 200, digestConsoleView(hit.d, hit.id, d.tz));
+			return true;
+		}
+		// ---- the owner's decisions (Task 6b, ambition 5; digest-wire.ts decisionsStore): decisions.json in the agent volume. Read by
+		// the console or the CLI; WRITTEN only through cli.ts decision add|done (spec: "written only through cli.ts"), so the
+		// two POST routes take the bearer token alone (403 for a console session). Not an MCP tool, never the model's.
+		if ((req.method === "GET" && p === "/api/decisions") || (req.method === "POST" && (p === "/api/decisions" || /^\/api\/decisions\/[^/]{1,40}\/done$/.test(p)))) {
+			const dg = d.digests;
+			if (!dg || dg.mode === "off" || !dg.decisions) { json(res, req.method === "GET" ? 200 : 409, req.method === "GET" ? { mode: "off" } : { error: "digest off" }); return true; }
+			if (req.method === "POST" && !viaBearer) { json(res, 403, { error: "decisions are written only through cli.ts decision add|done" }); return true; }
+			try {
+				if (req.method === "GET") { json(res, 200, { mode: "on", items: dg.decisions.list() }); return true; }
+				if (p === "/api/decisions") {
+					const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 4_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
+					const x = dg.decisions.add(body?.due, body?.text);
+					d.log(`ui: decision ${x.id} added (due ${x.due})`);
+					json(res, 200, { decision: x });
+					return true;
+				}
+				const id = p.split("/")[3];
+				if (!DECISION_ID_RE.test(id)) { json(res, 400, { error: "bad decision id" }); return true; }
+				const x = dg.decisions.done(id);
+				if (!x) { json(res, 404, { error: `no open decision ${id}` }); return true; }
+				d.log(`ui: decision ${id} done`);
+				json(res, 200, { decision: x });
+			} catch (e: any) {
+				// A refused request (DecisionError: bad date or text, unreadable file) has a fixed message, safe to show; anything else is not.
+				if (e instanceof DecisionError) { json(res, 400, { error: e.message }); return true; }
+				if (e?.message === "digest off") { json(res, 409, { error: "digest off" }); return true; }
+				d.log(`ui: decisions failed (${String(e?.code ?? e?.name ?? "error").replace(/[^A-Za-z0-9_-]/g, "").slice(0, 40)})`);
+				json(res, 500, { error: "the decisions file could not be changed now" });
+			}
 			return true;
 		}
 		if (req.method === "GET" && (m = p.match(/^\/api\/view\/report\/([^/]{1,64})$/))) {
