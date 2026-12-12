@@ -10,6 +10,9 @@
 //        node cli.ts watch [--items N]       standing duties' status and the newest reports (phase 4b)
 //        node cli.ts approvals             plans waiting for the owner, and recent decisions (phase 5)
 //        node cli.ts activity VM [--n N]   a VM's activity log: every change made on it, who approved it (phase 10)
+//        node cli.ts availability [VM] [--days 7|30]   outage history figures per VM: % up, minutes down (planned / unplanned /
+//                                          unexplained), open and last outage with cause (roadmap 2.5)
+//        node cli.ts arc-gaps [--from ISO] [--to ISO] [--csv]   the Azure Arc gap ledger (roadmap 2.6); --csv prints the CSV text
 //        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in
 //                                          the web console; nothing on the command line can approve)
 //        node cli.ts ledger [ack|fixed ID] the recurring-alert ledger (roadmap 0.5); ack/fixed are notes in the
@@ -116,6 +119,33 @@ export function formatLedger(j: any): string[] {
 		...rows.map((r) => oneLine(`${String(r.id).padEnd(17)} ${String(r.state).padEnd(12)} ${String(r.duty).padEnd(10)} ${String(r.count).padStart(5)}  ${String(r.trend).padEnd(8)} ${t(r.last_seen).padEnd(18)} ${r.scope}: ${r.pattern}`))];
 }
 
+/** `availability`: one block per VM (figures, then the open and last outage). Every server string goes through oneLine. The
+ *  owner's CLI may show the cause text (the MCP tool and the model never get it). Exported for tests. */
+export function formatAvailability(j: any): string[] {
+	if (typeof j?.error === "string") return [oneLine(`availability: ${j.error}`)];
+	const vms: any[] = Array.isArray(j?.vms) ? j.vms : [];
+	if (!vms.length) return ["availability: no VMs with history"];
+	const t = (ms: any) => (typeof ms === "number" && Number.isFinite(ms) ? `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")}Z` : "-");
+	const m = (ms: any) => (typeof ms === "number" && Number.isFinite(ms) ? Math.round(ms / 60_000) : 0);
+	const cause = (o: any) => `${o?.mark?.cls ?? o?.cause?.cls ?? "?"}${o?.mark ? ` (re-classed by the owner: ${o.mark.why})` : ""}, ${o?.cause?.kind ?? "?"}${o?.cause?.ref ? ` ${o.cause.ref}` : ""}${o?.cause?.text ? `: ${o.cause.text}` : ""}`;
+	const lines: string[] = [];
+	for (const v of vms) {
+		const f = v?.figures ?? {}, d = f.downMs ?? {};
+		const state = f.haltedSince ? `halted since ${t(f.haltedSince.at)} (${f.haltedSince.cls})` : typeof f.upPct === "number" ? `${f.upPct.toFixed(2)}% up` : "no figure yet";
+		lines.push(oneLine(`${v?.name ?? "?"}: ${state} (${f.days ?? "?"} d)  down planned ${m(d.planned)} min / unplanned ${m(d.unplanned)} / unexplained ${m(d.unexplained)}  not watched ${m(f.notWatchedMs)} min${v?.badge ? `  [${v.badge}]` : ""}`));
+		if (v?.open) lines.push(oneLine(`    open: since ${t(v.open.start)}  ${cause(v.open)}`));
+		if (v?.last) lines.push(oneLine(`    last: ${t(v.last.start)} to ${t(v.last.end)} (${m((v.last.end ?? 0) - v.last.start) || 1} min)  ${cause(v.last)}`));
+	}
+	return lines;
+}
+/** `arc-gaps` (JSON form): one line per row, oldest first. Exported for tests. */
+export function formatArcGaps(j: any): string[] {
+	if (typeof j?.error === "string") return [oneLine(`arc-gaps: ${j.error}`)];
+	const rows: any[] = Array.isArray(j?.rows) ? j.rows : [];
+	if (!rows.length) return ["arc-gaps: no gaps in the range"];
+	return rows.map((r) => oneLine(`${String(r.from ?? "").slice(0, 16).replace("T", " ")}Z to ${r.to ? `${String(r.to).slice(0, 16).replace("T", " ")}Z` : "still open"}  ${r.vm}  ${r.minutes} min  ${r.cls}  ${r.source}  ${r.cause}`));
+}
+
 /** `conversations`: one line per conversation (name, id, last activity, state), then the archive rule. Every value
  *  from the server goes through oneLine. Exported for tests. */
 export function formatConversations(j: any): string[] {
@@ -180,6 +210,8 @@ function valid(what: string, v: string | undefined, re: RegExp, hint: string): s
  *  the CLI imports nothing from src/. */
 export const INCIDENT_READ_ONLY_LINE = "incident-* conversations are read-only: they belong to the automatic investigation; ask in another conversation (for example ops)";
 const convName = (v: string | undefined) => valid("conversation name", v, CONV_RE, "lower-case letters, digits and dashes, up to 41");
+/** A VM name for `availability`: 1 to 200 characters, no "/" and not "." or ".." (the agent validates it again). */
+const validVmArg = (v: string) => v.length > 0 && v.length <= 200 && !v.includes("/") && v !== "." && v !== "..";
 const count = (what: string, v: string | undefined) => valid(what, v, COUNT_RE, "a whole number");
 /** Longest wait handed to the agent in ONE request (seconds), and the longest the CLI lets any request run. A reply
  *  slower than ~60 s is cut by proxies and clients (the MCP client gave up at ~60 s on 2026-12-10), so a longer
@@ -265,6 +297,25 @@ async function main(args: string[]) {
 		if (!vm || vm.length > 200 || vm.includes("/") || vm === "." || vm === "..") { err("usage: cli.ts activity VM [--n N] [--output]"); process.exit(2); }
 		const j = await call("GET", `/api/view/vm-activity?name=${encodeURIComponent(vm)}`);
 		for (const line of formatActivity({ ...j, actions: (j.actions ?? []).slice(0, n) }, withOut)) out(line);
+	} else if (cmd === "availability") {
+		const days = opt("days", "7");
+		if (days !== "7" && days !== "30") { err("usage: cli.ts availability [VM] [--days 7|30]"); process.exit(2); }
+		const vm = args[0];
+		if (vm !== undefined && !validVmArg(vm)) { err("usage: cli.ts availability [VM] [--days 7|30]"); process.exit(2); }
+		const j = await call("GET", `/api/view/availability?${vm ? `vm=${encodeURIComponent(vm)}&` : ""}days=${days}`);
+		for (const line of formatAvailability(j)) out(line);
+	} else if (cmd === "arc-gaps") {
+		const csv = args.includes("--csv");
+		if (csv) args.splice(args.indexOf("--csv"), 1);
+		const from = opt("from"), to = opt("to");
+		const isoOk = (v: string | undefined) => v === undefined || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(v);
+		if (args.length || !isoOk(from) || !isoOk(to)) { err("usage: cli.ts arc-gaps [--from ISO] [--to ISO] [--csv]   (ISO times need a zone, e.g. 2026-12-01T00:00:00Z)"); process.exit(2); }
+		const j = await call("GET", `/api/view/arc-gaps?format=${csv ? "csv" : "json"}${from ? `&from=${encodeURIComponent(from)}` : ""}${to ? `&to=${encodeURIComponent(to)}` : ""}`);
+		// The broker sends the CSV inside JSON ({format, csv}); the text is printed as it is (block() only escapes control
+		// characters other than LF and TAB, F03), so `> gaps.csv` gives the file.
+		if (csv && typeof j?.csv === "string") out(block(j.csv).replace(/\n$/, ""));
+		else if (csv) { err(oneLine(typeof j?.error === "string" ? `arc-gaps: ${j.error}` : "arc-gaps: the agent sent no CSV")); process.exit(1); }
+		else for (const line of formatArcGaps(j)) out(line);
 	} else if (cmd === "conversations") {
 		for (const line of formatConversations(await call("GET", "/api/conversations/list"))) out(line);
 	} else if (cmd === "archive" || cmd === "restore") {
@@ -293,7 +344,7 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).
