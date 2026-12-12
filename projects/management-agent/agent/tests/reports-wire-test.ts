@@ -14,7 +14,7 @@ import { notifyTitleKind, reportLogLine, REPORT_PUSH_TITLES } from "../../broker
 import type { FeedItem } from "../src/duties.ts";
 import { MASKED_LEVEL } from "../src/incidents-wire.ts";
 import { emptyReports, loadReports, saveReports, type Report, type ReportsState } from "../src/reports.ts";
-import { causeLines, emptySide, feedSince, loadSide, logId, pickAsk, reportsMode, reportsTick, saveSide, selectForTriageWithReports, triageBatchFor, vmNamesFrom, type ReportsDeps } from "../src/reports-wire.ts";
+import { causeLines, emptySide, feedSince, loadSide, pickAsk, reportsMode, reportsTick, saveSide, selectForTriageWithReports, triageBatchFor, vmNamesFrom, type ReportsDeps } from "../src/reports-wire.ts";
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -27,7 +27,7 @@ const VMS = ["lab-a", "lab-b", "lab-c", "lab-d"];
 /** A fake broker. `down` makes every call throw; `logDown` only the LOG route; `outages` feeds /v1/availability/outages. */
 function fakeBroker(o: { outages?: any[]; hardware?: any; plans?: any[] } = {}) {
 	const b = {
-		down: false, logDown: false, hwDown: false,
+		down: false, logDown: false, hwDown: false, outagesDown: false,
 		logs: [] as { body: any; line: string }[], logIds: new Set<string>(), notifies: [] as any[], alive: [] as any[], gets: [] as string[], logPosts: 0, notifyPosts: 0,
 		outages: o.outages ?? [], hardware: o.hardware ?? {}, plans: o.plans ?? [] as any[],
 		get: async (path: string): Promise<unknown> => {
@@ -38,7 +38,7 @@ function fakeBroker(o: { outages?: any[]; hardware?: any; plans?: any[] } = {}) 
 			if (path === "/v1/autopilot") return { recent: [] };
 			if (path === "/v1/guard") return { findings: [] };
 			if (path.startsWith("/v1/metrics")) return { series: [] };
-			if (path.startsWith("/v1/availability/outages")) return { outages: b.outages };
+			if (path.startsWith("/v1/availability/outages")) { if (b.outagesDown) throw new Error("outages read failed"); return { outages: b.outages }; }
 			throw new Error(`unexpected GET ${path}`);
 		},
 		post: async (verb: string, body: any): Promise<unknown> => {
@@ -95,12 +95,6 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	check("mode: unknown is observe with one log line", reportsMode("yes", (m) => logs.push(m)) === "observe" && logs.length === 1 && /AGENT_REPORTS/.test(logs[0]), logs.join(" | "));
 }
 
-// ---- report ids for the LOG route ----
-{
-	const a = logId("rep-mxbws97p-0"), b = logId("rep-mxbws97p-1"), c = logId("weird id!");
-	check("logId: an engine id maps to the route's shape", /^r-[a-z0-9]{6,24}$/.test(a) && /^r-[a-z0-9]{6,24}$/.test(b) && /^r-[a-z0-9]{6,24}$/.test(c), `${a} ${b} ${c}`);
-	check("logId: deterministic and distinct", a === logId("rep-mxbws97p-0") && a !== b && c !== a);
-}
 
 // ---- observe: LOG lines (observe) only; no notify, no triage, no alive ----
 {
@@ -112,6 +106,7 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	h.status = { health: { ok: true } };
 	await h.tick([], T0 + 20 * MIN);
 	check("observe: one report", h.state.reports.length === 1);
+	check("ids (ruling Q): the LOG lines carry the report's own id", h.broker.logs.length > 0 && h.broker.logs.every((l) => l.body.id === h.state.reports[0].id && /^r-[a-z0-9]{6,24}$/.test(l.body.id)), h.broker.logs.map((l) => l.body.id).join());
 	check("observe: LOG open and close written, both marked observe", h.broker.logs.length === 2 && h.broker.logs.every((l) => l.body.observe === true && / \(observe\)$/.test(l.line)), h.broker.logs.map((l) => l.line).join(" | "));
 	check("observe: notify never called (no push, no Mac notice through the broker)", h.broker.notifies.length === 0);
 	check("observe: askTriage never called", h.asks.length === 0);
@@ -330,6 +325,20 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	await h.tick([], T0 + 11 * MIN);
 	const close = h.broker.logs.find((l) => l.body.shape === "close");
 	check("guests down: sent as { vm, minutes } and written 'lab-a 12'", !!close && Array.isArray(close.body.guestsDown) && /guests down: lab-a 12,/.test(close.line), close?.line);
+}
+
+// ---- the outages read failed: guests down "unknown" in the LOG line and the spoken line, never "none" (ruling on concern 5) ----
+{
+	const h = harness("on");
+	h.broker.outagesDown = true;
+	h.status = { health: { ok: false } };
+	await h.tick([item(T0, "health", "lab-a does not answer", "lab-a", "alert", "f1")], T0);
+	h.status = { health: { ok: true } };
+	await h.tick([], T0 + 11 * MIN);
+	await h.tick([], T0 + 12 * MIN);
+	const close = h.broker.logs.find((l) => l.body.shape === "close"), r: any = h.state.reports[0];
+	check("guests unknown: the LOG close says 'guests down: unknown'", !!close && /guests down: unknown,/.test(close.line) && !/guests down: none/.test(close.line), close?.line);
+	check("guests unknown: the spoken line never says 'no guests down'", /guest state unknown/.test(r.insight?.spoken ?? "") && !/no guests down/.test(r.insight?.spoken ?? ""), r.insight?.spoken);
 }
 
 // ---- serious events from the broker (failed plan): its own report, pushed at once in on; seriousKnown on a failed read ----

@@ -4,7 +4,7 @@
 //  1. The LOG.md route's validation and line builders (POST /v1/reports/log). The agent's report engine may write exactly
 //     two line shapes to LOG.md, through the broker (the only writer of LOG.md):
 //       incident <id> opened: <kind>, <scope>, first alert <duty>
-//       incident <id> closed after <N> min: <alerts> alerts, guests down: <name minutes, …|none>, cause (probably): <line|none>
+//       incident <id> closed after <N> min: <alerts> alerts, guests down: <name minutes, …|none|unknown>, cause (probably): <line|none>
 //     both ending " (observe)" while the agent's reports run in observe mode. No other free text reaches LOG.md: VM names
 //     are checked against the broker's own VM list (else "a VM"), the duty is a short lower-case word, and the cause is one
 //     line cut to 160 printable characters. Each (id, shape) is written at most once (in memory, plus a scan of today's
@@ -80,11 +80,13 @@ export function reportLogLine(body: unknown, vmNames: readonly string[] | null, 
 	if (b.scope !== "host" && !(Array.isArray(b.scope) && b.scope.length >= 1 && b.scope.length <= MAX_SCOPE_IN && b.scope.every((v) => typeof v === "string" && v.length <= 200))) bad(`scope must be "host" or a list of 1-${MAX_SCOPE_IN} VM names`);
 	const minutes = isCount(b.minutes) ? b.minutes : bad("minutes must be a whole number from 0");
 	const alerts = isCount(b.alerts) ? b.alerts : bad("alerts must be a whole number from 0");
+	// Roadmap 2.3 (controller ruling on Task 5): "unknown" when the agent could not read who was down (its facts are
+	// incomplete); the line then says "unknown", never "none".
 	const gd = b.guestsDown ?? [];
-	if (!Array.isArray(gd) || gd.length > MAX_DOWN_IN || !gd.every((g) => g && typeof g === "object" && typeof (g as any).vm === "string" && isCount((g as any).minutes)))
-		bad(`guestsDown must be a list of at most ${MAX_DOWN_IN} { vm, minutes }`);
-	const downs = (gd as { vm: string; minutes: number }[]).map((g) => `${nameOf(g.vm)} ${g.minutes}`);
-	const down = downs.length === 0 ? "none" : downs.slice(0, MAX_DOWN_SHOWN).join(", ") + (downs.length > MAX_DOWN_SHOWN ? `, +${downs.length - MAX_DOWN_SHOWN} more` : "");
+	if (gd !== "unknown" && (!Array.isArray(gd) || gd.length > MAX_DOWN_IN || !gd.every((g) => g && typeof g === "object" && typeof (g as any).vm === "string" && isCount((g as any).minutes))))
+		bad(`guestsDown must be "unknown" or a list of at most ${MAX_DOWN_IN} { vm, minutes }`);
+	const downs = gd === "unknown" ? [] : (gd as { vm: string; minutes: number }[]).map((g) => `${nameOf(g.vm)} ${g.minutes}`);
+	const down = gd === "unknown" ? "unknown" : downs.length === 0 ? "none" : downs.slice(0, MAX_DOWN_SHOWN).join(", ") + (downs.length > MAX_DOWN_SHOWN ? `, +${downs.length - MAX_DOWN_SHOWN} more` : "");
 	if (b.cause !== undefined && b.cause !== null && typeof b.cause !== "string") bad("cause must be text");
 	// The first line only (the agent sends its first fact-checked cause line), cut, then made printable and trimmed.
 	const first = typeof b.cause === "string" ? b.cause.split(/\r\n|\r|\n|\u2028|\u2029/)[0] : "";

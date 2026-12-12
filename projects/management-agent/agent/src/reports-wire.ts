@@ -26,6 +26,21 @@
 //     pushes the four report titles to the phone and refuses any other "incident…" title).
 //   - The alive call (note 7) is posted last in an "on" tick, only after a successful /v1/hardware read, the engine step
 //     and the saves: a tick that throws posts nothing, so the broker's gate lapses and the hardware pushes return.
+//   - One id everywhere (ruling Q): the engine's report id is the LOG route's id. Guests down with incomplete facts: the
+//     LOG close line says "unknown" (never "none"); a retried close reads the facts again first.
+//
+// Known edge cases (accepted; controller ruling on Task 5's concerns):
+//   - A triage answer that arrives after its report closed updates the stored cause (checked against the stored facts),
+//     but the LOG close line has already been written with what was known then.
+//   - Report asks wait for their lane; main.ts picks urgent-lane asks first (pickAsk). A report submission takes the tick's
+//     one triage submission, so recovery checks and alerts outside any report wait one tick.
+//   - Alerts past the engine's per-report item cap (ITEMS_MAX) are not in r.items, so they are not masked and are triaged
+//     one by one as before.
+//   - With AGENT_INCIDENTS=observe and reports on, alerts inside a maintenance window are held by a maintenance report and
+//     masked from triage; they are investigated only if the report turns standard. With incidents on, a converted report
+//     whose window still exists is left to the incidents recovery check (one investigation, not two); that run's diagnosis
+//     push is sent as before and its cause does not reach the report (cause []).
+//   - The self-check's alerts keep their own push in "on" (duties.ts; ruling: if the agent is unwell, reports may be too).
 import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import type { FeedItem } from "./duties.ts";
 import { MASKED_LEVEL } from "./incidents-wire.ts";
@@ -71,18 +86,6 @@ export const MAC_CLOSE_TEXT = "A short incident report closed (no phone push). O
 /** True while reports are "on" and their loop is alive (the last good "on" tick under REPORTS_FRESH_MS ago). */
 export function reportsLive(mode: ReportsMode, lastOk: number | null, now: number): boolean {
 	return mode === "on" && lastOk !== null && now - lastOk >= 0 && now - lastOk < REPORTS_FRESH_MS;
-}
-
-/** The LOG route's id (^r-[a-z0-9]{6,24}$) for an engine id ("rep-<base36 ms>-<k>"). The base36 time is 8 characters for
- *  every date from 1973 to 2059, so "r-" + time + k is unambiguous; anything else gets a hash. Deterministic, so a retry or
- *  a restart sends the same id (the route's idempotency is per id). */
-export function logId(id: string): string {
-	const m = /^rep-([a-z0-9]{8})-([a-z0-9]{1,8})$/.exec(id);
-	if (m) return `r-${m[1]}${m[2]}`;
-	// FNV-1a 64-bit as two 32-bit halves: no import needed, 16 base-16 characters.
-	let h1 = 0x811c9dc5, h2 = 0x01000193;
-	for (let k = 0; k < id.length; k++) { const c = id.charCodeAt(k); h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0; h2 = Math.imul(h2 ^ c, 0x811c9dc5) >>> 0; }
-	return `r-h${h1.toString(16).padStart(8, "0")}${h2.toString(16).padStart(8, "0")}`;
 }
 
 // ---- the per-report delivery record ----
@@ -293,14 +296,18 @@ async function deliver(r: Wired, o: Out, state: ReportsState, deps: ReportsDeps,
 		catch (e) { failed(`push "${title}"`, e); }
 	};
 	if (o.kind === "log-open" || o.kind === "log-close") {
-		const base = { id: logId(r.id), kind: r.kind, scope: scopeBody(r.scope), observe: !on };
+		// Ruling Q: the report's own id (reports.ts makes it in the route's shape), so LOG.md shows the id the console shows.
+		const base = { id: r.id, kind: r.kind, scope: scopeBody(r.scope), observe: !on };
 		let body: Record<string, unknown>;
 		if (o.kind === "log-open") body = { ...base, shape: "open", firstDuty: firstDuty(r) };
 		else {
 			// A retry with incomplete facts (the broker was down at the close) reads them again first.
 			if (o.fails > 0 && !(isObj(r.facts) && (r.facts as any).complete === true)) { const f = await buildFacts(r, deps.get, now); r.facts = f; refreshInsight(r, state, f); }
 			const f: any = isObj(r.facts) ? r.facts : {};
-			const guestsDown = (Array.isArray(f.guestsDown) ? f.guestsDown : []).filter((g: any) => g && typeof g.vm === "string" && Number.isSafeInteger(g.minutes) && g.minutes > 0)
+			// Facts not complete (a source failed, the outages read among them or not): who was down is not known, so the line
+			// says "unknown", never "none" (controller ruling on Task 5's concern 5), as the spoken line says "guest state unknown".
+			const known = f.complete === true && Array.isArray(f.guestsDown) && !(Array.isArray(f.missing) && f.missing.includes("availability"));
+			const guestsDown = !known ? "unknown" : f.guestsDown.filter((g: any) => g && typeof g.vm === "string" && Number.isSafeInteger(g.minutes) && g.minutes > 0)
 				.slice(0, 50).map((g: any) => ({ vm: g.vm, minutes: g.minutes }));
 			body = { ...base, shape: "close", minutes: Math.max(0, Math.round(((r.closed ?? now) - r.opened) / 60e3)),
 				alerts: Math.min(1_000_000, r.items.filter((i) => i.level === "alert").length + r.dropped), guestsDown, cause: Array.isArray(r.cause) && typeof r.cause[0] === "string" ? r.cause[0] : null };
