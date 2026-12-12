@@ -231,7 +231,10 @@ export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev)
 	// reading (postSince, carried in prev); after that the readings are judged again and an alert says POST never ended.
 	const placeholder = notRunningForThermal(r.power);
 	const onInPost = placeholder && String(r.power.state).trim().toLowerCase() === "on";
-	const postSince = onInPost ? (prev.postSince ?? r.at) : undefined;
+	// A saved start that is not a valid time, or lies after this reading, is replaced by this reading's time (re-review
+	// minor 2: a bad value would otherwise keep the suspension going for ever).
+	const ps = prev.postSince, psT = typeof ps === "string" ? Date.parse(ps) : NaN;
+	const postSince = onInPost ? (Number.isFinite(psT) && psT <= Date.parse(r.at) ? ps as string : r.at) : undefined;
 	const stuck = onInPost && Date.parse(r.at) - Date.parse(postSince as string) >= POST_JUDGE_AFTER_MS;
 	const notRunning = placeholder && !stuck;
 	if (stuck) add("thermal:post-stuck", "alert", `the server has reported power On without finishing its self-test (${r.power.post || "no POST state"}) since ${postSince}: temperatures and fans are judged again`);

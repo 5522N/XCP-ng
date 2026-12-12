@@ -134,6 +134,11 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 		const a = evaluate(r, cfg, base, fresh()), r2 = postR("InPost"); r2.ctrl = ctrlOf({ tempC: 82 });
 		return lvl(a.findings, "temp:ctrl") === "alert" && lvl(evaluate(r2, cfg, base, a.prev).findings, "temp:ctrl") === "critical";
 	})());
+	check("hw: a saved postSince that is not a time, or is in the future, restarts the POST timer at this reading", (() => {
+		const r = postR("InPost"); r.at = "2026-12-12T10:00:00.000Z";
+		const bad = evaluate(r, cfg, base, { ...fresh(), postSince: "garbage" }), fut = evaluate(r, cfg, base, { ...fresh(), postSince: "2027-01-01T00:00:00Z" });
+		return bad.prev.postSince === r.at && fut.prev.postSince === r.at && lvl(bad.findings, "thermal:post") === "info";
+	})());
 	check("hw: pctOfCritical is 0 during POST and with the power off", pctOfCritical(postR("InPost")) === 0 && pctOfCritical(postR("PowerOff", "Off")) === 0 && pctOfCritical(postR("FinishedPost")) >= 1);
 	const one = evaluate(hotR(81), cfg, base, fresh());
 	check("hw: controller at 81 C on ONE reading is alert, not critical", lvl(one.findings, "temp:ctrl") === "alert" && one.prev.hot.ctrl === 1, show(one.findings));
