@@ -76,6 +76,12 @@ const H = 3600_000, DAY = 24 * H, MIN = 60_000;
 /** The autopilot status lists its newest 30 ledger entries and the guard its newest 50 findings (broker autopilot.ts and
  *  guard.ts status()): a list that long may not reach back over the whole window, so it names its oldest entry (ruling 5). */
 const AUTOPILOT_LIST_MAX = 30, GUARD_LIST_MAX = 50;
+/** Autopilot runbooks whose ledger `target` is a VM name (broker autopilot.ts run() call sites). */
+const AUTOPILOT_VM_RB = new Set(["start", "reboot", "patch"]);
+/** An open ledger entry counts as waiting only if it was seen in the ledger's own repeat window before the digest's end:
+ *  an entry stays "open" until acknowledged or fixed (ledger.ts prunes it only after 30 days unseen), so without this an
+ *  alert that stopped long ago would stay in "Waiting for you" for a month. */
+const LEDGER_RECENT_MS = 7 * 24 * 3600_000;
 /** A stored digest's file name: the id plus ".json". A temporary file never matches (it starts with a dot). */
 const ID_RE: Record<StoredKind, RegExp> = { daily: /^\d{4}-\d{2}-\d{2}$/, weekly: /^\d{4}-W\d{2}$/ };
 
@@ -243,13 +249,20 @@ export async function readSources(deps: DigestDeps, from: number, to: number): P
 		source(async () => {
 			const b = body(await get("autopilot"));
 			if (!Array.isArray(b.recent)) throw new Malformed(b.running === false ? "the autopilot is not running" : "the answer was malformed");
-			const items = b.recent.filter((e: any) => isObj(e) && str(e.rb) && isoOk(e.at)).map((e: any) => {
-				const vm = name(e.target);
+			// An autopilot action that started a plan is already in the plans list (approved by "autopilot", with its VM):
+			// only the entries whose plan is not there (could not start, or the plans read failed) are listed here, so no
+			// action is shown twice.
+			const shown = new Set<string>();
+			try { const pb = await plansP; if (Array.isArray(pb.plans)) for (const p of pb.plans) if (isObj(p) && str(p.id)) shown.add(p.id); } catch { /* plans unreadable: list every entry */ }
+			const items = b.recent.filter((e: any) => isObj(e) && str(e.rb) && isoOk(e.at) && !(str(e.plan) && shown.has(e.plan))).map((e: any) => {
+				// `target` is a VM name for start, reboot and patch, "<vm>/<unit>" for a service restart, a backup job's name or
+				// a snapshot's uuid otherwise: only a VM is named.
+				const vm = e.rb === "service" ? name(String(e.target ?? "").split("/")[0]) : AUTOPILOT_VM_RB.has(e.rb) ? name(e.target) : undefined;
 				// A runbook that could not start is still the autopilot acting; say so in the runbook's own words.
 				return { at: asIso(e.at)!, runbook: e.outcome === "failed" ? `${e.rb} (failed)` : String(e.rb), ...(vm ? { vm } : {}) };
 			});
-			const oldest = items.reduce((a: string | undefined, e: { at: string }) => (!a || e.at < a ? e.at : a), undefined);
-			return { items, ...(b.recent.length >= AUTOPILOT_LIST_MAX && oldest ? { kept_from: oldest } : {}) };
+			const all = b.recent.filter((e: any) => isObj(e) && isoOk(e.at)).map((e: any) => asIso(e.at)!).sort();
+			return { items, ...(b.recent.length >= AUTOPILOT_LIST_MAX && all.length ? { kept_from: all[0] } : {}) };
 		}),
 		source(async () => {
 			const b = body(await get("guard"));
@@ -263,7 +276,8 @@ export async function readSources(deps: DigestDeps, from: number, to: number): P
 			// Open ledger entries (not acknowledged, not fixed): one per recurring alert, by its duty.
 			const l = await deps.ledger();
 			if (!isObj(l) || !isObj(l.byId)) throw new Malformed("the alert ledger was malformed");
-			return Object.values(l.byId).filter((e: any) => isObj(e) && e.state === "open" && str(e.duty)).map((e: any) => ({ duty: e.duty as string }));
+			return Object.values(l.byId).filter((e: any) => isObj(e) && e.state === "open" && str(e.duty) && Date.parse(e.last_seen) >= to - LEDGER_RECENT_MS)
+				.map((e: any) => ({ duty: e.duty as string }));
 		}, () => "the alert ledger could not be read"),
 		source(async () => {
 			// Duties not ok now; a pending one (no result yet) is not counted as a problem (duties.ts W0.6).
@@ -361,6 +375,30 @@ export async function readSources(deps: DigestDeps, from: number, to: number): P
 		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory } } as DigestSources;
 }
 
+// ------------------------------------------------------------------------------------------------ the model call
+
+/**
+ * The digest summary's model call (main.ts passes it as deps.model): Ollama's native chat API, as the log sweep's judge
+ * (non-streamed, thinking off, temperature 0), run through `run` (main.ts: the scheduler's BACKGROUND class, so an owner
+ * question or a triage run always goes first). The wiring stops waiting at `deadline`; a call that is granted the slot
+ * less than a second before it is not started at all (it would only hold the slot for an answer nobody reads), and a
+ * started one is aborted at the deadline. Returns the answer's non-empty lines; checkSummary judges them.
+ */
+export function ollamaDigestModel(o: { ollamaUrl: string; model: string; token?: string; run: <T>(fn: () => Promise<T>) => Promise<T>; fetchFn?: typeof fetch; now?: () => number }) {
+	const base = o.ollamaUrl.replace(/\/v1\/?$/, ""), f = o.fetchFn ?? fetch, now = o.now ?? Date.now;
+	return (prompt: string, deadline: number = now() + MODEL_LIMIT_MS): Promise<string[]> => o.run(async () => {
+		const left = deadline - now();
+		if (left <= 1000) throw new Error("the model slot came too late");
+		const r = await f(`${base}/api/chat`, {
+			method: "POST", headers: { "content-type": "application/json", ...(o.token ? { authorization: `Bearer ${o.token}` } : {}) }, signal: AbortSignal.timeout(left),
+			body: JSON.stringify({ model: o.model, stream: false, think: false, options: { temperature: 0 }, messages: [{ role: "user", content: prompt }] }),
+		});
+		if (!r.ok) throw new Error(`HTTP ${r.status}`);
+		const j: any = await r.json();
+		return String(j?.message?.content ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+	});
+}
+
 // ------------------------------------------------------------------------------------------------ the digests object
 
 /** The "since" digest: a Digest plus, when the window was changed, why (Task 5 shows it). */
@@ -418,7 +456,13 @@ export function createDigests(deps: DigestDeps) {
 	}
 
 	async function build(k: StoredKind, due: Due) {
-		const src = await readSources(deps, due.from, due.to);
+		// Count the broker reads that answered (an HTTP error is an answer too). With none, the broker is down (a restart,
+		// the Mac rebooting): the digest is NOT stored, so the next tick builds it again for the same window once the broker
+		// is back, instead of keeping an empty digest for that date for good. A digest with some sources unreadable is stored.
+		let answered = 0;
+		const broker: BrokerRead = (p) => deps.broker(p).then((x) => { answered++; return x; }, (e) => { if (isObj(e) && typeof (e as { status?: unknown }).status === "number") answered++; throw e; });
+		const src = await readSources({ ...deps, broker }, due.from, due.to);
+		if (answered === 0) { deps.log(`digest: ${k} ${due.id} not built: the broker did not answer; the next tick tries again`); return; }
 		const d = buildDigest(k, due.from, due.to, src, deps.now());
 		d.summary = await summarise(d);
 		mkdirSync(folder(k), { recursive: true });

@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createDigests, digestMode, dueDaily, dueWeekly, readSources, type DigestDeps } from "../src/digest-wire.ts";
+import { createDigests, digestMode, dueDaily, dueWeekly, ollamaDigestModel, readSources, type DigestDeps } from "../src/digest-wire.ts";
 import type { Report } from "../src/reports.ts";
 
 // The digest's local times are the container's TZ (Europe/London); the tests pin it so the Mac's own zone never matters.
@@ -47,12 +47,17 @@ function fakeBroker(over: Record<string, ((q: URLSearchParams) => unknown) | und
 				resolved: { vm: "lab-a" }, args: {}, decision: { kind: "approved", at: "2026-12-13T10:01:00.000Z", by: "label " + GUEST_TEXT, via: "passkey" }, job: { started: "2026-12-13T10:02:00.000Z", finished: "2026-12-13T10:05:00.000Z", exit: 0 } },
 			{ id: "p-wait1", verb: "patch_vm", status: "pending", created: "2026-12-14T07:00:00.000Z", expires: "2026-12-15T07:00:00.000Z", summary: GUEST_TEXT, resolved: {}, args: {} },
 			{ id: "p-old1", verb: "patch_vm", status: "pending", created: "2026-12-12T07:00:00.000Z", expires: "2026-12-13T07:00:00.000Z", summary: "expired by now", resolved: {}, args: {} },
+			{ id: "p-ap1", verb: "rb_start", status: "done", created: "2026-12-13T12:00:00.000Z", expires: "2026-12-14T12:00:00.000Z", summary: GUEST_TEXT, resolved: { vm: "lab-b" }, args: {},
+				decision: { kind: "approved", at: "2026-12-13T12:00:00.000Z", by: "policy", via: "autopilot" }, job: { started: "2026-12-13T12:00:01.000Z", finished: "2026-12-13T12:03:00.000Z", exit: 0 } },
 			{ id: "p-held1", verb: "host_maintenance", status: "approved", created: "2026-12-13T22:00:00.000Z", expires: "2026-12-14T22:00:00.000Z", summary: "", resolved: {}, args: {}, held_until: "2026-12-14T09:00:00.000Z",
 				decision: { kind: "approved", at: "2026-12-13T22:01:00.000Z", via: "passkey" } },
 		] }),
 		"patch-status": () => ({ last_month_done: "2026-12", next_run_day: "2027-01-13", overdue: false, last_run_failed: ["lab-c"], retried_ok: [],
 			latest_log_summary: ["=== 2026-12-13 03:30:01 patch-monthly start (x)", "=== 2026-12-13 10:10:00 done. failed: lab-c;"] }),
-		autopilot: () => ({ enabled: true, recent: [{ rb: "vm_start", target: "lab-b", at: "2026-12-13T12:00:00.000Z", plan: "p-ap1", why: GUEST_TEXT }] }),
+		autopilot: () => ({ enabled: true, recent: [{ rb: "start", target: "lab-b", at: "2026-12-13T12:00:00.000Z", plan: "p-ap1", why: GUEST_TEXT },
+			{ rb: "reboot", target: "lab-c", at: "2026-12-13T12:30:00.000Z", outcome: "failed", why: GUEST_TEXT },
+			{ rb: "snapshot", target: "22222222-2222-4222-8222-222222222222", at: "2026-12-13T12:40:00.000Z", outcome: "failed", why: "" },
+			{ rb: "service", target: "lab-a/nginx.service", at: "2026-12-13T12:50:00.000Z", outcome: "failed", why: "" }] }),
 		guard: () => ({ findings: [{ id: "g1", rule: "G1", vm: "lab-d", first: "2026-12-13T13:00:00.000Z", last: "2026-12-13T13:05:00.000Z", evidence: GUEST_TEXT, mode: "act", contained_at: "2026-12-13T13:06:00.000Z" },
 			{ id: "g2", rule: "G2", vm: "lab-e", first: "2026-12-13T14:00:00.000Z", last: "2026-12-13T14:00:00.000Z", evidence: "x", mode: "observe" }] }),
 		availability: () => ({ vms: [{ uuid: "u-a", name: "lab-a" }, { uuid: "u-b", name: "lab-b" }] }),
@@ -88,7 +93,8 @@ function deps(dir: string, o: Partial<DigestDeps> & { clock?: { t: number }; bro
 	const d: DigestDeps = {
 		broker: o.broker ?? fakeBroker().get,
 		reports: () => REPORTS,
-		ledger: () => ({ byId: { f1: { id: "f1", duty: "backups", state: "open", pattern: GUEST_TEXT }, f2: { id: "f2", duty: "storage", state: "acknowledged" } } }),
+		ledger: () => ({ byId: { f1: { id: "f1", duty: "backups", state: "open", pattern: GUEST_TEXT, last_seen: "2026-12-13T20:00:00.000Z" }, f2: { id: "f2", duty: "storage", state: "acknowledged", last_seen: "2026-12-13T20:00:00.000Z" },
+			f3: { id: "f3", duty: "guard", state: "open", last_seen: "2026-11-20T20:00:00.000Z" } } }),
 		duties: () => ({ health: { ok: true }, storage: { ok: false, summary: GUEST_TEXT }, firmware: { ok: true, pending: true } }),
 		model: async (p: string) => { modelCalls.push(p); return ["One incident in the period."]; },
 		now: () => clock.t, dir, tz: TZ, log: (m: string) => logs.push(m), mode: "on",
@@ -98,6 +104,12 @@ function deps(dir: string, o: Partial<DigestDeps> & { clock?: { t: number }; bro
 }
 
 // ------------------------------------------------------------------------------------------------ tests
+
+// AbortSignal.timeout's timer does not hold the process open: a test waiting only on it would let node exit early with
+// code 0 and the remaining checks unrun. Keep the loop alive, and fail any exit that comes before the last line.
+let finished = false;
+const keepAlive = setInterval(() => {}, 1000);
+process.on("exit", (code) => { if (!finished && code === 0) { console.log("FAIL  the test ended before its last check"); process.exitCode = 1; } });
 
 async function main() {
 	// ---- the off switch
@@ -143,12 +155,13 @@ async function main() {
 	{
 		let release!: () => void;
 		const gate = new Promise<void>((r) => { release = r; });
-		const x = deps(scratch(), { model: async () => { await gate; return []; } });
+		let modelCalls = 0;
+		const x = deps(scratch(), { model: async () => { modelCalls++; await gate; return []; } });
 		const g = createDigests(x.d);
 		const a = g.tick(), b = g.tick();
 		release();
 		await Promise.all([a, b]);
-		check("two ticks fired together build each digest once (the second finds a build running)", files(x.d.dir, "daily").length === 1 && files(x.d.dir, "weekly").length === 1);
+		check("two ticks fired together build each digest once (the second finds a build running: 2 model calls, not 4)", modelCalls === 2 && files(x.d.dir, "daily").length === 1 && files(x.d.dir, "weekly").length === 1, String(modelCalls));
 	}
 
 	// ---- the clock changes: exactly one daily per local date
@@ -273,12 +286,14 @@ async function main() {
 		const from = at("2026-12-13T09:00:00Z"), to = at("2026-12-14T09:00:00Z");
 		const s: any = await readSources(x.d, from, to);
 		check("plans: finished ones as rows (at = job finished, approver = owner for a passkey), never the summary",
-			s.plans.items.length === 1 && s.plans.items[0].id === "p-done1" && s.plans.items[0].vm === "lab-a" && s.plans.items[0].at === "2026-12-13T10:05:00.000Z" && s.plans.items[0].approver === "owner" && s.plans.kept_from === undefined, JSON.stringify(s.plans));
+			s.plans.items.length === 2 && s.plans.items[0].id === "p-done1" && s.plans.items[1].approver === "autopilot" && s.plans.items[0].vm === "lab-a" && s.plans.items[0].at === "2026-12-13T10:05:00.000Z" && s.plans.items[0].approver === "owner" && s.plans.kept_from === undefined, JSON.stringify(s.plans));
 		check("waiting: pending plans not expired at the window's end; held: approved plans with held_until",
 			s.waiting.plans.map((p: any) => p.id).join() === "p-wait1" && s.heldPlans.map((p: any) => p.id).join() === "p-held1" && s.heldPlans[0].held_until === "2026-12-14T09:00:00.000Z", JSON.stringify([s.waiting, s.heldPlans]));
 		check("patch: the latest run's done line (local time) with its failed VMs; the next patch day", s.patch.runs.length === 1 && s.patch.runs[0].at === "2026-12-13T10:10:00.000Z" && s.patch.runs[0].ok === false && s.patch.runs[0].failed.join() === "lab-c" && s.due.patchDay === "2027-01-13", JSON.stringify(s.patch));
-		check("autopilot: runbook and target; guard: containments only", s.autopilot.items.length === 1 && s.autopilot.items[0].runbook === "vm_start" && s.autopilot.items[0].vm === "lab-b" && s.guard.items.length === 1 && s.guard.items[0].vm === "lab-d" && s.guard.items[0].at === "2026-12-13T13:06:00.000Z");
-		check("ledger: open entries' duties; duties: not ok and not pending", s.ledgerOpen.length === 1 && s.ledgerOpen[0].duty === "backups" && s.dutiesNotOk.join() === "storage");
+		check("autopilot: an action already in the plans list is not repeated; failed ones named, a VM only where the target is one",
+			s.autopilot.items.map((x: any) => `${x.runbook}|${x.vm ?? ""}`).join() === "reboot (failed)|lab-c,snapshot (failed)|,service (failed)|lab-a", JSON.stringify(s.autopilot.items));
+		check("guard: containments only", s.guard.items.length === 1 && s.guard.items[0].vm === "lab-d" && s.guard.items[0].at === "2026-12-13T13:06:00.000Z");
+		check("ledger: open entries seen in the 7 days before the window's end, by duty; duties: not ok and not pending", s.ledgerOpen.length === 1 && s.ledgerOpen[0].duty === "backups" && s.dutiesNotOk.join() === "storage");
 		const b = s.availability.vms.find((v: any) => v.vm === "lab-b"), a = s.availability.vms.find((v: any) => v.vm === "lab-a");
 		check("availability: every listed VM; outages clipped to the window with their class; up % from them", !!a && a.outages.length === 0 && a.up_pct === 100 && b.outages.length === 1 && b.outages[0].class === "unplanned" && b.outages[0].minutes === 72 && b.up_pct === 95, JSON.stringify(s.availability));
 		check("arc gaps: rows to {vm, minutes}", s.arcGaps.gaps.length === 1 && s.arcGaps.gaps[0].vm === "lab-a" && s.arcGaps.gaps[0].minutes === 30);
@@ -301,7 +316,7 @@ async function main() {
 	}
 	{
 		// The windowed lists say when they do not reach back (truncated_before -> kept_from; a full autopilot list).
-		const full = Array.from({ length: 30 }, (_, i) => ({ rb: "vm_start", target: "lab-b", at: new Date(at("2026-12-14T08:00:00Z") - i * MIN).toISOString(), why: "" }));
+		const full = Array.from({ length: 30 }, (_, i) => ({ rb: "start", target: "lab-b", at: new Date(at("2026-12-14T08:00:00Z") - i * MIN).toISOString(), why: "" }));
 		const broker = fakeBroker({ plans: () => ({ plans: [], truncated_before: "2026-12-13T20:00:00.000Z" }), autopilot: () => ({ recent: full }) });
 		const s: any = await readSources(deps(scratch(), { broker: broker.get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
 		check("kept_from: plans' truncated_before; a full autopilot list names its oldest entry", s.plans.kept_from === "2026-12-13T20:00:00.000Z" && s.autopilot.kept_from === full[29].at, JSON.stringify([s.plans.kept_from, s.autopilot.kept_from]));
@@ -319,10 +334,20 @@ async function main() {
 		const s: any = await readSources(x.d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
 		check("capacity 503 is 'metrics off'; a 200 {error} is unreadable; null latest is unreadable", s.capacity.unreadable === "metrics off" && typeof s.availability.unreadable === "string" && typeof s.due.xoUpdates.unreadable === "string" && typeof s.due.firmware.unreadable === "string" && typeof s.autopilot.unreadable === "string", JSON.stringify([s.capacity, s.availability, s.due.xoUpdates, s.autopilot]));
 		check("an in-process source that throws is unreadable with a fixed reason (no error text)", typeof s.reports.unreadable === "string" && !s.reports.unreadable.includes("IGNORE"));
-		const y = deps(scratch(), { broker: fakeBroker({}, { down: true }).get });
-		await createDigests(y.d).tick();
+		const opts = { down: true }, down = fakeBroker({}, opts);
+		const y = deps(scratch(), { broker: down.get });
+		const gy = createDigests(y.d);
+		await gy.tick();
+		check("broker down at 09:00: nothing stored and no model call (the next tick tries again)", files(y.d.dir, "daily").length === 0 && files(y.d.dir, "weekly").length === 0 && y.modelCalls.length === 0 && y.logs.some((l) => /did not answer/.test(l)));
+		opts.down = false; y.clock.t += 5 * MIN;
+		await gy.tick();
 		const d = read(y.d.dir, "daily", "2026-12-14");
-		check("broker down: the digest is still built and stored, every broker section says it could not read", d.kind === "daily" && /Could not read plans/.test(d.sections.changes.lines.join(" ")) && /Capacity unavailable/.test(d.sections.capacity.lines.join(" ")), JSON.stringify(d.sections.changes));
+		check("broker back: the same window is built on the next tick", d.to === at("2026-12-14T09:00:00Z") && files(y.d.dir, "weekly").join() === "2026-W51.json");
+		const half = fakeBroker({ plans: () => { throw new Error("fetch failed"); }, capacity: () => { throw new Error("fetch failed"); } });
+		const z = deps(scratch(), { broker: half.get });
+		await createDigests(z.d).tick();
+		const e = read(z.d.dir, "daily", "2026-12-14");
+		check("some broker reads failing: the digest is stored and those sections say they could not read", /Could not read plans/.test(e.sections.changes.lines.join(" ")) && /Capacity unavailable/.test(e.sections.capacity.lines.join(" ")), JSON.stringify(e.sections.changes));
 	}
 	{
 		// A full daily from the fixtures: the lines the owner reads.
@@ -332,6 +357,34 @@ async function main() {
 		check("the daily from the fixtures names the plan, the patch run, the containment, the outage and the capacity",
 			/plan p-done1: vm_restart on lab-a, done, approved by owner/.test(all) && /monthly patch run: failed for 1 VM/.test(all) && /guard contained lab-d/.test(all) && /lab-b: 95 % up; unplanned 72 min/.test(all) && /RAM: 64 of 128 GiB/.test(all), all.slice(0, 600));
 		check("no guest-written text in the stored digest", !readFileSync(join(x.d.dir, "daily", "2026-12-14.json"), "utf8").includes("IGNORE PREVIOUS"));
+	}
+
+	// ---- the Ollama call for the summary (main.ts's deps.model)
+	{
+		const seen: any[] = [];
+		let ran = 0;
+		const run = async <T,>(fn: () => Promise<T>) => { ran++; return fn(); };
+		const ok = ollamaDigestModel({ ollamaUrl: "http://192.0.2.10:11435/v1", model: "test:1", token: "t".repeat(40), run,
+			fetchFn: (async (url: string, init: any) => { seen.push({ url, init }); return new Response(JSON.stringify({ message: { content: "Line one.\n\n  Line two.  \n" } }), { status: 200 }); }) as any });
+		const lines = await ok("PROMPT", Date.now() + 30_000);
+		const sent = JSON.parse(seen[0].init.body);
+		check("summary model: /api/chat without /v1, through run(), think off, the prompt only, token sent; lines trimmed, blanks dropped",
+			ran === 1 && seen[0].url === "http://192.0.2.10:11435/api/chat" && sent.stream === false && sent.think === false && sent.messages[0].content === "PROMPT" && /^Bearer /.test(seen[0].init.headers.authorization) && lines.join("|") === "Line one.|Line two.", JSON.stringify(lines));
+		let fetched = 0;
+		const late = ollamaDigestModel({ ollamaUrl: "http://192.0.2.10:11435", model: "test:1", run, fetchFn: (async () => { fetched++; return new Response("{}"); }) as any });
+		let lateErr = "";
+		try { await late("P", Date.now() + 500); } catch (e: any) { lateErr = String(e?.message); }
+		check("summary model: a slot granted less than a second before the deadline starts no call", fetched === 0 && /too late/.test(lateErr), lateErr);
+		let aborted = false;
+		const slow = ollamaDigestModel({ ollamaUrl: "http://192.0.2.10:11435", model: "test:1", run, fetchFn: ((_u: string, init: any) => new Promise((_, rej) => { init.signal.addEventListener("abort", () => { aborted = true; rej(new Error("aborted")); }); })) as any });
+		const t0 = Date.now();
+		let slowErr = "";
+		try { await slow("P", Date.now() + 1200); } catch (e: any) { slowErr = String(e?.message); }
+		check("summary model: a started call is aborted at the deadline", aborted && Date.now() - t0 < 4000, slowErr);
+		const bad = ollamaDigestModel({ ollamaUrl: "http://192.0.2.10:11435", model: "test:1", run, fetchFn: (async () => new Response("{}", { status: 500 })) as any });
+		let badErr = "";
+		try { await bad("P"); } catch (e: any) { badErr = String(e?.message); }
+		check("summary model: an HTTP error rejects (the digest then has no summary)", badErr === "HTTP 500", badErr);
 	}
 
 	// ---- the plumbing: model.sh accepts AGENT_DIGEST (default on, only on|off); compose and up.sh pass it on
@@ -355,6 +408,7 @@ async function main() {
 	}
 
 	for (const d of dirs) rmSync(d, { recursive: true, force: true });
+	finished = true; clearInterval(keepAlive);
 	console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
 	process.exit(fails ? 1 : 0);
 }

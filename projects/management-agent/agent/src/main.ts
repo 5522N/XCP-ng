@@ -51,7 +51,7 @@ import { printableLines, registerOwnSecret, scrubAll, scrubJson, scrubShapes } f
 import { createUi, startApprovedHarnessPlans } from "./ui.ts";
 import { speedView } from "./speed.ts";
 import { createConversationClassifier, createScheduler, runBackground, setSharedScheduler } from "./scheduler.ts";
-import { createDigests, digestLine, digestMode } from "./digest-wire.ts";
+import { createDigests, digestLine, digestMode, ollamaDigestModel } from "./digest-wire.ts";
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, askRefusal, autoArchiveCandidates, conversationList, incidentKeyOfName, lastActivity, lastCompaction, parseArchiveRequest, statusNames, type ArchiveMap } from "./archive.ts";
 import { loadState as loadIncidents, recoveryDue, saveState as saveIncidents, type State as IncidentsState } from "./incidents.ts";
@@ -469,30 +469,11 @@ const digests = createDigests({
 	reports: () => loadReports(REPORTS_STATE, () => undefined).reports,
 	ledger: async () => ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} },
 	duties: async () => (((await harness.snapshot(Feed as any, context)) as any) ?? { status: {} }).status ?? {},
-	model: digestModel,
+	// The summary's model call (digest-wire.ts ollamaDigestModel): background class, the LLM proxy's token, 60 s deadline.
+	model: ollamaDigestModel({ ollamaUrl: OLLAMA_URL, model: MODEL_ID, token: LLM_TOKEN, run: runBackground }),
 	now: () => Date.now(), dir: "/data/digests", log,
 	mode: DIGEST,
 });
-/**
- * The digest summary's model call: Ollama's native chat API (as the log sweep's judge), thinking off, in the scheduler's
- * BACKGROUND class, so an owner question or a triage run always goes first. The wiring stops waiting at `deadline` (60 s);
- * a call still queued for the slot by then is not started at all (it would only hold the slot for an answer nobody reads),
- * and a started one is aborted at the deadline. The answer's lines are returned as they are; checkSummary judges them.
- */
-async function digestModel(prompt: string, deadline = Date.now() + 60_000): Promise<string[]> {
-	const base = OLLAMA_URL.replace(/\/v1\/?$/, "");
-	return runBackground(async () => {
-		const left = deadline - Date.now();
-		if (left <= 1000) throw new Error("the model slot came too late");
-		const r = await fetch(`${base}/api/chat`, {
-			method: "POST", headers: { "content-type": "application/json", ...(LLM_TOKEN ? { authorization: `Bearer ${LLM_TOKEN}` } : {}) }, signal: AbortSignal.timeout(left),
-			body: JSON.stringify({ model: MODEL_ID, stream: false, think: false, options: { temperature: 0 }, messages: [{ role: "user", content: prompt }] }),
-		});
-		if (!r.ok) throw new Error(`HTTP ${r.status}`);
-		const j: any = await r.json();
-		return String(j?.message?.content ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
-	});
-}
 const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow() });
 
 // ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
