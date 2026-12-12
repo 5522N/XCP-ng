@@ -128,7 +128,7 @@ export function parseKr(text: string, now: number): KrVm[] {
 export function failedVmsFromPatchLog(text: string): string[] {
 	return failedTargetsFromPatchLog(text).map((t) => t.vm);
 }
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** The result line's form: the time stamp patch-monthly.sh writes, then " result " and the JSON (F37, 2026-12-02). It
  *  used to be `^=== .* result \{.*\}`, which also took any "=== …" line that merely CONTAINED " result {" further on
  *  (the "done." summary carries guest text). Shared with broker.ts patchResultAt(). */

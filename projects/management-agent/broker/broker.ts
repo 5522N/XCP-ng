@@ -24,7 +24,7 @@ import { createActivity } from "./activity.ts";
 import { createXoUpdates, FETCH_MAX_BYTES, xoUpdatesSelftest } from "./xoupdates.ts";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, timingSafeEqual } from "node:crypto";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -53,7 +53,7 @@ import { arcGapsView, AvailabilityQueryError, availabilityView, collectorVm, cre
 import { createPush, vmNamesForScrub } from "./push.ts";
 import { changesRow, createHardware, withinMs, type HwVm } from "./hardware.ts";
 import { createIlo } from "./ilo.ts";
-import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, patchTriggerDue, remediationProblem, type KrVm } from "./autopilot.ts";
+import { createAutopilot, failedVmsFromPatchLog, failedTargetsFromPatchLog, PATCH_RESULT_RE, patchTriggerDue, remediationProblem, UUID_RE, type KrVm } from "./autopilot.ts";
 import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
@@ -1038,10 +1038,87 @@ export function patchLogSummaries(text: string): string[] {
  *  (one the owner approved) whose job finished after it. Only the monthly script writes the result line, so without
  *  this the retry's success was never reported. A patch that finished before the result line (a later forced run that
  *  failed again) does not count, and with no result time (NaN) nothing counts: the VM stays "failed". */
-export function patchRetriedOk(plans: any[], failed: string[], since: number): string[] {
+export function patchRetriedOk(plans: any[], failed: string[], since: number, okRecords: PatchOkRecord[] = [], uuids: Record<string, string | undefined> = {}): string[] {
 	const ok = new Set(plans.filter((p: any) => p && (p.verb === "rb_patch" || p.verb === "patch_vm") && p.status === "done"
 		&& typeof p.resolved?.vm === "string" && Date.parse(p.job?.finished ?? "") > since).map((p: any) => p.resolved.vm as string));
+	// Patch-OK records (patch-ok.jsonl, 2026-12-12): a patch run by hand (not through a plan) that ended PATCH_OK after the
+	// result line counts too. Where the run knew the failed VM's uuid (failed_uuids, F37), the record must carry the same
+	// one, so a VM rebuilt under the old name does not clear the failure; without a uuid from the run, the name decides.
+	// `>` (not >=) with a NaN `since` is false, so a log without a result line still counts nothing.
+	for (const r of okRecords) {
+		if (!(Date.parse(r.at) > since)) continue;
+		const want = Object.hasOwn(uuids, r.vm) ? uuids[r.vm] : undefined;
+		if (want && r.uuid.toLowerCase() !== want.toLowerCase()) continue;
+		ok.add(r.vm);
+	}
 	return failed.filter((v) => ok.has(v));
+}
+/** One line of STATE_DIR/patch-ok.jsonl, written by patch-linux.sh / patch-windows.sh just before their final PATCH_OK
+ *  line, from the script's own validated values (never guest output): when, which VM (name and uuid), which script. */
+export type PatchOkRecord = { at: string; vm: string; uuid: string; kind: "linux" | "windows" };
+/** The patch-OK record file. Never written by the broker: only the patch scripts append to it. */
+const PATCH_OK_FILE = join(STATE_DIR, "patch-ok.jsonl");
+/** At most this many bytes from the END of patch-ok.jsonl are read (one line is about 120 bytes, so ~2000 patches). */
+export const PATCH_OK_MAX_BYTES = 256 * 1024;
+/** The valid records among `text`'s lines. A line counts only when it is a JSON object with an ISO time `at` that
+ *  parses, a VM name (1-128 characters, no control characters: existing VM names are not held to the new-VM rule, they
+ *  may hold capitals), a well-formed uuid and kind linux or windows; anything else is skipped (a torn or hand-edited
+ *  line must not stop the others counting). The uuid is kept lower-case. */
+export function parsePatchOkRecords(text: string): PatchOkRecord[] {
+	const out: PatchOkRecord[] = [];
+	for (const line of text.split("\n")) {
+		if (!line.trim()) continue;
+		let r: any;
+		try { r = JSON.parse(line); } catch { continue; }
+		if (!r || typeof r !== "object" || Array.isArray(r)) continue;
+		const { at, vm, uuid, kind } = r;
+		if (typeof at !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:?\d{2})$/.test(at) || Number.isNaN(Date.parse(at))) continue;
+		if (typeof vm !== "string" || !vm.length || vm.length > 128 || /[\u0000-\u001f\u007f]/.test(vm)) continue;
+		if (typeof uuid !== "string" || !UUID_RE.test(uuid)) continue;
+		if (kind !== "linux" && kind !== "windows") continue;
+		out.push({ at, vm, uuid: uuid.toLowerCase(), kind });
+	}
+	return out;
+}
+/** The records in `file`, reading at most its last `maxBytes` (a file that grew without bound costs no more than that);
+ *  when the read starts inside the file, the first, partial line is dropped. A missing or unreadable file gives no
+ *  records (the file only exists after the first patch since this was deployed), never an error. */
+export function readPatchOkRecords(file: string = PATCH_OK_FILE, maxBytes = PATCH_OK_MAX_BYTES): PatchOkRecord[] {
+	let fd: number | undefined;
+	try {
+		fd = openSync(file, "r");
+		const size = fstatSync(fd).size;
+		const start = Math.max(0, size - maxBytes);
+		const buf = Buffer.alloc(size - start);
+		let got = 0;
+		while (got < buf.length) { const n = readSync(fd, buf, got, buf.length - got, start + got); if (n <= 0) break; got += n; }
+		let text = buf.subarray(0, got).toString("utf8");
+		if (start > 0) text = text.slice(text.indexOf("\n") + 1); // indexOf -1 (no line break at all) drops everything
+		return parsePatchOkRecords(text);
+	} catch { return []; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* already closed */ } }
+}
+/** The VMs the latest monthly run left waiting on an Arch news review (its last "done." summary line, written by
+ *  patch-monthly.sh: the "waiting on Arch news review: a, b" field, "none" = none) that were patched OK since the run's
+ *  result line (a patch-OK record after patchResultAt; the run's own records come before it). The summary is the run's
+ *  own line (patchLogSummaries anchors it; the failure reasons, which hold guest text, come after this field). The log
+ *  holds no uuid for a news VM, so the match is by name. With no result line, or a later "done." line than the result
+ *  line (a run whose result line was not written), nothing is cleared. */
+export function newsCleared(text: string, okRecords: PatchOkRecord[]): string[] {
+	const done = patchLogSummaries(text).filter((l) => / done\. /.test(l)).at(-1);
+	const field = done?.match(/waiting on Arch news review: ([^;]*)/)?.[1]?.trim();
+	if (!done || !field || field === "none") return [];
+	const dm = done.match(/^=== (\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) /);
+	const doneAt = dm ? new Date(+dm[1], +dm[2] - 1, +dm[3], +dm[4], +dm[5], +dm[6]).getTime() : NaN;
+	const resultAt = patchResultAt(text);
+	const since = resultAt >= doneAt ? resultAt : NaN;
+	const news = field.split(",").map((s) => s.trim()).filter(Boolean);
+	return patchRetriedOk([], news, since, okRecords);
+}
+/** The uuid each failed VM had in the monthly run, by name (F37); a name listed twice with different uuids gets none. */
+export function runUuids(targets: { vm: string; uuid?: string }[]): Record<string, string | undefined> {
+	const uuids: Record<string, string | undefined> = {};
+	for (const t of targets) uuids[t.vm] = Object.hasOwn(uuids, t.vm) && uuids[t.vm] !== t.uuid ? undefined : t.uuid;
+	return uuids;
 }
 /** The plan records in the state directory (an unreadable file is skipped, as agentSnapshots() does). */
 function planRecords(): any[] {
@@ -1101,11 +1178,16 @@ async function patchStatus() {
 	// H05 (autopilot E085): the latest run's failed VMs (its result line) and those patched successfully since then, so a
 	// reader can report the retry's result (the summary text above still names them as failed: only the monthly script
 	// writes it).
-	const lastRunFailed = latest ? failedVmsFromPatchLog(latestText) : [];
-	const retriedOk = lastRunFailed.length ? patchRetriedOk(planRecords(), lastRunFailed, patchResultAt(latestText)) : [];
+	// Since 2026-12-12 also a patch run by hand that ended PATCH_OK (patch-ok.jsonl, uuid-matched where the run knew it),
+	// and news_cleared: the VMs the run left waiting on an Arch news review that were patched OK since.
+	const targets = latest ? failedTargetsFromPatchLog(latestText) : [];
+	const lastRunFailed = targets.map((t) => t.vm);
+	const okRecords = latest ? readPatchOkRecords() : [];
+	const retriedOk = lastRunFailed.length ? patchRetriedOk(planRecords(), lastRunFailed, patchResultAt(latestText), okRecords, runUuids(targets)) : [];
+	const cleared = latest ? newsCleared(latestText, okRecords) : [];
 	const launchd = await run("/bin/launchctl", ["list", "local.vmh000.patch-monthly"]);
 	const overdue = patchOverdue(last, now);
-	return { last_month_done: last, next_run_day: next.toISOString().slice(0, 10), overdue, last_run_failed: lastRunFailed, retried_ok: retriedOk,
+	return { last_month_done: last, next_run_day: next.toISOString().slice(0, 10), overdue, last_run_failed: lastRunFailed, retried_ok: retriedOk, news_cleared: cleared,
 		schedule: "launchd checks daily at 03:30; runs once a month, on or after the Wednesday after Patch Tuesday",
 		launch_agent_loaded: launchd.code === 0, latest_log: latest ? `logs/${latest}` : null, latest_log_summary: summaries.slice(-6),
 		patch_run_in_progress: patchLockHeld(PATCH_LOCK) };
@@ -1380,11 +1462,11 @@ function autopilotDeps() {
 			const text = readFileSync(join(PROJECT, "logs", latest), "utf8");
 			const targets = failedTargetsFromPatchLog(text);
 			const failed = targets.map((t) => t.vm);
-			const done = new Set(failed.length ? patchRetriedOk(planRecords(), failed, patchResultAt(text)) : []);
 			// F37: the uuid each failed VM had in the run, by name. A name listed twice with different uuids gets none
 			// (the retry then refuses it: it cannot tell which VM was meant).
-			const uuids: Record<string, string | undefined> = {};
-			for (const t of targets) uuids[t.vm] = t.vm in uuids && uuids[t.vm] !== t.uuid ? undefined : t.uuid;
+			const uuids = runUuids(targets);
+			// Patched OK since (a plan, or since 2026-12-12 a patch run by hand: patch-ok.jsonl, the same uuid): never retried.
+			const done = new Set(failed.length ? patchRetriedOk(planRecords(), failed, patchResultAt(text), readPatchOkRecords(), uuids) : []);
 			return { month: latest.slice(6, 13), vms: failed.filter((v) => !done.has(v)), uuids };
 		},
 		agentSnapshots: async () => {
@@ -1439,7 +1521,8 @@ function inventoryDeps(stateDir: string) {
 		},
 		remediation: () => { const f = join(PROJECT, "..", "management-agent", "remediation.json"); return existsSync(f) ? JSON.parse(readFileSync(f, "utf8")) : undefined; },
 		patchLog: latestPatchLog, plans: planRecords, patchLockHeld: () => patchLockHeld(PATCH_LOCK),
-		monthly: { failedVms: failedVmsFromPatchLog, resultAt: patchResultAt, retriedOk: patchRetriedOk },
+		monthly: { failedVms: failedVmsFromPatchLog, resultAt: patchResultAt, retriedOk: patchRetriedOk, failedUuids: (t: string) => runUuids(failedTargetsFromPatchLog(t)) },
+		okRecords: () => readPatchOkRecords(),
 		xoIp: SITE.xo, clean: cleanGuest, VerbError,
 	};
 }
@@ -2579,7 +2662,7 @@ async function selftest(): Promise<number> {
 		check("F16: the kernel field goes through guestText", rf({ power_state: "Running", startTime: 0, os_version: { name: "Rocky", uname: "6.1\u0007x" } }).includes('"kernel":"6.1\\\\x07x"'), rf({ power_state: "Running", startTime: 0, os_version: { name: "Rocky", uname: "6.1\u0007x" } }));
 	}
 	// The inventory's own checks (inventory-selftest.ts: parsers on captured text, watched units, monthly, schedule).
-	await inventorySelftest(check, { failedVms: failedVmsFromPatchLog, resultAt: patchResultAt, retriedOk: patchRetriedOk }, remediationProblem);
+	await inventorySelftest(check, { failedVms: failedVmsFromPatchLog, resultAt: patchResultAt, retriedOk: patchRetriedOk, failedUuids: (t: string) => runUuids(failedTargetsFromPatchLog(t)) }, remediationProblem);
 	// Phase 11: sandbox profiles (sbxprofiles-selftest.ts: the tracked profiles file, inheritance, install and check scripts).
 	sbxProfilesSelftest(check, join(PROJECT, "scripts"));
 	// ISO builds: the installer ISO catalogue (isocatalogue-selftest.ts).
@@ -3541,6 +3624,48 @@ async function selftest(): Promise<number> {
 			const got = patchRetriedOk(plans, ["lab-a", "lab-b", "lab-c", "lab-d"], since).join(",");
 			const none = patchRetriedOk(plans, ["lab-a"], patchResultAt("=== 2026-12-09 03:30:00 patch-monthly start\n")).join(",");
 			check("H05: a patch retry (or owner-approved patch) done after the run's result line is reported; an earlier, failed or other-verb plan is not", got === "lab-a,lab-d" && none === "" && since === new Date(2026, 11, 9, 5).getTime(), `got [${got}], no result line [${none}]`);
+		}
+		{
+			// 2026-12-12: patch-OK records (patch-ok.jsonl, appended by patch-linux.sh / patch-windows.sh before PATCH_OK).
+			const U1 = "11111111-1111-4111-8111-111111111111", U2 = "22222222-2222-4222-8222-222222222222";
+			const at = (d: number, h: number) => new Date(2026, 11, d, h).toISOString();
+			const line = (o: any) => JSON.stringify(o);
+			const good = { at: at(11, 9), vm: "LAB-W1", uuid: U1.toUpperCase(), kind: "windows" };
+			const text = [line(good), "not json", "[1,2]", "null", line({ ...good, kind: "mac" }), line({ ...good, uuid: "nope" }), line({ ...good, vm: "" }),
+				line({ ...good, vm: "a\nb" }), line({ ...good, vm: "x".repeat(129) }), line({ ...good, at: "yesterday" }), line({ vm: "lab-a", uuid: U1, kind: "linux" }),
+				line({ at: at(11, 10), vm: "lab-a", uuid: U2, kind: "linux" }), ""].join("\n");
+			const p = parsePatchOkRecords(text);
+			check("patch-ok: the reader keeps well-formed records only (bad JSON, arrays, null, unknown kind, bad uuid, empty/control/overlong name, bad or missing time skipped); upper-case names kept, uuids lower-cased",
+				p.length === 2 && p[0].vm === "LAB-W1" && p[0].uuid === U1 && p[0].kind === "windows" && p[1].vm === "lab-a", JSON.stringify(p));
+			// The file read: bounded to its last maxBytes, the cut first line dropped; missing file = no records.
+			const dir = mkdtempSync(join(tmpdir(), "vmh000-patchok-selftest-"));
+			try {
+				const f = join(dir, "patch-ok.jsonl");
+				const filler = Array.from({ length: 50 }, (_, i) => line({ at: at(1, 1), vm: `old-${i}`, uuid: U2, kind: "linux" })).join("\n");
+				writeFileSync(f, `${filler}\n${line(good)}\n`);
+				const all = readPatchOkRecords(f), tail = readPatchOkRecords(f, line(good).length + 30);
+				check("patch-ok: the file read is bounded to its last bytes (the cut first line dropped, never half-parsed); a missing file gives no records",
+					all.length === 51 && tail.length === 1 && tail[0].vm === "LAB-W1" && readPatchOkRecords(join(dir, "absent.jsonl")).length === 0 && readPatchOkRecords(dir).length === 0,
+					`${all.length} / ${tail.length}`);
+			} finally { rmSync(dir, { recursive: true, force: true }); }
+			// patchRetriedOk with records: after the result line only; the run's uuid must match where it had one.
+			const log = `=== 2026-12-09 03:30:00 patch-monthly start\n=== 2026-12-09 05:00:00 done. ok: none; waiting on Arch news review: lab-n, lab-m; manual: none; failed: lab-a: x; lab-b: y; lab-c: z\n=== 2026-12-09 05:00:01 result {"failed":["lab-a","lab-b","lab-c"],"failed_uuids":["${U1}","${U1}",""]}\n`;
+			const since = patchResultAt(log), uuids = runUuids(failedTargetsFromPatchLog(log));
+			const recs = [{ at: at(10, 9), vm: "lab-a", uuid: U1, kind: "linux" as const }, { at: at(10, 9), vm: "lab-b", uuid: U2, kind: "linux" as const },
+				{ at: at(10, 9), vm: "lab-c", uuid: U2, kind: "linux" as const }, { at: at(9, 4), vm: "lab-n", uuid: U2, kind: "linux" as const },
+				{ at: at(10, 9), vm: "lab-m", uuid: U2, kind: "linux" as const }];
+			const got = patchRetriedOk([], ["lab-a", "lab-b", "lab-c"], since, recs, uuids).join(",");
+			const old = patchRetriedOk([], ["lab-a"], since).join(",");
+			const nan = patchRetriedOk([], ["lab-a"], NaN, recs, uuids).join(",");
+			check("patch-ok: patchRetriedOk counts a record after the result line with the run's uuid (lab-a), or by name where the run had none (lab-c); another uuid (lab-b) is a rebuilt VM; the old 3-argument call and a NaN time count nothing",
+				got === "lab-a,lab-c" && old === "" && nan === "", `[${got}] [${old}] [${nan}]`);
+			const nc = newsCleared(log, recs).join(",");
+			const ncNone = newsCleared(log.replace("lab-n, lab-m", "none"), recs).join(",");
+			const ncOld = newsCleared("=== 2026-12-09 05:00:00 done. ok: none; failed: none; waiting on Arch news review: lab-m; manual: none\n=== 2026-12-09 05:00:00 result {\"failed\":[]}\n", recs).join(",");
+			const ncNoResult = newsCleared(log.split("\n").filter((l) => !/ result /.test(l)).join("\n"), recs).join(",");
+			const ncLaterDone = newsCleared(log + "=== 2026-12-11 05:00:00 done. ok: none; waiting on Arch news review: lab-m; manual: none; failed: none\n", recs).join(",");
+			check("patch-ok: news_cleared names the run's news VMs with a record after the result line (lab-m, not lab-n from before it); 'none', the older field order, no result line, and a later done line without its result line",
+				nc === "lab-m" && ncNone === "" && ncOld === "lab-m" && ncNoResult === "" && ncLaterDone === "", `[${nc}] [${ncNone}] [${ncOld}] [${ncNoResult}] [${ncLaterDone}]`);
 		}
 		{
 			// F20: only the run's own lines, anchored at the start, are summary lines; guest text in the middle of a line

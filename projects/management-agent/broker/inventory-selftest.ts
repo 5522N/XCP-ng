@@ -324,6 +324,22 @@ export async function inventorySelftest(check: Check, h: MonthlyHelpers, remedia
 			m("web-01").result === "ok" && m("db-01").result === "failed" && /dnf upgrade failed/.test(m("db-01").detail ?? "") && m("web-01b").result === "retried_ok" && m("build-arch-01").result === "news_wait"
 			&& m("win-app-01").result === "ok" && m("gw-01").result === "not_targeted" && m("web-01").month === "2026-12",
 			["web-01", "db-01", "web-01b", "build-arch-01", "win-app-01", "gw-01"].map((v) => `${v}=${m(v).result}`).join(" "));
+		// 2026-12-12: patch-OK records (a patch run by hand, patch-ok.jsonl). A news_wait VM with a record after the run's
+		// result line reads retried_ok; one before it (the run's own time) does not. A failed VM with a record counts only
+		// when the record's uuid matches the run's failed_uuids entry (a rebuilt VM under the old name does not).
+		const U1 = "11111111-1111-4111-8111-111111111111", U2 = "22222222-2222-4222-8222-222222222222";
+		const logU = log.replace('{"failed":["db-01","web-01b"]}', `{"failed":["db-01","web-01b"],"failed_uuids":["${U1}",""]}`);
+		const after = new Date(2026, 11, 11, 9).toISOString(), before = new Date(2026, 11, 10, 4).toISOString();
+		const rec = (vm: string, at: string, uuid = U2) => ({ at, vm, uuid, kind: "linux" });
+		const mr = (vm: string, recs: any[], text = log) => monthlyFor(vm, "patch-2026-12.log", text, [], h, undefined, recs).result;
+		check("inventory: a news_wait VM patched OK by hand after the run reads retried_ok; a record from before the result line, or for another VM, does not",
+			mr("build-arch-01", [rec("build-arch-01", after)]) === "retried_ok" && mr("build-arch-01", [rec("build-arch-01", before)]) === "news_wait"
+			&& mr("build-arch-01", [rec("web-01", after)]) === "news_wait" && mr("build-arch-01", []) === "news_wait",
+			[mr("build-arch-01", [rec("build-arch-01", after)]), mr("build-arch-01", [rec("build-arch-01", before)])].join(" "));
+		check("inventory: a failed VM patched OK by hand counts only with the run's uuid (where the run had one); name only where it had none",
+			mr("db-01", [rec("db-01", after, U1)], logU) === "retried_ok" && mr("db-01", [rec("db-01", after, U2)], logU) === "failed"
+			&& mr("web-01b", [rec("web-01b", after, U2)], logU) === "retried_ok" && mr("db-01", [rec("db-01", after, U2)]) === "retried_ok",
+			[mr("db-01", [rec("db-01", after, U1)], logU), mr("db-01", [rec("db-01", after, U2)], logU), mr("web-01b", [rec("web-01b", after, U2)], logU)].join(" "));
 		const dryOnly = monthlyFor("web-01", "patch-2026-12.log", log.split("=== 2026-12-09 03:31:00")[0], [], h);
 		check("inventory: a log with dry runs only gives no result (never not_targeted); no log gives nulls", dryOnly.result === null && dryOnly.month === "2026-12" && /dry runs only/.test(dryOnly.detail ?? "")
 			&& monthlyFor("web-01", null, "", [], h).month === null);

@@ -571,7 +571,14 @@ export function resolveWatched(units: { unit: string; restartable: boolean }[], 
 // The failed names come from the run's machine-readable result line (failedVmsFromPatchLog, injected), and a failed VM
 // patched since (patchRetriedOk, injected) is "retried_ok". A VM with no block was not a target ("not_targeted").
 // ---------------------------------------------------------------------------------------------------
-export type MonthlyHelpers = { failedVms: (text: string) => string[]; resultAt: (text: string) => number; retriedOk: (plans: any[], failed: string[], since: number) => string[] };
+// Since 2026-12-12 a VM patched OK by hand after the run (a patch-OK record, broker.ts readPatchOkRecords) also reads
+// "retried_ok": a failed VM (uuid-matched where the run knew its uuid: failedUuids) and a VM the run left waiting on an
+// Arch news review (by name: the log holds no uuid for it), the same rule as /v1/patch-status's news_cleared.
+export type PatchOkRec = { at: string; vm: string; uuid: string };
+export type MonthlyHelpers = { failedVms: (text: string) => string[]; resultAt: (text: string) => number;
+	retriedOk: (plans: any[], failed: string[], since: number, okRecords?: PatchOkRec[], uuids?: Record<string, string | undefined>) => string[];
+	/** The uuid each failed VM had in the run, by name (optional: without it records match by name). */
+	failedUuids?: (text: string) => Record<string, string | undefined> };
 /** The text of the last real run in a monthly log (from its "patch-monthly start" line to the next start), preferring
  *  the last one that reached its target list; null when the log holds no real run (dry runs only: "dry-run=1"). A dry
  *  run's section ends at the next start line, so it never mixes into a real run. */
@@ -583,7 +590,7 @@ export function lastRunOf(text: string): string | null {
 	if (!runs.length) return null;
 	return runs.filter((r) => /^targets: /m.test(r)).at(-1) ?? runs.at(-1)!;
 }
-export function monthlyFor(vm: string, logName: string | null, text: string, plans: any[], h: MonthlyHelpers, clean: Clean = plainClean): Monthly {
+export function monthlyFor(vm: string, logName: string | null, text: string, plans: any[], h: MonthlyHelpers, clean: Clean = plainClean, okRecords: PatchOkRec[] = []): Monthly {
 	const mm = logName?.match(/^patch-(\d{4}-\d{2})\.log$/);
 	if (!mm) return { month: null, result: null, detail: null };
 	const run = lastRunOf(text);
@@ -598,12 +605,16 @@ export function monthlyFor(vm: string, logName: string | null, text: string, pla
 	}
 	const failed = h.failedVms(run);
 	if (failed.includes(vm)) {
-		const ok = h.retriedOk(plans, [vm], h.resultAt(run)).includes(vm);
+		const ok = h.retriedOk(plans, [vm], h.resultAt(run), okRecords, h.failedUuids?.(run) ?? {}).includes(vm);
 		return { month: mm[1], result: ok ? "retried_ok" : "failed", detail: lastLine ? clean(lastLine, 200) : null };
 	}
 	if (!seen) return { month: mm[1], result: /^targets: /m.test(run) ? "not_targeted" : null, detail: /^targets: /m.test(run) ? null : "the latest run did not reach its target list" };
 	if (lastLine?.startsWith(`PATCH_OK ${vm} `) || lastLine === `PATCH_OK ${vm}`) return { month: mm[1], result: "ok", detail: clean(lastLine, 200) };
-	if (lastLine && /--news-read/.test(lastLine)) return { month: mm[1], result: "news_wait", detail: clean(lastLine, 200) };
+	if (lastLine && /--news-read/.test(lastLine)) {
+		// Patched OK since the run's result line (a patch-OK record; plans are not counted here, as before): retried_ok.
+		const ok = h.retriedOk([], [vm], h.resultAt(run), okRecords).includes(vm);
+		return { month: mm[1], result: ok ? "retried_ok" : "news_wait", detail: clean(lastLine, 200) };
+	}
 	if (lastLine?.startsWith(`PATCH_FAILED ${vm}`)) return { month: mm[1], result: "failed", detail: clean(lastLine, 200) };
 	return { month: mm[1], result: null, detail: lastLine ? clean(`no result yet: ${lastLine}`, 200) : "no result yet" };
 }
@@ -756,6 +767,8 @@ export type InventoryDeps = {
 	patchLog: () => { name: string; text: string } | null;
 	/** The plan records (for retried_ok). */
 	plans: () => any[];
+	/** The patch-OK records (patch-ok.jsonl; for retried_ok). Optional: without it only plans count. */
+	okRecords?: () => PatchOkRec[];
 	patchLockHeld: () => boolean;
 	monthly: MonthlyHelpers;
 	xoIp: string;
@@ -910,8 +923,10 @@ export function createInventory(d: InventoryDeps) {
 		const pl = d.patchLog();
 		let plans: any[] = [];
 		try { plans = pl ? d.plans() : []; } catch { plans = []; }
+		let okRecords: PatchOkRec[] = [];
+		try { okRecords = pl && d.okRecords ? d.okRecords() : []; } catch { okRecords = []; } // read once per answer, not per VM
 		const t = now();
-		const mon = (name: string) => (pl ? monthlyFor(name, pl.name, pl.text, plans, d.monthly, d.clean) : { month: null, result: null, detail: null });
+		const mon = (name: string) => (pl ? monthlyFor(name, pl.name, pl.text, plans, d.monthly, d.clean, okRecords) : { month: null, result: null, detail: null });
 		// XO's VMs, plus stored VMs kept after they left XO's list (fix 7: shown as skipped until the next full run).
 		const names = list ? [...list.map((v) => v.name), ...Object.keys(store.vms).filter((n) => !list!.some((v) => v.name === n) && own(store.vms, n)?.entry.skipped_why === NOT_IN_XO_WHY)]
 			: Object.keys(store.vms).sort();
