@@ -50,7 +50,8 @@ import { brokerGet, brokerPost, openWindowFor } from "./skills.ts";
 import { printableLines, registerOwnSecret, scrubAll, scrubJson, scrubShapes } from "./scrub.ts";
 import { createUi, startApprovedHarnessPlans } from "./ui.ts";
 import { speedView } from "./speed.ts";
-import { createConversationClassifier, createScheduler, setSharedScheduler } from "./scheduler.ts";
+import { createConversationClassifier, createScheduler, runBackground, setSharedScheduler } from "./scheduler.ts";
+import { createDigests, digestLine, digestMode } from "./digest-wire.ts";
 import { LiveDoc, ProviderDoc } from "@earendil-works/pi-durable";
 import { ARCHIVE_PROTECTED, AUTO_ARCHIVE_DAYS, applyArchive, askRefusal, autoArchiveCandidates, conversationList, incidentKeyOfName, lastActivity, lastCompaction, parseArchiveRequest, statusNames, type ArchiveMap } from "./archive.ts";
 import { loadState as loadIncidents, recoveryDue, saveState as saveIncidents, type State as IncidentsState } from "./incidents.ts";
@@ -454,6 +455,43 @@ function reportsNow(): import("./reports-view.ts").ReportsSnapshot {
 	let state;
 	try { state = loadReports(REPORTS_STATE, () => undefined); } catch { state = emptyReports(); }
 	return { mode: REPORTS, state };
+}
+// Daily and weekly digest (roadmap 2.4 + 2.8, digest-wire.ts): AGENT_DIGEST=on|off in model.conf (DIGEST here), default on.
+// Built at 09:00 local (the weekly on Mondays) by the minute timer started after the server below; stored in the agent's
+// volume; never pushed. Its sources: the broker's routes (15 s each, like the triage context reads), and in-process the
+// reports state file, the alert ledger and the duties' status from the Watch feed (spec ruling 6: no broker round trip).
+// Task 5 builds the console, MCP and CLI surfaces on `digests`.
+const DIGEST = digestMode(process.env.DIGEST, log);
+const digests = createDigests({
+	broker: (path) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN, timeoutMs: 15_000 }, path),
+	// The reports state file read fresh (reportsNow's reader), but a read error is passed on, so the digest says the reports
+	// could not be read instead of claiming a quiet day from an empty state.
+	reports: () => loadReports(REPORTS_STATE, () => undefined).reports,
+	ledger: async () => ((await harness.snapshot(Ledger as any, context)) as any) ?? { byId: {} },
+	duties: async () => (((await harness.snapshot(Feed as any, context)) as any) ?? { status: {} }).status ?? {},
+	model: digestModel,
+	now: () => Date.now(), dir: "/data/digests", log,
+	mode: DIGEST,
+});
+/**
+ * The digest summary's model call: Ollama's native chat API (as the log sweep's judge), thinking off, in the scheduler's
+ * BACKGROUND class, so an owner question or a triage run always goes first. The wiring stops waiting at `deadline` (60 s);
+ * a call still queued for the slot by then is not started at all (it would only hold the slot for an answer nobody reads),
+ * and a started one is aborted at the deadline. The answer's lines are returned as they are; checkSummary judges them.
+ */
+async function digestModel(prompt: string, deadline = Date.now() + 60_000): Promise<string[]> {
+	const base = OLLAMA_URL.replace(/\/v1\/?$/, "");
+	return runBackground(async () => {
+		const left = deadline - Date.now();
+		if (left <= 1000) throw new Error("the model slot came too late");
+		const r = await fetch(`${base}/api/chat`, {
+			method: "POST", headers: { "content-type": "application/json", ...(LLM_TOKEN ? { authorization: `Bearer ${LLM_TOKEN}` } : {}) }, signal: AbortSignal.timeout(left),
+			body: JSON.stringify({ model: MODEL_ID, stream: false, think: false, options: { temperature: 0 }, messages: [{ role: "user", content: prompt }] }),
+		});
+		if (!r.ok) throw new Error(`HTTP ${r.status}`);
+		const j: any = await r.json();
+		return String(j?.message?.content ?? "").split("\n").map((l) => l.trim()).filter(Boolean);
+	});
 }
 const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow() });
 
@@ -1191,6 +1229,11 @@ createServer(guarded(async (req, res) => {
 		if (url?.pathname !== "/healthz") log(`${req.method} ${url ? url.pathname : "(unparsable request target)"} ${shown} ${Date.now() - t0}ms`);
 	}
 })).listen(PORT, "0.0.0.0", () => log(`vmh000 agent (phase ${AGENT_PHASE}: changes need the owner's passkey approval, sandbox work within quota runs by policy; TTL ${APPROVAL_TTL_S} s) on :${PORT}; model ${MODEL_ID} via ${OLLAMA_URL}; broker ${BROKER_URL}; store ${DB}`));
+
+// The digest timer (digest-wire.ts), after the duties: every minute it builds the latest due daily or weekly digest that has
+// no file yet (a missed one after downtime included). The first tick waits a minute so the broker and the store have settled.
+log(digestLine(DIGEST));
+if (DIGEST === "on") setTimeout(() => { const go = () => { digests.tick().catch((e: any) => log(`digest: tick failed: ${String(e?.message ?? e).slice(0, 120)}`)); }; go(); setInterval(go, 60_000); }, 60_000);
 
 // The archive sweep: first 2 minutes after start (the store is settled by then), then hourly.
 setTimeout(() => { archiveSweep(); setInterval(archiveSweep, 60 * 60_000); }, 2 * 60_000);
