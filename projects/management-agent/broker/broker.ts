@@ -1329,7 +1329,10 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 		if (!hardware) return null;
 		const s: any = hardware.status(), o = hardware.openEpisodes();
 		// Roadmap 2.1: host_reachable passed through untouched (true, false or null: the host_maintenance gates refuse unless true).
-		return { running: !!s.running, enabled: !!s.enabled, last_complete_tick: s.last_complete_tick ?? null, findings: Array.isArray(s.findings) ? s.findings : [], a1_open: o.a1_open, a2_open: o.a2_open,
+		// Final review I1: findings kept in status() only because the reports gate held their push (held_by_reports, up to
+		// 15 min after they cleared) are not current readings, so the plan gates ("the latest readings show no alert") skip
+		// them and judge exactly as before the hold existed; a held finding that still stands is shown current and counts.
+		return { running: !!s.running, enabled: !!s.enabled, last_complete_tick: s.last_complete_tick ?? null, findings: Array.isArray(s.findings) ? s.findings.filter((f: any) => !f?.held_by_reports) : [], a1_open: o.a1_open, a2_open: o.a2_open,
 			host_reachable: hardware.hostReachable().reachable };
 	},
 	backups: async () => (await backups()) as any,

@@ -188,6 +188,11 @@ Before the owner sets `AGENT_REPORTS=on` in `model.conf` and runs `up.sh`:
    held by the gate stays in the hardware status for 15 minutes, so its report sees the finding standing, pushes at
    5 minutes and closes only after about 18 to 20 minutes (the duty reads it as clear only once the 15 minutes have passed
    and two polls in a row miss it; the 10 clear minutes from its last alert have run out by then). Critical findings and the A1/A1b/A2 actions push from the broker at once, as today.
+   A recurring ordinary hardware fault that has closed by itself often enough, with no guest down, becomes a **known
+   pattern** (ambition 1): its report then never pushes, so with the gate on that fault reaches the phone no more (read in
+   `reports-insight.ts episodeMemory` and the wiring's hold rule; not run). The plan gates (host reboot for firmware) skip
+   findings shown only because the gate held them (`held_by_reports`), so they judge as before; the console host tab and
+   the triage context show such a finding as an alert until its 15 minutes are up.
 4. **Maintenance windows (M7)**: a one-shot alert (a log-sweep "act" finding, a failed autopilot run) inside a lock or plan
    window goes into a maintenance report, which never pushes; if its duty reads ok at the window's recovery check
    (10 minutes after it ends) the report closes with no push and no triage. Today such an alert pushes and is triaged.
