@@ -357,6 +357,26 @@ async function main() {
 		check("the daily from the fixtures names the plan, the patch run, the containment, the outage and the capacity",
 			/plan p-done1: vm_restart on lab-a, done, approved by owner/.test(all) && /monthly patch run: failed for 1 VM/.test(all) && /guard contained lab-d/.test(all) && /lab-b: 95 % up; unplanned 72 min/.test(all) && /RAM: 64 of 128 GiB/.test(all), all.slice(0, 600));
 		check("no guest-written text in the stored digest", !readFileSync(join(x.d.dir, "daily", "2026-12-14.json"), "utf8").includes("IGNORE PREVIOUS"));
+		// Task 5 fix round 1 (review Important 1): the broker's capacity NUMBERS are stored with the digest (capacity_raw), so the
+		// console draws a past digest's tables from what was true then, never from today's SR usage. Copied field by field.
+		const c = d.capacity_raw;
+		check("stored digest: capacity_raw holds the broker's figures (temperatures, RAM, vCPU, storage rows with forecast, watts)",
+			c && c.temperature?.ctrl?.mean === 63 && c.temperature?.cpu1?.note === "no earlier data" && c.ram?.total_gib === 128 && c.vcpu?.cpu_p95 === 30
+			&& c.storage?.[0]?.used_gib === 400 && c.storage?.[0]?.used_pct === 40 && c.storage?.[0]?.forecast?.note === "not enough history" && c.watts?.why === "no meter: iLO reports 0 W"
+			&& c.from === at("2026-12-13T09:00:00Z") && c.to === at("2026-12-14T09:00:00Z"), JSON.stringify(c));
+		check("stored digest: capacity_raw drops the broker's notes (only named fields are copied); the version stays 1", c && !("notes" in c) && d.version === 1, JSON.stringify(c));
+		const wk = read(x.d.dir, "weekly", "2026-W51");
+		check("stored weekly: capacity_raw too", wk.capacity_raw?.storage?.length === 1, JSON.stringify(wk.capacity_raw));
+		// Task 6a's extra capacity fields (unusual, runway) ride along as plain data (numbers and cut strings, no control characters).
+		const ex = deps(scratch(), { broker: fakeBroker({ capacity: () => ({ version: 1, from: 0, to: 0, temperature: {}, ram: { why: "XO unreadable" }, vcpu: { host_threads: null, vm_vcpus: null, ratio: null, cpu_p95: null, why: "XO unreadable" }, storage: [], watts: { meter: null },
+			unusual: [{ series: "hw.inlet", z: 4.2, since: "2026-12-13T20:00:00.000Z", label: "Inlet\u001b[2J" }], runway: { storage: [{ name: "Local storage", full_by: "2027-06-01", days: 170 }], ram_vms: 3 }, other: "dropped" }) }).get });
+		await createDigests(ex.d).tick();
+		const xc = read(ex.d.dir, "daily", "2026-12-14").capacity_raw;
+		check("stored digest: unusual and runway are kept as plain data; unknown fields and control characters are not",
+			xc?.unusual?.[0]?.z === 4.2 && xc?.unusual?.[0]?.label === "Inlet [2J" && xc?.runway?.ram_vms === 3 && xc?.runway?.storage?.[0]?.days === 170 && !("other" in (xc ?? {})) && xc?.ram?.why === "XO unreadable", JSON.stringify(xc));
+		const un = deps(scratch(), { broker: fakeBroker({ capacity: () => { throw Object.assign(new Error("broker: metrics off"), { status: 503 }); } }).get });
+		await createDigests(un.d).tick();
+		check("stored digest: no capacity_raw when capacity could not be read (the tab then says the figures were not stored)", !("capacity_raw" in read(un.d.dir, "daily", "2026-12-14")));
 	}
 
 	// ---- the Ollama call for the summary (main.ts's deps.model)

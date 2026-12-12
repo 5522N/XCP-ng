@@ -551,7 +551,6 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .dg-bar .dg-pick { width: auto; max-width: 100%; }
 .dg-view { display: grid; gap: var(--sp-3); min-width: 0; }
 .dg-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); gap: 0 var(--sp-4); }
-.dg-tile .value { font-size: 22px; }
 .dg-sec { display: grid; gap: var(--sp-2); min-width: 0; }
 .dg-lines { margin: 0; padding-left: 1.2em; display: grid; gap: 2px; font-size: var(--body-sm-size); color: var(--ink-2); max-width: 68ch; overflow-wrap: anywhere; }
 .dg-cap { display: grid; gap: var(--sp-2); min-width: 0; }

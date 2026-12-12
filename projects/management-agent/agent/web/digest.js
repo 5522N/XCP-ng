@@ -5,12 +5,19 @@
 // of headline stat tiles (a count the agent could not read is "unknown", never 0), the spoken line, the model's summary
 // (stored digests only; each line was fact-checked by the agent), then one `| SECTION` block per section in the agent's
 // order. The capacity block adds a small table of the window's temperatures with sparklines (/api/view/metrics) and the
-// storage forecast as a table, both read for the digest's own window (/api/view/capacity, the broker's /v1/capacity).
+// storage forecast as a table:
+//   - a STORED digest draws them from the figures stored with it at build time (`capacity`, digest-wire.ts capacity_raw):
+//     the broker's /v1/capacity takes an SR's size and use from XO's current list, so a live read would show today's storage
+//     under an old digest's label (Task 5 review, Important 1). One stored without them says so;
+//   - the LIVE view reads /api/view/capacity for its window (it ends now, so live is right there).
+// The sparklines always come from /api/view/metrics: those are historical series, true for any window.
 //
-// Data: /api/view/digest?kind=since|daily|weekly[&id=][&since=ISO] and /api/view/digests?kind= (agent src/ui.ts,
-// src/digest-view.ts). Opening the live view records the owner's look in the agent. The tab repaints every minute (app.js),
-// so the live view keeps the start it opened with (`since=` on every repaint) until the tab is left and opened again
-// (digestOpened); otherwise each repaint would record a look and shrink the window to a minute.
+// Refresh (app.js repaints the shown tab every minute):
+//   - a stored digest never changes, so once drawn it is not fetched again until the owner picks another one or reopens the tab;
+//   - the live view is rebuilt off-screen (capacity tables, sparklines and the latest rows included) and swapped in once, so
+//     the content never jumps through a "reading…" placeholder. It keeps the start it opened with (`since=` on every repaint)
+//     until the tab is left and opened again (digestOpened); otherwise each repaint would record a look and shrink the window;
+//   - while the page is hidden the live view is not fetched at all: opening it records the owner's look in the agent.
 //
 // Safety: every value from the agent is set as TEXT (h()'s `text`, i.e. textContent), never as HTML: section lines carry VM
 // and job names from the broker. Generic over the sections the agent sends, so sections added later (Task 6b) render too;
@@ -19,42 +26,52 @@
 import { $, h, view } from "./core.js";
 import { sparkline } from "./metrics.js";
 
-/** kind: the view on show; id: a stored digest (null = the latest); anchor: the live view's start (ISO) for this opening. */
-const dstate = { kind: "since", id: null, anchor: null, token: 0 };
-/** app.js calls this when the tab is opened from another tab: the next live view starts from the last look again. */
-export function digestOpened() { dstate.anchor = null; }
+/** kind: the view on show; id: a stored digest (null = the latest); anchor: the live view's start (ISO) for this opening;
+ *  drawn: the stored digest now on show ("daily:<id>"), so a repaint leaves it alone; token: the newest render. */
+const dstate = { kind: "since", id: null, anchor: null, drawn: null, token: 0 };
+/** app.js calls this when the tab is opened from another tab: the live view starts from the last look again, and a stored
+ *  digest is read again (a newer one may have been built meanwhile). */
+export function digestOpened() { dstate.anchor = null; dstate.drawn = null; }
 
 const KINDS = [["since", "since you looked"], ["daily", "daily"], ["weekly", "weekly"]];
 const TILES = [["incidents_opened", "incidents opened"], ["incidents_closed", "incidents closed"], ["serious", "serious"], ["approvals_waiting", "approvals waiting"], ["due_soon", "due soon"]];
-const SENSORS = [["inlet", "Inlet", "hw.inlet"], ["cpu1", "CPU 1", "hw.cpu1"], ["cpu2", "CPU 2", "hw.cpu2"], ["ctrl", "Controller", "hw.ctrl"]];
+// The series each temperature row is computed from by /v1/capacity (broker metrics-wire.ts TEMP): the controller row is the
+// iLO's slot sensor (hw.ctrl.slot, the one the trend rule watches), not the ssacli reading hw.ctrl.
+const SENSORS = [["inlet", "Inlet", "hw.inlet"], ["cpu1", "CPU 1", "hw.cpu1"], ["cpu2", "CPU 2", "hw.cpu2"], ["ctrl", "Controller", "hw.ctrl.slot"]];
 const isNum = (x) => typeof x === "number" && Number.isFinite(x);
 const fig = (x, unit = "") => (isNum(x) ? `${x.toLocaleString("en-GB", { maximumFractionDigits: 1 })}${unit}` : "unknown");
 const GIB = 1024 ** 3;
+const hidden = () => document.visibilityState === "hidden";
 
 /** One headline tile. "approvals waiting" above 0 takes the lime top rule (the one thing that needs the owner). */
 function tile(label, value, accent) {
 	return h("div", { class: `stat mini-stat dg-tile${accent ? " accent-rule" : ""}` }, h("div", { class: "label muted", text: label }), h("div", { class: "value num", text: isNum(value) ? String(value) : "unknown" }));
 }
-/** A `| SECTION` block: the label, its lines (a marker such as "new" as a small tag), its note. */
-function section(sec) {
+/** A `| SECTION` block: the label, its lines (a marker such as "new" as a small tag), its note, and for capacity `extra`. */
+function section(sec, extra) {
 	const lines = Array.isArray(sec?.lines) ? sec.lines : [];
 	return h("div", { class: "dg-sec", "data-key": String(sec?.key ?? "") },
 		h("div", { class: "section-label", text: String(sec?.label ?? sec?.key ?? "section").toLowerCase() }),
 		lines.length ? h("ul", { class: "dg-lines" }, lines.map((l) => h("li", {}, l?.mark ? h("span", { class: "tag muted dg-mark", text: String(l.mark) }) : null, l?.mark ? " " : null, h("span", { text: typeof l === "string" ? l : String(l?.text ?? "") }))))
 			: h("div", { class: "hint", text: "nothing in this period" }),
 		sec?.note ? h("div", { class: "hint dg-note", text: String(sec.note) }) : null,
-		sec?.key === "capacity" ? h("div", { class: "dg-cap", id: "dg-cap" }, h("span", { class: "hint", text: "reading capacity for this window…" })) : null);
+		sec?.key === "capacity" ? extra : null);
 }
 
-/** The capacity tables for the digest's window: temperatures with sparklines, then the storage forecast. */
-async function fillCapacity(d, token) {
-	const slot = $("#dg-cap");
-	if (!slot || !d?.window?.from || !d?.window?.to) { slot?.replaceChildren(); return; }
-	const q = `?from=${encodeURIComponent(d.window.from)}&to=${encodeURIComponent(d.window.to)}`;
+/** The capacity tables for a digest, built off-screen: its stored figures (daily, weekly) or a live read (the live view),
+ *  then the sparklines for the same window from the metrics store. Returns the finished block. */
+async function capacityBlock(d) {
+	const slot = h("div", { class: "dg-cap", id: "dg-cap" });
 	let cap = null, why = "";
-	try { cap = await view("capacity", q); } catch (e) { why = e?.message ?? "no answer"; }
-	if (token !== dstate.token || !document.contains(slot)) return;
-	if (!cap || typeof cap !== "object" || cap.error || !cap.temperature) { slot.replaceChildren(h("div", { class: "hint", text: `capacity tables unavailable: ${String(cap?.error ?? why ?? "no answer").slice(0, 120)}` })); return; }
+	if (d.kind === "since") {
+		if (d?.window?.from && d?.window?.to) {
+			try { cap = await view("capacity", `?from=${encodeURIComponent(d.window.from)}&to=${encodeURIComponent(d.window.to)}`); } catch (e) { why = e?.message ?? "no answer"; }
+		}
+		if (!cap || typeof cap !== "object" || cap.error || !cap.temperature) { slot.append(h("div", { class: "hint", text: `capacity tables unavailable: ${String(cap?.error ?? (why || "no answer")).slice(0, 120)}` })); return slot; }
+	} else {
+		cap = d.capacity;
+		if (!cap || typeof cap !== "object" || !cap.temperature) { slot.append(h("div", { class: "hint", text: "capacity figures not stored with this digest (built before they were kept, or capacity could not be read then); the lines above are what it recorded" })); return slot; }
+	}
 	const temp = cap.temperature ?? {};
 	const tempTable = h("table", { class: "table compact-table dg-temps", id: "dg-temps" },
 		h("thead", {}, h("tr", {}, ["sensor", "min", "mean", "max", "change", "trend"].map((t) => h("th", { class: ["min", "mean", "max", "change"].includes(t) ? "n" : null, text: t })))),
@@ -70,19 +87,22 @@ async function fillCapacity(d, token) {
 				h("td", { class: "n", text: fig(s?.allocated_gib, " GiB") }), h("td", { class: "n", text: isNum(f.growth_per_day) ? `${fig(f.growth_per_day / GIB)} GiB` : "unknown" }),
 				h("td", { class: "n", text: isNum(f.days_to_full) ? `${fig(f.days_to_full)} days` : String(f.note || "no forecast").slice(0, 40) })); })))
 		: h("div", { class: "hint", text: "no storage repositories reported" });
-	slot.replaceChildren(h("div", { class: "label muted", text: "temperatures in this window" }), tempTable, h("div", { class: "label muted", text: "storage forecast" }), storage);
-	// Sparklines: one metrics request for the four sensors over the same window; fail-quiet (the table already says it all).
+	slot.append(h("div", { class: "label muted", text: d.kind === "since" ? "temperatures in this window" : "temperatures in this window (as stored)" }), tempTable,
+		h("div", { class: "label muted", text: d.kind === "since" ? "storage forecast" : "storage forecast (as stored)" }), storage);
+	// Sparklines: one metrics request for the four sensors over the digest's window; fail-quiet (the table stands on its own).
 	try {
 		const from = Date.parse(d.window.from), to = Date.parse(d.window.to);
 		const m = await view("metrics", `?series=${encodeURIComponent(SENSORS.map((x) => x[2]).join(","))}&from=${encodeURIComponent(d.window.from)}&to=${encodeURIComponent(d.window.to)}&points=96`);
-		if (token !== dstate.token || !m || m.error || !Array.isArray(m.series)) return;
-		const by = new Map(m.series.map((s) => [s.name, s]));
-		for (const td of slot.querySelectorAll(".dg-spark[data-series]")) td.replaceChildren(sparkline(by.get(td.dataset.series)?.points ?? [], { from, to, label: `${td.dataset.series} in this window` }));
-	} catch { /* no sparklines: the table stands on its own */ }
+		if (m && !m.error && Array.isArray(m.series)) {
+			const by = new Map(m.series.map((s) => [s.name, s]));
+			for (const td of slot.querySelectorAll(".dg-spark[data-series]")) td.replaceChildren(sparkline(by.get(td.dataset.series)?.points ?? [], { from, to, label: `${td.dataset.series} in this window` }));
+		}
+	} catch { /* no sparklines */ }
+	return slot;
 }
 
-/** One digest: label, window, note, spoken line, tiles, summary, sections. */
-function digestBlock(d) {
+/** One digest: label, window, note, spoken line, tiles, summary, sections (the capacity block passed in, already built). */
+function digestBlock(d, cap) {
 	const s = d?.summary;
 	const w = d?.window ?? {};
 	return h("div", { class: "dg-view", id: "dg-view", "data-kind": String(d?.kind ?? "") },
@@ -95,13 +115,12 @@ function digestBlock(d) {
 		s && Array.isArray(s.lines) ? h("div", { class: "dg-sec", id: "dg-summary" }, h("div", { class: "section-label", text: "summary · model, checked against the facts" }),
 			s.lines.length ? h("ul", { class: "dg-lines" }, s.lines.map((l) => h("li", { text: String(l) }))) : h("div", { class: "hint", text: "no line passed the check" }),
 			s.dropped?.count ? h("div", { class: "hint", id: "dg-dropped", text: `${s.dropped.count} summary line${s.dropped.count === 1 ? "" : "s"} dropped${Array.isArray(s.dropped.reasons) && s.dropped.reasons.length ? `: ${s.dropped.reasons.join("; ")}` : ""}` }) : null) : null,
-		(Array.isArray(d?.sections) ? d.sections : []).map(section));
+		(Array.isArray(d?.sections) ? d.sections : []).map((sec) => section(sec, cap)));
 }
 
 /** Below the live view: the latest daily and weekly digest, one row each with its spoken line and an "open" button. */
-async function latestRows(token) {
+async function latestRows() {
 	const [day, week] = await Promise.all(["daily", "weekly"].map((k) => view("digest", `?kind=${k}`).catch((e) => ({ error: e?.message ?? "no answer" }))));
-	if (token !== dstate.token) return null;
 	const row = (k, d) => h("div", { class: "dg-latest-row", "data-kind": k },
 		h("div", { class: "row tight" }, h("span", { class: "label", text: k }), h("span", { class: "hint", text: d?.label ?? (d?.error ? String(d.error).slice(0, 80) : "none yet") }), h("div", { class: "grow" }),
 			d?.label ? h("button", { type: "button", class: "btn ghost", text: "open", onclick: () => { dstate.kind = k; dstate.id = d.id ?? null; renderDigest(); } }) : null),
@@ -110,34 +129,42 @@ async function latestRows(token) {
 }
 
 export async function renderDigest() {
-	const token = ++dstate.token, kind = dstate.kind;
+	const kind = dstate.kind, key = `${kind}:${dstate.id ?? ""}`;
+	// A stored digest already on show never changes: the minute's repaint leaves it (and the owner's scroll) alone.
+	if (kind !== "since" && dstate.drawn === key && $("#dg-view")) return;
+	// The live view records the owner's look when it is fetched: never while the page is hidden (a browser restoring tabs).
+	if (kind === "since" && hidden()) return;
+	const token = ++dstate.token;
 	const q = kind === "since" ? `?kind=since${dstate.anchor ? `&since=${encodeURIComponent(dstate.anchor)}` : ""}` : `?kind=${kind}${dstate.id ? `&id=${encodeURIComponent(dstate.id)}` : ""}`;
 	let d = null, why = "";
 	try { d = await view("digest", q); } catch (e) { why = e?.message ?? "no answer"; }
 	if (token !== dstate.token) return;
 	const body = $("#tab-digest");
 	if (d?.mode === "off") {
+		dstate.drawn = null;
 		body.replaceChildren(h("div", { id: "digest" }, h("div", { class: "section-label", text: "digest" }),
 			h("div", { class: "hint", id: "digest-off", text: "digest off: AGENT_DIGEST=off in model.conf, so no digest is built and none is shown." })));
 		return;
 	}
 	if (kind === "since" && d?.window?.from && !dstate.anchor) dstate.anchor = d.window.from;
-	// The kind switch and, for stored digests, the picker of older ones (newest first, labelled "week to Monday <date>").
+	// Everything below is built off-screen and swapped in once (no placeholder, no jump).
 	const seg = h("div", { class: "seg", role: "group", "aria-label": "Digest kind" }, KINDS.map(([k, label]) =>
 		h("button", { type: "button", class: `seg-opt${k === kind ? " active" : ""}`, "data-kind": k, "aria-pressed": k === kind ? "true" : "false", text: label, onclick: () => { dstate.kind = k; dstate.id = null; renderDigest(); } })));
+	const ok = d && !d.error;
+	const [list, cap, latest] = await Promise.all([
+		kind !== "since" ? view("digests", `?kind=${kind}`).catch(() => null) : null,
+		ok ? capacityBlock(d) : null,
+		kind === "since" ? latestRows() : null,
+	]);
+	if (token !== dstate.token) return;
+	// The picker of older stored digests (newest first, labelled "week to Monday <date>").
 	let pick = null;
-	if (kind !== "since") {
-		const list = await view("digests", `?kind=${kind}`).catch(() => null);
-		if (token !== dstate.token) return;
-		const items = Array.isArray(list?.items) ? list.items : [];
-		if (items.length) {
-			pick = h("select", { class: "input dg-pick", id: "dg-pick", "aria-label": `Older ${kind} digests`, onchange: (ev) => { dstate.id = ev.target.value || null; renderDigest(); } },
-				items.map((it) => { const o = h("option", { value: String(it.id), text: String(it.label ?? it.id) }); if ((dstate.id ?? d?.id) === it.id) o.selected = true; return o; }));
-		}
+	const items = Array.isArray(list?.items) ? list.items : [];
+	if (items.length) {
+		pick = h("select", { class: "input dg-pick", id: "dg-pick", "aria-label": `Older ${kind} digests`, onchange: (ev) => { dstate.id = ev.target.value || null; renderDigest(); } },
+			items.map((it) => { const o = h("option", { value: String(it.id), text: String(it.label ?? it.id) }); if ((dstate.id ?? d?.id) === it.id) o.selected = true; return o; }));
 	}
-	const bar = h("div", { class: "row tight dg-bar" }, seg, pick);
-	const main = d && !d.error ? digestBlock(d) : h("div", { class: "hint", id: "dg-none", text: kind === "since" ? `The live digest did not load: ${String(d?.error ?? why).slice(0, 160)}` : `No ${kind} digest to show: ${String(d?.error ?? why).slice(0, 160)}. One is built at 09:00 local${kind === "weekly" ? " on Mondays" : ""}.` });
-	body.replaceChildren(h("div", { id: "digest", class: "dg" }, bar, main));
-	if (d && !d.error) fillCapacity(d, token);
-	if (kind === "since") { const l = await latestRows(token); if (l && token === dstate.token) $("#digest")?.append(l); }
+	const main = ok ? digestBlock(d, cap) : h("div", { class: "hint", id: "dg-none", text: kind === "since" ? `The live digest did not load: ${String(d?.error ?? why).slice(0, 160)}` : `No ${kind} digest to show: ${String(d?.error ?? why).slice(0, 160)}. One is built at 09:00 local${kind === "weekly" ? " on Mondays" : ""}.` });
+	body.replaceChildren(h("div", { id: "digest", class: "dg" }, h("div", { class: "row tight dg-bar" }, seg, pick), main, latest));
+	dstate.drawn = kind !== "since" && ok ? key : null;
 }

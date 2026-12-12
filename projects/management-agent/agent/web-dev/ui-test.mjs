@@ -543,34 +543,60 @@ check("digest: a line with markup stays text (no element made, no script ran); a
 	(await ev(`document.querySelectorAll("#tab-digest img, #tab-digest b").length`)) === 0 && (await ev(`window.__xss === undefined`)) === true
 	&& (await ev(`(document.querySelector("#tab-digest")?.textContent ?? "").includes("<img src=x")`)) === true && (await ev(`document.querySelector('.dg-sec[data-key="changes"] .dg-note')?.textContent ?? null`)) === "plans before 11 Dec 10:00 not kept");
 await wait(600);
-check("digest: the capacity block has the window's temperatures with sparklines and the storage forecast table (a name with markup as text)",
+check("digest: the live view's capacity block has the window's temperatures with sparklines and the storage forecast table (a name with markup as text)",
 	(await ev(`[...document.querySelectorAll("#dg-storage thead th")].map((t) => t.textContent).join()`)) === "repository,used,size,used %,allocated,growth a day,full in"
 	&& (await ev(`document.querySelectorAll("#dg-storage tbody tr").length`)) === 2 && (await ev(`document.querySelectorAll("#dg-storage b").length`)) === 0
 	&& (await ev(`[...document.querySelectorAll("#dg-storage tbody tr")[1].children].map((c) => c.textContent).slice(5).join("|")`)) === "unknown|not enough history"
 	&& (await ev(`document.querySelectorAll("#dg-temps tbody tr").length`)) === 4 && (await ev(`document.querySelectorAll("#dg-temps svg.spark").length`)) === 4
-	&& (await ev(`[...document.querySelectorAll("#dg-temps tbody tr")[1].children].map((c) => c.textContent).slice(4, 5).join()`)) === "no earlier data",
+	&& (await ev(`[...document.querySelectorAll("#dg-temps tbody tr")[1].children].map((c) => c.textContent).slice(4, 5).join()`)) === "no earlier data"
+	&& (await ev(`document.querySelector("#dg-storage tbody tr").children[1].textContent`)) === "1,210.5 GiB",
 	await ev(`document.querySelector("#dg-cap")?.textContent.slice(0, 300) ?? "no #dg-cap"`));
+// Review Important 2: the sparklines ask for exactly the series /v1/capacity's temperatures come from (broker metrics-wire.ts TEMP:
+// the controller is the iLO slot sensor hw.ctrl.slot); the mock answers only names it knows, and every one must come back drawn.
+check("digest: the sparklines ask for hw.inlet, hw.cpu1, hw.cpu2 and hw.ctrl.slot (the controller row's own series), each drawn with points",
+	decodeURIComponent((await ev(`[...window.__mock.metricsLog].reverse().find((q) => q.includes("hw.inlet")) ?? ""`)).match(/series=([^&]*)/)?.[1] ?? "") === "hw.inlet,hw.cpu1,hw.cpu2,hw.ctrl.slot"
+	&& (await ev(`document.querySelectorAll("#dg-temps svg.spark path.spark-line").length`)) === 4, await ev(`[...window.__mock.metricsLog].slice(-3).join(" | ")`));
 check("digest: the live view lists the latest stored daily and weekly digests below it",
 	(await ev(`[...document.querySelectorAll("#dg-latest .dg-latest-row")].map((r) => r.querySelector(".hint").textContent).join("|")`)) === "day to 2026.12.12 09:00|week to Monday 2026.12.14");
 const firstQ = await ev(`window.__mock.digestLog.at(-3) ?? ""`);
-await key("d"); await wait(900);
+// Review minor 1/2: a repaint of the live view swaps the whole view once, built off-screen: no "reading capacity" placeholder.
+await ev(`(() => { window.__dgSeen = []; window.__dgObs = new MutationObserver(() => { const t = document.querySelector("#tab-digest")?.textContent ?? ""; if (/reading capacity|loading/.test(t)) window.__dgSeen.push(t.slice(0, 40)); }); window.__dgObs.observe(document.querySelector("#tab-digest"), { childList: true, subtree: true, characterData: true }); return true; })()`);
+await key("d"); await wait(1200);
 const repaintQ = await ev(`[...window.__mock.digestLog].reverse().find((q) => q.includes("kind=since")) ?? ""`);
 check("digest: a repaint keeps the window's start (since=<the start it opened with>), so the recorded look never shrinks the view",
 	!/since=/.test(firstQ) && repaintQ.includes(`since=${encodeURIComponent("2026-12-11T09:00:00.000Z")}`) && (await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · since 2026.12.11 09:00", JSON.stringify([firstQ, repaintQ]));
+check("digest: the live view repaints without a placeholder in between (no content jump), tables still there",
+	(await ev(`(window.__dgObs.disconnect(), window.__dgSeen.length)`)) === 0 && (await ev(`document.querySelectorAll("#dg-storage tbody tr").length`)) === 2, await ev(`JSON.stringify(window.__dgSeen.slice(0, 3))`));
+// Review minor 3: while the page is hidden the live view is not fetched, so no console look is recorded.
+const nHidden = await ev(`window.__mock.digestLog.length`);
+await ev(`(Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" }), true)`); await key("d"); await wait(900);
+check("digest: no live view (and so no recorded look) while the page is hidden", (await ev(`window.__mock.digestLog.length`)) === nHidden, await ev(`window.__mock.digestLog.slice(-2).join(" | ")`));
+await ev(`(delete document.visibilityState, true)`);
 await key("w"); await wait(600); await key("d"); await wait(900);
 check("digest: leaving the tab and opening it again starts from the last look again (no since=)", !/since=/.test(await ev(`[...window.__mock.digestLog].reverse().find((q) => q.includes("kind=since")) ?? "since="`)));
+const nCap = await ev(`window.__mock.capacityLog.length`);
 await ev(`document.querySelector('.dg-bar .seg-opt[data-kind="daily"]').click(), true`); await wait(900);
 check("digest: 'daily' shows the latest stored daily with its model summary (as text) and the dropped count; the picker offers older ones",
 	(await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · day to 2026.12.12 09:00" && (await ev(`document.querySelectorAll("#dg-summary li").length`)) === 2
 	&& (await ev(`document.querySelector("#dg-dropped")?.textContent`)) === "1 summary line dropped: named a number the facts do not hold"
 	&& (await ev(`[...document.querySelectorAll("#dg-pick option")].map((o) => o.textContent).join("|")`)) === "day to 2026.12.12 09:00|day to 2026.12.11 09:00"
 	&& (await ev(`document.querySelector('.dg-sec[data-key="unusual"] .dg-mark')?.textContent ?? null`)) === "new", await ev(`document.querySelector("#dg-view")?.textContent.slice(0, 200) ?? "none"`));
+// Review Important 1: a stored digest draws ITS OWN capacity figures (1,100 GiB used then), never the live answer (1,210.5 GiB now).
+check("digest: a stored daily draws the capacity figures stored with it, even though the live capacity answer differs, and never reads /v1/capacity",
+	(await ev(`document.querySelector("#dg-storage tbody tr")?.children[1].textContent ?? null`)) === "1,100 GiB" && (await ev(`window.__mock.capacityLog.length`)) === nCap
+	&& (await ev(`document.querySelectorAll("#dg-temps svg.spark").length`)) === 4, `${await ev(`document.querySelector("#dg-cap")?.textContent.slice(0, 200) ?? "none"`)} capacity reads ${await ev(`window.__mock.capacityLog.length`)} vs ${nCap}`);
+const nStored = await ev(`window.__mock.digestLog.length`);
+await key("d"); await wait(900);
+check("digest: a stored digest is not fetched again on a repaint (its window never changes)", (await ev(`window.__mock.digestLog.length`)) === nStored && (await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · day to 2026.12.12 09:00");
 await ev(`(() => { const s = document.querySelector("#dg-pick"); s.value = "2026-12-11"; s.dispatchEvent(new Event("change")); return true; })()`); await wait(900);
-check("digest: picking an older daily loads it", (await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · day to 2026.12.11 09:00" && (await ev(`[...document.querySelectorAll("#dg-tiles .value")].map((v) => v.textContent).join()`)) === "0,0,0,0,1");
+check("digest: picking an older daily loads it; one stored without figures says so instead of a table", (await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · day to 2026.12.11 09:00" && (await ev(`[...document.querySelectorAll("#dg-tiles .value")].map((v) => v.textContent).join()`)) === "0,0,0,0,1"
+	&& /^capacity figures not stored with this digest/.test(await ev(`document.querySelector("#dg-cap")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-storage").length`)) === 0);
 await ev(`document.querySelector('.dg-bar .seg-opt[data-kind="weekly"]').click(), true`); await wait(1200);
-check("digest: 'weekly' is labelled 'week to Monday <date>' and has the storage table", (await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · week to Monday 2026.12.14" && (await ev(`document.querySelectorAll("#dg-storage tbody tr").length`)) === 2);
+check("digest: 'weekly' is labelled 'week to Monday <date>' and has its stored storage table", (await ev(`document.querySelector("#dg-label")?.textContent`)) === "digest · week to Monday 2026.12.14" && (await ev(`document.querySelectorAll("#dg-storage tbody tr").length`)) === 2
+	&& (await ev(`document.querySelector("#dg-storage tbody tr").children[1].textContent`)) === "1,100 GiB");
+await ev(`document.querySelector('.dg-bar .seg-opt[data-kind="since"]').click(), true`); await wait(1200);
 await ev(`(window.__mock.digestVariant.v = "capoff", true)`); await key("d"); await wait(1200);
-check("digest: with the capacity view failing (metrics off) the block says so and the digest still shows", /^capacity tables unavailable: broker: metrics off/.test(await ev(`document.querySelector("#dg-cap")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-view .dg-sec[data-key]").length`)) === 8);
+check("digest: with the live capacity view failing (metrics off) the block says so and the digest still shows", /^capacity tables unavailable: broker: metrics off/.test(await ev(`document.querySelector("#dg-cap")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-view .dg-sec[data-key]").length`)) === 7);
 await ev(`(window.__mock.digestVariant.v = "off", true)`); await key("d"); await wait(900);
 check("digest: AGENT_DIGEST=off: the tab reads 'digest off'", /^digest off: AGENT_DIGEST=off/.test(await ev(`document.querySelector("#digest-off")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#dg-tiles").length`)) === 0);
 await ev(`(window.__mock.digestVariant.v = "on", true)`);
