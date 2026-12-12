@@ -489,6 +489,8 @@ async function hardwareLoopSelftest(check: Check) {
 			apEnabled: true as boolean | null, apOn: 0, apTouched: false, xoUuid: "u-xo" as string | null, vmsFail: false,
 			lockVal: null as { kind?: string; holder?: string; unreadable?: boolean } | null, lockThrows: false, imlTail: [] as LogEntry[],
 			refuse: [] as string[], hangUp: [] as string[],
+			// Roadmap 2.3: the incident reports gate as the broker would answer it (true: the agent is alive with reports on; "throw": a broken dependency).
+			gate: false as boolean | "throw",
 			// Wave 1.1: the BIOS settings document (undefined: the fake iLO answers 404) and a recording history store.
 			bios: undefined as unknown, biosReads: 0,
 			metrics: undefined as undefined | { samples: { series: string; at: number; value: number }[]; marks: { at: number; kind: string; label: string }[]; throws: boolean;
@@ -534,6 +536,7 @@ async function hardwareLoopSelftest(check: Check) {
 			logmd: async (t: string) => { e.logs.push(t); },
 			changesmd: async (what: string) => { e.changes.push(what); },
 			notify: async (_title: string, t: string) => { e.notes.push(t); },
+			reportsGateActive: () => { if (e.gate === "throw") throw new Error("gate unreadable"); return e.gate === true; },
 			...(e.metrics ? { metrics: {
 				add: (xs: { series: string; at: number; value: number }[]) => { if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.samples.push(...xs); },
 				mark: (m: { at: number; kind: string; label: string }) => { if ((e as any).markHook) return (e as any).markHook(m); if (e.metrics!.throws) throw new Error("store on fire"); e.metrics!.marks.push(m); },
@@ -1144,6 +1147,46 @@ async function hardwareLoopSelftest(check: Check) {
 			const lf = (hb.status() as any).findings;
 			check("loop: a state file's log findings are bounded (50), keep only iml/iel keys, and their text is clipped",
 				lf.length <= 50 && !lf.some((f: any) => f.key === "temp:ctrl") && lf.every((f: any) => f.text.length <= 300), JSON.stringify([lf.length, lf.map((f: any) => f.key).slice(0, 3)]));
+		}
+		// ---- Roadmap 2.3 (incident reports): while the agent's reports gate is active, ORDINARY alert-level findings are not
+		// pushed (the report pushes instead); critical findings and the monitor's own action pushes go out exactly as before,
+		// and a finding held under the gate is never pushed late when the gate closes. ----
+		{
+			const n = (e: Env, prio: number, re: RegExp) => e.pushes.filter((p) => p.prio === prio && re.test(p.text)).length;
+			// Gate inactive: a controller at 76 C (alert) pushes once at priority 1, as today.
+			const e0 = newEnv(); const h0 = mk(e0);
+			await h0.slowTick(); await step(e0, h0); setSlot(e0, 76); await step(e0, h0, 2);
+			check("2.3 gate: with the gate inactive an alert finding pushes once (priority 1), as today", n(e0, 1, /RAID controller at 76/) === 1, JSON.stringify(e0.pushes));
+			// Gate active: the same finding is held; it stays in status; when the gate closes it is NOT pushed late.
+			const e = newEnv(); const h = mk(e);
+			await h.slowTick(); await step(e, h);
+			e.gate = true; setSlot(e, 76); await step(e, h, 2);
+			const held = n(e, 1, /RAID controller/), inStatus = (h.status() as any).findings.some((f: any) => f.key === "temp:ctrl" && f.level === "alert");
+			e.gate = false; await step(e, h, 3);
+			check("2.3 gate: while active an ordinary alert finding is not pushed but stays in status; after the gate closes it is not pushed late",
+				held === 0 && inStatus && n(e, 1, /RAID controller/) === 0, JSON.stringify({ held, inStatus, p: e.pushes }));
+			// Under the gate the finding rises to critical (two readings over 80 C): the emergency push goes out.
+			e.gate = true; setSlot(e, 81); await step(e, h); await step(e, h);
+			check("2.3 gate: an alert that rises to critical under the gate pushes at priority 2", n(e, 2, /RAID controller at 81/) === 1, JSON.stringify(e.pushes));
+			// A new critical IML entry (an alert-level finding) is held under the gate too.
+			const le = (id: string, severity: string, message: string): LogEntry => ({ id, created: "", updated: `2026-12-08T1${id}:00:00Z`, severity, message, number: 1, event: null });
+			const ei = newEnv(); const hi = mk(ei); ei.gate = true;
+			ei.imlTail = [le("1", "OK", "boot")]; await hi.slowTick(); await step(ei, hi);
+			ei.imlTail = [le("1", "OK", "boot"), le("2", "Critical", "Fan failure")]; await hi.slowTick(); await step(ei, hi);
+			check("2.3 gate: a new critical IML entry (alert level) is held while the gate is active", n(ei, 1, /IML/) === 0 && (hi.status() as any).findings.some((f: any) => f.key.startsWith("iml:2")), JSON.stringify(ei.pushes));
+			// A1 in act, no SITE_XO_UUID notice: the monitor's own pushes go out under the gate.
+			const ea = newEnv({ overheat: "act" }); const ha = mk(ea); ea.gate = true;
+			await ha.slowTick(); await step(ea, ha); setSlot(ea, 81); await step(ea, ha); setSlot(ea, 82); await step(ea, ha);
+			check("2.3 gate: an A1 shutdown under the gate still pushes its emergency (priority 2) and the critical finding pushes",
+				ea.shutdowns.length === 4 && n(ea, 2, /Overheat/) >= 1 && n(ea, 2, /^RAID controller at 82/) === 1, JSON.stringify(ea.pushes.map((p) => [p.prio, p.text.slice(0, 50)])));
+			const ex = newEnv({ overheat: "act" }); ex.xoUuid = null; const hx = mk(ex); ex.gate = true;
+			await hx.slowTick(); await step(ex, hx); setSlot(ex, 81); await step(ex, hx); setSlot(ex, 82); await step(ex, hx, 2);
+			check("2.3 gate: the SITE_XO_UUID notice (priority 1) and the overheat refusal still push under the gate",
+				n(ex, 1, /SITE_XO_UUID is not set/) === 1 && n(ex, 2, /NOT acting, SITE_XO_UUID/) === 1, JSON.stringify(ex.pushes.map((p) => [p.prio, p.text.slice(0, 50)])));
+			// A gate dependency that throws counts as inactive (push as today: the safe direction).
+			const et = newEnv(); const ht = mk(et); et.gate = "throw";
+			await ht.slowTick(); await step(et, ht); setSlot(et, 76); await step(et, ht);
+			check("2.3 gate: a gate dependency that throws counts as inactive (the alert pushes)", n(et, 1, /RAID controller at 76/) === 1, JSON.stringify(et.pushes));
 		}
 		// ---- task review round 2: A1 episodes, re-run pushes, timed-out shutdowns, the start gate on a hung controller ----
 		{

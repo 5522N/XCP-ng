@@ -62,6 +62,11 @@ export type HardwareDeps = {
 	logmd: (text: string) => Promise<void>;
 	changesmd: (what: string, where: string, undo: string) => Promise<void>;
 	notify: (title: string, text: string) => Promise<void>;
+	/** Roadmap 2.3 (incident reports): true while the agent's reports are on and alive (its POST /v1/reports/alive under 3 min
+	 *  old with mode "on"). While true, ORDINARY alert-level findings are not pushed (the agent's report pushes instead);
+	 *  critical findings and every action push (A1/A1b/A2, the SITE_XO_UUID notices, WOULD-act, breaker) push as before.
+	 *  Optional: absent or throwing counts as false (push as today, the safe direction). */
+	reportsGateActive?: (now: number) => boolean;
 	/** Wave 1.1: the history store (metrics.ts), or undefined (METRICS_OFF=1, self-tests): then nothing is recorded and the
 	 *  BIOS setting is never read. Every call is wrapped here too: a throwing store never stops a tick. */
 	metrics?: { add: (samples: Sample[]) => void; mark: (m: Marker) => void; query?: (q: MetricsQuery) => MetricsResult; ok?: () => boolean };
@@ -886,6 +891,9 @@ export function createHardware(d: HardwareDeps) {
 			const staleNow = new Set(findings.filter((f) => f.key.startsWith("stale:")).map((f) => f.key));
 			for (const k of Object.keys(staleRun)) if (!staleNow.has(k)) delete staleRun[k];
 			for (const k of staleNow) staleRun[k] = (staleRun[k] ?? 0) + 1;
+			// Roadmap 2.3: read the incident reports gate once per tick (a throwing dependency is "inactive": push as today).
+			let reportsGate = false;
+			try { reportsGate = d.reportsGateActive?.(t) === true; } catch { reportsGate = false; }
 			for (const f of findings) {
 				if (RANK[f.level] < RANK.alert) continue;
 				if (f.key.startsWith("stale:") && (staleRun[f.key] ?? 0) < 2) continue;
@@ -899,6 +907,10 @@ export function createHardware(d: HardwareDeps) {
 					// At most one emergency per finding key per 30 min unless its level rises (a flapping source must not repeat it).
 					const last = p2Last[f.key];
 					if (prio === 2 && last && t - last.at < P2_KEY_MS && RANK[last.level] >= RANK[f.level]) { /* already told */ }
+					// Roadmap 2.3: an ORDINARY alert (not critical; IML/IEL and stale:* entries included) is held while the agent's
+					// reports are on and alive: the report pushes for it. Only the push is skipped: `next` below still records the
+					// finding as told, so it is NOT pushed late when the gate closes (it would only push again on rising to critical).
+					else if (f.level === "alert" && reportsGate) { /* held for the incident report */ }
 					else { if (prio === 2) p2Last[f.key] = { at: t, level: f.level }; push(prio, text); }
 				}
 				if (!/^(iml|iel):/.test(f.key)) next[f.key] = was && RANK[was] > RANK[f.level] ? was : f.level;
