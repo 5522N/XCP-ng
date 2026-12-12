@@ -93,7 +93,8 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			av.observe([vm(A, "Running", T0 - H)], T0 + M);
 			av.observe([vm(A, "Running", T0 - 2 * H)], T0 + 2 * M);
 			av.observe([vm(A, "Running", T0 - 2 * H)], T0 + 3 * M);
-			// (b) Halted, then running with a start time before the outage opened: clamped, 0 ms, the open row is dropped.
+			// (b) Halted, then running with a start time before the outage opened: the VM was seen down after the outage opened,
+			// so the outage ends at the tick that sees it running again (never 0 ms, never negative).
 			av.observe([vm(B, "Running", T0 - H)], T0);
 			av.observe([vm(B, "Halted", T0 - H)], T0 + M);
 			av.observe([vm(B, "Running", T0 - 5 * M)], T0 + 2 * M);
@@ -104,8 +105,25 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			const o = all(av);
 			const c = o.filter((x) => x.uuid === C);
 			check("avail detect: odd start times never give negative durations",
-				o.every((x) => x.end === null || x.end >= x.start) && o.filter((x) => x.uuid === A || x.uuid === B).length === 0
+				o.every((x) => x.end === null || x.end >= x.start) && o.filter((x) => x.uuid === A).length === 0
+				&& o.filter((x) => x.uuid === B).length === 1 && o.find((x) => x.uuid === B)?.start === T0 && o.find((x) => x.uuid === B)?.end === T0 + 2 * M
 				&& c.length === 1 && c[0].start === T0 && c[0].end === T0 + 3 * M, j(o));
+			av.close();
+		}
+		{
+			// Guard containment: paused then unpaused; XAPI's start time does not change on a resume. The outage must survive.
+			const av = open();
+			av.logCauses(T0, snap());
+			av.observe([vm(A, "Running", T0 - H)], T0);
+			av.observe([vm(A, "Running", T0 - H)], T0 + M);
+			av.logCauses(T0 + M + 30e3, snap({ contained: [A] }));
+			av.observe([vm(A, "Paused", T0 - H)], T0 + 2 * M);
+			av.observe([vm(A, "Paused", T0 - H)], T0 + 10 * M);
+			av.logCauses(T0 + 10 * M + 30e3, snap());
+			const r = av.observe([vm(A, "Running", T0 - H)], T0 + 11 * M);
+			const o = all(av, A);
+			check("avail detect: a pause then resume (start time unchanged) is one outage ending at the resume tick, caused by the guard",
+				r.closed === 1 && o.length === 1 && o[0].start === T0 + M && o[0].end === T0 + 11 * M && o[0].cause.kind === "guard" && o[0].cause.cls === "unplanned", j(o));
 			av.close();
 		}
 		{

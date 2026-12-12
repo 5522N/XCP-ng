@@ -14,9 +14,10 @@
 //    starts are good to about a minute); not Running -> Running closes it at the VM's XAPI start time; Running with a
 //    changed start time is one closed outage [last tick seen running, new start time]. An unreadable list (null) records
 //    nothing: the next readable list decides by the same rules, because "last tick seen running" only moves on readable
-//    ticks. Starts are clamped so start <= end, ends to [start, tick]; an outage of 0 ms is not stored (an open row that
-//    closes at 0 ms is deleted). A null start time is never a change and never overwrites the stored one.
-//  - Choices the brief left open (see the task report): a close with a null start time ends at the tick's time; a VM first
+//    ticks. Starts are clamped so start <= end, ends to [start, tick]; an outage of 0 ms is not stored. A close whose start
+//    time is null, unchanged (a resume after a pause) or not after the outage's start ends at the tick's time instead (the
+//    VM was seen down after the outage opened). A null start time is never a change and never overwrites the stored one.
+//  - Choices the brief left open (see the task report): a close with no usable start time ends at the tick's time; a VM first
 //    seen halted opens no outage (its history starts when it first runs; figures say "halted since first seen"); a VM
 //    missing from a readable list closes its open outage at the tick's time (endKind "removed") and keeps its last-seen row
 //    flagged gone; if the uuid comes back, its history starts again without an outage.
@@ -293,7 +294,10 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 							}
 						} else if (!wasRunning && running) {
 							const o = open.get(uuid);
-							if (o) close(uuid, o, st ?? at, "started");
+							// The VM was seen down at a tick after the outage opened, so the outage cannot end before that tick. A start
+							// time that is null, unchanged (a resume: guard containment pauses and unpauses without a new start time) or
+							// not after the outage's start proves no restart: the outage then ends at this tick (not exact, ~1 min).
+							if (o) close(uuid, o, st !== null && st !== prevStart && st > o.start ? st : at, "started");
 						}
 						upsert.run(uuid, String(v.power), newStart, running ? at : lastRun, Number(p.first_seen), num(p.first_run) ?? (running ? at : null));
 					}
