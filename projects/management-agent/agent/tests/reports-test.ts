@@ -167,6 +167,22 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	check("ruling: a serious event never joins a standard report (own report, linked)", st.state.reports.length === 2 && st.state.reports[1].kind === "serious" && st.state.reports[0].links.includes(st.state.reports[1].id));
 }
 
+// ---- ruling H: a serious event not pushed by the broker that JOINS a serious report pushes at once and is triaged
+{
+	const a1: SeriousEvent = deepFreeze({ kind: "a1", key: `a1:${iso(T0)}`, at: T0, scope: "host", pushedByBroker: true });
+	const plan: SeriousEvent = deepFreeze({ kind: "plan-failed", key: "plan-failed:p-joins00001", at: T0 + 2 * MIN, scope: ["lab-a"], pushedByBroker: false });
+	const s = step(emptyReports(), { serious: [a1] }, T0).state;
+	const j = step(s, { serious: [a1, plan] }, T0 + 2 * MIN);
+	const id = j.state.reports[0].id;
+	check("ruling H: a failed plan joining an A1 report -> one push-serious-join and one triage for that report, no second report",
+		j.state.reports.length === 1 && j.actions.filter((a) => a.kind === "push-serious-join" && a.id === id).length === 1 && j.actions.filter((a) => a.kind === "triage" && a.id === id).length === 1
+		&& j.state.reports[0].triage.runs === 2, JSON.stringify(j.actions));
+	const again = step(j.state, { serious: [a1, plan] }, T0 + 3 * MIN);
+	check("ruling H: the same joining event again pushes nothing more", !kinds(again.actions, "push-serious-join").length && !kinds(again.actions, "triage").length);
+	const hw = step(s, { serious: [a1], items: [item(T0 + 2 * MIN, "hardware", "hardware critical temp:cpu1: CPU 1 at 96 C")], status: bad("hardware") }, T0 + 2 * MIN);
+	check("ruling H: a joining event the broker pushed itself gives no push-serious-join", !kinds(hw.actions, "push-serious-join").length && hw.state.reports[0].seriousAll?.length === 2);
+}
+
 // ---- lesser-joins-serious
 {
 	const status = bad("guard", "logs");
@@ -319,8 +335,22 @@ check("constants: gap 15 min, clear 10 min, push delay 5 min, needs-you 24 h, ke
 	check("maintenance: not closed before to+10 min", early.state.reports[0].status === "open");
 	// still wrong at to+10 -> becomes standard, then pushes under the normal rules
 	const wrong = step(s, { windows: [win(T0 + 10 * MIN, [f1])], status: bad("inventory", "logs") }, T0 + 20 * MIN);
-	check("maintenance: still wrong at to+10 min -> the report becomes standard", wrong.state.reports[0].kind === "standard" && wrong.state.reports[0].status === "open");
-	check("maintenance: once standard, it pushes (still wrong, long past 5 min)", kinds(wrong.actions, "push-open").length === 1, JSON.stringify(wrong.actions));
+	check("maintenance: still wrong at to+10 min -> the report becomes standard, open, triaged once, no push yet", wrong.state.reports[0].kind === "standard" && wrong.state.reports[0].status === "open"
+		&& kinds(wrong.actions, "triage").length === 1 && !wrong.actions.some((a) => a.kind.startsWith("push") || a.kind === "closed") && wrong.state.reports[0].converted === T0 + 20 * MIN, JSON.stringify(wrong.actions));
+	let wst = wrong.state; const wacts: ReportAction[] = [];
+	for (let t = T0 + 21 * MIN; t <= T0 + 26 * MIN; t += MIN) { const r = step(wst, { windows: [win(T0 + 10 * MIN, [f1])], status: bad("inventory", "logs") }, t); wst = r.state; wacts.push(...r.actions); }
+	check("maintenance: once standard, push-open 5 min after the conversion (not at once)", kinds(wacts, "push-open").length === 1 && wst.reports[0].pushed.open === T0 + 25 * MIN, JSON.stringify(wacts));
+	// review Important 1: a folded alert with NO fingerprint whose duty is ok is judged by one rule throughout: clear
+	const nf = { at: iso(T0 + MIN), duty: "inventory", text: "lab-a slow to answer", scope: "lab-a" };
+	let q = step(emptyReports(), { windows: [win(null, [nf])], status: bad("inventory") }, T0 + 2 * MIN).state;
+	const qd = step(q, { windows: [win(T0 + 10 * MIN, [nf])], status: good("inventory") }, T0 + 20 * MIN);
+	check("maintenance: an fp-less folded alert whose duty is ok closes quietly at to+10 (one rule: clear), never standard + Mac close",
+		qd.state.reports[0].kind === "maintenance" && qd.state.reports[0].status === "closed" && !kinds(qd.actions, "notify-mac-close").length && !qd.actions.some((a) => a.kind.startsWith("push")), JSON.stringify(qd.actions));
+	// ... and the same alert with its duty still not ok: standard, no close in that step even though lastItem was old
+	const qw = step(q, { windows: [win(T0 + 10 * MIN, [nf])], status: bad("inventory") }, T0 + 20 * MIN);
+	check("maintenance: still wrong -> standard and NOT closed in the converting step", qw.state.reports[0].kind === "standard" && qw.state.reports[0].status === "open" && !kinds(qw.actions, "closed").length);
+	const qok = step(qw.state, { windows: [win(T0 + 10 * MIN, [nf])], status: good("inventory") }, T0 + 21 * MIN);
+	check("maintenance: a converted report needs its own CLEAR_MS before closing", qok.state.reports[0].status === "open");
 	// never any push while maintenance, even after 24 h
 	const day = step(s, { windows: [win(null, [f1])], status: bad("inventory", "logs") }, T0 + 25 * 3600_000);
 	check("maintenance: an open window for 24 h -> no needs-you push", !day.actions.some((a) => a.kind.startsWith("push")) && day.state.reports[0].kind === "maintenance");

@@ -27,8 +27,10 @@
 //   - Close (standard and serious): nothing new for CLEAR_MS, every alert in it clear (its duty reports ok, or the ledger
 //     marked its fingerprint fixed after the report opened), and a standing broker condition (A1, A2, host silent) gone.
 //     This is deliberately NOT incidents.ts stillWrong, which treats every alert without a fingerprint as still wrong: the
-//     spec counts a one-shot alert as clear once its duty is ok. stillWrong is used only for a maintenance report's
-//     recovery decision, so that decision matches the window's own recovery check.
+//     spec counts a one-shot alert as clear once its duty is ok. A maintenance report's recovery decision at to+10 min uses
+//     the SAME rule (fix round 1), so it can never turn standard and then close on the opposite judgement; incidents-wire's
+//     own recovery check still reinvestigates by stillWrong, separately. A report that turns standard is triaged once,
+//     cannot close in that step, and its 5-minute push delay counts from the conversion.
 //   - Pushes: a serious report pushes at open unless the broker already pushed the event; a standard report pushes once it
 //     is still open STANDARD_PUSH_DELAY_MS after opening with an alert that shows no RECOVERY EVIDENCE (a "recovered" item
 //     of the same fingerprint in the report, or the ledger's fixed mark): a blip that recovered within 5 minutes never
@@ -87,13 +89,15 @@ export type SeriousEvent = { kind: "a1" | "a2" | "containment" | "plan-failed" |
 /** One report. opened, lastItem (the last ALERT that joined), closed: epoch ms of steps. pushed/logged/triage: what the
  *  engine has decided (stamped when the action is emitted). facts, insight, cause: written by later tasks, kept as they are.
  *  overflowKeys (an addition to the plan's interface): hashes of the items counted in `dropped`, newest last, bounded.
- *  seriousAll (an addition, controller ruling): every serious event of the report in order, the first included (bounded). */
+ *  seriousAll (an addition, controller ruling): every serious event of the report in order, the first included (bounded).
+ *  converted (an addition, fix round 1): when a maintenance report turned standard; its push delay counts from then. */
 export type Report = { id: string; kind: ReportKind; status: ReportStatus; scope: "host" | string[]; opened: number; lastItem: number; closed: number | null; items: ReportItem[]; dropped: number;
-	links: string[]; serious?: SeriousEvent; seriousAll?: SeriousEvent[]; windowId?: string; pushed: { open?: number; close?: number; stillOpen?: number }; logged: { open?: number; close?: number };
+	links: string[]; serious?: SeriousEvent; seriousAll?: SeriousEvent[]; windowId?: string; converted?: number; pushed: { open?: number; close?: number; stillOpen?: number }; logged: { open?: number; close?: number };
 	triage: { runs: number; fpsAtLast: string[] }; facts?: unknown; insight?: unknown; cause?: string[]; overflowKeys?: string[] };
 export type ReportsState = { version: 1; reports: Report[] };
-/** notify-mac-close (ruling D): the close of a report whose open never reached the phone, or of a short standard one. */
-export type ReportAction = { kind: "opened" | "joined" | "closed" | "needs-you" | "push-open" | "push-close" | "push-still-open" | "log-open" | "log-close" | "triage" | "notify-mac-close"; id: string };
+/** push-serious-join (ruling H): a serious event not pushed by the broker joined an open serious report: push at once.
+ *  notify-mac-close (ruling D): the close of a report whose open never reached the phone, or of a short standard one. */
+export type ReportAction = { kind: "opened" | "joined" | "closed" | "needs-you" | "push-open" | "push-close" | "push-still-open" | "log-open" | "log-close" | "triage" | "notify-mac-close" | "push-serious-join"; id: string };
 /** seriousKnown (an addition to the plan's interface): false when the broker reads behind `serious` failed this tick. A
  *  standing condition (A1, A2, host silent) then counts as still there, so a failed read never closes a serious report. */
 export type StepInput = { items: readonly FeedItem[]; serious: readonly SeriousEvent[]; windows: readonly Window[]; ledger: Parameters<typeof stillWrong>[1];
@@ -271,6 +275,12 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 			join.lastItem = now; if (!openedNow.has(join.id)) joinedNow.add(join.id);
 			if (item && !isSeen(item)) add(join, item);
 			for (const o of reports) if (o.kind === "standard" && live(o) && overlaps(o.scope, join.scope)) link(o, join);
+			// Ruling H: a joining event the broker did not push (a failed plan joining an A1 report) still reaches the phone
+			// at once (one push per joining event: the key dedup above never lets it join twice) and is triaged.
+			if (!ev.pushedByBroker) {
+				act("push-serious-join", join.id);
+				join.triage = { runs: join.triage.runs + 1, fpsAtLast: triageKeys(join) }; act("triage", join.id);
+			}
 			continue;
 		}
 		const r = open("serious", ev.scope, { serious: structuredClone(ev), seriousAll: [structuredClone(ev)] });
@@ -320,6 +330,12 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 	for (const id of joinedNow) act("joined", id);
 
 	// 4. Maintenance reports: decided at their window's recovery time.
+	/** Turn a maintenance report standard. It cannot close in this step (lastItem = now; it then needs CLEAR_MS like any
+	 *  report), its 5-minute push delay counts from now (`converted`), and triage looks at it once (fix round 1). */
+	const convert = (r: Report) => {
+		r.kind = "standard"; r.lastItem = now; r.converted = now;
+		r.triage = { runs: r.triage.runs + 1, fpsAtLast: triageKeys(r) }; act("triage", r.id);
+	};
 	const clear = (r: Report, i: ReportItem) => status[i.duty]?.ok === true || !stillWrong(i, input.ledger, undefined, { from: r.opened });
 	/** Recovery evidence for the 5-minute push gate: a recovered item of the same fingerprint, or the ledger's fixed mark
 	 *  after the report opened (stillWrong with no status reads only the ledger). Not the duty's ok (see the header). */
@@ -329,13 +345,13 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 		const w = windows.find((x) => x.id === r.windowId);
 		// A window gone from the incidents state (its file was lost): nothing can run its recovery, so the report goes
 		// standard and follows the normal rules (the side that may push, not the side that may hide).
-		if (!w) { r.kind = "standard"; continue; }
+		if (!w) { convert(r); continue; }
 		if (w.to === null || now - w.to < RECOVERY_WINDOW_MS) continue;
-		// The window's own alerts are judged as its recovery check judges them (stillWrong); alerts that joined after the
-		// window ended by the close rule.
-		const foldedIds = new Set(w.folded.map((f) => identity(toItem({ ...(f as FoldedItem), level: "alert" }))));
-		const wrong = r.items.some((i) => i.level === "alert" && (foldedIds.has(identity(i)) ? stillWrong(i, input.ledger, status, w) : !clear(r, i))) || r.dropped > 0;
-		if (wrong) { r.kind = "standard"; continue; } // the normal rules below now apply (it may push at once: opened is long past)
+		// Fix round 1 (review Important 1): ONE "still wrong" rule for the recovery decision and for the close that may
+		// follow, the close rule's clear() (duty ok, or the ledger's fixed mark), so a report never turns standard and
+		// closes on the opposite judgement. Dropped items cannot be judged: they count as wrong.
+		const wrong = r.items.some((i) => i.level === "alert" && !clear(r, i)) || r.dropped > 0;
+		if (wrong) { convert(r); continue; }
 		r.status = "closed"; r.closed = now; act("closed", r.id); r.logged.close = now; act("log-close", r.id);
 	}
 
@@ -357,7 +373,7 @@ export function reportStep(state: ReportsState, input: StepInput, now: number): 
 			else act("notify-mac-close", r.id);
 			continue;
 		}
-		if (r.status === "open" && r.kind === "standard" && r.pushed.open === undefined && now - r.opened >= STANDARD_PUSH_DELAY_MS
+		if (r.status === "open" && r.kind === "standard" && r.pushed.open === undefined && now - (r.converted ?? r.opened) >= STANDARD_PUSH_DELAY_MS
 			&& r.items.some((i) => i.level === "alert" && !i.repeat && !recovered(r, i))) { r.pushed.open = now; act("push-open", r.id); }
 		if (r.status === "open" && now - r.opened >= NEEDS_YOU_MS) { r.status = "needs-you"; act("needs-you", r.id); r.pushed.stillOpen = now; act("push-still-open", r.id); }
 	}
@@ -389,7 +405,7 @@ function validReport(r: any): r is Report {
 	return !!r && typeof r === "object" && typeof r.id === "string" && /^[A-Za-z0-9:_-]{1,64}$/.test(r.id) && KINDS.has(r.kind) && STATUSES.has(r.status) && scopeOk(r.scope)
 		&& Number.isFinite(r.opened) && Number.isFinite(r.lastItem) && (r.closed === null || Number.isFinite(r.closed)) && (r.status === "closed") === (r.closed !== null)
 		&& Array.isArray(r.items) && r.items.every(itemOk) && isCount(r.dropped) && strings(r.links) && (r.serious === undefined || seriousOk(r.serious)) && (r.seriousAll === undefined || (Array.isArray(r.seriousAll) && r.seriousAll.every(seriousOk)))
-		&& (r.windowId === undefined || typeof r.windowId === "string") && stamps(r.pushed, ["open", "close", "stillOpen"]) && stamps(r.logged, ["open", "close"])
+		&& (r.windowId === undefined || typeof r.windowId === "string") && (r.converted === undefined || Number.isFinite(r.converted)) && stamps(r.pushed, ["open", "close", "stillOpen"]) && stamps(r.logged, ["open", "close"])
 		&& !!r.triage && isCount(r.triage.runs) && strings(r.triage.fpsAtLast) && (r.overflowKeys === undefined || strings(r.overflowKeys));
 }
 
