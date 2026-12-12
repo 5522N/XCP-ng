@@ -97,6 +97,11 @@ The owner's checkout is **live**: the broker, LaunchAgents and the agent read sc
 
 ## Tests to run before committing
 
+**Never import `broker/broker.ts` (or run `node broker.ts` without `--selftest`) from a scratch check, test or REPL:** importing it
+STARTS a broker against the live state folder (Keychain reads, metrics.db opened for writing, guard, autopilot and hardware ticks) until
+it dies on the port in use (happened twice on 2026-12-12). Test exported helpers through the self-test or by importing the smaller module
+that defines them.
+
 | Changed | Run |
 |---|---|
 | `broker/` | `cd projects/management-agent/broker && node broker.ts --selftest` (must end `SELFTEST PASS`) |
