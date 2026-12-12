@@ -22,6 +22,7 @@
 //  - Runs are followed from LOOKBACK_HOURS before the window, so a departure that straddles the window start (08:00-10:00
 //    across the 09:00 digest) is one run with its real start, not one hour in each digest. A run must reach into the window
 //    to be listed (one that ended before it belonged to the earlier digest). The baseline ends where the lookback starts.
+//    A run that already stands at the scan's first hour began earlier than can be seen: it is flagged since_clamped.
 //  - One entry per series (its strongest run), the top TOP of all series by |z|.
 import type { Series } from "./capacity.ts";
 
@@ -37,7 +38,9 @@ export const MAD_TO_SD = 1.4826;
 /** Hours before the window in which a run may have started (its `since` is exact up to this far back). */
 export const LOOKBACK_HOURS = 24;
 
-export type Unusual = { series: string; label: string; z: number; since: number; direction: "up" | "down"; hours: number };
+/** since_clamped (review Important 1): the run already stood at the scan's first hour (LOOKBACK_HOURS before the window),
+ *  so it began earlier than `since` says: `since` is the earliest hour seen and `hours` means "at least". */
+export type Unusual = { series: string; label: string; z: number; since: number; direction: "up" | "down"; hours: number; since_clamped?: true };
 export type UnusualInput = {
 	/** hourly points (one per hour, at the hour's start as metrics.ts returns the hourly tier); label is the broker's, never guest text */
 	series: { name: string; label: string; points: Series }[];
@@ -93,7 +96,8 @@ function scan(name: string, label: string, points: Series, hStart: number, hEnd:
 	const close = () => {
 		// Listed only when long enough AND reaching into the window (a run wholly in the lookback was the earlier digest's).
 		if (cur && cur.last - cur.start + 1 >= RUN_MIN && cur.last >= hStart && (!best || Math.abs(cur.peak) > Math.abs(best.z)))
-			best = { series: name, label, z: Math.round(cur.peak * 10) / 10, since: cur.start * H, direction: cur.dir > 0 ? "up" : "down", hours: cur.last - cur.start + 1 };
+			best = { series: name, label, z: Math.round(cur.peak * 10) / 10, since: cur.start * H, direction: cur.dir > 0 ? "up" : "down", hours: cur.last - cur.start + 1,
+				...(cur.start === hScan ? { since_clamped: true as const } : {}) };
 		cur = null;
 	};
 	for (let h = hScan; h < hEnd; h++) {

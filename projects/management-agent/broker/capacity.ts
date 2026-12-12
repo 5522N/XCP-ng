@@ -200,15 +200,17 @@ export type VmSlots = { n: number | null; size_gib: number | null; vcpus: number
  * "Room for <n> more VMs of the median size": the median RUNNING non-sandbox VM's RAM and vCPUs (the caller's list), counted
  * against RAM headroom (Ruling G: host total minus the host's own used figure) and against vCPU room under the 4:1 cap
  * (4 x threads minus the vCPUs already given). The tighter one wins (a tie is called RAM-bound). Never negative: a host
- * already past the cap has room for 0.
+ * already past the cap has room for 0. sandboxVcpus: the running sandboxes' vCPUs, committed on the host as their RAM is in
+ * the headroom (review Minor 3), though they are not counted in vm_vcpus or in the median size.
  */
-export function vmSlots(ram: RamHeadroom, vcpu: Capacity["vcpu"], vms: { vcpus: number; memory_gib: number }[] | null): VmSlots {
+export function vmSlots(ram: RamHeadroom, vcpu: Capacity["vcpu"], vms: { vcpus: number; memory_gib: number }[] | null, sandboxVcpus = 0): VmSlots {
 	const none = (why: string): VmSlots => ({ n: null, size_gib: null, vcpus: null, bound: null, why });
 	if ("why" in ram || !vms || !(vcpu.host_threads && vcpu.host_threads > 0) || vcpu.vm_vcpus === null) return none("XO unreadable: no RAM or vCPU figures");
 	const size = med(vms.map((v) => v.memory_gib).filter((x) => x > 0)), cpus = med(vms.map((v) => v.vcpus).filter((x) => x > 0));
 	if (size === null || cpus === null) return none("no running VMs to take a median size from");
 	const byRam = Math.max(0, Math.floor(ram.headroom_gib / size));
-	const byCpu = Math.max(0, Math.floor((VCPU_RATIO_CAP * vcpu.host_threads - vcpu.vm_vcpus) / cpus));
+	const sbx = Number.isFinite(sandboxVcpus) && sandboxVcpus > 0 ? sandboxVcpus : 0;
+	const byCpu = Math.max(0, Math.floor((VCPU_RATIO_CAP * vcpu.host_threads - vcpu.vm_vcpus - sbx) / cpus));
 	return { n: Math.min(byRam, byCpu), size_gib: r1(size), vcpus: r1(cpus), bound: byCpu < byRam ? "vcpu" : "ram" };
 }
 

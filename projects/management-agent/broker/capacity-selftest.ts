@@ -295,6 +295,13 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 	check("unusual: a 2-hour departure across the window start is listed with its real start; a run wholly before the window is not",
 		edge.list.length === 1 && edge.list[0].since === E - H && edge.list[0].hours === 2 && before.list.length === 0
 		&& longRun.list.length === 1 && longRun.list[0].since === E - 5 * H && longRun.list[0].hours === 6, j({ edge, before, longRun }));
+	// Review Important 1: a rise that began 3 days before the window reaches the scan's first hour (24 h before the window):
+	// since is the earliest hour seen, flagged since_clamped (hours then means "at least"); a run that starts inside the
+	// look-back carries no flag.
+	const rise = unusual({ series: [{ name: "hw.inlet", label: "x", points: hourly((d) => (d <= 3 ? 60 : noisy(d)), () => 60) }], from: E, to: E + 24 * H, hourOf: utcHour });
+	check("unusual: a departure older than the look-back is flagged since_clamped (since = the scan's first hour, hours at least 48)",
+		rise.list.length === 1 && rise.list[0].since === E - 24 * H && rise.list[0].since_clamped === true && rise.list[0].hours === 48
+		&& edge.list[0]?.since_clamped === undefined && longRun.list[0]?.since_clamped === undefined, j({ rise, edge: edge.list, longRun: longRun.list }));
 	const noHour = unusual({ series: [{ name: "hw.inlet", label: "x", points: hourly(noisy, () => 48) }], from: E + 10 * 60e3, to: E + 50 * 60e3, hourOf: utcHour });
 	check("unusual: a window with no complete hour judges nothing and says so (hours 0)", noHour.list.length === 0 && noHour.hours === 0, j(noHour));
 	// z = 2k / 2.965: k 6..10 give 4.0, 6.7, 4.7, 6.1, 5.4.
@@ -302,8 +309,9 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 	check("unusual: the top 3 by |z|, strongest first", j(many.list.map((u) => u.z)) === j([6.7, 6.1, 5.4]) && many.scored === 5, j(many.list));
 	// Ruling L noise bound: a pure-noise series (Gaussian AR(1) hourly noise, sigma far above the floor so the floor never
 	// helps) over 24 h is listed in at most 10 % of runs. Fixed seed (a small LCG), so the result is deterministic.
+	// mulberry32 (32-bit integer arithmetic through Math.imul and >>> 0: no float overflow, full period); review Minor 1.
 	let seed = 12345;
-	const rnd = () => (seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648;
+	const rnd = () => { seed = (seed + 0x6d2b79f5) >>> 0; let t = seed; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
 	const gauss = () => { let u0 = 0; while (!u0) u0 = rnd(); return Math.sqrt(-2 * Math.log(u0)) * Math.cos(2 * Math.PI * rnd()); };
 	const noiseRate = (phi: number, runs: number) => {
 		let hit = 0;
@@ -338,6 +346,9 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 	check("runway vm_slots: the median of an even count is the mean of the middle two (6 GiB, 3 vCPUs: 44 / 6 = 7)", even.size_gib === 6 && even.vcpus === 3 && even.n === 7, j(even));
 	const nox = vmSlots({ why: "VM list unreadable (XO not answering)" }, { host_threads: null, vm_vcpus: null, ratio: null, cpu_p95: null, why: "XO unreadable" }, null);
 	check("runway vm_slots: XO unreadable gives n null with a reason", nox.n === null && typeof nox.why === "string", j(nox));
+	// Review Minor 3: running sandboxes' vCPUs are already committed on the host (as their RAM is in the headroom).
+	const sbx = vmSlots(ram, vc(8, 6), [{ vcpus: 2, memory_gib: 4 }, { vcpus: 2, memory_gib: 8 }, { vcpus: 2, memory_gib: 16 }], 20);
+	check("runway vm_slots: running sandboxes' vCPUs count as committed ((32 - 6 - 20) / 2 = 3, now vCPU-bound)", sbx.n === 3 && sbx.bound === "vcpu", j(sbx));
 	const novm = vmSlots(ram, vc(8, 0), []);
 	check("runway vm_slots: no running VMs gives n null with a reason (no size to count in)", novm.n === null && typeof novm.why === "string", j(novm));
 
@@ -413,8 +424,9 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 			hourly1.length > 0 && hourly1.every((s) => s.steps.every((x) => x === "1h")), j(seen));
 		check("capacity route unusual: still read-only (no write call on the store)", writes === 0, `${writes}`);
 		const rwy = c?.runway;
-		check("capacity route runway: storage full_on from the forecast (about 50 days), vm_slots RAM-bound from the running non-sandbox median (44 / 6 = 7)",
-			rwy?.storage?.[0]?.uuid === SR && /^\d{4}-\d{2}-\d{2}$/.test(rwy.storage[0].full_on ?? "") && rwy.vm_slots?.n === 7 && rwy.vm_slots.bound === "ram" && rwy.vm_slots.size_gib === 6, j(rwy));
+		// RAM 44 / 6 = 7; vCPU (32 - 6 - 8 of the running sandbox) / 3 = 6: vCPU-bound.
+		check("capacity route runway: storage full_on from the forecast (about 50 days), vm_slots from the running non-sandbox median with the running sandbox's vCPUs committed (6, vCPU-bound)",
+			rwy?.storage?.[0]?.uuid === SR && /^\d{4}-\d{2}-\d{2}$/.test(rwy.storage[0].full_on ?? "") && rwy.vm_slots?.n === 6 && rwy.vm_slots.bound === "vcpu" && rwy.vm_slots.size_gib === 6, j(rwy));
 		// Thermal margin: hw.inlet against 60 C. Window p95 (23 judged hours incl. 3 at 50) = 50 -> 10; previous 4 weeks p95 = 42 -> 18.
 		check("capacity route runway: thermal margin from hourly p95 against the monitor's limit, with the 4-week change",
 			rwy?.thermal_margin?.sensor === "hw.inlet" && rwy.thermal_margin.margin_c === 10 && rwy.thermal_margin.change_4w === -8, j(rwy?.thermal_margin));
@@ -429,6 +441,7 @@ export async function capacityAmbitionsSelftest(check: (name: string, ok: boolea
 		const t0 = performance.now();
 		await capacityView(new URLSearchParams(), deps());
 		const ms = performance.now() - t0;
-		check("capacity route unusual: the whole answer with the scan stays well inside a second on this store", ms < 1000, `${Math.round(ms)} ms`);
+		// Generous on purpose (review Minor 6): a loaded Mac must not fail it; it catches only a runaway scan (~100 ms measured).
+		check("capacity route unusual: the whole answer with the scan stays under 5 s on this store", ms < 5000, `${Math.round(ms)} ms`);
 	} finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 }

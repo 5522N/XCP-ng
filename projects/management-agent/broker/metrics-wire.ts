@@ -493,6 +493,9 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 		watts: S(cur, "hw.psu.watts"),
 	}, to);
 	const hp = hourly?.points ?? new Map<string, Series>();
+	// Running sandboxes' vCPUs: committed on the host though left out of vm_vcpus (review Minor 3; vmSlots).
+	const sandboxVcpus = vmsR.status === "fulfilled" && Array.isArray(vmsR.value)
+		? vmsR.value.filter((v) => v && v.power_state === "Running" && Array.isArray(v.tags) && v.tags.includes("sandbox")).reduce((a, v) => a + (Number(v.vcpus) > 0 ? Number(v.vcpus) : 0), 0) : 0;
 	const scan = unusual({ series: scanList.map((x) => ({ ...x, points: hp.get(x.name) ?? [] })), from: hStart * HOUR_MS, to: hEnd * HOUR_MS });
 	// Thermal margin from the same hourly means: the judged hours against the 4 weeks before them.
 	const vals = (name: string, a: number, b: number) => (hp.get(name) ?? []).filter((p) => p.at >= a * HOUR_MS && p.at < b * HOUR_MS).map((p) => p.value);
@@ -501,7 +504,7 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 	const temps = Object.keys(limits ?? {});
 	const runway: CapacityRunway = {
 		storage: storageRunway(cap.storage, to),
-		vm_slots: vmSlots(cap.ram, cap.vcpu, xoOk ? running! : null),
+		vm_slots: vmSlots(cap.ram, cap.vcpu, xoOk ? running! : null, sandboxVcpus),
 		thermal_margin: thermalMargin(Object.fromEntries(temps.map((n) => [n, vals(n, hStart, hEnd)])), Object.fromEntries(temps.map((n) => [n, vals(n, hStart - 28 * 24, hStart)]))
 			, limits),
 	};
@@ -511,7 +514,7 @@ export async function capacityView(q: URLSearchParams, d: CapacityDeps): Promise
 			: scan.scored === 0
 			? "not enough history: no series has a week of same-hour readings in the 30 days before the window"
 			: `${scan.scored} series judged hour by hour against their own median at the same hour of day over the 30 days before (hourly means; robust z = deviation / (1.4826 x MAD), listed at |z| >= 3 for 2 hours or more)`,
-		runway: "storage dates from the 7-day forecast; VM slots from the median running non-sandbox VM, RAM headroom and at most 4 vCPUs per thread; thermal margin = critical limit (iLO) minus the hourly 95th percentile, against the 4 weeks before",
+		runway: "storage dates from the 7-day forecast; VM slots from the median running non-sandbox VM, RAM headroom and at most 4 vCPUs per thread (running sandboxes' vCPUs counted as committed); thermal margin = critical limit (iLO) minus the hourly 95th percentile, against the 4 weeks before",
 		cpu_p95: "host CPU = sum over running non-sandbox VMs of vm.<uuid>.cpu (percent of the VM's vCPUs) x vCPUs / host threads; 95th percentile over the window (no host CPU series exists)",
 		tier: steps.size ? `history read from the ${[...steps].sort().join(", ")} tier (raw within 48 h, else 5-minute or hourly means)` : "no history in the window",
 		...(srList === null ? { storage: "SR list unreadable (XO not answering)" } : {}) } };
