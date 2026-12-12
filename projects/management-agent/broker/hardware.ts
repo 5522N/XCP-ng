@@ -234,7 +234,7 @@ export function createHardware(d: HardwareDeps) {
 			if (!raw || typeof raw !== "object" || Array.isArray(raw) || !raw.st || typeof raw.st !== "object") throw new Error("not a hardware state object");
 			const f = fresh();
 			S = { ...f, ...raw, st: { ...f.st, ...raw.st, observedTicks: { ...f.st.observedTicks, ...raw.st.observedTicks } }, base: { ...f.base, ...raw.base },
-				baseHave: { ...f.baseHave, ...raw.baseHave }, prev: { hot: { ...raw.prev?.hot }, seenLog: { ...f.prev.seenLog, ...raw.prev?.seenLog } },
+				baseHave: { ...f.baseHave, ...raw.baseHave }, prev: { hot: { ...raw.prev?.hot }, seenLog: { ...f.prev.seenLog, ...raw.prev?.seenLog }, ...(typeof raw.prev?.postSince === "string" ? { postSince: raw.prev.postSince } : {}) }, // postSince: the POST suspension's start survives a broker restart
 				a2x: { ...f.a2x, ...raw.a2x },
 				rebasePending: Object.fromEntries(Object.entries(raw.rebasePending && typeof raw.rebasePending === "object" ? raw.rebasePending : {}).filter(([k]) => k === "fans" || k === "health" || k === "power").map(([k, v]) => [k, String(v).slice(0, 200)])),
 				rebaseDone: (Array.isArray(raw.rebaseDone) ? raw.rebaseDone : []).filter((x: any) => typeof x === "string").slice(-8), marks: { ...raw.marks }, active: { ...raw.active },

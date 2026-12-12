@@ -59,7 +59,13 @@ export type Baseline = {
  * the first page is adopted as history, so an old log never raises a storm of findings). It is compared as text and
  * never depends on the order the entries arrive in.
  */
-export type Prev = { hot: Record<string, number>; seenLog: { iml: string; iel: string } };
+/** postSince (2026-12-12 review): when the iLO first reported power On without FinishedPost in the current run of such
+ *  readings (ISO); absent when the server is up or off. Bounds how long thermal judging may stay suspended. */
+export type Prev = { hot: Record<string, number>; seenLog: { iml: string; iel: string }; postSince?: string };
+
+/** How long the server may report power On without FinishedPost before its temperatures and fans are judged again
+ *  (and an alert says it is stuck): a host stuck at a boot prompt must not lose its thermal cover for ever. */
+export const POST_JUDGE_AFTER_MS = 15 * 60e3;
 
 /** The ssacli default critical temperature, used for the A1b percentage of the controller (see pctOfCritical). */
 export const SSACLI_CRITICAL_C = 100;
@@ -191,9 +197,10 @@ function logKey(kind: "iml" | "iel", e: LogEntry): string {
  * An empty power state (the system document was not read) is NOT "not running": the readings are judged as before.
  */
 export function notRunningForThermal(p: Readings["power"]): boolean {
-	if (!p || p.state === "") return false;
-	if (p.state !== "On") return true;
-	return p.post !== "" && p.post !== "FinishedPost";
+	const state = String(p?.state ?? "").trim().toLowerCase(), post = String(p?.post ?? "").trim().toLowerCase();
+	if (state === "") return false;
+	if (state !== "on") return true;
+	return post !== "" && post !== "finishedpost";
 }
 
 export function pctOfCritical(r: Readings): number {
@@ -220,14 +227,24 @@ export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev)
 	// 2026-12-12: both CPUs at exactly their 70 C critical limit, every fan 0 %). They are not judged at all, exactly
 	// like a stale thermal read (the consecutive-critical counts are carried, never raised), so a power-on can never
 	// make an A1 by itself. An unread system document (empty power state) changes nothing: the readings are judged.
-	const notRunning = notRunningForThermal(r.power);
-	if (notRunning) add("thermal:post", "info", `the server is ${r.power.state === "On" ? `in its power-on self-test (${r.power.post || "no POST state"})` : `powered ${r.power.state.toLowerCase()}`}: temperatures and fans are not judged`);
+	// Review (2026-12-12): while the power reads On the suspension lasts at most POST_JUDGE_AFTER_MS from the first such
+	// reading (postSince, carried in prev); after that the readings are judged again and an alert says POST never ended.
+	const placeholder = notRunningForThermal(r.power);
+	const onInPost = placeholder && String(r.power.state).trim().toLowerCase() === "on";
+	const postSince = onInPost ? (prev.postSince ?? r.at) : undefined;
+	const stuck = onInPost && Date.parse(r.at) - Date.parse(postSince as string) >= POST_JUDGE_AFTER_MS;
+	const notRunning = placeholder && !stuck;
+	if (stuck) add("thermal:post-stuck", "alert", `the server has reported power On without finishing its self-test (${r.power.post || "no POST state"}) since ${postSince}: temperatures and fans are judged again`);
+	else if (notRunning) add("thermal:post", "info", `the server is ${onInPost ? `in its power-on self-test (${r.power.post || "no POST state"})` : `powered ${String(r.power.state).toLowerCase()}`}: temperatures and fans are not judged`);
 	const thermalStale = r.stale.includes("thermal") || r.stale.includes("ilo") || notRunning;
 	const iloStale = r.stale.includes("ilo");
 
 	// ---- temperatures ----
 	// hot counts consecutive readings at critical level per key; only two in a row make `critical` (the A1 trigger).
-	const hot: Record<string, number> = thermalStale ? { ...prev.hot } : {};
+	// Off or in POST (review item 1): the iLO sensors' consecutive-critical counts are DROPPED, not carried, so the first
+	// real reading after a power cycle starts again from one; the controller's count (ssacli, still judged) is carried.
+	const hot: Record<string, number> = notRunning ? (prev.hot.ctrl !== undefined ? { ctrl: prev.hot.ctrl } : {})
+		: thermalStale ? { ...prev.hot } : {};
 	// The controller's slot comes from ssacli, or from the baseline when ssacli no longer answers: a hung or vanished
 	// controller must keep its fixed limits and its offline rule, never fall back to the 90 % rule.
 	const slot = r.ctrl?.slot ?? base.ctrlSlot ?? null;
@@ -330,7 +347,7 @@ export function evaluate(r: Readings, cfg: HwConfig, base: Baseline, prev: Prev)
 	if (r.xen.length > 0) add("xen:mce", "alert", `Xen reports a hardware error: ${r.xen[0].slice(0, 160)}`);
 
 	findings.sort((a, b) => RANK[b.level] - RANK[a.level]);
-	return { findings, prev: { hot, seenLog }, newLog };
+	return { findings, prev: postSince !== undefined ? { hot, seenLog, postSince } : { hot, seenLog }, newLog };
 }
 
 // ---------------------------------------------------------------------------------------------------

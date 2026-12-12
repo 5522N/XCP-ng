@@ -105,6 +105,35 @@ export async function hardwareSelftest(check: (name: string, ok: boolean, detail
 		const a = evaluate(postR("", ""), cfg, base, fresh()), b = evaluate(postR("", ""), cfg, base, a.prev);
 		return b.findings.some((f) => f.key.startsWith("temp:") && f.level === "critical");
 	})());
+	// Review fixes (2026-12-12): dropped counts across a power cycle, a time bound while On, case, the controller path.
+	check("hw: a critical count from before a power-off is dropped: the first real reading after POST is alert, not critical", (() => {
+		const a = evaluate(postR("FinishedPost"), cfg, base, fresh()), b = evaluate(postR("FinishedPost"), cfg, base, a.prev); // critical, counts 2
+		const off = evaluate(postR("PowerOff", "Off"), cfg, base, b.prev), inPost = evaluate(postR("InPost"), cfg, base, off.prev);
+		const up = evaluate(postR("FinishedPost"), cfg, base, inPost.prev);
+		return b.findings.some((f) => f.level === "critical") && !up.findings.some((f) => f.level === "critical") && up.findings.some((f) => f.key.startsWith("temp:") && f.level === "alert");
+	})());
+	check("hw: On without FinishedPost for 15 minutes is judged again, with an alert thermal:post-stuck", (() => {
+		const at = (min: number) => new Date(Date.parse("2026-12-12T10:00:00Z") + min * 60e3).toISOString();
+		let p = fresh(); let last: ReturnType<typeof evaluate> | null = null;
+		for (const m of [0, 5, 10, 14]) { const r = postR("InPost"); r.at = at(m); last = evaluate(r, cfg, base, p); p = last.prev; }
+		const before = last!.findings;
+		const r15 = postR("InPost"); r15.at = at(15); const s15 = evaluate(r15, cfg, base, p);
+		return p.postSince === at(0) && lvl(before, "thermal:post") === "info" && lvl(s15.findings, "thermal:post-stuck") === "alert"
+			&& s15.findings.some((f) => f.key.startsWith("temp:")) && !s15.findings.some((f) => f.key === "thermal:post");
+	})());
+	check("hw: the POST timer starts again after FinishedPost (postSince cleared)", (() => {
+		const a = evaluate(postR("InPost"), cfg, base, fresh()), b = evaluate(postR("FinishedPost"), cfg, base, a.prev);
+		return a.prev.postSince !== undefined && b.prev.postSince === undefined;
+	})());
+	check("hw: power and POST states are compared without regard to case", (() => {
+		const f = evaluate(postR("finishedpost", "on"), cfg, base, fresh()).findings, g = evaluate(postR("inpost", "ON"), cfg, base, fresh()).findings;
+		return !f.some((x) => x.key === "thermal:post") && lvl(g, "thermal:post") === "info";
+	})());
+	check("hw: during POST a hot controller read by ssacli is still judged", (() => {
+		const r = postR("InPost"); r.ctrl = ctrlOf({ tempC: 81 });
+		const a = evaluate(r, cfg, base, fresh()), r2 = postR("InPost"); r2.ctrl = ctrlOf({ tempC: 82 });
+		return lvl(a.findings, "temp:ctrl") === "alert" && lvl(evaluate(r2, cfg, base, a.prev).findings, "temp:ctrl") === "critical";
+	})());
 	check("hw: pctOfCritical is 0 during POST and with the power off", pctOfCritical(postR("InPost")) === 0 && pctOfCritical(postR("PowerOff", "Off")) === 0 && pctOfCritical(postR("FinishedPost")) >= 1);
 	const one = evaluate(hotR(81), cfg, base, fresh());
 	check("hw: controller at 81 C on ONE reading is alert, not critical", lvl(one.findings, "temp:ctrl") === "alert" && one.prev.hot.ctrl === 1, show(one.findings));
