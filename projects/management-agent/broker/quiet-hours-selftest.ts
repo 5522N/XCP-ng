@@ -223,6 +223,65 @@ export async function quietHoursPlanChecks(check: Check, ctx: { hostWorld: (name
 		H.w.lock = undefined;
 		check("quiet hours: a held plan that cannot start at 09:00 (lock busy) keeps trying; its 45-min run window counts from 09:00, so it lapses at 09:45, not before",
 			s1 === "approved" && s2 === "approved" && d3.status === "expired" && !!d3.lapsed && !d3.job, J({ s1, s2, s3: d3.status }));
+		// Fix round 1 (important 1): exactly one push for the lapse, fixed text with the host-plan title, no summary or VM name.
+		await H.pp.poll();
+		const ps = H.sent.filter((x: any) => /quiet hours/.test(x.text));
+		check("quiet hours (fix 1): a held plan that lapses sends ONE push: title 'Host maintenance', fixed text saying it lapsed, no plan summary or VM name",
+			ps.length === 1 && ps[0].title === "Host maintenance" && ps[0].prio === 0 && ps[0].text === "Held for quiet hours, not started at 09:00: it lapsed. Open the console."
+			&& !/fit a fan|lab-1|xo|sbx-a/.test(ps[0].text), J(ps));
+	});
+
+	await guarded("quiet refused at 09:00", async () => {
+		// Fix round 1 (important 1): the 09:00 start refused at run time (an A1 episode opened overnight) → denied, one push.
+		const H = QW("qh-refused");
+		clock.t = local(14, 22, 0);
+		const id = await approved(H);
+		await status(() => H.pp.execute(id));
+		H.hs.hw = { ...H.hs.hw, a1_open: true };
+		clock.t = local(15, 9, 0);
+		await H.pp.poll();
+		await H.pp.poll();
+		const d = H.disk(id), ps = H.sent.filter((x: any) => /quiet hours/.test(x.text));
+		check("quiet hours (fix 1): a held plan refused at its 09:00 start (A1 open) is denied, starts nothing and sends ONE push ('the start was refused')",
+			d.status === "denied" && !d.job && H.w.lock === undefined && ps.length === 1 && ps[0].title === "Host maintenance"
+			&& ps[0].text === "Held for quiet hours, not started at 09:00: the start was refused. Open the console.", J({ s: d.status, ps }));
+	});
+
+	await guarded("quiet approve while a host plan runs", async () => {
+		// Fix round 1 (minor 3): approved at 23:00 while a host_guests_up is executing → held at approval all the same.
+		const H = QW("qh-approve-busy");
+		clock.t = local(14, 23, 0);
+		const id = await propose(H);
+		const run = "p-qhrunningguup2";
+		writeFileSync(join(H.w.dir, "plans", `${run}.json`), J({ id: run, key: "qh-run2", verb: "host_guests_up", args: {}, resolved: { plan: "p-x", guests: [] }, summary: "start guests",
+			created: new Date(clock.t).toISOString(), expires: new Date(clock.t + 86400_000).toISOString(), status: "executing",
+			job: { pid: process.pid, started: new Date(clock.t).toISOString(), log: join(H.w.dir, "plans", `${run}.log`), exitFile: join(H.w.dir, "plans", `${run}.exit`) } }));
+		await H.pp.approve(id, H.signFor(id));
+		const d = H.disk(id);
+		check("quiet hours (fix minor 3): a covered plan approved at 23:00 while another host plan is executing is held at approval (held_until the next 09:00, held_at set)",
+			d.status === "approved" && d.held_until === nine && typeof d.held_at === "string", J({ s: d.status, h: d.held_until, a: d.held_at }));
+	});
+
+	await guarded("quiet DST bound from held_at", async () => {
+		// Fix round 1 (minor 2): Europe/London autumn night. Approved 21:00 (not quiet: no hold), held at its execute at 21:31;
+		// held_until 09:00 is 13 h after the approval (> 12.5 h) but 12.5 h after the hold, so at 08:59 it is still held.
+		const oldTz = process.env.TZ;
+		try {
+			process.env.TZ = "Europe/London";
+			const H = QW("qh-dst");
+			clock.t = new Date(2027, 9, 30, 21, 0).getTime();
+			const id = await approved(H);
+			const before = H.disk(id).held_until;
+			clock.t = new Date(2027, 9, 30, 21, 31).getTime();
+			const ex = await status(() => H.pp.execute(id));
+			const d1 = H.disk(id);
+			clock.t = new Date(2027, 9, 31, 8, 59).getTime();
+			await H.pp.poll();
+			const d2 = H.disk(id);
+			const gapH = (Date.parse(d1.held_until) - Date.parse(d1.decision.at)) / 3600_000;
+			check("quiet hours (fix minor 2): on the autumn DST night a plan held at 21:31 (approved 21:00, held_until 13 h after approval) is still held at 08:59, not lapsed",
+				before === undefined && ex === "423" && gapH === 13 && d2.status === "approved" && !d2.lapsed, J({ before, ex, gapH, s: d2.status }));
+		} finally { if (oldTz === undefined) delete process.env.TZ; else process.env.TZ = oldTz; }
 	});
 
 	await guarded("quiet resume", async () => {

@@ -68,6 +68,9 @@ export type Plan = {
 	 *  ISO). `hold_reason` is the line shown with it. Neither is part of planDigest (they are not the approved content).
 	 *  While held the plan does not lapse; its RUN_WINDOW_MS counts from held_until. */
 	held_until?: string; hold_reason?: string;
+	/** Quiet hours (fix round 1, minor 2): when the hold was set (ISO). QUIET_HOLD_MAX_MS is measured from it, not from the
+	 *  approval, so a plan approved before 21:30 and held at its first execute after 21:30 keeps its hold on a 12.5 h DST night. */
+	held_at?: string;
 };
 
 /** W0.3: canonical JSON of a value as the plan FILE holds it: first a JSON round trip (undefined object fields dropped,
@@ -426,6 +429,17 @@ export function createPlans(d: Deps) {
 		}
 	};
 	const bad = (m: string) => new d.VerbError(400, m);
+	/** Quiet hours (fix round 1, important 1): ONE push when a plan held for quiet hours does not start at 09:00 (it lapsed,
+	 *  or the 09:00 start was refused or failed). Fixed text only (no plan summary, no VM names), at normal priority, with
+	 *  the verb's existing host-plan title (pushSpec: "Host maintenance" / "Firmware update"); push.ts scrubs site values as
+	 *  for every push. Each caller reaches it once per plan (a lapse or a refusal is a final status, saved first). Never throws. */
+	const quietNotStarted = (p: Plan, how: "it lapsed" | "the start was refused" | "the start failed") => {
+		try {
+			if (!d.push) return;
+			const title = pushSpec(p.verb)?.title ?? MAINT_PUSH_TITLE;
+			void Promise.resolve(d.push(0, title, `Held for quiet hours, not started at ${QUIET_TO}: ${how}. Open the console.`)).catch(() => {});
+		} catch { /* a push never stops the plan store */ }
+	};
 	const holder = (p: Plan) => `broker-plan:${p.id}`;
 	/** W0.6 (roadmap hygiene): LOG.md gets ONE line per plan, its final state (done, failed, denied, expired, lapsed or
 	 *  interrupted) with the summary and who approved it. The steps on the way (proposed, approved, executing, sent back to
@@ -487,10 +501,16 @@ export function createPlans(d: Deps) {
 		// Quiet hours: a held plan's run window starts at held_until, not at the approval, so it does not lapse overnight. A
 		// held_until is honoured only when it lies after the approval and at most QUIET_HOLD_MAX_MS later (a damaged or
 		// edited file cannot keep an approval alive for ever); otherwise the window counts from the approval as before.
+		// held_at (fix round 1, minor 2) must lie at or after the approval and is the base of the bound; a plan file without it
+		// is measured from the approval as before.
 		const approvedAt = Date.parse(p.decision?.at ?? ""), heldTo = Date.parse(String(p.held_until ?? ""));
-		const runFrom = Number.isFinite(heldTo) && heldTo > approvedAt && heldTo - approvedAt <= QUIET_HOLD_MAX_MS ? heldTo : approvedAt;
+		const heldAtRaw = Date.parse(String(p.held_at ?? "")), heldAt = Number.isFinite(heldAtRaw) && heldAtRaw >= approvedAt ? heldAtRaw : approvedAt;
+		const runFrom = Number.isFinite(heldTo) && heldTo > approvedAt && heldTo - heldAt <= QUIET_HOLD_MAX_MS ? heldTo : approvedAt;
 		if (p.status === "approved" && runFrom + RUN_WINDOW_MS < now()) {
 			p.status = "expired"; p.lapsed = new Date().toISOString(); save(p);
+			// Quiet hours (fix round 1, important 1): the owner approved it at night expecting a 09:00 start, and the agent's
+			// call already ended, so a held plan that lapses unstarted gets one push besides the LOG.md line.
+			if (typeof p.held_until === "string") quietNotStarted(p, "it lapsed");
 			d.logmd(`Approval lapsed** \`${p.id}\`: ${p.summary}. Approved but not started within ${RUN_WINDOW_MS / 60_000} min; nothing was changed.`).catch(() => {});
 		}
 		return p;
@@ -1078,10 +1098,11 @@ export function createPlans(d: Deps) {
 		const c = d.verifyApproval(assertion, `approve:${p.id}:${digest}`); // throws on anything wrong
 		markApproved(p, `${c.label} (${c.fingerprint})`, "passkey"); save(p);
 		note(`plan ${p.id} approved by the owner with passkey ${c.fingerprint} (Touch ID; content ${digest.slice(0, 8)}): ${p.summary}`);
-		// Quiet hours: shown as held at once (execute() holds it too). Not when another host plan is running or already
-		// queued: one host cycle at a time, so that one is refused at execute (423) instead of a second plan being queued
-		// behind the first (two queued plans would each wait for the other at 09:00).
-		if (HOST_CYCLE_VERBS.has(p.verb) && !otherHostPlan(p)) quietHold(p);
+		// Quiet hours: shown as held at once (execute() holds it too), also while another host plan is executing (fix round 1,
+		// minor 3: the held plan then waits for it at 09:00 as usual). Not when another covered plan is already queued: that
+		// one is refused at execute (423 "queued") instead of a second plan being queued behind the first (two queued plans
+		// would each wait for the other at 09:00).
+		if (HOST_CYCLE_VERBS.has(p.verb) && !queuedOther(p)) quietHold(p);
 		return p;
 	}
 	/** `opts.pendingOnly` (H19, agent-tools REVIEW-4): a caller withdrawing its own proposal (the agent's triage contain)
@@ -1144,6 +1165,8 @@ export function createPlans(d: Deps) {
 		return all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb)
 			&& (x.status === "executing" || x.status === "resuming" || (covered && x.status === "approved" && typeof x.held_until === "string")));
 	};
+	/** Another host plan held for quiet hours (queued), whatever `p` is (approve() uses it: one queued plan at a time). */
+	const queuedOther = (p: Plan): Plan | undefined => all().find((x) => x.id !== p.id && HOST_CYCLE_VERBS.has(x.verb) && x.status === "approved" && typeof x.held_until === "string");
 	const hostBusyError = (b: Plan) => new d.VerbError(423, b.status === "approved"
 		? `another host plan is queued for the end of quiet hours (${b.id}, ${b.verb}, held until ${String(b.held_until).slice(0, 16)}): execute this one after it has ended, or withdraw that one`
 		: `another host plan is running (${b.id}, ${b.verb}, ${b.status}): execute this one after it has ended`);
@@ -1156,7 +1179,7 @@ export function createPlans(d: Deps) {
 		const t = now();
 		if (!why || quietOff || !inQuietHours(new Date(t))) return false;
 		if (!(Date.parse(String(p.held_until ?? "")) > t)) {
-			p.held_until = nextQuietEnd(new Date(t)).toISOString(); p.hold_reason = why; save(p);
+			p.held_until = nextQuietEnd(new Date(t)).toISOString(); p.hold_reason = why; p.held_at = new Date(t).toISOString(); save(p);
 			note(`plan ${p.id} approved and held: ${why}; the broker starts it itself at ${p.held_until.slice(0, 16)}Z unless the owner withdraws it: ${p.summary}`);
 		}
 		return true;
@@ -2134,6 +2157,9 @@ export function createPlans(d: Deps) {
 	 *  withdrawal). Oldest approval first. A plan inside quiet hours again (a Mac asleep through the day) is held again by
 	 *  execute(); a busy lock (423) is tried again at the next poll until the plan's run window (from held_until) lapses.
 	 *  Never throws. */
+	const pushedNotStarted = new Set<string>();
+	// Fix round 1, minor 4 (documented, not changed): QUIET_HOURS_OFF=1 stops NEW holds; plans already held still wait for
+	// their held_until (09:00) and start then.
 	async function startHeld(): Promise<void> {
 		let held: Plan[];
 		try {
@@ -2145,8 +2171,14 @@ export function createPlans(d: Deps) {
 			try {
 				const r = await execute(p.id);
 				if (r.status === "executing") note(`plan ${p.id}: quiet hours over, started by the broker: ${p.summary}`);
+				// The job could not be started (execute marks the plan failed and returns it): one push (important 1).
+				else if (r.status === "failed") quietNotStarted(r, "the start failed");
 			} catch (e: any) {
 				noteOnce(`held:${p.id}:${e?.status ?? "x"}`, `plan ${p.id}: quiet hours over but not started yet (${clip(e)}); tried again at the next poll`);
+				// 423 (lock busy, another host plan running) is retried at the next poll; a lapse then pushes from load(). Any
+				// other answer (409: refused at run time and denied, binding changed; or an unexpected error) ends the plan's
+				// 09:00 start: one push per plan (pushedNotStarted), as the plan may stay approved after an unexpected error.
+				if (e?.status !== 423 && !pushedNotStarted.has(p.id)) { pushedNotStarted.add(p.id); quietNotStarted(p, "the start was refused"); }
 			}
 		}
 	}
