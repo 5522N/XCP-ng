@@ -100,7 +100,9 @@ session; hand-written incident entries in LOG.md go to zero; the owner's phone g
   its report then does not push at open (final review I2, re-review N2; the agent's copy of the verbs is cross-checked
   against `plans.ts pushSpec` in reports-test). A failed one with no push sent gets the report's own push: a refusal
   before the job acted (`refuse()` in both scripts), an owner's Stop before any guest went down, a job that died before its
-  first push. A missing or malformed count counts as none. `sent` also counts the jobs' progress pushes ("update started",
+  first push, an external termination (exit 143) of a `host_maintenance` run before its cycle was recorded or of a
+  `host_guests_up` run (which pushes nothing before its ending); a terminated cycle that was recorded is resumed by the
+  broker, not failed. A missing or malformed count counts as none. `sent` also counts the jobs' progress pushes ("update started",
   "guests shutting down"), so a failure after one is taken as pushed; every failed ending of the scripts after their first
   push therefore prints its own failure push (firmware-apply.sh's unexpected exit, which may leave the firmware applied,
   pushes `PUSH!` since N2). Named exceptions, silent in `on` after an earlier progress push: a `host_maintenance` resume
