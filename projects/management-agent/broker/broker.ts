@@ -45,6 +45,7 @@ import { guardSelftest } from "./guard-selftest.ts";
 import { hardwareSelftest } from "./hardware-selftest.ts";
 import { metricsSelftest } from "./metrics-selftest.ts";
 import { causesSelftest } from "./causes-selftest.ts";
+import { availabilitySelftest } from "./availability-selftest.ts";
 import { openMetrics, type Metrics } from "./metrics.ts";
 import { bootCheck, createSeen, createVmCollector, metricsView, MetricsQueryError } from "./metrics-wire.ts";
 import { createPush, vmNamesForScrub } from "./push.ts";
@@ -3304,6 +3305,8 @@ async function selftest(): Promise<number> {
 		await hardwareSelftest(check);
 		await metricsSelftest(check);
 		await causesSelftest(check);
+		// Roadmap 2.5/2.6: the outage store, detector and figures (availability-selftest.ts; scratch files only).
+		await availabilitySelftest(check);
 		await autopilotSelftest(check);
 		// The plan store's own checks (plans-selftest.ts: key namespaces, containment at dispatch, input limits, passkey store).
 		await plansSelftest(check);
