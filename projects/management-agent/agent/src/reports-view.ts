@@ -10,7 +10,8 @@
 // before the wiring) still renders:
 //   report.facts    Facts of reports-facts.ts (buildFacts), as returned
 //   report.insight  { memory: Memory (episodeMemory), next: { line, verb?, record? } | null (nextStep),
-//                     spoken: string (spokenLine), dropped: { line, why }[] (checkCause's dropped) or a number (a count) }
+//                     spoken: string (spokenLine), causeDropped: { count, reasons: string[] } (reports-wire.ts; absent when
+//                     none was dropped) }; an older `dropped` ({ line, why }[] or a count) is still read
 //   report.cause    string[]: checkCause's KEPT lines (at most three)
 // The dropped cause lines' TEXT is never served by any surface: only their count and the reasons (fixed words from
 // checkCause). report.dropped (alerts the engine did not keep, ITEMS_MAX) is a different count: `itemsDropped` here.
@@ -22,12 +23,14 @@
 // words) are passed on. Every reply also goes through scrubJson in ui.ts and mcp.ts.
 import type { Report, ReportsState } from "./reports.ts";
 
-export type ReportsMode = "off" | "observe" | "on";
+// One mode type everywhere: Task 5's (a type-only import: nothing of the wiring loads here).
+import type { ReportsMode } from "./reports-wire.ts";
+export type { ReportsMode };
 /** What the wiring hands the surfaces: the mode and the current state, or undefined while reports are not wired in. */
 export type ReportsSnapshot = { mode: ReportsMode; state: ReportsState } | undefined;
 
-/** A report id as the engine makes it: `rep-<epoch ms in base 36>-<n>`. */
-export const REPORT_ID_RE = /^rep-[a-z0-9]{1,14}-[0-9]{1,4}$/;
+/** A report id as the engine makes it (ruling Q): `r-<epoch ms in base 36><n in base 36>`; one pattern everywhere. */
+export const REPORT_ID_RE = /^r-[a-z0-9]{6,24}$/;
 /** Rows in the list. */
 export const LIST_MAX = 50;
 /** MCP reply cap (as sent: pretty-printed with one space). */
@@ -81,6 +84,12 @@ function insightOf(x: unknown): Insight {
 	const n = isObj(x.next) && typeof x.next.line === "string" ? x.next : null;
 	const next = n ? { line: str(n.line, 200), ...(typeof n.verb === "string" && /^[a-z_]{1,40}$/.test(n.verb) ? { verb: n.verb } : {}),
 		...(isObj(n.record) && num(n.record.ok) !== null && num(n.record.of) !== null ? { record: { verb: name(n.record.verb, 40), ok: n.record.ok, of: n.record.of } } : {}) } : null;
+	// Dropped cause lines: Task 5 stores insight.causeDropped = { count, reasons } (reasons: checkCause's fixed words, never
+	// a line's text). The older `dropped` shape ({ line, why }[] or a bare count) is still read; its line text is ignored.
+	const cd = isObj(x.causeDropped) ? x.causeDropped : null;
+	if (cd) return { memory, next, spoken: typeof x.spoken === "string" ? str(x.spoken, 300) : null,
+		dropped: num(cd.count) !== null ? Math.max(0, Math.floor(cd.count)) : 0,
+		why: arr(cd.reasons).filter((r) => typeof r === "string").map((r) => name(r, 120)).filter(Boolean).slice(0, 20) };
 	const d = x.dropped;
 	const list = arr(d).filter(isObj);
 	return { memory, next, spoken: typeof x.spoken === "string" ? str(x.spoken, 300) : null,
@@ -144,7 +153,7 @@ export function reportDetailView(snap: ReportsSnapshot, id: string) {
  *  a malformed or unknown id (mcp.ts turns that into an error reply). */
 export function reportsMcpView(snap: ReportsSnapshot, id: string | undefined) {
 	if (id === undefined) return reportsListView(snap);
-	if (!REPORT_ID_RE.test(id)) throw new Error("id: a report id such as rep-abc123-0 (from agent_reports)");
+	if (!REPORT_ID_RE.test(id)) throw new Error("id: a report id such as r-mio0a1b20 (from agent_reports)");
 	const d = reportDetailView(snap, id);
 	if (!d) throw new Error(`no report ${id}`);
 	const f = d.facts;

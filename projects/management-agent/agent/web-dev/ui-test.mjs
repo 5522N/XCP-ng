@@ -471,7 +471,7 @@ await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); aw
 // ---- Incident reports (roadmap 2.3, Task 6): the Watch tab's | REPORTS list and the report view with its swimlane timeline.
 // Fixtures (web-dev/fixtures.js MOCK_REPORTS): A closed on lab-a and lab-b with every kind of mark and a next-step verb;
 // B open on the host with no facts yet; C a closed known pattern with no verb. Guest text carries markup on purpose.
-const REP_A = "rep-mio0a1b2-0", REP_C = "rep-mio00001-0";
+const REP_A = "r-mio0a1b20", REP_C = "r-mio000010";
 for (const theme of ["dark", "light"]) {
 	await go(`file://${MOCK}#theme=${theme}&tab=watch`, 2200);
 	check(`reports (${theme}): the Watch tab lists the fixture reports under | REPORTS with the mode`,
@@ -572,7 +572,7 @@ const STYLE_AUDIT = String.raw`(() => {
 	};
 	return true;
 })()`;
-const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=rep-mio0a1b2-0"], ["network", "tab=network"]];
+const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["network", "tab=network"]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
 const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
 const colouredSeen = { dark: {}, light: {} };
@@ -598,7 +598,7 @@ if (process.env.UI_SHOT_DIR) {
 	const { writeFileSync, mkdirSync } = await import("node:fs");
 	mkdirSync(process.env.UI_SHOT_DIR, { recursive: true });
 	for (const theme of ["dark", "light"]) {
-		await go(`file://${MOCK}#theme=${theme}&tab=watch&focus=1&report=rep-mio0a1b2-0`, 2600);
+		await go(`file://${MOCK}#theme=${theme}&tab=watch&focus=1&report=r-mio0a1b20`, 2600);
 		const r = await send("Page.captureScreenshot", { format: "png" });
 		writeFileSync(join(process.env.UI_SHOT_DIR, `report-${theme}.png`), Buffer.from(r.result.data, "base64"));
 	}
@@ -671,7 +671,7 @@ check("served: an incident's why is shown as text, never as markup", (await ev(`
 check("served: failing lock/plan reads show as 'lock/plan reads failing since HH:MM UTC (N)', plain text", (await ev(`(() => { const e = document.querySelector("#incidents #incidents-reads"); return !!e && /^lock\\/plan reads failing since \\d\\d:\\d\\d UTC \\(15\\)$/.test(e.textContent) && e.children.length === 0 && !e.classList.contains("section-label"); })()`)) === true);
 check("served: the Incidents block, then the incident reports, sit between the standing duties and the feed", (await ev(`(() => { const labels = [...document.querySelectorAll("#tab-watch .section-label")].map((l) => l.textContent.split(" ·")[0]); return labels.join(); })()`)) === "standing duties,incidents,reports,feed");
 // Incident reports Task 6: the report view and its timeline (web/timeline.js, served as a root module) under the CSP.
-await ev(`document.querySelector('#reports tr.rep-row[data-id="rep-mio0a1b2-0"]').click(), true`); await wait(900);
+await ev(`document.querySelector('#reports tr.rep-row[data-id="r-mio0a1b20"]').click(), true`); await wait(900);
 check("served: the report view draws its timeline under the CSP (host plus two VM rows, the hatch painted by the pattern)",
 	(await ev(`document.querySelectorAll("#report-view svg.rep-tl .tl-row").length`)) === 3 && (await ev(`!!document.querySelector("#report-view svg.rep-tl pattern path")`)) === true);
 await ev(`document.querySelector("#report-back").click(), true`); await wait(500);

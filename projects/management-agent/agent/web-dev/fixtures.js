@@ -224,10 +224,10 @@ const MIN = 60_000;
 const atMin = (base, m) => new Date(Date.parse(base) + m * MIN).toISOString();
 const A_OPEN = iso(26), B_OPEN = iso(0.3), C_OPEN = iso(50);
 const REPORT_ROWS = {
-	a: { id: "rep-mio0a1b2-0", kind: "standard", status: "closed", scope: ["lab-a", "lab-b"], opened: A_OPEN, closed: atMin(A_OPEN, 22), minutes: 22, alerts: 2, guestsDown: 1,
+	a: { id: "r-mio0a1b20", kind: "standard", status: "closed", scope: ["lab-a", "lab-b"], opened: A_OPEN, closed: atMin(A_OPEN, 22), minutes: 22, alerts: 2, guestsDown: 1,
 		spoken: "VM incident closed after 22 minutes: health and autopilot, one guest down, seen two times before.", knownPattern: false },
-	b: { id: "rep-mio0z9y8-0", kind: "serious", status: "open", scope: "host", opened: B_OPEN, closed: null, minutes: null, alerts: 1, guestsDown: null, spoken: null, knownPattern: false },
-	c: { id: "rep-mio00001-0", kind: "standard", status: "closed", scope: ["lab-c"], opened: C_OPEN, closed: atMin(C_OPEN, 12), minutes: 12, alerts: 1, guestsDown: null,
+	b: { id: "r-mio0z9y80", kind: "serious", status: "open", scope: "host", opened: B_OPEN, closed: null, minutes: null, alerts: 1, guestsDown: null, spoken: null, knownPattern: false },
+	c: { id: "r-mio000010", kind: "standard", status: "closed", scope: ["lab-c"], opened: C_OPEN, closed: atMin(C_OPEN, 12), minutes: 12, alerts: 1, guestsDown: null,
 		spoken: "VM incident closed after 12 minutes: log sweep, guest state unknown, known pattern.", knownPattern: true },
 };
 /** One reading a minute over A's 30-minute span, rising from `min` to `max` and back (a placeholder curve). */
@@ -249,7 +249,7 @@ export const MOCK_REPORTS = {
 				outages: [{ vm: "lab-a", from: atMin(A_OPEN, 0), to: atMin(A_OPEN, 9), minutes: 9, cls: "unplanned", cause: "no answer to the health probe" },
 					{ vm: "lab-b", from: atMin(A_OPEN, 6), to: atMin(A_OPEN, 8), minutes: 2, cls: "planned", cause: "plan p-abcdefghij" }],
 				guestsDown: [{ vm: "lab-a", minutes: 9 }, { vm: "lab-b", minutes: 0 }] },
-			memory: { seen: 2, knownPattern: false, last: { id: "rep-mhzzzzzz-0", at: iso(26 + 72), minutes: 14, resolvedBy: "autopilot", cause: "probably the disk on lab-a filled" } },
+			memory: { seen: 2, knownPattern: false, last: { id: "r-mhzzzzzz0", at: iso(26 + 72), minutes: 14, resolvedBy: "autopilot", cause: "probably the disk on lab-a filled" } },
 			next: { line: "a clean reboot worked 3 of 3 times on this kind of episode", verb: "vm_clean_reboot", record: { verb: "vm_clean_reboot", ok: 3, of: 3 } },
 			cause: { lines: ["probably <b>x</b> the disk on lab-a filled", "the autopilot restart of lab-b followed it"], dropped: 1, why: ["named a VM outside this incident"] } },
 		[REPORT_ROWS.b.id]: { mode: "observe", ...REPORT_ROWS.b, links: [], serious: { kind: "hw-critical", at: B_OPEN }, itemsDropped: 0,

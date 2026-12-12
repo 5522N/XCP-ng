@@ -253,7 +253,7 @@ async function call(method: string, path: string, body?: unknown, timeoutMs?: nu
 // E049: names and ids go into the request path, so they are checked against the agent's own route patterns
 // (main.ts NAME, the submission and plan routes) before any request: a typo with "/" or "?" can no longer reach
 // another route, and a missing argument is a usage error instead of a request for ".../undefined".
-const REPORT_ID_RE = /^rep-[a-z0-9]{1,14}-[0-9]{1,4}$/; // src/reports-view.ts REPORT_ID_RE (the CLI imports nothing from src/)
+const REPORT_ID_RE = /^r-[a-z0-9]{6,24}$/; // src/reports-view.ts REPORT_ID_RE (the CLI imports nothing from src/)
 const LEDGER_ID_RE = /^[0-9a-f]{16}$/, CONV_RE = /^[a-z0-9][a-z0-9-]{0,40}$/, SUBMISSION_RE = /^\d{1,15}$/, PLAN_RE = /^p-[a-z0-9]{10,40}$/, COUNT_RE = /^\d{1,9}$/;
 function valid(what: string, v: string | undefined, re: RegExp, hint: string): string {
 	if (v !== undefined && re.test(v)) return v;
@@ -392,7 +392,7 @@ async function main(args: string[]) {
 		const id = args.shift();
 		if (args.length) { err("usage: cli.ts reports [ID]"); process.exit(2); }
 		if (id === undefined) for (const line of formatReports(await call("GET", "/api/view/reports"))) out(line);
-		else for (const line of formatReport(await call("GET", `/api/view/report/${valid("report id", id, REPORT_ID_RE, "rep-… from cli.ts reports")}`))) out(line);
+		else for (const line of formatReport(await call("GET", `/api/view/report/${valid("report id", id, REPORT_ID_RE, "r- and 6 to 24 lower-case letters or digits, from cli.ts reports")}`))) out(line);
 	} else if (cmd === "deny") {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });

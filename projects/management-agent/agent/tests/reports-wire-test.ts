@@ -544,5 +544,28 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
+// ---- integration with the surfaces (Task 6, ruling T): a state written by the real wiring renders through the views ----
+// reportsTick stores facts, insight (memory, next, spoken, causeDropped) and the kept cause lines; reports-view.ts must
+// read exactly those names: the id (ruling Q), the dropped count and its reason, the spoken line, and no cause text in MCP.
+{
+	const { reportsListView, reportDetailView, reportsMcpView } = await import("../src/reports-view.ts");
+	const KEPT = "probably KEPTCAUSE a full disk on lab-a", OUT = "lab-d DROPPEDCAUSE did it";
+	const h = harness("on", { answer: () => [KEPT, OUT] });
+	h.status = { health: { ok: false } };
+	await h.tick([item(T0, "health", "lab-a does not answer GUESTTEXT", "lab-a", "alert", "f1")], T0);
+	await h.tick([], T0 + 2 * MIN); // the triage answer lands
+	h.status = { health: { ok: true } };
+	await h.tick([], T0 + 20 * MIN);
+	const snap = { mode: "on" as const, state: structuredClone(h.state) };
+	const r: any = h.state.reports[0];
+	const l = reportsListView(snap), d = reportDetailView(snap, r.id), m = JSON.stringify(reportsMcpView(snap, r.id));
+	check("surfaces: the wired report is listed under its r- id with its spoken line",
+		l.reports.length === 1 && l.reports[0].id === r.id && /^r-[a-z0-9]{6,24}$/.test(l.reports[0].id) && l.reports[0].spoken === r.insight?.spoken && typeof l.reports[0].spoken === "string", JSON.stringify(l));
+	check("surfaces: the detail shows the kept cause line and the dropped count with its reason (from insight.causeDropped)",
+		!!d && d.cause.lines.join("|") === KEPT && d.cause.dropped === 1 && d.cause.why.length === 1 && /VM outside/.test(d.cause.why[0]) && !JSON.stringify(d).includes("DROPPEDCAUSE"), JSON.stringify(d?.cause));
+	check("surfaces: the MCP view carries no cause text (kept or dropped) and no alert text, only lengths",
+		!m.includes("KEPTCAUSE") && !m.includes("DROPPEDCAUSE") && !m.includes("GUESTTEXT") && JSON.parse(m).cause.line_chars[0] === KEPT.length && JSON.parse(m).cause.dropped === 1, m.slice(0, 400));
+}
+
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

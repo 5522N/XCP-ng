@@ -915,24 +915,27 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("reports view: an open report has no close and counts its minutes so far as null; a known pattern is marked",
 		b.closed === null && b.status === "open" && b.scope === "host" && c.knownPattern === true, JSON.stringify([b, c]));
 	check("reports view: list rows carry no item, fact or cause text", !GUEST_MARKERS.some((m) => JSON.stringify(l).includes(m)) && !JSON.stringify(l).includes("<b>x</b>"), JSON.stringify(l).slice(0, 300));
-	const many = { mode: "on" as const, state: { version: 1 as const, reports: Array.from({ length: 70 }, (_, i) => ({ ...structuredClone(REPORT_C), id: `rep-m${String(i).padStart(3, "0")}-0`, opened: T0 + i * 60_000 })) } };
+	const many = { mode: "on" as const, state: { version: 1 as const, reports: Array.from({ length: 70 }, (_, i) => ({ ...structuredClone(REPORT_C), id: `r-mx${String(i).padStart(3, "0")}0`, opened: T0 + i * 60_000 })) } };
 	const lm = reportsListView(many);
-	check("reports view: at most 50 rows, the newest", lm.reports.length === 50 && lm.reports[0].id === "rep-m069-0", `${lm.reports.length} ${lm.reports[0]?.id}`);
+	check("reports view: at most 50 rows, the newest", lm.reports.length === 50 && lm.reports[0].id === "r-mx0690", `${lm.reports.length} ${lm.reports[0]?.id}`);
 	check("reports view: no source (not wired yet) gives an empty list in mode off, never an error", JSON.stringify(reportsListView(undefined)) === JSON.stringify({ mode: "off", reports: [] }));
 	const odd = { mode: "on" as const, state: { version: 1 as const, reports: [{ ...structuredClone(REPORT_A), opened: Number.NaN, closed: Infinity, facts: "nonsense", insight: 7 } as any] } };
 	check("reports view: a malformed stored report does not throw (bad times are null, bad facts and insight are absent)", (() => { try { const r = reportsListView(odd).reports[0]; const d = reportDetailView(odd, REPORT_A.id)!; return r.opened === null && r.closed === null && r.guestsDown === null && d.facts === null && d.memory === null && d.next === null; } catch { return false; } })());
 
 	// ---- one report
-	check("reports view: a report id has the engine's shape (rep-<base36>-<n>)", REPORT_ID_RE.test(REPORT_A.id) && !REPORT_ID_RE.test("rep-../x") && !REPORT_ID_RE.test("rep-A-0") && !REPORT_ID_RE.test("p-abcdefghij"));
+	check("reports view: a report id has the engine's shape (r-<base36>, ruling Q)", REPORT_ID_RE.test(REPORT_A.id) && !REPORT_ID_RE.test("r-../xyz12") && !REPORT_ID_RE.test("r-ABCDEF0") && !REPORT_ID_RE.test("r-abc") && !REPORT_ID_RE.test("rep-mio0a1b2-0") && !REPORT_ID_RE.test("p-abcdefghij"));
 	const d = reportDetailView(snap(), REPORT_A.id)!;
 	check("reports view: the detail has facts, memory, next step, spoken line and the kept cause lines",
 		d.facts?.plans?.[0]?.id === "p-abcdefghij" && d.facts.complete === true && d.memory?.seen === 2 && d.next?.verb === "vm_clean_reboot" && d.spoken === a.spoken
 		&& d.cause.lines.length === 1 && d.cause.lines[0] === REPORT_A.cause![0], JSON.stringify(d).slice(0, 400));
 	check("reports view: dropped cause lines are counted with their reasons, never their text", d.cause.dropped === 1 && d.cause.why[0] === "named a VM outside this incident" && !JSON.stringify(d).includes("DROPPEDLINE"), JSON.stringify(d.cause));
-	check("reports view: a dropped count stored as a number is shown as that count", reportDetailView(snap(), REPORT_C.id)!.cause.dropped === 2);
+	check("reports view: insight.causeDropped { count, reasons } is read (Task 5's stored shape)", reportDetailView(snap(), REPORT_C.id)!.cause.dropped === 2 && d.cause.dropped === 1);
+	{ const old = { mode: "on" as const, state: { version: 1 as const, reports: [{ ...structuredClone(REPORT_A), insight: { ...(REPORT_A.insight as any), causeDropped: undefined, dropped: [{ line: "DROPPEDLINE x", why: "empty" }] } }] } };
+		const od = reportDetailView(old, REPORT_A.id)!;
+		check("reports view: the older dropped shape ({ line, why }[]) is still counted, its line text never served", od.cause.dropped === 1 && od.cause.why[0] === "empty" && !JSON.stringify(od).includes("DROPPEDLINE")); }
 	check("reports view: the detail keeps the alerts (for the console, which sets them as text) and counts the items not kept", d.items.length === 3 && d.items[0].text.includes("GUESTSECRET") && d.itemsDropped === 4);
 	check("reports view: the engine's bookkeeping is not served (pushed, logged, triage, overflowKeys)", !/"pushed"|"logged"|"triage"|"overflowKeys"|"abcdef"/.test(JSON.stringify(d)), Object.keys(d).join());
-	check("reports view: an unknown or malformed id gives null", reportDetailView(snap(), "rep-nope-0") === null && reportDetailView(snap(), "../x") === null && reportDetailView(undefined, REPORT_A.id) === null);
+	check("reports view: an unknown or malformed id gives null", reportDetailView(snap(), "r-nope00") === null && reportDetailView(snap(), "../x") === null && reportDetailView(undefined, REPORT_A.id) === null);
 	const db = reportDetailView(snap(), REPORT_B.id)!;
 	check("reports view: an open report without facts has facts null and an empty cause", db.facts === null && db.cause.lines.length === 0 && db.cause.dropped === 0 && db.items.length === 1);
 
@@ -966,7 +969,7 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("mcp: agent_reports lists the reports and returns one by id, guest and cause text as lengths only",
 		JSON.parse(toolText(r0)).reports?.length === 3 && JSON.parse(toolText(r1)).id === REPORT_A.id && !GUEST_MARKERS.some((m) => toolText(r1).includes(m)) && !GUEST_MARKERS.some((m) => toolText(r0).includes(m))
 		&& !toolText(r1).includes("the disk on lab-a filled") && !toolText(r1).includes("PASTCAUSE"), toolText(r1).slice(0, 200));
-	const rBad = await callR({ id: "../etc" }), rNone = await callR({ id: "rep-nope-0" });
+	const rBad = await callR({ id: "../etc" }), rNone = await callR({ id: "r-nope00" });
 	check("mcp: agent_reports refuses a malformed id and says when no report has the id", (!!rBad.error || rBad.result?.isError === true) && (rNone.result?.isError === true || !!rNone.error), JSON.stringify([rBad, rNone]).slice(0, 300));
 	const listR = (await (async () => { const req = fakeReq("POST"), res = fakeRes(); const done = mcpR.handle(req, res); req.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })); req.emit("end"); await done; return JSON.parse(res.body); })()).result?.tools ?? [];
 	check("mcp: agent_reports is listed, read only, with an optional id", listR.some((t: any) => t.name === "agent_reports" && !(t.inputSchema.required ?? []).length && t.inputSchema.properties.id));
@@ -980,7 +983,7 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	try {
 		const ui = createUi({ ...uiDeps(fakeHarness(), undefined), reports: snap } as any);
 		const get = async (p: string) => { const r = fakeRes(); const handled = await ui.handleAuthed(fakeReq("GET"), r, new URL(`http://agent${p}`)); return { handled, status: r.status, body: r.body ? JSON.parse(r.body) : null }; };
-		const gl = await get("/api/view/reports"), gd = await get(`/api/view/report/${REPORT_A.id}`), g404 = await get("/api/view/report/rep-nope-0"), g400 = await get("/api/view/report/REP-x");
+		const gl = await get("/api/view/reports"), gd = await get(`/api/view/report/${REPORT_A.id}`), g404 = await get("/api/view/report/r-nope00"), g400 = await get("/api/view/report/REP-x");
 		check("ui: /api/view/reports serves the list from the agent's own state (no broker call)", gl.status === 200 && gl.body.reports.length === 3 && gl.body.mode === "observe" && !urls.length, JSON.stringify([gl.status, urls]));
 		check("ui: /api/view/report/<id> serves the report with facts and cause", gd.status === 200 && gd.body.id === REPORT_A.id && gd.body.facts.plans.length === 1 && gd.body.cause.dropped === 1, JSON.stringify(gd).slice(0, 200));
 		check("ui: an unknown report is 404, a malformed id 400", g404.status === 404 && (g400.status === 400 || g400.status === 404), JSON.stringify([g404.status, g400.status]));
@@ -989,6 +992,7 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 		check("ui: without a reports source the list is empty in mode off (an older wiring never fails the Watch tab)", rr.status === 200 && JSON.parse(rr.body).reports.length === 0 && !urls.length, rr.body);
 	} finally { globalThis.fetch = realFetch; }
 	const mainSrc3 = (await import("node:fs")).readFileSync(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("main.ts: reportsNow returns the mode and the state file (ruling T), never undefined", /function reportsNow\(\)[^{]*\{[\s\S]{0,200}loadReports\(REPORTS_STATE,[\s\S]{0,120}return \{ mode: REPORTS, state \}/.test(mainSrc3));
 	check("main.ts passes a reports getter to both the console and the MCP endpoint", /createUi\(\{[^\n]*reports: /.test(mainSrc3) && /reports: \(\) => reportsNow\(\)/.test(mainSrc3));
 }
 

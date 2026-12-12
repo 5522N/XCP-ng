@@ -67,7 +67,7 @@ const TOOLS = [
 		inputSchema: { type: "object", properties: { vm: { type: "string", minLength: 1, maxLength: 200, description: "the VM's name (omit for every VM)" }, days: { type: "integer", enum: [7, 30], description: "7 (default) or 30" } } } },
 	// Incident reports (roadmap 2.3, Task 6; reports-view.ts reportsMcpView): read only. Guest-derived text and cause lines (ruling R) as lengths only.
 	{ name: "agent_reports", description: "Incident reports (one per episode of alerts, written by the agent itself): without an id, the list (newest first, open ones first: kind, status, scope, opened, closed, minutes, alert count, guests down, a one-sentence spoken summary, known pattern); with an id, one report: the facts built in code (plans with id, verb and status; autopilot, guard and hardware actions and iLO lines with their times and text LENGTHS only; temperature min and max; VM outages and guests down with minutes), the episode memory, the next step with its track record, and the cause: at most three model lines, labelled probably, fact-checked against the facts, given as their LENGTHS only (line_chars; a past episode's cause as cause_chars), with dropped lines counted and the reasons given. Alert texts and cause lines are given as lengths only: the owner reads them in the console or with cli.ts reports ID. Read only.",
-		inputSchema: { type: "object", properties: { id: { type: "string", pattern: "^rep-[a-z0-9]{1,14}-[0-9]{1,4}$", description: "a report id from the list (omit for the list)" } } } },
+		inputSchema: { type: "object", properties: { id: { type: "string", pattern: "^r-[a-z0-9]{6,24}$", description: "a report id from the list (omit for the list)" } } } },
 	// Phase 11 (PHASE11.md): sandboxes for harnesses. The conversation name is the OWNER (default claude-code), as in the
 	// agent: a harness sees and changes only its own owner's sandboxes. There is deliberately no exec tool here: output from
 	// inside a sandbox stays out of MCP replies (AGENTS.md rule 4); a harness runs commands through `sbx exec` (its shell).
@@ -216,7 +216,7 @@ export function createMcp(d: Deps) {
 			}
 			case "agent_reports": {
 				const id = a?.id === undefined ? undefined : String(a.id);
-				if (id !== undefined && !REPORT_ID_RE.test(id)) throw new RpcError(-32602, "id: a report id such as rep-abc123-0 (from agent_reports)");
+				if (id !== undefined && !REPORT_ID_RE.test(id)) throw new RpcError(-32602, "id: a report id such as r-mio0a1b20 (from agent_reports)");
 				return reportsMcpView(d.reports?.(), id);
 			}
 			case "agent_entries": { const cn = convName(a?.conversation); return entriesView(await d.entries(cn, int(a?.after, 0, 0, 1e15), int(a?.limit, 50, 1, 200)), cn); }
