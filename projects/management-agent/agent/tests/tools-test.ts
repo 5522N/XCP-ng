@@ -944,8 +944,13 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("agent_reports view: one report carries facts as counts, times and names, and guest text only as lengths",
 		!GUEST_MARKERS.some((m) => m1s.includes(m)) && m1.items[0].text_chars > 10 && m1.items[0].text === undefined && m1.facts.actions[0].text_chars > 0 && m1.facts.iloLines[0].text_chars > 0
 		&& m1.facts.outages[0].cause_chars > 0 && m1.facts.outages[0].vm === "lab-a" && m1.facts.plans[0].verb === "vm_start" && m1.facts.guestsDown[0].minutes === 9, m1s.slice(0, 500));
-	check("agent_reports view: temperatures are min and max only (no points), the cause keeps its checked lines and counts the dropped",
-		m1.facts.temps[0].points === undefined && m1.facts.temps[0].max === 24 && m1.cause.lines[0] === REPORT_A.cause![0] && m1.cause.dropped === 1, m1s.slice(0, 500));
+	check("agent_reports view: temperatures are min and max only (no points); the cause gives its lines' lengths and the dropped count",
+		m1.facts.temps[0].points === undefined && m1.facts.temps[0].max === 24 && m1.cause.lines === undefined && JSON.stringify(m1.cause.line_chars) === JSON.stringify([REPORT_A.cause![0].length])
+		&& m1.cause.dropped === 1 && m1.cause.why[0] === "named a VM outside this incident", m1s.slice(0, 500));
+	// Ruling R: cause lines (current and past) are model text written from guest data: lengths only in MCP.
+	check("agent_reports view: no cause text anywhere in the reply (current kept line, past cause), only lengths",
+		!m1s.includes(REPORT_A.cause![0]) && !m1s.includes("the disk on lab-a filled") && !m1s.includes("PASTCAUSE") && m1.memory.last.cause === undefined
+		&& m1.memory.last.cause_chars === "probably the PASTCAUSE disk".length && m1.memory.seen === 2, m1s.slice(0, 500));
 	check("agent_reports view: no control character in the reply", !/[\u0000-\u001f]/.test(m1s.replace(/\\u001b/g, "")) && !m1s.includes("\\u001b"));
 	const big = { mode: "on" as const, state: { version: 1 as const, reports: [{ ...structuredClone(REPORT_A), items: Array.from({ length: 200 }, (_, i) => ({ at: new Date(T0 + i).toISOString(), duty: "health", level: "alert" as const, text: "x".repeat(400), scope: "lab-a" })) }] } };
 	const mb = JSON.stringify(reportsMcpView(big, REPORT_A.id), null, 1);
@@ -958,8 +963,9 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 		req.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agent_reports", arguments: args } })); req.emit("end"); await done; return JSON.parse(res.body);
 	};
 	const r0 = await callR({}), r1 = await callR({ id: REPORT_A.id });
-	check("mcp: agent_reports lists the reports and returns one by id, guest text as lengths only",
-		JSON.parse(toolText(r0)).reports?.length === 3 && JSON.parse(toolText(r1)).id === REPORT_A.id && !GUEST_MARKERS.some((m) => toolText(r1).includes(m)) && !GUEST_MARKERS.some((m) => toolText(r0).includes(m)), toolText(r1).slice(0, 200));
+	check("mcp: agent_reports lists the reports and returns one by id, guest and cause text as lengths only",
+		JSON.parse(toolText(r0)).reports?.length === 3 && JSON.parse(toolText(r1)).id === REPORT_A.id && !GUEST_MARKERS.some((m) => toolText(r1).includes(m)) && !GUEST_MARKERS.some((m) => toolText(r0).includes(m))
+		&& !toolText(r1).includes("the disk on lab-a filled") && !toolText(r1).includes("PASTCAUSE"), toolText(r1).slice(0, 200));
 	const rBad = await callR({ id: "../etc" }), rNone = await callR({ id: "rep-nope-0" });
 	check("mcp: agent_reports refuses a malformed id and says when no report has the id", (!!rBad.error || rBad.result?.isError === true) && (rNone.result?.isError === true || !!rNone.error), JSON.stringify([rBad, rNone]).slice(0, 300));
 	const listR = (await (async () => { const req = fakeReq("POST"), res = fakeRes(); const done = mcpR.handle(req, res); req.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })); req.emit("end"); await done; return JSON.parse(res.body); })()).result?.tools ?? [];

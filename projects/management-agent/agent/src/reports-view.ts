@@ -17,8 +17,9 @@
 //
 // Guest-derived text (alert texts, action and iLO lines, outage causes) reaches the console as data, which it sets with
 // textContent only; the MCP view replaces it with its length (AGENTS.md rule 4), like agent_activity and agent_availability.
-// Kept cause lines (model output, fact-checked against the facts), the spoken line and the next-step line (fixed words)
-// are passed on. Every reply also goes through scrubJson in ui.ts and mcp.ts.
+// The console and the CLI show the kept cause lines (model output, fact-checked against the facts) as text; MCP gives every
+// cause line, current and past, as its length only (controller ruling R). The spoken line and the next-step line (fixed
+// words) are passed on. Every reply also goes through scrubJson in ui.ts and mcp.ts.
 import type { Report, ReportsState } from "./reports.ts";
 
 export type ReportsMode = "off" | "observe" | "on";
@@ -138,7 +139,7 @@ export function reportDetailView(snap: ReportsSnapshot, id: string) {
 }
 
 /** agent_reports: without an id the list (the same rows: names, times, counts, fixed-word spoken line); with an id one
- *  report where every guest-derived text is replaced by its length (`*_chars`), temperatures are min/max only, and the
+ *  report where every guest-derived text and every cause line (current and past, ruling R) is replaced by its length (`*_chars`), temperatures are min/max only, and the
  *  reply is cut to MCP_MAX (items dropped from the end first, then actions and iLO lines; `truncated: true`). Throws on
  *  a malformed or unknown id (mcp.ts turns that into an error reply). */
 export function reportsMcpView(snap: ReportsSnapshot, id: string | undefined) {
@@ -150,6 +151,11 @@ export function reportsMcpView(snap: ReportsSnapshot, id: string | undefined) {
 	const out: any = {
 		...d,
 		items: d.items.map(({ text, ...rest }) => ({ ...rest, text_chars: text.length })),
+		// Controller ruling R: cause lines (this report's kept lines and a past report's) are model text written from guest
+		// data: lengths only here. The reasons for dropped lines are checkCause's fixed words and pass.
+		cause: { line_chars: d.cause.lines.map((l) => l.length), dropped: d.cause.dropped, why: d.cause.why },
+		memory: d.memory ? (() => { const { last, ...m } = d.memory; if (!last) return m; const { cause, ...l } = last;
+			return { ...m, last: { ...l, ...(typeof cause === "string" ? { cause_chars: cause.length } : {}) } }; })() : null,
 		facts: f ? { span: f.span, complete: f.complete, missing: f.missing, plans: f.plans,
 			actions: f.actions.map((a) => ({ at: a.at, source: a.source, text_chars: a.text.length })),
 			iloLines: f.iloLines.map((a) => ({ at: a.at, log: a.log, text_chars: a.text.length })),
