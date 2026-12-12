@@ -31,6 +31,9 @@ import { join } from "node:path";
 export type Proc = { pid: number; user: string | null; cpu: number; mem: number; etime: string; command: string };
 export type Watched = { unit: string; active: string; sub: string; enabled: string | null; since: string | null; restartable: boolean };
 export type Monthly = { month: string | null; result: "ok" | "failed" | "retried_ok" | "news_wait" | "not_targeted" | null; detail: string | null };
+/** The Azure Arc agent's state: only the three words `azcmagent show` prints for "Agent Status", "absent" (no agent
+ *  installed) or "unknown" (anything else, or not read). Guest text never reaches the entry beyond these words. */
+export type InventoryArc = "Connected" | "Disconnected" | "Expired" | "absent" | "unknown";
 export type Manager = "dnf" | "pacman" | "apt" | "windows-update";
 export type InventoryVm = {
 	vm: string; uuid: string; kind: "linux" | "windows";
@@ -48,6 +51,8 @@ export type InventoryVm = {
 	units: { failed: string[]; watched: Watched[] };
 	ports: { proto: "tcp" | "udp"; local: string; process: string | null }[];
 	windows?: { reboot_pending: boolean | null; defender_sig_age_days: number | null; last_hotfix: string | null; stopped_auto_services: string[] };
+	/** Azure Arc agent status (an entry stored before this field existed has none: read it as "unknown"). */
+	arc: InventoryArc;
 	last_ok?: InventoryVm;
 };
 /** One unit's state as the guest reported it (systemd unit, or Windows service), kept per VM so the watched list can be
@@ -108,6 +113,7 @@ echo "== failed"; systemctl --failed --no-legend --plain 2>/dev/null | head -50
 echo "== units"; systemctl show --timestamp=unix -p Id,ActiveState,SubState,UnitFileState,ActiveEnterTimestamp '*' 2>/dev/null | head -24000
 echo "== unit_files"; systemctl list-unit-files --no-legend --plain 2>/dev/null | head -4000
 echo "== ports"; S ss -H -tulnp 2>/dev/null | head -120
+echo "== arc"; if command -v azcmagent >/dev/null 2>&1; then S azcmagent show 2>/dev/null | grep -m1 'Agent Status' | cut -c1-200; else echo absent; fi
 `;
 // The ps lines carry etimes (seconds) so the parser can drop processes only seconds old: the collector's own ssh
 // session (sshd, the login's systemd, bash) otherwise tops the CPU list, since ps's %CPU is a lifetime average.
@@ -166,6 +172,7 @@ J 'stopped' { @(Get-CimInstance Win32_Service -Filter "StartMode='Auto' AND Stat
 J 'services' { @(Get-CimInstance Win32_Service | ForEach-Object { '{0}|{1}|{2}' -f $_.Name, $_.State, $_.StartMode } | Select-Object -First 1500) }
 J 'procs' { $cores = [math]::Max(1, [int](Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors); $tot = [double](Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize * 1024; $now = Get-Date; $perf = @{}; Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object { $_.IDProcess -gt 0 } | ForEach-Object { $perf[[int]$_.IDProcess] = [double]$_.PercentProcessorTime }; $all = @(Get-Process -IncludeUserName | Where-Object { $_.Id -gt 4 } | ForEach-Object { $age = if ($_.StartTime) { [int]($now - $_.StartTime).TotalSeconds } else { -1 }; $e = if ($age -ge 0) { $t = New-TimeSpan -Seconds $age; '{0}-{1:00}:{2:00}:{3:00}' -f $t.Days, $t.Hours, $t.Minutes, $t.Seconds } else { '' }; [ordered]@{ pid = $_.Id; user = [string]$_.UserName; cpu = [math]::Round($(if ($perf.ContainsKey($_.Id)) { $perf[$_.Id] } else { 0 }) / $cores, 1); mem = [math]::Round($_.WorkingSet64 / $tot * 100, 1); age = $age; etime = $e; command = [string]$_.ProcessName } }); [ordered]@{ cpu = @($all | Sort-Object { $_.cpu } -Descending | Select-Object -First 20); mem = @($all | Sort-Object { $_.mem } -Descending | Select-Object -First 20) } }
 J 'ports' { $pn = @{}; Get-Process | ForEach-Object { $pn[[int]$_.Id] = $_.ProcessName }; $f = { param($a, $p) if ($a -like '*:*') { "[$a]:$p" } else { "$($a):$p" } }; @(@(Get-NetTCPConnection -State Listen | ForEach-Object { 'tcp|' + (& $f $_.LocalAddress $_.LocalPort) + '|' + $pn[[int]$_.OwningProcess] }) + @(Get-NetUDPEndpoint | ForEach-Object { 'udp|' + (& $f $_.LocalAddress $_.LocalPort) + '|' + $pn[[int]$_.OwningProcess] }) | Sort-Object -Unique | Select-Object -First 120) }
+"== arc"; try { $a = (Get-Command azcmagent -ErrorAction SilentlyContinue).Source; if (-not $a) { $f = "$env:ProgramFiles\AzureConnectedMachineAgent\azcmagent.exe"; if (Test-Path $f) { $a = $f } }; if ($a) { ([string](& $a show 2>$null | Select-String 'Agent Status' | Select-Object -First 1)).Trim() } else { 'absent' } } catch { 'unknown' }
 J 'disks' { @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' | ForEach-Object { [ordered]@{ mount = [string]$_.DeviceID; size = [int64]$_.Size; free = [int64]$_.FreeSpace } }) }
 "== end"
 `;
@@ -341,8 +348,20 @@ export type Parsed = {
 	disks: InventoryVm["disks"]; processes: InventoryVm["processes"]; failed: string[]; ports: InventoryVm["ports"];
 	/** undefined when the unit (or service) listing was not read whole: then the watched units resolve "unknown",
 	 *  never "not-found" (a failed listing is not evidence that a unit is missing). */
-	windows?: InventoryVm["windows"]; unit_states: Record<string, UnitState> | undefined; notes: string[]; complete: boolean;
+	windows?: InventoryVm["windows"]; arc: InventoryArc; unit_states: Record<string, UnitState> | undefined; notes: string[]; complete: boolean;
 };
+
+/** The Arc agent's status from the text of the `== arc` section. Guest text is untrusted: the first non-empty line is
+ *  cut to 200 characters and accepted only as "absent" or as an "Agent Status : <word>" line whose word is one of
+ *  Connected, Disconnected, Expired; anything else (or no section) is "unknown", and the line itself is never kept. */
+export function parseArcStatus(section: string): InventoryArc {
+	const line = String(section ?? "").replace(/\r/g, "").split("\n").map((l) => l.trim()).find((l) => l !== "");
+	if (line === undefined) return "unknown";
+	const t = line.slice(0, 200);
+	if (t === "absent") return "absent";
+	const m = t.match(/^Agent Status\s*:\s*(Connected|Disconnected|Expired)$/);
+	return m ? (m[1] as InventoryArc) : "unknown";
+}
 
 /** Parse a Linux script's output (INV_DNF / INV_PACMAN / INV_APT). `now` (ms) dates the apt lists' age. */
 export function parseLinux(text: string, clean: Clean = plainClean, now = Date.now()): Parsed {
@@ -421,7 +440,7 @@ export function parseLinux(text: string, clean: Clean = plainClean, now = Date.n
 		load: la.length === 3 && la.every((x) => Number.isFinite(x)) ? [la[0], la[1], la[2]] : null,
 		memory: mem.has("MemTotal") && mem.has("MemAvailable") ? { total_mib: Math.round(mem.get("MemTotal")! / 1024), available_mib: Math.round(mem.get("MemAvailable")! / 1024) } : null,
 		disks, processes: { top_cpu: parsePs(s.get("ps_cpu")?.lines ?? [], clean), top_mem: parsePs(s.get("ps_mem")?.lines ?? [], clean) },
-		failed, ports: parseSs(s.get("ports")?.lines ?? [], clean),
+		failed, ports: parseSs(s.get("ports")?.lines ?? [], clean), arc: parseArcStatus((s.get("arc")?.lines ?? []).join("\n")),
 		unit_states: unitsWhole ? parseUnits(unitLines, fileLines, clean) : undefined, notes, complete,
 	};
 }
@@ -500,6 +519,7 @@ export function parseWindows(text: string, clean: Clean = plainClean, now = Date
 		failed: [],
 		ports: ports.map((p) => (typeof p === "string" ? p.match(/^(tcp|udp)\|([^|]{1,80})\|([^|]{0,64})$/) : null)).filter((m): m is RegExpMatchArray => !!m).slice(0, PORTS_MAX)
 			.map((m) => ({ proto: m[1] as "tcp" | "udp", local: clean(m[2], 64), process: m[3] ? clean(m[3], 40) : null })),
+		arc: parseArcStatus((s.get("arc")?.lines ?? []).join("\n")),
 		windows: { reboot_pending: reboot, defender_sig_age_days: def && Number.isInteger(def.age) ? def.age : null, last_hotfix: lastHotfix, stopped_auto_services: stopped },
 		unit_states, notes, complete: s.has("end"),
 	};
@@ -622,7 +642,7 @@ export function emptyEntry(vm: InvVmInfo, policy: InventoryVm["policy"], at: str
 	return { vm: vm.name, uuid: vm.uuid, kind, status: "skipped", collected_at: at, stale: true, policy,
 		os: { pretty: null, kernel_running: null, kernel_installed: null, kernel_current: null, ...(kind === "windows" ? { build: null } : {}) },
 		patch: { manager: kind === "windows" ? "windows-update" : familyOf(vm.distro), pending: null, security: null, reboot_needed: null, last_update: null, pending_list: [], monthly: { month: null, result: null, detail: null } },
-		uptime_s: null, load: null, memory: null, disks: [], processes: { top_cpu: [], top_mem: [] }, units: { failed: [], watched: [] }, ports: [] };
+		uptime_s: null, load: null, memory: null, disks: [], processes: { top_cpu: [], top_mem: [] }, units: { failed: [], watched: [] }, ports: [], arc: "unknown" };
 }
 /** Why a VM is not read, or "" when it is a target. Sandboxes trust only the sandbox key; a Linux guest whose
  *  distribution has no script is named. */
@@ -665,7 +685,7 @@ export function entryFromRead(vm: InvVmInfo, policy: InventoryVm["policy"], at: 
 	if (!p.os.pretty && !p.os.kernel_running && !p.os.build) return { entry: { ...e, status: "failed", detail: clean(["the inventory script printed no system data", ...p.notes].join("; "), 400) } };
 	const cut = r.incomplete ? `read cut off by the ${r.incomplete}` : !p.complete ? "the script's end marker is missing (output cut short)" : "";
 	const entry: InventoryVm = { ...e, status: cut ? "incomplete" : "ok", os: p.os, patch: { ...p.patch, monthly: e.patch.monthly },
-		uptime_s: p.uptime_s, load: p.load, memory: p.memory, disks: p.disks, processes: p.processes, units: { failed: p.failed, watched: [] }, ports: p.ports,
+		uptime_s: p.uptime_s, load: p.load, memory: p.memory, disks: p.disks, processes: p.processes, units: { failed: p.failed, watched: [] }, ports: p.ports, arc: p.arc,
 		...(p.windows ? { windows: p.windows } : {}) };
 	const detail = [cut, ...p.notes].filter(Boolean).join("; ");
 	if (detail) entry.detail = clean(detail, 400);
@@ -683,7 +703,8 @@ export function viewOf(rec: StoredVm, cfg: any, now: number, monthly: Monthly, p
 	const one = (e: InventoryVm, st: Record<string, UnitState> | undefined, isLastOk: boolean): InventoryVm => {
 		const at = e.collected_at ? Date.parse(e.collected_at) : NaN;
 		const units = watchedUnitsFor(cfg, e.vm);
-		return { ...e, policy: policy ?? e.policy, stale: isLastOk || !Number.isFinite(at) || now - at > STALE_MS,
+		// `arc` is missing from an entry stored before the field existed: read it as "unknown".
+		return { ...e, arc: e.arc ?? "unknown", policy: policy ?? e.policy, stale: isLastOk || !Number.isFinite(at) || now - at > STALE_MS,
 			patch: { ...e.patch, monthly }, units: { failed: e.units.failed, watched: resolveWatched(units, st, e.kind) } };
 	};
 	const v = one(rec.entry, rec.unit_states, false);
