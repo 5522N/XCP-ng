@@ -499,7 +499,8 @@ export function releasedKeys(reports: readonly Report[], ids: readonly string[])
 /** Final review M8: the triage state with its cursor moved back to just before the first released alert in the feed, when
  *  the cursor has already passed it (a masked alert lets triagePlan move past it). The alerts in between that were
  *  investigated are in `seen` (by text, 6 h), so the re-scan takes only what was never taken. Returns `st` itself when
- *  nothing needs to move (no released alert in the feed, or the cursor still before it). */
+ *  nothing needs to move (no released alert in the feed, or the cursor still before it). A cursor no longer in the feed
+ *  is never replaced (re-review N1): only lastAt, the time fallback triagePlan then uses, is lowered. */
 export function rewindTriage<S extends { lastAt: string; cursor?: { at: string; duty: string; text: string } }>(items: readonly any[], released: ReadonlySet<string>, st: S): S {
 	const k = items.findIndex((i) => i && i.level === "alert" && released.has(itemKey(i)));
 	if (k < 0) return st;
@@ -507,8 +508,19 @@ export function rewindTriage<S extends { lastAt: string; cursor?: { at: string; 
 	const ci = c ? items.findIndex((i) => i && i.at === c.at && i.duty === c.duty && i.text === c.text) : -1;
 	// The cursor is found before the first released alert: triagePlan will reach it (no need to move).
 	if (ci >= 0 && ci < k) return st;
-	// No cursor (or one trimmed from the feed): the time fallback must not pass it either.
+	// No cursor: triagePlan's time fallback compares with ">"; when lastAt is still before the released alert it reaches it.
 	if (ci < 0 && !c && typeof items[k].at === "string" && st.lastAt < items[k].at) return st;
+	// Re-review N1: a cursor trimmed from the feed (it keeps 300 items). triagePlan then scans by TIME (">=" against
+	// lastAt), never by position, so a cursor set here at items[k - 1] would turn the scan into a positional one and skip
+	// any alert before the released one that is still waiting (lastAt is kept no later than an alert left waiting, so the
+	// time scan would have taken it). Mirror the fallback instead: nothing moves while lastAt <= the released alert's
+	// time; otherwise only lastAt is lowered, to just before it (the trimmed cursor stays and is still not found). Alerts
+	// between the new lastAt and the old one that were already investigated are in `seen` (6 h).
+	if (ci < 0 && c) {
+		if (typeof items[k].at !== "string" || !Number.isFinite(Date.parse(items[k].at))) return st;
+		if (st.lastAt <= items[k].at) return st;
+		return { ...st, lastAt: new Date(Date.parse(items[k].at) - 1).toISOString() };
+	}
 	const prev = k > 0 ? items[k - 1] : undefined;
 	const { cursor: _c, ...rest } = st;
 	if (prev && typeof prev.at === "string") {

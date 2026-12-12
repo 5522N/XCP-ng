@@ -615,6 +615,35 @@ const pushTitles = (b: ReturnType<typeof fakeBroker>) => b.notifies.map((n) => n
 	rmSync(dir, { recursive: true, force: true });
 }
 
+// ---- Re-review N1: the cursor item has been trimmed from the 300-item feed when a dropped ask is released. The rewind
+// must not set a cursor at the item before the released alert (a positional scan from there skipped an alert left
+// waiting before it); it mirrors triagePlan's time fallback instead.
+{
+	const a = item(T0, "health", "lab-a disk filling", "lab-a", "alert", "n1a"); // left waiting by an earlier tick
+	const inf = item(T0 + MIN, "health", "lab-b note", "lab-b", "info");
+	const r = item(T0 + 2 * MIN, "backups", "nightly backup failed (n1)", undefined, "alert", "n1r"); // the released alert
+	const feed = [a, inf, r];
+	const rep = { id: "r-n1test0001", items: [r] } as unknown as Report;
+	const released = releasedKeys([rep], [rep.id]);
+	const gone = { at: iso(T0 - 60 * MIN), duty: "health", text: "trimmed from the feed" };
+	// Case 1: lastAt kept no later than the waiting alert A (triagePlan's rule), cursor trimmed.
+	const st1 = { lastAt: a.at, seen: {} as Record<string, string>, cursor: gone };
+	const rw1 = rewindTriage(feed, released, st1 as any);
+	const p1 = nextBatch(feed, rw1 as any, T0 + 3 * MIN);
+	const t1 = (p1.plan?.todo ?? []).map((i: any) => i.text);
+	check("N1: trimmed cursor, lastAt before the released alert: the rewind changes nothing and triage takes both A and R",
+		rw1 === (st1 as any) && t1.includes(a.text) && t1.includes(r.text), JSON.stringify({ rw1, t1 }));
+	// Case 2: lastAt already past the released alert (it was masked when the time scan moved on), A waiting after it.
+	const a2 = item(T0 + 5 * MIN, "health", "lab-a disk filling (n1 case 2)", "lab-a", "alert", "n1a2");
+	const feed2 = [inf, r, a2];
+	const st2 = { lastAt: iso(T0 + 4 * MIN), seen: {} as Record<string, string>, cursor: gone };
+	const rw2 = rewindTriage(feed2, released, st2 as any);
+	const p2 = nextBatch(feed2, rw2 as any, T0 + 6 * MIN);
+	const t2 = (p2.plan?.todo ?? []).map((i: any) => i.text);
+	check("N1: trimmed cursor, lastAt past the released alert: only lastAt is lowered (cursor kept) and triage takes R and the later A",
+		(rw2 as any).cursor === gone && (rw2 as any).lastAt < r.at && t2.includes(r.text) && t2.includes(a2.text), JSON.stringify({ rw2, t2 }));
+}
+
 // ---- Final review I3: the reports step never holds up the triage pick (a hung broker; one overall deadline; own busy flag)
 {
 	const MAX = 200;
