@@ -35,7 +35,8 @@ export function tempStats(cur: Series, prev: Series): TempStats {
 		prev_mean: pm === null ? null : r1(pm),
 		change: m !== null && pm !== null ? r1(m - pm) : null,
 	};
-	if (out.change === null) out.note = "no earlier data";
+	// Only say "no earlier data" when there IS current data to compare; an empty current window has nothing to say.
+	if (out.change === null && c.length) out.note = "no earlier data";
 	return out;
 }
 
@@ -43,14 +44,14 @@ export type Forecast = { growth_per_day: number | null; days_to_full: number | n
 
 /**
  * Storage forecast: least-squares line through the last 7 days of used-bytes samples, extended to the SR's size.
- * Fewer than 3 days between the first and last usable sample (or fewer than 2 samples) is "not enough history": a line
+ * Fewer than 3 days between the first and last usable sample (or fewer than 3 samples: two points always fit a line) is "not enough history": a line
  * through a few hours of data swings wildly and would raise false alarms in the first days after deploy. A flat or
  * falling line gives no days_to_full (null), never a negative or infinite figure. days_to_full is measured from the
  * fitted value at the newest sample and never below 0 (an SR already at its size is 0 days from full).
  */
 export function storageForecast(samples: Series, sizeBytes: number, now: number): Forecast {
 	const s = clean(samples).filter((p) => p.at >= now - 7 * DAY && p.at <= now).sort((a, b) => a.at - b.at);
-	if (s.length < 2 || s[s.length - 1].at - s[0].at < 3 * DAY) return { growth_per_day: null, days_to_full: null, note: "not enough history" };
+	if (s.length < 3 || s[s.length - 1].at - s[0].at < 3 * DAY) return { growth_per_day: null, days_to_full: null, note: "not enough history" };
 	// Work in days from the first sample: keeps the sums small enough that float error cannot matter.
 	const t0 = s[0].at;
 	const xs = s.map((p) => (p.at - t0) / DAY), ys = s.map((p) => p.value);
@@ -75,10 +76,14 @@ export function hostCpuP95(vmCpu: { vcpus: number; series: Series }[], hostThrea
 	const buckets = new Map<number, number>();
 	for (const vm of vmCpu ?? []) {
 		if (!(vm.vcpus > 0)) continue;
+		// Average this VM's samples within a minute first: if the collector drifts and gives one VM two samples in a
+		// bucket (and none in the next), summing them would double that minute and understate the next.
+		const per = new Map<number, { sum: number; n: number }>();
 		for (const p of clean(vm.series)) {
-			const k = Math.floor(p.at / 60e3);
-			buckets.set(k, (buckets.get(k) ?? 0) + (p.value * vm.vcpus) / hostThreads);
+			const k = Math.floor(p.at / 60e3), e = per.get(k) ?? { sum: 0, n: 0 };
+			e.sum += p.value; e.n++; per.set(k, e);
 		}
+		for (const [k, e] of per) buckets.set(k, (buckets.get(k) ?? 0) + ((e.sum / e.n) * vm.vcpus) / hostThreads);
 	}
 	if (!buckets.size) return null;
 	const v = [...buckets.values()].sort((a, b) => a - b);
@@ -118,6 +123,7 @@ export type CapacityInput = {
 	from: number; to: number;
 	temps: Record<"inlet" | "cpu1" | "cpu2" | "ctrl", { cur: Series; prev: Series }>;
 	/** null when XO could not be read: RAM and vCPU fields then carry a reason, the metrics parts still answer. */
+	// The caller passes RUNNING VMs only (vm_vcpus and the RAM sums count every VM given).
 	xo: { host_threads: number; host_mem: { total_gib: number; used_gib: number } | null; vms: { vcpus: number; memory_gib: number; mean_used_mib: number | null; cpu: Series }[] } | null;
 	srs: SrInput[];
 	watts: Series;
@@ -142,7 +148,7 @@ export function buildCapacity(input: CapacityInput, now: number): Capacity {
 	const vcpu: Capacity["vcpu"] = xo
 		? (() => {
 			const vm_vcpus = xo.vms.reduce((a, v) => a + (v.vcpus > 0 ? v.vcpus : 0), 0);
-			return { host_threads: xo.host_threads > 0 ? xo.host_threads : null, vm_vcpus, ratio: xo.host_threads > 0 ? r1(vm_vcpus / xo.host_threads) : null, cpu_p95: hostCpuP95(xo.vms.map((v) => ({ vcpus: v.vcpus, series: v.cpu })), xo.host_threads) };
+			return { host_threads: xo.host_threads > 0 ? xo.host_threads : null, vm_vcpus, ratio: xo.host_threads > 0 ? Math.round((100 * vm_vcpus) / xo.host_threads) / 100 : null, cpu_p95: hostCpuP95(xo.vms.map((v) => ({ vcpus: v.vcpus, series: v.cpu })), xo.host_threads) };
 		})()
 		: { host_threads: null, vm_vcpus: null, ratio: null, cpu_p95: null, why: "XO unreadable" };
 	const storage = input.srs.map((s) => ({
