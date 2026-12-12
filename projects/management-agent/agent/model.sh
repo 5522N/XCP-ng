@@ -29,9 +29,10 @@
   while IFS= read -r line || [[ -n $line ]]; do
     [[ $line =~ '^[[:space:]]*(#|$)' ]] && continue          # comment or blank line
     # Keys: AGENT_MODEL*, AGENT_COMPACT*, AGENT_LOGSWEEP*, (phase 9) AGENT_INVENTORY* and (Wave 1 speed task 2)
-    # AGENT_IDLE_COMPACT* and (Wave 1 speed task 4b) AGENT_INCIDENTS and (roadmap 2.3) AGENT_REPORTS; any other line is refused.
-    if [[ ! $line =~ '^(AGENT_(MODEL|COMPACT|LOGSWEEP|INVENTORY|IDLE_COMPACT)[A-Z0-9_]*|AGENT_INCIDENTS|AGENT_REPORTS)=(.*)$' ]]; then
-      print -u2 "model.sh: malformed line in $f (want AGENT_MODEL...=value, AGENT_COMPACT...=value, AGENT_LOGSWEEP...=value, AGENT_INVENTORY...=value, AGENT_IDLE_COMPACT=value, AGENT_INCIDENTS=value or AGENT_REPORTS=value): ${line[1,60]}"
+    # AGENT_IDLE_COMPACT* and (Wave 1 speed task 4b) AGENT_INCIDENTS and (roadmap 2.3) AGENT_REPORTS and (roadmap 2.4)
+    # AGENT_DIGEST; any other line is refused.
+    if [[ ! $line =~ '^(AGENT_(MODEL|COMPACT|LOGSWEEP|INVENTORY|IDLE_COMPACT)[A-Z0-9_]*|AGENT_INCIDENTS|AGENT_REPORTS|AGENT_DIGEST)=(.*)$' ]]; then
+      print -u2 "model.sh: malformed line in $f (want AGENT_MODEL...=value, AGENT_COMPACT...=value, AGENT_LOGSWEEP...=value, AGENT_INVENTORY...=value, AGENT_IDLE_COMPACT=value, AGENT_INCIDENTS=value, AGENT_REPORTS=value or AGENT_DIGEST=value): ${line[1,60]}"
       return 1
     fi
     k=$match[1] v=$match[3]
@@ -55,6 +56,7 @@
   [[ -n ${AGENT_IDLE_COMPACT_IDLE_S-} ]] || typeset -g AGENT_IDLE_COMPACT_IDLE_S=300
   [[ -n ${AGENT_INCIDENTS-} ]] || typeset -g AGENT_INCIDENTS=observe
   [[ -n ${AGENT_REPORTS-} ]] || typeset -g AGENT_REPORTS=observe
+  [[ -n ${AGENT_DIGEST-} ]] || typeset -g AGENT_DIGEST=on
 
   # An Ollama model name: name[:tag], optionally namespace/name; letters, digits, . _ - only.
   if [[ ! ${AGENT_MODEL-} =~ '^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9._-]+)?(:[A-Za-z0-9._-]+)?$' ]]; then
@@ -139,6 +141,12 @@
   # would run an unknown value as observe; refusing it here means a typo is seen at up.sh instead.
   if [[ $AGENT_REPORTS != (observe|on|off) ]]; then
     print -u2 "model.sh: AGENT_REPORTS in $f must be observe, on or off: '$AGENT_REPORTS'"
+    return 1
+  fi
+  # Daily and weekly digest (roadmap 2.4; agent/src/digest-wire.ts digestMode): on (the default) or off. The container
+  # would run an unknown value as on; refusing it here means a typo is seen at up.sh instead.
+  if [[ $AGENT_DIGEST != (on|off) ]]; then
+    print -u2 "model.sh: AGENT_DIGEST in $f must be on or off: '$AGENT_DIGEST'"
     return 1
   fi
   return 0

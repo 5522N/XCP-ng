@@ -10,6 +10,7 @@
 //   panels.js      status tags, rail host summary, host / backups / log / watch tabs
 //   approvals.js   plans waiting for the owner (Touch ID)
 //   layout.js      resizable panel and focus mode
+//   digest.js      DIGEST tab: the live view since the owner last looked, and the stored daily and weekly digests
 //   app.js         (this file) conversations and their live stream, tabs, keyboard, refresh loop
 //
 // Data sources (all same-origin; the session cookie authenticates; writes carry X-Requested-With):
@@ -24,7 +25,7 @@
 // renderer escapes first and only then adds a fixed set of tags.
 //
 // Keys (ignored while typing in a field, and with ⌘/Ctrl/Alt): F fleet · N network (M too, the old map key) · E 3d · H host ·
-// B backups · L log · W watch · Z focus mode · / search the fleet · j/k move · Enter inspect · x tick · [ ] previous /
+// B backups · L log · W watch · D digest · Z focus mode · / search the fleet · j/k move · Enter inspect · x tick · [ ] previous /
 // next VM in the inspector · 1-8 inspector sections (8 = history) · Esc closes the inspector.
 
 import { $, $$, h, api, md, openStream, hooks, oneOf, ago } from "./core.js";
@@ -35,6 +36,7 @@ import { renderScene3d } from "./scene3d.js";
 import { renderStatusTags, renderHostMini, renderHost, renderBackups, renderLog, renderWatch } from "./panels.js";
 import { approvals, renderApprovals } from "./approvals.js";
 import { initLayout, toggleFocusMode, setFocusMode, notify } from "./layout.js";
+import { renderDigest, digestOpened } from "./digest.js";
 import { fleet } from "./model.js";
 
 // ---- conversations and the live stream -----------------------------------------------------------------------
@@ -210,7 +212,7 @@ function askAbout(names, text) {
 }
 
 // ---- panel tabs ------------------------------------------------------------------------------------------------
-const RENDER = { fleet: renderFleet, network: renderNetwork, "3d": renderScene3d, host: renderHost, backups: renderBackups, log: renderLog, watch: renderWatch };
+const RENDER = { fleet: renderFleet, network: renderNetwork, "3d": renderScene3d, host: renderHost, backups: renderBackups, log: renderLog, watch: renderWatch, digest: renderDigest };
 // A stored name that is not a tab (an old version's tab, or an inherited name such as "constructor") would leave
 // $("#tab-…") null and break the panel on every load until the storage entry is removed: fall back to the fleet (E083).
 // The old "map" tab became "network" in phase 9.
@@ -220,6 +222,9 @@ function showTab(name) {
 	// A tab change closes the inspector: on a narrow panel it covers the tab body, so the new tab would stay hidden
 	// behind it. (The network tab's VM chips open it again on top of the network tab.)
 	if (name !== tab && inspectorOpen()) closeInspector(false);
+	// Opening the Digest tab from another tab starts its live view from the owner's last look again; a repaint (the same
+	// tab shown again, or the 60 s refresh) keeps the start it opened with (digest.js).
+	if (name === "digest" && name !== tab) digestOpened();
 	tab = name; lsSet("vmh-tab", name);
 	$$(".tabs .nav-item[data-tab]").forEach((b) => { const on = b.dataset.tab === name; b.classList.toggle("active", on); b.setAttribute("aria-current", on ? "page" : "false"); });
 	$$(".tab-body").forEach((s) => { s.hidden = s.id !== `tab-${name}`; });
@@ -300,7 +305,7 @@ document.addEventListener("keydown", (ev) => {
 	if (tab === "fleet" && fleetKey(ev)) { ev.preventDefault(); return; }
 	if (ev.key === "/") { ev.preventDefault(); if (tab !== "fleet") showTab("fleet"); setTimeout(() => $("#fleet-q")?.focus(), 0); return; }
 	if (ev.key === "z" || ev.key === "Z") { toggleFocusMode(); return; }
-	const k = { f: "fleet", n: "network", m: "network", e: "3d", h: "host", b: "backups", l: "log", w: "watch" }[ev.key.toLowerCase()];
+	const k = { f: "fleet", n: "network", m: "network", e: "3d", h: "host", b: "backups", l: "log", w: "watch", d: "digest" }[ev.key.toLowerCase()];
 	if (k) showTab(k);
 });
 

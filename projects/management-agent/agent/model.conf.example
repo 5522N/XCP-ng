@@ -68,6 +68,11 @@ AGENT_INCIDENTS=observe
 # "off": no reports. Needs up.sh.
 AGENT_REPORTS=observe
 
+# Optional. The daily and weekly digest (roadmap 2.4; agent/src/digest-wire.ts): "on" (the default) builds a digest of the
+# 24 hours to 09:00 local every day and of the week to Monday 09:00, stores it in the agent's volume (daily kept 90 days,
+# weekly 104 weeks) for the console, MCP and the CLI, and never pushes it. "off": no builds. Needs up.sh.
+AGENT_DIGEST=on
+
 # Optional. The hourly log sweep (agent/src/logsweep.ts), in which this model classifies new kinds of journal
 # message: 0 = findings go to the Watch feed as info only (observe mode, the default); 1 = "act" and critical findings
 # become alerts, which triage investigates. Switch to 1 after reading some real verdicts.

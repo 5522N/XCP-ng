@@ -43,6 +43,9 @@ services:
       # logged to LOG.md marked "(observe)"; pushes and triage as before), "on" (one push per report, triage once per report,
       # the broker's alive gate) or "off". An unknown value runs as observe (model.sh refuses it first).
       REPORTS: ${AGENT_REPORTS:-observe}
+      # Daily and weekly digest (model.conf AGENT_DIGEST; src/digest-wire.ts): "on" (the default: built at 09:00 local, the
+      # weekly on Mondays, stored in /data/digests, never pushed) or "off" (no builds; the tab and tool say "digest off").
+      DIGEST: ${AGENT_DIGEST:-on}
       # Log sweep findings: "1" = alerts (notified to triage), "0" = Watch-feed info only (observe mode; model.conf).
       LOGSWEEP_ALERTS: ${AGENT_LOGSWEEP_ALERTS:-0}
       # Windows guests' event-log findings as alerts too (0 = Watch-feed info only, their own observe mode).
