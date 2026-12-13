@@ -189,7 +189,12 @@ Since stage 2 the broker's own page is the ONLY place a plan is approved or a pa
 - **The broker re-checks every approval before it runs a plan** (`plans.ts` `approvalProofRefusal`, from the plan file as it
   stands): a passkey approval needs its kept assertion to verify for `approve:<id>:<current content digest>` with a passkey
   from the store or the retired file (inside its time bounds), at the broker's origin (the console's old origin only for
-  approvals dated before stage 2's deploy); a policy approval needs a policy rule that may approve the verb. Otherwise the
+  approvals dated before stage 2's deploy); a policy approval needs a policy rule that may approve the verb AND must meet,
+  in the broker's own state at run time, the condition that let policy approve it (`policyStateRefusal`): a live delegation
+  window that covers the plan's conversation and VM (vm_exec, vm_setup), the caller's own sandbox or a current guard finding
+  (vm_contain, never the XO VM), the rotation's own key (restore_test; `RESTORE_POLICY=auto` is checked by the restore job's
+  start), the caller's own sandbox (sandbox_reset, sandbox_create with the quota re-checked) or the autopilot's own key
+  (rb_*). Otherwise the
   plan is denied (409, LOG.md line, fixed-text push) and the approval it could not verify is kept as `decision.unverified`
   (never `prior`, so the audit records no approval). Passkeys that cannot be read are no verdict: 503, the plan stays
   approved. A plan file edited by hand cannot be made to run.

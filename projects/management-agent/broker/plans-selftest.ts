@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { approvalProofRefusal, canonicalJson, CONSOLE_ORIGIN, CONSOLE_ORIGIN_UNTIL, createPlans, LAST_LINE_UNREAD, LAST_LINE_WINDOW, planDigest, scrubCut, UNVERIFIED_PUSH_TEXT, UNVERIFIED_PUSH_TITLE } from "./plans.ts";
 import { challengeFor, createWebAuthn, ORIGIN_BROKER, RP_ID, WebAuthnError } from "./webauthn.ts";
+import { createDelegations } from "./delegations.ts";
 
 /** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
 export class VerbError extends Error {
@@ -717,12 +718,12 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 				vmP().tags = []; vmP().uuid = U;
 				return ok ? "refused" : `${st}/${pp.get(p.id).status}/lock=${w.lock?.holder ?? "-"}`;
 			};
-			const r = [await refused("f37-1", () => vmP().tags.push("no-auto-patch")), await refused("f37-2", () => vmP().tags.push("sandbox")),
-				await refused("f37-3", () => { vmP().uuid = "99999999-9999-4999-8999-999999999999"; }), await refused("f37-4", () => {}, { vm: "lab-p", script: "patch-linux.sh" })];
+			const r = [await refused("autopilot-f37-1", () => vmP().tags.push("no-auto-patch")), await refused("autopilot-f37-2", () => vmP().tags.push("sandbox")),
+				await refused("autopilot-f37-3", () => { vmP().uuid = "99999999-9999-4999-8999-999999999999"; }), await refused("autopilot-f37-4", () => {}, { vm: "lab-p", script: "patch-linux.sh" })];
 			check("F37: an approved rb_patch is denied at execute when the VM is tagged no-auto-patch or sandbox since, its name has another uuid, or the plan has no uuid",
 				r.every((x) => x === "refused"), r.join(","));
 			check("F37: those refusals are written to LOG.md", w.logs.filter((l) => /Refused at run time: lab-p/.test(l)).length === 4, String(w.logs.filter((l) => /Refused at run time/.test(l)).length));
-			const good = await mk("f37-5");
+			const good = await mk("autopilot-f37-5");
 			await pp.execute(good.id);
 			const gd = await waitJob(good.id);
 			check("F37: an rb_patch for the same, untagged VM runs and passes --unattended and the uuid to the script",
@@ -1163,6 +1164,49 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 				const rfLive = approvalProofRefusal({ ...p, status: "approved", decision: { ...p.decision, kind: "approved" } }, () => ({ live, retired: [], retiredError: "damaged" }));
 				check("F8: a damaged retired file is no verdict for a passkey the store does not hold (unavailable: 503); a stored passkey still verifies",
 					!!rfBad && "unavailable" in rfBad && /retired passkey file cannot be read/.test(rfBad.unavailable) && rfLive === null, `${JSON.stringify(rfBad)} ${JSON.stringify(rfLive)}`);
+			}
+			{
+				// ---- F8 (ruling): a policy approval re-proves its proposal-time condition in the broker's own state ----
+				const dl = createDelegations(join(root, "f8-deleg-store"));
+				mkdirSync(join(root, "f8-deleg-store"), { recursive: true });
+				const live = dl.add({ id: "w-alpha", plan: "p-windowplan01", conversation: "alpha", vms: [{ name: "lab-1", uuid: "u-lab1" }], start: new Date().toISOString(),
+					end: new Date(Date.now() + 3600_000).toISOString(), note: "test", approved_by: "owner", snapshots: [] });
+				let finding: any;
+				const P2 = world(root, "f8-policy", { deps: { delegations: dl, guardFinding: (u: string) => (u === "u-lab1" ? finding : undefined), restorePolicy: () => "auto" } });
+				// A pending plan forged into a policy-approved one of another verb (verb, resolved, key and asked_by are all in the file).
+				const forge = async (k: string, over: Record<string, unknown>, rule: string) => {
+					const base = await P2.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: k });
+					P2.edit(base.id, (j) => { Object.assign(j, over); j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (forged)", via: "policy", policy_rule: rule }; j.approved_digest = planDigest(j); });
+					return base.id;
+				};
+				const outcome = async (id: string) => { const xo0 = P2.w.xo.length; const r = await status(() => P2.pp.execute(id)); return { r, d: P2.disk(id), ran: P2.w.xo.length !== xo0 || existsSync(join(P2.w.dir, "plans", `${id}.log`)) }; };
+				const ex1 = await outcome(await forge("f8-x1", { verb: "vm_exec", resolved: { vm: "lab-1", uuid: "u-lab1", command: "id" } }, "window"));
+				const ex2 = await outcome(await forge("f8-x2", { verb: "vm_exec", asked_by: "beta", resolved: { vm: "lab-1", uuid: "u-lab1", command: "id", delegation: live.id } }, "window"));
+				const ex3 = await outcome(await forge("f8-x3", { verb: "vm_exec", asked_by: "alpha", resolved: { vm: "lab-off", uuid: "u-off", command: "id", delegation: live.id } }, "window"));
+				const st1 = await outcome(await forge("f8-s1", { verb: "vm_setup", asked_by: "alpha", resolved: { vm: "lab-1", uuid: "u-lab1", delegation: "w-nosuch" } }, "window"));
+				check("F8 ruling: a forged window approval is refused for vm_exec (no window; another conversation's window; a VM the window does not cover) and vm_setup (no such window); nothing ran",
+					[ex1, ex2, ex3, st1].every((x) => x.r === "409" && x.d.status === "denied" && !x.ran) && /no window/.test(ex1.d.decision.reason) && /does not cover/.test(ex2.d.decision.reason) && /does not cover/.test(ex3.d.decision.reason),
+					JSON.stringify([ex1, ex2, ex3, st1].map((x) => [x.r, x.ran, x.d.decision?.reason])));
+				finding = undefined;
+				const ct = await outcome(await forge("f8-c1", { verb: "vm_contain", resolved: { vm: "lab-1", uuid: "u-lab1", mode: "pause", reason: "forged", by: null, owner: null, power_state: "Running", policy: "policy (forged)" } }, "containment"));
+				check("F8 ruling: a forged containment approval with no guard finding and not the caller's own sandbox is refused; nothing ran",
+					ct.r === "409" && ct.d.status === "denied" && !ct.ran && /no policy allows this containment/.test(ct.d.decision.reason), JSON.stringify([ct.r, ct.ran, ct.d.decision?.reason]));
+				const rt1 = await outcome(await forge("f8-r1", { verb: "restore_test", resolved: { vm: "lab-1", uuid: "u-lab1", rotation: "2026-12-14" } }, "restore-rotation"));
+				const rt2 = await outcome(await forge("f8-r2", { verb: "restore_test", resolved: { vm: "lab-1", uuid: "u-lab1" } }, "restore-rotation"));
+				check("F8 ruling: a forged rotation approval of restore_test (not the rotation's key, or no rotation week) is refused even with RESTORE_POLICY=auto; nothing ran",
+					[rt1, rt2].every((x) => x.r === "409" && x.d.status === "denied" && !x.ran && /not the rotation's own plan/.test(x.d.decision.reason)), JSON.stringify([rt1, rt2].map((x) => [x.r, x.ran, x.d.decision?.reason])));
+				const sr = await outcome(await forge("f8-sr", { verb: "sandbox_reset", resolved: { vm: "sbx-a", uuid: "u-sa", owner: "beta", by: "beta", ip: null } }, "sandbox-quota"));
+				const ap = await outcome(await forge("f8-ap", { verb: "rb_start", resolved: { vm: "lab-off", uuid: "u-off", probe: 22 } }, "autopilot"));
+				check("F8 ruling: a forged sandbox reset of another owner's sandbox and a forged autopilot runbook (not the autopilot's key) are refused; nothing ran",
+					[sr, ap].every((x) => x.r === "409" && x.d.status === "denied" && !x.ran), JSON.stringify([sr, ap].map((x) => [x.r, x.ran, x.d.decision?.reason])));
+				// The genuine paths still run: the guard's finding (containment by policy) and the caller's own sandbox reset.
+				finding = { id: "g-1", rule: "probe", evidence: "scanned the LAN" };
+				const gc = await P2.pp.create({ verb: "vm_contain", args: { name: "lab-1", reason: "probing the LAN" }, key: "f8-gc" });
+				const gcr = gc.status === "approved" ? await P2.pp.execute(gc.id) : gc;
+				const own = await P2.pp.create({ verb: "sandbox_reset", args: { name: "sbx-a" }, as_owner: "alpha", key: "f8-own" });
+				const ownr = own.status === "approved" ? await P2.pp.execute(own.id) : own;
+				check("F8 ruling: the genuine policy paths still run (a guard-finding containment, the caller's own sandbox reset)",
+					gcr.status === "executing" && ownr.status === "executing", `${gc.status}/${gcr.status} ${own.status}/${ownr.status}`);
 			}
 			// No passkey verifier (or an unreadable store): no verdict: 503, the plan stays approved and untouched.
 			const Y = world(root, "f8-nocreds", { deps: { approvalCredentials: undefined } });

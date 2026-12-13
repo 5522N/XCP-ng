@@ -4126,6 +4126,10 @@ async function selftest(): Promise<number> {
 			&& otherConv.status === "pending" && noOwner.status === "pending", `${inWin.status} ${otherConv.status} ${noOwner.status}`);
 		const inSetup = await pp.create({ verb: "vm_setup", args: { name: "lab-1", packages: ["git"] }, as_owner: "dev-work", key: "task-dw-setup" });
 		check("window: a set-up in the window is approved by policy too", inSetup.status === "approved" && (inSetup.resolved as any).delegation === win);
+		// Approval follow-up F8 (ruling): the genuine window path still RUNS: its window is live and covers this conversation and VM.
+		const setupRun = await pp.execute(inSetup.id).catch((e: any) => ({ status: `error ${e?.status ?? ""} ${String(e?.message ?? e).slice(0, 120)}` }) as any);
+		const setupEnd = setupRun.status === "executing" ? await waitJob(inSetup.id) : setupRun;
+		check("F8 ruling: a plan approved by a live delegation window still runs (vm_setup inside the window)", setupRun.status === "executing" && ["done", "failed"].includes(setupEnd.status), `${setupRun.status} ${setupEnd.status}`);
 		// Revoke, then the unrun window-approved plan goes back to the owner at execute (never runs on a closed window).
 		createDelegations(pd).end(win, "revoked in the self-test");
 		const back = await pp.execute(inWin.id);

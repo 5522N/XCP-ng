@@ -665,6 +665,72 @@ export function createPlans(d: Deps) {
 		const r = approvalProofRefusal(p, d.approvalCredentials);
 		if (!r) return;
 		if ("unavailable" in r) throw new d.VerbError(503, `plan ${p.id} not started: its passkey approval cannot be checked now (${r.unavailable})`);
+		refuseApproval(p, r.why);
+	}
+	/** F8 (coordinator's ruling): a POLICY approval must still meet, NOW and in the broker's own state (never only the plan
+	 *  file), the exact condition that let policy approve it at proposal. Null when it does (or when the plan is not approved
+	 *  by policy), else why not. Per rule:
+	 *    window            vm_exec / vm_setup: resolved.delegation names a window in the broker's delegation store, and when
+	 *                      that window is open it must cover THIS plan's conversation (asked_by) and VM (uuid): covering()
+	 *                      must return that same window. A window that has since closed is not a forgery: execute()'s own
+	 *                      window check below sends the plan back to the owner (nothing runs). No delegation store: refused.
+	 *    containment       vm_contain: re-evaluated as resolve() does it (on the cached VM list): never the XO VM, and either the
+	 *                      caller's own sandbox (tag sandbox, owner tag = resolved.by) or a guard finding for that VM now
+	 *                      (guardFinding: the broker's own evidence). The VM must still be the one approved (uuid).
+	 *    restore-rotation  restore_test: only the rotation's own plan (its reserved key prefix ROTATION_KEY_PREFIX, which create()
+	 *                      refuses over HTTP, and a rotation week in resolved). RESTORE_POLICY=auto (exactly) is checked by
+	 *                      executeRestore, which sends a rotation plan back to the owner when it is not set (nothing runs).
+	 *    sandbox-quota     sandbox_reset: a FRESH VM read: tagged sandbox, not contained, owner tag = resolved.owner =
+	 *                      resolved.by (the caller's own sandbox). sandbox_create: resolved.by = resolved.owner (no VM exists
+	 *                      yet; the quota is re-checked by execute() itself just below).
+	 *    autopilot         rb_*: only the autopilot's own plan (its reserved key prefix INTERNAL_KEY_PREFIX, refused over HTTP).
+	 *  A failed VM read is no verdict: it throws (503-like, the plan stays approved). */
+	async function policyStateRefusal(p: Plan): Promise<string | null> {
+		const dc = p.decision;
+		if (!dc || dc.kind !== "approved" || !approvedByPolicy(p)) return null;
+		const rule = policyRuleOf(p.verb, dc.via, dc.policy_rule);
+		const r = p.resolved as any;
+		const fresh = async (name: unknown) => { d.invalidate(); return d.vmByName(String(name)); };
+		switch (rule) {
+			case "window": {
+				if (!d.delegations) return "a window approval, but this broker has no delegation store";
+				const id = typeof r?.delegation === "string" ? r.delegation : "";
+				const w = id ? d.delegations.get(id) : undefined;
+				if (!w) return "a window approval that names no window of the broker's delegation store";
+				const closed = !!w.ended || Date.parse(w.end) <= Date.now();
+				if (closed) return null; // execute()'s window check sends it back to the owner
+				const cov = typeof p.asked_by === "string" ? d.delegations.covering(p.asked_by, String(r?.uuid ?? "")) : undefined;
+				return cov && cov.id === w.id ? null : "its window does not cover this plan's conversation and VM";
+			}
+			case "containment": {
+				// The emergency path: the broker's cached VM list (at most 10 s old, read by create() moments ago), not a fresh XO
+				// read, so a stop is not held up; the guard finding is read live from the guard.
+				const vm = await d.vmByName(String(r?.vm));
+				if (vm.uuid !== r?.uuid) return "the VM is not the one the containment was approved for";
+				if (vm.name === "xo") return "the Xen Orchestra VM is never contained by policy";
+				const owner = (vm.tags ?? []).find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
+				const own = (vm.tags ?? []).includes("sandbox") && typeof r?.by === "string" && r.by === owner;
+				return own || d.guardFinding?.(vm.uuid) ? null : "no policy allows this containment now (not the caller's own sandbox, and no guard finding for it)";
+			}
+			case "restore-rotation":
+				return typeof p.key === "string" && p.key.startsWith(ROTATION_KEY_PREFIX) && typeof r?.rotation === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.rotation)
+					? null : "a restore test approved by policy that is not the rotation's own plan";
+			case "sandbox-quota": {
+				if (typeof r?.by !== "string" || r.by !== r?.owner) return "a sandbox approved by policy that is not the caller's own";
+				if (p.verb === "sandbox_create") return null;
+				const vm = await fresh(r?.vm);
+				const owner = (vm.tags ?? []).find((t: string) => t.startsWith("owner:"))?.slice(6) ?? null;
+				if (vm.uuid !== r?.uuid || !(vm.tags ?? []).includes("sandbox") || owner !== r.owner) return "the sandbox is not the caller's own sandbox now";
+				return null; // a contained sandbox is handled by execute()'s containment re-check (back to the owner)
+			}
+			case "autopilot":
+				return typeof p.key === "string" && p.key.startsWith(INTERNAL_KEY_PREFIX) ? null : "a runbook approved by policy that is not the autopilot's own plan";
+			default: return null; // approvalProofRefusal already refused an unknown rule
+		}
+	}
+	/** F8: deny a plan whose approval does not hold (LOG.md line, fixed-text push, 409). Never returns. */
+	function refuseApproval(p: Plan, why: string): never {
+		const r = { why };
 		const unverified = p.decision ? { ...p.decision } : undefined;
 		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${r.why}`, ...(unverified ? { unverified } : {}) }; save(p);
 		d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${r.why}; nothing was changed.`).catch(() => {});
@@ -2153,6 +2219,16 @@ export function createPlans(d: Deps) {
 		// owner-only verbs below included): a policy approval only by a rule allowed for this verb, a passkey approval only with
 		// a kept assertion that verifies for this plan's current content.
 		refuseUnverified(p);
+		// F8 (ruling): a policy approval re-proves its proposal-time condition in the broker's own state. The look-up may await
+		// XO: the plan is read again afterwards and must still be approved with the same content (as the containment re-check).
+		if (approvedByPolicy(p)) {
+			const why = await policyStateRefusal(p);
+			const again = load(id);
+			if (again.status !== "approved") return again;
+			p = again;
+			{ const nb = bindingRefusal(p, p.approved_digest); if (nb) refuseBinding(p, nb, false); }
+			if (why) refuseApproval(p, why);
+		}
 		const bound = p.approved_digest as string;
 		if (p.verb === "host_firmware") return executeFirmware(p, bound);
 		if (p.verb === "host_maintenance" || p.verb === "host_guests_up") return executeHostCycle(p, bound);
