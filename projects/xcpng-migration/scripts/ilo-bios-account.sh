@@ -15,7 +15,11 @@
 #                                     (b) the account logs in and reads Systems/1/Bios/ (HTTP 200); (c) the account writes
 #                                     the CURRENT active ThermalConfig value back to Systems/1/bios/Settings/ (a no-op
 #                                     write): it must succeed, which proves a BIOS settings PATCH works for this account
-#                                     without changing the setting. Run it when no experiment is in progress.
+#                                     without changing the setting. ENFORCED: before that write it reads the PENDING value
+#                                     (Systems/1/bios/Settings/) and refuses, writing nothing, unless pending ThermalConfig
+#                                     is readable and equals the active one (a staged value would be overwritten otherwise).
+#                                     Run it under the operation lock:
+#                                     with-ops-lock.sh --maintenance "ilo-bios-account check" -- zsh ilo-bios-account.sh check
 #        ilo-bios-account.sh remove   deletes the iLO user (as Administrator) and both Keychain items. Refuses unless the
 #                                     account's name is exactly vmh-bios, both in the Keychain item and in the iLO's own
 #                                     record, so a wrong or tampered item can never point it at another account.
@@ -43,7 +47,9 @@ BIOS_NAME=vmh-bios   # the account's name is not a secret; it is also what creat
 # THE PRIVILEGE SET, in this one place (iLO 4 Oem.Hp.Privileges names). `check` (a) proves it live at deploy, and fails on
 # any privilege outside BIOS_PRIVS_ON that is not false. Why each one is on or off:
 #   LoginPriv                 ON   the account must log in at all.
-#   iLOConfigPriv             ON   iLO 4 has no separate host-BIOS privilege (controller ruling, 2026-12-13); "Configure iLO
+#   iLOConfigPriv             ON   RESIDUAL EXPOSURE, accepted knowingly by the owner: on iLO 4 this privilege can change the
+#                                  iLO's network and security settings, reset the iLO itself and update iLO firmware; it
+#                                  cannot reset or power the host and cannot manage users. iLO 4 has no separate host-BIOS privilege (controller ruling, 2026-12-13); "Configure iLO
 #                                  Settings" is the least that lets a BIOS settings PATCH succeed. Proven live by check (c).
 #   VirtualPowerAndResetPriv  OFF  ALWAYS: it is what lets a caller reset or power the host (Ruling A); only the hardware
 #                                  monitor's own Administrator path may, and only in act mode.
@@ -54,7 +60,7 @@ BIOS_PRIVS_ON=(LoginPriv iLOConfigPriv)
 BIOS_PRIVS_ALL=(LoginPriv RemoteConsolePriv UserConfigPriv VirtualMediaPriv VirtualPowerAndResetPriv iLOConfigPriv)
 
 # A control character in anything printed from the iLO would break the one-line rule: replace them.
-oneline() { print -r -- "$1" | tr -c '[:print:]' '?' | head -c 300; }
+oneline() { print -rn -- "$1" | tr -c '[:print:]' '?' | head -c 300; }
 
 # bios_rel_of_account: print the account-list path (AccountService/Accounts/N/) of the iLO record whose UserName is exactly
 # $1, read as Administrator; exit 1 = none found, 2 = list unreadable.
@@ -90,7 +96,7 @@ case $cmd in
     secret_load ILO_ADMIN_PASSWORD || exit 1
     LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom | head -c 39 | secret_put $BIOS_PW_ITEM || exit 1
     print -rn -- $BIOS_NAME | secret_put $BIOS_USER_ITEM || { security delete-generic-password -s $VMH_SERVICE -a $BIOS_PW_ITEM $VMH_KEYCHAIN >/dev/null 2>&1; exit 1; }
-    secret_load $BIOS_PW_ITEM || exit 1
+    secret_load $BIOS_PW_ITEM || { for n in $BIOS_PW_ITEM $BIOS_USER_ITEM; do security delete-generic-password -s $VMH_SERVICE -a $n $VMH_KEYCHAIN >/dev/null 2>&1; done; exit 1; }
     # The request body (it carries the new password) is built here and handed to curl inside its stdin config, next to the
     # Administrator credentials. Python reads the password and the privilege lists from the environment; the config line
     # escapes \ and ".
@@ -145,6 +151,14 @@ try: v = json.load(sys.stdin).get("ThermalConfig")
 except Exception: v = None
 print(v if isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9]{1,40}", v) else "")')
     [[ -n $cur ]] || { echo "FAILED (c): Systems/1/Bios/ shows no usable ThermalConfig value, so the no-op write cannot be tried"; exit 1; }
+    # Never overwrite a staged value: the PENDING ThermalConfig must be readable and equal the active one before any write.
+    pend=$(ILO_USER_ITEM=$BIOS_USER_ITEM ILO_PW_ITEM=$BIOS_PW_ITEM $redfish Systems/1/bios/Settings/ | py '
+import json, re, sys
+try: v = json.load(sys.stdin).get("ThermalConfig")
+except Exception: v = None
+print(v if isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9]{1,40}", v) else "")')
+    [[ -n $pend ]] || { echo "FAILED (c): the pending ThermalConfig (Systems/1/bios/Settings/) is not readable; nothing was written"; exit 1; }
+    [[ $pend == $cur ]] || { echo "FAILED (c): a pending ThermalConfig ($pend) differs from the active one ($cur); a change is staged, nothing was written"; exit 1; }
     patch=$(CUR=$cur py 'import json, os; print(json.dumps({"ThermalConfig": os.environ["CUR"]}))')
     code=$(ILO_USER_ITEM=$BIOS_USER_ITEM ILO_PW_ITEM=$BIOS_PW_ITEM $redfish Systems/1/bios/Settings/ -X PATCH -H 'Content-Type: application/json' -d "$patch" -o /dev/null -w '%{http_code}')
     [[ $code == 20* ]] || { echo "FAILED (c): the no-op BIOS write (ThermalConfig unchanged at $cur) answered HTTP $code (expected 2xx); the account cannot write BIOS settings"; exit 1; }

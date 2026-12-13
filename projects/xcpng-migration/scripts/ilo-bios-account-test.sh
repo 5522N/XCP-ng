@@ -32,6 +32,7 @@ case "$who $method $rel" in
   "admin GET AccountService/Accounts/2/") out="{\"UserName\":\"${STUB_NAME:-vmh-bios}\",\"Oem\":{\"Hp\":{\"Privileges\":$priv}}}";;
   "admin DELETE AccountService/Accounts/2/") code=${STUB_DELETE_CODE:-200};;
   "bios GET Systems/1/Bios/") code=${STUB_BIOS_GET_CODE:-200}; out=${STUB_BIOS_BODY:-'{"ThermalConfig":"OptimalCooling"}'};;
+  "bios GET Systems/1/bios/Settings/") code=200; out=${STUB_PENDING_BODY:-'{"ThermalConfig":"OptimalCooling"}'};;
   "bios PATCH Systems/1/bios/Settings/") code=${STUB_PATCH_CODE:-200};;
   *) code=404;;
 esac
@@ -60,7 +61,7 @@ reset_state() {
   for n in ILO_BIOS_USER ILO_BIOS_PASSWORD ILO_ADMIN_PASSWORD; do security delete-generic-password -s $VMH_SERVICE -a $n $VMH_KEYCHAIN >/dev/null 2>&1; done
   : > $work/redfish.log; : > $work/curl-args; : > $work/curl-stdin
   print -rn -- "admin-dummy-pw" | secret_put ILO_ADMIN_PASSWORD
-  unset STUB_PRIVS STUB_NAME STUB_DELETE_CODE STUB_BIOS_GET_CODE STUB_BIOS_BODY STUB_PATCH_CODE STUB_CURL_CODE
+  unset STUB_PRIVS STUB_NAME STUB_DELETE_CODE STUB_BIOS_GET_CODE STUB_BIOS_BODY STUB_PATCH_CODE STUB_CURL_CODE STUB_PENDING_BODY
 }
 have() { secret_get $1 >/dev/null 2>&1; }
 runscript() { PATH=$work/bin:$PATH zsh $script "$@"; }
@@ -148,6 +149,39 @@ print -rn -- vmh-bios | secret_put ILO_BIOS_USER; print -rn -- "bios-dummy-pw" |
 export STUB_BIOS_BODY='{"Other":"x"}'
 run runscript check
 [[ $rc == 1 && $out == *"FAILED (c)"* && $(grep -c ' PATCH ' $work/redfish.log) == 0 ]] && ok "check fails without a ThermalConfig to write back, and writes nothing" || bad "check without ThermalConfig" "rc=$rc out=${out[1,300]}"
+
+# ===== check: pending differs from active, or is unreadable: refused, nothing written =====
+for pb in '{"ThermalConfig":"MaxCooling"}' '{"Other":"x"}'; do
+  reset_state
+  print -rn -- vmh-bios | secret_put ILO_BIOS_USER; print -rn -- "bios-dummy-pw" | secret_put ILO_BIOS_PASSWORD
+  export STUB_PENDING_BODY=$pb
+  run runscript check
+  [[ $rc == 1 && $out == *"FAILED (c)"* && $(grep -c ' PATCH ' $work/redfish.log) == 0 ]] && ok "check refuses with pending $pb and sends no PATCH" || bad "check with pending $pb" "rc=$rc out=${out[1,300]}"
+done
+unset STUB_PENDING_BODY
+
+# ===== create: secret_load failing after the items are stored rolls both back =====
+reset_state
+cat > $work/bin/security <<'XEOF'
+#!/bin/zsh
+# counts find-generic-password -w reads of the BIOS password; the 3rd (the reload inside create) fails
+if [[ "$*" == *find-generic-password* && "$*" == *ILO_BIOS_PASSWORD* && "$*" == *" -w "* ]]; then
+  n=$(( $(cat $STUB_DIR/secn 2>/dev/null || echo 0) + 1 )); print -rn -- $n > $STUB_DIR/secn
+  (( n >= 3 )) && exit 44
+fi
+exec /usr/bin/security "$@"
+XEOF
+chmod +x $work/bin/security; : > $work/secn
+run runscript create
+\rm -f $work/bin/security
+[[ $rc == 1 && ! -s $work/curl-args ]] && ! have ILO_BIOS_PASSWORD && ! have ILO_BIOS_USER && ok "create rolls back both items when the reload fails" || bad "create reload failure" "rc=$rc out=${out[1,200]}"
+
+# ===== oneline keeps no trailing marker =====
+reset_state
+print -rn -- vmh-bios | secret_put ILO_BIOS_USER; print -rn -- "bios-dummy-pw" | secret_put ILO_BIOS_PASSWORD
+export STUB_PRIVS='{"LoginPriv":true,"iLOConfigPriv":true,"VirtualMediaPriv":true}'
+run runscript check
+[[ $out != *"?" && $out == *"VirtualMediaPriv"* ]] && ok "one-line messages carry no stray trailing character" || bad "oneline trailing" "out=$out"
 
 # ===== remove =====
 reset_state
