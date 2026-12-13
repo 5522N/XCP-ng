@@ -128,6 +128,7 @@ that defines them.
 | `scripts/host-health.sh` | `zsh projects/xcpng-migration/scripts/host-maintenance-test.sh` (its `HOST_HEALTH_OFF_S` case: the config-backup age limit extended after a long power-off) |
 | `broker/maintenance.ts`, the `host_maintenance` / `host_guests_up` code and the Stop in `broker/plans.ts` | the broker self-test (it runs `maintenance-selftest.ts`: the gates, resume, Stop and the "start guests" card, with stub scripts) |
 | `broker/availability*.ts`, `broker/causes.ts` (VM outage history, availability, Arc gap ledger) | the broker self-test |
+| `broker/restores*.ts`, `broker/vmtags.ts`, the `restore_test` / `restore_cleanup` code in `broker/plans.ts` (restore proof, roadmap 2.7) | the broker self-test (it runs `restores-selftest.ts`: gates, slot, rotation, ledger, both verbs with stub jobs) |
 | `scripts/availability-ctl.sh` | `zsh -n` plus a stub run with `AVAILABILITY_STATE_DIR` set to a scratch folder (`mark` writes one request line there; `status` only with `BROKER_URL` pointing at a stub server and `BROKER_TOKEN` set, never against the live broker) |
 | `scripts/agw-rules.bash` (gateway rules, jump keys) | `bash projects/xcpng-migration/scripts/agw-rules-test.sh` |
 | zsh, bash, TypeScript | parse every touched file with the real parser (`zsh -n`, `bash -n`, `module.stripTypeScriptTypes`); `node --check` does not parse TypeScript |
@@ -137,6 +138,26 @@ Gates in `agent/tests/gate-*.sh` change real VMs: never run them without the own
 The isolation gate (`gate-phase7-isolation.sh [sandbox …]`, one sandbox per owner network; default the two gate sandboxes)
 proves every owner network against every other; `ISO_DRY=1` only looks the sandboxes up. Rerun it after changing
 `agent-gw-setup.sh` or `agw-rules.bash`, or when agent-gw gains an owner network.
+
+## Restore proofs (roadmap 2.7)
+
+The broker proves that each long-lived VM's newest XO backup restores and boots, as a copy with no network:
+
+- `restore_test { vm }` runs `scripts/restore-test.sh <source name> <source uuid> <plan id>` under the plan's ops lock (holder
+  `broker-plan:<id>`, the lock pid is the job's parent). An OWNER verb: the owner's Touch ID per run. Only the rotation's own
+  plan may be approved by policy, and only while the broker's environment has `RESTORE_POLICY=auto` (exactly; owner only).
+- `restore_cleanup { uuid }` (owner's Touch ID only) destroys a copy a failed run kept: only a copy the ledger recorded and that
+  carries the `restore-test-plan` stamp of that run; it runs `scripts/restore-cleanup.sh <copy uuid> <source uuid> <stamp plan
+  id> <plan id>` (contract defined by the broker; the script is a later task).
+- Gates (at proposal and again inside the lock): never the XO VM (`SITE_XO_UUID` must be set), a sandbox, a copy or a contained
+  VM; not 00:30-02:30 local (nightly backup), during the patch run, a held lock, a host cycle, an XO backup, another restore, or
+  while a copy of the same VM is kept; the VM must have a restore point; storage: free space at least 3x the larger of the
+  newest point's size and the VM's disk use, and the import must not take the SR past 80 %.
+- The rotation proposes one plan a week, Wednesday 11:00 local (retried daily to Sunday after a skip), for the long-lived VM
+  (`remediation.json` keep_running minus the XO VM and `infra`, plus VMs tagged `restore-rotation`) whose proof is oldest.
+- The ledger is `~/.local/share/vmh000-xcpng/restores/<source uuid>.jsonl`; `GET /v1/restores` serves it with the next test and
+  any leftover copies. A copy (tag `restore-test`) is never listed as a guest (`/v1/vms`, availability).
+- The broker never signals a restore job; exit 143 with no final line settles `interrupted`.
 
 ## VMs from installer ISOs
 

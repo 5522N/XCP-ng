@@ -35,6 +35,9 @@ import { fileURLToPath } from "node:url";
 export const BROKER_PHASE = 13;
 import { createWebAuthn, ORIGIN, RP_ID, WebAuthnError } from "./webauthn.ts";
 import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, QUOTA, RESERVED_OWNERS } from "./plans.ts";
+import { backupListFacts, createRestores, restorePolicy, type RestoreFacts } from "./restores.ts";
+import { restoresSelftest } from "./restores-selftest.ts";
+import { isRestoreCopy, lockVmNameOk } from "./vmtags.ts";
 import { loadIsoCatalogue } from "./isocatalogue.ts";
 import { loadFirmwareCatalogue } from "./firmwarecatalogue.ts";
 import { accessRecord, lastAccess, signCertificate, validateAccessBody } from "./sbxaccess.ts";
@@ -484,6 +487,24 @@ export function lockSetPid(holder: string, pid: number, dir = LOCK_DIR): boolean
 		return true;
 	} catch { return false; }
 }
+/** Roadmap 2.7 (Ruling E): add VM names to this holder's lock record ("vms", the guard's busy list through lockTargets), once
+ *  the restore job has printed its copy's uuid and XO lists the copy under its real name. Only the current holder may; the
+ *  record is rewritten whole (writeOwner) and the directory's mtime put back (the 6 h rule reads it), as lockSetPid does.
+ *  Names lockTargets would drop (vmtags.ts lockVmNameOk) are not written. True when the record was this holder's and was
+ *  rewritten. */
+export function lockAddVms(holder: string, vms: string[], dir = LOCK_DIR): boolean {
+	try {
+		const info: LockInfo = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8"));
+		if (info.holder !== holder) return false;
+		const add = (Array.isArray(vms) ? vms : []).filter((v) => lockVmNameOk(v));
+		if (!add.length) return false;
+		const before = statSync(dir);
+		const have = Array.isArray(info.vms) ? info.vms.filter((v) => typeof v === "string") : [];
+		writeOwner(dir, { ...info, vms: [...new Set([...have, ...add])] });
+		utimesSync(dir, before.atime, before.mtime);
+		return true;
+	} catch { return false; }
+}
 export function lockRelease(holder: string, dir = LOCK_DIR): boolean {
 	try {
 		const info: LockInfo = JSON.parse(readFileSync(join(dir, "owner.json"), "utf8"));
@@ -604,7 +625,7 @@ async function vmByName(name: string) {
 	if (hit.length > 1) throw new VerbError(409, `more than one VM is called ${name}`);
 	// n4 (review of 2026-12-02): the 404 names only the shared VMs, never a sandbox: the agent passes this text to any
 	// conversation (vm_get, the change tools), and other owners' sandbox names are not theirs to read.
-	throw new VerbError(404, `no VM called ${name}; known VMs (sandboxes not listed: sandbox_list shows yours): ${all.filter((v) => !(v.tags ?? []).includes("sandbox")).map((v) => v.name).join(", ")}`);
+	throw new VerbError(404, `no VM called ${name}; known VMs (sandboxes not listed: sandbox_list shows yours): ${all.filter((v) => !(v.tags ?? []).includes("sandbox") && !isRestoreCopy(v.tags)).map((v) => v.name).join(", ")}`);
 }
 /** Sandbox VMs (tag "sandbox") with their owner and size, for the quotas and the console (PHASE7.md). Disk is
  *  the sum of the VM's non-CD virtual disks (XO vbds + vdis).
@@ -1358,7 +1379,41 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	xoDelete, xoUuid: SITE.xoUuid,
 	// R8: a firmware job's PUSH lines go out through the same sender as the hardware monitor's (normal 0, emergency 2).
 	push: async (prio: 0 | 2, title: string, text: string) => { await pushSender().send(prio, title, text); },
-	lockHeld: () => { const l = lockStatus(); return !l.held ? null : l.patch_run ? "the monthly patch run is in progress" : `held by ${l.info?.holder ?? "unknown"} for ${String(l.info?.op ?? "?").slice(0, 80)}`; } });
+	lockHeld: () => { const l = lockStatus(); return !l.held ? null : l.patch_run ? "the monthly patch run is in progress" : `held by ${l.info?.holder ?? "unknown"} for ${String(l.info?.op ?? "?").slice(0, 80)}`; },
+	// Roadmap 2.7 (restore proof): R1's switch (RESTORE_POLICY=auto exactly, read at each decision), the gate's backup and
+	// storage facts, and Ruling E's lock naming of the copy.
+	restorePolicy: () => restorePolicy(process.env), restoreFacts, lockAddVms: (h: string, v: string[]) => lockAddVms(h, v), restoreCopyStamp });
+/** Roadmap 2.7 (Task 2 final): a restore copy's other-config "restore-test-plan" stamp, read fresh from XO (its VM field
+ *  "other", XO's name for other_config). null when the copy has none. Set, not tested live: the field name is XO's REST view
+ *  of other_config as the broker reads it nowhere else. Throws when XO cannot be read or does not list the VM. */
+async function restoreCopyStamp(uuid: string): Promise<string | null> {
+	const list = await xo("vms?fields=uuid,other");
+	const v = (Array.isArray(list) ? list : []).find((x: any) => x && x.uuid === uuid);
+	if (!v) throw new VerbError(404, "the copy is not in XO's list");
+	const s = v.other && typeof v.other === "object" ? v.other["restore-test-plan"] : undefined;
+	return typeof s === "string" && s ? s : null;
+}
+/** Roadmap 2.7 (R7, Ruling F): what the restore gate needs about one VM: its restore points and the newest one's size
+ *  (xo-backup.sh list, the same read the job makes; at most once per 10 min), its disks' physical use (XO's VDI "usage" over
+ *  its non-CD VBDs) and the "Local storage" SR (the SR the XO restore writes to). Read-only. Throws when any cannot be read. */
+async function restoreFacts(uuid: string): Promise<RestoreFacts> {
+	const list = await cached("restore-backup-list", 600_000, async () => {
+		const r = await run("/bin/zsh", [join(SCRIPTS, "xo-backup.sh"), "list"], { timeoutMs: 180_000 });
+		if (r.code !== 0) throw new VerbError(502, `xo-backup.sh list failed (exit ${r.code})`);
+		return r.out;
+	});
+	const b = backupListFacts(list, uuid);
+	const [vbds, vdis] = await Promise.all([cached("vbds", 10_000, () => xo("vbds?fields=VM,VDI,is_cd_drive")), cached("vdis-usage", 10_000, () => xo("vdis?fields=uuid,usage"))]);
+	const use = new Map((vdis as any[]).map((x) => [x.uuid, Number(x.usage) || 0]));
+	const disk = (vbds as any[]).filter((v) => v.VM === uuid && !v.is_cd_drive).reduce((n, v) => n + (use.get(v.VDI) ?? 0), 0);
+	const sr = (await srs()).find((x) => x.name === "Local storage");
+	if (!sr) throw new VerbError(502, "the SR \"Local storage\" is not in XO's list");
+	return { points: b.points, newest_size: b.newest_size, disk_bytes: disk, sr: { size: sr.size_bytes, used: sr.physical_used_bytes } };
+}
+/** Roadmap 2.7: the restore rotation and GET /v1/restores (restores.ts). Created in main and in the self-test (scratch). */
+let restores: ReturnType<typeof createRestores> | undefined;
+const restoresDeps = (stateDir: string) => ({ stateDir, vms, keepRunning: () => Object.keys(keepRunning()), xoUuid: SITE.xoUuid ?? "",
+	policy: () => restorePolicy(process.env), plans: { restorePlans: () => P().restorePlans(), createRotation: (vm: string, w: string, n: number) => P().createRotation(vm, w, n), execute: (id: string) => P().execute(id) } as any });
 let plans: ReturnType<typeof createPlans> | undefined;
 // The live broker's window store (main() ends every open window at start: none survives a restart).
 let windows: ReturnType<typeof createDelegations> | undefined;
@@ -1378,7 +1433,7 @@ async function notifyMac(title: string, text: string) {
 }
 /** The duty names the agent's duties.ts defines (plus "diagnosis", main.ts's start-up diagnosis). Only these may appear in the
  *  phone push; anything else is shown as "a duty". */
-const PUSH_DUTIES = new Set(["health", "backups", "storage", "patching", "sandboxes", "guard", "autopilot", "logs", "hardware", "firmware", "inventory", "self", "diagnosis"]);
+const PUSH_DUTIES = new Set(["health", "backups", "storage", "patching", "sandboxes", "guard", "autopilot", "logs", "hardware", "firmware", "inventory", "self", "diagnosis", "restores"]);
 const PUSH_LEVELS = new Set(["alert", "warn", "info"]);
 /** W0.4: an event raised by the agent's duties through /v1/notify. The Mac notification is as before, for every level (title
  *  and text are plain text, passed to osascript as arguments, clipped). The phone (final-review fix I3, spec 0.4: alert-level
@@ -1650,7 +1705,8 @@ export function gwScript(since: number): string {
  *  create, whose new VM's disk dom0 writes). Anything else names no target. Names are checked against the same shape
  *  the plans accept, so a damaged record cannot exempt by an odd value. */
 export function lockTargets(info: { holder?: unknown; vms?: unknown }, plansDir = join(STATE_DIR, "plans")): string[] {
-	const ok = (n: unknown): n is string => typeof n === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(n);
+	// Roadmap 2.7 (Ruling E): also a restore-test copy's real name "[restore test] <source> (<time stamp>)" (vmtags.ts).
+	const ok = (n: unknown): n is string => lockVmNameOk(n);
 	if (Array.isArray(info.vms)) return info.vms.filter(ok).slice(0, 16);
 	const id = typeof info.holder === "string" ? info.holder.match(/^broker-plan:(p-[a-z0-9]{10,40})$/)?.[1] : undefined;
 	if (!id) return [];
@@ -2093,7 +2149,11 @@ const ROUTES: [RegExp, Route][] = [
 		// H26 (plans E004): when the plan poll (settling finished jobs every 5 s) last succeeded and its last error, so a
 		// stuck poll is visible without reading the broker log. null before the plans are loaded.
 		plans_poll: plans ? plans.pollHealth() : null })],
-	[/^\/v1\/vms$/, () => vms()],
+	// Roadmap 2.7: a restore-test copy is not a guest: never in the fleet list (the console's table, the agent's vm_list). GET
+	// /v1/restores lists copies that were left behind.
+	[/^\/v1\/vms$/, async () => (await vms()).filter((v) => !isRestoreCopy(v.tags))],
+	// Roadmap 2.7: the restore proofs (policy, next test, per-VM proof, leftover copies). Read-only: the ledger, the plans, XO's VM list.
+	[/^\/v1\/restores$/, () => (restores ? restores.view() : { error: "restores unavailable" })],
 	[new RegExp(`^/v1/vms/${VM_NAME}$`), (_q, m) => vmDetail(vmNameParam(m[1]))],
 	[/^\/v1\/host$/, () => host()],
 	[/^\/v1\/srs$/, () => srs()],
@@ -2170,7 +2230,7 @@ const ROUTES: [RegExp, Route][] = [
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps", "/v1/capacity"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps", "/v1/capacity", "/v1/restores"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -2534,6 +2594,7 @@ async function selftest(): Promise<number> {
 	KNOWN = fakeKnown;
 	const token = randomBytes(24).toString("hex");
 	plans = createPlans(planDeps(join(dir, "state"), SCRIPTS, 0)); // an empty scratch plans store for the route checks
+	restores = createRestores(restoresDeps(join(dir, "state"))); // and an empty scratch restore ledger (GET /v1/restores)
 	// Phase 9: a scratch inventory for the route checks. The VM list is XO's (read-only, as /v1/vms here); guest reads are
 	// FAKE (nothing reaches a guest), the plan records are none (the live plans folder is not read) and the state folder
 	// is the scratch one, so a collection here never touches the live latest.json.
@@ -2920,6 +2981,21 @@ async function selftest(): Promise<number> {
 		const rec3 = JSON.parse(readFileSync(join(fd, "owner.json"), "utf8"));
 		check("lock (phase 13): no kind and an empty VM list write neither field (a job lock, as before)", !("kind" in rec3) && !("vms" in rec3), JSON.stringify(rec3));
 		lockRelease("plain", fd);
+	}
+	{
+		// Roadmap 2.7 (Ruling E): a restore plan's lock gains the copy's REAL name while it runs (lockAddVms), and the guard's
+		// busy list (lockTargets) carries it; only the holder may add; the mtime the 6 h rule reads is kept; an odd name is not written.
+		const rd = join(dir, "lock-restore");
+		const COPYN = "[restore test] guest w 01 (20261216T110500Z)";
+		lockAcquire("broker-plan:p-rstselftest01", "restore", rd, pl, () => "", undefined, { vms: ["guest-a"] });
+		const m0 = statSync(rd).mtimeMs;
+		const other = lockAddVms("someone-else", [COPYN], rd);
+		const added = lockAddVms("broker-plan:p-rstselftest01", [COPYN, "../odd", COPYN], rd);
+		const rec = JSON.parse(readFileSync(join(rd, "owner.json"), "utf8"));
+		check("lock (2.7): lockAddVms adds the copy's real name for its holder only, keeps the mtime; lockTargets names source and copy",
+			!other && added && JSON.stringify(rec.vms) === JSON.stringify(["guest-a", COPYN]) && Math.abs(statSync(rd).mtimeMs - m0) < 1 /* utimes keeps ms, stat reads ns */ && JSON.stringify(lockTargets(rec)) === JSON.stringify(["guest-a", COPYN]),
+			`${other} ${added} ${JSON.stringify(rec.vms)} ${JSON.stringify(lockTargets(rec))}`);
+		lockRelease("broker-plan:p-rstselftest01", rd);
 	}
 	{
 		// hardwareLock (phase 12): the hardware monitor's view. A maintenance lock lasts while its holder lives, whatever its age.
@@ -3737,6 +3813,8 @@ async function selftest(): Promise<number> {
 		await plansSelftest(check);
 		// Roadmap 2.1: host maintenance cycles (maintenance-selftest.ts: state-file reader, resume decision, gates, card texts).
 		await maintenanceSelftest(check);
+		// Roadmap 2.7: the restore proof (restores-selftest.ts: gates, slot, rotation, ledger, the two verbs with stub jobs).
+		await restoresSelftest(check);
 		// Task 7: the owner's Stop (console and CLI through the agent; never MCP) is a POST route of its own.
 		check("route: the broker's POST route table matches /v1/plans/p-…/stop",
 			POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abcdefghij12/stop")) && !POST_ROUTES.some(([re]) => re.test("/v1/plans/p-abc/stop")));
@@ -3893,6 +3971,10 @@ if (process.argv.includes("--selftest")) {
 	// Wave 1.1: the history store first, so the plans, the hardware monitor and the firmware check are created with it.
 	if (!metricsOff()) startMetrics();
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
+	// Roadmap 2.7: the restore rotation (Wednesday 11:00 local, retried daily to Sunday after a skip; R6). Every minute: the
+	// rotation's tick, then a start of its own policy-approved plan left approved by a busy lock (RESTORE_POLICY=auto only).
+	restores = createRestores(restoresDeps(STATE_DIR));
+	setInterval(() => { void restores?.tick().then(() => restores?.startApproved()).catch(() => {}); }, 60_000).unref();
 	windows = createDelegations(STATE_DIR);
 	{ const n = windows.endAll("the broker restarted"); if (n) await logmd(`Windows ended** ${n} delegated window(s) closed: the broker restarted (no window survives a restart).`); }
 	if (process.env.GUARD_OFF !== "1") { guard = createGuard(guardDeps()); guard.start(30_000); }

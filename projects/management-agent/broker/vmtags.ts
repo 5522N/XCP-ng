@@ -24,3 +24,15 @@ export function isRestoreCopy(tags: unknown): boolean {
 export function isSandbox(tags: unknown): boolean {
 	return Array.isArray(tags) && tags.includes(SANDBOX_TAG);
 }
+
+/** A VM name an operation lock may name (owner.json "vms"; broker.ts lockTargets reads it for the guard's "legitimately busy").
+ *  F18 kept this strict (exact names of a fixed shape, so a damaged record cannot exempt by an odd value). Roadmap 2.7 (Ruling E)
+ *  widens it by exactly one shape: a restore-test copy's real name "[restore test] <source> (YYYYMMDDTHHMMSSZ)" as XO's
+ *  import names it (the source part may hold single inner spaces, as the restore job allows). Plain names keep F18's rule
+ *  (no spaces: its self-test refuses "x y"), so a source whose name has a space is not named for the guard while it is
+ *  restored; the restore never writes to the source, so only its read load goes unattributed. */
+export function lockVmNameOk(n: unknown): n is string {
+	if (typeof n !== "string") return false;
+	if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/.test(n)) return true;
+	return /^\[restore test\] [A-Za-z0-9](?:[A-Za-z0-9._-]| (?! )){0,62} \(\d{8}T\d{6}Z\)$/.test(n);
+}

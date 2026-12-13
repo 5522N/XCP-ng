@@ -23,6 +23,7 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import type { Availability, Outage, VmObs } from "./availability.ts";
 import { planVms, type CauseClass, type Snapshot } from "./causes.ts";
+import { isRestoreCopy, isSandbox } from "./vmtags.ts";
 import type { Marker, Metrics } from "./metrics.ts";
 
 export const AV_UNAVAILABLE = "availability unavailable";
@@ -470,10 +471,12 @@ async function within<T>(p: Promise<T>, ms: number): Promise<T> {
 async function namesOf(d: RouteDeps): Promise<{ uuid: string; name: string; sandbox: boolean }[] | null> {
 	try {
 		const l = await within(Promise.resolve().then(() => d.list()), d.timeoutMs ?? AV_NAMES_TIMEOUT_MS);
-		if (Array.isArray(l) && l.length > 0) return l.map((v) => ({ uuid: lc(v.uuid), name: String(v.name), sandbox: Array.isArray(v.tags) && v.tags.includes("sandbox") }));
+		// Roadmap 2.7: a restore-test copy keeps no history either (availability.ts drops it): it counts as a sandbox here, so the
+		// route never lists it as a guest and vm=<copy name> is a 404 (Task 1 left this to Task 3).
+		if (Array.isArray(l) && l.length > 0) return l.map((v) => ({ uuid: lc(v.uuid), name: String(v.name), sandbox: isSandbox(v.tags) || isRestoreCopy(v.tags) }));
 	} catch { /* fall back */ }
 	const f = d.fallback?.() ?? [];
-	return f.length ? f.map((v) => ({ uuid: lc(v.uuid), name: typeof v.name === "string" ? v.name : lc(v.uuid), sandbox: v.tags.includes("sandbox") })) : null;
+	return f.length ? f.map((v) => ({ uuid: lc(v.uuid), name: typeof v.name === "string" ? v.name : lc(v.uuid), sandbox: isSandbox(v.tags) || isRestoreCopy(v.tags) })) : null;
 }
 /** vm=<uuid|name>: a uuid as it is; a name through the CURRENT list only (a new VM with an old name is that new VM). */
 function vmParam(q: URLSearchParams, list: { uuid: string; name: string; sandbox: boolean }[] | null): string | undefined {
