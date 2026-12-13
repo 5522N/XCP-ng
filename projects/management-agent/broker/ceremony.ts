@@ -15,7 +15,8 @@
 //     passkey at the broker's origin, except the deny of a PENDING plan and the FIRST passkey's registration, which is refused
 //     unless the broker itself runs with PASSKEY_FIRST_USE=1 (firstUseAllowed; owner only). Final review I3: the tokenless
 //     deny is pending-only (an approved plan is withdrawn only on the console's token route: 409 here), and every tokenless
-//     denial writes its LOG.md line and pushes a fixed-text notice (at most one a minute; extra ones counted into the next).
+//     denial writes its LOG.md line and pushes a fixed-text notice (at most one a minute; extra ones counted into the next,
+//     which a 60 s timer sends even when no further denial comes: approval follow-up F5).
 //   - `Host` must be exactly localhost:8471 (DNS rebinding); every POST needs `Origin: http://localhost:8471` and
 //     `Sec-Fetch-Site: same-origin`. Every answer (errors included) carries CEREMONY_HEADERS.
 //   - The options routes are rate-limited (20 a minute per route, not per plan) and the challenge map is capped (webauthn.ts),
@@ -65,8 +66,11 @@ export const THROTTLE_TEXT = "ceremony routes throttled by another local caller"
 export const WITHDRAW_ON_CONSOLE = "this plan is already approved: an approval is withdrawn only on the console's approval card, not on this page";
 /** Final review I3: the fixed push of a tokenless denial (no plan id, verb, VM name or summary). */
 export const DENY_PUSH_TITLE = "Plan denied on the approval page";
-export const denyPushText = (n: number) => n <= 1 ? "A plan was denied on the broker's approval page. If it was not you, open the console's approvals."
-	: `${n} plans were denied on the broker's approval page. If it was not you, open the console's approvals.`;
+/** F5: "N plans denied from the approval page", with the count of denials the push covers. */
+export const denyPushText = (n: number) => `${n} plan${n === 1 ? "" : "s"} denied from the approval page. If it was not you, open the console's approvals.`;
+/** F6: while another caller keeps the options routes throttled, LOG.md gets the first line at once, then at most one line per
+ *  this long, each stating how many requests were refused since the line before. */
+export const THROTTLE_LOG_EVERY_MS = 10 * 60_000;
 /** Options routes: at most this many per route per minute (roadmap 3.2 Task 3, controller ruling). */
 export const OPTIONS_PER_MINUTE = 20;
 /** The audit footer's verify result is recomputed at most this often (a full verify reads the whole chain). */
@@ -119,11 +123,14 @@ export type CeremonyWebAuthn = {
 };
 /** The audit trail as the footer reads it: the head and count kept in memory (cheap), and a full verify (costly: cached). */
 export type CeremonyAudit = { status: () => { head: { seq: number; hash: string } | null; count: number; off?: string | null }; verify: () => any };
+/** What the verifier is given (broker.ts passkeyVerifyInput): the passkeys' public keys (store, then retired) and, when the
+ *  retired file could not be read, why (F3). A bare list is accepted too (no retired-file error). */
+export type VerifyInput = readonly any[] | { credentials: readonly any[]; retiredError?: string | null };
 /** The footer's source from an audit.ts trail (createAudit's result): the head and count from memory, and the same full verify
  *  GET /v1/audit?verify=1 runs (key.pub, the passkey store's public keys, LOG.md's anchors). broker.ts and the self-test both
  *  build the footer through this, so the wiring under test is the wiring that runs. */
-export function auditFooterSource(a: { status: () => any; view: (n: number, v?: { credentials: readonly any[] }) => any }, credentials: () => readonly any[]): CeremonyAudit {
-	return { status: () => a.status(), verify: () => a.view(1, { credentials: credentials() })?.verify };
+export function auditFooterSource(a: { status: () => any; view: (n: number, v?: { credentials: readonly any[]; retiredError?: string | null }) => any }, input: () => VerifyInput): CeremonyAudit {
+	return { status: () => a.status(), verify: () => { const i = input(); return a.view(1, Array.isArray(i) ? { credentials: i } : (i as any))?.verify; } };
 }
 export type CeremonyDeps = {
 	plans: () => CeremonyPlans;
@@ -149,6 +156,9 @@ export type CeremonyDeps = {
 	host?: string;
 	origin?: string;
 	now?: () => number;
+	/** F5, F6: a one-shot timer that never keeps the process alive (default setTimeout(...).unref()); the self-test passes one
+	 *  it fires by hand, with its own clock. */
+	setTimer?: (fn: () => void, ms: number) => void;
 };
 
 /** An answer with a status (403, 404, 405, 409, 429…); `status` decides the HTTP status. */
@@ -185,11 +195,25 @@ export function createCeremony(d: CeremonyDeps) {
 	const origin = d.origin ?? ORIGIN_BROKER;
 	const now = d.now ?? Date.now;
 	const limiter = createLimiter(OPTIONS_PER_MINUTE, 60_000, now);
-	// Fix round 1 (I3c): a refusal for throttling is made visible: at most one LOG.md line a minute, one push an hour.
-	let lastThrottleLog = -Infinity, lastThrottlePush = -Infinity;
+	const setTimer = d.setTimer ?? ((fn: () => void, ms: number) => { setTimeout(fn, ms).unref(); });
+	// Fix round 1 (I3c): a refusal for throttling is made visible (one push an hour). F6: the FIRST refusal of a flood writes its
+	// LOG.md line at once; while it goes on, a timer writes at most one line per THROTTLE_LOG_EVERY_MS with the count of
+	// refusals since the line before; a timer that finds none ends the flood (the next refusal is a first line again).
+	let lastThrottlePush = -Infinity, throttledSinceLine = 0, throttleTimer = false;
+	const throttleLogLine = (first: boolean, n: number) => void Promise.resolve(d.logmd(first
+		? `Ceremony throttled** (broker approval page): ${THROTTLE_TEXT}; the owner's options requests are refused with 429 until it stops.`
+		: `Ceremony throttled** (broker approval page): ${THROTTLE_TEXT}; still going: ${n} more request${n === 1 ? "" : "s"} refused with 429 in the last ${THROTTLE_LOG_EVERY_MS / 60_000} minutes.`)).catch(() => {});
+	function throttleFlush(): void {
+		throttleTimer = false;
+		if (!throttledSinceLine) return; // the flood stopped
+		const n = throttledSinceLine; throttledSinceLine = 0;
+		throttleLogLine(false, n);
+		throttleTimer = true; setTimer(throttleFlush, THROTTLE_LOG_EVERY_MS);
+	}
 	function throttled(): void {
 		const t = now();
-		if (t - lastThrottleLog >= 60_000) { lastThrottleLog = t; void Promise.resolve(d.logmd(`Ceremony throttled** (broker approval page): ${THROTTLE_TEXT}; the owner's options requests are refused with 429 until it stops.`)).catch(() => {}); }
+		if (!throttleTimer) { throttleLogLine(true, 1); throttleTimer = true; setTimer(throttleFlush, THROTTLE_LOG_EVERY_MS); }
+		else throttledSinceLine++;
 		if (d.push && t - lastThrottlePush >= 3_600_000) { lastThrottlePush = t; void Promise.resolve(d.push("Approval page throttled", `${THROTTLE_TEXT}. Open the broker log.`)).catch(() => {}); }
 	}
 	const THROTTLED = "too many requests for this ceremony: probably another local program is calling the broker page; wait a minute and try again";
@@ -211,13 +235,22 @@ export function createCeremony(d: CeremonyDeps) {
 	const refuseFirstUse = (wa: CeremonyWebAuthn) => { if (wa.count() === 0 && !firstUseAllowed(d.env?.() ?? process.env)) throw new CeremonyError(409, FIRST_USE_REFUSED); };
 	let verified: { at: number; result: any } | null = null;
 	// Final review I3: tokenless denials pushed at most once a minute; those inside the minute are counted into the next push.
-	let lastDenyPush = -Infinity, deniesUnpushed = 0;
-	function deniedHere(): void {
-		deniesUnpushed++;
-		if (!d.push || now() - lastDenyPush < 60_000) return;
+	// F5: a denial counted inside the minute arms ONE timer for the minute's end, which pushes the count even when no further
+	// denial comes, so every burst is reported with its size.
+	let lastDenyPush = -Infinity, deniesUnpushed = 0, denyTimer = false;
+	function flushDenies(): void {
+		denyTimer = false;
+		if (!d.push || !deniesUnpushed) return;
 		lastDenyPush = now();
 		const n = deniesUnpushed; deniesUnpushed = 0;
 		void Promise.resolve(d.push(DENY_PUSH_TITLE, denyPushText(n))).catch(() => {});
+	}
+	function deniedHere(): void {
+		deniesUnpushed++;
+		if (!d.push || denyTimer) return;
+		const wait = lastDenyPush + 60_000 - now();
+		if (wait <= 0) { flushDenies(); return; }
+		denyTimer = true; setTimer(flushDenies, wait);
 	}
 
 	/** The footer: the chain head (seq + first 16 hex), the count, and the last verify result (at most every 10 min). */
@@ -236,11 +269,18 @@ export function createCeremony(d: CeremonyDeps) {
 		const v = verified.result;
 		return { available: true, head: s.head ? { seq: s.head.seq, hash16: String(s.head.hash).slice(0, 16) } : null, count: s.count,
 			...(s.off ? { note: String(s.off).slice(0, 200) } : {}),
-			// Final review I2b: a failure says its kind ("integrity": the chain is broken; "approval": the chain holds, some approvals
-			// cannot be proven, `failed` of them).
+			// Final review I2b, approval follow-up F1: a failure says its kind ("integrity": hash links, broker signatures or anchors
+			// are broken; "proof-failed": some approvals are NOT proven; "key-missing": some cannot be checked, their passkey is in
+			// neither file; "approval" only from an older verifier), `failed` of them, and how many of each kind. F3: how many proven
+			// approvals rest on retired passkeys, and a retired file that could not be read.
 			verify: { ok: v?.ok === true, ...(v?.ok === true ? {} : { seq: v?.seq ?? null, why: String(v?.why ?? "unknown").slice(0, 200),
-				...(v?.kind === "integrity" || v?.kind === "approval" ? { kind: v.kind } : {}),
-				...(Number.isInteger(v?.approval_failures?.count) ? { failed: v.approval_failures.count } : {}) }), at: new Date(verified.at).toISOString() } };
+				...(["integrity", "proof-failed", "key-missing", "approval"].includes(v?.kind) ? { kind: v.kind } : {}),
+				...(Number.isInteger(v?.approval_failures?.count) ? { failed: v.approval_failures.count } : {}),
+				...(Number.isInteger(v?.approval_failures?.proof_failed) ? { proof_failed: v.approval_failures.proof_failed } : {}),
+				...(Number.isInteger(v?.approval_failures?.key_missing) ? { key_missing: v.approval_failures.key_missing } : {}) }),
+				...(Number.isInteger(v?.counts?.retired) ? { retired: v.counts.retired } : {}),
+				...(typeof v?.retired_error === "string" ? { retired_error: v.retired_error.slice(0, 200) } : {}),
+				at: new Date(verified.at).toISOString() } };
 	}
 
 	type Get = (m: RegExpMatchArray) => unknown | Promise<unknown>;

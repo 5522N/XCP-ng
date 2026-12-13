@@ -30,7 +30,11 @@
 //     600): id, PUBLIC key, algorithm, label, fingerprint, created and retired_at; never private material (the store holds
 //     none). Only the audit verifier reads it (retiredCredentials()), so approvals that passkey signed still verify after it
 //     is gone. A retired credential never approves again: no live ceremony (allowCredentials, verifyAssertion, register)
-//     reads that file. A hand edit of passkeys.json bypasses this (see AGENTS.md "Approvals and passkeys").
+//     reads that file. A hand edit of passkeys.json bypasses save(); since the approval follow-up (F9) the store keeps a
+//     snapshot of its public entries in the seen file next to it (seenFileOf: passkeys-seen.json, mode 600), rewritten on
+//     every save(), and reconcile() (the broker calls it at start; save() calls it first) moves any credential that is in the
+//     snapshot but gone from the store into the retired file (retired_at = when it was noticed, note "vanished") and reports
+//     it through opts.onVanished (the broker writes LOG.md and pushes once). A store that cannot be read retires nothing.
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
 import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
@@ -46,8 +50,11 @@ export type RawAssertion = { authenticatorData: string; clientDataJSON: string; 
 /** What a verified assertion proves: which credential signed which purpose, with the nonce and raw fields to re-check it. */
 export type VerifiedAssertion = { credential: Credential; purpose: string; nonce: string; raw: RawAssertion };
 type Store = { credentials: Credential[] };
-/** A credential that left the store, as kept for the audit verifier (final review I2a). */
-export type RetiredCredential = Credential & { retired_at: string };
+/** A credential that left the store, as kept for the audit verifier (final review I2a). `note` (F9): "vanished" when it left
+ *  by a hand edit of the store and was retired when the broker noticed (retired_at is then that moment, not the edit's). */
+export type RetiredCredential = Credential & { retired_at: string; note?: string };
+/** F9: the snapshot of the store's public entries next to it: <store name without .json>-seen.json (passkeys-seen.json). */
+export const seenFileOf = (storeFile: string): string => `${storeFile.replace(/\.json$/, "")}-seen.json`;
 /** The retired-credentials file next to a store: <store name without .json>-retired.json (passkeys-retired.json). */
 export const retiredFileOf = (storeFile: string): string => `${storeFile.replace(/\.json$/, "")}-retired.json`;
 /** Read a retired file: [] when it does not exist; a damaged one throws (a verifier must not silently lose old keys). Exported
@@ -158,7 +165,7 @@ export function verifyStoredAssertion(raw: RawAssertion, credential: Credential,
  *  `maxChallenges` the cap on live challenges (default MAX_CHALLENGES; the self-test makes it small). Task 5: `origin` the
  *  store's ONE live origin (default ORIGIN_BROKER; only the dev page check, which runs Chrome at http://localhost:<port>, and
  *  tests pass another). Production never passes it. */
-export function createWebAuthn(storeFile: string, opts: { now?: () => number; maxChallenges?: number; origin?: string } = {}) {
+export function createWebAuthn(storeFile: string, opts: { now?: () => number; maxChallenges?: number; origin?: string; onVanished?: (gone: RetiredCredential[]) => void } = {}) {
 	const now = opts.now ?? Date.now;
 	const cap = opts.maxChallenges ?? MAX_CHALLENGES;
 	const liveOrigin = opts.origin ?? ORIGIN_BROKER;
@@ -185,8 +192,43 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 	// Atomic write (E034): the new text goes to a temporary file, is flushed, and is renamed over the store, so a crash
 	// leaves the old or the new store, never half of one. The previous version is kept as .bak (mode 600).
 	const retiredFile = retiredFileOf(storeFile);
+	const seenFile = seenFileOf(storeFile);
+	/** F9: the public fields of a credential (all the store holds; never private material). */
+	const pub = ({ id, spki, alg, created, label, fingerprint }: Credential): Credential => ({ id, spki, alg, created, label, fingerprint });
+	const writeSeen = (creds: Credential[]) => writeJsonAtomic(seenFile, { at: new Date(now()).toISOString(), credentials: creds.map(pub) });
+	/** F9: compare the store on disk with the last snapshot. Credentials in the snapshot that the store no longer holds (a hand
+	 *  edit) and that are not retired yet are appended to the retired file (retired_at now, note "vanished") BEFORE the
+	 *  snapshot is rewritten, so a crash in between retires them at the next call instead of losing them. Returns them (and
+	 *  calls opts.onVanished once with all of them). A store that cannot be read retires nothing and keeps the snapshot. No
+	 *  snapshot yet (the first start after this change): only the snapshot is written. A damaged snapshot is replaced by the
+	 *  store's entries (logged): what vanished before cannot be known. */
+	function reconcile(): RetiredCredential[] {
+		let s: Store;
+		try { s = load(); } catch { return []; }
+		const sn = existsSync(seenFile) ? (() => { try { return JSON.parse(readFileSync(seenFile, "utf8")); } catch { return undefined; } })() : null;
+		if (sn === null) { writeSeen(s.credentials); return []; }
+		if (!sn || typeof sn !== "object" || !Array.isArray(sn.credentials)) {
+			console.error(`${new Date().toISOString()} webauthn: the passkey snapshot ${seenFile.split("/").pop()} is damaged; it is rewritten from the store (a passkey removed by hand before now cannot be noticed)`);
+			writeSeen(s.credentials); return [];
+		}
+		const ids = new Set(s.credentials.map((c) => c.id));
+		const gone = (sn.credentials as any[]).filter((c) => c && typeof c === "object" && typeof c.id === "string" && typeof c.spki === "string" && !ids.has(c.id));
+		let added: RetiredCredential[] = [];
+		if (gone.length) {
+			const old = readRetired(retiredFile); // throws on a damaged retired file: nothing is lost (the snapshot is kept)
+			const known = new Set(old.map((c) => c.id));
+			const at = new Date(now()).toISOString();
+			added = gone.filter((c) => !known.has(c.id)).map((c) => ({ ...pub(c), retired_at: at, note: "vanished" }));
+			if (added.length) writeJsonAtomic(retiredFile, { credentials: [...old, ...added] });
+		}
+		writeSeen(s.credentials);
+		if (added.length) { try { opts.onVanished?.(added.map((c) => ({ ...c }))); } catch { /* a notice never stops the store */ } }
+		return added;
+	}
 	const save = (s: Store) => {
 		mkdirSync(dirname(storeFile), { recursive: true });
+		// F9: a credential removed by hand since the last save is retired first (the snapshot is about to be rewritten).
+		reconcile();
 		// Final review I2a: every credential this save drops is appended to the retired file FIRST (a crash between the two
 		// leaves it in both files, never in neither). Only the public fields are copied; an id already retired is not added again.
 		let before: Credential[] = [];
@@ -205,6 +247,7 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 		try { writeSync(fd, JSON.stringify(s, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
 		if (existsSync(storeFile)) { writeFileSync(`${storeFile}.bak`, readFileSync(storeFile), { mode: 0o600 }); chmodSync(`${storeFile}.bak`, 0o600); }
 		renameSync(tmp, storeFile);
+		writeSeen(s.credentials); // F9: the snapshot follows every save
 	};
 
 	/** A new single-use nonce for one purpose at one origin; returns the nonce and its derived challenge. */
@@ -338,7 +381,7 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 	/** Final review I2a: the retired credentials (public keys only), for the audit verifier ALONE: never offered to or accepted
 	 *  by a live ceremony. Throws when the retired file is damaged. */
 	const retiredCredentials = (): RetiredCredential[] => readRetired(retiredFile).map((c) => ({ ...c }));
-	return { registrationOptions, register, assertionOptions, verifyAssertion, list, credentials, retire, retiredCredentials, count: () => load().credentials.length,
+	return { registrationOptions, register, assertionOptions, verifyAssertion, list, credentials, retire, retiredCredentials, reconcile, count: () => load().credentials.length,
 		/** Roadmap 3.2 Task 3: how many challenges are live (issued, unused; expired ones count until the next sweep). */
 		liveChallenges: () => challenges.size };
 }

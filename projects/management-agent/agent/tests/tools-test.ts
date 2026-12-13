@@ -1515,12 +1515,26 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	// Final review I2b: the broker's failure kind and its approval failures, read field by field (fixed words, at most five seqs).
 	const apf = auditFacts({ ...raw, verify: { ok: false, kind: "approval", seq: 3, why: "the approving passkey is not registered", head: { seq: 7, hash: H64 }, counts: {}, anchors: 2,
 		approval_failures: { count: 7, first: [{ seq: 3, why: "x" }, { seq: 4 }, { seq: "5" }, { seq: 6 }, { seq: 9 }, { seq: 10 }] } } });
-	check("audit-view I2b: an approval-only failure keeps kind and the failures (count, at most five numeric seqs) and says the chain itself holds",
+	check("audit-view I2b, F1: an older broker's approval kind keeps the failures (count, at most five numeric seqs) and says both readings; links intact",
 		(apf.verify as any)?.kind === "approval" && (apf.verify as any).approval_failures.count === 7 && (apf.verify as any).approval_failures.seqs.join(",") === "3,4,6,9"
-		&& verifyText(apf.verify) === "does NOT verify: 7 approvals cannot be proven (seq 3, 4, 6, 9, …), the first: the approving passkey is not registered; the chain itself (hashes, signatures, anchors) holds", String(verifyText(apf.verify)));
-	const itg = auditFacts({ ...raw, verify: { ok: false, kind: "integrity", seq: 5, why: "prev is not the previous record's hash", approval_failures: { count: 1, first: [{ seq: 2, why: "y" }] } } });
-	check("audit-view I2b: an integrity failure says the chain is broken there, and names the approval failures before it",
-		verifyText(itg.verify) === "does NOT verify at seq 5: prev is not the previous record's hash (the chain itself is broken there; nothing after it was checked); also 1 approval not proven before it (seq 2)", String(verifyText(itg.verify)));
+		&& verifyText(apf.verify) === "does NOT verify: 7 approvals cannot be proven (a passkey no longer registered or retired, or a rewrite by someone holding the broker's audit key) (seq 3, 4, 6, 9, …), the first: the approving passkey is not registered; hash links, broker signatures and anchors are intact", String(verifyText(apf.verify)));
+	const itg = auditFacts({ ...raw, verify: { ok: false, kind: "integrity", seq: 5, why: "prev is not the previous record's hash", approval_failures: { count: 1, key_missing: 0, proof_failed: 1, first: [{ seq: 2, why: "y", kind: "proof-failed" }] } } });
+	check("audit-view I2b, F1: an integrity failure says links are broken there (never intact), and names the approval failures before it by kind",
+		verifyText(itg.verify) === "does NOT verify at seq 5: prev is not the previous record's hash (hash links, broker signatures or anchors are broken there; nothing after it was checked); also before it: 1 approval NOT proven: looks like a rewrite by someone holding the broker's audit key (seq 2)", String(verifyText(itg.verify)));
+	// Approval follow-up F1: the two approval kinds from the broker, per-kind counts kept (fixed point), each in its own words.
+	const pfv = auditFacts({ ...raw, verify: { ok: false, kind: "proof-failed", seq: 4, why: "the approval's purpose is not approve:<plan>:<digest> of this record (a swapped or moved approval)", head: { seq: 7, hash: H64 }, counts: {}, anchors: 2,
+		approval_failures: { count: 3, key_missing: 2, proof_failed: 1, first: [{ seq: 1, why: "a", kind: "key-missing" }, { seq: 2, why: "b", kind: "key-missing" }, { seq: 4, why: "c", kind: "proof-failed" }] } } });
+	check("F1 audit-view: proof-failed wins and both kinds are said with their counts; hash links, broker signatures and anchors intact",
+		(pfv.verify as any)?.kind === "proof-failed" && (pfv.verify as any).approval_failures.key_missing === 2 && (pfv.verify as any).approval_failures.proof_failed === 1
+		&& verifyText(pfv.verify) === "does NOT verify: 1 approval NOT proven: looks like a rewrite by someone holding the broker's audit key; 2 approvals cannot be checked: signed by a passkey that is no longer registered or retired (seq 1, 2, 4), the first: the approval's purpose is not approve:<plan>:<digest> of this record (a swapped or moved approval); hash links, broker signatures and anchors are intact"
+		&& JSON.stringify(auditFacts(auditConsoleView(pfv))) === JSON.stringify(pfv), String(verifyText(pfv.verify)));
+	const kmv = auditFacts({ ...raw, verify: { ok: false, kind: "key-missing", seq: 1, why: "the approving passkey is not registered and not in the retired file", head: null, counts: {}, anchors: 0, approval_failures: { count: 1, key_missing: 1, proof_failed: 0, first: [{ seq: 1, why: "a", kind: "key-missing" }] } } });
+	check("F1 audit-view: key-missing alone says cannot be checked, never NOT proven", verifyText(kmv.verify) === "does NOT verify: 1 approval cannot be checked: signed by a passkey that is no longer registered or retired (seq 1), the first: the approving passkey is not registered and not in the retired file; hash links, broker signatures and anchors are intact", String(verifyText(kmv.verify)));
+	// F3: approvals resting on retired passkeys, and a retired file the broker could not read (also on a failure).
+	const rtv = auditFacts({ ...raw, verify: { ok: true, head: { seq: 7, hash: H64 }, counts: { records: 8, passkey: 2, retired: 1 }, anchors: 2, retired_error: "the retired passkey file (passkeys-retired.json) is unreadable or damaged\u001b" } });
+	check("F3 audit-view: the retired count and a retired-file error are named (cleaned); still a fixed point",
+		/; 1 approval rests on retired passkeys; the retired passkey file could not be read \(the retired passkey file \(passkeys-retired\.json\) is unreadable or damaged\)$/.test(String(verifyText(rtv.verify)))
+		&& JSON.stringify(auditFacts(auditConsoleView(rtv))) === JSON.stringify(rtv), String(verifyText(rtv.verify)));
 	check("audit-view I2b: auditFacts stays a fixed point for both failure kinds (the CLI reads the console's view again)",
 		JSON.stringify(auditFacts(auditConsoleView(apf))) === JSON.stringify(apf) && JSON.stringify(auditFacts(auditConsoleView(itg))) === JSON.stringify(itg)
 		&& (auditFacts(auditConsoleView(apf)).verify as any).approval_failures.seqs.join(",") === "3,4,6,9", JSON.stringify(auditFacts(auditConsoleView(apf)).verify));

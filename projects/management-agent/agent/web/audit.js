@@ -31,19 +31,40 @@ const toneOf = (o) => (o === "done" ? "ok" : o === "failed" || o === "interrupte
 const whatOf = (r) => (r.plan ? `${r.plan} · ${r.verb ?? "?"}` : r.outcome === "genesis" ? "genesis · the trail begins" : r.outcome === "gap" ? "gap · a plan file was gone" : "—");
 
 /** The verify block: OK with its counts (refused, unproven and gap called out above zero), or the failing seq and why. */
+/** Approval follow-up F1: the fixed words (copies of src/audit-view.ts PROOF_FAILED_WORDS, KEY_MISSING_WORDS, INTACT_WORDS and
+ *  LEGACY_APPROVAL_WORDS, and of its approvalFailureWords: change both together; ui-test.mjs compares them). */
+const PROOF_FAILED_WORDS = "NOT proven: looks like a rewrite by someone holding the broker's audit key";
+const KEY_MISSING_WORDS = "cannot be checked: signed by a passkey that is no longer registered or retired";
+const INTACT_WORDS = "hash links, broker signatures and anchors are intact";
+const LEGACY_APPROVAL_WORDS = "cannot be proven (a passkey no longer registered or retired, or a rewrite by someone holding the broker's audit key)";
+const APPROVAL_KINDS = new Set(["approval", "proof-failed", "key-missing"]);
+function approvalFailureWords(kind, af) {
+	const n = (k) => `${k} approval${k === 1 ? "" : "s"}`;
+	const pf = af?.proof_failed, km = af?.key_missing;
+	if (pf !== undefined || km !== undefined) {
+		const parts = [pf ? `${n(pf)} ${PROOF_FAILED_WORDS}` : "", km ? `${n(km)} ${KEY_MISSING_WORDS}` : ""].filter(Boolean);
+		if (parts.length) return parts.join("; ");
+	}
+	const count = Number(af?.count) || 1;
+	return kind === "proof-failed" ? `${n(count)} ${PROOF_FAILED_WORDS}` : kind === "key-missing" ? `${n(count)} ${KEY_MISSING_WORDS}` : `${n(count)} ${LEGACY_APPROVAL_WORDS}`;
+}
 function verifyBlock(v) {
 	if (!v || typeof v !== "object") return h("div", { id: "au-verify", class: "hint", text: "The broker did not verify the chain for this view." });
+	// F3: a retired passkey file the broker could not read (approvals by removed passkeys cannot be checked then).
+	const rf = v.retired_error ? h("div", { id: "au-retired-error", class: "hint err", text: `The retired passkey file could not be read: ${v.retired_error}` }) : null;
 	if (!v.ok) {
-		// Final review I2b: which kind failed. "approval": the chain itself holds, some approvals cannot be proven (counted, the
-		// first seqs listed); "integrity": the chain is broken at that seq. A broker without `kind` is shown as before.
+		// Final review I2b, F1: which kind failed. "proof-failed": some approvals are NOT proven (what a rewrite by the broker key's
+		// holder leaves); "key-missing": some cannot be checked; "approval" (an older broker): either. Only for these three are the
+		// hash links, broker signatures and anchors intact. "integrity": broken at that seq. A broker without `kind` as before.
 		const af = v.approval_failures && typeof v.approval_failures === "object" ? v.approval_failures : null;
 		const seqs = af && Array.isArray(af.seqs) && af.seqs.length ? ` (seq ${af.seqs.join(", ")}${Number(af.count) > af.seqs.length ? ", …" : ""})` : "";
-		const verdict = v.kind === "approval" ? "approvals not proven" : v.kind === "integrity" ? "chain broken" : "does not verify";
-		const text = v.kind === "approval"
-			? `${Number(af?.count) || 1} approval${Number(af?.count) === 1 || !af ? "" : "s"} cannot be proven${seqs}; the first: ${v.why}. The chain itself (hashes, signatures, anchors) holds.`
-			: `${v.seq >= 0 ? `seq ${v.seq}` : "before the first record"}: ${v.why}${v.kind === "integrity" && af && Number(af.count) > 0 ? `. Also ${af.count} approval${Number(af.count) === 1 ? "" : "s"} not proven before it${seqs}.` : ""}`;
+		const verdict = v.kind === "proof-failed" ? "approvals NOT proven" : v.kind === "key-missing" ? "approvals cannot be checked"
+			: v.kind === "approval" ? "approvals not proven" : v.kind === "integrity" ? "chain broken" : "does not verify";
+		const text = APPROVAL_KINDS.has(v.kind)
+			? `${approvalFailureWords(v.kind, af)}${seqs}; the first: ${v.why}. ${INTACT_WORDS.charAt(0).toUpperCase()}${INTACT_WORDS.slice(1)}.`
+			: `${v.seq >= 0 ? `seq ${v.seq}` : "before the first record"}: ${v.why}${v.kind === "integrity" && af && Number(af.count) > 0 ? `. Also before it: ${approvalFailureWords(undefined, af)}${seqs}.` : ""}`;
 		return h("div", { id: "au-verify", class: "callout error", "data-kind": v.kind ?? "" }, h("span", { class: "label au-verdict", text: verdict }),
-			h("div", { text }));
+			h("div", { text }), rf);
 	}
 	const c = v.counts ?? {};
 	const extra = [["refused", "refused at run time"], ["unproven", "unproven"], ["gap", "gap"]].filter(([k]) => Number(c[k]) > 0).map(([k, w]) => `${c[k]} ${w}`);
@@ -51,9 +72,9 @@ function verifyBlock(v) {
 	return h("div", { id: "au-verify", class: "au-verify" },
 		h("div", {}, h("span", { class: `status ${extra.length ? "warn" : "ok"} au-verdict`, text: "verifies" }),
 			h("span", { class: "au-verify-text", text: ` every hash, prev and broker signature, every owner passkey approval and ${v.anchors} LOG.md anchor${v.anchors === 1 ? "" : "s"} checked${extra.length ? `. Look at: ${extra.join(", ")}.` : "."}` })),
-		h("div", { class: "au-counts" }, ["records", "passkey", "policy", "none", "refused", "unproven", "genesis", "gap", "late"].map((k) =>
+		h("div", { class: "au-counts" }, ["records", "passkey", "policy", "none", "refused", "unproven", "genesis", "gap", "late", "retired"].map((k) =>
 			h("span", { class: `au-count${["refused", "unproven", "gap"].includes(k) && Number(c[k]) > 0 ? " au-flag" : ""}`, "data-k": k },
-				h("span", { class: "label muted", text: k }), h("span", { class: "num", text: String(c[k] ?? 0) })))));
+				h("span", { class: "label muted", text: k }), h("span", { class: "num", text: String(c[k] ?? 0) })))), rf);
 }
 
 /** The whole tab. `a`: the console's view (or null when the read failed; an older agent answers 404). */

@@ -262,8 +262,16 @@ check("a non-finite built or window does not throw; built is then empty ('unknow
 	check("audit: a chain that does not verify says so with the seq and why, one line, no control character",
 		/^The audit chain does NOT verify at seq 7: hash does not match/.test(al(bad)[1] ?? "") && !/[\u0000-\u001f]/.test(al(bad).join("")), JSON.stringify(al(bad)));
 	const apOnly = withA({ ...base, verify: { ok: false, kind: "approval", seq: 3, why: "the approving passkey is not registered", approval_failures: { count: 2, seqs: [3, 5] } } });
-	check("audit (I2b): an approval-only failure says how many approvals cannot be proven, the first seq, and that the chain itself holds",
-		al(apOnly)[1] === "The audit chain does NOT verify: 2 approvals cannot be proven, the first at seq 3: the approving passkey is not registered. The chain itself holds.", JSON.stringify(al(apOnly)));
+	check("audit (I2b, F1): an older broker's approval failure says both readings, the first seq, and that hash links, broker signatures and anchors are intact",
+		al(apOnly)[1] === "The audit chain does NOT verify: 2 approvals cannot be proven (a passkey no longer registered or retired, or a rewrite by someone holding the broker's audit key), the first at seq 3: the approving passkey is not registered. Hash links, broker signatures and anchors are intact.", JSON.stringify(al(apOnly)));
+	const pfOnly = withA({ ...base, verify: { ok: false, kind: "proof-failed", seq: 5, why: "the digest does not match the record's plan content", approval_failures: { count: 2, seqs: [3, 5], key_missing: 1, proof_failed: 1 } } });
+	check("audit (F1): proof-failed says NOT proven (a rewrite by the audit key's holder) apart from the one that cannot be checked",
+		al(pfOnly)[1] === "The audit chain does NOT verify: 1 approval NOT proven: looks like a rewrite by someone holding the broker's audit key; 1 approval cannot be checked: signed by a passkey that is no longer registered or retired, the first at seq 5: the digest does not match the record's plan content. Hash links, broker signatures and anchors are intact.", JSON.stringify(al(pfOnly)));
+	const itgD = withA({ ...base, verify: { ok: false, kind: "integrity", seq: 6, why: "the broker's signature does not verify", approval_failures: { count: 0, seqs: [] } } });
+	check("audit (F1): an integrity failure never says intact", !/intact/.test(al(itgD).join(" ")) && /^The audit chain does NOT verify at seq 6/.test(al(itgD)[1] ?? ""), JSON.stringify(al(itgD)));
+	const rtD = withA({ ...base, verify: { ok: true, head: base.head, counts: { records: 3, passkey: 1, policy: 0, none: 0, refused: 0, unproven: 0, late: 0, genesis: 1, gap: 0, retired: 1 }, anchors: 1, retired_error: "the retired passkey file is unreadable" } });
+	check("audit (F3): approvals resting on retired passkeys are named, and a retired file that could not be read",
+		/; 1 resting on retired passkeys\.$/.test(al(rtD)[1] ?? "") && al(rtD)[2] === "The retired passkey file could not be read: the retired passkey file is unreadable.", JSON.stringify(al(rtD)));
 	check("audit: no audit key says nothing is recorded", /^Audit trail: the broker holds no audit key, so nothing is recorded \(no audit key\)\.$/.test(al(withA({ ...base, key: false, note: "no audit key", head: null, verify: null }))[0] ?? ""));
 	check("audit: an unreadable source is one line naming it", /^Could not read audit trail: the broker answered HTTP 404\.$/.test(al(withA({ unreadable: "the broker answered HTTP 404" }))[0] ?? ""));
 	check("audit: the section is not in the model's facts (summary prompt holds no head hash)", !summaryPrompt(ok).includes(AH) && !/Audit trail/.test(summaryPrompt(ok)));

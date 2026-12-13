@@ -258,6 +258,50 @@ export function webauthnSelftest(check: Check) {
 			check("webauthn I2a: a damaged retired file is a refusal for the verifier and for retire() (the store keeps its passkey)",
 				damaged.startsWith("refused") && noRetire.startsWith("refused") && wr.count() === 1, `${damaged} / ${noRetire}`);
 		}
+		{
+			// Approval follow-up F9: a passkey removed from the store BY HAND (not through retire or save) is noticed against the
+			// snapshot next to the store and moved to the retired file (retired_at = when noticed, note "vanished"), once.
+			const store = join(dir, "passkeys-vanish.json");
+			const seen: unknown[][] = [];
+			let clock = Date.UTC(2026, 11, 13, 20, 0);
+			const wv = createWebAuthn(store, { now: () => clock, onVanished: (g) => { seen.push(g); } });
+			const ka = softKey(), kb = softKey();
+			wv.register(regBody(ka, wv.registrationOptions(ORIGIN_BROKER).publicKey.challenge, ORIGIN_BROKER), ORIGIN_BROKER);
+			const ro = wv.registrationOptions(ORIGIN_BROKER) as any;
+			wv.register(regBody(kb, ro.publicKey.challenge, ORIGIN_BROKER, assertWith(ka, ro.existing.publicKey.challenge, ORIGIN_BROKER)), ORIGIN_BROKER);
+			const snap = webauthnModule.seenFileOf(store);
+			const sn = JSON.parse(readFileSync(snap, "utf8"));
+			check("F9: every save writes the snapshot next to the store (public fields only, mode 600)",
+				snap.endsWith("passkeys-vanish-seen.json") && sn.credentials.length === 2 && Object.keys(sn.credentials[0]).sort().join(",") === "alg,created,fingerprint,id,label,spki" && (statSync(snap).mode & 0o777) === 0o600);
+			check("F9: with nothing removed, reconcile() retires nothing and notifies nothing", wv.reconcile().length === 0 && seen.length === 0 && wv.retiredCredentials().length === 0);
+			// The owner edits passkeys.json by hand: passkey B is gone.
+			const idB = kb.credId.toString("base64url");
+			const st = JSON.parse(readFileSync(store, "utf8")); st.credentials = st.credentials.filter((c: any) => c.id !== idB); writeFileSync(store, JSON.stringify(st));
+			clock += 60_000;
+			const gone = wv.reconcile();
+			const ret = wv.retiredCredentials();
+			check("F9: a passkey removed by hand is retired at the next check (retired_at = detection, note vanished, its public key kept) and notified once",
+				gone.length === 1 && gone[0].id === idB && ret.length === 1 && ret[0].id === idB && ret[0].retired_at === new Date(clock).toISOString() && ret[0].note === "vanished"
+				&& typeof ret[0].spki === "string" && seen.length === 1 && (seen[0] as any[]).length === 1, JSON.stringify(ret));
+			check("F9: the next check finds nothing new (the snapshot follows the store; no second notice)", wv.reconcile().length === 0 && seen.length === 1 && wv.retiredCredentials().length === 1);
+			// A hand edit followed by a save through the module (a registration) before any start: save() reconciles first.
+			const kc = softKey();
+			const idA = ka.credId.toString("base64url");
+			const st2 = JSON.parse(readFileSync(store, "utf8")); st2.credentials = []; writeFileSync(store, JSON.stringify(st2)); // the first-use switch's empty store
+			const regC = outcome(() => wv.register(regBody(kc, wv.registrationOptions(ORIGIN_BROKER).publicKey.challenge, ORIGIN_BROKER), ORIGIN_BROKER));
+			check("F9: a save after a hand edit retires the vanished passkey first (none lost from the snapshot)",
+				regC === "ok" && wv.retiredCredentials().some((c) => c.id === idA && c.note === "vanished") && seen.length === 2, regC);
+			// A store that cannot be read retires nothing and keeps the snapshot.
+			const before = readFileSync(snap, "utf8");
+			writeFileSync(store, "{damaged");
+			const none = wv.reconcile();
+			check("F9: a damaged store retires nothing and leaves the snapshot as it was", none.length === 0 && readFileSync(snap, "utf8") === before && seen.length === 2);
+			// No snapshot yet (the first start after this change): only the snapshot is written.
+			const fresh = join(dir, "passkeys-fresh.json");
+			writeFileSync(fresh, JSON.stringify({ credentials: [] }));
+			const wf = createWebAuthn(fresh, { onVanished: () => { seen.push([]); } });
+			check("F9: the first check with no snapshot only writes one", wf.reconcile().length === 0 && JSON.parse(readFileSync(webauthnModule.seenFileOf(fresh), "utf8")).credentials.length === 0 && seen.length === 2);
+		}
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}

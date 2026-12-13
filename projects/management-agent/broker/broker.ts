@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url";
 /** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
 export const BROKER_PHASE = 13;
-import { createWebAuthn, ORIGIN_BROKER, retiredFileOf, RP_ID, WebAuthnError } from "./webauthn.ts";
+import { createWebAuthn, ORIGIN_BROKER, retiredFileOf, RP_ID, seenFileOf, WebAuthnError } from "./webauthn.ts";
 // Roadmap 3.2 Task 3: the broker's approval page and its tokenless /ceremony/ routes (ceremony.ts), and their checks.
 import { auditFooterSource, CEREMONY_HOST, createCeremony, isCeremonyPath } from "./ceremony.ts";
 import { ceremonySelftest, headersOk, rawHttp, softAssertion, softKey, softRegistration } from "./ceremony-selftest.ts";
@@ -1309,7 +1309,20 @@ function vmNameParam(raw: string): string {
 // `wa` is replaced by a scratch instance in the self-test, so a test key never reaches the live store.
 // ---------------------------------------------------------------------------------------------------
 const PASSKEY_FILE = process.env.PASSKEY_FILE ?? join(STATE_DIR, "passkeys.json");
-let wa = createWebAuthn(PASSKEY_FILE);
+/** Approval follow-up F9: the fixed texts when a passkey vanished from the store by a hand edit (no label, id or fingerprint
+ *  in the push). */
+export const VANISHED_PUSH_TITLE = "Passkey removed by hand";
+export const VANISHED_PUSH_TEXT = "A passkey vanished from the broker's passkey store. If it was not you, open the broker's passkey page now.";
+/** F9: a credential that left passkeys.json by a hand edit was retired by the store (webauthn.ts reconcile): one LOG.md line
+ *  (fingerprints only) and one push with fixed text per detection. Never throws. */
+function passkeysVanished(gone: { fingerprint: string }[]): void {
+	try {
+		const fps = gone.map((c) => `\`${String(c.fingerprint).replace(/[^0-9a-f:]/g, "").slice(0, 19)}\``).join(", ");
+		void Promise.resolve(logmd(`Passkey vanished** (broker): ${gone.length} passkey(s) left passkeys.json by a hand edit (${fps}); kept in passkeys-retired.json from now (note "vanished") so the approvals they signed still verify. If it was not the owner, look at the passkey store.`)).catch(() => {});
+		void Promise.resolve(pushSender().send(0, VANISHED_PUSH_TITLE, VANISHED_PUSH_TEXT)).catch(() => {});
+	} catch { /* a notice never stops the broker */ }
+}
+let wa = createWebAuthn(PASSKEY_FILE, { onVanished: (g) => passkeysVanished(g) });
 let logToLogMd = true; // the self-test turns this off
 /** The day heading and the text that logmd() hands to log-append.py for one entry (pure, for the self-test). */
 export function logmdEntry(text: string, now = new Date()): { day: string; input: string } {
@@ -1377,6 +1390,10 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	// default is ORIGIN_BROKER too and the passkey store refuses any other origin: the console's token routes are gone. The
 	// origin really used is returned and kept on the plan.
 	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string, origin: string = ORIGIN_BROKER) => ({ ...wa.verifyAssertion(a, purpose, origin), origin }),
+	// Approval follow-up F8: the passkeys execute() re-verifies a kept approval against (the store `wa` points at, then its
+	// retired file). A store that cannot be read throws: execute() then answers 503 and leaves the plan approved (no verdict);
+	// a retired file that cannot be read is named, and only a plan whose passkey is not in the store waits on it (503).
+	approvalCredentials: () => { const live = wa.credentials(); try { return { live, retired: wa.retiredCredentials() }; } catch (e: any) { return { live, retired: [], retiredError: String(e?.message ?? e).slice(0, 160) }; } },
 	approvalOptions: (purpose: string, origin: string = ORIGIN_BROKER) => wa.assertionOptions(purpose, origin), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
 	// Quiet hours (quiet-hours.ts, owner's rule 2026-12-12): no restart of the physical host 21:30-09:00 local; covered plans
 	// are held until 09:00. QUIET_HOURS_OFF=1 (exactly) in the broker LaunchAgent's environment switches the hold off (owner only).
@@ -1488,12 +1505,15 @@ let audit: Audit | null = null;
  *  one in main, the scratch one in the self-test), then the RETIRED ones kept next to it (final review I2a: approvals a
  *  removed passkey signed still verify). Each part is [] when it cannot be read (the verify then names the records it cannot
  *  prove). For the audit verifier ONLY: no live ceremony reads this list. */
-function passkeyCredentials(): any[] {
-	let live: any[] = [], retired: any[] = [];
+function passkeyCredentials(): any[] { return passkeyVerifyInput().credentials; }
+/** F3: the verifier's input with the reason the retired file could not be read (null when it could, or does not exist), so
+ *  /v1/audit?verify=1 and the page's footer name a damaged retired file as an approval-proof problem. */
+function passkeyVerifyInput(): { credentials: any[]; retiredError: string | null } {
+	let live: any[] = [], retired: any[] = [], retiredError: string | null = null;
 	try { live = wa.credentials(); } catch { live = []; }
-	try { retired = wa.retiredCredentials(); } catch { retired = []; }
+	try { retired = wa.retiredCredentials(); } catch (e: any) { retired = []; retiredError = String(e?.message ?? e).slice(0, 200); }
 	const ids = new Set(live.map((c) => c.id));
-	return [...live, ...retired.filter((c) => !ids.has(c.id))];
+	return { credentials: [...live, ...retired.filter((c) => !ids.has(c.id))], retiredError };
 }
 // The live broker's window store (main() ends every open window at start: none survives a restart).
 let windows: ReturnType<typeof createDelegations> | undefined;
@@ -2319,7 +2339,8 @@ const ROUTES: [RegExp, Route][] = [
 	// ?from=ISO&to=ISO (digest): {plans, from, to, truncated_before} for the plans touching that window; without them, as before.
 	// Roadmap 3.2 (Task 2): the audit trail's head, count and last 20 records (no assertion blobs); ?verify=1 verifies the whole
 	// chain with audit/key.pub, the passkey store and LOG.md's anchors.
-	[/^\/v1\/audit$/, (q) => (audit ? audit.view(20, q.get("verify") === "1" ? { credentials: passkeyCredentials() } : undefined)
+	// F4: the verify is reused while its inputs are unchanged (at most 10 minutes; audit.ts VERIFY_CACHE_MS).
+	[/^\/v1\/audit$/, (q) => (audit ? audit.view(20, q.get("verify") === "1" ? passkeyVerifyInput() : undefined)
 		: { key: false, appending: false, note: "no audit key", notes: [], head: null, count: 0, torn: null, records: [] })],
 	[/^\/v1\/plans$/, (q) => { const w = routeWindow(q); return w ? P().listWindow(w.from, w.to, q.get("status") ?? undefined) : P().list(q.get("status") ?? undefined); }],
 	// Phase 10 stage 3: delegated windows, newest first (?open=1: only the open ones).
@@ -2336,7 +2357,7 @@ const ceremony = createCeremony({
 	wa: () => wa,
 	// The footer: the head and count from memory; the full verify (key.pub, the passkey store, LOG.md's anchors) at most once
 	// per 10 minutes (ceremony.ts caches it).
-	audit: () => (audit ? auditFooterSource(audit, passkeyCredentials) : null),
+	audit: () => (audit ? auditFooterSource(audit, passkeyVerifyInput) : null),
 	respond: (res: ServerResponse, status: number, body: unknown) => send(res, status, body),
 	readBody: (req: IncomingMessage) => readBody(req),
 	logmd: (t: string) => logmd(t),
@@ -2415,6 +2436,12 @@ let v6NoticeSent = false;
  *  loopback), the broker keeps running (it also runs the guard, the autopilot and the hardware monitor), the ceremony routes
  *  of THIS server answer 503 with V6_UNBOUND_TEXT, and one LOG.md line and one push with fixed text say so.
  *  Closing the returned server closes both listeners. */
+/** Approval follow-up F7: the start line's "where": both loopbacks when the IPv6 one is bound (startServer sets `v6` on the
+ *  server), else the IPv4 one and that the IPv6 one failed (the approval page answers 503). Pure, for the self-test. */
+export function listenersText(server: unknown, port: number, host = "127.0.0.1"): string {
+	return (server as any)?.v6 ? `${host}:${port} and [::1]:${port}`
+		: `${host}:${port} (the IPv6 loopback [::1]:${port} FAILED to bind: the approval page answers 503 until the owner frees it and restarts the broker)`;
+}
 export function startServer(token: string, port: number, host = "127.0.0.1"): Promise<Server> {
 	const tok = Buffer.from(token);
 	// Null while both loopbacks are ours; the fixed refusal once the IPv6 one could not be bound. Per server, never global.
@@ -3023,6 +3050,8 @@ async function selftest(): Promise<number> {
 			!!second && before === 2 && passkeyCredentials().length === 2 && passkeyCredentials().some((c) => c.id === second) && !wa.credentials().some((c) => c.id === second),
 			`${before} ${passkeyCredentials().length}`);
 		try { rmSync(retiredFileOf(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`)), { force: true }); } catch { /* scratch */ }
+		// F9: the store's snapshot next to it (scratch too).
+		try { rmSync(seenFileOf(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`)), { force: true }); } catch { /* scratch */ }
 	}
 	{
 		// Final review I1: the broker listens on BOTH loopbacks of its port (never the IPv6 wildcard). A scratch server on port 0:
@@ -3041,6 +3070,7 @@ async function selftest(): Promise<number> {
 		const a6 = (both as any).v6?.address();
 		check("I1: the second listener is bound to the IPv6 LOOPBACK exactly (never the wildcard), on the same port",
 			a6?.address === "::1" && a6?.family === "IPv6" && a6?.port === bp, JSON.stringify(a6));
+		check("F7: the start line names both listeners when both are bound", listenersText(both, bp) === `127.0.0.1:${bp} and [::1]:${bp}`, listenersText(both, bp));
 		await new Promise<void>((r) => both.close(() => r()));
 		const closed6 = await fetch(`http://[::1]:${bp}/v1/ping`).then((r) => r.status, () => 0);
 		check("I1: closing the broker's server closes its IPv6 listener too", closed6 === 0, String(closed6));
@@ -3070,6 +3100,8 @@ async function selftest(): Promise<number> {
 			&& selftestLogmd.length === 1 && selftestLogmd[0].startsWith("Approval page refused** (broker): ") && selftestLogmd[0].includes(V6_UNBOUND_TEXT),
 			`${selftestPushes.length - pushes1} ${JSON.stringify(selftestLogmd).slice(0, 200)}`);
 		check("I1: (the squatter really held the IPv6 loopback: it answered there itself)", sq?.text === "squatter", String(sq?.text).slice(0, 40));
+		check("F7: the start line says the IPv6 loopback failed when it could not be bound",
+			!!blocked && listenersText(blocked, qp) === `127.0.0.1:${qp} (the IPv6 loopback [::1]:${qp} FAILED to bind: the approval page answers 503 until the owner frees it and restarts the broker)`, blocked ? listenersText(blocked, qp) : "not started");
 		// A second failure in the same process pushes nothing more (once per process).
 		let again: Server | undefined;
 		if (squat) {
@@ -3080,6 +3112,16 @@ async function selftest(): Promise<number> {
 			check("I1: a second IPv6 bind failure in the same process pushes and logs nothing more", !again || (selftestPushes.length === pushes1 + 1 && selftestLogmd.length === 1), `${selftestPushes.length - pushes1}`);
 			if (again) await new Promise<void>((r) => again!.close(() => r()));
 			await new Promise<void>((r) => squat2.close(() => r()));
+		}
+		{
+			// F9: the broker's notice when the store reports a vanished passkey: one LOG.md line (fingerprint only), one fixed push.
+			const p0 = selftestPushes.length; selftestLogmd = [];
+			passkeysVanished([{ fingerprint: "abcd:ef01:2345:6789" }]);
+			await new Promise((r) => setImmediate(r));
+			check("F9: a vanished passkey gives one LOG.md line naming its fingerprint and one fixed-text push",
+				selftestLogmd.length === 1 && selftestLogmd[0].startsWith("Passkey vanished** (broker): 1 passkey(s)") && selftestLogmd[0].includes("`abcd:ef01:2345:6789`")
+				&& selftestPushes.length === p0 + 1 && selftestPushes[p0].title === VANISHED_PUSH_TITLE && selftestPushes[p0].text === VANISHED_PUSH_TEXT, `${JSON.stringify(selftestLogmd)} ${selftestPushes.length - p0}`);
+			selftestLogmd = [];
 		}
 		selftestLogmd = null;
 		if (blocked) await new Promise<void>((r) => blocked!.close(() => r()));
@@ -3786,7 +3828,8 @@ async function selftest(): Promise<number> {
 			xoAddr: "192.0.2.8", backupRunning: async () => { if (fakeBackup === "throw") throw new Error("XO unreachable"); return fakeBackup; },
 			lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, pld, ppl, undefined, undefined, opts), lockRelease: (h: string) => lockRelease(h, pld),
 			lockSetPid: (h: string, pid: number) => lockSetPid(h, pid, pld),
-			verifyApproval: (a: any, purpose: string) => ({ ...scratch.verifyAssertion(a, purpose, ORIGIN_BROKER), origin: ORIGIN_BROKER }), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose, ORIGIN_BROKER) });
+			verifyApproval: (a: any, purpose: string) => ({ ...scratch.verifyAssertion(a, purpose, ORIGIN_BROKER), origin: ORIGIN_BROKER }), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose, ORIGIN_BROKER),
+			approvalCredentials: () => ({ live: scratch.credentials(), retired: scratch.retiredCredentials() }) }); // F8: the same scratch store
 		const tryP = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e}`; } };
 		const signFor = (id: string) => assertion({ challenge: (pp.approveOptions(id) as any).publicKey.challenge });
 		const waitJob = async (id: string) => { for (let i = 0; i < 100 && !existsSync(join(pd, "plans", `${id}.exit`)); i++) await new Promise((r) => setTimeout(r, 100)); await pp.poll(); return pp.get(id); };
@@ -4317,6 +4360,7 @@ async function selftest(): Promise<number> {
 		rmSync(pd, { recursive: true, force: true });
 	}
 	rmSync(join(tmpdir(), `vmh000-passkeys-selftest-${process.pid}.json`), { force: true });
+	rmSync(seenFileOf(join(tmpdir(), `vmh000-passkeys-selftest-${process.pid}.json`)), { force: true }); // F9: its snapshot
 
 	{
 		// E014: logs/ is git-ignored and made by the first monthly run: a fresh checkout has none, and patch-status, the
@@ -4462,6 +4506,9 @@ if (process.argv.includes("--selftest")) {
 	});
 	const token = await secretGet("BROKER_TOKEN");
 	if (!token || token.length < 32) { console.error("BROKER_TOKEN missing from the Keychain (service vmh000-xcpng); run broker/make-token.sh"); process.exit(1); }
+	// Approval follow-up F9: a passkey removed from passkeys.json by hand since the last run is retired now (LOG.md line and push:
+	// passkeysVanished), BEFORE the plan store or the audit can read the passkeys (a plan that passkey approved then still verifies).
+	try { wa.reconcile(); } catch (e: any) { console.error(`${new Date().toISOString()} passkeys: the vanished-passkey check failed (${scrub(String(e?.message ?? e)).slice(0, 160)}); it runs again at the next save`); }
 	// Wave 1.1: the history store first, so the plans, the hardware monitor and the firmware check are created with it.
 	if (!metricsOff()) startMetrics();
 	// Roadmap 3.2 (Task 2): the audit trail, BEFORE the plan store (its first settle may finish plans). The key comes from the
@@ -4501,8 +4548,8 @@ if (process.argv.includes("--selftest")) {
 	// Phase 13: the firmware check (read-only; FIRMWARE_OFF=1 turns it off).
 	firmware = createFirmware(firmwareDeps(STATE_DIR));
 	if (process.env.FIRMWARE_OFF !== "1") firmware.start();
-	await startServer(token, PORT);
-	console.log(`${new Date().toISOString()} vmh000 broker (phase ${BROKER_PHASE}: reads; writes only for passkey-approved plans) on 127.0.0.1:${PORT}; ${k.loaded} secrets registered for scrubbing`);
+	const srv = await startServer(token, PORT);
+	console.log(`${new Date().toISOString()} vmh000 broker (phase ${BROKER_PHASE}: reads; writes only for passkey-approved plans) on ${listenersText(srv, PORT)}; ${k.loaded} secrets registered for scrubbing`);
 	// Re-read the Keychain hourly so a rotated credential is still scrubbed. Counts only are logged (never names or values);
 	// a failed listing or fewer items read than last time is logged as an error and notified once (E025), and the values
 	// already held stay in use either way.

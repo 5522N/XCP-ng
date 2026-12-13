@@ -197,6 +197,19 @@ try {
 	await go("/approve/p-nosuchplan000", "dark");
 	check("an unknown plan's page says so", (await text("h1")) === "Plan not found.");
 	check("the audit verify ran at most once for all these page loads (10-minute cache)", verifies === 1, String(verifies));
+	// Approval follow-up F1/F3: the footer's words for the approval kinds, drawn by the page's own common.js renderAudit in the
+	// real page (its CSP on): proof-failed apart from key-missing, "intact" only for them, never for a broken chain; retired.
+	const foot = (v) => ev(`import("/approve/common.js").then((m) => { m.renderAudit(${JSON.stringify({ available: true, head: { seq: 41, hash16: "3f9c1e07b2d45a6e" }, count: 42, verify: v })}); return document.querySelector("#audit").textContent; })`);
+	const fPf = await foot({ ok: false, kind: "proof-failed", seq: 4, why: "w", failed: 3, proof_failed: 1, key_missing: 2 });
+	const fKm = await foot({ ok: false, kind: "key-missing", seq: 1, why: "w", failed: 1, proof_failed: 0, key_missing: 1 });
+	const fIt = await foot({ ok: false, kind: "integrity", seq: 5, why: "w", failed: 0 });
+	const fRt = await foot({ ok: true, retired: 2, retired_error: "the retired passkey file is unreadable" });
+	check("F1 footer: proof-failed says NOT proven (a rewrite by the audit key's holder) and the key-missing count apart; links intact",
+		/1 approval NOT proven: looks like a rewrite by someone holding the broker's audit key, first at seq 4/.test(fPf) && /2 approvals cannot be checked: signed by a passkey that is no longer registered or retired/.test(fPf)
+		&& /hash links, broker signatures and anchors are intact/.test(fPf), fPf);
+	check("F1 footer: key-missing alone never says NOT proven; a broken chain never says intact",
+		/1 approval cannot be checked/.test(fKm) && !/NOT proven/.test(fKm) && /chain broken at seq 5/.test(fIt) && !/intact/.test(fIt), `${fKm} | ${fIt}`);
+	check("F3 footer: approvals on retired passkeys and an unreadable retired file are named", /2 approvals on retired passkeys/.test(fRt) && /retired passkey file unreadable/.test(fRt), fRt);
 	// The two refusals this check provokes on purpose are logged by Chrome as failed loads: the unknown plan's 404 and the
 	// first-use 409 of register-options. Anything else fails.
 	const expected = (p) => (/status of 404/.test(p) && /p-nosuchplan000/.test(p)) || (/status of 409/.test(p) && /\/ceremony\/passkeys\/register-options/.test(p));

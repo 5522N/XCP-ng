@@ -22,7 +22,7 @@ import { join } from "node:path";
 import {
 	activityPlanIds, anchorText, appendRecord, AUDIT_ORIGINS, buildRecord, createAudit, genesisRecord, loadAuditKey, parseAnchors, publicPem,
 	readChain, recordHash, replayLate, sealRecord, verifyChain, ZERO_HASH, type AuditRecord, type PlanLike, type UnsealedRecord,
-	lightApproval, policyRuleOf,
+	lightApproval, policyRuleOf, VERIFY_CACHE_MS,
 } from "./audit.ts";
 import { planDigest } from "./canonical.ts";
 import { keepAssertion } from "./plans.ts";
@@ -494,7 +494,7 @@ export async function auditSelftest(check: Check) {
 				// Final review I2a: approve with passkey X (above: the world's passkey approved three plans), remove X from the
 				// store with the store's own retire(): the chain still verifies with the store's and the retired credentials (the
 				// broker's passkeyCredentials and cli.ts audit verify read both), and without the retired file it names exactly
-				// those three records as approval failures, while the chain itself holds.
+				// those three records as key-missing approval failures, while hash links, broker signatures and anchors are intact.
 				const store = createWebAuthn(join(e2, "passkeys.json"));
 				const x = store.credentials()[0];
 				store.retire(x.id);
@@ -503,7 +503,7 @@ export async function auditSelftest(check: Check) {
 				check("audit I2a: approve with passkey X, retire X: the chain still verifies with the retired file (3 passkey approvals)",
 					store.count() === 0 && withRetired.ok && withRetired.counts.passkey === 3, failText(withRetired));
 				check("audit I2a: without the retired file the same chain is an APPROVAL failure on exactly those records; integrity holds (head, counts, anchors given)",
-					!liveOnly.ok && liveOnly.kind === "approval" && liveOnly.approval_failures.count === 3 && liveOnly.approval_failures.first.map((f) => f.seq).join(",") === "1,3,4"
+					!liveOnly.ok && liveOnly.kind === "key-missing" && liveOnly.approval_failures.count === 3 && liveOnly.approval_failures.key_missing === 3 && liveOnly.approval_failures.proof_failed === 0 && liveOnly.approval_failures.first.map((f) => f.seq).join(",") === "1,3,4"
 					&& liveOnly.seq === 1 && /not registered/.test(liveOnly.why) && liveOnly.head?.seq === 4 && liveOnly.counts.passkey === 0, JSON.stringify(liveOnly).slice(0, 400));
 			}
 		}
@@ -513,7 +513,7 @@ export async function auditSelftest(check: Check) {
 			// integrity wins, named at its seq, with the approval failure before it listed.
 			const noCreds = verifyChain(chain, pub, [], []);
 			check("audit I2b: approval failures alone: kind approval, every failing record counted and listed (seq 1 and 2), the rest still counted",
-				!noCreds.ok && noCreds.kind === "approval" && noCreds.approval_failures.count === 2 && noCreds.approval_failures.first.map((f) => f.seq).join(",") === "1,2"
+				!noCreds.ok && noCreds.kind === "key-missing" && noCreds.approval_failures.count === 2 && noCreds.approval_failures.first.every((f) => f.kind === "key-missing") && noCreds.approval_failures.first.map((f) => f.seq).join(",") === "1,2"
 				&& noCreds.counts.policy === 1 && noCreds.counts.unproven === 1 && noCreds.counts.passkey === 0 && noCreds.head?.seq === 5, JSON.stringify(noCreds).slice(0, 400));
 			const t = clone(chain); (t[4] as any).summary = "edited";
 			const both = verifyChain(t, pub, [], []);
@@ -526,9 +526,94 @@ export async function auditSelftest(check: Check) {
 			const many = chainOf([genesisU, ...Array.from({ length: 8 }, () => buildRecord(passkeyPlan(pk, ORIGIN_BROKER), "", 0, now))], key);
 			const manyR = verifyChain(many, pub, [], []);
 			check("audit I2b: eight unprovable records: all eight counted, the first five listed",
-				!manyR.ok && manyR.kind === "approval" && manyR.approval_failures.count === 8 && manyR.approval_failures.first.length === 5 && manyR.approval_failures.first[0].seq === 1, JSON.stringify(manyR).slice(0, 300));
+				!manyR.ok && manyR.kind === "key-missing" && manyR.approval_failures.count === 8 && manyR.approval_failures.first.length === 5 && manyR.approval_failures.first[0].seq === 1, JSON.stringify(manyR).slice(0, 300));
 			check("audit minor: policyRuleOf ignores inherited names (Object.hasOwn): a stored rule id \"toString\" or \"constructor\" is not taken",
 				policyRuleOf("vm_start", "policy", "toString") === "unknown" && policyRuleOf("sandbox_create", "policy", "constructor") === "sandbox-quota" && policyRuleOf("vm_exec", "policy", "window") === "window");
+		}
+		{
+			// ---- Approval follow-up F1: key-missing apart from proof-failed; proof-failed wins; "intact" only when it is ----
+			const swapped = clone(chain); swapped[4].approval = clone(swapped[1].approval); swapped[4].outcome = "done";
+			const sw = reseal(swapped, key, 4);
+			const mixed = verifyChain(sw, pub, [], []); // seq 1, 2: key missing (no credentials); seq 4: a moved approval (purpose)
+			check("F1: a moved approval is proof-failed and wins over key-missing ones before it: kind proof-failed, seq/why its own, both counts",
+				!mixed.ok && mixed.kind === "proof-failed" && mixed.seq === 4 && /purpose/.test(mixed.why) && mixed.approval_failures.key_missing === 2 && mixed.approval_failures.proof_failed === 1
+				&& mixed.approval_failures.first.map((x) => `${x.seq}${x.kind[0]}`).join(",") === "1k,2k,4p", JSON.stringify(mixed).slice(0, 500));
+			const badSig = clone(chain); (badSig[1].approval as any).signature = (badSig[1].approval as any).signature.replace(/^./, (ch: string) => (ch === "A" ? "B" : "A"));
+			const bs = verifyChain(reseal(badSig, key, 1), pub, creds, []);
+			const pol = clone(chain); (pol[3].approval as any).rule_id = "window";
+			const pr = verifyChain(reseal(pol, key, 3), pub, creds, []);
+			check("F1: a bad owner signature and a policy rule that cannot approve the verb are proof-failed",
+				!bs.ok && bs.kind === "proof-failed" && bs.seq === 1 && !pr.ok && pr.kind === "proof-failed" && pr.seq === 3, `${failText(bs)} | ${failText(pr)}`);
+			const itg = clone(sw); itg[5].summary = "edited";
+			const ir = verifyChain(itg, pub, [], []);
+			check("F1: an integrity failure after approval failures keeps kind integrity and counts both approval kinds before it",
+				!ir.ok && ir.kind === "integrity" && ir.seq === 5 && ir.approval_failures.key_missing === 2 && ir.approval_failures.proof_failed === 1, JSON.stringify(ir).slice(0, 300));
+
+			// ---- F2: time bounds (retired_at, created) ----
+			const c0 = creds[0];
+			const at1 = String((chain[1].approval as any).approved_at);
+			check("F2: a new passkey record carries the approval's time (approved_at = the decision's at)", typeof (chain[1].approval as any).approved_at === "string" && at1 === pBroker.decision?.at, at1);
+			const later = new Date(Date.parse(at1) + 60_000).toISOString(), earlier = new Date(Date.parse(at1) - 60_000).toISOString();
+			const consoleAt = String((chain[2].approval as any).approved_at);
+			const retiredAfterBoth = verifyChain(chain, pub, [{ ...c0, retired_at: new Date(Math.max(Date.parse(at1), Date.parse(consoleAt)) + 60_000).toISOString() }], []);
+			check("F2/F3: a retired key proves approvals made before its retirement, counted as retired",
+				retiredAfterBoth.ok && retiredAfterBoth.counts.retired === 2 && retiredAfterBoth.counts.passkey === 2, JSON.stringify(retiredAfterBoth).slice(0, 300));
+			const retiredBefore = verifyChain(chain, pub, [{ ...c0, retired_at: earlier }], []);
+			check("F2: a retired key does NOT prove an approval made after its retirement (proof-failed, says retired)",
+				!retiredBefore.ok && retiredBefore.kind === "proof-failed" && retiredBefore.seq === 1 && /retired at/.test(retiredBefore.why), failText(retiredBefore));
+			const noRetAt = verifyChain(chain, pub, [{ ...c0, retired_at: "not a time" }], []);
+			check("F2: a retired entry without a usable retired_at cannot be checked (key-missing)", !noRetAt.ok && noRetAt.kind === "key-missing" && /retired_at/.test(noRetAt.why), failText(noRetAt));
+			const young = verifyChain(chain, pub, [{ ...c0, created: later }], []);
+			check("F2: any key proves only approvals made at or after its registration (proof-failed otherwise)",
+				!young.ok && young.kind === "proof-failed" && young.seq === 1 && /older than the approving passkey's registration/.test(young.why), failText(young));
+			const noCreated = verifyChain(chain, pub, [{ ...c0, created: undefined as any }], []);
+			check("F2: a credential with no registration time is accepted (nothing to bound it by)", noCreated.ok, failText(noCreated));
+			// A record written before F2 (no approved_at): the plan's end (finished_at) bounds the approval from above.
+			const old = clone(chain); delete (old[1].approval as any).approved_at; delete (old[2].approval as any).approved_at;
+			const oldS = reseal(old, key, 1);
+			const fin = String(oldS[1].finished_at), lastFin = Math.max(Date.parse(fin), Date.parse(String(oldS[2].finished_at)));
+			const oldOk = verifyChain(oldS, pub, [{ ...c0, retired_at: new Date(lastFin + 1000).toISOString(), created: "2026-01-01T00:00:00.000Z" }], []);
+			const oldYoung = verifyChain(oldS, pub, [{ ...c0, created: new Date(Date.parse(fin) + 1000).toISOString() }], []);
+			check("F2: a record without approved_at is bounded by its finished_at: retired after it proves, registered after it fails",
+				oldOk.ok && oldOk.counts.retired === 2 && !oldYoung.ok && oldYoung.kind === "proof-failed" && oldYoung.seq === 1, `${failText(oldOk)} | ${failText(oldYoung)}`);
+
+			// ---- F3: a retired file that cannot be read is named, as an approval-proof problem ----
+			const rf = verifyChain(chain, pub, [], [], { retiredError: "the retired passkey file (passkeys-retired.json) is unreadable or damaged" });
+			const rfOk = verifyChain(chain, pub, creds, [], { retiredError: "damaged" });
+			check("F3: a damaged retired file: approvals then fail as key-missing (never integrity), the why and the result name the file",
+				!rf.ok && rf.kind === "key-missing" && /retired passkey file could not be read/.test(rf.why) && /passkeys-retired\.json/.test(String(rf.retired_error))
+				&& rfOk.ok && rfOk.retired_error === "damaged", JSON.stringify(rf).slice(0, 300));
+		}
+		{
+			// ---- F4: the verify is cached while its inputs are unchanged, at most VERIFY_CACHE_MS ----
+			const cd = join(root, "f4");
+			mkdirSync(join(cd, "audit"), { recursive: true }); mkdirSync(join(cd, "plans"), { recursive: true });
+			writeFileSync(join(cd, "audit", "key.pub"), publicPem(key));
+			let clock = Date.UTC(2026, 11, 13, 12, 0), logText = "";
+			const a4 = createAudit({ file: join(cd, "audit", "chain.jsonl"), pubFile: join(cd, "audit", "key.pub"), key, planDir: join(cd, "plans"), scrub: (t) => t, warn: () => {},
+				logText: () => logText, now: () => new Date(clock) });
+			a4.start();
+			const vin = () => ({ credentials: creds, retiredError: null });
+			const runs = () => a4.verifyRuns();
+			const v1 = (a4.view(1, vin()) as any).verify; const r1 = runs();
+			const v2 = (a4.view(1, vin()) as any).verify; clock += VERIFY_CACHE_MS - 1; (a4.view(1, vin()) as any); const r2 = runs();
+			check("F4: a second verify with nothing changed is a cache hit (also just under 10 minutes later), with the same result",
+				v1?.ok === true && r1 === 1 && r2 === 1 && v2 === v1, `${r1} ${r2}`);
+			clock += 2; a4.view(1, vin());
+			check("F4: after 10 minutes the verify runs again", runs() === 2, String(runs()));
+			a4.onPlanFinal(plan({ status: "denied", decision: { kind: "denied", at: new Date(clock).toISOString(), reason: "no" }, job: undefined, result: undefined }));
+			a4.view(1, vin());
+			check("F4: a record appended to the chain invalidates the cache", runs() === 3, String(runs()));
+			a4.view(1, { credentials: [], retiredError: null });
+			check("F4: other passkeys (a passkey removed or retired) invalidate the cache", runs() === 4, String(runs()));
+			a4.view(1, { credentials: [], retiredError: "damaged" });
+			check("F4: a retired-file error invalidates the cache", runs() === 5, String(runs()));
+			logText = `## 2026-12-13\n\n**09:00 ${anchorText(readChain(join(cd, "audit", "chain.jsonl")).records[0])}\n`;
+			const va = (a4.view(1, { credentials: [], retiredError: "damaged" }) as any).verify;
+			check("F4: a new LOG.md anchor invalidates the cache (and is checked)", runs() === 6 && va?.anchors === 1, JSON.stringify(va).slice(0, 200));
+			writeFileSync(join(cd, "audit", "key.pub"), publicPem(other));
+			const vk = (a4.view(1, { credentials: [], retiredError: "damaged" }) as any).verify;
+			check("F4: a changed key.pub invalidates the cache (the new key does not verify the chain)", runs() === 7 && vk?.ok === false && vk.kind === "integrity", JSON.stringify(vk).slice(0, 200));
 		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

@@ -23,7 +23,7 @@
 // chain, and whose plan file is gone. The broker never deletes plan files and keeps no plan index, so in practice a gap
 // means someone removed a plan file by hand.
 import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyObject } from "node:crypto";
-import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalJson, planDigest } from "./canonical.ts";
 import { verifyStoredAssertion, type Credential } from "./webauthn.ts";
@@ -44,6 +44,11 @@ const HEX64 = /^[0-9a-f]{64}$/;
 export type PasskeyApproval = {
 	via: "passkey"; credential: string; purpose: string; nonce: string; origin: string;
 	authenticatorData: string; clientDataJSON: string; signature: string;
+	/** Approval follow-up F2: when the broker recorded the owner's approval (the plan's decision.at, ISO). Only records written
+	 *  since this change carry it; the time bounds of verifyChain fall back to the record's own time without it. It is the
+	 *  BROKER's word (nothing the authenticator signs holds a time): it bounds a retired or late-registered key against an
+	 *  honest broker, not against someone who holds the broker's audit key (Ruling E). */
+	approved_at?: string;
 };
 /** How a plan was approved. "unproven": a passkey approval with no kept assertion (a plan approved before the trail began and
  *  finished after it): the verifier accepts it but counts it apart, since nothing proves it. */
@@ -90,16 +95,51 @@ export type PlanLike = {
 	job?: { exit?: number; finished?: string }; result?: unknown;
 };
 export type Anchor = { seq: number; hash: string; at: string };
-/** One record whose approval does not prove out (final review I2b). */
-export type ApprovalFailure = { seq: number; why: string };
+/** Approval follow-up F1: the two kinds of approval failure.
+ *    key-missing   the approving passkey is in neither the store nor the retired file (or its retired entry has no usable
+ *                  retirement time): a passkey removed without being retired reads like this, so it CANNOT BE CHECKED;
+ *    proof-failed  everything else (a swapped or moved purpose, a digest that does not match the content, an owner signature
+ *                  that does not verify, a key used outside its registered-to-retired time, a policy rule that cannot approve
+ *                  the verb, an unknown kind): NOT proven, and exactly what a rewrite by someone holding the broker's audit
+ *                  key (Ruling E) leaves. */
+export type ApprovalFailureKind = "key-missing" | "proof-failed";
+/** One record whose approval does not prove out (final review I2b), with its kind (F1). */
+export type ApprovalFailure = { seq: number; why: string; kind: ApprovalFailureKind };
+/** The approval failures of one verify: all counted (per kind too), the first APPROVAL_FAILURES_LISTED listed. */
+export type ApprovalFailures = { count: number; key_missing: number; proof_failed: number; first: ApprovalFailure[] };
 /** How many approval failures a verify result lists by seq (all are counted). */
 export const APPROVAL_FAILURES_LISTED = 5;
+/** `retired_error` (F3): the retired passkey file could not be read (an approval-proof problem, never integrity): approvals a
+ *  retired passkey signed then fail as key-missing, and every reader names the file. */
 export type VerifyResult =
-	| { ok: true; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number }
-	// The chain itself is broken: the walk stopped at `seq`. Approval failures seen before it are listed too.
-	| { ok: false; kind: "integrity"; seq: number; why: string; approval_failures: { count: number; first: ApprovalFailure[] } }
-	// The chain holds; some records' approvals do not prove out (`seq`/`why`: the first of them).
-	| { ok: false; kind: "approval"; seq: number; why: string; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number; approval_failures: { count: number; first: ApprovalFailure[] } };
+	| { ok: true; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number; retired_error?: string }
+	// Integrity: hash links, broker signatures or anchors are broken; the walk stopped at `seq`. Approval failures seen before
+	// it are listed too.
+	| { ok: false; kind: "integrity"; seq: number; why: string; approval_failures: ApprovalFailures; retired_error?: string }
+	// Hash links, broker signatures and anchors are intact; some records' approvals do not prove out. `kind` is "proof-failed"
+	// when ANY of them is (the alarm wins), else "key-missing"; `seq`/`why` are the first failure OF THAT KIND (F1).
+	| { ok: false; kind: ApprovalFailureKind; seq: number; why: string; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number; approval_failures: ApprovalFailures; retired_error?: string };
+
+/** Approval follow-up F2: may this credential prove an approval made at `t` (ISO; null when unknown)? Null when it may, else
+ *  the failure (kind and why). One rule for the audit verifier (verifyChain) and the broker's run-time check (plans.ts
+ *  execute, F8):
+ *    - a RETIRED credential (it carries `retired_at`) proves only an approval made at or before its retirement; a retired
+ *      entry whose retired_at does not parse cannot be checked (key-missing: a hand-copied entry without its time);
+ *    - ANY credential proves only an approval made at or after its registration (`created`) when the store recorded one.
+ *      A credential without a parseable `created` (a hand-written entry) is accepted: the store has nothing to bound it by.
+ *  With `t` null nothing is proven about a retired key (refused) and the registration bound is skipped. */
+export function credentialTimeProblem(cred: { created?: unknown; retired_at?: unknown }, t: string | null): { kind: ApprovalFailureKind; why: string } | null {
+	const at = t === null ? NaN : Date.parse(t);
+	if (cred.retired_at !== undefined) {
+		const ret = typeof cred.retired_at === "string" ? Date.parse(cred.retired_at) : NaN;
+		if (!Number.isFinite(ret)) return { kind: "key-missing", why: "the approving passkey is retired, but its retired entry has no usable retired_at" };
+		if (!Number.isFinite(at)) return { kind: "proof-failed", why: "the approving passkey is retired and the approval has no time to compare with its retirement" };
+		if (at > ret) return { kind: "proof-failed", why: `the approving passkey was retired at ${oneLine(cred.retired_at, 40)}, before this approval (${oneLine(t, 40)})` };
+	}
+	const made = typeof cred.created === "string" ? Date.parse(cred.created) : NaN;
+	if (Number.isFinite(made) && Number.isFinite(at) && at < made) return { kind: "proof-failed", why: `the approval (${oneLine(t, 40)}) is older than the approving passkey's registration (${oneLine(cred.created, 40)})` };
+	return null;
+}
 
 /** One line of free text: control characters and line separators flattened to one space, cut to `n`. */
 const oneLine = (t: unknown, n: number) => String(t ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, n);
@@ -126,7 +166,9 @@ function approvalFrom(verb: string, dc: PlanDecision): Approval {
 	const str = (x: unknown) => typeof x === "string" && x.length > 0 && x.length <= 16384;
 	if (a && str(a.credential) && str(a.purpose) && str(a.nonce) && str(a.origin) && str(a.authenticatorData) && str(a.clientDataJSON) && str(a.signature)) {
 		return { via: "passkey", credential: a.credential!, purpose: a.purpose!, nonce: a.nonce!, origin: a.origin!,
-			authenticatorData: a.authenticatorData!, clientDataJSON: a.clientDataJSON!, signature: a.signature! };
+			authenticatorData: a.authenticatorData!, clientDataJSON: a.clientDataJSON!, signature: a.signature!,
+			// F2: the approval's time, for the passkey's registered-to-retired bound (only when it parses).
+			...(typeof dc.at === "string" && dc.at.length <= 40 && Number.isFinite(Date.parse(dc.at)) ? { approved_at: dc.at } : {}) };
 	}
 	return { via: "unproven", by: oneLine(dc.by, 200) };
 }
@@ -248,7 +290,7 @@ export const keysMatch = (priv: KeyObject, pub: KeyObject): boolean =>
 	(createPublicKey(priv).export({ type: "spki", format: "der" }) as Buffer).equals(pub.export({ type: "spki", format: "der" }) as Buffer);
 
 /** Two kinds of check (final review I2b; this deliberately changes the plan's "stop at the first failure"):
- *  INTEGRITY: the chain itself. The walk stops at the first such failure (named by seq, with why):
+ *  INTEGRITY: hash links, broker signatures and anchors. The walk stops at the first such failure (named by seq, with why):
  *   - seq runs 0, 1, 2… with no gap (a removed or reordered record); seq 0 is the genesis record and only it; a genesis or gap
  *     record carries no approval; a plan id has at most one record, and never one the genesis record says ended before;
  *   - prev is the previous record's hash; hash is the record's content; sig is the broker key's signature of the hash;
@@ -258,23 +300,35 @@ export const keysMatch = (priv: KeyObject, pub: KeyObject): boolean =>
  *  no longer hides every later hash, signature and anchor check:
  *   - a passkey approval: its origin is one of AUDIT_ORIGINS; its purpose is exactly approve:<plan>:<digest> of THIS record;
  *     the digest is planDigest of the record's own plan id, verb, resolved and summary; the credential is one of
- *     `credentials` (registered or retired); and the owner's signature verifies (verifyStoredAssertion);
+ *     `credentials` (registered or retired); the owner's signature verifies (verifyStoredAssertion); and (F2) the key was
+ *     registered, and not yet retired, when it approved (credentialTimeProblem);
  *   - a policy approval names one of the broker's policy paths, for a verb it may approve; an "unproven" one is a plan the
  *     genesis record names; an approval marked refused sits on a denied plan.
- *  `ok` is true only when nothing failed of either kind. A failure keeps `seq` and `why` (the FIRST failure: the integrity one
- *  when there is one) and adds `kind` ("integrity" or "approval") and `approval_failures` ({ count, first }); with approval
- *  failures alone the head, counts and anchors are given too, since the chain itself held.
- *  `pubKey`: the broker's public key (KeyObject or SPKI PEM). `credentials`: the passkeys' public keys (the store's and the
- *  retired ones). */
-export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject | string, credentials: readonly Credential[], anchors: readonly Anchor[] = []): VerifyResult {
+ *  Each approval failure has a kind (F1): "key-missing" (the passkey is in neither file: it cannot be checked) or
+ *  "proof-failed" (anything else: NOT proven, what a rewrite by the broker key's holder leaves).
+ *  `ok` is true only when nothing failed of any kind. A failure keeps `seq` and `why` (the integrity failure when there is
+ *  one, else the first proof-failed record, else the first key-missing one) and adds `kind` ("integrity", "proof-failed" or
+ *  "key-missing") and `approval_failures` ({ count, key_missing, proof_failed, first }); with approval failures alone the
+ *  head, counts and anchors are given too: hash links, broker signatures and anchors are intact then.
+ *  `pubKey`: the broker's public key (KeyObject or SPKI PEM). `credentials`: the passkeys' public keys (the store's, then the
+ *  retired ones: an entry with `retired_at` is retired, and counted in `counts.retired` when it proves an approval).
+ *  `opts.retiredError` (F3): why the retired file could not be read; named on the result as `retired_error`. */
+export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject | string, credentials: readonly (Credential & { retired_at?: string })[], anchors: readonly Anchor[] = [],
+	opts: { retiredError?: string | null } = {}): VerifyResult {
 	const approvalFailures: ApprovalFailure[] = [];
-	let approvalCount = 0;
-	const failures = () => ({ count: approvalCount, first: approvalFailures.slice(0, APPROVAL_FAILURES_LISTED) });
+	let approvalCount = 0, keyMissing = 0, proofFailed = 0;
+	// F1: the first failure of each kind (the listed five may all be of the other kind).
+	let firstProof: ApprovalFailure | null = null, firstMissing: ApprovalFailure | null = null;
+	const failures = (): ApprovalFailures => ({ count: approvalCount, key_missing: keyMissing, proof_failed: proofFailed, first: approvalFailures.slice(0, APPROVAL_FAILURES_LISTED) });
+	// F3: a retired file that could not be read is named on every result (an approval-proof problem, never integrity).
+	const retiredError = opts.retiredError ? oneLine(opts.retiredError, 200) : null;
+	const extra = retiredError ? { retired_error: retiredError } : {};
 	let pub: KeyObject;
-	try { pub = typeof pubKey === "string" ? loadPublicKey(pubKey) : pubKey; } catch (e: any) { return { ok: false, kind: "integrity", seq: -1, why: String(e?.message ?? e), approval_failures: failures() }; }
-	// Fix round 1 (8): genesis and gap records are counted apart from plan records with no approval ("none").
-	const counts: Record<string, number> = { records: records.length, passkey: 0, policy: 0, none: 0, unproven: 0, refused: 0, late: 0, genesis: 0, gap: 0 };
-	const fail = (seq: number, why: string): VerifyResult => ({ ok: false, kind: "integrity", seq, why, approval_failures: failures() });
+	try { pub = typeof pubKey === "string" ? loadPublicKey(pubKey) : pubKey; } catch (e: any) { return { ok: false, kind: "integrity", seq: -1, why: String(e?.message ?? e), approval_failures: failures(), ...extra }; }
+	// Fix round 1 (8): genesis and gap records are counted apart from plan records with no approval ("none"). F3: `retired`
+	// counts the passkey approvals proven only by a RETIRED credential (they rest on passkeys-retired.json).
+	const counts: Record<string, number> = { records: records.length, passkey: 0, policy: 0, none: 0, unproven: 0, refused: 0, late: 0, genesis: 0, gap: 0, retired: 0 };
+	const fail = (seq: number, why: string): VerifyResult => ({ ok: false, kind: "integrity", seq, why, approval_failures: failures(), ...extra });
 	// Fix round 1 (1): the plans the genesis record names as passkey-approved but not final when the trail began: the ONLY
 	// plans a record may show as "unproven", each once. And (4): every plan id in at most one record, never one that genesis
 	// says ended before the trail.
@@ -284,37 +338,47 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 	const seen = new Set<string>();
 	/** The approval-proof checks of one record that passed the integrity checks: null when it proves out (its kind counted),
 	 *  else why not (nothing counted for it). */
-	const approvalProblem = (r: AuditRecord, genesis: boolean): string | null => {
+	/** F1: a failure's kind; everything but a missing key is proof-failed. */
+	const proof = (why: string) => ({ kind: "proof-failed" as const, why });
+	const approvalProblem = (r: AuditRecord, genesis: boolean): { kind: ApprovalFailureKind; why: string } | null => {
 		const a = r.approval as Approval;
-		if (!a || typeof a !== "object") return "no approval field";
+		if (!a || typeof a !== "object") return proof("no approval field");
 		// Fix round 1 (6): an approval kept from a plan refused at run time (outcome denied: nothing ran).
 		const refused = (a as any).refused === true;
-		if (refused && r.outcome !== "denied") return "an approval marked refused on a plan that was not denied";
+		if (refused && r.outcome !== "denied") return proof("an approval marked refused on a plan that was not denied");
 		if (a.via === "passkey") {
-			if (!AUDIT_ORIGINS.includes(a.origin)) return `approval origin ${oneLine(a.origin, 60)} is not one of the known origins`;
-			if (typeof r.plan !== "string" || typeof r.digest !== "string" || !HEX64.test(r.digest)) return "a passkey approval on a record with no plan or digest";
-			if (a.purpose !== `approve:${r.plan}:${r.digest}`) return "the approval's purpose is not approve:<plan>:<digest> of this record (a swapped or moved approval)";
+			if (!AUDIT_ORIGINS.includes(a.origin)) return proof(`approval origin ${oneLine(a.origin, 60)} is not one of the known origins`);
+			if (typeof r.plan !== "string" || typeof r.digest !== "string" || !HEX64.test(r.digest)) return proof("a passkey approval on a record with no plan or digest");
+			if (a.purpose !== `approve:${r.plan}:${r.digest}`) return proof("the approval's purpose is not approve:<plan>:<digest> of this record (a swapped or moved approval)");
 			// A refused plan's content may differ from what was approved (that is one reason the broker refuses: the binding
 			// check); the owner's signature still proves which digest of THIS plan id was approved, and nothing ran.
-			if (!refused && planDigest({ id: r.plan, verb: String(r.verb), resolved: r.resolved, summary: r.summary }) !== r.digest) return "the digest does not match the record's plan content";
+			if (!refused && planDigest({ id: r.plan, verb: String(r.verb), resolved: r.resolved, summary: r.summary }) !== r.digest) return proof("the digest does not match the record's plan content");
 			const cred = credentials.find((c) => c.id === a.credential);
-			if (!cred) return "the approving passkey is not registered and not in the retired file";
+			if (!cred) return { kind: "key-missing", why: `the approving passkey is not registered and not in the retired file${retiredError ? " (the retired passkey file could not be read)" : ""}` };
 			const raw = { authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature };
-			if (!verifyStoredAssertion(raw, cred, a.purpose, a.nonce, a.origin)) return "the owner's passkey signature does not verify for this plan's digest";
+			if (!verifyStoredAssertion(raw, cred, a.purpose, a.nonce, a.origin)) return proof("the owner's passkey signature does not verify for this plan's digest");
+			// F2: the key must have been registered, and not yet retired, when it approved. The approval's own time when the
+			// record carries it; else (records written before F2) the plan's end, then the record's time: both are at or after
+			// the approval, so a retired key's bound may refuse an old approval wrongly (never accept one wrongly), and the
+			// registration bound stays sound.
+			const t = [a.approved_at, r.finished_at, r.at].find((x) => typeof x === "string" && Number.isFinite(Date.parse(x))) ?? null;
+			const tp = credentialTimeProblem(cred, t);
+			if (tp) return tp;
 			counts.passkey++;
+			if (cred.retired_at !== undefined) counts.retired++;
 		} else if (a.via === "policy") {
-			if (typeof a.rule !== "string") return "a policy approval with no rule";
+			if (typeof a.rule !== "string") return proof("a policy approval with no rule");
 			// Fix round 1 (5): only the broker's real policy paths, each for its own verbs.
 			const id = String((a as any).rule_id);
-			if (!Object.hasOwn(POLICY_RULES, id)) return `policy rule ${oneLine((a as any).rule_id, 40)} is not one of the broker's policy paths`;
-			if (!POLICY_RULES[id](String(r.verb))) return `policy rule ${oneLine(id, 40)} cannot approve ${oneLine(r.verb, 40)}: it needs the owner's passkey`;
+			if (!Object.hasOwn(POLICY_RULES, id)) return proof(`policy rule ${oneLine((a as any).rule_id, 40)} is not one of the broker's policy paths`);
+			if (!POLICY_RULES[id](String(r.verb))) return proof(`policy rule ${oneLine(id, 40)} cannot approve ${oneLine(r.verb, 40)}: it needs the owner's passkey`);
 			counts.policy++;
 		} else if (a.via === "unproven") {
-			if (typeof r.plan !== "string" || !unprovenOk.has(r.plan)) return "an approval without its assertion on a plan the genesis record does not name as approved before the trail";
+			if (typeof r.plan !== "string" || !unprovenOk.has(r.plan)) return proof("an approval without its assertion on a plan the genesis record does not name as approved before the trail");
 			unprovenOk.delete(r.plan);
 			counts.unproven++;
 		} else if (a.via === "none") { if (genesis) counts.genesis++; else if (r.outcome !== "gap") counts.none++; }
-		else return `unknown approval kind ${oneLine((a as any).via, 30)}`;
+		else return proof(`unknown approval kind ${oneLine((a as any).via, 30)}`);
 		if (refused) counts.refused++;
 		return null;
 	};
@@ -338,7 +402,12 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 			seen.add(r.plan);
 		}
 		const problem = approvalProblem(r, genesis);
-		if (problem !== null) { approvalCount++; if (approvalFailures.length < APPROVAL_FAILURES_LISTED) approvalFailures.push({ seq, why: problem }); }
+		if (problem !== null) {
+			const f: ApprovalFailure = { seq, why: problem.why, kind: problem.kind };
+			approvalCount++;
+			if (problem.kind === "key-missing") { keyMissing++; firstMissing ??= f; } else { proofFailed++; firstProof ??= f; }
+			if (approvalFailures.length < APPROVAL_FAILURES_LISTED) approvalFailures.push(f);
+		}
 		if (r.late === true) counts.late++;
 		if (r.outcome === "gap") counts.gap++;
 	}
@@ -349,10 +418,11 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 	const last = records[records.length - 1];
 	const head = last ? { seq: last.seq, hash: last.hash } : null;
 	if (approvalCount) {
-		const f0 = approvalFailures[0];
-		return { ok: false, kind: "approval", seq: f0.seq, why: f0.why, head, counts, anchors: anchors.length, approval_failures: failures() };
+		// F1: a proof-failed record anywhere makes the whole result proof-failed (the alarm is never hidden behind a benign kind).
+		const f0 = (firstProof ?? firstMissing)!;
+		return { ok: false, kind: f0.kind, seq: f0.seq, why: f0.why, head, counts, anchors: anchors.length, approval_failures: failures(), ...extra };
 	}
-	return { ok: true, head, counts, anchors: anchors.length };
+	return { ok: true, head, counts, anchors: anchors.length, ...extra };
 }
 
 /** The anchor's LOG.md text (logmd adds "**HH:MM " in front): "Audit anchor** (broker): seq <n> hash <first 16 hex>". */
@@ -482,7 +552,13 @@ export type AuditDeps = {
 	appendIo?: AppendIo;
 	/** Where errors go (default console.error with a time stamp). */
 	warn?: (line: string) => void;
+	/** F4: how long a full verify may be reused while nothing it read has changed (default VERIFY_CACHE_MS; 0 = never). */
+	verifyCacheMs?: number;
 };
+/** F4: a full verify (/v1/audit?verify=1, the approval page's footer) is reused for at most this long, and only while the
+ *  chain file (size, mtime, inode), key.pub, the passkeys it was given (store and retired, as read), the retired file's
+ *  error and LOG.md's anchors are all as they were. */
+export const VERIFY_CACHE_MS = 10 * 60_000;
 
 /** The broker's audit trail: start() (key check, a torn tail set aside, genesis, late replay, last anchor), onPlanFinal(p) (one
  *  record per plan, idempotent), tick() (the daily anchor at ANCHOR_HOUR) and view() for GET /v1/audit. Never throws out of
@@ -506,6 +582,9 @@ export function createAudit(d: AuditDeps) {
 	let off: string | null = d.key ? null : (d.keyNote ?? "no audit key");
 	const notes: string[] = [];
 	let lastAnchorDay = "", anchoredSinceStart = false, started = false;
+	// F4: the last full verify and what it read (see VERIFY_CACHE_MS); `runs` counts real verifies (for the self-test).
+	let verifyCache: { key: string; at: number; result: unknown } | null = null, verifyRuns = 0;
+	const verifyCacheMs = d.verifyCacheMs ?? VERIFY_CACHE_MS;
 
 	function readState() {
 		const c = readChain(d.file);
@@ -623,8 +702,13 @@ export function createAudit(d: AuditDeps) {
 		try { const t = now(); if (!off && head && t.getHours() >= ANCHOR_HOUR && lastAnchorDay !== localDay(t)) anchor("daily"); } catch { /* next minute */ }
 	}
 	/** GET /v1/audit: head, count, the last `n` records (light: the assertion blobs are left out; the chain file keeps them),
-	 *  and, with `verify`, verifyChain over the whole file with key.pub, the passkey store and LOG.md's anchors. */
-	function view(n = 20, verifyWith?: { credentials: readonly Credential[] }) {
+	 *  and, with `verify`, verifyChain over the whole file with key.pub, the passkey store and LOG.md's anchors.
+	 *  `verifyWith.retiredError` (F3): why the retired passkey file could not be read (named on the result). F4: the verify is
+	 *  reused while its inputs are unchanged, for at most verifyCacheMs. */
+	function view(n = 20, verifyWith?: { credentials: readonly (Credential & { retired_at?: string })[]; retiredError?: string | null }) {
+		// F4: the chain's stat BEFORE it is read, so a record appended in between changes the key (never a stale hit).
+		const stamp = (f: string) => { try { const st = statSync(f); return `${st.size}:${st.mtimeMs}:${st.ino}`; } catch { return "none"; } };
+		const chainStamp = verifyWith ? stamp(d.file) : "";
 		const c = readChain(d.file);
 		const light = c.records.slice(-n).map((r) => {
 			const approval = lightApproval(r.approval as Approval);
@@ -637,13 +721,26 @@ export function createAudit(d: AuditDeps) {
 			head: last ? { seq: last.seq, hash: last.hash } : null, count: c.records.length, torn: c.torn, records: light.reverse(),
 		};
 		if (verifyWith) {
-			let pub: KeyObject | null = null;
-			try { pub = loadPublicKey(readFileSync(d.pubFile, "utf8")); } catch { pub = null; }
-			out.verify = !pub ? { ok: false, kind: "integrity", seq: -1, why: "audit/key.pub cannot be read", approval_failures: { count: 0, first: [] } }
-				: verifyChain(c.records, pub, verifyWith.credentials, parseAnchors(d.logText?.() ?? ""));
+			let pubText: string | null = null;
+			try { pubText = readFileSync(d.pubFile, "utf8"); } catch { pubText = null; }
+			const anchors = parseAnchors(d.logText?.() ?? "");
+			const retiredError = verifyWith.retiredError ?? null;
+			const key = createHash("sha256").update(JSON.stringify([chainStamp, pubText,
+				verifyWith.credentials.map((x) => [x.id, x.spki, x.alg, x.created ?? null, x.retired_at ?? null]), retiredError, anchors])).digest("hex");
+			const t = now().getTime();
+			if (verifyCache && verifyCache.key === key && t - verifyCache.at >= 0 && t - verifyCache.at < verifyCacheMs) out.verify = verifyCache.result;
+			else {
+				let pub: KeyObject | null = null;
+				try { pub = pubText === null ? null : loadPublicKey(pubText); } catch { pub = null; }
+				const empty = { count: 0, key_missing: 0, proof_failed: 0, first: [] };
+				out.verify = !pub ? { ok: false, kind: "integrity", seq: -1, why: "audit/key.pub cannot be read", approval_failures: empty, ...(retiredError ? { retired_error: oneLine(retiredError, 200) } : {}) }
+					: verifyChain(c.records, pub, verifyWith.credentials, anchors, { retiredError });
+				verifyRuns++;
+				verifyCache = { key, at: t, result: out.verify };
+			}
 		}
 		return out;
 	}
-	return { start, onPlanFinal, tick, view, status: () => ({ head, count, off, notes: [...notes] }) };
+	return { start, onPlanFinal, tick, view, status: () => ({ head, count, off, notes: [...notes] }), verifyRuns: () => verifyRuns };
 }
 export type Audit = ReturnType<typeof createAudit>;

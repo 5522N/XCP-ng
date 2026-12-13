@@ -12,9 +12,13 @@
 // torn, records: [{ seq, at, plan, verb, digest, summary, outcome, exit, final_line, finished_at, late, approval: { via,
 // origin?, passkey_id?, rule?, by? }, hash }] (newest first, at most 20, NO assertion blobs), verify?: { ok: true, head, counts,
 // anchors } | { ok: false, seq, why, kind?, approval_failures? } } (verify only with ?verify=1). Since the final review (I2b)
-// a failure says its kind: "integrity" (the chain itself: seq, prev, hash, signatures, anchors; the walk stopped there) or
-// "approval" (the chain holds; some records' approvals cannot be proven), with approval_failures { count, first: [{ seq,
-// why }] }. An older broker sends neither: the failure then reads as before.
+// a failure says its kind: "integrity" (seq, prev, hash, broker signatures or anchors are broken; the walk stopped there) or,
+// since the approval follow-up (F1), one of the two approval kinds, with hash links, broker signatures and anchors intact:
+// "proof-failed" (some approvals are NOT proven: what a rewrite by someone holding the broker's audit key leaves) or
+// "key-missing" (some cannot be checked: their passkey is no longer registered or retired). approval_failures { count,
+// key_missing, proof_failed, first: [{ seq, why, kind }] }. The broker of the final review sent "approval" (no split): read as
+// such. An older broker sends no kind: the failure then reads as before. F3: counts.retired (approvals proven only by a
+// retired passkey) and retired_error (the retired passkey file could not be read).
 //
 // Text safety (AGENTS.md rule 4): the mapping is FIELD BY FIELD into fixed shapes. Numbers must be finite, times must parse,
 // plan ids, verbs and outcomes must match their pattern, hashes are cut to their first 16 (head) or 8 (digest) hex. Free text
@@ -53,11 +57,18 @@ export type AuditRow = {
 	summary: string; final_line: string;
 };
 /** The verifier's counts (broker audit.ts verifyChain). */
-export const COUNT_KEYS = ["records", "passkey", "policy", "none", "refused", "unproven", "late", "genesis", "gap"] as const;
+export const COUNT_KEYS = ["records", "passkey", "policy", "none", "refused", "unproven", "late", "genesis", "gap", "retired"] as const;
+/** Approval follow-up F1: the fixed words every surface uses (web/audit.js and broker approve-web/common.js hold copies). */
+export const PROOF_FAILED_WORDS = "NOT proven: looks like a rewrite by someone holding the broker's audit key";
+export const KEY_MISSING_WORDS = "cannot be checked: signed by a passkey that is no longer registered or retired";
+export const INTACT_WORDS = "hash links, broker signatures and anchors are intact";
+/** The broker of the final review, before the split: one kind for both (said with both readings). */
+export const LEGACY_APPROVAL_WORDS = "cannot be proven (a passkey no longer registered or retired, or a rewrite by someone holding the broker's audit key)";
+export type ApprovalKind = "proof-failed" | "key-missing" | "approval";
 export type AuditCounts = Record<(typeof COUNT_KEYS)[number], number>;
-export type AuditVerify = { ok: true; head: { seq: number; hash: string } | null; counts: AuditCounts; anchors: number }
-	// `kind` and the approval failures (count, first seqs) only from a broker that sends them (final review I2b).
-	| { ok: false; seq: number; why: string; kind?: "integrity" | "approval"; approval_failures?: { count: number; seqs: number[] } };
+export type AuditVerify = { ok: true; head: { seq: number; hash: string } | null; counts: AuditCounts; anchors: number; retired_error?: string }
+	// `kind` and the approval failures (count, first seqs, and per kind since F1) only from a broker that sends them.
+	| { ok: false; seq: number; why: string; kind?: "integrity" | ApprovalKind; approval_failures?: { count: number; seqs: number[]; key_missing?: number; proof_failed?: number }; retired_error?: string };
 export type AuditFacts = {
 	/** true when the answer was not an audit view at all (the broker away, a wrong shape): every reader says UNAVAILABLE. */
 	error: boolean;
@@ -109,18 +120,26 @@ function countsOf(x: unknown): AuditCounts {
 }
 function verifyOf(x: unknown): AuditVerify | null {
 	if (!isObj(x) || typeof x.ok !== "boolean") return null;
-	if (x.ok) return { ok: true, head: headOf(x.head), counts: countsOf(x.counts), anchors: nat(x.anchors) ?? 0 };
+	// F3: the retired file's error, cleaned (the broker's own words naming the file).
+	const re = clean(x.retired_error, 200);
+	const retired = re ? { retired_error: re } : {};
+	if (x.ok) return { ok: true, head: headOf(x.head), counts: countsOf(x.counts), anchors: nat(x.anchors) ?? 0, ...retired };
 	// seq -1: the broker could not even start (key.pub unreadable); kept as -1 so every reader can say "before any record".
 	const seq = typeof x.seq === "number" && Number.isInteger(x.seq) && x.seq >= -1 ? x.seq : -1;
 	const out: AuditVerify = { ok: false, seq, why: clean(x.why, 300) || "no reason given" };
-	// Final review I2b: the kind only as one of the two fixed words; the approval failures as a count and at most five seqs.
-	if (x.kind === "integrity" || x.kind === "approval") out.kind = x.kind;
+	// Final review I2b, F1: the kind only as one of the fixed words; the approval failures as a count (per kind when the broker
+	// gave them) and at most five seqs.
+	if (x.kind === "integrity" || x.kind === "approval" || x.kind === "proof-failed" || x.kind === "key-missing") out.kind = x.kind;
 	const af = isObj(x.approval_failures) ? x.approval_failures : null;
 	// Both shapes are read: the broker's `first: [{ seq, why }]` and this module's own `seqs: [n]` (the CLI reads the console's
 	// view again, so auditFacts must be a fixed point for failures too).
 	const seqsIn: unknown[] = Array.isArray(af?.first) ? af!.first.map((f: unknown) => (isObj(f) ? f.seq : null)) : Array.isArray(af?.seqs) ? af!.seqs : [];
-	if (af) out.approval_failures = { count: nat(af.count) ?? 0, seqs: seqsIn.slice(0, 5).map((n) => nat(n)).filter((n): n is number => n !== null) };
-	return out;
+	if (af) {
+		const km = nat(af.key_missing), pf = nat(af.proof_failed);
+		out.approval_failures = { count: nat(af.count) ?? 0, seqs: seqsIn.slice(0, 5).map((n) => nat(n)).filter((n): n is number => n !== null),
+			...(km !== null ? { key_missing: km } : {}), ...(pf !== null ? { proof_failed: pf } : {}) };
+	}
+	return Object.assign(out, retired);
 }
 /** One record, field by field. Reads the broker's light record AND this module's own row (the CLI reads the console's view). */
 function rowOf(r: unknown): AuditRow | null {
@@ -183,21 +202,36 @@ export function howText(r: AuditRow): string {
 /** The one-word kind of approval (MCP and tests): passkey, policy, none, unproven, refused or unknown. */
 export const howWord = (r: AuditRow): string => (r.refused ? "refused" : r.via);
 
+/** F1: the approval failures in words: "N approvals NOT proven: …" and/or "M approvals cannot be checked: …" (the per-kind
+ *  counts when the broker gave them), else (an older broker) "N approvals cannot be proven (… or …)". Never parses `why`. */
+export function approvalFailureWords(kind: string | undefined, af: { count: number; key_missing?: number; proof_failed?: number } | undefined): string {
+	const n = (k: number) => `${k} approval${k === 1 ? "" : "s"}`;
+	const pf = af?.proof_failed, km = af?.key_missing;
+	if (pf !== undefined || km !== undefined) {
+		const parts = [pf ? `${n(pf)} ${PROOF_FAILED_WORDS}` : "", km ? `${n(km)} ${KEY_MISSING_WORDS}` : ""].filter(Boolean);
+		if (parts.length) return parts.join("; ");
+	}
+	const count = af?.count || 1;
+	return kind === "proof-failed" ? `${n(count)} ${PROOF_FAILED_WORDS}` : kind === "key-missing" ? `${n(count)} ${KEY_MISSING_WORDS}` : `${n(count)} ${LEGACY_APPROVAL_WORDS}`;
+}
 /** The verify result in one line, or null when there is none. Counts above zero for unproven, refused and gap are named
- *  plainly (the owner should see them), the rest as figures. */
+ *  plainly (the owner should see them), the rest as figures. F1: "intact" is said only when the failure is an approval
+ *  kind (the broker checked every hash link, broker signature and anchor). F3: approvals resting on retired passkeys, and a
+ *  retired file that could not be read. */
 export function verifyText(v: AuditVerify | null): string | null {
 	if (!v) return null;
+	const rf = v.retired_error ? `; the retired passkey file could not be read (${v.retired_error})` : "";
 	if (!v.ok) {
 		const af = v.approval_failures;
 		const listed = af && af.seqs.length ? ` (seq ${af.seqs.join(", ")}${af.count > af.seqs.length ? ", …" : ""})` : "";
-		// Final review I2b: say which kind failed. Approval only: the chain itself holds.
-		if (v.kind === "approval") return `does NOT verify: ${af?.count ?? 1} approval${(af?.count ?? 1) === 1 ? "" : "s"} cannot be proven${listed}, the first: ${v.why}; the chain itself (hashes, signatures, anchors) holds`;
+		if (v.kind === "approval" || v.kind === "proof-failed" || v.kind === "key-missing") return `does NOT verify: ${approvalFailureWords(v.kind, af)}${listed}, the first: ${v.why}; ${INTACT_WORDS}${rf}`;
 		const base = `does NOT verify ${v.seq >= 0 ? `at seq ${v.seq}` : "(before the first record)"}: ${v.why}`;
-		if (v.kind === "integrity") return `${base} (the chain itself is broken there; nothing after it was checked)${af && af.count ? `; also ${af.count} approval${af.count === 1 ? "" : "s"} not proven before it${listed}` : ""}`;
-		return base;
+		if (v.kind === "integrity") return `${base} (hash links, broker signatures or anchors are broken there; nothing after it was checked)${af && af.count ? `; also before it: ${approvalFailureWords(undefined, af)}${listed}` : ""}${rf}`;
+		return `${base}${rf}`;
 	}
 	const c = v.counts;
-	return `verifies: head ${v.head ? `seq ${v.head.seq} hash ${v.head.hash}` : "none"}; ${c.records} records: passkey ${c.passkey}, policy ${c.policy}, none ${c.none}, refused ${c.refused}, unproven ${c.unproven}, genesis ${c.genesis}, gap ${c.gap}, late ${c.late}; ${v.anchors} anchor${v.anchors === 1 ? "" : "s"} checked`;
+	return `verifies: head ${v.head ? `seq ${v.head.seq} hash ${v.head.hash}` : "none"}; ${c.records} records: passkey ${c.passkey}, policy ${c.policy}, none ${c.none}, refused ${c.refused}, unproven ${c.unproven}, genesis ${c.genesis}, gap ${c.gap}, late ${c.late}; ${v.anchors} anchor${v.anchors === 1 ? "" : "s"} checked`
+		+ `${c.retired ? `; ${c.retired} approval${c.retired === 1 ? " rests" : "s rest"} on retired passkeys` : ""}${rf}`;
 }
 
 /** The console's Audit tab: the facts, plus where the owner approves (a link the page draws). */

@@ -31,7 +31,7 @@ import { clean, dayOf, decisionsSection, fmt, handledSection, handledWithoutYou,
 import { basicLineProblem, DUTIES_DISTINCT, DUTIES_ORDINARY, DUTY_WORDS, dutyMatchers, num, token } from "./reports-insight.ts";
 import { SKIP_TEXT, type RestoresFacts } from "./restores-view.ts";
 // Roadmap 3.2: the audit trail's digest facts (pure; imports nothing from broker/).
-import type { AuditDigest } from "./audit-view.ts";
+import { approvalFailureWords, INTACT_WORDS, type AuditDigest } from "./audit-view.ts";
 
 // ------------------------------------------------------------------------------------------------ types
 
@@ -548,13 +548,18 @@ function auditSection(a: unknown): Section {
 	const lines = [`Audit trail: ${x.at_least ? `at least ${x.in_window}` : x.in_window} ${x.in_window === 1 && !x.at_least ? "record" : "records"} in the period; head ${x.head ? `seq ${x.head.seq} hash ${clean(x.head.hash, 16)}` : "none yet"}.`];
 	if (x.note) lines.push(`Audit trail not appending: ${clean(x.note, 200)}.`);
 	const v = x.verify;
-	// Final review I2b: an approval-only failure says the chain itself holds; an integrity one is said as before.
-	if (v && v.ok === false && v.kind === "approval") lines.push(`The audit chain does NOT verify: ${plural(v.approval_failures?.count ?? 1, "approval")} cannot be proven, the first at seq ${v.seq}: ${clean(v.why, 200)}. The chain itself holds.`);
-	else if (v && v.ok === false) lines.push(`The audit chain does NOT verify ${v.seq >= 0 ? `at seq ${v.seq}` : "(before the first record)"}: ${clean(v.why, 200)}.`);
+	// Final review I2b, approval follow-up F1: an approval-kind failure is said in its own words (NOT proven / cannot be checked)
+	// and says the hash links, broker signatures and anchors are intact; an integrity one is said as before, never "intact".
+	if (v && v.ok === false && (v.kind === "approval" || v.kind === "proof-failed" || v.kind === "key-missing")) {
+		lines.push(`The audit chain does NOT verify: ${approvalFailureWords(v.kind, v.approval_failures)}, the first at seq ${v.seq}: ${clean(v.why, 200)}. ${INTACT_WORDS.charAt(0).toUpperCase()}${INTACT_WORDS.slice(1)}.`);
+	} else if (v && v.ok === false) lines.push(`The audit chain does NOT verify ${v.seq >= 0 ? `at seq ${v.seq}` : "(before the first record)"}: ${clean(v.why, 200)}.`);
 	else if (v && v.ok) {
-		const extra = [v.counts.unproven ? `${v.counts.unproven} unproven` : "", v.counts.refused ? `${v.counts.refused} refused` : "", v.counts.gap ? `${plural(v.counts.gap, "gap")}` : ""].filter(Boolean);
+		const extra = [v.counts.unproven ? `${v.counts.unproven} unproven` : "", v.counts.refused ? `${v.counts.refused} refused` : "", v.counts.gap ? `${plural(v.counts.gap, "gap")}` : "",
+			v.counts.retired ? `${v.counts.retired} resting on retired passkeys` : ""].filter(Boolean); // F3
 		lines.push(`The audit chain verifies (${plural(v.anchors, "anchor")} checked)${extra.length ? `; ${extra.join(", ")}` : ""}.`);
 	}
+	// F3: a retired passkey file the broker could not read (approvals by removed passkeys then cannot be checked).
+	if (v && v.retired_error) lines.push(`The retired passkey file could not be read: ${clean(v.retired_error, 200)}.`);
 	return { lines };
 }
 

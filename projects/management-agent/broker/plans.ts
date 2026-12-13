@@ -22,7 +22,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeSync } from "node:fs";
 import { basename, join } from "node:path";
 import { canonicalJson, planDigest } from "./canonical.ts";
-import type { VerifiedAssertion } from "./webauthn.ts";
+import { ORIGIN_BROKER, verifyStoredAssertion, type Credential, type RetiredCredential, type VerifiedAssertion } from "./webauthn.ts";
+import { credentialTimeProblem, POLICY_RULES, policyRuleOf } from "./audit.ts";
 import { unattendedPatchRefusal } from "./autopilot.ts";
 import { checkSetup, describeSetup, EXEC_TIMEOUT_MIN, SETUP_DISTROS } from "./guestops.ts";
 import { loadProfiles } from "./sbxprofiles.ts";
@@ -110,8 +111,9 @@ export function pickScriptPid(found: readonly { pid: number; ppid: number }[], m
 	const pool = outer.length ? outer : found;
 	return pool.reduce((a, f) => (f.pid < a ? f.pid : a), pool[0].pid);
 }
-/** A plan's decision (approved, denied or expired). */
-export type PlanDecision = { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string; assertion?: KeptAssertion; policy_rule?: PolicyRuleId };
+/** A plan's decision (approved, denied or expired). `unverified` (approval follow-up F8): the approval execute() could not
+ *  verify, kept for the owner to look at when it refused the plan; never read as an approval (the audit records "none"). */
+export type PlanDecision = { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string; assertion?: KeptAssertion; policy_rule?: PolicyRuleId; unverified?: PlanDecision };
 /** Fix round 1 (5): the broker's policy approval paths (audit.ts POLICY_RULES holds the verbs each may approve). */
 export type PolicyRuleId = "sandbox-quota" | "window" | "containment" | "restore-rotation" | "autopilot";
 /** Fix round 1 (6): the `prior` field for a decision that REPLACES an approval (a run-time denial or a withdrawal): the
@@ -138,9 +140,12 @@ export function withoutAssertion<T>(x: T): T {
 	const p = x as any;
 	if (!p || typeof p !== "object" || !p.decision || typeof p.decision !== "object") return x;
 	const prior = p.decision.prior && typeof p.decision.prior === "object" ? p.decision.prior : null;
-	if (!("assertion" in p.decision) && !(prior && "assertion" in prior)) return x;
+	// F8: an approval execute() refused as unverifiable is kept as decision.unverified: its assertion stays in the file too.
+	const unv = p.decision.unverified && typeof p.decision.unverified === "object" ? p.decision.unverified : null;
+	if (!("assertion" in p.decision) && !(prior && "assertion" in prior) && !(unv && "assertion" in unv)) return x;
 	const { assertion: _a, ...dc } = p.decision;
 	if (prior) { const { assertion: _b, ...pr } = prior; dc.prior = pr; } // fix round 1 (6): the kept prior approval too
+	if (unv) { const { assertion: _c, ...uv } = unv; dc.unverified = uv; }
 	return { ...p, decision: dc };
 }
 // canonicalJson and planDigest moved to canonical.ts (roadmap 3.2, Task 2: audit.ts needs them without this module's
@@ -203,6 +208,9 @@ type Deps = {
 	/** R8: the broker's push sender (push.ts, as the hardware monitor uses it; it scrubs site values). Without it the PUSH
 	 *  lines of a firmware job are read and dropped (the offset still moves, so nothing is sent late). */
 	push?: (prio: 0 | 2, title: string, text: string) => Promise<void>;
+	/** Approval follow-up F8: the passkeys' public keys, registered (`live`) and retired, that execute() re-verifies a kept
+	 *  passkey approval against. Throws when they cannot be read. Without it a passkey-approved plan is not started (503). */
+	approvalCredentials?: () => { live: Credential[]; retired: RetiredCredential[]; retiredError?: string };
 	/** W0.6: where a plan's intermediate steps are written (one scrubbed line each; default: the broker's stdout log).
 	 *  Only the self-test sets it, to read them back. */
 	note?: (line: string) => void;
@@ -489,6 +497,59 @@ function approvedByPolicy(p: Plan): boolean {
 	return by.startsWith("policy") && !/\([0-9a-f]{4}(?::[0-9a-f]{4}){3}\)$/.test(by);
 }
 
+/** Approval follow-up F8: the console's stage-1 origin, accepted on a kept approval only when it is dated before deploy 2
+ *  (CONSOLE_ORIGIN_UNTIL, when the console's approve route was removed); every later passkey approval is the broker page's. */
+export const CONSOLE_ORIGIN = "http://localhost:8470";
+export const CONSOLE_ORIGIN_UNTIL = "2026-12-13T18:54:48Z";
+/** F8: the fixed push when execute() refuses a plan whose approval does not verify (no plan id, verb or VM name). */
+export const UNVERIFIED_PUSH_TITLE = "Plan refused";
+export const UNVERIFIED_PUSH_TEXT = "An approved plan's approval could not be verified, so it was refused and nothing ran. Open the console.";
+/** F8: why this APPROVED plan's approval does not hold up, or null when it does. Read from the plan file as it stands, so a
+ *  hand edit of `decision` (which needs only write access to the state folder) cannot make a plan run:
+ *    - approved by policy (approvedByPolicy: via policy or autopilot, or an old text-only decision): the rule id
+ *      (policyRuleOf: the stored one, else derived from the verb) must be one of audit.ts POLICY_RULES AND be allowed to
+ *      approve this verb; a verb no rule may approve (an owner-only verb) is refused;
+ *    - approved by the owner's passkey: the kept assertion must verify (verifyStoredAssertion) for purpose
+ *      approve:<id>:<the plan's CURRENT content digest>, at ORIGIN_BROKER (or the console's stage-1 origin for an approval
+ *      dated before CONSOLE_ORIGIN_UNTIL), with a credential from the store or the retired file, registered and not yet
+ *      retired at the decision's time (audit.ts credentialTimeProblem, the audit verifier's own rule).
+ *  `creds` reads the passkeys; it throws (or is absent) when they cannot be read: that is NOT a verdict, and the caller answers
+ *  503 without touching the plan. Pure apart from calling `creds`; exported for the self-test. */
+export function approvalProofRefusal(p: Plan, creds: (() => { live: Credential[]; retired: RetiredCredential[]; retiredError?: string }) | undefined): { why: string } | { unavailable: string } | null {
+	const dc = p.decision;
+	if (!dc || dc.kind !== "approved") return { why: "it is not approved" };
+	if (approvedByPolicy(p)) {
+		const rule = policyRuleOf(p.verb, dc.via, dc.policy_rule);
+		if (!Object.hasOwn(POLICY_RULES, rule)) return { why: `its policy approval names no policy path of the broker (${String(dc.policy_rule ?? dc.via ?? "none").replace(/[^\w-]/g, "").slice(0, 30)})` };
+		if (!POLICY_RULES[rule](p.verb)) return { why: `policy ${rule} cannot approve ${p.verb}: it needs the owner's passkey` };
+		return null;
+	}
+	const a = dc.assertion as Partial<KeptAssertion> | undefined;
+	const str = (x: unknown) => typeof x === "string" && x.length > 0 && x.length <= 16384;
+	if (!a || typeof a !== "object" || ![a.credential, a.purpose, a.nonce, a.origin, a.authenticatorData, a.clientDataJSON, a.signature].every(str)) {
+		return { why: "it is marked approved by the owner's passkey, but no complete passkey assertion is kept" };
+	}
+	const at = typeof dc.at === "string" ? Date.parse(dc.at) : NaN;
+	if (a.origin !== ORIGIN_BROKER && !(a.origin === CONSOLE_ORIGIN && Number.isFinite(at) && at < Date.parse(CONSOLE_ORIGIN_UNTIL))) {
+		return { why: "its passkey approval was not made on the broker's approval page" };
+	}
+	const purpose = `approve:${p.id}:${planDigest(p)}`;
+	if (a.purpose !== purpose) return { why: "its passkey approval is not for this plan's current content" };
+	if (!creds) return { unavailable: "no passkey verifier in this plan store" };
+	let c: { live: Credential[]; retired: RetiredCredential[]; retiredError?: string };
+	try { c = creds(); } catch (e: any) { return { unavailable: `the passkeys cannot be read (${String(e?.message ?? e).slice(0, 120)})` }; }
+	const live = (c.live ?? []).find((x) => x.id === a.credential);
+	const cred: Credential & { retired_at?: string } | undefined = live ?? (c.retired ?? []).find((x) => x.id === a.credential);
+	// A retired file that cannot be read is no verdict on a passkey the store does not hold (it may be in that file).
+	if (!cred && c.retiredError) return { unavailable: `the retired passkey file cannot be read (${c.retiredError})` };
+	if (!cred) return { why: "the passkey that approved it is neither registered nor retired" };
+	if (!verifyStoredAssertion({ authenticatorData: a.authenticatorData!, clientDataJSON: a.clientDataJSON!, signature: a.signature! }, cred, purpose, a.nonce!, a.origin!)) {
+		return { why: "the owner's passkey signature does not verify for this plan's content" };
+	}
+	const tp = credentialTimeProblem(live ? { created: live.created } : cred, typeof dc.at === "string" ? dc.at : null);
+	return tp ? { why: tp.why } : null;
+}
+
 export function createPlans(d: Deps) {
 	const PS = d.psCmd ?? "/bin/ps";
 	/** Quiet hours: the clock this store decides with (see Deps.now), and whether the hold is enforced. */
@@ -595,6 +656,21 @@ export function createPlans(d: Deps) {
 		d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${why}; nothing was changed.`).catch(() => {});
 		throw new d.VerbError(409, `plan ${p.id} refused: ${why}`);
 	};
+
+	/** F8: refuse a plan whose approval does not verify (approvalProofRefusal): denied, LOG.md line, fixed-text push, 409.
+	 *  The approval it could not verify is kept as decision.unverified, NOT as `prior`: the audit then records the plan as
+	 *  denied with no approval (the reason in its final line), rather than as an unprovable approval for ever. Passkeys that
+	 *  cannot be read are no verdict: 503, the plan stays approved and untouched. Returns only when the approval holds. */
+	function refuseUnverified(p: Plan): void {
+		const r = approvalProofRefusal(p, d.approvalCredentials);
+		if (!r) return;
+		if ("unavailable" in r) throw new d.VerbError(503, `plan ${p.id} not started: its passkey approval cannot be checked now (${r.unavailable})`);
+		const unverified = p.decision ? { ...p.decision } : undefined;
+		p.status = "denied"; p.decision = { kind: "denied", at: new Date().toISOString(), reason: `refused at run time: ${r.why}`, ...(unverified ? { unverified } : {}) }; save(p);
+		d.logmd(`Plan denied** \`${p.id}\`: ${p.summary}. Refused at run time: ${r.why}; nothing was changed.`).catch(() => {});
+		if (d.push) { try { void Promise.resolve(d.push(0, UNVERIFIED_PUSH_TITLE, UNVERIFIED_PUSH_TEXT)).catch(() => {}); } catch { /* a push never stops the store */ } }
+		throw new d.VerbError(409, `plan ${p.id} refused: ${r.why}`);
+	}
 
 	function load(id: string): Plan {
 		if (!/^p-[a-z0-9]{10,40}$/.test(id) || !existsSync(file(id))) throw new d.VerbError(404, `no plan ${id}`);
@@ -2073,6 +2149,10 @@ export function createPlans(d: Deps) {
 		// with. A plan approved before approved_digest existed is never run: it is denied and must be proposed again.
 		// `bound` is checked again on every later re-read of the file in this call.
 		{ const nb = bindingRefusal(p); if (nb) refuseBinding(p, nb, false); }
+		// Approval follow-up F8: the approval itself is checked from the plan file before ANY path runs (the host, restore and
+		// owner-only verbs below included): a policy approval only by a rule allowed for this verb, a passkey approval only with
+		// a kept assertion that verifies for this plan's current content.
+		refuseUnverified(p);
 		const bound = p.approved_digest as string;
 		if (p.verb === "host_firmware") return executeFirmware(p, bound);
 		if (p.verb === "host_maintenance" || p.verb === "host_guests_up") return executeHostCycle(p, bound);

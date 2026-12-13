@@ -61,7 +61,7 @@ import { localTime, restoresFacts, UNAVAILABLE } from "./src/restores-view.ts";
 // Roadmap 2.2: the field-by-field reading of /v1/bios shared with the agent (pure module; no side effects).
 import { biosFacts, outcomeWords, PHASE_WORDS, UNAVAILABLE as BIOS_UNAVAILABLE } from "./src/bios-view.ts";
 // Roadmap 3.2: the audit trail's view shared with the agent (pure module; imports nothing from broker/).
-import { auditFacts, BROKER_APPROVE, howText, UNAVAILABLE as AUDIT_UNAVAILABLE, verifyText } from "./src/audit-view.ts";
+import { approvalFailureWords, auditFacts, BROKER_APPROVE, howText, INTACT_WORDS, UNAVAILABLE as AUDIT_UNAVAILABLE, verifyText } from "./src/audit-view.ts";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -538,20 +538,24 @@ export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys
 	const anchors = audit.parseAnchors(logText);
 	const r = audit.verifyChain(c.records, pubText, credentials, anchors);
 	if (!r.ok) {
-		// Final review I2b: an approval-only failure (the chain itself holds) and an integrity failure are said apart.
+		// Final review I2b, approval follow-up F1: integrity apart from the two approval kinds, each said in its own words
+		// (proof-failed: NOT proven, what a rewrite by the broker key's holder leaves; key-missing: cannot be checked). "Intact" is
+		// said only for an approval-kind failure, where every hash link, broker signature and anchor was checked.
 		const af = r.approval_failures;
 		const listed = af.first.length ? ` (seq ${af.first.map((f) => f.seq).join(", ")}${af.count > af.first.length ? ", …" : ""})` : "";
-		if (r.kind === "approval") {
-			return { code: 1, lines: [oneLine(`audit chain does NOT verify: ${af.count} approval${af.count === 1 ? "" : "s"} cannot be proven${listed}; the chain itself (hashes, signatures, ${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"}) holds`),
-				...af.first.map((f) => oneLine(`  seq ${f.seq}: ${f.why}`))] };
+		const each = af.first.map((f) => oneLine(`  seq ${f.seq} (${f.kind}): ${f.why}`));
+		if (r.kind !== "integrity") {
+			return { code: 1, lines: [oneLine(`audit chain does NOT verify: ${approvalFailureWords(r.kind, af)}${listed}; ${INTACT_WORDS} (${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"} checked)`), ...each] };
 		}
-		return { code: 1, lines: [oneLine(`audit chain does NOT verify ${r.seq >= 0 ? `at seq ${r.seq}` : "(before the first record)"}: ${r.why} (the chain itself is broken there; nothing after it was checked)`),
-			...(af.count ? [oneLine(`also ${af.count} approval${af.count === 1 ? "" : "s"} not proven before it${listed}`)] : [])] };
+		return { code: 1, lines: [oneLine(`audit chain does NOT verify ${r.seq >= 0 ? `at seq ${r.seq}` : "(before the first record)"}: ${r.why} (hash links, broker signatures or anchors are broken there; nothing after it was checked)`),
+			...(af.count ? [oneLine(`also before it: ${approvalFailureWords(undefined, af)}${listed}`), ...each] : [])] };
 	}
 	const k = r.counts;
 	const lines = [`audit chain OK: head seq ${r.head!.seq} hash ${r.head!.hash.slice(0, 16)}; ${k.records} records: passkey ${k.passkey}, policy ${k.policy}, none ${k.none}, refused ${k.refused}, unproven ${k.unproven}, genesis ${k.genesis}, gap ${k.gap}, late ${k.late}; ${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"} checked`];
 	if (!existsSync(p.passkeys)) lines.push("note: no passkey store was found; the chain holds no owner passkey approval to check");
 	if (retiredN) lines.push(`note: ${retiredN} retired passkey${retiredN === 1 ? "" : "s"} (removed from the store) checked too`);
+	// F3: how many approvals rest on those retired passkeys (each was proven made before its passkey's retirement).
+	if (k.retired) lines.push(`note: ${k.retired} approval${k.retired === 1 ? " rests" : "s rest"} on retired passkeys (each made before its passkey was retired)`);
 	// Shown plainly (the owner should see them): approvals the chain cannot prove, and approvals the broker refused to run on.
 	if (k.unproven) lines.push(`note: ${k.unproven} record${k.unproven === 1 ? " is" : "s are"} unproven (plans approved before the trail began; their assertions were not kept)`);
 	if (k.refused) lines.push(`note: ${k.refused} record${k.refused === 1 ? " keeps an approval" : "s keep approvals"} the broker refused to run on (nothing ran)`);

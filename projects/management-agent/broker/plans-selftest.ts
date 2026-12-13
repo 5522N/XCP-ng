@@ -9,8 +9,8 @@ import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } fr
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalJson, createPlans, LAST_LINE_UNREAD, LAST_LINE_WINDOW, planDigest, scrubCut } from "./plans.ts";
-import { createWebAuthn, ORIGIN_BROKER, RP_ID, WebAuthnError } from "./webauthn.ts";
+import { approvalProofRefusal, canonicalJson, CONSOLE_ORIGIN, CONSOLE_ORIGIN_UNTIL, createPlans, LAST_LINE_UNREAD, LAST_LINE_WINDOW, planDigest, scrubCut, UNVERIFIED_PUSH_TEXT, UNVERIFIED_PUSH_TITLE } from "./plans.ts";
+import { challengeFor, createWebAuthn, ORIGIN_BROKER, RP_ID, WebAuthnError } from "./webauthn.ts";
 
 /** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
 export class VerbError extends Error {
@@ -69,6 +69,10 @@ export function world(root: string, name: string, opts: { label?: string; deps?:
 	const wa = createWebAuthn(join(dir, "passkeys.json"));
 	const key = softKey();
 	wa.register(regBody(key, wa.registrationOptions(ORIGIN_BROKER).publicKey.challenge, { label: opts.label ?? "owner" }), ORIGIN_BROKER);
+	// Approval follow-up F2/F8: the store stamps `created` with the REAL clock, while some worlds approve on a fake clock (quiet
+	// hours, BIOS) a little earlier; execute() refuses an approval older than its passkey. The world's passkey is dated well
+	// before any test clock instead (the rule itself is not loosened).
+	{ const pf = join(dir, "passkeys.json"); const st = JSON.parse(readFileSync(pf, "utf8")); for (const c of st.credentials) c.created = "2026-01-01T00:00:00.000Z"; writeFileSync(pf, JSON.stringify(st)); }
 	const pem = new RegExp(`-----BEGIN [A-Z ]*${PK}-----[\\s\\S]*?-----END [A-Z ]*${PK}-----`, "g"); // broker.ts's quadratic shape
 	const pp = createPlans({
 		stateDir: dir, scripts: join(dir, "scripts"), env: { PATH: "/usr/bin:/bin" },
@@ -84,6 +88,8 @@ export function world(root: string, name: string, opts: { label?: string; deps?:
 		lockSetPid: (h: string, pid: number) => { if (w.lock?.holder !== h) return false; w.lock.pid = pid; return true; },
 		verifyApproval: (a: any, purpose: string) => ({ ...wa.verifyAssertion(a, purpose, ORIGIN_BROKER), origin: ORIGIN_BROKER }),
 		approvalOptions: (purpose: string) => wa.assertionOptions(purpose, ORIGIN_BROKER),
+		// Approval follow-up F8: execute() re-verifies kept approvals against this world's own scratch store.
+		approvalCredentials: () => ({ live: wa.credentials(), retired: wa.retiredCredentials() }),
 		logmd: async (t: string) => { w.logs.push(t); if (w.hold) await w.hold; },
 		note: (t: string) => { w.notes.push(t); }, // W0.6: a plan's intermediate steps (the broker log)
 		// A stand-in for broker.ts scrub(): exact known value, then the PEM shape; records the largest input it was given.
@@ -1080,6 +1086,93 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			check("W0.3: a policy approval sent back to the owner keeps no approved_digest", back.status === "pending" && disk(sb.id).approved_digest === undefined, back.status);
 			const ab: any = await pp.approve(sb.id, signFor(sb.id));
 			check("W0.3: the owner's later approval binds the changed card (its new summary) and it runs", ab.approved_digest === planDigest(disk(sb.id)) && (await pp.execute(sb.id)).status === "executing" && (await waitJob(sb.id)).status === "done");
+		}
+		{
+			// ---- Approval follow-up F8: execute() re-verifies the approval from the plan file before anything runs ----
+			const sent: { prio: number; title: string; text: string }[] = [];
+			const X = world(root, "f8", { deps: { push: async (prio: number, title: string, text: string) => { sent.push({ prio, title, text }); } } });
+			const { pp, w, signFor, disk, edit, waitJob } = X;
+			const approved = async (k: string) => { const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: k }); await pp.approve(p.id, signFor(p.id)); return p.id; };
+			const ok = await approved("f8-ok");
+			check("F8: a plan approved on the broker page with its kept assertion runs (vm_start is inline: done at once)", (await pp.execute(ok)).status === "done" && w.xo.length === 1, String(w.xo.length));
+			// A plan file edited to say "approved by passkey" with no assertion (a pending plan forged into an approved one).
+			const forged = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f8-forged" });
+			edit(forged.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "owner (aaaa:bbbb:cccc:dddd)", via: "passkey" }; j.approved_digest = planDigest(j); });
+			const logs0 = w.logs.length, xo0 = w.xo.length;
+			const refusals = () => sent.filter((x) => x.title === UNVERIFIED_PUSH_TITLE); // ("Touch ID needed" pushes are the pending cards')
+			const fr = await status(() => pp.execute(forged.id));
+			const fd = disk(forged.id);
+			check("F8: a plan marked passkey-approved without an assertion is refused: 409, denied with the reason, LOG.md line, one fixed-text push, nothing run",
+				fr === "409" && fd.status === "denied" && /no complete passkey assertion/.test(fd.decision.reason) && w.logs.slice(logs0).some((l) => l.includes(forged.id) && /Refused at run time/.test(l))
+				&& refusals().length === 1 && refusals()[0].text === UNVERIFIED_PUSH_TEXT && refusals()[0].prio === 0 && w.xo.length === xo0, `${fr} ${JSON.stringify(sent)}`);
+			check("F8: the refused approval is kept as decision.unverified, never as prior (the audit records no approval)", fd.decision.unverified?.via === "passkey" && fd.decision.prior === undefined);
+			// An assertion moved from another approved plan (its own purpose): refused.
+			const other = await approved("f8-other");
+			const moved = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f8-moved" });
+			const keptOther = disk(other).decision;
+			edit(moved.id, (j) => { j.status = "approved"; j.decision = keptOther; j.approved_digest = planDigest(j); });
+			check("F8: an assertion moved from another plan is refused (its purpose names the other plan)", (await status(() => pp.execute(moved.id))) === "409" && /not for this plan's current content/.test(disk(moved.id).decision.reason));
+			check("F8: the refused approval's assertion stays in the plan file only (not in what leaves the store)",
+				typeof disk(moved.id).decision.unverified?.assertion?.signature === "string" && (pp.get(moved.id) as any).decision.unverified?.via === "passkey" && (pp.get(moved.id) as any).decision.unverified?.assertion === undefined, JSON.stringify((pp.get(moved.id) as any).decision));
+			// A kept assertion with a broken signature: refused.
+			const bad = await approved("f8-badsig");
+			edit(bad, (j) => { j.decision.assertion.signature = j.decision.assertion.signature.replace(/^./, (c: string) => (c === "M" ? "N" : "M")); });
+			check("F8: a kept assertion whose signature does not verify is refused", (await status(() => pp.execute(bad))) === "409" && /signature does not verify/.test(disk(bad).decision.reason));
+			// Policy: a rule must exist and be allowed for the verb; an owner-only verb is never approved by policy.
+			const pol = async (k: string, dc: Record<string, unknown>) => { const p = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: k });
+				edit(p.id, (j) => { j.status = "approved"; j.decision = { kind: "approved", at: new Date().toISOString(), by: "policy (forged)", ...dc }; j.approved_digest = planDigest(j); }); return p.id; };
+			const p1 = await pol("f8-pol-1", { via: "policy", policy_rule: "sandbox-quota" });
+			const p2 = await pol("f8-pol-2", { via: "autopilot", policy_rule: "autopilot" });
+			const p3 = await pol("f8-pol-3", { via: "policy", policy_rule: "no-such-rule" });
+			const r1 = await status(() => pp.execute(p1)), r2 = await status(() => pp.execute(p2)), r3 = await status(() => pp.execute(p3));
+			check("F8: a policy approval whose rule cannot approve the verb (sandbox-quota, autopilot on vm_start) or names no rule is refused (409 each)",
+				r1 === "409" && r2 === "409" && r3 === "409" && /policy sandbox-quota cannot approve vm_start/.test(disk(p1).decision.reason) && /policy autopilot cannot approve/.test(disk(p2).decision.reason)
+				&& /names no policy path|cannot approve/.test(disk(p3).decision.reason), `${r1} ${r2} ${r3} ${disk(p3).decision.reason}`);
+			const ri = await pp.createInternal("rb_start", { vm: "lab-off", uuid: "u-off", probe: 22 }, "Start lab-off", "autopilot-f8", "policy (autopilot test)");
+			const sbx = await pp.create({ verb: "sandbox_create", args: { distro: "arch", name: "sbx-f8", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "f8-sbx" });
+			check("F8: the broker's real policy paths still run (an autopilot runbook; a sandbox within quota)",
+				(await pp.execute(ri.id)).status === "executing" && (await waitJob(ri.id)).status === "done" && sbx.status === "approved" && (await pp.execute(sbx.id)).status === "executing" && (await waitJob(sbx.id)).status === "done");
+			// The passkey's time bounds (the audit verifier's rule): a retired key proves approvals made before its retirement only;
+			// any key only approvals made after its registration.
+			const rt = await approved("f8-retired");
+			X.wa.retire(X.key.credId.toString("base64url"));
+			check("F8: a plan approved before its passkey was retired still runs (the retired file proves it)", (await pp.execute(rt)).status === "done");
+			const rf = join(X.w.dir, "passkeys-retired.json");
+			const late = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f8-late" });
+			edit(late.id, (j) => { j.status = "approved"; j.decision = { ...disk(rt).decision, at: new Date(Date.now() + 3600_000).toISOString() }; j.approved_digest = planDigest(j); });
+			const lr = approvalProofRefusal(disk(late.id), () => ({ live: [], retired: JSON.parse(readFileSync(rf, "utf8")).credentials }));
+			check("F8: an approval dated after its passkey's retirement is refused (pure rule; its purpose is checked first, so the plan's own is used)",
+				!!lr && "why" in lr && /not for this plan's current content|retired at/.test(lr.why), JSON.stringify(lr));
+			{
+				const p = disk(rt); const c = JSON.parse(readFileSync(rf, "utf8")).credentials;
+				const after = approvalProofRefusal({ ...p, status: "approved", decision: { ...p.decision, kind: "approved", at: new Date(Date.parse(c[0].retired_at) + 1000).toISOString() } }, () => ({ live: [], retired: c }));
+				const young = approvalProofRefusal({ ...p, status: "approved", decision: { ...p.decision, kind: "approved" } }, () => ({ live: [{ ...c[0], retired_at: undefined, created: new Date(Date.now() + 3600_000).toISOString() }], retired: [] }));
+				check("F8: the time rule: approved after retirement, or before registration, is refused",
+					!!after && "why" in after && /retired at/.test(after.why) && !!young && "why" in young && /older than the approving passkey's registration/.test(young.why), `${JSON.stringify(after)} ${JSON.stringify(young)}`);
+				// The console's stage-1 origin: only for an approval dated before deploy 2.
+				const nonce = randomBytes(32).toString("base64url"), purpose = `approve:${p.id}:${planDigest(p)}`;
+				const cd = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge: challengeFor(purpose, nonce), origin: CONSOLE_ORIGIN }));
+				const sa = assertWith(X.key, "", cd);
+				const kept = { credential: X.key.credId.toString("base64url"), purpose, nonce, origin: CONSOLE_ORIGIN, authenticatorData: sa.authenticatorData, clientDataJSON: sa.clientDataJSON, signature: sa.signature };
+				const live = [{ ...c[0], retired_at: undefined, created: "2026-01-01T00:00:00.000Z" }];
+				const at = (iso: string) => approvalProofRefusal({ ...p, status: "approved", decision: { kind: "approved", via: "passkey", at: iso, assertion: kept } as any }, () => ({ live, retired: [] }));
+				const before = at(new Date(Date.parse(CONSOLE_ORIGIN_UNTIL) - 60_000).toISOString()), afterD = at(new Date(Date.parse(CONSOLE_ORIGIN_UNTIL) + 60_000).toISOString());
+				check("F8: a console-origin approval verifies only when dated before deploy 2", before === null && !!afterD && "why" in afterD && /broker's approval page/.test(afterD.why), `${JSON.stringify(before)} ${JSON.stringify(afterD)}`);
+				// A retired file that cannot be read: no verdict on a key the store does not hold (503), a verdict on one it holds.
+				const rfBad = approvalProofRefusal({ ...p, status: "approved", decision: { ...p.decision, kind: "approved" } }, () => ({ live: [], retired: [], retiredError: "damaged" }));
+				const rfLive = approvalProofRefusal({ ...p, status: "approved", decision: { ...p.decision, kind: "approved" } }, () => ({ live, retired: [], retiredError: "damaged" }));
+				check("F8: a damaged retired file is no verdict for a passkey the store does not hold (unavailable: 503); a stored passkey still verifies",
+					!!rfBad && "unavailable" in rfBad && /retired passkey file cannot be read/.test(rfBad.unavailable) && rfLive === null, `${JSON.stringify(rfBad)} ${JSON.stringify(rfLive)}`);
+			}
+			// No passkey verifier (or an unreadable store): no verdict: 503, the plan stays approved and untouched.
+			const Y = world(root, "f8-nocreds", { deps: { approvalCredentials: undefined } });
+			const yp = await Y.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f8-y" }); await Y.pp.approve(yp.id, Y.signFor(yp.id));
+			const yr = await status(() => Y.pp.execute(yp.id));
+			const Z = world(root, "f8-unreadable", { deps: { approvalCredentials: () => { throw new Error("store damaged"); } } });
+			const zp = await Z.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "f8-z" }); await Z.pp.approve(zp.id, Z.signFor(zp.id));
+			const zr = await status(() => Z.pp.execute(zp.id));
+			check("F8: passkeys that cannot be read (no verifier, or the store throws) refuse to start with 503 and leave the plan approved",
+				yr === "503" && Y.disk(yp.id).status === "approved" && zr === "503" && Z.disk(zp.id).status === "approved", `${yr} ${zr}`);
 		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }

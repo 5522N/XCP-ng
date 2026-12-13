@@ -82,11 +82,25 @@ export function renderAudit(a) {
 	const head = a.head ? `seq ${a.head.seq} · ${a.head.hash16}` : "no records";
 	const v = a.verify ?? {};
 	// ok null: nothing to verify yet (an empty chain, e.g. before the audit key exists): neutral, never "broken".
-	const verdict = v.ok === true ? el("span", "tag ok", "chain verified") : v.ok === null ? el("span", "tag", String(v.why ?? "nothing recorded yet"))
-		// Final review I2b: "approval": the chain holds but some approvals cannot be proven; otherwise the chain is broken.
-		: v.kind === "approval" ? el("span", "tag bad", `${Number.isInteger(v.failed) ? v.failed : "some"} approval${v.failed === 1 ? "" : "s"} not proven${v.seq !== null && v.seq !== undefined ? `, first at seq ${v.seq}` : ""}`)
-		: el("span", "tag bad", `chain broken${v.seq !== null && v.seq !== undefined ? ` at seq ${v.seq}` : ""}`);
-	box.replaceChildren(el("span", "label", "| audit"), el("span", "label nocase", `head ${head}`), el("span", "label", `${a.count} records`), verdict,
+	// Approval follow-up F1: the approval kinds in fixed words (the same as the console's, src/audit-view.ts); only for them are
+	// the hash links, broker signatures and anchors intact. "approval" is the broker of the final review (no split).
+	const n = (k) => `${k} approval${k === 1 ? "" : "s"}`;
+	const first = v.seq !== null && v.seq !== undefined ? `, first at seq ${v.seq}` : "";
+	const approvalKind = v.kind === "proof-failed" || v.kind === "key-missing" || v.kind === "approval";
+	const tags = [];
+	if (v.ok === false && approvalKind) {
+		const pf = Number.isInteger(v.proof_failed) ? v.proof_failed : v.kind === "proof-failed" ? (Number.isInteger(v.failed) ? v.failed : 1) : 0;
+		const km = Number.isInteger(v.key_missing) ? v.key_missing : v.kind === "key-missing" ? (Number.isInteger(v.failed) ? v.failed : 1) : 0;
+		if (pf) tags.push(el("span", "tag bad", `${n(pf)} NOT proven: looks like a rewrite by someone holding the broker's audit key${v.kind === "proof-failed" ? first : ""}`));
+		if (km) tags.push(el("span", "tag bad", `${n(km)} cannot be checked: signed by a passkey that is no longer registered or retired${v.kind === "key-missing" ? first : ""}`));
+		if (!pf && !km) tags.push(el("span", "tag bad", `${Number.isInteger(v.failed) ? n(v.failed) : "some approvals"} cannot be proven (a passkey no longer registered or retired, or a rewrite by someone holding the broker's audit key)${first}`));
+		tags.push(el("span", "label", "hash links, broker signatures and anchors are intact"));
+	} else tags.push(v.ok === true ? el("span", "tag ok", "chain verified") : v.ok === null ? el("span", "tag", String(v.why ?? "nothing recorded yet"))
+		: el("span", "tag bad", `chain broken${v.seq !== null && v.seq !== undefined ? ` at seq ${v.seq}` : ""}`));
+	// F3: approvals resting on retired passkeys, and a retired passkey file the broker could not read.
+	if (v.ok === true && Number.isInteger(v.retired) && v.retired > 0) tags.push(el("span", "label", `${n(v.retired)} on retired passkeys`));
+	if (v.retired_error) tags.push(el("span", "tag bad", `retired passkey file unreadable: ${String(v.retired_error)}`));
+	box.replaceChildren(el("span", "label", "| audit"), el("span", "label nocase", `head ${head}`), el("span", "label", `${a.count} records`), ...tags,
 		...(v.ok === false ? [el("span", "label", String(v.why ?? ""))] : []), ...(v.at ? [el("span", "label muted", `checked ${fmtTime(v.at)}`)] : []),
 		...(a.note ? [el("span", "label nocase", a.note)] : []));
 }

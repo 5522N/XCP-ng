@@ -13,7 +13,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAudit } from "./audit.ts";
-import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, DENY_PUSH_TITLE, denyPushText, FIRST_USE_REFUSED, firstUseAllowed, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES, THROTTLE_TEXT, WITHDRAW_ON_CONSOLE } from "./ceremony.ts";
+import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, DENY_PUSH_TITLE, denyPushText, FIRST_USE_REFUSED, firstUseAllowed, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES, THROTTLE_LOG_EVERY_MS, THROTTLE_TEXT, WITHDRAW_ON_CONSOLE } from "./ceremony.ts";
 import { createPlans, planDigest } from "./plans.ts";
 import { createWebAuthn, ORIGIN_BROKER, RP_ID } from "./webauthn.ts";
 
@@ -90,6 +90,7 @@ export async function ceremonySelftest(check: Check) {
 		// The broker's own wiring (broker.ts planDeps): the broker's origin unless the caller names one (stage 2: the only one).
 		verifyApproval: (a: any, purpose: string, origin: string = ORIGIN_BROKER) => ({ ...wa.verifyAssertion(a, purpose, origin), origin }),
 		approvalOptions: (purpose: string, origin: string = ORIGIN_BROKER) => wa.assertionOptions(purpose, origin),
+		approvalCredentials: () => ({ live: wa.credentials(), retired: wa.retiredCredentials() }), // F8: as broker.ts planDeps
 		logmd: async (x: string) => { logs.push(x); }, note: () => {}, scrub: (x: string) => x, VerbError, pollMs: 0, quietOff: true,
 		sandboxes: async () => [], site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
 	} as any);
@@ -99,7 +100,11 @@ export async function ceremonySelftest(check: Check) {
 	const auditHead = { seq: 7, hash: "ab".repeat(32) };
 	// The broker's environment as the ceremony reads it at each call (Task 5: PASSKEY_FIRST_USE); the checks change it.
 	let cerEnv: Record<string, string | undefined> = {};
+	// F5, F6: the ceremony's one-shot timers, fired by hand (with the injected clock) instead of by setTimeout.
+	const timers: { fn: () => void; ms: number }[] = [];
+	const fireTimers = async () => { const due = timers.splice(0); for (const x of due) x.fn(); await new Promise((r) => setImmediate(r)); return due; };
 	const cer = createCeremony({
+		setTimer: (fn: () => void, ms: number) => { timers.push({ fn, ms }); },
 		plans: () => (listThrows ? { ...pp, list: () => { throw new Error("planted fault"); } } : pp) as any,
 		wa: () => wa as any,
 		audit: () => ({ status: () => ({ head: auditHead, count: 8, off: null }), verify: () => { verifies++; return verifyResult ?? { ok: true, head: auditHead, counts: {}, anchors: 0 }; } }),
@@ -309,17 +314,22 @@ export async function ceremonySelftest(check: Check) {
 			wd.status === 409 && json(wd.text)?.error === WITHDRAW_ON_CONSOLE && headersOk(wd.headers) && pp.get(a.id).status === "approved" && pushes.length === pushD + 1 && logs.length === logsW, `${wd.status} ${wd.text.slice(0, 160)}`);
 		const wdTok = await pp.deny(a.id, "owner withdrew in the console");
 		check("ceremony I3: the console's token deny (the plan store's deny without pendingOnly) still withdraws it", wdTok.status === "denied" && /withdrawn/.test(String(pp.get(a.id).decision?.reason)));
-		// Three more tokenless denials inside the same minute: none pushed; they are counted into the next push, a minute on.
+		// Three more tokenless denials inside the same minute: none pushed at once. F5: the first of them arms ONE timer for the
+		// minute's end, which pushes their count even though no further denial comes.
 		const denyBurst = await Promise.all([1, 2, 3].map((i) => pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: `burst ${i}` }, key: `t3-burst-${i}` })));
 		for (const b of denyBurst) await POST(`/ceremony/plans/${b.id}/deny`);
 		await new Promise((r) => setImmediate(r));
-		const inMinute = pushes.length - pushD;
+		const inMinute = pushes.length - pushD, armed = timers.length, armedMs = timers[0]?.ms ?? -1;
+		const fired = await fireTimers();
+		check("F5: denials inside a minute push nothing at once; ONE timer (at most a minute, unref'd by default) then pushes their count (3 plans)",
+			inMinute === 1 && armed === 1 && armedMs > 0 && armedMs <= 60_000 && fired.length === 1 && pushes.length === pushD + 2 && pushes[pushD + 1].text === denyPushText(3)
+			&& /^3 plans denied from the approval page\./.test(denyPushText(3)) && /^1 plan denied from the approval page\./.test(denyPushText(1)), JSON.stringify({ inMinute, armed, armedMs, p: pushes.slice(pushD) }));
 		t += 61_000;
 		const last = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "after" }, key: "t3-after" });
 		await POST(`/ceremony/plans/${last.id}/deny`);
 		await new Promise((r) => setImmediate(r));
-		check("ceremony I3: denials inside a minute push nothing more; the next push a minute later counts them (4 plans)",
-			inMinute === 1 && pushes.length === pushD + 2 && pushes[pushD + 1].text === denyPushText(4) && /^4 plans were denied/.test(denyPushText(4)), JSON.stringify(pushes.slice(pushD)));
+		check("F5: a denial a minute after the timer's push is pushed at once with its own count (1 plan); no timer left armed",
+			pushes.length === pushD + 3 && pushes[pushD + 2].text === denyPushText(1) && timers.length === 0, JSON.stringify(pushes.slice(pushD)));
 		const denyAgain = await POST(`/ceremony/plans/${last.id}/deny`);
 		await new Promise((r) => setImmediate(r));
 		t += 61_000;
@@ -354,8 +364,19 @@ export async function ceremonySelftest(check: Check) {
 		check("ceremony T3: a minute later options are issued again", (await POST(`/ceremony/plans/${d.id}/options`)).status === 200);
 		for (let i = 0; i < OPTIONS_PER_MINUTE; i++) await POST(`/ceremony/plans/${d.id}/options`);
 		await POST(`/ceremony/plans/${d.id}/options`); await new Promise((r) => setImmediate(r));
-		check("ceremony fix 1: throttled again a minute later: a second LOG.md line, but no second push within the hour",
-			logs.slice(logs0).filter((l) => l.includes(THROTTLE_TEXT)).length === 2 && pushes.slice(pushes0).filter((p) => p.text.includes(THROTTLE_TEXT)).length === 1);
+		const thrLines = () => logs.slice(logs0).filter((l) => l.includes(THROTTLE_TEXT));
+		check("F6: throttled again a minute later: NO second LOG.md line yet (at most one per 10 minutes), and no second push within the hour",
+			thrLines().length === 1 && pushes.slice(pushes0).filter((p) => p.text.includes(THROTTLE_TEXT)).length === 1 && timers.length === 1 && timers[0].ms === THROTTLE_LOG_EVERY_MS, `${thrLines().length} ${timers.length}`);
+		t += THROTTLE_LOG_EVERY_MS; await fireTimers();
+		check("F6: the 10-minute line states the count of refusals since the first line (1 more that minute, then 2: 3) and re-arms",
+			thrLines().length === 2 && /still going: 3 more requests refused with 429 in the last 10 minutes\.$/.test(thrLines()[1]) && timers.length === 1, thrLines()[1]);
+		t += THROTTLE_LOG_EVERY_MS; await fireTimers();
+		check("F6: a 10-minute timer with no refusal since writes nothing and ends the flood (no timer left)", thrLines().length === 2 && timers.length === 0, String(thrLines().length));
+		t += 61_000;
+		for (let i = 0; i < OPTIONS_PER_MINUTE + 1; i++) await POST(`/ceremony/plans/${d.id}/options`);
+		await new Promise((r) => setImmediate(r));
+		check("F6: a refusal after the flood ended writes a first line again at once", thrLines().length === 3 && /until it stops\.$/.test(thrLines()[2]) && timers.length === 1, thrLines()[2] ?? "");
+		await fireTimers(); // nothing since: ends this flood too
 		t += 61_000;
 		const lim = (() => { let x = 0; const l = createLimiter(2, 1000, () => x); const r: boolean[] = [];
 			const ask = (k: string) => { const ok = l.can(k); if (ok) l.charge(k); r.push(ok); };
@@ -379,6 +400,12 @@ export async function ceremonySelftest(check: Check) {
 		verifyResult = { ok: false, kind: "approval", seq: 3, why: "the approving passkey is not registered", approval_failures: { count: 2, first: [{ seq: 3, why: "x" }, { seq: 5, why: "y" }] } };
 		t += AUDIT_VERIFY_EVERY_MS + 1;
 		const fk = json((await GET("/ceremony/plans")).text)?.audit;
+		// F1/F3: the new kinds, per-kind counts, the retired count and a retired-file error pass through the footer.
+		verifyResult = { ok: false, kind: "proof-failed", seq: 5, why: "moved", counts: { retired: 1 }, retired_error: "the retired passkey file is damaged", approval_failures: { count: 3, key_missing: 2, proof_failed: 1, first: [] } };
+		t += AUDIT_VERIFY_EVERY_MS + 1;
+		const fp = json((await GET("/ceremony/plans")).text)?.audit;
+		check("F1/F3: the footer passes proof-failed with both counts, the retired count and the retired-file error",
+			fp?.verify?.kind === "proof-failed" && fp.verify.failed === 3 && fp.verify.proof_failed === 1 && fp.verify.key_missing === 2 && fp.verify.retired === 1 && fp.verify.retired_error === "the retired passkey file is damaged", JSON.stringify(fp?.verify));
 		verifyResult = null;
 		check("ceremony I2b: the footer says the failure's kind and how many approvals cannot be proven",
 			fk?.verify?.ok === false && fk.verify.kind === "approval" && fk.verify.failed === 2 && fk.verify.seq === 3 && /not registered/.test(fk.verify.why), JSON.stringify(fk?.verify));

@@ -582,7 +582,7 @@ check("audit: head (seq and 16 hex), record count, appending, and where to appro
 	await ev(`document.querySelector("#audit")?.textContent.slice(0, 240) ?? "no #audit"`));
 check("audit: the broker's check verifies, with every count, and refused, unproven and gap above zero called out plainly",
 	/verifies/.test(await ev(`document.querySelector("#au-verify .au-verdict")?.textContent ?? ""`)) && /Look at: 1 refused at run time, 1 unproven, 1 gap\./.test(await ev(`document.querySelector("#au-verify")?.textContent ?? ""`))
-	&& (await ev(`[...document.querySelectorAll("#au-verify .au-count")].map((c) => c.dataset.k + "=" + c.querySelector(".num").textContent).join()`)) === "records=42,passkey=19,policy=15,none=4,refused=1,unproven=1,genesis=1,gap=1,late=1"
+	&& (await ev(`[...document.querySelectorAll("#au-verify .au-count")].map((c) => c.dataset.k + "=" + c.querySelector(".num").textContent).join()`)) === "records=42,passkey=19,policy=15,none=4,refused=1,unproven=1,genesis=1,gap=1,late=1,retired=0" // F3: retired (approvals on retired passkeys)
 	&& (await ev(`[...document.querySelectorAll("#au-verify .au-count.au-flag")].map((c) => c.dataset.k).join()`)) === "refused,unproven,gap", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
 check("audit: one row per record, newest first, with outcome and how it was approved (passkey, refused, policy with its rule, unproven, none, gap, genesis)",
 	(await ev(`[...document.querySelectorAll("#audit tr.au-row")].map((r) => r.dataset.seq).join()`)) === "41,40,39,38,37,36,35,0"
@@ -604,16 +604,31 @@ await ev(`(window.__mock.auditVariant.v = "fail", document.querySelector('.tabs 
 await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
 check("audit: a chain that does not verify shows the failing seq and why in an error callout",
 	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "does not verifyseq 38: the owner's passkey signature does not verify for this plan's digest", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
-// Final review I2b: the two failure kinds are said apart (the verdict word, the count and seqs, and whether the chain holds).
+// Final review I2b, F1: the failure kinds are said apart (the verdict word, the count and seqs, and whether the chain holds).
 await ev(`(window.__mock.auditVariant.v = "approval", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
-check("audit (I2b): approvals that cannot be proven are said as such, with their count and seqs, and that the chain itself holds",
-	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "approvals not proven2 approvals cannot be proven (seq 38, 41); the first: the approving passkey is not registered and not in the retired file. The chain itself (hashes, signatures, anchors) holds."
+check("audit (I2b, F1): an older broker's approval kind says both readings, with count and seqs, and that hash links, broker signatures and anchors are intact",
+	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "approvals not proven2 approvals cannot be proven (a passkey no longer registered or retired, or a rewrite by someone holding the broker's audit key) (seq 38, 41); the first: the approving passkey is not registered and not in the retired file. Hash links, broker signatures and anchors are intact."
 	&& (await ev(`document.querySelector("#au-verify")?.dataset.kind ?? ""`)) === "approval", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
 await ev(`(window.__mock.auditVariant.v = "integrity", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
 check("audit (I2b): a broken chain says so at its seq, and names the approval failure before it",
-	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "chain brokenseq 40: prev is not the previous record's hash. Also 1 approval not proven before it (seq 38).", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
+	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "chain brokenseq 40: prev is not the previous record's hash. Also before it: 1 approval cannot be proven (a passkey no longer registered or retired, or a rewrite by someone holding the broker's audit key) (seq 38).", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
+// Approval follow-up F1: proof-failed and key-missing in their own words; F3: approvals on retired passkeys and a damaged retired file.
+await ev(`(window.__mock.auditVariant.v = "proof-failed", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
+check("audit (F1): proof-failed says NOT proven (a rewrite by the audit key's holder) apart from the one that cannot be checked; links intact",
+	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "approvals NOT proven1 approval NOT proven: looks like a rewrite by someone holding the broker's audit key; 1 approval cannot be checked: signed by a passkey that is no longer registered or retired (seq 38, 41); the first: the approval's purpose is not approve:<plan>:<digest> of this record (a swapped or moved approval). Hash links, broker signatures and anchors are intact."
+	&& (await ev(`document.querySelector("#au-verify")?.dataset.kind ?? ""`)) === "proof-failed", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
+await ev(`(window.__mock.auditVariant.v = "key-missing", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
+check("audit (F1): key-missing alone says the approvals cannot be checked, never NOT proven",
+	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "approvals cannot be checked1 approval cannot be checked: signed by a passkey that is no longer registered or retired (seq 38); the first: the approving passkey is not registered and not in the retired file. Hash links, broker signatures and anchors are intact.", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
+await ev(`(window.__mock.auditVariant.v = "retired", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
+check("audit (F3): the retired count is shown and a damaged retired file is named",
+	(await ev(`document.querySelector('#au-verify .au-count[data-k="retired"] .num')?.textContent ?? ""`)) === "2"
+	&& (await ev(`document.querySelector("#au-retired-error")?.textContent ?? ""`)) === "The retired passkey file could not be read: the retired passkey file (passkeys-retired.json) is unreadable or damaged", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
 await ev(`(window.__mock.auditVariant.v = "nokey", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
 check("audit: no audit key: the state says so with the broker's note, no records", (await ev(`document.querySelector("#au-state")?.textContent`)) === "NO AUDIT KEY" && /audit-key\.sh create/.test(await ev(`document.querySelector("#audit .au-note")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#audit tr.au-row").length`)) === 0);

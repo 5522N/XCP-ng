@@ -513,6 +513,9 @@ try {
 		wa.register({ id: credId.toString("base64url"), publicKey: spki.toString("base64url"), publicKeyAlgorithm: -7, label: "cli-test",
 			clientDataJSON: Buffer.from(JSON.stringify({ type: "webauthn.create", challenge: ro.publicKey.challenge, origin: ORIGIN })).toString("base64url"),
 			authenticatorData: ad(0x45, true).toString("base64url") }, ORIGIN);
+		// Approval follow-up F2: the store stamps `created` with the real clock; the fixture's approval is dated 2026-12-13 09:59,
+		// and a key proves only approvals made after its registration: the test passkey is dated before that.
+		{ const pf = join(state, "passkeys.json"); const st = JSON.parse(readFileSync(pf, "utf8")); for (const c of st.credentials) c.created = "2026-01-01T00:00:00.000Z"; writeFileSync(pf, JSON.stringify(st)); }
 		const approve = (purpose: string) => {
 			const ch = wa.assertionOptions(purpose, ORIGIN).publicKey.challenge;
 			const a = ad(0x05, false), c = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge: ch, origin: ORIGIN }));
@@ -572,10 +575,11 @@ try {
 		const e7 = await verifyAuditFiles({ ...paths, passkeys: join(home, "bad-passkeys.json") });
 		check("audit verify: a damaged passkey store is named as the cause", e7.code === 1 && /passkey store is unreadable or damaged/.test(e7.lines[0]), JSON.stringify(e7));
 		const e8 = await verifyAuditFiles({ ...paths, passkeys: join(home, "no-passkeys.json") });
-		// Final review I2b: that is an APPROVAL failure (the chain itself holds): said as such, the record named on its own line.
-		check("audit verify: with no passkey store, the owner's passkey approval cannot be verified: an approval failure at its seq, the chain itself holds",
-			e8.code === 1 && /^audit chain does NOT verify: 1 approval cannot be proven \(seq 1\); the chain itself \(hashes, signatures, 1 LOG\.md anchor\) holds$/.test(e8.lines[0])
-			&& /^  seq 1: the approving passkey is not registered/.test(e8.lines[1] ?? ""), JSON.stringify(e8));
+		// Final review I2b, approval follow-up F1: that is a KEY-MISSING approval failure (hash links, broker signatures and anchors
+		// intact): it cannot be checked, never "NOT proven"; the record named on its own line with its kind.
+		check("audit verify: with no passkey store, the owner's passkey approval cannot be checked: key-missing at its seq, links intact",
+			e8.code === 1 && /^audit chain does NOT verify: 1 approval cannot be checked: signed by a passkey that is no longer registered or retired \(seq 1\); hash links, broker signatures and anchors are intact \(1 LOG\.md anchor checked\)$/.test(e8.lines[0])
+			&& /^  seq 1 \(key-missing\): the approving passkey is not registered/.test(e8.lines[1] ?? "") && !/NOT proven/.test(e8.lines.join(" ")), JSON.stringify(e8));
 		// Final review I2a: the passkey retired from (a copy of) the store: with the retired file next to it the chain is OK again
 		// (and says a retired passkey was checked); a damaged retired file is named as the cause.
 		writeFileSync(join(home, "copy.json"), readFileSync(join(state, "passkeys.json")));
@@ -585,7 +589,8 @@ try {
 		check("audit verify (I2a): a passkey retired from the store still proves its approval through the retired file (OK, noted)",
 			r1.code === 0 && /^audit chain OK: head seq 2/.test(r1.lines[0]) && r1.lines.includes("note: 1 retired passkey (removed from the store) checked too"), JSON.stringify(r1));
 		const r2 = await verifyAuditFiles({ ...paths, passkeys: join(home, "copy.json") });
-		check("audit verify (I2a): the same store without the retired file: the approval cannot be proven", r2.code === 1 && /1 approval cannot be proven/.test(r2.lines[0]), JSON.stringify(r2));
+		check("audit verify (I2a, F1): the same store without the retired file: the approval cannot be checked (key-missing)", r2.code === 1 && /1 approval cannot be checked/.test(r2.lines[0]), JSON.stringify(r2));
+		check("audit verify (F3): the OK line notes how many approvals rest on retired passkeys", r1.lines.includes("note: 1 approval rests on retired passkeys (each made before its passkey was retired)"), JSON.stringify(r1));
 		writeFileSync(join(home, "copy-retired.json"), "{damaged");
 		const r3 = await verifyAuditFiles({ ...paths, passkeys: join(home, "copy.json"), retired: join(home, "copy-retired.json") });
 		check("audit verify (I2a): a damaged retired file is named as the cause", r3.code === 1 && /retired passkey file is unreadable or damaged/.test(r3.lines[0]), JSON.stringify(r3));
