@@ -7,7 +7,7 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	appendBiosLedger, BIOS_CATALOGUE_FILE, biosMetricsFrom, BIOS_RULE_FIXTURES_FILE, biosBudgetMs, biosCycleTag, biosExperiments, biosHistory, biosLatestStartText, biosRuleWords, biosSummary, buildBiosReport,
+	appendBiosLedger, BIOS_CATALOGUE_FILE, BIOS_REPORT_SAMPLING, biosMetricsFrom, BIOS_RULE_FIXTURES_FILE, biosBudgetMs, biosCycleTag, biosExperiments, biosHistory, biosLatestStartText, biosRuleWords, biosSummary, buildBiosReport,
 	checkBiosCatalogue, cycleBudgetMs, evalBackout, HAND_RUNS, latestStart, loadBiosCatalogue, lockKindFromLog, parseBiosEnd, parseBiosLine, readBiosJobState, readCycleDurations, readingsFromLog,
 	type BackoutRule, type BiosMetrics,
 } from "./bios.ts";
@@ -236,7 +236,8 @@ async function biosLedgerSelftest(check: Check): Promise<void> {
 			HAND_RUNS.length === 2 && HAND_RUNS.every((r) => r.by === "hand" && r.cycle_s.length === 0 && r.report === null)
 			&& HAND_RUNS[0].to === "OptimalCooling" && HAND_RUNS[0].from === "IncreasedCooling" && HAND_RUNS[0].outcome === "backed_out" && HAND_RUNS[0].watched_s === 120
 			&& J(HAND_RUNS[0].readings.map((x) => [x[1], x[2]])) === J([[67, 64], [70, 67]]) && J(HAND_RUNS[0].fans_pct) === J([11, 8, 6]) && HAND_RUNS[0].inlet === null
-			&& HAND_RUNS[1].to === "IncreasedCooling" && HAND_RUNS[1].outcome === "ok" && HAND_RUNS[1].readings.length === 0, J(HAND_RUNS));
+			&& HAND_RUNS[1].to === "IncreasedCooling" && HAND_RUNS[1].outcome === "ok" && HAND_RUNS[1].readings.length === 0
+			&& HAND_RUNS[1].restore === true && /restored by hand/.test(String(HAND_RUNS[1].note)) && HAND_RUNS[0].restore !== true && /Times inferred/.test(String(HAND_RUNS[0].note)), J(HAND_RUNS));
 		const sd2 = join(sd, "state2");
 		mkdirSync(sd2);
 		check("bios ledger: with no ledger file the experiments are the seed alone, oldest first", J(biosExperiments(sd2).map((r) => r.plan)) === J(HAND_RUNS.map((r) => r.plan)));
@@ -288,8 +289,18 @@ async function biosLedgerSelftest(check: Check): Promise<void> {
 		rep.band7.days === 7 && near(rep.band7.ctrl.mean, 59) && rep.band7.ctrl.peak === 59 && near(rep.band7.slot.mean, 49) && near(rep.band7.fans["hw.fan.1"], 19), J(rep.band7));
 	check("bios report: fan change -8 points on average, inlet unchanged, verdict 'quieter and within limits'",
 		near(rep.fan_delta, -8) && near(rep.inlet_delta, 0) && rep.verdict === "quieter and within limits" && near(rep.watch.fans["hw.fan.1"], 12), J({ d: rep.fan_delta, i: rep.inlet_delta, v: rep.verdict }));
-	check("bios report: the verdict for a backed-out run that was quieter is 'quieter but hotter: backed out'",
-		buildBiosReport({ started: new Date(T0 * 1000).toISOString(), outcome: "backed_out", readings }, metrics).verdict === "quieter but hotter: backed out");
+	// Fix round 1: "hotter" only for a thermal back-out (ctrl, slot); every other reason gets fixed words, one class each.
+	const vd = (reason: string | undefined, rs: any[] = readings) => buildBiosReport({ started: new Date(T0 * 1000).toISOString(), outcome: "backed_out", reason, readings: rs }, metrics).verdict;
+	const verdicts = { ctrl: vd("ctrl"), slot: vd("slot"), ctrlNoReadings: vd("ctrl", []), blind: vd("blind", []), stop: vd("stop"), lock: vd("lock"), guests: vd("guests"), a1: vd("a1"),
+		notActive: vd("not-active", []), checks: vd("checks", []), late: vd("late"), none: vd(undefined), odd: vd("Bad Reason!") };
+	check("bios report: back-out verdicts by reason: ctrl/slot 'quieter but hotter (<r>): backed out'; no readings 'backed out (ctrl): no readings'; blind 'backed out (blind): no readings'; stop, lock, guests, a1, not-active, checks, late 'backed out (<r>): no thermal verdict'; none or malformed 'reason not recorded'",
+		J(verdicts) === J({ ctrl: "quieter but hotter (ctrl): backed out", slot: "quieter but hotter (slot): backed out", ctrlNoReadings: "backed out (ctrl): no readings", blind: "backed out (blind): no readings",
+			stop: "backed out (stop): no thermal verdict", lock: "backed out (lock): no thermal verdict", guests: "backed out (guests): no thermal verdict", a1: "backed out (a1): no thermal verdict",
+			notActive: "backed out (not-active): no thermal verdict", checks: "backed out (checks): no thermal verdict", late: "backed out (late): no thermal verdict",
+			none: "backed out (reason not recorded): no thermal verdict", odd: "backed out (reason not recorded): no thermal verdict" }), J(verdicts));
+	check("bios report: a thermal back-out that was not quieter is 'hotter and no quieter (ctrl): backed out'",
+		buildBiosReport({ started: new Date(T0 * 1000).toISOString(), outcome: "backed_out", reason: "ctrl", readings }, { query: (n, f, t) => (/^hw\.fan/.test(n) ? [[f, 20]] : metrics.query(n, f, t)), names: metrics.names }).verdict === "hotter and no quieter (ctrl): backed out");
+	check("bios report: the report states the sampling difference in one fixed sentence", rep.sampling === BIOS_REPORT_SAMPLING && /30 s/.test(rep.sampling) && /not like for like/.test(rep.sampling));
 	const empty: BiosMetrics = { query: () => [], names: () => [] };
 	const rn = buildBiosReport({ started: new Date(T0 * 1000).toISOString(), outcome: "ok", readings }, empty);
 	check("bios report: with no metrics every figure from the store is null (never 0) and the verdict says the fan change was not measured",
@@ -322,6 +333,10 @@ async function biosLedgerSelftest(check: Check): Promise<void> {
 	const h = biosHistory(HAND_RUNS, "OptimalCooling", { fans: 3, inlet: 22 });
 	check("bios history: the last run of the same value, in the brief's words",
 		h?.line === "Last time (2026-12-10, by hand): backed out after 2 min at 70 C, 3 fans, inlet not recorded. Now: 3 fans, inlet 22 C.", String(h?.line));
+	check("bios history: the return to IncreasedCooling reads as a restore by hand, never as a watched, kept experiment",
+		biosHistory(HAND_RUNS, "IncreasedCooling", { fans: 3, inlet: 22 })?.line.startsWith("Last time (2026-12-10, by hand): restored by hand (not an experiment: nothing was watched)") === true && !/kept/.test(String(biosHistory(HAND_RUNS, "IncreasedCooling", { fans: 3, inlet: 22 })?.line)),
+		String(biosHistory(HAND_RUNS, "IncreasedCooling", { fans: 3, inlet: 22 })?.line));
+	check("bios history: a non-thermal back-out names its reason", biosHistory([{ ...HAND_RUNS[0], plan: "p-x", reason: "stop", started: "2026-12-11T10:00:00Z" } as any], "OptimalCooling", { fans: null, inlet: null })?.line.includes("backed out (stop) after 2 min") === true);
 	check("bios history: unknown figures now are said as such; no run of that value gives no line",
 		biosHistory(HAND_RUNS, "OptimalCooling", { fans: null, inlet: null })?.line.endsWith("Now: fans not read, inlet not read.") === true && biosHistory(HAND_RUNS, "MaxCooling", { fans: 3, inlet: 22 }) === null);
 	const words = biosRuleWords(rule);
@@ -329,8 +344,9 @@ async function biosLedgerSelftest(check: Check): Promise<void> {
 	const lst = biosLatestStartText(new Date(2026, 11, 14, 10, 0), 20 * MIN, 30);
 	check("bios card: the latest start today: 21:30 minus (2 x budget + watch), as 'before HH:MM'", lst === "before 20:20" && biosLatestStartText(new Date(2026, 11, 14, 22, 0), 20 * MIN, 30) === "not today (quiet hours or too late): it would be held to 09:00", lst);
 	const card = biosSummary({ setting: "ThermalConfig", from: "IncreasedCooling", to: "OptimalCooling", rule, budgetMs: 20 * MIN, now: new Date(2026, 11, 14, 10, 0), history: h?.line ?? null, guests: ["lab-1", "xo"] });
-	check("bios card: current and new value, the rule, the second reboot without asking at any hour, the latest start and the last-time line, one line",
+	check("bios card: current and new value, the rule, the second reboot without asking at any hour, the latest-start RULE (no fixed time: the card lives 24 h), the last-time line, one line, no unconditional 'starts at once'",
 		card.includes("IncreasedCooling") && card.includes("OptimalCooling") && card.includes(words) && card.includes("second host reboot WITHOUT asking") && card.includes("at any hour")
-		&& card.includes("before 20:20") && card.includes(h!.line) && !/[\n\r]/.test(card), card);
+		&& card.includes("It starts only if the worst case (two host cycles and the watch) can end before 21:30; otherwise, and in quiet hours, it is held to 09:00") && !card.includes("before 20:20")
+		&& !card.includes("Approval starts it at once") && card.includes(h!.line) && !/[\n\r]/.test(card), card);
 	check("bios card: with no earlier run the card says so", biosSummary({ setting: "ThermalConfig", from: "IncreasedCooling", to: "MaxCooling", rule, budgetMs: 20 * MIN, now: new Date(2026, 11, 14, 10, 0), history: null, guests: [] }).includes("Last time: no earlier run of MaxCooling."));
 }

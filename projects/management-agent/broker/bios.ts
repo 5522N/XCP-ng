@@ -16,7 +16,7 @@
 import { appendFileSync, chmodSync, closeSync, constants as FS, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { inQuietHours, nextQuietEnd, QUIET_FROM } from "./quiet-hours.ts";
+import { inQuietHours, nextQuietEnd, QUIET_FROM, QUIET_TO } from "./quiet-hours.ts";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const BIOS_CATALOGUE_FILE = join(HERE, "../../xcpng-migration/bios-catalogue.json");
@@ -312,6 +312,8 @@ export type BiosRun = {
 	readings: LedgerReading[]; cycle_s: number[]; report: BiosReport | null;
 	/** "hand": a seed run from LOG.md (HAND_RUNS), never a plan. */
 	by?: "hand";
+	/** True for a run that only put the previous value back (a restore, not an experiment: nothing was watched). */
+	restore?: boolean;
 	/** How long the value was watched (s): first to last reading; for a hand run from LOG.md's times. */
 	watched_s?: number | null;
 	/** Only what was recorded: fan percentages read by hand, and the inlet (null = not recorded). */
@@ -327,10 +329,10 @@ export const HAND_RUNS: readonly BiosRun[] = Object.freeze([
 		outcome: "backed_out", reason: "ctrl", quiet_hours_backout: false,
 		readings: [[Date.UTC(2026, 11, 10, 12, 29) / 1000, 67, 64], [Date.UTC(2026, 11, 10, 12, 31) / 1000, 70, 67]] as LedgerReading[],
 		cycle_s: [], report: null, watched_s: 120, fans_pct: [11, 8, 6], inlet: null,
-		note: "by hand (two Redfish PATCHes and two clean reboots): controller 67 -> 69 -> 70 C and slot sensor 64 -> 67 C in the two minutes after the host came back, fans 11/8/6 %; backed out by hand at 12:31" },
+		note: "by hand (two Redfish PATCHes and two clean reboots): controller 67 -> 69 -> 70 C and slot sensor 64 -> 67 C in the two minutes after the host came back, fans 11/8/6 %; backed out by hand at 12:31. Times inferred: LOG.md gives the readings as 'between 12:29 and 12:31', so the first is put at 12:29 and the last at 12:31" },
 	{ plan: "hand-2026-12-10-increased", by: "hand", setting: "ThermalConfig", from: "OptimalCooling", to: "IncreasedCooling", started: "2026-12-10T12:31:00Z", ended: "2026-12-10T12:45:00Z",
-		outcome: "ok", quiet_hours_backout: false, readings: [], cycle_s: [], report: null, watched_s: null, fans_pct: null, inlet: null,
-		note: "by hand: IncreasedCooling set back after the Optimal trial, active again at 12:45 after a clean reboot" },
+		outcome: "ok", restore: true, quiet_hours_backout: false, readings: [], cycle_s: [], report: null, watched_s: null, fans_pct: null, inlet: null,
+		note: "restored by hand: IncreasedCooling set back after the Optimal trial, active again at 12:45 after a clean reboot; not an experiment, nothing was watched" },
 ] as BiosRun[]);
 const ledgerFile = (stateDir: string) => join(biosDir(stateDir), BIOS_LEDGER_FILE);
 /** Append one run (one JSON line) to STATE_DIR/bios/experiments.jsonl; the folder is made 700 and the file 600 when new.
@@ -388,6 +390,8 @@ export type BiosReport = {
 	watch: BiosWindow & { rise_ctrl: number | null; rise_slot: number | null };
 	before: BiosWindow; band7: BiosWindow & { days: number };
 	fan_delta: number | null; inlet_delta: number | null; verdict: string;
+	/** BIOS_REPORT_SAMPLING (fixed): the watch and the before/7-day figures are not sampled alike. */
+	sampling: string;
 };
 const r2 = (x: number) => Math.round(x * 100) / 100;
 const statOf = (xs: number[]): BiosStat => (xs.length ? { peak: Math.max(...xs), mean: r2(xs.reduce((a, b) => a + b, 0) / xs.length) } : { peak: null, mean: null });
@@ -402,11 +406,23 @@ function riseOf(pts: [number, number][]): number | null {
 	const mins = (last[0] - t0) / 60;
 	return mins > 0 ? r2((last[1] - pts[0][1]) / mins) : null;
 }
-/** The fixed-word verdict, built in code (never by a model). */
-function verdictOf(outcome: string, hasReadings: boolean, fanDelta: number | null): string {
+/** The report's fixed sampling sentence: peaks of the two kinds of window are not like for like. */
+export const BIOS_REPORT_SAMPLING = "Watch figures come from the job's own readings every 30 s; the before and 7-day figures come from the stored series, sampled more sparsely (the controller about every 5 min), so their peaks are not like for like.";
+/** The fixed-word verdict, built in code (never by a model). A back-out says "hotter" only when the thermal rule tripped
+ *  (reason ctrl or slot); every other back-out reason gets fixed words without a thermal judgement (a Stop, a lock that did
+ *  not change, guests going down, an overheat episode, a value not active, failed checks, a late resume), and blind says so. */
+function verdictOf(outcome: string, reason: string | undefined, hasReadings: boolean, fanDelta: number | null): string {
+	if (outcome === "backed_out") {
+		const r = typeof reason === "string" && /^[a-z0-9-]{1,20}$/.test(reason) ? reason : null;
+		if (r === "ctrl" || r === "slot") {
+			if (!hasReadings) return `backed out (${r}): no readings`;
+			return fanDelta === null ? `hotter (${r}): backed out; fan change not measured` : fanDelta <= -1 ? `quieter but hotter (${r}): backed out` : `hotter and no quieter (${r}): backed out`;
+		}
+		if (r === "blind") return "backed out (blind): no readings";
+		return r ? `backed out (${r}): no thermal verdict` : "backed out (reason not recorded): no thermal verdict";
+	}
 	if (!hasReadings) return "no watch readings: no verdict";
 	if (outcome === "failed") return "failed: no verdict";
-	if (outcome === "backed_out") return fanDelta === null ? "backed out; fan change not measured" : fanDelta <= -1 ? "quieter but hotter: backed out" : "hotter and no quieter: backed out";
 	if (fanDelta === null) return "within limits; fan change not measured";
 	return fanDelta <= -1 ? "quieter and within limits" : fanDelta >= 1 ? "louder and within limits" : "no fan change";
 }
@@ -415,7 +431,7 @@ function verdictOf(outcome: string, hasReadings: boolean, fanDelta: number | nul
  *  cycle); the 7-day band is the same clock window on each of the 7 days before. Fans (hw.fan.*) and the inlet (hw.inlet,
  *  to tell room heat from the setting) come from the metrics store for all three. A figure with no data is null, never 0.
  *  fan_delta: the mean over fans of (watch mean - before mean), in percentage points; inlet_delta likewise. */
-export function buildBiosReport(run: { started: string; outcome: string; readings: LedgerReading[] | Reading[] }, m: BiosMetrics): BiosReport {
+export function buildBiosReport(run: { started: string; outcome: string; reason?: string; readings: LedgerReading[] | Reading[] }, m: BiosMetrics): BiosReport {
 	const rd = (Array.isArray(run.readings) ? run.readings : []).map((x: any) => (Array.isArray(x) ? { at: x[0], ctrl: x[1], slot: x[2] } : x) as Reading)
 		.filter((x) => x && typeof x.at === "number" && Number.isFinite(x.at)).sort((a, b) => a.at - b.at);
 	const startMs = Date.parse(run.started);
@@ -443,7 +459,7 @@ export function buildBiosReport(run: { started: string; outcome: string; reading
 	const deltas = fanNames.map((n) => (typeof watch.fans[n] === "number" && typeof before.fans[n] === "number" ? (watch.fans[n] as number) - (before.fans[n] as number) : null)).filter((x): x is number => x !== null);
 	const fan_delta = deltas.length && rd.length ? r2(deltas.reduce((a, b) => a + b, 0) / deltas.length) : null;
 	const inlet_delta = typeof watch.inlet === "number" && typeof before.inlet === "number" ? r2(watch.inlet - before.inlet) : null;
-	return { watch, before, band7, fan_delta, inlet_delta, verdict: verdictOf(run.outcome, rd.length > 0, fan_delta) };
+	return { watch, before, band7, fan_delta, inlet_delta, verdict: verdictOf(run.outcome, run.reason, rd.length > 0, fan_delta), sampling: BIOS_REPORT_SAMPLING };
 }
 
 // ---- the history line and the card ----
@@ -459,7 +475,9 @@ export function biosHistory(runs: readonly BiosRun[], value: string, now: { fans
 	const ctrlPeak = (() => { const xs = (r.readings ?? []).map((x) => x[1]).filter((v): v is number => validTemp(v)); const p = r.report?.watch?.ctrl?.peak; return typeof p === "number" ? p : xs.length ? Math.max(...xs) : null; })();
 	const mins = typeof r.watched_s === "number" && Number.isFinite(r.watched_s) ? Math.round(r.watched_s / 60) : null;
 	const at = ctrlPeak === null ? "peak not recorded" : `at ${ctrlPeak} C`;
-	const what = r.outcome === "backed_out" ? `backed out${mins === null ? "" : ` after ${mins} min`} ${at}`
+	const what = r.restore ? `restored ${r.by === "hand" ? "by hand" : "by a plan"} (not an experiment: nothing was watched)`
+		// A thermal back-out (ctrl, slot) reads as the brief words it; any other reason is named (it says nothing about heat).
+		: r.outcome === "backed_out" ? `backed out${r.reason && r.reason !== "ctrl" && r.reason !== "slot" ? ` (${String(r.reason).slice(0, 20)})` : ""}${mins === null ? "" : ` after ${mins} min`} ${at}`
 		: r.outcome === "ok" ? `kept${mins === null ? "" : ` after a ${mins} min watch`}${ctrlPeak === null ? "" : `, peak ${ctrlPeak} C`}`
 		: `failed${r.reason ? ` (${String(r.reason).slice(0, 60)})` : ""}`;
 	const fansThen = Array.isArray(r.fans_pct) && r.fans_pct.length ? r.fans_pct.length : r.report ? Object.values(r.report.watch.fans).filter((v) => typeof v === "number").length || null : null;
@@ -488,5 +506,5 @@ export function biosSummary(x: { setting: string; from: string; to: string; rule
 	const flat = (s: unknown, n: number) => String(s ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, n);
 	const cycle = Math.round(x.budgetMs / 60_000);
 	const guests = (Array.isArray(x.guests) ? x.guests : []).map((g) => flat(g, 60)).filter(Boolean).join(", ") || "none";
-	return `BIOS COOLING EXPERIMENT: ${flat(x.setting, 40)} ${flat(x.from, 40)} -> ${flat(x.to, 40)}. The new value is set, the host reboots cleanly (every running guest down and back, about ${cycle} min), the value is proven active, then the controller is watched: ${biosRuleWords(x.rule)}. If the rule trips, the job sets ${flat(x.from, 40)} back and runs a second host reboot WITHOUT asking, at any hour (quiet hours included: the owner's ruling). Latest start today: ${biosLatestStartText(x.now, x.budgetMs, x.rule.watch_min)} (the worst case must end before ${QUIET_FROM}; approved later it is held to 09:00). ${x.history ? flat(x.history, 300) : `Last time: no earlier run of ${flat(x.to, 40)}.`} Approval starts it at once. Guests that go down: ${guests}`;
+	return `BIOS COOLING EXPERIMENT: ${flat(x.setting, 40)} ${flat(x.from, 40)} -> ${flat(x.to, 40)}. The new value is set, the host reboots cleanly (every running guest down and back, about ${cycle} min), the value is proven active, then the controller is watched: ${biosRuleWords(x.rule)}. If the rule trips, the job sets ${flat(x.from, 40)} back and runs a second host reboot WITHOUT asking, at any hour (quiet hours included: the owner's ruling). It starts only if the worst case (two host cycles and the watch) can end before ${QUIET_FROM}; otherwise, and in quiet hours, it is held to ${QUIET_TO} (the console shows today's latest start). ${x.history ? flat(x.history, 300) : `Last time: no earlier run of ${flat(x.to, 40)}.`} Guests that go down: ${guests}`;
 }

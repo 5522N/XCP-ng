@@ -1874,7 +1874,9 @@ export function createPlans(d: Deps) {
 			const end = parseBiosEnd(p.job && existsSync(p.job.log) ? lastLogLine(p.job.log) : "", String(r.setting), String(r.value));
 			const outcome: BiosRun["outcome"] = p.status === "done" ? "ok" : end?.kind === "backed_out" ? "backed_out" : "failed";
 			const reason = p.status === "done" ? undefined : end?.kind === "backed_out" ? end.reason : end?.kind === "failed" ? end.step
-				: p.status === "interrupted" ? "interrupted" : "no final line of this plan";
+				: p.status === "interrupted" ? "interrupted"
+				// BIOS_OK of this plan's value but a non-zero exit: the code is the reason (the line alone is not success).
+				: end?.kind === "ok" ? `BIOS_OK with exit ${p.job?.exit ?? "unknown"}` : "no final line of this plan";
 			const detail = end?.kind === "failed" ? scrubCut(end.reason, 300, "head", d.scrub) : undefined;
 			const started = p.bios?.started ?? p.job?.started ?? p.created;
 			const run: BiosRun & { detail?: string } = {
@@ -1889,7 +1891,7 @@ export function createPlans(d: Deps) {
 			};
 			let m: BiosMetrics | null = null;
 			try { m = d.bios?.metrics?.() ?? null; } catch { m = null; }
-			if (m) run.report = buildBiosReport({ started, outcome, readings: run.readings }, m);
+			if (m) run.report = buildBiosReport({ started, outcome, reason, readings: run.readings }, m);
 			appendBiosLedger(d.stateDir, run);
 		} catch (x) { console.error(`${new Date().toISOString()} plans: BIOS ledger for ${p.id} not written: ${clip(x)}`); }
 	}
@@ -1917,6 +1919,14 @@ export function createPlans(d: Deps) {
 			if (rs.why === "missing") { brokerPush(p, 0, BIOS_PUSH_TITLE, BIOS_EARLY_TEXT); return interrupted("the job died before it changed anything (no state file): nothing to resume"); }
 			brokerPush(p, 2, BIOS_PUSH_TITLE, BIOS_STATE_BAD_TEXT);
 			return interrupted(`the job's state file is ${rs.why}: not resumed; the host may run the trial value unwatched`);
+		}
+		// The state file must be this plan's experiment: the same setting and value the owner approved (the job checks it too).
+		const rv = p.resolved as any;
+		if (rs.st.setting !== rv?.setting || rs.st.value !== rv?.value) {
+			brokerPush(p, 2, BIOS_PUSH_TITLE, BIOS_STATE_BAD_TEXT);
+			p.status = "failed"; j.finished = new Date().toISOString();
+			p.result = { error: `the job's state file records ${clip(rs.st.setting).slice(0, 40)} ${clip(rs.st.value).slice(0, 40)}, not the approved ${clip(rv?.setting).slice(0, 40)} ${clip(rv?.value).slice(0, 40)}: not resumed` };
+			return "interrupted"; // settled by the caller (lock released, saved, logged) with status failed
 		}
 		if ((p.resumes ?? 0) >= MAINT_RESUME_MAX) {
 			brokerPush(p, 2, BIOS_PUSH_TITLE, BIOS_GIVEUP_TEXT);
@@ -2872,7 +2882,8 @@ export function createPlans(d: Deps) {
 	// pending card that quiet hours cover, saying when it would start if approved now. Plain text: the console renders it
 	// with textContent, the CLI and MCP print it.
 	const quietView = (p: Plan): { held?: string; starts?: string } => {
-		if (p.status === "approved" && typeof p.held_until === "string") return { held: `held until ${QUIET_TO} (quiet hours)` };
+		// Roadmap 2.2: a host_bios latest-start hold says so (it may be set in the afternoon, outside quiet hours).
+		if (p.status === "approved" && typeof p.held_until === "string") return { held: `held until ${QUIET_TO} (${/^latest start/.test(String(p.hold_reason ?? "")) ? `would not end before ${QUIET_FROM}` : "quiet hours"})` };
 		if (p.status === "pending" && quietReason(p.verb, p.resolved)) {
 			// Roadmap 2.2: a host_bios card also says when the latest start would hold it.
 			const later = p.verb === "host_bios" ? !biosStartCheck(p, now()).ok : inQuietHours(new Date(now()));

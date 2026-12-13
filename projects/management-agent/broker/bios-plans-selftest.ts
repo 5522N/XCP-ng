@@ -39,6 +39,7 @@ case $m in
       if [[ -e $d/second ]]; then print -r -- "READING 1765800100 65 59"; print -r -- "BIOS_OK $1 $2"; exit 0; fi
       touch $d/second; exit 143 ;;
   termnostate) exit 143 ;;
+  termwrong) state "$1" MaxCooling "$3" watch; exit 143 ;;
   kill9) state "$@" watch; print -r -- "STEP watch-begin 30 min"
       if [[ -e $d/second ]]; then print -r -- "BIOS_OK $1 $2"; exit 0; fi
       touch $d/second; kill -9 $$ ;;
@@ -162,14 +163,15 @@ export async function biosPlansSelftest(check: Check): Promise<void> {
 				&& typeof r.history?.line === "string" && p.status === "pending" && Math.abs(life - 86400_000) < 5000, J({ r, life }));
 			check("host_bios card: current and new value, the rule in words, a second reboot WITHOUT asking at any hour, the latest start today, and the last time line with today's fans and inlet",
 				p.summary.includes("IncreasedCooling -> OptimalCooling") && p.summary.includes(`the controller reads ${rule.ctrl_c} C or more`) && p.summary.includes("second host reboot WITHOUT asking, at any hour")
-				&& p.summary.includes("Latest start today: before 20:20") && p.summary.includes("Last time (2026-12-10, by hand): backed out after 2 min at 70 C, 3 fans, inlet not recorded. Now: 3 fans, inlet 22 C."), p.summary);
+				&& p.summary.includes("can end before 21:30; otherwise, and in quiet hours, it is held to 09:00") && p.summary.includes("Last time (2026-12-10, by hand): backed out after 2 min at 70 C, 3 fans, inlet not recorded. Now: 3 fans, inlet 22 C."), p.summary);
 			check("host_bios card: a pending push says what it is ('Touch ID needed: try a BIOS cooling setting (the host reboots)')", H.sent.some((s) => s.text === "Touch ID needed: try a BIOS cooling setting (the host reboots)"), J(H.sent));
 			// The budget counts the ledger's measured cycles: three runs of 40 min make the card say about 40 min, latest 19:40.
 			const L = biosWorld("hb-card-budget");
 			L.clock.t = localAt(14, 10, 0);
 			for (let i = 1; i <= 3; i++) appendBiosLedger(L.w.dir, { plan: `p-budgetrun000${i}`, setting: "ThermalConfig", from: "IncreasedCooling", to: "MaxCooling", started: `2026-12-1${i}T10:00:00Z`, ended: `2026-12-1${i}T11:00:00Z`, outcome: "ok", quiet_hours_backout: false, readings: [], cycle_s: [40 * 60], report: null });
 			const q = await L.pp.create({ verb: "host_bios", args: { setting: "ThermalConfig", value: "OptimalCooling" }, key: "hb-card-2" });
-			check("host_bios card: the budget includes the ledger's cycle_s (3 x 40 min: about 40 min a cycle, latest start before 19:40)", q.summary.includes("about 40 min") && q.summary.includes("before 19:40"), q.summary);
+			const lv: any = await L.pp.bios();
+			check("host_bios card: the budget includes the ledger's cycle_s (3 x 40 min: about 40 min a cycle on the card; the live view's latest start before 19:40)", q.summary.includes("about 40 min") && lv.latest_start_today === "before 19:40", `${q.summary} | ${lv.latest_start_today}`);
 		});
 
 		await guarded("host_bios run ok", async () => {
@@ -202,7 +204,7 @@ export async function biosPlansSelftest(check: Check): Promise<void> {
 				out[m] = `${p.status} ${led?.outcome} ${led?.reason ?? "-"} ${H.w.lock ? "locked" : "free"}`;
 			}
 			check("host_bios settle: BACKED_OUT → failed, ledger backed_out (ctrl); FAILED → failed, ledger failed (patch); BIOS_OK of another value → failed; BIOS_OK with exit 1 → failed; the lock released each time",
-				out.backed === "failed backed_out ctrl free" && out.failed === "failed failed patch free" && out.wrong.startsWith("failed failed") && out.okexit1.startsWith("failed failed") && out.wrong.endsWith("free"), J(out));
+				out.backed === "failed backed_out ctrl free" && out.failed === "failed failed patch free" && out.wrong.startsWith("failed failed") && out.okexit1 === "failed failed BIOS_OK with exit 1 free" && out.wrong.endsWith("free"), J(out));
 		});
 
 		await guarded("host_bios lock kind", async () => {
@@ -256,6 +258,8 @@ export async function biosPlansSelftest(check: Check): Promise<void> {
 			const id = await approved(H);
 			const d0 = H.disk(id);
 			const s = await status(() => H.pp.execute(id));
+			const heldView = (H.pp.get(id) as any).held;
+			check("host_bios latest start: the view says why it is held ('held until 09:00 (would not end before 21:30)')", heldView === "held until 09:00 (would not end before 21:30)", String(heldView));
 			check("host_bios latest start: approved at 20:45 it is held (still approved, no lock, no job) to 09:00 with the latest-start reason",
 				d0.status === "approved" && d0.held_until === new Date(localAt(15, 9, 0)).toISOString() && /latest start/.test(String(d0.hold_reason)) && s === "423" && !H.w.lock && !H.disk(id).job, J({ st: d0.status, h: d0.held_until, r: d0.hold_reason, s }));
 			// 09:00 the next day: the broker starts it itself (12 h 15 min after the hold: within the bios hold bound).
@@ -333,6 +337,14 @@ export async function biosPlansSelftest(check: Check): Promise<void> {
 			const bled = readBiosLedger(Bo.w.dir).find((r) => r.plan === bid);
 			check("host_bios resume: a back-out interrupted at 23:00 (quiet hours on) resumes at once, never held; it ends backed out and the ledger says the back-out began in quiet hours",
 				bmid.resumes === 1 && bmid.held_until === undefined && bp.status === "failed" && bled?.outcome === "backed_out" && bled?.quiet_hours_backout === true, J({ mid: bmid.status, res: bmid.resumes, st: bp.status, led: bled && { o: bled.outcome, q: bled.quiet_hours_backout } }));
+			// A state file of another value than the approved one: failed, emergency push, nothing re-run.
+			const Wr = biosWorld("hb-resume-wrong");
+			Wr.mode("termwrong");
+			const wid = await approved(Wr);
+			await Wr.pp.execute(wid);
+			const wp = await settled(Wr, wid);
+			check("host_bios resume: a state file recording another setting or value is not resumed: failed with the reason, an emergency push, lock free",
+				wp.status === "failed" && !wp.resumes && /not the approved ThermalConfig OptimalCooling/.test(String(wp.result?.error)) && Wr.sent.some((m) => m.prio === 2 && m.title === "BIOS experiment") && !Wr.w.lock, J({ st: wp.status, r: wp.result, res: wp.resumes }));
 			// No state file: the job died at its gates (nothing changed): interrupted, one normal push.
 			const N = biosWorld("hb-resume-nostate");
 			N.mode("termnostate");
