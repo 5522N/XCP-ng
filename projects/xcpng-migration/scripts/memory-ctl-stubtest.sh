@@ -115,7 +115,8 @@ add_pid=$!
 # arguments and environment while it runs.
 procs=""
 for i in {1..50}; do
-  if ps -axww -o command 2>/dev/null | grep -q "curl -s.*/v1/admin/memory/add"; then
+  # "[c]url" (fix round 2, N2): the bracket keeps grep's own command line from matching its pattern.
+  if ps -axww -o command 2>/dev/null | grep -q "[c]url -s.*/v1/admin/memory/add"; then
     procs=$(ps -axww -o command 2>/dev/null; ps -E -axww -o command 2>/dev/null); break
   fi
   sleep 0.1

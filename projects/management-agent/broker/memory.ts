@@ -470,6 +470,30 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		if (v.why || v.entries.length !== count) throw new MemoryError(500, `memory file is broken after the cut: ${v.why ?? `${v.entries.length} entries`}`);
 		return total;
 	};
+	/**
+	 * Task 2 fix round 2 (N1): copy every byte after the first `count` whole lines into `uncovered-<stamp>.jsonl` in the memory
+	 * folder (a new file, mode 600, fsync'd), BEFORE truncateTo cuts them, so nothing is ever lost. Returns the file's name.
+	 * Throws a MemoryError 500 when the file holds fewer than `count` whole lines, or the side file exists or cannot be written.
+	 */
+	const setAsideTail = (count: number, stamp: string): string => {
+		if (!/^[0-9A-Za-z-]{1,40}$/.test(stamp)) throw new MemoryError(400, "bad stamp");
+		const buf = readFileSync(entriesFile);
+		let pos = 0;
+		for (let n = 0; n < count; n++) {
+			const nl = buf.indexOf(0x0a, pos);
+			if (nl < 0) throw new MemoryError(500, `memory file is broken: it holds fewer than ${count} whole lines`);
+			pos = nl + 1;
+		}
+		const name = `uncovered-${stamp}.jsonl`;
+		const fd = openSync(join(dir, name), "wx", 0o600);
+		try {
+			const tail = buf.subarray(pos);
+			if (writeSync(fd, tail) !== tail.length) throw new MemoryError(500, "short write of the set-aside file");
+			fsyncSync(fd);
+		} finally { closeSync(fd); }
+		chmodSync(join(dir, name), 0o600);
+		return name;
+	};
 	/** Task 2 fix round 1 (I2): the reads (current, history, matching, search, and a draft's target) see only the first `n`
 	 *  entries, those an audit memory record covers; null lifts the limit. Writes always build on the whole file. */
 	let readLimit: number | null = null;
@@ -643,5 +667,5 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		return d;
 	};
 
-	return { validate, append, prepare, appendPrepared, truncateTo, entriesSize, serveUpTo, allEntries, current, history, matching, search, verifyFile, addDraft, openDrafts, drafts, getDraft, setDraft, entriesFile, draftsFile };
+	return { validate, append, prepare, appendPrepared, truncateTo, setAsideTail, entriesSize, serveUpTo, allEntries, current, history, matching, search, verifyFile, addDraft, openDrafts, drafts, getDraft, setDraft, entriesFile, draftsFile };
 }

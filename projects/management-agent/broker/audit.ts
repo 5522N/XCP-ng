@@ -297,6 +297,14 @@ export function memoryFileViewOf(store: { verifyFile(): { ok: boolean; why?: str
 		return { entries: store.allEntries().map((e) => ({ id: String(e.id), hash: String(e.hash), content: entryContent(e) })), why: null };
 	} catch (e: any) { return { entries: [], why: oneLine(e?.message ?? e, 200) || "the memory file cannot be read" }; }
 }
+/** Roadmap 3.3 fix round 2: every record's seq is its place, its prev the record before's hash, and its hash its content. */
+export function chainLinked(records: readonly AuditRecord[]): boolean {
+	for (let i = 0; i < records.length; i++) {
+		const r = records[i];
+		if (!r || r.seq !== i || r.prev !== (i === 0 ? ZERO_HASH : records[i - 1].hash) || recordHash(r) !== r.hash) return false;
+	}
+	return true;
+}
 /** The highest entry number any memory record of `records` names (0 when none): every entry up to it is covered by the trail. */
 export function memoryCoveredOf(records: readonly AuditRecord[]): number {
 	let high = 0;
@@ -776,6 +784,8 @@ export function createAudit(d: AuditDeps) {
 	/** Roadmap 3.3 fix round 1: the highest memory entry number the chain's records cover (null: unknown, the chain is torn
 	 *  or unread). Kept by readState and append. */
 	let memCovered: number | null = null;
+	/** Roadmap 3.3 fix round 2 (N1): the chain was read whole and intact from an existing file at start (see start()). */
+	let memWhole = false;
 	const covered = new Set<string>();
 	// Why nothing is appended (no key, a key that does not match key.pub, a damaged chain), or null while appending works.
 	let off: string | null = d.key ? null : (d.keyNote ?? "no audit key");
@@ -829,6 +839,11 @@ export function createAudit(d: AuditDeps) {
 
 	function start() {
 		started = true;
+		// Roadmap 3.3 fix round 2 (N1): the chain counts as WHOLE for the memory repair only when it was read from an existing,
+		// non-empty file, with no torn line, and every record links (seq, prev, hash) to the one before, BEFORE anything this
+		// start does (a fresh genesis, a torn tail set aside, a late replay). A missing, empty, torn or broken chain must never
+		// be taken as "covers fewer entries", or the repair would cut entries it does cover.
+		try { const pre = readChain(d.file); memWhole = statSync(d.file).size > 0 && !pre.torn && chainLinked(pre.records); } catch { memWhole = false; }
 		try {
 			const anchors = parseAnchors(d.logText?.() ?? "");
 			const lastA = anchors[anchors.length - 1];
@@ -973,10 +988,16 @@ export function createAudit(d: AuditDeps) {
 	}
 	/** Roadmap 3.3 fix round 1 (I2.3): the highest memory entry number the trail covers; null when the chain cannot be read
 	 *  (the broker then serves no memory entry and refuses memory writes). */
+	/** Roadmap 3.3 fix round 2 (N1): the coverage AND whether it may be trusted for a cut: `whole` is true only while the chain
+	 *  was read whole and intact from an existing file at start and appends are not switched off. */
+	const memoryCoverage = (): { covered: number | null; whole: boolean } => {
+		if (!started) { try { readState(); } catch { return { covered: null, whole: false }; } }
+		return { covered: memCovered, whole: memWhole && !off };
+	};
 	const memoryCovered = (): number | null => {
 		if (!started) { try { readState(); } catch { return null; } }
 		return memCovered;
 	};
-	return { start, onPlanFinal, tick, view, covers, memoryBlocked, recordMemory, memoryCovered, status: () => ({ head, count, off, notes: [...notes] }), verifyRuns: () => verifyRuns };
+	return { start, onPlanFinal, tick, view, covers, memoryBlocked, recordMemory, memoryCovered, memoryCoverage, status: () => ({ head, count, off, notes: [...notes] }), verifyRuns: () => verifyRuns };
 }
 export type Audit = ReturnType<typeof createAudit>;

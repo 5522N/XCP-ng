@@ -264,9 +264,12 @@ memory code quiets a push, closes or acknowledges an alert, changes the ledger, 
   `approval { via: "claude-code" }`. With no audit key (or appends off) every memory write is refused with 503. If the audit
   record would not build (an owner batch's hash, drafts or purpose) nothing is written; if it fails after the entries were
   appended, `entries.jsonl` is cut back to its size before the write (500, one LOG.md line, one fixed-text push). At broker
-  start and before each write, entries no audit record covers (a crash between the two writes) are cut back the same way;
-  reads only ever serve covered entries, and while the file cannot be read or cut every memory write answers 503. Nothing
-  ever signs an uncovered entry later.
+  start and before each write, entries no audit record covers (a crash between the two writes) are cut back the same way,
+  but ONLY when the chain was read whole and intact from an existing file at start, the trail is not blocked and the tail is
+  at most 20 lines; the cut lines are first copied to `memory/uncovered-<UTC stamp>.jsonl` (mode 600), and LOG.md names it.
+  Anything else (a missing, empty, torn or fresh chain, an older backup, a longer tail) cuts nothing: writes answer 503, one
+  LOG.md line and one push say "writes stopped", and `GET /v1/memory` answers 503 "memory withheld: audit trail not intact"
+  (never an empty list). Reads only ever serve covered entries. Nothing ever signs an uncovered entry later.
 - Owner confirmations of drafts (one Touch ID per batch) are on the broker page `/approve/memory` (roadmap 3.3 Task 3).
 - Console: key M opens the Memory tab (current entries, history, the open drafts' count); key N still opens the network tab.
 
