@@ -17,7 +17,15 @@
 //     their ids), so the late replay never records them.
 //
 // This module imports only node built-ins, canonical.ts, policyseal.ts and webauthn.ts (all import-safe): the agent's CLI (Task 4) imports
-// it to verify the chain on the Mac, and it must never pull in broker.ts or plans.ts.
+// it to verify the chain on the Mac, and it must never pull in broker.ts or plans.ts. Roadmap 3.3 adds memory.ts (node built-ins
+// and canonical.ts only; import-safe) for contentHash.
+//
+// Roadmap 3.3 (incident memory, Task 2): records of kind `memory` (outcome "memory", verb "memory", plan null). Every write to the
+// incident memory's entries.jsonl (an owner confirmation with Touch ID, or a Claude Code write with the Mac-only admin token) is
+// ALSO one record here, carrying the ids it wrote, the hash of EVERY entry it wrote (`entry_hashes`, in id order) and the
+// content hash. verifyChain compares those with entries.jsonl (read with the memory store's own reader), so an unkeyed rewrite
+// or append of the entries file is caught; an owner record's passkey assertion is checked against memory:<drafts>:<content_hash>
+// at the broker's origin only; a Claude Code record carries approval { via: "claude-code" } and rests on the broker's signature.
 //
 // Gap records: a gap is written only for a plan id that another record (the per-VM activity log) names, that is not in the
 // chain, and whose plan file is gone. The broker never deletes plan files and keeps no plan index, so in practice a gap
@@ -26,6 +34,7 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyOb
 import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalJson, planDigest } from "./canonical.ts";
+import { contentHash, type MemoryContent } from "./memory.ts";
 import { SEAL_RE } from "./policyseal.ts";
 import { verifyStoredAssertion, type Credential } from "./webauthn.ts";
 
@@ -57,7 +66,9 @@ export type PasskeyApproval = {
  *  finished after it): the verifier accepts it but counts it apart, since nothing proves it. */
 export type Approval = (PasskeyApproval & { refused?: true })
 	| { via: "policy"; rule: string; rule_id: string; refused?: true; sealed?: boolean }
-	| { via: "none" } | { via: "unproven"; by: string };
+	| { via: "none" } | { via: "unproven"; by: string }
+	// Roadmap 3.3: a Claude Code write to the incident memory (the Mac-only admin token). Valid ONLY on a memory record.
+	| { via: "claude-code" };
 
 /** Fix round 1 (5): the broker's ONLY policy approval paths (plans.ts markApproved with a rule id), and the verbs each may
  *  approve. A policy record whose rule id is not here, or whose verb its rule cannot approve, fails verification: a plan-file
@@ -114,14 +125,17 @@ export type ApprovalFailures = { count: number; key_missing: number; proof_faile
 export const APPROVAL_FAILURES_LISTED = 5;
 /** `retired_error` (F3): the retired passkey file could not be read (an approval-proof problem, never integrity): approvals a
  *  retired passkey signed then fail as key-missing, and every reader names the file. */
+/** Roadmap 3.3: whether the memory records were compared with entries.jsonl ("checked") or not ("not checked": no reader was
+ *  given, e.g. a verify of the chain file alone). Never reported as passed when it was not done. */
+export type MemoryFileCheck = "checked" | "not checked";
 export type VerifyResult =
-	| { ok: true; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number; retired_error?: string }
+	| { ok: true; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number; memory_file: MemoryFileCheck; retired_error?: string }
 	// Integrity: hash links, broker signatures or anchors are broken; the walk stopped at `seq`. Approval failures seen before
 	// it are listed too.
 	| { ok: false; kind: "integrity"; seq: number; why: string; approval_failures: ApprovalFailures; retired_error?: string }
 	// Hash links, broker signatures and anchors are intact; some records' approvals do not prove out. `kind` is "proof-failed"
 	// when ANY of them is (the alarm wins), else "key-missing"; `seq`/`why` are the first failure OF THAT KIND (F1).
-	| { ok: false; kind: ApprovalFailureKind; seq: number; why: string; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number; approval_failures: ApprovalFailures; retired_error?: string };
+	| { ok: false; kind: ApprovalFailureKind; seq: number; why: string; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number; memory_file: MemoryFileCheck; approval_failures: ApprovalFailures; retired_error?: string };
 
 /** Approval follow-up F2: may this credential prove an approval made at `t` (ISO; null when unknown)? Null when it may, else
  *  the failure (kind and why). One rule for the audit verifier (verifyChain) and the broker's run-time check (plans.ts
@@ -211,6 +225,89 @@ export function buildRecord(p: PlanLike, prev: string, seq: number, now: Date, o
 		finished_at: finishedAtOf(p), ...(opts.late ? { late: true as const } : {}),
 	};
 }
+// ---- roadmap 3.3: memory records ---------------------------------------------------------------------------------------
+
+/** The broker's origin: the ONLY origin an owner's memory confirmation may carry (Global Constraints: broker origin only; the
+ *  console's stage-1 origin never confirmed memory). */
+export const MEMORY_ORIGIN = AUDIT_ORIGINS[1];
+const MEMORY_ID_RE = /^m[1-9]\d{0,8}$/;
+const DRAFT_ID_RE = /^d[1-9]\d{0,8}$/;
+const idNumber = (id: string) => Number(id.slice(1));
+/** Draft ids in the purpose's order: numeric (d2 before d10), duplicates dropped. Task 3 builds its challenge with
+ *  memoryPurpose too, so the page and the verifier can never disagree on the order. */
+export const sortDraftIds = (ids: readonly string[]): string[] => [...new Set(ids)].sort((a, b) => idNumber(a) - idNumber(b));
+/** The purpose an owner's Touch ID signs for a batch of drafts (Global Constraints): memory:<sorted draft ids joined by ,>:
+ *  <SHA-256 hex of the canonical JSON of the edited contents of the selected drafts, in id order> (memory.ts contentHash). */
+export const memoryPurpose = (drafts: readonly string[], contentHashHex: string): string => `memory:${sortDraftIds(drafts).join(",")}:${contentHashHex}`;
+/** What one memory write gives the audit trail.
+ *    ids           the ENTRY ids written (m<n>), in id order (one per entry line appended);
+ *    entry_hashes  each written line's own `hash` field (memory.ts entryHash), in the same order (controller ruling 1);
+ *    content_hash  memory.ts contentHash of the written entries' contents in id order: for an owner batch it is exactly the hash
+ *                  the owner's Touch ID signed (so entries must be appended in draft id order, one per draft);
+ *    drafts        owner only: the DRAFT ids confirmed (d<n>), which the purpose names;
+ *    assertion     owner only: the verified passkey assertion (PasskeyApproval, origin the broker's). */
+export type MemoryAuditInput = {
+	ids: string[]; entry_hashes: string[]; content_hash: string; author: "owner" | "claude-code";
+	drafts?: string[]; assertion?: PasskeyApproval;
+};
+/** The `resolved` part of a memory record. */
+export type MemoryResolved = { ids: string[]; entry_hashes: string[]; content_hash: string; author: "owner" | "claude-code"; drafts?: string[] };
+/** The content part of an entry line (what contentHash covers), in the store's fixed key set. */
+export const entryContent = (e: Record<string, any>): MemoryContent => ({ match: e.match, title: e.title, cause: e.cause, fix: e.fix, plans: e.plans, refs: e.refs });
+
+/** A record for one memory write (one Claude Code write, or one owner batch), before it is sealed. Throws on input that could
+ *  never verify (the caller has then written entries without a record: it says so). */
+export function buildMemoryRecord(e: MemoryAuditInput, prev: string, seq: number, now: Date): UnsealedRecord {
+	const ids = Array.isArray(e?.ids) ? e.ids : [];
+	const hashes = Array.isArray(e?.entry_hashes) ? e.entry_hashes : [];
+	if (!ids.length || !ids.every((x) => typeof x === "string" && MEMORY_ID_RE.test(x))) throw new Error("a memory record needs the entry ids it wrote");
+	for (let i = 1; i < ids.length; i++) if (idNumber(ids[i]) !== idNumber(ids[i - 1]) + 1) throw new Error("a memory record's entry ids must be consecutive, in id order");
+	if (hashes.length !== ids.length || !hashes.every((h) => typeof h === "string" && HEX64.test(h))) throw new Error("a memory record needs one entry hash per id");
+	if (typeof e.content_hash !== "string" || !HEX64.test(e.content_hash)) throw new Error("a memory record needs the content hash");
+	let approval: Approval;
+	let drafts: string[] | undefined;
+	if (e.author === "owner") {
+		drafts = sortDraftIds(Array.isArray(e.drafts) ? e.drafts : []);
+		if (!drafts.length || !drafts.every((d) => typeof d === "string" && DRAFT_ID_RE.test(d))) throw new Error("an owner memory record needs the draft ids confirmed");
+		const a = e.assertion;
+		if (!a || a.via !== "passkey" || a.origin !== MEMORY_ORIGIN || a.purpose !== memoryPurpose(drafts, e.content_hash)) throw new Error("an owner memory record needs the passkey assertion for exactly this batch, at the broker's origin");
+		approval = { via: "passkey", credential: a.credential, purpose: a.purpose, nonce: a.nonce, origin: a.origin, authenticatorData: a.authenticatorData,
+			clientDataJSON: a.clientDataJSON, signature: a.signature, ...(typeof a.approved_at === "string" ? { approved_at: a.approved_at } : {}) };
+	} else if (e.author === "claude-code") {
+		if (e.assertion !== undefined || e.drafts !== undefined) throw new Error("a Claude Code memory record carries no drafts or assertion");
+		approval = { via: "claude-code" };
+	} else throw new Error("a memory record's author must be owner or claude-code");
+	const resolved: MemoryResolved = { ids: [...ids], entry_hashes: [...hashes], content_hash: e.content_hash, author: e.author, ...(drafts ? { drafts } : {}) };
+	return {
+		v: 1, seq, at: now.toISOString(), prev, plan: null, verb: "memory", digest: e.content_hash,
+		summary: `memory: ${ids.length === 1 ? ids[0] : `${ids[0]}-${ids[ids.length - 1]}`} written by ${e.author === "owner" ? "the owner (Touch ID)" : "Claude Code"}`,
+		resolved, approval, outcome: "memory", exit: null, final_line: "", finished_at: null,
+	};
+}
+/** The entries file as the audit verifier reads it (the memory store's own reader, wired in broker.ts): every line in file order
+ *  with its id, hash and content, or `why` when the file does not verify (a broken or torn file is an integrity failure). */
+export type MemoryFileView = { entries: { id: string; hash: string; content: MemoryContent }[]; why: string | null };
+/** The MemoryFileView of a memory store, read ONLY through the store's own reader (memory.ts verifyFile and history, which
+ *  re-read and re-verify the file on every call): verifyFile says whether the whole file verifies and how many lines it holds;
+ *  history(m<i>) gives each line's chain, from which every line (retracted chains included) is taken once, in id order.
+ *  Quadratic in the number of lines, which stays small (a curated memory, dozens of entries); the verify is cached. */
+export function memoryFileViewOf(store: { verifyFile(): { ok: boolean; why?: string; count: number }; history(id: string): Record<string, any>[] }): MemoryFileView {
+	const v = store.verifyFile();
+	if (!v.ok) return { entries: [], why: v.why ?? "the memory file does not verify" };
+	const byId = new Map<string, { id: string; hash: string; content: MemoryContent }>();
+	for (let i = 1; i <= v.count; i++) {
+		if (byId.has(`m${i}`)) continue;
+		for (const e of store.history(`m${i}`)) byId.set(String(e.id), { id: String(e.id), hash: String(e.hash), content: entryContent(e) });
+	}
+	const entries: MemoryFileView["entries"] = [];
+	for (let i = 1; i <= v.count; i++) {
+		const e = byId.get(`m${i}`);
+		if (!e) return { entries: [], why: `the store's reader did not return m${i}` };
+		entries.push(e);
+	}
+	return { entries, why: null };
+}
+
 /** SHA-256 hex of the canonical JSON of a record without hash and sig. */
 export function recordHash(r: UnsealedRecord | AuditRecord): string {
 	const { hash: _h, sig: _s, ...rest } = r as AuditRecord;
@@ -319,9 +416,20 @@ export const keysMatch = (priv: KeyObject, pub: KeyObject): boolean =>
  *  head, counts and anchors are given too: hash links, broker signatures and anchors are intact then.
  *  `pubKey`: the broker's public key (KeyObject or SPKI PEM). `credentials`: the passkeys' public keys (the store's, then the
  *  retired ones: an entry with `retired_at` is retired, and counted in `counts.retired` when it proves an approval).
- *  `opts.retiredError` (F3): why the retired file could not be read; named on the result as `retired_error`. */
+ *  `opts.retiredError` (F3): why the retired file could not be read; named on the result as `retired_error`.
+ *  Roadmap 3.3, memory records (outcome "memory"):
+ *   - APPROVAL PROOF: the record's shape (entry ids consecutive across all memory records from m1, one hash each, digest =
+ *     content_hash); an owner record is a passkey approval at the broker's origin ONLY whose purpose is exactly
+ *     memory:<its sorted draft ids>:<its content_hash>, signed by a passkey registered (not yet retired) at the time; a Claude
+ *     Code record is approval { via: "claude-code" } (the broker's signature is its proof); with the entries file given, the
+ *     content_hash must equal contentHash of the written entries' contents (a content swapped under a kept owner assertion is
+ *     proof-failed). Approval via "claude-code" on any other record is proof-failed.
+ *   - INTEGRITY, with `opts.memory` (the entries file through the memory store's reader; controller ruling 1): the file must
+ *     verify, every id and entry hash the memory records name must be the file's line at that place, and every line of the file
+ *     must be covered by a record. A rewrite or an append without the broker is named by the seq of the record it disagrees
+ *     with (or the last record). Without `opts.memory` the comparison is not done and the result says memory_file "not checked". */
 export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject | string, credentials: readonly (Credential & { retired_at?: string })[], anchors: readonly Anchor[] = [],
-	opts: { retiredError?: string | null } = {}): VerifyResult {
+	opts: { retiredError?: string | null; memory?: MemoryFileView | null } = {}): VerifyResult {
 	const approvalFailures: ApprovalFailure[] = [];
 	let approvalCount = 0, keyMissing = 0, proofFailed = 0;
 	// F1: the first failure of each kind (the listed five may all be of the other kind).
@@ -334,7 +442,14 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 	try { pub = typeof pubKey === "string" ? loadPublicKey(pubKey) : pubKey; } catch (e: any) { return { ok: false, kind: "integrity", seq: -1, why: String(e?.message ?? e), approval_failures: failures(), ...extra }; }
 	// Fix round 1 (8): genesis and gap records are counted apart from plan records with no approval ("none"). F3: `retired`
 	// counts the passkey approvals proven only by a RETIRED credential (they rest on passkeys-retired.json).
-	const counts: Record<string, number> = { records: records.length, passkey: 0, policy: 0, none: 0, unproven: 0, refused: 0, late: 0, genesis: 0, gap: 0, retired: 0 };
+	// Roadmap 3.3: `memory` counts memory records that prove out, `memory_owner` / `claude_code` by author (an owner's memory
+	// confirmation is NOT counted under `passkey`, which stays the plans' passkey approvals).
+	const counts: Record<string, number> = { records: records.length, passkey: 0, policy: 0, none: 0, unproven: 0, refused: 0, late: 0, genesis: 0, gap: 0, retired: 0, memory: 0, memory_owner: 0, claude_code: 0 };
+	// Roadmap 3.3: the memory file as given (null/undefined: not compared), the memory records' (seq, id, hash) in chain order,
+	// and the next entry id a memory record must start at.
+	const memFile = opts.memory ?? null;
+	const memItems: { seq: number; id: string; hash: string }[] = [];
+	let memNext = 1;
 	const fail = (seq: number, why: string): VerifyResult => ({ ok: false, kind: "integrity", seq, why, approval_failures: failures(), ...extra });
 	// Fix round 1 (1): the plans the genesis record names as passkey-approved but not final when the trail began: the ONLY
 	// plans a record may show as "unproven", each once. And (4): every plan id in at most one record, never one that genesis
@@ -347,7 +462,62 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 	 *  else why not (nothing counted for it). */
 	/** F1: a failure's kind; everything but a missing key is proof-failed. */
 	const proof = (why: string) => ({ kind: "proof-failed" as const, why });
+	/** Roadmap 3.3: the approval-proof checks of a memory record (see the header). Records its ids and hashes for the file
+	 *  comparison whenever their shape is usable, whatever the approval's fate. */
+	const memoryProblem = (r: AuditRecord): { kind: ApprovalFailureKind; why: string } | null => {
+		const res = r.resolved as Partial<MemoryResolved> | null;
+		const a = r.approval as any;
+		if (r.plan !== null || r.verb !== "memory") return proof("a memory record that names a plan or another verb");
+		const ids = Array.isArray(res?.ids) ? res!.ids : [], hashes = Array.isArray(res?.entry_hashes) ? res!.entry_hashes : [];
+		if (!ids.length || ids.length !== hashes.length || !ids.every((x) => typeof x === "string" && MEMORY_ID_RE.test(x)) || !hashes.every((h) => typeof h === "string" && HEX64.test(h))) {
+			return proof("a memory record without its entry ids and one entry hash per id");
+		}
+		const start = memNext;
+		for (let i = 0; i < ids.length; i++) memItems.push({ seq: r.seq, id: ids[i], hash: hashes[i] });
+		memNext = idNumber(ids[ids.length - 1]) + 1;
+		if (!ids.every((x, i) => idNumber(x) === start + i)) return proof(`a memory record whose entry ids do not continue from m${start} in order`);
+		const ch = res!.content_hash;
+		if (typeof ch !== "string" || !HEX64.test(ch) || r.digest !== ch) return proof("a memory record whose content hash is missing or differs from its digest");
+		/** With the file given: the content hash must be the written entries' own contents (checked after the approval, so a
+		 *  moved hash on an owner record is named by its purpose first). Lines that differ from the record are an integrity
+		 *  failure, named after the walk; this check needs the record's own lines. */
+		const contentProblem = () => {
+			if (!memFile || memFile.why) return null;
+			const lines = ids.map((id) => memFile.entries[idNumber(id) - 1]);
+			if (lines.every((l, i) => l && l.id === ids[i] && l.hash === hashes[i]) && contentHash(lines.map((l) => l!.content)) !== ch) {
+				return proof("the content hash does not match the contents of the entries written (content swapped under the record)");
+			}
+			return null;
+		};
+		if (res!.author === "claude-code") {
+			if (!a || a.via !== "claude-code" || res!.drafts !== undefined) return proof("a Claude Code memory record with another approval or with drafts");
+			const cp = contentProblem();
+			if (cp) return cp;
+			counts.memory++; counts.claude_code++;
+			return null;
+		}
+		if (res!.author !== "owner") return proof("a memory record whose author is neither the owner nor Claude Code");
+		if (!a || a.via !== "passkey") return proof("an owner memory record without the owner's passkey approval");
+		if (a.origin !== MEMORY_ORIGIN) return proof(`an owner memory confirmation at origin ${oneLine(a.origin, 60)}: only the broker's origin confirms memory`);
+		const drafts = Array.isArray(res!.drafts) ? res!.drafts : [];
+		if (!drafts.length || !drafts.every((d) => typeof d === "string" && DRAFT_ID_RE.test(d)) || drafts.join(",") !== sortDraftIds(drafts).join(",")) return proof("an owner memory record without its sorted draft ids");
+		if (a.purpose !== memoryPurpose(drafts, ch)) return proof("the approval's purpose is not memory:<drafts>:<content_hash> of this record (a swapped or moved confirmation)");
+		const cred = credentials.find((c) => c.id === a.credential);
+		if (!cred) return { kind: "key-missing", why: `the confirming passkey is not registered and not in the retired file${retiredError ? " (the retired passkey file could not be read)" : ""}` };
+		if (!verifyStoredAssertion({ authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature }, cred, a.purpose, a.nonce, a.origin)) {
+			return proof("the owner's passkey signature does not verify for this memory batch");
+		}
+		const t = [a.approved_at, r.at].find((x) => typeof x === "string" && Number.isFinite(Date.parse(x))) ?? null;
+		const tp = credentialTimeProblem(cred, t);
+		if (tp) return tp;
+		const cp = contentProblem();
+		if (cp) return cp;
+		counts.memory++; counts.memory_owner++;
+		if (cred.retired_at !== undefined) counts.retired++;
+		return null;
+	};
 	const approvalProblem = (r: AuditRecord, genesis: boolean): { kind: ApprovalFailureKind; why: string } | null => {
+		if (r.outcome === "memory") return memoryProblem(r);
 		const a = r.approval as Approval;
 		if (!a || typeof a !== "object") return proof("no approval field");
 		// Fix round 1 (6): an approval kept from a plan refused at run time (outcome denied: nothing ran).
@@ -422,14 +592,28 @@ export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject |
 		if (an.seq >= records.length) return fail(an.seq, `the anchor of ${an.at} names seq ${an.seq}, but the chain ends at seq ${records.length - 1} (records removed from the end?)`);
 		if (!records[an.seq].hash.startsWith(an.hash)) return fail(an.seq, `the hash differs from the anchor of ${an.at}`);
 	}
+	// Roadmap 3.3 (controller ruling 1): the memory records against entries.jsonl, both ways. Integrity: the file is what the
+	// broker wrote and signed for, or it is not.
+	if (memFile) {
+		const lastSeq = records.length ? records.length - 1 : -1;
+		const at = memItems.length ? memItems[memItems.length - 1].seq : lastSeq;
+		if (memFile.why) return fail(at, `the memory file entries.jsonl does not verify (${oneLine(memFile.why, 200)})`);
+		for (let k = 0; k < memItems.length; k++) {
+			const it = memItems[k], f = memFile.entries[k];
+			if (!f) return fail(it.seq, `the audit record names ${it.id}, but entries.jsonl holds only ${memFile.entries.length} entr${memFile.entries.length === 1 ? "y" : "ies"} (lines removed or the file replaced?)`);
+			if (f.id !== it.id || f.hash !== it.hash) return fail(it.seq, `entry ${oneLine(f.id, 20)} in entries.jsonl differs from what the audit record holds for ${it.id} (the file was rewritten)`);
+		}
+		if (memFile.entries.length > memItems.length) return fail(lastSeq, `entries.jsonl holds ${oneLine(memFile.entries[memItems.length].id, 20)}${memFile.entries.length - memItems.length > 1 ? " and later entries" : ""}, which no audit memory record covers (written without the broker's record)`);
+	}
+	const memoryFile: MemoryFileCheck = memFile ? "checked" : "not checked";
 	const last = records[records.length - 1];
 	const head = last ? { seq: last.seq, hash: last.hash } : null;
 	if (approvalCount) {
 		// F1: a proof-failed record anywhere makes the whole result proof-failed (the alarm is never hidden behind a benign kind).
 		const f0 = (firstProof ?? firstMissing)!;
-		return { ok: false, kind: f0.kind, seq: f0.seq, why: f0.why, head, counts, anchors: anchors.length, approval_failures: failures(), ...extra };
+		return { ok: false, kind: f0.kind, seq: f0.seq, why: f0.why, head, counts, anchors: anchors.length, memory_file: memoryFile, approval_failures: failures(), ...extra };
 	}
-	return { ok: true, head, counts, anchors: anchors.length, ...extra };
+	return { ok: true, head, counts, anchors: anchors.length, memory_file: memoryFile, ...extra };
 }
 
 /** The anchor's LOG.md text (logmd adds "**HH:MM " in front): "Audit anchor** (broker): seq <n> hash <first 16 hex>". */
@@ -561,6 +745,10 @@ export type AuditDeps = {
 	warn?: (line: string) => void;
 	/** F4: how long a full verify may be reused while nothing it read has changed (default VERIFY_CACHE_MS; 0 = never). */
 	verifyCacheMs?: number;
+	/** Roadmap 3.3: the incident memory's entries file through the memory store's own reader (broker.ts memoryFileView), for
+	 *  the verify's comparison (controller ruling 1). Absent: the verify says memory_file "not checked". A throw is read as a
+	 *  file that does not verify. */
+	memory?: () => MemoryFileView;
 };
 /** F4: a full verify (/v1/audit?verify=1, the approval page's footer) is reused for at most this long, and only while the
  *  chain file (size, mtime, inode), key.pub, the passkeys it was given (store and retired, as read), the retired file's
@@ -577,7 +765,8 @@ export function lightApproval(a: Approval | undefined | null): Record<string, un
 	const refused = (a as any)?.refused === true ? { refused: true } : {};
 	return a?.via === "passkey" ? { via: a.via, origin: a.origin, passkey_id: `${String(a.credential).slice(0, 8)}…`, ...refused }
 		: a?.via === "policy" ? { via: a.via, rule: a.rule, rule_id: (a as any).rule_id, ...(typeof (a as any).sealed === "boolean" ? { sealed: (a as any).sealed } : {}), ...refused }
-		: a?.via === "unproven" ? { via: a.via, by: (a as any).by } : { via: a?.via ?? "none" };
+		: a?.via === "unproven" ? { via: a.via, by: (a as any).by }
+		: a?.via === "claude-code" ? { via: "claude-code" } : { via: a?.via ?? "none" };
 }
 export function createAudit(d: AuditDeps) {
 	const now = d.now ?? (() => new Date());
@@ -732,8 +921,13 @@ export function createAudit(d: AuditDeps) {
 			try { pubText = readFileSync(d.pubFile, "utf8"); } catch { pubText = null; }
 			const anchors = parseAnchors(d.logText?.() ?? "");
 			const retiredError = verifyWith.retiredError ?? null;
+			// Roadmap 3.3: the memory file as the store reads it, part of the cache key (a rewritten entries.jsonl is never hidden
+			// behind a cached "ok").
+			let mem: MemoryFileView | null = null;
+			if (d.memory) { try { mem = d.memory(); } catch (e: any) { mem = { entries: [], why: oneLine(e?.message ?? e, 200) || "unreadable" }; } }
 			const key = createHash("sha256").update(JSON.stringify([chainStamp, pubText,
-				verifyWith.credentials.map((x) => [x.id, x.spki, x.alg, x.created ?? null, x.retired_at ?? null]), retiredError, anchors])).digest("hex");
+				verifyWith.credentials.map((x) => [x.id, x.spki, x.alg, x.created ?? null, x.retired_at ?? null]), retiredError, anchors,
+				mem ? [mem.why, mem.entries.map((x) => [x.id, x.hash])] : null])).digest("hex");
 			const t = now().getTime();
 			if (verifyCache && verifyCache.key === key && t - verifyCache.at >= 0 && t - verifyCache.at < verifyCacheMs) out.verify = verifyCache.result;
 			else {
@@ -741,7 +935,7 @@ export function createAudit(d: AuditDeps) {
 				try { pub = pubText === null ? null : loadPublicKey(pubText); } catch { pub = null; }
 				const empty = { count: 0, key_missing: 0, proof_failed: 0, first: [] };
 				out.verify = !pub ? { ok: false, kind: "integrity", seq: -1, why: "audit/key.pub cannot be read", approval_failures: empty, ...(retiredError ? { retired_error: oneLine(retiredError, 200) } : {}) }
-					: verifyChain(c.records, pub, verifyWith.credentials, anchors, { retiredError });
+					: verifyChain(c.records, pub, verifyWith.credentials, anchors, { retiredError, memory: mem });
 				verifyRuns++;
 				verifyCache = { key, at: t, result: out.verify };
 			}
@@ -751,6 +945,24 @@ export function createAudit(d: AuditDeps) {
 	/** Fix round (review I3): does the chain already cover this plan id (a record of a FINAL plan, or genesis's "ended
 	 *  before" list)? From the in-memory set kept by start() and every append: no scan per call. */
 	const covers = (id: string): boolean => covered.has(id);
-	return { start, onPlanFinal, tick, view, covers, status: () => ({ head, count, off, notes: [...notes] }), verifyRuns: () => verifyRuns };
+	/** Roadmap 3.3: why a memory write may not go ahead now (no key, appends switched off, the trail not started), or null.
+	 *  The memory routes ask BEFORE writing any entry, so a refused write leaves the entries file untouched (503). */
+	function memoryBlocked(): string | null {
+		if (!d.key) return d.keyNote ?? "no audit key";
+		if (!started) return "the audit trail has not started";
+		if (off) return off;
+		return null;
+	}
+	/** Roadmap 3.3: ONE memory record for one memory write (a Claude Code write, or an owner's confirmed batch, Task 3). Unlike
+	 *  onPlanFinal it THROWS (blocked, bad input, a failed append): the caller has already written the entries and must answer
+	 *  that their record is missing. Nothing here ever signs entries it was not handed (no catch-up at start: that would bless
+	 *  an append made without the broker). Returns the record's seq and hash. */
+	function recordMemory(e: MemoryAuditInput): { seq: number; hash: string } {
+		const why = memoryBlocked();
+		if (why) throw new Error(`no audit record can be written (${oneLine(why, 160)})`);
+		append(buildMemoryRecord(e, head?.hash ?? ZERO_HASH, head ? head.seq + 1 : 0, now()));
+		return { seq: head!.seq, hash: head!.hash };
+	}
+	return { start, onPlanFinal, tick, view, covers, memoryBlocked, recordMemory, status: () => ({ head, count, off, notes: [...notes] }), verifyRuns: () => verifyRuns };
 }
 export type Audit = ReturnType<typeof createAudit>;

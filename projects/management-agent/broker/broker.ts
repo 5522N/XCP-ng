@@ -71,7 +71,8 @@ import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { webauthnSelftest } from "./webauthn-selftest.ts";
 // Roadmap 3.2 Task 2: the signed, hash-chained audit trail (audit.ts) and its checks.
-import { activityPlanIds, anchorText, createAudit, loadAuditKey, parseAnchors, publicPem, type Audit } from "./audit.ts";
+import { activityPlanIds, anchorText, createAudit, entryContent, loadAuditKey, memoryFileViewOf, parseAnchors, publicPem, type Audit, type MemoryAuditInput, type PasskeyApproval } from "./audit.ts";
+import { contentHash, createMemory, MemoryError, MATCH_ALERTS_MAX, type MemoryEntry, type MemoryKind, type MemoryStore } from "./memory.ts";
 import { deriveSealKey } from "./policyseal.ts";
 import { auditSelftest } from "./audit-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
@@ -2230,6 +2231,176 @@ const reportsLog = createReportsLog({
 async function reportsErr<T>(fn: () => T | Promise<T>): Promise<T> {
 	try { return await fn(); } catch (e) { if (e instanceof ReportsError) throw new VerbError(e.status, e.message); throw e; }
 }
+// ---------------------------------------------------------------------------------------------------
+// Roadmap 3.3 (incident memory, Task 2): the memory's HTTP routes in three trust classes.
+//   READ   GET /v1/memory (the agent's token): the CURRENT entries (EntryView: no assertion or chain fields) and the
+//          number of open drafts (never their text: drafts are model-written and reach no reader before the owner confirms).
+//          ?search=<text>&duty=&fingerprint= (memory_search) or ?match=<JSON list of alerts> (the triage context);
+//          ?history=<id> answers { history: [...] }, the entry's whole chain in the same shape (the console's Memory tab).
+//   DRAFT  POST /v1/memory/drafts (the agent's token): one draft for the owner's Touch ID; source.by is forced to "triage".
+//   ADMIN  POST /v1/admin/memory/{add,supersede,retract,draft} (the Mac-only admin token, Keychain BROKER_ADMIN_TOKEN, ONLY):
+//          Claude Code's writes, live at once as author "claude-code". Routed BEFORE the agent-token check; any Origin header
+//          is refused (not a browser route), the agent's token gets 403, no token 401, and with no admin token loaded 503.
+// Every write is refused with 503 while the audit trail cannot record it (no audit key, appends off), because the audit
+// records are what prove entries.jsonl was not rewritten (controller ruling 1). A broken memory file (MemoryError 500)
+// answers reads with a clear 500 and refuses writes; it never ends the broker (ruling 3). Nothing here acts: no push is
+// quieted, no alert closed, no plan proposed (Global Constraints).
+// ---------------------------------------------------------------------------------------------------
+/** The memory store (STATE_DIR/memory in main; a scratch folder in the self-test). Null until created: the routes answer 503. */
+let memory: MemoryStore | null = null;
+/** The Mac-only admin token (Keychain BROKER_ADMIN_TOKEN), loaded at start like BROKER_TOKEN and held in memory only: never
+ *  logged, written, returned or put into a job's environment (controller ruling 4). Null: the admin routes answer 503. */
+let adminToken: Buffer | null = null;
+/** Why there is no admin token (the 503's text). */
+let adminTokenNote = "no admin token";
+/** At least this long (memory-admin-token.sh makes 40 characters with secret_new). */
+export const ADMIN_TOKEN_MIN = 32;
+/** The ?match parameter's cap (characters, before parsing): the store reads at most 200 alerts of 4,000 characters anyway. */
+export const MEMORY_MATCH_PARAM_MAX = 400_000;
+/** The ?search text's cap (memory-view.ts memorySearchVerb sends at most 200). */
+export const MEMORY_SEARCH_MAX = 200;
+const MEM = () => { if (!memory) throw new VerbError(503, "the incident memory is not available"); return memory; };
+/** Run a memory call; a MemoryError becomes the broker's VerbError with the same status (400, 404, 409; 500 for a broken file,
+ *  said as such), so the request listener answers it and the broker carries on. */
+function memoryCall<T>(fn: () => T): T {
+	try { return fn(); } catch (e) {
+		if (e instanceof MemoryError) throw new VerbError(e.status, e.status === 500 ? `the incident memory cannot be read or written: ${e.message}` : e.message);
+		throw e;
+	}
+}
+/** One entry as GET /v1/memory serves it: Task 1's MemoryEntry fields under the same names (id, kind, target, reason, author,
+ *  at, draft, match, title, cause, fix, plans, refs) without the owner's passkey assertion and the chain fields prev and hash
+ *  (memory-view.ts entryOf reads the rest field by field; the agent dates an entry by `at`). Exported for the self-test. */
+export function entryView(e: MemoryEntry): Omit<MemoryEntry, "prev" | "hash" | "assertion"> {
+	const { prev: _p, hash: _h, assertion: _a, ...rest } = e;
+	return rest;
+}
+/** GET /v1/memory. */
+function memoryRead(q: URLSearchParams) {
+	const m = MEM();
+	return memoryCall(() => {
+		// ?history=<id>: the whole chain the entry belongs to (entry, supersedes, retract), oldest first, for the console's
+		// Memory tab; an unknown id gives an empty list.
+		const hist = q.get("history");
+		if (hist !== null) {
+			if (!/^m[1-9]\d{0,8}$/.test(hist)) throw new VerbError(400, "history must be an entry id (m<n>)");
+			return { history: m.history(hist).map(entryView) };
+		}
+		let list: MemoryEntry[];
+		const match = q.get("match");
+		if (match !== null) {
+			if (match.length > MEMORY_MATCH_PARAM_MAX) throw new VerbError(400, `match is longer than ${MEMORY_MATCH_PARAM_MAX} characters`);
+			let alerts: unknown;
+			try { alerts = JSON.parse(match); } catch { throw new VerbError(400, "match must be a JSON list of alerts"); }
+			if (!Array.isArray(alerts)) throw new VerbError(400, "match must be a JSON list of alerts");
+			list = m.matching(alerts.slice(0, MATCH_ALERTS_MAX) as any);
+		} else if (q.has("search") || q.has("duty") || q.has("fingerprint")) {
+			const text = q.get("search");
+			if (text !== null && text.length > MEMORY_SEARCH_MAX) throw new VerbError(400, `search is longer than ${MEMORY_SEARCH_MAX} characters`);
+			list = m.search({ text: text ?? undefined, duty: q.get("duty") ?? undefined, fingerprint: q.get("fingerprint") ?? undefined });
+		} else list = m.current();
+		return { current: list.map(entryView), drafts_open: m.openDrafts().length };
+	});
+}
+/** 503 unless the audit trail can record a memory write NOW (checked BEFORE anything is written). */
+function memoryWritable(): void {
+	const why = audit ? audit.memoryBlocked() : "no audit key";
+	if (why) throw new VerbError(503, `memory writes are refused: the audit trail cannot record them (${scrub(why).slice(0, 200)})`);
+}
+/** The six content fields of a request body (the store keeps only known keys and validates them). */
+const contentOf = (b: any) => (b && typeof b === "object" && !Array.isArray(b) ? { match: b.match, title: b.title, cause: b.cause, fix: b.fix, plans: b.plans, refs: b.refs } : b);
+/**
+ * THE memory write path (Claude Code's admin writes here; Task 3's owner confirmations reuse it): refuse unless the audit trail
+ * can record (503) and the entries file verifies (500); run `write`, which appends the entries; then ONE audit memory record for
+ * all of them. If that record fails, the entries stay written WITHOUT their record: the answer is a 500 naming them, the
+ * broker log and LOG.md say so, and the audit verify flags them until the owner looks. Nothing ever signs them later (a
+ * catch-up at start would also sign an append made without the broker). `rec` for an owner batch carries the draft ids, the
+ * verified assertion and the content hash the owner signed (Task 3 checks it equals the entries' content hash before writing).
+ */
+export async function memoryWrite(write: (m: MemoryStore) => MemoryEntry[],
+	rec: { author: "claude-code" } | { author: "owner"; drafts: string[]; assertion: PasskeyApproval; content_hash: string }): Promise<MemoryEntry[]> {
+	memoryWritable();
+	const m = MEM();
+	const written = memoryCall(() => {
+		const v = m.verifyFile();
+		if (!v.ok) throw new MemoryError(500, `memory file is broken: ${v.why}`);
+		return write(m);
+	});
+	if (!written.length) return written;
+	const input: MemoryAuditInput = rec.author === "owner"
+		? { ids: written.map((e) => e.id), entry_hashes: written.map((e) => e.hash), content_hash: rec.content_hash, author: "owner", drafts: rec.drafts, assertion: rec.assertion }
+		: { ids: written.map((e) => e.id), entry_hashes: written.map((e) => e.hash), content_hash: contentHash(written.map((e) => entryContent(e))), author: "claude-code" };
+	try { audit!.recordMemory(input); }
+	catch (e: any) {
+		const ids = written.map((x) => x.id).join(", ");
+		const why = scrub(String(e?.message ?? e)).replace(/[\u0000-\u001f\u007f-\u009f]+/g, " ").slice(0, 200);
+		console.error(`${new Date().toISOString()} memory: ${ids} written WITHOUT an audit record (${why})`);
+		await logmd(`Memory written without its audit record** (broker): ${ids} by ${rec.author}; the audit verify will flag ${written.length === 1 ? "it" : "them"} until the owner looks (${why}).`).catch(() => false);
+		throw new VerbError(500, `${ids} ${written.length === 1 ? "was" : "were"} written, but the audit record failed (${why}); the audit verify will flag ${written.length === 1 ? "it" : "them"}`);
+	}
+	return written;
+}
+/** POST /v1/memory/drafts (agent token) and POST /v1/admin/memory/draft (admin token): one draft, 201 { id }. The source's
+ *  `by` is decided HERE from the route, never by the body: triage on the agent's route, claude-code on the admin route. */
+function memoryDraftWrite(b: any, by: "triage" | "claude-code"): { id: string } {
+	memoryWritable();
+	const m = MEM();
+	const src = b && typeof b === "object" && b.source && typeof b.source === "object" ? b.source : {};
+	const conversation = typeof src.conversation === "string" ? src.conversation : by === "claude-code" ? "claude-code" : src.conversation;
+	const source = { conversation, by, ...(src.submission !== undefined ? { submission: src.submission } : {}) };
+	return memoryCall(() => {
+		// A broken entries file refuses every write, drafts too (ruling 3): nothing is added beside a file the owner must look at.
+		const v = m.verifyFile();
+		if (!v.ok) throw new MemoryError(500, `memory file is broken: ${v.why}`);
+		// The agent files new-entry drafts only; Claude Code may also draft a supersede or retract for the owner's Touch ID.
+		if (by === "triage") return { id: m.addDraft(contentOf(b), source).id };
+		const kind: MemoryKind = b?.kind === "supersede" || b?.kind === "retract" ? b.kind : "entry";
+		if (b?.kind !== undefined && b.kind !== kind) throw new MemoryError(400, "kind must be entry, supersede or retract");
+		return { id: m.addDraft(kind === "retract" ? null : contentOf(b), source, { kind, ...(kind !== "entry" ? { target: b?.target } : {}), ...(b?.reason !== undefined ? { reason: b.reason } : {}) }).id };
+	});
+}
+/** POST /v1/admin/memory/{add,supersede,retract}: one Claude Code entry, 201 { id }. Bodies: add = MemoryContent; supersede =
+ *  MemoryContent & { target, reason? }; retract = { target, reason }. */
+async function memoryAdminWrite(verb: "add" | "supersede" | "retract", b: any): Promise<{ id: string }> {
+	if (!b || typeof b !== "object" || Array.isArray(b)) throw new VerbError(400, "the body must be a JSON object");
+	const [e] = await memoryWrite((m) => [verb === "add" ? m.append("entry", contentOf(b), { author: "claude-code" })
+		: verb === "supersede" ? m.append("supersede", contentOf(b), { author: "claude-code", target: b.target, ...(b.reason !== undefined ? { reason: b.reason } : {}) })
+		: m.append("retract", null, { author: "claude-code", target: b.target, reason: b.reason })], { author: "claude-code" });
+	return { id: e.id };
+}
+/** Who may use an admin route, in this order (Review Focus 3): an Origin header 403 (a browser, whatever the token); no
+ *  Authorization 401; the agent's token 403 (it can never write memory); no admin token loaded 503; the admin token (compared
+ *  with timingSafeEqual) passes; anything else 401. Null = allowed. Exported for the self-test. */
+export function adminAuth(req: IncomingMessage, agentToken: Buffer, admin: Buffer | null = adminToken): { status: number; error: string } | null {
+	if (req.headers.origin !== undefined) return { status: 403, error: "admin routes are refused to browsers (the request carried an Origin header)" };
+	const raw = String(req.headers.authorization ?? "");
+	if (!raw) return { status: 401, error: "missing bearer token" };
+	const got = Buffer.from(raw.replace(/^Bearer /, ""));
+	if (got.length === agentToken.length && timingSafeEqual(got, agentToken)) return { status: 403, error: "this token cannot use the admin routes (Mac-only admin token required)" };
+	if (!admin) return { status: 503, error: adminTokenNote };
+	if (got.length === admin.length && timingSafeEqual(got, admin)) return null;
+	return { status: 401, error: "wrong admin token" };
+}
+/** One admin request (the listener has matched /v1/admin/): auth, then the verb. Answers itself; returns the status sent. */
+async function adminHandle(req: IncomingMessage, res: ServerResponse, url: URL, agentToken: Buffer): Promise<number> {
+	const bad = adminAuth(req, agentToken);
+	if (bad) { send(res, bad.status, { error: bad.error }); return bad.status; }
+	const m = url.pathname.match(/^\/v1\/admin\/memory\/(add|supersede|retract|draft)$/);
+	if (!m) { send(res, 404, { error: `no admin verb ${url.pathname}` }); return 404; }
+	if (req.method !== "POST") { send(res, 405, { error: "admin verbs are POST only" }); return 405; }
+	const body = await readBody(req);
+	const out = m[1] === "draft" ? memoryDraftWrite(body, "claude-code") : await memoryAdminWrite(m[1] as "add" | "supersede" | "retract", body);
+	send(res, 201, out);
+	return 201;
+}
+/** The incident memory's store over `dir` (main: STATE_DIR/memory; self-test: scratch). Plan ids are checked against the plan
+ *  files of `planDir`; text goes through the broker's scrubber before storage. */
+function memoryStoreAt(dir: string, planDir: string): MemoryStore {
+	return createMemory(dir, { now: () => new Date(), scrub: (t: string) => scrub(t), planExists: (id: string) => /^p-[a-z0-9]{10,40}$/.test(id) && existsSync(join(planDir, `${id}.json`)) });
+}
+/** The audit verify's reader of the memory file (controller ruling 1): the store's own reader, through memoryFileViewOf. */
+const auditMemoryView = () => { if (!memory) throw new Error("the incident memory is not loaded"); return memoryFileViewOf(memory); };
+
 const HW = () => { if (!hardware) throw new VerbError(503, "the hardware monitor is not running (HARDWARE_OFF=1?)"); return hardware; };
 const P = () => { if (!plans) throw new VerbError(503, "plans are not available"); return plans; };
 const PLAN = "(p-[a-z0-9]{10,40})";
@@ -2365,12 +2536,14 @@ const ROUTES: [RegExp, Route][] = [
 	[/^\/v1\/audit$/, (q) => (audit ? audit.view(20, q.get("verify") === "1" ? passkeyVerifyInput() : undefined)
 		: { key: false, appending: false, note: "no audit key", notes: [], head: null, count: 0, torn: null, records: [] })],
 	[/^\/v1\/plans$/, (q) => { const w = routeWindow(q); return w ? P().listWindow(w.from, w.to, q.get("status") ?? undefined) : P().list(q.get("status") ?? undefined); }],
+	// Roadmap 3.3: the incident memory's current entries and the open drafts' COUNT (memoryRead; never a draft's text).
+	[/^\/v1\/memory$/, (q) => memoryRead(q)],
 	// Phase 10 stage 3: delegated windows, newest first (?open=1: only the open ones).
 	[/^\/v1\/delegations$/, (q) => (q.get("open") === "1" ? W().open() : W().list())],
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps", "/v1/capacity", "/v1/restores", "/v1/bios", "/v1/audit"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps", "/v1/capacity", "/v1/restores", "/v1/bios", "/v1/audit", "/v1/memory"];
 // Roadmap 3.2 Task 3: the broker's approval page and its tokenless /ceremony/ routes (ceremony.ts). Routed in startServer
 // BEFORE the bearer-token check; Host, Origin and Sec-Fetch-Site rules, the fixed static list and the rate limit live there.
 // Everything is read through these closures at request time (`wa`, `plans` and `audit` are replaced in the self-test).
@@ -2480,9 +2653,13 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			// Roadmap 3.2 Task 3: the approval page (/approve/…) and its JSON (/ceremony/…) need no token: the owner's Touch ID at
 			// the broker's own origin is what approves (ceremony.ts holds every rule). It answers every fault itself.
 			if (isCeremonyPath(url.pathname)) { status = await ceremony.handle(req, res, url, ceremonyBlocked); return; }
+			// Roadmap 3.3: the admin routes take ONLY the Mac-only admin token, so they are routed before the agent-token check.
+			if (url.pathname.startsWith("/v1/admin/")) { status = await adminHandle(req, res, url, tok); return; }
 			if (!tokenOk(req, tok)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
 			// Roadmap 3.2 stage 2: the console's approve and passkey routes are gone; say where approving moved (410).
 			if (GONE_ROUTES.some((re) => re.test(url!.pathname))) { status = 410; return send(res, 410, { error: CONSOLE_APPROVE_GONE }); }
+			// Roadmap 3.3: the agent's memory draft answers 201 (POST_ROUTES always answer 200).
+			if (req.method === "POST" && url.pathname === "/v1/memory/drafts") { const out = memoryDraftWrite(await readBody(req), "triage"); status = 201; return send(res, 201, out); }
 			if (req.method === "POST") {
 				for (const [re, route] of POST_ROUTES) {
 					const m = url.pathname.match(re);
@@ -2565,6 +2742,156 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			resolve(s);
 		});
 	}));
+}
+
+/** Roadmap 3.3 (incident memory, Task 2): the memory routes through the REAL server, in their three trust classes, on the
+ *  self-test's scratch store, scratch audit trail and scratch admin token (nothing live, no Keychain). Review Focus 3 and 4. */
+async function memoryRouteChecks(check: (n: string, ok: boolean, d?: string) => void, port: number, token: string, adminTok: string, dir: string,
+	get: (p: string, tok?: string | null) => Promise<{ status: number; text: string }>) {
+	const req = async (method: string, p: string, body: unknown, headers: Record<string, string>) => {
+		const r = await fetch(`http://127.0.0.1:${port}${p}`, { method, headers: { "content-type": "application/json", ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+		const text = await r.text();
+		let json: any; try { json = JSON.parse(text); } catch { json = undefined; }
+		return { status: r.status, text, json };
+	};
+	const A = { authorization: `Bearer ${adminTok}` }, T = { authorization: `Bearer ${token}` };
+	const c = (n: number, over: Record<string, unknown> = {}) => ({ match: { duty: "health", pattern: `selftest memory ${n}` }, title: `Selftest lesson ${n}`, cause: `Cause ${n}.`, fix: `Fix ${n}.`, plans: [], refs: [], ...over });
+	const m = memory!;
+	const entriesFile = join(dir, "state", "memory", "entries.jsonl");
+	// ---- the admin route's trust classes (nothing may be written by any of these) ----
+	const none = await req("POST", "/v1/admin/memory/add", c(1), {});
+	const agent = await req("POST", "/v1/admin/memory/add", c(1), T);
+	const origin = await req("POST", "/v1/admin/memory/add", c(1), { ...A, origin: "http://localhost:8471" });
+	const wrong = await req("POST", "/v1/admin/memory/add", c(1), { authorization: `Bearer ${"x".repeat(40)}` });
+	const getAdmin = await req("GET", "/v1/admin/memory/add", undefined, A);
+	const unknownVerb = await req("POST", "/v1/admin/memory/approve", c(1), A);
+	const adminOnRead = await get("/v1/memory", adminTok);
+	check("memory route: admin routes refuse no token (401), the agent's token (403), any Origin header even with the admin token (403), a wrong token (401); GET is 405, an unknown verb 404",
+		none.status === 401 && agent.status === 403 && origin.status === 403 && wrong.status === 401 && getAdmin.status === 405 && unknownVerb.status === 404,
+		[none, agent, origin, wrong, getAdmin, unknownVerb].map((r) => r.status).join(","));
+	check("memory route: the admin token is not the agent's token: on a /v1/ route it is refused (401)", adminOnRead.status === 401, String(adminOnRead.status));
+	{
+		const saved = adminToken; adminToken = null;
+		const noAdmin = await req("POST", "/v1/admin/memory/add", c(1), A);
+		const agentStill = await req("POST", "/v1/admin/memory/add", c(1), T);
+		adminToken = saved;
+		check("memory route: with no admin token loaded the admin routes answer 503 with the reason (the agent's token still 403)", noAdmin.status === 503 && /admin token/.test(String(noAdmin.json?.error)) && agentStill.status === 403, `${noAdmin.status} ${noAdmin.text.slice(0, 120)} ${agentStill.status}`);
+	}
+	check("memory route: nothing was written by a refused request", !existsSync(entriesFile) && m.current().length === 0);
+	// ---- Claude Code writes (admin token): live at once, author claude-code, one audit memory record each ----
+	const add = await req("POST", "/v1/admin/memory/add", c(1), A);
+	const e1 = m.current().find((e) => e.id === "m1");
+	check("memory route: the admin token adds an entry: 201 { id: m1 }, stored as author claude-code with no draft or assertion",
+		add.status === 201 && add.json?.id === "m1" && e1?.author === "claude-code" && e1.draft === undefined && e1.assertion === undefined && e1.title === "Selftest lesson 1", `${add.status} ${add.text.slice(0, 200)}`);
+	const sup = await req("POST", "/v1/admin/memory/supersede", { ...c(2), target: "m1", reason: "better wording" }, A);
+	const ret = await req("POST", "/v1/admin/memory/retract", { target: "m2", reason: "proved wrong" }, A);
+	const add3 = await req("POST", "/v1/admin/memory/add", c(3, { match: { fingerprints: ["0123456789abcdef"], duty: "health", pattern: "selftest memory 3" }, plans: [] }), A);
+	check("memory route: supersede (201 m2) and retract (201 m3) of Claude Code's own entries; a new entry m4; the current view holds only m4",
+		sup.status === 201 && sup.json?.id === "m2" && ret.status === 201 && ret.json?.id === "m3" && add3.status === 201 && add3.json?.id === "m4" && m.current().map((e) => e.id).join() === "m4",
+		[sup, ret, add3].map((r) => `${r.status} ${r.text.slice(0, 100)}`).join(" | "));
+	const tooLong = await req("POST", "/v1/admin/memory/add", c(5, { title: "t".repeat(101) }), A);
+	const badPlan = await req("POST", "/v1/admin/memory/add", c(5, { plans: ["p-nosuchplan000"] }), A);
+	const staleTarget = await req("POST", "/v1/admin/memory/retract", { target: "m1", reason: "x" }, A);
+	const notJson = await fetch(`http://127.0.0.1:${port}/v1/admin/memory/add`, { method: "POST", headers: { ...A, "content-type": "application/json" }, body: "{not json" }).then((r) => r.status);
+	check("memory route: over-limit text 400, an unknown plan 400, retracting a superseded entry 409, a body that is not JSON 400; nothing more written",
+		tooLong.status === 400 && /title/.test(String(tooLong.json?.error)) && badPlan.status === 400 && staleTarget.status === 409 && notJson === 400 && m.verifyFile().count === 4,
+		`${tooLong.status} ${badPlan.status} ${staleTarget.status} ${notJson} ${m.verifyFile().count}`);
+	const av = await get("/v1/audit?verify=1");
+	let avj: any; try { avj = JSON.parse(av.text); } catch { avj = null; }
+	check("memory route: each Claude Code write is one audit memory record (via claude-code) and the full verify compares entries.jsonl (ok, memory_file checked, 4 Claude Code records)",
+		avj?.verify?.ok === true && avj?.verify?.memory_file === "checked" && avj?.verify?.counts?.claude_code === 4 && avj?.records?.[0]?.outcome === "memory" && avj?.records?.[0]?.approval?.via === "claude-code",
+		JSON.stringify(avj?.verify).slice(0, 300));
+	// ---- drafts: the agent's route forces source.by triage; the admin route's by is claude-code; limits are 409 ----
+	const plantedTitle = "PLANTED draft title never served";
+	const d1 = await req("POST", "/v1/memory/drafts", { ...c(6, { title: plantedTitle, match: { fingerprints: ["fedcba9876543210"] } }), source: { conversation: "triage", by: "claude-code" } }, T);
+	const dDup = await req("POST", "/v1/memory/drafts", { ...c(7, { match: { fingerprints: ["fedcba9876543210"] } }), source: { conversation: "triage" } }, T);
+	const d2 = await req("POST", "/v1/admin/memory/draft", { kind: "retract", target: "m4", reason: "owner to judge" }, A);
+	const dNoTok = await req("POST", "/v1/memory/drafts", { ...c(8), source: { conversation: "triage" } }, {});
+	const dAdminOnAgent = await req("POST", "/v1/memory/drafts", { ...c(8), source: { conversation: "triage" } }, A);
+	check("memory route: the agent's token files a draft (201 d1) whose source.by is triage whatever the body says; a second open draft for the same fingerprint 409; the admin draft route files a retract draft as claude-code (201 d2); no token or the admin token on the agent's route 401",
+		d1.status === 201 && d1.json?.id === "d1" && m.getDraft("d1")?.source.by === "triage" && dDup.status === 409 && d2.status === 201 && d2.json?.id === "d2" && m.getDraft("d2")?.source.by === "claude-code" && m.getDraft("d2")?.kind === "retract"
+			&& dNoTok.status === 401 && dAdminOnAgent.status === 401,
+		[d1, dDup, d2].map((r) => `${r.status} ${r.text.slice(0, 100)}`).join(" | ") + ` ${dNoTok.status} ${dAdminOnAgent.status}`);
+	const agentAdd = await req("POST", "/v1/memory/drafts", { ...c(9), source: { conversation: "triage" }, author: "owner", assertion: { purpose: "x" } }, T);
+	check("memory route: an author or assertion in a draft body is ignored (drafts are never entries; the current view is unchanged)", agentAdd.status === 201 && m.current().map((e) => e.id).join() === "m4", `${agentAdd.status}`);
+	// ---- GET /v1/memory: current entries as EntryView, the drafts' COUNT only ----
+	const g = await get("/v1/memory");
+	let gj: any; try { gj = JSON.parse(g.text); } catch { gj = null; }
+	const row = gj?.current?.[0];
+	check("memory route: GET /v1/memory serves { current, drafts_open }: m4 in MemoryEntry's field names without prev, hash or assertion; drafts_open 3; never a draft's text",
+		g.status === 200 && gj?.current?.length === 1 && row?.id === "m4" && row?.author === "claude-code" && row?.kind === "entry" && typeof row?.at === "string" && !("prev" in row) && !("hash" in row) && !("assertion" in row)
+			&& ["match", "title", "cause", "fix", "plans", "refs"].every((k) => k in row)
+			&& gj?.drafts_open === 3 && !g.text.includes(plantedTitle) && !g.text.includes("owner to judge"), g.text.slice(0, 300));
+	const qs = await Promise.all([get("/v1/memory?search=lesson%203"), get("/v1/memory?duty=HEALTH"), get("/v1/memory?fingerprint=0123456789abcdef"), get("/v1/memory?search=nothing%20like%20this"),
+		get(`/v1/memory?match=${encodeURIComponent(JSON.stringify([{ duty: "health", text: "x", fingerprint: "0123456789abcdef" }]))}`),
+		get(`/v1/memory?match=${encodeURIComponent(JSON.stringify([{ duty: "health", text: "A Selftest  Memory 3 line", fingerprint: "" }]))}`),
+		get(`/v1/memory?match=${encodeURIComponent(JSON.stringify([{ duty: "logs", text: "selftest memory 3", fingerprint: "" }]))}`),
+		get("/v1/memory?match=not-json"), get(`/v1/memory?search=${"a".repeat(201)}`)]);
+	const ids = (r: { text: string }) => { try { return (JSON.parse(r.text).current ?? []).map((e: any) => e.id).join(); } catch { return "?"; } };
+	check("memory route: ?search, ?duty, ?fingerprint and ?match (fingerprint exact, duty+pattern) answer through the store; a non-matching query is empty; bad match JSON or an over-long search is 400",
+		ids(qs[0]) === "m4" && ids(qs[1]) === "m4" && ids(qs[2]) === "m4" && ids(qs[3]) === "" && ids(qs[4]) === "m4" && ids(qs[5]) === "m4" && ids(qs[6]) === "" && qs[7].status === 400 && qs[8].status === 400,
+		qs.map((r) => `${r.status}:${ids(r)}`).join(" "));
+	{
+		// Coordinator addition: ?history=<id> gives the entry's whole chain (m1 superseded by m2, retracted by m3) in the same shape.
+		const h = await get("/v1/memory?history=m2"), hu = await get("/v1/memory?history=m99"), hb = await get("/v1/memory?history=d1");
+		let hj: any; try { hj = JSON.parse(h.text); } catch { hj = null; }
+		const kinds = (hj?.history ?? []).map((e: any) => `${e.id}:${e.kind}${e.target ? `>${e.target}` : ""}`).join(",");
+		check("memory route: GET /v1/memory?history=m2 answers { history } with the whole chain m1, m2 (supersede of m1), m3 (retract of m2), without prev, hash or assertion; an unknown id is empty; a non-entry id 400",
+			h.status === 200 && kinds === "m1:entry,m2:supersede>m1,m3:retract>m2" && hj.history.every((e: any) => !("hash" in e) && !("prev" in e) && !("assertion" in e)) && hj.history[2]?.reason === "proved wrong"
+				&& JSON.parse(hu.text)?.history?.length === 0 && hb.status === 400, `${h.status} ${kinds} ${hu.text.slice(0, 60)} ${hb.status}`);
+	}
+	// ---- no audit key: every memory write 503, nothing written ----
+	{
+		const saved = audit;
+		audit = createAudit({ file: join(dir, "state", "audit", "nokey.jsonl"), pubFile: join(dir, "state", "audit", "key.pub"), key: null, keyNote: "no audit key (selftest)", planDir: join(dir, "state", "plans"), warn: () => {} });
+		audit.start();
+		const before = m.verifyFile().count, draftsBefore = m.drafts().length;
+		const w = await Promise.all([req("POST", "/v1/admin/memory/add", c(10), A), req("POST", "/v1/admin/memory/supersede", { ...c(10), target: "m4" }, A),
+			req("POST", "/v1/admin/memory/retract", { target: "m4", reason: "x" }, A), req("POST", "/v1/admin/memory/draft", c(10), A),
+			req("POST", "/v1/memory/drafts", { ...c(11), source: { conversation: "triage" } }, T)]);
+		audit = saved;
+		const read = await get("/v1/memory");
+		check("memory route: with no audit key every memory write (add, supersede, retract, both draft routes) is 503 and nothing is written; reads still answer",
+			w.every((r) => r.status === 503 && /audit/.test(String(r.json?.error))) && m.verifyFile().count === before && m.drafts().length === draftsBefore && read.status === 200,
+			w.map((r) => r.status).join(","));
+	}
+	// ---- a broken entries file: reads 500 with a clear text, writes refused, the broker carries on (ruling 3) ----
+	{
+		const original = readFileSync(entriesFile, "utf8");
+		writeFileSync(entriesFile, `${original}{"id":"m5","torn`);
+		const r = await get("/v1/memory");
+		const w = await req("POST", "/v1/admin/memory/add", c(12), A);
+		const d = await req("POST", "/v1/memory/drafts", { ...c(12), source: { conversation: "triage" } }, T);
+		const ping = await get("/v1/ping");
+		const v = await get("/v1/audit?verify=1");
+		let vj: any; try { vj = JSON.parse(v.text); } catch { vj = null; }
+		writeFileSync(entriesFile, original);
+		check("memory route: a torn entries.jsonl answers GET /v1/memory 500 with a clear text, refuses admin writes (500) and drafts (500); the broker still answers; the audit verify flags the file",
+			r.status === 500 && /incident memory cannot be read or written: memory file is broken/.test(String(JSON.parse(r.text)?.error)) && w.status === 500 && d.status === 500 && ping.status === 200
+				&& vj?.verify?.ok === false && vj?.verify?.kind === "integrity" && /entries.jsonl/.test(String(vj?.verify?.why)),
+			`${r.status} ${r.text.slice(0, 160)} ${w.status} ${d.status} ${ping.status} ${JSON.stringify(vj?.verify).slice(0, 160)}`);
+		const back = await get("/v1/memory");
+		check("memory route: with the file restored the memory reads again", back.status === 200 && ids(back) === "m4", back.text.slice(0, 120));
+	}
+	// ---- controller ruling 4: the admin token's NAME is nowhere the container is built from, nor in the jobs' environment ----
+	{
+		const agentDir = join(dirname(fileURLToPath(import.meta.url)), "..", "agent");
+		const hits: string[] = [];
+		let files = 0;
+		const walk = (d: string) => {
+			for (const ent of readdirSync(d, { withFileTypes: true })) {
+				if (ent.name === "node_modules" || ent.name === ".git") continue; // dependencies (a link to the live checkout's), not the agent's own files
+				const f = join(d, ent.name);
+				if (ent.isDirectory()) walk(f);
+				else if (ent.isFile()) { files++; try { if (statSync(f).size < 20 * 1024 * 1024 && readFileSync(f).includes("BROKER_ADMIN_TOKEN")) hits.push(f.slice(agentDir.length + 1)); } catch { /* unreadable: skipped */ } }
+			}
+		};
+		walk(agentDir);
+		const upSh = readFileSync(join(agentDir, "up.sh"), "utf8");
+		check("memory ruling 4: the name BROKER_ADMIN_TOKEN appears in no file under agent/ (up.sh, compose.yaml and the Dockerfile included), and not in the broker's job environment",
+			files > 50 && hits.length === 0 && !upSh.includes("BROKER_ADMIN_TOKEN") && !Object.keys(ENV).some((k) => k.includes("ADMIN_TOKEN")) && !Object.values(ENV).some((v) => v === adminTok),
+			hits.length ? `named in ${hits.slice(0, 5).join(", ")}` : `${files} files`);
+	}
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -2836,10 +3163,15 @@ async function selftest(): Promise<number> {
 		const ak = generateKeyPairSync("ed25519").privateKey;
 		mkdirSync(join(dir, "state", "audit"), { recursive: true });
 		writeFileSync(join(dir, "state", "audit", "key.pub"), publicPem(ak));
+		// Roadmap 3.3 (Task 2): a scratch incident memory and a scratch admin token (random, never the Keychain's), so the
+		// audit verify compares the scratch entries file and the admin routes can be driven end to end.
+		memory = memoryStoreAt(join(dir, "state", "memory"), join(dir, "state", "plans"));
 		audit = createAudit({ file: join(dir, "state", "audit", "chain.jsonl"), pubFile: join(dir, "state", "audit", "key.pub"), key: ak, planDir: join(dir, "state", "plans"),
-			scrub: (t: string) => scrub(t), logmd: async () => true, logText: () => "", warn: () => {} });
+			scrub: (t: string) => scrub(t), logmd: async () => true, logText: () => "", warn: () => {}, memory: auditMemoryView, verifyCacheMs: 0 });
 		audit.start();
 	}
+	const adminTok = randomBytes(20).toString("hex");
+	adminToken = Buffer.from(adminTok);
 	const server = await startServer(token, 0);
 	const port = (server.address() as any).port;
 	const get = async (p: string, tok: string | null = token) => {
@@ -2933,6 +3265,7 @@ async function selftest(): Promise<number> {
 		check("route /v1/audit: head, count, records and a verify result (scratch trail with its genesis record)",
 			a.status === 200 && aj?.key === true && aj?.appending === true && aj?.count === 1 && aj?.head?.seq === 0 && aj?.records?.[0]?.outcome === "genesis" && aj?.verify?.ok === true, a.text.slice(0, 300));
 	}
+	await memoryRouteChecks(check, port, token, adminTok, dir, get);
 	{
 		// Roadmap 3.2 Task 3: the tokenless surface through the REAL server (routed before the bearer token; JSON through send(),
 		// so through the reply scrubber), on the route store (scratch plans folder) and the scratch passkey store `wa` (empty
@@ -4543,6 +4876,18 @@ if (process.argv.includes("--selftest")) {
 	// Approval follow-up 2 (P2): the one pair of signal handlers (they used to live in startMetrics, so METRICS_OFF=1 had none).
 	process.on("SIGTERM", () => stopBroker(143));
 	process.on("SIGINT", () => stopBroker(130));
+	// Roadmap 3.3: the incident memory's store (nothing is read or written until a route asks) and the Mac-only admin token,
+	// through the same Keychain loader as BROKER_TOKEN, held in memory only. None, too short or equal to BROKER_TOKEN: the admin
+	// routes answer 503 with the reason (never the value).
+	memory = memoryStoreAt(join(STATE_DIR, "memory"), join(STATE_DIR, "plans"));
+	{
+		const t = await secretGet("BROKER_ADMIN_TOKEN");
+		if (!t) adminTokenNote = "no admin token (BROKER_ADMIN_TOKEN is not in the Keychain: scripts/memory-admin-token.sh create, with the owner's OK)";
+		else if (t.length < ADMIN_TOKEN_MIN) adminTokenNote = `no admin token: BROKER_ADMIN_TOKEN is shorter than ${ADMIN_TOKEN_MIN} characters (scripts/memory-admin-token.sh check)`;
+		else if (t === token) adminTokenNote = "no admin token: BROKER_ADMIN_TOKEN equals BROKER_TOKEN, which the container also holds (scripts/memory-admin-token.sh check)";
+		else adminToken = Buffer.from(t);
+		if (!adminToken) console.error(`${new Date().toISOString()} memory: ${adminTokenNote}; Claude Code's memory writes answer 503`);
+	}
 	// Roadmap 3.2 (Task 2): the audit trail, BEFORE the plan store (its first settle may finish plans). The key comes from the
 	// Keychain through the same loader as BROKER_TOKEN and is held in memory only; with none (the first deploy creates it with
 	// audit-key.sh, owner's OK) or an unusable one, the broker starts as before and records nothing (GET /v1/audit says why).
@@ -4554,7 +4899,7 @@ if (process.argv.includes("--selftest")) {
 		if (keyNote) console.error(`${new Date().toISOString()} audit: ${keyNote}; plans are not recorded until it is fixed (the late replay catches up then)`);
 		audit = createAudit({ file: join(STATE_DIR, "audit", "chain.jsonl"), pubFile: join(STATE_DIR, "audit", "key.pub"), key, keyNote, planDir: join(STATE_DIR, "plans"),
 			scrub: (t: string) => scrub(t), logmd, logText: () => { try { return readFileSync(join(PROJECT, "LOG.md"), "utf8"); } catch { return ""; } },
-			referenced: (since: string) => activityPlanIds(STATE_DIR, since) });
+			referenced: (since: string) => activityPlanIds(STATE_DIR, since), memory: auditMemoryView });
 		audit.start();
 		// Approval follow-up 2 (P1): the policy seal key from the same audit key. Without one, policy approvals are made and run
 		// unsealed (only those this start made: plans.ts sealRefusal); said once here, in LOG.md and the broker log.

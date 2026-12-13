@@ -23,7 +23,9 @@ import {
 	activityPlanIds, anchorText, appendRecord, AUDIT_ORIGINS, buildRecord, createAudit, genesisRecord, loadAuditKey, parseAnchors, publicPem,
 	readChain, recordHash, replayLate, sealRecord, verifyChain, ZERO_HASH, type AuditRecord, type PlanLike, type UnsealedRecord,
 	lightApproval, policyRuleOf, VERIFY_CACHE_MS, approvalOf,
+	buildMemoryRecord, memoryPurpose, memoryFileViewOf, MEMORY_ORIGIN, type MemoryFileView,
 } from "./audit.ts";
+import { contentHash, createMemory, entryHash, type MemoryContent } from "./memory.ts";
 import { planDigest } from "./canonical.ts";
 import { keepAssertion } from "./plans.ts";
 import { world } from "./plans-selftest.ts";
@@ -627,5 +629,151 @@ export async function auditSelftest(check: Check) {
 			const vk = (a4.view(1, { credentials: [], retiredError: "damaged" }) as any).verify;
 			check("F4: a changed key.pub invalidates the cache (the new key does not verify the chain)", runs() === 7 && vk?.ok === false && vk.kind === "integrity", JSON.stringify(vk).slice(0, 200));
 		}
+		// ---- roadmap 3.3 (incident memory, Task 2): memory records ----
+		await memoryRecordChecks(check, root, key, other, pk, chain, creds, now);
 	} finally { rmSync(root, { recursive: true, force: true }); }
+}
+
+/** Roadmap 3.3 Task 2: the audit trail's `memory` records (audit.ts buildMemoryRecord, verifyChain, createAudit.recordMemory),
+ *  against a REAL memory store (memory.ts) in the scratch folder. Controller ruling 1: each record carries every written entry's
+ *  hash and the verify compares them with entries.jsonl, so an unkeyed rewrite or append of the file is caught. */
+async function memoryRecordChecks(check: Check, root: string, key: KeyObject, other: KeyObject, pk: ReturnType<typeof passkey>, liveChain: AuditRecord[], creds: Credential[], _fixed: Date) {
+	// The real clock: the owner's confirmation must be younger than the scratch passkey's registration (F2's time bound).
+	const now = new Date();
+	const pub = (await import("node:crypto")).createPublicKey(key);
+	// The 3.2 live-shaped chain (genesis + plan records) verifies unchanged, with and without an (empty) memory file.
+	const plain = verifyChain(liveChain, pub, creds, []);
+	const withEmpty = verifyChain(liveChain, pub, creds, [], { memory: { entries: [], why: null } });
+	check("memory 3.3: the 3.2 live-shaped chain (genesis + plan records) still verifies; with no memory file given the memory comparison says \"not checked\", with an empty one \"checked\"",
+		plain.ok && plain.memory_file === "not checked" && plain.counts.memory === 0 && withEmpty.ok && withEmpty.memory_file === "checked", `${failText(plain)} | ${failText(withEmpty)}`);
+
+	const mdir = join(root, "memory");
+	const store = createMemory(mdir, { now: () => now, scrub: (t) => t, planExists: () => true });
+	const c = (n: number): MemoryContent => ({ match: { duty: "health", pattern: `selftest pattern ${n}` }, title: `Lesson ${n}`, cause: `Cause ${n}.`, fix: `Fix ${n}.`, plans: [], refs: [] });
+	const view = (): MemoryFileView => memoryFileViewOf(store);
+	// m1: a Claude Code write (admin token): one record, via claude-code.
+	const e1 = store.append("entry", c(1), { author: "claude-code" });
+	const r1 = buildMemoryRecord({ ids: [e1.id], entry_hashes: [e1.hash], content_hash: contentHash([c(1)]), author: "claude-code" }, "", 0, now);
+	// m2, m3: one owner batch (drafts d1, d2), confirmed with ONE Touch ID at the broker's origin over the batch's content hash.
+	const batchHash = contentHash([c(2), c(3)]);
+	const v = pk.approve(memoryPurpose(["d2", "d1"], batchHash), ORIGIN_BROKER);
+	const assertion = { via: "passkey" as const, credential: v.credential.id, purpose: v.purpose, nonce: v.nonce, origin: ORIGIN_BROKER, ...v.raw, approved_at: now.toISOString() };
+	const e2 = store.append("entry", c(2), { author: "owner", draft: "d1", assertion });
+	const e3 = store.append("entry", c(3), { author: "owner", draft: "d2", assertion });
+	const r2 = buildMemoryRecord({ ids: [e2.id, e3.id], entry_hashes: [e2.hash, e3.hash], content_hash: batchHash, author: "owner", drafts: ["d2", "d1"], assertion }, "", 0, now);
+	const mchain = chainOf([...liveChain.map(({ hash: _h, sig: _s, ...u }) => u as UnsealedRecord), r1, r2], key);
+	const mv = view();
+	const good = verifyChain(mchain, pub, creds, [], { memory: mv });
+	check("memory 3.3: a chain with a Claude Code memory record and an owner batch record verifies against entries.jsonl (counts memory 2: owner 1, claude-code 1; plans' passkey count unchanged)",
+		good.ok && good.memory_file === "checked" && good.counts.memory === 2 && good.counts.memory_owner === 1 && good.counts.claude_code === 1 && good.counts.passkey === 2 && mv.entries.length === 3 && mv.why === null,
+		`${failText(good)} ${JSON.stringify((good as any).counts)}`);
+	check("memory 3.3: the records hold the entry ids, EVERY written entry's hash in id order, the content hash, and the owner's draft ids sorted by number; the purpose names the drafts",
+		JSON.stringify((r2.resolved as any).ids) === '["m2","m3"]' && JSON.stringify((r2.resolved as any).entry_hashes) === JSON.stringify([e2.hash, e3.hash]) && JSON.stringify((r2.resolved as any).drafts) === '["d1","d2"]'
+		&& (r2.approval as any).purpose === `memory:d1,d2:${batchHash}` && r2.digest === batchHash && r1.approval.via === "claude-code" && r1.outcome === "memory" && r1.plan === null && r1.verb === "memory",
+		JSON.stringify(r2.resolved).slice(0, 200));
+	check("memory 3.3: memoryPurpose sorts draft ids by number (d2 before d10) and drops duplicates", memoryPurpose(["d10", "d2", "d2"], "ab") === "memory:d2,d10:ab");
+	const idx1 = liveChain.length, idx2 = liveChain.length + 1;
+	{
+		// A moved content_hash under the kept owner assertion (re-sealed by the broker key's holder, Ruling E): proof-failed.
+		const t = clone(mchain); (t[idx2].resolved as any).content_hash = contentHash([c(9)]); t[idx2].digest = (t[idx2].resolved as any).content_hash;
+		const r = verifyChain(reseal(t, key, idx2), pub, creds, [], { memory: mv });
+		check("memory 3.3: a moved content_hash on an owner record (re-sealed with the broker key) is proof-failed: the purpose no longer matches", !r.ok && r.kind === "proof-failed" && r.seq === idx2 && /purpose/.test(r.why), failText(r));
+		const t2 = clone(mchain); (t2[idx1].resolved as any).content_hash = contentHash([c(9)]); t2[idx1].digest = (t2[idx1].resolved as any).content_hash;
+		const r2b = verifyChain(reseal(t2, key, idx1), pub, creds, [], { memory: mv });
+		check("memory 3.3: a moved content_hash on a Claude Code record is proof-failed against the entries' own contents", !r2b.ok && r2b.kind === "proof-failed" && r2b.seq === idx1 && /content hash/.test(r2b.why), failText(r2b));
+		// The owner's assertion moved onto a record of other entries (same drafts, same hash, but its entries hold other content).
+		const t3 = clone(mchain); (t3[idx2].approval as any).origin = CONSOLE;
+		const r3 = verifyChain(reseal(t3, key, idx2), pub, creds, [], { memory: mv });
+		check("memory 3.3: an owner memory confirmation at the console's origin is proof-failed (broker origin only)", !r3.ok && r3.kind === "proof-failed" && r3.seq === idx2 && /origin/.test(r3.why), failText(r3));
+		const t4 = clone(mchain); t4[idx2].approval = { via: "claude-code" };
+		const r4 = verifyChain(reseal(t4, key, idx2), pub, creds, [], { memory: mv });
+		check("memory 3.3: an owner record re-labelled as a Claude Code approval is proof-failed", !r4.ok && r4.kind === "proof-failed" && r4.seq === idx2, failText(r4));
+		const t5 = clone(mchain); t5[1].approval = { via: "claude-code" };
+		const r5 = verifyChain(reseal(t5, key, 1), pub, creds, [], { memory: mv });
+		check("memory 3.3: approval via claude-code on a PLAN record is proof-failed (valid only on memory records)", !r5.ok && r5.kind === "proof-failed" && r5.seq === 1, failText(r5));
+		const r6 = verifyChain(mchain, pub, [], [], { memory: mv });
+		check("memory 3.3: an owner confirmation whose passkey is gone is key-missing (Claude Code record still proves)", !r6.ok && r6.counts.claude_code === 1 && r6.approval_failures.key_missing >= 1, failText(r6));
+		const t7 = clone(mchain); (t7[idx2].resolved as any).ids = ["m3", "m4"];
+		const r7 = verifyChain(reseal(t7, key, idx2), pub, creds, []);
+		check("memory 3.3: memory records whose entry ids do not continue in order are proof-failed even without the file", !r7.ok && r7.kind === "proof-failed" && r7.seq === idx2, failText(r7));
+	}
+	{
+		// A broker-key holder writes OTHER content under the owner's kept assertion (record hashes match the file, the purpose
+		// matches the record): the content hash no longer matches what was written, so it is proof-failed.
+		const sw = createMemory(join(root, "memory-swap"), { now: () => now, scrub: (t) => t, planExists: () => true });
+		const s1 = sw.append("entry", c(1), { author: "claude-code" });
+		const s2 = sw.append("entry", c(5), { author: "owner", draft: "d1", assertion });
+		const s3 = sw.append("entry", c(6), { author: "owner", draft: "d2", assertion });
+		const swChain = chainOf([...liveChain.map(({ hash: _h, sig: _s, ...u }) => u as UnsealedRecord),
+			buildMemoryRecord({ ids: [s1.id], entry_hashes: [s1.hash], content_hash: contentHash([c(1)]), author: "claude-code" }, "", 0, now),
+			buildMemoryRecord({ ids: [s2.id, s3.id], entry_hashes: [s2.hash, s3.hash], content_hash: batchHash, author: "owner", drafts: ["d1", "d2"], assertion }, "", 0, now)], key);
+		const r = verifyChain(swChain, pub, creds, [], { memory: memoryFileViewOf(sw) });
+		check("memory 3.3: other content written under the owner's kept assertion is proof-failed (the content hash is not the written entries')", !r.ok && r.kind === "proof-failed" && r.seq === liveChain.length + 1 && /content hash/.test(r.why), failText(r));
+	}
+	let threw = "";
+	try { buildMemoryRecord({ ids: ["m4"], entry_hashes: [e1.hash], content_hash: batchHash, author: "owner", drafts: ["d1"], assertion: { ...assertion, origin: CONSOLE } }, "", 0, now); } catch (e: any) { threw = String(e?.message); }
+	let threw2 = "";
+	try { buildMemoryRecord({ ids: ["m4"], entry_hashes: [e1.hash], content_hash: batchHash, author: "claude-code", assertion }, "", 0, now); } catch (e: any) { threw2 = String(e?.message); }
+	check("memory 3.3: buildMemoryRecord refuses an owner assertion at another origin or for another batch, and a Claude Code record with an assertion", /origin/.test(threw) && /no drafts or assertion/.test(threw2) && MEMORY_ORIGIN === ORIGIN_BROKER, `${threw} | ${threw2}`);
+
+	// Controller ruling 1: an UNKEYED rewrite of entries.jsonl (the store's own hash chain recomputed, so the store reads it
+	// happily) is caught by the audit verify; so is an entry appended without the broker's record, and a broken file.
+	const file = join(mdir, "entries.jsonl");
+	const original = readFileSync(file, "utf8");
+	{
+		const lines = original.trim().split("\n").map((l) => JSON.parse(l));
+		lines[0].title = "Rewritten lesson";
+		let prev = "0".repeat(64);
+		for (const l of lines) { delete l.hash; l.prev = prev; l.hash = entryHash(l); prev = l.hash; }
+		writeFileSync(file, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+		const sv = store.verifyFile();
+		const r = verifyChain(mchain, pub, creds, [], { memory: view() });
+		check("memory 3.3: an unkeyed rewrite of entries.jsonl (store hash chain recomputed, so the store still reads it) is an integrity failure at the record that wrote m1",
+			sv.ok && !r.ok && r.kind === "integrity" && r.seq === idx1 && /rewritten/.test(r.why), `${JSON.stringify(sv)} ${failText(r)}`);
+		writeFileSync(file, original);
+	}
+	{
+		store.append("entry", c(4), { author: "claude-code" }); // no audit record for m4
+		const r = verifyChain(mchain, pub, creds, [], { memory: view() });
+		check("memory 3.3: an entry appended without its audit record is an integrity failure (no audit memory record covers it)", !r.ok && r.kind === "integrity" && /m4/.test(r.why) && /no audit memory record/.test(r.why), failText(r));
+		writeFileSync(file, original);
+		const cut = original.trim().split("\n").slice(0, 2).join("\n") + "\n";
+		writeFileSync(file, cut);
+		const rc = verifyChain(mchain, pub, creds, [], { memory: view() });
+		check("memory 3.3: entries cut from the end of entries.jsonl are an integrity failure at the record that names them", !rc.ok && rc.kind === "integrity" && rc.seq === idx2 && /holds only 2/.test(rc.why), failText(rc));
+		writeFileSync(file, original + '{"id":"m4","kind"');
+		const rt = verifyChain(mchain, pub, creds, [], { memory: view() });
+		check("memory 3.3: a torn entries.jsonl is an integrity failure naming the file", !rt.ok && rt.kind === "integrity" && /entries.jsonl does not verify/.test(rt.why), failText(rt));
+		writeFileSync(file, original);
+	}
+
+	// createAudit: memoryBlocked / recordMemory, and view()'s verify reads the memory dep (its result is part of the cache key).
+	{
+		const cd = join(root, "memaudit");
+		mkdirSync(join(cd, "audit"), { recursive: true }); mkdirSync(join(cd, "plans"), { recursive: true });
+		writeFileSync(join(cd, "audit", "key.pub"), publicPem(key));
+		const md = join(cd, "memory");
+		const st = createMemory(md, { now: () => now, scrub: (t) => t, planExists: () => true });
+		const none = createAudit({ file: join(cd, "audit", "none.jsonl"), pubFile: join(cd, "audit", "key.pub"), key: null, keyNote: "no audit key (test)", planDir: join(cd, "plans"), warn: () => {} });
+		none.start();
+		let noKeyThrew = false;
+		try { none.recordMemory({ ids: ["m1"], entry_hashes: ["a".repeat(64)], content_hash: "b".repeat(64), author: "claude-code" }); } catch { noKeyThrew = true; }
+		check("memory 3.3: with no audit key memoryBlocked says why and recordMemory throws (the routes answer 503 before writing)", none.memoryBlocked() === "no audit key (test)" && noKeyThrew && !existsSync(join(cd, "audit", "none.jsonl")));
+		const a = createAudit({ file: join(cd, "audit", "chain.jsonl"), pubFile: join(cd, "audit", "key.pub"), key, planDir: join(cd, "plans"), warn: () => {}, logText: () => "",
+			memory: () => memoryFileViewOf(st), verifyCacheMs: 0 });
+		a.start();
+		const e = st.append("entry", c(1), { author: "claude-code" });
+		const rec = a.recordMemory({ ids: [e.id], entry_hashes: [e.hash], content_hash: contentHash([c(1)]), author: "claude-code" });
+		const vin = { credentials: creds, retiredError: null };
+		const v1 = (a.view(5, vin) as any);
+		check("memory 3.3: recordMemory appends one sealed memory record after genesis and the view's verify compares it with the store (ok, memory_file checked); the light record says via claude-code",
+			a.memoryBlocked() === null && rec.seq === 1 && v1.verify?.ok === true && v1.verify?.memory_file === "checked" && v1.records?.[0]?.outcome === "memory" && v1.records?.[0]?.approval?.via === "claude-code",
+			JSON.stringify(v1.verify).slice(0, 300));
+		st.append("entry", c(2), { author: "claude-code" }); // an entry with no record
+		const v2 = (a.view(5, vin) as any).verify;
+		check("memory 3.3: the view's verify sees an entry appended without the broker (never a cached ok)", v2?.ok === false && v2?.kind === "integrity" && /m2/.test(String(v2?.why)), JSON.stringify(v2).slice(0, 300));
+		const a2 = createAudit({ file: join(cd, "audit", "chain.jsonl"), pubFile: join(cd, "audit", "key.pub"), key: other, planDir: join(cd, "plans"), warn: () => {}, logText: () => "" });
+		a2.start();
+		check("memory 3.3: an audit key that does not match key.pub blocks memory writes (appends are off)", /does not match/.test(String(a2.memoryBlocked())));
+	}
 }

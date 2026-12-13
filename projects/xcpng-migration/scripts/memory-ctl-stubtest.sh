@@ -1,0 +1,150 @@
+#!/bin/zsh
+# memory-ctl-stubtest.sh: stub tests for memory-ctl.sh (roadmap 3.3, Task 2). Nothing live: a stub broker (node, on a random
+# loopback port, BROKER_URL) that records every request, and a scratch Keychain (VMH_KEYCHAIN) holding stub tokens. The real
+# Keychain and the live broker (8471) are never touched; the run refuses to start unless both scratch settings are in force.
+# Run: zsh projects/xcpng-migration/scripts/memory-ctl-stubtest.sh   (MEMORY_CTL_SCRIPT overrides the script under test)
+set -u
+here=${0:A:h}
+script=${MEMORY_CTL_SCRIPT:-$here/memory-ctl.sh}
+work=$(mktemp -d /tmp/memory-ctl-stubtest.XXXXXX) || exit 1
+kc=$work/scratch.keychain-db
+stub_pid=""
+trap '[[ -n $stub_pid ]] && kill $stub_pid 2>/dev/null; security delete-keychain $kc >/dev/null 2>&1; /bin/rm -rf $work' EXIT
+security create-keychain -p "" $kc >/dev/null 2>&1 && security unlock-keychain -p "" $kc >/dev/null 2>&1 || { echo "cannot make the scratch Keychain"; exit 1; }
+export VMH_KEYCHAIN=$kc
+unset BROKER_TOKEN
+source $here/secrets.sh
+[[ $VMH_KEYCHAIN == $work/* ]] || { echo "REFUSED: scratch Keychain not in force"; exit 1; }
+# Stub tokens (scratch only): the admin one and the ordinary one, both in the scratch Keychain.
+admin_tok=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 40)
+read_tok=$(LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 40)
+print -rn -- $admin_tok | secret_put BROKER_ADMIN_TOKEN || { echo "cannot store the stub admin token"; exit 1; }
+print -rn -- $read_tok | secret_put BROKER_TOKEN || { echo "cannot store the stub read token"; exit 1; }
+
+# ---- the stub broker: records { method, url, auth, origin, body } per request; answers like the real routes ----
+cat > $work/stub.mjs <<'STUBEOF'
+import { createServer } from "node:http";
+import { appendFileSync, writeFileSync } from "node:fs";
+const [log, portFile, admin, read] = process.argv.slice(2);
+const entry = { id: "m7", kind: "entry", author: "claude-code", at: "2026-12-13T10:00:00.000Z", match: { duty: "health", pattern: "disk nearly full" },
+  title: "Stub lesson\u001b[2J with an escape", cause: "Stub cause.", fix: "Stub fix.", plans: [], refs: ["2026-12-13 10:00"] };
+const server = createServer((req, res) => {
+  let body = "";
+  req.on("data", (c) => { body += c; });
+  req.on("end", () => {
+    const auth = String(req.headers.authorization ?? "");
+    appendFileSync(log, JSON.stringify({ method: req.method, url: req.url, auth: auth === `Bearer ${admin}` ? "admin" : auth === `Bearer ${read}` ? "read" : auth ? "other" : "none", origin: req.headers.origin ?? null, body }) + "\n");
+    const send = (s, j, delay = 0) => setTimeout(() => { res.writeHead(s, { "content-type": "application/json" }); res.end(JSON.stringify(j)); }, delay);
+    const u = new URL(req.url, "http://stub");
+    if (u.pathname.startsWith("/v1/admin/")) {
+      if (auth !== `Bearer ${admin}`) return send(auth === `Bearer ${read}` ? 403 : 401, { error: "refused" });
+      let b = {}; try { b = JSON.parse(body); } catch {}
+      if (b.title === "conflict please") return send(409, { error: "draft d1 is already open for this fingerprint" });
+      const id = { "/v1/admin/memory/add": "m7", "/v1/admin/memory/supersede": "m8", "/v1/admin/memory/retract": "m9", "/v1/admin/memory/draft": "d3" }[u.pathname];
+      return id ? send(201, { id }, u.pathname.endsWith("/add") ? 1500 : 0) : send(404, { error: "no" });
+    }
+    if (u.pathname === "/v1/memory" && auth === `Bearer ${read}`) {
+      if (u.searchParams.has("history")) return send(200, { history: u.searchParams.get("history") === "m7" ? [entry, { ...entry, id: "m8", kind: "supersede", target: "m7", title: "Better" }] : [] });
+      return send(200, { current: [entry], drafts_open: 2 });
+    }
+    send(401, { error: "missing or wrong bearer token" });
+  });
+});
+server.listen(0, "127.0.0.1", () => writeFileSync(portFile, String(server.address().port)));
+STUBEOF
+log=$work/requests.jsonl
+: > $log
+node $work/stub.mjs $log $work/port $admin_tok $read_tok &
+stub_pid=$!
+for i in {1..50}; do [[ -s $work/port ]] && break; sleep 0.1; done
+[[ -s $work/port ]] || { echo "the stub broker did not start"; exit 1; }
+export BROKER_URL=http://127.0.0.1:$(<$work/port)
+[[ $BROKER_URL != *:8471 && $BROKER_URL != *:8470 ]] || { echo "REFUSED: the stub took a live port"; exit 1; }
+
+pass=0 fail=0
+ok()  { pass=$((pass+1)); print "PASS  $1"; return 0; }
+bad() { fail=$((fail+1)); print "FAIL  $1"; [[ -n ${2:-} ]] && print -r -- "      $2"; return 0; }
+out="" rc=0
+run() { out=$("$@" 2>&1); rc=$?; }
+nreq() { wc -l < $log | tr -d ' '; }
+# The last request's field (node reads the log; prints the field's JSON text).
+last() { node -e 'const l = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").pop(); const r = JSON.parse(l); const v = process.argv[2].split(".").reduce((o, k) => o?.[k], r.body && process.argv[2].startsWith("body.") ? { ...r, body: JSON.parse(r.body) } : r); console.log(typeof v === "string" ? v : JSON.stringify(v));' $log $1; }
+# The output never holds either stub token.
+clean() { [[ $1 != *$admin_tok* && $1 != *$read_tok* ]]; }
+
+good=$work/good.json
+cat > $good <<'EOF'
+{ "match": { "duty": "health", "pattern": "disk nearly full" }, "title": "Stub lesson", "cause": "The disk filled up.", "fix": "Grew the disk.", "plans": [], "refs": ["2026-12-13 10:00"], "author": "owner" }
+EOF
+
+zsh -n $script && ok "memory-ctl.sh parses (zsh -n)" || bad "memory-ctl.sh does not parse"
+run zsh $script
+[[ $rc == 2 && $out == usage:* ]] && ok "no argument: usage, exit 2" || bad "usage" "rc=$rc out=${out[1,200]}"
+BROKER_URL=http://192.0.2.10:8471 run zsh $script add $good
+[[ $rc == 1 && $out == "REFUSED: BROKER_URL must be"* && $(nreq) == 0 ]] && ok "a BROKER_URL off the loopback is refused before anything is read or sent" || bad "non-loopback URL" "rc=$rc out=${out[1,200]}"
+
+# ===== add: ADDED m7; the token only through -K - (never in a process's arguments or environment) =====
+zsh $script add $good > $work/add.out 2>&1 &
+add_pid=$!
+sleep 0.8
+procs=$(ps -axww -o command 2>/dev/null; ps -E -axww -o command 2>/dev/null)
+wait $add_pid; rc=$?
+out=$(<$work/add.out)
+[[ $rc == 0 && $out == "ADDED m7" ]] && ok "add prints ADDED m7 (exit 0)" || bad "add" "rc=$rc out=${out[1,200]}"
+[[ $procs == *"curl -s"*"/v1/admin/memory/add"* ]] && ok "the request was caught running (curl in the process list)" || bad "the request was not caught running" "$(print -r -- $procs | grep -c curl) curl lines"
+[[ $procs != *$admin_tok* ]] && ok "while the request ran, no process's arguments or environment held the admin token" || bad "the admin token was visible in the process list"
+[[ $(last auth) == admin && $(last method) == POST && $(last url) == /v1/admin/memory/add && $(last origin) == null ]] && ok "the request went to /v1/admin/memory/add with the admin token, and no Origin header" || bad "add request" "$(tail -1 $log | cut -c1-200)"
+[[ $(last body.title) == "Stub lesson" && $(last body) != *author* && $(last body.refs) == '["2026-12-13 10:00"]' ]] && ok "the body carries the content only (an author field in the file is not sent)" || bad "add body" "$(last body)"
+clean "$out" && ok "add never prints a token" || bad "add printed a token"
+
+# ===== refused locally: over the limits, a URL ref, not JSON; nothing is sent =====
+n0=$(nreq)
+node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); c.title = "t".repeat(101); require("fs").writeFileSync(process.argv[2], JSON.stringify(c));' $good $work/long.json
+run zsh $script add $work/long.json
+[[ $rc == 1 && $out == "REFUSED: title is 101 characters"* ]] && ok "a title over 100 characters is refused locally" || bad "long title" "rc=$rc out=${out[1,200]}"
+node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); c.cause = "c".repeat(1001); require("fs").writeFileSync(process.argv[2], JSON.stringify(c));' $good $work/cause.json
+run zsh $script add $work/cause.json
+[[ $rc == 1 && $out == "REFUSED: cause is 1001 characters"* ]] && ok "a cause over 1,000 characters is refused locally" || bad "long cause" "rc=$rc out=${out[1,200]}"
+node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); c.refs = ["https://example.com/x"]; require("fs").writeFileSync(process.argv[2], JSON.stringify(c));' $good $work/url.json
+run zsh $script add $work/url.json
+[[ $rc == 1 && $out == "REFUSED: a ref must be"* ]] && ok "a URL in refs is refused locally" || bad "url ref" "rc=$rc out=${out[1,200]}"
+print -r -- "{not json" > $work/bad.json
+run zsh $script add $work/bad.json
+[[ $rc == 1 && $out == "REFUSED: the content is not JSON" ]] && ok "content that is not JSON is refused locally" || bad "bad json" "rc=$rc out=${out[1,200]}"
+[[ $(nreq) == $n0 ]] && ok "nothing refused locally reached the broker" || bad "a refused body was sent" "$(nreq) vs $n0"
+
+# ===== supersede, retract, draft (from stdin), a broker refusal =====
+run zsh $script supersede m7 $good
+[[ $rc == 0 && $out == "SUPERSEDED m7 BY m8" && $(last body.target) == m7 && $(last url) == /v1/admin/memory/supersede ]] && ok "supersede prints SUPERSEDED m7 BY m8 and sends the target" || bad "supersede" "rc=$rc out=${out[1,200]}"
+run zsh $script retract m7 "proved wrong"
+[[ $rc == 0 && $out == "RETRACTED m7 (m9)" && $(last body) == '{"target":"m7","reason":"proved wrong"}' ]] && ok "retract prints RETRACTED m7 (m9) and sends only target and reason" || bad "retract" "rc=$rc out=${out[1,200]} $(last body)"
+run zsh -c "zsh ${(qq)script} draft - < ${(qq)good}"
+[[ $rc == 0 && $out == "DRAFTED d3"* && $(last url) == /v1/admin/memory/draft && $(last auth) == admin ]] && ok "draft reads stdin and prints DRAFTED d3" || bad "draft" "rc=$rc out=${out[1,200]}"
+node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); c.title = "conflict please"; require("fs").writeFileSync(process.argv[2], JSON.stringify(c));' $good $work/conflict.json
+run zsh $script draft $work/conflict.json
+[[ $rc == 1 && $out == "REFUSED: HTTP 409: draft d1 is already open for this fingerprint" ]] && ok "a broker refusal is one REFUSED line with its HTTP status" || bad "broker refusal" "rc=$rc out=${out[1,200]}"
+run zsh $script supersede 7 $good
+[[ $rc == 1 && $out == "REFUSED: an entry id looks like m<n>" ]] && ok "a malformed entry id is refused" || bad "bad id" "rc=$rc out=${out[1,200]}"
+
+# ===== reads use the ordinary token =====
+run zsh $script list
+[[ $rc == 0 && $out == *"m7"*"Stub lesson"*"with an escape"* && $out == *"drafts waiting for the owner: 2"* && $(last auth) == read && $(last url) == /v1/memory ]] && ok "list reads /v1/memory with BROKER_TOKEN (not the admin token) and prints one line per entry" || bad "list" "rc=$rc out=${out[1,300]}"
+[[ $out != *$'\e'* ]] && ok "list flattens control characters" || bad "list printed an escape character"
+run zsh $script show m7
+[[ $rc == 0 && $out == *"m8"*"(target m7)"* && $out == *"cause: Stub cause."* && $(last url) == "/v1/memory?history=m7" && $(last auth) == read ]] && ok "show reads the entry's chain (?history=) and prints each line with its cause" || bad "show" "rc=$rc out=${out[1,300]}"
+clean "$out" && ok "reads never print a token" || bad "a read printed a token"
+
+# ===== no admin token in the Keychain: nothing sent =====
+security delete-generic-password -s $VMH_SERVICE -a BROKER_ADMIN_TOKEN $VMH_KEYCHAIN >/dev/null 2>&1
+n0=$(nreq)
+run zsh $script add $good
+[[ $rc == 1 && $out == "FAILED: BROKER_ADMIN_TOKEN is not in the Keychain"* && $(nreq) == $n0 ]] && ok "with no admin token the write fails before anything is sent" || bad "no admin token" "rc=$rc out=${out[1,200]}"
+
+# ===== static: the token reaches curl only by -K - =====
+grep -v '^[[:space:]]*#' $script | grep -q -- 'find-generic-password.*-w' && bad "the script runs a value-printing Keychain read" || ok "no value-printing Keychain read in the script (secrets.sh only)"
+grep -Eq 'curl [^|]*-K -' $script && ! grep -v '^[[:space:]]*#' $script | grep -Eq 'curl [^|]*(Bearer|-H .Authorization)' && ok "curl gets the token from -K - only (no Authorization on its command line)" || bad "curl takes the token another way"
+grep -q 'typeset +x' $script && ok "a loaded token is taken out of the environment (typeset +x)" || bad "the token stays exported"
+[[ -z $(command ls -A ${TMPDIR:-/tmp} 2>/dev/null | grep '^memory-ctl\.') ]] && ok "no scratch folder is left behind" || bad "scratch folders left" "$(command ls -A ${TMPDIR:-/tmp} | grep '^memory-ctl\.')"
+
+print "memory-ctl-stubtest: $pass passed, $fail failed"
+(( fail == 0 ))

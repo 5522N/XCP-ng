@@ -137,6 +137,9 @@ that defines them.
 | `broker/ceremony.ts`, `broker/approve-web/` (the broker's approval page and its tokenless `/ceremony/` routes, roadmap 3.2) | the broker self-test (it runs `ceremony-selftest.ts`: Host, Origin and Sec-Fetch-Site refusals, the security headers on every answer, the exact static file list, the first passkey only with `PASSKEY_FIRST_USE=1` and extra-passkey registration, approve and deny with software assertions, the rate limit, the audit footer; then the same through the real server); then `node projects/management-agent/broker/ceremony-page-test.mjs <shots-dir>` (headless Chrome against a SCRATCH ceremony server with Chrome's virtual authenticator; never the live :8471). The pages allow no inline script or style and render broker text with textContent only; nothing on these routes changes state without a verified assertion at http://localhost:8471, except the deny of a PENDING plan (an approved one answers 409: it is withdrawn only on the console's token route; every denial there writes its LOG.md line and pushes a fixed-text notice, at most one a minute, a 60 s timer pushing the count of any burst; a flood of throttled options requests writes its first LOG.md line at once, then at most one line per 10 minutes with the count since; at the broker's SIGTERM or SIGINT both timers are cancelled and the counts they still held go to LOG.md, never a push) and the FIRST passkey, which is registered there only while the broker runs with `PASSKEY_FIRST_USE=1` (see "Approvals and passkeys" below). The broker listens on the IPv4 AND the IPv6 loopback of its port (never the IPv6 wildcard, which would put the page on every interface): browsers often try the IPv6 loopback first for `localhost`, and a Mac-local program holding it could serve the same origin. If the IPv6 bind fails, the broker keeps running (guard, autopilot, hardware monitor, token routes), every `/approve/` and `/ceremony/` path answers 503 with fixed text, and one LOG.md line and one push say so; the owner frees the port and restarts the broker |
 | `scripts/audit-key.sh` | `zsh projects/xcpng-migration/scripts/audit-key-test.sh` (scratch Keychain and audit folder). `create` runs live only ONCE, with the owner's OK (it refuses when the key or `key.pub` exists); `check` is safe at any time |
 | `scripts/availability-ctl.sh` | `zsh -n` plus a stub run with `AVAILABILITY_STATE_DIR` set to a scratch folder (`mark` writes one request line there; `status` only with `BROKER_URL` pointing at a stub server and `BROKER_TOKEN` set, never against the live broker) |
+| `broker/memory.ts`, the memory routes in `broker.ts`, the `memory` record kind in `broker/audit.ts` (roadmap 3.3) | the broker self-test (it runs `memory-selftest.ts` and the audit self-test's memory checks, and drives the routes in their three token classes); `cd projects/management-agent/broker && node memory-selftest.ts` runs the store's checks alone |
+| `agent/src/memory-view.ts`, the triage memory section, memory_search and memory_draft, `cli.ts memory`, MCP agent_memory (roadmap 3.3) | `node projects/management-agent/agent/tests/memory-test.ts` |
+| `scripts/memory-admin-token.sh`, `scripts/memory-ctl.sh` (roadmap 3.3) | `zsh projects/xcpng-migration/scripts/memory-admin-token-test.sh` and `zsh projects/xcpng-migration/scripts/memory-ctl-stubtest.sh` (a scratch Keychain and a stub broker; never the live Keychain or broker). Both create and delete a scratch Keychain through `security`: run them ONE AT A TIME and only when needed (repeated runs exhausted securityd on 2026-12-13 and the owner was asked to unlock the login keychain again and again) |
 | `scripts/agw-rules.bash` (gateway rules, jump keys) | `bash projects/xcpng-migration/scripts/agw-rules-test.sh` |
 | zsh, bash, TypeScript | parse every touched file with the real parser (`zsh -n`, `bash -n`, `module.stripTypeScriptTypes`); `node --check` does not parse TypeScript |
 
@@ -231,6 +234,37 @@ Since stage 2 the broker's own page is the ONLY place a plan is approved or a pa
   once-only claim shared with that loop. The minute loop (`startApprovedHarnessPlans`) stays the fallback (an agent restart,
   a plan the watcher never saw pending, a start that failed five times). An agent plan's parked call is woken by the same
   watcher.
+
+## Incident memory (roadmap 3.3)
+
+Curated knowledge triage may cite (design `docs/superpowers/specs/2026-12-13-incident-memory-design.md`). It never acts: no
+memory code quiets a push, closes or acknowledges an alert, changes the ledger, proposes or approves a plan, or changes a threshold.
+
+- The broker keeps it in `STATE_DIR/memory/` (`broker/memory.ts`): `entries.jsonl` (append-only, hash-chained; kinds `entry`,
+  `supersede`, `retract`; ids `m<n>`) and `drafts.jsonl` (`d<n>`, at most 20 open, one per fingerprint, 14 days). A broken or
+  hand-edited file fails closed: reads answer 500 with the reason, writes are refused; nothing is ever cut off automatically.
+- Routes, three trust classes:
+  - `GET /v1/memory` (the agent's token): `{ current, drafts_open }`, each entry in MemoryEntry's field names without
+    `assertion`, `prev` and `hash`; `?search=&duty=&fingerprint=`, `?match=<JSON alerts>` (the triage context) and
+    `?history=<m-id>` (`{ history }`, the whole chain). Drafts are only COUNTED here: their text never reaches the agent.
+  - `POST /v1/memory/drafts` (the agent's token): one draft, 201 `{ id }`; `source.by` is forced to `triage`.
+  - `POST /v1/admin/memory/{add,supersede,retract,draft}` (ONLY the Mac-only admin token): Claude Code's writes, live at once
+    as author `claude-code`, 201 `{ id }`. Any `Origin` header 403, no token 401, the agent's token 403, no admin token 503.
+- The admin token is the Keychain item `BROKER_ADMIN_TOKEN` (40 letters and digits), made once by
+  `scripts/memory-admin-token.sh create` with the owner's OK (`check` proves it is usable and differs from `BROKER_TOKEN`). Only
+  the broker (at start) and `scripts/memory-ctl.sh` load it; memory-ctl takes it out of its environment at once and gives it to
+  curl only with `-K -`. It must never appear in any file under `agent/` (`up.sh`, the compose file and the Dockerfile
+  included): the broker self-test greps for the name.
+- `zsh projects/xcpng-migration/scripts/memory-ctl.sh add|supersede|retract|draft|list|show`: writes take a JSON file (or `-`)
+  checked locally with the broker's own validator first; reads use `BROKER_TOKEN`; `BROKER_URL` must be the loopback.
+- Every memory write is also ONE record of kind `memory` in the audit trail (`audit.ts buildMemoryRecord`), carrying the entry
+  ids, EVERY written entry's hash and the content hash; the verify compares them with `entries.jsonl` both ways, so a rewrite
+  or an append without the broker is an integrity failure. An owner record is proven by the passkey assertion over
+  `memory:<sorted draft ids>:<content hash>` (`audit.ts memoryPurpose`) at the broker's origin only; a Claude Code record is
+  `approval { via: "claude-code" }`. With no audit key (or appends off) every memory write is refused with 503. If the audit
+  record fails after entries were written, the answer is 500 naming them and the verify flags them: nothing signs them later.
+- Owner confirmations of drafts (one Touch ID per batch) are on the broker page `/approve/memory` (roadmap 3.3 Task 3).
+- Console: key M opens the Memory tab (current entries, history, the open drafts' count); key N still opens the network tab.
 
 ## Restore proofs (roadmap 2.7)
 
