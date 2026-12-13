@@ -19,6 +19,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, existsSync, fstatSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, writeSync } from "node:fs";
 import { basename, join } from "node:path";
+import { canonicalJson, planDigest } from "./canonical.ts";
+import type { VerifiedAssertion } from "./webauthn.ts";
 import { unattendedPatchRefusal } from "./autopilot.ts";
 import { checkSetup, describeSetup, EXEC_TIMEOUT_MIN, SETUP_DISTROS } from "./guestops.ts";
 import { loadProfiles } from "./sbxprofiles.ts";
@@ -48,7 +50,12 @@ export type Plan = {
 	// `via` says HOW a plan was approved (E031): "passkey" (the owner's Touch ID), "policy" (create()'s rules) or
 	// "autopilot" (createInternal). Code decides from `via`, never from the text of `by`, whose passkey label is free
 	// text chosen at registration. Plans approved before `via` existed are read by approvedByPolicy() below.
-	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string };
+	// `assertion` (roadmap 3.2, Task 2): the owner's verified passkey assertion, kept exactly as received with its purpose,
+	// nonce and the ceremony's origin (keepAssertion below), so the audit chain can prove the owner signed this content.
+	decision?: { kind: "approved" | "denied" | "expired"; at: string; by?: string; via?: "passkey" | "policy" | "autopilot"; reason?: string; assertion?: KeptAssertion };
+	/** Roadmap 3.2 (Task 2): when the plan reached its final status (ISO), stamped by save() on that transition. The audit's
+	 *  late replay orders by it, and a final plan WITHOUT it ended before the audit trail began (the genesis record counts it). */
+	final_at?: string;
 	lapsed?: string; // set when an approval was not used within RUN_WINDOW_MS (status becomes "expired")
 	// pidStart: the job process's start time as ps prints it (E033), so a pid reused after a restart is not the job.
 	// asked_by (phase 10 stage 4): the conversation that proposed the plan (the caller's as_owner), for the activity log.
@@ -86,11 +93,6 @@ export type Plan = {
 	bios?: { started: string; backout_at?: string };
 };
 
-/** W0.3: canonical JSON of a value as the plan FILE holds it: first a JSON round trip (undefined object fields dropped,
- *  undefined in a list becomes null, exactly as save() and load() do, so a digest taken in memory at a policy approval
- *  equals one taken from the file at execute), then keys sorted at every depth (code-unit order), lists kept in order,
- *  no whitespace. */
-
 /** Final review item 7: the script's own process among the processes whose command line matched (scriptSearch). A `$( )`
  *  subshell of the script shares its argv, so it matches too; it is a CHILD of a match. Prefer the matches whose parent is
  *  not itself a match (the outermost script), lowest pid first among them; when every match has a matching parent (a cycle
@@ -104,22 +106,20 @@ export function pickScriptPid(found: readonly { pid: number; ppid: number }[], m
 	const pool = outer.length ? outer : found;
 	return pool.reduce((a, f) => (f.pid < a ? f.pid : a), pool[0].pid);
 }
-export function canonicalJson(v: unknown): string {
-	const canon = (x: unknown): string => {
-		if (x === null || typeof x !== "object") return JSON.stringify(x);
-		if (Array.isArray(x)) return `[${x.map(canon).join(",")}]`;
-		const o = x as Record<string, unknown>;
-		return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canon(o[k])}`).join(",")}}`;
-	};
-	const text = JSON.stringify(v);
-	return text === undefined ? "null" : canon(JSON.parse(text));
+/** Roadmap 3.2 (Task 2): a verified passkey assertion as a plan keeps it (and the audit record copies it). */
+export type KeptAssertion = { credential: string; purpose: string; nonce: string; origin: string; authenticatorData: string; clientDataJSON: string; signature: string };
+/** Roadmap 3.2 (Task 2): keep the verified assertion (webauthn.ts verifyAssertion's result) on an APPROVED plan's decision:
+ *  the credential's id, the purpose and nonce the challenge was derived from, the ceremony's origin and the three raw fields
+ *  exactly as received. The one storing function for every passkey approval path (the console's now, the broker page's in
+ *  Task 3). Call it after markApproved (which replaces the decision). Throws if the plan is not approved. */
+export function keepAssertion(p: Plan, v: VerifiedAssertion, origin: string): void {
+	if (!p.decision || p.decision.kind !== "approved") throw new Error(`plan ${p.id} is not approved: no assertion to keep`);
+	p.decision.assertion = { credential: v.credential.id, purpose: v.purpose, nonce: v.nonce, origin,
+		authenticatorData: v.raw.authenticatorData, clientDataJSON: v.raw.clientDataJSON, signature: v.raw.signature };
 }
-/** W0.3: what the owner's approval is bound to: SHA-256 (hex) of the canonical JSON of the plan's id, verb, resolved
- *  arguments and summary (the card's text). Status, decision, key, args, job and the other bookkeeping fields are
- *  outside it: they change during a plan's life without changing what it does (execute() acts on `resolved` only). */
-export function planDigest(p: Pick<Plan, "id" | "verb" | "resolved" | "summary">): string {
-	return createHash("sha256").update(canonicalJson({ id: p.id, verb: p.verb, resolved: p.resolved, summary: p.summary })).digest("hex");
-}
+// canonicalJson and planDigest moved to canonical.ts (roadmap 3.2, Task 2: audit.ts needs them without this module's
+// import graph); re-exported here so every caller keeps importing them from plans.ts.
+export { canonicalJson, planDigest };
 /** W0.3: the refusal texts (the brief's words; the self-test and the autopilot match them). */
 export const BINDING_CHANGED = "plan changed after approval";
 export const BINDING_OLD = "approved under the old binding: propose again";
@@ -134,7 +134,9 @@ type Deps = {
 	lockRelease: (holder: string) => boolean;
 	/** Points this holder's lock record at `pid`; true only when the record was this holder's and was rewritten (fix round 2, I-A). */
 	lockSetPid: (holder: string, pid: number) => boolean;
-	verifyApproval: (assertion: any, purpose: string) => { fingerprint: string; label: string };
+	/** Verify the owner's assertion for `purpose` (throws on anything wrong). Returns the verified assertion (credential,
+	 *  purpose, nonce, raw fields: roadmap 3.2) and the origin its ceremony ran at, which approve() keeps on the plan. */
+	verifyApproval: (assertion: any, purpose: string) => VerifiedAssertion & { origin: string };
 	approvalOptions: (purpose: string) => unknown;
 	logmd: (text: string) => Promise<void>; scrub: (s: string) => string;
 	VerbError: new (status: number, message: string) => Error;
@@ -188,6 +190,10 @@ type Deps = {
 	/** Wave 1.1: one history marker (metrics.ts, kind "plan") when a plan reaches a final state; the label is
 	 *  "<verb> <status>" only (never the summary: it can hold VM names and guest text). Without it nothing is marked. */
 	mark?: (label: string) => void;
+	/** Roadmap 3.2 (Task 2): the audit trail's hook (audit.ts onPlanFinal), called by save() once per transition INTO a final
+	 *  status (done, failed, denied, expired or lapsed, interrupted), after the file is renamed into place. It must not throw
+	 *  (a failure is caught here as well): an audit failure never stops a plan settling. Without it nothing is recorded. */
+	onPlanFinal?: (p: Plan) => void;
 	/** Quiet hours: the clock (ms since the epoch) for proposal and approval times, expiry, lapse and the quiet-hours hold.
 	 *  Default Date.now; only the self-test sets it. Other timestamps (job start and finish, hardware freshness) stay real. */
 	now?: () => number;
@@ -483,12 +489,22 @@ export function createPlans(d: Deps) {
 	const save = (p: Plan) => {
 		const target = file(p.id), tmp = `${target}.tmp`;
 		let was: unknown;
-		if (d.mark && FINAL.has(p.status)) { try { was = JSON.parse(readFileSync(target, "utf8"))?.status; } catch { was = undefined; } }
+		// The status on disk before this write: read whenever the new one is final (the transition decides the history
+		// marker, the final_at stamp and the audit hook). Roadmap 3.2: no longer only when a marker store is wired.
+		if (FINAL.has(p.status)) { try { was = JSON.parse(readFileSync(target, "utf8"))?.status; } catch { was = undefined; } }
+		const transition = FINAL.has(p.status) && was !== p.status;
+		// Roadmap 3.2 (Task 2): the moment the plan became final, stamped once (a final-to-final change keeps the first).
+		if (transition && !p.final_at) p.final_at = new Date().toISOString();
 		const fd = openSync(tmp, "w", 0o600);
 		try { writeSync(fd, JSON.stringify(p, null, 1)); fsyncSync(fd); } finally { closeSync(fd); }
 		renameSync(tmp, target);
-		if (d.mark && FINAL.has(p.status) && was !== p.status) {
+		if (d.mark && transition) {
 			try { d.mark(`${String(p.verb).replace(/[^a-z0-9_-]/g, "").slice(0, 40)} ${p.status}`); } catch { /* the history is best effort */ }
+		}
+		// Roadmap 3.2 (Task 2): the audit record, once per transition into a final status (the audit is idempotent per plan
+		// besides). Every final status in this file is written through here: see the list in the task report.
+		if (d.onPlanFinal && transition) {
+			try { d.onPlanFinal(p); } catch (e: any) { console.error(`${new Date().toISOString()} plans: audit hook failed for ${p.id}: ${String(d.scrub(String(e?.message ?? e))).replace(/\s+/g, " ").slice(0, 200)}`); }
 		}
 	};
 	const bad = (m: string) => new d.VerbError(400, m);
@@ -1361,8 +1377,10 @@ export function createPlans(d: Deps) {
 		const p = load(id);
 		if (p.status !== "pending") throw new d.VerbError(409, `plan ${id} is ${p.status}`);
 		const digest = planDigest(p);
-		const c = d.verifyApproval(assertion, `approve:${p.id}:${digest}`); // throws on anything wrong
-		markApproved(p, `${c.label} (${c.fingerprint})`, "passkey"); save(p);
+		const v = d.verifyApproval(assertion, `approve:${p.id}:${digest}`); // throws on anything wrong
+		const c = v.credential;
+		// Roadmap 3.2 (Task 2): the verified assertion is kept on the plan, so its audit record proves the owner signed this digest.
+		markApproved(p, `${c.label} (${c.fingerprint})`, "passkey"); keepAssertion(p, v, v.origin); save(p);
 		note(`plan ${p.id} approved by the owner with passkey ${c.fingerprint} (Touch ID; content ${digest.slice(0, 8)}): ${p.summary}`);
 		// Quiet hours: shown as held at once (execute() holds it too), also while another host plan is executing (fix round 1,
 		// minor 3: the held plan then waits for it at 09:00 as usual). Not when another covered plan is already queued: that

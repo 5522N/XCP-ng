@@ -1,0 +1,501 @@
+// audit.ts: the broker's signed, hash-chained audit trail of finished plans (roadmap 3.2, Task 2; design
+// docs/superpowers/specs/2026-12-13-approval-ceremony-design.md, "Audit chain" and Rulings A, E-I).
+//
+// Every plan that reaches a FINAL status (done, failed, denied, expired or lapsed, interrupted) gets ONE record, appended to
+// STATE_DIR/audit/chain.jsonl (one JSON line each, mode 600, fsync'd):
+//
+//   { v:1, seq, at, prev, plan, verb, digest, summary, resolved, approval, outcome, exit, final_line, finished_at, late?, hash, sig }
+//
+//   - hash = SHA-256 hex of canonicalJson(the record without hash and sig); prev = the previous record's hash (64 zeros for
+//     seq 0); sig = Ed25519 signature of the 32 hash BYTES by the broker's audit key (Keychain BROKER_AUDIT_KEY, created by
+//     scripts/audit-key.sh), base64url.
+//   - approval keeps the owner's passkey assertion exactly as received (Ruling A), with its purpose, nonce and the ceremony's
+//     origin, so verifyChain() re-checks that the owner's authenticator signed approve:<plan>:<digest> for THIS record's
+//     content. The broker can sign anything (Ruling E): the protection against a rewritten chain is those passkey signatures,
+//     which the broker cannot forge, plus the daily anchors in LOG.md (Ruling F: they stay on the Mac).
+//   - seq 0 is the genesis record (Ruling I): it names the plans that had ended before the trail began (counts by status and
+//     their ids), so the late replay never records them.
+//
+// This module imports only node built-ins, canonical.ts and webauthn.ts (both import-safe): the agent's CLI (Task 4) imports
+// it to verify the chain on the Mac, and it must never pull in broker.ts or plans.ts.
+//
+// Gap records: a gap is written only for a plan id that another record (the per-VM activity log) names, that is not in the
+// chain, and whose plan file is gone. The broker never deletes plan files and keeps no plan index, so in practice a gap
+// means someone removed a plan file by hand.
+import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyObject } from "node:crypto";
+import { chmodSync, closeSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { canonicalJson, planDigest } from "./canonical.ts";
+import { verifyStoredAssertion, type Credential } from "./webauthn.ts";
+
+/** The two origins a passkey approval can carry, as LITERALS (not webauthn.ts's ORIGIN_CONSOLE, which an environment
+ *  variable can override and which stage 2 removes): stage-1 console approvals (:8470) must stay verifiable for ever. */
+export const AUDIT_ORIGINS: readonly string[] = ["http://localhost:8470", "http://localhost:8471"];
+export const ZERO_HASH = "0".repeat(64);
+/** The statuses after which a plan never changes again ("resuming" and "executing" are not final; a plan sent back to the
+ *  owner is "pending" again: not final). plans.ts uses the same set for its history marker. */
+export const FINAL_STATUSES: ReadonlySet<string> = new Set(["done", "failed", "denied", "expired", "interrupted"]);
+export const FINAL_LINE_MAX = 300;
+const PLAN_ID_RE = /^p-[a-z0-9]{10,40}$/;
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/** The owner's passkey approval, kept exactly as verified (webauthn.ts VerifiedAssertion plus the ceremony's origin). */
+export type PasskeyApproval = {
+	via: "passkey"; credential: string; purpose: string; nonce: string; origin: string;
+	authenticatorData: string; clientDataJSON: string; signature: string;
+};
+/** How a plan was approved. "unproven": a passkey approval with no kept assertion (a plan approved before the trail began and
+ *  finished after it): the verifier accepts it but counts it apart, since nothing proves it. */
+export type Approval = PasskeyApproval | { via: "policy"; rule: string } | { via: "none" } | { via: "unproven"; by: string };
+export type AuditRecord = {
+	v: 1; seq: number; at: string; prev: string; plan: string | null; verb: string | null; digest: string | null;
+	summary: string; resolved: unknown; approval: Approval; outcome: string; exit: number | null; final_line: string;
+	finished_at: string | null; late?: true; hash: string; sig: string;
+};
+export type UnsealedRecord = Omit<AuditRecord, "hash" | "sig">;
+/** The part of a plan file the audit reads (plans.ts Plan, structurally; this module must not import plans.ts). */
+export type PlanLike = {
+	id: string; verb: string; resolved: unknown; summary: string; status: string;
+	decision?: { kind: string; at?: string; by?: string; via?: string; reason?: string; assertion?: Partial<Omit<PasskeyApproval, "via">> };
+	approved_digest?: string; lapsed?: string; final_at?: string;
+	job?: { exit?: number; finished?: string }; result?: unknown;
+};
+export type Anchor = { seq: number; hash: string; at: string };
+export type VerifyResult =
+	| { ok: true; head: { seq: number; hash: string } | null; counts: Record<string, number>; anchors: number }
+	| { ok: false; seq: number; why: string };
+
+/** One line of free text: control characters and line separators flattened to one space, cut to `n`. */
+const oneLine = (t: unknown, n: number) => String(t ?? "").replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim().slice(0, n);
+
+/** What approved a plan, from its decision AS IT STANDS at its final status (a denial or a withdrawal replaces the decision,
+ *  and a plan sent back to the owner loses it: those are "none"). An approval by policy, a window or the autopilot is
+ *  "policy" with the broker's own text as its rule. */
+export function approvalOf(p: PlanLike): Approval {
+	const dc = p.decision;
+	if (!dc || dc.kind !== "approved") return { via: "none" };
+	// A plan approved before `via` existed: a text ending in a passkey fingerprint is the owner's (plans.ts approvedByPolicy).
+	const passkey = dc.via === "passkey" || (!dc.via && /\([0-9a-f]{4}(?::[0-9a-f]{4}){3}\)$/.test(String(dc.by ?? "")));
+	if (!passkey) return { via: "policy", rule: oneLine(`${dc.via ?? "policy"}: ${dc.by ?? ""}`, 200) };
+	const a = dc.assertion;
+	const str = (x: unknown) => typeof x === "string" && x.length > 0 && x.length <= 16384;
+	if (a && str(a.credential) && str(a.purpose) && str(a.nonce) && str(a.origin) && str(a.authenticatorData) && str(a.clientDataJSON) && str(a.signature)) {
+		return { via: "passkey", credential: a.credential!, purpose: a.purpose!, nonce: a.nonce!, origin: a.origin!,
+			authenticatorData: a.authenticatorData!, clientDataJSON: a.clientDataJSON!, signature: a.signature! };
+	}
+	return { via: "unproven", by: oneLine(dc.by, 200) };
+}
+/** When a plan reached its final status: the broker's own stamp (plans.ts save() sets final_at on the transition), else the
+ *  job's end, the lapse, or the decision's time (plans that ended before final_at existed). */
+export function finishedAtOf(p: PlanLike): string | null {
+	for (const t of [p.final_at, p.job?.finished, p.lapsed, p.decision?.at]) if (typeof t === "string" && t) return t;
+	return null;
+}
+/** The plan's last word: the job's last log line, an error, or the decision's reason. Guest text is data: cut first, then
+ *  scrubbed (F05), then flattened to one line of at most FINAL_LINE_MAX characters. */
+export function finalLineOf(p: PlanLike, scrub: (t: string) => string = (t) => t): string {
+	const r = (p.result && typeof p.result === "object" ? p.result : {}) as Record<string, unknown>;
+	const raw = [r.last_line, r.error, p.decision?.reason].find((x) => typeof x === "string" && x) as string | undefined;
+	return raw === undefined ? "" : oneLine(scrub(raw.slice(0, 2000)), FINAL_LINE_MAX);
+}
+/** The digest the record names: what the owner (or the policy) approved (approved_digest) when the plan was approved, since
+ *  that is what a passkey approval's purpose signed; otherwise the content digest of the plan as it ended. */
+function digestOf(p: PlanLike): string {
+	if (p.decision?.kind === "approved" && typeof p.approved_digest === "string" && HEX64.test(p.approved_digest)) return p.approved_digest;
+	return planDigest(p);
+}
+
+/** A record for one finished plan, before it is sealed. `prev` is the previous record's hash (ZERO_HASH for seq 0). The
+ *  summary and resolved arguments are kept EXACTLY (no scrubbing): the verifier recomputes the plan digest from them. */
+export function buildRecord(p: PlanLike, prev: string, seq: number, now: Date, opts: { scrub?: (t: string) => string; late?: boolean } = {}): UnsealedRecord {
+	const job = p.job;
+	return {
+		v: 1, seq, at: now.toISOString(), prev, plan: p.id, verb: p.verb, digest: digestOf(p),
+		summary: String(p.summary ?? ""), resolved: JSON.parse(JSON.stringify(p.resolved ?? null)), approval: approvalOf(p),
+		outcome: p.status, exit: typeof job?.exit === "number" ? job.exit : null, final_line: finalLineOf(p, opts.scrub),
+		finished_at: finishedAtOf(p), ...(opts.late ? { late: true as const } : {}),
+	};
+}
+/** SHA-256 hex of the canonical JSON of a record without hash and sig. */
+export function recordHash(r: UnsealedRecord | AuditRecord): string {
+	const { hash: _h, sig: _s, ...rest } = r as AuditRecord;
+	return createHash("sha256").update(canonicalJson(rest)).digest("hex");
+}
+/** Hash and sign a record with the broker's Ed25519 key (the signature covers the 32 hash bytes). */
+export function sealRecord(r: UnsealedRecord, privateKey: KeyObject): AuditRecord {
+	const { hash: _h, sig: _s, ...rest } = r as AuditRecord;
+	const hash = recordHash(rest);
+	return { ...rest, hash, sig: sign(null, Buffer.from(hash, "hex"), privateKey).toString("base64url") };
+}
+/** Append one sealed record as one line, in ONE write, flushed to disk (fsync). The directory is made mode 700 and the file
+ *  is kept mode 600. Throws on a write error (the caller logs it; the late replay catches the plan at the next start). */
+export function appendRecord(file: string, r: AuditRecord): void {
+	mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+	const fd = openSync(file, "a", 0o600);
+	try { writeSync(fd, `${JSON.stringify(r)}\n`); fsyncSync(fd); } finally { closeSync(fd); }
+	chmodSync(file, 0o600);
+}
+/** Read the chain. `torn` names what is wrong at the first bad place (a last line cut short with no line end, or a line that
+ *  is not a record); `records` are the good records before it and `validBytes` the length of the file up to and including
+ *  their last line end (the start uses it to set a torn tail aside). A missing file is an empty chain. */
+export function readChain(file: string): { records: AuditRecord[]; torn: string | null; validBytes: number; tail?: string } {
+	if (!existsSync(file)) return { records: [], torn: null, validBytes: 0 };
+	const buf = readFileSync(file);
+	const records: AuditRecord[] = [];
+	let pos = 0, line = 0;
+	while (pos < buf.length) {
+		const nl = buf.indexOf(0x0a, pos);
+		line++;
+		if (nl < 0) {
+			const tail = buf.subarray(pos).toString("utf8");
+			return { records, torn: `line ${line} is cut short (${buf.length - pos} bytes with no line end)`, validBytes: pos, tail };
+		}
+		let r: any;
+		try { r = JSON.parse(buf.subarray(pos, nl).toString("utf8")); } catch { r = undefined; }
+		if (!r || typeof r !== "object" || Array.isArray(r) || typeof r.seq !== "number" || typeof r.hash !== "string") {
+			return { records, torn: `line ${line} is not an audit record`, validBytes: pos };
+		}
+		records.push(r);
+		pos = nl + 1;
+	}
+	return { records, torn: null, validBytes: pos };
+}
+
+/** Load the broker's audit key from its Keychain text: PKCS#8 as PEM, or as base64 / base64url DER on one line (what
+ *  audit-key.sh stores). Throws unless it is an Ed25519 private key. Never puts the text in an error message. */
+export function loadAuditKey(text: string): KeyObject {
+	const t = String(text ?? "").trim();
+	let k: KeyObject;
+	try {
+		k = t.startsWith("-----") ? createPrivateKey({ key: t, format: "pem" })
+			: createPrivateKey({ key: Buffer.from(t.replace(/-/g, "+").replace(/_/g, "/"), "base64"), format: "der", type: "pkcs8" });
+	} catch { throw new Error("the audit key is not a PKCS#8 private key"); }
+	if (k.asymmetricKeyType !== "ed25519") throw new Error("the audit key is not an Ed25519 key");
+	return k;
+}
+/** The public half as SPKI PEM (what audit-key.sh writes to audit/key.pub). */
+export const publicPem = (k: KeyObject): string => String(createPublicKey(k).export({ type: "spki", format: "pem" }));
+/** Read audit/key.pub (SPKI PEM). Throws unless it is an Ed25519 public key. */
+export function loadPublicKey(pemText: string): KeyObject {
+	let k: KeyObject;
+	try { k = createPublicKey({ key: String(pemText), format: "pem" }); } catch { throw new Error("key.pub is not an SPKI public key"); }
+	if (k.asymmetricKeyType !== "ed25519") throw new Error("key.pub is not an Ed25519 key");
+	return k;
+}
+/** True when the private key's public half is exactly this public key. */
+export const keysMatch = (priv: KeyObject, pub: KeyObject): boolean =>
+	(createPublicKey(priv).export({ type: "spki", format: "der" }) as Buffer).equals(pub.export({ type: "spki", format: "der" }) as Buffer);
+
+/** Every check of the chain, in order, stopping at the first failure (named by seq, with why):
+ *   - seq runs 0, 1, 2… with no gap (a removed or reordered record); seq 0 is the genesis record and only it;
+ *   - prev is the previous record's hash; hash is the record's content; sig is the broker key's signature of the hash;
+ *   - a passkey approval: its origin is one of AUDIT_ORIGINS; its purpose is exactly approve:<plan>:<digest> of THIS record;
+ *     the digest is planDigest of the record's own plan id, verb, resolved and summary; the credential is registered; and
+ *     the owner's signature verifies (verifyStoredAssertion: challenge, origin, type, RP ID, UP and UV flags, signature);
+ *   - every anchor (from LOG.md) names a seq the chain holds, and that record's hash starts with the anchor's hash.
+ *  `pubKey`: the broker's public key (KeyObject or SPKI PEM). `credentials`: the passkey store's credentials. */
+export function verifyChain(records: readonly AuditRecord[], pubKey: KeyObject | string, credentials: readonly Credential[], anchors: readonly Anchor[] = []): VerifyResult {
+	let pub: KeyObject;
+	try { pub = typeof pubKey === "string" ? loadPublicKey(pubKey) : pubKey; } catch (e: any) { return { ok: false, seq: -1, why: String(e?.message ?? e) }; }
+	const counts: Record<string, number> = { records: records.length, passkey: 0, policy: 0, none: 0, unproven: 0, late: 0, gap: 0 };
+	const fail = (seq: number, why: string): VerifyResult => ({ ok: false, seq, why });
+	for (let i = 0; i < records.length; i++) {
+		const r = records[i];
+		const seq = typeof r?.seq === "number" ? r.seq : i;
+		if (!r || typeof r !== "object") return fail(i, "not a record");
+		if (r.v !== 1) return fail(seq, `unknown record version ${String(r.v).slice(0, 20)}`);
+		if (r.seq !== i) return fail(seq, `seq ${r.seq} where seq ${i} belongs: a record is missing or out of order`);
+		if (r.prev !== (i === 0 ? ZERO_HASH : records[i - 1].hash)) return fail(seq, "prev is not the previous record's hash");
+		if (typeof r.hash !== "string" || recordHash(r) !== r.hash) return fail(seq, "hash does not match the record's content (the record was changed)");
+		let sigOk = false;
+		try { sigOk = typeof r.sig === "string" && verify(null, Buffer.from(r.hash, "hex"), pub, Buffer.from(r.sig, "base64url")); } catch { sigOk = false; }
+		if (!sigOk) return fail(seq, "the broker's signature does not verify");
+		const genesis = r.outcome === "genesis";
+		if ((i === 0) !== genesis || (genesis && r.plan !== null)) return fail(seq, i === 0 ? "seq 0 is not the genesis record" : "a genesis record after seq 0");
+		const a = r.approval as Approval;
+		if (!a || typeof a !== "object") return fail(seq, "no approval field");
+		if ((genesis || r.outcome === "gap") && a.via !== "none") return fail(seq, `a ${r.outcome} record carries an approval`);
+		if (a.via === "passkey") {
+			if (!AUDIT_ORIGINS.includes(a.origin)) return fail(seq, `approval origin ${oneLine(a.origin, 60)} is not one of the known origins`);
+			if (typeof r.plan !== "string" || typeof r.digest !== "string" || !HEX64.test(r.digest)) return fail(seq, "a passkey approval on a record with no plan or digest");
+			if (a.purpose !== `approve:${r.plan}:${r.digest}`) return fail(seq, "the approval's purpose is not approve:<plan>:<digest> of this record (a swapped or moved approval)");
+			if (planDigest({ id: r.plan, verb: String(r.verb), resolved: r.resolved, summary: r.summary }) !== r.digest) return fail(seq, "the digest does not match the record's plan content");
+			const cred = credentials.find((c) => c.id === a.credential);
+			if (!cred) return fail(seq, "the approving passkey is not registered");
+			const raw = { authenticatorData: a.authenticatorData, clientDataJSON: a.clientDataJSON, signature: a.signature };
+			if (!verifyStoredAssertion(raw, cred, a.purpose, a.nonce, a.origin)) return fail(seq, "the owner's passkey signature does not verify for this plan's digest");
+			counts.passkey++;
+		} else if (a.via === "policy") {
+			if (typeof a.rule !== "string") return fail(seq, "a policy approval with no rule");
+			counts.policy++;
+		} else if (a.via === "unproven") counts.unproven++;
+		else if (a.via === "none") counts.none++;
+		else return fail(seq, `unknown approval kind ${oneLine((a as any).via, 30)}`);
+		if (r.late === true) counts.late++;
+		if (r.outcome === "gap") counts.gap++;
+	}
+	for (const an of [...anchors].sort((x, y) => x.seq - y.seq)) {
+		if (an.seq >= records.length) return fail(an.seq, `the anchor of ${an.at} names seq ${an.seq}, but the chain ends at seq ${records.length - 1} (records removed from the end?)`);
+		if (!records[an.seq].hash.startsWith(an.hash)) return fail(an.seq, `the hash differs from the anchor of ${an.at}`);
+	}
+	const last = records[records.length - 1];
+	return { ok: true, head: last ? { seq: last.seq, hash: last.hash } : null, counts, anchors: anchors.length };
+}
+
+/** The anchor's LOG.md text (logmd adds "**HH:MM " in front): "Audit anchor** (broker): seq <n> hash <first 16 hex>". */
+export const anchorText = (head: { seq: number; hash: string }): string => `Audit anchor** (broker): seq ${head.seq} hash ${head.hash.slice(0, 16)}`;
+const ANCHOR_RE = /^\*\*([0-2]\d):([0-5]\d) Audit anchor\*\* \(broker\): seq (\d{1,12}) hash ([0-9a-f]{16})$/;
+const DAY_RE = /^## (\d{4}-\d{2}-\d{2})\s*$/;
+/** Every anchor in LOG.md's text, with its local time ("YYYY-MM-DDTHH:MM" from the day heading above it). Only WHOLE lines
+ *  of exactly the anchor's form count, so text inside another entry (a plan summary, guest words) can never forge one: every
+ *  logmd entry starts with "**HH:MM " and its own title, and is flattened to one line. */
+export function parseAnchors(logmdText: string): Anchor[] {
+	const out: Anchor[] = [];
+	let day = "";
+	for (const line of String(logmdText ?? "").split("\n")) {
+		const d = DAY_RE.exec(line);
+		if (d) { day = d[1]; continue; }
+		const m = ANCHOR_RE.exec(line.replace(/\r$/, ""));
+		if (m && day) out.push({ seq: Number(m[3]), hash: m[4], at: `${day}T${m[1]}:${m[2]}` });
+	}
+	return out;
+}
+
+/** The plan files of a plans directory (p-*.json), parsed; unreadable ones are skipped (plans.ts names them in its log). */
+export function readPlanFiles(planDir: string): PlanLike[] {
+	if (!existsSync(planDir)) return [];
+	return readdirSync(planDir).filter((f) => /^p-[a-z0-9]{10,40}\.json$/.test(f)).flatMap((f) => {
+		try { const p = JSON.parse(readFileSync(join(planDir, f), "utf8")); return p && typeof p === "object" && typeof p.id === "string" ? [p as PlanLike] : []; } catch { return []; }
+	});
+}
+/** The genesis record (seq 0, Ruling I): the plans that had ended before the trail began, by final status, and their ids.
+ *  A plan counts as "ended before" when it is final and carries no final_at stamp (plans.ts stamps every final transition
+ *  since this change); a stamped plan is always recorded (live or by the late replay), never folded into genesis. */
+export function genesisRecord(planDir: string, now: Date = new Date()): UnsealedRecord {
+	const plans = readPlanFiles(planDir);
+	const before = plans.filter((p) => FINAL_STATUSES.has(p.status) && !p.final_at);
+	const counts: Record<string, number> = {};
+	for (const p of before) counts[p.status] = (counts[p.status] ?? 0) + 1;
+	const open = plans.filter((p) => !FINAL_STATUSES.has(p.status)).length;
+	return {
+		v: 1, seq: 0, at: now.toISOString(), prev: ZERO_HASH, plan: null, verb: null, digest: null,
+		summary: `genesis: ${before.length} plan(s) had ended before the audit trail began; ${open} not final then`,
+		resolved: { counts, ended_before: before.length, open, plans: before.map((p) => p.id).sort() },
+		approval: { via: "none" }, outcome: "genesis", exit: null, final_line: "", finished_at: null,
+	};
+}
+/** The plan ids the chain already covers: every record's plan, plus the genesis record's list. */
+export function coveredIds(records: readonly AuditRecord[]): Set<string> {
+	const ids = new Set<string>();
+	for (const r of records) {
+		if (typeof r.plan === "string") ids.add(r.plan);
+		const g = (r.outcome === "genesis" ? (r.resolved as any)?.plans : null);
+		if (Array.isArray(g)) for (const id of g) if (typeof id === "string") ids.add(id);
+	}
+	return ids;
+}
+/** Late replay at start (Ruling G): every FINAL plan whose file exists and that the chain does not cover is appended, in the
+ *  order the plans finished (finishedAtOf, then id), marked late: true. A plan id named by `referenced` (the activity log) that
+ *  the chain does not cover and whose file is gone gets a `gap` record instead. Needs a chain that starts with its genesis
+ *  record (the caller writes it first). Returns how many records of each kind were appended. */
+export function replayLate(planDir: string, file: string, privateKey: KeyObject, opts: { scrub?: (t: string) => string; now?: () => Date; referenced?: readonly string[] } = {}): { appended: number; gaps: number } {
+	const now = opts.now ?? (() => new Date());
+	const { records, torn } = readChain(file);
+	if (torn) throw new Error(`the audit chain is damaged (${torn}): late replay not run`);
+	if (!records.length) throw new Error("the audit chain has no genesis record: late replay not run");
+	const covered = coveredIds(records);
+	let head = records[records.length - 1], appended = 0, gaps = 0;
+	const add = (u: UnsealedRecord) => { const s = sealRecord(u, privateKey); appendRecord(file, s); head = s; covered.add(String(u.plan)); };
+	const plans = readPlanFiles(planDir);
+	const late = plans.filter((p) => FINAL_STATUSES.has(p.status) && PLAN_ID_RE.test(p.id) && !covered.has(p.id))
+		.sort((a, b) => String(finishedAtOf(a) ?? "").localeCompare(String(finishedAtOf(b) ?? "")) || a.id.localeCompare(b.id));
+	for (const p of late) { add(buildRecord(p, head.hash, head.seq + 1, now(), { scrub: opts.scrub, late: true })); appended++; }
+	const files = new Set(plans.map((p) => p.id));
+	for (const id of [...new Set(opts.referenced ?? [])].sort()) {
+		if (!PLAN_ID_RE.test(id) || covered.has(id) || files.has(id) || existsSync(join(planDir, `${id}.json`))) continue;
+		add({ v: 1, seq: head.seq + 1, at: now().toISOString(), prev: head.hash, plan: id, verb: null, digest: null,
+			summary: "gap: another record names this plan, but its plan file is gone and it has no audit record", resolved: null,
+			approval: { via: "none" }, outcome: "gap", exit: null, final_line: "", finished_at: null, late: true });
+		gaps++;
+	}
+	return { appended, gaps };
+}
+/** Plan ids the per-VM activity log names (STATE_DIR/activity/*.jsonl) in records written after `since` (ISO): the "elsewhere"
+ *  a gap is judged against. Damaged lines are skipped. */
+export function activityPlanIds(stateDir: string, since: string): string[] {
+	const dir = join(stateDir, "activity");
+	if (!existsSync(dir)) return [];
+	const ids = new Set<string>();
+	for (const f of readdirSync(dir).filter((x) => x.endsWith(".jsonl"))) {
+		let text = "";
+		try { text = readFileSync(join(dir, f), "utf8"); } catch { continue; }
+		for (const line of text.split("\n")) {
+			try { const r = JSON.parse(line); if (r && PLAN_ID_RE.test(String(r.plan)) && String(r.at ?? "") > since) ids.add(r.plan); } catch { /* skipped */ }
+		}
+	}
+	return [...ids];
+}
+
+/** The local day of a moment, YYYY-MM-DD, as LOG.md's day headings are. */
+const localDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+/** The hour (local) of the daily anchor: the daily digest's hour (09:00). */
+export const ANCHOR_HOUR = 9;
+
+export type AuditDeps = {
+	/** STATE_DIR/audit/chain.jsonl (the self-test passes a scratch path). */
+	file: string;
+	/** STATE_DIR/audit/key.pub (SPKI PEM written by audit-key.sh). */
+	pubFile: string;
+	/** The broker's key from the Keychain (loadAuditKey), or null: then nothing is appended and the status says why. */
+	key: KeyObject | null;
+	/** Why there is no key, when key is null (shown by /v1/audit). */
+	keyNote?: string;
+	/** The plans directory (STATE_DIR/plans). */
+	planDir: string;
+	/** The broker's scrubber, for final_line. */
+	scrub?: (t: string) => string;
+	/** Append one LOG.md entry (the broker's logmd). Resolves true when written. */
+	logmd?: (text: string) => Promise<boolean | void>;
+	/** LOG.md's text (for the anchors); "" when it cannot be read. */
+	logText?: () => string;
+	/** Plan ids named elsewhere (activityPlanIds), for gap records. */
+	referenced?: (since: string) => string[];
+	now?: () => Date;
+	/** Where errors go (default console.error with a time stamp). */
+	warn?: (line: string) => void;
+};
+
+/** The broker's audit trail: start() (key check, a torn tail set aside, genesis, late replay, last anchor), onPlanFinal(p) (one
+ *  record per plan, idempotent), tick() (the daily anchor at ANCHOR_HOUR) and view() for GET /v1/audit. Never throws out of
+ *  onPlanFinal or tick: an audit failure must never stop a plan from settling (the late replay catches it at the next start). */
+export function createAudit(d: AuditDeps) {
+	const now = d.now ?? (() => new Date());
+	const warn = d.warn ?? ((l: string) => console.error(`${new Date().toISOString()} audit: ${l}`));
+	let head: { seq: number; hash: string } | null = null;
+	let count = 0;
+	const covered = new Set<string>();
+	// Why nothing is appended (no key, a key that does not match key.pub, a damaged chain), or null while appending works.
+	let off: string | null = d.key ? null : (d.keyNote ?? "no audit key");
+	const notes: string[] = [];
+	let lastAnchorDay = "", anchoredSinceStart = false, started = false;
+
+	function readState() {
+		const c = readChain(d.file);
+		count = c.records.length;
+		const last = c.records[c.records.length - 1];
+		head = last ? { seq: last.seq, hash: last.hash } : null;
+		covered.clear();
+		for (const id of coveredIds(c.records)) covered.add(id);
+		return c;
+	}
+	/** Write the anchor line for the current head (once a day). */
+	function anchor(why: string) {
+		if (!head || !d.logmd) return;
+		const day = localDay(now());
+		lastAnchorDay = day; anchoredSinceStart = true;
+		const h = head;
+		Promise.resolve(d.logmd(anchorText(h))).then((ok) => { if (ok === false) { if (lastAnchorDay === day) lastAnchorDay = ""; warn(`the anchor line (${why}) was not written to LOG.md`); } })
+			.catch(() => { if (lastAnchorDay === day) lastAnchorDay = ""; warn(`the anchor line (${why}) was not written to LOG.md`); });
+	}
+	function append(u: UnsealedRecord) {
+		const s = sealRecord(u, d.key!);
+		appendRecord(d.file, s);
+		head = { seq: s.seq, hash: s.hash }; count++;
+		if (typeof s.plan === "string") covered.add(s.plan);
+		// The first append after a start writes the day's anchor if none was written today.
+		if (!anchoredSinceStart && lastAnchorDay !== localDay(now())) anchor("first record since the broker started");
+	}
+
+	function start() {
+		started = true;
+		try {
+			const anchors = parseAnchors(d.logText?.() ?? "");
+			const lastA = anchors[anchors.length - 1];
+			if (lastA) lastAnchorDay = lastA.at.slice(0, 10);
+		} catch { /* no anchors known */ }
+		if (!d.key) { try { readState(); } catch { /* the view says what it can */ } return; }
+		// The private key must be the pair of key.pub (written by audit-key.sh), or every record would fail verification.
+		if (existsSync(d.pubFile)) {
+			try { if (!keysMatch(d.key, loadPublicKey(readFileSync(d.pubFile, "utf8")))) off = "the audit key in the Keychain does not match audit/key.pub: nothing is appended (run audit-key.sh check)"; }
+			catch (e: any) { off = `audit/key.pub cannot be read (${oneLine(e?.message ?? e, 120)}): nothing is appended`; }
+		} else notes.push("audit/key.pub is missing: the chain is signed, but nothing on disk can verify it until audit-key.sh writes key.pub");
+		if (off) { warn(off); try { readState(); } catch { /* view only */ } return; }
+		try {
+			let c = readChain(d.file);
+			if (c.torn && c.tail !== undefined) {
+				// A last line cut short (a crash inside the one write). If it is a whole, valid record that only lacks its line
+				// end, the line end is added; otherwise the fragment is set aside in a file of its own (reported, never dropped
+				// silently) and the chain is cut back to its last whole line. That plan is then caught by the late replay.
+				let whole: AuditRecord | undefined;
+				try { whole = JSON.parse(c.tail); } catch { whole = undefined; }
+				const prevHash = c.records.length ? c.records[c.records.length - 1].hash : ZERO_HASH;
+				const pub = createPublicKey(d.key);
+				const sigOk = (r: AuditRecord) => { try { return typeof r.sig === "string" && verify(null, Buffer.from(r.hash, "hex"), pub, Buffer.from(r.sig, "base64url")); } catch { return false; } };
+				const fits = !!whole && typeof whole === "object" && whole.seq === c.records.length && whole.prev === prevHash
+					&& typeof whole.hash === "string" && recordHash(whole) === whole.hash && sigOk(whole);
+				if (fits) {
+					const fd = openSync(d.file, "a", 0o600);
+					try { writeSync(fd, "\n"); fsyncSync(fd); } finally { closeSync(fd); }
+					notes.push(`the last record (seq ${whole!.seq}) lacked its line end; it was completed`);
+				} else {
+					const aside = `${d.file}.torn-${now().toISOString().replace(/[:.]/g, "")}`;
+					writeFileSync(aside, c.tail, { mode: 0o600 });
+					const fd = openSync(d.file, "r+");
+					try { ftruncateSync(fd, c.validBytes); fsyncSync(fd); } finally { closeSync(fd); }
+					const msg = `the chain's last line was cut short (${c.torn}); the fragment was set aside in ${aside.split("/").pop()} and the chain cut back to seq ${c.records.length - 1}`;
+					notes.push(msg); warn(msg);
+					void Promise.resolve(d.logmd?.(`Audit chain repaired** (broker): ${msg}. The plan it was for is recorded again by the late replay.`)).catch(() => {});
+				}
+				c = readChain(d.file);
+			}
+			if (c.torn) { off = `the audit chain is damaged (${c.torn}): nothing is appended until the owner repairs it`; warn(off); readState(); return; }
+			readState();
+			if (!count) append(genesisRecord(d.planDir, now()));
+			const genesisAt = (readChain(d.file).records[0]?.at) ?? "";
+			const r = replayLate(d.planDir, d.file, d.key, { scrub: d.scrub, now, referenced: d.referenced?.(genesisAt) ?? [] });
+			readState();
+			if (r.appended || r.gaps) {
+				notes.push(`late replay at start: ${r.appended} record(s) for plans that ended without one${r.gaps ? `, ${r.gaps} gap record(s)` : ""}`);
+				// The replay appended outside append(): the first-record-since-start anchor is written here instead.
+				if (!anchoredSinceStart && lastAnchorDay !== localDay(now())) anchor("late replay at start");
+			}
+		} catch (e: any) { off = `the audit start failed (${oneLine(e?.message ?? e, 160)}): nothing is appended`; warn(off); }
+	}
+	/** One record for a plan that reached a final status. Idempotent: a plan the chain already covers appends nothing. */
+	function onPlanFinal(p: PlanLike) {
+		try {
+			if (!started || off || !d.key || !p || !FINAL_STATUSES.has(p.status) || covered.has(p.id)) return;
+			append(buildRecord(p, head?.hash ?? ZERO_HASH, head ? head.seq + 1 : 0, now(), { scrub: d.scrub }));
+		} catch (e: any) { warn(`no record for plan ${oneLine(p?.id, 60)} (${oneLine(e?.message ?? e, 160)}); the late replay at the next start adds it`); }
+	}
+	/** Every minute: the daily anchor at or after ANCHOR_HOUR local, once a day. */
+	function tick() {
+		try { const t = now(); if (!off && head && t.getHours() >= ANCHOR_HOUR && lastAnchorDay !== localDay(t)) anchor("daily"); } catch { /* next minute */ }
+	}
+	/** GET /v1/audit: head, count, the last `n` records (light: the assertion blobs are left out; the chain file keeps them),
+	 *  and, with `verify`, verifyChain over the whole file with key.pub, the passkey store and LOG.md's anchors. */
+	function view(n = 20, verifyWith?: { credentials: readonly Credential[] }) {
+		const c = readChain(d.file);
+		const light = c.records.slice(-n).map((r) => {
+			const a = r.approval as Approval;
+			const approval = a?.via === "passkey" ? { via: a.via, origin: a.origin, passkey_id: `${String(a.credential).slice(0, 8)}…` }
+				: a?.via === "policy" ? { via: a.via, rule: a.rule } : a?.via === "unproven" ? { via: a.via, by: a.by } : { via: a?.via ?? "none" };
+			return { seq: r.seq, at: r.at, plan: r.plan, verb: r.verb, digest: r.digest, summary: r.summary, outcome: r.outcome, exit: r.exit,
+				final_line: r.final_line, finished_at: r.finished_at, late: r.late === true, approval, hash: r.hash };
+		});
+		const last = c.records[c.records.length - 1];
+		const out: Record<string, unknown> = {
+			key: !!d.key, appending: !!d.key && !off, ...(off ? { note: off } : {}), notes: [...notes],
+			head: last ? { seq: last.seq, hash: last.hash } : null, count: c.records.length, torn: c.torn, records: light.reverse(),
+		};
+		if (verifyWith) {
+			let pub: KeyObject | null = null;
+			try { pub = loadPublicKey(readFileSync(d.pubFile, "utf8")); } catch { pub = null; }
+			out.verify = !pub ? { ok: false, seq: -1, why: "audit/key.pub cannot be read" }
+				: verifyChain(c.records, pub, verifyWith.credentials, parseAnchors(d.logText?.() ?? ""));
+		}
+		return out;
+	}
+	return { start, onPlanFinal, tick, view, status: () => ({ head, count, off, notes: [...notes] }) };
+}
+export type Audit = ReturnType<typeof createAudit>;

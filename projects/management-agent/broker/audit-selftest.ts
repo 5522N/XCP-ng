@@ -1,0 +1,371 @@
+// audit-selftest.ts: checks for roadmap 3.2 Task 2 (the signed, hash-chained audit trail, audit.ts, and its hook in plans.ts).
+//
+// Called from broker.ts --selftest through its check(). Nothing live: the broker's audit key is an Ed25519 key generated in
+// memory, the owner's passkey a SOFTWARE P-256 key in a scratch passkey store, every chain, key.pub, plans directory and
+// LOG.md text lives in a temporary folder, and no Keychain is read.
+//
+// What is proven:
+//   - a chain of mixed records (genesis, passkey at both known origins, policy, none, unproven) verifies;
+//   - each kind of tampering is named by seq and why: an edited field, a removed record, reordered records, an approval moved
+//     to another plan (re-signed by the broker key, the threat of Ruling E), a changed plan content under a kept approval, a
+//     bad owner signature, a bad broker signature, an unknown origin, an unregistered passkey, a hash that differs from a
+//     LOG.md anchor, and an anchor beyond the head (records cut from the end);
+//   - a torn last line is reported by readChain and, at start, set aside (never silently dropped) or completed;
+//   - genesis counts the plans that ended before the trail; the late replay appends the missing finals once, in finish order,
+//     marked late, and names a gap for a referenced plan whose file is gone;
+//   - every final transition of a real plan store (plans.ts) calls the hook exactly once, re-saves call it no more, and the
+//     console-origin passkey approval keeps its assertion on the plan, so its record verifies end to end.
+import { generateKeyPairSync, createHash, randomBytes, sign, type KeyObject } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	activityPlanIds, anchorText, appendRecord, AUDIT_ORIGINS, buildRecord, createAudit, genesisRecord, loadAuditKey, parseAnchors, publicPem,
+	readChain, recordHash, replayLate, sealRecord, verifyChain, ZERO_HASH, type AuditRecord, type PlanLike, type UnsealedRecord,
+} from "./audit.ts";
+import { planDigest } from "./canonical.ts";
+import { keepAssertion } from "./plans.ts";
+import { world } from "./plans-selftest.ts";
+import { createWebAuthn, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID, type Credential } from "./webauthn.ts";
+
+type Check = (name: string, ok: boolean, detail?: string) => void;
+const H = (x: Buffer | string) => createHash("sha256").update(x).digest();
+
+/** A software passkey registered in a scratch store at `origin`, and a signer for any purpose's options. */
+function passkey(dir: string, origin: string) {
+	const wa = createWebAuthn(join(dir, "passkeys.json"));
+	const kp = generateKeyPairSync("ec", { namedCurve: "P-256" });
+	const spki = kp.publicKey.export({ type: "spki", format: "der" }) as Buffer, credId = randomBytes(16);
+	const ad = (flags: number, withCred: boolean) => Buffer.concat([H(RP_ID), Buffer.from([flags]), Buffer.alloc(4),
+		...(withCred ? [Buffer.alloc(16), Buffer.from([0, credId.length]), credId, Buffer.from([0xa0])] : [])]);
+	const opts = wa.registrationOptions(origin);
+	wa.register({ id: credId.toString("base64url"), publicKey: spki.toString("base64url"), publicKeyAlgorithm: -7, label: "selftest",
+		clientDataJSON: Buffer.from(JSON.stringify({ type: "webauthn.create", challenge: opts.publicKey.challenge, origin })).toString("base64url"),
+		authenticatorData: ad(0x45, true).toString("base64url") }, origin);
+	/** A verified assertion for `purpose` at `o` (issued, signed by the software key, verified by the store). */
+	const approve = (purpose: string, o = origin) => {
+		const ch = wa.assertionOptions(purpose, o).publicKey.challenge;
+		const a = ad(0x05, false), c = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge: ch, origin: o }));
+		return wa.verifyAssertion({ id: credId.toString("base64url"), clientDataJSON: c.toString("base64url"), authenticatorData: a.toString("base64url"),
+			signature: sign("sha256", Buffer.concat([a, H(c)]), kp.privateKey).toString("base64url") }, purpose, o);
+	};
+	const credentials = (): Credential[] => JSON.parse(readFileSync(join(dir, "passkeys.json"), "utf8")).credentials;
+	return { wa, approve, credentials };
+}
+/** A finished plan (PlanLike) with an id of the right shape. */
+let planN = 0;
+function plan(over: Partial<PlanLike> = {}): PlanLike {
+	const id = `p-${(++planN).toString(36).padStart(12, "0")}`;
+	return { id, verb: "vm_start", resolved: { vm: `lab-${planN}`, uuid: `u-${planN}` }, summary: `Start lab-${planN}`, status: "done",
+		job: { exit: 0, finished: new Date(Date.UTC(2026, 11, 13, 10, planN)).toISOString() }, result: { last_line: "NEWVM_OK lab" }, ...over };
+}
+/** A plan approved by the owner's passkey at `origin`, with the assertion kept on its decision (plans.ts keepAssertion). */
+function passkeyPlan(pk: ReturnType<typeof passkey>, origin: string, over: Partial<PlanLike> = {}): PlanLike {
+	const p = plan(over);
+	const digest = planDigest(p);
+	const v = pk.approve(`approve:${p.id}:${digest}`, origin);
+	p.decision = { kind: "approved", at: new Date().toISOString(), by: "selftest (aaaa:bbbb:cccc:dddd)", via: "passkey" };
+	p.approved_digest = digest;
+	keepAssertion(p as any, v, origin);
+	return p;
+}
+/** Seal a list of unsealed records into a chain (seq and prev set in order). */
+function chainOf(us: UnsealedRecord[], key: KeyObject): AuditRecord[] {
+	const out: AuditRecord[] = [];
+	for (const u of us) {
+		const prev = out.length ? out[out.length - 1].hash : ZERO_HASH;
+		out.push(sealRecord({ ...u, seq: out.length, prev }, key));
+	}
+	return out;
+}
+/** Re-seal every record from `from` on (prev and hash and sig recomputed with the broker key): what a key holder could do. */
+function reseal(rs: AuditRecord[], key: KeyObject, from = 0): AuditRecord[] {
+	const out = rs.slice(0, from);
+	for (let i = from; i < rs.length; i++) {
+		const { hash: _h, sig: _s, ...u } = rs[i];
+		out.push(sealRecord({ ...u, seq: i, prev: i ? out[i - 1].hash : ZERO_HASH }, key));
+	}
+	return out;
+}
+const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x));
+const failText = (r: ReturnType<typeof verifyChain>) => (r.ok ? "ok" : `seq ${r.seq}: ${r.why}`);
+
+export async function auditSelftest(check: Check) {
+	const root = mkdtempSync(join(tmpdir(), "vmh000-audit-selftest-"));
+	try {
+		const { privateKey: key, publicKey: pub } = generateKeyPairSync("ed25519");
+		const other = generateKeyPairSync("ed25519").privateKey;
+		const pk = passkey(join(root, "pk"), ORIGIN_BROKER);
+		mkdirSync(join(root, "pk2"));
+		const now = new Date(Date.UTC(2026, 11, 13, 12, 0));
+
+		// ---- a chain of mixed records verifies ----
+		const pBroker = passkeyPlan(pk, ORIGIN_BROKER);
+		const pConsole = passkeyPlan(pk, "http://localhost:8470");
+		const pPolicy = plan({ verb: "sandbox_create", decision: { kind: "approved", at: now.toISOString(), by: "policy (sandbox quota)", via: "policy" } });
+		const pDenied = plan({ status: "denied", decision: { kind: "denied", at: now.toISOString(), reason: "not now" }, job: undefined, result: undefined });
+		const pOld = plan({ decision: { kind: "approved", at: now.toISOString(), by: "owner (abcd:abcd:abcd:abcd)", via: "passkey" } });
+		const genesisU: UnsealedRecord = { v: 1, seq: 0, at: now.toISOString(), prev: ZERO_HASH, plan: null, verb: null, digest: null, summary: "genesis", resolved: { counts: {} },
+			approval: { via: "none" }, outcome: "genesis", exit: null, final_line: "", finished_at: null };
+		const us = [genesisU, ...[pBroker, pConsole, pPolicy, pDenied, pOld].map((p) => buildRecord(p, "", 0, now))];
+		const chain = chainOf(us, key);
+		const creds = pk.credentials();
+		const good = verifyChain(chain, pub, creds, []);
+		check("audit 3.2: a chain of mixed records verifies (genesis, passkey at :8471 and :8470, policy, none, unproven)",
+			good.ok && good.head?.seq === 5 && good.counts.passkey === 2 && good.counts.policy === 1 && good.counts.none === 2 && good.counts.unproven === 1, JSON.stringify(good));
+		check("audit 3.2: AUDIT_ORIGINS are exactly the two literal origins", JSON.stringify(AUDIT_ORIGINS) === JSON.stringify(["http://localhost:8470", "http://localhost:8471"]));
+		check("audit 3.2: the record keeps the assertion, its purpose, nonce and origin; digest = approved_digest; hash = SHA-256 of canonical JSON",
+			chain[1].approval.via === "passkey" && (chain[1].approval as any).purpose === `approve:${pBroker.id}:${chain[1].digest}` && (chain[1].approval as any).origin === ORIGIN_BROKER
+			&& /^[A-Za-z0-9_-]{43}$/.test((chain[1].approval as any).nonce) && chain[1].digest === pBroker.approved_digest && recordHash(chain[1]) === chain[1].hash && /^[A-Za-z0-9_-]{86}$/.test(chain[1].sig));
+		check("audit 3.2: a policy approval keeps its rule; a denied plan has approval none and its reason as final_line",
+			(chain[3].approval as any).rule === "policy: policy (sandbox quota)" && chain[4].approval.via === "none" && chain[4].final_line === "not now" && chain[4].exit === null);
+
+		// ---- tampering, each named by seq and why ----
+		{
+			const t = clone(chain); t[2].summary = "Start something else";
+			const r = verifyChain(t, pub, creds);
+			check("audit 3.2: an edited field is named (seq 2, the record was changed)", !r.ok && r.seq === 2 && /hash does not match/.test(r.why), failText(r));
+		}
+		{
+			const t = clone(chain); t.splice(2, 1);
+			const r = verifyChain(t, pub, creds);
+			check("audit 3.2: a removed record is named (seq 3 where seq 2 belongs)", !r.ok && r.seq === 3 && /missing or out of order/.test(r.why), failText(r));
+		}
+		{
+			const t = clone(chain); [t[2], t[3]] = [t[3], t[2]];
+			const r = verifyChain(t, pub, creds);
+			check("audit 3.2: reordered records are named", !r.ok && r.seq === 3 && /missing or out of order/.test(r.why), failText(r));
+		}
+		{
+			// The broker key re-signs a chain in which the owner's approval of plan A is moved onto plan B (the denied plan).
+			const t = clone(chain); t[4].approval = clone(t[1].approval); t[4].outcome = "done";
+			const r = verifyChain(reseal(t, key, 4), pub, creds);
+			check("audit 3.2: an approval swapped onto another plan (re-signed by the broker key) is named by its purpose", !r.ok && r.seq === 4 && /purpose/.test(r.why), failText(r));
+			// The same plan, its approval kept, but its content changed (and re-signed): the digest no longer matches.
+			const t2 = clone(chain); t2[1].summary = "Start lab-1 and wipe it";
+			const r2 = verifyChain(reseal(t2, key, 1), pub, creds);
+			check("audit 3.2: a plan's content changed under a kept approval (re-signed) is named: the digest does not match", !r2.ok && r2.seq === 1 && /digest does not match/.test(r2.why), failText(r2));
+			// Content AND digest changed together: the approval's purpose then names another digest.
+			const t3 = clone(chain); t3[1].summary = "Start lab-1 and wipe it";
+			t3[1].digest = planDigest({ id: String(t3[1].plan), verb: String(t3[1].verb), resolved: t3[1].resolved, summary: t3[1].summary });
+			const r3 = verifyChain(reseal(t3, key, 1), pub, creds);
+			check("audit 3.2: content and digest changed together (re-signed) is named by the approval's purpose", !r3.ok && r3.seq === 1 && /purpose/.test(r3.why), failText(r3));
+		}
+		{
+			const t = clone(chain); const a = t[2].approval as any;
+			const b = Buffer.from(a.signature, "base64url"); b[b.length - 1] ^= 1; a.signature = b.toString("base64url");
+			const r = verifyChain(reseal(t, key, 2), pub, creds);
+			check("audit 3.2: a bad owner signature (re-signed by the broker key) is named", !r.ok && r.seq === 2 && /owner's passkey signature/.test(r.why), failText(r));
+			const t2 = clone(chain); (t2[1].approval as any).nonce = randomBytes(32).toString("base64url");
+			const r2 = verifyChain(reseal(t2, key, 1), pub, creds);
+			check("audit 3.2: a changed nonce (re-signed) is named as a bad owner signature", !r2.ok && r2.seq === 1 && /owner's passkey signature/.test(r2.why), failText(r2));
+		}
+		{
+			const t = clone(chain); t[3] = sealRecord((({ hash: _h, sig: _s, ...u }) => u)(t[3]), other);
+			const r = verifyChain(t, pub, creds);
+			check("audit 3.2: a bad broker signature (another key) is named", !r.ok && r.seq === 3 && /broker's signature/.test(r.why), failText(r));
+		}
+		{
+			const t = clone(chain); (t[1].approval as any).origin = "http://evil.example";
+			const r = verifyChain(reseal(t, key, 1), pub, creds);
+			check("audit 3.2: an approval from an unknown origin (re-signed) is refused", !r.ok && r.seq === 1 && /known origins/.test(r.why), failText(r));
+			const r2 = verifyChain(chain, pub, []);
+			check("audit 3.2: an approval by a passkey not in the store is refused", !r2.ok && r2.seq === 1 && /not registered/.test(r2.why), failText(r2));
+		}
+		{
+			const anchorsOk = [{ seq: 3, hash: chain[3].hash.slice(0, 16), at: "2026-12-13T09:00" }];
+			const ok = verifyChain(chain, pub, creds, anchorsOk);
+			// The whole chain from seq 2 rewritten and re-signed (a passkey-free rewrite: policy for the moved record) still differs from the anchor.
+			const t = clone(chain); t[3].summary = "rewritten"; (t[3].approval as any).rule = "policy: rewritten";
+			const r = verifyChain(reseal(t, key, 3), pub, creds, anchorsOk);
+			check("audit 3.2: a fully re-signed chain whose hash differs from a LOG.md anchor is named at the anchor's seq", ok.ok && !r.ok && r.seq === 3 && /anchor/.test(r.why), `${failText(ok)} / ${failText(r)}`);
+			const r2 = verifyChain(chain.slice(0, 3), pub, creds, anchorsOk);
+			check("audit 3.2: records cut from the end are caught by an anchor beyond the head", !r2.ok && r2.seq === 3 && /chain ends at seq 2/.test(r2.why), failText(r2));
+		}
+
+		// ---- anchors in LOG.md: whole lines only ----
+		{
+			const line = anchorText({ seq: 7, hash: "ab".repeat(32) });
+			const text = `# Log\n\n## 2026-12-12\n\n**09:00 ${line}\n\n**10:00 Plan done** \`p-x\`: Start x **09:00 Audit anchor** (broker): seq 9 hash ${"cd".repeat(8)}\n\n## 2026-12-13\n\n  **09:01 ${anchorText({ seq: 8, hash: "ef".repeat(32) })}\n**09:02 ${anchorText({ seq: 8, hash: "01".repeat(32) })}\n`;
+			const a = parseAnchors(text);
+			check("audit 3.2: parseAnchors reads whole anchor lines with their day; text inside another entry or indented never counts",
+				line === `Audit anchor** (broker): seq 7 hash ${"ab".repeat(8)}` && a.length === 2 && a[0].seq === 7 && a[0].hash === "ab".repeat(8) && a[0].at === "2026-12-12T09:00" && a[1].at === "2026-12-13T09:02" && a[1].hash === "01".repeat(8), JSON.stringify(a));
+		}
+
+		// ---- the file: append, read, torn last line ----
+		{
+			const f = join(root, "files", "audit", "chain.jsonl");
+			for (const r of chain) appendRecord(f, r);
+			const back = readChain(f);
+			check("audit 3.2: appendRecord writes one line per record (mode 600) and readChain reads them back intact",
+				back.torn === null && back.records.length === chain.length && JSON.stringify(back.records) === JSON.stringify(chain) && (statSync(f).mode & 0o777) === 0o600 && verifyChain(back.records, pub, creds).ok);
+			writeFileSync(f, readFileSync(f, "utf8") + JSON.stringify(chain[1]).slice(0, 40), { flag: "w" });
+			const torn = readChain(f);
+			check("audit 3.2: a torn last line is reported (never silently dropped); the records before it are kept",
+				torn.records.length === chain.length && /line 7 is cut short \(40 bytes/.test(String(torn.torn)), String(torn.torn));
+		}
+
+		// ---- genesis, late replay, gap ----
+		{
+			const pd = join(root, "replay", "plans"); mkdirSync(pd, { recursive: true });
+			const put = (p: PlanLike) => writeFileSync(join(pd, `${p.id}.json`), JSON.stringify(p));
+			const before1 = plan({ status: "done" }), before2 = plan({ status: "denied", decision: { kind: "denied", at: now.toISOString() } }), open1 = plan({ status: "pending" });
+			[before1, before2, open1].forEach(put);
+			const g = genesisRecord(pd, now);
+			check("audit 3.2: genesis counts the plans that ended before the trail (final, no final_at) by status and lists their ids",
+				g.seq === 0 && g.plan === null && g.outcome === "genesis" && (g.resolved as any).ended_before === 2 && (g.resolved as any).counts.done === 1 && (g.resolved as any).counts.denied === 1
+				&& (g.resolved as any).open === 1 && JSON.stringify((g.resolved as any).plans) === JSON.stringify([before1.id, before2.id].sort()), JSON.stringify(g.resolved));
+			const f = join(root, "replay", "audit", "chain.jsonl");
+			appendRecord(f, sealRecord(g, key));
+			// Three plans finished after (stamped final_at) without records; file order is not finish order.
+			const l3 = plan({ status: "failed", final_at: "2026-12-13T11:30:00.000Z" }), l1 = plan({ status: "done", final_at: "2026-12-13T11:10:00.000Z" }),
+				l2 = plan({ status: "interrupted", final_at: "2026-12-13T11:20:00.000Z" }), stillOpen = plan({ status: "executing", final_at: undefined });
+			[l3, l1, l2, stillOpen].forEach(put);
+			const gone = "p-gone00000001", kept = l1.id;
+			const r = replayLate(pd, f, key, { now: () => now, referenced: [gone, kept, "not-a-plan-id"] });
+			const c = readChain(f).records;
+			check("audit 3.2: late replay appends the missing finals once, in finish order, marked late (pre-trail and open plans left out)",
+				r.appended === 3 && c.length === 5 && c[1].plan === l1.id && c[2].plan === l2.id && c[3].plan === l3.id && c.slice(1, 4).every((x) => x.late === true), JSON.stringify({ r, plans: c.map((x) => x.plan) }));
+			check("audit 3.2: late replay names a gap for a referenced plan whose file is gone (none for one that exists)",
+				r.gaps === 1 && c[4].plan === gone && c[4].outcome === "gap" && c[4].late === true && c[4].approval.via === "none", JSON.stringify(c[4]));
+			const again = replayLate(pd, f, key, { now: () => now, referenced: [gone] });
+			check("audit 3.2: a second replay appends nothing", again.appended === 0 && again.gaps === 0 && readChain(f).records.length === 5 && verifyChain(readChain(f).records, pub, []).ok, JSON.stringify(again));
+			const act = join(root, "replay", "activity"); mkdirSync(act);
+			writeFileSync(join(act, "u-1.jsonl"), `${JSON.stringify({ at: "2026-12-13T10:00:00Z", plan: "p-aaaaaaaaaaaa" })}\nbroken\n${JSON.stringify({ at: "2026-12-01T10:00:00Z", plan: "p-bbbbbbbbbbbb" })}\n`);
+			check("audit 3.2: activityPlanIds names the activity log's plans after `since` (damaged lines skipped)",
+				JSON.stringify(activityPlanIds(join(root, "replay"), "2026-12-12T00:00:00Z")) === JSON.stringify(["p-aaaaaaaaaaaa"]));
+		}
+
+		// ---- createAudit: start, idempotent append, torn tail set aside, no key, mismatched key.pub, anchors ----
+		{
+			const base = join(root, "live");
+			const pd = join(base, "plans"), f = join(base, "audit", "chain.jsonl"), pubFile = join(base, "audit", "key.pub");
+			mkdirSync(pd, { recursive: true }); mkdirSync(join(base, "audit"), { recursive: true });
+			writeFileSync(pubFile, publicPem(key));
+			const logs: string[] = [];
+			let clock = new Date(2026, 11, 13, 8, 0); // 08:00 local
+			const mk = (k: KeyObject | null, logText = "") => createAudit({ file: f, pubFile, key: k, planDir: pd, scrub: (t) => t.replace(/SECRET\w*/g, "[REDACTED]"),
+				logmd: async (t) => { logs.push(t); return true; }, logText: () => logText, now: () => clock, warn: () => {} });
+			const none = mk(null); none.start(); none.onPlanFinal(plan());
+			const nv: any = none.view();
+			check("audit 3.2: with no audit key nothing is appended and the view says \"no audit key\"", !existsSync(f) && nv.key === false && nv.note === "no audit key" && nv.count === 0, JSON.stringify(nv));
+			const a = mk(key); a.start();
+			const p1 = plan({ result: { last_line: `x SECRET_VALUE ${"y".repeat(400)}` } });
+			a.onPlanFinal(p1); a.onPlanFinal(p1); a.onPlanFinal({ ...plan(), status: "executing" });
+			let recs = readChain(f).records;
+			check("audit 3.2: start writes genesis; onPlanFinal appends once per plan (a second call and a non-final plan append nothing); final_line scrubbed and cut to 300",
+				recs.length === 2 && recs[0].outcome === "genesis" && recs[1].plan === p1.id && !recs[1].final_line.includes("SECRET_VALUE") && recs[1].final_line.length === 300, JSON.stringify(recs.map((r) => [r.seq, r.plan, r.final_line.length])));
+			check("audit 3.2: the first record after a start writes the day's anchor to LOG.md (none was there today)",
+				logs.length === 1 && logs[0] === anchorText({ seq: 0, hash: recs[0].hash }), JSON.stringify(logs));
+			a.tick(); clock = new Date(2026, 11, 13, 9, 1); a.tick(); a.tick();
+			check("audit 3.2: the daily anchor is not written twice on a day that already has one", logs.length === 1, JSON.stringify(logs));
+			clock = new Date(2026, 11, 14, 8, 59); a.tick(); const at859 = logs.length; clock = new Date(2026, 11, 14, 9, 0); a.tick(); a.tick();
+			check("audit 3.2: the next day's anchor is written once at 09:00 local (not before)", at859 === 1 && logs.length === 2 && logs[1] === anchorText({ seq: 1, hash: recs[1].hash }), JSON.stringify(logs));
+			// A crash in the middle of the write: a torn tail. The next start sets the fragment aside and cuts back to the last line.
+			writeFileSync(f, `${readFileSync(f, "utf8")}{"v":1,"seq":2,"at":"2026`);
+			const b = mk(key, `## 2026-12-14\n\n**09:00 ${anchorText({ seq: 1, hash: recs[1].hash })}\n`); b.start();
+			const aside = readdirSync(join(base, "audit")).filter((x) => x.startsWith("chain.jsonl.torn-"));
+			const bv: any = b.view();
+			check("audit 3.2: at start a torn last line is set aside in a file of its own, reported in the view and LOG.md, and the chain reads clean",
+				aside.length === 1 && readFileSync(join(base, "audit", aside[0]), "utf8") === '{"v":1,"seq":2,"at":"2026' && readChain(f).torn === null && readChain(f).records.length === 2
+				&& bv.notes.some((n: string) => /cut short/.test(n)) && logs.some((l) => /^Audit chain repaired\*\* /.test(l)), JSON.stringify({ aside, notes: bv.notes }));
+			const p2 = plan(); b.onPlanFinal(p2);
+			recs = readChain(f).records;
+			check("audit 3.2: appends continue after the repair and the whole chain verifies", recs.length === 3 && recs[2].plan === p2.id && verifyChain(recs, pub, []).ok);
+			// A record complete but for its line end is kept (the line end added).
+			const p3 = plan();
+			const whole = sealRecord(buildRecord(p3, recs[2].hash, 3, clock), key);
+			writeFileSync(f, `${readFileSync(f, "utf8")}${JSON.stringify(whole)}`);
+			const c2 = mk(key); c2.start();
+			recs = readChain(f).records;
+			check("audit 3.2: a last record that lacks only its line end is completed, not set aside", recs.length === 4 && recs[3].hash === whole.hash && readChain(f).torn === null);
+			c2.onPlanFinal(p3);
+			check("audit 3.2: a plan the chain already covers (found at start) appends nothing", readChain(f).records.length === 4);
+			// The view: light records (no assertion blobs), and verify with key.pub, the passkey store and LOG.md's anchors.
+			const v: any = c2.view(20, { credentials: [] });
+			check("audit 3.2: the view serves head, count and the last records newest first without assertion blobs, and verifies on request",
+				v.count === 4 && v.head.seq === 3 && v.records[0].seq === 3 && !JSON.stringify(v.records).includes("clientDataJSON") && v.verify?.ok === true, JSON.stringify(v).slice(0, 300));
+			// A key that is not key.pub's pair: nothing appended, said so.
+			const m = mk(other); m.start(); m.onPlanFinal(plan());
+			const mv: any = m.view();
+			check("audit 3.2: a Keychain key that does not match key.pub appends nothing and says so", readChain(f).records.length === 4 && /does not match audit\/key.pub/.test(String(mv.note)), String(mv.note));
+			// loadAuditKey: the base64 DER audit-key.sh stores, and PEM; anything else (or another key type) refused.
+			const der = (key.export({ type: "pkcs8", format: "der" }) as Buffer).toString("base64");
+			const pem = String(key.export({ type: "pkcs8", format: "pem" }));
+			let refusedEc = false, refusedJunk = false;
+			try { loadAuditKey(String(generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ type: "pkcs8", format: "pem" }))); } catch { refusedEc = true; }
+			try { loadAuditKey("not a key"); } catch (e: any) { refusedJunk = !String(e?.message).includes("not a key"); }
+			check("audit 3.2: loadAuditKey reads base64 DER and PEM PKCS#8 Ed25519 keys; another type or junk is refused (the text never in the error)",
+				publicPem(loadAuditKey(der)) === publicPem(key) && publicPem(loadAuditKey(pem)) === publicPem(key) && refusedEc && refusedJunk);
+		}
+
+		// ---- the hook in plans.ts: every final transition, once ----
+		{
+			const calls: { id: string; status: string; final_at?: string }[] = [];
+			const hook = { onPlanFinal: (p: any) => { calls.push({ id: p.id, status: p.status, final_at: p.final_at }); } };
+			const once = (id: string, status: string) => calls.filter((c) => c.id === id).length === 1 && calls.find((c) => c.id === id)?.status === status && !!calls.find((c) => c.id === id)?.final_at;
+			const { pp, signFor, edit, disk, waitJob } = world(root, "hook", { deps: hook });
+			// done (inline XO action approved by the owner's passkey) and re-saves after it
+			const pDone = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "a-done" });
+			await pp.approve(pDone.id, signFor(pDone.id));
+			const approvedDisk = disk(pDone.id);
+			await pp.execute(pDone.id); await pp.execute(pDone.id); await pp.poll(); pp.list(); pp.get(pDone.id);
+			check("audit 3.2 hook: a passkey approval keeps its assertion on the plan (credential, purpose, nonce, console origin, raw fields)",
+				approvedDisk.decision?.assertion?.origin === ORIGIN_CONSOLE && approvedDisk.decision.assertion.purpose === `approve:${pDone.id}:${approvedDisk.approved_digest}`
+				&& typeof approvedDisk.decision.assertion.credential === "string" && typeof approvedDisk.decision.assertion.signature === "string" && typeof approvedDisk.decision.assertion.nonce === "string", JSON.stringify(approvedDisk.decision));
+			check("audit 3.2 hook: done calls the hook once, with final_at stamped; execute again, poll and reads add nothing", once(pDone.id, "done") && disk(pDone.id).final_at === calls[0]?.final_at, JSON.stringify(calls));
+			// denied (owner's deny), and approved-then-withdrawn
+			const pDen = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "a-den" });
+			await pp.deny(pDen.id, "not now"); await pp.deny(pDen.id, "again");
+			check("audit 3.2 hook: denied calls the hook once (denying again adds nothing)", once(pDen.id, "denied"), JSON.stringify(calls.filter((c) => c.id === pDen.id)));
+			// expired (pending past its expiry, found lazily on a read)
+			const pExp = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "a-exp" });
+			edit(pExp.id, (j) => { j.expires = "2026-01-01T00:00:00.000Z"; });
+			pp.get(pExp.id); pp.list(); pp.get(pExp.id);
+			check("audit 3.2 hook: expired (pending past expiry) calls the hook once", once(pExp.id, "expired"), JSON.stringify(calls.filter((c) => c.id === pExp.id)));
+			// lapsed (approved, not started within the run window)
+			const pLap = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "a-lap" });
+			await pp.approve(pLap.id, signFor(pLap.id));
+			edit(pLap.id, (j) => { j.decision.at = "2026-01-01T00:00:00.000Z"; });
+			pp.get(pLap.id); pp.get(pLap.id);
+			check("audit 3.2 hook: lapsed (status expired) calls the hook once", once(pLap.id, "expired") && disk(pLap.id).lapsed, JSON.stringify(calls.filter((c) => c.id === pLap.id)));
+			// refused at run time (content changed after approval): denied
+			const pRef = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "a-ref" });
+			await pp.approve(pRef.id, signFor(pRef.id));
+			edit(pRef.id, (j) => { j.summary = `${j.summary} (edited)`; });
+			await pp.execute(pRef.id).catch(() => {});
+			check("audit 3.2 hook: refused at run time (denied) calls the hook once", once(pRef.id, "denied"), JSON.stringify(calls.filter((c) => c.id === pRef.id)));
+			// interrupted (an inline action cut off by a restart: executing, no job, not in flight)
+			const pInt = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "a-int" });
+			await pp.approve(pInt.id, signFor(pInt.id));
+			edit(pInt.id, (j) => { j.status = "executing"; });
+			await pp.poll(); await pp.poll();
+			check("audit 3.2 hook: interrupted calls the hook once", once(pInt.id, "interrupted"), JSON.stringify(calls.filter((c) => c.id === pInt.id)));
+			// a job: done by policy (sandbox_create), then a failing job
+			const pJob = await pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-aud1", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "a-job" });
+			await pp.execute(pJob.id); const jd = await waitJob(pJob.id); await pp.poll();
+			check("audit 3.2 hook: a job that ends done calls the hook once", jd.status === "done" && once(pJob.id, "done"), `${jd.status} ${JSON.stringify(calls.filter((c) => c.id === pJob.id))}`);
+			const fw = world(root, "hookfail", { deps: hook });
+			writeFileSync(join(root, "hookfail", "scripts", "new-vm.sh"), 'print "building"; print "NEWVM_FAILED x"; exit 3\n');
+			const pFail = await fw.pp.create({ verb: "sandbox_create", args: { distro: "rocky10", name: "sbx-aud2", vcpus: 1, memory_gib: 1, disk_gib: 10 }, as_owner: "alpha", key: "a-fail" });
+			await fw.pp.execute(pFail.id); const jf = await fw.waitJob(pFail.id); await fw.pp.poll();
+			check("audit 3.2 hook: a job that ends failed calls the hook once", jf.status === "failed" && once(pFail.id, "failed"), `${jf.status} ${JSON.stringify(calls.filter((c) => c.id === pFail.id))}`);
+			check("audit 3.2 hook: no call for a plan that is only pending or approved", calls.every((c) => ["done", "failed", "denied", "expired", "interrupted"].includes(c.status)), JSON.stringify(calls.map((c) => c.status)));
+
+			// End to end: a plan store wired to a real audit; the console-origin passkey approval verifies in the chain.
+			const e2 = join(root, "e2e");
+			const audit = createAudit({ file: join(e2, "audit", "chain.jsonl"), pubFile: join(e2, "audit", "key.pub"), key, planDir: join(e2, "plans"), scrub: (t) => t, warn: () => {} });
+			const ew = world(root, "e2e", { deps: { onPlanFinal: (p: any) => audit.onPlanFinal(p) } });
+			mkdirSync(join(e2, "audit"), { recursive: true }); writeFileSync(join(e2, "audit", "key.pub"), publicPem(key));
+			audit.start();
+			const ep = await ew.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "e2e-1" });
+			await ew.pp.approve(ep.id, ew.signFor(ep.id)); await ew.pp.execute(ep.id);
+			const ed = await ew.pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "e2e-2" }); await ew.pp.deny(ed.id, "no");
+			const er = readChain(join(e2, "audit", "chain.jsonl")).records;
+			const ecreds: Credential[] = JSON.parse(readFileSync(join(e2, "passkeys.json"), "utf8")).credentials;
+			const ev = verifyChain(er, pub, ecreds);
+			check("audit 3.2 e2e: a real plan approved by passkey (console origin) and a denied one are recorded and the chain verifies with the owner's signature",
+				er.length === 3 && er[1].plan === ep.id && er[1].approval.via === "passkey" && er[2].approval.via === "none" && ev.ok && ev.counts.passkey === 1, `${failText(ev)} ${JSON.stringify(er.map((r) => [r.plan, r.approval.via]))}`);
+		}
+	} finally { rmSync(root, { recursive: true, force: true }); }
+}

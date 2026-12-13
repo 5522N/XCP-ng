@@ -66,6 +66,9 @@ import { patchLockHeld, psList } from "./patch-lock.ts";
 import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { webauthnSelftest } from "./webauthn-selftest.ts";
+// Roadmap 3.2 Task 2: the signed, hash-chained audit trail (audit.ts) and its checks.
+import { activityPlanIds, createAudit, loadAuditKey, publicPem, type Audit } from "./audit.ts";
+import { auditSelftest } from "./audit-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
 import { reportsSelftest } from "./reports-selftest.ts";
 import { createReportsGate, createReportsLog, notifyTitleKind, REPORT_PUSH_BODY, reportLogLine, ReportsError } from "./reports-log.ts";
@@ -1365,7 +1368,7 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, undefined, undefined, undefined, undefined, opts),
 	lockRelease: (h: string) => lockRelease(h),
 	// Task 7 fix round 2 (I-A): the result is passed on: true only when OUR record was re-pointed (plans.ts relies on it).
-	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose, ORIGIN_CONSOLE).credential,
+	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string) => ({ ...wa.verifyAssertion(a, purpose, ORIGIN_CONSOLE), origin: ORIGIN_CONSOLE }),
 	approvalOptions: (purpose: string) => wa.assertionOptions(purpose, ORIGIN_CONSOLE), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
 	// Quiet hours (quiet-hours.ts, owner's rule 2026-12-12): no restart of the physical host 21:30-09:00 local; covered plans
 	// are held until 09:00. QUIET_HOURS_OFF=1 (exactly) in the broker LaunchAgent's environment switches the hold off (owner only).
@@ -1377,6 +1380,8 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	site: { lanPrefix: SITE.lanPrefix, reserved: [SITE.lanGw, SITE.dom0, SITE.xo] },
 	// Wave 1.1: a plan's final state is one history marker (no store in the self-test: nothing is marked).
 	mark: (label: string) => metricsStore?.mark({ at: Date.now(), kind: "plan", label }),
+	// Roadmap 3.2 (Task 2): one audit record per plan reaching a final status (audit.ts; null audit = nothing recorded).
+	onPlanFinal: (p: any) => audit?.onPlanFinal(p),
 	// Phase 10 stage 3: delegated windows, kept next to the plans (delegations.ts); xo can never be in one.
 	delegations: createDelegations(stateDir), xoAddr: SITE.xo,
 	// Phase 10 stage 4: the per-VM activity log (activity.ts), STATE_DIR/activity/<uuid>.jsonl, append-only.
@@ -1467,6 +1472,14 @@ let restoresStateDir = "";
 const restoresDeps = (stateDir: string) => ({ stateDir, vms, keepRunning: () => Object.keys(keepRunning()), xoUuid: SITE.xoUuid ?? "",
 	policy: () => restorePolicy(process.env), plans: { restorePlans: () => P().restorePlans(), createRotation: (vm: string, w: string, n: number) => P().createRotation(vm, w, n), execute: (id: string) => P().execute(id) } as any });
 let plans: ReturnType<typeof createPlans> | undefined;
+/** Roadmap 3.2 (Task 2): the audit trail (audit.ts). Created in main BEFORE the plan store (its start writes the genesis record
+ *  and the late replay before the first settle), and in the self-test on a scratch folder with an in-memory key. Null until
+ *  then: the plan hook then records nothing and GET /v1/audit says there is no audit key. */
+let audit: Audit | null = null;
+/** The registered passkeys' public keys (for verifying the chain's approvals); [] when the store cannot be read. */
+function passkeyCredentials(): any[] {
+	try { const s = JSON.parse(readFileSync(PASSKEY_FILE, "utf8")); return Array.isArray(s?.credentials) ? s.credentials : []; } catch { return []; }
+}
 // The live broker's window store (main() ends every open window at start: none survives a restart).
 let windows: ReturnType<typeof createDelegations> | undefined;
 const W = () => { if (!windows) throw new VerbError(503, "delegated windows are not ready"); return windows; };
@@ -2293,13 +2306,17 @@ const ROUTES: [RegExp, Route][] = [
 	}],
 	[new RegExp(`^/v1/vms/${VM_NAME}/activity$`), (q, m) => vmActivity(vmNameParam(m[1]), STATE_DIR, Math.min(500, Math.max(1, Number(q.get("n")) || 100)))],
 	// ?from=ISO&to=ISO (digest): {plans, from, to, truncated_before} for the plans touching that window; without them, as before.
+	// Roadmap 3.2 (Task 2): the audit trail's head, count and last 20 records (no assertion blobs); ?verify=1 verifies the whole
+	// chain with audit/key.pub, the passkey store and LOG.md's anchors.
+	[/^\/v1\/audit$/, (q) => (audit ? audit.view(20, q.get("verify") === "1" ? { credentials: passkeyCredentials() } : undefined)
+		: { key: false, appending: false, note: "no audit key", notes: [], head: null, count: 0, torn: null, records: [] })],
 	[/^\/v1\/plans$/, (q) => { const w = routeWindow(q); return w ? P().listWindow(w.from, w.to, q.get("status") ?? undefined) : P().list(q.get("status") ?? undefined); }],
 	// Phase 10 stage 3: delegated windows, newest first (?open=1: only the open ones).
 	[/^\/v1\/delegations$/, (q) => (q.get("open") === "1" ? W().open() : W().list())],
 	[new RegExp(`^/v1/plans/${PLAN}$`), (_q, m) => P().get(m[1])],
 	[new RegExp(`^/v1/plans/${PLAN}/job$`), (q, m) => P().jobView(m[1], Math.min(Math.max(Number(q.get("lines") ?? 40) || 40, 1), 400))],
 ];
-export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps", "/v1/capacity", "/v1/restores", "/v1/bios"];
+export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v1/srs", "/v1/networks", "/v1/health", "/v1/backups", "/v1/patch-status", "/v1/log?entries=100", "/v1/logs/sweep", "/v1/lock", "/v1/plans", "/v1/sandboxes", "/v1/guard", "/v1/autopilot", "/v1/hardware", "/v1/inventory", "/v1/xo-updates", "/v1/firmware", "/v1/iso-catalogue", "/v1/firmware-catalogue", "/v1/metrics?list=1", "/v1/availability", "/v1/availability/outages", "/v1/availability/arc-gaps", "/v1/capacity", "/v1/restores", "/v1/bios", "/v1/audit"];
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
  *  (for example a LOG.md line holding {"password":"…"}) has its quotes escaped once it is encoded,
@@ -2682,6 +2699,15 @@ async function selftest(): Promise<number> {
 		// The fake output carries a planted secret value and control characters in guest-chosen fields: the route check
 		// below proves they are scrubbed before latest.json and before the answer.
 		read: async () => { await new Promise((r) => setTimeout(r, 200)); return { code: 0, out: `== manager dnf\n== os\nLab ${PLANT} OS\u001b[2J\n== kernel\n6.0-test\n== ps_cpu\n 100 root 1.0 1.0 9999 02:46:39 x${PLANT}\u0007\n== end\n`, err: "" }; } });
+	// Roadmap 3.2 (Task 2): a scratch audit trail (in-memory Ed25519 key, scratch chain and key.pub; no Keychain) for GET /v1/audit.
+	{
+		const ak = generateKeyPairSync("ed25519").privateKey;
+		mkdirSync(join(dir, "state", "audit"), { recursive: true });
+		writeFileSync(join(dir, "state", "audit", "key.pub"), publicPem(ak));
+		audit = createAudit({ file: join(dir, "state", "audit", "chain.jsonl"), pubFile: join(dir, "state", "audit", "key.pub"), key: ak, planDir: join(dir, "state", "plans"),
+			scrub: (t: string) => scrub(t), logmd: async () => true, logText: () => "", warn: () => {} });
+		audit.start();
+	}
 	const server = await startServer(token, 0);
 	const port = (server.address() as any).port;
 	const get = async (p: string, tok: string | null = token) => {
@@ -2767,6 +2793,13 @@ async function selftest(): Promise<number> {
 		let bj: any; try { bj = JSON.parse(b.text); } catch {}
 		check("route /v1/bios: in the self-test it reads no iLO (read_error: no hardware monitor) and serves the hand-run seed",
 			b.status === 200 && bj?.active === null && bj?.pending === null && /hardware monitor does not run/.test(String(bj?.read_error)) && Array.isArray(bj?.experiments) && bj.experiments.some((r: any) => r?.by === "hand"), b.text.slice(0, 300));
+	}
+	{
+		// Roadmap 3.2 (Task 2): GET /v1/audit on the scratch trail: the genesis record, and ?verify=1 verifies it with key.pub.
+		const a = await get("/v1/audit?verify=1");
+		let aj: any; try { aj = JSON.parse(a.text); } catch {}
+		check("route /v1/audit: head, count, records and a verify result (scratch trail with its genesis record)",
+			a.status === 200 && aj?.key === true && aj?.appending === true && aj?.count === 1 && aj?.head?.seq === 0 && aj?.records?.[0]?.outcome === "genesis" && aj?.verify?.ok === true, a.text.slice(0, 300));
 	}
 	{
 		// Task 4 review I2 (ruling M): GET /v1/restores/<uuid>/screenshot end to end on the scratch ledger: 404 JSON with none, the
@@ -3402,6 +3435,8 @@ async function selftest(): Promise<number> {
 		check("passkey: unknown challenge refused", tryIt(() => scratch.verifyAssertion(assertion({ challenge: randomBytes(32).toString("base64url") }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
 		// Roadmap 3.2 Task 1 (webauthn-selftest.ts): derivable challenges, per-route origins, the pure stored-assertion check.
 		webauthnSelftest(check);
+		// Roadmap 3.2 Task 2 (audit-selftest.ts): the audit chain, its verifier, late replay, anchors and the plans.ts hook.
+		await auditSelftest(check);
 
 	// 5. Plans (the write path) with FAKE VMs, a fake XO, stand-in scripts and a scratch lock: nothing
 	//    here can reach vmh000. Approvals are signed by the software passkey from section 4.
@@ -3451,7 +3486,7 @@ async function selftest(): Promise<number> {
 			xoAddr: "192.0.2.8", backupRunning: async () => { if (fakeBackup === "throw") throw new Error("XO unreachable"); return fakeBackup; },
 			lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, pld, ppl, undefined, undefined, opts), lockRelease: (h: string) => lockRelease(h, pld),
 			lockSetPid: (h: string, pid: number) => lockSetPid(h, pid, pld),
-			verifyApproval: (a: any, purpose: string) => scratch.verifyAssertion(a, purpose, ORIGIN_CONSOLE).credential, approvalOptions: (purpose: string) => scratch.assertionOptions(purpose, ORIGIN_CONSOLE) });
+			verifyApproval: (a: any, purpose: string) => ({ ...scratch.verifyAssertion(a, purpose, ORIGIN_CONSOLE), origin: ORIGIN_CONSOLE }), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose, ORIGIN_CONSOLE) });
 		const tryP = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e}`; } };
 		const signFor = (id: string) => assertion({ challenge: (pp.approveOptions(id) as any).publicKey.challenge });
 		const waitJob = async (id: string) => { for (let i = 0; i < 100 && !existsSync(join(pd, "plans", `${id}.exit`)); i++) await new Promise((r) => setTimeout(r, 100)); await pp.poll(); return pp.get(id); };
@@ -4129,6 +4164,22 @@ if (process.argv.includes("--selftest")) {
 	if (!token || token.length < 32) { console.error("BROKER_TOKEN missing from the Keychain (service vmh000-xcpng); run broker/make-token.sh"); process.exit(1); }
 	// Wave 1.1: the history store first, so the plans, the hardware monitor and the firmware check are created with it.
 	if (!metricsOff()) startMetrics();
+	// Roadmap 3.2 (Task 2): the audit trail, BEFORE the plan store (its first settle may finish plans). The key comes from the
+	// Keychain through the same loader as BROKER_TOKEN and is held in memory only; with none (the first deploy creates it with
+	// audit-key.sh, owner's OK) or an unusable one, the broker starts as before and records nothing (GET /v1/audit says why).
+	{
+		const text = await secretGet("BROKER_AUDIT_KEY");
+		let key = null, keyNote: string | undefined;
+		if (!text) keyNote = "no audit key (BROKER_AUDIT_KEY is not in the Keychain: scripts/audit-key.sh create, with the owner's OK)";
+		else { try { key = loadAuditKey(text); } catch (e: any) { keyNote = `no audit key: the Keychain item BROKER_AUDIT_KEY is unusable (${String(e?.message ?? e).slice(0, 80)})`; } }
+		if (keyNote) console.error(`${new Date().toISOString()} audit: ${keyNote}; plans are not recorded until it is fixed (the late replay catches up then)`);
+		audit = createAudit({ file: join(STATE_DIR, "audit", "chain.jsonl"), pubFile: join(STATE_DIR, "audit", "key.pub"), key, keyNote, planDir: join(STATE_DIR, "plans"),
+			scrub: (t: string) => scrub(t), logmd, logText: () => { try { return readFileSync(join(PROJECT, "LOG.md"), "utf8"); } catch { return ""; } },
+			referenced: (since: string) => activityPlanIds(STATE_DIR, since) });
+		audit.start();
+		// The daily anchor (09:00 local, the digest hour): checked every minute.
+		setInterval(() => audit?.tick(), 60_000).unref();
+	}
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
 	// Roadmap 2.7: the restore rotation (Wednesday 11:00 local, retried daily to Sunday after a skip; R6). Every minute: the
 	// rotation's tick, then a start of its own policy-approved plan left approved by a busy lock (RESTORE_POLICY=auto only).

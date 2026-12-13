@@ -82,7 +82,7 @@ export function world(root: string, name: string, opts: { label?: string; deps?:
 		lockRelease: (h: string) => { if (w.lock?.holder !== h) return false; w.lock = undefined; return true; },
 		// As broker.ts lockSetPid: true only when the holder matched and the record was re-pointed.
 		lockSetPid: (h: string, pid: number) => { if (w.lock?.holder !== h) return false; w.lock.pid = pid; return true; },
-		verifyApproval: (a: any, purpose: string) => wa.verifyAssertion(a, purpose, ORIGIN_CONSOLE).credential,
+		verifyApproval: (a: any, purpose: string) => ({ ...wa.verifyAssertion(a, purpose, ORIGIN_CONSOLE), origin: ORIGIN_CONSOLE }),
 		approvalOptions: (purpose: string) => wa.assertionOptions(purpose, ORIGIN_CONSOLE),
 		logmd: async (t: string) => { w.logs.push(t); if (w.hold) await w.hold; },
 		note: (t: string) => { w.notes.push(t); }, // W0.6: a plan's intermediate steps (the broker log)
