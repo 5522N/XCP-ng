@@ -39,6 +39,8 @@
 #                            (vm-uninstall takes only disks whose VBD has other-config:owner) is destroyed with xe
 #                            vdi-destroy once it has NO VBD and is none of the source's; then each is looked up again
 #                                                                -> DESTROYED vdi <uuid>…, LEFTOVER vm|vdi <uuid>…, UNINSTALLED <n left>
+#   ident <copy> <source> <plan>  the identity checks of the guard without the power state (restore-cleanup.sh) -> IDENT ok
+#   unpause <copy> <source> <plan>  a PAUSED copy with zero VIFs is unpaused (restore-cleanup.sh)          -> UNPAUSED
 #   pause <copy>             xe vm-pause (a VIF appeared on the running copy)         -> PAUSED
 #
 # R2 (what may be destroyed): the copy's uuid is the one restore-test.sh recorded from XO's restoredVm line (the caller
@@ -106,6 +108,16 @@ is_copy() {
   n=$(xget "$c" name-label)
   [[ ${n:0:${#PREFIX}} == "$PREFIX" ]] || { echo "the copy's name lacks the prefix '[restore test] '"; return 1; }
   has_tag "$c" restore-test || { echo "the copy lacks the tag restore-test"; return 1; }
+  return 0
+}
+
+# ident_check <copy> <source> <plan>: the copy's identity without the power state (restore-cleanup.sh, Ruling G): is_copy,
+# restore-test-of = the source, restore-test-plan = <plan>. Prints the reason and returns 1 on a refusal.
+ident_check() {
+  local c=$1 s=$2 pl=$3 why
+  why=$(is_copy "$c" "$s") || { echo "$why"; return 1; }
+  [[ $(xget "$c" other-config restore-test-of) == "$s" ]] || { echo "other-config:restore-test-of does not name the source"; return 1; }
+  [[ $pl =~ $PLAN_RE && $(xget "$c" other-config restore-test-plan) == "$pl" ]] || { echo "other-config:restore-test-plan does not name the stamp plan"; return 1; }
   return 0
 }
 
@@ -257,6 +269,22 @@ case $cmd in
     # Clean only: no force=true, ever (a hard shutdown is never this script's to make).
     xe vm-shutdown uuid="$c" >/dev/null 2>&1 || err "xe vm-shutdown (clean) failed"
     echo "SHUTDOWN_SENT" ;;
+
+  ident)
+    c=${1:-} s=${2:-} pl=${3:-}
+    why=$(ident_check "$c" "$s" "$pl") || err "refused: $why"
+    echo "IDENT ok" ;;
+
+  unpause)
+    # restore-cleanup.sh only: a PAUSED copy is unpaused (so it can then be shut down cleanly) only when it is this stamp's
+    # copy and has ZERO VIFs, checked in this same invocation (an unreadable count, "?", refuses).
+    c=${1:-} s=${2:-} pl=${3:-}
+    why=$(ident_check "$c" "$s" "$pl") || err "refused: $why"
+    [[ $(xget "$c" power-state) == paused ]] || err "refused: the copy is not paused"
+    v=$(count_vifs "$c")
+    [[ $v == 0 ]] || err "refused: the paused copy has $v VIF(s); it is never unpaused"
+    xe vm-unpause uuid="$c" >/dev/null 2>&1 || err "xe vm-unpause failed"
+    echo "UNPAUSED" ;;
 
   pause)
     # A VIF appeared on the RUNNING copy: freeze it at once (xe vm-pause stops its CPUs; not a hard action). It stays
