@@ -117,6 +117,15 @@ export function keepAssertion(p: Plan, v: VerifiedAssertion, origin: string): vo
 	p.decision.assertion = { credential: v.credential.id, purpose: v.purpose, nonce: v.nonce, origin,
 		authenticatorData: v.raw.authenticatorData, clientDataJSON: v.raw.clientDataJSON, signature: v.raw.signature };
 }
+/** Roadmap 3.2 (Task 2): a plan as it LEAVES the store (every route, the agent, its model): the kept assertion stays in the
+ *  plan file (and the audit chain) only. Not secret and not replayable, but it has no use outside the broker. Anything that
+ *  is not a plan with an assertion comes back as it is. */
+export function withoutAssertion<T>(x: T): T {
+	const p = x as any;
+	if (!p || typeof p !== "object" || !p.decision || typeof p.decision !== "object" || !("assertion" in p.decision)) return x;
+	const { assertion: _a, ...dc } = p.decision;
+	return { ...p, decision: dc };
+}
 // canonicalJson and planDigest moved to canonical.ts (roadmap 3.2, Task 2: audit.ts needs them without this module's
 // import graph); re-exported here so every caller keeps importing them from plans.ts.
 export { canonicalJson, planDigest };
@@ -2934,12 +2943,17 @@ export function createPlans(d: Deps) {
 		}
 		return {};
 	};
-	const view = (p: Plan) => ({ ...p, digest: planDigest(p), job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined, ...quietView(p) });
+	const view = (p: Plan) => withoutAssertion({ ...p, digest: planDigest(p), job: p.job ? { started: p.job.started, finished: p.job.finished, exit: p.job.exit } : undefined, ...quietView(p) });
 
 	// Settle at once (jobs that ended or died while the broker was down), then every few seconds.
 	poll().catch(pollLogged);
 	if (d.pollMs !== 0) setInterval(() => { poll().catch(pollLogged); }, d.pollMs ?? 5000).unref();
-	return { create, createInternal, createRotation, approveOptions, approve, deny, execute, stop, poll, jobView, pollHealth: () => ({ ...health }), get: (id: string) => view(load(id)),
+	// Roadmap 3.2 (Task 2): approve, deny and execute return the plan itself, so the kept assertion is taken off on the way out
+	// (view() does the same for every read).
+	return { create, createInternal, createRotation, approveOptions,
+		approve: async (id: string, assertion: any) => withoutAssertion(await approve(id, assertion)),
+		deny: async (id: string, reason: unknown, opts: { pendingOnly?: boolean } = {}) => withoutAssertion(await deny(id, reason, opts)),
+		execute: async (id: string) => withoutAssertion(await execute(id)), stop, poll, jobView, pollHealth: () => ({ ...health }), get: (id: string) => view(load(id)),
 		// Roadmap 2.2: GET /v1/bios (biosView).
 		bios: biosView,
 		// Roadmap 2.7: every restore_test and restore_cleanup plan (views), for the rotation and GET /v1/restores.

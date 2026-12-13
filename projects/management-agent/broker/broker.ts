@@ -67,7 +67,7 @@ import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { webauthnSelftest } from "./webauthn-selftest.ts";
 // Roadmap 3.2 Task 2: the signed, hash-chained audit trail (audit.ts) and its checks.
-import { activityPlanIds, createAudit, loadAuditKey, publicPem, type Audit } from "./audit.ts";
+import { activityPlanIds, anchorText, createAudit, loadAuditKey, parseAnchors, publicPem, type Audit } from "./audit.ts";
 import { auditSelftest } from "./audit-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
 import { reportsSelftest } from "./reports-selftest.ts";
@@ -1476,9 +1476,10 @@ let plans: ReturnType<typeof createPlans> | undefined;
  *  and the late replay before the first settle), and in the self-test on a scratch folder with an in-memory key. Null until
  *  then: the plan hook then records nothing and GET /v1/audit says there is no audit key. */
 let audit: Audit | null = null;
-/** The registered passkeys' public keys (for verifying the chain's approvals); [] when the store cannot be read. */
+/** The registered passkeys' public keys (for verifying the chain's approvals), from the store `wa` points at (the live one
+ *  in main, the scratch one in the self-test); [] when the store cannot be read. */
 function passkeyCredentials(): any[] {
-	try { const s = JSON.parse(readFileSync(PASSKEY_FILE, "utf8")); return Array.isArray(s?.credentials) ? s.credentials : []; } catch { return []; }
+	try { return wa.credentials(); } catch { return []; }
 }
 // The live broker's window store (main() ends every open window at start: none survives a restart).
 let windows: ReturnType<typeof createDelegations> | undefined;
@@ -3394,6 +3395,19 @@ async function selftest(): Promise<number> {
 		const oneLine = !/[\u0000-\u001f\u007f\u0085\u2028\u2029]/.test(e.input);
 		check("F07: one logmd() call is one LOG.md entry (no line breaks or headings from caller text)", after.length === 2 && after.every((x) => x.day === e.day) && oneLine,
 			`${after.length} entries, days ${[...new Set(after.map((x) => x.day))].join(" ")}`);
+	}
+	{
+		// Roadmap 3.2 (Task 2): the audit anchor survives the real path into LOG.md (logmdEntry, then scripts/log-append.py on a
+		// SCRATCH file) and parseAnchors finds it again with its day; otherwise the verifier would silently see no anchors.
+		const lf = join(tmpdir(), `vmh000-anchor-selftest-${process.pid}.md`);
+		writeFileSync(lf, "# Log\n\n## 2026-12-12\n\n**09:00 earlier** entry\n");
+		const h = { seq: 42, hash: "0123456789abcdef".repeat(4) };
+		const e = logmdEntry(anchorText(h), new Date(2026, 11, 13, 9, 5));
+		const r = await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), lf, e.day], { input: e.input });
+		const got = parseAnchors(readFileSync(lf, "utf8"));
+		rmSync(lf, { force: true });
+		check("audit 3.2: an anchor written through logmdEntry and log-append.py is read back by parseAnchors (seq, 16 hex, day and time)",
+			r.code === 0 && got.length === 1 && got[0].seq === 42 && got[0].hash === "0123456789abcdef" && got[0].at === "2026-12-13T09:05", JSON.stringify({ code: r.code, got }));
 	}
 	// 4. Passkeys with a SOFTWARE key against a SCRATCH store (never the live passkeys.json).
 	//    (Function scope, not a block: section 5 approves plans with the same software key.)

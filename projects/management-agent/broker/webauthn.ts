@@ -242,5 +242,8 @@ export function createWebAuthn(storeFile: string) {
 	}
 
 	const list = () => load().credentials.map(({ id, created, label, fingerprint, alg }) => ({ id: `${id.slice(0, 8)}…`, created, label, fingerprint, alg: alg === -7 ? "ES256" : "RS256" }));
-	return { registrationOptions, register, assertionOptions, verifyAssertion, list, count: () => load().credentials.length };
+	// Roadmap 3.2 (Task 2): the full credentials (ids and PUBLIC keys only) for the audit verifier, from THIS store (the
+	// self-test's scratch store in the self-test, never the live one there).
+	const credentials = (): Credential[] => load().credentials.map((c) => ({ ...c }));
+	return { registrationOptions, register, assertionOptions, verifyAssertion, list, credentials, count: () => load().credentials.length };
 }

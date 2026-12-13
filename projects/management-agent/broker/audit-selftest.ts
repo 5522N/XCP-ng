@@ -307,9 +307,12 @@ export async function auditSelftest(check: Check) {
 			const { pp, signFor, edit, disk, waitJob } = world(root, "hook", { deps: hook });
 			// done (inline XO action approved by the owner's passkey) and re-saves after it
 			const pDone = await pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "a-done" });
-			await pp.approve(pDone.id, signFor(pDone.id));
+			const approvedReply = await pp.approve(pDone.id, signFor(pDone.id));
 			const approvedDisk = disk(pDone.id);
-			await pp.execute(pDone.id); await pp.execute(pDone.id); await pp.poll(); pp.list(); pp.get(pDone.id);
+			const execReply = await pp.execute(pDone.id); await pp.execute(pDone.id); await pp.poll();
+			const outward = JSON.stringify([approvedReply, execReply, pp.list(), pp.get(pDone.id), await pp.deny(pDone.id, "late")]);
+			check("audit 3.2 hook: the kept assertion never leaves the store (approve, execute, deny, list and get replies hold no assertion)",
+				!/clientDataJSON|authenticatorData|"assertion"/.test(outward) && JSON.stringify(disk(pDone.id)).includes("clientDataJSON"), outward.slice(0, 200));
 			check("audit 3.2 hook: a passkey approval keeps its assertion on the plan (credential, purpose, nonce, console origin, raw fields)",
 				approvedDisk.decision?.assertion?.origin === ORIGIN_CONSOLE && approvedDisk.decision.assertion.purpose === `approve:${pDone.id}:${approvedDisk.approved_digest}`
 				&& typeof approvedDisk.decision.assertion.credential === "string" && typeof approvedDisk.decision.assertion.signature === "string" && typeof approvedDisk.decision.assertion.nonce === "string", JSON.stringify(approvedDisk.decision));
@@ -361,11 +364,16 @@ export async function auditSelftest(check: Check) {
 			const ep = await ew.pp.create({ verb: "vm_start", args: { name: "lab-off" }, key: "e2e-1" });
 			await ew.pp.approve(ep.id, ew.signFor(ep.id)); await ew.pp.execute(ep.id);
 			const ed = await ew.pp.create({ verb: "vm_clean_reboot", args: { name: "lab-1" }, key: "e2e-2" }); await ew.pp.deny(ed.id, "no");
+			// A passkey-approved JOB (vm_build: settled by the poll from its exit code and last line), so the job path's record verifies too.
+			const eb = await ew.pp.create({ verb: "vm_build", args: { distro: "arch", name: "lab-aud", vcpus: 1, memory_gib: 2, disk_gib: 20 }, key: "e2e-3" });
+			await ew.pp.approve(eb.id, ew.signFor(eb.id)); await ew.pp.execute(eb.id); const ebDone = await ew.waitJob(eb.id);
 			const er = readChain(join(e2, "audit", "chain.jsonl")).records;
 			const ecreds: Credential[] = JSON.parse(readFileSync(join(e2, "passkeys.json"), "utf8")).credentials;
 			const ev = verifyChain(er, pub, ecreds);
 			check("audit 3.2 e2e: a real plan approved by passkey (console origin) and a denied one are recorded and the chain verifies with the owner's signature",
-				er.length === 3 && er[1].plan === ep.id && er[1].approval.via === "passkey" && er[2].approval.via === "none" && ev.ok && ev.counts.passkey === 1, `${failText(ev)} ${JSON.stringify(er.map((r) => [r.plan, r.approval.via]))}`);
+				er.length === 4 && er[1].plan === ep.id && er[1].approval.via === "passkey" && er[2].approval.via === "none" && ev.ok && ev.counts.passkey === 2, `${failText(ev)} ${JSON.stringify(er.map((r) => [r.plan, r.approval.via]))}`);
+			check("audit 3.2 e2e: a passkey-approved job (vm_build) is recorded with its exit and last line, and its approval verifies",
+				ebDone.status === "done" && er[3]?.plan === eb.id && er[3].outcome === "done" && er[3].exit === 0 && /^NEWVM_OK lab-aud/.test(er[3].final_line) && er[3].approval.via === "passkey", JSON.stringify(er[3]).slice(0, 300));
 		}
 	} finally { rmSync(root, { recursive: true, force: true }); }
 }
