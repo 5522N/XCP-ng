@@ -263,11 +263,14 @@ export function createCeremony(d: CeremonyDeps) {
 	];
 
 	/** Answer one request on a ceremony path (isCeremonyPath). Returns the HTTP status sent. Never throws: every fault is
-	 *  answered here, with the security headers. */
-	async function handle(req: IncomingMessage, res: ServerResponse, url: URL): Promise<number> {
+	 *  answered here, with the security headers. `blocked` (final review I1): the server's fixed refusal while the broker
+	 *  could not bind the IPv6 loopback of its port (broker.ts startServer): then EVERY ceremony path, the page's files
+	 *  included, answers 503 with that text, so no Touch ID is asked for while another program may serve the same origin. */
+	async function handle(req: IncomingMessage, res: ServerResponse, url: URL, blocked?: string | null): Promise<number> {
 		for (const [k, v] of Object.entries(CEREMONY_HEADERS)) res.setHeader(k, v);
 		const answer = (status: number, body: unknown) => { d.respond(res, status, body); return status; };
 		try {
+			if (blocked) throw new CeremonyError(503, blocked);
 			// DNS rebinding: only the exact Host the page is served under (a name that resolves to loopback is not enough).
 			if (req.headers.host !== host) throw new CeremonyError(403, `refused: this page answers only at ${host}`);
 			const path = url.pathname;

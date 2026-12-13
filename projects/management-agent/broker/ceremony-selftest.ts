@@ -48,10 +48,11 @@ export const softRegistration = (k: Soft, challenge: string, origin: string, exi
 export { softKey };
 
 /** One HTTP exchange with explicit headers; `host` is sent as the Host header whatever the port connected to. */
-export function rawHttp(port: number, method: string, path: string, headers: Record<string, string>, body?: unknown): Promise<{ status: number; headers: Record<string, any>; text: string }> {
+export function rawHttp(port: number, method: string, path: string, headers: Record<string, string>, body?: unknown, addr = "127.0.0.1"): Promise<{ status: number; headers: Record<string, any>; text: string }> {
 	return new Promise((resolve, reject) => {
 		const data = body === undefined ? undefined : JSON.stringify(body);
-		const r = request({ host: "127.0.0.1", port, method, path, headers: { ...headers, ...(data !== undefined ? { "content-type": "application/json", "content-length": String(Buffer.byteLength(data)) } : {}) }, setHost: false }, (res) => {
+		// `addr`: the loopback to connect to (final review I1: the broker's self-test also asks its IPv6 loopback listener).
+		const r = request({ host: addr, family: addr.includes(":") ? 6 : 4, port, method, path, headers: { ...headers, ...(data !== undefined ? { "content-type": "application/json", "content-length": String(Buffer.byteLength(data)) } : {}) }, setHost: false }, (res) => {
 			let t = ""; res.setEncoding("utf8"); res.on("data", (c) => { t += c; }); res.on("end", () => resolve({ status: res.statusCode ?? 0, headers: res.headers, text: t }));
 		});
 		r.on("error", reject);

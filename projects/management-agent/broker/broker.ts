@@ -1327,8 +1327,10 @@ export function logmdEntry(text: string, now = new Date()): { day: string; input
 /** Append one entry to the host project's LOG.md through scripts/log-append.py. Resolves true when the script ran to a
  *  clean end (exit 0); the existing callers ignore the result, the incident reports route (roadmap 2.3) answers "written"
  *  only on true, so the agent retries an entry that was not appended. True while the self-test has it switched off. */
+/** The self-test's record of the LOG.md entries logmd was asked for while it is switched off (null: nothing kept). */
+let selftestLogmd: string[] | null = null;
 async function logmd(text: string): Promise<boolean> {
-	if (!logToLogMd) return true;
+	if (!logToLogMd) { selftestLogmd?.push(text); return true; }
 	const { day, input } = logmdEntry(text);
 	const r = await run("/usr/bin/python3", ["-I", join(SCRIPTS, "log-append.py"), join(PROJECT, "LOG.md"), day], { input });
 	return r.code === 0 && !r.incomplete;
@@ -2392,8 +2394,25 @@ export function guardedListener(fn: (req: IncomingMessage, res: ServerResponse) 
 		});
 	};
 }
+/** Final review I1: the fixed text of the ceremony surface's refusal (503) while the IPv6 loopback on the broker's port is
+ *  not ours. Browsers often try the IPv6 loopback first for "localhost", so whatever holds it there serves the approval
+ *  page's origin; approving and registering are refused until the owner frees the port and restarts the broker. */
+/** The push's fixed text for the same refusal (no address, port or plan). */
+export const V6_UNBOUND_PUSH = "The broker could not listen on its IPv6 loopback port. Approving is off until the owner frees it and restarts the broker.";
+export const V6_UNBOUND_TEXT = "the broker could not listen on the IPv6 loopback of its port, so another program may serve this page's address; approving is refused until the owner frees that port and restarts the broker";
+/** Final review I1: the IPv6 loopback listener's failure is logged and pushed ONCE per process (a self-test that starts
+ *  several servers, or a later restart of the listener, must not push again). */
+let v6NoticeSent = false;
+/** Start the broker's HTTP service: the IPv4 loopback (`host`, which must bind: a failure rejects, as before) and then the
+ *  IPv6 loopback on the SAME port (final review I1). Never the IPv6 wildcard: that would put the tokenless page on every
+ *  interface. The second listener answers exactly like the first. If it cannot bind (the port taken there, or no IPv6
+ *  loopback), the broker keeps running (it also runs the guard, the autopilot and the hardware monitor), the ceremony routes
+ *  of THIS server answer 503 with V6_UNBOUND_TEXT, and one LOG.md line and one push with fixed text say so.
+ *  Closing the returned server closes both listeners. */
 export function startServer(token: string, port: number, host = "127.0.0.1"): Promise<Server> {
 	const tok = Buffer.from(token);
+	// Null while both loopbacks are ours; the fixed refusal once the IPv6 one could not be bound. Per server, never global.
+	let ceremonyBlocked: string | null = null;
 	const server = createServer(guardedListener(async (req, res) => {
 		const t0 = Date.now();
 		// Parsed inside the try (F02), in the same place as before (ahead of the token check, which no route precedes):
@@ -2405,7 +2424,7 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			try { url = new URL(req.url ?? "/", "http://broker"); } catch { status = 400; return send(res, 400, { error: "bad request target" }); }
 			// Roadmap 3.2 Task 3: the approval page (/approve/…) and its JSON (/ceremony/…) need no token: the owner's Touch ID at
 			// the broker's own origin is what approves (ceremony.ts holds every rule). It answers every fault itself.
-			if (isCeremonyPath(url.pathname)) { status = await ceremony.handle(req, res, url); return; }
+			if (isCeremonyPath(url.pathname)) { status = await ceremony.handle(req, res, url, ceremonyBlocked); return; }
 			if (!tokenOk(req, tok)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
 			// Roadmap 3.2 stage 2: the console's approve and passkey routes are gone; say where approving moved (410).
 			if (GONE_ROUTES.some((re) => re.test(url!.pathname))) { status = 410; return send(res, 410, { error: CONSOLE_APPROVE_GONE }); }
@@ -2455,7 +2474,7 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 	// E096: a failed listen (EADDRINUSE) emitted 'error' with no listener, an uncaught exception. Now it rejects the start,
 	// so the caller decides (main's top-level await still ends the process: launchd restarts it, as before), and a
 	// later server error is logged instead of ending the process.
-	return new Promise((resolve, reject) => {
+	const v4 = new Promise<Server>((resolve, reject) => {
 		server.once("error", reject);
 		server.listen(port, host, () => {
 			server.off("error", reject);
@@ -2463,6 +2482,34 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			resolve(server);
 		});
 	});
+	// Final review I1: the IPv6 loopback, on the port the IPv4 listener really got (port 0 in the self-test), only once the
+	// IPv4 one is up (an IPv4 failure rejects as before and leaves no IPv6 listener behind). The same request listener serves
+	// both, so every rule (token, Host, Origin) is the same on each.
+	return v4.then((s) => new Promise<Server>((resolve) => {
+		const got = (s.address() as { port: number }).port;
+		const six = createServer(server.listeners("request")[0] as any);
+		const failed = (e: any) => {
+			ceremonyBlocked = V6_UNBOUND_TEXT;
+			const why = String(e?.code ?? e?.message ?? e).replace(/[^\w .:-]/g, "").slice(0, 40);
+			console.error(`${new Date().toISOString()} IPv6 loopback listener on port ${got} failed (${why}); the approval page answers 503 until the owner frees the port and restarts the broker`);
+			if (!v6NoticeSent) {
+				v6NoticeSent = true;
+				void Promise.resolve(logmd(`Approval page refused** (broker): ${V6_UNBOUND_TEXT} (${why}).`)).catch(() => {});
+				void Promise.resolve(pushSender().send(1, "Approval page refused", V6_UNBOUND_PUSH)).catch(() => {});
+			}
+			resolve(s);
+		};
+		six.once("error", failed);
+		six.listen({ port: got, host: "::1", ipv6Only: true }, () => {
+			six.off("error", failed);
+			six.on("error", (e: any) => console.error(`${new Date().toISOString()} server error (IPv6 loopback): ${scrub(String(e?.code ?? e))}`));
+			// Closing the returned server closes the IPv6 listener too (the self-test closes every server it starts).
+			const close = s.close.bind(s);
+			(s as any).close = (cb?: (e?: Error) => void) => { six.close(); six.closeAllConnections?.(); return close(cb); };
+			(s as any).v6 = six;
+			resolve(s);
+		});
+	}));
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -2949,6 +2996,64 @@ async function selftest(): Promise<number> {
 		check("ceremony route: stage 2: 70 calls to the gone console options route issue nothing, and the broker page still issues",
 			pageStill.status === 200, `page ${pageStill.status}`);
 		wa = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`));
+	}
+	{
+		// Final review I1: the broker listens on BOTH loopbacks of its port (never the IPv6 wildcard). A scratch server on port 0:
+		// the page and a token route answer on each. Then the failure case: a squatter holds the IPv6 loopback of a scratch port
+		// first; the broker still starts (IPv4), its ceremony routes answer 503 with the fixed text (security headers on), its
+		// token routes still work, and one push and one LOG.md line with fixed text say so. Never port 8471 on either loopback.
+		const H = { host: CEREMONY_HOST }, Wr = { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "same-origin" };
+		const both = await startServer(token, 0);
+		const bp = (both.address() as any).port;
+		const page4 = await rawHttp(bp, "GET", "/approve/", H), page6 = await rawHttp(bp, "GET", "/approve/", H, undefined, "::1");
+		const ping6 = await fetch(`http://[::1]:${bp}/v1/ping`, { headers: { authorization: `Bearer ${token}` } }).then((r) => r.status, () => 0);
+		const noTok6 = await fetch(`http://[::1]:${bp}/v1/ping`).then((r) => r.status, () => 0);
+		check("I1: the broker serves the approval page on the IPv4 AND the IPv6 loopback of its port, with the security headers",
+			page4.status === 200 && page6.status === 200 && headersOk(page6.headers) && page6.text === page4.text, `${page4.status} ${page6.status}`);
+		check("I1: the IPv6 loopback listener keeps the token rule (200 with the token, 401 without)", ping6 === 200 && noTok6 === 401, `${ping6} ${noTok6}`);
+		await new Promise<void>((r) => both.close(() => r()));
+		const closed6 = await fetch(`http://[::1]:${bp}/v1/ping`).then((r) => r.status, () => 0);
+		check("I1: closing the broker's server closes its IPv6 listener too", closed6 === 0, String(closed6));
+		// The squatter: any IPv6-loopback listener on a scratch port; the broker then starts on that port (its IPv4 side is
+		// usually free; tried again on a new port if not).
+		let squat: Server | undefined, blocked: Server | undefined, qp = 0;
+		const pushes1 = selftestPushes.length;
+		selftestLogmd = [];
+		for (let i = 0; i < 5 && !blocked; i++) {
+			squat = createServer((_q, r) => { r.writeHead(200); r.end("squatter"); });
+			await new Promise<void>((r) => squat!.listen({ port: 0, host: "::1", ipv6Only: true }, () => r()));
+			qp = (squat.address() as any).port;
+			try { blocked = await startServer(token, qp); } catch { await new Promise<void>((r) => squat!.close(() => r())); squat = undefined; }
+		}
+		await new Promise((r) => setImmediate(r));
+		const b1 = blocked ? await rawHttp(qp, "GET", "/approve/", H) : null;
+		const b2 = blocked ? await rawHttp(qp, "GET", "/ceremony/plans", H) : null;
+		const b3 = blocked ? await rawHttp(qp, "POST", "/ceremony/plans/p-t3routeplana/options", Wr, {}) : null;
+		const tok4 = blocked ? await fetch(`http://127.0.0.1:${qp}/v1/ping`, { headers: { authorization: `Bearer ${token}` } }).then((r) => r.status, () => 0) : 0;
+		const sq = blocked ? await rawHttp(qp, "GET", "/approve/", H, undefined, "::1") : null;
+		check("I1: with the IPv6 loopback of its port taken, the broker still starts (IPv4) and its token routes still answer", !!blocked && tok4 === 200, `started ${!!blocked} ping ${tok4}`);
+		check("I1: ... and every ceremony route (page, JSON, options) answers 503 with the fixed text, security headers on",
+			[b1, b2, b3].every((r) => r?.status === 503 && headersOk(r.headers) && JSON.parse(r.text)?.error === V6_UNBOUND_TEXT),
+			[b1, b2, b3].map((r) => `${r?.status} ${r?.text.slice(0, 60)}`).join(" | "));
+		check("I1: ... one push and one LOG.md line with fixed text (no address, no port)",
+			selftestPushes.length === pushes1 + 1 && selftestPushes[pushes1]?.title === "Approval page refused" && selftestPushes[pushes1]?.text === V6_UNBOUND_PUSH
+			&& selftestLogmd.length === 1 && selftestLogmd[0].startsWith("Approval page refused** (broker): ") && selftestLogmd[0].includes(V6_UNBOUND_TEXT),
+			`${selftestPushes.length - pushes1} ${JSON.stringify(selftestLogmd).slice(0, 200)}`);
+		check("I1: (the squatter really held the IPv6 loopback: it answered there itself)", sq?.text === "squatter", String(sq?.text).slice(0, 40));
+		// A second failure in the same process pushes nothing more (once per process).
+		let again: Server | undefined;
+		if (squat) {
+			const squat2 = createServer((_q, r) => { r.end("x"); });
+			await new Promise<void>((r) => squat2.listen({ port: 0, host: "::1", ipv6Only: true }, () => r()));
+			try { again = await startServer(token, (squat2.address() as any).port); } catch { again = undefined; }
+			await new Promise((r) => setImmediate(r));
+			check("I1: a second IPv6 bind failure in the same process pushes and logs nothing more", !again || (selftestPushes.length === pushes1 + 1 && selftestLogmd.length === 1), `${selftestPushes.length - pushes1}`);
+			if (again) await new Promise<void>((r) => again!.close(() => r()));
+			await new Promise<void>((r) => squat2.close(() => r()));
+		}
+		selftestLogmd = null;
+		if (blocked) await new Promise<void>((r) => blocked!.close(() => r()));
+		if (squat) await new Promise<void>((r) => squat!.close(() => r()));
 	}
 	{
 		// Task 4 review I2 (ruling M): GET /v1/restores/<uuid>/screenshot end to end on the scratch ledger: 404 JSON with none, the
