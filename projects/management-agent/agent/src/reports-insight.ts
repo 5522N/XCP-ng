@@ -45,7 +45,7 @@ export const CAUSE_LINES_MAX = 3, CAUSE_LINE_MAX = 200, CAUSE_TIME_MARGIN_MS = 5
  * test checks that against the file's text) that act on one VM or on the host's guests and need nothing but a target.
  * Left out on purpose: destroying or deleting verbs, builds (vm_build, vm_build_iso, sandbox_create), free-form commands
  * (vm_exec, vm_setup, sandbox_exec, vm_delegate), sandbox and containment verbs (vm_contain, vm_release: a security
- * decision), snapshots, firmware and host_maintenance (a whole-host cycle is never a "next step" suggestion), and the
+ * decision), snapshots, firmware, host_maintenance and host_bios (a whole-host cycle is never a "next step" suggestion), and the
  * autopilot's internal rb_* verbs (resolve() refuses them from any caller, so the agent could never propose one).
  * The track record counts only plans of exactly the same verb: an autopilot rb_reboot is not counted for vm_clean_reboot.
  */

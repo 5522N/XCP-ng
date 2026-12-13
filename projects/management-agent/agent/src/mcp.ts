@@ -24,6 +24,7 @@ import { askRefusal } from "./archive.ts";
 import { REPORT_ID_RE, reportsMcpView, type ReportsSnapshot } from "./reports-view.ts";
 import { digestMcpView, latestWithId, sinceParam, type DigestsLike } from "./digest-view.ts";
 import { restoresFacts, restoresMcpView } from "./restores-view.ts";
+import { biosFacts, biosMcpView } from "./bios-view.ts";
 
 type Deps = {
 	ask: (conv: string, text: string, waitS: number, requestId?: string) => Promise<any>;
@@ -38,6 +39,8 @@ type Deps = {
 	availability?: (vm: string | undefined, days: 7 | 30) => Promise<any>;
 	/** Roadmap 2.7 (restore proofs): the broker's GET /v1/restores. Optional so older wiring still works (the tool then says so). */
 	restores?: () => Promise<any>;
+	/** Roadmap 2.2 (host_bios): the broker's GET /v1/bios. Optional so older wiring still works (the tool then says so). */
+	bios?: () => Promise<any>;
 	/** Phase 11: the broker's sandboxes view (GET /v1/sandboxes) and a sandbox plan for one owner (POST /v1/plans). */
 	sandboxes?: () => Promise<any>;
 	sandboxPlan?: (owner: string, verb: string, args: Record<string, unknown>) => Promise<any>;
@@ -75,6 +78,10 @@ const TOOLS = [
 		inputSchema: { type: "object", properties: { vm: { type: "string", minLength: 1, maxLength: 200, description: "the VM's name (omit for every VM)" }, days: { type: "integer", enum: [7, 30], description: "7 (default) or 30" } } } },
 	// Roadmap 2.7 (restore proofs; restores-view.ts restoresMcpView): read only, facts only (no reason text, no screenshot file).
 	{ name: "agent_restores", description: "Restore proofs (roadmap 2.7): whether each long-lived VM's newest XO backup has been restored as an isolated copy and booted recently. Per VM: when it was last proven, the proof's age in days, RPO (the restore point's age, seconds) and RTO (import + boot, seconds), the last run's outcome and the step it failed at, and up to 12 runs (import, boot and shutdown seconds, import throughput in GiB/min, whether a boot screenshot was kept on the Mac, backup chain points and gaps); the next test (VM, when, or the plan waiting for the owner's Touch ID); copies left behind; whether approval is by the owner or by policy; the 35-day limit. Facts only: no reason text, no file names. Read only: restore tests and clean-ups are owner-approved plans.",
+		inputSchema: { type: "object", properties: {} } },
+	// Roadmap 2.2 (host_bios; bios-view.ts biosMcpView): read only, facts only. There is no Stop and no approve here: a BIOS
+	// experiment is stopped by the owner in the console or with cli.ts stop, and approved only with the owner's Touch ID.
+	{ name: "agent_bios", description: "BIOS cooling experiments (roadmap 2.2, host_bios): the BIOS setting's active and pending values (ThermalConfig), the reviewed catalogue of values with its automatic back-out rule (controller and slot sensor limits, readings in a row, blind minutes, watch minutes), a running experiment's phase (host cycle, watch, back-out) with its watch start and last reading, and the last experiments: from and to value, outcome (kept, backed out with its reason code, failed), the broker's verdict in its own fixed words, controller and slot peaks of the watch and the fan change; plus the cycle budget and today's latest start. Facts only: no notes, no readings lists. Read only: an experiment is the owner's Touch ID, and only the owner can stop one.",
 		inputSchema: { type: "object", properties: {} } },
 	// Incident reports (roadmap 2.3, Task 6; reports-view.ts reportsMcpView): read only. Guest-derived text and cause lines (ruling R) as lengths only.
 	{ name: "agent_reports", description: "Incident reports (one per episode of alerts, written by the agent itself): without an id, the list (newest first, open ones first: kind, status, scope, opened, closed, minutes, alert count, guests down, a one-sentence spoken summary, known pattern); with an id, one report: the facts built in code (plans with id, verb and status; autopilot, guard and hardware actions and iLO lines with their times and text LENGTHS only; temperature min and max; VM outages and guests down with minutes), the episode memory, the next step with its track record, and the cause: at most three model lines, labelled probably, fact-checked against the facts, given as their LENGTHS only (line_chars; a past episode's cause as cause_chars), with dropped lines counted and the reasons given. Alert texts and cause lines are given as lengths only: the owner reads them in the console or with cli.ts reports ID. Read only.",
@@ -234,6 +241,11 @@ export function createMcp(d: Deps) {
 				if (!d.restores) throw new RpcError(-32601, "the restores tool is not available here");
 				// restoresFacts throws only on an answer of the wrong shape: a fixed message, never the answer's text.
 				return restoresMcpView(restoresFacts(await d.restores()));
+			}
+			case "agent_bios": {
+				if (!d.bios) throw new RpcError(-32601, "the BIOS tool is not available here");
+				// biosFacts throws only on an answer that is not an object: a fixed message, never the answer's text.
+				return biosMcpView(biosFacts(await d.bios()));
 			}
 			case "agent_reports": {
 				const id = a?.id === undefined ? undefined : String(a.id);

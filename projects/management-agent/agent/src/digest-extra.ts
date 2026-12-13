@@ -18,7 +18,7 @@
 // Text safety (AGENTS.md rule 4): no guest text anywhere. Labels come from the broker (its VM names and fixed series words),
 // decisions are the owner's own text; every interpolated string still goes through clean() (control and format characters to
 // spaces, cut), and no report cause line is ever read here. The year-ago weekly comparison is out of scope (no year of data).
-import type { Digest, DigestSources, Section } from "./digest.ts";
+import type { BiosDigestRun, Digest, DigestSources, Section } from "./digest.ts";
 import { resolvedBy } from "./reports-insight.ts";
 import type { Report } from "./reports.ts";
 // Roadmap 2.7 (restore proofs, Task 4): the figures behind the restore lines (pure, imports nothing at run time but itself).
@@ -272,7 +272,10 @@ function capacityRunway(cap: unknown): Section {
 export type Handled = { autopilot_fixes: number | null; containments: number | null; reports_closed_unattended: number | null; triage_runs: number | null; retries: number | null; needed_you: number | null;
 	/** Roadmap 2.7: restore tests passed under the policy switch (RESTORE_POLICY=auto) in the window; absent when the digest has no
 	 *  readable restores source (an unreadable one already has its ONE line in coming up, so it is not listed as unknown here). */
-	restore_proofs?: number };
+	restore_proofs?: number;
+	/** Roadmap 2.2 (host_bios): the experiments that ENDED in the window, oldest first (each with the broker's verdict, verbatim);
+	 *  absent without a BIOS source; `bios_unreadable` (the source's fixed reason) when it could not be read. */
+	bios_results?: BiosDigestRun[]; bios_unreadable?: string };
 /** Autopilot runbooks that FIX something (start a halted VM, reboot a silent one, restart a failed unit) and those that
  *  RETRY (re-run a failed backup, retry a failed patch); the snapshot clean-up is housekeeping, neither. The plan verb is
  *  the runbook with an "rb_" prefix (broker autopilot.ts run(): "rb_start" ...); the autopilot's own entries use the bare name. */
@@ -307,7 +310,16 @@ export function handledWithoutYou(src: DigestSources, from: number, to: number):
 		retries: ranBy(RETRY_RB),
 		needed_you: plans && reports ? plans.filter((p) => p.approver === "owner" && inWindow(ms(p.at), from, to)).length + reports.filter((r) => isNum(r.pushed?.stillOpen) && inWindow(r.pushed.stillOpen as number, from, to)).length : null,
 		...(isRestores(src?.restores) ? { restore_proofs: policyProofs(src.restores, from, to) } : {}),
+		...biosHandled(src?.bios, from, to),
 	};
+}
+/** Roadmap 2.2: the BIOS part of handled: the experiments that ended in [from, to), oldest first; or the unreadable reason. */
+function biosHandled(b: unknown, from: number, to: number): Pick<Handled, "bios_results" | "bios_unreadable"> {
+	if (b === undefined) return {};
+	if (isObj(b) && str(b.unreadable)) return { bios_unreadable: clean(b.unreadable, 120) || "no reason given" };
+	if (!isObj(b) || !Array.isArray(b.experiments)) return { bios_unreadable: "the answer was malformed" };
+	const rows = (b.experiments as BiosDigestRun[]).filter((r) => isObj(r) && str(r.plan) && inWindow(ms(r.ended), from, to)).sort((x, y) => ms(x.ended) - ms(y.ended));
+	return { bios_results: rows };
 }
 
 /** Ambition 3's section: one line per kind of work done, one for what needed the owner; "unknown" for an unreadable count. */
@@ -320,6 +332,13 @@ export function handledSection(h: Handled): Section {
 	if (h.reports_closed_unattended) lines.push(`${h.reports_closed_unattended} incident ${h.reports_closed_unattended === 1 ? "report" : "reports"} closed with no action from you.`);
 	if (h.triage_runs) lines.push(`Triage ran ${plural(h.triage_runs, "time")} on reports opened in the period.`);
 	if (h.restore_proofs) lines.push(h.restore_proofs === 1 ? "Proved 1 restore by policy (a restore test the rotation ran without your Touch ID)." : `Proved ${h.restore_proofs} restores by policy (restore tests the rotation ran without your Touch ID).`);
+	// Roadmap 2.2 (controller's ruling): handled = an experiment's result with its verdict. Facts in fixed words, built here;
+	// the verdict is the broker's own (bios.ts verdictOf, fixed words), passed on verbatim, never reworded.
+	for (const r of h.bios_results ?? []) {
+		const out = r.outcome === "ok" ? "kept" : r.outcome === "backed_out" ? `backed out${r.reason ? ` (${clean(r.reason, 20)})` : ""}` : `failed${r.reason ? ` (${clean(r.reason, 20)})` : ""}`;
+		lines.push(`BIOS experiment ${clean(r.setting, 40)} ${clean(r.from ?? "?", 40)} -> ${clean(r.to, 40)} (plan ${clean(r.plan, 44)}): ${out}; ${r.verdict ? `verdict: ${clean(r.verdict, 120)}` : "verdict not recorded"}.`);
+	}
+	if (h.bios_unreadable) lines.push(`BIOS experiments unknown: ${h.bios_unreadable}.`);
 	const unknown = (["autopilot_fixes", "retries", "containments", "reports_closed_unattended", "triage_runs"] as const).filter((k) => h[k] === null);
 	if (unknown.length) lines.push(`Some counts unknown (${unknown.map((k) => ({ autopilot_fixes: "autopilot fixes", retries: "retries", containments: "containments", reports_closed_unattended: "reports closed", triage_runs: "triage runs" })[k]).join(", ")}): a record could not be read.`);
 	else if (!lines.length) lines.push("Nothing handled on its own in the period.");

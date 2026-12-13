@@ -15,6 +15,11 @@
 //        node cli.ts arc-gaps [--from ISO] [--to ISO] [--csv]   the Azure Arc gap ledger (roadmap 2.6); --csv prints the CSV text
 //        node cli.ts restores              restore proofs (roadmap 2.7): per long-lived VM the last proof, RPO, RTO split, last run,
 //                                          RTO history; the next test; restore copies left behind (facts only, no reason text)
+//        node cli.ts bios                  BIOS cooling (roadmap 2.2, host_bios): the active and pending value, the catalogue and its
+//                                          back-out rule, a running experiment, today's latest start, the last experiments with
+//                                          the broker's verdict (facts only, no notes)
+//        node cli.ts stop PLAN_ID          the owner's Stop of a running host_maintenance cycle or host_bios experiment (no Touch
+//                                          ID: it only stops; a BIOS experiment in its watch backs out, in its back-out refuses)
 //        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in
 //                                          the web console; nothing on the command line can approve)
 //        node cli.ts reports [ID]          incident reports (roadmap 2.3): the list, or one report (facts, then the cause
@@ -47,6 +52,8 @@ import { execFileSync } from "node:child_process";
 import { DECISION_ID_RE, DECISION_TEXT_MAX, isoDateOk } from "./src/digest-extra.ts";
 // Roadmap 2.7: the field-by-field reading of /v1/restores shared with the agent (pure module; no side effects).
 import { localTime, restoresFacts, UNAVAILABLE } from "./src/restores-view.ts";
+// Roadmap 2.2: the field-by-field reading of /v1/bios shared with the agent (pure module; no side effects).
+import { biosFacts, outcomeWords, PHASE_WORDS, UNAVAILABLE as BIOS_UNAVAILABLE } from "./src/bios-view.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -180,6 +187,49 @@ export function formatRestores(j: any): string[] {
 		lines.push(oneLine(`${v.vm}: ${parts.join("  ")}`));
 	}
 	for (const l of f.leftovers) lines.push(oneLine(`leftover copy ${l.uuid}${l.source ? ` of ${l.source}` : ""}${l.power_state ? `, ${l.power_state.toLowerCase()}` : ""}${l.contained ? ", contained" : ""}${l.since ? `, since ${t(l.since)}` : ""}`));
+	return lines.map(oneLine);
+}
+/**
+ * `bios` (roadmap 2.2, host_bios): the broker's /v1/bios (through /api/view/bios, the console's view) read by bios-view.ts, so
+ * only checked facts are printed: the setting's active and pending value with the catalogue's values, the back-out rule, a
+ * running experiment (phase, watch start, last reading), today's latest start and the cycle budget, then each experiment
+ * (newest first): local start time, plan or "by hand", values, outcome, the broker's verdict VERBATIM ("verdict not recorded"
+ * when it has none), the watch's peaks and the fan change. Local 24-hour times. Exported for tests.
+ */
+export function formatBios(j: any): string[] {
+	let f: ReturnType<typeof biosFacts>;
+	try { f = biosFacts(j); } catch { return ["bios: the answer was malformed"]; }
+	if (f.error) return [`bios: ${BIOS_UNAVAILABLE}`];
+	const t = (epochS: number | null) => (epochS === null ? "?" : localTime(new Date(epochS * 1000).toISOString()));
+	const c = (v: number | null) => (v === null ? "not read" : `${v} C`);
+	const lines: string[] = [];
+	const cat = Object.entries(f.catalogue ?? {});
+	if (!cat.length) lines.push("bios: no BIOS catalogue served now");
+	for (const [setting, e] of cat) {
+		lines.push(`bios: ${setting} ${f.readable ? `active ${f.active}, pending ${f.pending}` : "not readable now"}; catalogue values ${e.values.join(", ")}`);
+		const r = e.backout;
+		lines.push(`back-out rule: the controller at ${r.ctrl_c} C or more, or the slot sensor at ${r.slot_c} C or more, on ${r.consecutive} readings in a row, or no usable reading for ${r.blind_min} min, during a ${r.watch_min} min watch`);
+	}
+	const rn = f.running;
+	if (!rn) lines.push("running: none");
+	else {
+		const last = rn.readings_tail[rn.readings_tail.length - 1];
+		lines.push(`running: plan ${rn.plan} (${rn.status}) ${rn.setting ?? "?"} -> ${rn.value ?? "?"}, phase ${rn.phase ?? "unknown"}${rn.phase ? ` (${PHASE_WORDS[rn.phase]})` : ""}`
+			+ `${rn.watch_started !== null ? `, watch since ${t(rn.watch_started)}` : ""}, ${rn.readings_tail.length} reading${rn.readings_tail.length === 1 ? "" : "s"}${last ? `, last controller ${c(last[1])}, slot ${c(last[2])}` : ""}`);
+	}
+	lines.push(`latest start today: ${f.latest_start_today ?? "not given"}; host cycle budget ${f.budget_ms === null ? "?" : `${Math.round(f.budget_ms / 60_000)} min`}`);
+	if (!f.experiments.length) lines.push("experiments: none yet");
+	else {
+		lines.push("experiments (newest first):");
+		for (const r of f.experiments) {
+			// The watch's peaks: the report's when there is one, else the run's own readings (a hand run).
+			const peak = (i: 1 | 2) => { const xs = r.readings.map((x) => x[i]).filter((v): v is number => v !== null); return xs.length ? Math.max(...xs) : null; };
+			const pc = r.report?.watch.ctrl.peak ?? peak(1), ps = r.report?.watch.slot.peak ?? peak(2);
+			const fan = r.report?.fan_delta ?? null;
+			lines.push(`  ${localTime(r.started)}  ${r.by === "hand" ? "by hand" : `plan ${r.plan}`}  ${r.setting} ${r.from ?? "?"} -> ${r.to}: ${outcomeWords(r)}; `
+				+ `${r.report?.verdict ? `verdict: ${r.report.verdict}` : "verdict not recorded"}; ${r.restore ? "nothing was watched" : `peaks controller ${pc === null ? "not recorded" : `${pc} C`}, slot ${ps === null ? "not recorded" : `${ps} C`}; fan change ${fan === null ? "not recorded" : `${fan > 0 ? "+" : ""}${fan} %`}`}`);
+		}
+	}
 	return lines.map(oneLine);
 }
 /** `arc-gaps` (JSON form): one line per row, oldest first. Exported for tests. */
@@ -482,6 +532,10 @@ async function main(args: string[]) {
 		if (csv && typeof j?.csv === "string") out(block(j.csv).replace(/\n$/, ""));
 		else if (csv) { err(oneLine(typeof j?.error === "string" ? `arc-gaps: ${j.error}` : "arc-gaps: the agent sent no CSV")); process.exit(1); }
 		else for (const line of formatArcGaps(j)) out(line);
+	} else if (cmd === "bios") {
+		// Roadmap 2.2: read only. Proposing an experiment is the agent's host_bios (the owner's Touch ID); Stop is `stop PLAN`.
+		if (args.length) { err("usage: cli.ts bios"); process.exit(2); }
+		for (const line of formatBios(await call("GET", "/api/view/bios"))) out(line);
 	} else if (cmd === "restores") {
 		// Roadmap 2.7: read only; restore tests and clean-ups are plans the owner approves with Touch ID.
 		if (args.length) { err("usage: cli.ts restores"); process.exit(2); }
@@ -528,12 +582,13 @@ async function main(args: string[]) {
 		const j = await call("POST", `/api/approvals/${id}/deny`, { reason: args.join(" ") || "denied from the CLI" });
 		out(oneLine(`${j.plan.id}: ${j.plan.status} (${j.plan.summary})`));
 	} else if (cmd === "stop") {
-		// Ends a running host_maintenance cycle at the next safe point (no Touch ID: it only stops, it changes nothing by itself).
+		// Ends a running host_maintenance cycle at the next safe point, or a running host_bios experiment (in its watch it backs
+		// out now; during its back-out the job refuses), with no Touch ID: it only stops, it changes nothing by itself.
 		// Console and CLI only: there is no MCP or model tool for it, by design.
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

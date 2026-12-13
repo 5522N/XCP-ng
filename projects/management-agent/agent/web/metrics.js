@@ -181,3 +181,62 @@ export function chart(container, series, markers, range) {
 	container.replaceChildren(svg);
 	return { drawn: shown.map((sr) => sr.name), skipped };
 }
+
+// ---- the BIOS experiment chart (roadmap 2.2, host_bios; web/bios.js draws the card around it) --------------------------
+/**
+ * One experiment's watch on a MINUTES axis (0 = the first watch reading): the controller (the lime highlight, the series the
+ * back-out rule trips on) and the slot sensor (grey) as the job read them, drawn over the controller's own BEFORE window (the
+ * same length ending at the plan's start; dashed grey) and its 7-day same-hour band (min to max of the 7 days before at the
+ * same clock time; a pale area). Horizontal limit lines at the catalogue's ctrl_c and slot_c are part of the y range, so a
+ * limit is always on the chart; a back-out marker is a dashed vertical line at the last reading. Same primitives and classes
+ * as the trends chart (pathData, niceTicks, ch-*), plus bx-band, bx-before and bx-limit (app.css). No inline style.
+ *   opts: { ctrl, slot: [[min, C|null]...], before: [[min, C|null]...], band: [[min, lo, hi]...], limits: [{ v, label }],
+ *           marker: { at: min, label } | null, span: minutes shown (at least the watch's length) }
+ * Returns the names of what was drawn (for the legend and the tests).
+ */
+export function experimentChart(container, opts) {
+	const W = 640, H = 220, L = 44, R = 28, T = 18, B = 24;
+	const span = Math.max(1, fin(opts.span) ? opts.span : 30);
+	const svg = s("svg", { class: "trend-svg bx-svg", viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": opts.label ?? "BIOS experiment watch", preserveAspectRatio: "xMidYMid meet" });
+	const x = (m) => L + (Math.min(Math.max(m, 0), span) / span) * (W - L - R);
+	const vals = [...(opts.ctrl ?? []), ...(opts.slot ?? []), ...(opts.before ?? [])].map((p) => p?.[1]).filter(fin);
+	for (const b of opts.band ?? []) { if (fin(b?.[1])) vals.push(b[1]); if (fin(b?.[2])) vals.push(b[2]); }
+	for (const l of opts.limits ?? []) if (fin(l?.v)) vals.push(l.v);
+	let lo = vals.length ? Math.min(...vals) : 40, hi = vals.length ? Math.max(...vals) : 70;
+	if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
+	const padv = (hi - lo) * 0.08; lo -= padv; hi += padv;
+	const y = (v) => H - B - ((v - lo) / (hi - lo)) * (H - T - B);
+	svg.append(s("rect", { class: "ch-frame", x: L, y: T, width: W - L - R, height: H - T - B }));
+	for (const tv of niceTicks(lo, hi, 4)) svg.append(s("line", { class: "ch-grid", x1: L, x2: W - R, y1: y(tv), y2: y(tv) }), s("text", { class: "ch-tick ch-y", x: L - 6, y: y(tv) + 3, "text-anchor": "end", text: `${+tv.toFixed(1)} °C` }));
+	const xt = niceTicks(0, span, 5).filter((m) => m >= 0 && m <= span);
+	for (const m of xt) svg.append(s("text", { class: "ch-tick ch-x", x: x(m), y: H - 8, "text-anchor": m === 0 ? "start" : "middle", text: `${+m.toFixed(1)} min` }));
+	const drawn = [];
+	// The band: the upper edge left to right, then the lower edge back, as one closed path per unbroken run (an entry with a
+	// null edge is a gap: no history at that minute, never bridged). A run of one entry is drawn as a short vertical bar.
+	const runs = [[]];
+	for (const b of opts.band ?? []) {
+		if (Array.isArray(b) && fin(b[0]) && fin(b[1]) && fin(b[2])) runs[runs.length - 1].push(b); else if (runs[runs.length - 1].length) runs.push([]);
+	}
+	const bandD = runs.filter((rn) => rn.length).map((rn) => {
+		const pts = rn.length === 1 ? [[rn[0][0] - 0.2, rn[0][1], rn[0][2]], [rn[0][0] + 0.2, rn[0][1], rn[0][2]]] : rn;
+		const up = pts.map((b) => `${r1(x(b[0]))} ${r1(y(b[2]))}`), down = pts.slice().reverse().map((b) => `${r1(x(b[0]))} ${r1(y(b[1]))}`);
+		return `M${up.join("L")}L${down.join("L")}Z`;
+	}).join("");
+	if (bandD) { svg.append(s("path", { class: "bx-band", d: bandD })); drawn.push("band"); }
+	if ((opts.before ?? []).some((p) => fin(p?.[1]))) { svg.append(s("path", { class: "bx-before", d: pathData(opts.before, x, y) })); drawn.push("before"); }
+	for (const l of opts.limits ?? []) {
+		if (!fin(l?.v)) continue;
+		svg.append(s("g", { class: "bx-limit" }, s("line", { x1: L, x2: W - R, y1: y(l.v), y2: y(l.v) }), s("text", { class: "ch-mk-label", x: W - R - 4, y: y(l.v) - 3, "text-anchor": "end", text: String(l.label ?? "") })));
+		drawn.push(`limit ${l.v}`);
+	}
+	if ((opts.slot ?? []).some((p) => fin(p?.[1]))) { svg.append(s("path", { class: "ch-line dg", "data-series": "slot", d: pathData(opts.slot, x, y) })); drawn.push("slot"); }
+	if ((opts.ctrl ?? []).some((p) => fin(p?.[1]))) { svg.append(s("path", { class: "ch-line dh", "data-series": "ctrl", d: pathData(opts.ctrl, x, y) })); drawn.push("ctrl"); }
+	if (opts.marker && fin(opts.marker.at)) {
+		const px = x(opts.marker.at), end = px > W - 90;
+		svg.append(s("g", { class: "ch-marker mk-bios bx-backout" }, s("title", { text: String(opts.marker.label ?? "") }),
+			s("line", { x1: px, x2: px, y1: T, y2: H - B }), s("text", { class: "ch-mk-label", x: end ? px - 3 : px + 3, y: T + 10, "text-anchor": end ? "end" : "start", text: clipText(opts.marker.label, 24) })));
+		drawn.push("marker");
+	}
+	container.replaceChildren(svg);
+	return drawn;
+}

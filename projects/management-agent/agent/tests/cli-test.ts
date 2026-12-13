@@ -15,7 +15,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { block, formatActivity, formatApprovals, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatReport, formatReports, formatRestores, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+import { block, formatActivity, formatApprovals, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatBios, formatReport, formatReports, formatRestores, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
 // Incident reports Task 6: the console views feed `cli.ts reports [ID]` (the same /api/view routes).
 import { fixtureState, GUEST_MARKERS, REPORT_A, REPORT_B } from "./reports-view-fixture.ts";
 import { REPORT_ID_RE, reportDetailView, reportsListView } from "../src/reports-view.ts";
@@ -157,6 +157,31 @@ check("cli: restores prints the policy, the next test, a line per VM with RPO an
 	&& /^lab-c: no proof yet$/.test(rsL[3]) && /^leftover copy 00000009-0000-4000-8000-000000000009 of lab-a, halted, since 2026-12-12 11:40$/.test(rsL[4])
 	&& controlsIn(rsL.join("\n")) === 0 && !/guard alert|\.png|no restore proof yet/.test(rsL.join("\n")), JSON.stringify(rsL));
 check("cli: restores on the broker's error is one line (review M3 wording)", JSON.stringify(formatRestores({ policy: "owner", next: {}, vms: [], leftovers: [], error: `x${ESCS}` })) === JSON.stringify(["restores: the broker could not give the restore proofs now"]));
+// Roadmap 2.2 (host_bios): `cli.ts bios` prints the console's /api/view/bios (bios-view.ts facts) as checked lines: the active
+// and pending value, the catalogue and back-out rule, a running experiment, today's latest start, then each experiment with
+// its outcome and the broker's verdict verbatim; a hand run says "by hand" and "not recorded". No notes, no control characters.
+{
+	const bJ = { active: "IncreasedCooling", pending: "IncreasedCooling", catalogue: { ThermalConfig: { values: ["OptimalCooling", "IncreasedCooling", "MaxCooling"], backout: { watch_min: 30, ctrl_c: 70, slot_c: 67, consecutive: 2, blind_min: 5 } } },
+		running: { plan: "p-running00001", status: "executing", setting: "ThermalConfig", value: "OptimalCooling", phase: "watch", watch_started: Date.UTC(2026, 11, 14, 10, 0) / 1000, readings_tail: [[Date.UTC(2026, 11, 14, 10, 1) / 1000, 66, 61]] },
+		experiments: [{ plan: "p-borun000001", setting: "ThermalConfig", from: "IncreasedCooling", to: "OptimalCooling", started: "2026-12-13T10:00:00.000Z", ended: "2026-12-13T10:40:00.000Z", outcome: "backed_out", reason: "ctrl",
+			readings: [[1765620000, 69, 60], [1765620030, 71, 61]], cycle_s: [600], watched_s: 30, note: `${FORGED}${ESCS}`,
+			report: { watch: { from: 1, to: 2, ctrl: { peak: 71, mean: 70 }, slot: { peak: 61, mean: 60 }, inlet: 21, fans: {}, rise_ctrl: 4, rise_slot: 2 }, before: { from: 1, to: 2, ctrl: { peak: 62, mean: 61 }, slot: { peak: 50, mean: 49 }, inlet: 21, fans: {} },
+				band7: { from: 1, to: 2, days: 7, ctrl: { peak: 63, mean: 61 }, slot: { peak: 51, mean: 50 }, inlet: 20, fans: {} }, fan_delta: -10, inlet_delta: 0, verdict: "quieter but hotter (ctrl): backed out", sampling: "x" } },
+			{ plan: "hand-2026-12-10-optimal", by: "hand", setting: "ThermalConfig", from: "IncreasedCooling", to: "OptimalCooling", started: "2026-12-10T12:17:00Z", ended: "2026-12-10T12:31:00Z", outcome: "backed_out", reason: "ctrl",
+				readings: [[1765369740, 67, 64], [1765369860, 70, 67]], cycle_s: [], report: null, watched_s: 120, fans_pct: [11, 8, 6], inlet: null, note: "by hand" }],
+		budget_ms: 1_200_000, latest_start_today: "before 20:20" };
+	const bL = formatBios(bJ);
+	check("cli: bios prints the values, the rule, the running watch, the latest start and each experiment with its verdict verbatim",
+		/^bios: ThermalConfig active IncreasedCooling, pending IncreasedCooling; catalogue values OptimalCooling, IncreasedCooling, MaxCooling$/.test(bL[0])
+		&& /^back-out rule: the controller at 70 C or more, or the slot sensor at 67 C or more, on 2 readings in a row, or no usable reading for 5 min, during a 30 min watch$/.test(bL[1])
+		&& /^running: plan p-running00001 \(executing\) ThermalConfig -> OptimalCooling, phase watch \(watching the controller\), watch since 2026-12-14 10:00, 1 reading, last controller 66 C, slot 61 C$/.test(bL[2])
+		&& /^latest start today: before 20:20; host cycle budget 20 min$/.test(bL[3]) && bL[4] === "experiments (newest first):"
+		&& /^  2026-12-13 10:00  plan p-borun000001  ThermalConfig IncreasedCooling -> OptimalCooling: backed out \(ctrl\); verdict: quieter but hotter \(ctrl\): backed out; peaks controller 71 C, slot 61 C; fan change -10 %$/.test(bL[5])
+		&& /^  2026-12-10 12:17  by hand  ThermalConfig IncreasedCooling -> OptimalCooling: backed out \(ctrl\); verdict not recorded; peaks controller 70 C, slot 67 C; fan change not recorded$/.test(bL[6])
+		&& controlsIn(bL.join("\n")) === 0 && !/guard alert|by hand \(two/.test(bL.join("\n")), JSON.stringify(bL));
+	check("cli: bios with no plans at the broker is one line", JSON.stringify(formatBios({ error: `x${ESCS}` })) === JSON.stringify(["bios: the broker could not give the BIOS state now"]));
+	check("cli: bios with an unreadable BIOS and no experiment says so", (() => { const l = formatBios({ ...bJ, active: null, pending: null, read_error: "x", running: null, experiments: [] }); return /^bios: ThermalConfig not readable now/.test(l[0]) && l.includes("running: none") && l.includes("experiments: none yet"); })(), JSON.stringify(formatBios({ ...bJ, active: null, pending: null, running: null, experiments: [] })));
+}
 const rsOff = formatRestores({ ...rsJ, off: true });
 check("cli: restore tests switched off: the next line says so (ruling L)", rsOff[1] === "next: restore tests are switched off (RESTORE_OFF)", JSON.stringify(rsOff.slice(0, 2)));
 const rsNo = formatRestores({ ...rsJ, vms: [{ ...rsJ.vms[0], runs: rsJ.vms[0].runs.map((r: any) => ({ ...r, screenshot: null })) }] });

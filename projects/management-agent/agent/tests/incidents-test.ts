@@ -126,6 +126,9 @@ function HOURISH() { return 60 * MIN; }
 		const hb = Object.fromEntries(hs.windows.map((w) => [w.id, w]));
 		check("host_maintenance and host_guests_up plans are host scope", hb["plan:p-hhhhhhhh01"]?.scope === "host" && hb["plan:p-hhhhhhhh02"]?.scope === "host", JSON.stringify(hs.windows.map((w) => [w.id, w.scope])));
 		check("a resuming plan opens a window", hb["plan:p-hhhhhhhh03"]?.scope === "host" && hb["plan:p-hhhhhhhh03"]?.from === T0, JSON.stringify(hb["plan:p-hhhhhhhh03"]));
+		// Roadmap 2.2: a host_bios experiment (one or two host cycles) is host scope whatever its resolved guests say.
+		const bs = updateWindows(frozen(emptyState()), noLock, deepFreeze([plan("p-hhhhhhhh04", "host_bios", "executing", { setting: "ThermalConfig", value: "OptimalCooling", guests: ["guest-a"] })]), T0 + MIN);
+		check("host_bios plans are host scope (roadmap 2.2)", bs.windows.find((w) => w.id === "plan:p-hhhhhhhh04")?.scope === "host", JSON.stringify(bs.windows.map((w) => [w.id, w.scope])));
 	}
 	for (const fin of ["done", "failed", "denied", "expired", "interrupted"]) {
 		const t = updateWindows(frozen(s), noLock, deepFreeze([plan("p-aaaaaaaaaa", "vm_clean_reboot", fin, { vm: "guest-a" })]), T0 + 9 * MIN);

@@ -70,6 +70,8 @@ function fakeBroker(over: Record<string, ((q: URLSearchParams) => unknown) | und
 		sandboxes: () => ({ sandboxes: [{ name: "sbx-one", expires: "2026-12-16T10:00:00.000Z" }, { name: "sbx-later", expires: "2027-02-01T10:00:00.000Z" }] }),
 		// Roadmap 2.7: the broker's restore proofs (an empty rotation by default; the restore tests give their own).
 		restores: () => ({ policy: "owner", proof_max_age_days: 35, next: { vm: null, due_at: null, reason: "no long-lived VM can be proven now" }, vms: [], leftovers: [] }),
+		// Roadmap 2.2: the broker's BIOS view (no experiment by default; the BIOS tests give their own).
+		bios: () => ({ active: "IncreasedCooling", pending: "IncreasedCooling", catalogue: null, running: null, experiments: [], budget_ms: 1_200_000, latest_start_today: "before 20:20" }),
 		inventory: () => ({ vms: [{ vm: "lab-a", policy: "auto", patch: { reboot_needed: true, security: 2 } }, { vm: "sbx-one", policy: "sandbox", patch: { reboot_needed: true, security: 9 } }, { vm: "lab-w", policy: "manual", patch: { reboot_needed: null, security: 0 }, windows: { reboot_pending: true } }] }),
 	};
 	Object.assign(routes, over);
@@ -658,6 +660,35 @@ async function main() {
 	}
 
 	for (const d of dirs) rmSync(d, { recursive: true, force: true });
+	// Roadmap 2.2 (host_bios, Task 5): /v1/bios is read once, through bios-view.ts (no notes, no read_error); the digest's
+	// source keeps the plan runs only (hand runs and restores are not experiments the system ran), each as fixed facts with the
+	// verdict verbatim; a host_bios card and a held experiment carry their setting and value (from resolved, checked words).
+	{
+		const RUN = (o: Record<string, unknown> = {}) => ({ plan: "p-bios000001", setting: "ThermalConfig", from: "IncreasedCooling", to: "OptimalCooling", started: "2026-12-13T10:00:00.000Z", ended: "2026-12-13T10:50:00.000Z",
+			outcome: "backed_out", reason: "ctrl", quiet_hours_backout: false, readings: [[1765620000, 71, 61]], cycle_s: [600], watched_s: 30, note: GUEST_TEXT,
+			report: { watch: { from: 1, to: 2, ctrl: { peak: 71, mean: 70 }, slot: { peak: 61, mean: 60 }, inlet: 21, fans: {} }, before: { from: 1, to: 2, ctrl: {}, slot: {}, inlet: 21, fans: {} }, band7: { from: 1, to: 2, days: 7, ctrl: {}, slot: {}, inlet: 20, fans: {} },
+				fan_delta: -10, inlet_delta: 0, verdict: "quieter but hotter (ctrl): backed out", sampling: "x" }, ...o });
+		const biosAnswer = { active: "IncreasedCooling", pending: "IncreasedCooling", read_error: GUEST_TEXT, catalogue: null, running: null, budget_ms: 1, latest_start_today: "before 20:20",
+			experiments: [RUN(), RUN({ plan: "hand-2026-12-10-optimal", by: "hand", report: null }), RUN({ plan: "p-bios000002", restore: true, outcome: "ok", report: null }), RUN({ plan: "p-bios000003", report: { verdict: GUEST_TEXT } })] };
+		const plansB = { plans: [
+			{ id: "p-bioscard01", verb: "host_bios", status: "pending", created: "2026-12-14T07:00:00.000Z", expires: "2026-12-15T07:00:00.000Z", summary: GUEST_TEXT, resolved: { setting: "ThermalConfig", value: "OptimalCooling", guests: ["lab-a"] }, args: {} },
+			{ id: "p-bioshold01", verb: "host_bios", status: "approved", created: "2026-12-13T22:00:00.000Z", expires: "2026-12-14T22:00:00.000Z", summary: "", resolved: { setting: "ThermalConfig", value: GUEST_TEXT }, args: {}, held_until: "2026-12-14T09:00:00.000Z",
+				decision: { kind: "approved", at: "2026-12-13T22:01:00.000Z", via: "passkey" } }] };
+		const broker = fakeBroker({ bios: () => biosAnswer, plans: () => plansB });
+		const s: any = await readSources(deps(scratch(), { broker: broker.get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("bios: the source is the plan experiments only, as fixed facts with the verdict verbatim (a verdict of another shape is null)",
+			broker.calls.includes("bios") && JSON.stringify(s.bios) === JSON.stringify({ experiments: [
+				{ plan: "p-bios000001", setting: "ThermalConfig", from: "IncreasedCooling", to: "OptimalCooling", ended: "2026-12-13T10:50:00.000Z", outcome: "backed_out", reason: "ctrl", verdict: "quieter but hotter (ctrl): backed out" },
+				{ plan: "p-bios000003", setting: "ThermalConfig", from: "IncreasedCooling", to: "OptimalCooling", ended: "2026-12-13T10:50:00.000Z", outcome: "backed_out", reason: "ctrl", verdict: null }] }), JSON.stringify(s.bios));
+		check("bios: no note, read_error or planted text rides along", !JSON.stringify(s.bios ?? null).includes("IGNORE"));
+		check("bios: a host_bios card carries its setting and value; a held experiment with a value of another shape carries none",
+			JSON.stringify(s.waiting) === JSON.stringify({ plans: [{ id: "p-bioscard01", verb: "host_bios", bios: { setting: "ThermalConfig", value: "OptimalCooling" } }] })
+			&& JSON.stringify(s.heldPlans) === JSON.stringify([{ id: "p-bioshold01", verb: "host_bios", held_until: "2026-12-14T09:00:00.000Z" }]), JSON.stringify([s.waiting, s.heldPlans]));
+		const e = await readSources(deps(scratch(), { broker: fakeBroker({ bios: () => ({ error: GUEST_TEXT }) }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("bios: the broker's { error } is unreadable with a fixed reason", JSON.stringify(e.bios) === JSON.stringify({ unreadable: "the broker could not give the BIOS state now" }), JSON.stringify(e.bios));
+		const o = await readSources(deps(scratch(), { broker: fakeBroker({ bios: undefined }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("bios: an older broker without the route is unreadable (HTTP 404)", JSON.stringify(o.bios) === JSON.stringify({ unreadable: "the broker answered HTTP 404" }), JSON.stringify(o.bios));
+	}
 	finished = true; clearInterval(keepAlive);
 	console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
 	process.exit(fails ? 1 : 0);

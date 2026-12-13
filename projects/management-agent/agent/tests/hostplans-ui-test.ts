@@ -71,12 +71,12 @@ const plan = (id: string, verb: string, status: string, age: number, extra: any 
 	check("the job route clamps lines to 1..40 (default 15)", got.join(" ") === "200:15 200:40 200:1 200:1 200:15 200:40", got.join(" "));
 	// Task 7 (task 9 review M2): only host plans' lines; another verb, or a reply naming no verb, is 404 and its output is not passed on.
 	const other: string[] = [];
-	for (const body of [{ verb: "vm_exec", output: "guest text" }, { output: "no verb" }, { verb: "host_firmware", output: "fw" }, { verb: "host_guests_up", output: "gu" }]) {
+	for (const body of [{ verb: "vm_exec", output: "guest text" }, { output: "no verb" }, { verb: "host_firmware", output: "fw" }, { verb: "host_guests_up", output: "gu" }, { verb: "host_bios", output: "hb" }]) {
 		replies = { [`plans/${ID}/job?lines=15`]: { status: 200, body } };
 		const r = await send("GET", `/api/plans/${ID}/job`);
 		other.push(`${r.status}:${r.json?.output ?? "-"}`);
 	}
-	check("task 7: the job route answers 404 unless the broker names a host verb", other.join(" ") === "404:- 404:- 200:fw 200:gu", other.join(" "));
+	check("task 7: the job route answers 404 unless the broker names a host verb (host_bios included, roadmap 2.2)", other.join(" ") === "404:- 404:- 200:fw 200:gu 200:hb", other.join(" "));
 }
 
 // 3. `running` lists executing and resuming host plans beyond the 10 recent, whatever their age; `recent` keeps its 10.
@@ -84,12 +84,13 @@ const plan = (id: string, verb: string, status: string, age: number, extra: any 
 	const decided = Array.from({ length: 12 }, (_, i) => plan(`p-dec${String(i).padStart(7, "0")}`, "snapshot_create", "done", i + 1));
 	const all = [...decided, plan("p-hm9old0001", "host_maintenance", "executing", 6000), plan("p-hm9old0002", "host_guests_up", "resuming", 5000),
 		plan("p-hm9old0003", "host_firmware", "executing", 4000), plan("p-hm9old0004", "patch_vm", "executing", 100), plan("p-hm9old0005", "host_maintenance", "done", 3000),
+		plan("p-hm9old0006", "host_bios", "resuming", 2000),
 		plan("p-hm9pend001", "vm_clean_reboot", "pending", 0, { expires: new Date(Date.now() + 600_000).toISOString() })];
 	replies = { plans: { status: 200, body: all } };
 	const r = await send("GET", "/api/approvals");
 	const ids = (r.json?.running ?? []).map((x: any) => x.id).sort();
 	check("running lists executing and resuming host plans beyond the 10 recent",
-		r.status === 200 && JSON.stringify(ids) === JSON.stringify(["p-hm9old0001", "p-hm9old0002", "p-hm9old0003"]), JSON.stringify(ids));
+		r.status === 200 && JSON.stringify(ids) === JSON.stringify(["p-hm9old0001", "p-hm9old0002", "p-hm9old0003", "p-hm9old0006"]), JSON.stringify(ids));
 	check("running leaves out other verbs and finished host plans; pending is unchanged",
 		!ids.includes("p-hm9old0004") && !ids.includes("p-hm9old0005") && (r.json?.pending ?? []).length === 1 && r.json.pending[0].id === "p-hm9pend001");
 	check("recent keeps its 10 and holds no running plan", r.json.recent.length === 10 && r.json.recent.every((x: any) => !ids.includes(x.id)), String(r.json.recent.length));
@@ -103,6 +104,17 @@ const plan = (id: string, verb: string, status: string, age: number, extra: any 
 		names.length > 5 && !names.some((n) => /stop/i.test(n)) && !/\/stop\b/.test(src) && !/plans\/\$\{[^}]*\}\/stop/.test(src), names.join(","));
 	const tools = readFileSync(fileURLToPath(new URL("../src/skills.ts", import.meta.url)), "utf8");
 	check("the model's tools (skills.ts) have no /stop path to the broker either", !/\/stop\b/.test(tools));
+}
+
+// 5. Roadmap 2.2: the console's Stop button is offered for a running host_bios experiment as for host_maintenance (never for
+// host_firmware or host_guests_up), with words that say what a Stop does to an experiment (watch: back out now; back-out:
+// refused), and cli.ts names host_bios as stoppable.
+{
+	const ap = readFileSync(fileURLToPath(new URL("../web/approvals.js", import.meta.url)), "utf8");
+	check("approvals.js offers Stop for host_maintenance and host_bios only", /STOP_VERBS = new Set\(\["host_maintenance", "host_bios"\]\)/.test(ap) && /STOP_VERBS\.has\(p\.verb\)/.test(ap));
+	check("approvals.js says what a Stop does to a BIOS experiment (back out now in the watch; refused in the back-out)", /host_bios/.test(ap) && /backs out now/.test(ap) && /refused/.test(ap));
+	const cli = readFileSync(fileURLToPath(new URL("../cli.ts", import.meta.url)), "utf8");
+	check("cli.ts stop is documented for host_bios too", /stop[^\n]*host_bios|host_bios[^\n]*stop/.test(cli));
 }
 
 console.log(fails ? `${fails} check(s) FAILED` : "all checks passed");

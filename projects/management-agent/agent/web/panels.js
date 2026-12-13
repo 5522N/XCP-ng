@@ -6,6 +6,7 @@ import { $, $$, h, api, view, fmtDate, fmtMonth, kv, bar, md, hooks, media } fro
 import { sparkline, chart, seriesClass } from "./metrics.js";
 import { renderApprovals } from "./approvals.js";
 import { timelineSvg } from "./timeline.js";
+import { biosBlock } from "./bios.js";
 
 export const panelCache = {};
 
@@ -39,7 +40,8 @@ export async function renderHostMini() {
 
 export async function renderHost() {
 	// The hardware monitor is optional (an older broker has no /v1/hardware): its section is left out when the read fails.
-	const [host, srs, health, patch, hw, fw] = await Promise.all([view("host"), view("srs"), panelCache.health ? Promise.resolve(panelCache.health) : view("health"), view("patch-status"), view("hardware").catch(() => null), view("firmware").catch(() => null)]);
+	// Roadmap 2.2: the BIOS cooling section is optional too (an older agent has no "bios" view): it says so when the read fails.
+	const [host, srs, health, patch, hw, fw, bios] = await Promise.all([view("host"), view("srs"), panelCache.health ? Promise.resolve(panelCache.health) : view("health"), view("patch-status"), view("hardware").catch(() => null), view("firmware").catch(() => null), view("bios").catch(() => null)]);
 	const sr = srs.find((s) => s.name === "Local storage") ?? srs[0];
 	const stat = (label, value, delta, accent) => h("div", { class: `stat${accent ? " accent-rule" : ""}` }, h("div", { class: "label muted", text: label }), h("div", { class: "value num", text: value }), h("div", { class: "delta", text: delta }));
 	const checks = health.checks;
@@ -52,6 +54,7 @@ export async function renderHost() {
 			stat("next patch day", fmtDate(patch.next_run_day).slice(0, 10), patch.overdue ? "overdue" : `last done ${patch.last_month_done ? fmtMonth(patch.last_month_done) : "never"}`)),
 		hw && typeof hw === "object" && !hw.error ? renderHardware(hw) : null,
 		fw && typeof fw === "object" && !fw.error ? renderFirmware(fw) : null,
+		biosBlock(bios),
 		renderArcGaps(),
 		h("div", { class: "section-label", text: "health checks" }),
 		h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "result" }), h("th", { text: "check" }), h("th", { text: "detail" }))),

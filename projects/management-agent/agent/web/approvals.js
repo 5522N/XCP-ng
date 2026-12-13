@@ -28,7 +28,19 @@ const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_
 	// Phase 10 stage 3: a delegated window (changes on the named VMs without asking, for the named conversation).
 	vm_delegate: "OPEN A WINDOW (changes without asking)",
 	// Host maintenance (roadmap 2.1): every guest goes down, so the label says so.
-	host_maintenance: "HOST MAINTENANCE (all guests go down)", host_guests_up: "start guests after maintenance" };
+	host_maintenance: "HOST MAINTENANCE (all guests go down)", host_guests_up: "start guests after maintenance",
+	// Roadmap 2.2: a BIOS cooling experiment (the host reboots once, twice if it backs out; every guest goes down).
+	host_bios: "BIOS EXPERIMENT (host reboots, all guests go down)" };
+/** Roadmap 2.2: the running host plans the owner can Stop (the broker refuses any other verb). What a Stop does differs, so
+ *  each verb has its own confirm text and hint (a BIOS experiment backs out when stopped in its watch, and refuses a Stop
+ *  during its back-out: half a back-out is worse than a finished one). */
+const STOP_VERBS = new Set(["host_maintenance", "host_bios"]);
+const STOP_WORDS = {
+	host_maintenance: { confirm: "Stop this maintenance cycle at the next safe point?", hint: "stops at the next safe point; once the host has gone down for a reboot it finishes the cycle", done: "The job ends at the next safe point." },
+	host_bios: { confirm: "Stop this BIOS experiment? In the watch it backs out now (the old value is set back and the host reboots again); in a host cycle it stops at the next safe point; during the back-out it is refused.",
+		hint: "in the watch a Stop backs out now (the old value back, a second host reboot); in a host cycle it stops at the next safe point; during the back-out it is refused",
+		done: "The job lines show what the experiment does with it (a back-out, a stop at the next safe point, or a refusal during the back-out)." },
+};
 
 /** W0.3: how long a card refused for a changed digest stays as it is (buttons disabled, the refusal readable) before it
  *  is redrawn from the broker's list with the plan as it is now. */
@@ -102,19 +114,20 @@ function planCard(p) {
 /** How many job lines a running card shows, and how often they are refreshed (the job's own log, read through the agent). */
 const JOB_LINES = 15, JOB_REFRESH_MS = 5000;
 
-/** The card of a running host plan: label, summary, status, the last job lines and, for host_maintenance only, Stop.
+/** The card of a running host plan: label, summary, status, the last job lines and, for host_maintenance and host_bios, Stop.
  *  Job lines may quote guest or iLO text: they are set with textContent only, never as markup. */
 function runningCard(p) {
 	const pre = h("pre", { class: "job-lines", text: "reading the job log…" });
 	// Not class "outcome": the approval cards' own outcome lines are found by that class (and by the tests), and this one is Stop's.
 	const out = h("div", { class: "stop-outcome", role: "status" });
-	const stopBtn = p.verb === "host_maintenance" ? h("button", { class: "btn stop", onclick: async (ev) => {
+	const words = STOP_WORDS[p.verb];
+	const stopBtn = STOP_VERBS.has(p.verb) ? h("button", { class: "btn stop", onclick: async (ev) => {
 		// A plain confirm: Stop is not destructive, but a mis-click would end a cycle the owner has planned.
-		if (!window.confirm("Stop this maintenance cycle at the next safe point?")) return;
+		if (!window.confirm(words.confirm)) return;
 		ev.target.disabled = true;
 		try {
 			const r = await api(`/api/plans/${p.id}/stop`, { method: "POST", body: "{}" });
-			out.className = "stop-outcome"; out.textContent = `Stop requested (${r.status ?? "ok"}). The job ends at the next safe point.`;
+			out.className = "stop-outcome"; out.textContent = `Stop requested (${r.status ?? "ok"}). ${words.done}`;
 		} catch (e) { out.className = "stop-outcome error"; out.textContent = `Stop not done: ${e.message}`; ev.target.disabled = false; }
 	} }, "stop") : null;
 	const card = h("article", { class: "plan running", "data-plan": p.id },
@@ -122,7 +135,7 @@ function runningCard(p) {
 		h("div", { class: "summary", text: p.summary }),
 		h("div", { class: "row" }, h("span", { class: "tag muted status", text: p.status }), h("span", { class: "hint mono", text: `${p.id} · since ${fmtDate(p.created)}` })),
 		pre,
-		...(stopBtn ? [h("div", { class: "row" }, stopBtn, h("span", { class: "hint" }, "stops at the next safe point; once the host has gone down for a reboot it finishes the cycle"))] : []),
+		...(stopBtn ? [h("div", { class: "row" }, stopBtn, h("span", { class: "hint" }, words.hint))] : []),
 		out);
 	// `load(first)`: the very first read runs before the card is on the page (renderApprovals attaches it after one more
 	// await), so only later reads are skipped for a detached card; a hidden tab does not poll (as the list's own refresh).

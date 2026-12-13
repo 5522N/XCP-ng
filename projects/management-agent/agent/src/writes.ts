@@ -23,6 +23,7 @@ import { brokerGet, brokerPost, openWindowFor, type BrokerConfig } from "./skill
 import { scrubShapes } from "./scrub.ts";
 import { SITE } from "./site.ts";
 import { restoresFacts } from "./restores-view.ts";
+import { biosFacts, biosProposalRefusal } from "./bios-view.ts";
 
 /** The console's wake-up call to a waiting tool. The value is informational only (see step 3 above). */
 export const Approval = defineSignal({ name: "vmh000.approval", version: 1, schema: obj({ outcome: oneOf(["approved", "denied"]) }) });
@@ -185,12 +186,13 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 		} as any);
 
 	/** A change tool with a check that runs once, before anything is proposed (no checkpoint yet): `pre` returns a refusal text,
-	 *  or null to go on. The triage conversation's refusal in change() still comes first. Errors in the check refuse too. */
-	const guarded = (t: any, pre: (args: any, api: any) => Promise<string | null>) => ({ ...t,
+	 *  or null to go on. The triage conversation's refusal in change() still comes first. Errors in the check refuse too, naming
+	 *  `what` could not be read (default the restore proofs, restore_cleanup's source). */
+	const guarded = (t: any, pre: (args: any, api: any) => Promise<string | null>, what = "the restore proofs") => ({ ...t,
 		execute: async (args: any, api: any, context: any) => {
 			if (!api.checkpoint && (await opts.ownerOf(api.conversationId)) !== "triage") {
 				let why: string | null;
-				try { why = await pre(args, api); } catch (e: any) { why = `Refused: the restore proofs could not be read (${String(e?.message ?? e).slice(0, 120)}). Nothing was changed.`; }
+				try { why = await pre(args, api); } catch (e: any) { why = `Refused: ${what} could not be read (${String(e?.message ?? e).slice(0, 120)}). Nothing was changed.`; }
 				if (why) return text(why, true);
 			}
 			return t.execute(args, api, context);
@@ -299,6 +301,14 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 				if (!l.recorded) return "Refused: no restore run recorded this copy, so restore_cleanup cannot remove it; the owner removes it by hand after a look. Nothing was changed.";
 				return null;
 			}),
+		// Roadmap 2.2 (host_bios): ONE BIOS cooling experiment on the owner's Touch ID (an owner verb: the broker refuses any other
+		// approval). The model names a setting and a value; before anything is proposed they are checked against the catalogue the
+		// broker serves (GET /v1/bios), and a value equal to the active one is refused with the reason (controller's ruling; the
+		// broker's gate refuses it as well, and checks everything again inside the lock). There is NO stop tool: Stop is the owner's.
+		guarded(change("host_bios", "Run ONE BIOS cooling experiment with ONE owner approval: set a BIOS setting from the reviewed catalogue (bios_status lists the setting, ThermalConfig, its values and the back-out rule) to a new value; the host reboots cleanly so the value takes effect (every running guest goes down and comes back, about 20-25 minutes), then the RAID controller's temperature is watched for 30 minutes. If the controller or its slot sensor reaches the catalogue's limit on two readings in a row, or nothing can be read for 5 minutes, the broker sets the old value back and reboots the host a second time by itself, at any hour (quiet hours included). Only when the owner asked for this experiment, never with the active value. Waits for the owner's Touch ID; the broker holds an approval until a start whose worst case can end before 21:30. The owner can stop it in the console.",
+			obj({ setting: str({ description: "the BIOS setting exactly as bios_status lists it in the catalogue, e.g. ThermalConfig", minLength: 1, maxLength: 40 }),
+				value: str({ description: "one of that setting's catalogue values exactly as bios_status lists them, not the active one", minLength: 1, maxLength: 40 }) })),
+			async (args, api) => biosProposalRefusal(biosFacts(await brokerGet(cfg, "bios", api.signal)), args?.setting, args?.value), "the BIOS state"),
 		change("sandbox_destroy", "Destroy one of THIS conversation's owner's sandboxes (the main conversation, ops, may destroy any owner's): delete it with its disks and snapshots. Other owners' sandboxes are refused.", obj({ name: vmName }), (a) => a, "owner", true),
 	];
 	return defineExtension({ name: "vmh000-write", tools });

@@ -73,10 +73,12 @@ export type DigestSources = {
 	autopilot: Src<Listed<{ at: string; runbook: string; vm?: string }>>;
 	/** Guard containments (broker records). */
 	guard: Src<Listed<{ at: string; vm: string }>>;
-	/** Plans awaiting the owner's Touch ID. `vm` (roadmap 2.7): the VM a restore_test card would prove, named in its line. */
-	waiting: Src<{ plans: { id: string; verb: string; vm?: string }[] }>;
-	/** Plans held for quiet hours (`held_until`, ISO). */
-	heldPlans: Src<{ id: string; verb: string; held_until: string }[]>;
+	/** Plans awaiting the owner's Touch ID. `vm` (roadmap 2.7): the VM a restore_test card would prove, named in its line.
+	 *  `bios` (roadmap 2.2): a host_bios card's setting and value (checked words), named in its line. */
+	waiting: Src<{ plans: { id: string; verb: string; vm?: string; bios?: BiosTarget }[] }>;
+	/** Plans held for quiet hours (`held_until`, ISO). A held host_bios experiment (`bios`: its setting and value when they are
+	 *  checked words) is listed in coming up instead (roadmap 2.2: it may be held by its latest-start rule, not quiet hours). */
+	heldPlans: Src<{ id: string; verb: string; held_until: string; bios?: BiosTarget }[]>;
 	/** Open ledger entries not acknowledged (one per recurring alert, with its duty). */
 	ledgerOpen: Src<{ duty: string }[]>;
 	/** Duty ids whose status is not ok now. */
@@ -109,7 +111,15 @@ export type DigestSources = {
 	 *  wiring, the pure tests) says nothing anywhere; unreadable gives ONE line, in coming up. Read by coming up (the next test),
 	 *  unusual (an RTO over twice its median), runway (the whole-host estimate) and handled (proofs passed by policy). */
 	restores?: Src<RestoresFacts>;
+	/** Roadmap 2.2 (host_bios): the experiments the system ran (plan runs only; hand runs and restores left out), from GET
+	 *  /v1/bios through bios-view.ts (digest-wire.ts). Absent (older wiring, pure tests) says nothing; unreadable gives ONE line,
+	 *  in handled. Read by handled (an experiment's result with its verdict). */
+	bios?: Src<{ experiments: BiosDigestRun[] }>;
 };
+/** Roadmap 2.2: a host_bios plan's setting and value (bios-view.ts word shape). */
+export type BiosTarget = { setting: string; value: string };
+/** Roadmap 2.2: one finished experiment as the digest keeps it (fixed facts; the verdict is the broker's, verbatim, or null). */
+export type BiosDigestRun = { plan: string; setting: string; from: string | null; to: string; ended: string | null; outcome: "ok" | "backed_out" | "failed"; reason: string | null; verdict: string | null };
 
 /** A section. A line is plain text, or (once digest-wire.ts ran digest-extra.ts markLines on a stored digest) `{ text, mark }`. */
 export type Section = { lines: string[]; note?: string } | { lines: Line[]; note?: string };
@@ -234,10 +244,12 @@ function waitingOf(src: DigestSources): { section: Section; approvals: number | 
 	if (pb) { lines.push(unreadableLine("plans waiting for approval", pb)); anyBad = true; }
 	else { const ps = (src.waiting as { plans: { id: string; verb: string; vm?: string }[] }).plans.filter(isObj); approvals = ps.length;
 		// A restore card names the VM it would prove (roadmap 2.7); the line keeps its ending (startHere matches it).
-		for (const p of ps) lines.push(`Plan ${clean(p.id, 40)} (${clean(p.verb, 40)}${str(p.vm) && p.vm ? `, ${clean(p.vm, 64)}` : ""}) waits for your Touch ID`); }
+		// Roadmap 2.2: a host_bios card names the setting and the value it would try.
+		for (const p of ps) lines.push(`Plan ${clean(p.id, 40)} (${clean(p.verb, 40)}${str(p.vm) && p.vm ? `, ${clean(p.vm, 64)}` : ""}${biosTargetText(p.bios) ? `, ${biosTargetText(p.bios)}` : ""}) waits for your Touch ID`); }
 	const hb = problem(src.heldPlans, "array");
 	if (hb) { lines.push(unreadableLine("plans held for quiet hours", hb)); anyBad = true; }
-	else { const hs = (src.heldPlans as { id: string; verb: string; held_until: string }[]).filter(isObj); held = hs.length;
+	// A held host_bios experiment is listed in coming up (comingUpOf), not here.
+	else { const hs = (src.heldPlans as { id: string; verb: string; held_until: string }[]).filter(isObj).filter((p) => p.verb !== "host_bios"); held = hs.length;
 		for (const p of hs) lines.push(`Plan ${clean(p.id, 40)} (${clean(p.verb, 40)}) is held for quiet hours until ${when(ms(p.held_until))}`); }
 	const lb = problem(src.ledgerOpen, "array");
 	if (lb) { lines.push(unreadableLine("open alerts", lb)); anyBad = true; }
@@ -385,8 +397,20 @@ function comingUpOf(src: DigestSources, to: number): { section: Section; due: nu
 		}
 	});
 	lines.push(...restoreComingUp(src.restores, to));
+	// Roadmap 2.2 (controller's ruling): a held BIOS experiment is coming up, with the time the broker starts it (every gate is
+	// checked again then). Counted as due: it starts by itself without asking again.
+	if (Array.isArray(src.heldPlans)) for (const p of (src.heldPlans as { id: string; verb: string; held_until: string; bios?: BiosTarget }[]).filter((x) => isObj(x) && x.verb === "host_bios")) {
+		lines.push(`BIOS experiment ${biosTargetText(p.bios) || "(setting not given)"} (plan ${clean(p.id, 40)}) is held; the broker starts it ${when(ms(p.held_until))} after checking every gate again.`);
+		due++;
+	}
 	if (!lines.length) lines.push(`Nothing due in the next ${COMING_DAYS} days.`);
 	return { section: { lines: capLines(lines, "items") }, due };
+}
+
+/** Roadmap 2.2: "ThermalConfig -> OptimalCooling" for a host_bios target whose words are of the catalogue's shape, else "". */
+function biosTargetText(b: unknown): string {
+	const w = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
+	return isObj(b) && str(b.setting) && str(b.value) && w.test(b.setting) && w.test(b.value) ? `${b.setting} -> ${b.value}` : "";
 }
 
 /**

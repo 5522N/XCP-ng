@@ -531,3 +531,42 @@ function MOCK_DIGEST_CAPACITY(from, to) {
 			{ name: "ISO <b>library</b>", uuid: "00000022-0000-4000-8000-000000000022", size_gib: 200, used_gib: 41, used_pct: 20.5, allocated_gib: null, forecast: { growth_per_day: null, days_to_full: null, note: "not enough history" } }],
 		watts: { meter: null, why: "no meter: iLO reports 0 W" } };
 }
+
+// ---- Roadmap 2.2 (host_bios): the agent's /api/view/bios (ui.ts consoleBios: bios-view.ts facts) --------------------------
+// Placeholder plan ids only. Three experiments by plan and the two hand runs of the seed: a backed-out OptimalCooling run
+// yesterday (controller 62 -> 71 C in 7 minutes, so the rule tripped on two readings at or over 70), a kept OptimalCooling run
+// three days ago (a full 30-minute watch, quieter, within limits), a failed MaxCooling run with no report, the hand
+// restore and the hand trial (fans read by hand, nothing else recorded). `running` is a watch 12 minutes in.
+const SAMPLING = "Watch figures come from the job's own readings every 30 s; the before and 7-day figures come from the stored series, sampled more sparsely (the controller about every 5 min), so their peaks are not like for like.";
+const S = (hoursAgo) => Math.round((NOW - hoursAgo * 3600_000) / 1000);
+function biosRun(plan, hoursAgo, n, ctrl, slot, o = {}) {
+	const started = S(hoursAgo), first = started + 20 * 60; // the host cycle takes about 20 minutes
+	const readings = Array.from({ length: n }, (_, i) => [first + i * 30, ctrl(i), slot(i)]);
+	const wFrom = first * 1000, wTo = (first + (n - 1) * 30) * 1000, len = Math.max(wTo - wFrom, 10 * 60_000);
+	const peak = (k) => Math.max(...readings.map((r) => r[k])), mean = (k) => Math.round((readings.reduce((a, r) => a + r[k], 0) / n) * 100) / 100;
+	const fans = (v) => Object.fromEntries([1, 2, 3, 4, 5, 6].map((f) => [`hw.fan.${f}`, v + f]));
+	return { plan, by: "plan", setting: "ThermalConfig", from: "IncreasedCooling", to: "OptimalCooling", started: new Date(started * 1000).toISOString(), ended: new Date((first + n * 30 + 1200) * 1000).toISOString(),
+		outcome: "ok", reason: null, quiet_hours_backout: false, restore: false, readings, watched_s: (n - 1) * 30, cycle_s: [1180], fans_pct: null, inlet: null,
+		report: { watch: { from: wFrom, to: wTo, ctrl: { peak: peak(1), mean: mean(1) }, slot: { peak: peak(2), mean: mean(2) }, inlet: 22.4, fans: fans(o.fanWatch ?? 24), rise_ctrl: 1.2, rise_slot: 1 },
+			before: { from: started * 1000 - len, to: started * 1000, ctrl: { peak: 61, mean: 59.6 }, slot: { peak: 52, mean: 50.8 }, inlet: 22.1, fans: fans(o.fanBefore ?? 34) },
+			band7: { from: wFrom - 7 * 86_400_000, to: wFrom - 86_400_000 + len, days: 7, ctrl: { peak: 62, mean: 59.1 }, slot: { peak: 53, mean: 50.2 }, inlet: 21.8, fans: fans(o.fanBefore ?? 34) },
+			fan_delta: (o.fanWatch ?? 24) - (o.fanBefore ?? 34), inlet_delta: 0.3, verdict: o.verdict ?? "quieter and within limits", sampling: SAMPLING },
+		...o.run };
+}
+export function mockBios(variant = "ok") {
+	const backed = biosRun("p-mockbios0001", 26, 15, (i) => 62 + Math.round(i * 0.65), (i) => 55 + Math.round(i * 0.75), { verdict: "quieter but hotter (ctrl): backed out", fanWatch: 22, run: { outcome: "backed_out", reason: "ctrl" } });
+	const kept = biosRun("p-mockbios0002", 74, 61, (i) => 60 + (i % 5 === 0 ? 2 : 1) + Math.round(Math.sin(i / 6) * 1.5), (i) => 52 + Math.round(Math.cos(i / 7)), { fanWatch: 26, fanBefore: 34 });
+	const failed = { ...biosRun("p-mockbios0003", 120, 1, () => 60, () => 52), to: "MaxCooling", outcome: "failed", reason: null, readings: [], watched_s: null, report: null };
+	const hand = [
+		{ plan: "hand-2026-12-10-increased", by: "hand", setting: "ThermalConfig", from: "OptimalCooling", to: "IncreasedCooling", started: "2026-12-10T12:31:00.000Z", ended: "2026-12-10T12:45:00.000Z", outcome: "ok", reason: null,
+			quiet_hours_backout: false, restore: true, readings: [], watched_s: null, cycle_s: [], fans_pct: null, inlet: null, report: null },
+		{ plan: "hand-2026-12-10-optimal", by: "hand", setting: "ThermalConfig", from: "IncreasedCooling", to: "OptimalCooling", started: "2026-12-10T12:17:00.000Z", ended: "2026-12-10T12:31:00.000Z", outcome: "backed_out", reason: "ctrl",
+			quiet_hours_backout: false, restore: false, readings: [[Date.UTC(2026, 11, 10, 12, 29) / 1000, 67, 64], [Date.UTC(2026, 11, 10, 12, 31) / 1000, 70, 67]], watched_s: 120, cycle_s: [], fans_pct: [11, 8, 6], inlet: null, report: null }];
+	const ws = S(0.2);
+	const running = variant === "idle" ? null : variant === "cycle"
+		? { plan: "p-mockbiosrun1", status: "executing", setting: "ThermalConfig", value: "OptimalCooling", phase: "experiment", watch_started: null, readings_tail: [] }
+		: { plan: "p-mockbiosrun1", status: "executing", setting: "ThermalConfig", value: "OptimalCooling", phase: "watch", watch_started: ws, readings_tail: Array.from({ length: 20 }, (_, i) => [ws + 120 + i * 30, 60 + Math.round(i / 5), 52 + Math.round(i / 7)]) };
+	return { error: false, active: "IncreasedCooling", pending: "IncreasedCooling", readable: true,
+		catalogue: { ThermalConfig: { values: ["OptimalCooling", "IncreasedCooling", "MaxCooling"], backout: { watch_min: 30, ctrl_c: 70, slot_c: 67, consecutive: 2, blind_min: 5 } } },
+		running, experiments: [backed, kept, failed, ...hand], budget_ms: 1_200_000, latest_start_today: "before 20:20" };
+}

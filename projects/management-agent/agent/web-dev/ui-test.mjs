@@ -351,7 +351,9 @@ await ev(`(window.__mock.hwVariant.v = "ok", true)`);
 
 // Wave 1.1: history in the hardware section (the "metrics" view): sparklines per sensor and fan, the trends chart.
 const metricsCalls = async () => (await ev(`window.__mock.metricsLog.slice()`));
-const lastQuery = async () => { const l = (await metricsCalls()).filter((q) => /series=/.test(q)); return new URLSearchParams(l[l.length - 1] ?? ""); };
+// (Roadmap 2.2: the BIOS cards ask for hw.ctrl ALONE for their before-window and 7-day band: those are not trends queries.)
+const trendQ = (q) => /series=/.test(q) && !/series=hw\.ctrl&/.test(q);
+const lastQuery = async () => { const l = (await metricsCalls()).filter(trendQ); return new URLSearchParams(l[l.length - 1] ?? ""); };
 await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); await wait(400);
 await ev(`window.__mock.metricsLog.length = 0, true`);
 await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(1500);
@@ -384,9 +386,9 @@ await ev(`(() => { const s = document.querySelector("#hw-trends .trend-pick"); s
 check("metrics: three units in one chart: two drawn (% and MiB), the third named in the note under the chart", (await ev(`document.querySelectorAll("#hw-trends path.ch-line").length`)) === 2 && /not drawn.*wide-01 · Net in/.test(await ev(`document.querySelector("#hw-trends .trend-note").textContent`)));
 // No client cache: the same view asked twice reaches the API twice (the server-side bypass is covered in tools-test).
 {
-	const n0 = (await metricsCalls()).filter((q) => /series=/.test(q)).length;
+	const n0 = (await metricsCalls()).filter(trendQ).length;
 	await ev(`(() => { const b = document.querySelector('#hw-trends [data-range="6h"]'); b.click(); b.click(); return true; })()`); await wait(700);
-	check("metrics: the same metrics view requested twice reaches the API twice (never cached)", (await metricsCalls()).filter((q) => /series=/.test(q)).length - n0 === 2);
+	check("metrics: the same metrics view requested twice reaches the API twice (never cached)", (await metricsCalls()).filter(trendQ).length - n0 === 2);
 }
 // Save a picture of the section for the task report when UI_SHOT_DIR is set (the VM view is the second shot, hardware the first).
 const shot = async (name, sel) => { const dir = process.env.UI_SHOT_DIR; if (!dir) return; await ev(`(document.querySelector("${sel}").scrollIntoView({ block: "start" }), true)`); await wait(200); const b = await ev(`(() => { const r = document.querySelector("${sel}").getBoundingClientRect(); return { x: r.x, y: Math.max(0, r.y), w: r.width, h: Math.min(r.height, innerHeight - Math.max(0, r.y)) }; })()`); const { writeFileSync, mkdirSync } = await import("node:fs"); mkdirSync(dir, { recursive: true }); const r = await send("Page.captureScreenshot", { format: "png", clip: { x: b.x, y: b.y, width: b.w, height: b.h, scale: 1 } }); writeFileSync(join(dir, name), Buffer.from(r.result.data, "base64")); };
@@ -517,6 +519,55 @@ await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); 
 check("L: restore tests switched off: the next-test row says so, no VM or date; the proof cards still show",
 	(await ev(`document.querySelector("#rp-next")?.textContent ?? ""`)) === "restore tests switched off (RESTORE_OFF)" && (await ev(`document.querySelectorAll("#restores .rp-card").length`)) === 3);
 await ev(`(window.__mock.restoresVariant.v = "ok", true)`);
+
+// ---- Roadmap 2.2 (host_bios, Task 5): the host tab's | BIOS COOLING section (web/bios.js) from the fixture (fixtures.js
+// mockBios): the BIOS line, a running watch with its phase strip and countdown, and the experiment cards: the watch readings
+// over the before-window and the 7-day same-hour band (metrics view, hw.ctrl alone), the limit lines, the back-out marker, the
+// broker's verdict verbatim, fan bars before/after, the sampling sentence; the failed run with no readings; the hand runs.
+await ev(`(window.__mock.biosVariant.v = "ok", window.__mock.metricsLog.length = 0, document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(2200);
+check("bios: the section follows the firmware rows, with setting, active, pending, latest start and the last result (verdict verbatim)",
+	(await ev(`(() => { const l = [...document.querySelectorAll("#tab-host .section-label")].map((x) => x.textContent); return l.indexOf("bios cooling") === l.indexOf("firmware") + 1; })()`)) === true
+	&& (await ev(`document.querySelector("#bx-active")?.textContent`)) === "IncreasedCooling" && (await ev(`document.querySelector("#bx-latest")?.textContent`)) === "before 20:20"
+	&& / · IncreasedCooling → OptimalCooling · backed out · quieter but hotter \(ctrl\): backed out$/.test(await ev(`document.querySelector("#bx-last")?.textContent ?? ""`)), await ev(`document.querySelector("#bios")?.textContent.slice(0, 300) ?? "none"`));
+check("bios: the running watch shows the phase strip (host cycle done, watch now with its countdown, result to come)",
+	(await ev(`[...document.querySelectorAll("#bx-run .bx-step")].map((e) => e.dataset.step + ":" + (e.classList.contains("is-done") ? "done" : e.classList.contains("is-now") ? "now" : "next")).join()`)) === "experiment:done,watch:now,result:next"
+	&& /^1[78] min left$/.test(await ev(`document.querySelector("#bx-run .bx-countdown")?.textContent ?? ""`)), await ev(`document.querySelector("#bx-run")?.textContent.slice(0, 200) ?? "none"`));
+check("bios: the running watch draws its readings (controller lime, slot grey) with both limit lines",
+	(await ev(`document.querySelectorAll("#bx-run svg path.ch-line.dh").length`)) === 1 && (await ev(`document.querySelectorAll("#bx-run svg path.ch-line.dg").length`)) === 1 && (await ev(`document.querySelectorAll("#bx-run svg .bx-limit").length`)) === 2);
+check("bios: three experiment cards (backed out, kept, failed), then the older runs as rows with 'by hand'",
+	(await ev(`[...document.querySelectorAll("#bios .bx-grid .bx-card")].map((c) => c.dataset.outcome).join()`)) === "backed_out,ok,failed" && (await ev(`document.querySelectorAll("#bios .bx-older tbody tr").length`)) === 2
+	&& (await ev(`[...document.querySelectorAll("#bios .bx-older tbody tr")].every((r) => /by hand/.test(r.textContent))`)) === true);
+const b0 = (q) => ev(`(() => { const c = document.querySelector("#bx-0"); return ${q}; })()`);
+check("bios: the backed-out card: status with its reason, the verdict line verbatim, controller and slot lines, two limit lines, the back-out marker",
+	(await b0(`c.querySelector(".status").textContent`)) === "backed out (ctrl)" && (await b0(`c.querySelector(".bx-verdict-text").textContent`)) === "quieter but hotter (ctrl): backed out"
+	&& (await b0(`c.querySelectorAll("svg path.ch-line.dh").length === 1 && c.querySelectorAll("svg path.ch-line.dg").length === 1 && c.querySelectorAll("svg .bx-limit").length === 2 && c.querySelectorAll("svg .bx-backout").length === 1`)) === true
+	&& /controller limit 70 °C/.test(await b0(`c.querySelector("svg .bx-limit text").textContent`)));
+// (A finished run's history is read once per page and kept, bios.js historyCache: the paths, not a request count, are checked.)
+check("bios: the backed-out card draws the before-window and the 7-day band from the metrics view (hw.ctrl alone, the report's windows)",
+	(await b0(`c.querySelectorAll("svg path.bx-before").length === 1 && c.querySelectorAll("svg path.bx-band").length === 1`)) === true
+	&& (await b0(`c.querySelector(".bx-history").textContent`)) === "");
+check("bios: fan bars before (grey) and watch (lime) per fan, widths through the CSSOM; the fan change in points",
+	(await b0(`c.querySelectorAll(".bx-fan").length`)) === 6 && (await b0(`c.querySelector(".bx-fan .bx-before-bar").style.width`)) === "35%" && (await b0(`c.querySelector(".bx-fan .bx-watch-bar").style.width`)) === "23%"
+	&& (await b0(`c.querySelector(".bx-fan-delta").textContent`)) === "change -12 pts");
+check("bios: peaks against before and the 7-day band, and the report's sampling sentence",
+	/^controller peak71 °Cbefore 61 °C · 7 d 62 °C$/.test(await b0(`c.querySelector(".bx-stats .rp-stat").textContent`)) && /not like for like\.$/.test(await b0(`c.querySelector(".bx-sampling").textContent`)));
+check("bios: the kept card has no back-out marker; the failed card says no readings and 'not recorded'",
+	(await ev(`document.querySelectorAll("#bx-1 svg .bx-backout").length`)) === 0 && (await ev(`document.querySelector("#bx-1 .status").textContent`)) === "kept"
+	&& /No watch readings were recorded/.test(await ev(`document.querySelector("#bx-2").textContent`)) && (await ev(`document.querySelector("#bx-2 .bx-verdict-text").textContent`)) === "not recorded");
+check("bios: everything is text (no markup elements from data in the section)", (await ev(`document.querySelectorAll("#bios b, #bios script, #bios img").length`)) === 0);
+await ev(`(window.__mock.biosVariant.v = "cycle", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(1500);
+check("bios: a running experiment in its host cycle: step 1 now, no countdown, the cycle hint",
+	(await ev(`[...document.querySelectorAll("#bx-run .bx-step")].map((e) => e.classList.contains("is-now") ? "now" : "-").join()`)) === "now,-,-" && (await ev(`document.querySelector("#bx-run .bx-countdown").textContent`)) === ""
+	&& /cycling with the new value/.test(await ev(`document.querySelector("#bx-run").textContent`)));
+await ev(`(window.__mock.biosVariant.v = "error", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(1200);
+check("bios: the broker with no BIOS view to give: one error hint, no cards", /could not give it/.test(await ev(`document.querySelector("#bios .hint.err")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#bios .bx-card").length`)) === 0);
+await ev(`(window.__mock.biosVariant.v = "missing", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(1200);
+check("bios: an older agent without the view: one hint, the rest of the host tab still draws", /not available from the agent yet/.test(await ev(`document.querySelector("#bios .hint")?.textContent ?? ""`)) && (await ev(`!!document.querySelector("#hw")`)) === true);
+await ev(`(window.__mock.biosVariant.v = "ok", true)`);
 
 // ---- Incident reports (roadmap 2.3, Task 6): the Watch tab's | REPORTS list and the report view with its swimlane timeline.
 // Fixtures (web-dev/fixtures.js MOCK_REPORTS): A closed on lab-a and lab-b with every kind of mark and a next-step verb;
@@ -756,6 +807,17 @@ if (process.env.UI_SHOT_DIR) {
 		await go(`file://${MOCK}#theme=${theme}&tab=watch&focus=1&report=r-mio0a1b20`, 2600);
 		const r = await send("Page.captureScreenshot", { format: "png" });
 		writeFileSync(join(process.env.UI_SHOT_DIR, `report-${theme}.png`), Buffer.from(r.result.data, "base64"));
+	}
+	// Roadmap 2.2 (host_bios, Task 5): the experiment cards in both themes: a running watch, a finished backed-out run and a
+	// finished kept run (each card clipped to itself; scrolled to its top first).
+	for (const theme of ["dark", "light"]) {
+		await go(`file://${MOCK}#theme=${theme}&tab=host`, 3600);
+		for (const [name, sel] of [["running-watch", "#bx-run"], ["backed-out", "#bx-0"], ["kept", "#bx-1"]]) {
+			await ev(`(document.querySelector("${sel}").scrollIntoView({ block: "start" }), true)`); await wait(300);
+			const bx = await ev(`(() => { const r = document.querySelector("${sel}").getBoundingClientRect(); return { x: r.x, y: Math.max(0, r.y), w: r.width, h: Math.min(r.height, innerHeight - Math.max(0, r.y)) }; })()`);
+			const r = await send("Page.captureScreenshot", { format: "png", clip: { x: bx.x, y: bx.y, width: bx.w, height: bx.h, scale: 1 } });
+			writeFileSync(join(process.env.UI_SHOT_DIR, `bios-${name}-${theme}.png`), Buffer.from(r.result.data, "base64"));
+		}
 	}
 	// Digest Task 5: the Digest tab (live view) in both themes, panel in focus mode. Task 6b: the stored daily and weekly too,
 	// each at its top and scrolled to the ambitions' sections (daily: unusual and runway; weekly: the trends small multiples).

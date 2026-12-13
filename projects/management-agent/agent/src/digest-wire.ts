@@ -33,6 +33,7 @@ import { DECISION_ID_RE, DECISION_SEED, DECISION_TEXT_MAX, isoDateOk, markLines,
 import type { Report } from "./reports.ts";
 import { localStamp } from "./digest-view.ts";
 import { restoresFacts, UNAVAILABLE as RESTORES_UNAVAILABLE, vmLabel as restoreLabel } from "./restores-view.ts";
+import { biosFacts, UNAVAILABLE as BIOS_UNAVAILABLE } from "./bios-view.ts";
 
 // ------------------------------------------------------------------------------------------------ types and constants
 
@@ -234,6 +235,17 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		return f;
 	});
 
+	// Roadmap 2.2 (host_bios): /v1/bios through bios-view.ts (field by field: no notes, no read_error text; the verdict only in
+	// its fixed shape). Only the experiments the system ran are kept (hand runs and restores are not), as fixed facts.
+	const biosP = source(async () => {
+		const raw = await get("bios");
+		let f;
+		try { f = biosFacts(raw); } catch { throw new Malformed("the answer was malformed"); }
+		if (f.error) throw new Malformed(BIOS_UNAVAILABLE);
+		return { experiments: f.experiments.filter((r) => r.by === "plan" && !r.restore).map((r) => ({ plan: r.plan, setting: r.setting, from: r.from, to: r.to, ended: r.ended,
+			outcome: r.outcome, reason: r.reason, verdict: r.report?.verdict ?? null })) };
+	});
+
 	const [reports, plans, waiting, heldPlans, patch, autopilot, guard, ledgerOpen, dutiesNotOk, availability, arcGaps, backups, capacity,
 		patchDay, firmware, xoUpdates, sandboxesExpiring, inventory] = await Promise.all([
 		source(async () => { const r = await deps.reports(); if (!Array.isArray(r)) throw new Malformed("the reports state was malformed"); return r; }, () => "the reports state could not be read"),
@@ -261,14 +273,15 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 			// shape, spaces allowed; anything else is left out rather than copied).
 			return { plans: b.plans.filter((p: any) => isObj(p) && p.status === "pending" && str(p.id) && str(p.verb) && Date.parse(p.expires) > to).map((p: any) => {
 				const vm = p.verb === "restore_test" && str(p.resolved?.vm) ? restoreLabel(p.resolved.vm, "") : "";
-				return { id: p.id as string, verb: p.verb as string, ...(vm ? { vm } : {}) };
+				const bios = biosTarget(p);
+				return { id: p.id as string, verb: p.verb as string, ...(vm ? { vm } : {}), ...(bios ? { bios } : {}) };
 			}) };
 		}),
 		source(async () => {
 			const b = await plansP;
 			if (!Array.isArray(b.plans)) throw new Malformed("the answer was malformed");
 			return b.plans.filter((p: any) => isObj(p) && p.status === "approved" && str(p.id) && str(p.verb) && isoOk(p.held_until))
-				.map((p: any) => ({ id: p.id as string, verb: p.verb as string, held_until: asIso(p.held_until)! }));
+				.map((p: any) => { const bios = biosTarget(p); return { id: p.id as string, verb: p.verb as string, held_until: asIso(p.held_until)!, ...(bios ? { bios } : {}) }; });
 		}),
 		source(async () => {
 			// /v1/patch-status holds only the LATEST monthly run (its log's "done." line and its failed VMs), not a history:
@@ -416,6 +429,7 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		}),
 	]);
 	const restores = await restoresP;
+	const bios = await biosP;
 	// Task 6b, ambition 5: the owner's decisions (in-process, from decisions.json).
 	const decisions = await source(async () => {
 		if (!deps.decisions) throw new Malformed("decisions are not wired in");
@@ -441,7 +455,15 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		return { weeks, outages, ...(b.outages.length >= OUTAGES_ROUTE_MAX ? { truncated: true } : {}) };
 	}) : undefined;
 	return { reports, plans, waiting, heldPlans, patch, autopilot, guard, ledgerOpen, dutiesNotOk, availability, arcGaps, backups, capacity,
-		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, restores, ...(trends ? { trends } : {}) } as DigestSources;
+		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, restores, bios, ...(trends ? { trends } : {}) } as DigestSources;
+}
+
+/** Roadmap 2.2: a host_bios plan's { setting, value } from its resolved fields, only when both are of the catalogue's word
+ *  shape (bios-view.ts); anything else, or another verb, gives undefined (never copied). */
+function biosTarget(p: any): { setting: string; value: string } | undefined {
+	const w = /^[A-Za-z][A-Za-z0-9]{0,39}$/;
+	const s = p?.resolved?.setting, v = p?.resolved?.value;
+	return p?.verb === "host_bios" && typeof s === "string" && typeof v === "string" && w.test(s) && w.test(v) ? { setting: s, value: v } : undefined;
 }
 
 /** The broker's outage route's row cap (availability-wire.ts MAX_ROUTE_OUTAGES). */

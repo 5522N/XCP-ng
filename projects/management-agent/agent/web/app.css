@@ -603,3 +603,58 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .rp-shot { display: block; width: 100%; height: auto; border: var(--rule); border-radius: var(--r-xs); background: var(--inset); }
 .rp-failstep { font-size: var(--mono-sm-size); color: var(--error-text); overflow-wrap: anywhere; }
 .rp-foot { font-size: var(--mono-sm-size); }
+
+/* ---- BIOS cooling experiments (roadmap 2.2, web/bios.js): the host tab's BIOS line and experiment cards. Tokens only (no new
+   colours or fonts); data colours follow the house rule: the controller is the one lime highlight, everything else grey. The
+   before-window is a dashed grey line, the 7-day same-hour band a pale area, the limits dashed ink-2 lines with a haloed
+   label; the back-out marker is the charts' own dashed marker. Fan-bar widths are set through the CSSOM (CSP). ---- */
+.bios { display: grid; gap: var(--sp-3); }
+.bx-meta { margin-bottom: 0; }
+.bx-meta .bx-rule { font-size: var(--body-sm-size); color: var(--ink-2); }
+.bx-meta .bx-differs { color: var(--warning-text); }
+.bx-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: var(--sp-4); }
+.bx-card.bx-tone-warn { border-left: 2px solid var(--warning); }
+.bx-card.bx-tone-fail { border-left: 2px solid var(--error); }
+.bx-card.bx-running { border-left: 2px solid var(--live); }
+.bx-when { overflow-wrap: anywhere; }
+.bx-verdict { margin: 0; display: flex; gap: var(--sp-2); align-items: baseline; flex-wrap: wrap; }
+.bx-verdict-text { font-size: var(--body-sm-size); color: var(--ink); }
+.bx-fig .window-body { padding: var(--sp-2) var(--sp-3); }
+.bx-svg { max-height: 240px; }
+.bx-band { fill: var(--data-muted-1); fill-opacity: 0.55; stroke: none; }
+.bx-before { fill: none; stroke: var(--data-muted-3); stroke-width: 1.25; stroke-dasharray: 4 3; vector-effect: non-scaling-stroke; }
+.bx-limit line { stroke: var(--ink-2); stroke-width: 1; stroke-dasharray: 6 4; }
+.bx-limit .ch-mk-label { fill: var(--ink-2); }
+.bx-legend .bx-sw-before .sw { background: none; border-top: 2px dashed var(--data-muted-3); height: 0; }
+.bx-legend .bx-sw-band .sw { background: var(--data-muted-1); height: 8px; }
+.bx-legend .bx-sw-limit .sw { background: none; border-top: 1px dashed var(--ink-2); height: 0; }
+.bx-legend .bx-sw-marker .sw { width: 0; height: 10px; background: none; border-left: 1px dashed var(--data-muted-3); }
+.bx-history:empty { display: none; }
+.bx-stats .value { font-size: var(--title-sm-size); }
+.bx-fans { display: grid; gap: var(--sp-1); }
+.bx-fans-head { display: flex; gap: var(--sp-3); align-items: baseline; }
+.bx-fans-head .bx-fan-delta { margin-left: auto; font-size: var(--mono-sm-size); color: var(--ink-2); font-variant-numeric: tabular-nums lining-nums; }
+.bx-k-before::before, .bx-k-watch::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 4px; vertical-align: middle; background: var(--data-muted-3); }
+.bx-k-watch::before { background: var(--data-accent); }
+.bx-fan { display: grid; grid-template-columns: 6ch minmax(0, 1fr) 16ch; gap: var(--sp-3); align-items: center; font-size: var(--mono-sm-size); }
+.bx-fan-name { color: var(--ink-2); }
+.bx-fan-v { text-align: right; color: var(--ink-2); font-variant-numeric: tabular-nums lining-nums; }
+.bx-fan-bars { display: grid; gap: 2px; }
+.bx-bar { display: block; height: 5px; background: var(--surface-strong); border-radius: var(--r-xs); overflow: hidden; }
+.bx-bar i { display: block; height: 100%; width: 0; }
+.bx-bar .bx-before-bar { background: var(--data-muted-3); }
+.bx-bar .bx-watch-bar { background: var(--data-accent); }
+.bx-sampling { overflow-wrap: anywhere; }
+.bx-live { color: var(--ink); }
+.bx-live::before { content: ""; width: 6px; height: 6px; border-radius: var(--r-full); background: var(--live); flex: none; }
+.bx-phases { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-2); }
+.bx-step { display: flex; gap: var(--sp-2); align-items: baseline; padding: var(--sp-2); border: var(--rule); border-radius: var(--r-sm); color: var(--ink-2); font-size: var(--body-sm-size); }
+.bx-step-n { font-size: var(--mono-sm-size); color: var(--ink-2); }
+.bx-step.is-done { background: var(--inset); }
+.bx-step.is-now { border-color: var(--ink); color: var(--ink); }
+.bx-step.is-now .bx-step-n::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 4px; border-radius: var(--r-full); background: var(--live); vertical-align: middle; }
+.bx-countdown { margin-left: auto; font-size: var(--mono-sm-size); font-variant-numeric: tabular-nums lining-nums; }
+.bx-older td { overflow-wrap: anywhere; }
+/* the series class "dg" (metrics.js seriesClass: the grey series) shares its name with the Digest tab's .dg grid: inside a chart
+   legend an item stays a plain flex item, so its swatch sits beside its words */
+.trend-legend li.dg { display: list-item; gap: 0; }

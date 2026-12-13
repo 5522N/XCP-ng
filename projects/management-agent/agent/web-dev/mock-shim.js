@@ -13,7 +13,7 @@
 
 import { setTransport, hooks, $, media } from "./core.js";
 import { MOCK_RESTORE_SHOT } from "./fixtures.js";
-import { mockApi, onEvent, transcriptOf, setPending, removeVm, hwVariant, fwVariant, digestDrift, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestVariant, digestLog, capacityLog, restoresVariant, shotLog } from "./mock-api.js";
+import { mockApi, onEvent, transcriptOf, setPending, removeVm, hwVariant, fwVariant, digestDrift, metricsVariant, metricsLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestVariant, digestLog, capacityLog, restoresVariant, shotLog, biosVariant } from "./mock-api.js";
 const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
 
 const hash = new URLSearchParams(location.hash.slice(1));
@@ -56,7 +56,7 @@ document.addEventListener("click", (ev) => { if (ev.target.closest?.("#logout"))
 // digestDrift(on) (W0.3): approve-options then answers a digest other than the card's.
 // Ruling M: a file:// page has no agent to ask for a boot screenshot: the fixture's placeholder PNG, as a data: URL (img-src allows data:).
 media.restoreShot = (uuid) => { shotLog.push(uuid); return MOCK_RESTORE_SHOT; };
-window.__mock = { restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestDrift: (on) => { digestDrift.on = !!on; return true; } };
+window.__mock = { biosVariant, restoresVariant, shotLog, digestVariant, digestLog, capacityLog, setPending, removeVm, hwVariant, fwVariant, metricsVariant, metricsLog, availVariant, availLog, availVariant, availLog, stopLog, delegationsDelay, addRunning, setJob, digestDrift: (on) => { digestDrift.on = !!on; return true; } };
 
 // A visible marker in the top bar, and the scripted view once the console has started.
 setTimeout(() => {

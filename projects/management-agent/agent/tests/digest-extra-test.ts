@@ -361,5 +361,34 @@ function sources(o: Partial<DigestSources> = {}): DigestSources {
 	check("restores: a VM label's control characters never reach a line", !/\u001b/.test(JSON.stringify(odd.sections.coming_up)), j(texts(odd.sections.coming_up)));
 }
 
+// Roadmap 2.2 (host_bios, Task 5): handled = an experiment's result with the broker's verdict (verbatim, built in code from
+// fixed words); waiting = the card (with its setting and value); coming up = a held experiment (and not again in waiting).
+{
+	const exp = (o: Record<string, unknown> = {}) => ({ plan: "p-bios000001", setting: "ThermalConfig", from: "IncreasedCooling", to: "OptimalCooling", ended: "2026-12-11T15:00:00.000Z", outcome: "backed_out", reason: "ctrl", verdict: "quieter but hotter (ctrl): backed out", ...o });
+	const bios = { experiments: [exp(), exp({ plan: "p-bios000002", to: "MaxCooling", outcome: "ok", reason: null, verdict: "louder and within limits", ended: "2026-12-11T18:00:00.000Z" }),
+		exp({ plan: "p-bios000003", ended: "2026-12-10T08:00:00.000Z" }), exp({ plan: "p-bios000004", ended: "2026-12-11T20:00:00.000Z", verdict: null, outcome: "failed", reason: null })] };
+	const h = handledWithoutYou(sources({ bios } as any), FROM, TO);
+	check("bios handled: the experiments that ended in the window, oldest first (one before the window left out)", j((h as any).bios_results?.map((r: any) => r.plan)) === j(["p-bios000001", "p-bios000002", "p-bios000004"]), j((h as any).bios_results));
+	const d = buildDigest("daily", FROM, TO, sources({ bios, reports: [], plans: { items: [] }, autopilot: { items: [] }, guard: { items: [] } } as any));
+	const t = texts((d.sections as any).handled);
+	check("bios handled: one line per experiment with its outcome and the broker's verdict verbatim",
+		t.includes("BIOS experiment ThermalConfig IncreasedCooling -> OptimalCooling (plan p-bios000001): backed out (ctrl); verdict: quieter but hotter (ctrl): backed out.")
+		&& t.includes("BIOS experiment ThermalConfig IncreasedCooling -> MaxCooling (plan p-bios000002): kept; verdict: louder and within limits.")
+		&& t.includes("BIOS experiment ThermalConfig IncreasedCooling -> OptimalCooling (plan p-bios000004): failed; verdict not recorded."), j(t));
+	check("bios handled: an experiment line is never followed by 'Nothing handled on its own'", !t.includes("Nothing handled on its own in the period."), j(t));
+	const tu = texts((buildDigest("daily", FROM, TO, sources({ bios: { unreadable: "the broker answered HTTP 404" } } as any)).sections as any).handled);
+	check("bios handled: an unreadable BIOS source says so in one line", tu.includes("BIOS experiments unknown: the broker answered HTTP 404."), j(tu));
+	const tn = texts((buildDigest("daily", FROM, TO, sources()).sections as any).handled);
+	check("bios handled: no BIOS source (older wiring) says nothing about BIOS", !tn.some((l: string) => /BIOS/.test(l)), j(tn));
+	// The card and the hold.
+	const dw = buildDigest("daily", FROM, TO, sources({ waiting: { plans: [{ id: "p-bioscard01", verb: "host_bios", bios: { setting: "ThermalConfig", value: "OptimalCooling" } }] },
+		heldPlans: [{ id: "p-bioshold01", verb: "host_bios", held_until: "2026-12-12T09:00:00Z", bios: { setting: "ThermalConfig", value: "MaxCooling" } }, { id: "p-mainhold01", verb: "host_maintenance", held_until: "2026-12-12T09:00:00Z" }] } as any));
+	const wt = texts(dw.sections.waiting), up = texts(dw.sections.coming_up);
+	check("bios waiting: the card names the setting and value and waits for the Touch ID", wt.includes("Plan p-bioscard01 (host_bios, ThermalConfig -> OptimalCooling) waits for your Touch ID"), j(wt));
+	check("bios coming up: a held experiment is listed with its start, and not again in waiting (another held plan stays in waiting)",
+		up.includes("BIOS experiment ThermalConfig -> MaxCooling (plan p-bioshold01) is held; the broker starts it 12 Dec 09:00 after checking every gate again.")
+		&& !wt.some((l: string) => /p-bioshold01/.test(l)) && wt.some((l: string) => /p-mainhold01/.test(l)), j([wt, up]));
+}
+
 console.log(fails ? `${fails} FAILED` : "ALL PASS");
 process.exit(fails ? 1 : 0);

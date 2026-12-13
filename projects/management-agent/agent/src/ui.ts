@@ -47,6 +47,7 @@ import { DIGEST_ID_RE, digestConsoleView, digestItemLabel, latestWithId, sincePa
 import { DECISION_ID_RE } from "./digest-extra.ts";
 import { DecisionError } from "./digest-wire.ts";
 import { restoresConsoleView, restoresFacts } from "./restores-view.ts";
+import { biosFacts } from "./bios-view.ts";
 
 const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
 const SESSION_DAYS = 30;
@@ -76,12 +77,15 @@ const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|favicon\.svg|scene3d\.css|vendo
 // responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
 const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);
 /** The verbs of the host plans that run for minutes to days: the console shows them as a running card (GET /api/approvals `running`). */
-const HOST_PLAN_VERBS = new Set(["host_maintenance", "host_guests_up", "host_firmware"]);
+// Roadmap 2.2: host_bios too (a BIOS cooling experiment: one or two host cycles and a 30-minute watch).
+const HOST_PLAN_VERBS = new Set(["host_maintenance", "host_guests_up", "host_firmware", "host_bios"]);
 const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock",
 	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes", "hardware", "firmware", "metrics",
 	"availability", "outages", "arc-gaps", "capacity",
 	// Roadmap 2.7: the Backups tab's restore proofs (GET /v1/restores; no query passes: viewPath's fall-through is the bare verb).
-	"restores"]);
+	"restores",
+	// Roadmap 2.2 (host_bios): the host tab's BIOS line and experiment cards (GET /v1/bios; no query passes).
+	"bios"]);
 /** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
  *  list (404 for an unknown VM); the agent only refuses names that could change the path. */
 const VM_VIEWS: Record<string, (encoded: string) => string> = {
@@ -184,6 +188,11 @@ export function viewPath(verb: string, params: URLSearchParams): { path: string 
 /** Roadmap 2.7, review M8: the console's restores view, built here by restores-view.ts from the broker's answer (facts only:
  *  no reason text, no copy names, a screenshot flag; each VM's proof state by the duty's rule). Throws on a malformed answer. */
 export function consoleRestores(body: unknown, now = Date.now()) { return restoresConsoleView(restoresFacts(body), now); }
+
+/** Roadmap 2.2 (host_bios): the console's BIOS view, the broker's GET /v1/bios read field by field by bios-view.ts (no
+ *  read_error text, no run notes; verdicts and the sampling sentence verbatim when of their fixed shape). Throws on an answer
+ *  that is not an object. */
+export function consoleBios(body: unknown) { return biosFacts(body); }
 
 /** The largest boot screenshot passed on (the broker's own cap, restores.ts SCREENSHOT_MAX). */
 const SHOT_MAX = 4 * 1024 * 1024;
@@ -502,7 +511,7 @@ export function createUi(d: Deps) {
 			}
 			return true;
 		}
-		// ---- a running host plan (host_maintenance, host_guests_up, host_firmware): its last job lines, and the owner's Stop.
+		// ---- a running host plan (host_maintenance, host_guests_up, host_firmware, host_bios): its last job lines, and the owner's Stop.
 		// Stop needs no Touch ID (it only ends a cycle early at the next safe point, never changes the host by itself) and is
 		// NEVER an MCP or model tool: only this console route and the CLI reach it. The broker refuses a Stop of any other
 		// verb (409) and says when the plan is unknown (404); both are passed through.
@@ -627,6 +636,7 @@ export function createUi(d: Deps) {
 			// vm-activity: only the broker's part is cached; the Watch-feed items are read fresh from the agent's own store.
 			const finish = async (body: unknown) => {
 				if (m![1] === "restores") return consoleRestores(body);
+				if (m![1] === "bios") return consoleBios(body);
 				if (m![1] !== "vm-activity") return body;
 				const f = ((await harness.snapshot(Feed as any, context)) as any) ?? {};
 				return mergeActivity(body, f.items, url.searchParams.get("name") ?? "");

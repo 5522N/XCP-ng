@@ -83,7 +83,7 @@ export const BROKER_PUSHES: ReadonlySet<string> = new Set(["guard", "hardware"])
  *  of such a verb is pushedByBroker only when its record shows a push was really sent (re-review N2, brokerPushedPlan),
  *  so its report adds no push at open. A copy (importing plans.ts would load the broker into this pure module);
  *  reports-test.ts checks it against pushSpec for every verb plans.ts names. */
-export const BROKER_PUSH_VERBS: ReadonlySet<string> = new Set(["host_firmware", "host_maintenance", "host_guests_up"]);
+export const BROKER_PUSH_VERBS: ReadonlySet<string> = new Set(["host_firmware", "host_maintenance", "host_guests_up", "host_bios"]);
 
 export type ReportKind = "serious" | "standard" | "maintenance";
 export type ReportStatus = "open" | "closed" | "needs-you";
