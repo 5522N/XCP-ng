@@ -508,7 +508,8 @@ bc_resume() {
   pk=$(state_peek $f); w=(${=pk})
   [[ $w[1] == ok && ${#w} == 5 && $w[2] == maintenance && $w[3] == reboot ]] || { bc_code=state bc_detail="the cycle's state file ($1) cannot be read or is not a reboot cycle: not continuing blind"; return 4; }
   if [[ $w[5] == 1 ]]; then
-    [[ $w[4] == done ]] && { say "the $1 cycle had already finished"; return 0; }
+    # Every return-0 path below means the host went down: a Stop from now on is a late one (review round 2, item 1).
+    [[ $w[4] == done ]] && { cyc_phase=finishing; say "the $1 cycle had already finished"; return 0; }
     if [[ -n $(jq -c 'select(.guests_held? == true)' $f 2>/dev/null) ]]; then
       bc_code=dom0-timeout bc_detail="the $1 cycle had ended with the guests held down (the host did not come back)"; return 2
     fi
@@ -516,7 +517,7 @@ bc_resume() {
     b0=$(head -1 $f | jq -r '.boot0 // ""' 2>/dev/null)
     o=$(fwd 30 bootid 2>/dev/null | grep -m1 '^BOOTID '); bn=${o#BOOTID }
     if has_step $f host_rebooting || has_step $f host_back || [[ $bn =~ '^[0-9a-f-]{36}$' && -n $b0 && $bn != $b0 ]]; then
-      say "the $1 cycle had ended after the host rebooted: going on"; return 0
+      cyc_phase=finishing; say "the $1 cycle had ended after the host rebooted: going on"; return 0
     fi
     bc_code=resumed bc_detail="the $1 cycle had ended before the host went down; the host was not touched"
     return 1
@@ -737,7 +738,7 @@ backout_run() {
 watch_run() {
   local now at v a1 miss c s warned_a1=0
   # A late Stop noted before the phase became watch counts as a Stop in the watch (Task 3 review item 1).
-  (( stop_late )) && { stop_watch=1; stop_late=0; }
+  (( stop_late || stop_req )) && { stop_watch=1; stop_late=0; stop_req=0; }
   phase=watch watch_started=$(bios_now)
   bs_save || say "WARNING the watch could not be recorded in the state file (it goes on)"
   step_line watch-begin "$R_WATCH min; the lock becomes a job lock so the hardware monitor can act"
@@ -794,10 +795,13 @@ exp_after_cycle() {
     *) note=$(prev_restore); [[ $note == WARNING* ]] && pr_note="the previous value could NOT be set pending" || pr_note="the previous value is pending for the next reboot"
        bios_finish failed state "$bc_detail; $note" ;;
   esac
+  # From here the host has rebooted (rc 0): any Stop, early or late, now means "back out" (review round 2, item 1)
+  cyc_phase=finishing
+  (( stop_req )) && { stop_req=0; stop_late=1; }
   (( stop_late )) && backout stop "the owner's Stop during the experiment's cycle (after the reboot was sent)"
   if ! bios_prove_active $value; then backout not-active "after the reboot the active value reads ${pa_last:-nothing}, not $value"; fi
   # A Stop that came during the prove-active polls (stop_late: the cycle's phase was still "finishing") backs out too
-  (( stop_late )) && backout stop "the owner's Stop after the experiment's reboot"
+  (( stop_late || stop_req )) && backout stop "the owner's Stop after the experiment's reboot"
   step_line active "$value"
   watch_guests=($run_uuids)
   watch_run
@@ -822,7 +826,7 @@ on_exit() {
   fi
   # Anywhere else with the experiment written and no back-out write yet (after the reboot, in the watch): best effort, the
   # previous value pending, so the next reboot does not keep $value with nobody watching (Task 3 review item 3).
-  local note="" 
+  local note=""
   if [[ $phase == (experiment|watch|backout) ]] && (( patched && ! bo_patched )); then
     note=$(prev_restore); [[ $note == WARNING* ]] && pr_note="the previous value could NOT be set pending" || pr_note="the previous value is pending for the next reboot"
   fi

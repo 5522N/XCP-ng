@@ -462,10 +462,10 @@ chk "B10b: no reboot; previous pending again (one PATCH, the previous); never th
 prep_b10c() { mkjs experiment 0 0 0 - -; }
 PREP=prep_b10c run_scn b10c bios-pending=OptimalCooling
 [[ $rc == 1 && $last == "BIOS_FAILED resumed "* ]] && ok "B10c resume before the write was recorded: BIOS_FAILED resumed" || bad "B10c: rc $rc last '$last'"
+chk "B10c: the landed write undone, never written again; no guest touched" eval '(( $(count "PATCH IncreasedCooling") == 1 && $(count "PATCH OptimalCooling") == 0 )) && ! has clean_shutdown && ! has "host-reboot"'
 PREP=prep_b10c run_scn b10d bios-pending=IncreasedCooling pending-unreadable-once
 [[ $rc == 1 && $last == "BIOS_FAILED resumed "* ]] && ok "B10d resume before the write was recorded, pending unreadable: BIOS_FAILED resumed" || bad "B10d: rc $rc last '$last'"
 chk "B10d: the previous value written anyway (idempotent), never the experiment's; the detail says so" eval '(( $(count "PATCH IncreasedCooling") == 1 && $(count "PATCH OptimalCooling") == 0 )) && [[ $last == *"was set pending again"* && $last != *"not touched"* ]]'
-chk "B10c: the landed write undone, never written again; no guest touched" eval '(( $(count "PATCH IncreasedCooling") == 1 && $(count "PATCH OptimalCooling") == 0 )) && ! has clean_shutdown && ! has "host-reboot"'
 
 # ================= B11 resume in the watch: starts from zero; B12 too late for a full window =================
 prep_watch() { mkjs watch 1 0 0 - $(( CLOCK0 - 600 )); mkcyc experiment 0 guests_down host_rebooting host_back guests_up checks_ok done; }
@@ -581,6 +581,11 @@ common_end "B28 resume of a cycle that ended failed after its reboot" "$OK_LINE"
 prep_b28b() { mkjs experiment 1 0 0 - -; mkcyc experiment 0 guests_down failed; }
 PREP=prep_b28b run_scn b28b boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling
 common_end "B28b no reboot step but dom0 on a new boot id: the host rebooted" "$OK_LINE" 0
+
+# ================= B29 a Stop during prove-active on a RESUME of a finished experiment cycle (review round 2) =================
+PREP=prep_b28 run_scn b29 boots=1 bios-active=OptimalCooling bios-pending=OptimalCooling usr1-at="Systems/1/Bios/"
+common_end "B29 Stop in prove-active after a resumed, finished cycle" "$(BO stop)" 1
+chk "B29: no watch; the back-out cycle ran; the trap said it backs out" eval '(( $(ocount "^READING ") == 0 && $(count "host-reboot") == 1 )) && print -r -- "$out" | grep -q "then backing out"'
 
 # ================= B22 the dry run (stub tree only: the real one would read the Keychain and the iLO) =================
 command rm -rf -- $ST; mkdir -p $ST $S/pw; : > $S/calls
