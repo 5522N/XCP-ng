@@ -21,6 +21,8 @@
 import type { Digest, DigestSources, Section } from "./digest.ts";
 import { resolvedBy } from "./reports-insight.ts";
 import type { Report } from "./reports.ts";
+// Roadmap 2.7 (restore proofs, Task 4): the figures behind the restore lines (pure, imports nothing at run time but itself).
+import { policyProofs, rtoDepartures, wholeHostEstimate, type RestoresFacts } from "./restores-view.ts";
 
 // ------------------------------------------------------------------------------------------------ shared text helpers
 // (digest.ts imports these too, so the two modules format alike and only one copy exists.)
@@ -81,6 +83,7 @@ const FILLER = new RegExp(`^(?:${[
 	"Backups fine: ", "\\d+ other jobs? fine\\.", "No backup jobs reported\\.", "Could not read ", "Capacity unavailable", "Temperature: no readings", "Storage(?: forecast)?: no repositories reported",
 	"Nothing due in the next ", "Nothing unusual", "Not enough history to judge", "No complete hour in the window", "Unusual departures not reported", "Runway figures not reported",
 	"Nothing handled on its own", "Nothing needed you\\.", "No decisions due in the next", "No unplanned downtime in", "and \\d+ more ",
+	"Next restore test: none can be proven now\\.",
 ].join("|")})`);
 export const isFiller = (t: string): boolean => FILLER.test(t);
 /**
@@ -165,7 +168,31 @@ export function unusualList(cap: unknown): Unusual[] {
  * (digest-wire.ts reads the broker's note into a fixed state: judged with a count, history, nohour; never the note's text).
  * The console's list holds only entries whose series name is of the metrics view's shape (a sparkline asks for it by name).
  */
-export function unusualSection(cap: unknown): { section: Section; list: Unusual[] } {
+export function unusualSection(cap: unknown, restores?: unknown): { section: Section; list: Unusual[] } {
+	const base = capacityUnusual(cap);
+	// Roadmap 2.7, ambition 4: a VM whose latest restore took over twice its own median joins the departures (after them, keyed
+	// so markLines follows it; never in `list`, which holds metrics series for the console's sparklines). It replaces the
+	// "Nothing unusual (...)" filler, which speaks of the metrics series only and would contradict it; a "could not read" or
+	// "not enough history" line about the metrics stays.
+	const extra = restoreUnusualLines(restores);
+	if (!extra.length) return base;
+	const kept = (base.section.lines as unknown[]).filter((l) => !/^Nothing unusual/.test(lineText(l))) as Line[];
+	return { section: { ...base.section, lines: [...kept, ...extra] as string[] }, list: base.list };
+}
+
+/** The restore departures as keyed lines ("restore-rto:<uuid>"); none when the source is absent, unreadable or quiet. */
+function restoreUnusualLines(restores: unknown): KeyedLine[] {
+	if (!isRestores(restores)) return [];
+	return rtoDepartures(restores).map((x) => ({ text: `Restore test of ${clean(x.vm, 64)} took ${mins(x.rto_s)} min, over twice its usual ${mins(x.median_s)} min (median of ${plural(x.earlier, "earlier run")}).`,
+		key: `restore-rto:${x.uuid}` }));
+}
+/** A readable restores source (restores-view.ts RestoresFacts as digest-wire.ts maps it): not `{ unreadable }`, lists present. */
+export const isRestores = (x: unknown): x is RestoresFacts => isObj(x) && !str(x.unreadable) && Array.isArray(x.vms) && Array.isArray(x.leftovers) && isObj(x.next);
+/** Seconds as whole minutes (at least 1). */
+const mins = (s: number) => Math.max(1, Math.round(s / 60));
+
+/** Ambition 1 for the metrics series alone (the broker's capacity answer). */
+function capacityUnusual(cap: unknown): { section: Section; list: Unusual[] } {
 	const bad = problem(cap, "object");
 	if (bad) return { section: { lines: [`Could not read unusual departures: ${bad}.`] }, list: [] };
 	const c = cap as Record<string, unknown>;
@@ -191,7 +218,30 @@ export function unusualSection(cap: unknown): { section: Section; list: Unusual[
 const SENSOR_WORDS: Record<string, string> = { "hw.inlet": "inlet", "hw.cpu1": "CPU 1", "hw.cpu2": "CPU 2", "hw.ctrl.slot": "the controller's slot sensor", "hw.ctrl": "the storage controller" };
 
 /** Ambition 2's section: storage fill dates, room for more VMs of the median size, the thermal margin and its 4-week change. */
-export function runwaySection(cap: unknown): Section {
+export function runwaySection(cap: unknown, restores?: unknown): Section {
+	const base = capacityRunway(cap);
+	const est = restoreRunwayLine(restores);
+	return est ? { ...base, lines: [...(base.lines as string[]), est] } : base;
+}
+
+/**
+ * Roadmap 2.7, ambition 2: the whole-host restore estimate ("all long-lived VMs back in about N minutes from local backups"),
+ * only with at least one measured run. Each VM's latest measured restore (import at its own throughput, plus boot), one after
+ * another; when not every long-lived VM has one, the line says how many were measured and claims nothing for the others
+ * (no extrapolation: the broker sends no sizes for VMs never restored). Independent of the capacity figures.
+ */
+function restoreRunwayLine(restores: unknown): string | null {
+	if (!isRestores(restores)) return null;
+	const e = wholeHostEstimate(restores);
+	if (!e) return null;
+	const tp = e.throughput !== null ? `, median import ${fmt(e.throughput)} GiB/min` : "";
+	return e.measured >= e.total
+		? `All long-lived VMs back in about ${e.minutes} minutes from local backups (restored one after another, from each VM's latest measured restore test${tp}).`
+		: `Long-lived VMs measured so far (${e.measured} of ${e.total}) back in about ${e.minutes} minutes from local backups, one after another${tp}; the others have no measured restore yet.`;
+}
+
+/** Ambition 2 for the broker's capacity figures alone. */
+function capacityRunway(cap: unknown): Section {
 	const bad = problem(cap, "object");
 	if (bad) return { lines: [`Could not read the runway figures: ${bad}.`] };
 	const r = (cap as Record<string, unknown>).runway;
@@ -219,7 +269,10 @@ export function runwaySection(cap: unknown): Section {
 // ------------------------------------------------------------------------------------------------ ambition 3: handled without you
 
 /** The counts (each null when its source could not be read: a quiet period is never claimed from missing data). */
-export type Handled = { autopilot_fixes: number | null; containments: number | null; reports_closed_unattended: number | null; triage_runs: number | null; retries: number | null; needed_you: number | null };
+export type Handled = { autopilot_fixes: number | null; containments: number | null; reports_closed_unattended: number | null; triage_runs: number | null; retries: number | null; needed_you: number | null;
+	/** Roadmap 2.7: restore tests passed under the policy switch (RESTORE_POLICY=auto) in the window; absent when the digest has no
+	 *  readable restores source (an unreadable one already has its ONE line in coming up, so it is not listed as unknown here). */
+	restore_proofs?: number };
 /** Autopilot runbooks that FIX something (start a halted VM, reboot a silent one, restart a failed unit) and those that
  *  RETRY (re-run a failed backup, retry a failed patch); the snapshot clean-up is housekeeping, neither. The plan verb is
  *  the runbook with an "rb_" prefix (broker autopilot.ts run(): "rb_start" ...); the autopilot's own entries use the bare name. */
@@ -253,6 +306,7 @@ export function handledWithoutYou(src: DigestSources, from: number, to: number):
 		triage_runs: reports ? reports.filter((r) => isNum(r.opened) && inWindow(r.opened, from, to)).reduce((a, r) => a + (isNum(r.triage?.runs) ? r.triage.runs : 0), 0) : null,
 		retries: ranBy(RETRY_RB),
 		needed_you: plans && reports ? plans.filter((p) => p.approver === "owner" && inWindow(ms(p.at), from, to)).length + reports.filter((r) => isNum(r.pushed?.stillOpen) && inWindow(r.pushed.stillOpen as number, from, to)).length : null,
+		...(isRestores(src?.restores) ? { restore_proofs: policyProofs(src.restores, from, to) } : {}),
 	};
 }
 
@@ -265,6 +319,7 @@ export function handledSection(h: Handled): Section {
 	if (h.containments) lines.push(`Guard contained ${plural(h.containments, "VM")}.`);
 	if (h.reports_closed_unattended) lines.push(`${h.reports_closed_unattended} incident ${h.reports_closed_unattended === 1 ? "report" : "reports"} closed with no action from you.`);
 	if (h.triage_runs) lines.push(`Triage ran ${plural(h.triage_runs, "time")} on reports opened in the period.`);
+	if (h.restore_proofs) lines.push(h.restore_proofs === 1 ? "Proved 1 restore by policy (a restore test the rotation ran without your Touch ID)." : `Proved ${h.restore_proofs} restores by policy (restore tests the rotation ran without your Touch ID).`);
 	const unknown = (["autopilot_fixes", "retries", "containments", "reports_closed_unattended", "triage_runs"] as const).filter((k) => h[k] === null);
 	if (unknown.length) lines.push(`Some counts unknown (${unknown.map((k) => ({ autopilot_fixes: "autopilot fixes", retries: "retries", containments: "containments", reports_closed_unattended: "reports closed", triage_runs: "triage runs" })[k]).join(", ")}): a record could not be read.`);
 	else if (!lines.length) lines.push("Nothing handled on its own in the period.");
@@ -386,7 +441,8 @@ export function startHere(d: Digest): string[] {
 		of("decisions").find((t) => /^(?:Overdue|Due) /.test(t)),
 		of("incidents").find((t) => /^Serious incident/.test(t) && /still open/.test(t)),
 		((x) => (x ? `Unusual: ${x}` : undefined))(of("unusual").find((t) => !/^Unusual departures not reported|^Nothing unusual/.test(t))),
-		((x) => (x ? `Coming up: ${x}` : undefined))(of("coming_up").find((t) => !/^Next monthly patch/.test(t))),
+		// The routine lines are not "due items": the monthly patch day and the weekly restore test (roadmap 2.7) are listed every day.
+		((x) => (x ? `Coming up: ${x}` : undefined))(of("coming_up").find((t) => !/^Next monthly patch|^Next restore test|^Restore test of /.test(t))),
 	];
 	return picks.filter((x): x is string => !!x).slice(0, START_MAX).map((x) => clean(x, 300));
 }

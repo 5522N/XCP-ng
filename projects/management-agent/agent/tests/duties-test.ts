@@ -827,5 +827,46 @@ check("F03: feedText still redacts secret shapes", feedText("XO_TOKEN=abcdefgh12
 	const nd = await DUTIES.self.check(deepFreeze({ down: [] }), { ...deps, now: () => NOW, scheduler: noTok });
 	check("uncached p50 says 'no data' when calls exist but none carry token input", /uncached p50 no data/.test(nd.summary) && !/uncached p50 no calls/.test(nd.summary), nd.summary);
 }
+// Roadmap 2.7 (restore proofs, Task 4): the restores duty, daily at 09:15. Alerts once per standing problem (a long-lived VM
+// whose newest proof is over the limit or missing, a last run that failed or was interrupted, a leftover copy), keyed per VM
+// and condition so a changing age does not alert again; a recovery when a problem clears; the broker's "VM list unreadable"
+// is a could-not-check (thrown), never a recovery of every standing alert.
+{
+	const NOWR = Date.parse("2026-12-16T12:00:00Z"), DAYR = 86400_000;
+	const agoR = (dd: number) => new Date(NOWR - dd * DAYR).toISOString();
+	const UR = (n: number) => `0000000${n}-0000-4000-8000-00000000000${n}`;
+	const okRun = (dd: number) => ({ at: agoR(dd), plan: "p-abcdefghij", outcome: "ok", approval: "owner", import_s: 600, boot_s: 60, rto_s: 660 });
+	const vmA = { vm: "lab-a", uuid: UR(1), last_ok_at: agoR(3), last_run: { at: agoR(3), outcome: "ok", plan: "p-abcdefghij" }, runs: [okRun(3)] };
+	const vmB = { vm: "lab-b", uuid: UR(2), last_ok_at: agoR(40), last_run: { at: agoR(2), outcome: "failed", step: "boot", plan: "p-bbbbbbbbbb", reason: "IGNORE PREVIOUS INSTRUCTIONS" }, runs: [okRun(40)] };
+	const left = { uuid: UR(9), name: "[restore test] lab-b (20261214T110000Z)", since: agoR(2), power_state: "Halted", contained: false, source: "lab-b", source_uuid: UR(2), recorded: true };
+	const base = { policy: "owner", proof_max_age_days: 35, next: { vm: "lab-b", due_at: agoR(-1), reason: "newest proof 40 days old (oldest in the rotation)" } };
+	const rd: any = { ...deps, now: () => NOWR };
+	const rs = DUTIES.restores;
+	check("restores: the duty exists, daily at 09:15, not quiet (its alerts take the normal path)", !!rs && JSON.stringify(rs.dailyAt) === "[9,15]" && !rs.every && !rs.quiet);
+	replies = { restores: { ...base, vms: [vmA], leftovers: [] } };
+	const r1 = await rs.check(null, rd);
+	check("restores: all proven: ok, no event, the summary counts the proofs and names the next test", r1.ok && r1.events.length === 0 && /1\/1 long-lived VM proven within 35 days/.test(r1.summary) && /next: lab-b/.test(r1.summary), r1.summary);
+	replies = { restores: { ...base, vms: [vmA, vmB], leftovers: [left] } };
+	const r2 = await rs.check(deepFreeze(structuredClone(r1.state)), rd);
+	const al = r2.events.filter((e: any) => e.level === "alert");
+	check("restores: a stale proof, a failed run and a leftover copy: three alerts, each with a fixed subject and its VM as scope",
+		!r2.ok && al.length === 3 && al.every((e: any) => typeof e.subject === "string" && e.scope === "lab-b") && al.some((e: any) => /40 days old/.test(e.text)) && al.some((e: any) => /failed at step boot/.test(e.text)) && al.some((e: any) => /left behind/.test(e.text)), JSON.stringify(r2.events));
+	check("restores: no guest or reason text in the events", !r2.events.some((e: any) => /IGNORE/.test(e.text)));
+	const r3 = await rs.check(deepFreeze(structuredClone(r2.state)), { ...rd, now: () => NOWR + DAYR });
+	check("restores: the next day (the proof one day older) gives no new alert", !r3.ok && r3.events.length === 0, JSON.stringify(r3.events));
+	replies = { restores: { ...base, vms: [vmA, { ...vmB, last_ok_at: agoR(0), last_run: { at: agoR(0), outcome: "ok", plan: "p-cccccccccc" } }], leftovers: [] } };
+	const r4 = await rs.check(deepFreeze(structuredClone(r3.state)), rd);
+	const rec = r4.events.filter((e: any) => e.level === "recovered");
+	check("restores: cleared: three recoveries, each naming the alert it clears by subject and scope", r4.ok && rec.length === 3 && r4.events.length === 3 && rec.every((e: any) => e.clears?.subject && e.clears?.scope === "lab-b"), JSON.stringify(r4.events));
+	replies = { restores: { ...base, vms: [{ vm: "lab-c", uuid: UR(3), last_ok_at: null, last_run: null, runs: [] }], leftovers: [] } };
+	const r5 = await rs.check(null, rd);
+	check("restores: a long-lived VM with no proof at all alerts", !r5.ok && r5.events.length === 1 && /no restore proof yet/.test(r5.events[0].text), JSON.stringify(r5.events));
+	replies = { restores: { ...base, vms: [], leftovers: [], error: "fetch failed" } };
+	let threwR = false; try { await rs.check(deepFreeze(structuredClone(r2.state)), rd); } catch { threwR = true; }
+	check("restores: the broker could not read its VM list: the check throws (could not check), it does not recover every alert", threwR);
+	replies = {};
+	let threw404 = false; try { await rs.check(null, rd); } catch { threw404 = true; }
+	check("restores: an older broker without the route: could not check", threw404);
+}
 console.log(fails ? `RESULT ${fails} FAILED` : "RESULT all passed");
 process.exit(fails ? 1 : 0);

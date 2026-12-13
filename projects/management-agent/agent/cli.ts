@@ -13,6 +13,8 @@
 //        node cli.ts availability [VM] [--days 7|30]   outage history figures per VM: % up, minutes down (planned / unplanned /
 //                                          unexplained), open and last outage with cause (roadmap 2.5)
 //        node cli.ts arc-gaps [--from ISO] [--to ISO] [--csv]   the Azure Arc gap ledger (roadmap 2.6); --csv prints the CSV text
+//        node cli.ts restores              restore proofs (roadmap 2.7): per long-lived VM the last proof, RPO, RTO split, last run,
+//                                          RTO history; the next test; restore copies left behind (facts only, no reason text)
 //        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in
 //                                          the web console; nothing on the command line can approve)
 //        node cli.ts reports [ID]          incident reports (roadmap 2.3): the list, or one report (facts, then the cause
@@ -43,6 +45,8 @@
 import { execFileSync } from "node:child_process";
 // Task 6b: the decision rules shared with the agent (pure module, imports only types beyond reports-insight; no side effects).
 import { DECISION_ID_RE, DECISION_TEXT_MAX, isoDateOk } from "./src/digest-extra.ts";
+// Roadmap 2.7: the field-by-field reading of /v1/restores shared with the agent (pure module; no side effects).
+import { restoresFacts } from "./src/restores-view.ts";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -149,6 +153,32 @@ export function formatAvailability(j: any): string[] {
 		if (v?.last) lines.push(oneLine(`    last: ${t(v.last.start)} to ${t(v.last.end)} (${m((v.last.end ?? 0) - v.last.start) || 1} min)  ${cause(v.last)}`));
 	}
 	return lines;
+}
+/**
+ * `restores` (roadmap 2.7): the broker's /v1/restores (through /api/view/restores) read by restores-view.ts, so only checked
+ * facts are printed: the approval policy and age limit, the next test, one line per long-lived VM (last proof and its age,
+ * RPO, RTO split into import / boot / shutdown, whether a boot screenshot was kept, a last run that did not pass and its step,
+ * the RTO of each run, oldest first, "-" for a run without one), then each leftover copy. Exported for tests.
+ */
+export function formatRestores(j: any): string[] {
+	let f: ReturnType<typeof restoresFacts>;
+	try { f = restoresFacts(j); } catch { return ["restores: the answer was malformed"]; }
+	if (f.error) return ["restores: the broker could not read the VM list now"];
+	const dur = (s: number | null) => (s === null ? "?" : s < 60 ? `${Math.round(s)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 360) / 10} h`);
+	const t = (iso: string | null) => (iso ? `${iso.slice(0, 16).replace("T", " ")}Z` : "?");
+	const lines = [`restore proofs: approval ${f.policy === "auto" ? "by policy (RESTORE_POLICY=auto)" : "by the owner"}; each long-lived VM needs a proof under ${f.max_age_days} days old`];
+	const n = f.next;
+	lines.push(n.state === "card" ? `next: ${n.vm ?? "?"}, plan ${n.plan} ${n.plan_status === "pending" ? "waits for the owner's Touch ID" : `is ${n.plan_status}`}`
+		: n.state === "none" || !n.vm ? "next: no long-lived VM can be proven now" : `next: ${n.vm} at ${t(n.due_at)} (${n.state === "skipped" ? "today's slot was skipped" : "scheduled"})`);
+	for (const v of f.vms) {
+		const ok = [...v.runs].reverse().find((r) => r.outcome === "ok");
+		const parts = [v.last_ok_at ? `proven ${v.last_ok_at.slice(0, 10)} (${v.age_days ?? "?"} d ago)  RPO ${dur(v.rpo_s)}  RTO ${dur(v.rto_s)}${ok ? ` (import ${dur(ok.import_s)}, boot ${dur(ok.boot_s)}, shutdown ${dur(ok.shutdown_s)})` : ""}${ok?.screenshot ? "  screenshot kept on the Mac" : ""}` : "no proof yet"];
+		if (v.last_run && v.last_run.outcome !== "ok") parts.push(`last run ${v.last_run.outcome === "failed" ? `failed${v.last_run.step ? ` at step ${v.last_run.step}` : ""}` : "interrupted"} ${v.last_run.at.slice(0, 10)}${v.last_run.plan ? ` (plan ${v.last_run.plan})` : ""}`);
+		if (v.runs.length) parts.push(`RTO history (min): ${v.runs.map((r) => (r.outcome === "ok" && r.rto_s !== null ? String(Math.round(r.rto_s / 60)) : "-")).join(", ")}`);
+		lines.push(oneLine(`${v.vm}: ${parts.join("  ")}`));
+	}
+	for (const l of f.leftovers) lines.push(oneLine(`leftover copy ${l.uuid}${l.source ? ` of ${l.source}` : ""}${l.power_state ? `, ${l.power_state.toLowerCase()}` : ""}${l.contained ? ", contained" : ""}${l.since ? `, since ${t(l.since)}` : ""}`));
+	return lines.map(oneLine);
 }
 /** `arc-gaps` (JSON form): one line per row, oldest first. Exported for tests. */
 export function formatArcGaps(j: any): string[] {
@@ -450,6 +480,10 @@ async function main(args: string[]) {
 		if (csv && typeof j?.csv === "string") out(block(j.csv).replace(/\n$/, ""));
 		else if (csv) { err(oneLine(typeof j?.error === "string" ? `arc-gaps: ${j.error}` : "arc-gaps: the agent sent no CSV")); process.exit(1); }
 		else for (const line of formatArcGaps(j)) out(line);
+	} else if (cmd === "restores") {
+		// Roadmap 2.7: read only; restore tests and clean-ups are plans the owner approves with Touch ID.
+		if (args.length) { err("usage: cli.ts restores"); process.exit(2); }
+		for (const line of formatRestores(await call("GET", "/api/view/restores"))) out(line);
 	} else if (cmd === "conversations") {
 		for (const line of formatConversations(await call("GET", "/api/conversations/list"))) out(line);
 	} else if (cmd === "archive" || cmd === "restore") {
@@ -497,7 +531,7 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

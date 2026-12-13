@@ -1,0 +1,201 @@
+// restores-view.ts: the agent's ONE reading of the broker's GET /v1/restores (roadmap 2.7, restore proofs, Task 4; spec
+// docs/superpowers/specs/2026-12-13-restore-proof-design.md, Goals and Ambitions 1-4). PURE: no clock (callers pass `now`),
+// no I/O, no model; importing it starts nothing.
+//
+// Who reads it: the `restores` duty (duties.ts), the digest's wiring (digest-wire.ts, then digest.ts / digest-extra.ts),
+// the MCP tool agent_restores (mcp.ts) and `cli.ts restores`. Each takes restoresFacts()'s output, never the raw answer.
+//
+// The broker's shape (broker/restores.ts view(), Task 3): { policy, next: { vm, due_at, reason }, vms: [{ vm, uuid,
+// last_ok_at, last_run: { at, outcome, step?, plan, reason? }, rpo_s, rto_s, age_days, runs: [last 12: { at, plan, outcome,
+// step, approval, rpo_s, import_s, boot_s, shutdown_s, rto_s, throughput_gib_min, screenshot, chain }] }], leftovers: [{ uuid,
+// name, since, power_state, contained, source, source_uuid, recorded }], proof_max_age_days, error? }.
+//
+// Text safety (AGENTS.md rule 4): the mapping is FIELD BY FIELD into fixed shapes. Numbers must be finite and >= 0, times
+// must parse (re-written as ISO), states are fixed words, ids and uuids must match their pattern. Free text is never copied:
+// last_run.reason and next.reason (a job's RESTORE_FAILED reason, a skip reason that may quote an error) are dropped; the
+// next test's state is read from next.reason only by exact patterns of the broker's own fixed sentences, into a fixed word.
+// The boot screenshot is a PNG on the Mac that nothing parses (R5): only WHETHER a run kept one is passed on.
+// A VM's name is kept only when it is of the broker's source-name shape (letters, digits, space, ".", "_", "-"; 1 to 64),
+// else the VM is labelled by its uuid, so an odd name is still counted, never dropped.
+
+/** The proof's age limit in days (spec success measure; the broker sends its own as proof_max_age_days). */
+export const PROOF_MAX_AGE_DAYS = 35;
+/** The unusual rule (ambition 4): the latest RTO above this multiple of the VM's own median, with at least UNUSUAL_MIN_RUNS
+ *  measured runs in all (the latest included). */
+export const UNUSUAL_FACTOR = 2, UNUSUAL_MIN_RUNS = 3;
+
+export type Outcome = "ok" | "failed" | "interrupted";
+export type RestoreRun = {
+	at: string; plan: string | null; outcome: Outcome; step: string | null; approval: "owner" | "policy" | null;
+	rpo_s: number | null; import_s: number | null; boot_s: number | null; shutdown_s: number | null; rto_s: number | null; throughput_gib_min: number | null;
+	/** true when the job kept a boot screenshot on the Mac (its file is never read or served by the agent) */
+	screenshot: boolean;
+	chain: { points: number | null; newest_age_s: number | null; gaps_7d: number | null } | null;
+};
+export type RestoreVm = {
+	/** the VM's name, or its uuid when the name is not of the safe shape */ vm: string; uuid: string;
+	last_ok_at: string | null; age_days: number | null; rpo_s: number | null; rto_s: number | null;
+	last_run: { at: string; outcome: Outcome; step: string | null; plan: string | null } | null;
+	/** oldest first, at most 12 (as the broker sends them) */ runs: RestoreRun[];
+};
+export type RestoreLeftover = { uuid: string; source: string | null; since: string | null; power_state: string | null; contained: boolean; recorded: boolean };
+/** next.state: card = a rotation plan is in hand (plan_status pending, approved or executing); scheduled = the next slot;
+ *  skipped = today's slot was skipped, the next try is due_at; none = no long-lived VM can be proven now (or unknown). */
+export type RestoreNext = { vm: string | null; due_at: string | null; state: "card" | "scheduled" | "skipped" | "none"; plan: string | null; plan_status: "pending" | "approved" | "executing" | null };
+export type RestoresFacts = {
+	policy: "auto" | "owner"; next: RestoreNext; vms: RestoreVm[]; leftovers: RestoreLeftover[]; max_age_days: number;
+	/** the broker could not read the VM list: vms and leftovers are empty because UNKNOWN, not because there are none */ error: boolean;
+};
+
+const isObj = (x: unknown): x is Record<string, any> => !!x && typeof x === "object" && !Array.isArray(x);
+const num = (x: unknown): number | null => (typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : null);
+const iso = (x: unknown): string | null => (typeof x === "string" && x.length <= 40 && Number.isFinite(Date.parse(x)) ? new Date(Date.parse(x)).toISOString() : null);
+const pick = (x: unknown, re: RegExp): string | null => (typeof x === "string" && re.test(x) ? x : null);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const PLAN_RE = /^p-[a-z0-9]{6,40}$/;
+const STEP_RE = /^[a-z]{1,20}$/;
+/** The broker's source-name shape (restores.ts SOURCE_NAME_RE), first character not a space. */
+const NAME_RE = /^[A-Za-z0-9._-][A-Za-z0-9 ._-]{0,63}$/;
+const outcomeOf = (x: unknown): Outcome | null => (x === "ok" || x === "failed" || x === "interrupted" ? x : null);
+/** A VM's label: its name when safe (trailing spaces trimmed), else its uuid. */
+export const vmLabel = (name: unknown, uuid: string): string => { const n = typeof name === "string" ? name.trim() : ""; return NAME_RE.test(n) ? n : uuid; };
+
+/** The next test's state, from the broker's fixed sentences only (restores.ts view(): "plan <id> waits for the owner's Touch
+ *  ID", "plan <id> is <status>", "skipped today (...) ..."). Anything else with a VM is "scheduled"; no VM is "none". */
+function nextOf(n: unknown): RestoreNext {
+	if (!isObj(n)) return { vm: null, due_at: null, state: "none", plan: null, plan_status: null };
+	const reason = typeof n.reason === "string" ? n.reason : "";
+	const vm = typeof n.vm === "string" && n.vm ? vmLabel(n.vm, "an unnamed VM") : null;
+	const due = iso(n.due_at);
+	let m = /^plan (p-[a-z0-9]{6,40}) waits for the owner's Touch ID$/.exec(reason);
+	if (m) return { vm, due_at: due, state: "card", plan: m[1], plan_status: "pending" };
+	m = /^plan (p-[a-z0-9]{6,40}) is (approved|executing)$/.exec(reason);
+	if (m) return { vm, due_at: due, state: "card", plan: m[1], plan_status: m[2] as "approved" | "executing" };
+	if (!vm) return { vm: null, due_at: due, state: "none", plan: null, plan_status: null };
+	return { vm, due_at: due, state: /^skipped today \(/.test(reason) ? "skipped" : "scheduled", plan: null, plan_status: null };
+}
+
+/**
+ * The broker's answer as RestoresFacts. Throws (a fixed message) when the answer is not the expected object at all; a row of
+ * the wrong shape is skipped (a VM row without a uuid) or its field set to null.
+ */
+export function restoresFacts(raw: unknown): RestoresFacts {
+	if (!isObj(raw)) throw new Error("the restores answer was malformed");
+	const error = typeof raw.error === "string";
+	if (!error && (!Array.isArray(raw.vms) || !Array.isArray(raw.leftovers))) throw new Error("the restores answer was malformed");
+	const vms: RestoreVm[] = [];
+	for (const v of Array.isArray(raw.vms) ? raw.vms : []) {
+		const uuid = isObj(v) ? pick(v.uuid, UUID_RE) : null;
+		if (!uuid) continue;
+		const runs: RestoreRun[] = [];
+		for (const r of Array.isArray(v.runs) ? v.runs.slice(-12) : []) {
+			const at = isObj(r) ? iso(r.at) : null, outcome = isObj(r) ? outcomeOf(r.outcome) : null;
+			if (!at || !outcome) continue;
+			const ch = isObj(r.chain) ? { points: num(r.chain.points), newest_age_s: num(r.chain.newest_age_s), gaps_7d: num(r.chain.gaps_7d) } : null;
+			runs.push({ at, plan: pick(r.plan, PLAN_RE), outcome, step: pick(r.step, STEP_RE), approval: r.approval === "owner" || r.approval === "policy" ? r.approval : null,
+				rpo_s: num(r.rpo_s), import_s: num(r.import_s), boot_s: num(r.boot_s), shutdown_s: num(r.shutdown_s), rto_s: num(r.rto_s), throughput_gib_min: num(r.throughput_gib_min),
+				screenshot: typeof r.screenshot === "string" && r.screenshot.length > 0, chain: ch });
+		}
+		const lr = isObj(v.last_run) ? v.last_run : null;
+		const lrAt = lr ? iso(lr.at) : null, lrOut = lr ? outcomeOf(lr.outcome) : null;
+		vms.push({ vm: vmLabel(v.vm, uuid), uuid, last_ok_at: iso(v.last_ok_at), age_days: num(v.age_days), rpo_s: num(v.rpo_s), rto_s: num(v.rto_s),
+			last_run: lrAt && lrOut ? { at: lrAt, outcome: lrOut, step: pick(lr!.step, STEP_RE), plan: pick(lr!.plan, PLAN_RE) } : null, runs });
+	}
+	const leftovers: RestoreLeftover[] = [];
+	for (const l of Array.isArray(raw.leftovers) ? raw.leftovers : []) {
+		const uuid = isObj(l) ? pick(l.uuid, UUID_RE) : null;
+		if (!uuid) continue;
+		const su = pick(l.source_uuid, UUID_RE);
+		leftovers.push({ uuid, source: typeof l.source === "string" && l.source ? vmLabel(l.source, su ?? "an unknown VM") : null, since: iso(l.since),
+			power_state: pick(l.power_state, /^[A-Za-z]{1,20}$/), contained: l.contained === true, recorded: l.recorded === true });
+	}
+	const maxAge = num(raw.proof_max_age_days);
+	return { policy: raw.policy === "auto" ? "auto" : "owner", next: nextOf(raw.next), vms, leftovers, max_age_days: maxAge !== null && maxAge > 0 ? maxAge : PROOF_MAX_AGE_DAYS, error };
+}
+
+// ------------------------------------------------------------------------------------------------ the duty's findings
+
+/** One standing problem: a fixed key per VM and condition (never a count or a date), the VM it concerns, and its text. */
+export type RestoreProblem = { key: string; vm: string; text: string };
+const day = (t: string | null) => (t ? t.slice(0, 10) : "an unknown day");
+
+/**
+ * The duty's findings at `now` (epoch ms): per long-lived VM, "proof:<uuid>" when its newest proof is older than the limit or
+ * missing, and "run:<uuid>" when its last run failed or was interrupted; per leftover copy, "leftover:<uuid>". The age is
+ * worked out from last_ok_at here (the broker's age_days is floored, and the rule is "older than" the limit).
+ */
+export function restoreProblems(f: RestoresFacts, now: number): RestoreProblem[] {
+	const out: RestoreProblem[] = [];
+	const limitMs = f.max_age_days * 86400_000;
+	for (const v of f.vms) {
+		const ok = v.last_ok_at ? Date.parse(v.last_ok_at) : NaN;
+		if (!Number.isFinite(ok)) out.push({ key: `proof:${v.uuid}`, vm: v.vm, text: `restore proof: ${v.vm} has no restore proof yet (each long-lived VM needs one under ${f.max_age_days} days old)` });
+		else if (now - ok > limitMs) out.push({ key: `proof:${v.uuid}`, vm: v.vm, text: `restore proof: ${v.vm}'s newest proof is ${Math.floor((now - ok) / 86400_000)} days old (${day(v.last_ok_at)}; the limit is ${f.max_age_days} days)` });
+		if (v.last_run && v.last_run.outcome !== "ok")
+			out.push({ key: `run:${v.uuid}`, vm: v.vm, text: `restore proof: the last restore test of ${v.vm} ${v.last_run.outcome === "failed" ? `failed${v.last_run.step ? ` at step ${v.last_run.step}` : ""}` : "was interrupted"} (${day(v.last_run.at)}${v.last_run.plan ? `, plan ${v.last_run.plan}` : ""})` });
+	}
+	for (const l of f.leftovers)
+		out.push({ key: `leftover:${l.uuid}`, vm: l.source ?? "host", text: `restore proof: a restore copy was left behind (${l.uuid}${l.source ? `, of ${l.source}` : ""}${l.power_state ? `, ${l.power_state.toLowerCase()}` : ""}${l.contained ? ", contained" : ""}); the owner's restore_cleanup card removes it` });
+	return out;
+}
+
+// ------------------------------------------------------------------------------------------------ figures
+
+/** The median of a non-empty list. */
+export function median(xs: number[]): number {
+	const s = [...xs].sort((a, b) => a - b), m = Math.floor(s.length / 2);
+	return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+/** A VM's measured runs: outcome ok with an RTO, oldest first. */
+const measured = (v: RestoreVm) => v.runs.filter((r) => r.outcome === "ok" && r.rto_s !== null);
+
+/** Ambition 4's unusual rule: the VMs whose LATEST measured RTO is more than UNUSUAL_FACTOR times the median of their earlier
+ *  measured runs, with at least UNUSUAL_MIN_RUNS measured runs in all. Failed, interrupted and unmeasured runs never count. */
+export function rtoDepartures(f: RestoresFacts): { vm: string; uuid: string; rto_s: number; median_s: number; earlier: number }[] {
+	const out: { vm: string; uuid: string; rto_s: number; median_s: number; earlier: number }[] = [];
+	for (const v of f.vms) {
+		const m = measured(v);
+		if (m.length < UNUSUAL_MIN_RUNS) continue;
+		const last = m[m.length - 1].rto_s!, med = median(m.slice(0, -1).map((r) => r.rto_s!));
+		if (med > 0 && last > UNUSUAL_FACTOR * med) out.push({ vm: v.vm, uuid: v.uuid, rto_s: last, median_s: med, earlier: m.length - 1 });
+	}
+	return out;
+}
+
+/** Ambition 2: the whole-host restore estimate. Each long-lived VM's latest MEASURED run (import + boot, from its own import
+ *  throughput) summed one after another; null when no VM has a measured run. Never extrapolated to VMs without one: `measured`
+ *  of `total` says how complete it is. `throughput` is the median import throughput of those runs (GiB/min), or null. */
+export function wholeHostEstimate(f: RestoresFacts): { minutes: number; measured: number; total: number; throughput: number | null } | null {
+	const latest = f.vms.map((v) => measured(v).filter((r) => r.import_s !== null && r.boot_s !== null).at(-1)).filter((r): r is RestoreRun => !!r);
+	if (!latest.length) return null;
+	const secs = latest.reduce((a, r) => a + r.import_s! + r.boot_s!, 0);
+	const tp = latest.map((r) => r.throughput_gib_min).filter((x): x is number => x !== null);
+	return { minutes: Math.max(1, Math.ceil(secs / 60)), measured: latest.length, total: f.vms.length, throughput: tp.length ? median(tp) : null };
+}
+
+/** Proofs passed under the policy switch (R1, RESTORE_POLICY=auto) in [from, to): runs approved by "policy" with outcome ok. */
+export function policyProofs(f: RestoresFacts, from: number, to: number): number {
+	let n = 0;
+	for (const v of f.vms) for (const r of v.runs) { const t = Date.parse(r.at); if (r.approval === "policy" && r.outcome === "ok" && t >= from && t < to) n++; }
+	return n;
+}
+
+// ------------------------------------------------------------------------------------------------ MCP
+
+const MCP_MAX = 8 * 1024;
+/**
+ * agent_restores: the facts only, as an allow-list (numbers, ISO times, fixed words, uuids and plan ids; names of the safe
+ * shape). No reason text, no screenshot file name. Capped at 8 KiB as sent (pretty-printed with one space): runs are cut to
+ * the last 6 and then VMs dropped from the end, with `truncated: true`. A broker that could not read its VM list says so.
+ */
+export function restoresMcpView(f: RestoresFacts) {
+	const res: any = {
+		policy: f.policy, proof_max_age_days: f.max_age_days, next: f.next,
+		...(f.error ? { unavailable: true, note: "the broker could not read the VM list: the VMs and leftovers are unknown now" } : {}),
+		vms: f.vms.map((v) => ({ ...v, runs: v.runs.map((r) => ({ ...r })) })), leftovers: f.leftovers,
+	};
+	const size = () => JSON.stringify(res, null, 1).length;
+	if (size() > MCP_MAX) { for (const v of res.vms) v.runs = v.runs.slice(-6); res.truncated = true; }
+	while (res.vms.length > 0 && size() > MCP_MAX) { res.vms = res.vms.slice(0, Math.floor(res.vms.length * 0.8)); res.truncated = true; }
+	return res;
+}

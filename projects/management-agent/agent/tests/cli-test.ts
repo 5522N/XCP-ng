@@ -15,7 +15,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { block, formatActivity, formatApprovals, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatReport, formatReports, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+import { block, formatActivity, formatApprovals, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatReport, formatReports, formatRestores, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
 // Incident reports Task 6: the console views feed `cli.ts reports [ID]` (the same /api/view routes).
 import { fixtureState, GUEST_MARKERS, REPORT_A, REPORT_B } from "./reports-view-fixture.ts";
 import { REPORT_ID_RE, reportDetailView, reportsListView } from "../src/reports-view.ts";
@@ -136,6 +136,25 @@ check("cli: availability prints figures, the open outage and the last one, one l
 	avL.length === 3 && /^lab-a.*: 99\.90% up \(7 d\)  down planned 10 min \/ unplanned 0 \/ unexplained 3  not watched 5 min  \[back since 08:10/.test(avL[0]) && /open: since 2026-12-12 08:50Z  planned \(re-classed by the owner: owner: test\), none/.test(avL[1])
 	&& /last: 2026-12-12 07:00Z to 2026-12-12 07:10Z \(10 min\)  planned, plan p-abcdefghij: Host maintenance/.test(avL[2]) && controlsIn(avL.join("\n")) === 0 && avL.every((l) => !l.includes("\n")), JSON.stringify(avL));
 check("cli: availability on an unavailable store is one line", formatAvailability({ error: "availability unavailable" }).length === 1);
+// Roadmap 2.7 (restore proofs, Task 4): `cli.ts restores` prints the broker's /v1/restores (through /api/view/restores) as
+// facts: the policy and limit, the next test, one line per long-lived VM (proof, RPO, RTO split, last run, the RTO history),
+// leftovers. No reason text and no screenshot file name (restores-view.ts drops them).
+const RU = (n: number) => `0000000${n}-0000-4000-8000-00000000000${n}`;
+const rsJ = { policy: "owner", proof_max_age_days: 35, next: { vm: "lab-c", due_at: "2026-12-16T11:00:00.000Z", reason: `no restore proof yet${ESCS}` },
+	vms: [{ vm: "lab-a", uuid: RU(1), last_ok_at: "2026-12-10T11:30:00.000Z", age_days: 3, rpo_s: 30000, rto_s: 660,
+		last_run: { at: "2026-12-12T11:30:00.000Z", outcome: "failed", step: "boot", plan: "p-abcdefghij", reason: `${FORGED}\n${ESCS}` },
+		runs: [{ at: "2026-12-03T11:30:00.000Z", outcome: "ok", import_s: 620, boot_s: 60, shutdown_s: 25, rto_s: 680 }, { at: "2026-12-10T11:30:00.000Z", outcome: "ok", import_s: 600, boot_s: 60, shutdown_s: 20, rto_s: 660, screenshot: `${RU(1)}-p-abcdefghij.png` },
+			{ at: "2026-12-12T11:30:00.000Z", outcome: "failed", step: "boot", import_s: 610, boot_s: null, rto_s: null }] },
+		{ vm: "lab-c", uuid: RU(3), last_ok_at: null, last_run: null, runs: [] }],
+	leftovers: [{ uuid: RU(9), name: `[restore test] lab-a (20261212T110000Z)${ESCS}`, since: "2026-12-12T11:40:00.000Z", power_state: "Halted", contained: false, source: "lab-a", source_uuid: RU(1), recorded: true }] };
+const rsL = formatRestores(rsJ);
+check("cli: restores prints the policy, the next test, a line per VM with RPO and the RTO split, the last run's step, the leftover; no control character or reason text",
+	rsL.length === 5 && /^restore proofs: approval by the owner; each long-lived VM needs a proof under 35 days old$/.test(rsL[0]) && /^next: lab-c at 2026-12-16 11:00Z \(scheduled\)$/.test(rsL[1])
+	&& /^lab-a: proven 2026-12-10 \(3 d ago\)  RPO 8\.3 h  RTO 11 min \(import 10 min, boot 1 min, shutdown 20 s\)  screenshot kept on the Mac  last run failed at step boot 2026-12-12 \(plan p-abcdefghij\)  RTO history \(min\): 11, 11, -$/.test(rsL[2])
+	&& /^lab-c: no proof yet$/.test(rsL[3]) && /^leftover copy 00000009-0000-4000-8000-000000000009 of lab-a, halted, since 2026-12-12 11:40Z$/.test(rsL[4])
+	&& controlsIn(rsL.join("\n")) === 0 && !/guard alert|\.png|no restore proof yet/.test(rsL.join("\n")), JSON.stringify(rsL));
+check("cli: restores on the broker's error is one line", JSON.stringify(formatRestores({ policy: "owner", next: {}, vms: [], leftovers: [], error: `x${ESCS}` })) === JSON.stringify(["restores: the broker could not read the VM list now"]));
+check("cli: restores on a malformed answer is one line", JSON.stringify(formatRestores({ vms: 3 })) === JSON.stringify(["restores: the answer was malformed"]));
 const gapL = formatArcGaps({ rows: [{ vm: "lab-a", uuid: "u", from: "2026-12-01T00:00:00.000Z", to: "", minutes: 12, cls: "unexplained", cause: "Arc agent not Connected", source: "arc-disconnected" }] });
 check("cli: arc-gaps (JSON) prints one line per row, an open one as still open", gapL.length === 1 && /2026-12-01 00:00Z to still open  lab-a  12 min  unexplained/.test(gapL[0]), JSON.stringify(gapL));
 
@@ -340,7 +359,9 @@ try {
 	check("e2e availability: asks /api/view/availability with the VM and days, prints three lines", av.code === 0 && av.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/view/availability?vm=lab-a&days=30") && av.stdout.trim().split("\n").length === 3 && controlsIn(av.stdout.replace(/\n$/, "")) === 0, JSON.stringify(av));
 	const av0 = run(["availability"], { status: 200, body: JSON.stringify(avJ) });
 	check("e2e availability: with no VM and no --days, asks for every VM over 7 days", av0.code === 0 && av0.stderr.includes("/api/view/availability?days=7"), JSON.stringify(av0));
-	for (const bad of [["availability", "--days", "14"], ["availability", "a/b"], ["arc-gaps", "--from", "yesterday"], ["arc-gaps", "extra"]]) {
+	const rs = run(["restores"], { status: 200, body: JSON.stringify(rsJ) });
+	check("e2e restores: asks /api/view/restores and prints five lines with no control character", rs.code === 0 && rs.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/view/restores") && rs.stdout.trim().split("\n").length === 5 && controlsIn(rs.stdout.replace(/\n$/, "")) === 0, JSON.stringify(rs));
+	for (const bad of [["availability", "--days", "14"], ["availability", "a/b"], ["arc-gaps", "--from", "yesterday"], ["arc-gaps", "extra"], ["restores", "lab-a"]]) {
 		const x = run(bad);
 		check(`e2e: ${bad.join(" ")} is a usage error (exit 2, no request)`, x.code === 2 && /usage: cli\.ts/.test(x.stderr) && !x.stderr.includes("STUB fetch"), JSON.stringify(x));
 	}

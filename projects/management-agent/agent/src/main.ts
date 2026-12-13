@@ -552,6 +552,8 @@ const mcp = createMcp({
 	entries: entriesOf,
 	activity: (vm, n) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, `vms/${encodeURIComponent(vm)}/activity?n=${n}`),
 	availability: (vm, days) => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, `availability?${vm ? `vm=${encodeURIComponent(vm)}&` : ""}days=${days}`),
+	// Roadmap 2.7: agent_restores (restores-view.ts maps the answer field by field).
+	restores: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "restores"),
 	// Phase 11: sandbox tools for harnesses (mcp.ts sandboxView keeps guest text out). A policy-approved plan is executed at
 	// once, as the agent's own tools do; a held operation lock (423) leaves it approved for the harness to retry.
 	sandboxes: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "sandboxes"),

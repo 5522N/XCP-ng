@@ -60,6 +60,9 @@ export const metricsLog = [];
 /** VM history and availability: "ok", "error" (the broker's { error: "availability unavailable" }) or "empty" (no VM in the answer).
  *  `log` keeps the query strings of the calls (the ui-test reads days/vm/format back). */
 export const availVariant = { v: "ok" };
+/** Restore proofs (roadmap 2.7): "ok" (the fixture), "error" (the broker's 200 with `error`: it could not read the VM list) or
+ *  "missing" (an older broker without the route: 404). */
+export const restoresVariant = { v: "ok" };
 export const availLog = [];
 
 /** A placeholder answer for /api/view/metrics, shaped like the broker's /v1/metrics: hw.inlet has ONE gap (a null in the middle),
@@ -160,6 +163,9 @@ export async function mockApi(path, opts = {}) {
 				const to = Date.parse(url.searchParams.get("to") ?? "") || Date.now(), from = Date.parse(url.searchParams.get("from") ?? "") || to - 86_400_000;
 				return json(MOCK_DIGEST.capacity(from, to));
 			}
+			case "restores":
+				if (restoresVariant.v === "missing") return json({ error: "broker: no verb /v1/restores" }, 404);
+				return json(restoresVariant.v === "error" ? { policy: "owner", proof_max_age_days: 35, next: { vm: null, due_at: null, reason: "the VM list could not be read" }, vms: [], leftovers: [], error: "fetch failed" } : MOCK_MISC.restores);
 			case "firmware": return json(fwVariant.v === "none" ? { latest: null, schedule: null } : MOCK_MISC.firmware);
 			case "vm": { const v = mockVm(name); return v ? json(v) : json({ error: `no VM called ${name}` }, 404); }
 			case "vm-inventory": { const e = MOCK_INVENTORY.vms.find((x) => x.vm === name); return e ? json(e) : json({ error: `no VM called ${name}` }, 404); }

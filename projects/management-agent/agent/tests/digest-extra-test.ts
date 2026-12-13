@@ -296,5 +296,61 @@ function sources(o: Partial<DigestSources> = {}): DigestSources {
 	check("summary: a number found only in the trends lines does not pass the check", /\b53\b/.test(j(wd.sections.trends)) && checkSummary(["The mean time to close was 53 minutes."], wd).kept.length === 0 && checkSummary(["One incident closed after 37 minutes."], wd).kept.length === 1, j(checkSummary(["The mean time to close was 53 minutes."], wd)));
 }
 
+// ------------------------------------------------------------------------------------------------ restore proofs (roadmap 2.7, Task 4)
+// The digest reads the broker's /v1/restores through restores-view.ts (RestoresFacts): coming up (the next test), waiting (a
+// restore card: the generic plan line, enriched with its VM), handled without you (proofs passed by policy), runway (the
+// whole-host restore estimate from measured runs) and an unusual-style line when a VM's RTO is over twice its own median.
+{
+	const RU = (n: number) => `0000000${n}-0000-4000-8000-00000000000${n}`;
+	const rrun = (at: string, o: Record<string, unknown> = {}) => ({ at, plan: "p-abcdefghij", outcome: "ok", step: null, approval: "owner", rpo_s: 30000, import_s: 600, boot_s: 60, shutdown_s: 20, rto_s: 660, throughput_gib_min: 2.5, screenshot: true, chain: null, ...o });
+	const RF = (o: Record<string, unknown> = {}) => ({ policy: "owner", max_age_days: 35, error: false, leftovers: [],
+		next: { vm: "vm-gamma", due_at: "2026-12-16T11:00:00.000Z", state: "scheduled", plan: null, plan_status: null },
+		vms: [
+			{ vm: "vm-alpha", uuid: RU(1), last_ok_at: "2026-12-11T11:30:00.000Z", age_days: 0, rpo_s: 30000, rto_s: 1500, last_run: { at: "2026-12-11T11:30:00.000Z", outcome: "ok", step: null, plan: "p-abcdefghij" },
+				runs: [rrun("2026-11-20T11:30:00.000Z"), rrun("2026-11-27T11:30:00.000Z", { rto_s: 700 }), rrun("2026-12-04T11:30:00.000Z"), rrun("2026-12-11T11:30:00.000Z", { approval: "policy", import_s: 1400, boot_s: 100, rto_s: 1500 })] },
+			{ vm: "vm-beta", uuid: RU(2), last_ok_at: "2026-12-01T11:30:00.000Z", age_days: 10, rpo_s: 30000, rto_s: 660, last_run: null, runs: [rrun("2026-12-01T11:30:00.000Z")] },
+			{ vm: "vm-gamma", uuid: RU(3), last_ok_at: null, age_days: null, rpo_s: null, rto_s: null, last_run: null, runs: [] },
+		], ...o });
+	const d = buildDigest("since", FROM, TO, sources({ restores: RF() as any, waiting: { plans: [{ id: "p-rrrr1111", verb: "restore_test", vm: "vm-gamma" }] } as any }));
+	const up = texts(d.sections.coming_up), wt = texts(d.sections.waiting), rw = texts(d.sections.runway), un = texts(d.sections.unusual), hd = texts(d.sections.handled);
+	check("restores: coming up names the next test's VM and its slot (local time)", up.includes("Next restore test: vm-gamma, 16 Dec 11:00."), j(up));
+	check("restores: the next test is not counted as due soon (it is always within the week) and is not a start-here item",
+		d.headline.due_soon === buildDigest("since", FROM, TO, sources()).headline.due_soon && !(d.start_here ?? []).some((l) => /restore test/i.test(l)), j([d.headline, d.start_here]));
+	check("restores: a waiting restore card keeps the generic line, with its VM, and still leads start-here",
+		wt.includes("Plan p-rrrr1111 (restore_test, vm-gamma) waits for your Touch ID") && (d.start_here ?? [])[0] === "Plan p-rrrr1111 (restore_test, vm-gamma) waits for your Touch ID" && d.headline.approvals_waiting === 1, j([wt, d.start_here]));
+	check("restores: runway gives the whole-host estimate from the measured runs, k of n when not all are measured (no extrapolation)",
+		rw.some((l) => /^Long-lived VMs measured so far \(2 of 3\) back in about 36 minutes from local backups, one after another/.test(l) && /median import 2\.5 GiB\/min/.test(l)), j(rw));
+	const all = buildDigest("daily", FROM, TO, sources({ restores: RF({ vms: RF().vms.slice(0, 2) }) as any }));
+	check("restores: every long-lived VM measured reads 'All long-lived VMs back in about N minutes from local backups'", texts(all.sections.runway).some((l) => /^All long-lived VMs back in about 36 minutes from local backups/.test(l)), j(texts(all.sections.runway)));
+	const nom = buildDigest("daily", FROM, TO, sources({ restores: RF({ vms: [RF().vms[2]] }) as any }));
+	check("restores: no estimate without a measured run", !texts(nom.sections.runway).some((l) => /back in about/.test(l)), j(texts(nom.sections.runway)));
+	const capOff = buildDigest("daily", FROM, TO, sources({ restores: RF() as any, capacity: { unreadable: "metrics off" } as any }));
+	check("restores: the estimate still shows when the capacity figures cannot be read", texts(capOff.sections.runway).some((l) => /back in about 36 minutes/.test(l)) && /^Could not read the runway figures/.test(texts(capOff.sections.runway)[0]), j(texts(capOff.sections.runway)));
+	check("restores: unusual: vm-alpha's latest RTO (25 min) is over twice its usual (median of 3 earlier runs, 11 min)",
+		un.some((l) => /^Restore test of vm-alpha took 25 min, over twice its usual 11 min \(median of 3 earlier runs\)\.$/.test(l)), j(un));
+	const ul = (d.sections.unusual!.lines as any[]).find((l) => /Restore test of vm-alpha/.test(lineText(l)));
+	check("restores: the unusual line carries its own key and stays out of the console's sparkline list", ul?.key === `restore-rto:${RU(1)}` && !(d.unusual_list ?? []).some((u: any) => /restore/.test(JSON.stringify(u))), j([ul, d.unusual_list]));
+	const quiet = buildDigest("daily", FROM, TO, sources({ restores: RF() as any, capacity: CAP({ unusual: [], unusual_status: { state: "judged", judged: 25 } }) as any }));
+	check("restores: with no metric departure, the restore line replaces the 'Nothing unusual' filler", JSON.stringify(texts(quiet.sections.unusual)) === JSON.stringify(["Restore test of vm-alpha took 25 min, over twice its usual 11 min (median of 3 earlier runs)."]), j(texts(quiet.sections.unusual)));
+	const uoff = buildDigest("daily", FROM, TO, sources({ restores: RF() as any, capacity: { unreadable: "metrics off" } as any }));
+	check("restores: the unusual line shows when the capacity figures cannot be read", texts(uoff.sections.unusual).length === 2 && /^Could not read unusual departures/.test(texts(uoff.sections.unusual)[0]), j(texts(uoff.sections.unusual)));
+	check("restores: handled without you counts the proofs passed by policy in the window", hd.includes("Proved 1 restore by policy (a restore test the rotation ran without your Touch ID)."), j(hd));
+	const none = buildDigest("daily", FROM, TO, sources());
+	check("restores: without the source (an older wiring) no section changes", !JSON.stringify(none.sections).match(/[Rr]estore/), j(none.sections));
+	const ur = buildDigest("daily", FROM, TO, sources({ restores: { unreadable: "the broker answered HTTP 404" } as any }));
+	const urAll = Object.values(ur.sections).flatMap((s: any) => texts(s)).filter((l: string) => /restore/i.test(l));
+	check("restores: an unreadable source gives ONE line, in coming up", urAll.length === 1 && texts(ur.sections.coming_up).includes("Could not read the restore tests: the broker answered HTTP 404."), j(urAll));
+	const cardP = buildDigest("daily", FROM, TO, sources({ restores: RF({ next: { vm: "vm-gamma", due_at: "2026-12-12T09:00:00.000Z", state: "card", plan: "p-rrrr1111", plan_status: "pending" } }) as any }));
+	check("restores: a card waiting for Touch ID adds no coming-up line (it is in waiting)", !texts(cardP.sections.coming_up).some((l) => /restore/i.test(l)), j(texts(cardP.sections.coming_up)));
+	const cardX = buildDigest("daily", FROM, TO, sources({ restores: RF({ next: { vm: "vm-gamma", due_at: "2026-12-12T09:00:00.000Z", state: "card", plan: "p-rrrr1111", plan_status: "executing" } }) as any }));
+	check("restores: a running restore test says so in coming up", texts(cardX.sections.coming_up).includes("Restore test of vm-gamma is running now (plan p-rrrr1111)."), j(texts(cardX.sections.coming_up)));
+	const sk = buildDigest("daily", FROM, TO, sources({ restores: RF({ next: { vm: "vm-gamma", due_at: "2026-12-13T11:00:00.000Z", state: "skipped", plan: null, plan_status: null } }) as any }));
+	check("restores: a skipped slot says so, without the broker's reason", texts(sk.sections.coming_up).includes("Next restore test: vm-gamma, 13 Dec 11:00 (today's slot was skipped)."), j(texts(sk.sections.coming_up)));
+	const nn = buildDigest("daily", FROM, TO, sources({ restores: RF({ next: { vm: null, due_at: null, state: "none", plan: null, plan_status: null } }) as any }));
+	check("restores: no VM to prove is a filler line (no marker)", texts(nn.sections.coming_up).includes("Next restore test: none can be proven now.") && isFiller("Next restore test: none can be proven now."), j(texts(nn.sections.coming_up)));
+	const odd = buildDigest("daily", FROM, TO, sources({ restores: RF({ next: { vm: "vm\u001b[2J<b>x", due_at: "2026-12-16T11:00:00.000Z", state: "scheduled", plan: null, plan_status: null } }) as any }));
+	check("restores: a VM label's control characters never reach a line", !/\u001b/.test(JSON.stringify(odd.sections.coming_up)), j(texts(odd.sections.coming_up)));
+}
+
 console.log(fails ? `${fails} FAILED` : "ALL PASS");
 process.exit(fails ? 1 : 0);

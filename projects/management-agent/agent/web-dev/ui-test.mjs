@@ -468,6 +468,39 @@ check("availability cell: planned downtime never paints the figure; unplanned do
 await ev(`(window.__mock.availVariant.v = "ok", document.querySelector('.tabs [data-tab="backups"]').click(), true)`); await wait(400);
 await ev(`document.querySelector('.tabs [data-tab="fleet"]').click(), true`); await wait(900);
 
+// Roadmap 2.7 (restore proofs, Task 4): the Backups tab's | RESTORE PROOFS section (panels.js restoresBlock) from the fixture
+// (fixtures.js MOCK_MISC.restores): one proof card per long-lived VM, the RTO split, a 12-run sparkline, the failed step, the
+// leftover copy, the next test; every value as text; the screenshot named, never shown; an older broker and a broker that could
+// not read its VM list give one hint and the tab still draws.
+await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); await wait(900);
+check("restores: the section follows the backup runs, with one proof card per long-lived VM (3)",
+	(await ev(`document.querySelectorAll("#tab-backups #restores .rp-card").length`)) === 3 && (await ev(`[...document.querySelectorAll("#tab-backups .section-label")].map((l) => l.textContent).join()`)) === "jobs,recent runs,restore proofs");
+check("restores: the proven card shows last proof, RPO, RTO (import + boot), its age, and the RTO split as three parts summing to the whole",
+	/proven/.test(await ev(`document.querySelector("#rp-0 .rp-head .status.ok")?.textContent ?? ""`)) && /8\.3 h/.test(await ev(`document.querySelector("#rp-0 .rp-stats").textContent`)) && /12 min/.test(await ev(`document.querySelector("#rp-0 .rp-stats").textContent`)) && /3 d ago\d{4}\.\d\d\.\d\d/.test(await ev(`document.querySelector("#rp-0 .rp-stats").textContent`))
+	&& (await ev(`document.querySelectorAll("#rp-0 .rp-split i").length`)) === 3 && Math.abs((await ev(`[...document.querySelectorAll("#rp-0 .rp-split i")].reduce((a, e) => a + parseFloat(e.style.width), 0)`)) - 100) < 0.01
+	&& /import 11 min · boot 1 min · shutdown 25 s/.test(await ev(`document.querySelector("#rp-0 .rp-legend").textContent`)));
+check("restores: a 12-run RTO sparkline in the SVG namespace, its failed run a gap (two path moves)",
+	(await ev(`document.querySelector("#rp-0 .rp-trend svg.spark")?.namespaceURI`)) === "http://www.w3.org/2000/svg" && /last 12 runs/.test(await ev(`document.querySelector("#rp-0 .rp-trend").textContent`))
+	&& (await ev(`(document.querySelector("#rp-0 .rp-trend path.spark-line")?.getAttribute("d").match(/M/g) ?? []).length`)) === 2);
+check("restores: the failed card shows the step it died at and its plan, in the error tone",
+	(await ev(`document.querySelector("#rp-1")?.classList.contains("rp-tone-fail") ?? false`)) === true && /failed at step boot · \d{4}\.\d\d\.\d\d \d\d:\d\d · p-mockrst002/.test(await ev(`document.querySelector("#rp-1 .rp-failstep")?.textContent ?? ""`)));
+check("restores: a never-proven VM reads 'no proof yet', a dash for RPO and RTO, and 'no measured run yet'",
+	/no proof yet/.test(await ev(`document.querySelector("#rp-2 .rp-head").textContent`)) && (await ev(`document.querySelector("#rp-2")?.classList.contains("rp-tone-warn") ?? false`)) === true && /never/.test(await ev(`document.querySelector("#rp-2 .rp-stats").textContent`)) && /no measured run yet/.test(await ev(`document.querySelector("#rp-2 .rp-legend").textContent`)));
+check("restores: names and copies stay text (a <b> in a name is not an element); the screenshot is named, never shown",
+	(await ev(`document.querySelectorAll("#restores b, #restores img").length`)) === 0 && /<b>x<\/b>/.test(await ev(`document.querySelector("#rp-2 .rp-name").textContent`)) && /boot screenshot kept on the Mac/.test(await ev(`document.querySelector("#rp-0 .rp-foot").textContent`))
+	&& /backup chain 7 points, 0 gaps in 7 days/.test(await ev(`document.querySelector("#rp-0 .rp-foot").textContent`)));
+check("restores: the leftover copy is listed with its state, and the next test with its VM",
+	/\[restore test\] db-01 \(20261212T110000Z\) · halted/.test(await ev(`document.querySelector("#rp-leftovers")?.textContent ?? ""`)) && /^wide-01 · 2026\.12\.16 11:00$/.test(await ev(`document.querySelector("#rp-next").textContent`)));
+await ev(`(window.__mock.restoresVariant.v = "error", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); await wait(900);
+check("restores: a broker that could not read its VM list gives one hint, the backup jobs still draw",
+	/could not read the VM list/.test(await ev(`document.querySelector("#restores .hint.err")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#restores .rp-card").length`)) === 0 && (await ev(`document.querySelectorAll("#tab-backups tbody tr").length`)) >= 3);
+await ev(`(window.__mock.restoresVariant.v = "missing", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="backups"]').click(), true`); await wait(900);
+check("restores: an older broker without the route: one hint, no error callout", /not available from the broker yet/.test(await ev(`document.querySelector("#restores .hint")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#tab-backups .callout.error").length`)) === 0);
+await ev(`(window.__mock.restoresVariant.v = "ok", true)`);
+
 // ---- Incident reports (roadmap 2.3, Task 6): the Watch tab's | REPORTS list and the report view with its swimlane timeline.
 // Fixtures (web-dev/fixtures.js MOCK_REPORTS): A closed on lab-a and lab-b with every kind of mark and a next-step verb;
 // B open on the host with no facts yet; C a closed known pattern with no verb. Guest text carries markup on purpose.

@@ -29,6 +29,7 @@ import type { Report } from "./reports.ts";
 import { clean, dayOf, decisionsSection, fmt, handledSection, handledWithoutYou, isNum, isObj, isResolved, lineText, runwaySection, startHere, str, trendsOf, unusualSection, when,
 	type Decision, type Line, type TrendsData, type TrendsSource, type Unusual } from "./digest-extra.ts";
 import { basicLineProblem, DUTIES_DISTINCT, DUTIES_ORDINARY, DUTY_WORDS, dutyMatchers, num, token } from "./reports-insight.ts";
+import type { RestoresFacts } from "./restores-view.ts";
 
 // ------------------------------------------------------------------------------------------------ types
 
@@ -72,8 +73,8 @@ export type DigestSources = {
 	autopilot: Src<Listed<{ at: string; runbook: string; vm?: string }>>;
 	/** Guard containments (broker records). */
 	guard: Src<Listed<{ at: string; vm: string }>>;
-	/** Plans awaiting the owner's Touch ID. */
-	waiting: Src<{ plans: { id: string; verb: string }[] }>;
+	/** Plans awaiting the owner's Touch ID. `vm` (roadmap 2.7): the VM a restore_test card would prove, named in its line. */
+	waiting: Src<{ plans: { id: string; verb: string; vm?: string }[] }>;
 	/** Plans held for quiet hours (`held_until`, ISO). */
 	heldPlans: Src<{ id: string; verb: string; held_until: string }[]>;
 	/** Open ledger entries not acknowledged (one per recurring alert, with its duty). */
@@ -104,6 +105,10 @@ export type DigestSources = {
 	decisions?: Src<Decision[]>;
 	/** Task 6b, ambition 4: the 12-week read for the weekly trends (weekly digests only; digest-wire.ts). */
 	trends?: Src<TrendsSource>;
+	/** Roadmap 2.7 (restore proofs): GET /v1/restores through restores-view.ts restoresFacts (digest-wire.ts). Absent (an older
+	 *  wiring, the pure tests) says nothing anywhere; unreadable gives ONE line, in coming up. Read by coming up (the next test),
+	 *  unusual (an RTO over twice its median), runway (the whole-host estimate) and handled (proofs passed by policy). */
+	restores?: Src<RestoresFacts>;
 };
 
 /** A section. A line is plain text, or (once digest-wire.ts ran digest-extra.ts markLines on a stored digest) `{ text, mark }`. */
@@ -227,8 +232,9 @@ function waitingOf(src: DigestSources): { section: Section; approvals: number | 
 	const pb = problem(src.waiting, "object", "plans");
 	let approvals: number | null = null, held: number | null = null, alerts: number | null = null, duties: string[] | null = null;
 	if (pb) { lines.push(unreadableLine("plans waiting for approval", pb)); anyBad = true; }
-	else { const ps = (src.waiting as { plans: { id: string; verb: string }[] }).plans.filter(isObj); approvals = ps.length;
-		for (const p of ps) lines.push(`Plan ${clean(p.id, 40)} (${clean(p.verb, 40)}) waits for your Touch ID`); }
+	else { const ps = (src.waiting as { plans: { id: string; verb: string; vm?: string }[] }).plans.filter(isObj); approvals = ps.length;
+		// A restore card names the VM it would prove (roadmap 2.7); the line keeps its ending (startHere matches it).
+		for (const p of ps) lines.push(`Plan ${clean(p.id, 40)} (${clean(p.verb, 40)}${str(p.vm) && p.vm ? `, ${clean(p.vm, 64)}` : ""}) waits for your Touch ID`); }
 	const hb = problem(src.heldPlans, "array");
 	if (hb) { lines.push(unreadableLine("plans held for quiet hours", hb)); anyBad = true; }
 	else { const hs = (src.heldPlans as { id: string; verb: string; held_until: string }[]).filter(isObj); held = hs.length;
@@ -378,8 +384,24 @@ function comingUpOf(src: DigestSources, to: number): { section: Section; due: nu
 			if (bits.length) { lines.push(`${clean(v.vm, 63)}: ${bits.join(", ")}.`); due++; }
 		}
 	});
+	lines.push(...restoreComingUp(src.restores));
 	if (!lines.length) lines.push(`Nothing due in the next ${COMING_DAYS} days.`);
 	return { section: { lines: capLines(lines, "items") }, due };
+}
+
+/**
+ * Roadmap 2.7: the next restore test, in fixed words (never the broker's reason text). Not counted in `due` (a weekly test is
+ * always within the week) and never a start-here item (digest-extra.ts startHere). A card waiting for Touch ID adds nothing here
+ * (it is in "waiting"). The ONE line for an unreadable source is written here, so no other section repeats it.
+ */
+function restoreComingUp(r: unknown): string[] {
+	if (r === undefined) return [];
+	if (isObj(r) && str(r.unreadable)) return [`Could not read the restore tests: ${clean(r.unreadable) || "no reason given"}.`];
+	if (!isObj(r) || !isObj(r.next)) return ["Could not read the restore tests: the answer was malformed."];
+	const n = (r as RestoresFacts).next, vm = clean(n.vm, 64) || "a VM";
+	if (n.state === "card") return n.plan_status === "pending" ? [] : [`Restore test of ${vm} is ${n.plan_status === "executing" ? "running now" : "approved and starting"} (plan ${clean(n.plan, 44)}).`];
+	if (n.state === "none" || !n.vm) return ["Next restore test: none can be proven now."];
+	return [`Next restore test: ${vm}, ${when(ms(n.due_at))}${n.state === "skipped" ? " (today's slot was skipped)" : ""}.`];
 }
 
 // ------------------------------------------------------------------------------------------------ spoken line
@@ -458,12 +480,12 @@ export function buildDigest(kind: DigestKind, from: number, to: number, src: Dig
 	const inc = incidentsOf(s, from, to), w = waitingOf(s), g = guestsOf(s), bk = backupsOf(s), cap = capacityOf(s, kind === "weekly"), up = comingUpOf(s, to);
 	const waitingSection = w.section;
 	// Task 6b, ambitions 1-5 (digest-extra.ts), after the spec's seven in this order; trends in the weekly digest only.
-	const unusual = unusualSection(s.capacity), trends = kind === "weekly" ? trendsOf(s, to) : null;
+	const unusual = unusualSection(s.capacity, s.restores), trends = kind === "weekly" ? trendsOf(s, to) : null;
 	const d: Digest = {
 		version: 1, kind, from, to, built: Number.isFinite(built) ? new Date(built).toISOString() : "",
 		headline: { incidents_opened: inc.opened, incidents_closed: inc.closed, serious: inc.serious, approvals_waiting: w.approvals, due_soon: up.due },
 		sections: { incidents: inc.section, changes: changesOf(s, from, to), waiting: waitingSection, guests: g.section, backups: bk.section, capacity: cap.section, coming_up: up.section,
-			unusual: unusual.section, runway: runwaySection(s.capacity), handled: handledSection(handledWithoutYou(s, from, to)), ...(trends ? { trends: trends.section } : {}),
+			unusual: unusual.section, runway: runwaySection(s.capacity, s.restores), handled: handledSection(handledWithoutYou(s, from, to)), ...(trends ? { trends: trends.section } : {}),
 			decisions: decisionsSection(s.decisions, to) },
 		spoken: spokenOf(kind, inc, w, g, bk, cap),
 		summary: null,

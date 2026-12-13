@@ -569,3 +569,31 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 .dg-wk { fill: var(--data-muted-3); }
 .dg-wk-now { fill: var(--data-accent); }
 .dg-wk-none { stroke: var(--data-muted-3); stroke-width: 1; stroke-dasharray: 1 2; }
+
+/* ---- restore proofs (roadmap 2.7, panels.js restoresBlock): the Backups tab's proof cards. Tokens only; widths of the RTO split
+   are set through the CSSOM (no style attribute: CSP). Data colours follow the house rule: grey parts, one lime highlight (boot,
+   the part that proves the guest came up). ---- */
+.rp-meta { display: grid; grid-template-columns: auto 1fr; gap: var(--sp-1) var(--sp-4); align-items: baseline; margin: var(--sp-2) 0 var(--sp-4); font-size: var(--body-sm-size); }
+#rp-leftovers { margin-bottom: var(--sp-4); }
+.rp-left { font-size: var(--mono-sm-size); overflow-wrap: anywhere; }
+.rp-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: var(--sp-4); }
+.rp-card { border: var(--rule); border-radius: var(--r-md); background: var(--surface); padding: var(--sp-3) var(--sp-4); display: grid; gap: var(--sp-3); min-width: 0; }
+.rp-card.rp-tone-fail { border-left: 2px solid var(--error); }
+.rp-card.rp-tone-warn { border-left: 2px solid var(--warning); }
+.rp-head { display: flex; justify-content: space-between; align-items: baseline; gap: var(--sp-3); }
+.rp-name { font-size: var(--title-sm-size); overflow-wrap: anywhere; }
+.rp-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 var(--sp-3); }
+.rp-stat { display: grid; gap: var(--sp-1); }
+.rp-stat .value { font-size: 20px; line-height: 1; font-variant-numeric: tabular-nums lining-nums; }
+.rp-stat .delta { font-family: var(--font-mono); font-size: var(--mono-sm-size); color: var(--muted); }
+.rp-splitrow { display: grid; gap: var(--sp-1); }
+.rp-split { display: flex; height: 6px; background: var(--surface-strong); border-radius: var(--r-xs); overflow: hidden; }
+.rp-split i { display: block; height: 100%; }
+.rp-split .rp-import { background: var(--data-muted-3); }
+.rp-split .rp-boot { background: var(--data-accent); }
+.rp-split .rp-shutdown { background: var(--data-muted-1); }
+.rp-legend { font-size: var(--mono-sm-size); color: var(--ink-2); }
+.rp-trend { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); }
+.rp-trend .spark { width: 120px; height: 22px; }
+.rp-failstep { font-size: var(--mono-sm-size); color: var(--error-text); overflow-wrap: anywhere; }
+.rp-foot { font-size: var(--mono-sm-size); }

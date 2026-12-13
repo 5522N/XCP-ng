@@ -32,6 +32,7 @@ import { buildDigest, checkSummary, summaryPrompt, type Capacity, type Digest, t
 import { DECISION_ID_RE, DECISION_SEED, DECISION_TEXT_MAX, isoDateOk, markLines, type Decision, type TrendsSource } from "./digest-extra.ts";
 import type { Report } from "./reports.ts";
 import { localStamp } from "./digest-view.ts";
+import { restoresFacts, vmLabel as restoreLabel } from "./restores-view.ts";
 
 // ------------------------------------------------------------------------------------------------ types and constants
 
@@ -222,6 +223,16 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 	const plansP = get(`plans?${win}`).then((x) => body(x));
 	const patchP = get("patch-status").then((x) => body(x));
 	plansP.catch(() => {}); patchP.catch(() => {}); // each consumer below handles the rejection itself
+	// Roadmap 2.7 (restore proofs): /v1/restores through restores-view.ts (field by field; reasons and file names dropped), read
+	// alongside the others. A broker error keeps its fixed reason (reasonOf); the broker's 200 { error } (it could not read the
+	// VM list) is unreadable with a fixed reason, never an empty rotation.
+	const restoresP = source(async () => {
+		const raw = await get("restores");
+		let f;
+		try { f = restoresFacts(raw); } catch { throw new Malformed("the answer was malformed"); }
+		if (f.error) throw new Malformed("the broker could not read the VM list");
+		return f;
+	});
 
 	const [reports, plans, waiting, heldPlans, patch, autopilot, guard, ledgerOpen, dutiesNotOk, availability, arcGaps, backups, capacity,
 		patchDay, firmware, xoUpdates, sandboxesExpiring, inventory] = await Promise.all([
@@ -245,8 +256,13 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		source(async () => {
 			const b = await plansP;
 			if (!Array.isArray(b.plans)) throw new Malformed("the answer was malformed");
-			// Waiting at the window's end: a pending plan whose approval had not expired by then.
-			return { plans: b.plans.filter((p: any) => isObj(p) && p.status === "pending" && str(p.id) && str(p.verb) && Date.parse(p.expires) > to).map((p: any) => ({ id: p.id as string, verb: p.verb as string })) };
+			// Waiting at the window's end: a pending plan whose approval had not expired by then. A restore card (roadmap 2.7) also
+			// names the VM it would prove: its resolved name, through restores-view.ts's label rule (a name of the broker's source
+			// shape, spaces allowed; anything else is left out rather than copied).
+			return { plans: b.plans.filter((p: any) => isObj(p) && p.status === "pending" && str(p.id) && str(p.verb) && Date.parse(p.expires) > to).map((p: any) => {
+				const vm = p.verb === "restore_test" && str(p.resolved?.vm) ? restoreLabel(p.resolved.vm, "") : "";
+				return { id: p.id as string, verb: p.verb as string, ...(vm ? { vm } : {}) };
+			}) };
 		}),
 		source(async () => {
 			const b = await plansP;
@@ -399,6 +415,7 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 				...(typeof v.patch?.security === "number" && Number.isFinite(v.patch.security) ? { security_updates: v.patch.security } : {}) }));
 		}),
 	]);
+	const restores = await restoresP;
 	// Task 6b, ambition 5: the owner's decisions (in-process, from decisions.json).
 	const decisions = await source(async () => {
 		if (!deps.decisions) throw new Malformed("decisions are not wired in");
@@ -424,7 +441,7 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		return { weeks, outages, ...(b.outages.length >= OUTAGES_ROUTE_MAX ? { truncated: true } : {}) };
 	}) : undefined;
 	return { reports, plans, waiting, heldPlans, patch, autopilot, guard, ledgerOpen, dutiesNotOk, availability, arcGaps, backups, capacity,
-		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, ...(trends ? { trends } : {}) } as DigestSources;
+		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, restores, ...(trends ? { trends } : {}) } as DigestSources;
 }
 
 /** The broker's outage route's row cap (availability-wire.ts MAX_ROUTE_OUTAGES). */

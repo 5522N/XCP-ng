@@ -363,14 +363,85 @@ export function renderArcGaps() {
 	return el;
 }
 
+// ---- restore proofs (roadmap 2.7, Task 4): the | RESTORE PROOFS section of the Backups tab --------------------------------
+// The broker's GET /v1/restores through the agent's view (ui.ts VIEW_VERBS "restores"): per long-lived VM a proof card (last
+// proof and its age, RPO, RTO split into import / boot / shutdown, a 12-run sparkline of RTO, the step a failed run died at,
+// the backup chain the job read), the next test, the approval policy, and any restore copy left behind. Every value is set as
+// TEXT (h's `text`, textContent), numbers are checked with Number.isFinite, and nothing site-specific lives here. The boot
+// screenshot is a PNG kept on the Mac beside the ledger; the agent has no route that serves it, so the card says so instead of
+// showing it (it is never parsed, R5). An older broker without the route (404) or a broker that could not read its VM list
+// gets one hint line and the rest of the tab still draws.
+const fin = (n) => typeof n === "number" && Number.isFinite(n);
+/** Seconds as a short figure: "45 s", "11 min", "8.3 h"; "—" for none. */
+const rpDur = (s) => (!fin(s) ? "—" : s < 60 ? `${Math.round(s)} s` : s < 3600 ? `${Math.round(s / 60)} min` : `${Math.round(s / 360) / 10} h`);
+function restoresBlock(r) {
+	const label = h("div", { class: "section-label", text: "restore proofs" });
+	if (!r || typeof r !== "object") return h("div", { id: "restores" }, label, h("div", { class: "hint", text: "Restore proofs are not available from the broker yet." }));
+	if (typeof r.error === "string") return h("div", { id: "restores" }, label, h("div", { class: "hint err", text: "Restore proofs are not available now: the broker could not read the VM list." }));
+	const vms = Array.isArray(r.vms) ? r.vms.filter((v) => v && typeof v === "object") : [];
+	const left = Array.isArray(r.leftovers) ? r.leftovers.filter((l) => l && typeof l === "object") : [];
+	const maxAge = fin(r.proof_max_age_days) ? r.proof_max_age_days : 35;
+	// The next test, in fixed words: the broker's reason sentence is shown only when it is one of its fixed card sentences.
+	const n = r.next && typeof r.next === "object" ? r.next : {};
+	const card = /^plan p-[a-z0-9]{6,40} (waits for the owner's Touch ID|is approved|is executing)$/.test(String(n.reason ?? "")) ? String(n.reason) : null;
+	const nextText = card ? `${String(n.vm ?? "?")}: ${card.replace("the owner's", "your")}` : n.vm ? `${String(n.vm)} · ${fmtDate(n.due_at)}${/^skipped today/.test(String(n.reason ?? "")) ? " · today's slot was skipped" : ""}` : "no long-lived VM can be proven now";
+	const head = h("div", { class: "rp-meta" },
+		h("span", { class: "label muted", text: "next test" }), h("span", { id: "rp-next", class: "mono", text: nextText }),
+		h("span", { class: "label muted", text: "approval" }), h("span", { class: "mono", text: r.policy === "auto" ? "by policy" : "your Touch ID" }),
+		h("span", { class: "label muted", text: "limit" }), h("span", { class: "mono", text: `proof under ${maxAge} days` }));
+	const leftovers = left.length ? h("div", { id: "rp-leftovers", class: "callout warn" }, h("span", { class: "label", text: "left behind" }),
+		h("div", {}, ...left.map((l) => h("div", { class: "mono rp-left", text: `${String(l.name ?? l.uuid ?? "a copy")}${l.power_state ? ` · ${String(l.power_state).toLowerCase()}` : ""}${l.contained ? " · contained" : ""}${l.since ? ` · since ${fmtDate(l.since)}` : ""}` })),
+			h("div", { class: "hint", text: "Never removed automatically: a restore_cleanup card waits for your Touch ID." }))) : null;
+	const cards = vms.map((v, i) => rpCard(v, i, maxAge));
+	return h("div", { id: "restores" }, label, head, leftovers,
+		vms.length ? h("div", { class: "rp-grid" }, cards) : h("div", { class: "hint", text: "No long-lived VM in the rotation." }));
+}
+/** One VM's proof card. */
+function rpCard(v, i, maxAge) {
+	const runs = (Array.isArray(v.runs) ? v.runs : []).filter((x) => x && typeof x === "object").slice(-12);
+	const okRuns = runs.filter((x) => x.outcome === "ok");
+	const lastOk = okRuns[okRuns.length - 1] ?? null;
+	const lr = v.last_run && typeof v.last_run === "object" ? v.last_run : null;
+	const age = fin(v.age_days) ? v.age_days : null;
+	const failed = lr && lr.outcome !== "ok";
+	const stale = !v.last_ok_at || (age !== null && age > maxAge);
+	const tone = failed ? "fail" : stale ? "warn" : "ok";
+	const word = failed ? (lr.outcome === "failed" ? "failed" : "interrupted") : !v.last_ok_at ? "no proof yet" : stale ? "proof too old" : "proven";
+	const stat = (k, val, sub) => h("div", { class: "rp-stat" }, h("div", { class: "label muted", text: k }), h("div", { class: "value num", text: val }), sub ? h("div", { class: "delta", text: sub }) : null);
+	// RTO split: import, boot and shutdown of the run that proved the VM, as a bar of three parts (widths through the CSSOM).
+	const parts = lastOk ? [["import", lastOk.import_s], ["boot", lastOk.boot_s], ["shutdown", lastOk.shutdown_s]].filter(([, s]) => fin(s)) : [];
+	const total = parts.reduce((a, [, s]) => a + s, 0);
+	const bar = h("div", { class: "rp-split", role: "img", "aria-label": parts.map(([k, s]) => `${k} ${rpDur(s)}`).join(", ") || "no measured run" },
+		...parts.map(([k]) => h("i", { class: `rp-${k}` })));
+	if (total > 0) [...bar.children].forEach((el, k) => { el.style.width = `${(100 * parts[k][1]) / total}%`; });
+	// A sparkline of RTO over the last runs: one point per run (minutes), a failed or unmeasured run is a gap.
+	const pts = runs.map((x, k) => [k, x.outcome === "ok" && fin(x.rto_s) ? x.rto_s / 60 : null]);
+	const chain = lastOk?.chain && typeof lastOk.chain === "object" ? lastOk.chain : null;
+	return h("div", { class: `rp-card rp-tone-${tone}`, id: `rp-${i}`, "data-vm": String(v.vm ?? "") },
+		h("div", { class: "rp-head" }, h("span", { class: "rp-name", text: String(v.vm ?? v.uuid ?? "?") }), h("span", { class: `status ${tone}`, text: word })),
+		h("div", { class: "rp-stats" },
+			// The age is the figure (it is what the 35-day rule judges); the date sits under it (a full date does not fit a third).
+			stat("last proof", v.last_ok_at ? (age !== null ? `${age} d ago` : "?") : "never", v.last_ok_at ? fmtDate(v.last_ok_at).slice(0, 10) : null),
+			stat("rpo", rpDur(v.rpo_s), "restore point age"),
+			stat("rto", rpDur(v.rto_s), "import + boot")),
+		h("div", { class: "rp-splitrow" }, bar, h("div", { class: "rp-legend mono", text: parts.length ? parts.map(([k, s]) => `${k} ${rpDur(s)}`).join(" · ") : "no measured run yet" })),
+		h("div", { class: "rp-trend" }, h("span", { class: "label muted", text: `rto · last ${runs.length} run${runs.length === 1 ? "" : "s"}` }), sparkline(pts, { w: 120, h: 22, label: "restore time of each run, failed runs as gaps" })),
+		failed ? h("div", { class: "rp-failstep mono", text: `last run ${lr.outcome === "failed" ? `failed at step ${String(lr.step ?? "?")}` : "was interrupted"} · ${fmtDate(lr.at)}${lr.plan ? ` · ${String(lr.plan)}` : ""}` }) : null,
+		h("div", { class: "rp-foot hint" },
+			chain && fin(chain.points) ? `backup chain ${chain.points} point${chain.points === 1 ? "" : "s"}${fin(chain.gaps_7d) ? `, ${chain.gaps_7d} gap${chain.gaps_7d === 1 ? "" : "s"} in 7 days` : ""}` : "backup chain not read yet",
+			lastOk && typeof lastOk.screenshot === "string" && lastOk.screenshot ? " · boot screenshot kept on the Mac" : ""));
+}
+
 export async function renderBackups() {
-	const b = await view("backups");
+	// The restore proofs are optional (an older broker has no /v1/restores): their section says so when the read fails.
+	const [b, rs] = await Promise.all([view("backups"), view("restores").catch(() => null)]);
 	$("#tab-backups").replaceChildren(
 		h("div", { class: "section-label", text: "jobs" }),
 		h("dl", {}, b.jobs.map((j) => h("div", { class: "meta-row" }, h("dt", { text: j.kind }), h("dd", { text: `${j.name}${j.mode ? ` · ${j.mode}` : ""}` })))),
 		h("div", { class: "section-label", text: "recent runs" }),
 		h("table", { class: "table" }, h("thead", {}, h("tr", {}, h("th", { text: "result" }), h("th", { text: "job" }), h("th", { text: "started" }), h("th", { class: "n", text: "min" }))),
-			h("tbody", {}, b.recent_runs.map((r) => h("tr", {}, h("td", {}, h("span", { class: `status ${r.status === "success" ? "ok" : "fail"}`, text: r.status })), h("td", { text: r.job }), h("td", { class: "mono", text: fmtDate(r.started) }), h("td", { class: "n", text: r.minutes ?? "—" }))))));
+			h("tbody", {}, b.recent_runs.map((r) => h("tr", {}, h("td", {}, h("span", { class: `status ${r.status === "success" ? "ok" : "fail"}`, text: r.status })), h("td", { text: r.job }), h("td", { class: "mono", text: fmtDate(r.started) }), h("td", { class: "n", text: r.minutes ?? "—" }))))),
+		restoresBlock(rs));
 }
 
 export async function renderLog() {

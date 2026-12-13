@@ -78,7 +78,9 @@ const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "t
 const HOST_PLAN_VERBS = new Set(["host_maintenance", "host_guests_up", "host_firmware"]);
 const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "backups", "patch-status", "log", "lock",
 	"inventory", "vm-inventory", "vm-stats", "vm-activity", "guard", "autopilot", "sandboxes", "hardware", "firmware", "metrics",
-	"availability", "outages", "arc-gaps", "capacity"]);
+	"availability", "outages", "arc-gaps", "capacity",
+	// Roadmap 2.7: the Backups tab's restore proofs (GET /v1/restores; no query passes: viewPath's fall-through is the bare verb).
+	"restores"]);
 /** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
  *  list (404 for an unknown VM); the agent only refuses names that could change the path. */
 const VM_VIEWS: Record<string, (encoded: string) => string> = {

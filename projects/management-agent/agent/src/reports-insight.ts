@@ -187,7 +187,8 @@ export function nextStep(report: Report, past: readonly Report[], facts: FactsLi
 /** Duty names (duties.ts DUTIES) that are rarely ordinary words: naming one anywhere in a line counts as naming the duty. */
 export const DUTIES_DISTINCT = ["backups", "patching", "sandboxes", "guard", "autopilot", "hardware", "firmware", "inventory"];
 /** Duty names that are also ordinary words: only "<name> duty" or "duty <name>" counts ("the storage array" does not). */
-export const DUTIES_ORDINARY = ["health", "storage", "logs", "self"];
+// "restores" (roadmap 2.7) is an ordinary verb too ("the autopilot restores ..."), so only "restores duty" names the duty.
+export const DUTIES_ORDINARY = ["health", "storage", "logs", "self", "restores"];
 /** The action sources of Facts.actions (each also a duty name). */
 const ACTION_SOURCES: ReadonlySet<string> = new Set(["autopilot", "guard", "hardware"]);
 export const UNSHOWABLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
@@ -299,7 +300,8 @@ export function checkCause(lines: readonly string[], report: Report, facts: Fact
 
 /** How the spoken line names each duty (fixed vocabulary; a duty not listed here is counted, never spoken). */
 export const DUTY_WORDS: Record<string, string> = { health: "health", backups: "backups", storage: "storage", patching: "patching", sandboxes: "sandboxes",
-	guard: "guard", autopilot: "autopilot", logs: "log sweep", hardware: "hardware", firmware: "firmware", inventory: "inventory", self: "self-check" };
+	guard: "guard", autopilot: "autopilot", logs: "log sweep", hardware: "hardware", firmware: "firmware", inventory: "inventory", self: "self-check",
+	restores: "restore proofs" };
 const NUMBER_WORDS = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
 /** A small count in words ("no", "one" ... "ten"), else digits; exported for the digest's spoken line (same vocabulary). */
 export const num = (n: number) => (n >= 0 && n < NUMBER_WORDS.length ? NUMBER_WORDS[n] : String(n));

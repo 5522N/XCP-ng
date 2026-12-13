@@ -68,6 +68,8 @@ function fakeBroker(over: Record<string, ((q: URLSearchParams) => unknown) | und
 		firmware: () => ({ latest: { at: "2026-12-13T06:00:00.000Z", components: [{ component: "ilo4", state: "update-catalogued", catalogue_key: "ilo4-2.82", running: "2.81", published: "2.82" }, { component: "h240", state: "current" }] } }),
 		"xo-updates": () => ({ latest: { status: "ok", xo_behind: true, node_behind: false, detail: GUEST_TEXT } }),
 		sandboxes: () => ({ sandboxes: [{ name: "sbx-one", expires: "2026-12-16T10:00:00.000Z" }, { name: "sbx-later", expires: "2027-02-01T10:00:00.000Z" }] }),
+		// Roadmap 2.7: the broker's restore proofs (an empty rotation by default; the restore tests give their own).
+		restores: () => ({ policy: "owner", proof_max_age_days: 35, next: { vm: null, due_at: null, reason: "no long-lived VM can be proven now" }, vms: [], leftovers: [] }),
 		inventory: () => ({ vms: [{ vm: "lab-a", policy: "auto", patch: { reboot_needed: true, security: 2 } }, { vm: "sbx-one", policy: "sandbox", patch: { reboot_needed: true, security: 9 } }, { vm: "lab-w", policy: "manual", patch: { reboot_needed: null, security: 0 }, windows: { reboot_pending: true } }] }),
 	};
 	Object.assign(routes, over);
@@ -628,6 +630,29 @@ async function main() {
 		const day = read(x.d.dir, "daily", "2026-12-14"), gl = JSON.stringify(day.sections.guests);
 		check("names with a space: the stored daily lists the VM's downtime (not 'no outages') and counts its outage in the spoken line",
 			gl.includes(um) && !/No outages recorded/.test(gl) && /unexplained/.test(day.spoken) && !day.spoken.includes(um), `${gl} | ${day.spoken}`);
+	}
+
+	// Roadmap 2.7 (restore proofs, Task 4): /v1/restores is read once, through restores-view.ts (field by field: no reason
+	// text, no screenshot file name), and a pending restore_test plan's waiting row names its VM.
+	{
+		const RU = (n: number) => `0000000${n}-0000-4000-8000-00000000000${n}`;
+		const restoresAnswer = { policy: "owner", proof_max_age_days: 35, next: { vm: "lab-c", due_at: "2026-12-16T11:00:00.000Z", reason: `skipped today (${GUEST_TEXT}); tries again 2026-12-16 11:00 local` },
+			vms: [{ vm: "lab-a", uuid: RU(1), last_ok_at: "2026-12-10T11:30:00.000Z", last_run: { at: "2026-12-10T11:30:00.000Z", outcome: "failed", step: "boot", plan: "p-abcdefghij", reason: GUEST_TEXT }, rpo_s: 1, rto_s: 2, age_days: 3,
+				runs: [{ at: "2026-12-10T11:30:00.000Z", plan: "p-abcdefghij", outcome: "ok", step: null, approval: "policy", rpo_s: 1, import_s: 600, boot_s: 60, shutdown_s: 20, rto_s: 660, throughput_gib_min: 2.5, screenshot: `${RU(1)}-p-abcdefghij.png`, chain: null }] }],
+			leftovers: [{ uuid: RU(9), name: `[restore test] lab-a (20261210T110000Z) ${GUEST_TEXT}`, since: null, power_state: "Halted", contained: false, source: "lab-a", source_uuid: RU(1), recorded: true }] };
+		const planR = { id: "p-rest00001", verb: "restore_test", status: "pending", created: "2026-12-14T07:00:00.000Z", expires: "2026-12-15T07:00:00.000Z", summary: GUEST_TEXT, resolved: { vm: "Media server" }, args: { vm: "Media server" } };
+		const broker = fakeBroker({ restores: () => restoresAnswer, plans: () => ({ plans: [planR] }) });
+		const s: any = await readSources(deps(scratch(), { broker: broker.get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("restores: the source is the checked facts (next state skipped, the VM, the run, the leftover)",
+			s.restores?.next?.state === "skipped" && s.restores.vms[0].vm === "lab-a" && s.restores.vms[0].runs[0].approval === "policy" && s.restores.leftovers.length === 1 && broker.calls.includes("restores"), JSON.stringify(s.restores));
+		check("restores: no reason text, no copy name and no screenshot file name ride along", !JSON.stringify(s.restores).includes("IGNORE") && !JSON.stringify(s.restores).includes(".png"));
+		check("restores: a pending restore_test plan's waiting row names its VM (a name with a space is kept)", JSON.stringify(s.waiting) === JSON.stringify({ plans: [{ id: "p-rest00001", verb: "restore_test", vm: "Media server" }] }), JSON.stringify(s.waiting));
+		const e = await readSources(deps(scratch(), { broker: fakeBroker({ restores: () => ({ ...restoresAnswer, vms: [], leftovers: [], error: GUEST_TEXT }) }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("restores: the broker's error answer is unreadable, with a fixed reason", JSON.stringify(e.restores) === JSON.stringify({ unreadable: "the broker could not read the VM list" }), JSON.stringify(e.restores));
+		const o = await readSources(deps(scratch(), { broker: fakeBroker({ restores: undefined }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("restores: an older broker without the route is unreadable (HTTP 404)", JSON.stringify(o.restores) === JSON.stringify({ unreadable: "the broker answered HTTP 404" }), JSON.stringify(o.restores));
+		const m = await readSources(deps(scratch(), { broker: fakeBroker({ restores: () => ({ vms: "x" }) }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("restores: a malformed answer is unreadable", JSON.stringify(m.restores) === JSON.stringify({ unreadable: "the answer was malformed" }), JSON.stringify(m.restores));
 	}
 
 	for (const d of dirs) rmSync(d, { recursive: true, force: true });
