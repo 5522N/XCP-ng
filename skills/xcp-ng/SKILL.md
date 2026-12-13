@@ -159,7 +159,8 @@ holds credentials. Its design is in `PLAN.md` and `PHASE5.md`–`PHASE8.md`, its
   - `agent_status`, `agent_approvals`;
   - `agent_watch` (standing duties and their alerts), `agent_entries`.
 
-  There is no approve tool, by design: only the owner approves, in the console. CLI equivalent:
+  There is no approve tool, by design: only the owner approves, with Touch ID on the broker's approval page
+  (http://localhost:8471/approve/, linked from each console card; since 2026-12-13 the console has no approve button). CLI equivalent:
   `node projects/management-agent/agent/cli.ts status|ask|watch|approvals|deny`.
 - **Ask the agent when**:
   - the owner wants the change on the record with their Touch ID;
@@ -171,7 +172,8 @@ holds credentials. Its design is in `PLAN.md` and `PHASE5.md`–`PHASE8.md`, its
     `VMGOP_DRYRUN=1` (no change, no Keychain write) and run it under `with-ops-lock.sh --vm <vm>`;
   - you want a status summary or the duty feed.
 
-  A change you ask it for waits in the console until the owner approves: tell the owner so.
+  A change you ask it for waits until the owner approves it on the broker's approval page: tell the owner so. Read
+  how a plan was approved from the broker's log or `cli.ts audit`, never from the agent's own account of it.
 - **Run the scripts directly when** the agent cannot do it (removal, `xe`, dom0, XO, networks, anything outside its
   skills) or the owner asks you to. Wrap every state-changing command in the operation lock, so the agent and a
   session never change the host at once: `zsh $P/scripts/with-ops-lock.sh "<what>" -- <command…>`.

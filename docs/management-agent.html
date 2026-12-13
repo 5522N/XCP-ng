@@ -1299,7 +1299,7 @@ const inView = (el) => { const r = el.getBoundingClientRect(); return r.top < in
 // secret: badge shown with "show credentials" (what this part holds). cls: ext (outside) or key (critical).
 const NODES = {
   owner:   { x: 18,  y: 70,  w: 128, h: 58, kind: "person", name: "Owner", sub: "browser · touch id", cls: "ext", secret: "passkey",
-             d: { what: "The only person who can approve a change. Uses the console in a browser on the Mac and signs each approval with a passkey (Touch ID).", holds: "A platform passkey in the Mac's secure enclave: the private key never leaves the device.", may: "Approve, deny or withdraw plans; release contained VMs; switch the guard and autopilot on the Mac.", files: "agent/web/ · broker/webauthn.ts" } },
+             d: { what: "The only person who can approve a change. Uses the console in a browser on the Mac, and approves on the broker's own approval page (linked from each console card) with a passkey (Touch ID).", holds: "A platform passkey in the Mac's secure enclave: the private key never leaves the device.", may: "Approve, deny or withdraw plans; release contained VMs; switch the guard and autopilot on the Mac.", files: "agent/web/ · broker/webauthn.ts" } },
   claude:  { x: 18,  y: 210, w: 128, h: 58, kind: "client", name: "Claude Code", sub: "mcp over http", cls: "ext", secret: "api token",
              d: { what: "A coding session on the Mac that can ask the agent questions and request changes through its MCP endpoint, or run the host scripts directly under the operation lock.", holds: "The agent's API token, through a header helper. No host credential reaches the model.", may: "Ask, list approvals, deny. There is no approve tool: approving needs the passkey.", files: "agent/src/mcp.ts · agent/cli.ts" } },
   console: { x: 200, y: 66,  w: 216, h: 58, kind: "http · mcp · console", name: "Agent API and console", sub: "loopback :8470 · sessions, csrf", secret: "api token",
@@ -1401,8 +1401,8 @@ const FLOWS = {
     { n: ["tools"], e: [], t: "The model proposes a change, such as patching a machine; the tool only files a plan and parks." },
     { n: ["tools", "broker"], e: ["e-tools-broker"], t: "The broker checks the plan, resolves it to an exact VM, refuses the XO machine and anything doubtful, and holds it as pending." },
     { n: ["console", "broker"], e: ["e-console-broker"], t: "The console's server fetches the waiting plans from the broker, with the broker's own summary." },
-    { n: ["owner", "console"], e: ["e-owner-console"], t: "The plan appears under approvals; the owner approves with Touch ID or denies." },
-    { n: ["console", "broker", "harness"], e: ["e-console-broker", "e-console-harness"], t: "The console relays the passkey signature to the broker and wakes the parked tool with a signal." },
+    { n: ["owner", "console"], e: ["e-owner-console"], t: "The plan appears under approvals with a link to the broker's approval page; the owner approves there with Touch ID, or denies." },
+    { n: ["console", "broker", "harness"], e: ["e-console-broker", "e-console-harness"], t: "The broker's page sends the passkey signature straight to the broker (since 2026.12.13 the console relays no approval); the agent's approval watcher sees the decision within seconds and wakes the parked tool with a signal." },
     { n: ["broker"], e: [], t: "Only the broker judges the signature; once approved it takes the operation lock and runs the job." },
     { n: ["broker", "toolkit", "guests"], e: ["e-broker-toolkit", "e-toolkit-guests"], t: "The patch script logs in to the machine, updates it, checks it and records the result." } ] },
   autopilot: { name: "the autopilot fixes a routine fault", steps: [
@@ -1489,10 +1489,10 @@ const MSGS = [
   { a: "tool", b: "broker", m: "POST /plans { verb, args, key }", x: "The broker validates the arguments, resolves the VM to its uuid and power state, refuses xo and unknown names, and stores a plan with an expiry (24 h)." },
   { a: "broker", b: "tool", m: "plan · pending", dash: true, x: "The tool parks on the signal vmh000.approval until the expiry. No process is held." },
   { a: "console", b: "broker", m: "GET /plans", x: "The console lists waiting plans with the BROKER's summary, never the model's wording." },
-  { a: "owner", b: "console", m: "approve", x: "The owner presses Approve with Touch ID. Deny needs no passkey: denying is always safe." },
+  { a: "owner", b: "console", m: "approve", x: "The owner follows the card's link to the broker's own approval page, checks the content code and approves with Touch ID there. Deny needs no passkey: denying is always safe." },
   { a: "broker", b: "owner", m: "challenge (plan, \"approve\") · 2 min", dash: true, x: "The broker issues a single-use challenge bound to this plan and this purpose." },
   { a: "owner", b: "broker", m: "assertion · UP + UV · origin", x: "navigator.credentials.get with userVerification required. The broker checks origin, RP ID hash, flags and signature, then marks the plan approved." },
-  { a: "console", b: "tool", m: "signal vmh000.approval", dash: true, x: "The console wakes the parked tool. The tool asks the broker for the plan's real status; the signal is only an alarm clock." },
+  { a: "console", b: "tool", m: "signal vmh000.approval", dash: true, x: "The agent's approval watcher wakes the parked tool within seconds. The tool asks the broker for the plan's real status; the signal is only an alarm clock." },
   { a: "tool", b: "host", m: "POST /plans/:id/execute → lock → script", x: "Approved, unexpired, not yet run: the broker takes the operation lock, runs the proven script or XO action as a job, releases the lock, and appends it all to the operations log." },
 ];
 const seqSvg = $("#seq-svg");
