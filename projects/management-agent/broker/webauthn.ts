@@ -48,6 +48,10 @@ export class WebAuthnError extends Error {
  *  rate-limited to 20 a minute each (ceremony.ts); three such routes at 2-minute life, registration issuing two, stay under
  *  160, so the owner never meets the cap in normal use. A full map refuses new options with 429 after sweeping. */
 export const MAX_CHALLENGES = 256;
+/** Fix round 1 (I3b): the console's own pool inside MAX_CHALLENGES. Challenges issued for ORIGIN_CONSOLE (the token routes,
+ *  stage 1) may hold at most this many live; every other origin (the broker page) shares the rest. So a token holder that
+ *  churns the console's options routes can fill only its own pool, never starve the broker page. */
+export const MAX_CONSOLE_CHALLENGES = 64;
 
 const b64u = (b: Buffer | Uint8Array) => Buffer.from(b).toString("base64url");
 const fromB64u = (s: unknown, what: string) => {
@@ -123,9 +127,12 @@ export function verifyStoredAssertion(raw: RawAssertion, credential: Credential,
 
 /** `opts` (roadmap 3.2 Task 3): `now` the clock for challenge expiry (default Date.now; the self-test injects one), and
  *  `maxChallenges` the cap on live challenges (default MAX_CHALLENGES; the self-test makes it small). */
-export function createWebAuthn(storeFile: string, opts: { now?: () => number; maxChallenges?: number } = {}) {
+export function createWebAuthn(storeFile: string, opts: { now?: () => number; maxChallenges?: number; maxConsoleChallenges?: number } = {}) {
 	const now = opts.now ?? Date.now;
 	const cap = opts.maxChallenges ?? MAX_CHALLENGES;
+	const consoleCap = Math.min(opts.maxConsoleChallenges ?? MAX_CONSOLE_CHALLENGES, cap);
+	/** The live challenges an origin may hold: the console's pool, or what the cap leaves for every other origin. */
+	const poolCap = (origin: string) => (origin === ORIGIN_CONSOLE ? consoleCap : cap - consoleCap);
 	// derived challenge -> what it was issued for (roadmap 3.2 Task 3: keyed by the challenge clientDataJSON names, so a
 	// lookup is one map read, not a hash per entry). Single use: an entry is removed when an assertion names its challenge,
 	// whatever the outcome; expired entries are swept whenever one is issued AND whenever one is verified.
@@ -157,7 +164,11 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 	/** A new single-use nonce for one purpose at one origin; returns the nonce and its derived challenge. */
 	function issue(purpose: string, origin: string): { nonce: string; challenge: string } {
 		sweep();
-		if (challenges.size >= cap) throw new WebAuthnError("too many ceremonies started at once: wait a minute and try again", 429);
+		let inPool = 0;
+		for (const v of challenges.values()) if ((v.origin === ORIGIN_CONSOLE) === (origin === ORIGIN_CONSOLE)) inPool++;
+		if (inPool >= poolCap(origin)) throw new WebAuthnError(origin === ORIGIN_CONSOLE
+			? "too many passkey ceremonies started from the console at once (its pool is full): wait two minutes and try again, or approve on the broker page"
+			: "too many passkey ceremonies started on the broker page at once: probably another local program is calling it; wait two minutes and try again", 429);
 		const nonce = b64u(randomBytes(32));
 		const challenge = challengeFor(purpose, nonce);
 		challenges.set(challenge, { nonce, purpose, origin, expires: now() + CHALLENGE_TTL_MS });

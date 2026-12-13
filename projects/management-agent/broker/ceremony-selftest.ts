@@ -7,13 +7,13 @@
 // Sec-Fetch-Site headers (fetch would set its own), and path-traversal probes through a raw socket (clients normalise "..").
 // Nothing reaches the host, the Keychain, a real authenticator or the live broker on :8471.
 import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request, type IncomingMessage, type ServerResponse } from "node:http";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAudit } from "./audit.ts";
-import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES } from "./ceremony.ts";
+import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, FIRST_USE_REFUSED, firstUseAllowed, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES, THROTTLE_TEXT } from "./ceremony.ts";
 import { createPlans, planDigest } from "./plans.ts";
 import { createWebAuthn, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID } from "./webauthn.ts";
 
@@ -89,6 +89,7 @@ export async function ceremonySelftest(check: Check) {
 		sandboxes: async () => [], site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
 	} as any);
 	let verifies = 0, listThrows = false;
+	const pushes: { title: string; text: string }[] = [];
 	const auditHead = { seq: 7, hash: "ab".repeat(32) };
 	const cer = createCeremony({
 		plans: () => (listThrows ? { ...pp, list: () => { throw new Error("planted fault"); } } : pp) as any,
@@ -96,7 +97,8 @@ export async function ceremonySelftest(check: Check) {
 		audit: () => ({ status: () => ({ head: auditHead, count: 8, off: null }), verify: () => { verifies++; return { ok: true, head: auditHead, counts: {}, anchors: 0 }; } }),
 		respond: (res: ServerResponse, status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); },
 		readBody: (req: IncomingMessage) => new Promise((resolve, reject) => { let s = ""; req.on("data", (c) => { s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new VerbError(400, "body is not JSON")); } }); }),
-		logmd: async (x: string) => { logs.push(x); }, now,
+		logmd: async (x: string) => { logs.push(x); }, now, VerbError,
+		push: async (title: string, text: string) => { pushes.push({ title, text }); },
 	});
 	const server = createServer((req, res) => {
 		const url = new URL(req.url ?? "/", "http://broker");
@@ -126,6 +128,8 @@ export async function ceremonySelftest(check: Check) {
 			statics.every(({ p, r }) => r.status === 200 && r.headers["content-type"] === STATIC_FILES[p].type && headersOk(r.headers)), statics.filter(({ r }) => r.status !== 200).map(({ p, r }) => `${p} ${r.status}`).join(", "));
 		check("ceremony T3: the static list is exactly the page, its scripts, styles, icon and the two fonts (11 paths)",
 			Object.keys(STATIC_FILES).sort().join() === ["/approve", "/approve/", "/approve/passkeys", "/approve/approve.js", "/approve/passkeys.js", "/approve/common.js", "/approve/approve.css", "/approve/tokens.css", "/approve/favicon.svg", "/approve/fonts/InstrumentSans-var.ttf", "/approve/fonts/JetBrainsMono-var.ttf"].sort().join());
+		check("ceremony fix 1: every listed static file exists on disk (the two fonts are served from the console's folder)",
+			Object.values(STATIC_FILES).every((f) => existsSync(f.file)), Object.values(STATIC_FILES).filter((f) => !existsSync(f.file)).map((f) => f.file).join(", "));
 		const planPage = await GET("/approve/p-abcdefghij"), idx = await GET("/approve/");
 		check("ceremony T3: /approve/<plan id> serves the page itself (index.html)", planPage.status === 200 && planPage.text === idx.text && /<html/i.test(idx.text));
 		const misses = await Promise.all(["/approve/index.html", "/approve/fonts/", "/approve/fonts", "/approve/approve-web/approve.js", "/approve/approve.js/", "/approve/..%2fceremony.ts", "/approve/%2e%2e/ceremony.ts",
@@ -156,10 +160,17 @@ export async function ceremonySelftest(check: Check) {
 		const k1 = softKey(), k2 = softKey(), k3 = softKey();
 		const pk0 = json((await GET("/ceremony/passkeys")).text);
 		check("ceremony T3: GET /ceremony/passkeys with none registered lists none (and the broker's origin and RP ID)", pk0?.credentials?.length === 0 && pk0.origin === ORIGIN_BROKER && pk0.rp_id === "localhost");
-		const ro1 = json((await POST("/ceremony/passkeys/register-options")).text);
-		check("ceremony T3: first registration options need no existing passkey", ro1?.existing_assertion_required === false && typeof ro1?.publicKey?.challenge === "string");
-		const reg1 = await POST("/ceremony/passkeys/register", softRegistration(k1, ro1.publicKey.challenge, ORIGIN_BROKER));
-		check("ceremony T3: the first passkey registers at the broker origin (trust on first use), logged to LOG.md", reg1.status === 200 && json(reg1.text)?.registered === 1 && logs.some((l) => /^Passkey registered\*\* \(broker approval page/.test(l)), reg1.text.slice(0, 200));
+		// Fix round 1 (I2): the FIRST passkey is refused on these tokenless routes (409, options and register alike, no challenge
+		// issued); it is registered on the console (here: straight into the scratch store at the console origin).
+		const live0r = wa.liveChallenges();
+		const ro1 = await POST("/ceremony/passkeys/register-options");
+		const anyCh = wa.registrationOptions(ORIGIN_CONSOLE); // a challenge to sign, as a forger would hold one
+		const reg1t = await POST("/ceremony/passkeys/register", softRegistration(k1, anyCh.publicKey.challenge, ORIGIN_BROKER));
+		check("ceremony fix 1: the first passkey is refused on the broker page (409 'register the first passkey in the console'), options and register, nothing stored",
+			ro1.status === 409 && reg1t.status === 409 && json(ro1.text)?.error === FIRST_USE_REFUSED && json(reg1t.text)?.error === FIRST_USE_REFUSED && wa.count() === 0
+			&& wa.liveChallenges() === live0r + 1 && headersOk(ro1.headers) && pushes.length === 0, `${ro1.status} ${reg1t.status} ${ro1.text.slice(0, 120)}`);
+		check("ceremony fix 1: the first-use decision is one function (refused unless its override says yes)", firstUseAllowed() === false && firstUseAllowed(() => false) === false && firstUseAllowed(() => true) === true);
+		wa.register(softRegistration(k1, wa.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge, ORIGIN_CONSOLE), ORIGIN_CONSOLE);
 		const ro2 = json((await POST("/ceremony/passkeys/register-options")).text);
 		const reg2bare = await POST("/ceremony/passkeys/register", softRegistration(k2, ro2.publicKey.challenge, ORIGIN_BROKER));
 		check("ceremony T3: an extra passkey WITHOUT an assertion from a registered one is refused (400), nothing stored", reg2bare.status === 400 && wa.count() === 1, reg2bare.text.slice(0, 160));
@@ -168,7 +179,9 @@ export async function ceremonySelftest(check: Check) {
 		check("ceremony T3: an extra passkey 'vouched for' by an unregistered key is refused", reg2wrong.status === 400 && wa.count() === 1, reg2wrong.text.slice(0, 160));
 		const ro4 = json((await POST("/ceremony/passkeys/register-options")).text);
 		const reg2 = await POST("/ceremony/passkeys/register", softRegistration(k2, ro4.publicKey.challenge, ORIGIN_BROKER, softAssertion(k1, ro4.existing.publicKey.challenge, ORIGIN_BROKER)));
-		check("ceremony T3: an extra passkey with an assertion from the registered one is accepted", reg2.status === 200 && wa.count() === 2, reg2.text.slice(0, 160));
+		check("ceremony T3: an extra passkey with an assertion from the registered one is accepted, with a LOG.md line and ONE push of fixed text (no label)",
+			reg2.status === 200 && wa.count() === 2 && logs.some((l) => /^Passkey registered\*\* \(broker approval page/.test(l)) && pushes.length === 1
+			&& pushes[0].title === "Passkey registered" && !JSON.stringify(pushes).includes("selftest"), `${reg2.text.slice(0, 120)} ${JSON.stringify(pushes)}`);
 		const to = json((await POST("/ceremony/passkeys/test-options")).text);
 		const tst = await POST("/ceremony/passkeys/test", softAssertion(k2, to.publicKey.challenge, ORIGIN_BROKER));
 		const to2 = json((await POST("/ceremony/passkeys/test-options")).text);
@@ -261,16 +274,35 @@ export async function ceremonySelftest(check: Check) {
 		// ---- rate limit on the options routes (per route, not per plan), and the 429 headers --------------------------------
 		const d = await pp.create({ verb: "snapshot_create", args: { vm: "lab-2", name: "rate" }, key: "t3-d" });
 		t += 61_000; // a fresh minute for every route
+		// Fix round 1 (I3a): refusals cost nothing: many options requests for a denied plan (409) and an unknown one (404) first.
+		const freeRefusals: number[] = [];
+		for (let i = 0; i < OPTIONS_PER_MINUTE + 5; i++) freeRefusals.push((await POST(`/ceremony/plans/${i % 2 ? c.id : "p-zzzznosuch00"}/options`)).status);
+		check("ceremony fix 1: options requests the plan store refuses (409, 404) are not charged to the rate limit",
+			freeRefusals.every((x) => x === 409 || x === 404) && (await POST(`/ceremony/plans/${d.id}/options`)).status === 200, freeRefusals.join(","));
+		t += 61_000;
+		const logs0 = logs.length, pushes0 = pushes.length;
 		const burst: number[] = [];
 		for (let i = 0; i < OPTIONS_PER_MINUTE + 1; i++) burst.push((await POST(`/ceremony/plans/${d.id}/options`)).status);
 		const r429 = await POST(`/ceremony/plans/${d.id}/options`);
 		const other = await POST("/ceremony/passkeys/test-options");
 		check(`ceremony T3: plan options are limited to ${OPTIONS_PER_MINUTE} a minute (the next is 429 with the headers); another options route is counted apart`,
 			burst.slice(0, OPTIONS_PER_MINUTE).every((s) => s === 200) && burst[OPTIONS_PER_MINUTE] === 429 && r429.status === 429 && headersOk(r429.headers) && other.status === 200, burst.join(","));
+		// Fix round 1 (I3c): throttling is visible: the 429 names the likely cause; one LOG.md line a minute, one push an hour.
+		await new Promise((r) => setImmediate(r));
+		const thrLogs = logs.slice(logs0).filter((l) => l.includes(THROTTLE_TEXT)), thrPush = pushes.slice(pushes0).filter((p) => p.text.includes(THROTTLE_TEXT));
+		check("ceremony fix 1: a throttled request says another local program is the likely cause; two refusals in the same minute give ONE LOG.md line and ONE push",
+			/another local program/.test(json(r429.text)?.error ?? "") && thrLogs.length === 1 && thrPush.length === 1, `${thrLogs.length} lines, ${thrPush.length} pushes`);
 		t += 61_000;
 		check("ceremony T3: a minute later options are issued again", (await POST(`/ceremony/plans/${d.id}/options`)).status === 200);
-		const lim = (() => { let x = 0; const l = createLimiter(2, 1000, () => x); const r = [l("k"), l("k"), l("k"), l("j")]; x = 1001; r.push(l("k")); return r.join(); })();
-		check("ceremony T3: the limiter is a sliding window per key", lim === "true,true,false,true,true", lim);
+		for (let i = 0; i < OPTIONS_PER_MINUTE; i++) await POST(`/ceremony/plans/${d.id}/options`);
+		await POST(`/ceremony/plans/${d.id}/options`); await new Promise((r) => setImmediate(r));
+		check("ceremony fix 1: throttled again a minute later: a second LOG.md line, but no second push within the hour",
+			logs.slice(logs0).filter((l) => l.includes(THROTTLE_TEXT)).length === 2 && pushes.slice(pushes0).filter((p) => p.text.includes(THROTTLE_TEXT)).length === 1);
+		t += 61_000;
+		const lim = (() => { let x = 0; const l = createLimiter(2, 1000, () => x); const r: boolean[] = [];
+			const ask = (k: string) => { const ok = l.can(k); if (ok) l.charge(k); r.push(ok); };
+			ask("k"); r.push(l.can("k")); ask("k"); ask("k"); ask("j"); x = 1001; ask("k"); return r.join(); })();
+		check("ceremony T3: the limiter is a sliding window per key; asking costs nothing, only a charge counts", lim === "true,true,true,false,true,true", lim);
 		let regBurst = 0;
 		for (let i = 0; i < OPTIONS_PER_MINUTE + 1; i++) if ((await POST("/ceremony/passkeys/register-options")).status === 429) regBurst++;
 		check("ceremony T3: registration options are rate-limited too", regBurst === 1, String(regBurst));
@@ -294,9 +326,36 @@ export async function ceremonySelftest(check: Check) {
 				planDir: join(dir, "plans"), scrub: (x: string) => x, logmd: async () => true, logText: () => "", warn: () => {} } as any);
 			keyless.start();
 			const nk = createCeremony({ plans: () => pp as any, wa: () => wa as any, audit: () => auditFooterSource(keyless, () => wa.credentials()),
-				respond: () => {}, readBody: async () => ({}), logmd: async () => {}, now }).footer() as any;
+				respond: () => {}, readBody: async () => ({}), logmd: async () => {}, now, VerbError }).footer() as any;
 			check("ceremony T3: with no audit key the footer is neutral (nothing recorded yet, the trail's note), not a broken chain",
 				nk.available === true && nk.head === null && nk.count === 0 && nk.verify?.ok === null && /no audit key/.test(nk.note ?? ""), JSON.stringify(nk));
+		}
+
+		// ---- fix round 1: the owner-day hints through card(): a host_maintenance plan at 23:00 local (quiet hours, enforced) shows
+		// `starts`, an approved one held to 09:00 shows `held`. Hand-written plan files in a second scratch store whose clock is
+		// 23:00 local and whose quiet hours are on.
+		{
+			const qd = join(dir, "quiet"); mkdirSync(join(qd, "plans"), { recursive: true });
+			const late = new Date(); late.setHours(23, 0, 0, 0);
+			const qnow = late.getTime(), iso = (ms: number) => new Date(ms).toISOString();
+			const qp = createPlans({ stateDir: qd, scripts: join(qd, "scripts"), env: {}, vms: async () => [], vmByName: async () => { throw new VerbError(404, "none"); }, xoPost: async () => "ok", invalidate: () => {},
+				lockAcquire: () => ({ ok: true }), lockRelease: () => true, lockSetPid: () => true, lockHeld: () => null, verifyApproval: () => { throw new Error("not here"); }, approvalOptions: () => ({}),
+				logmd: async () => {}, note: () => {}, scrub: (x: string) => x, VerbError, pollMs: 0, quietOff: false, now: () => qnow, sandboxes: async () => [], site: { lanPrefix: "192.0.2", reserved: [] } } as any);
+			const base = { verb: "host_maintenance", args: { action: "reboot" }, resolved: { action: "reboot" }, summary: "Reboot the host (all guests go down)", created: iso(qnow - 60_000), expires: iso(qnow + 3_600_000) };
+			writeFileSync(join(qd, "plans", "p-quietpending01.json"), JSON.stringify({ ...base, id: "p-quietpending01", key: "q1", status: "pending" }));
+			writeFileSync(join(qd, "plans", "p-quietheld00001.json"), JSON.stringify({ ...base, id: "p-quietheld00001", key: "q2", status: "approved",
+				decision: { kind: "approved", at: iso(qnow - 60_000), by: "selftest", via: "passkey" }, held_at: iso(qnow - 60_000), held_until: iso(qnow + 10 * 3_600_000), hold_reason: "quiet hours" }));
+			const qc = createCeremony({ plans: () => qp as any, wa: () => wa as any, audit: () => null,
+				respond: (res: ServerResponse, status: number, body: unknown) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); }, readBody: async () => ({}), logmd: async () => {}, now, VerbError });
+			const qs = createServer((req, res) => { void qc.handle(req, res, new URL(req.url ?? "/", "http://broker")); });
+			await new Promise<void>((r) => qs.listen(0, "127.0.0.1", () => r()));
+			try {
+				const qport = (qs.address() as any).port;
+				const pend = json((await rawHttp(qport, "GET", "/ceremony/plans/p-quietpending01", page)).text)?.plan;
+				const held = json((await rawHttp(qport, "GET", "/ceremony/plans/p-quietheld00001", page)).text)?.plan;
+				check("ceremony fix 1: card() carries the owner-day hints: a host plan proposed in quiet hours 'starts at 09:00 …', an approved one held shows 'held until 09:00 …'",
+					/^at 09:00 if approved now/.test(pend?.starts ?? "") && /^held until 09:00/.test(held?.held ?? "") && pend?.held === undefined && held?.starts === undefined, `${pend?.starts} | ${held?.held}`);
+			} finally { await new Promise<void>((r) => qs.close(() => r())); }
 		}
 
 		// ---- a fault is a 500 with the headers, not a crash ------------------------------------------------------------------

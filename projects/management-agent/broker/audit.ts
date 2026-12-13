@@ -453,6 +453,15 @@ export type AuditDeps = {
 /** The broker's audit trail: start() (key check, a torn tail set aside, genesis, late replay, last anchor), onPlanFinal(p) (one
  *  record per plan, idempotent), tick() (the daily anchor at ANCHOR_HOUR) and view() for GET /v1/audit. Never throws out of
  *  onPlanFinal or tick: an audit failure must never stop a plan from settling (the late replay catches it at the next start). */
+/** The approval of a record as GET /v1/audit serves it (no assertion blobs). Fix round 1 of roadmap 3.2 Task 3 (Task 2's
+ *  deferred minor): a policy approval carries its `rule_id`, and an approval kept from a plan refused at run time says
+ *  `refused: true`. Exported for the self-test. */
+export function lightApproval(a: Approval | undefined | null): Record<string, unknown> {
+	const refused = (a as any)?.refused === true ? { refused: true } : {};
+	return a?.via === "passkey" ? { via: a.via, origin: a.origin, passkey_id: `${String(a.credential).slice(0, 8)}…`, ...refused }
+		: a?.via === "policy" ? { via: a.via, rule: a.rule, rule_id: (a as any).rule_id, ...refused }
+		: a?.via === "unproven" ? { via: a.via, by: (a as any).by } : { via: a?.via ?? "none" };
+}
 export function createAudit(d: AuditDeps) {
 	const now = d.now ?? (() => new Date());
 	const warn = d.warn ?? ((l: string) => console.error(`${new Date().toISOString()} audit: ${l}`));
@@ -584,9 +593,7 @@ export function createAudit(d: AuditDeps) {
 	function view(n = 20, verifyWith?: { credentials: readonly Credential[] }) {
 		const c = readChain(d.file);
 		const light = c.records.slice(-n).map((r) => {
-			const a = r.approval as Approval;
-			const approval = a?.via === "passkey" ? { via: a.via, origin: a.origin, passkey_id: `${String(a.credential).slice(0, 8)}…` }
-				: a?.via === "policy" ? { via: a.via, rule: a.rule } : a?.via === "unproven" ? { via: a.via, by: a.by } : { via: a?.via ?? "none" };
+			const approval = lightApproval(r.approval as Approval);
 			return { seq: r.seq, at: r.at, plan: r.plan, verb: r.verb, digest: r.digest, summary: r.summary, outcome: r.outcome, exit: r.exit,
 				final_line: r.final_line, finished_at: r.finished_at, late: r.late === true, approval, hash: r.hash };
 		});

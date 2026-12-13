@@ -38,7 +38,22 @@ export const CEREMONY_HEADERS: Readonly<Record<string, string>> = Object.freeze(
 	"cache-control": "no-store",
 	"referrer-policy": "no-referrer",
 	"x-content-type-options": "nosniff",
+	// Fix round 1 (I1): no other page keeps a window handle to this one (the console opens it in a new tab and could otherwise
+	// navigate it to another plan between the owner's reading and clicking), and no other origin may embed its files.
+	"cross-origin-opener-policy": "same-origin",
+	"cross-origin-resource-policy": "same-origin",
 });
+/** Fix round 1 (I2): the text of the refusal of a FIRST passkey on these tokenless routes (stage 1). */
+export const FIRST_USE_REFUSED = "register the first passkey in the console: the broker page only adds a passkey signed for by a registered one";
+/** Fix round 1 (I2): may these tokenless routes register the FIRST passkey (trust on first use)? Stage 1: never. Any loopback
+ *  caller (every Docker container, through Docker Desktop's proxy) can reach them, so the trust anchor is registered on the
+ *  console (behind its own sign-in) only. The ONE place this is decided: stage 2 (Task 5) gates it here
+ *  (PASSKEY_FIRST_USE=1 in the broker's environment). `allow` is the dev page check's override only. */
+export function firstUseAllowed(allow?: () => boolean): boolean {
+	return allow?.() === true;
+}
+/** Fix round 1 (I3c): the fixed text of the throttling notice (LOG.md and push). */
+export const THROTTLE_TEXT = "ceremony routes throttled by another local caller";
 /** Options routes: at most this many per route per minute (roadmap 3.2 Task 3, controller ruling). */
 export const OPTIONS_PER_MINUTE = 20;
 /** The audit footer's verify result is recomputed at most this often (a full verify reads the whole chain). */
@@ -108,6 +123,14 @@ export type CeremonyDeps = {
 	logmd: (text: string) => Promise<unknown>;
 	/** Log a fault this module answered with 500 (broker.ts: scrubbed to its log). */
 	warn?: (text: string) => void;
+	/** The broker's VerbError class (broker.ts cannot be imported here: importing it starts the broker). Its instances keep
+	 *  their HTTP status; anything else that is not this module's own refusal is a 500. */
+	VerbError: abstract new (...a: any[]) => Error & { status: number };
+	/** A phone push with FIXED text (fix round 1: every passkey registration and the throttling notice). Never a label, VM
+	 *  name or other free text. Without it nothing is pushed. */
+	push?: (title: string, text: string) => Promise<unknown>;
+	/** The dev page check's override of firstUseAllowed() (production passes nothing: refused). */
+	allowFirstUse?: () => boolean;
 	/** Only the self-test and the dev page check change these: the Host and origin the surface accepts. Production passes
 	 *  nothing: CEREMONY_HOST and ORIGIN_BROKER. */
 	host?: string;
@@ -121,15 +144,15 @@ class CeremonyError extends Error {
 	constructor(status: number, message: string) { super(message); this.status = status; }
 }
 
-/** A per-route minute limiter (sliding window of the last 60 s). Exported for the self-test. */
+/** A per-route minute limiter (sliding window of the last `windowMs`). Fix round 1 (I3a): asking (`can`) costs nothing; only a
+ *  challenge really issued is charged (`charge`), so refusals (404, 409, a bad request) never use up the owner's budget.
+ *  Exported for the self-test. */
 export function createLimiter(limit: number, windowMs: number, now: () => number) {
 	const hits = new Map<string, number[]>();
-	return (key: string): boolean => {
-		const t = now();
-		const kept = (hits.get(key) ?? []).filter((x) => t - x < windowMs);
-		if (kept.length >= limit) { hits.set(key, kept); return false; }
-		kept.push(t); hits.set(key, kept);
-		return true;
+	const live = (key: string) => { const t = now(); const kept = (hits.get(key) ?? []).filter((x) => t - x < windowMs); hits.set(key, kept); return kept; };
+	return {
+		can: (key: string): boolean => live(key).length < limit,
+		charge: (key: string): void => { live(key).push(now()); },
 	};
 }
 
@@ -141,7 +164,6 @@ function card(p: any) {
 		? { kind: p.decision.kind, at: p.decision.at, ...(p.decision.by ? { by: p.decision.by } : {}), ...(p.decision.via ? { via: p.decision.via } : {}), ...(p.decision.reason ? { reason: p.decision.reason } : {}) }
 		: null;
 	return { id: p.id, verb: p.verb, summary: p.summary, resolved: p.resolved ?? {}, digest: p.digest, status: p.status, created: p.created, expires: p.expires,
-		console_plan: String(p.key ?? "").startsWith("console-"),
 		...(typeof p.starts === "string" ? { starts: p.starts } : {}), ...(typeof p.held === "string" ? { held: p.held } : {}), decision: dc };
 }
 
@@ -149,8 +171,31 @@ export function createCeremony(d: CeremonyDeps) {
 	const host = d.host ?? CEREMONY_HOST;
 	const origin = d.origin ?? ORIGIN_BROKER;
 	const now = d.now ?? Date.now;
-	const allow = createLimiter(OPTIONS_PER_MINUTE, 60_000, now);
-	const limited = (key: string) => { if (!allow(key)) throw new CeremonyError(429, "too many requests for this ceremony: wait a minute and try again"); };
+	const limiter = createLimiter(OPTIONS_PER_MINUTE, 60_000, now);
+	// Fix round 1 (I3c): a refusal for throttling is made visible: at most one LOG.md line a minute, one push an hour.
+	let lastThrottleLog = -Infinity, lastThrottlePush = -Infinity;
+	function throttled(): void {
+		const t = now();
+		if (t - lastThrottleLog >= 60_000) { lastThrottleLog = t; void Promise.resolve(d.logmd(`Ceremony throttled** (broker approval page): ${THROTTLE_TEXT}; the owner's options requests are refused with 429 until it stops.`)).catch(() => {}); }
+		if (d.push && t - lastThrottlePush >= 3_600_000) { lastThrottlePush = t; void Promise.resolve(d.push("Approval page throttled", `${THROTTLE_TEXT}. Open the broker log.`)).catch(() => {}); }
+	}
+	const THROTTLED = "too many requests for this ceremony: probably another local program is calling the broker page; wait a minute and try again";
+	/** Run an options route under the limiter: refused (429, noticed) when the route's minute budget is spent; charged only
+	 *  when `issue` returns (a challenge was issued). A full challenge pool (webauthn.ts 429) is noticed the same way. */
+	function limited<T>(key: string, issue: () => T): T {
+		if (!limiter.can(key)) { throttled(); throw new CeremonyError(429, THROTTLED); }
+		let r: T;
+		try { r = issue(); } catch (e: any) { if (e instanceof WebAuthnError && e.status === 429) throttled(); throw e; }
+		limiter.charge(key);
+		return r;
+	}
+	/** A registration succeeded: the LOG.md line and a push with fixed text. */
+	async function registered(c: { label: string; fingerprint: string; alg: number }, count: number) {
+		await d.logmd(`Passkey registered** (broker approval page, roadmap 3.2): label "${c.label}", fingerprint \`${c.fingerprint}\`, ${c.alg === -7 ? "ES256" : "RS256"}, ${count} registered now. Approvals of agent actions now need this passkey with Touch ID.`);
+		if (d.push) void Promise.resolve(d.push("Passkey registered", "A passkey was added on the broker page. If it was not you, open the broker's passkey page now.")).catch(() => {});
+	}
+	/** Fix round 1 (I2): refuse the FIRST passkey on these routes (firstUseAllowed). */
+	const refuseFirstUse = (wa: CeremonyWebAuthn) => { if (wa.count() === 0 && !firstUseAllowed(d.allowFirstUse)) throw new CeremonyError(409, FIRST_USE_REFUSED); };
 	let verified: { at: number; result: any } | null = null;
 
 	/** The footer: the chain head (seq + first 16 hex), the count, and the last verify result (at most every 10 min). */
@@ -182,11 +227,10 @@ export function createCeremony(d: CeremonyDeps) {
 	const POSTS: [RegExp, Post][] = [
 		// Options for the plan's content as the broker holds it NOW (purpose approve:<id>:<digest>); the page compares the digest
 		// with the one it shows before it asks for Touch ID. Only the digest and the WebAuthn options go back (not the record).
-		[new RegExp(`^/ceremony/plans/${PLAN}/options$`), (_b, m) => {
-			limited("plan-options");
+		[new RegExp(`^/ceremony/plans/${PLAN}/options$`), (_b, m) => limited("plan-options", () => {
 			const o = d.plans().approveOptions(m[1], origin);
 			return { digest: o.digest, nonce: o.nonce, publicKey: o.publicKey };
-		}],
+		})],
 		// The same approve function the console's route uses (plans.ts approve: digest re-computed from the file, assertion
 		// verified at THIS origin, kept on the plan), then the plan as the broker now holds it.
 		[new RegExp(`^/ceremony/plans/${PLAN}/approve$`), async (b, m) => {
@@ -198,15 +242,17 @@ export function createCeremony(d: CeremonyDeps) {
 			await d.plans().deny(m[1], "denied on the broker approval page");
 			return { plan: card(d.plans().get(m[1])) };
 		}],
-		[/^\/ceremony\/passkeys\/register-options$/, () => { limited("register-options"); return d.wa().registrationOptions(origin); }],
-		// The first passkey is trust on first use; any later one needs an assertion from a registered one (webauthn.ts register).
+		[/^\/ceremony\/passkeys\/register-options$/, () => { refuseFirstUse(d.wa()); return limited("register-options", () => d.wa().registrationOptions(origin)); }],
+		// Stage 1: only a FURTHER passkey here, with an assertion from a registered one (webauthn.ts register); the first is the
+		// console's (refuseFirstUse, checked again at register in case the store was emptied between the two calls).
 		[/^\/ceremony\/passkeys\/register$/, async (b) => {
 			const wa = d.wa();
+			refuseFirstUse(wa);
 			const c = wa.register(b, origin);
-			await d.logmd(`Passkey registered** (broker approval page, roadmap 3.2): label "${c.label}", fingerprint \`${c.fingerprint}\`, ${c.alg === -7 ? "ES256" : "RS256"}, ${wa.count()} registered now. Approvals of agent actions now need this passkey with Touch ID.`);
+			await registered(c, wa.count());
 			return { ok: true, fingerprint: c.fingerprint, label: c.label, created: c.created, registered: wa.count() };
 		}],
-		[/^\/ceremony\/passkeys\/test-options$/, () => { limited("test-options"); return d.wa().assertionOptions("assert-test", origin); }],
+		[/^\/ceremony\/passkeys\/test-options$/, () => limited("test-options", () => d.wa().assertionOptions("assert-test", origin))],
 		[/^\/ceremony\/passkeys\/test$/, (b) => { const c = d.wa().verifyAssertion(b, "assert-test", origin).credential; return { ok: true, fingerprint: c.fingerprint, label: c.label }; }],
 	];
 
@@ -244,9 +290,9 @@ export function createCeremony(d: CeremonyDeps) {
 			}
 			throw new CeremonyError(404, "not found");
 		} catch (e: any) {
-			// The plan store's refusals are the broker's VerbError (not importable here: broker.ts starts the broker on import),
-			// known by its class name and numeric status; anything else is a fault (500, logged).
-			const verbError = e?.constructor?.name === "VerbError" && Number.isInteger(e?.status) && e.status >= 400 && e.status < 600;
+			// The plan store's refusals are the broker's VerbError (passed in: broker.ts cannot be imported here); anything else
+			// is a fault (500, logged).
+			const verbError = e instanceof d.VerbError && Number.isInteger(e.status) && e.status >= 400 && e.status < 600;
 			const status = e instanceof CeremonyError || e instanceof WebAuthnError || verbError ? e.status : 500;
 			if (res.headersSent) { res.destroy(); return status; }
 			if (e?.close === true) { res.setHeader("connection", "close"); res.once("finish", () => req.destroy()); }

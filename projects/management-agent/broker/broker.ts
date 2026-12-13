@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url";
 /** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
 export const BROKER_PHASE = 13;
-import { createWebAuthn, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID, WebAuthnError } from "./webauthn.ts";
+import { createWebAuthn, MAX_CONSOLE_CHALLENGES, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID, WebAuthnError } from "./webauthn.ts";
 // Roadmap 3.2 Task 3: the broker's approval page and its tokenless /ceremony/ routes (ceremony.ts), and their checks.
 import { auditFooterSource, CEREMONY_HOST, createCeremony, isCeremonyPath } from "./ceremony.ts";
 import { ceremonySelftest, headersOk, rawHttp, softAssertion, softKey, softRegistration } from "./ceremony-selftest.ts";
@@ -2189,6 +2189,8 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	[/^\/v1\/webauthn\/register$/, async (b) => {
 		const c = wa.register(b, ORIGIN_CONSOLE);
 		await logmd(`Passkey registered** (broker, PHASE5.md): label "${c.label}", fingerprint \`${c.fingerprint}\`, ${c.alg === -7 ? "ES256" : "RS256"}, ${wa.count()} registered now. Approvals of agent actions now need this passkey with Touch ID.`);
+		// Roadmap 3.2 Task 3 fix round 1 (I2): every registration, on either path, also pushes (fixed text, no label).
+		void pushSender().send(0, "Passkey registered", "A passkey was added through the console. If it was not you, open the broker's passkey page now.").catch(() => {});
 		return { ok: true, fingerprint: c.fingerprint, label: c.label, created: c.created, registered: wa.count() };
 	}],
 	[/^\/v1\/webauthn\/test-options$/, () => wa.assertionOptions("assert-test", ORIGIN_CONSOLE)],
@@ -2336,6 +2338,9 @@ const ceremony = createCeremony({
 	readBody: (req: IncomingMessage) => readBody(req),
 	logmd: (t: string) => logmd(t),
 	warn: (t: string) => console.error(scrub(t)),
+	VerbError,
+	// Fix round 1: fixed-text pushes (a passkey registered, the routes throttled). The self-test swaps the sender for a recorder.
+	push: (title: string, text: string) => pushSender().send(0, title, text),
 });
 
 /** Scrub every string inside a value in its RAW form. Needed because text that is itself JSON or a log
@@ -2470,6 +2475,10 @@ async function selftest(): Promise<number> {
 	let fails = 0;
 	const check = (name: string, ok: boolean, detail = "") => { console.log(`${ok ? "PASS" : "FAIL"}  ${name}${detail ? `: ${detail}` : ""}`); if (!ok) fails++; };
 	logToLogMd = false;
+	// Roadmap 3.2 Task 3 fix round 1: no real push from the self-test. The sender is a recorder for the whole run (sections that
+	// test pushes put their own in and restore this one); `selftestPushes` keeps what was "sent".
+	const selftestPushes: { prio: number; title: string; text: string }[] = [];
+	pushSenderOne = { send: async (prio: number, title: string, text: string) => { selftestPushes.push({ prio, title, text }); return "sent"; }, flush: async () => {} } as any;
 	changesToFile = false;
 	{
 		// F2 review: HOST_HEALTH_PREFLIGHT in the broker's own environment never reaches host-health.sh.
@@ -2841,11 +2850,24 @@ async function selftest(): Promise<number> {
 			.map((p) => rawHttp(port, "POST", p, W8471, {})));
 		check("ceremony route: every /v1/ route still needs the bearer token, even with the ceremony's Host, Origin and Sec-Fetch-Site",
 			[...v1Get, ...v1Post].every((r) => r.status === 401), [...v1Get, ...v1Post].filter((r) => r.status !== 401).map((r) => r.status).join(",") || "all 401");
-		// A software passkey, registered on the page (trust on first use on the scratch store).
-		const kr = softKey();
+		// Fix round 1 (I2): the FIRST passkey is refused on the page (409); it registers through the console's token route, which
+		// now pushes (fixed text) besides its LOG.md line. Then an extra passkey on the page, signed for by the first.
+		const tpost0 = async (p: string, body: unknown) => { const r = await fetch(`http://127.0.0.1:${port}${p}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, text: await r.text() }; };
+		const firstOnPage = await rawHttp(port, "POST", "/ceremony/passkeys/register-options", W8471, {});
+		check("ceremony route: the first passkey is refused on the broker page through the real server (409, headers on)",
+			firstOnPage.status === 409 && /register the first passkey in the console/.test(firstOnPage.text) && headersOk(firstOnPage.headers) && wa.count() === 0, `${firstOnPage.status} ${firstOnPage.text.slice(0, 120)}`);
+		const kr = softKey(), kr2 = softKey();
+		const pushes0 = selftestPushes.length;
+		const cro = JSON.parse((await tpost0("/v1/webauthn/register-options", {})).text);
+		const crg = await tpost0("/v1/webauthn/register", softRegistration(kr, cro?.publicKey?.challenge, ORIGIN_CONSOLE));
+		await new Promise((r) => setImmediate(r));
+		check("ceremony route: the first passkey registers on the console's token route, with one push of fixed text",
+			crg.status === 200 && wa.count() === 1 && selftestPushes.length === pushes0 + 1 && selftestPushes[pushes0].title === "Passkey registered" && !selftestPushes[pushes0].text.includes("selftest"), crg.text.slice(0, 200));
 		const ro = JSON.parse((await rawHttp(port, "POST", "/ceremony/passkeys/register-options", W8471, {})).text);
-		const rg = await rawHttp(port, "POST", "/ceremony/passkeys/register", W8471, softRegistration(kr, ro?.publicKey?.challenge, ORIGIN_BROKER));
-		check("ceremony route: the first passkey registers through the real server (scratch store)", rg.status === 200 && wa.count() === 1, rg.text.slice(0, 200));
+		const rg = await rawHttp(port, "POST", "/ceremony/passkeys/register", W8471, softRegistration(kr2, ro?.publicKey?.challenge, ORIGIN_BROKER, softAssertion(kr, ro?.existing?.publicKey?.challenge, ORIGIN_BROKER)));
+		await new Promise((r) => setImmediate(r));
+		check("ceremony route: an extra passkey registers on the page through the real server (signed for by the first), and pushes",
+			rg.status === 200 && wa.count() === 2 && selftestPushes.length === pushes0 + 2, rg.text.slice(0, 200));
 		// Hand-written pending plans in the route store's folder (no proposal: create() would read the VM list).
 		const plansDir = join(dir, "state", "plans");
 		mkdirSync(plansDir, { recursive: true });
@@ -2888,6 +2910,16 @@ async function selftest(): Promise<number> {
 		check("ceremony route: the plan store's refusals keep their status through the real server (unknown plan 404, options on a denied plan 409, approve on an approved plan 409), headers on",
 			unknownPlan.status === 404 && optDenied.status === 409 && apApproved.status === 409 && [unknownPlan, optDenied, apApproved].every((r) => headersOk(r.headers)),
 			`${unknownPlan.status} ${optDenied.status} ${apApproved.status}`);
+		// Fix round 1 (I4): stage 1 keeps the console path, but its challenges have their own pool (64). With it full the console's
+		// token route answers 429 with a clear text, and the broker page still gets options. Last in this block: the scratch
+		// store is reopened afterwards so no later check meets a full pool.
+		const fill: number[] = [];
+		for (let i = 0; i < MAX_CONSOLE_CHALLENGES; i++) fill.push((await tpost0("/v1/webauthn/test-options", {})).status);
+		const over = await tpost0("/v1/webauthn/test-options", {});
+		const pageStill = await rawHttp(port, "POST", "/ceremony/passkeys/test-options", W8471, {});
+		check("ceremony route: a full console pool answers 429 on the console's route with a clear text, and the broker page still issues",
+			fill.every((x) => x === 200) && over.status === 429 && /console/.test(over.text) && /wait/.test(over.text) && pageStill.status === 200, `${fill.filter((x) => x !== 200).length} not 200; ${over.status} ${over.text.slice(0, 120)}; page ${pageStill.status}`);
+		wa = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`));
 	}
 	{
 		// Task 4 review I2 (ruling M): GET /v1/restores/<uuid>/screenshot end to end on the scratch ledger: 404 JSON with none, the

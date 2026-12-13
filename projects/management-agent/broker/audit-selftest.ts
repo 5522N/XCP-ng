@@ -22,6 +22,7 @@ import { join } from "node:path";
 import {
 	activityPlanIds, anchorText, appendRecord, AUDIT_ORIGINS, buildRecord, createAudit, genesisRecord, loadAuditKey, parseAnchors, publicPem,
 	readChain, recordHash, replayLate, sealRecord, verifyChain, ZERO_HASH, type AuditRecord, type PlanLike, type UnsealedRecord,
+	lightApproval,
 } from "./audit.ts";
 import { planDigest } from "./canonical.ts";
 import { keepAssertion } from "./plans.ts";
@@ -320,6 +321,13 @@ export async function auditSelftest(check: Check) {
 			const v: any = c2.view(20, { credentials: [] });
 			check("audit 3.2: the view serves head, count and the last records newest first without assertion blobs, and verifies on request",
 				v.count === 4 && v.head.seq === 3 && v.records[0].seq === 3 && !JSON.stringify(v.records).includes("clientDataJSON") && v.verify?.ok === true, JSON.stringify(v).slice(0, 300));
+			// Roadmap 3.2 Task 3 fix round 1: the light view's approval carries rule_id (policy) and refused (a run-time refusal).
+			const lp = lightApproval({ via: "policy", rule: "policy: sandbox quota", rule_id: "sandbox-quota", refused: true } as any);
+			const lk = lightApproval({ via: "passkey", credential: "ABCDEFGHIJKL", origin: "http://localhost:8471", refused: true } as any);
+			const ln = lightApproval({ via: "policy", rule: "r", rule_id: "window" } as any);
+			check("audit 3.2 T3 fix: the light view keeps rule_id and refused, and never the assertion blobs",
+				lp.rule_id === "sandbox-quota" && lp.refused === true && lk.refused === true && lk.passkey_id === "ABCDEFGH…" && !("signature" in lk) && ln.rule_id === "window" && !("refused" in ln),
+				JSON.stringify([lp, lk, ln]));
 			// A key that is not key.pub's pair: nothing appended, said so.
 			const m = mk(other); m.start(); m.onPlanFinal(plan());
 			const mv: any = m.view();

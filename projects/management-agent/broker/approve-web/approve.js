@@ -20,6 +20,12 @@ const verbWords = (v) => VERB_LABEL[v] ?? String(v ?? "unknown action");
 const isDigest = (d) => /^[0-9a-f]{64}$/.test(String(d ?? ""));
 const PLAN_ID = /^\/approve\/(p-[a-z0-9]{10,40})$/;
 
+/** Fix round 1: control and bidi characters in a broker string made VISIBLE as escapes ("\u202e"), so an argument cannot
+ *  reorder or hide text on the screen the owner reads before Touch ID: every C0 control but tab, DEL, the C1 controls, the
+ *  marks U+200E/U+200F, the embeddings and overrides U+202A-U+202E and the isolates U+2066-U+2069. */
+export const visible = (t) => String(t).replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+	(c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
 /** The full digest in groups of 8 hex, for reading aloud against another screen. */
 const grouped = (d) => String(d).match(/.{1,8}/g).join(" ");
 
@@ -31,13 +37,14 @@ function digestBlock(digest) {
 }
 
 function rowsOf(p) {
-	// Nested values (an object or a list) are shown as JSON text; plain values as they are. Every row is textContent.
-	const show = (v) => (v !== null && typeof v === "object" ? JSON.stringify(v, null, 1) : String(v));
+	// Nested values (an object or a list) are shown as one line of JSON; plain values as they are. Every row is textContent, with
+	// control and bidi characters shown as escapes (visible).
+	const show = (v) => (v !== null && typeof v === "object" ? JSON.stringify(v) : String(v));
 	const rows = [["action", verbWords(p.verb)], ["verb", p.verb], ...Object.entries(p.resolved ?? {}).map(([k, v]) => [k, show(v)]),
 		["plan", p.id], ["requested", fmtTime(p.created)], ["expires", `${fmtTime(p.expires)} (${left(p.expires)})`],
 		...(typeof p.starts === "string" ? [["starts", p.starts]] : []), ...(typeof p.held === "string" ? [["held", p.held]] : []),
 		...(p.decision ? [["decision", `${p.decision.kind}${p.decision.via ? ` by ${p.decision.via}` : ""}${p.decision.by ? ` (${p.decision.by})` : ""} · ${fmtTime(p.decision.at)}${p.decision.reason ? ` · ${p.decision.reason}` : ""}`]] : [])];
-	return el("dl", "rows", undefined, rows.map(([k, v]) => el("div", "meta-row", undefined, el("dt", "", k), el("dd", "", v))));
+	return el("dl", "rows", undefined, rows.map(([k, v]) => el("div", "meta-row", undefined, el("dt", "", visible(k)), el("dd", "", visible(v)))));
 }
 
 async function showList() {
@@ -50,7 +57,7 @@ async function showList() {
 	if (!plans.length) { $("#view").replaceChildren(...head, el("p", "empty label", "no plan is waiting for the owner")); return; }
 	const list = el("ul", "plans", undefined, plans.map((p) => el("li", "", undefined,
 		Object.assign(el("a", "", undefined, el("span", "what", verbWords(p.verb)), el("span", "hex", isDigest(p.digest) ? p.digest.slice(0, 8) : "--------"),
-			el("span", "summary", p.summary), el("span", "meta label nocase", `${p.id} · expires ${fmtTime(p.expires)} (${left(p.expires)})${p.starts ? ` · starts ${p.starts}` : ""}`)), { href: `/approve/${p.id}` }))));
+			el("span", "summary", visible(p.summary)), el("span", "meta label nocase", `${p.id} · expires ${fmtTime(p.expires)} (${left(p.expires)})${p.starts ? ` · starts ${p.starts}` : ""}`)), { href: `/approve/${p.id}` }))));
 	$("#view").replaceChildren(...head, list);
 }
 
@@ -77,7 +84,7 @@ async function showPlan(id) {
 	$("#view").replaceChildren(
 		el("div", "row", undefined, el("span", "label muted", pending ? "| approval needed" : "| plan"), statusTag),
 		el("h1", "display", verbWords(p.verb)),
-		el("p", "lede", p.summary),
+		el("p", "lede", visible(p.summary)),
 		digestBlock(p.digest),
 		rowsOf(p),
 		...(controls ? [controls] : []),

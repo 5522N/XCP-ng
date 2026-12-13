@@ -54,8 +54,12 @@ const cer = createCeremony({
 	audit: () => ({ status: () => ({ head: { seq: 41, hash: "3f9c1e07b2d45a6e8c0f1b2a3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6a" }, count: 42, off: null }), verify: () => { verifies++; return { ok: true }; } }),
 	respond: (res, status, body) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); },
 	readBody: (req) => new Promise((resolve, reject) => { let s = ""; req.on("data", (c) => { s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new VerbError(400, "body is not JSON")); } }); }),
-	logmd: async () => {}, host: `localhost:${port}`, origin: ORIGIN,
+	logmd: async () => {}, host: `localhost:${port}`, origin: ORIGIN, VerbError,
+	// Fix round 1 (I2): first use is refused on the page; this dev check switches the override on only to register the
+	// virtual authenticator's key after it has shown the refusal (production has no override).
+	allowFirstUse: () => allowFirst,
 });
+let allowFirst = false;
 const seen = []; // [method path status host origin sec-fetch-site] for the POSTs, to prove the browser sent what the broker requires
 server.on("request", async (req, res) => {
 	const url = new URL(req.url ?? "/", "http://broker");
@@ -66,6 +70,13 @@ server.on("request", async (req, res) => {
 const a = await pp.create({ verb: "snapshot_create", args: { vm: "lab-web-01", name: "before the kernel update" }, key: "page-a" });
 const b = await pp.create({ verb: "vm_clean_reboot", args: { name: "lab-db-01" }, key: "page-b" });
 const c = await pp.create({ verb: "vm_start", args: { name: "lab-off-01" }, key: "page-c" });
+// Fix round 1: a host plan (the quiet-hours `starts` hint) and a plan whose argument hides a right-to-left override, both
+// hand-written (create() for these verbs needs the host's gates).
+const iso = (ms) => new Date(ms).toISOString();
+const hand = (id, verb, resolved, summary) => writeFileSync(join(dir, "plans", `${id}.json`), JSON.stringify({ id, key: id, verb, args: resolved, resolved, summary,
+	created: iso(Date.now() - 60_000), expires: iso(Date.now() + 3_600_000), status: "pending" }));
+hand("p-pagehostplan01", "host_maintenance", { action: "reboot" }, "Reboot the host (all guests go down)");
+hand("p-pagebidiplan01", "snapshot_create", { vm: "lab-web-01", uuid: "u-web01", snapshot: "safe\u202Eexe.txt" }, "Snapshot lab-web-01 as \"safe\u202Eexe.txt\"");
 
 // ---- Chrome over CDP -----------------------------------------------------------------------------------------------------
 const udd = mkdtempSync(join(tmpdir(), "ceremony-page-chrome-"));
@@ -104,7 +115,13 @@ try {
 	check("the page is served with its CSP, X-Frame-Options DENY and no-store", csp === "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none' | DENY | no-store", csp);
 	check("the theme follows ?theme= (dark)", (await ev(`document.documentElement.dataset.theme`)) === "dark");
 	await click("#register"); await wait(1500);
-	check("passkeys page: register runs navigator.credentials.create and the broker stores it (trust on first use)", wa.count() === 1 && /Registered/.test(await text("#result") ?? ""), await text("#result"));
+	check("passkeys page: the FIRST passkey is refused on the broker page and the page shows why (fix round 1)",
+		wa.count() === 0 && /register the first passkey in the console/.test(await text("#result") ?? ""), await text("#result"));
+	await shot("passkeys-first-refused-dark");
+	allowFirst = true;
+	await click("#register"); await wait(1500);
+	allowFirst = false;
+	check("passkeys page: register runs navigator.credentials.create and the broker stores it (dev override for first use)", wa.count() === 1 && /Registered/.test(await text("#result") ?? ""), await text("#result"));
 	await click("#test"); await wait(1200);
 	check("passkeys page: test Touch ID verifies at the broker", /Touch ID works/.test(await text("#result") ?? ""), await text("#result"));
 	for (const theme of ["light", "dark"]) { await go("/approve/passkeys", theme); await shot(`passkeys-${theme}`); }
@@ -113,7 +130,7 @@ try {
 	// The list of waiting plans.
 	for (const theme of ["light", "dark"]) { await go("/approve/", theme); await shot(`list-${theme}`); }
 	check("list view: one entry per waiting plan, each linking to its page, with the first 8 hex of its digest",
-		(await ev(`[...document.querySelectorAll(".plans a")].map((x) => x.getAttribute("href")).sort().join()`)) === [a, b, c].map((p) => `/approve/${p.id}`).sort().join()
+		(await ev(`[...document.querySelectorAll(".plans a")].map((x) => x.getAttribute("href")).sort().join()`)) === [a.id, b.id, c.id, "p-pagehostplan01", "p-pagebidiplan01"].map((id) => `/approve/${id}`).sort().join()
 		&& (await ev(`[...document.querySelectorAll(".plans .hex")].every((x) => /^[0-9a-f]{8}$/.test(x.textContent))`)) === true);
 	check("footer: the audit head (seq and 16 hex) and the verify result", /head seq 41 · 3f9c1e07b2d45a6e/.test(await text("#audit") ?? "") && /chain verified/.test(await text("#audit") ?? ""), await text("#audit"));
 
@@ -143,6 +160,15 @@ try {
 			JSON.parse(readFileSync(fb, "utf8")).status === "pending" && /changed since this page was drawn/.test(await text("[role=status]") ?? ""), await text("[role=status]"));
 		j.summary = keep; writeFileSync(fb, JSON.stringify(j));
 	}
+	// Fix round 1: the quiet-hours hint row on a host plan, and a hidden bidi override shown as an escape.
+	await go("/approve/p-pagehostplan01", "dark");
+	check("plan view: a host plan shows the plan store's `starts` hint as a labelled row",
+		/quiet hours/.test(await ev(`[...document.querySelectorAll(".meta-row")].find((r) => r.querySelector("dt").textContent === "starts")?.querySelector("dd").textContent ?? ""`) ?? ""));
+	await go("/approve/p-pagebidiplan01", "light");
+	await shot("plan-bidi-light");
+	const bidiRow = await ev(`[...document.querySelectorAll(".meta-row")].find((r) => r.querySelector("dt").textContent === "snapshot")?.querySelector("dd").textContent ?? ""`);
+	check("plan view: a right-to-left override in an argument or the summary is shown as a visible escape, never applied",
+		bidiRow === "safe\\u202eexe.txt" && (await text(".lede")).includes("\\u202e") && !(await ev(`document.body.textContent.includes("\u202e")`)), bidiRow);
 	// Deny.
 	await go(`/approve/${c.id}`, "dark");
 	await click(".btn.danger"); await wait(900);
@@ -151,8 +177,11 @@ try {
 	await go("/approve/p-nosuchplan000", "dark");
 	check("an unknown plan's page says so", (await text("h1")) === "Plan not found.");
 	check("the audit verify ran at most once for all these page loads (10-minute cache)", verifies === 1, String(verifies));
-	const real = problems.filter((p) => !/the server responded with a status of 404/.test(p) || !/p-nosuchplan000/.test(p));
-	check("no exceptions, console errors or CSP reports on any page (the unknown plan's own 404 aside)", real.length === 0, real.join(" | "));
+	// The two refusals this check provokes on purpose are logged by Chrome as failed loads: the unknown plan's 404 and the
+	// first-use 409 of register-options. Anything else fails.
+	const expected = (p) => (/status of 404/.test(p) && /p-nosuchplan000/.test(p)) || (/status of 409/.test(p) && /\/ceremony\/passkeys\/register-options/.test(p));
+	const real = problems.filter((p) => !expected(p));
+	check("no exceptions, console errors or CSP reports on any page (the deliberate 404 and first-use 409 aside)", real.length === 0, real.join(" | "));
 } finally {
 	ws.close(); chrome.kill(); server.close();
 	await wait(300);

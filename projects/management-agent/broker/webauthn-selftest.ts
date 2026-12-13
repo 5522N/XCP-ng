@@ -155,7 +155,7 @@ export function webauthnSelftest(check: Check) {
 		// issue AND on verify, with an injectable clock; verifyStoredAssertion refuses a malformed nonce or a purpose with a newline.
 		{
 			let t = 1_000_000;
-			const wc = createWebAuthn(join(dir, "passkeys-cap.json"), { now: () => t, maxChallenges: 4 });
+			const wc = createWebAuthn(join(dir, "passkeys-cap.json"), { now: () => t, maxChallenges: 6, maxConsoleChallenges: 2 }); // broker pool 4
 			const kc = softKey();
 			wc.register(regBody(kc, wc.registrationOptions(ORIGIN_BROKER).publicKey.challenge, ORIGIN_BROKER), ORIGIN_BROKER);
 			check("webauthn 3.2 T3: the live challenge count is visible (liveChallenges) and a used challenge is gone", wc.liveChallenges() === 0, String(wc.liveChallenges()));
@@ -174,6 +174,18 @@ export function webauthnSelftest(check: Check) {
 			t += 121_000;
 			const after = outcome(() => wc.assertionOptions("assert-test", ORIGIN_BROKER));
 			check("webauthn 3.2 T3: once the entries have expired, new options are issued again (swept on issue)", after === "ok" && wc.liveChallenges() === 1, after);
+			// Fix round 1 (I3b): separate pools. The console pool (2 here) fills and refuses with its own text, while the broker
+			// pool (4 here, one live from above) still issues; and a full broker pool does not stop the console.
+			t += 121_000;
+			const c1 = outcome(() => wc.assertionOptions("assert-test", ORIGIN_CONSOLE)), c2 = outcome(() => wc.assertionOptions("assert-test", ORIGIN_CONSOLE));
+			let cFull: any; try { wc.assertionOptions("assert-test", ORIGIN_CONSOLE); } catch (e) { cFull = e; }
+			const bStill = outcome(() => wc.assertionOptions("assert-test", ORIGIN_BROKER));
+			check("webauthn 3.2 fix 1: a full console pool refuses console options (429, says the console) while the broker pool still issues",
+				c1 === "ok" && c2 === "ok" && cFull instanceof WebAuthnError && cFull.status === 429 && /console/.test(cFull.message) && bStill === "ok", `${cFull?.message} / ${bStill}`);
+			t += 121_000;
+			[0, 1, 2, 3].forEach(() => wc.assertionOptions("assert-test", ORIGIN_BROKER));
+			const bFull = outcome(() => wc.assertionOptions("assert-test", ORIGIN_BROKER)), cStill = outcome(() => wc.assertionOptions("assert-test", ORIGIN_CONSOLE));
+			check("webauthn 3.2 fix 1: a full broker pool refuses broker options while the console pool still issues", bFull.startsWith("refused") && cStill === "ok", `${bFull} / ${cStill}`);
 			const n = randomBytes(32).toString("base64url"), pu = "assert-test";
 			const sa = assertWith(kc, challengeFor(pu, n), ORIGIN_BROKER), cr = wc.credentials()[0];
 			check("webauthn 3.2 T3: verifyStoredAssertion accepts a well-formed nonce (control)", verifyStoredAssertion(sa, cr, pu, n, ORIGIN_BROKER) === true);
