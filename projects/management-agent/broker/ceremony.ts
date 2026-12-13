@@ -91,6 +91,12 @@ export type CeremonyWebAuthn = {
 };
 /** The audit trail as the footer reads it: the head and count kept in memory (cheap), and a full verify (costly: cached). */
 export type CeremonyAudit = { status: () => { head: { seq: number; hash: string } | null; count: number; off?: string | null }; verify: () => any };
+/** The footer's source from an audit.ts trail (createAudit's result): the head and count from memory, and the same full verify
+ *  GET /v1/audit?verify=1 runs (key.pub, the passkey store's public keys, LOG.md's anchors). broker.ts and the self-test both
+ *  build the footer through this, so the wiring under test is the wiring that runs. */
+export function auditFooterSource(a: { status: () => any; view: (n: number, v?: { credentials: readonly any[] }) => any }, credentials: () => readonly any[]): CeremonyAudit {
+	return { status: () => a.status(), verify: () => a.view(1, { credentials: credentials() })?.verify };
+}
 export type CeremonyDeps = {
 	plans: () => CeremonyPlans;
 	wa: () => CeremonyWebAuthn;
@@ -152,6 +158,9 @@ export function createCeremony(d: CeremonyDeps) {
 		const a = d.audit();
 		if (!a) return { available: false, note: "no audit trail in this broker yet" };
 		const s = a.status();
+		// An empty chain (no audit key yet: deploy 1 runs before audit-key.sh create) has nothing to verify; a verify would only
+		// report key.pub missing. Shown as neutral, with the trail's own note ("no audit key …"), not as a broken chain.
+		if (!s.count) return { available: true, head: null, count: 0, ...(s.off ? { note: String(s.off).slice(0, 200) } : {}), verify: { ok: null, why: "nothing recorded yet" } };
 		if (!verified || now() - verified.at >= AUDIT_VERIFY_EVERY_MS) {
 			let r: any;
 			try { r = a.verify(); } catch (e: any) { r = { ok: false, why: `verify failed: ${String(e?.message ?? e).slice(0, 120)}` }; }

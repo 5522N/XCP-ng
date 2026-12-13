@@ -35,7 +35,7 @@ import { fileURLToPath } from "node:url";
 export const BROKER_PHASE = 13;
 import { createWebAuthn, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID, WebAuthnError } from "./webauthn.ts";
 // Roadmap 3.2 Task 3: the broker's approval page and its tokenless /ceremony/ routes (ceremony.ts), and their checks.
-import { CEREMONY_HOST, createCeremony, isCeremonyPath } from "./ceremony.ts";
+import { auditFooterSource, CEREMONY_HOST, createCeremony, isCeremonyPath } from "./ceremony.ts";
 import { ceremonySelftest, headersOk, rawHttp, softAssertion, softKey, softRegistration } from "./ceremony-selftest.ts";
 import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, planDigest, QUOTA, RESERVED_OWNERS } from "./plans.ts";
 import { backupListFacts, createRestores, readRestoreScreenshot, restorePolicy, type RestoreFacts } from "./restores.ts";
@@ -2331,7 +2331,7 @@ const ceremony = createCeremony({
 	wa: () => wa,
 	// The footer: the head and count from memory; the full verify (key.pub, the passkey store, LOG.md's anchors) at most once
 	// per 10 minutes (ceremony.ts caches it).
-	audit: () => (audit ? { status: () => audit!.status(), verify: () => (audit!.view(1, { credentials: passkeyCredentials() }) as any).verify } : null),
+	audit: () => (audit ? auditFooterSource(audit, passkeyCredentials) : null),
 	respond: (res: ServerResponse, status: number, body: unknown) => send(res, status, body),
 	readBody: (req: IncomingMessage) => readBody(req),
 	logmd: (t: string) => logmd(t),
@@ -2880,6 +2880,14 @@ async function selftest(): Promise<number> {
 			ca.status === 200 && pbDisk.status === "approved" && pbDisk.decision?.assertion?.origin === ORIGIN_CONSOLE, ca.text.slice(0, 200));
 		const dn = await rawHttp(port, "POST", `/ceremony/plans/${pc.id}/deny`, W8471, {});
 		check("ceremony route: deny on the page through the real server", dn.status === 200 && JSON.parse(readFileSync(join(plansDir, `${pc.id}.json`), "utf8")).status === "denied", dn.text.slice(0, 160));
+		// The plan store's refusals are the broker's own VerbError (ceremony.ts knows it by class name): they keep their status
+		// through the real server instead of becoming 500s.
+		const unknownPlan = await rawHttp(port, "GET", "/ceremony/plans/p-t3nosuchplan0", H8471);
+		const optDenied = await rawHttp(port, "POST", `/ceremony/plans/${pc.id}/options`, W8471, {});
+		const apApproved = await rawHttp(port, "POST", `/ceremony/plans/${pa.id}/approve`, W8471, { assertion: asr });
+		check("ceremony route: the plan store's refusals keep their status through the real server (unknown plan 404, options on a denied plan 409, approve on an approved plan 409), headers on",
+			unknownPlan.status === 404 && optDenied.status === 409 && apApproved.status === 409 && [unknownPlan, optDenied, apApproved].every((r) => headersOk(r.headers)),
+			`${unknownPlan.status} ${optDenied.status} ${apApproved.status}`);
 	}
 	{
 		// Task 4 review I2 (ruling M): GET /v1/restores/<uuid>/screenshot end to end on the scratch ledger: 404 JSON with none, the

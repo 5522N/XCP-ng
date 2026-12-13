@@ -12,7 +12,8 @@ import { createServer, request, type IncomingMessage, type ServerResponse } from
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AUDIT_VERIFY_EVERY_MS, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES } from "./ceremony.ts";
+import { createAudit } from "./audit.ts";
+import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES } from "./ceremony.ts";
 import { createPlans, planDigest } from "./plans.ts";
 import { createWebAuthn, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID } from "./webauthn.ts";
 
@@ -284,6 +285,19 @@ export async function ceremonySelftest(check: Check) {
 		check("ceremony T3: the full verify runs at most once per 10 minutes, not on every page load", verifies === v0 + 1, `${verifies - v0} verifies for 3 loads`);
 		t += AUDIT_VERIFY_EVERY_MS + 1; await GET("/ceremony/plans");
 		check("ceremony T3: after 10 minutes the verify runs again", verifies === v0 + 2, String(verifies - v0));
+
+		// ---- the footer of a broker with NO audit key (deploy 1 runs before audit-key.sh create): a REAL audit.ts trail on an
+		// empty scratch folder, through the same footer source broker.ts uses. Neutral ("nothing recorded yet") with the trail's
+		// note, never "chain broken at seq -1" (a verify would only report the missing key.pub).
+		{
+			const keyless = createAudit({ file: join(dir, "audit-none", "chain.jsonl"), pubFile: join(dir, "audit-none", "key.pub"), key: null, keyNote: "no audit key (selftest)",
+				planDir: join(dir, "plans"), scrub: (x: string) => x, logmd: async () => true, logText: () => "", warn: () => {} } as any);
+			keyless.start();
+			const nk = createCeremony({ plans: () => pp as any, wa: () => wa as any, audit: () => auditFooterSource(keyless, () => wa.credentials()),
+				respond: () => {}, readBody: async () => ({}), logmd: async () => {}, now }).footer() as any;
+			check("ceremony T3: with no audit key the footer is neutral (nothing recorded yet, the trail's note), not a broken chain",
+				nk.available === true && nk.head === null && nk.count === 0 && nk.verify?.ok === null && /no audit key/.test(nk.note ?? ""), JSON.stringify(nk));
+		}
 
 		// ---- a fault is a 500 with the headers, not a crash ------------------------------------------------------------------
 		listThrows = true;

@@ -81,8 +81,10 @@ export function renderAudit(a) {
 	if (!a || a.available !== true) { box.replaceChildren(el("span", "label", "| audit"), el("span", "label", a?.note ?? "no audit trail yet")); return; }
 	const head = a.head ? `seq ${a.head.seq} · ${a.head.hash16}` : "no records";
 	const v = a.verify ?? {};
-	const verdict = v.ok === true ? el("span", "tag ok", "chain verified") : el("span", "tag bad", `chain broken${v.seq !== null && v.seq !== undefined ? ` at seq ${v.seq}` : ""}`);
+	// ok null: nothing to verify yet (an empty chain, e.g. before the audit key exists): neutral, never "broken".
+	const verdict = v.ok === true ? el("span", "tag ok", "chain verified") : v.ok === null ? el("span", "tag", String(v.why ?? "nothing recorded yet"))
+		: el("span", "tag bad", `chain broken${v.seq !== null && v.seq !== undefined ? ` at seq ${v.seq}` : ""}`);
 	box.replaceChildren(el("span", "label", "| audit"), el("span", "label nocase", `head ${head}`), el("span", "label", `${a.count} records`), verdict,
-		...(v.ok === true ? [] : [el("span", "label", String(v.why ?? ""))]), el("span", "label muted", `checked ${fmtTime(v.at)}`),
-		...(a.note ? [el("span", "label", a.note)] : []));
+		...(v.ok === false ? [el("span", "label", String(v.why ?? ""))] : []), ...(v.at ? [el("span", "label muted", `checked ${fmtTime(v.at)}`)] : []),
+		...(a.note ? [el("span", "label nocase", a.note)] : []));
 }
