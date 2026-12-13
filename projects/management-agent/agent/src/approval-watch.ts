@@ -1,7 +1,8 @@
 // approval-watch.ts: wakes the agent's parked tool calls when the owner decides a plan OUTSIDE the console's relay (roadmap
-// 3.2). Until now the console's approve/deny route (ui.ts) signalled the waiting call (vmh000.approval, key "decision") right
-// after the broker recorded the decision. A plan approved on the BROKER's own page (http://localhost:8471/approve/<id>) gets
-// no such signal, so the call would sleep until its plan expired and the approval would lapse. This watcher closes that gap.
+// 3.2). The console's deny route (ui.ts) signals the waiting call (vmh000.approval, key "decision") right after the broker
+// records the denial. A plan decided on the BROKER's own page (http://localhost:8471/approve/<id>), which since stage 2 is the
+// ONLY place a plan is approved, gets no such signal, so the call would sleep until its plan expired and the approval would
+// lapse. This watcher closes that gap.
 //
 // How: every few seconds while any agent plan (key "agent-task-<n>") is pending, and once a minute otherwise, it reads the
 // broker's plan list. A plan it saw pending that is now decided (any other status), or an agent plan found already decided
@@ -11,7 +12,8 @@
 //
 // Exactly one path signals a plan (review M1/M2): the console relay (ui.ts) and this watcher both call claim(id) BEFORE
 // harness.signal, and only the caller that gets `true` signals. The signal's result kind (woken, duplicate, closed,
-// not_found…) is logged as given.
+// not_found…) is logged as given. A signal that THROWS (Task 5, controller note 7) releases the claim (release(id)), so the
+// next scan tries again instead of the plan being lost; after MAX_TRIES failed tries a plan is left to its own expiry.
 //
 // Pure apart from its injected dependencies (no timers of its own: main.ts calls tick() every POLL_MS); importing it starts
 // nothing. Read only towards the broker: it never approves, denies or executes anything.
@@ -25,6 +27,10 @@ export const IDLE_SCAN_MS = 60_000;
 const RECENT_MS = 60 * 60_000;
 /** Bound on the remembered plan ids (a long-running agent must not grow without end). */
 const MEMORY_MAX = 2000;
+/** How many times a plan's wake may throw before the watcher gives up on it (its call then ends at the plan's own expiry). */
+const MAX_TRIES = 5;
+/** The broker's plan id (broker.ts PLAN: p- and 10 to 40 lower-case letters or digits). */
+const PLAN_ID = /^p-[a-z0-9]{10,40}$/;
 
 export type WatchDeps = {
 	/** The broker's GET /v1/plans (all plans, newest first). */
@@ -39,6 +45,7 @@ export function createApprovalWatch(d: WatchDeps) {
 	const now = d.now ?? Date.now;
 	const pending = new Set<string>();   // agent plans seen pending, not yet woken
 	const woken = new Set<string>();     // plans already woken (by this watcher or by the console relay)
+	const failed = new Map<string, number>(); // plans whose wake threw, and how often (cleared on success; bounded like woken)
 	let lastScan = -Infinity;
 	const remember = (id: string) => { woken.add(id); if (woken.size > MEMORY_MAX) woken.delete(woken.values().next().value as string); };
 
@@ -48,6 +55,17 @@ export function createApprovalWatch(d: WatchDeps) {
 		if (woken.has(id)) return false;
 		pending.delete(id); remember(id);
 		return true;
+	}
+	/** Give a claim back: the claimer's signal threw (Task 5, controller note 7), so the plan was NOT signalled. It becomes
+	 *  watched again (as if seen pending), so the next scan signals it whatever its age, at most MAX_TRIES times in all.
+	 *  Releasing a plan never claimed is harmless. */
+	function release(id: string): void {
+		if (!woken.delete(id)) return;
+		const n = (failed.get(id) ?? 0) + 1;
+		failed.set(id, n);
+		if (failed.size > MEMORY_MAX) failed.delete(failed.keys().next().value as string);
+		if (n >= MAX_TRIES) { remember(id); d.log?.(`approval watch: plan ${id}: signalling failed ${n} times; giving up (its call ends at the plan's expiry)`); return; }
+		pending.add(id);
 	}
 
 	/** One poll. Returns how many tasks it woke (for tests and the log). Never throws. */
@@ -62,7 +80,7 @@ export function createApprovalWatch(d: WatchDeps) {
 			if (!p || typeof p !== "object") continue;
 			const id = String((p as any).id ?? ""), status = String((p as any).status ?? "");
 			const task = taskIdOfKey((p as any).key);
-			if (task === undefined || !/^p-[a-z0-9]{6,40}$/.test(id) || woken.has(id)) continue;
+			if (task === undefined || !PLAN_ID.test(id) || woken.has(id)) continue;
 			if (status === "pending") { pending.add(id); continue; }
 			// When it was decided: the decision's time, else (an expiry has no decision) the plan's final stamp or its expiry.
 			const decidedAt = [(p as any).decision?.at, (p as any).final_at, (p as any).lapsed, (p as any).expires].map((x) => Date.parse(String(x ?? ""))).find(Number.isFinite);
@@ -74,14 +92,17 @@ export function createApprovalWatch(d: WatchDeps) {
 			if (!claim(id)) continue;
 			const outcome = status === "denied" || status === "expired" ? "denied" : "approved";
 			try {
-				const res: any = await d.wake(task, outcome); n++;
+				const res: any = await d.wake(task, outcome); n++; failed.delete(id);
 				d.log?.(`approval watch: plan ${id} ${status} outside the console; task ${task} signal: ${typeof res?.kind === "string" ? res.kind : "sent"}`);
-			} catch (e: any) { d.log?.(`approval watch: plan ${id} ${status}; waking task ${task} failed (${String(e?.message ?? e).slice(0, 120)})`); }
+			} catch (e: any) {
+				d.log?.(`approval watch: plan ${id} ${status}; waking task ${task} failed (${String(e?.message ?? e).slice(0, 120)}); the next scan tries again`);
+				release(id);
+			}
 		}
 		// A pending plan that left the list (pruned) is forgotten: its call ends at its own expiry.
 		const listed = new Set((Array.isArray(list) ? list : []).map((p: any) => String(p?.id ?? "")));
 		for (const id of [...pending]) if (!listed.has(id)) pending.delete(id);
 		return n;
 	}
-	return { tick, claim, waiting: () => pending.size };
+	return { tick, claim, release, waiting: () => pending.size };
 }

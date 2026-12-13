@@ -28,8 +28,9 @@ import { dirname, join } from "node:path";
 import { canonicalJson, planDigest } from "./canonical.ts";
 import { verifyStoredAssertion, type Credential } from "./webauthn.ts";
 
-/** The two origins a passkey approval can carry, as LITERALS (not webauthn.ts's ORIGIN_CONSOLE, which an environment
- *  variable can override and which stage 2 removes): stage-1 console approvals (:8470) must stay verifiable for ever. */
+/** The two origins a passkey approval can carry, as LITERALS: stage-1 console approvals (:8470) must stay verifiable for ever.
+ *  Since stage 2 (roadmap 3.2 Task 5) webauthn.ts has no console origin and no live ceremony accepts :8470; it stays HERE only,
+ *  so records kept before the change-over still verify (verifyStoredAssertion takes the origin each record names). */
 export const AUDIT_ORIGINS: readonly string[] = ["http://localhost:8470", "http://localhost:8471"];
 export const ZERO_HASH = "0".repeat(64);
 /** The statuses after which a plan never changes again ("resuming" and "executing" are not final; a plan sent back to the

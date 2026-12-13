@@ -15,11 +15,15 @@ import { join } from "node:path";
 import { createAudit } from "./audit.ts";
 import { AUDIT_VERIFY_EVERY_MS, auditFooterSource, CEREMONY_HEADERS, CEREMONY_HOST, createCeremony, createLimiter, FIRST_USE_REFUSED, firstUseAllowed, isCeremonyPath, OPTIONS_PER_MINUTE, STATIC_FILES, THROTTLE_TEXT } from "./ceremony.ts";
 import { createPlans, planDigest } from "./plans.ts";
-import { createWebAuthn, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID } from "./webauthn.ts";
+import { createWebAuthn, ORIGIN_BROKER, RP_ID } from "./webauthn.ts";
+
+/** The console's origin in stage 1, as a literal (webauthn.ts no longer exports it, roadmap 3.2 Task 5): every live ceremony
+ *  here must refuse it. */
+const CONSOLE = "http://localhost:8470";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
-/** The broker's VerbError shape (broker.ts cannot be imported: importing it starts the broker). Same class name on purpose:
- *  ceremony.ts recognises the plan store's refusals by it. */
+/** The broker's VerbError shape (broker.ts cannot be imported: importing it starts the broker). ceremony.ts is given this class
+ *  (CeremonyDeps.VerbError) and recognises the plan store's refusals with instanceof, so they keep their status. */
 class VerbError extends Error {
 	status: number;
 	constructor(status: number, message: string) { super(message); this.status = status; }
@@ -82,15 +86,17 @@ export async function ceremonySelftest(check: Check) {
 		vms: async () => fakeVms, vmByName: async (n: string) => { const v = fakeVms.find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
 		xoPost: async () => "ok", invalidate: () => {},
 		lockAcquire: () => ({ ok: true }), lockRelease: () => true, lockSetPid: () => true, lockHeld: () => null,
-		// The broker's own wiring (broker.ts planDeps): the console's origin unless the caller names one (the broker page does).
-		verifyApproval: (a: any, purpose: string, origin: string = ORIGIN_CONSOLE) => ({ ...wa.verifyAssertion(a, purpose, origin), origin }),
-		approvalOptions: (purpose: string, origin: string = ORIGIN_CONSOLE) => wa.assertionOptions(purpose, origin),
+		// The broker's own wiring (broker.ts planDeps): the broker's origin unless the caller names one (stage 2: the only one).
+		verifyApproval: (a: any, purpose: string, origin: string = ORIGIN_BROKER) => ({ ...wa.verifyAssertion(a, purpose, origin), origin }),
+		approvalOptions: (purpose: string, origin: string = ORIGIN_BROKER) => wa.assertionOptions(purpose, origin),
 		logmd: async (x: string) => { logs.push(x); }, note: () => {}, scrub: (x: string) => x, VerbError, pollMs: 0, quietOff: true,
 		sandboxes: async () => [], site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
 	} as any);
 	let verifies = 0, listThrows = false;
 	const pushes: { title: string; text: string }[] = [];
 	const auditHead = { seq: 7, hash: "ab".repeat(32) };
+	// The broker's environment as the ceremony reads it at each call (Task 5: PASSKEY_FIRST_USE); the checks change it.
+	let cerEnv: Record<string, string | undefined> = {};
 	const cer = createCeremony({
 		plans: () => (listThrows ? { ...pp, list: () => { throw new Error("planted fault"); } } : pp) as any,
 		wa: () => wa as any,
@@ -99,6 +105,7 @@ export async function ceremonySelftest(check: Check) {
 		readBody: (req: IncomingMessage) => new Promise((resolve, reject) => { let s = ""; req.on("data", (c) => { s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new VerbError(400, "body is not JSON")); } }); }),
 		logmd: async (x: string) => { logs.push(x); }, now, VerbError,
 		push: async (title: string, text: string) => { pushes.push({ title, text }); },
+		env: () => cerEnv,
 	});
 	const server = createServer((req, res) => {
 		const url = new URL(req.url ?? "/", "http://broker");
@@ -160,32 +167,49 @@ export async function ceremonySelftest(check: Check) {
 		const k1 = softKey(), k2 = softKey(), k3 = softKey();
 		const pk0 = json((await GET("/ceremony/passkeys")).text);
 		check("ceremony T3: GET /ceremony/passkeys with none registered lists none (and the broker's origin and RP ID)", pk0?.credentials?.length === 0 && pk0.origin === ORIGIN_BROKER && pk0.rp_id === "localhost");
-		// Fix round 1 (I2): the FIRST passkey is refused on these tokenless routes (409, options and register alike, no challenge
-		// issued); it is registered on the console (here: straight into the scratch store at the console origin).
+		// Fix round 1 (I2), stage 2 (Task 5, controller note 2): the FIRST passkey is refused on these tokenless routes (409,
+		// options and register alike, no challenge issued) unless the broker's environment holds PASSKEY_FIRST_USE=1 (exactly
+		// "1"); the refusal names that switch. With the console's routes gone this page is the only place to register it.
 		const live0r = wa.liveChallenges();
+		const firstTries: number[] = [];
+		for (const v of [undefined, "true", "01", " 1", "1 ", "yes", "0", ""]) { cerEnv = v === undefined ? {} : { PASSKEY_FIRST_USE: v }; firstTries.push((await POST("/ceremony/passkeys/register-options")).status); }
+		cerEnv = {};
 		const ro1 = await POST("/ceremony/passkeys/register-options");
-		const anyCh = wa.registrationOptions(ORIGIN_CONSOLE); // a challenge to sign, as a forger would hold one
+		const anyCh = wa.registrationOptions(ORIGIN_BROKER); // a challenge to sign, as a forger would hold one
 		const reg1t = await POST("/ceremony/passkeys/register", softRegistration(k1, anyCh.publicKey.challenge, ORIGIN_BROKER));
-		check("ceremony fix 1: the first passkey is refused on the broker page (409 'register the first passkey in the console'), options and register, nothing stored",
-			ro1.status === 409 && reg1t.status === 409 && json(ro1.text)?.error === FIRST_USE_REFUSED && json(reg1t.text)?.error === FIRST_USE_REFUSED && wa.count() === 0
-			&& wa.liveChallenges() === live0r + 1 && headersOk(ro1.headers) && pushes.length === 0, `${ro1.status} ${reg1t.status} ${ro1.text.slice(0, 120)}`);
-		check("ceremony fix 1: the first-use decision is one function (refused unless its override says yes)", firstUseAllowed() === false && firstUseAllowed(() => false) === false && firstUseAllowed(() => true) === true);
-		wa.register(softRegistration(k1, wa.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge, ORIGIN_CONSOLE), ORIGIN_CONSOLE);
+		check("ceremony stage 2: the first passkey is refused on the broker page without PASSKEY_FIRST_USE=1 (409 naming the switch), options and register, nothing stored",
+			ro1.status === 409 && reg1t.status === 409 && json(ro1.text)?.error === FIRST_USE_REFUSED && json(reg1t.text)?.error === FIRST_USE_REFUSED && /PASSKEY_FIRST_USE=1/.test(FIRST_USE_REFUSED)
+			&& !/console/.test(FIRST_USE_REFUSED) && wa.count() === 0 && wa.liveChallenges() === live0r + 1 && headersOk(ro1.headers) && pushes.length === 0, `${ro1.status} ${reg1t.status} ${ro1.text.slice(0, 160)}`);
+		check("ceremony stage 2: only exactly \"1\" opens first use (unset, true, 01, ' 1', '1 ', yes, 0 and empty are all 409)", firstTries.every((x) => x === 409), firstTries.join(","));
+		check("ceremony stage 2: the first-use decision is one function: PASSKEY_FIRST_USE exactly \"1\" in the environment it is given, or the dev override",
+			firstUseAllowed(undefined, {}) === false && firstUseAllowed(undefined, { PASSKEY_FIRST_USE: "1" }) === true && firstUseAllowed(undefined, { PASSKEY_FIRST_USE: "true" }) === false
+			&& firstUseAllowed(() => false, {}) === false && firstUseAllowed(() => true, {}) === true);
+		// With the switch on, the owner registers the first passkey on the page: a LOG.md line and ONE push of fixed text.
+		cerEnv = { PASSKEY_FIRST_USE: "1" };
+		const rf = json((await POST("/ceremony/passkeys/register-options")).text);
+		const regFirst = await POST("/ceremony/passkeys/register", softRegistration(k1, rf?.publicKey?.challenge, ORIGIN_BROKER));
+		await new Promise((r) => setImmediate(r));
+		check("ceremony stage 2: with PASSKEY_FIRST_USE=1 the first passkey registers on the page, with a LOG.md line and one push (fixed text, no label)",
+			regFirst.status === 200 && wa.count() === 1 && rf?.existing_assertion_required === false && logs.some((l) => /^Passkey registered\*\* \(broker approval page/.test(l)) && pushes.length === 1
+			&& pushes[0].title === "Passkey registered" && !JSON.stringify(pushes).includes("selftest"), `${regFirst.text.slice(0, 160)} ${JSON.stringify(pushes)}`);
+		// The switch opens FIRST use only: with a passkey registered, another still needs an assertion from it, switch or not.
 		const ro2 = json((await POST("/ceremony/passkeys/register-options")).text);
 		const reg2bare = await POST("/ceremony/passkeys/register", softRegistration(k2, ro2.publicKey.challenge, ORIGIN_BROKER));
-		check("ceremony T3: an extra passkey WITHOUT an assertion from a registered one is refused (400), nothing stored", reg2bare.status === 400 && wa.count() === 1, reg2bare.text.slice(0, 160));
+		check("ceremony T3: an extra passkey WITHOUT an assertion from a registered one is refused (400), nothing stored, even with PASSKEY_FIRST_USE=1 still set",
+			reg2bare.status === 400 && wa.count() === 1, reg2bare.text.slice(0, 160));
+		cerEnv = {};
 		const ro3 = json((await POST("/ceremony/passkeys/register-options")).text);
 		const reg2wrong = await POST("/ceremony/passkeys/register", softRegistration(k2, ro3.publicKey.challenge, ORIGIN_BROKER, softAssertion(k3, ro3.existing.publicKey.challenge, ORIGIN_BROKER)));
 		check("ceremony T3: an extra passkey 'vouched for' by an unregistered key is refused", reg2wrong.status === 400 && wa.count() === 1, reg2wrong.text.slice(0, 160));
 		const ro4 = json((await POST("/ceremony/passkeys/register-options")).text);
 		const reg2 = await POST("/ceremony/passkeys/register", softRegistration(k2, ro4.publicKey.challenge, ORIGIN_BROKER, softAssertion(k1, ro4.existing.publicKey.challenge, ORIGIN_BROKER)));
 		check("ceremony T3: an extra passkey with an assertion from the registered one is accepted, with a LOG.md line and ONE push of fixed text (no label)",
-			reg2.status === 200 && wa.count() === 2 && logs.some((l) => /^Passkey registered\*\* \(broker approval page/.test(l)) && pushes.length === 1
-			&& pushes[0].title === "Passkey registered" && !JSON.stringify(pushes).includes("selftest"), `${reg2.text.slice(0, 120)} ${JSON.stringify(pushes)}`);
+			reg2.status === 200 && wa.count() === 2 && logs.filter((l) => /^Passkey registered\*\* \(broker approval page/.test(l)).length === 2 && pushes.length === 2
+			&& pushes[1].title === "Passkey registered" && !JSON.stringify(pushes).includes("selftest"), `${reg2.text.slice(0, 120)} ${JSON.stringify(pushes)}`);
 		const to = json((await POST("/ceremony/passkeys/test-options")).text);
 		const tst = await POST("/ceremony/passkeys/test", softAssertion(k2, to.publicKey.challenge, ORIGIN_BROKER));
 		const to2 = json((await POST("/ceremony/passkeys/test-options")).text);
-		const tstC = await POST("/ceremony/passkeys/test", softAssertion(k2, to2.publicKey.challenge, ORIGIN_CONSOLE));
+		const tstC = await POST("/ceremony/passkeys/test", softAssertion(k2, to2.publicKey.challenge, CONSOLE));
 		check("ceremony T3: the Touch ID test verifies at the broker origin; the same signed at the console origin is refused", tst.status === 200 && json(tst.text)?.ok === true && tstC.status === 400, `${tst.status} ${tstC.status}`);
 
 		// ---- writes refused without Origin / Sec-Fetch-Site (and they change nothing) ---------------------------------------
@@ -194,13 +218,13 @@ export async function ceremonySelftest(check: Check) {
 		const live0 = wa.liveChallenges();
 		const bad = await Promise.all([
 			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, "sec-fetch-site": "same-origin" }),
-			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, origin: ORIGIN_CONSOLE, "sec-fetch-site": "same-origin" }),
+			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, origin: CONSOLE, "sec-fetch-site": "same-origin" }),
 			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, origin: "null", "sec-fetch-site": "same-origin" }),
 			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, origin: ORIGIN_BROKER }),
 			POST(`/ceremony/plans/${a.id}/options`, {}, { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "same-site" }),
 			POST(`/ceremony/plans/${a.id}/deny`, {}, { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "cross-site" }),
 			POST(`/ceremony/plans/${a.id}/deny`, {}, { host: `127.0.0.1:${port}`, origin: ORIGIN_BROKER, "sec-fetch-site": "same-origin" }),
-			POST("/ceremony/passkeys/register-options", {}, { host: CEREMONY_HOST, origin: ORIGIN_CONSOLE, "sec-fetch-site": "same-origin" }),
+			POST("/ceremony/passkeys/register-options", {}, { host: CEREMONY_HOST, origin: CONSOLE, "sec-fetch-site": "same-origin" }),
 		]);
 		check("ceremony T3: a POST without Origin http://localhost:8471, without Sec-Fetch-Site same-origin or at another Host is refused (403, headers)",
 			bad.every((r) => r.status === 403 && headersOk(r.headers)), bad.map((r) => r.status).join(","));
@@ -247,20 +271,24 @@ export async function ceremonySelftest(check: Check) {
 			changed.status === 400 && pp.get(b.id).status === "pending" && json((await GET(`/ceremony/plans/${b.id}`)).text)?.plan?.digest !== ob.digest, changed.text.slice(0, 160));
 		// Origins: an assertion made at the console origin on the broker route, and console options used on the broker route.
 		const ob2 = json((await POST(`/ceremony/plans/${b.id}/options`)).text);
-		const atConsole = await POST(`/ceremony/plans/${b.id}/approve`, { assertion: softAssertion(k1, ob2.publicKey.challenge, ORIGIN_CONSOLE) });
-		const oc = pp.approveOptions(b.id) as any;
-		const consoleOpts = await POST(`/ceremony/plans/${b.id}/approve`, { assertion: softAssertion(k1, oc.publicKey.challenge, ORIGIN_BROKER) });
-		check("ceremony T3: an assertion signed at the console origin, or over a challenge issued to the console, is refused on the broker page",
-			atConsole.status === 400 && consoleOpts.status === 400 && pp.get(b.id).status === "pending", `${atConsole.status} ${consoleOpts.status}`);
+		const atConsole = await POST(`/ceremony/plans/${b.id}/approve`, { assertion: softAssertion(k1, ob2.publicKey.challenge, CONSOLE) });
+		let consoleOpts = "issued";
+		try { pp.approveOptions(b.id, CONSOLE); } catch (e: any) { consoleOpts = `refused: ${e?.message}`; }
+		check("ceremony T3/stage 2: an assertion signed at the console origin is refused on the broker page, and no options are issued for the console origin at all",
+			atConsole.status === 400 && consoleOpts.startsWith("refused") && pp.get(b.id).status === "pending", `${atConsole.status} ${consoleOpts}`);
 		const noAssert = await POST(`/ceremony/plans/${b.id}/approve`, {});
 		check("ceremony T3: approve without an assertion is refused, nothing changes", noAssert.status === 400 && pp.get(b.id).status === "pending", String(noAssert.status));
 
-		// ---- stage 1: the console path still works (default origin, the same approve function) ------------------------------
+		// ---- stage 2 (Task 5): the console path is gone. The plan store's approve, asked for the console origin (as the
+		// console's token route used to), or with the default origin and an assertion signed at the console, refuses: the
+		// plan stays pending and nothing is kept on its file.
 		const oc2 = pp.approveOptions(b.id) as any;
-		const viaConsole = await pp.approve(b.id, softAssertion(k2, oc2.publicKey.challenge, ORIGIN_CONSOLE));
+		const viaConsole = await (async () => { try { return `approved: ${(await pp.approve(b.id, softAssertion(k2, oc2.publicKey.challenge, CONSOLE), CONSOLE)).status}`; } catch (e: any) { return `refused: ${e?.message}`; } })();
+		const oc3 = pp.approveOptions(b.id) as any;
+		const viaDefault = await (async () => { try { return `approved: ${(await pp.approve(b.id, softAssertion(k2, oc3.publicKey.challenge, CONSOLE))).status}`; } catch (e: any) { return `refused: ${e?.message}`; } })();
 		const fb = JSON.parse(readFileSync(fileB, "utf8"));
-		check("ceremony T3: stage 1: the console's approve path still approves (console origin kept on the record)",
-			viaConsole.status === "approved" && fb.decision?.assertion?.origin === ORIGIN_CONSOLE, `${viaConsole.status} ${fb.decision?.assertion?.origin}`);
+		check("ceremony stage 2: the console origin approves nothing through the plan store (named origin or a console-signed assertion), plan pending, no assertion kept",
+			viaConsole.startsWith("refused") && viaDefault.startsWith("refused") && pp.get(b.id).status === "pending" && fb.decision?.assertion === undefined, `${viaConsole} | ${viaDefault}`);
 
 		// ---- deny -----------------------------------------------------------------------------------------------------------
 		const c = await pp.create({ verb: "snapshot_create", args: { vm: "lab-1", name: "to deny" }, key: "t3-c" });

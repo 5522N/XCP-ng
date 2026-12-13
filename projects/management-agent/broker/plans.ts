@@ -2,8 +2,10 @@
 //
 //   create   POST /v1/plans {verb, args, key, ttl_s}  validated and resolved against XO now (VM uuid,
 //            power state, exact spec); the `xo` VM and unknown names are refused; same key → same plan
-//   approve  POST /v1/plans/<id>/approve-options, then /approve {assertion}: a registered passkey with
-//            user verification (Touch ID) must sign a challenge issued for exactly this plan's CONTENT
+//   approve  approveOptions(id), then approve(id, assertion) (since roadmap 3.2 stage 2 called only by the broker's own
+//            approval page, ceremony.ts POST /ceremony/plans/<id>/options and /approve; the console's /v1 routes answer
+//            410): a registered passkey with user verification (Touch ID) must sign a challenge issued for exactly this
+//            plan's CONTENT
 //            (W0.3: purpose approve:<id>:<planDigest>; the digest is kept as approved_digest and checked at execute)
 //   deny     POST /v1/plans/<id>/deny: no passkey needed (denying is always safe)
 //   expire   a pending plan past its expiry is expired, lazily, wherever it is read
@@ -160,8 +162,8 @@ type Deps = {
 	lockSetPid: (holder: string, pid: number) => boolean;
 	/** Verify the owner's assertion for `purpose` (throws on anything wrong). Returns the verified assertion (credential,
 	 *  purpose, nonce, raw fields: roadmap 3.2) and the origin its ceremony ran at, which approve() keeps on the plan. */
-	//  Roadmap 3.2 Task 3: `origin` names the ceremony's page (the broker's approval page passes ORIGIN_BROKER); without it the
-	//  dependency uses the console's origin, as every caller did before (stage 1; stage 2 removes the console path).
+	//  Roadmap 3.2: `origin` names the ceremony's page (the broker's approval page passes ORIGIN_BROKER); without it the
+	//  dependency uses ORIGIN_BROKER too since stage 2 (Task 5), and the passkey store refuses every other origin.
 	verifyApproval: (assertion: any, purpose: string, origin?: string) => VerifiedAssertion & { origin: string };
 	approvalOptions: (purpose: string, origin?: string) => unknown;
 	logmd: (text: string) => Promise<void>; scrub: (s: string) => string;

@@ -35,8 +35,6 @@ const delay = (ms, v) => new Promise((r) => setTimeout(() => r(v), ms));
 export const hwVariant = { v: "ok" };
 /** "ok" or "none": which firmware fixture GET /api/view/firmware serves ("none" = no check has run yet, latest null). */
 export const fwVariant = { v: "ok" };
-/** W0.3 test hook: while on, approve-options answers a digest other than the card's (the plan changed after the card was drawn). */
-export const digestDrift = { on: false };
 // Task 9: every Stop the console POSTed (path and body), read back by the UI test through window.__mock.stopLog.
 export const stopLog = [];
 // Task 9 fix round 1: test hooks. delegationsDelay slows /api/delegations (the await between building a running card and
@@ -221,19 +219,15 @@ export async function mockApi(path, opts = {}) {
 		const plan = MOCK_MISC.approvals.running.find((x) => x.id === stop[1]);
 		return plan?.verb === "host_maintenance" ? json({ id: plan.id, status: plan.status }) : json({ error: "only host_maintenance can be stopped" }, 409);
 	}
-	const appr = p.match(/^\/api\/approvals\/([^/]+)\/(approve-options|approve|deny)$/);
-	if (appr) {
-		// W0.3: the reply carries the digest of the plan as the broker holds it now (the card's own, unless the drift hook is on).
-		if (appr[2] === "approve-options") {
-			const shown = MOCK_MISC.approvals.pending.find((x) => x.id === appr[1])?.digest ?? "";
-			return json({ digest: digestDrift.on ? "0bad" + "0".repeat(60) : shown, publicKey: { challenge: "AAAA", allowCredentials: [{ type: "public-key", id: "AAAA" }], timeout: 60000, rpId: "localhost" } });
-		}
-		// The decided plan leaves "pending" and shows under "recent decisions" (approved plans can still be withdrawn there).
+	// Roadmap 3.2 stage 2: the console's only decision is deny (approving is on the broker's page, which the mock-up does not
+	// serve); approve and approve-options are not routes any more, so they fall through to the 404 below.
+	const appr = p.match(/^\/api\/approvals\/([^/]+)\/deny$/);
+	if (appr && method === "POST") {
+		// The denied plan leaves "pending" and shows under "recent decisions".
 		const plan = MOCK_MISC.approvals.pending.find((x) => x.id === appr[1]) ?? MOCK_MISC.approvals.recent.find((x) => x.id === appr[1]);
-		const status = appr[2] === "deny" ? "denied" : "approved";
 		MOCK_MISC.approvals.pending = MOCK_MISC.approvals.pending.filter((x) => x.id !== appr[1]);
-		MOCK_MISC.approvals.recent = [{ ...plan, status, decision: { at: new Date().toISOString() } }, ...MOCK_MISC.approvals.recent.filter((x) => x.id !== appr[1])];
-		return json({ plan: { status }, wake: "delivered" });
+		MOCK_MISC.approvals.recent = [{ ...plan, status: "denied", decision: { at: new Date().toISOString() } }, ...MOCK_MISC.approvals.recent.filter((x) => x.id !== appr[1])];
+		return json({ plan: { status: "denied" }, wake: "woken" });
 	}
 	if (method === "POST" && p === "/api/conversations/archive") {
 		const { action, names } = body;

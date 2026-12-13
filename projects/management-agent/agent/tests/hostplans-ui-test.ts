@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 // site.ts refuses to load without these: documentation values only, set before the dynamic imports.
 for (const [k, v] of Object.entries({ SITE_HOST_NAME: "lab-host", SITE_DOM0: "192.0.2.10", SITE_XO: "192.0.2.11", SITE_AGW: "192.0.2.12", SITE_LAN_PREFIX: "192.0.2", SITE_SBX_PREFIX: "10.99" }))
 	process.env[k] ??= v;
-const { createUi, heldWake } = await import("../src/ui.ts");
+const { createUi } = await import("../src/ui.ts");
 
 let fails = 0;
 const check = (name: string, ok: boolean, detail = "") => { if (!ok) fails++; console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok || !detail ? "" : `: ${detail}`}`); };
@@ -41,26 +41,44 @@ const send = async (method: string, path: string, viaBearer = false) => {
 const ID = "p-hm9test0001";
 const plan = (id: string, verb: string, status: string, age: number, extra: any = {}) => ({ id, verb, status, summary: `s ${id}`, created: new Date(Date.UTC(2026, 11, 11) - age * 60_000).toISOString(), expires: new Date(Date.UTC(2026, 11, 11)).toISOString(), ...extra });
 
-// 0. Final review item 9: approving a held plan from the console says why it is held, from the broker's hold_reason in fixed
-// words: a host_bios latest-start hold is not "quiet hours". Through the route (approve, then execute refused 423) and the helper.
+// 0. Roadmap 3.2 stage 2 (Task 5): the console approves nothing. Its approve and approve-options routes are not routed (no
+// broker call), the passkey ceremony relay /api/webauthn/<op> is gone, and deny still forwards (no passkey) and wakes the
+// waiting call once; a wake that throws gives the watcher's claim back (controller note 7).
 {
 	const HB = "p-hbheld00001";
-	const ask = async (reason: string) => {
-		replies = {
-			[`plans/${HB}/approve`]: { status: 200, body: { id: HB, key: "console-hb", verb: "host_bios", status: "approved", held_until: "2026-12-15T09:00:00.000Z", hold_reason: reason } },
-			[`plans/${HB}/execute`]: { status: 423, body: { error: `plan ${HB} is held` } },
-		};
-		return (await send("POST", `/api/approvals/${HB}/approve`)).json?.wake;
+	replies = { [`plans/${HB}/approve`]: { status: 200, body: { id: HB, status: "approved" } }, [`plans/${HB}/approve-options`]: { status: 200, body: {} },
+		"webauthn/test-options": { status: 200, body: {} }, "webauthn/register": { status: 200, body: {} } };
+	calls.length = 0;
+	const tried = [await send("POST", `/api/approvals/${HB}/approve`), await send("POST", `/api/approvals/${HB}/approve-options`),
+		await send("POST", "/api/webauthn/test-options"), await send("POST", "/api/webauthn/register")];
+	check("stage 2: the console's approve, approve-options and passkey ceremony routes are not handled, and nothing reaches the broker",
+		tried.every((r) => r.handled === false) && calls.length === 0, JSON.stringify({ tried: tried.map((r) => r.handled), calls }));
+	// Deny: forwarded with the console's reason; the agent task in the plan's key is woken once, after the watcher's claim.
+	const claims: string[] = [], releases: string[] = [], signals: any[] = [];
+	const mk = (signal: (...a: any[]) => Promise<any>) => createUi({ harness: { ...harness, signal }, context: {}, broker: { url: "http://broker.invalid", token: "t".repeat(40) }, log: () => {},
+		conversationByName: async () => undefined, simplify: (e: any) => e, textOf: () => "", claimWake: (id: string) => { claims.push(id); return true; }, releaseWake: (id: string) => { releases.push(id); } } as any);
+	const sendTo = async (u: any, path: string, body = "{}") => {
+		const req = fakeReq("POST"), res = fakeRes();
+		const done = u.handleAuthed(req, res, new URL(`http://agent${path}`), false);
+		req.emit("data", body); req.emit("end");
+		const handled = await done;
+		return { handled, status: res.status, json: res.body ? JSON.parse(res.body) : undefined };
 	};
-	const late = await ask("latest start: two host cycles and the watch could end as late as 21:50, after 21:30; starts at 09:00");
-	const quiet = await ask("quiet hours (21:30-09:00): starts at 09:00");
-	check("approve of a held host_bios plan: a latest-start hold says 'would not end before 21:30', never 'quiet hours'",
-		late === "approved: held until 09:00 (it would not end before 21:30); the broker starts it then", String(late));
-	check("approve of a held plan: a quiet-hours hold still says 'quiet hours'", quiet === "approved: held until 09:00 (quiet hours); the broker starts it then", String(quiet));
-	check("heldWake: not held → starts when the lock is free; no hold_reason → quiet hours; the broker's free text is never passed on",
-		heldWake({}) === "approved: it starts as soon as the operation lock is free" && heldWake({ held_until: "x" }) === "approved: held until 09:00 (quiet hours); the broker starts it then"
-		&& !heldWake({ held_until: "x", hold_reason: "latest start <b>x</b>" }).includes("<b>")
-		&& heldWake({ held_until: "x", held: "held until 09:00 (would not end before 21:30)" }) === "approved: held until 09:00 (it would not end before 21:30); the broker starts it then");
+	replies = { [`plans/${HB}/deny`]: { status: 200, body: { id: HB, key: "agent-task-77", status: "denied" } } };
+	calls.length = 0;
+	const okUi = mk(async (...a: any[]) => { signals.push(a); return { kind: "woken" }; });
+	const dn = await sendTo(okUi, `/api/approvals/${HB}/deny`, JSON.stringify({ reason: "denied in the console" }));
+	check("stage 2: the console's deny still forwards to the broker (no passkey) and wakes the waiting call once, after claiming it",
+		dn.handled && dn.status === 200 && calls.length === 1 && calls[0].path === `plans/${HB}/deny` && calls[0].body?.reason === "denied in the console"
+		&& signals.length === 1 && signals[0][0] === 77 && signals[0][3]?.outcome === "denied" && JSON.stringify(claims) === JSON.stringify([HB]) && releases.length === 0 && dn.json?.wake === "woken",
+		JSON.stringify({ dn, calls, signals: signals.length, claims, releases }));
+	const badUi = mk(async () => { throw new Error("harness busy"); });
+	const dn2 = await sendTo(badUi, `/api/approvals/${HB}/deny`);
+	check("stage 2 (note 7): a deny whose wake throws releases the watcher's claim, so its next scan signals the call",
+		dn2.status === 200 && JSON.stringify(releases) === JSON.stringify([HB]) && /^error: harness busy/.test(String(dn2.json?.wake)), JSON.stringify({ dn2, releases }));
+	replies = { [`plans/${HB}/deny`]: { status: 409, body: { error: "plan is done" } } };
+	const dn3 = await sendTo(okUi, `/api/approvals/${HB}/deny`);
+	check("stage 2: a deny the broker refuses passes its 409 through", dn3.status === 409 && /done/.test(dn3.json?.error ?? ""), JSON.stringify(dn3));
 }
 
 // 1. The stop route forwards to the broker with by "owner (console)"; 404 and 409 pass through; other failures are 502.

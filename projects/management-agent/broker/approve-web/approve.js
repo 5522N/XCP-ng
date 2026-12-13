@@ -26,6 +26,10 @@ const PLAN_ID = /^\/approve\/(p-[a-z0-9]{10,40})$/;
 export const visible = (t) => String(t).replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
 	(c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 
+/** Task 5 (deferred Task 3 minor): a broker string for the screen, made visible; nothing at all for a missing one (a plan with
+ *  no summary showed "undefined"). */
+const shown = (t) => (t === undefined || t === null ? "" : visible(t));
+
 /** The full digest in groups of 8 hex, for reading aloud against another screen. */
 const grouped = (d) => String(d).match(/.{1,8}/g).join(" ");
 
@@ -56,8 +60,10 @@ async function showList() {
 		el("p", "lede", "Each plan is shown from the broker's own record. Open one to read it in full, compare its digest with the console card, and approve it with Touch ID here.")];
 	if (!plans.length) { $("#view").replaceChildren(...head, el("p", "empty label", "no plan is waiting for the owner")); return; }
 	const list = el("ul", "plans", undefined, plans.map((p) => el("li", "", undefined,
-		Object.assign(el("a", "", undefined, el("span", "what", verbWords(p.verb)), el("span", "hex", isDigest(p.digest) ? p.digest.slice(0, 8) : "--------"),
-			el("span", "summary", visible(p.summary)), el("span", "meta label nocase", `${p.id} · expires ${fmtTime(p.expires)} (${left(p.expires)})${p.starts ? ` · starts ${p.starts}` : ""}`)), { href: `/approve/${p.id}` }))));
+		// Task 5: every broker string here is made visible too: an unknown verb's own text (verbWords' fallback) and the
+		// plan store's `starts` hint, like the summary.
+		Object.assign(el("a", "", undefined, el("span", "what", visible(verbWords(p.verb))), el("span", "hex", isDigest(p.digest) ? p.digest.slice(0, 8) : "--------"),
+			el("span", "summary", shown(p.summary)), el("span", "meta label nocase", `${visible(p.id)} · expires ${fmtTime(p.expires)} (${left(p.expires)})${p.starts ? ` · starts ${visible(p.starts)}` : ""}`)), { href: `/approve/${p.id}` }))));
 	$("#view").replaceChildren(...head, list);
 }
 
@@ -70,7 +76,7 @@ async function showPlan(id) {
 	}
 	renderAudit(j.audit);
 	const p = j.plan;
-	document.title = `vmh000 broker · ${verbWords(p.verb)}`;
+	document.title = `vmh000 broker · ${visible(verbWords(p.verb))}`;
 	const pending = p.status === "pending";
 	const out = el("div", "", undefined);
 	out.setAttribute("role", "status");
@@ -83,8 +89,8 @@ async function showPlan(id) {
 	const statusTag = el("span", `tag ${pending ? "live" : p.status === "approved" || p.status === "done" ? "ok" : p.status === "denied" || p.status === "failed" || p.status === "expired" ? "bad" : ""}`, p.status);
 	$("#view").replaceChildren(
 		el("div", "row", undefined, el("span", "label muted", pending ? "| approval needed" : "| plan"), statusTag),
-		el("h1", "display", verbWords(p.verb)),
-		el("p", "lede", visible(p.summary)),
+		el("h1", "display", visible(verbWords(p.verb))),
+		el("p", "lede", shown(p.summary)),
 		digestBlock(p.digest),
 		rowsOf(p),
 		...(controls ? [controls] : []),

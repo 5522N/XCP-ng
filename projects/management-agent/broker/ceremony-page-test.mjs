@@ -30,7 +30,6 @@ mkdirSync(SHOTS, { recursive: true });
 // ---- the scratch broker side -------------------------------------------------------------------------------------------
 class VerbError extends Error { constructor(status, message) { super(message); this.status = status; } }
 const dir = mkdtempSync(join(tmpdir(), "ceremony-page-test-"));
-const wa = createWebAuthn(join(dir, "passkeys.json"));
 const fakeVms = [
 	{ name: "lab-web-01", uuid: "u-web01", power_state: "Running", ip: "192.0.2.31", tags: [], distro: "rocky" },
 	{ name: "lab-db-01", uuid: "u-db01", power_state: "Running", ip: "192.0.2.32", tags: [], distro: "debian" },
@@ -40,12 +39,14 @@ const server = createServer();
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const port = server.address().port;
 const ORIGIN = `http://localhost:${port}`;
+// Roadmap 3.2 stage 2: a passkey store has ONE live origin; this scratch one is bound to the page's (never the broker's own).
+const wa = createWebAuthn(join(dir, "passkeys.json"), { origin: ORIGIN });
 const pp = createPlans({
 	stateDir: dir, scripts: join(dir, "scripts"), env: { PATH: "/usr/bin:/bin" },
 	vms: async () => fakeVms, vmByName: async (n) => { const v = fakeVms.find((x) => x.name === n); if (!v) throw new VerbError(404, `no VM called ${n}`); return v; },
 	xoPost: async () => "ok", invalidate: () => {}, lockAcquire: () => ({ ok: true }), lockRelease: () => true, lockSetPid: () => true, lockHeld: () => null,
-	verifyApproval: (a, purpose, origin = "http://localhost:8470") => ({ ...wa.verifyAssertion(a, purpose, origin), origin }),
-	approvalOptions: (purpose, origin = "http://localhost:8470") => wa.assertionOptions(purpose, origin),
+	verifyApproval: (a, purpose, origin = ORIGIN) => ({ ...wa.verifyAssertion(a, purpose, origin), origin }),
+	approvalOptions: (purpose, origin = ORIGIN) => wa.assertionOptions(purpose, origin),
 	logmd: async () => {}, note: () => {}, scrub: (x) => x, VerbError, pollMs: 0, quietOff: true, sandboxes: async () => [], site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
 });
 let verifies = 0;
@@ -55,11 +56,12 @@ const cer = createCeremony({
 	respond: (res, status, body) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); },
 	readBody: (req) => new Promise((resolve, reject) => { let s = ""; req.on("data", (c) => { s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { reject(new VerbError(400, "body is not JSON")); } }); }),
 	logmd: async () => {}, host: `localhost:${port}`, origin: ORIGIN, VerbError,
-	// Fix round 1 (I2): first use is refused on the page; this dev check switches the override on only to register the
-	// virtual authenticator's key after it has shown the refusal (production has no override).
-	allowFirstUse: () => allowFirst,
+	// Stage 2 (Task 5): first use is refused on the page unless the broker's environment holds PASSKEY_FIRST_USE=1. This check
+	// gives the handler its own environment and sets the switch only to register the virtual authenticator's key, after the
+	// page has shown the refusal: the real gate, not the dev override.
+	env: () => pageEnv,
 });
-let allowFirst = false;
+let pageEnv = {};
 const seen = []; // [method path status host origin sec-fetch-site] for the POSTs, to prove the browser sent what the broker requires
 server.on("request", async (req, res) => {
 	const url = new URL(req.url ?? "/", "http://broker");
@@ -77,6 +79,9 @@ const hand = (id, verb, resolved, summary) => writeFileSync(join(dir, "plans", `
 	created: iso(Date.now() - 60_000), expires: iso(Date.now() + 3_600_000), status: "pending" }));
 hand("p-pagehostplan01", "host_maintenance", { action: "reboot" }, "Reboot the host (all guests go down)");
 hand("p-pagebidiplan01", "snapshot_create", { vm: "lab-web-01", uuid: "u-web01", snapshot: "safe\u202Eexe.txt" }, "Snapshot lab-web-01 as \"safe\u202Eexe.txt\"");
+// Task 5 (deferred Task 3 minors): a plan with NO summary, and an unknown verb whose own text carries a bidi override (the
+// verb is shown as itself when it has no words): neither "undefined" nor an applied override may reach the screen.
+hand("p-pagenosumm0001", "x_\u202Eunknown", { vm: "lab-web-01", uuid: "u-web01" }, undefined);
 
 // ---- Chrome over CDP -----------------------------------------------------------------------------------------------------
 const udd = mkdtempSync(join(tmpdir(), "ceremony-page-chrome-"));
@@ -116,12 +121,12 @@ try {
 	check("the theme follows ?theme= (dark)", (await ev(`document.documentElement.dataset.theme`)) === "dark");
 	await click("#register"); await wait(1500);
 	check("passkeys page: the FIRST passkey is refused on the broker page and the page shows why (fix round 1)",
-		wa.count() === 0 && /register the first passkey in the console/.test(await text("#result") ?? ""), await text("#result"));
+		wa.count() === 0 && /PASSKEY_FIRST_USE=1/.test(await text("#result") ?? "") && !/console/.test(await text("#result") ?? ""), await text("#result"));
 	await shot("passkeys-first-refused-dark");
-	allowFirst = true;
+	pageEnv = { PASSKEY_FIRST_USE: "1" };
 	await click("#register"); await wait(1500);
-	allowFirst = false;
-	check("passkeys page: register runs navigator.credentials.create and the broker stores it (dev override for first use)", wa.count() === 1 && /Registered/.test(await text("#result") ?? ""), await text("#result"));
+	pageEnv = {};
+	check("passkeys page: with PASSKEY_FIRST_USE=1 register runs navigator.credentials.create and the broker stores the first passkey", wa.count() === 1 && /Registered/.test(await text("#result") ?? ""), await text("#result"));
 	await click("#test"); await wait(1200);
 	check("passkeys page: test Touch ID verifies at the broker", /Touch ID works/.test(await text("#result") ?? ""), await text("#result"));
 	for (const theme of ["light", "dark"]) { await go("/approve/passkeys", theme); await shot(`passkeys-${theme}`); }
@@ -130,8 +135,14 @@ try {
 	// The list of waiting plans.
 	for (const theme of ["light", "dark"]) { await go("/approve/", theme); await shot(`list-${theme}`); }
 	check("list view: one entry per waiting plan, each linking to its page, with the first 8 hex of its digest",
-		(await ev(`[...document.querySelectorAll(".plans a")].map((x) => x.getAttribute("href")).sort().join()`)) === [a.id, b.id, c.id, "p-pagehostplan01", "p-pagebidiplan01"].map((id) => `/approve/${id}`).sort().join()
+		(await ev(`[...document.querySelectorAll(".plans a")].map((x) => x.getAttribute("href")).sort().join()`)) === [a.id, b.id, c.id, "p-pagehostplan01", "p-pagebidiplan01", "p-pagenosumm0001"].map((id) => `/approve/${id}`).sort().join()
 		&& (await ev(`[...document.querySelectorAll(".plans .hex")].every((x) => /^[0-9a-f]{8}$/.test(x.textContent))`)) === true);
+	{
+		const item = `document.querySelector('.plans a[href="/approve/p-pagenosumm0001"]')`;
+		check("list view (Task 5): a plan with no summary shows an empty summary, never 'undefined'; an unknown verb's bidi override is a visible escape",
+			(await ev(`${item}.querySelector(".summary").textContent`)) === "" && (await ev(`${item}.querySelector(".what").textContent`)) === "x_\\u202eunknown"
+			&& !(await ev(`document.body.textContent.includes("undefined") || document.body.textContent.includes("\u202e")`)), await ev(`${item}.textContent`));
+	}
 	check("footer: the audit head (seq and 16 hex) and the verify result", /head seq 41 · 3f9c1e07b2d45a6e/.test(await text("#audit") ?? "") && /chain verified/.test(await text("#audit") ?? ""), await text("#audit"));
 
 	// One plan: full digest, 8 hex large, labelled rows.
@@ -169,6 +180,11 @@ try {
 	const bidiRow = await ev(`[...document.querySelectorAll(".meta-row")].find((r) => r.querySelector("dt").textContent === "snapshot")?.querySelector("dd").textContent ?? ""`);
 	check("plan view: a right-to-left override in an argument or the summary is shown as a visible escape, never applied",
 		bidiRow === "safe\\u202eexe.txt" && (await text(".lede")).includes("\\u202e") && !(await ev(`document.body.textContent.includes("\u202e")`)), bidiRow);
+	// Task 5: the page of the plan with no summary and the unknown verb: an empty lede, the heading (and the title) escaped.
+	await go("/approve/p-pagenosumm0001", "dark");
+	check("plan view (Task 5): no summary gives an empty lede, never 'undefined'; the heading shows an unknown verb's bidi override as an escape",
+		(await text(".lede")) === "" && (await text("h1")) === "x_\\u202eunknown" && !(await ev(`document.title.includes("\u202e")`))
+		&& !(await ev(`document.body.textContent.includes("undefined") || document.body.textContent.includes("\u202e")`)), `${await text("h1")} | ${await text(".lede")}`);
 	// Deny.
 	await go(`/approve/${c.id}`, "dark");
 	await click(".btn.danger"); await wait(900);

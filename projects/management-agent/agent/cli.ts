@@ -133,7 +133,7 @@ export function formatApprovals(j: any): string[] {
 	// Quiet hours: the broker's `starts` (pending host card) and `held` (approved, held until 09:00) texts, when present.
 	const line = (p: any) => oneLine(`${p.id}  ${String(p.status).padEnd(11)} ${p.summary}${p.status === "pending" ? `  (expires ${p.expires})` : ""}`
 		+ `${typeof p.starts === "string" ? `  (starts ${p.starts})` : ""}${typeof p.held === "string" ? `  (${p.held})` : ""}`);
-	// Roadmap 3.2: where the owner approves (the broker window; the console's button still works until the change-over ends).
+	// Roadmap 3.2: where the owner approves (the broker window, the only place since stage 2; the console links to it).
 	const lines = j.pending.length ? [`waiting for the owner (approve each in the broker window: ${BROKER_APPROVE}<plan id>):`, ...j.pending.map(line)] : ["nothing waiting for the owner"];
 	// Running host plans (host_maintenance, host_guests_up, host_firmware, host_bios) are kept out of `recent` by the agent, so list them
 	// here with their verb: `cli.ts stop PLAN` needs the id, and a power-off cycle can run for days.

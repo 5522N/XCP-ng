@@ -27,7 +27,10 @@ import {
 import { planDigest } from "./canonical.ts";
 import { keepAssertion } from "./plans.ts";
 import { world } from "./plans-selftest.ts";
-import { createWebAuthn, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID, type Credential } from "./webauthn.ts";
+import { challengeFor, createWebAuthn, ORIGIN_BROKER, RP_ID, type Credential, type VerifiedAssertion } from "./webauthn.ts";
+
+/** The console's origin in stage 1, as a literal (webauthn.ts no longer exports it, roadmap 3.2 Task 5). */
+const CONSOLE = "http://localhost:8470";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 const H = (x: Buffer | string) => createHash("sha256").update(x).digest();
@@ -51,7 +54,16 @@ function passkey(dir: string, origin: string) {
 			signature: sign("sha256", Buffer.concat([a, H(c)]), kp.privateKey).toString("base64url") }, purpose, o);
 	};
 	const credentials = (): Credential[] => JSON.parse(readFileSync(join(dir, "passkeys.json"), "utf8")).credentials;
-	return { wa, approve, credentials };
+	/** Task 5: an approval as the console's stage-1 route MADE it, at an origin no live ceremony accepts any more (the console's):
+	 *  a fresh nonce, the derived challenge, clientDataJSON naming that origin, signed by the software key. Built by hand (no
+	 *  live verify) because it stands for a record kept before stage 2; the audit verifier must still accept it. */
+	const stage1 = (purpose: string, o: string): VerifiedAssertion => {
+		const nonce = randomBytes(32).toString("base64url");
+		const a = ad(0x05, false), c = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge: challengeFor(purpose, nonce), origin: o }));
+		return { credential: credentials().find((x) => x.id === credId.toString("base64url"))!, purpose, nonce,
+			raw: { authenticatorData: a.toString("base64url"), clientDataJSON: c.toString("base64url"), signature: sign("sha256", Buffer.concat([a, H(c)]), kp.privateKey).toString("base64url") } };
+	};
+	return { wa, approve, credentials, stage1 };
 }
 /** A finished plan (PlanLike) with an id of the right shape. */
 let planN = 0;
@@ -60,11 +72,13 @@ function plan(over: Partial<PlanLike> = {}): PlanLike {
 	return { id, verb: "vm_start", resolved: { vm: `lab-${planN}`, uuid: `u-${planN}` }, summary: `Start lab-${planN}`, status: "done",
 		job: { exit: 0, finished: new Date(Date.UTC(2026, 11, 13, 10, planN)).toISOString() }, result: { last_line: "NEWVM_OK lab" }, ...over };
 }
-/** A plan approved by the owner's passkey at `origin`, with the assertion kept on its decision (plans.ts keepAssertion). */
+/** A plan approved by the owner's passkey at `origin`, with the assertion kept on its decision (plans.ts keepAssertion). At the
+ *  console's origin (stage 1, Task 5) the assertion is made the way the console's old route made it (pk.stage1): no live
+ *  ceremony accepts that origin any more. */
 function passkeyPlan(pk: ReturnType<typeof passkey>, origin: string, over: Partial<PlanLike> = {}): PlanLike {
 	const p = plan(over);
 	const digest = planDigest(p);
-	const v = pk.approve(`approve:${p.id}:${digest}`, origin);
+	const v = origin === CONSOLE ? pk.stage1(`approve:${p.id}:${digest}`, origin) : pk.approve(`approve:${p.id}:${digest}`, origin);
 	p.decision = { kind: "approved", at: new Date().toISOString(), by: "selftest (aaaa:bbbb:cccc:dddd)", via: "passkey" };
 	p.approved_digest = digest;
 	keepAssertion(p as any, v, origin);
@@ -102,7 +116,7 @@ export async function auditSelftest(check: Check) {
 
 		// ---- a chain of mixed records verifies ----
 		const pBroker = passkeyPlan(pk, ORIGIN_BROKER);
-		const pConsole = passkeyPlan(pk, "http://localhost:8470");
+		const pConsole = passkeyPlan(pk, CONSOLE); // a stage-1 console approval (Task 5: kept records must verify forever)
 		const pPolicy = plan({ verb: "sandbox_create", decision: { kind: "approved", at: now.toISOString(), by: "policy (sandbox quota)", via: "policy" } });
 		const pDenied = plan({ status: "denied", decision: { kind: "denied", at: now.toISOString(), reason: "not now" }, job: undefined, result: undefined });
 		const pOld = plan({ decision: { kind: "approved", at: now.toISOString(), by: "owner (abcd:abcd:abcd:abcd)", via: "passkey" } });
@@ -112,9 +126,19 @@ export async function auditSelftest(check: Check) {
 		const chain = chainOf(us, key);
 		const creds = pk.credentials();
 		const good = verifyChain(chain, pub, creds, []);
-		check("audit 3.2: a chain of mixed records verifies (genesis, passkey at :8471 and :8470, policy, none, unproven)",
+		check("audit 3.2: a chain of mixed records verifies (genesis, passkey at :8471 and a stage-1 one at :8470, policy, none, unproven)",
 			good.ok && good.head?.seq === 5 && good.counts.passkey === 2 && good.counts.policy === 1 && good.counts.none === 1 && good.counts.genesis === 1 && good.counts.unproven === 1, JSON.stringify(good));
-		check("audit 3.2: AUDIT_ORIGINS are exactly the two literal origins", JSON.stringify(AUDIT_ORIGINS) === JSON.stringify(["http://localhost:8470", "http://localhost:8471"]));
+		check("audit 3.2: AUDIT_ORIGINS are exactly the two literal origins (the console's kept after stage 2, for old records)", JSON.stringify(AUDIT_ORIGINS) === JSON.stringify(["http://localhost:8470", "http://localhost:8471"]));
+		{
+			// Task 5 (controller note 1): the stage-1 record at the console origin verifies on its own and in the chain, though
+			// the live store refuses that origin now; its approval keeps the console origin, and the same record with its origin
+			// changed to one outside AUDIT_ORIGINS (re-sealed with the broker key, so only the origin rule can catch it) fails.
+			let liveRefused = false; try { pk.approve("assert-test", CONSOLE); } catch { liveRefused = true; }
+			const odd = reseal(chain.map((r, i) => (i === 2 ? { ...clone(r), approval: { ...(clone(r).approval as any), origin: "http://localhost:8472" } } : r)), key, 2);
+			const oddR = verifyChain(odd, pub, creds, []);
+			check("audit 3.2 stage 2: a stage-1 console-origin approval still verifies in the chain while no live ceremony accepts that origin; an origin outside AUDIT_ORIGINS fails",
+				liveRefused && (chain[2].approval as any).origin === CONSOLE && good.ok && !oddR.ok && oddR.seq === 2 && /origin/.test(String(oddR.why)), `${liveRefused} ${failText(oddR)}`);
+		}
 		check("audit 3.2: the record keeps the assertion, its purpose, nonce and origin; digest = approved_digest; hash = SHA-256 of canonical JSON",
 			chain[1].approval.via === "passkey" && (chain[1].approval as any).purpose === `approve:${pBroker.id}:${chain[1].digest}` && (chain[1].approval as any).origin === ORIGIN_BROKER
 			&& /^[A-Za-z0-9_-]{43}$/.test((chain[1].approval as any).nonce) && chain[1].digest === pBroker.approved_digest && recordHash(chain[1]) === chain[1].hash && /^[A-Za-z0-9_-]{86}$/.test(chain[1].sig));
@@ -391,8 +415,8 @@ export async function auditSelftest(check: Check) {
 			const outward = JSON.stringify([approvedReply, execReply, pp.list(), pp.get(pDone.id), await pp.deny(pDone.id, "late")]);
 			check("audit 3.2 hook: the kept assertion never leaves the store (approve, execute, deny, list and get replies hold no assertion)",
 				!/clientDataJSON|authenticatorData|"assertion"/.test(outward) && JSON.stringify(disk(pDone.id)).includes("clientDataJSON"), outward.slice(0, 200));
-			check("audit 3.2 hook: a passkey approval keeps its assertion on the plan (credential, purpose, nonce, console origin, raw fields)",
-				approvedDisk.decision?.assertion?.origin === ORIGIN_CONSOLE && approvedDisk.decision.assertion.purpose === `approve:${pDone.id}:${approvedDisk.approved_digest}`
+			check("audit 3.2 hook: a passkey approval keeps its assertion on the plan (credential, purpose, nonce, broker origin, raw fields)",
+				approvedDisk.decision?.assertion?.origin === ORIGIN_BROKER && approvedDisk.decision.assertion.purpose === `approve:${pDone.id}:${approvedDisk.approved_digest}`
 				&& typeof approvedDisk.decision.assertion.credential === "string" && typeof approvedDisk.decision.assertion.signature === "string" && typeof approvedDisk.decision.assertion.nonce === "string", JSON.stringify(approvedDisk.decision));
 			check("audit 3.2 hook: done calls the hook once, with final_at stamped; execute again, poll and reads add nothing", once(pDone.id, "done") && disk(pDone.id).final_at === calls[0]?.final_at, JSON.stringify(calls));
 			// denied (owner's deny), and approved-then-withdrawn

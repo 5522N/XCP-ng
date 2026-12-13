@@ -2,8 +2,9 @@
 //
 // The broker issues every challenge (POST /ceremony/passkeys/register-options, test-options), checks every answer and keeps
 // the store; this page only converts between base64url and ArrayBuffers and calls navigator.credentials, with user
-// verification required (Touch ID or the device PIN) every time. The first passkey is trust on first use; a later one needs a
-// signature from a registered passkey first (the broker's register-extra options, signed before create()).
+// verification required (Touch ID or the device PIN) every time. The first passkey is registered only while the broker runs
+// with PASSKEY_FIRST_USE=1 (the owner's switch; otherwise the broker answers 409 naming it, shown as the result); a later one
+// needs a signature from a registered passkey first (the broker's register-extra options, signed before create()).
 import { $, api, assertWith, b64uToBuf, bufToB64u, callout, el, fmtTime, initTheme, renderAudit } from "/approve/common.js";
 
 const show = (kind, label, text) => $("#result").replaceChildren(callout(kind, label, text));
@@ -13,7 +14,7 @@ async function refresh() {
 	renderAudit(p.audit);
 	const none = !p.credentials?.length;
 	$("#tofu").hidden = !none;
-	if (none) $("#tofu").replaceChildren(callout("warn", "first use", "No passkey is registered yet. The first one registered becomes the trust anchor: after it, a new passkey can only be added by signing with an existing one. Register yours now, on this Mac."));
+	if (none) $("#tofu").replaceChildren(callout("warn", "first use", "No passkey is registered yet. The first one registered becomes the trust anchor: after it, a new passkey can only be added by signing with an existing one. The broker registers the first one only while it runs with PASSKEY_FIRST_USE=1 in its environment: set it, restart the broker, register yours here on this Mac, then remove it."));
 	$("#test").disabled = none;
 	if (none) { $("#list").replaceChildren(el("span", "label muted", "none yet")); return; }
 	$("#list").replaceChildren(el("dl", "rows", undefined, p.credentials.map((c) => el("div", "meta-row", undefined,

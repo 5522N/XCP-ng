@@ -7,9 +7,12 @@
 //
 // Rules:
 //   - RP ID "localhost" (an IP cannot be an RP ID). Every options and verify call names its origin (roadmap 3.2, Rulings B
-//     and C): ORIGIN_BROKER (http://localhost:8471, the broker's own approval page) or, until stage 2 removes the console
-//     path, ORIGIN_CONSOLE (default http://localhost:8470, WEBAUTHN_ORIGIN overrides it) on the console's own routes only.
-//     A challenge is accepted only at the origin it was issued for.
+//     and C), and since stage 2 (Task 5) a store has ONE live origin: ORIGIN_BROKER (http://localhost:8471, the broker's own
+//     approval page). Any other origin is refused by every live ceremony before a challenge is issued or consumed; the
+//     console's origin (http://localhost:8470) went with the console's approve and passkey routes. A test may bind a scratch
+//     store to another origin (createWebAuthn's `origin`: the dev page check runs at http://localhost:<port>). The PURE
+//     verifyStoredAssertion still takes any origin it is given: audit.ts re-checks stage-1 approvals kept at the console's
+//     origin (its AUDIT_ORIGINS keeps that literal). A challenge is accepted only at the origin it was issued for.
 //   - Challenges are DERIVABLE (roadmap 3.2, Ruling A): challenge = base64url(SHA-256(purpose + "\n" + nonce)) with a random
 //     32-byte nonce. The purpose names what is signed (register, register-extra, assert-test, approve:<planId>:<digest>), so
 //     a kept assertion plus its purpose and nonce PROVES what the authenticator signed: verifyStoredAssertion() re-checks it
@@ -17,8 +20,9 @@
 //     at most MAX_CHALLENGES live: roadmap 3.2 Task 3). Replay
 //     protection comes from these, NOT from the signature counter (passkeys often report 0).
 //   - Every ceremony requires user presence AND user verification (flags UP and UV: Touch ID / PIN).
-//   - Registration is trust-on-first-use: the first credential needs nothing more; every later one needs
-//     an assertion from an already registered credential (purpose register-extra).
+//   - Registration is trust-on-first-use: the first credential needs nothing more here; every later one needs an assertion
+//     from an already registered credential (purpose register-extra). Since stage 2 the only route that registers is the
+//     broker page's (ceremony.ts), which allows the FIRST one only while the broker runs with PASSKEY_FIRST_USE=1.
 //   - The store is a JSON file (default ~/.local/share/vmh000-xcpng/passkeys.json, mode 600). Tests use a
 //     scratch file so a test key can never become the live trust anchor.
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
@@ -26,10 +30,8 @@ import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readF
 import { dirname } from "node:path";
 
 export const RP_ID = "localhost";
-/** The broker's own approval page (roadmap 3.2): the one origin left once stage 2 is deployed. */
+/** The broker's own approval page (roadmap 3.2): the one live origin since stage 2 (Task 5). */
 export const ORIGIN_BROKER = "http://localhost:8471";
-/** The console's origin (stage 1 only; removed in stage 2). WEBAUTHN_ORIGIN still overrides it, as before. */
-export const ORIGIN_CONSOLE = process.env.WEBAUTHN_ORIGIN ?? "http://localhost:8470";
 const CHALLENGE_TTL_MS = 120_000;
 
 export type Credential = { id: string; spki: string; alg: number; created: string; label: string; fingerprint: string };
@@ -46,12 +48,11 @@ export class WebAuthnError extends Error {
 }
 /** Roadmap 3.2 Task 3: the most live (unexpired, unused) challenges the broker holds at once. The tokenless options routes are
  *  rate-limited to 20 a minute each (ceremony.ts); three such routes at 2-minute life, registration issuing two, stay under
- *  160, so the owner never meets the cap in normal use. A full map refuses new options with 429 after sweeping. */
+ *  160, so the owner never meets the cap in normal use. A full map refuses new options with 429 after sweeping. Since stage 2
+ *  (Task 5) the whole cap is the broker origin's: the console's own pool of 64 went with the console's routes. */
 export const MAX_CHALLENGES = 256;
-/** Fix round 1 (I3b): the console's own pool inside MAX_CHALLENGES. Challenges issued for ORIGIN_CONSOLE (the token routes,
- *  stage 1) may hold at most this many live; every other origin (the broker page) shares the rest. So a token holder that
- *  churns the console's options routes can fill only its own pool, never starve the broker page. */
-export const MAX_CONSOLE_CHALLENGES = 64;
+/** Task 5: the fixed refusal of a live ceremony at any origin but the store's own (the console's, above all). */
+const ONLY_BROKER_PAGE = "passkey ceremonies run only on the broker's approval page: http://localhost:8471/approve/";
 
 const b64u = (b: Buffer | Uint8Array) => Buffer.from(b).toString("base64url");
 const fromB64u = (s: unknown, what: string) => {
@@ -126,13 +127,16 @@ export function verifyStoredAssertion(raw: RawAssertion, credential: Credential,
 }
 
 /** `opts` (roadmap 3.2 Task 3): `now` the clock for challenge expiry (default Date.now; the self-test injects one), and
- *  `maxChallenges` the cap on live challenges (default MAX_CHALLENGES; the self-test makes it small). */
-export function createWebAuthn(storeFile: string, opts: { now?: () => number; maxChallenges?: number; maxConsoleChallenges?: number } = {}) {
+ *  `maxChallenges` the cap on live challenges (default MAX_CHALLENGES; the self-test makes it small). Task 5: `origin` the
+ *  store's ONE live origin (default ORIGIN_BROKER; only the dev page check, which runs Chrome at http://localhost:<port>, and
+ *  tests pass another). Production never passes it. */
+export function createWebAuthn(storeFile: string, opts: { now?: () => number; maxChallenges?: number; origin?: string } = {}) {
 	const now = opts.now ?? Date.now;
 	const cap = opts.maxChallenges ?? MAX_CHALLENGES;
-	const consoleCap = Math.min(opts.maxConsoleChallenges ?? MAX_CONSOLE_CHALLENGES, cap);
-	/** The live challenges an origin may hold: the console's pool, or what the cap leaves for every other origin. */
-	const poolCap = (origin: string) => (origin === ORIGIN_CONSOLE ? consoleCap : cap - consoleCap);
+	const liveOrigin = opts.origin ?? ORIGIN_BROKER;
+	/** Task 5: every live ceremony (options, registration, verify) is at the store's own origin or nothing: refused before any
+	 *  challenge is issued or consumed, so a caller naming the console's old origin cannot even start one. */
+	const onlyLive = (origin: string) => { if (origin !== liveOrigin) throw new WebAuthnError(ONLY_BROKER_PAGE); };
 	// derived challenge -> what it was issued for (roadmap 3.2 Task 3: keyed by the challenge clientDataJSON names, so a
 	// lookup is one map read, not a hash per entry). Single use: an entry is removed when an assertion names its challenge,
 	// whatever the outcome; expired entries are swept whenever one is issued AND whenever one is verified.
@@ -163,12 +167,10 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 
 	/** A new single-use nonce for one purpose at one origin; returns the nonce and its derived challenge. */
 	function issue(purpose: string, origin: string): { nonce: string; challenge: string } {
+		onlyLive(origin);
 		sweep();
-		let inPool = 0;
-		for (const v of challenges.values()) if ((v.origin === ORIGIN_CONSOLE) === (origin === ORIGIN_CONSOLE)) inPool++;
-		if (inPool >= poolCap(origin)) throw new WebAuthnError(origin === ORIGIN_CONSOLE
-			? "too many passkey ceremonies started from the console at once (its pool is full): wait two minutes and try again, or approve on the broker page"
-			: "too many passkey ceremonies started on the broker page at once: probably another local program is calling it; wait two minutes and try again", 429);
+		// One origin, one pool: the whole cap (Task 5; the console's pool went with its routes).
+		if (challenges.size >= cap) throw new WebAuthnError("too many passkey ceremonies started on the broker page at once: probably another local program is calling it; wait two minutes and try again", 429);
 		const nonce = b64u(randomBytes(32));
 		const challenge = challengeFor(purpose, nonce);
 		challenges.set(challenge, { nonce, purpose, origin, expires: now() + CHALLENGE_TTL_MS });
@@ -191,6 +193,7 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 	/** Options for navigator.credentials.create() at one origin. With credentials already registered, it also returns an
 	 *  assertion challenge that one of them must sign (purpose register-extra, same origin). */
 	function registrationOptions(origin: string) {
+		onlyLive(origin);
 		const s = load();
 		const { nonce, challenge } = issue("register", origin);
 		return {
@@ -212,6 +215,7 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 	/** Verify a live assertion for one purpose at one origin (consuming its challenge); returns the credential that signed
 	 *  it, the purpose and nonce, and the raw fields, which together let verifyStoredAssertion() re-check it later. */
 	function verifyAssertion(a: any, purpose: string, origin: string): VerifiedAssertion {
+		onlyLive(origin);
 		const s = load();
 		const cred = s.credentials.find((c) => c.id === a?.id);
 		if (!cred) throw new WebAuthnError("unknown credential");
@@ -227,6 +231,7 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 
 	/** Register a credential (navigator.credentials.create() response, flattened by the page) at one origin. */
 	function register(r: any, origin: string): Credential {
+		onlyLive(origin);
 		const s = load();
 		if (s.credentials.length > 0) {
 			// Trust on first use: later credentials need an existing one's assertion first.
@@ -267,6 +272,7 @@ export function createWebAuthn(storeFile: string, opts: { now?: () => number; ma
 	/** Options for navigator.credentials.get() for one purpose at one origin: { publicKey, nonce }. The nonce is not secret
 	 *  (the challenge is derived from it and the purpose); the page need not send it back. */
 	function assertionOptions(purpose: string, origin: string) {
+		onlyLive(origin);
 		const s = load();
 		if (!s.credentials.length) throw new WebAuthnError("no passkey registered yet");
 		const { nonce, challenge } = issue(purpose, origin);

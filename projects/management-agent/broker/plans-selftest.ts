@@ -10,7 +10,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { canonicalJson, createPlans, LAST_LINE_UNREAD, LAST_LINE_WINDOW, planDigest, scrubCut } from "./plans.ts";
-import { createWebAuthn, ORIGIN_CONSOLE, RP_ID, WebAuthnError } from "./webauthn.ts";
+import { createWebAuthn, ORIGIN_BROKER, RP_ID, WebAuthnError } from "./webauthn.ts";
 
 /** The broker's VerbError has the same shape; broker.ts cannot be imported here (importing it starts the broker). */
 export class VerbError extends Error {
@@ -27,7 +27,7 @@ const PLANTED = "PLANTED-VALUE-0123456789-abcdef"; // stands in for a Keychain v
 const H = (x: Buffer | string) => createHash("sha256").update(x).digest();
 const authData = (flags: number, credId?: Buffer) => Buffer.concat([H(RP_ID), Buffer.from([flags]), Buffer.alloc(4),
 	...(credId ? [Buffer.alloc(16), Buffer.from([0, credId.length]), credId, Buffer.from([0xa0])] : [])]);
-const cdj = (type: string, challenge: unknown) => Buffer.from(JSON.stringify({ type, challenge, origin: ORIGIN_CONSOLE }));
+const cdj = (type: string, challenge: unknown) => Buffer.from(JSON.stringify({ type, challenge, origin: ORIGIN_BROKER }));
 type Soft = { privateKey: KeyObject; spki: Buffer; credId: Buffer };
 function softKey(kind: "ec" | "ed25519" | "rsa1024" = "ec"): Soft {
 	const kp = kind === "ec" ? generateKeyPairSync("ec", { namedCurve: "P-256" }) : kind === "ed25519" ? generateKeyPairSync("ed25519") : generateKeyPairSync("rsa", { modulusLength: 1024 });
@@ -68,7 +68,7 @@ export function world(root: string, name: string, opts: { label?: string; deps?:
 		sandboxes: [{ name: "sbx-a", owner: "alpha", vcpus: 6, memory_gib: 8, disk_gib: 40 }] };
 	const wa = createWebAuthn(join(dir, "passkeys.json"));
 	const key = softKey();
-	wa.register(regBody(key, wa.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge, { label: opts.label ?? "owner" }), ORIGIN_CONSOLE);
+	wa.register(regBody(key, wa.registrationOptions(ORIGIN_BROKER).publicKey.challenge, { label: opts.label ?? "owner" }), ORIGIN_BROKER);
 	const pem = new RegExp(`-----BEGIN [A-Z ]*${PK}-----[\\s\\S]*?-----END [A-Z ]*${PK}-----`, "g"); // broker.ts's quadratic shape
 	const pp = createPlans({
 		stateDir: dir, scripts: join(dir, "scripts"), env: { PATH: "/usr/bin:/bin" },
@@ -82,8 +82,8 @@ export function world(root: string, name: string, opts: { label?: string; deps?:
 		lockRelease: (h: string) => { if (w.lock?.holder !== h) return false; w.lock = undefined; return true; },
 		// As broker.ts lockSetPid: true only when the holder matched and the record was re-pointed.
 		lockSetPid: (h: string, pid: number) => { if (w.lock?.holder !== h) return false; w.lock.pid = pid; return true; },
-		verifyApproval: (a: any, purpose: string) => ({ ...wa.verifyAssertion(a, purpose, ORIGIN_CONSOLE), origin: ORIGIN_CONSOLE }),
-		approvalOptions: (purpose: string) => wa.assertionOptions(purpose, ORIGIN_CONSOLE),
+		verifyApproval: (a: any, purpose: string) => ({ ...wa.verifyAssertion(a, purpose, ORIGIN_BROKER), origin: ORIGIN_BROKER }),
+		approvalOptions: (purpose: string) => wa.assertionOptions(purpose, ORIGIN_BROKER),
 		logmd: async (t: string) => { w.logs.push(t); if (w.hold) await w.hold; },
 		note: (t: string) => { w.notes.push(t); }, // W0.6: a plan's intermediate steps (the broker log)
 		// A stand-in for broker.ts scrub(): exact known value, then the PEM shape; records the largest input it was given.
@@ -766,14 +766,14 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const dir = join(root, "wa-e106"); mkdirSync(dir, { recursive: true });
 			const fresh = (n: string) => createWebAuthn(join(dir, `${n}.json`)); // one empty scratch store per case
 			const k1 = softKey();
-			const r0 = outcome(() => { const wa = fresh("reg"); wa.register(regBody(k1, wa.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge, { cd: Buffer.from("null") }), ORIGIN_CONSOLE); });
+			const r0 = outcome(() => { const wa = fresh("reg"); wa.register(regBody(k1, wa.registrationOptions(ORIGIN_BROKER).publicKey.challenge, { cd: Buffer.from("null") }), ORIGIN_BROKER); });
 			check("E106: clientDataJSON 'null' is refused (400), not a TypeError (500)", r0 === "refused", r0);
 			const wa = fresh("main");
-			wa.register(regBody(k1, wa.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge), ORIGIN_CONSOLE);
-			const r5 = outcome(() => wa.verifyAssertion(assertWith(k1, "x", Buffer.from("null")), "assert-test", ORIGIN_CONSOLE));
-			const r6 = outcome(() => wa.verifyAssertion(assertWith(k1, "x", Buffer.from("[1]")), "assert-test", ORIGIN_CONSOLE));
+			wa.register(regBody(k1, wa.registrationOptions(ORIGIN_BROKER).publicKey.challenge), ORIGIN_BROKER);
+			const r5 = outcome(() => wa.verifyAssertion(assertWith(k1, "x", Buffer.from("null")), "assert-test", ORIGIN_BROKER));
+			const r6 = outcome(() => wa.verifyAssertion(assertWith(k1, "x", Buffer.from("[1]")), "assert-test", ORIGIN_BROKER));
 			check("E106: an assertion whose clientDataJSON is 'null' or an array is refused (400)", r5 === "refused" && r6 === "refused", `${r5} ${r6}`);
-			const good = outcome(() => wa.verifyAssertion(assertWith(k1, wa.assertionOptions("assert-test", ORIGIN_CONSOLE).publicKey.challenge), "assert-test", ORIGIN_CONSOLE));
+			const good = outcome(() => wa.verifyAssertion(assertWith(k1, wa.assertionOptions("assert-test", ORIGIN_BROKER).publicKey.challenge), "assert-test", ORIGIN_BROKER));
 			check("E106: (control) a valid assertion still verifies", good === "ok", good);
 		}
 		// E034: the passkey store is written atomically with a .bak, a damaged store is a clear refusal (never trust on
@@ -782,29 +782,29 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const dir = join(root, "wa-e034"); mkdirSync(dir, { recursive: true });
 			const fresh = (n: string) => createWebAuthn(join(dir, `${n}.json`)); // one empty scratch store per case
 			const k1 = softKey();
-			const r1 = outcome(() => { const wa = fresh("short"); wa.register(regBody(k1, wa.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge, { ad: authData(0x45).subarray(0, 40) }), ORIGIN_CONSOLE); });
-			const r1b = outcome(() => { const wa = fresh("short2"); wa.register(regBody(k1, wa.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge, { ad: authData(0x45, k1.credId).subarray(0, 60) }), ORIGIN_CONSOLE); });
+			const r1 = outcome(() => { const wa = fresh("short"); wa.register(regBody(k1, wa.registrationOptions(ORIGIN_BROKER).publicKey.challenge, { ad: authData(0x45).subarray(0, 40) }), ORIGIN_BROKER); });
+			const r1b = outcome(() => { const wa = fresh("short2"); wa.register(regBody(k1, wa.registrationOptions(ORIGIN_BROKER).publicKey.challenge, { ad: authData(0x45, k1.credId).subarray(0, 60) }), ORIGIN_BROKER); });
 			check("E034: attested data shorter than 55 bytes, or than its credential id, is refused (400), not a RangeError (500)", r1 === "refused" && r1b === "refused", `${r1} ${r1b}`);
 			const store = join(dir, "main.json");
 			const wa = createWebAuthn(store);
-			wa.register(regBody(k1, wa.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge), ORIGIN_CONSOLE);
-			const opts = wa.registrationOptions(ORIGIN_CONSOLE);
-			const r6 = outcome(() => wa.register(regBody(softKey(), opts.publicKey.challenge, { existing: assertWith(k1, (opts as any).existing.publicKey.challenge) }), ORIGIN_CONSOLE));
+			wa.register(regBody(k1, wa.registrationOptions(ORIGIN_BROKER).publicKey.challenge), ORIGIN_BROKER);
+			const opts = wa.registrationOptions(ORIGIN_BROKER);
+			const r6 = outcome(() => wa.register(regBody(softKey(), opts.publicKey.challenge, { existing: assertWith(k1, (opts as any).existing.publicKey.challenge) }), ORIGIN_BROKER));
 			const bak = store + ".bak";
 			check("E034: a second passkey is written atomically and the previous store is kept as .bak", r6 === "ok" && wa.count() === 2 && existsSync(bak)
 				&& JSON.parse(readFileSync(bak, "utf8")).credentials.length === 1 && !readdirSync(dir).some((f) => f.endsWith(".tmp")), r6);
 			writeFileSync(store, '{"credentials":[{"id":"x"');
-			const r7 = outcome(() => wa.registrationOptions(ORIGIN_CONSOLE)), r8 = outcome(() => wa.register(regBody(softKey(), "x"), ORIGIN_CONSOLE)), r9 = outcome(() => wa.verifyAssertion(assertWith(k1, "x"), "assert-test", ORIGIN_CONSOLE));
+			const r7 = outcome(() => wa.registrationOptions(ORIGIN_BROKER)), r8 = outcome(() => wa.register(regBody(softKey(), "x"), ORIGIN_BROKER)), r9 = outcome(() => wa.verifyAssertion(assertWith(k1, "x"), "assert-test", ORIGIN_BROKER));
 			check("E034: a damaged passkey store is refused with a clear error (400), never read as empty (no trust on first use)", [r7, r8, r9].every((r) => r === "refused"), [r7, r8, r9].join(" | "));
 			writeFileSync(store, '{"something":"else"}');
-			check("E034: a store without a credentials list is refused too, never read as empty", outcome(() => wa.registrationOptions(ORIGIN_CONSOLE)) === "refused");
+			check("E034: a store without a credentials list is refused too, never read as empty", outcome(() => wa.registrationOptions(ORIGIN_BROKER)) === "refused");
 		}
 		// E107: a key the verifier cannot use is refused at enrolment (each case on its own empty store: trust on first use).
 		{
 			const dir = join(root, "wa-e107"); mkdirSync(dir, { recursive: true });
 			const fresh = (n: string) => createWebAuthn(join(dir, `${n}.json`)); // one empty scratch store per case
 			const k1 = softKey();
-			const enrol = (n: string, k: Soft, alg = -7) => { const wa = fresh(n); const r = outcome(() => wa.register(regBody(k, wa.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge, { alg }), ORIGIN_CONSOLE)); return `${r}/${wa.count()}`; };
+			const enrol = (n: string, k: Soft, alg = -7) => { const wa = fresh(n); const r = outcome(() => wa.register(regBody(k, wa.registrationOptions(ORIGIN_BROKER).publicKey.challenge, { alg }), ORIGIN_BROKER)); return `${r}/${wa.count()}`; };
 			const r2 = enrol("a", softKey("ed25519")), r3 = enrol("b", softKey("rsa1024"), -257), r4 = enrol("c", softKey(), -257);
 			check("E107: an Ed25519 key offered as ES256, a 1024-bit RSA key and an EC key offered as RS256 are refused at enrolment", [r2, r3, r4].every((r) => r === "refused/0"), [r2, r3, r4].join(","));
 			check("E107: (control) a P-256 key as ES256 enrols", enrol("d", k1) === "ok/1");
@@ -812,7 +812,7 @@ export async function plansSelftest(check: (name: string, ok: boolean, detail?: 
 			const store = join(dir, "legacy.json"), ed = softKey("ed25519");
 			writeFileSync(store, JSON.stringify({ credentials: [{ id: ed.credId.toString("base64url"), spki: ed.spki.toString("base64url"), alg: -7, created: "2026-01-01T00:00:00Z", label: "old", fingerprint: "0000:0000:0000:0000" }] }));
 			const lw = createWebAuthn(store);
-			const r5 = outcome(() => lw.verifyAssertion({ ...assertWith(k1, lw.assertionOptions("assert-test", ORIGIN_CONSOLE).publicKey.challenge), id: ed.credId.toString("base64url") }, "assert-test", ORIGIN_CONSOLE));
+			const r5 = outcome(() => lw.verifyAssertion({ ...assertWith(k1, lw.assertionOptions("assert-test", ORIGIN_BROKER).publicKey.challenge), id: ed.credId.toString("base64url") }, "assert-test", ORIGIN_BROKER));
 			check("E107: an unusable key already in the store gives a refusal (400) at approval, never an approval", r5 === "refused", r5);
 		}
 		// The invariant every change above keeps: a plan that needs the owner is approved only by a passkey assertion signed

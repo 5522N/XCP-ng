@@ -1,7 +1,8 @@
 <!doctype html>
 <!-- passkeys.html: register and test the passkeys that approve agent actions, on the BROKER's page (roadmap 3.2, Task 3).
-     Served at http://localhost:8471/approve/passkeys without a token. The first passkey is trust on first use; any later one
-     needs a signature from a registered passkey first (the broker checks both). Behaviour: passkeys.js. -->
+     Served at http://localhost:8471/approve/passkeys without a token; since roadmap 3.2 stage 2 the only place to register.
+     The FIRST passkey is registered only while the broker runs with PASSKEY_FIRST_USE=1 (the owner sets it, then removes it);
+     any later one needs a signature from a registered passkey first (the broker checks both). Behaviour: passkeys.js. -->
 <html lang="en-GB" data-theme="dark">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">

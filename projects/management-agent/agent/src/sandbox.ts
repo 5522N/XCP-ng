@@ -291,7 +291,8 @@ export function createSandboxTools(cfg: BrokerConfig, log: (m: string) => void, 
 
 	/** F16 (security scan 2026-12-02, owner's decision): the administrator ("ops") running a command in ANOTHER owner's
 	 *  sandbox needs the owner's Touch ID. The call proposes a broker plan (verb sandbox_exec: sandbox, exact command,
-	 *  directory), parks until the owner decides (the console wakes it, as for writes.ts's change tools), and on approval
+	 *  directory), parks until the owner decides (on the broker's approval page; approval-watch.ts or the console's deny relay
+	 *  wakes it, as for writes.ts's change tools), and on approval
 	 *  asks the broker to execute the plan, which only marks it done (authorised). It then runs exactly the approved
 	 *  command, once: a plan found already done on a later wake (the agent stopped between the two steps) is not run
 	 *  again. The decision is the broker's: the plan's status is read from the broker on every wake. */

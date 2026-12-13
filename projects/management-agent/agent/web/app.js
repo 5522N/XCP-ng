@@ -8,7 +8,7 @@
 //   netmap.js      NETWORK tab: one row per network with VM chips
 //   scene3d.js     3D tab: a live 3D view of the environment (scene3d-layout.js, scene3d-gfx.js; three.js loaded lazily)
 //   panels.js      status tags, rail host summary, host / backups / log / watch tabs
-//   approvals.js   plans waiting for the owner (Touch ID)
+//   approvals.js   plans waiting for the owner (approved with Touch ID in the broker window; deny here)
 //   layout.js      resizable panel and focus mode
 //   digest.js      DIGEST tab: the live view since the owner last looked, and the stored daily and weekly digests
 //   audit.js       AUDIT tab (roadmap 3.2): the broker's signed audit trail, its verification and the last records (read only)
@@ -21,7 +21,7 @@
 //   POST /api/conversations/<name>/messages    send a message (wait_s 0: the stream shows the answer)
 //   /api/view/<verb>                           broker read verbs for the panels (vms, inventory, networks, host, …)
 //   POST /api/inventory/refresh                collect the inventory now (read-only on the guests)
-//   /api/approvals, POST …/<plan>/approve-options | approve | deny   (phase 5) plans waiting for the owner
+//   /api/approvals, POST …/<plan>/deny   (phase 5) plans waiting for the owner (approve: the broker window, roadmap 3.2)
 // Safety: every string from the server is inserted as text (textContent) or through esc(); the small markdown
 // renderer escapes first and only then adds a fixed set of tags.
 //

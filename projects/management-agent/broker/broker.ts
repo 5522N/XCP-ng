@@ -33,7 +33,7 @@ import { fileURLToPath } from "node:url";
 /** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
 export const BROKER_PHASE = 13;
-import { createWebAuthn, MAX_CONSOLE_CHALLENGES, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID, WebAuthnError } from "./webauthn.ts";
+import { createWebAuthn, ORIGIN_BROKER, RP_ID, WebAuthnError } from "./webauthn.ts";
 // Roadmap 3.2 Task 3: the broker's approval page and its tokenless /ceremony/ routes (ceremony.ts), and their checks.
 import { auditFooterSource, CEREMONY_HOST, createCeremony, isCeremonyPath } from "./ceremony.ts";
 import { ceremonySelftest, headersOk, rawHttp, softAssertion, softKey, softRegistration } from "./ceremony-selftest.ts";
@@ -1371,10 +1371,11 @@ const planDeps = (stateDir: string, scripts: string, pollMs?: number) => ({ stat
 	invalidate: () => cache.clear(), sandboxes, lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, undefined, undefined, undefined, undefined, opts),
 	lockRelease: (h: string) => lockRelease(h),
 	// Task 7 fix round 2 (I-A): the result is passed on: true only when OUR record was re-pointed (plans.ts relies on it).
-	// Roadmap 3.2 Task 3: the ceremony's origin is the caller's (the broker page passes ORIGIN_BROKER); the console's token routes
-	// pass none and stay at ORIGIN_CONSOLE (stage 1). The origin really used is returned and kept on the plan.
-	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string, origin: string = ORIGIN_CONSOLE) => ({ ...wa.verifyAssertion(a, purpose, origin), origin }),
-	approvalOptions: (purpose: string, origin: string = ORIGIN_CONSOLE) => wa.assertionOptions(purpose, origin), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
+	// Roadmap 3.2: the ceremony's origin is the caller's (the broker page passes ORIGIN_BROKER). Since stage 2 (Task 5) the
+	// default is ORIGIN_BROKER too and the passkey store refuses any other origin: the console's token routes are gone. The
+	// origin really used is returned and kept on the plan.
+	lockSetPid: (h: string, p: number) => lockSetPid(h, p), verifyApproval: (a: any, purpose: string, origin: string = ORIGIN_BROKER) => ({ ...wa.verifyAssertion(a, purpose, origin), origin }),
+	approvalOptions: (purpose: string, origin: string = ORIGIN_BROKER) => wa.assertionOptions(purpose, origin), logmd, scrub: (t: string) => scrub(t), VerbError, pollMs,
 	// Quiet hours (quiet-hours.ts, owner's rule 2026-12-12): no restart of the physical host 21:30-09:00 local; covered plans
 	// are held until 09:00. QUIET_HOURS_OFF=1 (exactly) in the broker LaunchAgent's environment switches the hold off (owner only).
 	quietOff: quietHoursOff(process.env),
@@ -2183,18 +2184,13 @@ const HW = () => { if (!hardware) throw new VerbError(503, "the hardware monitor
 const P = () => { if (!plans) throw new VerbError(503, "plans are not available"); return plans; };
 const PLAN = "(p-[a-z0-9]{10,40})";
 type PostRoute = (body: any, m: RegExpMatchArray) => Promise<unknown> | unknown;
+/** Roadmap 3.2 stage 2 (Task 5): the fixed answer of the console's old approve and passkey routes, which are gone. */
+export const CONSOLE_APPROVE_GONE = "approve in the broker window: http://localhost:8471/approve/";
+/** The console's old ceremony routes (stage 1): plan approve-options and approve, and every /v1/webauthn/… route. Matched for
+ *  ANY method after the bearer-token check (a caller without the token still gets 401) and answered 410 with
+ *  CONSOLE_APPROVE_GONE: an old console or CLI learns where approving moved instead of meeting a bare 404. */
+const GONE_ROUTES: RegExp[] = [/^\/v1\/plans\/[^/]+\/approve(-options)?$/, /^\/v1\/webauthn(\/.*)?$/];
 const POST_ROUTES: [RegExp, PostRoute][] = [
-	// The console's passkey routes (stage 1 of roadmap 3.2): every ceremony here is at ORIGIN_CONSOLE. Stage 2 removes them.
-	[/^\/v1\/webauthn\/register-options$/, () => wa.registrationOptions(ORIGIN_CONSOLE)],
-	[/^\/v1\/webauthn\/register$/, async (b) => {
-		const c = wa.register(b, ORIGIN_CONSOLE);
-		await logmd(`Passkey registered** (broker, PHASE5.md): label "${c.label}", fingerprint \`${c.fingerprint}\`, ${c.alg === -7 ? "ES256" : "RS256"}, ${wa.count()} registered now. Approvals of agent actions now need this passkey with Touch ID.`);
-		// Roadmap 3.2 Task 3 fix round 1 (I2): every registration, on either path, also pushes (fixed text, no label).
-		void pushSender().send(0, "Passkey registered", "A passkey was added through the console. If it was not you, open the broker's passkey page now.").catch(() => {});
-		return { ok: true, fingerprint: c.fingerprint, label: c.label, created: c.created, registered: wa.count() };
-	}],
-	[/^\/v1\/webauthn\/test-options$/, () => wa.assertionOptions("assert-test", ORIGIN_CONSOLE)],
-	[/^\/v1\/webauthn\/test$/, (b) => { const c = wa.verifyAssertion(b, "assert-test", ORIGIN_CONSOLE).credential; return { ok: true, fingerprint: c.fingerprint, label: c.label }; }],
 	// An event from the agent's standing duties (phase 4b): a macOS notification AND (W0.4) a Pushover push for alert level and
 	// the triage diagnosis only (fix I3), see notifyAlert().
 	[/^\/v1\/notify$/, (b) => notifyAlert(b?.title, b?.text, b?.duty, b?.level)],
@@ -2206,8 +2202,6 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 	[/^\/v1\/plans$/, (b) => P().create(b)],
 	// Phase 11: a short-lived per-owner certificate for a harness's own key (sandboxAccess; no Touch ID, owner's D11-2).
 	[new RegExp(`^/v1/sandboxes/${VM_NAME}/access$`), (b, m) => sandboxAccess(vmNameParam(m[1]), b)],
-	[new RegExp(`^/v1/plans/${PLAN}/approve-options$`), (_b, m) => P().approveOptions(m[1])],
-	[new RegExp(`^/v1/plans/${PLAN}/approve$`), (b, m) => P().approve(m[1], b?.assertion)],
 	// pending_only (H19): deny only while pending; an approved plan is left approved. Strictly the JSON value true.
 	[new RegExp(`^/v1/plans/${PLAN}/deny$`), (b, m) => P().deny(m[1], b?.reason, { pendingOnly: b?.pending_only === true })],
 	[new RegExp(`^/v1/plans/${PLAN}/execute$`), (_b, m) => P().execute(m[1])],
@@ -2231,7 +2225,8 @@ const POST_ROUTES: [RegExp, PostRoute][] = [
 ];
 
 const ROUTES: [RegExp, Route][] = [
-	[/^\/v1\/passkeys$/, () => ({ rp_id: RP_ID, origin: ORIGIN_CONSOLE, credentials: wa.list() })],
+	// The registered passkeys (read only; the console's passkey page lists them). Registering and testing are on the broker page.
+	[/^\/v1\/passkeys$/, () => ({ rp_id: RP_ID, origin: ORIGIN_BROKER, credentials: wa.list() })],
 	[/^\/v1\/ping$/, () => ({ ok: true, service: "vmh000-broker", phase: BROKER_PHASE, writes: "plans approved by passkey only",
 		// H26 (plans E004): when the plan poll (settling finished jobs every 5 s) last succeeded and its last error, so a
 		// stuck poll is visible without reading the broker log. null before the plans are loaded.
@@ -2412,6 +2407,8 @@ export function startServer(token: string, port: number, host = "127.0.0.1"): Pr
 			// the broker's own origin is what approves (ceremony.ts holds every rule). It answers every fault itself.
 			if (isCeremonyPath(url.pathname)) { status = await ceremony.handle(req, res, url); return; }
 			if (!tokenOk(req, tok)) { status = 401; return send(res, 401, { error: "missing or wrong bearer token" }); }
+			// Roadmap 3.2 stage 2: the console's approve and passkey routes are gone; say where approving moved (410).
+			if (GONE_ROUTES.some((re) => re.test(url!.pathname))) { status = 410; return send(res, 410, { error: CONSOLE_APPROVE_GONE }); }
 			if (req.method === "POST") {
 				for (const [re, route] of POST_ROUTES) {
 					const m = url.pathname.match(re);
@@ -2837,7 +2834,8 @@ async function selftest(): Promise<number> {
 	{
 		// Roadmap 3.2 Task 3: the tokenless surface through the REAL server (routed before the bearer token; JSON through send(),
 		// so through the reply scrubber), on the route store (scratch plans folder) and the scratch passkey store `wa` (empty
-		// here: the first passkey is trust on first use). Requests carry an explicit Host (node:http, not fetch).
+		// here: the first passkey is registered on the page while PASSKEY_FIRST_USE=1). Requests carry an explicit Host (node:http,
+		// not fetch).
 		const H8471 = { host: CEREMONY_HOST };
 		const W8471 = { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "same-origin" };
 		const pg = await rawHttp(port, "GET", "/approve/", H8471);
@@ -2850,18 +2848,28 @@ async function selftest(): Promise<number> {
 			.map((p) => rawHttp(port, "POST", p, W8471, {})));
 		check("ceremony route: every /v1/ route still needs the bearer token, even with the ceremony's Host, Origin and Sec-Fetch-Site",
 			[...v1Get, ...v1Post].every((r) => r.status === 401), [...v1Get, ...v1Post].filter((r) => r.status !== 401).map((r) => r.status).join(",") || "all 401");
-		// Fix round 1 (I2): the FIRST passkey is refused on the page (409); it registers through the console's token route, which
-		// now pushes (fixed text) besides its LOG.md line. Then an extra passkey on the page, signed for by the first.
+		// Fix round 1 (I2), stage 2 (Task 5): the FIRST passkey is refused on the page (409 naming PASSKEY_FIRST_USE=1) unless the
+		// broker's OWN environment holds exactly that; then it registers on the page, with one push of fixed text besides its
+		// LOG.md line. The variable is set only around that step (any value the caller's shell had is put back afterwards). Then
+		// an extra passkey on the page, signed for by the first.
 		const tpost0 = async (p: string, body: unknown) => { const r = await fetch(`http://127.0.0.1:${port}${p}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, text: await r.text() }; };
-		const firstOnPage = await rawHttp(port, "POST", "/ceremony/passkeys/register-options", W8471, {});
-		check("ceremony route: the first passkey is refused on the broker page through the real server (409, headers on)",
-			firstOnPage.status === 409 && /register the first passkey in the console/.test(firstOnPage.text) && headersOk(firstOnPage.headers) && wa.count() === 0, `${firstOnPage.status} ${firstOnPage.text.slice(0, 120)}`);
+		const firstUse0 = process.env.PASSKEY_FIRST_USE;
 		const kr = softKey(), kr2 = softKey();
 		const pushes0 = selftestPushes.length;
-		const cro = JSON.parse((await tpost0("/v1/webauthn/register-options", {})).text);
-		const crg = await tpost0("/v1/webauthn/register", softRegistration(kr, cro?.publicKey?.challenge, ORIGIN_CONSOLE));
+		let firstOnPage: any, rfo: any, crg: any;
+		try {
+			delete process.env.PASSKEY_FIRST_USE;
+			firstOnPage = await rawHttp(port, "POST", "/ceremony/passkeys/register-options", W8471, {});
+			process.env.PASSKEY_FIRST_USE = "1";
+			rfo = JSON.parse((await rawHttp(port, "POST", "/ceremony/passkeys/register-options", W8471, {})).text);
+			crg = await rawHttp(port, "POST", "/ceremony/passkeys/register", W8471, softRegistration(kr, rfo?.publicKey?.challenge, ORIGIN_BROKER));
+		} finally {
+			if (firstUse0 === undefined) delete process.env.PASSKEY_FIRST_USE; else process.env.PASSKEY_FIRST_USE = firstUse0;
+		}
 		await new Promise((r) => setImmediate(r));
-		check("ceremony route: the first passkey registers on the console's token route, with one push of fixed text",
+		check("ceremony route: without PASSKEY_FIRST_USE=1 the first passkey is refused on the broker page through the real server (409 naming the switch, headers on)",
+			firstOnPage.status === 409 && /PASSKEY_FIRST_USE=1/.test(firstOnPage.text) && headersOk(firstOnPage.headers) && pushes0 === selftestPushes.length - 1, `${firstOnPage.status} ${firstOnPage.text.slice(0, 160)}`);
+		check("ceremony route: with PASSKEY_FIRST_USE=1 in the broker's environment the first passkey registers on the page, with one push of fixed text",
 			crg.status === 200 && wa.count() === 1 && selftestPushes.length === pushes0 + 1 && selftestPushes[pushes0].title === "Passkey registered" && !selftestPushes[pushes0].text.includes("selftest"), crg.text.slice(0, 200));
 		const ro = JSON.parse((await rawHttp(port, "POST", "/ceremony/passkeys/register-options", W8471, {})).text);
 		const rg = await rawHttp(port, "POST", "/ceremony/passkeys/register", W8471, softRegistration(kr2, ro?.publicKey?.challenge, ORIGIN_BROKER, softAssertion(kr, ro?.existing?.publicKey?.challenge, ORIGIN_BROKER)));
@@ -2893,16 +2901,40 @@ async function selftest(): Promise<number> {
 		check("ceremony route: neither the page's JSON nor /v1/plans/<id> carries the kept assertion", !ap.text.includes(asr.signature) && tokView.status === 200 && !tokView.text.includes(asr.signature));
 		const reuse = await rawHttp(port, "POST", `/ceremony/plans/${pb.id}/approve`, W8471, { assertion: asr });
 		check("ceremony route: the same assertion on another plan is refused (400)", reuse.status === 400 && headersOk(reuse.headers), reuse.text.slice(0, 160));
-		// Stage 1: the console path (bearer token, console origin) still approves through the same server.
+		// Stage 2 (Task 5): the console's approve and passkey routes are GONE. With the token, every one of them answers 410 with
+		// the fixed text naming the broker's approval page, for any method, and nothing changes (the plan stays pending, no
+		// challenge is issued, no passkey is registered). Deny on the token route still works (the console's deny, note 5).
 		const tpost = async (p: string, body: unknown) => { const r = await fetch(`http://127.0.0.1:${port}${p}`, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(body) }); return { status: r.status, text: await r.text() }; };
-		const co = JSON.parse((await tpost(`/v1/plans/${pb.id}/approve-options`, {})).text);
-		const ca = await tpost(`/v1/plans/${pb.id}/approve`, { assertion: softAssertion(kr, co?.publicKey?.challenge, ORIGIN_CONSOLE) });
+		const tget = async (p: string) => { const r = await fetch(`http://127.0.0.1:${port}${p}`, { headers: { authorization: `Bearer ${token}` } }); return { status: r.status, text: await r.text() }; };
+		const live410 = wa.liveChallenges(), count410 = wa.count();
+		const gone = [
+			await tpost(`/v1/plans/${pb.id}/approve-options`, {}),
+			await tpost(`/v1/plans/${pb.id}/approve`, { assertion: softAssertion(kr, "AAAA", ORIGIN_BROKER) }),
+			await tpost("/v1/webauthn/register-options", {}),
+			await tpost("/v1/webauthn/register", softRegistration(softKey(), "AAAA", ORIGIN_BROKER)),
+			await tpost("/v1/webauthn/test-options", {}),
+			await tpost("/v1/webauthn/test", {}),
+			await tget(`/v1/plans/${pb.id}/approve-options`),
+			await tget("/v1/webauthn/register-options"),
+			await tpost("/v1/webauthn/anything-else", {}),
+		];
+		check("ceremony route: stage 2: the console's approve and passkey routes answer 410 with the fixed text naming http://localhost:8471/approve/, for POST and GET",
+			gone.every((r) => r.status === 410 && JSON.parse(r.text)?.error === CONSOLE_APPROVE_GONE) && CONSOLE_APPROVE_GONE === "approve in the broker window: http://localhost:8471/approve/",
+			gone.map((r) => `${r.status} ${r.text.slice(0, 80)}`).join(" | "));
 		const pbDisk = JSON.parse(readFileSync(join(plansDir, `${pb.id}.json`), "utf8"));
-		check("ceremony route: stage 1: the console's token route still approves (console origin on the record)",
-			ca.status === 200 && pbDisk.status === "approved" && pbDisk.decision?.assertion?.origin === ORIGIN_CONSOLE, ca.text.slice(0, 200));
+		check("ceremony route: stage 2: the 410s changed nothing (plan pending, no challenge issued, no passkey registered)",
+			pbDisk.status === "pending" && wa.liveChallenges() === live410 && wa.count() === count410, `${pbDisk.status} live ${wa.liveChallenges()}/${live410} count ${wa.count()}/${count410}`);
+		const noTok410 = await rawHttp(port, "POST", `/v1/plans/${pb.id}/approve`, W8471, {});
+		check("ceremony route: stage 2: without the token a gone route is still 401 (the token check comes first)", noTok410.status === 401, String(noTok410.status));
+		const pkView = JSON.parse((await tget("/v1/passkeys")).text);
+		check("ceremony route: stage 2: GET /v1/passkeys reports the broker's origin (the only one left) and the registered passkeys",
+			pkView?.origin === ORIGIN_BROKER && pkView?.rp_id === "localhost" && Array.isArray(pkView?.credentials) && pkView.credentials.length === wa.count(), JSON.stringify(pkView).slice(0, 200));
+		const tokDeny = await tpost(`/v1/plans/${pb.id}/deny`, { reason: "denied in the console" });
+		check("ceremony route: stage 2: the console's deny (token route, no ceremony) still denies",
+			tokDeny.status === 200 && JSON.parse(readFileSync(join(plansDir, `${pb.id}.json`), "utf8")).status === "denied", tokDeny.text.slice(0, 160));
 		const dn = await rawHttp(port, "POST", `/ceremony/plans/${pc.id}/deny`, W8471, {});
 		check("ceremony route: deny on the page through the real server", dn.status === 200 && JSON.parse(readFileSync(join(plansDir, `${pc.id}.json`), "utf8")).status === "denied", dn.text.slice(0, 160));
-		// The plan store's refusals are the broker's own VerbError (ceremony.ts knows it by class name): they keep their status
+		// The plan store's refusals are the broker's own VerbError (ceremony.ts is given the class and tests instanceof): they keep their status
 		// through the real server instead of becoming 500s.
 		const unknownPlan = await rawHttp(port, "GET", "/ceremony/plans/p-t3nosuchplan0", H8471);
 		const optDenied = await rawHttp(port, "POST", `/ceremony/plans/${pc.id}/options`, W8471, {});
@@ -2910,15 +2942,12 @@ async function selftest(): Promise<number> {
 		check("ceremony route: the plan store's refusals keep their status through the real server (unknown plan 404, options on a denied plan 409, approve on an approved plan 409), headers on",
 			unknownPlan.status === 404 && optDenied.status === 409 && apApproved.status === 409 && [unknownPlan, optDenied, apApproved].every((r) => headersOk(r.headers)),
 			`${unknownPlan.status} ${optDenied.status} ${apApproved.status}`);
-		// Fix round 1 (I4): stage 1 keeps the console path, but its challenges have their own pool (64). With it full the console's
-		// token route answers 429 with a clear text, and the broker page still gets options. Last in this block: the scratch
-		// store is reopened afterwards so no later check meets a full pool.
-		const fill: number[] = [];
-		for (let i = 0; i < MAX_CONSOLE_CHALLENGES; i++) fill.push((await tpost0("/v1/webauthn/test-options", {})).status);
-		const over = await tpost0("/v1/webauthn/test-options", {});
+		// Stage 2 (Task 5): no console pool any more: the 410 routes issue nothing, so the broker page's options still answer.
+		// The scratch store is reopened afterwards (fresh challenge map), as before.
+		for (let i = 0; i < 70; i++) await tpost0("/v1/webauthn/test-options", {});
 		const pageStill = await rawHttp(port, "POST", "/ceremony/passkeys/test-options", W8471, {});
-		check("ceremony route: a full console pool answers 429 on the console's route with a clear text, and the broker page still issues",
-			fill.every((x) => x === 200) && over.status === 429 && /console/.test(over.text) && /wait/.test(over.text) && pageStill.status === 200, `${fill.filter((x) => x !== 200).length} not 200; ${over.status} ${over.text.slice(0, 120)}; page ${pageStill.status}`);
+		check("ceremony route: stage 2: 70 calls to the gone console options route issue nothing, and the broker page still issues",
+			pageStill.status === 200, `page ${pageStill.status}`);
 		wa = createWebAuthn(join(tmpdir(), `vmh000-passkeys-selftest-routes-${process.pid}.json`));
 	}
 	{
@@ -3186,14 +3215,15 @@ async function selftest(): Promise<number> {
 		// "connection: close" and the broker ends the connection itself. The client declares a far longer body, sends one
 		// character past the limit and then nothing more: the unfixed broker waited for the rest (the timer fires); the
 		// fixed one answers and closes. Every byte sent has been read when the broker closes, so no reset can race the
-		// answer. The route (test-options, on the scratch passkey store) is not reached either way.
+		// answer. The route (POST /v1/plans, on the scratch plan store; the old test-options route answers 410 since roadmap 3.2
+		// stage 2, before reading any body) is not reached either way.
 		const over = await new Promise<{ text: string; closed: boolean }>((resolve) => {
 			const s = connect({ host: "127.0.0.1", port });
 			let buf = "", settled = false;
 			const timer = setTimeout(() => done(false), 5_000);
 			const done = (closed: boolean) => { if (settled) return; settled = true; clearTimeout(timer); s.destroy(); resolve({ text: buf, closed }); };
 			s.on("data", (c) => { buf += c; }); s.on("close", () => done(true)); s.on("error", () => done(true));
-			s.write(`POST /v1/webauthn/test-options HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n\r\n`);
+			s.write(`POST /v1/plans HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n\r\n`);
 			s.write("a".repeat(64_001));
 		});
 		check("CWE-770: a POST body over the limit is answered 413 with connection: close, and the broker ends the connection itself",
@@ -3537,20 +3567,20 @@ async function selftest(): Promise<number> {
 		const H = (x: Buffer | string) => createHash("sha256").update(x).digest();
 		const authData = (flags: number, attested: boolean, rp = RP_ID) => Buffer.concat([H(rp), Buffer.from([flags]), Buffer.alloc(4),
 			...(attested ? [Buffer.alloc(16), Buffer.from([0, credId.length]), credId, Buffer.from([0xa0])] : [])]);
-		const cd = (type: string, challenge: string, origin = ORIGIN_CONSOLE) => Buffer.from(JSON.stringify({ type, challenge, origin }));
-		const regOpts = scratch.registrationOptions(ORIGIN_CONSOLE);
+		const cd = (type: string, challenge: string, origin = ORIGIN_BROKER) => Buffer.from(JSON.stringify({ type, challenge, origin }));
+		const regOpts = scratch.registrationOptions(ORIGIN_BROKER);
 		const reg = (over: any = {}) => ({ id: credId.toString("base64url"), publicKey: spki.toString("base64url"), publicKeyAlgorithm: -7, label: "selftest",
 			clientDataJSON: cd("webauthn.create", over.challenge ?? regOpts.publicKey.challenge).toString("base64url"),
 			authenticatorData: authData(over.flags ?? 0x45, true).toString("base64url") });
 		const tryIt = (f: () => unknown) => { try { f(); return "ok"; } catch (e: any) { return e instanceof WebAuthnError ? `refused: ${e.message}` : `crash: ${e}`; } };
-		check("passkey: registration without UV refused", tryIt(() => scratch.register(reg({ flags: 0x41, challenge: scratch.registrationOptions(ORIGIN_CONSOLE).publicKey.challenge }), ORIGIN_CONSOLE)).startsWith("refused"));
-		check("passkey: first registration accepted (trust on first use)", tryIt(() => scratch.register(reg(), ORIGIN_CONSOLE)) === "ok");
-		check("passkey: same registration replayed refused", tryIt(() => scratch.register(reg(), ORIGIN_CONSOLE)).startsWith("refused"));
-		const second = scratch.registrationOptions(ORIGIN_CONSOLE);
+		check("passkey: registration without UV refused", tryIt(() => scratch.register(reg({ flags: 0x41, challenge: scratch.registrationOptions(ORIGIN_BROKER).publicKey.challenge }), ORIGIN_BROKER)).startsWith("refused"));
+		check("passkey: first registration accepted (trust on first use)", tryIt(() => scratch.register(reg(), ORIGIN_BROKER)) === "ok");
+		check("passkey: same registration replayed refused", tryIt(() => scratch.register(reg(), ORIGIN_BROKER)).startsWith("refused"));
+		const second = scratch.registrationOptions(ORIGIN_BROKER);
 		check("passkey: a second passkey needs an existing one's assertion", second.existing_assertion_required &&
-			tryIt(() => scratch.register({ ...reg({ challenge: second.publicKey.challenge }), id: randomBytes(16).toString("base64url") }, ORIGIN_CONSOLE)).startsWith("refused"));
+			tryIt(() => scratch.register({ ...reg({ challenge: second.publicKey.challenge }), id: randomBytes(16).toString("base64url") }, ORIGIN_BROKER)).startsWith("refused"));
 		const assertion = (over: any = {}) => {
-			const ch = over.challenge ?? scratch.assertionOptions(over.purpose ?? "assert-test", ORIGIN_CONSOLE).publicKey.challenge;
+			const ch = over.challenge ?? scratch.assertionOptions(over.purpose ?? "assert-test", ORIGIN_BROKER).publicKey.challenge;
 			const ad = authData(over.flags ?? 0x05, false, over.rp);
 			const c = cd("webauthn.get", ch, over.origin);
 			const sig = sign("sha256", Buffer.concat([ad, H(c)]), privateKey);
@@ -3558,14 +3588,14 @@ async function selftest(): Promise<number> {
 				signature: (over.badSig ? Buffer.concat([sig.subarray(0, sig.length - 1), Buffer.from([sig[sig.length - 1] ^ 1])]) : sig).toString("base64url") };
 		};
 		const good = assertion();
-		check("passkey: valid assertion verifies", tryIt(() => scratch.verifyAssertion(good, "assert-test", ORIGIN_CONSOLE)) === "ok");
-		check("passkey: the same assertion replayed is refused (single-use challenge)", tryIt(() => scratch.verifyAssertion(good, "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
-		check("passkey: wrong origin refused", tryIt(() => scratch.verifyAssertion(assertion({ origin: "http://127.0.0.1:8470" }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
-		check("passkey: other RP ID refused", tryIt(() => scratch.verifyAssertion(assertion({ rp: "evil.example" }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
-		check("passkey: no user verification refused", tryIt(() => scratch.verifyAssertion(assertion({ flags: 0x01 }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
-		check("passkey: bad signature refused", tryIt(() => scratch.verifyAssertion(assertion({ badSig: true }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
-		check("passkey: challenge for another purpose refused", tryIt(() => scratch.verifyAssertion(assertion({ purpose: "approve:plan-x" }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
-		check("passkey: unknown challenge refused", tryIt(() => scratch.verifyAssertion(assertion({ challenge: randomBytes(32).toString("base64url") }), "assert-test", ORIGIN_CONSOLE)).startsWith("refused"));
+		check("passkey: valid assertion verifies", tryIt(() => scratch.verifyAssertion(good, "assert-test", ORIGIN_BROKER)) === "ok");
+		check("passkey: the same assertion replayed is refused (single-use challenge)", tryIt(() => scratch.verifyAssertion(good, "assert-test", ORIGIN_BROKER)).startsWith("refused"));
+		check("passkey: wrong origin refused", tryIt(() => scratch.verifyAssertion(assertion({ origin: "http://127.0.0.1:8470" }), "assert-test", ORIGIN_BROKER)).startsWith("refused"));
+		check("passkey: other RP ID refused", tryIt(() => scratch.verifyAssertion(assertion({ rp: "evil.example" }), "assert-test", ORIGIN_BROKER)).startsWith("refused"));
+		check("passkey: no user verification refused", tryIt(() => scratch.verifyAssertion(assertion({ flags: 0x01 }), "assert-test", ORIGIN_BROKER)).startsWith("refused"));
+		check("passkey: bad signature refused", tryIt(() => scratch.verifyAssertion(assertion({ badSig: true }), "assert-test", ORIGIN_BROKER)).startsWith("refused"));
+		check("passkey: challenge for another purpose refused", tryIt(() => scratch.verifyAssertion(assertion({ purpose: "approve:plan-x" }), "assert-test", ORIGIN_BROKER)).startsWith("refused"));
+		check("passkey: unknown challenge refused", tryIt(() => scratch.verifyAssertion(assertion({ challenge: randomBytes(32).toString("base64url") }), "assert-test", ORIGIN_BROKER)).startsWith("refused"));
 		// Roadmap 3.2 Task 1 (webauthn-selftest.ts): derivable challenges, per-route origins, the pure stored-assertion check.
 		webauthnSelftest(check);
 		// Roadmap 3.2 Task 3 (ceremony-selftest.ts): the approval page and the /ceremony/ routes on their own scratch server.
@@ -3621,7 +3651,7 @@ async function selftest(): Promise<number> {
 			xoAddr: "192.0.2.8", backupRunning: async () => { if (fakeBackup === "throw") throw new Error("XO unreachable"); return fakeBackup; },
 			lockAcquire: (h: string, o: string, opts?: { kind?: "maintenance"; vms?: string[] }) => lockAcquire(h, o, pld, ppl, undefined, undefined, opts), lockRelease: (h: string) => lockRelease(h, pld),
 			lockSetPid: (h: string, pid: number) => lockSetPid(h, pid, pld),
-			verifyApproval: (a: any, purpose: string) => ({ ...scratch.verifyAssertion(a, purpose, ORIGIN_CONSOLE), origin: ORIGIN_CONSOLE }), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose, ORIGIN_CONSOLE) });
+			verifyApproval: (a: any, purpose: string) => ({ ...scratch.verifyAssertion(a, purpose, ORIGIN_BROKER), origin: ORIGIN_BROKER }), approvalOptions: (purpose: string) => scratch.assertionOptions(purpose, ORIGIN_BROKER) });
 		const tryP = async (f: () => unknown) => { try { await f(); return "ok"; } catch (e: any) { return e instanceof VerbError ? String(e.status) : e instanceof WebAuthnError ? "passkey" : `crash: ${e}`; } };
 		const signFor = (id: string) => assertion({ challenge: (pp.approveOptions(id) as any).publicKey.challenge });
 		const waitJob = async (id: string) => { for (let i = 0; i < 100 && !existsSync(join(pd, "plans", `${id}.exit`)); i++) await new Promise((r) => setTimeout(r, 100)); await pp.poll(); return pp.get(id); };

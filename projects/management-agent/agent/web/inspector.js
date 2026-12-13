@@ -80,7 +80,7 @@ function tabOverview(r) {
 		]),
 		memPct !== null ? h("div", { class: "barline" }, h("span", { class: "label muted", text: "memory in use" }), h("span", { class: "num", text: `${Math.round(memPct)} % of ${(mem.total_mib / 1024).toFixed(1)} GiB` }), bar(memPct)) : null,
 		fullest ? h("div", { class: "barline" }, h("span", { class: "label muted", text: `fullest disk ${fullest.mount}` }), h("span", { class: "num", text: `${fullest.used_pct} % of ${fullest.size_gib} GiB` }), bar(fullest.used_pct)) : null,
-		hint("To change this VM, ask the agent (start, shut down, reboot, snapshot, patch). Each change waits for your Touch ID approval in the chat."),
+		hint("To change this VM, ask the agent (start, shut down, reboot, snapshot, patch). Each change waits for your Touch ID approval in the broker window (linked from approvals)."),
 	];
 }
 
@@ -226,8 +226,9 @@ async function tabActivity(r) {
 }
 
 // ---- emergency STOP / RELEASE (phase 8c; moved here from the old VM dialog, logic unchanged) ------------------------
-// STOP pauses the VM (frozen, memory kept). A sandbox stops at once; any other VM waits for Touch ID in the approvals
-// list. RELEASE always waits for Touch ID. The xo VM can be stopped only with Touch ID (the console itself depends on it).
+// STOP pauses the VM (frozen, memory kept). A sandbox stops at once; any other VM waits for Touch ID in the broker window
+// (its card in the approvals list links there). RELEASE always waits for Touch ID. The xo VM can be stopped only with Touch
+// ID (the console itself depends on it).
 function stopPanel(v) {
 	const contained = v.tags.includes("contained");
 	const reason = h("input", { type: "text", class: "input", placeholder: contained ? "why it is safe again" : "what is it doing? (required)", "aria-label": "reason" });
@@ -237,7 +238,7 @@ function stopPanel(v) {
 		out.className = "outcome"; out.textContent = "…";
 		try {
 			const r = await api(`/api/vms/${encodeURIComponent(v.name)}/${what}`, { method: "POST", body: JSON.stringify({ reason: reason.value.trim() }) });
-			out.textContent = r.plan.status === "pending" ? "Waiting for your Touch ID: approve it under approvals." : `${what === "contain" ? "Stopping" : "Releasing"}: plan ${r.plan.id} ${r.plan.status}.`;
+			out.textContent = r.plan.status === "pending" ? "Waiting for your Touch ID: approve it in the broker window (its card under approvals links there)." : `${what === "contain" ? "Stopping" : "Releasing"}: plan ${r.plan.id} ${r.plan.status}.`;
 			setTimeout(hooks.renderApprovals, 800);
 		} catch (e) { out.className = "outcome error"; out.textContent = `Not done: ${e.message}`; }
 	};

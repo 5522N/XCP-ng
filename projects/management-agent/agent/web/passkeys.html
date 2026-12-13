@@ -1,7 +1,8 @@
 <!doctype html>
-<!-- passkeys.html: register and test the passkey that approves agent actions (PHASE5.md).
-     The broker on the Mac issues every challenge, verifies every response and keeps the store; this page
-     only runs the browser side (navigator.credentials) and relays through the agent. Behaviour: passkeys.js. -->
+<!-- passkeys.html: the passkeys that approve agent actions (PHASE5.md), as the console shows them since roadmap 3.2 stage 2.
+     The broker on the Mac keeps the store and is the only place a passkey is registered, tested or used: its own page at
+     http://localhost:8471/approve/passkeys (linked below). This page only lists the registered passkeys (read only, through
+     the agent's GET /api/passkeys) and runs no WebAuthn ceremony. Behaviour: passkeys.js. -->
 <html lang="en-GB" data-theme="dark" data-density="default">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -16,18 +17,11 @@
 <main class="login-box stack">
   <div class="row"><a class="label wordmark" href="/">vmh000<span class="dot">.</span>agent</a><span class="label muted">| passkeys</span></div>
   <h1 class="display-md">Approve with Touch ID.</h1>
-  <p class="body-md ink-2">From phase 5 the agent can propose changes to vmh000: starting, stopping, snapshotting, building and patching VMs. Nothing runs until you approve it here with a passkey and Touch ID. The broker on the Mac checks every approval itself, so neither the agent nor anything holding its tokens can approve for you.</p>
-  <div class="callout warn" id="tofu" hidden><span class="label">first use</span><div>No passkey is registered yet. The first one registered becomes the trust anchor: after it, a new passkey can only be added by signing with an existing one. Register yours now, on this Mac.</div></div>
+  <p class="body-md ink-2">The agent can propose changes to vmh000: starting, stopping, snapshotting, building and patching VMs. Nothing runs until you approve it with a passkey and Touch ID in the broker's own window on this Mac. The broker shows each plan from its own record and checks every approval itself, so neither the agent nor anything holding its tokens can approve for you.</p>
   <!-- roadmap 3.2: the broker's own passkey page (registration and the Touch ID test there are bound to the broker's origin) -->
-  <div class="callout note" id="broker-passkeys"><span class="label">broker window</span><div>Passkeys are moving to the broker's own page, which approvals use from now on: <a id="broker-passkeys-link" href="http://localhost:8471/approve/passkeys" target="_blank" rel="noopener noreferrer">open the broker's passkey page</a> to register a passkey there or test Touch ID.</div></div>
+  <div class="callout note" id="broker-passkeys"><span class="label">broker window</span><div>Register a passkey or test Touch ID on the broker's own page: <a id="broker-passkeys-link" href="http://localhost:8471/approve/passkeys" target="_blank" rel="noopener noreferrer">open the broker's passkey page</a>. Approvals are made there too, from each plan's card.</div></div>
   <div class="section-label">registered</div>
   <div id="list"><span class="hint">loading…</span></div>
-  <div class="field"><label for="label">label for a new passkey</label><input class="input" id="label" value="owner · mac touch id" maxlength="40"></div>
-  <div class="row">
-    <button class="btn accent" id="register">register a passkey</button>
-    <button class="btn" id="test">test touch id</button>
-  </div>
-  <div id="result" aria-live="polite"></div>
 </main>
 </body>
 </html>

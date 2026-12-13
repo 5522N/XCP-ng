@@ -5,17 +5,25 @@
 //
 // What is proven:
 //   - A challenge is derivable: options.publicKey.challenge = challengeFor(purpose, nonce) = base64url(SHA-256(purpose "\n" nonce)).
-//   - An assertion is accepted only at the origin its options were issued for (ORIGIN_BROKER or ORIGIN_CONSOLE), for the purpose
-//     it was issued for, once, and only with user presence AND user verification.
+//   - An assertion is accepted only at the origin its options were issued for, for the purpose it was issued for, once, and only
+//     with user presence AND user verification.
 //   - verifyAssertion returns what the audit chain (Task 2) keeps: credential, purpose, nonce and the raw assertion fields.
 //   - verifyStoredAssertion (pure: no challenge map, no clock) re-checks such a kept assertion later: true for the kept one, false
 //     for any changed byte, purpose, nonce, origin or credential.
-//   - The console path keeps working at ORIGIN_CONSOLE (registration, register-extra and approvals); stage 2 removes it (Task 5).
+//   - Stage 2 (roadmap 3.2 Task 5): the console origin is gone from every LIVE ceremony. Options, registration and verify at
+//     http://localhost:8470 are refused (no challenge issued); only ORIGIN_BROKER (or a store's test-only `origin`) is live.
+//     verifyStoredAssertion still re-checks an assertion signed at the console origin in stage 1, so old audit records verify.
+//   - The challenge cap is the broker origin's alone (the console's pool of 64 went with the console's routes).
 import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { challengeFor, createWebAuthn, ORIGIN_BROKER, ORIGIN_CONSOLE, RP_ID, verifyStoredAssertion, WebAuthnError } from "./webauthn.ts";
+import * as webauthnModule from "./webauthn.ts";
+import { challengeFor, createWebAuthn, MAX_CHALLENGES, ORIGIN_BROKER, RP_ID, verifyStoredAssertion, WebAuthnError } from "./webauthn.ts";
+
+/** The console's origin in stage 1, as a LITERAL (webauthn.ts no longer exports it): every live ceremony must refuse it now,
+ *  while a kept stage-1 assertion signed there must still re-verify (audit.ts AUDIT_ORIGINS keeps the same literal). */
+const CONSOLE = "http://localhost:8470";
 
 type Check = (name: string, ok: boolean, detail?: string) => void;
 type Soft = { privateKey: KeyObject; spki: Buffer; credId: Buffer };
@@ -47,8 +55,9 @@ const flip = (s: string, i: number) => { const b = Buffer.from(s, "base64url"); 
 export function webauthnSelftest(check: Check) {
 	const dir = mkdtempSync(join(tmpdir(), "vmh000-webauthn-selftest-"));
 	try {
-		check("webauthn 3.2: ORIGIN_BROKER is exactly http://localhost:8471; ORIGIN_CONSOLE keeps today's default (WEBAUTHN_ORIGIN or http://localhost:8470)",
-			ORIGIN_BROKER === "http://localhost:8471" && ORIGIN_CONSOLE === (process.env.WEBAUTHN_ORIGIN ?? "http://localhost:8470"), `${ORIGIN_BROKER} ${ORIGIN_CONSOLE}`);
+		check("webauthn 3.2: ORIGIN_BROKER is exactly http://localhost:8471", ORIGIN_BROKER === "http://localhost:8471", ORIGIN_BROKER);
+		check("webauthn 3.2 stage 2: webauthn.ts exports no console origin and no console pool any more (ORIGIN_CONSOLE, MAX_CONSOLE_CHALLENGES)",
+			!("ORIGIN_CONSOLE" in webauthnModule) && !("MAX_CONSOLE_CHALLENGES" in webauthnModule), Object.keys(webauthnModule).join(","));
 
 		// challengeFor: deterministic, base64url(SHA-256(purpose + "\n" + nonce)), different for another purpose or nonce.
 		const n1 = randomBytes(32).toString("base64url");
@@ -58,24 +67,24 @@ export function webauthnSelftest(check: Check) {
 		check("webauthn 3.2: challengeFor differs for another purpose or another nonce",
 			c1 !== challengeFor("approve:p-abcdefghij:00fe", n1) && c1 !== challengeFor("approve:p-abcdefghij:00ff", randomBytes(32).toString("base64url")));
 
-		// One store, registered at the BROKER origin (trust on first use), then a second passkey at the CONSOLE origin
-		// (register-extra signed by the first): both origins work, each on its own options.
+		// One store, registered at the BROKER origin (trust on first use), then a second passkey (register-extra signed by the
+		// first), also at the broker origin: the only live origin since stage 2.
 		const wa = createWebAuthn(join(dir, "passkeys.json"));
 		const k1 = softKey(), k2 = softKey();
 		const regB = wa.registrationOptions(ORIGIN_BROKER);
 		check("webauthn 3.2: registration options carry a nonce and a challenge derived from it (purpose register)",
 			typeof regB.nonce === "string" && Buffer.from(regB.nonce, "base64url").length === 32 && regB.publicKey.challenge === challengeFor("register", regB.nonce));
-		const regAtWrong = outcome(() => wa.register(regBody(k1, regB.publicKey.challenge, ORIGIN_CONSOLE), ORIGIN_CONSOLE));
+		const regAtWrong = outcome(() => wa.register(regBody(k1, regB.publicKey.challenge, CONSOLE), CONSOLE));
 		check("webauthn 3.2: registration options issued for the broker origin are refused at the console origin", regAtWrong.startsWith("refused"), regAtWrong);
 		const regB2 = wa.registrationOptions(ORIGIN_BROKER);
 		const regOk = outcome(() => wa.register(regBody(k1, regB2.publicKey.challenge, ORIGIN_BROKER), ORIGIN_BROKER));
 		check("webauthn 3.2: first registration accepted at the broker origin", regOk === "ok" && wa.count() === 1, regOk);
-		const regC = wa.registrationOptions(ORIGIN_CONSOLE);
+		const regC = wa.registrationOptions(ORIGIN_BROKER);
 		const ex = (regC as any).existing;
 		check("webauthn 3.2: a later registration's existing-assertion options are derivable too (purpose register-extra)",
 			regC.existing_assertion_required === true && ex && ex.publicKey.challenge === challengeFor("register-extra", ex.nonce));
-		const regExtra = outcome(() => wa.register(regBody(k2, regC.publicKey.challenge, ORIGIN_CONSOLE, assertWith(k1, ex.publicKey.challenge, ORIGIN_CONSOLE)), ORIGIN_CONSOLE));
-		check("webauthn 3.2: the console path keeps working: register-extra at the console origin accepted", regExtra === "ok" && wa.count() === 2, regExtra);
+		const regExtra = outcome(() => wa.register(regBody(k2, regC.publicKey.challenge, ORIGIN_BROKER, assertWith(k1, ex.publicKey.challenge, ORIGIN_BROKER)), ORIGIN_BROKER));
+		check("webauthn 3.2: register-extra at the broker origin accepted (signed for by the first passkey)", regExtra === "ok" && wa.count() === 2, regExtra);
 
 		// Assertions at the broker origin.
 		const purpose = `approve:p-abcdefghij:${"ab".repeat(32)}`;
@@ -98,9 +107,9 @@ export function webauthnSelftest(check: Check) {
 		const o2 = wa.assertionOptions("assert-test", ORIGIN_BROKER);
 		const w1 = outcome(() => wa.verifyAssertion(assertWith(k1, o2.publicKey.challenge, "http://127.0.0.1:8471"), "assert-test", ORIGIN_BROKER));
 		const o3 = wa.assertionOptions("assert-test", ORIGIN_BROKER);
-		const w2 = outcome(() => wa.verifyAssertion(assertWith(k1, o3.publicKey.challenge, ORIGIN_BROKER), "assert-test", ORIGIN_CONSOLE));
+		const w2 = outcome(() => wa.verifyAssertion(assertWith(k1, o3.publicKey.challenge, ORIGIN_BROKER), "assert-test", CONSOLE));
 		const o4 = wa.assertionOptions("assert-test", ORIGIN_BROKER);
-		const w3 = outcome(() => wa.verifyAssertion(assertWith(k1, o4.publicKey.challenge, ORIGIN_CONSOLE), "assert-test", ORIGIN_CONSOLE));
+		const w3 = outcome(() => wa.verifyAssertion(assertWith(k1, o4.publicKey.challenge, CONSOLE), "assert-test", CONSOLE));
 		check("webauthn 3.2: wrong origin refused (clientData origin, verify origin, or an origin other than the one issued for)",
 			w1.startsWith("refused") && w2.startsWith("refused") && w3.startsWith("refused"), `${w1} | ${w2} | ${w3}`);
 
@@ -113,10 +122,28 @@ export function webauthnSelftest(check: Check) {
 		const forged = outcome(() => wa.verifyAssertion(assertWith(k1, challengeFor("assert-test", randomBytes(32).toString("base64url")), ORIGIN_BROKER), "assert-test", ORIGIN_BROKER));
 		check("webauthn 3.2: a well-formed challenge for a nonce the broker never issued is refused", forged.startsWith("refused"), forged);
 
-		// The console path (stage 1): options and verify at ORIGIN_CONSOLE, as the existing routes call it.
-		const oc = wa.assertionOptions("assert-test", ORIGIN_CONSOLE);
-		const cOk = outcome(() => wa.verifyAssertion(assertWith(k2, oc.publicKey.challenge, ORIGIN_CONSOLE), "assert-test", ORIGIN_CONSOLE));
-		check("webauthn 3.2: the console path keeps working: an assertion at the console origin is accepted there", cOk === "ok", cOk);
+		// Stage 2 (Task 5, controller note 1): the console origin is refused by EVERY live ceremony, and none of them issues a
+		// challenge for it: registration options, registration, assertion options (any purpose: a test, register-extra, an
+		// approval) and verify. A correctly signed assertion naming the console origin is refused as well.
+		{
+			const live0 = wa.liveChallenges();
+			const cRegOpts = outcome(() => wa.registrationOptions(CONSOLE));
+			const cOpts = ["assert-test", "register-extra", purpose].map((pu) => outcome(() => wa.assertionOptions(pu, CONSOLE)));
+			const liveAfterOpts = wa.liveChallenges();
+			const ob = wa.assertionOptions("assert-test", ORIGIN_BROKER);
+			const cVerify = outcome(() => wa.verifyAssertion(assertWith(k2, ob.publicKey.challenge, CONSOLE), "assert-test", CONSOLE));
+			const rb = wa.registrationOptions(ORIGIN_BROKER);
+			const cReg = outcome(() => wa.register(regBody(softKey(), rb.publicKey.challenge, CONSOLE, assertWith(k1, (rb as any).existing.publicKey.challenge, CONSOLE)), CONSOLE));
+			const all = [cRegOpts, ...cOpts, cVerify, cReg];
+			check("webauthn 3.2 stage 2: the console origin is refused by every live ceremony (registration options, registration, assertion options for any purpose, verify)",
+				all.every((x) => x.startsWith("refused")) && wa.count() === 2, all.join(" | "));
+			check("webauthn 3.2 stage 2: the refusal names the broker's approval page, and no challenge is ever issued for the console origin",
+				/http:\/\/localhost:8471\/approve\//.test(cRegOpts) && cOpts.every((x) => /localhost:8471\/approve\//.test(x)) && liveAfterOpts === live0, `${cRegOpts}; live ${liveAfterOpts} (was ${live0})`);
+			// A store bound to another origin (the dev page check's http://localhost:<port>) accepts only that one, never the broker's.
+			const wo = createWebAuthn(join(dir, "passkeys-origin.json"), { origin: "http://localhost:18471" });
+			const woB = outcome(() => wo.registrationOptions(ORIGIN_BROKER)), woOk = outcome(() => wo.registrationOptions("http://localhost:18471"));
+			check("webauthn 3.2 stage 2: a store's test-only `origin` is its ONE live origin (the broker origin refused there)", woB.startsWith("refused") && woOk === "ok", `${woB} / ${woOk}`);
+		}
 
 		// verifyStoredAssertion: pure re-verification of the kept assertion (after the live challenge was consumed).
 		const cred = res?.credential, raw = res?.raw, nonce = res?.nonce;
@@ -132,7 +159,7 @@ export function webauthnSelftest(check: Check) {
 		check("webauthn 3.2: verifyStoredAssertion is false for another purpose, another nonce or another origin",
 			!verifyStoredAssertion(raw, cred, `approve:p-abcdefghij:${"ab".repeat(31)}ac`, nonce, ORIGIN_BROKER)
 			&& !verifyStoredAssertion(raw, cred, purpose, randomBytes(32).toString("base64url"), ORIGIN_BROKER)
-			&& !verifyStoredAssertion(raw, cred, purpose, nonce, ORIGIN_CONSOLE));
+			&& !verifyStoredAssertion(raw, cred, purpose, nonce, CONSOLE));
 		const otherCred = wa.verifyAssertion(assertWith(k2, wa.assertionOptions("assert-test", ORIGIN_BROKER).publicKey.challenge, ORIGIN_BROKER), "assert-test", ORIGIN_BROKER).credential;
 		check("webauthn 3.2: verifyStoredAssertion is false against another credential's key", !verifyStoredAssertion(raw, otherCred, purpose, nonce, ORIGIN_BROKER));
 		// Signed assertions that are otherwise valid but miss one rule: no UV, cross-origin, wrong type, other RP ID.
@@ -155,7 +182,7 @@ export function webauthnSelftest(check: Check) {
 		// issue AND on verify, with an injectable clock; verifyStoredAssertion refuses a malformed nonce or a purpose with a newline.
 		{
 			let t = 1_000_000;
-			const wc = createWebAuthn(join(dir, "passkeys-cap.json"), { now: () => t, maxChallenges: 6, maxConsoleChallenges: 2 }); // broker pool 4
+			const wc = createWebAuthn(join(dir, "passkeys-cap.json"), { now: () => t, maxChallenges: 4 }); // the broker origin holds the whole cap
 			const kc = softKey();
 			wc.register(regBody(kc, wc.registrationOptions(ORIGIN_BROKER).publicKey.challenge, ORIGIN_BROKER), ORIGIN_BROKER);
 			check("webauthn 3.2 T3: the live challenge count is visible (liveChallenges) and a used challenge is gone", wc.liveChallenges() === 0, String(wc.liveChallenges()));
@@ -174,18 +201,16 @@ export function webauthnSelftest(check: Check) {
 			t += 121_000;
 			const after = outcome(() => wc.assertionOptions("assert-test", ORIGIN_BROKER));
 			check("webauthn 3.2 T3: once the entries have expired, new options are issued again (swept on issue)", after === "ok" && wc.liveChallenges() === 1, after);
-			// Fix round 1 (I3b): separate pools. The console pool (2 here) fills and refuses with its own text, while the broker
-			// pool (4 here, one live from above) still issues; and a full broker pool does not stop the console.
+			// Stage 2 (controller note 3): the console's pool went with its routes; the broker origin gets the WHOLE cap (4 here),
+			// a fifth is refused with the broker page's own 429 text, and the console origin is not a pool any more but a refusal.
 			t += 121_000;
-			const c1 = outcome(() => wc.assertionOptions("assert-test", ORIGIN_CONSOLE)), c2 = outcome(() => wc.assertionOptions("assert-test", ORIGIN_CONSOLE));
-			let cFull: any; try { wc.assertionOptions("assert-test", ORIGIN_CONSOLE); } catch (e) { cFull = e; }
-			const bStill = outcome(() => wc.assertionOptions("assert-test", ORIGIN_BROKER));
-			check("webauthn 3.2 fix 1: a full console pool refuses console options (429, says the console) while the broker pool still issues",
-				c1 === "ok" && c2 === "ok" && cFull instanceof WebAuthnError && cFull.status === 429 && /console/.test(cFull.message) && bStill === "ok", `${cFull?.message} / ${bStill}`);
-			t += 121_000;
-			[0, 1, 2, 3].forEach(() => wc.assertionOptions("assert-test", ORIGIN_BROKER));
-			const bFull = outcome(() => wc.assertionOptions("assert-test", ORIGIN_BROKER)), cStill = outcome(() => wc.assertionOptions("assert-test", ORIGIN_CONSOLE));
-			check("webauthn 3.2 fix 1: a full broker pool refuses broker options while the console pool still issues", bFull.startsWith("refused") && cStill === "ok", `${bFull} / ${cStill}`);
+			const whole = [0, 1, 2, 3].map(() => outcome(() => wc.assertionOptions("assert-test", ORIGIN_BROKER)));
+			let bFull: any; try { wc.assertionOptions("assert-test", ORIGIN_BROKER); } catch (e) { bFull = e; }
+			const cGone = outcome(() => wc.assertionOptions("assert-test", CONSOLE));
+			check("webauthn 3.2 stage 2: the broker origin holds the whole cap (4 of 4 issued, the fifth 429 naming another local program); the console origin is refused, not pooled",
+				whole.every((x) => x === "ok") && bFull instanceof WebAuthnError && bFull.status === 429 && /another local program/.test(bFull.message) && cGone.startsWith("refused") && !/429|full/.test(cGone),
+				`${whole.join(",")} / ${bFull?.message} / ${cGone}`);
+			check("webauthn 3.2 stage 2: the default cap is MAX_CHALLENGES (256), all of it the broker origin's", MAX_CHALLENGES === 256);
 			const n = randomBytes(32).toString("base64url"), pu = "assert-test";
 			const sa = assertWith(kc, challengeFor(pu, n), ORIGIN_BROKER), cr = wc.credentials()[0];
 			check("webauthn 3.2 T3: verifyStoredAssertion accepts a well-formed nonce (control)", verifyStoredAssertion(sa, cr, pu, n, ORIGIN_BROKER) === true);
@@ -194,6 +219,11 @@ export function webauthnSelftest(check: Check) {
 			check("webauthn 3.2 T3: verifyStoredAssertion refuses a nonce that is not 43 base64url characters (even with a valid signature over its challenge)",
 				!verifyStoredAssertion(sShort, cr, pu, shortN, ORIGIN_BROKER) && !verifyStoredAssertion(sLong, cr, pu, longN, ORIGIN_BROKER) && !verifyStoredAssertion(sBad, cr, pu, badN, ORIGIN_BROKER));
 			const nlP = "approve:p-abcdefghij:00\nextra", sNl = assertWith(kc, challengeFor(nlP, n), ORIGIN_BROKER);
+			// Controller note 1: a stage-1 assertion, signed at the console origin over a derived challenge, still re-verifies with
+			// verifyStoredAssertion at that origin (old audit records), though no live ceremony accepts the origin any more.
+			const sC = assertWith(kc, challengeFor(pu, n), CONSOLE);
+			check("webauthn 3.2 stage 2: verifyStoredAssertion still verifies a kept stage-1 assertion signed at the console origin (and not at the broker origin)",
+				verifyStoredAssertion(sC, cr, pu, n, CONSOLE) === true && verifyStoredAssertion(sC, cr, pu, n, ORIGIN_BROKER) === false);
 			check("webauthn 3.2 T3: verifyStoredAssertion refuses a purpose containing a newline (even with a valid signature over its challenge)",
 				!verifyStoredAssertion(sNl, cr, nlP, n, ORIGIN_BROKER));
 		}

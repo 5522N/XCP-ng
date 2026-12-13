@@ -5,8 +5,10 @@
 //      crash finds the same plan instead of making a second one; the broker validates and resolves it
 //      (exact VM uuid, power state, sizes) and refuses the `xo` VM and anything doubtful;
 //   2. parks the call (no process held) on the signal vmh000.approval, key "decision", until the plan's
-//      expiry. The owner decides in the web console: approving needs their passkey with Touch ID, which
-//      the BROKER verifies; denying needs nothing. The console then signals this call to wake it;
+//      expiry. The owner decides on the broker's own approval page (roadmap 3.2 stage 2; the console's card
+//      links to it): approving needs their passkey with Touch ID, which the BROKER verifies; denying needs
+//      nothing (the console can deny too). approval-watch.ts (or the console's deny relay) then signals
+//      this call to wake it;
 //   3. on every wake asks the broker what the plan's status is. The broker is the only judge: the signal
 //      only wakes the call, and its value is never trusted. approved → POST execute (idempotent; the
 //      broker takes the operation lock); a build or patch becomes a job, and the call parks again and
@@ -133,7 +135,7 @@ export function createWrites(cfg: BrokerConfig, opts: { ttlS: number; ownerOf: O
 	/** One change tool. `toBroker` maps the model's arguments onto the broker verb's arguments. `gate` says who
 	 *  approves: "owner" (Touch ID, always) or "policy" (sandbox work inside the quota runs at once, PHASE7.md S5). */
 	const GATE_TEXT = {
-		owner: "NEEDS THE OWNER'S APPROVAL: the call waits until the owner approves (Touch ID) or denies it in the console, or the request expires; then it runs and reports. Only call this when the owner asked for exactly this change.",
+		owner: "NEEDS THE OWNER'S APPROVAL: the call waits until the owner approves it with Touch ID in the broker's approval window (the console links to it) or denies it, or the request expires; then it runs and reports. Only call this when the owner asked for exactly this change.",
 		policy: "Runs at once when inside the sandbox quota and for this conversation's OWN sandbox (no approval needed); over the quota, or for another owner's sandbox (ops acting as administrator), it waits for the owner's Touch ID like other changes.",
 		contain: "Runs AT ONCE (no approval) for this conversation's OWN sandbox, or when the broker's guard currently has a finding for that VM; otherwise it waits for the owner's Touch ID (in the triage conversation it is withdrawn and refused instead: recommend the stop in the report). Only the owner can release a contained VM.",
 	};

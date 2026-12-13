@@ -25,10 +25,11 @@
 //   Stream      GET /api/conversations/<name>/stream?after=<entryId> is a Server-Sent Events stream fed by
 //               pi-durable's conversation.watch(): new transcript entries and a summary of the live run
 //               (busy, partial answer, running tools, why a run failed).
-//   Approvals   (phase 5) GET /api/approvals lists the broker's plans (pending first). approve-options /
-//               approve relay the passkey ceremony to the broker, which alone judges it; deny needs no
-//               passkey. After the broker records a decision, the waiting tool call is woken with the
-//               signal vmh000.approval (writes.ts); the tool then asks the broker itself what was decided.
+//   Approvals   (phase 5) GET /api/approvals lists the broker's plans (pending first). Since roadmap 3.2 stage 2
+//               the console approves nothing: the owner approves on the broker's own page (each card links
+//               to http://localhost:8471/approve/<plan id>), and approval-watch.ts wakes the waiting tool call.
+//               POST …/deny needs no passkey and stays: after the broker records the denial, the waiting tool
+//               call is woken with the signal vmh000.approval (writes.ts); the tool then asks the broker itself.
 import { createHash, randomBytes } from "node:crypto";
 import { readFileSync, existsSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -76,9 +77,8 @@ const SECURITY_HEADERS = {
 // the path because these files are cached for a day (an upgrade gets a new folder, never a mix of old and new files).
 // Nothing else under vendor/ is served.
 const STATIC = /^\/([a-z][a-z0-9-]*\.js|app\.css|favicon\.svg|scene3d\.css|vendor\/r\d{1,4}\/three\.(?:core|module)\.min\.js|login\.html|intersect\/[a-z-]+\.css|fonts\/[A-Za-z0-9\[\],-]+\.ttf)$/;
-// Passkey ceremonies are relayed to the broker unchanged: the broker issues the challenges, verifies the
-// responses and holds the store (PHASE5.md); the agent never judges a passkey itself.
-const WEBAUTHN_OPS = new Set(["register-options", "register", "test-options", "test"]);
+// Roadmap 3.2 stage 2: no passkey ceremony is relayed any more (registering, testing and approving are on the broker's own
+// page at http://localhost:8471/approve/); the console only lists the registered passkeys (GET /api/passkeys, read only).
 /** The verbs of the host plans that run for minutes to days: the console shows them as a running card (GET /api/approvals `running`). */
 // Roadmap 2.2: host_bios too (a BIOS cooling experiment: one or two host cycles and a 30-minute watch).
 const HOST_PLAN_VERBS = new Set(["host_maintenance", "host_guests_up", "host_firmware", "host_bios"]);
@@ -255,6 +255,9 @@ type Deps = {
 	/** Roadmap 3.2 (approval-watch.ts claim): called BEFORE this relay signals a plan's task; false = the watcher already
 	 *  signalled it, so this relay does not (exactly one path signals a plan). Absent: the relay always signals. */
 	claimWake?: (planId: string) => boolean;
+	/** Task 5 (controller note 7): called when this relay's signal THREW after it claimed the plan, so the watcher's next scan
+	 *  signals it instead (approval-watch.ts release). Absent: nothing is released. */
+	releaseWake?: (planId: string) => void;
 	conversationByName: (name: string, create: boolean) => Promise<any>;
 	simplify: (e: any) => any; textOf: (c: any) => string;
 	/** Task 4b: the Incidents block for /api/watch (incidents-wire.ts incidentsView: counts, duties, VM names from scope;
@@ -376,15 +379,15 @@ export function createUi(d: Deps) {
 			res.end();
 			return true;
 		}
-		// ---- passkeys only work on http://localhost:8470 (the RP ID is "localhost"): send the pages there.
-		// The session cookie is per host, so a tab left on 127.0.0.1 from phase 4 would otherwise look signed
-		// in and then fail every approval in the browser (2026-11-30).
+		// ---- the console lives at http://localhost:8470: send the pages there. The session cookie is per host, so a tab left
+		// on 127.0.0.1 from phase 4 would otherwise look signed in on one host and signed out on the other (2026-11-30; the
+		// passkey ceremonies that first needed it moved to the broker's page in roadmap 3.2 stage 2).
 		if (req.method === "GET" && (p === "/" || p === "/index.html" || p === "/passkeys") && /^127\.0\.0\.1(:\d+)?$/.test(String(req.headers.host ?? ""))) {
 			res.writeHead(302, { location: `http://localhost:${String(req.headers.host).split(":")[1] ?? "8470"}${p}`, ...SECURITY_HEADERS });
 			res.end();
 			return true;
 		}
-		// ---- the browser reports a failed passkey ceremony here, so a failure leaves a trace in the agent log
+		// ---- the browser reports a failed console action (a deny, a Stop) here, so a failure leaves a trace in the agent log
 		if (req.method === "POST" && p === "/api/ui/client-error" && csrfOk(req) && await hasSession(req)) {
 			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 4000) s += c; }); req.on("end", () => { try { resolve(JSON.parse(s)); } catch { resolve({}); } }); });
 			const clip = (v: unknown) => String(v ?? "").replace(/[^\x20-\x7e]/g, "?").slice(0, 300);
@@ -407,12 +410,6 @@ export function createUi(d: Deps) {
 		let m: RegExpMatchArray | null;
 		if (req.method === "GET" && p === "/api/passkeys") {
 			try { json(res, 200, await brokerGet(d.broker, "passkeys")); } catch (e: any) { json(res, 502, { error: String(e?.message ?? e) }); }
-			return true;
-		}
-		if (req.method === "POST" && (m = p.match(/^\/api\/webauthn\/([a-z-]+)$/)) && WEBAUTHN_OPS.has(m[1])) {
-			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 32_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
-			try { const r = await brokerPost(d.broker, `webauthn/${m[1]}`, body); d.log(`ui: passkey ${m[1]} ok`); json(res, 200, r); }
-			catch (e: any) { d.log(`ui: passkey ${m[1]} refused: ${String(e?.message ?? e)}`); json(res, e?.status === 400 ? 400 : 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
 		// ---- watch feed (phase 4b): duty statuses and the newest reports
@@ -472,8 +469,9 @@ export function createUi(d: Deps) {
 			return true;
 		}
 		// ---- the owner's emergency STOP and RELEASE (PHASE8.md 8c). The plan acts for the administrator "ops": a
-		// sandbox is paused at once (policy); any other VM, and every release, waits for the owner's Touch ID in the
-		// approvals list, and the console executes it after the approval (no agent tool is waiting for it).
+		// sandbox is paused at once (policy); any other VM, and every release, waits for the owner's Touch ID on the broker's
+		// approval page (the card links to it). No agent tool waits for it: the agent's minute loop (startApprovedHarnessPlans)
+		// starts it once approved.
 		if (req.method === "POST" && (m = p.match(/^\/api\/vms\/([^/]{1,200})\/(contain|release)$/))) {
 			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 8_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
 			let name: string;
@@ -489,39 +487,26 @@ export function createUi(d: Deps) {
 			} catch (e: any) { json(res, [400, 403, 404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) }); }
 			return true;
 		}
-		if (req.method === "POST" && (m = p.match(/^\/api\/approvals\/(p-[a-z0-9]{10,40})\/(approve-options|approve|deny)$/))) {
+		// Roadmap 3.2 stage 2: the console's deny (and the withdrawal of an approved plan not yet started). No passkey: a denial
+		// is always safe. Approving is NOT routed here at all any more (the broker's page only).
+		if (req.method === "POST" && (m = p.match(/^\/api\/approvals\/(p-[a-z0-9]{10,40})\/deny$/))) {
 			const body = await new Promise<any>((resolve) => { let s = ""; req.on("data", (c) => { if (s.length < 32_000) s += c; }); req.on("end", () => { try { resolve(s ? JSON.parse(s) : {}); } catch { resolve({}); } }); });
-			const [, id, op] = m;
+			const id = m[1];
 			try {
-				if (op === "approve-options") { json(res, 200, await brokerPost(d.broker, `plans/${id}/approve-options`, {})); return true; }
-				const plan: any = op === "approve"
-					? await brokerPost(d.broker, `plans/${id}/approve`, { assertion: body.assertion })
-					: await brokerPost(d.broker, `plans/${id}/deny`, { reason: typeof body.reason === "string" ? body.reason.slice(0, 200) : undefined });
+				const plan: any = await brokerPost(d.broker, `plans/${id}/deny`, { reason: typeof body.reason === "string" ? body.reason.slice(0, 200) : undefined });
 				// Wake the waiting tool call. Its task id comes from the plan's key (digits only, checked), never
 				// from the request. The tool ignores the value and asks the broker, so a lost or extra signal is harmless.
 				const taskId = taskIdOfKey(plan.key);
-				// A plan the console made (STOP / RELEASE), or a harness made (sbx, MCP; phase 11), has no waiting tool: the
-				// console executes it once approved.
-				if (runsAfterApproval(plan.key) && plan.status === "approved") {
-					// The approval stands even when the start fails (a held operation lock, 423): the agent's minute loop
-					// (startApprovedHarnessPlans) starts it later. Before, that answer read as "approve refused".
-					try {
-						const ran: any = await brokerPost(d.broker, `plans/${id}/execute`, {});
-						d.log(`ui: console plan ${id} approved and started (${ran.status})`);
-						json(res, 200, { plan: ran, wake: "delivered: started by the console" });
-					} catch (e: any) {
-						d.log(`ui: plan ${id} approved; not started yet (${String(e?.message ?? e).slice(0, 120)}): the agent retries every minute`);
-						// Quiet hours: the broker answers 423 for a plan it holds until 09:00 (approve already set held_until).
-						json(res, 200, { plan, wake: heldWake(plan) });
-					}
-					return true;
-				}
+				// Exactly one path signals (approval-watch.ts claim); a signal that throws gives the claim back (note 7), so the
+				// watcher's next scan signals the call instead of it sleeping until the plan's expiry.
+				let threw = false;
 				const woke = taskId === undefined ? "no task" : !(d.claimWake?.(id) ?? true) ? "already signalled by the approval watch"
-					: await harness.signal(taskId, Approval, DECISION_KEY, { outcome: plan.status === "approved" ? "approved" : "denied" }, context).catch((e: any) => `error: ${e?.message ?? e}`);
+					: await harness.signal(taskId, Approval, DECISION_KEY, { outcome: plan.status === "approved" ? "approved" : "denied" }, context).catch((e: any) => { threw = true; return `error: ${e?.message ?? e}`; });
+				if (threw) d.releaseWake?.(id);
 				d.log(`ui: plan ${id} ${plan.status}; wake: ${typeof woke === "string" ? woke : JSON.stringify(woke)}`);
 				json(res, 200, { plan, wake: typeof woke === "string" ? woke : (woke as any)?.kind ?? woke });
 			} catch (e: any) {
-				d.log(`ui: plan ${id} ${op} refused: ${String(e?.message ?? e)}`);
+				d.log(`ui: plan ${id} deny refused: ${String(e?.message ?? e)}`);
 				json(res, [400, 404, 409].includes(e?.status) ? e.status : 502, { error: String(e?.message ?? e) });
 			}
 			return true;
@@ -743,21 +728,9 @@ export function createUi(d: Deps) {
 	return { handle, handleAuthed, hasSession, csrfOk };
 }
 
-/** The console's answer after approving a plan whose start the broker refused (final review item 9). A held plan (held_until
- *  set) says WHY it is held in fixed words: a host_bios latest-start hold is "would not end before 21:30", anything else
- *  "quiet hours". Read from either form the broker gives: the raw plan's hold_reason ("latest start: …", plans.ts quietHold;
- *  what /v1/plans/<id>/approve returns) or the view's fixed `held` text ("… (would not end before 21:30)", plans.ts
- *  quietView). The broker's free text is never passed on. */
-export const lateHold = (p: any): boolean => /^latest start/.test(String(p?.hold_reason ?? "")) || /would not end before/.test(String(p?.held ?? ""));
-export function heldWake(plan: unknown): string {
-	const p: any = plan && typeof plan === "object" ? plan : {};
-	if (typeof p.held_until !== "string") return "approved: it starts as soon as the operation lock is free";
-	const why = lateHold(p) ? "it would not end before 21:30" : "quiet hours";
-	return `approved: held until 09:00 (${why}); the broker starts it then`;
-}
-
-/** Phase 11: plans with no agent tool waiting for them, which the console therefore starts once the owner approves:
- *  the console's own (console-…), and those a harness made through `sbx` (sbx:…) or MCP (mcp:…). */
+/** Phase 11: plans with no agent tool waiting for them, which the agent's minute loop (startApprovedHarnessPlans) starts once
+ *  the owner approves them (since roadmap 3.2 stage 2 always on the broker's page): the console's own (console-…), and those
+ *  a harness made through `sbx` (sbx:…) or MCP (mcp:…). */
 export function runsAfterApproval(key: unknown): boolean {
 	return typeof key === "string" && /^(console-|sbx:|mcp:)/.test(key);
 }

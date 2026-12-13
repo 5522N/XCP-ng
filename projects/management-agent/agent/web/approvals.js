@@ -1,22 +1,16 @@
 // approvals.js: plans waiting for the owner (phase 5), shown above the transcript. Moved out of app.js in phase 9
 // with its logic unchanged.
 //
-// The broker issues the challenge (bound to this plan), verifies the signature and records the decision; this page only
-// runs navigator.credentials and relays. Deny needs no passkey. The summary shown is the broker's own text.
-//
-// W0.3 (2026-12-10): the broker binds the challenge to the plan's CONTENT (a SHA-256 digest of its id, verb, resolved
-// arguments and summary). The card shows the first 8 hex of the digest it was drawn with, and approve stops before Touch
-// ID when approve-options answers a different digest: the owner never signs content the card does not show.
-//
-// Roadmap 3.2 (stage 1 of the change-over, ruling C): the card also links to the broker's own approval page,
-// "Approve in the broker window (recommended)" (http://localhost:8471/approve/<plan id>, a new tab with no opener and no
-// referrer), with the same first 8 hex of the digest to compare there. The console's own approve button stays until stage 2.
+// Roadmap 3.2 stage 2 (Task 5): the console approves NOTHING. Each card shows the plan as the broker lists it (the summary is
+// the broker's own text, every resolved argument a row, the first 8 hex of the content digest) and links to the broker's own
+// approval page, "Approve in the broker window" (http://localhost:8471/approve/<plan id>, a new tab with no opener and no
+// referrer), where the owner's Touch ID is checked by the broker against the plan it shows itself; the card names the 8 hex to
+// compare there. The only decision made here is deny (no passkey: a denial is always safe), and withdrawing an approved
+// plan that has not started under "recent decisions". No WebAuthn code is left in this file.
 
 import { $, $$, h, api, fmtDate, BROKER_APPROVE, PLAN_ID_RE } from "./core.js";
 
 export const approvals = { pending: [], busy: new Set() };
-const b64uToBuf = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0)).buffer;
-const bufToB64u = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 const left = (iso) => {
 	const s = Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 1000));
 	return s >= 3600 ? `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min` : s >= 60 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${s} s`;
@@ -46,52 +40,23 @@ const STOP_WORDS = {
 		done: "The job lines show what the experiment does with it (a back-out, a stop at the next safe point, or a refusal during the back-out)." },
 };
 
-/** W0.3: how long a card refused for a changed digest stays as it is (buttons disabled, the refusal readable) before it
- *  is redrawn from the broker's list with the plan as it is now. */
-const STALE_HOLD_MS = 6000;
-class DigestChanged extends Error {}
-
-async function decide(p, kind, card) {
+/** Deny one plan from its card (no passkey). The card is busy meanwhile (renderApprovals keeps it), and the answer is shown
+ *  on it; a failure leaves a trace in the agent's log and gives the buttons back. */
+async function deny(p, card) {
 	const out = $(".outcome", card);
-	let stale = false;
 	approvals.busy.add(p.id);
 	$$("button", card).forEach((b) => { b.disabled = true; });
 	try {
-		if (kind === "approve") {
-			if (!window.PublicKeyCredential) throw new Error("this browser has no WebAuthn; use Chrome or Safari on this Mac at http://localhost:8470");
-			const o = await api(`/api/approvals/${p.id}/approve-options`, { method: "POST", body: "{}" });
-			// The challenge is for the content the broker holds NOW; sign only if that is the content this card shows.
-			const shown = String(p.digest ?? ""), now = String(o.digest ?? "");
-			if (!/^[0-9a-f]{64}$/.test(now) || now !== shown) throw new DigestChanged(`the plan changed since this card was drawn (card ${shown.slice(0, 8) || "none"}, now ${now.slice(0, 8) || "none"}): nothing was approved; the card is redrawn with the plan as it is now, read it again`);
-			out.className = "outcome"; out.textContent = `Touch ID… (content ${now.slice(0, 8)})`;
-			const pk = o.publicKey;
-			const cred = await navigator.credentials.get({ publicKey: { ...pk, challenge: b64uToBuf(pk.challenge), allowCredentials: pk.allowCredentials.map((c) => ({ ...c, id: b64uToBuf(c.id) })) } });
-			const assertion = { id: cred.id, clientDataJSON: bufToB64u(cred.response.clientDataJSON), authenticatorData: bufToB64u(cred.response.authenticatorData), signature: bufToB64u(cred.response.signature) };
-			const r = await api(`/api/approvals/${p.id}/approve`, { method: "POST", body: JSON.stringify({ assertion }) });
-			const woke = String(r.wake ?? "").includes("delivered");
-			out.textContent = woke ? `Approved (${r.plan.status}). The agent runs it now and reports in the conversation.`
-				: `Approved (${r.plan.status}), but the agent did not wake (${r.wake}). It runs only if the agent picks it up within 45 min; otherwise the approval lapses. You can withdraw it under "recent decisions".`;
-		} else {
-			const r = await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "denied in the console" }) });
-			out.textContent = `Denied (${r.plan.status}). Nothing was changed.`;
-		}
+		const r = await api(`/api/approvals/${p.id}/deny`, { method: "POST", body: JSON.stringify({ reason: "denied in the console" }) });
+		out.className = "outcome"; out.textContent = `Denied (${r.plan.status}). Nothing was changed.`;
 		setTimeout(renderApprovals, 1500);
 	} catch (e) {
 		// Leave a trace in the agent's log (name and message only), so a failure can be diagnosed afterwards.
 		// (plain fetch, as before phase 9: api() would send the page to the login page on a 401 and hide the message below)
-		fetch("/api/ui/client-error", { method: "POST", headers: { "x-requested-with": "vmh000-ui", "content-type": "application/json" }, body: JSON.stringify({ what: `${kind} ${p.id}`, name: e.name, message: e.message }) }).catch(() => {});
-		out.className = "outcome error";
-		if (e instanceof DigestChanged) {
-			// Keep this card (busy) with its buttons disabled for a moment, then redraw the list: the new card shows the new content.
-			stale = true; out.textContent = `Not done: ${e.message}`;
-			setTimeout(() => { approvals.busy.delete(p.id); renderApprovals(); }, STALE_HOLD_MS);
-			return;
-		}
-		// Only a WebAuthn origin error (SecurityError) is the address's fault; any other error says what it is.
-		out.textContent = e.name === "SecurityError" && location.hostname !== "localhost" ? `Passkeys only work at http://localhost:8470 (this page is ${location.host}). Open the console there and approve again.`
-			: e.name === "NotAllowedError" ? `Touch ID was cancelled, timed out or not allowed (${e.message}): nothing was approved. Try again, or deny.` : `Not done: ${e.name}: ${e.message}`;
+		fetch("/api/ui/client-error", { method: "POST", headers: { "x-requested-with": "vmh000-ui", "content-type": "application/json" }, body: JSON.stringify({ what: `deny ${p.id}`, name: e.name, message: e.message }) }).catch(() => {});
+		out.className = "outcome error"; out.textContent = `Not done: ${e.name}: ${e.message}`;
 		$$("button", card).forEach((b) => { b.disabled = false; });
-	} finally { if (!stale) approvals.busy.delete(p.id); }
+	} finally { approvals.busy.delete(p.id); }
 }
 
 function planCard(p) {
@@ -105,20 +70,23 @@ function planCard(p) {
 		...(typeof p.starts === "string" ? [["starts", p.starts]] : []),
 		// W0.3: the first 8 hex of the content digest the owner's Touch ID will be bound to (textContent, like every row).
 		["digest", d8 ?? "unknown (cannot be approved)"]];
-	// Roadmap 3.2: the link to the broker window, only for a plan id of the broker's shape (it becomes part of a URL) and with
-	// the digest's first 8 hex to compare on that page; without a usable digest the card says so instead of a figure.
+	// Roadmap 3.2: the link to the broker window, the ONLY place to approve since stage 2: only for a plan id of the broker's
+	// shape (it becomes part of a URL), with the digest's first 8 hex to compare on that page; without a usable digest the card
+	// says so instead of a figure. A plan id of another shape gets the list page's address as text, never a built link.
 	const brokerLink = PLAN_ID_RE.test(String(p.id)) ? h("div", { class: "broker-link" },
-		h("a", { class: "broker-approve", href: `${BROKER_APPROVE}${p.id}`, target: "_blank", rel: "noopener noreferrer", text: "Approve in the broker window (recommended) →" }),
-		h("span", { class: "muted", text: d8 ? `check it shows ${d8}` : "no digest to compare" })) : null;
+		h("a", { class: "broker-approve", href: `${BROKER_APPROVE}${p.id}`, target: "_blank", rel: "noopener noreferrer", text: "Approve in the broker window →" }),
+		h("span", { class: "muted", text: d8 ? `check it shows ${d8}` : "no digest to compare" }))
+		: h("div", { class: "broker-link" }, h("span", { class: "muted", text: `approve in the broker window: ${BROKER_APPROVE}` }));
 	const card = h("article", { class: "plan", "data-plan": p.id },
 		h("span", { class: "label", text: "| approval needed" }),
 		h("div", { class: "summary", text: p.summary }),
 		h("dl", {}, rows.map(([k, v]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: v })))),
 		brokerLink,
 		h("div", { class: "row" },
-			h("button", { class: "btn primary", onclick: () => decide(p, "approve", card) }, "approve with touch id"),
-			h("button", { class: "btn", onclick: () => decide(p, "deny", card) }, "deny"),
-			h("span", { class: "hint" }, "expires in ", h("span", { class: "countdown", "data-expires": p.expires, text: left(p.expires) }), String(p.key).startsWith("console-") ? " · from the console: it runs when you approve" : " · the agent's conversation waits until you decide")),
+			h("button", { class: "btn", onclick: () => deny(p, card) }, "deny"),
+			// A console plan (STOP, RELEASE) has no tool waiting: the agent's minute loop starts it once approved, so within
+			// about a minute of the owner's Touch ID on the broker page.
+			h("span", { class: "hint" }, "expires in ", h("span", { class: "countdown", "data-expires": p.expires, text: left(p.expires) }), String(p.key).startsWith("console-") ? " · from the console: it starts within about a minute of your approval" : " · the agent's conversation waits until you decide")),
 		h("div", { class: "outcome", role: "status" }));
 	return card;
 }
@@ -172,7 +140,7 @@ export async function renderApprovals() {
 	try { a = await api("/api/approvals"); } catch { return; }
 	approvals.pending = a.pending;
 	const box = $("#approvals");
-	// Keep cards that are mid-ceremony; rebuild the rest from the broker's list.
+	// Keep cards with a deny in flight; rebuild the rest from the broker's list.
 	const keep = new Map($$(".plan", box).filter((c) => approvals.busy.has(c.dataset.plan)).map((c) => [c.dataset.plan, c]));
 	const cards = a.pending.map((p) => keep.get(p.id) ?? planCard(p));
 	// Running host plans come after the approval cards.

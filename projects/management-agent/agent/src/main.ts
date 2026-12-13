@@ -23,9 +23,9 @@
 //     POST /api/conversations/<name>/messages           {"text", "request_id"?, "wait_s"?} → submission
 //     GET  /api/submissions/<id>?wait_s=N               status, and the answer once done
 //     GET  /api/conversations/<name>/entries?after=ID&limit=N   simplified transcript (oldest first)
-//     and the console's routes in ui.ts handleAuthed(): /api/watch, /api/approvals (approve-options, approve, deny),
-//     /api/view/<what>, /api/vms/<vm>/contain|release, /api/inventory/refresh (phase 9), /api/passkeys, /api/webauthn/<op>,
-//     /api/conversations/<name>/stream (event stream).
+//     and the console's routes in ui.ts handleAuthed(): /api/watch, /api/approvals (list, and deny: since roadmap 3.2 stage 2
+//     approving is on the broker's page only), /api/view/<what>, /api/vms/<vm>/contain|release, /api/inventory/refresh
+//     (phase 9), /api/passkeys (read only), /api/conversations/<name>/stream (event stream).
 //   Bearer token only (a console session is refused): POST /mcp, the MCP endpoint for Claude Code (mcp.ts; no approve).
 // Conversation names: lower-case letters, digits and dashes. "ops" is the root conversation.
 import { appendFileSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
@@ -476,13 +476,15 @@ const digests = createDigests({
 	now: () => Date.now(), dir: "/data/digests", log,
 	mode: DIGEST,
 });
-// Roadmap 3.2: a plan approved (or denied) on the broker's page gets no console relay, so this watcher wakes its parked
-// call with the same signal (every 5 s while an agent plan waits, once a minute otherwise; read only towards the broker).
+// Roadmap 3.2: a plan approved (or denied) on the broker's page gets no console relay (since stage 2 every approval is made
+// there), so this watcher wakes its parked call with the same signal (every 5 s while an agent plan waits, once a minute
+// otherwise; read only towards the broker). The console's deny relay claims a plan before signalling and releases the claim
+// when its signal throws (Task 5), so exactly one path signals and a failed one is retried by the watcher.
 const approvalWatch = createApprovalWatch({ plans: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "plans"),
 	wake: (task, outcome) => harness.signal(task, Approval, DECISION_KEY, { outcome }, context), log });
 setInterval(() => { approvalWatch.tick().catch(() => {}); }, APPROVAL_POLL_MS).unref();
 const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow(), digests,
-	claimWake: (id) => approvalWatch.claim(id) });
+	claimWake: (id) => approvalWatch.claim(id), releaseWake: (id) => approvalWatch.release(id) });
 
 // ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
 async function entriesOf(name: string, after: number, limit: number) {
@@ -499,7 +501,7 @@ async function approvalsList() {
 		...(typeof p.held === "string" ? { held: p.held } : {}), ...(typeof p.starts === "string" ? { starts: p.starts } : {}) });
 	const pending = all.filter((x) => x.status === "pending" && Date.parse(x.expires) > Date.now());
 	return { pending: pending.map(view), recent: all.filter((x) => !pending.includes(x)).slice(0, 10).map(view),
-		note: "Only the owner can approve, with Touch ID in the web console at http://localhost:8470." };
+		note: "Only the owner can approve, with Touch ID in the broker's approval window at http://localhost:8471/approve/<plan id> (the console links to it)." };
 }
 async function watchFeed(n: number) {
 	const f = ((await harness.snapshot(Feed as any, context)) as any) ?? { items: [], status: {} };

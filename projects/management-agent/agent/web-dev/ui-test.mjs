@@ -191,32 +191,23 @@ check("inspector from a cold network tab has its place in the fleet order", (awa
 await key("]"); check("and ] steps to the next VM", (await inspTitle()) !== "db-01");
 await key("Escape");
 
-// W0.3: the card shows the first 8 hex of the plan's content digest; when approve-options answers another digest (the plan
-// changed after the card was drawn) nothing is signed: no Touch ID, a refusal naming both, the buttons stay disabled until
-// the card is redrawn from the broker's list.
+// W0.3: the card shows the first 8 hex of the plan's content digest (since roadmap 3.2 stage 2 the owner compares it with the
+// broker page's, where the changed-content refusal now lives: broker/ceremony-page-test.mjs).
 const cardDigest = () => ev(`(() => { const r = [...document.querySelectorAll("#approvals .plan .meta-row")].find((x) => x.querySelector("dt")?.textContent === "digest"); return r ? r.querySelector("dd").textContent : ""; })()`);
 check("W0.3: the approval card shows 'digest' with the first 8 hex of the plan's content digest", (await cardDigest()) === "5e0d2c7a", await cardDigest());
-// Roadmap 3.2 (stage 1): the card links to the broker's approval page (new tab, no opener, no referrer) with the digest's first
-// 8 hex to compare there, and the console's own approve button is still there until stage 2.
-check("3.2: the approval card links 'Approve in the broker window (recommended)' to http://localhost:8471/approve/<plan id>, target _blank, rel noopener noreferrer",
-	(await ev(`(() => { const c = document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]'); const a = c?.querySelector("a.broker-approve"); return !!a && a.getAttribute("href") === "http://localhost:8471/approve/p-7f31aa00bb" && a.target === "_blank" && a.rel === "noopener noreferrer" && a.textContent.startsWith("Approve in the broker window (recommended)") && /5e0d2c7a/.test(c.querySelector(".broker-link").textContent); })()`)) === true,
+// Roadmap 3.2: the card links to the broker's approval page (new tab, no opener, no referrer) with the digest's first 8 hex to
+// compare there. Stage 2 (Task 5): that link is the ONLY way to approve: the card has no approve button and runs no Touch ID
+// ceremony; deny stays.
+check("3.2: the approval card links 'Approve in the broker window' to http://localhost:8471/approve/<plan id>, target _blank, rel noopener noreferrer",
+	(await ev(`(() => { const c = document.querySelector('#approvals .plan[data-plan="p-7f31aa00bb"]'); const a = c?.querySelector("a.broker-approve"); return !!a && a.getAttribute("href") === "http://localhost:8471/approve/p-7f31aa00bb" && a.target === "_blank" && a.rel === "noopener noreferrer" && a.textContent.startsWith("Approve in the broker window") && /5e0d2c7a/.test(c.querySelector(".broker-link").textContent); })()`)) === true,
 	await ev(`document.querySelector("#approvals .plan .broker-link")?.outerHTML ?? "no link"`));
-check("3.2: the console's approve button is still on the card (stage 1), and deny too",
-	(await ev(`(() => { const b = [...document.querySelectorAll('#approvals .plan[data-plan="p-7f31aa00bb"] button')].map((x) => x.textContent); return b.includes("approve with touch id") && b.includes("deny"); })()`)) === true);
-await ev(`window.__mock.digestDrift(true)`);
-await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(400);
-const driftText = await ev(`document.querySelector("#approvals .plan .outcome")?.textContent ?? ""`);
-check("W0.3: a digest from approve-options other than the card's stops before Touch ID: nothing approved, buttons disabled",
-	/changed since this card was drawn/.test(driftText) && /5e0d2c7a/.test(driftText) && /0bad0000/.test(driftText) && !/Approved/.test(driftText)
-	&& (await ev(`[...document.querySelectorAll("#approvals .plan[data-plan]:not(.running) button")].every((b) => b.disabled)`)) === true, driftText); // not the window card, not a running card (its Stop is not part of the ceremony)
-await ev(`window.__mock.digestDrift(false)`); await wait(6500); // the card is redrawn from the list
-check("W0.3: after the refusal the card is redrawn and can be approved again", (await ev(`[...document.querySelectorAll("#approvals .plan button")].some((b) => /approve/.test(b.textContent) && !b.disabled)`)) === true);
-// Moved features: approvals (fake Touch ID in the mock-up), emergency stop, send and the streamed reply, theme, density.
-await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`);
-// Polled, not sampled once: the refresh that follows an approval rebuilds the card (and drops its outcome line), so a single
-// read at a fixed 1.5 s raced that refresh (seen failing three runs in a row on 2026.12.12 with the ceremony itself at ~1 s).
-{ let outcome = "", t = 0; for (; t < 4000 && !/Approved/.test(outcome); t += 100) { await wait(100); outcome = await ev(`[...document.querySelectorAll("#approvals .plan .outcome")].map((o) => o.textContent).join(" | ")`); }
-check("approve with Touch ID runs the ceremony and reports", /Approved/.test(outcome), `${outcome} (after ${t} ms)`); }
+check("3.2 stage 2: the console's approval card has NO approve button (deny only), and nothing on the page can start a WebAuthn ceremony",
+	(await ev(`(() => { const b = [...document.querySelectorAll('#approvals .plan[data-plan="p-7f31aa00bb"] button')].map((x) => x.textContent); return !b.some((t) => /approve|touch id/i.test(t)) && b.includes("deny"); })()`)) === true,
+	await ev(`[...document.querySelectorAll('#approvals .plan[data-plan="p-7f31aa00bb"] button')].map((x) => x.textContent).join("|")`));
+// Deny from the console still works (no passkey): the card says so and the plan moves to "recent decisions".
+await ev(`[...document.querySelectorAll('#approvals .plan[data-plan="p-7f31aa00bb"] button')].find((b) => b.textContent === "deny").click(), true`);
+{ let outcome = "", t = 0; for (; t < 4000 && !/Denied/.test(outcome); t += 100) { await wait(100); outcome = await ev(`[...document.querySelectorAll("#approvals .plan .outcome")].map((o) => o.textContent).join(" | ")`); }
+check("3.2 stage 2: deny from the console still works (no Touch ID) and reports", /Denied \(denied\)\. Nothing was changed\./.test(outcome), `${outcome} (after ${t} ms)`); }
 // Task 9: running host plans. The fixture has 10 recent decisions, all newer than the executing host_maintenance plan.
 await wait(800); // the card was just rebuilt by the refresh after the approval; its job lines load a moment later
 const runCard = (id) => `document.querySelector('#approvals article.plan.running[data-plan="${id}"]')`;
@@ -299,9 +290,10 @@ await ev(`document.querySelector('tr.vrow[data-vm="dev-01"]').click(), true`); a
 await ev(`window.__mock.removeVm("dev-01")`);
 await ev(`document.dispatchEvent(new Event("visibilitychange")), true`); await wait(1500);
 check("a VM deleted while open closes the drawer with a note", (await inspTitle()) === null && /dev-01 is no longer/.test(await ev(`document.querySelector("#panel-notice").textContent`)) && !(await rowNames()).includes("dev-01"));
-await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(3500);
+// (Roadmap 3.2 stage 2: the console's only decision is deny; approving happens on the broker's page.)
+await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => b.textContent === "deny").click(), true`); await wait(3500);
 await ev(`(() => { const d = document.querySelector("#approvals .recent-plans"); d.open = true; return true; })()`);
-check("the approved plan is listed under recent decisions", /Reboot db-01/.test(await ev(`document.querySelector("#approvals .recent-plans").textContent`)));
+check("the denied plan is listed under recent decisions", /Reboot db-01/.test(await ev(`document.querySelector("#approvals .recent-plans").textContent`)));
 // Archiving conversations: an auto-archived one is listed under "archived", not in the main list; select mode ticks
 // several and archives them at once; restore brings one back; ops can never be ticked; a message restores one.
 const railNames = (sel) => ev(`[...document.querySelectorAll("${sel} button.conv")].map((b) => b.dataset.conv)`);
@@ -996,6 +988,9 @@ check("style: served: Instrument Sans and JetBrains Mono load from the console's
 await go("http://127.0.0.1:8479/passkeys.html", 1500);
 check("served: passkeys.html links to the broker's passkey page (http://localhost:8471/approve/passkeys), target _blank, rel noopener noreferrer",
 	(await ev(`(() => { const a = document.querySelector("#broker-passkeys-link"); return !!a && a.getAttribute("href") === "http://localhost:8471/approve/passkeys" && a.target === "_blank" && a.rel === "noopener noreferrer"; })()`)) === true);
+check("served (3.2 stage 2): the console's passkeys page registers and tests nothing: no register or test button, no label field, only the read-only list",
+	(await ev(`!document.querySelector("#register") && !document.querySelector("#test") && !document.querySelector("#label") && !!document.querySelector("#list") && [...document.querySelectorAll("button")].length === 0`)) === true,
+	await ev(`[...document.querySelectorAll("button, input")].map((x) => x.id || x.textContent).join("|")`));
 for (const pg of ["login.html", "passkeys.html"]) {
 	await go(`http://127.0.0.1:8479/${pg}`, 1500);
 	await ev(STYLE_AUDIT);

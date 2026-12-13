@@ -1,4 +1,5 @@
-// ceremony.ts: the broker's own approval page and its tokenless /ceremony/ routes (roadmap 3.2, Task 3, stage 1).
+// ceremony.ts: the broker's own approval page and its tokenless /ceremony/ routes (roadmap 3.2, Task 3; since stage 2, Task 5,
+// the ONLY place a plan is approved or a passkey registered: the console's approve and passkey routes answer 410).
 //
 // Why: the owner's Touch ID approves what the BROKER shows from its own plan record, never what the agent container draws
 // (design docs/superpowers/specs/2026-12-13-approval-ceremony-design.md, Rulings B-D). This module serves:
@@ -12,7 +13,7 @@
 //   - Routed BEFORE the bearer-token check (broker.ts startServer). No token: the container can reach Mac loopback through
 //     Docker Desktop's proxy, so NOTHING here changes state without a verified user-verified assertion from a registered
 //     passkey at the broker's origin, except deny (harmless; possible with the token already) and the FIRST passkey's
-//     registration (trust on first use, as on the console today).
+//     registration, which is refused unless the broker itself runs with PASSKEY_FIRST_USE=1 (firstUseAllowed; owner only).
 //   - `Host` must be exactly localhost:8471 (DNS rebinding); every POST needs `Origin: http://localhost:8471` and
 //     `Sec-Fetch-Site: same-origin`. Every answer (errors included) carries CEREMONY_HEADERS.
 //   - The options routes are rate-limited (20 a minute per route, not per plan) and the challenge map is capped (webauthn.ts),
@@ -43,14 +44,17 @@ export const CEREMONY_HEADERS: Readonly<Record<string, string>> = Object.freeze(
 	"cross-origin-opener-policy": "same-origin",
 	"cross-origin-resource-policy": "same-origin",
 });
-/** Fix round 1 (I2): the text of the refusal of a FIRST passkey on these tokenless routes (stage 1). */
-export const FIRST_USE_REFUSED = "register the first passkey in the console: the broker page only adds a passkey signed for by a registered one";
-/** Fix round 1 (I2): may these tokenless routes register the FIRST passkey (trust on first use)? Stage 1: never. Any loopback
- *  caller (every Docker container, through Docker Desktop's proxy) can reach them, so the trust anchor is registered on the
- *  console (behind its own sign-in) only. The ONE place this is decided: stage 2 (Task 5) gates it here
- *  (PASSKEY_FIRST_USE=1 in the broker's environment). `allow` is the dev page check's override only. */
-export function firstUseAllowed(allow?: () => boolean): boolean {
-	return allow?.() === true;
+/** Fix round 1 (I2), stage 2 (Task 5): the text of the refusal of a FIRST passkey on these tokenless routes. It names the
+ *  owner's switch (the console's registration route is gone, so this page is the only place left to register). */
+export const FIRST_USE_REFUSED = "no passkey is registered, and the broker page registers the first one only while the broker runs with PASSKEY_FIRST_USE=1 in its environment (the owner sets it, restarts the broker, registers, then removes it); a further passkey needs a signature from a registered one";
+/** Fix round 1 (I2), stage 2 (Task 5, controller note 2): may these tokenless routes register the FIRST passkey (trust on first
+ *  use)? Any loopback caller (every Docker container, through Docker Desktop's proxy) can reach them, so only while the
+ *  broker's OWN environment says so: PASSKEY_FIRST_USE exactly "1" (not "true", not " 1"), which only the owner sets in the
+ *  broker LaunchAgent and removes after registering. The ONE place this is decided. `env` is read at each call (default
+ *  process.env; the self-test passes its own); `allow` is the dev page check's override only. A further passkey never
+ *  depends on this: it always needs an assertion from a registered one (webauthn.ts register). */
+export function firstUseAllowed(allow?: () => boolean, env: Readonly<Record<string, string | undefined>> = process.env): boolean {
+	return allow?.() === true || env.PASSKEY_FIRST_USE === "1";
 }
 /** Fix round 1 (I3c): the fixed text of the throttling notice (LOG.md and push). */
 export const THROTTLE_TEXT = "ceremony routes throttled by another local caller";
@@ -129,8 +133,10 @@ export type CeremonyDeps = {
 	/** A phone push with FIXED text (fix round 1: every passkey registration and the throttling notice). Never a label, VM
 	 *  name or other free text. Without it nothing is pushed. */
 	push?: (title: string, text: string) => Promise<unknown>;
-	/** The dev page check's override of firstUseAllowed() (production passes nothing: refused). */
+	/** The dev page check's override of firstUseAllowed() (production passes nothing: PASSKEY_FIRST_USE decides). */
 	allowFirstUse?: () => boolean;
+	/** The broker's environment, read at each first-use decision (default process.env; the self-test passes its own). */
+	env?: () => Readonly<Record<string, string | undefined>>;
 	/** Only the self-test and the dev page check change these: the Host and origin the surface accepts. Production passes
 	 *  nothing: CEREMONY_HOST and ORIGIN_BROKER. */
 	host?: string;
@@ -194,8 +200,8 @@ export function createCeremony(d: CeremonyDeps) {
 		await d.logmd(`Passkey registered** (broker approval page, roadmap 3.2): label "${c.label}", fingerprint \`${c.fingerprint}\`, ${c.alg === -7 ? "ES256" : "RS256"}, ${count} registered now. Approvals of agent actions now need this passkey with Touch ID.`);
 		if (d.push) void Promise.resolve(d.push("Passkey registered", "A passkey was added on the broker page. If it was not you, open the broker's passkey page now.")).catch(() => {});
 	}
-	/** Fix round 1 (I2): refuse the FIRST passkey on these routes (firstUseAllowed). */
-	const refuseFirstUse = (wa: CeremonyWebAuthn) => { if (wa.count() === 0 && !firstUseAllowed(d.allowFirstUse)) throw new CeremonyError(409, FIRST_USE_REFUSED); };
+	/** Fix round 1 (I2), Task 5: refuse the FIRST passkey on these routes unless firstUseAllowed (PASSKEY_FIRST_USE=1). */
+	const refuseFirstUse = (wa: CeremonyWebAuthn) => { if (wa.count() === 0 && !firstUseAllowed(d.allowFirstUse, d.env?.() ?? process.env)) throw new CeremonyError(409, FIRST_USE_REFUSED); };
 	let verified: { at: number; result: any } | null = null;
 
 	/** The footer: the chain head (seq + first 16 hex), the count, and the last verify result (at most every 10 min). */
@@ -231,8 +237,8 @@ export function createCeremony(d: CeremonyDeps) {
 			const o = d.plans().approveOptions(m[1], origin);
 			return { digest: o.digest, nonce: o.nonce, publicKey: o.publicKey };
 		})],
-		// The same approve function the console's route uses (plans.ts approve: digest re-computed from the file, assertion
-		// verified at THIS origin, kept on the plan), then the plan as the broker now holds it.
+		// The plan store's one approve function (plans.ts approve: digest re-computed from the file, assertion verified at THIS
+		// origin, kept on the plan), then the plan as the broker now holds it. Since stage 2 nothing else calls it.
 		[new RegExp(`^/ceremony/plans/${PLAN}/approve$`), async (b, m) => {
 			await d.plans().approve(m[1], b?.assertion, origin);
 			return { plan: card(d.plans().get(m[1])) };
@@ -243,8 +249,9 @@ export function createCeremony(d: CeremonyDeps) {
 			return { plan: card(d.plans().get(m[1])) };
 		}],
 		[/^\/ceremony\/passkeys\/register-options$/, () => { refuseFirstUse(d.wa()); return limited("register-options", () => d.wa().registrationOptions(origin)); }],
-		// Stage 1: only a FURTHER passkey here, with an assertion from a registered one (webauthn.ts register); the first is the
-		// console's (refuseFirstUse, checked again at register in case the store was emptied between the two calls).
+		// A FURTHER passkey here needs an assertion from a registered one (webauthn.ts register); the FIRST only while the broker
+		// runs with PASSKEY_FIRST_USE=1 (refuseFirstUse, checked again at register in case the store was emptied between the two
+		// calls).
 		[/^\/ceremony\/passkeys\/register$/, async (b) => {
 			const wa = d.wa();
 			refuseFirstUse(wa);

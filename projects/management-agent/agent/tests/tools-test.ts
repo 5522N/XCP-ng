@@ -1589,11 +1589,77 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("approval watch: idle, the broker is read once a minute, not every tick", reads - r0 === 1, String(reads - r0));
 	const wb = createApprovalWatch({ plans: async () => { throw new Error("down"); }, wake: async () => ({}) });
 	check("approval watch: a broker that cannot be read wakes nothing and does not throw", (await wb.tick()) === 0);
+	// Task 5 (controller note 7): a wake that THROWS releases the claim, so the next scan tries again (the plan is not lost);
+	// a release by the console relay (its own signal threw) lets the watcher signal it; after 5 failed tries it gives up.
+	{
+		let tr = 2_000_000, fail = true, tries = 0;
+		const wr: [number, string][] = [], rl: string[] = [];
+		const lr = [P("p-watchretry1", "pending", { key: "agent-task-51" })];
+		const wt = createApprovalWatch({ plans: async () => lr, wake: async (task, outcome) => { tries++; if (fail) throw new Error("harness busy"); wr.push([task, outcome]); return { kind: "woken" }; }, log: (l) => rl.push(l), now: () => tr });
+		await wt.tick();
+		lr[0] = P("p-watchretry1", "approved", { key: "agent-task-51", decision: { at: new Date(tr).toISOString() } });
+		tr += 5_000; const f1 = await wt.tick();
+		check("approval watch (note 7): a wake that throws releases the claim: the plan is pending again for the watcher and can be claimed",
+			f1 === 0 && tries === 1 && wt.waiting() === 1 && /failed/.test(rl.at(-1) ?? ""), `${f1} ${tries} ${wt.waiting()} ${rl.join(" | ")}`);
+		fail = false; tr += 5_000; const f2 = await wt.tick();
+		check("approval watch (note 7): the next scan retries and wakes the task once", f2 === 1 && tries === 2 && JSON.stringify(wr) === JSON.stringify([[51, "approved"]]) && wt.waiting() === 0, `${f2} ${tries} ${JSON.stringify(wr)}`);
+		tr += 5_000; check("approval watch (note 7): and not again after it succeeded", (await wt.tick()) === 0 && tries === 2);
+		// The console relay's own failed signal: it claimed, its signal threw, it releases; the watcher then signals.
+		const lr2 = [P("p-watchretry2", "pending", { key: "agent-task-52" })];
+		const wr2: number[] = [];
+		const wt2 = createApprovalWatch({ plans: async () => lr2, wake: async (task) => { wr2.push(task); return {}; }, now: () => tr });
+		await wt2.tick();
+		const claimed = wt2.claim("p-watchretry2");
+		wt2.release("p-watchretry2");
+		lr2[0] = P("p-watchretry2", "denied", { key: "agent-task-52", decision: { at: new Date(tr).toISOString() } });
+		tr += 5_000; const g = await wt2.tick();
+		check("approval watch (note 7): a claim the console relay releases (its signal threw) is signalled by the next scan",
+			claimed === true && g === 1 && JSON.stringify(wr2) === "[52]", `${claimed} ${g} ${JSON.stringify(wr2)}`);
+		check("approval watch (note 7): release of a plan never claimed is harmless", (() => { wt2.release("p-nevercl4im0"); return true; })() && wt2.claim("p-nevercl4im0") === true);
+		// Bounded: a task whose wake throws every time is tried at most 5 times, then left to its own expiry (logged once).
+		let tries3 = 0; const rl3: string[] = [];
+		const lr3 = [P("p-watchretry3", "pending", { key: "agent-task-53" })];
+		const wt3 = createApprovalWatch({ plans: async () => lr3, wake: async () => { tries3++; throw new Error("always"); }, log: (l) => rl3.push(l), now: () => tr });
+		await wt3.tick(); lr3[0] = P("p-watchretry3", "approved", { key: "agent-task-53", decision: { at: new Date(tr).toISOString() } });
+		for (let i = 0; i < 9; i++) { tr += 5_000; await wt3.tick(); }
+		check("approval watch (note 7): a wake that always throws is tried at most 5 times, then given up (logged)", tries3 === 5 && rl3.some((l) => /giving up/.test(l)), `${tries3} ${rl3.at(-1)}`);
+	}
+	// Task 5 (controller note 7): the plan-id pattern is the broker's, 10 to 40 characters after "p-": a shorter id is ignored.
+	{
+		let tp = 3_000_000; const wk: number[] = [];
+		const lp = [{ id: "p-short0001", status: "pending", key: "agent-task-61" }, { id: "p-abcdefghij", status: "pending", key: "agent-task-62" }, { id: `p-${"a".repeat(41)}`, status: "pending", key: "agent-task-63" }];
+		const wp = createApprovalWatch({ plans: async () => lp, wake: async (task) => { wk.push(task); return {}; }, now: () => tp });
+		await wp.tick();
+		check("approval watch (note 7): the plan-id pattern is the broker's p-[a-z0-9]{10,40}: 9 and 41 characters are ignored, 10 is watched",
+			wp.waiting() === 1, String(wp.waiting()));
+	}
 	const { readFileSync: rfW } = await import("node:fs");
 	const mainW = rfW(new URL("../src/main.ts", import.meta.url), "utf8"), uiW = rfW(new URL("../src/ui.ts", import.meta.url), "utf8");
-	check("main.ts runs the watcher with the console's signal, and the console relay tells it what it woke",
+	check("main.ts runs the watcher with the console's signal, and the console's deny relay tells it what it woke (claim) and what it failed to (release)",
 		/createApprovalWatch\(\{ plans: \(\) => brokerGet\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, "plans"\),\s*wake: \(task, outcome\) => harness\.signal\(task, Approval, DECISION_KEY, \{ outcome \}, context\)/.test(mainW)
-		&& /setInterval\(\(\) => \{ approvalWatch\.tick\(\)/.test(mainW) && /claimWake: \(id\) => approvalWatch\.claim\(id\)/.test(mainW) && /!\(d\.claimWake\?\.\(id\) \?\? true\) \? "already signalled by the approval watch"\s*: await harness\.signal\(/.test(uiW));
+		&& /setInterval\(\(\) => \{ approvalWatch\.tick\(\)/.test(mainW) && /claimWake: \(id\) => approvalWatch\.claim\(id\)/.test(mainW) && /releaseWake: \(id\) => approvalWatch\.release\(id\)/.test(mainW)
+		&& /!\(d\.claimWake\?\.\(id\) \?\? true\) \? "already signalled by the approval watch"\s*: await harness\.signal\(/.test(uiW) && /d\.releaseWake\?\.\(id\)/.test(uiW));
+}
+
+// Roadmap 3.2 stage 2 (Task 5): the console's approve path is gone. No script in agent/web runs a WebAuthn ceremony, the
+// console's routes relay no approve, approve-options or passkey ceremony, and no model-facing text (the agent's instructions,
+// tool descriptions, MCP texts, CLI help) tells the owner to approve in the web console any more (controller note 4).
+{
+	const { readFileSync: rf5, readdirSync: rd5, statSync: st5 } = await import("node:fs");
+	const { join: j5 } = await import("node:path");
+	const webDir = new URL("../web/", import.meta.url).pathname;
+	const walk = (d: string): string[] => rd5(d).flatMap((f) => { const x = j5(d, f); return st5(x).isDirectory() ? (f === "vendor" ? [] : walk(x)) : [x]; });
+	const hits = walk(webDir).filter((f) => /\.(js|html|css)$/.test(f) && rf5(f, "utf8").includes("navigator.credentials"));
+	check("stage 2: no file in agent/web mentions navigator.credentials (no WebAuthn ceremony left in the console)", hits.length === 0, hits.join(", "));
+	const uiS = rf5(new URL("../src/ui.ts", import.meta.url), "utf8");
+	check("stage 2: ui.ts relays no approve, approve-options or /api/webauthn ceremony to the broker",
+		!/approve-options|plans\/\$\{id\}\/approve[`"]|webauthn\/|WEBAUTHN_OPS/.test(uiS) && uiS.includes(String.raw`/^\/api\/approvals\/(p-[a-z0-9]{10,40})\/deny$/`), "");
+	const src = ["../src/skills.ts", "../src/writes.ts", "../src/mcp.ts", "../src/main.ts", "../src/sandbox.ts", "../cli.ts"].map((f) => [f, rf5(new URL(f, import.meta.url), "utf8")] as const);
+	const stale = src.filter(([, t]) => /(Touch ID|approv\w*)[^.\n]{0,40}in the (web )?console|web console's approve button|console's button still works/i.test(t)).map(([f]) => f);
+	check("stage 2 (note 4): no model-facing or CLI text says the owner approves in the (web) console", stale.length === 0, stale.join(", "));
+	const { INSTRUCTIONS } = await import("../src/skills.ts");
+	check("stage 2 (note 4): the agent's instructions say the owner approves with Touch ID in the broker's approval window (the console links to it)",
+		/Touch ID in the broker's approval window/.test(INSTRUCTIONS) && /console links to it/.test(INSTRUCTIONS) && !/web console/.test(INSTRUCTIONS.split("Who approves")[1]?.slice(0, 200) ?? "web console"));
 }
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
