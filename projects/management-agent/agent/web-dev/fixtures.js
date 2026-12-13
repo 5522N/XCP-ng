@@ -570,3 +570,28 @@ export function mockBios(variant = "ok") {
 		catalogue: { ThermalConfig: { values: ["OptimalCooling", "IncreasedCooling", "MaxCooling"], backout: { watch_min: 30, ctrl_c: 70, slot_c: 67, consecutive: 2, blind_min: 5 } } },
 		running, experiments: [backed, kept, failed, ...hand], budget_ms: 1_200_000, latest_start_today: "before 20:20" };
 }
+
+// ---- Roadmap 3.2: the agent's /api/view/audit?verify=1 (ui.ts consoleAudit: audit-view.ts facts) ------------------------------
+// Placeholder plan ids and hashes only. Eight records, newest first: an owner passkey approval, a refused one (approved, then
+// refused at run time: nothing ran), a policy sandbox, a late record, an unproven one (approved before the trail began), an
+// expired card, a gap and the genesis record. A summary carries markup on purpose: it must stay text. Variants: "ok", "fail"
+// (the broker's check names a failing seq), "nokey" (no audit key: nothing appended), "error" (the broker could not give it),
+// "missing" (an older agent: 404).
+const AH = (c) => c.repeat(8); // 16 hex: the console view cuts a hash to the anchor's form
+const auditRec = (seq, hoursAgo, o) => ({ seq, at: iso(hoursAgo), plan: null, verb: null, outcome: "done", exit: 0, finished_at: iso(hoursAgo), late: false, via: "none", refused: false, rule: null, passkey: null, origin: null, digest: "5e0d2c7a", summary: "", final_line: "", ...o });
+export function mockAudit(variant = "ok") {
+	if (variant === "nokey") return { error: false, key: false, appending: false, note: "no audit key (BROKER_AUDIT_KEY is not in the Keychain: scripts/audit-key.sh create, with the owner's OK)", notes: [], head: null, count: 0, torn: null, verify: { ok: true, head: null, counts: { records: 0, passkey: 0, policy: 0, none: 0, refused: 0, unproven: 0, late: 0, genesis: 0, gap: 0 }, anchors: 0 }, records: [], approve_at: "http://localhost:8471/approve/" };
+	const records = [
+		auditRec(41, 0.5, { plan: "p-mockaud0041", verb: "vm_clean_reboot", via: "passkey", passkey: "Zm9vYmFy", origin: "http://localhost:8471", summary: "Reboot db-01 to finish the kernel update.", final_line: "REBOOT_OK db-01 new boot id" }),
+		auditRec(40, 2, { plan: "p-mockaud0040", verb: "vm_exec", outcome: "denied", exit: null, via: "passkey", refused: true, passkey: "Zm9vYmFy", origin: "http://localhost:8470", summary: "Run a command in dev-01 <b>planted</b>." }),
+		auditRec(39, 3, { plan: "p-mockaud0039", verb: "sandbox_create", via: "policy", rule: "sandbox-quota: within the owner's quota", summary: "Create sbx-alpha-04 (profile dev)." }),
+		auditRec(38, 5, { plan: "p-mockaud0038", verb: "snapshot_create", late: true, via: "passkey", passkey: "Zm9vYmFy", origin: "http://localhost:8470", summary: "Snapshot web-01 before patching." }),
+		auditRec(37, 9, { plan: "p-mockaud0037", verb: "patch_vm", outcome: "failed", exit: 1, via: "unproven", summary: "Patch dev-01 (dnf upgrade).", final_line: "PATCH_FAILED dev-01 (exit 1)" }),
+		auditRec(36, 20, { plan: "p-mockaud0036", verb: "vm_start", outcome: "expired", exit: null, summary: "Start legacy-app-01." }),
+		auditRec(35, 30, { outcome: "gap", exit: null, digest: null }),
+		auditRec(0, 200, { outcome: "genesis", exit: null, digest: null }),
+	];
+	const verify = variant === "fail" ? { ok: false, seq: 38, why: "the owner's passkey signature does not verify for this plan's digest" }
+		: { ok: true, head: { seq: 41, hash: AH("9c") }, counts: { records: 42, passkey: 19, policy: 15, none: 4, refused: 1, unproven: 1, late: 1, genesis: 1, gap: 1 }, anchors: 12 };
+	return { error: false, key: true, appending: true, note: null, notes: ["late replay at start: 1 record(s) for plans that ended without one"], head: { seq: 41, hash: AH("9c") }, count: 42, torn: null, verify, records, approve_at: "http://localhost:8471/approve/" };
+}

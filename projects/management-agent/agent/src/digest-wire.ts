@@ -34,6 +34,7 @@ import type { Report } from "./reports.ts";
 import { localStamp } from "./digest-view.ts";
 import { restoresFacts, UNAVAILABLE as RESTORES_UNAVAILABLE, vmLabel as restoreLabel } from "./restores-view.ts";
 import { biosFacts, UNAVAILABLE as BIOS_UNAVAILABLE } from "./bios-view.ts";
+import { auditDigestFacts, auditFacts, UNAVAILABLE as AUDIT_UNAVAILABLE } from "./audit-view.ts";
 
 // ------------------------------------------------------------------------------------------------ types and constants
 
@@ -428,8 +429,17 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 				...(typeof v.patch?.security === "number" && Number.isFinite(v.patch.security) ? { security_updates: v.patch.security } : {}) }));
 		}),
 	]);
+	// Roadmap 3.2 (audit trail; ruling F "stay on Mac": the daily anchor goes into LOG.md and the digest, never pushed):
+	// /v1/audit?verify=1 through audit-view.ts (field by field; the head cut to 16 hex), reduced to the head, the records
+	// appended in the window (a floor when the broker's last-20 view is all inside it) and the broker's verify result.
+	const auditP = source(async () => {
+		const f = auditFacts(await get("audit?verify=1"));
+		if (f.error) throw new Malformed(AUDIT_UNAVAILABLE);
+		return auditDigestFacts(f, from, to);
+	});
 	const restores = await restoresP;
 	const bios = await biosP;
+	const audit = await auditP;
 	// Task 6b, ambition 5: the owner's decisions (in-process, from decisions.json).
 	const decisions = await source(async () => {
 		if (!deps.decisions) throw new Malformed("decisions are not wired in");
@@ -455,7 +465,7 @@ export async function readSources(deps: DigestDeps, from: number, to: number, op
 		return { weeks, outages, ...(b.outages.length >= OUTAGES_ROUTE_MAX ? { truncated: true } : {}) };
 	}) : undefined;
 	return { reports, plans, waiting, heldPlans, patch, autopilot, guard, ledgerOpen, dutiesNotOk, availability, arcGaps, backups, capacity,
-		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, restores, bios, ...(trends ? { trends } : {}) } as DigestSources;
+		due: { patchDay, firmware, xoUpdates, sandboxesExpiring, inventory }, decisions, restores, bios, audit, ...(trends ? { trends } : {}) } as DigestSources;
 }
 
 /** Roadmap 2.2: a host_bios plan's { setting, value } from its resolved fields, only when both are of the catalogue's word

@@ -18,6 +18,8 @@
   <h1 class="display-md">Approve with Touch ID.</h1>
   <p class="body-md ink-2">From phase 5 the agent can propose changes to vmh000: starting, stopping, snapshotting, building and patching VMs. Nothing runs until you approve it here with a passkey and Touch ID. The broker on the Mac checks every approval itself, so neither the agent nor anything holding its tokens can approve for you.</p>
   <div class="callout warn" id="tofu" hidden><span class="label">first use</span><div>No passkey is registered yet. The first one registered becomes the trust anchor: after it, a new passkey can only be added by signing with an existing one. Register yours now, on this Mac.</div></div>
+  <!-- roadmap 3.2: the broker's own passkey page (registration and the Touch ID test there are bound to the broker's origin) -->
+  <div class="callout note" id="broker-passkeys"><span class="label">broker window</span><div>Passkeys are moving to the broker's own page, which approvals use from now on: <a id="broker-passkeys-link" href="http://localhost:8471/approve/passkeys" target="_blank" rel="noopener noreferrer">open the broker's passkey page</a> to register a passkey there or test Touch ID.</div></div>
   <div class="section-label">registered</div>
   <div id="list"><span class="hint">loading…</span></div>
   <div class="field"><label for="label">label for a new passkey</label><input class="input" id="label" value="owner · mac touch id" maxlength="40"></div>

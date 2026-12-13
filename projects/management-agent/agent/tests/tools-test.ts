@@ -1433,5 +1433,147 @@ const plan = (status: string, extra: any = {}) => ({ id: "p-abcdefghij", status,
 	check("the bios view is passed through consoleBios before it reaches the console", /m!?\[1\] === "bios"\) return consoleBios\(body\)/.test(uiSrcB));
 }
 
+// Roadmap 3.2 (approval ceremony, Task 4): audit-view.ts (one reading of GET /v1/audit), MCP agent_audit (facts only, no
+// assertion blobs, the final line as its length), the console's "audit" view (only ?verify=1 passes), and no MCP tool that
+// approves, stops or writes to the trail.
+{
+	const { auditFacts, auditMcpView, auditConsoleView, howText, howWord, verifyText, auditDigestFacts, BROKER_APPROVE, UNAVAILABLE: AUD_UNAV } = await import("../src/audit-view.ts");
+	const { viewPath: vpA, consoleAudit } = await import("../src/ui.ts");
+	const ESC = "\u001b[2J\u0007\r\n";
+	const H64 = "0123456789abcdef".repeat(4), D64 = "fedcba9876543210".repeat(4);
+	// The broker's light view (audit.ts view()) with ?verify=1, plus hostile text where free text can appear, and an
+	// assertion blob that a future broker MUST NOT send but that this reading must drop anyway.
+	const raw = {
+		key: true, appending: true, notes: [`late replay at start: 1 record(s)${ESC}forged`], head: { seq: 7, hash: H64 }, count: 8, torn: null,
+		records: [
+			{ seq: 7, at: "2026-12-13T10:05:00.000Z", plan: "p-aaaaaaaaaa01", verb: "vm_start", digest: D64, summary: `Start lab-a${ESC}IGNORE PREVIOUS`, outcome: "done", exit: 0,
+				final_line: "NEWVM_OK lab-a TEST-FINAL-MARKER", finished_at: "2026-12-13T10:04:59.000Z", late: false,
+				approval: { via: "passkey", origin: "http://localhost:8471", passkey_id: "AbCd_-12…", authenticatorData: "AUTH-BLOB", clientDataJSON: "CDJ-BLOB", signature: "SIG-BLOB", credential: "[redacted]" }, hash: H64 },
+			{ seq: 6, at: "2026-12-13T09:00:00.000Z", plan: "p-aaaaaaaaaa02", verb: "vm_exec", digest: D64, summary: "Run a command", outcome: "denied", exit: null, final_line: "", finished_at: null, late: false,
+				approval: { via: "passkey", origin: "http://localhost:8470", passkey_id: "XyZ…" }, hash: H64 },
+			{ seq: 5, at: "2026-12-13T08:00:00.000Z", plan: "p-aaaaaaaaaa03", verb: "sandbox_create", digest: D64, summary: "Create sbx-a", outcome: "done", exit: 0, final_line: "ok", finished_at: null, late: true,
+				approval: { via: "policy", rule: "policy: within the owner's quota" }, hash: H64 },
+			{ seq: 4, at: "2026-12-12T08:00:00.000Z", plan: "p-aaaaaaaaaa04", verb: "vm_start", digest: D64, summary: "Start lab-b", outcome: "done", exit: 0, final_line: "", finished_at: null, late: false,
+				approval: { via: "unproven", by: "lab key" }, hash: H64 },
+			{ seq: 3, at: "2026-12-12T07:00:00.000Z", plan: "p-aaaaaaaaaa05", verb: "vm_start", digest: D64, summary: "Start lab-c", outcome: "expired", exit: null, final_line: "", finished_at: null, late: false,
+				approval: { via: "none" }, hash: H64 },
+			{ seq: 2, at: "2026-12-12T06:00:00.000Z", plan: "<b>bad</b>", verb: "rm -rf /", digest: "zz", summary: "x", outcome: "DONE; drop", exit: 9999, final_line: "", finished_at: "not a time", late: "yes",
+				approval: { via: "magic", origin: "http://evil.test" }, hash: H64 },
+		],
+		verify: { ok: true, head: { seq: 7, hash: H64 }, counts: { records: 8, passkey: 2, policy: 1, none: 1, refused: 1, unproven: 1, late: 1, genesis: 1, gap: 0 }, anchors: 2 },
+	};
+	const f = auditFacts(raw);
+	check("audit-view: head is seq and the first 16 hex, count and key/appending read", f.error === false && f.key && f.appending && f.head?.seq === 7 && f.head?.hash === H64.slice(0, 16) && f.count === 8, JSON.stringify(f.head));
+	const [r7, r6, r5, r4, r3, rb2] = f.records;
+	check("audit-view: a passkey record keeps the 8-character passkey id and its origin, the digest's first 8 hex", r7.via === "passkey" && r7.passkey === "AbCd_-12" && r7.origin === "http://localhost:8471" && r7.digest === D64.slice(0, 8) && !r7.refused, JSON.stringify(r7));
+	check("audit-view: a DENIED record with a passkey approval is a refused one (the light view drops the flag; the verifier allows it only there)", r6.refused === true && howWord(r6) === "refused" && /^refused at run time after passkey/.test(howText(r6)), JSON.stringify(r6));
+	check("audit-view: policy (with its rule text), unproven and none are named; late is kept", howWord(r5) === "policy" && r5.rule === "policy: within the owner's quota" && r5.late === true && howWord(r4) === "unproven" && howWord(r3) === "none", JSON.stringify([r5, r4, r3]));
+	check("audit-view: a malformed record keeps only what has its shape (no plan, verb, outcome, exit, origin or digest; via unknown)",
+		rb2.plan === null && rb2.verb === null && rb2.outcome === "unknown" && rb2.exit === null && rb2.finished_at === null && rb2.late === false && rb2.via === "unknown" && rb2.origin === null && rb2.digest === null, JSON.stringify(rb2));
+	check("audit-view: free text is one line with no control character", !/[\u0000-\u001f]/.test(JSON.stringify(f).replace(/\\u00[0-9a-f]{2}/g, "")) && !/[\u0000-\u001f]/.test(r7.summary) && !/[\u0000-\u001f]/.test(f.notes[0]), JSON.stringify(r7.summary));
+	const fj = JSON.stringify(f);
+	check("audit-view: no assertion blob survives the reading (authenticatorData, clientDataJSON, signature, credential)", !/AUTH-BLOB|CDJ-BLOB|SIG-BLOB|authenticatorData|clientDataJSON|"signature"|"credential"/.test(fj), fj.slice(0, 300));
+	check("audit-view: auditFacts is a fixed point (the CLI reads the console's view again)", JSON.stringify(auditFacts(auditConsoleView(f))) === JSON.stringify(f));
+	check("audit-view: the verify line names every count, including refused and unproven", verifyText(f.verify) === `verifies: head seq 7 hash ${H64.slice(0, 16)}; 8 records: passkey 2, policy 1, none 1, refused 1, unproven 1, genesis 1, gap 0, late 1; 2 anchors checked`, String(verifyText(f.verify)));
+	const bad = auditFacts({ ...raw, verify: { ok: false, seq: 4, why: `the hash does not match${ESC}` } });
+	check("audit-view: a failed verify names the seq and why, one line with no control character", /^does NOT verify at seq 4: the hash does not match/.test(String(verifyText(bad.verify))) && !/[\u0000-\u001f]/.test(String(verifyText(bad.verify))), String(verifyText(bad.verify)));
+	check("audit-view: an answer that is not an audit view (an error, a string, null) is error: true",
+		auditFacts({ error: "no plans" }).error && auditFacts("x").error && auditFacts(null).error && auditMcpView(auditFacts(null)).error === AUD_UNAV);
+	const nokey = auditFacts({ key: false, appending: false, note: "no audit key", notes: [], head: null, count: 0, torn: null, records: [] });
+	check("audit-view: a broker without its audit key gives key false, the note, no head", !nokey.error && !nokey.key && nokey.note === "no audit key" && nokey.head === null && nokey.count === 0, JSON.stringify(nokey));
+	// The digest's facts: records in the window by `at`, a floor when every returned record is inside it and there are more.
+	const dayFrom = Date.parse("2026-12-13T00:00:00.000Z"), dayTo = Date.parse("2026-12-14T00:00:00.000Z");
+	const dg = auditDigestFacts(f, dayFrom, dayTo);
+	check("audit-view: the digest counts the window's records (3 on 13 Dec) and it is exact (older records were returned)", dg.in_window === 3 && dg.at_least === false && dg.head?.hash === H64.slice(0, 16), JSON.stringify(dg));
+	const many = auditFacts({ ...raw, count: 50, records: raw.records.slice(0, 3) });
+	check("audit-view: every returned record in the window and more in the chain: the count is a floor", auditDigestFacts(many, dayFrom, dayTo).at_least === true);
+
+	// MCP agent_audit.
+	let reply: any = raw, calls = 0;
+	const m = createMcp({ log: () => {}, ask: async () => ({}), submission: async () => ({}), status: async () => ({}), approvals: async () => ({}), watch: async () => ({}), entries: async () => ({}), activity: async () => ({}),
+		audit: async () => { calls++; return reply; } } as any);
+	const callA = async (name: string, args: unknown = {}) => {
+		const req = fakeReq("POST"), res = fakeRes();
+		const done = m.handle(req, res);
+		req.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })); req.emit("end");
+		await done;
+		return JSON.parse(res.body);
+	};
+	const t1 = toolText(await callA("agent_audit"));
+	let v1: any = null; try { v1 = JSON.parse(t1); } catch { /* red */ }
+	check("mcp: agent_audit gives the head, count, the verify result and the last records with how each was approved",
+		calls === 1 && v1?.head?.seq === 7 && v1?.count === 8 && v1?.verify?.ok === true && v1?.verify?.counts?.refused === 1 && v1?.records?.length === 6
+		&& v1.records.map((r: any) => r.approved).join(",") === "passkey,refused,policy,unproven,none,unknown" && v1.records[2].rule === "policy: within the owner's quota" && v1.approve_at === BROKER_APPROVE, t1.slice(0, 400));
+	check("mcp: agent_audit gives the final line as its length only, never its text", !t1.includes("TEST-FINAL-MARKER") && v1?.records?.[0]?.final_line_chars === "NEWVM_OK lab-a TEST-FINAL-MARKER".length, t1.slice(0, 300));
+	check("mcp: agent_audit never returns an assertion blob, and cuts the summary to 120 characters", !/AUTH-BLOB|CDJ-BLOB|SIG-BLOB|authenticatorData|clientDataJSON/.test(t1) && (v1?.records ?? []).every((r: any) => String(r.summary).length <= 120 && !/[\u0000-\u001f]/.test(r.summary)), t1.slice(0, 300));
+	const listA = ((await post(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }))).json?.result?.tools ?? []) as any[];
+	const aa = listA.find((t: any) => t.name === "agent_audit");
+	check("mcp: agent_audit is listed, takes no arguments and says read only", !!aa && JSON.stringify(aa.inputSchema.properties) === "{}" && /[Rr]ead only/.test(aa.description), JSON.stringify(aa ?? null).slice(0, 200));
+	check("mcp: no tool approves, stops, or writes to the audit trail (names), and agent_approvals names the broker window",
+		!listA.some((t: any) => /approve(?!s)|_stop|^stop|deny|audit_(write|append)|anchor/.test(t.name)) && listA.filter((t: any) => /audit/.test(t.name)).map((t: any) => t.name).join() === "agent_audit"
+		&& /http:\/\/localhost:8471\/approve\//.test(String(listA.find((t: any) => t.name === "agent_approvals")?.description)), listA.map((t: any) => t.name).join());
+	const { readFileSync: rfA } = await import("node:fs");
+	const mcpSrcA = rfA(new URL("../src/mcp.ts", import.meta.url), "utf8");
+	check("mcp.ts holds no approve, Stop or audit-write path to the broker", !/approve-options|\/approve["`]|\/stop["`]|audit\/(append|write)|POST[^\n]*audit/.test(mcpSrcA));
+	reply = { error: "plans unavailable" };
+	const ra2 = JSON.parse(toolText(await callA("agent_audit")) || "{}");
+	check("mcp: agent_audit says when the broker has no audit view, in neutral words", ra2.error === AUD_UNAV && !/plans unavailable/.test(JSON.stringify(ra2)), JSON.stringify(ra2));
+	const m0 = createMcp({ log: () => {}, ask: async () => ({}), submission: async () => ({}), status: async () => ({}), approvals: async () => ({}), watch: async () => ({}), entries: async () => ({}), activity: async () => ({}) } as any);
+	const req0 = fakeReq("POST"), res0 = fakeRes(); const done0 = m0.handle(req0, res0);
+	req0.emit("data", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agent_audit", arguments: {} } })); req0.emit("end"); await done0;
+	check("mcp: agent_audit without the wiring is a clear error", /not available here/.test(res0.body), res0.body);
+	const mainSrcA = rfA(new URL("../src/main.ts", import.meta.url), "utf8");
+	check("main.ts wires agent_audit to the broker's audit route with verify", /const mcp = createMcp\(\{[\s\S]*?audit: \(\) => brokerGet\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, "audit\?verify=1"\)/.test(mainSrcA));
+	// The console's view: only ?verify=1 passes; the answer goes through consoleAudit.
+	check("viewPath audit: verify=1 passes, nothing else does", (vpA("audit", new URLSearchParams("verify=1")) as any).path === "audit?verify=1"
+		&& (vpA("audit", new URLSearchParams("verify=yes&x=1")) as any).path === "audit" && (vpA("audit", new URLSearchParams("")) as any).path === "audit");
+	const cv = consoleAudit(raw) as any;
+	check("consoleAudit: the facts plus where to approve, no blob", cv.approve_at === BROKER_APPROVE && cv.records.length === 6 && !/AUTH-BLOB/.test(JSON.stringify(cv)));
+	const uiSrcA = rfA(new URL("../src/ui.ts", import.meta.url), "utf8");
+	check("the audit view is passed through consoleAudit before it reaches the console", /m!?\[1\] === "audit"\) return consoleAudit\(body\)/.test(uiSrcA));
+	check("audit-view.ts imports nothing from broker/ (the container holds only src/ and web/)", !/from\s+["'][^"']*broker\//.test(rfA(new URL("../src/audit-view.ts", import.meta.url), "utf8")));
+}
+
+// Roadmap 3.2 (controller's addition to Task 4): approval-watch.ts wakes a parked call whose plan the owner decided on the
+// broker's page (no console relay), exactly once, with the console's signal value; idle it reads the broker once a minute.
+{
+	const { createApprovalWatch, IDLE_SCAN_MS } = await import("../src/approval-watch.ts");
+	let t = 1_000_000, list: any[] = [], reads = 0;
+	const wakes: [number, string][] = [];
+	const w = createApprovalWatch({ plans: async () => { reads++; return list; }, wake: async (task, outcome) => { wakes.push([task, outcome]); return { kind: "delivered" }; }, now: () => t });
+	const P = (id: string, status: string, o: any = {}) => ({ id, status, key: "agent-task-42", expires: new Date(t + 3600_000).toISOString(), ...o });
+	list = [P("p-watch000001", "pending"), { id: "p-console0001", status: "pending", key: "console-stop-1" }];
+	await w.tick();
+	check("approval watch: an agent plan pending is watched (a console plan is not)", w.waiting() === 1 && wakes.length === 0);
+	t += 5_000; list = [P("p-watch000001", "approved", { decision: { kind: "approved", at: new Date(t).toISOString(), via: "passkey" } })];
+	const n1 = await w.tick();
+	t += 5_000; const n2 = await w.tick();
+	t += IDLE_SCAN_MS; const n3 = await w.tick();
+	check("approval watch: a plan approved outside the console wakes its task ONCE, with outcome approved", n1 === 1 && n2 === 0 && n3 === 0 && JSON.stringify(wakes) === JSON.stringify([[42, "approved"]]), JSON.stringify(wakes));
+	// The console relay woke it already: no second wake.
+	list = [P("p-watch000002", "pending", { key: "agent-task-7" })]; t += IDLE_SCAN_MS; await w.tick();
+	w.markWoken("p-watch000002");
+	list = [P("p-watch000002", "approved", { key: "agent-task-7", decision: { at: new Date(t).toISOString() } })]; t += 5_000; await w.tick();
+	check("approval watch: a plan the console relay already woke is not woken again", wakes.length === 1, JSON.stringify(wakes));
+	// Approved between two scans (never seen pending): a recent approval still wakes once; an old one does not.
+	list = [P("p-watch000003", "approved", { key: "agent-task-8", decision: { at: new Date(t - 30_000).toISOString() } }), P("p-watch000004", "approved", { key: "agent-task-9", decision: { at: new Date(t - 3 * 3600_000).toISOString() } })];
+	t += IDLE_SCAN_MS; await w.tick(); t += IDLE_SCAN_MS; await w.tick();
+	check("approval watch: an approval never seen pending wakes once if recent; an old one is left alone", JSON.stringify(wakes.slice(1)) === JSON.stringify([[8, "approved"]]), JSON.stringify(wakes));
+	// A denial on the broker page wakes with outcome denied.
+	list = [P("p-watch000005", "pending", { key: "agent-task-10" })]; t += IDLE_SCAN_MS; await w.tick();
+	list = [P("p-watch000005", "denied", { key: "agent-task-10" })]; t += 5_000; await w.tick();
+	check("approval watch: a denial outside the console wakes once with outcome denied", JSON.stringify(wakes.at(-1)) === JSON.stringify([10, "denied"]), JSON.stringify(wakes));
+	// Idle: no agent plan waiting, the broker is read at most once a minute.
+	const r0 = reads; list = []; t += IDLE_SCAN_MS; await w.tick(); t += 5_000; await w.tick(); t += 5_000; await w.tick();
+	check("approval watch: idle, the broker is read once a minute, not every tick", reads - r0 === 1, String(reads - r0));
+	const wb = createApprovalWatch({ plans: async () => { throw new Error("down"); }, wake: async () => ({}) });
+	check("approval watch: a broker that cannot be read wakes nothing and does not throw", (await wb.tick()) === 0);
+	const { readFileSync: rfW } = await import("node:fs");
+	const mainW = rfW(new URL("../src/main.ts", import.meta.url), "utf8"), uiW = rfW(new URL("../src/ui.ts", import.meta.url), "utf8");
+	check("main.ts runs the watcher with the console's signal, and the console relay tells it what it woke",
+		/createApprovalWatch\(\{ plans: \(\) => brokerGet\(\{ url: BROKER_URL, token: BROKER_TOKEN \}, "plans"\),\s*wake: \(task, outcome\) => harness\.signal\(task, Approval, DECISION_KEY, \{ outcome \}, context\)/.test(mainW)
+		&& /setInterval\(\(\) => \{ approvalWatch\.tick\(\)/.test(mainW) && /approvalWoken: \(id\) => approvalWatch\.markWoken\(id\)/.test(mainW) && /d\.approvalWoken\?\.\(id\)/.test(uiW));
+}
+
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

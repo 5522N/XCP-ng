@@ -143,5 +143,12 @@ export const oneOf = (table, v) => typeof v === "string" && Object.hasOwn(table,
 //   openReport(id)         open an incident report's view in the Watch tab (panels.js sets it; the mock-up's &report=)
 /** URLs of signed-in media the console shows as images (an <img> asks with the session cookie). The mock-up replaces these
  *  with data: URLs, since a file:// page has no agent to ask (mock-shim.js). */
+/** Roadmap 3.2: the broker's own approval page and passkey page (served by the broker on the Mac, never by the agent; every
+ *  approval made there is recorded in the signed audit trail). The console only LINKS to them; it never sends anything there. */
+export const BROKER_APPROVE = "http://localhost:8471/approve/";
+export const BROKER_PASSKEYS = "http://localhost:8471/approve/passkeys";
+/** A plan id safe to put in the broker page's URL path: "p-" and lower-case letters or digits only (the broker's own ids
+ *  have 10 to 40; the dev mock-up's placeholders are shorter). Anything else gets no link. */
+export const PLAN_ID_RE = /^p-[a-z0-9]{1,40}$/;
 export const media = { restoreShot: (uuid) => `/api/restores/${encodeURIComponent(uuid)}/screenshot` };
 export const hooks = { showTab() {}, openInspector() {}, askAbout() {}, renderApprovals() {}, currentTab: () => "fleet", notify() {}, openReport() {} };

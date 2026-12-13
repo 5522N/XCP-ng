@@ -5,7 +5,7 @@
 // mockApi(path, opts) → Promise<{ status, body }>. Conversation messages are pushed to subscribers registered with
 // onEvent(fn), which the shim's EventSource look-alike and the dev server's SSE stream relay.
 
-import { MOCK_VMS, mockBios, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST } from "./fixtures.js";
+import { MOCK_VMS, mockBios, mockAudit, MOCK_INVENTORY, MOCK_NETWORKS, MOCK_MISC, MOCK_TRANSCRIPT, mockStats, mockActivity, mockVm, mockHardwareCritical, mockHardwareBetween, MOCK_METRIC_NAMES, MOCK_METRIC_UUIDS, MOCK_METRIC_VM_NAMES, MOCK_JOB_OUTPUT, mockAvailability, mockOutages, mockArcGaps, MOCK_REPORTS, MOCK_DIGEST } from "./fixtures.js";
 
 // One transcript per conversation: ops has the fixture exchange, triage a short report, the rest start empty. A new
 // conversation appears in /api/conversations once its first message is sent (as in the agent).
@@ -67,6 +67,10 @@ export const restoresVariant = { v: "ok" };
 /** Roadmap 2.2 (host_bios): "ok" (a running watch and the experiments), "idle" (no running experiment), "cycle" (running, in its
  *  host cycle), "error" (the broker had no BIOS view to give) or "missing" (an older agent without the view: 404). */
 export const biosVariant = { v: "ok" };
+/** Roadmap 3.2: the Audit tab: "ok", "fail" (the broker's check names a failing seq), "nokey", "error" (the broker could not give
+ *  it) or "missing" (an older agent without the view: 404). `auditLog` keeps the query strings asked for (verify=1). */
+export const auditVariant = { v: "ok" };
+export const auditLog = [];
 export const shotLog = [];
 export const availLog = [];
 
@@ -176,6 +180,11 @@ export async function mockApi(path, opts = {}) {
 				if (restoresVariant.v === "off") return json({ ...MOCK_MISC.restores, off: true, next: { vm: null, due_at: null, state: "off", plan: null, plan_status: null } });
 				return json(MOCK_MISC.restores);
 			case "firmware": return json(fwVariant.v === "none" ? { latest: null, schedule: null } : MOCK_MISC.firmware);
+			case "audit":
+				auditLog.push(url.search);
+				if (auditVariant.v === "missing") return json({ error: "no such view" }, 404);
+				if (auditVariant.v === "error") return json({ error: true, key: false, appending: false, note: null, notes: [], head: null, count: null, torn: null, verify: null, records: [] });
+				return json(mockAudit(auditVariant.v));
 			case "bios":
 				if (biosVariant.v === "missing") return json({ error: "no such view" }, 404);
 				if (biosVariant.v === "error") return json({ error: true, active: null, pending: null, readable: false, catalogue: null, running: null, experiments: [], budget_ms: null, latest_start_today: null });

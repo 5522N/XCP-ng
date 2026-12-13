@@ -658,3 +658,19 @@ td[data-col="patch"] > .mk + .num { margin-left: 6px; }
 /* the series class "dg" (metrics.js seriesClass: the grey series) shares its name with the Digest tab's .dg grid: inside a chart
    legend an item stays a plain flex item, so its swatch sits beside its words */
 .trend-legend li.dg { display: list-item; gap: 0; }
+
+/* Roadmap 3.2: the Audit tab (audit.js). The verify counts as a row of label/figure pairs; counts that need the owner's eye
+   (refused, unproven, gap above zero) and the matching rows' "approved" cell in the warning text colour; the plan card's link
+   to the broker's approval page. Tokens only: no new colours. */
+.au-counts { display: flex; flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); margin-top: var(--sp-2); }
+.au-count { display: inline-flex; gap: var(--sp-1); align-items: baseline; }
+.au-count .num { font-family: var(--font-mono); font-variant-numeric: tabular-nums lining-nums; }
+.au-count.au-flag .num, .au-how.au-flag { color: var(--warning-text); }
+.au-table td { vertical-align: top; overflow-wrap: anywhere; }
+.au-summary, .au-final { margin-top: var(--sp-1); }
+.au-meta a, .plan .broker-link a { color: var(--accent-text, var(--ink)); text-underline-offset: 3px; }
+.plan .broker-link { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: baseline; margin: var(--sp-2) 0; font-family: var(--font-mono); font-size: var(--label-size); letter-spacing: var(--label-tr); text-transform: uppercase; }
+.au-verify { margin: var(--sp-2) 0 var(--sp-4); }
+.au-verify-text { color: var(--ink-2); }
+#audit > .au-note { margin-bottom: var(--sp-3); }
+.au-table .mono, .au-meta .mono { font-family: var(--font-mono); }

@@ -11,11 +11,12 @@
 //     reply to the bytes written on stdout and stderr is tested, and a mistake in the stubs cannot reach the
 //     Keychain or the agent (AGENT_URL also points at a .invalid name that never resolves).
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, generateKeyPairSync, randomBytes, sign } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { block, formatActivity, formatApprovals, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatBios, formatReport, formatReports, formatRestores, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
+import { auditPaths, block, formatActivity, formatApprovals, formatAudit, verifyAuditFiles, formatArcGaps, formatAvailability, formatConversations, formatDigest, formatEntries, formatBios, formatReport, formatReports, formatRestores, formatShow, formatWatch, oneLine, openLocationScript } from "../cli.ts";
 // Incident reports Task 6: the console views feed `cli.ts reports [ID]` (the same /api/view routes).
 import { fixtureState, GUEST_MARKERS, REPORT_A, REPORT_B } from "./reports-view-fixture.ts";
 import { REPORT_ID_RE, reportDetailView, reportsListView } from "../src/reports-view.ts";
@@ -112,6 +113,7 @@ const apprQ = formatApprovals({
 });
 check("approvals (quiet hours): the pending card says when it would start, the held plan says held until 09:00 (quiet hours)",
 	/starts at 09:00 if approved now/.test(apprQ.find((l) => l.includes("p-abcdefghik")) ?? "") && /held until 09:00 \(quiet hours\)/.test(apprQ.find((l) => l.includes("p-klmnopqrsu")) ?? ""), JSON.stringify(apprQ));
+check("approvals (roadmap 3.2): the header says where to approve: the broker window, with the plan id", /^waiting for the owner \(approve each in the broker window: http:\/\/localhost:8471\/approve\/<plan id>\):$/.test(appr[0]), appr[0]);
 check("approvals: no control character, one line per plan plus two headers", controlsIn(appr.join("\n")) === 0 && appr.join("\n").split("\n").length === 4, JSON.stringify(appr));
 
 // Phase 10 stage 4: `activity` prints guest output only with --output, and every line is escaped.
@@ -487,6 +489,126 @@ try {
 		const rl = run(["decision", "list"], { status: 200, body: JSON.stringify({ mode: "on", items: [{ id: "d-abc123", due: "2026-12-15", text: "Pick" }] }) });
 		check("e2e decision list: GET /api/decisions", rl.code === 0 && rl.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/decisions") && rl.stdout.includes("d-abc123  2026-12-15  open  Pick"), JSON.stringify(rl));
 	}
+	// ---- Roadmap 3.2 (Task 4): `audit` (the console's view, printed) and `audit verify` (the whole chain from the files, with the
+// broker's verifyChain). Scratch everything: an in-memory Ed25519 audit key, a software P-256 passkey in a scratch store, a
+// scratch LOG.md; never the live chain, key.pub, passkeys.json or LOG.md.
+{
+	const audit = await import("../../broker/audit.ts");
+	const { planDigest } = await import("../../broker/canonical.ts");
+	const { createWebAuthn, RP_ID } = await import("../../broker/webauthn.ts");
+	const H = (x: Buffer | string) => createHash("sha256").update(x).digest();
+	const ORIGIN = "http://localhost:8471";
+	const home = mkdtempSync(join(tmpdir(), "cli-test-audit-"));
+	try {
+		const state = join(home, ".local/share/vmh000-xcpng"), adir = join(state, "audit");
+		mkdirSync(adir, { recursive: true });
+		const planDir = join(home, "plans"); mkdirSync(planDir);
+		// The software passkey (as broker/audit-selftest.ts does it): register, then one assertion for one purpose.
+		const wa = createWebAuthn(join(state, "passkeys.json"));
+		const kp = generateKeyPairSync("ec", { namedCurve: "P-256" });
+		const spki = kp.publicKey.export({ type: "spki", format: "der" }) as Buffer, credId = randomBytes(16);
+		const ad = (flags: number, withCred: boolean) => Buffer.concat([H(RP_ID), Buffer.from([flags]), Buffer.alloc(4),
+			...(withCred ? [Buffer.alloc(16), Buffer.from([0, credId.length]), credId, Buffer.from([0xa0])] : [])]);
+		const ro = wa.registrationOptions(ORIGIN);
+		wa.register({ id: credId.toString("base64url"), publicKey: spki.toString("base64url"), publicKeyAlgorithm: -7, label: "cli-test",
+			clientDataJSON: Buffer.from(JSON.stringify({ type: "webauthn.create", challenge: ro.publicKey.challenge, origin: ORIGIN })).toString("base64url"),
+			authenticatorData: ad(0x45, true).toString("base64url") }, ORIGIN);
+		const approve = (purpose: string) => {
+			const ch = wa.assertionOptions(purpose, ORIGIN).publicKey.challenge;
+			const a = ad(0x05, false), c = Buffer.from(JSON.stringify({ type: "webauthn.get", challenge: ch, origin: ORIGIN }));
+			return wa.verifyAssertion({ id: credId.toString("base64url"), clientDataJSON: c.toString("base64url"), authenticatorData: a.toString("base64url"),
+				signature: sign("sha256", Buffer.concat([a, H(c)]), kp.privateKey).toString("base64url") }, purpose, ORIGIN);
+		};
+		// The chain: genesis, one owner-approved plan (passkey), one policy plan (a sandbox inside the quota).
+		const key = generateKeyPairSync("ed25519").privateKey;
+		writeFileSync(join(adir, "key.pub"), audit.publicPem(key));
+		const p1: any = { id: "p-cliaudit0001", verb: "vm_start", resolved: { vm: "lab-a" }, summary: "Start lab-a", status: "done", job: { exit: 0, finished: "2026-12-13T10:00:00.000Z" }, result: { last_line: "NEWVM_OK lab-a" } };
+		const dig = planDigest(p1);
+		const v = approve(`approve:${p1.id}:${dig}`);
+		p1.decision = { kind: "approved", at: "2026-12-13T09:59:00.000Z", by: "cli-test (aaaa:bbbb:cccc:dddd)", via: "passkey",
+			assertion: { credential: v.credential.id, purpose: v.purpose, nonce: v.nonce, origin: ORIGIN, ...v.raw } };
+		p1.approved_digest = dig;
+		const p2: any = { id: "p-cliaudit0002", verb: "sandbox_create", resolved: { name: "sbx-a" }, summary: "Create sbx-a", status: "done",
+			decision: { kind: "approved", by: "policy: within the quota", via: "policy", policy_rule: "sandbox-quota" }, job: { exit: 0 } };
+		const t0 = new Date("2026-12-13T10:01:00.000Z");
+		const recs: any[] = [];
+		const add = (u: any) => { recs.push(audit.sealRecord({ ...u, seq: recs.length, prev: recs.length ? recs[recs.length - 1].hash : audit.ZERO_HASH }, key)); };
+		add(audit.genesisRecord(planDir, t0));
+		add(audit.buildRecord(p1, "", 0, t0));
+		add(audit.buildRecord(p2, "", 0, t0));
+		const chainFile = join(adir, "chain.jsonl"), logmd = join(home, "LOG.md");
+		const writeChain = (rs: any[], tail = "") => writeFileSync(chainFile, rs.map((r) => `${JSON.stringify(r)}\n`).join("") + tail, { mode: 0o600 });
+		writeChain(recs);
+		const anchorLine = (seq: number, hash: string) => `## 2026-12-13\n\n**10:02 ${audit.anchorText({ seq, hash })}\n`;
+		writeFileSync(logmd, anchorLine(2, recs[2].hash));
+		const paths = { chain: chainFile, pub: join(adir, "key.pub"), passkeys: join(state, "passkeys.json"), logmd };
+		const ok = await verifyAuditFiles(paths);
+		check("audit verify: a good chain (genesis, a passkey approval, a policy approval) with its anchor is OK, exit 0, head and every count named",
+			ok.code === 0 && ok.lines[0] === `audit chain OK: head seq 2 hash ${recs[2].hash.slice(0, 16)}; 3 records: passkey 1, policy 1, none 0, refused 0, unproven 0, genesis 1, gap 0, late 0; 1 LOG.md anchor checked`, JSON.stringify(ok));
+		// An edited record (the summary changed after sealing): the hash no longer matches.
+		const edited = recs.map((r) => ({ ...r })); edited[1].summary = "Start lab-b";
+		writeChain(edited);
+		const e1 = await verifyAuditFiles(paths);
+		check("audit verify: an edited record fails at its seq, exit 1", e1.code === 1 && /^audit chain does NOT verify at seq 1: hash does not match/.test(e1.lines[0]), JSON.stringify(e1));
+		// A removed record: the chain re-sealed with the broker key (what a key holder could do) is caught by the anchor.
+		const resealed: any[] = [];
+		for (const r of [recs[0], recs[1]]) { const { hash: _h, sig: _s, ...u } = r; resealed.push(audit.sealRecord({ ...u, seq: resealed.length, prev: resealed.length ? resealed[resealed.length - 1].hash : audit.ZERO_HASH }, key)); }
+		writeChain(resealed);
+		const e2 = await verifyAuditFiles(paths);
+		check("audit verify: records removed from the end are caught by the LOG.md anchor", e2.code === 1 && /at seq 2: the anchor of 2026-12-13T10:02 names seq 2/.test(e2.lines[0]), JSON.stringify(e2));
+		// A last line cut short: the records before it would pass, so it fails first.
+		writeChain(recs, JSON.stringify(recs[0]).slice(0, 30));
+		const e3 = await verifyAuditFiles(paths);
+		check("audit verify: a torn last line is NOT verified (the records before it are not enough)", e3.code === 1 && /damaged after seq 2: line 4 is cut short/.test(e3.lines[0]), JSON.stringify(e3));
+		writeChain(recs);
+		const e4 = await verifyAuditFiles({ ...paths, logmd: join(home, "no-such-LOG.md") });
+		check("audit verify: an unreadable LOG.md is NOT verified (an anchor-less pass would look complete)", e4.code === 1 && /LOG\.md cannot be read/.test(e4.lines[0]), JSON.stringify(e4));
+		const e5 = await verifyAuditFiles({ ...paths, chain: join(adir, "none.jsonl") });
+		check("audit verify: no chain file is NOT verified", e5.code === 1 && /there is no chain file/.test(e5.lines[0]), JSON.stringify(e5));
+		writeFileSync(join(adir, "empty.jsonl"), "");
+		const e6 = await verifyAuditFiles({ ...paths, chain: join(adir, "empty.jsonl") });
+		check("audit verify: an empty chain is NOT verified (nothing is proven)", e6.code === 1 && /empty/.test(e6.lines[0]), JSON.stringify(e6));
+		writeFileSync(join(home, "bad-passkeys.json"), "{not json");
+		const e7 = await verifyAuditFiles({ ...paths, passkeys: join(home, "bad-passkeys.json") });
+		check("audit verify: a damaged passkey store is named as the cause", e7.code === 1 && /passkey store is unreadable or damaged/.test(e7.lines[0]), JSON.stringify(e7));
+		const e8 = await verifyAuditFiles({ ...paths, passkeys: join(home, "no-passkeys.json") });
+		check("audit verify: with no passkey store, the owner's passkey approval cannot be verified (fails at its seq)", e8.code === 1 && /at seq 1: the approving passkey is not registered/.test(e8.lines[0]), JSON.stringify(e8));
+		const e9 = await verifyAuditFiles({ ...paths, pub: join(adir, "none.pub") });
+		check("audit verify: no key.pub is NOT verified", e9.code === 1 && /public key cannot be read/.test(e9.lines[0]), JSON.stringify(e9));
+		// Another broker key's key.pub: every signature fails.
+		writeFileSync(join(adir, "other.pub"), audit.publicPem(generateKeyPairSync("ed25519").privateKey));
+		const e10 = await verifyAuditFiles({ ...paths, pub: join(adir, "other.pub") });
+		check("audit verify: a chain signed by another key fails at seq 0", e10.code === 1 && /at seq 0: the broker's signature does not verify/.test(e10.lines[0]), JSON.stringify(e10));
+		check("auditPaths: the broker's state folder under HOME, PASSKEY_FILE and AUDIT_LOG_MD honoured, LOG.md in the host project by default",
+			auditPaths({}).chain.endsWith(".local/share/vmh000-xcpng/audit/chain.jsonl") && auditPaths({ PASSKEY_FILE: "/x/p.json" }).passkeys === "/x/p.json"
+			&& auditPaths({ AUDIT_LOG_MD: "/x/L.md" }).logmd === "/x/L.md" && /projects\/xcpng-migration\/LOG\.md$/.test(auditPaths({}).logmd.replace(/\/agent\/\.\.\/\.\.\//, "/")), JSON.stringify(auditPaths({})));
+		// End to end: the real program, HOME pointing at the scratch home; the stubs show it read no Keychain item and asked no server.
+		const ev = run(["audit", "verify"], "none", { HOME: home, AUDIT_LOG_MD: logmd });
+		check("e2e audit verify: OK on stdout, exit 0, no Keychain read and no request", ev.code === 0 && /^audit chain OK: head seq 2 /.test(ev.stdout) && !ev.stderr.includes("STUB"), JSON.stringify(ev));
+		writeChain(edited);
+		const ef = run(["audit", "verify"], "none", { HOME: home, AUDIT_LOG_MD: logmd });
+		check("e2e audit verify: a broken chain prints the failing seq on stderr, exit 1", ef.code === 1 && /^audit chain does NOT verify at seq 1/.test(ef.stderr) && ef.stdout === "", JSON.stringify(ef));
+		const eu = run(["audit", "nope"]);
+		check("e2e audit: an unknown argument prints the usage, exit 2, no request", eu.code === 2 && /usage: cli.ts audit \[verify\]/.test(eu.stderr) && !eu.stderr.includes("STUB fetch"), JSON.stringify(eu));
+	} finally { rmSync(home, { recursive: true, force: true }); }
+
+	// `audit` (no verify): the console's view of /v1/audit, printed.
+	const view = { key: true, appending: true, notes: [], head: { seq: 7, hash: "0123456789abcdef" }, count: 8, torn: null,
+		verify: { ok: false, seq: 4, why: `hash does not match${ESCS}` },
+		records: [{ seq: 7, at: "2026-12-13T10:05:00.000Z", plan: "p-aaaaaaaaaa01", verb: "vm_exec", via: "passkey", refused: true, outcome: "denied", exit: null, late: false, passkey: "AbCd", digest: "fedcba98",
+			summary: `Run${ESCS}\n${FORGED}`, final_line: `done${ESCS}` }],
+		approve_at: "http://localhost:8471/approve/" };
+	const fa = formatAudit(view);
+	check("audit: head, count, appending, the broker's check, one line per record with how it was approved, where to approve; no control character",
+		/^audit trail: head seq 7 hash 0123456789abcdef; 8 records; appending$/.test(fa[0]) && fa.some((l) => /^the broker's check: does NOT verify at seq 4: hash does not match/.test(l))
+		&& fa.some((l) => /seq 7 .* p-aaaaaaaaaa01 vm_exec {2}denied {2}approved: refused at run time after passkey AbCd {2}digest fedcba98/.test(l)) && /http:\/\/localhost:8471\/approve\/<plan id>/.test(fa[fa.length - 1])
+		&& controlsIn(fa.join("\n")) === 0 && !fa.join("\n").split("\n").some((l) => l.startsWith("2026-01-01")), JSON.stringify(fa));
+	check("audit: the broker's error is one line", JSON.stringify(formatAudit({ error: "down" })) === JSON.stringify(["audit: the broker could not give the audit trail now"]));
+	const fk = formatAudit({ key: false, appending: false, note: "no audit key", notes: [], head: null, count: 0, torn: null, records: [] });
+	check("audit: no key says so with the broker's note", /^audit trail: no records yet; 0 records; NO audit key \(no audit key\)$/.test(fk[0]), JSON.stringify(fk));
+	const ea = run(["audit"], { status: 200, body: JSON.stringify(view) });
+	check("e2e audit: GET /api/view/audit (no verify asked), printed", ea.code === 0 && ea.stderr.includes("STUB fetch GET http://agent.invalid:8470/api/view/audit") && !ea.stderr.includes("verify=1") && /^audit trail: head seq 7/.test(ea.stdout), JSON.stringify(ea));
+}
 } finally { rmSync(tmp, { recursive: true, force: true }); }
 
 console.log(fails ? `\n${fails} check(s) FAILED` : "\nall checks passed");

@@ -244,5 +244,27 @@ let threw = false, nb: ReturnType<typeof buildDigest> | null = null;
 try { nb = buildDigest("daily", FROM, TO, quiet(), NaN); buildDigest("daily", NaN, NaN, quiet()); } catch { threw = true; }
 check("a non-finite built or window does not throw; built is then empty ('unknown')", !threw && nb?.built === "");
 
+// ---- Roadmap 3.2 (Task 4): the audit section (the daily anchor in the digest: head seq and 16 hex, the period's records,
+// the broker's check). Absent source: no section (older wiring); never one of the model's facts.
+{
+	const AH = "0123456789abcdef";
+	const base = { head: { seq: 41, hash: AH }, in_window: 3, at_least: false, key: true, note: null,
+		verify: { ok: true, head: { seq: 41, hash: AH }, counts: { records: 42, passkey: 10, policy: 20, none: 5, refused: 0, unproven: 2, late: 0, genesis: 1, gap: 0 }, anchors: 6 } };
+	const withA = (a: unknown) => buildDigest("daily", FROM, TO, { ...quiet(), audit: a } as DigestSources);
+	const ok = withA(base);
+	const al = (d: ReturnType<typeof buildDigest>) => ((d.sections as any).audit?.lines ?? []) as string[];
+	check("audit: the section names the period's records, the head seq and 16 hex, and that the chain verifies (unproven named)",
+		al(ok)[0] === `Audit trail: 3 records in the period; head seq 41 hash ${AH}.` && al(ok)[1] === "The audit chain verifies (6 anchors checked); 2 unproven.", JSON.stringify(al(ok)));
+	check("audit: no audit source, no section (an older wiring)", !("audit" in buildDigest("daily", FROM, TO, quiet()).sections));
+	check("audit: a floor says 'at least'", al(withA({ ...base, in_window: 20, at_least: true }))[0].startsWith("Audit trail: at least 20 records in the period"), JSON.stringify(al(withA({ ...base, in_window: 20, at_least: true }))));
+	check("audit: one record is singular", al(withA({ ...base, in_window: 1 }))[0].startsWith("Audit trail: 1 record in the period"));
+	const bad = withA({ ...base, verify: { ok: false, seq: 7, why: "hash does not match\u001b[2J\nforged" } });
+	check("audit: a chain that does not verify says so with the seq and why, one line, no control character",
+		/^The audit chain does NOT verify at seq 7: hash does not match/.test(al(bad)[1] ?? "") && !/[\u0000-\u001f]/.test(al(bad).join("")), JSON.stringify(al(bad)));
+	check("audit: no audit key says nothing is recorded", /^Audit trail: the broker holds no audit key, so nothing is recorded \(no audit key\)\.$/.test(al(withA({ ...base, key: false, note: "no audit key", head: null, verify: null }))[0] ?? ""));
+	check("audit: an unreadable source is one line naming it", /^Could not read audit trail: the broker answered HTTP 404\.$/.test(al(withA({ unreadable: "the broker answered HTTP 404" }))[0] ?? ""));
+	check("audit: the section is not in the model's facts (summary prompt holds no head hash)", !summaryPrompt(ok).includes(AH) && !/Audit trail/.test(summaryPrompt(ok)));
+}
+
 console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");
 process.exit(fails ? 1 : 0);

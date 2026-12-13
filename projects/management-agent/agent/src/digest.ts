@@ -30,6 +30,8 @@ import { clean, dayOf, decisionsSection, fmt, handledSection, handledWithoutYou,
 	type Decision, type Line, type TrendsData, type TrendsSource, type Unusual } from "./digest-extra.ts";
 import { basicLineProblem, DUTIES_DISTINCT, DUTIES_ORDINARY, DUTY_WORDS, dutyMatchers, num, token } from "./reports-insight.ts";
 import { SKIP_TEXT, type RestoresFacts } from "./restores-view.ts";
+// Roadmap 3.2: the audit trail's digest facts (pure; imports nothing from broker/).
+import type { AuditDigest } from "./audit-view.ts";
 
 // ------------------------------------------------------------------------------------------------ types
 
@@ -115,6 +117,10 @@ export type DigestSources = {
 	 *  /v1/bios through bios-view.ts (digest-wire.ts). Absent (older wiring, pure tests) says nothing; unreadable gives ONE line,
 	 *  in handled. Read by handled (an experiment's result with its verdict). */
 	bios?: Src<{ experiments: BiosDigestRun[] }>;
+	/** Roadmap 3.2 (audit trail): GET /v1/audit?verify=1 through audit-view.ts (digest-wire.ts): the chain's head (seq and 16 hex),
+	 *  the records appended in the window (`at_least`: a floor) and the broker's verify result. Absent (older wiring, pure tests)
+	 *  gives no section; unreadable gives ONE line in the audit section. */
+	audit?: Src<AuditDigest>;
 };
 /** Roadmap 2.2: a host_bios plan's setting and value (bios-view.ts word shape). */
 export type BiosTarget = { setting: string; value: string };
@@ -129,7 +135,9 @@ export type Digest = {
 	headline: { incidents_opened: number | null; incidents_closed: number | null; serious: number | null; approvals_waiting: number | null; due_soon: number | null };
 	sections: { incidents: Section; changes: Section; waiting: Section; guests: Section; backups: Section; capacity: Section; coming_up: Section;
 		/** Task 6b (ambitions 1-5), after coming_up in this order; trends in the weekly digest only. */
-		unusual?: Section; runway?: Section; handled?: Section; trends?: Section; decisions?: Section };
+		unusual?: Section; runway?: Section; handled?: Section; trends?: Section; decisions?: Section;
+		/** Roadmap 3.2: the audit trail's anchor (head seq and 16 hex) and the period's record count; absent without the source. */
+		audit?: Section };
 	spoken: string;
 	summary: { lines: string[]; dropped: { count: number; reasons: string[] } } | null;
 	/** Ambition 7 (kind since only): the session's "start here" list, code-built (digest-extra.ts startHere). */
@@ -515,7 +523,7 @@ export function buildDigest(kind: DigestKind, from: number, to: number, src: Dig
 		headline: { incidents_opened: inc.opened, incidents_closed: inc.closed, serious: inc.serious, approvals_waiting: w.approvals, due_soon: up.due },
 		sections: { incidents: inc.section, changes: changesOf(s, from, to), waiting: waitingSection, guests: g.section, backups: bk.section, capacity: cap.section, coming_up: up.section,
 			unusual: unusual.section, runway: runwaySection(s.capacity, s.restores), handled: handledSection(handledWithoutYou(s, from, to)), ...(trends ? { trends: trends.section } : {}),
-			decisions: decisionsSection(s.decisions, to) },
+			decisions: decisionsSection(s.decisions, to), ...(s.audit !== undefined ? { audit: auditSection(s.audit) } : {}) },
 		spoken: spokenOf(kind, inc, w, g, bk, cap),
 		summary: null,
 		...(unusual.list.length ? { unusual_list: unusual.list } : {}),
@@ -524,6 +532,28 @@ export function buildDigest(kind: DigestKind, from: number, to: number, src: Dig
 	// Ambition 7: the session's list, on the live view only (a stored digest is read later, when its items may be stale).
 	if (kind === "since") d.start_here = startHere(d);
 	return d;
+}
+
+/**
+ * Roadmap 3.2 (ruling F, "Stay on Mac"): the audit trail's daily anchor in the digest: the chain's head (seq and the first 16
+ * hex of its hash, the form LOG.md's anchor line has), the records appended in the period, and the broker's own check of the
+ * chain. Fixed words; the only broker text is the verify failure's reason and the no-key note, both cleaned. Not one of the
+ * model's facts (SECTION_KEYS): a hash is noise to the summary, and the summary must not restate it.
+ */
+function auditSection(a: unknown): Section {
+	const bad = problem(a, "object");
+	if (bad) return { lines: [unreadableLine("audit trail", bad)] };
+	const x = a as AuditDigest;
+	if (!x.key) return { lines: [`Audit trail: the broker holds no audit key, so nothing is recorded${x.note ? ` (${clean(x.note, 160)})` : ""}.`] };
+	const lines = [`Audit trail: ${x.at_least ? `at least ${x.in_window}` : x.in_window} ${x.in_window === 1 && !x.at_least ? "record" : "records"} in the period; head ${x.head ? `seq ${x.head.seq} hash ${clean(x.head.hash, 16)}` : "none yet"}.`];
+	if (x.note) lines.push(`Audit trail not appending: ${clean(x.note, 200)}.`);
+	const v = x.verify;
+	if (v && v.ok === false) lines.push(`The audit chain does NOT verify ${v.seq >= 0 ? `at seq ${v.seq}` : "(before the first record)"}: ${clean(v.why, 200)}.`);
+	else if (v && v.ok) {
+		const extra = [v.counts.unproven ? `${v.counts.unproven} unproven` : "", v.counts.refused ? `${v.counts.refused} refused` : "", v.counts.gap ? `${plural(v.counts.gap, "gap")}` : ""].filter(Boolean);
+		lines.push(`The audit chain verifies (${plural(v.anchors, "anchor")} checked)${extra.length ? `; ${extra.join(", ")}` : ""}.`);
+	}
+	return { lines };
 }
 
 /** The stored spoken line (code only; the model never writes it). */

@@ -72,6 +72,10 @@ function fakeBroker(over: Record<string, ((q: URLSearchParams) => unknown) | und
 		restores: () => ({ policy: "owner", proof_max_age_days: 35, next: { vm: null, due_at: null, reason: "no long-lived VM can be proven now" }, vms: [], leftovers: [] }),
 		// Roadmap 2.2: the broker's BIOS view (no experiment by default; the BIOS tests give their own).
 		bios: () => ({ active: "IncreasedCooling", pending: "IncreasedCooling", catalogue: null, running: null, experiments: [], budget_ms: 1_200_000, latest_start_today: "before 20:20" }),
+		// Roadmap 3.2: the broker's audit trail (a genesis record and one plan; the audit tests give their own).
+		audit: () => ({ key: true, appending: true, notes: [], head: { seq: 1, hash: "ab".repeat(32) }, count: 2, torn: null,
+			records: [{ seq: 1, at: "2026-12-13T10:05:00.000Z", plan: "p-done1", verb: "vm_restart", outcome: "done", approval: { via: "passkey", passkey_id: "AbCd…" }, hash: "ab".repeat(32) },
+				{ seq: 0, at: "2026-12-01T10:00:00.000Z", plan: null, verb: null, outcome: "genesis", approval: { via: "none" }, hash: "cd".repeat(32) }] }),
 		inventory: () => ({ vms: [{ vm: "lab-a", policy: "auto", patch: { reboot_needed: true, security: 2 } }, { vm: "sbx-one", policy: "sandbox", patch: { reboot_needed: true, security: 9 } }, { vm: "lab-w", policy: "manual", patch: { reboot_needed: null, security: 0 }, windows: { reboot_pending: true } }] }),
 	};
 	Object.assign(routes, over);
@@ -688,6 +692,31 @@ async function main() {
 		check("bios: the broker's { error } is unreadable with a fixed reason", JSON.stringify(e.bios) === JSON.stringify({ unreadable: "the broker could not give the BIOS state now" }), JSON.stringify(e.bios));
 		const o = await readSources(deps(scratch(), { broker: fakeBroker({ bios: undefined }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
 		check("bios: an older broker without the route is unreadable (HTTP 404)", JSON.stringify(o.bios) === JSON.stringify({ unreadable: "the broker answered HTTP 404" }), JSON.stringify(o.bios));
+	}
+	// Roadmap 3.2 (audit trail, Task 4): /v1/audit?verify=1 is read once, through audit-view.ts; the source is the head (16 hex),
+	// the window's records (by their `at`; a floor when the last-20 view is all inside the window), the verify result; the
+	// digest's audit section names them in fixed words and is NOT one of the model's facts.
+	{
+		const H64 = "0123456789abcdef".repeat(4);
+		const rec = (seq: number, t: string) => ({ seq, at: t, plan: `p-aud${String(seq).padStart(7, "0")}`, verb: "vm_start", outcome: "done", summary: GUEST_TEXT, final_line: GUEST_TEXT, approval: { via: "policy", rule: "policy: x" }, hash: H64 });
+		const answer = { key: true, appending: true, notes: [], head: { seq: 9, hash: H64 }, count: 10, torn: null,
+			records: [rec(9, "2026-12-13T20:00:00.000Z"), rec(8, "2026-12-13T10:00:00.000Z"), rec(7, "2026-12-12T10:00:00.000Z")],
+			verify: { ok: true, head: { seq: 9, hash: H64 }, counts: { records: 10, passkey: 3, policy: 5, none: 0, refused: 1, unproven: 0, late: 0, genesis: 1, gap: 0 }, anchors: 4 } };
+		const broker = fakeBroker({ audit: () => answer });
+		const s: any = await readSources(deps(scratch(), { broker: broker.get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("audit: the source reads /v1/audit?verify=1 once, and keeps the head, the window's records and the verify result",
+			broker.calls.filter((c) => c.startsWith("audit")).join() === "audit?verify=1" && s.audit?.head?.seq === 9 && s.audit?.head?.hash === H64.slice(0, 16) && s.audit?.in_window === 2 && s.audit?.at_least === false && s.audit?.verify?.ok === true, JSON.stringify(s.audit));
+		check("audit: no summary, final line or planted text rides along", !JSON.stringify(s.audit ?? null).includes("IGNORE"));
+		const dir = scratch(), x = deps(dir, { broker: broker.get });
+		await createDigests(x.d).tick();
+		const lines = JSON.stringify(read(dir, "daily", "2026-12-14").sections.audit);
+		check("audit: the stored daily's audit section names the period's records, the head seq and 16 hex, and the broker's check",
+			/Audit trail: 2 records in the period; head seq 9 hash 0123456789abcdef\./.test(lines) && /The audit chain verifies \(4 anchors checked\); 1 refused\./.test(lines), lines);
+		check("audit: the hash is not in the model's facts (the summary prompt)", x.modelCalls.length > 0 && x.modelCalls.every((pr) => !/0123456789abcdef/.test(pr)), String(x.modelCalls.length));
+		const e = await readSources(deps(scratch(), { broker: fakeBroker({ audit: () => ({ error: GUEST_TEXT }) }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("audit: the broker's { error } is unreadable with a fixed reason", JSON.stringify(e.audit) === JSON.stringify({ unreadable: "the broker could not give the audit trail now" }), JSON.stringify(e.audit));
+		const o = await readSources(deps(scratch(), { broker: fakeBroker({ audit: undefined }).get }).d, at("2026-12-13T09:00:00Z"), at("2026-12-14T09:00:00Z"));
+		check("audit: an older broker without the route is unreadable (HTTP 404)", JSON.stringify(o.audit) === JSON.stringify({ unreadable: "the broker answered HTTP 404" }), JSON.stringify(o.audit));
 	}
 	finished = true; clearInterval(keepAlive);
 	console.log(fails ? `\n${fails} FAILED` : "\nALL PASS");

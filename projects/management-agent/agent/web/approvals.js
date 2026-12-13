@@ -7,8 +7,12 @@
 // W0.3 (2026-12-10): the broker binds the challenge to the plan's CONTENT (a SHA-256 digest of its id, verb, resolved
 // arguments and summary). The card shows the first 8 hex of the digest it was drawn with, and approve stops before Touch
 // ID when approve-options answers a different digest: the owner never signs content the card does not show.
+//
+// Roadmap 3.2 (stage 1 of the change-over, ruling C): the card also links to the broker's own approval page,
+// "Approve in the broker window (recommended)" (http://localhost:8471/approve/<plan id>, a new tab with no opener and no
+// referrer), with the same first 8 hex of the digest to compare there. The console's own approve button stays until stage 2.
 
-import { $, $$, h, api, fmtDate } from "./core.js";
+import { $, $$, h, api, fmtDate, BROKER_APPROVE, PLAN_ID_RE } from "./core.js";
 
 export const approvals = { pending: [], busy: new Set() };
 const b64uToBuf = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0)).buffer;
@@ -99,10 +103,17 @@ function planCard(p) {
 		...(typeof p.starts === "string" ? [["starts", p.starts]] : []),
 		// W0.3: the first 8 hex of the content digest the owner's Touch ID will be bound to (textContent, like every row).
 		["digest", /^[0-9a-f]{64}$/.test(String(p.digest ?? "")) ? p.digest.slice(0, 8) : "unknown (cannot be approved)"]];
+	// Roadmap 3.2: the link to the broker window, only for a plan id of the broker's shape (it becomes part of a URL) and with
+	// the digest's first 8 hex to compare on that page; without a usable digest the card says so instead of a figure.
+	const d8 = /^[0-9a-f]{64}$/.test(String(p.digest ?? "")) ? p.digest.slice(0, 8) : null;
+	const brokerLink = PLAN_ID_RE.test(String(p.id)) ? h("div", { class: "broker-link" },
+		h("a", { class: "broker-approve", href: `${BROKER_APPROVE}${p.id}`, target: "_blank", rel: "noopener noreferrer", text: "Approve in the broker window (recommended) →" }),
+		h("span", { class: "muted", text: d8 ? `check it shows ${d8}` : "no digest to compare" })) : null;
 	const card = h("article", { class: "plan", "data-plan": p.id },
 		h("span", { class: "label", text: "| approval needed" }),
 		h("div", { class: "summary", text: p.summary }),
 		h("dl", {}, rows.map(([k, v]) => h("div", { class: "meta-row" }, h("dt", { text: k }), h("dd", { text: v })))),
+		brokerLink,
 		h("div", { class: "row" },
 			h("button", { class: "btn primary", onclick: () => decide(p, "approve", card) }, "approve with touch id"),
 			h("button", { class: "btn", onclick: () => decide(p, "deny", card) }, "deny"),

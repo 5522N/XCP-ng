@@ -18,10 +18,16 @@
 //        node cli.ts bios                  BIOS cooling (roadmap 2.2, host_bios): the active and pending value, the catalogue and its
 //                                          back-out rule, a running experiment, today's latest start, the last experiments with
 //                                          the broker's verdict (facts only, no notes)
+//        node cli.ts audit                 the broker's signed audit trail (roadmap 3.2): head, record count, whether it appends,
+//                                          the last records (plan, verb, outcome, how approved: passkey, policy, none, unproven, refused)
+//        node cli.ts audit verify          verify the WHOLE chain here on the Mac, from the files (not through the broker): every
+//                                          hash, prev and broker signature, every owner passkey approval against the passkey store,
+//                                          and every anchor in LOG.md; prints OK with the head and counts, or the first failing seq
+//                                          and why; exit 0 only when it verifies (reads no Keychain item and asks no server)
 //        node cli.ts stop PLAN_ID          the owner's Stop of a running host_maintenance cycle or host_bios experiment (no Touch
 //                                          ID: it only stops; a BIOS experiment in its watch backs out, in its back-out refuses)
-//        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in
-//                                          the web console; nothing on the command line can approve)
+//        node cli.ts deny PLAN_ID [reason] deny a waiting plan (approving needs the owner's Touch ID in the
+//                                          broker window, http://localhost:8471/approve/<plan id>; nothing on the command line can approve)
 //        node cli.ts reports [ID]          incident reports (roadmap 2.3): the list, or one report (facts, then the cause
 //                                          labelled "cause (probably)"); guest-derived text is printed as its length only
 //        node cli.ts digest [--daily|--weekly] [--since ISO]   the digest (roadmap 2.4 + 2.8): without a flag the live view since
@@ -54,8 +60,12 @@ import { DECISION_ID_RE, DECISION_TEXT_MAX, isoDateOk } from "./src/digest-extra
 import { localTime, restoresFacts, UNAVAILABLE } from "./src/restores-view.ts";
 // Roadmap 2.2: the field-by-field reading of /v1/bios shared with the agent (pure module; no side effects).
 import { biosFacts, outcomeWords, PHASE_WORDS, UNAVAILABLE as BIOS_UNAVAILABLE } from "./src/bios-view.ts";
+// Roadmap 3.2: the audit trail's view shared with the agent (pure module; imports nothing from broker/).
+import { auditFacts, BROKER_APPROVE, howText, UNAVAILABLE as AUDIT_UNAVAILABLE, verifyText } from "./src/audit-view.ts";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // localhost, not 127.0.0.1: passkeys (WebAuthn) need a domain RP ID, and the session cookie is per host.
 const URL_BASE = process.env.AGENT_URL ?? "http://localhost:8470";
@@ -123,7 +133,8 @@ export function formatApprovals(j: any): string[] {
 	// Quiet hours: the broker's `starts` (pending host card) and `held` (approved, held until 09:00) texts, when present.
 	const line = (p: any) => oneLine(`${p.id}  ${String(p.status).padEnd(11)} ${p.summary}${p.status === "pending" ? `  (expires ${p.expires})` : ""}`
 		+ `${typeof p.starts === "string" ? `  (starts ${p.starts})` : ""}${typeof p.held === "string" ? `  (${p.held})` : ""}`);
-	const lines = j.pending.length ? ["waiting for the owner:", ...j.pending.map(line)] : ["nothing waiting for the owner"];
+	// Roadmap 3.2: where the owner approves (the broker window; the console's button still works until the change-over ends).
+	const lines = j.pending.length ? [`waiting for the owner (approve each in the broker window: ${BROKER_APPROVE}<plan id>):`, ...j.pending.map(line)] : ["nothing waiting for the owner"];
 	// Running host plans (host_maintenance, host_guests_up, host_firmware, host_bios) are kept out of `recent` by the agent, so list them
 	// here with their verb: `cli.ts stop PLAN` needs the id, and a power-off cycle can run for days.
 	const running: any[] = Array.isArray(j.running) ? j.running : [];
@@ -452,6 +463,78 @@ export async function pollSubmission(first: any, total: number, id: string | und
 	}
 	return j;
 }
+/**
+ * `audit` (roadmap 3.2): the broker's /v1/audit (through /api/view/audit, the console's view) read by audit-view.ts, so only
+ * checked facts are printed: the head (seq, first 16 hex), the record count, whether the broker appends (and why not), the
+ * start's notes, a damaged file's first bad place, then the last records newest first (local time, plan, verb, outcome, exit,
+ * how it was approved, the digest's first 8 hex, the summary and the final line, each escaped by oneLine). Exported for tests.
+ */
+export function formatAudit(j: any): string[] {
+	const f = auditFacts(j);
+	if (f.error) return [`audit: ${AUDIT_UNAVAILABLE}`];
+	const lines = [`audit trail: ${f.head ? `head seq ${f.head.seq} hash ${f.head.hash}` : "no records yet"}; ${f.count ?? "?"} record${f.count === 1 ? "" : "s"}; ${!f.key ? "NO audit key" : f.appending ? "appending" : "NOT appending"}${f.note ? ` (${f.note})` : ""}`];
+	for (const n of f.notes) lines.push(`note: ${n}`);
+	if (f.torn) lines.push(`the chain file is damaged: ${f.torn}`);
+	const v = verifyText(f.verify);
+	if (v) lines.push(`the broker's check: ${v}`);
+	if (f.records.length) lines.push("last records (newest first):");
+	for (const r of f.records) {
+		const what = r.plan ? `${r.plan} ${r.verb ?? "?"}` : r.outcome === "genesis" ? "genesis (the trail begins)" : r.outcome === "gap" ? "gap (a plan file was gone)" : "-";
+		lines.push(`  seq ${r.seq}  ${localTime(r.at)}  ${what}  ${r.outcome}${r.exit !== null ? ` (exit ${r.exit})` : ""}${r.late ? " late" : ""}  approved: ${howText(r)}${r.digest ? `  digest ${r.digest}` : ""}`
+			+ `${r.summary ? `  ${r.summary}` : ""}${r.final_line ? `  | ${r.final_line}` : ""}`);
+	}
+	lines.push(`approve plans in the broker window: ${BROKER_APPROVE}<plan id>; verify the whole chain here with: cli.ts audit verify`);
+	return lines.map(oneLine);
+}
+
+/** Where `audit verify` reads (the broker's own paths): STATE_DIR/audit/chain.jsonl, STATE_DIR/audit/key.pub, the passkey store
+ *  (PASSKEY_FILE as for the broker, else STATE_DIR/passkeys.json) and the host project's LOG.md (AUDIT_LOG_MD overrides it,
+ *  for tests). STATE_DIR is ~/.local/share/vmh000-xcpng, as in broker.ts. */
+export function auditPaths(env: Record<string, string | undefined> = process.env) {
+	const state = join(homedir(), ".local/share/vmh000-xcpng");
+	return { chain: join(state, "audit", "chain.jsonl"), pub: join(state, "audit", "key.pub"), passkeys: env.PASSKEY_FILE ?? join(state, "passkeys.json"),
+		logmd: env.AUDIT_LOG_MD ?? join(dirname(fileURLToPath(import.meta.url)), "..", "..", "xcpng-migration", "LOG.md") };
+}
+/**
+ * `audit verify` (roadmap 3.2, controller's ruling): the whole chain verified HERE, from the files, with the broker's own
+ * verifier (broker/audit.ts verifyChain, imported only on this path: it imports only node built-ins, canonical.ts and
+ * webauthn.ts, never broker.ts). Read only: nothing is written, no Keychain item is read, no server is asked. Not OK (exit 1)
+ * when: the chain file is missing or empty (nothing is proven), its last line is cut short or a line is not a record (the
+ * records before it could pass, so it fails first), key.pub or the passkey store or LOG.md cannot be read (an anchor-less
+ * pass would look complete), or verifyChain names a failing seq. Returns the printed lines and the exit code.
+ */
+export async function verifyAuditFiles(p: { chain: string; pub: string; passkeys: string; logmd: string }): Promise<{ code: number; lines: string[] }> {
+	const fail = (why: string) => ({ code: 1, lines: [oneLine(`audit chain NOT verified: ${why}`)] });
+	const audit = await import("../broker/audit.ts");
+	if (!existsSync(p.chain)) return fail(`there is no chain file (${p.chain}): the broker has not recorded anything yet, or the file is gone`);
+	let c: ReturnType<typeof audit.readChain>;
+	try { c = audit.readChain(p.chain); } catch (e: any) { return fail(`the chain file cannot be read (${String(e?.code ?? e?.message ?? e).slice(0, 80)})`); }
+	if (c.torn) return fail(`the chain file is damaged after seq ${c.records.length - 1}: ${c.torn}`);
+	if (!c.records.length) return fail("the chain file is empty: nothing is proven");
+	let pubText: string;
+	try { pubText = readFileSync(p.pub, "utf8"); } catch { return fail(`the broker's public key cannot be read (${p.pub})`); }
+	let credentials: any[] = [];
+	if (existsSync(p.passkeys)) {
+		let store: any;
+		try { store = JSON.parse(readFileSync(p.passkeys, "utf8")); } catch { store = undefined; }
+		if (!store || typeof store !== "object" || !Array.isArray(store.credentials)) return fail(`the passkey store is unreadable or damaged (${p.passkeys}): owner approvals cannot be checked`);
+		credentials = store.credentials;
+	}
+	let logText: string;
+	try { logText = readFileSync(p.logmd, "utf8"); } catch { return fail(`LOG.md cannot be read (${p.logmd}): the anchors cannot be checked`); }
+	const anchors = audit.parseAnchors(logText);
+	const r = audit.verifyChain(c.records, pubText, credentials, anchors);
+	if (!r.ok) return { code: 1, lines: [oneLine(`audit chain does NOT verify ${r.seq >= 0 ? `at seq ${r.seq}` : "(before the first record)"}: ${r.why}`)] };
+	const k = r.counts;
+	const lines = [`audit chain OK: head seq ${r.head!.seq} hash ${r.head!.hash.slice(0, 16)}; ${k.records} records: passkey ${k.passkey}, policy ${k.policy}, none ${k.none}, refused ${k.refused}, unproven ${k.unproven}, genesis ${k.genesis}, gap ${k.gap}, late ${k.late}; ${r.anchors} LOG.md anchor${r.anchors === 1 ? "" : "s"} checked`];
+	if (!existsSync(p.passkeys)) lines.push("note: no passkey store was found; the chain holds no owner passkey approval to check");
+	// Shown plainly (the owner should see them): approvals the chain cannot prove, and approvals the broker refused to run on.
+	if (k.unproven) lines.push(`note: ${k.unproven} record${k.unproven === 1 ? " is" : "s are"} unproven (plans approved before the trail began; their assertions were not kept)`);
+	if (k.refused) lines.push(`note: ${k.refused} record${k.refused === 1 ? " keeps an approval" : "s keep approvals"} the broker refused to run on (nothing ran)`);
+	if (k.gap) lines.push(`note: ${k.gap} gap record${k.gap === 1 ? "" : "s"} (a plan file was gone before it could be recorded)`);
+	return { code: 0, lines: lines.map(oneLine) };
+}
+
 const show = (j: any) => { const f = formatShow(j); out(f.stdout); if (f.stderr !== undefined) err(f.stderr); };
 /** `ui`: the AppleScript that opens `href` in the default browser, for osascript to read on its STANDARD INPUT.
  *  F30: the console URL carries the one-time login code, so it must stay off every command line: any local
@@ -536,6 +619,18 @@ async function main(args: string[]) {
 		// Roadmap 2.2: read only. Proposing an experiment is the agent's host_bios (the owner's Touch ID); Stop is `stop PLAN`.
 		if (args.length) { err("usage: cli.ts bios"); process.exit(2); }
 		for (const line of formatBios(await call("GET", "/api/view/bios"))) out(line);
+	} else if (cmd === "audit") {
+		// Roadmap 3.2: read only. `audit` asks the agent (the broker's light view); `audit verify` reads the files here.
+		const act = args.shift();
+		if (args.length || (act !== undefined && act !== "verify")) { err("usage: cli.ts audit [verify]"); process.exit(2); }
+		if (act === "verify") {
+			const r = await verifyAuditFiles(auditPaths());
+			for (const line of r.lines) (r.code ? err : out)(line);
+			// exitCode, not exit(): stdout to a pipe is written asynchronously, and exit() could cut the OK line short.
+			process.exitCode = r.code;
+			return;
+		}
+		for (const line of formatAudit(await call("GET", "/api/view/audit"))) out(line);
 	} else if (cmd === "restores") {
 		// Roadmap 2.7: read only; restore tests and clean-ups are plans the owner approves with Touch ID.
 		if (args.length) { err("usage: cli.ts restores"); process.exit(2); }
@@ -588,7 +683,7 @@ async function main(args: string[]) {
 		const id = valid("plan id", args.shift(), PLAN_RE, "p- and 10 to 40 lower-case letters or digits");
 		const j = await call("POST", `/api/plans/${id}/stop`);
 		out(oneLine(`${id}: stop requested (${j.status ?? "unknown"})`));
-	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
+	} else { err("usage: cli.ts status | ask [--conv N] [--wait S] [--id ID] TEXT | sub ID [--wait S] | entries [--conv N] [--after ID] | ui | watch | approvals | activity VM [--n N] [--output] | availability [VM] [--days 7|30] | arc-gaps [--from ISO] [--to ISO] [--csv] | restores | bios | audit [verify] | conversations | archive NAME… | restore NAME… | ledger [ack|fixed ID] | reports [ID] | digest [--daily|--weekly] [--since ISO] | decision add DATE TEXT|done ID|list | deny PLAN [reason] | stop PLAN"); process.exit(2); }
 }
 
 // Run only as the program itself (`node cli.ts …`), never on import (import.meta.main: Node 24.2 and later).

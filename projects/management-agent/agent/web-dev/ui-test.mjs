@@ -196,6 +196,13 @@ await key("Escape");
 // the card is redrawn from the broker's list.
 const cardDigest = () => ev(`(() => { const r = [...document.querySelectorAll("#approvals .plan .meta-row")].find((x) => x.querySelector("dt")?.textContent === "digest"); return r ? r.querySelector("dd").textContent : ""; })()`);
 check("W0.3: the approval card shows 'digest' with the first 8 hex of the plan's content digest", (await cardDigest()) === "5e0d2c7a", await cardDigest());
+// Roadmap 3.2 (stage 1): the card links to the broker's approval page (new tab, no opener, no referrer) with the digest's first
+// 8 hex to compare there, and the console's own approve button is still there until stage 2.
+check("3.2: the approval card links 'Approve in the broker window (recommended)' to http://localhost:8471/approve/<plan id>, target _blank, rel noopener noreferrer",
+	(await ev(`(() => { const c = document.querySelector('#approvals .plan[data-plan="p-7f31"]'); const a = c?.querySelector("a.broker-approve"); return !!a && a.getAttribute("href") === "http://localhost:8471/approve/p-7f31" && a.target === "_blank" && a.rel === "noopener noreferrer" && a.textContent.startsWith("Approve in the broker window (recommended)") && /5e0d2c7a/.test(c.querySelector(".broker-link").textContent); })()`)) === true,
+	await ev(`document.querySelector("#approvals .plan .broker-link")?.outerHTML ?? "no link"`));
+check("3.2: the console's approve button is still on the card (stage 1), and deny too",
+	(await ev(`(() => { const b = [...document.querySelectorAll('#approvals .plan[data-plan="p-7f31"] button')].map((x) => x.textContent); return b.includes("approve with touch id") && b.includes("deny"); })()`)) === true);
 await ev(`window.__mock.digestDrift(true)`);
 await ev(`[...document.querySelectorAll("#approvals .plan button")].find((b) => /approve/.test(b.textContent)).click(), true`); await wait(400);
 const driftText = await ev(`document.querySelector("#approvals .plan .outcome")?.textContent ?? ""`);
@@ -569,6 +576,44 @@ await ev(`document.querySelector('.tabs [data-tab="host"]').click(), true`); awa
 check("bios: an older agent without the view: one hint, the rest of the host tab still draws", /not available from the agent yet/.test(await ev(`document.querySelector("#bios .hint")?.textContent ?? ""`)) && (await ev(`!!document.querySelector("#hw")`)) === true);
 await ev(`(window.__mock.biosVariant.v = "ok", true)`);
 
+// ---- Roadmap 3.2 (Task 4): the AUDIT tab (web/audit.js, key A) from the fixture (fixtures.js mockAudit): head, count, state,
+// the broker's check with its counts (refused, unproven and gap above zero called out), the last records with how each was
+// approved; every value as text; read only (the one link leaves for the broker's page). Variants: fail, nokey, error, missing.
+await ev(`(window.__mock.auditVariant.v = "ok", window.__mock.auditLog.length = 0, document.activeElement?.blur(), true)`);
+await key("a"); await wait(1200);
+check("audit: key A opens the Audit tab, which asks the agent for the verified view",
+	(await ev(`document.body.dataset.tab`)) === "audit" && (await ev(`window.__mock.auditLog.includes("?verify=1")`)) === true, await ev(`window.__mock.auditLog.join()`));
+check("audit: head (seq and 16 hex), record count, appending, and where to approve (new tab, no opener, no referrer)",
+	(await ev(`document.querySelector("#au-head")?.textContent`)) === "seq 41 · 9c9c9c9c9c9c9c9c" && (await ev(`document.querySelector("#au-count")?.textContent`)) === "42"
+	&& (await ev(`document.querySelector("#au-state")?.textContent`)) === "appending"
+	&& (await ev(`(() => { const a = document.querySelector("#au-approve"); return a?.getAttribute("href") === "http://localhost:8471/approve/" && a.target === "_blank" && a.rel === "noopener noreferrer"; })()`)) === true,
+	await ev(`document.querySelector("#audit")?.textContent.slice(0, 240) ?? "no #audit"`));
+check("audit: the broker's check verifies, with every count, and refused, unproven and gap above zero called out plainly",
+	/verifies/.test(await ev(`document.querySelector("#au-verify .au-verdict")?.textContent ?? ""`)) && /Look at: 1 refused at run time, 1 unproven, 1 gap\./.test(await ev(`document.querySelector("#au-verify")?.textContent ?? ""`))
+	&& (await ev(`[...document.querySelectorAll("#au-verify .au-count")].map((c) => c.dataset.k + "=" + c.querySelector(".num").textContent).join()`)) === "records=42,passkey=19,policy=15,none=4,refused=1,unproven=1,genesis=1,gap=1,late=1"
+	&& (await ev(`[...document.querySelectorAll("#au-verify .au-count.au-flag")].map((c) => c.dataset.k).join()`)) === "refused,unproven,gap", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
+check("audit: one row per record, newest first, with outcome and how it was approved (passkey, refused, policy with its rule, unproven, none, gap, genesis)",
+	(await ev(`[...document.querySelectorAll("#audit tr.au-row")].map((r) => r.dataset.seq).join()`)) === "41,40,39,38,37,36,35,0"
+	&& (await ev(`[...document.querySelectorAll("#audit tr.au-row td.au-how")].map((t) => t.textContent).join("|")`)) === "passkey Zm9vYmFy|refused at run time · after passkey Zm9vYmFy|policy · sandbox-quota: within the owner's quota|passkey Zm9vYmFy|unproven · approved before the trail began|none|none|none"
+	&& /^denied/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="40"] .status').textContent`)) && /late/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="38"] .status').textContent`))
+	&& /genesis/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="0"]').textContent`)), await ev(`[...document.querySelectorAll("#audit tr.au-row td.au-how")].map((t) => t.textContent).join("|")`));
+check("audit: everything is text (a <b> in a summary stays text), and the tab has no button (read only)",
+	(await ev(`document.querySelectorAll("#audit b, #audit script, #audit img, #audit button, #audit form").length`)) === 0 && /<b>planted<\/b>/.test(await ev(`document.querySelector('#audit tr.au-row[data-seq="40"]').textContent`)));
+await ev(`(window.__mock.auditVariant.v = "fail", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
+check("audit: a chain that does not verify shows the failing seq and why in an error callout",
+	(await ev(`document.querySelector("#au-verify.callout.error")?.textContent ?? ""`)) === "does not verifyseq 38: the owner's passkey signature does not verify for this plan's digest", await ev(`document.querySelector("#au-verify")?.textContent ?? "none"`));
+await ev(`(window.__mock.auditVariant.v = "nokey", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
+check("audit: no audit key: the state says so with the broker's note, no records", (await ev(`document.querySelector("#au-state")?.textContent`)) === "NO AUDIT KEY" && /audit-key\.sh create/.test(await ev(`document.querySelector("#audit .au-note")?.textContent ?? ""`)) && (await ev(`document.querySelectorAll("#audit tr.au-row").length`)) === 0);
+await ev(`(window.__mock.auditVariant.v = "error", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
+check("audit: the broker with no audit view to give: one error hint", /could not give it/.test(await ev(`document.querySelector("#audit .hint.err")?.textContent ?? ""`)));
+await ev(`(window.__mock.auditVariant.v = "missing", document.querySelector('.tabs [data-tab="host"]').click(), true)`); await wait(400);
+await ev(`document.querySelector('.tabs [data-tab="audit"]').click(), true`); await wait(1000);
+check("audit: an older agent without the view: one hint", /not available from the agent yet/.test(await ev(`document.querySelector("#audit .hint")?.textContent ?? ""`)));
+await ev(`(window.__mock.auditVariant.v = "ok", document.querySelector('.tabs [data-tab="fleet"]').click(), true)`); await wait(600);
+
 // ---- Incident reports (roadmap 2.3, Task 6): the Watch tab's | REPORTS list and the report view with its swimlane timeline.
 // Fixtures (web-dev/fixtures.js MOCK_REPORTS): A closed on lab-a and lab-b with every kind of mark and a next-step verb;
 // B open on the host with no facts yet; C a closed known pattern with no verb. Guest text carries markup on purpose.
@@ -633,7 +678,8 @@ for (const theme of ["dark", "light"]) {
 		(await ev(`document.querySelector("#dg-label")?.textContent ?? null`)) === "digest · since 2026.12.11 09:00" && /^Since you last looked: two incidents/.test(await ev(`document.querySelector("#dg-spoken")?.textContent ?? ""`)),
 		await ev(`document.querySelector("#tab-digest")?.textContent.slice(0, 200) ?? "no tab"`));
 }
-check("digest: the D key's tab button is there, after watch", (await ev(`[...document.querySelectorAll(".tabs .nav-item[data-tab]")].map((b) => b.dataset.tab).join()`)) === "fleet,network,3d,host,backups,log,watch,digest");
+// Roadmap 3.2: the Audit tab (key A) comes after the digest.
+check("digest: the D key's tab button is there, after watch (then audit)", (await ev(`[...document.querySelectorAll(".tabs .nav-item[data-tab]")].map((b) => b.dataset.tab).join()`)) === "fleet,network,3d,host,backups,log,watch,digest,audit");
 check("digest: five headline tiles; a count the agent could not read is 'unknown', never 0",
 	(await ev(`[...document.querySelectorAll("#dg-tiles .stat .label")].map((l) => l.textContent).join()`)) === "incidents opened,incidents closed,serious,approvals waiting,due soon"
 	&& (await ev(`[...document.querySelectorAll("#dg-tiles .stat .value")].map((v) => v.textContent).join()`)) === "2,1,unknown,1,2");
@@ -778,7 +824,7 @@ const STYLE_AUDIT = String.raw`(() => {
 	};
 	return true;
 })()`;
-const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["digest", "tab=digest"], ["network", "tab=network"]];
+const STYLE_VIEWS = [["fleet", "tab=fleet"], ["inspector-history", "tab=fleet&vm=web-01&itab=history"], ["inspector-overview", "tab=fleet&vm=db-01&itab=overview"], ["host", "tab=host"], ["watch", "tab=watch"], ["report", "tab=watch&report=r-mio0a1b20"], ["digest", "tab=digest"], ["network", "tab=network"], ["audit", "tab=audit"]];
 const STYLE_RULES = ["shadows", "weights", "mono", "accent", "tabular", "contrast"];
 const styleFound = Object.fromEntries(STYLE_RULES.map((r) => [r, []]));
 const colouredSeen = { dark: {}, light: {} };
@@ -818,6 +864,16 @@ if (process.env.UI_SHOT_DIR) {
 			const r = await send("Page.captureScreenshot", { format: "png", clip: { x: bx.x, y: bx.y, width: bx.w, height: bx.h, scale: 1 } });
 			writeFileSync(join(process.env.UI_SHOT_DIR, `bios-${name}-${theme}.png`), Buffer.from(r.result.data, "base64"));
 		}
+	}
+	// Roadmap 3.2 (Task 4): the Audit tab (panel in focus mode) and the approval card with its broker-window link, both themes.
+	for (const theme of ["dark", "light"]) {
+		await go(`file://${MOCK}#theme=${theme}&tab=audit&focus=1`, 2600);
+		const r = await send("Page.captureScreenshot", { format: "png" });
+		writeFileSync(join(process.env.UI_SHOT_DIR, `audit-${theme}.png`), Buffer.from(r.result.data, "base64"));
+		await go(`file://${MOCK}#theme=${theme}&tab=fleet`, 2600);
+		const bx = await ev(`(() => { const e = document.querySelector('#approvals .plan[data-plan="p-7f31"]'); e.scrollIntoView({ block: "start" }); const r = e.getBoundingClientRect(); return { x: r.x, y: Math.max(0, r.y), w: r.width, h: Math.min(r.height, innerHeight - Math.max(0, r.y)) }; })()`);
+		const c = await send("Page.captureScreenshot", { format: "png", clip: { x: bx.x, y: bx.y, width: bx.w, height: bx.h, scale: 1 } });
+		writeFileSync(join(process.env.UI_SHOT_DIR, `approval-card-${theme}.png`), Buffer.from(c.result.data, "base64"));
 	}
 	// Digest Task 5: the Digest tab (live view) in both themes, panel in focus mode. Task 6b: the stored daily and weekly too,
 	// each at its top and scrolled to the ambitions' sections (daily: unusual and runway; weekly: the trends small multiples).
@@ -914,6 +970,11 @@ check("served: the Digest tab draws under the CSP (five tiles, eleven sections, 
 	(await ev(`document.querySelectorAll("#dg-tiles .stat").length`)) === 5 && (await ev(`document.querySelectorAll("#dg-view .dg-sec[data-key]").length`)) === 11 && (await ev(`document.querySelectorAll("#dg-unusual svg.spark path.spark-line").length`)) === 2
 	&& (await ev(`document.querySelectorAll("#dg-storage tbody tr").length`)) === 2 && (await ev(`document.querySelectorAll("#dg-temps svg.spark").length`)) === 4,
 	await ev(`document.querySelector("#tab-digest")?.textContent.slice(0, 200) ?? "no tab"`));
+// Roadmap 3.2: the Audit tab on the real modules under the CSP (key A; the served mock answers the same fixture).
+await key("a"); await wait(1200);
+check("served: the Audit tab draws under the CSP (head, the broker's check, eight records)",
+	(await ev(`document.querySelector("#au-head")?.textContent`)) === "seq 41 · 9c9c9c9c9c9c9c9c" && (await ev(`document.querySelectorAll("#audit tr.au-row").length`)) === 8 && (await ev(`!!document.querySelector("#au-verify")`)) === true,
+	await ev(`document.querySelector("#tab-audit")?.textContent.slice(0, 200) ?? "no tab"`));
 await key("h"); await wait(700);
 check("served: the hardware section renders with its controller bar under the CSP", (await ev(`document.querySelector("#hw .hw-ctrl-bar i")?.style.width`)) === "56.25%" && (await ev(`document.querySelectorAll("#hw .hw-fan").length`)) === 7);
 check("served: sparklines and the trends chart draw under the CSP (SVG with class styling only)", (await ev(`document.querySelectorAll("#hw .hw-spark svg.spark").length`)) >= 11 && (await ev(`document.querySelectorAll("#hw-trends path.ch-line").length`)) === 4 && (await ev(`getComputedStyle(document.querySelector("#hw-trends path.ch-line")).stroke`)) !== "none");
@@ -922,6 +983,10 @@ check("served: sparklines and the trends chart draw under the CSP (SVG with clas
 // and on the two pages served without a session. Those pages ship in the dark theme only, so they are audited as shipped.
 const fontsLoaded = () => ev(`document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === "loaded").map((f) => f.family.replace(/"/g, "")).sort().join(","))`);
 check("style: served: Instrument Sans and JetBrains Mono load from the console's own /fonts/", /Instrument Sans/.test(await fontsLoaded()) && /JetBrains Mono/.test(await fontsLoaded()), await fontsLoaded());
+// Roadmap 3.2: the passkeys page links to the broker's own passkey page (new tab, no opener, no referrer).
+await go("http://127.0.0.1:8479/passkeys.html", 1500);
+check("served: passkeys.html links to the broker's passkey page (http://localhost:8471/approve/passkeys), target _blank, rel noopener noreferrer",
+	(await ev(`(() => { const a = document.querySelector("#broker-passkeys-link"); return !!a && a.getAttribute("href") === "http://localhost:8471/approve/passkeys" && a.target === "_blank" && a.rel === "noopener noreferrer"; })()`)) === true);
 for (const pg of ["login.html", "passkeys.html"]) {
 	await go(`http://127.0.0.1:8479/${pg}`, 1500);
 	await ev(STYLE_AUDIT);

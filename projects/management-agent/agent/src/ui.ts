@@ -12,7 +12,8 @@
 //   Views       GET /api/view/<verb> proxies the broker's read verbs (vms, host, srs, networks, health,
 //               backups, patch-status, log, lock; phase 9: inventory, guard, autopilot, sandboxes, and per VM with
 //               ?name=: vm, vm-inventory, vm-stats, vm-activity), scrubbed again on the way out. vm-activity adds the
-//               agent's own Watch-feed items that name the VM (mergeActivity below).
+//               agent's own Watch-feed items that name the VM (mergeActivity below). Roadmap 3.2: audit (the broker's
+//               signed audit trail, GET /v1/audit, ?verify=1 passes) read field by field by audit-view.ts.
 //   Reports     (roadmap 2.3) GET /api/view/reports and /api/view/report/<id>: the incident reports from the agent's own
 //               state (reports-view.ts), not proxied to the broker.
 //   Digest      (roadmap 2.4 + 2.8) GET /api/view/digest?kind=since|daily|weekly[&id=][&since=ISO] and /api/view/digests?kind=
@@ -48,6 +49,8 @@ import { DECISION_ID_RE } from "./digest-extra.ts";
 import { DecisionError } from "./digest-wire.ts";
 import { restoresConsoleView, restoresFacts } from "./restores-view.ts";
 import { biosFacts } from "./bios-view.ts";
+// Roadmap 3.2: the audit trail's view (pure; it imports nothing from broker/, which the container does not hold).
+import { auditConsoleView, auditFacts } from "./audit-view.ts";
 
 const WEB_DIR = process.env.WEB_DIR ?? fileURLToPath(new URL("../web/", import.meta.url));
 const SESSION_DAYS = 30;
@@ -85,7 +88,9 @@ const VIEW_VERBS = new Set(["vms", "vm", "host", "srs", "networks", "health", "b
 	// Roadmap 2.7: the Backups tab's restore proofs (GET /v1/restores; no query passes: viewPath's fall-through is the bare verb).
 	"restores",
 	// Roadmap 2.2 (host_bios): the host tab's BIOS line and experiment cards (GET /v1/bios; no query passes).
-	"bios"]);
+	"bios",
+	// Roadmap 3.2: the Audit tab (GET /v1/audit; only ?verify=1 passes, see viewPath).
+	"audit"]);
 /** Views that take a VM name (?name=), and the broker path each one reads. The broker validates the name against XO's
  *  list (404 for an unknown VM); the agent only refuses names that could change the path. */
 const VM_VIEWS: Record<string, (encoded: string) => string> = {
@@ -177,6 +182,8 @@ export function viewPath(verb: string, params: URLSearchParams): { path: string 
 	if (verb === "metrics") return metricsViewPath(params);
 	if (Object.hasOwn(AV_PATHS, verb)) return availabilityViewPath(verb, params);
 	if (verb === "capacity") return capacityViewPath(params);
+	// Roadmap 3.2: the broker verifies the whole chain only when asked (?verify=1); nothing else passes.
+	if (verb === "audit") return { path: params.get("verify") === "1" ? "audit?verify=1" : "audit" };
 	if (Object.hasOwn(VM_VIEWS, verb)) {
 		const name = params.get("name") ?? "";
 		if (!validVmName(name)) return { error: "bad VM name" };
@@ -193,6 +200,11 @@ export function consoleRestores(body: unknown, now = Date.now()) { return restor
  *  read_error text, no run notes; verdicts and the sampling sentence verbatim when of their fixed shape). Throws on an answer
  *  that is not an object. */
 export function consoleBios(body: unknown) { return biosFacts(body); }
+
+/** Roadmap 3.2: the console's Audit view, the broker's GET /v1/audit read field by field by audit-view.ts (no assertion blobs
+ *  reach it: the broker's light view has none; hashes cut to 16 hex, digests to 8; free text flattened and cut). Never throws:
+ *  an answer of another shape gives `error: true`. */
+export function consoleAudit(body: unknown) { return auditConsoleView(auditFacts(body)); }
 
 /** The largest boot screenshot passed on (the broker's own cap, restores.ts SCREENSHOT_MAX). */
 const SHOT_MAX = 4 * 1024 * 1024;
@@ -240,6 +252,8 @@ export function mergeActivity(body: any, items: unknown, vm: string): any {
 
 type Deps = {
 	harness: any; context: any; broker: BrokerConfig; log: (m: string) => void;
+	/** Roadmap 3.2 (approval-watch.ts): told when this relay woke a plan's task, so the watcher does not wake it again. */
+	approvalWoken?: (planId: string) => void;
 	conversationByName: (name: string, create: boolean) => Promise<any>;
 	simplify: (e: any) => any; textOf: (c: any) => string;
 	/** Task 4b: the Incidents block for /api/watch (incidents-wire.ts incidentsView: counts, duties, VM names from scope;
@@ -502,6 +516,7 @@ export function createUi(d: Deps) {
 					return true;
 				}
 				const woke = taskId === undefined ? "no task" : await harness.signal(taskId, Approval, DECISION_KEY, { outcome: plan.status === "approved" ? "approved" : "denied" }, context).catch((e: any) => `error: ${e?.message ?? e}`);
+				if (taskId !== undefined) d.approvalWoken?.(id);
 				d.log(`ui: plan ${id} ${plan.status}; wake: ${typeof woke === "string" ? woke : JSON.stringify(woke)}`);
 				json(res, 200, { plan, wake: typeof woke === "string" ? woke : (woke as any)?.kind ?? woke });
 			} catch (e: any) {
@@ -636,6 +651,7 @@ export function createUi(d: Deps) {
 			const finish = async (body: unknown) => {
 				if (m![1] === "restores") return consoleRestores(body);
 				if (m![1] === "bios") return consoleBios(body);
+				if (m![1] === "audit") return consoleAudit(body);
 				if (m![1] !== "vm-activity") return body;
 				const f = ((await harness.snapshot(Feed as any, context)) as any) ?? {};
 				return mergeActivity(body, f.items, url.searchParams.get("name") ?? "");

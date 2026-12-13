@@ -41,7 +41,9 @@ import { triagePrompt, type TriageAlert } from "./triage-prompt.ts";
 import { INCIDENT_N_MAX, INCIDENT_PREFIX, incidentKey, incidentName, triageContext, unavailableContext } from "./triage-context.ts";
 import { checkOpen, LATE_LINE, laneField, mergeOnDisk, nextBatch, parseOpen, stampOpen, type Lane, type OpenRecord, type TriageCursor } from "./triage-open.ts";
 import { compactionLine, resolveCompaction } from "./compaction.ts";
-import { createWrites } from "./writes.ts";
+import { Approval, createWrites, DECISION_KEY } from "./writes.ts";
+// Roadmap 3.2: wakes parked tool calls whose plan the owner decided on the broker's own page (no console relay then).
+import { createApprovalWatch, POLL_MS as APPROVAL_POLL_MS } from "./approval-watch.ts";
 import { createDuties, Feed, notifyBody } from "./duties.ts";
 import { Ledger, recurringForMcp, recurringSection, triageTakes } from "./ledger.ts";
 import { createMcp } from "./mcp.ts";
@@ -474,7 +476,13 @@ const digests = createDigests({
 	now: () => Date.now(), dir: "/data/digests", log,
 	mode: DIGEST,
 });
-const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow(), digests });
+// Roadmap 3.2: a plan approved (or denied) on the broker's page gets no console relay, so this watcher wakes its parked
+// call with the same signal (every 5 s while an agent plan waits, once a minute otherwise; read only towards the broker).
+const approvalWatch = createApprovalWatch({ plans: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "plans"),
+	wake: (task, outcome) => harness.signal(task, Approval, DECISION_KEY, { outcome }, context), log });
+setInterval(() => { approvalWatch.tick().catch(() => {}); }, APPROVAL_POLL_MS).unref();
+const ui = createUi({ harness, context, broker: { url: BROKER_URL, token: BROKER_TOKEN }, log, conversationByName, simplify, textOf, incidents: () => incidentsNow(), reports: () => reportsNow(), digests,
+	approvalWoken: (id) => approvalWatch.markWoken(id) });
 
 // ---- MCP endpoint for Claude Code (phase 6, mcp.ts): the same operations as the API, no approve.
 async function entriesOf(name: string, after: number, limit: number) {
@@ -556,6 +564,8 @@ const mcp = createMcp({
 	restores: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "restores"),
 	// Roadmap 2.2: agent_bios (bios-view.ts maps the answer field by field).
 	bios: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "bios"),
+	// Roadmap 3.2: agent_audit (audit-view.ts maps the answer field by field; the broker verifies the whole chain).
+	audit: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "audit?verify=1"),
 	// Phase 11: sandbox tools for harnesses (mcp.ts sandboxView keeps guest text out). A policy-approved plan is executed at
 	// once, as the agent's own tools do; a held operation lock (423) leaves it approved for the harness to retry.
 	sandboxes: () => brokerGet({ url: BROKER_URL, token: BROKER_TOKEN }, "sandboxes"),
