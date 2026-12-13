@@ -398,7 +398,8 @@ export function createCeremony(d: CeremonyDeps) {
 		const hash = batchHash(drafts.map((x, i) => ({ kind: x.kind, ...(x.kind !== "entry" ? { target: x.target } : {}), ...contents[i] })));
 		return { ids, drafts, contents, hash, purpose: memoryPurpose(ids, hash) };
 	}
-	/** A refusal a store call throws keeps its status here (400, 404, 409; 500 a broken file names the line, no text). */
+	/** A refusal a store call throws keeps its status here (400, 404, 409); a 500 (a broken file) answers only "internal error" on this
+	 *  surface (handle(), fix round 1 M1), its detail going to the broker log. */
 	const memCall = <T>(fn: () => T): T => { try { return fn(); } catch (e) { if (e instanceof MemoryError) throw new CeremonyError(e.status, e.message); throw e; } };
 
 	/** The footer: the chain head (seq + first 16 hex), the count, and the last verify result (at most every 10 min). */
@@ -577,7 +578,7 @@ export function createCeremony(d: CeremonyDeps) {
 			// is a fault (500, logged).
 			const verbError = e instanceof d.VerbError && Number.isInteger(e.status) && e.status >= 400 && e.status < 600;
 			// Roadmap 3.3 Task 3: the memory store's refusals (MemoryError) keep their status too (400 over-limit text, 409 a draft
-			// that is not open); a broken memory file (500) names the line, never draft text.
+			// that is not open); a broken memory file (500) answers only "internal error", its detail to the broker log.
 			const memError = e instanceof MemoryError && Number.isInteger(e.status) && e.status >= 400 && e.status < 600;
 			const status = e instanceof CeremonyError || e instanceof WebAuthnError || verbError || memError ? e.status : 500;
 			if (res.headersSent) { res.destroy(); return status; }

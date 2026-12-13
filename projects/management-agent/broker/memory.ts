@@ -71,6 +71,9 @@ export class MemoryError extends Error {
 // ---- limits (Global Constraints) --------------------------------------------------------------------------------------
 
 export const ZERO_HASH = "0".repeat(64);
+/** Task 3 fix round 2 (re-review N1, N5): the fixed refusal while the store is held back (withhold) or its entries file cannot be
+ *  read; the broker's GET /v1/memory answers the same text (broker.ts re-exports it). */
+export const MEMORY_WITHHELD = "memory withheld: audit trail not intact";
 export const TITLE_MAX = 100;
 export const CAUSE_MAX = 1000;
 export const FIX_MAX = 1000;
@@ -531,8 +534,16 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	 *  entries, those an audit memory record covers; null lifts the limit. Writes always build on the whole file. */
 	let readLimit: number | null = null;
 	const serveUpTo = (n: number | null): void => { readLimit = n === null ? null : Math.max(0, Math.floor(n)); };
-	/** The verified entries as reads see them (limited by serveUpTo). */
-	const readEntries = (): MemoryEntry[] => { const es = entriesOrThrow(); return readLimit === null ? es : es.slice(0, readLimit); };
+	/** Task 3 fix round 2 (re-review N1): HELD BACK while the broker does not know which entries the audit trail covers (a torn or
+	 *  unreadable chain, an uncovered tail not cut: broker.ts memoryRepair's withhold and broken verdicts; and from creation until
+	 *  the first repair, broker.ts memoryStoreAt). Held, reads serve at most the first serveUpTo entries (0 when none was set),
+	 *  drafts are never reconciled from entries, and a draft cannot be dismissed or expired by hand (409 MEMORY_WITHHELD): an
+	 *  uncovered owner entry may be cut aside later, and its draft must stay open and confirmable. A plain store (no broker, the
+	 *  store's own self-test) is never held. */
+	let held = false;
+	const withhold = (on: boolean): void => { held = !!on; };
+	/** The verified entries as reads see them (limited by serveUpTo; held: at most serveUpTo, 0 by default). */
+	const readEntries = (): MemoryEntry[] => { const es = entriesOrThrow(); const lim = held ? (readLimit ?? 0) : readLimit; return lim === null ? es : es.slice(0, lim); };
 	/** Every verified line of the file, ignoring serveUpTo (the audit verifier's reader: it must see uncovered lines). */
 	const allEntries = (): MemoryEntry[] => entriesOrThrow();
 
@@ -627,10 +638,12 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		}
 		return [...byId.values()];
 	};
-	/** Task 3 fix round 1 (review I2): the draft ids an OWNER entry carries (the entries reads may serve); empty when the entries
-	 *  file cannot be read (no repair then: the drafts read as they are). */
-	const ownedDraftIds = (): Set<string> => {
-		try { return new Set(readEntries().filter((e) => e.author === "owner" && typeof e.draft === "string").map((e) => e.draft as string)); } catch { return new Set(); }
+	/** Task 3 fix round 1 (review I2): the draft ids an OWNER entry carries, from the COVERED entries only. Fix round 2 (re-review
+	 *  N1, N5): null ("not known") while the store is held back or the entries file cannot be read: then nothing is reconciled and
+	 *  dismissing is refused, never decided from an uncovered or unreadable file. */
+	const ownedDraftIds = (): Set<string> | null => {
+		if (held) return null;
+		try { return new Set(readEntries().filter((e) => e.author === "owner" && typeof e.draft === "string").map((e) => e.draft as string)); } catch { return null; }
 	};
 	/** The drafts after (1) marking confirmed every draft an owner entry already came from but whose status line is missing (a
 	 *  confirm whose status write failed, or an expiry written between its check and its write): the entry is the truth; one
@@ -639,8 +652,8 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	const draftsNow = (reconcile = true): MemoryDraft[] => {
 		const ds = loadDrafts();
 		const now = deps.now();
-		if (reconcile) {
-			const owned = ownedDraftIds();
+		const owned = reconcile ? ownedDraftIds() : null;
+		if (owned) {
 			const fixed: string[] = [];
 			for (const d of ds) {
 				if (owned.has(d.id) && (d.status === "open" || d.status === "expired")) {
@@ -735,7 +748,10 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		if (status !== "confirmed" && status !== "dismissed" && status !== "expired") throw new MemoryError(400, "status must be confirmed, dismissed or expired");
 		const d = draftsNow(false).find((x) => x.id === id);
 		if (!d) throw new MemoryError(404, `no draft ${String(id)}`);
-		const owned = ownedDraftIds().has(id);
+		const ownedSet = ownedDraftIds();
+		// Fix round 2 (re-review N1, N5): while it is not known which drafts an owner entry came from, nothing is dismissed.
+		if (status !== "confirmed" && ownedSet === null) throw new MemoryError(409, MEMORY_WITHHELD);
+		const owned = ownedSet?.has(id) ?? false;
 		if (status !== "confirmed" && owned) throw new MemoryError(409, `draft ${id} was already confirmed into an entry`);
 		if (d.status !== "open" && !(status === "confirmed" && owned && d.status === "expired")) throw new MemoryError(409, `draft ${id} is ${d.status}, not open`);
 		ensureDir(dir);
@@ -744,5 +760,5 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 		return d;
 	};
 
-	return { validate, append, prepare, appendPrepared, truncateTo, setAsideTail, entriesSize, serveUpTo, allEntries, current, history, matching, search, verifyFile, addDraft, openDrafts, drafts, getDraft, setDraft, entriesFile, draftsFile };
+	return { validate, append, prepare, appendPrepared, truncateTo, setAsideTail, entriesSize, serveUpTo, withhold, isHeld: () => held, allEntries, current, history, matching, search, verifyFile, addDraft, openDrafts, drafts, getDraft, setDraft, entriesFile, draftsFile };
 }

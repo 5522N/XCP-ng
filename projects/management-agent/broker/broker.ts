@@ -72,7 +72,7 @@ import { plansSelftest } from "./plans-selftest.ts";
 import { webauthnSelftest } from "./webauthn-selftest.ts";
 // Roadmap 3.2 Task 2: the signed, hash-chained audit trail (audit.ts) and its checks.
 import { activityPlanIds, anchorText, buildMemoryRecord, createAudit, entryContent, memoryPurpose, ZERO_HASH, loadAuditKey, memoryFileViewOf, parseAnchors, publicPem, type Audit, type MemoryAuditInput, type PasskeyApproval } from "./audit.ts";
-import { batchHash, compareDraftIds, createMemory, MemoryError, MATCH_ALERTS_MAX, sortDraftIds, type MemoryContent, type MemoryEntry, type MemoryKind, type MemoryMeta, type MemoryStore } from "./memory.ts";
+import { batchHash, compareDraftIds, createMemory, MEMORY_WITHHELD, MemoryError, MATCH_ALERTS_MAX, sortDraftIds, type MemoryContent, type MemoryEntry, type MemoryKind, type MemoryMeta, type MemoryStore } from "./memory.ts";
 import { deriveSealKey } from "./policyseal.ts";
 import { auditSelftest } from "./audit-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
@@ -2282,6 +2282,7 @@ export function entryView(e: MemoryEntry): Omit<MemoryEntry, "prev" | "hash" | "
 function memoryRead(q: URLSearchParams) {
 	const m = MEM();
 	const a = memoryAssess();
+	memoryHoldRefresh(m); // fix round 2: the hold state follows every read's assessment
 	if (a.verdict === "withhold") throw new VerbError(503, MEMORY_WITHHELD);
 	m.serveUpTo(a.covered ?? 0);
 	return memoryCall(() => {
@@ -2312,7 +2313,8 @@ function memoryRead(q: URLSearchParams) {
 export const MEMORY_CUT_PUSH_TITLE = "Memory entries cut back";
 const memoryCutPushText = (n: number) => `${n} incident memory entr${n === 1 ? "y" : "ies"} had no audit record and ${n === 1 ? "was" : "were"} removed. See LOG.md.`;
 /** Fix round 2: the fixed text of GET /v1/memory while memory is withheld (the agent shows any non-200 as "unavailable"). */
-export const MEMORY_WITHHELD = "memory withheld: audit trail not intact";
+// Task 3 fix round 2: the text lives in memory.ts (the store refuses a dismissal with it while held back); one definition.
+export { MEMORY_WITHHELD };
 /** Fix round 2 (N1): at most this many uncovered lines are ever cut (one write's worth: the open-draft cap). */
 export const MEMORY_CUT_MAX = 20;
 /** Fix round 2: the push when writes stop over uncovered entries that may not be cut (fixed text, no entry text). */
@@ -2360,9 +2362,13 @@ export function memoryAssess(): { verdict: "ok" | "cut" | "withhold" | "broken";
  */
 export async function memoryRepair(when: string): Promise<string | null> {
 	const a = memoryAssess();
-	if (a.verdict === "ok") { memory?.serveUpTo(a.covered); memoryHaltNoted = ""; return null; }
-	if (a.verdict === "broken") return a.why;
+	// Fix round 2 (re-review N1): the store is HELD BACK (memory.ts withhold) in every state where coverage is not known: it then
+	// serves at most the covered entries (0 when the chain cannot be read), reconciles no draft and dismisses none.
+	if (a.verdict === "ok") { memory?.serveUpTo(a.covered); memory?.withhold(false); memoryHaltNoted = ""; return null; }
+	if (a.verdict === "broken") { memory?.withhold(true); return a.why; }
 	if (a.verdict === "withhold") {
+		memory?.serveUpTo(a.covered === null ? 0 : Math.min(a.covered, a.count));
+		memory?.withhold(true);
 		const key = `${a.covered}:${a.count}:${a.why}`;
 		// Task 3 (Task 2 review minor): every withheld state is reported once (one LOG.md line, one push per distinct state):
 		// uncovered entries that may not be cut, a file holding FEWER entries than the trail names, and a chain that cannot be
@@ -2381,8 +2387,9 @@ export async function memoryRepair(when: string): Promise<string | null> {
 	try {
 		side = m.setAsideTail(covered, new Date().toISOString().replace(/[:.]/g, "-"));
 		cut = m.truncateTo(covered);
-	} catch (e: any) { return `entries without an audit record could not be set aside and cut back (${scrub(String(e?.message ?? e)).slice(0, 160)})`; }
+	} catch (e: any) { m.serveUpTo(covered); m.withhold(true); return `entries without an audit record could not be set aside and cut back (${scrub(String(e?.message ?? e)).slice(0, 160)})`; }
 	m.serveUpTo(covered);
+	m.withhold(false);
 	memoryHaltNoted = "";
 	const ids = `m${covered + 1}${cut > 1 ? `-m${covered + cut}` : ""}`;
 	console.error(`${new Date().toISOString()} memory: ${ids} had no audit record and ${cut === 1 ? "was" : "were"} cut back to ${side} (${when})`);
@@ -2522,6 +2529,12 @@ async function adminHandle(req: IncomingMessage, res: ServerResponse, url: URL, 
 /** The incident memory's store over `dir` (main: STATE_DIR/memory; self-test: scratch). Plan ids are checked against the plan
  *  files of `planDir`; text goes through the broker's scrubber before storage. */
 function memoryStoreAt(dir: string, planDir: string): MemoryStore {
+	// Fix round 2 (re-review N1): held back from creation until the first memoryRepair says which entries the trail covers.
+	const s = memoryStoreAt0(dir, planDir);
+	s.withhold(true); s.serveUpTo(0);
+	return s;
+}
+function memoryStoreAt0(dir: string, planDir: string): MemoryStore {
 	return createMemory(dir, { now: () => new Date(), scrub: (t: string) => scrub(t), planExists: (id: string) => /^p-[a-z0-9]{10,40}$/.test(id) && existsSync(join(planDir, `${id}.json`)),
 		// Task 3 fix round 1 (review I2): a draft the store marks confirmed by itself (an owner entry carries its id) gets a LOG.md line.
 		note: (t: string) => { void logmd(t).catch(() => false); } });
@@ -2529,9 +2542,26 @@ function memoryStoreAt(dir: string, planDir: string): MemoryStore {
 /** Roadmap 3.3 Task 3: the memory store as the broker page's confirm routes use it (ceremony.ts CeremonyMemory): the store's
  *  own calls, and memoryWrite as the write. Exported for the self-test. */
 export function ceremonyMemoryOf(m: MemoryStore): CeremonyMemory {
-	return { openDrafts: () => m.openDrafts(), getDraft: (id: string) => m.getDraft(id), validate: (c: unknown) => m.validate(c),
-		setDraft: (id, status) => m.setDraft(id, status), allEntries: () => m.allEntries(), current: () => m.current(),
+	// Fix round 2 (re-review N1): every call first re-reads how the file stands against the trail (memoryHoldRefresh), so the
+	// page never decides on drafts from a stale hold state (held after a fault that is gone, or free while coverage is unknown).
+	const r = <T>(fn: () => T): T => { memoryHoldRefresh(m); return fn(); };
+	return { openDrafts: () => r(() => m.openDrafts()), getDraft: (id: string) => r(() => m.getDraft(id)), validate: (c: unknown) => m.validate(c),
+		setDraft: (id, status) => r(() => m.setDraft(id, status)), allEntries: () => m.allEntries(), current: () => r(() => m.current()),
 		write: (items, rec) => memoryWrite(items as MemoryWriteItem[], rec as any) };
+}
+/**
+ * Fix round 2 (re-review N1): set the store's read limit and hold state from memoryAssess, WITHOUT cutting or reporting anything
+ * (memoryRepair does those, at start and before each write). ok: every entry covered, free. cut (an uncovered tail not yet cut),
+ * withhold, broken: held, serving at most the covered entries (0 when coverage is unknown). Never throws.
+ */
+export function memoryHoldRefresh(m: MemoryStore | null = memory): void {
+	if (!m || m !== memory) return;
+	try {
+		const a = memoryAssess();
+		if (a.verdict === "ok") { m.serveUpTo(a.covered); m.withhold(false); return; }
+		m.serveUpTo(a.covered === null ? 0 : Math.min(a.covered, a.count));
+		m.withhold(true);
+	} catch { m.withhold(true); }
 }
 /** Roadmap 3.3 Task 3: the daily nudge while drafts wait for the owner: at most once per this long. */
 export const MEMORY_NUDGE_EVERY_MS = 24 * 3600_000;
@@ -2552,21 +2582,37 @@ export function memoryNudgeDue(open: number, last: number | null, now: Date): bo
 /**
  * The nudge's minute tick: reads the open drafts' count from the store and the last nudge's time from `file` (JSON { at }),
  * and when due writes the new time FIRST (mode 600; a failed write sends nothing, so a broken disk cannot make it push every
- * minute) and then pushes the fixed text. Never throws (a broken drafts file means no push this minute; an unreadable stamp
- * counts as absent, with one LOG.md line, fix round 1 M2). Returns whether it pushed. Memory never
+ * minute) and then pushes the fixed text. Never throws (a broken drafts file means no push this minute). An unreadable stamp is
+ * rewritten at once with now, with one LOG.md line per distinct state (fix rounds 1-2, M2/N2). `log` is the LOG.md writer (the
+ * self-test passes a recorder). Returns whether it pushed. Memory never
  * acts: this only tells the owner that drafts wait.
  */
-export async function memoryNudgeTick(file: string, now: Date = new Date()): Promise<boolean> {
+/** Fix round 2 (re-review N2): the unreadable-stamp state already written to LOG.md (one line per distinct state, never per tick). */
+let memoryNudgeStampNoted = "";
+export async function memoryNudgeTick(file: string, now: Date = new Date(), log: (t: string) => Promise<unknown> = logmd): Promise<boolean> {
 	try {
 		if (!memory) return false;
+		memoryHoldRefresh(memory);
 		const open = memory.openDrafts().length;
 		let last: number | null = null;
 		if (existsSync(file)) {
-			// Fix round 1 (review M2): an unreadable stamp counts as ABSENT (one LOG.md line, then the next push rewrites it), so a
-			// corrupt file can never silence the nudge for good.
 			let ok = false;
 			try { const j = JSON.parse(readFileSync(file, "utf8")); if (typeof j?.at === "string" && Number.isFinite(Date.parse(j.at))) { last = Date.parse(j.at); ok = true; } } catch { ok = false; }
-			if (!ok && open > 0) await logmd("Memory nudge stamp unreadable** (broker): memory/nudge.json could not be read; it counts as absent and is rewritten at the next push.").catch(() => false);
+			if (!ok) {
+				// Fix rounds 1-2 (M2, N2): an unreadable stamp is REWRITTEN at once with now (so the next nudge comes 24 h later,
+				// never every minute and never never), with ONE LOG.md line per distinct state: a rewrite that fails too (a broken
+				// disk, a folder in the way) keeps the same state and so writes no second line.
+				let rewritten = false, why = "";
+				try { writeFileSync(file, `${JSON.stringify({ at: now.toISOString() })}\n`, { mode: 0o600 }); rewritten = true; } catch (e: any) { why = String(e?.code ?? "write failed"); }
+				const state = rewritten ? `rewritten:${now.toISOString()}` : `stuck:${why}`;
+				if (memoryNudgeStampNoted !== state) {
+					memoryNudgeStampNoted = state;
+					await Promise.resolve(log(rewritten ? "Memory nudge stamp unreadable** (broker): memory/nudge.json could not be read; it was rewritten with the current time, so the next drafts-waiting push comes in 24 h."
+						: `Memory nudge stamp unreadable** (broker): memory/nudge.json could not be read or rewritten (${why}); no drafts-waiting push until it is fixed.`)).catch(() => false);
+				}
+				return false;
+			}
+			if (memoryNudgeStampNoted.startsWith("stuck:")) memoryNudgeStampNoted = "";
 		}
 		if (!memoryNudgeDue(open, last, now)) return false;
 		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
@@ -3358,6 +3404,10 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 		const oG = await opts([{ id: rd.id }]);
 		check("memory T3 fix 1 (I1): a draft whose target is no longer current is listed with replaces null, and options for it are 409 with the fixed text; nothing written",
 			gone?.replaces === null && oG.status === 409 && oG.j?.error === targetGone(rd.id, "m7") && m.allEntries().length === 8, `${JSON.stringify(gone?.replaces)} ${oG.status} ${oG.r.text.slice(0, 120)}`);
+		// Fix round 2 (re-review N4): the confirm route refuses it too (batchOf runs there as well), before the assertion is read.
+		const cG = await post("/ceremony/memory/confirm", { drafts: [{ id: rd.id }], assertion: softAssertion(kr, "AAAA", ORIGIN_BROKER) });
+		check("memory T3 fix 2 (N4): confirming a draft whose target is no longer current is 409 with the same fixed text; nothing written",
+			cG.status === 409 && J(cG.text)?.error === targetGone(rd.id, "m7") && m.allEntries().length === 8, `${cG.status} ${cG.text.slice(0, 120)}`);
 		m.setDraft(rd.id, "dismissed");
 	}
 	// ---- memoryWrite itself refuses an owner batch whose draft ids are not in THE order (d10 before d2), before any write ----
@@ -3389,10 +3439,78 @@ async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) 
 				&& (statSync(nf).mode & 0o777) === 0o600, `${t1} ${t2} ${t3} ${t4} ${JSON.stringify(np)}`);
 		writeFileSync(nf, "{not json");
 		const pc = pushes.length;
-		const c1 = await memoryNudgeTick(nf, at(12, 0, 20)), c2 = await memoryNudgeTick(nf, at(13, 0, 20));
-		check("memory T3 fix 1 (M2): an unreadable nudge stamp counts as absent (one push, the stamp rewritten), so it never silences the nudge for good",
-			c1 && !c2 && pushes.length === pc + 1 && Number.isFinite(Date.parse(JSON.parse(readFileSync(nf, "utf8")).at)), `${c1} ${c2}`);
+		const nlog: string[] = [];
+		const L = async (x: string) => { nlog.push(x); };
+		const c1 = await memoryNudgeTick(nf, at(23, 0, 20), L), c2 = await memoryNudgeTick(nf, at(23, 1, 20), L);
+		const stampAt = JSON.parse(readFileSync(nf, "utf8")).at;
+		const c3 = await memoryNudgeTick(nf, at(12, 0, 21), L), c4 = await memoryNudgeTick(nf, at(23, 30, 21), L);
+		check("memory T3 fix 2 (N2): a corrupt nudge stamp found at night is rewritten at once with now (ONE LOG.md line over two night ticks, no push); the next push comes 24 h later, not at 09:00",
+			!c1 && !c2 && nlog.length === 1 && /rewritten with the current time/.test(nlog[0]) && stampAt === at(23, 0, 20).toISOString() && !c3 && c4 === false && pushes.length === pc,
+			`${c1} ${c2} ${c3} ${c4} ${JSON.stringify(nlog)} ${stampAt}`);
+		const c5 = await memoryNudgeTick(nf, at(9, 0, 22), L);
+		check("memory T3 fix 2 (N2): 24 h after the rewrite (and inside the day window) the nudge pushes again", c5 && pushes.length === pc + 1, String(c5));
+		// A stamp that cannot be rewritten (a folder in its place): the same state on every tick, so ONE LOG.md line, no push.
+		const nd = `${nf}.d`; mkdirSync(nd, { recursive: true });
+		const nlog0 = nlog.length;
+		const s1 = await memoryNudgeTick(nd, at(10, 0, 23), L), s2 = await memoryNudgeTick(nd, at(10, 1, 23), L), s3 = await memoryNudgeTick(nd, at(10, 2, 23), L);
+		check("memory T3 fix 2 (N2): a stamp that can be neither read nor rewritten writes ONE LOG.md line over three ticks, and no push",
+			!s1 && !s2 && !s3 && nlog.length === nlog0 + 1 && /could not be read or rewritten/.test(nlog[nlog0]) && pushes.length === pc + 1, JSON.stringify(nlog.slice(nlog0)));
+		rmSync(nd, { recursive: true, force: true });
 		rmSync(nf, { force: true });
+	}
+	// ---- fix round 2 (re-review N1, N5), through the REAL broker path (memoryStoreAt, createAudit, memoryRepair, memoryWrite and
+	// the real server's ceremony): a crash between an owner confirm's entry and its audit record leaves the entry on disk and a
+	// torn chain line. At the next start memory is held back: the draft stays OPEN (no reconcile from the uncovered entry) and no
+	// draft can be dismissed. Once the chain is whole and the tail is cut, the draft is still open and confirmable.
+	{
+		const savedMem = memory, savedAudit = audit;
+		const dn = join(tmpdir(), `vmh000-memory-n1-selftest-${process.pid}`);
+		rmSync(dn, { recursive: true, force: true });
+		mkdirSync(join(dn, "audit"), { recursive: true }); mkdirSync(join(dn, "plans"), { recursive: true });
+		const kn = generateKeyPairSync("ed25519").privateKey;
+		writeFileSync(join(dn, "audit", "key.pub"), publicPem(kn));
+		const chain = join(dn, "audit", "chain.jsonl");
+		const startAudit = () => { const a = createAudit({ file: chain, pubFile: join(dn, "audit", "key.pub"), key: kn, planDir: join(dn, "plans"), scrub: (t: string) => scrub(t),
+			logmd: async () => true, logText: () => "", warn: () => {}, memory: auditMemoryView, verifyCacheMs: 0 }); a.start(); audit = a; return a; };
+		const cc = (n: number) => ({ match: { duty: "health", pattern: `held back case ${n}` }, title: `Held back case ${n}`, cause: `Cause ${n}.`, fix: "", plans: [], refs: [] });
+		const fake = { credential: "c", purpose: "p", nonce: "n", authenticatorData: "a", clientDataJSON: "j", signature: "s" };
+		try {
+			memory = memoryStoreAt(join(dn, "memory"), join(dn, "plans"));
+			const mm = memory;
+			const heldAtCreation = mm.isHeld();
+			startAudit();
+			const r0 = await memoryRepair("selftest start");
+			await memoryWrite([{ kind: "entry", content: cc(1) as any, meta: { author: "claude-code" } }], { author: "claude-code" }); // m1, covered
+			const dA = mm.addDraft(cc(2) as any, { conversation: "triage", by: "triage" });
+			const dB = mm.addDraft(cc(3) as any, { conversation: "triage", by: "triage" });
+			mm.append("entry", cc(2) as any, { author: "owner", draft: dA.id, assertion: fake }); // m2: the entry made it, its record did not
+			appendFileSync(chain, '{"v":1,"seq":');                                              // the record torn mid-write
+			startAudit();                                                                           // next start: chain not read whole
+			const r1 = await memoryRepair("broker start");
+			mm.openDrafts();                                                                        // the start-time read (reconcile)
+			const lst = J((await rawHttp(port, "GET", "/ceremony/memory/drafts", H)).text);
+			const disA = await post(`/ceremony/memory/drafts/${dA.id}/dismiss`, {}), disB = await post(`/ceremony/memory/drafts/${dB.id}/dismiss`, {});
+			const statusA = mm.getDraft(dA.id)?.status;
+			check("memory T3 fix 2 (N1): with a torn audit line at start and an uncovered owner entry carrying d<n>, memory is held back: d<n> stays OPEN (no reconcile), reads serve only covered entries, and dismissing ANY draft is 409 \"memory withheld: audit trail not intact\"",
+				heldAtCreation && r0 === null && r1 !== null && mm.isHeld() && statusA === "open" && mm.current().map((e) => e.id).join() === "m1"
+					&& (lst?.drafts ?? []).some((x: any) => x.id === dA.id) && disA.status === 409 && J(disA.text)?.error === MEMORY_WITHHELD && disB.status === 409 && J(disB.text)?.error === MEMORY_WITHHELD
+					&& mm.getDraft(dB.id)?.status === "open", `${r0} | ${r1} | held ${mm.isHeld()} ${statusA} ${disA.status} ${disA.text.slice(0, 80)} ${disB.status}`);
+			startAudit();                                                                           // the chain is whole again
+			const r2 = await memoryRepair("broker start");                                          // cut: the uncovered m2 set aside
+			const oA = J((await post("/ceremony/memory/options", { drafts: [{ id: dA.id, content: cc(2) }] })).text);
+			const cA = await post("/ceremony/memory/confirm", { drafts: [{ id: dA.id, content: cc(2) }], assertion: softAssertion(kr, oA?.publicKey?.challenge, ORIGIN_BROKER) });
+			const m2 = mm.allEntries().find((e) => e.id === "m2");
+			check("memory T3 fix 2 (N1): once the chain is whole and the uncovered tail is cut, d<n> is still open and is confirmed with Touch ID (m2 by the owner from it); memory is no longer held",
+				r2 === null && !mm.isHeld() && cA.status === 200 && m2?.author === "owner" && m2.draft === dA.id && (m2.assertion as any)?.origin === ORIGIN_BROKER && mm.getDraft(dA.id)?.status === "confirmed",
+				`${r2} ${cA.status} ${cA.text.slice(0, 160)}`);
+			// N5: an entries file that cannot be read refuses a dismissal with the same text (confirm already refuses then).
+			const eb = readFileSync(mm.entriesFile);
+			writeFileSync(mm.entriesFile, Buffer.concat([eb, Buffer.from('{"id":"m3","torn')]));
+			const disBroken = await post(`/ceremony/memory/drafts/${dB.id}/dismiss`, {});
+			writeFileSync(mm.entriesFile, eb);
+			check("memory T3 fix 2 (N5): with the entries file unreadable, dismissing a draft is refused (409, the same fixed text) and the draft stays open",
+				disBroken.status === 409 && J(disBroken.text)?.error === MEMORY_WITHHELD && mm.getDraft(dB.id)?.status === "open", `${disBroken.status} ${disBroken.text.slice(0, 120)}`);
+		} finally { memory = savedMem; audit = savedAudit; rmSync(dn, { recursive: true, force: true }); }
 	}
 }
 
