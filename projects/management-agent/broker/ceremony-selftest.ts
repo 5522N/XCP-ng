@@ -131,7 +131,7 @@ export async function ceremonySelftest(check: Check) {
 		check("ceremony T3: the tokenless surface answers at Host localhost:8471 and its WebAuthn origin is http://localhost:8471",
 			CEREMONY_HOST === "localhost:8471" && ORIGIN_BROKER === "http://localhost:8471");
 		check("ceremony T3: isCeremonyPath covers /approve, /approve/…, /ceremony/… and nothing like them",
-			["/approve", "/approve/", "/approve/p-abcdefghij", "/ceremony/plans"].every(isCeremonyPath) && !["/approvex", "/v1/plans", "/", "/approve-x", "/ceremonyx"].some(isCeremonyPath));
+			["/approve", "/approve/", "/approve/p-abcdefghij", "/ceremony/plans", "/approve/memory", "/ceremony/memory/drafts"].every(isCeremonyPath) && !["/approvex", "/v1/plans", "/", "/approve-x", "/ceremonyx"].some(isCeremonyPath));
 
 		// ---- Host: exactly localhost:8471 --------------------------------------------------------------------------------
 		const hosts = await Promise.all([`127.0.0.1:${port}`, "localhost", "localhost:8470", "localhost:8471.evil.example", "LOCALHOST:8471", "evil.example"].map((h) => GET("/approve/", { host: h })));
@@ -142,8 +142,8 @@ export async function ceremonySelftest(check: Check) {
 		const statics = await Promise.all(Object.keys(STATIC_FILES).map(async (p) => ({ p, r: await GET(p) })));
 		check("ceremony T3: every file of the fixed static list is served (200, its own type, the security headers)",
 			statics.every(({ p, r }) => r.status === 200 && r.headers["content-type"] === STATIC_FILES[p].type && headersOk(r.headers)), statics.filter(({ r }) => r.status !== 200).map(({ p, r }) => `${p} ${r.status}`).join(", "));
-		check("ceremony T3: the static list is exactly the page, its scripts, styles, icon and the two fonts (11 paths)",
-			Object.keys(STATIC_FILES).sort().join() === ["/approve", "/approve/", "/approve/passkeys", "/approve/approve.js", "/approve/passkeys.js", "/approve/common.js", "/approve/approve.css", "/approve/tokens.css", "/approve/favicon.svg", "/approve/fonts/InstrumentSans-var.ttf", "/approve/fonts/JetBrainsMono-var.ttf"].sort().join());
+		check("ceremony T3: the static list is exactly the pages (approvals, passkeys, memory drafts since roadmap 3.3), their scripts, styles, icon and the two fonts (13 paths)",
+			Object.keys(STATIC_FILES).sort().join() === ["/approve", "/approve/", "/approve/passkeys", "/approve/memory", "/approve/memory.js", "/approve/approve.js", "/approve/passkeys.js", "/approve/common.js", "/approve/approve.css", "/approve/tokens.css", "/approve/favicon.svg", "/approve/fonts/InstrumentSans-var.ttf", "/approve/fonts/JetBrainsMono-var.ttf"].sort().join());
 		check("ceremony fix 1: every listed static file exists on disk (the two fonts are served from the console's folder)",
 			Object.values(STATIC_FILES).every((f) => existsSync(f.file)), Object.values(STATIC_FILES).filter((f) => !existsSync(f.file)).map((f) => f.file).join(", "));
 		const planPage = await GET("/approve/p-abcdefghij"), idx = await GET("/approve/");
@@ -156,7 +156,7 @@ export async function ceremonySelftest(check: Check) {
 		const trav = await Promise.all(["GET /approve/../ceremony.ts HTTP/1.1", "GET /approve/../../broker/ceremony.ts HTTP/1.1", "GET /approve/fonts/../../ceremony.ts HTTP/1.1", "GET /ceremony/../approve/../ceremony.ts HTTP/1.1"].map((l) => rawSocket(port, l, CEREMONY_HOST)));
 		check("ceremony T3: a raw '..' target never reaches a file (normalised out of the ceremony paths: 401 or 404, no source text)",
 			trav.every((x) => /^HTTP\/1\.1 (401|404) /.test(x) && !x.includes("createCeremony") && !x.includes("import ")), trav.map((x) => x.split("\r\n")[0]).join(" | "));
-		const html = [readFileSync(STATIC_FILES["/approve/"].file, "utf8"), readFileSync(STATIC_FILES["/approve/passkeys"].file, "utf8")];
+		const html = [readFileSync(STATIC_FILES["/approve/"].file, "utf8"), readFileSync(STATIC_FILES["/approve/passkeys"].file, "utf8"), readFileSync(STATIC_FILES["/approve/memory"].file, "utf8")];
 		check("ceremony T3: the pages hold no inline script, no inline style, no event-handler attributes (the CSP would refuse them)",
 			html.every((h) => !/<script(?![^>]*\bsrc=)[^>]*>/i.test(h) && !/\sstyle\s*=/i.test(h) && !/\son[a-z]+\s*=/i.test(h) && !/<style/i.test(h)));
 		const allText = Object.values(STATIC_FILES).filter((f) => !f.file.endsWith(".ttf")).map((f) => readFileSync(f.file, "utf8")).join("\n");
@@ -168,6 +168,9 @@ export async function ceremonySelftest(check: Check) {
 		// ---- methods, unknown routes, headers on every kind of answer -----------------------------------------------------
 		const put = await rawHttp(port, "PUT", "/ceremony/plans", page), del = await rawHttp(port, "DELETE", "/approve/", page);
 		const nope = await GET("/ceremony/nope"), getPost = await GET("/ceremony/passkeys/test-options"), postGet = await POST("/ceremony/plans");
+		const memNone = await Promise.all([GET("/ceremony/memory/drafts"), POST("/ceremony/memory/options", { drafts: [{ id: "d1" }] }), POST("/ceremony/memory/confirm", {}), POST("/ceremony/memory/drafts/d1/dismiss")]);
+		check("memory T3: with no incident memory wired the memory routes answer 503 with the headers (never a crash or a 500)",
+			memNone.every((r) => r.status === 503 && headersOk(r.headers) && /incident memory is not available/.test(r.text)), memNone.map((r) => r.status).join(","));
 		check("ceremony T3: other methods are 405; an unknown ceremony, a GET on a POST route and a POST on a GET route are 404; all with the headers",
 			put.status === 405 && del.status === 405 && nope.status === 404 && getPost.status === 404 && postGet.status === 404 && [put, del, nope, getPost, postGet].every((r) => headersOk(r.headers)),
 			[put, del, nope, getPost, postGet].map((r) => r.status).join(","));

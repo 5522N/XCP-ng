@@ -50,7 +50,10 @@ export type DraftSource = { conversation: string; submission?: number; by: "tria
 export type DraftStatus = "open" | "confirmed" | "dismissed" | "expired";
 export type MemoryDraft = MemoryContent & {
 	id: string; kind: MemoryKind; target?: string; reason?: string; at: string; expires: string; source: DraftSource; status: DraftStatus;
+	evidence?: DraftEvidence;
 };
+/** Task 3: what backs a draft (shown on the broker page under "Backed by"; never in the entry or the purpose). */
+export type DraftEvidence = { alerts: string[]; plans: string[] };
 /** Who writes an entry and how it was confirmed (append / prepare). */
 export type MemoryMeta = { author: MemoryAuthor; target?: string; reason?: string; draft?: string; assertion?: object };
 export type MemoryAlert = { duty: string; text: string; fingerprint: string; subject?: string };
@@ -80,7 +83,15 @@ export const FINGERPRINTS_MAX = 20;
 export const PLANS_MAX = 20;
 export const REFS_MAX = 10;
 export const REF_MAX = 120;
-export const REASON_MAX = 300;
+/** Task 3 (controller's ruling from Task 5's review): 500, the limit of a supersede draft's reason on the agent's draft route
+ *  (raised from 300; the entry line carries the same reason, so both checks use this one limit). */
+export const REASON_MAX = 500;
+/** Task 3 (controller's ruling): a draft's evidence, what backs it for the owner's eyes only: at most this many alert lines,
+ *  each at most this long after cleaning, and plan ids of the plan-id shape (no existence check: the plan may be gone). Evidence
+ *  is never part of a confirmed entry's content nor of the purpose hash. */
+export const EVIDENCE_ALERTS_MAX = 5;
+export const EVIDENCE_ALERT_MAX = 200;
+export const EVIDENCE_PLANS_MAX = PLANS_MAX;
 /** The only shapes a ref may take: a LOG.md date-time, a commit hash, a plan id, a memory entry id. */
 export const REF_SHAPES: readonly RegExp[] = [/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/, /^[0-9a-f]{7,40}$/, /^p-[a-z0-9]{10,40}$/, /^m[1-9]\d*$/];
 /** An owner entry's passkey assertion: the PasskeyApproval fields that must be present, and the cap on its JSON. */
@@ -147,6 +158,14 @@ export function entryHash(e: Omit<MemoryEntry, "hash"> | MemoryEntry): string {
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const idNum = (id: string) => Number(id.slice(1));
+
+/** Task 3 (Task 2 review minor): THE draft-id order, numeric on the number after "d" (d2 before d10; a text sort would put d10
+ *  first). Every place that orders a batch uses this one comparator: the confirm purpose (audit.ts memoryPurpose through
+ *  sortDraftIds), the broker page's list (ceremony.ts serves the drafts in this order and the page keeps it), the options and
+ *  confirm routes, and memoryWrite's order check. */
+export const compareDraftIds = (a: string, b: string): number => idNum(a) - idNum(b);
+/** Draft ids in the batch order (compareDraftIds), duplicates dropped. Callers that must refuse duplicates check first. */
+export const sortDraftIds = (ids: readonly string[]): string[] => [...new Set(ids)].sort(compareDraftIds);
 const isStr = (v: unknown): v is string => typeof v === "string";
 const strList = (v: unknown): boolean => Array.isArray(v) && v.every(isStr);
 
@@ -581,7 +600,10 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 				d.status = ok ? (l.status as DraftStatus) : "expired";
 			} else {
 				if (typeof l.id !== "string" || !/^d[1-9]\d*$/.test(l.id) || byId.has(l.id)) throw new MemoryError(500, `drafts file is broken: line ${i + 1} is not a new draft`);
-				const shape = entryShapeWhy({ ...l, author: "claude-code", draft: undefined, assertion: undefined });
+				// Task 3: evidence, when present, must be { alerts: text[], plans: text[] } (a hand edit of another shape fails closed).
+				const ev = l.evidence;
+				const evBad = ev !== undefined && !(isObj(ev) && strList(ev.alerts) && strList(ev.plans));
+				const shape = evBad ? "bad evidence" : entryShapeWhy({ ...l, author: "claude-code", draft: undefined, assertion: undefined });
 				if (shape || !isStr(l.expires) || !Number.isFinite(Date.parse(l.expires))) throw new MemoryError(500, `drafts file is broken: line ${i + 1} (${l.id}) is not a draft (${shape ?? "bad expiry"})`);
 				// A draft line is written open; one stored with any other status was edited by hand and reads as expired.
 				byId.set(l.id, { ...(l as unknown as MemoryDraft), status: l.status === "open" ? "open" : "expired" });
@@ -606,7 +628,19 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 	/** File a draft for the owner's Touch ID (Task 3). opts.kind supersede or retract names a CURRENT entry as target
 	 *  (a retract draft needs a reason; its content repeats the target's, and `c` may be null). Refused with 409 when 20
 	 *  drafts are open or another open draft has one of the same fingerprints; 400 on bad input. Never reaches triage. */
-	const addDraft = (c: MemoryContent | null, source: DraftSource, opts: { kind?: MemoryKind; target?: string; reason?: string } = {}): MemoryDraft => {
+	/** Task 3: a draft's evidence cleaned and checked (400 over the limits), or undefined when none was given. */
+	const evidenceOf = (v: unknown): DraftEvidence | undefined => {
+		if (v === undefined || v === null) return undefined;
+		if (!isObj(v)) throw new MemoryError(400, "evidence must be an object { alerts, plans }");
+		const alerts = list(v.alerts, "evidence.alerts", EVIDENCE_ALERTS_MAX).map((a) => text(a, "an evidence alert", EVIDENCE_ALERT_MAX, { required: true }));
+		const plans: string[] = [];
+		for (const p of list(v.plans, "evidence.plans", EVIDENCE_PLANS_MAX)) {
+			if (typeof p !== "string" || !PLAN_RE.test(p)) throw new MemoryError(400, "an evidence plan id must look like p-<10 to 40 lower-case letters or digits>");
+			if (!plans.includes(p)) plans.push(p);
+		}
+		return { alerts, plans };
+	};
+	const addDraft = (c: MemoryContent | null, source: DraftSource, opts: { kind?: MemoryKind; target?: string; reason?: string; evidence?: unknown } = {}): MemoryDraft => {
 		const kind = opts.kind ?? "entry";
 		if (kind !== "entry" && kind !== "supersede" && kind !== "retract") throw new MemoryError(400, "kind must be entry, supersede or retract");
 		if (!isObj(source) || (source.by !== "triage" && source.by !== "claude-code")) throw new MemoryError(400, "source.by must be triage or claude-code");
@@ -629,9 +663,12 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 				if (opts.reason !== undefined) reason = text(opts.reason, "reason", REASON_MAX);
 			}
 		}
+		const evidence = evidenceOf(opts.evidence);
 		const ds = draftsNow();
 		const open = ds.filter((d) => d.status === "open");
 		if (open.length >= DRAFTS_OPEN_MAX) throw new MemoryError(409, `${open.length} drafts are already open (at most ${DRAFTS_OPEN_MAX})`);
+		// Task 3 (controller's ruling): ONE open supersede draft per target, whoever filed it.
+		if (kind === "supersede" && open.some((d) => d.kind === "supersede" && d.target === target)) throw new MemoryError(409, `a supersede draft for ${target} is already open`);
 		const clash = open.find((d) => d.match.fingerprints?.some((f) => body.match.fingerprints?.includes(f)));
 		if (clash) throw new MemoryError(409, `draft ${clash.id} is already open for this fingerprint`);
 		const now = deps.now();
@@ -640,7 +677,7 @@ export function createMemory(dir: string, deps: MemoryDeps, io: MemoryIo = {}) {
 			id: `d${next}`, kind, ...(target !== undefined ? { target } : {}), ...(reason ? { reason } : {}), ...body,
 			at: now.toISOString(), expires: new Date(now.getTime() + DRAFT_TTL_MS).toISOString(),
 			source: { conversation, ...(source.submission !== undefined ? { submission: source.submission } : {}), by: source.by },
-			status: "open",
+			status: "open", ...(evidence ? { evidence } : {}),
 		};
 		ensureDir(dir);
 		appendLine(draftsFile, d, io);

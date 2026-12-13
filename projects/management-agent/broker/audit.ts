@@ -34,7 +34,7 @@ import { createHash, createPrivateKey, createPublicKey, sign, verify, type KeyOb
 import { chmodSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { canonicalJson, planDigest } from "./canonical.ts";
-import { contentHash, type MemoryContent } from "./memory.ts";
+import { contentHash, sortDraftIds, type MemoryContent } from "./memory.ts";
 import { SEAL_RE } from "./policyseal.ts";
 import { verifyStoredAssertion, type Credential } from "./webauthn.ts";
 
@@ -234,8 +234,9 @@ const MEMORY_ID_RE = /^m[1-9]\d{0,8}$/;
 const DRAFT_ID_RE = /^d[1-9]\d{0,8}$/;
 const idNumber = (id: string) => Number(id.slice(1));
 /** Draft ids in the purpose's order: numeric (d2 before d10), duplicates dropped. Task 3 builds its challenge with
- *  memoryPurpose too, so the page and the verifier can never disagree on the order. */
-export const sortDraftIds = (ids: readonly string[]): string[] => [...new Set(ids)].sort((a, b) => idNumber(a) - idNumber(b));
+ *  memoryPurpose too, so the page and the verifier can never disagree on the order. Task 3: re-exported from memory.ts, where
+ *  the ONE comparator (compareDraftIds) lives, so the broker page's routes, memoryWrite and this verifier share it. */
+export { sortDraftIds };
 /** The purpose an owner's Touch ID signs for a batch of drafts (Global Constraints): memory:<sorted draft ids joined by ,>:
  *  <SHA-256 hex of the canonical JSON of the edited contents of the selected drafts, in id order> (memory.ts contentHash). */
 export const memoryPurpose = (drafts: readonly string[], contentHashHex: string): string => `memory:${sortDraftIds(drafts).join(",")}:${contentHashHex}`;
@@ -843,7 +844,16 @@ export function createAudit(d: AuditDeps) {
 		// non-empty file, with no torn line, and every record links (seq, prev, hash) to the one before, BEFORE anything this
 		// start does (a fresh genesis, a torn tail set aside, a late replay). A missing, empty, torn or broken chain must never
 		// be taken as "covers fewer entries", or the repair would cut entries it does cover.
-		try { const pre = readChain(d.file); memWhole = statSync(d.file).size > 0 && !pre.torn && chainLinked(pre.records); } catch { memWhole = false; }
+		// Task 3 (Task 2 review minor): nor when LOG.md's last anchor names a seq above the chain's head: the chain was rolled
+		// back across a daily anchor (restored from an older backup), so the records past the head, which may cover entries the
+		// file holds, are missing. Unreadable anchors count as none (the other rules still apply).
+		try {
+			const pre = readChain(d.file);
+			const headSeq = pre.records.length ? pre.records[pre.records.length - 1].seq : -1;
+			let anchorHigh = -1;
+			try { for (const a of parseAnchors(d.logText?.() ?? "")) anchorHigh = Math.max(anchorHigh, a.seq); } catch { anchorHigh = -1; }
+			memWhole = statSync(d.file).size > 0 && !pre.torn && chainLinked(pre.records) && anchorHigh <= headSeq;
+		} catch { memWhole = false; }
 		try {
 			const anchors = parseAnchors(d.logText?.() ?? "");
 			const lastA = anchors[anchors.length - 1];

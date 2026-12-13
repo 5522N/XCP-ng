@@ -15,6 +15,15 @@ export function el(tag, cls, text, ...kids) {
 }
 export const $ = (s) => document.querySelector(s);
 
+/** Control and bidi characters in a broker string made VISIBLE as escapes ("\u202e"), so an argument or a memory draft cannot
+ *  reorder or hide text on the screen the owner reads before Touch ID: every C0 control but tab (and, with `keepNewlines`, line
+ *  feed: a draft's cause and fix are multi-line), DEL, the C1 controls, the marks U+200E/U+200F, the embeddings and overrides
+ *  U+202A-U+202E and the isolates U+2066-U+2069. (Moved here from approve.js in roadmap 3.3 Task 3.) */
+export const visible = (t, keepNewlines = false) => String(t).replace(keepNewlines
+	? /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g
+	: /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
+	(c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+
 export const b64uToBuf = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0)).buffer;
 export const bufToB64u = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 

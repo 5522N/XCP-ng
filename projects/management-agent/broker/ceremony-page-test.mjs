@@ -17,6 +17,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createCeremony, isCeremonyPath } from "./ceremony.ts";
+import { createMemory, contentHash } from "./memory.ts";
 import { createPlans } from "./plans.ts";
 import { createWebAuthn } from "./webauthn.ts";
 
@@ -49,8 +50,25 @@ const pp = createPlans({
 	approvalOptions: (purpose, origin = ORIGIN) => wa.assertionOptions(purpose, origin),
 	logmd: async () => {}, note: () => {}, scrub: (x) => x, VerbError, pollMs: 0, quietOff: true, sandboxes: async () => [], site: { lanPrefix: "192.0.2", reserved: ["192.0.2.1"] },
 });
+// Roadmap 3.3 Task 3: a SCRATCH memory store. Draft d1 is hand-written (the store's cleaner would remove U+202E and refuse 5,000
+// characters), holding planted markup, a right-to-left override and a 5,000-character cause, plus evidence with the same; d2 is
+// an ordinary draft filed through the store. The write is store-only (prepare + appendPrepared): broker.ts's memoryWrite and
+// its audit record are proven by the broker self-test; this check is about the page.
+const memDir = join(dir, "memory");
+mkdirSync(memDir, { recursive: true, mode: 0o700 });
+const PLANT = "<script>window.__pwned=1</script><img src=x onerror=\"window.__pwned=2\">";
+const LONG = `${"long cause ".repeat(454)}endend`; // 5,000 characters, no line end
+writeFileSync(join(memDir, "drafts.jsonl"), `${JSON.stringify({ id: "d1", kind: "entry", match: { duty: "health", pattern: "planted \u202Epattern" }, title: `${PLANT} safe\u202Eexe.txt`,
+	cause: LONG, fix: "", plans: [], refs: [], at: new Date(Date.now() - 60_000).toISOString(), expires: new Date(Date.now() + 86_400_000).toISOString(), source: { conversation: "triage", submission: 7, by: "triage" }, status: "open",
+	evidence: { alerts: [`${PLANT} alert \u202Ereversed`], plans: ["p-pageevidence01"] } })}\n`, { mode: 0o600 });
+const mem = createMemory(memDir, { now: () => new Date(), scrub: (x) => x, planExists: () => false });
+mem.addDraft({ match: { duty: "health", pattern: "disk filling on lab-db-01" }, title: "Disk fills when the log rotation stops", cause: "logrotate.timer was masked.", fix: "Unmask the timer.", plans: [], refs: [] }, { conversation: "triage", by: "triage" });
+const memWrites = [];
+const memory = { openDrafts: () => mem.openDrafts(), getDraft: (id) => mem.getDraft(id), validate: (c) => mem.validate(c), setDraft: (id, st) => mem.setDraft(id, st), allEntries: () => mem.allEntries(),
+	write: async (items, rec) => { const lines = mem.prepare(items); if (contentHash(lines.map((e) => ({ match: e.match, title: e.title, cause: e.cause, fix: e.fix, plans: e.plans, refs: e.refs }))) !== rec.content_hash) throw new VerbError(409, "content hash mismatch"); mem.appendPrepared(lines); memWrites.push(rec); return lines; } };
 let verifies = 0;
 const cer = createCeremony({
+	memory: () => memory,
 	plans: () => pp, wa: () => wa,
 	audit: () => ({ status: () => ({ head: { seq: 41, hash: "3f9c1e07b2d45a6e8c0f1b2a3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f6a" }, count: 42, off: null }), verify: () => { verifies++; return { ok: true }; } }),
 	respond: (res, status, body) => { res.writeHead(status, { "content-type": "application/json; charset=utf-8" }); res.end(JSON.stringify(body)); },
@@ -197,6 +215,58 @@ try {
 	await go("/approve/p-nosuchplan000", "dark");
 	check("an unknown plan's page says so", (await text("h1")) === "Plan not found.");
 	check("the audit verify ran at most once for all these page loads (10-minute cache)", verifies === 1, String(verifies));
+
+	// ---- roadmap 3.3 Task 3: the memory drafts page ----
+	await go("/approve/", "dark");
+	check("list view: the 'Memory drafts' section says how many drafts wait and links to the memory page",
+		/2 memory drafts wait/.test(await text(".memory-note") ?? "") && (await ev(`document.querySelector('.memory-note a').getAttribute("href")`)) === "/approve/memory", await text(".memory-note"));
+	for (const theme of ["light", "dark"]) { await go("/approve/memory", theme); await shot(`memory-${theme}`); }
+	const sec1 = `document.querySelectorAll("section.draft")[0]`;
+	check("memory page: the drafts in the broker's order (d1, d2), each with a checkbox, editable fields (textarea/input) and a dismiss button",
+		(await ev(`[...document.querySelectorAll("section.draft .draft-id")].map((x) => x.textContent.split(" ")[0]).join()`)) === "d1,d2"
+		&& (await ev(`${sec1}.querySelectorAll("textarea").length`)) === 3 && (await ev(`${sec1}.querySelectorAll("input[type=text]").length`)) === 5 && (await ev(`${sec1}.querySelectorAll("input[type=checkbox]").length`)) === 1);
+	const titleVal = await ev(`${sec1}.querySelector("textarea[name=title]").value`);
+	const causeVal = await ev(`${sec1}.querySelector("textarea[name=cause]").value`);
+	check("memory page: planted markup is inert text (the value holds '<script>' and '<img', no script ran, no element was made from it)",
+		titleVal.includes("<script>window.__pwned=1</script>") && titleVal.includes("<img src=x") && (await ev(`window.__pwned === undefined`)) && (await ev(`document.querySelectorAll("img").length`)) === 0
+		&& (await ev(`document.querySelectorAll("script").length`)) === 1, titleVal.slice(0, 120));
+	check("memory page: a right-to-left override in a draft (title, pattern, evidence) is shown as a visible escape, never applied",
+		titleVal.includes("safe\\u202eexe.txt") && (await ev(`${sec1}.querySelector("input[name=pattern]").value`)) === "planted \\u202epattern"
+		&& !(await ev(`document.body.textContent.includes("\u202e") || [...document.querySelectorAll("textarea,input")].some((x) => x.value.includes("\u202e"))`)), titleVal.slice(-30));
+	check("memory page: the 5,000-character cause is all there, in a textarea that wraps; nothing widens the page",
+		causeVal.length === 5000 && (await ev(`getComputedStyle(${sec1}.querySelector("textarea[name=cause]")).whiteSpace`)) === "pre-wrap"
+		&& (await ev(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`)), String(causeVal.length));
+	check("memory page (ruling): the evidence is shown as text under 'Backed by', with its plan ids, inert and escaped",
+		/backed by/i.test(await ev(`${sec1}.textContent`)) && (await ev(`${sec1}.querySelector(".evidence li").textContent`)).includes("<script>") && (await ev(`${sec1}.querySelector(".evidence li").textContent`)).includes("\\u202ereversed")
+		&& /p-pageevidence01/.test(await ev(`${sec1}.querySelector(".evidence-plans").textContent`)), await ev(`${sec1}.querySelector(".evidence li")?.textContent ?? ""`));
+	check("memory page: before a review the Touch ID button is disabled and the hash beside it is blank", (await ev(`document.querySelector(".confirm-row .btn.accent").disabled`)) && (await text(".purpose-hex")) === "--------");
+	// d1 is over the limits: the review is refused by the broker and the page says why; nothing is written.
+	await ev(`(document.querySelectorAll("section.draft .pick")[0].click(), true)`);
+	await click(".confirm-row .btn:not(.accent)"); await wait(900);
+	await shot("memory-refused-dark");
+	check("memory page: reviewing the planted draft is refused (over the limits) and the page says so; no entry written",
+		/Not ready/.test(await text("[role=status]") ?? "") && /title|cause/.test(await text("[role=status]") ?? "") && mem.verifyFile().count === 0, await text("[role=status]"));
+	// d2 alone, with an edit: review shows the hash's first 8 hex beside the Touch ID button; Touch ID confirms it.
+	await ev(`(document.querySelectorAll("section.draft .pick")[0].click(), document.querySelectorAll("section.draft .pick")[1].click(), true)`);
+	await ev(`(() => { const t = document.querySelectorAll("section.draft")[1].querySelector("textarea[name=title]"); t.value = "Disk fills when log rotation is masked"; t.dispatchEvent(new Event("input")); return true; })()`);
+	await click(".confirm-row .btn:not(.accent)"); await wait(900);
+	const want = contentHash([mem.validate({ match: { duty: "health", pattern: "disk filling on lab-db-01" }, title: "Disk fills when log rotation is masked", cause: "logrotate.timer was masked.", fix: "Unmask the timer.", plans: [], refs: [] }).content]);
+	for (const theme of ["dark"]) await shot(`memory-reviewed-${theme}`);
+	check("memory page: the review shows the content hash's first 8 hex beside the Touch ID button (the hash the broker binds) and freezes the fields",
+		(await text(".purpose-hex")) === want.slice(0, 8) && !(await ev(`document.querySelector(".confirm-row .btn.accent").disabled`)) && (await ev(`document.querySelectorAll("section.draft")[1].querySelector("textarea[name=title]").readOnly`)),
+		`${await text(".purpose-hex")} vs ${want.slice(0, 8)}`);
+	await click(".confirm-row .btn.accent"); await wait(1500);
+	const e1 = mem.allEntries()[0];
+	check("memory page: Touch ID (virtual authenticator) confirms the batch: one owner entry from d2 with the edited title, the assertion kept with this page's origin and purpose memory:d2:<hash>; d2 confirmed",
+		mem.verifyFile().count === 1 && e1?.author === "owner" && e1.draft === "d2" && e1.title === "Disk fills when log rotation is masked" && e1.assertion?.origin === ORIGIN && e1.assertion?.purpose === `memory:d2:${want}`
+		&& mem.getDraft("d2")?.status === "confirmed" && memWrites.length === 1 && /d2 → m1/.test(await text("[role=status]") ?? ""), `${await text("[role=status]")} ${JSON.stringify(e1 ?? null).slice(0, 160)}`);
+	// Dismiss d1 (no passkey).
+	await go("/approve/memory", "light");
+	await click("section.draft .btn.danger"); await wait(900);
+	check("memory page: dismissing a draft needs no Touch ID and the broker records it", mem.getDraft("d1")?.status === "dismissed" && /dismissed/.test(await text("[role=status]") ?? ""), await text("[role=status]"));
+	await go("/approve/memory", "dark");
+	check("memory page: with nothing open the page says so", (await text("h1")) === "No memory draft is waiting.");
+	await shot("memory-empty-dark");
 	// Approval follow-up F1/F3: the footer's words for the approval kinds, drawn by the page's own common.js renderAudit in the
 	// real page (its CSP on): proof-failed apart from key-missing, "intact" only for them, never for a broken chain; retired.
 	const foot = (v) => ev(`import("/approve/common.js").then((m) => { m.renderAudit(${JSON.stringify({ available: true, head: { seq: 41, hash16: "3f9c1e07b2d45a6e" }, count: 42, verify: v })}); return document.querySelector("#audit").textContent; })`);
@@ -212,7 +282,8 @@ try {
 	check("F3 footer: approvals on retired passkeys and an unreadable retired file are named", /2 approvals on retired passkeys/.test(fRt) && /retired passkey file unreadable/.test(fRt), fRt);
 	// The two refusals this check provokes on purpose are logged by Chrome as failed loads: the unknown plan's 404 and the
 	// first-use 409 of register-options. Anything else fails.
-	const expected = (p) => (/status of 404/.test(p) && /p-nosuchplan000/.test(p)) || (/status of 409/.test(p) && /\/ceremony\/passkeys\/register-options/.test(p));
+	const expected = (p) => (/status of 404/.test(p) && /p-nosuchplan000/.test(p)) || (/status of 409/.test(p) && /\/ceremony\/passkeys\/register-options/.test(p))
+		|| (/status of 400/.test(p) && /\/ceremony\/memory\/options/.test(p)); // Task 3: the planted draft's refused review
 	const real = problems.filter((p) => !expected(p));
 	check("no exceptions, console errors or CSP reports on any page (the deliberate 404 and first-use 409 aside)", real.length === 0, real.join(" | "));
 } finally {

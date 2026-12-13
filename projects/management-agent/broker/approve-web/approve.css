@@ -104,6 +104,21 @@ dl.rows { margin: 0; border-top: var(--rule); }
 .plans .meta { grid-column: 1 / -1; color: var(--muted); }
 .empty { color: var(--muted); padding: var(--sp-5) 0; border-top: var(--rule); border-bottom: var(--rule); }
 
+/* ---- memory drafts (roadmap 3.3 Task 3): model-written text in fields that wrap; nothing may widen the page ----------- */
+.draft { display: grid; gap: var(--sp-3); padding: var(--sp-4) 0; border-top: var(--rule); min-width: 0; }
+.draft .draft-id { font-family: var(--font-mono); font-size: 14px; overflow-wrap: anywhere; }
+.draft .draft-meta { overflow-wrap: anywhere; }
+.input.wide { max-width: none; }
+textarea.input { height: auto; min-height: var(--control-h); padding: var(--sp-2) var(--sp-3); line-height: 1.5; resize: vertical; white-space: pre-wrap; overflow-wrap: anywhere; }
+.input[readonly] { background: var(--inset); color: var(--ink-2); }
+.pick { width: 16px; height: 16px; accent-color: var(--accent); margin: 0; }
+.evidence { margin: 0; padding-left: var(--sp-5); font-family: var(--font-mono); font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; white-space: pre-wrap; }
+.evidence-plans { overflow-wrap: anywhere; }
+.confirm-row { border-top: var(--rule); padding-top: var(--sp-4); }
+/* The content hash's first 8 hex, beside the Touch ID button: what the owner's Touch ID signs. */
+.purpose-hex { font-family: var(--font-mono); font-size: 20px; letter-spacing: 0.02em; }
+.memory-note { display: grid; gap: var(--sp-2); }
+
 @media (max-width: 640px) {
   .display { font-size: 32px; }
   .digest .short { font-size: 36px; }

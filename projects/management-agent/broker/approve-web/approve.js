@@ -7,7 +7,7 @@
 //   Approve: POST options (the broker issues a challenge for approve:<id>:<digest> as the plan stands NOW) -> stop if that
 //   digest is not the one on screen -> navigator.credentials.get (Touch ID) -> POST approve -> the broker's answer shown.
 //   Deny: POST deny (no passkey; pending plans only, final review I3). Every broker string is set with textContent.
-import { $, api, assertWith, callout, el, fmtTime, initTheme, left, renderAudit } from "/approve/common.js";
+import { $, api, assertWith, callout, el, fmtTime, initTheme, left, renderAudit, visible } from "/approve/common.js";
 
 // Plain words for each verb (the console's labels, agent/web/approvals.js); destructive and emergency verbs in capitals.
 const VERB_LABEL = { vm_contain: "EMERGENCY STOP", vm_release: "release vm", vm_start: "start vm", vm_clean_shutdown: "shut down vm", vm_clean_reboot: "reboot vm",
@@ -20,11 +20,7 @@ const verbWords = (v) => VERB_LABEL[v] ?? String(v ?? "unknown action");
 const isDigest = (d) => /^[0-9a-f]{64}$/.test(String(d ?? ""));
 const PLAN_ID = /^\/approve\/(p-[a-z0-9]{10,40})$/;
 
-/** Fix round 1: control and bidi characters in a broker string made VISIBLE as escapes ("\u202e"), so an argument cannot
- *  reorder or hide text on the screen the owner reads before Touch ID: every C0 control but tab, DEL, the C1 controls, the
- *  marks U+200E/U+200F, the embeddings and overrides U+202A-U+202E and the isolates U+2066-U+2069. */
-export const visible = (t) => String(t).replace(/[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g,
-	(c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+// `visible` (control and bidi characters shown as escapes) lives in common.js since roadmap 3.3 Task 3: the memory page uses it too.
 
 /** Task 5 (deferred Task 3 minor): a broker string for the screen, made visible; nothing at all for a missing one (a plan with
  *  no summary showed "undefined"). */
@@ -58,13 +54,21 @@ async function showList() {
 	const plans = [...(j.plans ?? [])].sort((a, b) => String(b.created).localeCompare(String(a.created)));
 	const head = [el("p", "label muted", "| waiting for you"), el("h1", "display", plans.length ? `${plans.length} plan${plans.length === 1 ? "" : "s"} to decide.` : "Nothing to decide."),
 		el("p", "lede", "Each plan is shown from the broker's own record. Open one to read it in full, compare its digest with the console card, and approve it with Touch ID here.")];
-	if (!plans.length) { $("#view").replaceChildren(...head, el("p", "empty label", "no plan is waiting for the owner")); return; }
+	// Roadmap 3.3 Task 3: the "Memory drafts" section: how many drafts wait (the count only; the drafts themselves, model-written
+	// text, are shown on their own page). A broker without memory, or one that cannot read it, shows nothing here.
+	let memory = null;
+	try { const mj = await api("/ceremony/memory/drafts"); const n = (mj.drafts ?? []).length;
+		memory = el("section", "memory-note", undefined, el("div", "section-label", "memory drafts"),
+			el("p", "body-sm", n ? `${n} memory draft${n === 1 ? "" : "s"} wait${n === 1 ? "s" : ""} for you to confirm or dismiss.` : "No memory draft is waiting."),
+			Object.assign(el("a", "label", "[M] memory drafts →"), { href: "/approve/memory" }));
+	} catch { memory = null; }
+	if (!plans.length) { $("#view").replaceChildren(...head, el("p", "empty label", "no plan is waiting for the owner"), ...(memory ? [memory] : [])); return; }
 	const list = el("ul", "plans", undefined, plans.map((p) => el("li", "", undefined,
 		// Task 5: every broker string here is made visible too: an unknown verb's own text (verbWords' fallback) and the
 		// plan store's `starts` hint, like the summary.
 		Object.assign(el("a", "", undefined, el("span", "what", visible(verbWords(p.verb))), el("span", "hex", isDigest(p.digest) ? p.digest.slice(0, 8) : "--------"),
 			el("span", "summary", shown(p.summary)), el("span", "meta label nocase", `${visible(p.id)} · expires ${fmtTime(p.expires)} (${left(p.expires)})${p.starts ? ` · starts ${visible(p.starts)}` : ""}`)), { href: `/approve/${p.id}` }))));
-	$("#view").replaceChildren(...head, list);
+	$("#view").replaceChildren(...head, list, ...(memory ? [memory] : []));
 }
 
 async function showPlan(id) {
@@ -142,6 +146,7 @@ document.addEventListener("keydown", (ev) => {
 	if (ev.metaKey || ev.ctrlKey || ev.altKey || /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName ?? "")) return;
 	if (ev.key === "t") $("#theme")?.click();
 	if (ev.key === "p") location.href = "/approve/passkeys";
+	if (ev.key === "m") location.href = "/approve/memory";
 });
 const m = location.pathname.match(PLAN_ID);
 (m ? showPlan(m[1]) : showList()).catch(fail);

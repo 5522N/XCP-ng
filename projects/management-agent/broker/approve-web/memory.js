@@ -1,0 +1,210 @@
+// memory.js: the broker's memory drafts page (roadmap 3.3, Task 3), at /approve/memory.
+//
+// The open drafts come from GET /ceremony/memory/drafts, in the broker's draft-id order (d2 before d10), which this page keeps.
+// Drafts are model-written text (triage reads guest output) or Claude Code's: every string is put on the page with textContent,
+// or as the VALUE of a <textarea>/<input> (never markup), with control and bidi characters shown as escapes (common.js visible),
+// so planted markup stays inert text and a right-to-left override cannot reorder what the owner reads.
+//
+// Two steps, so the owner signs exactly what the broker will store:
+//   1. Review: POST /ceremony/memory/options with the selected drafts and their edited fields. The broker answers with the
+//      contents as it will store them (cleaned) and the content hash; the page writes them back into the fields. If the
+//      cleaning changed anything, the page says so and asks for another review; otherwise it freezes the fields and shows the
+//      hash's first 8 hex beside the Touch ID button.
+//   2. Confirm: navigator.credentials.get (Touch ID) for that challenge, then POST /ceremony/memory/confirm with the same drafts.
+// Dismissing an open draft needs no passkey (POST /ceremony/memory/drafts/<id>/dismiss). Nothing here can act on the host.
+import { $, api, assertWith, callout, el, fmtTime, initTheme, left, renderAudit, visible } from "/approve/common.js";
+
+/** A list typed into one field ("a, b c") as its items. */
+const split = (s) => String(s ?? "").split(/[\s,]+/).filter(Boolean);
+/** The parts of a content that the owner can see and edit, in one comparable form. */
+const proj = (c) => JSON.stringify([c?.match?.fingerprints ?? [], c?.match?.duty ?? "", c?.match?.pattern ?? "", c?.match?.subject ?? "", c?.title ?? "", c?.cause ?? "", c?.fix ?? "", c?.plans ?? []]);
+
+let drafts = [];       // the drafts as the broker listed them
+let forms = new Map(); // draft id -> { pick, fields: { name: element }, kind }
+let prepared = null;   // { options, sent, hash } after a review that the broker answered with unchanged contents
+
+/** One labelled field: a <textarea> (multi-line, wraps) or an <input>; its value set as text, never markup. */
+function field(label, name, value, multi, rows = 3) {
+	const id = `f-${Math.random().toString(36).slice(2, 10)}`;
+	const box = multi ? el("textarea", "input wide") : el("input", "input wide");
+	box.id = id; box.name = name; box.spellcheck = false;
+	if (multi) box.rows = rows; else box.type = "text";
+	box.value = value;
+	const lab = el("label", "", label); lab.htmlFor = id;
+	return { wrap: el("div", "field", undefined, lab, box), box };
+}
+
+/** Read-only labelled rows (a retract draft's content, which cannot be edited). */
+function rows(pairs) {
+	return el("dl", "rows", undefined, pairs.map(([k, v]) => el("div", "meta-row", undefined, el("dt", "", k), el("dd", "", visible(v, true)))));
+}
+
+function draftBlock(x) {
+	const pick = el("input", "pick"); pick.type = "checkbox"; pick.value = x.id; pick.setAttribute("aria-label", `select ${x.id}`);
+	const src = x.source ?? {};
+	const head = el("div", "row", undefined, pick,
+		el("span", "draft-id", visible(`${x.id} · ${x.kind}${x.target ? ` of ${x.target}` : ""}`)),
+		el("span", `tag ${x.kind === "retract" ? "bad" : x.kind === "supersede" ? "warn" : ""}`, x.kind));
+	const meta = el("p", "label nocase muted draft-meta", visible(`from ${src.by ?? "?"} · conversation ${src.conversation ?? "?"}${src.submission !== undefined ? ` · submission ${src.submission}` : ""} · filed ${fmtTime(x.at)} · expires ${fmtTime(x.expires)} (${left(x.expires)})`));
+	const parts = [head, meta];
+	const f = {};
+	if (x.reason) parts.push(rows([["reason", x.reason]]));
+	if (x.kind === "retract") {
+		parts.push(el("p", "body-sm", `Confirming this retracts ${visible(x.target ?? "?")}: triage stops seeing it. Its content, repeated:`),
+			rows([["title", x.title], ["cause", x.cause], ["fix", x.fix || "—"], ["match", JSON.stringify(x.match ?? {})], ["plans", (x.plans ?? []).join(", ") || "—"]]));
+	} else {
+		const m = x.match ?? {};
+		const add = (label, name, value, multi, r) => { const q = field(label, name, value, multi, r); f[name] = q.box; parts.push(q.wrap); };
+		add(`title (at most ${limits.title})`, "title", visible(x.title ?? ""), true, 2);
+		add(`cause (at most ${limits.cause})`, "cause", visible(x.cause ?? "", true), true, 6);
+		add(`fix (at most ${limits.fix})`, "fix", visible(x.fix ?? "", true), true, 4);
+		add("plans (plan ids)", "plans", visible((x.plans ?? []).join(", ")), false);
+		add("match · fingerprints", "fingerprints", visible((m.fingerprints ?? []).join(", ")), false);
+		add("match · duty", "duty", visible(m.duty ?? ""), false);
+		add("match · pattern", "pattern", visible(m.pattern ?? ""), false);
+		add("match · subject", "subject", visible(m.subject ?? ""), false);
+	}
+	if ((x.refs ?? []).length) parts.push(rows([["refs", x.refs.join(", ")]]));
+	// Controller's ruling (Task 5 review): what backs the draft, as text only, under "Backed by". Never part of the entry.
+	const ev = x.evidence;
+	if (ev && ((ev.alerts ?? []).length || (ev.plans ?? []).length)) {
+		parts.push(el("div", "section-label", "backed by"),
+			el("ul", "evidence", undefined, (ev.alerts ?? []).map((a) => el("li", "", visible(a)))),
+			...((ev.plans ?? []).length ? [el("p", "label nocase evidence-plans", visible(`plans: ${ev.plans.join(", ")}`))] : []));
+	}
+	const dismiss = el("button", "btn danger", "dismiss"); dismiss.type = "button";
+	dismiss.addEventListener("click", () => dismissDraft(x.id, dismiss));
+	parts.push(el("div", "row", undefined, dismiss));
+	forms.set(x.id, { pick, fields: f, kind: x.kind });
+	pick.addEventListener("change", () => unprepare());
+	for (const b of Object.values(f)) b.addEventListener("input", () => unprepare());
+	return el("section", "draft", undefined, ...parts);
+}
+
+let limits = { title: 100, cause: 1000, fix: 1000, batch: 20 };
+const out = el("div", "", undefined); out.setAttribute("role", "status");
+const review = el("button", "btn", "review selected"); review.type = "button";
+const confirm = el("button", "btn accent", "confirm with touch id"); confirm.type = "button"; confirm.disabled = true;
+const hex = el("span", "purpose-hex", "--------"); hex.title = "first 8 hex of the content hash your Touch ID signs";
+
+/** A draft's edited content as the page sends it (a retract sends none). */
+function contentOf(id) {
+	const g = forms.get(id);
+	if (!g || g.kind === "retract") return undefined;
+	const f = g.fields;
+	const match = {};
+	const fps = split(f.fingerprints.value);
+	if (fps.length) match.fingerprints = fps;
+	if (f.duty.value.trim()) match.duty = f.duty.value.trim();
+	if (f.pattern.value.trim()) match.pattern = f.pattern.value;
+	if (f.subject.value.trim()) match.subject = f.subject.value;
+	return { match, title: f.title.value, cause: f.cause.value, fix: f.fix.value, plans: split(f.plans.value) };
+}
+/** Put the broker's cleaned content back into a draft's fields. */
+function writeBack(id, c) {
+	const g = forms.get(id);
+	if (!g || g.kind === "retract" || !c) return;
+	const f = g.fields;
+	f.title.value = c.title ?? ""; f.cause.value = c.cause ?? ""; f.fix.value = c.fix ?? ""; f.plans.value = (c.plans ?? []).join(", ");
+	f.fingerprints.value = (c.match?.fingerprints ?? []).join(", "); f.duty.value = c.match?.duty ?? ""; f.pattern.value = c.match?.pattern ?? ""; f.subject.value = c.match?.subject ?? "";
+}
+/** Freeze or free the fields and the selection (frozen while a reviewed batch waits for Touch ID). */
+function freeze(on) {
+	for (const g of forms.values()) { g.pick.disabled = on; for (const b of Object.values(g.fields)) b.readOnly = on; }
+	review.textContent = on ? "edit again" : "review selected";
+}
+function unprepare() {
+	if (!prepared) return;
+	prepared = null; confirm.disabled = true; hex.textContent = "--------"; freeze(false);
+}
+const selected = () => [...forms.entries()].filter(([, g]) => g.pick.checked).map(([id]) => id);
+
+async function doReview() {
+	if (prepared) { unprepare(); out.replaceChildren(); return; }
+	const ids = selected();
+	if (!ids.length) { out.replaceChildren(callout("warn", "nothing selected", "Tick the drafts to confirm first.")); return; }
+	review.disabled = true;
+	try {
+		const sent = ids.map((id) => ({ id, ...(forms.get(id)?.kind === "retract" ? {} : { content: contentOf(id) }) }));
+		const o = await api("/ceremony/memory/options", { drafts: sent });
+		const back = new Map((o.drafts ?? []).map((x) => [x.id, x]));
+		let changed = [];
+		for (const s of sent) {
+			if (s.content === undefined) continue;
+			const c = back.get(s.id)?.content;
+			if (proj(c) !== proj(s.content)) changed.push(s.id);
+			writeBack(s.id, c);
+		}
+		if (changed.length) {
+			out.replaceChildren(callout("warn", "cleaned", `The broker will store ${changed.join(", ")} as now shown (it removed or folded some characters). Read the fields again, then review again. Nothing was confirmed.`));
+			return;
+		}
+		prepared = { options: o, sent: (o.ids ?? []).map((id) => ({ id, ...(back.get(id)?.kind === "retract" ? {} : { content: back.get(id)?.content }) })), hash: o.purpose_hash };
+		hex.textContent = String(o.purpose_hash ?? "").slice(0, 8);
+		confirm.disabled = false; freeze(true);
+		out.replaceChildren(callout("note", "review", `${o.ids.length} draft${o.ids.length === 1 ? "" : "s"} (${o.ids.join(", ")}), content ${hex.textContent}. Confirm with Touch ID within two minutes, or edit again.`));
+	} catch (e) {
+		out.replaceChildren(callout("error", "refused", `Not ready: ${e.message}`));
+	} finally { review.disabled = false; }
+}
+
+async function doConfirm() {
+	if (!prepared) return;
+	confirm.disabled = true; review.disabled = true;
+	const p = prepared;
+	try {
+		if (!window.PublicKeyCredential) throw new Error("this browser has no WebAuthn: use Safari or Chrome on this Mac");
+		out.replaceChildren(callout("note", "touch id", `Confirm with Touch ID: content ${p.hash.slice(0, 8)}…`));
+		const assertion = await assertWith(p.options);
+		const r = await api("/ceremony/memory/confirm", { drafts: p.sent, assertion });
+		const pairs = (r.entries ?? []).map((e) => `${e.draft} → ${e.id} (${e.kind}${e.target ? ` of ${e.target}` : ""})`).join(", ");
+		out.replaceChildren(callout("ok", "confirmed", `The broker wrote ${pairs}, content ${String(r.purpose_hash ?? "").slice(0, 8)}. Triage sees them from now on.`));
+		prepared = null;
+		setTimeout(() => load().catch(fail), 1500);
+	} catch (e) {
+		const why = e.name === "NotAllowedError" ? `Touch ID was cancelled, timed out or not allowed (${e.message}). Nothing was confirmed.`
+			: e.name === "SecurityError" ? `The browser refused the passkey here (${e.message}). Open this page at http://localhost:8471/approve/memory.`
+			: `Not confirmed: ${e.message}`;
+		out.replaceChildren(callout("error", "refused", why));
+		unprepare();
+	} finally { review.disabled = false; }
+}
+
+async function dismissDraft(id, btn) {
+	btn.disabled = true;
+	try {
+		await api(`/ceremony/memory/drafts/${id}/dismiss`, {});
+		out.replaceChildren(callout("ok", "dismissed", `Draft ${id} dismissed. Nothing was written to the memory.`));
+		setTimeout(() => load().catch(fail), 1500);
+	} catch (e) { out.replaceChildren(callout("error", "refused", `Not dismissed: ${e.message}`)); btn.disabled = false; }
+}
+
+async function load() {
+	const j = await api("/ceremony/memory/drafts");
+	renderAudit(j.audit);
+	limits = { ...limits, ...(j.limits ?? {}) };
+	drafts = j.drafts ?? [];
+	forms = new Map(); prepared = null; confirm.disabled = true; hex.textContent = "--------";
+	const n = drafts.length;
+	const head = [el("p", "label muted", "| memory drafts"), el("h1", "display", n ? `${n} draft${n === 1 ? "" : "s"} to confirm.` : "No memory draft is waiting."),
+		el("p", "lede", "A draft becomes an entry that triage cites only when you confirm it here with Touch ID. Drafts are written by the agent from what it read, so read every word: edit the match, title, cause, fix and plans as needed, tick the drafts, review, then confirm the batch.")];
+	if (!n) { $("#view").replaceChildren(...head, Object.assign(el("a", "label", "← approvals"), { href: "/approve/" })); return; }
+	const blocks = drafts.map(draftBlock);
+	const controls = el("div", "row confirm-row", undefined, review, confirm, el("span", "label muted", "content"), hex);
+	$("#view").replaceChildren(...head, ...blocks, controls, out,
+		el("p", "body-sm", "The broker stores exactly the reviewed text and checks your Touch ID itself; the agent cannot change what you confirm here. Memory informs triage; it never acts."),
+		Object.assign(el("a", "label", "← approvals"), { href: "/approve/" }));
+}
+
+function fail(e) { $("#view").replaceChildren(el("p", "label muted", "| error"), callout("error", "error", e?.message ?? String(e))); }
+
+review.addEventListener("click", () => { doReview().catch(fail); });
+confirm.addEventListener("click", () => { doConfirm().catch(fail); });
+initTheme();
+document.addEventListener("keydown", (ev) => {
+	if (ev.metaKey || ev.ctrlKey || ev.altKey || /^(INPUT|TEXTAREA)$/.test(document.activeElement?.tagName ?? "")) return;
+	if (ev.key === "t") $("#theme")?.click();
+	if (ev.key === "a") location.href = "/approve/";
+	if (ev.key === "p") location.href = "/approve/passkeys";
+});
+load().catch(fail);

@@ -33,9 +33,9 @@ import { fileURLToPath } from "node:url";
 /** The PLAN.md phase this broker is built through. /v1/ping and the start-up line both read it (agent-main E002: they
  *  said "phase 5" while the agent's AGENT_PHASE said 8). Raise it when a later phase is built, as AGENT_PHASE. */
 export const BROKER_PHASE = 13;
-import { createWebAuthn, ORIGIN_BROKER, retiredFileOf, RP_ID, seenFileOf, WebAuthnError } from "./webauthn.ts";
+import { challengeFor, createWebAuthn, ORIGIN_BROKER, retiredFileOf, RP_ID, seenFileOf, WebAuthnError } from "./webauthn.ts";
 // Roadmap 3.2 Task 3: the broker's approval page and its tokenless /ceremony/ routes (ceremony.ts), and their checks.
-import { auditFooterSource, CEREMONY_HOST, createCeremony, isCeremonyPath } from "./ceremony.ts";
+import { auditFooterSource, CEREMONY_HOST, createCeremony, DISMISS_PUSH_TITLE, isCeremonyPath, type CeremonyMemory } from "./ceremony.ts";
 import { ceremonySelftest, headersOk, rawHttp, softAssertion, softKey, softRegistration } from "./ceremony-selftest.ts";
 import { ADMIN_OWNER, createPlans, LIMITS, OWNER_RE, planDigest, QUOTA, RESERVED_OWNERS } from "./plans.ts";
 import { backupListFacts, createRestores, readRestoreScreenshot, restorePolicy, type RestoreFacts } from "./restores.ts";
@@ -71,8 +71,8 @@ import { autopilotSelftest } from "./autopilot-selftest.ts";
 import { plansSelftest } from "./plans-selftest.ts";
 import { webauthnSelftest } from "./webauthn-selftest.ts";
 // Roadmap 3.2 Task 2: the signed, hash-chained audit trail (audit.ts) and its checks.
-import { activityPlanIds, anchorText, buildMemoryRecord, createAudit, entryContent, ZERO_HASH, loadAuditKey, memoryFileViewOf, parseAnchors, publicPem, type Audit, type MemoryAuditInput, type PasskeyApproval } from "./audit.ts";
-import { contentHash, createMemory, MemoryError, MATCH_ALERTS_MAX, type MemoryContent, type MemoryEntry, type MemoryKind, type MemoryMeta, type MemoryStore } from "./memory.ts";
+import { activityPlanIds, anchorText, buildMemoryRecord, createAudit, entryContent, memoryPurpose, ZERO_HASH, loadAuditKey, memoryFileViewOf, parseAnchors, publicPem, type Audit, type MemoryAuditInput, type PasskeyApproval } from "./audit.ts";
+import { compareDraftIds, contentHash, createMemory, MemoryError, MATCH_ALERTS_MAX, sortDraftIds, type MemoryContent, type MemoryEntry, type MemoryKind, type MemoryMeta, type MemoryStore } from "./memory.ts";
 import { deriveSealKey } from "./policyseal.ts";
 import { auditSelftest } from "./audit-selftest.ts";
 import { maintenanceSelftest } from "./maintenance-selftest.ts";
@@ -2318,6 +2318,9 @@ export const MEMORY_CUT_MAX = 20;
 /** Fix round 2: the push when writes stop over uncovered entries that may not be cut (fixed text, no entry text). */
 export const MEMORY_HALT_PUSH_TITLE = "Memory writes stopped";
 export const MEMORY_HALT_PUSH_TEXT = "Memory store holds entries no audit record covers; writes stopped";
+/** Task 3 (Task 2 review minor): the same push when the entries file holds FEWER entries than the audit trail names, or the
+ *  chain cannot be read (so coverage is unknown). Fixed text, no entry text. */
+export const MEMORY_HALT_PUSH_TEXT_MISMATCH = "Memory store does not match the audit trail; writes stopped";
 /** The halt already reported (LOG.md and push once per distinct state, never once per request). */
 let memoryHaltNoted = "";
 /**
@@ -2341,7 +2344,7 @@ export function memoryAssess(): { verdict: "ok" | "cut" | "withhold" | "broken";
 	if (v.count === cov.covered) return { verdict: "ok", covered: cov.covered, count: v.count, why: "" };
 	const n = v.count - cov.covered;
 	const blocked = audit ? audit.memoryBlocked() : "no audit key";
-	const why = !cov.whole ? "the audit chain was not read whole from an existing file at start (missing, empty, torn or started fresh), so its coverage cannot be trusted for a cut"
+	const why = !cov.whole ? "the audit chain was not read whole from an existing file at start (missing, empty, torn, started fresh, or behind LOG.md's last anchor), so its coverage cannot be trusted for a cut"
 		: blocked ? `the audit trail is blocked (${scrub(blocked).slice(0, 120)})`
 		: n > MEMORY_CUT_MAX ? `${n} entries are uncovered, more than one write's worth (${MEMORY_CUT_MAX})` : "";
 	return why ? { verdict: "withhold", covered: cov.covered, count: v.count, why: `entries.jsonl holds ${n} entr${n === 1 ? "y" : "ies"} no audit record covers, and ${why}` }
@@ -2361,11 +2364,15 @@ export async function memoryRepair(when: string): Promise<string | null> {
 	if (a.verdict === "broken") return a.why;
 	if (a.verdict === "withhold") {
 		const key = `${a.covered}:${a.count}:${a.why}`;
-		if (a.count > (a.covered ?? 0) && memoryHaltNoted !== key) {
+		// Task 3 (Task 2 review minor): every withheld state is reported once (one LOG.md line, one push per distinct state):
+		// uncovered entries that may not be cut, a file holding FEWER entries than the trail names, and a chain that cannot be
+		// read. Only "no memory store at all" (memory is null: the broker could not create it) stays silent here.
+		if (memory && memoryHaltNoted !== key) {
 			memoryHaltNoted = key;
 			console.error(`${new Date().toISOString()} memory: writes stopped (${when}): ${a.why}`);
 			await logmd(`Memory writes stopped** (broker, ${when}): ${a.why}. Nothing was cut; the owner must look.`).catch(() => false);
-			void Promise.resolve(pushSender().send(0, MEMORY_HALT_PUSH_TITLE, MEMORY_HALT_PUSH_TEXT)).catch(() => {});
+			const text = a.covered !== null && a.count > a.covered ? MEMORY_HALT_PUSH_TEXT : MEMORY_HALT_PUSH_TEXT_MISMATCH;
+			void Promise.resolve(pushSender().send(0, MEMORY_HALT_PUSH_TITLE, text)).catch(() => {});
 		}
 		return a.why;
 	}
@@ -2415,8 +2422,11 @@ export async function memoryWrite(items: MemoryWriteItem[],
 	const m = MEM();
 	// Fix round 2: an owner batch is one item per confirmed draft, in the same order as rec.drafts (the purpose binds only
 	// the sorted set; this binds each entry to its own draft).
-	if (rec.author === "owner" && (items.length !== rec.drafts.length || items.some((it, i) => it.meta?.draft !== rec.drafts[i]))) {
-		throw new VerbError(400, "each entry's draft id must equal the confirmed drafts, in the same order; nothing was written");
+	// Task 3: rec.drafts must itself be in THE draft order (memory.ts compareDraftIds: d2 before d10) with no duplicate, the
+	// order the purpose names them in, so the entries are written in the order the owner's Touch ID covered.
+	if (rec.author === "owner" && (!Array.isArray(rec.drafts) || sortDraftIds(rec.drafts).join(",") !== rec.drafts.join(",")
+		|| items.length !== rec.drafts.length || items.some((it, i) => it.meta?.draft !== rec.drafts[i]))) {
+		throw new VerbError(400, "each entry's draft id must equal the confirmed drafts, in draft-id order (d2 before d10) with none twice; nothing was written");
 	}
 	const lines = memoryCall(() => m.prepare(items));
 	if (!lines.length) return lines;
@@ -2455,11 +2465,21 @@ async function memoryDraftWrite(b: any, by: "triage" | "claude-code"): Promise<{
 		// A broken entries file refuses every write, drafts too (ruling 3): nothing is added beside a file the owner must look at.
 		const v = m.verifyFile();
 		if (!v.ok) throw new MemoryError(500, `memory file is broken: ${v.why}`);
-		// The agent files new-entry drafts only; Claude Code may also draft a supersede or retract for the owner's Touch ID.
-		if (by === "triage") return { id: m.addDraft(contentOf(b), source).id };
+		// Task 3 (controller's ruling from Task 5's review): both routes take an optional top-level `evidence: { alerts, plans }`
+		// (stored on the draft for the owner's page only; never in the entry or the purpose hash).
+		const evidence = b?.evidence;
+		// The agent files new-entry drafts and, since Task 3, supersede drafts (`kind: "supersede"`, `target: "m<n>"` a current
+		// entry, `reason` at most 500 characters): never a retract (the owner or Claude Code retracts). One open supersede draft
+		// per target (memory.ts addDraft: 409 "a supersede draft for m<n> is already open").
+		if (by === "triage") {
+			if (b?.kind === undefined || b.kind === "entry") return { id: m.addDraft(contentOf(b), source, { evidence }).id };
+			if (b.kind !== "supersede") throw new MemoryError(400, "kind must be entry or supersede on this route");
+			return { id: m.addDraft(contentOf(b), source, { kind: "supersede", target: b?.target, ...(b?.reason !== undefined ? { reason: b.reason } : {}), evidence }).id };
+		}
+		// Claude Code may also draft a supersede or retract for the owner's Touch ID.
 		const kind: MemoryKind = b?.kind === "supersede" || b?.kind === "retract" ? b.kind : "entry";
 		if (b?.kind !== undefined && b.kind !== kind) throw new MemoryError(400, "kind must be entry, supersede or retract");
-		return { id: m.addDraft(kind === "retract" ? null : contentOf(b), source, { kind, ...(kind !== "entry" ? { target: b?.target } : {}), ...(b?.reason !== undefined ? { reason: b.reason } : {}) }).id };
+		return { id: m.addDraft(kind === "retract" ? null : contentOf(b), source, { kind, ...(kind !== "entry" ? { target: b?.target } : {}), ...(b?.reason !== undefined ? { reason: b.reason } : {}), evidence }).id };
 	});
 }
 /** POST /v1/admin/memory/{add,supersede,retract}: one Claude Code entry, 201 { id }. Bodies: add = MemoryContent; supersede =
@@ -2503,6 +2523,52 @@ async function adminHandle(req: IncomingMessage, res: ServerResponse, url: URL, 
  *  files of `planDir`; text goes through the broker's scrubber before storage. */
 function memoryStoreAt(dir: string, planDir: string): MemoryStore {
 	return createMemory(dir, { now: () => new Date(), scrub: (t: string) => scrub(t), planExists: (id: string) => /^p-[a-z0-9]{10,40}$/.test(id) && existsSync(join(planDir, `${id}.json`)) });
+}
+/** Roadmap 3.3 Task 3: the memory store as the broker page's confirm routes use it (ceremony.ts CeremonyMemory): the store's
+ *  own calls, and memoryWrite as the write. Exported for the self-test. */
+export function ceremonyMemoryOf(m: MemoryStore): CeremonyMemory {
+	return { openDrafts: () => m.openDrafts(), getDraft: (id: string) => m.getDraft(id), validate: (c: unknown) => m.validate(c),
+		setDraft: (id, status) => m.setDraft(id, status), allEntries: () => m.allEntries(),
+		write: (items, rec) => memoryWrite(items as MemoryWriteItem[], rec as any) };
+}
+/** Roadmap 3.3 Task 3: the daily nudge while drafts wait for the owner: at most once per this long. */
+export const MEMORY_NUDGE_EVERY_MS = 24 * 3600_000;
+/** The nudge's fixed title (the COUNT only: never a draft's id or text, which the model wrote) and text. */
+export const memoryNudgeTitle = (n: number) => `Memory drafts waiting: ${n}`;
+export const MEMORY_NUDGE_TEXT = "Open the broker's approval page to confirm or dismiss them.";
+/**
+ * Is the nudge due? Only while drafts are open, at least MEMORY_NUDGE_EVERY_MS after the last one (`last`: epoch ms, or null
+ * for never), and only between 09:00 and 21:30 local (the owner's quiet hours: a phone push at night for a note that can wait
+ * is noise). Pure; exported for the self-test.
+ */
+export function memoryNudgeDue(open: number, last: number | null, now: Date): boolean {
+	if (!(open > 0)) return false;
+	if (last !== null && Number.isFinite(last) && now.getTime() - last < MEMORY_NUDGE_EVERY_MS) return false;
+	const minutes = now.getHours() * 60 + now.getMinutes();
+	return minutes >= 9 * 60 && minutes < 21 * 60 + 30;
+}
+/**
+ * The nudge's minute tick: reads the open drafts' count from the store and the last nudge's time from `file` (JSON { at }),
+ * and when due writes the new time FIRST (mode 600; a failed write sends nothing, so a broken disk cannot make it push every
+ * minute) and then pushes the fixed text. Never throws (a broken drafts file or an unreadable stamp means no push this minute;
+ * an unreadable stamp is treated as "pushed just now" for safety, never as "never"). Returns whether it pushed. Memory never
+ * acts: this only tells the owner that drafts wait.
+ */
+export async function memoryNudgeTick(file: string, now: Date = new Date()): Promise<boolean> {
+	try {
+		if (!memory) return false;
+		const open = memory.openDrafts().length;
+		let last: number | null = null;
+		if (existsSync(file)) {
+			try { const j = JSON.parse(readFileSync(file, "utf8")); last = typeof j?.at === "string" && Number.isFinite(Date.parse(j.at)) ? Date.parse(j.at) : now.getTime(); }
+			catch { last = now.getTime(); }
+		}
+		if (!memoryNudgeDue(open, last, now)) return false;
+		mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+		writeFileSync(file, `${JSON.stringify({ at: now.toISOString() })}\n`, { mode: 0o600 });
+		void Promise.resolve(pushSender().send(0, memoryNudgeTitle(open), MEMORY_NUDGE_TEXT)).catch(() => {});
+		return true;
+	} catch { return false; }
 }
 /** The audit verify's reader of the memory file (controller ruling 1): the store's own reader, through memoryFileViewOf. */
 const auditMemoryView = () => { if (!memory) throw new Error("the incident memory is not loaded"); return memoryFileViewOf(memory); };
@@ -2656,6 +2722,9 @@ export const ROUTE_PATHS = ["/v1/ping", "/v1/vms", "/v1/vms/xo", "/v1/host", "/v
 const ceremony = createCeremony({
 	plans: () => P() as any,
 	wa: () => wa,
+	// Roadmap 3.3 Task 3: the owner's memory confirmations write through memoryWrite, the ONE memory write path (audit gate,
+	// content hash against what the Touch ID signed, one audit memory record per batch, cut back on failure).
+	memory: () => (memory ? ceremonyMemoryOf(memory) : null),
 	// The footer: the head and count from memory; the full verify (key.pub, the passkey store, LOG.md's anchors) at most once
 	// per 10 minutes (ceremony.ts caches it).
 	audit: () => (audit ? auditFooterSource(audit, passkeyVerifyInput) : null),
@@ -3052,6 +3121,11 @@ async function memoryRouteChecks(check: (n: string, ok: boolean, d?: string) => 
 			await noCut("an empty chain file", join(d2, "audit", "s-empty.jsonl"));
 			writeFileSync(join(d2, "audit", "s-torn.jsonl"), Buffer.concat([chainBase, Buffer.from('{"v":1,"seq":9')]));
 			await noCut("a chain with a torn last line", join(d2, "audit", "s-torn.jsonl"));
+			// Task 3 (Task 2 review minor): a WHOLE chain whose head is below LOG.md's last anchor (rolled back across a daily anchor):
+			// not whole for the cut, so the uncovered line is kept and writes stop.
+			writeFileSync(join(d2, "audit", "s-behind.jsonl"), chainBase);
+			const behindSeq = chainBase.toString("utf8").trim().split("\n").length + 4;
+			await noCut("a whole chain behind LOG.md's last anchor (seq above its head)", join(d2, "audit", "s-behind.jsonl"), `## 2026-12-13\n\n**09:00 ${anchorText({ seq: behindSeq, hash: "b".repeat(64) })}\n`);
 			// The whole, intact chain with ONE uncovered line: cut, after the line is set aside; the verify is intact again.
 			const a3 = createAudit({ file: chainFile, pubFile: join(d2, "audit", "key.pub"), key: k2, planDir: join(d2, "plans"), scrub: (t: string) => scrub(t),
 				logmd: async () => true, logText: () => "", warn: () => {}, memory: auditMemoryView, verifyCacheMs: 0 });
@@ -3078,6 +3152,30 @@ async function memoryRouteChecks(check: (n: string, ok: boolean, d?: string) => 
 			check(`fix round 2 (N1): ${MEMORY_CUT_MAX + 1} uncovered lines behind a whole chain (an older backup): no cut, writes 503, reads 503, one "writes stopped" push`,
 				r21 !== null && /more than one write/.test(r21) && readFileSync(ef2).equals(bytes21) && w21.status === 503 && rd21.status === 503
 					&& pushes.slice(pushes21).filter((t) => t === MEMORY_HALT_PUSH_TITLE).length === 1, `${r21} ${w21.status} ${rd21.status} ${pushes.slice(pushes21).join("|")}`);
+			// Task 3 (Task 2 review minor): the halt is also noted (one push, once per state) when the file holds FEWER entries than
+			// the trail names, and when the chain cannot be read.
+			const fullBytes = readFileSync(ef2);
+			const firstLine = fullBytes.subarray(0, fullBytes.indexOf(0x0a) + 1);
+			try {
+				writeFileSync(ef2, firstLine); // m1 only, while the trail covers m1 and m2
+				memoryHaltNoted = "";
+				const pF = pushes.length;
+				const rF1 = await memoryRepair("selftest start"), rF2 = await memoryRepair("selftest start");
+				check("Task 3 minor: a file holding FEWER entries than the audit trail names stops writes with ONE push (once per state, not per call), nothing cut",
+					rF1 !== null && rF2 !== null && /holds 1 entries but the audit trail names 2/.test(rF1) && readFileSync(ef2).equals(firstLine)
+						&& pushes.slice(pF).filter((t) => t === MEMORY_HALT_PUSH_TITLE).length === 1, `${rF1} | ${pushes.slice(pF).join("|")}`);
+			} finally { writeFileSync(ef2, fullBytes); }
+			{
+				writeFileSync(join(d2, "audit", "s-unread.jsonl"), Buffer.concat([chainBase, Buffer.from('{"v":1,"seq":9')]));
+				const au = createAudit({ file: join(d2, "audit", "s-unread.jsonl"), pubFile: join(d2, "audit", "key.pub"), key: null, keyNote: "no key (selftest)", planDir: join(d2, "plans"),
+					scrub: (t: string) => scrub(t), logmd: async () => true, logText: () => "", warn: () => {}, memory: auditMemoryView, verifyCacheMs: 0 });
+				au.start(); audit = au;
+				memoryHaltNoted = "";
+				const pU = pushes.length;
+				const rU1 = await memoryRepair("selftest start"), rU2 = await memoryRepair("selftest start");
+				check("Task 3 minor: a chain that cannot be read (torn, not repaired) stops writes with ONE push naming the mismatch, once per state",
+					rU1 !== null && rU2 !== null && au.memoryCoverage().covered === null && pushes.slice(pU).filter((t) => t === MEMORY_HALT_PUSH_TITLE).length === 1, `${rU1} | ${pushes.slice(pU).join("|")}`);
+			}
 		} finally { memory = savedMem; audit = savedAudit; pushSenderOne = savedPush; }
 	}
 	// ---- controller ruling 4: the admin token's NAME is nowhere the container is built from, nor in the jobs' environment ----
@@ -3098,6 +3196,172 @@ async function memoryRouteChecks(check: (n: string, ok: boolean, d?: string) => 
 		check("memory ruling 4: the name BROKER_ADMIN_TOKEN appears in no file under agent/ (up.sh, compose.yaml and the Dockerfile included), and not in the broker's job environment",
 			files > 50 && hits.length === 0 && !upSh.includes("BROKER_ADMIN_TOKEN") && !Object.keys(ENV).some((k) => k.includes("ADMIN_TOKEN")) && !Object.values(ENV).some((v) => v === adminTok),
 			hits.length ? `named in ${hits.slice(0, 5).join(", ")}` : `${files} files`);
+	}
+}
+
+/**
+ * Roadmap 3.3 Task 3: the owner confirms memory drafts on the broker page, through the REAL server (tokenless routes, send()),
+ * the scratch memory store and audit trail the route checks left (m1-m4, m4 current; drafts d1-d3 open) and the scratch passkey
+ * store `wa` with the registered software key `kr`. Every refusal must leave entries.jsonl and the chain untouched.
+ */
+async function memoryCeremonyChecks(check: (n: string, ok: boolean, d?: string) => void, port: number, kr: any,
+	pushes: { prio: number; title: string; text: string }[], get: (p: string, tok?: string | null) => Promise<{ status: number; text: string }>, token: string) {
+	const H = { host: CEREMONY_HOST }, W = { host: CEREMONY_HOST, origin: ORIGIN_BROKER, "sec-fetch-site": "same-origin" };
+	const CONSOLE = "http://localhost:8470";
+	const m = memory!;
+	const J = (t: string) => { try { return JSON.parse(t); } catch { return undefined; } };
+	const post = (p: string, body: unknown, h: Record<string, string> = W) => rawHttp(port, "POST", p, h, body);
+	const chainCount = () => (audit!.status() as any).count as number;
+	const edit = (x: any, over: Record<string, unknown> = {}) => ({ match: x.match, title: x.title, cause: x.cause, fix: x.fix, plans: x.plans, ...over });
+	const item = (id: string, over: Record<string, unknown> = {}) => { const x = m.getDraft(id)!; return { id, content: x.kind === "retract" ? undefined : edit(x, over) }; };
+	const opts = async (drafts: unknown[]) => { const r = await post("/ceremony/memory/options", { drafts }); return { status: r.status, j: J(r.text), r }; };
+	// Drafts d4-d10 beside d1-d3, so one batch can hold d2 and d10 (a text sort would put d10 first).
+	for (let k = 4; k <= 10; k++) m.addDraft({ match: { duty: "health", pattern: `ceremony draft ${k}` }, title: `Ceremony draft ${k}`, cause: `Cause ${k}.`, fix: "", plans: [], refs: [] } as any, { conversation: "triage", by: "triage" });
+	const list = await rawHttp(port, "GET", "/ceremony/memory/drafts", H);
+	const lj = J(list.text);
+	check("memory T3: GET /ceremony/memory/drafts needs no token, carries the security headers and lists the open drafts in draft-id order (d2 before d10), each with kind, target and source",
+		list.status === 200 && headersOk(list.headers) && (lj?.drafts ?? []).map((x: any) => x.id).join() === "d1,d2,d3,d4,d5,d6,d7,d8,d9,d10"
+			&& lj.drafts[1].kind === "retract" && lj.drafts[1].target === "m4" && lj.drafts[0].source?.by === "triage" && lj?.limits?.title === 100 && lj?.audit?.available === true, list.text.slice(0, 200));
+	const before = m.verifyFile().count, chain0 = chainCount(), live0 = wa.liveChallenges();
+	// ---- options refused (400/404/409/403) issue no challenge and write nothing ----
+	const bad = await Promise.all([
+		opts([item("d4", { title: "t".repeat(101) })]), opts([item("d4"), item("d4")]), opts([{ id: "d99", content: {} }]), opts([{ id: "d2", content: { title: "x" } }]),
+		opts([]), opts([{ id: "x1" }]), opts(Array.from({ length: 21 }, (_v, i) => ({ id: `d${i + 1}` }))),
+	]);
+	const consoleOpt = await post("/ceremony/memory/options", { drafts: [item("d3")] }, { ...W, origin: CONSOLE });
+	check("memory T3: options refuse over-limit edited text (400), a draft named twice (400), an unknown draft (404), an edited retract (400), an empty batch, a bad id and over 20 drafts (400), and the console origin (403): no challenge issued, nothing written",
+		bad.map((b) => b.status).join() === "400,400,404,400,400,400,400" && /title/.test(String(bad[0].j?.error)) && consoleOpt.status === 403 && bad.every((b) => headersOk(b.r.headers))
+			&& wa.liveChallenges() === live0 && m.verifyFile().count === before, `${bad.map((b) => `${b.status} ${String(b.j?.error).slice(0, 60)}`).join(" | ")} ${consoleOpt.status}`);
+	// ---- confirm refused: nothing written, the drafts as they were ----
+	const confirm = (drafts: unknown[], challenge: string, at = ORIGIN_BROKER) => post("/ceremony/memory/confirm", { drafts, assertion: softAssertion(kr, challenge, at) });
+	const oA = await opts([item("d3")]);
+	const edited = await confirm([item("d3", { title: "Edited after the options were issued" })], oA.j?.publicKey?.challenge);
+	const oB = await opts([item("d4")]);
+	const dis = await post("/ceremony/memory/drafts/d4/dismiss", {});
+	const afterDismiss = await confirm([item("d4")], oB.j?.publicKey?.challenge);
+	const oC = await opts([item("d5")]);
+	m.setDraft("d5", "expired"); // what the store writes when a draft passes its 14 days
+	const afterExpiry = await confirm([item("d5")], oC.j?.publicKey?.challenge);
+	const oD = await opts([item("d6")]);
+	const otherBatch = await confirm([item("d7")], oD.j?.publicKey?.challenge);
+	const oE = await opts([item("d6")]);
+	const consoleSigned = await confirm([item("d6")], oE.j?.publicKey?.challenge, CONSOLE);
+	const oF = await opts([item("d6")]);
+	const overLimit = await confirm([item("d6", { cause: "c".repeat(1001) })], oF.j?.publicKey?.challenge);
+	const noAssertion = await post("/ceremony/memory/confirm", { drafts: [item("d6")] });
+	const consoleOriginConfirm = await post("/ceremony/memory/confirm", { drafts: [item("d6")], assertion: softAssertion(kr, oF.j?.publicKey?.challenge, ORIGIN_BROKER) }, { ...W, origin: CONSOLE });
+	check("memory T3: confirm is refused, with nothing written, for a draft edited after options (400), dismissed (409) or expired (409) after options, another batch's assertion (400), a console-signed assertion (400), over-limit text (400), no assertion (400) and the console origin (403)",
+		[edited, afterDismiss, afterExpiry, otherBatch, consoleSigned, overLimit, noAssertion, consoleOriginConfirm].map((r) => r.status).join() === "400,409,409,400,400,400,400,403"
+			&& oA.status === 200 && oB.status === 200 && oC.status === 200 && oD.status === 200 && oE.status === 200 && oF.status === 200 && dis.status === 200
+			&& m.verifyFile().count === before && chainCount() === chain0 && m.getDraft("d3")?.status === "open" && m.getDraft("d6")?.status === "open" && m.getDraft("d7")?.status === "open",
+		[edited, afterDismiss, afterExpiry, otherBatch, consoleSigned, overLimit, noAssertion, consoleOriginConfirm].map((r) => `${r.status} ${r.text.slice(0, 70)}`).join(" | "));
+	await new Promise((r) => setImmediate(r));
+	const dPush = pushes.filter((p) => p.title === DISMISS_PUSH_TITLE);
+	check("memory T3: dismissing an open draft needs no passkey (200, dismissed) and pushes one fixed-text notice (no draft id or text)",
+		m.getDraft("d4")?.status === "dismissed" && dPush.length === 1 && !/d4|Ceremony draft/.test(dPush[0].text) && /1 memory draft dismissed/.test(dPush[0].text), JSON.stringify(dPush));
+	// ---- the batch d10 + d2 (sent in that order): one entry per draft of the draft's kind, ONE audit memory record ----
+	const d10 = item("d10", { title: "Ceremony draft 10, edited by the owner" }), d2 = item("d2");
+	const ok = await opts([d10, d2]);
+	const want = contentHash([entryContent(m.getDraft("d2")!), (m.validate(d10.content) as any).content]);
+	check("memory T3: options for [d10, d2] put the batch in draft-id order (d2, d10), hash what the store will write (the retract repeats m4; the edit cleaned) and bind the challenge to memory:d2,d10:<hash>",
+		ok.status === 200 && ok.j?.ids?.join() === "d2,d10" && ok.j?.purpose_hash === want && ok.j?.drafts?.[1]?.content?.title === "Ceremony draft 10, edited by the owner"
+			&& ok.j?.publicKey?.challenge === challengeFor(memoryPurpose(["d10", "d2"], want), ok.j?.nonce) && memoryPurpose(["d10", "d2"], want).startsWith("memory:d2,d10:"), ok.r.text.slice(0, 200));
+	const body = { drafts: [d10, d2], assertion: softAssertion(kr, ok.j?.publicKey?.challenge, ORIGIN_BROKER) };
+	const done = await post("/ceremony/memory/confirm", body);
+	const dj = J(done.text);
+	const all = m.allEntries();
+	const m5 = all.find((e) => e.id === "m5"), m6 = all.find((e) => e.id === "m6");
+	const last = (audit!.view(1) as any).records?.[0];
+	check("memory T3: confirm writes one entry per draft of its kind (d2 -> m5 retract of m4, d10 -> m6 entry with the edited title), author owner, the kept assertion at the broker origin, and the drafts are confirmed",
+		done.status === 200 && dj?.entries?.map((e: any) => `${e.draft}>${e.id}:${e.kind}`).join() === "d2>m5:retract,d10>m6:entry"
+			&& m5?.kind === "retract" && m5.target === "m4" && m5.author === "owner" && m5.draft === "d2" && m6?.kind === "entry" && m6.author === "owner" && m6.draft === "d10" && m6.title === "Ceremony draft 10, edited by the owner"
+			&& (m5.assertion as any)?.origin === ORIGIN_BROKER && (m6.assertion as any)?.purpose === `memory:d2,d10:${want}` && (m6.assertion as any)?.signature === body.assertion.signature
+			&& m.getDraft("d2")?.status === "confirmed" && m.getDraft("d10")?.status === "confirmed" && !m.current().some((e) => e.id === "m4") && !done.text.includes(body.assertion.signature),
+		done.text.slice(0, 300));
+	const av = J((await get("/v1/audit?verify=1")).text);
+	check("memory T3: the batch is ONE audit memory record (m5, m6; drafts d2, d10; content hash = the signed one) and the full verify proves the owner's assertion (ok, memory_owner 1)",
+		chainCount() === chain0 + 1 && last?.outcome === "memory" && last?.approval?.via === "passkey" && av?.verify?.ok === true && av?.verify?.counts?.memory_owner === 1 && av?.verify?.memory_file === "checked"
+			&& av?.records?.[0]?.digest === want, `${chainCount() - chain0} ${JSON.stringify(av?.verify).slice(0, 240)}`);
+	const replay = await post("/ceremony/memory/confirm", body);
+	const dismissConfirmed = await post("/ceremony/memory/drafts/d2/dismiss", {});
+	const dismissUnknown = await post("/ceremony/memory/drafts/d99/dismiss", {});
+	check("memory T3: a replay of the same confirm is refused (409, nothing written); dismissing a confirmed draft is 409, an unknown one 404",
+		replay.status === 409 && dismissConfirmed.status === 409 && dismissUnknown.status === 404 && m.verifyFile().count === before + 2 && chainCount() === chain0 + 1,
+		`${replay.status} ${dismissConfirmed.status} ${dismissUnknown.status}`);
+	// ---- a supersede draft supersedes its target (how the owner rewrites an entry with Touch ID) ----
+	const d11 = m.addDraft({ match: { duty: "health", pattern: "ceremony draft 10" }, title: "Ceremony draft 10, rewritten", cause: "Better cause.", fix: "", plans: [], refs: [] } as any, { conversation: "claude-code", by: "claude-code" }, { kind: "supersede", target: "m6", reason: "clearer" });
+	const oS = await opts([item(d11.id)]);
+	const sup = await confirm([item(d11.id)], oS.j?.publicKey?.challenge);
+	const m7 = m.allEntries().find((e) => e.id === "m7");
+	check("memory T3: a supersede draft (d11, after d10) confirmed alone supersedes its target: m7 supersede of m6 by the owner; the current view holds m7, not m6",
+		d11.id === "d11" && sup.status === 200 && m7?.kind === "supersede" && m7.target === "m6" && m7.author === "owner" && m7.draft === "d11" && m.current().some((e) => e.id === "m7") && !m.current().some((e) => e.id === "m6"),
+		sup.text.slice(0, 200));
+	// ---- controller's ruling (Task 5 review): the agent's draft route takes supersede drafts and evidence ----
+	{
+		const T = { authorization: `Bearer ${token}`, "content-type": "application/json" };
+		const dr = async (body: unknown) => { const r = await fetch(`http://127.0.0.1:${port}/v1/memory/drafts`, { method: "POST", headers: T, body: JSON.stringify(body) }); const t = await r.text(); return { status: r.status, text: t, json: J(t) }; };
+		const base = { match: { duty: "health", pattern: "ceremony draft 10" }, title: "Ceremony draft 10, triage's rewrite", cause: "Triage's cause.", fix: "", plans: [], refs: [], source: { conversation: "triage" } };
+		const evil = { alerts: ["<script>window.__pwned=1</script> alert \u202Ereversed", "second alert"], plans: ["p-t3routeplana"] };
+		const sup1 = await dr({ ...base, kind: "supersede", target: "m7", reason: "the cause was narrower", evidence: evil });
+		const sup2 = await dr({ ...base, title: "Another rewrite", kind: "supersede", target: "m7", reason: "again" });
+		const cnt0 = m.drafts().length;
+		const refused = await Promise.all([
+			dr({ ...base, kind: "retract", target: "m7", reason: "no" }), dr({ ...base, kind: "supersede", target: "m6", reason: "stale target" }),
+			dr({ ...base, match: { duty: "health", pattern: "fresh pattern a" }, kind: "supersede", target: "m7", reason: "r".repeat(501) }),
+			dr({ ...base, match: { duty: "health", pattern: "fresh pattern b" }, evidence: { alerts: ["1", "2", "3", "4", "5", "6"], plans: [] } }),
+			dr({ ...base, match: { duty: "health", pattern: "fresh pattern c" }, evidence: { alerts: ["a".repeat(201)], plans: [] } }),
+			dr({ ...base, match: { duty: "health", pattern: "fresh pattern d" }, evidence: { alerts: [], plans: ["https://example.com/x"] } }),
+			dr({ ...base, match: { duty: "health", pattern: "fresh pattern e" }, evidence: "not an object" }),
+		]);
+		const sd = sup1.json?.id ? m.getDraft(sup1.json.id) : undefined;
+		check("memory T3 (ruling): the agent's route files a supersede draft of a current entry (201, by triage, target m7, reason kept) with cleaned evidence; a second open supersede of m7 is 409 with the exact text",
+			sup1.status === 201 && sd?.kind === "supersede" && sd.target === "m7" && sd.reason === "the cause was narrower" && sd.source.by === "triage"
+				&& sd.evidence?.alerts?.length === 2 && sd.evidence.alerts[0].includes("<script>") && !sd.evidence.alerts[0].includes("\u202E") && sd.evidence.plans.join() === "p-t3routeplana"
+				&& sup2.status === 409 && sup2.json?.error === "a supersede draft for m7 is already open", `${sup1.status} ${sup1.text.slice(0, 120)} | ${sup2.status} ${sup2.text.slice(0, 120)}`);
+		check("memory T3 (ruling): the agent's route refuses a retract (400), a target that is not current (404), a reason over 500 characters, more than 5 evidence alerts, an alert over 200 characters, an evidence plan that is not a plan id and evidence that is not an object (400); nothing filed",
+			refused.map((r) => r.status).join() === "400,404,400,400,400,400,400" && m.drafts().length === cnt0, refused.map((r) => `${r.status} ${String(r.json?.error).slice(0, 60)}`).join(" | "));
+		const lst = J((await rawHttp(port, "GET", "/ceremony/memory/drafts", H)).text);
+		const card = (lst?.drafts ?? []).find((x: any) => x.id === sd?.id);
+		const oX = await opts([item(sd!.id)]);
+		const wantX = contentHash([(m.validate(edit(sd)) as any).content]);
+		check("memory T3 (ruling): the page's draft list serves the evidence with the draft; the purpose hash covers the content only (never the evidence)",
+			card?.evidence?.alerts?.[0]?.includes("<script>") && card?.evidence?.plans?.[0] === "p-t3routeplana" && oX.status === 200 && oX.j?.purpose_hash === wantX && !JSON.stringify(oX.j?.drafts).includes("second alert"),
+			`${JSON.stringify(card?.evidence)} ${oX.status} ${oX.j?.purpose_hash}`);
+		const cX = await confirm([item(sd!.id)], oX.j?.publicKey?.challenge);
+		const m8 = m.allEntries().find((e) => e.id === "m8");
+		check("memory T3 (ruling): a confirmed supersede draft from triage supersedes its target (m8 supersede of m7 by the owner); the entry holds no evidence",
+			cX.status === 200 && m8?.kind === "supersede" && m8.target === "m7" && m8.author === "owner" && m8.draft === sd!.id && !("evidence" in (m8 as any)) && !JSON.stringify(m8).includes("second alert"), cX.text.slice(0, 200));
+	}
+	// ---- memoryWrite itself refuses an owner batch whose draft ids are not in THE order (d10 before d2), before any write ----
+	{
+		const fake = { credential: "c", purpose: "p", nonce: "n", authenticatorData: "a", clientDataJSON: "j", signature: "s" };
+		const cnt = m.verifyFile().count;
+		let st = 0;
+		try { await memoryWrite([{ kind: "entry", content: edit(m.getDraft("d6")) as any, meta: { author: "owner", draft: "d10", assertion: fake } }, { kind: "entry", content: edit(m.getDraft("d7")) as any, meta: { author: "owner", draft: "d2", assertion: fake } }],
+			{ author: "owner", drafts: ["d10", "d2"], assertion: { via: "passkey", origin: ORIGIN_BROKER, ...fake } as any, content_hash: "0".repeat(64) }); }
+		catch (e: any) { st = e?.status ?? -1; }
+		check("memory T3 (Task 2 minor): memoryWrite refuses an owner batch whose drafts are not in draft-id order (d10, d2): 400, nothing written; the one comparator orders d2 before d10",
+			st === 400 && m.verifyFile().count === cnt && sortDraftIds(["d10", "d2", "d1"]).join() === "d1,d2,d10" && compareDraftIds("d2", "d10") < 0, String(st));
+	}
+	// ---- the daily nudge: at most once per 24 h, 09:00-21:30 local, the count only ----
+	{
+		const at = (h: number, mi = 0, day = 15) => new Date(2026, 11, day, h, mi, 0, 0);
+		check("memory T3: memoryNudgeDue: only with drafts open, only 09:00-21:30 local, at most once per 24 h",
+			memoryNudgeDue(1, null, at(10)) && !memoryNudgeDue(0, null, at(10)) && !memoryNudgeDue(3, null, at(8, 59)) && !memoryNudgeDue(3, null, at(21, 30)) && memoryNudgeDue(3, null, at(21, 29))
+				&& !memoryNudgeDue(3, at(10).getTime(), at(9, 59, 16)) && memoryNudgeDue(3, at(10).getTime(), at(10, 0, 16)));
+		const nf = join(tmpdir(), `vmh000-memory-nudge-selftest-${process.pid}.json`);
+		rmSync(nf, { force: true });
+		const p0 = pushes.length;
+		const t1 = await memoryNudgeTick(nf, at(10)), t2 = await memoryNudgeTick(nf, at(11)), t3 = await memoryNudgeTick(nf, at(23, 0, 16)), t4 = await memoryNudgeTick(nf, at(10, 0, 16));
+		await new Promise((r) => setImmediate(r));
+		const np = pushes.slice(p0);
+		const open = m.openDrafts().length;
+		check("memory T3: the nudge pushes \"Memory drafts waiting: N\" once, not again within 24 h nor at night, then again a day later; the push carries no draft id or text; the stamp file is mode 600",
+			t1 && !t2 && !t3 && t4 && np.length === 2 && np.every((p) => p.title === `Memory drafts waiting: ${open}` && p.text === MEMORY_NUDGE_TEXT) && !JSON.stringify(np).match(/Ceremony draft|PLANTED|d\d/)
+				&& (statSync(nf).mode & 0o777) === 0o600, `${t1} ${t2} ${t3} ${t4} ${JSON.stringify(np)}`);
+		writeFileSync(nf, "{not json");
+		check("memory T3: an unreadable nudge stamp is taken as \"pushed just now\" (no push), never as never", (await memoryNudgeTick(nf, at(12, 0, 20))) === false);
+		rmSync(nf, { force: true });
 	}
 }
 
@@ -3596,6 +3860,8 @@ async function selftest(): Promise<number> {
 		check("ceremony route: the plan store's refusals keep their status through the real server (unknown plan 404, options on a denied plan 409, approve on an approved plan 409), headers on",
 			unknownPlan.status === 404 && optDenied.status === 409 && apApproved.status === 409 && [unknownPlan, optDenied, apApproved].every((r) => headersOk(r.headers)),
 			`${unknownPlan.status} ${optDenied.status} ${apApproved.status}`);
+		// Roadmap 3.3 Task 3: memory drafts confirmed on the page with the registered software key, through the real server.
+		await memoryCeremonyChecks(check, port, kr, selftestPushes, get, token);
 		// Stage 2 (Task 5): no console pool any more: the 410 routes issue nothing, so the broker page's options still answer.
 		// The scratch store is reopened afterwards (fresh challenge map), as before.
 		for (let i = 0; i < 70; i++) await tpost0("/v1/webauthn/test-options", {});
@@ -5119,6 +5385,9 @@ if (process.argv.includes("--selftest")) {
 		}
 		// The daily anchor (09:00 local, the digest hour): checked every minute.
 		setInterval(() => audit?.tick(), 60_000).unref();
+		// Roadmap 3.3 Task 3: "Memory drafts waiting: N", at most once per 24 h while drafts are open (memoryNudgeTick never
+		// throws; the stamp file keeps the rule across broker restarts).
+		setInterval(() => { void memoryNudgeTick(join(STATE_DIR, "memory", "nudge.json")).catch(() => {}); }, 60_000).unref();
 	}
 	plans = createPlans(planDeps(STATE_DIR, SCRIPTS));
 	// Roadmap 2.7: the restore rotation (Wednesday 11:00 local, retried daily to Sunday after a skip; R6). Every minute: the
