@@ -99,10 +99,15 @@ export async function autopilotSelftest(check: (name: string, ok: boolean, detai
 		const rstStart = plans.length;
 		host.a = { power: "running", ip: "198.51.100.1", tags: "restore-test" };
 		up = { "198.51.100.1": true, "198.51.100.2": true, "198.51.100.3": true };
+		// Every probe is recorded for this case (the stub is swapped and put back): the copy's address is never asked.
+		const plainProbe = deps.probe, probedIps: string[] = [];
+		deps.probe = async (ip: string) => { probedIps.push(ip); return plainProbe(ip); };
 		ap = fresh(); now = NOW; await ap.tick();
 		up["198.51.100.1"] = false;
 		for (let k = 0; k < 20; k++) { now += 60_000; await ap.tick(); }
-		check("autopilot (2.7): a restore-test copy is never started, probed or rebooted", rstStart === 0 && plans.length === 0, JSON.stringify(verbs()));
+		deps.probe = plainProbe;
+		check("autopilot (2.7): a restore-test copy is never started, probed or rebooted",
+			rstStart === 0 && plans.length === 0 && !probedIps.includes("198.51.100.1") && probedIps.includes("198.51.100.2"), JSON.stringify({ v: verbs(), probedIps: [...new Set(probedIps)] }));
 		up = { "198.51.100.2": true, "198.51.100.3": true };
 
 		// W0.6 (hygiene): the per-VM "does not exist" / "halted by itself" notes of one tick are ONE LOG.md line with a count,

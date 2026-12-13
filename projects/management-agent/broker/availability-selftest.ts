@@ -230,6 +230,28 @@ export async function availabilitySelftest(check: (name: string, ok: boolean, de
 			av.close();
 		}
 		{
+			// Roadmap 2.7 (R3/R4), the real order: XO's import makes the copy first, HALTED and still carrying the source's
+			// tags, and the restore job tags it with xe only afterwards (minutes later, ticks in between). The first sightings
+			// therefore make an av_seen row; once the tag is seen that row must go, so the copy's boot, halt and removal leave
+			// no row and no outage.
+			const file = join(dir, "restore-copy-late-tag.db");
+			const av = openAvailability(file, { now: () => clock, log: (m) => logs.push(m) });
+			const RT = ["restore-test", "no-auto-patch", "maintenance"];
+			av.observe([vm(B, "Running", T0 - H)], T0);
+			av.observe([vm(B, "Running", T0 - H), vm(C, "Halted", null, ["agent-built", "os:rocky"])], T0 + M);
+			av.observe([vm(B, "Running", T0 - H), vm(C, "Halted", null, ["agent-built", "os:rocky"])], T0 + 2 * M);
+			av.observe([vm(B, "Running", T0 - H), vm(C, "Halted", null, RT)], T0 + 3 * M);
+			av.observe([vm(B, "Running", T0 - H), vm(C, "Running", T0 + 4 * M, RT)], T0 + 5 * M);
+			av.observe([vm(B, "Running", T0 - H), vm(C, "Halted", T0 + 4 * M, RT)], T0 + 8 * M);
+			for (let i = 9; i < 14; i++) av.observe([vm(B, "Running", T0 - H)], T0 + i * M);
+			const raw = new DatabaseSync(file);
+			const seenL = raw.prepare("SELECT COUNT(*) AS n FROM av_seen WHERE uuid = ?").get(C) as { n: number };
+			raw.close();
+			check("avail detect (2.7): a copy first seen untagged (import), then tagged, booted, halted and removed leaves no av_seen row and no outage",
+				Number(seenL.n) === 0 && all(av, C).length === 0 && all(av, B).length === 0, j({ seenL, c: all(av, C), b: all(av, B) }));
+			av.close();
+		}
+		{
 			// Figures fixture: window = 7 days ending at T0 + 7 d. VM A first seen (running) at T0 + 1 d, so 1 d lies before
 			// it existed. Heartbeats every 3 min (3 min is not a gap) except one 2 h stop at T0 + 3 d. Outages: a planned one of
 			// 1 h at T0 + 2 d (a passkey plan in the cause log) and an unexplained one of 30 min at T0 + 4 d.

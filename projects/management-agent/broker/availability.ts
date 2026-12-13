@@ -350,6 +350,7 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 					const reCause = d.prepare("UPDATE av_outages SET cause = ? WHERE id = ?");
 					const absentOne = d.prepare("UPDATE av_seen SET absent = absent + 1 WHERE uuid = ?");
 					const goneOne = d.prepare("UPDATE av_seen SET absent = absent + 1, gone = 1 WHERE uuid = ?");
+					const forgetSeen = d.prepare("DELETE FROM av_seen WHERE uuid = ?"); // a restore-test copy seen before its tag (2.7)
 					// Per-VM counts, added to the tick's totals only when that VM's work committed (see the savepoint below).
 					let vOpened = 0, vClosed = 0;
 					/** Close an open outage at `end` (clamped to [start, at]); `exact` says whether `end` is the VM's own start time.
@@ -375,7 +376,18 @@ export function openAvailability(file: string, opts: { now?: () => number; log?:
 						try {
 							if (!v || typeof v !== "object" || !UUID_RE.test(lc(v.uuid))) continue;
 							if (isSandbox(v.tags)) continue; // sandboxes keep no history
-							if (isRestoreCopy(v.tags)) continue; // nor do restore-test copies (2.7 R4)
+							if (isRestoreCopy(v.tags)) {
+								// Nor do restore-test copies (2.7 R4). XO's import makes the copy first, halted and with the source's
+								// tags; the restore job tags it with xe only afterwards (R3), so a few ticks may already have given it an
+								// av_seen row. Once the tag is seen that row is dropped (and the uuid forgotten for this tick), so the
+								// copy's boot, halt and removal never count. Only the av_seen row goes: a copy is tagged before its first
+								// start, so it has no outage, and any outage row that does exist (a VM tagged by mistake) is kept.
+								const u = lc(v.uuid);
+								if (seen.has(u)) {
+									try { forgetSeen.run(u); seen.delete(u); } catch (e) { note("forget restore copy", e); }
+								}
+								continue;
+							}
 							entries.push(v);
 						} catch (e) { note("observe entry", e); }
 					}
